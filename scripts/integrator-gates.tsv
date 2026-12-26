@@ -146,6 +146,7 @@ mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	funded_
 mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode121_association	light	-	--nocapture
 mesh-market	dreggference-sdk	test:pool5_coreceipt_cancel_litesvm	-	coreceipt_cancel_and_reclaim_everyday80	light	-	--nocapture
 dummyfix	dreggference-wire	lib	std	pool5::tests	light	-	-
+evmlift	dreggference-wire	lib	std	selected_paths_match_committed_prefix market_pool_evm_path_capacity_and_canonical_positions public_withdrawal_binds_the_note_asset wrong_leaf_sibling_or_amount_is_unsatisfiable	light	-	-
 dummyfix	dreggference-wire	lib	evm-proof	lean_artifacts_match_pinned_hashes_and_sizes private_transfer_with_shielded_fee_satisfies_the_lean_circuit inflating_the_fee_note_by_one_is_unsatisfiable port_trace_matches_flat_statement	light	-	-
 dummyfix	dreggference-wire	lib	std	joinsplit_2x2_gasless_atomic_coreceipt_and_dummy_indistinguishability banked_joinsplit_pins_lowers_and_proves_the_flat_statement	heavy	-	-
 dummyfix	panzk-zkvm	test:pool5_joinsplit_poi	-	joinsplit_2x2_linked_to_zero_wait_poi_bundle_e2e	heavy	-	-

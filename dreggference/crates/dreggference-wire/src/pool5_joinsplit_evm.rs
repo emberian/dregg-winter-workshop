@@ -614,29 +614,6 @@ impl Pool5JoinSplitEvmWitness {
     }
 
     fn trace_with_layout(&self, layout: TraceLayout) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
-        let mut nfs = [[0u8; 32]; 2];
-        for (i, inp) in self.inputs.iter().enumerate() {
-            let owner = pool5_owner_root(&pool5_pk_prf(&inp.sk_spend), &inp.guardian_policy_root);
-            let cm = EvmNote { owner_root: owner, ..inp.note }.commitment();
-            nfs[i] = pool5_nullifier(&inp.sk_spend, &cm, inp.index_word(), &self.pool_scope);
-        }
-        let pub_asset = if self.pub_out != 0 { self.tx_asset } else { [0u8; 32] };
-        let stmt = Pool5JoinSplitEvmPublic {
-            pool_scope: self.pool_scope,
-            pool_root: self.pool_root,
-            nf0: nfs[0],
-            nf1: nfs[1],
-            cm_out: [
-                self.outputs[0].commitment(),
-                self.outputs[1].commitment(),
-                self.outputs[2].commitment(),
-            ],
-            pub_asset,
-            pub_out: self.pub_out,
-            recipient: self.recipient,
-            memo_hash: self.memo_hash,
-        };
-
         let mut tr = EvmTrace {
             w: zeroize::Zeroizing::new(match layout {
                 TraceLayout::Flat => Vec::with_capacity(pool5_js_evm_words(self.depth)),
@@ -646,12 +623,14 @@ impl Pool5JoinSplitEvmWitness {
             layout,
             ..Default::default()
         };
-        // `allocEvmJsPub`, then `txAsset`:
-        tr.extend(&stmt.public_words());
+        // Reserve `allocEvmJsPub` in place. The trace yields its nullifiers and
+        // output commitments, so we can fill these words without hashing twice.
+        tr.extend(&[0; POOL5_JS_EVM_PUB_WORDS]);
         tr.push32(&self.tx_asset);
 
         // `evmJsInputW` for inputs 0 and 1:
         let mut in_vals = [0u128; 2];
+        let mut nfs = [[0u8; 32]; 2];
         for (i, inp) in self.inputs.iter().enumerate() {
             let dummy = if inp.is_dummy { u64::MAX } else { 0 };
             tr.push(dummy);
@@ -683,8 +662,8 @@ impl Pool5JoinSplitEvmWitness {
             nf_body[32..64].copy_from_slice(&cm);
             nf_body[64..72].copy_from_slice(&inp.index_word().to_le_bytes());
             nf_body[72..104].copy_from_slice(&self.pool_scope);
-            let nf = tr.tshake(POOL5_NULLIFIER_TAG, &nf_body);
-            debug_assert_eq!(nf, nfs[i]);
+            nfs[i] = tr.tshake(POOL5_NULLIFIER_TAG, &nf_body);
+            debug_assert_eq!(nfs[i], pool5_nullifier(&inp.sk_spend, &cm, inp.index_word(), &self.pool_scope));
 
             let mut cur = cm;
             for (t, step) in inp.path.iter().enumerate() {
@@ -716,20 +695,24 @@ impl Pool5JoinSplitEvmWitness {
         tr.push(!masks[2] & !masks[3]);
 
         // `evmJsOutputW` for outputs 0, 1, 2:
-        for out in &self.outputs {
+        let mut cm_out = [[0u8; 32]; 3];
+        for (j, out) in self.outputs.iter().enumerate() {
             tr.push((out.amount >> 64) as u64);
             tr.push(out.amount as u64);
             tr.push32(&out.owner_root);
             tr.push32(&out.app_tag);
             tr.push24(&out.salt);
             tr.u128_be(out.amount);
-            tr.keccak256(&evm_note_preimage(
+            let cm = tr.keccak256(&evm_note_preimage(
                 &self.tx_asset,
                 out.amount,
                 &out.owner_root,
                 &out.app_tag,
                 &out.salt,
             ));
+            // trace_unchecked must still expose a mismatched note's commitment
+            // in the statement while the circuit hashes the transaction asset.
+            cm_out[j] = if out.asset == self.tx_asset { cm } else { out.commitment() };
         }
 
         // Public withdrawal, conservation, public asset gate:
@@ -747,6 +730,18 @@ impl Pool5JoinSplitEvmWitness {
         } else {
             debug_assert_eq!(tr.w.len(), pool5_js_evm_words(self.depth));
         }
+        let stmt = Pool5JoinSplitEvmPublic {
+            pool_scope: self.pool_scope,
+            pool_root: self.pool_root,
+            nf0: nfs[0],
+            nf1: nfs[1],
+            cm_out,
+            pub_asset: if self.pub_out != 0 { self.tx_asset } else { [0; 32] },
+            pub_out: self.pub_out,
+            recipient: self.recipient,
+            memo_hash: self.memo_hash,
+        };
+        tr.w[..POOL5_JS_EVM_PUB_WORDS].copy_from_slice(&stmt.public_words());
         (stmt, tr.w)
     }
 }
@@ -771,9 +766,6 @@ pub fn try_evm_tree_paths(
 ) -> Option<([u8; 32], Vec<Vec<QuadStep>>)> {
     if depth > 31 || (leaves.len() as u64) > (1u64 << (2 * depth)) {
         return None;
-    }
-    if depth == 0 && leaves.is_empty() {
-        return Some(([0; 32], Vec::new()));
     }
     Some(tree_paths(depth, leaves, leaves.len(), |i| i))
 }
@@ -800,31 +792,52 @@ pub fn evm_paths_at(leaves: &[[u8; 32]], indices: &[u32]) -> Option<([u8; 32], V
 
 #[cfg(feature = "alloc")]
 fn tree_paths(depth: usize, leaves: &[[u8; 32]], count: usize, index: impl Fn(usize) -> usize) -> ([u8; 32], Vec<Vec<QuadStep>>) {
-    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    if leaves.is_empty() {
+        return (Pool5HashMode::Keccak256Evm.empty_root(depth), Vec::new());
+    }
+    let mut paths: Vec<_> = (0..count).map(|_| Vec::with_capacity(depth)).collect();
+    if depth == 0 {
+        return (leaves[0], paths);
+    }
+    let mut level = Vec::new();
     let mut zero = [0u8; 32];
-    let mut paths: Vec<Vec<QuadStep>> = alloc::vec![Vec::with_capacity(depth); count];
-    for _ in 0..depth {
-        let n = level.len().div_ceil(4).max(1);
-        level.resize(4 * n, zero);
+    for height in 0..depth {
+        let nodes = if height == 0 { leaves } else { level.as_slice() };
         for (i, path) in paths.iter_mut().enumerate() {
-            let idx = ((index(i) as u64) >> (2 * path.len())) as usize;
+            let idx = ((index(i) as u64) >> (2 * height)) as usize;
             let base = idx & !3;
             let pos = (idx & 3) as u8;
             let mut siblings = [[0u8; 32]; 3];
             let mut s = 0usize;
             for p in 0..4 {
                 if p != usize::from(pos) {
-                    siblings[s] = level[base + p];
+                    siblings[s] = nodes.get(base + p).copied().unwrap_or(zero);
                     s += 1;
                 }
             }
             path.push(QuadStep { position: pos, siblings });
         }
-        level = level
-            .chunks_exact(4)
-            .map(|c| evm_quad_node(&[c[0], c[1], c[2], c[3]]))
-            .collect();
-        zero = evm_quad_node(&[zero; 4]);
+        let parent = |group: &[[u8; 32]]| {
+            let mut children = [zero; 4];
+            children[..group.len()].copy_from_slice(group);
+            evm_quad_node(&children)
+        };
+        if height == 0 {
+            // Borrow the leaves. Only the first parent level needs an allocation.
+            level = leaves.chunks(4).map(parent).collect();
+        } else {
+            // All siblings were recorded above. Writing parent i cannot
+            // overwrite an unread group, which starts at 4 * (i + 1).
+            let n = level.len().div_ceil(4);
+            for i in 0..n {
+                let end = (4 * i + 4).min(level.len());
+                level[i] = parent(&level[4 * i..end]);
+            }
+            level.truncate(n);
+        }
+        if height + 1 < depth {
+            zero = evm_quad_node(&[zero; 4]);
+        }
     }
     (level[0], paths)
 }
@@ -1018,6 +1031,28 @@ mod tests {
         assert_eq!(selected, [paths[64].clone(), paths[1].clone()]);
         assert!(evm_paths_at(&leaves[..65], &[65]).is_none());
         assert_ne!(evm_paths_at(&leaves, &[]).unwrap().0, root);
+        let (got, repeated) = evm_paths_at(&leaves[..65], &[64, 0, 64]).unwrap();
+        assert_eq!(got, root);
+        assert_eq!(repeated, [paths[64].clone(), paths[0].clone(), paths[64].clone()]);
+        assert_eq!(evm_paths_at(&[], &[]).unwrap().0, Pool5HashMode::Keccak256Evm.empty_root(16));
+
+        // Independent dense depth-four tree with explicit zero leaves.
+        for n in [0, 1, 2, 3, 4, 5, 15, 16, 17, 63, 64, 65, 70] {
+            let (root, paths) = evm_tree_paths(4, &leaves[..n]);
+            assert_eq!(paths.len(), n);
+            let mut dense = vec![[0u8; 32]; 256];
+            dense[..n].copy_from_slice(&leaves[..n]);
+            for h in 0..4 {
+                for (i, path) in paths.iter().enumerate() {
+                    let node = i >> (2 * h);
+                    let base = node & !3;
+                    assert_eq!(path[h].position as usize, node % 4);
+                    assert_eq!(path[h].children(&dense[node]), dense[base..base + 4]);
+                }
+                dense = dense.chunks_exact(4).map(|c| evm_quad_node(c.try_into().unwrap())).collect();
+            }
+            assert_eq!(root, dense[0], "prefix length {n}");
+        }
     }
 
     #[test]
@@ -1037,7 +1072,25 @@ mod tests {
             assert_eq!(appended[..3926], table[..]);
             assert_eq!(table[ZERO], 0);
             assert_eq!(&table[..44], &flat.public_words());
+            assert_eq!(&dense[..44], &flat.public_words());
+            assert_eq!(flat.cm_out, w.outputs.map(|out| out.commitment()));
+            let nfs = w.inputs.each_ref().map(|inp| {
+                pool5_nullifier(&inp.sk_spend, &inp.note.commitment(), inp.index_word(), &w.pool_scope)
+            });
+            assert_eq!([flat.nf0, flat.nf1], nfs);
         }
+
+        // A dummy's nullifier uses the derived owner and the marked index
+        // even when the supplied note owner differs.
+        let mut w = witness(16, 0);
+        w.outputs[0].amount -= w.inputs[1].note.amount;
+        w.inputs[1].is_dummy = true;
+        w.inputs[1].note.amount = 0;
+        w.inputs[1].note.owner_root = [0; 32];
+        let (stmt, _, _) = w.build_quarter_trace().unwrap();
+        let inp = &w.inputs[1];
+        let cm = EvmNote { owner_root: owner(), ..inp.note }.commitment();
+        assert_eq!(stmt.nf1, pool5_nullifier(&SK, &cm, inp.leaf_idx | (1 << 63), &w.pool_scope));
     }
 
     fn rows_hold(depth: usize, trace: &[u64]) -> bool {
@@ -1102,6 +1155,14 @@ mod tests {
             bad[28..32].copy_from_slice(&words[28..32]);
             assert!(!rows_hold(2, &bad));
         }
+        let mut mismatch = wit.clone();
+        mismatch.outputs[1].asset = address_word(&[0xBB; 20]);
+        assert_eq!(mismatch.build_statement_and_trace().err(), Some(Pool5Error::AssetMismatch));
+        let (bad_stmt, bad_trace) = mismatch.trace_unchecked();
+        assert_eq!(bad_stmt.cm_out[1], mismatch.outputs[1].commitment());
+        assert_eq!(&bad_trace[..44], &bad_stmt.public_words());
+        assert_eq!(&bad_trace[44..], &trace[44..]);
+        assert!(!rows_hold(2, &bad_trace));
         // A private transfer cannot name an asset either.
         let wit0 = witness(2, 0);
         let (stmt0, _, trace0) = wit0.build_statement_and_trace().unwrap();
