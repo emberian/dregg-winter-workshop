@@ -3,11 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use dsig_slab::word_ops::ShiftOp;
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 
 use super::super::Delta;
-use super::super::bounty_hunter::{Circuit, Def, Form, Kind, Order, Row, supercompile_slbc_slrn};
+use super::super::bounty_hunter::supercompile_slbc_slrn;
 use super::super::dark_ladder::{DarkLadderVault, LadderLot};
 use super::super::market_evidence::{BlockAnchor, Blocks};
 use super::super::scoring_dealer::identity_states_q62;
@@ -73,23 +72,8 @@ fn follows(blocks: &[u64]) -> Seen {
 
 // --- A venue ---
 
-/// `c = a + b` without carries, by way of a word of its own.
-fn first_circuit() -> (Vec<u8>, Vec<u8>) {
-    let mut empty = b"SLBC".to_vec();
-    empty.extend([1u32, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
-    let is = |x: u32, of: &[u32]| {
-        let terms = std::iter::once(x).chain(of.iter().copied()).map(|w| (w, ShiftOp::Id)).collect();
-        Row([Form::default(), Form::default(), Form { k: 0, terms }])
-    };
-    let mut c = Circuit::decode(&empty).unwrap();
-    (c.words, c.public, c.rows) = (4, vec![0, 1, 2], vec![is(3, &[0, 1]), is(2, &[3])]);
-    let word = |x, row| Def::Word { kind: Kind::Row, x, row };
-    let order = Order { inputs: vec![(0, 0), (1, 1)], defs: vec![word(3, 0), word(2, 1)] };
-    (c.encode(), order.encode(&c))
-}
-
 fn key() -> VenueKey {
-    let (slbc, slrn) = first_circuit();
+    let (slbc, slrn) = demo_kernel();
     VenueKey {
         base: DREGG,
         lot_size: LOT,
@@ -128,7 +112,7 @@ const VENUE: &str = "venue";
 
 impl World {
     fn new(key: VenueKey) -> Self {
-        let (slbc, slrn) = first_circuit();
+        let (slbc, slrn) = demo_kernel();
         let venue = key.genesis(slbc, slrn).unwrap();
         World { key, venue, has: BTreeMap::new(), seen: follows(&[]), nonce: 0 }
     }
@@ -605,7 +589,7 @@ fn any_moves_keep_the_books() {
 #[test]
 fn a_venue_begins_with_nobodys_shares() {
     let k = key();
-    let (slbc, slrn) = first_circuit();
+    let (slbc, slrn) = demo_kernel();
     assert_eq!(VenueKey::from_bytes(&k.to_bytes()), Some(k.clone()));
     let v = k.genesis(slbc.clone(), slrn.clone()).unwrap();
     assert!(k.genesis(slbc, vec![]).is_err());

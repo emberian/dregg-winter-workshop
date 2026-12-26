@@ -95,6 +95,11 @@ function venueKey(k: Reader) {
 /** Read only the terms and pre-move books in an exported venue leg. /chains alone
  * does not say which venues pay to follow those chains, or how much they pay. */
 export function venueSnapshot(legHex: string) {
+  if (legHex.startsWith("{")) {
+    const body = JSON.parse(legHex), v = body.ok ?? body;
+    legHex = v.opening ?? v.next_leg_hex ?? v.leg_hex;
+    check(typeof legHex === "string");
+  }
   const r = new Reader(legHex), key = venueKey(blob(r));
   const cursor = r.u64(), sold = r.u64(), baseLots = r.u64(), quote = r.u64();
   check(cursor <= key.prices.length);
@@ -133,4 +138,87 @@ export function recoveryStatement(input: string) {
   const nullifiers = Array.from({ length: Number(n) }, () => r.hex(32));
   if (new Set(nullifiers).size !== nullifiers.length) throw new Error("Duplicate guardian nullifier.");
   return { charterDigest, guardianPolicyRoot, attempt, nullifiers };
+}
+
+/** Public, aggregate data only. The caller chooses a number of bearer shares,
+ * never a wallet or note. The venue is committed at slot, rewards at quoteSlot. */
+export type GaugeRequest = {
+  position?: { epoch: bigint; shares: bigint };
+  tip?: { feed: number; block: bigint };
+};
+type GaugeSummary = import("../../wallet-ext/src/node.ts").VenueSummary;
+type GaugeReply = {
+  venue: GaugeSummary; slot: string; quoteSlot: string; epoch: string; epochSlots: string;
+  rewardPerShareQ62: string; reward_per_share_x64: string; feePot: string; rewardPot: string;
+  endowment: string; spent: string; epochCap: string; reserveFloor: string; room: string;
+  target: string; liquidityPerSlot: string; proverPerWeight: string; proverPot: string; keeperCap: string; keeperPot: string;
+  compileBps: string; keeperBps: string;
+  cohorts: { epoch: string; shares: string; asset: string; feeStartQ62: string; rewardStartQ62: string }[];
+  feeds: { source: { kind: "Ledger" | "EVM" | "Solana"; chain: string; account: string };
+    block: string; clock: string; stale: string; grace: string; perSlot: string; cap: string; slotsPerBlock: string;
+    fullRefresh: string; finalizedTip: string | null; claimable: string | null }[];
+  position: null | { epoch: string; shares: string; unlocked: boolean; baseLots: string; quote: string; fees: string;
+    patronage: string; claimableFees: string; claimableReward: string; claims: { asset: string; amount: string }[] };
+  relayer: null | { feed: number; block: string; amount: string };
+};
+
+// All monetary values on the wire are decimal strings, including small values.
+// Never accept an already rounded JSON number as an accumulator or payout.
+function natural(value: string, bits = 64) {
+  check(typeof value === "string" && /^(0|[1-9]\d{0,39})$/.test(value));
+  const n = BigInt(value);
+  check(n < 1n << BigInt(bits));
+  return n;
+}
+
+export function readGauge(reply: unknown, address: string, request: GaugeRequest = {}) {
+  const g = reply as GaugeReply;
+  check(!!g?.venue && g.venue.address === address);
+  const v = g.venue, slot = natural(g.slot), next = natural(g.quoteSlot), epoch = natural(g.epoch);
+  check(slot >= natural(v.lastSlot) && next === slot + 1n && natural(g.epochSlots) > 0n && epoch === next / BigInt(g.epochSlots));
+  const fee = natural(v.feePerShareQ62, 128), inc = natural(g.rewardPerShareQ62, 128);
+  check(natural(v.rewardPerShareQ62, 128) <= inc && natural(v.reward_per_share_x64, 130) === BigInt(v.rewardPerShareQ62) * 4n);
+  check(natural(g.reward_per_share_x64, 130) === inc * 4n);
+  for (const value of [v.reward, v.quote, v.base, v.lotSize, v.dreggAsset, g.feePot, g.rewardPot, g.target,
+    g.proverPot, g.proverPerWeight, g.keeperCap, g.keeperPot, g.compileBps, g.keeperBps]) natural(value);
+  natural(v.lockedReward, 128);
+  natural(v.lockedDregg, 128);
+  const room = min(sub(natural(g.epochCap), natural(g.spent)), sub(natural(g.endowment), natural(g.reserveFloor)));
+  check(natural(g.room) === room && natural(g.liquidityPerSlot) <= room);
+  check(Array.isArray(g.cohorts) && g.cohorts.length <= 1024 && new Set(g.cohorts.map(c => c.epoch)).size === g.cohorts.length);
+  let depth = 0n;
+  for (const c of g.cohorts) {
+    check(natural(c.epoch) <= epoch && natural(c.shares) > 0n);
+    natural(c.asset);
+    check(natural(c.feeStartQ62, 128) <= fee && natural(c.rewardStartQ62, 128) <= inc);
+    depth += BigInt(c.shares);
+  }
+  check(depth === natural(v.totalShares));
+  check(Array.isArray(g.feeds) && g.feeds.length <= 8);
+  for (const f of g.feeds) {
+    check(["Ledger", "EVM", "Solana"].includes(f.source.kind) && typeof f.source.chain === "string" && typeof f.source.account === "string");
+    const stale = natural(f.stale), block = natural(f.block), tip = f.finalizedTip === null ? null : natural(f.finalizedTip);
+    const grace = natural(f.grace), rate = natural(f.perSlot), cap = natural(f.cap), scale = natural(f.slotsPerBlock);
+    const price = (age: bigint) => min(cap, rate * sub(age, grace));
+    check(stale === sub(next, natural(f.clock)) && scale > 0n && natural(f.fullRefresh) === min(room, price(stale)));
+    if (f.claimable !== null) check(tip !== null && tip > block &&
+      natural(f.claimable) === min(room, price(stale) - price(sub(stale, (tip - block) * scale))));
+  }
+  const { position: p, relayer: r } = g;
+  if (p) {
+    const n = natural(p.shares), c = g.cohorts.find(c => c.epoch === p.epoch);
+    check(!!c && n > 0n && n <= BigInt(c.shares) && request.position?.shares === n && request.position.epoch === natural(p.epoch));
+    check(p.unlocked === (BigInt(p.epoch) < epoch));
+    check(natural(p.fees) === n * (fee - BigInt(c!.feeStartQ62)) >> 62n);
+    check(natural(p.patronage) === n * (inc - BigInt(c!.rewardStartQ62)) >> 62n);
+    check(p.claimableFees === (p.unlocked ? p.fees : "0") && p.claimableReward === (p.unlocked ? p.patronage : "0"));
+    natural(p.baseLots); natural(p.quote);
+    for (const claim of p.claims) { natural(claim.asset); natural(claim.amount); }
+  } else check(p === null && !request.position);
+  if (r) {
+    const f = g.feeds[r.feed];
+    check(!!f && request.tip?.feed === r.feed && request.tip.block === natural(r.block) &&
+      r.block === f.finalizedTip && f.claimable !== null && r.amount === f.claimable);
+  } else check(r === null && !request.tip);
+  return g;
 }

@@ -16,6 +16,9 @@
 //!    when contract offers (`offers.json` + `.zolean` certificates) are provided and no open
 //!    funded contract exists yet, creates and funds one idempotently.
 
+#[path = "market_seed.rs"]
+pub(crate) mod market_seed;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -188,6 +191,8 @@ pub struct MarketsSeedReport {
     pub claims_markets: usize,
     pub scoring_dealers: usize,
     pub dark_ladder_bins: usize,
+    pub autopoietic_venues: usize,
+    pub polytope_covers: usize,
     pub hall_goods: usize,
 }
 
@@ -737,6 +742,7 @@ impl Seeder {
 
         let markets_enabled = network["markets"] == Value::Bool(true);
         let (mut books, mut claims_markets, mut scoring_dealers, mut dark_ladder_bins, mut hall_goods) = (0, 0, 0, 0, 0);
+        let (mut autopoietic_venues, mut polytope_covers) = (0, 0);
         if markets_enabled {
             let m = self.ask("/markets", None)?;
             if !m.is_null() {
@@ -746,6 +752,12 @@ impl Seeder {
                     scoring_dealers = claims.iter().filter(|c| c["dealer"].is_object()).count();
                 }
                 dark_ladder_bins = m["darkLadder"]["bins"].as_array().map_or(0, Vec::len);
+                autopoietic_venues = m["autopoieticVenues"].as_array().ok_or("no venue list")?.len();
+                polytope_covers = m["polytopeCovers"].as_array().ok_or("no portfolio covers field")?.len();
+                if autopoietic_venues == 0 || dark_ladder_bins == 0 || !m["claims"].as_array().is_some_and(|cs|
+                    cs.iter().any(|c| c["dealer"]["nurbsDensity"].as_array().is_some_and(|a| !a.is_empty()))) {
+                    return Err("expected a funded venue, ladder depth and Q62 spline dealer on the demo network".into());
+                }
                 hall_goods = m["hall"]["market"]["goods"].as_array().map_or(0, Vec::len);
             }
         }
@@ -765,6 +777,8 @@ impl Seeder {
             claims_markets,
             scoring_dealers,
             dark_ladder_bins,
+            autopoietic_venues,
+            polytope_covers,
             hall_goods,
         })
     }
@@ -1364,6 +1378,15 @@ impl Seeder {
     }
 }
 
+/// A local demo cohort can run the markets alone, without the credential and order demos.
+pub(crate) fn seed_local_markets(dir: &Path) -> Result<MarketsSeedReport, String> {
+    let args = SeedDemoArgs::for_localnet(dir);
+    let seeder = Seeder::open(&dir.join("network.toml"), &args.payer_key, Duration::from_secs(args.patience_s))?;
+    seeder.certified()?;
+    seeder.seed_markets(dir)?;
+    seeder.verify_markets(&seeder.ask("/network", None)?)
+}
+
 /// Idempotently seed a live Solana² network so every visitor surface is populated.
 pub fn seed_demo(args: &SeedDemoArgs) -> Result<SeedReport, String> {
     let manifest_path = args
@@ -1382,9 +1405,10 @@ pub fn seed_demo(args: &SeedDemoArgs) -> Result<SeedReport, String> {
         .unwrap_or("unknown")
         .to_string();
 
+    seeder.seed_markets(&args.dir)?;
+    let markets = seeder.verify_markets(&network)?;
     let (credentials, holder) = seeder.seed_credentials(&args.dir, &network)?;
     let agent = seeder.seed_agent(&args.dir, &network, args.agent_lamports, args.no_agent)?;
-    let markets = seeder.verify_markets(&network)?;
     let flow_maker = seeder.seed_flow_maker(
         &args.dir,
         &network,

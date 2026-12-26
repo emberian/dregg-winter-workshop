@@ -1786,3 +1786,52 @@ fn a_dead_committee_sends_the_accounts_home() {
     println!("out of a dead network: a counter for {landed} units, one that no batch took in for {back}, a wallet's lamports for {paid}");
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");
 }
+
+/// Exercise the same gateway and seeder used by a committee Playground.
+#[test]
+fn seeded_market_http_gauge_and_bounties() {
+    use solana_squared_node::demo_seed::{SeedDemoArgs, seed_demo};
+    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let mut args = SeedDemoArgs::for_localnet(&n.of.dir);
+    args.no_agent = true;
+    args.seed_flow_maker = false;
+    let report = seed_demo(&args).unwrap().markets;
+    assert_eq!((report.autopoietic_venues, report.polytope_covers), (1, 1));
+    assert!(report.scoring_dealers > 0 && report.dark_ladder_bins > 0);
+    let get = |path| ask("GET", &format!("{}{path}", n.gateway), None).unwrap();
+    let markets = get("/markets");
+    let claims = get("/claims");
+    assert!(claims["claims"].as_array().unwrap().iter().any(|m|
+        m["dealer"]["nurbsDensity"].as_array().is_some_and(|v| !v.is_empty())));
+    assert_eq!(markets["polytopeCovers"], claims["polytopeCovers"]);
+    assert_eq!(markets["darkLadder"]["backed"], true);
+    let v = &markets["autopoieticVenues"][0];
+    let mut q = json!({"venue": "autopoietic_venue", "address": v["address"]});
+    let gauge = n.post("/markets/quote", &q).unwrap();
+    assert_eq!(&gauge["venue"], v);
+    assert!(gauge["opening"].is_null());
+    q["position"] = json!({"epoch": num(&gauge["cohorts"][0]["epoch"]), "shares": 32});
+    let out = n.post("/markets/quote", &q).unwrap();
+    assert!(num(&out["position"]["claimableReward"]) > 0);
+    assert!(num(&out["position"]["claimableFees"]) > 0);
+    assert!(num(&out["feeds"][0]["claimable"]) > 0);
+    q["tip"] = json!({"feed": 0, "block": num(&out["feeds"][0]["finalizedTip"])});
+    let specific = n.post("/markets/quote", &q).unwrap();
+    assert_eq!(specific["relayer"]["amount"], specific["feeds"][0]["claimable"]);
+    assert_eq!(num(&specific["relayer"]["block"]), num(&q["tip"]["block"]));
+    // A stale request must never receive a quote for a different block.
+    q["tip"] = json!({"feed": 0, "block": 0});
+    assert!(n.post("/markets/quote", &q).is_err());
+    q["tip"] = Value::Null;
+    q["position"]["shares"] = json!(65);
+    assert!(n.post("/markets/quote", &q).is_err());
+    let house = solana_squared_node::markets::holding(&addr(&n.key("house.key")), 0);
+    let house_account = || ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(&house)), None).unwrap()["account_hex"].clone();
+    let paid = house_account();
+    assert!(paid.is_string());
+    assert_eq!(seed_demo(&args).unwrap().markets, report);
+    let again = get("/markets");
+    assert_eq!(again["autopoieticVenues"][0], *v);
+    assert_eq!(again["polytopeCovers"], markets["polytopeCovers"]);
+    assert_eq!(house_account(), paid);
+}

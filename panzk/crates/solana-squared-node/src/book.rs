@@ -230,6 +230,8 @@ pub struct Env {
     pub doors: Option<DoorsEnv>,
     /// The other venues, and the key of their house where this node has it.
     pub markets: Option<MarketsEnv>,
+    /// Step asset id of the network’s bond mint.
+    pub dregg_asset: u64,
     pub house: Option<SigningKey>,
     /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: an action leaves nothing, or what L1 can be shown
     /// ([`Self::shows`]).
@@ -337,6 +339,7 @@ impl Env {
                 Some(c) => Some(DoorsEnv::of(c, &of.instance(), PoolEnv::of(m)?.map(|p| p.notes).as_ref())?),
                 None => None,
             },
+            dregg_asset: panzk_zkvm::solana_squared::step::asset_of(&short(&solana_key(&m.dregg_mint()?))),
             markets: m.genesis_markets.as_ref().map(|c| MarketsEnv::of(c).map(|e| MarketsEnv { inst: of.instance(), ..e })).transpose()?,
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,

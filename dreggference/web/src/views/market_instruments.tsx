@@ -27,6 +27,7 @@ export function MarketInstruments(p: Desk) {
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>
       <Show when={market()} fallback={<Ladder desk={p} />}>{m => <Dealer desk={p} market={m()} />}</Show>
       <div class="stack">
+        <LiveGauge desk={p} />
         <FeedPanel desk={p} />
         <Show when={p.claim}><Margin desk={p} /></Show>
       </div>
@@ -294,6 +295,9 @@ export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean 
       <Facts of={[["Liability paid", sol(v().liabilityOwed!)], ["Refund", sol(v().excessCollateralRefund!)],
         ["Extra returned", sol(v().extraLamportsReturned!)]]} />
     </Show>
+    <Show when={!v().settled && v().paidAlone}>{side =>
+      <p class="fine">{side() === "claim" ? "The claim was paid. Only the refund remains." : "The refund was paid. Only the claim remains."}</p>
+    }</Show>
     <Show when={!v().settled && v().needsOpening}><p class="fine">Settlement requires the original coefficients, prompt setting and salt.</p></Show>
     <Show when={v().settled === false && v().needsOpening === false}>
       <Go of={quote} name="Preview settlement" quiet disabled={v().markets.some(a => !p.desk.all.claims.find(m => m.of.address === a)?.outcome)} />
@@ -365,6 +369,95 @@ function Margin(p: { desk: Desk }) {
   </Panel>;
 }
 
+function LiveGauge(p: { desk: Desk }) {
+  const [selected, select] = createSignal("");
+  const [epoch, setEpoch] = createSignal("");
+  const [shares, setShares] = createSignal("1");
+  const venues = () => p.desk.all.autopoieticVenues ?? [];
+  const address = () => selected() || venues()[0]?.address;
+  const context = createMemo(() => {
+    const at = address();
+    return at && venues().some(v => v.address === at)
+      ? { address: at, slot: p.desk.all.slot, url: p.desk.chain.url() } : undefined;
+  });
+  const [live, { refetch }] = createResource(context, async key => {
+    try {
+      const g = await new MarketClient(p.desk.chain.node()).gauge(key.address);
+      if (BigInt(g.slot) < BigInt(key.slot)) throw new Error("The quote is behind the market snapshot.");
+      return { key, result: g };
+    } catch (e) { return { key, result: { error: said(e) } }; }
+  });
+  const result = () => live.latest?.key === context() ? live.latest?.result : undefined;
+  const gauge = () => good(result());
+  const cohort = () => epoch() || gauge()?.cohorts[0]?.epoch;
+  const request = createMemo(() => {
+    const g = gauge(), c = cohort();
+    if (!g || !c) return;
+    const row = g.cohorts.find(x => x.epoch === c);
+    return attempt(() => {
+      if (!row) throw new Error("Select a current cohort.");
+      const n = uint(shares(), BigInt(row.shares));
+      if (!n) throw new Error("Enter a positive share count.");
+      return { address: g.venue.address, slot: g.slot, epoch: BigInt(c), shares: n };
+    });
+  });
+  const [exit] = createResource(() => good(request()), async key => {
+    try {
+      // A typing pause avoids sending a request for every digit. A new
+      // snapshot invalidates both the request and any displayed quote.
+      await new Promise(resolve => setTimeout(resolve, 250));
+      if (good(request()) !== key) return;
+      const g = await new MarketClient(p.desk.chain.node()).gauge(key.address, { position: { epoch: key.epoch, shares: key.shares } });
+      if (BigInt(g.slot) < BigInt(key.slot)) throw new Error("The quote is behind the market snapshot.");
+      return { key, result: g };
+    } catch (e) { return { key, result: { error: said(e) } }; }
+  });
+  const quote = () => exit()?.key === good(request()) ? exit()?.result : undefined;
+  const fmt = (s: string) => count(BigInt(s));
+  return <Panel title="Liquidity rewards" side={<button type="button" class="text" disabled={live.loading} onClick={() => void refetch()}>Refresh</button>}>
+    <Show when={venues().length} fallback={<p class="empty">{p.desk.all.autopoieticVenues
+      ? "No self-funding venues have opened here." : "This node does not publish venue gauges."}</p>}>
+      <Show when={venues().length > 1 || !context()}>
+        <label class="field">Venue<select value={address()} onChange={e => { select(e.currentTarget.value); setEpoch(""); setShares("1"); }}>
+          <For each={venues()}>{v => <option value={v.address}>{short(base58(v.address))} · assets {v.base} / {v.quote}</option>}</For>
+        </select></label>
+      </Show>
+      <Show when={live.loading}><p role="status">Updating the gauge…</p></Show>
+      <Show when={bad(result())}>{e => <p role="alert">{e()}</p>}</Show>
+      <Show when={gauge()}>{g => <>
+        <Facts of={[["Venue", <Copy text={base58(g().venue.address)} what="venue address" />],
+          ["Shares", fmt(g().venue.totalShares)], ["Locked $DREGG", fmt(g().venue.lockedDregg) + " units"],
+          ["Reward asset", g().venue.reward], ["Locked in reward asset", fmt(g().venue.lockedReward)],
+          ["Quote asset", g().venue.quote], ["Next slot", fmt(g().quoteSlot)],
+          ["LP fees / rewards", fmt(g().feePot) + " / " + fmt(g().rewardPot)],
+          ["Rewards per share × 2⁶⁴", <Copy text={g().reward_per_share_x64} what="reward accumulator" />],
+          ["Reward budget left", fmt(g().room)], ["Liquidity per slot", fmt(g().liquidityPerSlot)],
+          ["Prover per weight saved", fmt(g().proverPerWeight)], ["Batch keeper limit", fmt(g().keeperCap)]]} />
+        <p class="fine">Fees, prover and keeper payments use quote units. Liquidity and feed rewards share one reward budget. Each quote assumes it goes first in the next slot.</p>
+        <For each={g().feeds}>{f => <p>{f.source.kind} · {short(f.source.account)} · head {fmt(f.block)}
+          {f.finalizedTip === null ? " · waiting for finality" : " · finalized " + fmt(f.finalizedTip)}
+          {f.claimable === null ? " · no payable update" : " · " + fmt(f.claimable) + " units for proof of this tip"}
+          {" · up to " + fmt(f.fullRefresh) + " for a full refresh"}</p>}</For>
+        <Show when={g().cohorts.length}>
+          <label class="field">LP cohort<select value={cohort()} onChange={e => setEpoch(e.currentTarget.value)}>
+            <For each={g().cohorts}>{c => <option value={c.epoch}>Epoch {c.epoch} · {fmt(c.shares)} shares</option>}</For>
+          </select></label>
+          <Field name="Shares to redeem" numeric value={shares()} set={setShares}
+            help="The node sees the share count and epoch. This quote does not check ownership." />
+          <Show when={bad(request()) ?? bad(quote())}>{e => <p role="alert">{e()}</p>}</Show>
+          <Show when={exit.loading}><p role="status">Quoting shares…</p></Show>
+          <Show when={good(quote())}>{out => <Show when={out().position}>{x => <>
+            <p>{x().unlocked ? "Redeemable" : "Locked until the next epoch"} · slot {fmt(out().quoteSlot)}</p>
+            <Facts of={[["Base lots / quote units", fmt(x().baseLots) + " / " + fmt(x().quote)],
+              ["Claimable fees", fmt(x().claimableFees)], ["Claimable rewards", fmt(x().claimableReward)]]} />
+            <For each={x().claims}>{c => <p>Asset {c.asset} · {fmt(c.amount)} units</p>}</For>
+          </>}</Show>}</Show>
+        </Show>
+      </>}</Show>
+    </Show>
+  </Panel>;
+}
+
 function FeedPanel(p: { desk: Desk }) {
   const [raw, setRaw] = createSignal("");
   const [heads, { refetch }] = createResource(() => p.desk.chain.url(), async () => {
@@ -387,9 +480,12 @@ function FeedPanel(p: { desk: Desk }) {
           h.height === null ? "Waiting" : (h.kind === "Solana" ? "Slot " : "Block ") + count(h.height)])} />
       </Show>
     </Show>
-    <p class="fine">The node reports which chains it follows. It does not publish venue rewards or individual liquidity providers.</p>
-    <details><summary>Inspect a shielded LP gauge</summary>
-      <Field name="Exported AutopoieticLeg (hex)" area value={raw()} set={setRaw}
+    <details><summary>Inspect an offline venue export</summary>
+      <label class="field">Load a file locally<input type="file" accept=".json,.txt" onChange={async e => {
+        const file = e.currentTarget.files?.[0];
+        if (file) setRaw(await file.text());
+      }} /></label>
+      <Field name="Venue leg (hex or JSON with next_leg_hex or opening)" area value={raw()} set={setRaw}
         help="Reads the pre-trade snapshot locally. This does not verify a proof or establish a live balance." />
       <Show when={bad(snapshot()) ?? bad(status())}>{e => <p role="alert">{e()}</p>}</Show>
       <Show when={good(snapshot())}>{v => <>

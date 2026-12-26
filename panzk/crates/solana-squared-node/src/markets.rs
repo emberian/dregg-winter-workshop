@@ -19,7 +19,10 @@
 //! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account, from a purse that
 //! nothing else is paid from ([`MarketsEnv::gives`]).
 
+pub mod gauge;
 pub mod ranges;
+#[cfg(test)]
+mod gauge_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -502,6 +505,8 @@ pub struct Markets {
     pub dark_ladder_last: Option<(u64, LadderFlowClearResult)>,
     /// Verified cross-market `PolytopeMarginCert` covers accepted alongside separable `cover[m]`.
     pub polytope_covers: Vec<claims::PolytopeCoverRecord>,
+    /// Public books at the last accepted move of each self-funding venue.
+    pub venues: gauge::Openings,
     /// Queued collateralized root-system combinatorial orders awaiting clearing.
     pub root_orders: Vec<RootBookOrderRecord>,
     /// Most recent verified `RootSystemFlowBook` clearing batch.
@@ -525,6 +530,7 @@ impl Markets {
             dark_ladder: c.dark_ladder()?,
             dark_ladder_last: None,
             polytope_covers: vec![],
+            venues: BTreeMap::new(),
             root_orders: vec![],
             root_last: None,
         })
@@ -545,6 +551,7 @@ impl Markets {
             && waits.into_iter().all(|(n, x)| self.opened.get(n).is_some_and(|t| e.market().backs(&x.deposit, t).is_ok()));
         if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && ladder && opened && claims::holds(&self.claims, l)
             && self.polytope_covers.iter().all(|c| c.backed(l))
+            && self.venues.iter().all(|(home, leg)| gauge::backed(l, home, leg))
         {
             Ok(())
         } else {
@@ -596,10 +603,17 @@ impl Markets {
         // Old snapshots have no openings. Keep their bytes until the first new cover, and until a share is paid by itself.
         let extended = self.polytope_covers.iter().any(|c| c.position.is_some());
         let halves = self.polytope_covers.iter().any(|c| c.half.is_some());
-        w.u32(self.polytope_covers.len() as u32 | (u32::from(extended) << 31) | (u32::from(halves) << 30));
+        // Flags 31 and 30 mark cover openings and partial payments. Only
+        // set bit 29 when the optional public venue books follow both.
+        let flags = (u32::from(extended) << 31) | (u32::from(halves) << 30) | (u32::from(!self.venues.is_empty()) << 29);
+        w.u32(self.polytope_covers.len() as u32 | flags);
         self.polytope_covers.iter().for_each(|c| c.write(w, extended));
         if halves {
             self.polytope_covers.iter().for_each(|c| c.write_half(w));
+        }
+        if !self.venues.is_empty() {
+            w.u32(self.venues.len() as u32);
+            self.venues.values().for_each(|leg| w.bytes(&leg.to_bytes()));
         }
         // Markets are the final field in DeskState. Preserve the prior encoding until the first order.
         if self.root_orders.is_empty() && self.root_last.is_none() {
@@ -658,7 +672,7 @@ impl Markets {
             Some((seq, LadderFlowClearResult { cursor_before, cursor_after, net_quote_into_vault, net_base_out, cert }))
         })?;
         let header = r.u32()?;
-        let (count, halves) = (header & 0x3fff_ffff, header >> 30 & 1 != 0);
+        let (count, halves) = (header & 0x1fff_ffff, header >> 30 & 1 != 0);
         if count > claims::MOST_COVERS as u32 {
             return None;
         }
@@ -670,6 +684,7 @@ impl Markets {
                 return None;
             }
         }
+        let venues = if header & (1 << 29) != 0 { gauge::read(r)? } else { BTreeMap::new() };
         let has_orders = !r.is_empty();
         let count = if has_orders { r.u32()? } else { 0 };
         let (mut used, mut total) = (BTreeSet::new(), 0);
@@ -716,6 +731,7 @@ impl Markets {
             dark_ladder,
             dark_ladder_last,
             polytope_covers,
+            venues,
             root_orders,
             root_last,
         })
@@ -1013,11 +1029,11 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             match release.pays {
                 Pays::Both => b.u8(12),
                 Pays::First(side) => {
-                    b.u8(13);
+                    b.u8(14);
                     b.u8(side as u8);
                 }
                 Pays::Last { first } => {
-                    b.u8(13);
+                    b.u8(14);
                     b.u8(2 + first as u8);
                 }
             }
@@ -1057,6 +1073,7 @@ pub fn read_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     r.is_empty().then_some(p)
 }
 
+#[deny(unreachable_patterns)]
 fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
     let proof = |r: &mut BinReader<'_>| SemVmZkProof::from_bytes(r.slice(MOST)?);
     Some(match r.u8()? {
@@ -1098,7 +1115,12 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
-        tag @ (12 | 13) => {
+        // Early partial releases shared tag 13 with OwingPort. A framed
+        // cell is exactly two roots and one word. A cover alone is longer.
+        13 if r.0.len() == 32 + 8 + 32 => Proof::OwingPort(Box::new(panzk_zkvm::solana_squared::step::OwingPort {
+            home: r.root()?, kind: r.u64()?, owner: r.root()?,
+        })),
+        tag @ (12 | 13 | 14) => {
             use panzk_zkvm::solana_squared::polytope_margin::settlement::{Pays, Release, Side};
             let pays = if tag == 12 { Pays::Both } else {
                 let n = r.u8()?;
@@ -1114,9 +1136,6 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::PolytopeSettle(Box::new(Release { cover, position, pays }))
         }
         11 => Proof::PolytopeCover(panzk_zkvm::solana_squared::evidence::PolytopeEscrow { cover: r.root()?, posted: r.u64()? }),
-        13 => Proof::OwingPort(Box::new(panzk_zkvm::solana_squared::step::OwingPort {
-            home: r.root()?, kind: r.u64()?, owner: r.root()?,
-        })),
         10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         _ => return None,
     })
@@ -2151,6 +2170,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "resolved": m.resolved.iter().map(|r| resolution_json(e, r)).collect::<Vec<_>>(),
         },
         "claims": claims::view(env, m, next),
+        "autopoieticVenues": m.venues.iter().map(|entry| gauge::summary(env, &state.ledger, entry)).collect::<Vec<_>>(),
         "darkLadder": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
         "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
         "rootBook": {
@@ -2193,6 +2213,14 @@ pub enum MarketQuote {
     ScoringDealer { address: String, receive: Vec<u64>, deliver: Vec<u64> },
     /// Full next-slot signing payload for a dealer or LP move.
     BearerTrade { of: Box<claims::Act> },
+    /// Read one committed venue and project the next slot's alternative claims.
+    AutopoieticVenue {
+        address: String,
+        position: Option<gauge::Position>,
+        tip: Option<gauge::Tip>,
+        #[serde(default)]
+        opening: bool,
+    },
     /// Live reversible quote from the `DarkLadder` vault for a signed `delta_lots` sweep.
     DarkLadder { delta_lots: i64 },
     /// Quote required cash + source-good `DrgPool5Note` escrow terms for a root-system combinatorial order.
@@ -2256,6 +2284,8 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
         MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),
         MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(m, address, receive, deliver),
+        MarketQuote::AutopoieticVenue { address, position, tip, opening } =>
+            gauge::quote(env, m, &state.ledger, address, position.as_ref(), tip.as_ref(), *opening),
         MarketQuote::DarkLadder { delta_lots } => {
             let mut sim = m.dark_ladder.clone();
             let buy = (*delta_lots).max(0) as u64;

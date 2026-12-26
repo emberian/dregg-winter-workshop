@@ -1042,3 +1042,4 @@ keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests	light	-	
 studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 fable-q3-peer	panzk-zkvm	lib	-	solana_squared::polytope_margin::settlement:: solana_squared::polytope_margin::tests::settlement_uses	light	-	-
+solana-markets	solana-squared-node	test:multi_node_e2e	-	seeded_market_http_gauge_and_bounties	heavy	-	--nocapture --test-threads=1

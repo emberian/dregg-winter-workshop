@@ -965,11 +965,7 @@ pub fn quote_bearer(env: &Env, m: &Markets, ledger: &Ledger, act: &Act) -> Resul
             (BearerTrade::dealer(d, payer.account(env)?, receive, deliver)?.0, *salt, *fee)
         }
         Act::AutopoieticVenue { leg_hex, payer, salt, fee } => {
-            let mut watched = m.watched.clone();
-            watched.follow(ledger, None)?;
-            let mut seen = Seen::default();
-            seen.ledgers.insert(env.inst, watched.0);
-            m.chains.seen(&mut seen);
+            let seen = crate::markets::gauge::seen(m, ledger, env.inst)?;
             (BearerTrade::venue(env, &seen, ledger, slot, payer.account(env)?, leg_hex)?.0, *salt, *fee)
         }
         _ => return Err("expected a bearer trade".into()),
@@ -1369,8 +1365,10 @@ impl Work {
                 let paid = Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
                     signature: decode_hex_exact("a signature", signature_hex)? };
                 trade.execute(self, com, *salt, *fee, paid, Proof::AutopoieticVenue(Box::new(proof)))?;
-                return Ok(json!({ "home": hex::encode(address_of(&trade.home)), "next_leg_hex": hex::encode(next.to_bytes()),
-                    "depth": dec(next.before.vault.depth()), "feePot": dec(next.before.vault.fee_pot) }));
+                let result = json!({ "home": hex::encode(address_of(&trade.home)), "next_leg_hex": hex::encode(next.to_bytes()),
+                    "depth": dec(next.before.vault.depth()), "feePot": dec(next.before.vault.fee_pot) });
+                m.venues.insert(trade.home, std::sync::Arc::new(next));
+                return Ok(result);
             }
             Act::DealerTrade { market, receive, deliver, max_cost, min_payout, salt, payer, fee } => {
                 return self.dealer_trade(env, m, *market, receive, deliver, *max_cost, *min_payout, *salt, payer, *fee);

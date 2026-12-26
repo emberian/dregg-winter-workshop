@@ -102,6 +102,25 @@ solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --only 
 
 For a self-held account cover without explicit destinations (including older deposits), `needsOpening` is true. To open it, pass `--legacy position.json` with the original `salt`, `coef` and `prompt` for both commands. The HTTP equivalent is the `legacy` field. Older note deposits without a committed refund address cannot identify the wallet entitled to the refund.
 
+## Liquidity rewards and feed tips
+
+A committee network with markets publishes the same views under `/node` and a Playground mount such as `/play/node`. Each mount reads its own ledger. `GET /markets` lists the Q62 spline samples in `claims[].dealer.nurbsDensity`, reversible depth in `darkLadder.bins`, cash escrows in `polytopeCovers` and public venue summaries in `autopoieticVenues`. An empty venue list means none have opened. A missing list means the node predates the gauge API.
+
+Copy a venue's hex `address` from that list into a read-only `POST /markets/quote` request. For example, to price the redemption of three shares issued in epoch two, send
+
+```json
+{"venue":"autopoietic_venue","address":"<venue address>","position":{"epoch":2,"shares":3}}
+```
+
+Omit `position` to discover the available cohorts and feeds first. Add `"tip":{"feed":0,"block":123}` to check a particular finalized block. The feed index starts at zero. Amounts in the reply are decimal strings. No wallet, note opening or signature is needed. The node sees any epoch and quantity you enter.
+
+* `venue` describes the committed books at `slot`. `lockedDregg` counts the network bond mint, and `lockedReward` counts the configured reward asset. They can differ. The two Q62 sums track fees and rewards separately. The reward sum in `reward_per_share_x64` is the same value scaled by four.
+* The rest of the answer projects the first move at `quoteSlot`, after the epoch change and liquidity payment. A locked position has a value but zero claimable fees and rewards. Redemption also returns its share of base lots, quote reserves and any dealer claims. Ownership is checked when spending.
+* Each feed's `claimable` prices proof of its `finalizedTip`. It is null without a newer eligible tip. The `fullRefresh` cap can exceed the payment for the actual advance. Every update needs valid evidence. Liquidity and relayers draw on the same budget, so these independent quotes cannot be added together. The circuit prize is per unit of weight saved. The batch keeper payment is further limited by the trade's fee.
+* With `"opening":true`, the reply includes the public venue leg as hex for offline inspection. The standard view omits the circuit bytes.
+
+On a fresh committee Playground, `localnet up --demo` runs `seed-demo`. The local `--demo-cohort` option also seeds markets. Both use the generated house account to lock shares, endow the venue, trade and post a two-market cover. These are ordinary transactions in test funds. Rerunning the seeder checks the venue books and the balance at the escrow address before paying. Updating the page alone cannot upgrade a running Playground's node or recreate missing ledger accounts.
+
 ## From a program
 
 `GET /markets` has them under `claims`: each with its shape, its legs, what it asks and what it came to. `of` is what the account's key in the ledger is made of, so a client makes that key itself and compares (`Claims::key` in `dreggference/web/wallet-ext/wallet-wasm/src/claims.rs`).

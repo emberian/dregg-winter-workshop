@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // JSON adapters for solana-squared-node::{claims,markets}. Root is four little-endian u64s.
 import { Node, U64, actionJson, words, type DarkLadder, type LadderClear, type PolytopeCover, type ScoringDealer } from "../../wallet-ext/src/node.ts";
+import { readGauge, type GaugeRequest } from "./venue.ts";
 import { type DealerQuote, type Fill, Q62, uint } from "./q3_protocols.ts";
 
 type Receiver = { account: string } | { note: string };
@@ -113,6 +114,18 @@ export class MarketClient {
   markets() { return this.node.markets(); }
   claims() { return this.node.claims(); }
   chains() { return this.node.chains(); }
+  async gauge(address: string, request: GaugeRequest = {}) {
+    address = bytes(address, 32);
+    const { position, tip } = request;
+    if (position && !uint(position.shares)) throw new Error("Enter a positive share count.");
+    if (tip && (!Number.isInteger(tip.feed) || tip.feed < 0 || tip.feed >= 8)) throw new Error("Unknown feed.");
+    const reply = await this.node.marketQuote<unknown>({
+      venue: "autopoietic_venue", address,
+      ...(position && { position: { epoch: u(position.epoch), shares: u(position.shares) } }),
+      ...(tip && { tip: { feed: tip.feed, block: u(tip.block) } }),
+    });
+    return readGauge(reply, address, request);
+  }
   dealer(address: string, fill: Fill) {
     return this.node.marketQuote<DealerQuote>({ venue: "scoring_dealer", address: bytes(address, 32), ...quantities(fill) });
   }

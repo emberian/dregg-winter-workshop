@@ -92,6 +92,7 @@ export type Markets = {
   books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
   claims: ClaimMarket[];
   darkLadder?: DarkLadder;
+  autopoieticVenues?: VenueSummary[];
   polytopeCovers?: PolytopeCover[];
   hall: {
     address: string; stores: string[]; market: { goods: { asset: string; name: string }[]; level: string; levels: number; most: string; start: string; open: string; clear: string };
@@ -103,6 +104,11 @@ export type Markets = {
 export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
   sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
 /** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
+export type VenueSummary = {
+  address: string; base: string; lotSize: string; quote: string; reward: string; lockedReward: string;
+  dreggAsset: string; lockedDregg: string; totalShares: string; lastSlot: string;
+  feePerShareQ62: string; rewardPerShareQ62: string; reward_per_share_x64: string;
+};
 export type ScoringDealer = {
   address: string; keyless: true; b: string; cash: string; subsidy: string; potential: string; inventory: string[];
   kappaBps: string; kappaPrimeBps: string; stateCount: number; trades: string; feesCollected: string;
@@ -125,6 +131,7 @@ export type PolytopeCover = {
   savings: string; bandsSets: string | null; bands4Proven: boolean; certDigest: string;
   // Settlement-aware nodes retain the original posted amount after release.
   positionHex?: string; lockedLamports?: string; settled?: boolean; needsOpening?: boolean;
+  paidAlone?: "claim" | "refund" | null;
   liabilityOwed?: string | null; excessCollateralRefund?: string | null; extraLamportsReturned?: string;
 };
 export type ClaimsSnapshot = { slot: string; claims: ClaimMarket[]; polytopeCovers: PolytopeCover[] };

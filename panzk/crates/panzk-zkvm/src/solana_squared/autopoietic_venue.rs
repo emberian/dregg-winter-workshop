@@ -215,6 +215,25 @@ pub struct VenueKey {
     pub number: u64,
 }
 
+/// `c = a + b` without carries, by way of a word of its own.
+/// The redundant copy gives the demo's circuit bounty a real improvement.
+pub fn demo_kernel() -> (Vec<u8>, Vec<u8>) {
+    use dsig_slab::word_ops::ShiftOp;
+    use super::bounty_hunter::{Circuit, Def, Form, Kind, Order, Row};
+
+    let mut empty = b"SLBC".to_vec();
+    empty.extend([1u32, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()));
+    let is = |x: u32, of: &[u32]| {
+        let terms = std::iter::once(x).chain(of.iter().copied()).map(|w| (w, ShiftOp::Id)).collect();
+        Row([Form::default(), Form::default(), Form { k: 0, terms }])
+    };
+    let mut c = Circuit::decode(&empty).expect("empty SLBC v1");
+    (c.words, c.public, c.rows) = (4, vec![0, 1, 2], vec![is(3, &[0, 1]), is(2, &[3])]);
+    let word = |x, row| Def::Word { kind: Kind::Row, x, row };
+    let order = Order { inputs: vec![(0, 0), (1, 1)], defs: vec![word(3, 0), word(2, 1)] };
+    (c.encode(), order.encode(&c))
+}
+
 /// What a circuit and its order are called in the venue's state.
 pub fn kernel_digest(slbc: &[u8], slrn: &[u8]) -> Digest {
     digest50(b"solana-squared.autopoietic-venue.kernel/v1", &[slbc, slrn])
@@ -682,6 +701,24 @@ impl AutopoieticVenue {
         }
     }
 
+    /// The evidence required and the exact payment for a tip at the gauge's
+    /// last slot. To price a future slot, first take that slot's TickGauge
+    /// step, which pays liquidity and updates the remaining epoch budget.
+    pub fn relayer_quote(&self, key: &VenueKey, feed: usize, block: u64, here: &Root, seen: &Seen) -> Result<(Rule, u64), String> {
+        let g = &self.gauge;
+        let (f, h) = key.feeds.get(feed).zip(g.heads.get(feed)).ok_or("no such feed")?;
+        let blocks = block.checked_sub(h.block).filter(|n| *n != 0).ok_or("no newer than what is known")?;
+        let tip = seen.finalized_tip(&f.feed, here).ok_or("this receiver does not have a finalized tip for the feed")?;
+        if block != tip {
+            return Err("not the feed's current finalized tip".into());
+        }
+        let rule = Rule::Path(Path { feed: f.feed.clone(), read: Read::Whole(Bits::word(0)), window: Window::at(block), stat: Stat::Last });
+        if !rule.sound() {
+            return Err("a block that no rule asks".into());
+        }
+        Ok((rule, f.pay(g.last_slot.saturating_sub(h.clock), blocks).min(g.room(key))))
+    }
+
     /// What the shares earned of the endowment since the last move. It comes first in every move, so whoever comes now has nothing of what was earned before.
     fn touch(&mut self, key: &VenueKey, slot: u64) -> Result<(), String> {
         let g = &mut self.gauge;
@@ -800,18 +837,8 @@ impl AutopoieticVenue {
             }
             AutopoieticMove::ClaimRelayerBounty { feed, block, shown } => {
                 let i = *feed as usize;
-                let (f, h) = key.feeds.get(i).zip(s.gauge.heads.get(i).copied()).ok_or("no such feed")?;
-                let blocks = block.checked_sub(h.block).filter(|n| *n != 0).ok_or("no newer than what is known")?;
-                let tip = seen.finalized_tip(&f.feed, here).ok_or("this receiver does not have a finalized tip for the feed")?;
-                if *block != tip {
-                    return Err("not the feed's current finalized tip".into());
-                }
-                let rule = Rule::Path(Path { feed: f.feed.clone(), read: Read::Whole(Bits::word(0)), window: Window::at(*block), stat: Stat::Last });
-                if !rule.sound() {
-                    return Err("a block that no rule asks".into());
-                }
-                let value = *shown.shows(&rule, here, seen)?.get(&(f.feed.clone(), *block)).ok_or("evidence of another block")?;
-                let pay = f.pay(slot.saturating_sub(h.clock), blocks).min(s.gauge.room(key));
+                let (rule, pay) = s.relayer_quote(key, i, *block, here, seen)?;
+                let value = *shown.shows(&rule, here, seen)?.get(&(key.feeds[i].feed.clone(), *block)).ok_or("evidence of another block")?;
                 s.gauge.give(pay)?;
                 s.gauge.heads[i] = Head { block: *block, clock: slot, value };
                 bump(&mut moved, key.reward, -i128::from(pay));

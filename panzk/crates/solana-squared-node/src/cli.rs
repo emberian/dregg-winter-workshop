@@ -833,6 +833,14 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     println!("{:<14} {}", p.name, p.url);
                 }
                 println!("stop it with: solana-squared localnet down --dir {}", net.dir.display());
+                // A local cohort also needs the funded positions. It does
+                // not request the rest of --demo (enrollment and orders).
+                if options.demo_cohort && !demo && !on_cluster && net.manifest.genesis_markets.is_some() {
+                    match crate::demo_seed::seed_local_markets(&net.dir) {
+                        Ok(report) => println!("demo-markets   {}", serde_json::to_string(&report).unwrap_or_default()),
+                        Err(e) => eprintln!("demo-markets: {e}"),
+                    }
+                }
                 if demo && !on_cluster {
                     let mut seed_args = crate::demo_seed::SeedDemoArgs::for_localnet(&net.dir);
                     seed_args.no_agent = no_agent;

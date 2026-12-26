@@ -100,6 +100,7 @@ test("Followed bytes, a venue's fee and stale-feed caps, and public guardian sta
   const state = cat(words(0, 0, 0, 0), bytes(0, 1), u32(0), bytes(0), words(0, 0, 95, 0, 0, 0, 0, 30, 10, 5),
     u32(1), words(120, 10), bytes(1), u32(0), u32(0), bytes(7, 1));
   const venue = venueSnapshot(hex(cat(blob(key), state)));
+  assert.deepEqual(venueSnapshot(JSON.stringify({ ok: { opening: hex(cat(blob(key), state)) } })), venue);
   assert.equal(venue.key.lpBps, 9375n);
   assert.equal(gaugeAt(venue, 11n).feeds[0].bounty, 0n);
   assert.equal(gaugeAt(venue, 20n).feeds[0].bounty, 70n);
@@ -181,4 +182,84 @@ test("margin destinations survive posting and settlement uses one receipt per ac
   await api.settle(plan, [{ publicKey, signature }]);
   assert.deepEqual(log[3], { act: "claims", of: { do: "polytope_settle", escrow_hex: escrow,
     receipts: [{ signer_pubkey_hex: publicKey, signature_hex: signature }] } });
+});
+
+function publicGauge() {
+  const venue = {
+    address: repeat(7), lastSlot: "12", base: "7", lotSize: "100", quote: "0", reward: "7",
+    dreggAsset: "7", lockedDregg: "9007199254740993", lockedReward: "9007199254740993", totalShares: "10",
+    feePerShareQ62: String(2n * Q62), rewardPerShareQ62: String(Q62), reward_per_share_x64: String(Q62 * 4n),
+  };
+  return {
+    venue, slot: "14", quoteSlot: "15", epoch: "3", epochSlots: "5", rewardPerShareQ62: String(Q62 * 3n),
+    reward_per_share_x64: String(Q62 * 12n), feePot: "20", rewardPot: "30", endowment: "60", spent: "20",
+    epochCap: "90", reserveFloor: "10", room: "50", target: "20", liquidityPerSlot: "5",
+    proverPerWeight: "1", proverPot: "3", keeperCap: "7", keeperPot: "10", compileBps: "300", keeperBps: "500",
+    cohorts: [{ epoch: "2", shares: "10", asset: "42", feeStartQ62: "0", rewardStartQ62: String(Q62 / 2n) }],
+    feeds: [{ source: { kind: "EVM", chain: "8453", account: repeat(5, 20) }, block: "9007199254740992",
+      clock: "7", stale: "8", grace: "2", perSlot: "10", cap: "55", slotsPerBlock: "2",
+      fullRefresh: "50", finalizedTip: "9007199254740993", claimable: "15" }],
+    position: null, relayer: null,
+  };
+}
+
+test("both public mounts discover spline, ladder, cover and venue and quote via the read-only route", async t => {
+  const { venue } = publicGauge();
+  const curve = { degree: 1, knots: ["0", "0", "3", "3"], step: "1" };
+  const of = { ...terms, shape: { curve }, address: repeat(9) };
+  const { samples } = dealerGrid(of);
+  const dealer = { keyless: true, pricesQ62: [String(Q62 / 2n), String(Q62 / 2n)],
+    nurbsDensity: samples.map(s => ({ x: String(s.x), basisQ62: s.basis.map(String), densityQ62: String(Q62 / 2n) })) };
+  const markets = { slot: "14", claims: [{ of, dealer }], autopoieticVenues: [venue],
+    darkLadder: { backed: true, bins: [{ price: "20", filledLots: "2", openLots: "3", totalLots: "5" }] },
+    polytopeCovers: [{ settled: false, posted: "30", lockedLamports: "30" }] };
+  const mounts = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    mounts.push(path);
+    if (path.endsWith("/markets")) return Response.json({ ok: markets });
+    assert.ok(path.endsWith("/markets/quote"));
+    assert.equal(init.method, "POST");
+    assert.equal(init.credentials, "omit");
+    const g = publicGauge();
+    if (init.body.includes('"position"')) {
+      assert.equal(init.body, '{"venue":"autopoietic_venue","address":"' + venue.address +
+        '","position":{"epoch":2,"shares":3},"tip":{"feed":0,"block":9007199254740993}}');
+      g.position = { epoch: "2", shares: "3", unlocked: true, baseLots: "2", quote: "20", fees: "6", patronage: "7",
+        claimableFees: "6", claimableReward: "7", claims: [] };
+      g.relayer = { feed: 0, block: "9007199254740993", amount: "15" };
+    }
+    return Response.json({ ok: g });
+  });
+  for (const prefix of ["/node", "/play/node"]) {
+    const api = new MarketClient(new Node("https://localhost" + prefix));
+    const m = await api.markets();
+    const claim = m.claims[0];
+    assert.deepEqual(dealerGrid(claim.of).samples.map(s => s.basis), claim.dealer.nurbsDensity.map(d => d.basisQ62.map(BigInt)));
+    const [bin] = m.darkLadder.bins;
+    assert.equal(BigInt(bin.filledLots) + BigInt(bin.openLots), BigInt(bin.totalLots));
+    assert.equal(m.polytopeCovers[0].lockedLamports, "30");
+    const g = await api.gauge(m.autopoieticVenues[0].address);
+    assert.equal(g.venue.lockedDregg, "9007199254740993");
+    assert.equal(g.feeds[0].claimable, "15");
+    const out = await api.gauge(g.venue.address, { position: { epoch: 2n, shares: 3n }, tip: { feed: 0, block: 9007199254740993n } });
+    assert.deepEqual([out.position.claimableReward, out.position.claimableFees, out.relayer.amount], ["7", "6", "15"]);
+    assert.deepEqual(mounts.splice(0), [prefix + "/markets", prefix + "/markets/quote", prefix + "/markets/quote"]);
+  }
+});
+
+test("the gauge rejects rounded numbers, wrong cohorts, stale tips and incorrect epoch or Q62 arithmetic", async () => {
+  const node = new Node("https://localhost"), api = new MarketClient(node), { address } = publicGauge().venue;
+  for (const corrupt of [
+    g => g.venue.address = repeat(8), g => g.venue.lockedDregg = 100, g => g.epoch = "2",
+    g => g.reward_per_share_x64 = "3", g => g.cohorts[0].shares = "9", g => g.cohorts[0].epoch = "4",
+    g => g.feeds[0].claimable = "50", g => g.feeds[0].finalizedTip = g.feeds[0].block, g => g.room = "70",
+  ]) {
+    node.marketQuote = async () => { const g = publicGauge(); corrupt(g); return g; };
+    await assert.rejects(api.gauge(address));
+  }
+  node.marketQuote = async () => publicGauge();
+  await assert.rejects(api.gauge(address, { tip: { feed: 0, block: 12n } }));
+  await assert.rejects(api.gauge(address, { position: { epoch: 2n, shares: 3n } }));
+  await assert.rejects(api.gauge(address, { position: { epoch: 2n, shares: 0n } }));
 });
