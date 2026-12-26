@@ -76,6 +76,43 @@ use panzk_zkvm::solana_squared::step::fold::{Child, Told};
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
 
+/// Keep proof traffic below half a public part. Always allow a pair to try
+/// the draft's hard byte bound, since a single order cannot open. After a
+/// miss halve the number actually attempted. Recover only on a flow seal.
+#[derive(Clone, Copy)]
+struct FlowLimit(usize);
+
+impl FlowLimit {
+    const FULL: Self = Self(MOST_WAITING);
+    const BYTES: usize = crate::book::MOST_ITEMS / 2;
+
+    fn missed(&mut self, n: usize) {
+        if n >= crate::inputs::LEAST_ORDERS {
+            self.0 = self.0.min((n / 2).max(crate::inputs::LEAST_ORDERS));
+        }
+    }
+
+    fn sealed(&mut self, n: usize) {
+        if n >= crate::inputs::LEAST_ORDERS {
+            self.0 = (self.0 * 2).min(Self::FULL.0);
+        }
+    }
+
+    fn fits(self, draft: &Draft, action: &MempoolAction) -> bool {
+        fn bulk(a: &MempoolAction) -> Option<usize> {
+            let MempoolAction::FlowCurveOrder { spend_wire_hex, flow_ciphertext_wire_hex, flow_admit_hex, admission_hex, .. } = a else { return None };
+            Some(spend_wire_hex.len() + flow_ciphertext_wire_hex.len() + flow_admit_hex.as_ref().map_or(0, String::len) + admission_hex.as_ref().map_or(0, String::len))
+        }
+        let Some(next) = bulk(action) else { return true };
+        let (n, bytes) = draft.items().iter().filter_map(|i| bulk(&i.action)).fold((0, next), |(n, sum), size| (n + 1, sum + size));
+        n < crate::inputs::LEAST_ORDERS || n < self.0 && bytes <= Self::BYTES
+    }
+}
+
+fn needs_seal(a: &MempoolAction) -> bool {
+    matches!(a, MempoolAction::FlowCurveOrder { .. } | MempoolAction::SealedGgEnvelope { .. })
+}
+
 /// Actions whose proofs are being checked, at most. The others wait in the queue.
 const MOST_CHECKING: usize = 64;
 /// Batches sequenced and not settled, at most.
@@ -578,6 +615,7 @@ pub(super) struct Sequencer {
     /// The intents of the head's window that this node has, in its order, and the pool's reserves at which none of them is filled.
     window: Vec<MempoolAction>,
     tried: Option<[u64; 2]>,
+    flow_limit: FlowLimit,
     thoughts: crate::agent::Thoughts,
     reservations: Vec<Reservation>,
     /// Who was given one and is not told yet, for the log has it first; and those that the log had when this started, until the batch that is to name them is the next.
@@ -910,6 +948,7 @@ impl Sequencer {
             waiting: vec![],
             window,
             tried: None,
+            flow_limit: FlowLimit::FULL,
             thoughts: crate::agent::Thoughts::default(),
             reservations: vec![],
             granted: vec![],
@@ -1151,8 +1190,8 @@ impl Sequencer {
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
         while let Some(Waits { req_id, action: a, rounds }) = self.queue.pop_front() {
             let own = touches(&c.env, &a);
-            // Nothing opens an envelope in a batch whose inputs nobody sealed: it is of the next one.
-            if self.unsealed == Some(self.head.seq) && matches!(a, MempoolAction::SealedGgEnvelope { .. }) {
+            // A missed seal leaves both kinds of private input in the queue for the next batch.
+            if self.unsealed == Some(self.head.seq) && needs_seal(&a) {
                 held.push_back(Waits { req_id, action: a, rounds });
                 continue;
             }
@@ -1227,7 +1266,7 @@ impl Sequencer {
                 Ok(d) => {
                     self.draft = Some(d);
                     let pool = self.head.pool.map(|p| [p.lamports, p.tokens]);
-                    if self.window.is_empty() || self.tried == pool {
+                    if self.window.is_empty() || self.tried == pool || self.unsealed == Some(self.head.seq) {
                         return Ok(());
                     }
                     // The price is another than when these intents were offered last. A batch is made for them alone if it reaches one.
@@ -1263,6 +1302,9 @@ impl Sequencer {
         }
         let mut seen: BTreeSet<_> = self.waiting.iter().map(|w| intent_of(&w.action)).collect();
         for action in self.window.iter().filter(|a| which(a)) {
+            if self.unsealed == Some(self.head.seq) || !self.flow_limit.fits(draft, action) {
+                break;
+            }
             let of = intent_of(action);
             if seen.contains(&of) {
                 continue;
@@ -1271,6 +1313,7 @@ impl Sequencer {
             match draft.offer(&mut c.env, action.clone().into()) {
                 // The ones after it are asked all the same: their proofs are checked together.
                 Err(_) if checked::pending() => continue,
+                Err(e) if e.starts_with(NO_ROOM) && !draft.is_empty() => break,
                 r => r?,
             }
             seen.insert(of);
@@ -1418,6 +1461,9 @@ impl Sequencer {
             _ => {}
         }
         let draft = self.draft.as_mut().ok_or("no draft")?;
+        if !self.flow_limit.fits(draft, &action) {
+            return Err(format!("{NO_ROOM} in the flow seal: send it for the next"));
+        }
         let item = draft.items().len();
         let seed_hex = match &action {
             MempoolAction::ShieldedFaucet { .. } => {
@@ -1649,6 +1695,9 @@ impl Sequencer {
     fn seal_fails(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(s) = self.sealing.take() else { return Ok(vec![]) };
         let mut out = vec![];
+        if s.seal.is_none() {
+            self.flow_limit.missed(s.of.orders.len());
+        }
         self.unsealed = Some(self.head.seq);
         for (req_id, action) in self.unmade(&mut out) {
             // Its keys are given, so nothing opens it again.
@@ -1802,6 +1851,7 @@ impl Sequencer {
             return Err("a seal of another member".into());
         }
         let Some(seal) = s.votes.take(&by, &s.of.seal, vote)? else { return Ok(vec![]) };
+        self.flow_limit.sealed(s.of.orders.len());
         s.sealed_ms = c.now_ms;
         self.seals = (self.seals.0 + 1, c.now_ms.saturating_sub(s.since_ms));
         self.seal_ms = self.seal_ms.min(4 * self.seals.1).max(c.round_ms);
@@ -2219,7 +2269,7 @@ impl Sequencer {
     /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
     fn due(&mut self, c: &Common) -> bool {
         let Some(d) = &self.draft else { return false };
-        let held = self.unsealed == Some(self.head.seq) && self.queue.iter().any(|w| matches!(w.action, MempoolAction::SealedGgEnvelope { .. }));
+        let held = self.unsealed == Some(self.head.seq) && (self.queue.iter().any(|w| needs_seal(&w.action)) || self.window.len() >= crate::inputs::LEAST_ORDERS);
         let some = held || !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c);
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.lease_slots.saturating_add(l.wind_slots) / 2;
@@ -2482,8 +2532,8 @@ impl Sequencer {
         let rounds = c.chain.as_ref().is_some_and(|k| k.of_number(self.head.seq) < usize::from(c.manifest.max_rounds));
         let (mut out, mut p) = (vec![], None);
         if self.level(c) && rounds && self.flight.is_none() && self.behind.len() < MOST_UNSETTLED {
-            // Nothing is opened in this batch any more, so the envelopes that the draft took before are of the next one.
-            if self.unsealed == Some(self.head.seq) && self.waiting.iter().any(|w| matches!(w.action, MempoolAction::SealedGgEnvelope { .. })) {
+            // Nothing is opened in this batch any more, so the private inputs that the draft took before are of the next one.
+            if self.unsealed == Some(self.head.seq) && self.waiting.iter().any(|w| needs_seal(&w.action)) {
                 let again = self.unmade(&mut out);
                 self.queue.extend(again.into_iter().map(Waits::new));
             }
@@ -3870,6 +3920,21 @@ impl Sequencer {
 mod apart {
     use super::super::{ROUNDS, checked, judged};
     use super::first_bad;
+
+    #[test]
+    fn flow_limit_tracks_attempted_orders_and_ignores_unrelated_seals() {
+        let mut limit = super::FlowLimit::FULL;
+        for (attempt, expected) in [(8, 4), (4, 2), (2, 2), (0, 2)] {
+            limit.missed(attempt);
+            assert_eq!(limit.0, expected);
+            limit.sealed(0);
+            assert_eq!(limit.0, expected);
+        }
+        limit.sealed(2);
+        assert_eq!(limit.0, 4);
+        limit.sealed(4);
+        assert_eq!(limit.0, 8);
+    }
 
     #[test]
     fn certification_fanout_shares_wire_payloads() {
