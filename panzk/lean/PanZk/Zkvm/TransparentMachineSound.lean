@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import PanZk.Zkvm.TransparentMachineChild
 import PanZk.Zkvm.TransparentMachineEntrySound
 import PanZk.Zkvm.TransparentMachineLoadsSound
@@ -18,7 +19,7 @@ import PanZk.Zkvm.LastProofOpened
   the sponges'; and the statement is the words of the out record.
 
 `D` is any descriptor: nothing in the book knows it. `whole_of_isProof` reads the second case as `LastProofSteps.Whole`, what the
-last proof's table says of a proof, from which `TransparentOpeningAcceptedQueries` has that the binary verifier accepts the
+last proof's table says of a proof. `machine_whole` obtains its public statement from the out record, and `TransparentOpeningAcceptedQueries` has that the binary verifier accepts the
 opening. -/
 
 namespace PanZk.Zkvm.TransparentMachine
@@ -321,17 +322,30 @@ theorem streams_columns (heap : Heap) (main : Nat) (D : List (BitVec 64)) (al : 
   unfold streamsOf
   rw [ite_eq_right (by decide), ite_eq_left rfl]
 
-/-- The verifier's regions are the book's, each under its number. -/
+/-- The source occurs at this region number and every source looked up by its 64-bit number agrees. -/
+structure Installed (b : SemBook) (rid : Nat) (src : SemSrc) : Prop where
+  mem : src ∈ b.srcs
+  number : src.regionId = rid
+  unique : Has b rid src
+
+/-- The verifier's nine regions are present in the book and unambiguous at their numbers. -/
 structure IsMachine (b : SemBook) : Prop where
-  entry : Has b 0 entrySrc
-  digest : Has b digestId digestSrc
-  replay : Has b replayId replaySrc
-  trees : Has b treesId treesSrc
-  segs : Has b segsId segsSrc
-  loads : Has b loadsId loadsSrc
-  gates : Has b gatesId gatesSrc
-  words : Has b wordsId wordsSrc
-  columns : Has b columnsId columnsSrc
+  entry : Installed b 0 entrySrc
+  digest : Installed b digestId digestSrc
+  replay : Installed b replayId replaySrc
+  trees : Installed b treesId treesSrc
+  segs : Installed b segsId segsSrc
+  loads : Installed b loadsId loadsSrc
+  gates : Installed b gatesId gatesSrc
+  words : Installed b wordsId wordsSrc
+  columns : Installed b columnsId columnsSrc
+
+/-- Agreement on all matching sources alone would allow deleting every region. -/
+#tooth empty_book_refused : ∀ b : SemBook, b.srcs = [] → ¬ IsMachine b := by
+  intro b he h
+  have hm := h.entry.mem
+  rw [he] at hm
+  exact nomatch hm
 
 /-- **The streams `S` are a proof's**, of the child `c`. -/
 structure IsProof (c : Child) (S : Streams) : Prop where
@@ -390,7 +404,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
       ∃ S : Streams, IsProof c S ∧
         ∀ j i, c.stated[j]? = some i → word heap (2 * (main + r.ret.toNat) + 4 + j) = S 0 i := by
   obtain ⟨-, E, hE1, hE2, -, hcalls, htri⟩ := SpTri.region_tri b heap (realSponge 12 dom) 0 "verifier" 1 0 entryProg
-    (fun s hm hid => (hb.entry s hm hid).trans entrySrc_eq) r R.derives R.region R.status
+    (fun s hm hid => (hb.entry.unique s hm hid).trans entrySrc_eq) r R.derives R.region R.status
   obtain ⟨ret, _, _, ⟨L, hin⟩, hret⟩ := htri _ _ (SpTri.tri_frame E (tri_entryProg E)
     (fun _ _ => ∀ i < 2 + 0, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64) fun _ _ _ _ _ _ h => h) fun hin =>
       ⟨fun x hx => by simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; omega, hin⟩
@@ -413,7 +427,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
   have hm0 : 0 < (word E.heap (2 * main)).toNat % 4294967296 := Nat.pos_of_ne_zero fun h => hsome (by rw [h])
   obtain ⟨rd, d1, d2, d3, d4, d5, d6⟩ := ran _ _ _ _ _ cd
   rw [BitVec.add_zero] at d3
-  obtain ⟨out, hout, hwords⟩ := digest_sound b E.heap (realSponge 12 dom) hb.digest _ main
+  obtain ⟨out, hout, hwords⟩ := digest_sound b E.heap (realSponge 12 dom) hb.digest.unique _ main
     (BitVec.ofNat 64 main + word E.heap (2 * main + 9)).toNat (List.replicate 25 0#64) rd hm0 (by omega) List.length_replicate
     ⟨d1, d2, d3, d4, by rw [d5, BitVec.ofNat_toNat, BitVec.setWidth_eq], d6⟩
   have hout := absorbs_real 12 dom E.heap _ _ _ _ hout
@@ -477,7 +491,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
   have t01 : num D (2 * num D 6 + 1) = num D (2 * num D 6 + 0) + 1 := by simpa using t01
   obtain ⟨te, -, -, -, -, -, tf⟩ := rec_said H (num D 6) tr
   have hroom := room_said H c.aliases.toArray (packsOf c.aliases).toArray c.segs (num D 6 + 4) hin
-  obtain ⟨files, hf⟩ := segs_sound b E.heap (realSponge 12 dom) hb.segs hb.loads hb.gates hb.words (loads_sound _ _ _) (gates_sound _ _ _)
+  obtain ⟨files, hf⟩ := segs_sound b E.heap (realSponge 12 dom) hb.segs.unique hb.loads.unique hb.gates.unique hb.words.unique (loads_sound _ _ _) (gates_sound _ _ _)
     (words_sound _ _ _) main (by omega) (c.segs.length + 1) (main + num D 6) (main + num D 8) rs (by omega) (by omega) (by omega)
     (by
       rw [room, Nat.add_assoc main (num D 6) 4, hroom]
@@ -520,7 +534,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
       rw [List.mem_range] at hj
       show callOf (word E.heap _) = _
       rw [Nat.add_assoc, H _ (by omega)]
-    have hrep := replay_sound b E.heap (realSponge 12 dom) hb.replay (2 * main + num D 2) (2 * main + num D 3)
+    have hrep := replay_sound b E.heap (realSponge 12 dom) hb.replay.unique (2 * main + num D 2) (2 * main + num D 3)
       (2 * main + num D 4) (2 * main + num D 5) (List.replicate 25 0#64) rr (by omega) (by omega) List.length_replicate
       (fun w hw' => h16 _ (hw ▸ List.mem_map_of_mem hw')) (by omega) (by omega) ⟨r1, r2, r3, r4, r5, r6⟩
     rw [hw] at hrep
@@ -535,13 +549,13 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
       refine List.map_congr_left fun j hj => ?_
       rw [List.mem_range] at hj
       rw [Nat.add_assoc, H _ (by omega)]
-    have ht := trees_sound b E.heap (realSponge 12 dom) hb.trees (2 * main + num D 11) (2 * main + num D 12) (2 * main + num D 13) rt
+    have ht := trees_sound b E.heap (realSponge 12 dom) hb.trees.unique (2 * main + num D 11) (2 * main + num D 12) (2 * main + num D 13) rt
       (by omega) (by omega) (by rw [hw]; omega) ⟨r1, r2, r3, r4, r5, r6⟩
     rw [hw] at ht
     exact trees_of_sponged E.heap dom c.sponges _ _ _ (fun i => streams_lt _ _ _ _ 3 i (by decide)) hds1 hds2 (fun p hp => hdom p hp) ht
   · -- The columns.
     obtain ⟨rc, r1, r2, r3, r4, r5, r6⟩ := ran _ _ _ _ _ co
-    have hc := columns_sound b E.heap (realSponge 12 dom) hb.columns (2 * main + num D 14) (2 * main + num D 15) rc (by omega) (by omega)
+    have hc := columns_sound b E.heap (realSponge 12 dom) hb.columns.unique (2 * main + num D 14) (2 * main + num D 15) rc (by omega) (by omega)
       (by omega) ⟨r1, r2, r3, r4, r5, r6⟩
     have hk : k < 192 := hk
     have := hc (k / 64) (by omega) (k % 64) (by omega) u hu
@@ -573,12 +587,16 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
       show 2 * (main + num D 9) + (4 + j) = 2 * main + (2 * num D 9 + 4 + j) by omega, this, ← Nat.add_assoc]
     rfl
 
-/-- **The streams of an accepted proof are what the last proof calls `Whole`**: where the segments of `c` are the programs `progs`
-lowered, the programs accept them, and the rest is `IsProof`'s. `C` and `H` name the same places as `c`. -/
+/-- The positions selected by the descriptor, in their order, including repeated positions. -/
+def statedWords (c : Child) (S : Streams) : List Nat :=
+  c.stated.map fun i => (S 0 i).toNat
+
+/-- All programs accept after lowering. The statement uses exactly the child's selected words.
+`machine_whole` identifies this list with the public return record of the run. -/
 theorem whole_of_isProof (c : Child) (S : Streams) (h : IsProof c S) (per : Nat) (progs : List (List (VOp bin192)))
-    (hl : progs.mapM (lower per) = some c.segs) (C : LastProofSteps.Circuit) (H : LastProofSteps.Hashing) (hst : C.stmt = [])
+    (hl : progs.mapM (lower per) = some c.segs) (C : LastProofSteps.Circuit) (H : LastProofSteps.Hashing) (hst : C.stmt = c.stated)
     (hw : ∀ i w, (i, w) ∈ C.wiring → (C.header + i, w) ∈ c.wiring) (hlanes : ∀ off R, C.lanes = some (off, R) → off = c.lanes)
-    (hc : H.calls = c.calls) (hs : H.sponges = c.sponges) (ha : H.aliases = c.aliases) : LastProofSteps.Whole progs C H [] S := by
+    (hc : H.calls = c.calls) (hs : H.sponges = c.sponges) (ha : H.aliases = c.aliases) : LastProofSteps.Whole progs C H (statedWords c S) S := by
   have key : ∀ (progs : List (List (VOp bin192))) (segs : List (Seg bin192)), progs.mapM (lower per) = some segs →
       ∀ p ∈ progs, ∃ s ∈ segs, lower per p = some s := by
     intro progs
@@ -598,10 +616,48 @@ theorem whole_of_isProof (c : Child) (S : Streams) (h : IsProof c S) (per : Nat)
   · obtain ⟨s, hs, hps⟩ := key progs c.segs hl p hp
     obtain ⟨M, hM⟩ := h.segs s hs
     exact lower_sound per p s hps hM
-  · rw [hst] at hj; exact absurd hj (Nat.not_lt_zero _)
+  · rw [hst] at hj ⊢
+    simp [statedWords, List.getD_eq_getElem?_getD, hj]
   · rw [hlanes off R hl]; exact h.columns
   · rw [ha] at hi ⊢; exact h.alone i hi
 
-#assert_std_axioms machine_sound whole_of_isProof
+/-- The public return record has four descriptor words followed by the statement. -/
+def returnedWords (c : Child) (heap : Heap) (main : Nat) (r : SRec) : List Nat :=
+  (List.range c.stated.length).map fun j => (word heap (2 * (main + r.ret.toNat) + 4 + j)).toNat
+
+/-- A run with the expected name gives a descriptor collision or an accepted proof whose statement
+is the actual returned list, one word per selected position. -/
+theorem machine_whole (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt8) (main : Nat)
+    (hmain : main < 274877906944) (h2 : 2 ∣ main) (r : SRec) (R : Ran b heap (realSponge 12 dom) 0 0 main [] r)
+    (D : List (BitVec 64)) (c : Child) (hD : describes D c = true)
+    (hname : ∀ i < 4, word heap (2 * (main + r.ret.toNat) + i) = (nameOf 12 D).getD i 0#64)
+    (per : Nat) (progs : List (List (VOp bin192))) (hl : progs.mapM (lower per) = some c.segs)
+    (C : LastProofSteps.Circuit) (H : LastProofSteps.Hashing) (hst : C.stmt = c.stated)
+    (hw : ∀ i w, (i, w) ∈ C.wiring → (C.header + i, w) ∈ c.wiring) (hlanes : ∀ off R, C.lanes = some (off, R) → off = c.lanes)
+    (hc : H.calls = c.calls) (hs : H.sponges = c.sponges) (ha : H.aliases = c.aliases) :
+    (readBy heap main ≠ D ∧ nameOf 12 (readBy heap main) = nameOf 12 D) ∨
+      ∃ S, IsProof c S ∧ LastProofSteps.Whole progs C H (returnedWords c heap main r) S := by
+  rcases machine_sound b hb heap dom main hmain h2 r R D c hD hname with collision | ⟨S, h, out⟩
+  · exact Or.inl collision
+  have eq : returnedWords c heap main r = statedWords c S := by
+    unfold returnedWords statedWords
+    apply List.ext_getElem (by simp)
+    intro i _ hi
+    have hi' : i < c.stated.length := by simpa using hi
+    rw [List.getElem_map, List.getElem_range, List.getElem_map, out i _ (List.getElem?_eq_getElem hi')]
+  exact Or.inr ⟨S, h, eq.symm ▸ whole_of_isProof c S h per progs hl C H hst hw hlanes hc hs ha⟩
+
+/-- A changed return word at any selected position contradicts acceptance on the same streams. -/
+#tooth wrong_statement_word_refused : ∀ (c : Child) (S : Streams) (progs : List (List (VOp bin192)))
+    (C : LastProofSteps.Circuit) (H : LastProofSteps.Hashing) (stmt : List Nat) (j i : Nat),
+    C.stmt = c.stated → c.stated[j]? = some i → S 0 i ≠ BitVec.ofNat 64 (stmt.getD j 0) →
+    ¬ LastProofSteps.Whole progs C H stmt S := by
+  intro c S progs C H stmt j i hst hi hne h
+  have hpos : C.stmt[j]? = some i := by rw [hst, hi]
+  have hword := h.statement j (List.getElem?_eq_some_iff.mp hpos).1
+  rw [List.getD_eq_getElem?_getD, hpos] at hword
+  exact hne hword
+
+#assert_std_axioms empty_book_refused machine_sound whole_of_isProof machine_whole wrong_statement_word_refused
 
 end PanZk.Zkvm.TransparentMachine

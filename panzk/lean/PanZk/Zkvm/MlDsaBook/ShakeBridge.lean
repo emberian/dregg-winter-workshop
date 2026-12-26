@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.MlDsaBook.Sponge
+import Dsig.Tooth
 import PanZk.Bushel.PqSmartWalletDecoded
 import PanZk.Bushel.PqQuorumWalletBook
 
@@ -257,6 +258,11 @@ theorem spongeRuns_shake256_absorb {mem : Heap} {p o : Word} {n : Nat} (hn : 0 <
     (hrun : SpongeRuns mem n (fun _ => 0#64) p false true o)
     (msg : List UInt8) (hblks : msg.length / 136 + 1 = n)
     (hpad : ∀ i, i < 136 * n → (shakePad 136 msg).getD i 0 = wordByte (wd mem p (i / 8)) (i % 8)) :
+    (∃ s : Nat → Nat → Word, (∀ i, i < 25 → s 0 i = 0#64) ∧
+      (∀ k, k < n →
+        (∀ i, i < 25 → s (k + 1) i = keccakF (fun j => s k j ^^^ blockAt mem p false true k j) i) ∧
+        ∀ i, i < 21 → wd mem (o + w64 (11 * k)) i = s (k + 1) i) ∧
+      stateWords (s n) = shakeAbsorb 136 msg) ∧
     ∀ outLen, outLen ≤ 136 →
       shake256 msg outLen = arrBytes mem (o + w64 (11 * (n - 1))) outLen := by
   obtain ⟨s, hs0, hsk⟩ := hrun
@@ -302,6 +308,7 @@ theorem spongeRuns_shake256_absorb {mem : Heap} {p o : Word} {n : Nat} (hn : 0 <
     have h := hinv n (Nat.le_refl n)
     rw [List.take_of_length_le (by rw [chunks_length]; omega)] at h
     exact h
+  refine ⟨⟨s, hs0, hsk, habs⟩, ?_⟩
   intro outLen hout
   have hlenS : (shake256 msg outLen).length = outLen := by
     unfold shake256 shake
@@ -323,6 +330,20 @@ theorem spongeRuns_shake256_absorb {mem : Heap} {p o : Word} {n : Nat} (hn : 0 <
   obtain ⟨_, houtK⟩ := hsk (n - 1) (by omega)
   rw [show n - 1 + 1 = n by omega] at houtK
   rw [houtK (i / 8) (by omega)]
+
+/-- Even the last internal lane is fixed by absorption, outside the output prefix. -/
+#tooth tooth_shake256_last_lane : ∀ {mem : Heap} {p o : Word} {n : Nat}, 0 < n →
+    ∀ (msg : List UInt8), msg.length / 136 + 1 = n →
+    (∀ i, i < 136 * n → (shakePad 136 msg).getD i 0 = wordByte (wd mem p (i / 8)) (i % 8)) →
+    (∀ s : Nat → Nat → Word, (∀ i, i < 25 → s 0 i = 0#64) →
+      (∀ k, k < n →
+        (∀ i, i < 25 → s (k + 1) i = keccakF (fun j => s k j ^^^ blockAt mem p false true k j) i) ∧
+        ∀ i, i < 21 → wd mem (o + w64 (11 * k)) i = s (k + 1) i) →
+      (stateWords (s n))[24]? ≠ (shakeAbsorb 136 msg)[24]?) →
+    ¬ SpongeRuns mem n (fun _ => 0#64) p false true o := by
+  intro mem p o n hn msg hlen hpad hbad hrun
+  obtain ⟨s, h0, hs, he⟩ := (spongeRuns_shake256_absorb hn hrun msg hlen hpad).1
+  exact hbad s h0 hs (by rw [he])
 
 /-! ## Single-block SHAKE128 / SHAKE256 absorption + multi-block squeeze (`has = false`) -/
 
@@ -504,7 +525,7 @@ theorem dgB_arrBytes_32 (mem : Heap) (p : Word) :
     BitVec.toNat_ofNat]
   refine ⟨by omega, by omega, by omega, by omega⟩
 
-#assert_std_axioms spongeRuns_shake256_absorb spongeRuns_oneBlock_squeeze spongeRuns_oneBlock_eq
+#assert_std_axioms spongeRuns_shake256_absorb tooth_shake256_last_lane spongeRuns_oneBlock_squeeze spongeRuns_oneBlock_eq
   dgB_arrBytes_32
 
 end PanZk.Zkvm.MlDsaBook

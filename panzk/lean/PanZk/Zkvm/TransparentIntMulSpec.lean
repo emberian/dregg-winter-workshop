@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentIntMul
+import Dsig.Tooth
 import PanZk.Zkvm.TransparentClosingTiling
 import Dsig.Piop.PointerLinkRust
 import Dsig.Verifier.IntMulCSound
@@ -48,11 +49,36 @@ def cubicClaim (S : Streams) (a b : Nat) (x : F.E) : Nat → F.E
   | i + 1 => cubicNext (cubicClaim S a b x i) (extAt S 0 (a + 3 * F.words * i)) (extAt S 0 (a + 3 * F.words * i + F.words))
       (extAt S 0 (a + 3 * F.words * i + 2 * F.words)) (roundCh S b i)
 
+/-- The receiver's message after a prefix of challenge draws. Three field elements
+are read from the transcript for every challenge already drawn. -/
+def cubicMessage (S : Streams) (a : Nat) (pref : List F.E) : List F.E :=
+  let off := a + 3 * F.words * pref.length
+  [extAt S 0 off, extAt S 0 (off + F.words), extAt S 0 (off + 2 * F.words)]
+
+/-- The claim after every prefix is the receiver's compressed run over exactly that prefix. -/
+theorem cubicClaim_eq_scRunC (S : Streams) (a b : Nat) (x : F.E) (n : Nat) :
+    cubicClaim S a b x n =
+      Dsig.Spine.IntMulSound.scRunC (cubicMessage S a) 3 [] x ((List.range n).map (roundCh S b)) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [cubicClaim, cubicNext_eq, ih, List.range_succ, List.map_append, List.map_singleton,
+      Dsig.Spine.IntMulSound.scRunC_snoc, List.nil_append]
+    simp only [cubicMessage, List.length_map, List.length_range]
+
+/-- Replacing the receiver's claim by any other value fails at the corresponding prefix. -/
+#tooth tooth_cubicClaim : ∀ (S : Streams) (a b : Nat) (x y : F.E) (n : Nat),
+    y ≠ Dsig.Spine.IntMulSound.scRunC (cubicMessage S a) 3 [] x ((List.range n).map (roundCh S b)) →
+    y ≠ cubicClaim S a b x n := by
+  intro S a b x y n h
+  rwa [cubicClaim_eq_scRunC]
+
 /-- **`cubicRounds`** checks nothing and leaves the challenges and the claim after its rounds. -/
 theorem cubicRounds_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} {x : F.E} (hc : Holds S s claim x) (vars : Nat) :
     Spec S s (cubicRounds claim vars) True (fun r s' =>
       HoldsL S s' r.1 ((List.range vars).map (roundCh S s.cur.sblocks)) ∧
-      Holds S s' r.2 (cubicClaim S s.cur.apos s.cur.sblocks x vars) ∧
+      Holds S s' r.2 (Dsig.Spine.IntMulSound.scRunC (cubicMessage S s.cur.apos) 3 [] x
+        ((List.range vars).map (roundCh S s.cur.sblocks))) ∧
       s'.cur.apos = s.cur.apos + 3 * F.words * vars ∧ s'.cur.sblocks = s.cur.sblocks + vars ∧
       (0 < vars → s'.cur.squeezing = true) ∧ (vars = 0 → s'.cur = s.cur) ∧ s'.epos = s.epos) := by
   unfold cubicRounds
@@ -66,7 +92,7 @@ theorem cubicRounds_spec [OneBlock F] {s : St F} (h : Inv S s) {claim : V} {x : 
   case fin =>
     rintro ⟨cl, pt⟩ s1 hE hI
     rw [List.length_range] at hI
-    exact Spec.pure hE.inv _ ⟨hI.2.1, hI.1, hI.2.2⟩
+    exact Spec.pure hE.inv _ ⟨hI.2.1, by rw [← cubicClaim_eq_scRunC]; exact hI.1, hI.2.2⟩
   case step =>
     rintro i hi ⟨cl, pt⟩ s1 h1 ⟨hcl, hpt, ha, hb, -, -, he⟩
     refine Spec.bindT (recv1_at h1) ?_
@@ -212,6 +238,6 @@ theorem columns_fold (ρ : List F.E) (v : F.E) (s : Nat → F.E) :
   show (v + 1) + (_ + 1) = v + _
   grind
 
-#assert_std_axioms cubicNext_eq cubicRounds_spec rows_weight basis_fold fold_spec columns_fold
+#assert_std_axioms cubicNext_eq cubicClaim_eq_scRunC tooth_cubicClaim cubicRounds_spec rows_weight basis_fold fold_spec columns_fold
 
 end PanZk.Zkvm.TransparentIntMul

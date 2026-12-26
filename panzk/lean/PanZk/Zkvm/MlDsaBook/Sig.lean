@@ -801,8 +801,8 @@ theorem sig_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
     have : k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 := by omega
     rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
   have htrEq : shake256 pk 64 = arrBytes mem (a0 + w64 (aOut + 154)) 64 := by
-    have hres := spongeRuns_shake256_absorb (by decide) htrRun pk (by simp [pk, arrBytes_length])
-      (pk_pad_bytes mem a0 hpkTail.1 hpkTail.2.1 hpkTail.2.2) 64 (by decide)
+    have hres := (spongeRuns_shake256_absorb (by decide) htrRun pk (by simp [pk, arrBytes_length])
+      (pk_pad_bytes mem a0 hpkTail.1 hpkTail.2.1 hpkTail.2.2)).2 64 (by decide)
     rw [BitVec.add_assoc, ← w64_add] at hres
     exact hres
   have hdevEq : dgB (deviceName pk) = devDg := by
@@ -1290,12 +1290,12 @@ theorem sig_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
     have hmuLen : (muOf pk mPrime).length = 64 := by rw [hmuEq, arrBytes_length]
     have hw1Len : (w1Encode fun r j => ((w1Of aHat (pkT1 pk) cPoly z h).getD r #[]).getD j 0).length = 768 := by
       simp [w1Encode, kRows]
-    have hres := spongeRuns_shake256_absorb (by decide) hrun'
+    have hres := (spongeRuns_shake256_absorb (by decide) hrun'
       (muOf pk mPrime ++ w1Encode fun r j => ((w1Of aHat (pkT1 pk) cPoly z h).getD r #[]).getD j 0)
       (by rw [List.length_append, hmuLen, hw1Len])
       (w1_pad_bytes mem (a0 + w64 aW1) (muOf pk mPrime)
         (fun r j => ((w1Of aHat (pkT1 pk) cPoly z h).getD r #[]).getD j 0)
-        hmuLen hmuAtW1 hw1AtW1 hwTail.1 hwTail.2.1 hwTail.2.2)
+        hmuLen hmuAtW1 hw1AtW1 hwTail.1 hwTail.2.1 hwTail.2.2)).2
       ctildeBytes (by decide)
     rw [BitVec.add_assoc, ← w64_add] at hres
     rw [hres]
