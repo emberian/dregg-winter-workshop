@@ -70,9 +70,9 @@ theorem path_binding {D : Type} (hash : D → D → D) (i : Nat) (x y : D) (xs y
       · right
         rw [blocks, blocks]
         split at eq <;> rename_i side
-        · simp only [if_pos side]
+        · simp only [ite_eq_left side]
           exact ⟨(x,a), .head _, (y,b), .head _, eq, fun e => h (congrArg Prod.fst e)⟩
-        · simp only [if_neg side]
+        · simp only [ite_eq_right side]
           exact ⟨(a,x), .head _, (b,y), .head _, eq, fun e => h (congrArg Prod.snd e)⟩
       · obtain ⟨u, hu, v, hv, eq, ne⟩ := bad
         exact .inr ⟨u, .tail _ hu, v, .tail _ hv, eq, ne⟩
@@ -208,6 +208,161 @@ theorem stitchSkew_exact {m : Machine S O} {d : Descriptor O}
       have atPc : p.1 = m.address s := beq_iff_eq.mp (List.find?_some (p := fun p : Word × O => p.1 == m.address s) h)
       simp only [rows p (List.mem_of_find?_eq_some h), atPc, ih, guest, cold]
 
+/-! ## Checking an untrusted sparse certificate
+
+`checkSparse` takes just the two subtree roots and paths. Its static check
+has no fuel argument and does not inspect either image. The run consumes
+the supplied code table on every cold fetch. Data accesses in the guest
+operation itself retain the machine's authenticated memory semantics. -/
+
+structure Opening where
+  pc : Word
+  value : Pair
+  path : List Digest
+
+def Opening.leaf (o : Opening) : Digest :=
+  Digest50.ofWords o.value.1 o.value.2 0#64 0#64 0#64 0#64 0#64
+
+def Opening.check (hash : Digest → Digest → Digest) (root : Digest) (o : Opening) : Bool :=
+  decide (o.path.length = 64) && decide (ascend hash o.pc.toNat o.leaf o.path = root)
+
+/-- Both blocks are located on the two paths for this particular address. -/
+def Opening.conflict (hash : Digest → Digest → Digest) (read : Word → Pair) (o : Opening) : Prop :=
+  ∃ qs, qs.length = 64 ∧ ascend hash o.pc.toNat (leaves read o.pc.toNat) qs = imageRoot hash read ∧
+    ∃ u ∈ blocks hash o.pc.toNat o.leaf o.path, ∃ v ∈ blocks hash o.pc.toNat (leaves read o.pc.toNat) qs,
+      hash u.1 u.2 = hash v.1 v.2 ∧ u ≠ v
+
+theorem Opening.correct (hash : Digest → Digest → Digest) (read : Word → Pair) (o : Opening)
+    (ok : o.check hash (imageRoot hash read) = true) :
+    o.value = read o.pc ∨ o.conflict hash read := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at ok
+  rcases authenticated_read hash read o.pc o.leaf o.path ok.1 ok.2 with same | bad
+  · left
+    have words := congrArg Digest50.toWords same
+    simp [leaf, leaves, Digest50.toWords_ofWords] at words
+    exact Prod.ext words.1 words.2
+  · exact .inr bad
+
+theorem Opening.available (hash : Digest → Digest → Digest) (read : Word → Pair) (pc : Word) :
+    ∃ path, (Opening.mk pc (read pc) path).check hash (imageRoot hash read) = true := by
+  obtain ⟨p, len, eq⟩ := canonical_path hash (leaves read) 64 pc.toNat
+  rw [Nat.div_eq_of_lt pc.isLt] at eq
+  refine ⟨p, ?_⟩
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq, leaf, imageRoot]
+  refine ⟨len, ?_⟩
+  simp [leaves] at eq
+  exact decide_eq_true eq
+
+structure SparseReceipt where
+  codeRoot : Digest
+  dataRoot : Digest
+  hot : List Opening
+  tail : List Opening
+  data : List Opening
+
+def checkSparse [DecidableEq O] (hash : Digest → Digest → Digest) (m : Machine S O)
+    (root : Digest) (p : SparseReceipt) (d : Descriptor O) : Bool :=
+  decide (hash p.codeRoot p.dataRoot = root) &&
+  (p.hot ++ p.tail).all (Opening.check hash p.codeRoot) &&
+  p.data.all (Opening.check hash p.dataRoot) &&
+  decide (d = specialize m (p.hot.map fun o => (o.pc, o.value)))
+
+/-- A miss consumes the current instruction from the cold table and empties
+the compiled descriptor for every subsequent iteration, even on re-entry. -/
+def runOpened (m : Machine S O) (tail : List Opening) : Descriptor O → Nat → S → Option S
+  | _, 0, _ => none
+  | d, n + 1, s => do
+    let (op, rest) ← match d.find? (fun p => p.1 == m.address s) with
+      | some row => some (row.2, d)
+      | none => (tail.find? (fun o => o.pc == m.address s)).map fun o => (m.lower o.pc o.value, [])
+    match ← m.execute op s with
+    | .inl t => runOpened m tail rest n t
+    | .inr t => some t
+
+theorem runOpened_exact {m : Machine S O} {tail : List Opening} {d : Descriptor O}
+    (hot : ∀ p ∈ d, p.2 = m.lower p.1 (m.read p.1))
+    (reads : ∀ o ∈ tail, o.value = m.read o.pc) (fuel : Nat) (s t : S)
+    (done : runOpened m tail d fuel s = some t) : guest m fuel s = some t := by
+  induction fuel generalizing d s with
+  | zero => contradiction
+  | succ n ih =>
+    rw [runOpened] at done
+    have go (rest : Descriptor O) (h : ∀ p ∈ rest, p.2 = m.lower p.1 (m.read p.1))
+        (step : (do
+          match ← cold m s with
+          | .inl x => runOpened m tail rest n x
+          | .inr x => some x) = some t) : guest m (n+1) s = some t := by
+      rw [guest]
+      cases hx : cold m s with
+      | none => simp [hx] at step
+      | some x =>
+        cases x with
+        | inl x => exact ih h x (by simpa [hx] using step)
+        | inr x => simpa [hx] using step
+    cases found : d.find? (fun p => p.1 == m.address s) with
+    | some p =>
+      have pos : p.1 = m.address s := beq_iff_eq.mp (List.find?_some (p := fun v : Word × O => v.1 == m.address s) found)
+      apply go d hot
+      simpa [found, hot p (List.mem_of_find?_eq_some found), pos, cold] using done
+    | none =>
+      cases atPC : tail.find? (fun o => o.pc == m.address s) with
+      | none => simp [found, atPC] at done
+      | some o =>
+        have pos : o.pc = m.address s := beq_iff_eq.mp (List.find?_some (p := fun v : Opening => v.pc == m.address s) atPC)
+        apply go [] (by simp)
+        simpa [found, atPC, reads o (List.mem_of_find?_eq_some atPC), pos, cold] using done
+
+def SparseReceipt.conflict (hash : Digest → Digest → Digest) (m : Machine S O) (p : SparseReceipt) : Prop :=
+  (hash p.codeRoot p.dataRoot = progMerkleRoot hash m ∧
+    (p.codeRoot, p.dataRoot) ≠ (imageRoot hash m.read, imageRoot hash m.rodata)) ∨
+  (∃ o ∈ p.hot ++ p.tail, o.conflict hash m.read) ∨ (∃ o ∈ p.data, o.conflict hash m.rodata)
+
+theorem sparse_execution [DecidableEq O] (hash : Digest → Digest → Digest) (m : Machine S O)
+    (p : SparseReceipt) (d : Descriptor O) (fuel : Nat) (s t : S)
+    (ok : checkSparse hash m (progMerkleRoot hash m) p d = true)
+    (done : runOpened m p.tail d fuel s = some t) :
+    (guest m fuel s = some t ∧ (∀ o ∈ p.data, o.value = m.rodata o.pc)) ∨ p.conflict hash m := by
+  simp only [checkSparse, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+  obtain ⟨⟨⟨root, code⟩, data⟩, desc⟩ := ok
+  by_cases bad : p.conflict hash m
+  · exact .inr bad
+  have roots : (p.codeRoot, p.dataRoot) = (imageRoot hash m.read, imageRoot hash m.rodata) :=
+    Classical.byContradiction fun h => bad (.inl ⟨root, h⟩)
+  rw [show p.codeRoot = imageRoot hash m.read from congrArg Prod.fst roots] at code
+  rw [show p.dataRoot = imageRoot hash m.rodata from congrArg Prod.snd roots] at data
+  have good : ∀ o ∈ p.hot ++ p.tail, o.value = m.read o.pc := fun o h =>
+    (o.correct hash m.read (code o h)).resolve_right fun e => bad (.inr (.inl ⟨o, h, e⟩))
+  have checked : checkFutamuraSuperblock m (p.hot.map fun o => (o.pc, o.value)) d = true := by
+    simp only [checkFutamuraSuperblock, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+    refine ⟨?_, desc⟩
+    intro row mem
+    obtain ⟨o, ho, rfl⟩ := List.mem_map.mp mem
+    exact (good o (List.mem_append_left _ ho)).symm
+  exact .inl ⟨runOpened_exact (check_cost checked).2 (fun o h => good o (List.mem_append_right _ h)) fuel s t done,
+    fun o h => (o.correct hash m.rodata (data o h)).resolve_right fun e => bad (.inr (.inr ⟨o,h,e⟩))⟩
+
+#assert_std_axioms Opening.correct Opening.available runOpened_exact sparse_execution
+
+/-- Untrusted U0 (empty descriptor) or U1. The verifier never derives the
+publisher's tree. It only hashes a fixed-size path for each static opening. -/
+def verifySparse [DecidableEq O] (hash : Digest → Digest → Digest) (m : Machine S O)
+    (key : Digest) (tag : Isa) (root : Digest) (p : SparseReceipt) (d : Descriptor O)
+    (fuel : Nat) (start : S) : Option S :=
+  if key = universalKey ∧ tag = m.isa ∧ checkSparse hash m root p d = true then
+    runOpened m p.tail d fuel start
+  else none
+
+theorem verifySparse_sound [DecidableEq O] {hash : Digest → Digest → Digest} {m : Machine S O}
+    {key : Digest} {tag : Isa} {p : SparseReceipt} {d : Descriptor O} {fuel : Nat} {s t : S}
+    (ok : verifySparse hash m key tag (progMerkleRoot hash m) p d fuel s = some t) :
+    key = universalKey ∧ tag = m.isa ∧
+      (guest m fuel s = some t ∨ p.conflict hash m) := by
+  unfold verifySparse at ok
+  split at ok
+  · rename_i h
+    exact ⟨h.1, h.2.1, (sparse_execution hash m p d fuel s t h.2.2 ok).imp_left And.left⟩
+  · contradiction
+
 /-- The private constructor retains the checked lowering when the openings
 are discarded. A registered call never runs the certificate checker. -/
 structure Promoted (m : Machine S O) where
@@ -309,6 +464,41 @@ theorem promotion_equivalence [DecidableEq O] {hash : Digest → Digest → Dige
       simp [verify, checked]
     · contradiction
   · contradiction
+
+/-- A registered call resolves its account key in a table of already
+admitted entries. The caller supplies no descriptor or opening. -/
+def registered [DecidableEq O] (hash : Digest → Digest → Digest) (m : Machine S O)
+    (reg : List (Promoted m)) (a : VkAccount) (root : Digest) (fuel : Nat) (s : S) : Option S :=
+  match reg.find? (fun p => p.program.vkDigest == a.vk) with
+  | none => none
+  | some p => verify hash m universalKey m.isa root (.u2 a p) fuel s
+
+theorem registered_sound [DecidableEq O] {hash : Digest → Digest → Digest} {m : Machine S O}
+    {reg : List (Promoted m)} {a : VkAccount} {root : Digest} {fuel : Nat} {s t : S}
+    (ok : registered hash m reg a root fuel s = some t) :
+    root = progMerkleRoot hash m ∧ guest m fuel s = some t ∧
+      ∃ p ∈ reg, lookupMosaicProgram (reg.map Promoted.program) a.vk = some p.program := by
+  unfold registered at ok
+  split at ok
+  · contradiction
+  · rename_i p h
+    have native := (universalHolographicVk_sound ok).2.2
+    refine ⟨native.1, native.2, p, List.mem_of_find?_eq_some h, ?_⟩
+    unfold lookupMosaicProgram
+    rw [List.find?_map]
+    change Option.map Promoted.program (reg.find? (fun p => p.program.vkDigest == a.vk)) = _
+    rw [h]
+    rfl
+
+theorem promotion_lookup [DecidableEq O] {hash : Digest → Digest → Digest} {m : Machine S O}
+    {opened : OpenedSlots} {d : Descriptor O} {budget : Nat} {p : Promoted m}
+    (ok : promote hash m opened d budget = some p) (reg : List (Promoted m)) (a : VkAccount) (fuel : Nat) (s : S) :
+    registered hash m (p :: reg) { a with vk := p.program.vkDigest } (progMerkleRoot hash m) fuel s =
+      verify hash m universalKey m.isa (progMerkleRoot hash m) (.u1 opened d) fuel s := by
+  rw [(promotion_equivalence ok a fuel s).2.2]
+  simp [registered]
+
+#assert_std_axioms registered_sound promotion_lookup verifySparse_sound
 
 open Dsig.Piop Dsig.BinField CommRingOps LawfulCommRing in
 /-- The registered layout is checked at admission. Each structure query in
@@ -448,6 +638,23 @@ theorem accepted_rv64 (hash : Digest → Digest → Digest) (env : Rv64Env) (roo
     ∃ ret events, rv64ExecSteps env fuel s = .ok (.halted ret t, events) := by
   obtain ⟨_, _, eq, run⟩ := universalHolographicVk_sound ok
   exact ⟨eq, rv64_exact env fuel s t run⟩
+
+open SbpfWordSem in
+theorem sparse_sbpf (hash : Digest → Digest → Digest) (cfg : Cfg) (code : Word → Word)
+    (ro : Bytes) (sys : Sys) (p : SparseReceipt) (d : Descriptor (Option Insn)) (fuel : Nat) (s t : St)
+    (ok : verifySparse hash (sbpf cfg code ro sys) universalKey .sbpf
+      (progMerkleRoot hash (sbpf cfg code ro sys)) p d fuel s = some t) :
+    SbpfWordSem.run cfg code ro sys fuel s = some t ∨ p.conflict hash (sbpf cfg code ro sys) :=
+  (verifySparse_sound ok).2.2.imp_left fun h => (sbpf_exact cfg code ro sys fuel s).symm.trans h
+
+theorem sparse_rv64 (hash : Digest → Digest → Digest) (env : Rv64Env) (p : SparseReceipt)
+    (d : Descriptor Pair) (fuel : Nat) (s t : Rv64State)
+    (ok : verifySparse hash (rv64 env) universalKey .rv64
+      (progMerkleRoot hash (rv64 env)) p d fuel s = some t) :
+    (∃ ret events, rv64ExecSteps env fuel s = .ok (.halted ret t, events)) ∨ p.conflict hash (rv64 env) :=
+  (verifySparse_sound ok).2.2.imp_left (rv64_exact env fuel s t)
+
+#assert_std_axioms sparse_sbpf sparse_rv64
 
 #assert_std_axioms canonical_path authenticated_read registered_subcube accepted_sbpf accepted_rv64
 
