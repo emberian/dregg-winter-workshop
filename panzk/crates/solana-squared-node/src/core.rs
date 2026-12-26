@@ -2346,17 +2346,10 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
     Err("a device needs a build with the vulkan feature".into())
 }
 
-/// The counts of the room `name`, which take a whole batch to make.
+/// The step library shares the built-in room counts with recursive provers.
 pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
-    static MADE: Mutex<BTreeMap<String, SemTileCounts>> = Mutex::new(BTreeMap::new());
-    let mut made = MADE.lock().map_err(why)?;
-    if let Some(c) = made.get(name) {
-        return Ok(c.clone());
-    }
     let of = ROOMS.iter().find(|r| r.0 == name).ok_or_else(|| format!("{name}: no such room"))?;
-    let c = of.1.counts().map_err(why)?;
-    made.insert(name.into(), c.clone());
-    Ok(c)
+    of.1.counts().map_err(why)
 }
 
 /// Lean's programs for L1's check of a proof in the room `name`.
@@ -2460,7 +2453,7 @@ pub(crate) const SPAN_ROOM: &str = fold::ROOMS[1];
 /// Prove a batch for a fold or for the ledger above. `inside` has what shows those of its claims that are legs of ledgers inside, by their places: their proofs are taken in, one after another, and what the proof leaves is
 /// the other claims.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, inside: &[(usize, ChildLeg)], gpu: bool) -> Result<fold::Child, String> {
-    let seed = |n: usize| l1_seed(&[b"a child", &[n as u8], &wire::encode_proving_tape(tape)]);
+    let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
     if inside.is_empty() {
         return Ok(span);
@@ -2544,13 +2537,59 @@ pub(crate) fn l1_opening(profile: BinZkProfile, room: &str) -> Opening1 {
     if profile == BinZkProfile::Everyday80 { Opening1::EVERYDAY } else { Opening1::of_room(room) }
 }
 
+const L1_SEED_CONTEXT: &str = "solana-squared-node l1 proof seed v1";
+
 /// The seed of a proof for L1, which hides nothing: of what it proves, so that whoever lost one makes the same again and L1's check of it goes on.
 fn l1_seed(of: &[&[u8]]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("solana-squared-node l1 proof seed v1");
+    let mut h = blake3::Hasher::new_derive_key(L1_SEED_CONTEXT);
     for x in of {
         h.update(&(x.len() as u64).to_le_bytes()).update(x);
     }
     h.finalize().into()
+}
+
+/// Exactly `l1_seed(&[b"a child", &[n as u8], &encoded])` for each child. Only the first
+/// BLAKE3 chunk changes. Save its right siblings at their original input offsets so that
+/// neither the encoded tape nor a second pass over its tail is needed during proving.
+fn child_seeds(encoded: Vec<u8>) -> impl Fn(usize) -> [u8; 32] {
+    use blake3::hazmat::{self, HasherExt, Mode};
+    const LABEL: &[u8] = b"a child";
+    const HEADER: usize = 3 * 8 + LABEL.len() + 1;
+    let key = hazmat::hash_derive_key_context(L1_SEED_CONTEXT);
+    let len = encoded.len();
+    let mut end = HEADER + len;
+    let mut right = Vec::new();
+    while end > blake3::CHUNK_LEN {
+        let split = hazmat::left_subtree_len(end as u64) as usize;
+        let cv = blake3::Hasher::new_from_context_key(&key)
+            .set_input_offset(split as u64)
+            .update(&encoded[split - HEADER..end - HEADER])
+            .finalize_non_root();
+        right.push(cv);
+        end = split;
+    }
+    let first = encoded[..end - HEADER].to_vec();
+    move |n| {
+        let mut h = blake3::Hasher::new_from_context_key(&key);
+        h.update(&(LABEL.len() as u64).to_le_bytes()).update(LABEL);
+        h.update(&1u64.to_le_bytes()).update(&[n as u8]);
+        h.update(&(len as u64).to_le_bytes()).update(&first);
+        let Some((top, rest)) = right.split_first() else { return h.finalize().into() };
+        let mode = Mode::DeriveKeyMaterial(&key);
+        let left = rest.iter().rev().fold(h.finalize_non_root(), |cv, r| hazmat::merge_subtrees_non_root(&cv, r, mode));
+        hazmat::merge_subtrees_root(&left, top, mode).into()
+    }
+}
+
+#[test]
+fn child_seeds_match_the_framed_tape_at_chunk_boundaries() {
+    for len in [0, 1, 991, 992, 993, 2_015, 2_016, 2_017, 3_040, 4_065, 500 * 1024] {
+        let encoded: Vec<u8> = (0..len).map(|i| (i * 31 + i / 257) as u8).collect();
+        let seed = child_seeds(encoded.clone());
+        for n in (0..13).chain([17, 255, 256, 257]) {
+            assert_eq!(seed(n), l1_seed(&[b"a child", &[n as u8], &encoded]), "length {len}, child {n}");
+        }
+    }
 }
 
 /// The proof of a batch for its committee, checked: a device that computes wrong is found here, and not by whoever gets the proof. The proofs for L1
