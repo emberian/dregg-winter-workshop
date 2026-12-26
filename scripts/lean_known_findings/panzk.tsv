@@ -207,6 +207,7 @@ premise never established	PanZk.Zkvm.AccountHomes.Comes	meant: the layers' birth
 premise never established	PanZk.Zkvm.AccountHomes.Example.Init	meant: a fixture program that makes one thing once
 premise never established	PanZk.Zkvm.AccountHomes.Moves	run: a world step that is no run or birth: an account on its way or a death
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
+premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear
 premise never established	PanZk.Zkvm.BlindSequencing.ReleaseRule	trust: an honest member hands out its share only for a locked batch
 premise never established	PanZk.Zkvm.BlindSequencing.SignsLocked	trust: an honest member keeps this rule
 premise never established	PanZk.Zkvm.BoundedMessages.Clash	run
@@ -312,6 +313,8 @@ premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.ClearHashed	run: th
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.IsSwap	run: the act is the swap's leg: ins, outs, moved, even, bounded rest
 premise never established	PanZk.Zkvm.ShieldedPublicLiquidity.Shown	run
 premise never established	PanZk.Zkvm.SignsOnce.Kept	trust: the operator puts no older record back and runs no second machine with the key (tooth_a_record_put_back_signs_twice)
+premise never established	PanZk.Zkvm.SlotEncryption.Reads	to prove: of the cipher that runs (slot_encrypt); Packed.cipher_reads gives it for a body masked by a field element
+premise never established	PanZk.Zkvm.SlotEncryption.Recovers	to prove: of the cipher that runs (slot_encrypt, module-LWE wraps of a Shamir sharing of the tape, correct within its noise bounds); Packed.cipher_recovers gives it for shares masked by exact field keys
 premise never established	PanZk.Zkvm.SlotEncryption.ReleaseRule	trust: an honest member releases its key only for a locked batch's identity
 premise never established	PanZk.Zkvm.SolanaSquared.AllHomed	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precompile accepted the holder's signature on the consent

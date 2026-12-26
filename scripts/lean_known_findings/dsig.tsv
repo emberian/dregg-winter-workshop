@@ -74,6 +74,7 @@ premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	run: verify
 premise never established	Dsig.Crypto.SmallWood.ExtractFail	meant: the extraction-failure event the counting bound measures
 premise never established	Dsig.Crypto.SmallWood.Wrong	meant: the wrong-answer event the team bound splits on
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	meant: a layout whose pad and data rows are disjoint
+premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling	to prove: of the shipped claim coupling at the coins of an opening; shippedCoupling_of_eliminate takes the lifted kernel columns and their five pivots as premises, and the prover computes no rank of the coupling
 premise never established	Dsig.Crypto.Whir.GoodFold	run
 premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides it at run time
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
