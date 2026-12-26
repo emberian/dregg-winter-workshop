@@ -25,7 +25,7 @@
 \titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.7em}{}
 \titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
 \titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{0.8ex}
-\captionsetup{font=small,labelfont=bf,labelsep=period}
+\captionsetup{font=small,labelfont=bf,labelsep=colon}
 \setlist{nosep,leftmargin=1.6em}
 \setlength{\emergencystretch}{2em}
 \raggedbottom
@@ -60,7 +60,7 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small 26 December 2026 \quad$\cdot$\quad \emph{Predominantly AI-generated work (disclosure in Section~\ref{sec:conclusion})}\par}
+{\small 26 December 2026 \quad$\cdot$\quad \emph{Predominantly AI-generated work; see the disclosure in Section~\ref{sec:conclusion}}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
@@ -70,9 +70,10 @@
 
 \section{Introduction}\label{sec:intro}
 
-A logic programming solver reports a truth value for each atom of a ground program. How can a client check
-that these values give the well-founded model~\cite{vangelder1991wfs}, including every undefined answer?
-Consider the program
+A solver for a ground logic program reports a truth value for each atom, and whoever receives the report has to
+decide whether to rely on it. This paper is about that decision under the well-founded
+semantics~\cite{vangelder1991wfs}, which gives every normal logic program one three-valued model, in which
+each atom is true, false or undefined. Consider the ground program
 \begin{equation}\label{eq:example}
 \begin{array}{@{}l@{\qquad}l@{\qquad}l@{}}
 a. & p \leftarrow q. & x \leftarrow \neg y. \\
@@ -80,33 +81,39 @@ b \leftarrow \neg a. & q \leftarrow p. & y \leftarrow \neg x. \\
 c \leftarrow a, \neg b. & & z \leftarrow x, c.
 \end{array}
 \end{equation}
-The fact $a$ makes $b$ false and $c$ true. The atoms $p$ and $q$ are false because neither has support outside
-their cycle. The atoms $x$ and $y$ are undefined. Each would hold if the other were false, and no rule
-settles which. The status of $z$ therefore remains undefined too.
+In its well-founded model the fact $a$ makes $b$ false and $c$ true. The
+atoms $p$ and $q$ are false: each is supported only by the other. The atoms $x$ and $y$ are undefined, since each
+holds exactly if the other does not, and $z$ is undefined with $x$. A solver obtains this model as an alternating
+fixpoint~\cite{vangelder1993alternating}: in each round it runs two least-model computations, which take linear
+time~\cite{dowling1984linear}, until the set of true atoms stops growing. Program~\eqref{eq:example} needs three
+rounds. A program with $n$ atoms needs at most $n + 1$, and a fact followed by $n - 1$ rules that each negate the
+atom before needs $\lceil n/2 \rceil + 1$, counting the round that confirms.
 
-A client can recompute this model by alternating least-model computations~\cite{vangelder1993alternating}.
-Each computation takes linear time~\cite{dowling1984linear}, but the number of rounds depends on the
-program. Example~\eqref{eq:example} takes three rounds. A chain starting with a fact followed by
-$n-1$ alternating negations takes $n/2+1$ rounds for even $n$, counting the final equality test.
+A party that receives the model, such as the client of a deductive database, a second tool in a pipeline or a proof
+assistant, can confirm it by computing it again, at the solver's cost. One part of the claim has a cheaper test.
+The model is a fixpoint, and two least-model computations show that an interpretation
+reproduces itself. But the well-founded model
+is the \emph{least} such fixpoint, and the test accepts others. In program~\eqref{eq:example}, making $x$ and $z$
+true and $y$ false passes it, and so does making $y$ true and $x$ and $z$ false; these are the two stable
+models~\cite{gelfond1988stable} of the program. What has to be confirmed is that every truth value was derived and
+not chosen, and that is the part for which the solver needed its rounds.
 
-A single round can check that a proposed answer is a fixpoint. It cannot establish that the fixpoint
-is the least one. In~\eqref{eq:example}, making $x$ and $z$ true and $y$ false passes the fixpoint test.
-So does making $y$ true and both $x$ and $z$ false. These are the two stable
-models~\cite{gelfond1988stable} of the program.
-
-We ask what information a solver can attach to the answer so that a client can establish leastness in
-one pass over the program. Following the certifying algorithm approach~\cite{mcconnell2011certifying},
-we require three properties of the certificate and its checker.
+We ask what additional information lets one pass over the program decide whether a reported
+interpretation is the well-founded model. Such information is a certificate in the sense of certifying
+algorithms~\cite{mcconnell2011certifying}: the solver emits it with its answer, and a checker that is much simpler
+than the solver accepts the pair only if the answer is correct. We want three properties.
 \begin{itemize}
 \item \emph{Exactness.} An interpretation is accepted with some certificate if and only if it is the well-founded
   model. A wrong interpretation is refused whatever certificate accompanies it, and the right one always has a
   certificate.
 \item \emph{Size.} The certificate is one number below $n$ for each atom, and names no rule.
-\item \emph{Linear-time checking.} The checker scans the rules and their bodies once, with two additional passes over the atoms.
+\item \emph{Linear-time checking.} The checker scans the rules and their bodies once and passes over the atoms
+  twice.
 \end{itemize}
 
 The certificate of this paper is a \emph{rank} $r$ that maps every atom to a number in $\{0, \dots, n-1\}$. Three
-tests relate the ranks to the truth values. Every true body must have a true head. A true atom needs a rule whose body is true and whose atoms all have a
+tests relate the ranks to the truth values. Every rule whose body is true has a true head, and a true atom needs a
+rule whose body is true and whose atoms all have a
 smaller rank. Every rule for a false atom must contain a false positive premise whose rank is not larger, or a
 negated true atom whose rank is smaller. An undefined atom needs a rule in which no negated atom is true and every
 positive premise is not false and has a smaller rank. For program~\eqref{eq:example} the ranks
@@ -114,38 +121,43 @@ $r(a) = r(p) = r(q) = 0$, $r(b) = 3$, $r(c) = 4$, $r(x) = r(y) = 5$ and $r(z) = 
 passes with any other truth values. The contributions are the following.
 \begin{itemize}
 \item A three-valued interpretation of a ground normal program passes the three tests for some rank if and only if
-  it is the well-founded model (Section~\ref{sec:single}, Result~\ref{res:exact}). The range
-  $\{0, \dots, n-1\}$ cannot be made smaller (Result~\ref{res:strict}).
+  it is the well-founded model (Section~\ref{sec:single}, Theorem~\ref{thm:exact}). On a chain of $n$ atoms, a fact
+  followed by $n - 1$ implications, the tests admit only the rank that uses all $n$ values, so the range cannot be
+  made smaller for these tests (Result~\ref{res:strict}).
 \item A checker decides the tests in one scan of $2n + m + L$ loop iterations for $m$ rules and $L$ literal
-  occurrences, and a rank is computed from the two level mappings that a solver's computation defines, in $130n$
+  occurrences, and a rank is computed from two level mappings supplied by a solver, in $130n$
   steps of a radix tree (Results~\ref{res:checker} and~\ref{res:generate}).
 \item The tests compile to a constraint system over 64-bit words that is satisfiable exactly for the truth values
   of the well-founded model, and that accepts the same ranks as the checker (Section~\ref{sec:circuit},
   Result~\ref{res:circuit}).
-\item All of these statements are machine-checked in Lean~4~\cite{demoura2021lean4}. Section~\ref{sec:cost}
-  measures the checker against two certificates with more columns and against direct evaluation.
+\item These statements are machine-checked in Lean~4~\cite{demoura2021lean4} for programs with fewer than $2^{32}$
+  atoms (Section~\ref{sec:proved}), and Section~\ref{sec:single} proves the first without that bound.
+  Section~\ref{sec:cost} measures the checker against two certificates with more columns and against direct
+  evaluation by the alternating fixpoint.
 \end{itemize}
 
-The decided-atom comparisons are the conditions by which Hitzler and Wendt characterize the
-well-founded model as the \emph{greatest} model that admits a level mapping on its true and false
-atoms~\cite{hitzler2005uniform}. The undefined-support test specializes the condition by which Lifschitz, McCain, Przymusinski and St\"ark
+The ingredients are known. The conditions on true and on false atoms are those by which Hitzler and Wendt
+characterize the well-founded model as the \emph{greatest} model that admits a level mapping on its true and false
+atoms~\cite{hitzler2005uniform}. The condition on undefined atoms is, restricted to them, the one by which
+Lifschitz, McCain, Przymusinski and St\"ark
 characterize it as the \emph{least} pair of sets that admits a level mapping on the atoms that are not
 false~\cite{lifschitz1995loop}, and it is the decreasing criterion in the proof method of Ferrand and
 Deransart~\cite{ferrand1993proof}. Each characterization bounds the model from one side and needs its extremal
 clause, which is not a test on the rules. This paper takes the conjunction, which bounds the model from both sides
-and needs neither clause, puts it on one rank below $n$, and supplies the exact statement, the checker, rank generation and the circuit with machine-checked proofs. Section~\ref{sec:related} compares with these and
+and needs neither clause, puts it on one rank below $n$, and supplies the exact statement, the checker, the
+generation of ranks and the circuit with machine-checked proofs. Section~\ref{sec:related} compares with these and
 other works.
 
 \section{Normal programs and the well-founded fixpoint}\label{sec:wfs}
 
 \para{Programs and interpretations.} A \emph{normal program} $P$ over a finite set $\At$ of $n$ atoms is a finite
 list of $m$ rules. A rule $\rho$ has a head $h \in \At$, a list $\Bp(\rho)$ of atoms, its positive premises, and a
-list $\Bn(\rho)$ of atoms, which occur negated. We write the rule $h \leftarrow \Bp(\rho), \neg \Bn(\rho)$. The number of
+list $\Bn(\rho)$ of atoms, which occur negated; we write it $h \leftarrow \Bp(\rho), \neg \Bn(\rho)$. The number of
 literal occurrences is $L = \sum_\rho (|\Bp(\rho)| + |\Bn(\rho)|)$. All programs in this paper are ground, and a
-program need not be stratified~\cite{apt1988declarative}. An atom may depend on itself through negation. An
+program need not be stratified~\cite{apt1988declarative}: an atom may depend on itself through negation. An
 \emph{interpretation} is a pair $(T, F)$ of disjoint subsets of $\At$, the true and the false atoms. We write
 $U = \At \setminus (T \cup F)$ for the undefined atoms and $S = \At \setminus F$ for the atoms that are not false.
-A positive premise $b$ is true if $b \in T$ and false if $b \in F$. A negated atom $c$ makes its literal true if
+A positive premise $b$ is true if $b \in T$ and false if $b \in F$; a negated atom $c$ makes its literal true if
 $c \in F$ and false if $c \in T$. A body is true if all its literals are. Program~\eqref{eq:example} has
 $n = m = 8$ and $L = 9$.
 
@@ -154,7 +166,8 @@ negation that remains when every rule with a negated atom in $J$ is deleted and 
 from the other rules~\cite{gelfond1988stable}. It has a least model $\G(J)$. A larger $J$ deletes more rules, so
 $\G$ is antimonotone and $\G^2$ is monotone. The \emph{well-founded model} $(\Ts, \Fs)$ of $P$ consists of the least
 fixpoint $\Ts$ of $\G^2$ and of $\Fs = \At \setminus \G(\Ts)$~\cite{vangelder1993alternating}. It is reached from
-$T_0 = \emptyset$ by $T_{i+1} = \G^2(T_i)$ after at most $n$ strict steps and one that confirms. In the original
+$A_0 = \emptyset$ by $A_{i+1} = \G^2(A_i)$ after at most $n$ strict steps and one that confirms; these steps are the
+\emph{rounds} of the alternating fixpoint. In the original
 definition~\cite{vangelder1991wfs}, a set $X$ is \emph{unfounded} with respect to $(T, F)$ if every rule for an
 atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. No atom of an unfounded set can be derived
 in $P^T$ when $F$ is disjoint from $\G(T)$, and $\At \setminus \G(T)$ is then the greatest unfounded set. That
@@ -163,7 +176,11 @@ definition iterates the operator
 W_P(T, F) = \bigl(&\{\, h : \text{a rule for $h$ has a true body in $(T, F)$} \,\},\\
  &\At \setminus \G(T)\bigr)
 \end{align*}
-from $(\emptyset, \emptyset)$, and its limit is the same pair. The Lean development defines $(\Ts, \Fs)$ by this
+from $(T_0, F_0) = (\emptyset, \emptyset)$ by $(T_{k+1}, F_{k+1}) = W_P(T_k, F_k)$, and the limit of these
+\emph{stages} is the same pair. A stage is not a round: for the program $a.$, $b \leftarrow a$, the set $A_1$ is
+$\{a, b\}$ and $T_1$ is $\{a\}$. The sets $T_k$ grow with $k$, so the sets $\G(T_k)$ shrink, and
+$F_{k+1} = \At \setminus \G(T_k)$ is disjoint from $\G(T_{k+1})$, as the statement about unfounded sets requires.
+The Lean development defines $(\Ts, \Fs)$ by this
 iteration and proves the characterization by $\G^2$ (Result~\ref{res:exact}).
 
 For program~\eqref{eq:example}, $\G(\emptyset) = \{a, b, c, x, y, z\}$, and $\G$ of that set is $\{a\}$, because
@@ -174,33 +191,36 @@ $\G(\Ts) = \{a, c, x, y, z\}$ and $\Fs = \{b, p, q\}$, which leaves $x$, $y$ and
 \para{What a check has to establish.} An interpretation $(T, F)$ is the well-founded model if and only if it
 decides nothing without reason, $T \subseteq \Ts$ and $F \subseteq \Fs$, and decides everything that has a reason,
 $\Ts \subseteq T$ and $\Fs \subseteq F$. The first pair of inclusions is the difficult one. Membership in a least
-fixpoint is witnessed by a derivation with no circular justification. The standard witness of a derivation without circularity is a
+fixpoint is a statement about derivations: an atom belongs to it if it can be derived without assuming itself, and
+a fixpoint test cannot see the difference. The standard witness of a derivation without circularity is a
 \emph{level mapping}, a function from atoms to natural numbers that decreases from a conclusion to its premises.
 
 \para{Two level mappings.} The definition of the model contains two least fixpoints, and each asks for its own
 level mapping. The first, $\sigma$, is on the decided atoms and justifies them, by the conditions of Hitzler and
-Wendt~\cite{hitzler2005uniform}. A true atom has a rule whose body
-is true and whose atoms have smaller level. Every rule for a false atom contains a positive premise that is
+Wendt~\cite{hitzler2005uniform}: a true atom has a rule whose body
+is true and whose atoms have smaller level; and every rule for a false atom contains a positive premise that is
 false, or a negated atom that is true and has smaller level. The false positive premise may not have a larger
-level than the head, but it may have the same one. The two false atoms $p$ and $q$ in~\eqref{eq:example} require this tie. The second
+level than the head, but it may have the same one. This is forced by unfounded sets: neither $p$ nor $q$ of
+program~\eqref{eq:example} has support outside their cycle, and neither can come first. The second
 level mapping, $\ell$, is on the atoms that are not false, by the condition of Lifschitz et
 al.~\cite{lifschitz1995loop} and of Ferrand and Deransart~\cite{ferrand1993proof}, and shows that none of them
-could have been made false. Each atom of $S$ has a rule of $P^T$ whose positive premises are in $S$ and have smaller level, so that
+could have been made false:
+each atom of $S$ has a rule of $P^T$ whose positive premises are in $S$ and have smaller level, so that
 $S \subseteq \G(T)$. With the closure conditions, that a rule with a true body has a true head and that $S$ is
 closed under the rules of $P^T$, the two level mappings characterize the well-founded model exactly. We call an
 interpretation with two such mappings a \emph{dual certificate}. The development on which this paper builds proves
 the characterization for levels that are 64-bit words (theorem \lean{wfs\_dualRank\_iff} of
-Appendix~\ref{app:statements}). A solver can record $\sigma(a)$ as the round of the iteration of
-$W_P$ in which $a$ is decided, and $\ell(a)$ as the step of the least-model computation of $\G(\Ts)$ at which $a$
+Appendix~\ref{app:statements}). A solver can record both mappings: $\sigma(a)$ is the stage of the iteration of
+$W_P$ at which $a$ is decided, and $\ell(a)$ is the step of the least-model computation of $\G(\Ts)$ at which $a$
 is derived. In program~\eqref{eq:example}, $\sigma$ is $1$ on $a$, $p$ and $q$, $2$ on $b$ and $3$ on $c$, and
 $\ell$ is $1$ on $a$, $x$ and $y$, $2$ on $c$ and $3$ on $z$.
 
 \section{Single-rank certificates and linear-time verification}\label{sec:single}
 
-\para{One order suffices.} $\sigma$ compares decided
+\para{One order suffices.} The two level mappings constrain different sets of atoms: $\sigma$ compares decided
 atoms with each other, and $\ell$ compares atoms that are not false. They meet on the true atoms, and there $\sigma$
 already does the work of $\ell$. The rule that supports a true atom under $\sigma$ has only false atoms under
-negation, so it is a rule of $P^T$, and its positive premises are true and earlier in $\sigma$. It is therefore
+negation, so it is a rule of $P^T$, and its positive premises are true and earlier in $\sigma$; it is therefore
 also a support in the sense of $\ell$. What remains of $\ell$ are the undefined atoms. Their supports have
 premises that are true or undefined. If every decided atom is placed before every undefined atom, the true
 premises are earlier without further condition, and the undefined ones are ordered by $\ell$. One order, the
@@ -220,9 +240,10 @@ with a rank $r : \At \to \{0, \dots, n-1\}$ that passes three tests.
 \end{enumerate}
 \end{dfn}
 
-For program~\eqref{eq:example} take $T = \{a, c\}$, $F = \{b, p, q\}$ and the ranks of the introduction. For test~(1), the fact $a$ has an empty body, and $c \leftarrow a, \neg b$ has $r(a) = 0 < 4$ and $r(b) = 3 < 4$. No other rule
-has a true body. For test~(2), the rule for $b$ negates the true atom $a$ of rank $0 < 3$. The rule for $p$ has the
-false premise $q$ with $r(q) \le r(p)$, and the rule for $q$ has $p$. For test~(3), the rules for $x$ and $y$ negate
+For program~\eqref{eq:example} take $T = \{a, c\}$, $F = \{b, p, q\}$ and the ranks of the introduction. Test~(1):
+the fact $a$ has an empty body, and $c \leftarrow a, \neg b$ has $r(a) = 0 < 4$ and $r(b) = 3 < 4$; no other rule
+has a true body. Test~(2): the rule for $b$ negates the true atom $a$ of rank $0 < 3$; the rule for $p$ has the
+false premise $q$ with $r(q) \le r(p)$, and the rule for $q$ has $p$. Test~(3): the rules for $x$ and $y$ negate
 an atom that is not true and have no positive premise, and $z \leftarrow x, c$ has $r(x) = 5 < 7$ and
 $r(c) = 4 < 7$ with neither premise false.
 
@@ -231,31 +252,35 @@ Let $P$ be a ground normal program and $(T, F)$ an interpretation. A rank $r$ fo
 single-rank certificate exists if and only if $(T, F)$ is the well-founded model of $P$.
 \end{thm}
 
-The Lean proof converts between single-rank and dual certificates and uses the characterization by two level
-mappings. A direct argument is short, and shows the role of each comparison.
+Result~\ref{res:exact} is the machine-checked form of this theorem, for programs with fewer than $2^{32}$ atoms. Its
+Lean proof converts between single-rank and dual certificates and uses the characterization by two level
+mappings. The following direct argument has no bound on $n$, and shows the role of each comparison.
 
-\emph{A certificate implies the model.} We show $T \subseteq \Ts$ and $F \subseteq \Fs$ by strong induction on $k$. We prove that every
+\emph{A certificate implies the model.} We show $T \subseteq \Ts$ and $F \subseteq \Fs$ by strong induction on $k$:
+every
 true atom of rank $k$ is in $\Ts$, and every false atom of rank at most $k$ is in $\Fs$. Let $X$ be the set of false
 atoms of rank at most $k$. By test~(2), every rule for an atom $a \in X$ has a false positive premise of rank at
 most $r(a)$, which is again in $X$, or a negated true atom of rank below $r(a) \le k$, which is in $\Ts$ by
-induction. So $X$ is unfounded with respect to $(\Ts,\emptyset)$, and $X \subseteq \At \setminus \G(\Ts) = \Fs$. For a true
+induction. So $X$ is unfounded with respect to $(\Ts, \emptyset)$, and $X \subseteq \At \setminus \G(\Ts) = \Fs$. For a true
 atom $a$ of rank $k$, the rule of test~(1) has positive premises in $\Ts$ by induction and negated atoms in $X$,
 so its body is true in $(\Ts, \Fs)$, and $a \in \Ts$ because the well-founded model is a fixpoint of $W_P$. For the
-converse inclusions we first show $\G(T) = S$. The set $S$ is closed under $P^T$ because a rule with no negated atom in
-$T$ and all positive premises in $S$ cannot have a false head, by test~(2). Hence $\G(T) \subseteq S$. Every atom
-of $S$ is in $\G(T)$, by induction on its rank. An undefined atom has the support of test~(3), and for a true atom the
+converse inclusions we first show $\G(T) = S$. The set $S$ is closed under $P^T$: a rule with no negated atom in
+$T$ and all positive premises in $S$ cannot have a false head, by test~(2); hence $\G(T) \subseteq S$. Every atom
+of $S$ is in $\G(T)$, by induction on its rank: for an undefined atom this is test~(3), and for a true atom the
 rule of test~(1) is a rule of $P^T$ with earlier premises in $T \subseteq S$. Now the stages $(T_k, F_k)$ of the
-iteration of $W_P$ stay inside $(T, F)$. A rule whose body is true in $(T_k, F_k)$ has a true body in $(T, F)$ and
+iteration of $W_P$ stay inside $(T, F)$: a rule whose body is true in $(T_k, F_k)$ has a true body in $(T, F)$ and
 so a head in $T$ by the first part of test~(1), and $\At \setminus \G(T_k) \subseteq \At \setminus \G(T) = F$
 because $\G$ is antimonotone.
 
-\emph{The model has a certificate.} Order the decided atoms by the round $\sigma$ in which the iteration of $W_P$
+\emph{The model has a certificate.} Order the decided atoms by the stage $\sigma$ at which the iteration of $W_P$
 decides them, put all undefined atoms after them in the order $\ell$ of their derivation in $\G(\Ts)$, and let
-$r(a)$ be the number of atoms strictly before $a$. For test~(1), a rule with a true body has a true head because the model is a fixpoint of $W_P$, and an atom that
-becomes true in round $k$ is the head of a rule whose body was true after round $k - 1$. For test~(2), an atom $a$ that becomes false in round $k$ is not in
+$r(a)$ be the number of atoms strictly before $a$. Test~(1): a rule with a true body has a true head because the
+model is a fixpoint of $W_P$, and an atom that
+enters $T_k$ is the head of a rule whose body is true in $(T_{k-1}, F_{k-1})$, so that its premises were decided
+before stage $k$. Test~(2): an atom $a$ that enters $F_k$ is not in
 $\G(T_{k-1})$, so every rule for it has a negated atom in $T_{k-1}$ or a positive premise outside $\G(T_{k-1})$,
-which is false after round $k$ at the latest. For test~(3), an undefined atom is derived in $\G(\Ts)$ by a rule with
-no negated atom in $\Ts$ whose premises are derived before it. Such a premise is not false, and it is either true
+which is in $F_k$ and so decided at stage $k$ at the latest. Test~(3): an undefined atom is derived in $\G(\Ts)$ by a rule with
+no negated atom in $\Ts$ whose premises are derived before it; such a premise is not false, and it is either true
 and precedes every undefined atom, or undefined with a smaller $\ell$. \qed
 
 \begin{figure}[t]
@@ -263,73 +288,79 @@ and precedes every undefined atom, or undefined with a smaller $\ell$. \qed
 \input{figures/cycles}
 \caption{The two cycles of program~\eqref{eq:example} under the three tests of Definition~\ref{def:cert}. A solid
 arrow is a positive dependency, a dashed arrow a negative one. On the positive cycle, true or undefined atoms need
-strictly descending positive premises, which a cycle does not have. False atoms pass with equal ranks. On the
-negative cycle, a true atom and a false atom would each need the other to be earlier. Undefined atoms pass at any
+strictly descending positive premises, which a cycle does not have; false atoms pass with equal ranks. On the
+negative cycle, a true atom and a false atom would each need the other to be earlier; undefined atoms pass at any
 rank, because in the reduct by the true atoms both rules are facts.}\label{fig:cycles}
 \end{figure}
 
 \para{The role of each comparison.} Figure~\ref{fig:cycles} shows the three tests on the two cycles of
-program~\eqref{eq:example}. Strictness in tests~(1) and~(3) refuses every marking of the positive cycle except
-``both false'', and the weak comparison in test~(2) admits that one, with equal ranks. On the negative cycle,
-strictness in tests~(1) and~(2) excludes both stable models. For instance, $x$ true needs $y$ earlier and $y$ false needs $x$ earlier.
+program~\eqref{eq:example}. On the positive cycle, strictness in tests~(1) and~(3) refuses both atoms true and
+both atoms undefined, and the weak comparison in test~(2) admits both false, with equal ranks. A marking that gives
+the two atoms different truth values fails on the truth values alone. On the negative cycle,
+strictness in tests~(1) and~(2) refuses both stable models: with $x$ true and $y$ false, $x$ needs $y$ earlier and
+$y$ needs $x$ earlier.
 Test~(3) is what makes ``undefined'' a claim that has to be supported. Without it, the program $p \leftarrow p$
 passes with $p$ undefined. Without the ranks, the tests say that an atom is true, false or undefined as the bodies
 of its rules are, which makes the interpretation a fixpoint of Fitting's three-valued
-operator~\cite{fitting1985kripke}. Program~\eqref{eq:example} has nine such fixpoints. The pair $p,q$ can be both true, both false
-or both undefined. Independently, $(x,y,z)$ may take the values $(T,F,T)$, $(F,T,F)$ or $(U,U,U)$. With the
+operator~\cite{fitting1985kripke}. Program~\eqref{eq:example} has nine of those: $p$ and $q$ both true, both false
+or both undefined, combined with $(x, y, z)$ true, false, true, or false, true, false, or all undefined. With the
 ranks, one of the nine remains. Result~\ref{res:strict} states the refusals that are
 machine-checked.
 
-\para{Tightness of the range.} A fixed-width encoding of the ranks needs $\lceil \log_2 n \rceil$ bits per atom, and no smaller range of
-ranks is enough for this form of certificate. In the program $a_0.$, $a_{i+1} \leftarrow a_i$ for $i + 1 < n$,
-every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < r(a_{n-1})$. Since ranks are below $n$, the only
+\para{Tightness of the range.} A fixed-width encoding of the ranks needs $\lceil \log_2 n \rceil$ bits per atom,
+and no smaller range of
+ranks is enough for these tests. In the program on $n$ atoms with the fact $a_0$ and the $n - 1$ rules
+$a_{i+1} \leftarrow a_i$ for
+$i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < r(a_{n-1})$. Since ranks are below $n$, the only
 certificate has $r(a_i) = i$ (Result~\ref{res:strict}).
 
-\para{The checker.} Support is existential over the rules for one head. Closure and blocking are universal.
-A single mark per atom suffices to remember whether a suitable support has appeared. No rule indices need
-to accompany the ranks.
-
-The checker scans each rule body once. Five flags record whether the atoms are in range, the body is true,
-the body is true with all ranks earlier, a premise blocks the rule, and the body qualifies for undefined
-support. The last flag requires no negated true atom and strictly earlier nonfalse positive premises.
-The scan rejects out-of-range atoms, a true body with a head outside $T$, or an unblocked rule with head
-in $F$. It marks a true head using the third flag and other heads using the fifth.
-The final pass rejects any rank at least $n$ and any unmarked atom outside $F$.
-
-The scan charges one visit per initialized mark, per rule, per literal occurrence and per atom in the final pass.
-This gives $2n+m+L$ visits, or 33 for~\eqref{eq:example}. Each visit uses a constant number of operations
-on words and array entries. For word-sized inputs and counters, with constant-time reads and in-place updates,
-the time is $O(n+m+L)$ and the auxiliary space is $O(n)$ words. Lean proves the count of visits
-(Result~\ref{res:checker}). The time and space bounds follow from the stated machine model.
+\para{The checker.} Tests~(1) and~(3) ask, for an atom, whether \emph{some} rule supports it; closure and
+test~(2) ask something of \emph{every} rule. One mark per atom records whether a support has appeared, so the
+certificate need not name a supporting rule. The checker initializes the marks and scans the rules once. For
+each rule it folds over the body and computes five Booleans: the atoms are in range; the body is true; the body is
+true and strictly earlier than the head; the rule is blocked in the sense of test~(2); and no negated atom is true
+while every positive premise is not false and strictly earlier. The input is rejected if an atom of a rule is out of
+range, if a body is true and its head is not,
+or if a head is false and its rule is not blocked. The scan marks the head if the rule supports it in the sense
+that the status of the head requires: by the third Boolean if the head is true, and by the fifth otherwise.
+A final loop over the atoms rejects a rank that is not below $n$ and an atom that is not false and not marked.
+Counting one iteration for each initialized mark, each rule, each literal occurrence and each atom of the final
+loop gives $2n + m + L$ iterations, which is $33$ for program~\eqref{eq:example}. Each iteration reads a constant
+number of array entries, compares ranks, and writes at most one mark. On a machine whose words hold the atoms, the
+ranks and the counters, with constant-time array reads and updates in place, the check therefore takes time
+$O(n + m + L)$ and $n$ marks of working memory. The
+iteration count is proved; the time and space bounds are this argument (Result~\ref{res:checker}).
 
 \begin{figure}[t]
 \centering
 \input{figures/compress}
 \caption{Rank generation for program~\eqref{eq:example}. The level mapping $\sigma$ is read on the decided atoms and
-$\ell$ on the undefined ones. The levels in grey are not used. The key of an atom is $(0, \sigma)$ or $(1, \ell)$,
+$\ell$ on the undefined ones; the levels in grey are not used. The key of an atom is $(0, \sigma)$ or $(1, \ell)$,
 compared lexicographically, and its rank is the number of atoms with a smaller key. Atoms with equal keys share a
 rank, as test~(2) requires for $p$ and $q$.}\label{fig:compress}
 \end{figure}
 
-\para{Rank generation.} Suppose a solver supplies the two level mappings of Section~\ref{sec:wfs} as arrays of 64-bit words. Rank generation gives each atom the key $\kappa(a) = (0, \sigma(a))$ if $a$
+\para{Rank generation.} Suppose a solver supplies the two level mappings of a dual certificate
+(Section~\ref{sec:wfs}) as arrays of 64-bit words. Rank generation gives each atom the key $\kappa(a) = (0, \sigma(a))$ if $a$
 is decided and $\kappa(a) = (1, \ell(a))$ if it is undefined, compares keys lexicographically, and sets
 \[ r(a) \;=\; \bigl|\{\, b \in \At : \kappa(b) < \kappa(a) \,\}\bigr| . \]
 This number is below $n$, and $r(a) < r(b)$ holds exactly if $\kappa(a) < \kappa(b)$, so that strict comparisons
 and ties are both preserved (Figure~\ref{fig:compress}). The tests of a dual certificate then imply the three
-tests for $r$, by the argument at the beginning of this section. Each key is encoded as $\sigma(a)$ or $2^{64} + \ell(a)$. We insert the keys into a binary radix tree of depth $65$
+tests for $r$, by the argument at the beginning of this section. The ranks are computed without sorting: a key is
+stored as the number $\sigma(a)$ or $2^{64} + \ell(a)$, all keys are inserted into a binary radix tree of depth $65$
 whose nodes count the keys in their left subtree, and the rank of a key is the sum of the counts at the nodes where
 its path turns right. This takes $65$ steps per key in each of the two passes, $130n$
-in total (Result~\ref{res:generate}). With array access and fixed-width keys, each insertion and
-lookup costs at most 65 constant-time steps plus a constant for the leaf. Building keys and
-writing the output take linear time too. The tree has at most $65n$ internal nodes. For program~\eqref{eq:example} it yields the ranks of the introduction. The
+in total (Result~\ref{res:generate}). For program~\eqref{eq:example} it yields the ranks of the introduction. The
 ranks $0$ for $a$, $p$ and $q$, $1$ for $b$, $2$ for $c$, $3$ for $x$ and $y$, and $4$ for $z$, which number the
 levels consecutively, pass as well.
 
 \section{Arithmetic circuit compilation}\label{sec:circuit}
 
 The three tests are conjunctions, over atoms, rules and literal occurrences, of conditions that each mention a
-bounded number of truth values and ranks. The only unbounded part is the choice of a supporting rule for an atom.
-A circuit can leave that choice to the assignment. Each atom states the index of a rule, and a table lookup returns
+bounded number of truth values and ranks, with two exceptions. A conjunction or disjunction over the body of a rule
+is as long as the body, and becomes a chain with one new word and one constraint per literal. The choice of a
+supporting rule for an atom ranges over all rules, and
+a circuit can leave that choice to the assignment: the atom states the index of a rule, and a table lookup returns
 what the circuit has established about that rule. The tests therefore compile to a constraint system whose size is
 linear in $n + m + L$, and the question is whether its satisfying assignments are exactly the certificates.
 
@@ -341,49 +372,58 @@ and the entry at that address in a table, and the table is itself a range of wor
 are designated as the \emph{public input}. A public input is \emph{satisfiable} if an assignment agrees with it on
 those words and satisfies every constraint.
 
-\para{Layout.} Each atom has ten words. Two hold the public bits $t,f$, two hold the rank and its range-check witness, and two hold masks for $t,f$. The last four hold two rule indices and the corresponding table entries. Each rule has two bits, $v_1$ and $v_3$, which claim that the rule is a support in
+\para{Layout.} Each atom has ten words: its two status bits, $t$ and $f$, which are the public input; its rank;
+a word for the range check $r(a) < n$; two masks derived from the status bits; and two rule indices with the two
+table entries read at them. Each rule has two bits, $v_1$ and $v_3$, which claim that the rule is a support in
 the sense of test~(1) and of test~(3), and one table entry that packs its head with the two bits. Each literal
 occurrence has the auxiliary words of its comparisons and one bit that says whether it blocks the rule.
 
-\para{Comparisons.} A comparison of two words costs one AND constraint. For words $x$, $y$ and a third word $c$,
-the constraint
+\para{Comparisons.} For words $x$, $y$ and a third word $c$, the AND constraint
 \[ (x \oplus y) \wedge \bigl(y \oplus (c \ll 1)\bigr) \;=\; c \oplus (c \ll 1) \]
 holds exactly if $c$ is the word of borrows of the subtraction $x - y$, and then the highest bit of $c$ is $1$
 exactly if $x < y$ as unsigned numbers. We call $c$ a \emph{borrow word}. Every ``$<$'' and ``$\le$'' of the tests
-is one borrow word and a constraint on its highest bit.
+is one borrow word, defined by this constraint, and one more constraint on its highest bit; ``$\le$'' subtracts in
+the other order.
 
 \para{The tests as constraints.} For a rule, the constraints force $v_1 = 1$ to imply that every positive premise
 is true and every negated atom false, each with a smaller rank than the head, and $v_3 = 1$ to imply that no
 negated atom is true and every positive premise is not false and has a smaller rank. A conjunction over the body
 is a chain of AND constraints with one new word per literal, and each rule has three. Closure is one, whose result
-may be $1$ only if the head is true. For blocking, the conjunction of the head's bit $f$ with the negations
-of all blocking bits must be $0$. The third states that $S$ is closed under $P^T$, which test~(2) implies. For an atom, the two lookups read the entries of the rules it names. If $t = 1$ the
+may be $1$ only if the head is true. Blocking is another: the conjunction of the head's bit $f$ with the negations
+of all blocking bits must be $0$. The third states that $S$ is closed under $P^T$, which test~(2) implies. For an atom, the two lookups read the entries of the rules it names; if $t = 1$ the
 first entry must carry this atom as its head and $v_1 = 1$, and if $f = 0$ the second must carry this atom and
-$v_3 = 1$. Both lookups are made for every atom, with an arbitrary valid index when the condition does not apply.
+$v_3 = 1$. Both lookups are made for every atom, and any index of the table satisfies one whose condition does not
+apply.
 A true atom also meets the second condition, since its support for test~(1) is a support for test~(3).
 
-\para{Size.} With $L^{+}$ positive and $L^{-}$ negative literal occurrences and $M$ the least power of two that is
+\para{Size.} For a program with fewer than $2^{32}$ rules, with $L^{+}$ positive and $L^{-}$ negative literal
+occurrences and $M$ the least power of two that is
 at least $\max(m, 2)$, the emitted system has
 \begin{align*}
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
 & 11n + 6m + 11L^{+} + 8L^{-} + (M - m) \ \text{AND constraints}
 \end{align*}
 and $2n$ lookups into one table of $M$ entries, with $2n$ words of public input. These formulas are counted from
-the definition of the emitter and agree with the emitted systems of Section~\ref{sec:cost}. For
+the definition of the emitter (Appendix~\ref{app:measure}) and agree with the emitted systems of Section~\ref{sec:cost}. For
 program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, they give 159 words, 223 AND constraints and 16
 lookups.
 
-\para{Both directions.} For a well-formed program with fewer than $2^{32}$ rules, a public input is satisfiable
-if and only if it is the status vector of the well-founded model, and for any status vector and rank array, an
+\para{Both directions.} For a program with fewer than $2^{32}$ atoms and fewer than $2^{32}$ rules, a public input
+is satisfiable
+if and only if it is the status vector of the well-founded model, and for any status vector and rank array, both of
+length $n$, an
 assignment that satisfies the system and carries these ranks exists if and only if the checker of
 Section~\ref{sec:single} accepts them (Result~\ref{res:circuit}). From a satisfying assignment one reads the rank
 words and obtains a single-rank certificate. In the other direction, a certificate determines the borrow words,
-the rule and blocking bits, and an index for each required support. Unused lookups may select any in-range entry, including a padded zero entry.
+the rule bits and the blocking bits, and the index of a supporting rule for each atom that needs one. An atom that
+needs none reads index $0$. That index is in the table even for a program without rules ($m = 0$), because the
+table is padded with zero entries to $M \ge 2$.
 
 \para{What one rank saves in the circuit.} The same emitter with two level words per atom is the circuit of the
 dual certificate. Identifying the two levels frees one word per atom, which the single-rank circuit uses for the
 borrow word of the range check, at two more AND constraints per atom. The single rank therefore makes the
-certificate smaller and the scan simpler, and leaves the circuit as large as it was (Table~\ref{tab:size}).
+certificate smaller and the scan simpler, and the circuit keeps its number of words and gains $2n$ AND constraints
+(Table~\ref{tab:size}).
 
 \section{Formal results}\label{sec:proved}
 
@@ -401,8 +441,7 @@ certificate smaller and the scan simpler, and leaves the circuit as large as it 
 
 \input{conclusion}
 
-{\small\sloppy
-\AddToHook{env/thebibliography/begin}{\raggedright}
+{\footnotesize\tolerance=9999\setlength{\emergencystretch}{4em}\hfuzz=1pt\let\sloppy\relax
 \bibliographystyle{abbrvunsrt}
 \bibliography{refs}
 }

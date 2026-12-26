@@ -1,14 +1,18 @@
-One order suffices because the rules that justify true atoms already establish their
-positive support in the reduct. Only the undefined atoms still need an order of their own.
-Placing them after the decided atoms gives the bounded rank, and equal levels retain
-exactly the weak comparisons needed by an unfounded positive cycle.
+One order suffices because the rule that justifies a true atom is already a support for it in the reduct, so that
+only the undefined atoms need an order of their own. Placed after the decided atoms, they share one rank below $n$
+with them, and equal ranks keep the weak comparison that an unfounded set needs. The resulting certificate is
+exact, its range is tight for the three tests, a verified scan checks
+it in $2n + m + L$ iterations, and the tests compile to a constraint system with a two-sided theorem. A recipient
+needs the checker of Result~\ref{res:checker} and nothing else. Three limits matter for use. Programs must be
+ground, and a certificate for a program with variables is a certificate for its grounding. The solver has to emit
+a rank. The verified way to obtain one is to convert two level mappings, and the conversion alone cost between 53
+and 424 times the check on the measured programs. On the measured positive cycles, which the alternating fixpoint
+settles in one round, recomputing was faster than checking.
 
-The measurements distinguish two uses of the result. A recipient of a rank vector can check
-a long chain in one scan. A solver that already has two level mappings can produce that
-vector, but the measured conversion costs much more than a single check. For the positive
-cycles studied here, a recipient can recover the model faster by direct evaluation.
-
-\para{Artifact and disclosure.} The accompanying archive contains the Lean modules,
-the extractor for Appendix~\ref{app:statements}, the raw measurements and the build script
-\texttt{check.py}. Anthropic Claude and OpenAI GPT models carried out the derivations,
-formalization, measurements and drafting. This preprint has not undergone external peer review.
+\para{Artifact and disclosure.} The Lean~4 modules of Table~\ref{tab:status}, the program that prints
+Appendix~\ref{app:statements} from the compiled modules, the measurement program with its raw output, and a script
+that rebuilds all of them are in the archive that accompanies this paper and in the development repository at the
+state identified in Appendix~\ref{app:statements}. This article is designated \textbf{Predominantly AI-generated
+work}: AI systems (Anthropic Claude and OpenAI GPT models) carried out the derivations, the Lean~4
+proofs, the measurements and the drafting of the manuscript. This preprint has not
+undergone external peer review.

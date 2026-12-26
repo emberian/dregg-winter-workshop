@@ -1,11 +1,12 @@
-A solver for a ground normal logic program can report a three-valued model that is a fixpoint
-but differs from the well-founded model. We present a certificate that lets a recipient check the
-entire answer, including undefined atoms, in one scan of the rules. For a program with $n$ atoms,
-$m$ rules and $L$ literal occurrences, the certificate adds one integer in $\{0,\ldots,n-1\}$ per
-atom. Three local tests admit a ranking exactly for the well-founded model. A chain of implications
-requires all $n$ levels in this format. We prove in Lean~4 the characterization by the alternating
-fixpoint, the equivalence of the array checker to the tests, and the checker's count of $2n+m+L$
-visits. The linear time bound follows on a word RAM. We also verify conversion from two supplied
-level mappings and prove that the emitted word constraints accept exactly the same individual
-certificates. On an alternating chain of 4,096 atoms, median checking time was 0.326\,ms, compared
-with 486\,ms for direct alternating evaluation.
+The well-founded semantics assigns to every normal logic program a three-valued model in which each atom is true,
+false or undefined. For a ground program with $n$ atoms, $m$ rules and $L$ literal occurrences, alternating-fixpoint
+evaluation can take linearly many rounds of linear-time least-model computations, and a party that confirms a
+reported model by recomputing it pays the same. We present a certificate that consists of one rank in
+$\{0, \dots, n-1\}$ per atom, and three local tests on the rules. An interpretation
+passes the tests for some rank if and only if it is the well-founded model, and a chain of $n$ atoms needs all $n$
+ranks. A checker decides the tests in one scan of exactly $2n + m + L$ loop iterations, an order-preserving
+compression computes a rank from two level mappings supplied by a solver, and the tests compile to a constraint
+system over 64-bit words that is satisfiable exactly for the truth values of the model. These results are
+machine-checked in Lean~4 for programs with fewer than $2^{32}$ atoms; exactness is also proved on paper for every
+finite ground program. On an alternating chain of 4,096 atoms, the check takes a median of 0.33\,ms and
+alternating-fixpoint evaluation 486\,ms.

@@ -1,4 +1,9 @@
 The sources are identified by the SHA-256 digest
-\begin{center}\small\texttt{baf7efa726fa1658eddaece9f3d747b03edf33d9fc8d7d7ae096e1db7f73e726}\end{center}
-which the script \texttt{check.py} of the archive computes over the Lean modules of the development that the
-statements depend on, the toolchain file, the extraction program and the measurement program, and checks against the digest stored with the extracted statements.
+\begin{center}\small\texttt{4c0ab1c67f8d6a3711ab3202d6c3b35dc23adbfef4f951d72726e362336dc7c7}\end{center}
+which the script \texttt{check.py} of the archive computes over the 19 Lean modules that the statements depend on,
+the toolchain file, the extraction program and the measurement program. By default the script rebuilds the modules,
+extracts the statements, and compares the digest of the sources it built with the one printed here. Given a stored
+inventory of statements, it compares the digest stored in the inventory with the sources and with this one, and
+does not rebuild. The archive holds these sources. In the development repository,
+\url{https://github.com/emberian/dregg-winter-workshop}, they are the files of commit
+\texttt{61e8ce48460a6e69364bbc5c984b6e5952c5343a}.

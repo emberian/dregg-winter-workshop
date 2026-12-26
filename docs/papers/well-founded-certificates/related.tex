@@ -1,28 +1,39 @@
 \para{Computing the well-founded model.} Van Gelder, Ross and Schlipf define the model by unfounded
 sets~\cite{vangelder1991wfs}, and Van Gelder gives the alternating fixpoint~\cite{vangelder1993alternating}, which
-on a finite ground program has a running time bounded by $O(n(n+m+L))$. Faster
-algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}. These algorithms address model computation. A recent solver that combines choices with well-founded
-evaluation computes one alternating fixpoint for every complete choice~\cite{eiter2026satwfs}. Here the input to the checker includes the proposed model.
+for a finite ground program takes a number of steps at most proportional to the number of atoms times the number
+of atom occurrences in the program~\cite{lonc2001computing}. Faster
+algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}. A recent
+solver that combines choices with well-founded
+evaluation computes an alternating fixpoint for each resolution of the choices that its SAT solver proposes, and
+learns clauses from the resolutions it rejects~\cite{eiter2026satwfs}. These works compute the model. This paper
+checks one.
 
-\para{Level mappings.} Tests~(1) and~(2) are conditions (WFi) and (WFii) of Hitzler and Wendt, with the same
-strict and weak comparisons. Every model that meets them is included in the well-founded model, and their
+\para{Level mappings.} Test~(2) and the second half of test~(1) are conditions (WFii) and (WFi) of Hitzler and
+Wendt, with the same
+strict and weak comparisons, and the first half of test~(1) is part of their requirement that the interpretation
+is a model. Every model that meets the conditions is included in the well-founded model, and their
 Theorem~5.2 states that the well-founded model is the greatest such model~\cite{hitzler2005uniform}. Undefined
 atoms carry no level there. In the other direction, Lemma~3 of Lifschitz, McCain, Przymusinski and St\"ark
 characterizes the well-founded model as the least pair of sets that is closed under the rules and admits a level
 mapping on the atoms that are not false, strictly decreasing along positive premises~\cite{lifschitz1995loop}.
-Its two conditions are the first half of test~(1) and, on undefined atoms, test~(3). The same conditions are
+Its two conditions are the first half of test~(1) and test~(3) extended to all atoms that are not false. Hitzler
+and Wendt remark that the two characterizations are complementary. The same conditions are
 bottom-up and top-down closure in the proof method of Ferrand and Deransart (their Definitions~4.2 and~4.3), who
 prove with them that a specification includes the model, and who remark that a decreasing criterion for the
 converse inclusion must be difficult to find~\cite{ferrand1993proof}. Drabent restates the method with level
 mappings~\cite{drabent2025systematic}. For stable models, a model is stable exactly if its true atoms have a level ranking that decreases along the
-positive premises of a supporting rule~\cite{niemela2008difference}. Both level conditions of this
+positive premises of a supporting rule~\cite{niemela2008difference}, a characterization that Hitzler and Wendt
+attribute to Fages~\cite{fages1994consistency}. Both level conditions of this
 paper are therefore known, each with an extremal clause, greatest in one case and least in the other. Their
-conjunction is exact without either clause and follows from the two characterizations. Our contribution is the combination on one bounded rank, the proof of its tight range and a verified implementation.
+conjunction is exact without either clause and follows from the two characterizations. We found no earlier
+statement of the conjunction, of its form on one rank in $\{0, \dots, n-1\}$, or of the tightness of that range.
 
 \para{Certificates and justifications.} Thapa gives certificates for the won, lost and drawn positions of a
 win-move game, and reaches programs through a compilation of a fixed program and a database into such a
-game~\cite{thapa2026causal}. Won and lost positions share one strict rank below the number of positions, and
-drawn positions form a closed set without a rank. A game has no positive recursion, so its draws need none. The
+game~\cite{thapa2026causal}. Won and lost positions share one strict rank in the natural numbers, which can be
+chosen below the number of positions. A draw is certified by a set of positions without a rank, each with a
+successor in the set and with all its other successors won. A game has no positive recursion, so its draws need no
+rank. The
 rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason. That work
 does not state a cost of checking and reports no mechanization. Justifications explain why an atom has its truth
 value~\cite{pontelli2009justifications} and have been developed into a semantic
@@ -39,4 +50,6 @@ for propositional satisfiability~\cite{cruzfilipe2017rat}. For Datalog, Tantow, 
 verify in Lean~4 the checking of proof trees and of ordered proof graphs, whose array index is a rank on derived
 facts~\cite{tantow2025datalog}. Their fragment is positive Datalog with variables, and they name negation as
 future work. The checker of this paper covers negation through recursion and all three truth values, for ground
-programs only. The proved iteration count, rank conversion and exact circuit correspondence address the complete classification in that setting.
+programs only. We found no earlier verified checker of a reported well-founded model that does not compute the
+model again. The checker with its proved iteration count, the verified rank generation
+and the two-sided theorem for the circuit are contributions of this paper.

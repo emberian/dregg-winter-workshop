@@ -1,31 +1,38 @@
-\section{Benchmark inputs and circuit counts}\label{app:measure}
+\section{Measurement inputs, conversion times and circuit counts}\label{app:measure}
 
-\para{Mixed programs.} The mixed instance on $n=4k$ atoms has four groups $c_i,d_i,w_i,u_i$ indexed by
-$0\le i<k$. Write $j=(i+1)\bmod k$. Take the fact $c_0$ and the $k-1$ rules
-$c_i \leftarrow \neg c_{i-1}$ for $i>0$. Add five rules for every $i$,
+This appendix gives the rules of the mixed programs of Section~\ref{sec:cost}, the measured times of rank
+generation, and the count behind the size formulas of Section~\ref{sec:circuit}. The first is a definition, the
+second a measurement and the third a count from the definition of the emitter. None of them is machine-checked.
+
+\para{Mixed programs (definition).} The mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
+$w_i$ and $u_i$ with $0 \le i < k$. Write $j = (i + 1) \bmod k$. Its rules are the fact $c_0$, the $k - 1$ rules
+$c_i \leftarrow \neg c_{i-1}$ for $i > 0$, and five rules for every $i$:
 \[
-  c_i \leftarrow d_i,w_i
+  c_i \leftarrow d_i, w_i
   \qquad d_i \leftarrow d_j
   \qquad d_i \leftarrow \neg c_0
   \qquad w_i \leftarrow \neg w_j
-  \qquad u_i \leftarrow w_i,c_0,\neg d_i .
+  \qquad u_i \leftarrow w_i, c_0, \neg d_i .
 \]
-These give $6k$ rules and $9k-1$ literal occurrences. The measured instance gives $c_i$ rank $i$,
-every $d_i$ rank $1$, every $w_i$ rank $k+1$ and every $u_i$ rank $k+2$. The last group exercises
-strict positive descent for undefined atoms with both true and undefined premises.
+These are $6k$ rules with $9k - 1$ literal occurrences. The atoms $c_i$ are alternately true and false, as in a
+chain. The atoms $d_i$ lie on a positive ring and are false, their second rule being blocked by $c_0$. The atoms
+$w_i$ lie on a ring of negations and are undefined, and each $u_i$ is undefined with $w_i$. The measured ranks are
+$i$ for $c_i$, $1$ for every $d_i$, $k + 1$ for every $w_i$ and $k + 2$ for every $u_i$. In the rule for $u_i$,
+test~(3) compares an undefined atom with a true premise and with an undefined one.
 
-\para{Measured conversion cost.} For each prepared rank array $r$, the two-column scan uses
-$\sigma=r$ and $\ell=r+1$. The third column for the three-column scan is a lower derivation rank
-$r+2$. The conversion benchmark starts with the first two arrays materialized as 64-bit words.
-It builds a fresh radix tree and output array per invocation. The output length is checked inside
-the timed callback. A separate invocation checks the certificate before timing. Conversion and
-checking were measured in separate runs on a shared machine.
+\para{Conversion times (measured).} For a program with prepared ranks $r$, the two-level scan of
+Table~\ref{tab:time} uses the columns $\sigma = r$ and $\ell = r + 1$, and the three-level scan the columns $r$,
+$r + 2$ and $r + 1$. Rank generation was timed on the same arrays $\sigma$ and $\ell$, held as 64-bit words before
+the clock starts. Each invocation builds a new radix tree and a new output array and tests the length of the
+output. That the checker accepts the output is tested once, outside the timing. The level arrays come from the
+prepared ranks, and no solver computed them. The table gives the median time of one conversion over seven samples,
+in microseconds, from a run separate from that of Table~\ref{tab:time} on the same core.
 
 \begin{center}
 \small
 \begin{tabular}{@{}rrrr@{}}
 \toprule
-Atoms & Chain (\textmu s) & Cycle (\textmu s) & Mixed (\textmu s) \\
+Atoms & Chain & Cycle & Mixed \\
 \midrule
 64 & 461.133 & 441.247 & 1,963.072 \\
 256 & 2,125.374 & 1,039.534 & 3,567.925 \\
@@ -33,17 +40,18 @@ Atoms & Chain (\textmu s) & Cycle (\textmu s) & Mixed (\textmu s) \\
 4,096 & 32,689.954 & 36,692.239 & 149,336.699 \\
 \bottomrule
 \end{tabular}
-\par\smallskip
-Median time to generate one rank array from two columns, over seven batches.
 \end{center}
 
-\para{Circuit size calculation.} Each positive occurrence needs three borrow words and
-a blocker bit, each negative occurrence one borrow word and a blocker bit. Three conjunctions
-each require another word per occurrence. These give seven and five words respectively.
-A positive occurrence contributes eight comparison and gating rows and a negative occurrence five,
-plus the three conjunction rows in either case. Each rule also needs two support bits and six rows
-for their bounds, packing and final conditions. Each padded entry contributes one zero constraint.
-The atom block contributes nine rows, and the range check contributes two more. These counts
-are obtained by inspecting the emitter definitions. They concern the size of the resulting
-constraint system. For example, repeatedly appending to a list during emission can take more
-than linear time even when the final list is linear in length.
+\noindent Divided by the one-rank check of the same program in Table~\ref{tab:time}, the twelve entries range from 53
+(cycle, 256 atoms) to 424 (mixed, 1,024 atoms). At 4,096 atoms the ratios are 100, 108 and 307.
+
+\para{Circuit sizes (counted).} The formulas of Section~\ref{sec:circuit} follow from the definition of the
+emitter. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
+range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them
+bits, one packs the table entry, and three state closure, blocking and the closure of $S$ under $P^T$. A positive
+literal occurrence has three borrow words and a blocking bit, and a negative one has one borrow word and a blocking
+bit. Each occurrence also adds one word and one AND constraint to each of the three conjunctions of its rule. That
+gives seven words and eleven AND constraints for a positive occurrence, of which eight define and use its
+comparisons, and five words and eight AND constraints for a negative one. The table has $M$ words, and one AND
+constraint sets each of its $M - m$ padded entries to zero. The formulas count the emitted system and say nothing
+about the time that emission takes.

@@ -21,7 +21,7 @@
   \node[c] at (\xs,\y) {\s}; \node[c] at (\xt,\y) {\t}; \node[c] at (\xc,\y) {\k}; \node[v] at (\xv,\y) {\w};}
 \draw[black!40] (0,1.4) -- (8.25,1.4);
 % ---- negative cycle
-\node[hd] at (0,1.1) {Negative cycle: \ $x \leftarrow \neg y$, \ $y \leftarrow \neg x$. \ \ For $x, y \notin T$, the reduct $P^T$ is \ $x.$ \ $y.$};
+\node[hd] at (0,1.1) {Negative cycle: \ $x \leftarrow \neg y$, \ $y \leftarrow \neg x$. \ \ For $x, y \notin T$, both rules are facts of $P^T$.};
 \node[atom] (x) at (0.35,0.05) {$x$};
 \node[atom] (y) at (1.55,0.05) {$y$};
 \draw[->,densely dashed] (y) to[bend right=35] (x);
@@ -30,6 +30,6 @@
 \foreach \y/\s/\t/\k/\w in {
   0.39/{$x$ true, $y$ false}/{(1), (2)}/{$r(y) < r(x) < r(y)$}/refused,
   -0.03/{$x$, $y$ false}/{(2)}/{$y$ true and $x$ true}/refused,
-  -0.45/{$x$, $y$ undefined}/{(3)}/{no condition on $r$}/accepted} {
+  -0.45/{$x$, $y$ undefined}/{(3)}/{no comparison of ranks}/accepted} {
   \node[c] at (\xs,\y) {\s}; \node[c] at (\xt,\y) {\t}; \node[c] at (\xc,\y) {\k}; \node[v] at (\xv,\y) {\w};}
 \end{tikzpicture}

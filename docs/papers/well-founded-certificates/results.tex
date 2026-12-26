@@ -1,25 +1,29 @@
 Table~\ref{tab:status} lists the six results. All are machine-checked in Lean~4 against Lean's core library alone,
 without \texttt{sorry}, and each depends on no axiom beyond the three of that library (\texttt{propext},
-\texttt{Classical.choice}, \texttt{Quot.sound}). The time and space arguments use the operation counts and a word RAM model. Theorem~\ref{thm:exact} is
-Result~\ref{res:exact}, and the argument printed in Section~\ref{sec:single} is an exposition of it.
-Appendix~\ref{app:statements} reproduces the Lean statements as printed from the compiled modules. Throughout, a
+\texttt{Classical.choice}, \texttt{Quot.sound}). Throughout, a
 program is \emph{well formed} if $0 < n < 2^{32}$ and every atom that occurs in a rule is below $n$, and sets of
 atoms are compared on all natural numbers, where every set of a certificate is empty outside $\At$.
+Theorem~\ref{thm:exact} is stated for every finite ground program. Result~\ref{res:exact} is its machine-checked
+form for well-formed programs, and for a program with $2^{32}$ atoms or more the theorem rests on the argument
+printed in Section~\ref{sec:single}. The time and space bounds of Section~\ref{sec:single} are arguments from the
+proved iteration counts on a word RAM, and the size formulas of Section~\ref{sec:circuit} are counted from the
+definition of the emitter. Appendix~\ref{app:statements} reproduces the Lean statements as printed from the
+compiled modules.
 
 \begin{table*}[t]
 \caption{Formal results and their Lean~4 declarations. Declarations are in the namespace
 \texttt{Dsig.Logic.WfsSingleRank}, except those of module \texttt{WfsComplete}, which are in
 \texttt{Dsig.Logic.WfsDualRank}. Modules are under \texttt{Dsig.Logic}. Every declaration is machine-checked with axioms
 among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}. The last column states what the result
-leaves to argument or to measurement.}\label{tab:status}
+leaves to a proof on paper, to argument or to measurement.}\label{tab:status}
 \footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.9cm}>{\RR}p{6.0cm}>{\RR}p{2.5cm}>{\RR}X@{}}
 \toprule
- & Result & Machine-checked declarations & Modules & Argued or measured, not proved \\
+ & Result & Machine-checked declarations & Modules & On paper, argued or measured \\
 \midrule
 \ref{res:exact} & Exactness of single-rank certificates &
   \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{SingleRankCert\.toDual}, \tl{ofDual} &
-  \tl{WfsSingleProof} & Nothing \\
+  \tl{WfsSingleProof} & Theorem~\ref{thm:exact} for $n \ge 2^{32}$ (proved on paper in Section~\ref{sec:single}) \\
 \addlinespace[2pt]
 \ref{res:strict} & Refusals and tightness of the range &
   \tl{selfLoop\_needs\_u\_rank}, \tl{positiveCycle\_forces\_false}, \tl{negativeCycle\_forces\_undefined},
@@ -39,7 +43,7 @@ leaves to argument or to measurement.}\label{tab:status}
   emits them is part of this work \\
 \addlinespace[2pt]
 \ref{res:circuit} & Soundness and completeness of the circuit &
-  \tl{emitWfsSingleRankCircuit\_wf}, \tl{\_decode}, \tl{\_complete}, \tl{\_sat\_iff}, \tl{\_rank\_iff},
+  \tl{emitWfsSingleRankCircuit\_wf}, \tl{\_decode}, \tl{\_complete}, \tl{\_sat\_iff}, \tl{\_rank\_iff};
   \tl{emitWfsDualRankCircuit\_complete}, \tl{\_sat\_iff} &
   \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsComplete} & The size formulas of Section~\ref{sec:circuit}
   (counted, and compared with emitted systems). No proof system is involved \\
@@ -59,8 +63,10 @@ $T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and 
 single-rank certificate, with its rank used for both level mappings, is a dual certificate, and a dual certificate
 whose two level mappings are equal and below $n$ is a single-rank certificate.
 \rpart{Assumes.} $P$ is well formed.
-\rpart{Does not cover.} Programs with variables, which have to be grounded first, and infinite programs. The rank
-of a model is not unique, and nothing is stated about a least or canonical one.
+\rpart{Does not cover.} Programs with $2^{32}$ atoms or more, for which Theorem~\ref{thm:exact} is proved on paper
+only. Programs with variables, which have to be grounded first, and infinite programs. A model can have several
+ranks (Result~\ref{res:example} gives two for program~\eqref{eq:example}), and nothing is stated about a least or
+canonical one.
 \end{res}
 
 \begin{res}[refusals and tightness]\label{res:strict}
@@ -69,7 +75,8 @@ rank $0$ and fails test~(3) for every rank, and the interpretation in which $p$ 
 $p \leftarrow q$, $q \leftarrow p$, both atoms false with equal ranks is a certificate, and every certificate has
 both atoms false and $r(p) = r(q)$. (c) For $x \leftarrow \neg y$, $y \leftarrow \neg x$, both atoms undefined is a
 certificate, and every certificate has both atoms undefined. (d) For every $n$ with $0 < n < 2^{32}$, the program
-$a_0.$, $a_{i+1} \leftarrow a_i$ on $n$ atoms has a certificate, and every certificate of it has all atoms true and
+on $n$ atoms with the fact $a_0$ and the $n - 1$ rules $a_{i+1} \leftarrow a_i$ has a certificate, and every
+certificate of it has all atoms true and
 $r(a_i) = i$.
 \rpart{Assumes.} Nothing beyond the bound on $n$ in (d).
 \rpart{Does not cover.} A lower bound for certificates of another form. Part~(d) shows that $n$ distinct ranks are
@@ -95,7 +102,8 @@ arbitrary-precision naturals in the Lean code, and the rules are a linked list.
 Let $P$ be well formed and let $(T, F)$ with level mappings $\sigma$ and $\ell$ into 64-bit words be a dual
 certificate. The generated array has length $n$, its entry at $a$ is the number of atoms $b < n$ with
 $\kappa(b) < \kappa(a)$, and the checker accepts it with $(T, F)$, whether the level mappings are given as
-functions or as arrays. In general, for keys below $2^{65}$, the compression returns an array of length $n$ with
+functions or as arrays, an array being read as $0$ beyond its length. In general, for keys below $2^{65}$, the
+compression returns an array of length $n$ with
 entries below $n$ in which the entry of $a$ is smaller than that of $b$ exactly if the key of $a$ is smaller than
 the key of $b$, and it makes exactly $130n$ steps in its radix tree. The well-founded model with the level mappings
 of Section~\ref{sec:wfs} is a dual certificate, so its generated array is accepted.
@@ -111,8 +119,7 @@ and the lookup table refer to words of the assignment. A public input is satisfi
 of the $2n$ status bits of the well-founded model, in the order of the atoms. For every array of truth values and
 every array of numbers, both of length $n$, an assignment that satisfies the system with these truth values as
 public input and holds these numbers in the rank words exists if and only if the checker accepts the two arrays.
-The same two-sided statement about public inputs holds for the earlier circuit with two level words per atom, of
-which only the direction from satisfiability to the model had been proved.
+The same two-sided statement about public inputs holds for the circuit with two level words per atom.
 \rpart{Assumes.} $P$ is well formed and has fewer than $2^{32}$ rules. The bound on $n$ comes from the 32-bit field
 that holds the head of a rule in its table entry, and the bound on $m$ from the size of the lookup table.
 \rpart{Does not cover.} A proof system. The result is about satisfiability of a constraint system whose public

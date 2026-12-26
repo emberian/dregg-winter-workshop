@@ -7,7 +7,7 @@ toolchain, Lake, a native linker and a filesystem supporting symlinks. It builds
 the executable in a temporary directory. If the sources are elsewhere, pass
 `--lean-root DIR` with `DIR/lean-toolchain` and `DIR/Dsig/` present.
 
-The archived run used `lb run` on a shared x86-64 KVM guest with an AMD EPYC-Milan
+The archived run was made on a shared x86-64 KVM guest with an AMD EPYC-Milan
 processor and 48 logical CPUs. The executable was pinned with `--cpu 11` on Linux.
 The CPU was shared. Wall times can vary with scheduling and host load. See
 `environment.txt` for the toolchain and the load at the start of the run.

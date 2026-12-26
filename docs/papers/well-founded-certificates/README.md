@@ -18,7 +18,8 @@ python3 check.py --bundle well-founded-certificates.zip
 
 The first command builds the proofs, runs the native example and finite
 census, recomputes the archived medians, extracts the appendix and typesets
-the paper. The second also creates a standalone archive. Both write build
+the paper. With `pdftotext` installed it also compares the shift operators of
+the appendix, as printed in the PDF, with Lean's output. The second also creates a standalone archive. Both write build
 products below `.lake/`. The article is `.lake/paper/main.pdf`.
 The archive includes the article, the exact Lean sources of all dependencies
 outside the Lean distribution, TeX sources, benchmark data and scripts.

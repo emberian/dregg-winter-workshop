@@ -1,8 +1,8 @@
 \section{Machine-checked Lean 4 statements}\label{app:statements}
 
 This appendix reproduces the 37 Lean~4 statements behind Results~\ref{res:exact} to~\ref{res:example}, together
-with the characterization by two level mappings and the statements about borrow words on which they rest. They
-were not typed by hand. A Lean program imports the compiled modules, checks for each theorem that it is defined in
+with the characterization by two level mappings and the statements about borrow words on which they rest. A Lean
+program imports the compiled modules, checks for each theorem that it is defined in
 the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer. The text below is that output, grouped by
 module, with the axioms of each statement under it. Hypotheses are printed with their names, and proofs are

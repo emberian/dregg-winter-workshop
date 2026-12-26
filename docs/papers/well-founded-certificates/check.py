@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import sys
@@ -115,6 +116,11 @@ def check_tables(by_input):
     for n, *entries in generated[1:]:
         expected = [f"{median(by_input[f, n].values()):.3f}" for f in ("chain", "cycle", "mixed")]
         require(entries == expected, f"conversion for {n}")
+    ones = {(row[0], row[1]): float(row[5]) for row in data}
+    ratios = [median(series.values()) / ones[case] for case, series in by_input.items()]
+    prose = " ".join((ROOT / "measurements.tex").read_text(encoding="utf-8").split())
+    require(f"range from {min(ratios):.0f} (" in prose and f") to {max(ratios):.0f} (" in prose,
+            "range of conversion time over checking time")
     print("Article timing and circuit size tables agree with the data.")
 
 
@@ -156,6 +162,7 @@ def rebuild():
 
 
 MATH = dict(zip("¬∧≤∃↔→∀", ["neg", "land", "leq", "exists", "leftrightarrow", "to", "forall"]))
+LIGATING = {"<": r"\textless{}", ">": r"\textgreater{}", "-": "-{}", ",": ",{}", "'": "'{}", "`": "`{}"}
 
 
 def tex(text):
@@ -167,6 +174,9 @@ def tex(text):
             out.append("\\" + c)
         elif c == "^":
             out.append(r"\textasciicircum{}")
+        elif c in LIGATING:
+            # T1 typewriter fonts join << and >> into guillemets, and pairs of these into dashes and quotes.
+            out.append(LIGATING[c])
         elif c == " ":
             out.append(r"\ ")
         elif c == "\n":
@@ -217,8 +227,17 @@ def typeset(out):
     run(pdflatex, out)
     log = run(pdflatex, out)
     bad = [l for l in log.splitlines() if re.search(
-        r"Overfull \\[hv]box|undefined (references|citations)|multiply defined|Missing character:", l)]
+        r"(Over|Under)full \\[hv]box|Warning|undefined (references|citations)|multiply defined|"
+        r"Missing character:", l)]
     require(not bad, "\n".join(bad))
+    if shutil.which("pdftotext"):
+        # The appendix claims to be Lean's output, so its operators have to survive the font.
+        printed = run(["pdftotext", "-layout", "main.pdf", "-"], out)
+        source = "".join(r["signature"] for r in json.loads(
+            (out / "theorems.json").read_text(encoding="utf-8"))["theorems"])
+        for token in (">>>", "<<<"):
+            require(printed.count(token) == source.count(token), f"{token} is not printed as typed")
+        require(not set("«»„") & set(printed), "a typewriter ligature replaced Lean's characters")
     print("Article built:", out / "main.pdf")
 
 
