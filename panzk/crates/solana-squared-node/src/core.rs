@@ -155,6 +155,34 @@ fn contract(k: &Root, t: &bounty::Terms, c: &bounty::Contract) -> Value {
     })
 }
 
+/// A `(SLBC, SLRN)` 64-bit word supercompiler bounty contract, as `hunt-bounties` and wallets read it.
+fn kernel_contract(k: &Root, t: &bounty::KernelTerms, c: &bounty::KernelContract) -> Value {
+    let dec = crate::book::dec;
+    let weight = c.weight(t).ok().map(|w| w.to_string());
+    json!({
+        "kind": "kernel",
+        "address": hex::encode(crate::book::address_of(k)),
+        "owner": hex::encode(t.owner),
+        "sponsor": hex::encode(t.sponsor),
+        "slbc": hex::encode(&c.slbc),
+        "slrn": hex::encode(&c.slrn),
+        "given": dec(t.given),
+        "weights": {
+            "mul": dec(t.weights.mul),
+            "and": dec(t.weights.and),
+            "shifted": dec(t.weights.shifted),
+            "shout": dec(t.weights.shout),
+        },
+        "weight": weight,
+        "maxSteps": dec(t.max_steps),
+        "maxNodes": dec(t.max_nodes),
+        "reward": dec(t.reward),
+        "principal": dec(c.principal),
+        "bounty": dec(c.bounty),
+        "number": dec(t.number),
+    })
+}
+
 /// Logical destination for broadcast messages emitted by `NodeCore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BroadcastTarget {
@@ -568,6 +596,7 @@ struct Common {
     genesis: DeskState,
     l1: Option<L1VaultSnapshot>,
     l1_slot: u64,
+    audits: Option<crate::liveness::Audits>,
     now_ms: u64,
     poll_ms: u64,
     round_ms: u64,
@@ -1560,7 +1589,9 @@ impl Common {
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1)).collect::<Vec<_>>(),
             "pool": s.pool.map(|p| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) })),
-            "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c)).collect::<Vec<_>>(),
+            "contracts": s.contracts.iter().map(|(k, (t, c))| contract(k, t, c))
+                .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(k, t, c)))
+                .collect::<Vec<_>>(),
             "cells": s.cells.iter().map(|(k, c)| cell(k, c)).collect::<Vec<_>>(),
         })
     }
@@ -1793,6 +1824,7 @@ impl NodeCore {
             genesis,
             l1: None,
             l1_slot: 0,
+            audits: if cfg.role == RoleKind::Sequencer { crate::liveness::Audits::of(manifest)? } else { None },
             now_ms: 0,
             poll_ms: cfg.poll_interval_ms,
             round_ms: cfg.round_timeout_ms,
@@ -1847,6 +1879,11 @@ impl NodeCore {
         self.common.beside = true;
     }
 
+    /// The studio book of the last certified state, shared via `Arc` with zero canvas serialization.
+    pub fn studio_snapshot(&self) -> Arc<panzk_zkvm::solana_squared::collection::Book> {
+        Arc::clone(&self.common.state().studio)
+    }
+
     /// Process one deterministic event and return resulting network, RPC, prover, or L1 effects. An error says that the event was not
     /// taken, and nothing of it is signed.
     pub fn handle(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
@@ -1898,6 +1935,9 @@ impl NodeCore {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
                 let mut out = c.statements(self.of.needs_statements()).unwrap_or_else(|e| vec![alert("statement", e)]);
+                if let Some(a) = &mut c.audits {
+                    out.extend(a.sums_due(c.l1_slot).iter().map(|(seq, r)| alert("seats_audited", crate::liveness::said_of_sum(*seq, r))));
+                }
                 out.extend(c.follow_terms()?);
                 out.extend(c.check_bodies(None));
                 c.weigh();
@@ -2095,6 +2135,7 @@ impl NodeCore {
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
+            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetLetters { .. } | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
@@ -2110,6 +2151,13 @@ impl NodeCore {
             RpcRequest::GetNoteHistory { had } => c.note_history(had),
             RpcRequest::QuoteAmm { sell, amount } => c.quote(sell, amount),
             RpcRequest::GetAgentBrain { key_hex } => decode_hex_exact("a brain's key", &key_hex).map(|k| crate::agent::brain_shown(c.state(), &k)),
+            RpcRequest::GetClaims => Ok(c
+                .state()
+                .markets
+                .as_ref()
+                .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, m, c.state().ledger.slot + 1))),
+            RpcRequest::GetEvmAccounts => Ok(c.state().evm_view()),
+            RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.
             RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::ClaimNotes { address } } => c.claim_notes(&address),
@@ -2184,6 +2232,9 @@ impl NodeCore {
             }),
             "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
+        if let Some(a) = &c.audits {
+            v["seat_audits"] = a.status();
+        }
         v["profile"] = json!(c.manifest.profile);
         if c.terms.is_some() {
             v["seats"] = crate::seats::to_json(c.terms_of_seats());

@@ -283,7 +283,7 @@ pub struct Told {
 // --- What somebody does at a door ---
 
 /// An action at a door.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "is", rename_all = "snake_case")]
 pub enum DoorAct {
     /// [`Word::to_bytes`]

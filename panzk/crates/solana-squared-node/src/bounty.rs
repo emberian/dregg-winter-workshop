@@ -12,13 +12,13 @@ use clap::Subcommand;
 use dsig_solana_wire::ledger_run::Crossing;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::ratchet_floor::Measure;
-use panzk_zkvm::solana_squared::bounty::{Contract, Offers, Ratchets, Terms, obligations};
+use panzk_zkvm::solana_squared::bounty::{Contract, Offers, Ratchets, Terms, circuit_name, obligations};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::FloorSpec;
-use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
+use panzk_zkvm::solana_squared::{Account, VkAccount};
 use panzk_zkvm::vk_refine::{CircuitDesc, Gate, VkError, Wire};
 use serde_json::{Value, json};
 
@@ -136,13 +136,14 @@ pub enum BountyCmd {
 #[derive(Debug, clap::Args)]
 pub struct At {
     #[arg(long)]
-    network: PathBuf,
+    pub(crate) network: PathBuf,
     #[arg(long)]
-    node: Option<String>,
+    pub(crate) node: Option<String>,
 }
 
 pub(crate) struct Desk {
     pub(crate) inst: Root,
+    pub(crate) tickets: Option<[u8; 32]>,
     node: String,
 }
 
@@ -157,8 +158,9 @@ pub(crate) fn num(v: &Value, what: &str) -> Result<u64, String> {
 impl Desk {
     pub(crate) fn new(at: &At) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
+        let tickets = m.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| s.digest());
         let node = at.node.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
-        Ok(Desk { inst: m.step_chain()?.instance(), node })
+        Ok(Desk { inst: m.step_chain()?.instance(), tickets, node })
     }
 
     pub(crate) fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -232,7 +234,7 @@ impl Desk {
             owner: owner.verifying_key().to_bytes(),
             floor: FloorSpec { unit: num(o, "unit")?, count: num(o, "count")? },
             reward,
-            genesis: circuit.digest(),
+            genesis: circuit_name(&circuit),
             admits: interface(artifacts)?.digest(),
             ratchets: Ratchets::read(artifacts)?.digest(),
             number,

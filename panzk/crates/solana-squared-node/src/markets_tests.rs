@@ -55,8 +55,14 @@ impl User {
 
 impl Net {
     pub(crate) fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// A network whose venues' configuration `edit` changed before anybody began.
+    pub(crate) fn with(edit: impl FnOnce(&mut MarketsConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        edit(made.manifest.genesis_markets.as_mut().unwrap());
         let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
@@ -460,6 +466,7 @@ fn the_guide_has_the_fields_of_every_act() {
     let ticked = |s: &str| s.split('`').skip(1).step_by(2).map(str::to_owned).collect::<Vec<_>>();
     // A value of a field's kind, by its name.
     let value = |act: &str, f: &str| match (act, f) {
+        (_, "salt") => json!([1, 2, 3, 4]),
         ("basket", "basket") => json!([0, 1]),
         ("order", "limit") | (_, "lower" | "upper") => json!("1"),
         (_, "venue" | "book" | "owner_key") => json!([1, 2, 3, 4]),
@@ -754,4 +761,54 @@ fn without_producers_nobody_cuts_off_an_agents_letters() {
     let why = d.offer(&mut n.sequencer, cut.into()).map(|_| ()).unwrap_err();
     assert!(why.contains("producers"), "{why}");
     n.batch(&[([9; 32], 7_000)], vec![]);
+}
+
+/// A fresh `--demo-cohort` cluster boots pre-seeded with live zero-signer canonical markets
+/// (ETH/USD, SOL/USD, Base 8453 WETH/USDC, Robinhood 4663 tokenized equity), verified chain checkpoints,
+/// generous gift & faucet reserves, credentials issuer, and `[relayer]` attached to `light-client.toml`.
+#[test]
+fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use crate::cohort_feeds::{Chain, demo_relayer_config};
+    use crate::config::RoleConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let relayer = demo_relayer_config(
+        None,
+        Some("http://127.0.0.1:8545".into()),
+        Some("http://127.0.0.1:5052".into()),
+        Some("http://127.0.0.1:9545".into()),
+        Some("http://127.0.0.1:9645".into()),
+        Some("http://127.0.0.1:9745".into()),
+    );
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 2,
+        max_rounds: 1,
+        ticket_bits: 0,
+        demo_cohort: true,
+        relayer: relayer.clone(),
+        ..KeygenOptions::new(dir.path().join("demo-net"))
+    })
+    .unwrap();
+
+    let m = &made.manifest;
+    assert!(m.genesis_credentials.is_some(), "demo cohort enables credentials faucet");
+    let pool = m.genesis_pool.as_ref().expect("demo cohort pool");
+    assert!(pool.faucet_lamports >= 10_000_000_000_000);
+    let mkts = m.genesis_markets.as_ref().expect("demo cohort markets");
+    assert!(mkts.gift_lamports >= 10_000_000_000_000);
+    let env = MarketsEnv::of(mkts).unwrap();
+    assert!(env.chains.follows(&Chain::Ethereum(1)));
+    assert!(env.chains.follows(&Chain::Ethereum(8_453)));
+    assert!(env.chains.follows(&Chain::Ethereum(4_663)));
+    assert!(mkts.claims.iter().any(|c| c.name.contains("Base")));
+    assert_eq!(mkts.claims.iter().any(|c| c.name.contains("Robinhood")), std::env::var_os("SSQ_ROBINHOOD_EQUITY_ORACLE").is_some());
+    assert!(mkts.claims.iter().any(|c| c.name.contains("ETH") && !c.name.contains("Base")));
+    assert!(mkts.claims.iter().any(|c| c.name.contains("SOL")));
+    let state = Markets::genesis(&env, mkts).unwrap();
+    assert_eq!(state.claims.len(), mkts.claims.len());
+    // Light-client node config carries the configured `[relayer]` for out-of-the-box chain feeding.
+    let lc = RoleConfig::load(&made.light_client).unwrap();
+    assert_eq!(lc.relayer, relayer);
+    lc.relayer.as_ref().unwrap().check(&env.chains).unwrap();
 }

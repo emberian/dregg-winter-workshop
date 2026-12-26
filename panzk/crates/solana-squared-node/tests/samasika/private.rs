@@ -40,7 +40,7 @@ impl Seals {
                 let was = self.votes.entry((m, *seq)).or_insert_with(|| vote_wire_hex.clone());
                 assert_eq!(was, vote_wire_hex, "seat {m} sealed two inputs of batch {seq}");
             }
-            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex } => {
+            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex, .. } => {
                 assert_eq!(*member, m);
                 assert!(flow_share_hex.is_some() || tickets_hex.is_some());
                 let stake: u64 = (0..5).filter(|m| self.votes.contains_key(&(*m, *seq))).map(|m| PUBLIC[m as usize]).sum();

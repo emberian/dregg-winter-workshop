@@ -46,9 +46,9 @@ pub const KEPT: usize = 256;
 /// Names, claims and votes of one batch together, each of which is a proof to check for every member. And letters of one batch: they cost their sender nothing, so they take
 /// no room from the others.
 pub const MOST: usize = 16;
-/// Pieces that one batch mints or moves, and pieces of a studio: each takes 5 KB of every state that a batch leaves.
+/// Pieces that one batch mints or moves, and the tree capacity of the persistent studio (`1 << DEPTH`).
 pub const MOST_PIECES: usize = 4;
-pub const STUDIO: u64 = 512;
+pub const STUDIO: u64 = 1 << panzk_zkvm::solana_squared::collection::DEPTH;
 /// The state in which the account waits for its first root.
 const FRESH: Root = [u64::from_le_bytes(*b"ssqnames"), 0, 0, 0];
 const SALT: u64 = u64::from_le_bytes(*b"ssq-name");

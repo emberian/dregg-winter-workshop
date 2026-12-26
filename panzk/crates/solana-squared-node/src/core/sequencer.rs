@@ -30,6 +30,7 @@ use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk};
 use panzk_zkvm::solana_squared::operator::Bond;
+use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, flow_share_signing_message, reconstruct_excess_demand};
 use dsig_solana_wire::finality::AnchorSeal;
@@ -629,6 +630,7 @@ struct Sealing {
     seal: Option<SealWire>,
     /// What each member gave: its share, and its keys of the tickets in their order.
     shares: BTreeMap<u32, FlowBatchShare>,
+    proofs: BTreeMap<u32, FlowShareProof>,
     given: BTreeMap<u32, Vec<Release>>,
     since_ms: u64,
     sent_ms: u64,
@@ -1484,7 +1486,7 @@ impl Sequencer {
             out.push(NodeEffect::ProveSlot(Box::new(making.clone())));
             Ok::<_, String>((win, making, None))
         });
-        let s = Sealing { public, of, won: won.transpose()?, votes: vec![], seal: None, shares: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
+        let s = Sealing { public, of, won: won.transpose()?, votes: vec![], seal: None, shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
         out.extend(s.asks().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
         self.sealing = Some(s);
         Ok(out)
@@ -1590,6 +1592,14 @@ impl Sequencer {
                 if s.seal.is_none() && s.won.is_none() {
                     keep(&mut self.unanswered, seq, s.since_ms);
                 }
+            }
+            // Only a sealed sum can go unanswered. The opening deadline above
+            // begins at sealed_ms for the sequencer, not when the draft began.
+            if s.seal.is_some() && self.opens_sum(c, s)?.is_none()
+                && let (Some(sum), Some(a)) = (&s.of.sum, &mut c.audits)
+            {
+                let shares = s.shares.iter().filter_map(|(m, x)| Some((x.clone(), s.proofs.get(m)?.clone()))).collect();
+                a.sum_shut(seq, c.l1_slot, s.of.orders.clone(), (**sum).clone(), shares);
             }
             if s.seal.is_some() && !won && let Some(made) = self.seal_part(c, wal)? {
                 out.extend(made);
@@ -1736,7 +1746,7 @@ impl Sequencer {
 
     /// What a member opened. Whoever sends something else than its own counts for nothing.
     #[allow(clippy::too_many_arguments)]
-    fn on_opened(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, member: u32, share: Option<&str>, given: Option<&str>) -> Result<Effects, String> {
+    fn on_opened(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, member: u32, share: Option<&str>, proof: Option<&str>, given: Option<&str>) -> Result<Effects, String> {
         let Some(s) = self.sealing.as_mut().filter(|s| seq == self.head.seq && s.seal.is_some()) else { return Ok(vec![]) };
         if from != PeerId::Committee(member) {
             return Err("what another member opened".into());
@@ -1747,7 +1757,18 @@ impl Sequencer {
             if u32::from(x.seat) != member || x.log_seq != seq || !signed_by(key, &flow_share_signing_message(&x.venue_id, x.log_seq, x.seat, &x.d_share), &x.signature) {
                 return Err("a share of another member, or of another batch".into());
             }
-            s.shares.insert(member, x);
+            // Inside the committed window only a proved share counts. A bad retry cannot
+            // displace a good share, and ticket releases in this message are independent.
+            if let Some(keys) = c.env.pool.as_ref().and_then(|p| p.flow_checks.as_ref()).filter(|k| k.covers(seq)) {
+                if let Some(p) = proof.and_then(|h| hex::decode(h).ok()).and_then(|b| FlowShareProof::from_bytes(&b).ok())
+                    && s.of.sum.as_ref().is_some_and(|sum| verify_flow_share(keys, sum, &x, &p))
+                {
+                    s.proofs.insert(member, p);
+                    s.shares.insert(member, x);
+                }
+            } else {
+                s.shares.insert(member, x);
+            }
         }
         if let Some(h) = given.filter(|_| !s.of.envelopes.is_empty()) {
             let all = tickets::decode_releases(&unhex("tickets' keys", h)?).ok_or("not tickets' keys")?;
@@ -3556,7 +3577,7 @@ impl Sequencer {
             WireMsg::AnchorSealed { seq, named_hex, seal } if matches!(from, PeerId::Producer(_)) => self.leave(c, seq, &named_hex, &seal),
             WireMsg::AnchorSpent { seq, member, orders_hex, tickets } => self.on_spent(c, wal, from, seq, member, &orders_hex, &tickets),
             WireMsg::FetchTicketColumn { slab, ticket } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
-            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex } => self.on_opened(c, wal, from, seq, member, flow_share_hex.as_deref(), tickets_hex.as_deref()),
+            WireMsg::AnchorOpened { seq, member, flow_share_hex, flow_proof_hex, tickets_hex } => self.on_opened(c, wal, from, seq, member, flow_share_hex.as_deref(), flow_proof_hex.as_deref(), tickets_hex.as_deref()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;

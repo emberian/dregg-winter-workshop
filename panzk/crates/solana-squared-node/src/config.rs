@@ -114,6 +114,10 @@ pub struct GenesisPoolConfig {
     /// [`RoleConfig::flow_secret_file`]. `None`: this network takes no such orders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_epoch_key_hex: Option<String>,
+    /// The members' keys by which their shares of such a sum are checked (`FlowShareKeys::to_bytes`), for the batches of a window: a member proves each share it gives of one of them, and a
+    /// share that is not proved counts for nothing when the members' silence is audited. `None`: this network's shares are signed and not proved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_share_keys_hex: Option<String>,
     pub pool_address_hex: String,
     pub notes_address_hex: String,
     pub faucet_pubkey_hex: String,
@@ -142,6 +146,17 @@ impl GenesisPoolConfig {
             let wire = hex::decode(h).map_err(|_| "invalid flow_epoch_key_hex")?;
             panzk_zkvm::solana_squared::flow_curve::FlowEpochKey::from_bytes(&wire).map_err(|e| format!("invalid flow epoch key: {e:?}"))
         }).transpose()
+    }
+
+    /// The keys by which the members' shares are checked: one for each seat of the flow key.
+    pub(crate) fn flow_share_keys(&self) -> Result<Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>, String> {
+        let Some(h) = &self.flow_share_keys_hex else { return Ok(None) };
+        let wire = hex::decode(h).map_err(|_| "invalid flow_share_keys_hex")?;
+        let keys = panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys::from_bytes(&wire).map_err(|e| format!("invalid flow share keys: {e:?}"))?;
+        match self.flow_key()? {
+            Some(k) if k.num_seats() == keys.keys.len() => Ok(Some(keys)),
+            _ => Err("flow_share_keys_hex: not a key for each seat of the flow key".into()),
+        }
     }
 
     /// What the network's first deposits are: the lamports of the faucet and of the pool, each at its address in the ledger.
@@ -815,6 +830,9 @@ pub struct RoleConfig {
     /// Of one node that makes batches: the issuer of the network's credentials, for tests.
     #[serde(default)]
     pub credentials: Option<crate::credentials::CredentialsConfig>,
+    /// Of any node, one or several: what it brings the network of other chains, and the endpoints that it reads them from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayer: Option<crate::chain_relayer::RelayerConfig>,
 }
 
 fn default_poll_ms() -> u64 {
@@ -865,6 +883,7 @@ impl RoleConfig {
             onion_bind_addr: None,
             onion_key_file: None,
             credentials: None,
+            relayer: None,
         }
     }
 

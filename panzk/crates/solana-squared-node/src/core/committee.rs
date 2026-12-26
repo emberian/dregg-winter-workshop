@@ -16,7 +16,8 @@ use dsig_solana_wire::bridge_vault::{Handoff, anchor_payload_digest};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
-use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowSeatSecret};
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowEpochKey, FlowSeatSecret};
+use panzk_zkvm::solana_squared::flow_share_proof::FlowShareProver;
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::slot_encrypt::Secret;
 use panzk_zkvm::solana_squared::step::Root;
@@ -92,6 +93,7 @@ pub(super) struct Seat {
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
     flow: Option<FlowSeatSecret>,
+    flow_prover: Option<FlowShareProver>,
     flow_file: Option<PathBuf>,
     /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
     qax: Option<SeatQAxSigner>,
@@ -183,7 +185,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -221,7 +223,15 @@ impl Seat {
         if let (true, Some(f), Some(key)) = (first, &cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()))
             && (seat.first_secret.exists() || f.exists())
         {
-            seat.flow = Some(read_flow(f, index, key)?);
+            let of = read_flow(f, index, key)?;
+            if let Some(checks) = c.env.pool.as_ref().and_then(|p| p.flow_checks.as_ref()) {
+                let prover = of.share_prover(checks.first, checks.slots).map_err(|e| format!("{}: the key of this member's shares: {e:?}", f.display()))?;
+                if !prover.is_of(checks) {
+                    return Err(format!("{}: the manifest names another key of this member's shares than its secret makes", f.display()));
+                }
+                seat.flow_prover = Some(prover);
+            }
+            seat.flow = Some(of);
             seat.flow_file = Some(f.clone());
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
@@ -417,7 +427,7 @@ impl Seat {
         self.members.clear();
         self.slots.clear();
         self.unwritten.clear();
-        (self.tickets, self.flow) = (None, None);
+        (self.tickets, self.flow, self.flow_prover) = (None, None, None);
         self.tickets_unwritten.clear();
         self.sealed.clear();
         // Until the disk has it, it is tried again. The member may have signed for another committee, which L1 did not take.
@@ -951,6 +961,9 @@ impl Seat {
         let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature, after_signature };
         wal.append(&r).map_err(|e| e.to_string())?;
         self.said.apply(&r);
+        // Signing inputs alone does not commit them. A seal that times out can
+        // leave these actions out of the batch, so keep listing until this header.
+        self.given.has(&public.items);
         // The state after the one header it signs at this number: no other can follow. After a restart it makes it again, when it sees the batch certified.
         c.before.insert(seq + 1, made.after);
         Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
@@ -1055,7 +1068,6 @@ impl Seat {
         } else {
             sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &mine.seal)?
         };
-        self.given.has(&public.items);
         keep(&mut self.sealed, seq, (from, mine));
         Ok(vec![send(from, WireMsg::CastAnchorVote { seq, vote_wire_hex: hex::encode(vote.to_bytes()) })])
     }
@@ -1082,10 +1094,21 @@ impl Seat {
         }
         c.sealers(c.header_before(seq))?.check(seal, &of.seal)?;
         let digest = anchor_payload_digest(&HostKeccak256, &of.seal.inputs_root, &of.seal.zoda_da_root);
+        // Where the members have keys for it, the share is of the batch's slot and its proof goes with it. The proof is of the share alone, so the one in the log has the same again.
+        let prover = self.flow_prover.as_ref().filter(|p| p.covers(seq));
         let flow = match (&of.sum, &self.flow) {
-            (Some(sum), Some(secret)) => Some(wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &of.orders, || {
-                secret.partial_decrypt(sum, seq).map(|s| s.to_bytes()).map_err(|e| format!("a share of the orders' sum: {e:?}"))
-            })?),
+            (Some(sum), Some(secret)) => {
+                let share = wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &of.orders, || {
+                    let share = match prover {
+                        Some(p) => secret.partial_decrypt_in_slot(p, sum, seq),
+                        None => secret.partial_decrypt(sum, seq),
+                    };
+                    share.map(|s| s.to_bytes()).map_err(|e| format!("a share of the orders' sum: {e:?}"))
+                })?;
+                // A share that the log has from before the members had such keys is none of a slot. It opens the sum as well, and nothing proves it.
+                let proof = prover.and_then(|p| secret.prove_share(p, sum, &FlowBatchShare::from_bytes(&share).ok()?).ok()).map(|p| p.to_bytes());
+                Some((share, proof))
+            }
             _ => None,
         };
         let given = match (&mut self.tickets, c.tickets.as_deref()) {
@@ -1105,7 +1128,8 @@ impl Seat {
             }
             _ => None,
         };
-        Ok(vec![send(from, WireMsg::AnchorOpened { seq, member: self.index, flow_share_hex: flow.map(hex::encode), tickets_hex: given.map(hex::encode) })])
+        let (flow_share_hex, flow_proof_hex) = flow.map_or((None, None), |(share, proof)| (Some(hex::encode(share)), proof.map(hex::encode)));
+        Ok(vec![send(from, WireMsg::AnchorOpened { seq, member: self.index, flow_share_hex, flow_proof_hex, tickets_hex: given.map(hex::encode) })])
     }
 
     fn strip(&mut self, c: &mut Common, from: PeerId, msg: &WireMsg) -> Result<Effects, String> {
@@ -1150,7 +1174,7 @@ impl Seat {
                 Ok(vec![])
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
-            WireMsg::InclusionList { list_hex, actions } => self.hear_list(c, from, &list_hex, actions),
+            WireMsg::InclusionList { list_hex, actions } if c.chain.is_none() => self.hear_list(c, from, &list_hex, actions),
             WireMsg::ProposeAnchor { seq, inputs_hex, won_hex } => self.seal_inputs(c, wal, from, seq, unhex("a batch's inputs", &inputs_hex)?, won_hex.as_deref()),
             WireMsg::AnchorSealed { seq, seal, .. } => self.open_inputs(c, wal, from, seq, &seal),
             WireMsg::FetchTicketColumn { slab, ticket } => {
@@ -1170,6 +1194,28 @@ mod tests {
     use crate::core::{NodeCore, NodeIn};
     use crate::l1::L1Adapter as _;
     use panzk_zkvm::solana_squared::{Deposit, solana_key};
+
+    #[test]
+    fn a_seal_without_a_batch_does_not_retire_a_listed_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let crate::core::Role::Committee(seat) = &mut node.of else { panic!("a committee member") };
+        let action = MempoolAction::Name { tx_hex: hex::encode([7; 40]) };
+        let instance = node.common.env.instance;
+        seat.list_action(&node.common, action.clone()).unwrap();
+        assert_eq!(seat.given.list(&seat.key, instance, 0, 0).unwrap().0.log_seq, 1);
+        let public = PublicPart { items: vec![action.into()], ..PublicPart::default() };
+        seat.seal_inputs(&mut node.common, &mut node.wal, PeerId::Sequencer, 1, public.inputs(), None).unwrap();
+        // The signed draft never became a batch. The next list must still ask for its action.
+        assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
+        seat.given.has(&public.items);
+        assert!(seat.given.list(&seat.key, instance, 0, 2).is_none());
+    }
 
     /// A member signs for no entry that it does not see in L1's queue itself: not one made up, not one changed, and none before it has seen L1.
     #[test]

@@ -268,21 +268,39 @@ fn peer(core: &mut NodeCore, fx: &mut Effects, input: NodeIn, from: PeerId, repl
     }
 }
 
-fn core_loop(core: &mut NodeCore, fx: &mut Effects, rx: &mut mpsc::Receiver<CoreCmd>) {
+fn core_loop(
+    core: &mut NodeCore,
+    fx: &mut Effects,
+    rx: &mut mpsc::Receiver<CoreCmd>,
+    studio: &watch::Sender<Arc<panzk_zkvm::solana_squared::collection::Book>>,
+) {
     let mut next_id = 0u64;
     let failed = |role: RoleKind, e: &str| eprintln!("[{}] {e}", role.as_str());
+    let publish_studio = |core: &NodeCore| {
+        let now = core.studio_snapshot();
+        if !Arc::ptr_eq(&*studio.borrow(), &now) {
+            studio.send_replace(now);
+        }
+    };
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             CoreCmd::Stop => return,
             CoreCmd::Event(NodeIn::Checked { id }) if fx.unchecked.contains_key(&id) => {
                 let (from, reply) = fx.unchecked.remove(&id).expect("it is there");
                 peer(core, fx, NodeIn::Checked { id }, from, reply);
+                publish_studio(core);
             }
-            CoreCmd::Event(input) => match core.handle(input) {
-                Ok(effects) => drop(fx.run(effects, None)),
-                Err(e) => failed(fx.role, &e),
-            },
-            CoreCmd::Peer { from, msg, reply } => peer(core, fx, NodeIn::Net { from, msg }, from, reply),
+            CoreCmd::Event(input) => {
+                match core.handle(input) {
+                    Ok(effects) => drop(fx.run(effects, None)),
+                    Err(e) => failed(fx.role, &e),
+                }
+                publish_studio(core);
+            }
+            CoreCmd::Peer { from, msg, reply } => {
+                peer(core, fx, NodeIn::Net { from, msg }, from, reply);
+                publish_studio(core);
+            }
             CoreCmd::Rpc { req, reply } => {
                 next_id += 1;
                 fx.pending.retain(|_, r| !r.is_closed());
@@ -295,6 +313,7 @@ fn core_loop(core: &mut NodeCore, fx: &mut Effects, rx: &mut mpsc::Receiver<Core
                         }
                     }
                 }
+                publish_studio(core);
             }
         }
     }
@@ -708,6 +727,60 @@ struct JudgeRequest {
 }
 
 #[derive(Deserialize)]
+struct EvmCreateRequest {
+    terms_hex: String,
+    #[serde(default)]
+    initial_supply_hex: Option<String>,
+    #[serde(default)]
+    initial_root_hex: Option<String>,
+    #[serde(default)]
+    circuit_slcl_hex: Option<String>,
+    #[serde(default)]
+    number: u64,
+}
+
+impl EvmCreateRequest {
+    fn into_action(self) -> MempoolAction {
+        MempoolAction::EvmAccountCreate {
+            terms_hex: self.terms_hex,
+            initial_supply_hex: self.initial_supply_hex,
+            initial_root_hex: self.initial_root_hex,
+            circuit_slcl_hex: self.circuit_slcl_hex,
+            number: self.number,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EvmStepRequest {
+    account: panzk_zkvm::solana_squared::step::Root,
+    salt: panzk_zkvm::solana_squared::step::Root,
+    fee: u64,
+    moved: i64,
+    after_root_hex: String,
+    evm_proof_hex: String,
+    #[serde(default)]
+    payer: Option<crate::wire::EvmPayerWire>,
+    #[serde(default)]
+    pool_spend: Option<crate::wire::EvmPoolSpendWire>,
+}
+
+impl EvmStepRequest {
+    fn into_action(self) -> MempoolAction {
+        MempoolAction::EvmAccountStep {
+            account: self.account,
+            salt: self.salt,
+            fee: self.fee,
+            moved: self.moved,
+            after_root_hex: self.after_root_hex,
+            evm_proof_hex: self.evm_proof_hex,
+            payer: self.payer,
+            pool_spend: self.pool_spend,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct PromiseRequest {
     #[serde(alias = "instance", alias = "instanceHex")]
     instance_hex: String,
@@ -801,12 +874,13 @@ pub(crate) struct Server {
     /// [`RoleConfig::private_names_from`].
     private_from: Option<usize>,
     proofs: Arc<Proofs>,
+    studio: watch::Receiver<Arc<panzk_zkvm::solana_squared::collection::Book>>,
     credentials: Option<Arc<crate::credentials::Desk>>,
     solana: Arc<L1Desk>,
 }
 
-pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
-    let mut r = Response::new(Full::new(Bytes::from(body)));
+pub(crate) fn reply_bytes(status: StatusCode, body: Bytes, any_origin: bool) -> Reply {
+    let mut r = Response::new(Full::new(body));
     *r.status_mut() = status;
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -819,14 +893,22 @@ pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Repl
     r
 }
 
+pub(crate) fn reply(status: StatusCode, body: Vec<u8>, any_origin: bool) -> Reply {
+    reply_bytes(status, Bytes::from(body), any_origin)
+}
+
 pub(crate) fn refuse(status: StatusCode, why: &str) -> Reply {
     reply(status, json!({ "error": why }).to_string().into_bytes(), true)
 }
 
-fn octets(b: Vec<u8>) -> Reply {
-    let mut r = reply(StatusCode::OK, b, true);
+fn octets_bytes(b: Bytes) -> Reply {
+    let mut r = reply_bytes(StatusCode::OK, b, true);
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     r
+}
+
+fn octets(b: Vec<u8>) -> Reply {
+    octets_bytes(Bytes::from(b))
 }
 
 /// Run what takes long beside the server's threads.
@@ -1263,28 +1345,82 @@ impl Server {
         }
     }
 
-    /// The studio ([`crate::studio_desk`]).
+    /// The studio ([`crate::studio_desk`]): reads the cached `Arc<Book>` snapshot directly with zero core-thread hex serialization.
     async fn studio(&self, path: &str) -> Reply {
         match path {
             "" => self.asked(RpcRequest::GetStudio { whole: false }).await,
-            "/whole" => match self.ask(RpcRequest::GetStudio { whole: true }).await {
-                Ok(RpcResponse::Ok(v)) => match v["whole_hex"].as_str().and_then(|h| hex::decode(h).ok()) {
-                    Some(b) => octets(b),
-                    None => refuse(StatusCode::INTERNAL_SERVER_ERROR, "no studio"),
-                },
-                Ok(RpcResponse::Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
-                Err(r) => r,
-            },
-            _ => match path.strip_prefix("/proof/").filter(|p| is_process(p)).map(String::from) {
-                Some(p) => {
-                    let proofs = self.proofs.clone();
-                    match aside(move || proofs.get(&p)).await {
-                        Ok(Some(b)) => octets(b),
-                        Ok(None) => refuse(StatusCode::NOT_FOUND, "this node has no proof of that piece"),
-                        Err(r) => r,
-                    }
+            "/whole" => {
+                let book = self.studio.borrow().clone();
+                if let Some(b) = self.proofs.cached_whole(&book) {
+                    return octets_bytes(b);
                 }
-                None => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+                let proofs = self.proofs.clone();
+                match aside(move || proofs.sync_and_whole(&book)).await {
+                    Ok(Ok(b)) => octets_bytes(b),
+                    Ok(Err(e)) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                    Err(r) => r,
+                }
+            }
+            "/showcase" => {
+                let book = self.studio.borrow().clone();
+                if let Some(b) = self.proofs.cached_showcase(&book) {
+                    return reply_bytes(StatusCode::OK, b, false);
+                }
+                let proofs = self.proofs.clone();
+                match aside(move || proofs.sync_and_showcase(&book)).await {
+                    Ok(Ok(b)) => reply_bytes(StatusCode::OK, b, false),
+                    Ok(Err(e)) => {
+                        eprintln!("the archive of the studio's shown pieces is behind: {e}");
+                        let p = self.proofs.clone();
+                        match aside(move || p.studio_store().public_showcase()).await {
+                            Ok(list) => reply(StatusCode::OK, serde_json::json!({ "ok": list }).to_string().into_bytes(), false),
+                            Err(r) => r,
+                        }
+                    }
+                    Err(r) => r,
+                }
+            }
+            _ => if let Some(id) = path.strip_prefix("/piece/").filter(|id| crate::studio_desk::is_studio_id(id)).map(String::from) {
+                let book = self.studio.borrow().clone();
+                if let Some(cached) = self.proofs.cached_piece(&book, &id) {
+                    return match cached {
+                        Some(b) => octets_bytes(b),
+                        None => refuse(StatusCode::NOT_FOUND, "no shown studio piece of that id"),
+                    };
+                }
+                let proofs = self.proofs.clone();
+                // A piece whose picture is not shown is not here to be had: what there is of it is in the book, for its holder's wallet.
+                match aside(move || {
+                    let res = proofs.sync_and_piece(&book, &id);
+                    (id, res)
+                })
+                .await
+                {
+                    Ok((_, Ok(Some(b)))) => octets_bytes(b),
+                    Ok((_, Ok(None))) => refuse(StatusCode::NOT_FOUND, "no shown studio piece of that id"),
+                    Ok((id, Err(e))) => {
+                        eprintln!("the archive of the studio's shown pieces is behind: {e}");
+                        let p = self.proofs.clone();
+                        match aside(move || p.served_piece(&id)).await {
+                            Ok(Some(b)) => octets(b),
+                            Ok(None) => refuse(StatusCode::NOT_FOUND, "no shown studio piece of that id"),
+                            Err(r) => r,
+                        }
+                    }
+                    Err(r) => r,
+                }
+            } else {
+                match path.strip_prefix("/proof/").filter(|p| is_process(p)).map(String::from) {
+                    Some(p) => {
+                        let proofs = self.proofs.clone();
+                        match aside(move || proofs.get(&p)).await {
+                            Ok(Some(b)) => octets(b),
+                            Ok(None) => refuse(StatusCode::NOT_FOUND, "this node has no proof of that piece"),
+                            Err(r) => r,
+                        }
+                    }
+                    None => refuse(StatusCode::NOT_FOUND, "no such thing here"),
+                }
             },
         }
     }
@@ -1401,6 +1537,9 @@ impl Server {
                 },
                 "/v1/oblivious/l1-snapshot" => self.l1_snapshot().await,
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
+                "/claims" => self.asked(RpcRequest::GetClaims).await,
+                "/evm" => self.asked(RpcRequest::GetEvmAccounts).await,
+                "/chains" => self.asked(RpcRequest::GetChains).await,
                 "/agents" => self.agents().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
                 "/slot-keys" if self.gateway() => {
@@ -1446,6 +1585,8 @@ impl Server {
                 Err(e) => bad(e),
             },
             "/market" => self.act(path, body, |b| admitted(b, |b| parse(b).map(|act| MempoolAction::Market { act }))).await,
+            "/evm/create" => self.act(path, body, |b| parse::<EvmCreateRequest>(b).map(EvmCreateRequest::into_action)).await,
+            "/evm/step" => self.act(path, body, |b| parse::<EvmStepRequest>(b).map(EvmStepRequest::into_action)).await,
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/focil" => match parse(&body) {
                 Ok(action) => self.asked(RpcRequest::ListAction { action }).await,
@@ -1801,7 +1942,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             Err(e) => return drop(ready_tx.send(Err(e))),
         };
         core.check_beside();
-        let _ = ready_tx.send(Ok(core.peer_id));
+        let (studio_tx, studio_rx) = watch::channel(core.studio_snapshot());
+        let _ = ready_tx.send(Ok((core.peer_id, studio_rx)));
         let Ok(opens) = go.recv() else { return };
         let outboxes = std::mem::take(&mut *core_queues.lock().expect("no holder panics"));
         let me = core.peer_id;
@@ -1827,9 +1969,10 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             unchecked: HashMap::new(),
             pending: HashMap::new(),
         };
-        core_loop(&mut core, &mut fx, &mut core_rx);
+        core_loop(&mut core, &mut fx, &mut core_rx, &studio_tx);
     })?;
-    let me: PeerId = ready.await.map_err(|_| "the node's thread ended at its start".to_string())??;
+    let (me, studio): (PeerId, watch::Receiver<Arc<panzk_zkvm::solana_squared::collection::Book>>) =
+        ready.await.map_err(|_| "the node's thread ended at its start".to_string())??;
 
     let mut tasks = JoinSet::new();
     // The key by which others know this node: the operator's, or its seat's.
@@ -1972,7 +2115,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&json!({ "ok": manifest.for_strangers() })).map_err(|e| e.to_string())?;
-    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
+    let server = Arc::new(Server { heard, role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, stop: stopping.clone(), names: Arc::default(), private_from: cfg.private_names_from, proofs, studio, credentials, solana: Arc::new(L1Desk::new(manifest.clone())) });
     if let Some((listener, key)) = onion {
         tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
     }
@@ -1990,6 +2133,29 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
                 }
             }
         });
+    }
+    {
+        // The archive follows studio Arc<Book> state transitions directly, without polling or hex-encoding canvases.
+        let (proofs, mut studio, mut stopping) = (server.proofs.clone(), server.studio.clone(), stopping.clone());
+        tasks.spawn(async move {
+            loop {
+                let book = studio.borrow_and_update().clone();
+                let p = proofs.clone();
+                if let Ok(Err(e)) = aside(move || p.sync_book_arc(&book)).await {
+                    eprintln!("the archive of the studio's shown pieces is behind: {e}");
+                }
+                tokio::select! {
+                    () = set(&mut stopping) => return,
+                    r = studio.changed() => if r.is_err() { return; },
+                }
+            }
+        });
+    }
+    if let Some(r) = &cfg.relayer {
+        // It asks as somebody outside does, and a node goes on when it cannot.
+        let at = crate::bounty::At { network: cfg.network_manifest.clone(), node: r.node_url.clone() };
+        let (of, r, network, stops) = (tokio::runtime::Handle::current(), r.clone(), manifest.clone(), stopping.clone());
+        of.spawn_blocking(move || crate::chain_relayer::stand(r, &network, at, move || *stops.borrow())).await.map_err(|e| e.to_string())??;
     }
     tasks.spawn(accept_loop(listener, server, stopping));
     Ok(Daemon { addr, onion_addr, stop, core: core_tx, ended, closed, tasks })

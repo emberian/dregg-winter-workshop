@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::book::dec;
+use crate::chains::Pins;
 use crate::wire::{BinReader, BinWriter};
 
 /// Samples of a market here at most: each is an opening of the ledger in the state of every node.
@@ -145,12 +146,31 @@ impl Watched {
     }
 }
 
-/// The pool's price after the slot that `l` is at, for each feed of `rule` that asks for it.
-pub fn sample(rule: &Rule, l: &Ledger, pool: &Ranged) -> Vec<Shown> {
+/// What the ledger says after the slot that it is at, for each feed of `rule` that asks for it. `sides`: of the account at a key, the two sides of a digest that its commitment is of.
+pub fn sample(rule: &Rule, l: &Ledger, sides: &dyn Fn(&Root, &Root) -> Option<[Root; 2]>) -> Vec<Shown> {
     let mut feeds: Vec<&Feed> = rule.paths().into_iter().map(|p| &p.feed).filter(|f| rule.asks(f, l.slot)).collect();
     feeds.sort();
     feeds.dedup();
-    feeds.into_iter().filter_map(|f| show_ledger(f, l.slot, l, &|x| pool.sides(x))).collect()
+    let shows = |f: &Feed| match f {
+        Feed::Ledger { key, .. } => show_ledger(f, l.slot, l, &|x| sides(key, x)),
+        Feed::Solana { .. } | Feed::Evm { .. } => None,
+    };
+    feeds.into_iter().filter_map(shows).collect()
+}
+
+/// A rule in the bytes that a market's key has it in, where somebody can show all that it asks: the ledger's own states, at slots of `watch`, and those of chains that the network follows
+/// ([`Pins::admits`]). Of any other chain nobody could show anything, and at the deadline each leg would be paid an even part.
+pub fn own(bytes: &[u8], watch: &Watch, pins: &Pins) -> Result<Rule, String> {
+    let mut rest = bytes;
+    let rule = Rule::read(&mut rest).filter(|r| rest.is_empty() && r.sound()).ok_or("not a rule of a market")?;
+    pins.admits(&rule)?;
+    let paths = rule.paths();
+    // The windows of another chain are in its own blocks or slots, and no slots of the ledger.
+    let mut here = paths.iter().filter(|p| matches!(p.feed, Feed::Ledger { inst: Feed::HERE, .. }));
+    if !here.all(|p| p.window.start >= watch.from && p.window.end() <= watch.end()) || paths.iter().map(|p| u64::from(p.window.count)).sum::<u64>() > MOST_SAMPLES.into() {
+        return Err(format!("a rule on slots that the market does not say it looks at, or one of over {MOST_SAMPLES} samples"));
+    }
+    Ok(rule)
 }
 
 /// What of `shown` a rule needs: one sample where that is enough, as it is where a level was touched, and else all.

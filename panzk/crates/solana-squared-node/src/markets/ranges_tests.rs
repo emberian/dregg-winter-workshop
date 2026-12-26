@@ -52,7 +52,7 @@ impl Net {
         settled.push(l.slot, l.root()).unwrap();
         // A slot counts once a later one is settled.
         settled.push(l.slot + 1, [1; 4]).unwrap();
-        let read = number(&asked, &sample(&asked, l, &m.clmm), &inst, &Seen { ledgers: [(inst, settled)].into(), ..Seen::default() }).unwrap();
+        let read = number(&asked, &sample(&asked, l, &|_, x| m.clmm.sides(x)), &inst, &Seen { ledgers: [(inst, settled)].into(), ..Seen::default() }).unwrap();
         let root: u128 = view(&self.member, &self.state)["clmm"]["sqrtPrice"].as_str().unwrap().parse().unwrap();
         [read, ((root >> 32) * (root >> 32) * 1_000_000 >> 64) as u64]
     }

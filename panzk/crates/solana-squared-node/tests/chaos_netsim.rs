@@ -213,7 +213,7 @@ impl Audit {
                 let PeerId::Committee(i) = from else { panic!("{from:?} seals") };
                 self.sealed.push((i, *seq));
             }
-            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex } => {
+            WireMsg::AnchorOpened { seq, member, flow_share_hex, tickets_hex, .. } => {
                 self.shares.extend(flow_share_hex.iter().map(|_| (*member, *seq)));
                 self.tickets.extend(tickets_hex.iter().map(|_| (*member, *seq)));
             }

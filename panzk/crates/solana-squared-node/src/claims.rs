@@ -14,30 +14,42 @@
 //! ([`panzk_zkvm::solana_squared::portfolio`]).
 //!
 //! **The legs trade** in a hall of the market's own account ([`partition_hall`]). A batch of it is resolved with all its orders, by itself, in the first batch of
-//! the ledger after its window ([`Work::clear_claims`]), and stranded legs burn on resolution ([`Work::burn_claims`]).
+//! the ledger after its window ([`Work::clear_claims`]), and what nobody would have of a leg is burned when there is an outcome ([`Work::burn_claims`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use dsig_binfield::BinZkProfile;
+use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::SlabCircuitProof;
 use dsig_solana_wire::ledger_run::Crossing;
 use panzk_unimodular_clearing::account::{Deposit, Resolution, Stage};
 use panzk_unimodular_clearing::bind::Terms as Opened;
 use panzk_unimodular_clearing::ticket::{self, Ticket};
 use panzk_zkvm::solana_squared::evidence::{Proof, VkDesc};
+use panzk_zkvm::solana_squared::bounty::{Contract, Terms as ContractTerms};
+use panzk_zkvm::solana_squared::canonical_markets;
 use panzk_zkvm::solana_squared::market_evidence::Shown;
+use panzk_zkvm::solana_squared::market_rule::Feed;
 use panzk_zkvm::solana_squared::partition_hall::{self, take_salt};
 use panzk_zkvm::solana_squared::partition_market::{Basis, HallTerms, Market, MarketKey, Move, Outcome, Payout, Redeemed, To, spend_salt, split_salt};
-use panzk_zkvm::solana_squared::portfolio::{self, Part};
+use panzk_zkvm::solana_squared::polytope_margin::{self, PolytopeMarginCert};
+use panzk_zkvm::solana_squared::portfolio::{self, BandsCoverProof, CoverProof, Part};
+use panzk_zkvm::solana_squared::scoring_dealer::{
+    DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment,
+    even_failure_state_q62, identity_states_q62, nurbs_states_q62, prices_of, project_and_certify_hull_prices,
+    read_dealer_state, subsidy_of, write_dealer_state, Q62_ONE,
+};
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, NoteRecord, Opening, Spend};
 use panzk_zkvm::solana_squared::shielded_note::pay_binding;
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
-use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Root, Transaction, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Root, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::book::{Env, Work, address_of, dec, fresh, leg, signed, unhex, vk_account, why};
+use crate::chains::{self, Anchor, Followed, Pins, Refused};
+use crate::cohort_feeds;
 use crate::config::decode_hex_exact;
 use crate::outcomes::{self, Asks, Given, Reads, Watch};
 use crate::markets::{Markets, MarketsEnv, NotePays, not_in, would_fill};
@@ -66,6 +78,8 @@ pub enum Shape {
     /// A loan on the lamports of a set, `unit` of which are worth the number.
     Loan { unit: u64, owed: Vec<u64> },
     Forecast { cells: u32, width: u64, degree: u32 },
+    /// A forecast whose bumps are not evenly apart.
+    Curve { degree: u32, knots: Vec<u64>, step: u64 },
 }
 
 impl Shape {
@@ -75,7 +89,53 @@ impl Shape {
             Shape::Tranches { attach } => Basis::Tranches { attach },
             Shape::Loan { unit, owed } => Basis::Waterfall { unit, owed },
             Shape::Forecast { cells, width, degree } => Basis::Spline { cells, width, degree },
+            Shape::Curve { degree, knots, step } => Basis::Knots { degree, knots, step },
         }
+    }
+
+    /// Back, of a basis that a configuration has.
+    pub fn of(b: &Basis) -> Option<Self> {
+        Some(match b.clone() {
+            Basis::Ranges { cuts } => Shape::Ranges { cuts },
+            Basis::Tranches { attach } => Shape::Tranches { attach },
+            Basis::Waterfall { unit, owed } => Shape::Loan { unit, owed },
+            Basis::Spline { cells, width, degree } => Shape::Forecast { cells, width, degree },
+            Basis::Knots { degree, knots, step } => Shape::Curve { degree, knots, step },
+            Basis::Escrow => return None,
+        })
+    }
+}
+
+fn default_kappa_bps() -> u64 {
+    12
+}
+
+fn default_kappa_prime_bps() -> u64 {
+    18
+}
+
+/// Optional keyless Q62 Hull `ScoringDealer` seeded on a claims market (zero operator signing key).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DealerConfig {
+    /// Base-2 LMSR liquidity depth parameter `b` (`0 < b <= 2^62`).
+    pub b: u64,
+    /// Founding subsidy cash seed in lamports (must cover `subsidy_of(b, M)`).
+    pub subsidy: u64,
+    /// Wash-invariant directional dispersion fee `κ` (bps).
+    #[serde(default = "default_kappa_bps")]
+    pub kappa_bps: u64,
+    /// Strand residual span fee `κ'` (bps).
+    #[serde(default = "default_kappa_prime_bps")]
+    pub kappa_prime_bps: u64,
+}
+
+impl DealerConfig {
+    /// Construct a solvent keyless `DealerConfig` whose founding subsidy equals the exact
+    /// worst-case Q62 hull bound `subsidy_of(b, M)` for `basis`.
+    pub fn for_basis(basis: &Basis, b: u64) -> Option<Self> {
+        let (states, _, _) = basis_dealer_states(basis).ok()?;
+        let subsidy = subsidy_of(b, states.len()).ok()?;
+        Some(DealerConfig { b, subsidy, kappa_bps: default_kappa_bps(), kappa_prime_bps: default_kappa_prime_bps() })
     }
 }
 
@@ -94,6 +154,12 @@ pub struct ClaimsConfig {
     /// Of a market on condition: the last leg is for when the condition fails, and the others are of `shape`, which has ranges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub given: Option<Given>,
+    /// Another rule than on the pool's price, in the bytes that the market's key has it in ([`outcomes::own`]). `watch` is then when it looks at the ledger, and `reads` says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_hex: Option<String>,
+    /// Optional keyless Q62 hull-projected `ScoringDealer` seeded at market creation (zero house signing key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dealer: Option<DealerConfig>,
     pub deadline: u64,
 }
 
@@ -104,13 +170,29 @@ impl ClaimsConfig {
         let sol = (SOL * t / l.max(1)) as u64;
         let token = (TOKEN * l / t.max(1)) as u64;
         let part = |n: u64, percent: u64| n / 100 * percent;
-        let near = |n: u64| format!("Around {}", n / 1_000_000);
-        // Three cells around the price and one over it: a bump of degree 2 is centred half a cell inside.
-        let width = part(sol, 50);
+        let near = |n: &u64| format!("Around {}.{:02}", n / 1_000_000, n % 1_000_000 / 10_000);
         // One batch, or eight in a row or some apart.
         let at = |from| Watch { from, every: 1, count: 1, asks: Asks::Last };
         let over = |from, every, count, asks| Watch { from, every, count, asks };
-        vec![
+        // At no price at all there is no curve about it, and the network begins without that market.
+        let curve = canonical_markets::curve_about(sol).and_then(|(basis, about)| {
+            let dealer = DealerConfig::for_basis(&basis, 100_000_000);
+            Some(ClaimsConfig {
+                name: "A forecast of the price".into(),
+                reads: Reads::TokensForSol,
+                shape: Shape::of(&basis)?,
+                legs: about.iter().map(near).collect(),
+                q: canonical_markets::SET,
+                watch: at(100),
+                given: None,
+                rule_hex: None,
+                dealer,
+                deadline: 4_000,
+            })
+        });
+        let ranges_cuts = [90, 98, 102, 110].map(|p| part(sol, p)).to_vec();
+        let ranges_dealer = DealerConfig::for_basis(&Basis::Ranges { cuts: ranges_cuts.clone() }, 100_000_000);
+        let mut all = vec![
             ClaimsConfig {
                 name: "A loan on SOL".into(),
                 reads: Reads::TokensForSol,
@@ -120,6 +202,8 @@ impl ClaimsConfig {
                 // The mean of eight batches: whoever moves the pool for one of them moves the loan by an eighth of that.
                 watch: over(50, 1, 8, Asks::Mean),
                 given: None,
+                rule_hex: None,
+                dealer: None,
                 deadline: 2_000,
             },
             ClaimsConfig {
@@ -130,16 +214,20 @@ impl ClaimsConfig {
                 q: 2 * part(token, 100),
                 watch: over(50, 1, 8, Asks::Mean),
                 given: None,
+                rule_hex: None,
+                dealer: None,
                 deadline: 2_000,
             },
             ClaimsConfig {
                 name: "Where the price ends".into(),
                 reads: Reads::TokensForSol,
-                shape: Shape::Ranges { cuts: [90, 98, 102, 110].map(|p| part(sol, p)).to_vec() },
+                shape: Shape::Ranges { cuts: ranges_cuts },
                 legs: ["Down over 10%", "Down 2 to 10%", "Within 2%", "Up 2 to 10%", "Up over 10%"].map(String::from).to_vec(),
                 q: 100_000_000,
                 watch: at(30),
                 given: None,
+                rule_hex: None,
+                dealer: ranges_dealer,
                 deadline: 2_000,
             },
             ClaimsConfig {
@@ -150,6 +238,8 @@ impl ClaimsConfig {
                 q: 100_000_000,
                 watch: over(10, 5, 40, Asks::Touches { up: false, level: part(sol, 90) }),
                 given: None,
+                rule_hex: None,
+                dealer: None,
                 deadline: 2_000,
             },
             ClaimsConfig {
@@ -160,19 +250,13 @@ impl ClaimsConfig {
                 q: 100_000_000,
                 watch: at(160),
                 given: Some(Given { watch: over(10, 5, 30, Asks::Touches { up: true, level: part(sol, 105) }), cuts: vec![1], row: 1 }),
+                rule_hex: None,
+                dealer: None,
                 deadline: 2_000,
             },
-            ClaimsConfig {
-                name: "A forecast of the price".into(),
-                reads: Reads::TokensForSol,
-                shape: Shape::Forecast { cells: 4, width, degree: 2 },
-                legs: (0..6u64).map(|i| near((width * i).saturating_sub(width / 2))).collect(),
-                q: 100_000_000,
-                watch: at(100),
-                given: None,
-                deadline: 4_000,
-            },
-        ]
+        ];
+        all.extend(curve);
+        all
     }
 
     /// The first slot whose price it asks for, and the last.
@@ -182,9 +266,11 @@ impl ClaimsConfig {
         (all().map(|w| w.from).min().unwrap_or(0), all().map(|w| w.end()).max().unwrap_or(0))
     }
 
-    /// What the market is under, whose number is of the pool at `pool`.
-    pub fn key(&self, _house: &[u8; 32], pool: Root) -> Result<MarketKey, String> {
+    /// What the market is under, whose number is of the pool at `pool`, in a network that follows the chains of `pins`.
+    pub fn key(&self, pool: Root, pins: &Pins) -> Result<MarketKey, String> {
         let (basis, rule) = match (&self.given, &self.shape) {
+            (None, s) if let Some(r) = &self.rule_hex => (s.basis(), outcomes::own(&unhex("rule_hex", r)?, &self.watch, pins)?),
+            (Some(_), _) if self.rule_hex.is_some() => return Err("a rule has its condition in it".into()),
             (None, s) => (s.basis(), outcomes::rule(self.reads, &self.watch, None, pool)?),
             // The rule gives a cell already, and the basis pays the leg of its number.
             (Some(g), Shape::Ranges { cuts }) => (Basis::Ranges { cuts: (1..=cuts.len() as u64 + 1).collect() }, outcomes::rule(self.reads, &self.watch, Some((g, cuts)), pool)?),
@@ -204,6 +290,219 @@ impl ClaimsConfig {
     }
 }
 
+/// Derive explicit Q62 state payoff rows, optional NURBS spec, and sample domain grid for any claims [`Basis`].
+pub fn basis_dealer_states(basis: &Basis) -> Result<(Vec<Vec<u64>>, Option<NurbsSpec>, Vec<i64>), String> {
+    match basis {
+        Basis::Knots { degree, knots, step } => {
+            if *step == 0 || *degree > 3 {
+                return Err("unsupported knot spline degree or step for scoring dealer".into());
+            }
+            let knots_i64: Vec<i64> = knots.iter().map(|&k| i64::try_from(k).map_err(|_| "knot out of i64".to_string())).collect::<Result<_, _>>()?;
+            let spec = NurbsSpec::uniform_bspline(*degree, knots_i64);
+            if !spec.sound() {
+                return Err("unsound NURBS knot vector".into());
+            }
+            let d = *degree as usize;
+            let lo = spec.knots[d];
+            let hi = spec.knots[spec.legs()];
+            let step_i64 = i64::try_from(*step).map_err(|_| "step out of i64")?;
+            let count = ((hi - lo) / step_i64).min(256);
+            let sample_states: Vec<i64> = (0..=count)
+                .map(|i| (i128::from(lo) + i128::from(i) * i128::from(step_i64)) as i64)
+                .collect();
+            let states = nurbs_states_q62(&spec, &sample_states, true).map_err(|e| format!("nurbs states: {e:?}"))?;
+            Ok((states, Some(spec), sample_states))
+        }
+        // Uniform splines clip their end cells differently from clamped NURBS.
+        // Use the categorical envelope for these and other non-knot bases.
+        _ => {
+            let k = basis.legs();
+            if !(2..=32).contains(&k) {
+                return Err("unsupported dealer leg count".into());
+            }
+            let mut states = identity_states_q62(k);
+            states.push(even_failure_state_q62(k));
+            Ok((states, None, vec![]))
+        }
+    }
+}
+
+/// Price new dealers at the integer payouts of this market, including failure.
+/// Persisted dealers keep the matrix and identity they were founded with.
+pub(crate) fn key_dealer_states(key: &MarketKey) -> Result<(Vec<Vec<u64>>, Option<NurbsSpec>, Vec<i64>), String> {
+    let (mut states, spec, samples) = basis_dealer_states(&key.basis)?;
+    if let Some(exact) = canonical_markets::states(key) {
+        return Ok((exact, spec, samples));
+    }
+    let q = u128::from(key.q);
+    if q == 0 {
+        return Err("zero set payout".into());
+    }
+    // Round cumulative payouts so that every row sums to exactly one set.
+    let lift = |mut row: Vec<u64>| {
+        let (mut sum, mut previous) = (0u128, 0u128);
+        for n in &mut row {
+            sum += u128::from(*n);
+            let end = sum * u128::from(Q62_ONE) / q;
+            *n = (end - previous) as u64;
+            previous = end;
+        }
+        row
+    };
+    if let Some(rows) = key.basis.outcomes(key.q) {
+        states = rows.into_iter().map(lift).collect();
+    } else {
+        let failure = key.pays(&Outcome::Failure).ok_or("missing failure payout")?;
+        *states.last_mut().ok_or("empty dealer matrix")? = lift(failure);
+    }
+    Ok((states, spec, samples))
+}
+
+/// Keyless Q62 hull-projected `ScoringDealer` vault bound to a claims market (zero operator signing key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoringDealerVault {
+    pub address: Root,
+    pub key: DealerKey,
+    pub state: ScoringDealerState,
+    pub nurbs: Option<NurbsSpec>,
+    pub sample_states: Vec<i64>,
+    pub trades: u64,
+    pub fees_collected: u64,
+}
+
+impl ScoringDealerVault {
+    /// Seed a keyless `ScoringDealerVault` for `market_addr` under `key.basis` and `cfg`.
+    pub fn seed(market_addr: Root, key: &MarketKey, cfg: &DealerConfig, number: u64) -> Result<Self, String> {
+        let (states, nurbs, sample_states) = key_dealer_states(key)?;
+        let state = ScoringDealerState::founded_with_states(cfg.b, i128::from(cfg.subsidy), states, cfg.kappa_bps, cfg.kappa_prime_bps)
+            .map_err(|e| format!("keyless scoring dealer seed failed: {e:?}"))?;
+        let dealer_key = DealerKey::of(market_addr, &state, number);
+        let address = home_of(&vk_of(&VkDesc::ScoringDealer(dealer_key)), None, &short(&dealer_commitment(&state)), 0);
+        Ok(Self { address, key: dealer_key, state, nurbs, sample_states, trades: 0, fees_collected: 0 })
+    }
+
+    /// Build the keyless dealer account view with live Q62 hull quotes, Carathéodory support atoms, and NURBS curve density.
+    pub fn view(&self) -> Value {
+        let subsidy = self.state.subsidy().unwrap_or(0);
+        let potential = self.state.potential().unwrap_or(0);
+        let (prices_q62, raw_simplex_q62, hull_atoms, hull_mass, dutch_book_free, nurbs_density) =
+            if let Some(spec) = &self.nurbs {
+                let cert = project_and_certify_hull_prices(spec, self.state.b, &self.state.inventory, &self.sample_states).ok();
+                let density: Vec<Value> = self
+                    .sample_states
+                    .iter()
+                    .take(65)
+                    .map(|&x| {
+                        let basis = spec.basis(x);
+                        let price_q62 = cert
+                            .as_ref()
+                            .map(|c| {
+                                basis
+                                    .iter()
+                                    .zip(&c.prices_q62)
+                                    .map(|(&bi, &pi)| ((u128::from(bi) * u128::from(pi)) >> 62) as u64)
+                                    .sum::<u64>()
+                            })
+                            .unwrap_or(0);
+                        json!({
+                            "x": x.to_string(),
+                            "basisQ62": basis.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                            "densityQ62": price_q62.to_string(),
+                        })
+                    })
+                    .collect();
+                match cert {
+                    Some(c) => (
+                        c.prices_q62.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                        c.raw_simplex_q62.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                        c.atoms.iter().map(|a| json!({ "world": a.world.to_string(), "weight": dec(a.weight) })).collect::<Vec<_>>(),
+                        Some(c.mass.to_string()),
+                        c.verify_exact(spec) && c.verify_q62_ulp(spec),
+                        density,
+                    ),
+                    None => (vec![], vec![], vec![], None, false, density),
+                }
+            } else {
+                let p = prices_of(self.state.b, Q62_ONE, &self.state.inventory).unwrap_or_default();
+                let ps: Vec<String> = p.iter().map(|v| v.to_string()).collect();
+                (ps.clone(), ps, vec![], None, true, vec![])
+            };
+        json!({
+            "address": hex::encode(address_of(&self.address)),
+            "keyless": true,
+            "b": dec(self.state.b),
+            "cash": self.state.cash.to_string(),
+            "subsidy": dec(subsidy),
+            "potential": potential.to_string(),
+            "inventory": numbers(&self.state.inventory),
+            "kappaBps": dec(self.state.kappa_bps),
+            "kappaPrimeBps": dec(self.state.kappa_prime_bps),
+            "stateCount": self.state.state_count(),
+            "trades": dec(self.trades),
+            "feesCollected": dec(self.fees_collected),
+            "pricesQ62": prices_q62,
+            "rawSimplexQ62": raw_simplex_q62,
+            "hullAtoms": hull_atoms,
+            "hullMass": hull_mass,
+            "dutchBookFree": dutch_book_free,
+            "nurbsDensity": nurbs_density,
+        })
+    }
+}
+
+/// Verified cross-market polytope margin cover accepted in place of separable `cover[m]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolytopeCoverRecord {
+    pub owner: Root,
+    pub markets: Vec<Root>,
+    pub posted: u64,
+    pub separable_collateral: u64,
+    pub bands_sets: Option<u64>,
+    pub cert_digest: [u8; 32],
+    pub salt: Root,
+}
+
+impl PolytopeCoverRecord {
+    pub fn write(&self, w: &mut BinWriter) {
+        w.root(&self.owner);
+        w.u32(self.markets.len() as u32);
+        self.markets.iter().for_each(|m| w.root(m));
+        w.u64(self.posted);
+        w.u64(self.separable_collateral);
+        w.opt(self.bands_sets.as_ref(), |w, s| w.u64(*s));
+        w.fixed(&self.cert_digest);
+        w.root(&self.salt);
+    }
+
+    pub fn read(r: &mut BinReader<'_>) -> Option<Self> {
+        let owner = r.root()?;
+        let nm = r.u32()? as usize;
+        if nm == 0 || nm > portfolio::MOST_MARKETS {
+            return None;
+        }
+        let markets = (0..nm).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
+        let posted = r.u64()?;
+        let separable_collateral = r.u64()?;
+        let bands_sets = r.opt(BinReader::u64)?;
+        let cert_digest = r.fixed()?;
+        let salt = r.root()?;
+        Some(Self { owner, markets, posted, separable_collateral, bands_sets, cert_digest, salt })
+    }
+
+    pub fn view(&self) -> Value {
+        json!({
+            "owner": hex::encode(address_of(&self.owner)),
+            "markets": self.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
+            "posted": dec(self.posted),
+            "separableCollateral": dec(self.separable_collateral),
+            "savings": dec(self.separable_collateral.saturating_sub(self.posted)),
+            "bandsSets": self.bands_sets.map(dec),
+            "bands4Proven": self.bands_sets.is_some(),
+            "certDigest": hex::encode(self.cert_digest),
+        })
+    }
+}
+
 /// A market as the last batch has it.
 #[derive(Clone, Debug)]
 pub struct Held {
@@ -213,11 +512,13 @@ pub struct Held {
     pub cleared: Option<(u64, Resolution)>,
     /// The pool's price at the slots that its rule has asked for, each opened under the ledger's root, until it has an outcome.
     pub shown: Vec<Shown>,
+    /// Optional keyless Q62 hull-projected `ScoringDealer` quoting directly against this market.
+    pub dealer: Option<ScoringDealerVault>,
 }
 
 impl PartialEq for Held {
     fn eq(&self, o: &Self) -> bool {
-        self.of == o.of && self.cleared == o.cleared && self.shown == o.shown && self.market.to_bytes() == o.market.to_bytes()
+        self.of == o.of && self.cleared == o.cleared && self.shown == o.shown && self.dealer == o.dealer && self.market.to_bytes() == o.market.to_bytes()
     }
 }
 impl Eq for Held {}
@@ -232,23 +533,61 @@ fn commitment(m: &Market) -> Root {
     short(&m.state.commitment())
 }
 
-pub fn genesis(inst: &Root, house: &[u8; 32], pool: Root, all: &[ClaimsConfig]) -> Result<All, String> {
+pub fn genesis(inst: &Root, pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<All, String> {
     all.iter().enumerate().map(|(i, c)| {
         let at = ClaimsConfig::address(i);
-        Ok((at, Held { of: c.clone(), market: Market::new(c.key(house, pool)?, inst, &at, 0), cleared: None, shown: vec![] }))
+        let key = c.key(pool, pins)?;
+        let dealer = c.dealer.as_ref().map(|cfg| ScoringDealerVault::seed(at, &key, cfg, 0)).transpose()?;
+        Ok((at, Held { of: c.clone(), market: Market::new(key, inst, &at, 0), cleared: None, shown: vec![], dealer }))
     }).collect()
 }
 
-/// The accounts of a ledger that begins with `all`.
-pub fn accounts(house: &[u8; 32], pool: Root, all: &[ClaimsConfig]) -> Result<Vec<(Root, Account)>, String> {
-    let account = |h: &Held| Account::Vk(VkAccount { vk: wide(&vk_of(&desc(&h.market.key))), floor: None, commitment: wide(&commitment(&h.market)), port: vec![(NATIVE, 0)], nonce: 0 });
-    Ok(genesis(&[0; 4], house, pool, all)?.iter().map(|(k, h)| (*k, account(h))).collect())
+/// The accounts of a ledger that begins with `all`, including any seeded keyless `ScoringDealer` accounts.
+pub fn accounts(pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<Vec<(Root, Account)>, String> {
+    let market_acc = |h: &Held| Account::Vk(VkAccount { vk: wide(&vk_of(&desc(&h.market.key))), floor: None, commitment: wide(&commitment(&h.market)), port: vec![(NATIVE, 0)], nonce: 0 });
+    let mut out = Vec::new();
+    for (k, h) in genesis(&[0; 4], pool, pins, all)? {
+        out.push((k, market_acc(&h)));
+        if let Some(d) = &h.dealer {
+            out.push((
+                d.address,
+                Account::Vk(VkAccount {
+                    vk: wide(&vk_of(&VkDesc::ScoringDealer(d.key))),
+                    floor: None,
+                    commitment: wide(&short(&dealer_commitment(&d.state))),
+                    port: vec![(NATIVE, 0)],
+                    nonce: 0,
+                }),
+            ));
+        }
+    }
+    Ok(out)
 }
 
-/// Whether the markets are the ledger's, and each has the lamports of its sets until it has an outcome.
+/// Founding L1 deposits required for genesis keyless `ScoringDealer` subsidies on `all`.
+pub fn deposits(pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<Vec<([u8; 32], u64)>, String> {
+    let mut out = Vec::new();
+    for (_, h) in genesis(&[0; 4], pool, pins, all)? {
+        if let Some(d) = &h.dealer {
+            let sub = u64::try_from(d.state.cash).map_err(|_| "dealer founding cash out of u64")?;
+            if sub > 0 {
+                out.push((address_of(&d.address), sub));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the markets (and any attached keyless `ScoringDealer` vaults) are the ledger's.
 pub fn holds(all: &All, l: &Ledger) -> bool {
     all.iter().all(|(k, h)| {
-        l.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&desc(&h.market.key))) && v.commitment == wide(&commitment(&h.market)))
+        let market_ok = l.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&desc(&h.market.key))) && v.commitment == wide(&commitment(&h.market)));
+        let dealer_ok = h.dealer.as_ref().is_none_or(|d| {
+            l.get(&d.address)
+                .and_then(Account::as_vk)
+                .is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::ScoringDealer(d.key))) && v.commitment == wide(&short(&dealer_commitment(&d.state))))
+        });
+        market_ok && dealer_ok
     })
 }
 
@@ -270,17 +609,37 @@ pub fn write(w: &mut BinWriter, all: &All) {
             s.write(&mut b);
             w.bytes(&b);
         });
+        w.opt(h.dealer.as_ref(), |w, d| {
+            w.root(&d.address);
+            w.bytes(&d.key.to_bytes());
+            let mut sb = Vec::new();
+            write_dealer_state(&mut sb, &d.state);
+            w.bytes(&sb);
+            w.u64(d.trades);
+            w.u64(d.fees_collected);
+        });
     }
 }
 
-pub fn read(inst: &Root, house: &[u8; 32], pool: Root, r: &mut BinReader<'_>) -> Option<All> {
+pub fn read(inst: &Root, pool: Root, pins: &Pins, r: &mut BinReader<'_>) -> Option<All> {
     let one = |r: &mut BinReader<'_>| {
         let k = r.root()?;
         let of: ClaimsConfig = serde_json::from_slice(r.slice(MOST)?).ok()?;
-        let market = Market::from_bytes(of.key(house, pool).ok()?, inst, &k, r.slice(MOST)?)?;
+        let key = of.key(pool, pins).ok()?;
+        let market = Market::from_bytes(key.clone(), inst, &k, r.slice(MOST)?)?;
         let cleared = r.opt(|r| Some((r.u64()?, partition_hall::read_resolution(&mut r.slice(MOST)?)?)))?;
         let shown = (0..r.u32()?).map(|_| Shown::read(&mut r.slice(MOST)?)).collect::<Option<_>>()?;
-        Some((k, Held { of, market, cleared, shown }))
+        let dealer = r.opt(|r| {
+            let address = r.root()?;
+            let dkey = DealerKey::from_bytes(r.slice(256)?)?;
+            let mut sb = r.slice(MOST)?;
+            let state = read_dealer_state(&mut sb).filter(|_| sb.is_empty())?;
+            let trades = r.u64()?;
+            let fees_collected = r.u64()?;
+            let (_, nurbs, sample_states) = basis_dealer_states(&key.basis).ok()?;
+            Some(ScoringDealerVault { address, key: dkey, state, nurbs, sample_states, trades, fees_collected })
+        })?;
+        Some((k, Held { of, market, cleared, shown, dealer }))
     };
     (0..r.u32()?).map(|_| one(r)).collect()
 }
@@ -288,7 +647,7 @@ pub fn read(inst: &Root, house: &[u8; 32], pool: Root, r: &mut BinReader<'_>) ->
 // --- Actions ---
 
 /// Whose lamports pay for a split.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Payer {
     /// The first account of a key, which signs the leg.
@@ -297,7 +656,7 @@ pub enum Payer {
 }
 
 /// Where the lamports of a merge or a redemption go.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Taker {
     /// The first account of a key, which signs that it takes them.
@@ -307,7 +666,7 @@ pub enum Taker {
 }
 
 /// Sets of one market that somebody pays for. The proof is that the records' commitments are of a note of each leg.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sets {
     pub market: Root,
     pub sets: u64,
@@ -317,14 +676,14 @@ pub struct Sets {
 }
 
 /// Notes of one market that somebody redeems, each leg once and in order, and the records of what is left of them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redeems {
     pub market: Root,
     pub notes: Vec<RedeemedNote>,
     pub records: Vec<ShieldedRecordWire>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedeemedNote {
     pub leg: u16,
     pub amount: u64,
@@ -332,7 +691,7 @@ pub struct RedeemedNote {
 }
 
 /// What somebody does with a market of claims. The records of the notes that an act makes are named by its transaction, in this order.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Act {
     /// Pay for sets, of one market or of several at once, and have a note of each leg.
@@ -352,6 +711,42 @@ pub enum Act {
     Take { market: Root, deposit_hex: String, records: Vec<ShieldedRecordWire>, proof_hex: Option<String>, to: Option<Taker>, fee: u64, signature_hex: String },
     /// A new market on the pool's price.
     Open { of: ClaimsConfig },
+    /// Bring something of another chain that the network's configuration makes final: headers of Ethereum, or a slot of Solana ([`chains`]).
+    Follow { of: Anchor },
+    /// Show the state of another chain that the market's rule asks, under what the network follows of it. Whoever has the state may, and nobody signs it. The next batch settles the market
+    /// when that is enough for its rule.
+    Show { market: Root, shown_hex: String },
+    /// Permissionlessly seed a keyless Q62 hull `ScoringDealer` on an open claims market (zero operator signing key).
+    SeedDealer { market: Root, config: DealerConfig, salt: Root, payer: Payer, fee: u64 },
+    /// Trade directly against a claims market's keyless Q62 hull `ScoringDealer` in a batch (zero operator signing key).
+    DealerTrade {
+        market: Root,
+        receive: Vec<u64>,
+        deliver: Vec<u64>,
+        #[serde(default)]
+        max_cost: Option<u64>,
+        #[serde(default)]
+        min_payout: Option<u64>,
+        salt: Root,
+        payer: Payer,
+        fee: u64,
+    },
+    /// Verify and register a cross-market `PolytopeMarginCert` (+ optional `bands4.slbc` ZK proof) as accepted
+    /// cross-market collateral cover alongside separable `cover[m]`.
+    PolytopeCover {
+        markets: Vec<Root>,
+        coef: Vec<Vec<i64>>,
+        prompt: bool,
+        posted: u64,
+        cert_hex: String,
+        #[serde(default)]
+        bands_proof_hex: Option<String>,
+        #[serde(default)]
+        bands_sets: Option<u64>,
+        salt: Root,
+        payer: Payer,
+        fee: u64,
+    },
 }
 
 /// What a market does in a transaction, and the records of the notes that it makes.
@@ -379,8 +774,14 @@ impl Taker {
 /// Every account of its owner that an act moves.
 pub fn touches(a: &Act) -> Vec<Root> {
     let signer = match a {
-        Act::Split { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. } | Act::Merge { to: Taker::Account { signer_pubkey_hex: s, .. }, .. } | Act::Redeem { to: Taker::Account { signer_pubkey_hex: s, .. }, .. }
-        | Act::Bid { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. } | Act::Take { to: Some(Taker::Account { signer_pubkey_hex: s, .. }), .. } => s,
+        Act::Split { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::Merge { to: Taker::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::Redeem { to: Taker::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::Bid { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::Take { to: Some(Taker::Account { signer_pubkey_hex: s, .. }), .. }
+        | Act::SeedDealer { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::DealerTrade { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::PolytopeCover { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. } => s,
         _ => return vec![],
     };
     decode_hex_exact::<32>("", signer).map(|s| crate::markets::holding(&s, 0)).into_iter().collect()
@@ -418,15 +819,43 @@ fn ticket_of(sell: bool, batch: u64, limit: u64, lots: u64, basket: &[u8; 2], sa
 
 /// The ledger as the last batch left it, before anything is done in the next: its root, and the pool's price under it for every market that asks for this slot. What a receiver of legs in the
 /// next batch has seen is in `env`.
-pub fn follow(env: &mut Env, m: &mut Markets, l: &Ledger) -> Result<(), String> {
+pub fn follow(env: &mut Env, m: &mut Markets, contracts: &BTreeMap<Root, (ContractTerms, Contract)>, l: &Ledger) -> Result<(), String> {
     let open = |h: &&mut Held| h.market.state.outcome.is_none();
-    let first = m.claims.values().filter(|h| h.market.state.outcome.is_none()).map(|h| h.of.asks().0).min();
+    let first = m.claims.values()
+        .filter(|h| h.market.state.outcome.is_none())
+        .flat_map(|h| h.market.key.rule.paths())
+        .filter(|p| matches!(p.feed, Feed::Ledger { inst: Feed::HERE, .. }))
+        .map(|p| p.window.start)
+        .min();
     m.watched.follow(l, first)?;
+    let sides = |key: &Root, x: &Root| contracts.get(key).map_or_else(|| m.clmm.sides(x), |(_, c)| c.sides(x));
     for h in m.claims.values_mut().filter(open) {
-        h.shown.extend(outcomes::sample(&h.market.key.rule, l, &m.clmm));
+        h.shown.extend(outcomes::sample(&h.market.key.rule, l, &sides));
     }
     env.world.seen.ledgers.insert(env.inst, m.watched.0.clone());
+    m.chains.seen(&mut env.world.seen);
     Ok(())
+}
+
+/// Take what somebody shows of another chain for the market `h` of the ledger `here`, where its rule asks it and it checks against what the network follows.
+fn show(h: &mut Held, followed: &Followed, here: &Root, shown_hex: &str) -> Result<Value, Refused> {
+    if h.market.state.outcome.is_some() || h.shown.len() >= outcomes::MOST_SAMPLES as usize {
+        return Err(Refused::NotAsked);
+    }
+    let bytes = hex::decode(shown_hex).ok().filter(|b| b.len() <= chains::MOST_SHOWN).ok_or(Refused::Malformed("what shows a state"))?;
+    let mut rest = &bytes[..];
+    let shown = Shown::read(&mut rest).filter(|_| rest.is_empty()).ok_or(Refused::Malformed("what shows a state"))?;
+    // A block of Ethereum is shown once, and nothing twice.
+    let again = |s: &Shown| match (s, &shown) {
+        (Shown::Evm { feed: f, time: t, .. }, Shown::Evm { feed, time, .. }) => f == feed && t == time,
+        _ => *s == shown,
+    };
+    if h.shown.iter().any(again) {
+        return Err(Refused::NotAsked);
+    }
+    let known = followed.shows(&h.market.key.rule, here, &shown)?;
+    h.shown.push(shown);
+    Ok(json!({ "shows": known.len() }))
 }
 
 /// The move that ends a market in `slot`, when it can end: its number, once the prices shown are enough for it, or that its time is over.
@@ -434,12 +863,11 @@ fn ends(env: &Env, h: &Held, slot: u64) -> Option<Move> {
     if h.market.state.outcome.is_some() {
         return None;
     }
-    let says = |s: &[Shown]| h.market.resolve(s.to_vec(), &env.inst, &env.world.seen).is_ok();
     let k = &h.market.key;
-    if (k.opens..k.deadline).contains(&slot) && let Some(s) = outcomes::enough(&h.shown, says) {
-        return h.market.resolve(s, &env.inst, &env.world.seen).ok();
+    match (k.opens..k.deadline).contains(&slot) {
+        true => cohort_feeds::settle(&h.market, &h.shown, &env.inst, &env.world.seen),
+        false => (slot >= k.deadline).then_some(Move::Unwind),
     }
-    (slot >= k.deadline).then_some(Move::Unwind)
 }
 
 /// Whether a market waits for the ledger's next slot, which has all that it asks for, or an order in its hall for its batch, or to be late.
@@ -452,7 +880,7 @@ impl Work {
     pub(crate) fn claims(&mut self, env: &Env, e: &MarketsEnv, m: &mut Markets, a: &Act) -> Result<Value, String> {
         let at = match a {
             Act::Open { of } => {
-                // One that is over and whose sets are all paid gives its place to a new one.
+                // One that is over and whose account has only what was burned gives its place to a new one.
                 if m.claims.len() >= MOST_MARKETS {
                     let over = m.claims.iter().find(|(k, h)| h.market.state.outcome.is_some() && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == i128::from(h.burned()))).map(|(k, _)| *k);
                     m.claims.remove(&over.ok_or("this network has all the markets it takes at once: try again when one is over")?);
@@ -460,7 +888,8 @@ impl Work {
                 if of.asks().0 <= self.slot() {
                     return Err("a market on a price that is known already".into());
                 }
-                let key = of.key(&e.house, e.clmm)?;
+                let key = of.key(e.clmm, &e.chains)?;
+                m.chains.ahead(&key.rule)?;
                 // Its address comes of its terms, and its name is none of them.
                 if let Some(h) = m.claims.values().find(|h| h.market.key == key) {
                     return Err(format!("\"{}\" is open on the same terms: take part in that one, or change something", h.of.name));
@@ -470,8 +899,27 @@ impl Work {
                 // The commitment of a market without notes says only which epoch it began in; its address comes of that and its key.
                 let first = Market::new(key.clone(), &env.inst, &[0; 4], self.slot());
                 let at = self.batch.create(vk, None, commitment(&first), 0).map_err(why)?;
-                m.claims.insert(at, Held { of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), cleared: None, shown: vec![] });
+                m.claims.insert(at, Held { of: of.clone(), market: Market::new(key, &env.inst, &at, self.slot()), cleared: None, shown: vec![], dealer: None });
                 return Ok(json!({ "address_hex": hex::encode(address_of(&at)) }));
+            }
+            Act::Follow { of } => {
+                let prepared = m.chains.prepare(&e.chains, of)?;
+                let open = m.claims.values().filter(|h| h.market.state.outcome.is_none());
+                let watched = chains::Watched::of(open.map(|h| &h.market.key.rule));
+                return Ok(m.chains.apply(prepared, &watched));
+            }
+            Act::Show { market, shown_hex } => {
+                let Markets { claims, chains, .. } = &mut *m;
+                return Ok(show(claims.get_mut(market).ok_or("no such market")?, chains, &env.inst, shown_hex)?);
+            }
+            Act::SeedDealer { market, config, salt, payer, fee } => {
+                return self.seed_dealer(env, m, *market, config, *salt, payer, *fee);
+            }
+            Act::DealerTrade { market, receive, deliver, max_cost, min_payout, salt, payer, fee } => {
+                return self.dealer_trade(env, m, *market, receive, deliver, *max_cost, *min_payout, *salt, payer, *fee);
+            }
+            Act::PolytopeCover { markets, coef, prompt, posted, cert_hex, bands_proof_hex, bands_sets, salt, payer, fee } => {
+                return self.polytope_cover(env, m, markets, coef, *prompt, *posted, cert_hex, bands_proof_hex.as_deref(), *bands_sets, *salt, payer, *fee);
             }
             Act::Split { of, payer, fee } => return self.split_all(env, m, of, payer, *fee),
             Act::Redeem { of, to, fee } => return self.redeem_all(m, of, to, *fee),
@@ -479,7 +927,14 @@ impl Work {
         };
         let h = m.claims.get_mut(&at).ok_or("no such market")?;
         match a {
-            Act::Open { .. } | Act::Split { .. } | Act::Redeem { .. } => unreachable!("done above"),
+            Act::Open { .. }
+            | Act::Follow { .. }
+            | Act::Show { .. }
+            | Act::SeedDealer { .. }
+            | Act::DealerTrade { .. }
+            | Act::PolytopeCover { .. }
+            | Act::Split { .. }
+            | Act::Redeem { .. } => unreachable!("done above"),
             Act::Merge { sets, spends_hex, records: told, to, fee, .. } => {
                 let payout = Payout { to: to.to()?, fee: *fee, salt: spend_salt(&records(told)?) };
                 let spends = spends_hex.iter().map(|s| spend(s)).collect::<Result<_, _>>()?;
@@ -534,6 +989,212 @@ impl Work {
         }
         self.paid_for(env, m, payer, fee, salt, opening.clone(), moves)?;
         Ok(json!({ "sets": of.iter().map(|s| dec(s.sets)).collect::<Vec<_>>() }))
+    }
+
+    /// Permissionlessly seed a keyless Q62 hull `ScoringDealer` account on an open claims market.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_dealer(&mut self, env: &Env, m: &mut Markets, market: Root, cfg: &DealerConfig, salt: Root, payer: &Payer, fee: u64) -> Result<Value, String> {
+        let h = m.claims.get_mut(&market).ok_or("no such market")?;
+        if h.market.state.outcome.is_some() {
+            return Err("cannot seed a scoring dealer on a settled market".into());
+        }
+        if h.dealer.is_some() {
+            return Err("this market already has a keyless scoring dealer".into());
+        }
+        let (states, nurbs, sample_states) = key_dealer_states(&h.market.key)?;
+        let zero_state = ScoringDealerState {
+            b: cfg.b,
+            cash: 0,
+            inventory: vec![0u64; h.market.key.basis.legs()],
+            states,
+            kappa_bps: cfg.kappa_bps,
+            kappa_prime_bps: cfg.kappa_prime_bps,
+        };
+        let key = DealerKey::of(market, &zero_state, 0);
+        let init_com = short(&dealer_commitment(&zero_state));
+        let vk = vk_of(&VkDesc::ScoringDealer(key));
+        self.register(vk);
+        let address = self.batch.create(vk, None, init_com, 0).map_err(why)?;
+        let leg_proof = ScoringDealerLeg { key, before: zero_state, action: DealerMove::Fund { amount: cfg.subsidy } };
+        let (after, gain) = leg_proof.step()?;
+        let out = cfg.subsidy.checked_add(fee).filter(|n| *n < LIMIT).ok_or("an amount")?;
+        let from = payer.account(env)?;
+        let opening = Opening { exits: vec![], keys: vec![from, address] };
+        let (com, paid) = match payer {
+            Payer::Account { signer_pubkey_hex, signature_hex } => {
+                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                (com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?), signature: decode_hex_exact("a signature", signature_hex)? })
+            }
+            Payer::Note(x) => self.from_note(env, x, out, salt, opening)?,
+        };
+        let legs = vec![
+            leg(from, com, -signed(out)?, (NATIVE, 0), Auth::Claimed),
+            leg(address, short(&dealer_commitment(&after)), signed(gain as u64)?, (NATIVE, 0), Auth::Claimed),
+        ];
+        let proofs = vec![paid, Proof::ScoringDealer(Box::new(leg_proof))];
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
+        let vault = ScoringDealerVault { address, key, state: after, nurbs, sample_states, trades: 0, fees_collected: 0 };
+        let out_json = vault.view();
+        h.dealer = Some(vault);
+        Ok(out_json)
+    }
+
+    /// Execute a permissionless trade directly against a claims market's keyless `ScoringDealer` (zero operator signature).
+    #[allow(clippy::too_many_arguments)]
+    fn dealer_trade(
+        &mut self,
+        env: &Env,
+        m: &mut Markets,
+        market: Root,
+        receive: &[u64],
+        deliver: &[u64],
+        max_cost: Option<u64>,
+        min_payout: Option<u64>,
+        salt: Root,
+        payer: &Payer,
+        fee: u64,
+    ) -> Result<Value, String> {
+        let h = m.claims.get_mut(&market).ok_or("no such market")?;
+        if h.market.state.outcome.is_some() {
+            return Err("the market already has an outcome".into());
+        }
+        let d = h.dealer.as_mut().ok_or("this market has no keyless scoring dealer")?;
+        let fill = d.state.quote_fill(receive.to_vec(), deliver.to_vec()).map_err(|e| format!("scoring dealer quote refused: {e:?}"))?;
+        let leg_proof = ScoringDealerLeg { key: d.key, before: d.state.clone(), action: DealerMove::Trade { fill: fill.clone() } };
+        let (after, gain) = leg_proof.step()?;
+        let gain_i64 = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("dealer cash delta out of range")?;
+        let trader_lamports = (-gain_i64).checked_sub(signed(fee)?).ok_or("an amount")?;
+        if gain > 0 {
+            let cost = gain as u64;
+            if max_cost.is_some_and(|cap| cost > cap) {
+                return Err(format!("dealer cost {cost} exceeds max_cost"));
+            }
+        } else {
+            let payout = (-gain) as u64;
+            if min_payout.is_some_and(|floor| payout < floor) {
+                return Err(format!("dealer payout {payout} below min_payout"));
+            }
+        }
+        // A leg moves lamports and one other asset.
+        let claim = match leg_proof.claims_moved(&wide(&d.address))[..] {
+            [] => (NATIVE, 0),
+            [(a, n)] => (a, i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?),
+            _ => return Err("a trade of more than one claim at once".into()),
+        };
+        let from = payer.account(env)?;
+        let opening = Opening { exits: vec![], keys: vec![from, d.address] };
+        let (com, paid) = match payer {
+            Payer::Account { signer_pubkey_hex, signature_hex } => {
+                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                (com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?), signature: decode_hex_exact("a signature", signature_hex)? })
+            }
+            Payer::Note(x) => {
+                if trader_lamports >= 0 {
+                    return Err("a shielded note pays into the dealer; use an account to receive a net payout".into());
+                }
+                let out = trader_lamports.unsigned_abs();
+                self.from_note(env, x, out, salt, opening)?
+            }
+        };
+        let legs = vec![
+            leg(from, com, trader_lamports, (claim.0, -claim.1), Auth::Claimed),
+            leg(d.address, short(&dealer_commitment(&after)), gain_i64, claim, Auth::Claimed),
+        ];
+        let proofs = vec![paid, Proof::ScoringDealer(Box::new(leg_proof))];
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
+        d.state = after;
+        d.trades = d.trades.saturating_add(1);
+        d.fees_collected = d.fees_collected.saturating_add(fill.fee);
+        Ok(json!({
+            "dealer": hex::encode(address_of(&d.address)),
+            "debit": fill.debit.to_string(),
+            "fee": dec(fill.fee),
+            "netLamportsIntoDealer": gain.to_string(),
+            "potential": d.state.potential().unwrap_or(0).to_string(),
+            "inventory": numbers(&d.state.inventory),
+            "view": d.view(),
+        }))
+    }
+
+    /// Verify a cross-market `PolytopeMarginCert` (+ optional `bands4.slbc` ZK proof) against live claims markets
+    /// and record the verified collateral cover in place of separable `cover[m]`.
+    #[allow(clippy::too_many_arguments)]
+    fn polytope_cover(
+        &mut self,
+        env: &Env,
+        m: &mut Markets,
+        markets: &[Root],
+        coef: &[Vec<i64>],
+        prompt: bool,
+        posted: u64,
+        cert_hex: &str,
+        bands_proof_hex: Option<&str>,
+        bands_sets: Option<u64>,
+        salt: Root,
+        payer: &Payer,
+        fee: u64,
+    ) -> Result<Value, String> {
+        if markets.is_empty() || markets.len() > portfolio::MOST_MARKETS || markets.len() != coef.len() {
+            return Err("portfolio market count mismatch".into());
+        }
+        let mut terms = Vec::with_capacity(markets.len());
+        let mut separable_collateral = 0u64;
+        for (at, c) in markets.iter().zip(coef) {
+            let h = m.claims.get(at).ok_or("no such market")?;
+            let t = polytope_margin::Terms::of(&h.market.key).ok_or("market does not support polytope margin terms")?;
+            let needed = c.iter().map(|n| n.min(&0).unsigned_abs()).max().unwrap_or(0);
+            separable_collateral = separable_collateral
+                .checked_add(needed.checked_mul(t.q()).ok_or("separable collateral overflow")?)
+                .ok_or("separable collateral overflow")?;
+            terms.push(t);
+        }
+        let cert_bytes = unhex("cert_hex", cert_hex)?;
+        let cert = PolytopeMarginCert::from_bytes(&cert_bytes).ok_or("invalid PolytopeMarginCert bytes")?;
+        let binding = portfolio::bands_binding(markets, &salt);
+        let bands_proof = match (bands_proof_hex, bands_sets) {
+            (Some(ph), Some(sets)) => Some(BandsCoverProof {
+                sets,
+                binding,
+                proof: proof_of(ph)?,
+            }),
+            (None, None) => None,
+            _ => return Err("bands_proof_hex and bands_sets must be provided together".into()),
+        };
+        let cover = CoverProof::Polytope { posted, cert, bands_proof };
+        let verified_posted = portfolio::verify_coef_cover(&terms, coef, prompt, &cover, env.profile())?;
+        let from = payer.account(env)?;
+        let needed_balance = i128::from(verified_posted).saturating_add(i128::from(fee));
+        if matches!(payer, Payer::Account { .. }) {
+            let bal = self.batch.ledger().get(&from).map_or(0, |a| net(&a.holds(), NATIVE));
+            if bal < needed_balance {
+                return Err("account balance below polytope margin requirement plus fee".into());
+            }
+        }
+        let opening = Opening { exits: vec![], keys: vec![from] };
+        let (com, paid) = match payer {
+            Payer::Account { signer_pubkey_hex, signature_hex } => {
+                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                (com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?), signature: decode_hex_exact("a signature", signature_hex)? })
+            }
+            Payer::Note(x) => self.from_note(env, x, fee, salt, opening)?,
+        };
+        let legs = vec![leg(from, com, -signed(fee)?, (NATIVE, 0), Auth::Claimed)];
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![paid])?;
+        let record = PolytopeCoverRecord {
+            owner: from,
+            markets: markets.to_vec(),
+            posted: verified_posted,
+            separable_collateral,
+            bands_sets,
+            cert_digest: *blake3::hash(&cert_bytes).as_bytes(),
+            salt,
+        };
+        let out = record.view();
+        m.polytope_covers.push(record);
+        if m.polytope_covers.len() > 64 {
+            m.polytope_covers.remove(0);
+        }
+        Ok(out)
     }
 
     /// Notes of all of `of` for one payee, in one transaction.
@@ -714,8 +1375,23 @@ fn hall_view(h: &Held, slot: u64) -> Value {
             "late": dec(m.window(t.batch).map_or(0, |w| w.1)) })
     });
     let ended = hall.book.entries().filter(|(n, x)| x.stage != Stage::Waiting || waits(n).is_none()).filter_map(|(n, x)| {
-        let (_, money, legs) = h.market.comes_to(n, slot).ok()?;
-        let legs: Vec<Value> = legs.iter().map(|(leg, k)| json!({ "leg": leg, "amount": dec(*k) })).collect();
+        // Mirror a single deposit's leave without copying or mutating the hall.
+        let held;
+        let owed = match &x.stage {
+            Stage::Filled(v) | Stage::Paying(v) => v.as_slice(),
+            Stage::Waiting if !m.window(x.deposit.batch).is_some_and(|(_, dead)| slot >= dead) => return None,
+            Stage::Passed | Stage::Waiting => {
+                held = x.deposit.held(&m)?;
+                held.as_slice()
+            }
+        };
+        let mut sums = BTreeMap::<u64, u64>::new();
+        for &(asset, amount) in owed {
+            let v = sums.entry(asset).or_default();
+            *v = v.checked_add(amount).filter(|v| *v < LIMIT)?;
+        }
+        let money = sums.remove(&NATIVE).unwrap_or(0);
+        let legs: Vec<Value> = sums.into_iter().map(|(asset, amount)| json!({ "leg": asset - 1, "amount": dec(amount) })).collect();
         Some(json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "lamports": dec(money), "legs": legs }))
     });
     let last = h.cleared.as_ref().map(|(seq, r)| {
@@ -747,9 +1423,11 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
             Shape::Tranches { attach } => json!({ "tranches": { "attach": numbers(attach) } }),
             Shape::Loan { unit, owed } => json!({ "loan": { "unit": dec(*unit), "owed": numbers(owed) } }),
             Shape::Forecast { cells, width, degree } => json!({ "forecast": { "cells": cells, "width": dec(*width), "degree": degree } }),
+            Shape::Curve { degree, knots, step } => json!({ "curve": { "degree": degree, "knots": numbers(knots), "step": dec(*step) } }),
         };
         json!({
-            "name": h.of.name, "reads": h.of.reads, "sets": dec(h.market.state.sets), "now": dec(h.of.reads.of(&m.clmm)),
+            "name": h.of.name, "reads": if h.of.rule_hex.is_some() { json!("rule") } else { json!(h.of.reads) }, "sets": dec(h.market.state.sets),
+            "now": if h.of.rule_hex.is_some() { Value::Null } else { dec(h.of.reads.of(&m.clmm)) },
             "watch": outcomes::view(&h.of.watch, h.of.given.as_ref(), slot),
             // What a wallet makes the account's key of, and compares with the ledger's.
             "of": {
@@ -758,10 +1436,103 @@ pub fn view(env: &Env, m: &Markets, slot: u64) -> Value {
                 "profile": if env.profile() == BinZkProfile::Standard128 { "standard128" } else { "everyday80" },
             },
             "outcome": outcome.map(|o| json!({ "number": if let Outcome::Valid(x) = o { dec(x) } else { Value::Null }, "pays": numbers(&key.pays(&o).unwrap_or_default()) })),
-            "notes": h.market.leaves().len(), "hall": hall_view(h, slot),
+            "notes": h.market.leaves().len(),
+            "hall": hall_view(h, slot),
+            "dealer": h.dealer.as_ref().map(ScoringDealerVault::view),
         })
     };
     Value::Array(m.claims.iter().map(one).collect())
+}
+
+/// Full `GET /claims` view: live claims markets (with keyless `ScoringDealer` Q62 hull quotes & NURBS density)
+/// plus verified cross-market `PolytopeMarginCert` covers.
+pub fn endpoint_view(env: &Env, m: &Markets, slot: u64) -> Value {
+    json!({
+        "slot": dec(slot),
+        "claims": view(env, m, slot),
+        "polytopeCovers": m.polytope_covers.iter().map(PolytopeCoverRecord::view).collect::<Vec<_>>(),
+    })
+}
+
+/// Quote a trade against a claims market's keyless Q62 hull `ScoringDealer`.
+pub fn quote_dealer(m: &Markets, address: &str, receive: &[u64], deliver: &[u64]) -> Result<Value, String> {
+    let h = m.claims.get(&key_of(&decode_hex_exact("a market", address)?)).ok_or("no such market")?;
+    let d = h.dealer.as_ref().ok_or("this market has no keyless scoring dealer")?;
+    let fill = d.state.quote_fill(receive.to_vec(), deliver.to_vec()).map_err(|e| format!("scoring dealer quote refused: {e:?}"))?;
+    let after = d.state.apply_fill(&fill).map_err(|e| format!("scoring dealer apply refused: {e:?}"))?;
+    let gain = after.cash - d.state.cash;
+    Ok(json!({
+        "dealer": hex::encode(address_of(&d.address)),
+        "debit": fill.debit.to_string(),
+        "fee": dec(fill.fee),
+        "netLamportsIntoDealer": gain.to_string(),
+        "potentialBefore": d.state.potential().unwrap_or(0).to_string(),
+        "potentialAfter": after.potential().unwrap_or(0).to_string(),
+        "inventoryAfter": numbers(&after.inventory),
+        "current": d.view(),
+    }))
+}
+
+/// Solve a cross-market [`PolytopeMarginCert`] across live claims markets, optionally proving `bands4.slbc`.
+pub fn quote_portfolio_margin(
+    env: &Env,
+    m: &Markets,
+    markets: &[Root],
+    coef: &[Vec<i64>],
+    prompt: bool,
+    salt: Root,
+    prove_bands: bool,
+) -> Result<Value, String> {
+    if markets.is_empty() || markets.len() > portfolio::MOST_MARKETS || markets.len() != coef.len() {
+        return Err("portfolio market count mismatch".into());
+    }
+    let terms: Vec<polytope_margin::Terms> = markets
+        .iter()
+        .map(|at| {
+            let h = m.claims.get(at).ok_or("no such market")?;
+            polytope_margin::Terms::of(&h.market.key).ok_or("market does not support polytope margin terms")
+        })
+        .collect::<Result<_, _>>()?;
+    let binding = portfolio::bands_binding(markets, &salt);
+    if prove_bands {
+        let mut rng = XofRng::from_seed(env.seed(b"polytope-bands4", &[&binding]));
+        let plan = portfolio::prove_coef_polytope_cover(&terms, coef, prompt, &binding, env.profile(), &mut rng)?;
+        let CoverProof::Polytope { posted, cert, bands_proof } = plan.proof else { unreachable!() };
+        let cert_hex = hex::encode(cert.to_bytes());
+        Ok(json!({
+            "posted": dec(posted),
+            "separableCollateral": dec(plan.separable_collateral),
+            "savings": dec(plan.separable_collateral.saturating_sub(posted)),
+            "unit": dec(cert.unit),
+            "certHex": cert_hex,
+            "bindingHex": hex::encode(&binding),
+            "bandsSets": bands_proof.as_ref().map(|b| dec(b.sets)),
+            "bandsProofHex": bands_proof.as_ref().map(|b| hex::encode(b.proof.to_bytes())),
+            "bands4Proven": bands_proof.is_some(),
+        }))
+    } else {
+        let separable_collateral = terms
+            .iter()
+            .zip(coef)
+            .try_fold(0u64, |acc, (t, c)| {
+                let needed = c.iter().map(|n| n.min(&0).unsigned_abs()).max().unwrap_or(0);
+                acc.checked_add(needed.checked_mul(t.q())?)
+            })
+            .ok_or("separable collateral overflow")?;
+        let book = polytope_margin::Book::new(terms, coef.to_vec(), prompt).ok_or("invalid polytope book")?;
+        let (posted, cert) = book.solve().map_err(|e| format!("polytope margin solve failed: {e}"))?;
+        Ok(json!({
+            "posted": dec(posted),
+            "separableCollateral": dec(separable_collateral),
+            "savings": dec(separable_collateral.saturating_sub(posted)),
+            "unit": dec(cert.unit),
+            "certHex": hex::encode(cert.to_bytes()),
+            "bindingHex": hex::encode(&binding),
+            "bandsSets": Value::Null,
+            "bandsProofHex": Value::Null,
+            "bands4Proven": false,
+        }))
+    }
 }
 
 /// What each leg of a set is paid at each of `at`.

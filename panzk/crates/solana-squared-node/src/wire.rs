@@ -1777,6 +1777,18 @@ pub fn decode_child_leg(b: &[u8]) -> Option<ChildLeg> {
     read_child_leg(&mut r).filter(|_| r.is_empty())
 }
 
+/// What shows a claim, by itself: as a prover's job has it.
+pub fn encode_claim_proof(p: &Proof) -> Result<Vec<u8>, String> {
+    let mut w = BinWriter::new();
+    write_claim_proof(&mut w, p)?;
+    Ok(w.finish())
+}
+
+pub fn decode_claim_proof(b: &[u8]) -> Option<Proof> {
+    let mut r = BinReader::new(b);
+    read_claim_proof(&mut r).filter(|_| r.is_empty())
+}
+
 pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
     Some(match r.u8()? {
         CHILD => Proof::Child(Box::new(read_child_leg(r)?)),
@@ -2175,8 +2187,37 @@ impl SignedMessage {
     }
 }
 
+/// Optional zkSVM signed account leg composing atomically in `MempoolAction::EvmAccountStep`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmPayerWire {
+    pub account: Root,
+    pub new_commitment: Root,
+    /// Signed delta of `terms.asset` (e.g. `-pays` when funding the EVM account).
+    pub amount_delta: i64,
+    /// Optional additional lamport delta besides `fee` when `terms.asset != NATIVE`.
+    #[serde(default)]
+    pub lamports_delta: i64,
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+}
+
+/// Optional `DRGPOOL5` shielded pool `Op::Pay` leg composing atomically in `MempoolAction::EvmAccountStep`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmPoolSpendWire {
+    /// Hex-encoded `spend_to_bytes` spend proof bound to the transaction's `tx_of`.
+    pub spend_wire_hex: String,
+    /// Asset units paid out by the shielded pool into the transaction (`> 0`).
+    pub out: u64,
+    /// Optional change note record posted alongside the spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ShieldedRecordWire>,
+    /// Optional credential admission hex for gated pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_hex: Option<String>,
+}
+
 /// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MempoolAction {
     /// Register a verifier key and create an account under it, at the address [`panzk_zkvm::solana_squared::step::home_of`] makes of the two and `number`.
@@ -2269,6 +2310,20 @@ pub enum MempoolAction {
         auth_hex: String,
         #[serde(default)]
         signer_pubkey_hex: Option<String>,
+    },
+    /// Make the note that a box holds lamports for (`note_box`): what a solver deposited for an order from another chain becomes the maker's note. Whoever has the note's opening
+    /// sends it, and nobody signs: the box pays that note and `fee`, which is in its address, and nothing else.
+    LandNote {
+        /// Transaction salt opening the shielded leg for this invoice.
+        salt: Root,
+        /// Commitment to the recipient's memo. Zero opts out.
+        #[serde(default)]
+        memo: [u8; 32],
+        note: PaidNote,
+        fee: u64,
+        /// By which its owner finds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ShieldedRecordWire>,
     },
     /// Submit a confidential Hint-MLWE `FlowCurve` order (`Cipherclerk` `/swap`):
     /// binds a `DRGPOOL5` escrow note spend (`spend_wire_hex`) to a Hint-MLWE `FlowOrderCiphertext`
@@ -2446,6 +2501,89 @@ pub enum MempoolAction {
         auth_hex: String,
         #[serde(default)]
         signer_pubkey_hex: Option<String>,
+    },
+    /// Create a `(SLBC, SLRN)` 64-bit word supercompiler bounty contract ([`bounty::KernelContract`]).
+    KernelBountyCreate {
+        /// [`write_kernel_bounty_terms`].
+        terms_hex: String,
+        slbc_hex: String,
+        slrn_hex: String,
+    },
+    /// Fund principal and/or bounty of a `(SLBC, SLRN)` kernel bounty contract.
+    KernelBountyFund {
+        address_hex: String,
+        salt: Root,
+        principal: u64,
+        bounty: u64,
+        fee: u64,
+        from: Root,
+        from_new_commitment: Root,
+        auth_hex: String,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
+    /// Owner releases principal lamports of a `(SLBC, SLRN)` kernel bounty contract to an L1 address.
+    KernelBountyPay {
+        address_hex: String,
+        to_hex: String,
+        lamports: u64,
+        signature_hex: String,
+    },
+    /// Sponsor reclaims unreachable bounty surplus of a `(SLBC, SLRN)` kernel bounty contract to an L1 address.
+    KernelBountyRefund {
+        address_hex: String,
+        to_hex: String,
+        lamports: u64,
+        signature_hex: String,
+    },
+    /// Upgrade a `(SLBC, SLRN)` kernel bounty contract with a verified `SLPASS01` supercompiler certificate,
+    /// paying the prize to `finder_hex` (via L1 exit when `to` is `None`, e.g. from a sealed GGM envelope,
+    /// or to a signed L2 account belonging to `finder_hex` when `to` is `Some`).
+    KernelBountyImprove {
+        address_hex: String,
+        salt: Root,
+        slbc_hex: String,
+        slrn_hex: String,
+        certificate_hex: String,
+        finder_hex: String,
+        #[serde(default)]
+        to: Option<Root>,
+        #[serde(default)]
+        to_new_commitment: Option<Root>,
+        #[serde(default)]
+        auth_hex: Option<String>,
+        #[serde(default)]
+        signer_pubkey_hex: Option<String>,
+    },
+    /// Create an Ethereum-state account (`VkDesc::EvmAccount`) initialized from canonical
+    /// [`evm_vk_account::Terms`], with optional local MPT reserve supply and optional Lean-emitted
+    /// `Weth9BlockCircuit` (`SLCL`/`SLBC`) admission.
+    EvmAccountCreate {
+        terms_hex: String,
+        #[serde(default)]
+        initial_supply_hex: Option<String>,
+        #[serde(default)]
+        initial_root_hex: Option<String>,
+        #[serde(default)]
+        circuit_slcl_hex: Option<String>,
+        #[serde(default)]
+        number: u64,
+    },
+    /// Atomically execute an `EvmAccount` transition (`Proof::EvmAccount` — either a real
+    /// `Weth9BlockCircuit` `SlabCircuitProof` or an MPT-witnessed step) composed in ONE ledger
+    /// transaction with an optional zkSVM signed payer leg and an optional `DRGPOOL5` shielded
+    /// pool `Op::Pay` leg.
+    EvmAccountStep {
+        account: Root,
+        salt: Root,
+        fee: u64,
+        moved: i64,
+        after_root_hex: String,
+        evm_proof_hex: String,
+        #[serde(default)]
+        payer: Option<EvmPayerWire>,
+        #[serde(default)]
+        pool_spend: Option<EvmPoolSpendWire>,
     },
     /// Make an agent that nobody has the key of ([`agent`]), at the address of its terms and its first mind.
     AgentCreate {
@@ -2899,6 +3037,9 @@ pub enum WireMsg {
         member: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flow_share_hex: Option<String>,
+        /// `FlowShareProof::to_bytes`: that the share is the member's by its key in the manifest, where the manifest has the members' keys for that.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow_proof_hex: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tickets_hex: Option<String>,
     },
@@ -3154,6 +3295,12 @@ pub enum RpcRequest {
     QuoteAmm { sell: bool, amount: u64 },
     /// `GET /agents/brain/<key>`: the circuit and the run order of a brain of agents.
     GetAgentBrain { key_hex: String },
+    /// `GET /claims`: live claims markets, keyless `ScoringDealer` Q62 hull quotes & NURBS density, and polytope margin covers.
+    GetClaims,
+    /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and admitted `Weth9BlockCircuit` digests.
+    GetEvmAccounts,
+    /// `GET /chains`: what the network follows of other chains.
+    GetChains,
     /// The other venues, and what an order there would come to.
     GetMarkets,
     QuoteMarket { of: crate::markets::MarketQuote },

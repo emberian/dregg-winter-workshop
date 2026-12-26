@@ -32,12 +32,17 @@ use panzk_unimodular_clearing::solver::solve_unimodular_equilibrium;
 use panzk_unimodular_clearing::ticket::{self, Ticket, account_number};
 use panzk_unimodular_clearing::unimodular::TightArc;
 use panzk_zkvm::solana_squared::basket_market::{self as basket, Deposit, Listed, Market, MarketKey, MarketLeg, Move, Paid, Resolution, State, Store, Terms as Opened};
+use panzk_zkvm::solana_squared::dark_ladder::{
+    DarkLadderKey, DarkLadderLeg, DarkLadderMove, DarkLadderVault, LadderFlowClearResult, LadderLot,
+    PrefixOptimalCert, owner_id_of, read_ladder_vault, vault_commitment, write_ladder_vault,
+};
 use panzk_zkvm::solana_squared::evidence::{Proof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
 use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobLeg, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE, SLOTS, Slot};
 use panzk_zkvm::solana_squared::operator::signed_by;
+use panzk_zkvm::solana_squared::scoring_dealer::ScoringDealerLeg;
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
@@ -46,6 +51,7 @@ use panzk_zkvm::sem_vm::SemVmZkProof;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::chains::{ChainsConfig, Followed, Pins};
 use crate::claims::{self, ClaimsConfig};
 use crate::outcomes::Watched;
 use crate::book::{Env, PLAIN, Work, address_of, dec, leg, signed, transfer_bits, vk_account, why};
@@ -74,6 +80,14 @@ const MOST: usize = 32 << 20;
 pub struct Good {
     pub asset: u64,
     pub name: String,
+}
+
+fn default_dark_ladder_address() -> String {
+    hex::encode([0xd7u8; 32])
+}
+
+fn default_dark_ladder_lot_size() -> u64 {
+    1_000_000
 }
 
 /// Where the venues are, and what they began with.
@@ -105,6 +119,14 @@ pub struct MarketsConfig {
     /// The markets of claims that the network begins with.
     #[serde(default)]
     pub claims: Vec<ClaimsConfig>,
+    /// The chains beside the ledger that the network follows, and what it takes for final of each.
+    #[serde(default, skip_serializing_if = "ChainsConfig::is_empty")]
+    pub chains: ChainsConfig,
+    /// Keyless reversible min-plus tap-out `DarkLadder` vault address and base lot size.
+    #[serde(default = "default_dark_ladder_address")]
+    pub dark_ladder_address_hex: String,
+    #[serde(default = "default_dark_ladder_lot_size")]
+    pub dark_ladder_lot_size: u64,
 }
 
 impl MarketsConfig {
@@ -130,18 +152,60 @@ impl MarketsConfig {
             gift_tokens: 1 << 49,
             house_goods: 1_000_000_000,
             claims: ClaimsConfig::standard(price),
+            chains: ChainsConfig::default(),
+            dark_ladder_address_hex: default_dark_ladder_address(),
+            dark_ladder_lot_size: default_dark_ladder_lot_size(),
         }
+    }
+
+    /// A richly seeded deployable demo cohort: standard ledger venues, live zero-signer canonical markets
+    /// across Ethereum `1`, Solana, Base `8453` (WETH/USDC), and Robinhood Chain `4663` (tokenized equity)
+    /// wired to verified [`ChainsConfig`] checkpoints, plus generous gift reserves for instant passkey onboarding.
+    pub fn demo_cohort(asset: u64, price: [u64; 2], house: [u8; 32]) -> Result<Self, String> {
+        let mut cfg = Self::standard(asset, price, house);
+        cfg.gift_lamports = 10_000_000_000_000;
+        cfg.gift_tokens = 1 << 50;
+        let clmm = key_of(&decode_hex_exact("clmm_address_hex", &cfg.clmm_address_hex)?);
+        let equity = match (std::env::var_os("SSQ_ROBINHOOD_EQUITY_ORACLE"), std::env::var_os("SSQ_ROBINHOOD_EQUITY_SLOT")) {
+            (None, None) => None,
+            (Some(addr), Some(slot)) => Some((
+                decode_hex_exact("SSQ_ROBINHOOD_EQUITY_ORACLE", addr.to_str().ok_or("invalid oracle address")?.trim_start_matches("0x"))?,
+                decode_hex_exact("SSQ_ROBINHOOD_EQUITY_SLOT", slot.to_str().ok_or("invalid oracle slot")?.trim_start_matches("0x"))?,
+            )),
+            _ => return Err("set both SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to enable the HOOD market".into()),
+        };
+        let (chains, canonical) = crate::cohort_feeds::demo_cohort_with_equity(clmm, price, equity)?;
+        cfg.chains = chains;
+        cfg.claims.extend(canonical);
+        Ok(cfg)
     }
 
     /// The lamports that L1 deposits for the ledger's first batch.
     pub fn deposits(&self) -> Result<Vec<([u8; 32], u64)>, String> {
         let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
-        Ok(vec![
+        let clmm = key_of(&decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?);
+        let pins = Pins::of(&self.chains)?;
+        let mut out = vec![
             (decode_hex_exact("clmm_address_hex", &self.clmm_address_hex)?, self.clmm()?.holds()[0]),
             (decode_hex_exact("book_address_hex", &self.book_address_hex)?, self.book().reserves.lamports),
             (address_of(&holding(&house, 0)), self.house_lamports),
             (address_of(&holding(&house, GIFTS)), self.gift_lamports),
-        ])
+        ];
+        out.extend(claims::deposits(clmm, &pins, &self.claims)?);
+        Ok(out)
+    }
+
+    /// Four resting base-backed bins of the `DarkLadder` around the initial pool price (cursor = 0).
+    fn dark_ladder(&self) -> Result<DarkLadderVault, String> {
+        let house = decode_hex_exact("house_pubkey_hex", &self.house_pubkey_hex)?;
+        let oid = owner_id_of(&house);
+        let lot_size = self.dark_ladder_lot_size.max(1);
+        let mid = (u128::from(self.price[0]).saturating_mul(u128::from(lot_size)) / u128::from(self.price[1].max(1))).max(100) as u64;
+        let book: Vec<LadderLot> = [95u64, 100, 105, 110]
+            .into_iter()
+            .map(|pct| LadderLot { owner: oid, price: (u128::from(mid) * u128::from(pct) / 100).max(1) as u64 })
+            .collect();
+        DarkLadderVault::new(book, 0).map_err(|e| format!("genesis dark ladder: {e:?}"))
     }
 
     /// The house's ranges about the first price.
@@ -178,6 +242,15 @@ impl MarketsConfig {
         let mut all = vec![
             (e.clmm, account(&VkDesc::FissionedClmm(e.clmm_key), m.clmm.commitment(), self.asset, m.clmm.holds()[1])),
             (e.book, account(&VkDesc::FissionedOrderbook(book.key.clone()), book.book.commitment(), self.asset, book.book.reserves.tokens)),
+            (
+                e.dark_ladder,
+                account(
+                    &VkDesc::DarkLadder(e.dark_ladder_key),
+                    short(&vault_commitment(&m.dark_ladder)),
+                    self.asset,
+                    m.dark_ladder.base_x.saturating_mul(e.dark_ladder_key.lot_size),
+                ),
+            ),
             (e.hall, Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::BasketMarket(Box::new(e.hall_key.clone())))), floor: None, commitment: wide(&hall), port: vec![(NATIVE, 0)], nonce: 0 })),
             (holding(&e.house, 0), account(&house, PLAIN, self.asset, self.house_tokens)),
             (holding(&e.house, GIFTS), account(&house, PLAIN, self.asset, self.gift_tokens)),
@@ -186,7 +259,7 @@ impl MarketsConfig {
             all.push((*k, account(&VkDesc::BasketStore(e.store(g.asset)), PLAIN, g.asset, 0)));
             all.push((holding(&e.house, g.asset), account(&house, PLAIN, g.asset, self.house_goods)));
         }
-        all.extend(claims::accounts(&e.house, e.clmm, &self.claims)?);
+        all.extend(claims::accounts(e.clmm, &e.chains, &self.claims)?);
         Ok(all)
     }
 }
@@ -215,6 +288,11 @@ pub struct MarketsEnv {
     pub gifts: u64,
     /// The ledger's instance, which the notes of claims are scoped to.
     pub inst: Root,
+    /// The checkpoints of other chains that the network's configuration names.
+    pub chains: Pins,
+    /// Keyless reversible min-plus tap-out `DarkLadder` venue key and account address.
+    pub dark_ladder_key: DarkLadderKey,
+    pub dark_ladder: Root,
 }
 
 impl MarketsEnv {
@@ -229,6 +307,7 @@ impl MarketsEnv {
         if stores.len() != c.goods.len() || c.goods.iter().any(|g| [c.asset, GIFTS].contains(&g.asset)) {
             return Err("a hall with another number of stores than goods, or a good that is the token or has the number of the house's gifts".into());
         }
+        let hall = at("hall_address_hex", &c.hall_address_hex)?;
         Ok(MarketsEnv {
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
@@ -236,12 +315,15 @@ impl MarketsEnv {
             terms,
             asset: c.asset,
             hall_key: MarketKey::open(market),
-            hall: at("hall_address_hex", &c.hall_address_hex)?,
+            hall,
             stores,
             goods: c.goods.clone(),
             house: decode_hex_exact("house_pubkey_hex", &c.house_pubkey_hex)?,
             inst: [0; 4],
             gifts: c.gift_lamports,
+            chains: Pins::of(&c.chains)?,
+            dark_ladder_key: DarkLadderKey { asset: c.asset, lot_size: c.dark_ladder_lot_size.max(1), number: 0 },
+            dark_ladder: at("dark_ladder_address_hex", &c.dark_ladder_address_hex)?,
         })
     }
 
@@ -318,12 +400,34 @@ pub struct Markets {
     pub claims: claims::All,
     /// The ledger's roots, for as many slots as those markets ask for.
     pub watched: Watched,
+    /// What the network follows of other chains.
+    pub chains: Followed,
+    /// Keyless reversible min-plus tap-out `DarkLadder` liquidity vault.
+    pub dark_ladder: DarkLadderVault,
+    /// Most recent verified `DarkLadder` clear (`seq`, `LadderFlowClearResult`).
+    pub dark_ladder_last: Option<(u64, LadderFlowClearResult)>,
+    /// Verified cross-market `PolytopeMarginCert` covers accepted alongside separable `cover[m]`.
+    pub polytope_covers: Vec<claims::PolytopeCoverRecord>,
 }
 
 impl Markets {
     pub fn genesis(e: &MarketsEnv, c: &MarketsConfig) -> Result<Self, String> {
         let first = Listing { key: LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(&holding(&e.house, 0))] }, book: c.book() };
-        Ok(Markets { clmm: c.clmm()?, books: [(e.book, first)].into(), hall: State::default(), opened: BTreeMap::new(), resolved: vec![], funded: BTreeSet::new(), claims: claims::genesis(&e.inst, &e.house, e.clmm, &c.claims)?, watched: Watched::default(), called: None })
+        Ok(Markets {
+            clmm: c.clmm()?,
+            books: [(e.book, first)].into(),
+            hall: State::default(),
+            opened: BTreeMap::new(),
+            resolved: vec![],
+            funded: BTreeSet::new(),
+            claims: claims::genesis(&e.inst, e.clmm, &e.chains, &c.claims)?,
+            chains: Followed::default(),
+            watched: Watched::default(),
+            called: None,
+            dark_ladder: c.dark_ladder()?,
+            dark_ladder_last: None,
+            polytope_covers: vec![],
+        })
     }
 
     /// The venues are the ledger's.
@@ -333,11 +437,13 @@ impl Markets {
         };
         let books = self.books.iter().all(|(k, b)| is(k, &VkDesc::FissionedOrderbook(b.key.clone()), b.book.commitment()));
         let hall = is(&e.hall, &VkDesc::BasketMarket(Box::new(e.hall_key.clone())), short(&basket::commitment(&self.hall)));
+        let ladder = self.dark_ladder.is_backed()
+            && is(&e.dark_ladder, &VkDesc::DarkLadder(e.dark_ladder_key), short(&vault_commitment(&self.dark_ladder)));
         // Each deposit that waits has its order here, and nothing else does.
         let waits = self.hall.entries().filter(|(_, x)| x.stage == basket::Stage::Waiting);
         let opened = waits.clone().count() == self.opened.len()
             && waits.into_iter().all(|(n, x)| self.opened.get(n).is_some_and(|t| e.market().backs(&x.deposit, t).is_ok()));
-        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && opened && claims::holds(&self.claims, l) {
+        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && ladder && opened && claims::holds(&self.claims, l) {
             Ok(())
         } else {
             Err("the venues are not the ledger's".into())
@@ -370,6 +476,23 @@ impl Markets {
         claims::write(w, &self.claims);
         self.watched.write(w);
         w.opt(self.called.as_ref(), |w, b| w.u64(*b));
+        self.chains.write(w);
+        let mut lb = Vec::new();
+        write_ladder_vault(&mut lb, &self.dark_ladder);
+        w.bytes(&lb);
+        w.opt(self.dark_ladder_last.as_ref(), |w, (seq, res)| {
+            w.u64(*seq);
+            w.u64(res.cursor_before as u64);
+            w.u64(res.cursor_after as u64);
+            w.fixed(&res.net_quote_into_vault.to_le_bytes());
+            w.i64(res.net_base_out);
+            w.u64(res.cert.cursor as u64);
+            w.u64(res.cert.boundary_price);
+            w.u64(res.cert.cost);
+            w.u64(res.cert.discount);
+        });
+        w.u32(self.polytope_covers.len() as u32);
+        self.polytope_covers.iter().for_each(|c| c.write(w));
     }
 
     pub fn read(e: &MarketsEnv, r: &mut BinReader<'_>) -> Option<Self> {
@@ -392,8 +515,36 @@ impl Markets {
         let opened = names.into_iter().map(|n| Some((n, read_opened(r)?))).collect::<Option<_>>()?;
         let resolved = (0..r.u32()?).map(|_| Some(Resolved { seq: r.u64()?, of: read_resolution(r)? })).collect::<Option<_>>()?;
         let funded = (0..r.u32()?).map(|_| r.root()).collect::<Option<_>>()?;
-        let (claims, watched) = (claims::read(&e.inst, &e.house, e.clmm, r)?, Watched::read(r)?);
-        Some(Markets { clmm, books, hall, opened, resolved, funded, claims, watched, called: r.opt(BinReader::u64)? })
+        let (claims, watched) = (claims::read(&e.inst, e.clmm, &e.chains, r)?, Watched::read(r)?);
+        let called = r.opt(BinReader::u64)?;
+        let chains = Followed::read(r)?;
+        let mut lb = r.slice(MOST)?;
+        let dark_ladder = read_ladder_vault(&mut lb).filter(|_| lb.is_empty())?;
+        let dark_ladder_last = r.opt(|r| {
+            let seq = r.u64()?;
+            let cursor_before = r.u64()? as usize;
+            let cursor_after = r.u64()? as usize;
+            let net_quote_into_vault = i128::from_le_bytes(r.fixed::<16>()?);
+            let net_base_out = r.i64()?;
+            let cert = PrefixOptimalCert { cursor: r.u64()? as usize, boundary_price: r.u64()?, cost: r.u64()?, discount: r.u64()? };
+            Some((seq, LadderFlowClearResult { cursor_before, cursor_after, net_quote_into_vault, net_base_out, cert }))
+        })?;
+        let polytope_covers = (0..r.u32()?).map(|_| claims::PolytopeCoverRecord::read(r)).collect::<Option<_>>()?;
+        Some(Markets {
+            clmm,
+            books,
+            hall,
+            opened,
+            resolved,
+            funded,
+            claims,
+            watched,
+            called,
+            chains,
+            dark_ladder,
+            dark_ladder_last,
+            polytope_covers,
+        })
     }
 
     /// The book at `at`, or the one that the account `maker` opens there with an offer.
@@ -670,6 +821,10 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
                 }
             }
         }
+        Proof::Partition(l) => {
+            b.u8(6);
+            b.bytes(&l.to_bytes());
+        }
         Proof::ScoringDealer(l) => {
             b.u8(8);
             b.bytes(&l.to_bytes());
@@ -682,17 +837,12 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.u8(10);
             b.bytes(&l.to_bytes());
         }
-        Proof::Partition(l) => {
-            b.u8(6);
-            b.bytes(&l.to_bytes());
-        }
         // Written by `write_claim_proof` itself, or in the batch of no network. A new kind of proof does not compile until it is written there, here, or named among these: a batch with one
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
-        | Proof::NoteBox(_) | Proof::KernelBounty(_) | Proof::EvmAccount(_)
-        | Proof::Shielded(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::AgileFirst(_)
-        | Proof::Agile(_) | Proof::Stuck(_) => return false,
+        | Proof::Shielded(_) | Proof::NoteBox(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_)
+        | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
     true
@@ -724,9 +874,6 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             let order = MakerOrder { book, asset, maker, quote: Quote { slot, ask, price, qty }, fee, until };
             Proof::LobMaker(Box::new(MakerFilled { signer, order, signature: r.fixed()?, gained: [r.i64()?, r.i64()?] }))
         }
-        8 => Proof::ScoringDealer(Box::new(panzk_zkvm::solana_squared::scoring_dealer::ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
-        9 => Proof::DarkLadder(Box::new(panzk_zkvm::solana_squared::dark_ladder::DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
-        10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         6 => Proof::Partition(Box::new(panzk_zkvm::solana_squared::partition_market::MarketLeg::from_bytes(r.slice(MOST)?)?)),
         4 => Proof::BasketStore(Store { market: r.fixed()?, asset: r.u64()? }),
         5 => {
@@ -747,6 +894,9 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::BasketMarket(Box::new(MarketLeg { key, before, action }))
         }
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
+        8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
+        9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
+        10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         _ => return None,
     })
 }
@@ -754,7 +904,7 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
 // --- Actions ---
 
 /// What somebody does with a venue.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "act", rename_all = "snake_case")]
 pub enum MarketAct {
     /// Trade with the concentrated pool or a book, whole or not at all. `limit`: a price that it may not take the venue past, in decimal; the pool's is
@@ -803,12 +953,38 @@ pub enum MarketAct {
     BurnRange { range: u64, liquidity: u64, signature_hex: String },
     /// Take out what a range is owed, into the account `owner_key`. The range's owner signs that it leaves, and the account that it takes it.
     CollectRange { owner_key: Root, signer_pubkey_hex: String, range: u64, leave_hex: String, to_hex: String },
+    /// Post `lots` unit LP bins at `price` into the keyless reversible `DarkLadder` vault.
+    DarkLadderPost { owner_key: Root, signer_pubkey_hex: String, price: u64, lots: u64, salt: Root, fee: u64, signature_hex: String },
+    /// Tap out one LP bin at `price` (or exit all bins of `signer_pubkey_hex` when `price` is `None`).
+    DarkLadderTapOut {
+        owner_key: Root,
+        signer_pubkey_hex: String,
+        #[serde(default)]
+        price: Option<u64>,
+        salt: Root,
+        fee: u64,
+        lp_signature_hex: String,
+        account_signature_hex: String,
+    },
+    /// Sweep resting `DarkLadder` liquidity reversibly by signed `delta_lots` (`> 0` buy base, `< 0` sell base).
+    DarkLadderSweep {
+        owner_key: Root,
+        signer_pubkey_hex: String,
+        delta_lots: i64,
+        #[serde(default)]
+        max_quote: Option<u64>,
+        #[serde(default)]
+        min_quote: Option<u64>,
+        salt: Root,
+        fee: u64,
+        signature_hex: String,
+    },
     /// Something with a market of claims.
     Claims { of: claims::Act },
 }
 
 /// The owner's signatures by which the part of its deposits that is of one asset leaves the hall, and comes into its account.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Take {
     pub asset: u64,
     pub leave_hex: String,
@@ -816,7 +992,7 @@ pub struct Take {
 }
 
 /// A shielded note's payment.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotePays {
     pub spend_wire_hex: String,
     pub change: Option<ShieldedRecordWire>,
@@ -829,7 +1005,13 @@ pub struct NotePays {
 pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     let signer = |s: &str| decode_hex_exact::<32>("", s).ok();
     match a {
-        MarketAct::Order { owner_key, .. } | MarketAct::Quote { owner_key, .. } | MarketAct::MintRange { owner_key, .. } | MarketAct::CollectRange { owner_key, .. } => vec![*owner_key],
+        MarketAct::Order { owner_key, .. }
+        | MarketAct::Quote { owner_key, .. }
+        | MarketAct::MintRange { owner_key, .. }
+        | MarketAct::CollectRange { owner_key, .. }
+        | MarketAct::DarkLadderPost { owner_key, .. }
+        | MarketAct::DarkLadderTapOut { owner_key, .. }
+        | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
         MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
@@ -920,13 +1102,17 @@ fn fund_salt(to: &Root) -> Root {
 
 impl Work {
     /// The venues, or that there are none.
+    fn venues_ref<'a>(&self, env: &'a Env) -> Result<(&'a MarketsEnv, &Markets), String> {
+        env.markets.as_ref().zip(self.state.markets.as_ref()).ok_or("this network has no such markets".into())
+    }
+
     fn venues<'a>(&self, env: &'a Env) -> Result<(&'a MarketsEnv, Markets), String> {
-        env.markets.as_ref().zip(self.state.markets.clone()).ok_or("this network has no such markets".into())
+        self.venues_ref(env).map(|(e, m)| (e, m.clone()))
     }
 
     /// The test money for the account of `me`, once.
     pub(crate) fn gift(&self, env: &Env, me: &[u8; 32]) -> Result<Gift, String> {
-        let (e, m) = self.venues(env)?;
+        let (e, m) = self.venues_ref(env)?;
         let (from, to) = (holding(&e.house, GIFTS), holding(me, 0));
         if from == to || m.funded.contains(&to) {
             return Err("this account has had its test money".into());
@@ -1050,6 +1236,110 @@ impl Work {
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
+            MarketAct::DarkLadderPost { owner_key, signer_pubkey_hex, price, lots, salt, fee, signature_hex } => {
+                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
+                let leg_proof = DarkLadderLeg {
+                    key: e.dark_ladder_key,
+                    before: m.dark_ladder.clone(),
+                    action: DarkLadderMove::PostBin { owner, price: *price, lots: *lots },
+                    signature: None,
+                };
+                let (after, lamports_in, tokens_in, _) = leg_proof.step()?;
+                let l_in = i64::try_from(lamports_in).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let t_in = i64::try_from(tokens_in).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let owner_lamports = (-l_in).checked_sub(signed(*fee)?).ok_or("an amount")?;
+                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
+                let legs = vec![
+                    leg(*owner_key, com, owner_lamports, (e.asset, -t_in), Auth::Claimed),
+                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_in, (e.asset, t_in), Auth::Claimed),
+                ];
+                let proofs = vec![
+                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? },
+                    Proof::DarkLadder(Box::new(leg_proof)),
+                ];
+                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
+                m.dark_ladder = after;
+                json!({
+                    "postedLots": dec(*lots),
+                    "price": dec(*price),
+                    "quoteDeposited": dec(lamports_in as u64),
+                    "tokensDeposited": dec(tokens_in as u64),
+                    "cursor": m.dark_ladder.cursor,
+                    "totalLots": m.dark_ladder.book.len(),
+                })
+            }
+            MarketAct::DarkLadderTapOut { owner_key, signer_pubkey_hex, price, salt, fee, lp_signature_hex, account_signature_hex } => {
+                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
+                let leg_proof = DarkLadderLeg {
+                    key: e.dark_ladder_key,
+                    before: m.dark_ladder.clone(),
+                    action: DarkLadderMove::TapOut { owner, price: *price },
+                    signature: Some(sig(lp_signature_hex)?),
+                };
+                let (after, lamports_delta, tokens_delta, _) = leg_proof.step()?;
+                let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let t_d = i64::try_from(tokens_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let owner_lamports = (-l_d).checked_sub(signed(*fee)?).ok_or("an amount")?;
+                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
+                let legs = vec![
+                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_d, (e.asset, t_d), Auth::Claimed),
+                    leg(*owner_key, com, owner_lamports, (e.asset, -t_d), Auth::Claimed),
+                ];
+                let proofs = vec![
+                    Proof::DarkLadder(Box::new(leg_proof)),
+                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(account_signature_hex)? },
+                ];
+                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
+                m.dark_ladder = after;
+                json!({
+                    "quoteOut": dec((-lamports_delta) as u64),
+                    "tokensOut": dec((-tokens_delta) as u64),
+                    "cursor": m.dark_ladder.cursor,
+                    "totalLots": m.dark_ladder.book.len(),
+                })
+            }
+            MarketAct::DarkLadderSweep { owner_key, signer_pubkey_hex, delta_lots, max_quote, min_quote, salt, fee, signature_hex } => {
+                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
+                let leg_proof = DarkLadderLeg {
+                    key: e.dark_ladder_key,
+                    before: m.dark_ladder.clone(),
+                    action: DarkLadderMove::Sweep { delta_lots: *delta_lots },
+                    signature: None,
+                };
+                let (after, lamports_delta, tokens_delta, clear_res) = leg_proof.step()?;
+                let clear = clear_res.ok_or("dark ladder sweep produced no result")?;
+                if lamports_delta > 0 && max_quote.is_some_and(|cap| lamports_delta as u64 > cap) {
+                    return Err("dark ladder sweep quote exceeds max_quote".into());
+                }
+                if lamports_delta < 0 && min_quote.is_some_and(|floor| (-lamports_delta) as u64 > 0 && ((-lamports_delta) as u64) < floor) {
+                    return Err("dark ladder sweep payout below min_quote".into());
+                }
+                let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let t_d = i64::try_from(tokens_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+                let owner_lamports = (-l_d).checked_sub(signed(*fee)?).ok_or("an amount")?;
+                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
+                let legs = vec![
+                    leg(*owner_key, com, owner_lamports, (e.asset, -t_d), Auth::Claimed),
+                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_d, (e.asset, t_d), Auth::Claimed),
+                ];
+                let proofs = vec![
+                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? },
+                    Proof::DarkLadder(Box::new(leg_proof)),
+                ];
+                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
+                m.dark_ladder = after;
+                m.dark_ladder_last = Some((self.state.seq, clear));
+                json!({
+                    "cursorBefore": clear.cursor_before,
+                    "cursorAfter": clear.cursor_after,
+                    "netBaseOut": clear.net_base_out.to_string(),
+                    "netQuoteIntoVault": clear.net_quote_into_vault.to_string(),
+                    "boundaryPrice": dec(clear.cert.boundary_price),
+                    "cost": dec(clear.cert.cost),
+                    "discount": dec(clear.cert.discount),
+                    "certValid": clear.cert.verify(&m.dark_ladder.book),
+                })
+            }
             MarketAct::Claims { of } => self.claims(env, e, &mut m, of)?,
         };
         self.state.markets = Some(m);
@@ -1078,7 +1368,7 @@ impl Work {
             m.resolved.truncate(TOLD);
             self.run(&Transaction { salt: [*b, HALL_SALT, 0, 0], legs, ..Transaction::default() }, vec![proof])?;
         }
-        // A batch that is over is resolved before its market ends, and what a market has for nobody is paid as soon as it has ended.
+        // A batch that is over is resolved before its market ends, and what is stranded in a market is burned as soon as it has ended.
         let of_claims = self.clear_claims(&mut m)? + self.settle_claims(env, &mut m)? + self.burn_claims(&mut m)?;
         self.state.markets = Some(m);
         Ok(due.len() + of_claims)
@@ -1119,7 +1409,8 @@ impl Trade {
     }
 
     pub(crate) fn read(env: &Env, w: &Work, item: usize, mine: usize, a: &MarketAct) -> Result<Self, String> {
-        let (e, mut m) = w.venues(env)?;
+        let (e, m) = w.venues_ref(env)?;
+        let mut quoted = None;
         let l = w.batch.ledger();
         let known = |venue: &Root| if *venue == e.clmm || m.books.contains_key(venue) { Ok(()) } else { Err("no such venue") };
         let (venue, owner, signer, what, signature, until) = match a {
@@ -1135,7 +1426,7 @@ impl Trade {
             MarketAct::Quote { book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until, signature_hex } => {
                 let b = m.quoted(e, l, book, owner_key, *qty != 0)?.1;
                 let maker = b.key.maker(&wide(owner_key)).ok_or("the book has another maker")?;
-                m.books.insert(*book, b);
+                quoted = Some(b);
                 let quote = Quote { slot: *slot, ask: *ask, price: *price, qty: *qty };
                 (book, owner_key, signer_pubkey_hex, What::Quote(MakerOrder { book: wide(book), asset: e.asset, maker, quote, fee: *fee, until: *until }), signature_hex, *until)
             }
@@ -1162,7 +1453,7 @@ impl Trade {
             return Err("more than the account has".into());
         }
         // Whether a lane takes it. What it is paid is known when the others are there.
-        let alone = match (&t.what, m.books.get(venue)) {
+        let alone = match (&t.what, quoted.as_ref().or_else(|| m.books.get(venue))) {
             (What::Take(o, p), None) => m.clmm.replay(&e.clmm_key, &[ClmmOrder { ask: o.ask, limit: *p }]).is_some(),
             (what, Some(b)) => fission_lob::replay(&b.key, &b.book, &[op(what)?]).is_some(),
             _ => false,
@@ -1308,8 +1599,8 @@ pub fn payments(e: &MarketsEnv, t: &Ticket, d: &Deposit, owner: &[u8; 32]) -> Ve
 /// What the house does next in the batch that `w` is, if anything: take out what its orders came to, or answer an order of somebody else. `sealed`: an order waits
 /// for this batch that nobody can read, which may be one of the hall when the window ends here.
 pub(crate) fn house_next(env: &Env, w: &Work, sealed: bool) -> Option<MarketAct> {
-    let (e, m) = w.venues(env).ok()?;
     let key: &SigningKey = env.house.as_ref()?;
+    let (e, m) = w.venues_ref(env).ok()?;
     let l = w.batch.ledger();
     let batch = e.batch(l.slot);
     let theirs = m.opened.values().any(|t| t.owner != e.house && t.batch == batch);
@@ -1326,7 +1617,7 @@ pub(crate) fn house_next(env: &Env, w: &Work, sealed: bool) -> Option<MarketAct>
             let d = ticket::leave(&wide(&env.inst), &wide(&e.hall), &wide(&g.tx), &g.names, Some(g.asset));
             Some(Take { asset: g.asset, leave_hex: hex::encode(key.sign(&d).to_bytes()), to_hex: sign(g.tx, *g.keys.last()?, moves(g.asset, g.amount as i64))? })
         };
-        let takes = leaving(e, &m, l.slot, &e.house, &done).ok()?.into_iter().map(take).collect::<Option<_>>()?;
+        let takes = leaving(e, m, l.slot, &e.house, &done).ok()?.into_iter().map(take).collect::<Option<_>>()?;
         return Some(MarketAct::Collect { signer_pubkey_hex, deposits: done.iter().map(hex::encode).collect(), takes });
     }
     let t = quotes(e, batch).into_iter().find(|t| t.open(e.market()).is_ok_and(|(_, d)| !m.opened.contains_key(&d.commitment(e.market()))))?;
@@ -1351,6 +1642,127 @@ fn resolution_json(e: &MarketsEnv, r: &Resolved) -> Value {
         "orders": r.of.listed.iter().enumerate().map(order).collect::<Vec<_>>(),
         // The arcs that show that no lower prices clear: a wallet checks them itself.
         "least": r.of.least.iter().map(|a| { let (kind, at) = arc(a); json!([kind, at]) }).collect::<Vec<_>>(),
+    })
+}
+
+/// Route a residual Hint-MLWE `FlowCurve` excess-demand [`Ask`] against resting `DarkLadder`
+/// liquidity, returning `(after_vault, venue_paid, surplus_fee, dark_ladder_leg, clear_result)`
+/// when resting ladder bins satisfy `ask.least` with exact vault backing and `PrefixOptimalCert`.
+pub(crate) fn clear_dark_ladder_for_flow_ask(
+    e: &MarketsEnv,
+    vault: &DarkLadderVault,
+    ask: Ask,
+) -> Option<(DarkLadderVault, u64, u64, DarkLadderLeg, LadderFlowClearResult)> {
+    let lot_size = e.dark_ladder_key.lot_size;
+    if lot_size == 0 || ask.amount == 0 || !vault.is_backed() {
+        return None;
+    }
+    if ask.sell {
+        if ask.amount % lot_size != 0 {
+            return None;
+        }
+        let lots = usize::try_from(ask.amount / lot_size).ok()?;
+        if lots == 0 || lots > vault.cursor {
+            return None;
+        }
+        let dl_leg = DarkLadderLeg {
+            key: e.dark_ladder_key,
+            before: vault.clone(),
+            action: DarkLadderMove::Sweep { delta_lots: -(lots as i64) },
+            signature: None,
+        };
+        let (after, lamports_delta, tokens_delta, Some(res)) = dl_leg.step().ok()? else {
+            return None;
+        };
+        let paid = u64::try_from(-lamports_delta).ok()?;
+        if paid < ask.least || tokens_delta != i128::from(ask.amount) {
+            return None;
+        }
+        Some((after, paid, 0, dl_leg, res))
+    } else {
+        let mut lots = 0usize;
+        let mut spent = 0u64;
+        for lot in &vault.book[vault.cursor..] {
+            let next = spent.checked_add(lot.price)?;
+            if next > ask.amount {
+                break;
+            }
+            spent = next;
+            lots += 1;
+        }
+        if lots == 0 {
+            return None;
+        }
+        let paid_tokens = (lots as u64).checked_mul(lot_size)?;
+        if paid_tokens < ask.least {
+            return None;
+        }
+        let dl_leg = DarkLadderLeg {
+            key: e.dark_ladder_key,
+            before: vault.clone(),
+            action: DarkLadderMove::Sweep { delta_lots: lots as i64 },
+            signature: None,
+        };
+        let (after, lamports_delta, tokens_delta, Some(res)) = dl_leg.step().ok()? else {
+            return None;
+        };
+        let cost = u64::try_from(lamports_delta).ok()?;
+        let surplus_fee = ask.amount.checked_sub(cost)?;
+        if tokens_delta != -i128::from(paid_tokens) {
+            return None;
+        }
+        Some((after, paid_tokens, surplus_fee, dl_leg, res))
+    }
+}
+
+/// Aggregated `DarkLadder` depth view (preserving tap-out-only observation by never exposing owner paths).
+pub fn dark_ladder_view(e: &MarketsEnv, v: &DarkLadderVault, last: Option<&(u64, LadderFlowClearResult)>) -> Value {
+    let mut bins: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for (pos, lot) in v.book.iter().enumerate() {
+        let entry = bins.entry(lot.price).or_insert((0, 0));
+        if pos < v.cursor {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    let bins_json: Vec<Value> = bins
+        .into_iter()
+        .map(|(price, (filled, open))| {
+            json!({
+                "price": dec(price),
+                "filledLots": dec(filled),
+                "openLots": dec(open),
+                "totalLots": dec(filled + open),
+            })
+        })
+        .collect();
+    let boundary_price = v.prefix_optimal_cert(None).ok().map(|c| c.boundary_price).unwrap_or(0);
+    let last_json = last.map(|(seq, r)| {
+        json!({
+            "seq": dec(*seq),
+            "cursorBefore": r.cursor_before,
+            "cursorAfter": r.cursor_after,
+            "netBaseOut": r.net_base_out.to_string(),
+            "netQuoteIntoVault": r.net_quote_into_vault.to_string(),
+            "boundaryPrice": dec(r.cert.boundary_price),
+            "cost": dec(r.cert.cost),
+            "discount": dec(r.cert.discount),
+            "certValid": r.cert.verify(&v.book),
+        })
+    });
+    json!({
+        "address": hex::encode(address_of(&e.dark_ladder)),
+        "asset": dec(e.dark_ladder_key.asset),
+        "lotSize": dec(e.dark_ladder_key.lot_size),
+        "cursor": v.cursor,
+        "totalLots": v.book.len(),
+        "baseLots": dec(v.base_x),
+        "quoteLamports": dec(v.quote_y),
+        "backed": v.is_backed(),
+        "boundaryPrice": dec(boundary_price),
+        "bins": bins_json,
+        "lastClear": last_json,
     })
 }
 
@@ -1396,6 +1808,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "resolved": m.resolved.iter().map(|r| resolution_json(e, r)).collect::<Vec<_>>(),
         },
         "claims": claims::view(env, m, next),
+        "darkLadder": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
+        "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
     })
 }
 
@@ -1416,6 +1830,19 @@ pub enum MarketQuote {
     ClaimHall { address: String, basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
     /// The notes of a market of claims as everybody sees them.
     ClaimNotes { address: String },
+    /// Live quote from a claims market's keyless Q62 hull `ScoringDealer`.
+    ScoringDealer { address: String, receive: Vec<u64>, deliver: Vec<u64> },
+    /// Live reversible quote from the `DarkLadder` vault for a signed `delta_lots` sweep.
+    DarkLadder { delta_lots: i64 },
+    /// Solve cross-market `PolytopeMarginCert` over live claims markets (and optionally prove `bands4.slbc`).
+    PortfolioMargin {
+        markets: Vec<Root>,
+        coef: Vec<Vec<i64>>,
+        prompt: bool,
+        salt: Root,
+        #[serde(default)]
+        prove_bands: bool,
+    },
 }
 
 /// What the order `mine` would come to in a hall with the `others`.
@@ -1454,6 +1881,27 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
         MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
+        MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(m, address, receive, deliver),
+        MarketQuote::DarkLadder { delta_lots } => {
+            let mut sim = m.dark_ladder.clone();
+            let buy = (*delta_lots).max(0) as u64;
+            let sell = (*delta_lots).min(0).unsigned_abs();
+            let res = sim.clear_against_net_demand(buy, sell).map_err(|e| format!("dark ladder quote: {e:?}"))?;
+            Ok(json!({
+                "cursorBefore": res.cursor_before,
+                "cursorAfter": res.cursor_after,
+                "netBaseOut": res.net_base_out.to_string(),
+                "netQuoteIntoVault": res.net_quote_into_vault.to_string(),
+                "boundaryPrice": dec(res.cert.boundary_price),
+                "cost": dec(res.cert.cost),
+                "discount": dec(res.cert.discount),
+                "certValid": res.cert.verify(&sim.book),
+                "current": dark_ladder_view(e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
+            }))
+        }
+        MarketQuote::PortfolioMargin { markets, coef, prompt, salt, prove_bands } => {
+            claims::quote_portfolio_margin(env, m, markets, coef, *prompt, *salt, *prove_bands)
+        }
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));
             let mine = Ticket { batch, limit: *limit, lots: *lots, sell: *sell, basket: (basket[0], basket[1]), owner: [0; 32], salt: [0; 24] };
@@ -1467,3 +1915,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "markets_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "venues_e2e_tests.rs"]
+mod venues_e2e_tests;

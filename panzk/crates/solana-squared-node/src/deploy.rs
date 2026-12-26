@@ -450,6 +450,10 @@ fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) 
             files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
         }
     }
+    let trampoline = crate::vault_program::default_trampoline_path();
+    if trampoline.exists() {
+        files.push((trampoline, "trampoline.so".into()));
+    }
     for (from, to) in files {
         copy(&from, out.join("artifacts").join(to), written)?;
     }
@@ -465,12 +469,15 @@ fn copy(from: &Path, to: PathBuf, written: &mut Vec<PathBuf>) -> Result<(), Stri
     Ok(())
 }
 
-/// The word by which nodes know each other, which all of `nodes` have. Nodes on more than one host need one.
+/// The word by which operator-internal nodes know each other, which all of `nodes` have.
+/// Multi-host seats marked `outside = true` authenticate `/peer` strictly via Ed25519 seat signatures
+/// ([`crate::peers::sign`]) and require zero shared bearer token.
 fn one_token(m: &ClusterManifest, nodes: &mut [Remote]) -> Result<(), String> {
     let all: BTreeSet<&String> = nodes.iter().filter_map(|r| r.config.auth_token.as_ref()).collect();
     let token = match all.len() {
+        0 if nodes.iter().all(|r| r.config.outside) => return Ok(()),
         0 if m.nodes.iter().any(|n| n.ssh_host != m.nodes[0].ssh_host) => {
-            return Err("nodes on more than one host and no auth_token: without one whoever reaches a node speaks for its peers. Set the same in every node's file beside network.toml".into());
+            return Err("nodes on more than one host and no auth_token: without one whoever reaches a node speaks for its peers. Set the same in every node's file beside network.toml, or mark independent Ed25519 seats outside = true".into());
         }
         0 => return Ok(()),
         1 => all.into_iter().next().cloned(),
@@ -818,7 +825,13 @@ mod tests {
         let written = emit_systemd_deployment(&m, &out).unwrap();
         let network = NetworkManifest::load(out.join("network.toml")).unwrap();
         assert_eq!((network.explorer_url.as_deref(), network.layers_url), (Some("http://host9.example:7300"), None));
-        assert_eq!(written.len(), 2 * m.nodes.len() + 2 + 3 + crate::book::STATEMENTS.len());
+        let trampoline = crate::vault_program::default_trampoline_path();
+        let deployed = out.join("artifacts/trampoline.so");
+        assert_eq!(written.len(), 2 * m.nodes.len() + 2 + 3 + crate::book::STATEMENTS.len() + usize::from(trampoline.exists()));
+        assert_eq!(deployed.exists(), trampoline.exists());
+        if trampoline.exists() {
+            assert_eq!(fs::read(deployed).unwrap(), fs::read(trampoline).unwrap());
+        }
         // Strangers learn of the two relays, and each knows where to send what it gets and no more.
         let route = crate::onion::OnionRoute::of(&NetworkManifest::load(out.join("network.toml")).unwrap().for_strangers()).unwrap();
         assert_eq!((&*route.ingress_addr, &*route.egress_addr, &*route.node_addr), ("one.example:7101", "two.example:7101", "node.example:7103"));
@@ -1064,6 +1077,14 @@ mod tests {
             set(&n.unit_name, &|c| RoleConfig { auth_token: None, ..c });
         }
         assert!(emit_systemd_deployment(&m, &out).unwrap_err().contains("no auth_token"));
+        // Independent external seats (`outside = true`) sign `/peer` with Ed25519 seat keys and require zero shared bearer token across hosts.
+        for n in &m.nodes {
+            set(&n.unit_name, &|c| RoleConfig { auth_token: None, outside: true, ..c });
+        }
+        let out_outside = dir.path().join("out-outside");
+        emit_systemd_deployment(&m, &out_outside).unwrap();
+        let c_out = RoleConfig::load(out_outside.join("configs/sequencer.toml")).unwrap();
+        assert!(c_out.auth_token.is_none() && c_out.outside);
     }
 
     #[test]

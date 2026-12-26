@@ -35,6 +35,9 @@ dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dregg-onion = { workspace = true }
 dreggference-wire = { workspace = true, features = ["std"] }
+# A step of Ethereum's light client (`chain_heads`): the signature, and the decision compiled from Lean.
+dreggference-eth-decision = { path = "../../../dreggference/crates/dreggference-eth-decision" }
+dreggference-sync-bls = { path = "../../../dreggference/crates/dreggference-sync-bls" }
 oblivious-naming = { workspace = true }
 pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
 pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
@@ -83,6 +86,8 @@ lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 [dev-dependencies]
 # A corrupt member's leaks (`blind_seq::Member::leak`).
 panzk-zkvm = { workspace = true, features = ["deterministic-testing"] }
+# A committee of Ethereum made up for a test signs with it.
+blst = "0.3.16"
 
 [features]
 default = ["litesvm-backend"]

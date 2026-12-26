@@ -33,6 +33,9 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Ev
 | `mint_range` | `owner_key`, `signer_pubkey_hex`, `lower`, `upper`, `liquidity`, `lamports`, `tokens`, `nonce`, `fee`, `signature_hex` | The leg of your account that pays `lamports`, `tokens` and the fee, in the transaction whose salt is `solana-squared.range-mint/v1` of the pool, you, the two prices and the numbers |
 | `burn_range` | `range`, `liquidity`, `signature_hex` | `solana-squared.range-burn-signed/v1` of the ledger, the pool, the transaction, the range, how often you have signed for it, and the liquidity |
 | `collect_range` | `owner_key`, `signer_pubkey_hex`, `range`, `leave_hex`, `to_hex` | That what the range is owed leaves the pool, and that your account takes it |
+| `dark_ladder_post` | `owner_key`, `signer_pubkey_hex`, `price`, `lots`, `salt`, `fee`, `signature_hex` | Post liquidity at the chosen price |
+| `dark_ladder_tap_out` | `owner_key`, `signer_pubkey_hex`, `price`, `salt`, `fee`, `lp_signature_hex`, `account_signature_hex` | Withdraw one bin, or omit the price to withdraw all bins |
+| `dark_ladder_sweep` | `owner_key`, `signer_pubkey_hex`, `delta_lots`, `max_quote`, `min_quote`, `salt`, `fee`, `signature_hex` | Buy with a positive quantity or sell with a negative quantity |
 | `claims` | `of` | See [markets of claims](markets.md) |
 
 `venue`, `book` and `owner_key` are roots: 32 bytes as four numbers. `sell` gives the token for SOL. `until` is the last slot that an order is good in, and the account's nonce makes it good once.

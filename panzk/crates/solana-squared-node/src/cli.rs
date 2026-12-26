@@ -16,6 +16,7 @@ use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::flow_curve::FlowKeyDeal;
+use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareKeys, MOST_SLOTS};
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
@@ -150,6 +151,25 @@ pub enum Commands {
         /// Seat-vouched `dregg-onion` HORNET relays (`0` or `2`). Defaults to `2` whenever the committee has at least three seats.
         #[arg(long)]
         relays: Option<u8>,
+        /// Seed markets for ETH/USD, SOL/USD and Base WETH/USDC with chain checkpoints, credentials and gifts.
+        /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
+        #[arg(long)]
+        demo_cohort: bool,
+        /// Optional Ethereum L1 JSON-RPC endpoint for the in-process `chain_relayer` in `--demo-cohort`.
+        #[arg(long)]
+        eth_rpc_url: Option<String>,
+        /// Optional Ethereum Beacon Light Client API endpoint for `--demo-cohort`.
+        #[arg(long)]
+        eth_beacon_url: Option<String>,
+        /// Optional Base (`8453`) JSON-RPC endpoint for `--demo-cohort`.
+        #[arg(long)]
+        base_rpc_url: Option<String>,
+        /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
+        #[arg(long)]
+        robinhood_rpc_url: Option<String>,
+        /// Optional Solana slot-anchors HTTP endpoint for `--demo-cohort`.
+        #[arg(long)]
+        solana_anchors_url: Option<String>,
     },
     /// Run a single composable node role daemon (`sequencer`, `committee`, `prover`, `watchtower`, `light-client`).
     Node {
@@ -319,6 +339,8 @@ pub enum Commands {
         #[command(subcommand)]
         what: crate::bounty::BountyCmd,
     },
+    /// Look for circuits that somebody pays to have cheaper, find a cheaper one and offer it sealed; or make one of a file cheaper.
+    HuntBounties(crate::bounty_hunter_service::HuntArgs),
     /// Run a ledger inside a network, or inside another such ledger, and use one: each settles by its own proof, which L1 checks.
     Ledger {
         #[command(subcommand)]
@@ -450,6 +472,25 @@ pub enum LocalnetAction {
         /// As `keygen`'s: where wallets reach it from outside.
         #[arg(long)]
         public_url: Option<String>,
+        /// Seed markets, credentials and gifts, and start the bounty hunter. Configure RPC URLs to start the chain relayer.
+        /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
+        #[arg(long)]
+        demo_cohort: bool,
+        /// Optional Ethereum L1 JSON-RPC endpoint for `chain_relayer` in `--demo-cohort`.
+        #[arg(long)]
+        eth_rpc_url: Option<String>,
+        /// Optional Ethereum Beacon Light Client API endpoint for `--demo-cohort`.
+        #[arg(long)]
+        eth_beacon_url: Option<String>,
+        /// Optional Base (`8453`) JSON-RPC endpoint for `--demo-cohort`.
+        #[arg(long)]
+        base_rpc_url: Option<String>,
+        /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
+        #[arg(long)]
+        robinhood_rpc_url: Option<String>,
+        /// Optional Solana slot-anchors HTTP endpoint for `--demo-cohort`.
+        #[arg(long)]
+        solana_anchors_url: Option<String>,
     },
     /// Inspect live PID liveness and `/status` RPC telemetry across all spawned localnet processes.
     Status {
@@ -468,12 +509,16 @@ impl LocalnetAction {
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
+            demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             no_agent,
         } = self
         else {
             return None;
         };
         let named = profile.of(LocalnetOptions::new(dir));
+        let relayer = demo_cohort
+            .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
+            .flatten();
         Some(LocalnetOptions {
             committee_size,
             fault_bound,
@@ -493,12 +538,14 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
-            credentials: credentials || demo,
+            credentials: credentials || demo || demo_cohort,
             gated_pool,
             agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             layers,
             name,
             public_url,
+            demo_cohort,
+            relayer,
             ..named
         })
     }
@@ -584,10 +631,13 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
+            let relayer = demo_cohort
+                .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
+                .flatten();
             let made = generate_cluster_configs(&KeygenOptions {
                 committee_size,
                 fault_bound,
@@ -609,7 +659,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 producers,
                 seats,
                 public_url,
-                credentials,
+                credentials: credentials || demo_cohort,
                 credentials_faucet,
                 gated_pool,
                 agent_lamports,
@@ -621,6 +671,8 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 name: name.unwrap_or_else(|| NAME.into()),
                 tickets,
                 relays,
+                demo_cohort,
+                relayer,
                 ..KeygenOptions::new(out_dir)
             })?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -798,6 +850,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Ops(ops) => crate::ops::run(ops),
         Commands::Agile { what } => crate::agile::run(what),
         Commands::Bounty { what } => crate::bounty::run(what),
+        Commands::HuntBounties(a) => crate::bounty_hunter_service::run(a),
         Commands::Ledger { what } => crate::ledger::ledger(what),
     }
 }
@@ -935,6 +988,11 @@ pub struct KeygenOptions {
     pub drawn: Option<[u8; 32]>,
     /// Seat-vouched `dregg-onion` relays: `None` defaults to `2` when `n >= 3`, `Some(0)` disables relays, `Some(2)` requires `n >= 3`.
     pub relays: Option<u8>,
+    /// Rich deployable demo cohort seeding: live zero-signer canonical markets across Ethereum 1, Solana, Base 8453,
+    /// and Robinhood Chain 4663 wired to checkpoints, credentials faucet, and generous gift reserves.
+    pub demo_cohort: bool,
+    /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
+    pub relayer: Option<crate::chain_relayer::RelayerConfig>,
 }
 
 impl KeygenOptions {
@@ -978,6 +1036,8 @@ impl KeygenOptions {
             tickets: 256,
             relays: None,
             drawn: None,
+            demo_cohort: false,
+            relayer: None,
         }
     }
 }
@@ -1086,7 +1146,10 @@ const MOST_FLOW: u32 = 10;
 
 /// Deal the key that orders of the flow curve are encrypted to among `n` members: each one's share is a file of its own among the keys, and all of it is drawn from `seed`.
 /// Whoever runs this has all the shares until the hosts have theirs, as it has the members' other keys. `None`: too many members.
-fn flow_key(seed: [u8; 32], n: u32, keys: &Path) -> Result<Option<String>, String> {
+///
+/// With the key come the members' keys by which their shares are checked, for the `batches` of the first epoch, which the key is of: a member proves each share of those, and no share of
+/// a later batch could be told from numbers that a member signs.
+fn flow_key(seed: [u8; 32], n: u32, keys: &Path, batches: u64) -> Result<Option<(String, String)>, String> {
     if n > MOST_FLOW {
         return Ok(None);
     }
@@ -1095,7 +1158,9 @@ fn flow_key(seed: [u8; 32], n: u32, keys: &Path) -> Result<Option<String>, Strin
     for s in &deal.seat_secrets {
         crate::config::write_private(&keys.join(format!("committee-{}.flow.key", s.seat)), &s.to_bytes().ok_or("a share that is good for one batch")?)?;
     }
-    Ok(Some(hex::encode(deal.epoch_key.to_bytes())))
+    let slots = u32::try_from(batches).ok().filter(|s| (1..=MOST_SLOTS).contains(s)).ok_or("a first epoch of more batches than the shares of a flow key are proved for")?;
+    let checks = FlowShareKeys::deal(&deal, 0, slots).map_err(|e| format!("the keys of the flow key's shares: {e:?}"))?;
+    Ok(Some((hex::encode(deal.epoch_key.to_bytes()), hex::encode(checks.to_bytes()))))
 }
 
 fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Vec<(Root, Account)>, String> {
@@ -1261,8 +1326,10 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
+    let flow = has_pool.then(|| flow_key(fresh("flow key")?, n, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs))).transpose()?.flatten();
     let pool = GenesisPoolConfig {
-        flow_epoch_key_hex: has_pool.then(|| flow_key(fresh("flow key")?, n, &keys_dir)).transpose()?.flatten(),
+        flow_epoch_key_hex: flow.as_ref().map(|f| f.0.clone()),
+        flow_share_keys_hex: flow.map(|f| f.1),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),
@@ -1270,7 +1337,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         pool_fee_parts: 30,
         pool_lamports: o.pool_lamports,
         pool_tokens: (u128::from(o.pool_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64,
-        faucet_lamports: o.faucet_lamports,
+        faucet_lamports: if o.demo_cohort { o.faucet_lamports.max(FAUCET_LAMPORTS) } else { o.faucet_lamports },
         faucet_tokens: FAUCET_TOKENS,
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
@@ -1280,7 +1347,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         exit_tier: 1,
         shown_to_l1: proved,
     };
-    let issuer = o.credentials.then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
+    let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
     let mut manifest = NetworkManifest {
         name: o.name.clone(),
         program_id_hex: hex::encode(program_id),
@@ -1346,7 +1413,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
     let pool = has_pool.then_some(pool);
     // The other markets' legs L1 cannot be shown yet, so they begin only where a committee checks them.
-    let markets = pool.as_ref().filter(|p| !p.shown_to_l1).map(|p| MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house));
+    let markets = match pool.as_ref().filter(|p| !p.shown_to_l1) {
+        Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?),
+        Some(p) => Some(MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)),
+        None => None,
+    };
     let mut accounts = crate::names::genesis();
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
@@ -1361,7 +1432,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let agent = agent.transpose()?;
     accounts.extend(agent.as_ref().map(|a| a.account()).transpose()?);
     manifest.genesis_agent = agent;
-    let genesis = Ledger::genesis(accounts, &[]).map_err(|e| format!("the genesis ledger: {e:?}"))?;
+    let genesis = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;
@@ -1411,7 +1482,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
         let path = dir.join(format!("{name}.toml"));
         let mut config = role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url);
-        if o.credentials && role == RoleKind::Sequencer && index == 0 {
+        if (o.credentials || o.demo_cohort) && role == RoleKind::Sequencer && index == 0 {
             config.credentials = Some(crate::credentials::CredentialsConfig {
                 issuer_key_file: keys_dir.join("issuer.key"),
                 dir: dir.join("credentials"),
@@ -1421,6 +1492,11 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         config.auth_token = Some(token.clone());
         if role == RoleKind::LightClient && manifest.relays.is_some() {
             (config.onion_bind_addr, config.onion_key_file) = (Some(relay_ports[2].clone()), Some(keys_dir.join(DOOR_KEY)));
+        }
+        if role == RoleKind::LightClient && manifest.genesis_markets.is_some() {
+            if let Some(relayer) = &o.relayer {
+                config.relayer = Some(relayer.clone());
+            }
         }
         config.save(&path)?;
         specs.push(ClusterNodeSpec {
@@ -1591,12 +1667,15 @@ const L1_SERVER: &str = "l1-server";
 const LAYERS: &str = "layers";
 const EXPLORER: &str = "explorer";
 const FAUCET: &str = "credential-faucet";
+const BOUNTY_HUNTER: &str = "bounty-hunter";
 /// The files of the relays' keys and of the light client's key for what they bring.
 pub(crate) const FIRST_RELAY: &str = "relay-first.key";
 pub(crate) const SECOND_RELAY: &str = "relay-second.key";
 const DOOR_KEY: &str = "onion.key";
 /// How the address of a process begins that speaks no HTTP.
 const TCP: &str = "tcp://";
+/// How the address of a background companion worker begins that exposes no TCP/HTTP listener.
+const WORKER: &str = "worker://";
 /// Lamports that the faucet of a localnet has, and what it pays a claim and in a day.
 const FAUCET_HAS: u64 = 1_000_000_000_000;
 const CLAIM_PAYS: u64 = 1_000_000_000;
@@ -1639,6 +1718,10 @@ pub struct LocalnetOptions {
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
     pub binary: Option<PathBuf>,
+    /// Turnkey demo cohort mode: rich cross-chain canonical markets, credentials faucet, and live companion workers (`hunt-bounties`, `chain_relayer`).
+    pub demo_cohort: bool,
+    /// Optional `[relayer]` config for the light-client node.
+    pub relayer: Option<crate::chain_relayer::RelayerConfig>,
 }
 
 impl LocalnetOptions {
@@ -1671,6 +1754,8 @@ impl LocalnetOptions {
             public_url: None,
             program: None,
             binary: None,
+            demo_cohort: false,
+            relayer: None,
         }
     }
 }
@@ -1738,7 +1823,10 @@ fn ending(args: &str) -> bool {
 
 /// Whether the process with this command line is one that a localnet in `dir` started. A number in an old file may be anybody's by now.
 fn ours(args: &str, dir: &Path) -> bool {
-    [" l1-server ", " node ", " layers ", " explorer ", " faucet ", " onion-relay "].iter().any(|w| args.contains(w)) && args.contains(&format!("{}/", dir.display()))
+    [" l1-server ", " node ", " layers ", " explorer ", " faucet ", " onion-relay ", " hunt-bounties "]
+        .iter()
+        .any(|w| args.contains(w))
+        && args.contains(&format!("{}/", dir.display()))
 }
 
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
@@ -1756,6 +1844,9 @@ fn agent() -> ureq::Agent {
 }
 
 fn healthy(agent: &ureq::Agent, url: &str) -> bool {
+    if url.starts_with(WORKER) {
+        return true;
+    }
     match url.strip_prefix(TCP) {
         Some(at) => at.parse().is_ok_and(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_secs(2)).is_ok()),
         None => agent.get(&format!("{url}/health")).call().is_ok(),
@@ -1938,7 +2029,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
-            credentials: o.credentials,
+            credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
             // An agent waits for the draws of blocks, which producers make, and its moves are claims that a committee checks.
             agent_lamports: if o.execution == L1ExecutionKind::CommitteeFastPath && !o.producers.is_empty() { o.agent_lamports } else { 0 },
@@ -1951,6 +2042,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             max_seqs: o.max_seqs,
             pool: o.pool,
             tickets: TICKETS,
+            demo_cohort: o.demo_cohort,
+            relayer: o.relayer.clone(),
             ..made
         })?;
     }
@@ -2010,6 +2103,22 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let args = ["faucet", "--network", &word(&network), "--key-file", &word(&faucet_key), "--ledger", &word(&dir.join("claims-paid")), "--bind-addr", at, "--here", &CLAIM_PAYS.to_string(), "--above", "0", "--daily", &CLAIMS_A_DAY.to_string()];
         processes.push(process(FAUCET.into(), url.clone(), args.map(String::from).to_vec()));
     }
+    if o.demo_cohort {
+        let args = [
+            "hunt-bounties",
+            "--network",
+            &word(&network),
+            "--node",
+            &manifest.light_client_url,
+            "--finder",
+            &manifest.finder_pubkey_hex,
+            "--every",
+            "5",
+        ]
+        .map(String::from)
+        .to_vec();
+        processes.push(process(BOUNTY_HUNTER.into(), format!("{WORKER}{BOUNTY_HUNTER}"), args));
+    }
     if o.on_cluster {
         // Nodes would wait for a vault that nobody has opened. Where L1 does not answer, they wait for it as they do when it goes away.
         let l1 = SolanaRpcL1Client::from_manifest(&manifest, None, None)?;
@@ -2020,7 +2129,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
     let runs = |p: &LocalProcess| read_pid(&pid_file(&dir, &p.name)).and_then(command_line).is_some_and(|a| ours(&a, &dir));
     let run_already: Vec<String> = processes.iter().filter(|p| runs(p)).map(|p| p.name.clone()).collect();
     // A port that is taken would answer for the process that wanted it.
-    for p in processes.iter().filter(|p| !run_already.contains(&p.name)) {
+    for p in processes.iter().filter(|p| !run_already.contains(&p.name) && !p.url.starts_with(WORKER)) {
         let addr = p.url.trim_start_matches("http://").trim_start_matches(TCP);
         std::net::TcpListener::bind(addr).map_err(|e| format!("{} cannot listen at {addr}: {e}", p.name))?;
     }
@@ -2037,8 +2146,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             net.spawn(p)?;
             net.wait_healthy(&[&p.name])?;
         }
-        // What shows the layers asks the nodes at once, and so does the explorer.
-        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| [LAYERS, EXPLORER, FAUCET].contains(&p.name.as_str()));
+        // What shows the layers asks the nodes at once, and so does the explorer and bounty hunter.
+        let (last, nodes): (Vec<_>, Vec<_>) = nodes.into_iter().partition(|p| [LAYERS, EXPLORER, FAUCET, BOUNTY_HUNTER].contains(&p.name.as_str()));
         nodes.iter().try_for_each(|p| net.spawn(p))?;
         net.wait_healthy(&nodes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())?;
         if last.iter().any(|p| p.name == FAUCET) {

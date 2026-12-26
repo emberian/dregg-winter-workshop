@@ -315,8 +315,8 @@ fn an_envelope_that_stays_shut_holds_up_no_orders() {
     let kept = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let keeps = kept.clone();
     s.cuts.push(Box::new(move |from, _, m| {
-        let WireMsg::AnchorOpened { seq, member, flow_share_hex, .. } = m else { return false };
-        keeps.borrow_mut().push((from, WireMsg::AnchorOpened { seq: *seq, member: *member, flow_share_hex: flow_share_hex.clone(), tickets_hex: None }));
+        let WireMsg::AnchorOpened { seq, member, flow_share_hex, flow_proof_hex, .. } = m else { return false };
+        keeps.borrow_mut().push((from, WireMsg::AnchorOpened { seq: *seq, member: *member, flow_share_hex: flow_share_hex.clone(), flow_proof_hex: flow_proof_hex.clone(), tickets_hex: None }));
         true
     }));
     let from = seller.largest(usd(s.sequencer().unwrap()));

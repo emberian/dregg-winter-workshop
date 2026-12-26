@@ -178,7 +178,7 @@ fn a_shielded_note_pays_for_a_set_and_the_set_comes_back() {
 
     let u = User(ed25519_dalek::SigningKey::from_bytes(&[0x67; 32]));
     n.batch(&[], vec![u.create()]);
-    mine.sort_by_key(|o| (0..6).position(|i| panzk_zkvm::solana_squared::partition_market::leg_asset(&m.scope(), i) == o.note.asset_id));
+    mine.sort_by_key(|o| (0..m.key.basis.legs()).position(|i| panzk_zkvm::solana_squared::partition_market::leg_asset(&m.scope(), i) == o.note.asset_id));
     let to = To::Here(u.at(0));
     let (merge, told) = n.m().claims[&at].market.merge(&mine, 1, (to, FEE), &who.address(), n.member.profile(), [8; 32]).unwrap();
     let Move::Merge { spends, payout, .. } = merge else { unreachable!() };
@@ -203,7 +203,7 @@ fn a_program_over_two_markets_goes_through_the_node() {
     let from = n.slot() + 2;
     let touch = Watch { from, every: 1, count: 6, asks: Asks::Touches { up: true, level } };
     let of = |name: &str, watch, given, cuts: Vec<u64>, legs: &[&str]| ClaimsConfig {
-        name: name.into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts }, legs: legs.iter().map(|l| l.to_string()).collect(), q: 1_000_000, watch, given, deadline: from + 50,
+        name: name.into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts }, legs: legs.iter().map(|l| l.to_string()).collect(), q: 1_000_000, watch, given, rule_hex: None, deadline: from + 50, dealer: None,
     };
     let whether = of("Whether", touch, None, vec![1], &["No", "Yes"]);
     let given = Given { watch: touch, cuts: vec![1], row: 1 };
@@ -272,7 +272,7 @@ fn a_program_over_two_markets_goes_through_the_node() {
 #[test]
 fn the_first_markets_are_markets() {
     let c = crate::markets::MarketsConfig::standard(7, [400_000_000_000, 90_000_000_000], [1; 32]);
-    let all = genesis(&[3; 4], &[1; 32], [5; 4], &c.claims).unwrap();
+    let all = genesis(&[3; 4], [5; 4], &Pins::default(), &c.claims).unwrap();
     assert_eq!(all.len(), 6);
     for h in all.values() {
         let k = &h.market.key;
@@ -283,7 +283,7 @@ fn the_first_markets_are_markets() {
     let mut w = BinWriter::new();
     write(&mut w, &all);
     let b = w.finish();
-    assert_eq!(read(&[3; 4], &[1; 32], [5; 4], &mut BinReader::new(&b)).unwrap(), all);
+    assert_eq!(read(&[3; 4], [5; 4], &Pins::default(), &mut BinReader::new(&b)).unwrap(), all);
     assert!(MarketLeg::from_bytes(&b).is_none());
 }
 
@@ -426,7 +426,7 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     let from = (n.slot() + 8..).find(|s| s % OPEN == 2).unwrap();
     let watch = Watch { from, every: 1, count: 1, asks: Asks::Last };
     let legs = vec!["Nothing".to_string(), "Something".to_string()];
-    let c = ClaimsConfig { name: "Whether it has a price".into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts: vec![1] }, legs, q: 1_000_000, watch, given: None, deadline: from + 50 };
+    let c = ClaimsConfig { name: "Whether it has a price".into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts: vec![1] }, legs, q: 1_000_000, watch, given: None, rule_hex: None, deadline: from + 50, dealer: None };
     let again = MarketAct::Claims { of: Act::Open { of: ClaimsConfig { name: "The same by another name".into(), ..c.clone() } } };
     let made = act(&mut n, Act::Open { of: c });
     assert!(n.refused(again).contains("\"Whether it has a price\" is open on the same terms"));
@@ -453,7 +453,7 @@ fn a_market_ends_with_an_order_in_its_hall_and_a_leg_that_nobody_would_have() {
     assert_eq!((h.burned(), n.has(&at, NATIVE)[0]), (3_000_000, 3_800_000));
     let mut w = BinWriter::new();
     write(&mut w, &n.m().claims);
-    assert_eq!(read(&n.member.inst, &n.e().house, n.e().clmm, &mut BinReader::new(&w.finish())).unwrap(), n.m().claims);
+    assert_eq!(read(&n.member.inst, n.e().clmm, &n.e().chains, &mut BinReader::new(&w.finish())).unwrap(), n.m().claims);
 
     // The ledger goes on until the order is late, and no longer than that.
     assert!(n.m().claims[&at].market.comes_to(&late, n.slot()).is_err());

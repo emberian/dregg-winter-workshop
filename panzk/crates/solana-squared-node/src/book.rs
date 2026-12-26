@@ -29,6 +29,7 @@ use dreggference_wire::pool5::DrgPool5Note;
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_solana_wire::bridge_vault::{Handoff, Header, KIND_SEAL, RootPublicFrame, message_salt, members_root};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
@@ -43,14 +44,17 @@ use panzk_zkvm::solana_squared::blind_seq::{Committee, Payload, Registration, Se
 use panzk_zkvm::solana_squared::certified::Weights;
 use panzk_zkvm::agile_verifier::{Impl, Translation};
 use panzk_zkvm::solana_squared::agile::{self, AgileLeg, Held as Cell, Statements};
-use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, Obligation, Ratchets, obligations};
+use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, KernelContract, KernelLeg, KernelMove, KernelPayout, KernelTerms, Obligation, Ratchets, obligations};
+use panzk_zkvm::solana_squared::dark_ladder::vault_commitment;
 use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};
+use panzk_zkvm::solana_squared::evm_vk_account::{self, EvmAccountLeg, EvmProof, Vault as EvmVault};
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::flow_curve::{
     AggregateExcessDemand, FlowBatchShare, FlowEpochKey, FlowOrderCiphertext, reconstruct_excess_demand,
 };
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, FlowLadder, KeeperFillCap, clearing_tick};
+use panzk_zkvm::solana_squared::note_box::NoteBox;
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
@@ -78,7 +82,7 @@ use crate::holder::TAKEN;
 use crate::inputs::{LEAST_ORDERS, sum_of};
 use crate::names::{self, Names, is_names};
 use panzk_zkvm::solana_squared::collection::Book as Studio;
-use crate::markets::{self, MarketAct, Markets, MarketsEnv};
+use crate::markets::{self, MarketAct, Markets, MarketsEnv, NotePays};
 use crate::seats::{Gift, Holder, MOST_ENDPOINT};
 use crate::tickets::{self, Later, SlabKeys};
 use crate::slots::slot_fees;
@@ -87,7 +91,7 @@ use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
     AcrossLeg, AgentAct, AgentParty, BrainWire, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
-    write_bounty_terms, write_contract,
+    write_bounty_terms, write_contract, read_kernel_bounty_terms, read_kernel_contract, write_kernel_bounty_terms, write_kernel_contract,
 };
 
 /// Lamports a batch's proposer takes of a clearing of shielded swaps.
@@ -96,6 +100,12 @@ pub const CLEARING_FEE: u64 = 5_000;
 const MOST_BRAINS: usize = 64;
 /// Most orders of one transaction with the pool.
 const MOST_ORDERS: usize = 64;
+#[cfg(test)]
+use crate::wire::{EvmPayerWire, EvmPoolSpendWire};
+/// Admitted `Weth9BlockCircuit` artifacts kept in state.
+const MOST_EVM_CIRCUITS: usize = 16;
+/// Maximum byte length of a serialized `Weth9BlockCircuit` (`SLCL`/`SLBC`).
+const MOST_EVM_SLCL: usize = 64 << 20;
 /// Why a public account's own order, and one of the other venues, is refused where L1 checks proofs: L1 has no way yet to be shown the legs of either.
 const ALONE: &str = "on a network that settles by proofs the pool takes the orders of private notes alone, and there are no other markets";
 /// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
@@ -141,6 +151,8 @@ pub struct PoolEnv {
     /// The prices of the pool's flow curve.
     pub ladder: FlowLadder,
     pub flow_key: Option<FlowEpochKey>,
+    /// The members' keys by which their shares of a sum are checked, where the manifest has them.
+    pub flow_checks: Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>,
 }
 
 impl PoolEnv {
@@ -166,6 +178,7 @@ impl PoolEnv {
             pays: [FAUCET_PAYS[0].min(g.faucet_lamports), FAUCET_PAYS[1].min(g.faucet_tokens)],
             ladder: FlowLadder::around(g.pool_lamports, g.pool_tokens),
             flow_key: g.flow_key()?,
+            flow_checks: g.flow_share_keys()?,
         }))
     }
 }
@@ -440,8 +453,8 @@ impl Env {
                 (_, Proof::Vault(_)) => self.know_floors()?,
                 (_, Proof::Bounty(_)) => self.know_ratchets()?,
                 (_, Proof::Agile(_) | Proof::AgileFirst(_)) => self.know_verifiers()?,
-                // An agent's floor is its rule, which every node has. Anybody can make an agent, so a node must not need a file for it.
-                (_, Proof::Floor { desc: VkDesc::Agent(_), .. }) => {}
+                // An agent's or kernel bounty's floor is its rule, which every node has without extra files.
+                (_, Proof::Floor { desc: VkDesc::Agent(_) | VkDesc::KernelBounty(_), .. }) => {}
                 (_, Proof::Floor { desc, admission }) => {
                     self.know_floors()?;
                     if matches!(desc, VkDesc::Bounty(_)) {
@@ -648,6 +661,69 @@ pub struct AgentKept {
     pub last: Option<Episode>,
 }
 
+/// State kept by a node for a `VkDesc::EvmAccount` Ethereum-state account.
+#[derive(Clone, Debug)]
+pub struct EvmAccountKept {
+    pub terms: evm_vk_account::Terms,
+    pub root: [u8; 32],
+    pub seq: u64,
+    pub vault: Option<EvmVault>,
+}
+
+impl EvmAccountKept {
+    pub fn commitment(&self) -> Digest {
+        self.terms.commit(&self.root, self.seq)
+    }
+
+    fn write(&self, w: &mut BinWriter) {
+        w.bytes(&self.terms.to_bytes());
+        w.fixed(&self.root);
+        w.u64(self.seq);
+        w.opt(self.vault.as_ref(), |w, v| w.bytes(&v.to_bytes()));
+    }
+
+    fn read(r: &mut BinReader<'_>) -> Option<Self> {
+        let terms = evm_vk_account::Terms::from_bytes(r.slice(256)?)?;
+        let root = r.fixed::<32>()?;
+        let seq = r.u64()?;
+        let vault = r.opt(|r| EvmVault::from_bytes(r.slice(32 << 20)?))?;
+        Some(EvmAccountKept { terms, root, seq, vault })
+    }
+
+    pub fn view(&self, key: &Root, ledger: &Ledger) -> Value {
+        let port = ledger.get(key).and_then(Account::as_vk).map(|v| {
+            v.port.iter().map(|(a, n)| json!({ "asset": dec(*a), "amount": n.to_string() })).collect::<Vec<_>>()
+        });
+        json!({
+            "address": hex::encode(address_of(key)),
+            "account": key,
+            "chain": dec(self.terms.chain),
+            "token": hex::encode(self.terms.token),
+            "reserve": hex::encode(self.terms.reserve),
+            "asset": dec(self.terms.asset),
+            "unit": dec(self.terms.unit),
+            "verifiedWeth9": self.terms.is_verified_weth9(),
+            "vk": hex::encode(self.terms.vk()),
+            "root": hex::encode(self.root),
+            "seq": dec(self.seq),
+            "hasLocalVault": self.vault.is_some(),
+            "port": port.unwrap_or_default(),
+        })
+    }
+}
+
+fn load_evm_circuit(bytes: &[u8]) -> Result<LoadedSlabCircuit, String> {
+    if bytes.len() > MOST_EVM_SLCL {
+        return Err("EVM circuit exceeds size limit".into());
+    }
+    let c = if bytes.starts_with(b"SLCL") {
+        LoadedSlabCircuit::from_slcl_bytes(bytes)
+    } else {
+        LoadedSlabCircuit::from_slbc_bytes(bytes)
+    };
+    c.map_err(|e| format!("invalid EVM SLCL/SLBC circuit: {e:?}"))
+}
+
 #[derive(Clone)]
 pub struct DeskState {
     /// The number of the next batch, and L1's chain of deposits up to the first one no batch took.
@@ -689,6 +765,13 @@ pub struct DeskState {
     pub below: below::Below,
     /// The contracts with a bounty, whose commitments the ledger has.
     pub contracts: BTreeMap<Root, (bounty::Terms, Contract)>,
+    /// The `(SLBC, SLRN)` 64-bit word supercompiler bounty contracts, whose commitments the ledger has.
+    pub kernel_contracts: BTreeMap<Root, (KernelTerms, KernelContract)>,
+    /// Accounts whose state is an Ethereum token MPT root (`VkDesc::EvmAccount`), settled by
+    /// `Weth9BlockCircuit` zero-knowledge proofs or direct MPT transition steps.
+    pub evm_accounts: BTreeMap<Root, EvmAccountKept>,
+    /// Admitted Lean-emitted `Weth9BlockCircuit` circuits keyed by `LoadedSlabCircuit::digest50`.
+    pub evm_circuits: BTreeMap<Digest, Arc<LoadedSlabCircuit>>,
     /// The accounts whose verifier can be replaced, and the state that the root of each opens to.
     pub cells: BTreeMap<Root, Evolving>,
     /// The intents that no batch has filled so far, by their notes' commitments. What they ask is with whoever makes and checks batches, and not here: a
@@ -954,7 +1037,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, notes, leaves: vec![], spent: vec![], records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let s = DeskState { agents: m.genesis_agent.iter().map(|g| g.first()).collect::<Result<_, _>>()?, ..s };
         s.holds(env)?;
@@ -1001,6 +1084,23 @@ impl DeskState {
         };
         if !self.contracts.iter().all(is) {
             return Err("a contract is not the ledger's".into());
+        }
+        let is_kernel = |(k, (t, c)): (&Root, &(KernelTerms, KernelContract))| {
+            c.commitment(t).ok().is_some_and(|com| {
+                self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::KernelBounty(*t))) && v.commitment == wide(&short(&com)))
+            })
+        };
+        if !self.kernel_contracts.iter().all(is_kernel) {
+            return Err("a kernel contract is not the ledger's".into());
+        }
+        let is_evm = |(k, e): (&Root, &EvmAccountKept)| {
+            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| {
+                v.vk == wide(&vk_of(&VkDesc::EvmAccount(Box::new(e.terms))))
+                    && v.commitment == wide(&short(&e.commitment()))
+            })
+        };
+        if !self.evm_accounts.iter().all(is_evm) {
+            return Err("an Ethereum-state account is not the ledger's".into());
         }
         let is = |(k, c): (&Root, &Evolving)| {
             self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::Agile(Box::new(c.terms.clone())))) && v.commitment == wide(&short(&c.held.commitment())))
@@ -1061,6 +1161,16 @@ impl DeskState {
         Some(Place { instance: env.instance, epoch: env.shares.epoch_of(self.seq), seq: self.seq, inbox_chain: self.inbox_chain, tip: self.tip.block(slot)?, trail: self.trail })
     }
 
+    /// JSON view of live `VkDesc::EvmAccount` Ethereum-state accounts and admitted `Weth9BlockCircuit` digests.
+    pub fn evm_view(&self) -> Value {
+        json!({
+            "slot": dec(self.ledger.slot),
+            "seq": dec(self.seq),
+            "accounts": self.evm_accounts.iter().map(|(k, e)| e.view(k, &self.ledger)).collect::<Vec<_>>(),
+            "admittedCircuits": self.evm_circuits.keys().map(hex::encode).collect::<Vec<_>>(),
+        })
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = BinWriter::new();
         w.u64(self.seq);
@@ -1116,6 +1226,21 @@ impl DeskState {
             w.root(k);
             write_bounty_terms(&mut w, t);
             write_contract(&mut w, c);
+        }
+        w.u32(self.kernel_contracts.len() as u32);
+        for (k, (t, c)) in &self.kernel_contracts {
+            w.root(k);
+            write_kernel_bounty_terms(&mut w, t);
+            write_kernel_contract(&mut w, c);
+        }
+        w.u32(self.evm_accounts.len() as u32);
+        for (k, e) in &self.evm_accounts {
+            w.root(k);
+            e.write(&mut w);
+        }
+        w.u32(self.evm_circuits.len() as u32);
+        for c in self.evm_circuits.values() {
+            w.bytes(c.source_bytes());
         }
         w.u32(self.cells.len() as u32);
         for (k, c) in &self.cells {
@@ -1189,6 +1314,15 @@ impl DeskState {
             let children = (0..r.u32()?).map(|_| Some((r.u32()?, Kept::read(&mut r)?))).collect::<Option<_>>()?;
             let below = below::Kept::read_all(&mut r)?;
             let contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_bounty_terms(&mut r)?, read_contract(&mut r)?)))).collect::<Option<_>>()?;
+            let kernel_contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_kernel_bounty_terms(&mut r)?, read_kernel_contract(&mut r)?)))).collect::<Option<_>>()?;
+            let evm_accounts = (0..r.u32()?).map(|_| Some((r.root()?, EvmAccountKept::read(&mut r)?))).collect::<Option<_>>()?;
+            let evm_circuits = (0..r.u32()?)
+                .map(|_| {
+                    let raw = r.slice(MOST_EVM_SLCL)?;
+                    let c = load_evm_circuit(raw).ok()?;
+                    Some((*c.digest50(), Arc::new(c)))
+                })
+                .collect::<Option<_>>()?;
             let cells = (0..r.u32()?)
                 .map(|_| {
                     let (k, mut b) = (r.root()?, r.slice(MOST_VERIFIER)?);
@@ -1218,10 +1352,10 @@ impl DeskState {
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
             let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, cells, trades, seats, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, below, contracts, cells, window, cleared, seats, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, pool, parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, notes: None, leaves: vec![], spent: vec![], records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, cleared, seats, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent)), Some(p)) = (parts, &env.pool) {
             s.notes = Some(Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?);
             (s.leaves, s.spent) = (leaves, spent);
@@ -1779,6 +1913,37 @@ impl Work {
                 let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
+            MempoolAction::LandNote { note, fee, record, memo, salt } => {
+                let (b, n) = note_box(env, note, *fee, *memo)?;
+                if let Some(r) = record {
+                    if !r.sized() || decode_hex_exact::<32>("commitment_hex", &r.commitment_hex)? != b.note
+                        || !b.matches_memo(&unhex("ciphertext_hex", &r.ciphertext_hex)?, &decode_hex_exact("body_hex", &r.body_hex)?)
+                    {
+                        return Err("record does not match the invoice".into());
+                    }
+                } else if b.memo != [0; 32] {
+                    return Err("the invoice requires a memo".into());
+                }
+                let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
+                let there = self.batch.ledger().get(&at);
+                if there.map_or(0, |a| net(&a.holds(), NATIVE)) < i128::from(takes) {
+                    return Err("the box of this note has less than the note and the fee".into());
+                }
+                // What came before there was an account is at its address, and is the account's once it is made.
+                if there.and_then(Account::as_vk).is_none() {
+                    self.batch.create(b.vk(), None, b.commitment(), 0).map_err(why)?;
+                }
+                let nonce = vk_account(self.batch.ledger(), &at)?.nonce;
+                if *salt != amm::shield_salt(&[n], nonce) {
+                    return Err("the transaction salt does not open the note".into());
+                }
+                let (salt, keys) = (*salt, vec![at, b.notes]);
+                let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
+                let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
+                self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
+                self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({ "commitment": hex::encode(b.note) }))
+            }
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
@@ -1794,7 +1959,9 @@ impl Work {
                     // The kinds that run as they come. What waits for the batch's end is signed for an account as it was.
                     Some(
                         a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
-                        | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. } | MempoolAction::Shield { .. }),
+                        | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. }
+                        | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
+                        | MempoolAction::Shield { .. }),
                     ) => self.act(env, a, beside),
                     Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
                 }
@@ -2025,6 +2192,202 @@ impl Work {
                 self.run(&Transaction { salt: *salt, legs, ..Transaction::default() }, [proof].into_iter().chain(shown).collect())?;
                 Ok(json!({ "prize": dec(gain.unsigned_abs()) }))
             }
+            MempoolAction::KernelBountyCreate { terms_hex, slbc_hex, slrn_hex } => {
+                let raw = unhex("a kernel contract's terms", terms_hex)?;
+                let mut r = BinReader::new(&raw);
+                let terms = read_kernel_bounty_terms(&mut r).filter(|_| r.is_empty()).ok_or("not a kernel contract's terms")?;
+                if !terms.fits() {
+                    return Err("invalid kernel bounty terms".into());
+                }
+                let first = KernelContract::new(unhex("slbc_hex", slbc_hex)?, unhex("slrn_hex", slrn_hex)?);
+                first.direct(&terms)?;
+                let (desc, floor) = (VkDesc::KernelBounty(terms), short(&terms.floor_digest()));
+                let vk = vk_of(&desc);
+                self.register(vk);
+                let key = self.batch.create(vk, Some(floor), short(&first.commitment(&terms)?), 0).map_err(why)?;
+                self.proofs.push(Proof::Floor { desc, admission: None });
+                self.state.kernel_contracts.insert(key, (terms, first));
+                Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
+            }
+            MempoolAction::KernelBountyFund { address_hex, salt, principal, bounty, fee, from, from_new_commitment, auth_hex, signer_pubkey_hex } => {
+                let gone = principal.checked_add(*bounty).and_then(|n| n.checked_add(*fee)).ok_or("an amount")?;
+                let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
+                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Fund { principal: *principal, bounty: *bounty }, *salt, KernelPayout::Above, None)?;
+                let legs = vec![leg(*from, *from_new_commitment, -signed(gone)?, (NATIVE, 0), auth), theirs];
+                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([proof]).collect())?;
+                none
+            }
+            MempoolAction::KernelBountyPay { address_hex, to_hex, lamports, signature_hex } => {
+                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
+                let sig = decode_hex_exact("signature_hex", signature_hex)?;
+                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Pay { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
+                let exits = vec![Crossing::value(key_of(&decode_hex_exact("to_hex", to_hex)?), *lamports)];
+                self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                none
+            }
+            MempoolAction::KernelBountyRefund { address_hex, to_hex, lamports, signature_hex } => {
+                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
+                let sig = decode_hex_exact("signature_hex", signature_hex)?;
+                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Refund { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
+                let exits = vec![Crossing::value(key_of(&decode_hex_exact("to_hex", to_hex)?), *lamports)];
+                self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                none
+            }
+            MempoolAction::KernelBountyImprove { address_hex, salt, slbc_hex, slrn_hex, certificate_hex, finder_hex, to, to_new_commitment, auth_hex, signer_pubkey_hex } => {
+                let finder = decode_hex_exact("finder_hex", finder_hex)?;
+                let action = KernelMove::Improve {
+                    slbc: unhex("slbc_hex", slbc_hex)?,
+                    slrn: unhex("slrn_hex", slrn_hex)?,
+                    certificate: unhex("certificate_hex", certificate_hex)?,
+                    finder,
+                };
+                match *to {
+                    Some(to_key) => {
+                        let auth_s = auth_hex.as_deref().ok_or("missing auth_hex for L2 finder payout")?;
+                        let (auth, shown) = authority(auth_s, signer_pubkey_hex.as_deref())?;
+                        let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Here(to_key), None)?;
+                        let legs = vec![theirs, leg(to_key, to_new_commitment.unwrap_or(PLAIN), -gain, (NATIVE, 0), auth)];
+                        self.run(&Transaction { salt: *salt, legs, ..Transaction::default() }, [proof].into_iter().chain(shown).collect())?;
+                        Ok(json!({ "prize": dec(gain.unsigned_abs()), "finder": hex::encode(finder) }))
+                    }
+                    None => {
+                        let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Above, None)?;
+                        let prize = gain.unsigned_abs();
+                        let exits = if prize > 0 { vec![Crossing::value(key_of(&finder), prize)] } else { vec![] };
+                        self.run(&Transaction { salt: *salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                        Ok(json!({ "prize": dec(prize), "finder": hex::encode(finder) }))
+                    }
+                }
+            }
+            MempoolAction::EvmAccountCreate { terms_hex, initial_supply_hex, initial_root_hex, circuit_slcl_hex, number } => {
+                let terms = evm_vk_account::Terms::from_bytes(&unhex("terms_hex", terms_hex)?).ok_or("not valid EVM account terms")?;
+                let mut admitted_digest: Option<Digest> = None;
+                if let Some(slcl_hex) = circuit_slcl_hex {
+                    if self.state.evm_circuits.len() >= MOST_EVM_CIRCUITS {
+                        return Err("the network keeps no more EVM circuits".into());
+                    }
+                    let circuit = load_evm_circuit(&unhex("circuit_slcl_hex", slcl_hex)?)?;
+                    if circuit.pub_io_len() != 17 {
+                        return Err("Weth9BlockCircuit must expose exactly 17 public words".into());
+                    }
+                    let d = *circuit.digest50();
+                    if terms.circuit != Some(d) {
+                        return Err("the account terms do not pin this circuit".into());
+                    }
+                    self.state.evm_circuits.insert(d, Arc::new(circuit));
+                    admitted_digest = Some(d);
+                }
+                let (root, vault) = if let Some(root_hex) = initial_root_hex {
+                    (decode_hex_exact::<32>("initial_root_hex", root_hex)?, None)
+                } else {
+                    let supply = match initial_supply_hex {
+                        Some(h) => decode_hex_exact::<32>("initial_supply_hex", h)?,
+                        None => [0u8; 32],
+                    };
+                    let v = EvmVault::new(terms, supply).map_err(|e| format!("evm vault init: {e:?}"))?;
+                    (v.root(), Some(v))
+                };
+                let kept = EvmAccountKept { terms, root, seq: 0, vault };
+                let desc = VkDesc::EvmAccount(Box::new(terms));
+                let vk = vk_of(&desc);
+                self.register(vk);
+                let key = self.batch.create(vk, None, short(&kept.commitment()), *number).map_err(why)?;
+                self.state.evm_accounts.insert(key, kept);
+                Ok(json!({
+                    "address_hex": hex::encode(address_of(&key)),
+                    "account": key,
+                    "vk_hex": hex::encode(terms.vk()),
+                    "root_hex": hex::encode(root),
+                    "circuit_digest_hex": admitted_digest.map(hex::encode),
+                }))
+            }
+            MempoolAction::EvmAccountStep { account, salt, fee, moved, after_root_hex, evm_proof_hex, payer, pool_spend } => {
+                let kept = self.state.evm_accounts.get(account).cloned().ok_or("no such EVM account")?;
+                let after_root: [u8; 32] = decode_hex_exact("after_root_hex", after_root_hex)?;
+                let evm_proof = EvmProof::from_bytes(&unhex("evm_proof_hex", evm_proof_hex)?).ok_or("malformed evm_proof_hex")?;
+                let next_seq = kept.seq.checked_add(1).ok_or("evm account sequence overflow")?;
+                let mut keys = Vec::with_capacity(3);
+                if let Some(p) = payer {
+                    keys.push(p.account);
+                }
+                keys.push(*account);
+                if pool_spend.is_some() {
+                    let pool = env.pool.as_ref().ok_or("no shielded account")?;
+                    keys.push(pool.notes);
+                }
+                let tx = tx_of(salt, &[], keys.iter().copied());
+                let mut legs = Vec::with_capacity(keys.len());
+                let mut proofs = Vec::with_capacity(keys.len());
+                if let Some(p) = payer {
+                    let signer = decode_hex_exact::<32>("signer_pubkey_hex", &p.signer_pubkey_hex)?;
+                    let sig = decode_hex_exact::<64>("signature_hex", &p.signature_hex)?;
+                    let (l_delta, tok) = if kept.terms.asset == NATIVE {
+                        (p.amount_delta.checked_sub(signed(*fee)?).ok_or("payer lamports delta")?, (NATIVE, 0))
+                    } else {
+                        (p.lamports_delta.checked_sub(signed(*fee)?).ok_or("payer lamports delta")?, (kept.terms.asset, p.amount_delta))
+                    };
+                    legs.push(leg(p.account, p.new_commitment, l_delta, tok, Auth::Claimed));
+                    proofs.push(Proof::Signed { desc: VkDesc::Signer(signer), signature: sig });
+                }
+                let after_com = short(&kept.terms.commit(&after_root, next_seq));
+                let evm_acc = vk_account(self.batch.ledger(), account)?;
+                let evm_leg_st = panzk_zkvm::solana_squared::LegStatement {
+                    tx: wide(&tx),
+                    key: wide(account),
+                    nonce: evm_acc.nonce,
+                    slot: self.slot(),
+                    before: wide(&short(&kept.commitment())),
+                    after: wide(&after_com),
+                    deltas: vec![panzk_zkvm::solana_squared::Delta { asset: kept.terms.asset, delta: *moved }],
+                };
+                let mut circuits = env.world.evm_circuits.clone();
+                for (k, c) in &self.state.evm_circuits {
+                    circuits.entry(*k).or_insert_with(|| c.clone());
+                }
+                let ran = evm_proof
+                    .check_with_circuits(&kept.terms, &evm_leg_st, None, &circuits, &|d| wide(&short(d)))
+                    .map_err(|e| format!("evm account proof refused: {e:?}"))?;
+                if ran.root != after_root {
+                    return Err("after_root_hex does not match verified EVM state root".into());
+                }
+                let (evm_l, evm_tok) = if kept.terms.asset == NATIVE { (*moved, (NATIVE, 0)) } else { (0, (kept.terms.asset, *moved)) };
+                legs.push(leg(*account, after_com, evm_l, evm_tok, Auth::Claimed));
+                proofs.push(Proof::EvmAccount(Box::new(EvmAccountLeg { terms: kept.terms, proof: evm_proof.clone() })));
+                if let Some(ps) = pool_spend {
+                    if kept.terms.asset != NATIVE {
+                        return Err("DRGPOOL5 Op::Pay leg settles NATIVE lamports".into());
+                    }
+                    let pool = env.pool.as_ref().ok_or("no shielded account")?;
+                    let note_pays = NotePays {
+                        spend_wire_hex: ps.spend_wire_hex.clone(),
+                        change: ps.change.clone(),
+                        admission_hex: ps.admission_hex.clone(),
+                    };
+                    let (pool_com, pool_proof) = self.from_note(env, &note_pays, ps.out, *salt, Opening { exits: vec![], keys })?;
+                    legs.push(leg(pool.notes, pool_com, -signed(ps.out)?, (pool.shielded.asset, 0), Auth::Claimed));
+                    proofs.push(pool_proof);
+                }
+                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
+                let mut next_kept = kept;
+                next_kept.root = after_root;
+                next_kept.seq = next_seq;
+                if let Some(v) = next_kept.vault.take() {
+                    let xfers = match &evm_proof.zk {
+                        Some(zk) => evm_vk_account::decode_posted(&zk.posted).ok(),
+                        None => Some(evm_proof.step.transfers.clone()),
+                    };
+                    next_kept.vault = xfers.and_then(|ts| v.follow(&ts).ok());
+                }
+                self.state.evm_accounts.insert(*account, next_kept);
+                Ok(json!({
+                    "seq": dec(next_seq),
+                    "root_hex": hex::encode(after_root),
+                    "moved": moved.to_string(),
+                    "zk": evm_proof.zk.is_some(),
+                }))
+            }
             MempoolAction::AgentCreate { terms_hex, mind_hex, number, brain } => {
                 let terms = agent::Terms::from_bytes(&unhex("an agent's terms", terms_hex)?).filter(agent::Terms::fits).ok_or("not an agent's terms")?;
                 let first = Agent::new(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?);
@@ -2112,6 +2475,17 @@ impl Work {
         let leg = leg(key, short(&after.commitment()), gain, (NATIVE, 0), Auth::Claimed);
         self.state.contracts.insert(key, (terms, after));
         Ok((leg, Proof::Bounty(Box::new(BountyLeg { terms, before, action })), gain))
+    }
+
+    /// The leg by which the `(SLBC, SLRN)` kernel bounty contract at `address` makes `action`, its proof, and lamports gained.
+    fn kernel_contract(&mut self, address: &str, action: KernelMove, salt: Root, payout: KernelPayout, signature: Option<[u8; 64]>) -> Result<(StepLeg, Proof, i64), String> {
+        let key = key_of(&decode_hex_exact("address_hex", address)?);
+        let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
+        let (after, gain, _) = before.after(&terms, &action)?;
+        let gain = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+        let leg = leg(key, short(&after.commitment(&terms)?), gain, (NATIVE, 0), Auth::Claimed);
+        self.state.kernel_contracts.insert(key, (terms, after));
+        Ok((leg, Proof::KernelBounty(Box::new(KernelLeg { terms, before, action, salt, payout, signature })), gain))
     }
 
     /// Make a move of the agent at `me`, in a transaction with the accounts that the move is with: `with`, or another agent that a letter is for.
@@ -2390,14 +2764,26 @@ fn circuit_of(code_hex: &str) -> Result<Digest, String> {
     Ok(digest50_framed(b"panzk.vk-refine.circuit", &[&unhex("a circuit's code", code_hex)?]))
 }
 
+/// The box that pays for `note` and `fee` in this ledger's account of notes, and the note.
+fn note_box(env: &Env, note: &PaidNote, fee: u64, memo: Hash) -> Result<(NoteBox, DrgPool5Note), String> {
+    let p = env.pool.as_ref().ok_or("no shielded account")?;
+    if note.asset != NATIVE {
+        return Err("a box is of lamports".into());
+    }
+    let n = note.note()?;
+    Ok((NoteBox { notes: p.notes, note: n.commitment(), lamports: n.amount, fee, memo }, n))
+}
+
 /// The records of notes that come with an action.
 fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     match a {
         MempoolAction::FlowCurveOrder { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
         MempoolAction::Shield { records, .. } => records.iter().collect(),
+        MempoolAction::LandNote { record, .. } => record.iter().collect(),
         MempoolAction::ShieldedRenew { kept, .. } | MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
+        MempoolAction::EvmAccountStep { pool_spend: Some(ps), .. } => ps.change.iter().collect(),
         _ => vec![],
     }
 }
@@ -2479,13 +2865,26 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::Market { act } => markets::touches(env, act),
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::Shield { from, .. } => vec![*from],
+        MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
         MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
-        MempoolAction::TreasuryPay { address_hex, .. } | MempoolAction::TreasuryUpgrade { address_hex, .. } | MempoolAction::BountyPay { address_hex, .. } => {
+        MempoolAction::TreasuryPay { address_hex, .. }
+        | MempoolAction::TreasuryUpgrade { address_hex, .. }
+        | MempoolAction::BountyPay { address_hex, .. }
+        | MempoolAction::KernelBountyPay { address_hex, .. }
+        | MempoolAction::KernelBountyRefund { address_hex, .. } => {
             address(address_hex).into_iter().collect()
         }
         MempoolAction::AgileMove { address_hex, other, .. } => address(address_hex).into_iter().chain(*other).collect(),
-        MempoolAction::BountyFund { address_hex, from: k, .. } | MempoolAction::BountyImprove { address_hex, to: k, .. } => {
+        MempoolAction::BountyFund { address_hex, from: k, .. }
+        | MempoolAction::BountyImprove { address_hex, to: k, .. }
+        | MempoolAction::KernelBountyFund { address_hex, from: k, .. } => {
             address(address_hex).into_iter().chain([*k]).collect()
+        }
+        MempoolAction::KernelBountyImprove { address_hex, to, .. } => {
+            address(address_hex).into_iter().chain(*to).collect()
+        }
+        MempoolAction::EvmAccountStep { account, payer, .. } => {
+            std::iter::once(*account).chain(payer.iter().map(|p| p.account)).collect()
         }
         _ => vec![],
     }
@@ -2510,6 +2909,9 @@ fn draws(env: &mut Env, state: &mut DeskState) -> Result<(), String> {
     }
     for (key, b) in &state.brains {
         env.world.agents.brains.entry(*key).or_insert_with(|| b.clone());
+    }
+    for (key, c) in &state.evm_circuits {
+        env.world.evm_circuits.entry(*key).or_insert_with(|| c.clone());
     }
     Ok(())
 }
@@ -2539,7 +2941,7 @@ impl Draft {
         state.records = BatchNotes::default();
         draws(env, &mut state)?;
         if let Some(m) = &mut state.markets {
-            crate::claims::follow(env, m, &state.ledger)?;
+            crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
         let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), l1_sealed: vec![], unsigned: None };
@@ -2616,8 +3018,11 @@ impl Draft {
             MempoolAction::FlowCurveOrder { .. } | MempoolAction::SealedGgEnvelope { .. } => 0,
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
             MempoolAction::Shield { notes, fee, .. } => notes.iter().fold(*fee, |s, n| s.saturating_add(if n.asset == NATIVE { n.amount } else { self.worth(n.amount) })),
+            MempoolAction::LandNote { note, fee, .. } => note.amount.saturating_add(*fee),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
-            MempoolAction::BountyPay { lamports, .. } => *lamports,
+            MempoolAction::BountyPay { lamports, .. }
+            | MempoolAction::KernelBountyPay { lamports, .. }
+            | MempoolAction::KernelBountyRefund { lamports, .. } => *lamports,
             MempoolAction::SettleBelow(s) => s.entries.iter().fold(s.fee, |n, e| n.saturating_add(e.lamports)),
             MempoolAction::TreasuryPay { payouts, .. } => payouts.iter().fold(0, |s, p| s.saturating_add(p.1)),
             MempoolAction::Market { act: MarketAct::Order { sell, amount, fee, .. } } => (if *sell { self.worth(*amount) } else { *amount }).saturating_add(*fee),
@@ -2941,17 +3346,24 @@ impl Draft {
     fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], demand: &AggregateExcessDemand) -> Result<Option<FlowClear>, String> {
         let (notes, pool) = self.w.state.notes.clone().zip(self.w.state.pool).ok_or("no shielded account")?;
         let clears = FlowClear::candidates(&p.ladder, demand);
-        // What the pool pays for the grains that cross at `c`, where it pays the batch's price.
-        let pays = |c: &FlowClear| -> Option<(Option<Ask>, Option<u64>)> {
-            let Some(ask) = amm::flow_ask(c, c.bought(demand), c.sold(demand)).ok()? else { return Some((None, None)) };
-            let paid = *fission::run(&p.amm, &pool, &[ask]).ok()?.0.paid.first()?;
-            (paid >= ask.least).then_some((Some(ask), Some(paid)))
+        let dl_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e, _)| e.dark_ladder_key.asset == p.shielded.asset);
+        // What the pool or resting `DarkLadder` pays for the grains that cross at `c`, where it pays the batch's price.
+        let pays = |c: &FlowClear| -> Option<(Option<Ask>, Option<u64>, bool)> {
+            let Some(ask) = amm::flow_ask(c, c.bought(demand), c.sold(demand)).ok()? else { return Some((None, None, false)) };
+            let pool_paid = fission::run(&p.amm, &pool, &[ask]).ok().and_then(|(o, _)| o.paid.first().copied()).filter(|paid| *paid >= ask.least);
+            let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, ask)).map(|(_, paid, ..)| paid);
+            match (ladder_paid, pool_paid) {
+                (Some(lp), Some(pp)) if lp >= pp => Some((Some(ask), Some(lp), true)),
+                (Some(lp), None) => Some((Some(ask), Some(lp), true)),
+                (_, Some(pp)) => Some((Some(ask), Some(pp), false)),
+                (None, None) => None,
+            }
         };
         let paid = match &public.flow_paid_hex {
             Some(h) => FlowPaid::from_bytes(&unhex("flow_paid_hex", h)?).ok_or("not how orders are paid")?,
             None if prove => {
                 let caps = of.iter().map(|i| env.flow_caps.get(&self.swaps[*i].spend.made[0]).map(|c| c.0.clone())).collect::<Option<Vec<_>>>();
-                let (Some(caps), Some((clear, (_, pool_paid)))) = (caps, clears.iter().find_map(|c| Some((*c, pays(c)?)))) else { return Ok(None) };
+                let (Some(caps), Some((clear, (_, pool_paid, _)))) = (caps, clears.iter().find_map(|c| Some((*c, pays(c)?)))) else { return Ok(None) };
                 let seed = env.seed(b"flow", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
                 FlowPaid::prove(&p.shielded, &notes.scope(), clear, &caps, pool_paid, env.profile(), seed)?
             }
@@ -2963,7 +3375,7 @@ impl Draft {
         if !clears.contains(&clear) || into + clear.sold(demand) != out + clear.bought(demand) {
             return Err("orders that are not paid as their sums say".into());
         }
-        let (ask, pool_paid) = pays(&clear).ok_or("a pool that does not pay the batch's price")?;
+        let (ask, pool_paid, use_ladder) = pays(&clear).ok_or("a pool that does not pay the batch's price")?;
         if paid.pool_paid != pool_paid {
             return Err("the pool pays something else".into());
         }
@@ -2977,17 +3389,34 @@ impl Draft {
         let salt = [self.w.state.seq, FLOW_SALT, 0, 0];
         let mut legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
         let mut proofs = vec![Proof::Shielded(Box::new(m.leg))];
+        let mut tx_fee = 0u64;
         if let Some(ask) = ask {
-            let o = if prove {
-                let seed = env.seed(b"flow pool", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
-                let (o, l) = fission::prove(&p.amm, &pool, &[ask], env.profile(), seed).map_err(why)?;
-                proofs.push(Proof::FissionedPool(Box::new(l)));
-                o
+            if use_ladder {
+                let (me, markets_state) = env.markets.as_ref().zip(self.w.state.markets.as_mut()).ok_or("no dark ladder venue")?;
+                let (after_dl, paid_dl, surplus_fee, dl_leg, dl_res) =
+                    markets::clear_dark_ladder_for_flow_ask(me, &markets_state.dark_ladder, ask).ok_or("dark ladder did not clear flow residual")?;
+                let (dl_lamports, dl_tokens) = if ask.sell {
+                    (-signed(paid_dl)?, signed(ask.amount)?)
+                } else {
+                    (signed(ask.amount - surplus_fee)?, -signed(paid_dl)?)
+                };
+                legs.push(leg(me.dark_ladder, short(&vault_commitment(&after_dl)), dl_lamports, (asset, dl_tokens), Auth::Claimed));
+                proofs.push(Proof::DarkLadder(Box::new(dl_leg)));
+                markets_state.dark_ladder = after_dl;
+                markets_state.dark_ladder_last = Some((self.w.state.seq, dl_res));
+                tx_fee = surplus_fee;
             } else {
-                fission::run(&p.amm, &pool, &[ask]).map_err(why)?.0
-            };
-            legs.push(leg(p.pool, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
-            self.w.state.pool = Some(o.after);
+                let o = if prove {
+                    let seed = env.seed(b"flow pool", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
+                    let (o, l) = fission::prove(&p.amm, &pool, &[ask], env.profile(), seed).map_err(why)?;
+                    proofs.push(Proof::FissionedPool(Box::new(l)));
+                    o
+                } else {
+                    fission::run(&p.amm, &pool, &[ask]).map_err(why)?.0
+                };
+                legs.push(leg(p.pool, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
+                self.w.state.pool = Some(o.after);
+            }
         }
         // An owner finds both of its notes by one record: they have one salt.
         let (mut records, mut clean) = (Vec::new(), true);
@@ -3006,7 +3435,7 @@ impl Draft {
         }
         self.w.notes_made(env, m.after, cms, records, clean);
         self.w.spent(&p.shielded, nfs);
-        self.w.run(&Transaction { salt, legs, ..Transaction::default() }, proofs)?;
+        self.w.run(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
         self.flow_paid = made_here;
         Ok(Some(clear))
     }
@@ -3182,22 +3611,28 @@ impl Draft {
                     bounty_account,
                     submitter_owner,
                     slbc_bytes,
+                    slrn_bytes,
                     ratchet_cert_bytes,
                     ..
                 } => {
-                    let to = key_of(&submitter_owner);
-                    let to_com = vk_account(self.w.batch.ledger(), &to)
-                        .ok()
-                        .and_then(|v| narrow(&v.commitment))
-                        .unwrap_or(PLAIN);
-                    let act = MempoolAction::BountyImprove {
+                    let h = *blake3::Hasher::new_derive_key("solana-squared.kernel-bounty-open/v1")
+                        .update(&self.w.state.seq.to_le_bytes())
+                        .update(&bounty_account)
+                        .update(&submitter_owner)
+                        .update(&ratchet_cert_bytes)
+                        .finalize()
+                        .as_bytes();
+                    let salt = std::array::from_fn(|i| u64::from_le_bytes(h[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+                    let act = MempoolAction::KernelBountyImprove {
                         address_hex: hex::encode(bounty_account),
-                        salt: [self.w.state.seq, 0x51bc, 0, 0],
-                        next_circuit_code_hex: hex::encode(slbc_bytes),
-                        zolean_cert_hex: hex::encode(ratchet_cert_bytes),
-                        to,
-                        to_new_commitment: to_com,
-                        auth_hex: String::new(),
+                        salt,
+                        slbc_hex: hex::encode(slbc_bytes),
+                        slrn_hex: hex::encode(slrn_bytes),
+                        certificate_hex: hex::encode(ratchet_cert_bytes),
+                        finder_hex: hex::encode(submitter_owner),
+                        to: None,
+                        to_new_commitment: None,
+                        auth_hex: None,
                         signer_pubkey_hex: None,
                     };
                     self.w = tried(env, &self.w, |env, w| w.act(env, &act, Beside::default()))?.0;
@@ -3305,6 +3740,9 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
         env.shows(alone.batch.claims(), &alone.proofs)?;
+        for (k, c) in &alone.state.evm_circuits {
+            env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
+        }
         alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
         all_shown(env, alone.batch.claims(), &alone.proofs)
     };
@@ -3313,6 +3751,9 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
     env.takes()?;
     let mut next = w.clone();
     let r = f(env, &mut next)?;
+    for (k, c) in &next.state.evm_circuits {
+        env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
+    }
     next.fits(env)?;
     Ok((next, r))
 }
@@ -3775,9 +4216,12 @@ mod tests {
             // Whoever has the data has the accounts that the batch changed, as the state has them.
             let accounts = accounts_of(&a.data).unwrap();
             assert!(accounts.iter().all(|(k, h)| a.after.svm.get(k) == Some(h) || a.exits.iter().any(|x| x.recipient == *k && x.data == h.digest())));
-            // The claims of the batch have their proofs.
-            self.member.prepare(a.batch.claims().iter().zip(&a.proofs)).unwrap();
-            assert!(self.member.with_tables(&read, |env| stripped(&env.world, &env.of, a.batch.claims(), &a.proofs)).unwrap().is_empty());
+            // The claims of the batch have their proofs, as the others read them: each is of the kind that was written, and writes itself again.
+            let written: Vec<Vec<u8>> = a.proofs.iter().map(|p| crate::wire::encode_claim_proof(p).unwrap()).collect();
+            let proofs: Vec<Proof> = written.iter().map(|b| crate::wire::decode_claim_proof(b).expect("a proof that reads back")).collect();
+            assert!(proofs.iter().zip(&written).all(|(p, b)| crate::wire::encode_claim_proof(p).unwrap() == *b));
+            self.member.prepare(a.batch.claims().iter().zip(&proofs)).unwrap();
+            assert!(self.member.with_tables(&read, |env| stripped(&env.world, &env.of, a.batch.claims(), &proofs)).unwrap().is_empty());
             self.state = a.after.clone();
             self.records.extend(a.after.records.pool.clone());
             a
@@ -3846,6 +4290,43 @@ mod tests {
             Err(e) => e,
         };
         assert!(why.contains("the vault's own address"), "{why}");
+    }
+
+    /// What L1 deposits to a note's box becomes that note by an action that nobody signs, once, for the fee in the box's address. The account need not be there before.
+    #[test]
+    fn a_box_lands_its_note_and_nobody_signs() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let (note, fee) = (DrgPool5Note::standard([0; 32], SOL, [0x21; 32], [0x43; 24]), 5_000);
+        let b = NoteBox { notes: t.member.pool.as_ref().unwrap().notes, note: note.commitment(), lamports: SOL, fee, memo: [0; 32] };
+        let land = |fee| MempoolAction::LandNote {
+            salt: amm::shield_salt(&[note], 0), memo: b.memo,
+            note: PaidNote { asset: 0, amount: SOL, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }, fee, record: None,
+        };
+        let finds = |t: &Two| t.state.notes.as_ref().unwrap().find(&b.note);
+        let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+        assert!(t.batch(&begins, vec![land(fee)], &[]).results[0].is_err());
+        t.batch(&[(address_of(&b.address()), SOL + fee)], vec![], &[]);
+        assert_eq!(finds(&t), None);
+        // Another fee is another box, which has nothing.
+        let mut wrong_salt = land(fee);
+        let MempoolAction::LandNote { salt, .. } = &mut wrong_salt else { unreachable!() };
+        salt[0] ^= 1;
+        let mut missing_memo = land(fee);
+        let MempoolAction::LandNote { memo, .. } = &mut missing_memo else { unreachable!() };
+        memo[0] = 1;
+        let bad = t.batch(&[], vec![wrong_salt, missing_memo], &[]);
+        assert!(bad.results[0].as_ref().is_err_and(|e| e.contains("salt")), "{:?}", bad.results);
+        assert!(bad.results[1].as_ref().is_err_and(|e| e.contains("memo")), "{:?}", bad.results);
+        let a = t.batch(&[], vec![land(fee + 1), land(fee)], &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true], "{:?}", a.results);
+        assert!(finds(&t).is_some());
+        assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), 0);
+        assert!(t.batch(&[], vec![land(fee)], &[]).results[0].is_err());
     }
 
     /// A change of key and the payment that the next key signs are one action, on a vault whose batches Solana checks by proof: both are in the batch, without a claim, or neither. Afterwards the
@@ -4695,6 +5176,444 @@ mod tests {
         let mut other = t.state.clone();
         other.pool.as_mut().unwrap().fees += 1;
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
+    }
+
+    /// End-to-end sealed `ZoleanSupercompilerBounty` envelope opened in a live node batch:
+    /// creates & funds a `(SLBC, SLRN)` `KernelContract` (`c*a + c*b`), supercompiles it to `c*(a+b)`,
+    /// seals with `bounty_hunter::seal` into a `SingleUseTicketEnvelope`, opens via GGM ticket releases
+    /// into Phase 3 (`run_opened_ggm_bytes`), upgrades the live contract, verifies `Proof::KernelBounty`
+    /// across wire round-trip and `stripped()`, and pays `prize` to `finder` via L1 exit.
+    #[test]
+    fn sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch() {
+        use panzk_zkvm::solana_squared::bounty::{KernelMove, KernelTerms};
+        use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal, supercompile_slbc_slrn};
+        use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, Setup, open_single_use_ticket, verify_all_ticket_columns};
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+
+        // `x = c * a + c * b` on words `c, a, b, lo, hi, lo, hi, x`.
+        let u = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let form = |ts: &[(u32, bool)]| {
+            let terms = ts.iter().flat_map(|(w, d)| [&w.to_le_bytes()[..], if *d { &[1, 1] } else { &[0, 0] }].concat());
+            [vec![0; 8], u(&[ts.len() as u32]), terms.collect()].concat()
+        };
+        let bare = |w: u32| form(&[(w, false)]);
+        let sum = [form(&[(5, true), (7, true)]), form(&[(3, true), (7, true)]), form(&[(3, true), (5, true), (3, false), (5, false), (7, true), (7, false)])].concat();
+        let muls: Vec<u8> = [0, 1, 3, 4, 0, 2, 5, 6].into_iter().flat_map(bare).collect();
+        let old_slbc = [b"SLBC".to_vec(), u(&[1, 8, 4, 1, 2, 0, 0]), u(&[0, 1, 2, 7]), sum, muls].concat();
+        let old_slrn = [b"SLRN".to_vec(), u(&[1, 3, 0, 0, 1, 1, 2, 2, 3, 5, 3, 4, 0, 5, 5, 6, 1, 12, 7, 0])].concat();
+
+        let sponsor = SigningKey::from_bytes(&[0x41; 32]);
+        let owner = SigningKey::from_bytes(&[0x42; 32]);
+        let sponsor_pk = sponsor.verifying_key().to_bytes();
+        let owner_pk = owner.verifying_key().to_bytes();
+        let sponsor_vk = vk_of(&VkDesc::Signer(sponsor_pk));
+        let sponsor_acc = home_of(&sponsor_vk, None, &PLAIN, 0);
+
+        let terms = KernelTerms {
+            owner: owner_pk,
+            sponsor: sponsor_pk,
+            given: 3,
+            weights: Weights::default(),
+            reward: 10,
+            max_steps: 256,
+            max_nodes: 256,
+            number: 0,
+        };
+        let mut tw = BinWriter::new();
+        crate::wire::write_kernel_bounty_terms(&mut tw, &terms);
+        let terms_hex = hex::encode(tw.finish());
+
+        // Batch 1: create sponsor account + create `(SLBC, SLRN)` kernel bounty contract.
+        let create_sponsor = MempoolAction::CreateAccount { vk: sponsor_vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(sponsor_pk)) };
+        let create_bounty = MempoolAction::KernelBountyCreate { terms_hex, slbc_hex: hex::encode(&old_slbc), slrn_hex: hex::encode(&old_slrn) };
+        let b1 = t.batch(&[(address_of(&sponsor_acc), 500_000)], vec![create_sponsor, create_bounty], &[]);
+        assert!(b1.results[0].is_ok() && b1.results[1].is_ok(), "{:?}", b1.results);
+        let addr_hex = b1.results[1].as_ref().unwrap()["address_hex"].as_str().unwrap().to_string();
+        let bounty_addr: [u8; 32] = decode_hex_exact("address_hex", &addr_hex).unwrap();
+        let bounty_key = key_of(&bounty_addr);
+
+        // Batch 2: fund the kernel bounty with principal = 5_000 and bounty = 200_000.
+        let fund_salt = [1, 2, 3, 4];
+        let fund_slot = t.state.ledger.slot + 1;
+        let fund_tx = tx_of(&fund_salt, &[], [sponsor_acc, bounty_key].into_iter());
+        let fund_leg = Claim::Leg {
+            tx: fund_tx,
+            key: sponsor_acc,
+            commitment: PLAIN,
+            moves: Moves::lamports(-205_000),
+            before: PLAIN,
+            vk: sponsor_vk,
+            nonce: 0,
+            slot: fund_slot,
+        };
+        let fund_sig = sponsor.sign(&wide(&fund_leg.digest(&t.member.inst).unwrap())).to_bytes();
+        let fund = MempoolAction::KernelBountyFund {
+            address_hex: addr_hex.clone(),
+            salt: fund_salt,
+            principal: 5_000,
+            bounty: 200_000,
+            fee: 0,
+            from: sponsor_acc,
+            from_new_commitment: PLAIN,
+            auth_hex: hex::encode(fund_sig),
+            signer_pubkey_hex: Some(hex::encode(sponsor_pk)),
+        };
+        let b2 = t.batch(&[], vec![fund], &[]);
+        assert!(b2.results[0].is_ok(), "{:?}", b2.results);
+        assert_eq!(t.state.kernel_contracts[&bounty_key].1.bounty, 200_000);
+
+        // Supercompile `c*a + c*b -> c*(a+b)` and seal as a real `SingleUseTicketEnvelope` (`ZoleanSupercompilerBounty`).
+        let finder = [0x99; 32];
+        let up = supercompile_slbc_slrn(&old_slbc, &old_slrn, &terms.weights).unwrap().expect("factors two products");
+        let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
+        let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+        let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 0, 8).unwrap()).collect();
+        let roots: Vec<_> = trees.iter().map(|tr| tr.root()).collect();
+        let cols: Vec<_> = trees.iter().map(|tr| tr.open_column(0).unwrap()).collect();
+        let ticket_keys = verify_all_ticket_columns(&setup, 1, 0, 0, 8, &roots, &cols).unwrap();
+        let envelope = seal(
+            &up,
+            (&old_slbc, &old_slrn),
+            bounty_addr,
+            finder,
+            &terms.weights,
+            Ticket { setup: &setup, epoch: 1, slab: 0, index: 0, threshold: 3, keys: &ticket_keys, token: None },
+            &[0x77; 32],
+        )
+        .unwrap();
+        let releases: Vec<Release> = masters.iter_mut().take(3).map(|m| m.release_and_puncture(&setup, 0, 0).unwrap().into_release()).collect();
+        let (_, opened_bytes) = open_single_use_ticket(&setup, 3, &ticket_keys, &envelope, &releases).unwrap();
+
+        // Batch 3: open the sealed GGM envelope in Phase 3 (`open_tickets` + `opened_ggm_hex`).
+        let expected_prize = (up.before.weigh(&terms.weights) - up.after.weigh(&terms.weights))
+            .saturating_mul(u128::from(terms.reward))
+            .min(200_000) as u64;
+        assert!(expected_prize > 0);
+        let public = PublicPart {
+            slot: t.state.tip.slot + 1,
+            inbox: t.state.ledger.inbox,
+            prices: [1, 1, 1_000],
+            items: vec![MempoolAction::SealedGgEnvelope {
+                envelope_wire_hex: hex::encode(envelope.to_bytes()),
+                payer_pubkey_hex: None,
+                fee: 0,
+                fee_signature_hex: None,
+            }.into()],
+            open_tickets: vec![0],
+            opened_ggm_hex: vec![hex::encode(&opened_bytes)],
+            ..PublicPart::default()
+        };
+        let a = assemble(&mut t.sequencer, &t.state, &public, &[], true).unwrap();
+        let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
+        assert_eq!(a.header, b.header);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert_eq!(a.exits, vec![Exit::pay(finder, expected_prize)], "finder must be paid via L1 exit");
+        let after_contract = &a.after.kernel_contracts[&bounty_key].1;
+        assert_eq!(after_contract.slbc, up.slbc);
+        assert_eq!(after_contract.slrn, up.slrn);
+        assert_eq!(after_contract.bounty, 200_000 - expected_prize);
+        // Round-trip `DeskState`, `Script`, and `Proof::KernelBounty` through wire & `stripped()`.
+        let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
+        assert_eq!(again(&mut t.member, &t.state, &told, &a.header).unwrap().to_bytes(), a.after.to_bytes());
+        assert_eq!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().to_bytes(), a.after.to_bytes());
+        let proofs: Vec<Proof> = a.proofs.iter().map(|p| crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap()).collect();
+        assert!(proofs.iter().any(|p| matches!(p, Proof::KernelBounty(_))));
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+
+        // Tampering with the persisted kernel contract fails `DeskState::from_bytes`.
+        let mut tampered = a.after.clone();
+        tampered.kernel_contracts.get_mut(&bounty_key).unwrap().1.bounty += 1;
+        assert!(DeskState::from_bytes(&t.member, &tampered.to_bytes()).is_err());
+
+        // Batch 4: owner-signed `KernelBountyPay` pays principal out; wrong signer is refused.
+        t.state = a.after;
+        let nonce = t.state.ledger.get(&bounty_key).unwrap().as_vk().unwrap().nonce;
+        let pay_salt = [nonce, 0, 0, 0];
+        let pay_to = [0xAA; 32];
+        let pay_tx = tx_of(&pay_salt, &[Crossing::value(key_of(&pay_to), 3_000)], std::iter::once(bounty_key));
+        let before_pay = t.state.kernel_contracts[&bounty_key].1.clone();
+        let (after_pay, _, _) = before_pay.after(&terms, &KernelMove::Pay { lamports: 3_000 }).unwrap();
+        let pay_digest = Claim::Leg {
+            tx: pay_tx,
+            key: bounty_key,
+            commitment: short(&after_pay.commitment(&terms).unwrap()),
+            moves: Moves::lamports(-3_000),
+            before: short(&before_pay.commitment(&terms).unwrap()),
+            vk: vk_of(&VkDesc::KernelBounty(terms)),
+            nonce,
+            slot: t.state.ledger.slot + 1,
+        }
+        .digest(&t.member.inst)
+        .unwrap();
+        let pay_digest = wide(&pay_digest);
+        let bad_pay = MempoolAction::KernelBountyPay {
+            address_hex: addr_hex.clone(),
+            to_hex: hex::encode(pay_to),
+            lamports: 3_000,
+            signature_hex: hex::encode(sponsor.sign(&pay_digest).to_bytes()),
+        };
+        let good_pay = MempoolAction::KernelBountyPay {
+            address_hex: addr_hex,
+            to_hex: hex::encode(pay_to),
+            lamports: 3_000,
+            signature_hex: hex::encode(owner.sign(&pay_digest).to_bytes()),
+        };
+        let b4 = t.batch(&[], vec![bad_pay, good_pay], &[]);
+        assert!(b4.results[0].is_err() && b4.results[1].is_ok(), "{:?}", b4.results);
+        assert_eq!(b4.exits, vec![Exit::pay(pay_to, 3_000)]);
+        assert_eq!(t.state.kernel_contracts[&bounty_key].1.principal, 2_000);
+    }
+
+    fn test_weth9_pub17_slbc_bytes() -> Vec<u8> {
+        let lin = |idx: u32| -> Vec<u8> {
+            let mut out = 0u64.to_le_bytes().to_vec();
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&[0u8, 0u8]);
+            out
+        };
+        let mut b = b"SLBC".to_vec();
+        for v in [1u32, 18, 17, 1, 0, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for idx in 0..17u32 {
+            b.extend_from_slice(&idx.to_le_bytes());
+        }
+        b.extend([lin(0), lin(1), lin(17)].concat());
+        b
+    }
+
+    /// End-to-end atomic `zkSVM × zkEVM (EvmVkAccount Weth9BlockCircuit ZK proof) × DRGPOOL5`
+    /// transaction settling on a live `solana-squared-node`, plus deterministic atomic reversion
+    /// on 1-unit imbalance, bad signature, or spoofed non-WETH9 token semantics.
+    #[test]
+    fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoofed_token() {
+        use panzk_zkvm::solana_squared::evm_vk_account::{
+            BASE, EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, Weth9ZkProof, posted as evm_posted,
+        };
+        use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let payer = SigningKey::from_bytes(&[0x31; 32]);
+        let payer_pk = payer.verifying_key().to_bytes();
+        let payer_vk = vk_of(&VkDesc::Signer(payer_pk));
+        let payer_acc = home_of(&payer_vk, None, &PLAIN, 0);
+
+        let token = [0x70u8; 20];
+        let reserve = [0x10u8; 20];
+        let alice = [0xA1u8; 20];
+        let gwei = 1_000_000_000u64;
+        let mut evm_terms = EvmTerms::weth9(BASE, token, reserve, NATIVE, gwei);
+        let mut supply = [0u8; 32];
+        supply[16..].copy_from_slice(&(1_000_000u128 * u128::from(gwei)).to_be_bytes());
+        let slbc = test_weth9_pub17_slbc_bytes();
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).unwrap();
+
+        evm_terms.circuit = Some(*circuit.digest50());
+
+        // Batch 1: fund payer, create payer account, create EvmAccount (admitting Weth9 circuit),
+        // and shield a 1_000-lamport DRGPOOL5 note.
+        let create_payer = MempoolAction::CreateAccount {
+            vk: payer_vk,
+            commitment: PLAIN,
+            number: 0,
+            signer_pubkey_hex: Some(hex::encode(payer_pk)),
+        };
+        let create_evm = MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(evm_terms.to_bytes()),
+            initial_supply_hex: Some(hex::encode(supply)),
+            initial_root_hex: None,
+            circuit_slcl_hex: Some(hex::encode(&slbc)),
+            number: 0,
+        };
+        let mut unpinned = create_evm.clone();
+        let MempoolAction::EvmAccountCreate { terms_hex, .. } = &mut unpinned else { unreachable!() };
+        *terms_hex = hex::encode(EvmTerms { circuit: None, ..evm_terms }.to_bytes());
+        let refused = t.batch(&[], vec![unpinned], &[]);
+        assert!(refused.results[0].as_ref().is_err_and(|e| e.contains("pin")), "{:?}", refused.results);
+        assert!(t.state.evm_circuits.is_empty());
+        let b1 = t.batch(&[(address_of(&payer_acc), 20_000)], vec![create_payer, create_evm], &[]);
+        assert!(b1.results[0].is_ok() && b1.results[1].is_ok(), "{:?}", b1.results);
+        let evm_key: Root = serde_json::from_value(b1.results[1].as_ref().unwrap()["account"].clone()).unwrap();
+        let pool_notes_key = t.member.pool.as_ref().unwrap().notes;
+
+        // Batch 2: shield a 1_000-lamport DRGPOOL5 note from payer.
+        let (sk, guard) = ([0x51; 32], [0x62; 32]);
+        let note_salt = [0x09; 24];
+        let note = DrgPool5Note::standard(note_asset(NATIVE), 1_000, owner_of(&sk, &guard), note_salt);
+        let owned = OwnedNote { note, key: sk, guard };
+        let shield_salt = amm::shield_salt(&[note], 0);
+        let shield_tx = tx_of(&shield_salt, &[], [payer_acc, pool_notes_key].into_iter());
+        let shield_leg = Claim::Leg {
+            tx: shield_tx,
+            key: payer_acc,
+            commitment: PLAIN,
+            moves: Moves::lamports(-1_000),
+            before: PLAIN,
+            vk: payer_vk,
+            nonce: 0,
+            slot: t.state.tip.slot + 1,
+        };
+        let shield_sig = payer.sign(&wide(&shield_leg.digest(&t.member.inst).unwrap())).to_bytes();
+        let shield_act = MempoolAction::Shield {
+            from: payer_acc,
+            from_new_commitment: PLAIN,
+            notes: vec![PaidNote { asset: NATIVE, amount: 1_000, owner_hex: hex::encode(owner_of(&sk, &guard)), salt_hex: hex::encode(note_salt) }],
+            records: vec![a_record(&note.commitment())],
+            fee: 0,
+            auth_hex: hex::encode(shield_sig),
+            signer_pubkey_hex: Some(hex::encode(payer_pk)),
+        };
+        let b2 = t.batch(&[], vec![shield_act], &[]);
+        assert!(b2.results[0].is_ok(), "{:?}", b2.results);
+
+        // Batch 3: ONE atomic 3-leg zkSVM (70 + 5 fee) + DRGPOOL5 (530) -> zkEVM Weth9 (+600) transaction!
+        let mut amt = [0u8; 32];
+        amt[16..].copy_from_slice(&(600u128 * u128::from(gwei)).to_be_bytes());
+        let xfers = vec![EvmTransfer { from: reserve, to: alice, amount: amt }];
+        let v0 = EvmVault::new(evm_terms, supply).unwrap();
+        let v1 = v0.follow(&xfers).unwrap();
+        let step = v0.step(xfers.clone());
+        let ran = step.run(&evm_terms).unwrap();
+        assert_eq!((ran.root, ran.moved), (v1.root(), 600));
+        let pub_io: [u64; 17] = step.public_words(&evm_terms, &ran).try_into().unwrap();
+        let mut witness = pub_io.to_vec();
+        witness.push(pub_io[0] & pub_io[1]);
+        let zk = Weth9ZkProof::prove(&circuit, pub_io, &witness, evm_posted(&xfers).unwrap(), 0, t.member.profile(), [0x44; 32]).unwrap();
+        let evm_proof = EvmProof::from_zk(zk.clone(), vec![], vec![]);
+
+        let atomic_salt = [0xAA, 0xBB, 0xCC, 0xDD];
+        let atomic_slot = t.state.tip.slot + 1;
+        let atomic_tx = tx_of(&atomic_salt, &[], [payer_acc, evm_key, pool_notes_key].into_iter());
+        let payer_leg = Claim::Leg {
+            tx: atomic_tx,
+            key: payer_acc,
+            commitment: PLAIN,
+            moves: Moves::lamports(-75),
+            before: PLAIN,
+            vk: payer_vk,
+            nonce: 1,
+            slot: atomic_slot,
+        };
+        let payer_sig = payer.sign(&wide(&payer_leg.digest(&t.member.inst).unwrap())).to_bytes();
+        let spend = t.state.notes.as_ref().unwrap().pay_out(&owned, 530, &atomic_tx, [0x33; 24], t.member.profile(), [0x88; 32]).unwrap();
+        let change_rec = a_record(&spend.made[0]);
+        let good_step = MempoolAction::EvmAccountStep {
+            account: evm_key,
+            salt: atomic_salt,
+            fee: 5,
+            moved: 600,
+            after_root_hex: hex::encode(v1.root()),
+            evm_proof_hex: hex::encode(evm_proof.to_bytes()),
+            payer: Some(EvmPayerWire {
+                account: payer_acc,
+                new_commitment: PLAIN,
+                amount_delta: -70,
+                lamports_delta: 0,
+                signer_pubkey_hex: hex::encode(payer_pk),
+                signature_hex: hex::encode(payer_sig),
+            }),
+            pool_spend: Some(EvmPoolSpendWire {
+                spend_wire_hex: hex::encode(spend.to_bytes()),
+                out: 530,
+                change: Some(change_rec),
+                admission_hex: None,
+            }),
+        };
+
+        // Refusal checks BEFORE settlement: 1-unit imbalance and wrong signature must atomically revert all 3 accounts.
+        let mut imbalanced = good_step.clone();
+        if let MempoolAction::EvmAccountStep { payer: Some(ref mut p), .. } = imbalanced {
+            p.amount_delta = -69;
+        }
+        let mut bad_sig = good_step.clone();
+        if let MempoolAction::EvmAccountStep { payer: Some(ref mut p), .. } = bad_sig {
+            let mut raw = hex::decode(&p.signature_hex).unwrap();
+            raw[0] ^= 1;
+            p.signature_hex = hex::encode(raw);
+        }
+        let public_bad = PublicPart {
+            slot: t.state.tip.slot + 1,
+            inbox: t.state.ledger.inbox,
+            prices: [1, 1, 1_000],
+            items: vec![imbalanced.into(), bad_sig.into()],
+            ..PublicPart::default()
+        };
+        let bad_a = assemble(&mut t.sequencer, &t.state, &public_bad, &[], true).unwrap();
+        assert!(bad_a.results[0].is_err() && bad_a.results[1].is_err());
+        assert_eq!(bad_a.after.evm_accounts[&evm_key].seq, 0);
+        assert_eq!(net(&bad_a.after.ledger.get(&payer_acc).unwrap().holds(), NATIVE), 19_000);
+
+        // Now settle the valid atomic 3-leg zkSVM × zkEVM × DRGPOOL5 transaction on sequencer + committee member!
+        let public_ok = PublicPart {
+            slot: t.state.tip.slot + 1,
+            inbox: t.state.ledger.inbox,
+            prices: [1, 1, 1_000],
+            items: vec![good_step.into()],
+            ..PublicPart::default()
+        };
+        let a = assemble(&mut t.sequencer, &t.state, &public_ok, &[], true).unwrap();
+        let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public_ok.to_bytes()).unwrap(), &[], false).unwrap();
+        assert_eq!(a.header, b.header);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert_eq!(a.results[0].as_ref().unwrap()["zk"], json!(true));
+        assert_eq!(net(&a.after.ledger.get(&payer_acc).unwrap().holds(), NATIVE), 18_925);
+        assert_eq!(net(&a.after.ledger.get(&evm_key).unwrap().holds(), NATIVE), 600);
+        assert_eq!(net(&a.after.ledger.get(&pool_notes_key).unwrap().holds(), NATIVE), 470);
+        assert_eq!(a.after.evm_accounts[&evm_key].seq, 1);
+        assert_eq!(a.after.evm_accounts[&evm_key].root, v1.root());
+        assert_eq!(a.after.evm_accounts[&evm_key].vault.as_ref().unwrap().balance(&alice), Ok(amt));
+
+        // Wire roundtrips: Script + again(), DeskState, Proof::EvmAccount (tag 25), and stripped() verification.
+        let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
+        assert_eq!(again(&mut t.member, &t.state, &told, &a.header).unwrap().to_bytes(), a.after.to_bytes());
+        assert_eq!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().to_bytes(), a.after.to_bytes());
+        let proofs: Vec<Proof> = a.proofs.iter().map(|p| crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap()).collect();
+        assert!(proofs.iter().any(|p| matches!(p, Proof::EvmAccount(_))));
+        assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+
+        // Refusal: a non-WETH9 EvmAccount MUST NOT settle with a Weth9BlockCircuit ZK proof.
+        t.state = a.after;
+        let spoof_terms = EvmTerms { code: [0xEE; 32], ..evm_terms };
+        let spoof_create = MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(spoof_terms.to_bytes()),
+            initial_supply_hex: None,
+            initial_root_hex: Some(hex::encode(v0.root())),
+            circuit_slcl_hex: None,
+            number: 1,
+        };
+        let b4 = t.batch(&[], vec![spoof_create], &[]);
+        assert!(b4.results[0].is_ok(), "{:?}", b4.results);
+        let spoof_key: Root = serde_json::from_value(b4.results[0].as_ref().unwrap()["account"].clone()).unwrap();
+        let spoof_step = MempoolAction::EvmAccountStep {
+            account: spoof_key,
+            salt: [1, 1, 1, 1],
+            fee: 0,
+            moved: 600,
+            after_root_hex: hex::encode(v1.root()),
+            evm_proof_hex: hex::encode(EvmProof::from_zk(zk, vec![], vec![]).to_bytes()),
+            payer: None,
+            pool_spend: None,
+        };
+        let b5 = t.batch(&[], vec![spoof_step], &[]);
+        assert!(
+            b5.results[0].as_ref().is_err_and(|e| e.contains("evm account proof refused")),
+            "non-WETH9 account must refuse Weth9BlockCircuit proof: {:?}",
+            b5.results[0]
+        );
     }
 
     /// `MempoolAction::ShieldedConsolidate` merges fragmented diversified notes across `sequencer` +

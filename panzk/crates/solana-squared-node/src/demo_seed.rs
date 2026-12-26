@@ -30,7 +30,7 @@ use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::agent::{Agent, Brain, Mind, Move, Terms};
-use panzk_zkvm::solana_squared::bounty::{Contract, Ratchets, Terms as BountyTerms};
+use panzk_zkvm::solana_squared::bounty::{Contract, Ratchets, Terms as BountyTerms, circuit_name};
 use panzk_zkvm::solana_squared::credentials::{
     Credential, CredentialPolicy, admission_for_spend,
 };
@@ -1235,7 +1235,7 @@ impl Seeder {
                 owner: owner_key.verifying_key().to_bytes(),
                 floor,
                 reward: args.bounty_reward,
-                genesis: circuit.digest(),
+                genesis: circuit_name(&circuit),
                 admits: interface(&artifacts_dir)?.digest(),
                 ratchets: Ratchets::read(&artifacts_dir)?.digest(),
                 number,

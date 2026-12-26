@@ -72,6 +72,10 @@ pub struct FrontConfig {
     pub behind: Vec<IpAddr>,
     #[serde(default)]
     pub limits: Limits,
+    /// The site's address as visitors have it, such as `https://solana2.example`. With it the page of a studio piece names itself and its picture
+    /// whole, which is what those who show a preview of a link want. Without it they are paths.
+    #[serde(default)]
+    pub public_origin: Option<String>,
     /// Other networks that the site shows.
     #[serde(default)]
     pub also: Vec<Also>,
@@ -140,7 +144,15 @@ impl Default for Limits {
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
 const KINDS: [&str; 15] = ["agile_move", "change_key", "create_account", "transfer_or_exit", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "piece", "submit_blind_order", "sealed_gg_envelope"];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 19] = [
+const NOT_HERE: [(&str, &str); 27] = [
+    ("evm_account_create", "create the account at /evm/create"),
+    ("evm_account_step", "advance the account at /evm/step"),
+    ("land_note", "send the invoice to a node of the network"),
+    ("kernel_bounty_create", "send the contract to a node of the network"),
+    ("kernel_bounty_fund", "send funding to a node of the network"),
+    ("kernel_bounty_pay", "send the payment to a node of the network"),
+    ("kernel_bounty_refund", "send the refund to a node of the network"),
+    ("kernel_bounty_improve", "submit a sealed offer through hunt-bounties"),
     ("shielded_faucet", "the faucet pays at /faucet"),
     ("flow_curve_order", "a confidential flow-curve trade goes to /swap"),
     ("shielded_renew", "a renewal of notes goes to /renew"),
@@ -202,7 +214,7 @@ fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
 fn looks(path: &str) -> bool {
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/chains" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -237,7 +249,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -280,7 +292,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
@@ -544,6 +556,8 @@ type App = Arc<HashMap<String, File>>;
 struct Site {
     apps: Vec<(String, App)>,
     networks: Vec<(String, Arc<Front>)>,
+    /// [`FrontConfig::public_origin`].
+    origin: Option<String>,
 }
 
 /// One network.
@@ -558,6 +572,7 @@ struct Front {
     http: reqwest::Client,
     known: Mutex<Known>,
     kept: Mutex<HashMap<String, (Instant, Kept)>>,
+    studio_pngs: Mutex<HashMap<String, Bytes>>,
     improving: Arc<Semaphore>,
     events: broadcast::Sender<WsEvent>,
     stop: watch::Receiver<bool>,
@@ -608,6 +623,7 @@ impl Front {
             http,
             known: Mutex::default(),
             kept: Mutex::default(),
+            studio_pngs: Mutex::default(),
             improving: Arc::new(Semaphore::new(IMPROVEMENTS)),
             events: broadcast::channel(256).0,
             stop,
@@ -663,6 +679,44 @@ impl Front {
         let (status, b) = self.ask(Method::GET, path, Bytes::new(), if path == "/names/tables" { ACT } else { LOOK }).await;
         *at = Some((Instant::now(), status, b.clone()));
         passed(status, b)
+    }
+
+    async fn look_bytes(&self, path: &str) -> Option<Bytes> {
+        let r = self.look(path).await;
+        if r.status() != StatusCode::OK {
+            return None;
+        }
+        r.into_body().collect().await.ok().map(|c| c.to_bytes())
+    }
+
+    /// The studio piece that `id` names: a shown one from the node's archive, and otherwise, shown or not, from the book. What the node answers
+    /// with is held to the id: its name is computed from its bytes, and a piece that the id does not name, or that is not shown, is not taken.
+    async fn studio_piece(&self, id: &str) -> Option<crate::studio_desk::StoredPiece> {
+        if let Some(b) = self.look_bytes(&format!("/studio/piece/{id}")).await
+            && let Some(piece) = crate::studio_desk::StoredPiece::from_bytes(&b).filter(|p| p.record.shown && crate::studio_desk::names(p, id))
+        {
+            return Some(piece);
+        }
+        let whole = self.look_bytes("/studio/whole").await?;
+        let book = panzk_zkvm::solana_squared::collection::Book::from_bytes(&whole)?;
+        crate::studio_desk::resolve_in_book(&book, id)
+    }
+
+    /// The picture of a shown piece as a PNG, kept under the piece's name: a piece of another canvas has another name.
+    fn studio_png(&self, piece: &crate::studio_desk::StoredPiece) -> Option<Bytes> {
+        if !piece.record.shown {
+            return None;
+        }
+        if let Some(cached) = self.studio_pngs.lock().unwrap_or_else(|e| e.into_inner()).get(&piece.content_id).cloned() {
+            return Some(cached);
+        }
+        let png = Bytes::from(crate::studio_desk::render_piece_png(piece, crate::studio_desk::PNG_SCALE)?);
+        let mut cache = self.studio_pngs.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= KEPT {
+            cache.clear();
+        }
+        cache.insert(piece.content_id.clone(), png.clone());
+        Some(png)
     }
 
     fn seat(self: &Arc<Self>, who: IpAddr, proves: bool) -> Result<Seat, Reply> {
@@ -861,6 +915,53 @@ impl Site {
         passed(StatusCode::OK, serde_json::json!({ "ok": all }).to_string().into())
     }
 
+    async fn studio_ssr(&self, peer: IpAddr, headers: &HeaderMap, full_path: &str) -> Option<Reply> {
+        let (at, app, inner) = self.app(full_path)?;
+        let tail = inner.strip_prefix("/studio/")?;
+        let (id, want_png) = match tail.strip_suffix(".png") {
+            Some(id) => (id, true),
+            None => (tail, false),
+        };
+        if !crate::studio_desk::is_studio_id(id) {
+            return None;
+        }
+        let front = self.networks.iter().find(|(a, _)| a == at).map(|(_, f)| f);
+        if let Some(f) = front {
+            let caller = who(peer, headers, &f.behind);
+            if let Err(r) = f.admit(caller, What::Look) {
+                return Some(guarded(r));
+            }
+        }
+        let piece = match front {
+            Some(f) => f.studio_piece(id).await,
+            None => None,
+        };
+        if want_png {
+            let Some(p) = piece.filter(|p| p.record.shown) else {
+                return Some(guarded(refuse(StatusCode::NOT_FOUND, "no public studio piece of that id")));
+            };
+            let png = match front {
+                Some(f) => f.studio_png(&p),
+                None => crate::studio_desk::render_piece_png(&p, crate::studio_desk::PNG_SCALE).map(Bytes::from),
+            };
+            let Some(png) = png else {
+                return Some(guarded(refuse(StatusCode::NOT_FOUND, "no public studio piece of that id")));
+            };
+            let mut r = Response::new(Full::new(png));
+            r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            // Under the piece's own name the picture never changes. Under its number, or part of a digest, it is another once the piece moves.
+            let cache = if id == p.content_id { "public, max-age=86400, immutable" } else { "no-cache" };
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            return Some(guarded(r));
+        }
+        let index_html = std::str::from_utf8(&app.get("/index.html")?.body).ok()?;
+        let html = crate::studio_desk::render_studio_ssr_html(index_html, at, id, piece.as_ref(), self.origin.as_deref());
+        let mut r = Response::new(Full::new(Bytes::from(html)));
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        Some(guarded(r))
+    }
+
     async fn serve(self: Arc<Self>, peer: IpAddr, req: Request<Incoming>) -> Reply {
         let path = req.uri().path().to_string();
         if let Some((front, path)) = self.network(&path) {
@@ -869,7 +970,13 @@ impl Site {
         if !matches!(*req.method(), Method::GET | Method::HEAD) {
             return guarded(refuse(StatusCode::METHOD_NOT_ALLOWED, "GET"));
         }
-        if path == "/networks" { self.all().await } else { self.file(&path, req.headers()) }
+        if path == "/networks" {
+            self.all().await
+        } else if let Some(r) = self.studio_ssr(peer, req.headers(), &path).await {
+            r
+        } else {
+            self.file(&path, req.headers())
+        }
     }
 }
 
@@ -1015,6 +1122,11 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
     for_strangers(&c.bind_addr, cfg!(debug_assertions))?;
+    if let Some(o) = &c.public_origin
+        && crate::studio_desk::origin_of(Some(o.as_str())).is_none()
+    {
+        return Err(format!("{o:?} is no origin: https://<host>, and a port if it has one"));
+    }
     let first = Arc::new(site(&c.web_root)?);
     let apps = also.iter().map(|a| Ok((a.at.clone(), match &a.web_root { Some(root) => Arc::new(site(root)?), None => first.clone() }))).collect::<Result<Vec<_>, String>>()?;
     let listener = std::net::TcpListener::bind(&c.bind_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)).map_err(|e| format!("{}: {e}", c.bind_addr))?;
@@ -1031,7 +1143,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let front = Front::new(&a, &c.behind, http.clone(), stop.clone());
         (a.at, Arc::new(front))
     });
-    let site = Arc::new(Site { apps, networks: networks.collect() });
+    let site = Arc::new(Site { apps, networks: networks.collect(), origin: c.public_origin.clone() });
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
         for (_, f) in &site.networks {
@@ -1258,7 +1370,7 @@ mod tests {
         let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
-        let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front.clone())] });
+        let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front.clone())], origin: None });
         let listener = TcpListener::bind((ours, 0)).await.unwrap();
         let at = listener.local_addr().unwrap();
         tokio::spawn(listen_to_each(listener, 64, |_| usize::MAX, move |from, req| site.clone().serve(from, req)));
@@ -1354,7 +1466,7 @@ mod tests {
         // Whoever asks for a part of the site by its path is sent to it in the app. A file that is not here is not. A path is written back only if it has nothing that means something in an address.
         let file = |body: &'static str| File { mime: "text/html; charset=utf-8", body: Bytes::from_static(body.as_bytes()), br: None };
         let play = HashMap::from([("/index.html".to_string(), file("of the playground")), ("/assets/b.js".to_string(), file("b"))]);
-        let here = Site { apps: vec![(String::new(), Arc::new(s)), ("/play".into(), Arc::new(play))], networks: vec![] };
+        let here = Site { apps: vec![(String::new(), Arc::new(s)), ("/play".into(), Arc::new(play))], networks: vec![], origin: None };
         let says = |path: &str| { let r = here.file(path, &HeaderMap::new()); (r.status().as_u16(), r.headers().get(header::LOCATION).map(|l| l.to_str().unwrap().to_string())) };
         for (path, to) in [("/explorer", "/#/explorer"), ("/ledger/12", "/#/ledger/12"), ("/play", "/play/"), ("/play/ledger/12", "/play/#/ledger/12"), ("/playing", "/#/playing"), ("//evil", "/#/evil")] {
             assert_eq!(says(path), (307, Some(to.to_string())), "{path}");
@@ -1377,7 +1489,7 @@ mod tests {
         for (name, body) in [("index.html", "x"), ("a.wasm", "plain"), ("a.wasm.br", "packed"), ("alone.br", "z")] {
             std::fs::write(dir.path().join(name), body).unwrap();
         }
-        let s = Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![] };
+        let s = Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![], origin: None };
         let get = async |path: &str, takes: &str| {
             let mut h = HeaderMap::new();
             h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(takes).unwrap());
@@ -1394,5 +1506,123 @@ mod tests {
         assert_eq!(get("/index.html", "br").await.1, None);
         assert_eq!(get("/a.wasm.br", "br").await.0, 404);
         assert_eq!(get("/alone.br", "br").await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn studio_routes_show_a_shown_piece_and_nothing_of_a_private_one() {
+        use panzk_zkvm::solana_squared::collection::{CANVAS_WORDS, Record};
+        use crate::studio_desk::StoredPiece;
+
+        let make_piece = |number: u64, kind: u8, shown: bool, tint: u64| {
+            let mut canvas = Box::new([0u64; CANVAS_WORDS]);
+            for word in canvas.iter_mut().take(16) {
+                *word = 0xFF88_4422_FF22_66CC ^ tint;
+            }
+            let record = Record {
+                kind,
+                art: [0x41u8.wrapping_add(number as u8); 50],
+                traits: [0x51; 50],
+                cipher: [0x61u8.wrapping_add(number as u8); 50],
+                content: [0x71; 50],
+                shown,
+                holder: [0x81; 50],
+                moves: 0,
+            };
+            StoredPiece::new(number, [0x31u8.wrapping_add(number as u8); 50], record, canvas)
+        };
+        let shown = make_piece(0, 0, true, 0);
+        // The same piece with another canvas: another name, and another picture.
+        // All indices are zero. The low word is the colour actually used by those pixels.
+        let repainted = make_piece(0, 0, true, 0xFF);
+        let private = make_piece(1, 2, false, 0);
+        let other = make_piece(3, 1, true, 0);
+        assert_ne!(shown.content_id, repainted.content_id);
+
+        let ours = IpAddr::from([127, 0, 0, 1]);
+        let node_listener = TcpListener::bind((ours, 0)).await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        // A node that answers as it should for the shown piece, and that for three ids answers what it must not: a private piece's bytes, a
+        // piece that was not asked for, and bytes that are no piece.
+        let answers: Arc<Vec<(String, Bytes)>> = Arc::new(vec![
+            ("/studio/piece/0".into(), shown.to_bytes().into()),
+            (format!("/studio/piece/{}", shown.content_id), shown.to_bytes().into()),
+            (format!("/studio/piece/{}", &shown.content_id[..16]), shown.to_bytes().into()),
+            (format!("/studio/piece/{}", repainted.content_id), repainted.to_bytes().into()),
+            ("/studio/piece/1".into(), private.to_bytes().into()),
+            (format!("/studio/piece/{}", private.content_id), private.to_bytes().into()),
+            ("/studio/piece/2".into(), other.to_bytes().into()),
+            ("/studio/piece/4".into(), Bytes::from_static(b"no piece")),
+        ]);
+        tokio::spawn(listen(node_listener, 16, move |_, req| {
+            let (path, answers) = (req.uri().path().to_string(), answers.clone());
+            async move {
+                match answers.iter().find(|(at, _)| *at == path) {
+                    Some((_, b)) => passed(StatusCode::OK, b.clone()),
+                    None => refuse(StatusCode::NOT_FOUND, "not here"),
+                }
+            }
+        }));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><html><head><meta property=\"og:title\" content=\"Old\"><title>Solana²</title><link rel=\"icon\" href=\"./solana2.svg\"><link rel=\"stylesheet\" href=\"./assets/main.css\"></head><body><div id=\"app\"></div><script type=\"module\" src=\"./assets/main.js\"></script></body></html>",
+        )
+        .unwrap();
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{node_addr}"), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let (_running, stop) = watch::channel(false);
+        let front = Arc::new(Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
+        let site = Arc::new(Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![(String::new(), front.clone())], origin: None });
+        let get = |site: Arc<Site>, path: String| async move {
+            let r = site.studio_ssr(ours, &HeaderMap::new(), &path).await.unwrap();
+            let (status, cache) = (r.status(), r.headers()[header::CACHE_CONTROL].to_str().unwrap().to_string());
+            (status, cache, r.into_body().collect().await.unwrap().to_bytes())
+        };
+        let page = |b: Bytes| String::from_utf8(b.to_vec()).unwrap();
+
+        // A shown piece: its page by its name, and its picture.
+        let (status, cache, body) = get(site.clone(), format!("/studio/{}", shown.content_id)).await;
+        let html = page(body);
+        assert_eq!((status, cache.as_str()), (StatusCode::OK, "no-cache"));
+        assert!(html.contains("property=\"og:title\" content=\"Agate #0 — Solana² ZK Studio\"") && !html.contains("Old"));
+        assert!(html.contains(&format!("property=\"og:image\" content=\"/studio/{}.png\"", shown.content_id)));
+        assert!(html.contains("name=\"solana2-route\" content=\"studio/0\"") && html.contains("href=\"/solana2.svg\"") && html.contains("src=\"/assets/main.js\""));
+
+        // The picture under the piece's name may be kept for good. Under its number, or the beginning of its name, it may not.
+        let (status, cache, by_name) = get(site.clone(), format!("/studio/{}.png", shown.content_id)).await;
+        assert_eq!((status, cache.as_str()), (StatusCode::OK, "public, max-age=86400, immutable"));
+        assert!(by_name.starts_with(b"\x89PNG\r\n\x1a\n"));
+        for id in ["0".to_string(), shown.content_id[..16].to_string()] {
+            let (status, cache, by_other) = get(site.clone(), format!("/studio/{id}.png")).await;
+            assert_eq!((status, cache.as_str(), &by_other), (StatusCode::OK, "no-cache", &by_name), "{id}");
+        }
+        // Another canvas is another name and another picture: the one that was kept is not shown for it.
+        let (status, cache, new_picture) = get(site.clone(), format!("/studio/{}.png", repainted.content_id)).await;
+        assert_eq!((status, cache.as_str()), (StatusCode::OK, "public, max-age=86400, immutable"));
+        assert!(new_picture != by_name, "the changed palette entry must change the rendered image");
+        assert_eq!(front.studio_pngs.lock().unwrap().len(), 2);
+
+        // A private piece, of which this node even answers the bytes: no picture, and a page that says nothing of it.
+        for id in ["1".to_string(), private.content_id.clone()] {
+            let (status, _, _) = get(site.clone(), format!("/studio/{id}.png")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+            let (status, cache, body) = get(site.clone(), format!("/studio/{id}")).await;
+            let html = page(body);
+            assert_eq!((status, cache.as_str()), (StatusCode::OK, "no-cache"));
+            assert!(!html.contains("og:image") && !html.contains("Weave") && !html.contains("#1") && html.contains(&format!("name=\"solana2-route\" content=\"studio/{id}\"")), "{id}");
+            assert!(!html.contains(&hex::encode(private.record.art)) && !html.contains(&hex::encode(private.record.cipher)) && !html.contains(&hex::encode(private.process)));
+        }
+        // A piece that was not asked for, and bytes that are no piece, are not taken either.
+        for id in ["2", "4"] {
+            assert_eq!(get(site.clone(), format!("/studio/{id}.png")).await.0, StatusCode::NOT_FOUND, "{id}");
+            assert!(page(get(site.clone(), format!("/studio/{id}")).await.2).contains("Solana² ZK Generative Studio"), "{id}");
+        }
+        assert_eq!(front.studio_pngs.lock().unwrap().len(), 2);
+
+        // With an origin, the page's address and its picture's are whole.
+        let placed = Arc::new(Site { apps: vec![(String::new(), Arc::new(super::site(dir.path()).unwrap()))], networks: vec![(String::new(), front)], origin: Some("https://solana2.example".into()) });
+        let html = page(get(placed, "/studio/0".into()).await.2);
+        assert!(html.contains(&format!("property=\"og:image\" content=\"https://solana2.example/studio/{}.png\"", shown.content_id)));
+        assert!(html.contains(&format!("property=\"og:url\" content=\"https://solana2.example/studio/{}\"", shown.content_id)));
     }
 }
