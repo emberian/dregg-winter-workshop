@@ -312,6 +312,54 @@ theorem proveInput_halts {r : Registration} {input wit out : ByteArray}
 def Issued (file input : ByteArray) (r : Registration) (wit out : ByteArray) : Prop :=
   register file = .ok r ∧ proveInput r input = .ok (wit,out)
 
+/-- A finite run stays in the executable image if each running state has a
+decodable parcel in an executable segment and memory gives the same instruction.
+The check uses the ELF and ISA alone, independently of the book's index. -/
+def checksText (e : Elf) : Nat → State → Bool
+  | 0, _ => true
+  | n+1, s =>
+    if s.status = .running then
+      match decodeWord (e.codeWord s.pc) with
+      | none => false
+      | some (i, len) =>
+        aligned2 s.pc &&
+        e.segments.any (fun seg =>
+          executable seg && decide (seg.vaddr.toNat ≤ s.pc.toNat) &&
+          decide (s.pc.toNat < seg.vaddr.toNat + seg.memsz.toNat) &&
+          decide (s.pc.toNat + len.toNat ≤ seg.vaddr.toNat + seg.memsz.toNat)) &&
+        decide (decodeAt s = some (i, len)) && checksText e n (step s)
+    else true
+
+theorem textRun_of_checksText {e : Elf} {n : Nat} {s : State}
+    (h : checksText e n s = true) : TextRun e n s := by
+  induction n generalizing s with
+  | zero => trivial
+  | succ n ih =>
+    intro hs
+    rw [checksText, if_pos hs] at h
+    cases hd : decodeWord (e.codeWord s.pc) with
+    | none => simp [hd] at h
+    | some p =>
+      obtain ⟨i, len⟩ := p
+      simp only [hd, Bool.and_eq_true, List.any_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨⟨ha, seg, hm, ⟨⟨hx, hlo⟩, hhi⟩, hfit⟩, hdec⟩, ht⟩ := h
+      exact ⟨⟨ha, seg, hm, hx, hlo, hhi, i, len, hd, hfit, hdec⟩, ih ht⟩
+
+theorem covered_of_checksText {e : Elf} {n : Nat} {s : State}
+    (h : checksText e n s = true) : Covered (partitionElf e) n s :=
+  (textRun_of_checksText h).covered
+
+/-- Registration, the trace builder and the schedule check suffice to issue
+the exact witness and output bytes written by the two commands. -/
+theorem issued_of_register_runBook {file input : ByteArray} {r : Registration} {t : Trace}
+    (hreg : register file = .ok r)
+    (hrun : runBook r.book input = .ok t)
+    (hacc : accepts r.book input.data.toList t.output.data.toList t.visits = true) :
+    Issued file input r (witnessBytes r input t) t.output := by
+  refine ⟨hreg, ?_⟩
+  simp only [proveInput, hrun, bind, Except.bind, certify, if_pos hacc]
+  rfl
+
 /-- Equality includes all circuit rows, indices and bytes, even for
 unrelated inputs, different schedules, lane counts, and public outputs. -/
 theorem cfgKey_path_independent {file a b wa wb oa ob : ByteArray} {ra rb : Registration}
@@ -341,5 +389,49 @@ private def sample : State :=
 
 #assert_std_axioms imageFetch_of_portValid fetch_complete textOf_decoded Net.valid_sat replay_sound expand_complete cfgBook_halts_sound cfgBook_complete
   proveInput_halts cfgKey_path_independent jalr_mask_order compressed_link short_read_count
+
+/-! A single executable segment containing two compressed instructions, a
+taken branch over EBREAK, ADDI a7, x0, 93 and ECALL. -/
+private def exitCodeBytes : ByteArray :=
+  ⟨#[0x9d,0x42,0xe5,0x12, 0x63,0x84,2,0, 0x73,0,0x10,0,
+     0x93,8,0xd0,5, 0x73,0,0,0]⟩
+
+private def exitImage : Elf := ⟨true, 0x1000, [⟨0x1000, exitCodeBytes, 20, 5⟩]⟩
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 800000 in
+theorem exitImage_covered :
+    Covered (partitionElf exitImage) 5 (exitImage.initState [7#8]) :=
+  covered_of_checksText (by decide +kernel)
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 800000 in
+theorem exitImage_accepted : ∃ vs, accepts (partitionElf exitImage) [7] [] vs = true :=
+  complete_of_covered (input := [7]) exitImage_covered rfl (by decide +kernel) (by decide +kernel)
+
+private def exitFile : ByteArray :=
+  ⟨#[127,69,76,70,2,1,1,0,0,0,0,0,0,0,0,0,
+     2,0,243,0,1,0,0,0,0,16,0,0,0,0,0,0,
+     64,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+     1,0,0,0,64,0,56,0,1,0,0,0,0,0,0,0,
+     1,0,0,0,5,0,0,0,120,0,0,0,0,0,0,0,
+     0,16,0,0,0,0,0,0,0,16,0,0,0,0,0,0,
+     20,0,0,0,0,0,0,0,20,0,0,0,0,0,0,0,
+     4,0,0,0,0,0,0,0]⟩ ++ exitCodeBytes
+
+-- Exercise both producers on the file accepted by the actual loader.
+private def exitExample : Bool := Id.run do
+  let .ok r := register exitFile | return false
+  let input : ByteArray := ⟨#[7]⟩
+  let .ok t := runBook r.book input | return false
+  unless checksText r.book.elf 5 (r.book.elf.initState [7#8]) &&
+    t.steps ≥ 2 && t.output.isEmpty && accepts r.book [7] [] t.visits do return false
+  let .ok (wit, out) := proveInput r input | return false
+  return wit == witnessBytes r input t && out == t.output
+
+#guard exitExample
+
+#assert_std_axioms textRun_of_checksText covered_of_checksText issued_of_register_runBook
+  exitImage_covered exitImage_accepted
 
 end RvLift.Cfg
