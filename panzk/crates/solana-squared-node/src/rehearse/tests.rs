@@ -58,6 +58,7 @@ fn a_plan_says_where_everything_is() {
         ("\"prover-0\", ", "", "nobody proves"),
         ("hours = 1", "hours = 1\nproducers = [3, 2]", "of kind samasika"),
         ("hours = 1", "hours = 0", "hours"),
+        ("hours = 1", "hours = 1\nfront_limits = { actions_of_all = 6 }", "front_limits"),
         ("tools = \"/opt/agave/bin\"\n", "", "runs on this machine"),
     ] {
         assert!(PLAN.contains(from));
@@ -317,4 +318,31 @@ fn a_door_says_whose_it_is() {
     let heard = heard.join().unwrap();
     assert!(said == "{}" && heard.starts_with("POST /node/submit HTTP/1.1\r\n"), "{heard}");
     assert!(heard.contains("X-Forwarded-For: 10.1.2.3\r\n") && !heard.contains("8.8.8.8") && heard.ends_with("\r\n\r\nbody"), "{heard}");
+}
+
+#[test]
+fn custody_programs_use_the_manifest_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = PLAN.replace("[solana]", "[solana]\ncustody = true");
+    let p = plan(dir.path(), &text).unwrap();
+    assert!(plan(dir.path(), &text.replace("hours = 1", "hours = 1\nsettled_by = \"committee\"")).unwrap_err().contains("settlement by proof"));
+    let net = p.out().join("net");
+    let keys = p.out().join("solana-keys");
+    let o = p.keygen(&net, &Programs { vault: [1; 32], verifier: [2; 32] }).unwrap();
+    assert!(o.custody);
+    // Test the key files against a manifest with an already named room.
+    let execution = L1ExecutionKind::in_room(&format!("{}:{}", crate::cli::ROOM, hex::encode([4u8; 32])));
+    let mut m = generate_cluster_configs(&KeygenOptions { execution, max_seqs: 2, first_epoch: None, max_rounds: 1, tickets: 0, pool: false, ..o }).unwrap().manifest;
+    let c = m.custody.as_mut().unwrap();
+    (c.batch_circuit, c.escape_circuit) = ([1; 32], [1; 32]);
+    assert!(program_keys(&m, &net, &keys).unwrap_err().contains("ESCAPE_CIRCUIT"));
+    m.custody.as_mut().unwrap().escape_circuit = [2; 32];
+    program_keys(&m, &net, &keys).unwrap();
+    let c = m.proof_programs().unwrap();
+    for ((name, _), id) in COMPANIONS.into_iter().zip([c.stake, m.trampoline_program_id().unwrap().unwrap(), c.decider]) {
+        let bytes: Vec<u8> = serde_json::from_slice(&fs::read(keys.join(format!("{name}.json"))).unwrap()).unwrap();
+        assert_eq!(SigningKey::from_keypair_bytes(&bytes.try_into().unwrap()).unwrap().verifying_key().to_bytes(), id);
+    }
+    m.custody.as_mut().unwrap().stake = [5; 32];
+    assert!(program_keys(&m, &net, &keys).unwrap_err().contains("stake.key differs"));
 }

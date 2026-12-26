@@ -140,6 +140,9 @@ pub struct Plan {
     /// What the sequencer settles for nothing (default: as on a public network, 50 batches and then one in four minutes, and whoever comes then waits).
     #[serde(default)]
     pub purse: Option<crate::purse::PurseToml>,
+    /// What the front takes of one address and of all, by the names that its `[limits]` have (default: as on a public network, where all together may act sixty times a minute).
+    #[serde(default)]
+    pub front_limits: toml::Table,
     /// Where the network's keys are while it is there, and the results stay (default: beside the plan, under its name).
     #[serde(default)]
     pub out: Option<PathBuf>,
@@ -181,6 +184,9 @@ pub struct Solana {
     pub vault: Option<PathBuf>,
     /// `dsig_solana_sbf.so`, by whose word private notes leave a frozen vault.
     pub verifier: PathBuf,
+    /// Deploy the seven-instruction vault beside the verifier of the two named circuits.
+    #[serde(default)]
+    pub custody: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -270,6 +276,7 @@ impl Plan {
         if self.hours == 0 || self.base_port < 1024 || self.base_port > u16::MAX - LAST {
             return Err("hours is at least 1, and base_port leaves room for the ports of a network".into());
         }
+        self.front_limits.clone().try_into::<crate::front::Limits>().map_err(|e| format!("front_limits: {e}"))?;
         let mut of: BTreeMap<&str, &str> = BTreeMap::new();
         for m in &self.machines {
             plain("a machine's name", &m.name, "._-")?;
@@ -291,9 +298,12 @@ impl Plan {
             return Err("two machines of one name, or one directory twice".into());
         }
         let chain = self.machine(&self.solana.machine)?;
+        if self.solana.custody && self.settled_by != SettledBy::Proof {
+            return Err("solana.custody requires settlement by proof".into());
+        }
         match &self.solana.tools {
             Some(t) => plain("solana.tools", &t.to_string_lossy(), "/._-")?,
-            None if !chain.is_here() || self.solana.vault.is_none() || self.solana.features_off.is_some() => {
+            None if !chain.is_here() || (!self.solana.custody && self.solana.vault.is_none()) || self.solana.features_off.is_some() => {
                 return Err("without solana.tools the L1 is this program's own: it runs on this machine, has every feature, and vault names its program".into());
             }
             None => {}
@@ -376,6 +386,7 @@ impl Plan {
             },
             max_seqs: self.max_seqs,
             first_epoch: self.producers.is_empty().then_some(self.first_epoch.min(self.max_seqs)),
+            custody: self.solana.custody,
             program_id: Some(at.vault),
             exit_verifier: Some(at.verifier),
             slot_len: self.slot_len.unwrap_or(if self.producers.is_empty() { made.slot_len } else { 1 }),
@@ -576,6 +587,32 @@ fn solana_key(path: &Path) -> Result<[u8; 32], String> {
     Ok(k.verifying_key().to_bytes())
 }
 
+/// The deployment directory has exactly the program bytes every node receives.
+/// Where the validator deploys them, its CLI needs keypairs for those same IDs.
+const COMPANIONS: [(&str, &str); 3] = [
+    ("stake", crate::vault_program::STAKE_SO_ENV),
+    ("trampoline", crate::vault_program::TRAMPOLINE_SO_ENV),
+    ("last_proof", crate::vault_program::LAST_PROOF_SO_ENV),
+];
+
+fn program_keys(m: &crate::config::NetworkManifest, net: &Path, keys: &Path) -> Result<(), String> {
+    let Some(c) = m.proof_programs() else { return Ok(()) };
+    crate::vault_program::circuits_named(m)?;
+    let trampoline = m.trampoline_program_id()?.ok_or("no trampoline program ID")?;
+    for (file, id) in [("stake", c.stake), ("trampoline", trampoline), ("decider", c.decider)] {
+        let from = net.join("keys").join(format!("{file}.key"));
+        let k = crate::config::load_ed25519_signing_key(&from)
+            .map_err(|e| format!("{e}. Rehearsal deploys fresh programs. Unset SOLANA_SQUARED_{}_PROGRAM_ID", file.to_uppercase()))?;
+        if k.verifying_key().to_bytes() != id {
+            return Err(format!("{file}.key differs from network.toml"));
+        }
+        let name = if file == "decider" { "last_proof" } else { file };
+        let bytes = serde_json::to_vec(&k.to_keypair_bytes().to_vec()).map_err(|e| e.to_string())?;
+        crate::config::write_private(&keys.join(format!("{name}.json")), &bytes)?;
+    }
+    Ok(())
+}
+
 fn until(what: &str, within: Duration, mut f: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     let begun = Instant::now();
     loop {
@@ -628,14 +665,16 @@ fn up(p: &Plan) -> Result<Net, String> {
     let (deployer, vault, verifier) = (keys.join("deployer.json"), keys.join("vault.json"), keys.join("verifier.json"));
     let mint = Pubkey::new_from_array(solana_key(&deployer)?);
     let programs = Programs { vault: solana_key(&vault)?, verifier: solana_key(&verifier)? };
-    if p.solana.tools.is_some() {
-        steps.step(&format!("a validator on {}", chain.name), || start_solana(p, chain, binary, &mint, None))?;
-    }
-
     let made = steps.step("the network's keys", || generate_cluster_configs(&p.keygen(&net, &programs)?))?;
+    program_keys(&made.manifest, &net, &keys)?;
+    let rollout = out.join("rollout");
+    let nodes = steps.step("what each machine is sent", || {
+        let m = cluster(p, &made.cluster)?;
+        emit_deployment(&m, &rollout, Start::Processes(&p.processes()))?;
+        Ok(m.nodes)
+    })?;
     let (so, check) = (net.join("vault.so"), net.join("verifier.so"));
     steps.step("the vault's programs", || {
-        let at = format!("{}/solana", p.root(chain));
         for (named, what) in [(p.solana.vault.as_ref(), "vault"), (Some(&p.solana.verifier), "verifier")] {
             let Some(f) = named else { continue };
             let bytes = fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -645,14 +684,38 @@ fn up(p: &Plan) -> Result<Net, String> {
         }
         fs::write(&so, crate::vault_program::of(&made.manifest, p.solana.vault.as_deref())?).map_err(|e| format!("{}: {e}", so.display()))?;
         fs::copy(&p.solana.verifier, &check).map_err(|e| format!("{}: {e}", p.solana.verifier.display()))?;
-        let Some(tools) = &p.solana.tools else { return Ok(String::new()) };
-        chain.put(&[&deployer, &vault, &verifier, &so, &check], &at)?;
-        chain.sh(&format!(
-            "cd '{at}'; for w in vault verifier; do '{0}/solana' -u http://127.0.0.1:{1} -k deployer.json program deploy --program-id $w.json --upgrade-authority deployer.json $w.so; done",
-            tools.display(),
-            p.port(SOLANA)
-        ))
+        if p.solana.custody {
+            let deployed = rollout.join("artifacts");
+            if fs::read(&so).map_err(|e| e.to_string())? != crate::vault_program::LEAN {
+                return Err("solana.custody requires this build's vault_node.so".into());
+            }
+            for (name, _) in COMPANIONS {
+                let file = format!("{name}.so");
+                fs::copy(deployed.join(&file), net.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+            }
+        }
+        Ok(())
     })?;
+    if let Some(tools) = &p.solana.tools {
+        steps.step(&format!("a validator on {}", chain.name), || start_solana(p, chain, binary, &mint, None))?;
+        steps.step("deploy the programs", || {
+            let at = format!("{}/solana", p.root(chain));
+            let mut names = vec!["vault", "verifier"];
+            if p.solana.custody {
+                names.extend(COMPANIONS.map(|(name, _)| name));
+            }
+            let mut files = vec![deployer.clone()];
+            for name in &names {
+                files.push(keys.join(format!("{name}.json")));
+                files.push(net.join(format!("{name}.so")));
+            }
+            chain.put(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>(), &at)?;
+            chain.sh(&format!(
+                "cd '{at}'; for w in {}; do '{}/solana' -u http://127.0.0.1:{} -k deployer.json program deploy --program-id $w.json --upgrade-authority deployer.json $w.so; done",
+                names.join(" "), tools.display(), p.port(SOLANA)
+            ))
+        })?;
+    }
     steps.step("the vault", || {
         if p.solana.tools.is_some() {
             return crate::bootstrap::bootstrap(&net, &deployer, PAYER_LAMPORTS, FAUCET_LAMPORTS);
@@ -664,12 +727,6 @@ fn up(p: &Plan) -> Result<Net, String> {
         l1.airdrop_rpc(&mint.to_bytes(), OWN_LAMPORTS)
     })?;
 
-    let rollout = out.join("rollout");
-    let nodes = steps.step("what each machine is sent", || {
-        let m = cluster(p, &made.cluster)?;
-        emit_deployment(&m, &rollout, Start::Processes(&p.processes()))?;
-        Ok(m.nodes)
-    })?;
     // The script takes one node after another so that a committee that runs keeps its quorum. This one does not run yet, and no machine waits for the other's.
     steps.step("the nodes, on every machine at once", || {
         whole(each(p, |m| {
@@ -753,10 +810,18 @@ fn start_own(p: &Plan, chain: &Machine, binary: &str, net: &Path) -> Result<(), 
     let root = p.root(chain);
     let (dir, own) = (format!("{root}/solana"), format!("127.0.0.1:{}", p.port(SOLANA)));
     // A process is known by its directory, which its command names.
-    chain.put(&[&net.join("vault.so"), &net.join("verifier.so")], &dir)?;
+    let mut files = vec![net.join("vault.so"), net.join("verifier.so")];
+    let mut env = vec![format!("DSIG_SOLANA_SBF_SO={dir}/verifier.so")];
+    if p.solana.custody {
+        for (name, var) in COMPANIONS {
+            files.push(net.join(format!("{name}.so")));
+            env.push(format!("{var}={dir}/{name}.so"));
+        }
+    }
+    chain.put(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>(), &dir)?;
     let net = net.display();
     let command = format!("{root}/bin/{binary} l1-server --bind-addr {own} --program {dir}/vault.so --manifest {net}/network.toml --bootstrap-keys-dir {net}/keys");
-    chain.start(&beside_it(p, chain, &dir, 16, vec![format!("DSIG_SOLANA_SBF_SO={dir}/verifier.so")], command))?;
+    chain.start(&beside_it(p, chain, &dir, 16, env, command))?;
     until("the embedded L1", Duration::from_secs(300), || {
         // One that has ended says why, and nobody waits for it.
         let runs = chain.sh(&format!("'{dir}/run' state"))? == "runs";
@@ -853,6 +918,7 @@ fn beside(p: &Plan, network: &Path, keys: &Path, binary: &str, nodes: &[crate::c
         for (what, port) in [("faucet", FAUCET), ("explorer", EXPLORER)] {
             c += &at(what, port).map_or(String::new(), |a| format!("{what} = \"http://{a}\"\n"));
         }
+        c += &format!("[limits]\n{}", toml::to_string(&p.front_limits).map_err(|e| format!("front_limits: {e}"))?);
         m.sh(&format!("umask 077; cat > '{dir}/front.toml' <<'T'\n{c}T"))?;
         start(m, "front", addr, format!("front --config {dir}/front.toml"))?;
     }

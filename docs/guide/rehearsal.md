@@ -6,7 +6,7 @@ It makes the network by the steps of a public one: the vault's programs are depl
 
 ## What you need
 
-* The machine you give the command on has `ssh` and `rsync` to every machine of the plan without a password, to itself too, and `solana-squared` in a release build, in the checkout that it was built in.
+* The machine you give the command on has `ssh` and `rsync` to every machine of the plan without a password, to itself too, and `solana-squared` in a release build, in the checkout that it was built in. On another machine it needs the files that it reads there: `solana-squared artifacts --out-dir <dir>` writes them in the checkout, and where the directory was copied to `SSQ_L1_DIR=<dir>/rooms` names them.
 * Every machine is Linux of one kind of processor, and has `rsync`, `curl`, `ps`, `ss`, `setsid` and `timeout`.
 * The machines share a private network, such as a tailnet. Everything listens on it: the nodes' common token goes over it as it is.
 * Their clocks agree to two seconds. A node refuses what a peer signed a minute away from its own clock.
@@ -31,7 +31,7 @@ machine = "one"
 tools = "/opt/agave/bin"                # solana-test-validator and solana, there
 features_off = "mainnet-lacks.txt"      # features that it is to lack, one a line
 verifier = "dsig_solana_sbf.so"
-vault = "solana_squared_sbf.so"         # without it, the program that Lean writes
+vault = "solana_squared_sbf.so"         # checks proofs itself
 
 [[machine]]
 name = "one"
@@ -53,6 +53,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | Key | Default | |
 |---|---|---|
 | `tools` of `[solana]` | none | The directory of Solana's tools. Without it the L1 is the program's own, and `vault` names its program |
+| `custody` of `[solana]` | false | Use the seven-instruction vault and the verifier of the two circuits named below |
 | `ssh` of a machine | this machine | `<user>@<host>` |
 | `kind` | `one-sequencer` | Or `samasika`, with `producers = [30, 25, 25, 20]`: their stakes. They run as `sequencer`, `producer-1` and so on, each beside its `committee-<i>` |
 | `settled_by` | `proof` | Or `committee` |
@@ -62,11 +63,22 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `fault_bound` | the most that a third allows | Members that may be corrupt |
 | `gather_ms`, `round_timeout_ms` | as `keygen` has them | Of the sequencer, and of every node |
 | `purse` | 50 batches, then one in four minutes | What the sequencer [settles for nothing](operating.md#settings-of-the-sequencer): `{ burst = 100000, every_ms = 1000, settle_lamports = 1750000 }` for a network that is to be used hard. With the default people soon wait for minutes, as on a public one |
+| `front_limits` | as on a public network | The front's [limits](operating.md) by their names, as `{ actions = 100, all_actions = 1000 }`. All together may act sixty times a minute there, which a dozen people of a rehearsal reach |
 | `page` | none | The built web app, for the front |
 | `out` | beside the plan, by its name | Where the keys are while the network is there, and the results stay |
 | `under`, `threads`, `disk_gb` of a machine | none, all, 40 | What each process is started under, where `{gb}` is 12 for a prover, 16 for the validator, 4 for other nodes and less for what is beside them; threads of each node; and the free disk below which nothing is started |
 
 Files are named from the plan's own directory.
+
+## A vault beside a verifier
+
+For a proof network with an external verifier set `custody = true` in `[solana]`. Omit `vault` to use the embedded `vault_node.so`, or give the identical file. Keep `verifier` for the separate private-note verifier. On the machine running `up`, set the following before starting the network.
+
+* `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT` are distinct nonzero 32-byte names in hex, as the verifier writes them into receipts.
+* `SOLANA_SQUARED_LAST_PROOF_SO` names the program verifying those circuits. The manifest calls its address `decider`. The four-row `decider.so` is refused. A sample arithmetic circuit cannot certify a ledger transition.
+* The stake program and trampoline come from `solift/stake` and `solift/vault-trampoline`. To supply their paths set `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`. Leave program ID overrides unset so the rehearsal can deploy at fresh addresses.
+
+The validator deploys all five programs. LiteSVM loads the same files. The nodes wait for a receipt for each batch. You need a prover that writes receipts for the vault's V3 settlement statement. This checkout does not emit that network circuit. Booting the processes alone tells you nothing about settlement. For the self-contained proof path use the plan above.
 
 ## Up and down
 

@@ -220,9 +220,12 @@ impl LiteSvmRpc {
                 }
             };
             rpc.add_program(&p.decider, verifier)?;
-            return Ok(rpc);
-        }
-        if let Some(tramp_id) = m.trampoline_program_id()?
+            // A rehearsal also deploys the private-note verifier on the validator.
+            // A standalone custody vault needs only its circuit verifier.
+            if std::env::var_os(VERIFIER_SO).is_none() {
+                return Ok(rpc);
+            }
+        } else if let Some(tramp_id) = m.trampoline_program_id()?
             && let Some(tramp_so) = crate::vault_program::trampoline_of(None)?
         {
             rpc.add_program(&tramp_id, &tramp_so)?;
