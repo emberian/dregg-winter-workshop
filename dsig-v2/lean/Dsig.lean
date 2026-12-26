@@ -411,6 +411,7 @@ import Dsig.Crypto.AjtaiVerkleAndVolePsi
 import Dsig.Piop.LinearCapabilityChannel
 import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Prelude.OracleComp
+import Dsig.Prelude.VoteLock
 import Dsig.Crypto.SecGatedRelease
 import Dsig.Compiler.DarkFbaMembraneEmit
 import Dsig.ConcreteSecurity.DagPcdQromUnionBound
