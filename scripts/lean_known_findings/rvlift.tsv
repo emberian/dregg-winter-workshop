@@ -1,4 +1,3 @@
 premise never established	RvLift.Arx.Facts	run
 premise never established	RvLift.Arx.PortAccepted	trust: the prover's acceptance share on these host words exceeds the error share
 premise never established	RvLift.Isa.Fetched	run: the machine fetches and decodes at an aligned pc
-premise never established	RvLift.Isa.Instr.Encodable	to prove: of every decoded instruction, since decode zeroes bit 0 of B and J offsets

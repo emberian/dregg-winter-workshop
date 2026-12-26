@@ -6,7 +6,8 @@ import RvLift.Isa.Decode
 `decode_encode`: for every instruction whose B or J offset is even (the only offsets
 those formats can express), `decode (encode i) = some i`. With `encode` written field
 by field after the manual's format tables (`encR`, `encI`, `encS`, `encB`, `encU`,
-`encJ`), `decode` reads back each field `encode` wrote. That `decode` is the architecture's
+`encJ`), `decode` reads back each field `encode` wrote. Every instruction that `decode` gives is
+such an instruction (`decode_encodable`). That `decode` is the architecture's
 decoder is proved against Sail's in `rvlift/sail-bridge`.
 -/
 
@@ -185,5 +186,33 @@ theorem decode_encode (i : Instr) (h : i.Encodable) : decode (encode i) = some i
   | fence => rfl
   | ecall => rfl
   | ebreak => rfl
+
+/-- The low bit of a form that ends in a zero bit. -/
+theorem low_zero {n : Nat} (x : BitVec n) : (x ++ (0 : BitVec 1)).extractLsb' 0 1 = 0 := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.extractLsb'_toNat, BitVec.toNat_append_eq_mul_add, Nat.shiftRight_zero,
+    Nat.pow_one, BitVec.ofNat_eq_ofNat, BitVec.toNat_ofNat]
+  omega
+
+/-- **Every decoded instruction is one `encode` can express**: `immB` and `immJ` end in a zero bit. -/
+theorem decode_encodable {w : BitVec 32} {i : Instr} (h : decode w = some i) : i.Encodable := by
+  simp only [decode] at h
+  split at h
+  case h_3 => cases h; exact low_zero _
+  case h_5 =>
+    obtain ⟨op, -, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact low_zero _
+  all_goals
+    first
+    | (simp only [Option.map_eq_some_iff] at h; obtain ⟨_, -, rfl⟩ := h; exact trivial)
+    | (try simp only [decodeOp, decodeOp32, decodeOpImm, decodeOpImm32] at h
+       repeat' split at h
+       all_goals cases h
+       all_goals exact trivial)
+
+/-- Encoding a decoded instruction gives a word that decodes to it again. -/
+theorem decode_encode_decode {w : BitVec 32} {i : Instr} (h : decode w = some i) :
+    decode (encode i) = some i :=
+  decode_encode i (decode_encodable h)
 
 end RvLift.Isa
