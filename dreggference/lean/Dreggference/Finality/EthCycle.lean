@@ -236,10 +236,12 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
 /-- **What a decided light-client receipt is.** A receiver that registered the update program
 from the bootstrap proof's store `s0`, decided the receipt, and retains the entries `want` (each
 update's 24 claim words and the 34 words of the store after it, latest first) whose rolling digest
-from the leaf digest of `s0` is the receipt's (`Program::leaf_digest`, `Program::digest`), holds:
-either a light-client `Receipt` from the trusted root through `value count` updates to the store
-the receipt states, or a located clash of the rolling digest, or two starts with one leaf digest,
-or the failure event.
+from the leaf digest of `s0` is the receipt's (`Program::leaf_digest`, `Program::digest`), holds,
+outside the failure event: a history with the receipt's digest was executed, and every history with
+its length and digest is the retained one, or has a located clash of the rolling digest with it, or
+starts at another root with one leaf digest (`CycleSound.checked_request`); and when the retained
+history is the one executed, a light-client `Receipt` from the trusted root through `value count`
+updates to the store the receipt states.
 
 Who discharges the hypotheses: `res` is `CycleSound.Residual`, the cycle's one undischarged
 premise (as in `TxCycle.receipt`); `ok` the receiver's decision; `len`, `pinned` the receiver's
@@ -258,17 +260,15 @@ theorem decided {agg : Aggregate} {n : Network} {dom : Word} {e0 : Nat}
     (want : List Entry) (len : want.length = PanZk.Zkvm.CycleCounter.value count)
     (pinned : rolling H (L s0) want = f.digest)
     (claims : ∀ q ∈ want, Claimed agg q.pub) :
-    (e.start a s0 ∧ ∃ ps, ps.length = want.length ∧
-      Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) ∨
-    (∃ s es, e.start a s ∧ Executed (Registered c Ps hf) s es f.state ∧
-      (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
-    Failure A (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins := by
-  rcases checked_request res ok s0 want len pinned with ⟨⟨s, es, st, n, exec, roll⟩, only⟩ | fail
-  · rcases only s es n roll with ⟨rfl, rfl⟩ | clash | other
-    · exact .inl ⟨st, receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
-    · exact .inr (.inl ⟨s, es, st, exec, .inl clash⟩)
-    · exact .inr (.inl ⟨s, es, st, exec, .inr other⟩)
-  · exact .inr (.inr fail)
+    (((∃ s es, e.start a s ∧ es.length = want.length ∧ Executed (Registered c Ps hf) s es f.state ∧
+        rolling H (L s) es = f.digest) ∧
+      ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
+        (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
+      Failure A (Registered c Ps hf) (fun _ _ _ _ => False) L H G k play κ count coins) ∧
+    (Executed (Registered c Ps hf) s0 want f.state → ∃ ps, ps.length = want.length ∧
+      Receipt agg n (wordOf wb rootG) (bootstrapOf wb) ps (store f.state)) :=
+  ⟨checked_request res ok s0 want len pinned,
+    fun exec => receipt_of_executed hdom he0 h hPs br bi hs0 exec claims⟩
 
 #assert_std_axioms stateOf_window stepBlocked_shape registered_step chain_of_executed
   receipt_of_executed decided

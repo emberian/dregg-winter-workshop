@@ -238,53 +238,66 @@ theorem meaning_listed {N : Names} {gas : List Word → Nat} {S : Seen} {cs : Li
 
 /-! ## What a decided receipt means -/
 
-variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι}
-  {play : Play ι} {e : Experiment A ι} {a : A} {f : PanZk.Zkvm.CycleSound.Frame} {κ : Kind}
-  {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
+/-- **Every history the step relation executed is Jaune's fold.** For each history `es` (latest
+entry first) that `R` executed from a root `s` to the words `fin`, every block, every body prefix
+whose state a trie with root `s` holds, and every list of operations the history's words name in
+order: Jaune's fold of `Body.step` over them succeeds, adds the gas the words state to both
+counters, and the final state is held by a trie with root `r` and by no trie with another; or a
+clash at one step of that history (`ChainClash`). -/
+def Folds (N : Names) (gas : List Word → Nat) (S : Seen) (R : List Word → List Word → List Word → Prop)
+    (fin : List Word) (r : Raw) : Prop :=
+  ∀ s es, Executed R s es fin →
+    ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
+      Named N gas block p.executionGasUsed es.reverse ops →
+      ∀ T, Holds T p.state → rootOf T = root s →
+      ChainClash S block s es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
+        q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
+        q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
+        (∃ U, Holds U q.state ∧ rootOf U = r) ∧ ∀ U, Holds U q.state → rootOf U = r
 
-/-- **A decided receipt is Jaune's run of the operations it binds.** For a
-registration without a Join key whose step relation `R` has `Meaning N gas`: a receipt the
-receiver decides, outside the failure event, has a first state `s` the registration admits and
-`value count` entries (published words and state root after each step, in run order the reverse
-of `es`) whose rolling digest from the leaf digest of `s` is the receipt's digest; and for every
-block, every body prefix whose state a trie with root `s` holds, and every list of operations
-those words name in order, Jaune's fold of `Body.step` over them succeeds, adds the gas the words
-state to both counters, and the final state is held by a trie with the receipt's state root and
-by no trie with another root; or a clash at one step (`ChainClash`).
-
-Who discharges the hypotheses: `hR` is the circuit family's theorem (for plain transfers
-`TxPlainCycle.plain_listed`); `res` is `CycleSound.Residual`, the cycle's one undischarged
-premise (as in `Weth9Cycle.transfers` and `CyclePayment.payments`); `ok` is the receiver's
-decision; `clean` excludes the failure event `adaptive` counts; the naming of the operations and
-the state at the first root are the block statement's and the chain's (`run_chain`). -/
-theorem receipt {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
-    (hR : Meaning N gas S R)
-    (res : Residual R (fun _ _ _ _ => False) L H G k play e)
-    (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) :
-    ∃ s es, e.start a s ∧ es.length = value count ∧ rolling H (L s) es = f.digest ∧
-      ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-        Named N gas block p.executionGasUsed es.reverse ops →
-        ∀ T, Holds T p.state → rootOf T = root s →
-        ChainClash S block s es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-          q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
-          q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
-          (∃ U, Holds U q.state ∧ rootOf U = root f.state) ∧
-          ∀ U, Holds U q.state → rootOf U = root f.state := by
-  obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
-  refine ⟨s, es, st, len, roll, fun block p ops hn T hT hroot => ?_⟩
+/-- A step relation with `Meaning N gas S` folds every history it executed, to the final words'
+root (`run_chain` of `chain_of_executed`). -/
+theorem folds {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R) (fin : List Word) : Folds N gas S R fin (root fin) := by
+  intro s es exec block p ops hn T hT hroot
   have hsum : gasOf gas es.reverse = gasOf gas es := by simp [gasOf, List.map_reverse, List.sum_reverse]
   rcases run_chain hR block (chain_of_executed exec) p ops hn T hT hroot with hcol | ⟨q, hq, hg, hcg, held⟩
   · exact .inl hcol
   exact .inr ⟨q, hq, hsum ▸ hg, hsum ▸ hcg, held, roots_of_held held⟩
 
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.CycleKeyList.KeyList ι}
+  {play : Play ι} {e : Experiment A ι} {a : A} {f : PanZk.Zkvm.CycleSound.Frame} {κ : Kind}
+  {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
+
+/-- **A decided receipt is Jaune's run of the operations it binds.** For a registration without a
+Join key whose step relation `R` has `Meaning N gas`: a receipt the receiver decides, outside the
+failure event, was executed from a first state `s` the registration admits, through `value count`
+entries (published words and state root after each step, in run order the reverse of `es`) whose
+rolling digest from the leaf digest of `s` is the receipt's digest; and every history `R` executed
+to the receipt's state is Jaune's fold of the operations its words name, ending at a state held by a
+trie with the receipt's state root (`Folds`), or has a clash at one step.
+
+Who discharges the hypotheses: `hR` is the circuit family's theorem (for plain transfers
+`TxPlainCycle.plain_listed`); `res` is `CycleSound.Residual`, the cycle's one undischarged
+premise (as in `Weth9Cycle.transfers` and `CyclePayment.payments`); `ok` is the receiver's
+decision; `clean` excludes the failure event `adaptive` counts. -/
+theorem receipt {N : Names} {gas : List Word → Nat} {S : Seen} {R : List Word → List Word → List Word → Prop}
+    (hR : Meaning N gas S R)
+    (res : Residual R (fun _ _ _ _ => False) L H G k play e)
+    (ok : Decision k e a f κ count coins)
+    (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) :
+    (∃ s es, e.start a s ∧ es.length = value count ∧ Executed R s es f.state ∧
+      rolling H (L s) es = f.digest) ∧ Folds N gas S R f.state (root f.state) :=
+  ⟨reaches_chain res ok clean, folds hR f.state⟩
+
 /-- **The receipt for the words a receiver holds.** A receiver that retains the first root `s0`
 and the entries `want` (in the cycle's order, latest first) whose rolling digest is the
-receipt's: either the registration admits `s0` and for every block, prefix held at `s0` and
-operations the retained words name, Jaune's fold succeeds and ends at a state held at the
-receipt's root (or a clash at one step, `ChainClash`); or the extracted history differs from the
-retained one and the rolling digest has a clash at one index, or two starts with one leaf
-digest (`CycleSound.checked_request`); or the failure event.
+receipt's: outside the failure event, a history with the receipt's digest was executed, and every
+history with its length and digest is the retained one, or has a clash with it at one index, or
+starts at another root with one leaf digest (`CycleSound.checked_request`); and every history
+executed to the receipt's state is Jaune's fold of the operations its words name (`Folds`). So when
+the executed history is the retained one, the receiver's words are Jaune's run; and when it is not,
+the receiver holds a located clash with it.
 
 Who discharges the hypotheses: as for `receipt`; `len` and `pinned` are the receiver's own
 recomputation of the digest from the words it holds. -/
@@ -294,29 +307,15 @@ theorem receipt_words {N : Names} {gas : List Word → Nat} {S : Seen} {R : List
     (ok : Decision k e a f κ count coins)
     (s0 : List Word) (want : List Entry) (len : want.length = value count)
     (pinned : rolling H (L s0) want = f.digest) :
-    (e.start a s0 ∧ ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-        Named N gas block p.executionGasUsed want.reverse ops →
-        ∀ T, Holds T p.state → rootOf T = root s0 →
-        ChainClash S block s0 want.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-          q.executionGasUsed = p.executionGasUsed + gasOf gas want ∧
-          q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas want ∧
-          ∀ U, Holds U q.state → rootOf U = root f.state) ∨
-    (∃ s es, e.start a s ∧ Executed R s es f.state ∧
-      (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
-    Failure A R (fun _ _ _ _ => False) L H G k play κ count coins := by
-  rcases checked_request res ok s0 want len pinned with ⟨⟨s, es, st, n, exec, roll⟩, only⟩ | fail
-  · rcases only s es n roll with ⟨rfl, rfl⟩ | clash | other
-    · refine .inl ⟨st, fun block p ops hn T hT hroot => ?_⟩
-      have hsum : gasOf gas es.reverse = gasOf gas es := by
-        simp [gasOf, List.map_reverse, List.sum_reverse]
-      rcases run_chain hR block (chain_of_executed exec) p ops hn T hT hroot with hcol | ⟨q, hq, hg, hcg, held⟩
-      · exact .inl hcol
-      exact .inr ⟨q, hq, hsum ▸ hg, hsum ▸ hcg, roots_of_held held⟩
-    · exact .inr (.inl ⟨s, es, st, exec, .inl clash⟩)
-    · exact .inr (.inl ⟨s, es, st, exec, .inr other⟩)
-  · exact .inr (.inr fail)
+    (((∃ s es, e.start a s ∧ es.length = want.length ∧ Executed R s es f.state ∧
+        rolling H (L s) es = f.digest) ∧
+      ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
+        (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
+      Failure A R (fun _ _ _ _ => False) L H G k play κ count coins) ∧
+    Folds N gas S R f.state (root f.state) :=
+  ⟨checked_request res ok s0 want len pinned, folds hR f.state⟩
 
-#assert_std_axioms receipt receipt_words
+#assert_std_axioms folds receipt receipt_words
 
 /-! ## Steps under their own registrations, joined at their roots
 

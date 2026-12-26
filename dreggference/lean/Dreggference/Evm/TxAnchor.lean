@@ -15,9 +15,10 @@ statement about Ethereum's finalized state.
 
 `anchored`: from both receipts, either a SHA-256 collision, or a finalized, valid light-client
 header of the canonical chain with the store's slot whose execution state root is the cycle's
-first root, such that for every Jaune state held at that root (every body prefix over it) and
-every list of operations the cycle receipt's words name, Jaune's fold succeeds and ends at a
-state held at the cycle receipt's root and at no other, or a Keccak-256 collision.
+first root, from which a history with the cycle receipt's digest was executed; and every executed
+history is Jaune's fold of the operations its words name, from every state held at its first root
+to a state held at the cycle receipt's root and at no other, or has a Keccak-256 collision at one
+of its steps (`TxCycle.Folds`).
 `anchored_header`: the same, read against a Jaune `Header` whose state-root field the receiver
 compares with the cycle receipt's root.
 
@@ -73,27 +74,18 @@ theorem anchored {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg 
     let h := finalHeader bs ps
     b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
       h.beacon.slot.toNat = lt.slot ∧ h.execution.stateRoot.toList = root s0 ∧
-      ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
-        ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-          Named N gas block p.executionGasUsed es.reverse ops →
-          ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-            q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
-            q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
-            ∀ U, Holds U q.state → rootOf U = root f.state := by
+      (∃ es, es.length = value count ∧ Executed R s0 es f.state ∧ rolling H (L s0) es = f.digest) ∧
+      Folds N gas S R f.state (root f.state) := by
   rcases Dreggference.Finality.EthereumChain.receipt_final hon trusted anchor lc with
     ⟨hf, hc, _, hs, he⟩ | col
-  · obtain ⟨s, es, st, len, roll, run⟩ := receipt hR res ok clean
+  · obtain ⟨⟨s, es, st, len, exec, roll⟩, fo⟩ := receipt hR res ok clean
     obtain rfl := start s st
-    refine .inr ⟨hf, hc, hs, by rw [he, link], es, len, roll, fun block p ops hn T hT hroot => ?_⟩
-    rcases run block p ops hn T hT (by rw [hroot, he, link]) with hcol | ⟨q, hq, hg, hcg, _, all⟩
-    · exact .inl hcol
-    · exact .inr ⟨q, hq, hg, hcg, all⟩
+    exact .inr ⟨hf, hc, hs, by rw [he, link], ⟨es, len, exec, roll⟩, fo⟩
   · exact .inl col
 
 /-- **The same, against a header's state-root field.** For a Jaune `Header` whose state root
-(32 big-endian bytes) is the cycle receipt's root, the fold ends at a state held at the header's
-state root. Who discharges `hend`: the receiver, comparing the receipt's state words with the
+(32 big-endian bytes) is the cycle receipt's root, every executed history folds to a state held at
+the header's state root. Who discharges `hend`: the receiver, comparing the receipt's state words with the
 header's field; the header itself (its hash, its RLP decoding, that it is the block whose
 operations the words name) is the block statement's (`Recording.lean` reads it, Jaune's
 `Header` decodes it). Other hypotheses as for `anchored`. -/
@@ -117,19 +109,11 @@ theorem anchored_header {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
     let h := finalHeader bs ps
     b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
       h.beacon.slot.toNat = lt.slot ∧ h.execution.stateRoot.toList = root s0 ∧
-      ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
-        ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-          Named N gas block p.executionGasUsed es.reverse ops →
-          ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-            ∀ U, Holds U q.state →
-              rootOf U = (List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8 := by
-  rcases anchored hon trusted anchor lc hR res ok clean start link with col | ⟨hf, hc, hs, hr, es, len, roll, run⟩
+      (∃ es, es.length = value count ∧ Executed R s0 es f.state ∧ rolling H (L s0) es = f.digest) ∧
+      Folds N gas S R f.state ((List.range 32).reverse.map fun i => (hd.stateRoot.toNat / 256 ^ i).toUInt8) := by
+  rcases anchored hon trusted anchor lc hR res ok clean start link with col | ⟨hf, hc, hs, hr, run, fo⟩
   · exact .inl col
-  refine .inr ⟨hf, hc, hs, hr, es, len, roll, fun block p ops hn T hT hroot => ?_⟩
-  rcases run block p ops hn T hT hroot with hcol | ⟨q, hq, _, _, all⟩
-  · exact .inl hcol
-  · exact .inr ⟨q, hq, fun U hU => (all U hU).trans hend⟩
+  exact .inr ⟨hf, hc, hs, hr, run, hend ▸ fo⟩
 
 #assert_std_axioms anchored anchored_header
 

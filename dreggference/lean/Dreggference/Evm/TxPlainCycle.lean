@@ -248,15 +248,11 @@ theorem plain_transfers (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shap
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure A (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) (fun _ _ _ _ => False)
       L H G k play κ count coins) :
-    ∃ s es, e.start a s ∧ es.length = value count ∧ rolling H (L s) es = f.digest ∧
-      ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-        Named (TxNames PlainNames) plainGas block p.executionGasUsed es.reverse ops →
-        ∀ T, Holds T p.state → rootOf T = root s →
-        ChainClash PlainSeen block s es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-          q.executionGasUsed = p.executionGasUsed + gasOf plainGas es ∧
-          q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf plainGas es ∧
-          (∃ U, Holds U q.state ∧ rootOf U = root f.state) ∧
-          ∀ U, Holds U q.state → rootOf U = root f.state :=
+    (∃ s es, e.start a s ∧ es.length = value count ∧
+        Executed (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts) s es f.state ∧
+        rolling H (L s) es = f.digest) ∧
+      Folds (TxNames PlainNames) plainGas PlainSeen (Listed (shapes.map fun q => plainStep q.1 q.2) plainPorts)
+        f.state (root f.state) :=
   receipt (plain_listed shapes hS) res ok clean
 
 #assert_std_axioms plain_transfers

@@ -13,10 +13,14 @@ Jaune from Ethereum's finalized state (`TxAnchor.anchored`).
 
 `finalized_run` joins the two: from both decided receipts, the receiver's retained light-client
 entries, and the receiver's comparison of the operation cycle's first root with the light-client
-store's words 9..16, either a located clash or failure event of the light-client cycle, or a
-SHA-256 collision, or a finalized, valid light-client header of the canonical chain whose
-execution state root is the operation cycle's first root and from which Jaune's fold of the
-operations the words name ends at the operation cycle's root (or a Keccak-256 collision).
+store's words 9..16: what `EthCycle.decided` says of the light-client cycle (a run with its digest,
+each run with that digest the retained one or a located clash with it, or the failure event; and a
+light-client `Receipt` when the retained run is the one executed); and of every such `Receipt`,
+either a SHA-256 collision among what it hashed, or a finalized, valid light-client header of the
+canonical chain whose execution state root is the operation cycle's first root, from which a run
+with the operation cycle's digest was executed, every executed run being Jaune's fold of the
+operations its words name to the operation cycle's root (or a Keccak-256 collision at one of its
+steps, `TxCycle.Folds`).
 -/
 
 namespace Dreggference.Evm.FinalizedRun
@@ -80,29 +84,30 @@ theorem finalized_run {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest
     (clean : ¬ Failure A R (fun _ _ _ _ => False) L H G k play κ count coins)
     {s0 : List PanZk.Zkvm.CycleCounter.Word} (start : ∀ s, e.start a s → s = s0)
     (link : root s0 = (store f'.state).stateRoot.toList) :
-    ((∃ s es, e'.start a' s ∧ Executed (Registered c Ps hf) s es f'.state ∧
-        (Clash H' (L' s) (L' l0) es want ∨ (s ≠ l0 ∧ L' s = L' l0))) ∨
-      Failure A' (Registered c Ps hf) (fun _ _ _ _ => False) L' H' G' k' play' κ' count' coins') ∨
-    (∃ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
-      ps.length = want.length ∧
-    (Dreggference.Finality.Ssz.Clash
-        (Dreggference.Finality.EthereumChain.receiptSeen hon cp (Dreggference.Finality.EthStep.bootstrapOf wb) ps) ∨
-    let h := Dreggference.Finality.EthereumChain.finalHeader (Dreggference.Finality.EthStep.bootstrapOf wb) ps
-    b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
-      h.beacon.slot.toNat = (store f'.state).slot ∧ h.execution.stateRoot.toList = root s0 ∧
-      ∃ es, es.length = value count ∧ rolling H (L s0) es = f.digest ∧
-        ∀ (block : BlockContext) (p : Body.Prefix) (ops : List BodyOperation),
-          Named N gas block p.executionGasUsed es.reverse ops →
-          ∀ T, Holds T p.state → rootOf T = h.execution.stateRoot.toList →
-          ChainClash S block s0 es.reverse ops p T ∨ ∃ q, ops.foldlM (Body.step block) p = .ok q ∧
-            q.executionGasUsed = p.executionGasUsed + gasOf gas es ∧
-            q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf gas es ∧
-            ∀ U, Holds U q.state → rootOf U = root f.state)) := by
-  rcases Dreggference.Finality.EthCycle.decided hdom he0 hc hPs lres lok br bi hs0 want len pinned claims with
-    ⟨_, ps, hlen, lc⟩ | other | fail
-  · exact .inr ⟨ps, hlen, TxAnchor.anchored hon trusted anchor lc hR res ok clean start link⟩
-  · exact .inl (.inl other)
-  · exact .inl (.inr fail)
+    (((∃ s es, e'.start a' s ∧ es.length = want.length ∧ Executed (Registered c Ps hf) s es f'.state ∧
+        rolling H' (L' s) es = f'.digest) ∧
+      ∀ s es, es.length = want.length → rolling H' (L' s) es = f'.digest →
+        (s = l0 ∧ es = want) ∨ Clash H' (L' s) (L' l0) es want ∨ (s ≠ l0 ∧ L' s = L' l0)) ∨
+      Failure A' (Registered c Ps hf) (fun _ _ _ _ => False) L' H' G' k' play' κ' count' coins') ∧
+    (Executed (Registered c Ps hf) l0 want f'.state →
+      ∃ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
+        ps.length = want.length ∧
+        Dreggference.Finality.EthereumChain.Receipt agg n
+          (Dreggference.Finality.EthSlab.wordOf wb Dreggference.Finality.EthStep.rootG)
+          (Dreggference.Finality.EthStep.bootstrapOf wb) ps (store f'.state)) ∧
+    ∀ ps : List (Dreggference.Finality.EthereumChain.Update × Dreggference.Finality.Ssz.Committee),
+      Dreggference.Finality.EthereumChain.Receipt agg n
+        (Dreggference.Finality.EthSlab.wordOf wb Dreggference.Finality.EthStep.rootG)
+        (Dreggference.Finality.EthStep.bootstrapOf wb) ps (store f'.state) →
+      Dreggference.Finality.Ssz.Clash
+          (Dreggference.Finality.EthereumChain.receiptSeen hon cp (Dreggference.Finality.EthStep.bootstrapOf wb) ps) ∨
+      let h := Dreggference.Finality.EthereumChain.finalHeader (Dreggference.Finality.EthStep.bootstrapOf wb) ps
+      b.final h.beacon ∧ h.checked Dreggference.Finality.Ssz.sha ∧
+        h.beacon.slot.toNat = (store f'.state).slot ∧ h.execution.stateRoot.toList = root s0 ∧
+        (∃ es, es.length = value count ∧ Executed R s0 es f.state ∧ rolling H (L s0) es = f.digest) ∧
+        Folds N gas S R f.state (root f.state) :=
+  have d := Dreggference.Finality.EthCycle.decided hdom he0 hc hPs lres lok br bi hs0 want len pinned claims
+  ⟨d.1, d.2, fun _ lc => TxAnchor.anchored hon trusted anchor lc hR res ok clean start link⟩
 
 #assert_std_axioms finalized_run
 
