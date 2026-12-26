@@ -18,7 +18,7 @@ What to do, in order, when a network is opened, changed or in trouble. [A public
 
 Which vault: `--vault checks` is the one that settles by proof today. `--vault custody`, the default of the script, is the seven-instruction vault beside a verifier. No job of this repository emits its `last_proof.so`, so such a network opens and then settles nothing. Choose it only with a verifier of your own two circuits.
 
-1. **Programs.** `checks` takes `solana_squared_sbf.so`, `trampoline.so` and `dsig_solana_sbf.so`. `custody` takes `vault_node.so`, `stake.so`, `trampoline.so` and `last_proof.so`, and two more where the manifest names them: `escape_item.so` (`scripts/emit-all solift/escape-item`), which `keygen` never names yet, and `crossing.so` where the ledger runs programs of Solana. The script deploys the first four. `bootstrap` refuses to open the vault until each program that the manifest names is there.
+1. **Programs.** `checks` takes `solana_squared_sbf.so`, `trampoline.so` and `dsig_solana_sbf.so`. `custody` takes `vault_node.so`, `stake.so`, `trampoline.so` and `last_proof.so`, and `escape_item.so` (`scripts/emit-all solift/escape-item`), which `keygen` pins unless you name an escape circuit of the verifier's own. It takes `crossing.so` too where the ledger runs programs of Solana, and that one the script does not deploy. `bootstrap` refuses to open the vault until each program that the manifest names is there.
 2. **Look at the plan.** Without `--execute-stage` the script changes nothing.
 
 ```sh
@@ -170,6 +170,6 @@ solana-squared escape   --manifest network.toml --payer-key <key> --address <acc
 ```
 
 * **A vault that checks proofs itself, or goes by its committee** counts the lease and then the wind time. `wind-out` freezes it, and each command after it works.
-* **The vault beside a verifier** counts the wind time alone, from its last batch. It has no instruction that only freezes: `wind-out` gives the oldest entry back that no batch took, and that freezes it. With an empty queue it says so. Everything else needs a receipt of the escape circuit. `escape_item.so` writes one for a private note and for what a cleared private order is owed, where the vault was opened with it, which `keygen` does not do yet. For an *account* there is no such program, and for none of them a command. So with the commands of today only entries of the queue and exits of settled batches leave such a vault after a freeze.
+* **The vault beside a verifier** counts the wind time alone, from its last batch. It has no instruction that only freezes: `wind-out` gives the oldest entry back that no batch took, and that freezes it. With an empty queue it says so. The first `escape` past that time freezes it as well. `escape` writes the receipt that this vault asks for and has the account paid, whole and once, and a Solana address signs there too, with `--signer-key`. It needs `escape_item.so` pinned when the vault was opened. Private notes, cleared orders and treasuries have a way out in the program and no command yet: [what it can take out](architecture.md#what-you-keep-when-everybody-is-gone).
 
 [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
