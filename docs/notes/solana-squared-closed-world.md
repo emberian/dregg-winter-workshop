@@ -48,13 +48,13 @@ SHA-256 of the vault, the kind and the number; a proof that Solana took had coin
 | `third` | at most a third of each table's stake is off the rules | the assumption on people, and stays |
 | `votes`, `signs` | the others vote and sign by the rules | the node's to keep, which has no definition in Lean |
 | `Setup.producers` | producers follow the rule, the lottery gives a pivot in every 22,118 slots and enough slots on the rules, and no two of their blocks have one digest | the first is the node's; how likely the second fails is counted in `Samasika/MarginNumbers`, and the two are not joined |
-| `Fits`, of each transaction in `Out` | the transaction's units are enough, and what it hashes is among what `Broken` ranges over | the first by measurement; the second is a choice of what is counted |
+| `Fits`, of each transaction in `Out` | the transaction's units are enough, and what it hashes is among what `Broken` ranges over | the first by measurement (for the seven instructions of the custody program `Clean.Budget.clean_afford` has it, under a tariff for the runtime's calls); the second is a choice of what is counted |
 
 **What meets the premises.** On the day of deployment, before any run, they all hold together (`Whole/SolanaWorld.a_first_day`), and there is no vault yet. That the specification does run the emitted file
 is computed and not proved: `solana-vault-runs` has it open a vault, take an entry of five lamports, end and give them back, each taken. A history with those runs is not written down as a proof, for that needs the other direction, that what the
 program accepts the specification takes. With a life of the program's model in place of `happened` (`Supposed`, of which `holds_of_life` says the same), they hold of a world with a vault (`Whole/Witness.a_world`): on one chain a vault was opened over the root of a ledger in which nobody has anything, took an entry of
 five lamports, and ended, by three runs of the emitted file. What is counted as hashed there is the first ledger's commitment and what these runs open, and no more; if it were everything, two of it would have one digest
-and the statement would say nothing. The statement then says of that world that the five go back. What stands beside it is that a machine has units enough (`Enough`). That world has no settled batch, for one needs a last
+and the statement would say nothing. The statement then says of that world that the five go back. What stands beside it is that no call of the runtime costs more than a tariff (`Meter.Rates`); that the units are then enough is a theorem (`Vault/Enough`). That world has no settled batch, for one needs a last
 proof that was taken, and none is in Lean; so of `shown` and `certified` it shows only that they hold where nothing was settled, and of `carried` where nothing was carried out. A batch that is proved, by itself, is in
 `Whole/Fields` (`a_tick_is_proved`), with what several premises fail of.
 
