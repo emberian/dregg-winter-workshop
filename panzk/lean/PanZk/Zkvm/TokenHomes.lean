@@ -14,7 +14,7 @@ The reserve is one heap for all accounts of a mint, and no list says whose token
   are: on the way, on an instance, on one further down, or in the last state of a dead one. It holds in every world reached from one with nothing in the air and no
   account away.
 * `reserve_pays`: so whichever account comes home next, the reserve has its tokens, and what is left is that of the others.
-* `total_kept`: the tokens of a mint in all accounts, home and away, are what they were, but for what a run on Solana itself issued or burned.
+* `total_accounted`: a top-layer birth adds exactly the new balance. A top-layer run changes the total by its outputs less its inputs. All other steps preserve it.
 
 What it asks of the token program is `Conserves`: a run below neither issues tokens nor burns them, account for account of a mint. Below there is no mint to do either
 with, for none comes down. On Solana a run may do both. `tooth_paid_as_it_left` is what happens to the reserve when an account is paid as it left.
@@ -238,13 +238,19 @@ theorem reserve_pays {l : List (K × C)} (once : (l.map (·.1)).Nodup) (s : Step
     ∃ b', Step t Runs b b' ∧ (k, Side.home c) ∈ b'.at_ :=
   ⟨_, .fetch b k c there fun m => token_away_balances_sum_eq_reserve once s m ▸ held_le_away m there, List.mem_map.2 ⟨_, there, ite_eq_left rfl⟩⟩
 
-/-- **To go down, to be changed there and to come home issues nothing and burns nothing.** -/
-theorem total_kept (nd : (b.at_.map (·.1)).Nodup) (s : Step t Runs b b') (m : M) :
-    total t m b'.at_ = total t m b.at_ ∨ (∃ rs, Runs rs ∧ b'.at_ = wrote .home rs b.at_) ∨ ∃ k c, b'.at_ = (k, .home c) :: b.at_ := by
+/-- Each change in the total has an exact top-layer source. In particular
+a newly listed account may already have a balance, even without a run. -/
+theorem total_accounted (nd : (b.at_.map (·.1)).Nodup) (s : Step t Runs b b') (m : M) :
+    total t m b'.at_ = total t m b.at_ ∨
+    (∃ rs, Runs rs ∧ b'.at_ = wrote .home rs b.at_ ∧
+      total t m b'.at_ + before t m rs = total t m b.at_ + after t m rs) ∨
+    ∃ k c, b'.at_ = (k, .home c) :: b.at_ ∧ total t m b'.at_ = held t m c + total t m b.at_ := by
   have e : ∀ l : List (K × Side C), total t m l = weigh (fun s => held t m s.content) l := fun _ => rfl
   cases s with
-  | above rs once runs there => exact .inr (.inl ⟨rs, runs, rfl⟩)
-  | born k c free => exact .inr (.inr ⟨k, c, rfl⟩)
+  | above rs once runs there =>
+    exact .inr (.inl ⟨rs, runs, rfl, (weigh_wrote (fun s => held t m s.content) .home rs nd once there).2⟩)
+  | born k c free =>
+    exact .inr (.inr ⟨k, c, rfl, by simp only [total, List.map_cons, List.sum_cons, Side.content]⟩)
   | below rs once runs keeps there =>
     have w := (weigh_wrote (fun s => held t m s.content) .away rs nd once there).2
     have c := keeps m
@@ -260,6 +266,14 @@ theorem total_kept (nd : (b.at_.map (·.1)).Nodup) (s : Step t Runs b b') (m : M
     have w := weigh_put (fun s => held t m s.content) (s' := .home c) nd there
     refine .inl ?_
     rw [e, e]; simp only [Side.content] at w ⊢; omega
+
+/-- **To go down, to be changed there and to come home issues nothing and burns nothing.** -/
+theorem total_kept (nd : (b.at_.map (·.1)).Nodup) (s : Step t Runs b b') (m : M) :
+    total t m b'.at_ = total t m b.at_ ∨ (∃ rs, Runs rs ∧ b'.at_ = wrote .home rs b.at_) ∨ ∃ k c, b'.at_ = (k, .home c) :: b.at_ := by
+  rcases total_accounted nd s m with eq | ⟨rs, runs, wrote', _⟩ | ⟨k, c, born, _⟩
+  · exact .inl eq
+  · exact .inr (.inl ⟨rs, runs, wrote'⟩)
+  · exact .inr (.inr ⟨k, c, born⟩)
 
 /-! ## The books are the layers'
 
@@ -362,6 +376,13 @@ def two : Books Nat Nat Unit := opened [(1, 100), (2, 5)]
 
 def coins : Holds Nat Unit := fun n => some ((), n)
 
+/-- A starting balance enters the books at birth even if no program runs. -/
+#tooth tooth_birth_is_an_input :
+    let start : Books Nat Nat Unit := opened []
+    let next := { start with at_ := [(1, Side.home 7)] }
+    Step coins (fun _ => False) start next ∧ total coins () next.at_ ≠ total coins () start.at_ := by
+  exact ⟨.born _ 1 7 (by simp [opened]), by decide⟩
+
 /-- Both leave, the first pays the second 30 below, and the second is home first. -/
 def paid : Books Nat Nat Unit := ⟨[(1, .away 70), (2, .home 35)], fun _ => 70⟩
 
@@ -377,6 +398,6 @@ theorem second_home_first : Steps coins (fun _ => True) two paid := by
 
 end Example
 
-#assert_std_axioms token_away_balances_sum_eq_reserve reserve_pays total_kept Shows.move Backed.step Example.second_home_first
+#assert_std_axioms token_away_balances_sum_eq_reserve reserve_pays total_accounted total_kept Example.tooth_birth_is_an_input Shows.move Backed.step Example.second_home_first
 
 end PanZk.Zkvm.TokenHomes
