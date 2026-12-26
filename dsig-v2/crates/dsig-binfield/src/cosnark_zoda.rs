@@ -2916,6 +2916,8 @@ const _: usize = MAX_CLAIMS;
 
 #[cfg(test)]
 mod tests {
+    mod prover_kat;
+
     use super::*;
     use crate::pcs::BinPcsParams;
     use crate::poly::mle_eval_gf64;
