@@ -22,8 +22,8 @@ anybody. What corrupt members hand out and sign besides is any table at all (`sh
 do not run the program. `the_committee_locks_and_opens`: four members, one of them corrupt, whose second round locks a batch, opens its ticket and signs its header.
 
 **Where the node does more or otherwise.** It checks the batch before it votes (`BlindBatch::check`) and the proofs before it signs a header; a program that refuses more is on the rules as well. Where there are many producers a lock is of all the blocks from its number up to the
-one voted on, of which the first alone has orders (`Committee::locks`, `above`); `holds v` is then what the batches that a lock of `v` is of have between them. A member's shares of the *sums* of orders and its single-use keys of tickets it gives under a quorum's seal of the inputs, before any lock
-(`Seat::open_inputs`), or by the lock of a batch that has nothing opened yet (`Seat::open_locked`): of those nothing is said here.
+one voted on, of which the first alone has orders (`Committee::locks`, `above`); `holds v` is then what the batches that a lock of `v` is of have between them. A member's shares of the *sums* of orders and its single-use keys of tickets it gives by the lock of a batch that has nothing opened yet
+(`Seat::open_locked`): of those nothing is said here.
 -/
 
 namespace PanZk.Zkvm.CommitteeProgram

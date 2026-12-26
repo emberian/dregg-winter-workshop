@@ -31,7 +31,7 @@ const fn hex<const N: usize>(s: &str) -> [u8; N] {
     out
 }
 
-/// Keccak-256 of the 1,852 bytes at USDC's address on Base (Lean `TokenCode.usdcProxy`).
+/// Keccak-256 of the 1,852 bytes at USDC's address on Base (Lean `TokenCode.usdcProxyCode`).
 pub const USDC_PROXY_CODE: Word = hex("a6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab");
 /// Circle's `FiatTokenV2_2` on Base, and Keccak-256 of its 23,464 bytes.
 pub const USDC_IMPL: Address = hex("2ce6311ddae708829bc0784c967b7d77d19fd779");
@@ -39,7 +39,7 @@ pub const USDC_IMPL_CODE: Word = hex("11b75a237997ab8328f65b2d5a55c10f0346d0a175
 const USDC_IMPL_AT: Word = hex("7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3");
 const USDC_ADMIN_AT: Word = hex("10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b");
 
-/// Keccak-256 of the 283 bytes that every stock token on Robinhood Chain has (Lean `TokenCode.equityProxy`).
+/// Keccak-256 of the 283 bytes that every stock token on Robinhood Chain has (Lean `TokenCode.equityProxyCode`).
 pub const EQUITY_CODE: Word = hex("6c1fdd40002dcb440c7fff6a84171404d279ccb057803b65826f7546acd65630");
 /// The beacon that they ask who may trade and which implementation runs, and the implementation it names.
 pub const EQUITY_BEACON: Address = hex("e10b6f6b275de231345c20d14ab812db62151b00");
