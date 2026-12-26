@@ -1011,12 +1011,27 @@ theorem sound (h2 : Char2 R) (hv : I.Valid) (S : List R) (hS : S.Nodup)
         = slotDefect E (fun i => I.ws.getD i 0) (shiftOf I.ws) i g r from ite_eq_left hg]
       exact of_decide_eq_false hAr
 
+/-- Fixed tables that pass on more tuples than the soundness allowance
+have a static decoding. No claim about an individual accepting draw is
+needed. The decoded permutation can then be used by `run_of_static`. -/
+theorem static_of_acceptance (h2 : Char2 R) (hv : I.Valid) (S : List R) (hS : S.Nodup)
+    (acc : List R → Nat → R) (P : List R → List R → UniPoly R)
+    (often : I.numerator * S.length ^ I.coins <
+      ((tuples S I.coins).filter (I.accepts E acc P)).length * S.length) :
+    ∃ a, I.Static E a := by
+  apply Classical.byContradiction
+  intro absent
+  apply Nat.not_le_of_gt often
+  refine I.sound E h2 hv S hS acc P (I.accepts E acc P) fun u hu => ⟨hu, ?_⟩
+  rintro ⟨a, ha, _⟩
+  exact absent ⟨a, ha⟩
+
 end Sound
 
 end Cycle
 
 #assert_std_axioms Cycle.terms_full Cycle.terms_len Cycle.terminal_eq Cycle.cube_gap
   Cycle.parityRes_eq Cycle.tierRes_eq Cycle.readSum_eq Cycle.contRes_zero_iff
-#assert_std_axioms Cycle.z_count Cycle.defect_count Cycle.reject Cycle.sound
+#assert_std_axioms Cycle.z_count Cycle.defect_count Cycle.reject Cycle.sound Cycle.static_of_acceptance
 
 end Dsig.Piop.HotwireRows

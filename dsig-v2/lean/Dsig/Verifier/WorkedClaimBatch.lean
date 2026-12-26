@@ -309,6 +309,11 @@ theorem loop (zb rb n K i : UInt64) : Tests.loop P zb rb n K i := by
 termination_by (K - i).toNat
 decreasing_by exact sub_succ_lt ‹i < K›
 
+/-- Public operations suffice for all weight tests in every receiver
+run. The loop proof covers selectors and the tests inside tiled pieces. -/
+theorem receiver (K : UInt64) (defer : Bool) : Tests.receiver P K defer :=
+  fun _ _ => h.loop _ _ _ _ _
+
 end PublicOps
 end publicWeights
 
@@ -361,14 +366,13 @@ theorem sound (cl : List UInt64)
   have e : (rrun hb cl).p = ClaimBatchCEnd.run (ops D) (cbClear (env D) D.Ph b) (D.arena.atCb b)
       (UInt64.ofNat cl.length) ((vals cl).map (BH.eval b)) (UInt64.ofNat cl.length) false :=
     ClaimBatchCRecv.receive_hom (refHom hb) (rstart hb cl) _ false
-  refine ⟨fun _ => rfl, fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_, fun _ _ _ => ?_⟩
+  refine ⟨fun _ => rfl, fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_, fun _ => (publicOps hb).receiver _ _⟩
   · have hx' : car x = false := hx
     refine Eq.trans ?_ (zeroB_pub b x hx').symm
     show isZ x = _
     unfold isZ; rw [hx']; rfl
   · rw [← e]; exact (rrun hb cl).g h.1
   · rw [← e]; exact of_decide_eq_true h.2
-  · exact (publicOps hb).loop _ _ _ _ _
 
 end ref
 
@@ -483,6 +487,6 @@ the contract. -/
   rw [ClaimBatchCEnd.Tests.segments, dite_eq_left (by change (0 : UInt64) < 1; decide)] at hc
   exact hc.2.1.2
 
-#assert_std_axioms erased_publicity PublicOps.loop publicOps first_test refHom sound worked_hiding worked_holds workedClear_holds worked_transparent tooth_empty_scratch
+#assert_std_axioms erased_publicity PublicOps.loop PublicOps.receiver publicOps first_test refHom sound worked_hiding worked_holds workedClear_holds worked_transparent tooth_empty_scratch
 
 end Dsig.Verifier.WorkedClaimBatch

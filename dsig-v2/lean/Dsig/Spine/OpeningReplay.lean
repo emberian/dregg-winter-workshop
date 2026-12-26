@@ -69,6 +69,56 @@ def readsSame (r : Row) (a b : OpTx) : Prop :=
     (mergedProof r a).final = (mergedProof r b).final ∧
     (mergedProof r a).nonce = (mergedProof r b).nonce
 
+/-- Retain only the proof fields available at this round. Round zero
+has the lanes. Round 1+i has messages through i. The final polynomial
+and nonce appear at their own rounds. Oracle values and coins are kept. -/
+def proofAt (r : Row) (t : OpTx) (i : Nat) : Proof :=
+  let pf := (msgAt t i).1
+  { emptyProof with
+    lanes := pf.lanes
+    sumcheck := pf.sumcheck.take i
+    terms := pf.terms.take i
+    final := if 1 + totalFolds r ≤ i then pf.final else []
+    nonce := if 1 + wordVars r ≤ i then pf.nonce else 0 }
+
+def restrictTx (r : Row) (t : OpTx) : OpTx :=
+  (List.range t.length).map fun i => ((proofAt r t i, (msgAt t i).2), coinAt t i)
+
+private theorem restrict_entry (r : Row) (t : OpTx) (i : Nat) :
+    (restrictTx r t).getD i noEntry = ((proofAt r t i, (msgAt t i).2), coinAt t i) := by
+  by_cases h : i < t.length
+  · simp only [restrictTx, List.getD_eq_getElem?_getD, List.getElem?_map,
+      List.getElem?_range h, Option.map_some, Option.getD_some]
+  · have e : t[i]? = none := List.getElem?_eq_none (by omega)
+    have e' : (restrictTx r t)[i]? = none :=
+      List.getElem?_eq_none (by simp [restrictTx]; omega)
+    simp [proofAt, msgAt, coinAt, List.getD_eq_getElem?_getD, e, e', noEntry, noOpMsg, emptyProof]
+
+/-- Future entries and Merkle authentication data can be removed from
+each message without changing any read of the interactive verifier. -/
+theorem restrict_reads (r : Row) (t : OpTx) : readsSame r (restrictTx r t) t := by
+  have coins (i : Nat) : coinAt (restrictTx r t) i = coinAt t i := by
+    unfold coinAt
+    rw [restrict_entry]
+    rfl
+  have msg (i : Nat) : msgAt (restrictTx r t) i = (proofAt r t i, (msgAt t i).2) := by
+    unfold msgAt
+    rw [restrict_entry]
+    rfl
+  refine ⟨by simp [restrictTx], by simp only [coinsOf, coins], by funext s; simp only [mergedOracles, msg],
+    ?_, ?_, ?_, ?_, ?_⟩
+  · simp only [mergedProof, msg, proofAt]
+  · apply List.map_congr_left
+    intro i _
+    simp only [msg, proofAt, List.getD_eq_getElem?_getD,
+      List.getElem?_take_of_lt (show i < 1 + i by omega)]
+  · apply List.map_congr_left
+    intro i _
+    simp only [msg, proofAt, List.getD_eq_getElem?_getD,
+      List.getElem?_take_of_lt (show i < 1 + i by omega)]
+  · simp [mergedProof, msg, proofAt]
+  · simp [mergedProof, msg, proofAt]
+
 private theorem replay_accept (r : Row) (x0 : Nat → GF2_64) (claims : List (Claim E))
     (a b : OpTx) (h : readsSame r a b) :
     iopAccepts r x0 claims a = iopAccepts r x0 claims b := by
@@ -91,6 +141,10 @@ private theorem replay_accept (r : Row) (x0 : Nat → GF2_64) (claims : List (Cl
     rw [decide_eq_true_eq, decide_eq_true_eq]
     simp only [sigmaOf, lanesEq, go, fin]
   simp only [iopAccepts, coins, objs, lanes, fin, nonce, hc, hs]
+
+theorem restrict_accepts (r : Row) (x0 : Nat → GF2_64) (claims : List (Claim E)) (t : OpTx) :
+    iopAccepts r x0 claims (restrictTx r t) = iopAccepts r x0 claims t :=
+  replay_accept r x0 claims _ _ (restrict_reads r t)
 
 variable (r : Row) (route : Route) (A : Strategy Output) (p pinv : KeccakState → KeccakState)
 
@@ -202,5 +256,5 @@ theorem verifier_only (o : Output) (St : StateFn) :
   exact ⟨trivial, rfl, none, fun h => h.1, fun h =>
     ⟨h, .inl (fun ⟨t, e, rep⟩ => none t e rep)⟩⟩
 
-#assert_std_axioms locate_first fsEvent_cases fs_residual_bound verifier_only
+#assert_std_axioms restrict_reads restrict_accepts locate_first fsEvent_cases fs_residual_bound verifier_only
 end Dsig.Spine.OpeningFs
