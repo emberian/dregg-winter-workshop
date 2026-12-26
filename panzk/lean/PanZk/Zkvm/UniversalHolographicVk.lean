@@ -446,6 +446,79 @@ def promote [DecidableEq O] (hash : Digest → Digest → Digest) (m : Machine S
     (register (parameters m.isa (progMerkleRoot hash m) opened) budget).map fun p => ⟨p, d, (check_cost h).2⟩
   else none
 
+/-- The actual constants of the descriptor satisfy all public ports and
+all defining rows. There are no unconstrained private advice words. -/
+theorem static_sat (ps : List Word) :
+    (staticCircuit ps).Sat ps (fun i => ps.getD i 0#64) := by
+  refine ⟨⟨by simp [staticCircuit], ?_, ?_, by simp [staticCircuit],
+    by simp [staticCircuit, SlabCircuit.allShoutReads]⟩, by simp [staticCircuit]⟩
+  · intro i hi hw
+    simp [staticCircuit, List.getD, hi]
+  · intro row mem
+    simp only [staticCircuit, SlabCircuit.allAndRows, List.flatMap_nil] at mem
+    obtain ⟨p, hp, rfl⟩ := List.mem_map.mp mem
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hp
+    have h : i < ps.length := by simpa using hi
+    rw [List.getElem_zipIdx, Nat.zero_add]
+    change (ps[i] &&& BitVec.allOnes 64) ^^^ (0#64 ^^^ ps.getD i 0#64) = 0#64
+    rw [BitVec.and_allOnes]
+    simp [List.getD, h]
+
+/-- The row budget covers synthesis from an empty advice tape. This
+conclusion uses the admission checker and a constructed satisfying witness. -/
+theorem registered_realization {ps : List Word} {budget : Nat} {p : MosaicRegisteredProgram}
+    (ok : register ps budget = some p) :
+    p.defs.length = ps.length ∧ p.defs.length ≤ budget ∧
+      ∀ i (hi : i < ps.length), p.synthesizeWitness [] i = ps[i] := by
+  have shape : p.circuit = staticCircuit ps ∧ p.inputs = [] ∧
+      p.defs.length = ps.length ∧ p.defs.length ≤ budget := by
+    simp only [register] at ok
+    split at ok
+    · rename_i gate
+      cases ok
+      exact ⟨rfl, rfl, by simp [schedule], gate.1⟩
+    · contradiction
+  obtain ⟨circuit, inputs, len, bound⟩ := shape
+  refine ⟨len, bound, ?_⟩
+  have fn : Dsig.Compiler.SlabCall.FnOkOn p.circuit (fun _ => none) (fun _ _ => True) := by
+    intro _ _ _ _ h
+    cases h
+  have adm := admitsMosaicRegistration_sound p.circuit (fun _ => none) fn
+    p.inputs p.defs p.desc p.gbfStructureRoot p.admitted
+  intro i hi
+  have sat : p.circuit.Sat ps (fun k => ps.getD k 0#64) := circuit.symm ▸ static_sat ps
+  have atWord := adm.2.2.2.2.2 ps _ (fun k => ([] : List Word).getD k 0#64) sat
+    (fun _ _ _ _ _ _ _ => trivial) (by simp [inputs]) i (by simpa [circuit, staticCircuit] using hi)
+  simpa [MosaicRegisteredProgram.synthesizeWitness, List.getD, hi] using atWord
+
+theorem promoted_realization [DecidableEq O] {hash : Digest → Digest → Digest} {m : Machine S O}
+    {opened : OpenedSlots} {d : Descriptor O} {budget : Nat} {p : Promoted m}
+    (ok : promote hash m opened d budget = some p) :
+    let ps := parameters m.isa (progMerkleRoot hash m) opened
+    p.program.defs.length = 8 + 3 * opened.length ∧ p.program.defs.length ≤ budget ∧
+      ∀ i (hi : i < ps.length), p.program.synthesizeWitness [] i = ps[i] := by
+  have count : ∀ xs : OpenedSlots, (xs.flatMap fun p => [p.1,p.2.1,p.2.2]).length = 3 * xs.length := by
+    intro xs
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      simp only [List.flatMap_cons, List.length_append, ih, List.length_cons, List.length_nil]
+      omega
+  have reg : register (parameters m.isa (progMerkleRoot hash m) opened) budget = some p.program := by
+    unfold promote at ok
+    split at ok
+    · cases h : register (parameters m.isa (progMerkleRoot hash m) opened) budget <;> simp [h] at ok
+      subst p
+      rfl
+    · contradiction
+  obtain ⟨len, bound, vals⟩ := registered_realization reg
+  refine ⟨?_, bound, vals⟩
+  rw [len]
+  simp only [parameters, List.length_cons, List.length_append, Digest50.toWords_length, count]
+  omega
+
+#assert_std_axioms static_sat registered_realization promoted_realization
+
 theorem promotion_equivalence [DecidableEq O] {hash : Digest → Digest → Digest} {m : Machine S O} {opened : OpenedSlots}
     {d : Descriptor O} {budget : Nat} {p : Promoted m}
     (ok : promote hash m opened d budget = some p) (a : VkAccount) (fuel : Nat) (s : S) :
