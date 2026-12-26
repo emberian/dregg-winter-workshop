@@ -262,7 +262,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.up` | Solana goes on, and its system calls do what they are for |
 | `SolanaLift.SolanaSquared.Whole.MultiExecution.receipt` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
 | `SolanaLift.Vault.AccountScan.Calls` | a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime |
-| `SolanaLift.Vault.Meter.Rates` | a system call costs no more than the price list says, and nothing is paid back |
+| `SolanaLift.Vault.Meter.Rates` | a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself |
 
 ### FOREIGN-CONSENSUS
 
@@ -302,12 +302,12 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **A transaction's units are enough.** A run that would end well does not run out of compute units first.
 
-*What stands behind it.* Measured by the tests against Solana's 1,400,000. `Vault.Meter.entry` bounds a run's units by a budget of its handler, at a price list for the system calls. No handler has its budget yet, so this is not a theorem of any of them.
+*What stands behind it.* On every input, 1,350,000 of Solana's 1,400,000 units are enough for the vault's four witness instructions (`Meter.four_afford`) and the seven instructions of the custody program (`Clean.Budget.clean_afford`), if no call of the runtime costs more than a tariff. The specification's prices for hashes, addresses and the System program are below the tariff; what a token program costs is up to its code. Other transactions were measured by the tests.
 
 | Where it enters | What is taken there |
 |---|---|
 | `SolanaLift.SolanaSquared.Whole.Setup.Fits.units` | each transaction by which somebody gets out has units enough |
-| `SolanaLift.Vault.Enough` | the machine has units enough for the four instructions, measured by the tests against Solana's 1,400,000 |
+| `SolanaLift.Vault.Meter.Rates` | a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself |
 
 ### PROGRAM-CONDUCT
 
@@ -368,7 +368,6 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
 | `SolanaLift.SolanaSquared.Whole.Grants.shown` | that the vault changes the root, the inbox or the exits only when it was shown a proof of just that |
 | `SolanaLift.SolanaSquared.Whole.MultiExecution.known` | that an accepted run of the last proof's verifier reads only words that it has |
-| `SolanaLift.Vault.Meter.Extra` | of each handler of the vault, a number of units beyond its own slots that covers its calls, loops and callees; Meter.entry turns one into Enough's kind of bound |
 
 ## What this list does not see
 

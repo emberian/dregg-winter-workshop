@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Fields
-import SolanaLift.Vault.Witness
+import SolanaLift.Vault.Enough
 import Dsig.LastProof.Ext
 
 /-!
@@ -13,7 +13,7 @@ lamports, and ended, by three runs of the file that Lean writes. Every field of 
 since some two have one digest.
 
 What this world does not have is a settled batch, so of `shown`, `certified` and `carried` it says that nothing was settled and nothing carried out. A batch would need a last proof that L1 took, whose table is too large
-for the kernel. The producers are a network in which nobody has made a block yet. One thing is left to whoever uses it: that a machine has units enough (`Enough`). The room of last proofs may be any: `emptyRoom` is one, which
+for the kernel. The producers are a network in which nobody has made a block yet. One thing is left to whoever uses it: that the calls of the runtime cost no more than `Meter.tariff` (`Meter.Rates`). The room of last proofs may be any: `emptyRoom` is one, which
 checks nothing, and the emitter's passes the same tests when it is written.
 -/
 
@@ -234,7 +234,7 @@ variable [DecidableEq E]
 
 /-- **There is a world that meets every premise of the one statement**, with a vault in it that ended and an entry of five lamports that no batch took. Its books and the refund in the next slot
 hold even in the exceptional cases of `holds_of_life`. -/
-theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (enough : Enough out fun t => handlerOf ((chainAt K t).run progK) cost) (room : Room E) (reading : Reading) :
+theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat → UInt64) (cost : UInt32 → VmState → Int64) (rate : Meter.Rates Meter.tariff cost) (room : Room E) (reading : Reading) :
     ∃ W1 W2 W : World,
       let s : Setup E Nat M := there out K cost room reading (endingRuns K (rootOf turbo nobody) W1 W2 W) W
       Supposed s ∧ s.runs.length = 3 ∧ s.now = 4 ∧ s.checks = [] ∧ IsVault (s.world s.vault) s.program ∧
@@ -243,7 +243,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       At s.day s.asked s.program s.vault .entry 0 entryK ∧ (s.world entryK).own s.program ∧
       s.PaidBy entryK dPayer senderK ∧
       s.Does 5 (reclaimSlots s.vault entryK backK senderK) reclaimData (s.Gets backK 5 0) := by
-  obtain ⟨W1, W2, W, P, Bs, rent, more, slot, D⟩ := a_vault_ends b K (silent Unit) cost enough (fun _ _ => True) (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial) (rootOf turbo nobody)
+  obtain ⟨W1, W2, W, P, Bs, rent, more, slot, D⟩ := a_vault_ends b K (silent Unit) cost (enough b K rate) (fun _ _ => True) (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial) (rootOf turbo nobody)
   let rs := endingRuns K (rootOf turbo nobody) W1 W2 W
   have three : ∀ r ∈ rs, r = ⟨W2, W, 4, (chainAt K 4).run progK, inputOf W2 progK (freezeSlots vaultK) freezeData⟩ ∨
       r = ⟨W1, W2, 2, (chainAt K 2).run progK, inputOf W1 progK (depositSlots senderK vaultK entryK) (depositData 5 Dg.zero backK)⟩ ∨
@@ -290,7 +290,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
       third := fun _ => by show toyTable.Third toyOff; decide
       votes := fun _ => ⟨fun _ _ _ _ _ h _ => absurd h Bool.false_ne_true, fun _ _ _ _ h => absurd h Bool.false_ne_true, fun _ _ _ _ _ _ _ h _ _ => absurd h Bool.false_ne_true⟩
       signs := fun _ _ _ h => h.elim }
-  obtain ⟨W4, life4, -, y, y', -, hy, hy', paid⟩ := D.reclaim b cost enough
+  obtain ⟨W4, life4, -, y, y', -, hy, hy', paid⟩ := D.reclaim b cost (enough b K rate)
     (fun _ _ _ _ _ _ _ _ _ _ _ => trivial)
   refine ⟨W1, W2, W, a, rfl, rfl, rfl, D.ended,
     ⟨P, Bs, rent, more, D.booksFor s.asked, D.frozen.1, D.untaken⟩, entryK_at K 1,

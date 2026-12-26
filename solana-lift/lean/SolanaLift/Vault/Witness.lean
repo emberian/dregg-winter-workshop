@@ -10,7 +10,7 @@ The theorems over `Life` have premises about the runtime, the addresses and the 
 an entry of five lamports, ends when nobody settled it (`a_vault_ends`, over any first state), and gives them back to whom the entry names. Each of the four is a run of the file that is deployed, and the premises of the next are what the
 one before left. `Whole/Witness` has the world after the third for the one statement.
 
-Of the premises one is left standing, `Enough`: that a machine has units enough for a transaction of one of these four instructions.
+That a machine has units enough for a transaction of one of these four instructions is the premise `Enough`; `Vault/Enough` proves it of every machine whose calls cost no more than a tariff.
 -/
 
 namespace SolanaLift.Vault
@@ -367,8 +367,8 @@ theorem bonds_hold (r : Dg) : Bonds (accWith tokenK 1000 bondData) vaultK (openT
 
 /-! ## The four transactions -/
 
-/-- **A machine has units enough** for a transaction of the four instructions, of no more than four accounts: there is one at its entry with this input, whose run does not end for want of them. That is so of Solana's, whose budget is
-1,400,000, by the measurements of the tests, and is not proved. -/
+/-- **A machine has units enough** for a transaction of the four instructions, of no more than four accounts: there is one at its entry with this input, whose run does not end for want of them.
+`enough` (`Vault/Enough`) has it with 1,350,000 units, where no call of the runtime costs more than `Meter.tariff`. -/
 def Enough (out : Assembled) (h : UInt64 → SyscallHandler) : Prop :=
   ∀ (t : UInt64) (W : World) (ns : List Passed) (data : List UInt8) (op : Nat), Allowed W ns → ns.length ≤ 4 → data.length ≤ openLen → op ∈ [Life.opOpen, Life.opDeposit, Life.opFreeze, Life.opReclaim] → data[0]? = some (.ofNat op) →
     ∃ vm k, Entry vm ∧ vm.mem = inputOf W progK ns data ∧ Affords out.prog (h t) k vm

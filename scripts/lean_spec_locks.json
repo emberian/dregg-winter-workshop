@@ -251,9 +251,9 @@
       "package": "solana-lift/lean",
       "known": "scripts/lean_known_findings/solana-lift.tsv",
       "unread": 0,
-      "max_to_prove": 3,
+      "max_to_prove": 2,
       "max_vacuous": 0,
-      "max_trust": 7,
+      "max_trust": 5,
       "max_cited": 1,
       "args": [
         "--scope",
@@ -411,7 +411,7 @@
       "kind": "engineering",
       "title": "A transaction's units are enough",
       "says": "A run that would end well does not run out of compute units first.",
-      "behind": "Measured by the tests against Solana's 1,400,000. `Vault.Meter.entry` bounds a run's units by a budget of its handler, at a price list for the system calls. No handler has its budget yet, so this is not a theorem of any of them."
+      "behind": "On every input, 1,350,000 of Solana's 1,400,000 units are enough for the vault's four witness instructions (`Meter.four_afford`) and the seven instructions of the custody program (`Clean.Budget.clean_afford`), if no call of the runtime costs more than a tariff. The specification's prices for hashes, addresses and the System program are below the tariff; what a token program costs is up to its code. Other transactions were measured by the tests."
     },
     "PROGRAM-CONDUCT": {
       "kind": "engineering",
@@ -589,6 +589,10 @@
     }
   ],
   "unreported_premises": {
+    "SolanaLift.Vault.Meter.Rates": {
+      "file": "solana-lift/lean/SolanaLift/Vault/MeterRun.lean",
+      "why": "trust [COMPUTE-UNITS, SOLANA-RUNTIME]: a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself"
+    },
     "SolanaLift.Vault.AccountScan.Calls": {
       "file": "solana-lift/lean/SolanaLift/Vault/AccountScanSound.lean",
       "why": "trust [SOLANA-RUNTIME]: a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime"
