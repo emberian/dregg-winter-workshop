@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Verifier.WhirCSort
 import Dsig.Prelude.CollisionIn
+import Dsig.Tooth
 
 /-! # The compiled WHIR verifier's Merkle openings
 
@@ -684,6 +685,9 @@ theorem mrk_last (t1 : Tok F Dg S) (pre : List UInt64) (w : UInt64) (hw : t1.ws 
   exact hg
 
 
+/-- Last cursor in the words pushed by a climb. -/
+def lastCursor (t : Tok F Dg S) : Nat := (t.ws.getD (t.ws.length - 1) 0).toNat
+
 /-- **`climbAll` computes `mrkClimb`.** `rem` levels of round `r`'s climb from the `m` nodes at
 `lb` (at least one), the siblings from the cursor `sc`: when it ends live with a last word other
 than `stopW`, the climb on lists went through, and the code pushed, last, the last level's first
@@ -697,7 +701,10 @@ theorem climbAll_model (r : UInt64) : ∀ (l : Nat) (rem lb m sc : UInt64) (t : 
     ∃ Lf ss' P, mrkClimb W.node l (mrkLevel W t lb.toNat m.toNat) ((mrkSibs W pf r).drop sc.toNat) = some (Lf, ss', P)
       ∧ t.ws.length + 2 ≤ (climbAll (H := V W words claims pf) r (pwordM pf 2 r 7) rem lb m sc t).ws.length
       ∧ Lf.head?.map Prod.snd = some ((climbAll (H := V W words claims pf) r (pwordM pf 2 r 7) rem lb m sc t).ds.getD
-          ((climbAll (H := V W words claims pf) r (pwordM pf 2 r 7) rem lb m sc t).ws.length - 2) W.noDg) := by
+          ((climbAll (H := V W words claims pf) r (pwordM pf 2 r 7) rem lb m sc t).ws.length - 2) W.noDg)
+      ∧ let c := lastCursor (climbAll (H := V W words claims pf) r (pwordM pf 2 r 7) rem lb m sc t)
+        c = sc.toNat + (((mrkSibs W pf r).drop sc.toNat).length - ss'.length)
+          ∧ ss' = (mrkSibs W pf r).drop c := by
   have hcap : cap < 2 ^ 33 := by decide
   intro l
   induction l with
@@ -713,7 +720,7 @@ theorem climbAll_model (r : UInt64) : ∀ (l : Nat) (rem lb m sc : UInt64) (t : 
         (Ops.getD (H := V W words claims pf) t lb)) sc).ds
           = t.ds ++ ([Ops.getD (H := V W words claims pf) t lb] ++ [W.noDg]) := p12.ds
     obtain ⟨m1, hm1⟩ : ∃ m1, m.toNat = m1 + 1 := ⟨m.toNat - 1, by omega⟩
-    refine ⟨mrkLevel W t lb.toNat m.toNat, (mrkSibs W pf r).drop sc.toNat, [], by rw [mrkClimb], ?_, ?_⟩
+    refine ⟨mrkLevel W t lb.toNat m.toNat, (mrkSibs W pf r).drop sc.toNat, [], by rw [mrkClimb], ?_, ?_, ?_⟩
     · rw [hws]; simp
     · have hix : (t.ws ++ ([0] ++ [sc])).length - 2 = t.ds.length := by simp; omega
       have hd : (t.ds ++ ([Ops.getD (H := V W words claims pf) t lb] ++ [W.noDg])).getD t.ds.length W.noDg
@@ -721,6 +728,13 @@ theorem climbAll_model (r : UInt64) : ∀ (l : Nat) (rem lb m sc : UInt64) (t : 
         simp [List.getD_eq_getElem?_getD, List.getElem?_append_right]
       rw [hm1, mrkLevel, hws, hdsq, hix, hd]
       rfl
+    · simp only [lastCursor, hws, ← List.append_assoc, List.length_append,
+        List.length_singleton, Nat.add_sub_cancel, Nat.sub_self, Nat.add_zero]
+      have hw : (t.ws ++ [0] ++ [sc]).getD (t.ws.length + 1) 0 = sc := by
+        rw [show t.ws.length + 1 = (t.ws ++ [0]).length by simp]
+        exact getD_snoc (t.ws ++ [0]) sc 0
+      rw [hw]
+      exact ⟨rfl, rfl⟩
   | succ l ih =>
     intro rem lb m sc t hk hb hc hds hm hsc hl hne
     have h0 := pos_of_toNat_succ hk
@@ -788,10 +802,18 @@ theorem climbAll_model (r : UInt64) : ∀ (l : Nat) (rem lb m sc : UInt64) (t : 
       have ihr := ih _ _ _ _ t1 (by rw [toNat_pred h0]; omega) (by rw [hnbv, hcnt]; omega) hc1 (p.dsLen hds)
         (by rw [hcnt]; exact hL'pos) (by rw [hcur]; omega) hl hne
       rw [hnbv, hcnt, hread, hdrop] at ihr
-      obtain ⟨Lf, ss', P2, hcl, hlen2, hhead⟩ := ihr
-      refine ⟨Lf, ss', P1 ++ P2, ?_, by omega, hhead⟩
-      rw [mrkClimb, hs]
-      simp [hcl]
+      obtain ⟨Lf, ss', P2, hcl, hlen2, hhead, hcurs, hrest⟩ := ihr
+      refine ⟨Lf, ss', P1 ++ P2, ?_, by omega, hhead, ?_, hrest⟩
+      · rw [mrkClimb, hs]
+        simp [hcl]
+      · have hs1 : s1.length ≤ ((mrkSibs W pf r).drop sc.toNat).length := by
+          rw [hk1, List.length_drop]
+          omega
+        have hlen := congrArg List.length hrest
+        rw [List.length_drop, mrk_sibs_len] at hlen
+        rw [hcur] at hcurs
+        rw [List.length_drop, mrk_sibs_len] at hs1 ⊢
+        omega
 
 /-! ### The root check -/
 
@@ -832,17 +854,21 @@ theorem mrk_fin_frame (r : UInt64) (t2 : Tok F Dg S) (hl : (mrkFin W words claim
 theorem mrk_fin (r : UInt64) (t2 : Tok F Dg S) (h1 : 1 ≤ t2.ws.length) (hc : t2.ws.length < cap)
     (hl : (mrkFin W words claims pf r t2).err = 0) :
     t2.ws.getD (t2.ws.length - 1) 0 ≠ stopW
+      ∧ lastCursor t2 = (pwordM pf 2 r 7).toNat
       ∧ (2 ≤ t2.ws.length → t2.ds.getD (t2.ws.length - 2) W.noDg = rootM W pf r) := by
   have he := mrk_len_sub_one W words claims pf t2 h1 hc
   unfold mrkFin at hl
   split at hl
   · rename_i hcond
     simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, beq_iff_eq] at hcond
-    obtain ⟨⟨hc1, _⟩, hc3⟩ := hcond
-    refine ⟨?_, fun h2 => ?_⟩
+    obtain ⟨⟨hc1, hc2⟩, hc3⟩ := hcond
+    refine ⟨?_, ?_, fun h2 => ?_⟩
     · change ¬ t2.ws.getD (Ops.lenW (H := V W words claims pf) t2 - 1).toNat 0 = stopW at hc1
       rw [he] at hc1
       exact hc1
+    · change t2.ws.getD (Ops.lenW (H := V W words claims pf) t2 - 1).toNat 0 = pwordM pf 2 r 7 at hc2
+      rw [he] at hc2
+      exact congrArg UInt64.toNat hc2
     · change (if t2.ds.getD (Ops.lenW (H := V W words claims pf) t2 - 1 - 1).toNat W.noDg = rootM W pf r
         then (1 : UInt64) else 0) = 1 at hc3
       have he2 : (Ops.lenW (H := V W words claims pf) t2 - 1 - 1).toNat = t2.ws.length - 2 := by
@@ -853,6 +879,14 @@ theorem mrk_fin (r : UInt64) (t2 : Tok F Dg S) (h1 : 1 ≤ t2.ws.length) (hc : t
       · assumption
       · exact absurd hc3 (by decide)
   · exact absurd hl (failM_dead _ _)
+
+/-- A leftover sibling disqualifies a climb even when its digest agrees. -/
+#tooth mrkFin_unused_sibling : ∀ (r : UInt64) (t : Tok F Dg S), 1 ≤ t.ws.length →
+    t.ws.length < cap → (mrkSibs W pf r).drop (lastCursor t) ≠ [] →
+    (mrkFin W words claims pf r t).err ≠ 0 := by
+  intro r t hlen hc left hl
+  apply left
+  rw [(mrk_fin W words claims pf r t hlen hc hl).2.1, ← mrk_sibs_len W pf r, List.drop_length]
 
 theorem mrk_leaves_frame (h lb m : UInt64) (t : Tok F Dg S) (hl : (mrkLeaves W words claims pf h lb m t).err = 0) :
     ∃ ys zs, PushedWD t (mrkLeaves W words claims pf h lb m t) ys zs :=
@@ -1012,11 +1046,13 @@ theorem rootCheck_bind (r h lb m : UInt64) (t : Tok F Dg S) (tree : Nat → Dg)
     = t2 at p2 hl hl2
   have hc2 : t2.ws.length < cap := p2.cap.elim id (fun e => by rw [p2.ws, e, List.append_nil]; exact hc1)
   have h12 : t1.ws.length ≤ t2.ws.length := by rw [p2.ws]; simp
-  obtain ⟨hne, hdig⟩ := mrk_fin W words claims pf r t2 (by omega) hc2 hl
+  obtain ⟨hne, hused, hdig⟩ := mrk_fin W words claims pf r t2 (by omega) hc2 hl
   have hca := climbAll_model W words claims pf r h.toNat h (UInt64.ofNat t.ws.length) m 0 t1 rfl
     (by rw [hnb]; omega) hc1 (p1.dsLen hds) hm1 (by simp) (by rw [ht2]; exact hl2) (by rw [ht2]; exact hne)
   rw [ht2, hnb, hread, show (0 : UInt64).toNat = 0 from rfl, List.drop_zero] at hca
-  obtain ⟨Lf, ss', P, hcl, hlen2, hhead⟩ := hca
+  obtain ⟨Lf, ss', P, hcl, hlen2, hhead, _, hrest⟩ := hca
+  rw [hused, ← mrk_sibs_len W pf r, List.drop_length] at hrest
+  subst ss'
   have hroot' : Lf.head?.map Prod.snd = some (tree 1) := by rw [hhead, hdig (by omega), hroot]
   have hsort : L0.Pairwise (fun a b => a.1 < b.1) := by
     rw [← hsl, List.map_map, List.pairwise_map] at hinc
@@ -1037,14 +1073,14 @@ theorem rootCheck_bind (r h lb m : UInt64) (t : Tok F Dg S) (tree : Nat → Dg)
     rw [Nat.pow_succ]
     show 2 ^ h.toNat ≤ 2 ^ h.toNat + _ ∧ 2 ^ h.toNat + _ < 2 ^ h.toNat * 2
     omega
-  rcases mrk_climb_bind W.node tree h.toNat htree h.toNat L0 _ Lf ss' P (Nat.le_refl _) hsort hne0 hidx hcl
+  rcases mrk_climb_bind W.node tree h.toNat htree h.toNat L0 _ Lf [] P (Nat.le_refl _) hsort hne0 hidx hcl
     hroot' with hall | hcoll
   · left
     intro j hj
     exact hall _ (by rw [hL0]; exact List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩)
   · right
     have hcl' : mrkClimb W.node h.toNat L0
-        ((List.range (pwordM pf 2 r 7).toNat).map fun j => (pf.rd r).siblings.getD j W.noDg) = some (Lf, ss', P) :=
+        ((List.range (pwordM pf 2 r 7).toNat).map fun j => (pf.rd r).siblings.getD j W.noDg) = some (Lf, [], P) :=
       hcl
     have hmap : (((List.range m.toNat).map fun j =>
         ((t.ws.getD (lb.toNat + j) 0).toNat, t.ds.getD (lb.toNat + j) W.noDg)).map
@@ -1060,6 +1096,6 @@ theorem rootCheck_bind (r h lb m : UInt64) (t : Tok F Dg S) (tree : Nat → Dg)
 
 end model
 
-#assert_std_axioms rootCheck_bind rootCheck_frame mrk_climb_bind climbAll_model climbGo_model
+#assert_std_axioms mrkFin_unused_sibling rootCheck_bind rootCheck_frame mrk_climb_bind climbAll_model climbGo_model
 
 end Dsig.Verifier.WhirCModel

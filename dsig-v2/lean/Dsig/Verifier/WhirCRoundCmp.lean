@@ -61,9 +61,9 @@ theorem rnd_roundCheck_cmp (hW : EmbHom W)
     pwOf words Wd i.toNat = 0
       ∧ ∃ (xs' : List F) (ys' : List UInt64),
         (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s
-            = pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs'
+            = t.s ++ xs'
                 ++ [sigmaAfter W words pf E i.toNat σ, wacc]
-        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = wpre ++ Wd ++ ys'
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = t.ws ++ ys'
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length < cap
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap
         ∧ (t.ds.length = t.ws.length →
@@ -71,7 +71,7 @@ theorem rnd_roundCheck_cmp (hW : EmbHom W)
           ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ds.length
             = (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length) := by
   have hc : cap < 2 ^ 33 := by decide
-  obtain ⟨hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
+  obtain ⟨_, hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
   rw [he] at hl ⊢
   clear he
   obtain ⟨_, hr, _, _, _, _, _, _, _, _, hk, _⟩ := wordsOk_nat W words claims pf hw
@@ -113,10 +113,10 @@ theorem rnd_roundCheck_cmp (hW : EmbHom W)
   have hwacc : toF (top (H := V W words claims pf) t 1) = wacc :=
     top_one W words claims pf t (pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs ++ [σ]) wacc
       (by rw [hs]; simp only [List.append_assoc, List.cons_append, List.nil_append]) hcapt
-  refine ⟨hpw0, xs ++ [σ, wacc] ++ xs2, ys ++ (ys2 ++ ys3), ?_, ?_, ?_, hcap2, fun hd => ?_⟩
-  · rw [hp2.s, hp1.s, hs3, hs2, hs, hsig, hwacc]
+  refine ⟨hpw0, xs2, ys2 ++ ys3, ?_, ?_, ?_, hcap2, fun hd => ?_⟩
+  · rw [hp2.s, hp1.s, hs3, hs2, hsig, hwacc]
     simp only [List.append_assoc, List.cons_append, List.nil_append]
-  · rw [hp2.ws, hp1.ws, hws3, hws2, hws]; simp only [List.append_assoc]
+  · rw [hp2.ws, hp1.ws, hws3, hws2, List.append_assoc]
   · rw [hp2.ws, hp1.ws]
     rcases hwc3 with h | h
     · exact h

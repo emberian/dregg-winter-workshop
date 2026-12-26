@@ -510,7 +510,9 @@ theorem rounds_inv (hW : EmbHom W)
         rw [hin] at hpw hbr
         obtain ⟨hob1, hda'⟩ := hbd hda
         rw [UInt64.zero_add, mrk_ofNat_toNat n (by omega)] at hob1
-        refine ⟨σ', w', ⟨xs', ys', hs', hws', hwc', hda'⟩, fun _ => hsc', fun i hi hwi => ?_, fun i hi hwi => ?_,
+        rw [hs, List.append_assoc _ xs [σ, wacc], List.append_assoc _ (xs ++ [σ, wacc]) xs'] at hs'
+        rw [hws, List.append_assoc] at hws'
+        refine ⟨σ', w', ⟨_, _, hs', hws', hwc', hda'⟩, fun _ => hsc', fun i hi hwi => ?_, fun i hi hwi => ?_,
           fun g maskW hopen => ?_⟩
         · by_cases hin' : i < n
           · exact hob i hin' hwi
@@ -550,7 +552,9 @@ theorem rounds_inv (hW : EmbHom W)
         rw [hin] at hpw hs'
         obtain ⟨hcb1, hda''⟩ := hda' hda
         rw [UInt64.zero_add, mrk_ofNat_toNat n (by omega)] at hcb1
-        refine ⟨_, _, ⟨xs', ys', hs', hws', hwc', hda''⟩, fun _ => hsc', fun i hi hwi => ?_, fun i hi hwi => ?_,
+        rw [hs, List.append_assoc _ xs [σ, wacc], List.append_assoc _ (xs ++ [σ, wacc]) xs'] at hs'
+        rw [hws, List.append_assoc] at hws'
+        refine ⟨_, _, ⟨_, _, hs', hws', hwc', hda''⟩, fun _ => hsc', fun i hi hwi => ?_, fun i hi hwi => ?_,
           fun g maskW hopen => ?_⟩
         · by_cases hin' : i < n
           · exact hob i hin' hwi
@@ -607,6 +611,7 @@ last two scratch entries (the weights' sum and the claim) are equal. -/
 theorem checks_unfold (c0 w0 : UInt64) (tc : Tok F Dg S)
     (hl : (checks (H := V W words claims pf) c0 w0 tc).err = 0) :
     (chk4 W words claims pf c0 w0 tc).err = 0
+      ∧ shapeOk (V W words claims pf) = true
       ∧ toF (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 1)
           = toF (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 2) := by
   unfold checks at hl
@@ -628,7 +633,7 @@ theorem checks_unfold (c0 w0 : UInt64) (tc : Tok F Dg S)
     by_cases hz : (Ops.isZero (Ops.sub (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 1)
         (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 2)) == 1) = true
     · rw [ite_eq_left hz] at hl'
-      refine ⟨hl', ?_⟩
+      refine ⟨hl', hsh, ?_⟩
       have hz1 : Ops.isZero (Ops.sub (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 1)
           (top (H := V W words claims pf) (chk4 W words claims pf c0 w0 tc) 2)) = (1 : UInt64) := by
         simpa using hz
@@ -679,7 +684,7 @@ theorem checks_accepts (hW : EmbHom W)
       Whir.whirVerifyAt (paramsW W words claims pf) ⟨g 0, maskW, claims⟩ (trOf W words pf E Wd g) = true := by
   obtain ⟨hr1, hr54, hnm, hm64, hfv16, hfd1, _, _, hod, _, hrd, hoff⟩ := wordsOk_nat W words claims pf hw
   have hc : cap < 2 ^ 33 := by decide
-  obtain ⟨h4l, h4e⟩ := checks_unfold W words claims pf _ _ tc hl
+  obtain ⟨h4l, _, h4e⟩ := checks_unfold W words claims pf _ _ tc hl
   unfold chk4 at h4l h4e
   rw [nRounds_ofNat] at h4l h4e
   have hc0 : (UInt64.ofNat pre.length).toNat = pre.length := ofNat_toNat_len _ hscap

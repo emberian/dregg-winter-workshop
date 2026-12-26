@@ -736,7 +736,8 @@ def rnd_t2 (w0 i : UInt64) (t : Tok F Dg S) : Tok F Dg S :=
 its fiber indices. -/
 theorem rnd_unfold (c0 w0 ra fb i : UInt64) (t : Tok F Dg S)
     (hl : (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).err = 0) :
-    ¬ ((words.getD 7 0 != 0 && t.ws.getD (wbOf (V W words claims pf) w0 i).toNat 0
+    roundShapeOk (V W words claims pf) i = true
+      ∧ ¬ ((words.getD 7 0 != 0 && t.ws.getD (wbOf (V W words claims pf) w0 i).toNat 0
         &&& (((1 : UInt64) <<< words.getD 7 0) - 1) != 0) = true)
       ∧ roundCheck (H := V W words claims pf) c0 w0 ra fb i t
         = rnd_tail W words claims pf ra fb i (cbOf (V W words claims pf) c0 i)
@@ -754,10 +755,10 @@ theorem rnd_unfold (c0 w0 ra fb i : UInt64) (t : Tok F Dg S)
     by_cases h2 : (words.getD 7 0 != 0 && t.ws.getD (wbOf (V W words claims pf) w0 i).toNat 0
         &&& (((1 : UInt64) <<< words.getD 7 0) - 1) != 0) = true
     · exact absurd ((congrArg Tok.err (ite_eq_left h2)).symm.trans hl) (failM_dead _ _)
-    · exact ⟨h2, ite_eq_right h2⟩
+    · exact ⟨by simpa using h1, h2, ite_eq_right h2⟩
 
-/-- **`roundCheck_model`, with room**: the word list and the scratch list the round leaves are
-again shorter than `cap`, which is what the next round and the reads of the last entries ask. -/
+/-- **`roundCheck_model`, with binding.** Both lists keep all old entries, including the old
+claim and weights. The last two scratch entries are fresh. -/
 theorem rnd_roundCheck (hW : EmbHom W)
     (hw : wordsOk (V W words claims pf) = true)
     (c0 w0 ra fb i : UInt64) (t : Tok F Dg S) (pre xs : List F) (wpre ys : List UInt64) (σ wacc : F)
@@ -778,8 +779,8 @@ theorem rnd_roundCheck (hW : EmbHom W)
             = (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length)
       ∧ ∃ (xs' : List F) (σ' w' : F) (ys' : List UInt64),
         (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s
-            = pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs' ++ [σ', w']
-        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = wpre ++ Wd ++ ys'
+            = t.s ++ xs' ++ [σ', w']
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = t.ws ++ ys'
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length < cap
         ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap
         ∧ (if i.toNat + 1 < nR words then
@@ -799,7 +800,7 @@ theorem rnd_roundCheck (hW : EmbHom W)
                     = UniPoly.evalCoeffs (finOf W words pf)
                         ((paramsW W words claims pf).fiberPoint i.toNat ((qsOf words Wd i.toNat).getD j 0))) := by
   have hc : cap < 2 ^ 33 := by decide
-  obtain ⟨hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
+  obtain ⟨_, hpw, he⟩ := rnd_unfold W words claims pf c0 w0 ra fb i t hl
   rw [he] at hl ⊢
   clear he
   obtain ⟨_, hr, _, _, _, _, _, _, _, _, hk, _⟩ := wordsOk_nat W words claims pf hw
@@ -902,10 +903,10 @@ theorem rnd_roundCheck (hW : EmbHom W)
     clear e
     obtain ⟨xs2, ys3, r1, r2, r4, r5⟩ := rnd_next W words claims pf E Wd hW hw ra fb i cb qb nq sg wa t2 pre _ hE hs2'
       hcb hra hfb h hqb hwc2 hnq hq5 hq hopen hl
-    rw [hs2', List.append_assoc _ (xs ++ [σ, wacc]) xs2] at r1
-    refine ⟨fun hda => ⟨hOB hda, r5 (hda2 hda)⟩, xs ++ [σ, wacc] ++ xs2, _, _, ys ++ (ys2 ++ ys3), r1, ?_, r4,
+    rw [hs2] at r1
+    refine ⟨fun hda => ⟨hOB hda, r5 (hda2 hda)⟩, xs2, _, _, ys2 ++ ys3, r1, ?_, r4,
       rnd_shift_cap' W words claims pf _ _ _ _ _ _ _ _ _ _ _ hl, ?_⟩
-    · rw [r2, hws2, hws]; simp only [List.append_assoc]
+    · rw [r2, hws2, List.append_assoc]
     · rw [ite_eq_left h, hsig, hwacc]
       exact ⟨rfl, rfl⟩
   · rw [ite_eq_right (mt hnext.1 h), ite_eq_left (hwhole' h)] at hl ⊢
@@ -917,10 +918,10 @@ theorem rnd_roundCheck (hW : EmbHom W)
     clear e
     obtain ⟨⟨xs2, ys3, r1, r2, r4⟩, r3, r5⟩ := rnd_last W words claims pf E Wd hW hw fb i cb qb nq sg wa t2 pre _ hE hs2'
       hcb hfb hi hqb hwc2 hnq hq5 hq hopen hl
-    rw [hs2', List.append_assoc _ (xs ++ [σ, wacc]) xs2] at r1
-    refine ⟨fun hda => ⟨hOB hda, r5 (hda2 hda)⟩, xs ++ [σ, wacc] ++ xs2, _, _, ys ++ (ys2 ++ ys3), r1, ?_, r4,
+    rw [hs2] at r1
+    refine ⟨fun hda => ⟨hOB hda, r5 (hda2 hda)⟩, xs2, _, _, ys2 ++ ys3, r1, ?_, r4,
       (pushM_pushed hl).2.2, ?_⟩
-    · rw [r2, hws2, hws]; simp only [List.append_assoc]
+    · rw [r2, hws2, List.append_assoc]
     · rw [ite_eq_right h]
       exact ⟨hsig, hwacc, r3⟩
 
@@ -950,8 +951,10 @@ theorem roundCheck_model (hW : EmbHom W)
     custom (V W words claims pf) i = false ∧ pwOf words Wd i.toNat = 0
       ∧ ∃ (xs' : List F) (σ' w' : F) (ys' : List UInt64),
         (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s
-            = pre ++ E ++ rAllOf words E ++ finOf W words pf ++ xs' ++ [σ', w']
-        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = wpre ++ Wd ++ ys'
+            = t.s ++ xs' ++ [σ', w']
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws = t.ws ++ ys'
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).ws.length < cap
+        ∧ (roundCheck (H := V W words claims pf) c0 w0 ra fb i t).s.length < cap
         ∧ (if i.toNat + 1 < nR words then
             σ' = add (sigmaAfter W words pf E i.toNat σ)
                 (Whir.combine (gammaOf words E i.toNat) (gammaOf words E i.toNat)
@@ -968,12 +971,12 @@ theorem roundCheck_model (hW : EmbHom W)
                   fvOf W words claims pf E Wd i.toNat j
                     = UniPoly.evalCoeffs (finOf W words pf)
                         ((paramsW W words claims pf).fiberPoint i.toNat ((qsOf words Wd i.toNat).getD j 0))) := by
-  obtain ⟨h1, h2, _, xs', σ', w', ys', h3, h4, _, _, h5⟩ := rnd_roundCheck W words claims pf E Wd hW hw c0 w0 ra fb i t
+  obtain ⟨h1, h2, _, hframe⟩ := rnd_roundCheck W words claims pf E Wd hW hw c0 w0 ra fb i t
     pre xs wpre ys σ wacc hE hWd hs hws hwcap hc0 hw0 hra hfb hi hwhole hl
-  exact ⟨h1, h2, xs', σ', w', ys', h3, h4, h5⟩
+  exact ⟨h1, h2, hframe⟩
 
 end model
 
-#assert_std_axioms roundCheck_model
+#assert_std_axioms roundCheck_model rnd_roundCheck rnd_unfold
 
 end Dsig.Verifier.WhirCModel
