@@ -577,6 +577,48 @@ theorem realizable_elim_comp (h : SlabLinElim.elimCompact keep c = some (c', kep
       Matched (elimRel₂ h h' pub) (P.absOb (P.enter e)) ((P.conOb (P.enter e)).take (P.absOb (P.enter e)).length) :=
   ⟨ExactRealizable.comp (realizable_toSkew _ pub) (realizable_toSkew _ pub),
     fun ⟨_, _, f⟩ => (elim_state h pub _).chain' (elim_state h' pub _) f.property⟩
+
+/-- Every delivered target at an exit determines a source at the same index,
+even when the first pass has an undelivered suffix. -/
+theorem elimRel₂.at_exit (h : SlabLinElim.elimCompact keep c = some (c', kept))
+    (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
+    let P := Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)
+    ∀ (l : P.Leave),
+      let ws : List {w // c.Sat pub w} := P.absOb (P.leave l)
+      let vs : List {v // c''.Sat pub v} := P.conOb (P.leave l)
+      ∀ (i : Nat) (v : {v // c''.Sat pub v}),
+      vs[i]? = some v →
+      ∃ w, ws[i]? = some w ∧ elimRel₂ h h' pub w v := by
+  intro P l ws vs i v hv
+  obtain ⟨le, matched⟩ := (observable_elim_comp h h' pub).2 l
+  have hi := (List.getElem?_eq_some_iff.mp hv).1
+  change Matched (elimRel₂ h h' pub) (ws.take vs.length) vs at matched
+  have bound : i < ws.length := Nat.lt_of_lt_of_le hi le
+  have hw := List.getElem?_eq_getElem bound
+  refine ⟨_, hw, matched.2 i _ v ?_ hv⟩
+  rw [List.getElem?_take, ite_eq_left hi]
+  exact hw
+
+/-- On entry the second pass can be ahead. Every submitted source already
+has its own target and a common intermediate witness at that index. -/
+theorem elimRel₂.at_entry (h : SlabLinElim.elimCompact keep c = some (c', kept))
+    (h' : SlabLinElim.elimCompact keep' c' = some (c'', kept')) (pub : List (BitVec 64)) :
+    let P := Skew.comp ((elimSplit h).toSkew pub) ((elimSplit h').toSkew pub)
+    ∀ (e : P.Enter),
+      let ws : List {w // c.Sat pub w} := P.absOb (P.enter e)
+      let vs : List {v // c''.Sat pub v} := P.conOb (P.enter e)
+      ∀ (i : Nat) (w : {w // c.Sat pub w}),
+      ws[i]? = some w →
+      ∃ v, vs[i]? = some v ∧ elimRel₂ h h' pub w v := by
+  intro P e ws vs i w hw
+  obtain ⟨le, matched⟩ := (realizable_elim_comp h h' pub).2 e
+  have hi := (List.getElem?_eq_some_iff.mp hw).1
+  change Matched (elimRel₂ h h' pub) ws (vs.take ws.length) at matched
+  have bound : i < vs.length := Nat.lt_of_lt_of_le hi le
+  have hv := List.getElem?_eq_getElem bound
+  refine ⟨_, hv, matched.2 i w _ hw ?_⟩
+  rw [List.getElem?_take, ite_eq_left hi]
+  exact hv
 end
 
 namespace ElimExample
@@ -688,7 +730,7 @@ end
 #assert_std_axioms companion_conjoint observable_comp realizable_comp Split.iff elimSplit observable_elim_comp realizable_elim_comp
   ExactObservable.observable ExactRealizable.realizable observable_toSkew realizable_toSkew observable_elim realizable_elim
   Delivery.state_matched Delivery.Transfer.matched elimCompact_parts eliminated_view eliminated_kept Eliminated.calls elim_state elim_run
-  elimRel₂.carried ElimExample.eliminated_twice ElimExample.wrong_witness_unrelated
+  elimRel₂.carried elimRel₂.at_exit elimRel₂.at_entry ElimExample.eliminated_twice ElimExample.wrong_witness_unrelated
   delivery_batch_boundaries delivery_cannot_rewrite skew_rejects_rebatch spec_sound spec_isSome spec_eq
   trap_refuted load_before_store alias_refuted
 
