@@ -41,7 +41,7 @@ try {
   browser = await chromium.launch();
   const page = await browser.newPage();
   const errors = [];
-  page.on("pageerror", e => errors.push(e));
+  page.on("pageerror", e => { errors.push(e); console.error(e); });
   await page.route(origin + "/test", route => route.fulfill({ contentType: "text/html", body: "<main></main>" }));
   await page.route(u => u.origin !== origin, route => route.abort());
   await page.goto(origin + "/test");
@@ -112,7 +112,7 @@ try {
       dispose();
     }
 
-    const hall = { address: "ab", batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],
+    const hall = { address: "ab", stores: ["a1", "a2"], batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],
       market: { goods: [{ name: "First" }, { name: "Second" }], most: "10", levels: 100, level: "1000000" } };
     chain.node = () => ({ markets: async () => {
       if (batches() === 2) throw Error("offline");
