@@ -11,6 +11,8 @@
     python3 scripts/check_lean_spec_lock.py --kats [<exe>...]    # compiled known-answer checks
     python3 scripts/check_lean_spec_lock.py --statements [<pkg>...]  # hollow-statement audit (built trees)
     python3 scripts/check_lean_spec_lock.py --tighten            # drop baseline slack that vanished
+    python3 scripts/check_lean_spec_lock.py --assumptions-table  # print what Solana² assumes
+    python3 scripts/check_lean_spec_lock.py --write-assumptions-table  # write it to docs/mainnet-evaluation/what-solana-squared-assumes.md
     python3 scripts/check_lean_spec_lock.py --trust-table        # print what compiled Lean trusts of Rust
     python3 scripts/check_lean_spec_lock.py --write-trust-table  # write it to docs/notes/compiled-lean-trust.md
 
@@ -53,9 +55,18 @@ State lives in scripts/lean_spec_locks.json:
   premise, allows "or some collision exists", assumes a predicate nothing establishes, and so on.
   A line of the file is the rule, the declaration, and why it is there, which begins with a word of ``WHYS``: whoever
   adds one has read the statement and says what it is. ``--check`` holds the lines to that, counts them by that word, and
-  holds three of the counts to the entry's numbers (``CEILINGS``): ``unread``, those from before there was a third column;
-  ``max_to_prove``, premises that a theorem of ours has to give; and ``max_vacuous``. More is red, and so is less until
+  holds five of the counts to the entry's numbers (``CEILINGS``): ``unread``, those from before there was a third column;
+  ``max_to_prove``, premises that a theorem of ours has to give; ``max_vacuous``; and ``max_trust`` and ``max_cited``, what is assumed. More is red, and so is less until
   ``--tighten``, which only lowers, has written the smaller number. ``--known`` asks this alone, in a moment. ``--statements --write-known`` rewrites the files and keeps the reasons; a new line is ``unread``, which is red until somebody read it.
+* ``named_assumptions``: what Solana² assumes, by ID: ``{kind, title, says, behind}`` and, where something other than a premise
+  of a theorem carries it, ``also``. A ``trust`` or ``cited`` line of a file of known findings names the ones it needs,
+  ``trust [<ID>]: <what>`` or ``trust [<ID>, <ID>]: <what>``, and counts against ``max_trust`` or ``max_cited``.
+* ``premise_structures``: the structures in which the statements about the vault keep what they take for granted. Each field has
+  its reason in the words of ``WHYS``; a field that the source has and the list has not is red, for it is a new assumption.
+* ``unreported_premises``: predicates that a theorem assumes and the audit does not report, because some other theorem concludes
+  them under premises that do not hold of the real thing: the declaration, the file that defines it, and its reason. A reader found each.
+  These lists generate ``docs/mainnet-evaluation/what-solana-squared-assumes.md``, which ``--check`` and ``--known`` compare. After taking out a line run
+  ``--tighten``: it lowers the ceilings, drops a name that nothing uses any more, and writes the page.
 * ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
   not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
   ``lake exe <exe>`` in each package and fails on a nonzero exit.
@@ -394,7 +405,9 @@ def do_tighten(state: dict) -> int:
             if have < e[key]:
                 print(f"lowered {e['known']} {key} {e[key]} -> {have}")
                 e[key] = have
+    tighten_assumptions(state)
     save_state(state)
+    write_assumptions_table(state)
     return 0
 
 
@@ -693,6 +706,202 @@ def check_constructions(state: dict) -> list[str]:
     return errors
 
 
+# ---------------------------------------------------------------- named assumptions (what Solana² assumes)
+
+ASSUMPTIONS_TABLE = REPO / "docs" / "mainnet-evaluation" / "what-solana-squared-assumes.md"
+ASSUMPTION_KINDS = {
+    "cryptography": "Cryptography",
+    "paper": "Bounds that papers prove",
+    "people": "People and their keys",
+    "chain": "Solana and other chains",
+    "engineering": "What we measure, test or build with, and have not proved",
+}
+NAMED = ("trust", "cited")  # the words of WHYS whose line says which named assumption it is
+WHY_RX = re.compile(r"(?P<word>[a-z]+(?: [a-z]+)*)(?: \[(?P<ids>[^\]]*)\])?(?::\s*(?P<what>.*))?")
+FIELD_RX = re.compile(r"^  (?!\s)((?:[A-Za-z_][\w']*[ \t]+)*[A-Za-z_][\w']*)[ \t]*(?=[({\[:])", re.M)
+
+
+def read_why(why: str) -> tuple[str, list[str], str]:
+    """The word a reason begins with, the named assumptions in its brackets, and what it says."""
+    m = WHY_RX.fullmatch(why)
+    if m is None:
+        return "", [], why
+    return m["word"], [i.strip() for i in m["ids"].split(",")] if m["ids"] is not None else [], (m["what"] or "").strip()
+
+
+def check_why(why: str, names: dict) -> str | None:
+    """What is wrong with a reason, if anything is."""
+    word, ids, what = read_why(why)
+    if word not in WHYS or word in NAMED and not what:
+        return f"why it is known is one of: {', '.join(WHYS)} (`trust [<ID>]: <what>` and `cited [<ID>]: <paper>` name it)"
+    if word not in NAMED:
+        return f"`{word}` takes no [<ID>]: only {' and '.join(NAMED)} do" if ids else None
+    if not ids:
+        return f"`{word}` has to name its assumption, `{word} [<ID>]: ...`, with an ID of named_assumptions in {rel(STATE)}: {', '.join(names)}"
+    unknown = [i for i in ids if i not in names]
+    return f"no named assumption {', '.join(map(repr, unknown))} in {rel(STATE)}: {', '.join(names)}" if unknown else None
+
+
+def structure_fields(text: str, name: str) -> list[str] | None:
+    """The fields of a structure of a module, in order; None when it has no such structure."""
+    text = strip_lean(text)
+    m = re.search(rf"^structure\s+(?:\w+\.)*{re.escape(name)}(?![\w.'])", text, re.M)
+    if m is None:
+        return None
+    body = re.split(r"\bwhere\b", text[m.end() : block_end(text, m.end())], maxsplit=1)
+    return [f for g in FIELD_RX.finditer(body[1]) for f in g[1].split()] if len(body) == 2 else []
+
+
+def known_rows(state: dict) -> list[tuple[str, str, str]]:
+    """Each line of the files of known findings: the file, the declaration, and why it is known."""
+    out = []
+    for e in state["statement_roots"]:
+        for line in (REPO / e["known"]).read_text(encoding="utf-8").splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3:
+                out.append((e["known"], parts[1], parts[2]))
+    return out
+
+
+def assumption_uses(state: dict) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str]]]:
+    """Where each named assumption enters, and what a theorem of ours still owes: (declaration, what), sorted."""
+    uses: dict[str, set] = {i: set() for i in state["named_assumptions"]}
+    owed = set()
+    rows = [(d, w) for _, d, w in known_rows(state)]
+    rows += [(f"{s['name']}.{f}", w) for s in state["premise_structures"] for f, w in s["fields"].items()]
+    rows += [(d, p["why"]) for d, p in state["unreported_premises"].items()]
+    for d, w in rows:
+        word, ids, what = read_why(w)
+        if word == "to prove":
+            owed.add((d, what))
+        for i in ids:
+            uses.get(i, set()).add((d, what))
+    return {i: sorted(u) for i, u in uses.items()}, sorted(owed)
+
+
+def check_assumptions(state: dict) -> list[str]:
+    """The registry, the fields of the premise structures, and the page that both generate."""
+    errors, names = [], state["named_assumptions"]
+    where = rel(STATE)
+    for i, a in names.items():
+        if not re.fullmatch(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*", i):
+            errors.append(f"assumptions: {where}: {i!r} is no ID (capitals, digits and hyphens)")
+        if a.get("kind") not in ASSUMPTION_KINDS or not a.get("title") or not a.get("says") or not a.get("behind"):
+            errors.append(f"assumptions: {where}: {i} needs `kind` (one of {', '.join(ASSUMPTION_KINDS)}), `title`, `says` and `behind`")
+        for q in a.get("also", []):
+            if not (REPO / q["path"]).is_file():
+                errors.append(f"assumptions: {where}: {i} is said to enter at {q['path']}, which does not exist")
+    for s in state["premise_structures"]:
+        p = REPO / s["file"]
+        short = s["name"].rpartition(".")[2]
+        have = structure_fields(p.read_text(encoding="utf-8"), short) if p.is_file() else None
+        if not have:
+            errors.append(f"assumptions: {s['file']} has no structure {short} with fields, which premise_structures names")
+            continue
+        for f in have:
+            if f not in s["fields"]:
+                errors.append(f"assumptions: {s['file']}: the field `{f}` of {short} is a premise that premise_structures does not have: say there what it takes for granted")
+        for f, why in s["fields"].items():
+            if f not in have:
+                errors.append(f"assumptions: {short} has no field `{f}` any more: --tighten")
+            elif wrong := check_why(why, names):
+                errors.append(f"assumptions: {where}: {short}.{f}: {wrong}")
+    reported = {d for _, d, _ in known_rows(state)}
+    for d, q in state["unreported_premises"].items():
+        p = REPO / q["file"]
+        name = rf"^(?:def|abbrev|structure|inductive|class)\s+(?:[\w.]+\.)?{re.escape(d.rpartition('.')[2])}(?![\w.'])"
+        if not p.is_file() or not re.search(name, strip_lean(p.read_text(encoding="utf-8")), re.M):
+            errors.append(f"assumptions: {q['file']} does not define {d}, which unreported_premises has: take it out, or say where it is")
+        elif d in reported:
+            errors.append(f"assumptions: the audit reports {d} now, and its line has the reason: take it out of unreported_premises")
+        elif wrong := check_why(q["why"], names):
+            errors.append(f"assumptions: {where}: {d}: {wrong}")
+    if errors:
+        return errors
+    uses, _ = assumption_uses(state)
+    errors += [f"assumptions: nothing names {i} any more: --tighten" for i in names if not uses[i] and not names[i].get("also")]
+    if not ASSUMPTIONS_TABLE.is_file() or ASSUMPTIONS_TABLE.read_text(encoding="utf-8") != assumptions_table(state):
+        errors.append(f"assumptions: {rel(ASSUMPTIONS_TABLE)} differs from what the lists generate: run --tighten (or --write-assumptions-table)")
+    return errors
+
+
+def assumptions_table(state: dict) -> str:
+    """The page. It has no totals: two lanes that each drop a line would merge into a wrong one."""
+    names = state["named_assumptions"]
+    uses, owed = assumption_uses(state)
+    link = lambda p: os.path.relpath(REPO / p, ASSUMPTIONS_TABLE.parent)  # noqa: E731
+    out = [
+        "# What Solana² assumes",
+        "",
+        f"Generated by `python3 scripts/check_lean_spec_lock.py --write-assumptions-table` from `{rel(STATE)}` and",
+        "`scripts/lean_known_findings/*.tsv`; `--check` fails when this file differs from them. Edit those, not this file.",
+        "",
+        "What is proved of Solana² is proved under premises. This page has those that are about something no theorem here gives, by name: what each says, what stands "
+        "behind it, and the declarations through which it enters. A declaration under two names needs both. It is not every premise of every theorem: "
+        "[the last section](#what-this-list-does-not-see) says which ones it cannot see.",
+        "",
+        "| Name | It says |",
+        "|---|---|",
+    ]
+    out += [f"| [`{i}`](#{i.lower()}) | {md_cell(a['title'])} |" for k in ASSUMPTION_KINDS for i, a in names.items() if a["kind"] == k]
+    out.append("| [Owed](#owed) | What a theorem of ours has to give, and none does yet |")
+    for kind, heading in ASSUMPTION_KINDS.items():
+        mine = [(i, a) for i, a in names.items() if a["kind"] == kind]
+        if not mine:
+            continue
+        out += ["", f"## {heading}"]
+        for i, a in mine:
+            out += ["", f"### {i}", "", f"**{a['title']}.** {a['says']}", "", f"*What stands behind it.* {a['behind']}"]
+            if a.get("also"):
+                out.append("")
+                out += [f"* {q['what']}: [`{q['path']}`]({link(q['path'])})" for q in a["also"]]
+            if uses[i]:
+                out += ["", "| Where it enters | What is taken there |", "|---|---|"]
+                out += [f"| `{d}` | {md_cell(w)} |" for d, w in uses[i]]
+    out += [
+        "",
+        "## Owed",
+        "",
+        "These are no assumptions that are meant to stay. Until a theorem gives them, whoever relies on a statement that has one as a premise assumes it.",
+        "",
+        "| Premise | What is missing |",
+        "|---|---|",
+        *[f"| `{d}` | {md_cell(w)} |" for d, w in owed],
+        "",
+        "## What this list does not see",
+        "",
+        "Three things fill it. The statement audit (`olean-audit`) reports each predicate of ours that some theorem has as a premise and that no theorem concludes, "
+        "in the Lean projects " + ", ".join(f"`{e['package']}`" for e in state["statement_roots"]) + "; a person has read each and written the reason. The gate reads the fields of "
+        + ", ".join(f"`{s['name']}`" for s in state["premise_structures"]) + " from the source, so that a new field fails until it is here. "
+        "The third is `unreported_premises`: predicates that the audit does not report, each found by a reader. It follows that:",
+        "",
+        "* a premise that is written out in a theorem (`c.Sat pub w`, an inequality, a bound on an abstract function) and is no predicate of ours is not reported. Read the statement;",
+        "* the audit takes a premise for met once any theorem concludes it, whatever that theorem assumes. Lines are therefore taken out by hand, and only where nothing outside is left; and an assumption that a general lemma concludes is here only if somebody found it;",
+        "* a premise that each run, receiver or caller has of its own is in the files as `run`, and is not repeated here;",
+        "* the other Lean projects of the repository are not audited for premises, and Rust, TypeScript and the operation of a network are outside of all of this.",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def tighten_assumptions(state: dict) -> None:
+    """Drop the fields that are gone and the names that nothing uses."""
+    for s in state["premise_structures"]:
+        have = structure_fields((REPO / s["file"]).read_text(encoding="utf-8"), s["name"].rpartition(".")[2]) or []
+        for f in [f for f in s["fields"] if have and f not in have]:
+            print(f"dropped the premise {s['name']}.{f}")
+            del s["fields"][f]
+    uses, _ = assumption_uses(state)
+    for i in [i for i, a in state["named_assumptions"].items() if not uses[i] and not a.get("also")]:
+        print(f"dropped the assumption {i}, which nothing names any more")
+        del state["named_assumptions"][i]
+
+
+def write_assumptions_table(state: dict) -> None:
+    ASSUMPTIONS_TABLE.parent.mkdir(parents=True, exist_ok=True)
+    ASSUMPTIONS_TABLE.write_text(assumptions_table(state), encoding="utf-8")
+    print(f"wrote {rel(ASSUMPTIONS_TABLE)}")
+
+
 # ---------------------------------------------------------------- axioms & artifact gate (built trees)
 
 # Every Lean process this script starts gets this memory cap (megabytes): past it Lean exits with
@@ -767,7 +976,7 @@ WHYS = {
 def finding_word(line: str) -> tuple[str, str]:
     """The word that the third column of a known finding begins with, and what follows its colon."""
     parts = line.split("\t")
-    word, _, what = (parts[2] if len(parts) == 3 else "").partition(":")
+    word, _, what = read_why(parts[2]) if len(parts) == 3 else ("", [], "")
     return word, what
 
 
@@ -776,6 +985,8 @@ CEILINGS = {
     "unread": ("unread", "read the statement and say why it may stand"),
     "max_to_prove": ("to prove", "prove the premise from what is established, and take out its line"),
     "max_vacuous": ("vacuous", "state the theorem anew, so that it says something"),
+    "max_trust": ("trust", "prove the premise, or have the theorem take one that is listed; a new assumption is a decision, and its number is raised by hand"),
+    "max_cited": ("cited", "prove the bound, or have the theorem take one that is listed; a new assumption is a decision, and its number is raised by hand"),
 }
 
 
@@ -784,10 +995,10 @@ def check_known_findings(state: dict) -> tuple[list[str], list[str]]:
     for e in state["statement_roots"]:
         counts: Counter = Counter()
         for n, line in enumerate((REPO / e["known"]).read_text(encoding="utf-8").splitlines(), 1):
-            word, what = finding_word(line)
-            if word not in WHYS or word in ("cited", "trust") and not what.strip():
-                errors.append(f"known findings: {e['known']}:{n}: rule, declaration and why it is known, which is one of: {', '.join(WHYS)} "
-                              "(`trust: <what>` and `cited: <paper>` name it)")
+            parts = line.split("\t")
+            word, _ = finding_word(line)
+            if wrong := check_why(parts[2], state["named_assumptions"]) if len(parts) == 3 else "a line is the rule, the declaration and why it is known":
+                errors.append(f"known findings: {e['known']}:{n}: {wrong}")
             counts[word] += 1
         for key, (word, remedy) in CEILINGS.items():
             if type(e.get(key)) is not int:
@@ -918,7 +1129,7 @@ def check_artifact_theorems(state: dict, only: list[str] | None = None, read: bo
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions + trust table")
-    ap.add_argument("--known", action="store_true", help="only the files of known findings, against the ceilings of statement_roots")
+    ap.add_argument("--known", action="store_true", help="only the files of known findings, their ceilings, and the page of what is assumed")
     ap.add_argument("--built", metavar="PKG", help="the axiom, artifact and statement gates of one built package")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
@@ -928,6 +1139,8 @@ def main() -> int:
     ap.add_argument("--statements", nargs="*", metavar="PKG", help="run olean-audit on built trees (all statement_roots if none named)")
     ap.add_argument("--write-known", action="store_true", help="with --statements: rewrite the files of known findings")
     ap.add_argument("--tighten", action="store_true", help="lower the anti-cheat caps and the ceilings of known findings to what the tree now has")
+    ap.add_argument("--assumptions-table", action="store_true", help="print the page of what Solana² assumes")
+    ap.add_argument("--write-assumptions-table", action="store_true", help=f"write that page to {rel(ASSUMPTIONS_TABLE)}")
     ap.add_argument("--trust-table", action="store_true", help="print the table of what compiled Lean trusts of Rust")
     ap.add_argument("--write-trust-table", action="store_true", help=f"write that table to {rel(TRUST_TABLE)}")
     args = ap.parse_args()
@@ -937,6 +1150,12 @@ def main() -> int:
         return do_lock(state, args.lock)
     if args.tighten:
         return do_tighten(state)
+    if args.assumptions_table:
+        sys.stdout.write(assumptions_table(state))
+        return 0
+    if args.write_assumptions_table:
+        write_assumptions_table(state)
+        return 0
     if args.trust_table:
         sys.stdout.write(trust_table(state, scan(state)[1]))
         return 0
@@ -961,7 +1180,7 @@ def main() -> int:
         errors += run_artifact_self_test()
     if args.check or args.known:
         known_errors, known = check_known_findings(state)
-        errors += known_errors
+        errors += known_errors or check_assumptions(state)
         for s in known:
             print(s)
     if args.check:

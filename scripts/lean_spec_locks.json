@@ -218,6 +218,8 @@
       "unread": 0,
       "max_to_prove": 4,
       "max_vacuous": 0,
+      "max_trust": 17,
+      "max_cited": 0,
       "args": [
         "Dsig.+"
       ]
@@ -228,6 +230,8 @@
       "unread": 0,
       "max_to_prove": 3,
       "max_vacuous": 0,
+      "max_trust": 43,
+      "max_cited": 0,
       "args": [
         "--scope",
         "PanZk",
@@ -249,6 +253,8 @@
       "unread": 0,
       "max_to_prove": 2,
       "max_vacuous": 0,
+      "max_trust": 6,
+      "max_cited": 1,
       "args": [
         "--scope",
         "SolanaLift",
@@ -269,6 +275,8 @@
       "unread": 0,
       "max_to_prove": 4,
       "max_vacuous": 0,
+      "max_trust": 18,
+      "max_cited": 0,
       "args": [
         "--scope",
         "Dreggference",
@@ -289,6 +297,8 @@
       "unread": 0,
       "max_to_prove": 0,
       "max_vacuous": 0,
+      "max_trust": 1,
+      "max_cited": 0,
       "args": [
         "--scope",
         "RvLift",
@@ -300,6 +310,254 @@
       ]
     }
   ],
+  "named_assumptions": {
+    "HASH-COLLISION": {
+      "kind": "cryptography",
+      "title": "No two inputs that were hashed have one digest",
+      "says": "Among the finitely many inputs that a run, a proof or a walk hashed, no two different ones have the same digest, and none has the digest zero where zero stands for nothing. The hashes are Keccak-256, TurboSHAKE, SHA-256 and the ledger's compression on the same permutation. It is never said of all inputs, for of those it is false.",
+      "behind": "Each theorem names the inputs, so a failure is a pair that somebody can show. For an ideal hash of 256 bits the chance is the birthday bound over the inputs. No theorem says it of these functions."
+    },
+    "PROOF-EXTRACTION": {
+      "kind": "cryptography",
+      "title": "An accepted proof that somebody was shown has a witness",
+      "says": "Where a verifier accepted a proof, there is a trace, an opening or a run that the statement is about. That holds of each proof system here, with its lookups, its Keccak and memory tables and its openings, at the proof in hand.",
+      "behind": "It is no implication: every succinct proof system has accepting proofs of false statements, and only makes them hard to find. What is proved bounds the coins on which a prover without a witness is accepted, layer by layer (`piop_zk_extract`, `verify_opening_sound`, `uniformZkVerify_sound_exists_sat`). Not proved is one theorem that composes these for the verifier of bytes. It would rest on `FIAT-SHAMIR` and `PROXIMITY-BOUNDS`."
+    },
+    "RECURSION-EXTRACTION": {
+      "kind": "cryptography",
+      "title": "A proof that was checked inside another proof has a witness too",
+      "says": "Under the proof of a fold, a root or a span there is a tree of runs of the emitted books. Each child was only seen by a verifier that ran inside a circuit, with challenges that are a hash computed there.",
+      "behind": "`StraightlineTreeReduction` extracts the whole tree from the log of hash queries, with an error that grows by the number of nodes, if each node is sound (`NodeSound`). That a hash evaluated in a circuit does for a random oracle there is the usual heuristic of recursive proofs, and nobody has proved it."
+    },
+    "FIAT-SHAMIR": {
+      "kind": "cryptography",
+      "title": "Challenges that are read off a hash are as good as coins",
+      "says": "The error counted round by round over drawn coins carries over, by the stated bounds, to a prover that makes its own challenges with the permutation, also with quantum queries; and the coins of a proof that was shown did not fall in the counted set of bad ones.",
+      "behind": "The bounds of the sets of bad coins are theorems. The transform is stated as a bound (`RbrFiatShamir`, with the literature's envelopes for the random oracle and its quantum version), and nothing in the tree derives it for the duplex sponge."
+    },
+    "SIGNATURE-UNFORGEABILITY": {
+      "kind": "cryptography",
+      "title": "A signature that verifies was made by the key's holder",
+      "says": "Of the signatures shown: Ed25519 and BLS on the chains, XMSS and SPHINCS-style signatures of ours.",
+      "behind": "For the hash-based ones, reductions in the literature to properties of the hash (ePrint 2022/346 and 2022/778; HRS16 for quantum search), which are cited as bounds with the constants left as parameters. No game of forgery is modelled."
+    },
+    "LATTICE-HIDING": {
+      "kind": "cryptography",
+      "title": "Module-LWE ciphertexts and expanded seeds look random",
+      "says": "To a coalition of the stated size, a flag and the shares outside of the coalition look like uniform ones, up to the stated loss, for the tapes and the test in hand.",
+      "behind": "The usual assumption on module-LWE and on the expansion of seeds. It is stated as a bound on counts and is not derived from a lattice problem."
+    },
+    "PROXIMITY-BOUNDS": {
+      "kind": "paper",
+      "title": "The cited bounds on lists and correlated agreement",
+      "says": "Few codewords are close to any one word, and folding a word that is far from the code leaves it far, up to the cited error: CWYZ26 for the binary opening, ePrint 2024/1586 with 2026/2056 (Theorem 5.12) for WHIR.",
+      "behind": "The papers. `dsig-v2/lean-real` and `dsig-v2/lean-proximity` have a part of it over Mathlib, which the main libraries do not import."
+    },
+    "STAKE-THIRD": {
+      "kind": "people",
+      "title": "At most a third of the stake is off the rules",
+      "says": "Of each table of stakes by which a block of Solana\u00b2 becomes final, those who break the rules hold no more than a third.",
+      "behind": "Nothing here can prove it. Above it, two certified blocks can conflict."
+    },
+    "HONEST-SIGNER": {
+      "kind": "people",
+      "title": "Who follows the rules has the key alone, and signs once a place",
+      "says": "A staker or a member of a committee that counts as honest votes and signs by the rules. Its record is not put back to an older state, no second machine has its key, and what it certifies is so.",
+      "behind": "That the program signs once a place while its record stays is a theorem (`SignsOnce`), and so are the rules of a staker and of a member as programs. The conduct of the operator is not: `tooth_a_record_put_back_signs_twice` has the failure."
+    },
+    "HONEST-WATCHER": {
+      "kind": "people",
+      "title": "Somebody refutes a false claim in its window",
+      "says": "Where a claim is taken without a proof, an honest watcher that can fetch its data refutes it before the deadline.",
+      "behind": "Only optimistic paths need it. A vault that settles by proofs does not."
+    },
+    "STAKE-LOTTERY": {
+      "kind": "people",
+      "title": "The lottery of slots comes out as it does with the counted odds",
+      "says": "In each window, fewer slots are won off the rules than isolated ones on them, and there is a pivot in every 22,118 slots.",
+      "behind": "It is an event with a probability. The odds are counted for independent uniform draws; no theorem joins them to the premise.",
+      "also": [
+        {
+          "what": "The odds",
+          "path": "panzk/lean/PanZk/Zkvm/Samasika/MarginNumbers.lean"
+        }
+      ]
+    },
+    "SOLANA-RUNTIME": {
+      "kind": "chain",
+      "title": "Solana runs programs as its specification in Lean does",
+      "says": "`Svm` says what Solana does with a transaction: its accounts, system calls, rent and clock, addresses of programs, and what happens between transactions. The System program and the token programs do the same when they are asked the same, and the token programs change no account's owner or length. The bounds on slots, runs, sizes and lamports are Solana's.",
+      "behind": "The specification was compared with the source of Agave 4.3.2 and against transactions of mainnet. The token programs are files on the chain, of which nothing is proved here."
+    },
+    "FOREIGN-CONSENSUS": {
+      "kind": "chain",
+      "title": "What Solana and Ethereum finalized stays",
+      "says": "Their honest validators vote for one block a slot, enough of the stake is honest, and the parent of a canonical block is canonical.",
+      "behind": "`signed_safe`, `tower_safe` and `alpenglow_safe` give Solana's safety from honest votes and stake. Those are assumptions on other networks and stay."
+    },
+    "DEPLOYMENT": {
+      "kind": "engineering",
+      "title": "The deployed program, genesis and floors are the ones that a statement is about",
+      "says": "The program's account holds the file that Lean writes, the vault was opened over a ledger in which nobody has anything, and a pinned floor says of its class what it is taken to say.",
+      "behind": "Anybody can check the first two of one deployment: emit the file and compare it, and compute the genesis root. They are facts of a deployment and no theorem has them. Whoever holds the program's upgrade key can put another file there. The top statement is about the program with all handlers, and the network that is up runs another one.",
+      "also": [
+        {
+          "what": "What the top statement leaves out",
+          "path": "docs/notes/solana-squared-closed-world.md"
+        }
+      ]
+    },
+    "COMPUTE-UNITS": {
+      "kind": "engineering",
+      "title": "A transaction's units are enough",
+      "says": "A run that would end well does not run out of compute units first.",
+      "behind": "Measured by the tests against Solana's 1,400,000. The compiler's theorem says that a run ends well or for want of units, and counts neither."
+    },
+    "PROGRAM-CONDUCT": {
+      "kind": "engineering",
+      "title": "The programs that carry messages do what their source says",
+      "says": "The program that carries out a message for a claim does with it what Solana's runtime does, and the program under a private child publishes only what it checked.",
+      "behind": "Tests that compare them with the runtime. `Whole/Fields` shows that the first can fail, so it is a real premise."
+    },
+    "COMPLETENESS": {
+      "kind": "engineering",
+      "title": "Whoever has a witness can prove it, and whoever has a key can sign",
+      "says": "The prover finds an accepted proof of each true statement of its circuit, and a key's holder a signature on each message that fits.",
+      "behind": "Only statements that somebody gets something done need it, never those that nothing is stolen. Tests prove and verify; no theorem is about the prover of a backend that is a parameter."
+    },
+    "COMPILED-LEAN": {
+      "kind": "engineering",
+      "title": "Rust computes what the compiled Lean asks of it",
+      "says": "Lean modules that run as C call operations that Rust supplies, and the theorems are about a model of those operations. The Lean compiler, `lean-c-link` and the compilers of C and Rust keep the meaning.",
+      "behind": "Every such operation is listed, with the function that supplies it and the operation it has to equal. Tests compare some of them.",
+      "also": [
+        {
+          "what": "The operations, one by one",
+          "path": "docs/notes/compiled-lean-trust.md"
+        }
+      ]
+    },
+    "LEAN-KERNEL": {
+      "kind": "engineering",
+      "title": "Lean's kernel accepts only proofs",
+      "says": "Every theorem is one of Lean 4 with no axioms but `propext`, `Classical.choice` and `Quot.sound`, and the kernel of the pinned release has no defect that one of them uses.",
+      "behind": "The gate of axioms reads the packages that it lists, after they are built.",
+      "also": [
+        {
+          "what": "The gate of axioms",
+          "path": "scripts/lean_axiom_gate/AxiomGate.lean"
+        }
+      ]
+    }
+  },
+  "premise_structures": [
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.Grants",
+      "file": "solana-lift/lean/SolanaLift/Whole/Statement.lean",
+      "fields": {
+        "emitted": "trust [DEPLOYMENT]: the deployed program is the one that Lean writes, with all handlers",
+        "program_": "trust [DEPLOYMENT]: the program has an address of its own",
+        "one": "trust [SOLANA-RUNTIME]: one address is derived for one record",
+        "system": "trust [HASH-COLLISION]: the System program's address, 32 zeros, is no record's",
+        "few": "trust [SOLANA-RUNTIME]: fewer than 2^36 runs of the program",
+        "soon": "trust [SOLANA-RUNTIME]: the slot is below 2^62",
+        "accounts": "trust [SOLANA-RUNTIME]: accounts have all their bytes, no more than 16 MB, and nobody has 2^62 lamports",
+        "up": "trust [SOLANA-RUNTIME]: Solana goes on, and its system calls do what they are for",
+        "genesis": "trust [DEPLOYMENT]: the vault was opened over the root of a ledger in which nobody has anything",
+        "shown": "to prove: that the vault changes the root, the inbox or the exits only when it was shown a proof of just that",
+        "indexed": "to prove: that the digest of deposits in a settled proof was computed from the queue's accounts",
+        "certified": "to prove: that the vault settles only the state of a certified block",
+        "carried": "trust [PROGRAM-CONDUCT]: a message that L1 carries out for a claim is a transaction of Solana on the ledger's accounts",
+        "third": "trust [STAKE-THIRD]: at most a third of the stake of each table is off the rules",
+        "votes": "trust [HONEST-SIGNER]: the others vote by the rules",
+        "signs": "trust [HONEST-SIGNER]: the others sign headers by the rules"
+      }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.Assumes",
+      "file": "solana-lift/lean/SolanaLift/Whole/Solana.lean",
+      "fields": {
+        "happened": "trust [SOLANA-RUNTIME]: what happened is a history of transactions as the specification runs them; what is asked of each run of the program is in Fair",
+        "instructions": "trust [HASH-COLLISION]: the account of a transaction's own instructions is at no address of a vault or a record, which are digests"
+      }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.CleanAssumes",
+      "file": "solana-lift/lean/SolanaLift/Whole/Clean.lean",
+      "fields": {
+        "emitted": "trust [DEPLOYMENT]: the deployed program is the one that Lean writes, with the seven instructions of custody",
+        "program_": "trust [DEPLOYMENT]: the program has an address of its own",
+        "instructions": "trust [HASH-COLLISION]: the account of a transaction's own instructions is at no address of a vault or a record, which are digests",
+        "happened": "trust [SOLANA-RUNTIME]: what happened is a history of transactions as the specification runs them; what is asked of each run of the program is in Fair"
+      }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.Producers",
+      "file": "solana-lift/lean/SolanaLift/Whole/Statement.lean",
+      "fields": {
+        "name": "run: data",
+        "seed": "run: data",
+        "stakes": "run: data",
+        "wins": "run: data",
+        "upto": "run: data",
+        "forks": "run: data",
+        "Q": "run: data",
+        "run": "run: data",
+        "start": "run: data",
+        "drawn": "trust [HONEST-SIGNER]: the producers' blocks are chained and drawn as the rule says",
+        "records": "trust [HASH-COLLISION]: no two blocks hashed among them have one digest",
+        "late": "run: where the count starts",
+        "soon": "run: where the count starts",
+        "pivots": "trust [STAKE-LOTTERY]: a pivot in every 22,118 slots",
+        "floor": "trust [STAKE-LOTTERY]: in each window fewer slots off the rules than isolated ones on them"
+      }
+    },
+    {
+      "name": "SolanaLift.SolanaSquared.Whole.Setup.Fits",
+      "file": "solana-lift/lean/SolanaLift/Whole/Statement.lean",
+      "fields": {
+        "units": "trust [COMPUTE-UNITS]: each transaction by which somebody gets out has units enough",
+        "heard": "run: what the transaction hashes is among what the statement counts as hashed"
+      }
+    },
+    {
+      "name": "SolanaLift.Ran.Fair",
+      "file": "solana-lift/lean/SolanaLift/Ran/History.lean",
+      "fields": {
+        "vas": "trust [SOLANA-RUNTIME]: the accounts are one copied buffer; for the layout of today the history has it from a theorem",
+        "file": "trust [DEPLOYMENT]: the program's account holds the emitted file",
+        "alike": "run: a computation on the emitted file",
+        "clean": "trust [SOLANA-RUNTIME]: what the runtime keeps of every table of accounts",
+        "heap": "trust [SOLANA-RUNTIME]: the heap has at least 32 KB",
+        "short": "trust [SOLANA-RUNTIME]: the input is shorter than 4 GB",
+        "clock": "trust [SOLANA-RUNTIME]: there is a clock, with a slot below 2^64",
+        "rent": "trust [SOLANA-RUNTIME]: a byte costs something, and no more than 2^32 lamports a year",
+        "tokens": "trust [SOLANA-RUNTIME]: a token program changes no owner and no length",
+        "steady": "trust [SOLANA-RUNTIME]: an invocation asked the same twice did the same",
+        "returns": "trust [SOLANA-RUNTIME]: return data read twice the same way is the same",
+        "careful": "to prove: of the vault program, that it writes over no address in its input and gives no program to be written in an invocation",
+        "signs": "trust [SOLANA-RUNTIME]: nobody signs for the address of a vault or a record",
+        "told": "trust [SOLANA-RUNTIME]: the account of the instructions stays the runtime's",
+        "words": "run: see Words"
+      }
+    },
+    {
+      "name": "SolanaLift.Ran.Words",
+      "file": "solana-lift/lean/SolanaLift/Ran/History.lean",
+      "fields": {
+        "made": "trust [HASH-COLLISION]: an account made at the address of a record has that record's name",
+        "asked": "run: what the input opens is among what the statement counts as hashed",
+        "certified": "trust [HONEST-SIGNER]: a header certified for a vault without a step ledger is of some exits",
+        "begun": "run: the set of vaults has each one there is"
+      }
+    }
+  ],
+  "unreported_premises": {
+    "Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe": {
+      "file": "dsig-v2/lean/Dsig/Crypto/PqMultiKeyFmd.lean",
+      "why": "trust [LATTICE-HIDING]: decision Ring-LWE for the row of one mirror, a bound for the given tapes and test (coalition_key_isolation asks it at two keys); the audit counts it as concluded, by decisionRingLwe_of_draws, whose coupling holds of the real experiment only at a loss that says nothing"
+    }
+  },
   "axiom_roots": [
     {
       "package": "panzk/lean",

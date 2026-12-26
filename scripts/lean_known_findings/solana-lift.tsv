@@ -6,7 +6,7 @@ premise never established	SolanaLift.Compile.Bushel.Chk.fits	size: comparison of
 premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	size: comparison bytes inside the input
 premise never established	SolanaLift.Consensus.Finality.Within	run: each block's limits against its bank
 premise never established	SolanaLift.LastProof.HashSpec.Agree	meant: the invariant of run_val over a straight-line piece; hash_vals_at starts it with no room known
-premise never established	SolanaLift.LastProof.Opening.OpeningSound	cited: WHIR round-by-round soundness (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12
+premise never established	SolanaLift.LastProof.Opening.OpeningSound	cited [PROXIMITY-BOUNDS]: WHIR round-by-round soundness (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12
 premise never established	SolanaLift.LastProof.RowsSpec.Tracked	meant: the addresses the straight code follows, a heap room or the input; Shape checks it of each operand
 premise never established	SolanaLift.LastProof.Step.Does	run: what a run of the step code made of the memory; steps_exec gives the chain of them from StepOk
 premise never established	SolanaLift.LastProof.Step.Holds	run: Post where Pre held, on a run of the step code; steps_exec and chain_mem give it inside Chain
@@ -23,8 +23,8 @@ premise never established	SolanaLift.Ran.Builtin	run: the program of the instruc
 premise never established	SolanaLift.Ran.Course.Careful	to prove: of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written
 premise never established	SolanaLift.Ran.Course.Comes	run: the run of the program comes to this call in this state (Meets from its start)
 premise never established	SolanaLift.Ran.Course.Hashed	run: the runtime epoch-rewards sysvar has a 32-byte parent blockhash, as every decoded one has
-premise never established	SolanaLift.Ran.Course.Steady	trust: the programs the run invokes (System, token) leave the same memory when asked the same twice
-premise never established	SolanaLift.Ran.Course.Tokens	trust: the token programs, files on the chain, change no account owner or length when the run invokes them
+premise never established	SolanaLift.Ran.Course.Steady	trust [SOLANA-RUNTIME]: the programs the run invokes (System, token) leave the same memory when asked the same twice
+premise never established	SolanaLift.Ran.Course.Tokens	trust [SOLANA-RUNTIME]: the token programs, files on the chain, change no account owner or length when the run invokes them
 premise never established	SolanaLift.Ran.Distinct	to prove: from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that
 premise never established	SolanaLift.Ran.Log	run: the runs of I the executor made in an instruction; a builtin among them made none and kept our System accounts
 premise never established	SolanaLift.Ran.LogAll	run: the runs of I in each instruction of a transaction, by Log
@@ -40,9 +40,9 @@ premise never established	SolanaLift.Refine.Lands	run: the jump target is a nonn
 premise never established	SolanaLift.SbpfZkExec.FramesRel	meant: the frame correspondence of the refinement
 premise never established	SolanaLift.SolanaSquared.Recorded	meant: the queue of the book (cfg) is chosen to begin with the deposits the vault recorded, in lamports
 premise never established	SolanaLift.SolanaSquared.Settled	run: the life of the vault: opened over an empty ledger, then batches its receiver checked (Checks) and other Moves
-premise never established	SolanaLift.SolanaSquared.Whole.Broke	trust: four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run
+premise never established	SolanaLift.SolanaSquared.Whole.Broke	trust [HASH-COLLISION, FIAT-SHAMIR, PROOF-EXTRACTION]: four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run
 premise never established	SolanaLift.SolanaSquared.Whole.Run	run: the batches that the ledger applied, one after another (applyAll); Run.append chains them
-premise never established	SolanaLift.SolanaSquared.Whole.RunsAsSolana	trust: the L1 program for claims carries a message out as the runtime of Solana does; Whole/Fields shows that it can fail, and RunsAsSolana.of_no_carries gives it only of a system that carries none
+premise never established	SolanaLift.SolanaSquared.Whole.RunsAsSolana	trust [PROGRAM-CONDUCT]: the L1 program for claims carries a message out as the runtime of Solana does; Whole/Fields shows that it can fail, and RunsAsSolana.of_no_carries gives it only of a system that carries none
 premise never established	SolanaLift.SolanaSquared.Whole.Shown	run: L1 took this proof, and its statement has the vault's two roots and what is new in its queue
 premise never established	SolanaLift.SolanaSquared.Whole.Solanas	run: the account is one of Solana's, not one under a key of the ledger's own
 premise never established	SolanaLift.Surface.Agree	meant: the invariant of A.tidy_run on the labels; Agree.cons keeps it from the empty lists
@@ -58,14 +58,14 @@ premise never established	SolanaLift.Vault.BooksOf	meant: what is kept of a vaul
 premise never established	SolanaLift.Vault.Crossing.OwnedAt	run: the record is the program's already, one side of a case; HomeRecords proves the other for one that is new
 premise never established	SolanaLift.Vault.Crossing.Shown	meant: the half of Mine about accounts that hold for others; the handlers keep it from the port that shows nothing
 premise never established	SolanaLift.Vault.Due	run: whoever settles names a checked batch that goes on from the vault and leaves behind no entry past its time
-premise never established	SolanaLift.Vault.Enough	trust: the machine has units enough for the four instructions, measured by the tests against Solana's 1,400,000
+premise never established	SolanaLift.Vault.Enough	trust [COMPUTE-UNITS]: the machine has units enough for the four instructions, measured by the tests against Solana's 1,400,000
 premise never established	SolanaLift.Vault.Life.Places	run: the record of places says what the port paid; Rec has it of every record in a life
 premise never established	SolanaLift.Vault.Mine	meant: what every port has that the instructions lead to; it holds of the first port and the handlers keep it (Leaves_)
 premise never established	SolanaLift.Vault.Permuted	run: the permutation was applied; permute_ok gives it inside Act.does
 premise never established	SolanaLift.Vault.Queued	meant: the invariant of the loop of turns; entry_turned keeps it, resolve's own check starts it
 premise never established	SolanaLift.Vault.Right	run: the books are right of each account before the instruction; ran_feet reads it off BooksOf
 premise never established	SolanaLift.Vault.Settle.GoesOn	run: the header that is settled goes on from where the vault is
-premise never established	SolanaLift.Vault.Settle.HeaderSays	trust: who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases
+premise never established	SolanaLift.Vault.Settle.HeaderSays	trust [HONEST-SIGNER]: who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases
 premise never established	SolanaLift.Vault.Settle.Others	run: whoever settles names different accounts
 premise never established	SolanaLift.Vault.Settle.ZeroBytes	run: the bytes of the header, or of the vault, that say nothing are zero (fields of GoesOn)
 premise never established	SolanaLift.Vault.Some_	meant: the half of Mine about entries, that each is of something; it holds of the first port and sent_port keeps it

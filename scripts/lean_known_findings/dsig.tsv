@@ -2,7 +2,7 @@ premise never established	Dsig.Automata.EncodingAwareNonExfil	run: what the outp
 premise never established	Dsig.Automata.FinTransducer.WF	meant: a transducer's tables stay inside its state and alphabet counts
 premise never established	Dsig.Automata.Regex.Re.Respects	meant: the chosen alphabet map reads every letter set alike
 premise never established	Dsig.Bls12381.EndoG1	to prove: proved as DsigReal.Bls12381Group.endoG1 in lean-real, not imported here
-premise never established	Dsig.CallTree.Authorization.Authorized	run: decoded fields, layout and policy the verifier checks; witness from the proof shown
+premise never established	Dsig.CallTree.Authorization.Authorized	trust [PROOF-EXTRACTION]: that the call tree's circuit has a witness (`proof`); its other fields are what the verifier decodes and checks
 premise never established	Dsig.CallTree.Authorization.viewColumns	run: the table columns the prover lays from the view
 premise never established	Dsig.Certs.RankedReasonsZk.WordAndRowSat	run: the AND-row constraint the circuit checks
 premise never established	Dsig.Compiler.Arx.Op.Short	size: a lin's term count fits u32
@@ -18,9 +18,9 @@ premise never established	Dsig.Compiler.SlabCall.BlockOk	run: the block's rows h
 premise never established	Dsig.Compiler.SlabCall.Circuit.AndOnly	run: a shape test of the circuit (no mul rows, lookups or calls)
 premise never established	Dsig.Compiler.SlabCall.Circuit.WF	run: decidable well-formedness of the loaded circuit
 premise never established	Dsig.Compiler.SlabCall.Codes.Ok	meant: a numbering table whose index and words agree
-premise never established	Dsig.Compiler.SlabCall.Linked	run: the cross-table evaluation claims of dsig_slab::deferred
-premise never established	Dsig.Compiler.SlabCall.LinkedAll	run: the cross-table evaluation claims, block after block
-premise never established	Dsig.Compiler.SlabCall.MainAll	run: each deferring step's rows and links, as its main proof checks
+premise never established	Dsig.Compiler.SlabCall.Linked	trust [PROOF-EXTRACTION]: the cross-table evaluation claims of dsig_slab::deferred, which give the link of a block into the coprocessor's table
+premise never established	Dsig.Compiler.SlabCall.LinkedAll	trust [PROOF-EXTRACTION]: the cross-table evaluation claims, block after block
+premise never established	Dsig.Compiler.SlabCall.MainAll	trust [PROOF-EXTRACTION]: each deferring step's rows and links, at its main proof
 premise never established	Dsig.Compiler.SlabCircuit.BlockRef.FitsU32	size: offsets and strides fit u32
 premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.Bounded	run: table id and words in range, checked on load
 premise never established	Dsig.Compiler.SlabCircuit.ShoutReadRow.FitsU32	size: lookup row fields fit u32
@@ -45,8 +45,8 @@ premise never established	Dsig.Compiler.WRegion.Slab.Env.All	run
 premise never established	Dsig.Compiler.WRegion.Slab.Needs	run
 premise never established	Dsig.Compiler.WRegion.Slab.allOk	run
 premise never established	Dsig.ConcreteSecurity.ChainVerifies	run: the receiver walks each chain to its public end
-premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	trust: HRS16 Theorem 1 quantum Avg-Search bound, cited; quantum queries not modelled
-premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	trust: SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778)
+premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	trust [SIGNATURE-UNFORGEABILITY]: HRS16 Theorem 1 quantum Avg-Search bound, cited; quantum queries not modelled
+premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	trust [SIGNATURE-UNFORGEABILITY]: SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778)
 premise never established	Dsig.Crypto.BeltLatch.Covers	meant: the latch's invariant, carried by Next.covers
 premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	run: a decidable layer claim, checked at the last layer
 premise never established	Dsig.Crypto.ConfTransferSound.Bit	run: a bit constraint the circuit checks of the witness
@@ -65,9 +65,9 @@ premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	run: the 
 premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	run: the verifier checks the message's lengths
 premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	run: the challenge sampler's range (nonzero, at most cmax)
 premise never established	Dsig.Crypto.PikkuFoldSound.Opens	run: the commitment equation A w = t mod q
-premise never established	Dsig.Crypto.PqMultiKeyFmd.ExpandPseudorandom	trust: the PRF assumption on the key derivation from the root, a bound for the given tapes and one test that also sees the payment, sender seed and a fresh key (coalition_key_isolation asks it at two tests; PrfExpand and PrfExpandOthers are those instances)
-premise never established	Dsig.Crypto.PqMultiKeyFmd.FlagHidden	trust: to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem)
-premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust: no collision among the inputs Q hashed (located)
+premise never established	Dsig.Crypto.PqMultiKeyFmd.ExpandPseudorandom	trust [LATTICE-HIDING]: the PRF assumption on the key derivation from the root, a bound for the given tapes and one test that also sees the payment, sender seed and a fresh key (coalition_key_isolation asks it at two tests; PrfExpand and PrfExpandOthers are those instances)
+premise never established	Dsig.Crypto.PqMultiKeyFmd.FlagHidden	trust [LATTICE-HIDING]: to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem)
+premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust [HASH-COLLISION]: no collision among the inputs Q hashed (located)
 premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	run: what QromBatchSigAggregator enforces of the shown witness
 premise never established	Dsig.Crypto.QromSigAgg.StrictlyAscending	run: signer indices checked ascending
 premise never established	Dsig.Crypto.SecGatedRelease.IsCertifiedRecon	run: verify_reconstruction_weights
@@ -80,8 +80,8 @@ premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCo
 premise never established	Dsig.Crypto.Whir.GoodFold	run
 premise never established	Dsig.Crypto.ZkBitPcs.Spans	run: blinding_spans decides it at run time
 premise never established	Dsig.Curves.Circuits.CurveCircuit.Sat	run: the circuit's rows and 320-bit sum rows on the trace
-premise never established	Dsig.Curves.Ed25519.Accepts	trust: the slab proof system, at the proof shown, gives a satisfying trace
-premise never established	Dsig.Curves.HashCircuit.Accepts	trust: the slab proof system, at the proof shown, gives a satisfying trace
+premise never established	Dsig.Curves.Ed25519.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
+premise never established	Dsig.Curves.HashCircuit.Accepts	trust [PROOF-EXTRACTION]: the slab proof system, at the proof shown, gives a satisfying trace
 premise never established	Dsig.Curves.P256.GroupLaw	to prove: proved as DsigReal.P256Group.groupLaw in lean-real, not imported here
 premise never established	Dsig.Curves.Secp256k1.GroupLaw	to prove: proved as DsigReal.Secp256k1Group.groupLaw in lean-real, not imported here
 premise never established	Dsig.DarkCoord.DarkFbaSound.FeasibleRat	run: box bounds and volume balance of a fill vector, decidable
@@ -115,7 +115,7 @@ premise never established	Dsig.Hypergraph.Weld.SeenOk	run: the checker's record 
 premise never established	Dsig.Infer.SingleHop.Params.NoWrap	size: the division identity's terms stay below p
 premise never established	Dsig.Infer.SingleHop.Rounds	meant: what a rounding is (relative error plus floor)
 premise never established	Dsig.Infer.SingleHop.Runs	meant: outputs a rounding schedule can produce
-premise never established	Dsig.Infer.StepClaim.holds	trust: the inference proof system, at each step proof shown
+premise never established	Dsig.Infer.StepClaim.holds	trust [PROOF-EXTRACTION]: the inference proof system, at each step proof shown
 premise never established	Dsig.Infer.linked	run: the receiver checks each claim's position, token, draw and state against the last
 premise never established	Dsig.LastProof.Cols	run
 premise never established	Dsig.LastProof.IsChain	run: the sponge schedule the last proof's table lays, call after call
@@ -132,17 +132,17 @@ premise never established	Dsig.Piop.PointerLink.One.V.ChkP	run: the pointer batc
 premise never established	Dsig.Piop.PointerLink.One.V.ChkR	run: the row check of verify_in
 premise never established	Dsig.Piop.PointerLink.One.V.ChkS	run: the shared-value check of verify_in
 premise never established	Dsig.Piop.PointerLink.One.V.ChkT	run: the target batch check of verify_in
-premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	trust: the openings of the committed tables, at the proof shown
+premise never established	Dsig.Piop.PointerLink.One.V.ClaimsHold	trust [PROOF-EXTRACTION]: the openings of the committed tables, at the proof shown
 premise never established	Dsig.Piop.Router.DigitsRegular	run: challenge coordinates avoid roots of 1+x+x^2 (else a bounded bad event)
 premise never established	Dsig.Piop.Twist.Shared.SInst.TGood	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Shared.SInst.TR	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Shared.SInst.TU	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.Twist.Wide.V.OrthLOk	run: orthogonality values from public columns at the drawn points
-premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust: the openings of the committed word tables, at the proof shown
+premise never established	Dsig.Piop.Twist.Wide.V.WordsOk	trust [PROOF-EXTRACTION]: the openings of the committed word tables, at the proof shown
 premise never established	Dsig.Piop.Twist.Wide.WData.Good	meant: the good-table case of the soundness split; the other case is bounded
 premise never established	Dsig.Piop.ZkSound.SliceInvOk	meant: the inverse-column case of the soundness split; the other case is bounded
 premise never established	Dsig.Policy.StatefulGuardrail.Policy.WF	size: policy weights below 2^16 and cap below 2^40
-premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	trust: the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable)
+premise never established	Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable	trust [SIGNATURE-UNFORGEABILITY, HONEST-SIGNER]: the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable)
 premise never established	Dsig.Sheetpan.FftSound.Placed	run: where the layer's round chain sits in the recursion table
 premise never established	Dsig.Sheetpan.FftSound.Recorded	run: the layer transcript recorded at the parameter words
 premise never established	Dsig.Sheetpan.Piece.Holds	run: a piece's regions and links hold on the trace
@@ -158,14 +158,14 @@ premise never established	Dsig.Sidecar.ParityLinkSound.SecpPlaced	run: the commi
 premise never established	Dsig.Sidecar.PubPinned	run: what the verifier's linear claim pins of the public slots
 premise never established	Dsig.Sidecar.SuccinctChain.ChainBlock.Ok	run: ChainBlock::digits_ok
 premise never established	Dsig.Sidecar.TwoField.Agree	meant: two assignments agreeing on a range
-premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong	trust: no same-address collision among the node calls hashed (located)
+premise never established	Dsig.Spine.BinPcsPaths.CollisionAmong	trust [HASH-COLLISION]: no same-address collision among the node calls hashed (located)
 premise never established	Dsig.Spine.CarriedMatrixClaim.PublicMatrixClaim.Holds	run: the verifier evaluates the public matrix's extension
 premise never established	Dsig.Spine.FiatShamir.Strategy.Within	meant: a query budget on strategies
 premise never established	Dsig.Spine.FiatShamirChain.Strategy.Within	meant: a query budget on strategies
 premise never established	Dsig.Spine.IntMulSound.Plan.FitsQ	size: plan sides below q, decidable for a concrete plan
 premise never established	Dsig.Spine.IntMulSound.Plan.LevelOK	run: the plan's public check, decidable for a concrete plan
 premise never established	Dsig.Spine.OpeningFs.FalseFor	meant: the false-statement case the soundness bound is about
-premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust: duplex Fiat-Shamir from round-by-round soundness, a stated bound
+premise never established	Dsig.Spine.OpeningFs.RbrFiatShamir	trust [FIAT-SHAMIR]: duplex Fiat-Shamir from round-by-round soundness, a stated bound
 premise never established	Dsig.Spine.SheetpanReceiptSlabEmit.ReceiptBatchOk	run: each receipt checked against the chain as absorbed
 premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run: the nullifier falls strictly inside the gap leaf
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
