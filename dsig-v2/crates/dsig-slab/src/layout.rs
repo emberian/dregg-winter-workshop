@@ -39,6 +39,9 @@
 //! and `prefix(z, n) = sum_{l < n} eq(z, l)` ([`Layout::terms`]; Lean `Dsig.Spine.Tiling`). The
 //! claim batch ([`crate::claim_batch`]) proves these linear claims on `W`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use dsig_binfield::ChallengeField;
 use dsig_field::par;
 
@@ -175,6 +178,8 @@ struct Piece {
 pub struct Layout {
     bit_vars: usize,
     segments: Vec<Segment>,
+    /// Lookup only. Segment order in all encodings is still the caller's order.
+    by_name: Arc<HashMap<Box<str>, SegId>>,
     /// Per segment its parts, each a list of axes (one part unless [`Layout::tiled_parts`]).
     parts: Vec<Vec<Vec<Axis>>>,
     /// Empty when no axis is cut: the committed table is the logical table.
@@ -192,16 +197,31 @@ pub const MIN_TABLE_VARS: usize = 13;
 /// Offsets of blocks of `2^vars[i]` packed in order of decreasing size (stable), which keeps every
 /// offset aligned, and the bits used. Uses `u64` so logical tables up to `2^40` bits never overflow
 /// on 32-bit targets (`wasm32`).
-fn pack(vars: &[usize]) -> (Vec<u64>, u64) {
-    let mut order: Vec<usize> = (0..vars.len()).collect();
-    order.sort_by_key(|&i| core::cmp::Reverse(vars[i]));
+fn pack(vars: &[usize]) -> (Vec<u64>, u64, Vec<usize>) {
+    // A piece cannot exceed its validated segment width. Counting by width
+    // gives both the stable packing order and the inverse offsets in linear time.
+    let mut cursor = [0usize; 41];
+    for &width in vars {
+        cursor[width] += 1;
+    }
+    let mut base = 0;
+    for count in cursor.iter_mut().rev() {
+        let n = *count;
+        *count = base;
+        base += n;
+    }
+    let mut order = vec![0; vars.len()];
+    for (i, &width) in vars.iter().enumerate() {
+        order[cursor[width]] = i;
+        cursor[width] += 1;
+    }
     let mut placed = vec![0u64; vars.len()];
     let mut next = 0u64;
-    for i in order {
+    for &i in &order {
         placed[i] = next;
         next += 1u64 << vars[i];
     }
-    (placed, next)
+    (placed, next, order)
 }
 
 fn table_vars(used: u64) -> usize {
@@ -337,13 +357,15 @@ impl Layout {
                 return Err(LayoutError::Parts);
             }
         }
-        for (i, (name, _)) in segments.iter().enumerate() {
-            if segments[..i].iter().any(|(other, _)| other == name) {
+        let mut by_name = HashMap::with_capacity(segments.len());
+        for (i, &(name, _)) in segments.iter().enumerate() {
+            if by_name.insert(Box::<str>::from(name), SegId(i)).is_some() {
                 return Err(LayoutError::DuplicateName);
             }
         }
+        let by_name = Arc::new(by_name);
         let vars: Vec<usize> = segments.iter().map(|(_, parts)| seg_vars(parts)).collect();
-        let (placed, used) = pack(&vars);
+        let (placed, used, _) = pack(&vars);
         let bit_vars = table_vars(used);
         if bit_vars > 40 {
             return Err(LayoutError::Size);
@@ -379,16 +401,14 @@ impl Layout {
                 }
                 piece_range.push(start..pieces.len());
             }
-            let (placed, used) = pack(&pieces.iter().map(|p| p.vars).collect::<Vec<_>>());
+            let (placed, used, by_offset) = pack(&pieces.iter().map(|p| p.vars).collect::<Vec<_>>());
             for (p, off) in pieces.iter_mut().zip(placed) {
                 p.offset = off;
             }
             let committed_vars = table_vars(used);
-            let mut by_offset: Vec<usize> = (0..pieces.len()).collect();
-            by_offset.sort_by_key(|&i| pieces[i].offset);
-            return Ok(Self { bit_vars, segments: segs, parts, pieces, piece_range, by_offset, committed_vars });
+            return Ok(Self { bit_vars, segments: segs, by_name, parts, pieces, piece_range, by_offset, committed_vars });
         }
-        Ok(Self { bit_vars, segments: segs, parts, pieces, piece_range, by_offset: Vec::new(), committed_vars: bit_vars })
+        Ok(Self { bit_vars, segments: segs, by_name, parts, pieces, piece_range, by_offset: Vec::new(), committed_vars: bit_vars })
     }
 
     /// Variables of the logical table.
@@ -462,7 +482,7 @@ impl Layout {
     }
 
     pub fn id(&self, name: &str) -> Option<SegId> {
-        self.segments.iter().position(|s| s.name == name).map(SegId)
+        self.by_name.get(name).copied()
     }
 
     /// Table position of bit `index` of segment `id`.
@@ -1311,6 +1331,40 @@ mod tests {
 
     fn rand_ext(rng: &mut XofRng) -> BinExt {
         BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
+
+    #[test]
+    fn indexed_segments_keep_stable_packing_and_descriptor_order() {
+        let names: Vec<_> = (0..1024).map(|i| format!("s{i:04}")).collect();
+        let mut inputs: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.as_str(), 6 + (17 * i % 11))).collect();
+        let layout = Layout::new(&inputs).unwrap();
+        let mut order: Vec<_> = (0..inputs.len()).collect();
+        order.sort_by_key(|&i| core::cmp::Reverse(inputs[i].1));
+        let mut offsets = vec![0u64; inputs.len()];
+        let mut used = 0;
+        for i in order {
+            offsets[i] = used;
+            used += 1u64 << inputs[i].1;
+        }
+        let mut words = vec![table_vars(used) as u64, inputs.len() as u64];
+        for (i, &(name, width)) in inputs.iter().enumerate() {
+            assert_eq!(layout.id(name), Some(SegId(i)));
+            let mut bytes = [0; 8];
+            bytes[..name.len()].copy_from_slice(name.as_bytes());
+            words.extend([name.len() as u64, u64::from_le_bytes(bytes), width as u64, offsets[i]]);
+        }
+        words.push(0);
+        assert_eq!(layout.descriptor_words(), words);
+        assert_eq!(layout.id("missing"), None);
+        inputs.push(inputs[0]);
+        assert_eq!(Layout::new(&inputs), Err(LayoutError::DuplicateName));
+        let (tiled, _) = sample();
+        for (i, segment) in tiled.segments().iter().enumerate() {
+            assert_eq!(tiled.id(&segment.name), Some(SegId(i)));
+        }
+        let mut sorted: Vec<_> = (0..tiled.pieces.len()).collect();
+        sorted.sort_by_key(|&i| core::cmp::Reverse(tiled.pieces[i].vars));
+        assert_eq!(tiled.by_offset, sorted);
     }
 
     #[test]
