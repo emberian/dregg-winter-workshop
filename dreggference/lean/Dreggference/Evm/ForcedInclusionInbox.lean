@@ -145,11 +145,16 @@ structure Entry where
 /-- The word that has the kind and the recipient. -/
 def Entry.who (e : Entry) : Nat := e.kind.code * 2 ^ 160 + e.recipient
 
+/-- A payload of a length accepted by the contract, hashing to the stored digest. -/
+def Entry.Payload (e : Entry) (b : Bytes) : Prop :=
+  0 < b.length ∧ b.length < 2 ^ 16 ∧ keccakNat b = e.digest
+
 structure Entry.Fits (e : Entry) : Prop where
   someone : e.recipient ≠ 0
   recipient : e.recipient < 2 ^ 160
   digest : e.digest < 2 ^ 256
   time : e.time < 2 ^ 64
+  payload : ∃ b, e.Payload b
 
 theorem Entry.who_lt {e : Entry} (f : e.Fits) : e.who < 2 ^ 256 := by
   have := f.recipient
@@ -360,7 +365,12 @@ theorem force_wp {σ : St} {Q : St → Prop} : wp ctx (fun l w' => Outcome p ctx
     rcases (show at_ ctx 4 = 1 ∨ at_ ctx 4 = 2 by omega) with k | k
     · exact ⟨⟨.trade, at_ ctx 36, d, t⟩, k.symm, rfl, rfl, rfl⟩
     · exact ⟨⟨.pocketExit, at_ ctx 36, d, t⟩, k.symm, rfl, rfl, rfl⟩
-  have fits : e.Fits := ⟨by rw [er]; exact h4, by rw [er]; exact h5, by rw [ed]; exact dlt, by rw [et]; exact h10⟩
+  have h6 : at_ ctx 100 ≠ 0 := h6
+  have fits : e.Fits := ⟨by rw [er]; exact h4, by rw [er]; exact h5, by rw [ed]; exact dlt, by rw [et]; exact h10,
+    cdRange ctx 132 (at_ ctx 100), by
+      unfold Entry.Payload cdRange List.sliceD
+      rw [List.length_takeD]
+      exact ⟨Nat.pos_of_ne_zero h6, h7, (ed.trans hd).symm⟩⟩
   refine wp_set fun who hwho => ?_
   have hwho : who = e.who := by
     rw [hwho, ev_add, ev_shl _ _ (by decide)]
@@ -622,34 +632,133 @@ structure Tie (p : Params) (c : CallContext) where
   recordWords : program < 2 ^ 256 ∧ genesis < 2 ^ 256
   /-- The account whose commitment (block 4 of `enc`) is the root of the order records. -/
   recordsKey : Dg
-  /-- Enrollment fixes the payload decoder and the kernel used to test feasibility. -/
-  decode : Kind → Nat → Bytes → Option Dg
   Proof : Type
   canProve : Nonempty Proof
+  /-- Enrollment fixes the decoder. The payload supplies the entire attempt including
+  the write evidence and every leg proof. There is no search for a replacement proof. -/
+  decode : Kind → Nat → Bytes → Option (Exec Proof)
   cfg : Config
   backend : Backend Proof
 
-/-- The same payload whose digest was posted must decode to the transaction. -/
+open PanZk.Zkvm.SolanaSquared (header clear_some exec_clears no_replay)
+open PanZk.Zkvm.SolanaSquared.Book (Kept commit header_of_root HeaderIn court_step narrow_wide nar_wide wide_inj)
+
+/-- The bounded bytes that were hashed for the entry and the full call they give. -/
+def Tie.request (T : Tie p c) (e : Entry) (call : Exec T.Proof) : Prop :=
+  ∃ payload, e.Payload payload ∧ T.decode e.kind e.recipient payload = some call
+
 def Tie.names (T : Tie p c) (e : Entry) (tx : Dg) : Prop :=
-  ∃ payload : Bytes, 0 < payload.length ∧ payload.length < 2 ^ 16 ∧
-    keccakNat payload = e.digest ∧ T.decode e.kind e.recipient payload = some tx
+  ∃ call, T.request e call ∧ call.tx = wide tx
 
-/-- A legal attempt is an actual successful kernel execution from a ledger under this root. -/
-def Tie.CanRun (T : Tie p c) (H : Comp) (root : Dg) (e : Entry) : Prop :=
-  ∃ (s s' : L2State) (call : Exec T.Proof) (tx : Dg), PanZk.Zkvm.SolanaSquared.Book.Good s ∧ rootOf H s = root ∧
-    T.names e tx ∧ call.tx = wide tx ∧ exec T.cfg T.backend s call = some s'
+/-- Two exhibited, distinct payloads under this entry's digest. -/
+def Entry.PayloadClash (e : Entry) : Prop :=
+  ∃ a b, a ≠ b ∧ e.Payload a ∧ e.Payload b
 
-def Tie.stuck (T : Tie p c) (H : Comp) (root : Dg) (e : Entry) : Prop :=
-  ¬ T.CanRun H root e
+theorem Tie.request_agree {T : Tie p c} {e : Entry} {x y : Exec T.Proof}
+    (hx : T.request e x) (hy : T.request e y) : x = y ∨ e.PayloadClash := by
+  obtain ⟨a, ha, da⟩ := hx
+  obtain ⟨b, hb, db⟩ := hy
+  by_cases same : a = b
+  · subst b
+    exact .inl (Option.some.inj (da.symm.trans db))
+  · exact .inr ⟨a, b, same, ha, hb⟩
 
-/-- A successful call decoded from the posted payload witnesses feasibility. -/
+theorem Tie.names_agree {T : Tie p c} {e : Entry} {x y : Dg} (hx : T.names e x) (hy : T.names e y) :
+    x = y ∨ e.PayloadClash := by
+  obtain ⟨a, ha, da⟩ := hx
+  obtain ⟨b, hb, db⟩ := hy
+  rcases Tie.request_agree ha hb with rfl | clash
+  · exact .inl (wide_inj (da.symm.trans db))
+  · exact .inr clash
+
+/-- Only executions of the decoded call on a book state count. `Kept` includes
+`Good`, `StateIn` and `RootIn` for the very same set of compression queries. -/
+def Tie.CanRun (T : Tie p c) (H : Comp) (Q : Asked) (root : Dg) (e : Entry) : Prop :=
+  ∃ s s' call, Kept H Q s ∧ rootOf H s = root ∧ T.request e call ∧ exec T.cfg T.backend s call = some s'
+
+/-- A refusal is witnessed by running the exact posted call on a concrete opened ledger.
+`Tie.refused` transports the result to every book state under this root, modulo a book clash. -/
+def Tie.stuck (T : Tie p c) (H : Comp) (Q : Asked) (root : Dg) (call : Exec T.Proof) : Prop :=
+  ∃ s, Kept H Q s ∧ rootOf H s = root ∧ exec T.cfg T.backend s call = none
+
+theorem Tie.refused {H : Comp} {Q : Asked} {T : Tie p c} {root : Dg} {call : Exec T.Proof}
+    (h : T.stuck H Q root call) {s : L2State} (hs : Kept H Q s) (r : rootOf H s = root) :
+    Broken H Q ∨ exec T.cfg T.backend s call = none := by
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  obtain ⟨t, ht, rt, rejected⟩ := h
+  have hh : HeaderIn H Q (header (commit H) s) :=
+    ⟨narrow_wide _, narrow_wide _, hs.good.vault, hs.good.slot, hs.good.bond,
+      by simpa only [header, commit, nar_wide] using hs.root.2⟩
+  have same := header_of_root nb ht.good ht.root hh (rt.trans r.symm)
+  have step := court_step (cfg := T.cfg) (be := T.backend) nb ht hs same (.exec call)
+  change (exec T.cfg T.backend t call).map _ = (exec T.cfg T.backend s call).map _ at step
+  rw [rejected] at step
+  right
+  cases run : exec T.cfg T.backend s call with
+  | none => rfl
+  | some => rw [run] at step; cases step
+
+/-- Check the receipt's length and digest before consulting the enrolled decoder. -/
+def Entry.checkPayload (e : Entry) (b : Bytes) : Bool :=
+  decide (0 < b.length ∧ b.length < 2 ^ 16 ∧ keccakNat b = e.digest)
+
+theorem Entry.payload_of_check {e : Entry} {b : Bytes} (ok : e.checkPayload b = true) :
+    e.Payload b := by
+  unfold Entry.checkPayload at ok
+  unfold Entry.Payload
+  exact of_decide_eq_true ok
+
+def Tie.decodePosted (T : Tie p c) (e : Entry) (b : Bytes) : Option (Exec T.Proof) :=
+  if e.checkPayload b then T.decode e.kind e.recipient b else none
+
+theorem Tie.request_of_decodePosted {T : Tie p c} {e : Entry} {b : Bytes} {call : Exec T.Proof}
+    (read : T.decodePosted e b = some call) : T.request e call := by
+  unfold Tie.decodePosted at read
+  split at read
+  · rename_i ok
+    exact ⟨b, Entry.payload_of_check ok, read⟩
+  · contradiction
+
+/-- Evaluate only the attempt encoded in the entry. Failure to open or decode
+the payload is distinguished from the kernel refusing a well-formed call. -/
+def Tie.tryPosted (T : Tie p c) (e : Entry) (b : Bytes) (s : L2State) : Option (Option L2State) :=
+  (T.decodePosted e b).map (exec T.cfg T.backend s)
+
+theorem Tie.canRun_of_tryPosted {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault}
+    {b : Bytes} {s t : L2State} (u : Under H Q v s) (ok : T.tryPosted e b s = some (some t)) :
+    T.CanRun H Q v.root e := by
+  unfold Tie.tryPosted at ok
+  cases h : T.decodePosted e b with
+  | none => rw [h] at ok; cases ok
+  | some call =>
+    rw [h] at ok
+    exact ⟨s, t, call, ⟨u.good, u.within, u.asked⟩, u.root.symm,
+      Tie.request_of_decodePosted h, Option.some.inj ok⟩
+
+theorem Tie.stuck_of_refusal {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault}
+    {b : Bytes} {s : L2State} {call : Exec T.Proof} (u : Under H Q v s)
+    (read : T.decodePosted e b = some call) (failed : T.tryPosted e b s = some none) :
+    T.stuck H Q v.root call := by
+  unfold Tie.tryPosted at failed
+  rw [read] at failed
+  exact ⟨s, ⟨u.good, u.within, u.asked⟩, u.root.symm, Option.some.inj failed⟩
+
+/-- A malformed payload cannot be counted as an executed refusal. -/
+#tooth malformed_is_no_refusal :
+    ∀ (T : Tie p c) (e : Entry) (b : Bytes) (s : L2State),
+      T.decode e.kind e.recipient b = none → T.tryPosted e b s ≠ some none := by
+  intro T e b s malformed
+  simp [Tie.tryPosted, Tie.decodePosted, malformed]
+
+#assert_std_axioms Entry.payload_of_check Tie.request_of_decodePosted Tie.canRun_of_tryPosted
+  Tie.stuck_of_refusal malformed_is_no_refusal
+
 theorem Tie.canRun_of_exec {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault} {s s' : L2State}
-    (u : Under H Q v s) {call : Exec T.Proof} {tx : Dg} {payload : Bytes}
-    (len : 0 < payload.length ∧ payload.length < 2 ^ 16) (digest : keccakNat payload = e.digest)
-    (decoded : T.decode e.kind e.recipient payload = some tx) (named : call.tx = wide tx)
-    (ran : exec T.cfg T.backend s call = some s') : T.names e tx ∧ T.CanRun H v.root e := by
-  have name : T.names e tx := ⟨payload, len.1, len.2, digest, decoded⟩
-  exact ⟨name, s, s', call, tx, u.good, u.root.symm, name, named, ran⟩
+    (u : Under H Q v s) {call : Exec T.Proof} {payload : Bytes} (posted : e.Payload payload)
+    (decoded : T.decode e.kind e.recipient payload = some call) (ran : exec T.cfg T.backend s call = some s') :
+    T.CanRun H Q v.root e :=
+  ⟨s, s', call, ⟨u.good, u.within, u.asked⟩, u.root.symm, ⟨payload, posted, decoded⟩, ran⟩
 
 /-- `n` as `len` bytes, the highest first. -/
 def be (len n : Nat) : Bytes := (word n).drop (32 - len)
@@ -663,6 +772,7 @@ inductive Answer where
   | ran (tx : Dg)
   | paid (address time payer index : Nat) (sibs : List Nat)
   | back
+  | malformed
 structure Done where
   root : Dg
   records : Nat
@@ -675,38 +785,46 @@ inductive Answers (H : Comp) (Q : Asked) (T : Tie p c) (e : Entry) : Done → Pr
   | paid (root : Dg) (records address time payer index : Nat) (sibs : List Nat) (kind : e.kind = .pocketExit) (deep : sibs.length = WhirOrderGate.depth) (at_ : index < 2 ^ WhirOrderGate.depth)
       (canonical : address < 2 ^ 256 ∧ time < 2 ^ 64 ∧ payer < 2 ^ 256)
       (path : climbs (keccakNat (record T.program T.genesis address e.digest time payer e.recipient)) index sibs = records) : Answers H Q T e ⟨root, records, .paid address time payer index sibs⟩
-  | back (root : Dg) (records : Nat) (tx : Dg) (names : T.names e tx)
-      (stuck : T.stuck H root e) : Answers H Q T e ⟨root, records, .back⟩
+  | back (root : Dg) (records : Nat) (call : Exec T.Proof) (posted : T.request e call)
+      (stuck : T.stuck H Q root call) : Answers H Q T e ⟨root, records, .back⟩
+  | malformed (root : Dg) (records : Nat) (payload : Bytes) (posted : e.Payload payload)
+      (invalid : T.decode e.kind e.recipient payload = none) : Answers H Q T e ⟨root, records, .malformed⟩
 
-/-- No `back` answer to an executable request at this root. -/
+/-- A refusal of an executable entry would exhibit either a book failure among the
+asked blocks or two different payloads hashing to the posted digest. -/
 #tooth tooth_no_back_for_a_runnable_entry : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {root : Dg} {records : Nat},
-    T.CanRun H root e → ¬ Answers H Q T e ⟨root, records, .back⟩ := by
+    T.CanRun H Q root e → Answers H Q T e ⟨root, records, .back⟩ → Broken H Q ∨ e.PayloadClash := by
   intro H Q T e root records run h
+  obtain ⟨s, s', call, hs, r, posted, ran⟩ := run
   cases h with
-  | back _ _ _ _ stuck => exact stuck run
+  | back _ _ other submitted stuck =>
+    rcases Tie.request_agree posted submitted with rfl | clash
+    · rcases Tie.refused stuck hs r with bad | refused
+      · exact .inl bad
+      · rw [ran] at refused; cases refused
+    · exact .inr clash
 
-/-- Failure to decode every matching payload cannot stand in for an impossibility proof. -/
-#tooth tooth_no_back_without_decoding : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {root : Dg} {records : Nat},
-    (∀ payload, keccakNat payload = e.digest → T.decode e.kind e.recipient payload = none) →
-    ¬ Answers H Q T e ⟨root, records, .back⟩ := by
-  intro H Q T e root records rejects h
+/-- A decodable request cannot be dismissed as malformed using the same bytes. -/
+#tooth tooth_malformed_needs_other_bytes : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry}
+    {root : Dg} {records : Nat} {call : Exec T.Proof},
+    T.request e call → Answers H Q T e ⟨root, records, .malformed⟩ → e.PayloadClash := by
+  intro H Q T e root records call posted h
+  obtain ⟨a, ha, da⟩ := posted
   cases h with
-  | back _ _ tx names _ =>
-    obtain ⟨payload, _, _, digest, decoded⟩ := names
-    rw [rejects payload digest] at decoded
-    cases decoded
+  | malformed _ _ b hb db =>
+    refine ⟨a, b, ?_, ha, hb⟩
+    intro eq
+    subst b; rw [db] at da; cases da
 
-/-- Two transaction names for one entry would exhibit two distinct payloads under
-its digest. The same decoder and recipient apply to each payload. -/
-theorem Tie.names_agree {T : Tie p c} {e : Entry} {x y : Dg} (hx : T.names e x) (hy : T.names e y) :
-    x = y ∨ ∃ a b, a ≠ b ∧ keccakNat a = e.digest ∧ keccakNat b = e.digest ∧
-      T.decode e.kind e.recipient a = some x ∧ T.decode e.kind e.recipient b = some y := by
-  obtain ⟨a, _, _, ha, da⟩ := hx
-  obtain ⟨b, _, _, hb, db⟩ := hy
-  by_cases same : a = b
-  · subst b
-    exact .inl (Option.some.inj (da.symm.trans db))
-  · exact .inr ⟨a, b, same, ha, hb, da, db⟩
+/-- Even a perfectly signed call can be answered by a refusal once already executed.
+The kernel checks the done set before inspecting any proofs. -/
+#tooth tooth_replay_has_a_back_answer : ∀ {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry}
+    {v : Vault} {s : L2State} {tx : Dg} (records : Nat),
+    Under H Q v s → T.names e tx → wide tx ∈ s.done → Answers H Q T e ⟨v.root, records, .back⟩ := by
+  intro H Q T e v s tx records u named done
+  obtain ⟨call, posted, eq⟩ := named
+  exact .back _ _ call posted ⟨s, ⟨u.good, u.within, u.asked⟩, u.root.symm,
+    no_replay (e := call) (by rw [eq]; exact done)⟩
 
 /-- A run answer locates the named transaction in the underlying ledger's done set. -/
 theorem Answers.ran_in_ledger {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {v : Vault} {records : Nat} {tx : Dg}
@@ -716,6 +834,131 @@ theorem Answers.ran_in_ledger {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {
   | ran _ _ _ _ names hashed done =>
     obtain ⟨xs, m, ks, eq, asked, _⟩ := hashed
     exact ⟨names, (ran_true u.good u.within u.asked u.root eq asked done).resolve_left nb⟩
+
+open PanZk.Zkvm.SolanaSquared.Book (path_in depth setLeaf slotOf treeRoot accLeaf vaultW w64 setLeaf_cons slot_wide headerRoot)
+
+/-- The executed transaction is at the head of the successor's done set. Read its
+actual path out of the successor's commitment queries. -/
+theorem done_after_exec {H : Comp} {Q : Asked} {T : Tie p c} {s t : L2State} {call : Exec T.Proof} {tx : Dg}
+    (ran : exec T.cfg T.backend s call = some t) (named : call.tx = wide tx) (post : Kept H Q t) :
+    DoneUnder H Q (rootOf H t) tx := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, result⟩ := clear_some (exec_clears ran).2
+  have done : t.done = wide tx :: s.done := by rw [result]; simp only [named]
+  obtain ⟨sibs, hl, path⟩ := path_in depth (setLeaf t.done) (slotOf tx) (Nat.mod_lt _ (Nat.two_pow_pos _)) post.within.done
+  have leaf : setLeaf t.done (slotOf tx) = tx := by
+    rw [done, setLeaf_cons, slot_wide, nar_wide]
+    exact ite_eq_left rfl
+  rw [leaf] at path
+  refine ⟨treeRoot H depth (accLeaf H t.accounts), treeRoot H depth (setLeaf t.done), treeRoot H depth (setLeaf t.registry),
+    ⟨w64 t.fees, w64 t.inbox, 0#64, 0#64⟩, ⟨vaultW t.vault, w64 t.slot, w64 t.bondPool, 0#64⟩,
+    ⟨sibs, hl, path⟩, post.root.1, ?_, ?_⟩
+  · simpa only [header, commit, nar_wide] using post.root.2
+  · simp only [rootOf, headerRoot, header, commit, nar_wide]
+
+/-- Every fitting trade can be processed. Malformed bytes and refused calls both
+have answers at the current root. Otherwise the *posted* call succeeds, and puts
+its transaction in the done set. For a book execution the resulting state and
+transaction queries suffice to construct the run answer at the successor root. -/
+theorem process_trade {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s : L2State} {e : Entry}
+    (u : Under H Q v s) (fit : e.Fits) (kind : e.kind = .trade) (records : Nat) :
+    Answers H Q T e ⟨v.root, records, .malformed⟩ ∨ Answers H Q T e ⟨v.root, records, .back⟩ ∨
+    ∃ call t, T.request e call ∧ exec T.cfg T.backend s call = some t ∧ t.done = call.tx :: s.done ∧
+      ∀ (tx : Dg) (xs : List Crossing), call.tx = wide tx → Pays H Q tx xs → Kept H Q t →
+        Answers H Q T e ⟨rootOf H t, records, .ran tx⟩ := by
+  obtain ⟨payload, opened⟩ := fit.payload
+  cases decoded : T.decode e.kind e.recipient payload with
+  | none => exact .inl (.malformed _ _ payload opened decoded)
+  | some call =>
+    have posted : T.request e call := ⟨payload, opened, decoded⟩
+    cases ran : exec T.cfg T.backend s call with
+    | none => exact .inr (.inl (.back _ _ call posted ⟨s, ⟨u.good, u.within, u.asked⟩, u.root.symm, ran⟩))
+    | some t =>
+      obtain ⟨_, _, _, _, _, _, _, _, _, result⟩ := clear_some (exec_clears ran).2
+      exact .inr (.inr ⟨call, t, posted, ran, by rw [result], fun tx xs named hashed post =>
+        .ran _ _ tx kind ⟨call, posted, named⟩ ⟨xs, hashed⟩ (done_after_exec (T := T) ran named post)⟩)
+
+/-- Totality for trades on the ledger the book keeps. The raw kernel also accepts
+states outside the book's word bounds. Only successful calls need the successor
+and transaction queries, since no done-set opening is needed for the other answers. -/
+theorem trade_answer_total {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s : L2State} {e : Entry}
+    (u : Under H Q v s) (fit : e.Fits) (kind : e.kind = .trade) (records : Nat)
+    (book : ∀ call t, T.request e call → exec T.cfg T.backend s call = some t →
+      Kept H Q t ∧ ∃ tx xs, call.tx = wide tx ∧ Pays H Q tx xs) :
+    ∃ t answer, (t = s ∨ ∃ call, T.request e call ∧ exec T.cfg T.backend s call = some t) ∧
+      Answers H Q T e ⟨rootOf H t, records, answer⟩ := by
+  rcases process_trade (T := T) u fit kind records with malformed | refused | ⟨call, t, posted, ran, _, certify⟩
+  · exact ⟨s, .malformed, .inl rfl, by rw [← u.root]; exact malformed⟩
+  · exact ⟨s, .back, .inl rfl, by rw [← u.root]; exact refused⟩
+  · obtain ⟨post, tx, xs, named, hashed⟩ := book call t posted ran
+    exact ⟨t, .ran tx, .inr ⟨call, posted, ran⟩, certify tx xs named hashed post⟩
+
+/-! A one-byte test decoder. Both messages name transaction 1 writing the same
+zero-balance account on an empty ledger. The verifier accepts just the second
+evidence byte. All other aspects of execution use the ordinary kernel. -/
+
+namespace EvidenceTest
+
+open PanZk.Zkvm.SolanaSquared (native)
+open PanZk.Zkvm.SolanaSquared.Book (TreeIn RootIn backed_opened)
+
+def ledger : L2State := ⟨[], [], [(native, 0)], 0, 0, [], 0, 0⟩
+
+def attempt (proof : Bool) : Exec Bool :=
+  ⟨1#400, [(1#400, .svm 0 none 0#400)], .builtin proof, [], [], 0⟩
+
+def backend : Backend Bool where
+  builtin := fun _ b => b
+  bytecode := fun _ _ => false
+  leg := fun _ _ _ => false
+  handover := fun _ _ _ _ _ _ => false
+  floor := fun _ _ _ => false
+
+def config : Config where
+  bridged := fun a => a == native
+  assetOf := fun _ => native
+  deposits := []
+  empty := 0#400
+  names := fun tx => if tx = 1#400 then some [1#400] else none
+  handoverTx := fun _ _ _ => 0#400
+  home := fun _ _ _ _ => 0#400
+
+def parse (_ : Kind) (_ : Nat) (b : Bytes) : Option (Exec Bool) :=
+  match b with
+  | [x] => some (attempt (x == 1))
+  | _ => none
+
+def tie (T : Tie p c) : Tie p c :=
+  { T with Proof := Bool, canProve := inferInstance, cfg := config, backend := backend, decode := parse }
+
+def entry : Entry := ⟨.trade, 1, keccakNat [0], 0⟩
+
+/-- At any enrollment of this test verifier the input is a fitting trade on a
+backed empty ledger. Changing only the evidence makes the transaction executable,
+yet the unmodified post has an actual refusal answer. -/
+#tooth tooth_cannot_supply_a_missing_proof : ∀ (T : Tie p c) {H : Comp} {Q : Asked},
+    TreeIn H Q depth (setLeaf []) → RootIn H Q ledger →
+    entry.Fits ∧ (∃ v, Under H Q v ledger) ∧
+      (tie T).request entry (attempt false) ∧
+      (tie T).decode .trade 1 [1] = some { attempt false with evidence := .builtin true } ∧
+      (exec (tie T).cfg (tie T).backend ledger (attempt true)).isSome = true ∧
+      Answers H Q (tie T) entry ⟨rootOf H ledger, 0, .back⟩ := by
+  intro T H Q tree asked
+  have kept : Kept H Q ledger :=
+    ⟨⟨⟨by simp [ledger], by simp [ledger], by simp [ledger]⟩,
+      ⟨by simp [ledger], by simp [ledger]⟩, ⟨by simp [ledger], by simp [ledger]⟩,
+      ⟨0, by decide, rfl⟩, by decide, by decide, by decide, by decide⟩,
+     ⟨⟨tree, by simp [ledger]⟩, tree, tree, by simp [PanZk.Zkvm.SolanaSquared.Book.MintsIn, ledger]⟩, asked⟩
+  have payload : entry.Payload [0] := ⟨by decide, by decide, rfl⟩
+  have posted : (tie T).request entry (attempt false) := ⟨[0], payload, rfl⟩
+  have yes : (exec config backend ledger (attempt true)).isSome = true := by decide
+  have no : exec config backend ledger (attempt false) = none := by decide
+  refine ⟨⟨by decide, by decide, keccak_lt _, by decide, [0], payload⟩,
+    ⟨⟨[], 0, [], rootOf H ledger, 0, 1, 1, false, [], [], [], [], 0, []⟩,
+      kept.good, kept.within, asked, rfl, backed_opened rfl rfl rfl, ?_⟩,
+    posted, rfl, yes, .back _ _ _ posted ⟨ledger, kept, rfl, no⟩⟩
+  rfl
+
+end EvidenceTest
 
 /-- A vault, and what it took from the inbox, with what became of it. The program keeps the number of those entries and their chain. -/
 structure CrossPort where
@@ -1054,7 +1297,7 @@ theorem last_batch_in_time {start clock : Nat} {q : CrossPort} (h : CrossSince H
 /-- **Any chain forces an entry in, or opens the way out.** The entry `i` was in the inbox after block `b₀` of its chain, at a time no later than its own; no node of the ledger helps, and nobody takes what
 the holder sends on Solana. Slot `S` is one when `lag` and `window` are over, counted from the entry's time. Once the lease and the slots past it are over, counted from `S`, one of these is so, unless the opened storage or inbox chain exhibits a hash clash:
 
-* a batch took the entry and answered it: its transaction was done, a record that names its recipient is under the root of the batch's records, or it could not be carried out;
+* a batch took the entry and answered it: its transaction was done, a record that names its recipient is under the root of the batch's records, the posted call with its proofs was refused by the kernel, or the exhibited payload did not decode;
 * no batch settles from slot `S` on but one that has taken it, and anybody freezes the vault, if it is not frozen: given a backed ledger under that root and no broken book hash, each authorized positive amount within the remaining account balance can then be paid without the committee. -/
 theorem any_l1_forces_inclusion_or_crosschain_exit {start clock : Nat} {q : CrossPort} (h : CrossSince H Q N vault T start clock q) {b₀ i : Nat} {e : Entry}
     (at_ : (T.remote.es b₀)[i]? = some e) (early : T.remote.stamp b₀ ≤ e.time) {S now : Nat} (deadline : e.time + max T.lag T.window < T.time S)
@@ -1366,7 +1609,9 @@ theorem relayer_cannot_divert_or_tamper {verify : Nat → Nat → S → Bool} {v
 
 #assert_std_axioms inbox_ok inbox_compiles inbox_fits Entry.who_lt Entry.who_inj keccak_lt chainFrom_append linksFrom_append chainOf_snoc linksOf_snoc snoc chainOf_lt LinkClash.mono chain_binds
   cell_ev stores_wp force_wp head_wp inbox_outcome lastTime_snoc holds_new Holds.mono Holds.step forcedInbox_refines Made.waits_from Holds.of_slots holds_unique Later.trans later_grows remote_of_blocks
-  Tie.canRun_of_exec tooth_no_back_for_a_runnable_entry tooth_no_back_without_decoding Tie.names_agree Answers.ran_in_ledger Batch.acts Batch.certified Batch.runs tick_batch
+  Tie.request_agree Tie.names_agree Tie.refused Tie.canRun_of_exec tooth_no_back_for_a_runnable_entry
+  tooth_malformed_needs_other_bytes tooth_replay_has_a_back_answer Answers.ran_in_ledger done_after_exec process_trade trade_answer_total
+  EvidenceTest.tooth_cannot_supply_a_missing_proof Batch.acts Batch.certified Batch.runs tick_batch
   tooth_send_is_no_batch tooth_no_substitute_records_root Settles.acts tooth_no_future_inbox AnsweredAt.opened AnsweredAt.in_ledger
   Bad.grows evidence_is_storage CrossActs.cases_ Settles.took_is no_batch_leaves_it_behind cross_port cross_answered last_batch_in_time any_l1_forces_inclusion_or_crosschain_exit whoever_takes_all_settles
   tooth_a_silent_chain_stops_the_vault be_length toNat_be field_at escrow_record_pays exit_pays_the_recipient tooth_a_forwarder_with_a_signers_word_sends_what_it_likes orderBytes_inj
