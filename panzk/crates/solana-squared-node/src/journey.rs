@@ -779,7 +779,6 @@ impl Journey {
             }
         })?;
         let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
-        let seller_money_cm = sold["money"].as_str();
         self.certified()?;
 
         let after = self.ask("/state", None)?;
@@ -800,8 +799,16 @@ impl Journey {
         if !buyer_after.iter().any(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount > 0) {
             return Err("buyer did not receive positive USD goods DRGPOOL5 payout note".into());
         }
-        if !seller_after.iter().any(|(_, o)| seller_money_cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == amm::note_asset(NATIVE) && o.note.amount > 0) {
-            return Err("seller did not receive positive NATIVE money DRGPOOL5 payout note".into());
+        // Whoever else offers at a lower price (a resting maker of the network) sells to the buyer first: then this order sold nothing, and all it offered is back.
+        let has = |cm: Option<&str>, asset, amount: &dyn Fn(u64) -> bool| {
+            seller_after.iter().any(|(_, o)| cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == asset && amount(o.note.amount))
+        };
+        let paid = has(sold["money"].as_str(), amm::note_asset(NATIVE), &|n| n > 0);
+        if !paid && !has(sold["goods"].as_str(), amm::note_asset(pool_env.amm.asset), &|n| n == sell_collateral) {
+            return Err(format!("the seller was paid nothing and does not have the {sell_collateral} units back that it offered"));
+        }
+        if !paid {
+            self.say(format_args!("the buyer was met at a lower price than the seller's, who has all {sell_collateral} units back"));
         }
 
         // Verify both input nullifiers are now recorded in certified oblivious `/pool/buckets`.
