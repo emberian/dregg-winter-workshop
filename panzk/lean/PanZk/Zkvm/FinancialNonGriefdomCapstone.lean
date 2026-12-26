@@ -28,7 +28,10 @@ has, counts `q` against the rights that **the pool's** record has, and keeps the
 
 **While the vault lives.** `no_free_option_and_prepaid_order_nongriefdom` follows an individual order from its post.
 A settlement includes the prepaid fee and resolves that entry according to the queue rules. Otherwise the payer can
-reclaim the deposit and recover the fee at the deadline. A payer may also be a settler unless the duty excludes it.
+reclaim the deposit and recover the fee at the deadline. The payer is the recorded refund address.
+Settlement credits and fee refunds are the desk's accounting. The vault pays the deposit separately.
+A payer may also be a settler unless the duty excludes it. Under the same authenticated opening as the
+settlement theorem, the slice containing this order replays to the actual post-settlement root.
 `financial_bounds` gives the general dealer, certificate and audit inequalities.
 
 **Finished checks.** `ladder_key_pays` and `dealer_key_accepts` check concrete circuit witnesses. `band_key_accepts`
@@ -1198,32 +1201,78 @@ def dealerWit : Nat → Word := wordAt <| joined
   , 0x1351feb1200000003ad48423000000001351feb1200000000000000000000000e5700a77ffffffffffffffff00000000000000000000000000000000
   , 0xff0000000000000040abcf9cf21df4472b1d35fcb988a192ffffffffffffffffffffffffffffffff ]
 
-/-- The dealer uses the circuit's 15 public words. The ordinary leg wrapper expects 16.
-Dispatch on the full verification key and check the submitted public words themselves. -/
-def dealerCheck (vk : Digest) (pub : List Word) (w : Nat → Word) : Bool :=
-  vk == ScoringDealer.scoringDealerMosaicVk && checkBaseSat ScoringDealer.scoringDealerCircuit.base pub w
+/-- The dealer circuit has fifteen public words, including the two commitments,
+cash flows and fee. The message covers the full ordered list under its own tag
+and names the vault. -/
+def dealerWords (vault : Dg) (pub : List Word) : List Dg :=
+  vault :: pub.map (fun w => ⟨20#64, w, 0#64, 0#64⟩)
 
-theorem dealer_check_sound {vk : Digest} {pub : List Word} {w : Nat → Word}
-    (ok : dealerCheck vk pub w = true) :
-    vk = ScoringDealer.scoringDealerMosaicVk ∧ ScoringDealer.scoringDealerCircuit.Sat pub w := by
-  rw [dealerCheck, Bool.and_eq_true, beq_iff_eq] at ok
-  exact ⟨ok.1, (checkBaseSat_eq_true_iff _ _ _).1 ok.2, fun b hb => by cases hb⟩
+def dealerMessage (H : Comp) (vault : Dg) (pub : List Word) : Dg :=
+  chain H (dealerWords vault pub)
+
+structure DealerCheck where
+  pub : List Word
+  wit : Nat → Word
+
+/-- Dispatch dealer messages at the vault's native verification interface.
+The base cannot override a failed check under the dealer's key. -/
+def withDealer (H : Comp) (vault : Dg) (base : Native M) (cs : List DealerCheck) : Native M :=
+  { base with proves := fun key msg =>
+      if key == nar ScoringDealer.scoringDealerMosaicVk then
+        cs.any (fun c => msg == dealerMessage H vault c.pub && checkBaseSat ScoringDealer.scoringDealerCircuit.base c.pub c.wit)
+      else base.proves key msg }
+
+/-- The accepted witness is in the submitted list and satisfies the circuit
+on the exact public words of the queried message. -/
+theorem dealer_check_sound {base : Native M} {cs : List DealerCheck} {pub : List Word} (nb : ¬ Broken H Q)
+    (query : ChainIn H Q Dg.zero (dealerWords vault pub))
+    (asked : ∀ c ∈ cs, ChainIn H Q Dg.zero (dealerWords vault c.pub))
+    (ok : (withDealer H vault base cs).proves (nar ScoringDealer.scoringDealerMosaicVk)
+      (dealerMessage H vault pub) = true) :
+    ∃ c ∈ cs, c.pub = pub ∧ ScoringDealer.scoringDealerCircuit.Sat pub c.wit := by
+  simp only [withDealer, ite_true, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨c, mem, eq, sat⟩ := ok
+  have words := congrArg (List.map Dg.b) (List.cons.inj (chain_eq nb query (asked c mem) eq)).2
+  simp only [List.map_map, Function.comp_def] at words
+  change pub.map id = c.pub.map id at words
+  rw [List.map_id, List.map_id] at words
+  subst pub
+  exact ⟨c, mem, rfl, (checkBaseSat_eq_true_iff _ _ _).1 sat, fun b hb => by cases hb⟩
 
 set_option maxHeartbeats 1000000 in
-/-- The dealer's key accepts the fill encoded in `dealerPub` with the supplied witness. -/
-theorem dealer_key_accepts :
-    dealerCheck ScoringDealer.scoringDealerMosaicVk dealerPub dealerWit = true ∧
-    ScoringDealer.scoringDealerCircuit.Sat dealerPub dealerWit := by
-  have ok : checkBaseSat ScoringDealer.scoringDealerCircuit.base dealerPub dealerWit = true := by kernel_decide
-  have verified : dealerCheck ScoringDealer.scoringDealerMosaicVk dealerPub dealerWit = true := by
-    rw [dealerCheck, beq_self_eq_true, Bool.true_and]; exact ok
-  exact ⟨verified, (dealer_check_sound verified).2⟩
+theorem dealer_book_checks : checkBaseSat ScoringDealer.scoringDealerCircuit.base dealerPub dealerWit = true := by
+  kernel_decide
 
-/-- A different key cannot reuse even the known satisfying witness. -/
-#tooth tooth_dealer_wrong_key : ∀ vk, vk ≠ ScoringDealer.scoringDealerMosaicVk →
-    dealerCheck vk dealerPub dealerWit ≠ true := by
-  intro vk wrong accepted
-  exact wrong (dealer_check_sound accepted).1
+/-- A finished native check under the dealer's key, for this vault, both
+commitments, cash in 1515 and fee 15. -/
+theorem dealer_key_accepts (H : Comp) (vault : Dg) (base : Native M) :
+    (withDealer H vault base [⟨dealerPub, dealerWit⟩]).proves (nar ScoringDealer.scoringDealerMosaicVk)
+      (dealerMessage H vault dealerPub) = true ∧
+    ScoringDealer.scoringDealerCircuit.Sat dealerPub dealerWit := by
+  refine ⟨?_, (checkBaseSat_eq_true_iff _ _ _).1 dealer_book_checks, fun b hb => by cases hb⟩
+  simp only [withDealer, beq_self_eq_true, ite_true, List.any_cons, dealer_book_checks, Bool.true_and, Bool.true_or]
+
+/-- The submitted dealer witness grants no acceptance at an unrelated key. -/
+#tooth tooth_dealer_wrong_key : ∀ (base : Native M) key, key ≠ nar ScoringDealer.scoringDealerMosaicVk →
+    base.proves key (dealerMessage H vault dealerPub) = false →
+    (withDealer H vault base [⟨dealerPub, dealerWit⟩]).proves key (dealerMessage H vault dealerPub) = false := by
+  intro base key wrong refused
+  simpa only [withDealer, beq_iff_eq, ite_eq_right wrong] using refused
+
+/-- Replacing just the fee 15 by 16 fails even if the attacker submits an
+opening of the modified message with the original witness. -/
+#tooth tooth_dealer_tampered_fee : ∀ (base : Native M),
+    let forged := dealerPub.set 14 16#64
+    (withDealer H vault base [⟨forged, dealerWit⟩]).proves (nar ScoringDealer.scoringDealerMosaicVk)
+      (dealerMessage H vault forged) = false := by
+  intro base forged
+  have bad : checkBaseSat ScoringDealer.scoringDealerCircuit.base forged dealerWit = false := by
+    have honest := dealer_book_checks
+    apply Bool.eq_false_iff.2
+    intro altered
+    simp only [checkBaseSat, Bool.and_eq_true, beq_iff_eq] at honest altered
+    exact absurd (honest.1.1.1.2.symm.trans altered.1.1.1.2) (show dealerPub ≠ dealerPub.set 14 16#64 by decide)
+  simp only [withDealer, beq_self_eq_true, ite_true, List.any_cons, bad, Bool.true_and, List.any_nil, Bool.or_false]
 
 /-- **The band circuit accepts**: under one posted set, four sold bands of one each. The circuit is what the compiler makes, and its optimizer keeps a hash table that the kernel does not run, so that it makes one is checked where this file is
 elaborated and not in the statement. -/
@@ -1418,6 +1467,38 @@ theorem fee_in_purse {k : Nat} (r : o.recorded st) (pending : st.m.p.v.inbox ≤
       · have := ih h; omega
   exact le _ (List.mem_of_getElem? m)
 
+/-- The entry is one of the proof's exact public deposits. Under an
+authenticated book opening, the entire slice replays to the recorded root. -/
+def SettledSlice (D : AccountableLiveness.Duty Proof) (H : Comp) (Q : Asked) (vault : Dg)
+    (before after : Desk C E n Share) (i : Nat) (d : Deposit) : Prop :=
+  let lo := before.m.p.v.inbox
+  let hi := after.m.p.v.inbox
+  let ds := AccountableLiveness.slice before.m.q.outs lo hi
+  ds[i - lo]? = some d ∧
+    ∀ {P : Type} [Nonempty P] {cfg : Config} {be : Backend P} {law : Mempool.Law} {s : L2State},
+    AccountableLiveness.Opening D H Q cfg be law vault before.m.p.v.root lo s →
+    AccountableLiveness.slice cfg.deposits lo hi = ds →
+    let u := Mempool.replay cfg law s ds
+    (∃ as, Mempool.Took cfg be law s as u) ∧ u.inbox = hi ∧ Good u ∧ StateIn H Q u ∧ RootIn H Q u ∧ rootOf H u = after.m.p.v.root
+
+theorem settled_slice {before : Desk C E n Share} {now hi i : Nat} {d : Deposit} {who root' : Dg}
+    {es : List (Dg × Nat)} {proof : Proof} (lo : before.m.p.v.inbox ≤ i) (lt : i < hi)
+    (entry : before.m.q.outs[i]? = some d)
+    (proved : D.verifies who before.m.p.v.root before.m.p.v.inbox hi
+      (AccountableLiveness.slice before.m.q.outs before.m.p.v.inbox hi) es root' proof = true) :
+    SettledSlice D H Q vault before (before.settled D now who hi es root') i d := by
+  constructor
+  · dsimp only [AccountableLiveness.slice, Desk.settled]
+    rw [List.getElem?_take_of_lt (by omega), List.getElem?_drop, Nat.add_sub_of_le lo]
+    exact entry
+  · intro P inst cfg be law s opening same
+    change AccountableLiveness.slice cfg.deposits before.m.p.v.inbox hi =
+      AccountableLiveness.slice before.m.q.outs before.m.p.v.inbox hi at same
+    rw [← same] at proved
+    have run := opening.executes proved
+    rw [same] at run
+    exact run
+
 /-- A receipt identifies the transition that took the order, the resolved
 deposit, and the fee included in that transition's actual earnings. -/
 def OrderPaid (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n ShareVk Nat Share)
@@ -1428,7 +1509,7 @@ def OrderPaid (S : Mempool.Sealing K X C E) (R : AccountableLiveness.Rule n Shar
     (now, before, after) ∈ events ∧ AccountableLiveness.Step S R says D H Q N vault now before [] after ∧
     o.recorded before ∧ before.m.p.v.inbox ≤ o.i ∧ o.i < after.m.p.v.inbox ∧
     before.m.q.outs[o.i]? = some d ∧ Became S n R.t R.keys says o.i o.t now o.order d ∧
-    o.fee ≤ before.purse after.m.p.v.inbox ∧
+    SettledSlice D H Q vault before after o.i d ∧ o.fee ≤ before.purse after.m.p.v.inbox ∧
     after.earned = (who, before.purse after.m.p.v.inbox + before.bounty D now after.m.p.v.inbox) :: before.earned ∧
     (who = D.leader now ∨ waits before.m.p now (takeoverWindow before.m.p) = true) ∧
     (OutsideDuty D o.payer → who ≠ o.payer)
@@ -1455,7 +1536,7 @@ theorem PrepaidRun.paid (h : PrepaidRun S R says D H Q N vault o events clock st
       rw [r.1] at pos
       cases pos
       refine ⟨now, st, _, who, _, List.mem_cons_self, .settle st who inbox' es root' proof l forward resolved recorded covered timely proved turn,
-        r, un, taken, hd, became.later (Nat.le_trans le on), fee_in_purse r un lt, rfl, turn.imp id And.left, ?_⟩
+        r, un, taken, hd, became.later (Nat.le_trans le on), settled_slice un lt hd proved, fee_in_purse r un lt, rfl, turn.imp id And.left, ?_⟩
       intro excluded eq
       unfold OutsideDuty at excluded
       rw [eq, excluded] at proved
@@ -1665,14 +1746,344 @@ theorem financial_solvency_and_nongriefdom_capstone {P : Type} {be : Backend P} 
     no_free_option_and_prepaid_order_nongriefdom history⟩
   rw [(sole κ hk).2, get_of_mem_slots u.slots here]; rfl
 
+
+/-! ### One execution through the capstone
+
+The test uses a finite dictionary of compression calls. Each asked pair can be
+decoded from its label. This makes the collision premise a checked property
+of this execution. The key and duty below are executable test verifiers. -/
+namespace Example
+
+set_option exponentiation.threshold 512
+
+def tag (i : Nat) : Dg := ⟨w64 i, 0#64, 0#64, 0#64⟩
+
+def venue : VkAccount := ⟨0#400, none, 0#400, [(native, 10), (7#64, -5)], 1⟩
+def pool : VkAccount := ⟨4#400, none, 0#400, [(native, 0), (7#64, 5)], 1⟩
+def dep : Deposit := ⟨native, 10, 0#400, none, none⟩
+def config : Config :=
+  { bridged := fun a => a == native, assetOf := fun _ => native, deposits := [dep], empty := 0#400
+    names := fun _ => some [0#400, 1#400], handoverTx := fun _ _ _ => 0#400, home := fun _ _ _ _ => 0#400
+    subAsset := fun _ kind => kind, subAssetOwner := fun a => some (0#400, a) }
+
+def initial : L2State :=
+  let empty : VkAccount := ⟨0#400, none, 0#400, [(native, 0)], 0⟩
+  ⟨[(0#400, .vk empty), (1#400, .vk { empty with vk := 4#400 })], [], [(native, 0)], 0, 0, [], 0, 0⟩
+
+def issued : L2State := ⟨[(0#400, .vk venue), (1#400, .vk pool)], [], [(native, 10)], 0, 1, [1#400], 0, 0⟩
+
+def verifier : Backend Nat :=
+  { builtin := fun _ _ => false, bytecode := fun _ _ => false
+    leg := fun _ st proof => st.tx == 1#400 && st.key.toNat == proof && st.nonce == 0 &&
+      st.deltas == [⟨7#64, if proof == 0 then BitVec.ofInt 64 (-5) else 5#64⟩]
+    handover := fun _ _ _ _ _ _ => false, floor := fun _ _ _ => false }
+
+def actions : List (Action Nat) := [.deposit, .exec ⟨1#400, [], .builtin 0,
+  [⟨0#400, 0#400, [⟨7#64, BitVec.ofInt 64 (-5)⟩], 0, 0⟩, ⟨1#400, 0#400, [⟨7#64, 5#64⟩], 1, 0⟩], [], 0⟩]
+
+theorem issuance : applyAll config verifier initial actions = some issued := by kernel_decide
+
+/-- The labels 100, 200 and 300 start the empty, accounts and done subtrees. -/
+def compress (x y : Dg) : Dg :=
+  if y.a = 18#64 ∨ y.a = 19#64 then y
+  else if y.a = 1#64 ∨ y.a = 13#64 then tag 300
+  else match x.a.toNat, y.a.toNat with
+    | 0, 0 => tag 100
+    | 100, 0 => tag 41
+    | 41, 5 => tag 42
+    | 42, 0 => tag 43
+    | 43, 0 => tag 44
+    | 44, 2 => tag 45
+    | 300, 4 => tag 52
+    | 52, 5 => tag 53
+    | 53, 0 => tag 54
+    | 54, 0 => tag 55
+    | 55, 2 => tag 56
+    | 45, 56 => tag 200
+    | 0, 231 => tag 61
+    | 61, 331 => tag 62
+    | 62, 0 => tag 63
+    | 0, 63 => tag 64
+    | 64, 131 => tag 65
+    | 65, 10 => tag 66
+    | a, _ => tag (a + 1)
+
+def decode (z : Dg) : Dg × Dg :=
+  match z.a.toNat with
+  | 100 => (tag 0, tag 0)
+  | 41 => (tag 100, tag 0)
+  | 42 => (tag 41, ⟨tagPlain, 1#64, 0#64, 0#64⟩)
+  | 43 => (tag 42, tag 0)
+  | 44 => (tag 43, tag 0)
+  | 45 => (tag 44, portW venue.port)
+  | 300 => (tag 0, tag 1)
+  | 52 => (tag 300, tag 4)
+  | 53 => (tag 52, ⟨tagPlain, 1#64, 0#64, 0#64⟩)
+  | 54 => (tag 53, tag 0)
+  | 55 => (tag 54, tag 0)
+  | 56 => (tag 55, portW pool.port)
+  | 200 => (tag 45, tag 56)
+  | 61 => (tag 0, tag 231)
+  | 62 => (tag 61, tag 331)
+  | 63 => (tag 62, ⟨0#64, 1#64, 0#64, 0#64⟩)
+  | 64 => (tag 0, tag 63)
+  | 65 => (tag 64, tag 131)
+  | 66 => (tag 65, tag 10)
+  | i => (tag (i - 1), tag (100 + (i - 1) % 100))
+
+def asked (x y : Dg) : Prop := decode (compress x y) = (x, y) ∧ compress x y ≠ Dg.zero
+
+theorem sound : ¬ Broken compress asked := by
+  rintro (⟨a, b, c, d, ha, hc, ne, e⟩ | ⟨a, b, ha, e⟩)
+  · exact ne (ha.1.symm.trans ((congrArg decode e).trans hc.1))
+  · exact ha.2 e
+
+def level (base i j : Nat) : Dg := if j = 0 then tag (base + i) else tag (100 + i)
+
+set_option maxHeartbeats 1500000 in
+theorem checkLevels : ∀ b ∈ [100, 200, 300], ∀ i ∈ List.range 31,
+    compress (tag (b + i)) (tag (100 + i)) = tag (b + (i + 1)) ∧
+    asked (tag (b + i)) (tag (100 + i)) := by
+  unfold asked
+  kernel_decide
+
+theorem tower {b : Nat} (hb : b ∈ [100, 200, 300]) :
+    ∀ n i, i + n ≤ 31 → TreeIn compress asked n (level b i) ∧ treeRoot compress n (level b i) = tag (b + (i + n))
+  | 0, i, _ => ⟨trivial, rfl⟩
+  | n + 1, i, lim => by
+    have lt : i ∈ List.range 31 := List.mem_range.2 (by omega)
+    have hi := checkLevels b hb i lt
+    have lo := checkLevels 100 List.mem_cons_self i lt
+    have eq : up compress (level b i) = level b (i + 1) := by
+      funext j
+      cases j with
+      | zero => exact hi.1
+      | succ j =>
+        simp only [up, level, Nat.mul_succ, Nat.succ_ne_zero, ite_false]
+        exact lo.1
+    obtain ⟨tree, root⟩ := tower hb n (i + 1) (by omega)
+    rw [TreeIn, treeRoot, eq, show i + (n + 1) = i + 1 + n by omega]
+    refine ⟨⟨fun j _ => ?_, tree⟩, root⟩
+    cases j with
+    | zero => exact hi.2
+    | succ j =>
+      simp only [level, Nat.mul_succ, Nat.succ_ne_zero, ite_false]
+      exact lo.2
+
+theorem sparse : TreeIn compress asked depth (accLeaf compress issued.accounts) ∧
+    treeRoot compress depth (accLeaf compress issued.accounts) = tag 231 ∧
+    treeRoot compress depth (setLeaf issued.done) = tag 331 ∧
+    treeRoot compress depth (setLeaf issued.registry) = tag 131 := by
+  have leaves : ∀ j, accLeaf compress issued.accounts j =
+      if j = 0 then tag 45 else if j = 1 then tag 56 else Dg.zero := by
+    intro j
+    have zero : slot 0#400 = 0 := by decide
+    have one : slot 1#400 = 1 := by decide
+    simp only [issued, accLeaf, List.find?_cons, List.find?_nil, zero, one]
+    by_cases a : j = 0
+    · subst j; rfl
+    by_cases b : j = 1
+    · subst j; rfl
+    simp [a, b, show (0 == j) = false by simp [Ne.symm a], show (1 == j) = false by simp [Ne.symm b]]
+  have done : ∀ j, setLeaf issued.done j = if j = 1 then tag 1 else Dg.zero := by
+    intro j
+    have one : slot 1#400 = 1 := by decide
+    simp only [issued, setLeaf, List.find?_cons, List.find?_nil, one]
+    by_cases b : j = 1
+    · subst j; rfl
+    simp [b, show (1 == j) = false by simp [Ne.symm b]]
+  have pairs : ∀ j, asked (accLeaf compress issued.accounts (2*j)) (accLeaf compress issued.accounts (2*j+1)) ∧
+      compress (accLeaf compress issued.accounts (2*j)) (accLeaf compress issued.accounts (2*j+1)) = level 200 0 j := by
+    intro j
+    rw [leaves, leaves, level]
+    by_cases h : j = 0
+    · subst j; unfold asked; decide
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h]
+    unfold asked; decide
+  have eq : up compress (accLeaf compress issued.accounts) = level 200 0 := funext fun j => (pairs j).2
+  have d : up compress (setLeaf issued.done) = level 300 0 := by
+    funext j
+    rw [up, done, done, level]
+    by_cases h : j = 0
+    · subst j; rfl
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h]
+    rfl
+  have r : up compress (setLeaf issued.registry) = level 100 0 := by
+    funext j
+    unfold level; split <;> rfl
+  change TreeIn compress asked (31+1) _ ∧ treeRoot compress (31+1) _ = _ ∧
+    treeRoot compress (31+1) _ = _ ∧ treeRoot compress (31+1) _ = _
+  have step (f : Nat → Dg) : treeRoot compress (31+1) f = treeRoot compress 31 (up compress f) := rfl
+  rw [TreeIn, step, step, step, eq, d, r]
+  have a := tower (b := 200) (by decide) 31 0 (by decide)
+  exact ⟨⟨fun j _ => (pairs j).1, a.1⟩, a.2, (tower (b := 300) (by decide) 31 0 (by decide)).2,
+    (tower (b := 100) (by decide) 31 0 (by decide)).2⟩
+
+theorem root : rootOf compress issued = tag 66 := by
+  unfold rootOf headerRoot
+  simp only [header, commit, nar_wide, sparse.2.1, sparse.2.2.1, sparse.2.2.2]
+  rfl
+
+theorem ledger : LedgerIn compress asked issued.accounts := by
+  refine ⟨sparse.1, ?_⟩
+  intro e he
+  simp only [issued, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;> simp only [enc, ChainIn, asked] <;> kernel_decide
+
+theorem root_asked : RootIn compress asked issued := by
+  simp only [RootIn, header, commit, nar_wide, sparse.2.1, sparse.2.2.1, sparse.2.2.2, ChainIn, asked]
+  kernel_decide
+
+def reader : Native Nat :=
+  { signs := fun _ _ => false, vk := fun _ => tag 88, made := fun _ => false
+    runs := fun _ _ => none, satisfied := fun _ _ _ _ => false, admitted := fun _ _ => false
+    cell := fun _ => Dg.zero, consentTo := fun _ => 0#400, carries := fun _ => none, ordered := fun _ => none
+    stuck := fun _ _ _ _ _ _ => false
+    proves := fun key d => ((key == tag 0 && d.a == 19#64) || (key == tag 4 && d.a == 18#64)) &&
+      d.b == 7#64 && decide (d.d.toNat = d.c.toNat * 2) }
+
+theorem path_ne_zero : ∀ {p : List Dg} {i : Nat} {v r : Dg}, p ≠ [] → Path compress asked p i v r → r ≠ Dg.zero
+  | _ :: p, i, v, r, _, h => by
+    rw [Path] at h
+    split at h
+    all_goals
+      cases p with
+      | nil => exact h.2.2 ▸ h.1.2
+      | cons a l => exact path_ne_zero (List.cons_ne_nil _ _) h.2
+
+theorem shut : Keyless compress asked reader (tag 90) 0#400 venue := by
+  refine ⟨fun _ _ _ _ _ _ => rfl, fun _ _ _ _ _ => rfl, ?_, ?_⟩
+  · intro paid proof to n take
+    change Takes compress asked reader (tag 90) [tag 0, tag 0, ⟨tagPlain, 1#64, 0#64, 0#64⟩, tag 0, tag 0, portW venue.port] paid proof to n at take
+    cases take with
+    | itself =>
+      have sol : tagPlain = 1#64 ∨ tagPlain = 2#64 ∨ tagPlain = 3#64 := by assumption
+      exact absurd sol (by decide)
+    | oneTime =>
+      rename_i sig
+      obtain ⟨i, _, _, len, _, _, _, _, pathOk⟩ := sig
+      exact path_ne_zero (fun e => by rw [e] at len; cases len) pathOk rfl
+  · rintro i record ⟨_, _, _, _, _, _, _, _, _, _, _, chainIn, eq⟩
+    exact chain_ne_zero sound chainIn (by simp) eq.symm
+
+def terms : Terms := ⟨[7#64], fun _ => 2⟩
+
+theorem rated : ∀ p to nf₀ nf₁ kind q n, q < 2 ^ 64 → n < 2 ^ 64 →
+    reader.proves (nar venue.vk) (rightPays compress (tag 90) p (nar 0#400) to (nar venue.commitment) nf₀ nf₁ kind q n) = true →
+    kind ∈ terms.kinds ∧ n = q * terms.rate kind := by
+  intro p to nf₀ nf₁ kind q n smallQ smallN h
+  change ((kind == 7#64) && decide ((w64 n).toNat = (w64 q).toNat * 2)) = true at h
+  rw [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, w64_toNat smallQ, w64_toNat smallN] at h
+  exact ⟨by simp [terms, h.1], h.2⟩
+
+def sealing : Mempool.Sealing Nat Nat Nat Nat := ⟨Nat.add, Nat.mul, fun _ _ => none, 0#400⟩
+abbrev votes : Nat → Mempool.Word_ Nat Nat → Prop := fun _ _ => False
+
+/-- This test verifier accepts the submitted deposit only at cursor zero,
+with the exact kernel execution and the root computed above. -/
+def duty : AccountableLiveness.Duty Nat :=
+  ⟨fun _ => tag 80, 0, fun who pre lo hi ds es post proof =>
+    who == tag 80 && pre == tag 70 && lo == 0 && hi == 1 && ds == [dep] && es == [] && post == tag 66 &&
+    proof == 1 && decide (applyAll config verifier initial actions = some issued)⟩
+
+abbrev Counter := Desk Nat Nat 4 Nat
+def opened : Counter :=
+  ⟨⟨⟨⟨[], 0, [], tag 70, 0, 1, 1, false, [], [], [], [], 0, []⟩, [], 3, 0⟩, ⟨[], []⟩⟩,
+    ⟨fun _ => 1000, fun _ => 0, 0, [], 0⟩, [], 0, [], 0, fun _ _ => none⟩
+
+def posted := opened.posted 0 (.clear dep) (tag 81) 10 3
+def resolved : Counter := { posted with m := ⟨posted.m.p, { posted.m.q with outs := [dep] }⟩ }
+def settled := resolved.settled duty 0 (tag 80) 1 [] (tag 66)
+def frozen : Counter := { settled with m := ⟨⟨{ settled.m.p.v with frozen := true }, [0], 3, 0⟩, settled.m.q⟩ }
+def purchase : Prepaid Nat Nat := ⟨0, 0, .clear dep, tag 81, 10, 3⟩
+def trace := [(3, settled, frozen), (0, resolved, settled), (0, posted, resolved), (0, opened, posted)]
+
+theorem history : PrepaidRun sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase trace 3 frozen := by
+  have h : Since' sealing AccountableLiveness.four votes duty compress asked reader (tag 90) 0 opened := .opened _ _ _ _ _ _ _
+  have first : PrepaidRun sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase _ 0 posted :=
+    .post h (Nat.le_refl _) rfl (.clear dep) (tag 81) 10 3
+  have second : PrepaidRun sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase _ 0 resolved :=
+    .more first (Nat.le_refl _) rfl (.resolve posted _ (.pass _ 0 dep rfl) rfl (by intros; contradiction))
+  have third : PrepaidRun sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase _ 0 settled :=
+    .more second (Nat.le_refl _) rfl (.settle resolved (tag 80) 1 [] (tag 66) 1 rfl (by decide) (by decide)
+      (by decide) (by decide) (by intros; contradiction) (by kernel_decide) (.inl rfl))
+  exact .more third (by decide) rfl (.freeze settled rfl (by decide) (by intros; contradiction))
+
+theorem beneath : Beneath compress asked frozen.m.p.v issued := by
+  refine ⟨?_, ?_, ?_, ledger, root_asked, root.symm, ?_, ?_⟩
+  · intro e he
+    simp only [issued, List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl <;> unfold Narrow <;> decide
+  · intro e he
+    simp only [issued, List.mem_cons, List.not_mem_nil, or_false] at he
+    rcases he with rfl | rfl
+    · exact .vk _ (.owes 10 7#64 5 (by decide) (by decide) (by decide))
+    · exact .vk _ (.good (.two 0 7#64 5 (by decide) (by decide) (by decide)))
+  · simp only [issued, List.pairwise_cons, List.mem_singleton, forall_eq, List.Pairwise.nil]
+    decide
+  · unfold Backed; kernel_decide
+  · kernel_decide
+
+theorem ports : EntriesPortSolvent config initial.accounts := by
+  intro e he v hv
+  simp only [initial, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;> cases hv <;> rfl
+
+theorem rights : ∀ κ ∈ terms.kinds,
+    config.subAssetOwner (config.subAsset 0#400 κ) = some (0#400, κ) ∧
+    config.bridged (config.subAsset 0#400 κ) = false ∧ config.subAsset 0#400 κ ≠ native ∧
+    (∀ j, config.assetOf j ≠ config.subAsset 0#400 κ) ∧
+    Unminted (config.subAsset 0#400 κ) initial.accounts ∧ supply initial (config.subAsset 0#400 κ) = 0 ∧
+    net initial.vault (config.subAsset 0#400 κ) = 0 := by
+  intro κ h
+  simp only [terms, List.mem_singleton] at h
+  subst κ
+  refine ⟨rfl, rfl, by decide, fun _ => show native ≠ 7#64 from by decide, ?_, by decide, by decide⟩
+  intro e he n a m d mint
+  simp only [initial, List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;> cases mint
+
+set_option maxHeartbeats 1500000 in
+/-- An actual prepaid post and settlement, followed by the freeze and a
+ten-lamport redemption to the same address. The three-lamport fee is a
+separate credit in the desk's earnings. Both checks and the payout are
+obtained under the same native verifier as the live trace. -/
+#tooth tooth_capstone_pays :
+    PrepaidRun sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase trace 3 frozen ∧
+    frozen.m.p.v.frozen = true ∧ Beneath compress asked frozen.m.p.v issued ∧
+    applyAll config verifier initial actions = some issued ∧
+    NoFreeOption sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase trace 3 frozen ∧
+    OrderPaid sealing AccountableLiveness.four votes duty compress asked reader (tag 90) purchase trace ∧
+    frozen.earned = [(tag 80, 3)] ∧ bearerCirculating 0#400 issued.accounts 7#64 = 5 ∧
+    ∃ y, FrozenSubAssetUnwind compress asked reader config (tag 90) 4 ⟨frozen.m.p.v, [], []⟩ [(purchase.payer, 10)] y ∧
+      y.burnt = [(7#64, slot 1#400, 5)] ∧ out y.v.escaped (slot 0#400) = 10 ∧ Covers config 0#400 venue terms y := by
+  have covered : Covers config 0#400 venue terms ⟨frozen.m.p.v, [], []⟩ :=
+    ⟨by kernel_decide, by intro e he; cases he⟩
+  have cap := financial_solvency_and_nongriefdom_capstone (T := terms) (k := 0#400) (w := venue)
+    sound history rfl rfl issuance (by decide) ports beneath List.mem_cons_self (by decide)
+    rights ⟨shut, rated⟩ covered .here
+  obtain ⟨_, debt, payout, checked⟩ := cap
+  have circ := (debt 7#64 List.mem_cons_self).2
+  have chk : RedemptionChecks compress (tag 90) reader (nar pool.vk) (nar venue.vk) (nar 1#400)
+      (nar 0#400) purchase.payer (nar pool.commitment) (nar venue.commitment) (tag 91) (tag 92) 7#64 5 10 :=
+    .native rfl rfl
+  obtain ⟨_, y, paid, burnt, _, debit, left⟩ := payout (kp := 1#400) (wp := pool)
+    (List.mem_cons_of_mem _ List.mem_cons_self) (now := 4) chk
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  refine ⟨history, rfl, beneath, issuance, checked, ?_, rfl, circ, y, paid, burnt, debit, left⟩
+  exact checked.2.2.elim And.right (fun h => absurd h.1 (by decide))
+
+#assert_std_axioms issuance sound checkLevels tower sparse root ledger root_asked path_ne_zero shut rated history beneath ports rights tooth_capstone_pays
+end Example
+
 end Live
 
 #assert_std_axioms burntOf_same burntOf_other redeemed_same redeemed_other tooth_a_redemption_is_one takes_loosen moves_loosen reached_loosen unwind_moves charged_nil Charged.cons reached_charged under_beneath tag_vk
   owing_lamports rights_of_vk rights_le beneath_opens beneath_has charged_sum owing_stays beneath_solvent kept_at_freeze Kept.step Beneath.move Unwinds.kept counted_le_circulating circulating_nonneg get_of_mem_slots
   rights_within frozen_subasset_unwind_preserves_vault_solvency stand_unmoved keyless_is_quiet sum_drop Venue.home_ Venue.room Covers.step Unwinds.covers port_owing le_sum_map every_right_is_paid notes_at_freeze noteAsset_inj
   right_note_fits every_right_note_is_paid ladder_rates_covered market_rates_covered settled_ledgers_owe_no_rights tooth_without_a_sole_issuer tooth_without_the_venues_debit two_in_one_hole tooth_two_kinds_have_one_id
-  ladder_check_sound RedemptionChecks.accepted tooth_ladder_empty_cost_refused ladder_book_checks ladder_key_pays dealer_check_sound dealer_key_accepts tooth_dealer_wrong_key band_key_accepts a_venue_key_there_is a_ledger_there_is filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
-  PrepaidRun.since Prepaid.recorded_step PrepaidRun.recorded fee_in_purse PrepaidRun.paid PrepaidRun.fresh PrepaidRun.return_order tooth_prepaid_fee_immutable tooth_prepaid_return
+  ladder_check_sound RedemptionChecks.accepted tooth_ladder_empty_cost_refused ladder_book_checks ladder_key_pays dealer_check_sound dealer_book_checks dealer_key_accepts tooth_dealer_wrong_key tooth_dealer_tampered_fee band_key_accepts a_venue_key_there_is a_ledger_there_is filled_life orders_take_the_subsidy_less_the_fees tooth_small_orders_pay_no_fee live_fees_stay
+  PrepaidRun.since Prepaid.recorded_step PrepaidRun.recorded fee_in_purse settled_slice PrepaidRun.paid PrepaidRun.fresh PrepaidRun.return_order tooth_prepaid_fee_immutable tooth_prepaid_return
   financial_bounds no_free_option_and_prepaid_order_nongriefdom financial_solvency_and_nongriefdom_capstone
 
 end PanZk.Zkvm.FinancialNonGriefdom
