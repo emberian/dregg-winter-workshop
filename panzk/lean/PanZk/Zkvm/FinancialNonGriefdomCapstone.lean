@@ -1855,9 +1855,12 @@ theorem NoFreeOption.funded {Ω : Type} (h : NoFreeOption S R says D H Q N vault
     ∃ now before after d who, (now, before, after) ∈ events ∧
       AccountableLiveness.Step S R says D H Q N vault now before [] after ∧
       o.recorded before ∧ before.m.p.v.inbox ≤ o.i ∧ o.i < after.m.p.v.inbox ∧
-      before.m.q.outs[o.i]? = some d ∧ d.amount = o.amount ∧
+      before.m.q.outs[o.i]? = some d ∧ Became S n R.t R.keys says o.i o.t now o.order d ∧
+      d.amount = o.amount ∧ SettledSlice D H Q vault before after o.i d ∧
       o.fee ≤ before.purse after.m.p.v.inbox ∧
       after.earned = (who, before.purse after.m.p.v.inbox + before.bounty D now after.m.p.v.inbox) :: before.earned ∧
+      (who = D.leader now ∨ waits before.m.p now (takeoverWindow before.m.p) = true) ∧
+      (OutsideDuty D o.payer → who ≠ o.payer) ∧
       ∀ p, b.order d = some p →
         b.Checked before.m.p.v.root after.m.p.v.root o.i d p ∧
         b.Covered before.m.p.v.root after.m.p.v.root o.i o.amount p := by
@@ -1867,9 +1870,10 @@ theorem NoFreeOption.funded {Ω : Type} (h : NoFreeOption S R says D H Q N vault
     · exact same.2
     · exact same
   obtain ⟨_, receipt⟩ := h.2.2.resolve_right (fun pending => Nat.not_lt_of_ge pending.1 taken)
-  obtain ⟨now, before, after, who, d, mem, step, recorded, lo, hi, entry, _, face, slice, fee, earned, _⟩ := receipt
+  obtain ⟨now, before, after, who, d, mem, step, recorded, lo, hi, entry, became, face, slice, fee, earned, turn, outside⟩ := receipt
   have amount := face.trans matchesPost
-  refine ⟨now, before, after, d, who, mem, step, recorded, lo, hi, entry, amount, fee, earned, fun p requested => ?_⟩
+  refine ⟨now, before, after, d, who, mem, step, recorded, lo, hi, entry, became, amount, slice, fee, earned, turn, outside,
+    fun p requested => ?_⟩
   obtain ⟨checked, covered⟩ := slice.2.1 b verified p requested
   exact ⟨checked, amount ▸ covered⟩
 
@@ -1934,8 +1938,25 @@ theorem prepaid_sale (b : AccountableLiveness.Bonds n) :
       (Nat.le_refl _) (Nat.zero_le _) (by intros; contradiction) rfl (.inl rfl))
   obtain ⟨v, opened⟩ := SolanaSquared.PolytopeVault.opens plan.seen 4 ladder plan.coef 100
   have ok := verified opened
-  exact ⟨_, _, v, last, last.paid (Nat.lt_succ_self 0), by simp [Desk.settled, Desk.purse, Desk.bounty, resolved, sent, initial, Desk.posted, waits, takeoverWindow], ok, rfl,
-    (ok finish Dg.zero 0 1 [deposit] [] finish () rfl 0 (Nat.le_refl _) (Nat.lt_succ_self _) deposit rfl plan rfl).covered⟩
+  have paidIn : AccountableLiveness.PaidIn (resolved.settled duty 0 finish 1 [] finish) := by
+    intro i t x payer amount post dep
+    change [(0, Post.clear deposit)][i]? = some (t, x) at post
+    change [(Dg.zero, 104)][i]? = some (payer, amount) at dep
+    cases i with
+    | zero => cases post; cases dep; exact ⟨rfl, rfl⟩
+    | succ => cases post
+  have charged := no_free_option_and_prepaid_order_nongriefdom last
+  obtain ⟨now, before, after, d, who, mem, _, _, _, hi, _, became, _, _, _, _, _, _, cover⟩ :=
+    charged.funded paidIn (Nat.lt_succ_self 0) (book v) ok
+  refine ⟨_, _, v, last, last.paid (Nat.lt_succ_self 0), ?_, ok, rfl, ?_⟩
+  · simp [Desk.settled, Desk.purse, Desk.bounty, resolved, sent, initial, Desk.posted, waits, takeoverWindow]
+  · have same : d = deposit := by cases became; rfl
+    subst d
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with settled | resolved_ | posted
+    · cases settled; exact (cover plan rfl).2
+    · cases resolved_; exact absurd hi (Nat.lt_irrefl 0)
+    · cases posted; exact absurd hi (Nat.lt_irrefl 0)
 
 /-- No seat replies. Expiry resolves this post to the void instruction and
 audits it. The following settlement earns its processing fee without filling it. -/
