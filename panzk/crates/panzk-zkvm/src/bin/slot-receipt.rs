@@ -15,7 +15,9 @@
 //!                      [--deterministic-seed N]
 //!                      (the export has each account's proof at its SLOT, a proof that each later
 //!                      slot of the stream did not write it, and `slots.anchors`: together what
-//!                      `onion-gateway --verified-slots <dir>/slots.anchors` checks a snapshot with)
+//!                      `onion-gateway --verified-slots <dir>/slots.anchors` checks a snapshot with.
+//!                      Each slot's anchor is there under its Keccak-256 digest too, so that the
+//!                      directory, served, is what a network's relayer has for `anchors_url`)
 //! slot-receipt verify-account-proof --anchor <anchor.bin> --proof <proof.bin> [--repeat N]
 //! ```
 
@@ -25,6 +27,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dsig_field::rng::XofRng;
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
 use panzk_zkvm::solana_slot::account_proof::{AccountInfoProof, BankOpenStructure, LightClientSlotAnchor, SilenceProof};
 use panzk_zkvm::solana_squared::market_evidence::Slots;
 use panzk_zkvm::solana_slot::stream::{
@@ -381,6 +384,9 @@ fn stream<L: Level>(a: &Args) -> Result<(), String> {
             let mut anchors = vec![];
             received.write(&mut anchors);
             std::fs::write(ep_dir.join("slots.anchors"), anchors).map_err(|e| format!("write slots.anchors: {e}"))?;
+            if let Some(newest) = received.iter().last().map(|a| a.to_bytes()) {
+                std::fs::write(ep_dir.join(hex(&HostKeccak256.keccak256(&newest))), newest).map_err(|e| format!("write the anchor of slot {slot}: {e}"))?;
+            }
             if !earlier.is_empty() {
                 let structure = BankOpenStructure::from_circuit(&proved.bank_circuit)?;
                 let table = proved.retained_bank_table.as_ref().ok_or("the slot's bank table was not kept")?;

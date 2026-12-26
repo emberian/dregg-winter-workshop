@@ -23,7 +23,7 @@ use dreggference_wire::solana_fill::evidence::state::{header, storage_word};
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use panzk_zkvm::solana_slot::account_proof::LightClientSlotAnchor;
 use panzk_zkvm::solana_squared::l2_rollup_finality::{Anchor as Settled, ArbitrumOrbitConfirmProof, CLONE, OpStackAnchorProof, OpStackConfig, Rollup, Settlement};
-use panzk_zkvm::solana_squared::market_evidence::Shown;
+use panzk_zkvm::solana_squared::market_evidence::{Shown, Slots};
 use panzk_zkvm::solana_squared::market_rule::{Feed, Rule};
 use panzk_zkvm::solana_squared::step::Root;
 use panzk_zkvm::solana_squared::step::claims::key_of;
@@ -44,6 +44,8 @@ const MOST_STEPS: usize = 8;
 const MOST_RUNS: usize = 8;
 const MOST_SHOWS: usize = 16;
 const MOST_SLOTS: usize = 64;
+/// The bytes of a file of anchors.
+const MOST_ANCHORS: u64 = 8 << 20;
 /// Blocks that one request asks for.
 const TOGETHER: u64 = 32;
 /// How often one proof for a market is handed in where the node refuses it.
@@ -62,7 +64,8 @@ pub struct EthereumSource {
     pub beacon_url: Option<String>,
 }
 
-/// Where the anchors of Solana's slots are: the bytes of each at `<anchors_url>/<its digest in hexadecimal>`.
+/// Where the anchors of Solana's slots are: the bytes of each at `<anchors_url>/<its digest in hexadecimal>`, and all of them in a row at `<anchors_url>/slots.anchors`, which who makes a
+/// network reads ([`anchors`]). `slot-receipt stream --export-account-proof <dir>` writes both, of slots whose receipts it checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolanaSource {
@@ -1011,6 +1014,15 @@ impl<L: Ledger> ChainRelayer<L> {
         }
         Ok(())
     }
+}
+
+/// The slots that `<url>/slots.anchors` has, for a network that is to name them ([`crate::chains::SolanaConfig::of`]). They are the word of whoever has that address.
+pub fn anchors(url: &str) -> Result<Slots, String> {
+    let why = |e: String| format!("the anchors of Solana's slots: {e}");
+    let b = Http::new(MOST_ANCHORS).get(&format!("{}/slots.anchors", url.trim_end_matches('/'))).map_err(|e| why(e.to_string()))?;
+    let b = b.ok_or_else(|| why("no slots.anchors there".into()))?;
+    let mut rest = &b[..];
+    Slots::read(&mut rest).filter(|s| rest.is_empty() && s.span().is_some()).ok_or_else(|| why("not the anchors of slots in a row".into()))
 }
 
 /// Look again and again until `stops` says so, in a thread of its own. What goes wrong is printed, and the node goes on without it.

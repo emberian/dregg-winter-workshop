@@ -330,7 +330,7 @@ fn polytope_unequal_shares_exhaust_margin_in_both_orders() {
 
 #[test]
 fn external_finality_tip_is_capped_then_stops_at_the_reserve_floor() {
-    use crate::chains::{Anchor, SolanaConfig, anchor_digest};
+    use crate::chains::{Anchor, SolanaConfig};
     use panzk_zkvm::solana_squared::canonical_markets::fixtures::Solana;
     use panzk_zkvm::solana_squared::market_rule::Feed;
 
@@ -344,10 +344,7 @@ fn external_finality_tip_is_capped_then_stops_at_the_reserve_floor() {
         chain.slot(first + k, &[(account, vec![k as u8 + 1; 48])]);
     }
     let anchors: Vec<_> = chain.followed().iter().map(|a| a.to_bytes()).collect();
-    let mut n = Net::with(|c| c.chains.solana.push(SolanaConfig {
-        genesis_hex: hex::encode(genesis),
-        slot_anchors_hex: anchors.iter().map(|a| hex::encode(anchor_digest(a))).collect(),
-    }));
+    let mut n = Net::with(|c| c.chains.solana.push(SolanaConfig::of(&genesis, &chain.followed())));
     let u = User(n.sequencer.house.clone().unwrap());
     let mut l = venue(n.e()).unwrap();
     l.key.feeds[0].feed = feed.clone();

@@ -195,7 +195,7 @@ pub enum Commands {
         /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
         #[arg(long)]
         robinhood_rpc_url: Option<String>,
-        /// Optional Solana slot-anchors HTTP endpoint for `--demo-cohort`.
+        /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
     },
@@ -539,7 +539,7 @@ pub enum LocalnetAction {
         /// Optional Robinhood Chain (`4663`) JSON-RPC endpoint for `--demo-cohort`.
         #[arg(long)]
         robinhood_rpc_url: Option<String>,
-        /// Optional Solana slot-anchors HTTP endpoint for `--demo-cohort`.
+        /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
     },
@@ -1356,6 +1356,13 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
+    // What the relayer will bring of Solana is what the network is made to follow.
+    let demo = has_pool && (rich || (o.demo_cohort && !matches!(o.execution, L1ExecutionKind::L1ZkProof { .. })));
+    let anchors = o.relayer.as_ref().filter(|_| demo).and_then(|r| r.solana.first()).map(|s| crate::chain_relayer::anchors(&s.anchors_url)).transpose()?;
+    anchors.as_ref().map(crate::cohort_feeds::demo_window).transpose()?;
+    if demo && anchors.is_none() {
+        eprintln!("no market on SOL is opened: it reads pools of Solana, and no anchors of Solana's slots were named (--solana-anchors-url)");
+    }
     fs::create_dir_all(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
     let dir = fs::canonicalize(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
     let (keys_dir, network) = (dir.join("keys"), dir.join("network.toml"));
@@ -1559,9 +1566,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     }
     // A rich rehearsal also commits the opening books where they can only be quoted.
     let markets = match pool.as_ref().filter(|p| rich || !p.shown_to_l1) {
-        Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?.rich(&mint)?),
+        Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?.rich(&mint)?),
         None if rich => return Err("a rich rehearsal requires the pool".into()),
-        Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?),
+        Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?),
         Some(p) => Some(MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)),
         None => None,
     };

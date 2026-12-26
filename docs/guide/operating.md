@@ -250,7 +250,30 @@ rpc_url = "https://<JSON-RPC of Base>"
 * An endpoint's address often has a key in it. So `[relayer]` belongs in a node's own file, never in `network.toml`, which everybody reads, and the log names no address.
 * What Base and Robinhood Chain hold for final is days old. A market on them that reads a block needs an endpoint that still has that block's state.
 * The network keeps 4,096 blocks of a chain, and a new one pushes out the lowest. A market's block has to be shown before that.
-* Of Solana a network follows only the slots that its configuration names (`[[genesis_markets.chains.solana]]`, `slot_anchors_hex`), which the relayer reads from `<anchors_url>/<digest>`. No node checks a slot that came after.
+* Of Solana a network follows only the slots that its configuration names. No node checks a slot that came after.
+
+### Slots of Solana
+
+A slot's anchor is what it wrote, committed to: who has it can check what an account held then. It is made of the slot's receipt when the slot is over, so a network can name slots that were past when it was made and no others. `slot-receipt` makes them from a validator's capture of slots in a row, and checks each receipt itself:
+
+```sh
+slot-receipt stream --root <capture> --start-slot <first> --slots 64 --bank-dir <dirs> --sbnk-dir <dir> --export-account-proof <out> [--account <slot>:<account in hex>]...
+```
+
+`<out>` then has `slots.anchors`, which is all of them, each anchor in a file with its Keccak-256 digest for a name, and the proofs of the accounts that were asked. Serve it by HTTP. `localnet up --demo-cohort --solana-anchors-url <its address>` and `keygen` with the same flags read `slots.anchors` there before they write anything, and name every slot in the manifest:
+
+```toml
+[[genesis_markets.chains.solana]]
+genesis_hex = "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0"
+
+[[genesis_markets.chains.solana.slot_anchors]]
+slot = 486374939
+anchor_hex = "<Keccak-256 of the anchor's bytes>"
+```
+
+* The slots are in a row, 1,024 at the most. The relayer (`[[relayer.solana]]`, `genesis_hex` and `anchors_url`) brings each from `<anchors_url>/<digest>`.
+* A market that reads Solana in any other slot is refused when somebody opens it: nobody could show its price, and it would end with an even part for each leg.
+* The anchors are the word of whoever makes the network. Everybody who reads Solana knows what its pools said in those slots, before the market opens. So such a market shows how one is settled, and is nothing to bet on.
 
 ## Face strangers
 

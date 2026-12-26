@@ -118,7 +118,7 @@ fn markets_on_ethereum_and_solana_settle_by_what_is_shown_under_checkpoints() {
 
     let chains = ChainsConfig {
         ethereum: vec![EthereumConfig { chain_id: MAINNET, final_blocks_hex: vec![hex::encode(head)], light: None }],
-        solana: vec![SolanaConfig { genesis_hex: hex::encode(GENESIS), slot_anchors_hex: anchors.iter().map(|a| hex::encode(anchor_digest(a))).collect() }],
+        solana: vec![SolanaConfig::of(&GENESIS, &solana.followed())],
         rollups: vec![],
     };
     let mut n = Net::with(|c| c.chains = chains.clone());
@@ -132,6 +132,11 @@ fn markets_on_ethereum_and_solana_settle_by_what_is_shown_under_checkpoints() {
     // A chain that the configuration names no checkpoint of: nobody could show it, and the market is not opened.
     let elsewhere = Rule::Path(Path { feed: Feed::Evm { chain: 5, account: USDC_WETH, slot: [0; 32] }, ..eth_rule.paths()[0].clone() });
     assert!(n.refused(act(Act::Open { of: market("On another chain", &elsewhere, 1, from) })).contains("does not follow Ethereum's chain 5"));
+    // Nor slots of a chain that it follows elsewhere: before the first that is named, and past the last.
+    for start in [SLOT - 1, SLOT + 3] {
+        let outside = Rule::Path(Path { window: Window { start, every: 1, count: 2 }, ..sol_rule.paths()[0].clone() });
+        assert!(n.refused(act(Act::Open { of: market("On other slots", &outside, 1, from) })).contains(&format!("nobody could show slots {start} to {}", start + 1)));
+    }
     let opened = n.act(vec![
         act(Act::Open { of: market("ETH over 1,000 dollars", &eth_rule, 1_000_000_000, from) }),
         act(Act::Open { of: market("The word over 100", &sol_rule, 100, from) }),

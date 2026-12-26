@@ -74,7 +74,8 @@ That starts thirteen processes:
 | `--credentials`, `--gated-pool` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet; and the shielded pool takes a trade only from whoever has one |
 | `--demo` | off | Enables test credentials and runs `solana-squared seed-demo` right after startup (demo credential enrollment, funded keyless `SovereignAgent`, and resting `FlowCurve` counterparty liquidity) |
 | `--demo-cohort` | off | Start with cross-chain markets and credentials for the demonstration. |
-| `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url`, `--solana-anchors-url` | none | Endpoints for the demo cohort's chain relayer. |
+| `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
+| `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 

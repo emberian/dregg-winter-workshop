@@ -15,14 +15,14 @@ use panzk_zkvm::solana_squared::canonical_markets::{
     base_weth_usdc, circuit_cost, collar, eth_density, eth_touches, robinhood_equity, rolling_loan, stake_given_lending,
 };
 use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
-use panzk_zkvm::solana_squared::market_evidence::{Seen, Shown, number};
+use panzk_zkvm::solana_squared::market_evidence::{Seen, Shown, Slots, number};
 use panzk_zkvm::solana_squared::market_rule::{Feed, Rule, Window};
 use panzk_zkvm::solana_squared::partition_market::{Market, Move};
 use panzk_zkvm::solana_squared::step::Root;
 
 use crate::chain_heads::{ForkConfig, Layout, LightConfig, PERIOD};
 use crate::chain_relayer::{EthereumSource, RelayerConfig, SolanaSource};
-use crate::chains::{ChainsConfig, EthereumConfig, Pins, SolanaConfig, anchor_digest};
+use crate::chains::{ChainsConfig, EthereumConfig, Pins, SolanaConfig};
 use crate::claims::{ClaimsConfig, Shape};
 use crate::outcomes::{Asks, Reads, Watch};
 
@@ -146,8 +146,9 @@ pub fn settle(m: &Market, shown: &[Shown], here: &Root, seen: &Seen) -> Option<M
 }
 
 /// Real Ethereum mainnet Fulu sync-committee bootstrap (`slot 15,867,904`) + finalized Ethereum block `26,711,054`
-/// checkpoint + Base (`8453`) & Robinhood Chain (`4663`) rollups + Solana mainnet genesis checkpoint.
-pub fn demo_chains() -> ChainsConfig {
+/// checkpoint + Base (`8453`) & Robinhood Chain (`4663`) rollups, and of Solana's mainnet the slots whose anchors are given. None is written here: an anchor is of a slot that is over, and a market
+/// reads slots about the time it is opened, so whoever starts the network has to have fresh ones.
+pub fn demo_chains(anchors: Option<&Slots>) -> ChainsConfig {
     let light = LightConfig {
         slot: 15_867_904,
         committee_root_hex: "53a9a535d36835f90e6d0d3a77d9aad3390215c174b1d6b0eff909f728673e67".into(),
@@ -161,52 +162,57 @@ pub fn demo_chains() -> ChainsConfig {
             final_blocks_hex: vec!["b47f261fda59eaff2b692753cb598c8287c85dd970f86c8b8a191174a0bc6935".into()],
             light: Some(light),
         }],
-        solana: vec![SolanaConfig {
-            genesis_hex: hex::encode(SOLANA),
-            slot_anchors_hex: vec![hex::encode(anchor_digest(&SOLANA))],
-        }],
+        solana: anchors.map(|s| SolanaConfig::of(&SOLANA, s)).into_iter().collect(),
         rollups: vec![BASE, ROBINHOOD],
     }
 }
 
-/// Live zero-signer canonical markets for a fresh deployed demo cohort:
-/// `ETH/USD` on Ethereum `1`, `SOL/USD` across Ethereum `1` + Solana + own pool, `Base 8453` WETH/USDC,
-/// with optional Robinhood equity via [`demo_cohort_with_equity`], using [`demo_chains`] checkpoints.
-pub fn demo_cohort_markets(clmm: Root, price: [u64; 2]) -> Result<(ChainsConfig, Vec<ClaimsConfig>), String> {
-    demo_cohort_with_equity(clmm, price, None)
+/// Slots of Solana from the first sample of the demo's market on SOL to its last.
+pub const DEMO_SLOTS: u64 = 64;
+
+/// When the demo's market on SOL reads another chain: ten samples from `start` over [`DEMO_SLOTS`].
+const fn samples(start: u64) -> Window {
+    Window { start, every: 7, count: 10 }
 }
 
-/// The equity feed needs a contract and storage slot supplied by the operator.
-pub fn demo_cohort_with_equity(clmm: Root, price: [u64; 2], equity: Option<([u8; 20], [u8; 32])>) -> Result<(ChainsConfig, Vec<ClaimsConfig>), String> {
-    let chains = demo_chains();
+/// When it reads Solana: in the last slots that there are `anchors` of.
+pub fn demo_window(anchors: &Slots) -> Result<Window, String> {
+    match anchors.span() {
+        Some((first, last)) if last - first >= DEMO_SLOTS - 1 => Ok(samples(last - (DEMO_SLOTS - 1))),
+        _ => Err(format!("the market on SOL reads {DEMO_SLOTS} slots of Solana in a row, and fewer anchors were given")),
+    }
+}
+
+/// Live zero-signer canonical markets for a fresh deployed demo cohort, using [`demo_chains`] checkpoints: `ETH/USD` on Ethereum `1`, `Base 8453` WETH/USDC, a Robinhood `equity` where the
+/// operator supplies its contract and storage slot, and `SOL/USD` across Ethereum `1`, Solana and the own pool.
+///
+/// The last needs three pools of Solana at once, so it is opened on the last [`DEMO_SLOTS`] slots of `anchors` and not at all without them. Those slots are over, and whoever reads Solana knows its
+/// pools' prices then.
+pub fn demo_cohort_markets(clmm: Root, price: [u64; 2], equity: Option<([u8; 20], [u8; 32])>, anchors: Option<&Slots>) -> Result<(ChainsConfig, Vec<ClaimsConfig>), String> {
+    let chains = demo_chains(anchors);
     let pins = Pins::of(&chains)?;
     let sol_usd = ((1_000_000_000u128 * u128::from(price[1])) / u128::from(price[0].max(1))) as u64;
     let sol_usd = sol_usd.max(10_000_000);
     let eth_usd = 2_500_000_000u64;
     let hood_usd = 48_000_000u64;
     let own = OwnPool { key: clmm, way: Ranged::SPOT.to_vec() };
-    let t = Times {
-        ethereum: Window { start: 26_720_000, every: 1, count: 64 },
-        solana: Window { start: 486_000_000, every: 1, count: 64 },
-        ledger: Window { start: 50, every: 1, count: 8 },
-        opens: 20,
-        deadline: 100_000,
-    };
-    // Four external paths of ten observations span the same 63 intervals, plus eight local samples.
-    let collar_times = Times {
-        ethereum: Window { every: 7, count: 10, ..t.ethereum },
-        solana: Window { every: 7, count: 10, ..t.solana },
-        ..t
-    };
+    let ethereum = Window { start: 26_720_000, every: 1, count: 64 };
+    // The markets on Ethereum alone ask nothing of Solana's times.
+    let t = Times { ethereum, solana: ethereum, ledger: Window { start: 50, every: 1, count: 8 }, opens: 20, deadline: 100_000 };
     let base_window = Window { start: 73_200_000, every: 1, count: 64 };
     let hood_window = Window { start: 0x0876_0000, every: 1, count: 1 };
     let part = |n: u64, pct: u64| n / 100 * pct;
     let mut all = vec![
         eth_density(eth_usd, &t).ok_or("demo ETH/USD density market")?,
         eth_touches(false, part(eth_usd, 90), &t).ok_or("demo ETH/USD barrier market")?,
-        collar(part(sol_usd, 90), part(sol_usd, 110), &own, &collar_times).ok_or("demo SOL/USD collar market")?,
         base_weth_usdc(eth_usd, base_window, t.opens, t.deadline).ok_or("demo Base 8453 WETH/USDC market")?,
     ];
+    if let Some(slots) = anchors {
+        // Four external paths of ten observations span the same 63 intervals, plus eight local samples.
+        let solana = demo_window(slots)?;
+        let t = Times { ethereum: samples(ethereum.start), solana, ..t };
+        all.push(collar(part(sol_usd, 90), part(sol_usd, 110), &own, &t).ok_or("demo SOL/USD collar market")?);
+    }
     if let Some((oracle, slot)) = equity {
         all.push(robinhood_equity("HOOD", oracle, slot, hood_usd, hood_window, t.opens, t.deadline)
             .ok_or("demo Robinhood 4663 equity market")?);
@@ -267,4 +273,4 @@ pub fn demo_relayer_config(
 
 #[cfg(test)]
 #[path = "cohort_feeds_tests.rs"]
-mod tests;
+pub(crate) mod tests;

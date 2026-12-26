@@ -12,8 +12,9 @@
 //! * Of a rollup that settles to a chain it follows, it names the chain id. The block that the rollup's contract holds for final is opened in a state of that chain's.
 //! * Of Ethereum it can name checkpoints too, or in the place of a committee. A checkpoint is the hash of a block. Anybody compares it with the chain, and every block before it follows from it: a header is taken where its hash is the checkpoint, or the
 //!   parent that a header already taken names, and its number is the one before ([`Blocks::follow_to`], Lean `Solana.MarketAccount.EvmAncestry`).
-//! * Of Solana a checkpoint is the digest of a slot's anchor ([`LightClientSlotAnchor`]: the commitment of the table of the accounts that the slot wrote). It is the configuration's word for
-//!   that one slot, and nothing joins it to the slot before but that both are named.
+//! * Of Solana a checkpoint is a slot and the digest of its anchor ([`LightClientSlotAnchor`]: the commitment of the table of the accounts that the slot wrote). It is the configuration's word
+//!   for that one slot, and nothing joins it to the slot before but that both are named. A slot has an anchor when it is over, so a market reads Solana in slots that were past when the network
+//!   was made, and one on any other slots is not opened ([`Pins::admits`]): nobody could show them.
 //!
 //! A network keeps up to [`MOST_BLOCKS`] blocks per chain, dropping the lowest heights unused by open markets first.
 //!
@@ -27,7 +28,7 @@ use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use panzk_zkvm::solana_slot::account_proof::LightClientSlotAnchor;
 use panzk_zkvm::solana_squared::l2_rollup_finality::{self, Rollup};
 use panzk_zkvm::solana_squared::market_evidence::{BlockAnchor, Blocks, Known, Seen, Shown, Slots};
-use panzk_zkvm::solana_squared::market_rule::{Feed, Rule};
+use panzk_zkvm::solana_squared::market_rule::{Feed, Path, Rule};
 use panzk_zkvm::solana_squared::step::Root;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,11 +63,26 @@ pub struct EthereumConfig {
     pub light: Option<LightConfig>,
 }
 
-/// The checkpoints of the chain of Solana whose genesis has the hash `genesis_hex`: Keccak-256 digests of the bytes of slots' anchors.
+/// A slot of Solana, and the Keccak-256 digest of the bytes of its anchor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotConfig {
+    pub slot: u64,
+    pub anchor_hex: String,
+}
+
+/// The checkpoints of the chain of Solana whose genesis has the hash `genesis_hex`: slots in a row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolanaConfig {
     pub genesis_hex: String,
-    pub slot_anchors_hex: Vec<String>,
+    pub slot_anchors: Vec<SlotConfig>,
+}
+
+impl SolanaConfig {
+    /// Every slot of `slots`.
+    pub fn of(genesis: &[u8; 32], slots: &Slots) -> Self {
+        let one = |a: &LightClientSlotAnchor| SlotConfig { slot: a.slot, anchor_hex: hex::encode(anchor_digest(&a.to_bytes())) };
+        SolanaConfig { genesis_hex: hex::encode(genesis), slot_anchors: slots.iter().map(one).collect() }
+    }
 }
 
 /// The chains that a network follows, and what it takes for final of each.
@@ -96,7 +112,7 @@ pub fn anchor_digest(anchor: &[u8]) -> [u8; 32] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pins {
     ethereum: BTreeMap<u64, BTreeSet<[u8; 32]>>,
-    solana: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
+    solana: BTreeMap<[u8; 32], BTreeMap<u64, [u8; 32]>>,
     light: BTreeMap<u64, Trust>,
     rollups: BTreeMap<u64, &'static Rollup>,
 }
@@ -114,9 +130,18 @@ impl Pins {
         for s in &c.solana {
             let genesis = decode_hex_exact("genesis_hex", &s.genesis_hex)?;
             let pinned = pins.solana.entry(genesis).or_default();
-            pinned.extend(all("slot_anchors_hex", &s.slot_anchors_hex)?);
+            for a in &s.slot_anchors {
+                let named = decode_hex_exact("anchor_hex", &a.anchor_hex)?;
+                if pinned.insert(a.slot, named).is_some_and(|had| had != named) {
+                    return Err(format!("Solana {}: two anchors of slot {}", s.genesis_hex, a.slot));
+                }
+            }
             if pinned.len() > MOST_SLOTS {
-                return Err(format!("Solana {} has {} distinct slot anchors, at most {MOST_SLOTS} fit", s.genesis_hex, pinned.len()));
+                return Err(format!("Solana {} has the anchors of {} slots, at most {MOST_SLOTS} fit", s.genesis_hex, pinned.len()));
+            }
+            // A slot is taken after the one before it, so nothing past a gap ever would be.
+            if let (Some((first, _)), Some((last, _))) = (pinned.first_key_value(), pinned.last_key_value()) && last - first != pinned.len() as u64 - 1 {
+                return Err(format!("Solana {}: anchors of slots {first} to {last} with one left out", s.genesis_hex));
             }
         }
         for id in &c.rollups {
@@ -145,7 +170,7 @@ impl Pins {
 
     /// The digests of the slots of Solana that the configuration names.
     pub fn slots(&self, genesis: &[u8; 32]) -> impl Iterator<Item = &[u8; 32]> {
-        self.solana.get(genesis).into_iter().flatten()
+        self.solana.get(genesis).into_iter().flat_map(BTreeMap::values)
     }
 
     /// Whether the configuration says what is final of the chain.
@@ -158,14 +183,30 @@ impl Pins {
         }
     }
 
-    /// The chains that `rule` reads beside the ledger its market is in, and that the configuration names no checkpoint of.
-    pub fn lacks(&self, rule: &Rule) -> BTreeSet<Chain> {
-        rule.paths().iter().filter_map(|p| chain_of(&p.feed)).filter(|c| !self.follows(c)).collect()
+    /// Whether somebody could show what `p` reads: its feed is of this ledger, or of a chain that the network follows, and of Solana in the slots that the configuration names.
+    fn reaches(&self, p: &Path) -> Result<(), Refused> {
+        let Some(c) = chain_of(&p.feed) else { return Ok(()) };
+        if !self.follows(&c) {
+            return Err(Refused::NotFollowed(c));
+        }
+        if let Chain::Solana(genesis) = c {
+            let (from, to) = (p.window.start, p.window.end());
+            // They are in a row.
+            if ![from, to].iter().all(|t| self.solana[&genesis].contains_key(t)) {
+                return Err(Refused::NotPinned { genesis, from, to });
+            }
+        }
+        Ok(())
     }
 
-    /// Whether somebody could show all that `rule` reads: every feed is of this ledger or of a chain that the network follows.
+    /// The chains beside the ledger its market is in of which nobody could show what `rule` reads.
+    pub fn lacks(&self, rule: &Rule) -> BTreeSet<Chain> {
+        rule.paths().iter().filter(|p| self.reaches(p).is_err()).filter_map(|p| chain_of(&p.feed)).collect()
+    }
+
+    /// Whether somebody could show all that `rule` reads.
     pub fn admits(&self, rule: &Rule) -> Result<(), Refused> {
-        self.lacks(rule).into_iter().next().map_or(Ok(()), |c| Err(Refused::NotFollowed(c)))
+        rule.paths().iter().try_for_each(|p| self.reaches(p))
     }
 }
 
@@ -186,6 +227,8 @@ pub fn chain_of(f: &Feed) -> Option<Chain> {
 pub enum Refused {
     /// The network's configuration names no checkpoint of this chain.
     NotFollowed(Chain),
+    /// The configuration does not name all of these slots of Solana, and no others are ever taken.
+    NotPinned { genesis: [u8; 32], from: u64, to: u64 },
     /// Neither a checkpoint of the configuration nor the parent that a header already taken names.
     NotFinal { chain: Chain, named: [u8; 32] },
     /// Nothing of the chain was brought so far.
@@ -221,6 +264,7 @@ impl fmt::Display for Refused {
         };
         match self {
             Refused::NotFollowed(c) => write!(f, "this network does not follow {}: its configuration names no checkpoint of it", name(c)),
+            Refused::NotPinned { genesis, from, to } => write!(f, "nobody could show slots {from} to {to} of {}: this network's configuration does not name the anchors of them all", name(&Chain::Solana(*genesis))),
             Refused::NotFinal { chain, named } => write!(f, "{} is no checkpoint of {} in this network's configuration, and no header that it follows names it for its parent", hex::encode(named), name(chain)),
             Refused::Unanchored(c) => write!(f, "nothing of {} was brought to this network yet", name(c)),
             Refused::Step(why) => write!(f, "not a step of Ethereum's light client: {why}"),
@@ -456,11 +500,14 @@ impl Followed {
                 let pinned = pins.solana.get(&genesis).filter(|p| !p.is_empty()).ok_or(Refused::NotFollowed(chain))?;
                 let bytes = hex::decode(anchor_hex).ok().filter(|b| b.len() <= MOST_ANCHOR).ok_or(Refused::Malformed("the anchor of a slot"))?;
                 let named = anchor_digest(&bytes);
-                if !pinned.contains(&named) {
+                if !pinned.values().any(|p| *p == named) {
                     return Err(Refused::NotFinal { chain, named });
                 }
                 // The digest is of these bytes: an anchor that reads back as others is not the one that was named.
                 let anchor = LightClientSlotAnchor::from_bytes(&bytes).ok().filter(|a| a.to_bytes() == bytes).ok_or(Refused::Malformed("the anchor of a slot"))?;
+                if pinned.get(&anchor.slot) != Some(&named) {
+                    return Err(Refused::Slot("the configuration names it for another slot".into()));
+                }
                 if let Some(slots) = self.solana.get(&genesis) {
                     if slots.iter().count() >= MOST_SLOTS {
                         return Err(Refused::TooMuch("more slots than a network keeps of a chain"));

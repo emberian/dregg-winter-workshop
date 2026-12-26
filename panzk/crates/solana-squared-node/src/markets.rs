@@ -55,6 +55,7 @@ use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
 use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
 use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobLeg, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE, SLOTS, Slot};
 use panzk_zkvm::solana_squared::flow_curve::{FLOW_MAX_AGGREGATE_LOTS, FlowKeyDeal};
+use panzk_zkvm::solana_squared::market_evidence::Slots;
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::scoring_dealer::ScoringDealerLeg;
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, Opening};
@@ -181,7 +182,9 @@ impl MarketsConfig {
     /// A richly seeded deployable demo cohort: standard ledger venues, live zero-signer canonical markets
     /// across Ethereum `1`, Solana, Base `8453` (WETH/USDC), and Robinhood Chain `4663` (tokenized equity)
     /// wired to verified [`ChainsConfig`] checkpoints, plus generous gift reserves for instant passkey onboarding.
-    pub fn demo_cohort(asset: u64, price: [u64; 2], house: [u8; 32]) -> Result<Self, String> {
+    ///
+    /// The market on SOL is among them where `anchors` has slots of Solana's mainnet for it.
+    pub fn demo_cohort(asset: u64, price: [u64; 2], house: [u8; 32], anchors: Option<&Slots>) -> Result<Self, String> {
         let mut cfg = Self::standard(asset, price, house);
         cfg.gift_lamports = 10_000_000_000_000;
         cfg.gift_tokens = 1 << 50;
@@ -194,7 +197,7 @@ impl MarketsConfig {
             )),
             _ => return Err("set both SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to enable the HOOD market".into()),
         };
-        let (chains, canonical) = crate::cohort_feeds::demo_cohort_with_equity(clmm, price, equity)?;
+        let (chains, canonical) = crate::cohort_feeds::demo_cohort_markets(clmm, price, equity, anchors)?;
         cfg.chains = chains;
         cfg.claims.extend(canonical);
         Ok(cfg)

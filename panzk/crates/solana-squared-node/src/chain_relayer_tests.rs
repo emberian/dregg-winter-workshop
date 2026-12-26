@@ -331,7 +331,7 @@ impl World {
         };
         let chains = ChainsConfig {
             ethereum: vec![EthereumConfig { chain_id: MAINNET, final_blocks_hex: vec![], light: Some(light) }],
-            solana: vec![SolanaConfig { genesis_hex: hex::encode(GENESIS), slot_anchors_hex: anchors.iter().map(|a| hex::encode(anchor_digest(a))).collect() }],
+            solana: vec![SolanaConfig::of(&GENESIS, &solana.followed())],
             rollups: vec![BASE.chain, ROBINHOOD.chain],
         };
         let (url, says, asked) = endpoints(s);

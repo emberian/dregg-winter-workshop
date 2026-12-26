@@ -803,24 +803,54 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
     use crate::cohort_feeds::{Chain, demo_relayer_config};
     use crate::config::RoleConfig;
 
+    // Somewhere that has a file of anchors, as `slot-receipt` writes one.
+    let serve = |slots: Option<u64>| {
+        use std::io::{BufRead as _, Write as _};
+        let mut file = vec![];
+        slots.inspect(|n| crate::cohort_feeds::tests::numbered_slots(486_374_939, *n).write(&mut file));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let status = if slots.is_some() && first.starts_with("GET /slots.anchors ") { "200 OK" } else { "404 Not Found" };
+                write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len()).unwrap();
+                s.write_all(&file).unwrap();
+            }
+        });
+        url
+    };
     let dir = tempfile::tempdir().unwrap();
-    let relayer = demo_relayer_config(
+    let relayer = |anchors: Option<String>| demo_relayer_config(
         None,
         Some("http://127.0.0.1:8545".into()),
         Some("http://127.0.0.1:5052".into()),
         Some("http://127.0.0.1:9545".into()),
         Some("http://127.0.0.1:9645".into()),
-        Some("http://127.0.0.1:9745".into()),
+        anchors,
     );
-    let made = generate_cluster_configs(&KeygenOptions {
+    let options = |relayer: &Option<crate::chain_relayer::RelayerConfig>| KeygenOptions {
         max_seqs: 2,
         max_rounds: 1,
         ticket_bits: 0,
         demo_cohort: true,
         relayer: relayer.clone(),
         ..KeygenOptions::new(dir.path().join("demo-net"))
-    })
-    .unwrap();
+    };
+    // Where the anchors are named and not there, or too few, nothing is made.
+    for (slots, why) in [(None, "no slots.anchors there"), (Some(63), "fewer anchors")] {
+        let o = options(&relayer(Some(serve(slots))));
+        assert!(generate_cluster_configs(&o).unwrap_err().contains(why));
+        assert!(!o.out_dir.exists());
+    }
+    let relayer = relayer(Some(serve(Some(64))));
+    let made = generate_cluster_configs(&options(&relayer)).unwrap();
 
     let m = &made.manifest;
     assert!(m.genesis_credentials.is_some(), "demo cohort enables credentials faucet");
@@ -832,6 +862,8 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
     assert!(env.chains.follows(&Chain::Ethereum(1)));
     assert!(env.chains.follows(&Chain::Ethereum(8_453)));
     assert!(env.chains.follows(&Chain::Ethereum(4_663)));
+    assert!(env.chains.follows(&Chain::Solana(panzk_zkvm::solana_squared::canonical_markets::SOLANA)));
+    assert_eq!(crate::config::NetworkManifest::load(&made.network).unwrap(), *m);
     assert!(mkts.claims.iter().any(|c| c.name.contains("Base")));
     assert_eq!(mkts.claims.iter().any(|c| c.name.contains("Robinhood")), std::env::var_os("SSQ_ROBINHOOD_EQUITY_ORACLE").is_some());
     assert!(mkts.claims.iter().any(|c| c.name.contains("ETH") && !c.name.contains("Base")));
