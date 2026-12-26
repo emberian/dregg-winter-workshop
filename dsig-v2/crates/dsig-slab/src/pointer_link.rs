@@ -855,6 +855,84 @@ fn at_node2_claim<E: ChallengeField>(claim: E, h0: E, c2: E) -> E {
     h0 ^ (claim ^ c2).mul_node(2) ^ c2.mul_node(4)
 }
 
+/// A single dot product in an index or claim sum-check. Shared batches use one per
+/// segment, all bound on suffixes of the same point. Only automatic dispatch needs
+/// the original host tables to recover from a device error.
+struct BatchProduct<E: ChallengeField> {
+    w: Vec<E>,
+    m: Vec<E>,
+    #[cfg(feature = "vulkan")]
+    gpu: Option<(crate::gpu::ServiceDenseSumcheck<E>, bool)>,
+}
+
+impl<E: ChallengeField> BatchProduct<E> {
+    fn new(w: Vec<E>, m: Vec<E>) -> Self {
+        #[cfg(feature = "vulkan")]
+        let gpu = crate::gpu::maybe_start_pointer_link_batch_gpu(&w, &m);
+        #[cfg(feature = "vulkan")]
+        if matches!(gpu, Some((_, false))) {
+            return Self { w: Vec::new(), m: Vec::new(), gpu };
+        }
+        Self {
+            w,
+            m,
+            #[cfg(feature = "vulkan")]
+            gpu,
+        }
+    }
+
+    fn fold_host(&mut self, r: E) {
+        self.w = fold(&self.w, r);
+        self.m = fold(&self.m, r);
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn recover(&mut self, bound: &[E]) {
+        let (session, _) = self.gpu.take().unwrap();
+        crate::gpu::record_dense_session_stats(session.stats());
+        crate::gpu::record_cpu_fallback();
+        for &r in bound {
+            self.fold_host(r);
+        }
+    }
+
+    fn products(&mut self, _bound: &[E]) -> [E; 2] {
+        #[cfg(feature = "vulkan")]
+        if let Some((session, auto)) = &mut self.gpu {
+            match session.round_pair_products() {
+                Ok([h0, _, c2]) => return [h0, c2],
+                Err(_) if *auto => self.recover(_bound),
+                Err(e) => panic!("Vulkan PointerLinkCo sumcheck round failed inside try_with_gpu scope: {e}"),
+            }
+        }
+        pair_products_c02(&self.w, &self.m)
+    }
+
+    /// `bound` includes the new challenge. On a failed bind replay it exactly once.
+    fn bind(&mut self, bound: &[E]) {
+        let r = *bound.last().unwrap();
+        #[cfg(feature = "vulkan")]
+        if let Some((session, auto)) = &mut self.gpu {
+            match session.bind_checked(r) {
+                Ok(()) => return,
+                Err(_) if *auto => return self.recover(bound),
+                Err(e) => panic!("Vulkan PointerLinkCo sumcheck bind failed inside try_with_gpu scope: {e}"),
+            }
+        }
+        self.fold_host(r);
+    }
+
+    fn finish(self) -> [E; 2] {
+        #[cfg(feature = "vulkan")]
+        if let Some((session, _)) = self.gpu {
+            crate::gpu::record_dense_session_stats(session.stats());
+            let (w, m) = session.final_wm().expect("all product variables bound");
+            return [w, m];
+        }
+        [self.w[0], self.m[0]]
+    }
+}
+
 /// The index sum-check `sum_j access(j) M(j)`: the messages of `prove_multivariate_with` on
 /// `[access, M]` with `f = v0 v1` and degree 2, `[h(0), h(x_2)]` at the domain node `x_2`.
 /// Round 0 reads only the pairs `pairs` where `access` can be nonzero and their entries' words
@@ -874,67 +952,18 @@ fn prove_index<E: ChallengeField>(
     let r0 = send(&[sums[0], at_node2(sums)]);
     claim = sums[0] ^ (r0 * ((claim ^ sums[2]) ^ (r0 * sums[2])));
     let mut point = vec![r0];
-    let mut a = fold_pairs_sparse(&access, pairs, r0);
+    let a = fold_pairs_sparse(&access, pairs, r0);
     drop(access);
-    let mut m = entries.fold0(r0);
-    #[cfg(feature = "vulkan")]
-    if a.len() > 1
-        && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&a, &m)
-    {
-        let rem_rounds = a.len().trailing_zeros() as usize;
-        let mut bound = Vec::with_capacity(rem_rounds);
-        let mut fallback_from: Option<usize> = None;
-        for i in 0..rem_rounds {
-            let [h0, _, c2]: [E; 3] = match session.round_pair_products() {
-                Ok(c) => c,
-                Err(_) if auto => {
-                    crate::gpu::record_cpu_fallback();
-                    fallback_from = Some(i);
-                    break;
-                }
-                Err(e) => panic!("Vulkan PointerLinkCo index sumcheck round failed inside try_with_gpu scope: {e}"),
-            };
-            let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
-            claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-            point.push(r);
-            bound.push(r);
-            if let Err(e) = session.bind_checked(r) {
-                if auto {
-                    crate::gpu::record_cpu_fallback();
-                    fallback_from = Some(i + 1);
-                    break;
-                }
-                panic!("Vulkan PointerLinkCo index sumcheck bind failed inside try_with_gpu scope: {e}");
-            }
-        }
-        crate::gpu::record_dense_session_stats(session.stats());
-        if let Some(start_i) = fallback_from {
-            for b in bound {
-                a = fold(&a, b);
-                m = fold(&m, b);
-            }
-            for _ in start_i..rem_rounds {
-                let [h0, c2] = pair_products_c02(&a, &m);
-                let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
-                claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-                a = fold(&a, r);
-                m = fold(&m, r);
-                point.push(r);
-            }
-            return (point, [a[0], m[0]]);
-        }
-        let (a_fin, m_fin): (E, E) = session.final_wm().expect("all index variables bound");
-        return (point, [a_fin, m_fin]);
-    }
-    while a.len() > 1 {
-        let [h0, c2] = pair_products_c02(&a, &m);
+    let remaining = a.len().trailing_zeros();
+    let mut product = BatchProduct::new(a, entries.fold0(r0));
+    for _ in 0..remaining {
+        let [h0, c2] = product.products(&point[1..]);
         let r = send(&[h0, at_node2_claim(claim, h0, c2)]);
         claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-        a = fold(&a, r);
-        m = fold(&m, r);
         point.push(r);
+        product.bind(&point[1..]);
     }
-    (point, [a[0], m[0]])
+    (point, product.finish())
 }
 
 /// Fill `w_buf` with `eq(tau_rest, base..base + w_buf.len())` from a `StreamingEq`.
@@ -2272,84 +2301,24 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         tx: &mut Tx<'_, E>,
     ) -> (ClaimBatchProof<E>, Claim<E>) {
         let beta = tx.draw_challenge();
-        let mut m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
-        let mut w = g.weights(beta);
+        let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
+        let mut product = BatchProduct::new(g.weights(beta), m);
         let free = g.free_vars();
         let mut rounds = Vec::with_capacity(free);
         let mut x = Vec::with_capacity(free);
         let mut claim = g.target(beta);
-        #[cfg(feature = "vulkan")]
-        if free >= 2
-            && let Some((mut session, auto)) = crate::gpu::maybe_start_pointer_link_batch_gpu(&w, &m)
-        {
-            let mut bound = Vec::with_capacity(free);
-            let mut fallback_from: Option<usize> = None;
-            for i in 0..free {
-                let [h0, _, c2]: [E; 3] = match session.round_pair_products() {
-                    Ok(c) => c,
-                    Err(_) if auto => {
-                        crate::gpu::record_cpu_fallback();
-                        fallback_from = Some(i);
-                        break;
-                    }
-                    Err(e) => panic!(
-                        "Vulkan PointerLinkCo claim-batch round failed inside try_with_gpu scope: {e}"
-                    ),
-                };
-                let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
-                let r = tx.draw_challenge();
-                rounds.push(sent);
-                x.push(r);
-                bound.push(r);
-                claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-                if let Err(e) = session.bind_checked(r) {
-                    if auto {
-                        crate::gpu::record_cpu_fallback();
-                        fallback_from = Some(i + 1);
-                        break;
-                    }
-                    panic!(
-                        "Vulkan PointerLinkCo claim-batch bind failed inside try_with_gpu scope: {e}"
-                    );
-                }
-            }
-            crate::gpu::record_dense_session_stats(session.stats());
-            let m_fin = match fallback_from {
-                None => session.final_m().expect("all batch free variables bound"),
-                Some(start_i) => {
-                    for b in bound {
-                        w = fold(&w, b);
-                        m = fold(&m, b);
-                    }
-                    for _ in start_i..free {
-                        let [h0, c2] = pair_products_c02(&w, &m);
-                        let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
-                        let r = tx.draw_challenge();
-                        rounds.push(sent);
-                        x.push(r);
-                        claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-                        w = fold(&w, r);
-                        m = fold(&m, r);
-                    }
-                    m[0]
-                }
-            };
-            let value = tx.send(LABEL_BATCH_FINAL, &[m_fin])[0];
-            let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m_fin);
-            return (ClaimBatchProof { rounds, value }, claim_out);
-        }
         for _ in 0..free {
-            let [h0, c2] = pair_products_c02(&w, &m);
+            let [h0, c2] = product.products(&x);
             let sent = tx.send(LABEL_BATCH, &[h0, at_node2_claim(claim, h0, c2)]);
             let r = tx.draw_challenge();
             rounds.push(sent);
             x.push(r);
             claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-            w = fold(&w, r);
-            m = fold(&m, r);
+            product.bind(&x);
         }
-        let value = tx.send(LABEL_BATCH_FINAL, &[m[0]])[0];
-        let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m[0]);
+        let [_, m_fin] = product.finish();
+        let value = tx.send(LABEL_BATCH_FINAL, &[m_fin])[0];
+        let claim_out = (table.layout.lift(g.seg, &g.point(&x)), m_fin);
         (ClaimBatchProof { rounds, value }, claim_out)
     }
 

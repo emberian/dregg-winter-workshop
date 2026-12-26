@@ -764,6 +764,14 @@ pub(crate) fn maybe_start_pointer_link_batch_gpu<E: ChallengeField>(w: &[E], m: 
     if w.len() <= eff_tail {
         return None;
     }
+    // Multiple segments of a shared batch can be resident at once. Charge the two
+    // tables, their half-size successors and the four-element scratch buffer.
+    let bucket = |n: usize| dsig_vulkan::buffer_bytes(client.info(), n as u64 * E::BYTES as u64);
+    let need = 2 * (bucket(w.len()) + bucket(w.len() / 2)) + bucket(4);
+    if need > client.available_bytes() {
+        record(|s| s.tables_too_long += 1);
+        return None;
+    }
     let session = match ServiceDenseSumcheck::start_fused_round0_with_threshold(&client, w, m, eff_tail) {
         Ok(session) => session,
         Err(_) if auto => {

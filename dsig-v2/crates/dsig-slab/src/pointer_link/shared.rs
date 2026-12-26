@@ -61,12 +61,11 @@ fn segments<'a, V, E: ChallengeField>(parts: &'a [SegClaims<V, Gather<E>, E>], g
     parts.iter().map(Seg::Gathers).chain(groups.iter().flat_map(|(h, p)| [Seg::Gathers(h), Seg::Points(p)])).collect()
 }
 
-struct Term<E> {
+struct Term<E: ChallengeField> {
     start: usize,
     target: E,
     mix: E,
-    w: Vec<E>,
-    m: Vec<E>,
+    product: BatchProduct<E>,
 }
 
 /// Prove the batch: `part_folds` and `host_folds` are the parts' and the host segments'
@@ -93,7 +92,7 @@ pub(super) fn prove<E: ChallengeField>(
         .iter()
         .zip(&coins)
         .zip(folds)
-        .map(|((s, &c), m)| Term { start: n - s.free_vars(), target: s.target(c), mix: E::ZERO, w: s.weights(c), m })
+        .map(|((s, &c), m)| Term { start: n - s.free_vars(), target: s.target(c), mix: E::ZERO, product: BatchProduct::new(s.weights(c), m) })
         .collect();
     let mut rounds = Vec::with_capacity(n);
     let mut point = Vec::with_capacity(n);
@@ -109,10 +108,9 @@ pub(super) fn prove<E: ChallengeField>(
         if i == n {
             break;
         }
-        let len = 1usize << (n - i);
         let (mut h0, mut c2) = (E::ZERO, E::ZERO);
-        for term in terms.iter().filter(|s| s.w.len() == len) {
-            let [a, b] = pair_products_c02(&term.w, &term.m);
+        for term in terms.iter_mut().filter(|s| s.start <= i) {
+            let [a, b] = term.product.products(&point[term.start..]);
             h0 ^= term.mix * a;
             c2 ^= term.mix * b;
         }
@@ -120,12 +118,11 @@ pub(super) fn prove<E: ChallengeField>(
         let r = tx.draw_challenge();
         point.push(r);
         claim = h0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-        for term in terms.iter_mut().filter(|s| s.w.len() == len) {
-            term.w = fold(&term.w, r);
-            term.m = fold(&term.m, r);
+        for term in terms.iter_mut().filter(|s| s.start <= i) {
+            term.product.bind(&point[term.start..]);
         }
     }
-    let values: Vec<E> = terms.iter().map(|t| t.m[0]).collect();
+    let values: Vec<E> = terms.into_iter().map(|t| t.product.finish()[1]).collect();
     let sent = tx.send(LABEL_BATCH_FINAL, &values);
     for (s, &v) in segs.iter().zip(&values) {
         claims.push((s.lift(table.layout, &point[n - s.free_vars()..]), v));

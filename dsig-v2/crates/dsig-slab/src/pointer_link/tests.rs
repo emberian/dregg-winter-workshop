@@ -1390,6 +1390,51 @@ mod gpu {
     use dsig_field::rng::SplitMix64;
     use dsig_vulkan::service::{GpuService, PhaseBytes};
 
+    /// Two device segments that start in different rounds and a small host segment.
+    /// Compare the messages, terminal values, lifted claims and next transcript draw.
+    #[test]
+    fn shared_batch_gpu_matches_cpu_and_respects_the_reservation() {
+        let service = match GpuService::start() {
+            Ok(s) => s,
+            Err(e) => {
+                assert!(std::env::var_os("DSIG_VULKAN_ALLOW_SKIP").is_some(), "no Vulkan GPU: {e}");
+                return;
+            }
+        };
+        let client = service.client();
+        let segments = [("a", 16), ("b", 15), ("c", 8)];
+        let layout = Layout::new(&segments).unwrap();
+        let mut rng = XofRng::from_seed([32; 32]);
+        let words: Vec<_> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let table = Bits { layout: &layout, words: &words };
+        let prove = || {
+            let mut t = BinTranscript::new(b"shared-batch-gpu");
+            let mut parts = Vec::new();
+            let mut folds = Vec::new();
+            for (name, vars) in segments {
+                let seg = layout.id(name).unwrap();
+                let m = fold_shared::<BinExt>(table.segment(seg), vars, vars, &[]);
+                let g = Gather { low: t.challenge_exts(vars), terms: vec![(BinExt::ONE, 0)] };
+                let v = dot(&eq_table(&g.low), &m);
+                parts.push(SegClaims { seg, vars, lo: vars, shared: vec![], claims: vec![(g, v)] });
+                folds.push(m);
+            }
+            let mut claims = Vec::new();
+            let proof = shared::prove(&table, &parts, folds, &[], vec![], &mut Tx::plain(&mut t), &mut claims);
+            (proof, claims, t.challenge_ext())
+        };
+        let expected = prove();
+        let (actual, stats) = crate::gpu::try_with_gpu(&client, prove).unwrap();
+        assert_eq!(stats.pointer_link_batch_sessions, 2, "{stats:?}");
+        assert!(stats.dense_gpu_rounds >= 2 && stats.cpu_fallbacks == 0, "{stats:?}");
+        assert_eq!(actual, expected);
+
+        let _small = client.reserve(PhaseBytes { phase: "small batch", own: 1 << 16, shared: Vec::new() }).unwrap();
+        let (refused, stats) = crate::gpu::try_with_gpu(&client, prove).unwrap();
+        assert_eq!((stats.pointer_link_batch_sessions, stats.tables_too_long), (0, 2), "{stats:?}");
+        assert_eq!(refused, expected);
+    }
+
     const VARS: usize = 13;
 
     /// The messages and the final values of a row sum-check over `2^VARS` random rows, and whether its prover began
