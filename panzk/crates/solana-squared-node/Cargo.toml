@@ -68,6 +68,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 toml = { workspace = true }
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+zeroize = { workspace = true }
 
 solana-account = { version = "4.3.0", optional = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
@@ -88,8 +89,6 @@ lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 
 [dev-dependencies]
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
-# multi_node/names.rs includes the browser reader by path.
-zeroize = { workspace = true }
 dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof" }
 # A corrupt member's leaks (`blind_seq::Member::leak`).
 panzk-zkvm = { workspace = true, features = ["deterministic-testing"] }

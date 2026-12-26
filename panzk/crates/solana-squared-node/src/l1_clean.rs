@@ -531,6 +531,25 @@ impl<R: L1Rpc> VaultClient<R> {
         self.decode_head(&v, u64_at(&clock.data, 0)?)
     }
 
+    /// Only a finalized bank can authorize releasing a window or destroying an epoch secret.
+    /// Read the clock, vault, and (when requested) its immutable inbox PDA in one RPC.
+    pub(crate) fn finalized_custody(&self, seq: Option<u64>) -> Result<(Head, Option<Record>), String> {
+        let mut keys = vec![self.vault(), SYSVAR_CLOCK];
+        keys.extend(seq.map(|i| self.record(INBOX, i)));
+        let mut read = self.rpc.finalized_accounts(&keys)?.into_iter();
+        let v = self.of_vault(read.next().flatten())?;
+        let clock = read.next().flatten().ok_or("no finalized clock")?;
+        let head = self.decode_head(&v, u64_at(&clock.data, 0)?)?;
+        let entry = seq.map(|i| {
+            if !(head.consumed..head.total).contains(&i) {
+                return Err("outside the pending finalized inbox".into());
+            }
+            let a = read.next().flatten().filter(|a| a.owner == self.program_id).ok_or("missing finalized inbox record")?;
+            Record::read(i, &a.data)
+        }).transpose()?;
+        Ok((head, entry))
+    }
+
     fn decode_head(&self, v: &[u8], slot: u64) -> Result<Head, String> {
         let p = &self.settings()?.programs;
         let v = vault::VaultV3::from_bytes(v).ok_or("invalid custody account")?;
@@ -1580,3 +1599,17 @@ mod qax_tests;
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_quorum_tests.rs"]
 mod quorum_tests;
+
+
+#[cfg(test)]
+pub(crate) fn check_rotation_instruction(l1: &crate::l1::InMemoryLiteSvmL1, receipt: Address, frame: &Frame) {
+    let mut ix = l1.settlement_ix(receipt, frame).unwrap();
+    if let Some(next) = frame.rotation {
+        assert_eq!(ix.data, [&[3][..], &next.committee, &next.epoch_key_hash].concat());
+        // A previously valid receipt cannot be used with another window key.
+        ix.data[33] ^= 1;
+        qax_tests::refused(l1, ix, 331);
+    } else {
+        assert_eq!(ix.data, [3]);
+    }
+}

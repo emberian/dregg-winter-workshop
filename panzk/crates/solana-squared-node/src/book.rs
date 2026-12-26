@@ -252,6 +252,7 @@ pub struct Env {
     pub instance: [u8; 32],
     /// Checked outcomes from this vault's finalized inbox reader, until settlement.
     epoch_openings: BTreeMap<(u64, Hash), Option<Vec<u8>>>,
+    pub(crate) custody: Option<crate::handover::custody::Custody>,
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
     pub ticket_bits: u8,
@@ -345,6 +346,12 @@ impl Env {
         Ok(())
     }
 
+    pub(crate) fn record_window(&mut self, index: u64, entry: &Entry, outcome: Option<Vec<u8>>) -> Result<(), String> {
+        let digest = entry.epoch_digest().ok_or("uncommitted window payload")?;
+        self.epoch_openings.insert((index, digest), outcome);
+        Ok(())
+    }
+
     /// Only the finalized consumed prefix can be discarded. Its certified
     /// scripts carry outcomes, so catch-up requires no retired key.
     pub fn forget_settled_openings(&mut self, consumed_seq: u64) {
@@ -371,6 +378,7 @@ impl Env {
             of,
             instance: m.vault_address()?,
             epoch_openings: BTreeMap::new(),
+            custody: None,
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
             ticket_bits: m.ticket_bits,
@@ -4987,6 +4995,9 @@ impl Run {
 
 fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>) -> Result<Run, String> {
     public.check_rotation(&env.shares, pre.seq)?;
+    if replay.is_none() {
+        env.check_custody_openings(pre.seq, public)?;
+    }
     // A node that cannot check a payment says so. If it left the payment out, it would make another batch than the others.
     if !env.is_told() && public.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) && !env.lacks(&pre.admitted)?.is_empty() {
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());
@@ -5017,7 +5028,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
                 return Err("an opening of an entry that is not sealed".into());
             }
             there
-        } else if is_forced(&entry.brings) || L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
+        } else if is_forced(&entry.brings) || env.custody.is_none() && L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
             None
         } else {
             env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()
@@ -5230,6 +5241,7 @@ mod tests {
     use super::*;
 
     mod across_tests;
+    mod epoch_rotation;
     mod child_tests;
     mod naming;
     mod doors_tests;

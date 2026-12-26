@@ -976,6 +976,58 @@ fn epochs(s: &mut Sim, step: &dyn Fn(&str, &Sim)) {
     assert_eq!(observes("without them", &L1VaultSnapshot { stood: vec![], ..seen }), Some(later.root()));
 }
 
+/// Five producers with the devnet's shares go over two turns of the stakes' epoch. Before the first, one takes its stake out and another doubles its own; and a third is down, its seat as well, from before the
+/// first turn until after the second. The blocks go on at each turn, by the stakes that L1 had an epoch before, in one history that settles; and who was away comes back to it, is drawn again and has lost nothing.
+#[test]
+fn the_stakes_turn_while_a_producer_is_away() {
+    let stakes = [300, 250, 200, 150, 100];
+    let mut s = Sim::staked(&stakes, 96, None, 5);
+    s.until("batches", 200_000, |s| s.settled() >= 3 && s.agree());
+    let first = s.table();
+    let vrf = first.iter().nth(1).unwrap().1.0;
+    let more = key(&s, 1);
+    s.l1.rpc.give_dregg(&s.manifest, &more, stakes[1] * BOND).unwrap();
+    s.as_producer(1).stake(stakes[1] * BOND, &vrf).unwrap();
+    s.as_producer(3).unstake(stakes[3] * BOND).unwrap();
+    let later = s.table();
+    assert_eq!((first.total(), later.total()), (1_000 * BOND, 1_100 * BOND));
+    let bonds = |s: &Sim| { let v = s.l1.observe_vault().unwrap(); (v.staked, v.unbonding, v.stakers.iter().map(|x| x.bonded).collect::<Vec<_>>()) };
+    let had = bonds(&s);
+
+    let away = [PeerId::Producer(4), PeerId::Committee(4)];
+    away.into_iter().for_each(|p| drop(s.nodes.insert(p, None)));
+    let of = |s: &Sim, e: u64| s.blocks().iter().filter(|b| b.header.summary.epoch == e).cloned().collect::<Vec<Block>>();
+    for (e, table) in [(1, &first), (2, &later)] {
+        let from = s.blocks().len() as u64;
+        s.jump(e * SSQ.slots_per_epoch + 3);
+        s.until("blocks of the next epoch", 200_000, |s| of(s, e).len() >= 4 && s.agree());
+        let made = of(&s, e);
+        assert!(made.iter().all(|b| b.header.summary.staking_root == table.commitment()), "epoch {e} is drawn with another table");
+        assert!(made.iter().all(|b| b.producer != key(&s, 4) && table.get(who(&s, &b.producer) as u32).is_some()), "somebody who is away, or has no stake, won in epoch {e}");
+        // No number is left out at the turn, and what was made after it is final and on L1.
+        assert!(s.blocks().iter().zip(0..).all(|(b, n)| b.seq == n));
+        s.until("the epoch's blocks to settle", 200_000, |s| s.settled() >= from + 4);
+        println!("epoch {e}: {} batches by producers {:?}, {} on L1", made.len(), made.iter().map(|b| who(&s, &b.producer)).collect::<BTreeSet<_>>(), s.settled());
+    }
+
+    // It has seen neither turn: L1 says what the stakes were, and the others have the blocks.
+    away.into_iter().for_each(|p| s.up(p));
+    s.until("one history again", 120_000, Sim::agree);
+    let back = s.blocks().len();
+    s.until("a batch of the one that was away", 900_000, |s| s.blocks()[back..].iter().any(|b| b.producer == key(s, 4)));
+    // Everybody starts again from the disk, in the second epoch after the one that they began in.
+    let all: Vec<PeerId> = s.nodes.keys().copied().collect();
+    all.iter().for_each(|p| drop(s.nodes.insert(*p, None)));
+    s.run(1_000);
+    all.into_iter().for_each(|p| s.up(p));
+    let n = s.settled();
+    s.until("more batches", 200_000, |s| s.settled() >= n + 2 && s.agree());
+    assert!(of(&s, 2).iter().all(|b| b.producer != key(&s, 3) && b.header.summary.staking_root == later.commitment()));
+    check_chain(&s);
+    assert_eq!(bonds(&s), had, "somebody lost a bond over the turn");
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")), "{:?}", s.acts);
+}
+
 /// A chain from the start whose blocks are at the slots that `at` takes, signed with the key of producer `by`. Nobody won its slots.
 fn forged(s: &Sim, by: usize, at: impl Fn(u64) -> bool, n: usize) -> Vec<Block> {
     let name = if by == 0 { "operator.key".into() } else { format!("producer-{by}.key") };

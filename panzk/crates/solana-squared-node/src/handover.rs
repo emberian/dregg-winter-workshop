@@ -12,6 +12,10 @@
 //!
 //! The Ed25519 key by which L1 and the roster know the member stays: it is not of an epoch.
 
+/// The proof vault installs successors by settlement. The legacy signed entry below is a separate protocol.
+#[path = "custody_epoch.rs"]
+pub mod custody;
+
 use std::path::Path;
 
 use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HANDOFF_TAG, Handoff};

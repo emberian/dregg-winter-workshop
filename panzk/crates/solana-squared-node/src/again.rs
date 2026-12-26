@@ -78,12 +78,13 @@ impl Script {
             epoch_openings: vec![],
         };
         if !r.is_empty() {
-            use panzk_zkvm::solana_squared::slot_encrypt::L1EpochEnvelope;
+            // Clock-window entries may hold more than a legacy epoch envelope.
+            use dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD;
             let n = r.u32()? as usize;
             if n == 0 || n > crate::book::PublicPart::from_bytes(&s.public).ok()?.deposits.len() {
                 return None;
             }
-            s.epoch_openings = (0..n).map(|_| r.opt(|r| r.vec(L1EpochEnvelope::MAX_PLAINTEXT))).collect::<Option<_>>()?;
+            s.epoch_openings = (0..n).map(|_| r.opt(|r| r.vec(MAX_INBOX_V3_PAYLOAD))).collect::<Option<_>>()?;
         }
         r.is_empty().then_some(s)
     }
