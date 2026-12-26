@@ -4310,6 +4310,29 @@ pub fn final_codeword<E: ChallengeField>(params: &BinPcsParams, final_coeffs: &[
     cur
 }
 
+// Each layer overwrites only pairs already consumed. At local layer i the
+// next symbols start at q << (k - 1 - i) in the whole folded codeword.
+fn fold_opened_fiber<E: ChallengeField>(
+    fiber: &mut [E],
+    q: usize,
+    step: usize,
+    challenges: &[(E, E)],
+    subs: &Subspaces,
+) -> E {
+    debug_assert_eq!(fiber.len(), 1 << challenges.len());
+    for (i, &(alpha, beta)) in challenges.iter().enumerate() {
+        let half = fiber.len() >> (i + 1);
+        for u in 0..half {
+            let j = q * half + u;
+            fiber[u] = fold_pair(
+                fiber[2 * u], fiber[2 * u + 1], subs.twiddle(step + i, j),
+                subs.point(step + i + 1, j), alpha, beta,
+            );
+        }
+    }
+    fiber[0]
+}
+
 /// One stage of [`OpenedFibers`]: the queried fiber indices (sorted, distinct) and, after stage 0,
 /// their `2^f_i` symbols each in that order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4377,24 +4400,17 @@ impl<E: ChallengeField> OpenedFibers<E> {
         if stage0.len() != queries.len() << f0 {
             return Err(BinPcsError::Shape);
         }
-        // Fold each fiber of `2^k` symbols at fiber index `q` with the stage's challenges: pair
-        // `base_j + u` of step `step + local` lands at index `base_j + u` of the next step.
-        let fold_fiber = |fiber: Vec<E>, q: usize, k: usize, step: usize| {
-            let mut cur = fiber;
-            for local in 0..k {
-                let (alpha, beta) = fold_challenges[step + local];
-                let base_j = q << (k - 1 - local);
-                cur = (0..cur.len() / 2)
-                    .map(|u| {
-                        let j = base_j + u;
-                        fold_pair(cur[2 * u], cur[2 * u + 1], subs.twiddle(step + local, j), subs.point(step + local + 1, j), alpha, beta)
-                    })
-                    .collect();
-            }
-            cur[0]
+        // The caller retains the original symbols for Merkle checks. Share one
+        // scratch fiber across every query and stage.
+        let widest = params.fold_schedule.iter().copied().max().unwrap();
+        let mut scratch = Vec::with_capacity(1 << widest);
+        let mut fold = |q: usize, fiber: &[E], step: usize, k: usize| {
+            scratch.clear();
+            scratch.extend_from_slice(fiber);
+            fold_opened_fiber(&mut scratch, q, step, &fold_challenges[step..step + k], subs)
         };
-        let mut folds: Vec<E> =
-            queries.iter().zip(stage0.chunks_exact(1 << f0)).map(|(&q, f)| fold_fiber(f.to_vec(), q, f0, 0)).collect();
+        let mut folds: Vec<E> = queries.iter().zip(stage0.chunks_exact(1 << f0))
+            .map(|(&q, f)| fold(q, f, 0, f0)).collect();
         let mut stages = vec![StageFibers { queries, fibers: Vec::new() }];
         let mut step = f0;
         for stage_idx in 1..n_stages {
@@ -4414,7 +4430,8 @@ impl<E: ChallengeField> OpenedFibers<E> {
                     None => *sent.next().expect("length checked"),
                 });
             });
-            folds = next_q.iter().zip(fibers.chunks_exact(1 << k)).map(|(&q, f)| fold_fiber(f.to_vec(), q, k, step)).collect();
+            folds.clear();
+            folds.extend(next_q.iter().zip(fibers.chunks_exact(1 << k)).map(|(&q, f)| fold(q, f, step, k)));
             stages.push(StageFibers { queries: next_q, fibers });
             step += k;
         }

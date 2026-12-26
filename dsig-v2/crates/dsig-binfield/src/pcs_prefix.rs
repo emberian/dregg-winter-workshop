@@ -1740,8 +1740,6 @@ pub(crate) fn verify_prefix_core(
 
     // Query phase on `0..2^{d_row}`.
     let d_row = plan.row_code_bits();
-    let subs_stage1 = plan.stage1_subspaces();
-    let final_cw = prefix_final_codeword(plan, &proof.final_coeffs, &subs_stage1);
     let mut queries = draw_queries(params.queries, d_row, t);
     queries.sort_unstable();
     queries.dedup();
@@ -1749,33 +1747,26 @@ pub(crate) fn verify_prefix_core(
     // Stage 0 Merkle + row-fold check.
     let eq_row_full = eq_table(&r_row);
     let eq_active: Vec<BinExt> = plan.active_rows.iter().map(|&u| eq_row_full[u]).collect();
-    let mut folds = verify_stage0(&queries, &eq_active, &proof.openings[0])?;
+    let folds = verify_stage0(&queries, &eq_active, &proof.openings[0])?;
 
-    // Inner stages `1..S-1` Merkle + BaseFold butterfly checks on `subs_stage1`.
-    let fold_fiber = |fiber: Vec<BinExt>, q: usize, k: usize, step0: usize| {
-        let mut cur = fiber;
-        for local in 0..k {
-            let (a_fold, b_fold) = fold_challenges[step0 + local];
-            let base_j = q << (k - 1 - local);
-            cur = (0..cur.len() / 2)
-                .map(|u| {
-                    let j = base_j + u;
-                    fold_pair(
-                        cur[2 * u],
-                        cur[2 * u + 1],
-                        subs_stage1.twiddle(step0 + local, j),
-                        subs_stage1.point(step0 + local + 1, j),
-                        a_fold,
-                        b_fold,
-                    )
-                })
-                .collect();
-        }
-        cur[0]
-    };
+    verify_prefix_tail(plan, proof, queries, folds, &fold_challenges)
+}
 
+// Both prefix modes have authenticated and combined stage zero. Subsequent
+// trees open the same kind of extension-field fibers in either mode.
+fn verify_prefix_tail(
+    plan: &PrefixBinPcs,
+    proof: &PrefixBinPcsProof,
+    queries: Vec<usize>,
+    mut folds: Vec<BinExt>,
+    fold_challenges: &[(BinExt, BinExt)],
+) -> Result<(), BinPcsError> {
+    let params = &plan.params;
+    let tail_schedule = &params.fold_schedule[1..];
+    let subs_stage1 = plan.stage1_subspaces();
+    let final_cw = prefix_final_codeword(plan, &proof.final_coeffs, &subs_stage1);
     let mut prev_q = queries;
-    let mut d_cur = d_row;
+    let mut d_cur = plan.row_code_bits();
     let mut step = 0usize;
     for (inner_idx, &k_fold) in tail_schedule.iter().enumerate() {
         let stage_idx = inner_idx + 1;
@@ -1798,11 +1789,12 @@ pub(crate) fn verify_prefix_core(
             params, tree_id: stage_idx as u64, height: d_cur - k_fold, positions: &next_q, width,
             siblings: &op.siblings, root: proof.inner_roots[inner_idx],
         }.verify_ext(&fibers)?;
-        folds = next_q
-            .iter()
-            .zip(fibers.chunks_exact(width))
-            .map(|(&q, f)| fold_fiber(f.to_vec(), q, k_fold, step))
-            .collect();
+        // The Merkle check has consumed the original symbols. Compact them in place.
+        let challenges = &fold_challenges[step..step + k_fold];
+        folds.clear();
+        folds.extend(next_q.iter().zip(fibers.chunks_exact_mut(width)).map(|(&q, f)| {
+            fold_opened_fiber(f, q, step, challenges, &subs_stage1)
+        }));
         prev_q = next_q;
         d_cur -= k_fold;
         step += k_fold;
@@ -2667,8 +2659,6 @@ fn verify_prefix_hiding_core(
 
     // Query phase on `0..2^{d_row}`: verify BOTH `tree0` (`verify_stage0`) and `blind_root`.
     let d_row = plan.row_code_bits();
-    let subs_stage1 = plan.stage1_subspaces();
-    let final_cw = prefix_final_codeword(plan, &proof.final_coeffs, &subs_stage1);
     let mut queries = draw_queries(params.queries, d_row, t);
     queries.sort_unstable();
     queries.dedup();
@@ -2723,7 +2713,7 @@ fn verify_prefix_hiding_core(
     let alpha_sc1 = r_eval.iter().fold(BinExt::ZERO, |acc, &re| acc ^ (BinExt::ONE ^ re));
 
     let pack5 = |s: &[GF2_64]| BinExt([s[0], s[1], s[2], s[3], s[4]]);
-    let mut folds: Vec<BinExt> = data_folds
+    let folds: Vec<BinExt> = data_folds
         .iter()
         .zip(blind.blind_opening.base_fibers.chunks_exact(l_blind))
         .map(|(&df, bf)| {
@@ -2739,74 +2729,7 @@ fn verify_prefix_hiding_core(
         })
         .collect();
 
-    let fold_fiber = |fiber: Vec<BinExt>, q: usize, k: usize, step0: usize| {
-        let mut cur = fiber;
-        for local in 0..k {
-            let (a_fold, b_fold) = fold_challenges[step0 + local];
-            let base_j = q << (k - 1 - local);
-            cur = (0..cur.len() / 2)
-                .map(|u| {
-                    let j = base_j + u;
-                    fold_pair(
-                        cur[2 * u],
-                        cur[2 * u + 1],
-                        subs_stage1.twiddle(step0 + local, j),
-                        subs_stage1.point(step0 + local + 1, j),
-                        a_fold,
-                        b_fold,
-                    )
-                })
-                .collect();
-        }
-        cur[0]
-    };
-
-    let mut prev_q = queries;
-    let mut d_cur = d_row;
-    let mut step = 0usize;
-    for (inner_idx, &k_fold) in tail_schedule.iter().enumerate() {
-        let stage_idx = inner_idx + 1;
-        let width = 1usize << k_fold;
-        let mut next_q: Vec<usize> = prev_q.iter().map(|&q| q >> k_fold).collect();
-        next_q.dedup();
-        let op = &proof.openings[stage_idx];
-        if !op.base_fibers.is_empty() || op.ext_fibers.len() != (next_q.len() << k_fold) - prev_q.len() {
-            return Err(BinPcsError::Shape);
-        }
-        let mut fibers = Vec::with_capacity(next_q.len() << k_fold);
-        let mut sent = op.ext_fibers.iter();
-        for_each_inner_symbol(&next_q, k_fold, &prev_q, |_, _, elided| {
-            fibers.push(match elided {
-                Some(rank) => folds[rank],
-                None => *sent.next().expect("length checked"),
-            });
-        });
-        MerkleOpeningCheck {
-            params,
-            tree_id: stage_idx as u64,
-            height: d_cur - k_fold,
-            positions: &next_q,
-            width,
-            siblings: &op.siblings,
-            root: proof.inner_roots[inner_idx],
-        }
-        .verify_ext(&fibers)?;
-        folds = next_q
-            .iter()
-            .zip(fibers.chunks_exact(width))
-            .map(|(&q, f)| fold_fiber(f.to_vec(), q, k_fold, step))
-            .collect();
-        prev_q = next_q;
-        d_cur -= k_fold;
-        step += k_fold;
-    }
-
-    for (&pos, &folded) in prev_q.iter().zip(&folds) {
-        if final_cw[pos] != folded {
-            return Err(BinPcsError::FinalPoly);
-        }
-    }
-    Ok(())
+    verify_prefix_tail(plan, proof, queries, folds, &fold_challenges)
 }
 
 // ------------------------------------------------------------------------------------------------
