@@ -197,15 +197,24 @@ impl Book<'_> {
         shapes
     }
 
-    pub(crate) fn prove(&self, data: Vec<u64>, mode: CfgMode, rng: &mut XofRng) -> Result<Vec<u8>> {
+    pub(crate) fn prove(
+        &self,
+        fill: impl Fn(&mut XofRng) -> Result<Vec<u64>>,
+        mode: CfgMode,
+        rng: &mut XofRng,
+    ) -> Result<Vec<u8>> {
         match mode {
             CfgMode::Hiding(profile) => {
+                // A retry must replay the same CFG lanes and multiplication masks.
+                // The proof itself continues drawing fresh coins on the live stream.
+                let table = crate::zk::replay_table(rng, fill)?;
                 let shapes = self.shapes();
                 for _ in 0..4 {
                     let mut t = BinTranscript::new(self.tag);
-                    let mut p = ZkSlabProver::commit_uniform(
+                    let mut p = ZkSlabProver::commit_uniform_owned(
                         self.layout.clone(),
-                        &data,
+                        table(),
+                        &table,
                         &shapes,
                         &self.statement,
                         profile,
@@ -234,7 +243,7 @@ impl Book<'_> {
                 let mut t = BinTranscript::new(self.tag);
                 let mut p = SlabProver::commit(
                     self.layout.clone(),
-                    data,
+                    fill(rng)?,
                     target,
                     DEST,
                     &self.statement,

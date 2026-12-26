@@ -16,8 +16,8 @@ impl RvCfgVerifyingKey {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let w = Witness::decode(self, witness).ok_or(RvCfgError::Witness)?;
         let plan = Plan::new(self, shape, w.output, matches!(mode, RvCfgMode::Hiding(_)))?;
-        let data = plan.fill(self, &w, rng)?;
-        Ok((w.output.to_vec(), plan.book.prove(data, mode, rng)?))
+        let proof = plan.book.prove(|r| plan.fill(self, &w, r), mode, rng)?;
+        Ok((w.output.to_vec(), proof))
     }
 
     /// Verify with independently chosen capacities, profile and expected output.

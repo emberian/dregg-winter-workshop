@@ -95,8 +95,8 @@ impl SbpfCfgVerifyingKey {
     ) -> Result<(SbpfStatement, Vec<u8>)> {
         let w = Witness::decode(self, witness).ok_or(SbpfCfgError::Witness)?;
         let plan = Plan::new(self, &w.public, shape, mode)?;
-        let data = plan.fill(self, &w, shape, rng)?;
-        Ok((w.public, plan.book.prove(data, mode, rng)?))
+        let proof = plan.book.prove(|r| plan.fill(self, &w, shape, r), mode, rng)?;
+        Ok((w.public, proof))
     }
     pub fn verify(
         &self,
