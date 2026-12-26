@@ -186,7 +186,7 @@ theorem count_index {α : Type} (xs : List α) (f : α → Bool) :
   rw [aux]
   exact congrArg (List.countP f) (List.ofFn_getElem (xs := xs))
 
-private theorem append_fibers (l : Log) (b : Bool) (x : S) (ys : List S)
+theorem append_fibers (l : Log) (b : Bool) (x : S) (ys : List S)
     (nd : ys.Nodup) (cover : ∀ σ ∈ worlds l, answer b σ x ∈ ys) :
     (ys.flatMap fun y => worlds (edge b x y :: l)).Perm (worlds l) := by
   have hn : (worlds l).Nodup := (nodup_orderings allStates_nodup).filter _
@@ -264,7 +264,7 @@ theorem fresh_uniform (l : Log) (b : Bool) (x : S) (hx : ¬ Seen l b x) :
     exact (perm.filter _).length_eq.symm
   exact ⟨k, by simpa using full (fun _ => true), full⟩
 
-private theorem unused_length (l : Log) (b : Bool) :
+theorem unused_length (l : Log) (b : Bool) :
     allStates.length ≤ (unused l b).length + l.length := by
   let used := fun y => decide (Seen l (!b) y)
   have part (xs : List S) :
@@ -320,15 +320,16 @@ noncomputable def hit (test : Test) (p pinv : S → S) : Strategy α → Log →
   | .fwd x k, l => charge test l false x (p x) || hit test p pinv (k (p x)) ((x, p x) :: l)
   | .inv x k, l => charge test l true x (pinv x) || hit test p pinv (k (pinv x)) ((pinv x, x) :: l)
 
-private theorem continuations (l : Log) (b : Bool) (x : S) (f : World → Bool) (m : Nat)
-    (h : ∀ y, (worlds (edge b x y :: l)).countP f * allStates.length ≤
+/-- Sum conditional bounds at any common denominator over the reply fibers. -/
+theorem continuations (l : Log) (b : Bool) (x : S) (f : World → Bool) {den : Nat} (m : Nat)
+    (h : ∀ y, (worlds (edge b x y :: l)).countP f * den ≤
       m * (worlds (edge b x y :: l)).length) :
-    (worlds l).countP f * allStates.length ≤ m * (worlds l).length := by
+    (worlds l).countP f * den ≤ m * (worlds l).length := by
   have p := append_fibers l b x allStates allStates_nodup (fun _ _ => allStates_mem _)
   rw [List.countP_eq_length_filter, ← (p.filter f).length_eq, ← p.length_eq,
     ← List.countP_eq_length_filter]
   suffices aux : ∀ ys : List S,
-      (ys.flatMap fun y => worlds (edge b x y :: l)).countP f * allStates.length ≤
+      (ys.flatMap fun y => worlds (edge b x y :: l)).countP f * den ≤
         m * (ys.flatMap fun y => worlds (edge b x y :: l)).length from aux allStates
   intro ys
   induction ys with
