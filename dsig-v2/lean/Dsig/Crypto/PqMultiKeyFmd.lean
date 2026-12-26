@@ -13,7 +13,7 @@ the products, taking the residue at the test. All preceding linear operations
 commute with reduction modulo q.
 
 Completeness is deterministic. The exact rates count **independent uniform**
-foreign residuals. The privacy experiment replaces the other public vectors by
+foreign residuals. The final ideal experiment replaces the other public vectors by
 uniformly masked vectors, keeps the entire public key and flag visible, and gives
 the observer its real key. Instantiating those idealizations with a KDF, ring LWE
 and the hash of a fresh header requires computational assumptions. Neither game
@@ -45,10 +45,11 @@ structure Master (n M : Nat) where
   dk : Fin M → DetectionKey n
   error : Fin M → Vec n
 
-/-- The server index separates KDF calls. Only the projection dk m goes to m. -/
-def derive (root : Seed) (matrixSeed : Seed → Seed)
-    (expand : Seed → Fin M → Vec n × Vec n) (gamma : Fin M → Nat) : Master n M :=
-  ⟨matrixSeed root, fun m => ⟨(expand root m).1, gamma m⟩, fun m => (expand root m).2⟩
+/-- The count, rates and server index separate KDF calls. Only the projection dk m goes to m. -/
+def derive (root : Seed) (matrixSeed : Seed → Nat → (Fin M → Nat) → Seed)
+    (expand : Seed → Nat → (Fin M → Nat) → Fin M → Vec n × Vec n) (gamma : Fin M → Nat) : Master n M :=
+  ⟨matrixSeed root M gamma, fun m => ⟨(expand root M gamma m).1, gamma m⟩,
+    fun m => (expand root M gamma m).2⟩
 
 structure FmdPublicKey (n M : Nat) where
   rho : Seed
@@ -300,6 +301,263 @@ theorem multikey_fmd_intersection_exact_composite_rate (k : Nat)
 
 #assert_std_axioms reflect_val reflect_injective test_mass jointTrials_count
   multikey_fmd_intersection_exact_composite_rate
+
+/-! ## Conditional games over the transmitted shares
+
+All losses below count accepting tapes. Divide by T for probabilities. The
+samplers, the distinguishing algorithm and the bounds are parameters. The
+assumptions concern this ring and KDF, including the auxiliary information
+given to the algorithm. No concrete parameter estimate follows from them. -/
+
+structure Suite (n M : Nat) where
+  matrixSeed : Seed → Nat → (Fin M → Nat) → Seed
+  expand : Seed → Nat → (Fin M → Nat) → Fin M → Vec n × Vec n
+  matrix : Seed → Matrix n
+  digest : FmdPublicKey n M → Seed
+  coins : Seed → Seed → Seed → Coins n M
+  mask : Seed → Nat → (Fin M → Nat) → Fin M → Vec n → Seed → Int
+
+def word (x : Int) := x % (2^32 : Int)
+
+def wireKey (pk : FmdPublicKey n M) : FmdPublicKey n M :=
+  { pk with t := fun m i => word (pk.t m i) }
+
+def wireTag (t : Tag n M) : Tag n M :=
+  ⟨fun i => word (t.u i), fun m => word (t.v m)⟩
+
+variable (suite : Suite n M)
+
+def Suite.keys (root : Seed) (g : Fin M → Nat) : Master n M :=
+  derive root suite.matrixSeed suite.expand g
+
+def Suite.pads (pk : FmdPublicKey n M) (payment : Seed) (m : Fin M) (u : Vec n) : Int :=
+  suite.mask (suite.digest pk) M pk.gamma m (fun i => word (u i)) payment
+
+def Suite.send (pk : FmdPublicKey n M) (payment seed : Seed) : Tag n M :=
+  wireTag (flag suite.matrix (suite.pads pk payment) pk (suite.coins seed (suite.digest pk) payment))
+
+/-- Equality on the whole wire image after authenticating the sender's seed. -/
+def SenderChecked (pk : FmdPublicKey n M) (payment seed : Seed) (posted : Tag n M) : Prop :=
+  posted = suite.send pk payment seed
+
+theorem sender_checked_unique {pk : FmdPublicKey n M} {payment seed : Seed} {a b : Tag n M}
+    (ha : SenderChecked suite pk payment seed a) (hb : SenderChecked suite pk payment seed b) :
+    a.u = b.u ∧ ∀ j, a.v j = b.v j := by
+  rw [show a = b from Eq.trans ha (Eq.symm hb)]
+  exact ⟨rfl, fun _ => rfl⟩
+
+/-- The observer sees the real public key, the posted flag and precisely
+the requested short keys. The sender seed stays inside the experiment. -/
+structure View (n M : Nat) where
+  keys : Fin M → Option (DetectionKey n)
+  pk : FmdPublicKey n M
+  payment : Seed
+  posted : Tag n M
+
+def observe (J : Fin M → Bool) (k : Master n M) (pk : FmdPublicKey n M)
+    (payment seed : Seed) : View n M :=
+  ⟨fun j => if J j then some (k.dk j) else none, pk, payment, suite.send pk payment seed⟩
+
+structure Draw (n M : Nat) where
+  root : Seed
+  payment : Seed
+  sender : Seed
+  independent : Master n M
+  freshSecret : Vec n
+  freshError : Vec n
+  uniformShare : Vec n
+  foreign : Master n M
+
+def replaceKey (k : Master n M) (m : Fin M) (d : Draw n M) : Master n M :=
+  { k with
+    dk := fun j => if j = m then ⟨d.freshSecret, (k.dk j).gamma⟩ else k.dk j
+    error := fun j => if j = m then d.freshError else k.error j }
+
+variable {T : Nat} (tapes : Dist T (Draw n M)) (g : Fin M → Nat)
+  (J : Fin M → Bool) (m : Fin M) (D : View n M → Bool)
+
+def transcript (master : Draw n M → Master n M) : Dist T (View n M) := fun i =>
+  let d := tapes i
+  let k := master d
+  observe suite J k (wireKey (publicKey suite.matrix k)) d.payment d.sender
+
+def derived (d : Draw n M) := suite.keys d.root g
+
+/-- The PRF experiment substitutes jointly sampled independent CBD keys,
+errors and matrix seed, for this entire schedule including the count. -/
+def PrfExpand (loss : Nat) : Prop :=
+  natAbsDiff ((transcript suite tapes J (derived suite g)).mass D)
+    ((transcript suite tapes J Draw.independent).mass D) ≤ loss
+
+/-- Decision Ring-LWE challenge for a single unrevealed row. The challenge
+replaces just that row by uniform words. Recompute the directory digest,
+coins, pads and flag from the challenge key before testing D. -/
+def uniformRow : Dist T (View n M) := fun i =>
+  let d := tapes i
+  let pk := publicKey suite.matrix d.independent
+  let challenge := { pk with t := fun j => if j = m then d.uniformShare else pk.t j }
+  observe suite J d.independent (wireKey challenge) d.payment d.sender
+
+def DecisionRingLwe (master : Draw n M → Master n M) (loss : Nat) : Prop :=
+  J m = false → natAbsDiff ((transcript suite tapes J master).mass D)
+    ((uniformRow suite tapes J m).mass D) ≤ loss
+
+/-- Isolate a key from an arbitrary coalition omitting that mirror. Both
+endpoints use actual public keys. Only the middle experiment has a uniform row. -/
+theorem coalition_key_isolation (hidden : J m = false) {p a b p' : Nat}
+    (prf : PrfExpand suite tapes g J D p)
+    (left : DecisionRingLwe suite tapes J m D Draw.independent a)
+    (right : DecisionRingLwe suite tapes J m D
+      (fun d => replaceKey d.independent m d) b)
+    (prfRest : natAbsDiff
+      ((transcript suite tapes J (fun d => replaceKey (derived suite g d) m d)).mass D)
+      ((transcript suite tapes J (fun d => replaceKey d.independent m d)).mass D) ≤ p') :
+    natAbsDiff ((transcript suite tapes J (derived suite g)).mass D)
+      ((transcript suite tapes J (fun d => replaceKey (derived suite g d) m d)).mass D) ≤
+        p + a + b + p' := by
+  have l := left hidden
+  have r := right hidden
+  unfold PrfExpand at prf
+  unfold natAbsDiff at *
+  omega
+
+/-- A foreign sender flags another independently drawn public key. The
+mirror sees its own directory key and short key, the payment and the foreign
+wire tag. This uses the same mask and dot product as the mirror test. -/
+def foreignResidual : Dist T Int := fun i =>
+  let d := tapes i
+  let k := derived suite g d
+  let pk := wireKey (publicKey suite.matrix k)
+  let other := wireKey (publicKey suite.matrix d.foreign)
+  let t := suite.send other d.payment d.sender
+  word (t.v m - suite.pads pk d.payment m t.u - dot (k.dk m).secret t.u)
+
+/-- A separate decisional assumption about the fresh sender randomness and
+the joint ring products. Public-row indistinguishability alone does not
+establish uniform foreign residuals. Counts are cross-multiplied by q. -/
+def RingLweResidual (event : Int → Bool) (loss : Nat) : Prop :=
+  natAbsDiff (2^32 * (foreignResidual suite tapes g m).mass event)
+    (T * countFin (2^32) (fun i => (i.val : Int)) event) ≤ loss
+
+theorem foreign_hit_bound {loss : Nat}
+    (rlwe : RingLweResidual suite tapes g m (accepts (2^32) (g m)) loss) :
+    natAbsDiff (2^32 * (foreignResidual suite tapes g m).mass (accepts (2^32) (g m)))
+      (T * width (2^32) (g m)) ≤ loss := by
+  unfold RingLweResidual countFin count at rlwe
+  simp only [id_eq, single_mirror_count, Nat.mul_one] at rlwe
+  exact rlwe
+
+#assert_std_axioms sender_checked_unique coalition_key_isolation foreign_hit_bound
+
+/-- The target mirror's actual residual for a payment to its own directory key. -/
+def ownResidual : Dist T Int := fun i =>
+  let d := tapes i
+  let k := derived suite g d
+  let pk := wireKey (publicKey suite.matrix k)
+  let t := suite.send pk d.payment d.sender
+  word (t.v m - suite.pads pk d.payment m t.u - dot (k.dk m).secret t.u)
+
+private def slice (event : Int → Bool) (start len : Nat) :=
+  qsum len fun i => if event ((start + i.val : Nat) : Int) then 1 else 0
+
+private theorem slice_add (event : Int → Bool) (start a b : Nat) :
+    slice event start (a + b) = slice event start a + slice event (start + a) b := by
+  induction b with
+  | zero => simp [slice]
+  | succ b ih =>
+    unfold slice at *
+    rw [Nat.add_succ, qsum_succ, qsum_succ b]
+    simp only [Fin.val_castSucc, Fin.val_last, Nat.add_assoc] at *
+    rw [ih, Nat.add_assoc]
+
+private theorem slice_le (event : Int → Bool) (start len : Nat) :
+    slice event start len ≤ len := by
+  simpa only [slice, Nat.mul_one] using (qsum_le_mul (n := len) (c := 1)
+    (f := fun i => if event ((start + i.val : Nat) : Int) then 1 else 0) (fun _ => by split <;> decide))
+
+private theorem bucket_count (event : Int → Bool) (q gamma : Nat) :
+    countFin q (fun i => (i.val : Int)) (fun x => accepts q gamma x && event x) =
+      slice event 0 (width q gamma) := by
+  have below (w k : Nat) (h : w ≤ k) :
+      (qsum k fun i => if decide (i.val < w) && event i.val then 1 else 0) = slice event 0 w := by
+    induction k with
+    | zero => rw [show w = 0 by omega]; rfl
+    | succ k ih =>
+      by_cases e : w ≤ k
+      · rw [qsum_succ]
+        simp only [Fin.val_castSucc, Fin.val_last, Nat.not_lt.mpr e, decide_false, Bool.false_and,
+          Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+        exact ih e
+      · have eq : w = k + 1 := by omega
+        subst w
+        apply qsum_congr
+        intro i
+        simp [i.isLt]
+  rw [← below (width q gamma) q (Nat.div_le_self _ _)]
+  apply qsum_congr
+  intro i
+  have := i.isLt
+  simp [accepts, Int.emod_eq_of_lt (show 0 ≤ (i.val : Int) by omega)
+    (show (i.val : Int) < q by omega)]
+
+/-- Independent guarded dither conditioned on each noise draw. The interval
+starts at guard + noise, and has the same length at every draw. This is a
+sampler hypothesis on the sender XOF, separate from the ring assumption. -/
+def GuardedDither (event : Int → Bool) : Prop :=
+  let w := width (2^32) (g m)
+  let strips := 2 * (8 * n)
+  strips < w ∧ ∃ shift : Fin T → Nat, (∀ i, shift i ≤ strips) ∧
+    (w - strips) * (ownResidual suite tapes g m).mass event =
+      qsum T fun i => slice event (shift i) (w - strips)
+
+/-- Single-mirror residual ambiguity, for any test on a residual. The
+foreign side counts the joint event of a hit and the test, scaled by q.
+On dividing by T times the bucket width, the guard loss is 2·8n/width.
+This does not grant an adaptive test oracle or hide other metadata. -/
+theorem residual_ambiguity (event : Int → Bool) {loss : Nat}
+    (honest : GuardedDither suite tapes g m event)
+    (foreign : RingLweResidual suite tapes g m
+      (fun x => accepts (2^32) (g m) x && event x) loss) :
+    natAbsDiff (width (2^32) (g m) * (ownResidual suite tapes g m).mass event)
+      (2^32 * (foreignResidual suite tapes g m).mass
+        (fun x => accepts (2^32) (g m) x && event x)) ≤ T * (2 * (8 * n)) + loss := by
+  let w := width (2^32) (g m)
+  let b := 2 * (8 * n)
+  let a := (ownResidual suite tapes g m).mass event
+  have ha : a ≤ T := Dist.mass_le _ _
+  obtain ⟨fits, shift, bound, eq⟩ := honest
+  change (w - b) * a = _ at eq
+  change b < w at fits
+  have incl (i : Fin T) :
+      slice event (shift i) (w - b) ≤ slice event 0 w ∧
+      slice event 0 w ≤ slice event (shift i) (w - b) + b := by
+    have hi : shift i ≤ b := bound i
+    have e : slice event 0 w = slice event 0 (shift i) +
+        slice event (shift i) (w - b) + slice event (shift i + (w - b)) (b - shift i) := by
+      conv => lhs; rw [show w = shift i + (w - b) + (b - shift i) by omega, slice_add, slice_add]
+      simp only [Nat.zero_add]
+    have := slice_le event 0 (shift i)
+    have := slice_le event (shift i + (w - b)) (b - shift i)
+    omega
+  have lo := qsum_le_qsum (fun i => (incl i).1)
+  have hi := qsum_le_qsum (fun i => (incl i).2)
+  rw [qsum_const, ← eq] at lo
+  rw [qsum_const, qsum_add, qsum_const, ← eq] at hi
+  have add : w * a = (w - b) * a + b * a := by
+    rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt fits)]
+  have cap : b * a ≤ T * b := by rw [Nat.mul_comm T]; exact Nat.mul_le_mul_left _ ha
+  unfold RingLweResidual at foreign
+  rw [bucket_count] at foreign
+  change natAbsDiff (w * a) _ ≤ T * b + loss
+  refine Nat.le_trans (natAbsDiff_triangle _ (T * slice event 0 w) _) (Nat.add_le_add ?_ ?_)
+  · rw [add]
+    have boundDiff (x y z t : Nat) (hx : x ≤ y) (hy : y ≤ x + t) (hz : z ≤ t) :
+        natAbsDiff (x + z) y ≤ t := by unfold natAbsDiff; omega
+    exact boundDiff _ _ _ _ lo hi cap
+  · rw [natAbsDiff_comm]
+    exact foreign
+
+#assert_std_axioms slice_add slice_le bucket_count residual_ambiguity
 
 /-! ## One mirror, including the public transcript
 

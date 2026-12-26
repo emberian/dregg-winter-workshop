@@ -7,11 +7,14 @@
 //! Resolve and authenticate the full public key before flagging. Use a fresh
 //! master per epoch, and send each detection key privately to a different
 //! operator. A flag travels alongside a DRGDISC2 frame, never inside it.
-//! Use [`FmdTag::flag_for`] and [`ServerDetectionKey::test_for`] with the same
+//! Encrypt a fresh 32-byte flag seed inside the authenticated note before
+//! computing its frame digest. Use [`FmdTag::flag_with_seed`] and [`ServerDetectionKey::test_for`] with the same
 //! [`payment_digest`]. Keep the intersection and subsequent fetches private.
 //! Giving a mirror the wallet's separate DRGDISC2 hint key or directory ID
 //! can let it filter further. Only give it a [`ServerDetectionKey`].
-//! Authenticate the actual DRGPOOL5 note even after a hit.
+//! After a hit, authenticate the note and check [`FmdTag::verify_sender`]
+//! with the recovered seed before reacting. The public pads do not authenticate
+//! arbitrary flags to mirrors. Never expose a mirror's test as a reaction oracle.
 //!
 //! With independent uniform foreign residuals, gamma bits admit 1/2^gamma
 //! unrelated frames. Colluding mirrors can intersect their results. A mirror
@@ -19,8 +22,9 @@
 //! safe interval. For a fixed error the two guard strips cost 2*GUARD/width
 //! in statistical distance from uniform inside the bucket (1/16384 at three
 //! bits). This is not perfect detection ambiguity. The model in
-//! `Dsig.Crypto.PqMultiKeyFmd` proves completeness and ideal games, not a
-//! reduction for the ring, hash, metadata or active attacks. An untrusted
+//! `Dsig.Crypto.PqMultiKeyFmd` separates deterministic completeness from
+//! conditional privacy bounds. It supplies no concrete hardness or active
+//! security guarantee. Version 2 keys, pins and flags must be regenerated. An untrusted
 //! mirror can omit matches. Require complete, aligned epoch replies and
 //! retain a full-scan recovery path.
 
@@ -28,7 +32,6 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use dsig_field::fp::{Fp, intt, ntt};
 use dsig_field::keccak::TurboShake256;
 #[cfg(feature = "std")]
 use rand::{CryptoRng, RngCore};
@@ -42,9 +45,9 @@ pub const MAX_GAMMA: u8 = 8;
 const N: usize = 2048;
 const VECTOR_BYTES: usize = 4 * N;
 const GUARD: u32 = 8 * N as u32;
-const PK_MAGIC: &[u8; 8] = b"DRGFMDK1";
-const TAG_MAGIC: &[u8; 8] = b"DRGFMDF1";
-const DK_MAGIC: &[u8; 8] = b"DRGFMDD1";
+const PK_MAGIC: &[u8; 8] = b"DRGFMDK2";
+const TAG_MAGIC: &[u8; 8] = b"DRGFMDF2";
+const DK_MAGIC: &[u8; 8] = b"DRGFMDD2";
 const UNBOUND: [u8; 32] = [0; 32];
 
 fn valid_schedule(gammas: &[u8]) -> bool {
@@ -54,7 +57,7 @@ fn valid_schedule(gammas: &[u8]) -> bool {
 // Each label has one input layout with fixed-sized fields, or one encoded object.
 fn xof(label: &[u8], parts: &[&[u8]]) -> TurboShake256 {
     let mut h = TurboShake256::new(0x1f);
-    h.absorb(b"DRG/FMD/v1/").absorb(label).absorb(&[0]);
+    h.absorb(b"DRG/FMD/v2/").absorb(label).absorb(&[0]);
     for part in parts {
         h.absorb(part);
     }
@@ -100,39 +103,31 @@ fn short(label: &[u8], seed: &[u8; 32]) -> Zeroizing<Vec<u32>> {
 }
 
 // q = 2^32. In R_q = Z_q[X]/(X^N+1), A x = a(X) x(X^-1) is symmetric.
-// Use Fp only as scratch for an exact length-2N linear convolution. Fold
-// the high half with a minus sign. Each signed coefficient has magnitude
-// < 2*N*2^32 < p/2, so lifting back to Z before reducing mod q is exact.
-struct Matrix(Vec<Fp>);
+// Store both signs consecutively. Column j is the contiguous slice starting
+// at j. The product uses fixed addresses and wrapping u32 operations throughout,
+// including negative CBD coefficients. No signed lift or centered reduction.
+struct Matrix(Vec<u32>);
 
 impl Matrix {
     fn new(rho: &[u8; 32]) -> Self {
         let mut bytes = vec![0; VECTOR_BYTES];
         xof(b"matrix", &[rho]).squeeze(&mut bytes);
-        let mut a = vec![Fp::ZERO; 2 * N];
-        for (dst, w) in a.iter_mut().zip(decode_words(&bytes)) {
-            *dst = Fp::new(w as u64);
+        let mut a = decode_words(&bytes);
+        a.reserve_exact(N);
+        for i in 0..N {
+            a.push(a[i].wrapping_neg());
         }
-        ntt(&mut a);
         Self(a)
     }
 
     fn apply(&self, x: &[u32], e: &[u32]) -> Vec<u32> {
-        let mut work = vec![Fp::ZERO; 2 * N];
-        work[0] = Fp::from_i64(x[0] as i32 as i64);
-        for j in 1..N {
-            work[N - j] = Fp::from_i64(-(x[j] as i32 as i64));
+        debug_assert_eq!((x.len(), e.len()), (N, N));
+        let mut out = e.to_vec();
+        for (j, &coefficient) in x.iter().enumerate() {
+            for (y, &a) in out.iter_mut().zip(&self.0[j..j + N]) {
+                *y = y.wrapping_add(a.wrapping_mul(coefficient));
+            }
         }
-        ntt(&mut work);
-        for (x, &a) in work.iter_mut().zip(&self.0) {
-            *x *= a;
-        }
-        intt(&mut work);
-        let out = (0..N)
-            .map(|i| ((work[i] - work[i + N]).to_centered_i64() as u32).wrapping_add(e[i]))
-            .collect();
-        work.fill(Fp::ZERO);
-        core::hint::black_box(work.as_slice());
         out
     }
 }
@@ -151,8 +146,10 @@ pub fn payment_digest(pool_home: &[u8; 32], epoch: u64, frame: &[u8]) -> [u8; 32
     hash(b"DRGPOOL5/DRGDISC2", &[pool_home, &epoch.to_le_bytes(), frame])
 }
 
-fn mask_key(rho: &[u8; 32], index: u8) -> [u8; 32] {
-    hash(b"mask-key", &[rho, &[index]])
+// Prehash the complete public pad context once. The mirror needs only
+// this per-index digest, never the directory pin or another secret.
+fn mask_key(pk: &MultiKeyFmdPublicKey, index: u8) -> [u8; 32] {
+    hash(b"mask-key", &[&pk.digest, &[pk.gammas.len() as u8], &pk.gammas, &[index]])
 }
 
 fn pad(key: &[u8; 32], header: &[u8; 32], payment: &[u8; 32]) -> u32 {
@@ -193,18 +190,33 @@ impl MultiKeyFmdSecret {
     }
 
     fn rho(&self) -> [u8; 32] {
-        hash(b"rho", &[&*self.root])
+        hash(b"rho", &[&*self.root, &[self.gammas.len() as u8], &self.gammas])
+    }
+
+    fn subkey(&self, label: &[u8], index: u8) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(hash(label, &[&*self.root, &[self.gammas.len() as u8], &self.gammas, &[index]]))
     }
 
     pub fn detection_key(&self, m: usize) -> Option<ServerDetectionKey> {
+        self.gammas.get(m)?;
+        self.key_for(&self.public_key(), m)
+    }
+
+    /// Expand the common public key just once when provisioning all mirrors.
+    pub fn detection_keys(&self) -> Vec<ServerDetectionKey> {
+        let pk = self.public_key();
+        (0..self.gammas.len()).map(|m| self.key_for(&pk, m).unwrap()).collect()
+    }
+
+    fn key_for(&self, pk: &MultiKeyFmdPublicKey, m: usize) -> Option<ServerDetectionKey> {
         let gamma = *self.gammas.get(m)?;
         let index = m as u8;
-        let seed = Zeroizing::new(hash(b"secret", &[&*self.root, &[index]]));
+        let seed = self.subkey(b"secret", index);
         Some(ServerDetectionKey {
             count: self.gammas.len() as u8,
             index,
             gamma,
-            mask: mask_key(&self.rho(), index),
+            mask: mask_key(pk, index),
             s: short(b"s", &seed),
             seed,
         })
@@ -240,9 +252,9 @@ impl MultiKeyFmdSecret {
         let a = Matrix::new(&rho);
         let t = (0..self.gammas.len())
             .map(|m| {
-                let dk = self.detection_key(m).unwrap();
-                let err = Zeroizing::new(hash(b"error", &[&*self.root, &[dk.index]]));
-                a.apply(&dk.s, &short(b"e", &err))
+                let s = short(b"s", &self.subkey(b"secret", m as u8));
+                let e = short(b"e", &self.subkey(b"error", m as u8));
+                a.apply(&s, &e)
             })
             .collect();
         MultiKeyFmdPublicKey::new(rho, self.gammas.clone(), a, t)
@@ -367,30 +379,42 @@ impl ServerDetectionKey {
     }
 
     /// Build a reply for a complete snapshot of flags and payment digests.
-    /// Keep record positions stable. A different schedule size requires resync.
+    /// Other schedule sizes occupy their original positions as misses.
     pub fn scan_epoch<'a>(
         &self,
         snapshot: [u8; 32],
         entries: impl IntoIterator<Item = (&'a FmdTag, &'a [u8; 32])>,
     ) -> Option<MirrorReply> {
+        Some(self.scan(snapshot, entries.into_iter().map(|(tag, payment)| self.test_for(tag, payment))))
+    }
+
+    /// Scan wire entries without losing the index of a malformed flag.
+    pub fn scan_epoch_bytes<'a>(
+        &self,
+        snapshot: [u8; 32],
+        entries: impl IntoIterator<Item = (&'a [u8], &'a [u8; 32])>,
+    ) -> MirrorReply {
+        self.scan(snapshot, entries.into_iter().map(|(bytes, payment)| {
+            FmdTag::from_bytes(bytes).is_some_and(|tag| self.test_for(&tag, payment))
+        }))
+    }
+
+    fn scan(&self, snapshot: [u8; 32], hits: impl Iterator<Item = bool>) -> MirrorReply {
         let mut words = Vec::new();
         let mut records = 0;
-        for (tag, payment) in entries {
-            if tag.v.len() != self.count as usize {
-                return None;
-            }
+        for hit in hits {
             if records % 64 == 0 {
                 words.push(0);
             }
-            words[records / 64] |= u64::from(self.test_for(tag, payment)) << (records % 64);
+            words[records / 64] |= u64::from(hit) << (records % 64);
             records += 1;
         }
-        Some(MirrorReply {
+        MirrorReply {
             server: self.index as usize,
             snapshot,
             records,
             words,
-        })
+        }
     }
 
     pub fn test(&self, tag: &FmdTag) -> bool {
@@ -399,7 +423,7 @@ impl ServerDetectionKey {
 
     /// One dot product and the high gamma bits of the unmasked residual.
     pub fn test_for(&self, tag: &FmdTag, payment: &[u8; 32]) -> bool {
-        if tag.v.len() != self.count as usize {
+        if tag.u.len() != N || tag.v.len() != self.count as usize {
             return false;
         }
         let v = tag.v[self.index as usize];
@@ -424,6 +448,8 @@ impl FmdTag {
         Self::flag_for(pk, &UNBOUND, rng)
     }
 
+    /// Mirror-only convenience. This discards the seed. For a verifiable
+    /// payment, encrypt a fresh seed first and call `flag_with_seed`.
     #[cfg(feature = "std")]
     pub fn flag_for<R: RngCore + CryptoRng>(pk: &MultiKeyFmdPublicKey, payment: &[u8; 32], rng: &mut R) -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -441,7 +467,7 @@ impl FmdTag {
             pk.t.iter()
                 .enumerate()
                 .map(|(m, t)| {
-                    let key = mask_key(&pk.rho, m as u8);
+                    let key = mask_key(pk, m as u8);
                     // The public products cancel, leaving d + <r,e_m> - <s_m,f>.
                     // CBD_2 bounds each product by 4, hence the total error by 8*N.
                     dot(&r, t)
@@ -450,6 +476,13 @@ impl FmdTag {
                 })
                 .collect();
         Self { u, v, header }
+    }
+
+    /// Re-encrypt using the seed recovered from the authenticated plaintext.
+    /// Check the entire canonical flag, including the shares of all other mirrors.
+    pub fn verify_sender(&self, pk: &MultiKeyFmdPublicKey, payment: &[u8; 32], seed: &[u8; 32]) -> bool {
+        let expected = Self::flag_with_seed(pk, payment, seed);
+        bool::from(expected.to_bytes().ct_eq(&self.to_bytes()))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -505,9 +538,9 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     fn keys(sk: &MultiKeyFmdSecret) -> Vec<ServerDetectionKey> {
-        (0..sk.gammas.len())
-            .map(|m| {
-                let bytes = sk.detection_key(m).unwrap().to_bytes();
+        sk.detection_keys().iter()
+            .map(|dk| {
+                let bytes = dk.to_bytes();
                 ServerDetectionKey::from_bytes(&bytes[..]).unwrap()
             })
             .collect()
@@ -522,7 +555,7 @@ mod tests {
         let pin = pk.fmd_detect_tag();
         assert_eq!(
             pin.as_slice(),
-            crate::hex("47496289cc8597d5e7a27e8a94581f11031c4df7df862cfa4c02e7f4ade95197")
+            crate::hex("3c386a4511c6f375b48625e1d97ffd5dad53c8f0e5f96ddea604f1f2aa2d1d48")
         );
         let mut bytes = pk.to_bytes();
         assert_eq!(bytes.len(), 32813);
@@ -538,7 +571,7 @@ mod tests {
         assert_eq!(tag.len(), 8217);
         assert_eq!(
             hash(b"kat", &[&tag]).as_slice(),
-            crate::hex("8d97a72d2079dfa966c7321e96b5fe36fb2d632019790be7cea614fedb192ffd")
+            crate::hex("cc66ee3d658e6855da34e70435bd3b5c96acdb44729e705b3fbe8aa405b92e66")
         );
         assert!(!tag.windows(32).any(|w| w == pin || w == pk.rho));
         let decoded = FmdTag::from_bytes(&tag).unwrap();
@@ -636,7 +669,12 @@ mod tests {
                 frame = ct;
             }
             let payment = payment_digest(&[6; 32], 10, &frame);
-            let tag = FmdTag::flag_for(if i == 65 { &pk } else { &foreign }, &payment, &mut rng);
+            let tag = if i == 65 {
+                // Here the test note carries the seed through the KEM shared secret.
+                FmdTag::flag_with_seed(&pk, &payment, &hash(b"test-note-seed", &[&ss]))
+            } else {
+                FmdTag::flag_for(&foreign, &payment, &mut rng)
+            };
             let wire = tag.to_bytes();
             let parsed = FmdTag::from_bytes(&wire).unwrap();
             if i == 65 {
@@ -666,7 +704,10 @@ mod tests {
         assert!(hits.len() < 5);
         let opened: Vec<_> = hits
             .into_iter()
-            .filter(|&i| note_key.decapsulate(&cts[i]).unwrap() == ss)
+            .filter(|&i| {
+                let recovered = note_key.decapsulate(&cts[i]).unwrap();
+                recovered == ss && entries[i].0.verify_sender(&pk, &entries[i].1, &hash(b"test-note-seed", &[&recovered]))
+            })
             .collect();
         assert_eq!(opened, [65]);
     }
@@ -701,6 +742,51 @@ mod tests {
                 assert!(!dk.test(&tag));
             }
         }
+    }
+
+    #[test]
+    fn schedule_separates_keys_and_recipient_recomputes_every_share() {
+        let sk = MultiKeyFmdSecret::from_seed(&[5; 32], &[3, 4]).unwrap();
+        let pk = sk.public_key();
+        let seed = [8; 32];
+        let payment = [9; 32];
+        let tag = FmdTag::flag_with_seed(&pk, &payment, &seed);
+        assert!(tag.verify_sender(&pk, &payment, &seed));
+        assert!(!tag.verify_sender(&pk, &[0; 32], &seed));
+        assert!(!tag.verify_sender(&pk, &payment, &[0; 32]));
+        for rates in [&[3, 5][..], &[3, 4, 5]] {
+            let other = MultiKeyFmdSecret::from_seed(&[5; 32], rates).unwrap();
+            assert_ne!(sk.rho(), other.rho());
+            for label in [&b"secret"[..], b"error"] {
+                assert_ne!(*sk.subkey(label, 0), *other.subkey(label, 0));
+            }
+            assert!(!tag.verify_sender(&other.public_key(), &payment, &seed));
+        }
+        let bytes = tag.to_bytes();
+        for i in [9, 9 + VECTOR_BYTES, bytes.len() - 1] {
+            let mut changed = bytes.clone();
+            changed[i] ^= 1;
+            assert!(!FmdTag::from_bytes(&changed).unwrap().verify_sender(&pk, &payment, &seed));
+        }
+    }
+
+    #[test]
+    fn mixed_epoch_retains_malformed_positions_and_later_hits() {
+        let sk = MultiKeyFmdSecret::from_seed(&[3; 32], &[3, 3]).unwrap();
+        let dk = sk.detection_key(0).unwrap();
+        let good = FmdTag::flag_with_seed(&sk.public_key(), &UNBOUND, &[1; 32]);
+        let other = MultiKeyFmdSecret::from_seed(&[3; 32], &[3, 3, 3]).unwrap();
+        let wrong = FmdTag::flag_with_seed(&other.public_key(), &UNBOUND, &[1; 32]);
+        let entries = [&good, &wrong, &good].map(|t| (t, &UNBOUND));
+        let reply = dk.scan_epoch([2; 32], entries).unwrap();
+        assert_eq!((reply.records, reply.words), (3, vec![5]));
+        let g = good.to_bytes();
+        let w = wrong.to_bytes();
+        let reply = dk.scan_epoch_bytes([2; 32], (0..66).map(|i| {
+            let bytes = match i { 0 | 65 => &g[..], 63 => &w[..], _ => &g[1..] };
+            (bytes, &UNBOUND)
+        }));
+        assert_eq!((reply.records, reply.words), (66, vec![1, 2]));
     }
 
     #[test]
