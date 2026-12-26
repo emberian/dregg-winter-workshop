@@ -514,7 +514,7 @@ theorem due_is_paid {b : Book} {cash : Nat} {s₀ s : Desk} (h₀ : Sound b cash
     ∃ t x v, Reach (desk cash) s t ∧ t.t = u ∧ Move t x v ∧ x.who = some who ∧ x.to = some who ∧
       x.out () = out who d s.xs ∧ out who d v.xs = 0 := by
   have h : Sound b cash s := Honors.reach (dated_honors b cash) h₀ before
-  obtain ⟨t, x, v, p, r, nt, _, hp, tv, w, to, paid, gone, _⟩ := (dated_honors b cash).due_paid h who d pos u due later
+  obtain ⟨_, t, x, v, p, _, r, nt, _, hp, tv, w, to, paid, _, _, gone, _⟩ := (dated_honors b cash).due_paid h who d pos u due later
   have nt' : t.t = u := nt
   have c : (if decide (d ≤ t.t) = true then some (fun _ : Unit => 1) else none) = some p := hp
   rw [nt'] at c
