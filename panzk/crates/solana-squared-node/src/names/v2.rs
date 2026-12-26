@@ -258,7 +258,8 @@ pub fn locator_message(scope: &Hash, top: &Digest, raw: &[u8]) -> Result<Digest,
     Ok(registration(scope, raw, None)?.statement(&home(scope), top))
 }
 
-/// Sign with the previous owner's key under od::UPDATE_CONTEXT.
+/// Sign the replacement (including its new owner pin) with the current
+/// owner's key under od::UPDATE_CONTEXT.
 pub fn update(scope: &Hash, raw: &[u8]) -> Result<od::Update, String> {
     let r = registration(scope, raw, None)?;
     Ok(od::Update { name_key: r.name_key, seq: header(raw)?.record_seq, owner_pin: r.owner_pin,
@@ -438,7 +439,8 @@ impl State {
             self.machine.step(&judge, &od::Action::Register(r, payload.to_vec())).map_err(err)?;
         } else {
             let old = self.machine.entry(&r.name_key).ok_or("unknown living record")?;
-            if old.mode != r.mode || old.owner_pin != r.owner_pin { return Err("another principal or mode".into()); }
+            if old.mode != r.mode { return Err("cannot change the name mode".into()); }
+            // The account checks the signer against the stored pin before installing the signed replacement.
             self.machine.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?)).map_err(err)?;
         }
         if h.record_seq == 1 {

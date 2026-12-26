@@ -10,6 +10,7 @@ use oblivious_naming::remote::{active::Records, compact};
 use oblivious_naming::silent_preonboard::*;
 use oblivious_naming::toprf::*;
 use oblivious_naming::vpir::*;
+use panzk_zkvm::solana_squared::oblivious_directory_account as od;
 use pqtr_sched::{Commitment, Master};
 
 fn sig(sk: &SigningKey, msg: &[u8]) -> String { hex::encode(sk.sign(msg).to_bytes()) }
@@ -73,6 +74,42 @@ fn register(scope: &Hash, owner: &Owner, notary: &SigningKey, key: Digest, slots
         attestation: Some(sig(notary, &names::v2::locator_message(scope, &[0; 50], &raw).unwrap())) }
 }
 
+fn signed_update(scope: &Hash, signer: &Owner, raw: &[u8]) -> Op {
+    let msg = names::v2::update(scope, raw).unwrap().digest(&names::v2::home(scope));
+    Op::Register { record: hex::encode(raw), signature: owner_sig(signer, &msg, od::UPDATE_CONTEXT), attestation: None }
+}
+
+#[test]
+fn only_the_current_owner_can_rotate_or_update_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let (first, second) = (principal(7), principal(8));
+    let key = [17; 50];
+    one(&mut t, register(&scope, &first, &notary, key, vec![]));
+
+    let pin = owner_pin(&second);
+    let replacement = |record_seq, nonce| {
+        let record = LivingPrincipalRecord { record_seq, principal_pin: pin, edge_label: None, slots: vec![] };
+        seal_living_record(&[6; 32], &scope, &key, 0, 0, 0, &record, [nonce; 24]).unwrap()
+    };
+    let rotate = replacement(2, 9);
+    let refused = t.batch(&[], vec![item(signed_update(&scope, &second, &rotate))], &[]);
+    assert_eq!(refused.results[0], Err(names::v2::err(od::No::NotTheOwners)));
+    one(&mut t, signed_update(&scope, &first, &rotate));
+    let entry = t.state.names.v2.machine.entry(&key).unwrap();
+    assert_eq!((entry.seq, entry.owner_pin), (2, pin));
+
+    // The same sequence-three record succeeds only under the new key.
+    let next = replacement(3, 10);
+    let refused = t.batch(&[], vec![item(signed_update(&scope, &first, &next))], &[]);
+    assert_eq!(refused.results[0], Err(names::v2::err(od::No::NotTheOwners)));
+    assert_eq!(t.state.names.v2.records, [rotate]);
+    one(&mut t, signed_update(&scope, &second, &next));
+    let entry = t.state.names.v2.machine.entry(&key).unwrap();
+    assert_eq!((entry.seq, entry.owner_pin), (3, pin));
+    assert_eq!(t.state.names.v2.records, [next]);
+}
+
 #[test]
 fn forced_registration_and_both_active_readers_use_the_sealed_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -133,13 +170,10 @@ fn forced_registration_and_both_active_readers_use_the_sealed_root() {
     assert_eq!(pending.finish(&answer).unwrap().unwrap(), state.records[0]);
     assert!(local.serve(&meta, &format!("ask/{}", hex::encode([0; 32])), &q).is_err());
 
-    use panzk_zkvm::solana_squared::oblivious_directory_account as od;
     let record = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
     let raw = seal_living_record(&[6; 32], &scope, &key, 0, 0, 0, &record, [9; 24]).unwrap();
-    let msg = names::v2::update(&scope, &raw).unwrap().digest(&names::v2::home(&scope));
-    let replace = |sk: &Owner| Op::Register { record: hex::encode(&raw), signature: owner_sig(sk, &msg, od::UPDATE_CONTEXT), attestation: None };
-    assert!(t.batch(&[], vec![item(replace(&principal(99)))], &[]).results[0].is_err());
-    one(&mut t, replace(&owner));
+    assert!(t.batch(&[], vec![item(signed_update(&scope, &principal(99), &raw))], &[]).results[0].is_err());
+    one(&mut t, signed_update(&scope, &owner, &raw));
     assert_eq!(t.state.names.v2.machine.entry(&key).unwrap().seq, 2);
     let result = t.take(repeated, vec![], &[]);
     assert_eq!(names_of(&result.data).unwrap().ordered, [(id, names::Outcome::Refused)]);
@@ -201,7 +235,6 @@ fn a_registration_by_l1_outlasts_the_names_that_register_first() {
 
 #[test]
 fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
-    use panzk_zkvm::solana_squared::oblivious_directory_account as od;
     let dir = tempfile::tempdir().unwrap();
     let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
     let (owner, other) = (principal(7), principal(8));
@@ -216,8 +249,7 @@ fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     let record = LivingPrincipalRecord { record_seq: 2, principal_pin: owner_pin(&owner), edge_label: None, slots: wide.clone() };
     let long = seal_living_record(&[6; 32], &scope, &first, 0, 0, 0, &record, [9; 24]).unwrap();
     assert!(long.len() - COMPACT_RECORD_ROW_BYTES > 4_000);
-    let msg = names::v2::update(&scope, &long).unwrap().digest(&names::v2::home(&scope));
-    one(&mut t, Op::Register { record: hex::encode(&long), signature: owner_sig(&owner, &msg, od::UPDATE_CONTEXT), attestation: None });
+    one(&mut t, signed_update(&scope, &owner, &long));
 
     // Another owner's registration is admitted after it, in the next slot.
     let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&other), edge_label: None, slots: pay.clone() };
