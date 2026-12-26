@@ -297,6 +297,72 @@ theorem old_epoch_puncture_erasure {E : Era} {N : Successor} {sh : Shares} {grac
   · exact known
   · exact .inr ⟨τ, same j i τ runs tak, kept⟩
 
+
+/-- Release a ticket requested by a seat only when a quorum has actually
+precommitted the batch and the ticket occurs there. A corrupt seat can
+release without either check. -/
+def releaseAt (E : Era) (dead r v : Nat) (tk : TicketId) (i : Nat) : Bool :=
+  E.gave tk i && (E.taken dead i ||
+    (decide (E.q ≤ cnt E.n (fun j => E.votes.precommit r j v)) && E.included v tk))
+
+theorem releaseAt_rule (E : Era) (dead r v : Nat) :
+    SingleUseReleaseRule E.n E.q (E.taken dead) E.votes E.included (releaseAt E dead r v) := by
+  intro i tk honest gave
+  simp [releaseAt, honest] at gave
+  exact ⟨r, v, gave.2⟩
+
+/-- Takeover starts at the first slot assigned to each machine, including
+machines reached after handover. An empty start means the machine is never
+taken. At the deadline erase all remaining material. -/
+def retireAt (E : Era) (starts : Nat → Option Nat) (dead r v : Nat) : Era :=
+  let timed := { E with taken := fun τ i => (starts i).any (fun t => decide (t ≤ τ)) }
+  { timed with
+    gave := releaseAt timed dead r v
+    kept := fun τ i tk => decide (τ < dead) && E.kept τ i tk }
+
+theorem retireAt_retires (E : Era) (starts : Nat → Option Nat) (dead r v : Nat)
+    (few : cnt E.n (fun i => (starts i).any (fun t => decide (t ≤ dead))) ≤ E.f)
+    (votes : Follows E.n E.q (fun i => (starts i).any (fun t => decide (t ≤ dead))) E.votes) :
+    Retires (retireAt E starts dead r v) dead where
+  stays i τ τ' le taken := by
+    cases h : starts i with
+    | none => simp [retireAt, h] at taken
+    | some t =>
+      simp [retireAt, h] at taken ⊢
+      exact Nat.le_trans taken le
+  few := few
+  follows := votes
+  gives := releaseAt_rule { E with taken := fun τ i => (starts i).any (fun t => decide (t ≤ τ)) } dead r v
+  erased i tk τ _ late := by simp [retireAt, Nat.not_lt.mpr late]
+
+/-- The check still permits a requested ticket in the locked batch. Its key
+is then known across every successor committee, even if all machines have
+erased their material since. -/
+theorem released_knownAcross {E : Era} {r v : Nat} {tk : TicketId} {i : Nat}
+    (lock : Locked E.n E.q E.votes r v) (mem : E.included v tk = true)
+    (request : E.gave tk i = true) (starts : Nat → Option Nat) (dead : Nat) (N : Successor) :
+    (retireAt E starts dead r v).KnownAcross N tk i := by
+  refine .inl (.inl ?_)
+  unfold Locked at lock
+  simp [retireAt, releaseAt, lock, mem, request]
+
+/-- A later compromise cannot revive a withheld ticket. Before erasure
+the old seat really was able to make the key. -/
+#tooth later_takeover_no_revival :
+    ∀ (E : Era) (tk : TicketId) (i r v : Nat), E.included v tk = false → E.kept 0 i tk = true →
+    let T := retireAt E (fun _ => some 2) 1 r v
+    T.kept 0 i tk = true ∧ T.taken 2 i = true ∧
+      ({ T with kept := fun _ => E.kept 0 } : Era).Known tk i ∧ ¬ T.Known tk i := by
+  intro E tk i r v missing held T
+  refine ⟨by simp [T, retireAt, held], by simp [T, retireAt],
+    .inr ⟨2, by simp [T, retireAt], held⟩, ?_⟩
+  rintro (gave | ⟨τ, taken, kept⟩)
+  · simp [T, retireAt, releaseAt, missing] at gave
+  · simp [T, retireAt] at taken kept
+    omega
+
+#assert_std_axioms releaseAt_rule retireAt_retires released_knownAcross later_takeover_no_revival
+
 /-- **A secret that is kept opens an old envelope.** Four seats, three open, epochs of ten batches. The adversary has
 one machine in each epoch, as every committee allows: seat 3 in the first, seat 0 from the second on, seat 1 from the
 third. Where nobody erases, the machines still make the first epoch's keys, and after the third epoch three of the
