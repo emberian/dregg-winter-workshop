@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The documentation: the files of `docs/guide`, which GitHub shows too. There is no second copy of any of it here, so change it there.
 // `#/docs/<page>/<heading>` is a place in it. It needs no node.
-import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { type Block, Markdown, parse, plain } from "../markdown";
 
 const FILES = import.meta.glob<string>("../../../../docs/guide/*.md", { query: "?raw", import: "default", eager: true });
 const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/";
 /** The pages in the order they are read, under what they are for. A file that is not named here is not shown. */
 const PARTS = [
-  ["Use it", ["user-manual"]],
-  ["Protocol", ["README", "architecture", "privacy"]],
+  ["Get started", ["README", "user-manual"]],
+  ["Protocol", ["architecture", "privacy"]],
   ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "following", "monitoring"]],
   ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
 ] as const;
@@ -31,7 +31,7 @@ const from = (here: string) => (to: string) => {
 
 /** A stretch of a page under one heading, for the search. */
 type Part = { page: Page; id: string; title: string; text: string };
-const words = (b: Block): string => b.is === "list" ? b.items.map(plain).join(" · ") : b.is === "table" ? [b.head, ...b.rows].map(r => r.map(plain).filter(Boolean).join(" · ")).join(" · ") : b.is === "code" ? b.text : plain(b.text);
+const words = (b: Block): string => b.is === "list" ? b.items.map(plain).join("  ") : b.is === "table" ? [b.head, ...b.rows].map(r => r.map(plain).filter(Boolean).join("  ")).join("  ") : b.is === "code" ? b.text : plain(b.text);
 const STRETCHES: Part[] = PAGES.flatMap(p => {
   const out: Part[] = [];
   for (const b of p.blocks) if (b.is === "heading") out.push({ page: p, id: b.level === 1 ? "" : b.id, title: plain(b.text), text: "" }); else out[out.length - 1]!.text += " " + words(b);
@@ -44,39 +44,110 @@ function find(asked: string) {
     const title = (s.page.title + " " + s.title).toLowerCase(), text = s.text.toLowerCase();
     if (!all.every(w => title.includes(w) || text.includes(w))) return [];
     const i = Math.max(0, text.indexOf(all.find(w => text.includes(w)) ?? "") - 50);
-    return [{ ...s, score: all.filter(w => title.includes(w)).length, near: (i ? "…" : "") + s.text.slice(i, i + 160).trim() + "…" }];
-  }).sort((a, b) => b.score - a.score).slice(0, 20);
+    const score = all.filter(w => title.includes(w)).length + (s.title.toLowerCase().includes(all.join(" ")) ? 2 : 0);
+    return [{ ...s, score, near: (i ? "…" : "") + s.text.slice(i, i + 160).trim() + (s.text.length > i + 160 ? "…" : "") }];
+  }).sort((a, b) => b.score - a.score);
 }
 
 export default function Docs(p: { at: string }) {
   const where = createMemo(() => { const [name = "", id = ""] = p.at.split("/"); return { page: PAGES.find(x => x.name === (name || "README")), id }; });
   const [asked, setAsked] = createSignal(""), found = createMemo(() => find(asked()));
   const beside = () => { const i = PAGES.indexOf(where().page!); return { before: PAGES[i - 1], after: PAGES[i + 1] }; };
-  // On a phone the list of pages is folded away, and again when one was chosen.
+  const headings = () => (where().page?.blocks ?? []).filter((b): b is Extract<Block, { is: "heading" }> => b.is === "heading" && b.level === 2);
+  // Keep the menu accessible when resizing from phone to desktop or back.
   const wide = matchMedia("(min-width: 761px)"), [open, setOpen] = createSignal(wide.matches);
-  const headings = () => where().page!.blocks.filter(b => b.is === "heading" && b.level === 2) as Extract<Block, { is: "heading" }>[];
+  const resetMenu = () => setOpen(wide.matches);
+  wide.addEventListener("change", resetMenu);
+  onCleanup(() => wide.removeEventListener("change", resetMenu));
+
+  let article!: HTMLElement;
+  function reveal(id: string) {
+    setAsked("");
+    resetMenu();
+    queueMicrotask(() => {
+      if (!article.isConnected) return;
+      article.querySelector<HTMLDetailsElement>(".doc-sections")?.removeAttribute("open");
+      const h = document.getElementById(id);
+      if (h && article.contains(h)) {
+        h.scrollIntoView();
+        h.focus({ preventScroll: true });
+      } else scrollTo(0, 0);
+    });
+  }
   createEffect(on(where, w => {
-    setAsked(""); setOpen(wide.matches);
-    if (w.page) document.title = (w.page.name === "README" ? "Documentation" : w.page.title) + " - Solana²";
-    if (w.id) queueMicrotask(() => { const h = document.getElementById(w.id); h?.scrollIntoView(); h?.focus({ preventScroll: true }); });
+    document.title = (!w.page ? "Page not found" : w.page.name === "README" ? "Documentation" : w.page.title) + " - Solana²";
+    reveal(w.id);
   }));
-  return <div class="docs">
+  // A result for the section already in the address bar won't fire hashchange.
+  function sameSection(e: MouseEvent) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    const a = (e.target as Element).closest("a");
+    if (a?.href === location.href) { e.preventDefault(); reveal(where().id); }
+  }
+  return <div class="docs" onClick={sameSection}>
     <aside>
-      <label class="field"><span>Search the documentation</span><span class="box"><input type="search" value={asked()} autocomplete="off" spellcheck={false} onInput={e => setAsked(e.currentTarget.value)} /></span></label>
-      <details open={open()} onToggle={e => setOpen(e.currentTarget.open)}><summary>All pages</summary><nav aria-label="Documentation"><For each={PARTS}>{([part, names]) => <section><h2>{part}</h2><ul><For each={names}>{name => <li>
-        <a href={at(name)} aria-current={where().page?.name === name ? "page" : undefined}>{PAGES.find(x => x.name === name)!.title}</a>
-        <Show when={where().page?.name === name && name !== "README"}><ul class="inside"><For each={headings()}>{h => <li><a href={at(name, h.id)}>{plain(h.text)}</a></li>}</For></ul></Show></li>}</For></ul></section>}</For></nav></details>
+      <label class="field"><span>Search documentation</span><span class="box">
+        <input type="search" value={asked()} autocomplete="off" spellcheck={false} placeholder="Topic or API path"
+          onInput={e => {
+            setAsked(e.currentTarget.value);
+            resetMenu();
+            if (article.getBoundingClientRect().top < 0) scrollTo(0, 0);
+          }} />
+      </span></label>
+      <details open={open()} onToggle={e => setOpen(e.currentTarget.open)}>
+        <summary>All guides</summary>
+        <nav aria-label="Documentation">
+          <For each={PARTS}>{([part, names]) => <section><h2>{part}</h2>
+            <ul><For each={names}>{name => <li>
+              <a href={at(name)} aria-current={where().page?.name === name ? "page" : undefined}>{PAGES.find(x => x.name === name)!.title}</a>
+              <Show when={where().page?.name === name && name !== "README"}>
+                <ul class="inside"><For each={headings()}>{h => <li>
+                  <a href={at(name, h.id)} aria-current={where().id === h.id ? "location" : undefined}>{plain(h.text)}</a>
+                </li>}</For></ul>
+              </Show>
+            </li>}</For></ul>
+          </section>}</For>
+        </nav>
+      </details>
     </aside>
-    <article class="text">
-      <Show when={found()} fallback={<Show when={where().page} fallback={<><h1>There is no such page</h1><p><a href="#/docs">All of the documentation</a></p></>}>{x => <>
-        <Markdown of={x().blocks} link={from(x().name)} />
+    <article class="text" ref={article}>
+      <Show when={found()} fallback={<Show when={where().page} fallback={<><h1>Guide not found</h1><p><a href="#/docs">Browse all guides</a></p></>}>{x => <>
+        <Markdown of={x().blocks.slice(0, 1)} link={from(x().name)} />
+        <Show when={x().name === "README" && x().blocks[1]?.is === "text" && x().blocks[2]?.is === "text"}
+          fallback={<>
+            <Show when={headings().length > 1}>
+              <details class="doc-sections">
+                <summary>On this page</summary>
+                <nav class="guide-links" aria-label="On this page">
+                  <For each={headings()}>{h => <a href={at(x().name, h.id)}>{plain(h.text)}</a>}</For>
+                </nav>
+              </details>
+            </Show>
+            <Markdown of={x().blocks.slice(1)} link={from(x().name)} />
+          </>}>
+          <details class="guide-intro"><summary>About Solana² and this guide</summary>
+            <Markdown of={x().blocks.slice(1, 3)} link={from(x().name)} />
+          </details>
+          <Markdown of={x().blocks.slice(3)} link={from(x().name)} />
+        </Show>
         <nav class="beside-pages" aria-label="Next and previous page">
           <Show when={beside().before}>{b => <a href={at(b().name)}><small>Previous</small>{b().title}</a>}</Show>
-          <Show when={beside().after}>{a => <a class="after" href={at(a().name)}><small>Next</small>{a().title}</a>}</Show></nav>
-        <p class="fine"><a href={REPOSITORY + "docs/guide/" + x().name + ".md"} target="_blank" rel="noopener">This page in the repository</a></p></>}</Show>}>
-        {f => <><h1>Results for “{asked().trim()}”</h1>
-          <Show when={f().length} fallback={<p>Nothing has all of these words. Try fewer.</p>}>
-            <ul class="found"><For each={f()}>{r => <li><a href={at(r.page.name, r.id)} onClick={() => setAsked("")}>{r.page.title}{r.id ? " / " + r.title : ""}</a><p>{r.near}</p></li>}</For></ul></Show></>}</Show>
+          <Show when={beside().after}>{a => <a class="after" href={at(a().name)}><small>Next</small>{a().title}</a>}</Show>
+        </nav>
+        <p class="fine"><a href={REPOSITORY + "docs/guide/" + x().name + ".md"} target="_blank" rel="noopener">View source on GitHub</a></p>
+      </>}</Show>}>
+        {f => <>
+          <h1>Search results</h1>
+          <p role="status">{f().length ? `${f().length > 20 ? "First 20 of " : ""}${f().length} matching section${f().length === 1 ? "" : "s"}` : "No section contains all those words. Try a shorter query."}</p>
+          <Show when={f().length}>
+            <ul class="found"><For each={f().slice(0, 20)}>{r => <li>
+              <a href={at(r.page.name, r.id)}>{r.page.title}{r.id ? " / " + r.title : ""}</a>
+              <p>{r.near}</p>
+            </li>}</For></ul>
+          </Show>
+          <button type="button" onClick={() => reveal(where().id)}>Back to {where().page?.title ?? "guide"}</button>
+        </>}
+      </Show>
     </article>
   </div>;
 }
