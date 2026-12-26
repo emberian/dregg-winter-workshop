@@ -8,6 +8,8 @@
 //! aligned byte-for-byte with Lean `PanZk.Bushel.SilentPreOnboarding` and
 //! `Dreggference.ObliviousNaming.preonboardClaimCircuit` (`ObliviousNamingCircuits.lean`).
 
+mod claim;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use dsig_sheetpan::sorted_gap_nft::Digest50;
 use ml_dsa::{B32, ExpandedSigningKey, MlDsa65, Seed};
 use pqtr_core::keccak;
 use pqtr_sched::{
-    Access, Commitment, Epoch, FraudProof, Kind, Master, PublishedKey, Release, Slot, Tag,
+    Access, Commitment, Epoch, FraudProof, Master, PublishedKey, Release, Tag,
 };
 use zeroize::Zeroizing;
 
@@ -429,53 +431,39 @@ impl SilentPreOnboardEscrow {
 pub struct PreOnboardZkWitness {
     /// Commitment to the notarized `(origin, handle, dest)` statement (`DRGPONB/FACT/v2`).
     pub notary_fact_digest: [u8; 32],
-    /// Opaque ZK proof / notary endorsement bytes checked by [`PreOnboardClaimVerifier`].
+    /// Serialized slab proof of the committed policy opening.
     pub proof_bytes: Vec<u8>,
 }
 
-/// Hook for verifying the ZK `claimPolicyCommit` opening + `PqTlsnFact` attestation on a [`ModeEClaimRequest`].
+/// Independent notary authorization of the *whole* request. The board and
+/// each releasing seat also enforce the slab proof, regardless of this hook.
 pub trait PreOnboardClaimVerifier: Send + Sync {
-    fn verify_mode_e_claim(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError>;
+    fn verify_authorization(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError>;
 }
 
-/// Reference verifier binding `preonboardClaimCircuit`'s exact algebraic hash equations
-/// (`claimPolicyCommit`, `claimNullifier`, and `notaryFactDigest`) to a notary endorsement digest
-/// without exposing cleartext `(origin, handle)` on-ledger.
+/// Offline allowlist of independently verified ModeEClaimRequest::authorization_digest
+/// values. Populate only after checking the notarized origin, handle, policy and
+/// destination. A digest supplied by the claimant is not an endorsement.
 pub struct DeterministicFactVerifier {
-    approved_notary_facts: BTreeSet<[u8; 32]>,
+    approved: BTreeSet<[u8; 32]>,
 }
 
 impl DeterministicFactVerifier {
-    pub fn new(facts: impl IntoIterator<Item = [u8; 32]>) -> Self {
-        Self {
-            approved_notary_facts: facts.into_iter().collect(),
-        }
+    pub fn new(authorizations: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        Self { approved: authorizations.into_iter().collect() }
     }
 }
 
 impl PreOnboardClaimVerifier for DeterministicFactVerifier {
-    fn verify_mode_e_claim(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError> {
-        let expected_proof_tag = tshake32(&[
-            b"DRGPONB/ZK-BIND/v2",
-            &req.claim_policy_commit,
-            &req.claim_nullifier,
-            &req.new_principal_pin,
-            &req.zk_witness.notary_fact_digest,
-        ]);
-        if !self
-            .approved_notary_facts
-            .contains(&req.zk_witness.notary_fact_digest)
-            || req.zk_witness.proof_bytes.as_slice() != expected_proof_tag.as_slice()
-        {
-            return Err(SilentPreOnboardError::PolicyProofRejected(
-                "ZK policy + pqtlsn notary fact proof rejected",
-            ));
+    fn verify_authorization(&self, req: &ModeEClaimRequest) -> Result<(), SilentPreOnboardError> {
+        if !self.approved.contains(&req.authorization_digest()) {
+            return Err(SilentPreOnboardError::PolicyProofRejected("missing notary authorization"));
         }
         Ok(())
     }
 }
 
-/// Claimant's constant-size (`~1.6 KB` with ML-KEM-1024 `ek_r`) `Mode E` private release request.
+/// Private Mode E release request carrying the recipient key and a policy opening proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeEClaimRequest {
     pub gate_key: [u8; 32],
@@ -498,6 +486,8 @@ impl ModeEClaimRequest {
         ek_r: [u8; MLKEM1024_EK_BYTES],
         new_principal_pin: [u8; 32],
     ) -> Result<Self, SilentPreOnboardError> {
+        policy.origin.validate()?;
+        validate_canonical_name(policy.canonical_handle.as_bytes())?;
         mlkem1024::validate_ek(&ek_r)
             .map_err(|e| SilentPreOnboardError::InvalidEphemeralKemKey(format!("{e}")))?;
         let claim_policy_commit = policy.claim_policy_commit();
@@ -506,14 +496,7 @@ impl ModeEClaimRequest {
             derive_claim_nullifier(slot_tag.slot.round, &claim_policy_commit, &ek_r_digest);
         let notary_fact_digest =
             policy.derive_notary_fact_digest(&claim_nullifier, &new_principal_pin);
-        let proof_tag = tshake32(&[
-            b"DRGPONB/ZK-BIND/v2",
-            &claim_policy_commit,
-            &claim_nullifier,
-            &new_principal_pin,
-            &notary_fact_digest,
-        ]);
-        Ok(Self {
+        let mut req = Self {
             gate_key,
             incarnation,
             slot_tag,
@@ -523,9 +506,16 @@ impl ModeEClaimRequest {
             claim_nullifier,
             zk_witness: PreOnboardZkWitness {
                 notary_fact_digest,
-                proof_bytes: proof_tag.to_vec(),
+                proof_bytes: Vec::new(),
             },
-        })
+        };
+        req.zk_witness.proof_bytes = req.prove_policy(policy)?;
+        Ok(req)
+    }
+
+    pub fn verify_mode_e_claim(&self, verifier: &dyn PreOnboardClaimVerifier) -> Result<(), SilentPreOnboardError> {
+        self.verify_policy_proof()?;
+        verifier.verify_authorization(self)
     }
 
     /// Validate FIPS 203 `ML-KEM-1024` modulus bounds on `ek_r` and 1-block `claim_nullifier` consistency.
@@ -645,7 +635,7 @@ impl PreOnboardIncarnationBoard {
         {
             return Err(SilentPreOnboardError::ClaimAlreadyApproved);
         }
-        verifier.verify_mode_e_claim(&req)?;
+        req.verify_mode_e_claim(verifier)?;
 
         // Rule 1: advance incarnation counter and consume slot AT APPROVAL TIME (before any share
         // leaves any seat), blocking private-reconstruction quiet-stall attacks.
@@ -984,8 +974,7 @@ impl SilentPreOnboardSeat {
         rng: &mut XofRng,
     ) -> Result<ModeESealedShare, SilentPreOnboardError> {
         let req = &approved.request;
-        req.validate_well_formed()?;
-        verifier.verify_mode_e_claim(req)?;
+        req.verify_mode_e_claim(verifier)?;
 
         if !self.master.covers(req.slot_tag) {
             return Err(SilentPreOnboardError::SlotAlreadyPunctured);
@@ -1206,6 +1195,7 @@ impl GraduatedClaimOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pqtr_sched::{Kind, Slot};
 
     fn test_slot(round: u64) -> Tag {
         Tag::new(
@@ -1229,6 +1219,33 @@ mod tests {
         let dk = MlKem1024DecapsKey::keygen_from_seed(&d, &z);
         let ek = *dk.encapsulation_key();
         (seed64, dk, ek)
+    }
+
+    #[test]
+    fn policy_proof_round_trip_and_mutations() {
+        let policy = SilentPreOnboardPolicy::new(WebOrigin::Github("github.com".into()),
+            "one-block-handles", [0x51; 32]).unwrap();
+        let (_, _, ek) = keygen_ephemeral(0x43);
+        let req = ModeEClaimRequest::build([2; 32], 15, test_slot(7), &policy, ek, [0x45; 32]).unwrap();
+        req.verify_policy_proof().unwrap();
+        let verifier = DeterministicFactVerifier::new([req.authorization_digest()]);
+        req.verify_mode_e_claim(&verifier).unwrap();
+        assert!(req.verify_mode_e_claim(&DeterministicFactVerifier::new([req.zk_witness.notary_fact_digest])).is_err());
+        for change in 0..9 {
+            let mut bad = req.clone();
+            match change {
+                0 => bad.claim_policy_commit[49] ^= 1,
+                1 => bad.slot_tag = test_slot(8),
+                2 => bad.ek_r = keygen_ephemeral(0x44).2,
+                3 => bad.new_principal_pin[0] ^= 1,
+                4 => bad.claim_nullifier[31] ^= 1,
+                5 => bad.incarnation += 1,
+                6 => bad.zk_witness.notary_fact_digest[0] ^= 1,
+                7 => bad.zk_witness.proof_bytes.push(0),
+                _ => bad.zk_witness.proof_bytes[100] ^= 1,
+            }
+            assert!(bad.verify_policy_proof().is_err(), "mutation {change}");
+        }
     }
 
     #[test]
@@ -1287,7 +1304,7 @@ mod tests {
         let bob_pin = [0xB0; 32];
         let claim_req =
             ModeEClaimRequest::build(gate_key, 0, test_slot(0), &policy, ek_r, bob_pin).unwrap();
-        let verifier = DeterministicFactVerifier::new([claim_req.zk_witness.notary_fact_digest]);
+        let verifier = DeterministicFactVerifier::new([claim_req.authorization_digest()]);
 
         // Rule 1: board advances incarnation 0 -> 1 AT APPROVAL TIME (before share delivery!)
         let approved = board.approve_claim(claim_req.clone(), &verifier).unwrap();
@@ -1389,8 +1406,8 @@ mod tests {
             ModeEClaimRequest::build([2; 32], 0, test_slot(0), &policy_b, ek_b, [0xBB; 32])
                 .unwrap();
         let verifier = DeterministicFactVerifier::new([
-            req_a.zk_witness.notary_fact_digest,
-            req_b.zk_witness.notary_fact_digest,
+            req_a.authorization_digest(),
+            req_b.authorization_digest(),
         ]);
 
         let mut rng = XofRng::from_seed([0x99; 32]);
@@ -1456,7 +1473,7 @@ mod tests {
         let (wrong_dk_seed, _, _) = keygen_ephemeral(0x52);
         let req =
             ModeEClaimRequest::build([7; 32], 0, test_slot(0), &policy, ek_r, [0xCC; 32]).unwrap();
-        let verifier = DeterministicFactVerifier::new([req.zk_witness.notary_fact_digest]);
+        let verifier = DeterministicFactVerifier::new([req.authorization_digest()]);
         let approved = ApprovedModeEClaim {
             request: req.clone(),
             retry_attempt: 1,

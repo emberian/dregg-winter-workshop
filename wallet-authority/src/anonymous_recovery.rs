@@ -10,6 +10,11 @@
 //! prototype receives the private opening, including schedules, salts and releases.
 //! Keep it local. Only the statement and a witness digest enter the turn transcript.
 
+// The proof path uses the fixed PQTR16 statement. The explicit opening below
+// retains its variable-width tree and release checks for local use.
+mod pqtr16;
+pub use pqtr16::Pqtr16Proof;
+
 use std::collections::BTreeSet;
 
 use dsig_field::keccak::turboshake256;
@@ -589,25 +594,33 @@ impl State {
             .anonymous_guardians
             .as_ref()
             .ok_or(Refusal::Recovery("charter uses cleartext guardians, not anonymous recovery"))?;
-        let ready = self
-            .clock
-            .checked_add(charter.timelock())
-            .ok_or(Refusal::Overflow)?;
         let c = self.claim(seat)?.clone();
         if c.ready.is_some() {
             return Err(Refusal::Recovery("it is open already"));
         }
         let charter_digest = charter.digest();
         AnonymousRecoveryVerifier::verify(anon, &charter_digest, c.lane, opening)?;
-        if opening
-            .statement
-            .nullifiers
+        self.start_anonymous_timelock(charter, seat, c, &opening.statement.nullifiers)
+    }
+
+    fn start_anonymous_timelock(
+        &mut self,
+        charter: &Charter,
+        seat: u32,
+        c: crate::recovery::Claim,
+        nullifiers: &[[u8; 32]],
+    ) -> Result<(), Refusal> {
+        let ready = self
+            .clock
+            .checked_add(charter.timelock())
+            .ok_or(Refusal::Overflow)?;
+        if nullifiers
             .iter()
             .any(|nf| self.spent_recovery_nullifiers.contains(&(c.lane, *nf)))
         {
             return Err(Refusal::Recovery("anonymous guardian nullifier already spent"));
         }
-        for nf in &opening.statement.nullifiers {
+        for nf in nullifiers {
             self.spent_recovery_nullifiers.insert((c.lane, *nf));
         }
         self.seats[seat as usize].claim = Some(crate::recovery::Claim {
@@ -677,6 +690,80 @@ mod tests {
         }).collect();
         let opening = AnonymousRecoveryOpening::build(&charter, SALT, &tree, 0, witnesses).unwrap();
         (charter, state, opening)
+    }
+
+    #[test]
+    fn pqtr16_proof_round_trip_and_mutations() {
+        let guardians: [(Commitment, Release); 8] = std::array::from_fn(|i| {
+            let member = i as u32 + 10;
+            let master = Master::from_secret([member as u8; 32].into());
+            let blank = Commitment { member, chain_id: 7, epoch: 12, count: 0, root: [0; 32] };
+            let tags: Vec<_> = (0..16).map(|lane| event(&blank, lane)).collect();
+            let epoch = master.commit(member, &tags).unwrap();
+            (epoch.commitment(), master.release(&epoch, tags[13]).unwrap())
+        });
+        let commitments = guardians.each_ref().map(|(c, _)| *c);
+        let mut repeated = commitments;
+        repeated[1] = repeated[0];
+        assert!(AnonymousGuardianCharter::new_pqtr16(SALT, Gate::threshold(2, 2).unwrap(), &repeated).is_err());
+        let (policy, tree) = AnonymousGuardianCharter::new_pqtr16(SALT, Gate::threshold(3, 8).unwrap(), &commitments).unwrap();
+        let (mut charter, fixture, _) = fixture();
+        charter.anonymous_guardians = Some(policy.clone());
+        let digest = charter.digest();
+        let mut state = State::genesis(&charter, fixture.keys.clone(), fixture.limits.clone(), 100).unwrap();
+        state.seats[0].count = 13;
+        state.post(0, &fixture.claim(0).unwrap().keys).unwrap();
+        assert_eq!(state.claim(0).unwrap().lane, 13);
+        let releases = [0u8, 2, 7].map(|i| (i, guardians[i as usize].1.clone()));
+        assert!(Pqtr16Proof::prove(&policy, &digest, 13, &SALT, &tree, &releases[..2]).is_err());
+        let mut bad = releases.clone();
+        bad[0].1.path.index ^= 1;
+        assert!(Pqtr16Proof::prove(&policy, &digest, 13, &SALT, &tree, &bad).is_err());
+        let proof = Pqtr16Proof::prove(&policy, &digest, 13, &SALT, &tree, &releases).unwrap();
+        assert_eq!(proof.active_mask, 0x85);
+        assert_eq!(proof.nullifiers[1], [0; 32]);
+        proof.verify(&policy, &digest, 13).unwrap();
+        assert!(proof.verify(&policy, &digest, 12).is_err());
+        let mut changed = digest;
+        changed[49] ^= 1;
+        assert!(proof.verify(&policy, &changed, 13).is_err());
+        let before = state.clone();
+        for change in 0..5 {
+            let mut altered = proof.clone();
+            match change {
+                0 => altered.active_mask ^= 2,
+                1 => altered.nullifiers[7][0] ^= 1,
+                2 => altered.nullifiers[1][0] ^= 1,
+                3 => altered.proof[100] ^= 1,
+                _ => altered.proof.push(0),
+            }
+            assert!(state.open_pqtr16(&charter, 0, &altered).is_err(), "mutation {change}");
+            assert_eq!(before, state);
+        }
+        let mut replay = state.clone();
+        replay.spent_recovery_nullifiers.insert((13, proof.nullifiers[7]));
+        let before = replay.clone();
+        assert!(replay.open_pqtr16(&charter, 0, &proof).is_err());
+        assert_eq!(before, replay);
+        state.open_pqtr16(&charter, 0, &proof).unwrap();
+        assert_eq!(state.claim(0).unwrap().ready, Some(120));
+        assert_eq!(state.spent_recovery_nullifiers.len(), 3);
+        assert!(state.open_pqtr16(&charter, 0, &proof).is_err());
+
+        // Two paired coalitions in the Lean clause encoding, with the same schedules.
+        use crate::quorum::Node::{AtLeast, Signer};
+        let paired = Gate::new(vec![
+            Signer(0), Signer(1), Signer(2), Signer(3),
+            AtLeast(2, vec![0, 1]), AtLeast(2, vec![2, 3]), AtLeast(1, vec![4, 5]),
+        ]).unwrap();
+        let (pairs, tree) = AnonymousGuardianCharter::new_pqtr16(SALT, paired, &commitments).unwrap();
+        charter.anonymous_guardians = Some(pairs.clone());
+        let digest = charter.digest();
+        assert!(Pqtr16Proof::prove(&pairs, &digest, 13, &SALT, &tree, &releases[..2]).is_err());
+        let second_pair = [2u8, 3].map(|i| (i, guardians[i as usize].1.clone()));
+        let p = Pqtr16Proof::prove(&pairs, &digest, 13, &SALT, &tree, &second_pair).unwrap();
+        p.verify(&pairs, &digest, 13).unwrap();
+        assert!(p.verify(&policy, &digest, 13).is_err());
     }
 
     #[test]

@@ -9968,8 +9968,10 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "dregg-belt",
+ "dsig-binfield",
  "dsig-field",
  "dsig-realcrypto",
+ "dsig-slab",
  "ml-dsa",
  "panzk-passkey",
  "panzk-zkvm",
