@@ -1,23 +1,25 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.BlindCombinatorialClearing
+import Dsig.Tooth
 
 /-! Owner-proved admission of a funded packed root-system combinatorial order.
 
 The circuit exposes a compact 4-word (`32`-byte) `pubIo` TurboSHAKE256 commitment to the entire
 public statement (`venue`, `cash`, `cashEscrowCm`, `cap`, up to `8` per-good asset IDs, escrow
-commitments, and active masks, slot ceilings, positive marginal outlays, per-good source-slot
+commitments, and active masks, slot ceilings, marginal cash outlays, per-good source-slot
 bitmasks, and the verifier-expanded Hint-MLWE NTT matrices and targets), hashed inside a
 `SlabHashBank`.
 
 The theorem `circuit_sound` covers the following obligations.
 1. Compact 4-word `pubIo` binding to all `346,741` statement words via `SlabHashBank`;
-2. Every slot quantity `qty[j] ≤ bounds[j]`, `0 < volume ≤ cap`, and exact positive cash outlay
-   `cost ≤ cashAmount` with no 64-bit overflow;
+2. Every slot quantity `qty[j] ≤ bounds[j]`, `0 < volume ≤ cap`, and exact cash outlay
+   `cost ≤ cashAmount` with no 64-bit overflow. Cash cost is positive exactly when some
+   occupied slot has positive marginal outlay;
 3. For every good `g < 8`, exact source-good supply `goodNeed g = ∑_{j ∈ source(g)} qty[j]` is
    zero on inactive goods, bounded by `goodAmount[g]`, and bound to an authenticated `DRGPN5`
    escrow note commitment `goodCm[g]` whenever good `g` is active (closing uncollateralized sell
    and zero-limit spread spoofing);
-4. Cash `DRGPN5` note commitment binding against `scheduleDigest(lots)`;
+4. All escrow tags equal the hash of the venue, the computed schedule digest and zero.
 
 The circuit also checks the noise bounds and both NTT prime limbs using `Dealer.residue` and
 `Dealer.transform`. The theorem does not establish the semantics of those additional checks. -/
@@ -124,7 +126,7 @@ theorem bitMaskW_sound (w : Nat → BitVec 64) (bit : WWord)
     exact (hcarry1 ⟨i, hi⟩).trans (hall ⟨i, hi⟩).symm
 
 /-- Check every slot bound `qty[j] ≤ stmt[boundsOff + j]`, accumulating total `volume` and total
-    positive cash `cost = ∑ qty[j] * stmt[outlayOff + j]` without 64-bit overflow. -/
+    cash `cost = ∑ qty[j] * stmt[outlayOff + j]` without 64-bit overflow. -/
 def slotBoundsAndOutlayW (qty stmt : Array WWord) (zero : WWord) : Nat → SlabM (WWord × WWord)
   | 0 => pure (zero, zero)
   | n + 1 => do
@@ -405,6 +407,133 @@ def scheduleDigest (lots : WVec 256) : SlabM (WVec 4) := do
     return some (base + 300)
   return Shape.consecutive (prev.getD 0) 4
 
+/- The schedule starts at a non-word-aligned byte offset. Specify each absorbed
+limb by bits of the *values*, independently of the circuit's wire shifts. -/
+def schedulePrefix := "ssq/flow-curve/schedule/v1".toUTF8.data.toList
+def scheduleBytes := schedulePrefix.length + 8 * 256
+def scheduleBlocks := scheduleBytes / 136 + 1
+
+def schedulePad (i : Nat) : UInt8 :=
+  schedulePrefix.getD i 0 ^^^ (if i = scheduleBytes then 0x1f else 0) ^^^
+    (if i + 1 = scheduleBlocks * 136 then 0x80 else 0)
+
+def scheduleLimb (lots : List (BitVec 64)) (k : Nat) : BitVec 64 :=
+  limbOfBytes schedulePad k ^^^
+    (BitVec.ofBoolListLE ((List.range 64).map fun i =>
+      decide (8 * schedulePrefix.length ≤ 64 * k + i) &&
+        wordsBit lots (64 * k + i - 8 * schedulePrefix.length))).cast (by simp)
+
+def scheduleState (lots : List (BitVec 64)) : Nat → Nat → BitVec 64
+  | 0 => fun _ => 0#64
+  | n + 1 => keccakP12 (fun j =>
+      (if j < 17 then scheduleLimb lots (n * 17 + j) else 0#64) ^^^ scheduleState lots n j)
+
+def scheduleDigestSpec (lots : List (BitVec 64)) : List (BitVec 64) :=
+  (List.range 4).map (scheduleState lots scheduleBlocks)
+
+private theorem scheduleLimb_eval (w : Nat → BitVec 64) (lots : WVec 256) (k : Nat) :
+    (SlabLin.mk (limbOfBytes schedulePad k) (absorbTerms k schedulePrefix.length lots.indices)).eval w =
+      scheduleLimb (lots.vals w) k := by
+  rw [eval_eq, scheduleLimb]
+  apply congrArg (fun x => limbOfBytes schedulePad k ^^^ x)
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [absorbTerms_bit w k i hi, WVec.map_indices, BitVec.getLsbD_cast, BitVec.getLsbD_ofBoolListLE]
+  simp [List.getD_eq_getElem?_getD, hi]
+
+private theorem scheduleRows (w : Nat → BitVec 64) (r : Nat → SlabAndRow) :
+    ∀ n, SlabSound w (forN n () fun i _ => emitRow (r i))
+      (fun _ => ∀ i < n, (r i).Sat w)
+  | 0 => SlabSound.pure w () (fun _ h => nomatch h)
+  | n + 1 => by
+    unfold forN
+    apply (scheduleRows w r n).step; intro _ h
+    apply (emitRow_sound w (r n)).weaken; intro _ hr i hi
+    by_cases e : i = n
+    · exact e.symm ▸ hr
+    · exact h i (by omega)
+
+private theorem scheduleLoop (w : Nat → BitVec 64)
+    (f : Nat → Option Nat → SlabM (Option Nat))
+    (inv : Nat → Option Nat → Prop) (init : inv 0 none)
+    (step : ∀ n prev, inv n prev → SlabSound w (f n prev) (inv (n + 1))) :
+    ∀ n, SlabSound w (forN n none f) (inv n)
+  | 0 => SlabSound.pure w none init
+  | n + 1 => by
+    unfold forN
+    exact (scheduleLoop w f inv init step n).step (step n)
+
+/-- All 25 state words are carried between permutations, including the eight
+capacity limbs. Extract the four output words only after the final permutation. -/
+theorem scheduleDigest_sound (w : Nat → BitVec 64) (lots : WVec 256) :
+    SlabSound w (scheduleDigest lots) (fun d => d.vals w = scheduleDigestSpec (lots.vals w)) := by
+  let inv := fun (n : Nat) (prev : Option Nat) =>
+    (prev = none → n = 0) ∧ ∀ j < 25,
+      ((prev.map fun k => SlabLin.word (k + j)).getD SlabLin.zero).eval w =
+        scheduleState (lots.vals w) n j
+  unfold scheduleDigest
+  refine (scheduleLoop w _ inv ⟨fun _ => rfl, fun _ _ => rfl⟩ ?_ scheduleBlocks).step ?_
+  · intro n prev hp
+    apply (allocPrivVec_sound w 325).step; intro scratch _
+    let base := scratch.words.head!.idx
+    let row := fun j => SlabAndRow.eqLin (SlabLin.word (base + j))
+      ((if j < 17 then SlabLin.mk (limbOfBytes schedulePad (n * 17 + j))
+        (absorbTerms (n * 17 + j) schedulePrefix.length lots.indices) else SlabLin.zero).xor
+        ((prev.map fun k => SlabLin.word (k + j)).getD SlabLin.zero))
+    apply (scheduleRows w row 25).step; intro _ hrow
+    apply (emitRows_sound w (emitTurboShake12OneBlock base)).step; intro _ hperm
+    refine SlabSound.pure w _ ⟨by simp, fun i hi => ?_⟩
+    rw [Option.map_some, Option.getD_some, eval_word]
+    change w (base + 300 + i) = scheduleState (lots.vals w) (n + 1) i
+    rw [turboShake12OneBlock_out base w hperm i hi, scheduleState]
+    refine keccakRounds_congr ?_ 12 i hi
+    intro j hj
+    have h := hrow j hj
+    unfold row at h
+    rw [eqLin_sat_iff, eval_word, eval_xor, hp.2 j hj] at h
+    rw [h]
+    split
+    · rw [scheduleLimb_eval]
+    · rw [eval_zero]
+  · intro prev h
+    cases prev with
+    | none => exact False.elim ((Nat.ne_of_gt (show 0 < scheduleBlocks from Nat.succ_pos _)) (h.1 rfl))
+    | some k =>
+      refine SlabSound.pure w _ ?_
+      simp only [Shape.consecutive, Option.getD_some, WVec.vals, List.map_map, scheduleDigestSpec]
+      apply List.map_congr_left; intro j hj
+      have hj' := h.2 j (by have := List.mem_range.mp hj; omega)
+      rw [Option.map_some, Option.getD_some, eval_word] at hj'
+      exact hj'
+
+/-- The venue and all 256 lot quantities fix the tag shared by the cash
+commitment and the per-good escrow commitments. -/
+def scheduleTag (venue lots : List (BitVec 64)) :=
+  turboShake1Block32 PanZk.Pool.FlowKeeperSettle.flowTagBytes
+    (venue ++ scheduleDigestSpec lots ++ [0#64]) 0x1F
+
+/-- A zero-price order can be funded entirely by goods. Cash outlay is
+strictly positive exactly when some occupied slot has positive outlay. -/
+theorem cost_positive_iff (qty outlay : Nat → Nat) (n : Nat) :
+    0 < ((List.range n).map fun j => qty j * outlay j).sum ↔
+      ∃ j < n, 0 < qty j ∧ 0 < outlay j := by
+  constructor
+  · intro h
+    apply Classical.byContradiction; intro hn
+    apply (Nat.ne_of_gt h)
+    apply List.sum_eq_zero_iff_forall_eq_nat.mpr
+    intro x hx
+    obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hx
+    by_cases q : qty j = 0
+    · rw [q, Nat.zero_mul]
+    · have e : outlay j = 0 := Nat.eq_zero_of_not_pos fun o =>
+        hn ⟨j, List.mem_range.mp hj, Nat.pos_of_ne_zero q, o⟩
+      rw [e, Nat.mul_zero]
+  · rintro ⟨j, hj, hq, ho⟩
+    apply Nat.pos_of_ne_zero; intro h
+    exact (Nat.ne_of_gt (Nat.mul_pos hq ho)) (List.sum_eq_zero_iff_forall_eq_nat.mp h _
+      (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))
+
 private theorem forN_noPub {α : Type} {n : Nat} {a : α} {f : Nat → α → SlabM α}
     (h : ∀ i x, NoPub (f i x)) : NoPub (forN n a f) :=
   forN_pubIoRev n a f h
@@ -570,9 +699,9 @@ noncomputable def circuit : SlabCircuit :=
 /-- Funding and commitment checks of `RootFlowAdmission.circuit`: every satisfying witness for `4`-word
     `pubIo = io` enforces:
     1. Exact compact `pubIo` TurboSHAKE256 binding to all `346,741` statement words;
-    2. Slot ceilings `qty[j] ≤ bounds[j]`, non-zero volume `0 < volume ≤ cap`, and positive cash
+    2. Slot ceilings `qty[j] ≤ bounds[j]`, non-zero volume `0 < volume ≤ cap`, and bounded cash
        outlay `cost ≤ cashAmount`;
-    3. Authenticated cash `DRGPN5` escrow note commitment;
+    3. The exact schedule tag shared by the cash and source-good commitments;
     4. For every good `g < 8`, exact source-good supply `goodNeed g ≤ goodAmount[g]`, zero supply
        on inactive goods, and gated `DRGPN5` escrow note commitment binding (closing unbacked sell
        and zero-limit spread spoofing). -/
@@ -587,13 +716,20 @@ theorem circuit_sound {io : List (BitVec 64)} {w : Nat → BitVec 64}
     ((List.range totalSlots).map fun j =>
         (wires.qty[j]!.val w).toNat * (wires.stmt[outlayOff + j]!.val w).toNat).sum ≤
       (wires.amount.val w).toNat ∧
+    wires.tag.vals w = scheduleTag ((subVec wires.stmt 0 4).vals w)
+      (wires.qty.toList.map fun x => x.val w) ∧
     (subVec wires.stmt 8 4).vals w =
       turboShake1Block32 PanZk.Pool.Pool5Spend.note5Tag
         ((subVec wires.stmt 4 4).vals w ++ [wires.amount.val w] ++ wires.owner.vals w ++
           wires.tag.vals w ++ wires.salt.vals w) 0x1F ∧
     (∀ g < maxRootGoods,
       GoodEscrowValid w wires.qty wires.stmt wires.goodAmounts wires.goodOwners wires.goodSalts
-        wires.tag g) := by
+        wires.tag g) ∧
+    wires.qty.size = 256 ∧
+    (0 < ((List.range totalSlots).map fun j =>
+        (wires.qty[j]!.val w).toNat * (wires.stmt[outlayOff + j]!.val w).toNat).sum ↔
+      ∃ j < totalSlots, 0 < (wires.qty[j]!.val w).toNat ∧
+        0 < (wires.stmt[outlayOff + j]!.val w).toNat) := by
   have hsound : ∀ (p : WVec 4), p.vals w = io →
       (∀ i, i < admitBankBlocks →
         ∀ r ∈ emitTurboShake12OneBlock (slot admitBankBase i), r.Sat w) →
@@ -607,13 +743,15 @@ theorem circuit_sound {io : List (BitVec 64)} {w : Nat → BitVec 64}
         ((List.range totalSlots).map fun j =>
             (wires.qty[j]!.val w).toNat * (wires.stmt[outlayOff + j]!.val w).toNat).sum ≤
           (wires.amount.val w).toNat ∧
+        wires.tag.vals w = scheduleTag ((subVec wires.stmt 0 4).vals w)
+          (wires.qty.toList.map fun x => x.val w) ∧
         (subVec wires.stmt 8 4).vals w =
           turboShake1Block32 PanZk.Pool.Pool5Spend.note5Tag
             ((subVec wires.stmt 4 4).vals w ++ [wires.amount.val w] ++ wires.owner.vals w ++
               wires.tag.vals w ++ wires.salt.vals w) 0x1F ∧
         (∀ g < maxRootGoods,
           GoodEscrowValid w wires.qty wires.stmt wires.goodAmounts wires.goodOwners wires.goodSalts
-            wires.tag g)) := by
+            wires.tag g) ∧ wires.qty.size = 256) := by
     intro p hp hbank
     simp only [relationBodyM, relationPrefixM, bind_assoc, pure_bind]
     apply (allocPrivVec_sound w admitStmtWords).step; intro stmtVec _
@@ -652,10 +790,10 @@ theorem circuit_sound {io : List (BitVec 64)} {w : Nat → BitVec 64}
     apply (assertNonZeroW_sound w vol).step; intro _ hnz
     apply (assertLeW_sound w vol stmtVec.words.toArray[12]!).step; intro _ hcap
     apply (assertLeW_sound w cost amount).step; intro _ hcash
-    apply (⟨fun _ _ => trivial⟩ : SlabSound w (scheduleDigest lots) (fun _ => True)).step
-    intro digest _
+    apply (scheduleDigest_sound w lots).step
+    intro digest hdigest
     apply (turboShake1BlockW_sound w PanZk.Pool.FlowKeeperSettle.flowTagBytes _ 0x1F).step
-    intro tag _
+    intro tag htag
     apply (turboShake1BlockW_sound w PanZk.Pool.Pool5Spend.note5Tag _ 0x1F).step
     intro note hnote
     apply (assertEqVec_sound w (subVec stmtVec.words.toArray 8 4) note).step
@@ -666,13 +804,16 @@ theorem circuit_sound {io : List (BitVec 64)} {w : Nat → BitVec 64}
     intro _ hgoods
     apply (⟨fun _ _ => trivial⟩ : SlabSound w (relationNttM _ one eight twiceU twiceW) (fun _ => True)).step
     intro _ _
-    refine SlabSound.pure w _ ⟨?_, hbounds, ?_, ?_, ?_, ?_, hgoods⟩
+    refine SlabSound.pure w _ ⟨?_, hbounds, ?_, ?_, ?_, ?_, ?_, hgoods, by simp [WVec.len_eq]⟩
     · intro hbb; exact hp.symm.trans (hpEq.trans (hdig hbb))
     · have hpos : (vol.val w).toNat ≠ 0 :=
         fun hz => hnz (BitVec.eq_of_toNat_eq (by simpa using hz))
       exact hvol ▸ Nat.pos_of_ne_zero hpos
     · exact hvol ▸ hcap
     · exact hcost ▸ hcash
+    · dsimp only
+      rw [htag, WVec.vals_append, WVec.vals_append, WVec.vals_ofSingle, hzero, hdigest,
+        scheduleTag, List.append_assoc, show lots.vals w = lots.words.map (fun x => x.val w) from rfl]
     · have hbody : ((subVec stmtVec.words.toArray 4 4 ++w WVec.ofSingle amount ++w owner ++w tag ++w salt).vals w) =
           (subVec stmtVec.words.toArray 4 4).vals w ++ [amount.val w] ++ owner.vals w ++
           tag.vals w ++ salt.vals w := by
@@ -685,7 +826,20 @@ theorem circuit_sound {io : List (BitVec 64)} {w : Nat → BitVec 64}
     simp only [SlabM.run_bind, SlabM.run_pure, allocPubVec, allocPrivVec, allocPrivWord,
       allocBank, SlabSt.empty, admitBankBase, admitStmtWords, paramsOff, sourceBitsOff,
       outlayOff, boundsOff, goodActiveOff, goodCmsOff, goodAssetsOff, maxRootGoods]
-  exact ⟨hmain.1 hbase, hmain.2.1, hmain.2.2.1, hmain.2.2.2.1, hmain.2.2.2.2.1, hmain.2.2.2.2.2.1, hmain.2.2.2.2.2.2⟩
+  obtain ⟨hio, hbounds, hvol, hcap, hcost, htag, hnote, hgoods, hlen⟩ := hmain
+  exact ⟨hio hbase, hbounds, hvol, hcap, hcost, htag, hnote, hgoods, hlen,
+    cost_positive_iff _ _ _⟩
+
+/-- Even if the same tag wires occur in the cash and goods commitments,
+a tag different from the one computed from the lots cannot pass. -/
+#tooth wrong_schedule_tag_refused :
+    ∀ {io : List (BitVec 64)} {w : Nat → BitVec 64},
+      let wires := Dsig.Compiler.SlabHashBank.wiresOf 4 relationBodyM
+      wires.tag.vals w ≠ scheduleTag ((subVec wires.stmt 0 4).vals w)
+          (wires.qty.toList.map fun x => x.val w) →
+        ¬ circuit.Sat io w := by
+  intro io w wires bad sat
+  exact bad (circuit_sound sat).2.2.2.2.2.1
 
 /-- Compact `runOkFast`-verified harness covering every gadget used in `RootFlowAdmission`:
     `SlabHashBank` statement commitment, `bitMaskW`, `mulNoOverflowW`, `Dealer.residue`
@@ -722,6 +876,7 @@ def gadgetHarnessCircuit : SlabCircuit :=
 
 #assert_std_axioms bitMaskW_sound slotBoundsAndOutlayW_sound sourceGoodAccumW_sound
   assertMaskedEq4W_sound checkGoodEscrowW_sound checkAllGoodEscrowsW_sound
+  scheduleDigest_sound cost_positive_iff wrong_schedule_tag_refused
   relationPrefixM_noPub relationNttM_noPub relationBodyM_noPub circuit_sound
 
 end PanZk.Pool.RootFlowAdmission
