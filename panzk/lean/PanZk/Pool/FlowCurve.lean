@@ -1108,7 +1108,7 @@ structure FlowOrderNttSat
     wDecomp = crtAdd (crtAdd (crtIntt256 (crtDot4 bAggHat rHat)) (encodeIntPoly e2Tilde))
                      (encodeScaledSchedule sched)
 
-private theorem crtDot4_add_right (u v1 v2 : CrtVec4) :
+theorem crtDot4_add_right (u v1 v2 : CrtVec4) :
     crtDot4 u (fun k => crtAdd (v1 k) (v2 k)) = crtAdd (crtDot4 u v1) (crtDot4 u v2) := by
   funext idx
   unfold crtDot4 crtAdd crtPointwiseMul
@@ -1759,6 +1759,7 @@ theorem batch_hint_pad_view_hiding_bijection (su0 su1 : CrtPoly) :
   crtNtt256_crtIntt256
   crtNtt256_add
   crtIntt256_add
+  crtDot4_add_right
   crtDot4_matVec_eq_transpose
   flowOrderNttSat_sound
   encodeScaledSchedule_sum_linear

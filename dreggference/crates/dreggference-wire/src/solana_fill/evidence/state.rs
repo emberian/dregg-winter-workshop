@@ -61,6 +61,16 @@ pub fn storage_word(state: &Word, account: &[u8; 20], slot: &Word, account_proof
     Ok(word)
 }
 
+/// The hash of the code of `account` under the state root `state`, by the nodes `eth_getProof` gives. An account that is not there has none.
+pub fn code_hash(state: &Word, account: &[u8; 20], proof: &[Vec<u8>]) -> Check<Word> {
+    if proof.len() > 65 {
+        return Err("a proof longer than a path");
+    }
+    let leaf = lookup(*state, &keccak256_hash(account), &nodes(proof))?.ok_or("no such account")?;
+    let [_, _, _, code] = Item::parse(leaf)?.fields()?;
+    array(code.bytes()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

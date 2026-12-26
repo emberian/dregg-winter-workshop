@@ -279,6 +279,25 @@ fn lookup<'a>(root: Word, key: &[u8], proof: &[Item<'a>]) -> Check<Option<&'a [u
     Ok(value)
 }
 
+/// The number of fields in a block header of the chain `id`, and whether a block may have its parent's timestamp.
+/// Base and Robinhood Chain make several blocks a second, and a header of Nitro ends with its base fee
+/// (Lean `Finality.RollupL2Bridge.l2Block`, `child`).
+fn header_rule(id: u64) -> (usize, bool) {
+    match id {
+        4_663 | 46_630 => (16, true),
+        8_453 | 84_532 => (21, true),
+        _ => (21, false),
+    }
+}
+
+fn header_fields(bytes: &[u8], count: usize) -> Check<Vec<Item<'_>>> {
+    let h = Item::parse(bytes)?.items(count)?;
+    if h.len() != count {
+        return Err("wrong arity");
+    }
+    Ok(h)
+}
+
 struct Context {
     lane: SolanaFillLane,
     order: SolanaOpenOrder,
@@ -302,7 +321,7 @@ fn context(
     if keccak256_hash(bytes) != pin.block_hash {
         return Err("untrusted header");
     }
-    let h = Item::parse(bytes)?.fields::<21>()?;
+    let h = header_fields(bytes, header_rule(pin.chain_id).0)?;
     let timestamp = integer(h[11].bytes()?)?;
     let value = lookup(
         array(h[3].bytes()?)?,
@@ -438,9 +457,10 @@ fn parent(ctx: &Context, header: Item) -> Check<(Word, u64)> {
     if keccak256_hash(bytes) != ctx.parent {
         return Err("wrong parent header");
     }
-    let fields = Item::parse(bytes)?.fields::<21>()?;
+    let (count, one_second) = header_rule(ctx.lane.chain_id);
+    let fields = header_fields(bytes, count)?;
     let time = integer(fields[11].bytes()?)?;
-    if time >= ctx.timestamp || integer(fields[8].bytes()?)?.checked_add(1) != Some(ctx.height) {
+    if time > ctx.timestamp || time == ctx.timestamp && !one_second || integer(fields[8].bytes()?)?.checked_add(1) != Some(ctx.height) {
         return Err("unordered headers");
     }
     Ok((array(fields[5].bytes()?)?, time))
