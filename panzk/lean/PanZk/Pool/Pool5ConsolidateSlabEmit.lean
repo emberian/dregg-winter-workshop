@@ -3,7 +3,7 @@ import PanZk.Pool.Pool5SpendSlabEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 
 /-!
-# `8-to-1` `DRGPOOL5` Dust Consolidation Circuit in Zero-Offset `SlabDsl` (`SlabM`)
+# `2/4/8-to-1` `DRGPOOL5` Dust Consolidation Circuit in Zero-Offset `SlabDsl` (`SlabM`)
 
 The specification, the `SlabM` circuit, its `WPRG` v1 emitter, its soundness proof and teeth for
 consolidating up to `8` active `135 B` `DRGPOOL5` notes sharing
@@ -17,7 +17,10 @@ standard output note** owned by the same `sk_spend` under a fresh `out_guard_roo
    enabling diversified ML-KEM wallets to consolidate up to `8` notes received at distinct addresses
    into a fresh unlinkable address while proving every input and the output share `sk_spend`
    (`14,857` total words at `d = 2`, fitting inside `word_vars = 14`).
-2. **Masked Active Input Slots (`en_0 .. en_7`):**
+2. **Specialized widths:** The statement always carries eight nullifiers. A width of two or four
+   forces every remaining slot to have a zero opening and zero nullifier without allocating its
+   hashes. The eight-slot key and the depth-two WPRG keep their original layout.
+3. **Masked Active Input Slots (`en_0 .. en_7`):**
    * Each slot `i ∈ {0..7}` carries a certified boolean mask `en_i ∈ {0, allOnes}`.
    * When active (`en_i = allOnes`): enforces `asset_i = txAsset`, authenticates the `135 B` note
      `cmIn_i = note5Commit(asset_i, amt_i, owner_root_i, appTag_i, salt_i)` at exact leaf index
@@ -25,7 +28,7 @@ standard output note** owned by the same `sk_spend` under a fresh `out_guard_roo
      `nf_i = note5Nullifier(skSpend, cmIn_i, leafIdx_i, poolScope)`, and contributes `eff_i = amt_i`.
    * When inactive (`en_i = 0`, dummy padding slot): contributes `eff_i = 0` and forces
      `nf_i = [0, 0, 0, 0]`, cleanly authenticating unused slots without burning any real nullifier.
-3. **Overflow-Free `8`-Way Natural-Number Sum & Single Consolidated `135 B` Output Note:**
+4. **Overflow-Free `8`-Way Natural-Number Sum & Single Consolidated `135 B` Output Note:**
    Balanced tree of `7` `assertAddNoOverflowW` (`addNoOverflowW`) constraints enforces
    `totalAmt.toNat = ∑_{i=0}^7 eff_i.toNat < 2 ^ 64` (zero 64-bit wraparound) and binds
    `cmOut = note5Commit(txAsset, totalAmt, out_owner_root, [0, 0, 0, 0], outSalt)`.
@@ -343,22 +346,52 @@ def consolidateInputW (d : Nat)
       s.pubIoRev := by
   simp [consolidateInputW, foldRangeM_pubIoRev]
 
+/-- The three verifier keys share one public statement layout. -/
+inductive ConsolidateWidth where
+  | two | four | eight
+
+def ConsolidateWidth.capacity : ConsolidateWidth → Nat
+  | .two => 2
+  | .four => 4
+  | .eight => 8
+
+/-- Slots beyond the chosen width keep a zero opening in the trace. Their enable and
+effective amount are the same constrained zero word. No one-block calls are allocated. -/
+def consolidateSlot (d : Nat) (width : ConsolidateWidth) (k : Nat)
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) : SlabM (WWord × WWord) :=
+  if k < width.capacity then
+    consolidateInputW d poolRoot poolScope skSpend pkPrf txAsset pubNf
+  else do
+    let en ← allocPrivWord
+    let rest ← allocPrivVec 17
+    assertZeroVec (WVec.ofSingle en)
+    assertZeroVec rest
+    assertZeroVec pubNf
+    return (en, en)
+
+@[simp] theorem consolidateSlot_pubIoRev (d : Nat) (width : ConsolidateWidth) (k : Nat)
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) (s : SlabSt) :
+    ((consolidateSlot d width k poolRoot poolScope skSpend pkPrf txAsset pubNf).run s).2.pubIoRev =
+      s.pubIoRev := by
+  unfold consolidateSlot
+  split <;> simp
+
 /-- Private body of the `8-to-1` `DRGPOOL5` dust consolidation circuit at 4-ary tree depth `d`. -/
-def pool5ConsolidateBody (d : Nat) (pub : Pool5ConsolidatePubWires) :
+def pool5ConsolidateBody (d : Nat) (width : ConsolidateWidth) (pub : Pool5ConsolidatePubWires) :
     SlabM Pool5ConsolidatePubWires := do
   -- 1. Shared private spend key and single consolidation asset:
   let skSpend ← allocPrivVec 4
   let txAsset ← allocPrivVec 4
   let pkPrf   ← turboShake1BlockW pk5Tag skSpend poolDomain
   -- 2. Eight masked input slots sharing `(skSpend, txAsset)` with per-slot diversified `guardRoot`:
-  let (en0, e0) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf0
-  let (en1, e1) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf1
-  let (en2, e2) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf2
-  let (en3, e3) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf3
-  let (en4, e4) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf4
-  let (en5, e5) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf5
-  let (en6, e6) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf6
-  let (en7, e7) ← consolidateInputW d pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf7
+  let (en0, e0) ← consolidateSlot d width 0 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf0
+  let (en1, e1) ← consolidateSlot d width 1 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf1
+  let (en2, e2) ← consolidateSlot d width 2 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf2
+  let (en3, e3) ← consolidateSlot d width 3 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf3
+  let (en4, e4) ← consolidateSlot d width 4 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf4
+  let (en5, e5) ← consolidateSlot d width 5 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf5
+  let (en6, e6) ← consolidateSlot d width 6 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf6
+  let (en7, e7) ← consolidateSlot d width 7 pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf7
   -- 3. Balanced overflow-free 8-way addition tree (`0` 64-bit wraparound):
   let s01      ← addNoOverflowW e0 e1
   let s23      ← addNoOverflowW e2 e3
@@ -382,22 +415,22 @@ def pool5ConsolidateBody (d : Nat) (pub : Pool5ConsolidatePubWires) :
      (en4, pub.nf4), (en5, pub.nf5), (en6, pub.nf6), (en7, pub.nf7)]
   return pub
 
-theorem pool5ConsolidateBody_pubIoRev (d : Nat) (pub : Pool5ConsolidatePubWires) (s : SlabSt) :
-    ((pool5ConsolidateBody d pub).run s).2.pubIoRev = s.pubIoRev := by
+theorem pool5ConsolidateBody_pubIoRev (d : Nat) (width : ConsolidateWidth) (pub : Pool5ConsolidatePubWires) (s : SlabSt) :
+    ((pool5ConsolidateBody d width pub).run s).2.pubIoRev = s.pubIoRev := by
   simp [pool5ConsolidateBody]
 
-theorem pool5ConsolidateBody_fst (d : Nat) (pub : Pool5ConsolidatePubWires) (s : SlabSt) :
-    ((pool5ConsolidateBody d pub).run s).1 = pub := by
+theorem pool5ConsolidateBody_fst (d : Nat) (width : ConsolidateWidth) (pub : Pool5ConsolidatePubWires) (s : SlabSt) :
+    ((pool5ConsolidateBody d width pub).run s).1 = pub := by
   simp [pool5ConsolidateBody]
 
 /-- Complete `SlabM` program for `8-to-1` `DRGPOOL5` dust consolidation. -/
-def pool5ConsolidateM (d : Nat) : SlabM Pool5ConsolidatePubWires := do
+def pool5ConsolidateM (d : Nat) (width : ConsolidateWidth) : SlabM Pool5ConsolidatePubWires := do
   let pub ← allocPool5ConsolidatePub
-  pool5ConsolidateBody d pub
+  pool5ConsolidateBody d width pub
 
 /-- Compiled `SlabCircuit` for `8-to-1` `DRGPOOL5` dust consolidation at 4-ary tree depth `d`. -/
-def pool5ConsolidateCircuit (d : Nat) : SlabCircuit :=
-  SlabM.build (pool5ConsolidateM d)
+def pool5ConsolidateCircuit (d : Nat) (width : ConsolidateWidth := .eight) : SlabCircuit :=
+  SlabM.build (pool5ConsolidateM d width)
 
 /-! ## 3. Compositional `SlabM` Soundness Proof (Zero Hardcoded Word Indices) -/
 
@@ -551,39 +584,94 @@ theorem consolidateInputW_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d 
       fun h => Bool.noConfusion h, fun _ => qEn.symm.trans hOn, qGuard, qAsset, qAmt, qApp, qSalt,
       qLeaf⟩
 
-/-- First word of input slot `k`'s gadget when the body runs from a state whose next free word is
-`b`: past the shared `skSpend`, `txAsset` (`8` words), the `pkPrf` hash (`325` words) and `k`
-earlier slots (`consolidateInputW_adv`). -/
-def consInBase (b d k : Nat) : Nat := b + 333 + k * (994 + 345 * d)
+/-- Trace size for an enabled-capable slot or a forced-zero opening. -/
+def slotWords (d : Nat) (width : ConsolidateWidth) (k : Nat) : Nat :=
+  if k < width.capacity then 994 + 345 * d else 18
+
+theorem consolidateSlot_adv (d : Nat) (width : ConsolidateWidth) (k : Nat)
+    (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4) :
+    Adv (consolidateSlot d width k poolRoot poolScope skSpend pkPrf txAsset pubNf)
+      (slotWords d width k) := by
+  unfold consolidateSlot slotWords
+  split
+  · exact consolidateInputW_adv _ _ _ _ _ _ _
+  · intro s; rfl
+
+/-- The selected circuit has the original input semantics, and no slot beyond its width
+can contribute an amount or nullifier. Even a padded opening is read from the trace. -/
+theorem consolidateSlot_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+    (width : ConsolidateWidth) (k : Nat) (poolRoot poolScope skSpend pkPrf txAsset pubNf : WVec 4)
+    (hPk : pkPrf.vals w = pkPrf5 (skSpend.vals w)) (s : SlabSt) :
+    SlabSoundAt w s (consolidateSlot d width k poolRoot poolScope skSpend pkPrf txAsset pubNf)
+      (fun res => ∃ v : ValidConsolidateInput d
+        (poolRoot.vals w) (poolScope.vals w) (skSpend.vals w)
+        (txAsset.vals w) (pubNf.vals w) (res.2.val w),
+        decide (res.1.val w = BitVec.allOnes 64) = v.active ∧ ConsInputAt w s.nextWord v ∧
+        (width.capacity ≤ k → v.active = false)) := by
+  unfold consolidateSlot
+  split
+  · rename_i hk
+    intro h
+    obtain ⟨v, ha, hp⟩ := consolidateInputW_soundAt w d hd _ _ _ _ _ _ hPk s h
+    exact ⟨v, ha, hp, fun hn => False.elim (Nat.not_le_of_gt hk hn)⟩
+  · refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun en s1 e1 _ => ?_
+    refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 17) s1) fun rest s2 e2 _ => ?_
+    apply SlabSound.at
+    apply (assertZeroVec_sound w (WVec.ofSingle en)).step; intro _ he
+    apply (assertZeroVec_sound w rest).step; intro _ hr
+    apply (assertZeroVec_sound w pubNf).step; intro _ hn
+    apply SlabSound.pure
+    have hen : en.val w = 0#64 := by simpa using he
+    obtain ⟨pe, m1⟩ := allocPrivWord_run e1
+    have he0 : w s.nextWord = 0#64 := by rw [pe] at hen; exact hen
+    rw [(allocPrivVec_run w e2).1, m1] at hr
+    have hleaf : w (s.nextWord + 17) = 0#64 :=
+      Option.some.inj (congrArg (fun xs => xs[16]?) hr)
+    have hlt : (w (s.nextWord + 17)).toNat < 4 ^ d := by
+      rw [hleaf]; exact Nat.pow_pos (by decide)
+    exact ⟨⟨false, wordsAt w (s.nextWord + 1) 4, wordsAt w (s.nextWord + 5) 4,
+      w (s.nextWord + 9), wordsAt w (s.nextWord + 10) 4, wordsAt w (s.nextWord + 14) 3,
+      w (s.nextWord + 17), by simp, by simp, by simp, by simp, hlt, hen,
+      (fun h => nomatch h), (fun h => nomatch h), (fun h => nomatch h), fun _ => hn,
+      fun h => nomatch h⟩, by simp [hen],
+      ⟨fun _ => he0, fun h => Bool.noConfusion h, rfl, rfl, rfl, rfl, rfl, rfl⟩, fun _ => rfl⟩
+
+/-- First word of slot k after the key, asset and public-key hash. -/
+def consInBase (b d : Nat) (width : ConsolidateWidth) : Nat → Nat
+  | 0 => b + 333
+  | k + 1 => consInBase b d width k + slotWords d width k
 
 /-- The consolidation's openings `V` are the trace's own words from the body's first word `b`:
 `skSpend` words `b ..< b + 4`, `txAsset` `b + 4 ..< b + 8`, input slot `k`'s opening from
-`consInBase b d k` (`ConsInputAt`), `outGuardRoot` after the eight slots and seven sum words, and
+`consInBase b d width k` (`ConsInputAt`), `outGuardRoot` after the eight slots and seven sum words, and
 `outSalt` after `outOwnerRoot` and `outAppTag`. -/
-def ConsolidateOpeningAt (w : Nat → BitVec 64) (b : Nat) {d : Nat}
+def ConsolidateOpeningAt (w : Nat → BitVec 64) (b : Nat) (width : ConsolidateWidth) {d : Nat}
     {poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut : List (BitVec 64)}
     (V : ValidPool5Consolidate d poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut) :
     Prop :=
   V.skSpend = wordsAt w b 4 ∧ V.txAsset = wordsAt w (b + 4) 4 ∧
-  ConsInputAt w (consInBase b d 0) V.in0 ∧ ConsInputAt w (consInBase b d 1) V.in1 ∧
-  ConsInputAt w (consInBase b d 2) V.in2 ∧ ConsInputAt w (consInBase b d 3) V.in3 ∧
-  ConsInputAt w (consInBase b d 4) V.in4 ∧ ConsInputAt w (consInBase b d 5) V.in5 ∧
-  ConsInputAt w (consInBase b d 6) V.in6 ∧ ConsInputAt w (consInBase b d 7) V.in7 ∧
-  V.outGuardRoot = wordsAt w (consInBase b d 8 + 7) 4 ∧
-  V.outSalt = wordsAt w (consInBase b d 8 + 340) 3
+  ConsInputAt w (consInBase b d width 0) V.in0 ∧ ConsInputAt w (consInBase b d width 1) V.in1 ∧
+  ConsInputAt w (consInBase b d width 2) V.in2 ∧ ConsInputAt w (consInBase b d width 3) V.in3 ∧
+  ConsInputAt w (consInBase b d width 4) V.in4 ∧ ConsInputAt w (consInBase b d width 5) V.in5 ∧
+  ConsInputAt w (consInBase b d width 6) V.in6 ∧ ConsInputAt w (consInBase b d width 7) V.in7 ∧
+  V.outGuardRoot = wordsAt w (consInBase b d width 8 + 7) 4 ∧
+  V.outSalt = wordsAt w (consInBase b d width 8 + 340) 3 ∧
+  (width.capacity ≤ 2 → V.in2.active = false) ∧ (width.capacity ≤ 3 → V.in3.active = false) ∧
+  (width.capacity ≤ 4 → V.in4.active = false) ∧ (width.capacity ≤ 5 → V.in5.active = false) ∧
+  (width.capacity ≤ 6 → V.in6.active = false) ∧ (width.capacity ≤ 7 → V.in7.active = false)
 
 /-- Body soundness from the entry state `s`: a valid consolidation whose openings are the trace's
 own words from `s.nextWord` (`ConsolidateOpeningAt`). -/
-theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+theorem pool5ConsolidateBody_soundAt (width : ConsolidateWidth) (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
     (pub : Pool5ConsolidatePubWires) (s : SlabSt) :
-    SlabSoundAt w s (pool5ConsolidateBody d pub)
+    SlabSoundAt w s (pool5ConsolidateBody d width pub)
       (fun out => out = pub ∧
         ∃ V : ValidPool5Consolidate d
           (pub.poolRoot.vals w) (pub.poolScope.vals w)
           (pub.nf0.vals w) (pub.nf1.vals w) (pub.nf2.vals w) (pub.nf3.vals w)
           (pub.nf4.vals w) (pub.nf5.vals w) (pub.nf6.vals w) (pub.nf7.vals w)
           (pub.cmOut.vals w),
-          ConsolidateOpeningAt w s.nextWord V) := by
+          ConsolidateOpeningAt w s.nextWord width V) := by
   unfold pool5ConsolidateBody
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s) fun skSpend s1 E1 _ => ?_
   refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s1) fun txAsset s2 E2 _ => ?_
@@ -591,29 +679,29 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
     fun pkPrf s3 E3 hPk => ?_
   have hPkEq : pkPrf.vals w = pkPrf5 (skSpend.vals w) := by
     simpa [turboShake1Block32_eq_hash32Lo, pkPrf5] using hPk
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf0 hPkEq s3) fun r0 s4 E4 ⟨v0, ha0, hp0⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 0
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf0 hPkEq s3) fun r0 s4 E4 ⟨v0, ha0, hp0, _⟩ => ?_
   obtain ⟨en0, e0⟩ := r0
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf1 hPkEq s4) fun r1 s5 E5 ⟨v1, ha1, hp1⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 1
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf1 hPkEq s4) fun r1 s5 E5 ⟨v1, ha1, hp1, _⟩ => ?_
   obtain ⟨en1, e1⟩ := r1
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf2 hPkEq s5) fun r2 s6 E6 ⟨v2, ha2, hp2⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 2
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf2 hPkEq s5) fun r2 s6 E6 ⟨v2, ha2, hp2, hc2⟩ => ?_
   obtain ⟨en2, e2⟩ := r2
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf3 hPkEq s6) fun r3 s7 E7 ⟨v3, ha3, hp3⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 3
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf3 hPkEq s6) fun r3 s7 E7 ⟨v3, ha3, hp3, hc3⟩ => ?_
   obtain ⟨en3, e3⟩ := r3
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf4 hPkEq s7) fun r4 s8 E8 ⟨v4, ha4, hp4⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 4
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf4 hPkEq s7) fun r4 s8 E8 ⟨v4, ha4, hp4, hc4⟩ => ?_
   obtain ⟨en4, e4⟩ := r4
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf5 hPkEq s8) fun r5 s9 E9 ⟨v5, ha5, hp5⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 5
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf5 hPkEq s8) fun r5 s9 E9 ⟨v5, ha5, hp5, hc5⟩ => ?_
   obtain ⟨en5, e5⟩ := r5
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf6 hPkEq s9) fun r6 s10 E10 ⟨v6, ha6, hp6⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 6
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf6 hPkEq s9) fun r6 s10 E10 ⟨v6, ha6, hp6, hc6⟩ => ?_
   obtain ⟨en6, e6⟩ := r6
-  refine SlabSoundAt.bind (consolidateInputW_soundAt w d hd pub.poolRoot pub.poolScope skSpend
-    pkPrf txAsset pub.nf7 hPkEq s10) fun r7 s11 E11 ⟨v7, ha7, hp7⟩ => ?_
+  refine SlabSoundAt.bind (consolidateSlot_soundAt w d hd width 7
+    pub.poolRoot pub.poolScope skSpend pkPrf txAsset pub.nf7 hPkEq s10) fun r7 s11 E11 ⟨v7, ha7, hp7, hc7⟩ => ?_
   obtain ⟨en7, e7⟩ := r7
   refine SlabSoundAt.bind (SlabSound.at (addNoOverflowW_sound w e0 e1) s11)
     fun s01 s12 E12 h01 => ?_
@@ -640,15 +728,15 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
   obtain ⟨pSk, m1⟩ := allocPrivVec_run w E1
   obtain ⟨pTx, m2⟩ := allocPrivVec_run w E2
   have n3 := (turboShake1BlockW_adv pk5Tag skSpend poolDomain).of_run E3
-  have hIn := consolidateInputW_adv d pub.poolRoot pub.poolScope skSpend pkPrf txAsset
-  have n4 := (hIn pub.nf0).of_run E4
-  have n5 := (hIn pub.nf1).of_run E5
-  have n6 := (hIn pub.nf2).of_run E6
-  have n7 := (hIn pub.nf3).of_run E7
-  have n8 := (hIn pub.nf4).of_run E8
-  have n9 := (hIn pub.nf5).of_run E9
-  have n10 := (hIn pub.nf6).of_run E10
-  have n11 := (hIn pub.nf7).of_run E11
+  have hIn := fun k => consolidateSlot_adv d width k pub.poolRoot pub.poolScope skSpend pkPrf txAsset
+  have n4 := (hIn 0 pub.nf0).of_run E4
+  have n5 := (hIn 1 pub.nf1).of_run E5
+  have n6 := (hIn 2 pub.nf2).of_run E6
+  have n7 := (hIn 3 pub.nf3).of_run E7
+  have n8 := (hIn 4 pub.nf4).of_run E8
+  have n9 := (hIn 5 pub.nf5).of_run E9
+  have n10 := (hIn 6 pub.nf6).of_run E10
+  have n11 := (hIn 7 pub.nf7).of_run E11
   have n12 : s12.nextWord = s11.nextWord + 1 := congrArg (fun p => p.2.nextWord) E12
   have n13 : s13.nextWord = s12.nextWord + 1 := congrArg (fun p => p.2.nextWord) E13
   have n14 : s14.nextWord = s13.nextWord + 1 := congrArg (fun p => p.2.nextWord) E14
@@ -663,18 +751,18 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
   obtain ⟨pOutSalt, -⟩ := allocPrivVec_run w E23
   have qSk : skSpend.vals w = wordsAt w s.nextWord 4 := pSk
   have qTx : txAsset.vals w = wordsAt w (s.nextWord + 4) 4 := by rw [pTx, m1]
-  have b0 : s3.nextWord = consInBase s.nextWord d 0 := by unfold consInBase; omega
-  have b1 : s4.nextWord = consInBase s.nextWord d 1 := by unfold consInBase; omega
-  have b2 : s5.nextWord = consInBase s.nextWord d 2 := by unfold consInBase; omega
-  have b3 : s6.nextWord = consInBase s.nextWord d 3 := by unfold consInBase; omega
-  have b4 : s7.nextWord = consInBase s.nextWord d 4 := by unfold consInBase; omega
-  have b5 : s8.nextWord = consInBase s.nextWord d 5 := by unfold consInBase; omega
-  have b6 : s9.nextWord = consInBase s.nextWord d 6 := by unfold consInBase; omega
-  have b7 : s10.nextWord = consInBase s.nextWord d 7 := by unfold consInBase; omega
-  have qOutGuard : outGuardRoot.vals w = wordsAt w (consInBase s.nextWord d 8 + 7) 4 := by
-    rw [pOutGuard, show s18.nextWord = consInBase s.nextWord d 8 + 7 by unfold consInBase; omega]
-  have qOutSalt : outSalt.vals w = wordsAt w (consInBase s.nextWord d 8 + 340) 3 := by
-    rw [pOutSalt, show s22.nextWord = consInBase s.nextWord d 8 + 340 by unfold consInBase; omega]
+  have b0 : s3.nextWord = consInBase s.nextWord d width 0 := by simp only [consInBase]; omega
+  have b1 : s4.nextWord = consInBase s.nextWord d width 1 := by simp only [consInBase]; omega
+  have b2 : s5.nextWord = consInBase s.nextWord d width 2 := by simp only [consInBase]; omega
+  have b3 : s6.nextWord = consInBase s.nextWord d width 3 := by simp only [consInBase]; omega
+  have b4 : s7.nextWord = consInBase s.nextWord d width 4 := by simp only [consInBase]; omega
+  have b5 : s8.nextWord = consInBase s.nextWord d width 5 := by simp only [consInBase]; omega
+  have b6 : s9.nextWord = consInBase s.nextWord d width 6 := by simp only [consInBase]; omega
+  have b7 : s10.nextWord = consInBase s.nextWord d width 7 := by simp only [consInBase]; omega
+  have qOutGuard : outGuardRoot.vals w = wordsAt w (consInBase s.nextWord d width 8 + 7) 4 := by
+    rw [pOutGuard, show s18.nextWord = consInBase s.nextWord d width 8 + 7 by simp only [consInBase]; omega]
+  have qOutSalt : outSalt.vals w = wordsAt w (consInBase s.nextWord d width 8 + 340) 3 := by
+    rw [pOutSalt, show s22.nextWord = consInBase s.nextWord d width 8 + 340 by simp only [consInBase]; omega]
   rw [b0] at hp0
   rw [b1] at hp1
   rw [b2] at hp2
@@ -711,7 +799,8 @@ theorem pool5ConsolidateBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 *
     totalAmt.val w, outGuardRoot.vals w, outSalt.vals w,
     skSpend.vals_length w, txAsset.vals_length w, outGuardRoot.vals_length w, outSalt.vals_length w,
     v0, v1, v2, v3, v4, v5, v6, v7, hSum, hOutEq, hPair⟩,
-    qSk, qTx, hp0, hp1, hp2, hp3, hp4, hp5, hp6, hp7, qOutGuard, qOutSalt⟩
+    qSk, qTx, hp0, hp1, hp2, hp3, hp4, hp5, hp6, hp7, qOutGuard, qOutSalt,
+    hc2, hc3, hc4, hc5, hc6, hc7⟩
 
 /-- The public handles of `pool5ConsolidateM` and the state its body starts from (after the `48`
 public words). -/
@@ -722,24 +811,24 @@ def consBodyEntry : SlabSt := (allocPool5ConsolidatePub.run SlabSt.empty).2
 theorem consBodyEntry_nextWord : consBodyEntry.nextWord = 48 := rfl
 
 /-- The program's public words are the statement: `SlabSoundPub` with no private claim. -/
-theorem pool5ConsolidateM_pubSound (w : Nat → BitVec 64) (d : Nat) :
-    SlabSoundPub w (pool5ConsolidateM d) (fun out => out.toPubIo w) (fun _ => True) := by
+theorem pool5ConsolidateM_pubSound (width : ConsolidateWidth) (w : Nat → BitVec 64) (d : Nat) :
+    SlabSoundPub w (pool5ConsolidateM d width) (fun out => out.toPubIo w) (fun _ => True) := by
   unfold pool5ConsolidateM
   exact (allocPool5ConsolidatePub_pubSound w).then_priv
-    (fun pub s => pool5ConsolidateBody_pubIoRev d pub s)
+    (fun pub s => pool5ConsolidateBody_pubIoRev d width pub s)
     (fun pub s => by rw [pool5ConsolidateBody_fst])
     (fun _ _ => ⟨fun _ _ => trivial⟩)
 
 /-- The whole program from the empty state: a valid consolidation whose openings are the trace's
 words from `48` (`ConsolidateOpeningAt`). -/
-theorem pool5ConsolidateM_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64) :
-    SlabSoundAt w SlabSt.empty (pool5ConsolidateM d)
+theorem pool5ConsolidateM_soundAt (width : ConsolidateWidth) (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64) :
+    SlabSoundAt w SlabSt.empty (pool5ConsolidateM d width)
       (fun out => ∃ V : ValidPool5Consolidate d
         (out.poolRoot.vals w) (out.poolScope.vals w)
         (out.nf0.vals w) (out.nf1.vals w) (out.nf2.vals w) (out.nf3.vals w)
         (out.nf4.vals w) (out.nf5.vals w) (out.nf6.vals w) (out.nf7.vals w)
         (out.cmOut.vals w),
-        ConsolidateOpeningAt w 48 V) := by
+        ConsolidateOpeningAt w 48 width V) := by
   unfold pool5ConsolidateM
   refine SlabSoundAt.bind (SlabSound.at (allocPool5ConsolidatePub_pubSound w).sound SlabSt.empty)
     fun pub s e _ => ?_
@@ -747,33 +836,33 @@ theorem pool5ConsolidateM_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d 
   have hs : s = consBodyEntry := congrArg Prod.snd e
   subst hpub hs
   intro hrows
-  obtain ⟨hout, V, hV⟩ := pool5ConsolidateBody_soundAt w d hd consPub consBodyEntry hrows
+  obtain ⟨hout, V, hV⟩ := pool5ConsolidateBody_soundAt width w d hd consPub consBodyEntry hrows
   rw [hout]
   rw [consBodyEntry_nextWord] at hV
   exact ⟨V, hV⟩
 
 /-- **Circuit Soundness (no hash assumption):**
-Every satisfying trace of `pool5ConsolidateCircuit d` (`2 * d < 64`) yields a
-`ValidPool5Consolidate` over shared `(txAsset, ownerRoot)` with overflow-free 8-way sum, whose
-openings are the trace's own words from word `48` (`ConsolidateOpeningAt`): the shared key, guard
-root and asset at `48 ..< 60`, input slot `k` from `consInBase 48 d k`, the output salt after the
+Every satisfying trace of `pool5ConsolidateCircuit d width` (`2 * d < 64`) yields a
+`ValidPool5Consolidate` over shared `(txAsset, skSpend)` with overflow-free 8-way sum, whose
+openings are the trace's own words from word `48` (`ConsolidateOpeningAt`): the shared key and
+asset at `48 ..< 56`, input slot `k` from `consInBase 48 d width k`, the output salt after the
 slots. -/
-theorem pool5ConsolidateCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+theorem pool5ConsolidateCircuit_sat_implies_valid (width : ConsolidateWidth) (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut binding : List (BitVec 64))
     (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
     (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4) (hNf2 : nf2.length = 4) (hNf3 : nf3.length = 4)
     (hNf4 : nf4.length = 4) (hNf5 : nf5.length = 4) (hNf6 : nf6.length = 4) (hNf7 : nf7.length = 4)
     (hCmOut : cmOut.length = 4) (_hBind : binding.length = 4)
     (w : Nat → BitVec 64)
-    (hsat : (pool5ConsolidateCircuit d).Sat
+    (hsat : (pool5ConsolidateCircuit d width).Sat
       (poolRoot ++ poolScope ++ nf0 ++ nf1 ++ nf2 ++ nf3 ++ nf4 ++ nf5 ++ nf6 ++ nf7 ++
         cmOut ++ binding) w) :
     ∃ V : ValidPool5Consolidate d poolRoot poolScope
       nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut,
-      ConsolidateOpeningAt w 48 V := by
-  obtain ⟨hio, -⟩ := SlabM.run_sound (pool5ConsolidateM_pubSound w d) hsat
-  have hValid := SlabM.run_soundAt (pool5ConsolidateM_soundAt w d hd) hsat
-  let out := ((pool5ConsolidateM d).run SlabSt.empty).1
+      ConsolidateOpeningAt w 48 width V := by
+  obtain ⟨hio, -⟩ := SlabM.run_sound (pool5ConsolidateM_pubSound width w d) hsat
+  have hValid := SlabM.run_soundAt (pool5ConsolidateM_soundAt width w d hd) hsat
+  let out := ((pool5ConsolidateM d width).run SlabSt.empty).1
   change _ = out.toPubIo w at hio
   unfold Pool5ConsolidatePubWires.toPubIo at hio
   obtain ⟨h10, _⟩ := List.append_inj hio
@@ -834,14 +923,15 @@ theorem validConsolidateInput_extract_slot (d : Nat) (leaves : Pool)
 
 /-- **`pool5ConsolidateCircuit_sound` (`8-to-1` `DRGPOOL5` Pool Soundness):**
 Against any pool `leaves` with root `pool5Root d leaves`, a satisfying trace of
-`pool5ConsolidateCircuit d` yields a `ValidPool5Consolidate` where every active input slot `0..7`
+`pool5ConsolidateCircuit d width` yields a `ValidPool5Consolidate` where every active input slot `0..7`
 is `SlotResolved` at its own `leafIdx < 4 ^ d` sharing `(skSpend, txAsset)` under its own
 diversified `guardRoot` (the slot holds the input's commitment, or that commitment is the empty
 leaf, or a path from it reaches the root at its index and every such path, the trace's own
 included, has two colliding node calls), dummy slots contribute `0` with zero nullifiers, and
 `cmOut` commits to their exact overflow-free sum under `outGuardRoot`.
-Every opening is the trace's own words (`ConsolidateOpeningAt w 48`). -/
-theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
+Every opening is the trace's own words (`ConsolidateOpeningAt w 48 width`), and the slots
+from `width.capacity` through slot seven are all forced inactive. -/
+theorem pool5ConsolidateCircuit_sound (width : ConsolidateWidth) (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
     (poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut binding : List (BitVec 64))
     (hScope : poolScope.length = 4)
@@ -849,12 +939,12 @@ theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool
     (hNf4 : nf4.length = 4) (hNf5 : nf5.length = 4) (hNf6 : nf6.length = 4) (hNf7 : nf7.length = 4)
     (hCmOut : cmOut.length = 4) (hBind : binding.length = 4)
     (w : Nat → BitVec 64)
-    (hsat : (pool5ConsolidateCircuit d).Sat
+    (hsat : (pool5ConsolidateCircuit d width).Sat
       (pool5Root d leaves ++ poolScope ++ nf0 ++ nf1 ++ nf2 ++ nf3 ++ nf4 ++ nf5 ++ nf6 ++ nf7 ++
         cmOut ++ binding) w) :
     ∃ (v : ValidPool5Consolidate d (pool5Root d leaves) poolScope
         nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut),
-      ConsolidateOpeningAt w 48 v ∧
+      ConsolidateOpeningAt w 48 width v ∧
       ActiveResolved leaves v.txAsset v.in0 ∧
       ActiveResolved leaves v.txAsset v.in1 ∧
       ActiveResolved leaves v.txAsset v.in2 ∧
@@ -865,7 +955,7 @@ theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool
       ActiveResolved leaves v.txAsset v.in7 := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
-  obtain ⟨v, hv⟩ := pool5ConsolidateCircuit_sat_implies_valid d hd
+  obtain ⟨v, hv⟩ := pool5ConsolidateCircuit_sat_implies_valid width d hd
     (pool5Root d leaves) poolScope nf0 nf1 nf2 nf3 nf4 nf5 nf6 nf7 cmOut binding
     hRootLen hScope hNf0 hNf1 hNf2 hNf3 hNf4 hNf5 hNf6 hNf7 hCmOut hBind w hsat
   exact ⟨v, hv,
@@ -879,6 +969,35 @@ theorem pool5ConsolidateCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool
     validConsolidateInput_extract_slot d leaves hleaves v.in7⟩
 
 /-! ## 4. Teeth -/
+
+/-- Mutating any padded public nullifier to a nonzero value rules out every satisfying
+trace, including one with adversarial private enable masks. -/
+theorem tooth_consolidate_nonzero_padding_unsat (width : ConsolidateWidth)
+    (d : Nat) (hd : 2 * d < 64) (w : Nat → BitVec 64) (pubIo : List (BitVec 64))
+    (hbad : ∃ nf ∈ [consPub.nf0, consPub.nf1, consPub.nf2, consPub.nf3,
+      consPub.nf4, consPub.nf5, consPub.nf6, consPub.nf7].drop width.capacity,
+      nf.vals w ≠ List.replicate 4 0#64) :
+    ¬ (pool5ConsolidateCircuit d width).Sat pubIo w := by
+  intro hsat
+  have h := SlabM.run_soundAt (pool5ConsolidateM_soundAt width w d hd) hsat
+  unfold pool5ConsolidateM at h
+  simp only [SlabM.run_bind, pool5ConsolidateBody_fst] at h
+  obtain ⟨v, _, _, _, _, _, _, _, _, _, _, _, _, c2, c3, c4, c5, c6, c7⟩ := h
+  obtain ⟨nf, hnf, hne⟩ := hbad
+  apply hne
+  cases width <;> simp [ConsolidateWidth.capacity] at hnf
+  · rcases hnf with rfl | rfl | rfl | rfl | rfl | rfl
+    · exact v.in2.hinactiveNf (c2 (by decide))
+    · exact v.in3.hinactiveNf (c3 (by decide))
+    · exact v.in4.hinactiveNf (c4 (by decide))
+    · exact v.in5.hinactiveNf (c5 (by decide))
+    · exact v.in6.hinactiveNf (c6 (by decide))
+    · exact v.in7.hinactiveNf (c7 (by decide))
+  · rcases hnf with rfl | rfl | rfl | rfl
+    · exact v.in4.hinactiveNf (c4 (by decide))
+    · exact v.in5.hinactiveNf (c5 (by decide))
+    · exact v.in6.hinactiveNf (c6 (by decide))
+    · exact v.in7.hinactiveNf (c7 (by decide))
 
 /-- **Negative Overflow Tooth (`tooth_consolidate_overflow_unsat`):**
 No valid `8-to-1` consolidation can wrap 64-bit unsigned addition: the natural-number sum of all
@@ -998,6 +1117,9 @@ def emitPool5ConsolidateWprg (d : Nat) (outPath : String) : IO Unit :=
 end PanZk.Pool.Pool5Consolidate
 
 #assert_std_axioms
+  PanZk.Pool.Pool5Consolidate.consolidateSlot_adv
+  PanZk.Pool.Pool5Consolidate.consolidateSlot_soundAt
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_nonzero_padding_unsat
   PanZk.Pool.Pool5Consolidate.consolidateInputW_soundAt
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateBody_soundAt
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateM_soundAt
