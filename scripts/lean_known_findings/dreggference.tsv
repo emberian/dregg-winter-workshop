@@ -1,9 +1,4 @@
-premise never established	Dreggference.D12Ledger.AllExact	to prove: from AllVerified and the circuits, except at a located nullifier collision
-premise never established	Dreggference.D12Ledger.AllProved	to prove: from AllVerified by D12LedgerCircuit.spend_exact and collect_exact
-premise never established	Dreggference.D12Ledger.Exact	to prove: from Verified and the spend circuit
-premise never established	Dreggference.D12Ledger.Fresh	to prove: D12LedgerCircuit.step_fresh, except at a located nullifier collision
 premise never established	Dreggference.D12LedgerCircuit.AllVerified	trust: the proof system, at each admitted append's proof shown
-premise never established	Dreggference.D12LedgerCircuit.SpentAt	to prove: invariant of states reached from the empty ledger
 premise never established	Dreggference.D12LedgerCircuit.Verified	trust: the proof system, at the append's proof shown
 premise never established	Dreggference.Evm.BlockKeys.FrameIn	run: the frame's circuits are lanes of the block's members
 premise never established	Dreggference.Evm.BlockKeys.KeccakRel	meant: the node's relation table names keccak-f1600 as Keccak-f

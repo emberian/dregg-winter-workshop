@@ -758,62 +758,128 @@ theorem verified_exact {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
 
 private theorem cap_le : D12Room.leaves ≤ 2 ^ 63 := by decide
 
-theorem run_balanced_verified {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
-    (hscope : scope.length = 4) (os : List Opening) :
-    ∀ (ops : List Op) (s : State), Balanced s → SpentAt s →
-      s.leaves.length ≤ D12Room.leaves → Honest scope (run s ops) os →
-      AllVerified d scope os s ops →
-      Balanced (run s ops) ∨ ∃ k, Broken d (pool (os.take k))
-  | [], s, bal, _, _, _, _ => Or.inl bal
-  | op :: ops, s, bal, sp, cap, honest, ver => by
-    simp only [run, AllVerified] at honest ver ⊢
-    split at honest
-    · rename_i t h
-      rw [h] at ver
-      obtain ⟨tl, tcap, tsp⟩ := step_leaves h
-      have pt := run_prefix t ops
-      have hs := honest.prefix (((tl ▸ List.prefix_append _ _) : s.leaves <+: t.leaves).trans pt)
-      have ht := honest.prefix pt
-      have scap : s.leaves.length ≤ 2 ^ 63 := Nat.le_trans cap cap_le
-      have tcap' : t.leaves.length ≤ 2 ^ 63 := Nat.le_trans tcap cap_le
-      rcases verified_exact hd hscope hs ht scap tl ver.1 with
-        ⟨exact, burned⟩ | b
-      · have all : ∀ x ∈ op.burn ++ s.spent, NfAt s.leaves.length x := fun x m => by
-          rcases List.mem_append.mp m with m | m
-          · exact burned x m
-          · exact sp x m
-        rcases step_fresh (d := d) (p := pool (os.take 0)) hscope ht tcap' tl all with fresh | b
-        · rcases distinct_of_honest (d := d) (p := pool (os.take 0)) hscope hs scap with nd | b
-          · obtain ⟨bt, -⟩ := step_exact bal nd exact fresh h
-            have spt : SpentAt t := fun x m => by
-              rw [tsp] at m
-              exact (all x m).mono (by rw [tl, List.length_append]; omega)
-            exact run_balanced_verified hd hscope os ops t bt spt tcap honest ver.2
-          · exact Or.inr ⟨0, b⟩
-        · exact Or.inr ⟨0, b⟩
-      · exact Or.inr b
-    · rename_i e h
-      rw [h] at ver
-      exact run_balanced_verified hd hscope os ops s bal sp cap honest ver
+/-- No sequence of appends takes the ledger past the checkpoint's bound on positions. -/
+theorem run_leaves_le : ∀ (ops : List Op) (s : State), s.leaves.length ≤ D12Room.leaves →
+    (run s ops).leaves.length ≤ D12Room.leaves
+  | [], _, h => h
+  | op :: ops, s, h => by
+    simp only [run]
+    split
+    · rename_i t e
+      exact run_leaves_le ops t (step_leaves e).2.1
+    · exact run_leaves_le ops s h
 
-/-- **Exact conservation of the deployed ledger.** From the empty ledger, for any sequence of
-appends each admitted one of which the host verified with a satisfying trace of the spend circuit
+/-- What the host verified of a sequence and one more append is what it verified of the sequence,
+and of the last append against the ledger the sequence left, when that append is admitted. -/
+theorem AllVerified.snoc_inv {d : Nat} {scope : List (BitVec 64)} {os : List Opening} {s : State}
+    {ops : List Op} {op : Op} (h : AllVerified d scope os s (ops ++ [op])) :
+    AllVerified d scope os s ops ∧
+      ∀ t, step (run s ops) op = .ok t → Verified d scope os (run s ops) op := by
+  induction ops generalizing s with
+  | nil =>
+    simp only [List.nil_append, AllVerified] at h
+    refine ⟨trivial, fun t e => ?_⟩
+    simp only [run] at e ⊢
+    simp only [e] at h
+    exact h.1
+  | cons o ops ih =>
+    simp only [List.cons_append, AllVerified] at h ⊢
+    simp only [run]
+    cases e : step s o with
+    | ok t =>
+      simp only [e] at h ⊢
+      exact ⟨⟨h.1, (ih h.2).1⟩, (ih h.2).2⟩
+    | error c =>
+      simp only [e] at h ⊢
+      exact ih h
+
+/-- The induction behind `allExact_of_verified`, over the appends in the order they were made: every
+ledger reached from the empty one by verified appends was reached by exact proofs with fresh new
+positions, and every nullifier it has spent hashes one of its positions' indices or one with bit 63
+set (`SpentAt`), or something is `Broken`. The positions of each ledger reached are the first
+openings the wallets hold. -/
+private theorem allExact_reached {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
+    (hscope : scope.length = 4) (os : List Opening) : ∀ rs : List Op,
+    Honest scope (run init rs.reverse) (os.take (run init rs.reverse).leaves.length) →
+    AllVerified d scope os init rs.reverse →
+    (AllExact init rs.reverse ∧ SpentAt (run init rs.reverse)) ∨ ∃ k, Broken d (pool (os.take k))
+  | [], _, _ => Or.inl ⟨trivial, fun x m => by simp [run, init] at m⟩
+  | op :: rs, honest, proofs => by
+    simp only [List.reverse_cons] at honest proofs ⊢
+    obtain ⟨pv, lv⟩ := proofs.snoc_inv
+    have scap : (run init rs.reverse).leaves.length ≤ 2 ^ 63 :=
+      Nat.le_trans (run_leaves_le _ init (by simp [init])) cap_le
+    rw [run_snoc] at honest ⊢
+    cases h : step (run init rs.reverse) op with
+    | ok t =>
+      simp only [h] at honest ⊢
+      obtain ⟨tl, tcap, tsp⟩ := step_leaves h
+      have pre : (run init rs.reverse).leaves <+: t.leaves := tl ▸ List.prefix_append _ _
+      have hs : Honest scope (run init rs.reverse) (os.take (run init rs.reverse).leaves.length) := by
+        have := honest.prefix pre
+        rwa [List.take_take, Nat.min_eq_left pre.length_le] at this
+      rcases allExact_reached hd hscope os rs hs pv with ⟨ae, sp⟩ | b
+      · rcases verified_exact hd hscope hs honest scap tl (lv t h) with ⟨ex, burned⟩ | b
+        · have all : ∀ x ∈ op.burn ++ (run init rs.reverse).spent,
+              NfAt (run init rs.reverse).leaves.length x :=
+            fun x m => (List.mem_append.mp m).elim (burned x) (sp x)
+          rcases step_fresh (d := d) (p := pool (os.take 0)) hscope honest
+              (Nat.le_trans tcap cap_le) tl all with fresh | b
+          · refine Or.inl ⟨ae.snoc fun _ _ => ⟨ex, fresh⟩, fun x m => ?_⟩
+            rw [tsp] at m
+            exact (all x m).mono (by rw [tl, List.length_append]; omega)
+          · exact Or.inr ⟨0, b⟩
+        · exact Or.inr b
+      · exact Or.inr b
+    | error c =>
+      simp only [h] at honest ⊢
+      rcases allExact_reached hd hscope os rs honest pv with ⟨ae, sp⟩ | b
+      · refine Or.inl ⟨ae.snoc fun t' h' => ?_, sp⟩
+        rw [h] at h'
+        cases h'
+      · exact Or.inr b
+
+/-- **The proofs the host verified are exact.** From the empty ledger, for any sequence of appends
+each admitted one of which the host verified with a satisfying trace of the spend circuit
 (`.spend`) or the PayWord settlement circuit (`.collect`) at depth `d` against a tree the ledger
 held (`AllVerified`), and whose positions are the openings the wallets hold (`Honest`), every
-asset's vault is exactly what its unspent notes claim, unless one of the events `Broken` names
-occurred against one of the trees: two distinct messages with one digest, an authenticated path
-whose every version repeats a node digest, or an all-zero commitment. `Honest` is the wallets'
-(each holds the opening of its notes); `AllVerified` is what the host checks; the scope is the
-pool's. -/
+admitted append's proof states `Exact` and its new positions are `Fresh` (`AllExact`), unless one of
+the events `Broken` names occurred against one of the trees: two distinct messages with one digest,
+an authenticated path whose every version repeats a node digest, or an all-zero commitment. -/
+theorem allExact_of_verified {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
+    (hscope : scope.length = 4) (ops : List Op) (os : List Opening)
+    (honest : Honest scope (run init ops) os) (proofs : AllVerified d scope os init ops) :
+    AllExact init ops ∨ ∃ k, Broken d (pool (os.take k)) := by
+  have h := allExact_reached hd hscope os ops.reverse
+  simp only [List.reverse_reverse, ← honest.1, List.take_length] at h
+  exact (h honest proofs).imp And.left id
+
+/-- **Exact conservation of the deployed ledger.** `D12Ledger.conserved` for the appends the host
+verified: from the empty ledger, every asset's vault is exactly what its unspent notes claim, unless
+one of the events `Broken` names occurred (`allExact_of_verified`). `Honest` is the wallets' (each
+holds the opening of its notes); `AllVerified` is what the host checks; the scope is the pool's. -/
 theorem conserved_of_verified {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
     (hscope : scope.length = 4) (ops : List Op) (os : List Opening)
     (honest : Honest scope (run init ops) os) (proofs : AllVerified d scope os init ops) :
     (∀ asset, live (run init ops) asset = (run init ops).vault asset) ∨
-      ∃ k, Broken d (pool (os.take k)) :=
-  run_balanced_verified hd hscope os ops init (fun a => by simp [live, init])
-    (fun x m => by simp [init] at m) (by simp [init]) honest proofs
+      ∃ k, Broken d (pool (os.take k)) := by
+  by_cases b : ∃ k, Broken d (pool (os.take k))
+  · exact Or.inr b
+  · exact Or.inl (conserved ops ((allExact_of_verified hd hscope ops os honest proofs).resolve_right b))
+
+/-- `D12Ledger.solvent` for the appends the host verified, unless one of the events `Broken` names
+occurred. -/
+theorem solvent_of_verified {d : Nat} (hd : 2 * d < 64) {scope : List (BitVec 64)}
+    (hscope : scope.length = 4) (ops : List Op) (os : List Opening)
+    (honest : Honest scope (run init ops) os) (proofs : AllVerified d scope os init ops) :
+    (∀ asset, live (run init ops) asset ≤ (run init ops).vault asset) ∨
+      ∃ k, Broken d (pool (os.take k)) := by
+  by_cases b : ∃ k, Broken d (pool (os.take k))
+  · exact Or.inr b
+  · exact Or.inl (solvent ops
+      ((allExact_of_verified hd hscope ops os honest proofs).resolve_right b).proved)
 
 #assert_std_axioms spend_exact input_is_leaf output_is_note collect_exact leaf_nf_index step_fresh
-  distinct_of_honest verified_exact conserved_of_verified
+  distinct_of_honest verified_exact allExact_of_verified conserved_of_verified solvent_of_verified
 
 end Dreggference.D12LedgerCircuit

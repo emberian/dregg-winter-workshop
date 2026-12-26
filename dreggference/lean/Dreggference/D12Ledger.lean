@@ -869,21 +869,86 @@ def AllExact (s : State) : List Op → Prop
     | .ok t => (Exact s op ∧ Fresh s op) ∧ AllExact t ops
     | .error _ => AllExact s ops
 
+/-- The first append of a sequence with exact proofs, when admitted, has an exact proof and fresh
+new positions. -/
+theorem AllExact.head {s t : State} {op : Op} {ops : List Op} (h : AllExact s (op :: ops))
+    (ok : step s op = .ok t) : Exact s op ∧ Fresh s op := by
+  simp only [AllExact, ok] at h
+  exact h.1
+
+/-- The rest of a sequence with exact proofs has exact proofs from the state the first append
+leaves. -/
+theorem AllExact.tail {s : State} {op : Op} {ops : List Op} (h : AllExact s (op :: ops)) :
+    AllExact (match step s op with | .ok t => t | .error _ => s) ops := by
+  cases e : step s op with
+  | ok t =>
+    simp only [AllExact, e] at h ⊢
+    exact h.2
+  | error c =>
+    simp only [AllExact, e] at h ⊢
+    exact h
+
+/-- Exact proofs state what `Proved` asks, so `solvent` holds wherever `conserved` does. -/
+theorem AllExact.proved : ∀ {s : State} {ops : List Op}, AllExact s ops → AllProved s ops
+  | _, [], _ => trivial
+  | s, op :: ops, h => by
+    have rest := h.tail
+    simp only [AllProved]
+    split
+    · rename_i t ok
+      simp only [ok] at rest
+      exact ⟨(h.head ok).1.proved, rest.proved⟩
+    · rename_i e ok
+      simp only [ok] at rest
+      exact rest.proved
+
+/-- The ledger after one more append. -/
+theorem run_snoc (s : State) (ops : List Op) (op : Op) :
+    run s (ops ++ [op]) = match step (run s ops) op with
+      | .ok t => t
+      | .error _ => run s ops := by
+  induction ops generalizing s with
+  | nil => cases e : step s op <;> simp [run, e]
+  | cons o ops ih => cases e : step s o <;> simp [run, e, ih]
+
+/-- Exact proofs of a sequence and of one more append are exact proofs of the longer sequence. -/
+theorem AllExact.snoc {s : State} {ops : List Op} {op : Op} (h : AllExact s ops)
+    (last : ∀ t, step (run s ops) op = .ok t → Exact (run s ops) op ∧ Fresh (run s ops) op) :
+    AllExact s (ops ++ [op]) := by
+  induction ops generalizing s with
+  | nil =>
+    simp only [List.nil_append, AllExact]
+    split
+    · rename_i t ok
+      exact ⟨last t ok, trivial⟩
+    · trivial
+  | cons o ops ih =>
+    simp only [List.cons_append, AllExact] at h ⊢
+    simp only [run] at last
+    cases e : step s o with
+    | ok t =>
+      simp only [e] at h last ⊢
+      exact ⟨h.1, ih h.2 last⟩
+    | error c =>
+      simp only [e] at h last ⊢
+      exact ih h last
+
 theorem run_balanced (s : State) (ops : List Op) (bal : Balanced s) (nd : Distinct s)
     (proofs : AllExact s ops) : Balanced (run s ops) := by
   induction ops generalizing s with
   | nil => exact bal
   | cons op ops ih =>
-    simp only [AllExact] at proofs
+    have rest := proofs.tail
     simp only [run]
     split
     · rename_i t h
-      rw [h] at proofs
-      obtain ⟨bt, ndt⟩ := step_exact bal nd proofs.1.1 proofs.1.2 h
-      exact ih t bt ndt proofs.2
+      simp only [h] at rest
+      obtain ⟨ex, fresh⟩ := proofs.head h
+      obtain ⟨bt, ndt⟩ := step_exact bal nd ex fresh h
+      exact ih t bt ndt rest
     · rename_i e h
-      rw [h] at proofs
-      exact ih s bal nd proofs
+      simp only [h] at rest
+      exact ih s bal nd rest
 
 /-- From the empty ledger, for any sequence of appends whose proofs are exact
 and whose new positions are fresh, every asset's vault is exactly what its
