@@ -66,6 +66,10 @@ test("a clean production build ships all wallet and prover modules", () => {
     run("npm", ["run", "build"], page);
     const assets = join(page, "dist/assets");
     const modules = readdirSync(assets).filter(f => f.endsWith(".wasm"));
+    // A worker that the bundler does not recognise is shipped as its source file. No browser runs that, and every proof on more than one thread fails.
+    const sources = readdirSync(assets).filter(f => /\.[cm]?tsx?$/.test(f));
+    assert.deepEqual(sources, [], "shipped as source, not built: " + sources.join(", "));
+    assert.ok(readdirSync(assets).some(f => /^thread\.worker-.*\.js$/.test(f)), "the provers' thread worker is not in dist");
     const provers = ["prover", "prover.credentials", "names", "art"];
     for (const stem of ["wallet", "panzk_passkey", "action-gate", ...provers, ...provers.map(name => name + ".threads")]) {
       const file = modules.find(f => f.startsWith(stem + "-"));

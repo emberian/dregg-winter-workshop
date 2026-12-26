@@ -104,7 +104,8 @@ export async function withThreads(
   const close = () => { for (const w of workers) w.terminate(); };
   try {
     const started = Array.from({ length: threads - 1 }, (_, slot) => new Promise<void>((resolve, reject) => {
-      const w = new Worker(workerUrl ?? new URL("./thread.worker.ts", import.meta.url), { type: "module" });
+      // Vite builds a worker only where `new Worker(new URL(…, import.meta.url))` is written out. Under `??` it ships the source file as it is, and no thread starts.
+      const w = workerUrl === undefined ? new Worker(new URL("./thread.worker.ts", import.meta.url), { type: "module" }) : new Worker(workerUrl, { type: "module" });
       workers.push(w);
       w.onmessage = () => resolve();
       w.onerror = () => reject(new Error("A thread of the prover did not start."));
