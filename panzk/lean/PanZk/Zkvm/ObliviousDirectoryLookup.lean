@@ -272,22 +272,40 @@ def valid {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) 
   (∀ k, short (w.r k) 1) ∧ (∀ b k, short (w.e b k) 1) ∧
   (∀ b k, short (masked H w b k) inputBound) ∧ equations A H B w
 
+/-- The integer representatives of two checked bit wires encode one ternary coefficient. -/
+def bitDifference (z : Int) : Prop :=
+  ∃ a b : Int, a * (a-1) = 0 ∧ b * (b-1) = 0 ∧ z = a - b
+
+theorem bitDifference_short {z : Int} (h : bitDifference z) : z.natAbs ≤ 1 := by
+  obtain ⟨a,b,ha,hb,hz⟩ := h
+  have := Int.mul_eq_zero.mp ha
+  have := Int.mul_eq_zero.mp hb
+  omega
+
+/-- H maps each output bit to one of the two signed endpoints. -/
+def signEncoding {X : Type} (bits : X → Bool → Fin 3 → Coeff → Bool) (x : X) : Pair :=
+  fun b k i => if bits x b k i then -(inputBound : Int) else (inputBound : Int)
+
+theorem signEncoding_short {X : Type} (bits : X → Bool → Fin 3 → Coeff → Bool) (x : X)
+    (b : Bool) (k : Fin 3) : short (signEncoding bits x b k) inputBound := by
+  intro i
+  unfold signEncoding
+  split <;> simp
+
 /-- The arithmetic checks on an extracted witness. A proof of this implication for
 the Fiat-Shamir transcript itself would additionally require cryptographic assumptions. -/
 structure Checked {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop where
-  r : ∀ k i, w.r k i = -1 ∨ w.r k i = 0 ∨ w.r k i = 1
-  e : ∀ b k i, w.e b k i = -1 ∨ w.e b k i = 0 ∨ w.e b k i = 1
+  r : ∀ k i, bitDifference (w.r k i)
+  e : ∀ b k i, bitDifference (w.e b k i)
   linear : equations A H B w
 
 theorem checked_sound {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
     (hh : ∀ x b k, short (H x b k) inputBound) (h : Checked A H B w) : valid A H B w := by
   refine ⟨?_, ?_, fun b k => monomial_short (hh _ b k) _ _, h.linear⟩
   · intro k i
-    have := h.r k i
-    omega
+    exact bitDifference_short (h.r k i)
   · intro b k i
-    have := h.e b k i
-    omega
+    exact bitDifference_short (h.e b k i)
 
 def admit {P : Type} (pinned ticket : Bool) (verify : Pair → P → Bool)
     (B : Pair) (proof : P) : Bool := pinned && ticket && verify B proof
@@ -307,15 +325,30 @@ theorem no_large_mask {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w :
     (masked H w b k i).natAbs < 2^20 := by
   exact Nat.lt_succ_of_le (h.2.2.1 b k i)
 
-/-- Local randomness is sampled separately. With public transcript fixed,
-changing any private reader state cannot change the distribution of seat coins. -/
-def seatCoins {S C R M : Type} (derive : S → C → M) (context : C)
-    (localCoins : List S) (_reader : R) : List M :=
-  localCoins.map (fun s => derive s context)
+open Dsig.Prelude.CountingGame (qsum qsum_congr countFin count)
+open Dsig.Prelude.ProbabilisticRelationalHoare (qsum_mul_prod qsum_mul_left qsum_mul_right
+  finProdSplit_join)
 
-theorem seat_masks_independent {S C R M : Type} (derive : S → C → M) (context : C)
-    (localCoins : List S) (left right : R) :
-    seatCoins derive context localCoins left = seatCoins derive context localCoins right := rfl
+/-- With the public transcript fixed, take the product of private reader coins and
+independent local entropy. Every joint event on the reader and the derived seat mask
+has exactly the product mass. No uniformity premise on the mask function is needed. -/
+theorem seat_masks_independent {R S M : Type} {n m : Nat}
+    (reader : Dist n R) (localCoins : Dist m S) (derive : S → M)
+    (readerTest : R → Bool) (maskTest : M → Bool) :
+    (reader.bind fun r => localCoins.map fun s => (r, derive s)).mass
+        (fun rs => readerTest rs.1 && maskTest rs.2) =
+      reader.mass readerTest * (localCoins.map derive).mass maskTest := by
+  unfold Dist.mass countFin count
+  rw [qsum_mul_prod, ← qsum_mul_right]
+  apply qsum_congr
+  intro i
+  rw [← qsum_mul_left]
+  apply qsum_congr
+  intro j
+  simp only [id, Dist.bind, Dist.map, finProdSplit_join]
+  have both : ∀ a b : Bool, (if a && b then 1 else 0 : Nat) =
+      (if a then 1 else 0) * (if b then 1 else 0) := by decide
+  exact both _ _
 
 /-- q is odd. In numerator units a positive move to the right boundary changes
 the quotient, whereas the left boundary itself still belongs to this bucket. -/
@@ -373,6 +406,12 @@ theorem two_accepted_roundings {a b center ra rb : Nat} {da db : Int}
     (ca : addSignedModQ q a da = center) (cb : addSignedModQ q b db = center) :
     roundModP q 4 a = roundModP q 4 b := by
   rw [← margin_rounds_exactly ha ma ea, ← margin_rounds_exactly hb mb eb, ca, cb]
+
+/-- The largest honest CNF envelope is still below half the spacing
+of the unscaled integer signal. The actual check uses the residue after gain. -/
+theorem concrete_radius :
+    2 * radius 252 10 1 < inputBound ∧
+    8 * radius 252 10 (q / (4 * 31 * inputBound)) < q := by decide
 
 end Request
 
@@ -1101,3 +1140,6 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_zeros_left
   PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_scale_left
   PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_matVec_assoc
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.bitDifference_short
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.signEncoding_short
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.concrete_radius
