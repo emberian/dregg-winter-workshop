@@ -102,6 +102,36 @@ theorem Packet.Committed.pays {p : Packet} {next : Svm.SlotBank} {W : World} {ns
   cases h'.symm.trans newWord
   rwa [← old, ← new]
 
+/-- Read a credit back from the transition of the particular transaction.
+The fee payer can be distinct from the named instruction account. -/
+theorem Packet.Committed.gets_of_gain {p : Packet} {next : Svm.SlotBank} {W : World}
+    {ns : List Passed} {to : Dg} {n cost : Nat} {sign write : Bool}
+    (c : p.Committed next s.world W ns) (named : Passed.new to sign write ∈ ns)
+    (gain : (p.bank.get (Ran.keyOfDg to)).lamports + n ≤ (next.get (Ran.keyOfDg to)).lamports + cost) :
+    s.Gets to n cost W := by
+  obtain ⟨a, b, was, now, prior, after_⟩ := c.balances _ _ _ named
+  exact ⟨a, b, was, now, by rwa [prior, after_]⟩
+
+/-- A path matching the settled batch root for a different exit at the
+index of this instruction gives a clash on the named claim itself. -/
+theorem clash_of_wrong_exit {K : List UInt8 → Nat → UInt64} {g : GuestMem} {c D v : Nat}
+    {A : Nat → Nat} {Bs : List (List Exit)} {es : List Exit} {j : Nat}
+    (batch : Bs[(wAt g (.ofNat (D + cSeq))).toNat]? = some es)
+    (who : j < c) (index : claimAt g D < 256)
+    (root :
+      let key := keyOf_ g A v
+      let seq := wAt g (.ofNat (D + cSeq))
+      let i := claimAt g D
+      let e := claimExit g D (keyOf_ g A j)
+      climb (nodeH K) (sibsOf g D) i (K4 K (e.bytes key seq (.ofNat i))) =
+        PanZk.Zkvm.SolanaSquared.Book.treeRoot (nodeH K) 8 (leaves K key seq es))
+    (wrong : es[claimAt g D]? ≠ some (claimExit g D (keyOf_ g A j))) :
+    Clash K g c A D v Bs := by
+  refine ⟨es, keyOf_ g A j, batch, .inl ⟨j, who, rfl⟩, ?_⟩
+  exact (exit_shown (by simp [sibsOf]) index root).resolve_right wrong
+
+#assert_std_axioms Packet.Committed.gets_of_gain clash_of_wrong_exit
+
 /-- In the same slot use the exact committed bank. At a later slot the
 account store must still agree and the new slot must match the packet.
 In particular the second packet cannot be run on the pre-freeze accounts. -/

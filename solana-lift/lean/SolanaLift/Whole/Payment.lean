@@ -388,9 +388,9 @@ theorem realize_replay {program ns data W W' t}
 
 
 /-- Build a packet from signed bytes. This computes admission, freshness,
-payment, load, rent and available block capacity. It never executes or
-commits a transaction. Rent and cost read the single instruction's table
-and compute consumption. A VM error is ruled out separately by replay. -/
+payment, load, rent and available block capacity. It evaluates the one
+instruction for its table and compute consumption without calling
+`executeTxn` or `commit`. Replay independently proves VM success. -/
 def prepare (bank : SlotBank) (raw : ByteArray) : Option Packet :=
   match Wire.verify raw with
   | .error _ => none
