@@ -57,6 +57,12 @@ root = "Dreggference.Evm.Weth9Emit"
 name = "emit-evm-weth9-batch"
 root = "Dreggference.Evm.Weth9BatchMain"
 
+# Transfers of USDC on Base or of a stock token on Robinhood Chain, on state read from the chain, as one
+# circuit with its witness (TokenBatchEmit.lean): `emit-evm-token-batch <capture.json> <outDir> <name> <amount>…`.
+[[lean_exe]]
+name = "emit-evm-token-batch"
+root = "Dreggference.Evm.TokenBatchMain"
+
 # A recorded mainnet block (consensus/ethcap/mainnet/<N>) re-executed by Jaune, against its receipts.
 [[lean_exe]]
 name = "evm-block-replay"

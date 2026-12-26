@@ -527,6 +527,16 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-hypergraph/descriptors/clear_infer_nano.dsig.cbor
 
 # emit-all (dregg): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/dreggference/crates/dreggference-sdk/artifacts/evm/equity_robinhood.key
+/dreggference/crates/dreggference-sdk/artifacts/evm/equity_robinhood.posted
+/dreggference/crates/dreggference-sdk/artifacts/evm/equity_robinhood.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/equity_robinhood.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/equity_robinhood.wit
+/dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.key
+/dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.posted
+/dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.wit
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/weth9_account_deep.sec
