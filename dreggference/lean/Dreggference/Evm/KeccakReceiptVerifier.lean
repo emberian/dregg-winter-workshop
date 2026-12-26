@@ -35,14 +35,16 @@ private def krvSlotInit : Nat := 0
 private def krvSlotRegistrar : Nat := 1
 private def krvMapBatchRoots : Nat := 2
 
-def krvReceiptLeafM (vk stmts : EvmExprM) : EvmExprM :=
+def krvReceiptLeafM (vk stmts : EvmExprM)
+    (h₁ : PackExpr vk := by pack_expr) (h₂ : PackExpr stmts := by pack_expr) : EvmExprM :=
   keccak_pack[
     b32: (pushWord receiptLeafDomainWord),
     b32: vk,
     b32: stmts
   ]
 
-def krvReceiptNodeM (left right : EvmExprM) : EvmExprM :=
+def krvReceiptNodeM (left right : EvmExprM)
+    (h₁ : PackExpr left := by pack_expr) (h₂ : PackExpr right := by pack_expr) : EvmExprM :=
   keccak_pack[
     b32: (pushWord receiptNodeDomainWord),
     b32: left,

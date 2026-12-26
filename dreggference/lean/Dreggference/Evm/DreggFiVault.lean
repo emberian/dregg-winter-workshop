@@ -276,7 +276,9 @@ evm_fn vaultSpendPrivate := {
     `setVar` temporary hoisting — `keccakPackM` automatically assigns `[0x0600, 0x0740)` to the
     outer hash and `[0x0740, 0x08a0)` to the inner `termsHash`, making `0x0600` scratch clobber
     structurally impossible (`flashFillStatementsRoot_nested_disjoint`). -/
-def eFlashFillStatementsRootNestedM (minBuyReq solver : EvmExprM) : EvmExprM :=
+def eFlashFillStatementsRootNestedM (minBuyReq solver : EvmExprM)
+    (h₁ : PackExpr minBuyReq := by pack_expr) (h₂ : PackExpr solver := by pack_expr) : EvmExprM :=
+  have hTag : PackExpr (eLocalCoReceiptAppTagM 68) := by unfold eLocalCoReceiptAppTagM; pack_expr
   keccak_pack[
     ascii: "DRGCOREC/EVM/FILL/v1",
     b32:  sload[pushNat vSlotPoolScope],

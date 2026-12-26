@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Dsl
+import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # Surface syntax and allocators for `EvmStmt`
@@ -11,8 +13,8 @@ import Dreggference.Evm.Dsl
 2. **Scratch memory** (`keccak_pack[ ... ]`). Each pack takes a word-aligned frame of
    `keccakFrameSize totalLen` bytes, which includes the 32 bytes an `MSTORE` may run over, in
    `0x0600..0x0c00`. The cursor moves past the frame before any field is elaborated and returns
-   after, so a pack inside a field gets a disjoint frame (`keccakPackM_nested_disjoint`). A pack
-   that is not nested starts at `0x0600`.
+   after. Each expression field requires a `PackExpr` proof during elaboration. This separates
+   the outer frame from each nested frame. Siblings may reuse scratch after the cursor returns.
 -/
 
 namespace Dreggference.Evm.Elab
@@ -479,8 +481,14 @@ theorem cursor_mover_not_respected :
   intro h
   exact absurd (h EvmBuildState.entrypoint).1 (by decide)
 
-/-- **Packs nest at any depth with disjoint frames**, for every pack the DSL writes:
-`keccakPackM_nested_disjoint` with each field's `Respected` from `PackedFieldM.respected`. -/
+/-- A cursor increment left in place cannot be certified as a field of any width. -/
+#tooth cursor_mover_not_pack_expr :
+    ¬ PackExpr ((modify fun st => { st with scratchCursor := st.scratchCursor + 32 }) *>
+      (pure (pushNat 0) : EvmExprM)) :=
+  fun h => cursor_mover_not_respected h.respected
+
+/-- Every certified field allocation lies outside the enclosing frame. Siblings may reuse
+one another's slots after restoring the cursor. -/
 theorem keccakPackM_disjoint_of_exprs (fields : List PackedFieldM)
     (h : ∀ fd ∈ fields, ∀ m, fd.expr = some m → PackExpr m) :
     ScratchCursorRespected (keccakPackM fields) ∧
@@ -580,16 +588,19 @@ def eCdM (offM : EvmExprM) : EvmExprM := do return eCalldataLoad (← offM)
 
 /-- Proves `PackExpr e` for an expression the DSL wrote, through its packs, fields and operations. -/
 macro "pack_expr" : tactic => `(tactic| repeat' first
-  | assumption
+  | with_reducible exact PackExpr.pure _
+  | with_reducible assumption
   | exact PackExpr.fields_nil
   | refine PackExpr.fields_cons ?_ ?_
   | (intro _ h; cases h)
-  | with_reducible exact PackExpr.pure _
   | with_reducible refine PackExpr.pack ?_
   | with_reducible refine PackExpr.map _ ?_
   | simp only [eSloadM, eSloadMapM, eTloadM, eTloadMapM, eMloadM, eCdM])
 
 /-! ## 5. Lean 4 `syntax` & `macro_rules` Structured EVM DSL -/
+
+/-- Erase the certificate only after type checking the very computation put into the field. -/
+abbrev checkedExpr (m : EvmExprM) (_cert : PackExpr m) : EvmExprM := m
 
 declare_syntax_cat evm_pack_item
 declare_syntax_cat evm_stmt
@@ -603,13 +614,13 @@ macro_rules
   | `(evm_pack_item_to_field% $tag:ident : $t) => do
     match tag.getId with
     | `ascii => `(PackedFieldM.ascii $t)
-    | `b32   => `(PackedFieldM.b32 ($t : EvmExprM))
-    | `b24   => `(PackedFieldM.b24 ($t : EvmExprM))
-    | `b16   => `(PackedFieldM.b16 ($t : EvmExprM))
-    | `addr  => `(PackedFieldM.addr ($t : EvmExprM))
-    | `u128  => `(PackedFieldM.u128 ($t : EvmExprM))
-    | `u64   => `(PackedFieldM.u64 ($t : EvmExprM))
-    | `u32   => `(PackedFieldM.u32 ($t : EvmExprM))
+    | `b32   => `(PackedFieldM.b32 (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `b24   => `(PackedFieldM.b24 (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `b16   => `(PackedFieldM.b16 (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `addr  => `(PackedFieldM.addr (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `u128  => `(PackedFieldM.u128 (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `u64   => `(PackedFieldM.u64 (checkedExpr ($t : EvmExprM) (by pack_expr)))
+    | `u32   => `(PackedFieldM.u32 (checkedExpr ($t : EvmExprM) (by pack_expr)))
     | _ =>
       Lean.Macro.throwErrorAt tag
         s!"unknown keccak_pack field tag '{tag.getId}'; expected one of ascii, b32, b24, b16, addr, u128, u64, u32"
@@ -872,5 +883,8 @@ theorem elab_allocator_hard_limit_teeth :
     (runEntrypointChecked nestedOver).isOk = false ∧
     ({ fns := #[], main := runEntrypoint nestedOver } : EvmProg).compile.isOk = false := by
   decide +kernel
+
+#assert_std_axioms PackExpr.respected PackedFieldM.respected keccakPackM_disjoint_of_exprs
+  cursor_mover_not_pack_expr nestedKeccakDemo_disjoint_anywhere
 
 end Dreggference.Evm.Elab
