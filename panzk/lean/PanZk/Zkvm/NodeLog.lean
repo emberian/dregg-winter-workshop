@@ -1,4 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
+
 /-!
 # A node's log after a power cut
 
@@ -300,6 +303,23 @@ theorem reads_after_a_power_cut {l : List Bytes} {p r : Bytes} (small : ∀ q �
     exact Or.inr (by rw [same, one]; rfl)
   · exact Or.inl (by rw [none]; simp)
 
+/-- At the end of any nonempty gap the reader can recover a later frame.
+Its header, checksum and payload decode independently of any bytes after it. -/
+theorem goesOn_after_gap {n later : Nat} {p : Bytes} (gap tail : Bytes)
+    (nonempty : 1 ≤ gap.length) (ahead : n < later) (fits : later < 2 ^ 64)
+    (small : p.length ≤ most) :
+    GoesOn C (gap ++ (frame C later p ++ tail)) n := by
+  refine ⟨gap.length, nonempty, ?_, ?_⟩
+  · rw [List.length_append, List.length_append, frame_length]
+    omega
+  rw [List.drop_left]
+  refine ⟨⟨head_magic _ _ _, ?_, ?_⟩, ?_⟩
+  · rw [head_len _ _ small, List.length_append, frame_length]
+    omega
+  · rw [head_sum, head_number _ _ fits, head_payload _ _ small]
+  · rw [head_number _ _ fits]
+    exact ahead
+
 theorem scan_goes_on {n : Nat} {r : Bytes} (g : GoesOn C r n) : scan C n r ≠ some [] := by
   have long : ¬ r.length < 24 := by
     obtain ⟨i, _, _, w, _⟩ := g
@@ -324,6 +344,29 @@ theorem a_later_frame_is_not_cut_off {l : List Bytes} {r : Bytes} (small : ∀ p
   obtain ⟨t, e, same⟩ := Option.map_eq_some_iff.1 h
   have none : t = [] := by simpa using same
   exact scan_goes_on g (none ▸ e)
+
+/-- A zero byte alone can be a torn tail. Leave a later frame behind
+the same byte and the scanner must report damage to the entire log. -/
+#tooth gap_before_later_frame_refused :
+    ∀ (C : Sum) (l : List Bytes) (later : Nat) (p tail : Bytes),
+      (∀ q ∈ l, q.length ≤ most) → l.length < later → later < 2 ^ 64 → p.length ≤ most →
+      scan C 0 (log C 0 l ++ [0]) = some l ∧
+      scan C 0 (log C 0 l ++ (0 :: (frame C later p ++ tail))) = none := by
+  intro C l later p tail old ahead fits small
+  have few : 0 + l.length ≤ 2 ^ 64 := by omega
+  rw [scan_log _ _ _ old few, scan_log _ _ _ old few, Nat.zero_add]
+  constructor
+  · rw [scan, dite_eq_left (by decide)]
+    simp
+  · have g : GoesOn C (0 :: (frame C later p ++ tail)) l.length :=
+      goesOn_after_gap [0] tail (by decide) ahead fits small
+    have long : ¬ (0 :: (frame C later p ++ tail)).length < 24 := by
+      rw [List.length_cons, List.length_append, frame_length]
+      omega
+    rw [scan, dite_eq_right long, ite_eq_left (by simp [magic])]
+    simp [g]
+
+#assert_std_axioms goesOn_after_gap scan_goes_on a_later_frame_is_not_cut_off gap_before_later_frame_refused
 
 /-- Where not even the header arrived nothing can pass for a frame, whatever the checksum is. -/
 theorem unforged_short {n : Nat} {r : Bytes} (short : r.length < 24) : Unforged C n r :=
