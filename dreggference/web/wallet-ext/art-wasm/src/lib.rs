@@ -171,12 +171,13 @@ fn split(random: &str) -> Result<[[u8; 32]; 2], String> {
 }
 
 /// Run a prover with the browser's GPU, or without.
-fn on<R>(gpu: bool, f: impl FnOnce() -> R) -> R {
+fn on<R>(gpu: bool, shown: bool, f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "wasm32")]
     if gpu {
-        return device::with_webgpu(device::WebGpu::ALL, f);
+        let policy = if shown { device::WebGpu::ALL } else { device::WebGpu::PUBLIC };
+        return device::with_webgpu(policy, f);
     }
-    let _ = gpu;
+    let _ = (gpu, shown);
     f()
 }
 
@@ -245,7 +246,7 @@ impl Desk {
             Call::Mint { kind, secret, shown, to, at, random, gpu } => {
                 let ([m, seed], to) = (split(&random)?, Address(bytes::<ADDRESS_BYTES>("the payment address", &to)?));
                 let (secret, account, level) = (secret.read()?, at.account()?, collection::level(at.level)?);
-                let made = on(gpu, || NewPiece::make(&studio(), &account, kind, &secret, shown, &to, level, &m, seed)).map_err(|e| format!("The piece was not proved: {e}."))?;
+                let made = on(gpu, shown, || NewPiece::make(&studio(), &account, kind, &secret, shown, &to, level, &m, seed)).map_err(|e| format!("The piece was not proved: {e}."))?;
                 let (process, proof) = (hex::encode(made.process()), made.proof.to_wire_bytes().len());
                 Ok((json!({ "process": process, "proofBytes": proof }), Given::New(Box::new(made)).to_bytes()))
             }
@@ -300,7 +301,7 @@ impl Desk {
                 let (b, at) = self.at(of)?;
                 let traits = (number("the traits", &trait_word)?, words4(&bytes("the salt", &trait_salt)?));
                 let (level, [seed, _]) = (collection::level(level)?, split(&random)?);
-                let p = on(gpu, || TraitProof::prove(&b.records[at], traits, which, [least, most], asked.as_bytes(), level, seed)).map_err(|e| format!("The trait was not proved: {e}."))?;
+                let p = on(gpu, false, || TraitProof::prove(&b.records[at], traits, which, [least, most], asked.as_bytes(), level, seed)).map_err(|e| format!("The trait was not proved: {e}."))?;
                 p.check(&b.records[at], asked.as_bytes(), level).map_err(|_| "The proof does not check.")?;
                 Ok((Value::Null, p.proof.to_wire_bytes()))
             }
@@ -341,7 +342,8 @@ mod exports {
 
     #[unsafe(no_mangle)]
     extern "C" fn ssq_free(p: *mut u8, n: usize) {
-        drop(take(p, n));
+        let mut buf = take(p, n);
+        zeroize::Zeroize::zeroize(&mut buf);
     }
 
     /// Prove the job at `p`, which is wiped: a byte, zero for a move, and then the move or why there is none.
@@ -349,6 +351,7 @@ mod exports {
     extern "C" fn ssq_prove(p: *mut u8, n: usize) -> u64 {
         let mut job = take(p, n);
         let answer = super::device::public_on_gpu(|| super::prove(&job));
+        super::device::set_gpu_active(false);
         zeroize::Zeroize::zeroize(&mut job);
         give(match answer {
             Ok(b) => [&[0][..], &b].concat(),
