@@ -589,11 +589,6 @@ def SemM.regionC {α : SemTy} (regionId : Nat) (name : String) (cost ncarry : Na
     (prog : SemM (W α)) : SemSrc :=
   SP.regionC regionId name cost ncarry (SemM.toSP prog)
 
-/-- Compile a `SemM` region (0 carried inputs) into a `SemSrc`. -/
-def SemM.region {α : SemTy} (regionId : Nat) (name : String) (cost : Nat)
-    (prog : SemM (W α)) : SemSrc :=
-  SemM.regionC regionId name cost 0 prog
-
 /-! ### `SemDsl` Core Operators & Automatically Guarded Effects -/
 
 def arg0W (α : SemTy := .u64) : SemM (W α) := pure ⟨0⟩
@@ -2254,6 +2249,22 @@ theorem semRegionC_no_slots {α : SemTy} (regionId : Nat) (name : String) (cost 
   change (if (SemReg.runX src0).nslot = 0 then src0 else _) = src0
   simp [hns]
 
+/-- Typed programs emit only word operations. The source already has its final slot base,
+so compiling a probe to count field slots would duplicate the work of book compilation. -/
+def SemM.regionCF {α : SemTy} (regionId : Nat) (name : String) (cost ncarry : Nat)
+    (prog : SemM (W α)) : SemSrc :=
+  let r := (SemM.toSP prog).run { nvals := 2 + ncarry, nexts := 0, ops := [] }
+  { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
+
+@[csimp] theorem SemM.regionC_eq_regionCF : @SemM.regionC = @SemM.regionCF := by
+  funext α regionId name cost ncarry prog
+  exact (semRegionC_no_slots regionId name cost ncarry prog).1
+
+/-- Compile a `SemM` region (0 carried inputs) into a `SemSrc`. -/
+def SemM.region {α : SemTy} (regionId : Nat) (name : String) (cost : Nat)
+    (prog : SemM (W α)) : SemSrc :=
+  SemM.regionC regionId name cost 0 prog
+
 theorem semRegion_no_slots {α : SemTy} (regionId : Nat) (name : String) (cost : Nat)
     (prog : SemM (W α)) :
     let r := (SemM.toSP prog).run { nvals := 2, nexts := 0, ops := [] }
@@ -3131,6 +3142,7 @@ end PanZk.Zkvm.SemDsl
   PanZk.Zkvm.SemDsl.evalSOps_status_zero
   PanZk.Zkvm.SemDsl.SemWP.step
   PanZk.Zkvm.SemDsl.wp_withGuard_bind
+  PanZk.Zkvm.SemDsl.SemM.regionC_eq_regionCF
   PanZk.Zkvm.SemDsl.SemM.evalSrcC_wp
   PanZk.Zkvm.SemDsl.SemM.evalSrc_wp
   PanZk.Zkvm.SemDsl.SemM.compiled_region_wp

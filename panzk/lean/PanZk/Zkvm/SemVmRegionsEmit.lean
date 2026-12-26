@@ -3273,6 +3273,113 @@ def propose (src : SemSrc) : List Act :=
 
 def okTight (src : SemSrc) (as : List Act) : Bool := okActs src.ret (2 + src.ncarry) [] 0 src.ops as
 
+/-! The executable trap passes keep the definitions in value order. Initial arguments and
+carried inputs have no definitions, so the table starts empty. The distance from the newest
+value also gives the right answer for a missing or out-of-range operand. -/
+
+def defAtF (n : Nat) (defs : Array (Option SOp)) (i : Nat) : Option SOp :=
+  if i < n then
+    let j := n - 1 - i
+    if j < defs.size then defs.getD (defs.size - 1 - j) none else none
+  else none
+
+theorem defAt_toList (n : Nat) (defs : Array (Option SOp)) (i : Nat) :
+    defAt n defs.toList.reverse i = defAtF n defs i := by
+  unfold defAt defAtF
+  by_cases hi : i < n
+  · simp only [hi, ↓reduceIte, List.getD_eq_getElem?_getD]
+    by_cases hj : n - 1 - i < defs.size
+    · rw [List.getElem?_reverse (by simpa using hj)]
+      simp [hj, Array.getD_eq_getD_getElem?]
+    · have h : defs.toList.reverse.length ≤ n - 1 - i := by simpa using Nat.le_of_not_lt hj
+      simp [List.getElem?_eq_none h, hj]
+  · simp [hi]
+
+def nzF? (n : Nat) (defs : Array (Option SOp)) : Nat → Nat → Bool → Option Nat
+  | 0, _, _ => none
+  | k + 1, i, neg =>
+    match defAtF n defs i with
+    | some (.neZero a) => if neg then none else some a
+    | some (.isZero a) => if neg then some a else none
+    | some (.not j) => nzF? n defs k j (!neg)
+    | some (.and a b) =>
+      if neg then none
+      else match defAtF n defs a, defAtF n defs b with
+        | some (.const c), _ => if c.getLsbD 0 then nzF? n defs k b false else none
+        | _, some (.const c) => if c.getLsbD 0 then nzF? n defs k a false else none
+        | _, _ => none
+    | _ => none
+
+theorem nz_toList (n : Nat) (defs : Array (Option SOp)) (k i : Nat) (neg : Bool) :
+    nz? n defs.toList.reverse k i neg = nzF? n defs k i neg := by
+  induction k generalizing i neg with
+  | zero => rfl
+  | succ k ih => simp only [nz?, nzF?, defAt_toList, ih]
+
+def pushDefsF (n : Nat) (defs : Array (Option SOp)) (o : SOp) : Array (Option SOp) :=
+  if o.outs = 1 then defs.push (known? n o) else defs ++ Array.replicate o.outs none
+
+theorem pushDefs_toList (n : Nat) (defs : Array (Option SOp)) (o : SOp) :
+    pushDefs n defs.toList.reverse o = (pushDefsF n defs o).toList.reverse := by
+  unfold pushDefs pushDefsF
+  split <;> simp
+
+def fuseActsF : Nat → Array (Option SOp) → List SOp → List (SOp × Act) → List (SOp × Act) × Nat
+  | n, _, [], out => (out, n)
+  | n, defs, o :: os, out =>
+    -- Finish the read before pushing so that the array can be updated in place.
+    let act := match o with
+      | .trap c => match nzF? n defs 8 c false with
+        | some a => Act.nz a
+        | none => .keep
+      | _ => .keep
+    fuseActsF (n + o.outs) (pushDefsF n defs o) os ((o, act) :: out)
+
+theorem fuseActs_toList (n : Nat) (defs : Array (Option SOp)) (os : List SOp) (out : List (SOp × Act)) :
+    fuseActs n defs.toList.reverse os out = fuseActsF n defs os out := by
+  induction os generalizing n defs out with
+  | nil => rfl
+  | cons o os ih => simp only [fuseActs, fuseActsF, pushDefs_toList, nz_toList, ih]
+
+def okActsF (ret : Nat) : Nat → Array (Option SOp) → Nat → List SOp → List Act → Bool
+  | _, _, dead, [], [] => !dead.testBit ret
+  | n, defs, dead, o :: os, .keep :: as =>
+    (reads o).all (fun i => !dead.testBit i) && okActsF ret (n + o.outs) (pushDefsF n defs o) dead os as
+  | n, defs, dead, o :: os, .drop :: as =>
+    isPure o && okActsF ret (n + 1) (pushDefsF n defs o) (dead ||| 1 <<< n) os as
+  | n, defs, dead, o :: os, .nz a :: as =>
+    (match o with
+      | .trap c => nzF? n defs 8 c false == some a && !dead.testBit a
+      | _ => false) && okActsF ret n defs dead os as
+  | _, _, _, _, _ => false
+
+theorem okActs_toList (ret n : Nat) (defs : Array (Option SOp)) (dead : Nat) (os : List SOp) (as : List Act) :
+    okActs ret n defs.toList.reverse dead os as = okActsF ret n defs dead os as := by
+  induction os generalizing n defs dead as with
+  | nil => cases as <;> rfl
+  | cons o os ih =>
+    cases as with
+    | nil => rfl
+    | cons a as =>
+      cases a <;> simp only [okActs, okActsF, pushDefs_toList, nz_toList, ih]
+
+def proposeF (src : SemSrc) : List Act :=
+  let r := fuseActsF (2 + src.ncarry) #[] src.ops []
+  dropActs r.2 (1 <<< src.ret) r.1 []
+
+def okTightF (src : SemSrc) (as : List Act) : Bool :=
+  okActsF src.ret (2 + src.ncarry) #[] 0 src.ops as
+
+@[csimp] theorem propose_eq_proposeF : @propose = @proposeF := by
+  funext src
+  unfold propose proposeF
+  rw [← fuseActs_toList]
+  rfl
+
+@[csimp] theorem okTight_eq_okTightF : @okTight = @okTightF := by
+  funext src as
+  exact okActs_toList src.ret (2 + src.ncarry) #[] 0 src.ops as
+
 /-- The operations the compiler runs for a region. -/
 def tight (src : SemSrc) : List COp :=
   let as := propose src
@@ -6451,11 +6558,12 @@ def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
     IO.FS.writeBinFile path bytes
     IO.println s!"SEMENTRY {path} (words={(entryCircuit rm obl).numWords}, bytes={bytes.size})"
   for (fname, book) in allSemBookArtifacts do
-    let bytes := encodeSemBook book
+    let regs := book.regions
+    let bytes := encodeSemBookWith book regs
     let path := s!"{outDir}/{fname}"
     IO.FS.writeBinFile path bytes
-    IO.println s!"SEMBOOK {path} (name={book.name}, regions={book.regions.length}, bytes={bytes.size})"
-    for r in book.regions do
+    IO.println s!"SEMBOOK {path} (name={book.name}, regions={regs.length}, bytes={bytes.size})"
+    for r in regs do
       IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, mulRows={r.circuit.mulRows.length}, effects={r.effects.length}, slotBase={r.src.slotBase}, slots={r.nslot}/{r.blockSlots}, fieldRows={r.bx.length}"
 
 end PanZk.Zkvm.SemVmRegionsEmit
@@ -6469,6 +6577,10 @@ end PanZk.Zkvm.SemVmRegionsEmit
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.borrow64_diff
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.preamble_rows_sound
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.propose_eq_proposeF
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.okTight_eq_okTightF
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.run2_eq_run2F
 
