@@ -1813,6 +1813,10 @@ mod isolated_roles {
 
     const EPOCH: Epoch = [91, 3];
     const MODE: &str = "DSIG_DARK_ROLE_TEST";
+    // Under slow-loop CI load with debug assertions, local WHIR R0 commitments and seal expansion
+    // between ring exchanges can exceed 30s (observed ~203s total worker wall time on forge),
+    // tripping a 30s SO_RCVTIMEO into a spurious `Error::Channel`.
+    const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -1829,7 +1833,7 @@ mod isolated_roles {
         let next = loop {
             match UnixStream::connect(dir.join(format!("peer-{}", (i + 1) % 3))) {
                 Ok(stream) => break stream,
-                Err(_) if start.elapsed() < Duration::from_secs(30) => {
+                Err(_) if start.elapsed() < SOCKET_TIMEOUT => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
                 Err(e) => panic!("peer setup failed: {e}"),
@@ -1838,10 +1842,10 @@ mod isolated_roles {
         let previous = listener.accept().unwrap().0;
         for socket in [&previous, &next] {
             socket
-                .set_read_timeout(Some(Duration::from_secs(30)))
+                .set_read_timeout(Some(SOCKET_TIMEOUT))
                 .unwrap();
             socket
-                .set_write_timeout(Some(Duration::from_secs(30)))
+                .set_write_timeout(Some(SOCKET_TIMEOUT))
                 .unwrap();
         }
         let mut role = Role::new(i, UnixRing::new(i, previous, next).unwrap()).unwrap();
@@ -1891,10 +1895,25 @@ mod isolated_roles {
         let dir = PathBuf::from(format!(".dark-role-test-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let scratch = Scratch(dir);
-        let mut children:Vec<_>=(0..3).map(|i|Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles"])
-            .env(MODE,i.to_string()).env("DSIG_DARK_SOCKET_DIR",&scratch.0)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+        let mut children: Vec<_> = (0..3)
+            .map(|i| {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args([
+                    "--exact",
+                    "dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles",
+                ])
+                .env(MODE, i.to_string())
+                .env("DSIG_DARK_SOCKET_DIR", &scratch.0);
+                if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                    cmd.env("RAYON_NUM_THREADS", "2");
+                }
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
         let mut rng = XofRng::from_os().unwrap();
         let mut manifest = Vec::new();
         let mut keys = Vec::new();
@@ -1922,11 +1941,21 @@ mod isolated_roles {
             manifest.push(m);
             keys.push(key);
         }
-        for child in children {
-            let result = child.wait_with_output().unwrap();
+        for child in &mut children {
+            drop(child.stdin.take());
+        }
+        let outputs: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = children
+                .into_iter()
+                .map(|child| s.spawn(move || child.wait_with_output().unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, result) in outputs.into_iter().enumerate() {
             assert!(
                 result.status.success(),
-                "{} {}",
+                "role {i} failed ({:?}): {} {}",
+                result.status.code(),
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
