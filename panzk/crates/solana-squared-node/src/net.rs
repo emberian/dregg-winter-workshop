@@ -1421,9 +1421,19 @@ impl Server {
         served.map(octets).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
     }
 
-    async fn agents(&self) -> Result<Vec<Value>, Reply> {
-        match self.ask(RpcRequest::GetDeskState).await? {
-            RpcResponse::Ok(mut v) => Ok(v.get_mut("agents").and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default()),
+    /// The same certified arrays as /state, without serializing the note history.
+    async fn desk_list(&self, field: &str) -> Result<Vec<Value>, Reply> {
+        match self.ask(RpcRequest::GetDeskStateSince { leaves: usize::MAX, spent: usize::MAX, records: usize::MAX }).await? {
+            RpcResponse::Ok(mut v) => {
+                let mut take = |name: &str| v.get_mut(name).and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
+                if field == "bounties" {
+                    let mut entries = take("contracts");
+                    entries.extend(take("brains"));
+                    Ok(entries)
+                } else {
+                    Ok(take(field))
+                }
+            }
             r => Err(answer(r)),
         }
     }
@@ -1553,7 +1563,7 @@ impl Server {
             Ok(k) => k,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
-        let found = match self.agents().await {
+        let found = match self.desk_list("agents").await {
             Ok(l) => l.into_iter().find(|a| a["address"] == address),
             Err(r) => return r,
         };
@@ -1666,7 +1676,8 @@ impl Server {
                 "/claims" => self.asked(RpcRequest::GetClaims).await,
                 "/evm" => self.asked(RpcRequest::GetEvmAccounts).await,
                 "/chains" => self.asked(RpcRequest::GetChains).await,
-                "/agents" => self.agents().await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
+                "/bounties" => self.desk_list("bounties").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
+                "/agents" => self.desk_list("agents").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
                 "/slot-keys" if self.gateway() => {
                     let (status, b) = self.forward(Method::GET, "/slot-keys", Vec::new()).await;
