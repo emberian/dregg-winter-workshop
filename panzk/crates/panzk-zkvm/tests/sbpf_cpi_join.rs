@@ -671,3 +671,6 @@ fn a_short_hook() {
         println!("  execute {:.1} ms, prove {:.1} ms, verify {:.1} ms", best[0], best[1], best[2]);
     }
 }
+
+#[path = "sbpf_cpi_join/fission.rs"]
+mod fission;

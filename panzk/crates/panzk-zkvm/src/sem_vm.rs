@@ -5943,6 +5943,19 @@ impl SemVmProgram {
         Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
     }
 
+    /// Word constraints in the standard hiding regions batch, including padded lanes,
+    /// the entry, the hash table and aligned sponge companions. Separate coprocessors
+    /// (e.g. integer multiplication, field constraints and links) are not word rows.
+    pub fn zk_word_rows(&self, shape: &SemTraceShape) -> Result<usize, SemVmError> {
+        self.validate_shape(shape, true)?;
+        let entry = std::iter::once((self.plain_entry_system().num_rows(), Some(0)));
+        let regions = self.regions.iter().zip(&shape.region_lane_vars).map(|(r, &lv)| (r.system.num_rows(), lv));
+        let hashes = shape.hash_log_instances.into_iter()
+            .chain(self.companions(&shape.region_lane_vars).into_iter().map(|c| c.lane_vars))
+            .map(|lv| (self.hiding_sponge_system().num_rows(), Some(lv)));
+        trace_mul_slots(entry.chain(regions).chain(hashes))
+    }
+
     /// The bits of the table a hiding proof of this shape commits ([`SemVmZkProof::trace_shape`]).
     pub fn zk_trace_bits(&self, shape: &SemTraceShape) -> Result<u64, SemVmError> {
         self.validate_shape(shape, true)?;
