@@ -515,7 +515,8 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///   nullifiers and tree paths), and the recursion's nodes (`transition/prefix`, `transition/wrap`,
 ///   whose witness is the children's proofs, which their receiver may read).
 /// * The caller's choice: `dsig-slab`'s own transparent ending of a circuit (`slab_circuit.rs`) and
-///   of deferred steps (`deferred.rs`). The gate does not see who calls them with what.
+///   of deferred steps (`deferred.rs`), and the explicit public-witness mode of RV CFG. The gate
+///   pins that match arm below. It does not see who calls these APIs with what.
 /// * Research drivers over public chain data or fixed inputs: `evm-quad`, `research/bank`.
 /// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
 ///   gated or deleted: `panzk-xorand` `prove_blake3_compress` and the
@@ -530,6 +531,7 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-slab/examples/binary_router.rs", 1),
     ("dsig-v2/crates/dsig-slab/examples/link_cost.rs", 2),
     ("dsig-v2/crates/dsig-slab/src/deferred.rs", 2),
+    ("dsig-v2/crates/dsig-slab/src/rv_cfg/proof.rs", 1),
     ("dsig-v2/crates/dsig-slab/src/slab_circuit.rs", 2),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
@@ -581,6 +583,31 @@ fn transparent_provers_open_only_where_the_witness_is_public() {
     }
 }
 
+/// A count alone would permit moving the commitment into the hiding arm or substituting a
+/// different include for the build script's source digest. Pin the tokens as well.
+#[test]
+fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
+    let pins = [
+        ("dsig-v2/crates/dsig-slab/src/rv_cfg/proof.rs", r"
+            RvCfgMode::Transparent(target) => {
+                let mut t = BinTranscript::new(TAG);
+                let mut p = SlabProver::commit(
+        "),
+        ("dsig-v2/crates/dsig-solana-wire/src/lib.rs", r#"
+            include!(concat!(env!("OUT_DIR"), "/sources.rs"));
+        "#),
+    ];
+    for (path, expected) in pins {
+        let (_, src) = tree().iter().find(|(p, _)| p == path).unwrap();
+        let tokens = drop_test_items(lex_with_options(src, true));
+        let pin = lex_with_options(expected, true);
+        assert!(
+            tokens.windows(pin.len()).any(|w| w.iter().zip(&pin).all(|(a, b)| a.s == b.s)),
+            "{path} lost its pinned site: {expected}"
+        );
+    }
+}
+
 #[test]
 fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
     let planted = r#"
@@ -624,6 +651,7 @@ const INCLUDE_MACRO_MAX_ALLOWLIST: &[(&str, usize)] = &[
     ("dreggference/research/faest/lease.rs", 2),
     ("dsig-v2/crates/dsig-sheetpan/src/lean_piece.rs", 1),
     ("dsig-v2/crates/dsig-solana-wire/src/field.rs", 1),
+    ("dsig-v2/crates/dsig-solana-wire/src/lib.rs", 1),
     ("dsig-v2/crates/dsig-solana-wire/src/samasika.rs", 1),
     ("dsig-v2/crates/dsig-solana-wire/src/slab.rs", 1),
 ];

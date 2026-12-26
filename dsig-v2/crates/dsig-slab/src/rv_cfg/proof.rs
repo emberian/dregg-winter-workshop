@@ -16,6 +16,7 @@ use dsig_field::rng::XofRng;
 #[derive(Clone, Copy, Debug)]
 pub enum RvCfgMode {
     Hiding(BinZkProfile),
+    /// Only for public witnesses. This mode does not hide the execution trace.
     Transparent(BinTarget),
 }
 
@@ -184,7 +185,8 @@ impl Plan<'_> {
 }
 
 impl RvCfgVerifyingKey {
-    /// Prove a private `witness.bin` from this key. Use fresh OS randomness for
+    /// Prove `witness.bin` from this key. For a private witness use
+    /// [`RvCfgMode::Hiding`] and a fixed public shape. Use fresh OS randomness for
     /// each proof. The returned output is public and must match the statement.
     pub fn prove(
         &self,
