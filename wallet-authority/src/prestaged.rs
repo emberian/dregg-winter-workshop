@@ -1846,6 +1846,10 @@ fn encode_approval(out: &mut Vec<u8>, approval: &Approval) {
                 put_u64(out, leaf.path.siblings.len() as u64);
                 out.extend_from_slice(leaf.path.siblings.as_flattened());
             }
+            Proof::ZkPasskey(zk) => {
+                out.push(3);
+                put_bytes(out, &zk.to_bytes());
+            }
         }
     }
 }
@@ -1874,6 +1878,10 @@ fn decode_approval(b: &mut &[u8]) -> Option<Approval> {
                     signature,
                     path: MerklePath { index, siblings },
                 }))
+            }
+            3 => {
+                let raw = get_bytes(b)?;
+                Proof::ZkPasskey(Box::new(crate::quorum::ZkPasskeyApproval::from_bytes(&raw)?))
             }
             _ => return None,
         };

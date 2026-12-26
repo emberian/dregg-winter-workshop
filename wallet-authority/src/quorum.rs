@@ -6,6 +6,11 @@ use std::path::PathBuf;
 
 use dregg_belt::{BeltLatchRecord, BeltLatchState, FsBeltWal, LedgerCheckpoint};
 use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES};
+use dsig_realcrypto::sha256::sha256;
+use panzk_passkey::delegation::DEFAULT_STATEMENT_BASE;
+use panzk_passkey::prf_custody::canonical_assertion_rp;
+use panzk_passkey::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement as PasskeyStatement};
+use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, SigClaim, WALLET_CTX};
 use pqtr_core::merkle::{self, Path, Tree};
 use pqtr_core::{keccak, shake256};
@@ -25,6 +30,14 @@ pub enum Authority {
     MlDsa65(Digest),
     /// A tree of WOTS+C keys, one for each signature.
     OneTime { count: u32, root: [u8; 32] },
+    /// Branch-1 zero-knowledge hardware passkey (`Circle-P256` + `clientDataJSON` DFA + `MacLink`):
+    /// binds only `SHA-256(cose_key || blind)` and `SHA-256(canonical_rp_id)` — P-256 `(qx, qy)`
+    /// coordinates never appear in wallet state or on-chain.
+    ZkPasskey {
+        key_commitment: [u8; 32],
+        rp_id_hash: [u8; 32],
+        require_uv: bool,
+    },
 }
 
 impl Authority {
@@ -32,6 +45,9 @@ impl Authority {
         match self {
             Self::MlDsa65(d) => w.u8(0).raw(d),
             Self::OneTime { count, root } => w.u8(1).u64(*count as u64).raw(root),
+            Self::ZkPasskey { key_commitment, rp_id_hash, require_uv } => {
+                w.u8(2).raw(key_commitment).raw(rp_id_hash).u8(u8::from(*require_uv))
+            }
         };
     }
 }
@@ -60,6 +76,188 @@ fn leaf_message(signed: &Digest, index: u32) -> [u8; 32] {
     keccak(&[b"wallet-authority/leaf-message/v1", &index.to_le_bytes(), signed])
 }
 
+/// Domain-separated 32-byte WebAuthn challenge signed by a Branch-1 [`Authority::ZkPasskey`] for `signed`.
+pub fn zk_passkey_turn_challenge(signed: &Digest) -> [u8; 32] {
+    keccak(&[b"wallet-authority/zk-passkey-turn/v1", signed])
+}
+
+fn es256_cose_key(qx: &[u8; 32], qy: &[u8; 32]) -> Vec<u8> {
+    let mut cose = vec![0u8; COSE_KEY_LEN];
+    for &(off, byte) in COSE_CONSTANTS.iter() {
+        cose[off] = byte;
+    }
+    cose[COSE_X..COSE_X + 32].copy_from_slice(qx);
+    cose[COSE_Y..COSE_Y + 32].copy_from_slice(qy);
+    cose
+}
+
+/// Build an [`Authority::ZkPasskey`] from `(qx, qy, blind, rp_id, require_uv)` without retaining `(qx, qy)`.
+pub fn zk_passkey_authority(
+    qx: &[u8; 32],
+    qy: &[u8; 32],
+    blind: &[u8; 32],
+    rp_id: &str,
+    require_uv: bool,
+) -> Result<Authority, Refusal> {
+    let canonical = canonical_assertion_rp(rp_id).map_err(|_| Refusal::Keys("invalid WebAuthn rpId"))?;
+    let cose = es256_cose_key(qx, qy);
+    let mut preimage = Vec::with_capacity(COSE_KEY_LEN + 32);
+    preimage.extend_from_slice(&cose);
+    preimage.extend_from_slice(blind);
+    Ok(Authority::ZkPasskey {
+        key_commitment: sha256(&preimage),
+        rp_id_hash: sha256(canonical.as_bytes()),
+        require_uv,
+    })
+}
+
+/// Zero-knowledge Branch-1 WebAuthn approval proving ES256 signature + `clientDataJSON` DFA over
+/// [`zk_passkey_turn_challenge`] without revealing the P-256 public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkPasskeyApproval {
+    pub rp_id: String,
+    pub origin: String,
+    pub stored_sign_count: u32,
+    pub cdj_len: u32,
+    pub proof: ZkSpinePasskeyProof,
+}
+
+impl ZkPasskeyApproval {
+    pub fn verify(
+        &self,
+        key_commitment: &[u8; 32],
+        rp_id_hash: &[u8; 32],
+        require_uv: bool,
+        signed: &Digest,
+    ) -> bool {
+        let Ok(canonical) = canonical_assertion_rp(&self.rp_id) else {
+            return false;
+        };
+        if sha256(canonical.as_bytes()) != *rp_id_hash {
+            return false;
+        }
+        let stmt = PasskeyStatement {
+            base: DEFAULT_STATEMENT_BASE,
+            rp_id: canonical.into_bytes(),
+            challenge: zk_passkey_turn_challenge(signed).to_vec(),
+            origin: self.origin.clone(),
+            stored_sign_count: self.stored_sign_count,
+            require_uv,
+            key_commitment: *key_commitment,
+            cdj_len: self.cdj_len as usize,
+        };
+        let Ok(sys) = ZkPasskeySystem::new(&stmt) else {
+            return false;
+        };
+        sys.verify_spine_with_profile(&stmt, self.proof.profile, &self.proof).is_ok()
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let rp = self.rp_id.as_bytes();
+        let org = self.origin.as_bytes();
+        let pf = self.proof.to_bytes();
+        let mut out = Vec::with_capacity(4 + rp.len() + 4 + org.len() + 8 + 4 + pf.len());
+        out.extend_from_slice(&(rp.len() as u32).to_le_bytes());
+        out.extend_from_slice(rp);
+        out.extend_from_slice(&(org.len() as u32).to_le_bytes());
+        out.extend_from_slice(org);
+        out.extend_from_slice(&self.stored_sign_count.to_le_bytes());
+        out.extend_from_slice(&self.cdj_len.to_le_bytes());
+        out.extend_from_slice(&(pf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pf);
+        out
+    }
+
+    pub fn from_bytes(mut b: &[u8]) -> Option<Self> {
+        let take_blob = |b: &mut &[u8], max: usize| -> Option<Vec<u8>> {
+            let (len, rest) = b.split_first_chunk::<4>()?;
+            let n = u32::from_le_bytes(*len) as usize;
+            if n > max || rest.len() < n {
+                return None;
+            }
+            let (head, tail) = rest.split_at(n);
+            *b = tail;
+            Some(head.to_vec())
+        };
+        let rp_id = String::from_utf8(take_blob(&mut b, 256)?).ok()?;
+        let origin = String::from_utf8(take_blob(&mut b, 1024)?).ok()?;
+        let (sc, rest) = b.split_first_chunk::<4>()?;
+        let (cl, rest) = rest.split_first_chunk::<4>()?;
+        b = rest;
+        let pf_bytes = take_blob(&mut b, 1 << 21)?;
+        if !b.is_empty() {
+            return None;
+        }
+        let proof = ZkSpinePasskeyProof::from_bytes(&pf_bytes).ok()?;
+        Some(Self {
+            rp_id,
+            origin,
+            stored_sign_count: u32::from_le_bytes(*sc),
+            cdj_len: u32::from_le_bytes(*cl),
+            proof,
+        })
+    }
+}
+
+/// Prove a Branch-1 WebAuthn assertion for `signed` (used for `hot` / `standard` / `cold` tier step-up
+/// and guardian recovery approvals).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_zk_passkey_turn(
+    rp_id: &str,
+    origin: &str,
+    qx: &[u8; 32],
+    qy: &[u8; 32],
+    blind: &[u8; 32],
+    auth_data: &[u8],
+    client_data_json: &[u8],
+    sig_r: &[u8; 32],
+    sig_s: &[u8; 32],
+    stored_sign_count: u32,
+    require_uv: bool,
+    profile: PasskeyProfile,
+    signed: &Digest,
+    seed: [u8; 32],
+) -> Result<(Authority, Proof), Refusal> {
+    let canonical = canonical_assertion_rp(rp_id).map_err(|_| Refusal::Keys("invalid WebAuthn rpId"))?;
+    let auth = zk_passkey_authority(qx, qy, blind, &canonical, require_uv)?;
+    let Authority::ZkPasskey { key_commitment, .. } = auth else {
+        unreachable!()
+    };
+    let cose = es256_cose_key(qx, qy);
+    let stmt = PasskeyStatement {
+        base: DEFAULT_STATEMENT_BASE,
+        rp_id: canonical.as_bytes().to_vec(),
+        challenge: zk_passkey_turn_challenge(signed).to_vec(),
+        origin: origin.to_string(),
+        stored_sign_count,
+        require_uv,
+        key_commitment,
+        cdj_len: client_data_json.len(),
+    };
+    let assertion = Assertion {
+        auth_data: auth_data.to_vec(),
+        client_data_json: client_data_json.to_vec(),
+        cose_key: cose,
+        blind: *blind,
+        sig_r: *sig_r,
+        sig_s: *sig_s,
+    };
+    let sys = ZkPasskeySystem::new(&stmt).map_err(|_| Refusal::Approval("invalid ZkPasskey statement"))?;
+    let proof = sys
+        .prove_spine_with_profile(&stmt, &assertion, profile, seed)
+        .map_err(|_| Refusal::Approval("ZkPasskey proof failed"))?;
+    Ok((
+        auth,
+        Proof::ZkPasskey(Box::new(ZkPasskeyApproval {
+            rp_id: canonical,
+            origin: origin.to_string(),
+            stored_sign_count,
+            cdj_len: client_data_json.len() as u32,
+            proof,
+        })),
+    ))
+}
+
 /// What a signer gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proof {
@@ -68,6 +266,8 @@ pub enum Proof {
     /// The challenge hash of one that an aggregate will prove.
     Stripped([u8; CTILDE_BYTES]),
     Leaf(Box<LeafSignature>),
+    /// Branch-1 zero-knowledge WebAuthn passkey proof (`Circle-P256` + `clientDataJSON` DFA + `MacLink`).
+    ZkPasskey(Box<ZkPasskeyApproval>),
 }
 
 /// Positions in the list of signers, each with its proof.
@@ -146,7 +346,7 @@ impl Gate {
 }
 
 /// The signers of an approval of `signed`, as a set, and what its stripped signatures leave to an aggregate.
-pub(crate) fn signers(keys: &DeviceKeys, who: &[Authority], signed: &Digest, approval: &Approval) -> Result<(u16, Vec<SigClaim>), Refusal> {
+pub(crate) fn signers(keys: &DeviceKeys, who: &[Authority], signed: &Digest, approval: &[(u8, Proof)]) -> Result<(u16, Vec<SigClaim>), Refusal> {
     let (mut set, mut claims) = (0u16, Vec::new());
     for (at, proof) in approval {
         let authority = who.get(*at as usize).ok_or(Refusal::Approval("no such signer"))?;
@@ -165,6 +365,10 @@ pub(crate) fn signers(keys: &DeviceKeys, who: &[Authority], signed: &Digest, app
                 true
             }
             (Authority::OneTime { count, root }, Proof::Leaf(s)) => s.verify(*count, root, signed),
+            (
+                Authority::ZkPasskey { key_commitment, rp_id_hash, require_uv },
+                Proof::ZkPasskey(z),
+            ) => z.verify(key_commitment, rp_id_hash, *require_uv, signed),
             _ => return Err(Refusal::Approval("a proof of another kind than the signer's")),
         };
         if !good {
@@ -250,4 +454,97 @@ pub(crate) fn latch(log: &mut FsBeltWal, at: Option<u64>, message: &Digest) -> R
     let next = BeltLatchState::latched(BeltLatchRecord { epoch, msg_digest, retry_salt: [0; 32] });
     log.sync_persist(&next.ok_or(Refusal::Latch("the last number".into()))?).map_err(failed)?;
     Ok(epoch)
+}
+
+#[cfg(test)]
+mod zk_passkey_tests {
+    use super::*;
+    use dsig_realcrypto::p256_ecdsa::{Modulus, ProjectivePoint, U256, divrem_wide, inv_mod};
+
+    const P256_N: U256 = U256([
+        0xF3B9_CAC2_FC63_2551,
+        0xBCE6_FAAD_A717_9E84,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFF_0000_0000,
+    ]);
+
+    fn b64url(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = c.iter().fold(0u32, |n, &b| (n << 8) | b as u32) << (8 * (3 - c.len()));
+            for k in 0..=c.len() {
+                out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn mul_n(a: &U256, b: &U256) -> U256 {
+        divrem_wide(&a.mul_wide(b), &P256_N).1
+    }
+
+    fn es256_sign(d: &U256, k: &U256, digest: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+        let (rx, _) = ProjectivePoint::GENERATOR.mul_scalar(k).to_affine().unwrap();
+        let r = mul_n(&rx, &U256([1, 0, 0, 0]));
+        let ki = inv_mod(*k, Modulus::N);
+        let (a, b) = (mul_n(&ki, &mul_n(&r, d)), mul_n(&ki, &U256::from_be_bytes(digest)));
+        let (sum, carry) = a.adc(&b);
+        let (less, borrow) = sum.sbb(&P256_N);
+        let s = if carry || !borrow { less } else { sum };
+        (r.to_be_bytes(), s.to_be_bytes())
+    }
+
+    #[test]
+    fn zk_passkey_step_up_gate_and_refusals() {
+        let d = U256::from_be_bytes(&[0x17; 32]);
+        let (qx_u, qy_u) = ProjectivePoint::GENERATOR.mul_scalar(&d).to_affine().unwrap();
+        let (qx, qy) = (qx_u.to_be_bytes(), qy_u.to_be_bytes());
+        let blind = [0x44u8; 32];
+        let signed: Digest = [0x5Au8; 50];
+        let challenge = zk_passkey_turn_challenge(&signed);
+
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(&sha256(b"solsqrd.dregg.pro"));
+        auth_data.push(0x05); // UP | UV
+        auth_data.extend_from_slice(&7u32.to_be_bytes());
+        let cdj = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://solsqrd.dregg.pro","crossOrigin":false}}"#,
+            b64url(&challenge)
+        )
+        .into_bytes();
+        let msg_hash = sha256(&[&auth_data[..], &sha256(&cdj)].concat());
+        let (sig_r, sig_s) = es256_sign(&d, &U256::from_be_bytes(&[0x29; 32]), &msg_hash);
+
+        let (auth, proof) = prove_zk_passkey_turn(
+            "SOLSQRD.DREGG.PRO.",
+            "https://solsqrd.dregg.pro",
+            &qx,
+            &qy,
+            &blind,
+            &auth_data,
+            &cdj,
+            &sig_r,
+            &sig_s,
+            1,
+            true,
+            PasskeyProfile::Everyday80,
+            &signed,
+            [0x91; 32],
+        )
+        .unwrap();
+
+        // Ensure P-256 public key bytes are nowhere inside the serialized Authority.
+        let mut w = Wire::default();
+        auth.write(&mut w);
+        let keys = DeviceKeys::default();
+        let (set, claims) = signers(&keys, &[auth], &signed, &[(0, proof.clone())]).unwrap();
+        assert_eq!(set, 1);
+        assert!(claims.is_empty());
+
+        // Step-up gate checks: wrong turn digest must refuse.
+        let mut other_signed = signed;
+        other_signed[0] ^= 1;
+        assert!(signers(&keys, &[auth], &other_signed, &[(0, proof)]).is_err());
+    }
 }

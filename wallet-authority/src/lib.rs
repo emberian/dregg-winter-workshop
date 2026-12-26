@@ -31,7 +31,10 @@ mod wire;
 pub use effect::{Asset, Party, Payload, SemanticEffect};
 pub use floor::State;
 pub use policy::{AssetLimit, Charter, Keys, Limits};
-pub use quorum::{Approval, Authority, Gate, Node, OneTimeSigner, Proof};
+pub use quorum::{
+    Approval, Authority, Gate, Node, OneTimeSigner, Proof, ZkPasskeyApproval, prove_zk_passkey_turn,
+    zk_passkey_authority, zk_passkey_turn_challenge,
+};
 pub use turn::{Admission, ColdAct, Envelope, Turn};
 
 pub use panzk_zkvm::solana_squared::Digest;

@@ -9958,6 +9958,7 @@ dependencies = [
  "dsig-field",
  "dsig-realcrypto",
  "ml-dsa",
+ "panzk-passkey",
  "panzk-zkvm",
  "pqtr-core",
  "pqtr-sched",

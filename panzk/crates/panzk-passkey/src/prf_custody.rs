@@ -195,6 +195,58 @@ fn fresh_custody_random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>, Pa
     Ok(out)
 }
 
+/// Canonicalize a WebAuthn Relying Party ID (`rpId`, WebAuthn L3 §5.4.1 / RFC 1035):
+/// trims surrounding ASCII whitespace, strips one optional trailing root dot, lowercases ASCII
+/// host labels (`[a-z0-9-]`, each `1..=63` bytes and not starting/ending with `-`, total `1..=253`
+/// bytes), and rejects schemes, ports, paths, IPv6 brackets/colons, or numeric IPv4 literals.
+pub fn canonical_rp_id(rp: &str) -> Result<String, PasskeyError> {
+    let trimmed = rp.trim_matches(|c: char| c.is_ascii_whitespace());
+    let without_root = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if without_root.is_empty() || without_root.len() > 253 {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "rp-id",
+            reason: "WebAuthn rpId must be 1..=253 ASCII domain bytes".into(),
+        });
+    }
+    let lowered = without_root.to_ascii_lowercase();
+    let mut all_numeric = true;
+    for label in lowered.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "rp-id",
+                reason: format!("invalid WebAuthn rpId domain label in '{rp}'"),
+            });
+        }
+        all_numeric &= label.bytes().all(|b| b.is_ascii_digit())
+            || label.strip_prefix("0x").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    if all_numeric {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "rp-id",
+            reason: "WebAuthn rpId cannot be a numeric IP literal".into(),
+        });
+    }
+    Ok(lowered)
+}
+
+/// Canonical RP for a signed assertion. Chrome represents its own extension credential RP by its
+/// exact extension origin. All other inputs go through the DNS RP validator.
+pub fn canonical_assertion_rp(rp: &str) -> Result<String, PasskeyError> {
+    let Some(id) = rp.strip_prefix("chrome-extension://") else { return canonical_rp_id(rp) };
+    if id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c)) {
+        Ok(rp.to_owned())
+    } else {
+        Err(PasskeyError::Witness("invalid Chrome extension RP".into()))
+    }
+}
+
 /// Deterministic WebAuthn `prf` salt for `(rp_id, epoch)`:
 /// `SHA-256("DRGPOOL5/PRF-MASTER/v1|" || rp_id || "|" || decimal(epoch))`.
 pub fn prf_master_salt(rp_id: &[u8], epoch: u64) -> [u8; 32] {
