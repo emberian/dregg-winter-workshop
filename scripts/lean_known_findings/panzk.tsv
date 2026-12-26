@@ -11,7 +11,6 @@ premise never established	PanZk.Bushel.Cap.DerivedIn	run: an accepted derive tur
 premise never established	PanZk.Bushel.CapSys.Closed	run: decidable of the capability graph: no edge crosses G's boundary
 premise never established	PanZk.Bushel.CapSys.Confined	run: decidable of the run's turns: delegations into G are by members
 premise never established	PanZk.Bushel.CapSys.SlicesFit	size: every grant slice ends below 2^64
-premise never established	PanZk.Bushel.CompiledFloor.ProgFloorLive	to prove: liveness of the program P from every live state, per program
 premise never established	PanZk.Bushel.Cosigned.By	run: every cohort member is among the receipt's signers
 premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.PermanentlyBlocked	run: decidable of the world state: spent nullifier, expired slot or revoked leaf
 premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.UnfoundedSet	run: decidable bit-mask condition on the program's facts and rules
