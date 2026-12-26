@@ -1235,6 +1235,113 @@ theorem false_claim_past_window_stays_steps {B : Behaviors} {w w' : IdealVatWorl
   | refl => exact ⟨hc, hd⟩
   | tail _ hs ih => exact false_claim_past_window_stays hs ih.1 ih.2 hf
 
+/-! ### A watcher with the pending list in hand
+
+Use the existing slash rule once per false claim, including repeated claims. A missed window
+or a missing vat stops the sweep. The fuel bounds the number of slashes, not the size of the
+list searched. The clock does not advance during the sweep. -/
+
+def sweep (B : Behaviors) : Nat → IdealVatWorld → Option IdealVatWorld
+  | 0, w => if w.pending.all (fun c => B.holds c.stmt) then some w else none
+  | n + 1, w =>
+    match w.pending.find? (fun c => !B.holds c.stmt) with
+    | none => some w
+    | some c => (slashStep B w c).bind (sweep B n)
+
+theorem sweep_sound {B : Behaviors} {w u : IdealVatWorld} {n : Nat}
+    (h : sweep B n w = some u) :
+    IdealSteps B w u ∧ ∀ c ∈ u.pending, B.holds c.stmt = true := by
+  induction n generalizing w with
+  | zero =>
+    unfold sweep at h
+    split at h
+    · rename_i all
+      cases h
+      exact ⟨.refl _, List.all_eq_true.mp all⟩
+    · cases h
+  | succ n ih =>
+    rw [sweep] at h
+    split at h
+    · rename_i none
+      cases h
+      exact ⟨.refl _, fun c hc => by simpa using List.find?_eq_none.mp none c hc⟩
+    · rename_i c _
+      obtain ⟨v, step, rest⟩ := Option.bind_eq_some_iff.mp h
+      obtain ⟨steps, all⟩ := ih rest
+      exact ⟨IdealSteps.trans (.tail (.refl _) (.step_optimistic_slash c step)) steps, all⟩
+
+/-- A completed sweep certifies the window condition even at the start of any ideal
+prefix leading to the sweep. The next tick, too, leaves no late false claim. -/
+theorem watcher_of_sweep {B : Behaviors} {start w u : IdealVatWorld} {n : Nat}
+    (before : IdealSteps B start w) (h : sweep B n w = some u) :
+    HonestWatcherWithin B start ∧ HonestWatcherWithin B (tick u) := by
+  obtain ⟨steps, all⟩ := sweep_sound h
+  refine ⟨?_, fun c hc hf => by simp [all c hc] at hf⟩
+  intro c hc hf
+  apply Nat.lt_of_not_ge
+  intro late
+  have stays := false_claim_past_window_stays_steps (before.trans steps) hc late hf
+  exact absurd hf (by simp [all c stays.1])
+
+/-- Finishing the sweep rules out the extra transition of the unwatched world
+at every earlier state of the ideal run. -/
+theorem ideal_step_of_sweep {B : Behaviors} {start next w u : IdealVatWorld} {n : Nat}
+    (before : IdealSteps B start w) (h : sweep B n w = some u)
+    (step : UnwatchedStep B start next) : IdealStep B start next :=
+  watched_step_is_ideal (watcher_of_sweep before h).1 step
+
+/-- With the finder and worker present, the sweep succeeds precisely while there is time.
+This direction supplies progress. The other follows from `watcher_of_sweep`. -/
+theorem sweep_complete {B : Behaviors} {w : IdealVatWorld} {n : Nat}
+    (fuel : w.pending.length ≤ n) (hw : HonestWatcherWithin B w)
+    (vats : ∀ c ∈ w.pending, B.holds c.stmt = false →
+      c.finder < w.vats.length ∧ c.worker < w.vats.length) :
+    ∃ u, sweep B n w = some u := by
+  induction n generalizing w with
+  | zero =>
+    have e : w.pending = [] := List.length_eq_zero_iff.mp (by omega)
+    exact ⟨w, by simp [sweep, e]⟩
+  | succ n ih =>
+    rw [sweep]
+    split
+    · exact ⟨_, rfl⟩
+    · rename_i c found
+      have hc := List.mem_of_find?_eq_some found
+      have hf : B.holds c.stmt = false := by simpa using List.find?_some found
+      obtain ⟨f, k⟩ := vats c hc hf
+      obtain ⟨v, step⟩ := slash_enabled_in_window hc (hw c hc hf) hf
+        (List.getElem?_eq_getElem f) (List.getElem?_eq_getElem k)
+      have facts : v.pending = w.pending.erase c ∧ v.era = w.era ∧ v.vats.length = w.vats.length := by
+        unfold slashStep at step
+        split at step
+        · split at step
+          · cases step
+          · rename_i first
+            obtain ⟨_, second, rfl⟩ := Option.map_eq_some_iff.mp step
+            obtain ⟨_, _, rfl⟩ := credit_spec first
+            obtain ⟨_, _, rfl⟩ := credit_spec second
+            simp
+        · cases step
+      rw [step, Option.bind_some]
+      obtain ⟨pending, era, len⟩ := facts
+      apply ih
+      · rw [pending, List.length_erase_of_mem hc]; omega
+      · intro d hd
+        rw [era]
+        exact hw d (List.mem_of_mem_erase (pending ▸ hd))
+      · intro d hd
+        rw [len]
+        exact vats d (List.mem_of_mem_erase (pending ▸ hd))
+
+/-- State evidence alone decides the ideal window condition. No claim is made about
+a host's access to this list or when the host runs a watcher. -/
+theorem watcher_iff_sweep {B : Behaviors} {w : IdealVatWorld}
+    (vats : ∀ c ∈ w.pending, B.holds c.stmt = false →
+      c.finder < w.vats.length ∧ c.worker < w.vats.length) :
+    HonestWatcherWithin B w ↔ ∃ u, sweep B w.pending.length w = some u :=
+  ⟨fun hw => sweep_complete (Nat.le_refl _) hw vats,
+    fun ⟨_, h⟩ => (watcher_of_sweep (.refl _) h).1⟩
+
 /-! ### Occurrences of a run, read from its head -/
 
 theorem not_occurs_nil {R : RealSystem} {start last u v : R.State} {m : R.Msg} :
@@ -1260,6 +1367,52 @@ theorem occurs_cons_inv {R : RealSystem} {start last u v : R.State} {m n : R.Msg
     cases before with
     | cons hacc rest => exact .inr ⟨_, hacc, pre, post, rfl, rest, edge, after⟩
 
+/-- Check the challenge docket in message order. A later challenge cannot justify
+a settlement. Acceptance of the trace supplies the deadline check on each challenge. -/
+def docketCovers (B : Behaviors) : List PendingClaim → List CourtMsg → Bool
+  | _, [] => true
+  | ds, .act _ :: ms => docketCovers B ds ms
+  | ds, .challenge c :: ms => docketCovers B (c :: ds) ms
+  | ds, .settle c :: ms => (B.holds c.stmt || decide (c ∈ ds)) && docketCovers B ds ms
+
+theorem court_watched_of_docket {B : Behaviors} {s t : CourtState} {ms : List CourtMsg}
+    (ok : docketCovers B s.challenged ms = true) : Watched (court B) s ms t := by
+  induction ms generalizing s with
+  | nil => exact fun _ _ _ _ _ occ => absurd occ not_occurs_nil
+  | cons m ms ih =>
+    intro u a v bond win occ cert
+    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨next, edge, rest⟩
+    · cases a with
+      | act | challenge => cases cert
+      | settle c =>
+        refine ⟨?_, trivial⟩
+        intro hf
+        simpa only [hf, Bool.false_or, decide_eq_true_eq] using (Bool.and_eq_true_iff.mp ok).1
+    · apply ih (s := next) _ u a v bond win rest cert
+      change courtAccepts B s m next at edge
+      cases m with
+      | act a => rw [edge.2.1]; exact ok
+      | challenge c => rw [edge.2.2.2]; exact ok
+      | settle c =>
+        have e : next.challenged = s.challenged := by
+          rcases edge.2 with fin | missed | ruled
+          · exact fin.2.1
+          · exact missed.2.2.1
+          · exact ruled.2.2.2.2.2.2.1
+        rw [e]
+        exact (Bool.and_eq_true_iff.mp ok).2
+
+/-- A court trace whose docket checks conserves value and every issuer's units, or
+records a loss covering the bond at a settlement in this trace. -/
+theorem court_conserves_or_forfeits {B : Behaviors} {s t : CourtState} {ms : List CourtMsg}
+    (run : RealTrace (court B) s ms t) (ok : docketCovers B s.challenged ms = true) :
+    (worldValue t.world = worldValue s.world ∧ ∀ i, worldUnits i t.world = worldUnits i s.world) ∨
+      Forfeited (court B) s ms t := by
+  rcases real_trace_conserves_or_forfeits (court_carriers B s ms)
+      (court_watched_of_docket ok) run s.world rfl with ⟨_, rfl, h⟩ | h
+  · exact .inl h
+  · exact .inr h
+
 /-! ### One run of each verdict
 
 `lateClaim` is a false claim of `lyingB` with bond and value at risk `10`, an effect of `4` and its
@@ -1282,6 +1435,19 @@ def courtLost : CourtState :=
 
 /-- The same programs, with every statement true. -/
 def truthfulB : Behaviors := { lyingB with holds := fun _ => true }
+
+/-- The same false claim twice at era four needs two slashes. At its deadline no
+sweep can clear even one copy. The court checks a challenge only before settlement. -/
+#tooth tooth_sweep_and_docket :
+    let twice := { courtOpen.world with pending := [lateClaim, lateClaim] }
+    sweep lyingB 2 twice = some ⟨4, [underVat 2, underVat 8], [], [], 18⟩ ∧
+    sweep lyingB 1 twice = none ∧ sweep lyingB 1 courtDue.world = none ∧
+    docketCovers lyingB [] [.challenge lateClaim, .act .tick, .settle lateClaim] = true ∧
+    docketCovers lyingB [] [.settle lateClaim, .challenge lateClaim] = false ∧
+    docketCovers truthfulB [] [.settle lateClaim] = true := by decide
+
+#assert_std_axioms sweep_sound watcher_of_sweep ideal_step_of_sweep sweep_complete watcher_iff_sweep
+  court_watched_of_docket court_conserves_or_forfeits tooth_sweep_and_docket
 
 theorem court_watched_run :
     RealTrace (court lyingB) courtOpen [.challenge lateClaim, .act .tick, .settle lateClaim] courtRuled :=
@@ -1324,16 +1490,7 @@ theorem court_truthful_run :
     (Watched (court truthfulB) courtUnwatched [.settle lateClaim] courtLost ∧
       ∃ w, IdealSteps truthfulB courtUnwatched.world w ∧ courtAbs courtLost w) := by
   refine ⟨⟨?_, ?_, by decide, by decide⟩, ⟨?_, ?_, ?_⟩, ?_, ?_⟩
-  · intro u m v bond win occ hcert
-    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s1, h1, occ⟩
-    · cases hcert
-    obtain ⟨_, _, _, rfl⟩ : _ ∧ _ ∧ _ ∧ s1 = { courtOpen with challenged := lateClaim :: courtOpen.challenged } := h1
-    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s2, h2, occ⟩
-    · cases hcert
-    obtain ⟨_, hch, _⟩ : _ ∧ s2.challenged = [lateClaim] ∧ _ := h2
-    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s3, _, occ⟩
-    · exact ⟨fun _ => hch ▸ List.mem_cons_self, trivial⟩
-    · exact absurd occ not_occurs_nil
+  · exact court_watched_of_docket (by decide)
   · exact ⟨courtDue, .settle lateClaim, courtRuled, 10, 0, 10,
       ⟨[.challenge lateClaim, .act .tick], [], rfl,
         .cons (show courtAccepts lyingB courtOpen (.challenge lateClaim) courtChallenged from
@@ -1362,13 +1519,7 @@ theorem court_truthful_run :
     have hw : courtLost.world = w := habs
     rw [← hw] at hstay
     exact absurd hstay (by decide)
-  · intro u m v bond win occ hcert
-    rcases occurs_cons_inv occ with ⟨rfl, rfl, _, _⟩ | ⟨s1, _, occ⟩
-    · refine ⟨?_, trivial⟩
-      show truthfulB.holds lateClaim.stmt = false → lateClaim ∈ courtUnwatched.challenged
-      intro hfalse
-      exact absurd hfalse (by decide)
-    · exact absurd occ not_occurs_nil
+  · exact court_watched_of_docket (by decide)
   · exact ⟨courtLost.world, .tail (.refl _) (.step_optimistic_finalize lateClaim (by decide)), rfl⟩
 
 /-- The contract, applied to the watched run: with the carriers the court was shown to meet, the run

@@ -333,6 +333,22 @@ calls has no opening of an escrow in it. -/
     rw [e, none] at this
     cases this
 
+/-- Replay the escrow opening above. Here the example commitment records the count.
+Leaving the count alone, omitting the payment or adding a second asset all fail. -/
+#tooth tooth_replay_opens :
+    let K := escrowHost (fun p => BitVec.ofNat 400 p.1) (fun st _ => st.key = 5#400)
+    let x : Session escrowSpec := ⟨.ordered, 0, Escrow.cls.vacant, [(anyone, opens)]⟩
+    let st : LegStatement := ⟨1#400, 5#400, 0, 0, 0#400, 1#400, [⟨7#64, 40#64⟩]⟩
+    let replay := K.replay (fun s _ => decEq s.key 5#400)
+    replay st x = true ∧ replay { st with after := st.before } x = false ∧
+      replay { st with deltas := [] } x = false ∧
+      replay { st with deltas := ⟨8#64, 1#64⟩ :: st.deltas } x = false ∧
+      replay { st with key := 4#400 } x = false ∧
+      replay { st with after := st.before } { x with mode := .confluent } = false := by
+  exact ⟨by kernel_rfl, by kernel_rfl, by kernel_rfl, by kernel_rfl, by kernel_rfl, by kernel_rfl⟩
+
+#assert_std_axioms tooth_replay_opens
+
 end Example
 
 #assert_std_axioms value_is_ordered noncommuting_is_ordered repeating_is_ordered confluent_leg_moves_nothing batches_fold orderless

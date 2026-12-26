@@ -184,6 +184,65 @@ abbrev Reading (P : Type) (B : BushelSpec) := Digest50 → LegStatement → P �
 def Hosted {P : Type} (be : Backend P) (K : Host B) (open_ : Reading P B) (vk : Digest50) : Prop :=
   ∀ st prf, be.leg vk st prf = true → K.Says st (open_ vk st prf)
 
+section Replay
+
+/-! ### A receiver that can replay the session -/
+
+/-- Check every asset that either the leg or the journal mentions. Compare signed
+totals in ℤ so a withdrawal never needs a negated word to fit in 64 bits. -/
+def Sense.matchesDeltas (s : Sense) (leg log : DeltaVec) : Bool :=
+  (leg ++ log).all fun d => DeltaVec.net leg d.asset == s.sign * DeltaVec.net log d.asset
+
+theorem Sense.matchesDeltas_iff (s : Sense) (leg log : DeltaVec) :
+    s.matchesDeltas leg log = true ↔ ∀ a, DeltaVec.net leg a = s.sign * DeltaVec.net log a := by
+  rw [matchesDeltas, List.all_eq_true]
+  constructor
+  · intro h a
+    by_cases seen : ∃ d ∈ leg ++ log, d.asset = a
+    · obtain ⟨d, hd, rfl⟩ := seen
+      exact beq_iff_eq.mp (h d hd)
+    · rw [DeltaVec.net_eq_zero_of_not_mem leg a (fun d hd e => seen ⟨d, List.mem_append_left _ hd, e⟩),
+          DeltaVec.net_eq_zero_of_not_mem log a (fun d hd e => seen ⟨d, List.mem_append_right _ hd, e⟩),
+          Int.mul_zero]
+  · exact fun h d _ => beq_iff_eq.mpr (h d.asset)
+
+variable (K : Host B) (admit : ∀ st x, Decidable (K.admits st x))
+
+/-- Run the journal once. Ordered calls advance the count on acceptance. A confluent
+session keeps its count and every call must belong to the confluent class. -/
+def Host.replay (st : LegStatement) (x : Session B) : Bool :=
+  let j := B.journal K.H .localPeer K.p x.n x.s x.calls
+  let n := match x.mode with
+    | .ordered => j.2.1
+    | .confluent => x.n
+  decide (st.before = K.H (x.n, x.s)) && decide (st.after = K.H (n, j.2.2)) &&
+    K.sense.matchesDeltas st.deltas (movedBy j.1) && @decide _ (admit st x) &&
+    decide (x.mode = .confluent → ∀ c ∈ x.calls, B.confluent.isConfluent c.2 = true)
+
+theorem Host.replay_iff (st : LegStatement) (x : Session B) :
+    K.replay admit st x = true ↔ K.Says st x := by
+  simp only [replay, Bool.and_eq_true, decide_eq_true_eq, Sense.matchesDeltas_iff, BushelSpec.journal_state]
+  exact ⟨fun ⟨⟨⟨⟨b, a⟩, d⟩, c⟩, u⟩ => ⟨b, a, d, c, u⟩,
+    fun h => ⟨⟨⟨⟨h.before, h.after⟩, h.deltas⟩, h.calls⟩, h.unordered⟩⟩
+
+/-- A receiver with the session in hand keeps the original proof check and replays
+the class at this key alone. A receiver with only a private proof still needs soundness. -/
+def replayBackend {P : Type} (be : Backend P) (open_ : Reading P B) (vk : Digest50) : Backend P :=
+  { be with leg := fun key st p =>
+      be.leg key st p && (if key = vk then K.replay admit st (open_ key st p) else true) }
+
+theorem replay_leg_iff {P : Type} (be : Backend P) (open_ : Reading P B) (vk : Digest50) (st : LegStatement) (p : P) :
+    (replayBackend K admit be open_ vk).leg vk st p = true ↔ be.leg vk st p = true ∧ K.Says st (open_ vk st p) := by
+  simp only [replayBackend, ↓reduceIte, Bool.and_eq_true, Host.replay_iff]
+
+theorem hosted_replay {P : Type} (be : Backend P) (open_ : Reading P B) (vk : Digest50) :
+    Hosted (replayBackend K admit be open_ vk) K open_ vk :=
+  fun st p ok => ((replay_leg_iff K admit be open_ vk st p).mp ok).2
+
+#assert_std_axioms Sense.matchesDeltas_iff Host.replay_iff replay_leg_iff hosted_replay
+
+end Replay
+
 /-- Every key the floor `f` admits is the class's. For `f` a compiled class, `floorHolds_of_cert` is this without the reading. -/
 def FloorHosts {P : Type} (be : Backend P) (K : Host B) (open_ : Reading P B) (f : Digest50) : Prop :=
   ∀ vk prf, be.floor f vk prf = true → Hosted be K open_ vk
