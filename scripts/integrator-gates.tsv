@@ -986,7 +986,7 @@ ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::fold_plan_reserves_
 ssq-node-on-lean	solana-squared-node	lib	-	l1_shown::resume_validates_the_suffix_and_skips_repeated_writes	light	-	--nocapture
 ssq-node-on-lean	panzk-zkvm	lib	-	exit_tree_v3_every_path_matches_the_wire_proof legacy_payout_paths_encode_each_exit_at_its_own_index	light	-	--nocapture
 studio	panzk-zkvm	lib	-	solana_squared::collection::store::tests::	light	-	--nocapture
-bounty-contract	panzk-zkvm	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction	light	-	--nocapture
+bounty-contract	panzk-zkvm	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction bounty_hunter_multiport bounty_hunter_respects bounty_hunter_factors bounty_hunter_leaves bounty_hunter_folds bounty_hunter_makes	light	-	--nocapture
 pool5-consolidate-widths	panzk-zkvm	lib	-	all_widths_preserve_the_statement_and_reject_mutations	light	-	--nocapture
 evmlift	panzk-zkvm	lib	-	weth9_zk_proof_settles_through_evidence_verifier_and_refuses_spoofed_token	light	-	--nocapture
 ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::the_program_checks_its_children	light	-	--nocapture
@@ -1060,7 +1060,7 @@ flow-share-proof	panzk-zkvm	lib	-	flow_share_proof::tests accountable_liveness::
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture
 focil	solana-squared-node	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal	light	-	--nocapture
-keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests	light	-	--nocapture
+keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch	light	-	--nocapture
 studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 fable-q3-peer	panzk-zkvm	lib	-	solana_squared::polytope_margin::settlement:: solana_squared::polytope_margin::tests::settlement_uses	light	-	-
@@ -1070,3 +1070,4 @@ q2-pass2	solana-squared-node	test:chaos_netsim	-	strangers_have_few_proofs_check
 q2-pass2	solana-squared-node	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-
 q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_sends_no_member_after_batches_that_nobody_made	light	-	--nocapture
 ssq-ticket-lease	panzk-zkvm	lib	-	solana_squared::slot_encrypt::ticket_lease::	light	-	-
+bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1
