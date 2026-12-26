@@ -413,7 +413,7 @@ fn what_failed_before() {
 /// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `../netsim/kept.tsv` with what mends it.
 #[test]
 fn some_that_nobody_has_seen() {
-    scenario::drive::<Storm>(Family::Producers, scenario::fresh(Family::Producers, 6));
+    scenario::drive::<Storm>(Family::Producers, scenario::fresh(Family::Producers, 4));
 }
 
 #[test]

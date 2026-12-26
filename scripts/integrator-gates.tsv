@@ -979,5 +979,5 @@ frozen-subasset-unwind	panzk-zkvm	lib	-	frozen_subasset_unwind::	light	-	-
 autopoietic-venue	panzk-zkvm	lib	-	autopoietic_venue:: scoring_dealer_leg_checks an_account_owes_its_own	light	-	-
 census	panzk-unimodular-clearing	test:adversarial_cohort_sim	-	-	light	-	-
 scenarios	solana-squared-node	test:chaos_netsim	-	storm:: scenario::	light	-	--nocapture
-scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	light	-	--nocapture
+scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1
 scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
