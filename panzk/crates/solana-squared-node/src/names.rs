@@ -381,11 +381,11 @@ impl Book {
         Ok(number)
     }
 
-    /// Take in an entry of L1's queue that is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of the batch: whoever
-    /// makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
-    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], slot: u64, profile: BinZkProfile) {
+    /// Take in the entry at `place` of L1's queue, which is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of
+    /// the batch: whoever makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
+    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], place: u64, slot: u64, profile: BinZkProfile) {
         let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
-        match dir.take_forced(payload, slot) {
+        match dir.take_forced(payload, place, slot) {
             Taken::Nothing => return,
             Taken::Compact(id, payload) => {
                 let before = names.v2.machine.receipts().len();
@@ -413,10 +413,10 @@ impl Book {
         self.moved = true;
     }
 
-    /// Drop the uploads that did not become whole in their time.
-    pub fn unfinished(&mut self, names: &mut Arc<Names>, slot: u64) {
-        if names.dir.uploads_over(slot) {
-            let over = Arc::make_mut(&mut Arc::make_mut(names).dir).drop_uploads(slot);
+    /// Drop the uploads that are not whole and for which the next entry of L1's queue, the one at `place`, is too late.
+    pub fn unfinished(&mut self, names: &mut Arc<Names>, place: u64) {
+        if names.dir.uploads_over(place) {
+            let over = Arc::make_mut(&mut Arc::make_mut(names).dir).drop_uploads(place);
             self.ordered.extend(over.into_iter().map(|id| (id, Outcome::Unfinished)));
             self.moved = true;
         }
@@ -655,7 +655,7 @@ mod tests {
     #[test]
     fn a_name_that_l1_ordered_needs_no_room_and_is_answered_for() {
         use dsig_realcrypto::mlkem_diversified::Wallet;
-        use oblivious_naming::forced::{UPLOAD_SLOTS, upload};
+        use oblivious_naming::forced::{UPLOAD_ENTRIES, upload};
         use oblivious_naming::job::Job;
 
         let inst = [7; 4];
@@ -669,7 +669,7 @@ mod tests {
         };
         let mut names = Arc::new(Names::new(&inst).unwrap());
         let mut book = Book { acts: MOST, ..Book::default() };
-        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, BinZkProfile::Standard128));
+        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, 5, BinZkProfile::Standard128));
         let alice = tx(1, "alice");
         assert!(book.name(&mut names, &alice.to_bytes(), BinZkProfile::Standard128).unwrap_err().contains("all the names"));
         let (first, entries) = upload(&alice.to_bytes()).unwrap();
@@ -683,9 +683,9 @@ mod tests {
         let (never, entries) = upload(&tx(4, "carol").to_bytes()).unwrap();
         take(&mut book, &mut names, &entries[..2]);
         assert_eq!((names.dir.registered_count(), names.dir.forced_box_len(), names.dir.uploads()), (1, 0, 1));
-        book.unfinished(&mut names, 5 + UPLOAD_SLOTS);
+        book.unfinished(&mut names, 5 + UPLOAD_ENTRIES);
         assert_eq!(names.dir.uploads(), 1);
-        book.unfinished(&mut names, 6 + UPLOAD_SLOTS);
+        book.unfinished(&mut names, 6 + UPLOAD_ENTRIES);
         assert_eq!(names.dir.uploads(), 0);
         let data: Vec<u8> = book.published().iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
         let told = published_in(&data, 0).unwrap();

@@ -2106,7 +2106,7 @@ impl Work {
                 self.batch.deposit_back(to, d.amount, back).map_err(why)?;
                 if is_forced(brings) {
                     let slot = self.slot();
-                    self.book.ordered(&mut self.state.names, brings, slot, env.of.profile);
+                    self.book.ordered(&mut self.state.names, brings, index, slot, env.of.profile);
                 }
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
@@ -3353,7 +3353,7 @@ impl Draft {
         let inbox = state.ledger.inbox;
         let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
-        w.book.unfinished(&mut w.state.names, slot);
+        w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
@@ -5307,7 +5307,7 @@ mod tests {
             (rest, batches) = (&rest[n..], batches + 1);
             t.state = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
         }
-        assert!(32 * batches < oblivious_naming::forced::UPLOAD_SLOTS, "{batches} batches: others' entries can keep an upload from its end");
+        println!("{batches} batches before the one with the last part");
         let theirs = MempoolAction::Name { tx_hex: hex::encode(eve.to_bytes()) };
         let a = t.take(vec![last.clone()], vec![theirs], &[]);
         assert!(a.results[0].as_ref().unwrap_err().contains("NameAlreadyRegistered"), "{:?}", a.results);
@@ -5316,6 +5316,109 @@ mod tests {
         assert_eq!(told.entries.iter().map(|e| e.owner_auth_root).collect::<Vec<_>>(), [alice.statement.new_owner_auth_root]);
         assert_eq!(t.state.ledger.inbox, first + entries.len() as u64);
         assert!(a.script.epoch_openings.iter().all(Option::is_none));
+        assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
+    }
+
+    /// The same through the vault's own program, the one that Lean compiles and a proof network deploys: each entry is a transaction to it, and what the batches take in is read from the
+    /// accounts that it wrote. Others' entries are among the parts, and the parts are not in their order. The batch with the last part registers the name before the sequencer's own for
+    /// the same handle, says so in its data, and the first batch is the next prefix of the vault's queue as the vault has it.
+    #[cfg(feature = "litesvm-backend")]
+    #[test]
+    fn a_name_through_the_vaults_program_comes_before_the_sequencers() {
+        use crate::l1::L1Adapter as _;
+        use crate::l1::clean::Kind;
+        use oblivious_naming::forced::{PAYLOAD, upload};
+        use oblivious_naming::job::Job;
+        use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
+        let dir = tempfile::tempdir().unwrap();
+        let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
+        let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
+        let mut made = generate_cluster_configs(&options).unwrap();
+        // The vault asks for two circuits with two names. No batch is settled here, so the names are of none.
+        let p = made.manifest.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([0x77; 32], [0xE3; 32], [0x5E; 32]);
+        let m = &made.manifest;
+        let so = crate::vault_program::of(m, None).unwrap();
+        assert!(*so == *crate::vault_program::LEAN, "a proof network's vault is Lean's program");
+        let checker = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
+        let l = crate::cli::bootstrap_l1_with_verifier(m, &so, &made.keys_dir, Some(&checker)).unwrap();
+
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let scope = t.state.names.dir.directory_scope();
+        let tx = |n: u8| {
+            let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces: None, account: [n; 32], solana: [n; 32], payment: payment(n), name: "alice".into() };
+            ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).unwrap()
+        };
+        let (alice, eve) = (tx(1), tx(2));
+        let (id, mut parts) = upload(&alice.to_bytes()).unwrap();
+        assert!(parts.len() > 40 && parts.iter().all(|p| p.len() <= PAYLOAD));
+        // The manifest, then the parts from the last to the first, so that the one with the statement comes last of all.
+        parts[1..].reverse();
+        let first = l.head().unwrap().total;
+        assert_eq!((first, t.state.ledger.inbox), (0, 0));
+        let sends = |payload: &[u8]| l.enqueue(Kind::EpochEnvelope, [8; 32], 0, None, payload, None).unwrap();
+        for (i, part) in parts.iter().enumerate() {
+            sends(part);
+            match i {
+                // Somebody's deposit, a part that is not what the manifest says, and a manifest of nothing.
+                3 => drop(l.deposit(1_000, &solana_key(&[9; 32]), None).unwrap()),
+                7 => {
+                    let mut spoilt = parts[5].clone();
+                    *spoilt.last_mut().unwrap() ^= 1;
+                    drop(sends(&spoilt));
+                }
+                11 => drop(sends(&[&b"DRGNFRM1"[..], &[0x5A; 32]].concat())),
+                _ => {}
+            }
+        }
+        let sent = parts.len() as u64 + 3;
+        // What the program wrote: the vault's count, and an account an entry with the bytes that were sent.
+        let on_l1 = l.observe_vault().unwrap();
+        assert_eq!((l.head().unwrap().total, on_l1.pending_deposits.len() as u64), (sent, sent));
+        let entries: Vec<Entry> = on_l1.pending_deposits.iter().map(|d| d.to_entry().unwrap()).collect();
+        assert_eq!(entries.iter().filter(|e| e.of.kind == KIND_SEAL).map(|e| e.brings.clone()).filter(|b| parts.contains(b)).collect::<Vec<_>>(), parts);
+        assert!(entries.iter().all(|e| e.of.kind != KIND_SEAL || e.epoch_digest().is_some()));
+
+        let (last, before) = entries.split_last().unwrap();
+        let (mut rest, mut batches) = (before, 0);
+        while !rest.is_empty() {
+            let mut n = rest.len();
+            while let Err(e) = Draft::new(&mut t.sequencer, &t.state, &rest[..n]) {
+                println!("{n} entries: {e}");
+                n = n.checked_sub(1).filter(|n| *n > 0).expect("a batch takes in one");
+            }
+            let at = t.state.ledger.inbox;
+            let a = t.take(rest[..n].to_vec(), vec![], &[]);
+            assert_eq!((a.inbox, t.state.ledger.inbox), (at, at + n as u64));
+            assert!(names_of(&a.data).unwrap().ordered.is_empty());
+            // Every entry that the batch took is the vault's record at that place.
+            for (seq, d) in (at..).zip(&a.deposits) {
+                assert!(l.inbox_record(seq).unwrap().wire().to_entry().unwrap().of == *d, "entry {seq}");
+            }
+            if batches == 0 {
+                // The vault has settled nothing, so this batch is the one that it takes next, and its statement names the prefix that the vault's chain has there.
+                let f = a.root_public_frame(&l, None).unwrap();
+                assert_eq!((f.statement.consumed_to, f.statement.consumed_inbox_chain), (n as u64, l.inbox_record(n as u64 - 1).unwrap().chain));
+            }
+            println!("a batch took {n}");
+            (rest, batches) = (&rest[n..], batches + 1);
+            t.state = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+        }
+        assert_eq!((t.state.names.dir.uploads(), t.state.names.dir.registered_count()), (2, 0), "the name's upload and the manifest of nothing wait");
+
+        let theirs = MempoolAction::Name { tx_hex: hex::encode(eve.to_bytes()) };
+        let a = t.take(vec![last.clone()], vec![theirs], &[]);
+        assert!(a.results[0].as_ref().unwrap_err().contains("NameAlreadyRegistered"), "{:?}", a.results);
+        // The batch's data is what its header commits to, and it says what came of the upload.
+        assert_eq!(publish(&a.data).unwrap().0, a.header.zoda);
+        let told = names_of(&a.data).unwrap();
+        assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
+        assert_eq!(told.entries.iter().map(|e| e.owner_auth_root).collect::<Vec<_>>(), [alice.statement.new_owner_auth_root]);
+        assert_eq!((t.state.ledger.inbox, a.header.inbox), (sent, sent));
+        assert_eq!((t.state.names.dir.uploads(), t.state.names.dir.registered_count()), (1, 1));
         assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
     }
 

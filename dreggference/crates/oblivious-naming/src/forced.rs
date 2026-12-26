@@ -3,10 +3,15 @@
 //!
 //! An entry of L1's queue holds [`PAYLOAD`] bytes and a transaction of a name has a hundred thousand, so it goes in as several entries. The first is the **manifest**, the digests of all parts; its own
 //! digest is what the upload goes by. Each **part** says of which upload it is and at which place. A part that is not what the manifest says is nothing, whoever sent it, so nobody can spoil
-//! an upload that is not theirs, and anybody may send what is missing. Parts come in any order, but after their manifest.
+//! an upload that is not theirs, and anybody may send what is missing. Parts come in any order, but after their manifest. Every part but the last is full, so a transaction has one manifest
+//! and an upload's name says which transaction it is.
 //!
-//! When the last part is there the transaction is in the directory's queue, from the slot of the batch that took the part in ([`ObliviousDirectory::finalize_epoch`]). An upload that is not whole
-//! [`UPLOAD_SLOTS`] after its manifest is dropped. What waits is under the directory's root.
+//! When the last part is there the transaction is in the directory's queue, from the slot of the batch that took the part in ([`ObliviousDirectory::finalize_epoch`]). What waits is under the
+//! directory's root.
+//!
+//! **An upload's time is counted in entries of L1's queue.** One that is not whole when [`UPLOAD_ENTRIES`] more entries have been taken in after its manifest is dropped. Slots of the ledger
+//! do not count: whoever makes the batches says how many entries a slot takes in, and L1 asks only that the queue moves, so by slots an upload's time could be let run out while its parts wait on
+//! L1. By entries, an upload ends early only where that many entries of others are between its manifest and its last part in L1's own order.
 
 use super::*;
 
@@ -14,9 +19,9 @@ use super::*;
 pub const PAYLOAD: usize = 2_560;
 /// Parts of an upload, at most: enough for a uniform proof of 128 bits, and not for one of `MicroVoleith`.
 pub const MOST_PARTS: usize = 64;
-/// Slots of the ledger in which an upload has to become whole. A batch's proof has room for four entries, so an upload takes twelve batches, and whoever would keep it from its end has to put
-/// some two thousand entries of their own among its parts. What is kept of uploads by then is five megabytes at most.
-pub const UPLOAD_SLOTS: u64 = 512;
+/// Entries of L1's queue after a manifest among which its parts have to be. Whoever would keep an upload from its end has to put this many entries of their own among its parts, in the order
+/// that L1 gives them. No more manifests than this are under way at once, and what is kept of uploads is five megabytes at most.
+pub const UPLOAD_ENTRIES: u64 = 2_048;
 const MANIFEST: &[u8; 8] = b"DRGNFRM1";
 const PART: &[u8; 8] = b"DRGNFRP1";
 const PART_HEAD: usize = 8 + 32 + 2;
@@ -32,6 +37,7 @@ type Id = [u8; 32];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Upload {
     id: Id,
+    /// The place of its manifest in L1's queue.
     since: u64,
     digests: Vec<Id>,
     parts: Vec<Option<Vec<u8>>>,
@@ -122,12 +128,12 @@ impl ObliviousDirectory {
         self.uploads.len()
     }
 
-    /// Take in an entry of L1's queue in the ledger's slot `slot`.
-    pub fn take_forced(&mut self, payload: &[u8], slot: u64) -> Taken {
+    /// Take in the entry at `place` of L1's queue, in the ledger's slot `slot`.
+    pub fn take_forced(&mut self, payload: &[u8], place: u64, slot: u64) -> Taken {
         if payload.len() > PAYLOAD {
             return Taken::Nothing;
         }
-        if let Some(u) = Upload::begin(payload, slot) {
+        if let Some(u) = Upload::begin(payload, place) {
             if self.uploads.iter().any(|x| x.id == u.id) {
                 return Taken::Nothing;
             }
@@ -136,11 +142,13 @@ impl ObliviousDirectory {
             return Taken::Kept;
         }
         let Some((head, body)) = payload.split_at_checked(PART_HEAD).filter(|(h, b)| h.starts_with(PART) && !b.is_empty()) else { return Taken::Nothing };
-        let place = u16::from_le_bytes([head[40], head[41]]);
+        let part = u16::from_le_bytes([head[40], head[41]]);
         let Some(at) = self.uploads.iter().position(|u| u.id[..] == head[8..40]) else { return Taken::Nothing };
         let u = &mut self.uploads[at];
-        let i = usize::from(place);
-        if u.digests.get(i) != Some(&part_digest(place, body)) || u.parts[i].is_some() {
+        let i = usize::from(part);
+        // A part that is short and not the last would be of another manifest for the same transaction.
+        let whole = body.len() == PART_BYTES || i + 1 == u.digests.len();
+        if u.over(place) || !whole || u.digests.get(i) != Some(&part_digest(part, body)) || u.parts[i].is_some() {
             return Taken::Nothing;
         }
         u.parts[i] = Some(body.to_vec());
@@ -160,16 +168,16 @@ impl ObliviousDirectory {
         }
     }
 
-    /// Whether an upload has run out of time by `slot`.
-    pub fn uploads_over(&self, slot: u64) -> bool {
-        self.uploads.iter().any(|u| u.over(slot))
+    /// Whether an upload has run out of entries where the next of L1's queue is the one at `place`.
+    pub fn uploads_over(&self, place: u64) -> bool {
+        self.uploads.iter().any(|u| u.over(place))
     }
 
     /// Drop them, and say which.
-    pub fn drop_uploads(&mut self, slot: u64) -> Vec<Id> {
-        let over: Vec<Id> = self.uploads.iter().filter(|u| u.over(slot)).map(|u| u.id).collect();
+    pub fn drop_uploads(&mut self, place: u64) -> Vec<Id> {
+        let over: Vec<Id> = self.uploads.iter().filter(|u| u.over(place)).map(|u| u.id).collect();
         if !over.is_empty() {
-            self.uploads.retain(|u| !u.over(slot));
+            self.uploads.retain(|u| !u.over(place));
             self.advance_generation();
         }
         over
@@ -177,8 +185,9 @@ impl ObliviousDirectory {
 }
 
 impl Upload {
-    fn over(&self, slot: u64) -> bool {
-        self.since.saturating_add(UPLOAD_SLOTS) < slot
+    /// Whether the entry at `place` of L1's queue is too late for it.
+    fn over(&self, place: u64) -> bool {
+        self.since.saturating_add(UPLOAD_ENTRIES) < place
     }
 }
 
@@ -200,7 +209,8 @@ mod tests {
         ZeroRevealTx::of_job(&job, TIER).unwrap()
     }
 
-    /// Parts in any order, twice, and with somebody else's between them. The directory has been quiet for longer than an entry may wait.
+    /// Parts in any order, twice, and with somebody else's between them. The directory has been quiet for longer than an entry may wait, and the batches that take the parts in are far apart:
+    /// more slots pass between two of them than an upload has entries.
     #[test]
     fn a_name_goes_in_by_entries_of_l1() {
         let tx = tx("alice");
@@ -209,25 +219,31 @@ mod tests {
         assert!(entries.iter().all(|e| e.len() <= PAYLOAD && is_forced(e)));
         let mut d = dir();
         let empty = d.directory_root();
-        assert_eq!(d.take_forced(&entries[1], 1_000), Taken::Nothing, "a part before its manifest");
+        let (mut place, mut slot) = (70, 1_000);
+        let mut take = |d: &mut ObliviousDirectory, e: &[u8]| {
+            (place, slot) = (place + 1, slot + 3 * UPLOAD_ENTRIES);
+            d.take_forced(e, place, slot)
+        };
+        assert_eq!(take(&mut d, &entries[1]), Taken::Nothing, "a part before its manifest");
         assert_eq!(d.directory_root(), empty);
-        assert_eq!(d.take_forced(&entries[0], 1_000), Taken::Kept);
+        assert_eq!(take(&mut d, &entries[0]), Taken::Kept);
         assert_ne!(d.directory_root(), empty);
-        assert_eq!(d.take_forced(&entries[0], 1_001), Taken::Nothing);
+        assert_eq!(take(&mut d, &entries[0]), Taken::Nothing);
         for i in (2..entries.len()).rev() {
             let mut spoilt = entries[i].clone();
             *spoilt.last_mut().unwrap() ^= 1;
-            assert_eq!(d.take_forced(&spoilt, 1_001), Taken::Nothing);
+            assert_eq!(take(&mut d, &spoilt), Taken::Nothing);
             let before = d.directory_root();
-            assert_eq!(d.take_forced(&entries[i], 1_001), Taken::Kept);
+            assert_eq!(take(&mut d, &entries[i]), Taken::Kept);
             assert_ne!(d.directory_root(), before);
-            assert_eq!(d.take_forced(&entries[i], 1_001), Taken::Nothing);
+            assert_eq!(take(&mut d, &entries[i]), Taken::Nothing);
         }
         // Whoever joins now goes on from the same.
         let mut joined = ObliviousDirectory::from_bytes(&d.to_bytes().unwrap()).unwrap();
         assert_eq!(joined.directory_root(), d.directory_root());
         for d in [&mut d, &mut joined] {
-            assert_eq!(d.take_forced(&entries[1], 1_002), Taken::Queued(id));
+            assert!(!d.uploads_over(900));
+            assert_eq!(d.take_forced(&entries[1], 900, 1_002), Taken::Queued(id));
             assert_eq!((d.uploads(), d.forced_box_len()), (0, 1));
             // It is due from the slot it came in, and not from the directory's last change.
             assert!(d.preview_epoch(1_017).is_ok());
@@ -242,17 +258,53 @@ mod tests {
     fn an_upload_that_is_no_transaction_or_never_whole_ends() {
         let (id, entries) = upload(&[5; 3 * PART_BYTES]).unwrap();
         let mut d = dir();
-        let got: Vec<Taken> = entries.iter().map(|e| d.take_forced(e, 9)).collect();
+        let got: Vec<Taken> = entries.iter().zip(9..).map(|(e, place)| d.take_forced(e, place, 9)).collect();
         assert_eq!(got, [Taken::Kept, Taken::Kept, Taken::Kept, Taken::Bad(id)]);
         assert_eq!((d.uploads(), d.forced_box_len()), (0, 0));
-        assert_eq!(d.take_forced(&entries[0], 9), Taken::Kept);
-        assert!(!d.uploads_over(9 + UPLOAD_SLOTS) && d.drop_uploads(9 + UPLOAD_SLOTS).is_empty());
-        assert!(d.uploads_over(10 + UPLOAD_SLOTS));
-        assert_eq!(d.drop_uploads(10 + UPLOAD_SLOTS), [id]);
+        assert_eq!(d.take_forced(&entries[0], 9, 9), Taken::Kept);
+        assert!(!d.uploads_over(9 + UPLOAD_ENTRIES) && d.drop_uploads(9 + UPLOAD_ENTRIES).is_empty());
+        // The last entry that is in time, and the first that is not: no slot has passed.
+        assert_eq!(d.take_forced(&entries[1], 9 + UPLOAD_ENTRIES, 9), Taken::Kept);
+        let before = d.directory_root();
+        assert_eq!(d.take_forced(&entries[2], 10 + UPLOAD_ENTRIES, 9), Taken::Nothing);
+        assert_eq!(d.directory_root(), before);
+        assert!(d.uploads_over(10 + UPLOAD_ENTRIES));
+        assert_eq!(d.drop_uploads(10 + UPLOAD_ENTRIES), [id]);
         assert_eq!(d.directory_root(), dir().directory_root());
         assert!(upload(&[]).is_none() && upload(&[0; MOST_PARTS * PART_BYTES + 1]).is_none());
         for bad in [&MANIFEST[..], &[&MANIFEST[..], &[1; 31]].concat(), &[&MANIFEST[..], &[1; 32 * (MOST_PARTS + 1)]].concat(), PART, &[&PART[..], &[1; 34]].concat()] {
-            assert_eq!(d.take_forced(bad, 9), Taken::Nothing);
+            assert_eq!(d.take_forced(bad, 9, 9), Taken::Nothing);
         }
+    }
+
+    /// Uploads of others do not end one, however many there are, and what is kept of them has a bound. The same bytes cut at other places are no upload.
+    #[test]
+    fn floods_of_manifests_end_no_upload_and_a_transaction_has_one_manifest() {
+        let body = [5; 2 * PART_BYTES + 7];
+        let (id, entries) = upload(&body).unwrap();
+        let mut d = dir();
+        assert_eq!(d.take_forced(&entries[0], 0, 0), Taken::Kept);
+        let flood = |n: u64| [&MANIFEST[..], &tshake32(&[&n.to_le_bytes()])].concat();
+        for place in 1..UPLOAD_ENTRIES {
+            assert_eq!(d.take_forced(&flood(place), place, 0), Taken::Kept);
+        }
+        assert_eq!(d.uploads() as u64, UPLOAD_ENTRIES);
+        assert!(d.to_bytes().unwrap().len() < UPLOAD_ENTRIES as usize * PAYLOAD);
+        let got: Vec<Taken> = [2, 1, 3].map(|i| d.take_forced(&entries[i], UPLOAD_ENTRIES, 0)).into();
+        assert_eq!(got, [Taken::Kept, Taken::Kept, Taken::Bad(id)]);
+        // The flood goes as it came, one upload an entry.
+        assert_eq!(d.drop_uploads(UPLOAD_ENTRIES + 1 + 5).len(), 5);
+        assert_eq!(d.drop_uploads(2 * UPLOAD_ENTRIES).len() as u64, UPLOAD_ENTRIES - 6);
+        assert_eq!(d.directory_root(), dir().directory_root());
+
+        // The first part one byte short and the rest moved up: every part is what its manifest says, and the first is not taken.
+        let cut: Vec<&[u8]> = vec![&body[..PART_BYTES - 1], &body[PART_BYTES - 1..2 * PART_BYTES - 1], &body[2 * PART_BYTES - 1..]];
+        let mut manifest = MANIFEST.to_vec();
+        cut.iter().zip(0u16..).for_each(|(b, i)| manifest.extend(part_digest(i, b)));
+        let other = tshake32(&[UPLOAD_TAG, &manifest]);
+        assert_ne!(other, id);
+        assert_eq!(d.take_forced(&manifest, 0, 0), Taken::Kept);
+        let part = |i: u16| [&PART[..], &other, &i.to_le_bytes(), cut[usize::from(i)]].concat();
+        assert_eq!([0, 1, 2].map(|i| d.take_forced(&part(i), 1, 0)), [Taken::Nothing, Taken::Kept, Taken::Kept]);
     }
 }
