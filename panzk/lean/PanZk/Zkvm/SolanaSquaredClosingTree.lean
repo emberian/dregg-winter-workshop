@@ -248,6 +248,15 @@ theorem Runs.fold {inst pre post : Dg} {outs : List Word} (h : ClosedBy H Q (Sho
 theorem Runs.unfold {inst pre post : Dg} {outs : List Word} (h : Runs H Q Says inst pre post outs) : ClosedBy H Q (ShownBy H Q Says (Runs H Q Says) inst) inst pre post outs :=
   h (fun i p q o => ClosedBy H Q (ShownBy H Q Says (Runs H Q Says) i) i p q o) fun _ _ _ _ c => c.mono fun _ s => s.mono fun _ _ _ _ r => Runs.fold r
 
+/-- **What a proof says of the claims that it does not leave**: the span it states has a mark on each of its claims, and each claim marked as shown is shown (`ShownBy`): by a proof of a
+program or of orders, or as the leg of a ledger inside of whose statement the same holds. It is `Runs.unfold` read at the marks, and it is where `ShownBy` comes from: of a tree of runs,
+by `tree_runs`. -/
+theorem Runs.shown {inst pre post : Dg} {outs : List Word} (h : Runs H Q Says inst pre post outs) :
+    ∃ (ps : List Part) (x : Left) (l : List (Dg × Bool)), Linked H Q inst pre ps ∧ lastRoot pre ps = post ∧ total ps = x ∧ l.map (·.1) = x.claims ∧
+      ∀ y, (y, true) ∈ l → ShownBy H Q Says (Runs H Q Says) inst y := by
+  obtain ⟨ps, x, l, ⟨_, lk, lr, tot, _⟩, _, e, by_, _, _⟩ := h.unfold
+  exact ⟨ps, x, l, lk, lr, tot, e, by_⟩
+
 /-! ## A tree of proofs -/
 
 variable {sponge : SpongeRel}
@@ -436,6 +445,6 @@ theorem root_settles_on_l1 {M : Type} {cfg : Config} (bc : BookCfg H Q cfg) (N :
     obtain ⟨len, ex⟩ := passes_totals pass
     exact ⟨ed, ee, as, s', pass, run, g', e'.trans last, by rw [len]; exact bound, len.trans count, by rw [len, enc], by rw [ex, ee]⟩
 
-#assert_std_axioms child_count_bound fold_counts_fit link_spans passes_totals ClosedAlong.singleton run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.more ShownBy.more TakesSigs.more root_settles_on_l1
+#assert_std_axioms child_count_bound fold_counts_fit link_spans passes_totals ClosedAlong.singleton run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold Runs.shown tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.more ShownBy.more TakesSigs.more root_settles_on_l1
 
 end PanZk.Zkvm.SolanaSquared.Closing
