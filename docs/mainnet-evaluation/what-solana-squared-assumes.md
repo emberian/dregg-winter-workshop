@@ -99,7 +99,6 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Zkvm.SolanaSquared.Book.Sound` | the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan) |
 | `PanZk.Zkvm.SolanaSquared.Book.SpendSeen` | the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace |
 | `RvLift.Arx.PortAccepted` | the prover's acceptance share on these host words exceeds the error share |
-| `Solana.QAx.CallsEqsHold` | wiring sumcheck at the shown certificate's table; dsig_agg::wiring's sumcheck over blockInfo has no Lean model (Dsig.Spine.Wiring has copies and constants of one bit, a chained block's equations have three terms) |
 | `Solana.QAx.CertTableSound` | of the shown receipt r, its table's rows and equations; QAxGkr.keccakRows_or_gkr_bound bounds the rows by the Keccak-GKR's error, over coins and given the boundary claims |
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
 | `Solana.SlotReceipt.BatchReceived` | the shown Ed25519 batch proof's statement on these signatures |
