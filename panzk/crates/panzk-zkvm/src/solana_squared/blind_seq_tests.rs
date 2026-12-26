@@ -178,6 +178,8 @@ fn one_sequence_number_locks_one_batch() {
     let r: Vec<_> = (0..2).map(|i| f.members[i].release(&f.com, &lock, &b0, &[]).unwrap().unwrap()).collect();
     assert_eq!(f.com.open(&b0, &f.keys(l0), &r).unwrap(), [Some(payload(1))]);
     assert_eq!(f.com.locks(&lock, &other, &[]), Err(BlindError::Certificate("not a lock of this batch")));
+    // What the members escrowed for a batch opens by the lock of that batch.
+    assert!(f.com.locked_context(&lock, &other, &[]).is_err());
 }
 
 /// The prevotes of round 0 come together only after three members have prevoted another batch in round 2: they precommit round 0 no more, and the number locks what

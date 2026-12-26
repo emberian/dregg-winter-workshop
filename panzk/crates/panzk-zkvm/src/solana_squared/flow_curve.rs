@@ -2974,31 +2974,45 @@ pub fn ambient_overlap(a: &FlowStepSchedule, b: &FlowStepSchedule, bound: u64) -
 const ESCROW_MAX_CIPHERTEXT_BYTES: usize = 256 * 1024;
 const ESCROW_MASK_LIMBS: usize = 3;
 
-/// Batch decryption context `dc = Keccak256("SSQCTX01" || vault || seq || inputs_root || zoda_da_root)`
-/// isolating share escrows across competing proposals and sequence numbers (`Boneh et al. 2025/279`).
-pub fn flow_decryption_context(
-    vault: &[u8; 32],
-    seq: u64,
-    inputs_root: &[u8; 32],
-    zoda_da_root: &[u8; 32],
-) -> [u8; 32] {
-    let mut preimage = [0u8; 8 + 32 + 8 + 32 + 32];
+/// The context that the shares of batch `seq` are escrowed to: `Keccak256("SSQCTX01" || vault || seq || batch_root)`, of the root of the batch (`BlindBatch::root`) that the members vote on.
+///
+/// It is not of the inputs that a quorum sealed. A seal can be hidden from most of the members: whoever has one shows it to a single honest member and has `f + 1` context shares. If they opened anything, the
+/// orders would be read, and the members that heard of nothing would seal them once more, beside another trade or in a sum that has one order less. After a seal alone a share is given in the clear, by
+/// `threshold` members that each log it first, so that no quorum is without one who knows. A lock cannot be hidden so: no other batch has its number, and who signs the next one has seen it.
+pub fn flow_decryption_context(vault: &[u8; 32], seq: u64, batch_root: &[u8; 50]) -> [u8; 32] {
+    let mut preimage = [0u8; 8 + 32 + 8 + 50];
     preimage[..8].copy_from_slice(b"SSQCTX01");
     preimage[8..40].copy_from_slice(vault);
     preimage[40..48].copy_from_slice(&seq.to_le_bytes());
-    preimage[48..80].copy_from_slice(inputs_root);
-    preimage[80..112].copy_from_slice(zoda_da_root);
+    preimage[48..].copy_from_slice(batch_root);
     keccak256(&preimage)
 }
 
-/// Binding commitment `Keccak256("SSQFSHR1" || dc || flow_bytes || tickets_bytes)` published
-/// inside a voter's WAL-durable `AnchorSigned` (`CastAnchorVote`) reply.
-pub fn flow_share_commitment(dc: &[u8; 32], flow_bytes: &[u8], tickets_bytes: &[u8]) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(8 + 32 + flow_bytes.len() + tickets_bytes.len());
+/// The context of a batch that is locked. `Committee::locked_context` alone makes one, of the lock's certificate, and nothing else has a member release its share of a context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockedContext([u8; 32]);
+
+impl LockedContext {
+    /// Whoever calls this has checked the lock.
+    pub(super) fn of_locked(vault: &[u8; 32], seq: u64, batch_root: &[u8; 50]) -> Self {
+        LockedContext(flow_decryption_context(vault, seq, batch_root))
+    }
+
+    pub fn dc(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// What a voter commits to: `Keccak256("SSQFSHR1" || dc || parts)`, each part after its length.
+pub fn flow_share_commitment(dc: &[u8; 32], flow_bytes: &[u8], flow_proof_bytes: &[u8], tickets_bytes: &[u8]) -> [u8; 32] {
+    let parts = [flow_bytes, flow_proof_bytes, tickets_bytes];
+    let mut preimage = Vec::with_capacity(8 + 32 + parts.iter().map(|p| 4 + p.len()).sum::<usize>());
     preimage.extend_from_slice(b"SSQFSHR1");
     preimage.extend_from_slice(dc);
-    preimage.extend_from_slice(flow_bytes);
-    preimage.extend_from_slice(tickets_bytes);
+    for p in parts {
+        preimage.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        preimage.extend_from_slice(p);
+    }
     keccak256(&preimage)
 }
 
@@ -3006,12 +3020,12 @@ pub fn flow_share_commitment(dc: &[u8; 32], flow_bytes: &[u8], tickets_bytes: &[
 /// unlocked `dc` (accurate blaming per Attack Game 4 of `2025/279`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowEscrowBlameReason {
-    /// `< f + 1` outer context shares matched the voter's `eval_tags` despite `>= f + 1` valid
-    /// responder shares being available.
+    /// More than `f` responders signed evaluations that the voter's `eval_tags` do not have. One of
+    /// them is honest, so the tags are wrong.
     InconsistentEvalTags,
     /// Authenticated encryption MAC or framing check failed under the reconstructed outer context key.
     InvalidEscrowCiphertext,
-    /// Decrypted `(flow_bytes, tickets_bytes)` did not hash to the voter's `share_commit`.
+    /// Decrypted `(flow_bytes, flow_proof_bytes, tickets_bytes)` did not hash to the voter's `share_commit`.
     ShareCommitMismatch,
 }
 
@@ -3043,7 +3057,7 @@ pub struct FlowOpenedEscrowPayload {
     pub tickets_bytes: Vec<u8>,
 }
 
-/// Outer `(f + 1)`-threshold context-locked share ciphertext attached to a voter's `CastAnchorVote`.
+/// Outer `(f + 1)`-threshold context-locked share ciphertext that a voter sends with its vote for the batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowShareEscrowCiphertext {
     pub voter_seat: u16,
@@ -3056,7 +3070,7 @@ pub struct FlowShareEscrowCiphertext {
 }
 
 /// Responder's outer `(f + 1)` context key share for decryption context `dc`, released in
-/// `AnchorOpened` ONLY after verifying a `> 2/3` (`2f + 1`) quorum `SealWire` for `dc`.
+/// answer to a batch's lock and to nothing before it ([`LockedContext`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowContextKeyShare {
     pub responder_seat: u16,
@@ -3326,7 +3340,7 @@ impl FlowSeatSecret {
     }
 
     /// Commit and encrypt this voter's inner `(flow_bytes, flow_proof_bytes, tickets_bytes)`
-    /// under the `(f + 1)`-threshold outer context lock for `dc` during `CastAnchorVote`.
+    /// under the `(f + 1)`-threshold outer context lock for `dc`, when it votes for the batch.
     pub fn seal_escrowed_share(
         &self,
         dc: &[u8; 32],
@@ -3385,7 +3399,7 @@ impl FlowSeatSecret {
             }
         }
 
-        let share_commit = flow_share_commitment(dc, flow_bytes, tickets_bytes);
+        let share_commit = flow_share_commitment(dc, flow_bytes, flow_proof_bytes, tickets_bytes);
         let total_plain = 12 + flow_bytes.len() + flow_proof_bytes.len() + tickets_bytes.len();
         if total_plain > ESCROW_MAX_CIPHERTEXT_BYTES {
             return Err(FlowError::InvalidParameters);
@@ -3440,9 +3454,9 @@ impl FlowSeatSecret {
         ))
     }
 
-    /// Release this responder seat's outer `(f + 1)` context key share for `dc` (called ONLY
-    /// after verifying a `> 2/3` quorum `SealWire` for `dc`).
-    pub fn release_context_key_share(&self, dc: &[u8; 32]) -> Result<FlowContextKeyShare, FlowError> {
+    /// Release this responder seat's outer `(f + 1)` context key share for the batch that is locked.
+    pub fn release_context_key_share(&self, at: &LockedContext) -> Result<FlowContextKeyShare, FlowError> {
+        let dc = at.dc();
         let esc = self.escrow.as_ref().ok_or(FlowError::HintUnavailable)?;
         let n = usize::from(self.num_seats);
         if esc.voter_subset_seeds.len() != n {
@@ -3568,6 +3582,13 @@ pub fn open_escrowed_share(
                 == escrow.eval_tags[r_idx]
         })
         .collect();
+    if matching.len() < outer_t && valid_ctx.len() - matching.len() <= n - inner_t {
+        // Those that do not match may all be liars, who sign whatever they like.
+        return Err(FlowEscrowOpenError::InsufficientContextShares {
+            got: matching.len(),
+            need: outer_t,
+        });
+    }
     if matching.len() < outer_t {
         return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
             accused_voter_seat: escrow.voter_seat,
@@ -3642,7 +3663,7 @@ pub fn open_escrowed_share(
             reason: FlowEscrowBlameReason::InvalidEscrowCiphertext,
         }));
     };
-    if flow_share_commitment(dc, &flow_bytes, &tickets_bytes) != escrow.share_commit {
+    if flow_share_commitment(dc, &flow_bytes, &flow_proof_bytes, &tickets_bytes) != escrow.share_commit {
         return Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame {
             accused_voter_seat: escrow.voter_seat,
             dc: *dc,
@@ -4100,8 +4121,8 @@ mod tests {
         let (ct_s, _) = encrypt_flow_limit_order(&deal.epoch_key, venue, sell, 5, make_escrow_note(venue, &s_sched, 5, 500, 2), PAYEE, &[0x22; 32]).unwrap();
         let agg = sum_flow_batch(&[ct_b, ct_s]);
 
-        let dc = flow_decryption_context(&[0xAA; 32], 12, &[0xBB; 32], &[0xCC; 32]);
-        let other_dc = flow_decryption_context(&[0xAA; 32], 12, &[0xBD; 32], &[0xCC; 32]);
+        let (locked, other) = (LockedContext::of_locked(&[0xAA; 32], 12, &[0xBB; 50]), LockedContext::of_locked(&[0xAA; 32], 12, &[0xBD; 50]));
+        let dc = *locked.dc();
 
         // Seats 0, 1 (honest) and 2 (Byzantine withholding) vote and attach escrowed inner shares; seat 3 is offline.
         let mut escrows = Vec::new();
@@ -4117,18 +4138,18 @@ mod tests {
 
         // Sub-threshold (< f + 1 = 1 share) or wrong-context shares cannot open any escrowed share.
         let ctx0 = FlowContextKeyShare::from_bytes(
-            &deal.seat_secrets[0].release_context_key_share(&dc).unwrap().to_bytes(),
+            &deal.seat_secrets[0].release_context_key_share(&locked).unwrap().to_bytes(),
         )
         .unwrap();
-        let ctx1_wrong_dc = deal.seat_secrets[1].release_context_key_share(&other_dc).unwrap();
+        let ctx1_wrong_dc = deal.seat_secrets[1].release_context_key_share(&other).unwrap();
         assert_eq!(
             open_escrowed_share(&deal.epoch_key, &dc, &escrows[2].0, &escrows[2].1, &[ctx0.clone(), ctx1_wrong_dc]),
             Err(FlowEscrowOpenError::InsufficientContextShares { got: 1, need: 2 })
         );
 
-        // Seat 2 withholds its AnchorOpened reply, and seat 3 is offline: ONLY seats 0 and 1 (f + 1 = 2)
+        // Seat 2 withholds its context share, and seat 3 is offline: ONLY seats 0 and 1 (f + 1 = 2)
         // release their outer context shares -> all 3 inner FlowBatchShares open in 1 round!
-        let ctx1 = deal.seat_secrets[1].release_context_key_share(&dc).unwrap();
+        let ctx1 = deal.seat_secrets[1].release_context_key_share(&locked).unwrap();
         let mut opened_shares = Vec::with_capacity(3);
         for (seat, (commit, esc)) in escrows.iter().enumerate() {
             let payload = open_escrowed_share(
@@ -4146,6 +4167,31 @@ mod tests {
         let demand = reconstruct_excess_demand(&deal.epoch_key, &agg, 12, &opened_shares).unwrap();
         assert_eq!(demand.buy_demand_by_tick[64], 90);
         assert_eq!(demand.sell_supply_by_tick[48], 40);
+
+        // A responder that lies signs evaluations that are none, and the voter is not to blame for them.
+        let signed = |mut x: FlowContextKeyShare, seat: usize| {
+            x.voter_evals.iter_mut().for_each(|e| e[0][0] = (e[0][0] + 1) % Q0);
+            let msg = context_share_signing_digest(x.responder_seat, &x.dc, &x.voter_evals);
+            x.signature = derive_seat_pubkey_and_sign(&deal.seat_secrets[seat].signing_secret, Some(&msg)).1;
+            x
+        };
+        let liar = signed(deal.seat_secrets[3].release_context_key_share(&locked).unwrap(), 3);
+        assert!(verify_context_key_share(&deal.epoch_key, &dc, &liar));
+        assert_eq!(
+            open_escrowed_share(&deal.epoch_key, &dc, &escrows[2].0, &escrows[2].1, &[ctx0.clone(), liar.clone()]),
+            Err(FlowEscrowOpenError::InsufficientContextShares { got: 1, need: 2 })
+        );
+        assert!(open_escrowed_share(&deal.epoch_key, &dc, &escrows[2].0, &escrows[2].1, &[ctx0.clone(), liar, ctx1.clone()]).is_ok());
+
+        // A voter whose tags more responders contradict than can lie is.
+        let mut bad_tags = escrows[2].1.clone();
+        bad_tags.eval_tags.iter_mut().for_each(|t| t[0] ^= 1);
+        let msg = escrow_signing_digest(2, &dc, &bad_tags.share_commit, &bad_tags.eval_tags, &bad_tags.ciphertext, &bad_tags.mac_tag);
+        bad_tags.signature = derive_seat_pubkey_and_sign(&deal.seat_secrets[2].signing_secret, Some(&msg)).1;
+        assert!(matches!(
+            open_escrowed_share(&deal.epoch_key, &dc, &bad_tags.share_commit, &bad_tags, &[ctx0.clone(), ctx1.clone()]),
+            Err(FlowEscrowOpenError::BlameVoter(FlowEscrowBlame { accused_voter_seat: 2, reason: FlowEscrowBlameReason::InconsistentEvalTags, .. }))
+        ));
 
         // Accurate blaming: if voter 2 signs a corrupted ciphertext or mismatched eval_tags, voter 2 is blamed!
         let mut bad_ct = escrows[2].1.clone();

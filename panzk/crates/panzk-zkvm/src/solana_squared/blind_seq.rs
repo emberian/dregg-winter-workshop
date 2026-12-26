@@ -48,6 +48,7 @@ use pqtr_sched::{Access, Commitment, Epoch, ExcludedTicket, Master, PublishedTic
 
 use super::batch::{Availability, publish};
 use super::evidence::Address;
+use super::flow_curve::LockedContext;
 use super::operator::signed_by;
 use super::pq_wallet::{Aggregate, record};
 use super::{Digest, digest50};
@@ -430,6 +431,12 @@ impl Committee {
             return Err(BlindError::Certificate("not a lock of this batch"));
         }
         self.certified(c)
+    }
+
+    /// The context under which what the members escrowed for `batch` opens, now that `c` locks it ([`Self::locks`]).
+    pub fn locked_context(&self, c: &Certificate, batch: &BlindBatch, above: &[BlindBatch]) -> Result<LockedContext, BlindError> {
+        self.locks(c, batch, above)?;
+        Ok(LockedContext::of_locked(&self.roster.instance, batch.lane.seq, &batch.root()))
     }
 
     /// Open a locked batch's orders by ticket from its members' releases: each order's transaction, or `None` where it holds none.
