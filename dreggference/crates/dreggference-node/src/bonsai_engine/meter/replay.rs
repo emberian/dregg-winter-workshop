@@ -69,7 +69,7 @@ thread_local! {
     pub(super) static LOCAL_PACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct LocalProjections<'a> {
+pub(super) struct LocalProjections<'a> {
     projections: usize,
     vrf_head: bool,
     act_bits: u8,
@@ -77,7 +77,7 @@ struct LocalProjections<'a> {
 }
 
 impl<'a> LocalProjections<'a> {
-    fn new(config: &BonsaiRunConfig, cache: Option<&'a SharedStapledWeightCache>) -> Self {
+    pub(super) fn new(config: &BonsaiRunConfig, cache: Option<&'a SharedStapledWeightCache>) -> Self {
         Self {
             projections: 0,
             vrf_head: false,
@@ -467,12 +467,32 @@ pub(super) fn receipt_forward(
     state: &mut BonsaiModelState,
     input: &[u32],
 ) -> Result<(Vec<f32>, [u8; 32], [u8; 32]), InferenceError> {
-    use super::super::{hash_f32_row, verifiable_logit_digest};
+    observed_forward(model, state, input, |_, _| {})
+}
+
+pub(super) fn leaf(index: usize, values: &[f32]) -> [u8; 32] {
+    let mut leaf = blake3::Hasher::new_derive_key("epoch27/whole-prefix-boundary/v1");
+    leaf.update(&(index as u64).to_le_bytes());
+    super::super::hash_f32_row(&mut leaf, values);
+    leaf.finalize().into()
+}
+
+pub(super) fn step_hasher(layers: usize) -> blake3::Hasher {
+    let mut root = blake3::Hasher::new_derive_key("dreggference/bonsai-2b/step-boundaries/v1");
+    root.update(&((layers + 1) as u64).to_le_bytes());
+    root
+}
+
+pub(super) fn observed_forward(
+    model: &BonsaiGgufModel,
+    state: &mut BonsaiModelState,
+    input: &[u32],
+    mut observe: impl FnMut([u8; 32], &[f32]),
+) -> Result<(Vec<f32>, [u8; 32], [u8; 32]), InferenceError> {
     VerifiableTokenMode::ChunkBuf.validate_lm_head(true, None, state.uses_exact_fp32_gdn())?;
     let config = crate::paid_service::config();
     let mut backend = LocalProjections::new(&config, None);
-    let mut root = blake3::Hasher::new_derive_key("dreggference/bonsai-2b/step-boundaries/v1");
-    root.update(&((model.layers.len() + 1) as u64).to_le_bytes());
+    let mut root = step_hasher(model.layers.len());
     let (hidden, _) = forward_trunk(
         model,
         &mut backend,
@@ -481,24 +501,32 @@ pub(super) fn receipt_forward(
         TokenMathMode::Portable,
         None,
         |index, x| {
-            // Same leaf encoding as sparse_audit. Index zero is the embedding.
-            let mut leaf = blake3::Hasher::new_derive_key("epoch27/whole-prefix-boundary/v1");
-            leaf.update(&(index as u64).to_le_bytes());
-            hash_f32_row(&mut leaf, x);
-            root.update(leaf.finalize().as_bytes());
+            let digest = leaf(index, x);
+            root.update(&digest);
+            observe(digest, x);
         },
     )?;
     if state.total_gdn_wraps() != 0 {
         return Err(engine_err("ChunkBuf wrap during receipt forward"));
     }
-    let last = &hidden[(input.len() - 1) * model.config.hidden_size..];
+    let (logits, digest) = readout(model, &mut backend, &hidden)?;
+    Ok((logits, digest, root.finalize().into()))
+}
+
+pub(super) fn readout(
+    model: &BonsaiGgufModel,
+    backend: &mut LocalProjections<'_>,
+    hidden: &[f32],
+) -> Result<(Vec<f32>, [u8; 32]), InferenceError> {
+    use super::super::verifiable_logit_digest;
+    let last = &hidden[hidden.len() - model.config.hidden_size..];
     backend.vrf_head = true;
-    let logits = model.lm_head_rows(&mut backend, last, 1, &model.output_norm, true, None)?;
+    let logits = model.lm_head_rows(backend, last, 1, &model.output_norm, true, None)?;
     if logits.len() != model.config.vocab_size || logits.iter().any(|v| !v.is_finite()) {
         return Err(engine_err("invalid receipt logits"));
     }
     let digest = verifiable_logit_digest(&logits);
-    Ok((logits, digest, root.finalize().into()))
+    Ok((logits, digest))
 }
 
 #[test]

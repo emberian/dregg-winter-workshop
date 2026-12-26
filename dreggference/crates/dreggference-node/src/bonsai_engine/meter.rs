@@ -15,6 +15,7 @@ pub use policy::ControllerHistory;
 mod replay;
 pub(crate) mod signed;
 pub use replay::model_plan;
+pub use signed::sparse;
 mod weight_cache;
 mod worker_resume;
 

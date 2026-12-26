@@ -107,19 +107,7 @@ fn compute(
     lease: Word,
 ) -> Result<Receipt, InferenceError> {
     let (values, logits, boundaries) = replay::receipt_forward(model, state, input)?;
-    let probabilities = quantize_logits_to_vrf_probs(&values, temp).map_err(engine_err)?;
-    let tree = ProbMerkleSumTree::build(&probabilities)
-        .map_err(|e| engine_err(format!("receipt distribution: {e:?}")))?;
-    let binding = stapled_vrf_binding_digest(&pin.model, &chain.digest(), temp);
-    let draw = prove_vrf_inverse_cdf(
-        &tree,
-        challenge,
-        VrfServerCommitment::commit(&secret),
-        secret,
-        binding,
-        chain.steps_taken(),
-    )
-    .map_err(|e| engine_err(format!("receipt draw: {e:?}")))?;
+    let token = draw_token(pin, chain, temp, challenge, secret, &values)?;
     Ok(Receipt {
         plan: pin.plan,
         model: pin.model,
@@ -132,8 +120,32 @@ fn compute(
         server_nonce: secret,
         boundaries,
         logits,
-        token: draw.token_id as u32,
+        token,
     })
+}
+
+fn draw_token(
+    pin: &Pin,
+    chain: &StapledStepChain,
+    temp: u32,
+    challenge: Word,
+    secret: Word,
+    values: &[f32],
+) -> Result<u32, InferenceError> {
+    let probabilities = quantize_logits_to_vrf_probs(values, temp).map_err(engine_err)?;
+    let tree = ProbMerkleSumTree::build(&probabilities)
+        .map_err(|e| engine_err(format!("receipt distribution: {e:?}")))?;
+    let binding = stapled_vrf_binding_digest(&pin.model, &chain.digest(), temp);
+    let draw = prove_vrf_inverse_cdf(
+        &tree,
+        challenge,
+        VrfServerCommitment::commit(&secret),
+        secret,
+        binding,
+        chain.steps_taken(),
+    )
+    .map_err(|e| engine_err(format!("receipt draw: {e:?}")))?;
+    Ok(draw.token_id as u32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,3 +250,4 @@ fn changed(bytes: &[u8], key: &ReceiptPqKey, alter: impl FnOnce(&mut Receipt)) -
 mod refusal;
 
 pub mod open;
+pub mod sparse;
