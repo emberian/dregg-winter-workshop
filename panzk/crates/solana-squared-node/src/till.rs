@@ -120,6 +120,9 @@ impl Recorder {
         let e = e.map(|by| prover.filter(|p| p.id == by).map(|p| p.key));
         let mut journal = self.journal.lock().expect("prover journal");
         let change = match e {
+            // This sequencer stopped trying. Another producer can still settle
+            // the same span, so keep its first maker until the confirmed boundary.
+            Event::GivenUp { first, last } if self.roots && first < last && !journal.failed => return Ok(()),
             Event::Settled { next } if self.roots && journal.made.needs_history(next) => Event::Observed { next, price: self.price },
             _ => e,
         };
@@ -459,7 +462,11 @@ mod tests {
             }
             let (mut writer, _wake) = t.recorder(7);
             writer.roots = true;
-            writer.record(Event::Selected { task: if together { Task::Alone(0) } else { root } }, None).unwrap();
+            writer.record(Event::Selected { task: root }, None).unwrap();
+            if together {
+                writer.record(Event::GivenUp { first: 0, last: 1 }, None).unwrap();
+                writer.record(Event::Selected { task: Task::Alone(0) }, None).unwrap();
+            }
             writer.record(Event::Settled { next: 2 }, None).unwrap();
             assert!(t.resolve(|_| Err("history unavailable".into())).is_err());
             assert_eq!((t.owes(&[1; 32]), t.owes(&[2; 32])), (0, 0));
