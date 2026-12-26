@@ -411,6 +411,7 @@ import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
 import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
+import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
 import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.SequencerEconomics
