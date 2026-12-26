@@ -2,7 +2,9 @@
 //! (its transcript replay proved equal to `Dsig.Spine.BinPcsVerify.coinsFrom` by
 //! `Dsig.Verifier.BinPcsCCoins`, the statement's binding by `BinPcsCBare`, the checks before the
 //! query phase by `BinPcsCAlgebra`); `src/lean_arena.rs` supplies the operations the compiled code
-//! calls. A host without the pinned Lean toolchain of dsig-v2/lean/lean-toolchain cannot build
+//! calls. With it the parser of an opening's bytes, dsig-v2/lean/Dsig/Verifier/BinPcsBytesC.lean
+//! (proved to accept what `BinPcsVerify.decodeProof` decodes, and to read its parts, by
+//! `Dsig.Verifier.BinPcsBytesCSound`), whose operations are in `src/lean_bytes.rs`. A host without the pinned Lean toolchain of dsig-v2/lean/lean-toolchain cannot build
 //! the crate.
 
 fn main() {
@@ -25,5 +27,18 @@ fn main() {
             ("bp_verify_bound", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
         ],
         "binfield_binpcs",
+    );
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/BinPcsBytesC.lean",
+        &[
+            ("bpb_parse", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("bpb_pword_at", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bpb_val_at", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bpb_base_at", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+            ("bpb_root_at", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+            ("bpb_sib_at", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t)"),
+        ],
+        "binfield_binpcs_bytes",
     );
 }

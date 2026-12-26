@@ -11,14 +11,16 @@
 //!   operation makes (`pext`, `draw_ext`); a handle that names no value fails the evaluation;
 //! * `word(i)`: word `i` of the statement (the parameters' `descriptor_words`), zero past them;
 //! * `pext(k, i)`, `pword(k, i)`: the proof's values and words by kind, zero past what it holds
-//!   (`BinPcsCModel.pextM`, `pwordM`); the parsed proof is what `BinPcsVerify.decodeProof`
-//!   reads, the one precondition the theorems name;
+//!   (`BinPcsCModel.pextM`, `pwordM`), read in the proof's bytes at the places the compiled parser
+//!   gives ([`crate::lean_bytes`]): the proof is `BinPcsVerify.decodeProof` of those bytes
+//!   (`BinPcsBytesCSound.parse_iff`, `parse_reads`), and bytes it does not decode fail the
+//!   evaluation;
 //! * the token is `len + 2^32 lenW` of the two scratch lists, which only grow: `push(t, h)` and
 //!   `push_w(t, w)` append when `t` is the current token, `get(t, i)` and `get_w(t, i)` read an
 //!   entry below the token's length, and a transcript operation takes the current token and
 //!   returns it; anything else fails the evaluation, as does a list reaching `2^32` entries;
-//!   `xor_bits(t, b, j, n, acc)` is `acc` xor the words `b + i` for the set bits `i < n` of `j`,
-//!   each read as `get_w(t, b + i)` reads it; over scratch entries read as `get(t, _)` reads them,
+//!   `xor_bits(t, b, j, n, acc)` is `acc` xor the words `b + i` for the set bits `i < n` of `j`
+//!   (`n <= 64`), each read as `get_w(t, b + i)` reads it; over scratch entries read as `get(t, _)` reads them,
 //!   `pack(t, b, k)` is the word whose bit `u` is bit `k` of entry `b + u`'s value (`u < 64`),
 //!   `prod(t, o, z, n, p)` the handle of `p (o_0 + z_0) ⋯ (o_(n-1) + z_(n-1))` (entries `o + j`,
 //!   `z + j`), `dot(t, p, w, n, acc)` that of `acc + Σ_(u < n) e_(p + u) w_(w + u)` (entries times
@@ -44,8 +46,9 @@
 //!   `leaf_ext(t, tree, idx, b, n)` that of the values of the scratch entries `b .. b + n`,
 //!   `node(t, tree, lvl, idx, a, b)` `hash_node(tree, lvl, idx)` of the digests `a` and `b`,
 //!   `iroot(t, i)` inner root `i`, `sib(t, s, j)` sibling `j` of opening `s`, all in the suite
-//!   statement word 7 names (`BinPcsCModel.suiteW`; past what the proof holds, or at a handle that
-//!   names no digest, the evaluation fails); `len_d` is the list's length, `assert_dig_eq(t, a, b)`
+//!   statement word 7 names (`BinPcsCModel.suiteW`; a leaf takes the symbols or entries there are, and
+//!   a root or sibling past what the proof holds, or a handle that names no digest, fails the
+//!   evaluation); `len_d` is the list's length, `assert_dig_eq(t, a, b)`
 //!   fails the evaluation unless the two digests are equal; `dig_word(t, h, i)` is word `i`
 //!   (little-endian) of digest `h`, zero past its bytes; `pword(3 | 4 | 5, s)` is opening `s`'s
 //!   number of siblings, base symbols, extension symbols.
@@ -56,8 +59,8 @@
 //! full fibers, bare ([`crate::pcs::verify`], `verify_with_words`) or inside a proof
 //! ([`crate::pcs::verify_bound`], `verify_bound_with_words`), reached through
 //! [`crate::ChallengeField::verify_opening`]. On a statement that is a descriptor, the binding
-//! word and the word claim's section ([`statement_words`]) and a proof that `decodeProof` reads,
-//! the compiled entry decides as (Lean, at `BinPcsCModel.instModel`):
+//! word and the word claim's section ([`statement_words`]) and a proof whose bytes
+//! `decodeProof` reads (any other is refused), the compiled entry decides as (Lean, at `BinPcsCModel.instModel`):
 //!
 //! * inside a proof, no word claim: `BinPcsVerify.verifyBound` (`BinPcsCWords.verifyBoundAll_model`);
 //! * inside a proof, with a word claim: `BinPcsCWcVerify.verifyBoundWords`
@@ -68,6 +71,7 @@
 //!
 //! The other exports are the entry's phases, which the tests run one at a time.
 
+use crate::lean_bytes::OpeningBytes;
 use crate::merkle::{BinDigest, BinMerkleHash, DigestWidth};
 use crate::pcs::{BinCommitment, BinPcsError, BinPcsParams, Binding, FiberWire, OpeningEncoding, WordClaim};
 use crate::{BinExt, BinPcsProof, BinTranscript, GF2_64};
@@ -93,6 +97,12 @@ const ZERO_H: u64 = 0;
 const ONE_H: u64 = 1;
 const LOW: u64 = 0xffff_ffff;
 
+/// The place `i` names in a list: past every list when it does not fit an address (`wasm32`'s are 32
+/// bits), so a word the compiled code computes never names the entry its low bits do.
+fn at(i: u64) -> usize {
+    usize::try_from(i).unwrap_or(usize::MAX)
+}
+
 /// The state of one evaluation.
 pub(crate) struct Arena<'a> {
     vals: Vec<BinExt>,
@@ -100,7 +110,8 @@ pub(crate) struct Arena<'a> {
     scratch_w: Vec<u64>,
     words: &'a [u64],
     claims: &'a [(Vec<BinExt>, BinExt)],
-    proof: &'a BinPcsProof,
+    /// The proof, by its bytes; `None` when they are not an opening's, which fails the evaluation.
+    proof: Option<OpeningBytes>,
     t: &'a mut BinTranscript,
     digs: Vec<BinDigest>,
     last: u64,
@@ -130,6 +141,8 @@ impl<'a> Arena<'a> {
         proof: &'a BinPcsProof,
         t: &'a mut BinTranscript,
     ) -> Self {
+        let proof = OpeningBytes::of(proof);
+        let failed = proof.is_none();
         Self {
             vals: vec![BinExt::ZERO, BinExt::ONE],
             scratch: Vec::new(),
@@ -140,7 +153,7 @@ impl<'a> Arena<'a> {
             t,
             digs: Vec::new(),
             last: 0,
-            failed: false,
+            failed,
             #[cfg(test)]
             products: [0; 3],
             #[cfg(test)]
@@ -162,7 +175,7 @@ impl<'a> Arena<'a> {
     /// The scratch list's values (`None` once a handle names no value).
     #[cfg(test)]
     pub(crate) fn scratch_values(&self) -> Option<Vec<BinExt>> {
-        self.scratch.iter().map(|&h| self.vals.get(h as usize).copied()).collect()
+        self.scratch.iter().map(|&h| self.vals.get(at(h)).copied()).collect()
     }
 
     #[cfg(test)]
@@ -189,7 +202,7 @@ impl<'a> Arena<'a> {
     }
 
     fn value(&mut self, h: u64) -> BinExt {
-        match self.vals.get(h as usize) {
+        match self.vals.get(at(h)) {
             Some(&v) => v,
             None => {
                 self.failed = true;
@@ -206,46 +219,16 @@ impl<'a> Arena<'a> {
     }
 
     fn pext(&mut self, k: u64, i: u64) -> u64 {
-        let p = self.proof;
-        let i = i as usize;
-        let v = match k {
-            0 => p.lane_evals.get(i / 64).map(|l| l[i % 64]),
-            1 => p.sumcheck.get(i / 2).map(|m| m[i % 2]),
-            2 => p.fold_terms.get(i / 2).map(|m| m[i % 2]),
-            3 => p.final_coeffs.get(i).copied(),
-            4 => p.openings.first().and_then(|o| o.base_fibers.get(i)).map(|&x| BinExt::from_gf64(x)),
-            _ => p.openings.get((k - 4) as usize).and_then(|o| o.ext_fibers.get(i)).copied(),
-        };
-        self.make(v.unwrap_or(BinExt::ZERO))
+        let v = self.proof.as_ref().map_or(BinExt::ZERO, |p| p.pext(k, i));
+        self.make(v)
     }
 
     fn pword(&self, k: u64, i: u64) -> u64 {
-        let p = self.proof;
-        match k {
-            0 => (match i {
-                0 => p.lane_evals.len(),
-                1 => p.sumcheck.len(),
-                2 => p.fold_terms.len(),
-                3 => p.inner_roots.len(),
-                4 => p.final_coeffs.len(),
-                5 => p.openings.len(),
-                6 => p.canopies.len(),
-                _ => 0,
-            }) as u64,
-            1 => p.pow_nonce,
-            3 => p.openings.get(i as usize).map_or(0, |o| o.siblings.len() as u64),
-            4 => p.openings.get(i as usize).map_or(0, |o| o.base_fibers.len() as u64),
-            5 => p.openings.get(i as usize).map_or(0, |o| o.ext_fibers.len() as u64),
-            2 => p.inner_roots.get(i as usize / 8).map_or(0, |d: &BinDigest| {
-                let w = (i % 8) as usize * 8;
-                u64::from_le_bytes(d[w..w + 8].try_into().expect("eight bytes"))
-            }),
-            _ => 0,
-        }
+        self.proof.as_ref().map_or(0, |p| p.pword(k, i))
     }
 
     fn push(&mut self, t: u64, h: u64) -> u64 {
-        if t != self.token() || h as usize >= self.vals.len() || self.scratch.len() as u64 >= LOW {
+        if t != self.token() || at(h) >= self.vals.len() || self.scratch.len() as u64 >= LOW {
             self.failed = true;
             return self.token();
         }
@@ -378,12 +361,12 @@ impl<'a> Arena<'a> {
         for j in 0..n {
             let x = self.entry(t, o.wrapping_add(j)) + self.entry(t, z.wrapping_add(j));
             acc *= x;
+            #[cfg(test)]
+            { self.products[0] += 1; }
             if self.failed {
                 break;
             }
         }
-        #[cfg(test)]
-        { self.products[0] += n; }
         self.make(acc)
     }
 
@@ -413,12 +396,12 @@ impl<'a> Arena<'a> {
             let v = self.entry(t0, z.wrapping_add(j)).square();
             let h = self.make(v);
             t = self.push(t, h);
+            #[cfg(test)]
+            { self.squares += 1; }
             if self.failed {
                 break;
             }
         }
-        #[cfg(test)]
-        { self.squares += n; }
         t
     }
 
@@ -432,12 +415,12 @@ impl<'a> Arena<'a> {
             let hi = self.entry(t0, src.wrapping_add(2 * i + 1));
             let h = self.make(lo + hi.mul_gf64(GF2_64(x)));
             t = self.push(t, h);
+            #[cfg(test)]
+            { self.products[1] += 1; }
             if self.failed {
                 break;
             }
         }
-        #[cfg(test)]
-        { self.products[1] += n; }
         t
     }
 
@@ -456,12 +439,12 @@ impl<'a> Arena<'a> {
             let (a, b) = (self.make(lo), self.make(lo + o));
             t = self.push(t, a);
             t = self.push(t, b);
+            #[cfg(test)]
+            { self.products[1] += 1; }
             if self.failed {
                 break;
             }
         }
-        #[cfg(test)]
-        { self.products[1] += n; }
         t
     }
 
@@ -473,12 +456,12 @@ impl<'a> Arena<'a> {
         for u in 0..n {
             let x = GF2_64(self.get_w(t0, wb.wrapping_add(u)));
             t = self.push_w(t, (x * x).0);
+            #[cfg(test)]
+            { self.products[2] += 1; }
             if self.failed {
                 break;
             }
         }
-        #[cfg(test)]
-        { self.products[2] += n; }
         t
     }
 
@@ -506,6 +489,10 @@ impl<'a> Arena<'a> {
     }
 
     fn xor_bits(&mut self, t: u64, b: u64, j: u64, n: u64, acc: u64) -> u64 {
+        if n > 64 {
+            self.failed = true;
+            return 0;
+        }
         let len = (t >> 32).min(self.scratch_w.len() as u64);
         let mut rest = if n < 64 { j & ((1u64 << n) - 1) } else { j };
         let mut acc = acc;
@@ -534,12 +521,12 @@ impl<'a> Arena<'a> {
     }
 
     fn cpt(&mut self, i: u64, j: u64) -> u64 {
-        let v = self.claims.get(i as usize).and_then(|(z, _)| z.get(j as usize).copied());
+        let v = self.claims.get(at(i)).and_then(|(z, _)| z.get(at(j)).copied());
         self.make(v.unwrap_or(BinExt::ZERO))
     }
 
     fn cval(&mut self, i: u64) -> u64 {
-        let v = self.claims.get(i as usize).map(|(_, v)| *v);
+        let v = self.claims.get(at(i)).map(|(_, v)| *v);
         self.make(v.unwrap_or(BinExt::ZERO))
     }
 
@@ -564,25 +551,23 @@ impl<'a> Arena<'a> {
     }
 
     fn dig(&mut self, h: u64) -> Option<BinDigest> {
-        let d = self.digs.get(h as usize).copied();
+        let d = self.digs.get(at(h)).copied();
         self.failed |= d.is_none();
         d
     }
 
     fn leaf_gf(&mut self, t: u64, tree: u64, idx: u64, i: u64, n: u64) -> u64 {
-        let base: &[GF2_64] = self.proof.openings.get(tree as usize).map_or(&[], |o| &o.base_fibers);
-        let a = (i as usize).min(base.len());
-        let b = a.saturating_add(n as usize).min(base.len());
+        let base = self.proof.as_ref().map_or_else(Vec::new, |p| p.base(tree, i, n));
         #[cfg(test)]
         { self.hashes += 1; }
-        let d = self.suite().hash_field_leaf(tree, idx, &base[a..b]);
+        let d = self.suite().hash_field_leaf(tree, idx, &base);
         self.push_dig(t, Some(d))
     }
 
     fn leaf_ext(&mut self, t: u64, tree: u64, idx: u64, b: u64, n: u64) -> u64 {
         let len = (t & LOW) as usize;
-        let lo = (b as usize).min(len);
-        let hi = lo.saturating_add(n as usize).min(len);
+        let lo = at(b).min(len);
+        let hi = lo.saturating_add(at(n)).min(len);
         let hs: Vec<u64> = self.scratch.get(lo..hi).map_or_else(Vec::new, <[u64]>::to_vec);
         let vals: Vec<BinExt> = hs.into_iter().map(|h| self.value(h)).collect();
         #[cfg(test)]
@@ -604,12 +589,12 @@ impl<'a> Arena<'a> {
     }
 
     fn iroot(&mut self, t: u64, i: u64) -> u64 {
-        let d = self.proof.inner_roots.get(i as usize).copied();
+        let d = self.proof.as_ref().and_then(|p| p.root(i));
         self.push_dig(t, d)
     }
 
     fn sib(&mut self, t: u64, s: u64, j: u64) -> u64 {
-        let d = self.proof.openings.get(s as usize).and_then(|o| o.siblings.get(j as usize)).copied();
+        let d = self.proof.as_ref().and_then(|p| p.sibling(s, j));
         self.push_dig(t, d)
     }
 
@@ -617,7 +602,7 @@ impl<'a> Arena<'a> {
     /// bytes `8 i .. 8 i + 8`).
     fn dig_word(&mut self, h: u64, i: u64) -> u64 {
         let Some(d) = self.dig(h) else { return 0 };
-        let lo = usize::try_from(i).ok().and_then(|i| i.checked_mul(8)).unwrap_or(usize::MAX).min(d.len());
+        let lo = at(i).saturating_mul(8).min(d.len());
         let hi = lo.saturating_add(8).min(d.len());
         let mut w = [0u8; 8];
         w[..hi - lo].copy_from_slice(&d[lo..hi]);
@@ -661,7 +646,7 @@ unsafe extern "C" fn bp_one(_cx: u64) -> u64 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bp_word(cx: u64, i: u64) -> u64 {
     let a = unsafe { arena(cx) };
-    a.words.get(i as usize).copied().unwrap_or(0)
+    a.words.get(at(i)).copied().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -729,7 +714,7 @@ unsafe extern "C" fn bp_claim(cx: u64, k: u64, i: u64) -> u64 {
     let a = unsafe { arena(cx) };
     match k {
         0 => a.claims.len() as u64,
-        1 => a.claims.get(i as usize).map_or(0, |(z, _)| z.len() as u64),
+        1 => a.claims.get(at(i)).map_or(0, |(z, _)| z.len() as u64),
         _ => 0,
     }
 }
@@ -1065,6 +1050,86 @@ mod tests {
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    }
+
+    /// Each operation, called as the compiled code calls it but outside its terms, fails the
+    /// evaluation or reads the zero `BinPcsCModel` reads there; none panics, which across
+    /// `extern "C"` would abort the process.
+    #[test]
+    fn operations_outside_their_terms_fail_the_evaluation() {
+        const M: u64 = u64::MAX;
+        const HI: u64 = 1 << 32;
+        let (params, _, claims, mut proof, start) = honest_case(14, BinTarget::Qrom128, Destination::Offchain, 1, 31);
+        let root: BinDigest = core::array::from_fn(|i| i as u8 + 1);
+        (proof.inner_roots, proof.digest_width) = (vec![root], DigestWidth::W48);
+        let desc = params.descriptor_words();
+        // `f` on an evaluation whose lists hold `[1, 0]` and `[5, 6]` and one digest.
+        let run = |f: &dyn Fn(u64, u64) -> u64| {
+            let mut t = start.clone();
+            let mut a = Arena::new(&desc, &claims, &proof, &mut t);
+            a.push_digest(root);
+            let tk = [ONE_H, ZERO_H].into_iter().fold(0, |tk, h| a.push(tk, h));
+            let tk = [5, 6].into_iter().fold(tk, |tk, w| a.push_w(tk, w));
+            assert!(!a.failed && tk == 2 + 2 * HI);
+            let v = a.call(|cx| f(cx, tk));
+            (v, a.failed)
+        };
+        let word = |i: usize| u64::from_le_bytes(root[8 * i..8 * i + 8].try_into().unwrap());
+        for i in 0..8u64 {
+            let want = if i < 6 { word(i as usize) } else { 0 };
+            assert_eq!(run(&|cx, _| unsafe { bp_pword(cx, 2, i) }), (want, false), "word {i} of inner root 0");
+            assert_eq!(run(&|cx, t| unsafe { bp_dig_word(cx, t, 0, i) }), (want, false), "word {i} of the digest");
+        }
+        let zero: [(&str, &dyn Fn(u64, u64) -> u64); 9] = [
+            ("word", &|cx, _| unsafe { bp_word(cx, M) }),
+            ("pword", &|cx, _| (0..8).filter(|&k| k != 1).fold(0, |acc, k| acc | unsafe { bp_pword(cx, k, M) | bp_pword(cx, 2, 8) })),
+            ("pext", &|cx, _| (0..8).fold(0, |acc, k| acc | unsafe { bp_pext(cx, k, M) | bp_pext(cx, M, 0) })),
+            ("claim", &|cx, _| unsafe { bp_claim(cx, 1, M) | bp_claim(cx, M, 0) }),
+            ("cpt", &|cx, _| unsafe { bp_cpt(cx, M, 0) | bp_cpt(cx, 0, M) }),
+            ("cval", &|cx, _| unsafe { bp_cval(cx, M) }),
+            ("dig_word", &|cx, t| unsafe { bp_dig_word(cx, t, 0, M) | bp_dig_word(cx, t, 0, 1 << 61) }),
+            ("bit", &|cx, _| unsafe { bp_bit(cx, ONE_H, 320) | bp_bit(cx, ONE_H, M) }),
+            ("ginv", &|cx, _| unsafe { bp_ginv(cx, 0) }),
+        ];
+        for (what, f) in zero {
+            assert_eq!(run(f), (0, false), "{what}");
+        }
+        assert_eq!(run(&|cx, t| unsafe { bp_xor_bits(cx, t, 0, 3, 64, 1) }), (1 ^ 5 ^ 6, false));
+        // A leaf takes the symbols and entries there are.
+        assert!(!run(&|cx, t| unsafe { bp_leaf_ext(cx, bp_leaf_gf(cx, t, M, 0, M, M), 1, 0, 1, M) }).1);
+        let fails: [(&str, &dyn Fn(u64, u64) -> u64); 28] = [
+            ("xor_bits of 65 bits", &|cx, t| unsafe { bp_xor_bits(cx, t, 0, 1, 65, 0) }),
+            ("xor_bits past the list", &|cx, t| unsafe { bp_xor_bits(cx, t, 0, 4, 3, 0) }),
+            ("xor_bits from 2^64 - 1", &|cx, t| unsafe { bp_xor_bits(cx, t, M, 2, 2, 0) }),
+            ("push through a stale token", &|cx, t| unsafe { bp_push(cx, t - 1, ONE_H) }),
+            ("push of no value", &|cx, t| unsafe { bp_push(cx, t, M) }),
+            ("get at the token", &|cx, t| unsafe { bp_get(cx, t, 2) }),
+            ("get through a token past the list", &|cx, t| unsafe { bp_get(cx, t + 1, 0) }),
+            ("push_w through a stale token", &|cx, t| unsafe { bp_push_w(cx, t - HI, 1) }),
+            ("get_w at the token", &|cx, t| unsafe { bp_get_w(cx, t, 2) }),
+            ("get_w through a token past the list", &|cx, t| unsafe { bp_get_w(cx, t + HI, 0) }),
+            ("align through a stale token", &|cx, t| unsafe { bp_align(cx, t - 1) }),
+            ("draw_ext through a stale token", &|cx, t| unsafe { bp_draw_ext(cx, t - 1) }),
+            ("mul of no value", &|cx, _| unsafe { bp_mul(cx, M, ONE_H) }),
+            ("assert_zero of one", &|cx, t| unsafe { bp_assert_zero(cx, t, ONE_H) }),
+            ("pack past the list", &|cx, t| unsafe { bp_pack(cx, t, 0, 0) }),
+            ("prod of 2^64 - 1 factors", &|cx, t| unsafe { bp_prod(cx, t, 0, 0, M, ONE_H) }),
+            ("dot of 2^64 - 1 terms", &|cx, t| unsafe { bp_dot(cx, t, 0, 0, M, ZERO_H) }),
+            ("sq_run of 2^64 - 1 entries", &|cx, t| unsafe { bp_sq_run(cx, t, 0, M) }),
+            ("halve of 2^64 - 1 pairs", &|cx, t| unsafe { bp_halve(cx, t, 0, 3, M) }),
+            ("fc_layer at half 2^64", &|cx, t| unsafe { bp_fc_layer(cx, t, 0, 0, 64, M) }),
+            ("sq_w of 2^64 - 1 words", &|cx, t| unsafe { bp_sq_w(cx, t, 0, M) }),
+            ("bfly at half 0", &|cx, t| unsafe { bp_bfly(cx, t, 0, 0, M) }),
+            ("bfly at half 2^63", &|cx, t| unsafe { bp_bfly(cx, t, 0, 1 << 63, M) }),
+            ("node at level 2^32", &|cx, t| unsafe { bp_node(cx, t, 0, HI, 0, 0, 0) }),
+            ("node of no digest", &|cx, t| unsafe { bp_node(cx, t, 0, 0, 0, 0, M) }),
+            ("no inner root", &|cx, t| unsafe { bp_iroot(cx, t, M) }),
+            ("no sibling", &|cx, t| unsafe { bp_sib(cx, t, 0, M) }),
+            ("equality with no digest", &|cx, t| unsafe { bp_assert_dig_eq(cx, t, 0, 1) }),
+        ];
+        for (what, f) in fails {
+            assert!(run(f).1, "{what}");
+        }
     }
 
     /// The compiled replay draws what the prover drew and leaves the transcript where the Rust

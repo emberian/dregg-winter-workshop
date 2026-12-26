@@ -21,6 +21,7 @@ pub mod ext;
 pub mod geometric;
 pub mod gf64;
 mod lean_arena;
+mod lean_bytes;
 pub mod merkle;
 pub mod multiplier;
 pub mod pcs;

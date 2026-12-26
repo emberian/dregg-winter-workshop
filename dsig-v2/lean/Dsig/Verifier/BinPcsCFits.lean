@@ -6,8 +6,9 @@ The theorems about the compiled `BinPcs` verifier (`BinPcsCCoins`, `BinPcsCCheck
 parsed proof only that its lists fit what the compiled instance reads exactly: 64 values per lane
 list, and every count and the grinding nonce below `2^64` (most below `2^24`). `decodeProof_fits`
 proves that every proof `BinPcsVerify.decodeProof db` returns has them (`Fits`), so the one
-hypothesis about the prover's bytes those theorems keep is the parse precondition: the struct the
-Rust verifier reads is the one `decodeProof` returns on the same bytes. `coinsAfter_model_of_decode`,
+hypothesis about the prover's bytes those theorems keep is the parse precondition: the proof the
+compiled verifier reads is the one `decodeProof` returns on its bytes, which
+`BinPcsBytesCSound.parse_iff` and `parse_reads` prove of the compiled parser that gives it. `coinsAfter_model_of_decode`,
 `shapeOk_model_of_decode` and `powOk_model_of_decode` are the earlier theorems in that form. -/
 
 namespace Dsig.Verifier.BinPcsCFits

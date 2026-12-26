@@ -37,8 +37,10 @@ descriptor reads them. `rowOk r` is the condition on the row under which the cod
 `descriptorRows_rowOk`: every row a descriptor may name has it.
 
 What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations
-are these on the values it holds; of the proof, that `BinPcsProof::from_bytes` parsed what
-`BinPcsVerify.decodeProof` reads (the one named precondition of the compiled verifier). -/
+are these on the values it holds. The proof `pf` is `BinPcsVerify.decodeProof` of the bytes the
+evaluation reads: `Dsig.Verifier.BinPcsBytesC`, compiled beside the verifier, refuses bytes that do
+not decode and gives the places `pextM`, `pwordM` and the digests are read at
+(`BinPcsBytesCSound.parse_iff`, `parse_reads`). -/
 
 namespace Dsig.Verifier.BinPcsCModel
 

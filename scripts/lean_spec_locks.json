@@ -726,7 +726,7 @@
       "leaves_to_rust": [
         {
           "source": "dsig-v2/lean/Dsig/Verifier/BinPcsCModel.lean",
-          "text": "What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations are these on the values it holds; of the proof, that `BinPcsProof::from_bytes` parsed what `BinPcsVerify.decodeProof` reads (the one named precondition of the compiled verifier)."
+          "text": "What the instance assumes of the Rust (`dsig-binfield/src/lean_arena.rs`) is that its operations are these on the values it holds. The proof `pf` is `BinPcsVerify.decodeProof` of the bytes the evaluation reads: `Dsig.Verifier.BinPcsBytesC`, compiled beside the verifier, refuses bytes that do not decode and gives the places `pextM`, `pwordM` and the digests are read at (`BinPcsBytesCSound.parse_iff`, `parse_reads`)."
         },
         {
           "source": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs",
@@ -758,7 +758,7 @@
         {"lean": "cMulY", "symbol": "bp_mul_y", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_mul_y", "member": "Dsig.Verifier.BinPcsC.Ops.mulY", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the product with Y (BinExt::mul_y; the model: BinPcsVerify.mulY)"},
         {"lean": "cSq", "symbol": "bp_sq", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_sq", "member": "Dsig.Verifier.BinPcsC.Ops.sq", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the square in GF(2^320) (BinExt::square; the model: mul h h)"},
         {"lean": "cFoldPair", "symbol": "bp_fold_pair", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_fold_pair", "member": "Dsig.Verifier.BinPcsC.Ops.foldPair", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the fold of a pair lo + (x + a + b y)(lo + hi) at the GF(2^64) words x, y (pcs::fold_pair; the model: BinPcsVerify.foldPair)"},
-        {"lean": "cXorBits", "symbol": "bp_xor_bits", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_xor_bits", "member": "Dsig.Verifier.BinPcsC.Ops.xorBits", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "acc xor the words b + i of the word list for the set bits i < n of j, each read as get_w reads it (the model: xorBitsM)"},
+        {"lean": "cXorBits", "symbol": "bp_xor_bits", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_xor_bits", "member": "Dsig.Verifier.BinPcsC.Ops.xorBits", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "acc xor the words b + i of the word list for the set bits i < n of j, each read as get_w reads it; n above 64 fails the evaluation (the model: xorBitsM)"},
         {"lean": "cPack", "symbol": "bp_pack", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_pack", "member": "Dsig.Verifier.BinPcsC.Ops.pack", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the word whose bit u is bit k of scratch entry b + u (u < 64), each read as get reads it (the model: packM)"},
         {"lean": "cProd", "symbol": "bp_prod", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_prod", "member": "Dsig.Verifier.BinPcsC.Ops.prod", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "p (o_0 + z_0) ... (o_(n-1) + z_(n-1)) of the scratch entries o + j, z + j (the model: prodM)"},
         {"lean": "cSqRun", "symbol": "bp_sq_run", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_sq_run", "member": "Dsig.Verifier.BinPcsC.Ops.sqRun", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "pushes the squares of scratch entries z .. z + n (read at t) when t is the current token and returns the new token (the model: sqRunM)"},
@@ -779,7 +779,27 @@
         {"lean": "cSib", "symbol": "bp_sib", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_sib", "member": "Dsig.Verifier.BinPcsC.Ops.sib", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "push sibling j of opening s the proof sends as a digest"},
         {"lean": "cLenD", "symbol": "bp_len_d", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_len_d", "member": "Dsig.Verifier.BinPcsC.Ops.lenD", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the number of digests on the digest list"},
         {"lean": "cAssertDigEq", "symbol": "bp_assert_dig_eq", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_assert_dig_eq", "member": "Dsig.Verifier.BinPcsC.Ops.assertDigEq", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "the evaluation is refused unless digests a and b are equal; the token unchanged"},
-        {"lean": "cDigWord", "symbol": "bp_dig_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_dig_word", "member": "Dsig.Verifier.BinPcsC.Ops.digWord", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "word i (little-endian) of digest h's bytes 8i..8i+8, zero past its bytes and at a handle that names no digest (the root a bare opening absorbs)"}
+        {"lean": "cDigWord", "symbol": "bp_dig_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_arena.rs::bp_dig_word", "member": "Dsig.Verifier.BinPcsC.Ops.digWord", "model": "Dsig.Verifier.BinPcsCModel.instModel", "meaning": "word i (little-endian) of digest h's bytes 8i..8i+8, zero past its bytes; a handle that names no digest fails the evaluation (the root a bare opening absorbs)"}
+      ]
+    },
+    "dsig-v2/lean/Dsig/Verifier/BinPcsBytesC.lean": {
+      "namespace": "Dsig.Verifier.BinPcsBytesC",
+      "linked_by": "dsig-v2/crates/dsig-binfield/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Verifier/BinPcsBytesCSound.lean"
+      ],
+      "models": "One instance, `Dsig.Verifier.BinPcsBytesCSound.model`, for every operation, indexed by the opening's bytes, its table a word a slot. `parse_iff`: the parser accepts exactly the bytes `BinPcsVerify.decodeProof` decodes; `parse_reads`: its readers then give the decoded proof's words and the places of its elements, symbols and digests; `decodeProof_inj`: two byte strings that decode to one proof are the same.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/crates/dsig-binfield/src/lean_bytes.rs",
+          "text": "[`OpeningBytes`] holds the bytes [`BinPcsProof::to_bytes`] writes and the table `bpb_parse` makes of them, and is what the operations of [`crate::lean_arena`] that read the proof read."
+        }
+      ],
+      "ops": [
+        {"lean": "cLen", "symbol": "bpb_len", "rust": "dsig-v2/crates/dsig-binfield/src/lean_bytes.rs::bpb_len", "member": "Dsig.Verifier.BinPcsBytesC.Ops.len", "model": "Dsig.Verifier.BinPcsBytesCSound.model", "meaning": "the number of bytes (the model: the length of the byte string)"},
+        {"lean": "cWord", "symbol": "bpb_word", "rust": "dsig-v2/crates/dsig-binfield/src/lean_bytes.rs::bpb_word", "member": "Dsig.Verifier.BinPcsBytesC.Ops.word", "model": "Dsig.Verifier.BinPcsBytesCSound.model", "meaning": "the little-endian word of bytes 8 w .. 8 w + 8, what is past the end read as zero (the model: W)"},
+        {"lean": "cOut", "symbol": "bpb_out", "rust": "dsig-v2/crates/dsig-binfield/src/lean_bytes.rs::bpb_out", "member": "Dsig.Verifier.BinPcsBytesC.Ops.out", "model": "Dsig.Verifier.BinPcsBytesCSound.model", "meaning": "writes v to slot s of the table and returns the token; a slot past the 200 there are refuses the bytes (the model: the table with that slot changed)"},
+        {"lean": "cTab", "symbol": "bpb_tab", "rust": "dsig-v2/crates/dsig-binfield/src/lean_bytes.rs::bpb_tab", "member": "Dsig.Verifier.BinPcsBytesC.Ops.tab", "model": "Dsig.Verifier.BinPcsBytesCSound.model", "meaning": "slot s of the table, zero before it is written (the model: the table at s)"}
       ]
     },
     "dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean": {
@@ -959,7 +979,7 @@
         {"lean": "cIsZero", "symbol": "wh_is_zero", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_is_zero", "member": "Dsig.Verifier.WhirC.Ops.isZero", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "1 when h's value is zero, else 0"},
         {"lean": "cFmul", "symbol": "wh_fmul", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_fmul", "member": "Dsig.Verifier.WhirC.Ops.fmul", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "the canonical word of Fp::new(a) * Fp::new(b)"},
         {"lean": "cFinv", "symbol": "wh_finv", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_finv", "member": "Dsig.Verifier.WhirC.Ops.finv", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "the canonical word of Fp::new(a).inverse(), zero at zero"},
-        {"lean": "cFail", "symbol": "wh_fail", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_fail", "member": "Dsig.Verifier.WhirC.Ops.fail", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "refuses the evaluation with the class c (the first class stays) and returns the all-ones token"},
+        {"lean": "cFail", "symbol": "wh_fail", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_fail", "member": "Dsig.Verifier.WhirC.Ops.fail", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "refuses the evaluation with the class c (the first class stays; 0 refuses as 1) and returns the all-ones token"},
         {"lean": "cLeaf0", "symbol": "wh_leaf0", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_leaf0", "member": "Dsig.Verifier.WhirC.Ops.leaf0", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "the handle of WhirHash::leaf0 of round 0's base values b .. b + n, with the commitment's nonce, salt k and mask value k when statement word 1 is 1 (the model: leaf0M); values the opening does not hold fail the evaluation"},
         {"lean": "cLeafExt", "symbol": "wh_leaf_ext", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_leaf_ext", "member": "Dsig.Verifier.WhirC.Ops.leafExt", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "the handle of WhirHash::leaf_ext of the values of handle-list entries b .. b + n, read as get(t, _) reads them"},
         {"lean": "cNode", "symbol": "wh_node", "rust": "dsig-v2/crates/dsig-whir/src/lean_arena.rs::wh_node", "member": "Dsig.Verifier.WhirC.Ops.node", "model": "Dsig.Verifier.WhirCModel.instModel", "meaning": "the handle of WhirHash::node of the two digests"},

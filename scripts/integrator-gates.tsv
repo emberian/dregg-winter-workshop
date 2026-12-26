@@ -327,6 +327,7 @@ chain	panzk-zkvm	test:chain_cell	-	one_block_of_the_chain_is_a_cell_turn_a_fresh
 profile	dsig-sheetpan	lib	-	transition::wrap::tests::params_are_the_lean_recursion_rows	light	-	-
 solcost-bank	dreggference-wire	lib	std	pool5_banked banked_lean_coreceipt_fill banked_lean_pool5_spend pool5_spend_d2_dummy pool5_payword	light	-	-
 lv-openc	dsig-binfield	lib	-	lean_arena::tests	light	-	-
+lv-openc	dsig-binfield	lib	-	lean_bytes::tests	light	-	-
 profile-evm	dreggference-wire	lib	-	zku1_sub::tests::	light	-	-
 profile-evm	dsig-binfield	lib	-	transcript::evm::tests::	light	-	-
 solcost-c2	dsig-solana-wire	lib	std	rotation_classes_verify_at_every_budget slir_strip_sums_and_rotations_match_dense	light	-	-
@@ -350,6 +351,7 @@ f192-rust	dsig-binfield	lib	-	ext::k192::tests	light	DSIG_CLMUL=portable	-
 f192-rust	dsig-binfield	lib	-	pcs::tests::opening_at_192_verifies_and_refuses_a_changed_claim pcs::tests::ring_weight_matches_its_dense_sum_at_192 pcs::tests::ring_switch_dual_bases_at_both_fields	light	-	-
 lv-flat	dsig-slab	test:slab_arx_circuit	-	transparent_proof_of_the_arx_circuits	light	-	--nocapture
 lv-flat	dsig-slab	lib	-	slab_circuit::tests::transparent_batched_ending_runs_the_compiled_claim_batch	light	-	--nocapture
+lv-flat	dsig-slab	lib	-	flat_lean::tests	light	-	-
 lv-flat	dsig-slab	lib	-	hidden::tests slab_circuit::tests::slab_circuit_all_coprocessors_prove_and_verify_in_every_mode	light	-	-
 lv-flat	dsig-slab	lib	-	slab_circuit::tests::hiding_verifier_runs_the_compiled_sequence zk::tests	light	-	-
 sf-wire	dsig-slab	lib	-	slab_circuit::tests::transparent_proof_wire_form_roundtrips	light	-	-
