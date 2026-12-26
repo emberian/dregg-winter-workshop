@@ -102,17 +102,70 @@ theorem cursor_kept {self : Option Nat} {no : List Nat} {amt : HV} {held : List 
   simp only [cursorAt, List.range, List.range.loop, List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at ho
   rcases ho with rfl | rfl | rfl | rfl | rfl | rfl <;> exact k (by rfl) (by decide)
 
-def any (_ : AccountScan.St) : Bool := true
+/-- Every surviving eight-byte write must miss all cursor words or refer
+to an account proved distinct from the watched vault. The fixed byte ranges
+are checked throughout the scan, including for writes absent at the end. -/
+def cursorClear (s : AccountScan.St) : Bool :=
+  s.puts.all fun (j, o, _) => s.no.contains j ||
+    cursorAt.all fun a => decide (o + 8 ≤ a ∨ a + 8 ≤ o)
 
-theorem init_scan : ends (vault 3 none [] none_) statements Clean.initVault any = true := by decide +kernel
-theorem enqueue_scan : ([4, 8].all fun c => ends (vault c none [1] none_) statements Clean.enqueue any && ends (vault c (some 1) [] (.ix 33)) statements Clean.enqueue any) = true := by decide +kernel
-theorem settle_scan : ends (vault 7 none [1] none_) statements Clean.settle any = true := by decide +kernel
-theorem claim_scan : ([4, 5, 8].all fun c => ends (vault c none [0] none_) statements Clean.claimExit any && ends (vault c (some 0) [] (.ix cxAmount)) statements Clean.claimExit any) = true := by decide +kernel
-theorem close_scan : ends (vault 3 none [] none_) statements Clean.closeConsumedInbox any = true := by decide +kernel
-theorem reclaim_scan : ([3, 7].all fun c => ends (vault c none [0] none_) statements Clean.reclaimUnconsumedInbox any &&
-    ends (vault c (some 0) [] (.old 1 (aData + inAmount)) [] [(1, aData + inAmount)]) statements Clean.reclaimUnconsumedInbox any) = true := by decide +kernel
-theorem escape_scan : ([6, 10].all fun c => ends (vault c none [1] none_) statements Clean.escapeFrozen any &&
-    ends (vault c (some 1) [] (.old 2 (aData + 304)) [] [(2, aData + 304)]) statements Clean.escapeFrozen any) = true := by decide +kernel
+#tooth cursor_alias_refused : ∀ {s : AccountScan.St} {j o a : Nat} {x : HV},
+    (j, o, x) ∈ s.puts → a ∈ cursorAt → o < a + 8 → a < o + 8 →
+    j ∉ s.no → cursorClear s = false := by
+  intro s j o a x put watched left right alias
+  apply Bool.eq_false_iff.mpr
+  intro ok
+  have test : (s.no.contains j || cursorAt.all fun a => decide (o + 8 ≤ a ∨ a + 8 ≤ o)) = true :=
+    List.all_eq_true.mp ok _ put
+  rw [Bool.or_eq_true] at test
+  rcases test with apart | miss
+  · exact alias (List.contains_iff_mem.mp apart)
+  · have sep : decide (o + 8 ≤ a ∨ a + 8 ≤ o) = true := List.all_eq_true.mp miss a watched
+    rw [decide_eq_true_eq] at sep
+    omega
+
+/-- Concrete readback and separation of every retained write, including
+unaligned writes and duplicate account positions. -/
+theorem cursor_result {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)}
+    {fresh : List (Nat × Nat)} {N : UInt64} {s : AccountScan.St}
+    (F : Fits (vault c self no amt held fresh true) (ctx S g c A L D l i N))
+    (I : Inv (vault c self no amt held fresh true) (ctx S g c A L D l i N) s m)
+    (ok : cursorClear s = true) :
+    ∀ a ∈ cursorAt, wd m (A i + a) = wd g (A i + a) ∧
+      ∀ j o x, (j, o, x) ∈ s.puts → o < a + 8 → a < o + 8 → A j ≠ A i := by
+  intro a watched
+  refine ⟨cursor_kept F I a watched, ?_⟩
+  intro j o x put left right
+  by_cases apart : j ∈ s.no
+  · exact I.core.no j apart (I.core.puts j o x put).1
+  · rw [cursor_alias_refused put watched left right apart] at ok
+    contradiction
+
+/-- Exercise a real store through the scan. An unaligned write reaching
+only the last byte of the batch number must also fail. The adjacent
+word and the same offset on a distinct account are positive controls.
+Removing the fixed cursor ranges lets the store through the scanner but
+the final write check still refuses it. -/
+#tooth cursor_store_refused :
+    let writeAt := fun o => Stm.st .b8 (acct 1) (aData + o) (.lit 0)
+    let watched := vault 3 (some 1) [] none_
+    let relaxed := vault 3 (some 1) [] none_ [] [] false
+    ends watched statements (writeAt v3BatchSeq) cursorClear = false ∧
+    ends watched statements (writeAt (v3BatchSeq + 7)) cursorClear = false ∧
+    ends watched statements (writeAt v3InboxSeq) cursorClear = true ∧
+    ends (vault 3 none [1] none_) statements (writeAt v3BatchSeq) cursorClear = true ∧
+    (AccountScan.scan relaxed (writeAt v3BatchSeq) (AccountScan.begins relaxed)).isSome = true ∧
+    ends relaxed statements (writeAt v3BatchSeq) cursorClear = false := by decide +kernel
+
+theorem init_scan : ends (vault 3 none [] none_) statements Clean.initVault cursorClear = true := by decide +kernel
+theorem enqueue_scan : ([4, 8].all fun c => ends (vault c none [1] none_) statements Clean.enqueue cursorClear && ends (vault c (some 1) [] (.ix 33)) statements Clean.enqueue cursorClear) = true := by decide +kernel
+theorem settle_scan : ends (vault 7 none [1] none_) statements Clean.settle cursorClear = true := by decide +kernel
+theorem claim_scan : ([4, 5, 8].all fun c => ends (vault c none [0] none_) statements Clean.claimExit cursorClear && ends (vault c (some 0) [] (.ix cxAmount)) statements Clean.claimExit cursorClear) = true := by decide +kernel
+theorem close_scan : ends (vault 3 none [] none_) statements Clean.closeConsumedInbox cursorClear = true := by decide +kernel
+theorem reclaim_scan : ([3, 7].all fun c => ends (vault c none [0] none_) statements Clean.reclaimUnconsumedInbox cursorClear &&
+    ends (vault c (some 0) [] (.old 1 (aData + inAmount)) [] [(1, aData + inAmount)]) statements Clean.reclaimUnconsumedInbox cursorClear) = true := by decide +kernel
+theorem escape_scan : ([6, 10].all fun c => ends (vault c none [1] none_) statements Clean.escapeFrozen cursorClear &&
+    ends (vault c (some 1) [] (.old 2 (aData + 304)) [] [(2, aData + 304)]) statements Clean.escapeFrozen cursorClear) = true := by decide +kernel
 
 end Watch
 
@@ -124,12 +177,14 @@ theorem clean_vault_state_root_changes_only_on_settle {S : Runtime} {g₀ g m : 
   have hc := r.counts B
   -- The place that the text names is another account, or is this one.
   have go : ∀ {body : Stm} {n : Nat}, body.eval S statements (n + 1) 1 g = .ok m → ∀ {self : Option Nat} {no : List Nat} {amt : HV} {fresh : List (Nat × Nat)} {N : UInt64},
-      ends (vault c self no amt [] fresh) statements body any = true → (∀ k, self = some k → k < c ∧ A k = A i) → (∀ j ∈ no, j < c → A j ≠ A i) → (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) →
+      ends (vault c self no amt [] fresh) statements body cursorClear = true → (∀ k, self = some k → k < c ∧ A k = A i) → (∀ j ∈ no, j < c → A j ≠ A i) → (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) →
       ∀ o ∈ cursorAt, wd m (A i + o) = wd g (A i + o) := fun r _ _ _ _ _ h hs hn ha => by
-    obtain ⟨s, -, I⟩ := ran H B hi v r h hs hn (fun _ h => by cases h) ha
-    exact cursor_kept (fits B hi v hs hn (fun _ h => by cases h) ha (by unfold ends at h; exact (Bool.and_eq_true_iff.1 h).1)) I
+    obtain ⟨s, ok, I⟩ := ran H B hi v r h hs hn (fun _ h => by cases h) ha
+    intro o ho
+    refine (cursor_result ?_ I ok o ho).1
+    exact fits B hi v hs hn (fun _ h => by cases h) ha (by unfold ends at h; exact (Bool.and_eq_true_iff.1 h).1)
   have two : ∀ {body : Stm} {n k : Nat}, body.eval S statements (n + 1) 1 g = .ok m → k < c → ∀ {amt : HV} {fresh : List (Nat × Nat)} {N : UInt64},
-      (ends (vault c none [k] none_) statements body any && ends (vault c (some k) [] amt [] fresh) statements body any) = true → (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) →
+      (ends (vault c none [k] none_) statements body cursorClear && ends (vault c (some k) [] amt [] fresh) statements body cursorClear) = true → (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) →
       ∀ o ∈ cursorAt, wd m (A i + o) = wd g (A i + o) := fun {body n k} r hk amt fresh N h ha => by
     rw [Bool.and_eq_true] at h
     by_cases e : A k = A i
@@ -207,6 +262,7 @@ theorem clean_vault_settle_advances {S : Runtime} {g₀ g m : GuestMem} {c D l :
       cases hy.symm.trans hu'
       exact ⟨u, x, w', hu, hy, hw', hx, by simpa [evalJcc64, UInt64.le_iff_toNat_le] using e, by simpa [evalJcc64, UInt64.le_iff_toNat_le] using e'⟩
 
-#assert_std_axioms clean_vault_state_root_changes_only_on_settle clean_vault_settle_advances
+#assert_std_axioms Watch.cursor_alias_refused Watch.cursor_result Watch.cursor_store_refused
+  clean_vault_state_root_changes_only_on_settle clean_vault_settle_advances
 
 end SolanaLift.Vault.Clean

@@ -150,12 +150,20 @@ theorem span_ge (n : Nat) : least_ ≤ span n := by unfold least_ span; omega
 namespace Fits
 variable (F : Fits P Γ)
 include F
-theorem high : Γ.D + Γ.l < 2 ^ 40 := F.walk.high
+/-- The instruction and program address are below the walk limit. Even
+adding both an abstract pointer offset and a load offset cannot wrap
+any address up to that endpoint in a machine word. -/
+theorem high : Γ.D + Γ.l < 2 ^ 40 ∧
+    ∀ a ≤ Γ.D + Γ.l + 2 * farthest, (UInt64.ofNat a).toNat = a := by
+  have upper := F.walk.high
+  refine ⟨upper, fun a ha => lit_toNat ?_⟩
+  rw [far_eq] at ha
+  omega
 theorem low {j : Nat} (h : j < Γ.c) : input + 8 ≤ Γ.A j := F.walk.walk.low j h
 theorem top {j : Nat} (h : j < Γ.c) : Γ.A j + span (Γ.L j) + 8 ≤ Γ.D := by
   have := F.walk.walk.top j h; have := F.walk.low; have := F.walk.walk.low j h; omega
 theorem small {j : Nat} (h : j < Γ.c) : Γ.A j + 10328 < 2 ^ 40 := by
-  have := F.top h; have := F.high; have := span_ge (Γ.L j); rw [least_eq] at this; omega
+  have := F.top h; have := F.high.1; have := span_ge (Γ.L j); rw [least_eq] at this; omega
 theorem nat {j o : Nat} (h : j < Γ.c) (ho : o ≤ 100000) : (UInt64.ofNat (Γ.A j + o)).toNat = Γ.A j + o := lit_toNat (by have := F.small h; omega)
 end Fits
 
@@ -417,11 +425,10 @@ theorem abs_ok : ∀ {e : E} {h : HV} {x : UInt64}, abs s e = some h → e.val m
         cases e
         have c := Nat.le_of_ble_eq_true c
         rw [ofNat_off _ (by omega), Nat.add_assoc] at v
-        have := F.high
         show wd Γ.g (Γ.D + (q + o)) = some y
         rw [← v]
         refine (load_same F.flat C.flat C.rd fun x h _ => C.inst x ?_).symm
-        rw [lit_toNat (by omega)] at h; omega
+        rw [F.high.2 _ (by omega)] at h; omega
       · cases e
     · cases e
   | .bin op x y, h, z, e, v => by
@@ -521,9 +528,8 @@ theorem stays_ok (F : Fits P Γ) (C : Core P Γ s m) (W : Writes Γ hw aw m m') 
         obtain ⟨hq, rfl⟩ := abs_ok F C k va
         have ho := Nat.le_of_ble_eq_true h
         rw [ofNat_off _ (by omega)]
-        have := F.high
         refine W.keeps.load C.flat fun w hx => ?_
-        rw [lit_toNat (by omega)]
+        rw [F.high.2 _ (by omega)]
         rcases List.mem_append.1 hx with hx | hx
         · have := W.low hx; have := F.walk.low; exact .inr (by omega)
         · obtain ⟨⟨k, o', k'⟩, hy, rfl⟩ := List.mem_map.1 hx
@@ -1247,5 +1253,7 @@ theorem ways_ok (F : Fits P Γ) (I : Inv P Γ s m) {tt : Test} {b : Bool} {f g :
       obtain ⟨r', e1, k⟩ := on_ok hc
       cases e1
       exact hg rfl _ _ I' (k _ e)
+
+#assert_std_axioms Fits.high Fits.small
 
 end SolanaLift.Vault.AccountScan
