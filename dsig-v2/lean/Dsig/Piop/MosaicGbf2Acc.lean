@@ -31,6 +31,12 @@ Implements the algebraic and deferred-accumulation core of Lock A over binary ex
      openings and `0` committed structure-matrix openings** (`batchFoldOps_zero_deciderCost`), while
      the root decider flushes `claimsRoot = []` (`decideRoot_flushes_claims_root`) and rejects any
      invalid folded evaluation or `Π_GBF2` structure claim (`decideRoot_rejects_invalid_folded_claim`).
+   - A verified batch fold (`buildVerifiedFoldOps`, Rust `verify_gbf2_batch_fold`) enters its claims
+     with the targets on both sides, so the folded equations alone hold of any batch. What it leaves
+     is the reduced claim of its sumchecks (`Gbf2Reduced`, `AccOp.reduced`): the root decider refuses
+     while one is pending (`verifiedFold_without_discharge_promotes_nothing`), and `AccOp.discharge`
+     removes it only against openings that combine to the reduced values. Those are then the
+     evaluations of the stacked committed tables (`discharge_is_stack_eval`).
    - Proves explicit round-by-round (RBR) bad-challenge bounds via `schwartzZippel_roots_le_deg` over
      any finite `LawfulIntegralDomain` (`gbf2ClaimBatch_badChallenges_le`,
      `gbf2FoldRounds_rbr_bad_le_deg_mul_K`), instantiated concretely at `K192` (`|K192| = 2^192`,
@@ -894,8 +900,41 @@ structure OuterAccClaim (E : Type) where
   stepRbrCharge   : Nat
   deriving DecidableEq, Repr
 
+/-- What the two sumchecks of one verified `K`-claim batch fold end at (Rust
+`PendingReducedFold`). The witness tables are stacked with the child index in the high variables,
+absent children zero: `claimedEvalVal` is the stack's value at `rEvalX ++ rEvalK`, and the same for
+the structure tables. -/
+structure Gbf2Reduced (E : Type) where
+  batchLen         : Nat
+  rEvalX           : List E
+  rEvalK           : List E
+  claimedEvalVal   : E
+  rStructX         : List E
+  rStructK         : List E
+  claimedStructVal : E
+  deriving DecidableEq, Repr
+
+/-- `v` followed by zeros up to `n` entries. -/
+def gbf2PadZero {E : Type} [CommRingOps E] (n : Nat) (v : List E) : List E :=
+  v ++ List.replicate (n - v.length) zero
+
+/-- The check of Rust `discharge_next_reduced_fold`: one opening per child of the batch at the
+reduced `x` points, combined over the child variables, gives the two reduced values. -/
+def Gbf2Reduced.dischargedBy {E : Type} [CommRingOps E] [DecidableEq E] (p : Gbf2Reduced E)
+    (openedEval openedStruct : List E) : Bool :=
+  decide (openedEval.length = p.batchLen ∧ openedStruct.length = p.batchLen ∧
+    mleEvalPoly (gbf2PadZero (2 ^ p.rEvalK.length) openedEval) p.rEvalK = p.claimedEvalVal ∧
+    mleEvalPoly (gbf2PadZero (2 ^ p.rStructK.length) openedStruct) p.rStructK = p.claimedStructVal)
+
+/-- The oldest obligation leaves when the openings discharge it. -/
+def gbf2DischargeHead {E : Type} [CommRingOps E] [DecidableEq E] (openedEval openedStruct : List E) :
+    List (Gbf2Reduced E) → List (Gbf2Reduced E)
+  | [] => []
+  | p :: rest => if p.dischargedBy openedEval openedStruct then rest else p :: rest
+
 /-- Deferred accumulator state (`SkewPresBridge` architecture):
 - `claimsRoot`: unopened `(γ_i, claim_i)` pairs folded since the last root decider (`[]` when flushed);
+- `pendingReduced`: the reduced claims of verified batch folds not yet discharged, oldest first;
 - `decided`: outer claims promoted strictly after passing `.decideRoot`;
 - `foldedWitEval` / `foldedEvalTarget`: $\sum_i \gamma_i u_i$ vs $\sum_i \gamma_i \mu_i$;
 - `foldedWitStruct` / `foldedStructTarget`: $\sum_i \gamma_i v_i$ vs $\sum_i \gamma_i \sigma_i$. -/
@@ -904,6 +943,7 @@ structure DeferredAccState (E : Type) where
   rbrNum             : Nat := 0
   decided            : List (OuterAccClaim E) := []
   claimsRoot         : List (E × OuterAccClaim E) := []
+  pendingReduced     : List (Gbf2Reduced E) := []
   foldedWitEval      : E
   foldedEvalTarget   : E
   foldedWitStruct    : E
@@ -918,6 +958,7 @@ def emptyDeferredAccState (E : Type) [CommRingOps E] : DeferredAccState E where
   rbrNum             := 0
   decided            := []
   claimsRoot         := []
+  pendingReduced     := []
   foldedWitEval      := zero
   foldedEvalTarget   := zero
   foldedWitStruct    := zero
@@ -926,24 +967,32 @@ def emptyDeferredAccState (E : Type) [CommRingOps E] : DeferredAccState E where
   rejectedBatches    := 0
 
 /-- Root decider verification predicate checking BOTH the folded `WARP` evaluation claim AND the
-folded commitment-free `Π_GBF2` holographic structure equation. -/
+folded commitment-free `Π_GBF2` holographic structure equation, with no reduced claim of a verified
+batch fold left undischarged. -/
 def deciderChecksPass {E : Type} [DecidableEq E] (s : DeferredAccState E) : Bool :=
-  decide (s.foldedWitEval = s.foldedEvalTarget ∧ s.foldedWitStruct = s.foldedStructTarget)
+  decide (s.foldedWitEval = s.foldedEvalTarget ∧ s.foldedWitStruct = s.foldedStructTarget ∧
+    s.pendingReduced = [])
 
-/-- Flushed accumulator invariant (`claimsRoot = []` and zeroed folded accumulators). -/
+/-- Flushed accumulator invariant (`claimsRoot = []`, zeroed folded accumulators, nothing pending). -/
 def IsFlushedAccState {E : Type} [CommRingOps E] (s : DeferredAccState E) : Prop :=
   s.claimsRoot = [] ∧
   s.foldedWitEval = zero ∧
   s.foldedEvalTarget = zero ∧
   s.foldedWitStruct = zero ∧
-  s.foldedStructTarget = zero
+  s.foldedStructTarget = zero ∧
+  s.pendingReduced = []
 
 /-- Elementary accumulator transitions:
 - `fold`: commitment-free internal `WARP` × `Π_GBF2` fold (`0` codeword/structure openings);
-- `decideRoot`: one-shot verifying root decider flushing `claimsRoot = []`. -/
+- `decideRoot`: one-shot verifying root decider flushing `claimsRoot = []`;
+- `reduced`: a verified batch fold records the reduced claim of its sumchecks;
+- `discharge`: openings at the reduced `x` points remove the oldest reduced claim when they
+  combine to its values, and change nothing otherwise. -/
 inductive AccOp (E : Type) where
   | fold (gamma : E) (claim : OuterAccClaim E) (evalWit : E) (structWit : E)
   | decideRoot
+  | reduced (p : Gbf2Reduced E)
+  | discharge (openedEval openedStruct : List E)
   deriving DecidableEq, Repr
 
 /-- Execute one `AccOp E`. -/
@@ -964,6 +1013,7 @@ def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
         rbrNum             := s.rbrNum
         decided            := s.decided ++ s.claimsRoot.map Prod.snd
         claimsRoot         := []
+        pendingReduced     := []
         foldedWitEval      := zero
         foldedEvalTarget   := zero
         foldedWitStruct    := zero
@@ -975,12 +1025,15 @@ def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
         rbrNum             := s.rbrNum
         decided            := s.decided
         claimsRoot         := []
+        pendingReduced     := []
         foldedWitEval      := zero
         foldedEvalTarget   := zero
         foldedWitStruct    := zero
         foldedStructTarget := zero
         lastDeciderVerdict := some false
         rejectedBatches    := s.rejectedBatches + 1 }
+  | .reduced p => { s with pendingReduced := s.pendingReduced ++ [p] }
+  | .discharge oe os => { s with pendingReduced := gbf2DischargeHead oe os s.pendingReduced }
 
 /-- Execute a sequence of `AccOp E` operations. -/
 def runAccOps {E : Type} [CommRingOps E] [DecidableEq E] :
@@ -995,11 +1048,13 @@ theorem runAccOps_append {E : Type} [CommRingOps E] [DecidableEq E]
   | nil => rfl
   | cons op rest ih => exact ih (stepAccOp s op)
 
-/-- Count root-decider codeword openings along `ops` (`0` for internal `WARP` × `Π_GBF2` folds). -/
+/-- Count root decisions along `ops` (`0` for internal `WARP` × `Π_GBF2` folds). -/
 def countDeciderOps {E : Type} : List (AccOp E) → Nat
   | [] => 0
   | .fold _ _ _ _ :: rest => countDeciderOps rest
   | .decideRoot :: rest => 1 + countDeciderOps rest
+  | .reduced _ :: rest => countDeciderOps rest
+  | .discharge _ _ :: rest => countDeciderOps rest
 
 /-- Honest `K`-claim internal folding batch at per-claim challenges `(γ_i, claim_i)`. -/
 def buildBatchFoldOps {E : Type} (batch : List (E × OuterAccClaim E)) : List (AccOp E) :=
@@ -1052,7 +1107,7 @@ theorem decideRoot_flushes_claims_root {E : Type} [CommRingOps E] [DecidableEq E
     IsFlushedAccState s' ∧ countDeciderOps ([AccOp.decideRoot] : List (AccOp E)) = 1 := by
   intro s'
   dsimp only [s', stepAccOp, IsFlushedAccState, countDeciderOps]
-  cases deciderChecksPass s <;> exact ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
+  cases deciderChecksPass s <;> exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
 
 /-- **`#tooth` — Root Decider Rejects Invalid Folded Claims (`decideRoot_rejects_invalid_folded_claim`)**:
 Whenever `foldedWitEval ≠ foldedEvalTarget` or `foldedWitStruct ≠ foldedStructTarget`, `.decideRoot`
@@ -1070,6 +1125,119 @@ and promotes **zero** invalid claims into `decided`. -/
   dsimp only [s', stepAccOp]
   rw [hInvalid]
   exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-! ### 4.1 The reduced claim of a verified batch fold -/
+
+/-- The internal folds of a batch change neither the decided claims nor the pending reduced ones. -/
+theorem batchFoldOps_keeps {E : Type} [CommRingOps E] [DecidableEq E]
+    (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E) :
+    (runAccOps s (buildBatchFoldOps batch)).decided = s.decided ∧
+    (runAccOps s (buildBatchFoldOps batch)).pendingReduced = s.pendingReduced := by
+  induction batch generalizing s with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons hd tl ih =>
+    exact ih (stepAccOp s (.fold hd.1 hd.2 hd.2.evalTarget hd.2.gbfStructTarget))
+
+/-- What Rust `verify_gbf2_batch_fold` does to the state once its sumchecks have closed: the `K`
+folds, then the reduced claim `p` they end at. -/
+def buildVerifiedFoldOps {E : Type} (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) :
+    List (AccOp E) :=
+  buildBatchFoldOps batch ++ [AccOp.reduced p]
+
+theorem verifiedFoldOps_state {E : Type} [CommRingOps E] [DecidableEq E]
+    (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) (s : DeferredAccState E) :
+    (runAccOps s (buildVerifiedFoldOps batch p)).decided = s.decided ∧
+    (runAccOps s (buildVerifiedFoldOps batch p)).pendingReduced = s.pendingReduced ++ [p] := by
+  unfold buildVerifiedFoldOps
+  rw [runAccOps_append]
+  have h := batchFoldOps_keeps batch s
+  exact ⟨h.1, congrArg (fun l => l ++ [p]) h.2⟩
+
+theorem deciderChecksPass_false_of_pending {E : Type} [DecidableEq E] (s : DeferredAccState E)
+    (h : s.pendingReduced ≠ []) : deciderChecksPass s = false := by
+  unfold deciderChecksPass
+  exact decide_eq_false fun hc => h hc.2.2
+
+/-- **`#tooth` — A verified batch fold whose reduced claim is not discharged promotes nothing
+(`verifiedFold_without_discharge_promotes_nothing`)**: for every batch, true or false, a root
+decision taken directly after the fold is a rejection and `decided` is what it was. -/
+#tooth verifiedFold_without_discharge_promotes_nothing :
+    ∀ {E : Type} [CommRingOps E] [DecidableEq E] (s : DeferredAccState E)
+      (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E),
+      let s' := stepAccOp (runAccOps s (buildVerifiedFoldOps batch p)) .decideRoot
+      s'.lastDeciderVerdict = some false ∧ s'.decided = s.decided := by
+  intro E _ _ s batch p s'
+  have st := verifiedFoldOps_state batch p s
+  have hPend : (runAccOps s (buildVerifiedFoldOps batch p)).pendingReduced ≠ [] := by
+    rw [st.2]
+    intro h
+    simp at h
+  have hRej := decideRoot_rejects_invalid_folded_claim _ (deciderChecksPass_false_of_pending _ hPend)
+  exact ⟨hRej.1, hRej.2.2.1.trans st.1⟩
+
+theorem decideRoot_accepts {E : Type} [CommRingOps E] [DecidableEq E] (s : DeferredAccState E)
+    (h : deciderChecksPass s = true) :
+    (stepAccOp s .decideRoot).lastDeciderVerdict = some true ∧
+    (stepAccOp s .decideRoot).decided = s.decided ++ s.claimsRoot.map Prod.snd := by
+  dsimp only [stepAccOp]
+  rw [h]
+  exact ⟨rfl, rfl⟩
+
+/-- A discharge that does not hold leaves the obligation, and the root decision after it rejects. -/
+theorem failed_discharge_blocks {E : Type} [CommRingOps E] [DecidableEq E] (s : DeferredAccState E)
+    (p : Gbf2Reduced E) (rest : List (Gbf2Reduced E)) (oe os : List E)
+    (hP : s.pendingReduced = p :: rest) (hD : p.dischargedBy oe os = false) :
+    deciderChecksPass (stepAccOp s (.discharge oe os)) = false := by
+  apply deciderChecksPass_false_of_pending
+  show gbf2DischargeHead oe os s.pendingReduced ≠ []
+  rw [hP]
+  simp [gbf2DischargeHead, hD]
+
+/-- With the one pending reduced claim discharged and the folded equations in place, the root
+decision promotes the claims. -/
+theorem discharge_then_decide {E : Type} [CommRingOps E] [DecidableEq E] (s : DeferredAccState E)
+    (p : Gbf2Reduced E) (oe os : List E)
+    (hP : s.pendingReduced = [p]) (hD : p.dischargedBy oe os = true)
+    (hE : s.foldedWitEval = s.foldedEvalTarget) (hS : s.foldedWitStruct = s.foldedStructTarget) :
+    (stepAccOp (stepAccOp s (.discharge oe os)) .decideRoot).lastDeciderVerdict = some true ∧
+    (stepAccOp (stepAccOp s (.discharge oe os)) .decideRoot).decided =
+      s.decided ++ s.claimsRoot.map Prod.snd := by
+  have hPend : (stepAccOp s (.discharge oe os)).pendingReduced = [] := by
+    show gbf2DischargeHead oe os s.pendingReduced = []
+    rw [hP]
+    simp [gbf2DischargeHead, hD]
+  have hPass : deciderChecksPass (stepAccOp s (.discharge oe os)) = true := by
+    unfold deciderChecksPass
+    exact decide_eq_true ⟨hE, hS, hPend⟩
+  exact decideRoot_accepts _ hPass
+
+/-- A stack of `2^|rX|`-entry tables at `rX ++ rK` is the list of their values at `rX`, at `rK`. -/
+theorem stackedTables_eval_eq {E : Type} [CommRingOps E] (blocks : List (List E)) (rX rK : List E)
+    (hSz : ∀ t ∈ blocks, t.length = 2 ^ rX.length) :
+    mleEvalPoly blocks.flatten (rX ++ rK) =
+      mleEvalPoly (blocks.map fun t => mleEvalPoly t rX) rK := by
+  rw [mleEvalPoly_append, mleFoldMany_blocks rX.length rX blocks rfl hSz]
+
+/-- **A discharged reduced claim is the value of the stacked tables
+(`discharge_is_stack_eval`)**: when the openings that discharge `p` are the values at the reduced
+`x` points of the tables behind the claims (`hOE`, `hOS`: what the opening proofs of the
+commitments establish; the stack's blocks past the batch are zero tables), the reduced values the
+sumchecks ended at are the stacks' evaluations at the full reduced points. -/
+theorem discharge_is_stack_eval {E : Type} [CommRingOps E] [DecidableEq E] (p : Gbf2Reduced E)
+    (evalBlocks structBlocks : List (List E)) (oe os : List E)
+    (hD : p.dischargedBy oe os = true)
+    (hE : ∀ t ∈ evalBlocks, t.length = 2 ^ p.rEvalX.length)
+    (hS : ∀ t ∈ structBlocks, t.length = 2 ^ p.rStructX.length)
+    (hOE : (evalBlocks.map fun t => mleEvalPoly t p.rEvalX) = gbf2PadZero (2 ^ p.rEvalK.length) oe)
+    (hOS : (structBlocks.map fun t => mleEvalPoly t p.rStructX) =
+      gbf2PadZero (2 ^ p.rStructK.length) os) :
+    mleEvalPoly evalBlocks.flatten (p.rEvalX ++ p.rEvalK) = p.claimedEvalVal ∧
+    mleEvalPoly structBlocks.flatten (p.rStructX ++ p.rStructK) = p.claimedStructVal := by
+  unfold Gbf2Reduced.dischargedBy at hD
+  have h := of_decide_eq_true hD
+  rw [stackedTables_eval_eq evalBlocks _ _ hE, hOE, stackedTables_eval_eq structBlocks _ _ hS, hOS]
+  exact ⟨h.2.2.1, h.2.2.2⟩
+
 
 /-! ## 5. Explicit Round-by-Round (`≤ deg · K / |E|`) Soundness Bounds Over `K192` & `BinExt320` -/
 
@@ -1098,6 +1266,17 @@ theorem gbf2ClaimBatch_badChallenges_le {E : Type} [LawfulIntegralDomain E] [Dec
     intro h0
     exact hNe (eq_of_sub_eq_zero h0)
   exact schwartzZippel_roots_le_deg (pairs.length - 1) (batchDefectPoly pairs) S hS hLen hNz
+
+/-- **One challenge per claim (`gbf2IndependentBatch_badChallenges_le`)**: Rust
+`verify_gbf2_batch_fold` draws an independent challenge for every claim, so the batch defect is the
+linear form `∑ γ_k (w_k - t_k)`. With the other challenges fixed and their part of the sum `rest`,
+a false claim `w ≠ t` is cancelled by at most one value of its own challenge. -/
+theorem gbf2IndependentBatch_badChallenges_le {E : Type} [LawfulIntegralDomain E] [DecidableEq E]
+    (rest w t : E) (S : List E) (hS : S.Nodup) (hFalse : w ≠ t) :
+    (S.filter fun γ => decide ((⟨[rest, sub w t]⟩ : UniPoly E).eval γ = zero)).length ≤ 1 := by
+  refine schwartzZippel_roots_le_deg 1 ⟨[rest, sub w t]⟩ S hS (Nat.le_refl 2) ?_
+  exact ⟨sub w t, List.mem_cons_of_mem _ List.mem_cons_self,
+    fun h0 => hFalse (eq_of_sub_eq_zero h0)⟩
 
 /-- Sum of bad challenges across a sequence of `K` degree-`≤ deg` `Π_GBF2` sumcheck / folding rounds. -/
 def totalBadChallenges {E : Type} [CommRingOps E] [DecidableEq E]
@@ -1222,7 +1401,7 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
   have hBatch := batchFoldOps_zero_deciderCost batch s₀ rfl rfl
   dsimp only at hBatch
   have hPass : deciderChecksPass inFlight = true :=
-    decide_eq_true ⟨hBatch.2.2.2.2.2.1, hBatch.2.2.2.2.2.2⟩
+    decide_eq_true ⟨hBatch.2.2.2.2.2.1, hBatch.2.2.2.2.2.2, (batchFoldOps_keeps batch s₀).2⟩
   have hFlushedCr : flushed.claimsRoot = [] := by
     dsimp only [flushed, stepAccOp]; rw [hPass]; rfl
   have hFlushedV : flushed.lastDeciderVerdict = some true := by
@@ -1256,7 +1435,17 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
   batchFoldOps_zero_deciderCost
   decideRoot_flushes_claims_root
   decideRoot_rejects_invalid_folded_claim
+  batchFoldOps_keeps
+  verifiedFoldOps_state
+  deciderChecksPass_false_of_pending
+  verifiedFold_without_discharge_promotes_nothing
+  decideRoot_accepts
+  failed_discharge_blocks
+  discharge_then_decide
+  stackedTables_eval_eq
+  discharge_is_stack_eval
   gbf2ClaimBatch_badChallenges_le
+  gbf2IndependentBatch_badChallenges_le
   gbf2FoldRounds_rbr_bad_le_deg_mul_K
   gbf2FoldRounds_k192_rbr_bound
   gbf2FoldRounds_binExt320_rbr_bound

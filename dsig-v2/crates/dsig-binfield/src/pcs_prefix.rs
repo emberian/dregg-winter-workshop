@@ -3739,4 +3739,129 @@ mod tests {
         let eq_lo = crate::poly::eq_table(&z[..6]);
         lanes.iter().zip(&eq_lo).fold(BinExt::ZERO, |acc, (&l, &e)| acc ^ (l * e))
     }
+
+    /// **The key-word weights of equation 3 are `ring_sigma`'s.** `sigma` of the blinded lanes is
+    /// `sigma` of the true lanes plus `ring_sigma` of the masks scaled by `eta^i`, and equation 3
+    /// has to remove exactly that from the masked claim. On the key word `k` of claim `i` that
+    /// is the weight `phi(eta^i * basis(k))`: `phi` is `F_2`-linear and not `BinExt`-linear, so
+    /// `eta^i * alpha^k` is that weight for the first claim alone (the control).
+    #[test]
+    fn hiding_key_weights_remove_the_masks_from_sigma_for_one_two_and_three_claims() {
+        let mut rng = SplitMix64::new(0x4F54_504B_5747);
+        for k_claims in 1..=3usize {
+            let (eta, alpha, gamma) = (rand_ext(&mut rng), rand_ext(&mut rng), rand_ext(&mut rng));
+            let pows = powers_alpha(alpha);
+            let mut eta_pows = vec![BinExt::ONE];
+            for i in 1..k_claims {
+                eta_pows.push(eta_pows[i - 1] * eta);
+            }
+            let keys: Vec<GF2_64> = (0..320 * k_claims).map(|_| GF2_64(rng.next_u64())).collect();
+            let mut scaled_masks = [BinExt::ZERO; 64];
+            for (i, &ep) in eta_pows.iter().enumerate() {
+                let mask = lanes_from_key_words(&keys[320 * i..320 * (i + 1)]);
+                for u in 0..64 {
+                    scaled_masks[u] ^= ep * mask[u];
+                }
+            }
+            let want = ring_sigma(&scaled_masks, &pows);
+
+            // No row rounds and zero trace challenges: the key slots carry equation 3 alone,
+            // at `gamma^2`.
+            let thetas = vec![vec![[GF2_64::ZERO; 320]; 320]; k_claims];
+            let (slot_w, _, _) = build_otp_slot_weights_and_targets(
+                k_claims,
+                0,
+                &thetas,
+                &vec![BinExt::ZERO; k_claims],
+                &vec![GF2_64::ZERO; 320 * k_claims],
+                &vec![BinExt::ZERO; 320 * k_claims],
+                BinExt::ZERO,
+                &eta_pows,
+                &pows,
+                &[],
+                BinExt::ZERO,
+                BinExt::ZERO,
+                gamma,
+            );
+            let mut got = BinExt::ZERO;
+            let mut scalar_weights = BinExt::ZERO;
+            for i in 0..k_claims {
+                for k in 0..320 {
+                    let key = keys[320 * i + k];
+                    got ^= slot_w[320 * i + k].mul_gf64(key);
+                    scalar_weights ^= (eta_pows[i] * pows[k]).mul_gf64(key);
+                }
+            }
+            assert_eq!(got, gamma.square() * want, "{k_claims} claims");
+            assert_eq!(scalar_weights == want, k_claims == 1, "{k_claims} claims: the control");
+        }
+    }
+
+    /// **One, two and three claims, one of them false.** The honest opening verifies. Then one
+    /// claim is false of the committed table and true of a table that differs from it in one
+    /// data bit, the other claims being true of both (their points have a zero at the one
+    /// coordinate where the two tables differ). A prover that runs the whole opening on that other
+    /// table, under the commitment's own stage-0 tree, satisfies the ring-switching equations
+    /// and every sumcheck, and is refused where the opened stage-0 symbols meet the stage-1 word.
+    #[test]
+    fn prefix_hiding_one_false_claim_among_one_two_and_three_is_refused() {
+        let params = BinPcsParams::for_target(20, BinTarget::Classical128).unwrap();
+        let plan = PrefixBinPcs::new_hiding(params, 10, uniform::MIN_UNIFORM_ROWS_128).unwrap();
+        let (m, rw) = (plan.row_word_vars(), plan.row_words());
+        let mut rng = SplitMix64::new(0x4641_4C53_4543_4C4D);
+        let data: Vec<u64> = (0..10 * rw).map(|_| rng.next_u64()).collect();
+        // The other table: one bit of the top column word of a data row.
+        let mut other = data.clone();
+        other[3 * rw + rw - 1] ^= 1 << 17;
+        let commit = |words: &[u64]| {
+            let mut pads = SplitMix64::new(0x5041_4453);
+            commit_prefix_hiding(&plan, words, || pads.next_u64()).unwrap()
+        };
+        let (comm, state) = commit(&data);
+        let (_, state_other) = commit(&other);
+        let label = b"prf-hide-false";
+
+        let mut cases = Vec::new();
+        for k_claims in 1..=3usize {
+            for bad in 0..k_claims {
+                let points: Vec<Vec<BinExt>> = (0..k_claims)
+                    .map(|i| {
+                        let mut z: Vec<BinExt> = (0..20).map(|_| rand_ext(&mut rng)).collect();
+                        if i != bad {
+                            z[6 + m - 1] = BinExt::ZERO;
+                        }
+                        z
+                    })
+                    .collect();
+                let claims_of = |st: &PrefixProverState| -> Vec<(Vec<BinExt>, BinExt)> {
+                    points.iter().map(|z| (z.clone(), hiding_state_eval(&plan, st, z))).collect()
+                };
+                let (honest, lie) = (claims_of(&state), claims_of(&state_other));
+                for i in 0..k_claims {
+                    assert_eq!(lie[i].1 == honest[i].1, i != bad, "{k_claims} claims, false {bad}, claim {i}");
+                }
+                let (proof, _) =
+                    open_prefix_hiding(&state, &honest, None, &mut BinTranscript::new(label)).unwrap();
+                verify_prefix(&plan, &comm, &honest, &proof, &mut BinTranscript::new(label)).unwrap();
+                assert!(
+                    verify_prefix(&plan, &comm, &lie, &proof, &mut BinTranscript::new(label)).is_err(),
+                    "{k_claims} claims, false {bad}: the honest proof under the false statement"
+                );
+                cases.push((k_claims, bad, lie));
+            }
+        }
+
+        // The commitment's symbols and tree, the other table's coefficients.
+        let mut forger = state;
+        forger.row_coeffs = state_other.row_coeffs;
+        for (k_claims, bad, lie) in cases {
+            let (forged, _) =
+                open_prefix_hiding(&forger, &lie, None, &mut BinTranscript::new(label)).unwrap();
+            let refused = verify_prefix(&plan, &comm, &lie, &forged, &mut BinTranscript::new(label));
+            assert!(
+                matches!(refused, Err(BinPcsError::FinalPoly) | Err(BinPcsError::Merkle { .. })),
+                "{k_claims} claims, false {bad}: {refused:?}"
+            );
+        }
+    }
 }

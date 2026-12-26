@@ -333,7 +333,8 @@ pub struct OuterAccClaim<E: ChallengeField> {
 
 /// Reduced multilinear evaluation obligations produced by [`verify_gbf2_batch_fold`] that must be
 /// discharged against verified commitment / holographic-structure evaluations at `(r_eval_x, r_struct_x)`
-/// before [`DeferredAccState::decide_root_flush`] can promote the folded claims.
+/// before [`DeferredAccState::decide_root_flush`] can promote the folded claims
+/// (Lean `Dsig.Piop.MosaicGbf2Acc.Gbf2Reduced`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingReducedFold<E: ChallengeField> {
     pub batch_len: usize,
@@ -418,7 +419,10 @@ impl<E: ChallengeField> DeferredAccState<E> {
 
     /// Discharge the oldest [`PendingReducedFold`] obligation using PCS-verified witness evaluations
     /// `opened_eval_at_r[k] = T_eval_k(r_eval_x)` and verified structure evaluations
-    /// `opened_struct_at_r[k] = T_struct_k(r_struct_x)`.
+    /// `opened_struct_at_r[k] = T_struct_k(r_struct_x)` (Lean `AccOp.discharge`,
+    /// `Gbf2Reduced.dischargedBy`; `discharge_is_stack_eval` says what the check then gives).
+    /// The state takes the openings as given: that they are openings of the claims' `word_root`
+    /// and `vk_digest` is the caller's to verify before this call.
     pub fn discharge_next_reduced_fold(
         &mut self,
         opened_eval_at_r: &[E],
@@ -512,6 +516,7 @@ fn absorb_claim<E: ChallengeField>(tr: &mut BinTranscript, cl: &OuterAccClaim<E>
     tr.absorb_ext(b"eval_tgt", core::slice::from_ref(&cl.eval_target));
     tr.absorb_ext(b"struct_pt", &cl.struct_point);
     tr.absorb_ext(b"struct_tgt", core::slice::from_ref(&cl.gbf_struct_target));
+    tr.absorb_word(b"rbr_charge", cl.step_rbr_charge);
 }
 
 /// Run a degree-2 product sumcheck over characteristic-2 `sum_{x in {0,1}^n} A(x) * B(x)`
@@ -627,7 +632,10 @@ pub fn prove_gbf2_batch_fold<E: ChallengeField>(
 }
 
 /// Verify a commitment-free `WARP` x `Pi_GBF2` internal fold of `K` child claims and push the
-/// folded claims into `state` (`0` codeword openings, `0` committed structure-matrix openings).
+/// folded claims into `state` (`0` codeword openings, `0` committed structure-matrix openings),
+/// with the reduced claim its two sumchecks end at (Lean `buildVerifiedFoldOps`). Every claim
+/// field, `step_rbr_charge` included, is absorbed before the first challenge; the claims get
+/// one independent challenge each (Lean `gbf2IndependentBatch_badChallenges_le`).
 pub fn verify_gbf2_batch_fold<E: ChallengeField>(
     tr: &mut BinTranscript,
     state: &mut DeferredAccState<E>,
@@ -935,5 +943,149 @@ mod tests {
     fn mosaic_and_gbf2_over_k192_and_ext320() {
         run_mosaic_and_gbf2_suite::<BinExt192>();
         run_mosaic_and_gbf2_suite::<BinExt>();
+    }
+
+    /// `k` true claims on tables of `2^3` and `2^4` entries.
+    fn batch<E: ChallengeField>(k: usize) -> (Vec<OuterAccClaim<E>>, Vec<Vec<E>>, Vec<Vec<E>>) {
+        let mut tr = BinTranscript::new(b"gbf2-batch-tables");
+        tr.absorb_count(b"k", k);
+        let evals: Vec<Vec<E>> = (0..k).map(|_| tr.challenge_fields(8)).collect();
+        let structs: Vec<Vec<E>> = (0..k).map(|_| tr.challenge_fields(16)).collect();
+        let claims = (0..k)
+            .map(|i| {
+                let ep: Vec<E> = tr.challenge_fields(3);
+                let sp: Vec<E> = tr.challenge_fields(4);
+                OuterAccClaim {
+                    word_root: [i as u8 + 1; 32],
+                    vk_digest: [0x55; 32],
+                    eval_target: mle_eval(&evals[i], &ep),
+                    eval_point: ep,
+                    gbf_struct_target: mle_eval(&structs[i], &sp),
+                    struct_point: sp,
+                    step_rbr_charge: 3,
+                }
+            })
+            .collect();
+        (claims, evals, structs)
+    }
+
+    /// What a commitment to `evals` and `structs` opens to at the pending reduced points.
+    fn openings<E: ChallengeField>(
+        acc: &DeferredAccState<E>,
+        evals: &[Vec<E>],
+        structs: &[Vec<E>],
+    ) -> (Vec<E>, Vec<E>) {
+        let ob = &acc.pending_reduced[0];
+        (
+            evals.iter().map(|t| mle_eval(t, &ob.r_eval_x)).collect(),
+            structs.iter().map(|t| mle_eval(t, &ob.r_struct_x)).collect(),
+        )
+    }
+
+    /// Batches of 1, 2, 3 and 5 claims (the last two padded to 4 and 8 children). Every field
+    /// of every claim is bound by the fold's challenges, a false claim at any index is refused
+    /// by the fold or by the discharge against the tables that are committed, and two claims
+    /// false by the same amount do not cancel.
+    fn run_batch_lengths<E: ChallengeField>() {
+        let prove = |cl: &[OuterAccClaim<E>], ev: &[Vec<E>], st: &[Vec<E>]| {
+            prove_gbf2_batch_fold(&mut BinTranscript::new(b"gbf2-len"), cl, ev, st).unwrap().0
+        };
+        let verify = |cl: &[OuterAccClaim<E>], pf: &Gbf2BatchFoldProof<E>| {
+            let mut acc = DeferredAccState::<E>::new();
+            verify_gbf2_batch_fold(&mut BinTranscript::new(b"gbf2-len"), &mut acc, cl, pf).map(|_| acc)
+        };
+        for k in [1usize, 2, 3, 5] {
+            let (claims, evals, structs) = batch::<E>(k);
+            let proof = prove(&claims, &evals, &structs);
+            assert_eq!(proof.eval_sumcheck.len(), 3 + k.next_power_of_two().ilog2() as usize);
+            assert_eq!(proof.struct_sumcheck.len(), 4 + k.next_power_of_two().ilog2() as usize);
+
+            let mut acc = verify(&claims, &proof).unwrap();
+            assert!(!acc.decider_checks_pass());
+            let (oe, os) = openings(&acc, &evals, &structs);
+            for j in 0..k {
+                let mut bad = oe.clone();
+                bad[j] += E::ONE;
+                assert_eq!(acc.discharge_next_reduced_fold(&bad, &os), Err(MosaicError::FinalClaimMismatch));
+                let mut bad = os.clone();
+                bad[j] += E::ONE;
+                assert_eq!(acc.discharge_next_reduced_fold(&oe, &bad), Err(MosaicError::FinalClaimMismatch));
+                assert!(!acc.decider_checks_pass(), "k {k}: a refused discharge leaves the obligation");
+            }
+            acc.discharge_next_reduced_fold(&oe, &os).unwrap();
+            assert!(acc.decide_root_flush());
+            assert_eq!(acc.decided, claims);
+            assert_eq!(acc.rbr_num, 3 * k as u64);
+
+            // The statement changed after the proof was made.
+            let changes: [fn(&mut OuterAccClaim<E>); 7] = [
+                |c| c.word_root[0] ^= 1,
+                |c| c.vk_digest[31] ^= 1,
+                |c| c.eval_point[0] += E::ONE,
+                |c| c.eval_target += E::ONE,
+                |c| c.struct_point[3] += E::ONE,
+                |c| c.gbf_struct_target += E::ONE,
+                |c| c.step_rbr_charge += 1,
+            ];
+            for j in 0..k {
+                for (field, change) in changes.iter().enumerate() {
+                    let mut other = claims.clone();
+                    change(&mut other[j]);
+                    assert!(verify(&other, &proof).is_err(), "k {k}, claim {j}, field {field}");
+                }
+            }
+            if k >= 2 {
+                assert!(verify(&claims[..k - 1], &proof).is_err(), "k {k}: a claim left out");
+                let mut swapped = claims.clone();
+                swapped.swap(0, 1);
+                assert!(verify(&swapped, &proof).is_err(), "k {k}: two claims exchanged");
+            }
+
+            // One false claim.
+            for j in 0..k {
+                for witness_side in [true, false] {
+                    let mut lie = claims.clone();
+                    let (mut fake_e, mut fake_s) = (evals.clone(), structs.clone());
+                    // A table with one added to every entry has the claimed value plus one.
+                    if witness_side {
+                        lie[j].eval_target += E::ONE;
+                        fake_e[j].iter_mut().for_each(|x| *x += E::ONE);
+                    } else {
+                        lie[j].gbf_struct_target += E::ONE;
+                        fake_s[j].iter_mut().for_each(|x| *x += E::ONE);
+                    }
+                    // Proved from the committed tables, the sumcheck does not close.
+                    let pf = prove(&lie, &evals, &structs);
+                    assert!(verify(&lie, &pf).is_err(), "k {k}, false claim {j}");
+                    // Proved from tables that have the claimed values, the fold verifies and
+                    // the committed tables do not open to its reduced value.
+                    let pf = prove(&lie, &fake_e, &fake_s);
+                    let mut acc = verify(&lie, &pf).unwrap();
+                    let (oe, os) = openings(&acc, &evals, &structs);
+                    assert_eq!(
+                        acc.discharge_next_reduced_fold(&oe, &os),
+                        Err(MosaicError::FinalClaimMismatch),
+                        "k {k}, false claim {j}"
+                    );
+                    assert!(!acc.decide_root_flush());
+                    assert!(acc.decided.is_empty());
+                    assert_eq!(acc.last_decider_verdict, Some(false));
+                }
+            }
+            // Two claims false by the same amount: equal weights would cancel them.
+            if k >= 2 {
+                let mut lie = claims.clone();
+                lie[0].eval_target += E::ONE;
+                lie[1].eval_target += E::ONE;
+                let pf = prove(&lie, &evals, &structs);
+                assert!(verify(&lie, &pf).is_err(), "k {k}: equal errors");
+            }
+        }
+    }
+
+    #[test]
+    fn gbf2_batch_lengths_bind_every_claim_and_refuse_a_false_one() {
+        run_batch_lengths::<BinExt192>();
+        run_batch_lengths::<BinExt>();
     }
 }
