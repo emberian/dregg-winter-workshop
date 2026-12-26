@@ -52,3 +52,5 @@ def run : IO Unit := do
     if !line.isEmpty then IO.println ((reduceLine line).getD "refused")
 
 end RetentionTree
+
+def main : IO Unit := RetentionTree.run

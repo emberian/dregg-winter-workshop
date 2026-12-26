@@ -283,8 +283,3 @@ def command (args : List String) : Except String String := do
   | _ => throw "usage: ISSUE A:B:W ... | cutoff THROUGH A:B:W ..."
 
 end PolicyHistory
-
-def main (args : List String) : IO UInt32 := do
-  match PolicyHistory.command args with
-  | .ok s => IO.println s; return 0
-  | .error e => IO.eprintln e; return 2

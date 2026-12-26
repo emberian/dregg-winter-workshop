@@ -1,7 +1,7 @@
 name = "consensus"
 version = "0.1.0"
 defaultTargets = ["ConsensusCompiler", "RetentionCheck", "recovery", "message", "dispatch", "policy",
-  "departure", "regression", "select", "receipt-activity"]
+  "departure", "regression", "select", "receipt-activity", "retention-tree"]
 
 # The consensus compiler: the decisions behind the native recovery, message, dispatch, policy,
 # departure and regression tools (`lake build` puts them in .lake/build/bin), and their proofs.
@@ -11,7 +11,7 @@ defaultTargets = ["ConsensusCompiler", "RetentionCheck", "recovery", "message", 
 name = "ConsensusCompiler"
 srcDir = "compiler"
 roots = ["Audit", "Coordination", "Coverage", "Disclosure", "Dispatch", "Exit", "Explain", "Finish",
-  "Journal", "Live", "Message", "Portfolio", "ReceiptActivity", "Remedy", "RetainActivity", "Retention"]
+  "Journal", "Live", "Message", "PolicyHistory", "Portfolio", "ReceiptActivity", "Remedy", "RetainActivity", "Retention"]
 
 # Retention selection's proofs together with the activity it retains.
 [[lean_lib]]
@@ -54,7 +54,17 @@ root = "DispatchCLI"
 [[lean_exe]]
 name = "policy"
 srcDir = "compiler"
-root = "PolicyHistory"
+root = "PolicyCLI"
+
+[[lean_lib]]
+name = "RetentionTrees"
+srcDir = "../docs/notes/proof-retention"
+roots = ["RetentionTree"]
+
+[[lean_exe]]
+name = "retention-tree"
+srcDir = "../docs/notes/proof-retention"
+root = "Run"
 
 [[lean_exe]]
 name = "departure"

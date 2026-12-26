@@ -23,15 +23,15 @@ The new statements connect the arithmetic to a receiver-selected stream.
 
 ## Exercise the receiver
 
-From a private workshop checkout with Lean 4.37.1 installed,
-run the local controls from the workspace root.
+Build the receiver once and run its controls from the workshop root.
 
 ```sh
+(cd consensus && lake build retention-tree)
 swarm-build cargo run --manifest-path consensus/Cargo.toml --offline --locked -j2 --bin policy-history -- tree
 ```
 
-The command builds the Lean modules in a fresh temporary directory.
-It checks 33 tree cases and rejects eight invalid captures using the two
+The reader invokes the built executable, or the path set by
+`DWW_RETENTION_TREE`. It checks 43 tree cases and rejects eight invalid captures using the two
 [LiteSVM captures](../../../consensus/policy/fixture/) and the distinct
 [receiver pins](../../../consensus/policy/receiver.json). At slot 65,000
 for issue 10,002 the two histories have identical first and last

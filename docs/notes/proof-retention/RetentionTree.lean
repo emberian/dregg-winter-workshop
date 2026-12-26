@@ -1,4 +1,5 @@
 import PolicyHistory
+import Dsig.Tactics.StdAxioms
 
 /-!
 Fold a receiver-anchored configuration stream with a cursor for every
@@ -228,9 +229,7 @@ theorem decide_iff (k : Nat) :
     obtain ⟨t,ht⟩ := tr.witness now
     exact ⟨t, by simp [decideTree,ht,lo,hi,cutoff_join]⟩
 
-#print axioms rotate
-#print axioms decide_iff
-#print axioms Trace.witness
-#print axioms no_skips
-#print axioms retention
+#assert_std_axioms Trace.append Trace.count Trace.unique Trace.cover Trace.witness
+  fold_exact no_skips retention rotate decide_iff
+
 end RetentionTree

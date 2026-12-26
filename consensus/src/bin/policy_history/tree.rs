@@ -64,47 +64,23 @@ fn evaluate(input: &[String]) -> Result<Vec<String>> {
     let scratch = tempfile::tempdir()?;
     let cases = scratch.path().join("cases");
     fs::write(&cases, input.join("\n"))?;
-    // The imported policy module already defines main. Evaluate the
-    // adapter only here, with this caller's capture, outside the library.
-    fs::write(
-        scratch.path().join("Evaluate.lean"),
-        "import Run\n#eval RetentionTree.run\n",
-    )?;
-    let compiler = Path::new(ROOT).join("compiler");
-    let here = Path::new(ROOT).join("../docs/notes/proof-retention");
-    let mut answers = Vec::new();
-    for (dir, module) in [
-        (compiler.as_path(), "PolicyHistory"),
-        (here.as_path(), "RetentionTree"),
-        (here.as_path(), "Run"),
-        (scratch.path(), "Evaluate"),
-    ] {
-        let mut command = Command::new("lean");
-        command
-            .current_dir(dir)
-            .args(["+leanprover/lean4:v4.37.1", "-j2"])
-            .env("LEAN_PATH", scratch.path())
-            .env("LEAN_NUM_THREADS", "2")
-            .env("DWW_RETENTION_CASES", &cases);
-        if module != "Evaluate" {
-            command
-                .arg("-o")
-                .arg(scratch.path().join(format!("{module}.olean")));
-        }
-        let output = command.arg(format!("{module}.lean")).output()?;
-        let stdout = String::from_utf8(output.stdout)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !output.status.success()
-            || [&*stdout, &*stderr]
-                .iter()
-                .any(|s| s.contains("sorry") || s.contains("warning:"))
-        {
-            return Err(format!("{module} failed: {stdout}{stderr}").into());
-        }
-        if module == "Evaluate" {
-            answers = stdout.lines().map(str::to_owned).collect();
-        }
+    let executable = std::env::var_os("DWW_RETENTION_TREE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(ROOT).join(".lake/build/bin/retention-tree"));
+    let output = Command::new(&executable)
+        .env("DWW_RETENTION_CASES", &cases)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", executable.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "retention-tree failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
     }
+    let stdout = String::from_utf8(output.stdout)?;
+    let answers: Vec<_> = stdout.lines().map(str::to_owned).collect();
     if answers.len() != input.len() {
         return Err("unexpected interval tree answer count".into());
     }
@@ -180,11 +156,13 @@ fn controls() -> Result<()> {
     if expected(&sample, ISSUE)? != "7600 61030 true true" {
         return Err("same-slot extension lost".into());
     }
-    for plan in ["0,1,+,2,+", "0,1,2,+,+"] {
-        checks.push((
-            case(&sample, ISSUE, Some(plan))?,
-            "7600 61030 true true".into(),
-        ));
+    // Compare each association independently with the flat receiver on
+    // both sides of the cutoff, the journal floor and the future bound.
+    for issued in [7599, 7600, ISSUE, 11569, 65010, 65011] {
+        let flat = expected(&sample, issued)?;
+        for plan in ["0,1,+,2,+", "0,1,2,+,+"] {
+            checks.push((case(&sample, issued, Some(plan))?, flat.clone()));
+        }
     }
     checks.push((case(&sample, ISSUE, Some("0,2,+"))?, "refused".into()));
     let (_, tail) = sample.split(3)?;
@@ -239,7 +217,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires the workshop Lean toolchain"]
+#[ignore = "requires the registered retention-tree executable"]
 fn retention_tree_agrees_and_refuses_invalid_captures() {
     controls().unwrap();
 }
