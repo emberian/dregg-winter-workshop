@@ -145,32 +145,42 @@ pub const TOKEN_FETCH: u8 = 78;
 /// Consume a Direct Lean sBPF Binary Decider receipt account into a check over [`RootPublicFrame`].
 pub const TAKE_DECIDER: u8 = crate::semvm::last_proof::TAKE;
 
-/// Exact sorted opcode table of the stripped non-reentrant Lean `vault_node.so` (`0` self-CPI, `0` no-proof committee settle,
-/// `0` `HANDOFF`, `0` L1 `CLAIMS_*`, `0` `Consent`/`Written`/`Crank` multi-tx state machines).
-pub const VAULT_NODE_OPCODES: [u8; 23] = [
-    OPEN,
-    DEPOSIT,
-    SETTLE,
-    CLAIM,
-    STAKER_BOND,
-    STAKER_UNBOND,
-    STAKER_RELEASE,
-    STAKER_SLASH,
-    ANCHOR,
-    CHECK_CLOSE,
-    CHECK_FLOWS,
-    CHECK_SETTLE,
-    WIND_OUT,
-    RECLAIM,
-    ESCAPE,
-    DEPOSIT_CLOSE,
-    STAKER_SHARE,
-    TOKEN_SEND,
-    TOKEN_FETCH,
-    POST,
-    READ,
-    SEAL,
-    TAKE_DECIDER,
+/// Clean-slate 7-instruction `vault_node.so` opcodes (`SolanaLift.Vault.Clean`).
+pub const OP_INIT_VAULT: u8 = 1;
+pub const OP_ENQUEUE: u8 = 2;
+pub const OP_SETTLE: u8 = 3;
+pub const OP_CLAIM_EXIT: u8 = 4;
+pub const OP_CLOSE_CONSUMED_INBOX: u8 = 5;
+pub const OP_RECLAIM_UNCONSUMED_INBOX: u8 = 6;
+pub const OP_ESCAPE_FROZEN: u8 = 7;
+
+/// Exact sorted opcode table of the clean-slate 7-instruction Lean `vault_node.so` (`SolanaLift.Vault.Clean`).
+pub const VAULT_NODE_OPCODES: [u8; 7] = [
+    OP_INIT_VAULT,
+    OP_ENQUEUE,
+    OP_SETTLE,
+    OP_CLAIM_EXIT,
+    OP_CLOSE_CONSUMED_INBOX,
+    OP_RECLAIM_UNCONSUMED_INBOX,
+    OP_ESCAPE_FROZEN,
+];
+
+/// Standalone 4-instruction `stake.so` opcodes (`SolanaLift.Vault.Stake`).
+pub const OP_BOND: u8 = 1;
+pub const OP_UNBOND: u8 = 2;
+pub const OP_WITHDRAW_STAKE: u8 = 3;
+pub const OP_SLASH_EQUIVOCATION: u8 = 4;
+pub const OP_STAKE_BOND: u8 = OP_BOND;
+pub const OP_STAKE_UNBOND: u8 = OP_UNBOND;
+pub const OP_STAKE_WITHDRAW: u8 = OP_WITHDRAW_STAKE;
+pub const OP_STAKE_SLASH_EQUIVOCATION: u8 = OP_SLASH_EQUIVOCATION;
+
+/// Exact sorted opcode table of the standalone 4-instruction Lean `stake.so` (`SolanaLift.Vault.Stake`).
+pub const STAKE_OPCODES: [u8; 4] = [
+    OP_BOND,
+    OP_UNBOND,
+    OP_WITHDRAW_STAKE,
+    OP_SLASH_EQUIVOCATION,
 ];
 
 /// Stateless `trampoline.so` PDA seed `[TRAMPOLINE_SEED, vault]` derived under `trampoline_pid` to authorize `CLAIM (35)` on `kCall` exits.
@@ -961,6 +971,1255 @@ impl RootPublicFrame {
     }
 }
 
+// ============================================================================
+// Clean-Slate v3 L1 Custody (`vault_node.so`), Stake (`stake.so`) & Trampoline
+// ============================================================================
+
+pub const INBOX_V3_SEED: &[u8; 8] = b"SSQINBOX";
+pub const RESERVE_V3_SEED: &[u8; 8] = b"SSQRESRV";
+pub const OUTBOX_V3_SEED: &[u8; 8] = b"SSQOUTBX";
+pub const STAKE_POOL_V3_SEED: &[u8; 8] = b"SSQSTPOL";
+pub const STAKE_BOND_V3_SEED: &[u8; 8] = b"SSQSTBND";
+pub const STAKER_V3_SEED: &[u8; 8] = b"SSQSTAKR";
+
+pub const SETTLE_VK_TAG_V3: &[u8; 8] = b"SSQVVK01";
+pub const ESCAPE_VK_TAG_V3: &[u8; 8] = b"SSQEVK01";
+pub const ROTATION_TAG_V3: &[u8; 8] = b"SSQROT01";
+pub const PAYLOAD_TAG_V3: &[u8; 8] = b"SSQPLD01";
+pub const INBOX_LINK_TAG_V3: &[u8; 8] = b"SSQILNK1";
+pub const EXIT_LEAF_TAG_V3: &[u8; 8] = b"SSQEXIT3";
+pub const EXIT_NODE_TAG_V3: &[u8; 8] = b"SSQENOD3";
+pub const STAKE_ROSTER_TAG_V3: &[u8; 8] = b"SSQROSTR";
+
+/// Sentinel recipient on plain value exits (`call_hash == [0; 32]`) paying `BatchOutboxV3::opener`.
+pub const SETTLER_SENTINEL_V3: [u8; 32] = [0xFF; 32];
+
+/// Forced / deposit L1 inbox record kinds (`InboxRecordV3::kind`).
+pub const INBOX_KIND_DEPOSIT: u32 = 0;
+pub const INBOX_KIND_FORCED_PUBLIC_TX: u32 = 1;
+pub const INBOX_KIND_FORCED_FLOW_ORDER: u32 = 2;
+pub const INBOX_KIND_FORCED_EPOCH_ENVELOPE: u32 = 3;
+
+/// Fixed account & instruction byte sizes for clean v3 programs.
+pub const VAULT_V3_LEN: usize = 416;
+pub const INBOX_V3_HEADER_LEN: usize = 200;
+pub const MAX_INBOX_V3_PAYLOAD: usize = 2560;
+pub const OUTBOX_V3_LEN: usize = 344;
+pub const EXIT_V3_DEPTH: usize = 11;
+pub const MAX_EXITS_V3: usize = 1 << EXIT_V3_DEPTH;
+pub const ESCAPE_NULLIFIER_V3_LEN: usize = 16;
+pub const VERIFIED_RECEIPT_V3_MIN_LEN: usize = 448;
+pub const STAKE_POOL_V3_LEN: usize = 136;
+pub const STAKER_RECORD_V3_LEN: usize = 184;
+
+pub const INIT_VAULT_V3_IX_LEN: usize = 281;
+pub const ENQUEUE_V3_HEADER_IX_LEN: usize = 113;
+pub const SETTLE_ROTATION_V3_IX_LEN: usize = 65;
+pub const CLAIM_EXIT_V3_IX_LEN: usize = 481;
+pub const STAKE_BOND_V3_IX_LEN: usize = 105;
+pub const STAKE_UNBOND_V3_IX_LEN: usize = 9;
+
+// Byte offsets in `VaultV3` (416 bytes, 8-byte aligned).
+pub const V3_MAGIC: usize = 0;
+pub const V3_AUTHORITY: usize = 8;
+pub const V3_NAMESPACE: usize = 40;
+pub const V3_DECIDER_PROGRAM: usize = 72;
+pub const V3_TRAMPOLINE_PROGRAM: usize = 104;
+pub const V3_VK_HASH: usize = 136;
+pub const V3_ESCAPE_VK_HASH: usize = 168;
+pub const V3_COMMITTEE_ROOT: usize = 200;
+pub const V3_EPOCH_ENC_KEY_HASH: usize = 232;
+pub const V3_STATE_ROOT: usize = 264;
+pub const V3_EPOCH: usize = 296;
+pub const V3_BATCH_SEQ: usize = 304;
+pub const V3_INBOX_SEQ: usize = 312;
+pub const V3_INBOX_CHAIN: usize = 320;
+pub const V3_CONSUMED_SEQ: usize = 352;
+pub const V3_LAST_L1_REF_SLOT: usize = 360;
+pub const V3_LAST_SETTLE_SLOT: usize = 368;
+pub const V3_LAG_SLOTS: usize = 376;
+pub const V3_FORCE_WINDOW: usize = 384;
+pub const V3_WIND_SLOTS: usize = 392;
+pub const V3_SOL_RESERVE: usize = 400;
+pub const V3_BUMP: usize = 408;
+pub const V3_FROZEN: usize = 409;
+
+// Byte offsets in `InboxRecordV3` (200 + payload_len bytes).
+pub const INBOX_V3_SEQ: usize = 8;
+pub const INBOX_V3_POSTED_SLOT: usize = 16;
+pub const INBOX_V3_MINT: usize = 24;
+pub const INBOX_V3_AMOUNT: usize = 56;
+pub const INBOX_V3_REFUND_TO: usize = 64;
+pub const INBOX_V3_L2_RECIPIENT: usize = 96;
+pub const INBOX_V3_KIND_AND_DECIMALS: usize = 128;
+pub const INBOX_V3_PAYLOAD_HASH: usize = 136;
+pub const INBOX_V3_CHAIN: usize = 168;
+pub const INBOX_V3_PAYLOAD: usize = 200;
+
+// Byte offsets in `BatchOutboxV3` (344 bytes).
+pub const OUTBOX_V3_MERKLE_ROOT: usize = 8;
+pub const OUTBOX_V3_OPENER: usize = 40;
+pub const OUTBOX_V3_EXITS_COUNT: usize = 72;
+pub const OUTBOX_V3_CLAIMED_COUNT: usize = 80;
+pub const OUTBOX_V3_BITMAP: usize = 88;
+
+// Byte offsets in `StakePoolV3` (136 bytes).
+pub const POOL_V3_VAULT: usize = 8;
+pub const POOL_V3_MINT: usize = 40;
+pub const POOL_V3_UNBOND_SLOTS: usize = 72;
+pub const POOL_V3_MIN_BOND: usize = 80;
+pub const POOL_V3_TOTAL_ACTIVE_STAKE: usize = 88;
+pub const POOL_V3_COMMITTEE_ROOT: usize = 96;
+pub const POOL_V3_BUMP: usize = 128;
+pub const POOL_V3_DECIMALS: usize = 129;
+
+// Byte offsets in `StakerRecordV3` (184 bytes).
+pub const STAKER_V3_POOL: usize = 8;
+pub const STAKER_V3_OPERATOR_OWNER: usize = 40;
+pub const STAKER_V3_VOTER_ED25519: usize = 72;
+pub const STAKER_V3_QAX_OR_ENC_PUBKEY: usize = 104;
+pub const STAKER_V3_BONDED_AMOUNT: usize = 136;
+pub const STAKER_V3_UNBONDING_AMOUNT: usize = 144;
+pub const STAKER_V3_RELEASE_SLOT: usize = 152;
+pub const STAKER_V3_TEE_DOMAIN_TAG: usize = 160;
+pub const STAKER_V3_CONVICTED: usize = 176;
+pub const STAKER_V3_BUMP: usize = 177;
+
+/// SDK-independent account-meta descriptor for clean v3 instruction builders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V3AccountMeta {
+    pub pubkey: [u8; 32],
+    pub is_signer: bool,
+    pub is_writable: bool,
+}
+
+impl V3AccountMeta {
+    pub const fn signer_writable(pubkey: [u8; 32]) -> Self {
+        Self { pubkey, is_signer: true, is_writable: true }
+    }
+    pub const fn signer_readonly(pubkey: [u8; 32]) -> Self {
+        Self { pubkey, is_signer: true, is_writable: false }
+    }
+    pub const fn writable(pubkey: [u8; 32]) -> Self {
+        Self { pubkey, is_signer: false, is_writable: true }
+    }
+    pub const fn readonly(pubkey: [u8; 32]) -> Self {
+        Self { pubkey, is_signer: false, is_writable: false }
+    }
+}
+
+/// Clean 416-byte `Vault` PDA (`[b"SSQVAULT", authority, namespace]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultV3 {
+    pub authority: [u8; 32],
+    pub namespace: [u8; 32],
+    pub decider_program: [u8; 32],
+    pub trampoline_program: [u8; 32],
+    pub vk_hash: [u8; 32],
+    pub escape_vk_hash: [u8; 32],
+    pub committee_root: [u8; 32],
+    pub epoch_enc_key_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub epoch: u64,
+    pub batch_seq: u64,
+    pub inbox_seq: u64,
+    pub inbox_chain: [u8; 32],
+    pub consumed_seq: u64,
+    pub last_l1_ref_slot: u64,
+    pub last_settle_slot: u64,
+    pub lag_slots: u64,
+    pub force_window: u64,
+    pub wind_slots: u64,
+    pub sol_reserve: u64,
+    pub bump: u8,
+    pub frozen: bool,
+}
+
+impl VaultV3 {
+    pub fn to_bytes(&self) -> [u8; VAULT_V3_LEN] {
+        let (mut b, mut at) = ([0u8; VAULT_V3_LEN], 0);
+        put(&mut b, &mut at, *VAULT_SEED);
+        put(&mut b, &mut at, self.authority);
+        put(&mut b, &mut at, self.namespace);
+        put(&mut b, &mut at, self.decider_program);
+        put(&mut b, &mut at, self.trampoline_program);
+        put(&mut b, &mut at, self.vk_hash);
+        put(&mut b, &mut at, self.escape_vk_hash);
+        put(&mut b, &mut at, self.committee_root);
+        put(&mut b, &mut at, self.epoch_enc_key_hash);
+        put(&mut b, &mut at, self.state_root);
+        put(&mut b, &mut at, self.epoch.to_le_bytes());
+        put(&mut b, &mut at, self.batch_seq.to_le_bytes());
+        put(&mut b, &mut at, self.inbox_seq.to_le_bytes());
+        put(&mut b, &mut at, self.inbox_chain);
+        put(&mut b, &mut at, self.consumed_seq.to_le_bytes());
+        put(&mut b, &mut at, self.last_l1_ref_slot.to_le_bytes());
+        put(&mut b, &mut at, self.last_settle_slot.to_le_bytes());
+        put(&mut b, &mut at, self.lag_slots.to_le_bytes());
+        put(&mut b, &mut at, self.force_window.to_le_bytes());
+        put(&mut b, &mut at, self.wind_slots.to_le_bytes());
+        put(&mut b, &mut at, self.sol_reserve.to_le_bytes());
+        put(&mut b, &mut at, [self.bump, u8::from(self.frozen), 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; VAULT_V3_LEN] = b.try_into().ok()?;
+        (&b[..8] == VAULT_SEED).then_some(())?;
+        let mut at = 8;
+        let authority = get(b, &mut at);
+        let namespace = get(b, &mut at);
+        let decider_program = get(b, &mut at);
+        let trampoline_program = get(b, &mut at);
+        let vk_hash = get(b, &mut at);
+        let escape_vk_hash = get(b, &mut at);
+        let committee_root = get(b, &mut at);
+        let epoch_enc_key_hash = get(b, &mut at);
+        let state_root = get(b, &mut at);
+        let epoch = u64::from_le_bytes(get(b, &mut at));
+        let batch_seq = u64::from_le_bytes(get(b, &mut at));
+        let inbox_seq = u64::from_le_bytes(get(b, &mut at));
+        let inbox_chain = get(b, &mut at);
+        let consumed_seq = u64::from_le_bytes(get(b, &mut at));
+        let last_l1_ref_slot = u64::from_le_bytes(get(b, &mut at));
+        let last_settle_slot = u64::from_le_bytes(get(b, &mut at));
+        let lag_slots = u64::from_le_bytes(get(b, &mut at));
+        let force_window = u64::from_le_bytes(get(b, &mut at));
+        let wind_slots = u64::from_le_bytes(get(b, &mut at));
+        let sol_reserve = u64::from_le_bytes(get(b, &mut at));
+        let tail: [u8; 8] = get(b, &mut at);
+        (tail[1] <= 1 && tail[2..] == [0; 6]).then_some(Self {
+            authority,
+            namespace,
+            decider_program,
+            trampoline_program,
+            vk_hash,
+            escape_vk_hash,
+            committee_root,
+            epoch_enc_key_hash,
+            state_root,
+            epoch,
+            batch_seq,
+            inbox_seq,
+            inbox_chain,
+            consumed_seq,
+            last_l1_ref_slot,
+            last_settle_slot,
+            lag_slots,
+            force_window,
+            wind_slots,
+            sol_reserve,
+            bump: tail[0],
+            frozen: tail[1] == 1,
+        })
+    }
+}
+
+/// Clean 200-byte `InboxRecord` header (`[b"SSQINBOX", vault, seq_le8]`), followed by `0..=2560` payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboxRecordV3 {
+    pub seq: u64,
+    pub posted_slot: u64,
+    pub mint: [u8; 32],
+    pub amount: u64,
+    pub refund_to: [u8; 32],
+    pub l2_recipient: [u8; 32],
+    pub kind: u32,
+    pub decimals: u8,
+    pub payload_hash: [u8; 32],
+    pub chain: [u8; 32],
+}
+
+impl InboxRecordV3 {
+    pub fn kind_and_decimals_u64(kind: u32, decimals: u8) -> u64 {
+        u64::from(kind) | (u64::from(decimals) << 32)
+    }
+
+    pub fn header_to_bytes(&self) -> [u8; INBOX_V3_HEADER_LEN] {
+        let (mut b, mut at) = ([0u8; INBOX_V3_HEADER_LEN], 0);
+        put(&mut b, &mut at, *INBOX_V3_SEED);
+        put(&mut b, &mut at, self.seq.to_le_bytes());
+        put(&mut b, &mut at, self.posted_slot.to_le_bytes());
+        put(&mut b, &mut at, self.mint);
+        put(&mut b, &mut at, self.amount.to_le_bytes());
+        put(&mut b, &mut at, self.refund_to);
+        put(&mut b, &mut at, self.l2_recipient);
+        put(&mut b, &mut at, Self::kind_and_decimals_u64(self.kind, self.decimals).to_le_bytes());
+        put(&mut b, &mut at, self.payload_hash);
+        put(&mut b, &mut at, self.chain);
+        b
+    }
+
+    pub fn from_account_bytes(b: &[u8]) -> Option<(Self, &[u8])> {
+        if b.len() < INBOX_V3_HEADER_LEN || b.len() > INBOX_V3_HEADER_LEN + MAX_INBOX_V3_PAYLOAD {
+            return None;
+        }
+        (&b[..8] == INBOX_V3_SEED).then_some(())?;
+        let mut at = 8;
+        let seq = u64::from_le_bytes(get(b, &mut at));
+        let posted_slot = u64::from_le_bytes(get(b, &mut at));
+        let mint = get(b, &mut at);
+        let amount = u64::from_le_bytes(get(b, &mut at));
+        let refund_to = get(b, &mut at);
+        let l2_recipient = get(b, &mut at);
+        let kd = get::<8>(b, &mut at);
+        (kd[5..8] == [0; 3]).then_some(())?;
+        let kind = u32::from_le_bytes(kd[0..4].try_into().expect("4 bytes"));
+        let decimals = kd[4];
+        let payload_hash = get(b, &mut at);
+        let chain = get(b, &mut at);
+        Some((
+            Self {
+                seq,
+                posted_slot,
+                mint,
+                amount,
+                refund_to,
+                l2_recipient,
+                kind,
+                decimals,
+                payload_hash,
+                chain,
+            },
+            &b[INBOX_V3_HEADER_LEN..],
+        ))
+    }
+}
+
+/// Clean 344-byte `BatchOutbox` PDA (`[b"SSQOUTBX", vault, batch_seq_le8]`, using `batch_seq` BEFORE increment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchOutboxV3 {
+    pub exits_merkle_root: [u8; 32],
+    pub opener: [u8; 32],
+    pub exits_count: u64,
+    pub claimed_count: u64,
+    pub claimed_bitmap: [u8; 256],
+}
+
+impl BatchOutboxV3 {
+    pub fn to_bytes(&self) -> [u8; OUTBOX_V3_LEN] {
+        let (mut b, mut at) = ([0u8; OUTBOX_V3_LEN], 0);
+        put(&mut b, &mut at, *OUTBOX_V3_SEED);
+        put(&mut b, &mut at, self.exits_merkle_root);
+        put(&mut b, &mut at, self.opener);
+        put(&mut b, &mut at, self.exits_count.to_le_bytes());
+        put(&mut b, &mut at, self.claimed_count.to_le_bytes());
+        put(&mut b, &mut at, self.claimed_bitmap);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; OUTBOX_V3_LEN] = b.try_into().ok()?;
+        (&b[..8] == OUTBOX_V3_SEED).then_some(())?;
+        let mut at = 8;
+        let exits_merkle_root = get(b, &mut at);
+        let opener = get(b, &mut at);
+        let exits_count = u64::from_le_bytes(get(b, &mut at));
+        let claimed_count = u64::from_le_bytes(get(b, &mut at));
+        let claimed_bitmap = get(b, &mut at);
+        Some(Self {
+            exits_merkle_root,
+            opener,
+            exits_count,
+            claimed_count,
+            claimed_bitmap,
+        })
+    }
+
+    pub fn is_claimed(&self, exit_idx: usize) -> bool {
+        exit_idx < MAX_EXITS_V3 && (self.claimed_bitmap[exit_idx >> 3] >> (exit_idx & 7)) & 1 == 1
+    }
+}
+
+/// Clean 136-byte `StakePool` PDA (`[b"SSQSTPOL", vault, mint]` under `stake.so`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StakePoolV3 {
+    pub vault: [u8; 32],
+    pub mint: [u8; 32],
+    pub unbond_slots: u64,
+    pub min_bond: u64,
+    pub total_active_stake: u64,
+    pub committee_root: [u8; 32],
+    pub bump: u8,
+    pub decimals: u8,
+}
+
+impl StakePoolV3 {
+    pub fn to_bytes(&self) -> [u8; STAKE_POOL_V3_LEN] {
+        let (mut b, mut at) = ([0u8; STAKE_POOL_V3_LEN], 0);
+        put(&mut b, &mut at, *STAKE_POOL_V3_SEED);
+        put(&mut b, &mut at, self.vault);
+        put(&mut b, &mut at, self.mint);
+        put(&mut b, &mut at, self.unbond_slots.to_le_bytes());
+        put(&mut b, &mut at, self.min_bond.to_le_bytes());
+        put(&mut b, &mut at, self.total_active_stake.to_le_bytes());
+        put(&mut b, &mut at, self.committee_root);
+        put(&mut b, &mut at, [self.bump, self.decimals, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; STAKE_POOL_V3_LEN] = b.try_into().ok()?;
+        (&b[..8] == STAKE_POOL_V3_SEED).then_some(())?;
+        let mut at = 8;
+        let vault = get(b, &mut at);
+        let mint = get(b, &mut at);
+        let unbond_slots = u64::from_le_bytes(get(b, &mut at));
+        let min_bond = u64::from_le_bytes(get(b, &mut at));
+        let total_active_stake = u64::from_le_bytes(get(b, &mut at));
+        let committee_root = get(b, &mut at);
+        let tail: [u8; 8] = get(b, &mut at);
+        (tail[2..] == [0; 6]).then_some(Self {
+            vault,
+            mint,
+            unbond_slots,
+            min_bond,
+            total_active_stake,
+            committee_root,
+            bump: tail[0],
+            decimals: tail[1],
+        })
+    }
+}
+
+/// Clean 184-byte `StakerRecord` PDA (`[b"SSQSTAKR", stake_pool, voter_ed25519]` under `stake.so`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StakerRecordV3 {
+    pub stake_pool: [u8; 32],
+    pub operator_owner: [u8; 32],
+    pub voter_ed25519: [u8; 32],
+    pub qax_or_enc_pubkey: [u8; 32],
+    pub bonded_amount: u64,
+    pub unbonding_amount: u64,
+    pub release_slot: u64,
+    pub tee_domain_tag: [u8; 16],
+    pub convicted: bool,
+    pub bump: u8,
+}
+
+impl StakerRecordV3 {
+    pub fn to_bytes(&self) -> [u8; STAKER_RECORD_V3_LEN] {
+        let (mut b, mut at) = ([0u8; STAKER_RECORD_V3_LEN], 0);
+        put(&mut b, &mut at, *STAKER_V3_SEED);
+        put(&mut b, &mut at, self.stake_pool);
+        put(&mut b, &mut at, self.operator_owner);
+        put(&mut b, &mut at, self.voter_ed25519);
+        put(&mut b, &mut at, self.qax_or_enc_pubkey);
+        put(&mut b, &mut at, self.bonded_amount.to_le_bytes());
+        put(&mut b, &mut at, self.unbonding_amount.to_le_bytes());
+        put(&mut b, &mut at, self.release_slot.to_le_bytes());
+        put(&mut b, &mut at, self.tee_domain_tag);
+        put(&mut b, &mut at, [u8::from(self.convicted), self.bump, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; STAKER_RECORD_V3_LEN] = b.try_into().ok()?;
+        (&b[..8] == STAKER_V3_SEED).then_some(())?;
+        let mut at = 8;
+        let stake_pool = get(b, &mut at);
+        let operator_owner = get(b, &mut at);
+        let voter_ed25519 = get(b, &mut at);
+        let qax_or_enc_pubkey = get(b, &mut at);
+        let bonded_amount = u64::from_le_bytes(get(b, &mut at));
+        let unbonding_amount = u64::from_le_bytes(get(b, &mut at));
+        let release_slot = u64::from_le_bytes(get(b, &mut at));
+        let tee_domain_tag = get(b, &mut at);
+        let tail: [u8; 8] = get(b, &mut at);
+        (tail[0] <= 1 && tail[2..] == [0; 6]).then_some(Self {
+            stake_pool,
+            operator_owner,
+            voter_ed25519,
+            qax_or_enc_pubkey,
+            bonded_amount,
+            unbonding_amount,
+            release_slot,
+            tee_domain_tag,
+            convicted: tail[0] == 1,
+            bump: tail[1],
+        })
+    }
+}
+
+/// One exit item in a clean v3 batch (`EXIT_V3_DEPTH = 11`, up to `2,048` exits per batch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitV3 {
+    pub mint: [u8; 32],
+    pub amount: u64,
+    pub decimals: u64,
+    pub recipient: [u8; 32],
+    pub call_hash: [u8; 32],
+}
+
+/// Verified 32-word (`256`-byte) statement slice `[136..392)` inside `VerifiedReceipt` for `OP_SETTLE (3)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettleStatementV3 {
+    pub instance_id: [u8; 32],
+    pub pre_root: [u8; 32],
+    pub post_root: [u8; 32],
+    pub next_committee_or_enc_update: [u8; 32],
+    pub exits_merkle_root: [u8; 32],
+    pub exits_count: u32,
+    pub exits_sol_total: u64,
+    pub proved_committee_root: [u8; 32],
+    pub consumed_inbox_chain: [u8; 32],
+    pub consumed_to: u64,
+    pub l1_ref_slot: u64,
+}
+
+impl SettleStatementV3 {
+    pub fn to_bytes(&self) -> [u8; 256] {
+        let (mut b, mut at) = ([0u8; 256], 0);
+        put(&mut b, &mut at, self.instance_id);
+        put(&mut b, &mut at, self.pre_root);
+        put(&mut b, &mut at, self.post_root);
+        put(&mut b, &mut at, self.next_committee_or_enc_update);
+        put(&mut b, &mut at, self.exits_merkle_root);
+        put(&mut b, &mut at, u64::from(self.exits_count).to_le_bytes());
+        put(&mut b, &mut at, self.exits_sol_total.to_le_bytes());
+        put(&mut b, &mut at, self.proved_committee_root);
+        put(&mut b, &mut at, self.consumed_inbox_chain);
+        put(&mut b, &mut at, self.consumed_to.to_le_bytes());
+        put(&mut b, &mut at, self.l1_ref_slot.to_le_bytes());
+        b
+    }
+
+    pub fn to_words(&self) -> [u64; 32] {
+        let b = self.to_bytes();
+        core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+    }
+
+    pub fn from_bytes(b: &[u8; 256]) -> Option<Self> {
+        let mut at = 0;
+        let instance_id = get(b, &mut at);
+        let pre_root = get(b, &mut at);
+        let post_root = get(b, &mut at);
+        let next_committee_or_enc_update = get(b, &mut at);
+        let exits_merkle_root = get(b, &mut at);
+        let w20 = u64::from_le_bytes(get(b, &mut at));
+        ((w20 >> 32) == 0 && (w20 & 0xffff_ffff) <= MAX_EXITS_V3 as u64).then_some(())?;
+        let exits_count = w20 as u32;
+        let exits_sol_total = u64::from_le_bytes(get(b, &mut at));
+        let proved_committee_root = get(b, &mut at);
+        let consumed_inbox_chain = get(b, &mut at);
+        let consumed_to = u64::from_le_bytes(get(b, &mut at));
+        let l1_ref_slot = u64::from_le_bytes(get(b, &mut at));
+        Some(Self {
+            instance_id,
+            pre_root,
+            post_root,
+            next_committee_or_enc_update,
+            exits_merkle_root,
+            exits_count,
+            exits_sol_total,
+            proved_committee_root,
+            consumed_inbox_chain,
+            consumed_to,
+            l1_ref_slot,
+        })
+    }
+
+    pub fn to_verified_receipt(
+        &self,
+        circuit_or_key_id: &[u8; 32],
+        proof_account: &[u8; 32],
+        proof_sha256: &[u8; 32],
+        opener: &[u8; 32],
+    ) -> [u8; VERIFIED_RECEIPT_V3_MIN_LEN] {
+        let mut out = [0u8; VERIFIED_RECEIPT_V3_MIN_LEN];
+        out[0..8].copy_from_slice(&crate::semvm::last_proof::CHECKED.to_le_bytes());
+        out[8..40].copy_from_slice(circuit_or_key_id);
+        out[40..72].copy_from_slice(proof_account);
+        out[72..104].copy_from_slice(proof_sha256);
+        out[104..136].copy_from_slice(opener);
+        out[136..392].copy_from_slice(&self.to_bytes());
+        out
+    }
+}
+
+/// Verified 32-word (`256`-byte) statement slice `[136..392)` inside `VerifiedReceipt` for `OP_ESCAPE_FROZEN (7)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscapeStatementV3 {
+    pub instance_id: [u8; 32],
+    pub frozen_state_root: [u8; 32],
+    pub escape_item_id: [u8; 32],
+    pub mint: [u8; 32],
+    pub recipient: [u8; 32],
+    pub decimals: u64,
+    pub amount: u64,
+}
+
+impl EscapeStatementV3 {
+    pub fn to_bytes(&self) -> [u8; 256] {
+        let (mut b, mut at) = ([0u8; 256], 0);
+        put(&mut b, &mut at, self.instance_id);
+        put(&mut b, &mut at, self.frozen_state_root);
+        put(&mut b, &mut at, self.escape_item_id);
+        put(&mut b, &mut at, self.mint);
+        put(&mut b, &mut at, self.recipient);
+        put(&mut b, &mut at, self.decimals.to_le_bytes());
+        put(&mut b, &mut at, self.amount.to_le_bytes());
+        b
+    }
+
+    pub fn to_words(&self) -> [u64; 32] {
+        let b = self.to_bytes();
+        core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().expect("8 bytes")))
+    }
+
+    pub fn to_verified_receipt(
+        &self,
+        circuit_or_key_id: &[u8; 32],
+        proof_account: &[u8; 32],
+        proof_sha256: &[u8; 32],
+        opener: &[u8; 32],
+    ) -> [u8; VERIFIED_RECEIPT_V3_MIN_LEN] {
+        let mut out = [0u8; VERIFIED_RECEIPT_V3_MIN_LEN];
+        out[0..8].copy_from_slice(&crate::semvm::last_proof::CHECKED.to_le_bytes());
+        out[8..40].copy_from_slice(circuit_or_key_id);
+        out[40..72].copy_from_slice(proof_account);
+        out[72..104].copy_from_slice(proof_sha256);
+        out[104..136].copy_from_slice(opener);
+        out[136..392].copy_from_slice(&self.to_bytes());
+        out
+    }
+}
+
+// --- Clean v3 Keccak256 domain hashes & 11-level exit Merkle tree ---
+
+/// `vk_hash = Keccak256(b"SSQVVK01" || decider_program (32) || circuit_or_key_id (32) || vault_key (32))`.
+pub fn settle_vk_hash_v3(
+    h: &impl Keccak256Oracle,
+    decider_program: &[u8; 32],
+    circuit_or_key_id: &[u8; 32],
+    vault_key: &[u8; 32],
+) -> Digest {
+    h.keccak256_slices(&[SETTLE_VK_TAG_V3, decider_program, circuit_or_key_id, vault_key])
+}
+
+/// `escape_vk_hash = Keccak256(b"SSQEVK01" || decider_program (32) || circuit_or_key_id (32) || vault_key (32))`.
+pub fn escape_vk_hash_v3(
+    h: &impl Keccak256Oracle,
+    decider_program: &[u8; 32],
+    circuit_or_key_id: &[u8; 32],
+    vault_key: &[u8; 32],
+) -> Digest {
+    h.keccak256_slices(&[ESCAPE_VK_TAG_V3, decider_program, circuit_or_key_id, vault_key])
+}
+
+/// `next_committee_or_enc_update = Keccak256(b"SSQROT01" || new_committee_root (32) || new_epoch_enc_key_hash (32))`.
+pub fn rotation_update_hash_v3(
+    h: &impl Keccak256Oracle,
+    new_committee_root: &[u8; 32],
+    new_epoch_enc_key_hash: &[u8; 32],
+) -> Digest {
+    h.keccak256_slices(&[ROTATION_TAG_V3, new_committee_root, new_epoch_enc_key_hash])
+}
+
+/// `payload_hash = Keccak256(b"SSQPLD01" || payload)`.
+pub fn inbox_payload_hash_v3(h: &impl Keccak256Oracle, payload: &[u8]) -> Digest {
+    h.keccak256_slices(&[PAYLOAD_TAG_V3, payload])
+}
+
+/// `chain = Keccak256(b"SSQILNK1" || prev_inbox_chain (32) || record[8..168] (160))`.
+pub fn inbox_chain_link_v3(
+    h: &impl Keccak256Oracle,
+    prev_inbox_chain: &Digest,
+    seq: u64,
+    posted_slot: u64,
+    mint: &[u8; 32],
+    amount: u64,
+    refund_to: &[u8; 32],
+    l2_recipient: &[u8; 32],
+    kind: u32,
+    decimals: u8,
+    payload_hash: &Digest,
+) -> Digest {
+    let kd = InboxRecordV3::kind_and_decimals_u64(kind, decimals).to_le_bytes();
+    h.keccak256_slices(&[
+        INBOX_LINK_TAG_V3,
+        prev_inbox_chain,
+        &seq.to_le_bytes(),
+        &posted_slot.to_le_bytes(),
+        mint,
+        &amount.to_le_bytes(),
+        refund_to,
+        l2_recipient,
+        &kd,
+        payload_hash,
+    ])
+}
+
+/// 168-byte exit leaf hash:
+/// `Keccak256(b"SSQEXIT3" || vault (32) || batch_seq_le8 (8) || exit_idx_le8 (8) || mint (32) || amount_le8 (8) || decimals_le8 (8) || recipient (32) || call_hash (32))`.
+pub fn exit_v3_leaf(
+    h: &impl Keccak256Oracle,
+    vault: &[u8; 32],
+    batch_seq: u64,
+    exit_idx: u64,
+    exit: &ExitV3,
+) -> Digest {
+    h.keccak256_slices(&[
+        EXIT_LEAF_TAG_V3,
+        vault,
+        &batch_seq.to_le_bytes(),
+        &exit_idx.to_le_bytes(),
+        &exit.mint,
+        &exit.amount.to_le_bytes(),
+        &exit.decimals.to_le_bytes(),
+        &exit.recipient,
+        &exit.call_hash,
+    ])
+}
+
+/// Internal node in the 11-level exit Merkle tree: `Keccak256(b"SSQENOD3" || left (32) || right (32))`.
+pub fn exit_v3_node(h: &impl Keccak256Oracle, left: &Digest, right: &Digest) -> Digest {
+    h.keccak256_slices(&[EXIT_NODE_TAG_V3, left, right])
+}
+
+/// Climb an 11-level `SSQENOD3` binary Merkle path from `leaf` at `exit_idx`.
+pub fn exit_v3_root_of_path(
+    h: &impl Keccak256Oracle,
+    mut node: Digest,
+    exit_idx: u64,
+    siblings: &[[u8; 32]; EXIT_V3_DEPTH],
+) -> Digest {
+    for (level, sib) in siblings.iter().enumerate() {
+        node = if (exit_idx >> level) & 1 == 0 {
+            exit_v3_node(h, &node, sib)
+        } else {
+            exit_v3_node(h, sib, &node)
+        };
+    }
+    node
+}
+
+/// Compute the canonical depth-11 (`2,048`-leaf, `[0u8; 32]` empty leaves) `exits_merkle_root` for `exits`
+/// (`[0u8; 32]` when `exits.is_empty()`).
+pub fn exit_v3_root(h: &impl Keccak256Oracle, vault: &[u8; 32], batch_seq: u64, exits: &[ExitV3]) -> Digest {
+    assert!(exits.len() <= MAX_EXITS_V3, "exits exceed MAX_EXITS_V3 (2048)");
+    if exits.is_empty() {
+        return [0u8; 32];
+    }
+    let mut layer = [[0u8; 32]; MAX_EXITS_V3];
+    for (i, x) in exits.iter().enumerate() {
+        layer[i] = exit_v3_leaf(h, vault, batch_seq, i as u64, x);
+    }
+    let mut width = MAX_EXITS_V3;
+    for _ in 0..EXIT_V3_DEPTH {
+        let half = width / 2;
+        for i in 0..half {
+            layer[i] = exit_v3_node(h, &layer[2 * i], &layer[2 * i + 1]);
+        }
+        width = half;
+    }
+    layer[0]
+}
+
+/// Compute `(exits_merkle_root, merkle_siblings)` for `target_idx` in the depth-11 exit tree over `exits`.
+pub fn exit_v3_proof(
+    h: &impl Keccak256Oracle,
+    vault: &[u8; 32],
+    batch_seq: u64,
+    exits: &[ExitV3],
+    target_idx: usize,
+) -> (Digest, [[u8; 32]; EXIT_V3_DEPTH]) {
+    assert!(!exits.is_empty() && exits.len() <= MAX_EXITS_V3 && target_idx < exits.len());
+    let mut layer = [[0u8; 32]; MAX_EXITS_V3];
+    for (i, x) in exits.iter().enumerate() {
+        layer[i] = exit_v3_leaf(h, vault, batch_seq, i as u64, x);
+    }
+    let mut siblings = [[0u8; 32]; EXIT_V3_DEPTH];
+    let mut idx = target_idx;
+    let mut width = MAX_EXITS_V3;
+    for sib in &mut siblings {
+        *sib = layer[idx ^ 1];
+        let half = width / 2;
+        for i in 0..half {
+            layer[i] = exit_v3_node(h, &layer[2 * i], &layer[2 * i + 1]);
+        }
+        idx >>= 1;
+        width = half;
+    }
+    (layer[0], siblings)
+}
+
+/// Rolling stake-pool roster commitment:
+/// `Keccak256(b"SSQROSTR" || prev_committee_root (32) || voter_ed25519 (32) || qax_or_enc_pubkey (32) || new_bonded_le8 (8))`.
+pub fn stake_roster_link_v3(
+    h: &impl Keccak256Oracle,
+    prev_committee_root: &Digest,
+    voter_ed25519: &[u8; 32],
+    qax_or_enc_pubkey: &[u8; 32],
+    new_bonded: u64,
+) -> Digest {
+    h.keccak256_slices(&[
+        STAKE_ROSTER_TAG_V3,
+        prev_committee_root,
+        voter_ed25519,
+        qax_or_enc_pubkey,
+        &new_bonded.to_le_bytes(),
+    ])
+}
+
+// --- Clean v3 Instruction Calldata & Account-List Builders ---
+
+/// Encode `OP_INIT_VAULT (1)` (`281` bytes).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_init_vault_v3(
+    namespace: &[u8; 32],
+    decider_program: &[u8; 32],
+    trampoline_program: &[u8; 32],
+    vk_hash: &[u8; 32],
+    escape_vk_hash: &[u8; 32],
+    committee_root: &[u8; 32],
+    epoch_enc_key_hash: &[u8; 32],
+    genesis_state_root: &[u8; 32],
+    lag_slots: u64,
+    force_window: u64,
+    wind_slots: u64,
+) -> [u8; INIT_VAULT_V3_IX_LEN] {
+    let (mut b, mut at) = ([0u8; INIT_VAULT_V3_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_INIT_VAULT]);
+    put(&mut b, &mut at, *namespace);
+    put(&mut b, &mut at, *decider_program);
+    put(&mut b, &mut at, *trampoline_program);
+    put(&mut b, &mut at, *vk_hash);
+    put(&mut b, &mut at, *escape_vk_hash);
+    put(&mut b, &mut at, *committee_root);
+    put(&mut b, &mut at, *epoch_enc_key_hash);
+    put(&mut b, &mut at, *genesis_state_root);
+    put(&mut b, &mut at, lag_slots.to_le_bytes());
+    put(&mut b, &mut at, force_window.to_le_bytes());
+    put(&mut b, &mut at, wind_slots.to_le_bytes());
+    b
+}
+
+pub fn init_vault_v3_accounts(
+    authority_payer: [u8; 32],
+    vault_pda: [u8; 32],
+    system_program: [u8; 32],
+) -> [V3AccountMeta; 3] {
+    [
+        V3AccountMeta::signer_writable(authority_payer),
+        V3AccountMeta::writable(vault_pda),
+        V3AccountMeta::readonly(system_program),
+    ]
+}
+
+/// Encode the fixed 113-byte header of `OP_ENQUEUE (2)` (followed by `payload[0..=2560]`).
+pub fn encode_enqueue_v3_header(
+    mint: &[u8; 32],
+    amount: u64,
+    refund_to: &[u8; 32],
+    l2_recipient: &[u8; 32],
+    kind: u32,
+    decimals: u8,
+) -> [u8; ENQUEUE_V3_HEADER_IX_LEN] {
+    let (mut b, mut at) = ([0u8; ENQUEUE_V3_HEADER_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_ENQUEUE]);
+    put(&mut b, &mut at, *mint);
+    put(&mut b, &mut at, amount.to_le_bytes());
+    put(&mut b, &mut at, *refund_to);
+    put(&mut b, &mut at, *l2_recipient);
+    put(&mut b, &mut at, kind.to_le_bytes());
+    put(&mut b, &mut at, [decimals, 0, 0, 0]);
+    b
+}
+
+#[cfg(feature = "std")]
+pub fn encode_enqueue_v3(
+    mint: &[u8; 32],
+    amount: u64,
+    refund_to: &[u8; 32],
+    l2_recipient: &[u8; 32],
+    kind: u32,
+    decimals: u8,
+    payload: &[u8],
+) -> alloc::vec::Vec<u8> {
+    assert!(payload.len() <= MAX_INBOX_V3_PAYLOAD, "payload exceeds MAX_INBOX_V3_PAYLOAD");
+    let hdr = encode_enqueue_v3_header(mint, amount, refund_to, l2_recipient, kind, decimals);
+    let mut out = alloc::vec::Vec::with_capacity(ENQUEUE_V3_HEADER_IX_LEN + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn enqueue_sol_v3_accounts(
+    payer: [u8; 32],
+    vault: [u8; 32],
+    inbox_record_pda: [u8; 32],
+    system_program: [u8; 32],
+) -> [V3AccountMeta; 4] {
+    [
+        V3AccountMeta::signer_writable(payer),
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(inbox_record_pda),
+        V3AccountMeta::readonly(system_program),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_spl_v3_accounts(
+    payer: [u8; 32],
+    vault: [u8; 32],
+    inbox_record_pda: [u8; 32],
+    system_program: [u8; 32],
+    user_source_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    vault_reserve_ata: [u8; 32],
+    token_program: [u8; 32],
+) -> [V3AccountMeta; 8] {
+    [
+        V3AccountMeta::signer_writable(payer),
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(inbox_record_pda),
+        V3AccountMeta::readonly(system_program),
+        V3AccountMeta::writable(user_source_ata),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::writable(vault_reserve_ata),
+        V3AccountMeta::readonly(token_program),
+    ]
+}
+
+/// Encode `OP_SETTLE (3)`: `[3]` without rotation, or `65` bytes `[3, new_committee_root, new_epoch_enc_key_hash]` with rotation.
+pub fn encode_settle_plain_v3() -> [u8; 1] {
+    [OP_SETTLE]
+}
+
+pub fn encode_settle_rotation_v3(
+    new_committee_root: &[u8; 32],
+    new_epoch_enc_key_hash: &[u8; 32],
+) -> [u8; SETTLE_ROTATION_V3_IX_LEN] {
+    let (mut b, mut at) = ([0u8; SETTLE_ROTATION_V3_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_SETTLE]);
+    put(&mut b, &mut at, *new_committee_root);
+    put(&mut b, &mut at, *new_epoch_enc_key_hash);
+    b
+}
+
+#[cfg(feature = "std")]
+pub fn encode_settle_v3(rotation: Option<([u8; 32], [u8; 32])>) -> alloc::vec::Vec<u8> {
+    match rotation {
+        None => alloc::vec![OP_SETTLE],
+        Some((comm, enc)) => encode_settle_rotation_v3(&comm, &enc).to_vec(),
+    }
+}
+
+/// Uniform 7-account list for `OP_SETTLE (3)`.
+/// Pass `vault` as placeholder for `boundary_consumed_inbox_or_vault` when `consumed_to == 0 || consumed_to == inbox_seq`,
+/// and `vault` as placeholder for `next_unconsumed_inbox_or_vault` when `consumed_to == inbox_seq`.
+pub fn settle_v3_accounts(
+    settler_payer: [u8; 32],
+    vault: [u8; 32],
+    verified_receipt: [u8; 32],
+    batch_outbox_pda: [u8; 32],
+    system_program: [u8; 32],
+    boundary_consumed_inbox_or_vault: [u8; 32],
+    next_unconsumed_inbox_or_vault: [u8; 32],
+) -> [V3AccountMeta; 7] {
+    [
+        V3AccountMeta::signer_writable(settler_payer),
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::readonly(verified_receipt),
+        V3AccountMeta::writable(batch_outbox_pda),
+        V3AccountMeta::readonly(system_program),
+        V3AccountMeta::readonly(boundary_consumed_inbox_or_vault),
+        V3AccountMeta::readonly(next_unconsumed_inbox_or_vault),
+    ]
+}
+
+/// Encode `OP_CLAIM_EXIT (4)` (`481` bytes).
+pub fn encode_claim_exit_v3(
+    batch_seq: u64,
+    exit_idx: u64,
+    exit: &ExitV3,
+    merkle_siblings: &[[u8; 32]; EXIT_V3_DEPTH],
+) -> [u8; CLAIM_EXIT_V3_IX_LEN] {
+    let (mut b, mut at) = ([0u8; CLAIM_EXIT_V3_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_CLAIM_EXIT]);
+    put(&mut b, &mut at, batch_seq.to_le_bytes());
+    put(&mut b, &mut at, exit_idx.to_le_bytes());
+    put(&mut b, &mut at, exit.mint);
+    put(&mut b, &mut at, exit.amount.to_le_bytes());
+    put(&mut b, &mut at, exit.decimals.to_le_bytes());
+    put(&mut b, &mut at, exit.recipient);
+    put(&mut b, &mut at, exit.call_hash);
+    for sib in merkle_siblings {
+        put(&mut b, &mut at, *sib);
+    }
+    b
+}
+
+pub fn claim_exit_sol_v3_accounts(
+    vault: [u8; 32],
+    batch_outbox: [u8; 32],
+    recipient: [u8; 32],
+    opener_rent_dest: [u8; 32],
+) -> [V3AccountMeta; 4] {
+    [
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(batch_outbox),
+        V3AccountMeta::writable(recipient),
+        V3AccountMeta::writable(opener_rent_dest),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn claim_exit_spl_v3_accounts(
+    vault: [u8; 32],
+    batch_outbox: [u8; 32],
+    recipient_ata: [u8; 32],
+    opener_rent_dest: [u8; 32],
+    vault_reserve_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    token_program: [u8; 32],
+) -> [V3AccountMeta; 8] {
+    [
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(batch_outbox),
+        V3AccountMeta::writable(recipient_ata),
+        V3AccountMeta::writable(opener_rent_dest),
+        V3AccountMeta::writable(vault_reserve_ata),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::readonly(token_program),
+        V3AccountMeta::readonly(vault),
+    ]
+}
+
+pub fn encode_close_consumed_inbox_v3() -> [u8; 1] {
+    [OP_CLOSE_CONSUMED_INBOX]
+}
+
+pub fn close_consumed_inbox_v3_accounts(
+    vault: [u8; 32],
+    inbox_record: [u8; 32],
+    refund_to: [u8; 32],
+) -> [V3AccountMeta; 3] {
+    [
+        V3AccountMeta::readonly(vault),
+        V3AccountMeta::writable(inbox_record),
+        V3AccountMeta::writable(refund_to),
+    ]
+}
+
+pub fn encode_reclaim_unconsumed_inbox_v3() -> [u8; 1] {
+    [OP_RECLAIM_UNCONSUMED_INBOX]
+}
+
+pub fn reclaim_unconsumed_sol_v3_accounts(
+    vault: [u8; 32],
+    inbox_record: [u8; 32],
+    refund_to: [u8; 32],
+) -> [V3AccountMeta; 3] {
+    [
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(inbox_record),
+        V3AccountMeta::writable(refund_to),
+    ]
+}
+
+pub fn reclaim_unconsumed_spl_v3_accounts(
+    vault: [u8; 32],
+    inbox_record: [u8; 32],
+    refund_to: [u8; 32],
+    vault_reserve_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    refund_dest_ata: [u8; 32],
+    token_program: [u8; 32],
+) -> [V3AccountMeta; 7] {
+    [
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::writable(inbox_record),
+        V3AccountMeta::writable(refund_to),
+        V3AccountMeta::writable(vault_reserve_ata),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::writable(refund_dest_ata),
+        V3AccountMeta::readonly(token_program),
+    ]
+}
+
+pub fn encode_escape_frozen_v3() -> [u8; 1] {
+    [OP_ESCAPE_FROZEN]
+}
+
+pub fn escape_frozen_sol_v3_accounts(
+    payer: [u8; 32],
+    vault: [u8; 32],
+    escape_receipt: [u8; 32],
+    escape_nullifier_pda: [u8; 32],
+    recipient: [u8; 32],
+    system_program: [u8; 32],
+) -> [V3AccountMeta; 6] {
+    [
+        V3AccountMeta::signer_writable(payer),
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::readonly(escape_receipt),
+        V3AccountMeta::writable(escape_nullifier_pda),
+        V3AccountMeta::writable(recipient),
+        V3AccountMeta::readonly(system_program),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn escape_frozen_spl_v3_accounts(
+    payer: [u8; 32],
+    vault: [u8; 32],
+    escape_receipt: [u8; 32],
+    escape_nullifier_pda: [u8; 32],
+    recipient_ata: [u8; 32],
+    system_program: [u8; 32],
+    vault_reserve_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    token_program: [u8; 32],
+) -> [V3AccountMeta; 10] {
+    [
+        V3AccountMeta::signer_writable(payer),
+        V3AccountMeta::writable(vault),
+        V3AccountMeta::readonly(escape_receipt),
+        V3AccountMeta::writable(escape_nullifier_pda),
+        V3AccountMeta::writable(recipient_ata),
+        V3AccountMeta::readonly(system_program),
+        V3AccountMeta::writable(vault_reserve_ata),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::readonly(token_program),
+        V3AccountMeta::readonly(vault),
+    ]
+}
+
+/// Encode `trampoline.so` `TRAMPOLINE_OP (81)`: `[81, claim_exit_481[1..481], from (32), call_bytes..]`.
+#[cfg(feature = "std")]
+pub fn encode_trampoline_v3(
+    claim_exit_ix: &[u8; CLAIM_EXIT_V3_IX_LEN],
+    from: &[u8; 32],
+    call_bytes: &[u8],
+) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(CLAIM_EXIT_V3_IX_LEN + 32 + call_bytes.len());
+    out.push(TRAMPOLINE_OP);
+    out.extend_from_slice(&claim_exit_ix[1..]);
+    out.extend_from_slice(from);
+    out.extend_from_slice(call_bytes);
+    out
+}
+
+/// Encode `stake.so` `OP_BOND (1)` (`105` bytes).
+pub fn encode_stake_bond_v3(
+    amount: u64,
+    unbond_slots: u64,
+    min_bond: u64,
+    voter_ed25519: &[u8; 32],
+    qax_or_enc_pubkey: &[u8; 32],
+    tee_domain_tag: &[u8; 16],
+) -> [u8; STAKE_BOND_V3_IX_LEN] {
+    let (mut b, mut at) = ([0u8; STAKE_BOND_V3_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_BOND]);
+    put(&mut b, &mut at, amount.to_le_bytes());
+    put(&mut b, &mut at, unbond_slots.to_le_bytes());
+    put(&mut b, &mut at, min_bond.to_le_bytes());
+    put(&mut b, &mut at, *voter_ed25519);
+    put(&mut b, &mut at, *qax_or_enc_pubkey);
+    put(&mut b, &mut at, *tee_domain_tag);
+    b
+}
+
+/// Base accounts for a bond. At pool creation append the vault authority
+/// signer when distinct from the operator. At record creation a separate
+/// voter must sign as well. These read-only signers may follow in either order.
+#[allow(clippy::too_many_arguments)]
+pub fn stake_bond_v3_accounts(
+    operator_payer: [u8; 32],
+    vault: [u8; 32],
+    stake_pool_pda: [u8; 32],
+    staker_record_pda: [u8; 32],
+    operator_source_ata: [u8; 32],
+    pool_bond_ata_pda: [u8; 32],
+    mint_acct: [u8; 32],
+    token_program: [u8; 32],
+    system_program: [u8; 32],
+) -> [V3AccountMeta; 9] {
+    [
+        V3AccountMeta::signer_writable(operator_payer),
+        V3AccountMeta::readonly(vault),
+        V3AccountMeta::writable(stake_pool_pda),
+        V3AccountMeta::writable(staker_record_pda),
+        V3AccountMeta::writable(operator_source_ata),
+        V3AccountMeta::writable(pool_bond_ata_pda),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::readonly(token_program),
+        V3AccountMeta::readonly(system_program),
+    ]
+}
+
+/// Encode `stake.so` `OP_UNBOND (2)` (`9` bytes).
+pub fn encode_stake_unbond_v3(amount: u64) -> [u8; STAKE_UNBOND_V3_IX_LEN] {
+    let (mut b, mut at) = ([0u8; STAKE_UNBOND_V3_IX_LEN], 0);
+    put(&mut b, &mut at, [OP_UNBOND]);
+    put(&mut b, &mut at, amount.to_le_bytes());
+    b
+}
+
+pub fn stake_unbond_v3_accounts(
+    operator_owner: [u8; 32],
+    stake_pool_pda: [u8; 32],
+    staker_record_pda: [u8; 32],
+) -> [V3AccountMeta; 3] {
+    [
+        V3AccountMeta::signer_readonly(operator_owner),
+        V3AccountMeta::writable(stake_pool_pda),
+        V3AccountMeta::writable(staker_record_pda),
+    ]
+}
+
+/// Encode `stake.so` `OP_WITHDRAW_STAKE (3)` (`1` byte).
+pub fn encode_stake_withdraw_v3() -> [u8; 1] {
+    [OP_WITHDRAW_STAKE]
+}
+
+pub fn stake_withdraw_v3_accounts(
+    operator_owner: [u8; 32],
+    stake_pool_pda: [u8; 32],
+    staker_record_pda: [u8; 32],
+    pool_bond_ata_pda: [u8; 32],
+    dest_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    token_program: [u8; 32],
+) -> [V3AccountMeta; 7] {
+    [
+        V3AccountMeta::signer_writable(operator_owner),
+        V3AccountMeta::readonly(stake_pool_pda),
+        V3AccountMeta::writable(staker_record_pda),
+        V3AccountMeta::writable(pool_bond_ata_pda),
+        V3AccountMeta::writable(dest_ata),
+        V3AccountMeta::readonly(mint_acct),
+        V3AccountMeta::readonly(token_program),
+    ]
+}
+
+/// Encode `stake.so` `OP_SLASH_EQUIVOCATION (4)` (`2` bytes).
+pub fn encode_stake_slash_equivocation_v3(ed25519_ix_index: u8) -> [u8; 2] {
+    [OP_SLASH_EQUIVOCATION, ed25519_ix_index]
+}
+
+pub fn stake_slash_equivocation_v3_accounts(
+    stake_pool_pda: [u8; 32],
+    staker_record_pda: [u8; 32],
+    pool_bond_ata_pda: [u8; 32],
+    finder_bounty_ata: [u8; 32],
+    mint_acct: [u8; 32],
+    token_program: [u8; 32],
+    instructions_sysvar: [u8; 32],
+) -> [V3AccountMeta; 7] {
+    [
+        V3AccountMeta::writable(stake_pool_pda),
+        V3AccountMeta::writable(staker_record_pda),
+        V3AccountMeta::writable(pool_bond_ata_pda),
+        V3AccountMeta::writable(finder_bounty_ata),
+        V3AccountMeta::writable(mint_acct),
+        V3AccountMeta::readonly(token_program),
+        V3AccountMeta::readonly(instructions_sysvar),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,5 +2462,128 @@ mod tests {
                 Err(crate::semvm::machine::Refused::Flows)
             );
         }
+    }
+
+    #[test]
+    fn clean_v3_layouts_merkle_and_builders_roundtrip() {
+        assert_eq!(VAULT_NODE_OPCODES, [1, 2, 3, 4, 5, 6, 7]);
+        assert!(VAULT_NODE_OPCODES.is_sorted());
+        assert_eq!(STAKE_OPCODES, [1, 2, 3, 4]);
+        assert!(STAKE_OPCODES.is_sorted());
+
+        let v = VaultV3 {
+            authority: [0x11; 32],
+            namespace: [0x22; 32],
+            decider_program: [0x33; 32],
+            trampoline_program: [0x44; 32],
+            vk_hash: [0x55; 32],
+            escape_vk_hash: [0x66; 32],
+            committee_root: [0x77; 32],
+            epoch_enc_key_hash: [0x88; 32],
+            state_root: [0x99; 32],
+            epoch: 3,
+            batch_seq: 12,
+            inbox_seq: 45,
+            inbox_chain: [0xAA; 32],
+            consumed_seq: 40,
+            last_l1_ref_slot: 1000,
+            last_settle_slot: 1005,
+            lag_slots: 64,
+            force_window: 128,
+            wind_slots: 512,
+            sol_reserve: 9_000_000,
+            bump: 253,
+            frozen: false,
+        };
+        assert_eq!(VaultV3::from_bytes(&v.to_bytes()), Some(v));
+
+        let payload = [0x42u8; 37];
+        let ph = inbox_payload_hash_v3(&H, &payload);
+        let ch = inbox_chain_link_v3(&H, &[0; 32], 0, 777, &[0xBB; 32], 500, &[0xCC; 32], &[0xDD; 32], INBOX_KIND_FORCED_FLOW_ORDER, 6, &ph);
+        let rec = InboxRecordV3 {
+            seq: 0,
+            posted_slot: 777,
+            mint: [0xBB; 32],
+            amount: 500,
+            refund_to: [0xCC; 32],
+            l2_recipient: [0xDD; 32],
+            kind: INBOX_KIND_FORCED_FLOW_ORDER,
+            decimals: 6,
+            payload_hash: ph,
+            chain: ch,
+        };
+        let mut rec_bytes = [0u8; INBOX_V3_HEADER_LEN + 37];
+        rec_bytes[..INBOX_V3_HEADER_LEN].copy_from_slice(&rec.header_to_bytes());
+        rec_bytes[INBOX_V3_HEADER_LEN..].copy_from_slice(&payload);
+        let (parsed_rec, parsed_pl) = InboxRecordV3::from_account_bytes(&rec_bytes).unwrap();
+        assert_eq!(parsed_rec, rec);
+        assert_eq!(parsed_pl, &payload);
+
+        let exits = [
+            ExitV3 { mint: [0; 32], amount: 123, decimals: 0, recipient: [0xA1; 32], call_hash: [0; 32] },
+            ExitV3 { mint: [0xB2; 32], amount: 456, decimals: 6, recipient: [0xC3; 32], call_hash: [0; 32] },
+            ExitV3 { mint: [0; 32], amount: 789, decimals: 0, recipient: SETTLER_SENTINEL_V3, call_hash: [0; 32] },
+        ];
+        let vault_pk = [0xEE; 32];
+        let root = exit_v3_root(&H, &vault_pk, 7, &exits);
+        for (idx, x) in exits.iter().enumerate() {
+            let (p_root, sibs) = exit_v3_proof(&H, &vault_pk, 7, &exits, idx);
+            assert_eq!(p_root, root);
+            let leaf = exit_v3_leaf(&H, &vault_pk, 7, idx as u64, x);
+            assert_eq!(exit_v3_root_of_path(&H, leaf, idx as u64, &sibs), root);
+        }
+
+        let mut ob = BatchOutboxV3 {
+            exits_merkle_root: root,
+            opener: [0xF1; 32],
+            exits_count: 3,
+            claimed_count: 1,
+            claimed_bitmap: [0; 256],
+        };
+        ob.claimed_bitmap[0] = 0b0000_0010;
+        let ob2 = BatchOutboxV3::from_bytes(&ob.to_bytes()).unwrap();
+        assert_eq!(ob2, ob);
+        assert!(!ob2.is_claimed(0) && ob2.is_claimed(1) && !ob2.is_claimed(2));
+
+        let pool = StakePoolV3 {
+            vault: vault_pk,
+            mint: [0x12; 32],
+            unbond_slots: 100,
+            min_bond: 1_000,
+            total_active_stake: 5_000,
+            committee_root: [0x34; 32],
+            bump: 254,
+            decimals: 9,
+        };
+        assert_eq!(StakePoolV3::from_bytes(&pool.to_bytes()), Some(pool));
+
+        let staker = StakerRecordV3 {
+            stake_pool: [0x56; 32],
+            operator_owner: [0x78; 32],
+            voter_ed25519: [0x9A; 32],
+            qax_or_enc_pubkey: [0xBC; 32],
+            bonded_amount: 5_000,
+            unbonding_amount: 0,
+            release_slot: 0,
+            tee_domain_tag: *b"dregg-tee-snp-v1",
+            convicted: false,
+            bump: 251,
+        };
+        assert_eq!(StakerRecordV3::from_bytes(&staker.to_bytes()), Some(staker));
+
+        let stmt = SettleStatementV3 {
+            instance_id: vault_pk,
+            pre_root: [1; 32],
+            post_root: [2; 32],
+            next_committee_or_enc_update: [0; 32],
+            exits_merkle_root: root,
+            exits_count: 3,
+            exits_sol_total: 912,
+            proved_committee_root: [3; 32],
+            consumed_inbox_chain: ch,
+            consumed_to: 1,
+            l1_ref_slot: 900,
+        };
+        assert_eq!(SettleStatementV3::from_bytes(&stmt.to_bytes()), Some(stmt));
     }
 }

@@ -120,11 +120,17 @@ root = "SolanaLiftTower"
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
 
-# Non-reentrant 23-opcode unified-log L1 vault program (SolanaLift.Vault.NodeProgram), and its opcodes:
+# Clean-slate 7-opcode non-reentrant custody vault program (SolanaLift.Vault.Clean), and its opcodes:
 # `solana-lift-vault-node OUT.so OUT.opcodes`.
 [[lean_exe]]
 name = "solana-lift-vault-node"
 root = "SolanaLiftVaultNode"
+
+# Standalone 4-opcode validator stake & equivocation slashing program (SolanaLift.Vault.Stake), and its opcodes:
+# `solana-lift-stake OUT.so OUT.opcodes`.
+[[lean_exe]]
+name = "solana-lift-stake"
+root = "SolanaLiftStake"
 
 # Standalone stateless external call-exit trampoline (SolanaLift.Vault.Trampoline):
 # `solana-lift-vault-trampoline OUT.so`.

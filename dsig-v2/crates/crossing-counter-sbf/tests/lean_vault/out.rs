@@ -94,7 +94,7 @@ pub fn places(name: &[u8], key: &Dg) -> Address {
     at(&[ESCAPE_SEED, name, &(key[0] as u32 >> ESCAPE_BITS).to_le_bytes()])
 }
 pub fn frozen(state: &[u8; 50]) -> Both {
-    let mut b = node::both();
+    let mut b = node::legacy();
     crossing::settled_at(&mut b, state, HELD);
     b.vault_put(V_FROZEN, &[1]);
     b.put(home(), SYSTEM, THERE, vec![]);
@@ -264,8 +264,9 @@ fn an_account_of_a_key_leaves_by_its_kind() {
 #[test]
 fn what_waits_for_a_key_leaves_as_its_account_would() {
     for by_ in [SIGNER, OWNER, RUNS, TREASURY] {
-        let (mut b, (before, accounts, data)) = waiting(by_);
-        // Lock B retires `ESCAPE_UNMADE (94)` from 23-opcode `vault_node.so`.
+        let (_b_handlers, (before, accounts, data)) = waiting(by_);
+        let mut b = node::both();
+        // Clean 7-opcode `vault_node.so` retires `ESCAPE_UNMADE (94)`.
         assert_eq!(node::send_lean(&mut b, PROGRAM, &before, accounts, data, &[]), Err(Some(8)));
     }
 }
@@ -273,16 +274,18 @@ fn what_waits_for_a_key_leaves_as_its_account_would() {
 #[test]
 fn an_account_below_leaves_out_of_what_is_held_for_the_ledgers_it_lies_in() {
     for by_ in [SELF, SIGNER, OWNER, RUNS, TREASURY] {
-        let (mut b, (before, accounts, data)) = below(by_, false, 1);
-        // Lock B retires `ESCAPE_BELOW (83)` from 23-opcode `vault_node.so`.
+        let (_b_handlers, (before, accounts, data)) = below(by_, false, 1);
+        let mut b = node::both();
+        // Clean 7-opcode `vault_node.so` retires `ESCAPE_BELOW (83)`.
         assert_eq!(node::send_lean(&mut b, PROGRAM, &before, accounts, data, &[]), Err(Some(8)));
     }
 }
 
-/// Lock B retires `ESCAPE_BELOW (83)` from 23-opcode `vault_node.so` while preserving `ESCAPE (62)` above.
+/// Clean 7-opcode `vault_node.so` retires `ESCAPE_BELOW (83)` while `vault_handlers.so` preserves `ESCAPE (62)`.
 #[test]
 fn a_ledger_is_paid_whole_or_through_what_is_in_it() {
-    let (mut b, (before, accounts, data)) = below(SIGNER, true, 2);
+    let (_b_handlers, (before, accounts, data)) = below(SIGNER, true, 2);
+    let mut b = node::both();
     assert_eq!(node::send_lean(&mut b, PROGRAM, &before, accounts, data, &[]), Err(Some(8)));
 }
 
