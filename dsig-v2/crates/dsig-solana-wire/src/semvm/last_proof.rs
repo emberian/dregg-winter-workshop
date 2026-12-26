@@ -55,6 +55,24 @@ pub const CHECKED: u64 = 2;
 pub const CHECK_WORDS: usize = c::LEN + STATEMENT_WORDS + settle::WORDS;
 
 const TAG: &[u8; 8] = b"SSQLAST1";
+/// Domain tag for the Direct Lean sBPF Binary Decider (`SSQBDEC1`) verification key:
+/// `vk = Keccak256("SSQBDEC1" || decider_prog_id || decider_key_id || ledger_instance_id)`.
+pub const DECIDER_TAG: &[u8; 8] = b"SSQBDEC1";
+/// Second instruction byte on opcode `TAKE (100)` selecting Direct Binary Decider (`SSQBDEC1`) mode (`[100, 1]`),
+/// leaving single-byte `[100]` (`c::PROOF == 0`) for live `LastProof` (`SSQLAST1`).
+pub const TAKE_DECIDER_MODE: u8 = 1;
+
+// Word offsets inside the 32-word Locked Root Public Frame (`s[136..392)`) of an `SSQBDEC1` 448-byte Decider State Account.
+pub const D_INSTANCE: usize = 0;
+pub const D_PRE_ROOT: usize = 4;
+pub const D_POST_ROOT: usize = 8;
+pub const D_INPUTS_CHAIN: usize = 12;
+pub const D_EXITS_ROOT: usize = 16;
+pub const D_EXITS_COUNT_AND_SPAN: usize = 20;
+pub const D_EXITS_TOTAL_LAMPORTS: usize = 21;
+pub const D_ROSTER_OR_QAX_ROOT: usize = 22;
+pub const D_SLOT_OR_EVM_EVIDENCE_ROOT: usize = 26;
+
 /// The words of a batch's statement that its key has.
 const FIXED: usize = 5;
 
@@ -64,6 +82,17 @@ pub fn key(h: &impl Keccak256Oracle, program: &[u8; 32], circuit: &[u8; 32], sta
     let which = (0..STATEMENT_WORDS).filter(|i| !varies(*i, STATEMENT_WORDS));
     fixed.iter_mut().zip(which).for_each(|(f, i)| *f = statement[i]);
     h.keccak256_slices(&[TAG, program, circuit, bytes(&fixed)])
+}
+
+/// Verification key for a Direct Lean sBPF Binary Decider (`SSQBDEC1`) state account:
+/// `vk = Keccak256("SSQBDEC1" || decider_prog_id || decider_key_id || ledger_instance_id)`.
+pub fn decider_key(
+    h: &impl Keccak256Oracle,
+    decider_prog_id: &[u8; 32],
+    decider_key_id: &[u8; 32],
+    ledger_instance_id: &[u8; 32],
+) -> Digest {
+    h.keccak256_slices(&[DECIDER_TAG, decider_prog_id, decider_key_id, ledger_instance_id])
 }
 
 fn word(b: &[u8], at: usize) -> u64 {
@@ -87,6 +116,54 @@ pub fn take(h: &impl Keccak256Oracle, program: &[u8; 32], state: &[u8], payer: &
     check[c::KEY..c::PHASE].copy_from_slice(&words(&key(h, program, circuit, batch)));
     check[c::PHASE] = DONE;
     check[c::LEN..c::LEN + STATEMENT_WORDS].copy_from_slice(batch);
+    check[c::MAGIC] = CHECK_MAGIC;
+    Some(())
+}
+
+/// Project a 448-byte `SSQBDEC1` Direct Lean sBPF Binary Decider output account (`state`) opened by `payer` under `decider_prog_id`
+/// into an initialized `SSQCHK04` `check` (`TAKE_DECIDER = 100` in `SolanaLift.Vault.Node.takeDecider`):
+/// - `vk = Keccak256("SSQBDEC1" || decider_prog_id || state[8..40] || state[136..168])`
+/// - `bPre (4) <- state[168..200]` (`pre_root`)
+/// - `bTotal (8) <- state[304..312]` (`exits_total_lamports`)
+/// - `bExitsCount (9) <- lo32(state[296..304])` (`exits_count`)
+/// - `bPost (11) <- state[200..232]` (`post_root`)
+/// - `bInstance (15) <- state[136..168]` (`ledger_instance_id`)
+/// - `bActs (19) <- hi32(state[296..304])` (`log_entries_consumed`)
+/// - `bRosterOrQax (20) <- state[312..344]` (`roster_or_qax_root`)
+/// - `bDigests (24) <- state[232..264]` (`inputs_chain`)
+/// - `bDigests + 4 (28) <- state[264..296]` (`exits_root`)
+pub fn take_decider(
+    h: &impl Keccak256Oracle,
+    decider_prog_id: &[u8; 32],
+    state: &[u8],
+    payer: &[u8; 32],
+    check: &mut [u64],
+) -> Option<()> {
+    if state.len() < S_WORK || word(state, 0) != CHECKED || &state[S_OPENER..S_STATEMENT] != payer {
+        return None;
+    }
+    let said: [u64; WORDS] = core::array::from_fn(|i| word(state, S_STATEMENT + 8 * i));
+    let (decider_words, guard) = said.split_first_chunk::<STATEMENT_WORDS>().expect("32 words");
+    if guard.iter().any(|w| *w != 0) || check.len() != CHECK_WORDS || check.iter().any(|w| *w != 0) {
+        return None;
+    }
+    let decider_key_id: &[u8; 32] = state[S_NAME..S_PROOF].try_into().expect("32 bytes");
+    let instance_bytes: &[u8; 32] = state[S_STATEMENT..S_STATEMENT + 32].try_into().expect("32 bytes");
+    let words4 = |d: &[u8; 32]| -> [u64; 4] { core::array::from_fn(|i| word(d, 8 * i)) };
+    let vk = decider_key(h, decider_prog_id, decider_key_id, instance_bytes);
+
+    let (instance, frame, log_entries_consumed, evidence) =
+        crate::bridge_vault::RootPublicFrame::from_decider_words(decider_words);
+    let mut mapped = [0u64; STATEMENT_WORDS];
+    mapped[0..4].copy_from_slice(&evidence[0..4]);
+    mapped[10] = evidence[4];
+    frame.write_to_statement(instance, u64::from(log_entries_consumed), &mut mapped);
+
+    check[c::PAYER..c::KEY].copy_from_slice(&words4(payer));
+    check[c::KEY..c::PHASE].copy_from_slice(&words4(&vk));
+    check[c::PHASE] = DONE;
+    check[c::PROOF] = u64::from(TAKE_DECIDER_MODE);
+    check[c::LEN..c::LEN + STATEMENT_WORDS].copy_from_slice(&mapped);
     check[c::MAGIC] = CHECK_MAGIC;
     Some(())
 }

@@ -48,7 +48,9 @@ def bPost := 11
 def bInstance := 15
 def bActs := 19
 def bClaims := 20
-/-- The digests of the entries and of the exits. -/
+/-- Active stake-roster / `QAxCert` root slot (`words[20..24)` of the 32-word `RootPublicFrame`, replacing the L1 claims crank in `vault_node.so`). -/
+def bRosterOrQax := 20
+/-- The digests of the entries (`inputs_chain`) and of the exits (`exits_root`). -/
 def bDigests := 24
 def bVault := 32
 def bSeq := 36

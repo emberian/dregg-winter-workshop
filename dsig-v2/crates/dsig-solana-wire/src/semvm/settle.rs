@@ -152,6 +152,70 @@ impl Batch {
         Ok(())
     }
 
+    /// `SSQULOG1` Keccak chain tip projected from `SSQBDEC1` `s[344..376)` (`bw 0..4`).
+    pub fn ulog_chain(&self) -> Dg {
+        self._entry
+    }
+
+    /// `SSQULOG1` sequence count projected from `SSQBDEC1` `s[376..384)` (`bw 10`).
+    pub fn ulog_seq(&self) -> u64 {
+        self._run[2]
+    }
+
+    /// `CHECK_SETTLE (50)` over a `TAKE_DECIDER (100)` `SSQBDEC1` check (`SolanaLift.Vault.Node.checkSettle`):
+    /// verifies `bTold == bDigests` (`[inputs_chain, exits_root]`), `bTotal == bStmtTotal` (`s[304..312]`),
+    /// `bCount == bStmtExitsCount` (`lo32(s[296..304])`), `SSQKEYS1` against `v_execution`,
+    /// `bRosterOrQax == 0 || bRosterOrQax == v_roster_or_qax`, and `SSQULOG1` `(bUlogChain, bUlogSeq)` binding
+    /// against `matched_ulog_chain` (either `vault.vInputsChain` at tip or `SSQULOG1[bUlogSeq - 1].dChain` for prefix).
+    /// Returns `Ok(entries_only)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_decider_settle(
+        &self,
+        h: &impl Keccak256Oracle,
+        v_execution: &[u8; 32],
+        v_roster_or_qax: &[u8; 32],
+        v_consumed_log_seq: u64,
+        v_log_seq: u64,
+        matched_ulog_chain: Option<&[u8; 32]>,
+        key: &[u64; 4],
+        keys: &[u8],
+    ) -> Result<bool, Refused> {
+        if self.begun != 1
+            || self.told != [self.deposits, self.exits]
+            || self.exits_total != self._run[0]
+            || self.n != self._run[1]
+        {
+            return Err(Refused::Flows);
+        }
+        if keys.is_empty()
+            || keys.len() > 32 * MAX_KEYS
+            || keys.len() % 32 != 0
+            || !keys.chunks_exact(32).any(|k| k == bytes(key))
+            || name(h, &self.instance, keys) != *v_execution
+        {
+            return Err(Refused::Key);
+        }
+        if self.claims != ZERO && bytes(&self.claims) != v_roster_or_qax {
+            return Err(Refused::Claims);
+        }
+        let ulog_seq = self.ulog_seq();
+        let ulog_chain = self.ulog_chain();
+        if ulog_seq == 0 {
+            if ulog_chain != ZERO || matched_ulog_chain.is_some() {
+                return Err(Refused::Flows);
+            }
+        } else {
+            if ulog_chain == ZERO
+                || ulog_seq < v_consumed_log_seq
+                || ulog_seq > v_log_seq
+                || matched_ulog_chain.is_none_or(|c| bytes(&ulog_chain) != c)
+            {
+                return Err(Refused::Flows);
+            }
+        }
+        Ok(self.owes != 0 && self.owes == self.acts && self.claims == ZERO && ulog_seq == 0)
+    }
+
     /// Whether it is of entries of the queue alone, which it took in, one at least: it has as many actions as they come to (Lean `MempoolBook.entries_alone`), and what it leaves
     /// to be claimed is about calls of the queue.
     pub fn is_of_entries(&self, claims: Option<&Head>) -> bool {
@@ -160,6 +224,29 @@ impl Batch {
 
     pub fn exits_root(&self, h: &impl Keccak256Oracle) -> Digest {
         root_of_exits(h, &self.frontier(), self.n as usize)
+    }
+
+    /// Pinned active stake-roster / `QAxCert` root (`words[20..24]` of the 32-word root statement; replaces L1 claims crank).
+    pub fn roster_or_qax_root(&self) -> Dg {
+        self.claims
+    }
+
+    /// Extract the 5-digest [`crate::bridge_vault::RootPublicFrame`] from this batch check.
+    pub fn root_public_frame(&self) -> crate::bridge_vault::RootPublicFrame {
+        let (exits_total, exits_count) = if self.begun == 1 {
+            (self.exits_total, self.n)
+        } else {
+            (self._run[0], self._run[1])
+        };
+        crate::bridge_vault::RootPublicFrame {
+            pre_root: self.pre,
+            post_root: self.post,
+            inputs_chain: self.deposits,
+            exits_root: self.exits,
+            exits_total,
+            exits_count,
+            roster_or_qax_root: self.claims,
+        }
     }
 }
 

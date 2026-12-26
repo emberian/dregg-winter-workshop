@@ -1267,6 +1267,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.opcodes
+/dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_boot.slcl
 /panzk/crates/panzk-zkvm/descriptors/eth_light/eth_step.slbc

@@ -18,6 +18,11 @@ set_option autoImplicit false
 /-! ## Layouts -/
 
 def vCommittee := 170
+def vRosterOrQax := 73
+def vTrampoline := vCommittee + 8
+def vLogSeq := vCommittee + 40
+def vInputsChain := vCommittee + 48
+def vConsumedLogSeq := vCommittee + 80
 def vState := vCommittee + 116
 def vLastBatch := vState + 50
 def vSeq := vLastBatch + 32
@@ -68,6 +73,7 @@ def kCall := 1
 def kAccount := 2
 def kBack := 3
 def kSealed := 4
+def kAnchor := 5
 
 /-! ## The functions of the program -/
 

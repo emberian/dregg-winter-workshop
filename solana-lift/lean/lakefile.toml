@@ -120,11 +120,17 @@ root = "SolanaLiftTower"
 name = "solana-lift-vault-handlers"
 root = "SolanaLiftVaultHandlers"
 
-# That program with the instructions that have no theorem yet, for a node's L1 (SolanaLift.Vault.NodeProgram), and its opcodes:
+# Non-reentrant 23-opcode unified-log L1 vault program (SolanaLift.Vault.NodeProgram), and its opcodes:
 # `solana-lift-vault-node OUT.so OUT.opcodes`.
 [[lean_exe]]
 name = "solana-lift-vault-node"
 root = "SolanaLiftVaultNode"
+
+# Standalone stateless external call-exit trampoline (SolanaLift.Vault.Trampoline):
+# `solana-lift-vault-trampoline OUT.so`.
+[[lean_exe]]
+name = "solana-lift-vault-trampoline"
+root = "SolanaLiftVaultTrampoline"
 
 # Compiles the programs written in the surface language (SolanaLift.Surface.Program.compile, sound for every
 # program by SolanaLift.Surface.Program.compile_sound), and evaluates each pass on recorded calls:

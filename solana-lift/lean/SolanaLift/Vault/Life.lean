@@ -217,6 +217,22 @@ def claim : Stm := .all <| [
   let d (i : Nat) : E := .bin .xor (w8 key (aOwner + 8 * i)) (w8 pid (8 * i))
   .unless (ne (.bin .or (.bin .or (d 0) (d 1)) (.bin .or (d 2) (d 3))) 0) <| need 565 [lt (w8 key aLen) 8, ne (w8 key aData) (.lit shellTag)]] ++ exitPaid
 
+def trampolineTag : String := "SSQTRAMP"
+
+/-- Derive a PDA at `pdaAt` (with bump at `bumpAt`) under an arbitrary external program address `prog`. -/
+def findPdaBy (prog : E) (l : List (E × E)) : Stm :=
+  slicesOf l ++ .sys sysFindPda [lit slices, lit l.length, prog, lit pdaAt, lit bumpAt]
+
+/-- A 5-account `kCall` exit claim invoked by the vault's pinned stateless `trampoline.so` (`vTrampoline`) signing `[SSQTRAMP, vault]`.
+Eliminates all self-CPI from `vault_node.so`. -/
+def claimCall : Stm := .all <| [
+  must 870 (eq (at_ countAt) 5), must 870 (eq ixl (lit claimLen)),
+  put xVault (acct 0), put xBatch (acct 1), put xKey (acct 2), put xSponsor (acct 3),
+  isVault vault, nonzero 871 32 vault (aData + vTrampoline), signer 871 (acct 4),
+  putName 0 trampolineTag, findPdaBy (vault + lit (aData + vTrampoline)) [(lit (nameAt 0), 8), (vault + lit aKey, 32)],
+  isPda 871 (acct 4), must 872 (eq (w8 ixd cKind) (lit kCall)),
+  otherKey 873 key vault, otherKey 873 key (at_ xBatch) ++ apart 873 [(3, 0), (3, 1)] ++ notTheName 873 key] ++ exitPaid
+
 /-! ## The committee's successor -/
 
 open SealedQueue in

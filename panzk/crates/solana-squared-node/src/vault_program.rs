@@ -5,9 +5,9 @@
 //! [`asks`] is made of the calls in [`crate::l1`] and of a wallet's; the program's own list comes from Lean beside it, so a network goes over by itself when Lean has the instruction it lacked.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use dsig_solana_wire::{bridge_vault as v, crossing as x, note_out, wire as w};
+use dsig_solana_wire::{bridge_vault as v, crossing as x};
 
 use crate::config::{L1ExecutionKind, NetworkManifest};
 
@@ -15,42 +15,58 @@ use crate::config::{L1ExecutionKind, NetworkManifest};
 pub static LEAN: &[u8] = include_bytes!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
 static OPCODES: &str = include_str!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.opcodes");
 
+/// Environment override naming the stateless `trampoline.so` (`solift/vault-trampoline`) binary.
+pub const TRAMPOLINE_SO_ENV: &str = "SOLANA_SQUARED_TRAMPOLINE_SO";
+
+/// Default artifact path written by `scripts/emit-all solift/vault-trampoline`.
+pub fn default_trampoline_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so")
+}
+
+/// Load stateless `trampoline.so` bytes from `named`, `$SOLANA_SQUARED_TRAMPOLINE_SO`, or the emitted artifact path if present.
+pub fn trampoline_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    if let Some(p) = named {
+        return std::fs::read(p).map(Some).map_err(|e| format!("{}: {e}", p.display()));
+    }
+    if let Ok(env_path) = std::env::var(TRAMPOLINE_SO_ENV)
+        && !env_path.trim().is_empty()
+    {
+        let p = Path::new(env_path.trim());
+        return std::fs::read(p).map(Some).map_err(|e| format!("{}: {e}", p.display()));
+    }
+    let default = default_trampoline_path();
+    if default.exists() {
+        return std::fs::read(&default).map(Some).map_err(|e| format!("{}: {e}", default.display()));
+    }
+    Ok(None)
+}
+
 /// The instructions that Lean's program has.
 pub fn has() -> impl Iterator<Item = u8> {
     OPCODES.lines().map(|l| l.parse().expect("an opcode a line"))
 }
 
-/// What a network asks of the vault's program, by what it is for.
+/// What a network asks of Lean's non-reentrant `vault_node.so` (23 opcodes), by what it is for.
+/// External call-exits (`TRAMPOLINE_OP = 81`) execute through stateless `trampoline.so` (`SSQTRAMP`)
+/// rather than self-CPI inside `vault_node.so`, and SPL token crossings (`SEND_TOKEN = 77`, `FETCH_TOKEN = 78`)
+/// are supported natively on all `L1ZkProof` networks.
 pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
     let mut l = vec![
-        ("the vault's life", vec![v::OPEN, v::DEPOSIT, v::POST, v::SETTLE, v::CLAIM, v::HANDOFF, v::DEPOSIT_CLOSE]),
-        // What an account of the ledger sent with a call leaves the vault by this alone.
-        ("an exit that is a call", vec![v::INVOKE]),
-        ("its operator's stake", vec![v::STAKER_BOND, v::STAKER_UNBOND, v::STAKER_RELEASE, v::STAKER_SLASH]),
-        ("the ways out of a frozen vault", vec![v::WIND_OUT, v::RECLAIM, v::ESCAPE, v::ESCAPE_BELOW, v::ESCAPE_UNMADE]),
-        ("consent by a one-time key", vec![v::ESCAPE_CONSENT, v::RUN_ITEMS, v::RUN_CLOSE]),
-        ("bytes that a transaction has no room for", vec![w::OP_INIT_VK, w::OP_WRITE_VK, w::OP_CLOSE_VK]),
-        ("programs on L1 that read the ledger", vec![v::READ]),
+        ("the vault's unified log and settlement", vec![v::OPEN, v::DEPOSIT, v::POST, v::SEAL, v::SETTLE, v::CLAIM, v::DEPOSIT_CLOSE, v::READ]),
+        ("its stakers and Alpenglow ANCHOR seals", vec![v::STAKER_BOND, v::STAKER_UNBOND, v::STAKER_RELEASE, v::STAKER_SLASH, v::ANCHOR, v::STAKER_SHARE]),
+        ("the ways out of a frozen vault", vec![v::WIND_OUT, v::RECLAIM, v::ESCAPE]),
+        ("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN]),
     ];
-    if !m.programs.is_empty() {
-        l.push(("accounts of programs that cross", vec![x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM]));
-        l.push(("token accounts that cross", vec![x::SEND_TOKEN, x::FETCH_TOKEN]));
-    }
-    if m.producers.is_some() {
-        l.push(("the stakers' certificates", vec![v::CERTIFY, v::STAKER_SHARE]));
-    }
-    if let Some(p) = &m.genesis_pool {
-        l.push(("the way out for a shielded note", vec![note_out::OPEN, note_out::ITEMS, note_out::OUT, note_out::CLOSE]));
-        if p.shown_to_l1 {
-            l.push(("private notes that L1 follows itself", vec![v::CLAIMS_NOTES, v::CLAIMS_NOTES_GO, v::CLAIMS_SPENT, v::CLAIMS_POOL]));
-        }
-    }
     match m.execution {
-        L1ExecutionKind::CommitteeFastPath => {}
+        L1ExecutionKind::CommitteeFastPath => {
+            if !m.programs.is_empty() {
+                l.push(("accounts of programs that cross", vec![x::MOVER, x::TAKE, x::SEAL, x::LAND, x::BACK, x::ESCAPE, x::RECLAIM]));
+            }
+            l.push(("legacy no-proof committee settlement (retired in Lean vault_node.so)", vec![v::HANDOFF]));
+        }
         L1ExecutionKind::StepLedgerRun => l.push(("a batch that L1 runs", vec![v::RUN_OPEN])),
         L1ExecutionKind::L1ZkProof { .. } => {
-            l.push(("the check of a proof", vec![w::OP_FREEZE_VK, v::CHECK_OPEN, v::CHECK_AGAIN, v::CHECK_WRITE, v::CHECK_CRANK, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
-            l.push(("what a proof leaves to L1", [&(v::CLAIMS_OPEN..=v::CLAIMS_PROGRAM).collect::<Vec<_>>()[..], &[v::CLAIMS_ADMITTED, v::CLAIMS_NUMBER, v::CLAIMS_STUCK, v::CLAIMS_OPENED, v::CLAIMS_PROVED]].concat()));
+            l.push(("the check of a proof via binary decider", vec![v::TAKE_DECIDER, v::CHECK_FLOWS, v::CHECK_SETTLE, v::CHECK_CLOSE]));
         }
     }
     l
@@ -102,10 +118,16 @@ mod tests {
     #[test]
     fn a_network_gets_leans_program_only_where_it_is_enough() {
         let has: Vec<u8> = has().collect();
+        assert_eq!(has.as_slice(), &v::VAULT_NODE_OPCODES);
         assert!(has.contains(&v::OPEN) && has.is_sorted_by(|a, b| a < b) && LEAN.starts_with(b"\x7fELF"));
-        let plain = manifest(|_| {});
-        let proofs = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..plain.clone() };
-        for m in [plain, proofs] {
+        let legacy_committee = manifest(|_| {});
+        let proofs_open = NetworkManifest { execution: L1ExecutionKind::in_room("open"), ..legacy_committee.clone() };
+        let proofs_small_with_spl = NetworkManifest {
+            execution: L1ExecutionKind::in_room("small"),
+            programs: vec![crate::config::ProgramEntry { address_hex: "11".repeat(32), elf_hex: String::new() }],
+            ..legacy_committee.clone()
+        };
+        for m in [legacy_committee.clone(), proofs_open.clone(), proofs_small_with_spl.clone()] {
             let missing: Vec<u8> = asks(&m).into_iter().flat_map(|a| a.1).filter(|o| !has.contains(o)).collect();
             println!("{:?}: Lean's program lacks {missing:?}", m.execution);
             match of(&m, None) {
@@ -113,12 +135,17 @@ mod tests {
                 Err(e) => assert!(!missing.is_empty() && missing.iter().all(|o| e.contains(&o.to_string())), "{e}"),
             }
         }
-        // Only a network whose batches Solana runs itself needs the Rust one, and it is told so when its keys are made.
-        assert!([L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::in_room("open")].into_iter().all(|execution| note(&NetworkManifest { execution, ..manifest(|_| {}) }).is_none()));
+        // `L1ZkProof` networks (including SPL token crossings) select Lean's 23-opcode `vault_node.so` (+ `trampoline.so`) cleanly.
+        assert!(note(&proofs_open).is_none());
+        assert!(note(&proofs_small_with_spl).is_none());
+        assert_eq!(&*of(&proofs_small_with_spl, None).unwrap(), LEAN);
+        // Legacy no-proof `CommitteeFastPath` is intentionally refused by `vault_node.so` (`vExecution != 0`, no `HANDOFF 36`).
+        let legacy = note(&legacy_committee).unwrap();
+        assert!(legacy.contains("legacy no-proof committee settlement") && legacy.contains("36"), "{legacy}");
         let runs = note(&manifest(|o| o.execution = L1ExecutionKind::StepLedgerRun)).unwrap();
         assert!(runs.contains("a batch that L1 runs (42)") && !runs.contains(';'), "{runs}");
         // What is named is taken, whatever it has.
-        let m = manifest(|_| {});
+        let m = proofs_open;
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"another").unwrap();
         assert_eq!(&*of(&m, Some(file.path())).unwrap(), b"another");

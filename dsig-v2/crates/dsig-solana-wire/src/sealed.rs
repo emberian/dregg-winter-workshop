@@ -24,6 +24,8 @@ use crate::ledger_run::{Dg, ZERO};
 
 pub const SEAL: u8 = 84;
 pub const RESOLVE: u8 = 85;
+/// Maximum byte size of a single-tx `2.1–2.4 kB` silent GGM envelope (or compact Hint-MLWE flow curve) posted directly via L1 `SEAL (84)`.
+pub const MAX_DIRECT_SEAL_ENVELOPE: usize = 2496;
 
 /// The kind of a record whose entry is not resolved. No crossing has it.
 pub const SEALED: u64 = 4;

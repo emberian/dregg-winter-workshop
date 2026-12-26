@@ -197,6 +197,9 @@ pub type Digest50 = [u8; 50];
 
 pub const VAULT_SEED: &[u8; 8] = b"SSQVAULT";
 pub const DEPOSIT_SEED: &[u8; 8] = b"SSQDEPST";
+/// PDA seed for zero-lamport `ANCHOR (41)` and `SEAL (84)` input-log records (`[ULOG_SEED, vault, log_seq]`), kept
+/// disjoint from `SSQDEPST` crossing entries (`VALUE`, `CALL`, `ACCOUNT`) so `SolanaSquaredBook` crossing chains never diverge.
+pub const ULOG_SEED: &[u8; 8] = b"SSQULOG1";
 pub const BATCH_SEED: &[u8; 8] = b"SSQBATCH";
 /// The places of the ledger whose Solana accounts have left a frozen vault, 2,048 to a record, at `[ESCAPE_SEED, vault, place >> 11]`.
 pub const ESCAPE_SEED: &[u8; 8] = b"SSQESCAP";
@@ -218,10 +221,16 @@ pub const V_MINT: usize = 106;
 /// The token account that holds every staker's bond, owned by the vault.
 pub const V_BOND_ACCOUNT: usize = 138;
 /// The current committee: [`Handoff::to_bytes`] without the instance, which is the vault's address.
-/// In the stripped non-reentrant `vault_node.so`, `[V_COMMITTEE..V_COMMITTEE + 8)` holds `epoch` and
-/// `[V_TRAMPOLINE_PROGRAM..V_TRAMPOLINE_PROGRAM + 32)` pins the authorized stateless `trampoline.so` program ID (or zero if external call-exits are disabled).
+/// In the stripped non-reentrant `vault_node.so`, `[V_COMMITTEE..V_COMMITTEE + 8)` holds `epoch` (`0`),
+/// `[V_TRAMPOLINE_PROGRAM..V_TRAMPOLINE_PROGRAM + 32)` pins the authorized stateless `trampoline.so` program ID,
+/// `[V_LOG_SEQ..V_LOG_SEQ + 8)` counts `SSQULOG1` (`ANCHOR 41` + `SEAL 84`) entries,
+/// `[V_INPUTS_CHAIN..V_INPUTS_CHAIN + 32)` holds their rolling Keccak `SSQDLNK2` chain, and
+/// `[V_CONSUMED_LOG_SEQ..V_CONSUMED_LOG_SEQ + 8)` tracks the prefix consumed by settled `SSQBDEC1` batches.
 pub const V_COMMITTEE: usize = 170;
 pub const V_TRAMPOLINE_PROGRAM: usize = V_COMMITTEE + 8;
+pub const V_LOG_SEQ: usize = V_COMMITTEE + 40;
+pub const V_INPUTS_CHAIN: usize = V_COMMITTEE + 48;
+pub const V_CONSUMED_LOG_SEQ: usize = V_COMMITTEE + 80;
 pub const V_STATE: usize = V_COMMITTEE + HANDOFF_BODY;
 /// Which batches settled ([`trail`]), up to the last; zero before the first.
 pub const V_LAST_BATCH: usize = V_STATE + 50;
@@ -804,10 +813,20 @@ pub fn anchor_crossing(h: &impl Keccak256Oracle, inputs_root: &Digest, zoda_da_r
     }
 }
 
+/// Pack `(ulog_chain, ulog_seq)` into the 6-word `slot_or_evm_evidence_root` slice (`words[26..32)`, `s[344..392)`)
+/// of an `SSQBDEC1` Decider State Account, projected by `TAKE_DECIDER (100)` into `bw 0..4` (`bUlogChain`) and `bw 10` (`bUlogSeq`).
+pub fn ulog_evidence(ulog_chain: &Digest, ulog_seq: u64) -> [u64; 6] {
+    let mut out = [0u64; 6];
+    for i in 0..4 {
+        out[i] = u64::from_le_bytes(ulog_chain[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+    }
+    out[4] = ulog_seq;
+    out
+}
+
 /// Exact 12-round TurboSHAKE (`keccak_p12`) sponge digest accumulated by `Settle.flow` (`FLOWS = 49`) in `bw bTold[0..32)`
-/// over consumed unified-log entries (`tag = 1`, including `KIND_VALUE = 0`, `KIND_CALL = 1`, `KIND_ACCOUNT = 2`,
-/// `KIND_SEAL = 4`, and `KIND_ANCHOR = 5`), compared bit-for-bit against `s[232..264]` (`RootPublicFrame::inputs_chain`)
-/// in `CHECK_SETTLE (50)` (`same 444 64 check check (bw bTold) (bw bDigests)`).
+/// over consumed crossing entries (`tag = 1`: `KIND_VALUE = 0`, `KIND_CALL = 1`, `KIND_ACCOUNT = 2`), compared bit-for-bit
+/// against `s[232..264]` (`RootPublicFrame::inputs_chain`) in `CHECK_SETTLE (50)` (`same 444 64 check check (bw bTold) (bw bDigests)`).
 pub fn told_inputs_chain(entries: &[Crossing]) -> Dg {
     entries.iter().fold(ZERO, |acc, x| chain_from(acc, &x.blocks(1)))
 }
@@ -1045,5 +1064,144 @@ mod tests {
         let evidence = [70, 71, 72, 73, 74, 75];
         let decider_words = frame.to_decider_words(instance, 17, evidence);
         assert_eq!(RootPublicFrame::from_decider_words(&decider_words), (instance, frame, 17, evidence));
+
+        // Verify exact SSQBDEC1 448-byte Binary Decider State Account layout & TAKE_DECIDER (100) projection.
+        use crate::semvm::last_proof::{CHECK_WORDS, CHECKED, DECIDER_TAG, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_STATEMENT, S_WORK, decider_key, take_decider};
+        use crate::semvm::machine::{CHECK_MAGIC, DONE, STATEMENT_WORDS, bytes as word_bytes, c};
+        let decider_prog = [0xAB; 32];
+        let decider_key_id = [0xCD; 32];
+        let opener = [0xEF; 32];
+        let mut s = [0u8; S_WORK];
+        assert_eq!(S_WORK, 448);
+        s[0..8].copy_from_slice(&CHECKED.to_le_bytes());
+        s[S_NAME..S_PROOF].copy_from_slice(&decider_key_id);
+        s[S_PROOF..S_DIGEST].copy_from_slice(&[0x11; 32]);
+        s[S_DIGEST..S_OPENER].copy_from_slice(&[0x22; 32]);
+        s[S_OPENER..S_STATEMENT].copy_from_slice(&opener);
+        s[136..392].copy_from_slice(word_bytes(&decider_words));
+        assert!(s[392..448].iter().all(|b| *b == 0));
+
+        // Check exact byte slices of s[136..392) against locked Q1 #50 offsets:
+        assert_eq!(&s[136..168], word_bytes(&instance));
+        assert_eq!(&s[168..200], word_bytes(&frame.pre_root));
+        assert_eq!(&s[200..232], word_bytes(&frame.post_root));
+        assert_eq!(&s[232..264], word_bytes(&frame.inputs_chain));
+        assert_eq!(&s[264..296], word_bytes(&frame.exits_root));
+        assert_eq!(u32::from_le_bytes(s[296..300].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(s[300..304].try_into().unwrap()), 17);
+        assert_eq!(u64::from_le_bytes(s[304..312].try_into().unwrap()), 999);
+        assert_eq!(&s[312..344], word_bytes(&frame.roster_or_qax_root));
+        assert_eq!(&s[344..392], word_bytes(&evidence));
+
+        let expected_vk = H.keccak256_slices(&[DECIDER_TAG, &decider_prog, &decider_key_id, &s[136..168]]);
+        assert_eq!(decider_key(&H, &decider_prog, &decider_key_id, s[136..168].try_into().unwrap()), expected_vk);
+
+        let mut check = [0u64; CHECK_WORDS];
+        take_decider(&H, &decider_prog, &s, &opener, &mut check).expect("valid SSQBDEC1 account");
+        assert_eq!((check[c::MAGIC], check[c::PHASE], check[c::PROOF]), (CHECK_MAGIC, DONE, 1));
+        assert_eq!(word_bytes(&check[c::KEY..c::PHASE]), &expected_vk);
+        let mapped: &[u64; STATEMENT_WORDS] = (&check[c::LEN..c::LEN + STATEMENT_WORDS]).try_into().unwrap();
+        assert_eq!(RootPublicFrame::from_statement(mapped), frame);
+        assert_eq!(&mapped[15..19], &instance);
+        assert_eq!(mapped[19], 17);
+        let mut batch_view = check;
+        let b = crate::semvm::settle::batch(&mut batch_view).unwrap();
+        assert_eq!(b.root_public_frame(), frame);
+
+        // End-to-end weld test: SSQBDEC1 -> TAKE_DECIDER (100) -> FLOWS (49) (crossing SSQDEPST entries + exits)
+        // -> CHECK_SETTLE (50) with BOTH pure crossing (`ulog_seq = 0`) and unified `SSQULOG1` (`ANCHOR` + `SEAL`) binding.
+        let e0 = Crossing::value([0xA1, 0xA2, 0xA3, 0xA4], 250);
+        let e1 = Crossing::value([0xA5, 0xA6, 0xA7, 0xA8], 750);
+        let entries = [e0, e1];
+        let x0 = Crossing::value([0xB1, 0xB2, 0xB3, 0xB4], 300);
+        let x1 = Crossing::value([0xC1, 0xC2, 0xC3, 0xC4], 699);
+        let exits = [x0, x1];
+
+        let mut e0_to50 = [0u8; 50];
+        e0_to50[..32].copy_from_slice(&bytes(&e0.to));
+        let mut e1_to50 = [0u8; 50];
+        e1_to50[..32].copy_from_slice(&bytes(&e1.to));
+        let l1_cross_0 = deposit_link(&H, &[0u8; 32], 0, 250, &e0_to50, KIND_VALUE, &[0u8; 32]);
+        let l1_cross_1 = deposit_link(&H, &l1_cross_0, 1, 750, &e1_to50, KIND_VALUE, &[0u8; 32]);
+
+        // Separate `SSQULOG1` chain for zero-lamport `ANCHOR (41)` + `SEAL (84)` — never mutates `l1_cross_1`!
+        let ulog_0 = anchor_log_link(&H, &[0u8; 32], 0, &[1; 32], &[2; 32]);
+        let ulog_1 = seal_log_link(&H, &ulog_0, 1, 0, &[8; 32], &[9; 32], &[4; 32]);
+
+        let qax_bytes = [0x77u8; 32];
+        let qax_words: Dg = core::array::from_fn(|i| u64::from_le_bytes(qax_bytes[8 * i..8 * i + 8].try_into().unwrap()));
+        let e2e_frame = RootPublicFrame {
+            pre_root: [10, 11, 12, 13],
+            post_root: [20, 21, 22, 23],
+            inputs_chain: told_inputs_chain(&entries),
+            exits_root: told_exits_chain(&exits),
+            exits_total: 999,
+            exits_count: 2,
+            roster_or_qax_root: qax_words,
+        };
+        let e2e_words = e2e_frame.to_decider_words(instance, 2, ulog_evidence(&ulog_1, 2));
+        s[136..392].copy_from_slice(word_bytes(&e2e_words));
+
+        let mut e2e_check = [0u64; CHECK_WORDS];
+        take_decider(&H, &decider_prog, &s, &opener, &mut e2e_check).unwrap();
+        let vk_words: [u64; 4] = e2e_check[c::KEY..c::PHASE].try_into().unwrap();
+        let v_exec = crate::semvm::settle::name(&H, &instance, &expected_vk);
+        let vault_pk = [0x55u8; 32];
+        {
+            let b_e2e = crate::semvm::settle::batch(&mut e2e_check).unwrap();
+            assert_eq!(b_e2e.ulog_seq(), 2);
+            assert_eq!(crate::semvm::settle::digest(&b_e2e.ulog_chain()), ulog_1);
+            b_e2e.begin(&vault_pk, 0, 0, &[0u8; 32]);
+            let entry_buf = entries.map(|x| x.to_bytes());
+            let exit_buf = exits.map(|x| x.to_bytes());
+            b_e2e.flows(&H, crate::semvm::settle::DEPOSIT, entry_buf.as_flattened()).unwrap();
+            b_e2e.flows(&H, crate::semvm::settle::EXIT, exit_buf.as_flattened()).unwrap();
+            assert_eq!(crate::semvm::settle::digest(&b_e2e.inbox_chain), l1_cross_1);
+            // Tip match (`v_log_seq = 2`, `matched = ulog_1`) and prefix match (`v_log_seq = 5`, `matched = ulog_1`) both pass.
+            assert_eq!(
+                b_e2e.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 2, Some(&ulog_1), &vk_words, &expected_vk),
+                Ok(false)
+            );
+            assert_eq!(
+                b_e2e.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 5, Some(&ulog_1), &vk_words, &expected_vk),
+                Ok(false)
+            );
+            // Wrong ulog digest or out-of-range ulog_seq must be refused.
+            assert_eq!(
+                b_e2e.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 2, Some(&ulog_0), &vk_words, &expected_vk),
+                Err(crate::semvm::machine::Refused::Flows)
+            );
+            assert_eq!(
+                b_e2e.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 1, Some(&ulog_1), &vk_words, &expected_vk),
+                Err(crate::semvm::machine::Refused::Flows)
+            );
+        }
+        // Pure crossing batch (`ulog_seq = 0`, `ulog_chain = 0`) settles cleanly even when `v_log_seq = 2`!
+        let pure_words = e2e_frame.to_decider_words(instance, 2, [0u64; 6]);
+        s[136..392].copy_from_slice(word_bytes(&pure_words));
+        let mut pure_check = [0u64; CHECK_WORDS];
+        take_decider(&H, &decider_prog, &s, &opener, &mut pure_check).unwrap();
+        {
+            let b_pure = crate::semvm::settle::batch(&mut pure_check).unwrap();
+            b_pure.begin(&vault_pk, 0, 0, &[0u8; 32]);
+            let entry_buf = entries.map(|x| x.to_bytes());
+            let exit_buf = exits.map(|x| x.to_bytes());
+            b_pure.flows(&H, crate::semvm::settle::DEPOSIT, entry_buf.as_flattened()).unwrap();
+            b_pure.flows(&H, crate::semvm::settle::EXIT, exit_buf.as_flattened()).unwrap();
+            assert_eq!(
+                b_pure.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 2, None, &vk_words, &expected_vk),
+                Ok(false)
+            );
+        }
+        // Tampering with s[304..312] (bStmtTotal), lo32(s[296..304]) (bStmtExitsCount), bUlogChain, or bUlogSeq must be refused!
+        for bad_slot in [c::LEN + 0, c::LEN + 8, c::LEN + 9, c::LEN + 10] {
+            let mut tampered = e2e_check;
+            tampered[bad_slot] ^= 1;
+            let b_bad = crate::semvm::settle::batch(&mut tampered).unwrap();
+            assert_eq!(
+                b_bad.check_decider_settle(&H, &v_exec, &qax_bytes, 0, 2, Some(&ulog_1), &vk_words, &expected_vk),
+                Err(crate::semvm::machine::Refused::Flows)
+            );
+        }
     }
 }

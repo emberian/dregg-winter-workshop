@@ -1,16 +1,16 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Vault.NodeProgram
+import SolanaLift.Crank.Program
 import SolanaLift.Asm.Machine
 
 /-!
 # The products of the program in the file
 
-The check is a part of the node's program (`Vault.NodeProgram`). `build_is`: what `build` writes is the program `codes`, and in a machine that has its read-only data the tables are those that a product needs. `product_is`: the function of the product in it leaves the
+`build_is`: what `Crank.build` writes is the program `codes`, and in a machine that has its read-only data the tables are those that a product needs. `product_is`: the function of the product in it leaves the
 product in `GF(2^192)`.
 -/
 
 namespace SolanaLift.Crank
-open Trjitt Trjitt.Sbpf SolanaLift.Asm Dsig.BinField Dsig.Piop SolanaLift.Vault.Node
+open Trjitt Trjitt.Sbpf SolanaLift.Asm Dsig.BinField Dsig.Piop
 
 set_option autoImplicit false
 

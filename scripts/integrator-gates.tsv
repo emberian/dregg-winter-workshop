@@ -423,7 +423,7 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hun
 ssq26-l1-claims	panzk-zkvm	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out::	light	-	-
 ssq-child-ledgers	panzk-zkvm	lib	-	solana_squared::step::child::	light	-	-
-ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture --test-threads=1
+ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	-	--nocapture --test-threads=1
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_finds_out	heavy	-	--nocapture
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	a_dead_committee	heavy	-	--nocapture
@@ -496,19 +496,11 @@ ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_b
 bounded-state	solana-squared-node	lib	-	again::tests core::states::tests	light	-	-
 bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_message	light	-	--nocapture
 bounded-state	panzk-zkvm	lib	-	checked::tests	light	-	-
-ssq-node-on-lean	solana-squared-node	lib	-	vault_program:: l1::tests::a_committee_vault_over_http l1::tests::an_operator_that_is_away l1::tests::a_vault_is_observed_in_one_state	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	solana-squared-node	test:samasika_consensus	-	five_producers a_longer_chain the_stake_certifies two_statements	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	panzk-zkvm	test:solana_squared_e2e	-	a_dead_committee a_frozen_vault proved::	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	panzk-zkvm	test:solana_squared_e2e	-	calls:: staking:: mempool::solana_alone	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	solana-squared-node	lib	-	accounts_and_private_notes_settle_by_proofs	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
-ssq-node-on-lean	solana-squared-node	test:chaos_netsim	-	committees_hand_over crash_and_wal	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
-ssq-node-on-lean	solana-squared-node	test:multi_node_e2e	-	nine_processes producers::one_command_starts	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture --test-threads=1
-ssq-node-on-lean	solana-squared-node	test:multi_node_e2e	-	faults::a_committee_that_shrinks	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture --test-threads=1
+ssq-node-on-lean	solana-squared-node	lib	-	vault_program::	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so LEAN_TRAMPOLINE_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/trampoline.so	--nocapture
 explorer	solana-squared-node	lib	-	explorer:: l1::tests::a_committee_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture
 fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
-ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: claims:: guests:: invoke:: crank:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
+ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: invoke:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	lifecycle:: last_proofs_word	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
 closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	whatever_is_sent_nobody_else_has_less	light	CLOSED_WORLD_ADVERSARY=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-adversary LEAN_NUM_THREADS=6	--ignored --nocapture
 closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	a_check_that_is_missing_is_found	light	CLOSED_WORLD_ADVERSARY=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-adversary LEAN_NUM_THREADS=6	--ignored --nocapture
@@ -648,7 +640,7 @@ ssq-standing	solana-squared-node	test:samasika_consensus	-	standing::the_nodes_s
 ssq-follow	panzk-zkvm	lib	-	solana_squared::step::replay::	light	-	-
 ssq-seats	solana-squared-node	lib	-	seats::tests peers::tests terms::tests front::tests	light	-	--nocapture
 ssq-seats	solana-squared-node	test:multi_node_e2e	-	seats::	heavy	-	--nocapture --test-threads=1
-ssq-follow	solana-squared-node	test:multi_node_e2e	-	follow::	heavy	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
+ssq-follow	solana-squared-node	test:multi_node_e2e	-	follow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
 ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1
 ssq-standing	solana-squared-node	lib	-	core::standing:: a_localnet_has_the_producers	light	-	-
@@ -934,7 +926,7 @@ closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tes
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture
 lean-known-answers	dsig-piop	test:lean_known_answers	-	-	heavy	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6 GATE_GB=1	--ignored --nocapture
 night-web-docs	solana-squared-node	lib	-	markets::tests::the_guide_ the_server_speaks_solanas_json_rpc	light	-	-
-settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	SOLANA_SQUARED_SBF_SO=../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so	--nocapture
+settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
 identity	dregg-id	test:verify_cursor	-	-	light	-	-

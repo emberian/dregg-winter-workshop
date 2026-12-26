@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.NodeProgram
 
-/-! The vault's program for a node's L1 (`SolanaLift.Vault.NodeProgram`) as sBPF, and the opcodes that it has, one a line: `solana-lift-vault-node OUT.so OUT.opcodes`. -/
+/-! The stripped ~22-opcode non-reentrant unified-log vault program (`SolanaLift.Vault.Node`) as sBPF, and its sorted opcodes:
+`solana-lift-vault-node OUT.so OUT.opcodes`. -/
 
 open SolanaLift.Asm SolanaLift.Vault
 

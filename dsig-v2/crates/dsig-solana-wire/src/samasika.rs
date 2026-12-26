@@ -268,6 +268,15 @@ pub fn set_table(vault: &mut [u8], root: &Dg, was: u64, is: u64) -> Option<()> {
     Some(())
 }
 
+/// Raw `u64` stake accounting update for `BOND (37)` / `UNBOND (38)` / `SLASH (40)` / `SHARE (69)` in the stripped
+/// non-reentrant `vault_node.so` (`0` 20-level page-Merkle climb; `V_TABLE` pins `roster_or_qax_root`).
+pub fn set_raw_stake(vault: &mut [u8], roster_or_qax_root: &Dg, was: u64, is: u64) -> Option<u64> {
+    let total = word(vault, V_STAKED).checked_sub(was)?.checked_add(is)?;
+    put(vault, V_TABLE, &crate::ledger_run::bytes(roster_or_qax_root));
+    put(vault, V_STAKED, &total.to_le_bytes());
+    Some(total)
+}
+
 // --- The table ---
 
 /// Levels of the table, and of the part of it that one account holds.

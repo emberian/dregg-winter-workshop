@@ -25,7 +25,13 @@ def opUnbond := 38
 def opRelease := 39
 def opSlash := 40
 def opCertify := 41
+def opAnchor := 41
 def opShare := 69
+
+def ratifyTag : UInt64 := word "SSQRTFY1"
+def anchorPayloadTag : String := "SSQANCH1"
+def anchorSealLen : Nat := 112
+def maxL1AnchorSeats : Nat := 27
 
 /-! ## Layouts -/
 
