@@ -1691,6 +1691,7 @@ impl Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod samasika_properties;
 
     const HERE: [u8; 32] = [7; 32];
 
