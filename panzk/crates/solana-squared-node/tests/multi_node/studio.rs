@@ -37,9 +37,30 @@ fn octets(url: &str) -> Vec<u8> {
 fn seen(n: &Net) -> Book {
     let v = ask("GET", &format!("{}/studio", n.gateway), None).unwrap();
     let book = Book::from_bytes(&octets(&format!("{}/studio/whole", n.gateway))).unwrap();
-    let key = key_of(&unhex(&v["key_hex"]).try_into().unwrap());
+    assert_eq!(v["pieces"], book.records.len());
+    assert_eq!(v["studio_hex"], hex::encode(book.state().commitment()));
+    let a = &v["account"];
+    if a.is_null() {
+        assert!(book.records.is_empty());
+        return book;
+    }
+    // Exactly the two inputs of Pieces.all: the light package in /studio, then
+    // the binary book in /studio/whole. Do not fetch a different account proof.
+    let bytes = unhex(&a["package_hex"]);
+    let anchor = n.m().handoff().unwrap().to_bytes();
+    assert_eq!(light::Package::from_bytes(&bytes).unwrap().to_bytes(), bytes);
+    let checked = light::verify(&anchor, &bytes).unwrap();
+    assert_eq!(checked.seq.0, num(&a["seq"]));
+    assert!(light::verify(&anchor, &bytes[..bytes.len() - 1]).is_err());
+    let opening = ["self", "signer", "one_time", "owner"].into_iter()
+        .find_map(|by| a["escape"][by].as_str()).expect("a directory opening");
+    let opening = hex::decode(opening).unwrap();
+    let mut r = dsig_solana_wire::claim_run::Reader(&opening[1..]);
+    let record = dsig_solana_wire::wind_out::account(&checked.post_state.0, checked.inbox.0, &mut r).unwrap();
+    assert!(r.0.is_empty());
+    assert_eq!(record[0], key_of(&unhex(&v["key_hex"]).try_into().unwrap()));
     let of = oblivious_naming::ledger::state(&unhex(&v["names_hex"]).try_into().unwrap(), &book.state().commitment(), &unhex(&v["doors_hex"]).try_into().unwrap());
-    assert_eq!(n.shown(&key).account.as_vk().unwrap().commitment[..32], of);
+    assert_eq!(record[4], key_of(&of));
     book
 }
 
@@ -52,6 +73,8 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     let made = |k: u64, shown: bool, r: u8| NewPiece::make(&key, &account, k as u8 - 1, &secret(k), shown, &artist.address(r), profile, &[r; 32], [r ^ 0x40; 32]).unwrap();
     let piece = |g: &Given| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()) };
     assert_eq!(ask("GET", &format!("{}/studio", n.gateway), None).unwrap()["account"], Value::Null);
+
+    assert!(seen(&n).records.is_empty());
 
     // Neither knows of the other.
     let given = [made(1, false, 11), made(2, true, 12)].map(|p| Given::New(Box::new(p)));

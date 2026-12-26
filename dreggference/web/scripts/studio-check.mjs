@@ -5,6 +5,7 @@
 //   eve  has no wallet. She looks names up, sees no picture, and checks the proof of the piece and the gallery's file.
 // Every request that leaves ben's and eve's pages is kept. No name that was looked up, and no seed is in any of them.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/studio-check.mjs --site https://HOST [--node https://HOST/play/node] [--shots DIR] [--chrome | --browser webkit|firefox] [--width 390] [--minutes 10]
+// `--gallery-only` checks a live gallery without opening a wallet or posting anything.
 // `--node` is the network that they look at, where the site has several.
 // `--chrome` is the installed Chrome, which has the machine's GPU.
 import assert from "node:assert/strict";
@@ -28,10 +29,14 @@ async function person(who, at, phone = false) {
   const page = await context.newPage(), sent = [];
   // Those of a worker too.
   context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
-  page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
+  page.on("console", m => {
+    // Loopback nodes without onion relays answer the optional discovery probe with 404.
+    if (m.location().url.endsWith("/relays") && m.text().includes("404")) return;
+    if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text() + " " + m.location().url);
+  });
   page.on("pageerror", e => errors.push(who + ": " + e));
   // A site with several networks opens on its first. The names and the studio may be on another.
-  const list = await fetch(SITE + "/networks").then(r => r.json(), () => undefined), has = list?.ok?.find(n => n.network.studio);
+  const list = await fetch(SITE + "/networks").then(r => r.json()).catch(() => undefined), has = list?.ok?.find(n => n.network.studio);
   if (has) { await page.goto(SITE + "/"); await page.evaluate(u => localStorage.setItem("solana2/node", u), SITE + has.at); await page.goto(SITE + "/solana2.svg"); }
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const go = path => page.goto(SITE + "/#/" + path);
@@ -65,6 +70,49 @@ const nowhere = (u, secrets) => { for (const s of secrets) for (const x of [Buff
 const pixels = c => [...c.getContext("2d").getImageData(0, 0, c.width, c.height).data], alike = (a, b) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= 3);
 const looks = u => u.page.locator(".answer tbody tr").evaluateAll(l => l.map(r => [...r.cells].map(c => c.innerText)));
 
+async function gallery({ page, go }) {
+  await go("apps/studio");
+  const wall = page.getByRole("region", { name: "Gallery" });
+  const outcome = wall.locator(".wall li").first().or(wall.getByText("No pieces minted yet.", { exact: true })).or(wall.getByRole("alert"));
+  await outcome.waitFor();
+  assert.equal(await wall.getByRole("alert").count(), 0, await wall.innerText());
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  step("Studio gallery: " + (await outcome.innerText()).split("\n")[0]);
+}
+
+if (process.argv.includes("--gallery-only")) {
+  try {
+    const visitor = await person("visitor", SITE);
+    await gallery(visitor);
+    // Simulate an older gateway with no compact evidence. Keep the live
+    // account opening, batch and book, and require the same visible result.
+    if (await visitor.page.locator(".wall li").count()) {
+      let reconstructed = false;
+      await visitor.page.route("**/studio", async route => {
+        const response = await route.fetch(), json = await response.json();
+        if (json.ok?.account) json.ok.account.package_hex = "";
+        await route.fulfill({ response, json });
+      });
+      visitor.page.on("response", r => { if (r.ok() && /\/light\/batch\/\d+$/.test(r.url())) reconstructed = true; });
+      await visitor.page.reload();
+      await gallery(visitor);
+      assert.ok(reconstructed && await visitor.page.locator(".wall li").count(), "recovered via the batch route");
+    }
+    await visitor.page.unroute("**/studio");
+    await visitor.page.route("**/studio", route => route.fulfill({ json: { ok: { account: null, pieces: 0, room: 16 } } }));
+    await visitor.page.reload();
+    await gallery(visitor);
+    assert.ok(await visitor.page.getByText("No pieces minted yet.", { exact: true }).isVisible());
+    await visitor.page.unroute("**/studio");
+    await visitor.page.route("**/studio", route => route.fulfill({ json: { ok: { account: null, pieces: 1, room: 16 } } }));
+    await visitor.page.reload();
+    await visitor.page.getByRole("region", { name: "Gallery" }).getByRole("alert").waitFor();
+    assert.ok(await visitor.page.getByRole("button", { name: "Open wallet and mint" }).isDisabled());
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+  process.exit(0);
+}
+
 const name = "ana-" + Date.now().toString(36).slice(-6), other = "zed-" + Date.now().toString(36).slice(-6);
 try {
   const [ana, ben, eve] = await Promise.all([person("ana", SITE + "/"), person("ben", SITE + "/"), person("eve", SITE + "/", true)]);
@@ -97,7 +145,7 @@ try {
   await ben.shot("1-saved-ana");
 
   // --- A piece ---
-  await ben.go("apps/studio"); await ben.press("Draw a piece"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
+  await gallery(ben); await ben.press("Draw a piece"); await until("a picture", async () => await ben.page.locator(".kinds canvas").count() === 3);
   await ben.press("Bloom"); await ben.press("Reef"); await ben.page.getByRole("slider").fill("9");
   await ben.page.getByLabel(/^Keep the picture private/).check();
   await ben.press("Show the seed");

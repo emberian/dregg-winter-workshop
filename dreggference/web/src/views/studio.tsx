@@ -63,7 +63,7 @@ async function another(kind: number): Promise<Draft> {
 
 const Swatch = (p: { of: Palette }) => <svg viewBox="0 0 16 1" preserveAspectRatio="none" aria-hidden="true"><For each={p.of.colours.slice(0, 16)}>{(c, i) => <rect x={i()} width="1.05" height="1" fill={"#" + c} />}</For></svg>;
 
-function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; room: () => number | undefined; minted: () => void }) {
+function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; room: () => number | undefined; ready: () => boolean; minted: () => void }) {
   const { session } = p, [draft, setDraft] = createSignal<Draft>(), [before, setBefore] = createSignal<readonly Draft[]>([]), [shown, setShown] = createSignal(true), [open, setOpen] = createSignal(false);
   const [drawn, setDrawn] = createSignal<{ of: Draft; pixels: Uint8Array; traits: number[]; process: string }>(), [small, setSmall] = createSignal<(Uint8Array | undefined)[]>([]), [trouble, setTrouble] = createSignal("");
   const [made, setMade] = createSignal<Proved<{ process: string; proofBytes: number }>>();
@@ -105,11 +105,12 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
   const minted = async () => {
     const d = draft();
     if (!d?.seed.trim()) throw new Error("Enter a seed, or draw another picture.");
+    if (!p.ready()) throw new Error("Check the collection and the connection before minting.");
     if (!session.me()) await session.start("new");
     await session.mint(studio, await secretOf(d), shown(), setMade);
     p.minted();
   };
-  const mine = () => made() && p.all().find(x => x.process === made()!.ok.process), busy = () => mint.state().is === "busy", full = () => p.room() !== undefined && p.all().length >= p.room()!;
+  const mine = () => made() && p.all().find(x => x.mine && x.process === made()!.ok.process), busy = () => mint.state().is === "busy", full = () => p.room() !== undefined && p.all().length >= p.room()!;
   const kind = () => draft()?.kind ?? 0;
   return <>
     <Show when={trouble()}><p class="outcome" data-is="failed" role="alert">{trouble()}</p></Show>
@@ -138,7 +139,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
           <label><input type="radio" name="sees" checked={!shown()} onChange={() => setShown(false)} /><span><strong>Keep the picture private</strong><small>Only the holder can open it.</small></span></label></div>
         </div>
         <Show when={!busy()} fallback={<ol class="progress" role="status"><li data-is={made() ? "done" : "now"}>{made() ? `Proved on this device in ${took(made()!.ms)}` : `Proving on this device, ${count(seconds())} s`}</li><li data-is={made() ? "now" : "later"}>Waiting for the network to take it into a batch</li></ol>}>
-          <button type="button" class="primary big" disabled={!drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
+          <button type="button" class="primary big" disabled={!p.ready() || !drawn() || drawn()!.of !== draft() || full()} onClick={() => void mint.start()}>{session.me() ? "Mint it" : "Open wallet and mint"}</button></Show>
         <Outcome of={mint} />
         <div class="studio-seed">
           <small>Minting is free. <Show when={p.room()}>{n => full() ? "The collection is full." : `${count(n() - p.all().length)} of ${count(n())} places left.`}</Show></small>
@@ -184,6 +185,12 @@ function Programs() {
 // --- The pieces ---
 
 export function Studio(p: { chain: Chain; session: Session; at: string }) {
+  return <Show when={p.chain.runs().studio} fallback={<><h1>Studio</h1><p class="empty">Studio is unavailable on this network.</p></>}>
+    <Collection {...p} />
+  </Show>;
+}
+
+function Collection(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p, [which, setWhich] = createSignal<"all" | "shown" | "mine">("all");
   const [room, setRoom] = createSignal<number>();
   const [query, setQuery] = createSignal(""), [limit, setLimit] = createSignal(12);
@@ -202,6 +209,7 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
     });
   });
   const every = () => all.error ? [] : all.latest ?? [];
+  const writable = () => !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const list = createMemo(() => {
     const q = query().trim().toLowerCase();
     return every().filter(x => (which() === "all" || (which() === "shown" ? x.shown : x.mine)) &&
@@ -219,7 +227,7 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
   const retry = () => <p class="banner" role="alert">Could not read the collection. {all.error && said(all.error)} <button type="button" onClick={() => void refetch()}>Retry</button></p>;
   return <Switch>
     <Match when={head()}><p class="crumbs"><a href="#/apps">Apps</a> / <a href={collection}>Studio</a></p>
-      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
+      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} writable={writable} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
     <Match when={true}>
       <p class="crumbs"><a href="#/apps">Apps</a></p>
       <div class="section-head">
@@ -256,7 +264,7 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
       <section class="gallery" ref={editor} tabindex="-1" aria-label="Draw a piece">
         <h2>Draw a piece</h2>
         <p class="lead">Mint a picture with a public proof of how it was drawn. Your secret seed stays in this browser.</p>
-        <Make chain={chain} session={session} all={every} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
+        <Make chain={chain} session={session} all={every} ready={writable} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
       </section>
       <Programs />
       <details class="settings">
@@ -270,7 +278,7 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
 
 type At = () => Promise<{ instance: string; level: number }>;
 
-function One(p: { chain: Chain; session: Session; of: Held; last: number; changed: () => void }) {
+function One(p: { chain: Chain; session: Session; of: Held; writable: () => boolean; last: number; changed: () => void }) {
   const { chain, session, of } = p, at: At = () => studio.at(chain.node(), chain.network()!), sees = of.shown || of.mine !== null, name = KINDS[of.kind]!;
   const [checked, setChecked] = createSignal<{ proofBytes: number; ms: number }>();
   const check = doing(async () => { setChecked(await studio.provenance(of, chain.node(), await at())); });
@@ -294,7 +302,7 @@ function One(p: { chain: Chain; session: Session; of: Held; last: number; change
         <details class="settings"><summary>What the proof covers</summary>
         <p>The {name} program drew {of.shown ? "this picture" : "the holder’s picture"} from a private seed and settings. The proof reveals neither the artist nor the holder.</p>
         <p class="fine">The artist chooses the seed. The network checks that the same seed and settings have not already been minted with this program. <a href="#/docs/private-programs/an-example-that-uses-it">How minting works</a></p></details></section>
-      <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Give session={session} of={of} changed={p.changed} /></Show>
+      <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Show when={p.writable()}><Give session={session} of={of} changed={p.changed} /></Show></Show>
       <Show when={of.mine && of.shown}><details class="settings"><summary>Check a trait file</summary><Told of={of} at={at} /></details></Show>
       <Show when={account()}>{a => <p class="fine"><a href={objectHref(a())}>Directory account and history</a></p>}</Show>
       <details class="settings">

@@ -6,6 +6,7 @@ import type { Core } from "./core.ts";
 import type { Answer } from "./module.ts";
 import type { Node, NodeStudio } from "./node.ts";
 import type { Network } from "./wallet.ts";
+import { evidence } from "./tape.ts";
 import { hex, unhex } from "./wire.ts";
 
 /** The programs that draw, by their numbers. */
@@ -40,6 +41,31 @@ export interface Runner {
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const LEVELS: Record<string, number> = { everyday80: 0, standard128: 1 };
 
+/** The compact package is part of /studio, never a prefix of /studio/whole.
+ * If its framing is unreadable, the batch route supplies the same fields
+ * separately. Both paths must open this exact account at the stated height. */
+async function directoryState(core: Core, node: Node, anchor: string, at: NodeStudio): Promise<string> {
+  const a = at.account!;
+  const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
+  if (!opening || !a.seq || !/^\d{1,20}$/.test(a.seq)) throw new Error("The node did not show the studio’s account and batch.");
+  const verify = (bytes: Uint8Array) => {
+    const shown = core.call<{ seq: string; commitment: string | null }>(
+      { verifyAccount: { anchor, account: { address: at.key_hex, opening, held: null } } }, bytes);
+    if (shown.seq !== a.seq || !shown.commitment) throw new Error("The studio’s account does not match this batch.");
+    return shown.commitment.slice(0, 64);
+  };
+  try {
+    return verify(unhex(a.package_hex));
+  } catch {
+    // A different release may not supply a readable compact package.
+    // Rebuild it from independent fields, never from an unchecked root.
+    try { return verify(evidence(await node.batch(BigInt(a.seq))).package); }
+    catch (cause) {
+      throw new Error("The wallet could not verify the studio’s batch. Reload to get the latest wallet or check the node version.", { cause });
+    }
+  }
+}
+
 export class Pieces {
   readonly run: Runner;
   /** The most pieces that the network keeps, once it was asked. */
@@ -69,14 +95,18 @@ export class Pieces {
       try {
         const at: NodeStudio = await node.studio(), a = at.account;
         this.room = at.room;
-        // Where nobody has a name or a piece there is no account, which nothing proves.
-        if (a === null) { this.#whole = undefined; return []; }
-        const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
-        if (!opening) throw new Error("The node does not open the studio's account.");
-        const state = core.call<{ commitment: string | null }>({ verifyAccount: { anchor: n.anchor, account: { address: at.key_hex, opening, held: null } } }, unhex(a.package_hex)).commitment?.slice(0, 64) ?? "";
-        if (this.#whole?.state === state) return this.#whole.all;
+        // kept_proof is null until the shared directory is touched. Even an
+        // empty studio has a proof once somebody registers a name.
+        if (a === null) {
+          if (at.pieces !== 0) throw new Error("The node lists pieces without showing their account.");
+          this.#whole = undefined;
+          return [];
+        }
+        const state = await directoryState(core, node, n.anchor, at);
+        if (this.#whole?.state === state && this.#whole.all.length === at.pieces) return this.#whole.all;
         const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state } };
         const all = (await this.run.ask<Piece[]>({ request, blob: bytes })).ok;
+        if (all.length !== at.pieces) throw new Error("The piece count changed while reading the collection.");
         this.#whole = { state, bytes, request, all };
         return all;
       } catch (e) { if (tries === 3) throw e; await new Promise(r => setTimeout(r, 400)); }
