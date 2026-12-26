@@ -376,3 +376,12 @@ name = "zklean-bench-export"
 srcDir = "../benchmarks/zklean_reproducible"
 root = "ExportLean4"
 supportInterpreter = true
+
+# The static-block theorem imports the existing RV decoder and compiled runner.
+# Only their machine-level dependencies are needed here.
+[[lean_lib]]
+name = "RvMachine"
+srcDir = "../../rvlift/lean"
+roots = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode",
+  "RvLift.Isa.Decode16", "RvLift.Isa.Sem", "RvLift.Isa.Exec", "RvLift.Isa.StepLemmas",
+  "RvLift.Run.Word", "RvLift.Run.Mem", "RvLift.Run.Machine", "RvLift.Arx.Bits"]
