@@ -712,17 +712,38 @@ pub fn asked(family: Family) -> Vec<Scenario> {
 /// A seed gives the same scenario every time, and a night of them has everything there is to draw, some storms with hardly anything in them and some where everybody goes down at once.
 #[test]
 fn every_kind_of_step_is_drawn() {
+    // Keep the expected draws and the exhaustive match together. A new Step must say which networks draw it.
+    macro_rules! coverage {
+        ($($both:ident),+; $($committee:ident),+) => {
+            fn kind(step: &Step) -> &'static str {
+                match step {
+                    $(Step::$both { .. } => stringify!($both),)+
+                    $(Step::$committee { .. } => stringify!($committee),)+
+                }
+            }
+            fn counts(family: Family) -> BTreeMap<&'static str, usize> {
+                let mut counts = BTreeMap::from([$( (stringify!($both), 0) ),+]);
+                if family == Family::Committee {
+                    counts.extend([$( (stringify!($committee), 0) ),+]);
+                }
+                counts
+            }
+        };
+    }
+    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Deposit, Down, Wall, Slow, Net, L1, Behind; Gone, Dies, Rival);
+
     for family in [Family::Committee, Family::Producers] {
         let all: Vec<Scenario> = (0..2_000).map(|n| Scenario::draw(n, family)).collect();
         assert!(all[7] == Scenario::draw(7, family) && all[7] == serde_json::from_str(&serde_json::to_string(&all[7]).unwrap()).unwrap());
         assert!(all.iter().all(|s| s.steps.is_sorted_by_key(|s| s.0) && s.steps.iter().all(|t| t.0 < s.storm)));
-        let mut kinds = BTreeMap::<String, usize>::new();
+        let mut kinds = counts(family);
         for s in &all {
-            let names: BTreeSet<String> = s.steps.iter().map(|t| format!("{:?}", t.1).split(['(', ' ']).next().unwrap().to_string()).collect();
-            names.into_iter().for_each(|n| *kinds.entry(n).or_default() += 1);
+            let drawn: BTreeSet<_> = s.steps.iter().map(|(_, step)| kind(step)).collect();
+            for name in drawn {
+                *kinds.get_mut(name).unwrap_or_else(|| panic!("{family:?} drew {name} in seed {}", s.seed)) += 1;
+            }
         }
-        let want = if family == Family::Committee { 17 } else { 14 };
-        assert!(kinds.len() == want && kinds.values().all(|n| *n >= 200), "{kinds:?}");
+        assert!(kinds.values().all(|n| *n >= 200), "{family:?}: {kinds:?}");
         let has = |of: &dyn Fn(&Scenario) -> bool| all.iter().filter(|s| of(s)).count();
         let downs = |s: &Scenario, of: &dyn Fn(usize, u64) -> bool| s.steps.iter().any(|t| matches!(&t.1, Step::Down { who, ms, .. } if of(who.len(), *ms)));
         let everybody = has(&|s| downs(s, &|n, _| n == s.kind.nodes().len()));
