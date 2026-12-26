@@ -226,7 +226,7 @@ impl World {
             pre_root: s.state_root,
             post_root,
             next_committee_or_enc_update: [0; 32],
-            exits_merkle_root: if exits.is_empty() { [0; 32] } else { v::exit_v3_root(&H, vault.as_array(), s.batch_seq, exits) },
+            exits_merkle_root: v::exit_v3_root(&H, vault.as_array(), exits),
             exits_count: exits.len() as u32,
             exits_sol_total: exits.iter().map(|e| e.amount).sum(),
             proved_committee_root: s.committee_root,
@@ -261,7 +261,7 @@ impl World {
     }
     /// The trampoline's claim of exit `index` of the batch, which calls `call` from `from`.
     fn claim(&self, batch: u64, outbox: Address, exits: &[v::ExitV3], index: usize, from: &[u8; 32], call: &[u8]) -> (Vec<AccountMeta>, Vec<u8>) {
-        let (_, path) = v::exit_v3_proof(&H, self.vault.as_array(), batch, exits, index);
+        let (_, path) = v::exit_v3_proof(&H, self.vault.as_array(), exits, index);
         let claim = v::encode_claim_exit_v3(batch, index as u64, &exits[index], &path);
         let pda = self.at(&[v::TRAMPOLINE_SEED, self.vault.as_ref()], &TRAMPOLINE);
         let to = Address::new_from_array(exits[index].recipient);
