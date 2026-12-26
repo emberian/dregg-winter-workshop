@@ -4764,17 +4764,24 @@ mod tests {
         w
     }
 
+    // SHA-256 of the complete fixed-seed wire outputs of the borrowed-table prover
+    // before 2f4481c28. Verification alone would miss a change in retry coin order.
+    fn assert_borrowed_wire(wire: &[u8], digest: &str) {
+        assert_eq!(dsig_realcrypto::sha256::sha256(wire).as_slice(), dsig_realcrypto::hex(digest));
+    }
+
     #[test]
     fn slab_circuit_all_coprocessors_prove_and_verify_in_every_mode() {
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
         let (pub_io, w) = kat_witness();
-        for profile in [
-            BinZkProfile::Everyday80,
-            BinZkProfile::Standard128,
+        for (profile, digest) in [
+            (BinZkProfile::Everyday80, "fe3e854936bbae6710ab3ceb3f344b9301963b5c0d8f01be488285107756cf61"),
+            (BinZkProfile::Standard128, "36e933cb989e294fec3b99811a9171cfbdaefd7cc57df60d1e32bdda0feaa4a1"),
         ] {
             let mut rng = XofRng::from_seed([0x5C ^ profile.id(); 32]);
             let proof = prove_slab_circuit(&c, &pub_io, &w, b"ctx", profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
             let wire = proof.to_wire_bytes();
+            assert_borrowed_wire(&wire, digest);
             assert_eq!(SlabCircuitProof::from_wire_bytes(&wire), Ok(proof.clone()));
             let mut trailing = wire.clone();
             trailing.push(0);
@@ -4844,9 +4851,9 @@ mod tests {
         let items: Vec<SlabBatchItem<'_>> =
             contexts.iter().map(|ctx| SlabBatchItem { circuit: &c, pub_io: &pub_io, context: ctx }).collect();
         let witnesses: Vec<&[u64]> = vec![w.as_slice(); 3];
-        for profile in [
-            BinZkProfile::Everyday80,
-            BinZkProfile::Standard128,
+        for (profile, digest) in [
+            (BinZkProfile::Everyday80, "1736b65c3ced0ea7a2f3532d9567a44aff5c2926e69e4fa39e5a5fd59290279a"),
+            (BinZkProfile::Standard128, "0ffe4cd84d3498c5f047a36e99e725ed54c44562157aae0fb9f734773c378b4c"),
         ] {
             let mut rng = XofRng::from_seed([0xB7 ^ profile.id(); 32]);
             if profile == BinZkProfile::Everyday80 {
@@ -4855,6 +4862,7 @@ mod tests {
             let proof = prove_slab_circuit_batch(&items, &witnesses, profile, dsig_binfield::Destination::Offchain, &mut rng).unwrap();
             assert_eq!(proof.members.len(), 3);
             let wire = proof.to_wire_bytes();
+            assert_borrowed_wire(&wire, digest);
             assert_eq!(SlabBatchProof::from_wire_bytes(&wire), Ok(proof.clone()));
             let mut trailing = wire.clone();
             trailing.push(0);
@@ -4956,6 +4964,7 @@ mod tests {
             &mut rng,
         )
         .unwrap();
+        assert_borrowed_wire(&proof.to_wire_bytes(), "4ebd4402bc69ae34de7121f8096c36f7ba39e6caaa78cf0bcd235c6460ea54c0");
         assert_eq!(
             verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, dsig_binfield::Destination::Offchain, &proof),
             Ok(())
@@ -4985,6 +4994,10 @@ mod tests {
         assert_eq!(roots.len(), 3);
         assert!(roots.windows(2).all(|r| r[0] != r[1]));
         assert_eq!(roots[2], proof.opening.commitment_root());
+        assert_borrowed_wire(
+            &[proof.to_wire_bytes(), linked.to_bytes()].concat(),
+            "3e51e0aeca26e68fe8ca575d4241c56999ee02774d7ebe40f1dbb510da1bbe23",
+        );
         verify_slab_circuit_linked(&c, &io, b"linked", profile, dest, &proof, &linked, |plan| {
             Ok::<_, ()>(link(plan))
         }).unwrap().unwrap();
@@ -5120,6 +5133,7 @@ mod tests {
         changed.and_proof.tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt192::ONE);
         assert!(verify_slab_circuit_at(&c, &io, b"f192", profile, dest, &changed).is_err());
         let bytes192 = p192.to_bytes();
+        assert_borrowed_wire(&bytes192, "56c91517659ecc70e11154f6676fac951a4d701138361f75d52f7835e1c02f96");
         assert_eq!(SlabCircuitProof::<BinExt192>::decode(&bytes192), Some(p192.clone()));
 
         let p320 = prove_slab_circuit(&c, &io, &w, b"f192", profile, dest, &mut XofRng::from_seed([0x19; 32])).unwrap();

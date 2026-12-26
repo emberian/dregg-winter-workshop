@@ -1536,6 +1536,11 @@ mod tests {
 
     #[test]
     fn owned_table_replays_only_the_fill_across_retries() {
+        check_owned_table::<BinExt>();
+        check_owned_table::<dsig_binfield::BinExt192>();
+    }
+
+    fn check_owned_table<E: MulField>() {
         let layout = Layout::new(&[("a", 10)]).unwrap();
         let shapes = [vec![vec![2usize; 4]]];
         let (profile, choice) = (BinZkProfile::Everyday80, PlanChoice::Table(Destination::Offchain));
@@ -1545,28 +1550,31 @@ mod tests {
         let mut data = vec![0; layout.words()];
         reference.fill_words(&mut data[..16]);
         let filled = core::cell::Cell::new(core::ptr::null());
+        let fills = core::cell::Cell::new(0);
         let table = replay_table(&mut rng, |r| {
             let mut words = vec![0; layout.words()];
             r.fill_words(&mut words[..16]);
             filled.set(words.as_ptr());
+            fills.set(fills.get() + 1);
             Ok::<_, ()>(words)
         }).unwrap();
         let mut last = None;
-        for _ in 0..3 {
+        for attempt in 1..=3 {
             let mut a = BinTranscript::new(b"retry");
             let mut b = a.clone();
-            let owned = ZkSlabProver::commit_uniform_owned(
+            let owned = ZkSlabProver::<E>::commit_uniform_owned_at(
                 layout.clone(), table(), &table, &shapes, b"s", profile, &choice, &mut rng, &mut a,
             ).unwrap();
-            let borrowed = ZkSlabProver::commit_uniform(
+            let borrowed = ZkSlabProver::<E>::commit_uniform_at(
                 layout.clone(), &data, &shapes, b"s", profile, &choice, &mut reference, &mut b,
             ).unwrap();
+            assert_eq!(fills.get(), attempt, "one fill per small-table attempt");
             assert_eq!(owned.data_words.as_ptr(), filled.get());
             assert_eq!(&*owned.data_words, &data[..]);
             assert_eq!(owned.commitment_root(), borrowed.commitment_root());
             assert_eq!(owned.bank.values, borrowed.bank.values);
             assert_eq!(rng.position(), reference.position());
-            assert_eq!(a.challenge_ext(), b.challenge_ext());
+            assert_eq!(a.challenge_field::<E>(), b.challenge_field::<E>());
             assert_ne!(last.replace(owned.commitment_root()), Some(owned.commitment_root()));
         }
     }
