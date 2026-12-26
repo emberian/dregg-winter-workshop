@@ -20,6 +20,7 @@ mkdir -p "$OUT" "$WEB/public/gate"
 rm -f "$OUT/COMMIT"
 OF="$(node scripts/commit.mjs --modules)"
 bash wallet-ext/wallet-wasm/build.sh "$OUT"
+node scripts/wallet-calls-check.mjs "$OUT/wallet.wasm"
 bash ../../panzk/scripts/build_passkey_wasm.sh "$DEST_ROOT/panzk/docs/panzk_passkey.wasm"
 for module in prover credentials names art; do bash wallet-ext/module.sh "$module" "$OUT" threads; done
 cargo build --release --locked -j"${CARGO_BUILD_JOBS:-4}" --target wasm32-unknown-unknown --manifest-path action-gate-wasm/Cargo.toml

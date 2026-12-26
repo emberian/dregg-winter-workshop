@@ -19,7 +19,7 @@ each published byte is one the header commits to. Accounts are opened under the 
 
 ## Run it
 
-Start in the repository root with Node.js 22.12 or newer, npm, rustup, the repository's
+Start in the repository root with Node.js 22.18 or newer, npm, rustup, the repository's
 Lean toolchains and Binaryen 133 (`wasm-opt` and `wasm-metadce`) on PATH.
 The wallet builds its standard library with immediate abort. The other modules use
 the repository's Rust toolchain.

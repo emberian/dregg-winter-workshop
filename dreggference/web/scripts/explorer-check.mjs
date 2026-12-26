@@ -75,7 +75,7 @@ async function visit(name, viewport) {
   say(name + ": an idle page keeps still");
 
   await go("network/moves", "Transfers"); await page.getByRole("region", { name: "Deposits and withdrawals" }).locator("tbody tr").first().waitFor(); await fits("moves");
-  await go("network/vault", "Vault"); await panel("If the network stops").getByText("Freeze the vault").waitFor(); await fits("vault");
+  await go("network/vault", "Vault"); await panel("If the network stops").getByText("Freeze the vault", { exact: true }).waitFor(); await fits("vault");
   say(name + ": deposits, payouts and the vault");
 
   // An address from the public index and a global search open the same object.
