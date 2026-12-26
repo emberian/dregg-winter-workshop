@@ -13,7 +13,7 @@ pub enum Party {
     Evm { chain_id: u64, address: [u8; 20] },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Asset {
     Sol,
     /// A mint of SPL Token or Token-2022.

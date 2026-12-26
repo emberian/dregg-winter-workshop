@@ -2,6 +2,8 @@
 //! The state of a wallet, and the floor under what it holds: of each asset, what left in the last window and every
 //! allowance still live are together within a cap.
 
+use std::collections::HashMap;
+
 use crate::effect::{Asset, Party, SemanticEffect};
 use crate::policy::{AssetLimit, Charter, Keys, Limits};
 use crate::recovery::Seat;
@@ -42,6 +44,50 @@ pub struct Grant {
     pub spender: Party,
     pub left: u128,
     pub redeemable_until: u64,
+}
+
+/// An allowance remains exposed until it is pulled or revoked. Its signature
+/// deadline only affects revocation.
+fn exposure_rows<'a>(clock: u64, window: u64, log: &'a [Outflow], grants: &'a [Grant]) -> impl Iterator<Item = (Asset, u128)> + 'a {
+    let recent = log.iter().filter(move |o| clock < o.time.saturating_add(window)).map(|o| (o.asset, o.amount));
+    recent.chain(grants.iter().map(|g| (g.asset, g.left)))
+}
+
+/// Keep overflow local to an asset. A later asset can overflow even when
+/// an earlier one must first be refused for its cap or its absence.
+struct Exposures {
+    order: Vec<Asset>,
+    totals: HashMap<Asset, Option<u128>>,
+}
+
+impl Exposures {
+    fn new(rows: impl Iterator<Item = (Asset, u128)>) -> Self {
+        let mut order = Vec::new();
+        let mut totals = HashMap::new();
+        for (asset, amount) in rows {
+            let total = totals.entry(asset).or_insert_with(|| {
+                order.push(asset);
+                Some(0u128)
+            });
+            *total = total.and_then(|sum| sum.checked_add(amount));
+        }
+        Self { order, totals }
+    }
+
+    fn get(&self, asset: &Asset) -> Result<u128, Refusal> {
+        self.totals.get(asset).copied().unwrap_or(Some(0)).ok_or(Refusal::Overflow)
+    }
+
+    fn check(&self, caps: &HashMap<Asset, u128>) -> Result<(), Refusal> {
+        for asset in &self.order {
+            let got = self.get(asset)?;
+            let cap = *caps.get(asset).ok_or(Refusal::UnlistedAsset)?;
+            if got > cap {
+                return Err(Refusal::WindowCap { got, cap });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An exit the cold gate asked for without witnesses.
@@ -171,9 +217,10 @@ impl State {
 
     /// Of `asset`: what left in the window that ends now, and what allowances may still take.
     pub fn exposure(&self, window: u64, asset: &Asset) -> Result<u128, Refusal> {
-        let recent = self.log.iter().filter(|o| o.asset == *asset && self.clock < o.time.saturating_add(window)).map(|o| o.amount);
-        let live = self.grants.iter().filter(|g| g.asset == *asset).map(|g| g.left);
-        recent.chain(live).try_fold(0u128, |a, b| a.checked_add(b)).ok_or(Refusal::Overflow)
+        exposure_rows(self.clock, window, &self.log, &self.grants)
+            .filter(|(a, _)| a == asset)
+            .try_fold(0u128, |sum, (_, amount)| sum.checked_add(amount))
+            .ok_or(Refusal::Overflow)
     }
 
     fn charge(&mut self, asset: Asset, amount: u128) -> Result<(), Refusal> {
@@ -277,11 +324,17 @@ impl State {
                 SemanticEffect::Call { contract, .. } => pinned(contract)?,
             }
         }
+        // A single-asset spend needs no index.
+        let totals = (used.len() > 1).then(|| Exposures::new(exposure_rows(self.clock, charter.window, &self.log, &self.grants)));
         for (l, amount, new) in &used {
             if hot && *amount > l.tx_cap {
                 return Err(Refusal::TxCap { got: *amount, cap: l.tx_cap });
             }
-            let (got, cap) = (self.exposure(charter.window, &l.asset)?, if hot { l.hot_cap } else { l.cap });
+            let got = match &totals {
+                Some(totals) => totals.get(&l.asset)?,
+                None => self.exposure(charter.window, &l.asset)?,
+            };
+            let cap = if hot { l.hot_cap } else { l.cap };
             if *new && got > cap {
                 return Err(Refusal::WindowCap { got, cap });
             }
@@ -301,23 +354,57 @@ impl State {
     }
 
     /// New limits, which cover what is exposed already.
-    pub(crate) fn set_limits(&mut self, charter: &Charter, limits: Limits) -> Result<(), Refusal> {
-        limits.validate()?;
+    pub(crate) fn set_limits(&mut self, charter: &Charter, limits: &Limits) -> Result<(), Refusal> {
+        let caps = limits.checked_caps()?;
+        let totals = Exposures::new(exposure_rows(self.clock, charter.window, &self.log, &self.grants));
+        totals.check(&caps)?;
         self.prune(charter.window);
-        for a in self.log.iter().map(|o| o.asset).chain(self.grants.iter().map(|g| g.asset)) {
-            let (got, cap) = (self.exposure(charter.window, &a)?, limits.asset(&a)?.cap);
-            if got > cap {
-                return Err(Refusal::WindowCap { got, cap });
-            }
-        }
-        (self.limits, self.high_water) = (limits, 0);
+        (self.limits, self.high_water) = (limits.clone(), 0);
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ceil_bps_floor;
+    use super::*;
+
+    #[test]
+    fn exposure_checks_in_first_seen_order_after_expiry() {
+        let (a, b, c) = (Asset::EvmNative(2), Asset::Sol, Asset::Spl([4; 32]));
+        let log = [
+            Outflow { time: 5, asset: c, amount: u128::MAX },
+            Outflow { time: 6, asset: a, amount: 4 },
+            Outflow { time: 7, asset: b, amount: u128::MAX },
+            Outflow { time: 8, asset: a, amount: 3 },
+        ];
+        let grant = |asset, left| Grant { asset, source: Party::Solana([1; 32]), spender: Party::Solana([2; 32]), left, redeemable_until: 5 };
+        let grants = [grant(b, 1), grant(a, 6), grant(c, 0)];
+        let totals = Exposures::new(exposure_rows(10, 5, &log, &grants));
+        assert_eq!(totals.order, [a, b, c]);
+        assert_eq!(totals.get(&c), Ok(0));
+        assert_eq!(totals.check(&HashMap::new()), Err(Refusal::UnlistedAsset));
+        assert_eq!(totals.check(&HashMap::from([(a, 12)])), Err(Refusal::WindowCap { got: 13, cap: 12 }));
+        assert_eq!(totals.check(&HashMap::from([(a, 13)])), Err(Refusal::Overflow));
+        let totals = Exposures::new(exposure_rows(10, 5, &log, &grants[1..]));
+        let mut caps = HashMap::from([(a, 13), (b, u128::MAX)]);
+        assert_eq!(totals.check(&caps), Err(Refusal::UnlistedAsset));
+        caps.insert(c, 0);
+        assert_eq!(totals.check(&caps), Ok(()));
+    }
+
+    #[test]
+    fn exposure_visits_each_row_once_across_many_assets() {
+        let mut visits = 0;
+        let totals = Exposures::new((0..8192).map(|i| {
+            visits += 1;
+            (Asset::EvmNative(i % 1024), u128::from(i))
+        }));
+        assert_eq!(visits, 8192);
+        assert_eq!(totals.order.len(), 1024);
+        for i in 0..1024 {
+            assert_eq!(totals.get(&Asset::EvmNative(i)), Ok(u128::from(8 * i + 28 * 1024)));
+        }
+    }
 
     #[test]
     fn a_floor_rounds_up_and_does_not_overflow() {

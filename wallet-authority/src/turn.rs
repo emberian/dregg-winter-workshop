@@ -320,7 +320,7 @@ impl State {
                         effects = p.decode(charter, &self.limits, self.clock)?;
                         self.spend(charter, Tier::Cold, &effects, None)?;
                     }
-                    ColdAct::SetLimits(l) => self.set_limits(charter, l.clone())?,
+                    ColdAct::SetLimits(l) => self.set_limits(charter, l)?,
                     ColdAct::Unfreeze => self.frozen_until = 0,
                     ColdAct::Exit(p) => {
                         self.exit = None;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a wallet is made with ([`Charter`]), who operates it ([`Keys`]) and how much may leave ([`Limits`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use panzk_zkvm::solana_squared::guarded_wallet::Policy as Recovery;
 use pqtr_sched::Commitment;
@@ -227,10 +227,16 @@ impl Limits {
     }
 
     pub fn validate(&self) -> Result<(), Refusal> {
-        if self.assets.iter().map(|l| l.asset).collect::<BTreeSet<_>>().len() != self.assets.len() {
+        self.checked_caps().map(|_| ())
+    }
+
+    /// Reuse the asset index built for duplicate detection when checking a limit change.
+    pub(crate) fn checked_caps(&self) -> Result<HashMap<Asset, u128>, Refusal> {
+        let caps: HashMap<_, _> = self.assets.iter().map(|l| (l.asset, l.cap)).collect();
+        if caps.len() != self.assets.len() {
             return Err(Refusal::Limits("an asset twice"));
         }
-        if self.token_accounts.iter().map(|a| a.address).collect::<BTreeSet<_>>().len() != self.token_accounts.len() {
+        if self.token_accounts.iter().map(|a| a.address).collect::<HashSet<_>>().len() != self.token_accounts.len() {
             return Err(Refusal::Limits("a token account twice"));
         }
         if self.assets.iter().any(|l| l.hot_cap > l.cap || l.tx_cap > l.hot_cap || l.decimals > 38) {
@@ -240,7 +246,8 @@ impl Limits {
             return Err(Refusal::Limits("more than all of it"));
         }
         self.amms.iter().try_for_each(SolanaAmm::validate)?;
-        self.calls.iter().try_for_each(EvmCall::validate)
+        self.calls.iter().try_for_each(EvmCall::validate)?;
+        Ok(caps)
     }
 
     pub fn digest(&self) -> Digest {
