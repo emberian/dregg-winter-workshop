@@ -1084,7 +1084,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
-        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_)
+        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::PrivateStep(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_)
         | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
@@ -2345,6 +2345,10 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "markets_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "reverse_order_tests.rs"]
+mod reverse_order_tests;
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "venues_e2e_tests.rs"]

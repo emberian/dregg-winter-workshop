@@ -147,10 +147,12 @@ const KINDS: [&str; 17] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 28] = [
+const NOT_HERE: [(&str, &str); 30] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
+    ("reverse_order_fund", "send the order to a node of the network"),
+    ("reverse_order_settle", "send the evidence to a node of the network"),
     ("kernel_bounty_create", "send the contract to a node of the network"),
     ("kernel_bounty_fund", "send funding to a node of the network"),
     ("kernel_bounty_pay", "send the payment to a node of the network"),

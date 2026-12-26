@@ -105,6 +105,7 @@ use super::qwen_gate::{self, GateKey, GateLeg, Opening, Screens};
 use super::private_l3::{self, PrivateLeg};
 use super::scoring_dealer::{DealerKey, ScoringDealerLeg};
 use super::note_box::NoteBox;
+use super::reverse_order::ReverseLeg;
 use super::shielded_amm::{HidingKey, HidingLeg, ShieldedKey, ShieldedLeg, hiding::HidingAccounts};
 use super::shielded_dispatch::{CellKey, CellLeg};
 use super::step::claims::{ClaimBundle, discharge};
@@ -343,6 +344,8 @@ pub enum VkDesc {
     HidingShielded(HidingKey),
     /// An account whose lamports go into one note and nowhere else.
     NoteBox,
+    /// An order whose lamports are for a payment on an EVM chain. Its terms are in the account's commitment.
+    ReverseOrder,
     Collection(CollectionKey),
     /// A child ledger of private programs, by its [`StepChain::code`].
     PrivateStep(Digest),
@@ -396,6 +399,7 @@ impl VkDesc {
             VkDesc::Shielded(key) => key.digest(),
             VkDesc::HidingShielded(key) => key.digest(),
             VkDesc::NoteBox => super::note_box::note_box_digest(),
+            VkDesc::ReverseOrder => super::reverse_order::reverse_order_digest(),
             VkDesc::Collection(key) => key.digest(),
             VkDesc::PrivateStep(chain) => private_l3::vk_digest(chain),
             VkDesc::Child(code) => code.digest(),
@@ -437,6 +441,7 @@ impl VkDesc {
             | VkDesc::Shielded(_)
             | VkDesc::HidingShielded(_)
             | VkDesc::NoteBox
+            | VkDesc::ReverseOrder
             | VkDesc::Collection(_)
             | VkDesc::Lane(_)
             | VkDesc::Book
@@ -579,6 +584,8 @@ pub enum Proof {
     HidingShielded(Box<HidingLeg>),
     /// The leg of a [`NoteBox`], by the note that the same transaction makes.
     NoteBox(NoteBox),
+    /// The leg of an order for a payment on an EVM chain, by what that chain's final state shows.
+    ReverseOrder(Box<ReverseLeg>),
     /// A mint or a move of a collection of generative pieces.
     Collection(Box<CollectionLeg>),
     /// A batch of a child ledger of private programs.
@@ -2026,6 +2033,9 @@ impl Backend<Proof> for Verifier<'_> {
                 self.step_ledger().and_then(|of| super::note_box::verify_shield(p, &of.instance(), st, &self.orders, of.profile))
             }
             Proof::NoteBox(b) if self.name(&super::note_box::note_box_digest()) == *vk => self.step_ledger().and_then(|_| b.verify(st, &self.orders)),
+            Proof::ReverseOrder(p) if self.name(&super::reverse_order::reverse_order_digest()) == *vk => {
+                self.step_ledger().and_then(|of| p.verify(&of.instance(), st, &self.world.seen, &self.orders))
+            }
             Proof::Collection(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.verify(&|d| self.name(d), st, of.profile))
             }

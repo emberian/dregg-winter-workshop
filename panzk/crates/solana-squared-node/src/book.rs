@@ -71,6 +71,7 @@ use panzk_zkvm::solana_squared::flow_curve::reconstruct_excess_demand;
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, FlowLadder, KeeperFillCap, clearing_tick};
 use panzk_zkvm::solana_squared::flow_settle::SelfTerms;
 use panzk_zkvm::solana_squared::note_box::NoteBox;
+use panzk_zkvm::solana_squared::reverse_order::{self, ReverseLeg};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::private_l3::{self, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::Bucket;
@@ -2024,7 +2025,8 @@ pub fn intent_of(a: &MempoolAction) -> Option<Hash> {
 
 /// The nullifiers of a spend of shielded notes.
 pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
-    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }) = a
+    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }
+    | MempoolAction::ReverseOrderFund { pays: markets::NotePays { spend_wire_hex: x, .. }, .. }) = a
     else {
         return None;
     };
@@ -2456,6 +2458,87 @@ impl Work {
         Ok(json!({ "commitment": hex::encode(b.note) }))
     }
 
+    /// Lock what the terms say out of a shielded note, in the account that the terms name.
+    fn reverse_fund(&mut self, env: &Env, terms: reverse_order::Terms, salt: Root, pays: &markets::NotePays, fee: u64) -> Result<Value, String> {
+        terms.fits()?;
+        let notes = env.pool.as_ref().ok_or("no shielded account")?.notes;
+        if terms.notes != notes {
+            return Err("a refund into another account than this network's notes".into());
+        }
+        // Without the chain's blocks there would be no way out for these lamports.
+        let chain = crate::cohort_feeds::Chain::Ethereum(terms.chain_id);
+        if !env.markets.as_ref().is_some_and(|m| m.chains.follows(&chain)) {
+            return Err(crate::chains::Refused::NotFollowed(chain).into());
+        }
+        let l = ReverseLeg { terms, action: reverse_order::Move::Fund };
+        let ([open, funded], gain) = l.moves()?;
+        let out = terms.lamports.checked_add(fee).filter(|n| *n < LIMIT).ok_or("an amount")?;
+        let at = terms.address();
+        if self.batch.ledger().get(&at).and_then(Account::as_vk).is_none() {
+            self.register(reverse_order::reverse_order_vk());
+            self.batch.create(reverse_order::reverse_order_vk(), None, open, 0).map_err(why)?;
+        }
+        if vk_account(self.batch.ledger(), &at)?.commitment != wide(&open) {
+            return Err("the order was funded before".into());
+        }
+        let (com, proof) = self.from_note(env, pays, out, salt, Opening { exits: vec![], keys: vec![notes, at] })?;
+        let legs = vec![leg(notes, com, -signed(out)?, (NATIVE, 0), Auth::Claimed), leg(at, funded, gain, (NATIVE, 0), Auth::Claimed)];
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![proof, Proof::ReverseOrder(Box::new(l))])?;
+        Ok(json!({ "address_hex": hex::encode(address_of(&at)), "order_hex": hex::encode(terms.order(&env.inst)) }))
+    }
+
+    /// Settle an order by what the other chain's final blocks show.
+    fn reverse_settle(&mut self, env: &Env, l: ReverseLeg, refund: Option<&PaidNote>, record: Option<&ShieldedRecordWire>) -> Result<Value, String> {
+        let t = l.terms;
+        let ([funded, closed], gain) = l.moves()?;
+        let at = t.address();
+        if vk_account(self.batch.ledger(), &at)?.commitment != wide(&funded) {
+            return Err("the order is not funded, or settled before".into());
+        }
+        l.shows(&env.inst, &env.world.seen)?;
+        let theirs = leg(at, closed, gain, (NATIVE, 0), Auth::Claimed);
+        let n = t.pays().ok_or("an amount")?;
+        match &l.action {
+            reverse_order::Move::Fund => Err("an order is funded out of a note".into()),
+            reverse_order::Move::Paid { claimant, salt, .. } => {
+                if refund.is_some() || record.is_some() {
+                    return Err("a payment that has a refund with it".into());
+                }
+                let (salt, to) = (*salt, *claimant);
+                let t = Transaction { salt, legs: vec![theirs], exits: vec![Crossing::value(key_of(&to), n)], fee: t.fee, writes: vec![] };
+                self.run(&t, vec![Proof::ReverseOrder(Box::new(l))])?;
+                Ok(json!({ "to_hex": hex::encode(to), "lamports": dec(n), "seq": dec(self.state.seq) }))
+            }
+            reverse_order::Move::Unpaid { .. } => {
+                // The box of the same note checks its opening and its record.
+                let (b, note) = note_box(env, refund.ok_or("a refund without its note")?, t.fee, t.memo)?;
+                if b.note != t.refund || b.lamports != n || b.notes != t.notes {
+                    return Err("not the note that the order's terms name".into());
+                }
+                let shown = record.map(|r| {
+                    if !r.sized() || (t.memo != [0; 32] && r.sealed_hex.is_some()) {
+                        return Err("a record that does not match the order".to_string());
+                    }
+                    Ok(amm::NoteRecord {
+                        cm: decode_hex_exact("commitment_hex", &r.commitment_hex)?,
+                        kem: Box::new(decode_hex_exact("ciphertext_hex", &r.ciphertext_hex)?),
+                        body: decode_hex_exact("body_hex", &r.body_hex)?,
+                    })
+                }).transpose()?;
+                if !b.accepts_record(shown.as_ref()) {
+                    return Err("the order's refund comes without its record, or with another".into());
+                }
+                let nonce = vk_account(self.batch.ledger(), &at)?.nonce;
+                let salt = amm::shield_salt(&[note], nonce);
+                let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![note], nonce, Opening { exits: vec![], keys: vec![at, t.notes] }, self.slot())?;
+                let legs = vec![theirs, leg(t.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
+                self.notes_made(env, m.after, [t.refund], record.cloned().into_iter().collect(), true);
+                self.run(&Transaction { salt, legs, fee: t.fee, ..Transaction::default() }, vec![Proof::ReverseOrder(Box::new(l)), Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({ "commitment": hex::encode(t.refund), "lamports": dec(n) }))
+            }
+        }
+    }
+
     fn onboard(&mut self, env: &Env, payload: &[u8]) -> Result<Value, String> {
         use names::v2::Op;
         let scope = self.state.names.dir.directory_scope();
@@ -2499,6 +2582,8 @@ impl Work {
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt, None),
+            MempoolAction::ReverseOrderFund { terms_hex, salt, pays, fee } => self.reverse_fund(env, reverse_terms(terms_hex)?, *salt, pays, *fee),
+            MempoolAction::ReverseOrderSettle { leg_hex, refund, record } => self.reverse_settle(env, reverse_leg(leg_hex)?, refund.as_ref(), record.as_ref()),
             MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
@@ -3443,6 +3528,14 @@ fn note_box(env: &Env, note: &PaidNote, fee: u64, memo: Hash) -> Result<(NoteBox
     Ok((NoteBox { notes: p.notes, note: n.commitment(), lamports: n.amount, fee, memo }, n))
 }
 
+fn reverse_terms(h: &str) -> Result<reverse_order::Terms, String> {
+    Ok(reverse_order::Terms::from_bytes(&decode_hex_exact("terms_hex", h)?))
+}
+
+fn reverse_leg(h: &str) -> Result<ReverseLeg, String> {
+    ReverseLeg::from_bytes(&unhex("an order's leg", h)?).ok_or_else(|| "not the leg of an order".into())
+}
+
 /// The records of notes that come with an action.
 fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     match a {
@@ -3450,7 +3543,8 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::FlowSelfSettle { money_record, goods_record, .. } => vec![money_record, goods_record],
         MempoolAction::ShieldedExit { change, .. } => change.iter().collect(),
         MempoolAction::Shield { records, .. } => records.iter().collect(),
-        MempoolAction::LandNote { record, .. } => record.iter().collect(),
+        MempoolAction::LandNote { record, .. } | MempoolAction::ReverseOrderSettle { record, .. } => record.iter().collect(),
+        MempoolAction::ReverseOrderFund { pays, .. } => pays.change.iter().collect(),
         MempoolAction::ShieldedRenew { kept, .. } | MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         MempoolAction::EvmAccountStep { pool_spend: Some(ps), .. } => ps.change.iter().collect(),
@@ -3545,6 +3639,8 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::Shield { from, .. } => vec![*from],
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
         MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
+        MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
+        MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
         MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
         MempoolAction::PrivateL3Settle { child_account, funder_account, .. } => std::iter::once(*child_account).chain(*funder_account).collect(),
         MempoolAction::TreasuryPay { address_hex, .. }
@@ -3702,6 +3798,8 @@ impl Draft {
             MempoolAction::ShieldedExit { lamports, fee, .. } => lamports.saturating_add(*fee),
             MempoolAction::Shield { notes, fee, .. } => notes.iter().fold(*fee, |s, n| s.saturating_add(if n.asset == NATIVE { n.amount } else { self.worth(n.amount) })),
             MempoolAction::LandNote { note, fee, .. } => note.amount.saturating_add(*fee),
+            MempoolAction::ReverseOrderFund { terms_hex, fee, .. } => reverse_terms(terms_hex).map_or(0, |t| t.lamports.saturating_add(*fee)),
+            MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map_or(0, |l| l.terms.lamports),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
             MempoolAction::BountyPay { lamports, .. }
             | MempoolAction::KernelBountyPay { lamports, .. }

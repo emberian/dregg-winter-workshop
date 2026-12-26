@@ -40,6 +40,7 @@ use panzk_zkvm::solana_squared::bounty_hunter::Weights as KernelWeights;
 use panzk_zkvm::solana_squared::dark_ladder::DarkLadderKey;
 use panzk_zkvm::solana_squared::evm_vk_account;
 use panzk_zkvm::solana_squared::note_box::NoteBox;
+use panzk_zkvm::solana_squared::reverse_order::ReverseLeg;
 use panzk_zkvm::solana_squared::scoring_dealer::DealerKey;
 use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
@@ -1061,6 +1062,7 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.bytes(&b);
         }
         VkDesc::NoteBox => w.u8(30),
+        VkDesc::ReverseOrder => w.u8(34),
         VkDesc::KernelBounty(t) => {
             w.u8(24);
             write_kernel_bounty_terms(w, t);
@@ -1122,6 +1124,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
         31 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, agent::Mind::from_bytes(r.slice(agent::MOST_MIND)?)?),
         30 => VkDesc::NoteBox,
+        34 => VkDesc::ReverseOrder,
         24 => VkDesc::KernelBounty(read_kernel_bounty_terms(r)?),
         25 => VkDesc::EvmAccount(Box::new(evm_vk_account::Terms::from_bytes(r.slice(512)?)?)),
         26 => VkDesc::ScoringDealer(DealerKey::from_bytes(r.slice(256)?)?),
@@ -1538,6 +1541,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::NoteBox(b) => {
             w.u8(30);
             w.fixed(&b.to_bytes());
+        }
+        Proof::ReverseOrder(l) => {
+            w.u8(34);
+            w.bytes(&l.to_bytes());
         }
         Proof::KernelBounty(l) => {
             w.u8(24);
@@ -2235,6 +2242,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             signature: r.opt(|r| r.fixed::<64>())?,
         })),
         30 => Proof::NoteBox(NoteBox::from_bytes(&r.fixed()?)),
+        34 => Proof::ReverseOrder(Box::new(ReverseLeg::from_bytes(r.slice(1 << 20)?)?)),
         9 => Proof::Bounty(Box::new(bounty::BountyLeg {
             terms: read_bounty_terms(r)?,
             before: read_contract(r)?,
@@ -2510,6 +2518,28 @@ pub enum MempoolAction {
         note: PaidNote,
         fee: u64,
         /// By which its owner finds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ShieldedRecordWire>,
+    },
+    /// Lock lamports of a shielded note for a payment on an EVM chain
+    /// ([`reverse_order`](panzk_zkvm::solana_squared::reverse_order)). The note's owner signs nothing else: from here the order settles by what that chain's final
+    /// blocks show.
+    ReverseOrderFund {
+        /// [`Terms::to_bytes`](panzk_zkvm::solana_squared::reverse_order::Terms::to_bytes).
+        terms_hex: String,
+        /// Of the transaction, whose accounts are that of the notes and the order's, in this order.
+        salt: Root,
+        pays: crate::markets::NotePays,
+        /// For the ledger, beside what the terms lock.
+        fee: u64,
+    },
+    /// Settle a funded order: to whoever the receipt of the payment names, or back into the refund note. Anybody may, with the evidence.
+    ReverseOrderSettle {
+        /// [`ReverseLeg::to_bytes`](panzk_zkvm::solana_squared::reverse_order::ReverseLeg::to_bytes).
+        leg_hex: String,
+        /// Of a refund: the note that the terms name, and the record by which its owner finds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refund: Option<PaidNote>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<ShieldedRecordWire>,
     },

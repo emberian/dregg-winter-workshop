@@ -12,6 +12,7 @@ import PanZk.Zkvm.SolanaSquaredBook.MempoolBook
 import PanZk.Zkvm.SolanaSquaredBook.MempoolLive
 import PanZk.Zkvm.SolanaSquaredBook.SettlerPay
 import PanZk.Zkvm.SolanaSquaredBook.OrderFill
+import PanZk.Zkvm.SolanaSquaredBook.ReverseOrder
 import PanZk.Zkvm.SolanaSquaredBook.Pays
 import PanZk.Zkvm.SolanaSquaredBook.Signature
 import PanZk.Zkvm.SolanaSquaredBook.Rotation
@@ -46,6 +47,7 @@ import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
 * `Follow`: what a holder keeps of the ledger, and that it pays them with nobody's help; and that whoever follows the batches from any server has the settled ledger or finds out that they do not.
 * `SettlerPay`: an exit for the work of settling a batch is paid to who did the work, whoever signs the settlement.
 * `OrderFill`: an order from another chain, filled by a deposit: it has one record, filled and delivered or expired and never delivered.
+* `ReverseOrder`: lamports of the ledger for a payment on another chain: a receipt there pays whoever made it, or its absence after the last time gives them back, and never both.
 * `Pays`: whom a batch pays is what its transactions' digests name.
 * `ChildIdentity`: a child ledger is the account it settles through, under its parent. Its key names its code alone, and a signature made in one child is good in no other.
 * `OneLedger`: who begins on a network has the step book that the network began with, and what it signs is of the ledger that the vault holds.

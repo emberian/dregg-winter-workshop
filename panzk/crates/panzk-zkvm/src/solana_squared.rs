@@ -120,6 +120,7 @@ pub mod market_rule;
 pub mod mempool;
 pub mod named_crosschain_invoice;
 pub mod note_box;
+pub mod reverse_order;
 pub mod oblivious_directory_account;
 pub mod operator;
 pub mod partition_hall;

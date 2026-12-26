@@ -168,6 +168,39 @@ impl Tries {
         let (storage, _) = self.proof(&root, &keccak(slot))?;
         Some([above, storage])
     }
+
+    /// The same of a word that is there or not: where nothing is at `slot`, the storage's nodes end where its path leaves them.
+    pub fn opening(&self, state: &Word, account: &[u8; 20], slot: &Word) -> Option<[Vec<Vec<u8>>; 2]> {
+        let (above, leaf) = self.proof(state, &keccak(account))?;
+        let path = nibbles(&keccak(slot));
+        let (mut at, mut next, mut storage) = (0, items(&leaf)[2].to_vec(), vec![]);
+        loop {
+            // A node under 32 bytes is in the one above it.
+            let node = match item(&next) {
+                (true, ..) => next,
+                (false, [], _) => return Some([above, storage]),
+                (false, h, _) => {
+                    let n = self.0.get(h)?.clone();
+                    storage.push(n.clone());
+                    n
+                }
+            };
+            let l = items(&node);
+            next = if l.len() == 17 {
+                at += 1;
+                l[usize::from(path[at - 1])].to_vec()
+            } else {
+                let part = text(l[0]);
+                let odd = part[0] >> 4 & 1 == 1;
+                let of: Vec<u8> = odd.then_some(part[0] & 15).into_iter().chain(part[1..].iter().flat_map(|b| [b >> 4, b & 15])).collect();
+                if part[0] >> 5 == 1 || !path[at..].starts_with(&of) {
+                    return Some([above, storage]);
+                }
+                at += of.len();
+                l[1].to_vec()
+            };
+        }
+    }
 }
 
 // --- Ethereum ---
