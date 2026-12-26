@@ -14,8 +14,9 @@ The account and its steps are `PanZk.Zkvm.ObliviousDirectoryAccount`. This modul
 The Rust prototypes are `oblivious_naming::{toprf, vpir, living}`; nothing here is yet a refinement of that code.
 
 1. **The key of a low-entropy handle** comes from a `(t, N)` lattice TOPRF with short reconstruction weights.
-   - `short_coeff_toprf_noise_bounded_no_wrap`: with `|T| · B_λ · B_err < ⌊q / (2 p)⌋` every active quorum rounds to
-     the same symbol, also across the wrap at `m = 0`.
+   - `Request.admitted_request_sound` gives the bounded relation under an explicit extraction obligation.
+   - `Request.two_accepted_roundings` checks the margin at the observed residues for the actual odd q.
+   - `short_coeff_toprf_noise_bounded_no_wrap` covers the special case of equally spaced exact centres.
    - `tooth_naive_shamir_lagrange_overflows_q61`: modular Lagrange weights turn one unit of error into `2^60 + 1`.
    - `tooth_naive_shamir_lwr_codeword_decodes_in_one_release`: without smudging, the rounded shares of one evaluation
      by eight seats name the key exactly; by four seats they leave five candidates.
@@ -209,6 +210,171 @@ theorem short_coeff_toprf_noise_bounded_no_wrap
     exact roundModP_of_center hm hErrLtHalf (.inl (addSignedModQ_center_pos hm hErrLtHalf))
   · rw [hE]
     exact roundModP_of_center hm hErrLtHalf (.inr (addSignedModQ_center_neg hp hm hErrLtHalf))
+
+/-! ### Rank-three requests and the margin at the actual residue
+
+The input encoder is a parameter. The proof system and the hash are outside the
+integer model. The extraction obligation below makes that boundary explicit.
+Each of the two blocks has three rows, each row containing three ring elements.
+-/
+
+namespace Request
+
+abbrev Coeff := Fin 256
+abbrev Poly := Coeff → Int
+abbrev Vec3 := Fin 3 → Poly
+abbrev Pair := Bool → Vec3
+abbrev Matrices := Bool → Fin 3 → Vec3
+
+def q : Nat := 288230373735792641
+def inputBound : Nat := 1048575
+
+def short (p : Poly) (b : Nat) : Prop := ∀ i, (p i).natAbs ≤ b
+
+/-- The term at index i comes from j and (i-j) mod 256. Crossing 256 changes the sign. -/
+def twist (p : Poly) (j i : Coeff) : Int :=
+  let a := p (i - j)
+  if j.val ≤ i.val then a else -a
+
+def product (a b : Poly) (i : Coeff) : Int :=
+  sumQuorum (List.finRange 256) fun j => a j * twist b j i
+
+def row (a r : Vec3) (i : Coeff) : Int :=
+  sumQuorum (List.finRange 3) fun j => product (a j) (r j) i
+
+def monomial (p : Poly) (shift : Coeff) (neg : Bool) (i : Coeff) : Int :=
+  if neg then -twist p shift i else twist p shift i
+
+theorem monomial_short {p : Poly} {b : Nat} (hp : short p b) (j : Coeff) (s : Bool) :
+    short (monomial p j s) b := by
+  intro i
+  have h := hp (i - j)
+  unfold monomial twist
+  dsimp only
+  split <;> split <;> simp_all only [Int.natAbs_neg]
+
+structure Opening (X : Type) where
+  x : X
+  shift : Coeff
+  neg : Bool
+  r : Vec3
+  e : Pair
+
+def masked {X : Type} (H : X → Pair) (w : Opening X) : Pair :=
+  fun b k => monomial (H w.x b k) w.shift w.neg
+
+/-- Both blocks share the input, the signed rotation and the entire blinding vector. -/
+def equations {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop :=
+  ∀ b k i, B b k i =
+    (row (A b k) w.r i + masked H w b k i + w.e b k i) % (q : Int)
+
+def valid {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop :=
+  (∀ k, short (w.r k) 1) ∧ (∀ b k, short (w.e b k) 1) ∧
+  (∀ b k, short (masked H w b k) inputBound) ∧ equations A H B w
+
+/-- The arithmetic checks on an extracted witness. A proof of this implication for
+the Fiat-Shamir transcript itself would additionally require cryptographic assumptions. -/
+structure Checked {X : Type} (A : Matrices) (H : X → Pair) (B : Pair) (w : Opening X) : Prop where
+  r : ∀ k i, w.r k i = -1 ∨ w.r k i = 0 ∨ w.r k i = 1
+  e : ∀ b k i, w.e b k i = -1 ∨ w.e b k i = 0 ∨ w.e b k i = 1
+  linear : equations A H B w
+
+theorem checked_sound {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
+    (hh : ∀ x b k, short (H x b k) inputBound) (h : Checked A H B w) : valid A H B w := by
+  refine ⟨?_, ?_, fun b k => monomial_short (hh _ b k) _ _, h.linear⟩
+  · intro k i
+    have := h.r k i
+    omega
+  · intro b k i
+    have := h.e b k i
+    omega
+
+def admit {P : Type} (pinned ticket : Bool) (verify : Pair → P → Bool)
+    (B : Pair) (proof : P) : Bool := pinned && ticket && verify B proof
+
+theorem admitted_request_sound {P X : Type} {A : Matrices} {H : X → Pair}
+    {verify : Pair → P → Bool} {pinned ticket : Bool} {B : Pair} {proof : P}
+    (hh : ∀ x b k, short (H x b k) inputBound)
+    (extract : ∀ B p, verify B p = true → ∃ w, Checked A H B w)
+    (h : admit pinned ticket verify B proof = true) :
+    pinned = true ∧ ticket = true ∧ ∃ w, valid A H B w := by
+  simp only [admit, Bool.and_eq_true] at h
+  obtain ⟨w, hw⟩ := extract B proof h.2
+  exact ⟨h.1.1, h.1.2, w, checked_sound hh hw⟩
+
+theorem no_large_mask {X : Type} {A : Matrices} {H : X → Pair} {B : Pair} {w : Opening X}
+    (h : valid A H B w) (b : Bool) (k : Fin 3) (i : Coeff) :
+    (masked H w b k i).natAbs < 2^20 := by
+  exact Nat.lt_succ_of_le (h.2.2.1 b k i)
+
+/-- Local randomness is sampled separately. With public transcript fixed,
+changing any private reader state cannot change the distribution of seat coins. -/
+def seatCoins {S C R M : Type} (derive : S → C → M) (context : C)
+    (localCoins : List S) (_reader : R) : List M :=
+  localCoins.map (fun s => derive s context)
+
+theorem seat_masks_independent {S C R M : Type} (derive : S → C → M) (context : C)
+    (localCoins : List S) (left right : R) :
+    seatCoins derive context localCoins left = seatCoins derive context localCoins right := rfl
+
+/-- q is odd. In numerator units a positive move to the right boundary changes
+the quotient, whereas the left boundary itself still belongs to this bucket. -/
+def margin (z radius : Nat) : Prop :=
+  let rem := (8*z + q) % (2*q)
+  8*radius ≤ rem ∧ rem + 8*radius < 2*q
+
+theorem margin_rounds_exactly {z radius : Nat} {d : Int} (hz : z < q)
+    (hm : margin z radius) (hd : d.natAbs ≤ radius) :
+    roundModP q 4 (addSignedModQ q z d) = roundModP q 4 z := by
+  let n := (8*z + q) / (2*q)
+  let y := addSignedModQ q z d
+  have key : ∀ (a : Nat) (j : Nat),
+      (2*q)*j ≤ 8*a + q → 8*a + q < (2*q)*(j+1) →
+      roundModP q 4 a = j % 4 := by
+    intro a j h₁ h₂
+    rw [Nat.mul_comm (2*q)] at h₁ h₂
+    exact congrArg (· % 4) (Nat.div_eq_of_lt_le h₁ h₂)
+  have bounds : 8*radius + (2*q)*n ≤ 8*z+q ∧ 8*z+q+8*radius < (2*q)*(n+1) := by
+    have eq := Nat.mod_add_div (8*z+q) (2*q)
+    change (8*z+q) % (2*q) + (2*q)*n = 8*z+q at eq
+    unfold margin at hm
+    rw [Nat.mul_add, Nat.mul_one]
+    omega
+  show roundModP q 4 y = n % 4
+  have hy : (y : Int) = ((z : Int) + d) % (q : Int) :=
+    Int.toNat_of_nonneg (Int.emod_nonneg _ (by decide))
+  simp only [q] at bounds hz hy
+  by_cases lo : (z : Int) + d < 0
+  · have t : (y : Int) = z + d + 288230373735792641 := by omega
+    have eq := key y (n+4) (by unfold q; omega) (by unfold q; omega)
+    rw [eq, Nat.add_mod_right]
+  · by_cases hi : (z : Int) + d < 288230373735792641
+    · have t : (y : Int) = z + d := by omega
+      exact key y n (by unfold q; omega) (by unfold q; omega)
+    · have t : (y : Int) = z + d - 288230373735792641 := by omega
+      have nn : n = 4 := by omega
+      rw [key y 0 (by simp) (by unfold q; omega), nn]
+
+/-- Per CNF subset, six half-weight secret polynomials and three public-key
+error polynomials contribute at most 6*128 + 3*256. Sign and rotation cost
+nothing. The public gain scales the perturbation before the check. -/
+def radius (subsets seats gain : Nat) : Nat :=
+  (subsets * (6*128 + 3*256) + seats * 4096) * gain
+
+theorem scaled_error_le_radius (n t g : Nat) (a b : Int)
+    (ha : a.natAbs ≤ n * (6*128 + 3*256)) (hb : b.natAbs ≤ t * 4096) :
+    ((a + b) * (g : Int)).natAbs ≤ radius n t g := by
+  rw [Int.natAbs_mul, Int.natAbs_natCast]
+  exact Nat.mul_le_mul_right g (Nat.le_trans (Int.natAbs_add_le a b) (Nat.add_le_add ha hb))
+
+theorem two_accepted_roundings {a b center ra rb : Nat} {da db : Int}
+    (ha : a < q) (hb : b < q) (ma : margin a ra) (mb : margin b rb)
+    (ea : da.natAbs ≤ ra) (eb : db.natAbs ≤ rb)
+    (ca : addSignedModQ q a da = center) (cb : addSignedModQ q b db = center) :
+    roundModP q 4 a = roundModP q 4 b := by
+  rw [← margin_rounds_exactly ha ma ea, ← margin_rounds_exactly hb mb eb, ca, cb]
+
+end Request
 
 /-- 61-bit Mersenne modulus `q₆₁ = 2^61 - 1` for naive Shamir Lagrange overflow counterexample. -/
 def q61 : Nat := 2 ^ 61 - 1
@@ -728,3 +894,21 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.local_petname_immune_to_directory_rename
   PanZk.Zkvm.ObliviousDirectoryLookup.subDirectoryMount_attenuates_opsMask
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_directory_rename_spoof_blocked_by_local_petname
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.monomial_short
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.checked_sound
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.admitted_request_sound
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.no_large_mask
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.seat_masks_independent
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.margin_rounds_exactly
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.scaled_error_le_radius
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.two_accepted_roundings
+  PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_of_nonneg
+  PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_of_neg
+  PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_center_pos
+  PanZk.Zkvm.ObliviousDirectoryLookup.addSignedModQ_center_neg
+  PanZk.Zkvm.ObliviousDirectoryLookup.roundModP_of_center
+  PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_add_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_comm
+  PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_zeros_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_scale_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.dotModQ_matVec_assoc
