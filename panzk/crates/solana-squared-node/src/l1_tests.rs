@@ -2103,7 +2103,9 @@ fn many_producers_open_their_vault_however_it_settles() {
     for execution in [L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::in_room("open")] {
         let dir = tempfile::tempdir().unwrap();
         let options = KeygenOptions {
-            producers: vec![30, 25, 25, 20], committee_size: 4, fault_bound: 1, slot_orders: true, seats: 5, relays: Some(0), max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution,
+            producers: vec![30, 25, 25, 20], committee_size: 4, fault_bound: 1, slot_orders: true, seats: 5, relays: Some(0), max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false,
+            custody: matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
+            execution,
             ..KeygenOptions::new(dir.path().join("net"))
         };
         let mut made = generate_cluster_configs(&options).unwrap();

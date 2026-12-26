@@ -688,7 +688,16 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             let relayer = demo_cohort
                 .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
                 .flatten();
+            // A vault beside a verifier is opened for two circuits and keeps them, so it is made where both are named. A network that names none has the vault that checks
+            // each proof itself.
+            let named = |var: &str| std::env::var(var).is_ok_and(|s| !s.is_empty());
+            let custody = match ["SOLANA_SQUARED_BATCH_CIRCUIT", "SOLANA_SQUARED_ESCAPE_CIRCUIT"].map(named) {
+                [true, true] => matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
+                [false, false] => false,
+                _ => return Err("SOLANA_SQUARED_BATCH_CIRCUIT and SOLANA_SQUARED_ESCAPE_CIRCUIT name the two circuits of a vault that takes a verifier's receipts: set both, or neither for a vault that checks proofs itself".into()),
+            };
             let made = generate_cluster_configs(&KeygenOptions {
+                custody,
                 committee_size,
                 fault_bound,
                 provers,
@@ -999,6 +1008,9 @@ pub struct KeygenOptions {
     pub l1_rpc_url: Option<String>,
     pub gpu: bool,
     pub execution: L1ExecutionKind,
+    /// Where proofs settle the batches: whether the vault is the one beside a verifier, which takes that program's receipts for the two circuits that the network names
+    /// (`$SOLANA_SQUARED_BATCH_CIRCUIT`, `$SOLANA_SQUARED_ESCAPE_CIRCUIT`), with stake and calls out in programs of their own. Without it the vault checks each proof itself.
+    pub custody: bool,
     /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
     pub max_seqs: u64,
     /// The same of the first epoch, if it is another number.
@@ -1071,6 +1083,7 @@ impl KeygenOptions {
             l1_rpc_url: None,
             gpu: false,
             execution: L1ExecutionKind::CommitteeFastPath,
+            custody: false,
             max_seqs: MAX_SEQS,
             first_epoch: None,
             max_rounds: 4,
@@ -1516,11 +1529,14 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         };
         manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
     }
-    if matches!(manifest.execution, L1ExecutionKind::L1ZkProof { .. }) {
+    if o.custody {
+        if !matches!(manifest.execution, L1ExecutionKind::L1ZkProof { .. }) {
+            return Err("a vault beside a verifier is of a network whose batches proofs settle".into());
+        }
         // The verifier names a compiled circuit. Its name is distinct from the
         // step ledger key, even when that circuit verifies the step ledger.
         let pin = |var: &str| -> Result<[u8; 32], String> {
-            std::env::var(var).ok().map(|s| crate::config::decode_hex_exact(var, &s)).transpose().map(Option::unwrap_or_default)
+            std::env::var(var).ok().filter(|s| !s.is_empty()).map(|s| crate::config::decode_hex_exact(var, &s)).transpose().map(Option::unwrap_or_default)
         };
         let program = |var: &str, file: &str| -> Result<[u8; 32], String> {
             match std::env::var(var) {

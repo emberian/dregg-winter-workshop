@@ -629,6 +629,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions {
             pool: false,
+            custody: true,
             execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
             max_rounds: 1,
             max_seqs: 1,

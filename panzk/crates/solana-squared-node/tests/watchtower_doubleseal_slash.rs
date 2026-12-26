@@ -79,6 +79,7 @@ fn watchtower_slashes_batch_equivocation_on_stake_so() {
         max_seqs: 4,
         provers: 1,
         relays: Some(0),
+        custody: true,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();

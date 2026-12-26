@@ -73,6 +73,7 @@ fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCl
         seats: 20,
         pool: false,
         producers: SEAT_STAKES.to_vec(),
+        custody: true,
         execution: L1ExecutionKind::in_room("open"),
         ..KeygenOptions::new(dir.join("net"))
     })

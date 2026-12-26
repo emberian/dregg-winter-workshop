@@ -40,7 +40,7 @@ fn a_network_is_used_broken_and_ended() {
     let absolute = |p: &Path| std::fs::canonicalize(p).unwrap().to_string_lossy().into_owned();
     let at = absolute(dir.path());
     ["one", "two"].iter().for_each(|m| std::fs::create_dir(dir.path().join(m)).unwrap());
-    let text = include_str!("rehearsal.toml").replace("BASE_PORT", &ports().to_string()).replace("VAULT", &absolute(&custody_program())).replace("VERIFIER", &absolute(Path::new(&verifier))).replace("DIR", &at);
+    let text = include_str!("rehearsal.toml").replace("BASE_PORT", &ports().to_string()).replace("VAULT", &absolute(&vault_program())).replace("VERIFIER", &absolute(Path::new(&verifier))).replace("DIR", &at);
     let plan = dir.path().join("rehearsal.toml");
     std::fs::write(&plan, text).unwrap();
     let done = Command::new(env!("CARGO_BIN_EXE_solana-squared"))

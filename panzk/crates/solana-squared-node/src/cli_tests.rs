@@ -551,7 +551,7 @@ fn the_staging_script_deploys_where_keygen_says() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let at = std::fs::canonicalize(dir.path()).unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { pool: false, execution: L1ExecutionKind::in_room("open"), ..small(at.join("net-trial1")) }).unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { pool: false, custody: true, execution: L1ExecutionKind::in_room("open"), ..small(at.join("net-trial1")) }).unwrap();
     let (m, programs) = (&made.manifest, workshop().join("dsig-v2/crates"));
     let ours = |f: &str| programs.join("crossing-counter-sbf/artifacts").join(f).display().to_string();
     let verifier = programs.join("dsig-lastproof/artifacts/wired-9.so").display().to_string();
@@ -594,4 +594,25 @@ fn the_staging_script_deploys_where_keygen_says() {
     std::fs::write(made.keys_dir.join("decider.key"), hex::encode([7u8; 32])).unwrap();
     let (ok, said) = run();
     assert!(!ok && said.contains("decider.key differs from network.toml") && !deployed.exists(), "{said}");
+}
+
+/// A network that proofs settle has the vault beside a verifier where it is asked for, with the keys of that vault's programs, and otherwise the vault that checks each proof
+/// itself: its manifest has no custody that could not be opened. A network that a committee settles has no vault beside a verifier.
+#[test]
+fn a_proof_network_has_the_vault_it_was_made_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proofs = |dir: &str, custody| KeygenOptions { pool: false, custody, execution: L1ExecutionKind::in_room("open"), ..small(tmp.path().join(dir)) };
+    let own = generate_cluster_configs(&proofs("own", false)).unwrap();
+    assert!(own.manifest.custody.is_none() && own.manifest.proof_programs().is_none());
+    assert!(crate::vault_program::note(&own.manifest).unwrap().contains("solana_squared_sbf.so"));
+    crate::vault_program::circuits_named(&own.manifest).unwrap();
+    let beside = generate_cluster_configs(&proofs("beside", true)).unwrap();
+    let p = beside.manifest.proof_programs().expect("the programs beside the vault");
+    for (name, id) in [("stake.key", p.stake), ("decider.key", p.decider)] {
+        let seed: [u8; 32] = hex::decode(std::fs::read_to_string(beside.keys_dir.join(name)).unwrap().trim()).unwrap().try_into().unwrap();
+        assert_eq!(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes(), id, "{name}");
+    }
+    assert!(crate::vault_program::note(&beside.manifest).is_none());
+    let committee = KeygenOptions { custody: true, ..small(tmp.path().join("committee")) };
+    assert!(generate_cluster_configs(&committee).is_err_and(|e| e.contains("proofs settle")));
 }
