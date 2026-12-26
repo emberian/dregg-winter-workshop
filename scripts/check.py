@@ -1223,13 +1223,18 @@ def rust_loop():
                 STATE["rust"] = {"status": "no-artifact-yet" if rc and I.only_lacks(lg) else "red" if rc else "green", "secs": s, "peak": 0, "log": str(lg), "commit": c, "red": failed(lg)}
             else:
                 crates = {g["crate"] for g in I.gate_rows(src) if not g.get("bad") and g["target"] == "lib" and not g["features"] and ":" not in g["crate"]}
-                bad = set()
+                # Cargo ends the whole build at the first crate that does not compile, so what is made of a broken library is left out with it. Until
+                # 2026-12-26 only the crate itself was: one new file that no emission had written yet, and no test was built on any machine.
+                def without(names):
+                    dirs = {info["dir"][n] for n in names if n in info["dir"]}
+                    return names | {n for n in crates if dirs & set(info["closure"].get(n, []))}
+                bad = without({x.split(" ")[0] for x in red if x.endswith("(lib)")})
                 for _ in range(5):
                     rc, s, lg = step("rust-tests", "cargo test --locked --no-run --lib " + " ".join(f"-p {x}" for x in sorted(crates - bad)), src, 40, 5400, weight=1000, share=share)      # each check that runs a test starts from this
                     more = {m[1] for m in I.FAILED.finditer(lg.read_text(errors="replace"))} - bad
                     if not rc or not more:
                         break
-                    bad |= more
+                    bad |= without(more)
                 STATE["tests"], STATE["tests_at"] = {"secs": s, "left out": sorted(bad), "commit": c}, time.time()
             log(f"rust {c[:9]}: {lg.stem} exit {rc}, {s} s")
             # Nothing had cleared this target: on 2026-12-24 it held 2,377 incremental states, 24 of one crate, and the image had grown to 112 GB.
