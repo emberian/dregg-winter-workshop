@@ -144,8 +144,9 @@ export async function atItsNonce<T>(next: () => Promise<string>, after: (slot: s
     }, pause);
   } catch (e) { throw told && !(e instanceof Unanswered) ? told : e; }
 }
-/** Batches after an action was handed in that may have it: a payment is signed once, and once more when its last slot is over, and each time some batches after it was begun. */
-const LOOKS = 2n * SIGNED_FOR + 16n;
+/** Batches after an action was handed in that may have it: each signature of a payment is good for so many slots, and it is signed once, once more when its last slot is over, and again when the
+ *  account went on. */
+const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
  *  nobody opened, deposits in the hall, and an offer that a batch may still fill. */
 export const kept = (l: Entry[]): Entry[] =>
