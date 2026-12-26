@@ -444,6 +444,7 @@ pub(crate) type HeaderParts = [(&'static str, usize); 6];
 pub(crate) struct Form {
     /// [`TransparentChild::header_parts`].
     pub(crate) header_parts: HeaderParts,
+    #[cfg(feature = "full")]
     pub(crate) params: BinPcsParams,
     /// The words of the header's descriptors and statement, as they are absorbed, and the place of the first.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -498,7 +499,13 @@ impl Form {
         }
         writeln!(shape[2], "trace_shape {trace_shape:?}").unwrap();
         writeln!(shape[2], "statement_words {} {}", 15 + statement.args.len() + statement.outs.len(), statement.args.len()).unwrap();
-        Ok(Self { params, header_parts, header: (header_parts[0].1 + header_parts[1].1, header), shape })
+        Ok(Self {
+            #[cfg(feature = "full")]
+            params,
+            header_parts,
+            header: (header_parts[0].1 + header_parts[1].1, header),
+            shape,
+        })
     }
 }
 
