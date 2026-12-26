@@ -469,12 +469,24 @@ fn a_batch_is_the_bytes_that_its_header_commits_to() {
     assert!(show(&data, &data[..4_098], &data[..4_098]).is_err());
 }
 
+// A state of one record, with siblings of zero.
+fn opened_account(rec: [dsig_solana_wire::ledger_run::Dg; 6]) -> (Handoff, Package, Vec<u8>) {
+    use dsig_solana_wire::ledger_run::{ZERO, bytes, chain_from};
+    use solana2_wallet::engine::step::wide;
+    let v = (0..32).fold(chain_from(ZERO, &rec), |v, l| if rec[0][0] >> l & 1 == 1 { dsig_solana_wire::ledger_run::compress(&ZERO, &v) } else { dsig_solana_wire::ledger_run::compress(&v, &ZERO) });
+    let a = chain_from(ZERO, &[v, ZERO, [0, 3, 0, 0]]);
+    let state = wide(&chain_from(ZERO, &[a, ZERO, [8, 6, 0, 0]]));
+    let words: Vec<u8> = [&[ZERO, ZERO, [8, 0, 6, 0]][..], &rec, &[ZERO; 32]].concat().iter().flat_map(bytes).collect();
+    let (anchor, mut p) = package(8);
+    p.header.post_state = state;
+    (anchor, p, [&[2][..], &words].concat())
+}
+
 /// An account opens under the header that the committee signed, at its own address and with its own bytes.
 #[test]
 fn an_account_is_taken_under_a_certified_header() {
     use dsig_solana_wire::crossing::marked;
-    use dsig_solana_wire::ledger_run::{Dg, ZERO, bytes, chain_from};
-    use solana2_wallet::engine::step::wide;
+    use dsig_solana_wire::ledger_run::{Dg, ZERO};
     let me = me();
     let mine: Vec<u8> = un(&me["publicKey"]);
     let signer = un(&ask(json!({ "signerKey": {} })).unwrap());
@@ -482,16 +494,7 @@ fn an_account_is_taken_under_a_certified_header() {
     let (owner, data) = ([0xc0; 32], vec![1, 2, 3]);
     let under = |vk: Dg| [key(&mine), vk, [5, 9, 0, 0], ZERO, [1, 0, 0, 0], [2, 1_000, 7, 50]];
     let sol = [key(&[0xc1; 32]), marked(4, &owner, &data), [1, 5_000, 0, 0], ZERO, ZERO, ZERO];
-    // A state of one record, with siblings of zero.
-    let shown = |rec: [Dg; 6]| {
-        let v = (0..32).fold(chain_from(ZERO, &rec), |v, l| if rec[0][0] >> l & 1 == 1 { dsig_solana_wire::ledger_run::compress(&ZERO, &v) } else { dsig_solana_wire::ledger_run::compress(&v, &ZERO) });
-        let a = chain_from(ZERO, &[v, ZERO, [0, 3, 0, 0]]);
-        let state = wide(&chain_from(ZERO, &[a, ZERO, [8, 6, 0, 0]]));
-        let words: Vec<u8> = [&[ZERO, ZERO, [8, 0, 6, 0]][..], &rec, &[ZERO; 32]].concat().iter().flat_map(bytes).collect();
-        let (anchor, mut p) = package(8);
-        p.header.post_state = state;
-        (anchor, p, [&[2][..], &words].concat())
-    };
+    let shown = opened_account;
     let one_time = one_time();
     let ask_ = |(anchor, p, opening): &(Handoff, Package, Vec<u8>), address: &[u8], held: Value| {
         let sets = committee(30);
@@ -778,6 +781,11 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     assert_eq!(with_scope[0], held);
     assert_eq!(with_scope[1], ask1("noteScope", json!({ "of": of, "pins": pins() })).unwrap());
     assert_ne!(review(&old_swap(&of))["shown"], review(&request)["shown"]);
+    let mut weak = FlowEpochKey::from_bytes(&un(&flow_market()["epochKey"])).unwrap();
+    weak.threshold_weight = 1;
+    let mut weak_pins = pins();
+    weak_pins["flow"]["epochKey"] = json!(hex(&weak.to_bytes()));
+    assert!(ask1("review", json!({ "request": request, "pins": weak_pins })).unwrap()["refused"].as_str().unwrap().contains("supermajority"));
     // Default mode is keeperless zero-disclosure: no plaintext terms disclosed to the sequencer.
     let r = review(&request);
     assert_eq!(r["refused"], Value::Null, "{r}");
@@ -847,9 +855,27 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
 
     // A batch clears at tick 5 and the owner self-settles via `settleFlowOrder` (zero order grains revealed).
     let clear = FlowClear::new(&ladder, 5, GRAINS, GRAINS).unwrap();
+    // The pending list is committed inside the growing digest in a v3 account opening.
+    use dsig_solana_wire::ledger_run::ZERO;
+    let base = [13; 50];
+    let pending = [&ct.escrow_note_cm[..], &clear.to_bytes()].concat();
+    let growing = digest50(b"solana-squared.flow-pending/v1", &[&base, &pending]);
+    let open = [0; 66 * (solana2_wallet::engine::shielded_note::LADDER_LEVELS as usize + 1)];
+    let nullifiers = digest50(b"solana-squared.routed-nullifiers/v2", &[&[0; 32], &[0; 50], &[0; 50], &open, &[0; 32]]);
+    let root = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &[], &nullifiers]));
+    let notes = [&growing[..], &[0; 2 + 32 + 100], &open, &[0; 32]].concat();
+    let (anchor, package, opening) = opened_account([short(&[0xc5; 32]), ZERO, [5, 9, 0, 0], ZERO, root, ZERO]);
+    let mut net = pins();
+    net["anchor"] = json!(hex(&anchor.to_bytes()));
+    let review = |r: &Value| ask1("review", json!({ "request": r, "pins": net })).unwrap();
+    let sign = |r: &Value, shown: &Value| ask1("authorize", json!({ "request": r, "shown": shown, "pins": net, "random": hex(&[1; 32]) }));
     let settle_req = json!({
         "settleFlowOrder": {
             "of": of,
+            "pending": { "account": { "address": of["account"], "opening": hex(&opening) },
+                "package": hex(&resampled(&package, &committee(30)).to_bytes()), "notes": hex(&notes), "base": hex(&base),
+                "entries": [{ "escrowCm": hex(&ct.escrow_note_cm), "tick": clear.tick, "size": "1",
+                    "price": clear.price.to_string(), "kBuy": "256", "kSell": "256" }] },
             "nullifier": s["nullifier"],
             "sell": false,
             "amount": "2500000000",
@@ -865,6 +891,12 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let mut bent = settle_req.clone();
     bent["settleFlowOrder"]["price"] = json!("1");
     assert!(review(&bent)["refused"].as_str().unwrap().contains("pinned ladder"));
+    for (at, other) in [("kBuy", json!("255")), ("pending/base", json!(hex(&[0; 50]))),
+        ("pending/entries/0/kBuy", json!("255")), ("pending/account/address", json!(hex(&[1; 32])))] {
+        let mut bent = settle_req.clone();
+        *bent.pointer_mut(&format!("/settleFlowOrder/{at}")).unwrap() = other;
+        assert!(review(&bent)["refused"].is_string(), "{at}");
+    }
     let sr = review(&settle_req);
     assert_eq!(sr["refused"], Value::Null, "{sr}");
     assert!(text_of(&sr).contains("Receives money"));

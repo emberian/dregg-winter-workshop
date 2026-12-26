@@ -147,10 +147,67 @@ record! {
 }
 
 record! {
+    #[derive(Clone, Debug)]
+    pub struct PendingFlow {
+        escrow_cm: Hex<32>,
+        tick: u8,
+        price: Num,
+        size: Num,
+        k_buy: Num,
+        k_sell: Num,
+    }
+}
+
+record! {
+    /// Public opening of the pending orders under the same certified account as the nullifier ladder.
+    #[derive(Clone, Debug)]
+    pub struct PendingProof {
+        account: crate::node::Account,
+        package: Bytes,
+        notes: Bytes,
+        base: Hex<50>,
+        entries: Vec<PendingFlow>,
+    }
+}
+
+impl PendingProof {
+    fn check(&self, pins: &Pins, address: Hex<32>, escrow: [u8; 32], clear: &FlowClear) -> Result<(), String> {
+        use crate::engine::shielded_note::{nullifiers_commitment_of_shown, words};
+        if self.account.at() != address.0 {
+            return Err("The clearing is for another account.".into());
+        }
+        let anchor = pinned(pins.anchor, "committee")?;
+        let account = self.account.verify(&anchor.0, &self.package.0, None, None)?;
+        let root = account.commitment.ok_or("No certified shielded account commitment.")?;
+        nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
+            .ok_or("The node did not open the certified account.")?;
+        let mut buf = Vec::with_capacity(65 * self.entries.len());
+        let mut last = [0; 32];
+        let mut found = false;
+        for entry in &self.entries {
+            let terms = FlowClear { tick: entry.tick, price: entry.price.0, size: entry.size.0, k_buy: entry.k_buy.0, k_sell: entry.k_sell.0 };
+            if entry.escrow_cm.0 <= last || !terms.well_formed() {
+                return Err("Invalid pending order list.".into());
+            }
+            last = entry.escrow_cm.0;
+            found |= last == escrow && terms == *clear;
+            buf.extend_from_slice(&last);
+            buf.extend_from_slice(&terms.to_bytes());
+        }
+        let growing = digest50(b"solana-squared.flow-pending/v1", &[&self.base.0, &buf]);
+        if !found || !self.notes.0.starts_with(&growing) {
+            return Err("The certified account has no matching pending payout.".into());
+        }
+        Ok(())
+    }
+}
+
+record! {
     /// Owner self-settlement of a cleared keeperless flow-curve order (`PanZk.Pool.FlowSelfSettle`).
     #[derive(Clone, Debug)]
     pub struct SelfSettle {
         of: Shielded,
+        pending: PendingProof,
         /// Primary input nullifier of the submitted flow order (and optional second nullifier for 2-input spends).
         nullifier: Hex<32>,
         second_nullifier: Option<Hex<32>>,
@@ -861,6 +918,13 @@ impl Swap {
             return Err("This vault requires a keeper. Review disclosure of the order terms before submitting.".into());
         }
         let key = FlowEpochKey::from_bytes(&market.epoch_key.0).map_err(|e| format!("Invalid pinned flow epoch key: {e:?}"))?;
+        let seats = key.num_seats();
+        let weight: u128 = key.seat_weights.iter().map(|&w| u128::from(w)).sum();
+        let committee = pins.anchor.map(|a| crate::light::anchor(&a.0)).transpose()?;
+        if u128::from(key.threshold_weight) * 3 <= weight * 2 || (keeperless && seats < 2)
+            || committee.is_some_and(|c| seats < c.committee_size as usize) {
+            return Err("The flow key does not cover the committee with a supermajority.".into());
+        }
         let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &intent, &scope);
@@ -899,6 +963,8 @@ impl Swap {
             info("Limit", format!("{lots} lots of {goods} units, at tick {limit_tick} of the market's prices")),
             info("If the price does not reach the limit", format!("the note stays yours and the order waits, until slot {}. It may be filled in part, and then the rest comes back", self.until.0)),
             terms_effect,
+            info("Pinned flow key", format!("{} (threshold {} of {seats})",
+                hex(&digest50(b"solana2-wallet.flow-key/v1", &[&market.epoch_key.0])[..16]), key.threshold_weight)),
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
@@ -955,6 +1021,7 @@ impl SelfSettle {
             .ok_or("Clearing does not match the pinned ladder.")?;
         let (money_asset, goods_asset) = (note_asset(0), note_asset(self.of.asset.0));
         let escrow_cm = cap.escrow(&money_asset, &goods_asset).commitment();
+        self.pending.check(pins, self.of.account, escrow_cm, &clear)?;
         let paid = cap.mint(&clear, &money_asset, &goods_asset).ok_or("Clearing does not settle this escrow.")?;
         let mut money_record: Record = base_record.clone().into();
         money_record.commitment = Hex(paid.money.commitment());

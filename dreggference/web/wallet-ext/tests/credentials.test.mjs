@@ -172,3 +172,39 @@ test("the worker copies answers before releasing shared memory, including errors
     assert.equal(moduleOf(new TextEncoder().encode(tag), modules), want);
   }
 });
+
+test("a settlement asks for the public list, ignores supplied evidence and checks all five proof outputs", async () => {
+  const { wallet, kept, seen } = played();
+  const keeper = network.sequencer, address = "af".repeat(32), escrowCm = "01".repeat(32);
+  const clear = { escrowCm, tick: 4, price: "14", size: "1", kBuy: "256", kSell: "256" };
+  kept.set("network", { ...network, flow: { epochKey: "464c4f574b45593100", keeper, base: "10", step: "1", size: "1" } });
+  await wallet.create(await backupOf(new Uint8Array(32)), "correct horse battery");
+  const moneyRecord = { commitment: "02".repeat(32), sealed: "04".repeat(24) };
+  const goodsRecord = { commitment: "03".repeat(32), sealed: "05".repeat(24) };
+  const signed = { escrowCm, moneyRecord, goodsRecord };
+  const paths = [];
+  globalThis.fetch = async url => {
+    paths.push(url);
+    const ok = new URL(url).pathname === "/state"
+      ? { of: { account: address, leaves: [], spent: [], records: [] }, flowPendingBase: "ff".repeat(50), pendingFlowSettles: [clear] }
+      : { account: { package_hex: "deed", escape: { self: "aa" } }, notes_hex: "beef" };
+    return Response.json({ ok });
+  };
+  const call = wallet.core.call;
+  wallet.core.call = r => {
+    if (r.bucketCursor) return "8";
+    const answer = call(r);
+    return r.authorize ? signed : answer;
+  };
+  const request = { settleFlowOrder: { of: { account: address }, pending: "untrusted" } };
+  const bytes = new Uint8Array([32, 32, 32, 24, 24, 1].flatMap((len, i) => [len, 0, 0, 0, ...Array(len).fill(i + 1)]));
+  wallet.prove = async () => bytes;
+  assert.deepEqual(await wallet.approve(request), { ...signed, proof: "06" });
+  assert.deepEqual(seen.calls.find(r => r.review).review.request.settleFlowOrder.pending.entries, [clear]);
+  assert(paths.every(p => p.startsWith(keeper + "/") && !p.includes(escrowCm)));
+  for (const i of [4, 40, 76, 112, 140]) {
+    bytes[i] ^= 1;
+    await assert.rejects(wallet.approve(request), /approved payouts/);
+    bytes[i] ^= 1;
+  }
+});

@@ -429,6 +429,23 @@ export class Wallet {
 
   async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string }): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
+    if (request.settleFlowOrder) {
+      // Ask for the public list, never an individual escrow. The wallet verifies the
+      // entire list against the account opening before computing either payout.
+      const order = request.settleFlowOrder as { of?: { account?: string } };
+      const address = order.of?.account, anchor = pins.anchor;
+      const flow = pins.flow as Network["flow"];
+      if (!address || !anchor || !flow) throw new Error("No pinned flow account.");
+      const node = new Node(flow.keeper);
+      const cursor = this.core.call<string>({ bucketCursor: { anchor, address } });
+      const [state, b] = await Promise.all([node.state(), node.buckets(cursor)]);
+      if (state.of?.account !== address || !state.flowPendingBase || !state.pendingFlowSettles?.length || !b.account?.escape.self) {
+        throw new Error("No pending clearing with a certified account opening.");
+      }
+      const pending = { account: { address, opening: b.account.escape.self, held: null }, package: b.account.package_hex,
+        notes: b.notes_hex, base: state.flowPendingBase, entries: state.pendingFlowSettles };
+      request = { ...request, settleFlowOrder: { ...order, pending } };
+    }
     const update = request.update as Record<string, unknown> | undefined;
     if (update) await this.#knows(update);
     const review = this.core.call<Review>({ review: { request, pins } });
