@@ -41,6 +41,8 @@ const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
 export type Entry = {
   id: string; at: number; title: string; status: "working" | "done" | "failed" | "unconfirmed"; detail: string;
+  /** An automatic private faucet request sent while opening this wallet. */
+  initialNotes?: true;
   /** The batch that has it. */
   seq?: string;
   /** Lamports that came into the wallet's account by it, or went out: decimal, with a sign. */
@@ -360,7 +362,7 @@ export class Ledger {
 
   /** Until the node has batch `seq`: the state then, checked. */
   async #until(node: Node, n: Network, seq: bigint): Promise<NodeState> {
-    for (const end = Date.now() + PATIENCE; ; await wait(300)) {
+    for (let pause = 100, end = Date.now() + PATIENCE; ; await wait(pause), pause = Math.min(300, pause * 2)) {
       const s = await node.state();
       if (BigInt(s.batches) > seq) { this.#checked(n, s); return s; }
       if (Date.now() > end) throw new Error("The node has not shown batch " + seq + " yet.");
@@ -399,19 +401,22 @@ export class Ledger {
 
   async quote(sell: boolean, amount: bigint): Promise<string> { return (await (await this.#pinned()).node.quote(sell, amount)).pays; }
 
-  faucet(): Promise<Entry> {
-    return this.#do("Test SOL from the faucet", async () => {
+  faucet(initial = false): Promise<Entry> {
+    return this.#do("Test SOL from the faucet", async id => {
       const { node, n, me, here } = await this.#pinned();
       if (n.oneTime) {
         const before = BigInt((await this.#mine()).lamports), got = await node.lamports(here, me), given = BigInt(got.lamports);
         const paid = { signature: got.signature, moved: got.lamports, detail: BigInt(got.above) ? `And ${got.above} lamports on Devnet, for this wallet's fees there.` : "" };
-        for (const end = Date.now() + PATIENCE; Date.now() < end; await wait(1000)) {
+        for (let pause = 200, end = Date.now() + PATIENCE; Date.now() < end; await wait(pause), pause = Math.min(1_000, pause * 2)) {
           const now = await this.#account(here);
           if (now && BigInt(now.lamports) >= before + given) return { seq: now.seq, ...paid };
         }
         return { ...paid, detail: "Solana has it, and no batch has taken it in yet." };
       }
       const address = await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!);
+      // If the page closes or the answer is lost, retrying account creation must
+      // not ask for another payment. The user can still ask the faucet explicitly.
+      if (initial) await this.#note(id, { initialNotes: true });
       await node.desk("/faucet", { address });
       const s = await node.state();
       return { seq: this.#checked(n, s)?.seq ?? "0", detail: "Two notes were paid to a new address of this wallet." };
@@ -564,8 +569,9 @@ export class Ledger {
 
   // --- The public account ---
 
-  async #mine(): Promise<Shown & { nonce: string; commitment: string }> {
-    const a = await this.#account((await this.#pinned()).here);
+  async #mine(appearing = false): Promise<Shown & { nonce: string; commitment: string }> {
+    const { here } = await this.#pinned();
+    const a = appearing ? await this.#appears(() => this.#account(here, true)) : await this.#account(here);
     if (!a || a.plain) throw new Error("Open the public account first.");
     if (!a.mine) throw new Error("The account has another key now than the wallet made it with.");
     return a as Shown & { nonce: string; commitment: string };
@@ -649,10 +655,24 @@ export class Ledger {
   open(): Promise<Entry> {
     return this.#do("Account opened", async () => {
       const { node, n, me, under } = await this.#pinned(), seq = await this.#make(node, n, under, n.oneTime ? null : me);
-      await this.#appears(() => this.#own());
-      await this.#mine();
+      await this.#mine(true);
       return { seq: String(seq), detail: "" };
     });
+  }
+
+  /** The note faucet pays a fresh private address, independent of the public account.
+   * The SOL faucet requires an existing keyed account (Faucet::has_account). Keep both
+   * journal entries even if one fails, and never replay a payment on a lost reply. */
+  async openAndFund(opened: () => void): Promise<Entry> {
+    const { n } = await this.#sides();
+    const retry = !n.oneTime && (await this.activity()).some(e => e.initialNotes);
+    const account = this.open().then(entry => { opened(); return entry; });
+    if (n.oneTime) { await account; return this.faucet(); }
+    if (retry) return account;
+    const [created, paid] = await Promise.allSettled([account, this.faucet(true)]);
+    if (created.status === "rejected") throw created.reason;
+    if (paid.status === "rejected") throw paid.reason;
+    return paid.value;
   }
 
   // --- Under one-time keys ---

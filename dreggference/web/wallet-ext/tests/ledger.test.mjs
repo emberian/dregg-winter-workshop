@@ -42,6 +42,89 @@ function played(net, list = []) {
 }
 const pays = lamports => ({ recipient_hex: PAID, lamports: String(lamports), kind: 0, what_hex: "" });
 
+test("the private faucet and account creation enter the same open batch", { timeout: 3000 }, async () => {
+  const { wallet, ledger } = played({ batches: 4 });
+  wallet.receive = async () => "aa";
+  const normal = fetch, requests = [], close = Promise.withResolvers();
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
+    if (path === "/faucet" || path === "/submit") {
+      requests.push([path, JSON.parse(init.body)]);
+      // Neither POST returns until BOTH have reached the sequencer.
+      if (requests.length === 2) close.resolve();
+      await close.promise;
+    }
+    return normal(url, init);
+  };
+  let opened = 0;
+  const result = await ledger.openAndFund(() => opened++);
+  assert.equal(opened, 1);
+  assert.equal(result.seq, "3");
+  assert.equal(requests.length, 2);
+  assert.equal(Object.fromEntries(requests)["/submit"].kind, "create_account");
+  assert.deepEqual(Object.fromEntries(requests)["/faucet"], { address: "aa" });
+  assert.deepEqual((await ledger.activity()).map(e => [e.status, e.seq]), [["done", "3"], ["done", "3"]]);
+});
+
+test("a refused faucet does not erase or retry account creation", async () => {
+  const { wallet, ledger } = played({ batches: 4 });
+  wallet.receive = async () => "aa";
+  const normal = fetch, posts = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
+    if (init.method === "POST") posts.push(path);
+    if (path === "/faucet") return Response.json({ error: "daily limit" });
+    return normal(url, init);
+  };
+  let opened = false;
+  await assert.rejects(ledger.openAndFund(() => { opened = true; }), /daily limit/);
+  assert.equal(opened, true);
+  assert.deepEqual(posts.sort(), ["/faucet", "/submit"]);
+  assert.deepEqual((await ledger.activity()).map(e => e.status).sort(), ["done", "failed"]);
+});
+
+test("opening again after a lost note payment reply retries only the missing account", async () => {
+  const { wallet, ledger } = played({ batches: 4 });
+  wallet.receive = async () => "aa";
+  const normal = fetch;
+  let submissions = 0, payments = 0;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
+    if (path === "/submit" && ++submissions === 1) return Response.json({ error: "refused" });
+    if (path === "/faucet") { ++payments; throw new TypeError("reply lost"); }
+    return normal(url, init);
+  };
+  await assert.rejects(ledger.openAndFund(() => assert.fail()), /refused/);
+  const reopened = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+  assert.equal((await reopened.openAndFund(() => {})).seq, "3");
+  assert.deepEqual([submissions, payments], [2, 1]);
+});
+
+test("the SOL faucet waits for a verified keyed account", async () => {
+  const { wallet, ledger } = played({ batches: 4 });
+  wallet.network = async () => ({ ...network, oneTime: true });
+  wallet.madeOneTime = async () => {};
+  let opened = false, funded = false;
+  const normal = fetch;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
+    if (path === "/faucet") {
+      assert.ok(opened);
+      assert.deepEqual(JSON.parse(init.body), { address: HERE, to: ME });
+      funded = true;
+      return Response.json({ ok: { signature: "tx", lamports: "1", above: "0" } });
+    }
+    return normal(url, init);
+  };
+  const call = wallet.core.call;
+  wallet.core.call = r => r.verifyAccount && funded ? { ...call(r), lamports: "9000001", seq: "4" } : call(r);
+  assert.equal((await ledger.openAndFund(() => { opened = true; })).signature, "tx");
+});
+
 test("a withdrawal whose answer was lost is found, and its payout can be claimed", async () => {
   const net = { batches: 4, exits: {} };
   net.onTaken = () => { net.down = true; net.exits[4] = [pays(7), pays(1_000_000)]; };

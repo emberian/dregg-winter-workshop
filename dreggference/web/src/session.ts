@@ -6,7 +6,7 @@ import { batch, createComputed, createSignal, on } from "solid-js";
 import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
-import { type CredentialProver, type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
+import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
@@ -126,14 +126,16 @@ export function createSession(chain: Chain) {
     return ledger;
   }
 
+  const install = prepareEmbedded({ wasm: walletBytes, style: walletStyle, network: chain.network,
+    worker: () => heard(new Worker(new URL("./cipherclerk.worker.ts", import.meta.url), { type: "module" })) });
   function installed(): SolanaSquaredWallet {
     if (!wallet) {
-      ({ wallet, keeper, credentials: credentialProver } = installEmbedded({ wasm: walletBytes, style: walletStyle, network: chain.network,
-        worker: () => heard(new Worker(new URL("./cipherclerk.worker.ts", import.meta.url), { type: "module" })) }));
+      ({ wallet, keeper, credentials: credentialProver } = install());
       wallet.features["standard:events"].on("change", ({ accounts }) => { if (!accounts?.length) left(); });
     }
     return wallet;
   }
+  const [registering, setRegistering] = createSignal<string>();
   let generation = 0, retry: ReturnType<typeof setTimeout> | undefined;
   function left() {
     ++generation;
@@ -143,7 +145,7 @@ export function createSession(chain: Chain) {
     reading = ledger = listsOf = undefined;
     seen = ""; paying = false; payable.clear();
     batch(() => {
-      setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
+      setRegistering(undefined); setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
       setElsewhere(undefined); setHanded(undefined); setWaits(false); setPasskeyed(false); setOpening(false);
     });
   }
@@ -315,6 +317,21 @@ export function createSession(chain: Chain) {
     return plainly((await actEntry(run, true)).detail, of);
   }
 
+  /** A visit to Payments while Accounts is waiting must not start a second faucet request. */
+  async function openAccount(): Promise<void> {
+    if (registering()) return;
+    if (view()?.account !== null) { if (good(view()?.account)) chain.arrived(); return; }
+    const l = mine(), network = chain.network()!;
+    setRegistering(network.oneTime ? "Opening your account…" : "Opening your account and requesting test notes…");
+    try {
+      await actEntry(x => x.openAndFund(() => {
+        if (l !== ledger) throw new Error("Wallet or network changed.");
+        chain.arrived();
+        setRegistering(network.oneTime ? "Getting test SOL…" : "Checking your test notes…");
+      }), true);
+    } finally { if (l === ledger) setRegistering(undefined); }
+  }
+
   /** Where a Solana account is. It takes no wallet. */
   async function crossing(address: string): Promise<Crossing> {
     const network = chain.network();
@@ -406,7 +423,7 @@ export function createSession(chain: Chain) {
     save: (label: string, { name, owner, changes }: Person) => directory().contacts({ kind: "save", label, reviewed: { name, owner, changes } }),
     forget: (owner: string) => directory().contacts({ kind: "remove", owner }),
     passkeys, waits, ofPasskey: async () => await keeper?.ofPasskey() !== undefined,
-    credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
+    registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana, refresh, moved, act, actEntry, ledger: mine,
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
@@ -423,9 +440,19 @@ export function createSession(chain: Chain) {
     holds,
     backup: () => { if (!keeper) throw new Error("The extension keeps the recovery code."); return keeper.backup(); },
     async show() {
-      const l = mine(); setShowing(true);
-      try { await wallet!.features["solanasquared:shielded"].notes(chain.state()!.of!); if (l === ledger) await again(); }
-      catch (e) { if (l === ledger) setShowing(false); throw e; }
+      const l = mine(), state = chain.state();
+      if (!state?.of) throw new Error("There is no shielded account here.");
+      // Ask for permission and the verified bucket sync together. Do not send the full
+      // history through an extra trial scan before the wallet resumes its checkpoint.
+      const notes = await wallet!.features["solanasquared:shielded"].syncedNotes(state.of);
+      if (l !== ledger) return;
+      const current = view(), checked = good(current?.batch);
+      if (current && checked && checked.postState === state.commitment && BigInt(checked.seq) + 1n === BigInt(state.batches) && !reading) {
+        batch(() => { setView({ ...current, notes: [...notes] }); setShowing(true); });
+      } else {
+        setShowing(true);
+        await again();
+      }
     },
     /** Links and payments to names that nobody has taken, on the other networks of this site: signing out takes the only way to get them back. A payment whose letter did not go out is
      *  one too, though the list has it as failed: the node there says what is in each. */

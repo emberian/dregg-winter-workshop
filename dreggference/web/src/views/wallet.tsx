@@ -52,11 +52,11 @@ export function You(p: Personal & { at: string }) {
 }
 
 function Accounts(p: Personal) {
-  const { chain, session } = p, [step, setStep] = createSignal("");
-  const opens = doing(() => opened(chain, session, setStep));
+  const { chain, session } = p;
+  const opens = doing(session.openAccount);
   return <>
     <h1>Your accounts</h1>
-    <Show when={opens.state().is === "busy"}><p class="empty" role="status">{step()}</p></Show>
+    <Show when={session.registering()}>{step => <p class="empty" role="status">{step()}</p>}</Show>
     <Outcome of={opens} />
     <Switch fallback={<p class="empty" role="status">Reading your wallet…</p>}>
       <Match when={session.elsewhere()}><p class="banner">Your wallet is on {session.elsewhere()}. <a href="#/network/node">Check the network</a>.</p></Match>
@@ -74,7 +74,10 @@ function Accounts(p: Personal) {
           Wallet data may be out of date. {reason()} <button class="text" type="button" onClick={() => void session.refresh()}>Retry</button>
         </p>}</Show>
         <Show when={session.view() && session.me()} keyed
-          fallback={<Show when={!session.trouble()}><p class="empty" role="status">Reading balances…</p></Show>}>
+          fallback={<Panel title="On Solana" side={<a href="#/you/keys">Keys and recovery</a>}>
+            <Facts of={[["Address", <Copy text={session.me()!.address} what="your Solana address" />]]} />
+            <Show when={!session.trouble()}><p class="empty" role="status">Reading balances…</p></Show>
+          </Panel>}>
           {me => <Holdings chain={chain} session={session} me={me} />}
         </Show>
       </Match>
@@ -105,7 +108,7 @@ function Holdings(p: Personal & { me: Me }) {
     <div class="stack wide">
       <Panel title={chain.network()?.name ?? "Balances"} side={<a href="#/you/pay">Send or request SOL</a>}>
         <h3>Public account</h3>
-        <Switch fallback={<p class="empty">No public account yet. <a href="#/you/pay">Open an account</a></p>}>
+        <Switch fallback={<Show when={!session.registering()}><p class="empty">No public account yet. <a href="#/you/pay">Open an account</a></p></Show>}>
           <Match when={bad(session.view()?.account)}>{e => <p class="outcome" role="alert" data-is="failed">
             Couldn’t read your public balance. {e()} <button type="button" class="text" onClick={() => void session.refresh()}>Retry</button>
           </p>}</Match>
@@ -347,10 +350,10 @@ type Way = "send" | "add" | "withdraw" | "request";
 const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"]];
 
 export function Wallet(p: { chain: Chain; session: Session }) {
-  const { chain, session } = p, [way, setWay] = createSignal<Way>("send"), [asks, setAsks] = createSignal(false), [step, setStep] = createSignal("");
+  const { chain, session } = p, [way, setWay] = createSignal<Way>("send"), [asks, setAsks] = createSignal(false);
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, other = () => account() && !account()!.mine;
   /** The account request can outlive the sheet that launched it. */
-  const opens = doing(() => opened(chain, session, setStep));
+  const opens = doing(session.openAccount);
   createEffect(() => { if (session.me()) setAsks(false); });
   const home = live<Home>(chain, () => "");
   /** Use the median observed settlement time. Do not advertise a default when the index has no measurements. */
@@ -363,11 +366,11 @@ export function Wallet(p: { chain: Chain; session: Session }) {
   };
   const gate: Gate = {
     settles,
-    empty: () => account()?.mine === true && spendable(session) === 0n && opens.state().is !== "busy",
+    empty: () => account()?.mine === true && spendable(session) === 0n && !session.registering(),
     add: () => setWay("add"),
     ready: () => account()?.mine === true,
-    busy: () => !chain.network() ? "Connecting…" : opens.state().is === "busy" ? step() : bad(session.view()?.account) ? "Account unavailable"
-      : session.opening() || (session.me() && !session.view()) ? "Reading your account…" : undefined,
+    busy: () => !chain.network() ? "Connecting…" : session.registering() ?? (bad(session.view()?.account) ? "Account unavailable"
+      : session.opening() || (session.me() && !session.view()) ? "Reading your account…" : undefined),
     name: () => none() ? (chain.network()?.oneTime ? "Open it and get test SOL" : "Open a public account") : session.waits() ? "Open your account" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
   const task = () => {
     switch (way()) {
@@ -417,16 +420,6 @@ export function Wallet(p: { chain: Chain; session: Session }) {
 /** What stands between a visitor and an action: until there is an account, the action's button opens one. What was typed stays. */
 type Gate = { settles: () => string | undefined; empty: () => boolean; add: () => void; ready: () => boolean; busy: () => string | undefined; name: () => string; go: () => void };
 const Do = (p: { gate: Gate; pays?: boolean; children: JSX.Element }) => <Show when={!p.pays || !p.gate.empty()} fallback={<div class="go"><button type="button" class="primary" onClick={() => p.gate.add()}>Add SOL first</button></div>}><Show when={p.gate.ready()} fallback={<div class="go"><button type="button" class="primary" disabled={p.gate.busy() !== undefined} onClick={() => p.gate.go()}>{p.gate.busy() ?? p.gate.name()}</button></div>}>{p.children}</Show></Show>;
-
-/** Open the account, if there is none, and have the faucet pay it. */
-async function opened(chain: Chain, session: Session, tell: (what: string) => void): Promise<void> {
-  if (session.view()?.account !== null) { if (good(session.view()?.account)) chain.arrived(); return; }
-  tell("Opening your account…");
-  await session.act(x => x.open());
-  chain.arrived();
-  tell(chain.network()?.oneTime ? "Getting test SOL…" : "Getting test notes…");
-  await session.act(x => x.faucet());
-}
 
 function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> }) {
   const { session } = p, [code, setCode] = createSignal(""), [restoring, setRestoring] = createSignal(false);

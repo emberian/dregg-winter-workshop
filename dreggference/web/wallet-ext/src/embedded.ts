@@ -66,8 +66,16 @@ export type CredentialProver = Pick<Keeper, "presentTrade" | "presentScoped" | "
 export const extension = (): SolanaSquaredWallet | undefined => getWallets().get().find(w => w.name === WALLET_NAME) as SolanaSquaredWallet | undefined;
 
 /** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, for the standalone worker; `credentials` is where `prover.credentials.wasm` is; `worker` may start a worker with its own prover; `names` and `pieces`, beside the first, are where `names.wasm` and `art.wasm` are, for a page whose users take names or move pieces; `style` the text of `style.css`. */
-export function installEmbedded(options: { wasm: BufferSource | string | URL | (() => Promise<BufferSource>); prover?: string | URL; credentials?: string | URL; worker?: () => Worker; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined }): { wallet: SolanaSquaredWallet; keeper?: Keeper; credentials: CredentialProver } {
-  const other = extension();
+type Options = { wasm: BufferSource | string | URL | (() => Promise<BufferSource>); prover?: string | URL; credentials?: string | URL; worker?: () => Worker; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined };
+type Installed = { wallet: SolanaSquaredWallet; keeper?: Keeper; credentials: CredentialProver };
+
+export function installEmbedded(options: Options): Installed {
+  return prepareEmbedded(options)();
+}
+
+/** Start the keyless worker while the page discovers its network. Select the provider only
+ * when the network is ready, so an extension registering during discovery still wins. */
+export function prepareEmbedded(options: Options): () => Installed {
 
   // Made here, so that a page whose policy allows no inline style can have the wallet.
   let style: CSSStyleSheet | undefined;
@@ -225,8 +233,16 @@ export function installEmbedded(options: { wasm: BufferSource | string | URL | (
     dcapiCancel: keeper.dcapiCancel,
     dcapiInspect: keeper.dcapiInspect,
   };
-  if (other) return { wallet: other, credentials };
-  return { keeper, credentials, wallet: register(createWallet({
-    request: (r: PageRequest) => call("serve", [encode(r), options.network?.()]),
-  })) };
+  // A failed speculative load is retried by started() on the next call.
+  if (!extension()) void started().catch(() => {});
+  return () => {
+    const other = extension();
+    if (other) {
+      if (stop) stop(); else { generation++; made = undefined; }
+      return { wallet: other, credentials };
+    }
+    return { keeper, credentials, wallet: register(createWallet({
+      request: (r: PageRequest) => call("serve", [encode(r), options.network?.()]),
+    })) };
+  };
 }
