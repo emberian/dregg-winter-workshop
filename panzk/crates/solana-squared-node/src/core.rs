@@ -2062,7 +2062,11 @@ impl NodeCore {
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SlabKeys { registration_hex }, .. } => c.hear_slab(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SeatGiven { gift_hex }, .. } => c.hear_gift(&gift_hex).map(|()| vec![]),
-            NodeIn::Net { msg: WireMsg::HandoffSignature { epoch, member, signature_hex }, .. } => {
+            NodeIn::Net { from, msg: WireMsg::HandoffSignature { epoch, member, signature_hex } } => {
+                // Whether it is good is seen when L1 has what it is of. Until then one that somebody else sent would stand in the place of the member's own.
+                if from != PeerId::Committee(member) {
+                    return Err("another member's signature of an entry".into());
+                }
                 let signature = decode_hex_exact("signature_hex", &signature_hex)?;
                 c.terms.as_mut().ok_or("this vault has no committee")?.hear(epoch, member, signature);
                 c.follow_terms()

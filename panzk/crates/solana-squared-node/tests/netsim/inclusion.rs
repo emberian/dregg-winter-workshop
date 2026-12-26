@@ -55,6 +55,27 @@ impl Sim {
     }
 }
 
+/// One seat sends the others an empty batch of its own for the first number, in the last round there is. The ledger goes on.
+#[test]
+fn a_seat_that_proposes_stops_nothing() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 13, 0, None);
+    let lane = s.com.lane(0, c.manifest.max_rounds - 1);
+    let (b, a) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], [9; 50]).unwrap();
+    for to in 0..3 {
+        let msg = WireMsg::ProposeBlind {
+            lane_hex: hex::encode(lane.bytes()),
+            batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+            availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&a)),
+            valid_polka_hex: None,
+        };
+        s.feed(PeerId::Committee(to), NodeIn::Net { from: PeerId::Committee(3), msg });
+    }
+    s.until("the sequencer", 30_000, |s| s.open().is_some());
+    s.step_on(1);
+    assert!(s.audit.votes.iter().all(|v| v.ballot.batch != b.root()));
+}
+
 /// Nobody sends the sequencer the payment but a member, and it is in the batch that the member named. A sequencer that has no lists goes on without the seal of the batch that lacks one, and with the
 /// seals of the others.
 #[test]

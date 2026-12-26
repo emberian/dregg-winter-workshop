@@ -304,6 +304,9 @@ impl Finals {
             return Ok(News::default());
         }
         if c.named.statement.number > self.done + 1 && l1 == Some(c.named.statement) && !c.signatures.is_empty() {
+            // L1 says which statement it is, and not who signed it. The signatures are kept, shown to whoever asks and held against a second statement of a signer, so each has to be somebody's
+            // ([`Self::fill`]).
+            c.signed(&Weights::default())?;
             self.certify(&c)?;
             // What it opened itself since the last one it knew is not in this line of statements any more.
             self.line.retain(|n, e| *n > c.named.statement.number || !e.signatures.is_empty());
@@ -474,6 +477,20 @@ mod tests {
         n.all[2].show(l1.clone(), Some(l1.named.statement), &|_| None).unwrap();
         assert_eq!((n.all[2].done(), n.all[2].lacks(1)), (last, Some(last - KEPT as u64)));
         assert_eq!((n.all[2].lacks(last - 3), n.all[2].lacks(last)), (Some(last - 3), None));
+        // What L1 took last with a signature that is nobody's, or with its signers out of order, was not taken: nothing of it was kept, and nobody was held to have signed twice by it.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut away = Finals::open([7; 32], &[3; 50], dir.path()).unwrap();
+            let (mut nobodys, mut unordered) = (l1.clone(), l1.clone());
+            nobodys.signatures[0].1[0] ^= 1;
+            unordered.signatures.swap(0, 1);
+            for bad in [nobodys, unordered] {
+                assert!(away.show(bad, Some(l1.named.statement), &|_| None).is_err());
+                assert_eq!((away.done(), away.certified(last)), (0, None));
+            }
+            away.show(l1.clone(), Some(l1.named.statement), &|_| None).unwrap();
+            assert_eq!(away.certified(last), Some(l1.clone()));
+        }
         // Another statement of the number, or this one with a signature that is nobody's.
         let before = of(&n, last - 1);
         let other = Certified { named: Named::after(&of(&n, last - 2).named.statement, 10 * (last - 2) + 4, [5; 32], [9; 32]).unwrap(), ..before.clone() };

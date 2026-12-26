@@ -1050,3 +1050,6 @@ studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 fable-q3-peer	panzk-zkvm	lib	-	solana_squared::polytope_margin::settlement:: solana_squared::polytope_margin::tests::settlement_uses	light	-	-
 solana-markets	solana-squared-node	test:multi_node_e2e	-	seeded_market_http_gauge_and_bounties	heavy	-	--nocapture --test-threads=1
+q2-pass2	solana-squared-node	test:chaos_netsim	-	a_seat_that_proposes_stops_nothing	light	-	--nocapture
+q2-pass2	solana-squared-node	test:chaos_netsim	-	strangers_have_few_proofs_checked_at_once	light	-	--nocapture
+q2-pass2	solana-squared-node	lib	-	room_for_accounts_is_taken_for_so_many_calls	light	-	-

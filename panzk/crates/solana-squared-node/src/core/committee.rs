@@ -715,6 +715,10 @@ impl Seat {
         if c.chain.is_some() {
             return Err("a batch without its block".into());
         }
+        // A batch has no signature of its maker's, and a member prevotes once a round: with another's batch in the last round it would vote for none of the sequencer's.
+        if from != PeerId::Sequencer {
+            return Err("a batch from somebody who makes none".into());
+        }
         let lane = lane_of_hex(lane)?;
         if !c.numbered(lane.seq) {
             return Err(format!("number {} is not of epoch {}", lane.seq, c.com.roster.epoch));
@@ -1265,6 +1269,50 @@ mod tests {
         assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
         seat.given.has(&public.items);
         assert!(seat.given.list(&seat.key, instance, 0, 2).is_none());
+    }
+
+    #[test]
+    fn a_members_word_for_the_next_entry_is_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let epoch = made.manifest.handoff().unwrap().epoch + 1;
+        let word = |n: u8| WireMsg::HandoffSignature { epoch, member: 2, signature_hex: hex::encode([n; 64]) };
+        node.handle(NodeIn::Net { from: PeerId::Committee(2), msg: word(1) }).unwrap();
+        assert!(node.handle(NodeIn::Net { from: PeerId::Committee(1), msg: word(2) }).is_err());
+        assert_eq!(node.common.terms.as_ref().unwrap().signers(), [2]);
+    }
+
+    /// A seat that sends the members a batch of its own, in the last round there is, takes nobody's vote from the sequencer's.
+    #[test]
+    fn nobody_but_the_sequencer_has_a_batch_voted_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 4, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let propose = |node: &NodeCore, round: u8, public: u8| {
+            let lane = node.common.com.lane(0, round);
+            let (b, a) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], [public; 50]).unwrap();
+            WireMsg::ProposeBlind {
+                lane_hex: hex::encode(lane.bytes()),
+                batch_wire_hex: hex::encode(crate::wire::encode_blind_batch(&b)),
+                availability_wire_hex: hex::encode(crate::wire::encode_availability(&a)),
+                valid_polka_hex: None,
+            }
+        };
+        let (theirs, ours) = (propose(&node, 3, 9), propose(&node, 0, 7));
+        for from in [PeerId::Committee(1), PeerId::LightClient(0), PeerId::Prover(0)] {
+            assert!(node.handle(NodeIn::Net { from, msg: theirs.clone() }).is_err(), "{from:?}");
+        }
+        let out = node.handle(NodeIn::Net { from: PeerId::Sequencer, msg: ours }).unwrap();
+        assert!(matches!(&out[..], [NodeEffect::Send { to: PeerId::Sequencer, msg: WireMsg::CastVote { .. } }]), "{out:?}");
     }
 
     /// A member signs for no entry that it does not see in L1's queue itself: not one made up, not one changed, and none before it has seen L1.
