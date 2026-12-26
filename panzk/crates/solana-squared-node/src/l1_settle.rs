@@ -301,7 +301,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     && statement.post_root == post && statement.consumed_to == h.inbox
                     && statement.next_committee_or_enc_update == [0; 32]
                     && statement.exits_count as usize == leaves.len()
-                    && statement.exits_merkle_root == clean::root(&h.instance, h.seq, &leaves)?
+                    && statement.exits_merkle_root == clean::root(&h.instance, &leaves)?
                 {
                     let old = clean::Frame { batch: h.seq, statement, rotation: None };
                     return self.verify_and_settle_at(&old, bytes, size, Some(head));
@@ -708,22 +708,23 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// Show L1 what `shown` has, for the ledger that `who` stands for, in the account at `at`, which `seed` gives the payer.
     pub(super) fn show(&mut self, shown: &Shown, who: &Address, at: Pubkey, seed: &str) -> Result<bool, String> {
         let (l1, payer) = (self.l1, self.l1.payer()?);
-        let (states, space) = (shown.states(&payer.pubkey().to_bytes(), who)?, shown.space);
-        // A call can leave all as it was, such as a piece that is there already. Then the account is past it, or whoever is stopped after each transaction sends that one for ever.
-        let place = |held: &[u8]| states.iter().rposition(|s| l1_shown::bytes(s) == held);
+        let (key, space) = (payer.pubkey().to_bytes(), shown.space);
         let ours = vec![signer(payer), rw(at)];
-        let mut held = self.now(&at, space)?;
-        if held.as_ref().is_some_and(|h| place(h).is_none()) {
-            if !self.sent_all(&[Call::new(vec![l1.ix(ours.clone(), vec![vault::CLAIMS_CLOSE])], CALL_UNITS)], true)? {
+        let resumed = {
+            let held = self.now(&at, space)?;
+            let resumed = shown.resume(&key, who, held.as_deref())?;
+            if held.is_some() && resumed.is_none()
+                && !self.sent_all(&[Call::new(vec![l1.ix(ours.clone(), vec![vault::CLAIMS_CLOSE])], CALL_UNITS)], true)?
+            {
                 return Ok(false);
             }
-            held = None;
-        }
-        let mut done = held.as_deref().and_then(place);
-        let read_by = |n: usize| shown.calls[..n].iter().filter(|c| c.data[0] == vault::CLAIMS_SPENT).count();
-        self.close(&shown.checks[..read_by(done.unwrap_or(0))]);
+            resumed
+        };
+        let mut done = resumed.map(|(n, _)| n);
+        let mut spent = resumed.map_or(0, |(_, spent)| spent);
+        self.close(&shown.checks[..spent]);
         // The accounts of the proofs that are checked, of the first of all on.
-        let mut stages: Vec<Pubkey> = shown.checks[..read_by(done.unwrap_or(0))].iter().map(|c| self.l1.stage(c)).collect::<Result<_, _>>()?;
+        let mut stages: Vec<Pubkey> = shown.checks[..spent].iter().map(|c| self.l1.stage(c)).collect::<Result<_, _>>()?;
         // Pieces that are written take any order, and so do the calls that carry one leg on, which are alike: those go out together.
         let any = |c: &l1_shown::Call| matches!(c.data[0], vault::CLAIMS_WRITE | vault::CLAIMS_NOTES_GO).then_some(c.data[0]);
         while done != Some(shown.calls.len()) {
@@ -745,7 +746,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                     let mut data = call.data.clone();
                     let mut reads = vec![];
                     if data[0] == vault::CLAIMS_SPENT {
-                        let which = read_by(n);
+                        let which = spent;
                         let check = shown.checks.get(which).ok_or("a proof that nobody gave")?;
                         if which == stages.len() {
                             if !read.is_empty() {
@@ -771,6 +772,9 @@ impl<R: L1Rpc> Settling<'_, R> {
                         break;
                     }
                     (units, n) = (units + more_units, n + 1);
+                    // Charge a proof only after its call fits. A truncated call
+                    // is retried in the next transaction at the same index.
+                    spent += usize::from(call.data[0] == vault::CLAIMS_SPENT);
                     read.extend(reads);
                 }
                 if all.len() == first && done.is_some() {
@@ -789,7 +793,8 @@ impl<R: L1Rpc> Settling<'_, R> {
             if !self.sent_all(&txs, false)? {
                 // One of an earlier attempt landed after all: the next goes on from what is there.
                 let there = self.now(&at, space)?;
-                if there.as_deref() != done.map(|d| l1_shown::bytes(&states[d])) {
+                let before = done.map(|d| shown.after(&key, who, d)).transpose()?;
+                if there.as_deref() != before.as_deref().map(l1_shown::bytes) {
                     return Err(format!("the claims of batch {} moved on under this attempt: {}", self.h.seq, self.refused.join("; ")));
                 }
                 return Ok(false);

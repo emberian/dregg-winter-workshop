@@ -127,35 +127,47 @@ impl Shown {
     /// the verifier's program's to say, and is taken here.
     pub fn states(&self, payer: &Address, vault: &Address) -> Result<Vec<Vec<u64>>, String> {
         let mut all = Vec::new();
-        self.each(payer, vault, |w| all.push(w.to_vec()))?;
+        self.replay(payer, vault, self.calls.len(), |_, _, w| all.push(w.to_vec()))?;
         Ok(all)
     }
 
-    fn each(&self, payer: &Address, vault: &Address, mut see: impl FnMut(&[u64])) -> Result<(), String> {
+    /// Validate the complete script before sending anything. Repeated writes may
+    /// leave identical bytes, so resume after the *last* match, with its proof count.
+    pub(crate) fn resume(&self, payer: &Address, vault: &Address, held: Option<&[u8]>) -> Result<Option<(usize, usize)>, String> {
+        let mut at = None;
+        self.replay(payer, vault, self.calls.len(), |n, spent, w| {
+            if held.is_some_and(|b| b == bytes(w)) {
+                at = Some((n, spent));
+            }
+        })?;
+        Ok(at)
+    }
+
+    /// Only a failed submission needs the exact account before its transaction.
+    pub(crate) fn after(&self, payer: &Address, vault: &Address, n: usize) -> Result<Vec<u64>, String> {
+        self.replay(payer, vault, n, |_, _, _| {})
+    }
+
+    fn replay(&self, payer: &Address, vault: &Address, n: usize, mut see: impl FnMut(usize, usize, &[u64])) -> Result<Vec<u64>, String> {
         let mut w = vec![0u64; self.space / 8];
         {
             let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
             claim_run::open(h, m, payer, vault, &self.opening, 0, |_| None).map_err(|e| format!("the opening of the claims: {e:?}"))?;
         }
-        see(&w);
+        see(0, 0, &w);
         let mut checks = self.checks.iter();
-        for (i, call) in self.calls.iter().enumerate() {
+        for (i, call) in self.calls.get(..n).ok_or("more calls than the script has")?.iter().enumerate() {
             let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
             let next = matches!(call.data.first(), Some(&CLAIMS_SPENT)).then(|| checks.next()).flatten();
             run(h, m, call, next).map_err(|e| format!("call {i} of the claims: {e:?}"))?;
-            see(&w);
+            see(i + 1, self.checks.len() - checks.len(), &w);
         }
-        Ok(())
+        Ok(w)
     }
 
     /// The account when all is shown, for whoever checks as L1 does and pays for nothing.
     pub fn whole(&self, vault: &Address) -> Result<Vec<u64>, String> {
-        let mut last = Vec::new();
-        self.each(&[0; 32], vault, |w| {
-            last.clear();
-            last.extend_from_slice(w);
-        })?;
-        Ok(last)
+        self.after(&[0; 32], vault, self.calls.len())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -239,4 +251,30 @@ pub fn units(call: &Call) -> u32 {
 /// The bytes of an account that [`Shown::states`] tells of.
 pub fn bytes(state: &[u64]) -> &[u8] {
     machine::bytes(state)
+}
+
+#[test]
+fn resume_validates_the_suffix_and_skips_repeated_writes() {
+    let write = |b| Call { data: vec![CLAIMS_WRITE, 0, 0, 0, 0, b], signed: vec![] };
+    let mut shown = Shown {
+        space: claim_run::HEAD + claim_run::MESSAGE,
+        opening: vec![0; 8 + 48 + 2], // zero stack and heap, book digest, no Solana or treasuries
+        calls: vec![write(4), write(4), write(5), write(6)],
+        checks: vec![],
+    };
+    let (payer, vault) = ([0; 32], [7; 32]);
+    let all = shown.states(&payer, &vault).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(shown.whole(&vault).unwrap(), all[4]);
+    assert_eq!(shown.resume(&payer, &vault, None).unwrap(), None);
+    assert_eq!(shown.resume(&[1; 32], &vault, Some(bytes(&all[0]))).unwrap(), None);
+    for (n, w) in all.iter().enumerate() {
+        let last = if n == 1 { 2 } else { n };
+        assert_eq!(shown.resume(&payer, &vault, Some(bytes(w))).unwrap(), Some((last, 0)));
+        assert_eq!(&shown.after(&payer, &vault, n).unwrap(), w);
+    }
+    assert!(shown.after(&payer, &vault, 5).is_err());
+    shown.calls.push(Call::default());
+    assert!(shown.resume(&payer, &vault, Some(bytes(&all[1]))).is_err());
+    assert!(shown.resume(&payer, &vault, None).is_err());
 }
