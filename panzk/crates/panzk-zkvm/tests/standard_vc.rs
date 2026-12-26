@@ -390,22 +390,20 @@ fn zero_scope_refuses_dc_api_sd_jwt_and_webauthn_in_prover_and_verifier() {
 
 #[test]
 fn trade_slcl_projection_matches_lean_descriptor() {
-    use sha2::{Digest, Sha256};
+    use dsig_slab::slab_circuit::LoadedSlabCircuit;
     use panzk_zkvm::standard_vc::project_slcl_pub_io;
 
-    // SHA-256 of the two Lean trade descriptors. Only the full descriptors ship with the prover.
-
-    let cases: &[(&str, &[u8], &str, &str)] = &[
+    let cases: &[(&str, &[u8], &[u8], &str)] = &[
         (
             "sdjwt",
             include_bytes!("../descriptors/vc_sdjwt.slcl"),
-            "9dbeceacf19bbc5eb58d564c16aa588db7c8d5fedcad3e401d45b36469228e52",
+            include_bytes!("../descriptors/vc_sdjwt_trade.slcl"),
             include_str!("../descriptors/vc_sdjwt.map"),
         ),
         (
             "mdl",
             include_bytes!("../descriptors/vc_mdl.slcl"),
-            "31a5f2a4844beea712261a4c4d2fc2edfb1ece5422a00f0c6e65f46f6ad5645f",
+            include_bytes!("../descriptors/vc_mdl_trade.slcl"),
             include_str!("../descriptors/vc_mdl.map"),
         ),
     ];
@@ -421,6 +419,9 @@ fn trade_slcl_projection_matches_lean_descriptor() {
         let end: u32 = regs[..35].iter().sum();
         assert_eq!(end - start, 4);
         let projected = project_slcl_pub_io(full, start..end).unwrap();
-        assert_eq!(format!("{:x}", Sha256::digest(&projected)), lean_trade, "{name} projected SLCL differs from Lean");
+        assert_eq!(projected.as_slice(), lean_trade, "{name} projected SLCL must match Lean trade descriptor byte-for-byte");
+        let a = LoadedSlabCircuit::from_slcl_bytes(&projected).unwrap();
+        let b = LoadedSlabCircuit::from_slcl_bytes(lean_trade).unwrap();
+        assert_eq!(a.digest50(), b.digest50(), "{name} digest50 mismatch");
     }
 }

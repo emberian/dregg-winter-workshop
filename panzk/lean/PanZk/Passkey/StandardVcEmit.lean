@@ -123,6 +123,23 @@ def mapText (z : Size) : String :=
     line "regions" (lens z) ++ line "e" [o.doc.e] ++ line "x" [srcBase o.x] ++ line "y" [srcBase o.y] ++
     line "macs" [o.macs] ++ line "inputs" [(inputs z).length]
 
+/-- Keep the four credential pseudonym words private. The port and both signature interfaces remain public. -/
+def tradeCircuit (z : Size) (c : Circuit) : Circuit :=
+  { c with base := { c.base with pubIoWords := c.base.pubIoWords.filter fun w => w < R z 34 || R z 35 ≤ w } }
+
+/-- The projection changes only which words are disclosed. Each accepted witness still satisfies
+the entire original circuit with its original public values. -/
+theorem tradeCircuit_sat_iff (z : Size) (c : Circuit) (io : List (BitVec 64)) (w : Nat → BitVec 64) :
+    (tradeCircuit z c).Sat io w ↔
+      io = (tradeCircuit z c).base.pubIoWords.map w ∧ c.Sat (c.base.pubIoWords.map w) w := by
+  constructor
+  · rintro ⟨hb, hc⟩
+    obtain ⟨hio, hrows⟩ := (Dsig.Compiler.SlabGadgets.sat_iff_pubIo _ _ _).mp hb
+    exact ⟨hio, (Dsig.Compiler.SlabGadgets.sat_iff_pubIo _ _ _).mpr ⟨rfl, hrows⟩, hc⟩
+  · rintro ⟨hio, hb, hc⟩
+    exact ⟨(Dsig.Compiler.SlabGadgets.sat_iff_pubIo _ _ _).mpr
+      ⟨hio, ((Dsig.Compiler.SlabGadgets.sat_iff_pubIo _ _ _).mp hb).2⟩, hc⟩
+
 def emit1 (dir name : String) (z : Size) : IO Unit := do
   let c := circuit z
   let ins := List.range (pubCount z) ++ inputs z
@@ -130,10 +147,13 @@ def emit1 (dir name : String) (z : Size) : IO Unit := do
   unless c.runOkFast (arxFns (calls z)) ins ds do
     throw (IO.userError s!"{name}: a word no row defines")
   IO.FS.writeBinFile s!"{dir}/{name}.slcl" (Dsig.Compiler.SlabCall.encode c)
+  -- A trade discloses the port and uses zero scope. Its four pseudonym words stay in the witness.
+  IO.FS.writeBinFile s!"{dir}/{name}_trade.slcl" (Dsig.Compiler.SlabCall.encode (tradeCircuit z c))
   IO.FS.writeBinFile s!"{dir}/{name}.slrn" (encodeRun c ins.zipIdx ds)
   IO.FS.writeFile s!"{dir}/{name}.map" (mapText z)
   IO.println s!"{name}: {pubCount z} public words, {c.base.numWords} words, {c.base.andRows.length} rows, {c.base.shoutReads.length} reads, {((built z).2.2.filterMap Con.sha?).length} compressions"
 
 #assert_std_axioms circuit_sound
+#assert_std_axioms tradeCircuit_sat_iff
 
 end PanZk.Passkey.StandardVc
