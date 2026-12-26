@@ -42,16 +42,17 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
   };
   const latestSettled = () => {
     const seq = chain.status()?.vault?.seq;
-    return seq === undefined || seq <= 0 ? "None" : `#${count(seq - 1)}`;
+    return seq == null ? "Unknown" : seq === 0 ? "None yet" : `#${count(seq - 1)}`;
   };
   const vaultRoot = () => chain.network()?.vault ?? "";
   /** By whose stake the last batch is final, where producers vote on it, and otherwise what Solana takes a batch on. */
   const finality = () => {
     const s = chain.status(), f = s?.producers?.final;
-    if (f?.signed && f.total) return { value: `batch ${f.seq}`, sub: `final by ${f.signed} of ${f.total} stake` };
-    if (s?.certified_seq == null) return { value: "no batch yet", sub: "" };
-    const settled = chain.settles(s.certified_seq).done;
-    return { value: `batch ${s.certified_seq}`, sub: settled && s.settled_by ? `certified, settled by ${s.settled_by}` : "certified" };
+    if (s?.certified_seq == null) return { value: "No batch yet", sub: "" };
+    const seq = s.certified_seq, settled = chain.settles(seq).done;
+    const stage = settled ? (s.settled_by ? `Settled by ${s.settled_by}` : "Settled") : "Certified · awaiting settlement";
+    const stake = f?.seq === seq && f.signed && f.total ? ` · final by ${f.signed} of ${f.total} stake` : "";
+    return { value: `batch ${seq}`, sub: stage + stake };
   };
   return <div class="explorer">
     <div class="explorer-head">

@@ -125,6 +125,10 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
   return (
     <li class="step">
       <h3>{p.offer.name}</h3>
+      <Show when={lens() === "wire" && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(p.offer.name) && /^[0-9a-f]+$/.test(p.contract.address)}>
+        <p class="fine">To install this offer, put its offers.json and certificates in contracts/ and use your network manifest and account key.</p>
+        <pre>{`solana-squared bounty improve --network net/network.toml --contract ${p.contract.address} --key me.seed --offers contracts --name ${p.offer.name}`}</pre>
+      </Show>
       <p class="note">{count(BigInt(p.offer.cost))} constraint rows. {saved() > 0n
         ? `${count(saved())} fewer than the current circuit. Up to ${sol(prize())} if accepted.`
         : "This does not reduce the cost."}</p>
@@ -242,7 +246,7 @@ function Offers(p: Page & { contract: Contract }) {
       setChoices(readOffers(bundle, local));
     } else {
       const r = await fetch(FILES + "offers.json", { signal: AbortSignal.timeout(15_000) });
-      if (!r.ok || !r.headers.get("content-type")?.includes("json")) throw new Error("No site offers available. Try again or open your own files.");
+      if (!r.ok || !r.headers.get("content-type")?.includes("json")) throw new Error(`Could not load contracts/offers.json (HTTP ${r.status}). Try again or open your own files.`);
       setChoices(readOffers(await r.json()));
     }
   });

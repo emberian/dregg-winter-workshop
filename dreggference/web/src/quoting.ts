@@ -1166,7 +1166,12 @@ export function quoteDarkLadderLocal(
 
 // --- Constant-product pool, concentrated pool, orderbook, and the basket hall ---
 
-/** Exact local constant-product (`DRGPOOL5`) AMM quote with zero HTTP round-trips. */
+const Q64 = 1n << 64n;
+const AMOUNT_LIMIT = 1n << 62n;
+const ceilDiv = (n: bigint, d: bigint) => (n + d - 1n) / d;
+const poolFee = (lamports: bigint, bps: bigint) => ceilDiv(lamports * bps, 10_000n);
+
+/** Direct pool quote, excluding any separate clearing fee. The venue fee is always in lamports. */
 export function quoteConstantProductLocal(
   poolLamports: bigint,
   poolTokens: bigint,
@@ -1175,13 +1180,18 @@ export function quoteConstantProductLocal(
   feeBps = 30n,
 ): { paysAtoms: bigint; feeAtoms: bigint; impactPct: number; quoteMs: number } {
   const t0 = performance.now();
-  if (giveAtoms <= 0n || poolLamports <= 0n || poolTokens <= 0n) {
+  if (feeBps < 0n || feeBps > 10_000n) throw new RangeError("Fee must be between 0 and 10,000 bps.");
+  const [reserveIn, reserveOut] = sellTokens ? [poolTokens, poolLamports] : [poolLamports, poolTokens];
+  if (giveAtoms <= 0n || reserveIn <= 0n || reserveOut <= 0n ||
+      reserveIn + giveAtoms >= AMOUNT_LIMIT || reserveOut >= AMOUNT_LIMIT) {
     return { paysAtoms: 0n, feeAtoms: 0n, impactPct: 0, quoteMs: performance.now() - t0 };
   }
-  const [reserveIn, reserveOut] = sellTokens ? [poolTokens, poolLamports] : [poolLamports, poolTokens];
-  const feeAtoms = (giveAtoms * feeBps) / 10_000n;
-  const netIn = giveAtoms - feeAtoms;
-  const paysAtoms = (netIn * reserveOut) / (reserveIn + netIn);
+  const feeIn = sellTokens ? 0n : poolFee(giveAtoms, feeBps);
+  const netIn = giveAtoms - feeIn;
+  const grossOut = (netIn * reserveOut) / (reserveIn + netIn);
+  const feeOut = sellTokens ? poolFee(grossOut, feeBps) : 0n;
+  const paysAtoms = grossOut - feeOut;
+  const feeAtoms = feeIn + feeOut;
   const idealOut = Number(giveAtoms) * (Number(reserveOut) / Number(reserveIn));
   const impactPct = idealOut > 0 ? Math.max(0, (1 - Number(paysAtoms) / idealOut) * 100) : 0;
   return { paysAtoms, feeAtoms, impactPct, quoteMs: performance.now() - t0 };
@@ -1191,6 +1201,10 @@ export function quoteConstantProductLocal(
 export function quoteClmmSwapLocal(params: {
   sqrtPriceQ64: bigint;
   activeTick: number;
+  /** From the venue snapshot. Fixtures without it encode all liquidity in tick deltas. */
+  liquidity?: bigint;
+  limitSqrtPriceQ64?: bigint;
+  reserves?: { lamports: string; tokens: string };
   ticks: readonly { sqrtPrice: string; net: string }[];
   feePartsBps: bigint;
   sellTokens: boolean;
@@ -1198,91 +1212,56 @@ export function quoteClmmSwapLocal(params: {
 }): { paysAtoms: bigint; crosses: number; nextSqrtPriceQ64: bigint; quoteMs: number } {
   const t0 = performance.now();
   const { ticks, sellTokens, giveAtoms, feePartsBps } = params;
-  if (giveAtoms <= 0n || params.sqrtPriceQ64 <= 0n) {
-    return { paysAtoms: 0n, crosses: 0, nextSqrtPriceQ64: params.sqrtPriceQ64, quoteMs: performance.now() - t0 };
-  }
-  const Q64 = 1n << 64n;
-  // Reconstruct liquidity across tick intervals `[i, i+1)`.
-  const intervals: { lo: bigint; hi: bigint; liq: bigint }[] = [];
-  let running = 0n;
-  for (let i = 0; i + 1 < ticks.length; i++) {
-    running += BigInt(ticks[i]!.net);
-    intervals.push({
-      lo: BigInt(ticks[i]!.sqrtPrice),
-      hi: BigInt(ticks[i + 1]!.sqrtPrice),
-      liq: running > 0n ? running : 0n,
-    });
-  }
-  if (intervals.length === 0) {
-    return { paysAtoms: 0n, crosses: 0, nextSqrtPriceQ64: params.sqrtPriceQ64, quoteMs: performance.now() - t0 };
-  }
-
+  const empty = () => ({
+    paysAtoms: 0n, crosses: 0, nextSqrtPriceQ64: params.sqrtPriceQ64, quoteMs: performance.now() - t0,
+  });
+  if (giveAtoms <= 0n || giveAtoms >= AMOUNT_LIMIT || params.sqrtPriceQ64 <= 0n ||
+      feePartsBps < 0n || feePartsBps > 10_000n || !Number.isInteger(params.activeTick) ||
+      params.activeTick < 0 || params.activeTick + 1 >= ticks.length) return empty();
+  let L = params.liquidity ?? ticks.slice(0, params.activeTick + 1).reduce((sum, t) => sum + BigInt(t.net), 0n);
   let curSqrt = params.sqrtPriceQ64;
-  let idx = Math.max(0, Math.min(intervals.length - 1, params.activeTick));
-  let remIn = (giveAtoms * (10_000n - feePartsBps)) / 10_000n;
+  let idx = params.activeTick;
+  let remIn = sellTokens ? giveAtoms : giveAtoms - poolFee(giveAtoms, feePartsBps);
   let totalOut = 0n;
   let crosses = 0;
 
-  // `sqrtPrice` is `sqrt(lamports / token_atom) * 2^64`:
-  // Buying tokens (`!sellTokens`, giving lamports `dy`): `sqrt` decreases toward `lo` or increases depending on convention.
-  // In `ranges.tsx`: `priceOf(root) = root * root * 1_000_000 >> 128` = lamports per 1e6 token atoms!
-  // So higher `sqrtPrice` = more lamports per token (higher token price in SOL):
-  // - Buying token with SOL (`!sellTokens`, adding lamports): token gets more expensive -> `curSqrt` moves UP (`idx++`).
-  // - Selling token for SOL (`sellTokens`, adding tokens): token gets cheaper -> `curSqrt` moves DOWN (`idx--`).
-  while (remIn > 0n && idx >= 0 && idx < intervals.length) {
-    const iv = intervals[idx]!;
-    const L = iv.liq;
-    if (L > 0n) {
-      if (!sellTokens) {
-        // Giving lamports `dLamports = L * (sqrtNew - curSqrt) >> 64`
-        const target = iv.hi > curSqrt ? iv.hi : curSqrt;
-        const maxLamports = (L * (target - curSqrt)) >> 64n;
-        if (remIn >= maxLamports && maxLamports > 0n) {
-          // Cross whole interval
-          const outTok = curSqrt > 0n && target > 0n ? ((L * (target - curSqrt) * Q64) / (target * curSqrt)) : 0n;
-          totalOut += outTok;
-          remIn -= maxLamports;
-          curSqrt = target;
-          crosses++;
-        } else if (target > curSqrt) {
-          const nextSqrt = curSqrt + ((remIn << 64n) / L);
-          const capped = nextSqrt > target ? target : nextSqrt;
-          const outTok = curSqrt > 0n && capped > 0n ? ((L * (capped - curSqrt) * Q64) / (capped * curSqrt)) : 0n;
-          totalOut += outTok;
-          curSqrt = capped;
-          remIn = 0n;
-          crosses = Math.max(1, crosses);
-          break;
-        }
-      } else {
-        // Giving token atoms `dTokens = L * (curSqrt - sqrtNew) * 2^64 / (curSqrt * sqrtNew)`
-        const target = iv.lo < curSqrt ? iv.lo : curSqrt;
-        const maxTokens = target > 0n && curSqrt > target ? ((L * (curSqrt - target) * Q64) / (curSqrt * target)) : 0n;
-        if (remIn >= maxTokens && maxTokens > 0n) {
-          const outLamports = (L * (curSqrt - target)) >> 64n;
-          totalOut += outLamports;
-          remIn -= maxTokens;
-          curSqrt = target;
-          crosses++;
-        } else if (curSqrt > target && target > 0n) {
-          // `1/nextSqrt = 1/curSqrt + remIn / (L * 2^64) => nextSqrt = (L * 2^64 * curSqrt) / (L * 2^64 + remIn * curSqrt)`
-          const num = L * Q64 * curSqrt;
-          const den = L * Q64 + remIn * curSqrt;
-          const nextSqrt = den > 0n ? num / den : target;
-          const capped = nextSqrt < target ? target : nextSqrt;
-          const outLamports = curSqrt > capped ? ((L * (curSqrt - capped)) >> 64n) : 0n;
-          totalOut += outLamports;
-          curSqrt = capped;
-          remIn = 0n;
-          crosses = Math.max(1, crosses);
-          break;
-        }
-      }
-    }
+  while (remIn > 0n) {
+    const low = ticks[idx], high = ticks[idx + 1];
+    if (!low || !high || L <= 0n || L >= AMOUNT_LIMIT) return empty();
+    const lo = BigInt(low.sqrtPrice), hi = BigInt(high.sqrtPrice);
+    if (lo <= 0n || hi <= lo || curSqrt < lo || curSqrt > hi) return empty();
+    const target = sellTokens ? lo : hi;
+    // Round input up to cross a tick, output down at each step.
+    const need = sellTokens
+      ? ceilDiv(L * (curSqrt - target) * Q64, curSqrt * target)
+      : ceilDiv(L * (target - curSqrt), Q64);
+    const cross = need <= remIn;
+    const next = cross ? target : sellTokens
+      ? ceilDiv(L * Q64 * curSqrt, L * Q64 + remIn * curSqrt)
+      : curSqrt + remIn * Q64 / L;
+    totalOut += sellTokens
+      ? L * (curSqrt - next) / Q64
+      : L * (next - curSqrt) * Q64 / (next * curSqrt);
+    if (totalOut >= AMOUNT_LIMIT) return empty();
+
+    const limit = params.limitSqrtPriceQ64;
+    if (limit !== undefined && (sellTokens ? next < limit : next > limit)) return empty();
+    curSqrt = next;
+    remIn -= cross ? need : remIn;
+    if (!cross) break;
+    L += sellTokens ? -BigInt(low.net) : BigInt(high.net);
     idx += sellTokens ? -1 : 1;
+    // Even an exact crossing must leave the pool in an active interval.
+    if (idx < 0 || idx + 1 >= ticks.length || L <= 0n || L >= AMOUNT_LIMIT) return empty();
+    crosses++;
   }
 
-  return { paysAtoms: totalOut, crosses, nextSqrtPriceQ64: curSqrt, quoteMs: performance.now() - t0 };
+  const r = params.reserves;
+  if (r && (BigInt(sellTokens ? r.tokens : r.lamports) + giveAtoms >= AMOUNT_LIMIT ||
+            BigInt(sellTokens ? r.lamports : r.tokens) < totalOut)) return empty();
+  const paysAtoms = totalOut - (sellTokens ? poolFee(totalOut, feePartsBps) : 0n);
+  if (remIn !== 0n || paysAtoms <= 0n) return empty();
+  return { paysAtoms, crosses, nextSqrtPriceQ64: curSqrt, quoteMs: performance.now() - t0 };
 }
 
 /**
@@ -1296,28 +1275,22 @@ export function quoteClmmRangeLocal(
   maxLamports: bigint,
   maxTokens: bigint,
 ): { liquidity: bigint; takesLamports: bigint; takesTokens: bigint; inRange: boolean } {
-  const Q64 = 1n << 64n;
-  if (lowerSqrtQ64 <= 0n || upperSqrtQ64 <= lowerSqrtQ64) {
+  const CAP = (1n << 54n) - 1n;
+  const lo = lowerSqrtQ64, hi = upperSqrtQ64;
+  if (lo <= 1n || hi <= lo || hi >= (1n << 96n) - 1n ||
+      maxLamports < 0n || maxTokens < 0n || maxLamports >= AMOUNT_LIMIT || maxTokens >= AMOUNT_LIMIT) {
     return { liquidity: 0n, takesLamports: 0n, takesTokens: 0n, inRange: false };
   }
-  if (sqrtPriceQ64 <= lowerSqrtQ64) {
-    // Entirely in tokens
-    const liq = (maxTokens * lowerSqrtQ64 * upperSqrtQ64) / ((upperSqrtQ64 - lowerSqrtQ64) * Q64);
-    const takesTokens = liq > 0n ? ((liq * (upperSqrtQ64 - lowerSqrtQ64) * Q64) / (lowerSqrtQ64 * upperSqrtQ64)) : 0n;
-    return { liquidity: liq, takesLamports: 0n, takesTokens, inRange: sqrtPriceQ64 === lowerSqrtQ64 };
-  }
-  if (sqrtPriceQ64 >= upperSqrtQ64) {
-    // Entirely in lamports
-    const liq = (maxLamports << 64n) / (upperSqrtQ64 - lowerSqrtQ64);
-    const takesLamports = (liq * (upperSqrtQ64 - lowerSqrtQ64)) >> 64n;
-    return { liquidity: liq, takesLamports, takesTokens: 0n, inRange: false };
-  }
-  const liqLamports = (maxLamports << 64n) / (sqrtPriceQ64 - lowerSqrtQ64);
-  const liqTokens = (maxTokens * sqrtPriceQ64 * upperSqrtQ64) / ((upperSqrtQ64 - sqrtPriceQ64) * Q64);
-  const liq = liqLamports < liqTokens ? liqLamports : liqTokens;
-  const takesLamports = (liq * (sqrtPriceQ64 - lowerSqrtQ64)) >> 64n;
-  const takesTokens = (liq * (upperSqrtQ64 - sqrtPriceQ64) * Q64) / (sqrtPriceQ64 * upperSqrtQ64);
-  return { liquidity: liq, takesLamports, takesTokens, inRange: true };
+  const at = sqrtPriceQ64 < lo ? lo : sqrtPriceQ64 > hi ? hi : sqrtPriceQ64;
+  const byMoney = at === lo ? CAP : maxLamports * Q64 / (at - lo);
+  const byTokens = at === hi ? CAP : maxTokens * at * hi / ((hi - at) * Q64);
+  const liquidity = [CAP, byMoney, byTokens].reduce((a, b) => a < b ? a : b);
+  return {
+    liquidity,
+    takesLamports: ceilDiv(liquidity * (at - lo), Q64),
+    takesTokens: ceilDiv(liquidity * (hi - at) * Q64, at * hi),
+    inRange: lo <= sqrtPriceQ64 && sqrtPriceQ64 < hi,
+  };
 }
 
 /**
@@ -1325,7 +1298,7 @@ export function quoteClmmRangeLocal(
  * at least one for a slot that has anything, and of a slot it cannot pay for whole it gets what its lamports buy, never more than the slot has.
  */
 export function quoteOrderbookLocal(params: {
-  slots: readonly { maker: number; ask: boolean; price: string; qty: string; seq: string }[];
+  slots: readonly { maker: number; ask: boolean; price: string; qty: string; seq: string; owed?: string }[];
   feePartsBps: bigint;
   sellTokens: boolean;
   giveAtoms: bigint;
@@ -1333,7 +1306,8 @@ export function quoteOrderbookLocal(params: {
 }): { paysAtoms: bigint; crosses: number; quoteMs: number } {
   const t0 = performance.now();
   const { slots, sellTokens, giveAtoms, feePartsBps, limitPriceLamports } = params;
-  if (giveAtoms <= 0n) return { paysAtoms: 0n, crosses: 0, quoteMs: performance.now() - t0 };
+  const empty = () => ({ paysAtoms: 0n, crosses: 0, quoteMs: performance.now() - t0 });
+  if (giveAtoms <= 0n || giveAtoms >= AMOUNT_LIMIT || feePartsBps < 0n || feePartsBps > 10_000n) return empty();
   const SCALE = 1_000_000n;
   // If trader is buying tokens (`!sellTokens`), walk `ask === true` from lowest price up.
   // If trader is selling tokens (`sellTokens`), walk `ask === false` (bids) from highest price down.
@@ -1343,51 +1317,28 @@ export function quoteOrderbookLocal(params: {
       const pa = BigInt(a.price);
       const pb = BigInt(b.price);
       if (pa !== pb) return !sellTokens ? (pa < pb ? -1 : 1) : (pa > pb ? -1 : 1);
-      return BigInt(a.seq) < BigInt(b.seq) ? -1 : 1;
+      return a.seq === b.seq ? 0 : BigInt(a.seq) < BigInt(b.seq) ? -1 : 1;
     });
 
-  let remIn = (giveAtoms * (10_000n - feePartsBps)) / 10_000n;
-  let totalOut = 0n;
-  let crosses = 0;
-
+  // fission_lob::take charges the SOL side once, rounding the fee upward.
+  let remIn = sellTokens ? giveAtoms : giveAtoms - poolFee(giveAtoms, feePartsBps);
+  let gross = 0n, crosses = 0;
   for (const s of matching) {
-    const price = BigInt(s.price); // lamports per 1e6 token atoms
-    const qtyTokens = BigInt(s.qty);
-    if (price <= 0n) continue;
-    if (limitPriceLamports !== undefined) {
-      if (!sellTokens && price > limitPriceLamports) break;
-      if (sellTokens && price < limitPriceLamports) break;
-    }
-    if (!sellTokens) {
-      const slotCostLamports = (qtyTokens * price + SCALE - 1n) / SCALE;
-      if (remIn >= slotCostLamports) {
-        totalOut += qtyTokens;
-        remIn -= slotCostLamports;
-        crosses++;
-      } else {
-        const affordable = (remIn * SCALE) / price;
-        const bought = affordable > qtyTokens ? qtyTokens : affordable;
-        if (bought > 0n) {
-          totalOut += bought;
-          crosses++;
-        }
-        remIn = 0n;
-        break;
-      }
-    } else {
-      if (remIn >= qtyTokens) {
-        totalOut += (qtyTokens * price) / SCALE;
-        remIn -= qtyTokens;
-        crosses++;
-      } else {
-        totalOut += (remIn * price) / SCALE;
-        remIn = 0n;
-        crosses++;
-        break;
-      }
-    }
+    if (!remIn) break;
+    const price = BigInt(s.price), qty = BigInt(s.qty);
+    if (price <= 0n || qty >= AMOUNT_LIMIT) return empty();
+    if (limitPriceLamports !== undefined && (sellTokens ? price < limitPriceLamports : price > limitPriceLamports)) break;
+    const whole = sellTokens ? qty : ceilDiv(qty * price, SCALE);
+    const give = remIn < whole ? remIn : whole;
+    if (BigInt(s.owed ?? "0") + give >= AMOUNT_LIMIT) return empty();
+    gross += sellTokens ? give * price / SCALE : give === whole ? qty : give * SCALE / price;
+    if (gross >= AMOUNT_LIMIT) return empty();
+    remIn -= give;
+    crosses++;
   }
-  return { paysAtoms: totalOut, crosses, quoteMs: performance.now() - t0 };
+  const paysAtoms = gross - (sellTokens ? poolFee(gross, feePartsBps) : 0n);
+  if (remIn !== 0n || paysAtoms <= 0n) return empty();
+  return { paysAtoms, crosses, quoteMs: performance.now() - t0 };
 }
 
 export type CombinatorialOrderInput = {

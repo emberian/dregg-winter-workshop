@@ -3,7 +3,8 @@
 import { For, type JSX, Match, Show, Switch, createMemo, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
-import { TOKEN, count, decimal, said, short, sol, some, token, units } from "../format";
+import { TOKEN, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
+import { flowLimit, lotSize, split } from "../flow-order";
 import { lens, recordQuoteMs } from "../lens";
 import {
   type DarkLadderBin,
@@ -98,6 +99,8 @@ type FlowTranche = {
   deltaPct: number;
   amountAtoms: bigint;
   leastAtoms: bigint;
+  tick: number;
+  unit: bigint;
 };
 
 function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigint } }) {
@@ -117,11 +120,18 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
     }
   };
 
-  const hasLiveFlow = () => Boolean(p.chain.state()?.of && p.chain.network()?.flow);
+  const flow = () => p.chain.network()?.flow;
+  const hasLiveFlow = () => Boolean(p.chain.state()?.of && flow());
   const flowPrices = createMemo(() => FLOW_TICK_NUM.map(num =>
     (Number(p.pool.tokens * num * 1000n) / Number(p.pool.lamports * FLOW_TICK_DEN)).toLocaleString("en-US", { maximumSignificantDigits: 5, useGrouping: false })
   ));
   const giveAtoms = createMemo(() => units(amount(), sellTokens() ? 6 : 9) ?? 0n);
+
+  const amountError = () => {
+    const market = flow();
+    if (!giveAtoms()) return "Enter a positive amount to split.";
+    if (sellTokens() && market && giveAtoms() % lotSize(market) !== 0n) return `Sell in whole lots of ${token(lotSize(market))}.`;
+  };
 
   // Decompose the drawn monotone step curve into exact non-zero `FlowCurveOrder` tranches (`Δpct_i * giveAtoms`).
   const flowTranches = createMemo<readonly FlowTranche[]>(() => {
@@ -137,52 +147,53 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
       const deltaPct = cur - next;
       if (deltaPct > 0) raw.push({ tickIdx: i, priceLabel: prices[i]!, deltaPct });
     }
-    if (!raw.length || totalGive <= 0n || r.lamports <= 0n || r.tokens <= 0n) return [];
-    const targetTotal = (totalGive * BigInt(s[0] ?? 0)) / 100n;
-    const amounts = raw.map(item => (totalGive * BigInt(item.deltaPct)) / 100n);
-    let allocated = 0n;
-    let largestIdx = 0;
-    for (let i = 0; i < amounts.length; i++) {
-      allocated += amounts[i]!;
-      if (raw[i]!.deltaPct > raw[largestIdx]!.deltaPct) largestIdx = i;
-    }
-    if (targetTotal > allocated) {
-      amounts[largestIdx] = amounts[largestIdx]! + (targetTotal - allocated);
-    }
+    const market = flow();
+    if (!market || !raw.length || amountError() || r.lamports <= 0n || r.tokens <= 0n) return [];
+    const unitSize = isSellTokens ? lotSize(market) : 1n;
+    const amounts = split(totalGive / unitSize, raw.map(item => item.deltaPct));
     const out: FlowTranche[] = [];
     for (let i = 0; i < raw.length; i++) {
-      const amountAtoms = amounts[i]!;
-      if (amountAtoms <= 0n) return [];
+      const amountAtoms = amounts[i]! * unitSize;
+      if (!amountAtoms) continue;
       const num = FLOW_TICK_NUM[raw[i]!.tickIdx]!;
       // Exact pool-anchored limit in integer atoms:
       // `!isSellTokens`: give SOL -> receive tUSD => `amount * (tokens / lamports) * (num / 18)`
       // `isSellTokens`: give tUSD -> receive SOL => `amount * (lamports / tokens) * (18 / num)`
-      const rawLeast = isSellTokens
-        ? (amountAtoms * r.lamports * FLOW_TICK_DEN) / (r.tokens * num)
-        : (amountAtoms * r.tokens * num) / (r.lamports * FLOW_TICK_DEN);
-      if (rawLeast <= 0n) return [];
-      out.push({ ...raw[i]!, amountAtoms, leastAtoms: rawLeast });
+      const numerator = isSellTokens ? r.lamports * FLOW_TICK_DEN : r.tokens * num;
+      const denominator = isSellTokens ? r.tokens * num : r.lamports * FLOW_TICK_DEN;
+      const rawLeast = (amountAtoms * numerator + denominator - 1n) / denominator;
+      const limit = flowLimit(market, isSellTokens, amountAtoms, rawLeast);
+      if (!limit) return [];
+      out.push({ ...raw[i]!, amountAtoms, leastAtoms: rawLeast, tick: limit.tick, unit: limit.unit });
     }
     return out;
   });
 
   const total = () => flowTranches().reduce((n, t) => n + t.amountAtoms, 0n);
+  const [receipts, setReceipts] = createSignal<string[]>([]);
+  const [paused, setPaused] = createSignal(false);
   const submitFlow = doing(async () => {
+    const network = p.chain.network(), tranches = flowTranches(), sell = sellTokens();
     if (!hasLiveFlow()) throw new Error("This network cannot take private orders.");
-    const tranches = flowTranches(), sell = sellTokens();
-    if (!tranches.length) throw new Error("Enter an amount and set a limit.");
+    if (!tranches.length || paused()) throw new Error(amountError() ?? "Review the order breakdown before submitting.");
     if (!p.session.me()) await p.session.start("new");
-    const receipts: string[] = [];
+    const ledger = p.session.ledger(), asset = p.session.asset();
+    setReceipts([]);
     for (const t of tranches) {
       try {
-        const msg = await p.session.act(l => l.swap(sell, t.amountAtoms, t.leastAtoms));
-        receipts.push(`${sell ? token(t.amountAtoms) : sol(t.amountAtoms)} at ${t.priceLabel} ${TOKEN}/SOL. ${msg}`);
+        if (network !== p.chain.network() || ledger !== p.session.ledger()) throw new Error("Wallet or network changed.");
+        const entry = await p.session.actEntry(l => l.swap(sell, t.amountAtoms, t.leastAtoms));
+        const terms = `Give ${sell ? token(t.amountAtoms) : sol(t.amountAtoms)}, minimum ${sell ? sol(t.leastAtoms) : token(t.leastAtoms)}`;
+        setReceipts(prev => [...prev, `${terms} · ${entry.status === "unconfirmed" ? "Unconfirmed. " : ""}${plainly(entry.detail, asset)}`]);
+        if (entry.status === "unconfirmed") {
+          throw new Error("Check this order in Activity before retrying just its terms.");
+        }
       } catch (e) {
-        if (!receipts.length) throw e;
-        throw new Error(`${receipts.length} of ${tranches.length} orders sent. Check activity before retrying. ${said(e)}`);
+        if (!receipts().length) throw e;
+        setPaused(true);
+        throw new Error(`Stopped after ${receipts().length} of ${tranches.length} orders. ${said(e)}`);
       }
     }
-    return receipts.join(" ");
   });
 
   const setTickStep = (idx: number, pct: number) => {
@@ -228,7 +239,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
         <Panel
           title="Price limits"
           class="wide"
-          note="Each step sets a limit relative to the pool price. The batch determines the final price."
+          note="Each step sets a target relative to the pool price. The order breakdown shows the network tick and price per lot."
         >
           <div class="form">
             <div class="pair">
@@ -327,13 +338,14 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
         <div class="stack">
           <Panel title="Order breakdown" side={<small>{some(flowTranches().length, "order")}</small>}>
             <Show when={flowTranches().length} fallback={<p class="empty" role="status">
-              {giveAtoms() ? "Increase the amount or set a larger percentage." : "Enter a positive amount to split."}
+              {amountError() ?? "No executable split. Check the selected percentages, amount and price limits."}
             </p>}>
               <div class="scroll"><table>
-                <thead><tr><th>You give</th><th class="n">Minimum return</th></tr></thead>
+                <thead><tr><th>You give</th><th class="n">Minimum return</th><th class="n">Limit tick · SOL per lot</th></tr></thead>
                 <tbody><For each={flowTranches()}>{t => <tr>
                   <td>{sellTokens() ? token(t.amountAtoms) : sol(t.amountAtoms)}</td>
                   <td class="n">{sellTokens() ? sol(t.leastAtoms) : token(t.leastAtoms)}</td>
+                  <td class="n">{t.tick} · {sol(t.unit)}</td>
                 </tr>}</For></tbody>
               </table></div>
               <p class="note">Total to send <strong>{sellTokens() ? token(total()) : sol(total())}</strong></p>
@@ -341,7 +353,13 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
             <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/node">Choose another node</a></p>}>
               <p class="fine">The sequencer sees the side, size and limit. Each order goes separately and may fill independently.</p>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
-                busy="Sending orders…" disabled={!flowTranches().length} />
+                busy="Sending orders…" disabled={!flowTranches().length || paused()} />
+              <Show when={receipts().length}><ol aria-label="Order receipts" aria-live="polite">
+                <For each={receipts()}>{receipt => <li>{receipt}</li>}</For>
+              </ol></Show>
+              <Show when={paused()}><button type="button" onClick={() => {
+                setAmount(""); setPaused(false); submitFlow.clear();
+              }}>Start a new order</button></Show>
             </Show>
           </Panel>
           <Show when={lens() === "verify"}>
@@ -401,6 +419,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
                 type: "array",
                 const: flowTranches().map(t => ({
                   priceTusd: t.priceLabel,
+                  limitTick: t.tick,
                   deltaPct: t.deltaPct,
                   amount: String(t.amountAtoms),
                   least: String(t.leastAtoms),
@@ -408,12 +427,8 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               },
             },
           }}
-          cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" -d '{"venueId":"<pool>","flowCiphertext":"<88200-byte FLOWORD1 hex>","until":"<slot>","spend":"<hex>","epochKey":"<hex>","keeperCap":"<hex>"}'`}
-          sdk={
-            flowTranches().length <= 1
-              ? `// Wallet request: submitFlowOrder (88,200 B FlowOrderCiphertext; 4,096 B validator partial share)\nawait session.act(l => l.swap(${sellTokens()}, ${flowTranches()[0]!.amountAtoms}n, ${flowTranches()[0]!.leastAtoms}n));`
-              : `// Submits ${flowTranches().length} encrypted FlowCurveOrder tranches (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B FlowOrderCiphertext each)\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  await session.act(l => l.swap(${sellTokens()}, amount, least));\n}`
-          }
+          cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" --data-binary @flow-order.json`}
+          sdk={`const ledger = session.ledger();\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  if (ledger !== session.ledger()) throw new Error("Wallet changed.");\n  const entry = await session.actEntry(l => l.swap(${sellTokens()}, amount, least));\n  console.log(entry.detail);\n  if (entry.status === "unconfirmed") break;\n}`}
         /></Show>
       </Show>
     </>
@@ -664,7 +679,7 @@ function BSplineDealerInstrument(p: MarketTool) {
   return (
     <>
       <div class="columns">
-        <Panel title="Forecast payout" class="wide" side={<Badge kind="local">Calculator</Badge>}
+        <Panel title="Forecast payout" class="wide" side={<Badge kind="local">Local scenario</Badge>}
           note={<>Start from the pool price of {token(spot)} per SOL when you opened this calculator. Model a 1 SOL set with no existing orders. No order is sent.</>}>
           <div class="form">
             <div class="lens-head">
@@ -791,7 +806,7 @@ function BSplineDealerInstrument(p: MarketTool) {
         </Panel>
 
         <div class="stack">
-          <Panel title="Loan payout" side={<Badge kind="local">Calculator</Badge>}
+          <Panel title="Loan payout" side={<Badge kind="local">Local scenario</Badge>}
             note="Compare how the lender and borrower would split 1 SOL at the prices on the chart.">
             <Field name="Amount owed to the lender" unit={TOKEN} value={loanDebtUsd()} set={setLoanDebtUsd} numeric />
             <div class="scroll more">

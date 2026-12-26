@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Credentials: a licence from this device's own wallet (`./device_credential.tsx`), and the test issuer's credential with the doors that ask for one.
-import { For, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
+import { For, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Review } from "../../wallet-ext/src/core";
-import { type Act, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
+import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
 import type { Chain } from "../chain";
 import { base58, count, said, short, size, sol, some, units } from "../format";
@@ -31,16 +31,39 @@ export function Credentials(p: { chain: Chain; session: Session }) {
   const { chain, session } = p;
 
   const [desk, { refetch }] = createResource(
-    () => (chain.state() && chain.runs().credentials ? JSON.stringify([chain.url(), chain.state()!.batches]) : undefined),
-    () => chain.node().credentials().catch(e => ({ error: said(e) })),
+    () => chain.state() && chain.runs().credentials ? { network: chain.network(), batches: chain.state()!.batches } : undefined,
+    async key => ({ network: key.network, result: await chain.node().credentials().catch(e => ({ error: said(e) })) }),
   );
-  const now = () => good(desk.latest);
-  const [held, { refetch: again }] = createResource(
-    () => (chain.state() && chain.runs().credentials && !session.elsewhere() ? session.me()?.address : undefined),
-    () => session.credentials.list().then(async l => ({ all: l, whole: await session.credentials.whole() })).catch(e => ({ error: said(e) })),
-  );
-  const mine = () => session.me() && !session.elsewhere() ? good(held.latest) : undefined;
+  const current = () => desk.latest?.network === chain.network() ? desk.latest?.result : undefined;
+  const now = () => good(current());
+  const [selected, setDoor] = createSignal<Door>("faucet");
+  const doors = () => (["faucet", "poll", "pool"] as const).filter(d => now()?.venues[d] != null);
+  const door = (): Door => doors().includes(selected()) ? selected() : "poll";
+  const identity = createMemo(() => {
+    const d = now(), account = session.me()?.address, network = chain.network();
+    if (!d || !account || !network || session.elsewhere()) return;
+    return JSON.stringify([account, chain.url(), network.vault, d.issuer, d.venues[door()]!.schema, d.era, d.enrolled]);
+  });
+  const [held, { refetch: again }] = createResource(identity, async key => {
+    try {
+      const [all, whole] = await Promise.all([session.credentials.list(), session.credentials.whole()]);
+      return { key, result: { all, whole } };
+    } catch (e) { return { key, result: { error: said(e) } }; }
+  });
+  const standing = () => held.latest?.key === identity() ? held.latest?.result : undefined;
+  const mine = createMemo(() => {
+    const h = good(standing()), d = now();
+    if (!h?.all || !d) return;
+    // Both wallet lists are newest first, as in Wallet.present.
+    const matches = (c: { issuer: string; schema: string }) => c.issuer === d.issuer && c.schema === d.venues[door()]!.schema;
+    return { summary: h.all.find(matches), whole: h.whole?.find(matches) };
+  });
   const changed = async () => { await Promise.all([refetch(), again()]); };
+  // A list can change inside an era even when the enrolled count does not.
+  const timer = setInterval(() => {
+    if (identity() && !held.loading && !desk.loading && document.visibilityState === "visible") void changed();
+  }, 30_000);
+  onCleanup(() => clearInterval(timer));
 
   return <>
     <h1>Credentials</h1>
@@ -57,30 +80,31 @@ export function Credentials(p: { chain: Chain; session: Session }) {
         </Panel>
       </div>
     }>
-      <Show when={now()} fallback={<Show when={bad(desk.latest)} fallback={<p class="empty" role="status">Checking the issuer and venues…</p>}>
+      <Show when={now()} fallback={<Show when={bad(current())} fallback={<p class="empty" role="status">Checking the issuer and venues…</p>}>
         {e => <div class="actions"><p class="outcome" data-is="failed" role="alert">{e()}</p>
           <button type="button" disabled={desk.loading} onClick={() => void refetch()}>Try again</button></div>}
       </Show>}>{d => <div class="columns">
         <div class="stack">
           <Panel title="Your credential">
+            <Choice name="Venue" of={doors().map(d => [d, DOORS[d]] as const)} value={door()} set={setDoor} />
             <Switch fallback={<p class="empty" role="status">Checking your wallet…</p>}>
               <Match when={!session.me()}><p class="empty">Open your wallet to get a test credential and preview what a venue will see.</p>
                 <a href="#/wallet">Go to wallet</a></Match>
               <Match when={session.elsewhere()}><p class="empty">Your wallet is on another network. <a href="#/node">Check the node</a></p></Match>
-              <Match when={bad(held.latest)}>{e => <div class="actions"><p class="outcome" data-is="failed" role="alert">{e()}</p>
+              <Match when={bad(standing())}>{e => <div class="actions"><p class="outcome" data-is="failed" role="alert">{e()}</p>
                 <button type="button" disabled={held.loading} onClick={() => void again()}>Try again</button></div>}</Match>
               <Match when={mine()}>{h => <>
-                <Show when={h().all.length} fallback={<p class="empty">This wallet has none yet.</p>}>
-                  <Held whole={h().whole} standing={h().all[0]!.standing} />
+                <Show when={h().summary} fallback={<p class="empty">No credential for this issuer and venue.</p>}>
+                  <Held whole={h().whole} standing={h().summary!.standing} />
                 </Show>
-                <Enroll session={session} then={changed} any={h().all.length > 0} />
+                <Enroll session={session} then={changed} any={!!h().summary} />
               </>}</Match>
             </Switch>
           </Panel>
-          <Show when={mine()?.all.length}><At desk={d()} session={session} which={mine()!.whole?.[0]?.slot} /></Show>
+          <Show when={mine()?.summary}><At desk={d()} door={door()} session={session} which={mine()!.whole?.slot} /></Show>
         </div>
         <div class="stack">
-          <Show when={mine()?.all.length} fallback={
+          <Show when={mine()?.summary} fallback={
             <Panel title="Where you can use it">
               <Facts of={[
                 ["Poll", d().poll.question],
@@ -90,11 +114,11 @@ export function Credentials(p: { chain: Chain; session: Session }) {
               <p class="fine">The issuer knows the details you enter. Venues see the attributes they request. A rare combination can identify you. <a href="#/docs/credentials">How credentials work</a></p>
             </Panel>
           }>
-            <Poll desk={d()} session={session} then={refetch} />
-            <Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
-              <Faucet desk={d()} session={session} then={refetch} which={mine()?.whole?.[0]?.slot} />
-            </Show>
-            <Show when={d().venues.pool}>{pool => <Pool session={session} chain={chain} asks={pool()} />}</Show>
+            <Show when={d().venues.poll.schema === mine()?.summary?.schema}><Poll desk={d()} session={session} then={refetch} /></Show>
+            <Show when={d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
+              <Faucet desk={d()} session={session} then={refetch} which={mine()?.whole?.slot} />
+            </Show></Show>
+            <Show when={d().venues.pool?.schema === mine()?.summary?.schema && d().venues.pool}>{pool => <Pool session={session} chain={chain} asks={pool()} />}</Show>
             <Show when={session.credentials.handed()}>{a => <Left admission={a()} />}</Show>
           </Show>
         </div>
@@ -104,12 +128,12 @@ export function Credentials(p: { chain: Chain; session: Session }) {
   </>;
 }
 
-function Held(p: { whole: { attrs: string[]; slot: string; issuer: string }[] | undefined; standing: { era: string; among: number } | null }) {
+function Held(p: { whole: Credential | undefined; standing: { era: string; among: number } | null }) {
   const facts = (): Fact[] => {
-    const c = p.whole?.[0];
+    const c = p.whole;
     return [
       ...(c ? [...c.attrs.map((v, i): Fact => [NAMES[i]!, reads(i, v)]), ["Issuer slot", c.slot] as Fact, ["Issuer", <Copy text={c.issuer} what="the issuer's key" />] as Fact] : []),
-      ["Status", p.standing ? `in the issuer's list of day ${p.standing.era}, one of ${count(p.standing.among)}` : "Missing from the issuer’s current list", p.standing ? "good" : "bad"],
+      ["Status", p.standing ? `in the issuer's list of day ${p.standing.era}, one of ${count(p.standing.among)}` : "The wallet could not confirm standing on the current list", p.standing ? "good" : "bad"],
     ];
   };
   return <><Facts of={facts()} /><Show when={!p.whole}><p class="fine">Only the wallet extension can display your attributes.</p></Show></>;
@@ -136,28 +160,25 @@ function Enroll(p: { session: Session; then: () => Promise<void>; any: boolean }
 }
 
 /** What the wallet itself says that a venue would get, before anything is proved. */
-function At(p: { desk: NodeDesk; session: Session; which: string | undefined }) {
-  const doors = () => (["faucet", "poll", "pool"] as const).filter(d => p.desk.venues[d] !== null);
-  const [selected, setDoor] = createSignal<Door>("faucet");
-  const door = () => doors().includes(selected()) ? selected() : "poll";
+function At(p: { desk: NodeDesk; door: Door; session: Session; which: string | undefined }) {
   const request = createMemo((): { policy: Policy; act: Act } => {
-    const at = door(), policy = policyOf(p.desk.issuer, p.desk.venues[at]!), zeros = "00".repeat(32);
+    const at = p.door, policy = policyOf(p.desk.issuer, p.desk.venues[at]!), zeros = "00".repeat(32);
     if (at === "faucet") return { policy, act: { faucet: { day: p.desk.faucet.window, to: zeros } } };
     if (at === "poll") return { policy, act: { vote: { poll: p.desk.poll.id, choice: "0", question: p.desk.poll.question, option: p.desk.poll.options[0]! } } };
     // The same credential and scope as a trade there has. The note's part comes with the trade.
     return { policy: { ...policy, association: null }, act: { once: { kind: "door", window: p.desk.era, subject: zeros } } };
   });
-  const [review] = createResource(() => JSON.stringify([p.which, request()]), () => p.session.credentials.preview(request()).catch(e => ({ error: said(e) })));
+  const [review] = createResource(() => JSON.stringify([p.which, p.desk.era, request()]), () => p.session.credentials.preview(request()).catch(e => ({ error: said(e) })));
   const named = (r: Review) => r.effects.filter(e => NAMES.includes(e.label)), tag = (r: Review) => r.effects.filter(e => ["The venue knows you by", "Which credential", "The issuer"].includes(e.label));
-  return <Panel title="What a venue would get" note="Preview only. Changing venues here sends nothing.">
-    <div class="form"><Choice name="Venue" of={doors().map(d => [d, DOORS[d]] as const)} value={door()} set={setDoor} />
+  return <Panel title="What a venue would get" note="Preview only. Your wallet checks the issuer’s list without presenting a proof.">
+    <div class="form">
     <Switch>
       <Match when={review.loading}><p class="empty" role="status">Checking what this venue asks for…</p></Match>
       <Match when={bad(review.latest)}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Match>
       <Match when={review.state === "ready" && review.latest === undefined}><p class="empty">Your wallet extension shows these details when you use the venue.</p></Match>
-      <Match when={good(review.latest)?.refused}>{why => <p class="outcome" data-is="failed" role="status">Your credential does not do here: {why()}. The wallet sent nothing.</p>}</Match>
+      <Match when={good(review.latest)?.refused}>{why => <p class="outcome" data-is="failed" role="status">Your credential does not do here: {why()}. No proof was sent.</p>}</Match>
       <Match when={good(review.latest)}>{r => <><Facts of={[...named(r()).map((e): Fact => [e.label, e.text, e.level === "warn" ? "bad" : /^proved/.test(e.text) ? "good" : "quiet"]), ...tag(r()).map((e): Fact => [e.label, e.text])]} />
-        <p class="fine">{door() === "pool" ? "A trade also proves that your note qualifies without identifying it. Pool trades have no identifying tag." : "Each credential has one tag per poll and one per faucet day. The venue sees the tag and the details marked as shown."} <a href="#/docs/credentials">Privacy limits</a></p></>}</Match>
+        <p class="fine">{p.door === "pool" ? "A trade also proves that your note qualifies without identifying it. Pool trades have no identifying tag." : "Each credential has one tag per poll and one per faucet day. The venue sees the tag and the details marked as shown."} <a href="#/docs/credentials">Privacy limits</a></p></>}</Match>
     </Switch></div>
   </Panel>;
 }

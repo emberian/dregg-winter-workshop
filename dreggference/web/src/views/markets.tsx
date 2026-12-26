@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The hall where orders on bundles of goods meet at one price a good, the pool with concentrated liquidity, and the order books.
-import { For, type JSX, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import { type Chain, checker } from "../chain";
-import { TOKEN, base58, count, decimal, dial, ms, short, size, sol, some, token, units } from "../format";
+import { TOKEN, base58, count, decimal, dial, ms, said, short, size, sol, some, token, units } from "../format";
 import { lens, recordQuoteMs } from "../lens";
 import { quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
 import type { Session } from "../session";
@@ -31,9 +31,20 @@ export function Markets(p: {
     if (p.at === "book" || p.at?.startsWith("book/")) return "book";
     return p.at === "pool" ? "pool" : p.venue ?? "hall";
   });
-  const [all, { refetch }] = createResource(() => chain.runs().markets && chain.state()?.batches, () => chain.node().markets().catch(e => ({ error: (e as Error).message })));
-  // What there was stays on the page while the next answer comes.
-  const m = createMemo<All | undefined>(had => { const a = all.latest; return a && "error" in a ? had : a ?? undefined; });
+  const request = createMemo(() => {
+    const network = chain.network(), batches = chain.state()?.batches;
+    return network && batches && chain.runs().markets ? { network, url: chain.url(), batches } : undefined;
+  });
+  const [all, { refetch }] = createResource(request, async key => ({
+    key, result: await chain.node().markets().catch(e => ({ error: said(e) })),
+  }));
+  // Preserve drafts during a refresh of this node only. A failed or empty answer removes the venue.
+  const result = () => {
+    const source = request(), latest = all.latest;
+    return source && latest && latest.key.network === source.network && latest.key.url === source.url ? latest.result : undefined;
+  };
+  const m = () => good(result()) ?? undefined;
+  const refreshing = () => all.loading || request()?.batches !== all.latest?.key.batches;
   const account = () => good(session.view()?.account), ready = () => { const a = account(); return a && !a.plain ? a : undefined; };
   const [goods] = createResource(() => ready() && m() ? [chain.state()?.batches, session.me()?.address] : undefined, () => session.ledger().goods().catch(() => undefined));
   const funded = () => { const a = m(); return a !== undefined && here.latest !== undefined && a.gives.to.includes(here.latest); };
@@ -47,16 +58,18 @@ export function Markets(p: {
           value={venue()} set={v => { location.hash = v === "hall" ? "#/markets" : "#/markets/" + v; }} />
       </Show>
     </div>
-    <Show when={bad(all.latest)}>{error => <p class="banner" role="alert">
-      {m() ? "Prices may be out of date." : "Could not load markets."} {error()}{" "}
+    <Show when={bad(result())}>{error => <p class="banner" role="alert">
+      Could not load markets. {error()}{" "}
       <button type="button" class="text" disabled={all.loading} onClick={() => void refetch()}>Try again</button>
     </p>}</Show>
     <Switch>
-      <Match when={all.latest === null || (chain.network() && !chain.runs().markets)}>
+      <Match when={result() === null || (chain.network() && !chain.runs().markets)}>
         <p class="empty" role="status">{chain.network()?.name ?? "This network"} has no markets. <a href="#/node">Choose another node</a></p>
       </Match>
-      <Match when={!m() && !bad(all.latest)}><p class="empty" role="status">Loading markets…</p></Match>
+      <Match when={!m() && !bad(result())}><p class="empty" role="status">Loading markets…</p></Match>
       <Match when={m()}>{x => <>
+        <Show when={refreshing()}><p role="status">Updating markets. Orders are paused.</p></Show>
+        <div inert={refreshing()}>
         <section class="market-account" aria-label="Your account">
           <Show when={ready()} fallback={
             <p>Trade with {sol(x().gives.lamports)} and {token(x().gives.tokens)} in test funds. <Show when={!session.me()}>This opens a wallet in your browser.</Show></p>
@@ -72,6 +85,7 @@ export function Markets(p: {
           <Match when={venue() === "claims"}><ClaimsView chain={chain} session={session} of={x()} ready={ready() !== undefined} at={p.at ?? ""} /></Match>
           <Match when={venue() === "book"}><BookView chain={chain} session={session} of={x()} ready={ready() !== undefined} here={here.latest} at={p.at?.slice(5) ?? ""} /></Match>
         </Switch>
+        </div>
       </>}</Match>
     </Switch>
   </>;
@@ -94,10 +108,12 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const levels = () => { const n = units(limit(), 9); return n && n % level() === 0n && n / level() < BigInt(hall().market.levels) ? n / level() : undefined; };
   // Whether orders are sealed here is the network's to say, before there is a wallet. They are paid from the open account: whoever checks notes at the door of the pool could
   // not look at a sealed payment.
-  const seals = () => p.chain.network()?.sealers != null;
+  const canSeal = () => p.chain.network()?.sealers != null;
   /** Who could read a sealed order before its time: whoever has enough of the keys. The network lists the holders' keys and not who they are. */
   const early = () => { const s = p.chain.status()?.sealed; return s ? ` Any ${s.threshold} of the ${s.seats} keys open it, and this page cannot tell whether one person holds that many.` : ""; };
-  const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(true), closed = () => shut() && seals(), pays = () => private_() && !sell() && !closed();
+  const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(canSeal());
+  const closed = () => shut() && canSeal(), unavailable = () => shut() && !canSeal();
+  const pays = () => private_() && !sell() && !shut();
   const localHallQuote = createMemo(() => {
     const n = many(), l = levels();
     if (!n || !l) return undefined;
@@ -116,6 +132,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   });
   const place = doing(async () => {
     const n = many(), l = levels();
+    if (unavailable()) throw new Error("This network cannot seal orders. Choose Public to continue.");
     if (!n) throw new Error(`Enter a whole number from 1 to ${hall().market.most}.`);
     if (!l) throw new Error(`Prices go in steps of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`);
     return p.session.act(x => closed() ? x.sealedBasket(sell(), basket(), l, n) : x.basket(sell(), basket(), l, n, pays()));
@@ -125,7 +142,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
   const left = () => Math.max(0, Number(hall().closes) - Number(p.of.slot));
   const say = () => {
     const got = localHallQuote(), n = many(), l = levels();
-    if (!n) return `Enter a quantity from 1 to ${hall().market.most}.`;
+    if (!n) return `Enter a whole number from 1 to ${hall().market.most}.`;
     if (!l) return `Enter a multiple of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`;
     if (!got) return "Quote unavailable.";
     const each_ = got.candidateBundlePriceLamports, some_ = got.candidateFilledLots;
@@ -139,10 +156,11 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
         <Choice name="Goods to trade" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
         <div class="pair"><Field name={basket()[0] === basket()[1] ? "How many" : "How many bundles"} value={lots()} set={setLots} numeric />
           <Field name={sell() ? "Minimum price each" : "Maximum price each"} unit="SOL" value={limit()} set={setLimit} numeric /></div>
-        <Show when={seals()}><Choice name="Who can read it" of={[["shut", "Sealed until close"], ["open", "Public"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
+        <Show when={canSeal() || shut()}><Choice name="Who can read it" of={[["shut", "Slot-encrypted until close"], ["open", "Public"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
+        <Show when={unavailable()}><p role="alert">This network cannot seal orders. Choose Public to continue.</p></Show>
         <Show when={closed()}><p class="fine">Your order is encrypted on this device. Everyone can see your account. The committee opens the order in the last slot, even if the producer excludes it from the batch.{early()}</p></Show>
-        <Show when={!sell() && !closed()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={private_() ? "note" : "open"} set={v => setPrivate(v === "note")} /></Show>
-        <Show when={!closed()}><p class="fine">Your order and account are public. <Show when={pays()}>Others cannot see which <a href="#/cash">private note</a> paid.</Show></p></Show>
+        <Show when={!sell() && !shut()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={private_() ? "note" : "open"} set={v => setPrivate(v === "note")} /></Show>
+        <Show when={!shut()}><p class="fine">Your order and account are public. <Show when={pays()}>Others cannot see which <a href="#/cash">private note</a> paid.</Show></p></Show>
         <p class="quote" role="status">{say()}</p>
         <Show when={localHallQuote()}>{q => <>
           <details class="chapter" open={lens() === "verify"}>
@@ -174,7 +192,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
               </div>
             </Show>
           </details>
-          <Show when={lens() === "wire"}>
+          <Show when={lens() === "wire" && !unavailable()}>
             <AgentIntentHook intent="solana2.combinatorial_hall.basket_order"
               schema={{
                 type: "object",
@@ -200,7 +218,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean }
             : <>The hall holds up to <b>{sol(many()! * levels()! * level())}</b>. Collect your goods and change after clearing.</>}
           {closed() ? " Sealing costs an additional fee." : sell() ? "" : " The network fee is 0.000005 SOL."}
         </p></Show>
-        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" disabled={!many() || !levels()} busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
+        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name={shut() ? "Place slot-encrypted order" : "Place public order"} disabled={!many() || !levels() || unavailable()} busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Panel>
     <div class="stack">
@@ -272,7 +290,7 @@ function Outcome(p: { hall: Hall; of: HallResult; open: boolean; me?: string | u
   </details>;
 }
 /** What an order's price was better than its limit by, over all that was filled. */
-function saved(o: HallResult["orders"][number], prices: readonly string[], filled: bigint): string {
+function saved(o: HallResult["orders"][number], prices: readonly (string | bigint)[], filled: bigint): string {
   const d = (cost(prices, o.basket) - BigInt(o.limit)) * (o.sell ? 1n : -1n);
   return filled ? sol(d * filled) : "–";
 }
@@ -281,10 +299,17 @@ function saved(o: HallResult["orders"][number], prices: readonly string[], fille
 
 function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean }) {
   const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice);
-  const ranges = () => { let l = 0n; return pool().ticks.slice(0, -1).map((t, i) => { l += BigInt(t.net); return { from: priceOf(t.sqrtPrice), to: priceOf(pool().ticks[i + 1]!.sqrtPrice), liquidity: l, here: i === pool().tick }; }); };
+  const ranges = createMemo(() => {
+    const { ticks, tick } = pool();
+    let liquidity = 0n;
+    return ticks.slice(0, -1).map((t, i) => {
+      liquidity += BigInt(t.net);
+      return { from: priceOf(t.sqrtPrice), to: priceOf(ticks[i + 1]!.sqrtPrice), liquidity, here: i === tick };
+    });
+  });
   // The two ends of all prices are ticks too, and beyond the outermost ranges there is nothing.
-  const shown = () => ranges().filter((r, i, l) => r.liquidity > 0n || r.here || (i !== 0 && i !== l.length - 1));
-  const most = () => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n);
+  const shown = createMemo(() => ranges().filter((r, i, l) => r.liquidity > 0n || r.here || (i !== 0 && i !== l.length - 1)));
+  const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
       <Panel title="Trade with the pool" side={<Inspect address={pool().address} />} note="Orders and liquidity ranges are public.">
@@ -312,44 +337,68 @@ function PoolView(p: { chain: Chain; session: Session; of: All; ready: boolean }
 /** An order that is filled whole or not at all, estimated locally. */
 function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; book: string | null; mid: bigint; feeParts: string }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5"), [limit, setLimit] = createSignal("");
+  let mounted = true;
+  onCleanup(() => { mounted = false; });
   const give = createMemo(() => units(amount(), sell() ? 6 : 9) || undefined), below = () => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; };
+  // A sell has a floor: rounding the square root down could admit a price below it.
+  const venueLimit = (price: bigint) => {
+    if (p.book !== null) return price;
+    const root = rootOf(price);
+    return sell() && root * root * 1_000_000n < (price << 128n) ? root + 1n : root;
+  };
   const q = createMemo(() => {
     const n = give();
-    if (!n) return undefined;
+    const fee = BigInt(p.feeParts), sellSide = sell();
+    if (!n || n >= (1n << 62n) || fee < 0n || fee > 10_000n) return undefined;
     const lim = limit().trim() ? units(limit(), 9) : undefined;
+    if (limit().trim() && !lim) return undefined;
     if (p.book === null) {
       const res = quoteClmmSwapLocal({
         sqrtPriceQ64: BigInt(p.all.clmm.sqrtPrice),
         activeTick: p.all.clmm.tick,
         ticks: p.all.clmm.ticks,
-        feePartsBps: BigInt(p.feeParts),
-        sellTokens: sell(),
+        liquidity: BigInt(p.all.clmm.liquidity),
+        reserves: p.all.clmm.reserves,
+        ...(lim !== undefined ? { limitSqrtPriceQ64: venueLimit(lim) } : {}),
+        feePartsBps: fee,
+        sellTokens: sellSide,
         giveAtoms: n,
       });
       recordQuoteMs(res.quoteMs);
-      return { pays: res.paysAtoms, crosses: res.crosses };
+      return res.paysAtoms > 0n ? { pays: res.paysAtoms, crosses: res.crosses } : undefined;
     }
     const b = p.all.books.find(x => x.address === p.book);
     if (!b) return undefined;
     const res = quoteOrderbookLocal({
       slots: b.slots,
-      feePartsBps: BigInt(p.feeParts),
-      sellTokens: sell(),
+      feePartsBps: fee,
+      sellTokens: sellSide,
       giveAtoms: n,
       ...(lim !== undefined ? { limitPriceLamports: lim } : {}),
     });
     recordQuoteMs(res.quoteMs);
-    return { pays: res.paysAtoms, crosses: res.crosses };
+    return res.paysAtoms > 0n ? { pays: res.paysAtoms, crosses: res.crosses } : undefined;
   });
-  const pays = () => q()?.pays, least = () => pays() !== undefined && pays()! > 0n && below() !== undefined ? pays()! * (10_000n - below()!) / 10_000n : undefined;
+  const pays = () => q()?.pays, least = () => {
+    const got = pays(), tolerance = below();
+    return got && tolerance !== undefined ? (got * (10_000n - tolerance) + 9_999n) / 10_000n : undefined;
+  };
   const out = (n: bigint) => sell() ? sol(n) : token(n);
   const go = doing(async () => {
     const n = give(), at = limit().trim() ? units(limit(), 9) : undefined;
     if (!n) throw new Error("Enter an amount above zero.");
     if (below() === undefined) throw new Error("Say how much less you accept, under 100%.");
     if (limit().trim() && !at) throw new Error(`The limit is an amount of SOL for one ${TOKEN}.`);
-    const l = least() ?? 1n;
-    return p.session.act(x => x.trade(p.book, sell(), n, l, at === undefined ? undefined : p.book === null ? rootOf(at) : at));
+    const l = least();
+    if (!l) throw new Error("No whole fill at this amount and limit.");
+    // The snapshot omits the venue's accumulated fee balances. Check that it can still take this order.
+    const ledger = p.session.ledger(), book = p.book, sale = sell(), quoted = q(), batches = p.chain.state()?.batches;
+    const bound = at === undefined ? undefined : venueLimit(at);
+    const venue = book === null ? { venue: "clmm" } : { venue: "book", address: book };
+    const answer = await p.chain.node().marketQuote<{ pays: string }>({ ...venue, sell: sale, amount: String(n) });
+    if (!mounted || ledger !== p.session.ledger() || batches !== p.chain.state()?.batches || quoted !== q() || l !== least() ||
+        !quoted || BigInt(answer.pays) !== quoted.pays) throw new Error("The order or quote changed. Review it again.");
+    return p.session.act(x => x.trade(book, sale, n, l, bound));
   });
   const gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const has = () => { const a = good(p.session.view()?.account); return p.ready && a ? BigInt(sell() ? a.tokens : a.lamports) : undefined; };
@@ -368,7 +417,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
       ["Network fee", "0.000005 SOL"]]} />
     <Show when={setting()}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric />
       <Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL/${TOKEN}`} value={limit()} set={setLimit} numeric help={`Reference price ${decimal(p.mid, 9)} SOL/${TOKEN}`} /></div></Show>
-    <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Place the order" busy="Waiting for the batch…" /></Show>
+    <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} disabled={!least()} name="Place the order" busy="Waiting for the batch…" /></Show>
     <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
   </div>;
 }
@@ -434,7 +483,7 @@ function Rest(p: { session: Session; ready: boolean; own: All["books"][number] |
     <Choice name="Side" of={[["ask", "Sell " + TOKEN], ["bid", "Buy " + TOKEN]]} value={ask() ? "ask" : "bid"} set={v => setAsk(v === "ask")} />
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL/${TOKEN}`} value={price()} set={setPrice} numeric /></div>
     <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it.</p>}</Show>
-    <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Leave the offer" busy="Waiting for the batch…" /></Show>
+    <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Leave the offer" disabled={!holds()} busy="Waiting for the batch…" /></Show>
     <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i); return <li><strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {decimal(BigInt(s.price), 9)}</strong><span>place {s.i + 1}</span>
       <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</Rows></ul></Show>
   </div>;
