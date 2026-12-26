@@ -73,25 +73,29 @@ struct Key {
 
 /// Expand the two static files from Lean `PrivateDefiEmit.packAdmission`.
 /// This format is only used for embedded data. The verifier reads ordinary SLBC.
-fn unpack_admission(mut src: &[u8]) -> Vec<u8> {
-    fn word(src: &mut &[u8]) -> usize {
-        let (a, rest) = src.split_first_chunk::<4>().expect("admission run header");
+fn unpack_admission(src: &[u8]) -> Option<Vec<u8>> {
+    fn word(src: &mut &[u8]) -> Option<usize> {
+        let (a, rest) = src.split_first_chunk::<4>()?;
         *src = rest;
-        u32::from_le_bytes(*a) as usize
+        Some(u32::from_le_bytes(*a) as usize)
     }
-    assert_eq!(src.get(..4), Some(&b"FAP1"[..]));
-    src = &src[4..];
-    let size = word(&mut src);
-    let mut out = Vec::with_capacity(size);
+    let mut src = src.strip_prefix(b"FAP1")?;
+    let size = word(&mut src)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
     while !src.is_empty() {
-        let (n, d) = (word(&mut src), word(&mut src));
-        assert!(n <= size - out.len());
+        let (n, d) = (word(&mut src)?, word(&mut src)?);
+        if n == 0 || n > size - out.len() {
+            return None;
+        }
         if d == 0 {
-            let (literal, rest) = src.split_at(n);
+            let (literal, rest) = src.split_at_checked(n)?;
             out.extend_from_slice(literal);
             src = rest;
         } else {
-            assert!(d <= out.len() / 2 && n % 2 == 0);
+            if d > out.len() / 2 || d % 2 != 0 || n % 2 != 0 {
+                return None;
+            }
             for _ in 0..n / 2 {
                 let prev = |k: usize| {
                     let i = out.len() - k * d;
@@ -102,20 +106,28 @@ fn unpack_admission(mut src: &[u8]) -> Vec<u8> {
             }
         }
     }
-    assert_eq!(out.len(), size);
-    out
+    (out.len() == size).then_some(out)
 }
 
-fn admit_key() -> &'static Key {
-    static K: OnceLock<Key> = OnceLock::new();
-    K.get_or_init(|| {
-        let c = unpack_admission(include_bytes!("../../artifacts/private_defi/flow_order_admit.slbc"));
-        let kept = unpack_admission(include_bytes!("../../artifacts/private_defi/flow_order_admit.kept"));
-        Key {
-            circuit: LoadedSlabCircuit::from_slbc_bytes(&c).expect("the flow admission circuit loads"),
-            kept: kept.as_chunks::<4>().0.iter().map(|k| u32::from_le_bytes(*k) as usize).collect(),
-        }
-    })
+// The pre-FAP1 circuit used a different wire order. Rebuild the pair together
+// instead of interpreting an old SLBC with the current witness layout.
+fn load_admission(circuit: &[u8], kept: &[u8]) -> Result<Key, &'static str> {
+    let c = unpack_admission(circuit).ok_or("expected a packed FAP1 circuit")?;
+    let kept = unpack_admission(kept).ok_or("expected packed FAP1 word indices")?;
+    let circuit = LoadedSlabCircuit::from_slbc_bytes(&c).map_err(|_| "invalid SLBC")?;
+    let (indices, tail) = kept.as_chunks::<4>();
+    if !tail.is_empty() || indices.len() != circuit.num_words() {
+        return Err("expected one index per circuit word");
+    }
+    Ok(Key { circuit, kept: indices.iter().map(|k| u32::from_le_bytes(*k) as usize).collect() })
+}
+
+fn admit_key() -> Result<&'static Key, String> {
+    static K: OnceLock<Result<Key, &'static str>> = OnceLock::new();
+    K.get_or_init(|| load_admission(
+        include_bytes!("../../artifacts/private_defi/flow_order_admit.slbc"),
+        include_bytes!("../../artifacts/private_defi/flow_order_admit.kept"),
+    )).as_ref().map_err(|e| format!("flow admission key ({e}), run scripts/emit-all panzk/private-defi-flow-admit and rebuild"))
 }
 
 /// Public market and ladder parameters for [`FlowAdmissionProof`] (Lean `Market`, `Ladder`).
@@ -697,8 +709,11 @@ pub fn prove_flow_admission(
     let eqs = derive_flow_admission_equations(st, &cm, &digest, epoch_key, ct)?;
     let public = public_words(st, &cm, &digest, &eqs);
     let full = build_witness(st, cap, &blocks, &eqs, &public)?;
-    let key = admit_key();
-    let w = Zeroizing::new(key.kept.iter().map(|&k| full[k]).collect::<Vec<_>>());
+    let key = admit_key()?;
+    let mut w = Zeroizing::new(Vec::with_capacity(key.kept.len()));
+    for &k in &key.kept {
+        w.push(*full.get(k).ok_or("flow admission key index outside the witness")?);
+    }
     drop(full);
     let binding = flow_admit_binding(&st.venue, &cm, &digest, &ct_dg);
     let mut prove_rng = XofRng::bound(seed, b"solana-squared/flow-admit-prove/v1", &[&binding], &[&w]);
@@ -726,7 +741,7 @@ pub fn verify_flow_admission(
     let public = public_words(st, cm, &admit.digest, &eqs);
     let ct_dg = flow_ciphertext_digest(&ct.to_bytes());
     let binding = flow_admit_binding(&st.venue, cm, &admit.digest, &ct_dg);
-    checked::slab(&admit_key().circuit, &public, &binding, profile, &admit.proof)
+    checked::slab(&admit_key()?.circuit, &public, &binding, profile, &admit.proof)
         .map_err(|e| format!("flow order admission: {e}"))
 }
 
@@ -789,6 +804,32 @@ mod tests {
     }
 
     #[test]
+    fn admission_rejects_stale_and_incomplete_embedded_keys() {
+        let pack = |raw: &[u8]| {
+            let n = (raw.len() as u32).to_le_bytes();
+            [&b"FAP1"[..], &n, &n, &[0; 4], raw].concat()
+        };
+        // One circuit word. Its index must have exactly four bytes.
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(b"SLBC");
+        raw[4] = 1;
+        raw[8] = 1;
+        let literal = pack(&raw);
+        assert_eq!(load_admission(&literal, &pack(&[0; 4])).unwrap().kept, [0]);
+        for n in [3, 5, 8] {
+            assert_eq!(load_admission(&literal, &pack(&[0; 8][..n])).err(), Some("expected one index per circuit word"));
+        }
+        assert_eq!(load_admission(b"SLBC", &[]).err(), Some("expected a packed FAP1 circuit"));
+        assert_eq!(load_admission(&literal, &[0; 4]).err(), Some("expected packed FAP1 word indices"));
+        for n in 0..literal.len() {
+            assert!(unpack_admission(&literal[..n]).is_none());
+        }
+        // No previous pair of words, and a distance shorter than a word.
+        assert!(unpack_admission(b"FAP1\x02\0\0\0\x02\0\0\0\x02\0\0\0").is_none());
+        assert!(unpack_admission(b"FAP1\x04\0\0\0\x02\0\0\0\0\0\0\0ab\x02\0\0\0\x01\0\0\0").is_none());
+    }
+
+    #[test]
     fn flow_admission_witness_passes_lean_check_and_rejects_poisoned_ciphertext() {
         for (side, qty, tick, n) in [(FlowSide::Buy, 3, 73, 1), (FlowSide::Sell, 5, 42, 2)] {
             let (st, key, cap, ct, r_o) = fixture(side, qty, tick, n);
@@ -801,7 +842,7 @@ mod tests {
             let eqs = derive_flow_admission_equations(&st, &cm, &digest, &key, &ct).unwrap();
             let public = public_words(&st, &cm, &digest, &eqs);
             let full = build_witness(&st, &cap, &blocks, &eqs, &public).unwrap();
-            let adm_key = admit_key();
+            let adm_key = admit_key().unwrap();
             let w: Vec<u64> = adm_key.kept.iter().map(|&k| full[k]).collect();
             assert!(adm_key.circuit.lean_check(&public, &w), "side={side:?}");
 
