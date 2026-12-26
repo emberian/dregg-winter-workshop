@@ -26,6 +26,8 @@ dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
 dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std", "tables-at-start"] }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
+# What tells the owner of a flow order's notes their amounts is sealed with it.
+chacha20poly1305 = "0.10"
 zeroize = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
