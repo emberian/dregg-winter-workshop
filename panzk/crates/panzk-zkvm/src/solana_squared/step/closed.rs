@@ -35,6 +35,8 @@ use crate::solana_squared::{Account, Digest, VkAccount};
 
 #[path = "mosaic.rs"]
 pub mod mosaic;
+#[path = "closed_directory.rs"]
+pub mod directory;
 
 #[path = "closed_program.rs"]
 pub mod program;

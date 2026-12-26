@@ -4,6 +4,7 @@ import PanZk.Zkvm.ScoringDealer
 import PanZk.Zkvm.DarkLadderVenue
 
 import PanZk.Zkvm.MosaicVkRegistry
+import PanZk.Zkvm.DirectorySeal
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgram
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.ProofFission.Program
@@ -41,16 +42,18 @@ def bountyRows : SlabM Unit := do
 def bounty : SlabCircuit := SlabM.build bountyRows
 end
 
-/-- The order of the four lanes in the separate venue book. -/
+/-- The order of the five lanes in the separate venue book. -/
 def circuits : List SlabCircuit :=
   [ScoringDealer.marketScoringDealerCircuit.base, DarkLadderVenue.darkLadderCircuit.base,
-   PolytopeVault.bandCircuit, bounty]
+   PolytopeVault.bandCircuit, bounty, PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit]
 
-/-- Use the exact input maps and schedules that the four SLRN files carry. -/
+/-- Use the exact input maps and schedules that the five SLRN files carry. -/
 def admitted (i : Nat) (base : SlabCircuit) : Bool :=
   let c : SlabCall.Circuit := ⟨base, []⟩
   let inputs := if i == 0 then ScoringDealer.scoringDealerInputs
-    else if i == 1 then DarkLadderVenue.darkLadderInputs else List.range 7
+    else if i == 1 then DarkLadderVenue.darkLadderInputs
+    else if i == 4 then List.range PanZk.Zkvm.ObliviousDirectoryAccount.Seal.inputs
+    else List.range 7
   let ds := if i == 0 then ScoringDealer.scoringDealerDefs
     else if i == 1 then DarkLadderVenue.darkLadderDefs else c.schedule inputs
   c.base.allShoutReads.isEmpty &&
@@ -137,7 +140,13 @@ private def lane (i : Nat) (c : SlabCircuit) : SemM Wire := do
   else
     requireEqW amount zero
     requireEqW asset zero
-    if i == 2 then
+    if i == 4 then
+      -- DirectorySeal checks both three-block hashes and the drained queue.
+      requireEqW cash zero
+      requireEqW (x 25) (w 1)
+      sameD before (dg 1006)
+      sameD com (dg 1331)
+    else if i == 2 then
       -- Initial posting against a previously registered four-band sale.
       requireEqW (x 24) zero
       requireLtW (w 0) limit
@@ -172,7 +181,9 @@ open Dsig.Compiler
 def main (args : List String) : IO UInt32 := do
   let [dir] := args | do IO.eprintln "usage: polytope-margin-emit DIR"; return 2
   let kernel := StructuredKernels.artifact "bounty" 7 (some bounty)
-  unless kernel.length == 2 && bandArtifacts.length == 2 do
+  let directory := StructuredKernels.artifact "directory" PanZk.Zkvm.ObliviousDirectoryAccount.Seal.inputs
+    (some PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit)
+  unless kernel.length == 2 && bandArtifacts.length == 2 && directory.length == 2 do
     throw (IO.userError "a circuit has no complete witness order")
   for (c, i) in circuits.zipIdx do
     unless admitted i c do throw (IO.userError s!"invalid Mosaic registration {i}")
@@ -183,6 +194,6 @@ def main (args : List String) : IO UInt32 := do
   for (name, circuit, order) in venues do
     IO.FS.writeBinFile s!"{dir}/{name}.slbc" circuit
     IO.FS.writeBinFile s!"{dir}/{name}.slrn" order
-  for (name, bytes) in bandArtifacts ++ kernel do IO.FS.writeBinFile s!"{dir}/{name}" bytes
+  for (name, bytes) in bandArtifacts ++ kernel ++ directory do IO.FS.writeBinFile s!"{dir}/{name}" bytes
   IO.FS.writeBinFile s!"{dir}/mosaic.semstate" stateBook
   return 0

@@ -41,6 +41,7 @@ pub enum Venue {
     DarkLadder,
     PolytopeMargin,
     KernelBounty,
+    DirectorySeal,
 }
 
 pub struct Registration {
@@ -52,7 +53,7 @@ pub struct Registration {
 
 impl Venue {
     pub fn registration(self) -> &'static Registration {
-        static ENTRIES: [OnceLock<Registration>; 4] = [const { OnceLock::new() }; 4];
+        static ENTRIES: [OnceLock<Registration>; 5] = [const { OnceLock::new() }; 5];
         ENTRIES[self as usize].get_or_init(|| {
             macro_rules! pair {
                 ($name:literal) => {
@@ -67,6 +68,7 @@ impl Venue {
                 Self::DarkLadder => pair!("ladder"),
                 Self::PolytopeMargin => pair!("bands4"),
                 Self::KernelBounty => pair!("bounty"),
+                Self::DirectorySeal => pair!("directory"),
             };
             let circuit = LoadedSlabCircuit::from_slbc_bytes(bytes).expect("Lean SLBC");
             let artifact = MosaicVkArtifact::from_circuit(&circuit);
@@ -102,12 +104,13 @@ impl Registration {
         std::array::from_fn(|i| u64::from_le_bytes(self.artifact.vk[8*i..8*i+8].try_into().unwrap()))
     }
 
-    fn prepare(&self, inputs: &[u64], asset: u64, aux: [Root; 3]) -> Result<Transition, String> {
+    pub(super) fn prepare(&self, inputs: &[u64], asset: u64, aux: [Root; 3]) -> Result<Transition, String> {
         let w = self.circuit.run(self.order, inputs).map_err(|e| format!("venue order: {e:?}"))?;
         let public: Vec<_> = self.circuit.pub_io_words().iter().map(|&i| w[i]).collect();
         self.circuit.check_witness(&public, &w).map_err(|e| format!("venue witness: {e:?}"))?;
         let dg = |j| -> Root { w[j..j+4].try_into().unwrap() };
         let (before, after, moves) = match self.venue {
+            Venue::DirectorySeal if asset == 0 => (dg(1006), dg(1331), Moves::default()),
             Venue::ScoringDealer if asset != 0 && [15, 20, 17, 22].iter().all(|&j| w[j] < LIMIT) && w[18..20] == w[23..25] => {
                 let terms = chain(&[dg(8), dg(31), dg(35), [w[39], asset, 0, 0]]);
                 let moves = Moves { lamports: w[20] as i64 - w[15] as i64, asset, amount: w[22] as i64 - w[17] as i64 };
@@ -239,10 +242,11 @@ impl Transition {
     }
 
     fn context(&self, inst: &Root, claim: &Claim) -> Result<Vec<u8>, String> {
-        let Claim::Leg { commitment, before, vk, moves, nonce, tx, .. } = claim else { return Err("expected a leg".into()) };
+        let Claim::Leg { commitment, before, vk, moves, nonce, tx, slot, .. } = claim else { return Err("expected a leg".into()) };
         if *commitment != self.after || *before != self.before || *vk != self.vk() || *moves != self.moves
             || (matches!(self.venue, Venue::PolytopeMargin | Venue::KernelBounty) && *nonce != 0)
             || (self.venue == Venue::KernelBounty && *tx != self.aux[2])
+            || (self.venue == Venue::DirectorySeal && *slot != self.public[0])
         {
             return Err("wrong venue leg".into());
         }
@@ -307,7 +311,7 @@ mod tests {
 
     #[test]
     fn only_the_exact_registered_circuit_is_accepted() {
-        for venue in [Venue::ScoringDealer, Venue::DarkLadder, Venue::PolytopeMargin, Venue::KernelBounty] {
+        for venue in [Venue::ScoringDealer, Venue::DarkLadder, Venue::PolytopeMargin, Venue::KernelBounty, Venue::DirectorySeal] {
             let mut bytes = venue.registration().mosvk();
             let reg = venue.register(&bytes).unwrap();
             assert_eq!(&reg.digest()[..9], b"SSQMOSVK1");
