@@ -709,6 +709,7 @@ ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credenti
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	-	light	-	-
 ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:trade	spends,credentials	-	heavy	-	--nocapture
 ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	-	light	-	--nocapture
+wallet-budgets	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	standard128_spend_budget	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --exact --nocapture --test-threads=1
 venue-conformance	panzk-zkvm	lib	-	solana_squared::blind_combinatorial::funded::tests::	light	-	-
 venue-conformance	solana-squared-node	lib	-	markets::venue_conformance::	light	-	--nocapture
 solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapture
@@ -888,6 +889,7 @@ census	dreggference-sdk	test:solana_origin	-	competing_at_deadline finality:: op
 census	dreggference-sdk	test:stage_packets	-	compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix extra_write_uses_packet_slack packets_of_three_proof_sizes stage_boundaries_and_growth verifying_key_packets	light	-	-
 census	dreggference-sdk	test:uniform_meter	-	distinct_rate_and_state_addresses	light	-	-
 web-wallet	tree:dreggference/web	tsc	-	-	light	-	-
+# The clean build checks the shipped Brotli bytes, wallet key generation and a Standard128 WASM spend.
 web-build	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo	node	-	scripts/check-build.mjs	heavy	WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4	-
 web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/quoting-check.mjs	light	-	-

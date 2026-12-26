@@ -70,6 +70,43 @@ fn a_job_becomes_a_spend_its_receiver_takes() {
     }
 }
 
+/// Run alone with fixed thread counts in the integrator. The normal suite can run
+/// several other proofs at once, so its individual wall times are not comparable.
+#[test]
+#[ignore = "dedicated performance gate"]
+fn standard128_spend_budget() {
+    use std::time::{Duration, Instant};
+
+    let profile = BinZkProfile::Standard128;
+    let circuit = spend_circuit();
+    let (words, and_rows, _, reads, calls) = circuit.mosaic_cost_counts();
+    let mul_and_sum: usize = circuit.mul_shapes().iter().map(|(_, n)| n).sum();
+    let rows = and_rows + mul_and_sum;
+    println!("DRGPOOL5 Standard128: {words} words, {and_rows} AND rows, {mul_and_sum} multiply/sum rows, {reads} reads, {calls} calls");
+    let j = job(profile);
+    let bytes = j.to_bytes().unwrap();
+    let start = Instant::now();
+    let proved = prove(&bytes).unwrap();
+    let proving = start.elapsed();
+    let start = Instant::now();
+    let spend = Spend::from_bytes(&proved).unwrap();
+    spend.check(&[1; 32], 0, &[2; 32], profile).unwrap();
+    let verifying = start.elapsed();
+    assert_eq!(spend.nullifiers[0], j.spending.nullifier());
+    assert_eq!(spend.made, j.spending.made.map(|n| n.commitment()));
+    println!("{} bytes, prove {proving:?}, decode and verify {verifying:?}", proved.len());
+    // Let the production build exercise the same job in the shipped module.
+    if let Some(dir) = std::env::var_os("SSQ_WASM_BENCH_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join("standard128.job"), &bytes).unwrap();
+        std::fs::write(dir.join("standard128.spend"), &proved).unwrap();
+    }
+    assert!(rows <= 12_220 && words <= 12_378 && reads == 0 && calls == 0,
+        "spend circuit grew to {rows} rows, {words} words, {reads} reads and {calls} calls");
+    assert!(proving <= Duration::from_millis(500), "spend proof took {proving:?}");
+    assert!(verifying <= Duration::from_millis(75), "spend verification took {verifying:?}");
+}
+
 #[test]
 fn a_job_that_does_not_add_up_is_not_proved() {
     let good = job(BinZkProfile::Everyday80);
