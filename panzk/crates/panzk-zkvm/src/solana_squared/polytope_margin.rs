@@ -705,9 +705,17 @@ pub mod bands {
     pub const BANDS: usize = 4;
     const SLRN: &[u8] = include_bytes!("../../artifacts/polytope_margin/bands4.slrn");
 
-    fn circuit() -> &'static LoadedSlabCircuit {
+    // PolytopeMarginKernel.bandCircuit: the set count, then the first four words
+    // of the last hash state. Neither the four sizes nor the salt is public.
+    const PUBLIC: [usize; 5] = [0, 307, 308, 309, 310];
+
+    fn circuit() -> Result<&'static LoadedSlabCircuit, String> {
         static C: OnceLock<LoadedSlabCircuit> = OnceLock::new();
-        C.get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/polytope_margin/bands4.slbc")).expect("the circuit that Lean emits"))
+        let c = C.get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../artifacts/polytope_margin/bands4.slbc")).expect("the circuit that Lean emits"));
+        if c.pub_io_words() != PUBLIC {
+            return Err(format!("bands4 public words {:?}, expected {PUBLIC:?} (scripts/emit-all panzk/polytope-margin)", c.pub_io_words()));
+        }
+        Ok(c)
     }
 
     pub type Commitment = [u64; 4];
@@ -723,21 +731,19 @@ pub mod bands {
     }
 
     /// The emitted circuit computes the digest and enforces the four comparisons.
-    fn witness(sets: u64, sizes: &[u64; BANDS], salt: &Salt) -> Result<(Vec<u64>, Commitment), String> {
+    fn witness(circuit: &LoadedSlabCircuit, sets: u64, sizes: &[u64; BANDS], salt: &Salt) -> Result<(Vec<u64>, Commitment), String> {
         let &[a, b, c, d] = sizes;
-        let w = circuit().run(SLRN, &[sets, a, b, c, d, salt[0], salt[1]]).map_err(|e| format!("{e:?}"))?;
-        let &[_, i, j, k, l] = circuit().pub_io_words() else {
-            return Err("unexpected band circuit public layout".into());
-        };
+        let w = circuit.run(SLRN, &[sets, a, b, c, d, salt[0], salt[1]]).map_err(|e| format!("{e:?}"))?;
+        let [_, i, j, k, l] = PUBLIC;
         let digest = [w[i], w[j], w[k], w[l]];
-        circuit().check_witness(&statement(sets, &digest), &w).map_err(|e| format!("band cover refused: {e:?}"))?;
+        circuit.check_witness(&statement(sets, &digest), &w).map_err(|e| format!("band cover refused: {e:?}"))?;
         Ok((w, digest))
     }
 
     /// Lean `bandCommit` depends only on the four sizes and two salt words.
     /// Every input is covered at the maximum set count.
     pub fn commit(sizes: &[u64; BANDS], salt: &Salt) -> Result<Commitment, String> {
-        witness(u64::MAX, sizes, salt).map(|(_, digest)| digest)
+        witness(circuit()?, u64::MAX, sizes, salt).map(|(_, digest)| digest)
     }
 
     pub fn prove(
@@ -748,20 +754,21 @@ pub mod bands {
         profile: BinZkProfile,
         rng: &mut XofRng,
     ) -> Result<(Commitment, SlabCircuitProof), String> {
-        let (w, digest) = witness(sets, sizes, salt)?;
-        let proof = prove_slab_circuit(circuit(), &statement(sets, &digest), &w, &context(binding), profile, Destination::Offchain, rng)
+        let circuit = circuit()?;
+        let (w, digest) = witness(circuit, sets, sizes, salt)?;
+        let proof = prove_slab_circuit(circuit, &statement(sets, &digest), &w, &context(binding), profile, Destination::Offchain, rng)
             .map_err(|e| format!("{e:?}"))?;
         Ok((digest, proof))
     }
 
     pub fn verify(sets: u64, registered: &Commitment, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
-        verify_slab_circuit(circuit(), &statement(sets, registered), &context(binding), profile, Destination::Offchain, proof)
+        verify_slab_circuit(circuit()?, &statement(sets, registered), &context(binding), profile, Destination::Offchain, proof)
             .map_err(|e| format!("{e:?}"))
     }
 
     #[cfg(test)]
     pub(super) fn covered(sets: u64, sizes: &[u64; BANDS]) -> bool {
-        witness(sets, sizes, &[0, 0]).is_ok()
+        witness(circuit().unwrap(), sets, sizes, &[0, 0]).is_ok()
     }
 }
 
@@ -1043,6 +1050,15 @@ mod tests {
         assert!(bands::prove(5, &[5, 6, 3, 5], &salt, b"vault", profile, &mut rng).is_err());
         let (digest, proof) = bands::prove(5, &sizes, &salt, b"vault", profile, &mut rng).unwrap();
         assert_eq!(digest, bands::commit(&sizes, &salt).unwrap());
+        // Check the public digest against Lean bandCommit independently of the circuit's witness.
+        let mut hash = dsig_field::keccak::TurboShake256::new(0x1f);
+        hash.absorb(b"SSQBANDS1");
+        for word in sizes.into_iter().chain(salt) {
+            hash.absorb(&word.to_le_bytes());
+        }
+        let mut expected = [0; 32];
+        hash.squeeze(&mut expected);
+        assert_eq!(digest.map(u64::to_le_bytes).as_flattened(), &expected);
         bands::verify(5, &digest, b"vault", profile, &proof).unwrap();
         assert!(bands::verify(4, &digest, b"vault", profile, &proof).is_err());
         assert!(bands::verify(5, &digest, b"another", profile, &proof).is_err());
