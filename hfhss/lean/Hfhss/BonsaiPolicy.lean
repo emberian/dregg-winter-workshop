@@ -1,3 +1,5 @@
+import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 import Hfhss.BonsaiTrace
 import Hfhss.BonsaiSampling
 
@@ -192,11 +194,121 @@ theorem one_exact_request (plans : Slot → Plan 64 k S T H)
   simp only [schedule, undo_right, ite_true] at full
   exact (locate_pass_iff _ _ (agree _)).mp full
 
+/-- The two preimages disclosed on a spot challenge are the complete
+prefixes at the selected and terminal boundaries. -/
+structure Opening (S : Type) where
+  input : S
+  terminal : S
+
+/-- Escalation derives the entire trace from the signed pins. A spot check
+needs both endpoints, including the token draws and the logit digest. -/
+def screen (supply : Slot → Slot → Option (Opening S)) (i e : Slot) : Bool :=
+  if e = 0 then
+    match locate M p with
+    | .pass => true
+    | _ => false
+  else
+    match supply i e with
+    | none => false
+    | some q =>
+      decide (M.boundary 0 (M.embed p.answer) = p.layers 0) &&
+      decide (M.boundary (Fin.last 64) q.terminal = p.layers (Fin.last 64)) &&
+      decide ((∀ j, (M.head q.terminal).1 j = p.answer j) ∧
+        (M.head q.terminal).2 = p.logits) &&
+      decide (referee M p i (some q.input) = some true)
+
+/-- Binding is local to the supplied preimages. The verifier checks the
+openings and execution, independently of that assumption. -/
+def Bound (supply : Slot → Slot → Option (Opening S)) : Prop :=
+  ∀ i e q, supply i e = some q →
+    Binds M p i.castSucc q.input ∧ Binds M p (Fin.last 64) q.terminal
+
+/-- A collision for this pin needs two *different* states at the
+same boundary, both opening the signed value. -/
+def CollisionAt (j : Fin 65) : Prop :=
+  ∃ x y, x ≠ y ∧ M.boundary j x = p.layers j ∧ M.boundary j y = p.layers j
+
+omit [DecidableEq H] [DecidableEq T] in
+theorem bound_of_no_collision (supply : Slot → Slot → Option (Opening S))
+    (no : ¬∃ j, CollisionAt M p j) : Bound M p supply := by
+  have bind (j : Fin 65) (x : S) : Binds M p j x := by
+    intro openX matched
+    apply Classical.byContradiction
+    intro ne
+    exact no ⟨j, x, replay M p.answer j, ne, openX, matched⟩
+  exact fun _ _ _ _ => ⟨bind _ _,bind _ _⟩
+
+/-- The verifier obtains a particular edge from the submitted opening.
+This also pins the terminal state to its signed readout. -/
+theorem canOpen_of_screen (supply : Slot → Slot → Option (Opening S))
+    (bind : Bound M p supply) (i e : Slot) (full : e ≠ 0)
+    (win : screen M p supply i e = true) : CanOpen M p i := by
+  cases h : supply i e with
+  | none => simp [screen, full, h] at win
+  | some q =>
+    simp only [screen, ite_eq_right full, h, Bool.and_eq_true, decide_eq_true_eq] at win
+    obtain ⟨⟨⟨embed, last⟩, out⟩, edge⟩ := win
+    obtain ⟨firstBind,lastBind⟩ := bind i e q h
+    exact ⟨by simpa [Matches] using embed, ⟨q.terminal,lastBind,last,out⟩,
+      q.input,firstBind,edge⟩
+
+theorem screen_checked (supply : Slot → Slot → Option (Opening S))
+    (bind : Bound M p supply) : Checked M p (screen M p supply) := by
+  intro i e win
+  by_cases full : e = 0
+  · rw [ite_eq_left full]
+    cases l : locate M p <;> simp_all only [screen, ite_eq_left, l, Bool.false_eq_true]
+  · rw [ite_eq_right full]
+    exact canOpen_of_screen M p supply bind i e full win
+
+/-- A supplier who beats the adaptive bound on a wrong pin must
+have opened a boundary in two different ways. -/
+theorem screen_wins (supply : Slot → Slot → Option (Opening S))
+    (agree : BatchAgrees M p) (wrong : ¬Exact M p) :
+    countWins (screen M p supply) ≤ 3969 ∨ ∃ j, CollisionAt M p j := by
+  by_cases h : ∃ j, CollisionAt M p j
+  · exact .inr h
+  · exact .inl (adaptive_openings M p _
+      (screen_checked M p supply (bound_of_no_collision M p supply h)) agree wrong)
+
+/-- Count **whole-batch** wins by the challenged row's layer and
+escalation words. one_preimage proves this enumerates every offset pair
+exactly once. The other 63 decisions need not be independent. -/
+theorem batch_wins (plans : Slot → Plan 64 k S T H) (pins : Slot → Pins 64 k T H)
+    (supply : Slot → Slot → Slot → Option (Opening S))
+    (row : Slot) (agree : BatchAgrees (plans row) (pins row))
+    (wrong : ¬Exact (plans row) (pins row)) :
+    countWins (fun i e => decide (∀ r, screen (plans r) (pins r) (supply r)
+      (schedule r (undo i row) (undo e row)).1
+      (schedule r (undo i row) (undo e row)).2 = true)) ≤ 3969 ∨
+      ∃ j, CollisionAt (plans row) (pins row) j := by
+  rcases screen_wins (plans row) (pins row) (supply row) agree wrong with bound | col
+  · left
+    refine Nat.le_trans (monoWins _ _ ?_) bound
+    intro i e win
+    have hit := of_decide_eq_true win row
+    simpa only [schedule, undo_left] using hit
+  · exact .inr col
+
+theorem screen_batch (plans : Slot → Plan 64 k S T H) (pins : Slot → Pins 64 k T H)
+    (supply : Slot → Slot → Slot → Option (Opening S))
+    (bind : ∀ r, Bound (plans r) (pins r) (supply r))
+    (agree : ∀ r, BatchAgrees (plans r) (pins r)) (a b : Slot)
+    (accepted : ∀ r, screen (plans r) (pins r) (supply r)
+      (schedule r a b).1 (schedule r a b).2 = true) :
+    Exact (plans (undo 0 b)) (pins (undo 0 b)) :=
+  one_exact_request plans pins (fun r => screen (plans r) (pins r) (supply r))
+    (fun r => screen_checked _ _ _ (bind r)) agree a b accepted
+
 end Chain
-#print axioms substituted_answer
-#print axioms one_exact_request
-#print axioms adaptive_openings
-#print axioms moving_fault
-#print axioms fixed_layer
-#print axioms one_preimage
+
+open BonsaiTrace.Controls in
+#tooth rejects_changed_prefix :
+    screen toy correct (fun _ _ => some ⟨0,0⟩) 37 1 = true ∧
+    screen toy correct (fun _ _ => some ⟨1,0⟩) 37 1 = false ∧
+    screen toy correct (fun _ _ => some ⟨0,1⟩) 37 1 = false ∧
+    screen toy substituted (fun _ _ => some ⟨0,1⟩) 37 1 = false := by decide
+
+#assert_std_axioms bound_of_no_collision screen_wins batch_wins canOpen_of_screen screen_checked screen_batch rejects_changed_prefix
+  substituted_answer one_exact_request adaptive_openings moving_fault fixed_layer one_preimage
 end Hfhss.BonsaiPolicy
