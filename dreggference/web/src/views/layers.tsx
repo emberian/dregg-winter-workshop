@@ -39,7 +39,7 @@ export function Layers(p: { chain: Chain }) {
       ["Chain digest", <Copy text={t().of.chain} what="the chain digest" />]]} />
     <Below chain={p.chain} />
     <Swaps chain={p.chain} />
-    <p class="fine"><a href="#/markets/interchain">Try an order from Ethereum</a></p>
+    <p class="fine"><a href="#/markets/interchain/bridge">Bridge ETH or USDC through private notes</a> or <a href="#/markets/interchain">simulate an atomic trade</a>.</p>
     <details class="settings">
       <summary>Account placement proof</summary>
       <p>A program account can move between ledgers while keeping its address. Only one ledger holds it at a time. <a href="#/docs/solana-programs">How program accounts move</a></p>
@@ -243,12 +243,14 @@ export function Orders(p: { chain: Chain }) {
     ["The record's address", <Copy text={base58(o.record_at)} what="the record's address" />, "quiet"],
     ["Arrived on Solana²", o.arrived ? sol(o.arrived) : "nothing yet", o.arrived ? "good" : "quiet"]];
   return <>
-    <Panel title="Order from Ethereum" note="This demonstration makes a deposit on the network’s Solana. The server supplies and reclaims the SOL. No ETH moves.">
+    <Panel title="Order from Ethereum" side={<small>Connected node demo</small>} note="Try a fill or record an expiry on the demo vault. The server supplies and reclaims the SOL. No ETH moves.">
       <Show when={order()} fallback={<div class="form">
         <div class="pair"><Field name="Deposit" help="0.001 to 0.1 SOL" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="Time to fill it" unit="seconds" value={seconds()} set={setSeconds} numeric help="Take a few seconds to see one expire." /></div>
         <Go of={make} name="Make an order" />
         <Resume<Order> chain={p.chain} kind="order" restore={value => { setOrder(value); void arrives(); }} />
       </div>}>{o => <>
+        <p role="status">{o().record?.kind === "expired" ? "Expiry recorded. A real refund also needs the gate to accept this record."
+          : o().arrived ? "Deposit credited on the demonstration ledger." : o().record ? "Filled on Solana. Waiting for a ledger batch." : "Waiting for a fill or expiry record."}</p>
         <Facts of={facts(o())} />
         <div class="steps">
           <Go of={fill} disabled={busy()} name={o().record ? "Try to fill it again" : "Fill it"} quiet={o().record !== null} />

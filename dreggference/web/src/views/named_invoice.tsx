@@ -2,7 +2,7 @@
 import { Show, createSignal } from "solid-js";
 import { address32, hex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
-import { base58, sol, units } from "../format";
+import { base58, decimal, sol, units } from "../format";
 import { checkBillingSignature, namedInvoice, type DiscoveryRecord, type NamedCrosschainInvoice } from "../lib/named_invoice";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
@@ -14,15 +14,16 @@ type Props = { session: Session; chain: Chain };
 export function InvoiceDrawer(p: Props) {
   const [open, setOpen] = createSignal(false);
   return <>
-    <button type="button" onClick={() => setOpen(true)}>Build an ETH invoice</button>
-    <Sheet title="ETH to a private note" open={open()} close={() => setOpen(false)}>
+    <button type="button" onClick={() => setOpen(true)}>Build a bridge invoice</button>
+    <Sheet title="Request a private note" open={open()} close={() => setOpen(false)}>
       <Builder {...p} />
     </Sheet>
   </>;
 }
 
 function Builder(p: Props) {
-  const [network, choose] = createSignal<"1" | "8453">("1");
+  const [network, choose] = createSignal<"1" | "8453" | "4663">("8453");
+  const [asset, setAsset] = createSignal<"ETH" | "USDC">("ETH"), [token, setToken] = createSignal("");
   const [name, setName] = createSignal(""), [pin, setPin] = createSignal(""), [owner, setOwner] = createSignal("");
   const [maker, setMaker] = createSignal(""), [back, setBack] = createSignal("");
   const [eth, setEth] = createSignal(""), [net, setNet] = createSignal(""), [fee, setFee] = createSignal("");
@@ -32,7 +33,7 @@ function Builder(p: Props) {
   const [commitment, setCommitment] = createSignal(""), [ciphertext, setCiphertext] = createSignal(""), [body, setBody] = createSignal("");
   const [nonce, setNonce] = createSignal(""), [sequence, setSequence] = createSignal("");
   const [result, setResult] = createSignal<{ key: string; bill: NamedCrosschainInvoice; sequence: string; owner: string; payment: string; changes: string }>();
-  const key = () => JSON.stringify([network(), name(), pin(), owner(), maker(), back(), eth(), net(), fee(), gate(), escrow(),
+  const key = () => JSON.stringify([network(), asset(), token(), name(), pin(), owner(), maker(), back(), eth(), net(), fee(), gate(), escrow(),
     genesis(), until(), source(), commitment(), ciphertext(), body(), nonce(), sequence(),
     p.chain.url(), p.chain.network()?.bridge, p.chain.network()?.vault, p.chain.state()?.of?.account, p.session.me()?.address]);
   const scoped = () => name().trim().toLowerCase().endsWith("/pay");
@@ -43,7 +44,7 @@ function Builder(p: Props) {
     if (!route || !notes || p.session.elsewhere()) throw new Error("Choose the wallet’s network with a notes account.");
     if (mode.kind !== "GlobalHandle" && !(mode.kind === "ScopedPublic" && mode.path.length === 1 && mode.slot === "pay" && mode.owner.length < 64))
       throw new Error("Enter a public @handle or @org/pay.");
-    const amount = units(eth(), 18), lamports = units(net(), 9), landing = units(fee(), 0);
+    const amount = units(eth(), asset() === "ETH" ? 18 : 6), lamports = units(net(), 9), landing = units(fee(), 0);
     if (!amount || !lamports || landing === undefined || !/^\d{1,10}$/.test(until())) throw new Error("Check both amounts, the landing fee and expiry.");
     const issued = source() === "issued";
     if ((issued || scoped()) && !/^(0|[1-9]\d{0,19})$/.test(sequence()))
@@ -67,23 +68,25 @@ function Builder(p: Props) {
       : (await checker()).call<DiscoveryRecord>({ pay: { address: who.payment, note: { asset: "0", amount: String(lamports) }, random: random() } });
     if (id !== key() || p.session.elsewhere()) throw new Error("The invoice or network changed. Review the fields again.");
     const bill = namedInvoice({ name: name().trim(), owner: who.owner, principalPin: pin().trim(), minRecordSeq: BigInt(minimum),
-      route: { chainId: network() === "1" ? 1 : 8453, gate: gate().trim(), escrow: escrow().trim(), program: route.bridge,
+      route: { chainId: Number(network()) as 1 | 8453 | 4663, ...(asset() === "USDC" && { token: token().trim() }), gate: gate().trim(), escrow: escrow().trim(), program: route.bridge,
         vault: route.vault, notes, genesis: genesis().trim() },
       amount, lamports, fee: landing, expiry: BigInt(until()), nullifier: issued ? nonce().trim() : random(), maker: maker().trim(), back: address32(back().trim()) },
       who.payment, record, BigInt(Math.floor(Date.now() / 1000)));
     setResult({ key: id, bill, sequence: minimum, owner: who.owner, payment: who.payment, changes: who.changes });
   });
   return <>
-    <p>Preview only. Use deployed contract addresses and the recipient’s independently enrolled billing pin. This page cannot issue a signed invoice, fund the escrow or land the note.</p>
+    <p>Preview a request or check a billing signature. Confirm the recipient’s pin and deployment separately. <a href="#/markets/interchain/bridge">Open the private bridge desk</a></p>
     <div class="form" onInput={build.clear}>
-      <Choice name="ETH source" of={[["1", "Ethereum · 1"], ["8453", "Base · 8453"]]} value={network()} set={choose} />
+      <Choice name="Origin chain" of={[["8453", "Base 8453"], ["1", "Ethereum 1"], ["4663", "Robinhood 4663"]]} value={network()} set={choose} />
+      <Choice name="Invoice asset" of={[["ETH", "ETH"], ["USDC", "USDC"]]} value={asset()} set={setAsset} />
+      <Show when={asset() === "USDC"}><Field name="USDC contract" value={token()} set={setToken} placeholder="0x…" help="Use the six-decimal token pinned to this escrow." /></Show>
       <Field name="Recipient" value={name()} set={setName} placeholder="@handle or @org/pay" />
       <Show when={scoped()}>
         <Field name="Enrolled organization root (hex)" value={owner()} set={setOwner}
           help="The directory shows the owner’s payment endpoint. Confirm the scoped pay record independently." />
       </Show>
       <Field name="ML-DSA-44 principal pin (hex)" value={pin()} set={setPin} />
-      <div class="pair"><Field name="Maker pays" unit="ETH" value={eth()} set={setEth} numeric />
+      <div class="pair"><Field name="Maker pays" unit={asset()} value={eth()} set={setEth} numeric />
         <Field name="Net note" unit="SOL" value={net()} set={setNet} numeric /></div>
       <div class="pair"><Field name="Landing fee" unit="lamports" value={fee()} set={setFee} numeric />
         <Field name="Expiry" unit="Unix seconds" value={until()} set={setUntil} numeric /></div>
@@ -130,9 +133,11 @@ function InvoicePreview(p: { bill: NamedCrosschainInvoice }) {
       ["Billing digest", <Copy text={hex(p.bill.message)} what="billing digest" />]]} />
     <p class="fine">Keep the same nullifier for retries. Closing discards this preview. Never fund from a preview alone. The recipient must supply the signed note and its discovery record.</p>
     <details><summary>Review OrderEscrow calldata</summary>
-      <p class="fine">Native ETH · chain {p.bill.transaction.chainId} · {p.bill.plan.wei.toString()} wei · {p.bill.terms.length} bytes of terms</p>
+      <p class="fine">Chain {p.bill.transaction.chainId}. {p.bill.transaction.value === "0x0"
+        ? `Approve exactly ${decimal(p.bill.plan.wei, 6)} USDC for this escrow and send 0 ETH.`
+        : `Send ${decimal(p.bill.plan.wei, 18)} ETH.`}</p>
       <Facts of={[["To", <Copy text={p.bill.transaction.to} what="escrow address" />], ["From", <Copy text={p.bill.transaction.from} what="maker address" />]]} />
-      <pre class="scroll">{p.bill.transaction.data}</pre>
+      <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{p.bill.transaction.data}</pre>
       <div class="actions"><CopyButton text={p.bill.transaction.data} name="Copy calldata" />
         <CopyButton text={hex(p.bill.invoice)} name="Copy vault invoice" /></div>
     </details>

@@ -39,7 +39,7 @@ function Verdicts(p: { of: Verdict; before: Bytes }) {
       <Show when={rule()}>{t => <div class="theorem-chips"><TheoremChip name={t()[0]} path={t()[1]} /></div>}</Show></>; })()}
   </div>}>
     {v => <div class="bn-accept" role="status" data-testid="ia-verdict" data-code="ok">
-      <strong>All four legs verified in {v().ms.toFixed(1)} ms</strong>
+      <strong>Four local legs checked in {v().ms.toFixed(1)} ms</strong>
       <small>Local ledger <span class="mono">{x(p.before).slice(0, 18)}</span> → <span class="mono" data-testid="ia-state">{x(stateDigest(v().executed.state)).slice(0, 18)}</span></small>
     </div>}
   </Show>;
@@ -70,10 +70,14 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
   const [escrow, setEscrow] = createSignal(false);
   return <div class="stack ia">
     <p class="crumbs"><a href="#/markets">Markets</a>
-      <Show when={p.at}> / <a href="#/markets/interchain">Interchain</a></Show>
+      <Show when={p.at}><a href="#/markets/interchain">Interchain</a></Show>
     </p>
+    <Show when={p.at !== "bridge"} fallback={<>
+      <div class="ia-toolbar"><h1>Private bridge desk</h1><a href="#/markets/interchain">Atomic composer</a></div>
+      <EvmOnboardingCard chain={p.chain} session={p.session} />
+    </>}>
     <Show when={selected()} keyed fallback={<>
-      <h1>Interchain</h1>
+      <div class="ia-toolbar"><h1>Interchain</h1><a class="ia-desk-link" href="#/markets/interchain/bridge">Open private bridge desk →</a></div>
       <Show when={p.at}><p class="banner" role="alert">Unknown chain. Select a recorded block below.</p></Show>
       <Panel title="Recorded prices" side={<small>Atomic composer</small>} note="Choose a block to check its proof and compose a four-leg transaction. Prices are historical.">
         <table class="stacks">
@@ -88,8 +92,7 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
       <Show when={p.chain?.runs().layers && p.chain}>{chain => <Orders chain={chain()} />}</Show>
       <details class="settings" onToggle={e => { if (e.currentTarget.open) setEscrow(true); }}>
         <summary>Ethereum escrow preview</summary>
-        <p class="note">No Solana² escrow is deployed on Ethereum or Base. A wallet can still send ETH to a custom address. <a href="#/docs/ethereum-orders">How orders work</a></p>
-        <Show when={escrow()}><EvmOnboardingCard chain={p.chain} session={p.session} /></Show>
+        <Show when={escrow()}><EvmOnboardingCard preview chain={p.chain} session={p.session} /></Show>
       </details>
     </>}>{id => <>
       <div class="ia-toolbar">
@@ -102,6 +105,7 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
         <Snapshot id={id} />
       </ErrorBoundary>
     </>}</Show>
+    </Show>
   </div>;
 }
 
@@ -132,7 +136,9 @@ function Snapshot(p: { id: ChainName }) {
     <Evidence block={block} trust={trust} />
   </div>}>
     <div class="ia-toolbar ia-sim">
-      <div><h2>Atomic composer</h2><p class="note">Local simulation with sample accounts. {metric} at {time} was {price}.</p></div>
+      <div><h2>Atomic composer</h2><p class="note">Local simulation with sample accounts. {metric} at {time} was {price}.</p>
+        <Show when={!block.confirmed}><small class="ia-caution">The captured assertion is still challengeable in this replay.</small></Show>
+      </div>
       <button type="button" onClick={() => setRunning(false)}>Close simulation</button>
     </div>
     <ErrorBoundary fallback={<p class="banner" role="alert">Could not run this simulation. Close it to review the recorded block.</p>}>
