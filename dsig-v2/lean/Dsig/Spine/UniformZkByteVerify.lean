@@ -4,6 +4,8 @@ import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.ConcreteSecurity.CommonRows
 import Dsig.ConcreteSecurity.Destination
 import Dsig.ConcreteSecurity.HidingRows
+import Dsig.Piop.TwistMleAlgebra
+import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import Dsig.Verifier.SlabStatement
 
@@ -388,6 +390,19 @@ def circuitWfBool (c : SlabCircuit) : Bool :=
   c.andRows.all (fun r => linBoundedBool c.numWords r.a && linBoundedBool c.numWords r.b && linBoundedBool c.numWords r.c) &&
   c.blocks.all (blockWfBool c.numWords)
 
+/-- Values read during a successful execution, before collapsing the sparse mask queries.
+The wiring residual is the public target plus the received padded sum. The outer target
+is the weighted gate value, independent of the running sum-check claim. -/
+structure StatementReplay where
+  gamma : E
+  tau : List E
+  rho : List E
+  outerTarget : Hid
+  wiringResidual : Hid
+  queries : Array SparseQuery
+  numMasks : Nat
+  beforeFold : Transcript
+
 structure Zku1Verified where
   wire : SlabProofWire
   profile : BinZkProfile
@@ -397,6 +412,7 @@ structure Zku1Verified where
   codeClaim : Claim E
   codeWordClaim : Option WordClaim
   tPcs : Transcript
+  replay : StatementReplay
 
 /-- The statement a slab-circuit proof binds (Rust `LoadedSlabCircuit::statement_bytes`): the
 bytes of `Dsig.Verifier.SlabStatement.statementWords` at the circuit's 50-byte digest, whole
@@ -410,14 +426,14 @@ def statementBytesOf (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArr
 def runWiringCoprocessor (wiring : WiringSpec) (segVars layoutBitVars wordSlots : Nat)
     (wirPf : HiddenProofWire WiringProofWire) (claims1 : List (List E × Hid))
     (qs3 : Array SparseQuery) (t : Transcript) :
-    Except Zku1Err (List (List E × Hid) × Array SparseQuery × Transcript) :=
+    Except Zku1Err (List (List E × Hid) × Array SparseQuery × Transcript × Hid) :=
   if !wirPf.products.isEmpty || !wirPf.cross.isEmpty || !wirPf.opened.isEmpty then
     .error .wiringShape
   else
   let t := (t.absorbWord 1).absorbBytes (wiringHeaderBytes wiring)
   if wiring.isEmpty then
     if !wirPf.inner.parts.isEmpty then .error .wiringShape
-    else .ok (claims1, qs3, t)
+    else .ok (claims1, qs3, t, Hid.const zero)
   else
     let (wBlocks, mu) := placeWiringBlocks wiring
     let (rW, t) := drawExts mu t
@@ -437,14 +453,14 @@ def runWiringCoprocessor (wiring : WiringSpec) (segVars layoutBitVars wordSlots 
         let wAt := wiringWeightAtRho wiring wBlocks rW fullPt
         match recordZero (Hid.add wClaim (Hid.scale hWVal wAt)) qs4 with
         | none => .error .wiringCheck
-        | some qs5 => .ok (claims1 ++ [(fullPt, hWVal)], qs5, t)
+        | some qs5 => .ok (claims1 ++ [(fullPt, hWVal)], qs5, t, Hid.add (Hid.const tgt) hSum)
     | _ => .error .wiringShape
 
 def runCoprocessorsAndBatch (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
     (wire : SlabProofWire) (prof : BinZkProfile) (plan : UniformPlanConfig)
     (reserved : ReservedPlacement) (segVars layoutBitVars rowVars wordSlots copSlots : Nat)
     (rl : RowLayoutInfo) (wiring : WiringSpec) :
-    Except Zku1Err (List E × Claim E × Option WordClaim × Transcript) :=
+    Except Zku1Err (List E × Claim E × Option WordClaim × Transcript × StatementReplay) :=
   let wordSends := 3 * (6 + rowVars) + 3 + 2 * segVars + 1
   let wiringSlots := copSlots - wordSlots
   let numMasks := copSlots + 2 * plan.row.bitVars
@@ -511,7 +527,7 @@ def runCoprocessorsAndBatch (c : SlabCircuit) (pubIo : Array UInt64) (context : 
           -- Coprocessor 1: `Wiring` (`pubIoWords`)
           match runWiringCoprocessor wiring segVars layoutBitVars wordSlots wire.wiringProof claims1 qs3 t with
           | .error e => .error e
-          | .ok (claimsAll, qsAll, t) =>
+          | .ok (claimsAll, qsAll, t, publicDiff) =>
             -- Padded Claim Batch
             let batch := wire.opening.batch
             if batch.rounds.length != plan.row.bitVars then .error .batchShape else
@@ -538,7 +554,8 @@ def runCoprocessorsAndBatch (c : SlabCircuit) (pubIo : Array UInt64) (context : 
                 let codeClaim : Claim E := (plan.codePoint rBatch, batch.value)
                 let codeWc := wcOpt.map fun wc =>
                   ⟨wc.terms.map fun (i, w) => (plan.codeIndex i, w), wc.value⟩
-                .ok (rBatch, codeClaim, codeWc, tPcs)
+                .ok (rBatch, codeClaim, codeWc, tPcs,
+                  ⟨gamma, tauJ ++ tauI, rOuter, Hid.scale gate eEval, publicDiff, qsFinal, numMasks, t⟩)
 
 def profileMismatchBool (req : Option BinZkProfile) (prof : BinZkProfile) : Bool :=
   match req with
@@ -578,10 +595,10 @@ def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : 
         match runCoprocessorsAndBatch c pubIo context wire prof plan reserved
             segVars layoutBitVars rowVars wordSlots copSlots rl wiring with
         | .error e => .error e
-        | .ok (rBatch, codeClaim, codeWc, tPcs) =>
+        | .ok (rBatch, codeClaim, codeWc, tPcs, replay) =>
           match verifyBoundWithWords plan.row wire.opening.root [codeClaim] codeWc wire.opening.pcs tPcs with
           | .error e => .error (.pcs e)
-          | .ok () => .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs⟩
+          | .ok () => .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs, replay⟩
 
 /-- **Executable byte-level hiding `ZKU1` `SlabCircuit` verifier (`verifyUniformSlabZkBytes`).** -/
 def verifyUniformSlabZkBytes (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
@@ -909,7 +926,7 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
       split at hW; · cases hW
       rename_i plan reserved hPlan
       split at hW; · cases hW
-      rename_i rBatch codeClaim codeWc tPcs hCop
+      rename_i rBatch codeClaim codeWc tPcs replay hCop
       split at hW; · cases hW
       rename_i hPcs
       injection hW with hvEq
@@ -944,115 +961,657 @@ theorem verifyUniformSlabZkWith_pubIoLen (c : SlabCircuit) (pubIo : Array UInt64
   · rename_i hLen
     simpa [pubIoToBitVecs] using hLen
 
-/-- **End-to-End Composed Byte-Verifier → `SlabCircuit.Sat` Soundness Bridge
-(`verifyUniformSlabZkBytes_sound_exists_sat`):**
-connects executable byte acceptance `verifyUniformSlabZkBytes c pubIo dest proofBytes = true` (at a
-deployable `UniformPlanConfig`, `codeWordClaim = none`, `Zku1ClaimBinding`, and `DataRegionPlan`)
-directly to `Dsig.Spine.UniformZkVerifySound.verify_ok_implies_binPcsPowAccepts`,
-`extractUniformWitness_mask_invariant`, `uniformZkVerify_sound_extracts_sat`, and
-`uniformZkVerify_sound_exists_sat` (`∃ w, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w`). -/
+/-! ### Reading the sparse mask equations at a single bank -/
+
+open LawfulCommRing
+open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
+open Dsig.Spine.BinPcsVerifyEval (mulG_eq ofLimb0_mul ofLimb0_add ofLimb0_one)
+open Dsig.Piop.Twist (scRun evalMle)
+
+def bankDot (bank : Nat → E) : List (Nat × E) → E
+  | [] => zero
+  | (s, a) :: xs => add (mul a (bank s)) (bankDot bank xs)
+
+def unmask (bank : Nat → E) (x : Hid) : E := add x.c (bankDot bank x.terms)
+
+/-- The opening must cover the sparse queries before batching. A collision of the
+random linear combination is a separate failure event. -/
+def BankHolds (bank : Nat → E) (qs : Array SparseQuery) : Prop :=
+  ∀ q ∈ qs, bankDot bank q.terms = q.value
+
+private theorem bankDot_merge (bank : Nat → E) : ∀ xs ys,
+    bankDot bank (Hid.mergeTerms xs ys) = add (bankDot bank xs) (bankDot bank ys)
+  | [], ys => by rw [Hid.mergeTerms, bankDot, zero_add]
+  | _ :: _, [] => by simp [Hid.mergeTerms, bankDot, add_zero]
+  | (i, a) :: xs, (j, b) :: ys => by
+    rw [Hid.mergeTerms]
+    split
+    · rename_i hij
+      have : i = j := by simpa using hij
+      subst j
+      simp only [bankDot]
+      rw [add_add_add_comm, ← right_distrib]
+      split
+      · rename_i hz
+        have : add a b = zero := by simpa using hz
+        rw [this, zero_mul, zero_add, bankDot_merge bank xs ys]
+      · rw [bankDot, bankDot_merge bank xs ys]
+    · split
+      · rw [bankDot, bankDot_merge bank xs _]
+        simp only [bankDot, add_assoc]
+      · rw [bankDot, bankDot_merge bank _ ys, ← add_assoc, add_comm (mul b (bank j)), add_assoc]
+        simp only [bankDot]
+termination_by xs ys => xs.length + ys.length
+
+private theorem unmask_add (bank : Nat → E) (x y : Hid) :
+    unmask bank (Hid.add x y) = add (unmask bank x) (unmask bank y) := by
+  simp only [unmask, Hid.add, bankDot_merge]
+  exact add_add_add_comm _ _ _ _
+
+private theorem unmask_scale (bank : Nat → E) (x : Hid) (k : E) :
+    unmask bank (Hid.scale x k) = mul (unmask bank x) k := by
+  unfold Hid.scale
+  split
+  · rename_i hz
+    have : k = zero := by simpa using hz
+    simp [this, unmask, Hid.const, bankDot, mul_zero, add_zero]
+  · simp only [unmask, right_distrib]
+    congr 1
+    induction x.terms with
+    | nil => simp [bankDot, zero_mul]
+    | cons p ps ih =>
+      obtain ⟨i, a⟩ := p
+      simp only [List.filterMap_cons, bankDot, right_distrib]
+      have hc : mul (mul a (bank i)) k = mul (mul a k) (bank i) := by
+        rw [mul_assoc, mul_comm (bank i), mul_assoc]
+      rw [hc]
+      simp only [beq_iff_eq] at ih
+      by_cases hz : mul a k = zero
+      · simp [hz, zero_mul, zero_add, ih]
+      · simp [hz, bankDot, ih]
+
+@[simp] private theorem unmask_const (bank : Nat → E) (x : E) :
+    unmask bank (Hid.const x) = x := add_zero _
+
+@[simp] private theorem unmask_padded (bank : Nat → E) (x : E) (s : Nat) :
+    unmask bank (Hid.padded x s) = add x (bank s) := by
+  simp [unmask, Hid.padded, bankDot, one_mul, add_zero]
+
+theorem recordZero_sound {bank : Nat → E} {h : Hid} {qs out : Array SparseQuery}
+    (ok : recordZero h qs = some out) (valid : BankHolds bank out) :
+    BankHolds bank qs ∧ unmask bank h = zero := by
+  unfold recordZero Hid.isPublic at ok
+  split at ok
+  · rename_i hp
+    split at ok
+    · rename_i hz
+      cases ok
+      exact ⟨valid, by simp [unmask, List.isEmpty_iff.mp hp, bankDot, beq_iff_eq.mp hz, add_zero]⟩
+    · cases ok
+  · cases ok
+    have hv := valid ⟨h.terms, h.c⟩ (by simp)
+    refine ⟨fun q hq => valid q (by simp [hq]), ?_⟩
+    change bankDot bank h.terms = h.c at hv
+    rw [unmask, hv, BinPcsVerify.add_self]
+
+/-- A unit error in even one private opening cannot satisfy the recorded equation. -/
+#tooth wrong_pad_refused : ∀ (bank : Nat → E) (slot : Nat) (qs out : Array SparseQuery),
+    recordZero (Hid.padded (add (bank slot) one) slot) qs = some out → ¬ BankHolds bank out := by
+  intro bank slot qs out h hv
+  have hz := (recordZero_sound h hv).2
+  rw [unmask_padded, add_comm (bank slot), add_assoc, BinPcsVerify.add_self, add_zero] at hz
+  exact LawfulIntegralDomain.zero_ne_one hz.symm
+
+
+/-- For a fixed bank, the scalar combination of the sparse queries ordered as in the
+fold. The word layout and a claim on a particular commitment are separate. -/
+def sparseTest (bank : Nat → E) (qs : Array SparseQuery) (lam : E) : Bool :=
+  decide (Dsig.Spine.rlc lam (qs.toList.map fun q => bankDot bank q.terms) =
+    Dsig.Spine.rlc lam (qs.toList.map SparseQuery.value))
+
+/-- A list of distinct successful folds longer than the residual degree certifies
+every sparse equation, since the query array is fixed before the challenge. -/
+theorem bankHolds_of_count {bank : Nat → E} {qs : Array SparseQuery}
+    (S : List E) (nd : S.Nodup)
+    (many : qs.size - 1 < (S.filter (sparseTest bank qs)).length) : BankHolds bank qs := by
+  have same : qs.toList.map SparseQuery.value =
+      qs.toList.map (fun q => bankDot bank q.terms) := by
+    refine Classical.byContradiction fun bad => ?_
+    have bound := Dsig.Spine.batch_bad_challenges_le _ _ (by simp) bad S nd
+    rw [List.length_map, Array.length_toList] at bound
+    exact Nat.not_le_of_lt many bound
+  intro q hq
+  exact (List.map_inj_left.mp same q (by simpa using hq)).symm
+
+/-! ### Recovering the degree-three sum-check strategy from the masked wire -/
+
+/-- A Lagrange numerator with the common denominator of the four binary-field nodes. -/
+private def cubicBasis (a b c : E) : UniPoly E :=
+  (UniPoly.mul ⟨[a, one]⟩ (UniPoly.mul ⟨[b, one]⟩ ⟨[c, one]⟩)).scale (ofLimb0 inv6GF64)
+
+/-- The three values on the wire are at nodes 0, X, X+1. The previous claim fixes node 1. -/
+def outerPoly (claim m0 m2 m3 : E) : UniPoly E :=
+  let a : E := ofLimb0 (GF2_64.ofNat 2)
+  let b : E := ofLimb0 (GF2_64.ofNat 3)
+  ((cubicBasis one a b).scale m0 |>.add ((cubicBasis zero a b).scale (add claim m0))).add
+    ((cubicBasis zero one b).scale m2 |>.add ((cubicBasis zero one a).scale m3))
+
+private theorem outerPoly_eval (bank : Nat → E) (claim m0 m2 m3 : Hid) (r : E) :
+    (outerPoly (unmask bank claim) (unmask bank m0) (unmask bank m2) (unmask bank m3)).eval r =
+      unmask bank (reduceRoundDeg3 claim m0 m2 m3 r) := by
+  simp only [outerPoly, cubicBasis, UniPoly.eval_add, UniPoly.eval_scale, UniPoly.eval_mul,
+    reduceRoundDeg3, lagrangeDeg3, unmask_add, unmask_scale, mulG_eq]
+  simp only [UniPoly.eval, UniPoly.evalCoeffs, mul_zero, add_zero, mul_one, zero_add,
+    add_comm r]
+
+private theorem outerPoly_ok (claim m0 m2 m3 : E) :
+    (outerPoly claim m0 m2 m3).coeffs.length ≤ 3 + 1 ∧
+      add ((outerPoly claim m0 m2 m3).eval zero) ((outerPoly claim m0 m2 m3).eval one) = claim := by
+  refine ⟨Nat.le_refl 4, ?_⟩
+  let a : E := ofLimb0 (GF2_64.ofNat 2)
+  let b : E := ofLimb0 (GF2_64.ofNat 3)
+  have ab : mul (ofLimb0 inv6GF64) (mul a b) = (one : E) := by
+    unfold a b
+    rw [← ofLimb0_mul, ← ofLimb0_mul, mul_comm inv6GF64, show
+      mul (GF2_64.ofNat 2) (GF2_64.ofNat 3) = GF2_64.ofNat 6 by decide, inv6GF64_spec, ofLimb0_one]
+  have ba : mul (ofLimb0 inv6GF64) (mul b a) = (one : E) := by rw [mul_comm b, ab]
+  have a1 : add a one = b := by
+    unfold a b
+    rw [← ofLimb0_one, ← ofLimb0_add, show add (GF2_64.ofNat 2) one = GF2_64.ofNat 3 by decide]
+  have b1 : add b one = a := by rw [← a1, add_assoc, BinPcsVerify.add_self, add_zero]
+  unfold a b at a1 b1 ab ba
+  simp only [outerPoly, cubicBasis, UniPoly.eval_add, UniPoly.eval_scale, UniPoly.eval_mul]
+  simp only [UniPoly.eval, UniPoly.evalCoeffs, mul_zero, add_zero, mul_one, zero_add,
+    one_mul, BinPcsVerify.add_self, zero_mul, a1, b1, ab, ba]
+  rw [add_comm claim, ← add_assoc, BinPcsVerify.add_self, zero_add]
+
+/-- A strategy on arbitrary challenge prefixes. Each round uses only its own three masked
+entries, the bank and the claims obtained from challenges already drawn. -/
+def outerStrategy (bank : Nat → E) : List (List E) → Nat → E → List E → UniPoly E
+  | [x, y, z] :: ms, slot, claim, pref =>
+    let p := outerPoly claim (add x (bank slot)) (add y (bank (slot + 1))) (add z (bank (slot + 2)))
+    match pref with
+    | [] => p
+    | r :: rs => outerStrategy bank ms (slot + 3) (p.eval r) rs
+  | _, _, _, _ => ⟨[]⟩
+
+private theorem replayOuter_sc (bank : Nat → E) (ms : List (List E)) (slot : Nat) (claim : Hid)
+    (t : Transcript) (rs : List E) (fin : Hid) (slot' : Nat) (t' : Transcript)
+    (ok : replayOuterDeg3 ms slot claim t = some (rs, fin, slot', t'))
+    (P : List E → UniPoly E) (pref : List E)
+    (matchP : ∀ tail, P (pref ++ tail) = outerStrategy bank ms slot (unmask bank claim) tail) :
+    scRun P (fun _ => 3) pref (unmask bank claim) rs = some (unmask bank fin) ∧
+      rs.length = ms.length := by
+  induction ms generalizing slot claim t rs pref with
+  | nil =>
+    rw [replayOuterDeg3] at ok
+    cases ok
+    exact ⟨rfl, rfl⟩
+  | cons m ms ih =>
+    rcases m with _ | ⟨x, _ | ⟨y, _ | ⟨z, _ | ⟨_, _⟩⟩⟩⟩ <;>
+      simp only [replayOuterDeg3, reduceCtorEq] at ok
+    split at ok
+    · cases ok
+    rename_i tail out next tr step
+    cases ok
+    have hP := matchP []
+    rw [List.append_nil, outerStrategy] at hP
+    rw [scRun, hP, ite_eq_left (outerPoly_ok _ _ _ _)]
+    have heval := outerPoly_eval bank claim (Hid.padded x slot) (Hid.padded y (slot + 1))
+      (Hid.padded z (slot + 2)) (t.absorbExts [x,y,z]).challengeExt.1
+    simp only [unmask_padded] at heval
+    rw [heval]
+    have h := ih _ _ _ _ step (pref ++ [(t.absorbExts [x,y,z]).challengeExt.1]) (fun q => by
+      rw [List.append_assoc, List.singleton_append, matchP, outerStrategy, ← heval])
+    exact ⟨h.1, congrArg Nat.succ h.2⟩
+
+private theorem drawExts_length (n : Nat) (t : Transcript) : (drawExts n t).1.length = n := by
+  induction n generalizing t with
+  | zero => rfl
+  | succ n ih => simp only [drawExts, List.length_cons, ih]
+
+private theorem wiring_equations {wiring : WiringSpec} {segVars layoutBitVars wordSlots : Nat}
+    {wirPf : HiddenProofWire WiringProofWire} {claims claims' : List (List E × Hid)}
+    {qs qs' : Array SparseQuery} {t t' : Transcript} {diff : Hid} {bank : Nat → E}
+    (h : runWiringCoprocessor wiring segVars layoutBitVars wordSlots wirPf claims qs t =
+      .ok (claims', qs', t', diff)) (hv : BankHolds bank qs') :
+    BankHolds bank qs ∧ unmask bank diff = zero := by
+  unfold runWiringCoprocessor at h
+  split at h; · cases h
+  split at h
+  · split at h; · cases h
+    cases h
+    exact ⟨hv, unmask_const _ _⟩
+  dsimp only at h
+  split at h
+  case h_2 => cases h
+  split at h; · cases h
+  split at h; · cases h
+  rename_i qs4 s4
+  split at h; · cases h
+  rename_i qs5 s5
+  cases h
+  exact recordZero_sound s4 (recordZero_sound s5 hv).1
+
+def circuitRowVars (c : SlabCircuit) : Nat := ceilLog2 (max (rowLayoutOf c).totalSpan 1)
+
+/-- The decoded public residual is zero and the actual masked cubic messages, unmasked at
+the bank, pass the coefficient verifier at the Fiat–Shamir challenges with the independently
+received weighted gate as terminal value. -/
+def ReplayChecks (wire : SlabProofWire) (r : StatementReplay) (rowVars : Nat) (bank : Nat → E) : Prop :=
+  unmask bank r.wiringResidual = zero ∧
+  scRun (outerStrategy bank wire.andProof.inner.outer 0 zero) (fun _ => 3) [] zero r.rho =
+    some (unmask bank r.outerTarget) ∧
+  r.rho.length = 6 + rowVars ∧ r.tau.length = 6 + rowVars
+
+/-- The exact sparse queries whose random combination was passed to the PCS verifier. -/
+def Folded (r : StatementReplay) (plan : UniformPlanConfig) (rp : ReservedPlacement)
+    (wc : Option WordClaim) (t : Transcript) : Prop :=
+  ∃ raw, foldBankQueries rp r.numMasks r.queries r.beforeFold = some (raw, t) ∧
+    wc = raw.map fun w => ⟨w.terms.map fun (i, a) => (plan.codeIndex i, a), w.value⟩
+
+private theorem uniform_guard {α : Type} {b : Bool} {x y : α}
+    (h : (if !b then Except.error Zku1Err.uniformClaim else .ok x) = .ok y) : x = y := by
+  split at h
+  · cases h
+  · exact Except.ok.inj h
+
+private theorem coprocessor_equations {c : SlabCircuit} {pubIo : Array UInt64} {ctx : ByteArray}
+    {wire : SlabProofWire} {prof : BinZkProfile} {plan : UniformPlanConfig}
+    {reserved : ReservedPlacement} {segVars layoutBitVars rowVars wordSlots copSlots : Nat}
+    {rl : RowLayoutInfo} {wiring : WiringSpec} {rBatch : List E} {claim : Claim E}
+    {wc : Option WordClaim} {t : Transcript} {r : StatementReplay}
+    (h : runCoprocessorsAndBatch c pubIo ctx wire prof plan reserved
+      segVars layoutBitVars rowVars wordSlots copSlots rl wiring = .ok (rBatch, claim, wc, t, r))
+    : Folded r plan reserved wc t ∧
+      ∀ bank, BankHolds bank r.queries → ReplayChecks wire r rowVars bank := by
+  unfold runCoprocessorsAndBatch at h
+  dsimp only at h
+  split at h; · cases h
+  rename_i shape
+  split at h; · cases h
+  rename_i rho fin slot t1 outer
+  split at h; · cases h
+  rename_i qs1 s1
+  split at h; · cases h
+  rename_i qs2 s2
+  split at h; · cases h
+  rename_i qs3 s3
+  split at h; · cases h
+  rename_i claims qs4 t4 diff wir
+  split at h; · cases h
+  split at h; · cases h
+  rename_i qs5 s5
+  split at h; · cases h
+  rename_i raw tPcs fold
+  have finished := uniform_guard h
+  cases finished
+  refine ⟨⟨raw, fold, rfl⟩, ?_⟩
+  intro bank hv
+  have h4 := (recordZero_sound s5 hv).1
+  obtain ⟨h3, hpub⟩ := wiring_equations wir h4
+  obtain ⟨qs, so, st⟩ := Option.bind_eq_some_iff.mp s3
+  have h2 := (recordZero_sound so (recordZero_sound st h3).1).1
+  have hz := (recordZero_sound s1 (recordZero_sound s2 h2).1).2
+  rw [unmask_add] at hz
+  have hclaim := add_right_cancel (hz.trans (BinPcsVerify.add_self _).symm)
+  have hsc := replayOuter_sc bank _ _ _ _ _ _ _ _ outer
+    (outerStrategy bank wire.andProof.inner.outer 0 zero) [] (by simp)
+  rw [unmask_const, hclaim] at hsc
+  have hlen : wire.andProof.inner.outer.length = 6 + rowVars := by
+    simp only [Bool.or_eq_true, bne_iff_ne, not_or, Decidable.not_not] at shape
+    exact shape.1.1.1.1
+  refine ⟨hpub, hsc.1, hsc.2.trans hlen, ?_⟩
+  simp only [List.length_append, drawExts_length]
+
+/-- The byte execution exposes its exact bank fold. There are no multiplication or
+lookup rounds on this wire format. -/
+theorem verifyUniformSlabZkWith_folded {c : SlabCircuit} {pubIo : Array UInt64}
+    {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
+    {v : Zku1Verified}
+    (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
+    : Folded v.replay v.plan v.reserved v.codeWordClaim v.tPcs ∧
+      (∀ bank, BankHolds bank v.replay.queries → ReplayChecks v.wire v.replay (circuitRowVars c) bank) ∧
+      c.mulRows = [] ∧ c.allShoutReads = [] := by
+  unfold verifyUniformSlabZkWith at h
+  split at h; · cases h
+  rename_i hs
+  have supp : circuitSupportedBool c = true := by simpa using hs
+  simp only [circuitSupportedBool, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true] at supp
+  obtain ⟨⟨⟨hm, _⟩, hr⟩, hb⟩ := supp
+  have noReads : c.allShoutReads = [] := by
+    rw [SlabCircuit.allShoutReads, hr, List.append_nil]
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro x hx
+    obtain ⟨b, hmem, hx⟩ := List.mem_flatMap.mp hx
+    simp [UniformRowBlock.unrollReads, hb b hmem] at hx
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  dsimp only at h
+  split at h; · cases h
+  split at h; · cases h
+  rename_i rBatch codeClaim codeWc tPcs r hCop
+  split at h; · cases h
+  cases h
+  obtain ⟨folded, check⟩ := coprocessor_equations hCop
+  exact ⟨folded, check, hm, noReads⟩
+
+/-- Byte-level evaluation equations require only the sparse bank-opening contract.
+There are no multiplication or lookup rounds on this wire format. -/
+theorem verifyUniformSlabZkWith_equations {c : SlabCircuit} {pubIo : Array UInt64}
+    {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
+    {v : Zku1Verified} {bank : Nat → E}
+    (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
+    (hv : BankHolds bank v.replay.queries) :
+    ReplayChecks v.wire v.replay (circuitRowVars c) bank ∧
+      c.mulRows = [] ∧ c.allShoutReads = [] := by
+  obtain ⟨_, checks, hm, hs⟩ := verifyUniformSlabZkWith_folded h
+  exact ⟨checks bank hv, hm, hs⟩
+
+/-- With a proposed bank, acceptance gives the verifier equations or a particular failing
+query from the very array combined into the accepted opening. -/
+theorem verifyUniformSlabZkWith_replay_or_miss {c : SlabCircuit} {pubIo : Array UInt64}
+    {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
+    {v : Zku1Verified} (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
+    (bank : Nat → E) :
+    Folded v.replay v.plan v.reserved v.codeWordClaim v.tPcs ∧
+      (ReplayChecks v.wire v.replay (circuitRowVars c) bank ∨
+        ∃ q ∈ v.replay.queries, bankDot bank q.terms ≠ q.value) := by
+  obtain ⟨folded, check, _⟩ := verifyUniformSlabZkWith_folded h
+  refine ⟨folded, ?_⟩
+  by_cases hv : BankHolds bank v.replay.queries
+  · exact .inl (check bank hv)
+  · exact .inr (Classical.byContradiction fun hno => hv fun q hq =>
+      Classical.byContradiction fun hne => hno ⟨q, hq, hne⟩)
+
+/-! ### One execution and the separate interactive bound -/
+
+open Dsig.Spine.UniformZkVerifySound (Zku1StmtCoin Zku1OpenCoin zku1CoinSpace
+  zku1VerifyAtWords zku1SoundnessBound Zku1MemberBinding extractUniformWitness)
+open Dsig.Compiler.SlabPiopSound (SlabPlan)
+open Dsig.Spine (WordClaimOn BinPcsMember)
+
+def bankClaim (wc : Option WordClaim) : Option (WordClaimOn E) :=
+  wc.map fun w => (w.terms, w.value)
+
+def bankWeight (claims : List (Claim E)) (wc : Option WordClaim) (η α : E) (rs : List E) : E :=
+  Dsig.Spine.withWord claims.length η (wEvalOf claims η α rs) (wc.map fun w => w.mle rs)
+
+def openingCoin (r : Row) (pf : BinPcsVerify.Proof) (t : Transcript) : Zku1OpenCoin :=
+  let cn := coinsBound (.turboShake r.target.digestBytes) r pf t
+  (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))
+
+/-- Use the transcript actually read by the bound verifier, including a nonempty bank opening. -/
+theorem opening_at_bound_coins {r : Row} {root : Bytes} {claims : List (Claim E)}
+    {wc : Option WordClaim} {pf : BinPcsVerify.Proof} {t : Transcript}
+    (h : verifyBoundWithWords r root claims wc pf t = .ok ()) :
+    UniformZkVerifySound.binPcsPowAcceptsWords r root claims pf (bankClaim wc)
+      (bankWeight claims wc) (openingCoin r pf t) = true := by
+  obtain ⟨_, _, sh, cols, sc, _, pow, _, qry⟩ :=
+    (verifyBoundWithWords_accept_iff _ _ _ _ _ _).mp h
+  apply checks_accept_binPcsVerifyAt (.turboShake r.target.digestBytes) r root claims
+    (bankClaim wc) (bankWeight claims wc) pf (coinsBound (.turboShake r.target.digestBytes) r pf t) sh cols _ pow qry
+  cases wc <;> exact of_decide_eq_true sc
+
+/-- The interactive family may answer adaptively at every challenge prefix. -/
+structure StatementFamily where
+  claims : Zku1StmtCoin → List (Claim E)
+  wc : Zku1StmtCoin → Option WordClaim
+  proof : Zku1StmtCoin → BinPcsVerify.Proof
+  andP : List E → List E → UniPoly E
+  publicDiff : E → Hid
+  gate : List E → List E → Hid
+
+def StatementReplay.coin (r : StatementReplay) : Zku1StmtCoin :=
+  (r.gamma, ((r.tau, r.rho), (([], []), ([], []))))
+
+/-- Match messages and handles, including only the reached prefixes of the prover strategy.
+The wire has a vector-valued wiring challenge. Using its public residual in the scalar public
+polynomial model at the post-outer challenge still requires terminal binding on the list. -/
+structure StatementFamily.Follows (F : StatementFamily) (v : Zku1Verified) (bank : Nat → E) : Prop where
+  claim : F.claims v.replay.coin = [v.codeClaim]
+  word : F.wc v.replay.coin = v.codeWordClaim
+  proof : F.proof v.replay.coin = v.wire.opening.pcs
+  wiring : F.publicDiff v.replay.gamma = v.replay.wiringResidual
+  gate : F.gate v.replay.tau v.replay.rho = v.replay.outerTarget
+  rounds : ∀ i < v.replay.rho.length, F.andP v.replay.tau (v.replay.rho.take i) =
+    outerStrategy bank v.wire.andProof.inner.outer 0 zero (v.replay.rho.take i)
+
+private theorem scRun_prefix (P Q : List E → UniPoly E) (rs pref : List E) (c : E)
+    (h : ∀ i < rs.length, P (pref ++ rs.take i) = Q (pref ++ rs.take i)) :
+    scRun P (fun _ => 3) pref c rs = scRun Q (fun _ => 3) pref c rs := by
+  induction rs generalizing pref c with
+  | nil => rfl
+  | cons x xs ih =>
+    have first : P pref = Q pref := by simpa using h 0 (by simp)
+    simp only [scRun, first]
+    split
+    · apply ih
+      intro i hi
+      simpa using h (i + 1) (by simpa using hi)
+    · rfl
+
+def StatementFamily.accept (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified) :
+    Zku1StmtCoin × Zku1OpenCoin → Bool :=
+  zku1VerifyAtWords v.plan.toUniformPlanSpec v.wire.opening.root F.claims F.proof
+    F.andP (fun _ _ => ⟨[]⟩) (fun _ _ => ⟨[]⟩)
+    (fun γ => unmask bank (F.publicDiff γ)) (fun τ ρ => unmask bank (F.gate τ ρ))
+    (fun _ _ => zero) (fun _ _ => zero) (fun cs => bankClaim (F.wc cs))
+    (fun cs => bankWeight (F.claims cs) (F.wc cs))
+
+/-- One byte execution at the actual transcript coins. No statistical premise occurs here. -/
+theorem verifyUniformSlabZkWith_accept_at {c : SlabCircuit} {pubIo : Array UInt64}
+    {dest : Destination} {proofBytes : ByteArray} {v : Zku1Verified} {bank : Nat → E}
+    {F : StatementFamily}
+    (h : verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v)
+    (hv : BankHolds bank v.replay.queries) (hf : F.Follows v bank) :
+    F.accept bank v (v.replay.coin, openingCoin v.plan.row v.wire.opening.pcs v.tPcs) = true := by
+  have accepted : verifyUniformSlabZkBytes c pubIo dest proofBytes = true := by
+    rw [verifyUniformSlabZkBytes, h]
+    rfl
+  obtain ⟨w, hw, _, _, _, _, _, _, pcs, _⟩ :=
+    (verifyUniformSlabZkBytes_accept_iff c pubIo dest proofBytes).mp accepted
+  have heq : w = v := Except.ok.inj (hw.symm.trans h)
+  subst w
+  obtain ⟨⟨pub, sc, _, _⟩, _, _⟩ := verifyUniformSlabZkWith_equations h hv
+  have eq := scRun_prefix (F.andP v.replay.tau) (outerStrategy bank v.wire.andProof.inner.outer 0 zero)
+    v.replay.rho [] zero (by simpa using hf.rounds)
+  unfold StatementFamily.accept zku1VerifyAtWords
+  simp only [hf.claim, hf.word, hf.proof]
+  simp only [StatementReplay.coin, hf.wiring, hf.gate, pub, eq, sc, decide_true, Bool.true_and,
+    scRun]
+  exact opening_at_bound_coins pcs
+
+/-- Keep the statistical hypothesis on the full product of statement and opening coins
+separate from the predicate about one observed transcript. -/
+def StatementFamily.AboveBound (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified)
+    (N rowVars numMembers pubLen : Nat) : Prop :=
+  let coins := zku1CoinSpace v.plan.row N rowVars 0 0
+  zku1SoundnessBound v.plan.row numMembers pubLen rowVars 0 0 <
+    Dsig.ConcreteSecurity.Frac.ofDiv (coins.filter (F.accept bank v)).length coins.length
+
+private theorem frac_lt_of_certified {α : Type} (space : List α) (good accept : α → Bool)
+    (ε : Dsig.ConcreteSecurity.Frac)
+    (ok : ∀ x ∈ space, good x = true → accept x = true)
+    (many : ε.num * space.length < (space.filter good).length * ε.den) :
+    ε < Dsig.ConcreteSecurity.Frac.ofDiv (space.filter accept).length space.length := by
+  have pos : 0 < space.length := by
+    have bound := List.length_filter_le good space
+    refine Nat.pos_of_ne_zero fun h => ?_
+    have empty : (space.filter good).length = 0 := by omega
+    rw [empty, Nat.zero_mul] at many
+    exact Nat.not_lt_zero _ many
+  rw [Dsig.ConcreteSecurity.Frac.ofDiv, dif_pos pos, Dsig.ConcreteSecurity.Frac.lt_def]
+  exact Nat.lt_of_lt_of_le many (Nat.mul_le_mul_right ε.den
+    (Dsig.Piop.Twist.length_filter_mono space good accept ok))
+
+/-- It suffices to count any certified subset of the joint experiments. Filtering the
+original space preserves its multiplicities, including repetitions of successful coins. -/
+theorem StatementFamily.aboveBound_of_count {F : StatementFamily} {bank : Nat → E}
+    {v : Zku1Verified} {N rowVars numMembers pubLen : Nat}
+    (good : Zku1StmtCoin × Zku1OpenCoin → Bool)
+    (ok : ∀ x ∈ zku1CoinSpace v.plan.row N rowVars 0 0,
+      good x = true → F.accept bank v x = true)
+    (many : let space := zku1CoinSpace v.plan.row N rowVars 0 0
+            let ε := zku1SoundnessBound v.plan.row numMembers pubLen rowVars 0 0
+            ε.num * space.length < (space.filter good).length * ε.den) :
+    F.AboveBound bank v N rowVars numMembers pubLen := by
+  exact frac_lt_of_certified (zku1CoinSpace v.plan.row N rowVars 0 0) good (F.accept bank v)
+    (zku1SoundnessBound v.plan.row numMembers pubLen rowVars 0 0) ok many
+
+/-- The two nonempty coprocessors' terminal binding obligation, only for members on which
+all opened values agree. It does not assert acceptance of any sum-check. -/
+def StatementFamily.Binds (F : StatementFamily) (bank : Nat → E) (u : UniformPlanSpec)
+    (P : SlabPlan) (c : SlabCircuit) (pubIo : List (BitVec 64))
+    (members : List (BinPcsMember bin320)) : Prop :=
+  ∀ (cs : Zku1StmtCoin), ∀ m ∈ members,
+    (∀ cl ∈ F.claims cs, cl.Holds (Dsig.Spine.committedBitTable m.wTable)) →
+    (∀ wc ∈ bankClaim (F.wc cs), wc.2 = Dsig.Spine.wordTrue m.wTable wc.1) →
+      let w := extractUniformWitness u P m.wTable
+      unmask bank (F.publicDiff cs.1) = UniformZkVerifySound.pubIoPoly c pubIo w cs.1 ∧
+      unmask bank (F.gate cs.2.1.1 cs.2.1.2) =
+        evalMle (UniformZkVerifySound.andSumcheckTerms c w cs.2.1.1) cs.2.1.2
+
+def maskedHorner (γ : E) : List Hid → Hid
+  | [] => Hid.const zero
+  | x :: xs => Hid.add x (Hid.scale (maskedHorner γ xs) γ)
+
+theorem unmask_horner (bank : Nat → E) (γ : E) (xs : List Hid) :
+    unmask bank (maskedHorner γ xs) = Dsig.Spine.rlc γ (xs.map (unmask bank)) := by
+  induction xs with
+  | nil => exact unmask_const _ _
+  | cons x xs ih =>
+    rw [maskedHorner, unmask_add, unmask_scale, ih, mul_comm]
+    rfl
+
+open Dsig.Spine.UniformZkVerifySound (andATab andBTab andCTab pubIoDefectList)
+open Dsig.Compiler.UniformRowBlockSound (eqVec)
+open Dsig.Piop.Twist (mle prodMle Factor)
+
+/-- A sufficient opening certificate for the two terminal bindings. Check the public
+coefficients individually, the three AND columns, and the product before applying the
+equality weight. This leaves both terminal identities to prove. -/
+theorem StatementFamily.binds_of_components {F : StatementFamily} {bank : Nat → E}
+    {u : UniformPlanSpec} {P : SlabPlan} {c : SlabCircuit} {pubIo : List (BitVec 64)}
+    {members : List (BinPcsMember bin320)}
+    (components : ∀ cs, ∀ m ∈ members,
+      (∀ cl ∈ F.claims cs, cl.Holds (Dsig.Spine.committedBitTable m.wTable)) →
+      (∀ wc ∈ bankClaim (F.wc cs), wc.2 = Dsig.Spine.wordTrue m.wTable wc.1) →
+        let w := extractUniformWitness u P m.wTable
+        let τ := cs.2.1.1
+        let ρ := cs.2.1.2
+        ∃ (xs : List Hid) (a b d prod : Hid),
+          F.publicDiff cs.1 = maskedHorner cs.1 xs ∧
+          xs.map (unmask bank) = pubIoDefectList c pubIo w ∧
+          F.gate τ ρ = Hid.scale (Hid.add prod d) (mle (eqVec τ) ρ) ∧
+          unmask bank prod = mul (unmask bank a) (unmask bank b) ∧
+          unmask bank a = mle (andATab c w) ρ ∧
+          unmask bank b = mle (andBTab c w) ρ ∧
+          unmask bank d = mle (andCTab c w) ρ) :
+    F.Binds bank u P c pubIo members := by
+  intro cs m mem hb hw
+  obtain ⟨xs, a, b, d, prod, pub, coeffs, gate, product, ha, hbb, hd⟩ := components cs m mem hb hw
+  constructor
+  · rw [pub, unmask_horner, coeffs]
+    rfl
+  · rw [gate, unmask_scale, unmask_add, product, ha, hbb, hd]
+    simp only [UniformZkVerifySound.andSumcheckTerms, evalMle, prodMle, Factor.full,
+      BinPcsVerify.neg_eq]
+    field_alg
+
+open Dsig.Piop.Twist (mle_const)
+open Dsig.Spine.UniformZkVerifySound (mulDefectTab mulSumcheckTerms shoutDefectTab
+  shoutDefectList shoutSumcheckTerms)
+
+private theorem supported_binding {F : StatementFamily} {bank : Nat → E} {u : UniformPlanSpec}
+    {P : SlabPlan} {c : SlabCircuit} {pubIo : List (BitVec 64)} {members : List (BinPcsMember bin320)}
+    (hm : c.mulRows = []) (hs : c.allShoutReads = []) (h : F.Binds bank u P c pubIo members) :
+    Zku1MemberBinding u c P pubIo F.claims (fun γ => unmask bank (F.publicDiff γ))
+      (fun τ ρ => unmask bank (F.gate τ ρ)) (fun _ _ => zero) (fun _ _ => zero)
+      (fun cs => bankClaim (F.wc cs)) members := by
+  intro cs m hmem hb hw
+  obtain ⟨pub, gate⟩ := h cs m hmem hb hw
+  have mul_nil : ∀ w, mulDefectTab c w = fun _ => zero := by
+    intro w
+    funext i
+    simp [mulDefectTab, hm]
+  have shout_nil : ∀ w, shoutDefectTab c w = fun _ => zero := by
+    intro w
+    funext i
+    simp [shoutDefectTab, shoutDefectList, hs]
+  refine ⟨pub, gate, ?_, ?_⟩ <;>
+    simp only [mulSumcheckTerms, shoutSumcheckTerms, evalMle, prodMle, Factor.full, mul_nil,
+      shout_nil, mle_const, zero_mul, mul_zero, add_zero]
+
+/-- Conditional composition for a byte execution. The first conclusion is the actual family
+run at the recorded coins, including the optional bank claim. The strict statistical
+hypothesis concerns the whole interactive experiment. One accepted string does not imply it. -/
 theorem verifyUniformSlabZkBytes_sound_exists_sat
     (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination) (proofBytes : ByteArray)
     (hAcc : verifyUniformSlabZkBytes c pubIo dest proofBytes = true)
-    (P : Dsig.Compiler.SlabPiopSound.SlabPlan)
-    (rowVars mulVars shoutVars N : Nat) (hN : 0 < N)
-    (hRows : c.allAndRows.length ≤ 2 ^ rowVars)
-    (hMuls : c.mulRows.length ≤ 2 ^ mulVars)
-    (hShouts : Dsig.Spine.UniformZkVerifySound.shoutCheckCount c ≤ 2 ^ shoutVars)
-    (tBare : Transcript)
-    (claimsOf : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin → List (Claim E))
-    (pfOf : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin → BinPcsVerify.Proof)
-    (andP mulP shoutP : List E → List E → UniPoly E)
-    (pubIoEval : E → E)
-    (andTermEval mulTermEval shoutTermEval : List E → List E → E)
-    (cStmt₀ : Dsig.Spine.UniformZkVerifySound.Zku1StmtCoin)
+    (P : SlabPlan) (N : Nat) (hN : 0 < N)
+    (hRows : c.allAndRows.length ≤ 2 ^ circuitRowVars c)
+    (F : StatementFamily) (bank : Nat → E)
     (traceCollision : Prop) (hnocoll : ¬ traceCollision)
-    (members : List (Dsig.Spine.BinPcsMember bin320))
-    (hSoundCtx : ∀ v : Zku1Verified,
+    (members : List (BinPcsMember bin320))
+    (hCapacity : ∀ cs, (F.claims cs).length + Dsig.Spine.wordCount (bankClaim (F.wc cs)) ≤ Row.maxClaims)
+    (hContext : ∀ v : Zku1Verified,
       verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v →
         v.plan.planDeployableValid = true ∧
-        v.codeWordClaim = none ∧
-        bindBound v.tPcs = bindStatement (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] tBare ∧
-        Dsig.Spine.UniformZkVerifySound.DataRegionPlan v.plan.toUniformPlanSpec P c.numWords ∧
-        claimsOf cStmt₀ = [v.codeClaim] ∧
-        pfOf cStmt₀ = v.wire.opening.pcs ∧
-        pubIoEval cStmt₀.1 = zero ∧
-        Dsig.Piop.Twist.scRun (andP cStmt₀.2.1.1) (fun _ => 3) [] zero cStmt₀.2.1.2 =
-          some (andTermEval cStmt₀.2.1.1 cStmt₀.2.1.2) ∧
-        Dsig.Piop.Twist.scRun (mulP cStmt₀.2.2.1.1) (fun _ => 2) [] zero cStmt₀.2.2.1.2 =
-          some (mulTermEval cStmt₀.2.2.1.1 cStmt₀.2.2.1.2) ∧
-        Dsig.Piop.Twist.scRun (shoutP cStmt₀.2.2.2.1) (fun _ => 2) [] zero cStmt₀.2.2.2.2 =
-          some (shoutTermEval cStmt₀.2.2.2.1 cStmt₀.2.2.2.2) ∧
-        (∀ cs, (claimsOf cs).length ≤ Row.maxClaims) ∧
-        (∀ cs, ∀ cl ∈ claimsOf cs, cl.1.length = 6 + v.plan.row.shape.wordVars) ∧
-        Dsig.Spine.UniformZkVerifySound.Zku1ClaimBinding v.plan.toUniformPlanSpec c P
-          (pubIoToBitVecs pubIo) claimsOf pubIoEval andTermEval mulTermEval shoutTermEval ∧
+        UniformZkVerifySound.DataRegionPlan v.plan.toUniformPlanSpec P c.numWords ∧
+        F.Follows v bank ∧ BankHolds bank v.replay.queries ∧
+        (∀ cs, ∀ cl ∈ F.claims cs, cl.1.length = 6 + v.plan.row.shape.wordVars) ∧
+        F.Binds bank v.plan.toUniformPlanSpec P c (pubIoToBitVecs pubIo) members ∧
         (∀ cs, ∀ m ∈ members,
-          m.Honest v.plan.row.shape (claimsOf cs) none (finalEvalOf v.plan.row.finalVars)
-            (wEvalOf (claimsOf cs))) ∧
-        (∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound bin320 v.plan.row.shape
-          (baseFoldOf (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root (pfOf cs) η α)
-          (members.map Dsig.Spine.BinPcsMember.trueFinal) traceCollision) ∧
-        (let AllZku1 := Dsig.Spine.UniformZkVerifySound.zku1CoinSpace v.plan.row N rowVars mulVars shoutVars
-         let acc := AllZku1.filter (Dsig.Spine.UniformZkVerifySound.zku1VerifyAt
-           v.plan.toUniformPlanSpec v.wire.opening.root claimsOf pfOf andP mulP shoutP
-           pubIoEval andTermEval mulTermEval shoutTermEval)
-         Dsig.Spine.UniformZkVerifySound.zku1SoundnessBound v.plan.row members.length
-           (pubIoToBitVecs pubIo).length rowVars mulVars shoutVars <
-           Dsig.ConcreteSecurity.Frac.ofDiv acc.length AllZku1.length)) :
+          m.Honest v.plan.row.shape (F.claims cs) (bankClaim (F.wc cs))
+            (finalEvalOf v.plan.row.finalVars) (bankWeight (F.claims cs) (F.wc cs))) ∧
+        ∀ cs η α, Dsig.Spine.CWYZ26_AffineBaseFoldSound bin320 v.plan.row.shape
+          (baseFoldOf (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root (F.proof cs) η α)
+          (members.map BinPcsMember.trueFinal) traceCollision)
+    (hAbove : ∀ v : Zku1Verified,
+      verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v →
+      F.AboveBound bank v N (circuitRowVars c) members.length (pubIoToBitVecs pubIo).length) :
     ∃ v : Zku1Verified,
       verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v ∧
-      (let cn := BinPcsVerify.coins (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
-       Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
-         claimsOf pfOf andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval
-         (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) ∧
+      decodeSlabProofWire proofBytes.data.toList = some v.wire ∧
+      ReplayChecks v.wire v.replay (circuitRowVars c) bank ∧
+      F.accept bank v (v.replay.coin, openingCoin v.plan.row v.wire.opening.pcs v.tPcs) = true ∧
       (∃ m ∈ members,
         SlabCircuit.Sat c (pubIoToBitVecs pubIo)
-          (Dsig.Spine.UniformZkVerifySound.extractUniformWitness v.plan.toUniformPlanSpec P m.wTable) ∧
+          (extractUniformWitness v.plan.toUniformPlanSpec P m.wTable) ∧
         ∀ t' : Nat → GF2_64,
           (∀ ti, v.plan.toUniformPlanSpec.isDataWord ti = true →
             t' (v.plan.toUniformPlanSpec.codeIndex ti) = m.wTable (v.plan.toUniformPlanSpec.codeIndex ti)) →
           ∀ i < c.numWords,
-            Dsig.Spine.UniformZkVerifySound.extractUniformWitness v.plan.toUniformPlanSpec P t' i =
-              Dsig.Spine.UniformZkVerifySound.extractUniformWitness v.plan.toUniformPlanSpec P m.wTable i) ∧
+            extractUniformWitness v.plan.toUniformPlanSpec P t' i =
+              extractUniformWitness v.plan.toUniformPlanSpec P m.wTable i) ∧
       (∃ w : Nat → BitVec 64, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w) := by
-  obtain ⟨v, hOk, _, _, _, _, _, _, _, _, _, _, _, hBinFn⟩ :=
+  obtain ⟨v, hOk, hDec, _⟩ :=
     (verifyUniformSlabZkBytes_accept_iff c pubIo dest proofBytes).mp hAcc
-  have hPubLen : (pubIoToBitVecs pubIo).length = c.pubIoWords.length :=
-    verifyUniformSlabZkWith_pubIoLen c pubIo ByteArray.empty none dest proofBytes v hOk
-  obtain ⟨hDeploy, hNoWc, hAlign, hData, hCl₀, hPf₀, hPub₀, hSc₀, hMul₀, hShout₀,
-    hK, hclLen, hBind, hhonest, hbf, hAbove⟩ := hSoundCtx v hOk
-  have hValid : v.plan.toUniformPlanSpec.Valid :=
-    (UniformPlanConfig.planDeployableValid_implies_specValid v.plan hDeploy).1
-  have hBinOk : BinPcsVerify.verify (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare = .ok () :=
-    hBinFn tBare hNoWc hAlign
-  have hPowAcc :=
-    Dsig.Spine.UniformZkVerifySound.verify_ok_implies_binPcsPowAccepts v.plan.toUniformPlanSpec
-      v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare hBinOk
-  have hRunAcc :
-      (let cn := BinPcsVerify.coins (.turboShake v.plan.row.target.digestBytes) v.plan.row v.wire.opening.root [v.codeClaim] v.wire.opening.pcs tBare
-       Dsig.Spine.UniformZkVerifySound.zku1VerifyAt v.plan.toUniformPlanSpec v.wire.opening.root
-         claimsOf pfOf andP mulP shoutP pubIoEval andTermEval mulTermEval shoutTermEval
-         (cStmt₀, (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))) = true) := by
-    dsimp only
-    unfold Dsig.Spine.UniformZkVerifySound.zku1VerifyAt
-    simp only [hPub₀, hSc₀, hMul₀, hShout₀, hCl₀, hPf₀, decide_true, Bool.true_and]
-    exact hPowAcc
-  obtain ⟨m, hm, hSatM⟩ :=
-    Dsig.Spine.UniformZkVerifySound.uniformZkVerify_sound_extracts_sat
-      v.plan.toUniformPlanSpec hValid c P (pubIoToBitVecs pubIo) hPubLen rowVars hRows
-      mulVars hMuls shoutVars hShouts v.wire.opening.root N hN claimsOf pfOf andP mulP shoutP
-      pubIoEval andTermEval mulTermEval shoutTermEval hK hclLen hBind
-      traceCollision hnocoll members hhonest hbf hAbove
-  have hExSat : ∃ w : Nat → BitVec 64, SlabCircuit.Sat c (pubIoToBitVecs pubIo) w :=
-    Dsig.Spine.UniformZkVerifySound.uniformZkVerify_sound_exists_sat
-      v.plan.toUniformPlanSpec hValid c P (pubIoToBitVecs pubIo) hPubLen rowVars hRows
-      mulVars hMuls shoutVars hShouts v.wire.opening.root N hN claimsOf pfOf andP mulP shoutP
-      pubIoEval andTermEval mulTermEval shoutTermEval hK hclLen hBind
-      traceCollision hnocoll members hhonest hbf hAbove
-  refine ⟨v, hOk, hRunAcc, ⟨m, hm, hSatM, fun t' hSame i hi => ?_⟩, hExSat⟩
-  exact Dsig.Spine.UniformZkVerifySound.extractUniformWitness_mask_invariant
-    v.plan.toUniformPlanSpec P c.numWords hData t' m.wTable hSame i hi
+  obtain ⟨hDeploy, hData, follows, holds, lens, bind, honest, bf⟩ := hContext v hOk
+  obtain ⟨checks, hm, hs⟩ := verifyUniformSlabZkWith_equations hOk holds
+  have valid := (UniformPlanConfig.planDeployableValid_implies_specValid v.plan hDeploy).1
+  have pubLen := verifyUniformSlabZkWith_pubIoLen _ _ _ _ _ _ v hOk
+  have hsat : ∃ m ∈ members, c.Sat (pubIoToBitVecs pubIo)
+      (extractUniformWitness v.plan.toUniformPlanSpec P m.wTable) := by
+    refine Classical.byContradiction fun hno => ?_
+    apply Dsig.ConcreteSecurity.Frac.not_le_of_lt (hAbove v hOk)
+    exact UniformZkVerifySound.uniformZkVerify_unsat_prob_le_words v.plan.toUniformPlanSpec
+      valid c P _ pubLen _ hRows 0 (by simp [hm]) 0
+      (by simp [UniformZkVerifySound.shoutCheckCount, hs])
+      v.wire.opening.root N hN F.claims F.proof F.andP (fun _ _ => ⟨[]⟩) (fun _ _ => ⟨[]⟩)
+      (fun γ => unmask bank (F.publicDiff γ)) (fun τ ρ => unmask bank (F.gate τ ρ))
+      (fun _ _ => zero) (fun _ _ => zero) lens traceCollision hnocoll members bf
+      (fun cs => bankClaim (F.wc cs)) (fun cs => bankWeight (F.claims cs) (F.wc cs))
+      hCapacity (supported_binding hm hs bind) honest (fun m hmem sat => hno ⟨m, hmem, sat⟩)
+  obtain ⟨m, mem, sat⟩ := hsat
+  refine ⟨v, hOk, hDec, checks, verifyUniformSlabZkWith_accept_at hOk holds follows,
+    ⟨m, mem, sat, fun t' same i hi => ?_⟩, ⟨_, sat⟩⟩
+  exact UniformZkVerifySound.extractUniformWitness_mask_invariant
+    v.plan.toUniformPlanSpec P c.numWords hData t' m.wTable same i hi
 
 /-! ## 5. Negative Security Teeth -/
 
@@ -1157,6 +1716,13 @@ theorem tooth_weak_toy_queries3_rejected_by_deployable :
   verifyBoundWithWords_none_eq_binPcsVerify verifyBoundWithWords_accept_iff
   decodeZku1Opening_root_len decodeSlabProofWire_root_len verifyUniformSlabZkBytes_accept_iff
   verifyUniformSlabZkWith_pubIoLen verifyUniformSlabZkBytes_sound_exists_sat
+  recordZero_sound wrong_pad_refused
+  replayOuter_sc
+  verifyUniformSlabZkWith_equations
+  opening_at_bound_coins verifyUniformSlabZkWith_accept_at
+  verifyUniformSlabZkWith_folded verifyUniformSlabZkWith_replay_or_miss
+  StatementFamily.aboveBound_of_count unmask_horner StatementFamily.binds_of_components
+  bankHolds_of_count
   tooth_bad_zku1_magic_rejected tooth_tampered_sumcheck_claim_rejected
   tooth_short_pad_null_rejected tooth_weak_toy_queries3_rejected_by_deployable
 

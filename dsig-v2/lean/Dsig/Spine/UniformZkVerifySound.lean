@@ -3,6 +3,7 @@ import Dsig.Compiler.UniformRowBlockSound
 import Dsig.Compiler.SlabPiopSound
 import Dsig.Piop.TwistZeroCheck
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # `Dsig.Spine.UniformZkVerifySound` — Composed `ZKU1` `UniformPlan` Verifier → `∃ w, SlabCircuit.Sat c pubIo w`
@@ -29,12 +30,12 @@ bridge for the hiding `ZKU1` `UniformPlan` verifier (`crates/dsig-binfield/src/p
    of challenges `(τ, ρ)`, and any witness failing `pubIoWords` passes `pubIoPoly` on at most
    `(64 · |pubIo| - 1) / 2^320` of `γ ∈ GF(2^320)`.
 3. **End-to-end knowledge-extraction theorem (`uniformZkVerify_sound_extracts_sat`,
-   `uniformZkVerify_run_extracts_sat`):**
-   Off the explicitly bounded bad coin/query event (combining `verify_opening_sound`'s `2^-openingBits`
+   `uniformZkVerify_sound_exists_sat`):**
+   When the joint acceptance fraction exceeds the bound (combining `verify_opening_sound`'s `2^-openingBits`
    bound under `[CWYZ26]` + `¬ traceCollision` with the `GF(2^320)` `pubIo` Schwartz–Zippel bound,
    the AND-row degree-3 sumcheck bound, the exponent-domain `IntMul` degree-2 sumcheck bound via
    `Dsig.Spine.IntMulExponent.mul_in_exponent_exact`, and the `SelfShout` lookup degree-2 sumcheck
-   bound via `Dsig.Piop.Twist`), any committed stage-0 table accepted by the `ZKU1` verifier projects
+   bound via `Dsig.Piop.Twist`), some member of the stage-0 list projects
    via `extractUniformWitness` to an explicit `w : Nat → BitVec 64` satisfying all four clauses of
    `SlabCircuit.Sat c pubIo w`. `Zku1ClaimBinding` binds only the four terminal polynomial/MLE
    evaluations to `extractUniformWitness` (and is established in general by
@@ -42,8 +43,8 @@ bridge for the hiding `ZKU1` `UniformPlan` verifier (`crates/dsig-binfield/src/p
 4. **Negative security teeth (`tooth_forged_pubio_or_broken_and_row_rejected`,
    `tooth_broken_mul_or_shout_rejected`):**
    Concrete `SLBC` v2 circuits carrying `pubIoWords`, a `UniformRowBlock`, a flat `andRow`, a
-   64×64→128-bit `mulRow`, and a `ShoutReadRow`, demonstrating rejection (with explicit rejecting
-   coins and exact `deg / 2^320` bounds) for forged `pubIo`, broken `UniformRowBlock` rows, broken
+   64×64→128-bit `mulRow`, and a `ShoutReadRow`, bounding acceptance of invalid witnesses
+   (with exact `deg / 2^320` bounds) for forged `pubIo`, broken `UniformRowBlock` rows, broken
    flat `andRows`, broken `mulRows`, and broken `shoutReads`, alongside honest witnesses and a
    concrete `Zku1ClaimBinding` witness (`tooth_zku1ClaimBinding_witness`).
 -/
@@ -864,25 +865,33 @@ noncomputable def zku1CoinSpace (r : Row) (N rowVars mulVars shoutVars : Nat) :
         (words r.shape.numFibers r.shape.queries)))
   coinPairs AllStmt AllOpen
 
-/-- The `BinPcs` PoW + opening predicate at row `r`, matching `verify_opening_sound`. -/
-def binPcsPowAccepts (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+/-- The `BinPcs` PoW + opening predicate at row `r`, including the optional folded bank claim. -/
+def binPcsPowAcceptsWords (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+    (wc : Option (WordClaimOn E)) (wEval : E → E → List E → E)
     (cOpen : Zku1OpenCoin) : Bool :=
   (cOpen.1 % 2 ^ r.powBits == 0) &&
-    binPcsVerifyAt bin320 r.shape claims none (laneEvalsOf pf) (ringPOf r claims none pf) (finalOf pf)
-      (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf (.turboShake r.target.digestBytes) r root pf)
+    binPcsVerifyAt bin320 r.shape claims wc (laneEvalsOf pf) (ringPOf r claims (wc.map Prod.snd) pf) (finalOf pf)
+      (finalEvalOf r.finalVars) wEval (baseFoldOf (.turboShake r.target.digestBytes) r root pf)
       cOpen.2.1.1 cOpen.2.1.2 cOpen.2.2.1 cOpen.2.2.2
+
+/-- Specialization without a bank claim. -/
+def binPcsPowAccepts (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) :
+    Zku1OpenCoin → Bool :=
+  binPcsPowAcceptsWords r root claims pf none (wEvalOf claims)
 
 /-- The composed `ZKU1` verifier predicate at adaptive statement coins
 `cStmt = (γ, ((τ_and, ρ_and), ((τ_mul, ρ_mul), (τ_shout, ρ_shout))))` and opening coins `cOpen`:
 checks the `pubIoWords` polynomial identity, the `GF(2^320)` AND-row degree-3 sumcheck, the
 `GF(2^320)` `IntMul` degree-2 sumcheck, the `GF(2^320)` `SelfShout` lookup degree-2 sumcheck,
-AND the `UniformPlan` `BinPcs` PoW + opening (`binPcsPowAccepts`). -/
-def zku1VerifyAt (u : UniformPlanSpec) (root : Bytes)
+AND the `UniformPlan` `BinPcs` PoW + opening (`binPcsPowAcceptsWords`). -/
+def zku1VerifyAtWords (u : UniformPlanSpec) (root : Bytes)
     (claimsOf : Zku1StmtCoin → List (Claim E))
     (pfOf : Zku1StmtCoin → Proof)
     (andP mulP shoutP : List E → List E → UniPoly E)
     (pubIoEval : E → E)
     (andTermEval mulTermEval shoutTermEval : List E → List E → E)
+    (wcOf : Zku1StmtCoin → Option (WordClaimOn E))
+    (wEval : Zku1StmtCoin → E → E → List E → E)
     (c : Zku1StmtCoin × Zku1OpenCoin) : Bool :=
   decide (pubIoEval c.1.1 = zero) &&
     decide (scRun (andP c.1.2.1.1) (fun _ => 3) [] zero c.1.2.1.2 =
@@ -891,7 +900,18 @@ def zku1VerifyAt (u : UniformPlanSpec) (root : Bytes)
       some (mulTermEval c.1.2.2.1.1 c.1.2.2.1.2)) &&
     decide (scRun (shoutP c.1.2.2.2.1) (fun _ => 2) [] zero c.1.2.2.2.2 =
       some (shoutTermEval c.1.2.2.2.1 c.1.2.2.2.2)) &&
-    binPcsPowAccepts u.row root (claimsOf c.1) (pfOf c.1) c.2
+    binPcsPowAcceptsWords u.row root (claimsOf c.1) (pfOf c.1) (wcOf c.1) (wEval c.1) c.2
+
+/-- Specialization to ordinary bit claims. -/
+def zku1VerifyAt (u : UniformPlanSpec) (root : Bytes)
+    (claimsOf : Zku1StmtCoin → List (Claim E))
+    (pfOf : Zku1StmtCoin → Proof)
+    (andP mulP shoutP : List E → List E → UniPoly E)
+    (pubIoEval : E → E)
+    (andTermEval mulTermEval shoutTermEval : List E → List E → E) :
+    Zku1StmtCoin × Zku1OpenCoin → Bool :=
+  zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+    andTermEval mulTermEval shoutTermEval (fun _ => none) (fun cs => wEvalOf (claimsOf cs))
 
 /-- **Claim-to-table binding contract for `ZKU1` (`Zku1ClaimBinding`):**
 whenever all opening claims `claimsOf cStmt` hold on a committed stage-0 table `codeTable`, the
@@ -906,6 +926,25 @@ def Zku1ClaimBinding (u : UniformPlanSpec) (c : SlabCircuit) (P : SlabPlan)
   ∀ (cStmt : Zku1StmtCoin) (codeTable : Nat → GF2_64),
     (∀ cl ∈ claimsOf cStmt, cl.Holds (committedBitTable codeTable)) →
       let w := extractUniformWitness u P codeTable
+      pubIoEval cStmt.1 = pubIoPoly c pubIo w cStmt.1 ∧
+      andTermEval cStmt.2.1.1 cStmt.2.1.2 = evalMle (andSumcheckTerms c w cStmt.2.1.1) cStmt.2.1.2 ∧
+      mulTermEval cStmt.2.2.1.1 cStmt.2.2.1.2 =
+        evalMle (mulSumcheckTerms c w cStmt.2.2.1.1) cStmt.2.2.1.2 ∧
+      shoutTermEval cStmt.2.2.2.1 cStmt.2.2.2.2 =
+        evalMle (shoutSumcheckTerms c w cStmt.2.2.2.1) cStmt.2.2.2.2
+
+/-- Terminal binding suffices on the list members satisfying both kinds of opening. -/
+def Zku1MemberBinding (u : UniformPlanSpec) (c : SlabCircuit) (P : SlabPlan)
+    (pubIo : List (BitVec 64))
+    (claimsOf : Zku1StmtCoin → List (Claim E))
+    (pubIoEval : E → E)
+    (andTermEval mulTermEval shoutTermEval : List E → List E → E)
+    (wcOf : Zku1StmtCoin → Option (WordClaimOn E))
+    (members : List (BinPcsMember bin320)) : Prop :=
+  ∀ (cStmt : Zku1StmtCoin), ∀ m ∈ members,
+    (∀ cl ∈ claimsOf cStmt, cl.Holds (committedBitTable m.wTable)) →
+    (∀ wc ∈ wcOf cStmt, wc.2 = wordTrue m.wTable wc.1) →
+      let w := extractUniformWitness u P m.wTable
       pubIoEval cStmt.1 = pubIoPoly c pubIo w cStmt.1 ∧
       andTermEval cStmt.2.1.1 cStmt.2.1.2 = evalMle (andSumcheckTerms c w cStmt.2.1.1) cStmt.2.1.2 ∧
       mulTermEval cStmt.2.2.1.1 cStmt.2.2.1.2 =
@@ -1183,18 +1222,25 @@ variable (u : UniformPlanSpec) (hValid : u.Valid)
   (hbf : ∀ cStmt η α, CWYZ26_AffineBaseFoldSound bin320 u.row.shape
     (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cStmt) η α) (members.map BinPcsMember.trueFinal) traceCollision)
 
-include hValid hPubLen hRows hMuls hShouts hN hK hclLen hBind hnocoll hhonest hbf in
-/-- **Composed `ZKU1` unsoundness bound (`uniformZkVerify_unsat_prob_le`):**
+include hValid hPubLen hRows hMuls hShouts hN hclLen hnocoll hbf in
+/-- **Composed `ZKU1` unsoundness bound (`uniformZkVerify_unsat_prob_le_words`):**
 if NO committed stage-0 table in the `[CWYZ26]` list `members` projects via `extractUniformWitness`
 to a witness satisfying all four clauses of `c.Sat pubIo`, and no Merkle/sponge `traceCollision`
 occurs, then the `ZKU1` verifier accepts on at most
 `zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars`
 of the joint statement-and-opening coin space `zku1CoinSpace u.row N rowVars mulVars shoutVars`! -/
-theorem uniformZkVerify_unsat_prob_le
+theorem uniformZkVerify_unsat_prob_le_words
+    (wcOf : Zku1StmtCoin → Option (WordClaimOn E))
+    (wEval : Zku1StmtCoin → E → E → List E → E)
+    (hCapacity : ∀ cs, (claimsOf cs).length + wordCount (wcOf cs) ≤ Row.maxClaims)
+    (hBinding : Zku1MemberBinding u c P pubIo claimsOf pubIoEval
+      andTermEval mulTermEval shoutTermEval wcOf members)
+    (hMembers : ∀ cs, ∀ m ∈ members,
+      m.Honest u.row.shape (claimsOf cs) (wcOf cs) (finalEvalOf u.row.finalVars) (wEval cs))
     (hUnsat : ∀ m ∈ members, ¬ c.Sat pubIo (extractUniformWitness u P m.wTable)) :
     let AllZku1 := zku1CoinSpace u.row N rowVars mulVars shoutVars
-    let acc := AllZku1.filter (zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-      andTermEval mulTermEval shoutTermEval)
+    let acc := AllZku1.filter (zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+      andTermEval mulTermEval shoutTermEval wcOf wEval)
     Frac.ofDiv acc.length AllZku1.length ≤
       zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars := by
   intro AllZku1 acc
@@ -1214,8 +1260,8 @@ theorem uniformZkVerify_unsat_prob_le
         (words u.row.shape.numFibers u.row.shape.queries)))
   change Frac.ofDiv
       ((coinPairs AllStmt AllOpen).filter
-        (zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-          andTermEval mulTermEval shoutTermEval)).length
+        (zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+          andTermEval mulTermEval shoutTermEval wcOf wEval)).length
       (coinPairs AllStmt AllOpen).length ≤
     zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars
   have hSlen : S.length = 2 ^ 320 := BinExt320.length_elems
@@ -1369,8 +1415,8 @@ theorem uniformZkVerify_unsat_prob_le
       (TotalErr * AllStmt.length) hBadMember
   have hGoodOpen : ∀ cs ∈ AllStmt, badStmtAll cs = false →
       (AllOpen.filter fun cOpen =>
-        zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-          andTermEval mulTermEval shoutTermEval (cs, cOpen)).length *
+        zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+          andTermEval mulTermEval shoutTermEval wcOf wEval (cs, cOpen)).length *
           2 ^ u.row.openingBits ≤ 1 * AllOpen.length := by
     intro cs _ hgood
     by_cases hstmt :
@@ -1381,12 +1427,16 @@ theorem uniformZkVerify_unsat_prob_le
             some (mulTermEval cs.2.2.1.1 cs.2.2.1.2)) &&
           decide (scRun (shoutP cs.2.2.2.1) (fun _ => 2) [] zero cs.2.2.2.2 =
             some (shoutTermEval cs.2.2.2.1 cs.2.2.2.2))) = true
-    · have hfalseClaims : ∀ m ∈ members, ∃ cl ∈ claimsOf cs, ¬ cl.Holds (committedBitTable m.wTable) := by
+    · have hfalseClaims : ∀ m ∈ members,
+          (∃ cl ∈ claimsOf cs, ¬ cl.Holds (committedBitTable m.wTable)) ∨
+          ∃ wc ∈ wcOf cs, wc.2 ≠ wordTrue m.wTable wc.1 := by
         intro m hm
         refine Classical.byContradiction fun hno => ?_
         have hallCl : ∀ cl ∈ claimsOf cs, cl.Holds (committedBitTable m.wTable) := fun cl hcl =>
-          Classical.byContradiction fun hnh => hno ⟨cl, hcl, hnh⟩
-        obtain ⟨hPubEq, hAndEq, hMulEq, hShoutEq⟩ := hBind cs m.wTable hallCl
+          Classical.byContradiction fun hnh => hno (.inl ⟨cl, hcl, hnh⟩)
+        have hallWords : ∀ wc ∈ wcOf cs, wc.2 = wordTrue m.wTable wc.1 := fun wc hwc =>
+          Classical.byContradiction fun hnh => hno (.inr ⟨wc, hwc, hnh⟩)
+        obtain ⟨hPubEq, hAndEq, hMulEq, hShoutEq⟩ := hBinding cs m hm hallCl hallWords
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hstmt
         obtain ⟨⟨⟨hS1, hS2⟩, hS3⟩, hS4⟩ := hstmt
         have hbm : badStmtOf m cs = true := by
@@ -1406,38 +1456,42 @@ theorem uniformZkVerify_unsat_prob_le
         have hall : badStmtAll cs = true := List.any_eq_true.mpr ⟨m, hm, hbm⟩
         rw [hgood] at hall
         exact absurd hall (by decide)
-      have hopen := verify_opening_sound (.turboShake u.row.target.digestBytes) u.row hValid.1 hValid.2.2.2.2.2 root (pfOf cs) N hN (claimsOf cs) (hK cs)
-        (hclLen cs) traceCollision members (hhonest cs) (hbf cs) hfalseClaims hnocoll
+      have hopen := hValid.1 bin320 hValid.2.2.2.2.2 N hN (claimsOf cs) (wcOf cs)
+        (hCapacity cs) (hclLen cs) (laneEvalsOf (pfOf cs))
+        (ringPOf u.row (claimsOf cs) ((wcOf cs).map Prod.snd) (pfOf cs))
+        (finalOf (pfOf cs)) (finalEvalOf u.row.finalVars) (wEval cs)
+        (baseFoldOf (.turboShake u.row.target.digestBytes) u.row root (pfOf cs))
+        traceCollision members (hMembers cs) (hbf cs) hfalseClaims hnocoll
       have hsub : (AllOpen.filter fun cOpen =>
-            zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-              andTermEval mulTermEval shoutTermEval (cs, cOpen)).length ≤
-          (AllOpen.filter (binPcsPowAccepts u.row root (claimsOf cs) (pfOf cs))).length :=
+            zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+              andTermEval mulTermEval shoutTermEval wcOf wEval (cs, cOpen)).length ≤
+          (AllOpen.filter (binPcsPowAcceptsWords u.row root (claimsOf cs) (pfOf cs) (wcOf cs) (wEval cs))).length :=
         length_filter_mono _ _ _ fun cOpen _ hv =>
           (Bool.and_eq_true _ _ |>.mp hv).2
       have hopenPos : Frac.ofDiv
-          (AllOpen.filter (binPcsPowAccepts u.row root (claimsOf cs) (pfOf cs))).length AllOpen.length =
-          ⟨(AllOpen.filter (binPcsPowAccepts u.row root (claimsOf cs) (pfOf cs))).length,
+          (AllOpen.filter (binPcsPowAcceptsWords u.row root (claimsOf cs) (pfOf cs) (wcOf cs) (wEval cs))).length AllOpen.length =
+          ⟨(AllOpen.filter (binPcsPowAcceptsWords u.row root (claimsOf cs) (pfOf cs) (wcOf cs) (wEval cs))).length,
             AllOpen.length, hOpenPos⟩ := by
         unfold Frac.ofDiv
         split
         · rfl
         · next h => exact absurd hOpenPos h
       change Frac.ofDiv
-          (AllOpen.filter (binPcsPowAccepts u.row root (claimsOf cs) (pfOf cs))).length AllOpen.length ≤
+          (AllOpen.filter (binPcsPowAcceptsWords u.row root (claimsOf cs) (pfOf cs) (wcOf cs) (wEval cs))).length AllOpen.length ≤
         Frac.twoNeg u.row.openingBits at hopen
       rw [hopenPos, Frac.le_def] at hopen
       simp only [Frac.twoNeg] at hopen
       exact Nat.le_trans (Nat.mul_le_mul_right _ hsub) hopen
     · have hempty : AllOpen.filter (fun cOpen =>
-          zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-            andTermEval mulTermEval shoutTermEval (cs, cOpen)) = [] :=
+          zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+            andTermEval mulTermEval shoutTermEval wcOf wEval (cs, cOpen)) = [] :=
         List.filter_eq_nil_iff.mpr fun cOpen _ hv =>
           hstmt (Bool.and_eq_true _ _ |>.mp hv).1
       rw [hempty, List.length_nil, Nat.zero_mul]
       exact Nat.zero_le _
   have hTwo := two_stage_weighted_le AllStmt AllOpen badStmtAll
-    (zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
-      andTermEval mulTermEval shoutTermEval)
+    (zku1VerifyAtWords u root claimsOf pfOf andP mulP shoutP pubIoEval
+      andTermEval mulTermEval shoutTermEval wcOf wEval)
     ((AllStmt.filter badStmtAll).length) 1 (2 ^ u.row.openingBits) (Nat.le_refl _) hGoodOpen
   have hB1Q : (AllStmt.filter badStmtAll).length * 2 ^ 320 ≤
       (members.length * TotalErr) * AllStmt.length := by
@@ -1445,6 +1499,26 @@ theorem uniformZkVerify_unsat_prob_le
   unfold zku1SoundnessBound
   exact zku1_ofDiv_le _ _ _ _ _ _ _ _ (length_coinPairs AllStmt AllOpen) hAllPos
     (Nat.two_pow_pos 320) hTwo hB1Q
+
+include hValid hPubLen hRows hMuls hShouts hN hK hclLen hBind hnocoll hhonest hbf in
+/-- **Composed `ZKU1` unsoundness bound (`uniformZkVerify_unsat_prob_le`):**
+if NO committed stage-0 table in the `[CWYZ26]` list `members` projects via `extractUniformWitness`
+to a witness satisfying all four clauses of `c.Sat pubIo`, and no Merkle/sponge `traceCollision`
+occurs, then the `ZKU1` verifier accepts on at most
+`zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars`
+of the joint statement-and-opening coin space `zku1CoinSpace u.row N rowVars mulVars shoutVars`! -/
+theorem uniformZkVerify_unsat_prob_le
+    (hUnsat : ∀ m ∈ members, ¬ c.Sat pubIo (extractUniformWitness u P m.wTable)) :
+    let AllZku1 := zku1CoinSpace u.row N rowVars mulVars shoutVars
+    let acc := AllZku1.filter (zku1VerifyAt u root claimsOf pfOf andP mulP shoutP pubIoEval
+      andTermEval mulTermEval shoutTermEval)
+    Frac.ofDiv acc.length AllZku1.length ≤
+      zku1SoundnessBound u.row members.length pubIo.length rowVars mulVars shoutVars := by
+  exact uniformZkVerify_unsat_prob_le_words u hValid c P pubIo hPubLen rowVars hRows
+    mulVars hMuls shoutVars hShouts root N hN claimsOf pfOf andP mulP shoutP pubIoEval
+    andTermEval mulTermEval shoutTermEval hclLen traceCollision hnocoll members hbf
+    (fun _ => none) (fun cs => wEvalOf (claimsOf cs)) hK
+    (fun cs m _ ht _ => hBind cs m.wTable ht) hhonest hUnsat
 
 include hValid hPubLen hRows hMuls hShouts hN hK hclLen hBind hnocoll hhonest hbf in
 /-- **Master `ZKU1` Knowledge-Extraction Bridge (`uniformZkVerify_sound_extracts_sat`):**
@@ -1803,13 +1877,22 @@ theorem tooth_zku1ClaimBinding_witness (codeTable₀ : Nat → GF2_64) :
     (fun _ => witnessBitClaims toothUniformSpec toothDirectPlan toothFullCircuit.numWords codeTable₀)
     (fun _ _ h => h)
 
-#assert_std_axioms UniformPlanSpec.tableIndex_codeIndex UniformPlanSpec.codeIndex_tableIndex
+/-- A full batch of bit claims leaves no slot for the folded mask bank. -/
+#tooth bank_exceeds_full_batch : ∀ (claims : List (Claim E)) (wc : WordClaimOn E),
+    claims.length = Row.maxClaims →
+      claims.length + wordCount (none : Option (WordClaimOn E)) ≤ Row.maxClaims ∧
+      ¬ claims.length + wordCount (some wc) ≤ Row.maxClaims := by
+  intro claims wc h
+  rw [h, wordCount, wordCount]
+  omega
+
+#assert_std_axioms bank_exceeds_full_batch UniformPlanSpec.tableIndex_codeIndex UniformPlanSpec.codeIndex_tableIndex
   UniformPlanSpec.codeIndex_lt extractUniformWitness_mask_invariant andDefectTab_row_zero_iff
   cubeSum_andSumcheckTerms_eq_mle andRow_zerocheck_sumcheck_sound pubIoPoly_roots_le
   mulDefectTab_zero_iff mulRow_zerocheck_sumcheck_sound
   shoutReadDefectList_zero_iff shoutRead_zerocheck_sumcheck_sound
   zku1ClaimBinding_of_witnessBitClaims
-  uniformZkVerify_unsat_prob_le uniformZkVerify_sound_extracts_sat
+  uniformZkVerify_unsat_prob_le_words uniformZkVerify_unsat_prob_le uniformZkVerify_sound_extracts_sat
   uniformZkVerify_sound_exists_sat verify_ok_implies_binPcsPowAccepts
   toothHonestW_sat tooth_forged_pubio_or_broken_and_row_rejected
   toothFullCircuit_wf toothFullHonestW_sat tooth_broken_mul_or_shout_rejected
