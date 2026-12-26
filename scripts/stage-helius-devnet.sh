@@ -69,6 +69,7 @@ PUBLIC_BIND_ADDR="${SSQ_PUBLIC_BIND_ADDR:-127.0.0.1:47931}"
 BEHIND_PROXIES="${SSQ_BEHIND_PROXIES:-127.0.0.1}"
 STAGE_BIND_ADDR="${SSQ_STAGE_BIND_ADDR:-127.0.0.1:18847}"
 STAGE_FAUCET_ADDR="${SSQ_STAGE_FAUCET_ADDR:-127.0.0.1:18890}"
+STAGE_FAUCET_A_DAY="${SSQ_STAGE_FAUCET_A_DAY:-100}"
 STAGE_EXPLORER_ADDR="${SSQ_STAGE_EXPLORER_ADDR:-127.0.0.1:18892}"
 STAGE_ONION_GW_ADDR="${SSQ_STAGE_ONION_GW_ADDR:-127.0.0.1:18895}"
 PUBLIC_FAUCET_ADDR="${SSQ_PUBLIC_FAUCET_ADDR:-127.0.0.1:19890}"
@@ -327,6 +328,7 @@ validate_topology() {
   [[ "$TICKET_BITS" =~ ^(0|[1-9][0-9]{0,2})$ && "$TICKET_BITS" -le 255 ]] || die "--ticket-bits must fit a u8"
   [[ "$TICKETS" =~ ^[1-9][0-9]{0,9}$ && "$TICKETS" -ge 256 && "$TICKETS" -le 2147483648 ]] || die "--tickets must be a power of two >= 256"
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
+  [[ "$STAGE_FAUCET_A_DAY" =~ ^[1-9][0-9]{0,5}$ ]] || die "SSQ_STAGE_FAUCET_A_DAY is a number of requests"
   [[ "$PROVERS" =~ ^[1-9][0-9]{0,4}$ && "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || die "invalid prover count or base port"
   [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid timeout or seat count"
   [[ "$SLOT_LEN" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slot-len must be 1..999"
@@ -561,7 +563,7 @@ EOF
 }
 
 render_front_toml() {
-  local bind_addr="$1" web_root="$2" node_url="$3" faucet_url="$4" explorer_url="$5" seq_url="$6"
+  local bind_addr="$1" web_root="$2" node_url="$3" faucet_url="$4" explorer_url="$5" seq_url="$6" faucet_a_day="${7:-}"
   local behind_toml
   behind_toml="$(python3 -I - "$BEHIND_PROXIES" <<'PY'
 import json, sys
@@ -578,6 +580,7 @@ explorer = "${explorer_url}"
 sequencer = "${seq_url}"
 behind = ${behind_toml}
 EOF
+  if [[ -n "$faucet_a_day" ]]; then printf '\n[limits]\nfaucet = %s\n' "$faucet_a_day"; fi
   if [[ "$UNIFY_PLAY_ALIAS" -eq 1 ]]; then
     cat <<EOF
 
@@ -589,6 +592,7 @@ faucet = "${faucet_url}"
 explorer = "${explorer_url}"
 sequencer = "${seq_url}"
 EOF
+    if [[ -n "$faucet_a_day" ]]; then printf '\n[also.limits]\nfaucet = %s\n' "$faucet_a_day"; fi
   fi
 }
 
@@ -959,7 +963,9 @@ cmd_stage() {
   lc_url="$(read_manifest_field "$NET_DIR/network.toml" "light_client_url" "http://127.0.0.1:$((BASE_PORT + 2))")"
   seq_url="$(read_manifest_field "$NET_DIR/network.toml" "sequencer_url" "http://127.0.0.1:$((BASE_PORT + 1))")"
 
-  render_front_toml "$STAGE_BIND_ADDR" "$web_root" "$lc_url" "http://$STAGE_FAUCET_ADDR" "http://$STAGE_EXPLORER_ADDR" "$seq_url" \
+  # A front lets one address ask the faucet three times a day. Every gate and every run of it comes from this machine's one address, so the staged front,
+  # which nobody else reaches, lets it ask more often. Its other limits are the public front's.
+  render_front_toml "$STAGE_BIND_ADDR" "$web_root" "$lc_url" "http://$STAGE_FAUCET_ADDR" "http://$STAGE_EXPLORER_ADDR" "$seq_url" "$STAGE_FAUCET_A_DAY" \
     | write_file_or_preview "$NET_DIR/front-stage.toml" 644
 
   if [[ "$EXECUTE" == 1 ]]; then
