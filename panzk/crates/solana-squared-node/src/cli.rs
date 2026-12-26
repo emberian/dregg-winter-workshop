@@ -17,6 +17,7 @@ use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::operator::{heads_are_a_third, roster_root};
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
+use panzk_zkvm::solana_squared::slot_encrypt::ggm_envelope::{MOST_TICKETS, slab_holds};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, solana_key};
@@ -172,7 +173,7 @@ pub enum Commands {
         /// network deposits them. It takes producers and a committee that checks what is claimed.
         #[arg(long, default_value_t = 0)]
         agent_lamports: u64,
-        /// Single-use GGM envelope tickets per slab (a power of two, or `0` to disable).
+        /// Single-use GGM envelope tickets per slab (a power of two up to 65536, or `0` to disable).
         #[arg(long, default_value_t = TICKETS)]
         tickets: u32,
         /// Seat-vouched `dregg-onion` HORNET relays (`0` or `2`). Defaults to `2` whenever the committee has at least three seats.
@@ -1337,8 +1338,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     if o.producers.len() > 7 || o.producers.contains(&0) {
         return Err("this makes at most seven producers, each with a stake".into());
     }
-    if o.tickets != 0 && !o.tickets.is_power_of_two() {
-        return Err(format!("--tickets {}: must be 0 or a power of two", o.tickets));
+    if o.tickets != 0 && !slab_holds(o.tickets) {
+        return Err(format!("--tickets {}: must be 0 or a power of two, at most {MOST_TICKETS}", o.tickets));
     }
     let want_relays = match o.relays {
         None => n >= 3,

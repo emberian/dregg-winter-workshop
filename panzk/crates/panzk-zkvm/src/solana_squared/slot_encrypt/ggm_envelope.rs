@@ -290,6 +290,16 @@ impl LeafBatch {
     }
 }
 
+/// The height of a slab's tree at most.
+pub(super) const MAX_SLAB_HEIGHT: usize = 16;
+/// The most tickets that a slab has.
+pub const MOST_TICKETS: u32 = 1 << MAX_SLAB_HEIGHT;
+
+/// Whether a slab can have so many tickets: a power of two up to [`MOST_TICKETS`].
+pub const fn slab_holds(tickets: u32) -> bool {
+    tickets.is_power_of_two() && tickets <= MOST_TICKETS
+}
+
 impl GgmTicketMaster {
     pub fn from_seed(member: usize, epoch: u64, root_seed: [u8; 32]) -> Self {
         Self {
@@ -347,12 +357,9 @@ impl GgmTicketMaster {
         hit
     }
 
-    const MAX_SLAB_HEIGHT: usize = 16;
-
     fn check_slab(&self, setup: &Setup, tickets_per_slab: u32) -> Result<(), GgmEnvelopeError> {
         if self.member >= setup.n
-            || !tickets_per_slab.is_power_of_two()
-            || tickets_per_slab > (1 << Self::MAX_SLAB_HEIGHT)
+            || !slab_holds(tickets_per_slab)
         {
             return Err(GgmEnvelopeError::Parameters);
         }
@@ -464,7 +471,7 @@ impl GgmTicketMaster {
         tickets_per_slab: u32,
     ) -> Result<Hash, GgmEnvelopeError> {
         let mut roots = self.slab_parts(setup, tickets_per_slab, None, |first, count, _| {
-            let mut pending = [[0; 32]; Self::MAX_SLAB_HEIGHT + 1];
+            let mut pending = [[0; 32]; MAX_SLAB_HEIGHT + 1];
             self.visit_range(setup, slab_id, first, count, None, |j, mut hash| {
                 let height = (j - first).trailing_ones() as usize;
                 for left in &pending[..height] {

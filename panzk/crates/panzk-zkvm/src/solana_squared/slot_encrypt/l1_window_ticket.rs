@@ -31,7 +31,7 @@ use sha3::{Digest, Keccak256};
 use super::{
     FullRelease, Hash, Release, Setup, Vector, adaptive,
     ggm_envelope::{
-        CheckedTicketRelease, GGM_AEAD_TAG_BYTES, GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, NO_TICKET_KEYS, TicketContext,
+        MAX_SLAB_HEIGHT, CheckedTicketRelease, GGM_AEAD_TAG_BYTES, GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, NO_TICKET_KEYS, TicketContext,
         SingleUseTicketColumn, SingleUseTicketEnvelope, check_ticket_release, ggm_aad, ggm_aead_key, sealing_tape, seals_to,
         single_use_envelope_seats, ticket_u_leaf, ticket_verdict, verify_single_use_column, verify_ticket_merkle,
     },
@@ -62,7 +62,7 @@ pub const fn l1_window_of_slot(slot: u64, window_log2: u8) -> u64 {
 /// The ticket `(slab_id, ticket_j)` of `window`, where a slab has `2^tickets_log2` windows: `(FLAG | window >> tickets_log2, window mod 2^tickets_log2)`. A function of the
 /// window alone. `None` where the slab would not fit 31 bits, or a slab would be larger than a seat's tree of one ([`GgmTicketMaster::build_slab_root`]).
 pub const fn l1_window_slab_ticket(window: u64, tickets_log2: u8) -> Option<(u32, u32)> {
-    if tickets_log2 > 16 {
+    if tickets_log2 as usize > MAX_SLAB_HEIGHT {
         return None;
     }
     let slab = window >> tickets_log2;

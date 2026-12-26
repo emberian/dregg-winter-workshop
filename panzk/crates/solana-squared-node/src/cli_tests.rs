@@ -84,6 +84,19 @@ fn committees_that_cannot_open_orders_are_refused() {
     assert_eq!(made.manifest.handoff().unwrap().quorum, 5);
 }
 
+/// A slab that no member could make its keys of is refused before anything is written, so the next try finds the directory free.
+#[test]
+fn more_tickets_than_a_slab_holds_are_refused_before_a_key_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    for tickets in [2 * MOST_TICKETS, 1 << 31, 3, MOST_TICKETS - 1] {
+        let o = KeygenOptions { tickets, ..small(tmp.path().join("net")) };
+        let why = generate_cluster_configs(&o).unwrap_err();
+        assert!(why.contains(&format!("--tickets {tickets}")) && why.contains("at most 65536"), "{why}");
+        assert!(!o.out_dir.exists(), "{tickets} tickets left a directory");
+    }
+    generate_cluster_configs(&KeygenOptions { tickets: 4, ..small(tmp.path().join("net")) }).unwrap();
+}
+
 /// A network's directory that a program with another step book made: what stands in its manifest is that book's name of the ledger. No node of this program begins there,
 /// whatever its role, and none leaves a log; nor does the faucet, and no wallet is told a name.
 #[test]
