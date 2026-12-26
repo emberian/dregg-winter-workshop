@@ -241,11 +241,16 @@ impl LinkTarget {
     /// Fallible checked placement: rejects any part with `entry_vars >= 64` or total entry count
     /// overflowing `usize`, avoiding shift/add overflow panics before validation (`M-02`).
     pub fn try_placement(&self) -> Option<(usize, Vec<usize>)> {
+        self.ordered_placement().map(|(w, first, _)| (w, first))
+    }
+
+    // Keep the order computed for alignment when the caller needs predecessor searches.
+    fn ordered_placement(&self) -> Option<(usize, Vec<usize>, Vec<usize>)> {
         let mut order: Vec<usize> = (0..self.parts.len()).collect();
         order.sort_by_key(|&k| core::cmp::Reverse(self.parts[k].entry_vars));
         let mut first = vec![0usize; self.parts.len()];
         let mut next = 0usize;
-        for k in order {
+        for &k in &order {
             let ev = self.parts[k].entry_vars;
             if ev >= usize::BITS as usize {
                 return None;
@@ -255,7 +260,7 @@ impl LinkTarget {
             next = next.checked_add(len)?;
         }
         let padded = next.checked_next_power_of_two()?;
-        Some((padded.trailing_zeros().max(1) as usize, first))
+        Some((padded.trailing_zeros().max(1) as usize, first, order))
     }
 
     /// `(w, first_k)`: the entry variables (at least 1) and the first entry of each part. Parts
@@ -1690,13 +1695,16 @@ pub(crate) struct EntryWords<'a, E: ChallengeField = BinExt> {
     layout: &'a Layout,
     words: &'a [u64],
     first: Vec<usize>,
+    order: Vec<usize>,
+    entry_vars: usize,
     gamma: Vec<E>,
     pub(crate) eq_b: Vec<E>,
 }
 
 impl<'a, E: ChallengeField> EntryWords<'a, E> {
     pub(crate) fn new(t: &'a LinkTarget, layout: &'a Layout, words: &'a [u64], gamma: &[E], eq_b: &[E]) -> Self {
-        Self { t, layout, words, first: t.placement().1, gamma: gamma.to_vec(), eq_b: eq_b.to_vec() }
+        let (entry_vars, first, order) = t.ordered_placement().expect("target placement fits");
+        Self { t, layout, words, first, order, entry_vars, gamma: gamma.to_vec(), eq_b: eq_b.to_vec() }
     }
 
     /// One byte table per coordinate for the weights `scale gamma_c eq(tau_b, .)`.
@@ -1708,11 +1716,14 @@ impl<'a, E: ChallengeField> EntryWords<'a, E> {
     fn value(&self, luts: &[WordBitMap<E>], j: usize) -> E {
         let ncol = self.t.columns();
         let mut v = if self.t.indexed { luts[ncol].eval(j as u64) } else { E::ZERO };
-        for (p, &f) in self.t.parts.iter().zip(&self.first) {
-            if (f..f + (1 << p.entry_vars)).contains(&j) {
+        let end = self.order.partition_point(|&k| self.first[k] <= j);
+        if end != 0 {
+            let k = self.order[end - 1];
+            let (p, offset) = (&self.t.parts[k], j - self.first[k]);
+            // The padded tail follows the last part.
+            if offset < 1 << p.entry_vars {
                 let seg = &self.words[self.layout.word_range(p.seg)];
-                v = (0..ncol).fold(v, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j - f)]));
-                break;
+                v = (0..ncol).fold(v, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, offset)]));
             }
         }
         v
@@ -1740,7 +1751,7 @@ impl<'a, E: ChallengeField> EntryWords<'a, E> {
     pub(crate) fn fold0(&self, r0: E) -> Vec<E> {
         let (l0, l1) = (self.luts(E::ONE ^ r0), self.luts(r0));
         let ncol = self.t.columns();
-        let mut m = vec![E::ZERO; 1 << (self.t.entry_vars() - 1)];
+        let mut m = vec![E::ZERO; 1 << (self.entry_vars - 1)];
         for (p, &f) in self.t.parts.iter().zip(&self.first) {
             let seg = &self.words[self.layout.word_range(p.seg)];
             let entry = |luts: &[WordBitMap<E>], j: usize| (0..ncol).fold(E::ZERO, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j)]));

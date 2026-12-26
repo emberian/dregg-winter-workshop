@@ -81,20 +81,17 @@ impl<'a> Records<'a> {
         values.fold(self.seed[0], |h, v| folded(h ^ v, self.seed[1]).rotate_left(23))
     }
 
-    /// The part of the record at `place`, and which of its records it is.
+    /// The matching entry, using declaration order to resolve a stored record place.
     #[inline]
-    fn at(&self, place: usize) -> (&Part<'a>, usize) {
-        let part = self.parts.iter().rev().find(|p| p.from <= place).expect("the first part starts at 0");
-        (part, place - part.from)
-    }
-
-    /// Whether `slot`, which is taken, has a record of these values, whose hash is `h`.
-    #[inline]
-    fn has(&self, slot: u64, h: u64, values: impl Iterator<Item = u64>) -> bool {
-        slot >> PLACE == h >> PLACE && {
-            let (part, j) = self.at((slot & ((1 << PLACE) - 1)) as usize - 1);
-            part.values(j).eq(values)
+    fn matching_entry(&self, slot: u64, h: u64, values: impl Iterator<Item = u64>) -> Option<usize> {
+        if slot >> PLACE != h >> PLACE {
+            return None;
         }
+        let place = (slot & ((1 << PLACE) - 1)) as usize - 1;
+        let end = self.parts.partition_point(|p| p.from <= place);
+        let part = &self.parts[end - 1];
+        let j = place - part.from;
+        part.values(j).eq(values).then_some(part.entry + j)
     }
 
     fn enter(&self, part: &Part, j: usize) {
@@ -109,7 +106,7 @@ impl<'a> Records<'a> {
                     Err(taken) => slot = taken,
                 }
             }
-            if self.has(slot, h, part.values(j)) {
+            if self.matching_entry(slot, h, part.values(j)).is_some() {
                 // Equal but for the place, so the least is the first record's.
                 if mine < slot {
                     self.slots[at].fetch_min(mine, Relaxed);
@@ -129,9 +126,8 @@ impl<'a> Records<'a> {
             if slot == 0 {
                 return None;
             }
-            if self.has(slot, h, values.clone()) {
-                let (part, j) = self.at((slot & ((1 << PLACE) - 1)) as usize - 1);
-                return Some(part.entry + j);
+            if let Some(entry) = self.matching_entry(slot, h, values.clone()) {
+                return Some(entry);
             }
             at = (at + 1) & (self.slots.len() - 1);
         }
