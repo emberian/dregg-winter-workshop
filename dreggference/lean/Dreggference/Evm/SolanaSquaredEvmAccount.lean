@@ -516,8 +516,9 @@ def Terms.message (K : Terms) (key tx : Digest) (nonce : Nat) (moved : BitVec 64
 
 /-- **A signature is for one leg**: of one account, in one transaction, at one count, of one batch that moves one amount. -/
 theorem message_inj {K K' : Terms} {k k' t t' : Digest} {n n' : Nat} {d d' : BitVec 64} {b b' : Raw}
+    (hn : n < 2 ^ 64) (hn' : n' < 2 ^ 64)
     (h : K.message k t n d b = K'.message k' t' n' d' b') :
-    K.chain = K'.chain ∧ K.token = K'.token ∧ k = k' ∧ t = t' ∧ BitVec.ofNat 64 n = BitVec.ofNat 64 n' ∧ d = d' ∧ b = b' := by
+    K.chain = K'.chain ∧ K.token = K'.token ∧ k = k' ∧ t = t' ∧ n = n' ∧ d = d' ∧ b = b' := by
   unfold Terms.message at h
   have h := List.append_cancel_left h
   obtain ⟨h1, h⟩ := List.append_inj h rfl
@@ -526,8 +527,10 @@ theorem message_inj {K K' : Terms} {k k' t t' : Digest} {n n' : Nat} {d d' : Bit
   obtain ⟨h4, h⟩ := List.append_inj h (by simp)
   obtain ⟨h5, h⟩ := List.append_inj h rfl
   obtain ⟨h6, h⟩ := List.append_inj h rfl
+  have count := congrArg BitVec.toNat (Sym.le8_inj h5)
+  rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn, Nat.mod_eq_of_lt hn'] at count
   exact ⟨Sym.le8_inj h1, address_eq_of_bytes h2, Dsig.Digest50.toLeBytes_inj h3, Dsig.Digest50.toLeBytes_inj h4,
-    Sym.le8_inj h5, Sym.le8_inj h6, h⟩
+    count, Sym.le8_inj h6, h⟩
 
 /-- A secp256k1 signature on the Keccak-256 of `m` recovers to the address `a`, as Ethereum's `ecrecover` does. -/
 def SignedBy (m : Raw) (a : Address) : Prop := ∃ v r s, secp256k1.recover (Bytes.keccak m) v r s = some a
@@ -594,6 +597,7 @@ def EvmLeg.transfers (x : EvmLeg) : List Xfer := xfers x.posted x.m x.n
 these are the two roots, the terms' token and the posted words' digest; the commitments open to the roots; the ledger's balance moves by what the
 reserve gave out; and whoever pays, but for the reserve, signed the leg. -/
 structure EvmShown (K : Terms) (st : LegStatement) (x : EvmLeg) (name : Digest → Digest := id) : Prop where
+  nonceFits : st.nonce < 2 ^ 64
   pinned : K.circuit = some (circuitDigest x.slcl)
   sat : ∃ w, x.circuit.Sat x.pub w
   token : Sym.pubNat x.pub 2 = K.token.toNat
@@ -626,9 +630,13 @@ theorem EvmShown.provenance {name : Digest → Digest} {K : Terms} {st : LegStat
   exact ⟨P, L, hr, hok, hl, hc, bytes, by rw [bytes, h.pinned], by rw [← hc]; exact h.sat⟩
 
 /-- The openings that a leg's assignment spells: the trees of the shape the verifier computed, under the root before (`Weth9BlockCircuit.batch_state`). -/
-def Spelled (x : EvmLeg) (f : Nat → BitVec 64) (m n : Nat) (Lg : List BlockTrie.AcctLog) (Pb : Node) : Prop :=
-  ∃ P L Pa, receive x.shape = .ok (P, L) ∧ Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes x.pub 3 ∧
-    BlockTrie.Opened (pubBytes x.pub 0) Pb Lg ∧ P.B.Spells Lg Pb Pa
+def Spelled (x : EvmLeg) (w f : Nat → BitVec 64) (m n : Nat) (Lg : List BlockTrie.AcctLog) (Pb Pa : Node) : Prop :=
+  ∃ P L, receive x.shape = .ok (P, L) ∧ x.circuit = batchOf P L ∧ x.circuit.Sat x.pub w ∧
+    f = postedOf w L ∧ m = P.m ∧ n = P.n ∧
+    Lg = P.B.openLog w ∧ Pb = P.B.openB w ∧ Pa = P.B.openA w ∧
+    Posted f m n ∧ digestOf (chunksOf m n) f = pubBytes x.pub 3 ∧ x.pub.getD 16 0 = BitVec.ofNat 64 n ∧
+    BlockTrie.Opened (pubBytes x.pub 0) Pb Lg ∧ BlockTrie.Closed Pb Pa Lg ∧
+    rootOf Pa = pubBytes x.pub 1 ∧ P.B.Spells Lg Pb Pa
 
 /-- What is hashed with Keccak-256 when a leg is read against the state `S`. -/
 def stepSeen (K : Terms) (x : EvmLeg) (S : State) (f : Nat → BitVec 64) (m n : Nat) (Lg : List BlockTrie.AcctLog) (Pb : Node) : List Raw :=
@@ -638,8 +646,9 @@ def stepSeen (K : Terms) (x : EvmLeg) (S : State) (f : Nat → BitVec 64) (m n :
 /-- **A hash is broken, at inputs that are named**: the openings of the commitment by the state `S` and by the leg have one digest, or two of the byte
 strings that Keccak-256 was given do. -/
 def Broken (K : Terms) (x : EvmLeg) (S : State) (q : BitVec 64) (name : Digest → Digest := id) : Prop :=
-  SpongeClash [K.opening (rootOf (stateTrie S)) q, K.opening (pubBytes x.pub 0) x.seq] name ∨
-    ∃ f m n Lg Pb, Spelled x f m n Lg Pb ∧ Clash (stepSeen K x S f m n Lg Pb)
+  ∃ w f m n Lg Pb Pa, Spelled x w f m n Lg Pb Pa ∧
+    (SpongeClash [K.opening (rootOf (stateTrie S)) q, K.opening (pubBytes x.pub 0) x.seq] name ∨
+      Clash (stepSeen K x S f m n Lg Pb))
 
 /-- **A leg that is accepted is a run of the token's code.** For the state `S` that the commitment before is of: the account at the terms' address has
 WETH9's deployed bytes; the posted transfers run them to success, each on the storage that the one before left; and the commitment after is of
@@ -650,16 +659,19 @@ theorem evm_leg_runs {name : Digest → Digest} {K : Terms} {st : LegStatement} 
       Batch (tokenStore S K.token) x.transfers (tokenStore (runs K.token x.transfers S) K.token) ∧
       StateInv.NoEmpty (runs K.token x.transfers S) ∧
       st.after = name (K.commit (rootOf (stateTrie (runs K.token x.transfers S))) (q + 1#64))) := by
+  obtain ⟨P, L, hrc, _, _, key, _, _, w, sat⟩ := h.provenance
+  obtain ⟨f, m, n, Lg, Pb, Pa, hf, hm, hn, hlog, hb, ha, hp, hd, count, ho, closed, root, hsp, hall⟩ :=
+    batch_state x.shape hrc sat
+  have decoded : Spelled x w f m n Lg Pb Pa :=
+    ⟨P, L, hrc, key, by rw [key]; exact sat, hf, hm, hn, hlog, hb, ha, hp, hd, count, ho, closed, root, hsp⟩
   rcases named_commit_inj (hc.symm.trans h.before) with ⟨hq, hr⟩ | c
   rotate_left
-  · exact .inl (.inl c)
+  · exact .inl ⟨w, f, m, n, Lg, Pb, Pa, decoded, .inl c⟩
   subst hq
-  obtain ⟨P, L, hrc, _, _, _, _, _, w, sat⟩ := h.provenance
-  obtain ⟨f, m, n, Lg, Pb, Pa, _, _, _, _, _, _, hp, hd, _, ho, _, _, hsp, hall⟩ := batch_state x.shape hrc sat
   have ht : (Sym.pubNat x.pub 2).toAddress = K.token := by rw [h.token, toAddress_toNat]
   rw [ht] at hall
   by_cases nb : Clash (stepSeen K x S f m n Lg Pb)
-  · exact .inl (.inr ⟨f, m, n, Lg, Pb, ⟨P, L, Pa, hrc, hp, hd, ho, hsp⟩, nb⟩)
+  · exact .inl ⟨w, f, m, n, Lg, Pb, Pa, decoded, .inr nb⟩
   have same : xfers f m n = x.transfers := read_is_proved nb hp h.read
     (fun y hy => List.mem_append_right _ (List.mem_append_left _ hy)) (fun y hy => List.mem_append_right _ (List.mem_append_right _ hy))
     (hd.trans h.batch.symm)
@@ -721,12 +733,16 @@ theorem EvmVkAccount.after_step {P : Type} {K : Terms} {v : VkAccount} {S : Stat
 /-! ## The other two sides -/
 
 section
-open PanZk.Pool.Pool5Spend (pool5SpendCircuit pool5SpendCircuit_sat_implies_valid ValidInput5 pool5Root)
+open PanZk.Pool.Pool5Spend (pool5SpendCircuit pool5SpendCircuit_sat_implies_traced ValidInput5 ValidOutput5
+  pool5Root pkPrf5 note5Words outputWords5 inB w4)
+open PanZk.Pool.Pool5Spend.SlabAt (wordsAt)
+open PanZk.Authmesh.UniformBlindVc (vcBusCommit)
 open PanZk.Pool.Pool5JoinSplitAndPoi (pool5JoinSplitCircuit pool5JoinSplitCircuit_sat_implies_valid mkJoinSplitPubIo ValidPool5JoinSplit joinSplitBinding
-  joinSplitRouteHash jsBindTag)
+  joinSplitRouteHash jsBindTag ValidJoinSplitInput JsInputAt jsIn1Base jsFlatHash jsPub jsBodyEntry)
 open PanZk.Pool.PoolSpend (TraceCollision)
 open PanZk.Zkvm.ShieldedPublicLiquidity (SpendPub noteAsset)
-open PanZk.Zkvm.CredentialGate (Door Era Presentation DoorAct door_sound joinSplit_names_port same_nullifier_same_note nullifierCalls)
+open PanZk.Zkvm.CredentialGate (Door Era Presentation DoorAct admitted_holds_credential admitted_holds_standard
+  joinSplit_names_port same_nullifier_same_note real_spend_real_joinSplit nullifierCalls)
 
 /-- What a regulated asset's pool asks of whoever takes notes out: a credential at a door, in an era of its issuers. `challenge` is what a device signs for a
 transaction. `credentials` and `grants` are the trees that the era's roots are of. -/
@@ -794,16 +810,33 @@ def PoolTerms.words (Z : PoolTerms) (tx : Digest) (x : PoolLeg) : List (BitVec 6
 
 def PoolLeg.made' (x : PoolLeg) : List (List (BitVec 64)) := x.made ++ [x.spend.intent, x.spend.keep₀, x.spend.keep₁]
 
+/-- The holder word named by the presented credential's port. -/
+def portHolder : Presentation → List (BitVec 64)
+  | .uniformBlind s => s.leafHolder
+  | .standardSdJwt s => s.leafHolder
+  | .standardMdl s => s.leafHolder
+
+/-- This is an extra private comparison by the gate's backend on the JoinSplit assignment.
+A zero mask denotes a real input. The four words after the three flag wires are its secret key. -/
+def HolderAt (p : Presentation) (w : Nat → BitVec 64) (base : Nat) : Prop :=
+  w base = 0#64 → pkPrf5 (wordsAt w (base + 3) 4) = portHolder p
+
+def GateTrace (Z : PoolTerms) (x : PoolLeg) (w : Nat → BitVec 64) : Prop :=
+  (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁
+    x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w ∧
+  HolderAt x.shown.p w 47 ∧ HolderAt x.shown.p w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry)
+
 /-- What the gate checks beside the spend: a JoinSplit proof of the spend's nullifier whose memo is the `DRGLINK/BUS/v1` port of a presentation that the door
 lets in, with its proofs. No public word of these says who the holder is. -/
 structure GateShown (Z : PoolTerms) (G : Gate) (st : LegStatement) (x : PoolLeg) : Prop where
   admits : G.door.Admits G.era G.scope (BitVec.ofNat 64 st.slot) (G.challenge st.tx) x.shown.p
+  second : x.shown.nf = x.spend.nf₁
   proved : G.door.Proved G.pack x.shown.p
+  uniform : ∀ s, x.shown.p = .uniformBlind s → G.door.uniform.port = true
   port : x.shown.p.admitted.busPortCommit.length = 4
-  shaped : x.shown.root.length = 4 ∧ x.shown.nf.length = 4 ∧ x.shown.cm₀.length = 4 ∧ x.shown.cm₁.length = 4 ∧ x.shown.asset.length = 4 ∧
+  shaped : x.shown.root.length = 4 ∧ x.shown.cm₀.length = 4 ∧ x.shown.cm₁.length = 4 ∧ x.shown.asset.length = 4 ∧
     x.shown.link₀.length = 4 ∧ x.shown.link₁.length = 4
-  sat : ∃ w, (pool5JoinSplitCircuit Z.d).Sat (mkJoinSplitPubIo x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset
-    x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁) w
+  sat : ∃ w, GateTrace Z x w
 
 /-- **What the shielded account's verifier checks**: the state before and after, a kept root, new nullifiers, the spend's proof, bound to the transaction, and
 that the account pays what the spend takes out. With a gate, what `GateShown` says too. -/
@@ -820,16 +853,77 @@ structure PoolShown (Z : PoolTerms) (st : LegStatement) (x : PoolLeg) : Prop whe
 
 /-- **What the pool pays comes out of notes**: two inputs of the asset, opened with their keys, are worth what leaves and what three new notes take. -/
 theorem pool_leg_pays {Z : PoolTerms} {st : LegStatement} {x : PoolLeg} (h : PoolShown Z st x) :
-    ∃ (e₀ e₁ o₀ o₁ o₂ : BitVec 64) (_ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)
-      (_ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e₁),
+    ∃ (w : Nat → BitVec 64) (e₀ e₁ o₀ o₁ o₂ : BitVec 64)
+      (v₀ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)
+      (v₁ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e₁)
+      (a : ValidOutput5 (noteAsset Z.asset) x.spend.intent o₀)
+      (b : ValidOutput5 (noteAsset Z.asset) x.spend.keep₀ o₁)
+      (c : ValidOutput5 (noteAsset Z.asset) x.spend.keep₁ o₂),
+      (pool5SpendCircuit Z.d).Sat (Z.words st.tx x) w ∧
+      (v₀.cm = w4 w (inB Z.d 0 + 972) ∧ v₀.leafIdx = w (inB Z.d 0 + 21) ∧ v₀.AtWords w 0) ∧
+      (v₁.cm = w4 w (inB Z.d 1 + 972) ∧ v₁.leafIdx = w (inB Z.d 1 + 21) ∧ v₁.AtWords w 1) ∧
+      note5Words (noteAsset Z.asset) o₀ a.owner a.appTag a.salt = outputWords5 w Z.d 0 ∧
+      note5Words (noteAsset Z.asset) o₁ b.owner b.appTag b.salt = outputWords5 w Z.d 1 ∧
+      note5Words (noteAsset Z.asset) o₂ c.owner c.appTag c.salt = outputWords5 w Z.d 2 ∧
       e₀.toNat + e₁.toNat = o₀.toNat + o₁.toNat + o₂.toNat + x.out.toNat ∧ x.spend.nf₀ ≠ x.spend.nf₁ := by
   obtain ⟨w, sat⟩ := h.sat
   have s := h.shaped
-  obtain ⟨as, e₀, e₁, o₀, o₁, o₂, _, ⟨v₀, _⟩, ⟨v₁, _⟩, _, _, _, bal, pub, ne, _⟩ :=
-    pool5SpendCircuit_sat_implies_valid Z.d Z.shallow x.spend.anchor Z.scope x.spend.nf₀ x.spend.nf₁ x.spend.intent x.spend.keep₀ x.spend.keep₁
+  obtain ⟨as, e₀, e₁, o₀, o₁, o₂, _, ⟨v₀, h₀⟩, ⟨v₁, h₁⟩, ⟨a, ha⟩, ⟨b, hb⟩, ⟨c, hc⟩, bal, pub, ne, _⟩ :=
+    pool5SpendCircuit_sat_implies_traced Z.d Z.shallow x.spend.anchor Z.scope x.spend.nf₀ x.spend.nf₁ x.spend.intent x.spend.keep₀ x.spend.keep₁
       (noteAsset Z.asset) (Z.binding st.tx x.out) x.out s.anchor Z.scope4 s.nf₀ s.nf₁ s.intent s.keep₀ s.keep₁ rfl (Z.bound _ _) w sat
   obtain rfl := pub (fun e => by have := h.small.1; rw [e] at this; exact absurd this (by decide))
-  exact ⟨e₀, e₁, o₀, o₁, o₂, v₀, v₁, bal, ne⟩
+  exact ⟨w, e₀, e₁, o₀, o₁, o₂, v₀, v₁, a, b, c, sat, h₀, h₁, ha, hb, hc, bal, ne⟩
+
+/-- Keep the port's actual holder alongside the admitted credential, for each door format. -/
+theorem gate_port (hG : Dsig.Curves.P256.GroupLaw) {G : Gate} {st : LegStatement} {p : Presentation}
+    (adm : G.door.Admits G.era G.scope (BitVec.ofNat 64 st.slot) (G.challenge st.tx) p)
+    (proved : G.door.Proved G.pack p) (uniform : ∀ s, p = .uniformBlind s → G.door.uniform.port = true) :
+    ∃ a : DoorAct G.door G.credentials G.scope, G.door.takes a.kind = true ∧ a.tag = p.admitted.scopeTag ∧ a.tag ∉ G.era.revoked ∧
+      ∃ (schema budget ops : BitVec 64) (salt : List (BitVec 64)), salt.length = 4 ∧
+        p.admitted.busPortCommit = vcBusCommit schema a.leaf (portHolder p) budget ops salt := by
+  cases p with
+  | uniformBlind s =>
+    obtain ⟨ht, hadm⟩ := adm
+    obtain ⟨w, sat⟩ := proved
+    obtain ⟨a, _, port, _⟩ := admitted_holds_credential G.door.uniform G.shallow.1 G.shallow.2
+      G.credentials G.grants G.leaves.1 G.leaves.2 G.era G.roots.1 G.roots.2 G.scope _ s hadm w sat
+    obtain ⟨schema, salt, len, pin⟩ := port (uniform s rfl)
+    exact ⟨.uniformBlind ⟨G.era.issuerEpoch, s.scopeTag, G.credentials, fun _ _ h => h, a⟩, ht,
+      rfl, hadm.hunrevoked, schema, s.effBudget, s.effOps, salt, len, pin⟩
+  | standardSdJwt s =>
+    obtain ⟨ht, hadm⟩ := adm
+    obtain ⟨proofs⟩ := proved
+    obtain ⟨a⟩ := admitted_holds_standard hG G.pack G.packs G.door.sdJwt G.era G.scope _ _ s hadm proofs
+    obtain ⟨salt, len, pin⟩ := a.outputs.2
+    exact ⟨.standardSdJwt ⟨_, _, s, hadm.hrequest, hadm.hok, hadm.hreadable, a⟩, ht, rfl, hadm.hunrevoked,
+      s.busSchema, s.effBudget, s.effOps, salt, len, pin⟩
+  | standardMdl s =>
+    obtain ⟨ht, hadm⟩ := adm
+    obtain ⟨proofs⟩ := proved
+    obtain ⟨a⟩ := admitted_holds_standard hG G.pack G.packs G.door.mdl G.era G.scope _ _ s hadm proofs
+    obtain ⟨salt, len, pin⟩ := a.outputs.2
+    exact ⟨.standardMdl ⟨_, _, s, hadm.hrequest, hadm.hok, hadm.hreadable, a⟩, ht, rfl, hadm.hunrevoked,
+      s.busSchema, s.effBudget, s.effOps, salt, len, pin⟩
+
+/-- The gate checked a trace slot, and the spend names the same nullifier. Equality of
+the decoded indices forces the JoinSplit slot to be real whenever the spend slot is real. -/
+theorem gate_owner {d : Nat} {rootS rootJ scope nf txS txJ link : List (BitVec 64)}
+    {eff val : BitVec 64} {p : Presentation} {w : Nat → BitVec 64} {b : Nat}
+    (hd : 2 * d < 64) (hs : scope.length = 4)
+    (v : ValidInput5 d rootS scope nf txS eff) {j : ValidJoinSplitInput d rootJ scope txJ nf link val}
+    (atSlot : JsInputAt w b j) (owner : HolderAt p w b) :
+    (v.skSpend = j.skSpend ∧ v.leafIdx = j.leafIdx ∧
+      (v.isDummy = false → j.isDummy = false ∧ pkPrf5 v.skSpend = portHolder p)) ∨
+      TraceCollision (nullifierCalls v j) := by
+  rcases same_nullifier_same_note hs v j with ⟨sk, _, idx⟩ | c
+  · refine .inl ⟨sk, idx, fun real => ?_⟩
+    have hj := real_spend_real_joinSplit hd v j real idx
+    exact ⟨hj, by rw [sk, atSlot.2.2.1]; exact owner (atSlot.1 hj)⟩
+  · exact .inr c
+
+abbrev GateOpening (Z : PoolTerms) (x : PoolLeg) :=
+  ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
+    x.shown.asset x.shown.withdraw x.shown.fee x.shown.binding x.shown.link₀ x.shown.link₁
 
 /-- **Notes of a regulated asset are taken out by who has a credential.** Whoever made the presentation the leg shows holds a credential that the door
 takes, with a tag that is not revoked. The spend has an opening of the note it takes and the JoinSplit has an opening; every opening of the JoinSplit
@@ -838,28 +932,56 @@ that credential. Each exception is a pair of calls of a hash that collide, at th
 theorem gated_note_is_a_credential_holders (hG : Dsig.Curves.P256.GroupLaw) {Z : PoolTerms} {st : LegStatement} {x : PoolLeg} (h : PoolShown Z st x)
     {G : Gate} (gate : Z.gate = some G) :
     ∃ a : DoorAct G.door G.credentials G.scope, G.door.takes a.kind = true ∧ a.tag = x.shown.p.admitted.scopeTag ∧ a.tag ∉ G.era.revoked ∧
-      (∃ e₀, Nonempty (ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)) ∧
-      Nonempty (ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee
-        x.shown.binding x.shown.link₀ x.shown.link₁) ∧
-      ∀ V : ValidPool5JoinSplit Z.d x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁ x.shown.asset x.shown.withdraw x.shown.fee
-          x.shown.binding x.shown.link₀ x.shown.link₁,
-        (V.memoHash = x.shown.p.admitted.busPortCommit ∨ TraceCollision
-          [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++ [x.shown.fee, x.shown.withdraw] ++ V.memoHash),
-           (jsBindTag, joinSplitRouteHash x.shown.recipient x.shown.relayer x.shown.chain ++ [x.shown.fee, x.shown.withdraw] ++
-             x.shown.p.admitted.busPortCommit)]) ∧
-        ∀ (e₀ : BitVec 64) (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀),
-          v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∨ TraceCollision (nullifierCalls v V.in0) := by
+      (∃ (schema budget ops : BitVec 64) (salt : List (BitVec 64)), salt.length = 4 ∧ x.shown.p.admitted.busPortCommit =
+        vcBusCommit schema a.leaf (portHolder x.shown.p) budget ops salt) ∧
+      x.shown.nf = x.spend.nf₁ ∧
+      (∃ (e₀ e₁ : BitVec 64)
+          (v₀ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e₀)
+          (v₁ : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e₁),
+        (0 < e₀.toNat ∧ v₀.isDummy = false) ∨ (0 < e₁.toNat ∧ v₁.isDummy = false)) ∧
+      (∀ V : GateOpening Z x, (V.memoHash = x.shown.p.admitted.busPortCommit ∨ TraceCollision
+        [(jsBindTag, joinSplitRouteHash V.recipient V.relayer V.targetChainScope ++ [x.shown.fee, x.shown.withdraw] ++ V.memoHash),
+         (jsBindTag, joinSplitRouteHash x.shown.recipient x.shown.relayer x.shown.chain ++ [x.shown.fee, x.shown.withdraw] ++
+           x.shown.p.admitted.busPortCommit)]) ∧
+        (∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e),
+          v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∨ TraceCollision (nullifierCalls v V.in0)) ∧
+        ∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e),
+          v.skSpend = V.in1.skSpend ∧ v.leafIdx = V.in1.leafIdx ∨ TraceCollision (nullifierCalls v V.in1)) ∧
+      ∃ (w : Nat → BitVec 64) (V : GateOpening Z x), GateTrace Z x w ∧ JsInputAt w 47 V.in0 ∧
+        JsInputAt w (jsIn1Base jsFlatHash Z.d jsPub jsBodyEntry) V.in1 ∧
+        (∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₀ (noteAsset Z.asset) e),
+          (v.skSpend = V.in0.skSpend ∧ v.leafIdx = V.in0.leafIdx ∧
+            (v.isDummy = false → V.in0.isDummy = false ∧ pkPrf5 v.skSpend = portHolder x.shown.p)) ∨
+          TraceCollision (nullifierCalls v V.in0)) ∧
+        ∀ e (v : ValidInput5 Z.d x.spend.anchor Z.scope x.spend.nf₁ (noteAsset Z.asset) e),
+          (v.skSpend = V.in1.skSpend ∧ v.leafIdx = V.in1.leafIdx ∧
+            (v.isDummy = false → V.in1.isDummy = false ∧ pkPrf5 v.skSpend = portHolder x.shown.p)) ∨
+          TraceCollision (nullifierCalls v V.in1) := by
   have g := h.gated G gate
-  obtain ⟨a, takes, tag, live, _⟩ := door_sound hG G.pack G.packs G.door G.shallow.1 G.shallow.2 G.credentials G.grants G.leaves.1 G.leaves.2 G.era
-    G.roots.1 G.roots.2 G.scope _ _ x.shown.p g.admits g.proved
-  obtain ⟨e₀, _, _, _, _, v, _, _, _⟩ := pool_leg_pays h
-  obtain ⟨w, sat⟩ := g.sat
-  obtain ⟨s1, s2, s3, s4, s5, s6, s7⟩ := g.shaped
-  obtain ⟨V, _⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow x.shown.root Z.scope x.spend.nf₀ x.shown.nf x.shown.cm₀ x.shown.cm₁
-    x.shown.asset x.shown.withdraw x.shown.fee _ x.shown.link₀ x.shown.link₁ s1 Z.scope4 h.shaped.nf₀ s2 s3 s4 s5 rfl s6 s7 w sat
-  refine ⟨a, takes, tag, live, ⟨e₀, ⟨v⟩⟩, ⟨V⟩, fun V => ⟨joinSplit_names_port V x.shown.recipient x.shown.relayer x.shown.chain _ g.port rfl,
-    fun _ v => ?_⟩⟩
-  exact (same_nullifier_same_note Z.scope4 v V.in0).imp_left fun h => ⟨h.1, h.2.2⟩
+  obtain ⟨a, takes, tag, live, port⟩ := gate_port hG (G := G) (st := st) g.admits g.proved g.uniform
+  obtain ⟨_, e₀, e₁, _, _, _, v₀, v₁, _, _, _, _, _, _, _, _, _, bal, _⟩ := pool_leg_pays h
+  obtain ⟨w, hw⟩ := g.sat
+  obtain ⟨s1, s2, s3, s4, s5, s6⟩ := g.shaped
+  obtain ⟨V, at₀, at₁⟩ := pool5JoinSplitCircuit_sat_implies_valid Z.d Z.shallow x.shown.root Z.scope x.spend.nf₀ x.spend.nf₁ x.shown.cm₀ x.shown.cm₁
+    x.shown.asset x.shown.withdraw x.shown.fee _ x.shown.link₀ x.shown.link₁ s1 Z.scope4 h.shaped.nf₀ h.shaped.nf₁ s2 s3 s4 rfl s5 s6 w hw.1
+  have contributes : (0 < e₀.toNat ∧ v₀.isDummy = false) ∨ (0 < e₁.toNat ∧ v₁.isDummy = false) := by
+    have := h.small.1
+    by_cases pos : 0 < e₀.toNat
+    · refine .inl ⟨pos, ?_⟩
+      cases r : v₀.isDummy with
+      | false => rfl
+      | true => simp [v₀.heff, r] at pos
+    · have pos' : 0 < e₁.toNat := by omega
+      refine .inr ⟨pos', ?_⟩
+      cases r : v₁.isDummy with
+      | false => rfl
+      | true => simp [v₁.heff, r] at pos'
+  exact ⟨a, takes, tag, live, port, g.second, ⟨e₀, e₁, v₀, v₁, contributes⟩,
+    fun U => ⟨joinSplit_names_port U x.shown.recipient x.shown.relayer x.shown.chain _ g.port rfl,
+      fun _ v => (same_nullifier_same_note Z.scope4 v U.in0).imp_left fun eq => ⟨eq.1, eq.2.2⟩,
+      fun _ v => (same_nullifier_same_note Z.scope4 v U.in1).imp_left fun eq => ⟨eq.1, eq.2.2⟩⟩,
+    w, V, hw, at₀, at₁, fun _ v => gate_owner Z.shallow Z.scope4 v at₀ hw.2.1,
+    fun _ v => gate_owner Z.shallow Z.scope4 v at₁ hw.2.2⟩
 
 end
 
@@ -940,14 +1062,63 @@ theorem legs_solvent {P : Type} {cfg : Config} {be : Backend P} {tx : Digest} {s
       rw [SolanaSquared.get_put, ite_eq_right fun q : y.key = g.key => nd.1 (q ▸ List.mem_map_of_mem (f := (·.key)) m)]
       exact at_
 
+/-- The single payer written by the program, read back from both ledgers. -/
+def SvmDebit (K : Terms) (s s' : L2State) (e : Exec P) (d : ByteArray) (b b' : Nat) : Prop :=
+  ∃ k n n' z z', SolanaSquared.get k s.accounts = some (.svm n (some (K.asset, b)) z) ∧
+    e.writes = [(k, .svm n' (some (K.asset, b')) z')] ∧
+    SolanaSquared.get k s'.accounts = some (.svm n' (some (K.asset, b')) z') ∧
+    u256At d 10464 = K.unit * b ∧ u256At (credited d) 10464 = K.unit * b' ∧
+    b' ≤ b ∧ K.unit * (b - b') = u256At d 31152
+
+/-- The legs operate on verifier accounts, so none can overwrite the payer. -/
+theorem svm_debit {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P}
+    {l : SolanaSquared.Ledger} {written : SolanaSquared.Balances}
+    (ew : SolanaSquared.writeAll cfg s.accounts e.writes = some (l, written))
+    (el : SolanaSquared.legAllCfg cfg be e.tx s.slot l e.legs = some s'.accounts)
+    {K : Terms} {door : Digest} {d : ByteArray} (hd : SvmRan K door (SolanaSquared.statementOf s e) d)
+    {k n n' b b' z z'}
+    (hb : (SolanaSquared.statementOf s e).before = [(k, some (.svm n (some (K.asset, b)) z))])
+    (ha : (SolanaSquared.statementOf s e).after = [(k, .svm n' (some (K.asset, b')) z')])
+    (e1 : u256At d 10464 = K.unit * b) (e2 : u256At (credited d) 10464 = K.unit * b') :
+    SvmDebit K s s' e d b b' := by
+  change e.writes = _ at ha
+  change e.writes.map (fun w => (w.1, SolanaSquared.get w.1 s.accounts)) = _ at hb
+  rw [ha] at hb ew
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, Prod.mk.injEq, true_and, and_true] at hb
+  refine ⟨k, n, n', z, z', hb, ha, ?_, e1, e2, svm_pays hd e1 e2⟩
+  have at_payer : SolanaSquared.get k l = some (.svm n' (some (K.asset, b')) z') := by
+    simp only [SolanaSquared.writeAll, SolanaSquared.write] at ew
+    split at ew
+    · cases ew
+    rename_i l₁ w e₁
+    simp only [Option.some.injEq, Prod.mk.injEq] at ew
+    obtain ⟨rfl, _⟩ := ew
+    split at e₁
+    · simp only [Option.some.injEq, Prod.mk.injEq] at e₁
+      rw [← e₁.1, SolanaSquared.get_put, ite_eq_left rfl]
+    · cases e₁
+  have away : k ∉ e.legs.map (·.key) := by
+    intro m
+    obtain ⟨g, mg, rfl⟩ := List.mem_map.mp m
+    obtain ⟨v, _, at_leg, _⟩ := SolanaSquared.legAllCfg_each _ el g mg
+    rw [at_leg] at at_payer
+    cases at_payer
+  exact (SolanaSquared.legAllCfg_other _ el away).trans at_payer
+
 /-- What one accepted transaction did on each side. -/
 structure Done (cfg : Config) (be : Backend P) (s s' : L2State) (e : Exec P) (K : Terms) (Z : PoolTerms) (door : Digest) (gE gP : Leg P)
     (vE vP : VkAccount) (S : State) (q : BitVec 64) (T : Nat) (batch : P → Option EvmLeg)
     (name : Digest → Digest := id) : Prop where
   /-- Of Solana's accounts nothing is written, or its evidence was accepted; and evidence of a run is a run of the program. -/
-  svm : e.writes = [] ∨ (∃ p, e.evidence = .bytecode p ∧ ∃ d, SvmRan K door (SolanaSquared.statementOf s e) d) ∨
-    (∃ p, e.evidence = .builtin p ∧ be.builtin (SolanaSquared.statementOf s e) p = true) ∨
-    ∃ p, e.evidence = .ordered p ∧ be.ordered (SolanaSquared.statementOf s e) p = true
+  svm : ∃ l written, SolanaSquared.writeAll cfg s.accounts e.writes = some (l, written) ∧
+    SolanaSquared.legAllCfg cfg be e.tx s.slot l e.legs = some s'.accounts ∧
+    SolanaSquared.balanced (SolanaSquared.flow e written) = true ∧
+    (e.writes = [] ∨ e.writes ≠ [] ∧ (
+      (∃ p, e.evidence = .bytecode p ∧ be.bytecode (SolanaSquared.statementOf s e) p = true ∧
+        ∃ d b b', SvmRan K door (SolanaSquared.statementOf s e) d ∧ SvmDebit K s s' e d b b') ∨
+      (∃ p, e.evidence = .builtin p ∧ be.builtin (SolanaSquared.statementOf s e) p = true) ∨
+      ∃ p, e.evidence = .ordered p ∧ be.ordered (SolanaSquared.statementOf s e) p = true ∧
+        ∃ dep msg, 0 < s.inbox ∧ cfg.deposits[s.inbox - 1]? = some dep ∧ dep.call = some msg ∧ cfg.salt e.tx = some msg))
   /-- The shielded account's leg is what its verifier checks, and the ledger has the account after it. -/
   pool : (∃ x, PoolShown Z (vP.states e.tx s.slot gP) x) ∧ SolanaSquared.get gP.key s'.accounts = some (.vk (vP.after gP))
   /-- The transfers ran the token's code on the state that the account's commitment was of, and it is of the state they left now; or a hash is broken. -/
@@ -965,7 +1136,7 @@ each account: the evidence for Solana's side is of a run of the transfer program
 the transfers of Ethereum's side ran WETH9's deployed bytes in Jaune, from the state its commitment was of to the one it is of now, whose holders are
 again backed by what the ledger keeps for them, or a hash is broken at named inputs; and of no asset is there a unit more or less than what
 went to L1. -/
-theorem atomic_svm_evm_pool5_exec_sound {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply cfg be s (.exec e) = some s')
+theorem atomic_exec_sound {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply cfg be s (.exec e) = some s')
     {K : Terms} {Z : PoolTerms} {door : Digest} {batch : P → Option EvmLeg} {name : Digest → Digest}
     (checks : Checks be K Z batch name) (program : ChecksRun be s e K door) (apart : (e.legs.map (·.key)).Nodup)
     {gE gP : Leg P} {x : EvmLeg} (zk : batch gE.proof = some x) (mE : gE ∈ e.legs)
@@ -973,7 +1144,7 @@ theorem atomic_svm_evm_pool5_exec_sound {cfg : Config} {be : Backend P} {s s' : 
     (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP)) (kP : vP.vk = Z.vk) {S : State} {q : BitVec 64} {T : Nat}
     (evm : EvmVkAccount K vE S q T name) :
     Done cfg be s s' e K Z door gE gP vE vP S q T batch name := by
-  obtain ⟨fresh, ev, l, written, l', ew, el, _, _, hs⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
+  obtain ⟨fresh, ev, l, written, l', ew, el, bal, _, hs⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
   obtain ⟨okE, nowE⟩ := legs_at _ el apart gE mE vE (SolanaSquared.writeAll_vk _ ew aE)
   obtain ⟨okP, nowP⟩ := legs_at _ el apart gP mP vP (SolanaSquared.writeAll_vk _ ew aP)
   have acc : s'.accounts = l' := by rw [hs]
@@ -981,19 +1152,51 @@ theorem atomic_svm_evm_pool5_exec_sound {cfg : Config} {be : Backend P} {s s' : 
   rw [kP] at okP
   have hx := checks.evm _ _ _ zk okE
   refine ⟨?_, ⟨checks.pool _ _ okP, acc ▸ nowP⟩, ⟨x, zk, hx, acc ▸ nowE, evm.after hx⟩, fun a => ?_, ?_⟩
-  · rcases ev with ev | ev
-    · exact .inl ev
-    · refine .inr ?_
-      cases he : e.evidence with
-      | bytecode p => rw [he] at ev; exact .inl ⟨p, rfl, program _ ev⟩
-      | builtin p => rw [he] at ev; exact .inr (.inl ⟨p, rfl, ev⟩)
-      | ordered p => rw [he] at ev; exact .inr (.inr ⟨p, rfl, ev⟩)
+  · rw [← acc] at el
+    refine ⟨l, written, ew, el, bal, ?_⟩
+    by_cases empty : e.writes = []
+    · exact .inl empty
+    have ok := ev.resolve_left empty
+    refine .inr ⟨empty, ?_⟩
+    cases he : e.evidence with
+    | bytecode p =>
+      rw [he] at ok
+      obtain ⟨d, hd⟩ := program _ ok
+      obtain ⟨k, n, n', b, b', z, z', hb, ha, e1, e2⟩ := hd.accounts
+      exact .inl ⟨p, rfl, ok, d, b, b', hd, svm_debit ew el hd hb ha e1 e2⟩
+    | builtin p => rw [he] at ok; exact .inr (.inl ⟨p, rfl, ok⟩)
+    | ordered p =>
+      rw [he] at ok
+      exact .inr (.inr ⟨p, rfl, ok, SolanaSquared.ordered_in_turn (SolanaSquared.exec_clears h).2 empty he⟩)
   · have c := SolanaSquared.apply_conserves h a
     have v : net s'.vault a = net s.vault a - net (amounts e.exits) a := by
       rw [hs]; simp only [SolanaSquared.net_adjust, SolanaSquared.net_neg]; omega
     omega
   · rw [hs]
     exact ⟨by simpa using fresh, List.mem_cons_self ..⟩
+
+/-- With bytecode evidence and nonempty writes, the kernel checked and applied
+a transfer of the payer's balance on top of the two account proofs. -/
+theorem atomic_svm_evm_pool5_exec_sound {cfg : Config} {be : Backend P} {s s' : L2State} {e : Exec P} (h : SolanaSquared.apply cfg be s (.exec e) = some s')
+    {K : Terms} {Z : PoolTerms} {door : Digest} {batch : P → Option EvmLeg} {name : Digest → Digest}
+    (checks : Checks be K Z batch name) (program : ChecksRun be s e K door) (apart : (e.legs.map (·.key)).Nodup)
+    {gE gP : Leg P} {x : EvmLeg} (zk : batch gE.proof = some x) (mE : gE ∈ e.legs)
+    (mP : gP ∈ e.legs) {vE vP : VkAccount} (aE : SolanaSquared.get gE.key s.accounts = some (.vk vE))
+    (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP)) (kP : vP.vk = Z.vk) {S : State} {q : BitVec 64} {T : Nat}
+    (evm : EvmVkAccount K vE S q T name) {p : P} (ran : e.evidence = .bytecode p)
+    (writes : e.writes ≠ []) :
+    Done cfg be s s' e K Z door gE gP vE vP S q T batch name ∧
+      be.bytecode (SolanaSquared.statementOf s e) p = true ∧
+      ∃ d b b', SvmRan K door (SolanaSquared.statementOf s e) d ∧ SvmDebit K s s' e d b b' := by
+  have result := atomic_exec_sound h checks program apart zk mE mP aE aP kP evm
+  obtain ⟨_, _, _, _, _, branches⟩ := result.svm
+  obtain ⟨_, alternatives⟩ := branches.resolve_left writes
+  refine ⟨result, ?_⟩
+  rcases alternatives with ⟨p', hp, ok, run⟩ | ⟨p', hp, _⟩ | ⟨p', hp, _⟩
+  · obtain rfl := SolanaSquared.Evidence.bytecode.inj (ran.symm.trans hp)
+    exact ⟨ok, run⟩
+  · cases ran.symm.trans hp
+  · cases ran.symm.trans hp
 
 theorem out_toInt {x : BitVec 64} (h : 0 < x.toNat) (h' : x.toNat < 2 ^ 63) : (-x).toInt = -(x.toNat : Int) := by
   rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_neg, Nat.mod_eq_of_lt (by omega)]
@@ -1007,17 +1210,30 @@ theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e :
     (checks : Checks be K Z batch name) (program : ChecksRun be s e K door) {gE gP : Leg P}
     {x : EvmLeg} (zk : batch gE.proof = some x) (legs : e.legs = [gE, gP]) (apart : gE.key ≠ gP.key)
     {vE vP : VkAccount} (aE : SolanaSquared.get gE.key s.accounts = some (.vk vE)) (aP : SolanaSquared.get gP.key s.accounts = some (.vk vP))
-    (kE : vE.vk = name K.vk) (kP : vP.vk = Z.vk) (one : Z.asset = K.asset) (token : K.asset ≠ native) {p : P} (ran : e.evidence = .bytecode p)
+    {S : State} {q : BitVec 64} {T : Nat} (evm : EvmVkAccount K vE S q T name)
+    (kP : vP.vk = Z.vk) (one : Z.asset = K.asset) (token : K.asset ≠ native) {p : P} (ran : e.evidence = .bytecode p)
     (writes : e.writes ≠ []) :
     ∃ (d : ByteArray) (y : PoolLeg) (b b' : Nat) (up : BitVec 64), SvmRan K door (SolanaSquared.statementOf s e) d ∧
       EvmShown K (vE.states e.tx s.slot gE) x name ∧ PoolShown Z (vP.states e.tx s.slot gP) y ∧ b' ≤ b ∧ K.unit * (b - b') = u256At d 31152 ∧
+      SvmDebit K s s' e d b b' ∧ gE.deltas = [⟨K.asset, up⟩] ∧
+      SolanaSquared.get gE.key s'.accounts = some (.vk (vE.after gE)) ∧
+      net (vE.after gE).port K.asset = net vE.port K.asset + up.toInt ∧
       flowOf K.slot x.transfers = K.unit * up.toInt ∧
-      (b - b' : Int) + y.out.toNat = up.toInt + net (amounts e.exits) K.asset := by
-  obtain ⟨_, ev, l, written, l', ew, el, bal, _, _⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
+      (b - b' : Int) + y.out.toNat = up.toInt + net (amounts e.exits) K.asset ∧
+      (Broken K x S q name ∨
+        let S' := runs K.token x.transfers S
+        Batch (tokenStore S K.token) x.transfers (tokenStore S' K.token) ∧
+        EvmVkAccount K (vE.after gE) S' (q + 1#64) T name ∧
+        ((tokenStore S' K.token K.slot).toNat : Int) =
+          (tokenStore S K.token K.slot).toNat - K.unit * up.toInt ∧
+        (net (amounts e.exits) K.asset ≤ (b - b' : Int) + y.out.toNat →
+          0 ≤ up.toInt ∧ (tokenStore S' K.token K.slot).toNat + K.unit * up.toInt.toNat =
+            (tokenStore S K.token K.slot).toNat)) := by
+  obtain ⟨_, ev, l, written, l', ew, el, bal, _, hs⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
   have nd : (e.legs.map (·.key)).Nodup := by rw [legs]; simp [apart]
-  obtain ⟨okE, _⟩ := legs_at _ el nd gE (by rw [legs]; simp) vE (SolanaSquared.writeAll_vk _ ew aE)
+  obtain ⟨okE, nowE⟩ := legs_at _ el nd gE (by rw [legs]; simp) vE (SolanaSquared.writeAll_vk _ ew aE)
   obtain ⟨okP, _⟩ := legs_at _ el nd gP (by rw [legs]; simp) vP (SolanaSquared.writeAll_vk _ ew aP)
-  rw [kE] at okE
+  rw [evm.key] at okE
   rw [kP] at okP
   have hx := checks.evm _ _ _ zk okE
   obtain ⟨y, hy⟩ := checks.pool _ _ okP
@@ -1029,7 +1245,10 @@ theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e :
   obtain ⟨up, dE, flow, _⟩ := hx.moved
   have dE : gE.deltas = [⟨K.asset, up⟩] := dE
   have dP : gP.deltas = [⟨Z.asset, -y.out⟩] := hy.deltas
-  refine ⟨d, y, b, b', up, hd, hx, hy, le, paid, flow.symm, ?_⟩
+  have acc : s'.accounts = l' := by rw [hs]
+  have port : net (vE.after gE).port K.asset = net vE.port K.asset + up.toInt := by
+    simp only [VkAccount.after, SolanaSquared.net_adjust, dE, ofDeltas, List.map_cons, List.map_nil, net, ite_true, Int.add_zero]
+  have debit := svm_debit ew (acc ▸ el) hd hb ha e1 e2
   have ha : e.writes = [(k, .svm n' (some (K.asset, b')) z')] := ha
   have hb : e.writes.map (fun w => (w.1, SolanaSquared.get w.1 s.accounts)) = [(k, some (.svm n (some (K.asset, b)) z))] := hb
   rw [ha] at hb ew
@@ -1053,7 +1272,17 @@ theorem atomic_to_the_unit {cfg : Config} {be : Backend P} {s s' : L2State} {e :
   have o := out_toInt hy.small.1 hy.small.2
   simp only [SolanaSquared.flow, legs, List.flatMap_cons, List.flatMap_nil, List.append_nil, SolanaSquared.net_append, hw, dE, dP, one, ofDeltas,
     List.map_cons, List.map_nil, net, ite_true, Ne.symm token, ite_false, o] at t
-  omega
+  have funds : (b - b' : Int) + y.out.toNat = up.toInt + net (amounts e.exits) K.asset := by omega
+  refine ⟨d, y, b, b', up, hd, hx, hy, le, paid, debit, dE, acc ▸ nowE, port, flow.symm, funds, ?_⟩
+  rcases evm.after hx with bad | ⟨run, next⟩
+  · exact .inl bad
+  have delta := (batch_moves run evm.backed.within K.slot).2
+  rw [← flow] at delta
+  refine .inr ⟨run, next, delta, fun funded => ?_⟩
+  have pos : 0 ≤ up.toInt := by omega
+  have units : ((K.unit * up.toInt.toNat : Nat) : Int) = K.unit * up.toInt := by
+    rw [Int.natCast_mul, Int.toNat_of_nonneg pos]
+  exact ⟨pos, by omega⟩
 
 /-- **One side refused and nothing is done.** The kernel answers with a state or with none, and with none the ledger is as it was. It is none when: the
 evidence for Solana's writes is refused; or the proof of any leg is, on the account as it was; or a leg would leave its account short of an asset; or the
@@ -1092,6 +1321,7 @@ structure Leaving where
   codeHash : Raw
   storage : Node
   holder : Address
+  destination : Digest
   value : Nat
 
 def Leaving.slot (x : Leaving) : U256 := balanceSlot x.holder.toU256
@@ -1110,6 +1340,7 @@ structure LeavingShown (K : Terms) (frozen to : Digest) (x : Leaving) : Prop whe
   storage : Wf true x.storage ∧ x.storage.isStub = false
   word : x.storage.get (slotKey x.slot.toNat) = some (cell x.value) ∧ x.value < 2 ^ 256
   other : x.slot ≠ K.slot
+  payee : x.destination = to
   signed : SignedBy (K.exitMessage frozen to x.value) x.holder
 
 /-- What is hashed with Keccak-256 when a showing is read against the state `S`. -/
@@ -1173,8 +1404,8 @@ theorem holder_can_show {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} 
   have w2 := canonRoot_wf hT'.1 (by decide) (storageTrie_vals hT')
   have h1 := storageTrie_get_in nb hT' (x := balanceSlot holder.toU256) (List.mem_cons_self ..) fun y hy => inS y (token_slots a.runs_weth y hy)
   refine ⟨⟨q, pathOf (stateTrie S) (addrKey K.token), (S.get K.token).nonce.toNat, (S.get K.token).balance.toNat,
-    kec (S.get K.token).code.data.toList, pathOf T' (slotKey (balanceSlot holder.toU256).toNat), holder,
-    (tokenStore S K.token (balanceSlot holder.toU256)).toNat⟩, ⟨?_, ?_, ?_, ?_, ?_, ?_, other, signed⟩, rfl, rfl⟩
+    kec (S.get K.token).code.data.toList, pathOf T' (slotKey (balanceSlot holder.toU256).toNat), holder, to,
+    (tokenStore S K.token (balanceSlot holder.toU256)).toNat⟩, ⟨?_, ?_, ?_, ?_, ?_, ?_, other, rfl, signed⟩, rfl, rfl⟩
   · rw [pathOf_root w1]; exact a.opens
   · exact ⟨pathOf_wf w1 _, pathOf_open w1 _⟩
   · rw [pathOf_get w1, hu, pathOf_root w2, hrT]
@@ -1186,10 +1417,17 @@ theorem holder_can_show {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} 
 structure Left where
   marks : List U256
   paid : Nat
+  credit : Digest → Nat
+
+def Left.pay (F : Left) (x : Leaving) (amount : Nat) : Left :=
+  ⟨x.slot :: F.marks, F.paid + amount,
+    fun recipient => if recipient = x.destination then F.credit recipient + amount else F.credit recipient⟩
 
 /-- The vault pays a holder its balance once, in whole units of the asset, out of the account's port. -/
 def takes (K : Terms) (port : Nat) (F : Left) (x : Leaving) : Option Left :=
-  if x.slot ∉ F.marks ∧ F.paid + x.value / K.unit ≤ port then some ⟨x.slot :: F.marks, F.paid + x.value / K.unit⟩ else none
+  if x.slot ∉ F.marks ∧ K.unit ∣ x.value ∧ F.paid + x.value / K.unit ≤ port then
+    some (F.pay x (x.value / K.unit))
+  else none
 
 def leaveAll (K : Terms) (port : Nat) : Left → List Leaving → Option Left
   | F, [] => some F
@@ -1197,11 +1435,12 @@ def leaveAll (K : Terms) (port : Nat) : Left → List Leaving → Option Left
 
 /-- The holders who left: each once, none the reserve, and paid together no more than they had. -/
 def Behind (K : Terms) (S : State) (F : Left) : Prop :=
-  ∃ hs : List Address, F.marks = slotsOf hs ∧ (slotsOf hs).Nodup ∧ K.slot ∉ slotsOf hs ∧ K.unit * F.paid ≤ sumOf (tokenStore S K.token) (slotsOf hs)
+  ∃ hs : List Address, F.marks = slotsOf hs ∧ (slotsOf hs).Nodup ∧ K.slot ∉ slotsOf hs ∧ K.unit * F.paid = sumOf (tokenStore S K.token) (slotsOf hs)
 
 /-- **The vault can pay whoever comes next.** After any holders left, the port has what one more is owed. -/
 theorem takes_next {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T) (has : net v.port K.asset ≤ port)
-    {F : Left} (b : Behind K S F) {x : Leaving} (other : x.slot ≠ K.slot) (bal : x.value = (tokenStore S K.token x.slot).toNat) (new : x.slot ∉ F.marks) :
+    {F : Left} (b : Behind K S F) {x : Leaving} (other : x.slot ≠ K.slot) (bal : x.value = (tokenStore S K.token x.slot).toNat) (new : x.slot ∉ F.marks)
+    (whole : K.unit ∣ x.value) :
     ∃ G, takes K port F x = some G ∧ Behind K S G := by
   obtain ⟨hs, hm, nd, away, paid⟩ := b
   have nd' : (slotsOf (x.holder :: hs)).Nodup := by
@@ -1213,22 +1452,33 @@ theorem takes_next {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T po
   have total : sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) = x.value + sumOf (tokenStore S K.token) (slotsOf hs) := by
     rw [bal]; rfl
   have mono : (K.unit : Int) * net v.port K.asset ≤ K.unit * port := Int.mul_le_mul_of_nonneg_left has (Int.natCast_nonneg _)
-  have div := Nat.mul_div_le x.value K.unit
-  have step : K.unit * (F.paid + x.value / K.unit) ≤ sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) := by
+  have div := Nat.mul_div_cancel' whole
+  have step : K.unit * (F.paid + x.value / K.unit) = sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) := by
     rw [Nat.mul_add, total]; omega
   have fits : F.paid + x.value / K.unit ≤ port := by
-    refine Nat.le_of_mul_le_mul_left (Nat.le_trans step ?_) K.unit_pos
+    refine Nat.le_of_mul_le_mul_left (Nat.le_trans step.le ?_) K.unit_pos
     have : ((sumOf (tokenStore S K.token) (slotsOf (x.holder :: hs)) : Nat) : Int) ≤ ((K.unit * port : Nat) : Int) := by
       rw [Int.natCast_mul]; exact Int.le_trans cover mono
     exact Int.ofNat_le.1 this
-  exact ⟨_, ite_eq_left ⟨new, fits⟩, x.holder :: hs, by rw [hm]; rfl, nd', away', step⟩
+  exact ⟨_, ite_eq_left ⟨new, whole, fits⟩, x.holder :: hs, by simp only [Left.pay, hm]; rfl, nd', away', step⟩
 
 theorem takes_some {K : Terms} {port : Nat} {F G : Left} {x : Leaving} (h : takes K port F x = some G) :
-    x.slot ∉ F.marks ∧ G = ⟨x.slot :: F.marks, F.paid + x.value / K.unit⟩ := by
+    x.slot ∉ F.marks ∧ K.unit ∣ x.value ∧ G = F.pay x (x.value / K.unit) := by
   unfold takes at h
   split at h
-  · rename_i c; exact ⟨c.1, (Option.some.inj h).symm⟩
+  · rename_i c; exact ⟨c.1, c.2.1, (Option.some.inj h).symm⟩
   · cases h
+
+/-- The new credit goes only to the signed recipient and accounts for the whole balance. -/
+theorem takes_credit {K : Terms} {port : Nat} {F G : Left} {x : Leaving} {frozen to : Digest}
+    (shown : LeavingShown K frozen to x) (t : takes K port F x = some G) :
+    G.paid = F.paid + x.value / K.unit ∧ G.credit to = F.credit to + x.value / K.unit ∧
+    K.unit * (G.credit to - F.credit to) = x.value ∧
+    ∀ other, other ≠ to → G.credit other = F.credit other := by
+  obtain ⟨_, whole, rfl⟩ := takes_some t
+  simp [Left.pay, shown.payee, Nat.mul_div_cancel' whole]
+  intro other ne
+  simp [ne]
 
 theorem leaveAll_behind {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T)
     (has : net v.port K.asset ≤ port) : ∀ (xs : List Leaving) {F G : Left}, (∀ x ∈ xs, ∃ to, LeavingShown K v.commitment to x) → Behind K S F →
@@ -1241,7 +1491,7 @@ theorem leaveAll_behind {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} 
     rcases leaving_is_the_balance a sh with bal | br
     rotate_left
     · exact .inr ⟨x, List.mem_cons_self .., br⟩
-    obtain ⟨G', t', b'⟩ := takes_next a has b sh.other bal (takes_some t).1
+    obtain ⟨G', t', b'⟩ := takes_next a has b sh.other bal (takes_some t).1 (takes_some t).2.1
     obtain rfl := Option.some.inj (t.symm.trans t')
     exact (leaveAll_behind a has xs (fun y m => shown y (List.mem_cons_of_mem _ m)) b' h).imp_right
       fun ⟨y, m, br⟩ => ⟨y, List.mem_cons_of_mem _ m, br⟩
@@ -1251,15 +1501,20 @@ before, a holder who has not makes a showing of its balance from the state and i
 at inputs of a showing that the vault took or at the state's own. The state is what a holder needs beside its key: who has two paths of it has enough. -/
 theorem holder_leaves_alone {K : Terms} {v : VkAccount} {S : State} {q : BitVec 64} {T port : Nat} (a : EvmVkAccount K v S q T)
     (has : net v.port K.asset ≤ port) {before : List Leaving} (shown : ∀ x ∈ before, ∃ to, LeavingShown K v.commitment to x) {F : Left}
-    (left : leaveAll K port ⟨[], 0⟩ before = some F) {to : Digest} {holder : Address} (other : balanceSlot holder.toU256 ≠ K.slot)
+    (left : leaveAll K port ⟨[], 0, fun _ => 0⟩ before = some F) {to : Digest} {holder : Address} (other : balanceSlot holder.toU256 ≠ K.slot)
     (stays : balanceSlot holder.toU256 ∉ F.marks)
+    (whole : K.unit ∣ (tokenStore S K.token (balanceSlot holder.toU256)).toNat)
     (signed : SignedBy (K.exitMessage v.commitment to (tokenStore S K.token (balanceSlot holder.toU256)).toNat) holder) :
-    (∃ x G, LeavingShown K v.commitment to x ∧ x.holder = holder ∧ takes K port F x = some G ∧
-      G.paid = F.paid + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit) ∨
+    (∃ x G, LeavingShown K v.commitment to x ∧ x.holder = holder ∧ x.destination = to ∧
+      x.value = (tokenStore S K.token (balanceSlot holder.toU256)).toNat ∧
+      takes K port F x = some G ∧ Behind K S G ∧ G.marks = balanceSlot holder.toU256 :: F.marks ∧
+      G.paid = F.paid + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit ∧
+      G.credit to = F.credit to + (tokenStore S K.token (balanceSlot holder.toU256)).toNat / K.unit ∧
+      K.unit * (G.credit to - F.credit to) = (tokenStore S K.token (balanceSlot holder.toU256)).toNat ∧
+      ∀ other, other ≠ to → G.credit other = F.credit other) ∨
     (∃ x ∈ before, LeaveBroken K S q x) ∨ Clash ((balanceSlot holder.toU256).toBytes :: stateBytes S) := by
-  have none_left : Behind K S ⟨[], 0⟩ := ⟨[], rfl, List.nodup_nil, List.not_mem_nil, by
-    show K.unit * 0 ≤ _
-    rw [Nat.mul_zero]; exact Nat.zero_le _⟩
+  have none_left : Behind K S ⟨[], 0, fun _ => 0⟩ :=
+    ⟨[], rfl, List.nodup_nil, List.not_mem_nil, Nat.mul_zero _⟩
   rcases leaveAll_behind a has before shown none_left left with b | br
   rotate_left
   · exact .inr (.inl br)
@@ -1267,8 +1522,13 @@ theorem holder_leaves_alone {K : Terms} {v : VkAccount} {S : State} {q : BitVec 
   rotate_left
   · exact .inr (.inr c)
   have at_ : x.slot = balanceSlot holder.toU256 := by unfold Leaving.slot; rw [who]
-  obtain ⟨G, t, _⟩ := takes_next a has b (at_ ▸ other) (at_ ▸ val) (at_ ▸ stays)
-  exact .inl ⟨x, G, sh, who, t, by rw [(takes_some t).2, val]⟩
+  obtain ⟨G, t, safe⟩ := takes_next a has b (at_ ▸ other) (at_ ▸ val) (at_ ▸ stays) (val.symm ▸ whole)
+  have payment := takes_credit sh t
+  rw [val] at payment
+  have marks : G.marks = balanceSlot holder.toU256 :: F.marks := by
+    rw [(takes_some t).2.2, ← at_]
+    rfl
+  exact .inl ⟨x, G, sh, who, sh.payee, val, t, safe, marks, payment⟩
 
 theorem leaveAll_marks {K : Terms} {port : Nat} : ∀ (xs : List Leaving) {F G : Left}, leaveAll K port F xs = some G → ∀ y ∈ F.marks, y ∈ G.marks
   | [], _, _, h => by obtain rfl := Option.some.inj h; exact fun _ m => m
@@ -1277,13 +1537,13 @@ theorem leaveAll_marks {K : Terms} {port : Nat} : ∀ (xs : List Leaving) {F G :
     obtain ⟨F₁, t, h⟩ := h
     intro y m
     refine leaveAll_marks xs h y ?_
-    rw [(takes_some t).2]; exact List.mem_cons_of_mem _ m
+    rw [(takes_some t).2.2]; exact List.mem_cons_of_mem _ m
 
 /-- **No balance leaves twice**, whatever the vault took in between. -/
 theorem no_balance_leaves_twice {K : Terms} {port : Nat} {F G H : Left} {x y : Leaving} (t : takes K port F x = some G) {xs : List Leaving}
     (more : leaveAll K port G xs = some H) (again : y.slot = x.slot) : takes K port H y = none := by
   have here : x.slot ∈ G.marks := by
-    rw [(takes_some t).2]
+    rw [(takes_some t).2.2]
     exact List.mem_cons_self
   have m : y.slot ∈ H.marks := by
     rw [again]
@@ -1448,7 +1708,7 @@ theorem tx_refused (kE kP c c' p p' : Digest) :
 
 /-- **The three sides in one transaction.** With the account's own key and the commitments of its states before and after: the kernel takes the transaction,
 the run on Solana's side is a run, the transfer on Ethereum's side runs the token's bytes, and the account after is again one whose holders are backed, now by
-60. With any one side off by a unit the kernel does nothing. -/
+60. The pool side records a 53-unit ledger debit in the example backend. With any one side off by a unit the kernel does nothing. -/
 theorem atomic_three_substrate_witness (kP p p' : Digest) :
     let c := K.commit (rootOf (stateTrie S)) 0#64
     let c' := K.commit (rootOf (stateTrie (runs K.token ts S))) 1#64
@@ -1457,6 +1717,7 @@ theorem atomic_three_substrate_witness (kP p p' : Digest) :
     let s' := ledger' K.vk kP c' p'
     SolanaSquared.apply cfg be s (.exec (tx 93 60#64 (-53#64) c' p')) = some s' ∧
       SvmRan K evmKey (SolanaSquared.statementOf s (tx 93 60#64 (-53#64) c' p')) sampleInput ∧
+      SvmDebit K s s' (tx 93 60#64 (-53#64) c' p') sampleInput 100 93 ∧
       Batch (tokenStore S K.token) ts (tokenStore (runs K.token ts S) K.token) ∧
       EvmVkAccount K account S 0#64 1000 ∧ SolanaSquared.get evmKey s.accounts = some (.vk account) ∧
       (∃ v, SolanaSquared.get evmKey s'.accounts = some (.vk v) ∧ EvmVkAccount K v (runs K.token ts S) 1#64 1000) ∧
@@ -1470,9 +1731,13 @@ theorem atomic_three_substrate_witness (kP p p' : Digest) :
   obtain ⟨hB, hflow⟩ := ts_ran
   obtain ⟨w, e⟩ := batch_moves hB account_is.backed.within K.slot
   rw [hflow, S_store_reserve] at e
-  refine ⟨run, ⟨r2, r1, r3.trans (by decide +kernel), payer, 50, 45, 100, 93, 0#400, 0#400, ?_, rfl, r4, r5⟩, hB, account_is, ?_,
+  have ran : SvmRan K evmKey (SolanaSquared.statementOf s (tx 93 60#64 (-53#64) c' p')) sampleInput :=
+    ⟨r2, r1, r3.trans (by decide +kernel), payer, 50, 45, 100, 93, 0#400, 0#400,
+      by simp [SolanaSquared.statementOf, tx, s, ledger, SolanaSquared.get]; rfl, rfl, r4, r5⟩
+  refine ⟨run, ran, ⟨payer, 50, 45, 0#400, 0#400, ?_, rfl, ?_, r4, r5, svm_pays ran r4 r5⟩, hB, account_is, ?_,
     ⟨⟨K.vk, none, c', [(7#64, 60)], 1⟩, ?_, rfl, rfl, noEmpty_runs _ _ S S_present account_is.runs_weth, ?_, w, ?_⟩, fun a => ?_, tx_refused ..⟩
-  · simp [SolanaSquared.statementOf, tx, s, ledger, SolanaSquared.get]; rfl
+  · simp [s, ledger, SolanaSquared.get]; rfl
+  · simp [s', ledger', SolanaSquared.get, payer, evmKey, poolKey]; rfl
   · simp [s, ledger, SolanaSquared.get, payer, evmKey]; rfl
   · simp [s', ledger', SolanaSquared.get, payer, evmKey]
   · show ((run1 K.token S _).get K.token).code = code
@@ -1487,11 +1752,14 @@ theorem atomic_three_substrate_witness (kP p p' : Digest) :
 
 end Example
 
+#assert_std_axioms debit_toNat sum_debit move_le sum_move_le Within.move move_reserve pieces_length pieces_inj chunk_length batchLen_le
+  aside_empty aside_map_getD pathOfKids_length pathOfKids_getD wf_refl wf_opened aside_refines aside_wf pathOf_open address_length
+  out_toInt token_present token_slots leaveAll_marks Example.S_token Example.S_store_reserve Example.S_store_other Example.S_present Example.holder_apart
 #assert_std_axioms batch_moves Backed.holders backed_at_first digestOf_inj read_is_proved pathOf_refines pathOf_wf pathOf_get pathOf_root opening_inj
   stepName_spec named_commit_inj commit_inj message_inj admitWeth9_iff admitWeth9_emitted admitWeth9_mismatch no_batch_without_pin EvmShown.provenance
   evm_leg_runs EvmVkAccount.after EvmVkAccount.after_step
-  pool_leg_pays gated_note_is_a_credential_holders svm_pays legs_at legs_solvent
-  atomic_svm_evm_pool5_exec_sound atomic_to_the_unit one_refused_none_done leaving_is_the_balance holder_can_show takes_next leaveAll_behind
+  pool_leg_pays gate_port gate_owner gated_note_is_a_credential_holders svm_pays svm_debit legs_at legs_solvent
+  atomic_exec_sound atomic_svm_evm_pool5_exec_sound atomic_to_the_unit one_refused_none_done leaving_is_the_balance holder_can_show takes_next takes_some takes_credit leaveAll_behind
   holder_leaves_alone no_balance_leaves_twice Example.svm_ran Example.ts_ran Example.account_is Example.tx_runs Example.tx_refused
   Example.atomic_three_substrate_witness
 
