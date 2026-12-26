@@ -192,3 +192,20 @@ fn an_account_with_another_asset_is_no_buyer() {
     assert!(has_room_for(&has(vec![(NATIVE, 5), (7, 1)]), 7).is_ok());
     assert!(has_room_for(&has(vec![(NATIVE, 5), (8, 1)]), 7).unwrap_err().contains("another asset"));
 }
+
+/// The orders are the last that comes into a batch. Where its proof has no room for them the pool does not trade, for a batch that no proof takes would never settle; with room the same order is filled.
+#[test]
+fn orders_that_the_proof_has_no_room_for_do_not_trade() {
+    let mut s = Street::new();
+    let nothing = s.t.batch(&[], vec![], &[]);
+    let room = || Some(SemTileCounts::of(&nothing.tape.run().unwrap()));
+    let was = (s.t.sequencer.room.take(), s.t.member.room.take());
+    (s.t.sequencer.room, s.t.member.room) = (room(), room());
+    let (tokens, had, order) = (s.t.state.proved_pool.unwrap().tokens, s.has(0), s.order(0, false, SOL, 1));
+    let a = s.t.batch(&[], vec![order.clone()], &[]);
+    assert!(a.results[0].as_ref().unwrap_err().contains(NO_ROOM), "{:?}", a.results);
+    assert_eq!((s.t.state.proved_pool.unwrap().tokens, s.has(0)), (tokens, had));
+    s.t.member.has_room(&a.batch, vec![]).unwrap();
+    (s.t.sequencer.room, s.t.member.room) = was;
+    assert!(s.t.batch(&[], vec![order], &[]).results[0].is_ok());
+}

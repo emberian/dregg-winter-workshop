@@ -4046,17 +4046,20 @@ impl Draft {
         Ok(())
     }
 
-    /// Check an action, committing any immediate moves only once every check passes.
-    fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
-        if !records_of(&item.action).iter().all(|r| r.sized()) {
+    /// What is asked of every action before it is read, whether it comes in the open or an envelope held it.
+    fn may_take(&self, env: &Env, a: &MempoolAction) -> Result<(), String> {
+        if !records_of(a).iter().all(|r| r.sized()) {
             return Err("a note's record of another size than one has".into());
         }
-        for k in touches(env, &item.action) {
-            if self.held.contains(&k) {
-                return Err("the account already moves in this batch: send it for the next".into());
-            }
+        if touches(env, a).iter().any(|k| self.held.contains(k)) {
+            return Err("the account already moves in this batch: send it for the next".into());
         }
-        env.trades_here(&item.action)?;
+        env.trades_here(a)
+    }
+
+    /// Check an action, committing any immediate moves only once every check passes.
+    fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
+        self.may_take(env, &item.action)?;
         match &item.action {
             MempoolAction::FlowCurveOrder { .. } => match self.flow_order(env, &item.action, Some(self.items.len())) {
                 // One that waited and is good no more leaves the window by this batch.
@@ -4704,11 +4707,16 @@ impl Draft {
     }
 
     /// The trades with each of the other venues, a transaction each. One venue's failure is its own.
-    fn trade_venues(&mut self, env: &Env, prove: bool) {
+    fn trade_venues(&mut self, env: &mut Env, prove: bool) {
         let mut by: BTreeMap<Root, Vec<markets::Trade>> = BTreeMap::new();
         std::mem::take(&mut self.venues).into_iter().for_each(|t| by.entry(t.venue()).or_default().push(t));
         for (venue, trades) in by {
-            match self.w.try_append(|w| markets::trade(env, w, venue, &trades, prove)) {
+            let traded = self.w.try_append(|w| {
+                let told = markets::trade(env, w, venue, &trades, prove)?;
+                env.unnoted(|env| w.fits(env))?;
+                Ok(told)
+            });
+            match traded {
                 Ok(told) => {
                     for (i, v) in told {
                         if let Some(slot) = self.results.get_mut(i) {
@@ -4852,12 +4860,7 @@ impl Draft {
                 return Err("more trace bits than it paid for".into());
             }
         }
-        env.trades_here(&a)?;
-        for k in touches(env, &a) {
-            if self.held.contains(&k) {
-                return Err("the account already moves in this batch".into());
-            }
-        }
+        self.may_take(env, &a)?;
         match &a {
             // The seats sum the orders of the inputs that they sealed, and what an envelope holds is in none of those.
             MempoolAction::FlowCurveOrder { .. } => Err("an order of the flow curve in an envelope: it is encrypted as it is, so send it by itself".into()),
@@ -5224,7 +5227,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
 
     // (4) FlowCurve homomorphic `AggregateExcessDemand` reconstruction + venue clearing (`DarkLadder` / `ScoringDealer` / AMM)
     let rollback = (!d.swaps.is_empty() || !d.trades.is_empty()).then(|| (d.w.clone(), d.results.clone()));
-    if let Err(e) = d.net(env, public, prove) {
+    // The trades are the last that comes into the batch, and nothing looks at its room after them: they have to fit as every action does, for a batch that no proof takes never settles.
+    let netted = d.net(env, public, prove).and_then(|()| if rollback.is_some() { env.unnoted(|env| d.w.fits(env)) } else { Ok(()) });
+    if let Err(e) = netted {
         let Some((w, results)) = rollback else { return Err(e) };
         (d.w, d.results) = (w, results);
         for idx in d.swaps.iter().filter_map(|s| s.item).chain(d.trades.iter().filter_map(|t| t.item)) {
@@ -5404,6 +5409,7 @@ mod tests {
     mod naming;
     mod doors_tests;
     mod flow_orders_tests;
+    mod locked_tests;
     mod proved_tests;
     mod work_parity;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
