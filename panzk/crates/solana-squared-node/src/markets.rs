@@ -19,6 +19,8 @@
 //! somebody else with orders of its own ([`house_next`]): they are signed and settled as everybody's are. It also gives test money, once an account, from a purse that
 //! nothing else is paid from ([`MarketsEnv::gives`]).
 
+#[path = "cohort_genesis.rs"]
+pub(crate) mod cohort;
 pub mod gauge;
 pub mod ranges;
 #[cfg(test)]
@@ -100,6 +102,9 @@ fn default_dark_ladder_lot_size() -> u64 {
 /// Where the venues are, and what they began with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketsConfig {
+    /// Only a disposable rich rehearsal locks test tokens for a founding LP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_mint_hex: Option<String>,
     pub clmm_address_hex: String,
     pub book_address_hex: String,
     pub hall_address_hex: String,
@@ -141,6 +146,7 @@ impl MarketsConfig {
     pub fn standard(asset: u64, price: [u64; 2], house: [u8; 32]) -> Self {
         let at = |n: u8| hex::encode([n; 32]);
         MarketsConfig {
+            cohort_mint_hex: None,
             clmm_address_hex: at(0xd1),
             book_address_hex: at(0xd2),
             hall_address_hex: at(0xd3),
@@ -199,6 +205,9 @@ impl MarketsConfig {
             (address_of(&holding(&house, GIFTS)), self.gift_lamports),
         ];
         out.extend(claims::deposits(clmm, &pins, &self.claims)?);
+        if let Some(g) = self.cohort()? {
+            out.extend(g.cash);
+        }
         Ok(out)
     }
 
@@ -530,7 +539,7 @@ impl Markets {
             dark_ladder: c.dark_ladder()?,
             dark_ladder_last: None,
             polytope_covers: vec![],
-            venues: BTreeMap::new(),
+            venues: c.cohort()?.into_iter().map(|g| (short(&g.venue.key.home()), std::sync::Arc::new(g.venue))).collect(),
             root_orders: vec![],
             root_last: None,
         })

@@ -483,12 +483,21 @@ impl NetworkManifest {
         /// Strangers whom the faucet can give a bond.
         const STRANGERS: u64 = 10_000;
         let of = |n: u64, times: u64| n.checked_mul(times).ok_or_else(|| "a stake that is too large".to_string());
-        if let Some(p) = &self.producers {
-            return p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake, BONDS)?))).collect();
-        }
-        let mut all = vec![(self.operator_pubkey()?, of(self.min_bond, BONDS)?)];
-        if !self.faucet_pubkey_hex.is_empty() {
-            all.push((decode_hex_exact("faucet_pubkey_hex", &self.faucet_pubkey_hex)?, of(self.min_bond, STRANGERS)?));
+        let mut all = if let Some(p) = &self.producers {
+            p.keys()?.into_iter().zip(&p.list).map(|(k, e)| Ok((k, of(e.stake, BONDS)?))).collect::<Result<Vec<_>, String>>()?
+        } else {
+            let mut all = vec![(self.operator_pubkey()?, of(self.min_bond, BONDS)?)];
+            if !self.faucet_pubkey_hex.is_empty() {
+                all.push((decode_hex_exact("faucet_pubkey_hex", &self.faucet_pubkey_hex)?, of(self.min_bond, STRANGERS)?));
+            }
+            all
+        };
+        // Carve the LP reserve out of the first operator's spare tokens.
+        // Its voting bond and the total supply stay the same.
+        if let Some((owner, amount)) = crate::markets::cohort::reserve(self)? {
+            let first = all.first_mut().ok_or("no operator")?;
+            first.1 = first.1.checked_sub(amount).filter(|n| *n >= self.min_bond).ok_or("not enough spare tokens for the demo LP")?;
+            all.push((owner, amount));
         }
         Ok(all)
     }

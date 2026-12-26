@@ -1278,6 +1278,12 @@ fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, fauce
 /// Make a cluster's secrets, its genesis and the configuration of each of its nodes. A directory that has a network keeps it: this never
 /// writes over keys.
 pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
+    generate_network(o, false)
+}
+
+/// Only a private rehearsal opts into founding accounts whose moves
+/// the proof vault cannot check. Its ordinary admission rules still apply.
+pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<GeneratedCluster, String> {
     // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
     let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
@@ -1500,8 +1506,10 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     // L1 is shown what private notes and their pool do where it checks proofs, and nobody shows it where it runs the batches itself. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
     let pool = has_pool.then_some(pool);
-    // The other markets' legs L1 cannot be shown yet, so they begin only where a committee checks them.
-    let markets = match pool.as_ref().filter(|p| !p.shown_to_l1) {
+    // A rich rehearsal also commits the opening books where they can only be quoted.
+    let markets = match pool.as_ref().filter(|p| rich || !p.shown_to_l1) {
+        Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?.rich(&mint)?),
+        None if rich => return Err("a rich rehearsal requires the pool".into()),
         Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)?),
         Some(p) => Some(MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)),
         None => None,
@@ -1511,7 +1519,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }
     let agent = (o.agent_lamports > 0).then(|| {
-        if o.execution != L1ExecutionKind::CommitteeFastPath || o.producers.is_empty() {
+        if !rich && (o.execution != L1ExecutionKind::CommitteeFastPath || o.producers.is_empty()) {
             return Err("an agent needs a committee that checks its moves, and producers whose blocks draw for its episodes".to_string());
         }
         // As many tokens as its lamports are worth at the pool's first price.
@@ -1520,7 +1528,12 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let agent = agent.transpose()?;
     accounts.extend(agent.as_ref().map(|a| a.account()).transpose()?);
     manifest.genesis_agent = agent;
-    let genesis = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).map_err(|e| format!("the genesis ledger: {e:?}"))?;
+    let mut registry = vec![panzk_zkvm::solana_squared::note_box::note_box_vk()];
+    if let Some(g) = markets.as_ref().map(|c| c.cohort()).transpose()?.flatten() {
+        accounts.extend(g.accounts);
+        registry.extend(g.registry);
+    }
+    let genesis = Ledger::genesis(accounts, &registry).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;

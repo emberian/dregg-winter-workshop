@@ -1220,7 +1220,12 @@ impl DeskState {
         };
         let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
-        let s = DeskState { agents: m.genesis_agent.iter().map(|g| g.first()).collect::<Result<_, _>>()?, ..s };
+        let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
+        let s = DeskState {
+            agents: m.genesis_agent.iter().map(|g| g.first()).collect::<Result<_, _>>()?,
+            kernel_contracts: cohort.into_iter().map(|g| g.contract).collect(),
+            ..s
+        };
         s.holds(env)?;
         Ok(s)
     }
