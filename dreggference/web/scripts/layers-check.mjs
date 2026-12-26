@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The child ledger and interchain demonstrations as a visitor uses them, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
 //   node scripts/layers-check.mjs http://127.0.0.1:8080 [directory for screenshots]
+import { optionalLine, refusals } from "./demo-checks.mjs";
 import { join } from "node:path";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 const [at, shots] = process.argv.slice(2);
 if (!at) throw new Error("Name the address of the app.");
 const browser = await chromium.launch(), page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-const errors = [];
+const errors = refusals(page);
 page.on("pageerror", e => errors.push(String(e)));
-page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+page.on("console", m => { if (m.type() === "error" && !optionalLine(m)) errors.push(m.text()); });
 const begun = Date.now(), say = what => console.log(((Date.now() - begun) / 1000).toFixed(1).padStart(6) + " s  " + what);
 const panel = title => page.getByRole("region", { name: title, exact: true });
 const press = async (p, name) => { await p.getByRole("button", { name, exact: true }).click(); };
@@ -41,7 +42,7 @@ try {
   await sees(trip, "Came home without the child's operator"); say("home without the operator");
   await shot("home");
 
-  if (await panel("Alice's ticket for Bo's coins").count()) {
+  {
     const swap = panel("Alice's ticket for Bo's coins");
     for (const [how, ends] of [["Both keep their word", "Alice took the 600 coins"], ["Bo walks away", "Alice has the ticket back"], ["One network lies", "Bo has the 600 coins back"]]) {
       await press(swap, how);
@@ -60,7 +61,7 @@ try {
     }
   }
 
-  await page.getByRole("link", { name: "Try an order from Ethereum" }).click();
+  await page.getByRole("link", { name: "simulate an atomic trade", exact: true }).click();
   const order = panel("Order from Ethereum");
   await order.getByLabel(/^Deposit/).fill("0.05");
   await press(order, "Make an order");
@@ -68,7 +69,7 @@ try {
   await sees(order, "Expire: refused by the vault program");
   await press(order, "Fill it");
   await sees(order, "Fill: recorded on Solana"); say("an order is filled");
-  await order.getByText("nothing yet").waitFor({ state: "detached", timeout: 60_000 }); say("its SOL is on Solana²");
+  await order.locator('dt:text-is("Arrived on Solana²") + dd').filter({ hasText: /^0\.05 SOL$/ }).waitFor({ timeout: 60_000 }); say("its SOL is on Solana²");
   await press(order, "Try to fill it again");
   await sees(order, "Fill: refused by the vault program"); say("once");
   await order.getByText("The calls to the escrow on Ethereum").click();
