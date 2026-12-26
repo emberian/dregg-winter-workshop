@@ -412,6 +412,7 @@ samasika-l1	dsig-solana-wire	lib	std	samasika::	light	-	-
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch	heavy	-	--nocapture
 ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	an_upgrade	heavy	-	--nocapture
 ssq14-step-book	panzk-zkvm	lib	-	solana_squared::step::tests::	light	-	-
+ssq14-step-book	panzk-zkvm	lib	-	solana_squared::batch::a_sparse_witness_preserves_the_state_header	light	-	-
 ssq27-orders	panzk-zkvm	lib	-	solana_squared::fission::	light	-	-
 ssq27-orders	panzk-zkvm	test:solana_squared_fission	-	orders_of a_pools	light	-	-
 ssq15-fold	panzk-zkvm	lib	-	staged_schedule	light	-	--nocapture
@@ -465,6 +466,7 @@ ssq-192	dsig-keccak-gkr	lib	-	tests:: power:: tail::	light	-	-
 ssq-192	dsig-slab	lib	-	adjacent_link::tests::the_link_runs_over_192_bits_as_over_320 keccak::sponge_tests::	light	-	-
 ssq-192	panzk-zkvm	lib	-	solana_squared::step::l1::tests::a_proof_is_of_its_batch_and_its_target sem_vm::tests::perm_chain_proves_and_refuses_lies_at_the_new_checks	light	-	-
 hiding-memory	dsig-binfield	lib	-	pcs::tests::a_code_made_by_parts_commits_and_opens_as_the_kept_one	light	-	-
+hiding-memory	dsig-binfield	lib	-	pcs::tests::chain_fibers_match_kept_parts_byte_for_byte	light	-	-
 hiding-memory	dsig-slab	lib	-	zk::tests::the_opening_makes_the_committed_words_again	light	-	-
 hiding-memory	panzk-zkvm	lib	-	pancake_weld::	light	-	-
 hiding-memory	panzk-zkvm	lib	-	proof_compiler::tests::half_a	heavy	-	-
@@ -606,6 +608,7 @@ liftwhir	dsig-whir	lib	-	lift::	light	-	-
 liftwhir	dsig-whir	lib	-	plans::tests::lift_rows_build	light	-	-
 liftwhir	bonsai-model	lib	-	four_russians_sumcheck::whir::tests	light	-	-
 shared-rounds	dsig-slab	lib	-	pointer_link::	light	-	-
+shared-rounds	dsig-slab	lib	-	slab::releasing_the_logical_table_preserves_the_opening	light	-	-
 settle-fast	dsig-solana-wire	lib	std	semvm::pieces:: semvm::last_proof::	light	-	-
 settle-fast	solana-squared-node	lib	-	l1::http_tests::	light	-	-
 basket-clearing	panzk-unimodular-clearing	lib	-	unimodular:: solver:: order:: account:: trie::	light	-	-
@@ -639,6 +642,7 @@ whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	below::tests:: ledger::tests::	light	-	-
 credentials	solana-squared-node	lib	-	doors::tests::	light	-	-
 child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
+child-ledgers	solana-squared-node	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
 child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture
 ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	-	light	-	--nocapture
