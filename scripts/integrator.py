@@ -1931,7 +1931,8 @@ def for_hbox(g):
 
 def only_hbox(g):
     """Of what forge cannot run, what no other machine of ours can: it needs the GPU, or data of hbox's /tank. The drivers of the GPU's crates are there too."""
-    return on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
+    data = [x for x in shlex.split(g["env"]) if "/tank/" in x and f"{LEAN}/src/" not in x]      # also a list of directories, of which another machine of ours has the second
+    return on_gpu(g["line"]) or bool(data) or "vulkan" in g["features"]
 
 
 RED_S = 3600                 # what is built apart, and seldom, is built again this soon while a gate of it is not green
@@ -2912,6 +2913,9 @@ def run():
         S["lean"] = {k: x for k, x in S["lean"].items() if k == "cargo:vulkan"}      # the rest is told by hbox, where the desk's machines bring what they built
     if GPU:
         S["emit"] = {}
+    if BOX or GPU:                                       # what the other of the two runs from now on is not told, queued or run here
+        for k in [k for k, x in S["gates"].items() for f in [x["line"].split("\t")] if len(f) < 8 or only_hbox({"line": x["line"], "env": f[6] if f[6] != "-" else "", "features": f[3]}) != GPU]:
+            del S["gates"][k]
     mine = [] if FORGE else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
     if mine:                                              # a pass the last loop did not live to record
         d = mine[-1]
