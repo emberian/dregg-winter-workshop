@@ -225,3 +225,27 @@ fn a_gate_without_a_verdict_lets_go() {
     send(&mut p, pay, vec![leg(at, &last, paid, out)]).unwrap();
     assert_eq!((lamports(&p, &at), lamports(&p, &RECIPIENT)), (0, cell.amount as i128));
 }
+
+/// Lean `kernel_fallback`: a message whose only account is the gate, which nobody signs, carries the fallback, and another verifier takes the batch.
+#[test]
+fn a_gate_starts_its_own_review() {
+    let cell = Cell::pending(RECIPIENT, 60 * SOL, 500 * SOL, true, 0, 5);
+    let (w, mut n) = setup(&cell);
+    let at = gate_of(&cell);
+    let (chain, pre) = (n.chain, n.state.commitment());
+    let mut p = n.propose(&w, vec![]);
+    wait(&mut p, 6);
+    // Lean `gateMessage`.
+    let alone = |p: &Proposer<'_>, nonce| message(p.chain(), nonce, &at, &[]);
+    let m = alone(&p, 1);
+    assert_eq!((m.len(), &m[..4], &m[4..36], &m[36..60]), (69, &[1, 0, 0, 1][..], &at[..], &p.chain().digest()[..24]));
+    let (under, _) = gate::moved(&cell, Move::Fallback, 6);
+    let f = proved(&p, &m, at, Move::Fallback, &cell, &under, 0).expect("a late withdrawal has its fallback");
+    // The proof is of this transaction: under another number it is refused.
+    let other = alone(&p, 2);
+    assert_eq!(refused(p.transaction(other, vec![], vec![leg(at, &under, 0, f.clone())], [9; 32])), Refused::Leg);
+    p.transaction(m, vec![], vec![leg(at, &under, 0, f)], [9; 32]).unwrap();
+    assert_eq!(lamports(&p, &at), cell.amount as i128);
+    let batch = p.finish();
+    receive(&w, &w.chains[&chain], &batch, &pre).expect("another verifier accepts the batch");
+}
