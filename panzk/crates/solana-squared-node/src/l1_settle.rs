@@ -271,6 +271,32 @@ impl<R: L1Rpc> VaultClient<R> {
     /// Settle batch `h`, going on from wherever an earlier attempt with this payer stopped: the compute units it took. An error is
     /// L1's reasons not to have it, or that L1 did not answer, and then it is to be tried again.
     pub(super) fn settle(&self, h: &Header, cert: &Warrant, work: Work<'_>, keep: bool) -> Result<u64, String> {
+        if self.clean.is_some() {
+            let head = self.head()?;
+            if h.seq != head.batch || h.instance != self.vault_address || h.prev_state[..32] != head.state {
+                return Err("batch does not follow the proof vault".into());
+            }
+            let (exits, proof) = match work {
+                Work::Check(c) if c.between.is_empty() => (c.flows[1], None::<(&[u8], usize)>),
+                #[cfg(feature = "last-proof")]
+                Work::Last(c) => (c.flows[1], Some((c.proof.bytes.as_slice(), c.proof.state))),
+                _ => return Err("a proof vault requires one verified batch".into()),
+            };
+            let leaves = clean::leaves(&exits.iter().map(Exit::of).collect::<Vec<_>>())?;
+            let post = *h.post_state.first_chunk().expect("state");
+            let frame = self.settlement_frame(post, &leaves, h.inbox, None)?;
+            if let Some((proof, size)) = proof {
+                let mut prepared = frame;
+                // This reference was chosen before proving. Later entries may
+                // change the live boundary but never the proof's statement.
+                prepared.statement.l1_ref_slot = u64_at(proof, 248)?;
+                prepared.statement.proved_committee_root = bytes_at(proof, 176)?;
+                return self.verify_and_settle(&prepared, proof, size);
+            }
+            // A step proof and a last proof have different transcripts. Only a
+            // verified receipt can settle the former on a custody program.
+            return self.settle_prepared(&frame);
+        }
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));
         let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, refused: vec![] };

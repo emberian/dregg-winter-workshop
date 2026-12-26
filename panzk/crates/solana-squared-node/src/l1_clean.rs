@@ -1,0 +1,1138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Solana² custody. The reference slot and the consumed prefix belong to the proof.
+//! The two boundary accounts are selected later, immediately before submission.
+
+use super::*;
+
+pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
+use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
+const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
+fn metas<const N: usize>(a: [V3AccountMeta; N]) -> Vec<AccountMeta> {
+    a.map(|m| AccountMeta { pubkey: m.pubkey.into(), is_signer: m.is_signer, is_writable: m.is_writable }).into()
+}
+
+/// Program addresses and circuit names for a proof network. A circuit name is
+/// the 32 bytes the verifier writes at offset 8, before domain separation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Programs {
+    pub stake: Address,
+    pub decider: Address,
+    pub batch_circuit: Address,
+    pub escape_circuit: Address,
+    pub epoch_key_hash: Address,
+    pub force_window: u64,
+}
+
+impl Programs {
+    pub fn pool(&self, vault: &Address, mint: &Address) -> Pubkey {
+        Pubkey::find_program_address(&[b"SSQSTPOL", vault, mint], &self.stake.into()).0
+    }
+    pub fn bonds(&self, vault: &Address, mint: &Address) -> Pubkey {
+        let pool = self.pool(vault, mint);
+        Pubkey::find_program_address(&[b"SSQSTBND", pool.as_ref()], &self.stake.into()).0
+    }
+    fn pin(&self, vault: &Address, escape: bool) -> Address {
+        if escape {
+            vault::escape_vk_hash_v3(&HostKeccak256, &self.decider, &self.escape_circuit, vault)
+        } else {
+            vault::settle_vk_hash_v3(&HostKeccak256, &self.decider, &self.batch_circuit, vault)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Kind {
+    Deposit = 0,
+    Public = 1,
+    FlowOrder = 2,
+    EpochEnvelope = 3,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub seq: u64,
+    pub posted_slot: u64,
+    pub mint: Address,
+    pub amount: u64,
+    pub refund: Address,
+    pub recipient: Address,
+    pub kind: Kind,
+    pub decimals: u8,
+    pub chain: Address,
+    pub payload: Vec<u8>,
+}
+
+impl Record {
+    pub fn wire(self) -> L1DepositWire {
+        use panzk_zkvm::solana_squared::{solana_key, step::asset_of};
+        let asset = if self.mint == [0; 32] { NATIVE } else { asset_of(&dsig_solana_wire::claim_run::dg(&self.mint)) };
+        let kind = match self.kind {
+            Kind::Deposit => ledger_run::VALUE,
+            Kind::Public | Kind::FlowOrder => ledger_run::CALL,
+            Kind::EpochEnvelope => vault::KIND_SEAL,
+        };
+        L1DepositWire {
+            index: self.seq,
+            asset,
+            amount: self.amount,
+            to_hex: hex::encode(solana_key(&self.recipient)),
+            back_pubkey: self.refund,
+            kind,
+            brings_hex: hex::encode(self.payload),
+            since: self.posted_slot,
+        }
+    }
+
+    fn read(seq: u64, data: &[u8]) -> Result<Self, String> {
+        let (r, payload) = vault::InboxRecordV3::from_account_bytes(data).ok_or("invalid inbox record")?;
+        if r.seq != seq || r.payload_hash != vault::inbox_payload_hash_v3(&HostKeccak256, payload) {
+            return Err(format!("wrong index or payload hash in inbox record {seq}"));
+        }
+        let kind = match r.kind {
+            vault::INBOX_KIND_DEPOSIT => Kind::Deposit,
+            vault::INBOX_KIND_FORCED_PUBLIC_TX => Kind::Public,
+            vault::INBOX_KIND_FORCED_FLOW_ORDER => Kind::FlowOrder,
+            vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE => Kind::EpochEnvelope,
+            _ => return Err("unknown inbox kind".into()),
+        };
+        Ok(Self {
+            seq,
+            posted_slot: r.posted_slot,
+            mint: r.mint,
+            amount: r.amount,
+            refund: r.refund_to,
+            recipient: r.l2_recipient,
+            kind,
+            decimals: r.decimals,
+            chain: r.chain,
+            payload: payload.to_vec(),
+        })
+    }
+}
+
+pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
+    exits
+        .iter()
+        .map(|x| {
+            let call_hash = match x.kind {
+                ledger_run::VALUE => [0; 32],
+                ledger_run::CALL => ledger_run::bytes(&x.data),
+                _ => return Err("an account crossing is not a custody exit".into()),
+            };
+            let recipient =
+                if x.recipient == vault::SETTLER && x.kind == ledger_run::VALUE { vault::SETTLER_SENTINEL_V3 } else { x.recipient };
+            Ok(ExitLeaf { mint: [0; 32], amount: x.amount, decimals: 0, recipient, call_hash })
+        })
+        .collect()
+}
+
+pub(super) fn root(vault: &Address, seq: u64, exits: &[ExitLeaf]) -> Result<Address, String> {
+    if exits.len() > vault::MAX_EXITS_V3
+        || exits.iter().any(|x| x.decimals > 255 || if x.mint == [0; 32] { x.decimals != 0 } else { x.call_hash != [0; 32] })
+    {
+        return Err("invalid custody exits".into());
+    }
+    Ok(vault::exit_v3_root(&HostKeccak256, vault, seq, exits))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rotation {
+    pub committee: Address,
+    pub epoch_key_hash: Address,
+}
+impl Rotation {
+    pub fn commitment(&self) -> Address {
+        vault::rotation_update_hash_v3(&HostKeccak256, &self.committee, &self.epoch_key_hash)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The proof binds the exit tree to this batch. Retain the expected
+    /// sequence locally as well, including when the tree is empty.
+    pub batch: u64,
+    pub statement: vault::SettleStatementV3,
+    pub rotation: Option<Rotation>,
+}
+
+impl Frame {
+    pub fn bytes(&self) -> [u8; 256] {
+        self.statement.to_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub state: Address,
+    pub committee: Address,
+    pub epoch_key_hash: Address,
+    pub epoch: u64,
+    pub batch: u64,
+    pub total: u64,
+    pub tip: Address,
+    pub consumed: u64,
+    pub last_ref: u64,
+    pub last_settle: u64,
+    pub lag: u64,
+    pub force: u64,
+    pub wind: u64,
+    pub reserve: u64,
+    pub frozen: bool,
+    pub slot: u64,
+}
+
+impl Head {
+    pub fn can_self_propose(&self) -> bool {
+        !self.frozen && self.consumed < self.total && self.slot.saturating_sub(self.last_settle) > self.force
+    }
+
+    fn reference(&self, next: Option<u64>) -> Result<u64, String> {
+        let slot = next.map_or(self.slot, |p| self.slot.min(p.saturating_add(self.lag - 1)));
+        if slot < self.last_ref {
+            return Err("the prefix leaves an overdue inbox entry".into());
+        }
+        Ok(slot)
+    }
+
+    pub fn frame(
+        &self,
+        vault: Address,
+        post: Address,
+        exits: &[ExitLeaf],
+        consumed_to: u64,
+        consumed_chain: Address,
+        next_slot: Option<u64>,
+        rotation: Option<Rotation>,
+    ) -> Result<Frame, String> {
+        if self.lag == 0
+            || self.state == post
+            || (consumed_to == self.consumed && consumed_chain != [0; 32])
+            || self.frozen
+            || !(self.consumed..=self.total).contains(&consumed_to)
+            || (consumed_to < self.total) != next_slot.is_some()
+        {
+            return Err("invalid settlement prefix or frozen vault".into());
+        }
+        let exits_sol =
+            exits.iter().filter(|e| e.mint == [0; 32]).try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or("SOL exit total overflow")?;
+        if exits_sol > self.reserve {
+            return Err("SOL exits exceed custody".into());
+        }
+        Ok(Frame {
+            batch: self.batch,
+            rotation,
+            statement: vault::SettleStatementV3 {
+                instance_id: vault,
+                pre_root: self.state,
+                post_root: post,
+                next_committee_or_enc_update: rotation.map_or([0; 32], |r| r.commitment()),
+                exits_merkle_root: root(&vault, self.batch, exits)?,
+                exits_count: exits.len() as u32,
+                exits_sol_total: exits_sol,
+                proved_committee_root: if self.can_self_propose() && consumed_to > self.consumed { [0; 32] } else { self.committee },
+                consumed_to,
+                consumed_inbox_chain: consumed_chain,
+                l1_ref_slot: self.reference(next_slot)?,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Settings {
+    pub programs: Programs,
+    pub handoff: Handoff,
+    pub unbond: u64,
+    pub minimum: u64,
+    pub producers: Vec<Address>,
+    pub slot_len: u64,
+    pub execution: Address,
+}
+
+#[derive(Clone, Copy)]
+struct Token {
+    mint: Pubkey,
+    program: Pubkey,
+    reserve: Pubkey,
+    decimals: u8,
+}
+
+impl Token {
+    fn ata(&self, owner: &Address) -> Pubkey {
+        Pubkey::find_program_address(&[owner, self.program.as_ref(), self.mint.as_ref()], &ASSOCIATED_TOKEN).0
+    }
+}
+
+impl<R: L1Rpc> VaultClient<R> {
+    pub(super) fn settings(&self) -> Result<&Settings, String> {
+        self.clean.as_ref().ok_or_else(|| "this manifest has no proof vault programs".into())
+    }
+
+    fn token(&self, mint: &Address) -> Result<Token, String> {
+        let key = Pubkey::new_from_array(*mint);
+        let a = self.account(&key)?.ok_or("no mint")?;
+        let program = Pubkey::new_from_array(a.owner);
+        if !matches!(program, TOKEN | TOKEN_2022) || a.data.len() < 82 || a.data[45] != 1 {
+            return Err("not an initialized SPL mint".into());
+        }
+        Ok(Token { program, mint: key, reserve: self.pda(&[b"SSQRESRV", &self.vault_address, mint]), decimals: a.data[44] })
+    }
+
+    pub(super) fn initialize(&self, m: &NetworkManifest, authority: &Keypair) -> Result<u64, String> {
+        let p = &self.settings()?.programs;
+        if m.producers.is_some() && self.settings()?.producers.first() != Some(&self.staker) {
+            return Err("the operator must be the first producer".into());
+        }
+        let tramp = self.trampoline_program_id.ok_or("missing trampoline program")?;
+        let ids = [self.program_id, tramp, p.stake, p.decider];
+        if ids.iter().enumerate().any(|(i, k)| *k == [0; 32] || ids[..i].contains(k))
+            || p.batch_circuit == [0; 32]
+            || p.escape_circuit == [0; 32]
+            || p.batch_circuit == p.escape_circuit
+        {
+            return Err("proof vault requires distinct program IDs and distinct batch and escape circuits".into());
+        }
+        let mut units = 0;
+        if self.account(&self.vault())?.is_none_or(|a| a.owner != self.program_id) {
+            let genesis = m.genesis_ledger()?.commitment();
+            let data = vault::encode_init_vault_v3(
+                &m.namespace()?,
+                &p.decider,
+                &tramp,
+                &p.pin(&self.vault_address, false),
+                &p.pin(&self.vault_address, true),
+                &m.roster_or_qax_root()?,
+                &p.epoch_key_hash,
+                genesis.first_chunk().expect("state"),
+                m.lease_slots,
+                p.force_window,
+                m.wind_slots,
+            );
+            let ix =
+                self.ix(metas(vault::init_vault_v3_accounts(authority.pubkey().to_bytes(), self.vault_address, [0; 32])), data.to_vec());
+            units += self.send(&[ix], &[authority], HEAVY_UNITS)?;
+        }
+        let head = self.head()?;
+        if head.lag != m.lease_slots
+            || head.wind != m.wind_slots
+            || head.force != p.force_window
+            || head.epoch == 0 && (head.committee != m.roster_or_qax_root()? || head.epoch_key_hash != p.epoch_key_hash)
+        {
+            return Err("vault parameters differ from the manifest".into());
+        }
+        if self.staker(&self.staker)?.is_none() {
+            let amount = m.producers.as_ref().and_then(|v| v.list.first()).map_or(m.min_bond, |s| s.stake);
+            units += self.bond_signed(amount, &m.operator_vrf()?, &self.staker, None, Some(authority))?;
+        }
+        Ok(units)
+    }
+
+    pub fn head(&self) -> Result<Head, String> {
+        let mut read = self.rpc.accounts(&[self.vault(), SYSVAR_CLOCK])?.into_iter();
+        let v = self.of_vault(read.next().flatten())?;
+        let clock = read.next().flatten().ok_or("no clock")?;
+        self.decode_head(&v, u64_at(&clock.data, 0)?)
+    }
+
+    fn decode_head(&self, v: &[u8], slot: u64) -> Result<Head, String> {
+        let p = &self.settings()?.programs;
+        let v = vault::VaultV3::from_bytes(v).ok_or("invalid custody account")?;
+        if v.authority != self.authority
+            || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
+            || v.decider_program != p.decider
+            || Some(v.trampoline_program) != self.trampoline_program_id
+            || v.vk_hash != p.pin(&self.vault_address, false)
+            || v.escape_vk_hash != p.pin(&self.vault_address, true)
+        {
+            return Err("custody account does not match manifest or pinned circuits".into());
+        }
+        let head = Head {
+            state: v.state_root,
+            committee: v.committee_root,
+            epoch_key_hash: v.epoch_enc_key_hash,
+            epoch: v.epoch,
+            batch: v.batch_seq,
+            total: v.inbox_seq,
+            tip: v.inbox_chain,
+            consumed: v.consumed_seq,
+            last_ref: v.last_l1_ref_slot,
+            last_settle: v.last_settle_slot,
+            lag: v.lag_slots,
+            force: v.force_window,
+            wind: v.wind_slots,
+            reserve: v.sol_reserve,
+            frozen: v.frozen || slot.saturating_sub(v.last_settle_slot) > v.wind_slots,
+            slot,
+        };
+        if head.consumed > head.total || head.lag == 0 || head.force == 0 || head.force > head.wind || head.last_ref > slot {
+            return Err("invalid custody counters or windows".into());
+        }
+        Ok(head)
+    }
+
+    pub fn inbox_record(&self, seq: u64) -> Result<Record, String> {
+        let a = self
+            .account(&self.record(INBOX, seq))?
+            .filter(|a| a.owner == self.program_id)
+            .ok_or_else(|| format!("missing inbox record {seq}"))?;
+        Record::read(seq, &a.data)
+    }
+
+    pub(super) fn payment_ix(&self, from: AccountMeta, seq: u64, amount: u64, to: &Address, refund: &Address) -> Instruction {
+        self.enqueue_ix(from, seq, amount, to, refund, Kind::Deposit, &[], None)
+    }
+
+    fn enqueue_ix(
+        &self,
+        from: AccountMeta,
+        seq: u64,
+        amount: u64,
+        to: &Address,
+        refund: &Address,
+        kind: Kind,
+        payload: &[u8],
+        token: Option<(Token, Pubkey)>,
+    ) -> Instruction {
+        let payer = from.pubkey.to_bytes();
+        let record = self.record(INBOX, seq).to_bytes();
+        let (accounts, mint, decimals) = if let Some((t, source)) = token {
+            (
+                metas(vault::enqueue_spl_v3_accounts(
+                    payer,
+                    self.vault_address,
+                    record,
+                    [0; 32],
+                    source.to_bytes(),
+                    t.mint.to_bytes(),
+                    t.reserve.to_bytes(),
+                    t.program.to_bytes(),
+                )),
+                t.mint,
+                t.decimals,
+            )
+        } else {
+            (metas(vault::enqueue_sol_v3_accounts(payer, self.vault_address, record, [0; 32])), SYSTEM, 0)
+        };
+        self.ix(accounts, vault::encode_enqueue_v3(mint.as_array(), amount, refund, to, kind as u32, decimals, payload))
+    }
+
+    /// For an SPL deposit, supply the mint and the payer's source token account.
+    pub fn enqueue(
+        &self,
+        kind: Kind,
+        recipient: Address,
+        amount: u64,
+        refund: Option<Address>,
+        payload: &[u8],
+        spl: Option<(Address, Address)>,
+    ) -> Result<u64, String> {
+        let payer = self.payer()?;
+        if payload.len() > vault::MAX_INBOX_V3_PAYLOAD || kind != Kind::Deposit && payload.is_empty() {
+            return Err("invalid inbox payload length".into());
+        }
+        let token = spl.map(|(mint, source)| self.token(&mint).map(|t| (t, source.into()))).transpose()?;
+        let refund = refund.unwrap_or(payer.pubkey().to_bytes());
+        let mut seq = self.head()?.total;
+        loop {
+            let ix = self.enqueue_ix(signer(payer), seq, amount, &recipient, &refund, kind, payload, token);
+            match self.try_send(&[ix], &[payer], HEAVY_UNITS) {
+                Ok(n) => return Ok(n),
+                Err(Unlanded::Refused(e)) => {
+                    let next = self.head()?.total;
+                    if next <= seq {
+                        return Err(e);
+                    }
+                    seq = next;
+                }
+                // Retrying an ambiguous submission with a new sequence could pay twice.
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Choose the prefix once. Later arrivals may require another account at
+    /// submission, but must never change what the proof says.
+    pub fn settlement_frame(&self, post: Address, exits: &[ExitLeaf], to: u64, rotation: Option<Rotation>) -> Result<Frame, String> {
+        let h = self.head()?;
+        let chain = if to == h.consumed {
+            [0; 32]
+        } else if to == h.total {
+            h.tip
+        } else {
+            self.inbox_record(to - 1)?.chain
+        };
+        let next = if to < h.total { Some(self.inbox_record(to)?.posted_slot) } else { None };
+        h.frame(self.vault_address, post, exits, to, chain, next, rotation)
+    }
+
+    fn receipt(&self, at: Address, escape: bool, head: &Head) -> Result<Vec<u8>, String> {
+        let p = &self.settings()?.programs;
+        let a = self
+            .account(&at.into())?
+            .filter(|a| a.owner == p.decider && a.data.len() >= 448)
+            .ok_or("missing verifier receipt or wrong owner")?;
+        let d = a.data;
+        let circuit = if escape { p.escape_circuit } else { p.batch_circuit };
+        if u64_at(&d, 0)? != 2
+            || d[8..40] != circuit
+            || d[136..168] != self.vault_address
+            || d[168..200] != head.state
+            || d[392..448] != [0; 56]
+        {
+            return Err("receipt not checked for this circuit, vault and state".into());
+        }
+        Ok(d)
+    }
+
+    pub fn settle_receipt(&self, receipt: Address, frame: &Frame) -> Result<u64, String> {
+        let ix = self.settlement_ix(receipt, frame)?;
+        self.send_settlement(ix, frame)
+    }
+
+    fn settlement_ix(&self, receipt: Address, frame: &Frame) -> Result<Instruction, String> {
+        let payer = self.payer()?;
+        let h = self.head()?;
+        let d = self.receipt(receipt, false, &h)?;
+        let f = &frame.statement;
+        let to = f.consumed_to;
+        if h.frozen
+            || frame.batch != h.batch
+            || f.pre_root == f.post_root
+            || d[136..392] != frame.bytes()
+            || !(h.consumed..=h.total).contains(&to)
+            || !(h.last_ref..=h.slot).contains(&f.l1_ref_slot)
+            || to == h.consumed && f.consumed_inbox_chain != [0; 32]
+            || f.next_committee_or_enc_update != frame.rotation.map_or([0; 32], |r| r.commitment())
+            || f.exits_count > 2048
+            || f.exits_sol_total > h.reserve
+            || !(f.proved_committee_root == h.committee || f.proved_committee_root == [0; 32] && h.can_self_propose() && to > h.consumed)
+        {
+            return Err("receipt does not settle the current vault prefix".into());
+        }
+        let mut boundary = self.vault();
+        let mut next = self.vault();
+        if to < h.total {
+            next = self.record(INBOX, to);
+            if f.l1_ref_slot.saturating_sub(self.inbox_record(to)?.posted_slot) >= h.lag {
+                return Err("receipt leaves an overdue inbox entry".into());
+            }
+            if to > h.consumed {
+                boundary = self.record(INBOX, to - 1);
+                if f.consumed_inbox_chain != self.inbox_record(to - 1)?.chain {
+                    return Err("wrong inbox boundary".into());
+                }
+            }
+        } else if to > h.consumed && f.consumed_inbox_chain != h.tip {
+            return Err("wrong inbox tip".into());
+        }
+        let accounts = metas(vault::settle_v3_accounts(
+            payer.pubkey().to_bytes(),
+            self.vault_address,
+            receipt,
+            self.record(OUTBOX, h.batch).to_bytes(),
+            [0; 32],
+            boundary.to_bytes(),
+            next.to_bytes(),
+        ));
+        let data = vault::encode_settle_v3(frame.rotation.map(|r| (r.committee, r.epoch_key_hash)));
+        Ok(self.ix(accounts, data))
+    }
+
+    fn send_settlement(&self, ix: Instruction, frame: &Frame) -> Result<u64, String> {
+        let hash = self.rpc.latest_blockhash()?;
+        let tx = signed_tx(&[ix], &[self.payer()?], HEAVY_UNITS, hash)?;
+        match self.rpc.submit(&tx) {
+            Ok(units) => Ok(units),
+            Err(Unlanded::Unanswered(e)) => {
+                // A lost acknowledgement must not produce a second settlement.
+                // Only confirmation of this exact signature settles the ambiguity.
+                if matches!(self.rpc.fate(&tx.signatures[0].to_string(), &hash), Ok(Fate::Landed)) {
+                    return Ok(0);
+                }
+                Err(format!("batch {} settlement {} is unconfirmed: {e}", frame.batch, tx.signatures[0]))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn close_consumed(&self, seq: u64) -> Result<u64, String> {
+        if seq >= self.head()?.consumed {
+            return Err("inbox record has not been consumed".into());
+        }
+        let r = self.inbox_record(seq)?;
+        let ix = self.ix(
+            metas(vault::close_consumed_inbox_v3_accounts(self.vault_address, self.record(INBOX, seq).to_bytes(), r.refund)),
+            vault::encode_close_consumed_inbox_v3().to_vec(),
+        );
+        self.send(&[ix], &[self.payer()?], CALL_UNITS)
+    }
+
+    pub fn reclaim(&self, seq: u64, destination: Option<Address>) -> Result<u64, String> {
+        let h = self.head()?;
+        if !h.frozen || !(h.consumed..h.total).contains(&seq) {
+            return Err("only a frozen, unconsumed inbox record can be reclaimed".into());
+        }
+        let r = self.inbox_record(seq)?;
+        let record = self.record(INBOX, seq).to_bytes();
+        let accounts = if r.mint != [0; 32] {
+            let t = self.token(&r.mint)?;
+            metas(vault::reclaim_unconsumed_spl_v3_accounts(
+                self.vault_address,
+                record,
+                r.refund,
+                t.reserve.to_bytes(),
+                r.mint,
+                destination.unwrap_or_else(|| t.ata(&r.refund).to_bytes()),
+                t.program.to_bytes(),
+            ))
+        } else {
+            metas(vault::reclaim_unconsumed_sol_v3_accounts(self.vault_address, record, r.refund))
+        };
+        self.send(&[self.ix(accounts, vault::encode_reclaim_unconsumed_inbox_v3().to_vec())], &[self.payer()?], HEAVY_UNITS)
+    }
+
+    pub fn escape_frozen(&self, receipt: Address, destination: Option<Address>) -> Result<u64, String> {
+        let payer = self.payer()?;
+        let h = self.head()?;
+        let d = self.receipt(receipt, true, &h)?;
+        if !h.frozen || d[312..392] != [0; 80] {
+            return Err("escape requires a frozen vault and an escape receipt".into());
+        }
+        let (mint, recipient): (Address, Address) = (bytes_at(&d, 232)?, bytes_at(&d, 264)?);
+        let decimals = u64_at(&d, 296)?;
+        if decimals > 255 || (mint == [0; 32] && decimals != 0) {
+            return Err("invalid escape decimals".into());
+        }
+        let nullifier = self.pda(&[b"SSQESCAP", &self.vault_address, &d[200..232]]);
+        let by = payer.pubkey().to_bytes();
+        let accounts = if mint != [0; 32] {
+            let t = self.token(&mint)?;
+            if decimals != u64::from(t.decimals) {
+                return Err("wrong escape decimals".into());
+            }
+            metas(vault::escape_frozen_spl_v3_accounts(
+                by,
+                self.vault_address,
+                receipt,
+                nullifier.to_bytes(),
+                destination.unwrap_or_else(|| t.ata(&recipient).to_bytes()),
+                [0; 32],
+                t.reserve.to_bytes(),
+                mint,
+                t.program.to_bytes(),
+            ))
+        } else {
+            metas(vault::escape_frozen_sol_v3_accounts(by, self.vault_address, receipt, nullifier.to_bytes(), recipient, [0; 32]))
+        };
+        self.send(&[self.ix(accounts, vault::encode_escape_frozen_v3().to_vec())], &[payer], HEAVY_UNITS)
+    }
+
+    pub(super) fn outbox(&self, seq: u64) -> Result<Option<vault::BatchOutboxV3>, String> {
+        let Some(a) = self.account(&self.record(OUTBOX, seq))? else {
+            return Ok(None);
+        };
+        if a.owner != self.program_id {
+            return Err("wrong outbox owner".into());
+        }
+        vault::BatchOutboxV3::from_bytes(&a.data).map(Some).ok_or_else(|| "invalid outbox".into())
+    }
+
+    fn claim_parts(
+        &self,
+        seq: u64,
+        exits: &[ExitLeaf],
+        index: usize,
+    ) -> Result<(Vec<AccountMeta>, [u8; vault::CLAIM_EXIT_V3_IX_LEN]), String> {
+        let x = exits.get(index).ok_or("no such exit")?;
+        let record = self.outbox(seq)?.ok_or("no outstanding exits")?;
+        if exits.len() > vault::MAX_EXITS_V3 || record.exits_count != exits.len() as u64 {
+            return Err("wrong exit count".into());
+        }
+        let (root, path) = vault::exit_v3_proof(&HostKeccak256, &self.vault_address, seq, exits, index);
+        if record.exits_merkle_root != root {
+            return Err("exit list does not match outbox".into());
+        }
+        let to = if x.recipient == vault::SETTLER_SENTINEL_V3 && x.call_hash == [0; 32] { record.opener } else { x.recipient };
+        let accounts = metas(vault::claim_exit_sol_v3_accounts(self.vault_address, self.record(OUTBOX, seq).to_bytes(), to, record.opener));
+        Ok((accounts, vault::encode_claim_exit_v3(seq, index as u64, x, &path)))
+    }
+
+    pub fn claim_exit(&self, seq: u64, exits: &[ExitLeaf], index: usize, destination: Option<Address>) -> Result<u64, String> {
+        let (mut accounts, data) = self.claim_parts(seq, exits, index)?;
+        let x = &exits[index];
+        if x.call_hash != [0; 32] {
+            return Err("call exits must go through the trampoline".into());
+        }
+        if x.mint != [0; 32] {
+            let t = self.token(&x.mint)?;
+            if x.decimals != u64::from(t.decimals) {
+                return Err("wrong exit decimals".into());
+            }
+            let owner = accounts[2].pubkey;
+            let dest = destination.unwrap_or_else(|| t.ata(owner.as_array()).to_bytes());
+            accounts = metas(vault::claim_exit_spl_v3_accounts(
+                self.vault_address,
+                accounts[1].pubkey.to_bytes(),
+                dest,
+                accounts[3].pubkey.to_bytes(),
+                t.reserve.to_bytes(),
+                x.mint,
+                t.program.to_bytes(),
+            ));
+        }
+        self.send(&[self.ix(accounts, data.to_vec())], &[self.payer()?], HEAVY_UNITS)
+    }
+
+    /// The caller PDA, when used, is already among the accounts named by the call.
+    pub fn invoke_exit(
+        &self,
+        seq: u64,
+        exits: &[ExitLeaf],
+        index: usize,
+        from: &Address,
+        call: &[u8],
+        target: Address,
+        extra: Vec<AccountMeta>,
+    ) -> Result<u64, String> {
+        let (mut accounts, claim) = self.claim_parts(seq, exits, index)?;
+        let tramp = Pubkey::new_from_array(self.trampoline_program_id.ok_or("no trampoline")?);
+        let extra = call_accounts(call, target, extra)?;
+        if ledger_run::bytes(&vault::call_digest(from, call)) != exits[index].call_hash {
+            return Err("call does not match the settled preimage".into());
+        }
+        let signer = Pubkey::find_program_address(&[vault::TRAMPOLINE_SEED, &self.vault_address], &tramp).0;
+        accounts.extend([ro(signer), ro(self.program()), ro(target.into())]);
+        accounts.extend(extra);
+        let data = vault::encode_trampoline_v3(&claim, from, call);
+        self.send(&[Instruction { program_id: tramp, accounts, data }], &[self.payer()?], HEAVY_UNITS)
+    }
+}
+
+impl<R: L1Rpc> VaultClient<R> {
+    fn stake_pool(&self) -> Result<Pubkey, String> {
+        Ok(self.settings()?.programs.pool(&self.vault_address, self.mint.as_array()))
+    }
+
+    fn seat(&self, key: &Address) -> Result<Pubkey, String> {
+        Ok(Pubkey::find_program_address(&[b"SSQSTAKR", self.stake_pool()?.as_ref(), key], &self.settings()?.programs.stake.into()).0)
+    }
+
+    fn decode_seat(&self, at: Pubkey, a: &L1Account) -> Result<Staker, String> {
+        let r = vault::StakerRecordV3::from_bytes(&a.data).ok_or("invalid stake account")?;
+        let key = r.voter_ed25519;
+        if a.owner != self.settings()?.programs.stake || r.stake_pool != self.stake_pool()?.to_bytes() || at != self.seat(&key)? {
+            return Err("wrong stake record".into());
+        }
+        Ok(Staker {
+            key,
+            to: key,
+            bonded: r.bonded_amount,
+            behind: r.bonded_amount,
+            payout: associated_token_address(&r.operator_owner, self.mint.as_array()),
+            vrf: dsig_solana_wire::claim_run::dg(&r.qax_or_enc_pubkey),
+            unbonding: r.unbonding_amount,
+            release: r.release_slot,
+            convicted: r.convicted,
+            ..Staker::default()
+        })
+    }
+
+    pub(super) fn clean_staker(&self, key: &Address) -> Result<Option<Staker>, String> {
+        let at = self.seat(key)?;
+        self.account(&at)?.map(|a| self.decode_seat(at, &a)).transpose()
+    }
+
+    pub(super) fn clean_stakers(&self) -> Result<Vec<Staker>, String> {
+        let pool = self.stake_pool()?;
+        let mut all = vec![];
+        for (at, a) in self.rpc.owned(&self.settings()?.programs.stake.into(), 184)? {
+            if a.data.get(8..40) == Some(pool.as_ref()) {
+                all.push(self.decode_seat(at, &a)?);
+            }
+        }
+        let keys = &self.settings()?.producers;
+        all.sort_by_key(|s| (keys.iter().position(|k| k == &s.key).unwrap_or(usize::MAX), s.key));
+        let mut extra = keys.len();
+        for s in &mut all {
+            s.place = keys.iter().position(|k| k == &s.key).unwrap_or_else(|| {
+                extra += 1;
+                extra - 1
+            }) as u32;
+        }
+        Ok(all)
+    }
+
+    pub(super) fn tidy_inbox(&self) -> Result<u64, String> {
+        let end = self.head()?.consumed;
+        let mut units = 0;
+        for seq in end.saturating_sub(MOST_ACCOUNTS as u64)..end {
+            if self.account(&self.record(INBOX, seq))?.is_some() {
+                units += self.close_consumed(seq)?;
+            }
+        }
+        Ok(units)
+    }
+
+    fn pending(&self, h: &Head) -> Result<Vec<L1DepositWire>, String> {
+        let mut waiting = vec![];
+        for start in (h.consumed..h.total).step_by(MOST_ACCOUNTS) {
+            let keys: Vec<_> = (start..start.saturating_add(MOST_ACCOUNTS as u64).min(h.total)).map(|i| self.record(INBOX, i)).collect();
+            for (seq, account) in (start..).zip(self.rpc.accounts(&keys)?) {
+                if h.frozen && account.is_none() {
+                    continue;
+                }
+                let a = account.filter(|a| a.owner == self.program_id).ok_or("missing pending inbox entry")?;
+                let r = Record::read(seq, &a.data)?;
+                waiting.push(r.wire());
+            }
+        }
+        Ok(waiting)
+    }
+
+    pub(super) fn observe_clean(&self) -> Result<L1VaultSnapshot, String> {
+        use panzk_zkvm::solana_squared::solana_key;
+        let settings = self.settings()?;
+        let keys = [self.vault(), SYSVAR_CLOCK, self.stake_pool()?, self.bond_account, self.mint, self.finder_tokens];
+        for _ in 0..LOOKS {
+            let mut read = self.rpc.accounts(&keys)?.into_iter();
+            let vault = read.next().flatten().ok_or("missing vault")?;
+            let vault_lamports = vault.lamports;
+            let v = self.of_vault(Some(vault))?;
+            let clock = read.next().flatten().ok_or("missing clock")?;
+            let h = self.decode_head(&v, u64_at(&clock.data, 0)?)?;
+            let pool = read
+                .next()
+                .flatten()
+                .filter(|a| a.owner == settings.programs.stake)
+                .and_then(|a| vault::StakePoolV3::from_bytes(&a.data))
+                .filter(|p| {
+                    p.vault == self.vault_address
+                        && p.mint == self.mint.to_bytes()
+                        && p.unbond_slots == settings.unbond
+                        && p.min_bond == settings.minimum
+                })
+                .ok_or("stake pool differs from the manifest")?;
+            let staked = pool.total_active_stake;
+            let bonds = read.next().flatten().ok_or("missing bond escrow")?;
+            let mint = read.next().flatten().ok_or("missing stake mint")?;
+            if bonds.owner != mint.owner
+                || !matches!(Pubkey::new_from_array(mint.owner), TOKEN | TOKEN_2022)
+                || bonds.data.len() < 165
+                || bonds.data[..32] != pool.mint
+                || bonds.data[32..64] != self.stake_pool()?.to_bytes()
+                || u64_at(&bonds.data, 64)? < staked
+            {
+                return Err("wrong or underfunded bond escrow".into());
+            }
+            let finder = read.next().flatten();
+            let seats = self.clean_stakers()?;
+            let staker = seats.iter().find(|s| s.key == self.staker).copied().unwrap_or_default();
+            let stakers: Vec<_> = seats.iter().map(|s| Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place }).collect();
+            // The pool keeps a rolling history hash. Samasika uses the root of
+            // the active stakes at their manifest positions, a different value.
+            let table = table_of(&stakers);
+            if table.total() != staked {
+                continue;
+            }
+            let epoch = samasika::epoch_of(h.slot / settings.slot_len.max(1));
+            let active = EpochTable { epoch, root: table.root(), total: staked, left: staked };
+            let voters = stakers.iter().map(|s| Voter { key: s.key, weights: vec![(epoch, s.bonded)] }).collect();
+            let pending_deposits = match self.pending(&h) {
+                Ok(records) => records,
+                Err(_) if self.head()?.consumed != h.consumed => continue,
+                Err(e) => return Err(e),
+            };
+            let mut handoff = settings.handoff;
+            if self.stakers.is_none() {
+                handoff.epoch = h.epoch;
+                handoff.members_root = h.committee;
+            }
+            // v3 keeps no header history, epoch tables or separate certified tip.
+            return Ok(L1VaultSnapshot {
+                slot: h.slot,
+                vault_lamports,
+                rent_exempt_minimum: self.rpc.rent_exempt_minimum(VAULT_LEN)?,
+                roster: BridgeHandoffWire::from_handoff(&handoff),
+                state: solana_key(&h.state).to_vec(),
+                trail: [0; 32],
+                seq: h.batch,
+                settled: vec![],
+                deposits_total_count: h.total,
+                inbox: h.consumed,
+                inbox_chain: if h.total == h.consumed { h.tip } else { [0; 32] },
+                lease_slots: h.lag,
+                log_seq: 0,
+                genesis: 0,
+                slot_len: settings.slot_len,
+                tip_hex: hex::encode(Tip::GENESIS.to_bytes()),
+                density: 0,
+                min_bond: pool.min_bond,
+                staked,
+                stakers,
+                tables: vec![active],
+                stood: vec![],
+                voters,
+                certified: None,
+                staker: self.staker,
+                table_root: ledger_run::bytes(&table.root()),
+                bonded: staker.bonded,
+                unbonding: staker.unbonding,
+                release_slot: staker.release,
+                convicted: staker.convicted,
+                wind_slots: h.wind,
+                window: h.lag,
+                last_settled_slot: h.last_settle,
+                frozen: h.frozen,
+                reclaimed: 0,
+                escaped: 0,
+                execution: settings.execution,
+                dregg_supply: u64_at(&mint.data, 36)?,
+                finder_dregg: finder.map_or(Ok(0), |a| u64_at(&a.data, 64))?,
+                pending_deposits,
+            });
+        }
+        Err("inbox moved during every read".into())
+    }
+}
+
+impl<R: L1Rpc> VaultClient<R> {
+    fn stake_ix<const N: usize>(&self, accounts: [V3AccountMeta; N], data: impl Into<Vec<u8>>) -> Result<Instruction, String> {
+        Ok(Instruction { program_id: self.settings()?.programs.stake.into(), accounts: metas(accounts), data: data.into() })
+    }
+
+    pub(super) fn bond(&self, amount: u64, vrf: &[u64; 4], voter: &Address) -> Result<u64, String> {
+        self.bond_signed(amount, vrf, voter, None, None)
+    }
+
+    /// A separate voter approves creation of its own record. Later
+    /// transactions from the same operator may add to that record.
+    pub fn bond_for(&self, amount: u64, vrf: &[u64; 4], voter: &Keypair) -> Result<u64, String> {
+        self.bond_signed(amount, vrf, voter.pubkey().as_array(), Some(voter), None)
+    }
+
+    /// Open a pool on behalf of a voter when the operator, voter and
+    /// authorized vault opener are three distinct signers.
+    pub fn open_stake_pool(&self, amount: u64, vrf: &[u64; 4], voter: &Keypair, authority: &Keypair) -> Result<u64, String> {
+        self.bond_signed(amount, vrf, voter.pubkey().as_array(), Some(voter), Some(authority))
+    }
+
+    fn bond_signed(
+        &self,
+        amount: u64,
+        vrf: &[u64; 4],
+        voter: &Address,
+        approval: Option<&Keypair>,
+        authority: Option<&Keypair>,
+    ) -> Result<u64, String> {
+        let key = self.operator()?;
+        let s = self.settings()?;
+        let token = self.token(self.mint.as_array())?;
+        let accounts = vault::stake_bond_v3_accounts(
+            key.pubkey().to_bytes(),
+            self.vault_address,
+            self.stake_pool()?.to_bytes(),
+            self.seat(voter)?.to_bytes(),
+            token.ata(key.pubkey().as_array()).to_bytes(),
+            self.bond_account.to_bytes(),
+            self.mint.to_bytes(),
+            token.program.to_bytes(),
+            SYSTEM.to_bytes(),
+        );
+        let data = vault::encode_stake_bond_v3(amount, s.unbond, s.minimum, voter, &ledger_run::bytes(vrf), &[0; 16]);
+        let mut ix = self.stake_ix(accounts, data)?;
+        let mut by = vec![key];
+        if approval.is_none() && voter != key.pubkey().as_array() && self.clean_staker(voter)?.is_none() {
+            return Err("a new voter must sign its first bond with bond_for".into());
+        }
+        for k in [approval, authority].into_iter().flatten() {
+            if !by.iter().any(|s| s.pubkey() == k.pubkey()) {
+                ix.accounts.push(AccountMeta::new_readonly(k.pubkey(), true));
+                by.push(k);
+            }
+        }
+        self.send(&[ix], &by, HEAVY_UNITS)
+    }
+
+    pub(super) fn unbond(&self, amount: u64) -> Result<u64, String> {
+        self.unbond_for(&self.staker, amount)
+    }
+
+    pub fn unbond_for(&self, voter: &Address, amount: u64) -> Result<u64, String> {
+        let key = self.operator()?;
+        let accounts =
+            vault::stake_unbond_v3_accounts(key.pubkey().to_bytes(), self.stake_pool()?.to_bytes(), self.seat(voter)?.to_bytes());
+        self.send(&[self.stake_ix(accounts, vault::encode_stake_unbond_v3(amount))?], &[key], CALL_UNITS)
+    }
+
+    pub(super) fn withdraw(&self, voter: &Address) -> Result<u64, String> {
+        let key = self.operator()?;
+        let token = self.token(self.mint.as_array())?;
+        let accounts = vault::stake_withdraw_v3_accounts(
+            key.pubkey().to_bytes(),
+            self.stake_pool()?.to_bytes(),
+            self.seat(voter)?.to_bytes(),
+            self.bond_account.to_bytes(),
+            token.ata(key.pubkey().as_array()).to_bytes(),
+            self.mint.to_bytes(),
+            token.program.to_bytes(),
+        );
+        self.send(&[self.stake_ix(accounts, vault::encode_stake_withdraw_v3())?], &[key], HEAVY_UNITS)
+    }
+
+    pub(super) fn slash_equivocation(&self, voter: &Address, evidence: &Evidence) -> Result<u64, String> {
+        let Evidence::DoubleSeal(pair) = evidence else {
+            return Err("the stake program requires DoubleSeal evidence".into());
+        };
+        let signed = pair.each_ref().map(|(seal, sig)| (*voter, *sig, seal.to_bytes().to_vec()));
+        let token = self.token(self.mint.as_array())?;
+        let accounts = vault::stake_slash_equivocation_v3_accounts(
+            self.stake_pool()?.to_bytes(),
+            self.seat(voter)?.to_bytes(),
+            self.bond_account.to_bytes(),
+            self.finder_tokens.to_bytes(),
+            self.mint.to_bytes(),
+            token.program.to_bytes(),
+            SYSVAR_INSTRUCTIONS.to_bytes(),
+        );
+        self.send(
+            &[ed25519_ix(&signed)?, self.stake_ix(accounts, vault::encode_stake_slash_equivocation_v3(0))?],
+            &[self.payer()?],
+            HEAVY_UNITS,
+        )
+    }
+}
+
+pub(super) fn call_accounts(bytes: &[u8], target: Address, extra: Vec<AccountMeta>) -> Result<Vec<AccountMeta>, String> {
+    let call = vault::Call::read(bytes).ok_or("malformed call exit")?;
+    let named: Vec<_> = call.accounts().map(|(key, w)| if w { rw((*key).into()) } else { ro((*key).into()) }).collect();
+    if *call.program != target || (!extra.is_empty() && extra != named) {
+        return Err("target or accounts differ from the call".into());
+    }
+    Ok(named)
+}
+
+impl<R: L1Rpc> VaultClient<R> {
+    /// Submit a permissionless proof even when the committee stopped
+    /// publishing headers. The verifier and the vault authorize the advance.
+    pub fn settle_pending(&self) -> Result<u64, String> {
+        let h = self.head()?;
+        if !h.can_self_propose() {
+            return Ok(0);
+        }
+        let p = &self.settings()?.programs;
+        let records = self.rpc.receipts(&p.decider.into(), &self.vault_address)?;
+        let mut candidates: Vec<_> = records
+            .into_iter()
+            .filter_map(|(key, a)| {
+                let d = &a.data;
+                if a.owner != p.decider || d.len() < 448 || d[8..40] != p.batch_circuit || u64_at(d, 0).ok()? != 2 || d[392..448] != [0; 56]
+                {
+                    return None;
+                }
+                let f = vault::SettleStatementV3::from_bytes(d[136..392].try_into().ok()?)?;
+                (f.instance_id == self.vault_address
+                    && f.pre_root == h.state
+                    && f.post_root != h.state
+                    && f.proved_committee_root == [0; 32]
+                    && f.next_committee_or_enc_update == [0; 32]
+                    && f.consumed_to > h.consumed
+                    && f.consumed_to <= h.total
+                    && (h.last_ref..=h.slot).contains(&f.l1_ref_slot))
+                .then_some((key, f))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(_, f)| std::cmp::Reverse((f.consumed_to, f.l1_ref_slot)));
+        // A receipt might leave a record past its lag limit. Try the other
+        // prefixes before giving up, but submit at most one transaction.
+        let mut last = None;
+        for (key, statement) in candidates {
+            let frame = Frame { batch: h.batch, statement, rotation: None };
+            match self.settlement_ix(key.to_bytes(), &frame) {
+                Ok(ix) => return self.send_settlement(ix, &frame),
+                Err(e) => last = Some(e),
+            }
+        }
+        last.map_or(Ok(0), Err)
+    }
+
+    /// A proof may have been checked by another node. Submit its exact slot,
+    /// after matching every other public word against our batch.
+    pub(super) fn settle_prepared(&self, frame: &Frame) -> Result<u64, String> {
+        let p = &self.settings()?.programs;
+        let receipts = self.rpc.receipts(&p.decider.into(), &self.vault_address)?;
+        let head = self.head()?;
+        for (key, a) in receipts {
+            let d = &a.data;
+            if a.owner != p.decider || d.len() < 448 || d[8..40] != p.batch_circuit || u64_at(d, 0)? != 2 || d[392..448] != [0; 56] {
+                continue;
+            }
+            let mut expected = *frame;
+            expected.statement.l1_ref_slot = u64_at(d, 384)?;
+            if d[312..344] == head.committee {
+                expected.statement.proved_committee_root = head.committee;
+            }
+            if d[136..392] == expected.bytes() && (head.last_ref..=frame.statement.l1_ref_slot).contains(&expected.statement.l1_ref_slot) {
+                return self.settle_receipt(key.to_bytes(), &expected);
+            }
+        }
+        Err(format!(
+            "waiting for a checked external proof for batch {} ({} inbox entries consumed)",
+            head.batch, frame.statement.consumed_to
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_time_is_chosen_before_proving() {
+        let h = Head {
+            state: [1; 32],
+            committee: [2; 32],
+            epoch_key_hash: [0; 32],
+            epoch: 1,
+            batch: 5,
+            total: 9,
+            tip: [5; 32],
+            consumed: 7,
+            last_ref: 30,
+            last_settle: 35,
+            lag: 5,
+            force: 20,
+            wind: 100,
+            reserve: 700,
+            frozen: false,
+            slot: 55,
+        };
+        let frame = |head: Head, to, next| head.frame([3; 32], [4; 32], &[], to, if to == 7 { [0; 32] } else { [5; 32] }, next, None);
+        let a = frame(h, 8, Some(33)).unwrap();
+        assert_eq!(a.statement.l1_ref_slot, 37);
+        assert_eq!(a.statement.proved_committee_root, h.committee);
+        assert_eq!(a.statement.to_bytes()[240..248], 8u64.to_le_bytes());
+        assert_eq!(a.statement.to_bytes()[248..], 37u64.to_le_bytes());
+        assert!(frame(h, 8, Some(25)).is_err());
+        assert!(frame(h, 8, None).is_err());
+        assert!(frame(h, 10, None).is_err());
+        let late = Head { slot: 56, ..h };
+        assert_eq!(frame(late, 8, Some(33)).unwrap().statement.proved_committee_root, [0; 32]);
+        assert_eq!(frame(late, 7, Some(33)).unwrap().statement.proved_committee_root, h.committee);
+        assert_eq!(frame(late, 9, None).unwrap().statement.l1_ref_slot, 56);
+        assert!(frame(Head { frozen: true, ..h }, 8, Some(33)).is_err());
+        assert!(frame(Head { state: [4; 32], ..h }, 8, Some(33)).is_err());
+    }
+
+    #[test]
+    fn call_accounts_come_only_from_the_preimage() {
+        let target = [7; 32];
+        let call = [&target[..], &[0, 2], &[2; 32], &[0], &[1; 32], &[1]].concat();
+        let want = vec![ro([2; 32].into()), rw([1; 32].into())];
+        assert_eq!(call_accounts(&call, target, vec![]).unwrap(), want);
+        assert_eq!(call_accounts(&call, target, want.clone()).unwrap(), want);
+        assert!(call_accounts(&call, target, vec![rw([1; 32].into())]).is_err());
+        assert!(call_accounts(&call, [3; 32], vec![]).is_err());
+    }
+}

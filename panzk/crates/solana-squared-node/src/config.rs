@@ -192,6 +192,9 @@ pub struct NetworkManifest {
     /// Stateless `trampoline.so` program ID on L1 (`SSQTRAMP` call-exits, zero self-CPI inside `vault_node.so`).
     #[serde(default)]
     pub trampoline_program_id_hex: String,
+    /// The standalone stake program and external verifier of a proof vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<crate::l1::clean::Programs>,
     /// Active `roster_or_qax_root` 32-byte commitment pinned in `V_ROSTER_OR_QAX_ROOT` and `RootPublicFrame`.
     #[serde(default)]
     pub qax_roster_root_hex: String,

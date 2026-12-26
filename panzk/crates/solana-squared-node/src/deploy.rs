@@ -450,9 +450,27 @@ fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) 
             files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
         }
     }
-    let trampoline = crate::vault_program::default_trampoline_path();
-    if trampoline.exists() {
-        files.push((trampoline, "trampoline.so".into()));
+    if network.custody.is_some() {
+        use crate::vault_program::{of, stake_of, trampoline_of, last_proof_of};
+        let programs = [
+            ("vault_node.so", Some(of(network, None)?.into_owned())),
+            ("stake.so", stake_of(None)?),
+            ("trampoline.so", trampoline_of(None)?),
+            ("last_proof.so", last_proof_of(None)?),
+        ];
+        let dir = out.join("artifacts");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for (name, bytes) in programs {
+            let at = dir.join(name);
+            let bytes = bytes.ok_or_else(|| format!("missing proof network program {name}"))?;
+            fs::write(&at, bytes).map_err(|e| format!("{}: {e}", at.display()))?;
+            written.push(at);
+        }
+    } else {
+        let trampoline = crate::vault_program::default_trampoline_path();
+        if trampoline.exists() {
+            files.push((trampoline, "trampoline.so".into()));
+        }
     }
     for (from, to) in files {
         copy(&from, out.join("artifacts").join(to), written)?;

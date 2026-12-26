@@ -1922,6 +1922,11 @@ impl Work {
     /// Take in L1's entry number `index`. One that is not what L1's chain has is no entry; one that cannot be here goes back, with what shows that.
     fn take_in(&mut self, env: &mut Env, index: u64, e: &Entry) -> Result<(), String> {
         let (d, brings) = (&e.of, &e.brings);
+        // This step ledger's deposit_back takes lamports. An SPL entry must
+        // stay available to the token-aware prover, never become native SOL.
+        if d.asset != NATIVE {
+            return Err("a token inbox entry requires a token settlement proof".into());
+        }
         let (to, back) = (narrow(&d.to).ok_or("a deposit to no key")?, key_of(&d.back));
         match d.kind {
             CALL => {
@@ -3958,9 +3963,38 @@ impl Assembled {
         Ok(chain)
     }
 
+    /// The public statement of a proof vault. The client reads the actual
+    /// SSQINBOX prefix, independent of the ledger's internal deposit chain.
+    pub fn root_public_frame<R: crate::l1::L1Rpc>(
+        &self,
+        l1: &crate::l1::VaultClient<R>,
+        rotation: Option<crate::l1::clean::Rotation>,
+    ) -> Result<crate::l1::clean::Frame, String> {
+        use crate::l1::clean::leaves;
+        let h = &self.header;
+        if h.instance != l1.vault_address {
+            return Err("batch belongs to another vault".into());
+        }
+        let post = *h.post_state.first_chunk::<32>().expect("state");
+        let head = l1.head()?;
+        if self.inbox != head.consumed || self.inbox.checked_add(self.deposits.len() as u64) != Some(h.inbox) {
+            return Err("batch does not consume the next inbox prefix".into());
+        }
+        for (seq, deposit) in (self.inbox..).zip(&self.deposits) {
+            if l1.inbox_record(seq)?.wire().to_entry()?.of != *deposit {
+                return Err(format!("entry {seq} differs from the posted inbox record"));
+            }
+        }
+        let f = l1.settlement_frame(post, &leaves(&self.exits)?, h.inbox, rotation)?;
+        if f.statement.pre_root != h.prev_state[..32] || f.statement.exits_sol_total != h.exits_total || f.batch != h.seq {
+            return Err("batch does not follow the settled state".into());
+        }
+        Ok(f)
+    }
+
     /// Build the locked 5-digest [`RootPublicFrame`] `(pre_root, post_root, inputs_chain, exits_root, roster_or_qax_root)`
     /// verified by the Direct Lean sBPF Binary Decider (`TAKE_DECIDER = 100`) and `SETTLE (34)`.
-    pub fn root_public_frame(&self, roster_or_qax_root: &[u8; 32]) -> Result<RootPublicFrame, String> {
+    pub fn legacy_root_public_frame(&self, roster_or_qax_root: &[u8; 32]) -> Result<RootPublicFrame, String> {
         let [pre_root, post_root] = [&self.header.prev_state, &self.header.post_state].map(|s| *s.first_chunk::<32>().expect("32 bytes"));
         let chain = self.inputs_chain()?;
         Ok(chain.into_root_public_frame(&pre_root, &post_root, &self.header.exits_root, self.header.exits_total, self.exits.len() as u64, roster_or_qax_root))
@@ -4038,7 +4072,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         return Err("a treasury pays under a circuit whose certificate this node lacks".into());
     }
     // Deterministic total `TurnSys` batch execution order:
-    // (1) Unified-log L1 entries (`DEPOSIT = 33`, `POST = 80`, `SEAL = 84`)
+    // (1) L1 inbox entries in the order they were posted.
     let next = public.entries().ok().filter(|_| public.inbox == pre.ledger.inbox).unwrap_or_default();
     let mut d = Draft::new(env, pre, &next).or_else(|_| Draft::new(env, pre, &[]))?;
 
@@ -5398,7 +5432,7 @@ mod tests {
         let assembled = t.batch(&[], vec![], &[unsealed]);
         assert_eq!(assembled.ran, [true], "opened GGM/blind order must enter Phase (4) pool clearing");
         assert!(t.state.pool.unwrap().lamports > pool_before.lamports);
-        let frame = assembled.root_public_frame(&[0x77; 32]).unwrap();
+        let frame = assembled.legacy_root_public_frame(&[0x77; 32]).unwrap();
         assert_ne!(frame.inputs_chain, [0; 4]);
         // It has the roots that the seats seal, whatever is opened later.
         let public = PublicPart::from_bytes(&assembled.script.public).unwrap();

@@ -62,7 +62,10 @@ fn make_token(l1: &SolanaRpcL1Client, m: &NetworkManifest, keys: &Path, authorit
     }
     let holders = m.holders()?;
     let tokens = |k: &[u8; 32]| associated_token_address(k, &mint.to_bytes());
-    let mut accounts = vec![(m.vault_address()?, m.bond_account()?), (m.finder_pubkey()?, m.finder_tokens()?)];
+    let mut accounts = vec![(m.finder_pubkey()?, m.finder_tokens()?)];
+    if m.custody.is_none() {
+        accounts.push((m.vault_address()?, m.bond_account()?));
+    }
     accounts.extend(holders.iter().map(|(k, _)| (*k, tokens(k))));
     for (owner, at) in accounts {
         let at = Pubkey::new_from_array(at);
@@ -102,7 +105,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     if let Some((to, lamports)) = m.genesis_agent.as_ref().map(|a| a.deposit()).transpose()? {
         begins.push((panzk_zkvm::solana_squared::solana_key(&to), lamports));
     }
-    let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1);
+    let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1 && m.custody.is_none());
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
     let (funder, payer, operator, authority) = (load_solana_keypair(funder)?, key("payer.key")?, key("operator.key")?, key("authority.key")?);
@@ -115,7 +118,15 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     if !l1.account(&program)?.is_some_and(|a| a.executable) {
         return Err(format!("there is no program at {program}: deploy Lean's vault_node.so (or solana_squared_sbf.so) there first"));
     }
-    if let Some(tramp) = m.trampoline_program_id()? {
+    if let Some(p) = &m.custody {
+        let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
+        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "last_proof.so")] {
+            let key = Pubkey::new_from_array(id);
+            if !l1.account(&key)?.is_some_and(|a| a.executable) {
+                return Err(format!("deploy {name} at {key} before opening the vault"));
+            }
+        }
+    } else if let Some(tramp) = m.trampoline_program_id()? {
         let tramp_pk = Pubkey::new_from_array(tramp);
         if !l1.account(&tramp_pk)?.is_some_and(|a| a.executable) {
             eprintln!("note      no stateless trampoline.so deployed at {tramp_pk} yet (external kCall exits require solift/vault-trampoline)");
@@ -132,7 +143,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
 
     // A prover settles when the sequencer is gone, and a producer its own batches.
     let settles = PURSE + l1.needs_to_settle(&m.execution)?;
-    let mut purses = vec![(payer.pubkey(), payer_lamports.max(settles).checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + l1.circuits_cost(&m)?), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
+    let mut purses = vec![(payer.pubkey(), payer_lamports.max(settles).checked_add(first).ok_or("more lamports than there are")?), (operator.pubkey(), PURSE), (authority.pubkey(), PURSE + if m.custody.is_none() { l1.circuits_cost(&m)? } else { 0 }), (Pubkey::new_from_array(m.finder_pubkey()?), PURSE)];
     for j in 0.. {
         let name = format!("prover-{j}.key");
         if !keys.join(&name).exists() {
@@ -153,7 +164,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     make_token(&l1, &m, &keys, &authority)?;
     println!("token     {}", Pubkey::new_from_array(m.dregg_mint()?));
 
-    for (digest, files) in m.execution.keys()?.into_iter().zip([KEY_FILES, ROOT_FILES]) {
+    for (digest, files) in m.execution.keys()?.into_iter().filter(|_| m.custody.is_none()).zip([KEY_FILES, ROOT_FILES]) {
         let [k, book] = files.map(|f| words(&dir.join(f)));
         let (k, book) = (k?, book?);
         if digest != sealed_key_digest(&k) {

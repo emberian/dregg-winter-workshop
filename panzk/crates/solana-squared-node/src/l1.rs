@@ -150,13 +150,7 @@ impl L1DepositWire {
                     let (owner, data) = brings.split_first_chunk().ok_or("an account without its owner")?;
                     crossing::marked(self.index, owner, data)
                 }
-                vault::KIND_SEAL => {
-                    let digest: [u8; 32] = brings
-                        .first_chunk::<32>()
-                        .copied()
-                        .unwrap_or_else(|| HostKeccak256.keccak256(&brings));
-                    dsig_solana_wire::claim_run::dg(&digest)
-                }
+                vault::KIND_SEAL => dsig_solana_wire::claim_run::dg(&vault::inbox_payload_hash_v3(&HostKeccak256, &brings)),
                 _ => [0; 4],
             },
         };
@@ -325,6 +319,13 @@ impl Evidence {
 /// Outbound L1 transaction intent emitted by `NodeCore` and executed by `L1Adapter`.
 #[derive(Clone, Debug)]
 pub enum L1Action {
+    /// Look for a checked permissionless inbox advance after the force window.
+    SettlePending,
+    /// An external proof already includes its public frame, including any
+    /// permissionless inbox advance. No committee warrant is required here.
+    SettleExternal { frame: clean::Frame, proof: Vec<u8>, state_size: usize },
+    SettleReceipt { frame: clean::Frame, receipt: Address },
+    EscapeFrozen { receipt: Address, destination: Option<Address> },
     /// Append an Alpenglow `< 150 ms` micro-batch `ANCHOR (41)` `(inputs_root, zoda_da_root)` to the unified `fall`-free log
     /// under `> 2/3` raw unmasked stake (`SSQRTFY1` Ed25519 up to 27 seats, or pinned `roster_or_qax_root` when `signers` is empty).
     AnchorMicroBatch {
@@ -801,6 +802,10 @@ pub trait L1Rpc: Send + Sync {
     }
     /// The accounts of a program whose data are `len` bytes.
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String>;
+    /// Receipts may carry verifier scratch beyond the public prefix.
+    fn receipts(&self, program: &Pubkey, _vault: &Address) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        self.owned(program, vault::VERIFIED_RECEIPT_V3_MIN_LEN)
+    }
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String>;
     fn latest_blockhash(&self) -> Result<Hash, String>;
     /// Send a transaction and wait until it is confirmed: the compute units it took, zero where the cluster does not say.
@@ -862,6 +867,7 @@ pub struct Landed {
 
 /// Drives one vault of `solana_squared_sbf.so` through an [`L1Rpc`]. Every action is made of the same transactions whichever that is.
 pub struct VaultClient<R> {
+    clean: Option<clean::Settings>,
     pub rpc: Arc<R>,
     pub program_id: Address,
     pub trampoline_program_id: Option<Address>,
@@ -899,7 +905,20 @@ impl<R: L1Rpc> VaultClient<R> {
         let own = operator.as_ref().map(|k| k.pubkey().to_bytes());
         let staker = own.map_or_else(|| manifest.operator_pubkey(), Ok)?;
         let tokens = own.map_or_else(|| manifest.operator_tokens(), |k| Ok(associated_token_address(&k, &mint)))?;
+        let clean = match (&manifest.execution, &manifest.custody) {
+            (L1ExecutionKind::L1ZkProof { .. }, Some(p)) => Some(clean::Settings {
+                programs: p.clone(),
+                handoff: if manifest.producers.is_some() { Handoff::from_body(manifest.vault_address()?, &[0; vault::HANDOFF_BODY]) } else { manifest.handoff()? },
+                unbond: manifest.unbond_slots,
+                minimum: manifest.min_bond,
+                producers: manifest.producers.as_ref().map(|p| p.keys()).transpose()?.unwrap_or_default(),
+                slot_len: manifest.slot_len,
+                execution: execution_name(manifest)?,
+            }),
+            _ => None,
+        };
         Ok(VaultClient {
+            clean,
             rpc,
             program_id: manifest.program_id()?,
             trampoline_program_id: manifest.trampoline_program_id()?,
@@ -972,12 +991,14 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// What the vault has of a staker.
     pub fn staker(&self, staker: &Address) -> Result<Option<Staker>, String> {
+        if self.clean.is_some() { return self.clean_staker(staker); }
         let of = |a: L1Account| Staker::from_bytes(&a.data).filter(|_| a.owner == self.program_id).ok_or("an account that is no staker's");
         self.account(&self.staker_address(staker))?.map(of).transpose().map_err(str::to_owned)
     }
 
     /// Everybody who has an account as a staker of this vault, with a stake in the table or on its way out.
     pub fn everybody(&self) -> Result<Vec<Staker>, String> {
+        if self.clean.is_some() { return self.clean_stakers(); }
         let all = self.rpc.owned(&self.program(), samasika::STAKER_LEN)?;
         // The program has other vaults' stakers too.
         Ok(all.iter().filter_map(|(at, a)| Staker::from_bytes(&a.data).filter(|s| self.staker_address(&s.key) == *at)).collect())
@@ -1014,6 +1035,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Stake `amount` more of the client's `$DREGG` under its key, for wins drawn with `vrf`, all of its stake behind `to`: whose certificates it counts for. Another staker may take the place a new one asked for: then it asks again.
     pub fn stake_behind(&self, amount: u64, vrf: &[u64; 4], to: &Address) -> Result<u64, String> {
+        if self.clean.is_some() { return self.bond(amount, vrf, to); }
         let key = self.operator()?;
         let me = key.pubkey().to_bytes();
         let data = [&[vault::STAKER_BOND][..], &amount.to_le_bytes(), &ledger_run::bytes(vrf), to].concat();
@@ -1055,12 +1077,16 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// The entry of the vault's queue by which `from` pays `lamports` into the account at `account`. They come back to `back`, and not to `from`, if no batch can take them in.
     fn paid_in(&self, from: AccountMeta, index: u64, lamports: u64, account: &Address, back: &Address) -> Instruction {
+        if self.clean.is_some() {
+            return self.payment_ix(from, index, lamports, account, back);
+        }
         let data = [&[vault::DEPOSIT][..], &lamports.to_le_bytes(), &panzk_zkvm::solana_squared::solana_key(account), back].concat();
         self.ix(vec![from, rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)], data)
     }
 
     /// The number that the next entry of the vault's queue has.
     fn next_entry(&self) -> Result<u64, String> {
+        if self.clean.is_some() { return Ok(self.head()?.total); }
         self.vault_data().and_then(|v| u64_at(&v, vault::V_DEPOSITS))
     }
 
@@ -1132,6 +1158,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Take `amount` of the client's stake out of the table.
     pub fn unstake(&self, amount: u64) -> Result<u64, String> {
+        if self.clean.is_some() { return self.unbond(amount); }
         let key = self.operator()?;
         let me = key.pubkey().to_bytes();
         let s = self.staker(&me)?.ok_or("no stake")?;
@@ -1143,6 +1170,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Have a staker paid back what waited out its window: anybody may.
     pub fn release_stake(&self, staker: &Address) -> Result<u64, String> {
+        if self.clean.is_some() { return self.withdraw(staker); }
         let s = self.staker(staker)?.ok_or("no stake")?;
         let [leaves, ..] = self.pages(s.place);
         let (who, to) = (Pubkey::new_from_array(*staker), Pubkey::new_from_array(s.payout));
@@ -1200,7 +1228,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The vault's bytes, of an account that is a vault.
     fn of_vault(&self, a: Option<L1Account>) -> Result<Vec<u8>, String> {
         let a = a.ok_or_else(|| format!("no vault at {} on this L1", self.vault()))?;
-        if a.owner != self.program_id || a.data.len() != vault::VAULT_SPACE || a.data[..8] != vault::VAULT_SEED[..] {
+        if a.owner != self.program_id || a.data.len() != self.clean.as_ref().map_or(vault::VAULT_SPACE, |_| clean::VAULT_LEN) || !a.data.starts_with(vault::VAULT_SEED) {
             return Err(format!("the account at {} is not a vault of {}", self.vault(), self.program()));
         }
         Ok(a.data)
@@ -1294,6 +1322,9 @@ impl<R: L1Rpc> VaultClient<R> {
         if operator.pubkey().to_bytes() != manifest.operator_pubkey()? {
             return Err("the operator's key is not the manifest's".into());
         }
+        if self.clean.is_some() {
+            return self.initialize(manifest, authority);
+        }
         let (execution, genesis) = (execution_name(manifest)?, manifest.genesis_ledger()?.commitment());
         // The first two epochs are drawn with the table as slot 0 begins, so where there are many producers they have some time to stake before it.
         let begins = match &manifest.producers {
@@ -1357,6 +1388,7 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The account of the sealed key, or rows of circuits, `vk_words`: the payer's own, or the one that the manifest's sealer has. Where neither is there it is written and frozen. A key half written by
     /// a client that stopped is written to its end.
     pub fn seal_key(&self, vk_words: &[u64]) -> Result<Pubkey, String> {
+        if self.clean.is_some() { return Err("proof vault keys are pinned at initialization".into()); }
         let payer = self.payer()?;
         let (payload, digest) = (sealed(vk_words), sealed_key_digest(vk_words));
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
@@ -1391,6 +1423,14 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The batches that L1 settled at once with batch `seq`, and what they all pay, while any of that is still to be claimed: L1 closes the record when it is not. `batch` gives a batch's header and
     /// what it pays. The record is at the number of the first of them, and has the digest of the last one's header.
     pub fn settled_with(&self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>) -> Result<Option<Payout>, String> {
+        if self.clean.is_some() {
+            if seq >= self.head()?.batch { return Err(format!("batch {seq} is not settled")); }
+            let Some(record) = self.outbox(seq)? else { return Ok(None) };
+            let (_, exits) = batch(seq)?;
+            let root = clean::root(&self.vault_address, seq, &clean::leaves(&exits)?)?;
+            if root != record.exits_merkle_root || exits.len() as u64 != record.exits_count { return Err("exits do not match the outbox".into()); }
+            return Ok(Some(Payout { first: seq, last: seq, own: 0..exits.len(), exits }));
+        }
         let from = seq.saturating_sub(vault::MOST_AT_ONCE as u64 - 1);
         let records: Vec<Pubkey> = (from..=seq).rev().map(|n| self.record(vault::BATCH_SEED, n)).collect();
         // In one slot: a node that is behind has no record yet of a batch that another says is settled.
@@ -1418,6 +1458,11 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Which of the `n` exits that L1 settled at once from batch `seq` on nobody has claimed. L1 closes their record when all are.
     pub fn unclaimed(&self, seq: u64, n: usize) -> Result<Vec<usize>, String> {
+        if self.clean.is_some() {
+            if seq >= self.head()?.batch { return Err(format!("batch {seq} is not settled")); }
+            let Some(r) = self.outbox(seq)? else { return Ok(vec![]); };
+            return Ok((0..n.min(r.exits_count as usize)).filter(|i| !r.is_claimed(*i)).collect());
+        }
         // In one slot: a node that is behind has no record yet of a batch that another says is settled.
         let mut read = self.rpc.accounts(&[self.vault(), self.record(vault::BATCH_SEED, seq)])?.into_iter();
         if u64_at(&self.of_vault(read.next().flatten())?, vault::V_SEQ)? <= seq {
@@ -1497,6 +1542,7 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Send the token account `account` of `owner` into the vault's ledger, where it has its tokens at the same address (`crossing::SEND_TOKEN`). The payer lends it its rent there.
     pub fn send_token(&self, account: &Address, owner: &Keypair) -> Result<u64, String> {
+        if self.clean.is_some() { return Err("use enqueue with a mint and source token account".into()); }
         let payer = self.payer()?;
         let key = Pubkey::new_from_array(*account);
         let held = self.account(&key)?.ok_or_else(|| format!("no account at {key}"))?;
@@ -1612,6 +1658,7 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     fn slash(&self, staker: &Address, evidence: &Evidence) -> Result<u64, String> {
+        if self.clean.is_some() { return self.slash_equivocation(staker, evidence); }
         let s = self.staker(staker)?.ok_or("no stake to take")?;
         let signed: Vec<_> = evidence.signed().into_iter().map(|(m, sig)| (*staker, sig, m)).collect();
         let mut accounts = vec![rw(self.vault()), rw(self.staker_address(staker)), rw(self.staker_address(&s.to)), rw(self.bond_account), rw(self.mint), rw(self.finder_tokens), ro(TOKEN), ro(SYSVAR_INSTRUCTIONS)];
@@ -1699,6 +1746,9 @@ impl<R: L1Rpc> VaultClient<R> {
         if amount != 0 {
             return Err("SEAL (84) appends to the zero-lamport SSQULOG1 input log (amount must be 0)".into());
         }
+        if self.clean.is_some() {
+            return self.enqueue(clean::Kind::EpochEnvelope, *commitment, amount, refund_to, envelope_wire, None);
+        }
         if envelope_wire.is_empty() || envelope_wire.len() > 2496 {
             return Err(format!("SEAL (84) envelope must be 1..=2496 bytes (got {})", envelope_wire.len()));
         }
@@ -1743,6 +1793,9 @@ impl<R: L1Rpc> VaultClient<R> {
         extra_accounts: Vec<AccountMeta>,
     ) -> Result<u64, String> {
         let payer = self.payer()?;
+        if self.clean.is_some() {
+            return self.invoke_exit(first, &clean::leaves(exits)?, index, from_account, call_bytes, target_program, extra_accounts);
+        }
         let tramp_id = self
             .trampoline_program_id
             .map(Pubkey::new_from_array)
@@ -1756,7 +1809,6 @@ impl<R: L1Rpc> VaultClient<R> {
         let to = vault::paid_to(batch.as_slice().try_into().map_err(|_| "not a batch's record")?, &exit.recipient);
         let (recipient, paid) = (Pubkey::new_from_array(to), Pubkey::new_from_array(bytes_at(&batch, vault::B_PAYER)?));
         let tramp_pda = Pubkey::find_program_address(&[vault::TRAMPOLINE_SEED, &self.vault_address], &tramp_id).0;
-        let caller_pda = Pubkey::find_program_address(&[vault::CALLER_SEED, &self.vault_address, from_account], &tramp_id).0;
         let mut accounts = vec![
             rw(self.vault()),
             rw(record),
@@ -1765,9 +1817,8 @@ impl<R: L1Rpc> VaultClient<R> {
             ro(tramp_pda),
             ro(self.program()),
             ro(Pubkey::new_from_array(target_program)),
-            rw(caller_pda),
         ];
-        accounts.extend(extra_accounts);
+        accounts.extend(clean::call_accounts(call_bytes, target_program, extra_accounts)?);
         let data = [
             &[vault::TRAMPOLINE_OP][..],
             &claim_data(&self.vault_address, first, exits, index),
@@ -1799,6 +1850,7 @@ fn signatures_of(cert: &Certificate, message: &[u8], quorum: usize) -> Result<In
 
 impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     fn observe_vault(&self) -> Result<L1VaultSnapshot, String> {
+        if self.clean.is_some() { return self.observe_clean(); }
         let keys = [self.vault(), SYSVAR_CLOCK, self.mint, self.bond_account, self.finder_tokens, self.staker_address(&self.staker)];
         let mut looks = 1;
         let (vault_lamports, v, pending_deposits, mut read) = loop {
@@ -1879,6 +1931,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
     fn deposit(&self, amount: u64, to: &Digest, refund_to: Option<Address>) -> Result<u64, String> {
         let payer = self.payer()?;
+        if self.clean.is_some() {
+            if to[32..] != [0; 18] { return Err("recipient does not fit an L2 account key".into()); }
+            return self.enqueue(clean::Kind::Deposit, bytes_at(to, 0)?, amount, refund_to, &[], None);
+        }
         let back = refund_to.map_or_else(Vec::new, |k| k.to_vec());
         let data = [&[vault::DEPOSIT][..], &amount.to_le_bytes(), to, &back].concat();
         let mut index = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
@@ -1899,7 +1955,27 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
     }
 
     fn execute_action(&self, action: &L1Action) -> Result<u64, String> {
+        if self.clean.is_some() {
+            match action {
+                L1Action::ClaimExit { first, exits, index } => return self.claim_exit(*first, &clean::leaves(exits)?, *index, None),
+                L1Action::ReclaimDeposit { index, recipient } => {
+                    if self.inbox_record(*index)?.refund != *recipient { return Err("wrong refund address".into()); }
+                    return self.reclaim(*index, None);
+                }
+                L1Action::SettlePending => return self.settle_pending(),
+                L1Action::Tidy => return self.tidy_inbox(),
+                L1Action::Slash { .. } | L1Action::SettleTrustlessProof { .. }
+                    | L1Action::SettleExternal { .. } | L1Action::SettleReceipt { .. } | L1Action::EscapeFrozen { .. } => {}
+                #[cfg(feature = "last-proof")]
+                L1Action::SettleLastProof { .. } => {}
+                _ => return Err("this action requires the legacy vault".into()),
+            }
+        }
         match action {
+            L1Action::SettlePending => Ok(0),
+            L1Action::SettleExternal { frame, proof, state_size } => self.verify_and_settle(frame, proof, *state_size),
+            L1Action::SettleReceipt { frame, receipt } => self.settle_receipt(*receipt, frame),
+            L1Action::EscapeFrozen { receipt, destination } => self.escape_frozen(*receipt, *destination),
             L1Action::AnchorMicroBatch { seal, signers } => {
                 if signers.is_empty() || signers.len() > vault::MAX_L1_ANCHOR_SEATS {
                     return Err(format!("ANCHOR requires 1..={} Ed25519 seats (got {})", vault::MAX_L1_ANCHOR_SEATS, signers.len()));
@@ -2061,6 +2137,10 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 
 // --- Settling a batch ---
 
+#[path = "l1_clean.rs"]
+pub mod clean;
+#[path = "l1_external.rs"]
+mod external;
 #[path = "l1_settle.rs"]
 mod settling;
 pub use settling::{most_at_once, word_fits};
@@ -2223,6 +2303,16 @@ pub struct HttpRpc {
 }
 
 impl HttpRpc {
+    fn program_accounts(&self, program: &Pubkey, config: Value) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        let r = self.call("getProgramAccounts", json!([program.to_string(), config]))?;
+        let of = |v: &Value| {
+            let key = v["pubkey"].as_str().and_then(|s| Pubkey::try_from(s).ok()).ok_or("getProgramAccounts: not an address")?;
+            Ok((key, Self::account_of(&v["account"])?.ok_or("getProgramAccounts: no account")?))
+        };
+        r.as_array().ok_or("getProgramAccounts: not a list")?.iter().map(of).collect()
+    }
+
+
     pub fn new(rpc_url: impl Into<String>) -> Self {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
         let rpc_url = rpc_url.into();
@@ -2410,14 +2500,15 @@ impl L1Rpc for HttpRpc {
         self.accounts_by(keys, json!({ "encoding": "base64", "commitment": "confirmed", "dataSlice": { "offset": 0, "length": len } }))
     }
 
+    fn receipts(&self, program: &Pubkey, vault: &Address) -> Result<Vec<(Pubkey, L1Account)>, String> {
+        let config = json!({ "encoding": "base64", "commitment": "confirmed", "dataSlice": {"offset": 0, "length": 448},
+            "filters": [{"memcmp": {"offset": 136, "bytes": bs58::encode(vault).into_string()}}] });
+        self.program_accounts(program, config)
+    }
+
     fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "filters": [{ "dataSize": len }] });
-        let r = self.call("getProgramAccounts", json!([program.to_string(), config]))?;
-        let of = |v: &Value| {
-            let key = v["pubkey"].as_str().and_then(|s| Pubkey::try_from(s).ok()).ok_or("getProgramAccounts: not an address")?;
-            Ok((key, Self::account_of(&v["account"])?.ok_or("getProgramAccounts: no account")?))
-        };
-        r.as_array().ok_or("getProgramAccounts: not a list")?.iter().map(of).collect()
+        self.program_accounts(program, config)
     }
 
     fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
