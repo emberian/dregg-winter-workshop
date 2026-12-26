@@ -804,6 +804,7 @@ census	dreggference-node	bin:payword-settlement	-	tests::	light	-	-
 census	dreggference-node	example:confidential_buyer	-	conditional_request:: delivery:: tests::	light	-	-
 census	dreggference-node	example:verified_purchase	-	market::	light	-	-
 census	dreggference-node	lib	-	bonsai_engine::	light	-	-
+bonsai-audit	dreggference-node	lib	-	bonsai_engine::meter::signed::sparse::lean_schedule_screens_signed_streams	light	BONSAI_AUDIT_PLAN=/tank/lanes/dww-integ-loop/src/hfhss/lean/.lake/build/bin/bonsai-audit-plan	--ignored --exact --nocapture
 census	dreggference-node	lib	-	http_node::	light	-	-
 census	dreggference-node	lib	-	paid_service::	light	-	-
 census	dreggference-node	lib	-	protocol_lab::	light	-	-
