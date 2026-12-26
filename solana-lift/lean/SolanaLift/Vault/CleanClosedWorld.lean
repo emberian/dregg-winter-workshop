@@ -1053,6 +1053,112 @@ is impossible on a successful run of this vault. -/
   rw [twice, List.count_cons_self, List.count_cons_self] at h
   omega
 
+/-- Where a frame was live in the instruction loop. The instruction and
+the preceding top-level calls come from the message and its executor.
+The nested case observes a reached syscall and the push it requested.
+No constructor assumes an instruction, handler, or transaction succeeded. -/
+inductive LiveFrame (env : Svm.ExecEnv) (tx : Svm.Txn) (w : Array Bool) :
+    Svm.TxnCtx → Nat → Nat → Nat → Frame → Frame → Prop where
+  | instruction {t V : Svm.TxnCtx} {cu i fuel n : Nat} {ix : Svm.CompiledInstr}
+      (found : tx.instrs[i]? = some ix) (depth : n + 1 = Svm.maxInstructionStackDepth - t.stack.length)
+      (push : (t.beginTopLevel (tx.instrInfo w ix) i).push (tx.instrInfo w ix) = .ok V) :
+      LiveFrame env tx w t cu i (fuel + 1)
+        ⟨n, V, tx.instrInfo w ix, cu⟩ ⟨n, V, tx.instrInfo w ix, cu⟩
+  | later {t : Svm.TxnCtx} {cu i fuel : Nat} {ix : Svm.CompiledInstr} {start p : Frame}
+      (found : tx.instrs[i]? = some ix)
+      (there : LiveFrame env tx w
+        (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).txn
+        (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).cu (i + 1) fuel start p) :
+      LiveFrame env tx w t cu i (fuel + 1) start p
+  | invoke {t : Svm.TxnCtx} {cu i fuel : Nat} {start p q : Frame}
+      {rp : Svm.ReadyProgram} {d : Bool} {sr : Svm.Serialized}
+      {key : UInt32} {abi : Svm.Sys.CpiAbi} {s : Svm.VmState} {e : Svm.InvokeCtx} {U : Svm.TxnCtx}
+      (caller : LiveFrame env tx w t cu i fuel start p) (sel : Selected env p rp d sr)
+      (cm : p.atCall env rp d sr key s e) (form : formOf env.features key = some abi)
+      (asks : CallsAt rp.program.memCfg abi s e q.instr U q.cu)
+      (depth : p.n = q.n + 1) (push : U.push q.instr = .ok q.table) :
+      LiveFrame env tx w t cu i fuel start q
+
+private theorem split_success {tx : Svm.Txn} {w : Array Bool} {t : Svm.TxnCtx} {cu i fuel : Nat}
+    {ix : Svm.CompiledInstr} (found : tx.instrs[i]? = some ix)
+    (ok : (Svm.runInstructions env tx w t cu i (fuel + 1)).status = .ok ()) :
+    (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).result = .ok () ∧
+      (Svm.runInstructions env tx w (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).txn
+        (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).cu (i + 1) fuel).status = .ok () := by
+  rw [Svm.runInstructions, found] at ok
+  dsimp only at ok
+  have first : (Svm.executeTopLevel env t (tx.instrInfo w ix) cu i).result = .ok () := by
+    split at ok
+    · cases ok
+    · assumption
+  rw [first] at ok
+  exact ⟨first, ok⟩
+
+/-- The next top-level instruction in a successful loop supplies an
+observation of its first frame. -/
+theorem LiveFrame.first {tx : Svm.Txn} {w : Array Bool} {t : Svm.TxnCtx} {cu i fuel : Nat}
+    {ix : Svm.CompiledInstr} (found : tx.instrs[i]? = some ix) (empty : t.stack = [])
+    (ok : (Svm.runInstructions env tx w t cu i (fuel + 1)).status = .ok ()) :
+    ∃ V, LiveFrame env tx w t cu i (fuel + 1)
+      ⟨Svm.maxInstructionStackDepth - 1, V, tx.instrInfo w ix, cu⟩
+      ⟨Svm.maxInstructionStackDepth - 1, V, tx.instrInfo w ix, cu⟩ := by
+  have first_ := (split_success found ok).1
+  have depth : Svm.maxInstructionStackDepth - 1 + 1 = Svm.maxInstructionStackDepth - t.stack.length := by
+    rw [empty]; decide
+  cases hp : (t.beginTopLevel (tx.instrInfo w ix) i).push (tx.instrInfo w ix) with
+  | error err =>
+    change (Svm.executeInstrN (Svm.maxInstructionStackDepth - t.stack.length) env
+      (t.beginTopLevel (tx.instrInfo w ix) i) (tx.instrInfo w ix) cu).result = .ok () at first_
+    rw [← depth, Svm.executeInstrN, hp] at first_
+    cases first_
+  | ok V => exact ⟨V, .instruction found depth hp⟩
+
+/-- A single success of the whole instruction loop settles the outcome
+of each reached syscall, even when observing its pending callee. -/
+theorem LiveFrame.active {tx : Svm.Txn} {w : Array Bool} {t : Svm.TxnCtx} {cu i fuel : Nat}
+    (live : LiveFrame env tx w t cu i fuel start p) (empty : t.stack = [])
+    (ok : (Svm.runInstructions env tx w t cu i fuel).status = .ok ()) :
+    start.table.keys = t.keys ∧ Active env start p := by
+  induction live with
+  | @instruction t V cu i fuel n ix found depth push =>
+    have good := (split_success found ok).1
+    change (Svm.executeInstrN (Svm.maxInstructionStackDepth - t.stack.length) env
+      (t.beginTopLevel (tx.instrInfo w ix) i) (tx.instrInfo w ix) cu).result = .ok () at good
+    rw [← depth] at good
+    exact ⟨pushed_keys (U := t.beginTopLevel (tx.instrInfo w ix) i) push,
+      .root (U := t.beginTopLevel (tx.instrInfo w ix) i) empty push good⟩
+  | @later t cu i fuel ix start p found there ih =>
+    have inv : Svm.AccountInv (Svm.SystemWrite (Svm.System.durableNonce env.lastBlockhash.1))
+        (fun T => T.keys = t.keys) := ⟨fun _ _ _ _ _ h => h, fun _ _ _ eq h => eq.trans h⟩
+    have same := Svm.executeTopLevel_keeps env inv [] t (tx.instrInfo w ix) cu i ⟨rfl, empty⟩
+    obtain ⟨keys, a⟩ := ih same.2 (split_success found ok).2
+    exact ⟨keys.trans same.1, a⟩
+  | @invoke t cu i fuel start p q rp d sr key abi s e U caller sel cm form asks depth push ih =>
+    obtain ⟨keys, a⟩ := ih empty ok
+    have good := a.facts.2.2
+    rw [Svm.dispatch_bpf sel.program] at good
+    obtain ⟨last, final, ran, -⟩ := bpf_back sel.input good
+    obtain ⟨_, _, back⟩ := successful_call (prog := rp.program) (handler := (p.course env rp sr).handler)
+      (key := key) (s := s) (e := e) (last := last) (final := final) _ _ _ cm ran
+    exact ⟨keys, .child a sel cm form back asks depth push⟩
+
+/-- Every frame observed in the successful message loop on the admitted
+key table has at most one vault. When outside programs never reach an
+invocation in this instruction the exact position follows as well. -/
+theorem never_within_transaction {I : Svm.Pubkey} {out : Assembled} {bank : Svm.Bank}
+    {tx : Svm.Txn} {ad : Svm.Admitted} {t : Svm.TxnCtx} {cu : Nat}
+    (own : Clean.outside (keyWords I) = false) (admitted : Svm.admitTxn bank tx = .ok ad)
+    (keys : t.keys = ad.keys) (empty : t.stack = [])
+    (ok : (Svm.runInstructions env tx ad.writable t cu 0 tx.instrs.size).status = .ok ())
+    (live : LiveFrame env tx ad.writable t cu 0 tx.instrs.size start p)
+    (inst : Installed env start I out) :
+    (programs p.table.keys p.table.stack).count (keyWords I) ≤ 1 ∧
+    (NoOutgoing env start → LeafPosition (keyWords I) (programs p.table.keys p.table.stack)) := by
+  obtain ⟨same, a⟩ := live.active empty ok
+  rw [a.facts.1]
+  exact ⟨(never_within_itself own admitted (same.trans keys) inst a).2,
+    fun no => (never_within_itself' own inst no a).2.1⟩
+
 end Frames
 
 /-- Even a single intervening frame cannot make a second vault frame legal. -/
@@ -1816,6 +1922,9 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   installed_of_fair
   noOutgoing_of_code
   tooth_active_self
+  LiveFrame.first
+  LiveFrame.active
+  never_within_transaction
   Active.topLevel
   Active.stack
   Active.leaves
