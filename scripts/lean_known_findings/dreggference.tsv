@@ -35,7 +35,6 @@ premise never established	Dreggference.Evm.P3OrdinaryRun.At	run: the verifier pr
 premise never established	Dreggference.Evm.P3OrdinaryRun.Mid	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.P3PaymentEffects.DisjointInputs	run: the pre-send nullifier check excludes the sender's inputs
 premise never established	Dreggference.Evm.P3RoundShifts.SIn	run: the verifier program's state at this point, set by the code before it
-premise never established	Dreggference.Evm.P3SoundnessBudget.Covered	to prove: per outer round from the round polynomials' degrees; later rounds by the PCS bound
 premise never established	Dreggference.Evm.P3SoundnessBudget.Reductions	trust: round-by-round to ROM/QROM reduction bounds for this transcript and hash width
 premise never established	Dreggference.Evm.P3WideLine.Frame	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.PikkuFoldSeam.E0	run: the verifier program's state at this point, set by the code before it
@@ -91,7 +90,6 @@ premise never established	Dreggference.Evm.PikkuFoldSeam.Scan	run: the verifier 
 premise never established	Dreggference.Evm.PikkuFoldSeam.St	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.PikkuFoldSeam.Tested	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.PikkuFoldSeam.Vars	run: the verifier program's state at this point, set by the code before it
-premise never established	Dreggference.Evm.RowError.Defects	to prove: per draw from the round polynomial's degree (a nonzero low-degree witness)
 premise never established	Dreggference.Evm.Seg.Accepted	trust: the proof system, at each instance's proof shown
 premise never established	Dreggference.Evm.Seg.Handoff.Words	run: what the cut's stack words say of the jump, checked by the receiver
 premise never established	Dreggference.Evm.Seg.KeccakReqs	trust: the Keccak coprocessor's proof, at the proof shown

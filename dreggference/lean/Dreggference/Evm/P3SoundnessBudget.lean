@@ -13,9 +13,10 @@ interactive experiment for one trace. The former prices an opening and leaves
 a list of candidates for the caller's draws.
 
 This file proves a root count over that list and composes it with explicit
-PCS and Fiat–Shamir hypotheses. It does not construct the state function for
-the actual verifier, prove a reduction for the Keccak transcript or instantiate
-the list guarantee. The Standard128 design also changes both widths.
+PCS and Fiat–Shamir hypotheses. The state function of the S03 and ExitP
+verifier, with a list of one polynomial at every outer prefix, is
+`NativePaymentRbr.covered`. No reduction for the Keccak transcript is proved
+here. The Standard128 design also changes both widths.
 -/
 namespace Dreggference.Evm.P3SoundnessBudget
 set_option autoImplicit false

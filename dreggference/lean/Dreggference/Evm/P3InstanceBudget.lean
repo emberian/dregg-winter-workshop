@@ -25,10 +25,11 @@ is proved today about the two concrete programs, `P3S03Program.system` and
   the numerators those theorems prove (137 and 125): the ledger's per-draw
   caps cover the proved totals.
 
-What the budget still asks and nothing proves: a bound at every prefix of
-the transcript (the state function behind `Covered`; `s03_bits` counts
-complete challenge tuples), the opening's own error, and the reductions from
-the hashed transcript to the interactive experiment.
+The bound at every prefix of the transcript (the state function behind
+`Covered`, where `s03_bits` counts complete challenge tuples) is
+`NativePaymentRbr.covered`. What the budget still asks and nothing proves: the
+opening's own error, and the reductions from the hashed transcript to the
+interactive experiment.
 -/
 namespace Dreggference.Evm.P3InstanceBudget
 set_option autoImplicit false
