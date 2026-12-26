@@ -361,8 +361,8 @@ impl TickDedupSet {
 
     #[inline(always)]
     fn token_key(token: &[u8; 16]) -> u128 {
-        let v = u128::from_le_bytes(*token);
-        if v == 0 { 1 } else { v }
+        // The generation, not a token value, marks an unused bucket.
+        u128::from_le_bytes(*token)
     }
 
     #[inline(always)]
@@ -2192,6 +2192,14 @@ impl ForwardPacket {
         write_forward_wire(out, self.tick_id, self.cohort_id, &self.iv, &self.ahdr, &self.payload);
     }
 
+    pub(crate) fn write_header(&self, out: &mut Vec<u8>) {
+        write_forward_wire(out, self.tick_id, self.cohort_id, &self.iv, &self.ahdr, &[]);
+    }
+
+    pub(crate) fn update_from_hop(&mut self, wire: &[u8]) {
+        read_wire_back(wire, &mut self.iv, &mut self.ahdr, &mut self.payload);
+    }
+
     pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
         if buf.len() < FWD_WIRE_HDR_LEN {
             return Err(HornetError::TruncatedWirePacket {
@@ -2304,23 +2312,20 @@ pub struct BackwardPacket {
 
 impl BackwardPacket {
     pub fn to_wire(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.write_wire_into(&mut out);
+        let mut out = Vec::with_capacity(BWD_WIRE_HDR_LEN + self.payload.len());
+        self.write_header(&mut out);
+        out.extend_from_slice(&self.payload);
         out
     }
 
-    /// Replace a batch writer's scratch space with this frame.
-    pub(crate) fn write_wire_into(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write_header(&self, out: &mut Vec<u8>) {
         out.clear();
-        out.reserve(BWD_WIRE_HDR_LEN + self.payload.len());
+        out.reserve(BWD_WIRE_HDR_LEN);
         out.extend_from_slice(&self.tick_id.to_le_bytes());
         out.extend_from_slice(&self.cohort_id.to_le_bytes());
         out.extend_from_slice(&self.iv);
         out.extend_from_slice(&self.ahdr);
-        for tag in &self.payload_tags {
-            out.extend_from_slice(tag);
-        }
-        out.extend_from_slice(&self.payload);
+        out.extend_from_slice(self.payload_tags.as_flattened());
     }
 
     pub fn from_wire(buf: &[u8]) -> Result<Self, HornetError> {
@@ -5429,6 +5434,25 @@ fn affine_e2e_open_siv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_and_one_are_distinct_across_growth_and_tick_rollover() {
+        let mut set = TickDedupSet::with_capacity(1);
+        for order in [[0u128, 1], [1, 0]] {
+            for key in order.into_iter().chain(2..100) {
+                let token = key.to_le_bytes();
+                assert!(!set.contains(&token));
+                assert!(set.insert(&token));
+            }
+            for key in 0u128..100 {
+                assert!(set.contains(&key.to_le_bytes()));
+                assert!(!set.insert(&key.to_le_bytes()));
+            }
+            assert_eq!(set.len_in_tick(), 100);
+            set.reset_tick();
+            assert_eq!(set.len_in_tick(), 0);
+        }
+    }
     use crate::stamps::{PqStampMint, StampMsg, StampTier, TierMintKeys};
 
     #[test]
