@@ -2417,18 +2417,21 @@ impl FlowSeatSecret {
         if self.hint_slab.is_some() {
             return None;
         }
-        let polys = 2 * FLOW_RANK + self.backup_from_dealer_ntt.len() * FLOW_RANK;
+        // FLOWSEC3 has only the aggregate Shamir evaluation. It can move to an unrelated roster.
+        let shamir_only = self.backup_from_dealer_ntt.is_empty();
+        let additive = if shamir_only { &[][..] } else { &self.s_additive_ntt[..] };
+        let polys = FLOW_RANK + additive.len() + self.backup_from_dealer_ntt.len() * FLOW_RANK;
         let escrow_extra = self.escrow.as_ref().map_or(0, |e| {
             4 + 32 + e.subset_z_at_seat.len() * 16 + usize::from(self.num_seats) * e.subset_z_at_seat.len() * 32
         });
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
             18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48 + escrow_extra,
         ));
-        out.extend_from_slice(if self.escrow.is_some() { b"FLOWSEC2" } else { b"FLOWSEC1" });
+        out.extend_from_slice(if shamir_only { b"FLOWSEC3" } else if self.escrow.is_some() { b"FLOWSEC2" } else { b"FLOWSEC1" });
         for n in [self.seat, self.num_seats, self.threshold, self.backup_from_dealer_ntt.len() as u16, self.prss_terms.len() as u16] {
             out.extend_from_slice(&n.to_le_bytes());
         }
-        for c in self.s_shamir_ntt.iter().chain(self.s_additive_ntt.iter()).chain(self.backup_from_dealer_ntt.iter().flatten()).flatten().flatten() {
+        for c in self.s_shamir_ntt.iter().chain(additive.iter()).chain(self.backup_from_dealer_ntt.iter().flatten()).flatten().flatten() {
             out.extend_from_slice(&c.to_le_bytes());
         }
         out.extend_from_slice(&self.local_flood_seed);
@@ -2483,7 +2486,10 @@ impl FlowSeatSecret {
             }
             Ok(out)
         }
-        let (has_escrow, mut b) = if let Some(rest) = bytes.strip_prefix(b"FLOWSEC2") {
+        let shamir_only = bytes.starts_with(b"FLOWSEC3");
+        let (has_escrow, mut b) = if shamir_only {
+            (false, &bytes[8..])
+        } else if let Some(rest) = bytes.strip_prefix(b"FLOWSEC2") {
             (true, rest)
         } else if let Some(rest) = bytes.strip_prefix(b"FLOWSEC1") {
             (false, rest)
@@ -2495,11 +2501,17 @@ impl FlowSeatSecret {
             *x = u16::from_le_bytes(take(&mut b)?);
         }
         let [seat, num_seats, threshold, dealers, terms] = n;
-        if num_seats == 0 || num_seats > 2048 || seat >= num_seats || !(1..=num_seats).contains(&threshold) || dealers != num_seats {
+        if num_seats == 0 || num_seats > 2048 || seat >= num_seats || !(1..=num_seats).contains(&threshold) || dealers != (if shamir_only { 0 } else { num_seats }) {
+            return Err(FlowError::InvalidParameters);
+        }
+        // In a wire ceremony an operator has a seed for every (t-1)-set excluding itself.
+        if shamir_only && (num_seats > 10
+            || binom_bounded(usize::from(num_seats - 1), usize::from(threshold - 1), 252) != Some(usize::from(terms)))
+        {
             return Err(FlowError::InvalidParameters);
         }
         let s_shamir_ntt = one(&mut b)?;
-        let s_additive_ntt = one(&mut b)?;
+        let s_additive_ntt = if shamir_only { zero_crt_vec() } else { one(&mut b)? };
         let backup_from_dealer_ntt = all(&mut b, usize::from(dealers))?;
         let local_flood_seed = take(&mut b)?;
         let signing_secret = take(&mut b)?;
@@ -2670,17 +2682,24 @@ impl FlowSeatSecret {
         let lambdas = lagrange_at_zero_crt(active);
         let my_lambda = lambdas[my_pos];
         let mut s_eff_ntt = self.s_additive_ntt.clone();
-        for missing in 0..self.num_seats {
-            if active.contains(&missing) {
-                continue;
+        if self.backup_from_dealer_ntt.is_empty() {
+            // No additive dealers survive a wire reshare. Fold the whole evaluation at this seat.
+            for (out, x) in s_eff_ntt.iter_mut().flatten().zip(self.s_shamir_ntt.iter().flatten()) {
+                *out = [mul_mod(my_lambda[0], x[0], Q0), mul_mod(my_lambda[1], x[1], Q1)];
             }
-            let backup = &self.backup_from_dealer_ntt[missing as usize];
-            for r in 0..FLOW_RANK {
-                for c in 0..FLOW_DEGREE {
-                    let term0 = mul_mod(my_lambda[0], backup[r][c][0], Q0);
-                    let term1 = mul_mod(my_lambda[1], backup[r][c][1], Q1);
-                    s_eff_ntt[r][c][0] = add_mod(s_eff_ntt[r][c][0], term0, Q0);
-                    s_eff_ntt[r][c][1] = add_mod(s_eff_ntt[r][c][1], term1, Q1);
+        } else {
+            for missing in 0..self.num_seats {
+                if active.contains(&missing) {
+                    continue;
+                }
+                let backup = &self.backup_from_dealer_ntt[missing as usize];
+                for r in 0..FLOW_RANK {
+                    for c in 0..FLOW_DEGREE {
+                        let term0 = mul_mod(my_lambda[0], backup[r][c][0], Q0);
+                        let term1 = mul_mod(my_lambda[1], backup[r][c][1], Q1);
+                        s_eff_ntt[r][c][0] = add_mod(s_eff_ntt[r][c][0], term0, Q0);
+                        s_eff_ntt[r][c][1] = add_mod(s_eff_ntt[r][c][1], term1, Q1);
+                    }
                 }
             }
         }

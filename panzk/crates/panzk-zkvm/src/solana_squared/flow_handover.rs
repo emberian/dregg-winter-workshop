@@ -31,6 +31,10 @@
 
 #![forbid(unsafe_code)]
 
+/// Operator protocol. The all-seat types below are local reference and migration helpers.
+#[cfg(feature = "full")]
+pub mod ceremony;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -574,7 +578,8 @@ pub struct VssCoeffCommitPok {
     pub z_e_plus_coeffs: Box<[[i64; FLOW_DEGREE]; FLOW_VSS_ROWS]>,
 }
 
-/// Pre-`ROLL` asynchronous announcement posted by an entering validator joining epoch `e + 1`.
+/// Local dealer record. Never broadcast this structure. It contains *all* evaluations.
+/// The native ceremony sends only proofs publicly and one sealed opening to each seat.
 ///
 /// Carries its V3S-certified public linear contribution `b_j = A^T s_j + e_j`, a real
 /// Fiat–Shamir with Aborts shortness proof [`EnteringShortnessPok`] defeating rogue cancellation
@@ -606,6 +611,9 @@ pub struct EnteringSeatDeal {
 
 impl Drop for EnteringSeatDeal {
     fn drop(&mut self) {
+        for evaluation in &mut self.announcement.backup_evals_ntt {
+            evaluation.as_flattened_mut().as_flattened_mut().zeroize();
+        }
         for noise_vec in &mut self.backup_noise_evals_ntt {
             for poly in noise_vec.iter_mut() {
                 for c in poly {
@@ -877,6 +885,18 @@ impl SeatDeltaAnnouncement {
         new_num_seats: usize,
         new_threshold: usize,
     ) -> Result<(), FlowError> {
+        if self.backup_evals_ntt.len() != new_num_seats {
+            return Err(FlowError::InvalidParameters);
+        }
+        if self.backup_evals_ntt.iter().flatten().flatten().any(|c| c[0] >= Q0 || c[1] >= Q1) {
+            return Err(FlowError::NonCanonicalResidue);
+        }
+        self.verify_commitments(matrix_seed, expected_seat, new_num_seats, new_threshold)
+    }
+
+    fn verify_commitments(
+        &self, matrix_seed: &[u8; 32], expected_seat: u16, new_num_seats: usize, new_threshold: usize,
+    ) -> Result<(), FlowError> {
         if new_num_seats == 0
             || new_num_seats > 2048
             || new_threshold == 0
@@ -888,18 +908,10 @@ impl SeatDeltaAnnouncement {
             || self.v3s_cert.dealer_seat != expected_seat
             || !self.v3s_cert.valid_public(&self.v3s_cert.b_dealer_ntt)
             || self.vss_higher_commits.len() != new_threshold - 1
-            || self.backup_evals_ntt.len() != new_num_seats
         {
             return Err(FlowError::InvalidParameters);
         }
-        if self.degree0_pok.b_extra_row0_ntt.iter().any(|c| c[0] >= Q0 || c[1] >= Q1)
-            || self
-                .backup_evals_ntt
-                .iter()
-                .flatten()
-                .flatten()
-                .any(|c| c[0] >= Q0 || c[1] >= Q1)
-        {
+        if self.degree0_pok.b_extra_row0_ntt.iter().any(|c| c[0] >= Q0 || c[1] >= Q1) {
             return Err(FlowError::NonCanonicalResidue);
         }
 
@@ -910,7 +922,7 @@ impl SeatDeltaAnnouncement {
             .iter()
             .flatten()
             .chain(self.degree0_pok.z_e_plus_coeffs.iter().flatten())
-            .any(|&v| v.abs() > max_z0)
+            .any(|&v| v.unsigned_abs() > max_z0 as u64)
         {
             return Err(FlowError::InvalidParameters);
         }
@@ -952,9 +964,19 @@ impl SeatDeltaAnnouncement {
             return Err(FlowError::InvalidParameters);
         }
 
+        Self::verify_higher(matrix_seed, new_num_seats, new_threshold, self.new_seat,
+            self.seat_weight, &self.seat_pubkey, &self.vss_higher_commits)
+    }
+
+    fn verify_higher(
+        matrix_seed: &[u8; 32], new_num_seats: usize, new_threshold: usize, seat: u16,
+        weight: u64, public: &[u8; 32], higher: &[VssCoeffCommitPok],
+    ) -> Result<(), FlowError> {
+        let a_hat = expand_flow_matrix_ntt(matrix_seed);
+        let a_extra_hat = expand_handover_vss_extra_row_ntt(matrix_seed);
         // 2. Verify mixed FS-with-Aborts PoK on every higher-degree VSS commitment B_{j, d}^+.
         let max_ze_vss = HANDOVER_VSS_MASK_BOUND - HANDOVER_VSS_BETA;
-        for (idx, vss) in self.vss_higher_commits.iter().enumerate() {
+        for (idx, vss) in higher.iter().enumerate() {
             if vss
                 .b_plus_ntt
                 .iter()
@@ -968,7 +990,7 @@ impl SeatDeltaAnnouncement {
                 .z_e_plus_coeffs
                 .iter()
                 .flatten()
-                .any(|&v| v.abs() > max_ze_vss)
+                .any(|&v| v.unsigned_abs() > max_ze_vss as u64)
             {
                 return Err(FlowError::InvalidParameters);
             }
@@ -986,9 +1008,9 @@ impl SeatDeltaAnnouncement {
                 matrix_seed,
                 new_num_seats,
                 new_threshold,
-                self.new_seat,
-                self.seat_weight,
-                &self.seat_pubkey,
+                seat,
+                weight,
+                public,
                 (idx + 1) as u16,
                 &vss.b_plus_ntt,
                 &wd_plus,
@@ -1162,7 +1184,7 @@ impl SeatDeltaAnnouncement {
                     let cs = negacyclic_mul_sparse_ternary(&c_coeffs, &s_raw[r]);
                     for k in 0..FLOW_DEGREE {
                         let v = y_s[r][k] + cs[k];
-                        if v.abs() > max_z0 {
+                        if v.unsigned_abs() > max_z0 as u64 {
                             accept = false;
                             break;
                         }
@@ -1177,7 +1199,7 @@ impl SeatDeltaAnnouncement {
                         let ce = negacyclic_mul_sparse_ternary(&c_coeffs, &e_plus_raw[row]);
                         for k in 0..FLOW_DEGREE {
                             let v = y_e[row][k] + ce[k];
-                            if v.abs() > max_z0 {
+                            if v.unsigned_abs() > max_z0 as u64 {
                                 accept = false;
                                 break;
                             }
@@ -1200,6 +1222,34 @@ impl SeatDeltaAnnouncement {
             }
         };
 
+        let (vss_higher_commits, backup_evals_ntt, backup_noise_evals_ntt) =
+            Self::share_constant(matrix_seed, dealer_seed, new_seat, new_num_seats, new_threshold,
+                seat_weight, seat_pubkey, &s_ntt, &e_plus_ntt);
+        Ok(EnteringSeatDeal {
+            announcement: SeatDeltaAnnouncement {
+                new_seat,
+                seat_weight,
+                seat_pubkey,
+                v3s_cert,
+                degree0_pok,
+                vss_higher_commits,
+                backup_evals_ntt,
+            },
+            backup_noise_evals_ntt,
+            s_additive_ntt: *s_ntt,
+            local_flood_seed,
+            signing_secret,
+        })
+    }
+
+    /// Reuse the same higher coefficient proofs for a fresh short secret or a weighted old evaluation.
+    fn share_constant(
+        matrix_seed: &[u8; 32], dealer_seed: [u8; 32], new_seat: u16, new_num_seats: usize,
+        new_threshold: usize, seat_weight: u64, seat_pubkey: [u8; 32],
+        s_ntt: &[CrtPoly; FLOW_RANK], e_plus_ntt: &[CrtPoly; FLOW_VSS_ROWS],
+    ) -> (Vec<VssCoeffCommitPok>, Vec<[CrtPoly; FLOW_RANK]>, Vec<Box<[CrtPoly; FLOW_VSS_ROWS]>>) {
+        let a_hat = expand_flow_matrix_ntt(matrix_seed);
+        let a_extra_hat = expand_handover_vss_extra_row_ntt(matrix_seed);
         // Sample uniform mod-Q Shamir coefficient polynomials C_{j, 1..t-1} and bounded VSS noise
         // polynomials E_{j, 1..t-1}^+, commit B_{j, d}^+ = A_{vss} C_{j, d} + E_{j, d}^+, and prove shortness.
         let deg = new_threshold - 1;
@@ -1286,7 +1336,7 @@ impl SeatDeltaAnnouncement {
                     let ce = negacyclic_mul_sparse_ternary(&c_coeffs, &e_d_raw[row]);
                     for k in 0..FLOW_DEGREE {
                         let v = y_e[row][k] + ce[k];
-                        if v.abs() > max_ze_vss {
+                        if v.unsigned_abs() > max_ze_vss as u64 {
                             accept = false;
                             break;
                         }
@@ -1345,21 +1395,13 @@ impl SeatDeltaAnnouncement {
             }
         }
 
-        Ok(EnteringSeatDeal {
-            announcement: SeatDeltaAnnouncement {
-                new_seat,
-                seat_weight,
-                seat_pubkey,
-                v3s_cert,
-                degree0_pok,
-                vss_higher_commits,
-                backup_evals_ntt,
-            },
-            backup_noise_evals_ntt,
-            s_additive_ntt: *s_ntt,
-            local_flood_seed,
-            signing_secret,
-        })
+        for coefficient in &mut c_polys_ntt {
+            coefficient.as_flattened_mut().as_flattened_mut().zeroize();
+        }
+        for coefficient in &mut e_polys_ntt {
+            coefficient.as_flattened_mut().as_flattened_mut().zeroize();
+        }
+        (vss_higher_commits, backup_evals_ntt, backup_noise_evals_ntt)
     }
 }
 
