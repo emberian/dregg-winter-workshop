@@ -2,6 +2,7 @@
 import Dreggference.Finality.Ssz
 import Dreggference.Finality.Quorum
 import Dsig.Bls12381.Statement
+import Dsig.Tactics.StdAxioms
 
 /-!
 # An Ethereum light client as the relation a proof establishes
@@ -72,6 +73,8 @@ or the chain it reads computed a digest of. The proof uses one honest signer per
 trust window. The optimistic header and the force-update path after `UPDATE_TIMEOUT` (liveness,
 not safety) are left out, and so is a genesis-slot finalized header. This is the Fulu layout:
 under Gloas the light-client header carries only the execution block hash.
+`ReturnedBlock` uses the shared signing and individual-finality lemmas for both layouts.
+It treats the hash returned by a committee-learning step separately from the stored slot.
 -/
 
 namespace Dreggference.Finality.EthereumChain
@@ -291,6 +294,18 @@ theorem execution_binds {s s' : State} {h g : LightHeader} (o : Opened s h) (o' 
 
 /-! ## The light client's assumptions -/
 
+/-- The part of the chain shared by the full-header and hash-only receivers.
+The proofs of the state openings depend on the fork layout. -/
+structure BeaconCore where
+  canonical : Header → Prop
+  final : Header → Prop
+  committee : Nat → Committee
+  nextPath : Header → List Word
+  finalOf : Header → Header
+  finalityPath : Header → List Word
+  final_canonical : ∀ {h}, final h → canonical h
+  one_per_slot : ∀ {f g}, final f → final g → f.slot = g.slot → f = g
+
 /-- The canonical beacon chain from the Altair fork on, as the light client reads it.
 
 * `canonical`: headers of the canonical chain; `final`: its finalized headers; `committee p`: the
@@ -305,16 +320,8 @@ theorem execution_binds {s s' : State} {h g : LightHeader} (o : Opened s h) (o' 
   the stake equivocates).
 
 Nothing in the repository instantiates it: it is the chain the light client is a client of. -/
-structure Beacon where
-  canonical : Header → Prop
-  final : Header → Prop
-  committee : Nat → Committee
+structure Beacon extends BeaconCore where
   currentPath : Header → List Word
-  nextPath : Header → List Word
-  finalOf : Header → Header
-  finalityPath : Header → List Word
-  final_canonical : ∀ {h}, final h → canonical h
-  one_per_slot : ∀ {f g}, final f → final g → f.slot = g.slot → f = g
   currentOpens : ∀ {h}, canonical h →
     branch sha ((committee (period h.slot.toNat)).root sha) (currentPath h) Ssz.current
       h.state = true
@@ -338,7 +345,7 @@ structure Beacon where
   under a sync-committee domain of this network only the root of a canonical header. The pair it
   hashed into a message `m` is `(signedObject m, signedDomain m)`, and the header whose root it
   signed `signedHeader m`, so the blocks it hashed are named. -/
-structure Honest (agg : Aggregate) (n : Network) (b : Beacon) where
+structure SignatureTrust (agg : Aggregate) (n : Network) (b : BeaconCore) where
   signed : Key → Word → Prop
   faulty : Key → Bool
   signedObject : Word → Word
@@ -352,6 +359,10 @@ structure Honest (agg : Aggregate) (n : Network) (b : Beacon) where
     m = sha (signedObject m) (signedDomain m) ∧
     ((∃ e, signedDomain m = n.domainAt e) →
       b.canonical (signedHeader m) ∧ signedObject m = (signedHeader m).root sha)
+
+/-- Signing assumptions specialized to the full-header light client. -/
+abbrev Honest (agg : Aggregate) (n : Network) (b : Beacon) :=
+  SignatureTrust agg n b.toBeaconCore
 
 /-- The store agrees with the beacon chain: its finalized root opens to the light-client header
 `h` of a finalized header, its committees are the true ones of its period and the next. -/
@@ -373,12 +384,24 @@ def bootSeen (b : Beacon) (f : Header) (bs : Bootstrap) : List (List UInt8) :=
 /-- What checking the signature of an update signed by `c` hashes: `c` and the chain's committee
 of the signature period, the update's signing root and the one an honest signer hashed into the
 same message, the attested header and the header that signer signed. -/
+def signatureBlocks {agg : Aggregate} {n : Network} {b : BeaconCore} (hon : SignatureTrust agg n b)
+    (att : Header) (slot : Nat) (c : Committee) : List Bytes :=
+  let m := sha (att.root sha) (n.domainFor slot)
+  c.blocks ++ (b.committee (period slot)).blocks ++
+    [pairBlock (att.root sha, n.domainFor slot),
+      pairBlock (hon.signedObject m, hon.signedDomain m)] ++
+    att.blocks ++ (hon.signedHeader m).blocks
+
 def signedSeen {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg n b) (u : Update)
-    (c : Committee) : List (List UInt8) :=
-  c.blocks ++ (b.committee (period u.sigSlot)).blocks ++
-    [pairBlock (u.attested.beacon.root sha, n.domainFor u.sigSlot),
-      pairBlock (hon.signedObject (u.signingRoot n), hon.signedDomain (u.signingRoot n))] ++
-    u.attested.beacon.blocks ++ (hon.signedHeader (u.signingRoot n)).blocks
+    (c : Committee) : List Bytes :=
+  signatureBlocks hon u.attested.beacon u.sigSlot c
+
+/-- Blocks hashed to bind an individual finalized header, regardless of the store's slot. -/
+def finalityBlocks (b : BeaconCore) (att fin : Header) (path : List Word) (index : Nat) :
+    List Bytes :=
+  branchBlocks (fin.root sha) index path ++
+    branchBlocks ((b.finalOf att).root sha) index (b.finalityPath att) ++
+    fin.blocks ++ (b.finalOf att).blocks
 
 /-- The two branches of an update's next committee in the attested state (the update's and the
 chain's), if it carries one. -/
@@ -454,6 +477,35 @@ theorem signer_root {b : Beacon} {s : State} {h : LightHeader} {u : Update} {r :
       refine ⟨by rw [g.next r hs, e], .inr ⟨e, by rw [hs]; rfl⟩⟩
     · cases hs
 
+/-- Signature validation uses only the attested beacon header. It requires no execution
+payload or particular branch layout. -/
+theorem signed_canonical {agg : Aggregate} {n : Network} {b : BeaconCore}
+    (hon : SignatureTrust agg n b) {att : Header} {slot : Nat} {c : Committee}
+    {bits : Quorum.Bitmap} {sig : Bytes}
+    (key : c.root sha = (b.committee (period slot)).root sha)
+    (quorum : Quorum.quorum bits = true)
+    (accepted : agg (sha (att.root sha) (n.domainFor slot)).toList (participants c bits) sig) :
+    b.canonical att ∨ Clash (signatureBlocks hon att slot c) := by
+  by_cases col : Clash (signatureBlocks hon att slot c)
+  · exact .inr col
+  have hc := (committee_binds key).resolve_right fun cl =>
+    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [signatureBlocks, hx])
+  have ha := accepted
+  rw [hc] at ha
+  obtain ⟨i, _, good, signed⟩ :=
+    Quorum.honest_support (hon.budget _) quorum (hon.unforgeable quorum ha)
+  obtain ⟨m, dom⟩ := hon.discipline good signed
+  have m' : sha (att.root sha) (n.domainFor slot) =
+      sha (hon.signedObject (sha (att.root sha) (n.domainFor slot))) (hon.signedDomain (sha (att.root sha) (n.domainFor slot))) := m
+  obtain ⟨ro, rd⟩ := (sha_binds m').resolve_right fun cl => col (cl.mono fun x hx => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl <;> simp [signatureBlocks])
+  obtain ⟨canon, obj⟩ := dom ⟨epoch (max slot 1 - 1), rd.symm⟩
+  have same := (header_binds (ro.trans obj)).resolve_right fun cl =>
+    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [signatureBlocks, hx])
+  rw [same]
+  exact .inl canon
+
 /-- The attested header of an update that a store agreeing with the chain accepts, signed by any
 committee `c` the step names, is canonical, or two of the blocks checking the signature hashes
 collide. One honest signer suffices. -/
@@ -461,25 +513,38 @@ theorem attested_canonical {agg : Aggregate} {n : Network} {b : Beacon} (hon : H
     {s t : State} {h : LightHeader} {u : Update} {c : Committee} (g : Good b s h)
     (st : Step agg n s u c t) :
     b.canonical u.attested.beacon ∨ Clash (signedSeen hon u c) := by
-  by_cases col : Clash (signedSeen hon u c)
+  exact signed_canonical hon (signer_root g st.signed.1).1 st.supermajority st.signed.2
+
+/-- Match the supplied finality branch against the chain's opening at *the same* fork index,
+then bind the header itself, including its slot and body. -/
+theorem individual_finality {b : BeaconCore} {att fin : Header} {path : List Word} {index : Nat}
+    (checked : branch sha (fin.root sha) path index att.state = true)
+    (chain : b.final (b.finalOf att) ∧
+      branch sha ((b.finalOf att).root sha) (b.finalityPath att) index att.state = true) :
+    b.final fin ∨ Clash (finalityBlocks b att fin path index) := by
+  by_cases col : Clash (finalityBlocks b att fin path index)
   · exact .inr col
-  have hc := (committee_binds (signer_root g st.signed.1).1).resolve_right fun cl =>
-    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [signedSeen, hx])
-  have ha := st.signed.2
-  rw [hc] at ha
-  obtain ⟨i, _, good, signed⟩ :=
-    Quorum.honest_support (hon.budget _) st.supermajority (hon.unforgeable st.supermajority ha)
-  obtain ⟨m, dom⟩ := hon.discipline good signed
-  have m' : sha (u.attested.beacon.root sha) (n.domainFor u.sigSlot) =
-      sha (hon.signedObject (u.signingRoot n)) (hon.signedDomain (u.signingRoot n)) := m
-  obtain ⟨ro, rd⟩ := (sha_binds m').resolve_right fun cl => col (cl.mono fun x hx => by
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-    rcases hx with rfl | rfl <;> simp [signedSeen])
-  obtain ⟨canon, obj⟩ := dom ⟨epoch (max u.sigSlot 1 - 1), rd.symm⟩
-  have same := (header_binds (ro.trans obj)).resolve_right fun cl =>
-    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [signedSeen, hx])
-  rw [same]
-  exact .inl canon
+  have r := (sha_branch_binds checked chain.2).resolve_right fun cl =>
+    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [finalityBlocks, hx])
+  have eq := (header_binds r).resolve_right fun cl =>
+    col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [finalityBlocks, hx])
+  exact .inl (eq.symm ▸ chain.1)
+
+/-- The update's own finalized header is final even when the step learns a committee
+without advancing the stored slot. -/
+theorem step_header_final {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg n b)
+    {s t : State} {h : LightHeader} {u : Update} {c : Committee} (g : Good b s h)
+    (st : Step agg n s u c t) :
+    (b.canonical u.attested.beacon ∧ b.final u.finalized.beacon) ∨ Clash (stepSeen hon u c) := by
+  rcases attested_canonical hon g st with canon | col
+  · rcases individual_finality (b := b.toBeaconCore) (att := u.attested.beacon)
+      st.finalBranch (b.finalityOpens canon) with fin | col
+    · exact .inl ⟨canon, fin⟩
+    · exact .inr (col.mono fun x hx => by
+        simp only [finalityBlocks, List.mem_append] at hx
+        simp only [stepSeen, List.mem_append]
+        exact .inl (hx.imp_left (fun u => u.imp_left (fun v => v.imp_left Or.inr))))
+  · exact .inr (col.mono fun x hx => by simp [stepSeen, hx])
 
 /-- **A step keeps the store in agreement with the chain**, its finalized root opening to the
 advanced light-client header, or two of the blocks the step hashes collide. -/
@@ -489,15 +554,7 @@ theorem good_step {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg
     Good b t (advance h (u, c)) ∨ Clash (stepSeen hon u c) := by
   by_cases col : Clash (stepSeen hon u c)
   · exact .inr col
-  have canon := (attested_canonical hon g st).resolve_right fun cl =>
-    col (cl.mono fun x hx => by simp [stepSeen, hx])
-  -- the finalized header is final
-  obtain ⟨ff, fb⟩ := b.finalityOpens canon
-  have fin : u.finalized.beacon = b.finalOf u.attested.beacon := by
-    have r := (sha_branch_binds st.finalBranch fb).resolve_right fun cl =>
-      col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [stepSeen, hx])
-    exact (header_binds r).resolve_right fun cl =>
-      col (cl.mono fun x hx => by rcases List.mem_append.1 hx with hx | hx <;> simp [stepSeen, hx])
+  obtain ⟨canon, fin⟩ := (step_header_final hon g st).resolve_right col
   -- the next committee is the true one after the attested period
   have nxt : ∀ r path, u.next = some (r, path) →
       r = (b.committee (period u.attSlot + 1)).root sha := by
@@ -519,9 +576,7 @@ theorem good_step {agg : Aggregate} {n : Network} {b : Beacon} (hon : Honest agg
   have fh : b.final (advance h (u, c)).beacon := by
     unfold advance
     split
-    · show b.final u.finalized.beacon
-      rw [fin]
-      exact ff
+    · exact fin
     · exact g.final
   have tslot : t.slot = if s.slot < u.finSlot then u.finSlot else s.slot := by
     rw [st.result]; unfold apply; split <;> rfl
@@ -639,5 +694,8 @@ theorem finalized_binds {agg : Aggregate} {n : Network} {b : Beacon} (hon : Hone
           rcases List.mem_append.1 hx with hx | hx <;> simp [hx])
     · exact .inr (col.mono fun x hx => by simp [hx])
   · exact .inr (col.mono fun x hx => by simp [hx])
+
+#assert_std_axioms signed_canonical attested_canonical individual_finality step_header_final
+  good_step good_chain receipt_final finalized_binds
 
 end Dreggference.Finality.EthereumChain
