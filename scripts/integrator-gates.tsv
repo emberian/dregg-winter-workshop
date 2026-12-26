@@ -1036,6 +1036,7 @@ ssq-fold	panzk-zkvm	lib	-	solana_squared::step::fold::tests::fold_plan_reserves_
 ssq-node-on-lean	solana-squared-node	lib	-	l1_shown::resume_validates_the_suffix_and_skips_repeated_writes	light	-	--nocapture
 ssq-node-on-lean	panzk-zkvm	lib	-	exit_tree_v3_every_path_matches_the_wire_proof legacy_payout_paths_encode_each_exit_at_its_own_index	light	-	--nocapture
 studio	panzk-zkvm	lib	-	solana_squared::collection::store::tests::	light	-	--nocapture
+bounty-contract	panzk-zkvm	lib	-	bounty_hunter_flat_upgrade_orders	light	-	--nocapture
 bounty-contract	panzk-zkvm	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction bounty_hunter_multiport bounty_hunter_respects bounty_hunter_factors bounty_hunter_leaves bounty_hunter_folds bounty_hunter_makes	light	-	--nocapture
 bounty-contract	solana-squared-node	test:all_protocol_journeys	-	hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1
 ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	directory::multi_seat_directory_graduation_and_recovery directory::vault_node_multipart_registration_and_duplicate_receipt	heavy	GATE_GB=36	--nocapture --test-threads=1

@@ -366,3 +366,37 @@ fn bounty_hunter_respects_definition_and_node_limits() {
     assert_eq!(up.after.and_rows, 4);
     assert!(supercompile_for_bounty(&slbc, &slrn, &weights, 4, 5, nodes + 6).is_err());
 }
+
+#[test]
+fn bounty_hunter_flat_upgrade_orders() {
+    let (c, bytes) = division_rows::example();
+    let o = Order::decode(&bytes).unwrap();
+    assert!(o.defs.iter().any(|d| matches!(d, Def::WideDiv { .. })));
+    assert!(o.defs.iter().any(|d| matches!(d, Def::MaskedCarry { .. })));
+    assert!(o.defs.iter().any(|d| matches!(d, Def::LaneAdd { .. })));
+    assert_eq!(o.encode(&c), bytes);
+    assert!(run_ok(&c, &o));
+    let encoded = c.encode();
+    assert_eq!(Circuit::decode(&encoded).unwrap(), c);
+    assert_eq!(replay(&c, &[]).unwrap(), c);
+    let input = [6, 5, 7];
+    let slab = LoadedSlabCircuit::from_slbc_bytes(&encoded).unwrap();
+    let words = slab.run(&bytes, &input).unwrap();
+    let dividend = (6u128 << 64) | 5;
+    assert_eq!([words[4], words[5]], [(dividend / 7) as u64, (dividend % 7) as u64]);
+    let public: Vec<_> = slab.pub_io_words().iter().map(|i| words[*i]).collect();
+    slab.check_witness(&public, &words).unwrap();
+
+    // A pass may move the mask behind its carry. The new order has to
+    // discover both new positions and compute the carry before the mask.
+    let mut moved = c.clone();
+    moved.rows.swap(8, 9);
+    let again = schedule(&moved, &o.inputs, &divisions(&o).collect::<Vec<_>>()).unwrap();
+    assert!(again.defs.iter().any(|d| matches!(d, Def::WideDiv { .. })));
+    assert!(again.defs.contains(&Def::MaskedCarry { x: 11, mask: 12, row: 8, mask_row: 9 }));
+    assert!(again.defs.iter().any(|d| matches!(d, Def::LaneAdd { .. })));
+    assert!(run_ok(&moved, &again));
+    let reordered = LoadedSlabCircuit::from_slbc_bytes(&moved.encode()).unwrap();
+    assert_eq!(words, reordered.run(&again.encode(&moved), &input).unwrap());
+    supercompile_slbc_slrn(&encoded, &bytes, &Weights::default()).unwrap();
+}
