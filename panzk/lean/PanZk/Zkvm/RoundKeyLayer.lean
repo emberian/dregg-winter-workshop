@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.LockOpens
+import PanZk.Zkvm.GuestPrivacy
 
 /-!
 # A layer on a precommit: what a member gives rides on its vote, under a key of the vote's round
@@ -27,10 +28,10 @@ its precommit of a round carries that round's seed.
    what an opening that needs no message costs: reading early takes `2f + 1` members with `LockOpens` alone and `2f`
    here, once a member on the rules precommits in a round that fails.
 
-## What is not said here
+## The ideal pad and tag functions
 
-That a seed of one round is no share of another round's keys is a fact about the pads, which are a hash of the seed,
-the round's index, the holder and the dealer. `Keys` takes it as given: it counts the seeds of one round. That `t` shares
+`Ideal.per_round_pad_independence` and `Ideal.matchTags` give exact finite distribution statements for the pad
+and tag observations below. `Keys` counts seeds of the target round. That `t` shares
 give a key and fewer say nothing of it is `DsigReal.RoundKeySharing` (`opened_eq_secret`, `fewer_say_nothing`), for the
 sharing polynomial over any field. The Rust tests try both
 (`a_layer_opens_with_any_quorum_of_seeds_of_its_round_and_no_fewer`,
@@ -352,5 +353,202 @@ theorem a_bad_layer_costs_one_message :
   lock_with_its_seeds_has_the_keys lock_reads_all_but_the_bad_layers lock_opens_with_no_message rest_comes_by_the_lock
   relock_follows relock_seed_rule relock_seed_duty tooth_round_free_seed_opens_a_batch_that_lost relock_keys_before_the_lock relock_premises
   curious_follows curious_seed_rule tooth_two_curious_seats_read_a_round_that_failed a_bad_layer_costs_one_message
+
+/-! ## 5. The two independent random functions in a precommit
+
+The PAD and TAG domains in `RoundSetup` have separate uniform function tables. Fix the seeds independently of
+those tables. A row is one (dealer, holder) pair for PAD and one holder for TAG at fixed public salt, setup id,
+index and dealer. Thus even equal inputs in different rows address different cells. A tag is one truncated output
+on the *whole* share. The salt can be public.
+
+`GuestPrivacy.Match` gives a permutation of the coins preserving an observation. By `Match.exact` this gives equal
+counts, including after any test of that observation, for uniform finite tables. These statements concern the
+listed observations. They do not model a fixed SHAKE256 or Keccak, or reveal the table at hidden inputs. -/
+
+namespace Ideal
+
+open PanZk.Zkvm.GuestPrivacy (Match)
+
+variable {I K V : Type} {n : Nat}
+
+/-- One selected cell per row. -/
+def read (key : I → K) (H : I → K → V) : I → V := fun i => H i (key i)
+
+/-- Apply a permutation locally. The unselected cells keep their answers. -/
+noncomputable def change (key : I → K) (f : I → V → V) (H : I → K → V) : I → K → V := by
+  classical
+  exact fun i k => if k = key i then f i (H i k) else H i k
+
+theorem read_change (key : I → K) (f : I → V → V) (H : I → K → V) :
+    read key (change key f H) = fun i => f i (read key H i) := by
+  funext i
+  simp [read, change]
+
+theorem change_other (key : I → K) (f : I → V → V) (H : I → K → V) (i : I) (k : K) (h : k ≠ key i) :
+    change key f H i k = H i k := by
+  simp [change, h]
+
+theorem change_cancel (key : I → K) (f g : I → V → V) (h : ∀ i x, g i (f i x) = x) (H : I → K → V) :
+    change key g (change key f H) = H := by
+  funext i k
+  by_cases e : k = key i <;> simp [change, e, h]
+
+private noncomputable def swap (a b x : V) : V := by
+  classical
+  exact if x = a then b else if x = b then a else x
+
+private theorem swap_twice (a b x : V) : swap a b (swap a b x) = x := by
+  by_cases h : x = a
+  · subst x
+    by_cases e : b = a <;> simp [swap, e]
+  by_cases e : x = b <;> simp [swap, h, e]
+
+/-- Any two prescribed vectors have equally many tables, even fixing every answer off the selected cells. -/
+noncomputable def uniform (key : I → K) (a b : I → V) :
+    Match (fun H => ((fun i k (_ : k ≠ key i) => H i k), read key H = a))
+          (fun H => ((fun i k (_ : k ≠ key i) => H i k), read key H = b)) where
+  go := change key (fun i => swap (a i) (b i))
+  back := change key (fun i => swap (a i) (b i))
+  left := change_cancel _ _ _ (fun _ _ => swap_twice _ _ _)
+  right := change_cancel _ _ _ (fun _ _ => swap_twice _ _ _)
+  same H := by
+    refine Prod.ext (funext fun i => funext fun k => funext fun hk => change_other key (fun j => swap (a j) (b j)) H i k hk) ?_
+    apply propext
+    rw [read_change]
+    constructor
+    · intro e
+      funext i
+      have h : swap (a i) (b i) (swap (a i) (b i) (read key H i)) = swap (a i) (b i) (b i) :=
+        congrArg (swap (a i) (b i)) (congrFun e i)
+      rw [swap_twice] at h
+      by_cases he : b i = a i <;> simpa [swap, he] using h
+    · intro e
+      rw [e]
+      funext i
+      simp [swap]
+
+/-- The setup digest (including the epoch) and checked `RoundSetup::index` of a number and round. -/
+abbrev RoundId := BitVec 256 × BitVec 32
+
+/-- Recover the vote round from the checked index in `RoundSetup::index`. -/
+def roundNumber (rounds : Nat) (r : RoundId) : Nat := r.2.toNat % rounds
+
+theorem roundNumber_index (id : BitVec 256) (offset rounds r : Nat) (hr : r < rounds)
+    (fits : offset * rounds + r < 2 ^ 32) :
+    roundNumber rounds (id, BitVec.ofNat 32 (offset * rounds + r)) = r := by
+  simp only [roundNumber, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
+  exact Nat.mul_add_mod_of_lt hr
+
+abbrev Seed := BitVec 256
+abbrev Pair (n : Nat) := Fin n × Fin n
+abbrev PadTable (n : Nat) (V : Type) := Pair n → RoundId × Seed → V
+
+def padKey (seed : RoundId → Fin n → Seed) (r : RoundId) (p : Pair n) : RoundId × Seed :=
+  (r, seed r p.2)
+
+def pads (seed : RoundId → Fin n → Seed) (r : RoundId) (H : PadTable n V) : Pair n → V :=
+  read (padKey seed r) H
+
+/-- **All pads of one round are jointly uniform given all the other rounds.** For each pair of vectors the
+permutation preserves every other round's vector and exchanges the two events. The seed schedule is arbitrary,
+even if seed values repeat. -/
+theorem per_round_pad_independence (seed : RoundId → Fin n → Seed) (r : RoundId) (a b : Pair n → V) :
+    Nonempty (Match
+      (fun H => ((fun s (_ : s ≠ r) => pads seed s H), pads seed r H = a))
+      (fun H => ((fun s (_ : s ≠ r) => pads seed s H), pads seed r H = b))) := by
+  refine ⟨(uniform (padKey seed r) a b).post (fun obs =>
+    ((fun s (hs : s ≠ r) p => obs.1 p (padKey seed s p) (fun e => hs (congrArg Prod.fst e))), obs.2))⟩
+
+/-- At the 3-of-4 failed round of `relock`, both distinct vectors occur with the very same other rounds.
+The seed value is deliberately constant to exercise the index field. -/
+theorem pad_example :
+    ¬ Keys 4 3 relockSeeds 0 ∧
+    ∃ H H' : PadTable 4 (BitVec 256), let seed := fun _ _ => (0 : Seed)
+      (∀ s, s ≠ (0, 0) → pads seed s H = pads seed s H') ∧
+      pads seed (0, 0) H = (fun _ => 0) ∧ pads seed (0, 0) H' = (fun _ => 1) ∧
+      pads seed (0, 1) H' (0, 3) = 0 := by
+  let seed := fun (_ : RoundId) (_ : Fin 4) => (0 : Seed)
+  let H : PadTable 4 (BitVec 256) := fun _ _ => 0
+  obtain ⟨m⟩ := per_round_pad_independence seed (0, 0) (fun _ => (0 : BitVec 256)) (fun _ => 1)
+  have h := m.same H
+  have rest := congrArg Prod.fst h
+  refine ⟨by decide, H, m.go H, fun s hs => (congrFun (congrFun rest s) hs).symm, rfl,
+    Eq.mpr (congrArg Prod.snd h) rfl, ?_⟩
+  exact congrFun (congrFun (congrFun rest (0, 1)) (by decide)) (0, 3)
+
+/-- Fix the layer's public salt, setup id, index and dealer. Each holder has a separate row. -/
+abbrev TagTable (n : Nat) (V : Type) := Fin n → V → BitVec 64
+
+def tags (share : Fin n → V) (H : TagTable n V) : Fin n → BitVec 64 := read share H
+
+/-- The tag vector is uniform for every fixed sharing, with arbitrary other inputs already observed. -/
+theorem layer_tags_uniform (share : Fin n → V) (a b : Fin n → BitVec 64) :
+    Nonempty (Match
+      (fun H => ((fun i x (_ : x ≠ share i) => H i x), tags share H = a))
+      (fun H => ((fun i x (_ : x ≠ share i) => H i x), tags share H = b))) :=
+  ⟨uniform share a b⟩
+
+/-- Four equal shares still allow different tags per holder. Here the two disclosed seats retain
+their tags and both other seats get a different value. -/
+theorem tag_uniform_example :
+    let v := fun (_ : Fin 4) => (0 : BitVec 256)
+    ∃ H H' : TagTable 4 (BitVec 256), tags v H = (fun _ => 0) ∧
+      tags v H' = (fun i => if relockSeeds 0 i.val then 0 else 1) ∧
+      tags v H' 1 ≠ tags v H' 0 ∧ (∀ i x, x ≠ v i → H' i x = H i x) := by
+  intro v
+  let H : TagTable 4 (BitVec 256) := fun _ _ => 0
+  obtain ⟨m⟩ := layer_tags_uniform v (fun _ => 0) (fun i => if relockSeeds 0 i.val then 0 else 1)
+  have e := m.same H
+  have ht : tags v (m.go H) = (fun i => if relockSeeds 0 i.val then 0 else 1) := Eq.mpr (congrArg Prod.snd e) rfl
+  refine ⟨H, m.go H, rfl, ht, ?_, fun i x h => congrFun (congrFun (congrFun (congrArg Prod.fst e) i) x) h⟩
+  rw [ht]
+  decide
+
+/-- Public tags and every oracle answer in the rows of the known seats. -/
+def tagView (known : Fin n → Prop) (share : Fin n → V) (H : TagTable n V) :=
+  (tags share H, fun i (_ : known i) => H i)
+
+/-- Further answers at common inputs outside the two candidate cells in each holder's row. -/
+def otherTags (a b : Fin n → V) (H : TagTable n V) :=
+  fun i x (_ : x ≠ a i) (_ : x ≠ b i) => H i x
+
+/-- **Tag hiding for fresh inputs.** For any two share vectors agreeing on the disclosed seats, the whole
+tag view has the same distribution even given all common off-input answers. Exchange the two inputs in
+each holder's row. Only cells at differing shares move, and no secret salt is needed. -/
+noncomputable def matchTags (known : Fin n → Prop) (a b : Fin n → V) (same : ∀ i, known i → a i = b i) :
+    Match (fun H => (tagView known a H, otherTags a b H)) (fun H => (tagView known b H, otherTags a b H)) where
+  go H i x := H i (swap (a i) (b i) x)
+  back H i x := H i (swap (a i) (b i) x)
+  left H := by funext i x; simp only [swap_twice]
+  right H := by funext i x; simp only [swap_twice]
+  same H := by
+    refine Prod.ext (Prod.ext ?_ ?_) ?_
+    · funext i
+      by_cases e : b i = a i <;> simp [tagView, tags, read, swap, e]
+    · funext i hi x
+      by_cases e : x = b i <;> simp [tagView, swap, same i hi, e]
+    · funext i x ha hb
+      simp [otherTags, swap, ha, hb]
+
+/-- In round 0 of `relock` seats 0 and 3 are known. Two different share vectors give exactly the same
+four tags, with the two known oracle rows unchanged. -/
+theorem tag_example :
+    let known := fun i : Fin 4 => relockSeeds 0 i.val = true
+    ¬ Keys 4 3 relockSeeds 0 ∧ known 0 ∧ known 3 ∧ ¬ known 1 ∧
+      ∃ (a b : Fin 4 → BitVec 256) (H H' : TagTable 4 (BitVec 256)), a 1 ≠ b 1 ∧
+        (∀ i, known i → a i = b i) ∧ tagView known a H = tagView known b H' ∧
+        otherTags a b H = otherTags a b H' := by
+  let a := fun (_ : Fin 4) => (0 : BitVec 256)
+  let b := fun i : Fin 4 => if i = 1 then (1 : BitVec 256) else 0
+  let H : TagTable 4 (BitVec 256) := fun _ x => x.truncate 64
+  have same : ∀ i : Fin 4, relockSeeds 0 i.val = true → a i = b i := by decide
+  have e := ((matchTags _ a b same).same H).symm
+  exact ⟨by decide, by decide, by decide, by decide, a, b, H, _, by decide, same,
+    congrArg Prod.fst e, congrArg Prod.snd e⟩
+
+#assert_std_axioms read_change change_other change_cancel uniform roundNumber_index per_round_pad_independence pad_example
+  layer_tags_uniform tag_uniform_example matchTags tag_example
+
+end Ideal
 
 end PanZk.Zkvm.RoundKeyLayer

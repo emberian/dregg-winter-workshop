@@ -1,6 +1,7 @@
 import Mathlib.LinearAlgebra.Lagrange
-import Mathlib.Data.ZMod.Basic
+import Mathlib.Algebra.Field.ZMod
 import Dsig.Tactics.StdAxioms
+import PanZk.Zkvm.RoundKeyLayer
 
 /-!
 # The sharing of a round's sealing key: as many shares as the base give it, fewer say nothing of it
@@ -22,9 +23,9 @@ here, for any field and any distinct points other than zero:
 
 A share in the Rust is sixteen elements of GF(2^16) and the sharing is made element by element: sixteen of these.
 
-Not said here: that the pad of one round's seed says nothing of another round's (pads are a hash of the seed, the
-round's index, the holder and the dealer), and that a layer's tags, which are hashes of the shares, say nothing of
-them. And GF(2^16) as the Rust reduces it is taken to be a field.
+`Layer.layer_tag_share_hiding` composes these equations with the ideal function permutations of
+`PanZk.Zkvm.RoundKeyLayer` for a whole tagged share. `Layer.counts_without_keys` counts possible observations
+when fewer than the threshold of seeds of a round have been sent.
 -/
 
 open Polynomial Finset
@@ -145,5 +146,182 @@ theorem points_exist : ∃ x : Fin 4 → ZMod 7, Function.Injective x ∧ ∀ i,
 
 #assert_std_axioms share_of_base correction_of_base degree_sharing_lt opened_of_view opened_eq_secret
   exists_same_at_seats_other_at_zero fewer_say_nothing opens_exactly_at_the_base points_exist
+
+/-! ## A precommit with ideal pad and tag functions
+
+Use the two domain-separated tables of `PanZk.Zkvm.RoundKeyLayer.Ideal`. The holder seeds, public setup, salt
+and binding are fixed. We count the pairs of tables giving a specified observation. A share is a vector
+of sixteen field elements and has one tag. The observation includes every other round's pads, the other dealers'
+pads, the exposed seats' pads and shares, all corrections, all tags and the exposed seats' entire tag rows.
+It excludes the hidden inputs' oracle answers other than the tags themselves and makes no claim about the
+sealed body, seed commitments, concrete hash functions or the Rust field implementation. -/
+
+namespace Layer
+
+open PanZk.Zkvm.RoundKeyLayer PanZk.Zkvm.RoundKeyLayer.Ideal
+open PanZk.Zkvm.GuestPrivacy (Match extend)
+open PanZk.Zkvm.FractalSolanaSquared (cnt)
+
+def disclosed (n : ℕ) (S : Seeds) (r : ℕ) : Finset (Fin n) :=
+  univ.filter fun i => S r i.val = true
+
+theorem card_disclosed (S : Seeds) (r n : ℕ) : #(disclosed n S r) = cnt n (S r) := by
+  simp only [disclosed, Finset.card_filter]
+  induction n with
+  | zero => simp [cnt]
+  | succ n ih => simp only [Fin.sum_univ_castSucc, Fin.val_castSucc, Fin.val_last, ih, cnt]
+
+variable {K : Type} [Field K] {base A : Finset (Fin n)} {x : Fin n → K}
+
+abbrev WordVec (K : Type) := Fin 16 → K
+abbrev Schedule (n : ℕ) := RoundId → Fin n → Seed
+abbrev Coins (n : ℕ) (K : Type) := PadTable n (WordVec K) × TagTable n (WordVec K)
+
+def row (seed : Schedule n) (r : RoundId) (d : Fin n) (H : PadTable n (WordVec K)) (i : Fin n) :=
+  pads seed r H (d, i)
+
+noncomputable def shares (base : Finset (Fin n)) (x : Fin n → K) (p : Fin n → WordVec K) (i : Fin n) : WordVec K :=
+  fun j => share base x (fun k => p k j) i
+
+noncomputable def keyMaterial (base : Finset (Fin n)) (x : Fin n → K) (p : Fin n → WordVec K) : WordVec K :=
+  fun j => secret base x (fun k => p k j)
+
+/-- Apply the old interpolation theorem at zero pads. The resulting increment changes no correction,
+and vanishes on the exposed seats. One increment works for every starting pad vector. -/
+private theorem increment (hx : Function.Injective x) (h0 : ∀ i, x i ≠ 0) (hA : #A < #base)
+    (z : WordVec K) :
+    ∃ v : Fin n → WordVec K, (∀ i ∈ A, v i = 0) ∧ shares base x v = v ∧ keyMaterial base x v = z := by
+  choose w hw hc hs using fun j => fewer_say_nothing hx h0 (0 : Fin n → K) hA (z j)
+  refine ⟨fun i j => w j i, fun i hi => funext fun j => hw j i hi, ?_, funext hs⟩
+  funext i j
+  change share base x (w j) i = w j i
+  have e := hc j i
+  have hz : correction base x 0 i = 0 := by simp [correction, share, sharing]
+  rw [hz, correction] at e
+  exact sub_eq_zero.mp e
+
+/-- Observation before tags. Include the equality test on the secret to count each possible value. -/
+noncomputable def before (base A : Finset (Fin n)) (x : Fin n → K) (seed : Schedule n) (r : RoundId)
+    (d : Fin n) (a : WordVec K) (H : PadTable n (WordVec K)) :=
+  let p := row seed r d H
+  ((fun i (_ : i ∈ A) => shares base x p i),
+    (fun i (_ : i ∈ A) => p i),
+    (fun i j => correction base x (fun k => p k j) i),
+    (fun s (_ : s ≠ r) => pads seed s H),
+    (fun e (_ : e ≠ d) => row seed r e H),
+    keyMaterial base x p = a)
+
+noncomputable def tagged (base A : Finset (Fin n)) (x : Fin n → K) (seed : Schedule n)
+    (r : RoundId) (d : Fin n) (H : PadTable n (WordVec K)) :=
+  tagView (fun i => i ∈ A) (shares base x (row seed r d H))
+
+noncomputable def view (base A : Finset (Fin n)) (x : Fin n → K) (seed : Schedule n)
+    (r : RoundId) (d : Fin n) (a : WordVec K) :=
+  extend (before base A x seed r d a) (tagged base A x seed r d)
+
+/-- Translate just the selected dealer's pads. The same shift is used for every table, so subtraction
+is its inverse. The sharing polynomial is linear in its base pads. -/
+private theorem before_match (hx : Function.Injective x) (h0 : ∀ i, x i ≠ 0) (hA : #A < #base)
+    (seed : Schedule n) (r : RoundId) (d : Fin n) (a b : WordVec K) :
+    Nonempty (Match (before base A x seed r d a) (before base A x seed r d b)) := by
+  obtain ⟨v, hv, hs, hz⟩ := increment hx h0 hA (b - a)
+  let shift := fun q : Pair n => if q.1 = d then v q.2 else 0
+  let f := fun q (y : WordVec K) => y + shift q
+  let g := fun q (y : WordVec K) => y - shift q
+  refine ⟨⟨change (padKey seed r) f, change (padKey seed r) g,
+    change_cancel _ f g (fun _ _ => add_sub_cancel_right _ _),
+    change_cancel _ g f (fun _ _ => sub_add_cancel _ _), ?_⟩⟩
+  intro H
+  let p := row seed r d H
+  have shifted : row seed r d (change (padKey seed r) f H) = p + v := by
+    funext i
+    simp [row, pads, read_change, f, shift, p]
+  have addShares : shares base x (p + v) = shares base x p + v := by
+    conv => rhs; rw [← hs]
+    funext i j
+    change share base x ((fun k => p k j) + (fun k => v k j)) i = _
+    simp only [share, shares, sharing, map_add, eval_add, Pi.add_apply]
+  have addKey : keyMaterial base x (p + v) = keyMaterial base x p + (b - a) := by
+    rw [← hz]
+    funext j
+    change secret base x ((fun k => p k j) + (fun k => v k j)) = _
+    simp only [secret, keyMaterial, sharing, map_add, eval_add, Pi.add_apply]
+  simp only [before, shifted]
+  refine Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ ?_))))
+  · funext i hi
+    change shares base x (p + v) i = shares base x p i
+    rw [addShares]
+    simp [hv i hi]
+  · funext i hi
+    simp [hv i hi, p]
+  · funext i j
+    change shares base x (p + v) i j - (p + v) i j = shares base x p i j - p i j
+    rw [addShares]
+    simp
+  · funext s h q
+    exact change_other (padKey seed r) f H q (padKey seed s q) (fun e => h (congrArg Prod.fst e))
+  · funext e h i
+    simp [row, pads, read_change, f, shift, h]
+  · apply propext
+    change keyMaterial base x (p + v) = b ↔ keyMaterial base x p = a
+    rw [addKey, ← eq_sub_iff_add_eq, sub_sub_cancel]
+
+/-- **Below threshold the entire tagged observation has the same counts for every secret.** The
+permutation of pad tables fixes the known shares. For each resulting pair of sharings use the permutation
+of tag tables that preserves exactly these rows and every published tag. -/
+theorem layer_tag_share_hiding (hx : Function.Injective x) (h0 : ∀ i, x i ≠ 0) (hA : #A < #base)
+    (seed : Schedule n) (r : RoundId) (d : Fin n) (a b : WordVec K) :
+    Nonempty (Match (view base A x seed r d a) (view base A x seed r d b)) := by
+  obtain ⟨m⟩ := before_match hx h0 hA seed r d a b
+  refine ⟨m.append (f := tagged base A x seed r d) (g := tagged base A x seed r d) ?_⟩
+  intro H
+  have same : ∀ i ∈ A, shares base x (row seed r d H) i = shares base x (row seed r d (m.go H)) i :=
+    fun i hi => (congrFun (congrFun (congrArg Prod.fst (m.same H)) i) hi).symm
+  exact (matchTags (fun i => i ∈ A) _ _ same).post Prod.fst
+
+/-- From the actual seed predicate in `RoundKeyLayer`, count arbitrary observations, including conditioning
+on any particular public statement, disclosed shares, corrections, tags and other rounds. -/
+theorem counts_without_keys [Finite K] (hx : Function.Injective x) (h0 : ∀ i, x i ≠ 0)
+    (S : Seeds) (rounds : ℕ) (r : RoundId) (few : ¬ Keys n (#base) S (roundNumber rounds r))
+    (seed : Schedule n) (d : Fin n) (a b : WordVec K)
+    (test : _ → Prop) :
+    Nat.card {c : Coins n K // test (view base (disclosed n S (roundNumber rounds r)) x seed r d a c)} =
+    Nat.card {c : Coins n K // test (view base (disclosed n S (roundNumber rounds r)) x seed r d b c)} := by
+  have hA : #(disclosed n S (roundNumber rounds r)) < #base := by
+    rw [card_disclosed]
+    exact Nat.lt_of_not_ge few
+  obtain ⟨m⟩ := layer_tag_share_hiding hx h0 hA seed r d a b
+  apply Nat.card_congr
+  exact Equiv.subtypeEquiv (⟨m.go, m.back, m.left, m.right⟩ : Coins n K ≃ Coins n K)
+    (fun c => iff_of_eq (congrArg test (m.same c).symm))
+
+local instance : Fact (Nat.Prime 7) := ⟨by decide⟩
+
+/-- In the four-seat schedule the known seats include a base seat and the corrected seat. Both
+zero and a nonzero secret have witnesses with exactly the same observations at round 0, and round 3
+meets the threshold. -/
+theorem relock_example :
+    let B : Finset (Fin 4) := {0, 1, 2}
+    let A := disclosed 4 relockSeeds 0
+    let seed : Schedule 4 := fun _ _ => 0
+    #B = 3 ∧ A = {0, 3} ∧ ¬ Keys 4 3 relockSeeds 0 ∧ Keys 4 3 relockSeeds 3 ∧
+    ∃ (x : Fin 4 → ZMod 7) (c c' : Coins 4 (ZMod 7)), Function.Injective x ∧ (∀ i, x i ≠ 0) ∧
+      keyMaterial B x (row seed (0, 0) 0 c.1) = 0 ∧
+      keyMaterial B x (row seed (0, 0) 0 c'.1) = 1 ∧
+      view B A x seed (0, 0) 0 0 c = view B A x seed (0, 0) 0 1 c' := by
+  intro B A seed
+  obtain ⟨x, hx, h0⟩ := points_exist
+  obtain ⟨m⟩ := layer_tag_share_hiding (base := B) (A := A) hx h0 (by decide) seed (0, 0) 0 0 1
+  let c : Coins 4 (ZMod 7) := (fun _ _ => 0, fun _ _ => 0)
+  have hz : keyMaterial B x (row seed (0, 0) 0 c.1) = 0 := by
+    funext j
+    simp [keyMaterial, row, pads, Ideal.read, c, secret, sharing]
+  have e := m.same c
+  refine ⟨by decide, by decide, by decide, by decide, x, c, m.go c, hx, h0, hz, ?_, e.symm⟩
+  exact Eq.mpr (congrArg (fun o => o.1.2.2.2.2.2) e) hz
+
+#assert_std_axioms card_disclosed layer_tag_share_hiding counts_without_keys relock_example
+
+end Layer
 
 end DsigReal.RoundKeySharing
