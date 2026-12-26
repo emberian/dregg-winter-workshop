@@ -491,6 +491,12 @@ impl Sequenced {
         t.claims.retain(|_| !at.next().is_some_and(|i| inside.contains(&i)));
         Ok(t)
     }
+
+    /// Who waits for it is told what it did for them.
+    fn tell_all(&mut self) -> Effects {
+        let results = &self.a.results;
+        std::mem::take(&mut self.waiting).into_iter().filter_map(|w| tell(w.req_id, w.item.map_or(Ok(Value::Null), |i| results[i].clone()))).collect()
+    }
 }
 
 /// A settlement that this node sent to L1.
@@ -2648,14 +2654,18 @@ impl Sequencer {
         if state.seq <= self.head.seq {
             return Ok(out);
         }
-        let waiting = self.unmade(&mut out);
+        // What this node made and promised before is settled, or the batches after it would not be there. What it had begun to open is among what it has not seen.
+        for (n, q) in std::mem::take(&mut self.behind) {
+            out.extend(Self::let_go(c, n, q)?);
+        }
+        let opening = self.flight.take().into_iter().flat_map(|f| f.waiting).map(|w| (w.req_id, w.action));
+        let mut waiting: Vec<_> = opening.filter(|w| w.0.is_some()).collect();
+        waiting.extend(self.unmade(&mut out));
         self.queue.extend(waiting.into_iter().map(Waits::new));
         let seq = state.seq;
         let why = format!("this node went on from the state before batch {seq}, and has not seen what is in the batches from {} on", self.head.seq);
         let ids = self.queue.iter().chain(self.checking.values()).filter_map(|w| w.req_id);
         ids.for_each(|id| drop(self.unsure.insert(id, why.clone())));
-        // What this node made and promised before is settled, or the batches after it would not be there.
-        self.behind.clear();
         match by.and_then(|s| Some((s, s.script.clone()?))) {
             Some((s, script)) => {
                 if let Some(n) = &mut c.notes {
@@ -2667,7 +2677,7 @@ impl Sequencer {
             }
             None => self.cut(c, wal, &state, beside(&None, None)?)?,
         }
-        (self.head, self.flight, self.open) = (state, None, 0);
+        (self.head, self.open) = (state, 0);
         out.extend(self.follow(c, wal)?);
         Ok(out)
     }
@@ -3308,11 +3318,7 @@ impl Sequencer {
         }
         q.cert = Some(cert.clone());
         c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: q.a.after.clone() });
-        let mut out = vec![];
-        for w in std::mem::take(&mut q.waiting) {
-            let told = w.item.map_or(Ok(Value::Null), |i| q.a.results[i].clone());
-            out.extend(tell(w.req_id, told));
-        }
+        let mut out = q.tell_all();
         out.push(NodeEffect::WsBroadcast(WsEvent::BatchCertified {
             seq,
             post_state_hex: hex::encode(q.a.header.post_state),
@@ -3453,6 +3459,14 @@ impl Sequencer {
         after_proofs(out, self.push(c))
     }
 
+    /// The settled batch `seq` is not behind any more. L1 may show it before its certificate comes here ([`Self::on_cert`]): then who waits for it hears of it now, and its notes are kept now.
+    fn let_go(c: &mut Common, seq: u64, mut q: Sequenced) -> Result<Effects, String> {
+        if let Some(n) = c.notes.as_mut().filter(|_| q.cert.is_none()) {
+            n.put(seq, &q.a.after.records)?;
+        }
+        Ok(q.tell_all())
+    }
+
     /// Let go of the batches L1 has settled: their promises are kept, and the log need not go behind them.
     fn settled(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(l1) = c.l1.clone() else { return Ok(vec![]) };
@@ -3462,6 +3476,7 @@ impl Sequencer {
             }
             r.settled(l1.seq);
         }
+        let mut out = vec![];
         while let Some((&seq, q)) = self.behind.first_key_value().filter(|b| *b.0 < l1.seq) {
             if seq + 1 == l1.seq && l1.trail != q.a.header.leaves(&HostKeccak256) {
                 return Err(format!("L1 settled another batch at {seq}"));
@@ -3475,7 +3490,8 @@ impl Sequencer {
             let step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by.clone() };
             wal.append(&step).map_err(|e| e.to_string())?;
             let whole = q.after.whole.map(|_| after.clone());
-            self.behind.pop_first();
+            let (_, q) = self.behind.pop_first().expect("the first");
+            out.extend(Self::let_go(c, seq, q)?);
             self.published.drop_batches((seq + 1).saturating_sub(KEPT as u64));
             self.moved_ms = c.now_ms;
             self.open = self.open.saturating_sub(u128::from(var));
@@ -3486,7 +3502,7 @@ impl Sequencer {
                 self.cut(c, wal, &after, by)?;
             }
         }
-        Ok(vec![])
+        Ok(out)
     }
 
     /// Begin the log at the settled `state`, with `beside` it, and all that was proposed and promised from there on. This sequencer never goes behind it, so it signs nothing at an earlier number again.

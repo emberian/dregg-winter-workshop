@@ -400,6 +400,11 @@ impl Weather {
         self.slow.iter().filter(|s| s.2 > self.now && s.0.contains(&p)).map(|s| s.1).max().unwrap_or(0)
     }
 
+    /// Whoever is slower than `most` is not any more: the network does not say that it goes on with such.
+    pub fn quickens(&mut self, most: u64) {
+        self.slow.retain(|s| s.1 <= most);
+    }
+
     /// By how much the slowest is slow now.
     pub fn slowest(&self) -> u64 {
         self.slow.iter().filter(|s| s.2 > self.now).map(|s| s.1).max().unwrap_or(0)

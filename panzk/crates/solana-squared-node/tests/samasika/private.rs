@@ -82,12 +82,17 @@ impl Sim {
     /// All the payments in private notes that the network has certified.
     fn look(&mut self, all: &mut [&mut Trader]) {
         let id = self.ask(PeerId::Producer(0), RpcRequest::GetNoteHistory { had: [0; 3] });
-        let t: Told = serde_json::from_value(self.replies[&id].clone().unwrap()).unwrap();
+        let told = match self.replies[&id].clone() {
+            // L1 has shown it a batch that it does not know yet.
+            Err(e) if e.ends_with("ask again") => return,
+            r => r.unwrap(),
+        };
+        let t: Told = serde_json::from_value(told).unwrap();
         all.iter_mut().for_each(|x| x.look(self.producer(0), &t.records));
     }
 
     /// Look until each has so many notes.
-    fn look_for(&mut self, all: &mut [&mut Trader], most: [usize; 2]) {
+    fn look_for<const N: usize>(&mut self, all: &mut [&mut Trader; N], most: [usize; N]) {
         for _ in 0..1_200 {
             self.look(all);
             if all.iter().zip(most).all(|(t, n)| t.notes.len() >= n) && self.agree() {
@@ -119,6 +124,35 @@ impl Sim {
         let all = (from..self.blocks().len() as u64).filter(|n| self.producer(0).body(&self.blocks()[*n as usize].batch).is_some());
         all.map(|n| (n, PublicPart::from_bytes(&self.body(n).public).unwrap())).filter(|b| b.1.opens()).collect()
     }
+}
+
+/// A producer whose messages come late sees on L1 that a batch is settled before it has the batch's certificate. Whoever waits there for what is told when a batch is certified hears of it all the same.
+#[test]
+fn who_waits_for_a_batch_is_answered_when_l1_shows_it_first() {
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    s.until("a first batch", 200_000, |s| s.settled() >= 1 && s.agree());
+    let mut owner = Trader::new(1);
+    let id = s.act(PeerId::Producer(0), MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(owner.address().0) });
+    s.told(id).unwrap();
+    s.look_for(&mut [&mut owner], [2]);
+    let slow = PeerId::Producer(4);
+    s.weather.takes(&super::scenario::Step::Slow { who: vec![slow], by: 1_000, ms: super::scenario::ALWAYS });
+    let mut ran = 0;
+    for _ in 0..12 {
+        s.until("one state", 60_000, Sim::agree);
+        let note = *owner.notes.last().unwrap();
+        let (had, renewal) = (owner.notes.len(), owner.renew(s.producer(0), &note));
+        let id = s.act(slow, renewal);
+        // One for a slot that another block had is refused.
+        if s.told(id).is_ok() {
+            s.look_for(&mut [&mut owner], [had + 1]);
+            ran += 1;
+        }
+        if ran == 4 {
+            return;
+        }
+    }
+    panic!("{ran} renewals ran");
 }
 
 /// Five producers of unequal stake take turns, and the seat with the least stake is away. Whoever wins the slot, what is in envelopes is paid, two private orders cross, and each trader is paid two notes, which it spends after.
@@ -176,18 +210,37 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
     // Two orders to two producers, neither of whom knows who makes the batch. One alone is opened by nobody.
     let from = s.blocks().len() as u64;
     let had = [buyer.notes.len(), seller.notes.len()];
-    let (buy, _) = buyer.offer(s.producer(0), FlowSide::Buy, SOL, 80);
-    let first = s.act(p(1), buy);
-    assert_eq!(s.told(first).unwrap()["waits"], true);
-    assert!(s.openings(from).is_empty());
-    s.until("one state", 60_000, Sim::agree);
-    let (sell, _) = seller.offer(s.producer(0), FlowSide::Sell, 200_000_000, 50);
-    let second = s.act(p(3), sell);
-    let sold = s.told(second).unwrap();
-    assert!(sold["money"].is_string() && sold["goods"].is_string(), "{sold}");
+    let mut cleared = false;
+    for _ in 0..6 {
+        let (buy, _) = buyer.offer(s.producer(0), FlowSide::Buy, SOL, 80);
+        let first = s.act(p(1), buy);
+        assert_eq!(s.told(first).unwrap()["waits"], true);
+        assert!(s.openings(from).is_empty());
+        s.until("one state", 60_000, Sim::agree);
+        let (sell, _) = seller.offer(s.producer(0), FlowSide::Sell, 200_000_000, 50);
+        let second = s.act(p(3), sell);
+        match s.told(second) {
+            Ok(sold) => {
+                assert!(sold["money"].is_string() && sold["goods"].is_string(), "{sold}");
+                cleared = true;
+            }
+            // The block that they were opened for may have lost its number to another. Then no batch has them, and each is offered anew.
+            Err(e) => {
+                assert!(e.contains("in a sum that was opened"), "{e}");
+                println!("  {e}");
+                s.run(10_000);
+                s.until("one state", 60_000, Sim::agree);
+                cleared = !s.openings(from).is_empty();
+            }
+        }
+        if cleared {
+            break;
+        }
+    }
+    assert!(cleared, "two private orders never met");
     s.look_for(&mut [&mut buyer, &mut seller], [had[0] + 2, had[1] + 2]);
-    let cleared = s.openings(from);
-    let [(seq, public)] = &cleared[..] else { panic!("{} batches opened something", cleared.len()) };
+    let opened = s.openings(from);
+    let [(seq, public)] = &opened[..] else { panic!("{} batches opened something", opened.len()) };
     assert_eq!((public.flow_items.len(), public.flow_shares_hex.len()), (2, 4));
     assert!(public.items.iter().all(|i| !serde_json::to_string(i).unwrap().contains("\"keeper_cap_hex\":\"")), "what reads an order is in no block");
     let goods = *buyer.notes[had[0]..].iter().find(|o| o.note.asset_id == amm::note_asset(usd(s.producer(0))) && o.note.amount > 0).expect("what it bought");
@@ -202,9 +255,9 @@ fn whoever_wins_the_slot_has_the_stake_seal_what_it_opens() {
     let maker = p(s.maker(*seq) as u32);
     assert!(s.seals.opened.iter().filter(|o| o.1 == *seq).all(|o| o.2 == maker));
     let (seal, asked, other) = (s.seals.sealed[&(maker, *seq)].clone(), s.seals.asked[&(maker, *seq)].clone(), p((s.maker(*seq) as u32 + 1) % 5));
-    let opened = s.seals.opened.len();
+    let given = s.seals.opened.len();
     s.feed(PeerId::Committee(0), NodeIn::Net { from: other, msg: seal });
-    assert_eq!(s.seals.opened.len(), opened);
+    assert_eq!(s.seals.opened.len(), given);
     // Who won no slot has nothing sealed: neither without a proof, nor with that of another's slot.
     s.until("one state", 60_000, Sim::agree);
     let next = s.blocks().len() as u64;

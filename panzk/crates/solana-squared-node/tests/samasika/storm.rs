@@ -13,6 +13,10 @@ use super::*;
 /// The slots of the producers that go by without a winner less than once in 2^40 times, when all the stake is there: one is won with a chance of 1 in 40, and (39/40)^1096 is less than that.
 const DRY: u64 = 1_096;
 
+/// A block has to reach everybody within four of the ledger's slots (`docs/guide/consensus.md`, "The length of a slot"), so nobody is slower than this once the storm is over. Where the members hear of
+/// each block only after the next is made, for good, every lock is behind the tip, and a block with something in it stands on a locked one: then all are empty, and L1's queue is never taken in.
+const REACHES: u64 = 4 * SLOT * L1_SLOT;
+
 const PAYERS: std::ops::Range<usize> = 0..4;
 const SEALER: usize = 4;
 const AFTER: usize = 5;
@@ -369,6 +373,7 @@ impl World for Storm {
     fn judge(mut self) -> Told {
         (self.s.delay, self.s.lost, self.s.twice) = (None, 0, 0);
         self.s.weather.clears();
+        self.s.weather.quickens(REACHES);
         self.s.queue.retain(|_, e| !matches!(e, Event::Down(..)));
         let down: Vec<PeerId> = self.s.nodes.iter().filter(|n| n.1.is_none()).map(|n| *n.0).collect();
         down.into_iter().for_each(|p| self.s.up(p));
