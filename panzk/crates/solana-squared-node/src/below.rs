@@ -418,12 +418,14 @@ mod tests {
         let count = b.proving_tape().acts;
         b.register(first).unwrap();
         assert_eq!(b.proving_tape().acts, count + 1);
-        for refused in [[NATIVE, 0, 0, 0], [NATIVE, 2, 3, 4], first, [1, 2, 3, 4]] {
+        for refused in [[NATIVE, 0, 0, 0], [NATIVE, 2, 3, 4], first] {
             let (root, tape) = (b.ledger().root(), b.proving_tape());
             assert!(b.register(refused).is_err());
             assert_eq!(b.ledger().root(), root);
             assert_eq!(b.proving_tape(), tape);
         }
+        // A key is told from another by all of its words: one that begins as a registered key does has a place of its own.
+        b.register([1, 2, 3, 4]).unwrap();
         b.create(first, None, [3; 4], 0).unwrap();
     }
 }
