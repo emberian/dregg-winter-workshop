@@ -5434,10 +5434,10 @@ impl Idle {
         }
         // Clone only the surviving actions. The largest fields of the
         // omitted items never enter the script serializer.
-        let PublicPart { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex, opened_ggm_hex } = public;
+        let PublicPart { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex, opened_ggm_hex } = public;
         let mut replay = PublicPart {
             slot: *slot, inbox: *inbox, deposits: deposits.clone(), prices: *prices, rotation: *rotation,
-            keys: keys.clone(), seats: seats.clone(), slabs: slabs.clone(), step_keys: step_keys.clone(), tickets_given: *tickets_given,
+            keys: keys.clone(), seats: seats.clone(), slabs: slabs.clone(), step_keys: step_keys.clone(), tickets_given: *tickets_given, tickets_without: *tickets_without,
             tables: tables.clone(), flow_items: flow_items.clone(), open_tickets: open_tickets.clone(),
             flow_shares_hex: flow_shares_hex.clone(), flow_paid_hex: flow_paid_hex.clone(), opened_ggm_hex: opened_ggm_hex.clone(),
             items: items.iter().enumerate().filter(|(i, _)| !self.orders.contains_key(i)).map(|(_, item)| item.clone()).collect(),
