@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::scenario::{self, Came, Family, Kind, MOST, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
 use super::*;
 
 /// The slots of the producers that go by without a winner less than once in 2^40 times, when all the stake is there: one is won with a chance of 1 in 40, and (39/40)^1096 is less than that.
@@ -137,6 +137,9 @@ struct Storm {
     blind: Vec<Blind>,
     given: BTreeMap<usize, u64>,
     told: Told,
+    receipts: Receipts,
+    /// Since when nothing is in anybody's way.
+    calm: Option<u64>,
     /// What L1 has staked and waits for it to be given back.
     bonds: u64,
 }
@@ -260,8 +263,21 @@ impl Storm {
                 panic!("{when} L1 has had batch {at} for {} ms, after {} ms, and {what}{all}", self.s.now - moved, self.s.now - begun);
             }
             self.s.run(TICK);
-            self.s.weather.now = self.s.now;
+            self.watch();
         }
+    }
+
+    /// Hold every receipt to its time: a slot is won in [`DRY`] of them, those of the batches before it in as many again, and L1 has it a lease after that.
+    fn receive(&mut self) {
+        for a in self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)) {
+            if let Some(answer) = self.s.replies.get(&a.id) {
+                self.receipts.note(a.id, answer, self.s.now);
+            }
+        }
+        let shows = self.s.live().filter(|n| !matches!(n.0, PeerId::Prover(_) | PeerId::Watchtower(_)));
+        let everywhere = shows.filter_map(|n| n.1.chain()).map(|k| k.locked()).min().unwrap_or(0).min(self.s.settled());
+        let most = (2 * DRY * SLOT + self.s.manifest.lease_slots) * L1_SLOT;
+        self.receipts.hold(self.s.now, self.calm, everywhere, L1_SLOT, |_| most, &mut self.told);
     }
 
     fn spent(&self, user: usize) -> (u64, u64) {
@@ -298,7 +314,7 @@ impl World for Storm {
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         let v = s.l1.observe_vault().unwrap();
-        Storm { sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.staked + v.unbonding, s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new() }
+        Storm { sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.staked + v.unbonding, s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None }
     }
 
     fn now(&self) -> u64 {
@@ -347,6 +363,7 @@ impl World for Storm {
 
     fn watch(&mut self) {
         self.s.weather.now = self.s.now;
+        self.receive();
     }
 
     fn judge(mut self) -> Told {
@@ -361,6 +378,7 @@ impl World for Storm {
             check_chain(&self.s);
             return self.told;
         }
+        self.calm = Some(calm);
         self.rests("in the calm after the storm");
         *self.told.entry("ms to rest").or_default() += self.s.now - calm;
 

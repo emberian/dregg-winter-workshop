@@ -130,7 +130,8 @@ pub enum Step {
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
     /// One, the next time that it is about to send what the moment `at` is named for. `silent`: it signed that and it is lost.
-    Dies { who: PeerId, at: u64, silent: bool, torn: bool, ms: u64 },
+    /// `with`: who goes down in the same instant, before anything of that has arrived anywhere.
+    Dies { who: PeerId, at: u64, silent: bool, torn: bool, ms: u64, with: Vec<PeerId> },
     /// Somebody who has the sequencer's key asks a member that has voted in this round to vote in it for another batch: one now, and one more as soon as it is back from its log.
     Rival(u64),
     /// Nothing gets from the one side to the other.
@@ -264,9 +265,15 @@ impl Scenario {
         if family == Family::Committee {
             let r = &mut of("crashes in a message");
             for at in often(r, 10) {
-                let at_moment = r.below(6);
-                let who = if matches!(at_moment, 0 | 4) { PeerId::Sequencer } else { PeerId::Committee(r.below(u64::from(kind.members())) as u32) };
-                steps.push((at, Step::Dies { who, at: at_moment, silent: r.percent(50), torn: r.percent(50), ms: away(r) }));
+                // A batch that is published and settled is the one that is worst to lose.
+                let at_moment = r.one(&[0, 1, 2, 3, 4, 5, 6, 6, 6]);
+                let with = match r.below(10) {
+                    0..5 => vec![],
+                    5..7 => some_of(r, &all, 40),
+                    _ => all.clone(),
+                };
+                let who = if matches!(at_moment, 0 | 4 | 6) { PeerId::Sequencer } else { PeerId::Committee(r.below(u64::from(kind.members())) as u32) };
+                steps.push((at, Step::Dies { who, at: at_moment, silent: r.percent(50), torn: r.percent(50), ms: away(r), with }));
             }
         }
         if family == Family::Committee {
@@ -475,6 +482,46 @@ pub fn orders(user: usize, nonce: u64, spent: u64, all: &[Sealed]) -> u64 {
         could = could.iter().flat_map(|c| ways.iter().map(|w| (c.0 + w.0, c.1 + w.1, c.2 + w.2)).collect::<Vec<_>>()).collect();
     }
     could.iter().find(|c| (c.0, c.1) == (nonce, spent)).unwrap_or_else(|| panic!("user {user} has spent {spent} lamports in {nonce} updates, and its orders make {could:?}")).2
+}
+
+/// Every receipt that a user got: the batch that it names, when it came, and whether L1 and every node that shows the ledger have that batch.
+#[derive(Default)]
+pub struct Receipts {
+    given: BTreeMap<u64, (u64, u64)>,
+    open: BTreeSet<u64>,
+}
+
+impl Receipts {
+    pub fn note(&mut self, id: u64, answer: &Result<Value, String>, now: u64) {
+        if let (Ok(v), false) = (answer, self.given.contains_key(&id))
+            && let Some(seq) = v["seq"].as_u64().filter(|_| v["preconf_digest_hex"].is_string())
+        {
+            self.given.insert(id, (seq, now));
+            self.open.insert(id);
+        }
+    }
+
+    /// Every batch before `everywhere` is on L1 and at every node. The network has been in peace since `calm`, and each receipt is good `most` milliseconds after that, or after it was given: `most` of its batch.
+    pub fn hold(&mut self, now: u64, calm: Option<u64>, everywhere: u64, slot: u64, most: impl Fn(u64) -> u64, told: &mut Told) {
+        for id in self.open.clone() {
+            let (seq, at) = self.given[&id];
+            let since = at.max(calm.unwrap_or(at));
+            if seq < everywhere {
+                self.open.remove(&id);
+                let name = match (calm.is_none(), (now - since) / slot) {
+                    (true, _) => "receipts good in the storm",
+                    (_, 0..5) => "receipts good within 5 slots of calm",
+                    (_, 5..15) => "within 15 slots",
+                    (_, 15..50) => "within 50 slots",
+                    (_, 50..100) => "within 100 slots",
+                    _ => "later than 100 slots",
+                };
+                *told.entry(name).or_default() += 1;
+            } else if calm.is_some() {
+                assert!(now <= since + most(seq), "a receipt of batch {seq} is not good {} slots after the calm or after it was given, and that is due in {}: everybody has {everywhere} batches", (now - since) / slot, most(seq) / slot);
+            }
+        }
+    }
 }
 
 // --- Running them ---
