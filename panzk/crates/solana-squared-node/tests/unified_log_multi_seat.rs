@@ -632,8 +632,8 @@ fn multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth() {
     assert_eq!(counts, stakes, "SWRR must match exact raw u64 stake proportions over 1,000 micro-batches");
 
     // 2. Live HTTP `/peer` with `outside = true` and `auth_token = None` (zero shared bearer token!):
-    //    every one of the 7 independent external seat keys authenticates via `peers::sign`, while
-    //    missing auth, shared `Bearer` tokens, unknown keys, and replays are rejected with 401.
+    //    Use a member-only query. FetchHandoffs is public even without a signature.
+    //    The first member receives queries from the other six seats.
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let cluster = generate_cluster_configs(&KeygenOptions {
@@ -661,11 +661,12 @@ fn multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth() {
 
     let daemon = rt.block_on(spawn_daemon_with_shutdown(member_cfg, manifest.clone())).unwrap();
     let peer_url = format!("http://{}/peer", daemon.addr);
-    let body = serde_json::to_vec(&json!({
-        "from": PeerId::Committee(1),
-        "msg": WireMsg::FetchHandoffs { from: 1 },
-    }))
-    .unwrap();
+    let query = |from| {
+        let msg = WireMsg::FetchAdmission { floor_hex: hex::encode([0; 50]), circuit_hex: hex::encode([0; 50]) };
+        assert!(!peers::is_open(&msg));
+        serde_json::to_vec(&json!({ "from": from, "msg": msg })).unwrap()
+    };
+    let body = query(PeerId::Committee(1));
 
     assert_eq!(http_req("POST", &peer_url, &[("Content-Type", "application/json")], Some(&body)).0, 401, "missing auth refused");
     assert_eq!(
@@ -690,11 +691,7 @@ fn multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth() {
     // Every external seat key (seats 1..7) signs its own `/peer` request with zero shared bearer token.
     for seat_idx in 1..7usize {
         let from = PeerId::Committee(seat_idx as u32);
-        let msg_body = serde_json::to_vec(&json!({
-            "from": from,
-            "msg": WireMsg::FetchHandoffs { from: 1 },
-        }))
-        .unwrap();
+        let msg_body = query(from);
         let auth = peers::sign(&committee_keys[seat_idx], &vault_addr, from, PeerId::Committee(0), &msg_body);
         let (st, resp) = http_req(
             "POST",
@@ -710,7 +707,7 @@ fn multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth() {
             &[("Content-Type", "application/json"), ("Authorization", &auth)],
             Some(&msg_body),
         );
-        assert_eq!(replay_st, 401, "replayed /peer signature must be refused");
+        assert_eq!(replay_st, 409, "replayed /peer signature must be refused");
     }
     rt.block_on(daemon.shutdown());
 
@@ -1028,7 +1025,7 @@ fn direct_l1_unified_log_and_240_deposit_anti_dos_flood() {
         assert!(elapsed < Duration::from_millis(500), "/status + /manifest stalled for {elapsed:?}");
         let v_status: Value = serde_json::from_str(&body_status).unwrap();
         let v_manifest: Value = serde_json::from_str(&body_manifest).unwrap();
-        assert_eq!(v_manifest["vault_address_hex"], manifest.vault_address_hex);
+        assert_eq!(v_manifest["ok"]["vault_address_hex"], manifest.vault_address_hex);
         assert_eq!(v_status["ok"]["role"], "sequencer");
         if v_status["ok"]["vault"]["deposits_waiting"].as_u64().unwrap_or(0) >= 240 {
             saw_pending_240 = true;
