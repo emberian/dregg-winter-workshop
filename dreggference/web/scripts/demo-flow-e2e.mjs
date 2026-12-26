@@ -19,7 +19,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, readyNode } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, optionalLine, readyNode } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -276,9 +276,7 @@ try {
   const popupPages = [];
   const attachErrorListeners = (label, p) => {
     p.on("console", m => {
-      // A page that is served from this machine asks for relays beside its node, and the front has none there: Chromium writes such an answer to the console itself.
-      if (/^Failed to load resource/.test(m.text()) && /\/(relays|networks)$/.test(m.location().url)) return;
-      if (m.type() === "error") consoleErrors.push(`${label}: ${m.text()}`);
+      if (m.type() === "error" && !optionalLine(m)) consoleErrors.push(`${label}: ${m.text()}`);
     });
     p.on("pageerror", err => consoleErrors.push(`${label}: ${String(err)}`));
   };
@@ -385,8 +383,9 @@ try {
   });
 
   await page.goto(`${stageUrl}/#/`);
-  await page.getByRole("heading", { level: 1, name: net.name, exact: true }).waitFor();
-  await page.getByText(/checks a proof of each batch/).first().waitFor();
+  await page.getByRole("heading", { level: 1, name: "Network overview", exact: true }).waitFor();
+  await page.locator("header.top .network[data-link='up']", { hasText: net.name }).waitFor();
+  await page.getByRole("region", { name: "Network activity" }).getByRole("link", { name: "Proof settlement", exact: true }).waitFor();
 
   // Opening a one-time account also requests public test funds from the faucet.
   if (net.oneTime) {
