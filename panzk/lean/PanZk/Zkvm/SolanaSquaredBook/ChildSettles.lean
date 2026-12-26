@@ -783,7 +783,25 @@ theorem landing_is_paid (bc : BookCfg H Q cfg) {s s' : L2State} {e : Exec P}
   intro s s' e a b ks to run writes legs names named ne wrong
   exact wrong (other_leg_named run writes legs names named ne)
 
+open PanZk.Zkvm.SolanaSquared.Example in
+/-- The same two-leg payment, redirected to a third account, still balances
+and passes both leg checks. The kernel credits the intended seven lamports,
+but refuses the redirected execution because its transaction names the cell. -/
+#tooth tooth_landing_exec_refuses_redirect :
+    let thief := 5#400
+    let s := { start with accounts := (thief, .vk ⟨keyUnrolled, some floor5, 100#400, [], 0⟩) :: start.accounts }
+    let pay := fun k : Key => (⟨3#400, [], .builtin (),
+      [⟨pool, 1#400, [⟨native, -7#64⟩], (), 0⟩, ⟨k, 95#400, [⟨native, 7#64⟩], (), 0⟩], [], 0⟩ : Exec Unit)
+    Example.cfg.names (pay thief).tx = some [cell, pool] ∧
+    balanced (flow (pay thief) []) = true ∧
+    (clear Example.cfg Example.be s (pay thief)).bind (fun u => get thief u.accounts) =
+      some (.vk ⟨keyUnrolled, some floor5, 95#400, [(native, 7)], 1⟩) ∧
+    (exec Example.cfg Example.be s (pay cell)).bind (fun u => get cell u.accounts) =
+      some (.vk ⟨keyUnrolled, some floor5, 95#400, [(native, 7)], 1⟩) ∧
+    (pay thief).does Example.cfg = false ∧
+    exec Example.cfg Example.be s (pay thief) = none := by kernel_decide
+
 #assert_std_axioms every_ledger_runs child_goes_by_its_batches vault_moves no_more_out_than_in covered_stays no_ledger_below_has_more
-  other_leg_named two_leg_credit total_split two_leg_checked landing_is_paid tooth_landing_not_redirected ups_are_paid
+  other_leg_named two_leg_credit total_split two_leg_checked landing_is_paid tooth_landing_not_redirected tooth_landing_exec_refuses_redirect ups_are_paid
 
 end PanZk.Zkvm.SolanaSquared.Book

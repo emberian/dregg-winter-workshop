@@ -283,6 +283,29 @@ def Refund.Honored (H : Comp) (Q : Asked) (asset : Word) (t : Terms) (r : Refund
     let bs := legOf tx r.escrow (wd 2#64) d0 a d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot
     ChainIn H Q Dg.zero bs → SignedBy H Q t.payer (chain H bs) → r.approves H asset t (chain H bs) = true
 
+/-- A wallet can establish the policy by dedicating one signing nonce to
+open-to-done dispositions of this escrow and signing the canonical refund.
+An accepted signature at any other nonce would violate the nonce reservation.
+At the reserved nonce, a different disposition would expose a value protected
+by the original signature (`sig_once`). -/
+theorem Refund.honored_of_reservation (nb : ¬ Broken H Q) {asset : Word} {t : Terms} {r : Refund}
+    {n : Word} {s : Sig} {path : List Dg}
+    (signed : SigOk H Q t.payer n.toNat (chain H (r.blocks H asset t)) s path)
+    (protected_ : ¬ Preimage H Q s)
+    (reserved : ∀ (tx : Dg) (d0 a d1 nonce slot i : Word) (sg : Sig) (p : List Dg),
+      let bs := legOf tx r.escrow (wd 2#64) d0 a d1 (wd 1#64) (panelKey H asset t) r.inst nonce slot
+      ChainIn H Q Dg.zero bs → SigOk H Q t.payer i.toNat (chain H bs) sg p → i = n) :
+    r.Honored H Q asset t := by
+  intro tx d0 a d1 nonce slot bs asked by_
+  obtain ⟨i, sg, p, ok⟩ := by_
+  obtain rfl := reserved tx d0 a d1 nonce slot i sg p asked ok
+  unfold Refund.approves
+  apply decide_eq_true
+  apply Classical.byContradiction
+  intro ne
+  obtain ⟨j, k, x, y, shown, _, _, q, eq⟩ := sig_once nb signed ok (Ne.symm ne)
+  exact protected_ ⟨j, k, x, y, shown, q, eq⟩
+
 theorem Refund.decode (nb : ¬ Broken H Q) {asset : Word} {t : Terms} {r : Refund}
     (asked : ChainIn H Q Dg.zero (r.blocks H asset t))
     {tx : Dg} {d0 a d1 nonce slot : Word}
@@ -511,7 +534,7 @@ theorem a_certificate_is_taken {t : Terms} {v : Word} {y : Dg} (c : PanelCert H 
   exact certified_release c by_
 
 #assert_std_axioms panel_go panel_takes ran_takes panel_leg_of_closed_batch rootAt_inj PanelCert.places tooth_l_minus_one_arbiters_rejected one_seal_a_view repeated_key_seals_preimage tooth_duplicate_seat_index_rejected
-  tooth_two_outcomes_in_a_view inbook_panel_cert_implies_panel_agrees fail_authorization Refund.decode tooth_refund_substitution
+  tooth_two_outcomes_in_a_view inbook_panel_cert_implies_panel_agrees fail_authorization Refund.honored_of_reservation Refund.decode tooth_refund_substitution
   rogue_prover_cannot_forge_atomic_commit_without_l_arbiters certified_release a_certificate_is_taken
 
 end PanZk.Zkvm.SolanaSquared.Book.CrossRoot
