@@ -2006,6 +2006,18 @@ struct PartEncoder {
     luts: Vec<[[GF2_64; 256]; 4]>,
 }
 
+// Layer s uses index idx >> (s + 1), with the part number above its low
+// p - s - 1 bits. The first byte table carries the entire affine offset.
+// Entry zero gives its current value, even after a previous part or a repeat.
+fn set_fft_part(subs: &Subspaces, luts: &mut [[[GF2_64; 256]; 4]], p: usize, part: usize) {
+    for (s, lut) in luts.iter_mut().enumerate() {
+        let delta = subs.twiddle(s, part << (p - s - 1)) ^ lut[0][0];
+        if delta != GF2_64::ZERO {
+            lut[0].iter_mut().for_each(|x| *x ^= delta);
+        }
+    }
+}
+
 impl PartEncoder {
     fn new(params: &BinPcsParams) -> Self {
         let m = params.word_vars;
@@ -2024,7 +2036,7 @@ impl PartEncoder {
 
     /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
     /// offsets in the part.
-    fn encode(&self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
+    fn encode(&mut self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
         let (m, p) = (self.m, self.p);
         assert_eq!(coeffs.len(), 1 << m);
         // The basis' factor of coefficient bit `p + i` at every point of the part.
@@ -2034,16 +2046,11 @@ impl PartEncoder {
             weights.extend_from_within(..);
             weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
         }
-        // Layer `s` has the twiddle of index `idx >> (s + 1)`, whose bits from `p - s - 1` up are the part's.
-        let mut luts = self.luts.clone();
-        for (s, lut) in luts.iter_mut().enumerate() {
-            let shift = self.subs.twiddle(s, part << (p - s - 1)) ^ self.subs.twiddle(s, 0);
-            lut[0].iter_mut().for_each(|x| *x ^= shift);
-        }
+        set_fft_part(&self.subs, &mut self.luts, p, part);
         // SAFETY: `cache_blocks` writes every word before anything reads it.
         let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
-        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(m), &luts);
-        fft_passes(code, p, p - FFT_CACHE_BITS, 0, &luts, last, |n, align, min_units, pass| {
+        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(m), &self.luts);
+        fft_passes(code, p, p - FFT_CACHE_BITS, 0, &self.luts, last, |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
             let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
             par::for_each_aligned_chunk_mut(&mut next, align, min_units, pass);
@@ -2076,13 +2083,13 @@ fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], ou
         w
     };
     let tables: Vec<[Vec<GF2_64>; 2]> = par::map_range(queries.len(), 1, |i| [weights(queries[i], 0, low), weights(queries[i], low, high)]);
-    let folded = par::fold_range(
+    // One spare row per parallel task, reused for all its coefficient blocks.
+    let (folded, _) = par::fold_range(
         1 << high,
         4,
-        || vec![GF2_64::ZERO; out.len()],
-        |mut acc: Vec<GF2_64>, b| {
+        || (vec![GF2_64::ZERO; out.len()], vec![GF2_64::ZERO; f0]),
+        |(mut acc, mut part), b| {
             let block = &coeffs[b << (low + k0)..][..1 << (low + k0)];
-            let mut part = vec![GF2_64::ZERO; f0];
             for ([row_weights, block_weights], acc) in tables.iter().zip(acc.chunks_exact_mut(f0)) {
                 part.fill(GF2_64::ZERO);
                 for (row, w) in block.chunks_exact(f0).zip(row_weights) {
@@ -2090,24 +2097,23 @@ fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], ou
                 }
                 crate::clmul::gf64_mul_add_slice(acc, &part, block_weights[b]);
             }
-            acc
+            (acc, part)
         },
-        |mut a, b| {
+        |(mut a, part), (b, _)| {
             a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
-            a
+            (a, part)
         },
     );
     dsig_field::traffic::stream(core::mem::size_of_val(coeffs), 0);
-    let luts: Vec<[[GF2_64; 256]; 4]> = (0..k0).map(|s| subs.byte_luts(s)).collect();
+    let mut luts: Vec<_> = (0..k0).map(|s| subs.byte_luts(s)).collect();
     let (mut a, mut b) = (vec![GF2_64::ZERO; f0], vec![GF2_64::ZERO; f0]);
-    for ((q, folded), out) in queries.iter().zip(folded.chunks_exact(f0)).zip(out.chunks_exact_mut(f0)) {
-        // As in [`PartEncoder::encode`]: layer `s`'s twiddles are the part's.
-        let mut luts = luts.clone();
-        for (s, lut) in luts.iter_mut().enumerate() {
-            let shift = subs.twiddle(s, q << (k0 - s - 1)) ^ subs.twiddle(s, 0);
-            lut[0].iter_mut().for_each(|x| *x ^= shift);
+    for ((&q, folded), out) in queries.iter().zip(folded.chunks_exact(f0)).zip(out.chunks_exact_mut(f0)) {
+        set_fft_part(&subs, &mut luts, k0, q);
+        // The destination is free until the transform finishes.
+        for (i, x) in out.iter_mut().enumerate() {
+            *x = folded[bit_reverse(i, k0)];
         }
-        fft_cache_block(&bit_reversed(folded), 0, k0, k0, 0, &luts, &mut a, &mut b);
+        fft_cache_block(out, 0, k0, k0, 0, &luts, &mut a, &mut b);
         out.copy_from_slice(&a);
     }
 }
@@ -2123,7 +2129,7 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
     let hash = params.merkle_hash();
     let leaves = 1usize << (params.word_vars + params.log_inv_rate - k0);
     let mut nodes = par::fill_vec(2 * leaves, [0u8; BIN_DIGEST_BYTES], 1 << 12, |_, _| {});
-    let encoder = PartEncoder::new(params);
+    let mut encoder = PartEncoder::new(params);
     let part_leaves = 1usize << (encoder.p - k0);
     let mut code_parts = Vec::new();
     for (part, digests) in nodes[leaves..].chunks_exact_mut(part_leaves).enumerate() {
@@ -4733,7 +4739,7 @@ mod tests {
                 let (commitment, kept) = commit(&params, &words);
                 assert!(!kept.code0.is_empty() && !kept.is_aside());
                 for p in [m + 1, m, m - 1, 17] {
-                    let encoder = PartEncoder::with_parts(&params, p);
+                    let mut encoder = PartEncoder::with_parts(&params, p);
                     for part in 0..1usize << (m + rate - p) {
                         assert_eq!(&encoder.encode(&kept.coeffs, part, None)[..], &kept.code0[part << p..(part + 1) << p], "part {part} of 2^{p}");
                     }
@@ -4741,6 +4747,10 @@ mod tests {
                 let table = |words: &[u64]| arena::map(words.len(), 1 << 14, |i| GF2_64(words[i]));
                 let mut parts = commit_by_parts(&params, table(&words), false);
                 assert_eq!((&parts.coeffs, parts.commitment.root), (&kept.coeffs, commitment.root));
+                // Fiber regeneration also serves unsorted queries with repetitions.
+                let end = (kept.code0.len() >> folds[0]) - 1;
+                let queries = [end, 1, 1, 0, end / 2, end, 0];
+                assert_eq!(parts.fibers(&queries), kept.fibers(&queries));
                 let mut with_code = commit_by_parts(&params, table(&words), true);
                 with_code.set_aside();
                 assert!(with_code.code_parts.len() == 1 << (m + rate - PartEncoder::new(&params).p) && !with_code.is_aside());
