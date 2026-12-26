@@ -845,7 +845,10 @@ def lean_loop():
                 later = emit(c)
             finally:
                 EMITTING.clear()
-            if fetch() == c and not cargo_checks(c, "lean") and later:
+            still = fetch() == c
+            # What takes long waits until main stands still, or two hours: on 2026-12-26 it never stood still, and a table kept a column's old name all day.
+            if still and not cargo_checks(c, "lean") and later or later and time.time() - S.get("long_at", 0) > 2 * 3600:
+                S["long_at"] = time.time()
                 emit(c, long=True)
         except Exception:
             log("lean: " + traceback.format_exc()[-1500:])
