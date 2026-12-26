@@ -462,7 +462,7 @@ impl Http {
         Ok(Some(self.call(url, method, json!([at, false]))?).filter(|v| !v.is_null()))
     }
 
-    fn header(&self, url: &str, hash: &Word) -> Got<Option<Vec<u8>>> {
+    pub(crate) fn header(&self, url: &str, hash: &Word) -> Got<Option<Vec<u8>>> {
         let Some(v) = self.block(url, "eth_getBlockByHash", hex0(hash))? else { return Ok(None) };
         let (raw, said) = header_of(&v)?;
         if said == *hash { Ok(Some(raw)) } else { Err(Malformed("the block that was asked for")) }
@@ -517,7 +517,7 @@ pub trait Ledger {
 }
 
 /// A node of a network, over HTTP.
-struct Node(Desk);
+pub(crate) struct Node(pub(crate) Desk);
 
 impl Ledger for Node {
     fn here(&self) -> Root {

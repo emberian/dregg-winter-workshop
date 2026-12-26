@@ -22,17 +22,23 @@ library ExactPayment {
     }
 }
 
-/// A solver can pay one order once. The receipt is in the solver's own
-/// namespace, so a stranger cannot prevent payment by registering the id.
-/// A reverted transfer leaves no receipt. No keys or balances are pooled.
+/// Payments for lamports that are locked on Solana. No keys, balances or
+/// administrator. A payment that reverts leaves no receipt.
 contract OrderDelivery {
-    function pay(bytes32 order, address token, address payable recipient, uint256 amount) external payable {
-        require(recipient != address(0) && recipient != msg.sender && amount != 0);
-        bytes32 key = keccak256(abi.encode(msg.sender, order));
-        bytes32 value = keccak256(abi.encode(token, recipient, amount));
+    /// Pay an order whose lamports are locked on Solana. Anybody may, once and
+    /// until the deadline. The receipt is under exactly these terms, so another
+    /// payment cannot take its place, and it holds who has the lamports there.
+    /// After the deadline a slot that is empty stays empty: that gives them back.
+    function deliver(bytes32 order, address token, address payable recipient, uint256 amount, uint64 deadline, bytes32 claimant)
+        external
+        payable
+    {
+        require(block.timestamp <= deadline && claimant != 0);
+        require(recipient != address(0) && recipient != msg.sender && recipient != address(this) && amount != 0);
+        bytes32 key = keccak256(abi.encode(order, token, recipient, amount, deadline));
         assembly {
             if sload(key) { revert(0, 0) }
-            sstore(key, value)
+            sstore(key, claimant)
         }
         if (token == address(0)) {
             require(msg.value == amount);

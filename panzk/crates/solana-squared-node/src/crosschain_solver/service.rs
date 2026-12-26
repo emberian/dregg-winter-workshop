@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use dreggference_wire::solana_fill::evidence::state::{header, storage_word};
 use dsig_solana_wire::bridge_vault::DEPOSIT_SEED;
 use dsig_solana_wire::keccak::{HostKeccak256 as H, Keccak256Oracle as _};
 use dsig_solana_wire::vault_order::{MAGIC, escrow};
 use panzk_zkvm::solana_squared::evm_onboarding::Plan;
 use panzk_zkvm::solana_squared::market_evidence::Seen;
+use panzk_zkvm::solana_squared::reverse_order::{Move, ReverseLeg, Stage, Terms};
 use panzk_zkvm::solana_squared::named_crosschain_invoice::{Costs, Funding, RecordPath, Route, SolverQuoteValidator, ValidatedFill};
 use panzk_zkvm::solana_squared::shielded_amm::{NoteRecord, shield_salt};
-use panzk_zkvm::solana_squared::step::Root;
+use panzk_zkvm::solana_squared::step::{Root, wide};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
@@ -26,9 +28,9 @@ use super::admission::{Batch, GAS_LIMIT, call, word};
 use super::evm::Evm;
 pub use super::evm::Contract;
 use super::{Address, Word};
-use crate::book::{PoolEnv, flows_of};
+use crate::book::{PoolEnv, address_of, flows_of};
 use crate::bounty::{At, Desk, num};
-use crate::chain_relayer::{ChainRelayer, Http, Ledger, Open, RelayerConfig};
+use crate::chain_relayer::{ChainRelayer, Http, Ledger, Node, Open, RelayerConfig};
 use crate::chains::{ChainsConfig, Followed, Pins};
 use crate::claims::Act;
 use crate::config::{NetworkManifest, decode_hex_exact, load_solana_keypair};
@@ -104,11 +106,16 @@ pub enum Intent {
         record: ShieldedRecordWire,
         batch: Option<Box<Opening>>,
     },
+    /// Pay an order whose lamports are locked in the ledger, and collect them by the receipt.
     Deliver {
-        nonce: Word,
-        recipient: Address,
-        lamports: u64,
-        amount: u64,
+        /// [`Terms::to_bytes`].
+        terms_hex: String,
+    },
+    /// Give an order's lamports back to its owner's note, once a final block shows that nobody paid it in time.
+    Refund {
+        terms_hex: String,
+        note: PaidNote,
+        record: Option<ShieldedRecordWire>,
     },
     /// Wallet-generated proof. Only the owner can authorize the exit.
     Cashout {
@@ -146,6 +153,8 @@ struct Solver {
     payer: Keypair,
     l1: SolanaRpcL1Client,
     node: Desk,
+    /// The same node, for what the network follows of other chains.
+    network: Node,
     evm: Evm,
     route: Route,
     wprg: Vec<u8>,
@@ -153,6 +162,24 @@ struct Solver {
     // Retain authenticated observations while older slots leave the
     // bounded history. On restart the receiver replays its checkpoint.
     verified: RefCell<std::collections::BTreeMap<Word, (u64, Word)>>,
+}
+
+/// Seconds that a payment has to be in time by when it is sent. One that comes too late reverts, and costs its gas.
+const LEAD: u64 = 60;
+
+/// Where a payment out of the ledger is, and the batch that made it once the vault has paid.
+struct Left {
+    status: String,
+    paid: Option<u64>,
+}
+
+/// What the slot of an order's receipt has after a block that the network follows.
+struct Receipt {
+    block: u64,
+    hash: Word,
+    word: Word,
+    account: Vec<Vec<u8>>,
+    storage: Vec<Vec<u8>>,
 }
 
 fn io(e: std::io::Error) -> String { e.to_string() }
@@ -167,7 +194,8 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
 impl Solver {
     fn open(cfg: Config) -> Result<Self, String> {
         let manifest = NetworkManifest::load(&cfg.network)?;
-        let node = Desk::new(&At { network: cfg.network.clone(), node: cfg.relayer.node_url.clone() })?;
+        let desk = || Desk::new(&At { network: cfg.network.clone(), node: cfg.relayer.node_url.clone() });
+        let (node, network) = (desk()?, Node(desk()?));
         let payer = load_solana_keypair(&cfg.payer_key)?;
         let l1 = SolanaRpcL1Client::from_manifest(&manifest, Some(&cfg.payer_key), None)?;
         let route = Route {
@@ -188,7 +216,7 @@ impl Solver {
         if dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[]).1 != cfg.vk_digest {
             return Err("unrecognized records circuit".into());
         }
-        Ok(Self { cfg, payer, l1, node, evm, route, wprg, openings: None, verified: RefCell::default() })
+        Ok(Self { cfg, payer, l1, node, network, evm, route, wprg, openings: None, verified: RefCell::default() })
     }
 
     /// A record is immutable and a deposit key is unique to one order.
@@ -412,70 +440,140 @@ impl Solver {
         Ok("waiting for final settlement".into())
     }
 
-    // Never use a shared balance delta as a deposit. The one-time address
-    // is derived from every economic field, both chains and the solver key.
-    fn deliver(&self, seen: &Seen, nonce: Word, recipient: Address, lamports: u64, amount: u64) -> Result<String, String> {
+    fn terms(&self, terms_hex: &str) -> Result<Terms, String> {
+        let t = Terms::from_bytes(&decode_hex_exact("terms_hex", terms_hex)?);
+        t.fits()?;
+        if t.chain_id != self.cfg.chain_id || t.delivery != self.cfg.delivery.address || t.notes != self.route.notes {
+            return Err("an order of another chain, contract or ledger".into());
+        }
+        Ok(t)
+    }
+
+    /// Where the order is in the last certified batch. The node checks the account's opening under the certificate before it answers.
+    fn stage(&self, t: &Terms) -> Result<Option<Stage>, String> {
+        let v = self.node.ask(&format!("/light/account/{}", hex::encode(address_of(&t.address()))), None)?;
+        Ok([Stage::Open, Stage::Funded, Stage::Closed].into_iter().find(|s| v["commitment_hex"] == hex::encode(&wide(&t.commitment(*s))[..32])))
+    }
+
+    /// The last block of the EVM chain that the network has as final, and the proof of the order's receipt slot after it.
+    fn receipt(&self, t: &Terms) -> Result<Receipt, String> {
+        let followed = self.network.followed()?;
+        let blocks = &followed.ethereum.get(&t.chain_id).ok_or("the network has no final block of the chain yet")?.blocks;
+        let (block, state) = blocks.iter().last().ok_or("the network has no final block of the chain yet")?;
+        let slot = t.slot(&self.node.inst);
+        let (account, mut paths) = self.evm.http.proof(&self.evm.url, &t.delivery, &[slot], block).map_err(|e| e.to_string())?;
+        let storage = paths.pop().unwrap_or_default();
+        let word = storage_word(state, &t.delivery, &slot, &account, &storage)?;
+        Ok(Receipt { block, hash: *blocks.block_hash(block).ok_or("no such block")?, word, account, storage })
+    }
+
+    /// Pay only what is locked already. Until the network follows a block with the receipt nothing is collected, and after that nobody can take it back.
+    fn deliver(&self, seen: &Seen, t: Terms) -> Result<String, String> {
         let c = &self.cfg;
-        let available = u128::from(c.sell_per_sol) * u128::from(lamports) / 1_000_000_000;
-        let gas = if c.token == [0; 20] { 300_000 * u128::from(c.max_fee_per_gas) } else { 0 };
-        if available < u128::from(amount) + u128::from(c.min_spread) + u128::from(c.extra_cost) + gas
-            || amount == 0 || lamports > c.max_debit_lamports || recipient == [0; 20] || recipient == c.payee
-        {
-            return Err("reverse order outside price or size limits".into());
+        let id = t.order(&self.node.inst);
+        // Each order's lamports arrive at an address of their own, so that what is there is this order's and no other's of the same amount.
+        let key = Keypair::new_from_array(*blake3::keyed_hash(self.payer.secret_bytes(), &id).as_bytes());
+        let me = key.pubkey().to_bytes();
+        if self.path(&id, "collected").exists() {
+            return Ok(format!("collected {}", hex::encode(id)));
         }
-        let id = H.keccak256_slices(&[
-            b"DRGXC/DELIVERY/v1", &c.genesis, &self.route.vault, &self.payer.pubkey().to_bytes(), &word(c.chain_id),
-            &c.delivery.address, &c.payee, &c.token, &recipient, &word(lamports), &word(amount), &nonce,
-        ]);
-        let key = blake3::keyed_hash(self.payer.secret_bytes(), &id);
-        let deposit = Keypair::new_from_array(*key.as_bytes());
-        let address = deposit.pubkey();
-        let addr = |a: Address| {
-            let mut w = word(0);
-            w[12..].copy_from_slice(&a);
-            w
-        };
-        let slot = H.keccak256_slices(&[&addr(c.payee), &id]);
-        let terms = [addr(c.token), addr(recipient), word(amount)];
-        let expected = H.keccak256(terms.as_flattened());
-        if self.path(&id, "delivered").exists() {
-            return Ok(format!("delivered {}", hex::encode(id)));
+        let lamports = t.pays().ok_or("an amount")?;
+        let stage = self.stage(&t)?;
+        if matches!(stage, None | Some(Stage::Open)) {
+            return Ok("waiting for the order's lamports".into());
         }
-        let receipt = self.evm.proven(seen, c.delivery, slot)?;
-        let account = self.l1.rpc.finalized_accounts(&[address])?.remove(0)
-            .filter(|a| a.owner == [0; 32] && !a.executable && a.data.is_empty());
-        if let Some(a) = &account { self.included(seen, address.to_bytes(), a, None)?; }
-        let balance = account.map_or(0, |a| a.lamports);
-        if receipt == expected {
-            if balance >= lamports {
-                let ix = solana_system_interface::instruction::transfer(&address, &self.payer.pubkey(), lamports);
-                self.l1.send(&[ix], &[&self.payer, &deposit], 30_000)?;
+        if self.path(&id, "paid").exists() {
+            let r = if stage == Some(Stage::Funded) { Some(self.receipt(&t)?) } else { None };
+            if r.as_ref().is_some_and(|r| r.word == word(0)) {
+                return Ok("waiting for the network to follow a block with the receipt".into());
+            }
+            let out = self.leave(id, me, lamports, |_| Ok(stage == Some(Stage::Closed)), || {
+                let r = r.ok_or("the order was settled")?;
+                let action = Move::Paid { block: r.block, claimant: r.word, account: r.account, storage: r.storage, salt: [r.block, 0, 0, 0] };
+                Ok(MempoolAction::ReverseOrderSettle { leg_hex: hex::encode(ReverseLeg { terms: t, action }.to_bytes()), refund: None, record: None })
+            })?;
+            let Some(n) = out.paid else { return Ok(out.status) };
+            let there = self.l1.rpc.finalized_accounts(&[key.pubkey()])?.remove(0).map_or(0, |a| a.lamports);
+            if there >= lamports {
+                let ix = solana_system_interface::instruction::transfer(&key.pubkey(), &self.payer.pubkey(), there);
+                self.l1.send(&[ix], &[&self.payer, &key], 30_000)?;
+                self.save(&id, "sent", json!(n))?;
                 return Ok("waiting for finalized collection".into());
             }
-            self.save(&id, "delivered", json!({"order":hex::encode(id), "slot":hex::encode(slot)}))?;
-            return Ok(format!("delivered {}", hex::encode(id)));
+            if there != 0 || !self.path(&id, "sent").exists() {
+                return Ok(out.status);
+            }
+            self.save(&id, "collected", json!({"order":hex::encode(id), "batch":n}))?;
+            return Ok(format!("collected {}", hex::encode(id)));
         }
-        if receipt != word(0) {
-            return Err("different delivery under this order".into());
+        if stage == Some(Stage::Closed) {
+            return Ok("settled without this solver".into());
         }
-        if !self.path(&id, "quote").exists() {
-            self.save(&id, "quote", json!({
-                "deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot),
-                "nonce":nonce, "recipient":recipient, "chain_id":c.chain_id, "token":c.token,
-                "lamports":lamports, "amount":amount, "genesis":c.genesis, "vault":self.route.vault,
-            }))?;
+        let available = u128::from(c.sell_per_sol) * u128::from(lamports) / 1_000_000_000;
+        let gas = if c.token == [0; 20] { 300_000 * u128::from(c.max_fee_per_gas) } else { 0 };
+        let costs = [u128::from(c.min_spread), c.extra_cost.into(), gas].into_iter().try_fold(t.amount, u128::checked_add);
+        if t.asset != c.token || costs.is_none_or(|n| available < n) || t.recipient == c.payee {
+            return Err("reverse order outside price or size limits".into());
         }
-        if balance < lamports {
-            return Ok(format!("waiting for {lamports} lamports at {address}"));
+        // The code at the finalized head is the configured contract's.
+        let slot = t.slot(&self.node.inst);
+        let mut there = self.evm.proven(seen, c.delivery, slot)?;
+        if there == word(0) {
+            there = self.evm.latest(c.delivery.address, slot)?;
         }
-        if self.evm.latest(c.delivery.address, slot)? == word(0) {
-            let pay = call("pay(bytes32,address,address,uint256)", &[id, terms[0], terms[1], terms[2]]);
-            self.evm.send(c.delivery.address, &pay, if c.token == [0; 20] { amount.into() } else { 0 }, 300_000)?;
+        if there == word(0) {
+            if self.evm.now()?.saturating_add(LEAD) > t.expiry {
+                return Err("too late to pay this order".into());
+            }
+            self.evm.send(c.delivery.address, &t.deliver_call(&self.node.inst, &me), if c.token == [0; 20] { t.amount } else { 0 }, 300_000)?;
+        } else if there != me {
+            return Err("order paid by a competitor".into());
         }
-        Ok("waiting for final delivery proof".into())
+        // From here on anybody may hand in the receipt, so the search for its batch begins here.
+        self.save(&id, "search", json!(num(&self.node.ask("/state", None)?, "batches")?))?;
+        self.save(&id, "paid", json!({"order":hex::encode(id), "slot":hex::encode(slot)}))?;
+        Ok("paid, waiting for a final block with the receipt".into())
+    }
+
+    /// Nothing here is the solver's: anybody may show that nobody paid.
+    fn refund(&self, t: Terms, note: PaidNote, record: Option<ShieldedRecordWire>) -> Result<String, String> {
+        match self.stage(&t)? {
+            Some(Stage::Funded) => {}
+            Some(Stage::Closed) => return Ok("settled".into()),
+            _ => return Ok("waiting for the order's lamports".into()),
+        }
+        let r = self.receipt(&t)?;
+        if r.word != word(0) {
+            return Err("the order was paid".into());
+        }
+        let raw = self.evm.http.header(&self.evm.url, &r.hash).map_err(|e| e.to_string())?.ok_or("no such header")?;
+        if header(&raw, &r.hash)?.timestamp <= t.expiry {
+            return Ok("waiting for a final block after the order's time".into());
+        }
+        let action = Move::Unpaid { header: raw, account: r.account, storage: r.storage };
+        self.submit(MempoolAction::ReverseOrderSettle { leg_hex: hex::encode(ReverseLeg { terms: t, action }.to_bytes()), refund: Some(note), record })?;
+        Ok("refunded".into())
     }
 
     fn cashout(&self, id: Word, to: Word, lamports: u64, action: MempoolAction) -> Result<String, String> {
+        let MempoolAction::ShieldedExit { spend_wire_hex, .. } = &action else { return Err("not an exit".into()) };
+        let bytes = hex::decode(spend_wire_hex).map_err(|e| e.to_string())?;
+        let spend = panzk_zkvm::solana_squared::shielded_amm::Spend::from_bytes(&bytes).ok_or("invalid exit proof")?;
+        let done = |state: &Value| {
+            let spent = state["of"]["spent"].as_array().ok_or("no spent notes")?;
+            Ok(spend.nullifiers.iter().all(|nf| {
+                let h = hex::encode(nf);
+                spent.iter().any(|s| s == &h)
+            }))
+        };
+        self.leave(id, to, lamports, done, || Ok(action)).map(|x| x.status)
+    }
+
+    /// Hand in what pays `lamports` to `to` above, once: `done` says whether the ledger has it already. Then claim them from the vault.
+    fn leave(
+        &self, id: Word, to: Word, lamports: u64, done: impl FnOnce(&Value) -> Result<bool, String>, action: impl FnOnce() -> Result<MempoolAction, String>,
+    ) -> Result<Left, String> {
+        let waits = |status: String| Ok(Left { status, paid: None });
         let journal = self.path(&id, "exit");
         let seq = if journal.exists() {
             read::<u64>(&journal)?
@@ -489,19 +587,12 @@ impl Solver {
                 self.save(&id, "search", json!(end))?;
                 end
             };
-            let MempoolAction::ShieldedExit { spend_wire_hex, .. } = &action else { return Err("not an exit".into()) };
-            let bytes = hex::decode(spend_wire_hex).map_err(|e| e.to_string())?;
-            let spend = panzk_zkvm::solana_squared::shielded_amm::Spend::from_bytes(&bytes).ok_or("invalid exit proof")?;
-            let spent = state["of"]["spent"].as_array().ok_or("no spent notes")?;
-            if !spend.nullifiers.iter().all(|nf| {
-                let h = hex::encode(nf);
-                spent.iter().any(|s| s == &h)
-            }) {
-                let result = self.submit(action)?;
+            if !done(&state)? {
+                let result = self.submit(action()?)?;
                 if let Ok(seq) = num(&result, "seq") {
                     self.save(&id, "exit", json!(seq))?;
                 }
-                return Ok("waiting for exit to be published".into());
+                return waits("waiting for exit to be published".into());
             }
             let last = end.min(start.saturating_add(32));
             let mut found = None;
@@ -515,13 +606,13 @@ impl Solver {
             }
             let Some(seq) = found else {
                 if last > start { self.save(&id, "search", json!(last))?; }
-                return Ok("waiting for the exit batch".into());
+                return waits("waiting for the exit batch".into());
             };
             self.save(&id, "exit", json!(seq))?;
             seq
         };
         if self.l1.observe_vault()?.seq <= seq {
-            return Ok(format!("waiting for exit batch {seq}"));
+            return waits(format!("waiting for exit batch {seq}"));
         }
         let paid = self.l1.settled_with(seq, |n| {
             let v = self.node.ask(&format!("/light/batch/{n}"), None)?;
@@ -537,7 +628,7 @@ impl Solver {
                 self.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits.clone(), index })?;
             }
         }
-        Ok(format!("SOL exit paid by batch {seq}"))
+        Ok(Left { status: format!("SOL exit paid by batch {seq}"), paid: Some(seq) })
     }
 
     fn process(&self, seen: &Seen, request: Intent) -> Result<String, String> {
@@ -547,7 +638,8 @@ impl Solver {
                 let plan = Plan::read_data(&data).map_err(|e| format!("bad order: {e:?}"))?;
                 self.fill(seen, plan, note, record, batch)
             }
-            Intent::Deliver { nonce, recipient, lamports, amount } => self.deliver(seen, nonce, recipient, lamports, amount),
+            Intent::Deliver { terms_hex } => self.deliver(seen, self.terms(&terms_hex)?),
+            Intent::Refund { terms_hex, note, record } => self.refund(self.terms(&terms_hex)?, note, record),
             Intent::Cashout { to, lamports, fee, spend_wire_hex, change, admission_hex } => {
                 let id = H.keccak256(&hex::decode(&spend_wire_hex).map_err(|e| e.to_string())?);
                 self.cashout(id, to, lamports, MempoolAction::ShieldedExit {

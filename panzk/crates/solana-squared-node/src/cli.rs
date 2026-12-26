@@ -1089,6 +1089,8 @@ pub struct KeygenOptions {
     /// Rich deployable demo cohort seeding: live zero-signer canonical markets across Ethereum 1, Solana, Base 8453,
     /// and Robinhood Chain 4663 wired to checkpoints, credentials faucet, and generous gift reserves.
     pub demo_cohort: bool,
+    /// Other chains that a network with markets follows, beside those of a demo cohort.
+    pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
 }
@@ -1136,6 +1138,7 @@ impl KeygenOptions {
             relays: None,
             drawn: None,
             demo_cohort: false,
+            chains: Default::default(),
             relayer: None,
         }
     }
@@ -1540,6 +1543,16 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
         Some(p) => Some(MarketsConfig::standard(p.usd_asset, [p.pool_lamports, p.pool_tokens], house)),
         None => None,
     };
+    let markets = match markets {
+        Some(mut m) => {
+            m.chains.ethereum.extend(o.chains.ethereum.iter().cloned());
+            m.chains.solana.extend(o.chains.solana.iter().cloned());
+            m.chains.rollups.extend(&o.chains.rollups);
+            Some(m)
+        }
+        None if !o.chains.is_empty() => return Err("a network without markets follows no chain".into()),
+        None => None,
+    };
     let mut accounts = crate::names::genesis();
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
@@ -1898,6 +1911,8 @@ pub struct LocalnetOptions {
     pub binary: Option<PathBuf>,
     /// Turnkey demo cohort mode: rich cross-chain canonical markets, credentials faucet, and live companion workers (`hunt-bounties`, `chain_relayer`).
     pub demo_cohort: bool,
+    /// As [`KeygenOptions`] has them.
+    pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` config for the light-client node.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
 }
@@ -1933,6 +1948,7 @@ impl LocalnetOptions {
             program: None,
             binary: None,
             demo_cohort: false,
+            chains: Default::default(),
             relayer: None,
         }
     }
@@ -2221,6 +2237,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             pool: o.pool,
             tickets: TICKETS,
             demo_cohort: o.demo_cohort,
+            chains: o.chains.clone(),
             relayer: o.relayer.clone(),
             ..made
         })?;

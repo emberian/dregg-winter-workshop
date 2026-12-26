@@ -54,6 +54,12 @@ impl Evm {
         bytes(&v, "storage").map_err(|e| e.to_string())
     }
 
+    /// The time of the last block.
+    pub fn now(&self) -> Result<u64, String> {
+        let v = self.rpc("eth_getBlockByNumber", json!(["latest", false]))?;
+        small(&v["timestamp"], "a block's time").map_err(|e| e.to_string())
+    }
+
     fn tx(&self, to: Address, data: &[u8], value: u128, gas: u64) -> Value {
         json!({"from":hex0(&self.from), "to":hex0(&to), "data":hex0(data), "value":format!("{value:#x}"), "gas":format!("{gas:#x}")})
     }

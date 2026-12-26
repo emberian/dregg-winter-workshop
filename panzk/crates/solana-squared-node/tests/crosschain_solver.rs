@@ -2,8 +2,12 @@
 //! A real signing RPC, emitted contracts, a LiteSVM network and a separate
 //! solver process. This harness supplies final block checkpoints and acts
 //! as the gate's anchor authority. It never signs on behalf of the solver.
+//! For the way back it is the sync committee that makes Anvil's blocks final,
+//! and the network's own relayer brings them to the ledger.
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -14,15 +18,19 @@ use dsig_solana_wire::vault_order::{MAGIC, escrow};
 use oblivious_naming::NamingScopeMode;
 use panzk_zkvm::solana_squared::named_crosschain_invoice::{NamedCrosschainInvoice, Request, Route};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Spending};
-use panzk_zkvm::solana_squared::shielded_note::{exit_binding, exit_notes};
+use panzk_zkvm::solana_squared::reverse_order::{Stage, Terms};
+use panzk_zkvm::solana_squared::shielded_note::{Hash, Owned, exit_binding, exit_notes, pay_binding};
+use panzk_zkvm::solana_squared::step::{Root, tx_of, wide};
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
-use solana_squared_node::book::PoolEnv;
+use solana_squared_node::book::{PoolEnv, address_of};
+use solana_squared_node::chain_heads::{COMMITTEE, HEADER, PERIOD, committee_root, leaf, pair, signing_root, tree};
+use solana_squared_node::markets::NotePays;
 use solana_squared_node::cli::{LocalnetHandle, LocalnetOptions, localnet_up};
 use solana_squared_node::crosschain_solver::service::{Config, Contract, Intent, Opening};
 use solana_squared_node::l1::{L1Adapter, L1Rpc, SolanaRpcL1Client};
-use solana_squared_node::wire::{PaidNote, ShieldedRecordWire};
+use solana_squared_node::wire::{MempoolAction, PaidNote, ShieldedRecordWire};
 
 #[path = "multi_node/ports.rs"]
 mod ports;
@@ -48,6 +56,11 @@ fn wait<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+fn l1_payer(net: &Net) -> [u8; 32] {
+    use solana_signer::Signer as _;
+    solana_squared_node::config::load_solana_keypair(&net.0.dir.join("keys/payer.key")).unwrap().pubkey().to_bytes()
+}
+
 fn hex(b: &[u8]) -> String { format!("0x{}", hex::encode(b)) }
 fn bytes<const N: usize>(v: &Value) -> [u8; N] {
     hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap().try_into().unwrap()
@@ -63,6 +76,108 @@ fn record(r: &NoteRecord) -> ShieldedRecordWire {
         commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]),
         body_hex: hex::encode(r.body), sealed_hex: None,
     }
+}
+
+// --- A beacon chain whose committee makes each of Anvil's blocks final ---
+
+const VALIDATORS: [u8; 32] = [0x4b; 32];
+const VERSION: [u8; 4] = [7, 0, 0, 1];
+/// The slot that the network begins at, in a period of the made-up chain. Block `n` of Anvil's is in the slot `n` later.
+const FIRST: u64 = 1_000 * PERIOD + 320;
+
+struct Committee {
+    secrets: Vec<blst::min_pk::SecretKey>,
+    json: Value,
+    root: [u8; 32],
+}
+
+impl Committee {
+    fn new() -> Self {
+        let secrets: Vec<_> = (0..512u16).map(|i| blst::min_pk::SecretKey::key_gen(&[&[0x3c; 30][..], &i.to_le_bytes()].concat(), &[]).unwrap()).collect();
+        let keys: Vec<_> = secrets.iter().map(|s| s.sk_to_pk()).collect();
+        let all = blst::min_pk::AggregatePublicKey::aggregate(&keys.iter().collect::<Vec<_>>(), false).unwrap().to_public_key().compress();
+        let each: Vec<[u8; 48]> = keys.iter().map(|k| k.compress()).collect();
+        let raw: [u8; COMMITTEE] = [each.as_flattened(), &all].concat().try_into().unwrap();
+        let json = json!({ "pubkeys": each.iter().map(|k| hex(k)).collect::<Vec<_>>(), "aggregate_pubkey": hex(&all) });
+        Committee { secrets, json, root: committee_root(&raw) }
+    }
+
+    /// The update by which all of it makes `block` final, in the slot `slot`.
+    fn update(&self, slot: u64, block: &[u8; 32]) -> Value {
+        let (finalized, raw) = beacon_header(slot, block, &[]);
+        let root = tree(vec![leaf(&raw[..8]), leaf(&raw[8..16]), leaf(&raw[16..48]), leaf(&raw[48..80]), leaf(&raw[80..])]);
+        let state = [(735, root)];
+        let (attested, raw) = beacon_header(slot + 64, &[0xaa; 32], &state);
+        let message = signing_root(&raw, &VERSION, &VALIDATORS);
+        let each: Vec<_> = self.secrets.iter().map(|k| k.sign(&message, dreggference_sync_bls::DST, &[])).collect();
+        let all = blst::min_pk::AggregateSignature::aggregate(&each.iter().collect::<Vec<_>>(), false).unwrap().to_signature();
+        json!({ "version": "gloas", "data": {
+            "attested_header": attested, "finalized_header": finalized, "finality_branch": way(&state, 735),
+            "sync_aggregate": { "sync_committee_bits": hex(&[0xff; 64]), "sync_committee_signature": hex(&all.compress()) }, "signature_slot": (slot + 65).to_string(),
+        } })
+    }
+}
+
+/// A tree that has `leaves` at their indices, and zeros elsewhere: the node at `at`.
+fn node(leaves: &[(u64, [u8; 32])], at: u64) -> [u8; 32] {
+    match leaves.iter().find(|l| l.0 == at) {
+        Some(l) => l.1,
+        None if leaves.iter().any(|l| l.0 > at && l.0 >> (l.0.ilog2() - at.ilog2()) == at) => pair(&node(leaves, 2 * at), &node(leaves, 2 * at + 1)),
+        None => [0; 32],
+    }
+}
+
+fn way(leaves: &[(u64, [u8; 32])], mut at: u64) -> Value {
+    let mut l = vec![];
+    while at > 1 {
+        l.push(hex(&node(leaves, at ^ 1)));
+        at /= 2;
+    }
+    l.into()
+}
+
+fn beacon_header(slot: u64, block: &[u8; 32], state: &[(u64, [u8; 32])]) -> (Value, [u8; HEADER]) {
+    let body = [(2_856, *block)];
+    let roots = [[9; 32], node(state, 1), node(&body, 1)];
+    let raw = [&slot.to_le_bytes()[..], &7u64.to_le_bytes(), roots.as_flattened()].concat().try_into().unwrap();
+    let json = json!({
+        "beacon": { "slot": slot.to_string(), "proposer_index": "7", "parent_root": hex(&roots[0]), "state_root": hex(&roots[1]), "body_root": hex(&roots[2]) },
+        "execution_block_hash": hex(block), "execution_branch": way(&body, 2_856),
+    });
+    (json, raw)
+}
+
+/// A beacon node on a port of its own, which says of the last block of `evm` that it is final. It ends with this process.
+fn beacon(evm: String) -> (String, [u8; 32]) {
+    let committee = Committee::new();
+    let root = committee.root;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut r = BufReader::new(&c);
+            let mut first = String::new();
+            let _ = r.read_line(&mut first);
+            let mut line = String::new();
+            while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let newest = || {
+                let v: Value = ureq::post(&evm).send_json(json!({"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]})).ok()?.into_json().ok()?;
+                let n = u64::from_str_radix(v["result"]["number"].as_str()?.trim_start_matches("0x"), 16).ok()?;
+                Some(committee.update(FIRST + n, &bytes(&v["result"]["hash"])).to_string())
+            };
+            let answer = match first.split(' ').nth(1).and_then(|p| p.rsplit('/').next()) {
+                Some("finality_update") => newest(),
+                // The period before names who signs in this one.
+                Some(p) if p.contains(&format!("start_period={}&", FIRST / PERIOD - 1)) => Some(json!([{ "data": { "next_sync_committee": committee.json } }]).to_string()),
+                _ => None,
+            };
+            let (status, body) = answer.map_or(("404 Not Found", String::new()), |b| ("200 OK", b));
+            let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, root)
 }
 
 fn tool(name: &str) -> PathBuf {
@@ -81,18 +196,23 @@ fn code(source: &str, name: &str) -> String {
     if let Some(dir) = std::env::var_os("ORDER_BIN_DIR") {
         return fs::read_to_string(PathBuf::from(dir).join(format!("{name}.bin"))).unwrap();
     }
+    // `forge inspect` finds no contract under `test/`, so build the one file and read what it made.
+    let out = tempfile::tempdir().unwrap();
     let forge = Command::new(tool("forge")).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dreggference/evm"))
-        .args(["inspect", &format!("{source}:{name}"), "bytecode"]).output().unwrap();
+        .args(["build", source, "--out"]).arg(out.path().join("out")).arg("--cache-path").arg(out.path().join("cache")).output().unwrap();
     assert!(forge.status.success(), "{}", String::from_utf8_lossy(&forge.stderr));
-    String::from_utf8(forge.stdout).unwrap().trim().trim_start_matches("0x").to_owned()
+    let made = out.path().join("out").join(Path::new(source).file_name().unwrap()).join(format!("{name}.json"));
+    let made: Value = serde_json::from_slice(&fs::read(made).unwrap()).unwrap();
+    made["bytecode"]["object"].as_str().unwrap().trim_start_matches("0x").to_owned()
 }
 
 #[test]
 #[ignore = "needs Anvil, the emitted Solana program and evm-crosschain-deploy"]
-fn a_named_order_becomes_sol_and_pays_back_on_base() {
-    round_trip(false);
-    round_trip(true);
-}
+fn a_named_order_becomes_sol_and_pays_back_on_base() { round_trip(false); }
+
+#[test]
+#[ignore = "needs Anvil, the emitted Solana program and evm-crosschain-deploy"]
+fn a_named_token_order_becomes_sol_and_pays_back_on_base() { round_trip(true); }
 
 fn round_trip(token_order: bool) {
     let tmp = tempfile::tempdir().unwrap();
@@ -121,8 +241,14 @@ fn round_trip(token_order: bool) {
 
     let delivery = send(json!({"from":maker,"data":format!("0x{}",code("src/CrosschainOrders.sol", "OrderDelivery"))}))["contractAddress"].clone();
     let delivery = Contract { address: bytes(&delivery), code_hash: H.keccak256(&hex::decode(&rpc("eth_getCode", json!([delivery,"latest"])).as_str().unwrap()[2..]).unwrap()) };
+    let (beacon_url, committee) = beacon(url.clone());
     let net = Net(localnet_up(&LocalnetOptions {
         base_port: base, binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"))),
+        chains: serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"light":{
+            "slot":FIRST,"committee_root_hex":hex::encode(committee),"genesis_validators_root_hex":hex::encode(VALIDATORS),
+            "forks":[{"slot":0,"version_hex":hex::encode(VERSION),"layout":"gloas"}],
+        }}]})).unwrap(),
+        relayer: Some(serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"rpc_url":url,"beacon_url":beacon_url}],"poll_interval_ms":750})).unwrap()),
         ..LocalnetOptions::new(dir.join("net"))
     }).unwrap());
     let m = &net.0.manifest;
@@ -240,56 +366,109 @@ fn round_trip(token_order: bool) {
         v["ok"]["of"].clone()
     };
     let cm = hex::encode(bill.note.commitment());
-    let leaves = wait("recipient note", || {
-        let v = read_state();
-        let leaves = v["leaves"].as_array()?;
-        leaves.iter().any(|l| l == &cm).then(|| leaves.clone())
-    });
+    wait("recipient note", || read_state()["leaves"].as_array()?.iter().any(|l| l == &cm).then_some(()));
     drop(solver);
     assert_eq!(balance(payee), before, "a solver must wait for the authority");
     let register = [&H.keccak256(b"setAnchor(bytes32)")[..4], &bytes::<32>(&block["anchor"])].concat();
     send(json!({"from":authority,"to":hex(&gate.address),"data":hex(&register)}));
     checkpoint();
     let solver = start();
-    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
-    let index = leaves.iter().position(|l| l == &cm).unwrap() as u32;
-    for v in &leaves { tree.insert(bytes(v)).unwrap(); }
-    let owned = bill.record.open(&wallet, &sk).unwrap();
     let scope = amm::scope(&m.step_chain().unwrap().instance(), &notes);
-    let (lamports, fee) = (75_000_000, 50_000);
-    let amount = if token_order { 1_000_000 } else { 1_000_000_000_000_000u64 };
-    let initial = balance(recipient);
-    save(&orders.join("deliver.json"), &Intent::Deliver { nonce: [19;32], recipient: bytes(recipient), lamports, amount });
-    let quote: Value = wait("reverse quote", || {
-        fs::read_dir(&state).ok()?.flatten().map(|f| f.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "quote"))
-            .filter_map(|p| serde_json::from_slice::<Value>(&fs::read(p).ok()?).ok())
-            .find(|q| q["nonce"] == json!(vec![19u8; 32]) && q["recipient"] == json!(bytes::<20>(recipient))
-                && q["token"] == json!(token) && q["lamports"] == lamports && q["amount"] == amount && q["chain_id"] == 8453)
-    });
-    let to = quote["deposit"].as_str().unwrap().parse::<Pubkey>().unwrap().to_bytes();
-    assert_eq!(balance(recipient), initial, "no payment before the SOL exit");
-    let (change, memo) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, owned.note.amount - lamports - fee, &[21;32]).unwrap();
-    let spend = Spending::new(scope, exit_binding(&scope, &key_of(&to), lamports, fee), &owned, index, &tree,
-        exit_notes(&owned, lamports + fee, (change.owner_root, change.salt)).unwrap(), lamports + fee)
-        .unwrap().prove_for(m.bin_profile(), [32;32], false).unwrap();
-    save(&orders.join("exit.json"), &Intent::Cashout {
-        to, lamports, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&memo)), admission_hex: None,
-    });
+    let inst = m.step_chain().unwrap().instance();
+    let submit = |action: &MempoolAction| -> Value {
+        let v: Value = match ureq::post(&format!("{}/submit", m.light_client_url)).send_json(serde_json::to_value(action).unwrap()) {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json().unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        assert!(v["error"].is_null(), "{}", v["error"]);
+        v["ok"].clone()
+    };
+    // Spend `out` of a note once it is in the ledger. The change has a record, by which its owner has the next note.
+    let spend = |owned: &Owned, binding: Hash, out: u64, seed: u8| -> (Vec<u8>, ShieldedRecordWire, Owned) {
+        let cm = hex::encode(owned.note.commitment());
+        let leaves = wait("a note to spend", || read_state()["leaves"].as_array().filter(|l| l.iter().any(|x| x == &cm)).cloned());
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        for v in &leaves { tree.insert(bytes(v)).unwrap(); }
+        let index = leaves.iter().position(|l| l == &cm).unwrap() as u32;
+        let (change, memo) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, owned.note.amount - out, &[seed; 32]).unwrap();
+        let made = exit_notes(owned, out, (change.owner_root, change.salt)).unwrap();
+        let x = Spending::new(scope, binding, owned, index, &tree, made, out).unwrap().prove_for(m.bin_profile(), [seed + 1; 32], false).unwrap();
+        (x.to_bytes(), record(&memo), memo.open(&wallet, &sk).unwrap())
+    };
+    let owned = bill.record.open(&wallet, &sk).unwrap();
+
+    // --- Out of the ledger to an address of the owner's ---
+
+    let (to, lamports, fee) = ([0x51; 32], 20_000_000, 50_000);
+    let (x, change, owned) = spend(&owned, exit_binding(&scope, &key_of(&to), lamports, fee), lamports + fee, 21);
+    save(&orders.join("exit.json"), &Intent::Cashout { to, lamports, fee, spend_wire_hex: hex::encode(&x), change: Some(change), admission_hex: None });
     wait("solver reimbursement", || (balance(payee) > before + request.amount / 2).then_some(()));
-    wait("reverse payout", || (balance(recipient) == initial + u128::from(amount)).then_some(()));
-    let exit_path = state.join(format!("{}.exit", hex::encode(H.keccak256(&spend.to_bytes()))));
+    let exit_path = state.join(format!("{}.exit", hex::encode(H.keccak256(&x))));
     let seq = wait("published exit journal", || fs::read(&exit_path).ok());
-    assert_eq!(l1.balance(&to).unwrap(), lamports, "payment not final at old checkpoint");
+    wait("exit paid on Solana", || (l1.balance(&to).unwrap() == lamports).then_some(()));
     drop(solver);
     // Drop only the receipt, retaining the pre-submit cursor as if the
     // node's reply had been lost in transit.
     fs::remove_file(&exit_path).unwrap();
     checkpoint();
-    let _again = start();
+    let solver = start();
     assert_eq!(wait("exit recovered after restart", || fs::read(&exit_path).ok()), seq);
-    wait("sweep after storage proof", || (l1.balance(&to).unwrap() == 0).then_some(()));
-    assert_eq!(balance(recipient), initial + u128::from(amount));
+
+    // --- Lamports for a payment on the other chain ---
+
+    let time = || u64::from_str_radix(&rpc("eth_getBlockByNumber", json!(["latest",false]))["timestamp"].as_str().unwrap()[2..], 16).unwrap();
+    let paid_out: u64 = if token_order { 1_000_000 } else { 1_000_000_000_000_000 };
+    let stage = |t: &Terms, s: Stage| {
+        let v: Value = ureq::get(&format!("{}/light/account/{}", m.light_client_url, hex::encode(address_of(&t.address())))).call().unwrap().into_json().unwrap();
+        v["ok"]["commitment_hex"] == hex::encode(&wide(&t.commitment(s))[..32])
+    };
+    let lock = |owned: &Owned, lamports: u64, last: u64, i: u8| -> (Terms, PaidNote, ShieldedRecordWire, Owned) {
+        let (n, r) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, lamports - fee, &[i; 32]).unwrap();
+        let t = Terms {
+            chain_id: 8453, delivery: delivery.address, recipient: bytes(recipient), asset: token, amount: paid_out.into(), expiry: last, lamports, fee, notes,
+            refund: n.commitment(), memo: panzk_zkvm::solana_squared::evm_onboarding::memo_digest(&r.kem[..], &r.body), nonce: [i; 32],
+        };
+        let salt: Root = [i.into(), 0, 0, 0];
+        let tx = tx_of(&salt, &[], [notes, t.address()].into_iter());
+        let (x, change, next) = spend(owned, pay_binding(&scope, &tx, lamports + fee), lamports + fee, i + 1);
+        let pays = NotePays { spend_wire_hex: hex::encode(x), change: Some(change), admission_hex: None };
+        submit(&MempoolAction::ReverseOrderFund { terms_hex: hex::encode(t.to_bytes()), salt, pays, fee });
+        // The answer is a promise of the sequencer. Whoever pays goes by the certified batch.
+        wait("lamports locked in a certified batch", || stage(&t, Stage::Funded).then_some(()));
+        let note = PaidNote { asset: panzk_zkvm::solana_squared::NATIVE, amount: n.amount, owner_hex: hex::encode(n.owner_root), salt_hex: hex::encode(n.salt) };
+        (t, note, record(&r), next)
+    };
+    let (kept, _, _, owned) = lock(&owned, 40_000_000, time() + 86_400, 31);
+    let initial = balance(recipient);
+    let purse = l1.balance(&l1_payer(&net)).unwrap();
+    save(&orders.join("deliver.json"), &Intent::Deliver { terms_hex: hex::encode(kept.to_bytes()) });
+    let id = hex::encode(kept.order(&inst));
+    wait("payment on the other chain", || state.join(format!("{id}.paid")).exists().then_some(()));
+    assert_eq!(balance(recipient), initial + u128::from(paid_out));
+    // It paid, and died before it collected.
+    drop(solver);
+    let solver = start();
+    wait("lamports collected by the receipt", || state.join(format!("{id}.collected")).exists().then_some(()));
+    assert!(stage(&kept, Stage::Closed));
+    assert_eq!(balance(recipient), initial + u128::from(paid_out), "one payment");
+    let gained = l1.balance(&l1_payer(&net)).unwrap() - purse;
+    assert!(gained > kept.pays().unwrap() - 1_000_000, "the solver has the lamports, less what its transactions cost: {gained}");
+
+    // Nobody pays the second in time, and the lamports go back into its owner's note.
+    let (broken, note, told, _) = lock(&owned, 30_000_000, time() + 600, 41);
+    save(&orders.join("refund.json"), &Intent::Refund { terms_hex: hex::encode(broken.to_bytes()), note: note.clone(), record: Some(told) });
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(stage(&broken, Stage::Funded), "no refund while a payment is still in time");
+    rpc("evm_increaseTime", json!([1_200]));
+    rpc("evm_mine", json!([]));
+    wait("refund", || stage(&broken, Stage::Closed).then_some(()));
+    let back = hex::encode(broken.refund);
+    wait("the refund's note", || read_state()["leaves"].as_array()?.iter().any(|l| l == &back).then_some(()));
+    // A solver that comes now does not pay for what is gone.
+    save(&orders.join("late.json"), &Intent::Deliver { terms_hex: hex::encode(broken.to_bytes()) });
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(balance(recipient), initial + u128::from(paid_out));
+    drop(solver);
     let height = u64::from_str_radix(&rpc("eth_blockNumber", json!([])).as_str().unwrap()[2..], 16).unwrap();
     let mut calls = Vec::new();
     for n in 1..=height {
@@ -305,7 +484,7 @@ fn round_trip(token_order: bool) {
         }
     }
     let expected = ["stageFront(bytes32,bytes32,bytes,bytes32)", "admitBatch(bytes32,uint64,bytes32,bytes)",
-        "proveLeaf(bytes32,bytes32,uint256,bytes32[16])", "settle()", "pay(bytes32,address,address,uint256)"];
+        "proveLeaf(bytes32,bytes32,uint256,bytes32[16])", "settle()", "deliver(bytes32,address,address,uint256,uint64,bytes32)"];
     assert_eq!(calls, expected.map(|s| hex(&H.keccak256(s.as_bytes())[..4])));
     assert_eq!(read_state()["leaves"].as_array().unwrap().iter().filter(|v| *v == &cm).count(), 1);
 }

@@ -17,7 +17,7 @@ An order has one record account, so it is filled or expired and never both (`Sol
 
 For an ERC-20 order the recipient calls `NamedCrosschainInvoice::issue_token` with the token address. The maker checks the signed request, approves the configured `TokenOrderEscrow` for the exact base-unit amount and sends the packed `fund()` call **with zero ETH**. The vault still requires zero in bytes 96..128. The origin commits to the chain ID, the escrow, its gate and the token. The ETH entry point rejects a token request.
 
-The companion token escrow and reverse delivery contract are Solidity implementations. The Lean theorem below covers the native escrow. The integration test uses a six-decimal test token. Check the actual asset, proxy and transfer behavior before choosing a token.
+The companion token escrow and the delivery contract of the way back are Solidity implementations. The Lean theorem below covers the native escrow. The integration test uses a six-decimal test token. Check the actual asset, proxy and transfer behavior before choosing a token.
 
 ## The escrow
 
@@ -143,9 +143,32 @@ Publish requests by atomically renaming a complete file into `orders` with a `.j
 * **Fill** (`kind = "fill"`). Supply `order_data_hex` from `Plan::order_data`, the `PaidNote` opening, and the `ShieldedRecordWire` discovery record. For a named invoice the payer first checks the signed request and directory. The solver needs neither the handle nor a spending key. The escrow transaction alone omits the invoice opening. The daemon watches the order's storage slot and checks the contract code and funding proof against the independently followed block. After the vault deposit reaches the ledger it submits `LandNote`.
 * **Reimburse**. Add `batch` to the fill file with `seq`, `bank_hash`, `anchor`, `index` and sixteen `siblings` from the leaf up. The authority must register the anchor. The solver reconstructs the root from its own vault record, proves the statement, submits `stageFront` and `admitBatch`, opens the leaf and settles. The solver cannot register anchors.
 * **Cash out** (`kind = "cashout"`). After receiving the note, the wallet authorizes a `ShieldedExit`. Supply `to`, `lamports`, `fee`, `spend_wire_hex`, `change` and any required `admission_hex`. The solver relays the proof and claims the exit from the settled batch. The holder keeps the spending key.
-* **Deliver** (`kind = "deliver"`). Supply a fresh 32-byte `nonce`, EVM `recipient`, input `lamports` and output `amount`. Match the nonce, chain, asset, recipient and both amounts in the private `.quote` file before giving out the deposit address. Keep the original price configuration and request until the corresponding `.delivered` marker appears. Retire that quote permanently. Send SOL to it once or use it as the wallet's cashout destination. For tokens the solver must approve `OrderDelivery`. After the EVM payment, the solver waits for a finalized storage proof of its receipt before collecting the SOL. The solver controls the deposit key. This direction requires trust in the solver to pay after receiving SOL and has no on-chain timeout or refund.
+* **Deliver** (`kind = "deliver"`). Supply `terms_hex` of an order from the ledger ([below](#from-the-ledger-to-ethereum)). The solver checks that its lamports are locked, the price and the contract's code, pays by `deliver`, and hands in the receipt once the network follows a final block that has it. The lamports are paid on Solana to an address of this order's, and go on to the payer. For tokens the solver must approve `OrderDelivery`. Keep the request until the `.collected` marker appears.
+* **Refund** (`kind = "refund"`). Supply `terms_hex`, the refund `note` and its `record`. After the order's time the solver shows a final block without the receipt. It earns nothing by this, and anybody else can do it at any node.
 
 **Solana finality.** By default the operator trusts the Solana endpoint's finalized account reads. To require account proofs too, build with `--features slot-receipts` and pass `--slot-receipts checkpoint.json`. Supply `genesis`, `capture_root`, `first_slot`, `carrier` and `directory`. Use an independently held checkpoint with the capture's parent bank, blockhash and voter set. Run `slot-receipt stream` with `--level standard-128`, the input bank directory `--sbnk-dir`, and the same output directory for `--out-dir` and `--export-account-proof`. Add `--account SLOT:HEX_PUBKEY` for each vault record PDA or reverse deposit address at the slot that writes it. Each key is 32 bytes in unprefixed hex. Supply consecutive `slot-N.slotrcp2` receipts and the selected `<lowercase hex public key>.acctproof` openings. The solver verifies each receipt from the checkpoint, ignoring any accompanying anchor files. A gate batch in this mode uses the proof slot as its sequence and the same bank hash. Keep the stream for replay on restart. The solver checks its own view. It does not extend the market ledger's configured Solana checkpoints.
+
+## From the ledger to Ethereum
+
+Alice has lamports in a shielded note and wants ETH or a token. She locks the lamports in an account of the ledger that **no key moves**. They leave it in one of two ways, each by what a final block of the other chain shows:
+
+* **Paid.** The delivery contract has a receipt of exactly her payment. The lamports go to the Solana address that the receipt names. Anybody may pay, and the first has the receipt.
+* **Not paid.** A block later than the order's last time has no receipt. The lamports go back into a shielded note of hers.
+
+**Never both.** `deliver` refuses a payment after the last time, and writes a receipt once. So a later block either has the receipt or no block ever will (Lean `SolanaSquaredBook/ReverseOrder.one_way_out`). Whoever paid can collect for as long as the order is open, and nobody can take that away (`payer_can_collect`). What went back to Alice was never paid (`refund_was_never_paid`).
+
+| | |
+|---|---|
+| Terms (236 bytes) | `reverse_order.rs` `Terms`: chain id, delivery contract, recipient, asset (zero for the chain's coin), amount, last time in seconds, lamports, fee, the account of notes, the refund note's commitment, the digest of its record, a nonce |
+| Account | Its address is a hash of the terms. Look it up by `Terms::address` |
+| Lock | `reverse_order_fund`: the terms and a spend of a note for the lamports and the action's fee. Refused by a network that does not follow the chain |
+| Pay | `deliver(bytes32 order, address token, address recipient, uint256 amount, uint64 deadline, bytes32 claimant)` of `OrderDelivery`. `order` is the Keccak-256 hash of `DRGXC/REVERSE/v1`, the ledger's instance and the terms, so one payment is for one ledger |
+| Receipt | The storage word at `keccak256(abi.encode(order, token, recipient, amount, deadline))`: the claimant |
+| Settle | `reverse_order_settle`: the proof of that word from `eth_getProof`, and for a refund the block's header, the note and its record. No signature. The terms' fee is the ledger's either way |
+
+**What each side trusts.** Both trust the chain's finality as the network follows it: Ethereum by its sync committee, Base and Robinhood Chain by what their contracts on Ethereum hold for final. Both trust the committee's evidence checks of the ledger, as for every account under a key that the vault's program does not read. Alice names the delivery contract, so her wallet has to know its address, and a payer checks the code there. A payer looks that the lamports are locked before it pays. **If the network stops following the chain, neither way is open**, and if the vault is wound out first, such an account has no way out of the frozen vault yet.
+
+A payment by a contract whose tokens charge a fee, or to a recipient that refuses the coin, reverts, and the order waits for its last time.
 
 ## What the proofs about Ethereum say
 
