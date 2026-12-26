@@ -1,0 +1,258 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Surface.ToSlabSound
+import Dsig.Verifier.SlbcLength
+
+/-!
+# One source, two targets
+
+What `Program.compileSlab` gives for a program that it accepts, for every flat memory `G`, arguments `as` and states
+`pre`, `post` of the layout's sizes (`L.guest G as pre` is `G` with them in its input region):
+
+* `Program.compileSlab_iff_meaning`: the circuit has a witness on the public words `as ++ pre ++ post` exactly when the
+  program accepts `as` and `pre` and leaves `post`. `Program.compileSlab_refused`, `Program.compileSlab_tampered`: a
+  call that the program refuses has no witness for any state after it, and one that it accepts none for another state.
+* `Program.compileSlab_witness`: where there is a witness, it is the one that the compiler's order of definitions
+  computes from `as ++ pre`; so a prover runs the list and searches nothing.
+* `Program.compileSlab_check`: the compiled Lean check decides satisfaction on the circuit's bytes.
+* `Program.runs_what_settles`: where the circuit has a witness, the sBPF file that `Program.compile` writes from the same
+  source, on trjitt's machine, accepts and leaves `post`, or runs out of units before a stated bound.
+* `Program.settles_what_runs`: where the file accepts, the circuit has a witness for what it leaves, if `N` rounds were
+  enough for the program's loops. That they were is a property of the meaning (`S.eval_mono`): more rounds change nothing.
+-/
+
+namespace SolanaLift.Surface
+open Trjitt.Sbpf Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler
+open SolanaLift.Asm (Flat)
+open ToSlab (noCalls Compiles bind_ok)
+
+set_option autoImplicit false
+
+/-! ## The circuit -/
+
+section
+variable {p : Program} {N : Nat} {L : Layout} {c : SlabCall.Circuit} {ds : List SlabCall.Def}
+
+theorem Program.compileSlab_ok (h : p.compileSlab N L = .ok (c, ds)) :
+    Compiles N L p c.base ∧ c.calls = [] ∧ c.runOkFast (fun _ => none) (List.range (L.args + L.states)) ds = true := by
+  unfold Program.compileSlab at h
+  obtain ⟨b, hb, h⟩ := bind_ok.mp h
+  dsimp only at h
+  split at h
+  · rename_i r
+    cases h
+    exact ⟨ToSlab.circuitOf_compiles hb, rfl, r⟩
+  · cases h
+
+theorem Program.compileSlab_base (h : p.compileSlab N L = .ok (c, ds)) (v : List (BitVec 64)) (w : Nat → BitVec 64) : c.Sat v w ↔ c.base.Sat v w := by
+  unfold SlabCall.Circuit.Sat
+  rw [(compileSlab_ok h).2.1]
+  simp
+
+variable {G : GuestMem} {as pre post : List (BitVec 64)}
+
+/-- **The circuit is the program.** -/
+theorem Program.compileSlab_iff_meaning (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length)
+    (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states) :
+    (∃ w, c.Sat (as ++ pre ++ post) w) ↔ p.meaning noCalls N (L.guest G as pre) = .ok (L.guest G as post) := by
+  obtain ⟨k, _, _⟩ := compileSlab_ok h
+  constructor
+  · rintro ⟨w, hs⟩
+    obtain ⟨post', l, e, m⟩ := k.sound F hG ((compileSlab_base h _ _).mp hs)
+    obtain ⟨e1, rfl⟩ := List.append_inj e (by simp [ha, hp])
+    obtain ⟨rfl, rfl⟩ := List.append_inj e1 (by simp [ha])
+    exact m
+  · intro m
+    obtain ⟨w, _, _, hs⟩ := k.complete F hG ha hp hq m
+    exact ⟨w, (compileSlab_base h _ _).mpr hs⟩
+
+/-- Every witness of the circuit is a run: its public words are the arguments, a state and the state after it. -/
+theorem Program.compileSlab_sound (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length) {v : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hs : c.Sat v w) : ∃ as pre post, as.length = L.args ∧ pre.length = L.states ∧ post.length = L.states ∧ v = as ++ pre ++ post ∧
+      p.meaning noCalls N (L.guest G as pre) = .ok (L.guest G as post) := by
+  obtain ⟨post, l, e, m⟩ := (compileSlab_ok h).1.sound F hG ((compileSlab_base h _ _).mp hs)
+  exact ⟨_, _, post, by simp, by simp, l, e, m⟩
+
+theorem Layout.guest_inj {post' : List (BitVec 64)} (hq : post.length = L.states) (hq' : post'.length = L.states) (e : L.guest G as post = L.guest G as post') : post = post' :=
+  Layout.words_state L hq hq' (ToSlab.memOf_inj (by rw [Layout.words_length, Layout.words_length]) (ToSlab.upI_inj e))
+
+/-- A call that does not end in accepting has no witness, whatever is said to be the state after it. -/
+theorem Program.compileSlab_refused (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length)
+    (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states) (r : ∀ M, p.meaning noCalls N (L.guest G as pre) ≠ .ok M) :
+    ¬ ∃ w, c.Sat (as ++ pre ++ post) w := fun s => r _ ((compileSlab_iff_meaning h F hG ha hp hq).mp s)
+
+/-- A call that ends in `post` has no witness for another state. -/
+theorem Program.compileSlab_tampered (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length)
+    (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states) (m : p.meaning noCalls N (L.guest G as pre) = .ok (L.guest G as post))
+    {post' : List (BitVec 64)} (hq' : post'.length = L.states) (d : post' ≠ post) : ¬ ∃ w, c.Sat (as ++ pre ++ post') w := fun s => by
+  have := (compileSlab_iff_meaning h F hG ha hp hq').mp s
+  rw [m] at this
+  exact d (Layout.guest_inj hq' hq (Res.ok.inj this).symm)
+
+/-! ## The witness -/
+
+theorem lin_agree {n : Nat} {l : SlabLin} (h : l.Bounded n) {w w' : Nat → BitVec 64} (a : ∀ i, i < n → w' i = w i) : ∀ i ∈ SlabCall.linWords l, w' i = w i := fun i hi => by
+  obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hi
+  exact a _ (h t ht)
+
+/-- Satisfaction depends on the circuit's words alone. -/
+theorem sat_agree {c : SlabCircuit} (hw : c.WF) (ht : c.shoutTables = []) {v : List (BitVec 64)} {w w' : Nat → BitVec 64} (a : ∀ i, i < c.numWords → w' i = w i)
+    (h : c.Sat v w) : c.Sat v w' := by
+  rw [sat_iff_pubIo] at h ⊢
+  obtain ⟨h1, h2, h3, h4⟩ := h
+  refine ⟨h1.trans (List.map_congr_left fun i hi => (a i (hw.1 i hi)).symm), fun r hr => ?_, fun r hr => ?_, fun r hr => ?_⟩
+  · obtain ⟨b1, b2, b3⟩ := hw.2.1 r hr
+    refine (SlabCall.row_sat_congr fun i hi => ?_).mpr (h2 r hr)
+    rcases List.mem_append.mp hi with hi | hi
+    · exact (List.mem_append.mp hi).elim (lin_agree b1 a i) (lin_agree b2 a i)
+    · exact lin_agree b3 a i hi
+  · obtain ⟨b1, b2, b3, b4⟩ := hw.2.2.1 r hr
+    refine (SlabCall.mul_sat_congr fun i hi => ?_).mpr (h3 r hr)
+    rcases List.mem_append.mp hi with hi | hi
+    · rcases List.mem_append.mp hi with hi | hi
+      · exact (List.mem_append.mp hi).elim (lin_agree b1 a i) (lin_agree b2 a i)
+      · exact lin_agree b3 a i hi
+    · exact lin_agree b4 a i hi
+  · have := (hw.2.2.2.2 r hr).1
+    rw [ht] at this
+    exact absurd this (Nat.not_lt_zero _)
+
+/-- The words that the compiler's order computes from the arguments and the state before. -/
+def slabRun (c : SlabCall.Circuit) (ds : List SlabCall.Def) (inputs : List (BitVec 64)) : Nat → BitVec 64 :=
+  c.run (fun _ => none) ds fun i => inputs.getD i 0#64
+
+/-- **The run is the witness**: it satisfies the circuit exactly when the program accepts and leaves `post`. -/
+theorem Program.compileSlab_witness (h : p.compileSlab N L = .ok (c, ds)) (F : Flat G) (hG : G.input.data.size = 8 * L.length)
+    (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states) :
+    c.Sat (as ++ pre ++ post) (slabRun c ds (as ++ pre)) ↔ p.meaning noCalls N (L.guest G as pre) = .ok (L.guest G as post) := by
+  refine ⟨fun s => (compileSlab_iff_meaning h F hG ha hp hq).mp ⟨_, s⟩, fun m => ?_⟩
+  obtain ⟨k, kc, kr⟩ := compileSlab_ok h
+  obtain ⟨w, e1, e2, hs⟩ := k.complete F hG ha hp hq m
+  have fn : SlabCall.FnOk c fun _ => none := fun _ _ _ _ r => nomatch r
+  have ins : ∀ i ∈ List.range (L.args + L.states), (as ++ pre).getD i 0#64 = w i := fun i hi => by
+    rw [← e1, ← e2, ← ToSlab.range_wordsAt]
+    simp [List.mem_range.mp hi]
+  have r := c.run_eq _ fn _ ds (SlabCall.Circuit.runOk_of_fast kr) _ w (fun i => (as ++ pre).getD i 0#64) ((compileSlab_base h _ _).mpr hs) ins
+  exact (compileSlab_base h _ _).mpr (sat_agree k.wf k.noTables (fun i hi => r i hi) hs)
+
+/-- **The compiled check on the circuit's bytes** decides satisfaction, for circuits within the format. -/
+theorem Program.compileSlab_check (h : p.compileSlab N L = .ok (c, ds)) (hf : c.base.FitsU32) (hz : Dsig.Verifier.SlbcLength.slbcSize c.base < 2 ^ 64 - 1)
+    {v : List (BitVec 64)} (hv : v.length < 2 ^ 32) (w : Nat → BitVec 64) :
+    Dsig.Verifier.SlbcCheckC.check (Dsig.Verifier.SlbcCheckCSound.M ⟨Slbc.toL (encodeSlabCircuitSlbc c.base), w, v⟩)
+        (UInt64.ofNat (Slbc.toL (encodeSlabCircuitSlbc c.base)).length) (UInt64.ofNat v.length) = true ↔ c.Sat v w := by
+  rw [compileSlab_base h]
+  exact Dsig.Verifier.SlbcLength.check_encode_iff_sat_of_size c.base v w hf (fun t ht => by rw [(compileSlab_ok h).1.noTables] at ht; cases ht) hz hv
+end
+
+/-! ## More rounds -/
+
+theorem turns_mono {f f' : (Env → GuestMem → End) → Env → GuestMem → End}
+    (h : ∀ a a', (∀ e m, a e m ≠ .done .more → a' e m = a e m) → ∀ e m, f a e m ≠ .done .more → f' a' e m = f a e m) :
+    ∀ n n', n ≤ n' → ∀ e m, turns f n e m ≠ .done .more → turns f' n' e m = turns f n e m
+  | 0, _, _, _, _, d => absurd rfl d
+  | n + 1, 0, l, _, _, _ => absurd l (by omega)
+  | n + 1, n' + 1, l, e, m, d => h _ _ (turns_mono h n n' (by omega)) e m d
+
+/-- A statement whose loops come to their ends does the same with more rounds. -/
+theorem S.eval_mono (R : Runtime) {N N' : Nat} (h : N ≤ N') : ∀ (s : S) (e : Env) (m : GuestMem), s.eval R N e m ≠ .done .more → s.eval R N' e m = s.eval R N e m
+  | .skip, _, _, _ | .set _ _, _, _, _ | .st _ _ _ _, _, _, _ | .req _ _, _, _, _ | .sys _ _ _, _, _, _ | .accept, _, _, _ | .reject _, _, _, _ => rfl
+  | .seq a b, e, m, d => by
+    simp only [S.eval] at d ⊢
+    cases c : a.eval R N e m with
+    | next e1 m1 =>
+      rw [c] at d
+      rw [a.eval_mono R h e m (by rw [c]; exact fun x => nomatch x), c]
+      exact b.eval_mono R h e1 m1 d
+    | done r =>
+      rw [c] at d
+      rw [a.eval_mono R h e m (by rw [c]; exact d), c]
+  | .ite q t f, e, m, d => by
+    simp only [S.eval] at d ⊢
+    cases c : q.eval e m with
+    | none => rfl
+    | some v =>
+      rw [c] at d
+      cases v
+      · exact f.eval_mono R h e m d
+      · exact t.eval_mono R h e m d
+  | .while q b, e, m, d => by
+    simp only [S.eval] at d ⊢
+    refine turns_mono (fun a a' ih e m d => ?_) N N' h e m d
+    cases c : q.eval e m with
+    | none => rfl
+    | some v =>
+      rw [c] at d
+      cases v
+      · rfl
+      · dsimp only at d ⊢
+        cases c2 : b.eval R N e m with
+        | next e1 m1 =>
+          rw [c2] at d
+          rw [b.eval_mono R h e m (by rw [c2]; exact fun x => nomatch x), c2]
+          exact ih e1 m1 d
+        | done r =>
+          rw [c2] at d
+          rw [b.eval_mono R h e m (by rw [c2]; exact d), c2]
+  | .repeat b q, e, m, d => by
+    simp only [S.eval] at d ⊢
+    refine turns_mono (fun a a' ih e m d => ?_) N N' h e m d
+    cases c2 : b.eval R N e m with
+    | next e1 m1 =>
+      rw [c2] at d
+      rw [b.eval_mono R h e m (by rw [c2]; exact fun x => nomatch x), c2]
+      dsimp only at d ⊢
+      cases c : q.eval e1 m1 with
+      | none => rfl
+      | some v =>
+        rw [c] at d
+        cases v
+        · rfl
+        · exact ih e1 m1 d
+    | done r =>
+      rw [c2] at d
+      rw [b.eval_mono R h e m (by rw [c2]; exact d), c2]
+
+theorem Program.meaning_mono (p : Program) (R : Runtime) {N N' : Nat} (h : N ≤ N') {m : GuestMem} (d : p.meaning R N m ≠ .more) :
+    p.meaning R N' m = p.meaning R N m := by
+  unfold Program.meaning S.meaning at d ⊢
+  rw [p.body.eval_mono R h start m fun e => d (by rw [e]; rfl)]
+
+/-! ## Both targets -/
+
+section
+variable {p : Program} {ro : ByteArray} {f : Compiled} {N : Nat} {L : Layout} {c : SlabCall.Circuit} {ds : List SlabCall.Def}
+  {G : GuestMem} {as pre post : List (BitVec 64)} {h : SyscallHandler} {vm : VmState}
+
+/-- **What the circuit admits, the file does**: from a witness on `as ++ pre ++ post`, the machine on the compiled file,
+started on `as` and `pre`, ends with the accounts of `post`, or its units or steps run out, before the bound `f.tree.cost`
+where the program calls no function. -/
+theorem Program.runs_what_settles (hf : p.compile ro = .ok f) (hc : p.compileSlab N L = .ok (c, ds)) (hA : Answers h noCalls) (F : Flat G)
+    (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states)
+    (b : Boot vm (L.guest G as pre)) {w : Nat → BitVec 64} (hs : c.Sat (as ++ pre ++ post) w) (k : Nat) :
+    (∃ v, runFuel f.prog h k vm = .halt .ok v ∧ v.getReg 0 = 0 ∧ Alike v.mem (L.guest G as post)) ∨
+      ((∃ v, runFuel f.prog h k vm = .halt .outOfCompute v) ∧ (f.tree.free = true → k < f.tree.cost N [] ∨ vm.cu.toInt < f.tree.cost N [])) := by
+  have o := Program.compile_sound hf no_calls.1 hA b N
+  rw [show p.meaning (fun _ _ _ => none) N (L.guest G as pre) = _ from (compileSlab_iff_meaning hc F hG ha hp hq).mp ⟨w, hs⟩] at o
+  rcases o k with ⟨v, e1, e2, e3, _⟩ | o
+  · exact .inl ⟨v, e1, e2, e3⟩
+  · exact .inr o
+
+/-- **What the file does, the circuit admits**: where the machine accepts and leaves `post` in the region, the circuit has
+a witness on `as ++ pre ++ post`, if `N` rounds were enough for the program's loops. -/
+theorem Program.settles_what_runs (hf : p.compile ro = .ok f) (hc : p.compileSlab N L = .ok (c, ds)) (hA : Answers h noCalls) (F : Flat G)
+    (hG : G.input.data.size = 8 * L.length) (ha : as.length = L.args) (hp : pre.length = L.states) (hq : post.length = L.states)
+    (b : Boot vm (L.guest G as pre)) (hN : p.meaning noCalls N (L.guest G as pre) ≠ .more) {k : Nat} {v : VmState}
+    (r : runFuel f.prog h k vm = .halt .ok v) (z : v.getReg 0 = 0) (hm : v.mem.input.data = (L.guest G as post).input.data) :
+    ∃ w, c.Sat (as ++ pre ++ post) w := by
+  obtain ⟨m', e, al, _⟩ := Program.compile_only hf no_calls.1 hA b r z
+  have e : p.meaning noCalls k (L.guest G as pre) = .ok m' := e
+  have eN : p.meaning noCalls N (L.guest G as pre) = .ok m' := by
+    rw [← p.meaning_mono noCalls (Nat.le_max_left N k) hN, p.meaning_mono noCalls (Nat.le_max_right N k) (by rw [e]; exact fun x => nomatch x), e]
+  refine (compileSlab_iff_meaning hc F hG ha hp hq).mpr ?_
+  rw [eN, (compileSlab_ok hc).1.region F hG ha hp eN, ← al.input, hm]
+  exact congrArg Res.ok (congrArg (upI G) (dII _ _))
+end
+
+#assert_std_axioms Program.compileSlab_iff_meaning Program.compileSlab_sound Program.compileSlab_refused Program.compileSlab_tampered
+#assert_std_axioms Program.compileSlab_witness Program.compileSlab_check Program.runs_what_settles Program.settles_what_runs
+
+end SolanaLift.Surface
