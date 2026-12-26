@@ -2585,6 +2585,7 @@ impl HolographicExportEnv {
                 }
             }
         }
+        desugar_projs_in_decl_types(&mut arena, &mut decls, &decl_order);
 
         // Third pass: collect all closed universe-level instantiations `(const_id, [u_0, ...])`
         // to commit in `HolographicEnv`:
@@ -3284,6 +3285,7 @@ impl HolographicExportEnv {
                 }
             }
         }
+        desugar_projs_in_decl_types(&mut arena, &mut decls, &decl_order);
 
         // Collect candidate closed universe tuples (exact `{0, 1}^k` grid from `LeanExport`
         // plus `{0, 1, 2}` and all closed `#EC` instantiations appearing in `file`).
@@ -3576,6 +3578,13 @@ impl HolographicExportEnv {
         }
         let mut local_arena = self.arena.clone();
         let ty_e = lower_export_expr(file, ty_id, &[], &self.name_to_const_id, &mut local_arena)?;
+        // A projection in the stated type is read as its recursor application, as everywhere else:
+        // the statement a receiver pins for such a theorem is the recursor form.
+        let ty_e = if expr_contains_proj(&local_arena, ty_e) {
+            desugar_projs_in_expr(&mut local_arena, &self.decls, ty_e)?
+        } else {
+            ty_e
+        };
         Ok(local_arena.exprs[ty_e as usize].digest48)
     }
 
@@ -4268,6 +4277,28 @@ impl ProjectionCtx {
         let result = visit(self, x);
         self.decls.pop();
         result
+    }
+}
+
+/// A projection in a declared type is read as the recursor application too, so the type a
+/// certificate cites and the type a receiver hashes hold no `#EJ`. A type whose projection cannot
+/// be lowered (its structure is not a one-constructor type of this environment) stays as the file
+/// has it, and a certificate that cites it is refused where it is used.
+fn desugar_projs_in_decl_types(
+    arena: &mut DagArena,
+    decls: &mut HashMap<u64, CompiledDecl>,
+    decl_order: &[u64],
+) {
+    for cid in decl_order {
+        let Some(ty) = decls.get(cid).map(|d| d.ty) else { continue };
+        if !expr_contains_proj(arena, ty) {
+            continue;
+        }
+        if let Ok(desugared) = desugar_projs_in_expr(arena, decls, ty) {
+            if let Some(d) = decls.get_mut(cid) {
+                d.ty = desugared;
+            }
+        }
     }
 }
 
@@ -4973,6 +5004,13 @@ impl<'a> ZoleanDerivationCompiler<'a> {
             desugar_projs_in_expr(&mut staging, &env.decls, inst_val)?
         } else {
             inst_val
+        };
+        // The goal is the stated type with its projections as recursor applications: the form
+        // `decl_type_hash_in_file` hashes.
+        let inst_ty = if expr_contains_proj(&staging, inst_ty) {
+            desugar_projs_in_expr(&mut staging, &env.decls, inst_ty)?
+        } else {
+            inst_ty
         };
         let (opt_val, m1_rewrites, m1_dag_hits) = if enable_m1 {
             let mut opt = PureM1Optimizer::new(env, &mut staging, inst_ty);

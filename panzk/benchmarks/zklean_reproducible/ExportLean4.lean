@@ -9,6 +9,11 @@
     lake exe zklean-bench-export ../benchmarks/zklean_reproducible/BenchTheorems.lean \
       ../benchmarks/zklean_reproducible/bench_theorems.export \
       ZkLeanBench.one_add_one ZkLeanBench.u64_roundtrip
+
+  A census of library declarations (`censusMain`): the names of a list and an evenly spaced sample of a module tree's theorems,
+  with the report of which of them the toolchain has:
+    lake exe zklean-bench-export --census ../benchmarks/zklean_reproducible/CensusImports.lean OUT.export REPORT.tsv \
+      --names NAMES.txt --sample Init 1000
 -/
 import Lean
 
@@ -422,6 +427,42 @@ end Lean4Exporter
 def parseName (s : String) : Name :=
   (s.splitOn ".").foldl (fun acc seg => Name.mkStr acc seg) Name.anonymous
 
+/-- A name as a census list writes it: a component of digits is a numeral, as in `_private.Init.Data.Nat.Basic.0.Nat.foo`. -/
+def parseCensusName (s : String) : Name :=
+  (s.splitOn ".").foldl (fun acc seg =>
+    if !seg.isEmpty && seg.all Char.isDigit then Name.mkNum acc seg.toNat! else Name.mkStr acc seg) Name.anonymous
+
+def kindOf : ConstantInfo → String
+  | .thmInfo _ => "thm"
+  | .defnInfo _ => "def"
+  | .opaqueInfo _ => "opaque"
+  | .axiomInfo _ => "axiom"
+  | .inductInfo _ => "ind"
+  | .ctorInfo _ => "ctor"
+  | .recInfo _ => "rec"
+  | .quotInfo _ => "quot"
+
+/-- The module that declares `n`, or `""` for a declaration of the elaborated file itself. -/
+def moduleOf (env : Environment) (n : Name) : String :=
+  match env.getModuleIdxFor? n with
+  | some i => toString (env.header.moduleNames[i.toNat]!)
+  | none => ""
+
+/-- Every theorem declared in a module `pre` or `pre.*`, in the order of `Name.lt` on the printed names. -/
+def theoremsOf (env : Environment) (pre : String) : Array Name :=
+  let all := env.constants.fold (init := #[]) fun acc n ci =>
+    match ci with
+    | .thmInfo _ =>
+      let m := moduleOf env n
+      if m == pre || m.startsWith (pre ++ ".") then acc.push n else acc
+    | _ => acc
+  all.qsort fun a b => toString a < toString b
+
+/-- `k` of `xs`, evenly spaced: the element in the middle of each of `k` equal stretches. -/
+def evenly (xs : Array Name) (k : Nat) : Array Name :=
+  if k == 0 || xs.size ≤ k then xs else
+    (Array.range k).map fun i => xs[((2 * i + 1) * xs.size) / (2 * k)]!
+
 partial def collectAmbient (env : Environment) (isLocal : Name → Bool)
     (seen : Std.HashSet Name) (work : List Name) (acc : Array Name) : Array Name :=
   match work with
@@ -444,8 +485,54 @@ partial def collectAmbient (env : Environment) (isLocal : Name → Bool)
             | _ => []
           collectAmbient env isLocal seen (deps ++ rest) acc
 
+/-- `--census SRC OUT.export REPORT.tsv [--names FILE] [--sample PREFIX N]`: the declarations named in `FILE` (one a line) and `N`
+theorems spaced evenly over those of the modules `PREFIX`, `PREFIX.*`, with everything they use, as one export. The report has one
+line for each requested name: where it came from, whether the environment has it, its kind, how many universe parameters it has
+and its module. A name the environment lacks is reported and left out; nothing else is. -/
+unsafe def censusMain (srcPath outPath reportPath : String) (opts : List String) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  let input ← IO.FS.readFile srcPath
+  let some env ← Elab.runFrontend input {} srcPath `CensusImports
+    | do
+      IO.eprintln s!"error: Lean frontend failed on {srcPath}"
+      return 1
+  let rec requested (opts : List String) (acc : Array (String × Name)) : IO (Array (String × Name)) := do
+    match opts with
+    | "--names" :: file :: rest =>
+      let ls := (← IO.FS.lines file).filter (!·.trimAscii.isEmpty)
+      requested rest (acc ++ ls.map fun l => ("names", parseCensusName l.trimAscii.toString))
+    | "--sample" :: pre :: n :: rest =>
+      let all := theoremsOf env pre
+      let pick := evenly all n.toNat!
+      IO.println s!"sample: {pick.size} of the {all.size} theorems of {pre}"
+      requested rest (acc ++ pick.map fun x => (s!"sample:{pre}", x))
+    | [] => pure acc
+    | o :: _ => throw <| IO.userError s!"unknown census option {o}"
+  let reqs ← requested opts #[]
+  let mut report : Array String := #["name\tsource\tstatus\tkind\tlparams\tmodule"]
+  let mut targets : Array Name := #[]
+  for (src, n) in reqs do
+    match env.find? n with
+    | some ci =>
+      report := report.push s!"{n}\t{src}\tpresent\t{kindOf ci}\t{ci.levelParams.length}\t{moduleOf env n}"
+      targets := targets.push n
+    | none => report := report.push s!"{n}\t{src}\tabsent\t\t\t"
+  IO.FS.writeFile reportPath (String.intercalate "\n" report.toList ++ "\n")
+  let initSt : Lean4Exporter.State := { env }
+  let (_, finalSt) ← (do for tn in targets do Lean4Exporter.visitConst tn).run initSt
+  let content := String.intercalate "\n" finalSt.lines.toList ++ "\n"
+  IO.FS.writeFile outPath content
+  let total := finalSt.nInd + finalSt.nCtor + finalSt.nRec + finalSt.nDef +
+               finalSt.nThm + finalSt.nAx + finalSt.nQuot + finalSt.nOpaque
+  IO.println s!"Requested {reqs.size} names, {targets.size} present. Exported {total} declarations to {outPath} ({content.utf8ByteSize} bytes):"
+  IO.println s!"  #IND={finalSt.nInd} #CTOR={finalSt.nCtor} #REC={finalSt.nRec} #DEF={finalSt.nDef} #THM={finalSt.nThm} #AX={finalSt.nAx} #QUOT={finalSt.nQuot} #OPAQUE={finalSt.nOpaque}"
+  IO.println s!"  axioms={finalSt.axioms.toList} | str_lits={finalSt.nLitStr} big_nats(>u64::MAX)={finalSt.nBigNat}"
+  return 0
+
 unsafe def main (args : List String) : IO UInt32 := do
   match args with
+  | "--census" :: srcPath :: outPath :: reportPath :: opts => censusMain srcPath outPath reportPath opts
   | srcPath :: outPath :: targets =>
     if targets.isEmpty then
       IO.eprintln "usage: zklean-bench-export <Bench.lean> <out.export> <Target1> [Target2 ...]"
