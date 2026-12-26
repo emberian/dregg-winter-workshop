@@ -1276,9 +1276,16 @@ private theorem trackWalAndExtractAux_simulates {KCoins N_seats : Nat} (hN : 0 <
           StatefulHandler.runFrom, H_full, StatefulHandler.sum, runMultiSignsOnce, H_aux, safetyAuxHandler]
         exact ih _ recs stRo (H_kh.handle stKh khDom ask).1 hInv
 
-private theorem qprob_le_of_count_mul {C B D : Nat} (hC : 0 < C) (hD : 0 < D)
-    {cnt : Nat} (h : cnt * D ≤ B * C) :
-    QProb.le ⟨cnt, C, hC⟩ ⟨B, D, hD⟩ := h
+/-- A uniform bound in each outer slice gives the bound for the whole product
+space, even when the bad inner coins depend on the outer coin. -/
+theorem qprob_le_of_count_mul {n m B D : Nat} (hC : 0 < n * m) (hD : 0 < D)
+    {cnt : Fin n → Nat} (h : ∀ i, cnt i * D ≤ B * m) :
+    QProb.le ⟨qsum n cnt, n * m, hC⟩ ⟨B, D, hD⟩ := by
+  change qsum n cnt * D ≤ B * (n * m)
+  rw [qsum_mul_right]
+  refine Nat.le_trans (qsum_le_qsum h) ?_
+  rw [qsum_const, Nat.mul_left_comm n B]
+  exact Nat.le_refl _
 
 /-- **Theorem 1 — Top-Level Safety, Multi-Asset Conservation & Finality (`safety_and_finality`).**
 Over the unified 4-oracle model `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`, for any adversary `A`
@@ -1422,7 +1429,6 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
           simp only [Nat.add_mul, Nat.mul_assoc]
   -- 1) Slice out Sign, Kem, Host and Fs to bound `countBadFin C_tot badRo` by `q_RO^2 / 2^256`:
   have hRoProb : QProb.le ⟨countBadFin C_tot badRo, C_tot, hCtotPos⟩ ⟨q_RO * q_RO, R256, r256_pos⟩ := by
-    apply qprob_le_of_count_mul hCtotPos r256_pos
     unfold countBadFin countBad
     dsimp only [id_eq]
     rw [qsum_mul_prod K_all ((C_ro * C_fs) * C_kh)]
@@ -1504,15 +1510,10 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
       refine Nat.le_trans (qsum_le_qsum hSumFs) ?_
       rw [qsum_const]
       apply Nat.le_of_eq; ac_rfl
-    rw [qsum_mul_right K_all R256]
-    refine Nat.le_trans (qsum_le_qsum hPerKey) ?_
-    rw [qsum_const]
-    dsimp only [C_tot]
-    apply Nat.le_of_eq; ac_rfl
+    exact qprob_le_of_count_mul hCtotPos r256_pos hPerKey
   -- 2) Slice out Sign, Kem, Host and Hash_RO to bound `countBadFin C_tot badFs` by `q_fs * d_rbr / R_fs`:
   have hFsProb : QProb.le ⟨countBadFin C_tot badFs, C_tot, hCtotPos⟩ (QProbAux.scaleNat q_fs eps_rbr) := by
     dsimp only [QProbAux.scaleNat, eps_rbr]
-    apply qprob_le_of_count_mul hCtotPos V.rPos
     unfold countBadFin countBad
     dsimp only [id_eq]
     rw [qsum_mul_prod K_all ((C_ro * C_fs) * C_kh)]
@@ -1586,11 +1587,7 @@ theorem safety_and_finality {KCoins N_seats : Nat} (hN : 0 < N_seats)
       refine Nat.le_trans (qsum_le_qsum hPerKh) ?_
       rw [qsum_const]
       apply Nat.le_of_eq; ac_rfl
-    rw [qsum_mul_right K_all R_fs]
-    refine Nat.le_trans (qsum_le_qsum hPerKey) ?_
-    rw [qsum_const]
-    dsimp only [C_tot]
-    apply Nat.le_of_eq; ac_rfl
+    exact qprob_le_of_count_mul hCtotPos V.rPos hPerKey
   -- 3) Apply `eufCmaReduction_advantage_bound` to `badForge`:
   have hForgeProb :
       QProb.le ⟨countBadFin C_tot badForge, C_tot, hCtotPos⟩
@@ -2271,7 +2268,7 @@ theorem saltedLeaf_lazyRo_tv_le {SaltCard R : Nat} {α : Type} [DecidableEq α]
       exact h1.trans h2.symm
     have hTvBad := tv_le_of_bad C_all hPos (dist store₁).sample (dist store₂).sample bad hAgree
     refine QProb.le_trans hTvBad ?_
-    apply qprob_le_of_count_mul hPos hSalt
+    dsimp only [QProb.le]
     unfold countBadFin countBad
     dsimp only [id_eq]
     rw [qsum_mul_prod SaltCard C_ro]
@@ -3090,7 +3087,6 @@ theorem gradual_release_privacy
       exact h1.trans h2.symm
     have hPosAll := Nat.mul_pos hKemPos hTailPos
     refine QProb.le_trans (tv_le_of_bad (C_kem * C_tail) hPosAll dSimMid.sample dSim₂.sample bad hAgree) ?_
-    apply qprob_le_of_count_mul hPosAll hSalt
     unfold countBadFin countBad
     dsimp only [id_eq]
     rw [qsum_mul_prod C_kem C_tail]
@@ -3152,10 +3148,7 @@ theorem gradual_release_privacy
       rw [qsum_const]
       dsimp only [C_tail]
       apply Nat.le_of_eq; ac_rfl
-    rw [qsum_mul_right C_kem SaltCard]
-    refine Nat.le_trans (qsum_le_qsum hPerKem) ?_
-    rw [qsum_const]
-    apply Nat.le_of_eq; ac_rfl
+    exact qprob_le_of_count_mul hPosAll hSalt hPerKem
   -- Assemble Hops 1 + 2 + 3 via `sampleDistTv_triangle` and `sampleDist_tv_le_of_zero_left`!
   have hSim₁To₂ : QProb.le (SampleDist.tv dSim₁ dSim₂) ⟨q_RO, SaltCard, hSalt⟩ :=
     sampleDist_tv_le_of_zero_left hTvZeroMid hSaltHop
@@ -5291,6 +5284,7 @@ end PanZk.Zkvm.SolanaSquaredSecurityCapstone
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.quorum_intersection_honest_seat
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.extractForgedFromCerts_isMultiForged
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.closedStep_imp_validConservingBatch_or_broken
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.qprob_le_of_count_mul
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.safety_and_finality
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.direct_l1_envelope_position_free
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.unilateral_l1_exit_of_not_broken
