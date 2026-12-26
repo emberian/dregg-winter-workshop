@@ -6,7 +6,7 @@
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowSide, reconstruct_excess_demand};
 use panzk_zkvm::solana_squared::shielded_amm as amm;
-use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
+use panzk_zkvm::solana_squared::slot_encrypt::{Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, seal_single_use_ticket, verify_all_ticket_columns};
 use solana_squared_node::anchor::{AnchorVote, SealWire, batch_seal};
 use solana_squared_node::book::{PublicItem, PublicPart, intent_of};
 use solana_squared_node::slots::{Given, encode_opens};
@@ -574,6 +574,75 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     }
     assert_eq!(s.shown(&said, PeerId::Prover(0), &shows(&b, &lock, Some(&public)), 20_000), gave);
     assert!(s.shown(&said, asker, &shows(&rival, &lock, Some(&other)), 3_000).is_empty());
+}
+
+/// A maker of batches gives Alice a ticket, and has a batch locked whose one envelope under that ticket is `pick`'s: of Alice's own and of one that the maker sealed itself with the members'
+/// keys of the ticket, which everybody has. How many members give their keys of the ticket to whoever shows them the lock, and whether what they give opens Alice's envelope.
+fn given_for(seed: u64, pick: fn(&SingleUseTicketEnvelope, SingleUseTicketEnvelope) -> SingleUseTicketEnvelope) -> (usize, bool) {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, seed, 0, None);
+    // Batches before this one, so that the members have a lock to go on from.
+    two_traders(&mut s);
+    let id = s.ask(SEQ, asks_ticket());
+    let told = s.told(id).unwrap();
+    let pay = serde_json::to_vec(&s.pay(&user(0), recipient(0xA1), SOL, 0)).unwrap();
+    let (ticket, sealed) = s.enclose(&told, &pay);
+    let alice = solana_squared_node::book::envelope_of(&sealed).unwrap();
+    let t = tickets::Tickets::of(&c.manifest).unwrap().unwrap();
+    let columns: Vec<SingleUseTicketColumn> = told["columns"].as_array().unwrap().iter().map(|k| {
+        let raw = |x: &Value| hex::decode(x.as_str().unwrap()).unwrap();
+        SingleUseTicketColumn { member: k["member"].as_u64().unwrap() as usize, slab_id: tickets::SLAB, ticket_j: ticket, u_bytes: raw(&k["key"]), path: raw(&k["path"]).as_chunks::<32>().0.to_vec() }
+    }).collect();
+    let setup = Setup::new_single_use(t.slab.seed, t.slab.roots.len()).unwrap();
+    let keys = verify_all_ticket_columns(&setup, t.slab.epoch, tickets::SLAB, ticket, t.slab.tickets, &t.slab.roots, &columns).unwrap();
+    let (own, _) = seal_single_use_ticket(&setup, t.slab.epoch, tickets::SLAB, ticket, t.slab.threshold as usize, &keys, None, b"the maker's own", &[0xd0; 32]).unwrap();
+    let e = pick(&alice, own);
+    assert_eq!(tickets::ticket_of(&e), tickets::ticket_of(&alice));
+    let item = MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(e.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None };
+
+    s.down(SEQ, false);
+    let (before, lock_before) = s.audit.locks.iter().max_by_key(|l| l.0.lane.seq).cloned().expect("a lock");
+    let seq = before.lane.seq + 1;
+    let public = PublicPart { slot: 1, items: vec![item.into()], open_tickets: vec![ticket.into()], ..PublicPart::default() };
+    assert_eq!(public.to_bytes(), public.inputs());
+    let lane = s.com.lane(seq, 0);
+    let (b, availability) = BlindBatch::new(lane, before.root(), before.next_pair(), vec![], vec![], PublicPart::digest(&public.to_bytes())).unwrap();
+    let shows = |b: &BlindBatch, l: &Certificate, p: Option<&PublicPart>| WireMsg::RequestTicketRelease {
+        batch_wire_hex: hex::encode(encode_blind_batch(b)),
+        lock_cert_hex: hex::encode(encode_blind_cert(l).unwrap()),
+        public_hex: p.map(|p| hex::encode(p.to_bytes())),
+    };
+    let (asker, voters) = (PeerId::Prover(1), [0u32, 1, 2]);
+    let said = hears_given(&mut s);
+    assert!(s.shown(&said, asker, &shows(&before, &lock_before, None), 0).is_empty());
+    let ballot = |phase| Ballot { lane: lane.into(), phase, batch: b.root() };
+    let proposal = WireMsg::ProposeBlind {
+        lane_hex: hex::encode(lane.bytes()),
+        batch_wire_hex: hex::encode(encode_blind_batch(&b)),
+        availability_wire_hex: hex::encode(solana_squared_node::wire::encode_availability(&availability)),
+        valid_polka_hex: None,
+    };
+    // Members that read a batch's inputs before they vote give such a batch no vote: then nothing is locked, and nothing is given.
+    let prevotes = s.votes_for(&voters, &b, Phase::Prevote, &proposal);
+    let Ok(polka) = Certificate::gather(&s.com, ballot(Phase::Prevote), &prevotes) else { return (0, false) };
+    let reached = WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&polka).unwrap()) };
+    let precommits = s.votes_for(&voters, &b, Phase::Precommit, &reached);
+    let Ok(lock) = Certificate::gather(&s.com, ballot(Phase::Precommit), &precommits) else { return (0, false) };
+    let gave = s.shown(&said, asker, &shows(&b, &lock, Some(&public)), 20_000);
+    let given: Vec<&String> = gave.values().filter_map(|g| g.1.as_ref()).collect();
+    let releases = given.iter().flat_map(|k| tickets::decode_releases(&hex::decode(k).unwrap()).unwrap()).collect();
+    (given.len(), t.open(&alice, &tickets::Opening { columns, releases }).is_ok_and(|held| held.is_some()))
+}
+
+/// **The keys of a ticket are given for its owner's envelope and for no other** (Lean `TicketLease.opened_holds_the_owners_envelope`, `unsealed_envelope_stays_sealed`). A member's key of a
+/// ticket opens every envelope under it. So a maker of batches that gave Alice a ticket could seal an envelope of its own under the same one, have that locked, and read Alice's with the keys
+/// that the members give for its own, a batch before it had to say anything of hers. For Alice's envelope every member gives its key to whoever shows the lock, and the keys open it. For the
+/// maker's own, bare or with the lease and the signature of Alice's put on it, a quorum's lock is no reason: no member gives a key, and hers stays shut.
+#[test]
+fn the_keys_of_a_ticket_are_given_for_its_owners_envelope_and_no_other() {
+    assert_eq!(given_for(81, |alice, _| alice.clone()), (4, true), "the owner's own envelope");
+    assert_eq!(given_for(82, |_, own| own), (0, false), "the maker's envelope under the owner's ticket");
+    assert_eq!(given_for(83, |alice, own| SingleUseTicketEnvelope { owned: alice.owned.clone(), ..own }), (0, false), "the maker's envelope with the owner's lease and signature");
 }
 
 /// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is not sealed before that member's key is there, so its ticket is not lost.
