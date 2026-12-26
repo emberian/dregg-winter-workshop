@@ -452,7 +452,11 @@ theorem tooth_what_is_read_must_be_durable {l : List (Rec μ)} {m x : μ} (new :
 
 /-- **Such lives are**: a node says `m`; the power goes while it writes `x` down, of which less than a header arrives; and it says `m` again. -/
 theorem a_life {m x : μ} (hm : (E.to (.said m)).length ≤ most) (hx : (E.to (.said x)).length ≤ most) (other : K.place x ≠ K.place m) {k : Nat} (short : k < 24) :
-    ∃ d, Life C E K [] [m, m] d := by
+    ∃ d cut, d = log C 0 ([Rec.said m].map E.to) ∧
+      cut = d ++ (frame C 1 (E.to (.said x))).take k ∧ cut.length = d.length + k ∧
+      Step C E K [] (some m) d ∧ Writes K (memory K [Rec.said m]) (.said x) ∧
+      Step C E K d none cut ∧ Reads C E cut [Rec.said m] ∧
+      Step C E K cut (some m) d ∧ Life C E K [] [m, m] d := by
   have r0 : Reads C E [] ([] : List (Rec μ)) := scan_nil 0
   have new : ∀ y, answer K (memory K []) y = .fresh := fun y => by simp [answer, memory, said]
   have one := Step.says r0 (new m) hm (by simp)
@@ -463,7 +467,10 @@ theorem a_life {m x : μ} (hm : (E.to (.said m)).length ≤ most) (hx : (E.to (.
   have r2 : Reads C E (log C 0 ([Rec.said m].map E.to) ++ (frame C 1 (E.to (.said x))).take k) [Rec.said m] := by
     simpa [Reads] using reads_after_a_cut_header (C := C) (l := [E.to (.said m)]) (p := E.to (.said x)) (by simp [hm, hx]) (by simp) short
   have again : answer K (memory K [Rec.said m]) m = .again m := by simp [has, answer, said]
-  exact ⟨_, .snoc (.snoc (.snoc .nil one) two) (.again r2 again (by simp))⟩
+  have three := Step.again r2 again (by simp)
+  refine ⟨_, _, rfl, rfl, ?_, one, w, two, r2, three, .snoc (.snoc (.snoc .nil one) two) three⟩
+  rw [List.length_append, List.length_take, frame_length]
+  omega
 
 /-! ## The records of `wal.rs` that are of the unified log -/
 
@@ -590,7 +597,10 @@ theorem one_release_a_number {C : Sum} {out : List Said} {d : Bytes} (a : Life C
 
 /-- A member votes for the anchor of 7, loses the power within the record of a venue's share, and gives the vote again: `Life` of these records is not empty. -/
 example (C : Sum) (z : B32) : ∃ d, Life C code kind [] [Said.seal 7 z z ⟨[1], by decide⟩, Said.seal 7 z z ⟨[1], by decide⟩] d :=
-  a_life (x := .share 7 z z ⟨⟨[], by decide⟩, by decide⟩ ⟨[2], by decide⟩) (k := 23) (by simp [code, write, putWire, z.2, most]) (by simp [code, write, putWire, z.2, most]) (by simp [kind]) (by omega)
+  by
+    obtain ⟨d, _, _, _, _, _, _, _, _, _, life⟩ :=
+      a_life (C := C) (K := kind) (E := code) (m := .seal 7 z z ⟨[1], by decide⟩) (x := .share 7 z z ⟨⟨[], by decide⟩, by decide⟩ ⟨[2], by decide⟩) (k := 23) (by simp [code, write, putWire, z.2, most]) (by simp [code, write, putWire, z.2, most]) (by simp [kind]) (by omega)
+    exact ⟨d, life⟩
 
 /-- Reopening the log recovers the complete share record above the floor. -/
 theorem share_replayed {C : Sum} {out : List Said} {d : Bytes} (a : Life C code kind [] out d)
@@ -613,6 +623,6 @@ theorem share_replayed {C : Sum} {out : List Said} {d : Bytes} (a : Life C code 
     (read (header ++ [1, 0, 0, 0, 0x44, 0, 0, 0, 0])).isNone && (read (b ++ [0])).isNone
   | _ => false
 
-#assert_std_axioms read_write read_is_there a_cut_keeps_the_log always_opens says_one_thing one_share_a_venue share_replayed
+#assert_std_axioms a_life read_write read_is_there a_cut_keeps_the_log always_opens says_one_thing one_share_a_venue share_replayed
 
 end PanZk.Zkvm.NodeLogSigns
