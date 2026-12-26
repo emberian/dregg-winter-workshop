@@ -540,7 +540,7 @@ impl Markets {
             dark_ladder_last: None,
             polytope_covers: vec![],
             venues: c.cohort()?.into_iter().map(|g| (short(&g.venue.key.home()), std::sync::Arc::new(g.venue))).collect(),
-            root_orders: vec![],
+            root_orders: if c.cohort_mint_hex.is_some() { cohort::orders(e)? } else { vec![] },
             root_last: None,
         })
     }

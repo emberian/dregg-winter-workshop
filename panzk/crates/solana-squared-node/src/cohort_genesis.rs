@@ -98,6 +98,29 @@ impl MarketsConfig {
     }
 }
 
+/// The public book only gives indicative clearings. Give each good a bid
+/// and an ask, using the same opening checks as an order from the gateway.
+pub(super) fn orders(e: &MarketsEnv) -> Result<Vec<RootBookOrderRecord>, String> {
+    let book = &e.root_book;
+    let mut used = BTreeSet::new();
+    let mut total = 0;
+    (0..2 * book.goods()).map(|i| {
+        let mut lots = vec![0; book.channels().len() * book.tiers()];
+        lots[i * book.tiers()] = 2;
+        let terms = book.escrow_terms(&lots).map_err(why)?;
+        let tag = |n: usize| dsig_field::keccak::digest50_framed(
+            b"solana-squared.indicative-order/v1",
+            &[&e.house, &book.venue(), &(i as u64).to_le_bytes(), &(n as u64).to_le_bytes()],
+        );
+        let salt = |n| tag(n)[..24].try_into().unwrap();
+        RootBookOrderRecord {
+            owner: tag(0)[..32].try_into().unwrap(), lots, cash_amount: terms.cash,
+            cash_salt: salt(1), good_amounts: terms.goods, good_salts: (0..book.goods()).map(|j| salt(j+2)).collect(),
+            cash_escrow_cm: [0; 32], good_escrow_cms: vec![],
+        }.checked(book, &mut used, &mut total)
+    }).collect()
+}
+
 /// Park the corresponding test tokens at an address with no signing key.
 /// This reserve has no withdrawal instruction and confers no voting stake.
 pub(crate) fn reserve(m: &crate::config::NetworkManifest) -> Result<Option<([u8; 32], u64)>, String> {
@@ -130,6 +153,11 @@ mod tests {
         let cfg = m.genesis_markets.as_ref().unwrap();
         let e = MarketsEnv::of(cfg).unwrap();
         let g = cfg.cohort().unwrap().unwrap();
+        let orders = &desk.markets.as_ref().unwrap().root_orders;
+        assert_eq!(orders.len(), 2 * e.root_book.goods());
+        assert_eq!(orders, &super::orders(&e).unwrap());
+        assert_eq!(orders[0].cash_amount, 160);
+        assert_eq!(orders[1].good_amounts[0], 2);
         let home = short(&g.venue.key.home());
         let cell = |owner| OwingPort { home, kind: lp_kind(0), owner }.balance(&desk.ledger).unwrap();
         assert_eq!(cell(home), -SHARES);
