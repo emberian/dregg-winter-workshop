@@ -795,9 +795,31 @@ impl UniformPlan {
             return Err(BinPcsError::Size);
         }
         let mut code_order = vec![0u64; table.len()];
-        for (i, &w) in table.iter().enumerate() {
-            code_order[self.code_index(i)] = if self.is_uniform(i) { uniform() } else { w };
+        let rows = self.rows();
+        let data_rows = rows - self.uniform_rows;
+        let row_words = 1 << self.row_bits();
+        let pad = 1 << self.pad_bits;
+        // Only the reserved words consume the stateful tape, in table order.
+        for u in 0..rows {
+            let count = if u < data_rows { pad } else { row_words };
+            for y in 0..count {
+                code_order[y * rows + u] = uniform();
+            }
         }
+        // Transpose the caller's rectangle into disjoint strips of columns.
+        // Walk up to eight source rows at once, writing adjacent output words.
+        let grain = (1usize << 14).div_ceil(rows);
+        par::for_each_aligned_chunk_mut(&mut code_order[pad * rows..], rows, grain, |off, strip| {
+            let first = pad + off / rows;
+            for u in (0..data_rows).step_by(8) {
+                let end = (u + 8).min(data_rows);
+                for (j, column) in strip.chunks_exact_mut(rows).enumerate() {
+                    for (k, dst) in column[u..end].iter_mut().enumerate() {
+                        *dst = table[(u + k) * row_words + first + j];
+                    }
+                }
+            }
+        });
         let res = commit(&self.params, &code_order);
         wipe_words_ct(&mut code_order);
         Ok(res)
@@ -2332,9 +2354,17 @@ mod tests {
             let tc = Instant::now();
             let (comm, state) = plan.commit(&data, || u_seed.next_u64());
             let dt_commit = tc.elapsed();
+            let next = u_seed.next_u64();
 
             let mut u_seed = SplitMix64::new(0x7700 + bv as u64);
             let full: Vec<u64> = (0..n_words).map(|i| if plan.is_uniform(i) { u_seed.next_u64() } else { data[i] }).collect();
+            assert_eq!(next, u_seed.next_u64(), "uniform tape consumption");
+            let mut expected = vec![GF2_64::ZERO; n_words];
+            for (i, &word) in full.iter().enumerate() {
+                expected[plan.code_index(i)] = GF2_64(word);
+            }
+            mobius_gf64(&mut expected);
+            assert_eq!(&state.coeffs[..], &expected[..], "committed permutation");
             let z: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
             let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&full, &z))];
 
