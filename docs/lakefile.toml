@@ -92,3 +92,10 @@ roots = ["RetentionTree", "Run"]
 name = "atomic-payouts"
 srcDir = "notes"
 root = "AtomicPayouts"
+
+# Dynamic import keeps the paper printer independent of the proofs it quotes.
+[[lean_exe]]
+name = "zolean-paper-theorems"
+srcDir = "papers/zolean-self-upgrading-contracts"
+root = "ExtractTheorems"
+supportInterpreter = true

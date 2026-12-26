@@ -1,0 +1,28 @@
+Linux, 2026-12-26. Times in microseconds. VmHWM in KiB. One test per process.
+The process that prepares certificates sends a serialized First and Move over
+a pipe to a new instance of the test executable. A separate cargo peak includes
+compilation. Proof bytes vary with randomness. Single samples are not medians.
+
+Run scripts/emit-all panzk/zklean-agile to generate the statements and proof
+export on a build machine. Populate SSQ_ADMISSIONS with the proved, padded
+Agile shards or allow the first run to construct them. A run with constructed
+shards is outside the published warm-cache sample.
+
+L162558-1939918, base 14cda3bff plus agile/tests.rs and agile/offers.rs
+cargo test --locked -p panzk-zkvm --lib -- solana_squared::agile::tests::certified_packed_escrow_upgrade --ignored --exact --nocapture --test-threads=1
+ESCROW_FACTORY source=checked-files constructed=0 prepare_us=689400 vmhwm_kib=157516
+ESCROW_GENESIS shards=2 proof_bytes=1630080 verify_us=140528
+ESCROW_DEFER shards=8 proof_bytes=7517512 leg_bytes=7518931 verify_us=529750
+ESCROW_RESULT certified=true shards=8 vmhwm_kib=213704 proof_bytes=147152 leg_bytes=148815 prove_us=140053 verify_us=10574 old_steps=650 new_steps=646
+
+M161318-114238, base d766b8216 plus agile/tests.rs
+cargo test --locked -p panzk-zkvm --lib -- solana_squared::agile::tests::packed_escrow_one_hidden_move --exact --test-threads=1 --nocapture
+Isolated ESCROW_RESULT certified=false shards=0 vmhwm_kib=55880 proof_bytes=146336 leg_bytes=147983 prove_us=96459 verify_us=17777 old_steps=650 new_steps=646
+L161548-1867237, base 14cda3bff with the earlier witness-compiling cache path
+Baseline ESCROW_FACTORY constructed=0 prepare_us=20211702 vmhwm_kib=1360676
+L153416-1433087, base 4a598d59e, previous holder test only
+cargo test --locked -p panzk-zkvm --lib -- private_bounty_and_one_hidden_step --nocapture
+private wallet leg 10: 147496 bytes
+private wallet leg 12: 150385 bytes
+private wallet leg 13: 147004 bytes
+hidden wallet VmHWM:	   60568 kB

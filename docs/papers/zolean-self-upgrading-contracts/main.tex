@@ -1,0 +1,540 @@
+% Build the theorem include with verify_paper_claims.py --write before typesetting.
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[top=0.95in,bottom=1.0in,left=0.82in,right=0.82in,columnsep=0.3in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{booktabs,array,tabularx}
+\usepackage{enumitem,xcolor,titlesec,caption}
+\usepackage[hyphens]{url}
+\definecolor{ink}{rgb}{0.06,0.19,0.25}
+\definecolor{linkc}{rgb}{0.0,0.36,0.52}
+\usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
+  pdftitle={Self-Upgrading Contracts with a Bounded Way Out},
+  pdfsubject={Hexagon Math Monograph 2}]{hyperref}
+\titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.7em}{}
+\titlespacing*{\section}{0pt}{2.2ex plus .6ex minus .2ex}{1.1ex}
+\titlespacing*{\subsection}{0pt}{1.7ex plus .5ex minus .2ex}{0.8ex}
+\captionsetup{font=small,labelfont=bf,labelsep=period}
+\setlength{\emergencystretch}{2em}
+\setlength{\parindent}{1em}
+\raggedbottom
+\newcommand{\code}[1]{{\small\ttfamily #1}}
+\newcommand{\zo}{\texttt{.zolean}}
+\newcommand{\sat}{\mathsf{Sat}}
+\newcommand{\acc}{\mathcal A}
+\newenvironment{leanbox}{\par\smallskip\noindent\begin{minipage}{\linewidth}\color{ink}\hrule height .35pt
+  \vskip4pt\fontsize{7.1}{8.4}\selectfont\ttfamily\raggedright\parindent=0pt
+  \hyphenpenalty=10000\relax\noindent\ignorespaces}
+  {\par\vskip4pt\hrule height .35pt\end{minipage}\par\smallskip}
+\input{../../.lake/build/zolean-theorems.tex}
+% RUN VALUES
+\newcommand{\RunCertified}{yes}
+\newcommand{\RunShards}{8}
+\newcommand{\RunPeakKiB}{213704}
+\newcommand{\RunProofBytes}{147152}
+\newcommand{\RunVerifyUS}{10574}
+\newcommand{\RunDeferBytes}{7517512}
+\newcommand{\RunDeferUS}{529750}
+\newcommand{\RunGenesisBytes}{1630080}
+\newcommand{\RunGenesisUS}{140528}
+\newcommand{\RunLeg}{148815}
+\newcommand{\RunDeferLeg}{7518931}
+\newcommand{\RunProveUS}{140053}
+\newcommand{\RunFactoryKiB}{157516}
+\newcommand{\RunPrepareUS}{689400}
+\newcommand{\RunIsolatedKiB}{55880}
+\newcommand{\RunPriorKiB}{60568}
+\newcommand{\RunBaselineKiB}{1360676}
+\newcommand{\RunBaselineUS}{20211702}
+\newcommand{\RunOldSteps}{650}
+\newcommand{\RunNewSteps}{646}
+% END VALUES
+\title{\small\textsc{Hexagon Math Monograph 2}\\[6pt]
+  \LARGE\bfseries Self-Upgrading Contracts with a Bounded Way Out}
+\author{SolanaSquared Workshop}
+\date{26 December 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+A contract can accept fewer behaviors after an upgrade simply by refusing every withdrawal.
+Even preserving all public behaviors can leave the owner unable to compute a private witness.
+We give a Lean 4 construction in which a checked rewrite preserves the public relation,
+a scheduled program reconstructs its witnesses, and a positive payment remains possible
+from every count. A two-lot example reduces eight circuit words to six and packs its
+three inputs into one word. We also measure a two-asset wallet whose verifier changes
+while the owner is offline. A fresh receiver checks eight upgrade shards and the owner
+combines migration, collection and withdrawal in one blinded move. We separate the
+memory costs of offer preparation, a complete receiver run and an isolated holder test.
+\end{abstract}
+
+\section{Who can use an improved contract?}
+
+Suppose a stranger can earn a bounty by making a contract cheaper.
+The account holds two assets. Its steward knows how to open the state
+commitment, but the stranger knows only the root. Paying the stranger
+should neither grant access to the assets nor give the stranger a future
+veto. This raises two questions that can be tested independently.
+Which transitions may the new verifier accept? Given an old opening,
+how can the steward produce the next one?
+
+Write $\acc_C(i,o)$ for $\exists w\,\sat_C(i,o,w)$, where $i,o$
+are public and $w$ is private. For a floor $F$, safety is the inclusion
+$\acc_C\subseteq F$. The empty relation satisfies it. The following two
+statements from \code{Bushel.Meta} isolate the defect. A live situation
+$\sigma$ is essential to the second statement. If the floor asks for
+nothing, the example does not contradict it.
+
+\LeanDeadRefines
+\LeanDeadLive
+
+For the treasury we use a count of the total already released. A floor
+with unit $u$ and count $c$ allows $i\le o\le i+uc$ and asks for some
+positive payment at every $i$. A replacement must preserve the full
+relation, decrease the row cost strictly, and increase neither the number
+of evaluated gates nor the number of private reads. Call this predicate
+\code{Ratchets}. Over $n$ changes the row count falls by at least $n$,
+by addition of the strict inequalities over the naturals. A bounty
+funded by these differences cannot pay forever at a fixed initial cost.
+
+\subsection{A witness can be held for ransom}
+
+An extra equation in a witness can leave the public relation unchanged.
+The verifier below asks for two additional values at message positions
+8 and 9. Knowing one satisfying pair suffices to prove that an exit
+exists. Every party exercising the exit must still supply a pair.
+The admitted implementation even accepts the old layout.
+
+\LeanRansom
+
+The example concerns the quantifier order. It makes no computational
+hardness assumption. For the small instance $15$, the direct circuit
+check rejects the alternative despite a valid cost improvement.
+
+\LeanLocked
+
+We therefore separate the mathematical relation from a program
+computing its witnesses. In the arithmetic case all non-input words
+must be defined in a checked order. In the wallet case a translator
+takes the old message and a fresh authorization to the new one. Both
+approaches make the extra inputs visible to the party choosing the
+upgrade policy.
+
+\section{What a receiver checks}
+
+A \zo{} certificate carries a proof of an execution of
+\code{zkLeanSemBook}. The book checks a certificate-guided fragment
+of the Lean 4 calculus of inductive constructions. Expressions, levels,
+contexts and rule premises are table entries. A step checks a local
+judgment against earlier entries. Among other checks, the book opens
+environment entries, verifies citations, checks typed conversion and
+uses an explicit relation for reflective goals. Proof search and
+elaboration can occur outside the circuit. The book's success condition
+is a judgment about the exported syntax.
+
+\subsection{Pinning the question}
+
+A correct type checker can answer the wrong question if an exporter
+chooses the environment or goal. The receiver starts with an intended
+environment $V$, entries $E$ checked against $V$, and a closed question
+$G$. It computes the 48-byte environment and goal digests in Lean.
+The settled output combines these commitments with table depth and
+mode. It binds the root record seen by the proof to the question the
+receiver actually asked. The two auxiliary environments in the
+signature supply the hashing contexts.
+
+\LeanReceiver
+
+This removes the need to trust a separately assembled proof header
+or the prover's choice of table. The receiver still chooses its
+environment and statement. It checks the entries and the expression
+bound. The theorem begins at the semantic execution of the book and
+allows a hash event among blocks used by that execution or by the
+statement. Such an event includes a collision or a forbidden preimage.
+The theorem retains this alternative even for a fixed concrete
+permutation. A proof system connecting byte strings to executions has
+additional assumptions.
+
+\subsection{Why ordering is semantic}
+
+Take a successor universe entry at index $j$ whose child points back
+to $j$. A checker that merely verifies that a reference is in the table
+would accept this edge. Region 5 of the kernel book requires a strictly
+smaller child. The following \code{\#tooth} checks the actual row
+predicate, down to the tag byte and low half of the child field.
+
+\LeanCycle
+
+Here and below a \code{\#tooth} is a named theorem with a counterexample
+or a refusal as its conclusion. The example rules out one concrete
+mistake. It does not establish the adequacy of every table invariant.
+
+\section{From typing to truth}
+
+For a closed run without import ports, the consistency development
+extracts a derivation in which sort-formation steps are bounded.
+It uses the same term on both sides of a typed equality.
+
+\LeanTyped
+
+The model in \code{KernelSets} uses well-founded trees modulo equality
+of members, represented in Lean's \code{Type 4}. A tagged value can
+denote a type with its members, a function with its graph, a number
+or a proof. Small sets at consecutive levels give a model of three
+universes. The formation rules type \code{Prop}, \code{Type} and
+\code{Type 1}. The sort of the last of these may occur without a
+further rule typing it.
+
+For the fixture environment $E$ the consequence at falsehood is
+especially short.
+
+\LeanFalse
+
+Application to contracts needs more. The declarations of the verifier
+must have their intended meanings in the model. The following result
+uses the particular environment \code{AgileVerifierEnv.env}. Its
+conclusion speaks about the two verifier programs and all six
+translation programs. Consistency for arbitrary axioms or arbitrary
+universe heights would be a different claim.
+
+\LeanPareto
+
+\subsection{Shrinking a certificate}
+
+Repeated conversion of a shared subterm can make a tree certificate
+expensive. A table gives a previously checked judgment a stable index.
+The compiler first lowers a checked certificate, then tries contraction
+of scaffolding, merging of equal judgments, proof sharing at a fixed
+proposition and reflective cuts. A cut is usable only with a sound
+checker and a connection from the decoded problem to the exact goal.
+The fallback is the checked baseline.
+
+\LeanCompile
+
+The inequality measures the compiler's certificate cost. It gives
+no asymptotic formula for execution time. In particular, elimination
+of repeated conversion work in an example does not prove a quadratic
+speedup. Erasing a proof of a proposition at a shard boundary also
+requires a typing argument. To use an earlier proposition $A$ in a
+proof of $A\to G$, the goal must remain unchanged after application.
+The shard checker uses closedness of $G$ for this step.
+
+\section{Packing a two-lot payment}
+
+Two lots of sizes $a,b$ clear at the same price $p$. Start with two
+products and add their low words. A single rewrite factors out the
+price. It is valid for all words, even when a product wraps.
+\[
+       ap+bp=(a+b)p \pmod {2^{64}}.
+\]
+A front end supplies the two regions and a one-step factorization
+certificate. The checker compares the number of inputs as well as
+the returned values and store. The theorem below composes a checked
+region change, two successful lowerings at the same public pins, and
+replay of slab passes on the second circuit. The flat-block premise
+belongs to the slab replay rule.
+
+\LeanReplay
+
+The worked instance checks two presentations of this change. At region
+level \code{checked\_factor} justifies the word identity used in the
+payment proof. At slab level \code{replayed} checks a factor pass
+followed by substitution with an empty fact list. The latter removes
+unused wire positions. Both high halves of the old products must be
+unobserved. Exposing either as another public result would invalidate
+the pass. The two checked presentations share the arithmetic identity.
+The example explicitly supplies the slab rows.
+
+\begin{table}[ht]
+\centering\small
+\caption{Static counts for the two-lot change. The two cost models
+have different units.}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Quantity & Separate & Combined\\
+\midrule
+Slab words & 8 & 6\\
+Multiplications & 2 & 1\\
+Scheduled definitions & 3 & 2\\
+Weighted slab cost & 24 & 16\\
+Treasury gate rows & 6 & 5\\
+Treasury gate evaluations & 4 & 3\\
+Treasury private reads & 6 & 4\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The slab weights charge eight per product, one per AND row, one
+per shifted term and four per lookup. There is one adder and seven
+shifted terms on each side. The treasury model charges two rows per
+addition and one per product, including one last addition for the
+running count.
+
+\subsection{An owner computes the new wires}
+
+The persistent encoding puts $a,b,p$ in three six-bit lanes of a
+single word and clears the remaining lanes. The public statement
+continues to have four words. From the lane extraction theorem we get
+the original three inputs exactly. At most $126\cdot63=7938$ is
+released, so both the sum and the product agree with their unbounded
+natural-number readings. This check is what licenses transport of the
+modular identity to a treasury count.
+
+The compact circuit adds inputs 0 and 1 into word 3, then multiplies
+word 3 by the price in word 2. The low half goes to 5 and the high
+half to 4. The owner runs these definitions over an array.
+\code{realize\_sat} proves satisfaction with that very array, starting
+from the packed state.
+
+\LeanCompact
+
+For $a=7,b=11,p=3$, the packed word is $12999$, the total payment
+is $54$ and the next counter is $i+54$. The implementation reads
+words 3 and 5 as its two private treasury wires. The proof works at
+every initial natural count $i$. A zero total fails the positivity
+hypothesis because a treasury has promised a payment.
+
+\subsection{Bounding the owner's work}
+
+The schedule is fixed and has no external calls. Its check starts from
+the given public input positions and requires every circuit word to be
+available at the end. It also checks a limit of 26 syntax nodes.
+For this instance we charge one pack, three lane extractions and two
+slab definitions. The resulting worst-case cost is six abstract
+instructions. A hash, a database load, an allocation or the generation
+of a cryptographic proof is outside this instruction count.
+
+To reflect a budget $B$, let $L$ be this path length and ask whether
+an integer $x$ can satisfy $x\le L$ and $-x\le -(B+1)$. The unit
+multipliers cancel the two coefficients. For $B=6$ their right-hand
+sides sum to $-1$. The declaration \code{six} checks that certificate.
+For $B=5$, $x=6$ satisfies both inequalities. The \code{underfunded}
+tooth rules out an unsatisfiability proof. An accepted execution of the
+Farkas checker gives the same kind of certificate, tied to both rows.
+
+\LeanBudget
+
+The positive payment, gate and wire comparisons, direct schedule and
+budget now meet in a single statement. Instantiating its last premise
+with \code{six} leaves only the quote and its positivity proof.
+
+\LeanUpgrade
+
+\section{An offline steward}
+
+The wallet example changes how a verifier commits to assets. The
+state comprises asset quantities $a,b$ and steward key $k$. Write
+\[
+ C=H(a,H(b,H(k,0))),\quad M=H(H(a,b),k).
+\]
+The chain uses $C$. The successor pairs the balances under one hash
+and binds the pair to the key in $M$. The stored order changes from
+$(a,b,k)$ to $(k,a,b)$. Both layouts have three words. The paired commitment saves
+a hash and retains full wallet balances. The six-bit packing theorem
+above applies to the separate two-lot program.
+
+\subsection{Three certificates for a deferral}
+
+The finder submits admission of the tree verifier, equivalence by
+translation in both directions, and the statement for the migration
+verifier. Deferral sets the active verifier to the tree while keeping
+the chain as the written layout. The old root is neither opened nor
+changed. Since the deferral is possible for every root, it cannot
+require the steward's private opening.
+
+\LeanWallet
+
+The premise \code{WalletBundle} requires topologically linked, closed
+implication shards with those three terminal goals. A bad hash event
+in any constituent run remains an explicit alternative. Rust transmits
+a DAG with import and export commitments using \code{DRGLINK/BUS/v1}.
+The receiver verifies those links and the closed terminal goals.
+The theorem for closed implication shards does not itself convert a
+port-bearing Rust trace into an implication derivation. That connection
+is a remaining proof obligation at the implementation boundary.
+
+\subsection{What the holder must supply}
+
+Every forward translator is a fixed tape program. Three copies permute
+the state and three permute the next state. Eight copies make the new
+message. Two of those read the fresh signature from tape 4. The
+translation does not manufacture a signature or require a secret from
+the finder.
+
+\LeanCopies
+
+The fourteen-copy cost concerns translation. The verifier's structural
+meter counts other operations as well. In the measured implementation
+the chain costs \RunOldSteps{} steps and the tree \RunNewSteps{}. Shrinking a commitment
+changes both root computations, which accounts for the four-step
+difference.
+
+\section{One signed move settles the change}
+
+Write $C$ for the old chain root, $M$ for the tree root over the old
+balances, and $N$ for the tree over the updated balances. The ledger
+sees a prior blinded commitment to $C$ and a fresh blinded commitment
+to $N$. The intermediate $M$ is private. The signature covers a digest
+of the transition, the public flows and a context mixed with the
+fresh opening. The same old balances occur in the equations for $C$
+and $M$. The relation reuses one opening for both computations. Uniqueness
+of the opening would require additional assumptions about the hash.
+
+\LeanPending
+
+In the conclusion the first \code{Took} is the layout check and the
+second is the tree step. The floor relates the intermediate state to
+the successor. Taking both balances to zero gives an explicit exit
+opening for any old balances. Its authorization remains a premise.
+
+\LeanExit
+
+The Rust circuit uses four-limb cells, a separate domain for blinding
+and a proof tagged \code{SSQHIDE1}. Its relation enforces the two
+balance equations and reconstructs the old, intermediate and new
+commitments. The inner guard signature and the outer ledger signature
+serve different messages. Public asset flows, the steward and the
+fact of migration remain visible. The theorem describes an accepted Lean relation. It does not derive
+that relation from Rust bytes. Privacy additionally depends on the hiding
+proof and the holder retaining fresh private openings.
+
+\subsection{A payment arrives during deferral}
+
+An exit with no inputs is insufficient to explain the measured leg.
+Suppose the account opens to $(a,b)$ and the inbox contains $(u,v)$.
+The owner chooses the two outputs $(a+u,b+v)$. The balance equations
+then read $a+u=0+(a+u)$ and $b+v=0+(b+v)$. The old commitment uses
+$(a,b)$ throughout. The new commitment uses two zeros. A signer
+authorizes both public flows, the intermediate root and the final
+root in one digest. The signature components are $r,s$ below.
+
+\LeanSweep
+
+Here the holder builds the message by reading exactly the stated
+tapes. In particular, the two zeros in the final balances come from
+the proposed exit. The two signature words come from authorization.
+Neither the intermediate state nor the new message requires running
+a search over the inverse image of a root. The Lean relation takes the two inflows as
+natural numbers. It has no ledger inbox. The Rust ledger checks
+that each swept amount is available in the inbox, using checked
+subtraction. The test exercises this rule with small amounts that
+fit in one limb.
+
+\section{Measurements}
+
+We ran the Rust library tests individually on Linux with a single test
+thread. A guarded wallet begins empty. A sponsor supplies a bounty.
+The steward deposits $(1991,77)$ privately. A finder defers the
+change, earning the measured cost difference times the reward per
+step. An outside payment of $(7,2)$ arrives while the steward is
+offline. In one signed move the steward sweeps that payment and takes
+out $(1998,79)$. The test checks both asset deltas, a zero inbox,
+zero remaining balances, an unchanged post-deferral bounty and removal
+of the pending layout. A wrong context, a corrupted proof and a
+missing migration certificate are rejected.
+
+\begin{table}[ht]
+\centering\small
+\caption{One run with all wallet certificates checked. Payload excludes leg framing. Times are
+elapsed microseconds, with one sample per operation.}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Check & Shards & Bytes & Verify ($\mu$s)\\
+\midrule
+Genesis & 2 & \RunGenesisBytes & \RunGenesisUS\\
+Deferral & \RunShards & \RunDeferBytes & \RunDeferUS\\
+Hidden exit & --- & \RunProofBytes & \RunVerifyUS\\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\begin{tabular}{@{}lr@{}}
+\toprule
+Full offer checked & \RunCertified\\
+Deferral leg, bytes & \RunDeferLeg\\
+Exit leg, bytes & \RunLeg\\
+Exit proof preparation, $\mu$s & \RunProveUS\\
+Offer preparation, $\mu$s & \RunPrepareUS\\
+Offer process peak, KiB & \RunFactoryKiB\\
+Fresh receiver peak, KiB & \RunPeakKiB\\
+Isolated pending exit test peak, KiB & \RunIsolatedKiB\\
+Earlier holder test peak, KiB & \RunPriorKiB\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The catalogue has 18 distinct shards. This deferral uses two for tree
+admission, five for the equivalence and one for migration. Two more
+prove genesis. The holder's step uses a separate hiding slab proof
+under the off-chain Standard128 profile. The receiver process starts
+fresh, reads the proof bytes from a pipe, verifies genesis and the
+offer, and proves and checks the private moves. Its high-water mark
+includes decoding and the negative checks. Verification time measures
+the leg check after decoding. Exit preparation includes the inner
+signature and proof construction.
+
+% FACTORY DESCRIPTION
+The first offer preparation reconstructed witnesses to find cache
+entries. Despite zero new proofs, it used \RunBaselineKiB{} KiB and
+\RunBaselineUS{} $\mu$s. We changed the benchmark to treat file
+names as hints and verify the four assembled terminal certificates
+against locally formed goals. Invalid or missing candidates fall back
+to the witness compiler. The table reports the successful file path.
+Both preparation and receipt stayed below one decimal gigabyte on this
+path. The measurements exclude cold generation of the kernel proofs.
+% END FACTORY DESCRIPTION
+
+The earlier holder test reached approximately 59.1 MiB. Its
+\code{VmHWM} excludes the offer. A second isolated test starts with
+the pending root and supplies no admission shards. Linux reports the
+process high-water mark in KiB. The build worker's memory footprint
+includes compilation and is a separate measurement. Process peaks
+need not occur simultaneously. These observations apply to this
+workload and give no universal memory bound.
+
+\section{Reproduction and limits}
+
+The companion \code{benchmark.txt} identifies the test filters,
+revisions, tickets and captured result lines. The claim verifier checks
+their agreement with the tables. It also checks the title and abstract
+against the submission metadata. In the paper directory run
+\begin{quote}\footnotesize\ttfamily\raggedright
+python3 verify\_paper\_claims.py --write\\
+python3 verify\_paper\_claims.py\\
+tectonic main.tex
+\end{quote}
+The first invocation generates the theorem include in the Lake build
+directory. The second rejects drift in those statements.
+The extractor imports compiled modules, checks the defining module and
+axiom closure of each theorem, then uses Lean's signature printer.
+Rules above and below each statement delimit the extracted text.
+Explanations and experimental observations remain the responsibility
+of the paper.
+
+The two examples answer complementary questions. The arithmetic
+example shows how an optimizer's certificate and a direct schedule can
+give a bounded witness for a strictly cheaper public program. The
+wallet run shows which proofs and authorizations a participant
+actually needs. We have yet to issue a \zo{} certificate for the
+arithmetic example, measure cold proof generation or verify the link
+between the Rust port format and closed implication shards.
+
+\subsection{Source guide}
+
+\begingroup\raggedright
+The \href{https://github.com/emberian/dregg-winter-workshop}{workshop repository}
+contains the development. Start at \code{ReflectiveSkewRatchet.lean}
+in \code{PanZk/ZkLean}. Its two entry points for the arithmetic
+example are \code{upgrade\_sound} and \code{six}. For the wallet,
+follow \code{wallet\_defer} to the three shard obligations and
+\code{sweep\_exit} to the concrete private message. The semantics
+of an accepted kernel execution are in \code{KernelConsistencyBook}.
+The Rust filter \code{certified\_packed\_escrow\_upgrade} lives in
+the \code{solana\_squared/agile} tests of \code{panzk-zkvm}.
+The companion printer follows the theorem extraction method of
+the Trjitt paper.\par\endgroup
+
+\end{document}

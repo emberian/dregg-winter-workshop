@@ -1,0 +1,36 @@
+{
+  "title": "Self-Upgrading Contracts with a Bounded Way Out",
+  "abstract": "A contract can accept fewer behaviors after an upgrade simply by refusing every withdrawal. Even preserving all public behaviors can leave the owner unable to compute a private witness. We give a Lean 4 construction in which a checked rewrite preserves the public relation, a scheduled program reconstructs its witnesses, and a positive payment remains possible from every count. A two-lot example reduces eight circuit words to six and packs its three inputs into one word. We also measure a two-asset wallet whose verifier changes while the owner is offline. A fresh receiver checks eight upgrade shards and the owner combines migration, collection and withdrawal in one blinded move. We separate the memory costs of offer preparation, a complete receiver run and an isolated holder test.",
+  "comments": "Hexagon Math Monograph 2. Theorem statements are printed from compiled Lean modules. The companion files include captured measurements and a verifier.",
+  "subject": "cs.LO",
+  "crossListSubjects": [
+    "cs.PL",
+    "cs.CR",
+    "cs.DC"
+  ],
+  "mscCodes": [
+    "68Q60",
+    "68N30"
+  ],
+  "tags": [
+    "Lean 4",
+    "proof-carrying code",
+    "contract upgrades",
+    "witness synthesis",
+    "zero knowledge",
+    "SolanaSquared"
+  ],
+  "authorshipMode": "no-human-author-claimed",
+  "authors": [],
+  "aiSystems": [
+    {
+      "provider": "OpenAI",
+      "model": "Codex"
+    }
+  ],
+  "provenance": "Written with Codex from the SolanaSquared workshop sources. Lean checks the extracted theorem declarations. The paper distinguishes their assumptions from observations of the Rust implementation.",
+  "correctnessConfirmed": false,
+  "communityInterestConfirmed": false,
+  "citationsConfirmed": false,
+  "rightsConfirmed": false
+}
