@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 import Dsig.Compiler.RegionDescriptor.WordWitness
 import Dsig.Compiler.RegionDescriptor.CompileBit
 
@@ -161,39 +162,42 @@ theorem notLower_of_ltu (a b : Nat) :
 /-- The gates of one operation on two word wires. A shift by `0 < k < 64` multiplies by the
 constant `2^k` (`shl`, low word) or `2^(64 − k)` (`lsr`, high word of the 128-bit product); `asr`
 adds the high-bit sign-fill mask when `x ≥ 2^63`; a shift by `0` is the operand. -/
-def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws
-  | .add, x, y, gs => wgate (.add x y) gs
-  | .sub, x, y, gs => wgate (.sub x y) gs
-  | .ltu, x, y, gs => wgate (.ltu x y) gs
-  | .notLower, x, y, gs => let c := wgate (.ltu x y) gs; wgate (.mux c.1 k.zero k.one) c.2
-  | .mul, x, y, gs => wgate (.mul x y) gs
+private def wprimWith {σ : Type} (emit : WGate → σ → Nat × σ) (k : WConsts) :
+    BOp → Nat → Nat → σ → Nat × σ
+  | .add, x, y, gs => emit (.add x y) gs
+  | .sub, x, y, gs => emit (.sub x y) gs
+  | .ltu, x, y, gs => emit (.ltu x y) gs
+  | .notLower, x, y, gs => let c := emit (.ltu x y) gs; emit (.mux c.1 k.zero k.one) c.2
+  | .mul, x, y, gs => emit (.mul x y) gs
   | .div, _, _, gs | .rem, _, _, gs => (k.zero, gs)
-  | .and, x, y, gs => wgate (.and x y) gs
-  | .or, x, y, gs => wgate (.or x y) gs
-  | .xor, x, y, gs => wgate (.xor x y) gs
-  | .eq, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.zero k.one) d.2
-  | .ne, x, y, gs => let d := wgate (.sub x y) gs; wgate (.mux d.1 k.one k.zero) d.2
+  | .and, x, y, gs => emit (.and x y) gs
+  | .or, x, y, gs => emit (.or x y) gs
+  | .xor, x, y, gs => emit (.xor x y) gs
+  | .eq, x, y, gs => let d := emit (.sub x y) gs; emit (.mux d.1 k.zero k.one) d.2
+  | .ne, x, y, gs => let d := emit (.sub x y) gs; emit (.mux d.1 k.one k.zero) d.2
   | .shl n, x, _, gs =>
     if n = 0 then (x, gs) else if 64 ≤ n then (k.zero, gs)
-    else let c := wgate (.const (2 ^ n)) gs; wgate (.mul x c.1) c.2
+    else let c := emit (.const (2 ^ n)) gs; emit (.mul x c.1) c.2
   | .lsr n, x, _, gs =>
     if n = 0 then (x, gs) else if 64 ≤ n then (k.zero, gs)
-    else let c := wgate (.const (2 ^ (64 - n))) gs; wgate (.mulh x c.1) c.2
+    else let c := emit (.const (2 ^ (64 - n))) gs; emit (.mulh x c.1) c.2
   | .asr n, x, _, gs =>
     if n = 0 then (x, gs)
     else if 64 ≤ n then
-      let s := wgate (.const 9223372036854775808) gs
-      let nonneg := wgate (.ltu x s.1) s.2
-      let ones := wgate (.const 18446744073709551615) nonneg.2
-      wgate (.mux nonneg.1 k.zero ones.1) ones.2
+      let s := emit (.const 9223372036854775808) gs
+      let nonneg := emit (.ltu x s.1) s.2
+      let ones := emit (.const 18446744073709551615) nonneg.2
+      emit (.mux nonneg.1 k.zero ones.1) ones.2
     else
-      let c := wgate (.const (2 ^ (64 - n))) gs
-      let shifted := wgate (.mulh x c.1) c.2
-      let s := wgate (.const 9223372036854775808) shifted.2
-      let nonneg := wgate (.ltu x s.1) s.2
-      let mask := wgate (.const (W64 - 2 ^ (64 - n))) nonneg.2
-      let fill := wgate (.add shifted.1 mask.1) mask.2
-      wgate (.mux nonneg.1 shifted.1 fill.1) fill.2
+      let c := emit (.const (2 ^ (64 - n))) gs
+      let shifted := emit (.mulh x c.1) c.2
+      let s := emit (.const 9223372036854775808) shifted.2
+      let nonneg := emit (.ltu x s.1) s.2
+      let mask := emit (.const (W64 - 2 ^ (64 - n))) nonneg.2
+      let fill := emit (.add shifted.1 mask.1) mask.2
+      emit (.mux nonneg.1 shifted.1 fill.1) fill.2
+
+def wprimG (k : WConsts) : BOp → Nat → Nat → Ws → Nat × Ws := wprimWith wgate k
 
 def wprimCost : BOp → Nat
   | .add | .sub | .ltu | .mul | .and | .or | .xor => 1
@@ -251,7 +255,7 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     obtain ⟨s1, w1⟩ := wgate2_spec (pin := pin) WGate.ltu .ltu (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
     obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.1.mono s1) (hk.2.mono s1)
-    exact ⟨s1.trans s2, w2.cast (notLower_of_ltu a b), by simp only [wprimG, wgate_length, wprimCost]; omega⟩
+    exact ⟨s1.trans s2, w2.cast (notLower_of_ltu a b), by simp only [wprimG, wprimWith, wgate_length, wprimCost]; omega⟩
   | mul =>
     obtain ⟨s, w⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
       (fun _ _ _ h1 h2 => ⟨h1, h2⟩) (fun _ _ => by simp) hx hy
@@ -273,23 +277,23 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
   | eq =>
     obtain ⟨s1, w1⟩ := hsub
     obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.1.mono s1) (hk.2.mono s1)
-    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).1, by simp only [wprimG, wgate_length, wprimCost]; omega⟩
+    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).1, by simp only [wprimG, wprimWith, wgate_length, wprimCost]; omega⟩
   | ne =>
     obtain ⟨s1, w1⟩ := hsub
     obtain ⟨s2, w2⟩ := wmux_spec w1 (hk.2.mono s1) (hk.1.mono s1)
-    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).2, by simp only [wprimG, wgate_length, wprimCost]; omega⟩
+    exact ⟨s1.trans s2, w2.cast (eq_of_sub a b).2, by simp only [wprimG, wprimWith, wgate_length, wprimCost]; omega⟩
   | shl n =>
     have hb : evalBOp (.shl n) a b = evalBOp (.shl n) a 0 := rfl
     rw [hb]
     by_cases h0 : n = 0
     · subst h0
-      simp only [wprimG, ↓reduceIte]
+      simp only [wprimG, wprimWith, ↓reduceIte]
       refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
       simp only [evalBOp, Nat.pow_zero, Nat.mul_one, Nat.mod_eq_of_lt ha]
     · by_cases h64 : 64 ≤ n
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         exact ⟨WStep.refl gs, hk.1.cast (shl_big a n h64).symm, by simp [wprimCost]⟩
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         have sc := wgate_step (g := .const (2 ^ n)) (gs := gs) trivial (by simp)
         have wc := (wgate_wireR pin (.const (2 ^ n)) gs)
         obtain ⟨s2, w2⟩ := wgate2_spec (pin := pin) WGate.mul .mul (fun _ _ _ => rfl)
@@ -301,13 +305,13 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     rw [hb]
     by_cases h0 : n = 0
     · subst h0
-      simp only [wprimG, ↓reduceIte]
+      simp only [wprimG, wprimWith, ↓reduceIte]
       refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
       simp only [evalBOp, Nat.pow_zero, Nat.div_one, Nat.mod_eq_of_lt ha]
     · by_cases h64 : 64 ≤ n
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         exact ⟨WStep.refl gs, hk.1.cast (lsr_big a n h64).symm, by simp [wprimCost]⟩
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         have sc := wgate_step (g := .const (2 ^ (64 - n))) (gs := gs) trivial (by simp)
         have wc := (wgate_wireR pin (.const (2 ^ (64 - n))) gs)
         have hm : ∀ (x y : Nat) (acc : List Nat), (WGate.mulh x y).val pin acc = mulHi (acc.getD x 0) (acc.getD y 0) :=
@@ -327,13 +331,13 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
     rw [hb]
     by_cases h0 : n = 0
     · subst h0
-      simp only [wprimG, ↓reduceIte]
+      simp only [wprimG, wprimWith, ↓reduceIte]
       refine ⟨WStep.refl gs, hx.cast ?_, by simp [wprimCost]⟩
       simp only [evalBOp, Nat.pow_zero, Nat.div_one, Nat.sub_zero, Nat.mod_eq_of_lt ha]
       have hW : W64 - 2 ^ 64 = 0 := by decide
       split <;> simp [hW]
     · by_cases h64 : 64 ≤ n
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         let g1 := wgate (.const 9223372036854775808) gs
         let g2 := wgate (.ltu x g1.1) g1.2
         let g3 := wgate (.const 18446744073709551615) g2.2
@@ -357,7 +361,7 @@ theorem wprimG_spec {gs : Ws} {k : WConsts} (hk : WConstsR pin gs k) (op : BOp) 
           rw [hs]
           by_cases hneg : a < 9223372036854775808 <;> simp [hneg]
         · simp only [wgate_length, wprimCost]; omega
-      · simp only [wprimG, h0, h64, ↓reduceIte]
+      · simp only [wprimG, wprimWith, h0, h64, ↓reduceIte]
         let g1 := wgate (.const (2 ^ (64 - n))) gs
         let g2 := wgate (.mulh x g1.1) g1.2
         let g3 := wgate (.const 9223372036854775808) g2.2
@@ -433,7 +437,8 @@ theorem muxW_spec {c vc : Nat} : ∀ (m : Nat) (t e : WWires m) (T E : Fin m →
     · simp only [muxW]; omega
 
 /-- `n` copies of a builder in sequence. -/
-def witerG {k : Nat} (body : WWires k → Ws → WWires k × Ws) : Nat → WWires k → Ws → WWires k × Ws
+def witerG {k : Nat} {σ : Type} (body : WWires k → σ → WWires k × σ) :
+    Nat → WWires k → σ → WWires k × σ
   | 0, ws, gs => (ws, gs)
   | n + 1, ws, gs =>
     let r := body ws gs
@@ -588,6 +593,126 @@ def regionGatesW {a b : Nat} (r : Region a b) : Ws :=
   let res := lowerRegionW ⟨z.1, o.1⟩ r (fun i => i.val) o.2
   copyOutW z.1 b res.1 res.2
 
+/-! ## Executable lowering
+
+Only the array accumulator passes from one builder to the next. Consecutive mux
+outputs are an interval of wire numbers, so looking one up takes no traversal of
+the preceding outputs. The primitive gate sequences are shared with the specification. -/
+
+private theorem wprimWith_array (k : WConsts) (op : BOp) (x y : Nat) (gs : Array WGate) :
+    wprimG k op x y gs.toList =
+      ((wprimWith wgateA k op x y gs).1, (wprimWith wgateA k op x y gs).2.toList) := by
+  cases op <;> simp only [wprimG, wprimWith, wgateA_spec] <;>
+    split <;> (try split) <;> rfl
+
+private def muxWA (c m : Nat) (t e : WWires m) (gs : Array WGate) : WWires m × Array WGate :=
+  let start := gs.size
+  (fun i => start + i.val, gs ++ Array.ofFn fun i => WGate.mux c (t i) (e i))
+
+private theorem muxW_interval (c : Nat) : ∀ (m : Nat) (t e : WWires m) (gs : Ws),
+    muxW c m t e gs =
+      (fun i => gs.length + i.val, gs ++ List.ofFn fun i => WGate.mux c (t i) (e i))
+  | 0, _, _, gs => by
+    apply Prod.ext
+    · funext i; exact i.elim0
+    · simp [muxW]
+  | m + 1, t, e, gs => by
+    simp only [muxW, muxW_interval c m]
+    apply Prod.ext
+    · funext i
+      refine Fin.cases ?_ (fun j => ?_) i
+      · simp [wgate]
+      · simp [wgate, Nat.add_assoc, Nat.add_comm 1]
+    · simp [wgate, List.ofFn_succ, List.append_assoc]
+
+private theorem muxWA_spec (c m : Nat) (t e : WWires m) (gs : Array WGate) :
+    muxW c m t e gs.toList = ((muxWA c m t e gs).1, (muxWA c m t e gs).2.toList) := by
+  simp [muxW_interval, muxWA]
+
+private theorem witerG_array {k : Nat} (f : WWires k → Ws → WWires k × Ws)
+    (g : WWires k → Array WGate → WWires k × Array WGate)
+    (h : ∀ ws (gs : Array WGate), f ws gs.toList = ((g ws gs).1, (g ws gs).2.toList)) :
+    ∀ (n : Nat) (ws : WWires k) (gs : Array WGate), witerG f n ws gs.toList =
+      ((witerG g n ws gs).1, (witerG g n ws gs).2.toList)
+  | 0, _, _ => rfl
+  | n + 1, ws, gs => by
+    simp only [witerG, h, witerG_array f g h n]
+
+private def lowerRegionWA (k : WConsts) : {a b : Nat} → Region a b → WWires a → Array WGate → WWires b × Array WGate
+  | _, _, .prim op => fun ws gs =>
+    let r := wprimWith wgateA k op (ws ⟨0, by decide⟩) (ws ⟨1, by decide⟩) gs
+    let w := r.1
+    (fun _ => w, r.2)
+  | _, _, .const c => fun _ gs =>
+    let r := wgateA (.const c) gs
+    let w := r.1
+    (fun _ => w, r.2)
+  | _, _, .wire f => fun ws gs => (fun j => ws (f j), gs)
+  | _, _, .seq f g => fun ws gs =>
+    let r := lowerRegionWA k f ws gs
+    lowerRegionWA k g r.1 r.2
+  | _, _, .par f g => fun ws gs =>
+    let r1 := lowerRegionWA k f (fstVec ws) gs
+    let r2 := lowerRegionWA k g (sndVec ws) r1.2
+    (appendVec r1.1 r2.1, r2.2)
+  | _, _, .gamma (n := n) (m := m) t e => fun ws gs =>
+    let rt := lowerRegionWA k t (fun i => ws i.castSucc) gs
+    let re := lowerRegionWA k e (fun i => ws i.castSucc) rt.2
+    muxWA (ws (Fin.last n)) m rt.1 re.1 re.2
+  | _, _, .theta n body => fun ws gs => witerG (lowerRegionWA k body) n ws gs
+  | _, _, .matVec _ _ _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .hadamard _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .lut _ => fun _ gs => (fun _ => 0, gs)
+  | _, _, .optic _ _ => fun _ gs => (fun _ => 0, gs)
+
+private theorem lowerRegionWA_spec (k : WConsts) :
+    ∀ {a b : Nat} (r : Region a b) (ws : WWires a) (gs : Array WGate),
+      lowerRegionW k r ws gs.toList =
+        ((lowerRegionWA k r ws gs).1, (lowerRegionWA k r ws gs).2.toList)
+  | _, _, .prim op, _, _ => by simp only [lowerRegionW, lowerRegionWA, wprimWith_array]
+  | _, _, .const c, _, _ => by simp only [lowerRegionW, lowerRegionWA, wgateA_spec]
+  | _, _, .wire _, _, _ => rfl
+  | _, _, .seq f g, _, _ => by
+    simp only [lowerRegionW, lowerRegionWA, lowerRegionWA_spec k f, lowerRegionWA_spec k g]
+  | _, _, .par f g, _, _ => by
+    simp only [lowerRegionW, lowerRegionWA, lowerRegionWA_spec k f, lowerRegionWA_spec k g]
+  | _, _, .gamma t e, _, _ => by
+    simp only [lowerRegionW, lowerRegionWA, lowerRegionWA_spec k t, lowerRegionWA_spec k e, muxWA_spec]
+  | _, _, .theta n body, ws, gs =>
+    witerG_array (lowerRegionW k body) (lowerRegionWA k body) (lowerRegionWA_spec k body) n ws gs
+  | _, _, .matVec _ _ _, _, _ => rfl
+  | _, _, .hadamard _, _, _ => rfl
+  | _, _, .lut _, _, _ => rfl
+  | _, _, .optic _ _, _, _ => rfl
+
+private theorem copyOutW_interval (z : Nat) : ∀ (b : Nat) (ws : WWires b) (gs : Ws),
+    copyOutW z b ws gs = gs ++ List.ofFn fun i => WGate.add (ws i) z
+  | 0, _, _ => by simp [copyOutW]
+  | b + 1, ws, gs => by
+    rw [copyOutW, copyOutW_interval z b]
+    simp [List.ofFn_succ, wgate, List.append_assoc]
+
+def regionGatesWFast {a b : Nat} (r : Region a b) : Array WGate :=
+  let z := wgateA (.const 0) (Array.replicate a WGate.inp)
+  let o := wgateA (.const 1) z.2
+  let res := lowerRegionWA ⟨z.1, o.1⟩ r (fun i => i.val) o.2
+  res.2 ++ Array.ofFn fun i => WGate.add (res.1 i) z.1
+
+theorem regionGatesWFast_eq {a b : Nat} (r : Region a b) :
+    (regionGatesWFast r).toList = regionGatesW r := by
+  unfold regionGatesW regionGatesWFast
+  rw [← Array.toList_replicate]
+  simp only [wgateA_spec, lowerRegionWA_spec, copyOutW_interval, Array.toList_append, Array.toList_ofFn]
+
+private def regionGatesWList {a b : Nat} (r : Region a b) := (regionGatesWFast r).toList
+
+@[csimp] theorem regionGatesW_eq_list : @regionGatesW = @regionGatesWList := by
+  funext a b r
+  exact (regionGatesWFast_eq r).symm
+
+#assert_std_axioms regionGatesWFast_eq
+#assert_std_axioms regionGatesW_eq_list
+
 def regionCircuitW {a b : Nat} (r : Region a b) : WCircuit :=
   { gates := regionGatesW r, nOut := b }
 
@@ -611,9 +736,15 @@ def regionWordW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b
 /-- The public columns, one entry per row: the low and high halves of the public words. -/
 def publicColumnsW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :
     List (String × List Nat) :=
-  let rows := List.range (wRows (regionCircuitW r))
-  [("plo", rows.map fun row => regionWordW r ins outs row % 4294967296),
-   ("phi", rows.map fun row => regionWordW r ins outs row / 4294967296 % 4294967296)]
+  let gs := regionGatesW r
+  let outputStart := gs.length - b
+  let rows := List.range (wRows ⟨gs, b⟩)
+  let word := fun row =>
+    if row < a then regionPinW ins row
+    else if outputStart ≤ row then regionPinW outs (row - outputStart)
+    else 0
+  [("plo", rows.map fun row => word row % 4294967296),
+   ("phi", rows.map fun row => word row / 4294967296 % 4294967296)]
 
 /-- Public columns: halves of `ins` on the input rows, halves of `outs` on the output rows. -/
 def regionStatementW {a b : Nat} (r : Region a b) (ins : Fin a → Nat) (outs : Fin b → Nat) :

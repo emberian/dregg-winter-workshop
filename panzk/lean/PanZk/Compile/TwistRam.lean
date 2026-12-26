@@ -1,10 +1,11 @@
 import PanZk.Compile.Correct
+import PanZk.Compile.FoldKnown
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Tactics.RegionSimp
 import Dsig.Piop.Twist
 import Dsig.Tactics.StdAxioms
 
-/-! # First-class Twist-RAM event lowering (`O(1)` per memory access)
+/-! # First-class Twist-RAM event lowering (four ports per static access)
 
 `PanZk.Compile.ToRegion` models memory inside the circuit: every load and store expands to a
 nested `ite` mux chain over all `L.ncells` cells (`loadCells` / `storeCells`), costing
@@ -13,7 +14,8 @@ nested `ite` mux chain over all `L.ncells` cells (`loadCells` / `storeCells`), c
 This module lowers any `FStmt` — including `ite` and bounded `while` — into a memory-free
 `PureStmt` / `Region` with explicit **RAM event ports** `(live, isWrite, addr, val)` for each
 static memory access site. The compiled region has `nv + 2 + 4 * p.ramEvents` ports and zero
-memory cell ports: its size is completely independent of `L.ncells`.
+memory cell ports. Its size is independent of `L.ncells`. A dynamic enable can still require a
+mux per port. Folding the top-level enable removes those muxes on straight-line assignments.
 
 * `texec`: event-emitting unrolled semantics on memory-free states;
 * `texec_sound_mexec`: if `texec` ends with `ok = true` and `checkRam` accepts the emitted events
@@ -1191,7 +1193,7 @@ def trTV : FExp → Nat → PureExp (nPortsT nv E + m)
   | .shift sh a n, off => shiftE sh (trTV a off) (pvT nv E m 0) n
 
 /-- Emit `(live, isWrite = 0, addr)` into event ports for every `.load` in `e`.
-Costs `O(1)` per load and zero scratch temporaries. -/
+Emits three assignments per load and uses no scratch temporaries. -/
 def trTE (enSlot : Nat) : FExp → Nat → List (PureStmt (nPortsT nv E + m))
   | .const _, _ | .var _, _ => []
   | .load a, off =>
@@ -1958,11 +1960,22 @@ def twistStmt (nv : Nat) (p : FStmt) : PureStmt (nPortsT nv p.ramEvents + (1 + p
   .seq (ssetT nv p.ramEvents (1 + p.enDepth) (nPortsT nv p.ramEvents) (cb true))
     (trT nv p.ramEvents (1 + p.enDepth) p (nPortsT nv p.ramEvents) 1 0)
 
+/-- Resolve guards before lowering. No input port has an assumed value. -/
+def twistStmtFolded (nv : Nat) (p : FStmt) : PureStmt (nPortsT nv p.ramEvents + (1 + p.enDepth)) :=
+  (foldKnown (twistStmt nv p)
+    (Array.replicate (nPortsT nv p.ramEvents + (1 + p.enDepth)) none)).1
+
+theorem twistStmtFolded_eval (nv : Nat) (p : FStmt) :
+    (lowerPanToRegion (twistStmtFolded nv p)).eval = (lowerPanToRegion (twistStmt nv p)).eval := by
+  funext v
+  exact (foldKnown_eval (twistStmt nv p) _ v
+    (Known.holds_replicate (nPortsT nv p.ramEvents + (1 + p.enDepth)) v)).1
+
 /-- The compiled memory-free `Region` with explicit Twist-RAM event ports. -/
 def twistRegion (nv : Nat) (p : FStmt) : Region (nPortsT nv p.ramEvents) (nPortsT nv p.ramEvents) :=
   .seq (.par (.idR (nPortsT nv p.ramEvents)) (zeros (1 + p.enDepth)) :
       Region (nPortsT nv p.ramEvents + 0) (nPortsT nv p.ramEvents + (1 + p.enDepth)))
-    (.seq (lowerPanToRegion (twistStmt nv p)) (.wire fun j => ⟨j.val, by omega⟩))
+    (.seq (lowerPanToRegion (twistStmtFolded nv p)) (.wire fun j => ⟨j.val, by omega⟩))
 
 /-- Input port vector: `s` on `0 .. nv + 1`, and `resps k` on `evBase nv k + 3`, `0` elsewhere. -/
 def encodeTwistIn (nv E : Nat) (s : TSt) (resps : Nat → Word) : Fin (nPortsT nv E) → Nat := fun i =>
@@ -2161,7 +2174,8 @@ theorem twistStmt_repsOk (nv : Nat) (p : FStmt) : (twistStmt nv p).repsOk :=
 theorem twistRegion_isWord (nv : Nat) (p : FStmt) (hwf : p.WF ⟨nv, 0, 0⟩) :
     (twistRegion nv p).IsWord :=
   ⟨⟨trivial, zeros_isWord _⟩,
-    lowerPanToRegion_isWord _ (stmtOk_constsOk _ (twistStmt_stmtOk nv p hwf)), trivial⟩
+    lowerPanToRegion_isWord _ (stmtOk_constsOk _ (foldKnown_stmtOk _
+      (Array.replicate (nPortsT nv p.ramEvents + (1 + p.enDepth)) none) (twistStmt_stmtOk nv p hwf))), trivial⟩
 
 /-- **Denotation of the Twist-RAM region.** Running `twistRegion nv p` on `encodeTwistIn nv E s resps`
 produces `encodeTwistOut nv E s' evs` where `(s', evs) = texec resps p true 0 s`. -/
@@ -2204,8 +2218,8 @@ theorem twistRegion_eval (nv : Nat) (p : FStmt) (s : TSt) (resps : Nat → Word)
   funext i
   have hport := congrFun hreg ⟨i.val, by omega⟩
   rw [hres] at hport
-  show (lowerPanToRegion (twistStmt nv p)).eval init ⟨i.val, by omega⟩ = _
-  rw [← hport]
+  show (lowerPanToRegion (twistStmtFolded nv p)).eval init ⟨i.val, by omega⟩ = _
+  rw [twistStmtFolded_eval, ← hport]
   show σ1.vars i.val = encodeTwistOut nv E (texec resps p true 0 s).1 (texec resps p true 0 s).2 i
   unfold encodeTwistOut
   by_cases h1 : i.val < nv
@@ -2372,13 +2386,10 @@ theorem twistRam_binary_sound (L : Layout) (amb : CrepState) (p : FStmt)
       _ (encodeTwistIn_lt _ _ _ _) outW houtLt o x y hsat hio).symm
     hOutVars hOutClk hOutOk hTwist
 
-/-- **Completeness of Twist-RAM Compilation.** Any normal `Crep.evaluate` run within loop bounds
-produces honest responses, a satisfying witness of the memory-free descriptor, AND a Twist trace
-satisfying `TwistRealizes` (hence `ReadId ∧ WriteId`). -/
-theorem twistRam_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt) (cs' : CrepState)
+private theorem twistRam_of_mexec (L : Layout) (p : FStmt) (sIn : MSt)
     (hwf : p.WF L) (hin : sIn.Shaped L) (hmemLt : L.ncells < 2 ^ 61)
-    (hclock : p.Fits sIn.clock.toNat) (hfit : regionCost (twistRegion L.nvars p) ≤ 2 ^ 24)
-    (hev : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, cs')) :
+    (hfit : regionCost (twistRegion L.nvars p) ≤ 2 ^ 24)
+    (hok : (mexec L p true (accepted sIn)).ok = true) :
     ∃ (resps : Nat → Word) (outW : Fin (nPortsT L.nvars p.ramEvents) → Nat)
       (tr : Nat → Twist.Cycle Word) (inc : Nat → Word),
       Sat (compileRegion (twistRegion L.nvars p))
@@ -2388,7 +2399,6 @@ theorem twistRam_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
           (encodeTwistIn L.nvars p.ramEvents ⟨sIn.vars, sIn.clock, true⟩ resps)) ∧
       TwistRealizes L.base sIn.mem (decodeEvents L.nvars p.ramEvents outW) tr inc ∧
       outW ⟨L.nvars + 1, by unfold nPortsT; omega⟩ = 1 := by
-  have hok := mexec_complete L amb p (accepted sIn) hwf hin rfl hclock cs' hev
   let rs := honestResps L p true (accepted sIn)
   let resps : Nat → Word := fun i => rs.getD i 0
   obtain ⟨hcheck, hmexec⟩ := texec_complete_mexec L resps p true 0 (accepted sIn) hok
@@ -2417,10 +2427,62 @@ theorem twistRam_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
     exact h1.trans hok
   simp [encodeTwistOut, show ¬(L.nvars + 1 < L.nvars) by omega, htok, boolWord_toNat]
 
+/-- **Completeness of Twist-RAM Compilation.** Any normal `Crep.evaluate` run within loop bounds
+produces honest responses, a satisfying witness of the memory-free descriptor, AND a Twist trace
+satisfying `TwistRealizes` (hence `ReadId ∧ WriteId`). -/
+theorem twistRam_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt) (cs' : CrepState)
+    (hwf : p.WF L) (hin : sIn.Shaped L) (hmemLt : L.ncells < 2 ^ 61)
+    (hclock : p.Fits sIn.clock.toNat) (hfit : regionCost (twistRegion L.nvars p) ≤ 2 ^ 24)
+    (hev : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, cs')) :
+    ∃ (resps : Nat → Word) (outW : Fin (nPortsT L.nvars p.ramEvents) → Nat)
+      (tr : Nat → Twist.Cycle Word) (inc : Nat → Word),
+      Sat (compileRegion (twistRegion L.nvars p))
+        (regionStatement (twistRegion L.nvars p)
+          (encodeTwistIn L.nvars p.ramEvents ⟨sIn.vars, sIn.clock, true⟩ resps) outW)
+        (regionWitness (twistRegion L.nvars p)
+          (encodeTwistIn L.nvars p.ramEvents ⟨sIn.vars, sIn.clock, true⟩ resps)) ∧
+      TwistRealizes L.base sIn.mem (decodeEvents L.nvars p.ramEvents outW) tr inc ∧
+      outW ⟨L.nvars + 1, by unfold nPortsT; omega⟩ = 1 := by
+  exact twistRam_of_mexec L p sIn hwf hin hmemLt hfit
+    (mexec_complete L amb p (accepted sIn) hwf hin rfl hclock cs' hev)
+
+/-- Completeness with a bound for each loop at each dynamic entry. -/
+theorem twistRam_complete_tight (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt) (cs' : CrepState)
+    (hwf : p.WF L) (hin : sIn.Shaped L) (hmemLt : L.ncells < 2 ^ 61)
+    (hclock : p.FitsExec L (accepted sIn)) (hfit : regionCost (twistRegion L.nvars p) ≤ 2 ^ 24)
+    (hev : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, cs')) :
+    ∃ (resps : Nat → Word) (outW : Fin (nPortsT L.nvars p.ramEvents) → Nat)
+      (tr : Nat → Twist.Cycle Word) (inc : Nat → Word),
+      Sat (compileRegion (twistRegion L.nvars p))
+        (regionStatement (twistRegion L.nvars p)
+          (encodeTwistIn L.nvars p.ramEvents ⟨sIn.vars, sIn.clock, true⟩ resps) outW)
+        (regionWitness (twistRegion L.nvars p)
+          (encodeTwistIn L.nvars p.ramEvents ⟨sIn.vars, sIn.clock, true⟩ resps)) ∧
+      TwistRealizes L.base sIn.mem (decodeEvents L.nvars p.ramEvents outW) tr inc ∧
+      outW ⟨L.nvars + 1, by unfold nPortsT; omega⟩ = 1 := by
+  exact twistRam_of_mexec L p sIn hwf hin hmemLt hfit
+    (mexec_complete_tight L amb p (accepted sIn) cs' hwf hin rfl hclock hev)
+
+/-- A zero-trip loop can have bound zero even when the initial clock is positive. -/
+example (L : Layout) (s : MSt) (h : 0 < s.clock.toNat) :
+    (FStmt.while 0 (.const 0) .skip).FitsExec L s ∧
+    ¬ (FStmt.while 0 (.const 0) .skip).Fits s.clock.toNat := by
+  exact ⟨fun _ => rfl, fun hf => Nat.not_le_of_lt h hf.1⟩
+
 /-! ## Negative Falsifiers and Concrete Gate-Count Win -/
 
 /-- Simple 1-load program: `x0 := Load 0`. -/
 def load0Prog : FStmt := .assign 0 (.load (.const 0))
+
+private def repeatLoad : Nat → FStmt
+  | 0 => .skip
+  | n + 1 => .seq load0Prog (repeatLoad n)
+
+/-- Four unconditional loads previously took 130 rows. Count both the bound and actual gates. -/
+example : regionCost (twistRegion 1 (repeatLoad 4)) = 50 ∧
+    (regionGatesW (twistRegion 1 (repeatLoad 4))).length = 50 ∧
+    regionCost (twistRegion 1 (repeatLoad 16)) = 170 := by
+  decide +kernel
 
 /-- Conditional load program: `if x1 then x0 := Load 0 else skip`. -/
 def condLoadProg : FStmt := .ite (.var 1) (.assign 0 (.load (.const 0))) .skip
@@ -2477,3 +2539,5 @@ end PanZk.Compile.TwistRam
 #assert_std_axioms PanZk.Compile.TwistRam.twistRam_binary_sound
 
 #assert_std_axioms PanZk.Compile.TwistRam.twistRam_complete
+#assert_std_axioms PanZk.Compile.TwistRam.twistRam_complete_tight
+#assert_std_axioms PanZk.Compile.TwistRam.twistStmtFolded_eval

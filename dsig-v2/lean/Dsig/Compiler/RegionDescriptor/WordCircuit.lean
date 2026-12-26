@@ -269,6 +269,13 @@ theorem WireR.cast {pin : Nat → Nat} {gs : Ws} {x : Nat} {b b' : Nat} (h : Wir
 
 def wgate (g : WGate) (gs : Ws) : Nat × Ws := (gs.length, gs ++ [g])
 
+/-- Executable accumulator. The new wire is the old length, even at a capacity change. -/
+def wgateA (g : WGate) (gs : Array WGate) : Nat × Array WGate := (gs.size, gs.push g)
+
+theorem wgateA_spec (g : WGate) (gs : Array WGate) :
+    wgate g gs.toList = ((wgateA g gs).1, (wgateA g gs).2.toList) := by
+  simp [wgate, wgateA]
+
 theorem wgate_step {g : WGate} {gs : Ws} (hg : g.WFAt gs.length) (hn : g ≠ WGate.inp) :
     WStep gs (wgate g gs).2 := by
   refine ⟨⟨[g], rfl, by simpa using hn⟩, fun hwf r hr => ?_⟩
