@@ -301,7 +301,7 @@ impl Waits {
 
     /// Recheck each surviving prefix once when the parent or queue changed.
     /// A failed replacement still needs another attempt on an idle turn.
-    fn refresh(&mut self, kept: &Kept, net: &Network, path: &[Root], file: &Path, mut room: impl FnMut(&Batch) -> Result<(), String>) -> Result<(), String> {
+    fn refresh(&mut self, kept: &Kept, net: &Network, path: &[Root], file: &Path, mut room: impl FnMut(&mut Batch) -> Result<(), String>) -> Result<(), String> {
         if !self.current(kept) {
             if !self.acts.is_empty() {
                 let of = net.chain(path);
@@ -425,8 +425,8 @@ impl Operator {
 
     /// The batch from `kept` that takes in `entries` and does `acts`, if whoever gets it will take it: the program runs, and a proof has room for it.
     fn batch(&self, kept: &Kept, entries: &[Entry], acts: &[Act]) -> Result<Next, String> {
-        let next = Next::of(&self.net.chain(&self.path), &self.net.code, kept, entries, acts)?;
-        lock(&self.env).has_room(&next.batch, vec![])?;
+        let mut next = Next::of(&self.net.chain(&self.path), &self.net.code, kept, entries, acts)?;
+        lock(&self.env).has_room(&mut next.batch, 0)?;
         Ok(next)
     }
 
@@ -503,7 +503,7 @@ impl Operator {
         let (acts, join) = {
             let mut w = lock(&self.waits);
             // What a batch of somebody else's did, or made impossible, waits no more.
-            w.refresh(&kept, &self.net, &self.path, &self.file, |batch| lock(&self.env).has_room(batch, vec![]))?;
+            w.refresh(&kept, &self.net, &self.path, &self.file, |batch| lock(&self.env).has_room(batch, 0))?;
             let join = w.joins.iter().find(|(_, j)| matches!(j.1, Joined::Waits)).map(|(id, j)| (*id, j.0.clone()));
             let due = w.since.is_some_and(|s| s.elapsed() >= self.every);
             if join.is_none() && !due {

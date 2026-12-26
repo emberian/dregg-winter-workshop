@@ -205,7 +205,7 @@ fn orders_that_the_proof_has_no_room_for_do_not_trade() {
     let a = s.t.batch(&[], vec![order.clone()], &[]);
     assert!(a.results[0].as_ref().unwrap_err().contains(NO_ROOM), "{:?}", a.results);
     assert_eq!((s.t.state.proved_pool.unwrap().tokens, s.has(0)), (tokens, had));
-    s.t.member.has_room(&a.batch, vec![]).unwrap();
+    assert!(SemTileCounts::of(&a.tape.run().unwrap()).fits(s.t.member.room.as_ref().unwrap()));
     (s.t.sequencer.room, s.t.member.room) = was;
     assert!(s.t.batch(&[], vec![order], &[]).results[0].is_ok());
 }

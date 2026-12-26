@@ -102,6 +102,6 @@ fn sealed_trades_do_not_outgrow_the_proof() {
     (s.t.sequencer.room, s.t.member.room) = (room(), room());
     let blind = s.sealed(Some(&s.buys(s.account(1))));
     let a = s.locked(&public, &[blind]);
-    s.t.member.has_room(&a.batch, vec![]).unwrap();
+    assert!(SemTileCounts::of(&a.tape.run().unwrap()).fits(s.t.member.room.as_ref().unwrap()));
     assert_eq!(a.after.pool, s.t.state.pool);
 }

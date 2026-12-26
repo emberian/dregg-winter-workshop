@@ -562,13 +562,12 @@ impl Env {
         epochs.into_iter().filter_map(|e| Some((e, hex::encode(self.world.tables.get(&e)?.to_bytes())))).collect()
     }
 
-    /// Whether one proof takes all of `batch`, with `beside` it in its data.
-    pub(crate) fn has_room(&self, batch: &Batch, beside: Vec<Root>) -> Result<(), String> {
+    /// The extra blocks are unreferenced advice. Each adds four arena words.
+    pub(crate) fn has_room(&self, batch: &mut Batch, beside: usize) -> Result<(), String> {
         let Some(room) = &self.room else { return Ok(()) };
-        let mut tape = batch.proving_tape();
-        tape.far.extend(beside);
-        let run = tape.run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        if SemTileCounts::of(&run).fits(room) { Ok(()) } else { Err(format!("{NO_ROOM} for it in its proof: send it for the next")) }
+        let mut counts = batch.tile_counts().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
+        counts.arena_words += 4 * beside;
+        if counts.fits(room) { Ok(()) } else { Err(format!("{NO_ROOM} for it in its proof: send it for the next")) }
     }
 
     /// Randomness for one use, which `parts` name. It is the same when it is asked for again: a step that waits for the check of a proof is done once more, and has to make that proof.
@@ -3312,15 +3311,18 @@ impl Work {
     /// Whether one proof takes this batch, with what it leaves of its names at its end.
     fn fits(&mut self, env: &Env) -> Result<(), String> {
         env.checked(|| {
+            // Retain the measurement before the temporary seal. The next
+            // action then extends this prefix even when names are present.
+            env.has_room(&mut self.batch, 0)?;
             if self.book.is_empty() {
-                return env.has_room(&self.batch, vec![]);
+                return Ok(());
             }
             let doors = self.state.doors_digest(env);
             // A preview always rolls back, including when the sealed batch fits.
             self.batch.try_append(|batch| {
                 let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, &doors, batch, self.state.seq);
                 Err(sealed.and_then(|()| {
-                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published()) }
+                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published().len()) }
                 }))
             }).unwrap_err()
         })
@@ -4922,7 +4924,7 @@ fn tried_with<R>(
         }
         env.shows(alone.batch.claims(), &alone.proofs)?;
         alone.state.shown_to(env);
-        alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
+        alone.batch.run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
         all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.batches))
     });
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };

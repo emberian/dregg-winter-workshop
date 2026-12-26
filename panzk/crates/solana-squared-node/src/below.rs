@@ -187,7 +187,7 @@ impl Next {
 
     /// Extend a previously accepted prefix. Only a settlement can replace a
     /// child, and it changes just the entry for its account.
-    pub(crate) fn try_act(&mut self, of: &StepChain, code: &Code, a: &Act, room: impl FnOnce(&Batch) -> Result<(), String>) -> Result<(), String> {
+    pub(crate) fn try_act(&mut self, of: &StepChain, code: &Code, a: &Act, room: impl FnOnce(&mut Batch) -> Result<(), String>) -> Result<(), String> {
         let shown = self.shown.len();
         let child = match a {
             Act::Settle(s) => Some((s.account, self.after.below.get(&s.account).cloned())),
