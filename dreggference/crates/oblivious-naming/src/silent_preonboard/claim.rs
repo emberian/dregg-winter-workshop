@@ -5,18 +5,18 @@ use super::*;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::keccak::digest50_to_words;
 use dsig_realcrypto::sha256::sha256;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitProof};
 use std::sync::OnceLock;
 
 const CIRCUIT: &[u8] = include_bytes!("../../artifacts/preonboard_claim_v2.slbc");
 const RUN: &[u8] = include_bytes!("../../artifacts/preonboard_claim_v2.slrn");
 const CIRCUIT_SHA: [u8; 32] = [
-    0xca, 0xb7, 0xeb, 0x8d, 0xd2, 0xfe, 0xef, 0xde, 0xb9, 0xc5, 0x6e, 0x45, 0x0b, 0x72, 0xc8, 0x20, 0x9a, 0x99, 0xc0, 0x9c,
-    0xcd, 0x91, 0xd8, 0x83, 0x8a, 0xe7, 0x73, 0x45, 0x4d, 0x7d, 0x65, 0xea,
+    0xc6, 0x9b, 0xf7, 0xb7, 0xd5, 0x15, 0x2a, 0xd2, 0x6c, 0x68, 0x7e, 0x4e, 0x46, 0x36, 0xa5, 0x9a, 0xf8,
+    0x03, 0xb6, 0xf2, 0x8e, 0x09, 0xe7, 0x93, 0x53, 0x4d, 0xdd, 0x8a, 0xe9, 0x8d, 0xc7, 0xe7,
 ];
 const RUN_SHA: [u8; 32] = [
-    0x7b, 0xf6, 0x79, 0xf5, 0x8b, 0x61, 0xfb, 0x59, 0xcf, 0x45, 0xc1, 0x57, 0x8e, 0x7b, 0x4e, 0xb3, 0x75, 0x26, 0x91, 0x19,
-    0x21, 0x47, 0x96, 0x04, 0x5d, 0x6b, 0x86, 0x5f, 0xb2, 0x26, 0xec, 0xf7,
+    0xb0, 0x5f, 0x59, 0x2f, 0x23, 0xf9, 0x77, 0xda, 0xc4, 0x3a, 0x0d, 0xe7, 0x53, 0xd7, 0x5e, 0x07, 0x78,
+    0xbc, 0x92, 0x2d, 0x00, 0x30, 0xec, 0x04, 0x05, 0x04, 0x14, 0x09, 0xc5, 0x25, 0xff, 0xb9,
 ];
 const BAD: SilentPreOnboardError = SilentPreOnboardError::PolicyProofRejected("invalid policy opening");
 
@@ -28,36 +28,37 @@ fn circuit() -> Result<&'static LoadedSlabCircuit, SilentPreOnboardError> {
                 return None;
             }
             let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
-            (c.mosaic_cost_counts() == (1638, 1660, 0, 0, 0) && c.pub_io_words().iter().copied().eq(0..20)).then_some(c)
+            (c.mosaic_cost_counts() == (2295, 2311, 0, 0, 0) && c.pub_io_words().iter().copied().eq(0..27))
+                .then_some(c)
         })
         .as_ref()
-        .ok_or(SilentPreOnboardError::PolicyProofRejected("pre-onboarding artifact mismatch"))
+        .ok_or(SilentPreOnboardError::PolicyProofRejected(
+            "pre-onboarding artifact mismatch",
+        ))
 }
 
 fn words(b: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    b.chunks_exact(8).map(|v| u64::from_le_bytes(v.try_into().unwrap()))
+    b.chunks_exact(8)
+        .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
 }
 
 impl ModeEClaimRequest {
     fn public_words(&self) -> Vec<u64> {
         let mut public = digest50_to_words(&self.claim_policy_commit).to_vec();
-        public.push(self.slot_tag.slot.round);
+        public.extend(words(&self.tag_digest32()));
         public.extend(words(&derive_ek_r_digest(&self.ek_r)));
         public.extend(words(&self.new_principal_pin));
         public.extend(words(&self.claim_nullifier));
+        public.extend(words(&self.zk_witness.notary_fact_digest));
         public
     }
 
-    /// What a notary must independently authorize after verifying the origin,
-    /// handle, policy opening and destination. The circuit's fact word is private.
-    /// Binding the context prevents substitution of an existing proof. The proof
-    /// alone cannot authenticate a notary or establish control of a web account.
+    /// Public proof context and stable delivery identity. Neither a fresh proof
+    /// nor a new signature on the identical statement changes it.
     pub fn authorization_digest(&self) -> [u8; 32] {
         tshake32(&[
             b"DRGPONB/AUTH/v2",
-            &self.gate_key,
-            &self.incarnation.to_le_bytes(),
-            &self.slot_tag.encode(),
+            &self.tag_digest32(),
             &self.claim_policy_commit,
             &derive_ek_r_digest(&self.ek_r),
             &self.new_principal_pin,
@@ -66,17 +67,22 @@ impl ModeEClaimRequest {
         ])
     }
 
-    pub(super) fn prove_policy(&self, policy: &SilentPreOnboardPolicy) -> Result<Vec<u8>, SilentPreOnboardError> {
+    pub(super) fn prove_policy(
+        &self,
+        policy: &SilentPreOnboardPolicy,
+    ) -> Result<Vec<u8>, SilentPreOnboardError> {
         let public = self.public_words();
         let len = policy.canonical_handle.len();
-        let mut values = Zeroizing::new(Vec::with_capacity(46));
+        let mut values = Zeroizing::new(Vec::with_capacity(52));
         values.extend_from_slice(&public);
-        values.extend([policy.origin.origin_code(), len as u64]);
+        values.extend(words(&policy.origin.origin_host_digest()));
+        values.push(len as u64);
         values.extend(words(&policy.padded_handle_64()));
         values.extend(words(&policy.sender_salt));
-        values.extend(words(&self.zk_witness.notary_fact_digest));
         for i in 0..8 {
-            values.push(u64::from_le_bytes(std::array::from_fn(|j| u8::from(8 * i + j < len))));
+            values.push(u64::from_le_bytes(std::array::from_fn(|j| {
+                u8::from(8 * i + j < len)
+            })));
         }
         let c = circuit()?;
         let witness = Zeroizing::new(c.run(RUN, &values).map_err(|_| BAD)?);

@@ -26,9 +26,9 @@ def main (args : List String) : IO Unit := do
   IO.FS.createDirAll out
   let (h, c) := SlabM.buildWith preonboardClaimBody
   -- The syntax gadget starts with eight byte-lane masks (see NamingExamples.claimExample).
-  let act := h.notaryFactDigest.indices.getLast?.getD 0 + 1
-  emit out "preonboard_claim_v2" c (some ([h.originCode.idx, h.len.idx] ++
-    h.canonHandleWords.indices ++ h.senderSalt.indices ++ h.notaryFactDigest.indices ++
+  let act := h.senderSalt.indices.getLast?.getD 0 + 1
+  emit out "preonboard_claim_v2" c (some (h.originHostDigest.indices ++ [h.len.idx] ++
+    h.canonHandleWords.indices ++ h.senderSalt.indices ++
     (List.range 8).map (act + ·)))
   emit out "anon_guardian_recovery_v1" anonGuardianRecoveryCircuit
   let (g, pqtr) := SlabM.buildWith pqtr16GuardianRecoveryBody

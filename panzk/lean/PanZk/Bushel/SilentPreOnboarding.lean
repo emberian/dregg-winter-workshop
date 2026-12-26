@@ -9,43 +9,10 @@ import PanZk.Bushel.GuardedWallet
 /-!
 # Silent `pqtr-sched` Pre-Onboarding (`Mode E`) and Atomic Self-Custody Graduation
 
-Mechanizes Pillar IV.3 of `docs/design/oblivious-naming-and-custody.md`: sending shielded notes or
-capability grants to an unregistered web handle (`domain`, `github`, `blueskyPds`) over a `(t, N)`
-committee's **zero-DKG 56-byte `pqtr_sched` schedule commitments**, with **zero committee interaction
-at send time**, **zero cleartext handle leakage on-chain**, **`Mode E` one-time `ek_R` sealed seed
-release** (`1.2 KB` constant claim upload), **approve-time incarnation advance (`Rule 1`)**, **durable
-leaf puncture before share emission (`Rule P`)**, **opt-in NIZK-free `dk_R` public blame**, and
-**atomic graduation into `DRGPOOL5` + self-custodied `ObliviousDirectory`**.
-
-## Main Mechanized Results
-
-1. **`silent_preonboard_zero_send_leak_pRHL`**:
-   The 50-byte `claimPolicyCommit` (`H50("DRGPONB/POLICY/v2" ‖ origin ‖ handleHash ‖ senderSalt)`)
-   requires `0` committee signatures at send time, has exact 50-byte wire width and injective framing,
-   and under uniform `senderSalt` + note randomness induces **exact `0` `pRHL` total-variation
-   distance** (`PrhlTriple ... Eq 0`, `natAbsDiff = 0`) between any two target web handles before claim.
-2. **`rule1_approve_time_incarnation_blocks_quiet_stall`** &
-   **`#tooth tooth_post_sweep_incarnation_allows_quiet_stall`**:
-   Advancing the gate's incarnation counter and consuming `slotTau` at **claim approval (`Rule 1`)**
-   ensures that even if a corrupt claimant reconstructs `t` `pqtr_sched` seeds privately off-chain and
-   withholds the on-chain sweep ("quiet stall"), `inc < st'.nextInc gate` and `slotTau ∈ st'.consumedSlots`
-   hold across all future states while preserving paid retries (`Rule 4`) on the approved `claimId`.
-   Switching `Rule 1` off (`rule1ApproveAdvance = false`) allows a concrete quiet-stall trace where a
-   second deposit binds the already-compromised incarnation `0`.
-3. **`ruleP_puncture_prevents_cross_policy_slot_reuse`** &
-   **`#tooth tooth_unpunctured_slot_reuse_cross_decrypts`**:
-   Durably puncturing `slotTau` in the seat's write-ahead log and erasing `slotTau` from `liveSlots`
-   before emitting any `Mode E` share (`Rule P`) guarantees that no seat ever releases `slotTau` for
-   two distinct `claimPolicyCommit`s (`c₁ ≠ c₂`). Skipping `Rule P` allows cross-policy slot decryption.
-4. **`modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted`**:
-   Revealing the single-use `dk_R` seed deterministically convicts any seat that signed a malformed
-   KEM/SIV payload, an invalid `pqtr_sched` Merkle opening against its 56-byte `ScheduleCommit56`, or
-   a `FraudProof` seed whose derived KEM key mismatches `rel.keyHash`, while **never** convicting an
-   honest seat under arbitrary adversarial `(dk_R', tamperedMsg)` submissions.
-5. **`graduation_conserves_value_and_pins_self_custody`**:
-   Atomic claim + graduation conserves total value across pre-onboarding escrows and `DRGPOOL5` notes,
-   prevents double-claiming via escrow nullifiers, and binds the claimant's self-custodied
-   `principalPin` at `recordSeq = 1` in the directory with zero ongoing committee authority.
+This file models the board and release transitions. The ledger authenticates
+its state and the notary verifier. The cache abstracts an atomic durable checkpoint.
+The send-time distribution proof below is for an ideal XOR commitment. The concrete
+policy digest has a separate width and framing proof.
 -/
 
 namespace PanZk.Bushel.SilentPreOnboarding
@@ -114,12 +81,6 @@ def WebOrigin.encode : WebOrigin → Bytes
   | .github scope => 1 :: frame scope
   | .blueskyPds pds => 2 :: frame pds
 
-/-- Numeric origin code for 1-block `DRGPONB/POLICY/v2` circuit hashing (`ObliviousNamingCircuits.lean`). -/
-def WebOrigin.code : WebOrigin → Nat
-  | .domain _ => 0
-  | .github _ => 1
-  | .blueskyPds _ => 2
-
 theorem squeezeByteList_length : ∀ n pos st, (Dsig.Emit.squeezeByteList n pos st).length = n
   | 0, _, _ => rfl
   | n + 1, pos, st => by
@@ -154,49 +115,59 @@ def claimPolicyTagBytes : Bytes := "DRGPONB/POLICY/v2".toUTF8.data.toList
 /-- Domain tag `"DRGPONB/NF/v2"` (`13` bytes) matching `ObliviousNamingCircuits.claimNfTag`. -/
 def claimNfTagBytes : Bytes := "DRGPONB/NF/v2".toUTF8.data.toList
 
-/-- Single-block (`129 B ≤ 135 B`) preimage absorbed into `TurboSHAKE256(..., 0x1F)` for
-`claimPolicyCommit50`, matching `Dreggference.ObliviousNaming.deriveClaimPolicy` byte-for-byte:
-`"DRGPONB/POLICY/v2" ‖ le 8 originCode ‖ le 8 nameLen ‖ canonHandle64 ‖ senderSalt32`. -/
-def claimPolicyPreimage (originCode nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) : Bytes :=
-  claimPolicyTagBytes ++ le 8 originCode ++ le 8 nameLen ++ canonHandle64 ++ senderSalt32
+def hash32 (label : String) (msg : Bytes) : Bytes :=
+  Dsig.Emit.turboShake256List (label.toUTF8.data.toList ++ msg) 0x1f 32
 
-theorem claimPolicyPreimage_one_block {originCode nameLen : Nat} {canonHandle64 senderSalt32 : Bytes}
+def originHostDigest (origin : WebOrigin) := hash32 "DRGPONB/ORIGIN/v2" origin.encode
+
+def tagDigest32 (tag : Tag) (gate incarnation : Nat) (ctDaDigest noteCm : Bytes) :=
+  hash32 "DRGPONB/TAG/v2" (tag.bytes ++ le 32 gate ++ le 8 incarnation ++ ctDaDigest ++ noteCm)
+
+theorem tag_wire_length (tag : Tag) : tag.bytes.length = 41 := by
+  simp only [Tag.bytes, List.length_append, le_length]
+  rfl
+
+def claimPolicyPreimage (origin : WebOrigin) (nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) : Bytes :=
+  claimPolicyTagBytes ++ originHostDigest origin ++ le 8 nameLen ++ canonHandle64 ++ senderSalt32
+
+theorem claimPolicyPreimage_length {origin : WebOrigin} {nameLen : Nat} {canonHandle64 senderSalt32 : Bytes}
     (hh : canonHandle64.length = 64) (hs : senderSalt32.length = 32) :
-    (claimPolicyPreimage originCode nameLen canonHandle64 senderSalt32).length = 129 ∧ 129 ≤ 135 := by
+    (claimPolicyPreimage origin nameLen canonHandle64 senderSalt32).length = 153 := by
   have hTag : claimPolicyTagBytes.length = 17 := by decide
-  simp [claimPolicyPreimage, hTag, le_length, hh, hs]
+  simp [claimPolicyPreimage, originHostDigest, hash32, turboShake256List_length, hTag, le_length, hh, hs]
 
-theorem claimPolicyPreimage_inj {o₁ o₂ l₁ l₂ : Nat} {h₁ h₂ s₁ s₂ : Bytes}
-    (ho₁ : o₁ < 256 ^ 8) (ho₂ : o₂ < 256 ^ 8)
+/-- Framing recovers the full digest. Recovering a host from it would additionally
+require binding of the hash. -/
+theorem claimPolicyPreimage_inj {o₁ o₂ : WebOrigin} {l₁ l₂ : Nat} {h₁ h₂ s₁ s₂ : Bytes}
     (hl₁ : l₁ < 256 ^ 8) (hl₂ : l₂ < 256 ^ 8)
     (hh₁ : h₁.length = 64) (hh₂ : h₂.length = 64)
     (hs₁ : s₁.length = 32) (hs₂ : s₂.length = 32)
     (heq : claimPolicyPreimage o₁ l₁ h₁ s₁ = claimPolicyPreimage o₂ l₂ h₂ s₂) :
-    o₁ = o₂ ∧ l₁ = l₂ ∧ h₁ = h₂ ∧ s₁ = s₂ := by
+    originHostDigest o₁ = originHostDigest o₂ ∧ l₁ = l₂ ∧ h₁ = h₂ ∧ s₁ = s₂ := by
   simp only [claimPolicyPreimage] at heq
   obtain ⟨heq123, eqS⟩ := List.append_inj' heq (by rw [hs₁, hs₂])
   obtain ⟨heq12, eqH⟩ := List.append_inj' heq123 (by rw [hh₁, hh₂])
   obtain ⟨heq1, eqL⟩ := List.append_inj' heq12 (by rw [le_length, le_length])
   obtain ⟨-, eqO⟩ := List.append_inj heq1 rfl
-  exact ⟨le_inj _ _ _ ho₁ ho₂ eqO, le_inj _ _ _ hl₁ hl₂ eqL, eqH, eqS⟩
+  exact ⟨eqO, le_inj _ _ _ hl₁ hl₂ eqL, eqH, eqS⟩
 
-/-- Concrete 1-block 50-byte (`Digest50`) `claimPolicyCommit`:
-`TurboSHAKE256("DRGPONB/POLICY/v2" ‖ le8(originCode) ‖ le8(L) ‖ canonHandle64 ‖ senderSalt32, 0x1F)[0..50]`. -/
-def claimPolicyCommit50 (originCode nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) : Bytes :=
-  Dsig.Emit.turboShake256List (claimPolicyPreimage originCode nameLen canonHandle64 senderSalt32) 0x1f 50
+def claimPolicyCommit50 (origin : WebOrigin) (nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) : Bytes :=
+  Dsig.Emit.turboShake256List (claimPolicyPreimage origin nameLen canonHandle64 senderSalt32) 0x1f 50
 
-theorem claimPolicyCommit50_length (originCode nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) :
-    (claimPolicyCommit50 originCode nameLen canonHandle64 senderSalt32).length = 50 :=
+theorem claimPolicyCommit50_length (origin : WebOrigin) (nameLen : Nat) (canonHandle64 senderSalt32 : Bytes) :
+    (claimPolicyCommit50 origin nameLen canonHandle64 senderSalt32).length = 50 :=
   turboShake256List_length _ _ 50
 
-/-- Single-block (`103 B ≤ 135 B`) `Mode E` claim nullifier matching `ObliviousNamingCircuits.deriveClaimNullifier`:
-`TurboSHAKE256("DRGPONB/NF/v2" ‖ le8(slotTag) ‖ claimPolicyCommit50 ‖ ekRDigest32, 0x1F)[0..32]`. -/
-def claimNullifier32 (slotTag : Nat) (policyCommit50 ekRDigest32 : Bytes) : Bytes :=
-  Dsig.Emit.turboShake256List (claimNfTagBytes ++ le 8 slotTag ++ policyCommit50 ++ ekRDigest32) 0x1f 32
+def claimNullifier32 (tagDigest policyCommit50 : Bytes) : Bytes :=
+  Dsig.Emit.turboShake256List (claimNfTagBytes ++ tagDigest ++ policyCommit50) 0x1f 32
 
-theorem claimNullifier32_length (slotTag : Nat) (policyCommit50 ekRDigest32 : Bytes) :
-    (claimNullifier32 slotTag policyCommit50 ekRDigest32).length = 32 :=
+theorem claimNullifier32_length (tagDigest policyCommit50 : Bytes) :
+    (claimNullifier32 tagDigest policyCommit50).length = 32 :=
   turboShake256List_length _ _ 32
+
+def claimFact32 (origin : WebOrigin) (len : Nat) (handle salt nf pin ekDigest : Bytes) :=
+  let dest := hash32 "DRGPONB/DEST/v2" (nf ++ pin ++ ekDigest)
+  hash32 "DRGPONB/FACT/v2" (originHostDigest origin ++ le 8 len ++ handle ++ salt ++ dest)
 
 /-- Number of committee signatures required at send time in `SilentPreOnboarding` (`0`, replacing
 `GateSlot::new`'s `N`-of-`N` send-time `SlotAssignment` signatures). -/
@@ -205,11 +176,11 @@ def sendCommitteeSignaturesRequired : Nat := 0
 /-- Public on-ledger anchor posted by Alice at send time: binds `(slotTau, claimPolicyCommit, ctDaDigest, noteCm)`
 with zero cleartext handle and zero committee signatures. -/
 structure PreOnboardOnChainAnchor (D : Type) (N : Type) where
-  slotTau : Nat
+  slotTau : Tag
   claimPolicyCommit : D
   ctDaDigest : Bytes
   noteCm : N
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Exact bitwise XOR on `Fin (2 ^ w)` for `pRHL` uniform sponge/RO salt masking. -/
 def finXor (w : Nat) (a b : Fin (2 ^ w)) : Fin (2 ^ w) :=
@@ -226,7 +197,7 @@ for target `(origin, handle)`: models `H50("DRGPONB/POLICY/v2" ‖ origin ‖ ha
 random-oracle / PRF-masked sponge model as `targetTag(origin, handle) ⊕ KDF(senderSalt)` paired with a hiding
 `DRGPOOL5` note commitment `commitNote(noteVal, noteRand)`. -/
 def realPreOnboardSendAnchorDist {Target NoteCm : Type} (w nNote : Nat)
-    (slotTau : Nat) (ctDaDigest : Bytes)
+    (slotTau : Tag) (ctDaDigest : Bytes)
     (targetTag : Target → Fin (2 ^ w))
     (commitNote : Nat → Fin nNote → NoteCm)
     (target : Target) (noteVal : Nat) :
@@ -241,7 +212,7 @@ def realPreOnboardSendAnchorDist {Target NoteCm : Type} (w nNote : Nat)
 /-- Ideal handle-independent on-chain anchor distribution sampling a uniform `w`-bit policy commitment
 independent of `target`. -/
 def idealPreOnboardSendAnchorDist {NoteCm : Type} (w nNote : Nat)
-    (slotTau : Nat) (ctDaDigest : Bytes)
+    (slotTau : Tag) (ctDaDigest : Bytes)
     (commitNote : Nat → Fin nNote → NoteCm)
     (noteVal : Nat) :
     Dist (2 ^ w * nNote) (PreOnboardOnChainAnchor (Fin (2 ^ w)) NoteCm) :=
@@ -260,13 +231,13 @@ def idealPreOnboardSendAnchorDist {NoteCm : Type} (w nNote : Nat)
    and **exact `0` `pRHL` distinguishing distance** between any two target handles `target₁` and `target₂`
    before claim (`natAbsDiff = 0` for all distinguishers `D`). -/
 theorem silent_preonboard_zero_send_leak_pRHL {Target NoteCm : Type} (w nNote : Nat)
-    (slotTau : Nat) (ctDaDigest : Bytes)
+    (slotTau : Tag) (ctDaDigest : Bytes)
     (targetTag : Target → Fin (2 ^ w))
     (commitNote : Nat → Fin nNote → NoteCm)
     (target₁ target₂ : Target) (noteVal : Nat)
-    (originCode nameLen : Nat) (hh ss : Bytes) :
+    (origin : WebOrigin) (nameLen : Nat) (hh ss : Bytes) :
     sendCommitteeSignaturesRequired = 0 ∧
-    (claimPolicyCommit50 originCode nameLen hh ss).length = 50 ∧
+    (claimPolicyCommit50 origin nameLen hh ss).length = 50 ∧
     PrhlTriple (2 ^ w * nNote)
       (realPreOnboardSendAnchorDist w nNote slotTau ctDaDigest targetTag commitNote target₁ noteVal)
       (idealPreOnboardSendAnchorDist w nNote slotTau ctDaDigest commitNote noteVal)
@@ -314,7 +285,7 @@ theorem silent_preonboard_zero_send_leak_pRHL {Target NoteCm : Type} (w nNote : 
     intro u
     dsimp [realPreOnboardSendAnchorDist, π₁₂]
     simp only [finProdSplit_join, hXorSwap]
-  refine ⟨rfl, claimPolicyCommit50_length originCode nameLen hh ss,
+  refine ⟨rfl, claimPolicyCommit50_length origin nameLen hh ss,
     prhl_bijection_zero_loss N _ _ Eq π₁ hInj₁ hEq₁,
     prhl_bijection_zero_loss N _ _ Eq π₁₂ hInj₁₂ hEq₁₂, ?_⟩
   intro D
@@ -324,50 +295,56 @@ theorem silent_preonboard_zero_send_leak_pRHL {Target NoteCm : Type} (w nNote : 
 
 /-! ## 2. Approve-Time Incarnation Advance (`Rule 1`) vs. Post-Sweep Quiet-Stall Attack -/
 
-/-- Locked pre-onboarding escrow record on the ledger board. -/
+/-- All fields belong to the lock, including the sender's refund address
+and the first ledger slot at which only a refund is possible for a pending lock. -/
 structure LockedPreOnboardEscrow where
   escrowId : Nat
   gateKey : Nat
   incarnation : Nat
-  slotTau : Nat
+  slotTau : Tag
   claimPolicyCommit : Bytes
+  ctDaDigest : Bytes
+  noteCm : Bytes
   value : Nat
+  sender : Nat
+  expiresAt : Option Nat
   swept : Bool
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
-/-- Approved `Mode E` claim record binding `(gateKey, incarnation, slotTau, claimPolicyCommit)` to a
-single fresh recipient ML-KEM encapsulation key `ekR` (`Rule 1` + `Rule 4` retry anchor). -/
+def LockedPreOnboardEscrow.expired (e : LockedPreOnboardEscrow) (now : Nat) : Bool :=
+  e.expiresAt.any fun deadline => decide (deadline ≤ now)
+
+def LockedPreOnboardEscrow.nullifier (e : LockedPreOnboardEscrow) : Bytes :=
+  claimNullifier32 (tagDigest32 e.slotTau e.gateKey e.incarnation e.ctDaDigest e.noteCm)
+    e.claimPolicyCommit
+
 structure ApprovedModeEClaim where
   claimId : Nat
-  escrowId : Nat
-  gateKey : Nat
-  incarnation : Nat
-  slotTau : Nat
-  claimPolicyCommit : Bytes
+  escrow : LockedPreOnboardEscrow
   ekR : Bytes
   retryAttempt : Nat
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
-/-- Ledger board state tracking per-gate incarnation counters (`nextInc`), consumed slots, escrows,
-and approved `Mode E` claims. -/
+/-- The ledger supplies the clock and the proof and notary verifier. -/
 structure PreOnboardBoardState where
-  nextInc : Nat → Nat
-  consumedSlots : List Nat
+  nextInc : Nat × Tag → Nat
+  consumedSlots : List Tag
   escrows : List LockedPreOnboardEscrow
   approvedClaims : List ApprovedModeEClaim
+  refunds : List (Nat × Nat)
+  now : Nat
+  accepts : LockedPreOnboardEscrow → Bytes → Bool
 
-def updInc (f : Nat → Nat) (g v : Nat) : Nat → Nat :=
+def updInc (f : Nat × Tag → Nat) (g : Nat × Tag) (v : Nat) :=
   fun x => if x = g then v else f x
 
-/-- Actions on the pre-onboarding board. `zkClaimValid` abstracts the in-circuit ZK check of
-`(claimPolicyCommit, PqTlsnFact, ekR)` so transitions depend on the boolean design switch
-`rule1ApproveAdvance`. -/
 inductive BoardAction where
-  | lockEscrow (escrowId gateKey incarnation slotTau : Nat) (policyCommit : Bytes) (value : Nat)
-  | approveModeEClaim (claimId escrowId : Nat) (ekR : Bytes) (zkValid : Bool)
+  | lockEscrow (e : LockedPreOnboardEscrow)
+  | approveModeEClaim (claimId escrowId : Nat) (ekR : Bytes)
   | retryApprovedClaim (claimId : Nat)
   | sweepEscrow (claimId : Nat)
-  deriving DecidableEq, Repr
+  | advanceClock (slot : Nat)
+  | refundExpired (escrowId : Nat)
 
 def findEscrow (es : List LockedPreOnboardEscrow) (eid : Nat) : Option LockedPreOnboardEscrow :=
   es.find? fun e => e.escrowId == eid
@@ -381,71 +358,64 @@ def markEscrowSwept (es : List LockedPreOnboardEscrow) (eid : Nat) : List Locked
 def bumpClaimRetry (cs : List ApprovedModeEClaim) (cid : Nat) : List ApprovedModeEClaim :=
   cs.map fun c => if c.claimId == cid then { c with retryAttempt := c.retryAttempt + 1 } else c
 
-/-- Board step parameterized by `rule1ApproveAdvance`:
-* `true` (`Rule 1` shipped): `nextInc gateKey` advances to `incarnation + 1` and `slotTau` enters
-  `consumedSlots` **immediately at `approveModeEClaim`**, before any seat seals its `pqtr_sched` seed.
-* `false` (broken post-sweep advance): `nextInc gateKey` and `consumedSlots` advance only at
-  `sweepEscrow`, enabling the private-reconstruction quiet-stall attack! -/
-def boardStep (rule1ApproveAdvance : Bool) (st : PreOnboardBoardState) (act : BoardAction) :
+def reserve (st : PreOnboardBoardState) (e : LockedPreOnboardEscrow) : PreOnboardBoardState :=
+  { st with
+    nextInc := updInc st.nextInc (e.gateKey, e.slotTau) (st.nextInc (e.gateKey, e.slotTau) + 1)
+    consumedSlots := e.slotTau :: st.consumedSlots }
+
+/-- Only the approved slot advances. Approval permanently excludes refund, even if
+delivery is delayed beyond expiry. A refund closes the lock and credits its original sender. -/
+def boardStep (rule1 : Bool) (st : PreOnboardBoardState) (act : BoardAction) :
     Option PreOnboardBoardState :=
   match act with
-  | .lockEscrow eid g inc tau pol val =>
-    if (findEscrow st.escrows eid).isNone &&
-       inc == st.nextInc g &&
-       !st.consumedSlots.contains tau &&
-       !(st.escrows.any fun e => e.slotTau == tau) then
-      some { st with escrows := ⟨eid, g, inc, tau, pol, val, false⟩ :: st.escrows }
+  | .lockEscrow e =>
+    if !e.swept && !e.expired st.now &&
+       (findEscrow st.escrows e.escrowId).isNone &&
+       e.incarnation == st.nextInc (e.gateKey, e.slotTau) &&
+       !st.consumedSlots.contains e.slotTau &&
+       !(st.escrows.any fun old => old.slotTau == e.slotTau) then
+      some { st with escrows := e :: st.escrows }
     else none
-  | .approveModeEClaim cid eid ekR zkOk =>
+  | .approveModeEClaim cid eid ekR =>
     match findEscrow st.escrows eid with
     | none => none
     | some e =>
-      if zkOk && !e.swept &&
+      if !e.swept && !e.expired st.now && st.accepts e ekR &&
          (findClaim st.approvedClaims cid).isNone &&
-         !(st.approvedClaims.any fun c => c.escrowId == eid) &&
-         e.incarnation < st.nextInc e.gateKey + 1 &&
-         (if rule1ApproveAdvance then
-            e.incarnation == st.nextInc e.gateKey && !st.consumedSlots.contains e.slotTau
-          else true) then
-        let claim : ApprovedModeEClaim :=
-          ⟨cid, eid, e.gateKey, e.incarnation, e.slotTau, e.claimPolicyCommit, ekR, 1⟩
-        if rule1ApproveAdvance then
-          some { st with
-            nextInc := updInc st.nextInc e.gateKey (e.incarnation + 1)
-            consumedSlots := e.slotTau :: st.consumedSlots
-            approvedClaims := claim :: st.approvedClaims }
-        else
-          some { st with approvedClaims := claim :: st.approvedClaims }
+         !(st.approvedClaims.any fun c => c.escrow.escrowId == eid) &&
+         e.incarnation == st.nextInc (e.gateKey, e.slotTau) &&
+         !st.consumedSlots.contains e.slotTau then
+        some { (if rule1 then reserve st e else st) with
+          approvedClaims := ⟨cid, e, ekR, 1⟩ :: st.approvedClaims }
       else none
   | .retryApprovedClaim cid =>
     match findClaim st.approvedClaims cid with
     | none => none
     | some c =>
-      match findEscrow st.escrows c.escrowId with
-      | some e =>
-        if !e.swept then
-          some { st with approvedClaims := bumpClaimRetry st.approvedClaims cid }
-        else none
-      | none => none
+      if findEscrow st.escrows c.escrow.escrowId = some c.escrow ∧ c.escrow.swept = false then
+        some { st with approvedClaims := bumpClaimRetry st.approvedClaims cid }
+      else none
   | .sweepEscrow cid =>
     match findClaim st.approvedClaims cid with
     | none => none
     | some c =>
-      match findEscrow st.escrows c.escrowId with
-      | some e =>
-        if !e.swept then
-          let nextI := if rule1ApproveAdvance then st.nextInc
-                       else updInc st.nextInc e.gateKey (max (st.nextInc e.gateKey) (e.incarnation + 1))
-          let nextS := if rule1ApproveAdvance then st.consumedSlots
-                       else e.slotTau :: st.consumedSlots
-          some { st with
-            nextInc := nextI
-            consumedSlots := nextS
-            escrows := markEscrowSwept st.escrows c.escrowId }
-        else none
-      | none => none
+      if findEscrow st.escrows c.escrow.escrowId = some c.escrow ∧ c.escrow.swept = false then
+        some { (if rule1 then st else reserve st c.escrow) with
+          escrows := markEscrowSwept st.escrows c.escrow.escrowId }
+      else none
+  | .advanceClock n => if st.now ≤ n then some { st with now := n } else none
+  | .refundExpired eid =>
+    match findEscrow st.escrows eid with
+    | none => none
+    | some e =>
+      if !e.swept && e.expired st.now &&
+         !(st.approvedClaims.any fun c => c.escrow.escrowId == eid) &&
+         !st.consumedSlots.contains e.slotTau then
+        some { (reserve st e) with
+          escrows := markEscrowSwept st.escrows eid
+          refunds := (e.sender, e.value) :: st.refunds }
+      else none
 
-/-- Multi-step reflexively-transitively closed runs of `boardStep`. -/
 inductive BoardRuns (rule1 : Bool) : PreOnboardBoardState → PreOnboardBoardState → Prop where
   | refl (s : PreOnboardBoardState) : BoardRuns rule1 s s
   | step {s t u : PreOnboardBoardState} (act : BoardAction) :
@@ -454,61 +424,13 @@ inductive BoardRuns (rule1 : Bool) : PreOnboardBoardState → PreOnboardBoardSta
 theorem boardStep_true_mono {s t : PreOnboardBoardState} {act : BoardAction}
     (h : boardStep true s act = some t) :
     (∀ g, s.nextInc g ≤ t.nextInc g) ∧ (∀ tau, tau ∈ s.consumedSlots → tau ∈ t.consumedSlots) := by
-  cases act with
-  | lockEscrow eid g inc tau pol val =>
-    simp only [boardStep] at h
-    split at h
-    · cases h; exact ⟨fun _ => Nat.le_refl _, fun _ h => h⟩
-    · cases h
-  | approveModeEClaim cid eid ekR zkOk =>
-    simp only [boardStep] at h
-    cases he : findEscrow s.escrows eid with
-    | none => rw [he] at h; cases h
-    | some e =>
-      rw [he] at h
-      simp only [↓reduceIte] at h
-      split at h
-      · rename_i hcond
-        cases h
-        simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-        have hinc : e.incarnation = s.nextInc e.gateKey := hcond.2.1
-        refine ⟨fun g => ?_, fun tau htau => List.mem_cons_of_mem _ htau⟩
-        dsimp only
-        unfold updInc
-        split
-        · rename_i hg; subst hg; omega
-        · exact Nat.le_refl _
-      · cases h
-  | retryApprovedClaim cid =>
-    simp only [boardStep] at h
-    cases hc : findClaim s.approvedClaims cid with
-    | none => rw [hc] at h; cases h
-    | some c =>
-      rw [hc] at h
-      dsimp only at h
-      cases he : findEscrow s.escrows c.escrowId with
-      | none => rw [he] at h; cases h
-      | some e =>
-        rw [he] at h
-        dsimp only at h
-        split at h
-        · cases h; exact ⟨fun _ => Nat.le_refl _, fun _ h => h⟩
-        · cases h
-  | sweepEscrow cid =>
-    simp only [boardStep] at h
-    cases hc : findClaim s.approvedClaims cid with
-    | none => rw [hc] at h; cases h
-    | some c =>
-      rw [hc] at h
-      dsimp only at h
-      cases he : findEscrow s.escrows c.escrowId with
-      | none => rw [he] at h; cases h
-      | some e =>
-        rw [he] at h
-        dsimp only at h
-        split at h
-        · cases h; exact ⟨fun _ => Nat.le_refl _, fun _ h => h⟩
-        · cases h
+  cases act <;> simp only [boardStep, ↓reduceIte] at h <;>
+    repeat' first | split at h | cases h
+  all_goals first
+    | exact ⟨fun _ => Nat.le_refl _, fun _ hm => hm⟩
+    | refine ⟨fun g => ?_, fun _ hm => List.mem_cons_of_mem _ hm⟩
+      simp only [reserve, updInc]
+      split <;> simp_all
 
 theorem boardRuns_true_mono {s u : PreOnboardBoardState} (r : BoardRuns true s u) :
     (∀ g, s.nextInc g ≤ u.nextInc g) ∧ (∀ tau, tau ∈ s.consumedSlots → tau ∈ u.consumedSlots) := by
@@ -518,27 +440,21 @@ theorem boardRuns_true_mono {s u : PreOnboardBoardState} (r : BoardRuns true s u
     obtain ⟨m1, m2⟩ := boardStep_true_mono hs
     exact ⟨fun g => Nat.le_trans (m1 g) (ih.1 g), fun tau ht => ih.2 tau (m2 tau ht)⟩
 
-/-- **`rule1_approve_time_incarnation_blocks_quiet_stall` [Mechanized]:**
-Under `Rule 1` (`rule1ApproveAdvance = true`), as soon as `approveModeEClaim` succeeds for an escrow
-at `(e.gateKey, e.incarnation, e.slotTau)`:
-1. `e.incarnation < u.nextInc e.gateKey` and `e.slotTau ∈ u.consumedSlots` hold in **every** future
-   reachable state `u` (`BoardRuns true t u`) — even if the claimant reconstructs the `t` shares
-   off-chain and **never** calls `sweepEscrow` (quiet stall);
-2. Every subsequent attempt to lock a new escrow at `(e.gateKey, e.incarnation)` OR on `e.slotTau`
-   is deterministically refused (`= none`);
-3. Paid delivery retries (`retryApprovedClaim cid`, `Rule 4`) on the approved claim succeed while
-   unswept without advancing `nextInc` a second time. -/
+/-- A withheld sweep cannot reopen this tag. Every sibling counter, its consumption
+status and the pending escrows are unchanged at approval. -/
 theorem rule1_approve_time_incarnation_blocks_quiet_stall
     {s t u : PreOnboardBoardState} {cid eid : Nat} {ekR : Bytes} {e : LockedPreOnboardEscrow}
     (he : findEscrow s.escrows eid = some e)
-    (hApp : boardStep true s (.approveModeEClaim cid eid ekR true) = some t)
+    (hApp : boardStep true s (.approveModeEClaim cid eid ekR) = some t)
     (hRun : BoardRuns true t u) :
-    e.incarnation < u.nextInc e.gateKey ∧
+    e.incarnation < u.nextInc (e.gateKey, e.slotTau) ∧
     e.slotTau ∈ u.consumedSlots ∧
-    (∀ eid2 tau2 pol2 val2,
-      boardStep true u (.lockEscrow eid2 e.gateKey e.incarnation tau2 pol2 val2) = none) ∧
-    (∀ eid2 g2 inc2 pol2 val2,
-      boardStep true u (.lockEscrow eid2 g2 inc2 e.slotTau pol2 val2) = none) ∧
+    (∀ other : LockedPreOnboardEscrow, other.slotTau = e.slotTau →
+      boardStep true u (.lockEscrow other) = none) ∧
+    (∀ g tau, tau ≠ e.slotTau →
+      t.nextInc (g, tau) = s.nextInc (g, tau) ∧
+      (tau ∈ t.consumedSlots ↔ tau ∈ s.consumedSlots)) ∧
+    t.escrows = s.escrows ∧
     (∃ tRetry, boardStep true t (.retryApprovedClaim cid) = some tRetry ∧
       tRetry.nextInc = t.nextInc) := by
   simp only [boardStep, he, ↓reduceIte] at hApp
@@ -546,222 +462,219 @@ theorem rule1_approve_time_incarnation_blocks_quiet_stall
   · rename_i hcond
     cases hApp
     simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hcond
-    have hUnswept : e.swept = false := hcond.1.1.1.1.2
+    have hUnswept : e.swept = false := hcond.1.1.1.1.1.1
+    have hInc := hcond.1.2
     obtain ⟨mInc, mSlot⟩ := boardRuns_true_mono hRun
-    have hIncT : updInc s.nextInc e.gateKey (e.incarnation + 1) e.gateKey = e.incarnation + 1 := by
-      simp [updInc]
-    have hLt : e.incarnation < u.nextInc e.gateKey := by
-      have hm := mInc e.gateKey
-      dsimp only at hm
-      rw [hIncT] at hm
-      omega
     have hMem : e.slotTau ∈ u.consumedSlots := mSlot e.slotTau List.mem_cons_self
-    refine ⟨hLt, hMem, ?_, ?_, ?_⟩
-    · intro eid2 tau2 pol2 val2
-      simp only [boardStep]
-      split
-      · rename_i hbad
-        simp only [Bool.and_eq_true, beq_iff_eq] at hbad
-        have : e.incarnation = u.nextInc e.gateKey := hbad.1.1.2
-        omega
-      · rfl
-    · intro eid2 g2 inc2 pol2 val2
-      simp only [boardStep]
-      split
-      · rename_i hbad
-        simp only [Bool.and_eq_true, Bool.not_eq_true'] at hbad
-        have hNot : u.consumedSlots.contains e.slotTau = false := hbad.1.2
-        have hYes : u.consumedSlots.contains e.slotTau = true := List.contains_iff_mem.2 hMem
-        rw [hYes] at hNot
-        cases hNot
-      · rfl
-    · let claim0 : ApprovedModeEClaim :=
-        ⟨cid, eid, e.gateKey, e.incarnation, e.slotTau, e.claimPolicyCommit, ekR, 1⟩
-      refine ⟨{
-        nextInc := updInc s.nextInc e.gateKey (e.incarnation + 1)
-        consumedSlots := e.slotTau :: s.consumedSlots
-        escrows := s.escrows
-        approvedClaims := bumpClaimRetry (claim0 :: s.approvedClaims) cid }, ?_, rfl⟩
-      simp only [claim0, boardStep, findClaim, List.find?_cons, beq_self_eq_true, he, hUnswept, Bool.not_false, ↓reduceIte]
+    refine ⟨?_, hMem, ?_, ?_, rfl, ?_⟩
+    · have hm := mInc (e.gateKey, e.slotTau)
+      simp only [reserve, updInc, ↓reduceIte] at hm
+      omega
+    · intro other eq
+      simp [boardStep, eq, hMem]
+    · intro g tau hne
+      simp [reserve, updInc, hne]
+    · have hid : e.escrowId = eid := by
+        unfold findEscrow at he
+        have h := List.find?_some he
+        simpa using h
+      simp [boardStep, findClaim, reserve, hid, he, hUnswept]
   · cases hApp
 
+theorem refund_expired_once_to_sender {s t : PreOnboardBoardState} {eid : Nat}
+    {e : LockedPreOnboardEscrow} (he : findEscrow s.escrows eid = some e)
+    (hr : boardStep true s (.refundExpired eid) = some t) :
+    e.expired s.now = true ∧ e.swept = false ∧ e.slotTau ∉ s.consumedSlots ∧
+    t.refunds = (e.sender, e.value) :: s.refunds ∧
+    boardStep true t (.refundExpired eid) = none := by
+  simp only [boardStep, he] at hr
+  split at hr
+  · rename_i h
+    cases hr
+    simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+    refine ⟨h.1.1.2, h.1.1.1, fun hm => Bool.false_ne_true (h.2.symm.trans
+      (List.contains_iff_mem.2 hm)), rfl, ?_⟩
+    simp only [boardStep]
+    split
+    · rfl
+    · rename_i e' hf
+      have hm := List.mem_of_find?_eq_some hf
+      have hk := List.find?_some hf
+      obtain ⟨x, _, hx⟩ := List.mem_map.mp hm
+      subst e'
+      by_cases eq : x.escrowId == eid
+      · simp [eq]
+      · simp [eq] at hk
+  · cases hr
+
+/-- Example fixture only. Real transitions receive the ledger verifier. -/
 def emptyBoard : PreOnboardBoardState :=
-  { nextInc := fun _ => 0, consumedSlots := [], escrows := [], approvedClaims := [] }
+  ⟨fun _ => 0, [], [], [], [], 0, fun _ _ => true⟩
 
-/-- Quiet-stall trace on `boardStep rule1`:
-1. Sender 1 locks escrow 10 at `(gate = 7, inc = 0, slotTau = 100)`;
-2. Corrupt claimant gets `approveModeEClaim` (`claimId = 1`) at `inc = 0` (reconstructing `t` seeds
-   privately off-chain) and **withholds `sweepEscrow 1`**;
-3. Victim Sender 2 queries `nextInc 7` (`= 0` without `Rule 1`!) and locks escrow 20 at `(gate = 7, inc = 0, slotTau = 101)`. -/
-def quietStallTrace (rule1 : Bool) : Option PreOnboardBoardState :=
-  (boardStep rule1 emptyBoard (.lockEscrow 10 7 0 100 [0xAA] 50)).bind fun s1 =>
-  (boardStep rule1 s1 (.approveModeEClaim 1 10 [0xE1] true)).bind fun s2 =>
-    boardStep rule1 s2 (.lockEscrow 20 7 0 101 [0xAA] 500)
+def exampleLock (id lane : Nat) : LockedPreOnboardEscrow :=
+  ⟨id, 7, 0, ⟨0, 42, 7, lane, 0⟩, [0xaa], [0xbb], [0xcc], 50, 23, some 10, false⟩
 
-/-- **`#tooth tooth_post_sweep_incarnation_allows_quiet_stall` [Mechanized]:**
-Without `Rule 1` (`rule1ApproveAdvance = false`), withholding `sweepEscrow` leaves incarnation `0` open
-so a second deposit locks onto compromised incarnation `0` (`isSome = true`); with `Rule 1`
-(`rule1ApproveAdvance = true`), the exact same quiet-stall trace is refused (`isNone = true`). -/
+def quietStallTrace (rule1 : Bool) : Bool :=
+  let e := exampleLock 10 100
+  let after := (boardStep rule1 emptyBoard (.lockEscrow e)).bind fun s =>
+    boardStep rule1 s (.approveModeEClaim 1 10 [0xe1])
+  after.any fun s => s.nextInc (e.gateKey, e.slotTau) == 0
+
 #tooth tooth_post_sweep_incarnation_allows_quiet_stall :
-    (quietStallTrace false).isSome = true ∧
-    (quietStallTrace true).isNone = true := by decide
+    quietStallTrace false = true ∧ quietStallTrace true = false := by decide
 
-/-! ## 3. Durable Leaf Puncture Before Share Emission (`Rule P`) -/
+def refundTrace : Option PreOnboardBoardState := do
+  let s ← boardStep true emptyBoard (.lockEscrow (exampleLock 10 100))
+  let s ← boardStep true s (.advanceClock 10)
+  boardStep true s (.refundExpired 10)
 
-/-- Per-seat durable write-ahead log (`FsBeltWal` + `pqtr_sched::Master::puncture`) state.
-`liveSlots` are the unpunctured GGM leaves still held in memory; `puncturedWal` is persisted to disk
-before any sealed share bytes leave the seat; `emitted` logs `(slotTau, claimPolicyCommit)` pairs
-that left the seat. -/
+theorem refund_goes_to_sender_at_expiry :
+    refundTrace.map (·.refunds) = some [(23, 50)] := by decide
+
+def siblingTrace : Option PreOnboardBoardState := do
+  let s ← boardStep true emptyBoard (.lockEscrow (exampleLock 10 100))
+  let s ← boardStep true s (.lockEscrow (exampleLock 20 101))
+  let s ← boardStep true s (.approveModeEClaim 1 10 [0xe1])
+  boardStep true s (.approveModeEClaim 2 20 [0xe2])
+
+theorem sibling_locks_both_claimable : siblingTrace.isSome = true := by decide
+
+/-! ## 3. Durable leaf puncture and idempotent delivery
+
+The authenticated ledger is the verifier's input. A certificate must agree with
+both lookups. Retry counts are delivery metadata and never select a different key.
+A checkpoint models an atomic durable write of both the puncture and sealed packet.
+-/
+
+structure ApprovedClaimCertificate where
+  claimId : Nat
+  escrow : LockedPreOnboardEscrow
+  ekR : Bytes
+  deriving DecidableEq
+
+def ApprovedClaimCertificate.valid (c : ApprovedClaimCertificate) (b : PreOnboardBoardState) : Bool :=
+  let e := c.escrow
+  b.escrows.find? (fun x => x.slotTau == e.slotTau) == some e &&
+    !e.swept && b.consumedSlots.contains e.slotTau &&
+    b.accepts e c.ekR &&
+    (findClaim b.approvedClaims c.claimId).any fun a => a.escrow == e && a.ekR == c.ekR
+
 structure SilentPreOnboardSeatState where
-  seatIdx : Nat
-  liveSlots : List Nat
-  puncturedWal : List Nat
-  emitted : List (Nat × Bytes)
-  deriving DecidableEq, Repr
+  live : Tag → Bool
+  wal : Tag → Option (ApprovedClaimCertificate × Bytes)
 
-/-- Seat share-emission transition parameterized by `rulePPuncture`:
-* `true` (`Rule P` shipped): verifies `slotTau ∈ liveSlots`, `slotTau ∉ puncturedWal`, and `zkValid`,
-  then **durably persists `slotTau` into `puncturedWal` and erases `slotTau` from `liveSlots`** before
-  emitting the share for `(slotTau, claimPolicyCommit)`.
-* `false` (unpunctured slot reuse bug): deduplicates only `(slotTau, claimPolicyCommit)` without
-  puncturing `slotTau` across distinct policies! -/
-def seatEmitModeEShare (rulePPuncture : Bool) (st : SilentPreOnboardSeatState)
-    (slotTau : Nat) (claimPolicyCommit : Bytes) (zkValid : Bool) :
-    Option SilentPreOnboardSeatState :=
-  if !zkValid || !st.liveSlots.contains slotTau then
-    none
-  else if rulePPuncture then
-    if st.puncturedWal.contains slotTau then
-      none
-    else
-      some { st with
-        liveSlots := st.liveSlots.filter (· != slotTau)
-        puncturedWal := slotTau :: st.puncturedWal
-        emitted := (slotTau, claimPolicyCommit) :: st.emitted }
-  else
-    if st.emitted.contains (slotTau, claimPolicyCommit) then
-      none
-    else
-      some { st with emitted := (slotTau, claimPolicyCommit) :: st.emitted }
+/-- No key derivation occurs on the cache path. The candidate sealed packet
+is computed only on a cache miss, before the single durable state change. -/
+def seatEmitModeEShare (st : SilentPreOnboardSeatState) (b : PreOnboardBoardState)
+    (c : ApprovedClaimCertificate) (makePacket : ApprovedClaimCertificate → Bytes) :
+    Option (SilentPreOnboardSeatState × Bytes) :=
+  let tag := c.escrow.slotTau
+  if c.valid b then
+    match st.wal tag with
+    | some (old, packet) => if old = c then some (st, packet) else none
+    | none =>
+      if st.live tag then
+        let packet := makePacket c
+        some (⟨fun t => if t = tag then false else st.live t,
+               fun t => if t = tag then some (c, packet) else st.wal t⟩, packet)
+      else none
+  else none
 
-inductive SeatRuns (ruleP : Bool) : SilentPreOnboardSeatState → SilentPreOnboardSeatState → Prop where
-  | refl (s : SilentPreOnboardSeatState) : SeatRuns ruleP s s
-  | emit {s t u : SilentPreOnboardSeatState} (tau : Nat) (pol : Bytes) (zkOk : Bool) :
-      seatEmitModeEShare ruleP s tau pol zkOk = some t →
-      SeatRuns ruleP t u →
-      SeatRuns ruleP s u
+theorem seat_requires_approved_lock {s t : SilentPreOnboardSeatState} {b : PreOnboardBoardState}
+    {c : ApprovedClaimCertificate} {makePacket : ApprovedClaimCertificate → Bytes} {p : Bytes}
+    (hs : seatEmitModeEShare s b c makePacket = some (t, p)) :
+    b.escrows.find? (fun x => x.slotTau == c.escrow.slotTau) = some c.escrow ∧
+    b.accepts c.escrow c.ekR = true ∧
+    ∃ a, findClaim b.approvedClaims c.claimId = some a ∧ a.escrow = c.escrow ∧ a.ekR = c.ekR := by
+  have hv : c.valid b = true := by
+    cases h : c.valid b with
+    | true => rfl
+    | false => simp [seatEmitModeEShare, h] at hs
+  simp only [ApprovedClaimCertificate.valid, Bool.and_eq_true, beq_iff_eq] at hv
+  refine ⟨hv.1.1.1.1, hv.1.2, ?_⟩
+  cases he : findClaim b.approvedClaims c.claimId with
+  | none => simp [he] at hv
+  | some a =>
+    refine ⟨a, rfl, ?_⟩
+    simpa [he] using hv.2
 
-/-- Seat WAL invariant maintained under `Rule P`:
-1. Every emitted `(tau, pol)` has `tau ∈ puncturedWal`;
-2. Every `tau ∈ puncturedWal` has been erased from `liveSlots` (`tau ∉ liveSlots`);
-3. `emitted` contains at most one entry per `slotTau` (`(emitted.map Prod.fst).Nodup`). -/
-structure SeatWalInv (st : SilentPreOnboardSeatState) : Prop where
-  emittedInWal : ∀ p ∈ st.emitted, p.1 ∈ st.puncturedWal
-  walErasedFromLive : ∀ tau ∈ st.puncturedWal, tau ∉ st.liveSlots
-  uniqueSlotEmission : (st.emitted.map Prod.fst).Nodup
+def SeatWalInv (s : SilentPreOnboardSeatState) : Prop :=
+  ∀ tag c p, s.wal tag = some (c, p) → s.live tag = false
 
-theorem seatEmit_true_preserves_inv {s t : SilentPreOnboardSeatState} {tau : Nat} {pol : Bytes} {zkOk : Bool}
-    (hInv : SeatWalInv s) (hStep : seatEmitModeEShare true s tau pol zkOk = some t) :
-    SeatWalInv t := by
-  unfold seatEmitModeEShare at hStep
-  split at hStep
-  · cases hStep
-  · simp only [↓reduceIte] at hStep
-    split at hStep
-    · cases hStep
-    · rename_i hNotInWal
-      cases hStep
-      have hTauNotWal : tau ∉ s.puncturedWal := fun hm =>
-        hNotInWal (List.contains_iff_mem.2 hm)
-      have hTauNotEmitted : tau ∉ s.emitted.map Prod.fst := by
-        intro hm
-        obtain ⟨p, hp, hfst⟩ := List.mem_map.1 hm
-        rw [← hfst] at hTauNotWal
-        exact hTauNotWal (hInv.emittedInWal p hp)
-      refine ⟨?_, ?_, List.nodup_cons.2 ⟨hTauNotEmitted, hInv.uniqueSlotEmission⟩⟩
-      · intro p hp
-        rcases List.mem_cons.1 hp with rfl | hp
-        · exact List.mem_cons_self
-        · exact List.mem_cons_of_mem _ (hInv.emittedInWal p hp)
-      · intro x hx hLive
-        obtain ⟨hInOld, hNeq⟩ := List.mem_filter.1 hLive
-        simp only [bne_iff_ne] at hNeq
-        rcases List.mem_cons.1 hx with rfl | hx
-        · exact hNeq rfl
-        · exact hInv.walErasedFromLive x hx hInOld
+theorem seatEmit_true_preserves_inv {s t : SilentPreOnboardSeatState} {b : PreOnboardBoardState}
+    {c : ApprovedClaimCertificate} {makePacket : ApprovedClaimCertificate → Bytes} {p : Bytes}
+    (hi : SeatWalInv s) (hs : seatEmitModeEShare s b c makePacket = some (t, p)) :
+    SeatWalInv t ∧ t.wal c.escrow.slotTau = some (c, p) ∧
+      ∀ tag, s.wal tag ≠ none → t.wal tag = s.wal tag := by
+  simp only [seatEmitModeEShare] at hs
+  split at hs
+  · split at hs
+    · rename_i old packet hw
+      split at hs
+      · rename_i eq
+        subst old
+        cases hs
+        exact ⟨hi, hw, fun _ _ => rfl⟩
+      · cases hs
+    · rename_i hw
+      split at hs
+      · cases hs
+        refine ⟨?_, by simp, ?_⟩
+        · intro tag d q h
+          by_cases eq : tag = c.escrow.slotTau
+          · simp [eq]
+          · exact (by simpa [eq] using hi tag d q (by simpa [eq] using h))
+        · intro tag hn
+          have hne : tag ≠ c.escrow.slotTau := fun eq => hn (eq ▸ hw)
+          simp [hne]
+      · cases hs
+  · cases hs
 
-theorem seatRuns_true_preserves_inv {s u : SilentPreOnboardSeatState}
-    (hInv : SeatWalInv s) (hRun : SeatRuns true s u) : SeatWalInv u := by
-  induction hRun with
-  | refl => exact hInv
-  | emit _ _ _ hs _ ih => exact ih (seatEmit_true_preserves_inv hInv hs)
-
-theorem nodup_fst_unique_policy :
-    ∀ (l : List (Nat × Bytes)) {tau : Nat} {pol₁ pol₂ : Bytes},
-      (l.map Prod.fst).Nodup → (tau, pol₁) ∈ l → (tau, pol₂) ∈ l → pol₁ = pol₂
-  | [], _, _, _, _, h1, _ => by cases h1
-  | (t, p) :: rest, tau, pol₁, pol₂, hnd, h1, h2 => by
-    obtain ⟨hNotMem, hRestNd⟩ := List.nodup_cons.1 hnd
-    rcases List.mem_cons.1 h1 with hEq1 | hIn1
-    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq1
-      rcases List.mem_cons.1 h2 with hEq2 | hIn2
-      · exact (Prod.mk.inj hEq2).2.symm
-      · exfalso
-        exact hNotMem (List.mem_map.2 ⟨(tau, pol₂), hIn2, rfl⟩)
-    · rcases List.mem_cons.1 h2 with hEq2 | hIn2
-      · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq2
-        exfalso
-        exact hNotMem (List.mem_map.2 ⟨(tau, pol₁), hIn1, rfl⟩)
-      · exact nodup_fst_unique_policy rest hRestNd hIn1 hIn2
-
-/-- **`ruleP_puncture_prevents_cross_policy_slot_reuse` [Mechanized]:**
-Starting from any clean seat state (`emitted = []`, `puncturedWal = []`), along **every** `Rule P`
-execution (`SeatRuns true`):
-1. Any slot `tau` for which a share was emitted has been durably punctured (`tau ∈ u.puncturedWal`)
-   and erased from the seat's live GGM leaves (`tau ∉ u.liveSlots`);
-2. No seat ever emits shares for slot `tau` under two distinct `claimPolicyCommit`s (`pol₁ = pol₂`),
-   and any second `seatEmitModeEShare true u tau pol₂ true` returns `none`. -/
+/-- A committed packet remains deliverable byte-for-byte with any later retry
+counter. No competing approval, including another key for this policy, can use it. -/
 theorem ruleP_puncture_prevents_cross_policy_slot_reuse
-    (seatIdx : Nat) (initialSlots : List Nat) {u : SilentPreOnboardSeatState}
-    (hRun : SeatRuns true ⟨seatIdx, initialSlots, [], []⟩ u) :
-    (∀ tau pol, (tau, pol) ∈ u.emitted →
-      tau ∈ u.puncturedWal ∧ tau ∉ u.liveSlots ∧
-      ∀ pol₂, seatEmitModeEShare true u tau pol₂ true = none) ∧
-    (∀ tau pol₁ pol₂, (tau, pol₁) ∈ u.emitted → (tau, pol₂) ∈ u.emitted → pol₁ = pol₂) := by
-  have hInit : SeatWalInv ⟨seatIdx, initialSlots, [], []⟩ :=
-    ⟨(fun _ h => by cases h), (fun _ h => by cases h), List.nodup_nil⟩
-  have hInv := seatRuns_true_preserves_inv hInit hRun
-  refine ⟨fun tau pol hMem => ?_, fun tau pol₁ pol₂ h1 h2 =>
-    nodup_fst_unique_policy u.emitted hInv.uniqueSlotEmission h1 h2⟩
-  have hWal : tau ∈ u.puncturedWal := hInv.emittedInWal (tau, pol) hMem
-  have hNotLive : tau ∉ u.liveSlots := hInv.walErasedFromLive tau hWal
-  refine ⟨hWal, hNotLive, fun pol₂ => ?_⟩
-  unfold seatEmitModeEShare
-  have hLiveFalse : u.liveSlots.contains tau = false :=
-    Bool.eq_false_iff.2 fun hc => hNotLive (List.contains_iff_mem.1 hc)
-  rw [hLiveFalse]
-  simp
+    {s : SilentPreOnboardSeatState} {c : ApprovedClaimCertificate} {p : Bytes}
+    (hi : SeatWalInv s) (hw : s.wal c.escrow.slotTau = some (c, p))
+    (b : PreOnboardBoardState) (makePacket : ApprovedClaimCertificate → Bytes) :
+    s.live c.escrow.slotTau = false ∧
+    (c.valid b = true → seatEmitModeEShare s b c makePacket = some (s, p)) ∧
+    ∀ d : ApprovedClaimCertificate, d.escrow.slotTau = c.escrow.slotTau → d ≠ c →
+      seatEmitModeEShare s b d makePacket = none := by
+  refine ⟨hi _ _ _ hw, fun hv => by simp [seatEmitModeEShare, hv, hw], ?_⟩
+  intro d he hd
+  simp [seatEmitModeEShare, he, hw, Ne.symm hd]
 
-/-- Cross-policy slot-reuse check across a `(t = 2, N = 3)` committee on slot `tau = 7`:
-Alice's escrow binds `(tau = 7, policyAlice = [0xA1])`; Bob's escrow binds `(tau = 7, policyBob = [0xB2])`.
-Because `pqtr_sched` slot keys depend on `(member, tag = tau)` alone, `t = 2` releases for `tau = 7`
-obtained under `policyBob` reconstruct Alice's slot-`7` threshold key if seats emit for both! -/
-def crossPolicyReuseExperiment (ruleP : Bool) : Bool :=
-  let seats0 : List SilentPreOnboardSeatState :=
-    [⟨0, [7, 8], [], []⟩, ⟨1, [7, 8], [], []⟩, ⟨2, [7, 8], [], []⟩]
-  -- Honest claimant Alice claims `policyAlice = [0xA1]` at seats 0 and 1
-  let afterAlice := seats0.filterMap fun s => seatEmitModeEShare ruleP s 7 [0xA1] true
-  -- Attacker Bob claims `policyBob = [0xB2]` on the SAME slot `7` at those seats
-  let bobObtainedSeeds := (afterAlice.filterMap fun s => seatEmitModeEShare ruleP s 7 [0xB2] true).length
-  decide (2 ≤ bobObtainedSeeds)
+inductive SeatRuns : SilentPreOnboardSeatState → SilentPreOnboardSeatState → Prop where
+  | refl (s : SilentPreOnboardSeatState) : SeatRuns s s
+  | emit {s t u : SilentPreOnboardSeatState} {b : PreOnboardBoardState}
+      {c : ApprovedClaimCertificate} {f : ApprovedClaimCertificate → Bytes} {pkt : Bytes} :
+      seatEmitModeEShare s b c f = some (t, pkt) → SeatRuns t u → SeatRuns s u
 
-/-- **`#tooth tooth_unpunctured_slot_reuse_cross_decrypts` [Mechanized]:**
-Without `Rule P` (`ruleP = false`), Bob collects `2 ≥ t` valid slot-`7` `pqtr_sched` seeds under
-`policyBob ≠ policyAlice` and cross-decrypts Alice's slot-`7` ciphertext (`= true`); with `Rule P`
-(`ruleP = true`), durable leaf puncture refuses Bob at every seat (`= false`). -/
-#tooth tooth_unpunctured_slot_reuse_cross_decrypts :
-    crossPolicyReuseExperiment false = true ∧
-    crossPolicyReuseExperiment true = false := by decide
+/-- The first durable packet survives all later seat operations, including approvals
+at sibling slots. This also rules out switching recipients across board snapshots. -/
+theorem seatRuns_true_preserves_inv {s u : SilentPreOnboardSeatState}
+    (hi : SeatWalInv s) (hr : SeatRuns s u) :
+    SeatWalInv u ∧ ∀ tag, s.wal tag ≠ none → u.wal tag = s.wal tag := by
+  induction hr with
+  | refl => exact ⟨hi, fun _ _ => rfl⟩
+  | emit hs _ ih =>
+    obtain ⟨ht, _, hkeep⟩ := seatEmit_true_preserves_inv hi hs
+    obtain ⟨hu, hrest⟩ := ih ht
+    refine ⟨hu, fun tag hn => ?_⟩
+    exact (hrest tag (by rw [hkeep tag hn]; exact hn)).trans (hkeep tag hn)
+
+theorem cached_reply_after_any_run {s t u : SilentPreOnboardSeatState}
+    {b : PreOnboardBoardState} {c : ApprovedClaimCertificate}
+    {f : ApprovedClaimCertificate → Bytes} {pkt : Bytes}
+    (hi : SeatWalInv s) (hs : seatEmitModeEShare s b c f = some (t, pkt))
+    (hr : SeatRuns t u) (b' : PreOnboardBoardState) (f' : ApprovedClaimCertificate → Bytes) :
+    (c.valid b' = true → seatEmitModeEShare u b' c f' = some (u, pkt)) ∧
+    ∀ d : ApprovedClaimCertificate, d.escrow.slotTau = c.escrow.slotTau → d ≠ c →
+      seatEmitModeEShare u b' d f' = none := by
+  obtain ⟨ht, hw, _⟩ := seatEmit_true_preserves_inv hi hs
+  obtain ⟨hu, hkeep⟩ := seatRuns_true_preserves_inv ht hr
+  have hw' := (hkeep c.escrow.slotTau (by simp [hw])).trans hw
+  exact (ruleP_puncture_prevents_cross_policy_slot_reuse hu hw' b' f').2
 
 /-! ## 4. `Mode E` `ek_R`-Sealed Seed Release & Deterministic NIZK-Free `dk_R` Public Blame -/
 
@@ -812,6 +725,9 @@ structure ModeESealedShare where
   slotTag : Tag
   claimPolicyCommit : Bytes
   ekR : Bytes
+  commitment56 : Bytes
+  seatPkDigest : Bytes
+  claimNullifier : Bytes
   kemCt : Bytes
   sivTag : Bytes
   encBody : Bytes
@@ -819,21 +735,22 @@ structure ModeESealedShare where
   deriving DecidableEq
 
 /-- Domain-separated associated data & signed transcript of a `ModeESealedShare`. -/
-def ModeESealedShare.headerAd (seat : Nat) (slotTag : Tag) (pol ekR kemCt : Bytes) : Bytes :=
-  digest50 "DRGPONB/MODEE-HDR/v2" [le 4 seat, slotTag.bytes, pol, ekR, kemCt]
+def ModeESealedShare.headerAd (seat : Nat) (slotTag : Tag) (pol nf ekR kemCt commitment56 pkDigest : Bytes) : Bytes :=
+  hash32 "DRGPONB/MODEE-HDR/v2" (le 4 seat ++ slotTag.bytes ++ pol ++ nf ++ ekR ++ kemCt ++ commitment56 ++ pkDigest)
 
 def ModeESealedShare.signedTranscript (m : ModeESealedShare) : Bytes :=
-  digest50 "DRGPONB/MODEE-SIG/v2"
-    [ModeESealedShare.headerAd m.seat m.slotTag m.claimPolicyCommit m.ekR m.kemCt, m.sivTag, m.encBody]
+  hash32 "DRGPONB/MODEE-SIG/v2"
+    (ModeESealedShare.headerAd m.seat m.slotTag m.claimPolicyCommit m.claimNullifier m.ekR m.kemCt
+      m.commitment56 m.seatPkDigest ++ le 8 m.encBody.length ++ m.sivTag ++ m.encBody)
 
 /-- Honest seat's `Mode E` sealing function: seals `rel` under `ekR` and signs the envelope. -/
 def honestModeESeal (mc : ModeECrypto) (seatSk : Bytes) (seat : Nat) (slotTag : Tag)
-    (claimPolicyCommit ekR : Bytes) (rel : Release) (encapsCoins : Bytes) : ModeESealedShare :=
+    (claimPolicyCommit claimNullifier ekR commitment56 seatPkDigest : Bytes) (rel : Release) (encapsCoins : Bytes) : ModeESealedShare :=
   let (kemCt, sharedKey) := mc.kemEncaps ekR encapsCoins
-  let ad := ModeESealedShare.headerAd seat slotTag claimPolicyCommit ekR kemCt
+  let ad := ModeESealedShare.headerAd seat slotTag claimPolicyCommit claimNullifier ekR kemCt commitment56 seatPkDigest
   let (sivTag, encBody) := mc.sivSeal sharedKey ad (mc.encodeRelease rel)
   let unsigned : ModeESealedShare :=
-    { seat, slotTag, claimPolicyCommit, ekR, kemCt, sivTag, encBody, signature := [] }
+    { seat, slotTag, claimPolicyCommit, claimNullifier, commitment56, seatPkDigest, ekR, kemCt, sivTag, encBody, signature := [] }
   { unsigned with signature := mc.seatSign seatSk unsigned.signedTranscript }
 
 /-- Deterministic outcome of the NIZK-free `Mode E` public blame judge when a claimant publishes `dkSeed64`. -/
@@ -862,14 +779,16 @@ def modeEVerifyBlame (mc : ModeECrypto)
   if mc.kemEkFromSeed dkSeed64 != expectedEkR ||
      msg.ekR != expectedEkR ||
      msg.slotTag != expectedSlotTag ||
-     msg.claimPolicyCommit != expectedPolicy ||
+     (msg.claimPolicyCommit != expectedPolicy ||
+     msg.seat != seatCommit.member || msg.commitment56 != seatCommit.encode ||
+     msg.seatPkDigest != hash32 "DRGPONB/SEAT-PK/v2" seatAuthPk) ||
      !mc.seatVerify seatAuthPk msg.signedTranscript msg.signature then
     .invalidComplaint
   else
     match mc.kemDecaps dkSeed64 msg.kemCt with
     | none => .convictedSeat msg.seat
     | some sharedKey =>
-      let ad := ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.ekR msg.kemCt
+      let ad := ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.claimNullifier msg.ekR msg.kemCt msg.commitment56 msg.seatPkDigest
       match mc.sivOpen sharedKey ad msg.sivTag msg.encBody with
       | none => .convictedSeat msg.seat
       | some plain =>
@@ -899,19 +818,22 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
       mc.seatVerify seatAuthPk msg.signedTranscript msg.signature = false →
       modeEVerifyBlame mc dkS ekR tag pol seatCommit seatAuthPk msg ≠ .convictedSeat culprit) ∧
     -- (1b) Honest sealed shares never convict the honest seat under ANY submitted (dkSeed64', expectedEkR')
-    (∀ seat tag pol ekR rel coins dkS' ekR' tag' pol' culprit,
+    (∀ seat tag pol nf ekR comm pk rel coins dkS' ekR' tag' pol' culprit,
       verifyPqtrRelease mc seatCommit tag rel = true →
       modeEVerifyBlame mc dkS' ekR' tag' pol' seatCommit seatAuthPk
-        (honestModeESeal mc seatSk seat tag pol ekR rel coins) ≠ .convictedSeat culprit) ∧
+        (honestModeESeal mc seatSk seat tag pol nf ekR comm pk rel coins) ≠ .convictedSeat culprit) ∧
     -- (2) Any seat-signed share for `ekR = kemEkFromSeed dkSeed64` carrying a malformed body or bad/FraudProof seed is convicted
     (∀ dkSeed64 tag pol msg,
       mc.seatVerify seatAuthPk msg.signedTranscript msg.signature = true →
       msg.ekR = mc.kemEkFromSeed dkSeed64 →
       msg.slotTag = tag →
       msg.claimPolicyCommit = pol →
+      msg.seat = seatCommit.member →
+      msg.commitment56 = seatCommit.encode →
+      msg.seatPkDigest = hash32 "DRGPONB/SEAT-PK/v2" seatAuthPk →
       (∀ rel,
         (mc.kemDecaps dkSeed64 msg.kemCt).bind (fun k =>
-          (mc.sivOpen k (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.ekR msg.kemCt)
+          (mc.sivOpen k (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.claimNullifier msg.ekR msg.kemCt msg.commitment56 msg.seatPkDigest)
             msg.sivTag msg.encBody).bind mc.decodeRelease) = some rel →
         verifyPqtrRelease mc seatCommit tag rel = false) →
       modeEVerifyBlame mc dkSeed64 (mc.kemEkFromSeed dkSeed64) tag pol seatCommit seatAuthPk msg =
@@ -921,8 +843,8 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
     unfold modeEVerifyBlame
     rw [hBadSig]
     simp
-  · intro seat tag pol ekR rel coins dkS' ekR' tag' pol' culprit hValidRel
-    let msg := honestModeESeal mc seatSk seat tag pol ekR rel coins
+  · intro seat tag pol nf ekR comm pk rel coins dkS' ekR' tag' pol' culprit hValidRel
+    let msg := honestModeESeal mc seatSk seat tag pol nf ekR comm pk rel coins
     show modeEVerifyBlame mc dkS' ekR' tag' pol' seatCommit seatAuthPk msg ≠ .convictedSeat culprit
     unfold modeEVerifyBlame
     split
@@ -946,11 +868,11 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
         exact mc.kemCorrect dkS' coins
       rw [hDec]
       dsimp only
-      have hAd : ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.ekR msg.kemCt =
-          ModeESealedShare.headerAd seat msg.slotTag pol ekR (mc.kemEncaps ekR coins).1 := rfl
+      have hAd : ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.claimNullifier msg.ekR msg.kemCt msg.commitment56 msg.seatPkDigest =
+          ModeESealedShare.headerAd seat msg.slotTag pol nf ekR (mc.kemEncaps ekR coins).1 comm pk := rfl
       rw [hAd]
       have hSiv : mc.sivOpen (mc.kemEncaps ekR coins).2
-          (ModeESealedShare.headerAd seat msg.slotTag pol ekR (mc.kemEncaps ekR coins).1)
+          (ModeESealedShare.headerAd seat msg.slotTag pol nf ekR (mc.kemEncaps ekR coins).1 comm pk)
           msg.sivTag msg.encBody = some (mc.encodeRelease rel) := by
         exact mc.sivCorrect _ _ _
       rw [hSiv]
@@ -959,15 +881,16 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
       dsimp only
       rw [hValidRel]
       simp
-  · intro dkSeed64 tag pol msg hSig hEk hTag hPol hBad
+  · intro dkSeed64 tag pol msg hSig hEk hTag hPol hSeat hCommit hPk hBad
     unfold modeEVerifyBlame
     have hGuardFalse :
         (mc.kemEkFromSeed dkSeed64 != mc.kemEkFromSeed dkSeed64 ||
          msg.ekR != mc.kemEkFromSeed dkSeed64 ||
          msg.slotTag != tag ||
-         msg.claimPolicyCommit != pol ||
+         (msg.claimPolicyCommit != pol || msg.seat != seatCommit.member ||
+          msg.commitment56 != seatCommit.encode || msg.seatPkDigest != hash32 "DRGPONB/SEAT-PK/v2" seatAuthPk) ||
          !mc.seatVerify seatAuthPk msg.signedTranscript msg.signature) = false := by
-      simp [hEk, hTag, hPol, hSig]
+      simp [hEk, hTag, hPol, hSeat, hCommit, hPk, hSig]
     rw [hGuardFalse]
     simp only [Bool.false_eq_true, ↓reduceIte]
     cases hDec : mc.kemDecaps dkSeed64 msg.kemCt with
@@ -975,7 +898,7 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
     | some k =>
       dsimp only
       cases hSiv : mc.sivOpen k
-          (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.ekR msg.kemCt)
+          (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.claimNullifier msg.ekR msg.kemCt msg.commitment56 msg.seatPkDigest)
           msg.sivTag msg.encBody with
       | none => rfl
       | some plain =>
@@ -986,7 +909,7 @@ theorem modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
           dsimp only
           have hBind :
               (mc.kemDecaps dkSeed64 msg.kemCt).bind (fun k =>
-                (mc.sivOpen k (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.ekR msg.kemCt)
+                (mc.sivOpen k (ModeESealedShare.headerAd msg.seat msg.slotTag msg.claimPolicyCommit msg.claimNullifier msg.ekR msg.kemCt msg.commitment56 msg.seatPkDigest)
                   msg.sivTag msg.encBody).bind mc.decodeRelease) = some rel := by
             simp [hDec, hSiv, hRel]
           rw [hBad rel hBind]
@@ -1029,8 +952,8 @@ def pool5NoteSum : List ShieldedPool5Note → Nat
   | n :: ns => n.value + pool5NoteSum ns
 
 /-- Domain-separated one-time escrow sweep nullifier (`DRGPONB/SWEEPNF/v2`). -/
-def escrowSweepNullifier (escrowId slotTau : Nat) (claimPolicyCommit : Bytes) : Bytes :=
-  digest50 "DRGPONB/SWEEPNF/v2" [le 8 escrowId, le 8 slotTau, claimPolicyCommit]
+def escrowSweepNullifier (escrowId : Nat) (slotTau : Tag) (claimPolicyCommit : Bytes) : Bytes :=
+  digest50 "DRGPONB/SWEEPNF/v2" [le 8 escrowId, slotTau.bytes, claimPolicyCommit]
 
 /-- Count of distinct committee seats in `seats` with a valid `pqtr_sched` release for `slotTag`. -/
 def countValidSeatReleases (mc : ModeECrypto) (seats : List ScheduleCommit56) (slotTag : Tag)
@@ -1051,16 +974,16 @@ def atomicClaimAndGraduate (mc : ModeECrypto) (st : PreOnboardGraduationLedger)
     (escrowId : Nat) (slotTag : Tag) (rels : List (Nat × Release))
     (origin : WebOrigin) (nameLen : Nat) (canonHandle64 senderSalt32 : Bytes)
     (ekRDigest32 nameKey claimantPrincipalPin freshNoteCm : Bytes)
-    (zkTlsnFactOk : Bool) : Option PreOnboardGraduationLedger :=
+    (verifyFact : Bytes → Bool) : Option PreOnboardGraduationLedger :=
   match findEscrow st.escrows escrowId with
   | none => none
   | some e =>
-    let nf := claimNullifier32 e.slotTau e.claimPolicyCommit ekRDigest32
+    let nf := e.nullifier
     let sweepNf := escrowSweepNullifier e.escrowId e.slotTau e.claimPolicyCommit
     if !e.swept &&
-       zkTlsnFactOk &&
-       slotTag.lane == e.slotTau &&
-       claimPolicyCommit50 origin.code nameLen canonHandle64 senderSalt32 == e.claimPolicyCommit &&
+       verifyFact (claimFact32 origin nameLen canonHandle64 senderSalt32 nf claimantPrincipalPin ekRDigest32) &&
+       slotTag == e.slotTau &&
+       claimPolicyCommit50 origin nameLen canonHandle64 senderSalt32 == e.claimPolicyCommit &&
        decide (1 ≤ st.threshold) &&
        decide (st.threshold ≤ countValidSeatReleases mc st.seats slotTag rels) &&
        !st.spentEscrowNullifiers.contains nf &&
@@ -1129,7 +1052,7 @@ Whenever `atomicClaimAndGraduate` succeeds on an escrow `e` (with distinct `escr
 theorem graduation_conserves_value_and_pins_self_custody
     (mc : ModeECrypto) {st st' : PreOnboardGraduationLedger}
     {escrowId : Nat} {slotTag : Tag} {rels : List (Nat × Release)}
-    {origin : WebOrigin} {nameLen : Nat} {canon64 ss ekDig nameKey claimantPin noteCm : Bytes} {zkOk : Bool}
+    {origin : WebOrigin} {nameLen : Nat} {canon64 ss ekDig nameKey claimantPin noteCm : Bytes} {zkOk : Bytes → Bool}
     {e : LockedPreOnboardEscrow}
     (hNd : (st.escrows.map (·.escrowId)).Nodup)
     (hFind : findEscrow st.escrows escrowId = some e)
@@ -1185,7 +1108,8 @@ theorem graduation_conserves_value_and_pins_self_custody
   turboShake256List_length
   frame_inj
   WebOrigin.encode_inj
-  claimPolicyPreimage_one_block
+  tag_wire_length
+  claimPolicyPreimage_length
   claimPolicyPreimage_inj
   claimPolicyCommit50_length
   claimNullifier32_length
@@ -1196,10 +1120,13 @@ theorem graduation_conserves_value_and_pins_self_custody
   rule1_approve_time_incarnation_blocks_quiet_stall
   tooth_post_sweep_incarnation_allows_quiet_stall
   seatEmit_true_preserves_inv
-  seatRuns_true_preserves_inv
-  nodup_fst_unique_policy
+  refund_expired_once_to_sender
+  refund_goes_to_sender_at_expiry
+  sibling_locks_both_claimable
+  seat_requires_approved_lock
   ruleP_puncture_prevents_cross_policy_slot_reuse
-  tooth_unpunctured_slot_reuse_cross_decrypts
+  seatRuns_true_preserves_inv
+  cached_reply_after_any_run
   modeE_opt_in_blame_honest_never_slashed_and_bad_seed_convicted
   unsweptEscrowSum_markSwept
   graduation_conserves_value_and_pins_self_custody

@@ -2,19 +2,21 @@
 import Dreggference.ObliviousNaming
 import Dsig.Compiler.SlabRunArray
 import PanZk.Keccak.Keccak256Slab
+import PanZk.Keccak.TurboShake50Slab
 import PanZk.Pool.Pool5ConsolidateSlabEmit
 
 /-!
 # Guardian releases and pre-onboarding policy openings
 
-The two statements use the directory's one-block TurboSHAKE256, domain 0x1f. A Digest50
+The two statements use TurboSHAKE256, domain 0x1f. A Digest50
 occupies seven public words but contributes exactly **50 bytes** to a hash. The short
 word absorber below also places the little-endian u32 guardian index without padding.
 
 The direct four-word seed opening under PQTR/SCHED/LEAF/v1 and the 16-position
 pqtr/v2/slot-leaf authentication path use separate circuits and verification keys.
-The claim proves a policy opening. Authenticating a notary fact and authorizing a principal
-pin are separate obligations of the claim verifier.
+The claim opens a salted policy and binds a public fact digest to that same opening,
+nullifier, recipient key and pin. The verifier authenticates that digest under a pinned
+notary key and derives the tag digest from the ledger lock.
 -/
 
 namespace Dreggference.ObliviousNaming
@@ -236,28 +238,30 @@ def claimNfTag := "DRGPONB/NF/v2".toUTF8.data.toList
 def claimDestTag := "DRGPONB/DEST/v2".toUTF8.data.toList
 def claimFactTag := "DRGPONB/FACT/v2".toUTF8.data.toList
 
-def deriveClaimPolicy (originCode len : Word) (handle salt : Words) : Words :=
-  turboShake256Block50 (claimPolicyTag ++ (originCode :: len :: (handle ++ salt)).flatMap le8)
-    namingDomain
+open PanZk.Keccak.TurboShake50Slab (turbo50 turbo50W turbo50W_pub turbo50W_sound)
 
-def deriveClaimNullifier (slotTag : Word) (policy ekRDigest : Words) : Words :=
+/-- The two longer preimages span the 136-byte rate boundary. -/
+def deriveClaimPolicy (origin : Words) (len : Word) (handle salt : Words) : Words :=
+  turbo50 (claimPolicyTag ++ (origin ++ (len :: (handle ++ salt))).flatMap le8)
+
+/-- The same lock has one nullifier across recipient key changes. -/
+def deriveClaimNullifier (tagDigest policy : Words) : Words :=
   (turboShake256Block50
-    (claimNfTag ++ (le8 slotTag ++ digestBytes policy ++ ekRDigest.flatMap le8)) namingDomain).take 4
+    (claimNfTag ++ (tagDigest.flatMap le8 ++ digestBytes policy)) namingDomain).take 4
 
-/-- Private statement for a separate notary check. Bind the handle and origin to this claim's
-destination, including the pin, without changing either public hash. Knowing this digest alone
-does not establish control of the handle. -/
-def deriveClaimFact (originCode len : Word) (handle nf pin : Words) : Words :=
-  let dest := turboShake1Block32 claimDestTag (nf ++ pin) namingDomain
-  turboShake1Block32 claimFactTag (originCode :: len :: (handle ++ dest)) namingDomain
+/-- Salt the public fact to keep low-entropy handles out of a public dictionary.
+The notary authenticates this digest after checking control of the origin and handle. -/
+def deriveClaimFact (origin : Words) (len : Word) (handle salt nf pin ek : Words) : Words :=
+  let dest := turboShake1Block32 claimDestTag (nf ++ pin ++ ek) namingDomain
+  (turbo50 (claimFactTag ++ (origin ++ (len :: (handle ++ salt ++ dest))).flatMap le8)).take 4
 
 structure ClaimHandles where
   claimPolicyCommit : WVec 7
-  slotTag : WWord
+  tagDigest32 : WVec 4
   ekRDigest : WVec 4
   newPrincipalPin : WVec 4
   claimNullifier : WVec 4
-  originCode : WWord
+  originHostDigest : WVec 4
   len : WWord
   canonHandleWords : WVec 8
   senderSalt : WVec 4
@@ -265,86 +269,86 @@ structure ClaimHandles where
 
 def preonboardClaimBody : SlabM ClaimHandles := do
   let policy ← allocPubVec 7
-  let slot ← allocPubWord
+  let slot ← allocPubVec 4
   let ek ← allocPubVec 4
   let pin ← allocPubVec 4
   let nf ← allocPubVec 4
-  let origin ← allocPrivWord
+  let fact ← allocPubVec 4
+  let origin ← allocPrivVec 4
   let len ← allocPrivWord
   let handle ← allocPrivVec 8
   let salt ← allocPrivVec 4
-  let fact ← allocPrivVec 4
   checkNameSyntax64W handle len
-  let message := WVec.cons origin (WVec.cons len (handle.append salt))
-  let computed ← hash50W claimPolicyTag (full message.words)
+  let message := origin.append (WVec.cons len (handle.append salt))
+  let computed ← turbo50W claimPolicyTag message []
   assertEqVec policy computed
-  let digestNf ← hash50W claimNfTag ([(slot, 8)] ++ digest policy ++ full ek.words)
+  let digestNf ← hash50W claimNfTag (full slot.words ++ digest policy)
   assertEqVec nf ⟨digestNf.words.take 4, by simp [digestNf.len_eq]⟩
-  let dest ← turboShake1BlockW claimDestTag (nf.append pin) namingDomain
-  let statement ← turboShake1BlockW claimFactTag
-    (WVec.cons origin (WVec.cons len (handle.append dest))) namingDomain
-  assertEqVec fact statement
+  let dest ← turboShake1BlockW claimDestTag ((nf.append pin).append ek) namingDomain
+  let statement ← turbo50W claimFactTag
+    (origin.append (WVec.cons len ((handle.append salt).append dest))) []
+  assertEqVec fact ⟨statement.words.take 4, by simp [statement.len_eq]⟩
   return ⟨policy, slot, ek, pin, nf, origin, len, handle, salt, fact⟩
 
 def preonboardClaimCircuit : SlabCircuit := (SlabM.buildWith preonboardClaimBody).2
 def preonboardClaimSlbc : ByteArray := encodeSlabCircuitSlbc preonboardClaimCircuit
 
 def ClaimHandles.publicWords (h : ClaimHandles) (w : Trace) : Words :=
-  h.claimPolicyCommit.vals w ++ [h.slotTag.val w] ++ h.ekRDigest.vals w ++
-    h.newPrincipalPin.vals w ++ h.claimNullifier.vals w
+  h.claimPolicyCommit.vals w ++ h.tagDigest32.vals w ++ h.ekRDigest.vals w ++
+    h.newPrincipalPin.vals w ++ h.claimNullifier.vals w ++ h.notaryFactDigest.vals w
 
 structure ClaimHandles.Valid (h : ClaimHandles) (w : Trace) : Prop where
   syntax64 : IsCanonicalPadded64 (h.canonHandleWords.vals w) (h.len.val w).toNat
-  policy : h.claimPolicyCommit.vals w = deriveClaimPolicy (h.originCode.val w) (h.len.val w)
+  policy : h.claimPolicyCommit.vals w = deriveClaimPolicy (h.originHostDigest.vals w) (h.len.val w)
     (h.canonHandleWords.vals w) (h.senderSalt.vals w)
-  nullifier : h.claimNullifier.vals w = deriveClaimNullifier (h.slotTag.val w)
-    (h.claimPolicyCommit.vals w) (h.ekRDigest.vals w)
-  fact : h.notaryFactDigest.vals w = deriveClaimFact (h.originCode.val w) (h.len.val w)
-    (h.canonHandleWords.vals w) (h.claimNullifier.vals w) (h.newPrincipalPin.vals w)
+  nullifier : h.claimNullifier.vals w = deriveClaimNullifier (h.tagDigest32.vals w)
+    (h.claimPolicyCommit.vals w)
+  fact : h.notaryFactDigest.vals w = deriveClaimFact (h.originHostDigest.vals w) (h.len.val w)
+    (h.canonHandleWords.vals w) (h.senderSalt.vals w) (h.claimNullifier.vals w)
+    (h.newPrincipalPin.vals w) (h.ekRDigest.vals w)
 
 theorem preonboardClaimBody_sound (w : Trace) :
     SlabSoundPub w preonboardClaimBody (fun h => h.publicWords w) (fun h => h.Valid w) := by
   constructor
   · intro s
     unfold preonboardClaimBody
-    simp only [SlabM.run_bind, SlabM.run_pure, checkNameSyntax64W_pubIoRev, hash50W_pub,
+    simp only [SlabM.run_bind, SlabM.run_pure, checkNameSyntax64W_pubIoRev, hash50W_pub, turbo50W_pub,
       assertEqVec_pubIoRev, turboShake1BlockW_pubIoRev, allocPrivVec_pubIoRev,
-      allocPrivWord_pubIoRev, allocPubVec, allocPubWord, ClaimHandles.publicWords,
-      List.reverse_append, List.reverse_cons, List.reverse_reverse, List.map_append, List.map_cons,
-      List.map_nil, WVec.map_indices, List.append_assoc]
-    rfl
+      allocPrivWord_pubIoRev, allocPubVec, ClaimHandles.publicWords,
+      List.reverse_append, List.reverse_reverse, List.map_append, WVec.map_indices, List.append_assoc]
   unfold preonboardClaimBody
   apply (allocPubVec_sound w 7).step; intro policy _
-  apply (allocPubWord_sound w).step; intro slot _
+  apply (allocPubVec_sound w 4).step; intro slot _
   apply (allocPubVec_sound w 4).step; intro ek _
   apply (allocPubVec_sound w 4).step; intro pin _
   apply (allocPubVec_sound w 4).step; intro nf _
-  apply (allocPrivWord_sound w).step; intro origin _
+  apply (allocPubVec_sound w 4).step; intro fact _
+  apply (allocPrivVec_sound w 4).step; intro origin _
   apply (allocPrivWord_sound w).step; intro len _
   apply (allocPrivVec_sound w 8).step; intro handle _
   apply (allocPrivVec_sound w 4).step; intro salt _
-  apply (allocPrivVec_sound w 4).step; intro fact _
   apply (checkNameSyntax64W_sound w handle len).step; intro _ hs
-  apply (hash50W_sound w _ _).step; intro computed hp
+  apply (turbo50W_sound w _ _ []).step; intro computed hp
   apply (assertEqVec_sound w policy computed).step; intro _ hpc
   apply (hash50W_sound w _ _).step; intro digestNf hn
   apply (assertEqVec_sound w nf _).step; intro _ hnf
   apply (turboShake1BlockW_sound w _ _ namingDomain).step; intro dest hd
-  apply (turboShake1BlockW_sound w _ _ namingDomain).step; intro statement hf
-  apply (assertEqVec_sound w fact statement).step; intro _ hfact
+  apply (turbo50W_sound w _ _ []).step; intro statement hf
+  apply (assertEqVec_sound w fact _).step; intro _ hfact
   apply SlabSound.pure
   refine ⟨hs, ?_, ?_, ?_⟩
-  · rw [bytes_vec, WVec.vals_cons, WVec.vals_cons, WVec.vals_append] at hp
+  · rw [List.append_nil, WVec.vals_append, WVec.vals_cons, WVec.vals_append] at hp
     exact hpc.trans hp
-  · have hb : bytes w [(slot, 8)] = le8 (slot.val w) := rfl
-    rw [bytes_append, bytes_append, hb, bytes_digest, bytes_vec] at hn
+  · rw [bytes_append, bytes_vec, bytes_digest] at hn
     have he : nf.vals w = (digestNf.vals w).take 4 := hnf.trans List.map_take
     exact he.trans (congrArg (List.take 4) hn)
-  · rw [WVec.vals_append] at hd
-    rw [WVec.vals_cons, WVec.vals_cons, WVec.vals_append, hd] at hf
-    exact hfact.trans hf
+  · rw [WVec.vals_append, WVec.vals_append] at hd
+    rw [List.append_nil, WVec.vals_append, WVec.vals_cons, WVec.vals_append,
+      WVec.vals_append, hd] at hf
+    have he : fact.vals w = (statement.vals w).take 4 := hfact.trans List.map_take
+    exact he.trans (congrArg (List.take 4) hf)
 
-/-- The claim has exactly 20 public words. The canonical opening and both public hash
+/-- The claim has exactly 27 public words. The canonical opening and the three hash
 equations hold on the very wires allocated by the compiled circuit. -/
 theorem preonboardClaimCircuit_sound {pub : Words} {w : Trace}
     (hsat : preonboardClaimCircuit.Sat pub w) :
@@ -851,17 +855,17 @@ theorem anonGuardianRecoveryCircuit_sound {pub : Words} {w : Trace}
 
 /-- Input lengths, including the domain tag but before sponge padding. -/
 theorem namingCircuit_block_sizes :
-    claimPolicyTag.length + 8 * (2 + 8 + 4) ≤ 135 ∧
-    claimNfTag.length + 8 + 50 + 32 ≤ 135 ∧
-    claimDestTag.length + 32 + 32 ≤ 135 ∧
-    claimFactTag.length + 8 * (2 + 8 + 4) ≤ 135 ∧
+    claimPolicyTag.length + 8 * (4 + 1 + 8 + 4) = 153 ∧
+    claimNfTag.length + 32 + 50 ≤ 135 ∧
+    claimDestTag.length + 32 + 32 + 32 ≤ 135 ∧
+    claimFactTag.length + 8 * (4 + 1 + 8 + 4 + 4) = 183 ∧
     seedTag.length + 8 + 32 ≤ 135 ∧
     leafTag.length + 32 + 4 + 32 ≤ 135 ∧
     nfTag.length + 32 + 8 + 32 ≤ 135 ∧
     nodeTag.length + 50 + 50 ≤ 135 ∧
     policyTag.length + 32 + 8 + 50 ≤ 135 := by decide
 
-theorem claim_public_length (h : ClaimHandles) (w : Trace) : (h.publicWords w).length = 20 := by
+theorem claim_public_length (h : ClaimHandles) (w : Trace) : (h.publicWords w).length = 27 := by
   simp [ClaimHandles.publicWords]
 
 theorem recovery_public_length (p : Guardian.Public) (w : Trace) : (p.words w).length = 46 := by
@@ -869,7 +873,7 @@ theorem recovery_public_length (p : Guardian.Public) (w : Trace) : (p.words w).l
 
 #assert_std_axioms namingCircuit_block_sizes claim_public_length recovery_public_length
 
-#guard preonboardClaimCircuit.pubIoWords == List.range 20
+#guard preonboardClaimCircuit.pubIoWords == List.range 27
 #guard anonGuardianRecoveryCircuit.pubIoWords == List.range 46
 
 
@@ -1170,23 +1174,24 @@ def failures (c : SlabCircuit) (inputs : Inputs) : Option Nat := do
 advice words are the byte-lane active masks. -/
 def claimExample (bad : Bool) : Option Nat :=
   let (h, c) := SlabM.buildWith preonboardClaimBody
+  let origin : Words := [42,43,44,45]
+  let tag : Words := [77,78,79,80]
+  let handle : Words := (if bad then 0x2d6f62 else 0x626f62) :: List.replicate 7 0
+  let salt : Words := [11,12,13,14]
   let policy : Words := if bad then
-    [0xc8b658037f8dd439, 0xc62e2771950bda95, 0x3f8bdd1cdb02a4c8, 0xdfbfa713d2f3e13b,
-     0xff7e9e1a51a27c97, 0x627ac80aa2b2935d, 0xf2ff] else
-    [0xc5ef9af44e4a1d1e, 0x7c8d01bc4c908234, 0xbc5d01a1db6fca8d, 0x9acac218bd9332f6,
-     0x7ef58558e1627761, 0x1f31b35889490e14, 0xdaa7]
+    [0x58a81c85db0e56d7, 0xaf7b41bfcf468335, 0xd4f3a420c8eb9170, 0xfac3027e896f71a4, 0x9c63f0607aaa6892, 0x861dde2e183dd779, 0x2dde] else
+    [0x71735167366ed414, 0x15461d3d62e23f52, 0x60cc70d4c82566df, 0x61176a6c2720d585, 0x9bd1316d7a5602a2, 0xacbf0d245f2c5494, 0x1ad0]
   let nf : Words := if bad then
-    [0x663ebb933fa8c497, 0x627410fa9d385700, 0x1ee4f735282ede1f, 0xb3672659f243fb58] else
-    [0xb180aba4255f5dd1, 0xaabb14b750d629c3, 0x6774302c17814f6e, 0xa4ea6273ea4bc9b7]
+    [0xf4d6e261b20d095f, 0x6900339e5e00f030, 0x99020e815f2aca61, 0x480bc0c110f24971] else
+    [0x3e66e03662a8d265, 0x8ab17c77f548b5a8, 0xfb41a3c8f3fafd98, 0xc441607ff8b9281d]
   let fact : Words := if bad then
-    [0x612acb54819f9c54, 0xda205e1c3846e5d5, 0x119b97012eb1fb97, 0xc2a8995720985617] else
-    [0x8d8a6b450aa0bdcf, 0xcfc39237f86bf846, 0x048ab2843088798e, 0xfbe7903d3c35aca0]
-  let act := h.notaryFactDigest.indices.getLast?.getD 0 + 1
-  failures c (put h.claimPolicyCommit policy ++ [(h.slotTag.idx, 77#64)] ++
+    [0x3affcabc0102fc11, 0xd19047c1753bb0fd, 0x87c6a63b936f51c7, 0xaee86c2a6663a31d] else
+    [0x1b054032dd2f60ad, 0xdaaaaf7f0e0e594, 0xa379cede5ef51cd3, 0x730b0d845c94ae3d]
+  let act := h.senderSalt.indices.getLast?.getD 0 + 1
+  failures c (put h.claimPolicyCommit policy ++ put h.tagDigest32 tag ++
     put h.ekRDigest [1,2,3,4] ++ put h.newPrincipalPin [5,6,7,8] ++ put h.claimNullifier nf ++
-    [(h.originCode.idx, 42#64), (h.len.idx, 3#64)] ++
-    put h.canonHandleWords ((if bad then 0x2d6f62 else 0x626f62) :: List.replicate 7 0) ++
-    put h.senderSalt [11,12,13,14] ++ put h.notaryFactDigest fact ++
+    put h.originHostDigest origin ++ [(h.len.idx, 3#64)] ++
+    put h.canonHandleWords handle ++ put h.senderSalt salt ++ put h.notaryFactDigest fact ++
     (List.range 8).map fun i => (act + i, if i = 0 then 0x010101 else 0))
 
 def recoveryExample {α : Type} (body : SlabM (Handles α)) (policy : Words)
