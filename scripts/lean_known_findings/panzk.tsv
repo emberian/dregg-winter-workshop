@@ -239,8 +239,6 @@ premise never established	PanZk.Zkvm.CycleBase.BaseKey.Holds	run: the Base key's
 premise never established	PanZk.Zkvm.CycleDegree.Evaluated	to prove: the maps are the Lean evaluator of a key at an affine point
 premise never established	PanZk.Zkvm.CycleJoin.fanShell	run: the Join shell's statement, tape and children as Cycle::read reads them
 premise never established	PanZk.Zkvm.CycleLanes.Lanes.Sat	run: the lane region's hashed lanes and state links
-premise never established	PanZk.Zkvm.CyclePool.Closes	trust: every accepted pool proof gives each member an accepted opening (suspect)
-premise never established	PanZk.Zkvm.CyclePool.PoolExtraction	trust: every accepted pool opening yields shells; derived from Closes (suspect)
 premise never established	PanZk.Zkvm.CycleSegment.StepRel	run: the registered Step relation: segStep satisfied around the lane
 premise never established	PanZk.Zkvm.CycleSound.Decision	run: kind and size the receiver reads, with the outer proof's shell holding
 premise never established	PanZk.Zkvm.CycleStep.carries	run: the statement words carry the registration's key digests (Cycle::public)

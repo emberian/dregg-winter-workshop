@@ -120,25 +120,26 @@ def Split (k : KeyList ι) (V : ChildVerifier A ι) : Prop :=
   ∀ κ, k.Has κ → ∀ π x, V.dyn (k.digest κ) π x ((k.of κ).weight x) ((k.of κ).correction x) →
     V.accepts (k.digest κ) π
 
-/-- **Extraction of a child.** At every kind the registration has, a child
+/-- **Extraction of a child off `e.openBad`.** At every kind the registration has, a child
     proof recorded under `κ`'s digest on a tape and accepted under that
-    digest is a shell of `e` on that tape: knowledge soundness of the Slab
-    proof under the child's key and Fiat–Shamir for its transcript. A
-    hypothesis, never a theorem. -/
+    digest is either a shell of `e` on that tape or triggers the opening
+    bad event `e.openBad` (knowledge soundness of the Slab proof under the
+    child's key and Fiat–Shamir for its transcript). -/
 def Extraction (k : KeyList ι) (V : ChildVerifier A ι) (e : Experiment A ι) : Prop :=
   ∀ κ, k.Has κ → ∀ tape a g n y π, V.recorded tape (k.digest κ) a g n y π →
-    V.accepts (k.digest κ) π → e.shell tape (k.digest κ) a g n y
+    V.accepts (k.digest κ) π → e.openBad ∨ e.shell tape (k.digest κ) a g n y
 
 /-- **`Residual.resolve` from the split.** For every experiment whose child
     equations are `V`'s: a child's pending equations at the exact static
-    answers of a kind the registration has make it a shell.
+    answers of a kind the registration has make it a shell, or trigger
+    `e.openBad`.
     Hypotheses: `split` (`Split`, by the compiled child verifier's split) and
-    `ext` (`Extraction`, knowledge soundness and Fiat–Shamir). -/
+    `ext` (`Extraction`, knowledge soundness and Fiat–Shamir off `e.openBad`). -/
 theorem resolve_field (k : KeyList ι) (V : ChildVerifier A ι) (e : Experiment A ι)
     (hp : e.pending = V.pending) (split : Split k V) (ext : Extraction k V e) :
     ∀ tape a g n prev x κ, k.Has κ →
       e.pending tape (k.digest κ) a g n prev x ((k.of κ).weight x) ((k.of κ).correction x) →
-      e.shell tape (k.digest κ) a g n prev := by
+      e.openBad ∨ e.shell tape (k.digest κ) a g n prev := by
   intro tape a g n prev x κ has pend
   rw [hp] at pend
   obtain ⟨π, rec, dyn⟩ := pend
@@ -240,9 +241,10 @@ theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (pe
     (r2 : ∀ a (cs : List (Child ι)),
       (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
       (treeExp perm (e.verifying V) k play St sh ss t R).pooled ((placed [] cs).map (Child.pending k)) a →
-      ∀ q ∈ placed [] cs,
-        (treeExp perm (e.verifying V) k play St sh ss t R).shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count
-          q.2.carry) :
+      (treeExp perm (e.verifying V) k play St sh ss t R).openBad ∨
+        ∀ q ∈ placed [] cs,
+          (treeExp perm (e.verifying V) k play St sh ss t R).shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count
+            q.2.carry) :
     Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
       (treeExp perm (e.verifying V) k play St sh ss t R) where
   base := (tree_base_step perm _ k play St sh ss t R hd hbase hstep).1

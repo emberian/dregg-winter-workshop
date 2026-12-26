@@ -802,6 +802,11 @@ structure Experiment (A : Type) (ι : Type) where
       answers for each child. Every child in order, with the arguments
       `pending` would take of it, then the anchor. -/
   pooled : List (Pending ι) → A → Prop
+  /-- Opening-coin bad event for this experiment (e.g., an exceptional
+      batching or index-round coin in the forest opening of a shared-opening
+      Join, or a child BinPcs opening soundness failure). Defaults to `False`
+      for experiments that do not track opening coins separately. -/
+  openBad : Prop := False
 
 variable {A : Type}
 
@@ -1036,11 +1041,11 @@ structure Residual (R : List Word → List Word → List Word → Prop)
       e.pooled ((placed [] cs).map (Child.pending k)) a
   resolve : ∀ tape a g n prev x κ, k.Has κ →
     e.pending tape (k.digest κ) a g n prev x ((k.of κ).weight x) ((k.of κ).correction x) →
-    e.shell tape (k.digest κ) a g n prev
+    e.openBad ∨ e.shell tape (k.digest κ) a g n prev
   resolve2 : ∀ a (cs : List (Child ι)),
     (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
     e.pooled ((placed [] cs).map (Child.pending k)) a →
-    ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry
+    e.openBad ∨ ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry
 
 variable {R : List Word → List Word → List Word → Prop}
   {J : List Word → List Word → List Word → List Word → Prop}
@@ -1150,7 +1155,8 @@ theorem closed_children {e : Experiment A ι} {p : Play ι deg}
     (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (has : k.Has (.join .closed)) (outer : e.shell tape (k.digest (.join .closed)) a f count y)
-    (last : y.Holds k.blended) (clean : ¬Leak (budget deg) p k.blended tape) :
+    (last : y.Holds k.blended) (clean : ¬Leak (budget deg) p k.blended tape)
+    (hOpen : ¬ e.openBad) :
     Children J G k p e a (k.fan .closed) tape f count := by
   obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pend⟩ := res.join has tape a f count y outer
   obtain ⟨ok, each⟩ := unfan fan clean last
@@ -1158,13 +1164,14 @@ theorem closed_children {e : Experiment A ι} {p : Play ι deg}
   obtain ⟨holds, hw, hc, hk⟩ := each q.2 (placed_mem mem)
   have pq := pend q mem
   rw [hw, hc] at pq
-  exact ⟨res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind hk pq, holds, hk⟩
+  exact ⟨(res.resolve q.1 a q.2.frame q.2.count q.2.carry q.2.x q.2.kind hk pq).resolve_left hOpen,
+    holds, hk⟩
 
 /-- **A shared-opening Join.** The children are accepted only together:
     the equations of every child verifier and the one opening of all the
     committed tables hold as one fact (`Residual.shared`), and the exact
     static answers of every child are needed before any is an accepted
-    shell (`Residual.resolve2`). No child has an opening of its own, so no
+    shell (`Residual.resolve2`, off `e.openBad`). No child has an opening of its own, so no
     receipt of a child exists: the prover of the Join holds every table.
     The conclusion is the one of `closed_children`, at the arity
     `k.fan .shared`.
@@ -1173,16 +1180,18 @@ theorem shared_children {e : Experiment A ι} {p : Play ι deg}
     (res : Residual R J L H G k p e) (a : A) (tape : List E) (f : Frame)
     (count : Counter) (y : Carry ι)
     (has : k.Has (.join .shared)) (outer : e.shell tape (k.digest (.join .shared)) a f count y)
-    (last : y.Holds k.blended) (clean : ¬Leak (budget deg) p k.blended tape) :
+    (last : y.Holds k.blended) (clean : ¬Leak (budget deg) p k.blended tape)
+    (hOpen : ¬ e.openBad) :
     Children J G k p e a (k.fan .shared) tape f count := by
   obtain ⟨cs, ss, arity, rfl, fan, inc, comb, pool⟩ := res.shared has tape a f count y outer
   obtain ⟨ok, each⟩ := unfan fan clean last
-  have acc := res.resolve2 a cs (fun c mem => ⟨(each c mem).2.2.2, (each c mem).2.1, (each c mem).2.2.1⟩) pool
+  have acc := (res.resolve2 a cs
+    (fun c mem => ⟨(each c mem).2.2.2, (each c mem).2.1, (each c mem).2.2.1⟩) pool).resolve_left hOpen
   exact ⟨cs, ss, arity, by rw [← arity]; exact fan.count, rfl,
     fun q mem => ⟨acc q mem, (each q.2 (placed_mem mem)).1, (each q.2 (placed_mem mem)).2.2.2⟩, ok, inc, comb⟩
 
 private theorem lineage {e : Experiment A ι} {p : Play ι deg}
-    (localOK : Residual R J L H G k p e) (a : A) (n : Nat) :
+    (localOK : Residual R J L H G k p e) (hOpen : ¬ e.openBad) (a : A) (n : Nat) :
     ∀ (tape : List E), tape.length = n → ∀ (κ : Kind) (count : Counter) (f : Frame)
       (y : Carry ι), k.Has κ → e.shell tape (k.digest κ) a f count y → y.Holds k.blended →
       ¬Leak (budget deg) p k.blended tape → History R J L H G k e a tape count f y := by
@@ -1198,7 +1207,7 @@ private theorem lineage {e : Experiment A ι} {p : Play ι deg}
         localOK.step has tape a f count y outer
       obtain ⟨ok,holds,hw,hc⟩ := unwind h clean last
       rw [hw,hc] at pend
-      have acc := localOK.resolve past a g old prev x κ' h.flag.lt pend
+      have acc := (localOK.resolve past a g old prev x κ' h.flag.lt pend).resolve_left hOpen
       have shorter : past.length < n := by
         simp only [List.length_cons] at len
         omega
@@ -1206,8 +1215,8 @@ private theorem lineage {e : Experiment A ι} {p : Play ι deg}
     | join o =>
       have kids : Children J G k p e a (k.fan o) tape f count := by
         cases o with
-        | closed => exact closed_children localOK a tape f count y has outer last clean
-        | shared => exact shared_children localOK a tape f count y has outer last clean
+        | closed => exact closed_children localOK a tape f count y has outer last clean hOpen
+        | shared => exact shared_children localOK a tape f count y has outer last clean hOpen
       obtain ⟨cs, ss, arity, _, rfl, accepted, ok, inc, comb⟩ := kids
       refine .join o arity (fun q mem => ?_) inc comb last
       obtain ⟨acc, holds, hk⟩ := accepted q mem
@@ -1221,32 +1230,49 @@ private theorem lineage {e : Experiment A ι} {p : Play ι deg}
         (fun hh => ok (by rw [eq]; exact Leak.append pre hh))
 
 /-- **Full induction at any node.** An accepted shell of any kind the
-    registration has, with a
-    true final carry and no earlier fold failure has a complete lineage.
+    registration has, with a true final carry, no opening bad event (`¬ e.openBad`),
+    and no earlier fold failure has a complete lineage.
     The measure is the tape: no assumption is made about any child. -/
 theorem induction_at {e : Experiment A ι} {p : Play ι deg}
-    (localOK : Residual R J L H G k p e) (a : A)
+    (localOK : Residual R J L H G k p e) (hOpen : ¬ e.openBad) (a : A)
     (tape : List E) (κ : Kind) (count : Counter) (f : Frame) (y : Carry ι) (has : k.Has κ)
     (outer : e.shell tape (k.digest κ) a f count y)
     (last : y.Holds k.blended) (clean : ¬Leak (budget deg) p k.blended tape) :
     History R J L H G k e a tape count f y :=
-  lineage localOK a tape.length tape rfl κ count f y has outer last clean
+  lineage localOK hOpen a tape.length tape rfl κ count f y has outer last clean
 
 #assert_std_axioms base_of_neutral closed_children shared_children History.reaches induction_at
 
 /-! ## The failure event and its count -/
 
-/-- Fresh-coins risk after local extraction. A failed verification lineage
-    is already counted, even when the underlying anchor happened to be
-    valid. The extracted experiment and anchor may depend on the tape. All
-    pre-challenge cuts must be explained by a single adaptive strategy. -/
-def Failure (A : Type) (R : List Word → List Word → List Word → Prop)
+/-- Fresh-coins line-fold risk after local extraction (off the opening bad event `e.openBad`).
+    Counted by `failures` and bounded over the line-fold coins by `adaptive`. -/
+def LineFailure (A : Type) (R : List Word → List Word → List Word → Prop)
     (J : List Word → List Word → List Word → List Word → Prop)
     (L : Leaf) (H : Compress) (G : Combine)
     (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
   ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J L H G k p e ∧
-    k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended ∧
+    ¬ e.openBad ∧ k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended ∧
     ¬ History R J L H G k e a coins.reverse count f y
+
+/-- Opening-coin bad event for an accepted shell (e.g., an exceptional batching or index-round
+    coin in a shared-opening forest opening, or a child BinPcs opening soundness failure).
+    Bounded over the opening's coins rather than the line-fold coins. -/
+def OpenFailure (A : Type) (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop)
+    (L : Leaf) (H : Compress) (G : Combine)
+    (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
+  ∃ (e : Experiment A ι) (a : A) (f : Frame) (y : Carry ι), Residual R J L H G k p e ∧
+    e.openBad ∧ k.Has κ ∧ e.shell coins.reverse (k.digest κ) a f count y ∧ y.Holds k.blended
+
+/-- Combined receipt failure event: either a line-fold failure (`LineFailure`, counted over the
+    line-fold coins by `adaptive`) or an opening-coin bad event (`OpenFailure`, bounded over the
+    opening's coins by `CyclePool.forest_pool_bad_count_le` and BinPcs opening soundness). -/
+def Failure (A : Type) (R : List Word → List Word → List Word → Prop)
+    (J : List Word → List Word → List Word → List Word → Prop)
+    (L : Leaf) (H : Compress) (G : Combine)
+    (k : KeyList ι) (p : Play ι deg) (κ : Kind) (count : Counter) (coins : List E) : Prop :=
+  LineFailure A R J L H G k p κ count coins ∨ OpenFailure A R J L H G k p κ count coins
 
 private noncomputable def escaped (k : KeyList ι) (p : Play ι deg) (coins : List E) : Bool := by
   classical
@@ -1285,7 +1311,7 @@ noncomputable def failures (A : Type) (R : List Word → List Word → List Word
     (rounds : Nat) (S : List E) : Nat := by
   classical
   exact ((Twist.tuples S rounds).filter fun xs =>
-    decide (Failure A R J L H G k p κ count xs)).length
+    decide (LineFailure A R J L H G k p κ count xs)).length
 
 /-- Divide by |S|^(rounds+1) for the conditional algebraic loss: at most
     `(deg + 2) * rounds / |S|`. Every round is charged the line degree
@@ -1293,7 +1319,7 @@ noncomputable def failures (A : Type) (R : List Word → List Word → List Word
     is exact for fold rounds and generous for projection rounds.
     Using leak prefixes instead of assuming a correct complete trace
     is essential. A false fresh answer can block predecessor extraction.
-    Undischarged premises: `Residual` (inside `Failure`) and the degree
+    Undischarged premises: `Residual` (inside `LineFailure`) and the degree
     bounds `hw`, `hc` of the registered maps, which no theorem establishes
     for the Rust keys (docs/notes/cycle-degree.md argues them by hand). -/
 theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop)
@@ -1311,12 +1337,12 @@ theorem adaptive (A : Type) (R : List Word → List Word → List Word → Prop)
     unfold failures
     apply Twist.length_filter_mono
     intro tape _ ha
-    obtain ⟨e, a, f, y, ok, has, outer, final, bad⟩ := of_decide_eq_true ha
+    obtain ⟨e, a, f, y, ok, hOpen, has, outer, final, bad⟩ := of_decide_eq_true ha
     unfold h escaped
     apply decide_eq_true
     apply Classical.byContradiction
     intro clean
-    exact bad (induction_at ok a _ κ count f y has outer final clean)
+    exact bad (induction_at ok hOpen a _ κ count f y has outer final clean)
   have init : h [] = false := by simp [h,escaped,Leak]
   have b := Twist.rbr_count S h (budget deg) rounds (fun pre _ c => escape k p hw hc S nd pre c)
     rounds [] (by simp) init
@@ -1362,10 +1388,11 @@ theorem reaches (res : Residual R J L H G k p e) (ok : Decision k e a f κ count
     (clean : ¬ Failure A R J L H G k p κ count coins) :
     ∃ log : Log, log.size = value count ∧
       Run R J (e.start a) log f.state ∧ log.digest L H G = f.digest := by
-  obtain ⟨has,y,accepted,last⟩ := ok
+  obtain ⟨has, y, accepted, last⟩ := ok
+  have hOpen : ¬ e.openBad := fun ho => clean (Or.inr ⟨e, a, f, y, res, ho, has, accepted, last⟩)
   have tr : History R J L H G k e a coins.reverse count f y :=
     Classical.byContradiction fun h =>
-      clean ⟨e,a,f,y,res,has,accepted,last,h⟩
+      clean (Or.inl ⟨e, a, f, y, res, hOpen, has, accepted, last, h⟩)
   exact tr.reaches.2
 
 /-- A registration without a Join key: the state is reached from a start

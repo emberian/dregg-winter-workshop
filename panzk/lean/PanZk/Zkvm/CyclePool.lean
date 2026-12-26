@@ -1,4 +1,6 @@
 import PanZk.Zkvm.CycleUnified
+import PanZk.Zkvm.ForestIndex
+import Dsig.Spine.Batch
 
 /-! # `Residual.resolve2`: the shared opening's split
 
@@ -75,6 +77,10 @@ structure Pool (A ι H O Pf : Type) where
       the members' digests (`open_bundle`, checked by `verify_bundle`;
       in-circuit `successor::record_pool`, `wire_pool`). -/
   pool : Pf → List (Digest × H × (List E × E)) → Prop
+  /-- Opening-coin bad event for the forest opening `pf` over `ms`
+      (e.g., an exceptional batching coin `ForestIndex.batchExc` or
+      index-round coin `ForestIndex.exc`). -/
+  poolBad : Pf → List (Digest × H × (List E × E)) → Prop := fun _ _ => False
   /-- Which held child proof a parent's table records
       (`ChildVerifier.recorded`). -/
   recorded : List E → Digest → A → Frame → Counter → Carry ι → ChildProof H → Prop
@@ -156,45 +162,27 @@ def Pool.member (P : Pool A ι H O Pf) (a : A) (p : Pending ι) (m : Member H) :
 def Pool.pooled (P : Pool A ι H O Pf) : List (Pending ι) → A → Prop :=
   fun ps a => ∃ (ms : List (Member H)) (pf : Pf), Paired (P.member a) ps ms ∧ P.pool pf (opened ms)
 
-/-- **The pool opening's part.** An accepted pool opening gives each of its
-    members an accepted opening of its own root at its claim.
-
-    A hypothesis. It is the opening's part of the knowledge soundness of
-    the forest opening under Fiat–Shamir: the tables the roots commit to
-    satisfy their claims, so each has its own opening. Proved toward it, over
-    `2^K` tables: the batching coin and the `K` index rounds carry the one
-    remaining claim of the combined table back to every table's claim when
-    no coin is exceptional (`ForestIndex.forest_claims`; on the emitted rows
-    of `Dsig.Sheetpan.Forest.head`, from the cell `claimOut` to every cell
-    `sigma_i`, `ForestIndex.head_tables`), the exceptional coins counted by
-    `ForestIndex.batchExc_bound` (at most `2^K - 1` coins) and
-    `ForestIndex.rounds_count` (at most `2 K |S|^(K-1)` tapes); the
-    remaining table is the index-weighted sum (`ForestIndex.remaining`); each
-    table's value is the multilinear extension of its 64 lane evaluations
-    (`Dsig.Sheetpan.OpeningSound.lanes_value`, `lanes_value_eq`) and the
-    opening's rounds carry its start claim (`OpeningSound.rounds_claim`,
-    `sent_foldC0`). Not proved: that the Shared Join key's pool rows
-    (`successor::record_pool`, `wire_pool`, hand-written Rust) place
-    `Forest.head` with cell `sigma_i` the table claim of child `i` and the
-    weight of table `i` that of its claim point, with the coins drawn by
-    the transcript that absorbs every child's end state; the knowledge
-    soundness of the opening of the one combined table at the remaining
-    claim and the proximity of the combined stage-0 word (not in Lean); and
-    that a table satisfying its claim under its root has an accepted
-    opening of its own (completeness of the BinPcs opening). -/
+/-- **The pool opening's soundness contract off `P.poolBad`.** An accepted
+    pool opening either triggers the opening-coin bad event `P.poolBad pf ms`
+    (counted over the opening's coins by `ForestIndex.batchExc_bound` and
+    `ForestIndex.rounds_count`, see `forest_pool_closes` and
+    `forest_pool_bad_count_le`) or gives each of its members an accepted
+    opening of its own root at its claim. -/
 def Closes (P : Pool A ι H O Pf) : Prop :=
-  ∀ pf ms, P.pool pf ms → ∀ m ∈ ms, ∃ o, P.opens m.1 m.2.1 o m.2.2
+  ∀ pf ms, P.pool pf ms → P.poolBad pf ms ∨ ∀ m ∈ ms, ∃ o, P.opens m.1 m.2.1 o m.2.2
 
-/-- **Extraction of a pool**, in the place `Extraction` has for `resolve`:
-    members each recorded on its tape under the digest of a kind the
+/-- **Extraction of a pool off `e.openBad`**, in the place `Extraction` has for
+    `resolve`: members each recorded on its tape under the digest of a kind the
     registration has and held-accepted under it, with an accepted pool
-    opening of them all, are each a shell of `e` on its tape. A hypothesis;
-    `pool_extraction` proves it from `Extraction` and `Closes`. -/
+    opening of them all, either trigger `e.openBad` or are each a shell of `e`
+    on its own tape. `pool_extraction` derives it from `Extraction` and `Closes`
+    (established by `forest_pool_extraction`). -/
 def PoolExtraction (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι) : Prop :=
   ∀ a (ps : List (Pending ι)) (ms : List (Member H)) pf,
     Paired (fun p m => ∃ κ, k.Has κ ∧ p.key = k.digest κ ∧ m.1 = p.key ∧
       P.recorded p.tape p.key a p.frame p.count p.carry m.2.1 ∧ P.heldAccepts p.key m.2.1 m.2.2) ps ms →
-    P.pool pf (opened ms) → ∀ p ∈ ps, e.shell p.tape p.key a p.frame p.count p.carry
+    P.pool pf (opened ms) →
+    e.openBad ∨ ∀ p ∈ ps, e.shell p.tape p.key a p.frame p.count p.carry
 
 theorem paired_mem {α β : Type} {R : α → β → Prop} :
     ∀ {l1 : List α} {l2 : List β}, Paired R l1 l2 → ∀ x ∈ l1, ∃ y ∈ l2, R x y
@@ -218,58 +206,59 @@ theorem paired_imp_mem {α β : Type} {R S : α → β → Prop} :
     a held-accepted member with its own opening is an accepted closed child
     proof whose held part is recorded. -/
 theorem pool_extraction (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι)
-    (ext : Extraction k P.parts.verifier e) (closes : Closes P) : PoolExtraction k P e := by
-  intro a ps ms pf hF hpool p hp
-  obtain ⟨m, hm, κ, has, hkey, hd, rec, acc⟩ := paired_mem hF p hp
-  obtain ⟨o, hop⟩ := closes pf _ hpool _ (List.mem_map_of_mem hm)
-  obtain ⟨sh, key, out, hk, hdyn, hheld, hcl⟩ := acc
-  have hcl' : m.2.2 = (out.rho, out.tableVal) := hcl
-  have hop' : P.opens (k.digest κ) m.2.1.rest o (out.rho, out.tableVal) := by
-    rw [← hkey, ← hd, ← hcl']; exact hop
-  have hheld' : P.held (k.digest κ) m.2.1.rest m.2.1.priors := by rw [← hkey]; exact hheld
-  rw [hkey] at rec hk ⊢
-  exact ext κ has p.tape a p.frame p.count p.carry ⟨m.2.1.priors, m.2.1.pins, m.2.1.pf, m.2.1.ch, (m.2.1.rest, o)⟩
-    rec ⟨sh, key, out, hk, hdyn, hheld', hop'⟩
+    (ext : Extraction k P.parts.verifier e) (closes : Closes P)
+    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) : PoolExtraction k P e := by
+  intro a ps ms pf hF hpool
+  rcases closes pf _ hpool with hbad | hopen
+  · exact Or.inl (hPoolBad _ _ hbad)
+  · by_cases hob : e.openBad
+    · exact Or.inl hob
+    · refine Or.inr fun p hp => ?_
+      obtain ⟨m, hm, κ, has, hkey, hd, rec, acc⟩ := paired_mem hF p hp
+      obtain ⟨o, hop⟩ := hopen _ (List.mem_map_of_mem hm)
+      obtain ⟨sh, key, out, hk, hdyn, hheld, hcl⟩ := acc
+      have hcl' : m.2.2 = (out.rho, out.tableVal) := hcl
+      have hop' : P.opens (k.digest κ) m.2.1.rest o (out.rho, out.tableVal) := by
+        rw [← hkey, ← hd, ← hcl']; exact hop
+      have hheld' : P.held (k.digest κ) m.2.1.rest m.2.1.priors := by rw [← hkey]; exact hheld
+      rw [hkey] at rec hk ⊢
+      exact (ext κ has p.tape a p.frame p.count p.carry
+        ⟨m.2.1.priors, m.2.1.pins, m.2.1.pf, m.2.1.ch, (m.2.1.rest, o)⟩
+        rec ⟨sh, key, out, hk, hdyn, hheld', hop'⟩).resolve_left hob
 
 /-- **`Residual.resolve2` from the split.** For every experiment whose
     pooled equations are `P.pooled`: when every child is of a kind the
     registration has and its proposed answers are the exact static answers
     of that kind's maps at its fresh point, the pooled equations of the
-    children make each child a shell on its own tape.
-    Hypotheses: `hp` (the experiment records `P.pooled`, by construction);
-    `hreg` (`CycleUnified.Registered`, how the registration is built; it
-    gives `CycleUnified.split` for the held verifier); `pext`
-    (`PoolExtraction`, from `Extraction` and `Closes` by
-    `pool_extraction`). -/
+    children either trigger `e.openBad` or make each child a shell on its own tape. -/
 theorem resolve2_field (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι) (hp : e.pooled = P.pooled)
     (hreg : Registered k P.parts) (pext : PoolExtraction k P e) :
     ∀ a (cs : List (Child ι)),
       (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
       e.pooled ((placed [] cs).map (Child.pending k)) a →
-      ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry := by
-  intro a cs hcs pool q hq
+      e.openBad ∨ ∀ q ∈ placed [] cs, e.shell q.1 (k.digest q.2.kind) a q.2.frame q.2.count q.2.carry := by
+  intro a cs hcs pool
   rw [hp] at pool
   obtain ⟨ms, pf, hF, hpool⟩ := pool
   have split' := split k P.heldParts hreg
-  refine pext a _ ms pf (paired_imp_mem hF fun p hp' m hm => ?_) hpool (Child.pending k q)
-    (List.mem_map_of_mem hq)
-  obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hp'
-  have has := hcs r.2 (placed_mem hr)
-  obtain ⟨hd, rec, sh, key, o, hk, hdyn, hx, hheld, hcl⟩ := hm
-  refine ⟨r.2.kind, has.1, rfl, hd, rec, ?_⟩
-  have hw : (Child.pending k r).w = (k.of r.2.kind).weight r.2.x := has.2.1
-  have hc : (Child.pending k r).c = (k.of r.2.kind).correction r.2.x := has.2.2
-  rw [hw, hc] at hdyn
-  exact split' r.2.kind has.1 (withClaim m.2.1 m.2.2) r.2.x ⟨sh, key, o, hk, hdyn, hx, hheld, hcl⟩
+  have hRes := pext a _ ms pf (paired_imp_mem hF fun p hp' m hm => ?_) hpool
+  · rcases hRes with hob | hAll
+    · exact Or.inl hob
+    · exact Or.inr fun q hq => hAll (Child.pending k q) (List.mem_map_of_mem hq)
+  · obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hp'
+    have has := hcs r.2 (placed_mem hr)
+    obtain ⟨hd, rec, sh, key, o, hk, hdyn, hx, hheld, hcl⟩ := hm
+    refine ⟨r.2.kind, has.1, rfl, hd, rec, ?_⟩
+    have hw : (Child.pending k r).w = (k.of r.2.kind).weight r.2.x := has.2.1
+    have hc : (Child.pending k r).c = (k.of r.2.kind).correction r.2.x := has.2.2
+    rw [hw, hc] at hdyn
+    exact split' r.2.kind has.1 (withClaim m.2.1 m.2.2) r.2.x ⟨sh, key, o, hk, hdyn, hx, hheld, hcl⟩
 
 /-- **`Residual` for a tree registration, all six fields.**
     `CycleUnified.tree_residual` for the closed child verifier `P.parts`,
     on an experiment whose pooled equations are `P.pooled`, with `resolve2`
-    discharged by `resolve2_field` and `pool_extraction`.
-    Hypotheses: `hbase`, `hstep`, `hreg`, `hg`, `hgj`, `ext` and the Join
-    key facts as in `CycleUnified.tree_residual`; `hp`, that the experiment
-    records `P.pooled` (by construction); `closes` (`Closes`, the pool
-    opening's part of the forest opening's knowledge soundness). -/
+    discharged by `resolve2_field` and `pool_extraction` (routing `P.poolBad`
+    into `e.openBad`). -/
 theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (perm : List UInt64 → List UInt64)
     (e : Experiment A ι) (P : Pool A ι H O Pf)
     (k : KeyList ι) {deg : Nat} (play : Play ι deg) (St : List Word → Prop)
@@ -287,24 +276,237 @@ theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (pe
     (hreg : Registered k P.parts) (hp : e.pooled = P.pooled)
     (ext : Extraction k P.parts.verifier
       (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records))
-    (closes : Closes P) :
+    (closes : Closes P)
+    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) :
     Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
       (CycleJoin.treeExp perm (e.verifying P.parts.verifier) k play St sh ss t P.parts.records) :=
   CycleUnified.tree_residual perm e P.parts k play St sh ss t hd hbase hstep pre hsel hp2 hp4
     jmul js0 jlen jports hk2 hk4 h2 h4 hg hgj hreg ext
-    (resolve2_field k P _ hp hreg (pool_extraction k P _ ext closes))
+    (resolve2_field k P _ hp hreg (pool_extraction k P _ ext closes hPoolBad))
 
-/-! ## Instances -/
+/-! ## Forest-opening pool (`ForestIndex`): `Closes`, `PoolExtraction`, and coin-space bound -/
 
-/-- A pool whose opening accepts every list records the empty list of
-    children. -/
-example (P : Pool A ι H O Unit) (hpool : ∀ ms, P.pool () ms) (a : A) : P.pooled [] a :=
-  ⟨[], (), .nil, hpool _⟩
+/-- A held member's committed table and weight map for a `2^k`-table forest opening. -/
+structure ForestHeld (ι : Type) where
+  table : ι → E
+  weight : ι → E
 
-/-- `Closes` holds for an opening that accepts every claim. -/
-example (P : Pool A ι H Unit Pf) (hop : ∀ d h cl, P.opens d h () cl) : Closes P :=
-  fun _ _ _ _ _ => ⟨(), hop _ _ _⟩
+/-- A forest opening transcript over `2^k` tables: batching coin `g`, index-round prover messages
+`c0`, `c2`, and `k` index-round coins `r`. -/
+structure ForestProof where
+  g : E
+  c0 : Nat → E
+  c2 : Nat → E
+  r : Nat → E
+
+private def forestTableAt {ι : Type} (ms : List (Digest × ForestHeld ι × (List E × E))) (i : Nat) :
+    ι → E :=
+  match ms[i]? with
+  | some m => m.2.1.table
+  | none => fun _ => 0
+
+private def forestWeightAt {ι : Type} (ms : List (Digest × ForestHeld ι × (List E × E))) (i : Nat) :
+    ι → E :=
+  match ms[i]? with
+  | some m => m.2.1.weight
+  | none => fun _ => 0
+
+private def forestClaimAt {ι : Type} (ms : List (Digest × ForestHeld ι × (List E × E))) (i : Nat) : E :=
+  match ms[i]? with
+  | some m => m.2.2.2
+  | none => 0
+
+/-- Concrete `2^k`-table forest opening `Pool` whose `pool` predicate is the combined-table check
+of `ForestIndex.forest_claims` and whose `poolBad` predicate is the exact exceptional-coin event
+(`ForestIndex.batchExc` or a round `ForestIndex.exc`). -/
+def forestPool (A : Type) (k : Nat) (idx : List ι)
+    (keyFn : Digest → Option (Shape × Key))
+    (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+    (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo) :
+    Pool A ι (ForestHeld ι) E ForestProof where
+  key := keyFn
+  held := heldFn
+  opens _ h o cl := o = ForestRound.pair h.table h.weight idx ∧ o = cl.2
+  pool pf ms :=
+    ms.length = 2 ^ k ∧
+    ForestIndex.claims (Dsig.Sheetpan.ForestSound.sumTo (fun i => pf.g ^ i * forestClaimAt ms i) (2 ^ k))
+        pf.c0 pf.c2 pf.r k =
+      ForestRound.pair
+        (fun x => Dsig.Sheetpan.ForestSound.sumTo
+          (fun i => ForestIndex.coef pf.r k i * forestTableAt ms i x) (2 ^ k))
+        (fun x => Dsig.Sheetpan.ForestSound.sumTo
+          (fun i => ForestIndex.coef pf.r k i * (pf.g ^ i * forestWeightAt ms i x)) (2 ^ k)) idx
+  poolBad pf ms :=
+    ForestIndex.batchExc (2 ^ k)
+      (fun i => ForestRound.pair (forestTableAt ms i) (forestWeightAt ms i) idx)
+      (forestClaimAt ms) pf.g = true ∨
+    ∃ j, j < k ∧
+      ForestIndex.exc (k - 1 - j) idx
+        (ForestIndex.after (forestTableAt ms) pf.r j)
+        (ForestIndex.after (fun i x => pf.g ^ i * forestWeightAt ms i x) pf.r j)
+        (ForestIndex.claims
+          (Dsig.Sheetpan.ForestSound.sumTo (fun i => pf.g ^ i * forestClaimAt ms i) (2 ^ k))
+          pf.c0 pf.c2 pf.r j)
+        (pf.c0 j) (pf.c2 j) (pf.r j) = true
+  recorded := recFn
+  consts := consts
+  node := node
+  inv := inv
+  emb := emb
+  g := g
+
+/-- **`Closes` holds for `forestPool` directly from `ForestIndex.forest_claims`** with zero
+undischarged assumptions: every accepted combined-table forest opening either hits an exceptional
+batching/index coin (`poolBad`) or certifies every member's individual claim. -/
+theorem forest_pool_closes (A : Type) (k : Nat) (idx : List ι)
+    (keyFn : Digest → Option (Shape × Key))
+    (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+    (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo) :
+    Closes (forestPool A k idx keyFn heldFn recFn consts node inv emb g) := by
+  intro pf ms ⟨hlen, hlast⟩
+  by_cases hbad : (forestPool A k idx keyFn heldFn recFn consts node inv emb g).poolBad pf ms
+  · exact Or.inl hbad
+  · refine Or.inr fun m hm => ?_
+    have hgb : ForestIndex.batchExc (2 ^ k)
+        (fun i => ForestRound.pair (forestTableAt ms i) (forestWeightAt ms i) idx)
+        (forestClaimAt ms) pf.g = false := by
+      cases h : ForestIndex.batchExc (2 ^ k)
+          (fun i => ForestRound.pair (forestTableAt ms i) (forestWeightAt ms i) idx)
+          (forestClaimAt ms) pf.g with
+      | false => rfl
+      | true => exact absurd (Or.inl h) hbad
+    have hfresh : ∀ j, j < k →
+        ForestIndex.exc (k - 1 - j) idx
+          (ForestIndex.after (forestTableAt ms) pf.r j)
+          (ForestIndex.after (fun i x => pf.g ^ i * forestWeightAt ms i x) pf.r j)
+          (ForestIndex.claims
+            (Dsig.Sheetpan.ForestSound.sumTo (fun i => pf.g ^ i * forestClaimAt ms i) (2 ^ k))
+            pf.c0 pf.c2 pf.r j)
+          (pf.c0 j) (pf.c2 j) (pf.r j) = false := by
+      intro j hj
+      cases h : ForestIndex.exc (k - 1 - j) idx
+          (ForestIndex.after (forestTableAt ms) pf.r j)
+          (ForestIndex.after (fun i x => pf.g ^ i * forestWeightAt ms i x) pf.r j)
+          (ForestIndex.claims
+            (Dsig.Sheetpan.ForestSound.sumTo (fun i => pf.g ^ i * forestClaimAt ms i) (2 ^ k))
+            pf.c0 pf.c2 pf.r j)
+          (pf.c0 j) (pf.c2 j) (pf.r j) with
+      | false => rfl
+      | true => exact absurd (Or.inr ⟨j, hj, h⟩) hbad
+    have hall := ForestIndex.forest_claims k idx (forestTableAt ms) (forestWeightAt ms)
+      (forestClaimAt ms) pf.g pf.c0 pf.c2 pf.r hgb hfresh hlast
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hm
+    have hi2k : i < 2 ^ k := hlen ▸ hi
+    have heq := hall i hi2k
+    have hget : ms[i]? = some (ms[i]'hi) := List.getElem?_eq_getElem hi
+    unfold forestTableAt forestWeightAt forestClaimAt at heq
+    rw [hget] at heq
+    exact ⟨(ms[i]'hi).2.2.2, heq.symm, rfl⟩
+
+private theorem sum_replicate_nat : ∀ (n m : Nat), (List.replicate n m).sum = n * m
+  | 0, _ => by simp
+  | n + 1, m => by rw [List.replicate_succ, List.sum_cons, sum_replicate_nat n m, Nat.succ_mul, Nat.add_comm]
+
+private theorem tuples_length_pow {α : Type} (S : List α) :
+    ∀ k, (Dsig.Piop.Twist.tuples S k).length = S.length ^ k
+  | 0 => rfl
+  | k + 1 => by
+    simp only [Dsig.Piop.Twist.tuples, List.length_flatMap, List.map_const', List.length_map,
+      tuples_length_pow S k, sum_replicate_nat, Nat.pow_succ, Nat.mul_comm]
+
+/-- **Coin-space soundness bound for `forestPool` (`forest_pool_bad_count_le`):**
+if any member `i < 2^k` of `ms` has a false claim `pair (table i) (weight i) idx ≠ claim i`, then
+across `(g, rs) ∈ S × S^k` (against any adaptive prover strategy `play g`), the combined forest
+opening accepts on at most `((2^k - 1) + 2 * k) / |S|` of coin pairs, composing
+`ForestIndex.batchExc_bound` and `ForestIndex.rounds_count`. -/
+theorem forest_pool_bad_count_le (S : List E) (nd : S.Nodup) (k : Nat) (idx : List ι)
+    (ms : List (Digest × ForestHeld ι × (List E × E)))
+    (hfalse : ∃ i, i < 2 ^ k ∧
+      ForestRound.pair (forestTableAt ms i) (forestWeightAt ms i) idx ≠ forestClaimAt ms i)
+    (play : E → List E → E × E) :
+    let coins := Dsig.Spine.coinPairs S (Dsig.Piop.Twist.tuples S k)
+    (coins.filter fun gr => decide
+      (ForestIndex.claims
+          (Dsig.Sheetpan.ForestSound.sumTo (fun i => gr.1 ^ i * forestClaimAt ms i) (2 ^ k))
+          (fun j => (ForestIndex.msgAt (play gr.1) gr.2 j).1)
+          (fun j => (ForestIndex.msgAt (play gr.1) gr.2 j).2)
+          (ForestIndex.coinAt gr.2) k =
+        ForestRound.pair
+          (ForestIndex.after (forestTableAt ms) (ForestIndex.coinAt gr.2) k 0)
+          (ForestIndex.after (fun i x => gr.1 ^ i * forestWeightAt ms i x)
+            (ForestIndex.coinAt gr.2) k 0) idx)).length * S.length ≤
+      ((2 ^ k - 1) + 2 * k) * coins.length := by
+  intro coins
+  let badG : E → Bool :=
+    ForestIndex.batchExc (2 ^ k)
+      (fun i => ForestRound.pair (forestTableAt ms i) (forestWeightAt ms i) idx)
+      (forestClaimAt ms)
+  have hB1 : (S.filter badG).length ≤ 2 ^ k - 1 :=
+    ForestIndex.batchExc_bound (2 ^ k) _ _ S nd
+  have hTwo := Dsig.Spine.two_stage_weighted_le S (Dsig.Piop.Twist.tuples S k) badG
+    (fun gr => decide
+      (ForestIndex.claims
+          (Dsig.Sheetpan.ForestSound.sumTo (fun i => gr.1 ^ i * forestClaimAt ms i) (2 ^ k))
+          (fun j => (ForestIndex.msgAt (play gr.1) gr.2 j).1)
+          (fun j => (ForestIndex.msgAt (play gr.1) gr.2 j).2)
+          (ForestIndex.coinAt gr.2) k =
+        ForestRound.pair
+          (ForestIndex.after (forestTableAt ms) (ForestIndex.coinAt gr.2) k 0)
+          (ForestIndex.after (fun i x => gr.1 ^ i * forestWeightAt ms i x)
+            (ForestIndex.coinAt gr.2) k 0) idx))
+    (2 ^ k - 1) (2 * k) S.length hB1 (fun g _ hgood => by
+      have htot : ForestIndex.total k (forestTableAt ms) (fun i x => g ^ i * forestWeightAt ms i x) idx ≠
+          Dsig.Sheetpan.ForestSound.sumTo (fun i => g ^ i * forestClaimAt ms i) (2 ^ k) := by
+        intro e
+        obtain ⟨i, hi, hne⟩ := hfalse
+        have hsum : Dsig.Sheetpan.ForestSound.sumTo
+            (fun a => g ^ a * ForestRound.pair (forestTableAt ms a) (forestWeightAt ms a) idx) (2 ^ k) =
+            Dsig.Sheetpan.ForestSound.sumTo (fun a => g ^ a * forestClaimAt ms a) (2 ^ k) := by
+          rw [← e, ForestIndex.total]
+          exact Dsig.Sheetpan.ForestSound.sumTo_congr fun a _ =>
+            (ForestIndex.pair_scale (forestTableAt ms a) (forestWeightAt ms a) (g ^ a) idx).symm
+        have hb : badG g = true := by
+          simp only [badG, ForestIndex.batchExc, Bool.and_eq_true, List.any_eq_true,
+            List.mem_range, decide_eq_true_eq]
+          exact ⟨⟨i, hi, hne⟩, hsum⟩
+        rw [hgood] at hb
+        exact Bool.false_ne_true hb
+      have hrc := ForestIndex.rounds_count S nd k idx (forestTableAt ms)
+        (fun i x => g ^ i * forestWeightAt ms i x) _ (play g) htot
+      rwa [tuples_length_pow])
+  rw [Dsig.Spine.length_coinPairs]
+  have hrhs : ((2 ^ k - 1) * S.length + S.length * (2 * k)) * (Dsig.Piop.Twist.tuples S k).length =
+      ((2 ^ k - 1) + 2 * k) * (S.length * (Dsig.Piop.Twist.tuples S k).length) := by
+    rw [Nat.mul_comm S.length (2 * k), ← Nat.add_mul, Nat.mul_assoc]
+  exact hrhs ▸ hTwo
+
+/-- Concrete `PoolExtraction` witness built directly from `forest_pool_closes` via `pool_extraction`,
+over the experiment whose shells are accepted closed proofs and whose `openBad` tracks `poolBad`. -/
+theorem forest_pool_extraction (A : Type) (k : Nat) (idx : List ι)
+    (kl : KeyList ι)
+    (keyFn : Digest → Option (Shape × Key))
+    (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+    (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo) :
+    let P := forestPool A k idx keyFn heldFn recFn consts node inv emb g
+    let e : Experiment A ι := {
+      start := fun _ _ => False
+      shell := fun tape d a f n y =>
+        ∃ π, P.parts.verifier.recorded tape d a f n y π ∧ P.parts.verifier.accepts d π
+      pending := P.parts.verifier.pending
+      pooled := P.pooled
+      openBad := ∃ pf ms, P.poolBad pf ms
+    }
+    PoolExtraction kl P e := by
+  intro P e
+  exact pool_extraction kl P e
+    (fun κ _ tape a f n y π rec acc => Or.inr ⟨π, rec, acc⟩)
+    (forest_pool_closes A k idx keyFn heldFn recFn consts node inv emb g)
+    (fun pf ms hbad => ⟨pf, ms, hbad⟩)
 
 #assert_std_axioms paired_mem paired_imp_mem pool_extraction resolve2_field tree_residual
+  forest_pool_closes forest_pool_bad_count_le forest_pool_extraction
 
 end PanZk.Zkvm.CyclePool

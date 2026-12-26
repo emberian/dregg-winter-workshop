@@ -251,8 +251,9 @@ theorem slot_residual (perm : List UInt64 → List UInt64) {A H O Pf : Type} (e 
     (hreg : Registered k P.parts) (hp : e.pooled = P.pooled) (hnostep : P.key (k.digest .step) = none)
     (ext : ∀ κ, κ ≠ .step → k.Has κ → ∀ tape a g n y π, P.parts.verifier.recorded tape (k.digest κ) a g n y π →
       P.parts.verifier.accepts (k.digest κ) π →
-      (slotExp perm e P k play b rec.Rows bc t).shell tape (k.digest κ) a g n y)
-    (closes : Closes P) :
+      e.openBad ∨ (slotExp perm e P k play b rec.Rows bc t).shell tape (k.digest κ) a g n y)
+    (closes : Closes P)
+    (hPoolBad : ∀ pf ms, P.poolBad pf ms → e.openBad) :
     Residual (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts) (leafDigest perm) (stepDigest perm)
       (joinDigest perm) k play (slotExp perm e P k play b rec.Rows bc t) := by
   have res := PanZk.Zkvm.CyclePool.tree_residual (Rel := fun _ _ _ => False) perm e P k play (SlotStart bc)
@@ -271,7 +272,7 @@ theorem slot_residual (perm : List UInt64 → List UInt64) {A H O Pf : Type} (e 
         rw [hn] at hk
         cases hk
       · exact ext κ hκ has tape a g n y π hr acc)
-    closes
+    closes hPoolBad
   rwa [join_eq perm t.j2 hjc hjp hjh] at res
 
 end Registration

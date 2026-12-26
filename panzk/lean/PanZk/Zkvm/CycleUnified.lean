@@ -310,9 +310,10 @@ theorem tree_residual {Rel : List Word → List Word → List Word → Prop} (pe
       (∀ c ∈ cs, k.Has c.kind ∧ c.w = (k.of c.kind).weight c.x ∧ c.c = (k.of c.kind).correction c.x) →
       (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).pooled
         ((placed [] cs).map (Child.pending k)) a →
-      ∀ q ∈ placed [] cs,
-        (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).shell q.1 (k.digest q.2.kind) a
-          q.2.frame q.2.count q.2.carry) :
+      (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).openBad ∨
+        ∀ q ∈ placed [] cs,
+          (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records).shell q.1 (k.digest q.2.kind) a
+            q.2.frame q.2.count q.2.carry) :
     Residual Rel (t.j2.J perm) (leafDigest perm) (stepDigest perm) (joinDigest perm) k play
       (CycleJoin.treeExp perm (e.verifying V.verifier) k play St sh ss t V.records) :=
   PanZk.Zkvm.CycleResolve.tree_residual perm e V.verifier k play St sh ss t V.records hd hbase hstep pre hsel hp2 hp4
