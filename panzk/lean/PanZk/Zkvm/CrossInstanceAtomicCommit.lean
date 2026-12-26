@@ -262,6 +262,11 @@ theorem Arbiter.Line.of_suffix {h g : Statement α} (l : A.Line h) (at_ : A.base
 def Arbiter.ByTable (A : Arbiter ι α) (g x : Statement α) : Prop := ∃ b k a, x = b :: k ∧ A.term k = A.term g ∧
   (∀ i ∈ (A.net.table g).voters, a i = true → A.net.signs i x) ∧ (A.net.table g).Quorum a
 
+/-- Each statement of a certified line is certified by the table before it. -/
+theorem Arbiter.Line.byTable {h : Statement α} (l : A.Line h) {b : List α} {g : Statement α} (s : b :: g <:+ h) (at_ : A.base <:+ g) : A.ByTable g (b :: g) := by
+  obtain ⟨a, ha, qa⟩ := l.2 b g s at_
+  exact ⟨b, g, a, rfl, rfl, ha, qa⟩
+
 /-- **What an arbiter has to be for its word to count.** What a table that is reached from the agreed statement certifies, whenever it signs, is one statement a number, by batches
 that write by the law and in time. -/
 structure Arbiter.Sound (A : Arbiter ι α) : Prop where
@@ -348,8 +353,7 @@ theorem line_writes (sound : A.Sound) {g : Statement α} (at_ : A.base <:+ g) : 
     rcases List.suffix_cons_iff.mp s with e | s
     · rw [e]; exact .refl _
     · have lt := l.of_suffix (at_.trans s) (List.suffix_cons b t)
-      obtain ⟨a, ha, qa⟩ := l.2 b t (List.suffix_refl _) lt.1
-      exact (line_writes sound at_ lt s).trans (sound.writes t lt b t ⟨b, t, a, rfl, rfl, ha, qa⟩)
+      exact (line_writes sound at_ lt s).trans (sound.writes t lt b t (l.byTable (List.suffix_refl _) lt.1))
 
 /-- **A line may be shown in parts.** What a sound arbiter is heard to say from a statement `g` on, to which there is a line, it is heard to say from the agreed one on
 (Rust `Instance::after`). -/

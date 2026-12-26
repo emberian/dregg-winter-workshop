@@ -181,6 +181,11 @@ private def RunInv (dict : List DictRec) (ops : List OpRec) (mem₀ : Nat → Na
   (∀ a, a ∉ (dict.map (·.slot)).map BoundarySlot.addr → mem a = mem₀ a) ∧
   ∀ k d, dict[k]? = some d → CellInv ops i mem k d
 
+/-- Before the first op every cell holds its pre value. -/
+private theorem cellInv_start {ops : List OpRec} {mem : Nat → Nat} {k : Nat} {d : DictRec} (pre : mem d.slot.addr = d.slot.preVal) :
+    CellInv ops 0 mem k d :=
+  .inl ⟨fun q _ hq => absurd hq (Nat.not_lt_zero q), pre⟩
+
 /-- The cell of an op's slot holds the op's `curV` when its turn comes. -/
 private theorem cell_curV {dict : List DictRec} {ops : List OpRec} {mem : Nat → Nat}
     (hop : ∀ i r, ops[i]? = some r → opRowOk dict ops i r = true)
@@ -300,7 +305,7 @@ theorem shardCheck_sound (dict : List DictRec) (ops : List OpRec)
   obtain ⟨hs, hdict, hop⟩ := (shardCheck_iff dict ops).mp h
   refine ⟨hs, fun mem₀ hpre => ?_⟩
   have hinit : RunInv dict ops mem₀ 0 mem₀ := by
-    refine ⟨fun _ _ => rfl, fun k d hd => Or.inl ⟨fun q _ hq => absurd hq (Nat.not_lt_zero q), ?_⟩⟩
+    refine ⟨fun _ _ => rfl, fun k d hd => cellInv_start ?_⟩
     exact hpre d.slot (List.mem_map.mpr ⟨d, List.mem_of_getElem? hd, rfl⟩)
   obtain ⟨mem, hrun, hout, hcells⟩ := runInv_run hs hop ops.length 0 mem₀ (Nat.zero_add _) hinit
   rw [List.drop_zero] at hrun

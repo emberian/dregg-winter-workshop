@@ -102,6 +102,17 @@ theorem backed_stays {P : Type} {cfg : Config} {be : Backend P} {acts : List (Ac
   have := solanaSquared_zero_inflation native acts h
   unfold Backed at b ⊢; omega
 
+/-- A ledger that nobody paid into yet holds nothing, and so does its vault. -/
+theorem backed_opened {s : L2State} (accounts : s.accounts = []) (fees : s.fees = 0) (vault : net s.vault native = 0) : Backed s := by
+  unfold Backed supply
+  rw [accounts, fees, vault]
+  rfl
+
+/-- **The ledger holds the lamports that its vault does, after any actions of anybody** since it was opened. -/
+theorem backed_reached {P : Type} {cfg : Config} {be : Backend P} {acts : List (Action P)} {s s' : L2State} (accounts : s.accounts = [])
+    (fees : s.fees = 0) (vault : net s.vault native = 0) (h : applyAll cfg be s acts = some s') : Backed s' :=
+  backed_stays h (backed_opened accounts fees vault)
+
 /-- **The next deposit is an item**, wherever it goes. -/
 theorem deposit_never_blocks {c : Cx} {s : L2State} (h : Rel H Q c s) (idle : c.op = 0#64) (backed : Backed s) (room : c.inbox + 1#64 ≠ 0#64)
     (k back what : Dg) {n : Word} (amount : n.toNat < lim) (held : c.vault.toNat + n.toNat < lim) :

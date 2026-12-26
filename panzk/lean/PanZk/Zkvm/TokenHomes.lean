@@ -270,6 +270,14 @@ def Shows (w : World L K C) (top : L) (b : Books K C M) : Prop := ∀ k s, (k, s
   | .home c => ∃ m, w.slot top k = some ⟨m, .here c⟩
   | .away c => (∃ m d i, w.slot top k = some ⟨m, .away d i⟩) ∧ ∃ p, At w top k p c
 
+/-- **The books are true when they are opened**: of a world where each listed account is home at `top`. -/
+theorem opened_shows {w : World L K C} {top : L} {l : List (K × C)} (home : ∀ e ∈ l, ∃ m, w.slot top e.1 = some ⟨m, .here e.2⟩) :
+    Shows w top (opened (M := M) l) := by
+  intro k s m
+  obtain ⟨e, he, eq⟩ := List.mem_map.1 m
+  cases eq
+  exact home e he
+
 /-- **A move below, a death included, leaves the books true**: what is away has what it had, so the reserve is still its tokens. Only moves that take an account from `top` or
 put it there are steps of the bridge. -/
 theorem Shows.move {depth : L → Nat} {w w' : World L K C} (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {top : L} {b : Books K C M} (s : Shows w top b)

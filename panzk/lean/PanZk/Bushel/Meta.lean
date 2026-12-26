@@ -543,6 +543,15 @@ def MetaBushel (T : FloorTheory) : BushelSpec where
   inv_init := fun g => ⟨rfl, g.refines, g.live, g.digest, fun _ h => h, Nat.le_refl _⟩
   inv_step := fun c g s o s' ds hi h => metaInv_step T c g s o s' ds hi h
 
+/-- A class starts within its floor. -/
+theorem metaInv_genesis (T : FloorTheory) (g : MetaGenesis T) : MetaInv T g g.state := (MetaBushel T).inv_init g
+
+/-- **Whatever its controllers and optimizers did to a class, its code refines the genesis floor and keeps it live**, and its layout reads every
+commitment that the first one read. -/
+theorem metaInv_reachable (T : FloorTheory) (g : MetaGenesis T) (os : List (MetaBushel T).Call) (s : MetaState) (ds : DeltaVec)
+    (h : (MetaBushel T).run g g.state os = some (s, ds)) : MetaInv T g s :=
+  (MetaBushel T).inv_reachable g os s ds h
+
 /-! ## Identity -/
 
 /-- The class object of bushel `id`: the object of `MetaBushel` named by the index `id`. -/
@@ -1608,6 +1617,11 @@ def multiCellMigStep (W : MultiCellAnchorWorld) (cell : CellId) (ev : MigEvent) 
 def MultiCellMigInv (W : MultiCellAnchorWorld) : Prop :=
   ∀ cell : CellId, MigInv (W cell)
 
+/-- Each cell anchored on a domain of its own, at a commitment of its own. -/
+theorem multiCell_genesis_inv (d₀ : CellId → OrderingDomain) (c₀ : CellId → Digest50) :
+    MultiCellMigInv fun cell => genesisWorld (d₀ cell) (c₀ cell) :=
+  fun cell => genesis_migInv (d₀ cell) (c₀ cell)
+
 theorem multiCellMigStep_preserves_inv (W W' : MultiCellAnchorWorld) (cell : CellId) (ev : MigEvent)
     (hi : MultiCellMigInv W) (h : multiCellMigStep W cell ev = some W') :
     MultiCellMigInv W' := by
@@ -1624,6 +1638,26 @@ theorem multiCellMigStep_preserves_inv (W W' : MultiCellAnchorWorld) (cell : Cel
       exact migInv_step (W c') w' ev (hi c') hm
     · rw [MultiCellAnchorWorld.setCell_other W w' he]
       exact hi c'
+
+/-- The anchors of all cells after a list of events, each at one cell and accepted or refused. -/
+def multiCellMigRun (W : MultiCellAnchorWorld) (evs : List (CellId × MigEvent)) : MultiCellAnchorWorld :=
+  evs.foldl (fun W e => (multiCellMigStep W e.1 e.2).getD W) W
+
+theorem multiCellMigRun_inv : ∀ (evs : List (CellId × MigEvent)) (W : MultiCellAnchorWorld), MultiCellMigInv W →
+    MultiCellMigInv (multiCellMigRun W evs)
+  | [], _, hi => hi
+  | (cell, ev) :: evs, W, hi => multiCellMigRun_inv evs _ (by
+      show MultiCellMigInv ((multiCellMigStep W cell ev).getD W)
+      cases h : multiCellMigStep W cell ev with
+      | none => exact hi
+      | some W' => exact multiCellMigStep_preserves_inv W W' cell ev hi h)
+
+/-- **No cell is ever spendable on two anchors**, from the cells' first anchors on and through any events at any of them. -/
+theorem multiCell_no_dual_spend (d₀ : CellId → OrderingDomain) (c₀ : CellId → Digest50) (evs : List (CellId × MigEvent)) (cell : CellId)
+    {d₁ d₂ : OrderingDomain} {c₁ c₂ : Digest50}
+    (h₁ : (multiCellMigRun (fun cell => genesisWorld (d₀ cell) (c₀ cell)) evs cell d₁).phase = .live c₁)
+    (h₂ : (multiCellMigRun (fun cell => genesisWorld (d₀ cell) (c₀ cell)) evs cell d₂).phase = .live c₂) : d₁ = d₂ :=
+  migInv_one_live (multiCellMigRun_inv evs _ (multiCell_genesis_inv d₀ c₀) cell) h₁ h₂
 
 /-- Per-cell isolation:
 Freezing cell `(b, i)` on `src` never freezes or modifies sibling cell `(b, j)` (`j ≠ i`) of the
@@ -1719,7 +1753,9 @@ end PanZk.Bushel
   PanZk.Bushel.setDefaultDomain_keeps_code
   PanZk.Bushel.setDefaultDomain_keeps_layout
   PanZk.Bushel.setTransferHook_arms_registry
+  PanZk.Bushel.metaInv_reachable
   PanZk.Bushel.multiCellMigStep_preserves_inv
+  PanZk.Bushel.multiCell_no_dual_spend
   PanZk.Bushel.multiCell_freeze_preserves_siblings
   PanZk.Bushel.multiCell_migrate_two_phase
   PanZk.Bushel.tooth_freezing_one_cell_does_not_freeze_sibling_or_class

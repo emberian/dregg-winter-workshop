@@ -20,6 +20,21 @@ variable {H : Comp} {Q : Asked}
 /-- A state with the book's mint invariant, independently of any query set. -/
 def RegisteredMints (H : Comp) (s : L2State) := MintsIn H (fun _ _ => True) s.registry s.accounts
 
+/-- A ledger without accounts has no mint that is not registered. -/
+theorem registeredMints_opened {s : L2State} (accounts : s.accounts = []) : RegisteredMints H s := by
+  intro e he
+  rw [accounts] at he
+  exact absurd he List.not_mem_nil
+
+/-- **Every state that a proof is of has its mints registered**: it is part of what the proof's trace has of the state (`StateIn`), whatever blocks that trace hashed. -/
+theorem registeredMints_of_within {s : L2State} (w : StateIn H Q s) : RegisteredMints H s := by
+  have all : ∀ (l : List Dg) (x : Dg), ChainIn H (fun _ _ => True) x l := by
+    intro l
+    induction l with
+    | nil => exact fun _ => trivial
+    | cons _ _ ih => exact fun _ => ⟨trivial, ih _⟩
+  exact fun e he n b m d eq => let ⟨a, r, _⟩ := w.mints e he n b m d eq; ⟨a, r, all _ _⟩
+
 def mintInputs (H : Comp) (e : Key × Account) : Queries :=
   match e.2 with
   | .mint .. => chainInputs H Dg.zero (assetOfL (nar e.1))

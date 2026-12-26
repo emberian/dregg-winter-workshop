@@ -587,9 +587,76 @@ theorem front_run_refused {Checked : Claim → Prop} {vk : Kernel → Digest} {n
     (only : ∀ c, Checked c → c.finder = honest) (t : Taken Checked vk s next thief drop) : thief = honest :=
   only _ t
 
+/-- **What the checker admits, it can claim**, for whichever finder asks. -/
+theorem claimed_of_checkSyntax {old new : Kernel} (cand : ReifiedSkewCandidate old new)
+    (ok : checkSyntax W fns budgets old new cand.drop = true) (vk : Kernel → Digest) (finder : Digest) :
+    ClaimedSkewRatchets W fns budgets vk ⟨finder, vk old, vk new, cand.drop⟩ :=
+  ⟨old, new, rfl, rfl, ⟨cand, ok⟩, rfl⟩
+
+/-! `Kernel.direct` keeps the known words in a hash set, whose places are of a word size that the kernel does not know. `checkL` keeps them in a list. -/
+
+/-- `Ix.check` with the known words in a list. -/
+def checkL (x : Circuit.Ix) (fns : Fns) : List Nat → List Def → Option (List Nat)
+  | known, [] => some known
+  | known, d :: ds => match x.step fns d with
+    | some s => if s.wf && s.reads.all known.contains then checkL x fns (s.dsts ++ known) ds else none
+    | none => none
+
+private theorem insAll_contains : ∀ (l : List Nat) (m : Std.HashSet Nat) (a : Nat), a ∈ l ∨ m.contains a = true → (insAll m l).contains a = true
+  | [], _, _, h => h.resolve_left List.not_mem_nil
+  | i :: l, m, a, h => insAll_contains l (m.insert i) a (by
+      rcases h with h | h
+      · rcases List.mem_cons.1 h with rfl | h
+        · exact .inr (by simp)
+        · exact .inl h
+      · exact .inr (by simp only [Std.HashSet.contains_insert, h, Bool.or_true]))
+
+theorem check_of_checkL (x : Circuit.Ix) (fns : Fns) : ∀ (ds : List Def) (l l' : List Nat) (known : Std.HashSet Nat),
+    (∀ a ∈ l, known.contains a = true) → checkL x fns l ds = some l' → ∃ after, x.check fns known ds = some after ∧ ∀ a ∈ l', after.contains a = true
+  | [], l, l', known, sub, h => by cases h; exact ⟨known, rfl, sub⟩
+  | d :: ds, l, l', known, sub, h => by
+    unfold checkL at h
+    unfold Circuit.Ix.check
+    split at h
+    · rename_i s hs
+      split at h
+      · rename_i ok
+        rw [Bool.and_eq_true, List.all_eq_true] at ok
+        have reads : (s.wf && s.reads.all known.contains) = true := by
+          rw [Bool.and_eq_true, List.all_eq_true]
+          exact ⟨ok.1, fun a ha => sub a (by simpa using ok.2 a ha)⟩
+        rw [hs]
+        simp only [reads, ite_true]
+        exact check_of_checkL x fns ds _ l' _ (fun a ha => insAll_contains _ _ _ ((List.mem_append.1 ha).imp_right (sub a))) h
+      · cases h
+    · cases h
+
+/-- A kernel whose order `checkL` takes is direct. -/
+theorem direct_of_checkL {k : Kernel} {l : List Nat} (h : checkL k.circuit.ix fns k.inputs k.order = some l)
+    (all : (List.range k.circuit.base.numWords).all l.contains = true) (given : (k.inputs.all fun i => placeIn k.circuit.base.pubIoWords k.given i) = true) :
+    k.direct fns = true := by
+  obtain ⟨after, hc, sub⟩ := check_of_checkL k.circuit.ix fns k.order k.inputs l (insAll {} k.inputs) (fun a ha => insAll_contains _ _ _ (.inl ha)) h
+  unfold Kernel.direct Circuit.runOkFast
+  rw [hc, given, Bool.and_true, List.all_eq_true]
+  exact fun a ha => sub a (by simpa using List.all_eq_true.1 all a ha)
+
+theorem gf192Soa_direct : gf192Soa.direct noFns = true :=
+  direct_of_checkL (l := [8, 7, 6, 0, 1, 2, 3, 4, 5]) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+
+/-- The improvement of one layout of the sum in `GF(2^192)` to the other is claimed, for the three rows that it saves. -/
+theorem flagship_claimed (vk : Kernel → Digest) (finder : Digest) :
+    ClaimedSkewRatchets flagshipWeights noFns flagshipBudgets vk ⟨finder, vk gf192Aos, vk gf192Soa, 3⟩ :=
+  claimed_of_checkSyntax flagship
+    (checkSyntax_iff.2 ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, gf192Soa_direct⟩) vk finder
+
+/-- A receiver that takes what is claimed takes that improvement for the account that runs the first layout. -/
+theorem flagship_taken (vk : Kernel → Digest) (finder : Digest) (principal bounty : Nat) :
+    Taken (ClaimedSkewRatchets flagshipWeights noFns flagshipBudgets vk) vk ⟨gf192Aos, principal, bounty⟩ gf192Soa finder 3 :=
+  flagship_claimed vk finder
+
 set_option exponentiation.threshold 512 in
 /-- One checked claim, for a finder `1`: a receiver takes it for that finder, and not for the finder `2` with the same kernels and the same drop. -/
-example (vk : Kernel → Digest) :
+theorem taken_for_its_finder_only (vk : Kernel → Digest) :
     Taken (· = (⟨1#400, vk gf192Aos, vk gf192Soa, 3⟩ : Claim)) vk ⟨gf192Aos, 0, 0⟩ gf192Soa 1#400 3 ∧
       ¬ Taken (· = (⟨1#400, vk gf192Aos, vk gf192Soa, 3⟩ : Claim)) vk ⟨gf192Aos, 0, 0⟩ gf192Soa 2#400 3 := by
   refine ⟨rfl, fun h => ?_⟩
@@ -599,6 +666,6 @@ example (vk : Kernel → Digest) :
 #assert_std_axioms owner_runs outputs_determined checkSyntax_iff admitReifiedSkewRatchet?_isSome_iff ReifiedSkewRatchetCert.ratchets ransom_free_exit
   not_admitted_of_not_direct sat_rows sat_rows_of lockedPay_never_direct lockedPay_refused wrapping_shift_refuted gf192_same books
   principal_conservation_under_any_ratchet_sequence prizes_bounded refund_leaves_prizes drop_le_cost same_statement keeps_direct owner_exit_after
-  no_locked taken_is_leg_or_collision front_run_refused
+  no_locked taken_is_leg_or_collision front_run_refused claimed_of_checkSyntax flagship_claimed flagship_taken taken_for_its_finder_only
 
 end PanZk.ZkLean.SkewRatchetBounty

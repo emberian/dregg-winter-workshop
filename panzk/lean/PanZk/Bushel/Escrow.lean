@@ -836,6 +836,28 @@ theorem step_conserves {c : Call} {s : St} {r : Result} (h : step c s = some r) 
     rw [net_zero _ rfl]
     omega
 
+/-- A vacant cell meets the invariant: it says nothing of one. -/
+theorem inv_vacant {s : St} (vacant : s.seq = 0) : Inv s := fun open_ => absurd vacant open_
+
+/-- The state after a list of calls, each accepted or refused. -/
+def after (s : St) : List Call → St
+  | [] => s
+  | c :: cs => match step c s with
+    | some r => after r.st cs
+    | none => after s cs
+
+/-- **Every escrow is within its budget, for good.** Whatever calls anybody makes from a vacant cell on, what is settled of the open escrow there is
+within its budget, which is below `2 ^ 63`. -/
+theorem after_inv : ∀ (cs : List Call) {s : St}, Inv s → Inv (after s cs)
+  | [], _, inv => inv
+  | c :: cs, s, inv => by
+    unfold after
+    cases h : step c s with
+    | none => exact after_inv cs inv
+    | some r => exact after_inv cs (step_conserves h inv).1
+
+theorem reached_inv {s : St} (vacant : s.seq = 0) (cs : List Call) : Inv (after s cs) := after_inv cs (inv_vacant vacant)
+
 /-! ## PayWord -/
 
 /-- **What an accepted voucher does.** The anchor the call states is the

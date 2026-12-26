@@ -2963,6 +2963,12 @@ def CapRingSafe (mem : List Word) : Prop :=
   (mem.getD 1 0).toNat ≤ 8 ∧
   mem.getD 3 0 = capRingChecksum mem
 
+/-- A ring before the first push: nothing in it, and `perm` for the callers that may push. -/
+def capRingEmpty (perm : Word) : List Word := List.replicate 12 0#64 ++ [perm, 0#64, 0#64, 0#64]
+
+theorem capRingEmpty_safe (perm : Word) : CapRingSafe (capRingEmpty perm) := by
+  refine ⟨rfl, ?_, ?_, ?_⟩ <;> simp [capRingEmpty, capRingChecksum, List.replicate]
+
 /-- Pure functional post-state specification of `capRingPushProg`. -/
 def capRingPushStep (newCap reqMask : Word) (mem : List Word) : List Word × Word :=
   let head := mem.getD 0 0
@@ -3039,6 +3045,17 @@ theorem capRingPushStep_preserves_safety (newCap reqMask : Word) (mem : List Wor
     exact ⟨⟨hm4Len, by rw [hhead4]; exact hhead, hcntLe, hchk4⟩,
       Or.inl ⟨hretNz, hcnt4, hepoch4⟩⟩
   · exact ⟨⟨hlen, hhead, hcnt, hchk⟩, Or.inr ⟨rfl, rfl⟩⟩
+
+/-- **The ring is safe for good**: after any pushes by anybody, from the empty one on, no slot is past the end and the checksum is that of the slots. -/
+theorem capRing_reached_safe (perm : Word) (pushes : List (Word × Word)) :
+    CapRingSafe (pushes.foldl (fun mem p => (capRingPushStep p.1 p.2 mem).1) (capRingEmpty perm)) := by
+  have run : ∀ (l : List (Word × Word)) (mem : List Word), CapRingSafe mem →
+      CapRingSafe (l.foldl (fun mem p => (capRingPushStep p.1 p.2 mem).1) mem) := by
+    intro l
+    induction l with
+    | nil => exact fun _ h => h
+    | cons p l ih => exact fun mem h => ih _ (capRingPushStep_preserves_safety p.1 p.2 mem h).1
+  exact run pushes _ (capRingEmpty_safe perm)
 
 /-- The ring's page: one port of sixteen words. -/
 def capRingPort : TwistPort := ⟨0, [5]⟩

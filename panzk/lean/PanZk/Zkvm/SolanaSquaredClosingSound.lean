@@ -1391,6 +1391,30 @@ def ProvenBy (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (S :
 def OrdersSay (H : Comp) (Q : Asked) (S : Nat → Word) : Prop :=
   OrdersSaid H Q (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt)) (dgS S (nameWords + settledAt)) ((List.range 14).map fun i => S (nameWords + (outsAt + i)))
 
+/-- The words of a statement as its out record has them after the name: the root before, the one that the run ends at, what the run is of (`inst`), and the outputs. -/
+def statementAt (inst pre post : Dg) (outs : List Word) (i : Nat) : Word :=
+  if i < nameWords + settledAt then pre.words.getD (i - (nameWords + preAt)) 0#64
+  else if i < nameWords + instAt then post.words.getD (i - (nameWords + settledAt)) 0#64
+  else if i < nameWords + outsAt then inst.words.getD (i - (nameWords + instAt)) 0#64
+  else outs.getD (i - (nameWords + outsAt)) 0#64
+
+theorem statementAt_outs (inst pre post : Dg) {outs : List Word} {n : Nat} (len : outs.length = n) :
+    ((List.range n).map fun i => statementAt inst pre post outs (nameWords + (outsAt + i))) = outs := by
+  apply List.ext_getElem (by simp [len])
+  intro i h₁ h₂
+  simp only [List.getElem_map, List.getElem_range, statementAt, nameWords, settledAt, instAt, outsAt]
+  rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), show 4 + (19 + i) - (4 + 19) = i by omega,
+    List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h₂, Option.getD_some]
+
+/-- **What a run of the orders' book ends with is a statement that says its orders were signed** (`ordersBook_semantics`). -/
+theorem ordersSay_of_run {sponge : SpongeRel} (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64)
+    (ok : rec.status = 0#64) :
+    OrdersSay H Q (statementAt (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2))) := by
+  have said := ordersBook_semantics hs mem rec sem entry ok
+  unfold OrdersSay
+  rw [statementAt_outs _ _ _ (by simp)]
+  exact said
+
 /-- **An order that a market filled**: the leg is of the good order `o` of the account's owner on the account `market`, and is one of the orders `all`; and what a proof states under the key of that
 account's leg has all of them, each with what it was paid. So what the owner is paid is what the market's program says. -/
 def Ordered (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst : Dg) (vk key before com : Dg) (d0 a d1 nonce slot : Word) : Prop :=

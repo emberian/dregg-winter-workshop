@@ -741,10 +741,23 @@ theorem evmAncestry_parent_example :
   obtain rfl := Option.some.inj (ht.symm.trans this)
   simp at len
 
+set_option maxRecDepth 100000 in
+/-- **Evidence from a finalized digest alone**: a header with that digest, the state root that it states, and a trie node under that root, in which the account
+is absent, so that its slot reads 0. -/
+theorem evm_ancestryEvidence_example (I : Bytes → Prop) (F : Followed) (chain account slot : Nat) :
+    let z32 : Bytes := 0xa0 :: List.replicate 32 0
+    let body : Bytes := [z32, [0x80], [0x80], 0xa0 :: evmHash singleLeafTrieNode, [0x80], [0x80], [0x80], [0x80], [1], [0x80], [0x80], [2]].flatten
+    let raw : Bytes := [0xf8, UInt8.ofNat body.length] ++ body
+    AncestryEvidence I (fun x => x = raw ∨ x = singleLeafTrieNode) F (fun _ => some (evmKeccak raw)) (.evm chain account slot) 1 0 := by
+  intro z32 body raw
+  have hdec : decodeEvmHeader raw = some ⟨0, evmKeccak singleLeafTrieNode, 1, 2⟩ := by decide
+  exact ⟨evmKeccak raw, [raw], evmKeccak singleLeafTrieNode, [singleLeafTrieNode], [], rfl, fun x hx => .inl (List.mem_singleton.1 hx),
+    .here rfl hdec rfl rfl, fun x hx => .inr (List.mem_singleton.1 hx), fun x hx => absurd hx List.not_mem_nil, (evmStorage_absent_example account slot).1⟩
+
 #assert_std_axioms wrote_unique left_record_unique apart_empty left_unique left_extends silence_after closing_leaves_no_record
   evmKeccak_known evmApart_empty evmAncestry_tight evmAncestry_unique mptBinds_empty mptLoad_unique mptWalk_unique mptLookup_binding mptLookup_unique
   evmBinds evmWord_unique le_inj evidence_unique accounts_agree ancestryEvidence_unique ancestry_accounts_agree
-  data_example evmStorage_absent_example evm_evidence_example evmAncestry_self_example evmAncestry_parent_example
+  data_example evmStorage_absent_example evm_evidence_example evm_ancestryEvidence_example evmAncestry_self_example evmAncestry_parent_example
   emptyTrieRoot_known mptLookup_empty evmStorage_empty_state evmStorage_no_storage
 
 end Solana.MarketAccount

@@ -319,16 +319,17 @@ theorem chain_stands {fl : Option Digest50} {Good : Digest50 → Prop} (keys : K
 /-- **An object of a bushel is kept by its class for good.** Take any batch, with anybody's transactions, deposits and changes of
 keys, from a state where the account at `k` stands at a state of the class. After it the account stands at a
 state of the class: the invariant holds, the key is a good one, and what the state holds is in the port, with whatever was over
-before. Or two states among the first and those the account's accepted legs showed have one commitment.
+before. Or two states among the first and those the account's accepted legs showed have one commitment, by whichever chain of legs
+and changes of key the account came there.
 
 `keys` is `Keys.of_floor`, by the soundness of the verifier of floor proofs, or `Keys.of_sealed`. -/
 theorem home_kept {fl : Option Digest50} {Good : Digest50 → Prop} (keys : Keys be K open_ fl Good) {over : AssetId → Int} {acts : List (Action P)} {s s' : L2State}
     (run : SolanaSquared.applyAll cfg be s acts = some s') {v : VkAccount} (at_ : SolanaSquared.get k s.accounts = some (.vk v))
     {n : Nat} {x : B.State} (h : Stands K fl Good over v n x) :
-    ∃ Q w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ Chain be cfg K open_ k Q v w ∧
-      ((∃ n' x', Stands K fl Good over w n' x') ∨ Broken K.H ((n, x) :: Q)) := by
+    ∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ (∃ Q, Chain be cfg K open_ k Q v w) ∧
+      ∀ Q, Chain be cfg K open_ k Q v w → (∃ n' x', Stands K fl Good over w n' x') ∨ Broken K.H ((n, x) :: Q) := by
   obtain ⟨Q, w, gw, c⟩ := chain_of_applyAll (K := K) (open_ := open_) acts run at_
-  exact ⟨Q, w, gw, c, chain_stands keys c h⟩
+  exact ⟨w, gw, ⟨Q, c⟩, fun _ c => chain_stands keys c h⟩
 
 /-- **A new object**: an account made with the commitment of the class's first state, under a good key, stands there. -/
 theorem created_stands {fl : Option Digest50} {Good : Digest50 → Prop} {vk : Digest50} {s s' : L2State} {n : Nat} {p : P}

@@ -563,6 +563,24 @@ private theorem row_rec {mem : Heap} {cfg : Cfg} {recBase recEnd : BitVec 64} {k
 section
 variable {mem : Heap} {cfg : Cfg} {recBase recEnd n : BitVec 64} {rows : List Touched}
 
+/-- **No word is touched under two records**: the rows' addresses increase, so the first `n` records have `n` addresses. -/
+theorem dict_distinct (hlen : rows.length = n.toNat) (hsort : rows.Pairwise (fun s t => s.addr.toNat < t.addr.toNat))
+    (hrow : ∀ k t, rows[k]? = some t → RowOk mem cfg recBase recEnd k t) : SbpfRam.Distinct (recOf mem recBase) n.toNat := by
+  have get : ∀ k, (hk : k < n.toNat) → ∃ t, rows[k]? = some t := fun k hk => ⟨rows[k]'(by omega), List.getElem?_eq_getElem _⟩
+  intro i j hi hj e
+  obtain ⟨s, hs⟩ := get i hi
+  obtain ⟨t, ht⟩ := get j hj
+  have h1 := (row_rec (hrow i s hs)).1
+  have h2 := (row_rec (hrow j t ht)).1
+  rw [e, h2] at h1
+  have hp := List.pairwise_iff_getElem.1 hsort
+  obtain ⟨hi', rfl⟩ := List.getElem?_eq_some_iff.1 hs
+  obtain ⟨hj', rfl⟩ := List.getElem?_eq_some_iff.1 ht
+  rcases Nat.lt_trichotomy i j with h | h | h
+  · have := hp i j hi' hj' h; rw [h1] at this; omega
+  · exact h
+  · have := hp j i hj' hi' h; rw [h1] at this; omega
+
 /-- **The table a run starts from.** `n` is the header's count. -/
 theorem dict_ram {m₀ : Bytes} (hf : Fits cfg) (hpos : 1 < recBase.toNat) (hnd : (mem 9#64).1 = n)
     (hfit : recBase.toNat + 2 * n.toNat < 2 ^ 64) (hlen : rows.length = n.toNat)
@@ -572,21 +590,8 @@ theorem dict_ram {m₀ : Bytes} (hf : Fits cfg) (hpos : 1 < recBase.toNat) (hnd 
     RamAt mem cfg m₀ recBase (recBase + BitVec.ofNat 64 (2 * n.toNat)) m₀ := by
   have get : ∀ k, (hk : k < n.toNat) → ∃ t, rows[k]? = some t ∧ t ∈ rows := fun k hk =>
     ⟨rows[k]'(by omega), List.getElem?_eq_getElem _, List.getElem_mem _⟩
-  refine ⟨hpos, .inr ⟨n.toNat, n.toNat, by rw [hnd], Nat.le_refl _, ?_, ?_, ?_, ?_, fun _ _ => rfl⟩⟩
+  refine ⟨hpos, .inr ⟨n.toNat, n.toNat, by rw [hnd], Nat.le_refl _, ?_, dict_distinct hlen hsort hrow, ?_, ?_, fun _ _ => rfl⟩⟩
   · rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  · intro i j hi hj e
-    obtain ⟨s, hs, _⟩ := get i hi
-    obtain ⟨t, ht, _⟩ := get j hj
-    have h1 := (row_rec (hrow i s hs)).1
-    have h2 := (row_rec (hrow j t ht)).1
-    rw [e, h2] at h1
-    have hp := List.pairwise_iff_getElem.1 hsort
-    obtain ⟨hi', rfl⟩ := List.getElem?_eq_some_iff.1 hs
-    obtain ⟨hj', rfl⟩ := List.getElem?_eq_some_iff.1 ht
-    rcases Nat.lt_trichotomy i j with h | h | h
-    · have := hp i j hi' hj' h; rw [h1] at this; omega
-    · exact h
-    · have := hp j i hj' hi' h; rw [h1] at this; omega
   · intro i h1 h2; omega
   · intro key v hv
     obtain ⟨k, hk, h1, h2⟩ := mem_some hv

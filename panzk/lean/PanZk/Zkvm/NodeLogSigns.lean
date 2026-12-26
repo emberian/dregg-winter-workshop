@@ -245,6 +245,13 @@ theorem kept_said {s : Memory σ μ} {m x : μ} (h : answer K s m = .fresh) (k :
   rw [take_fresh h]
   exact k.imp id (List.mem_cons_of_mem _)
 
+/-- What is said is kept. -/
+theorem kept_new {s : Memory σ μ} {m : μ} (h : answer K s m = .fresh) : Kept K (s.take K (.said m)) m := by
+  rw [take_fresh h]; exact .inr List.mem_cons_self
+
+/-- What is answered again was kept. -/
+theorem kept_again {s : Memory σ μ} {m was : μ} (g : Good K s) (h : answer K s m = .again was) : Kept K s was := .inr (again_is g h).1
+
 /-- Two that left and are kept are one, where they have one place: the second was written down when the first was there. -/
 theorem fresh_is_new {s : Memory σ μ} {m x : μ} (h : answer K s m = .fresh) (k : Kept K s x) : K.place x ≠ K.place m := fun e => by
   obtain ⟨high, new⟩ := fresh_is h
@@ -368,7 +375,7 @@ theorem step_holds {d d' : Bytes} {o : Option μ} {out : List μ} (h : Holds C E
     · rcases List.mem_append.1 hx with hx | hx
       · exact w.2 x hx
       · obtain rfl : x = m := by simpa using hx
-        rw [memory_snoc, take_fresh new]; exact .inr (List.mem_cons_self ..)
+        rw [memory_snoc]; exact kept_new new
     · cases hy; exact absurd e (fresh_is_new new (k x hx))
   | @again l m was r h room =>
     obtain rfl := r0.one r
@@ -377,7 +384,7 @@ theorem step_holds {d d' : Bytes} {o : Option μ} {out : List μ} (h : Holds C E
     · rcases List.mem_append.1 hx with hx | hx
       · exact k x hx
       · obtain rfl : x = was := by simpa using hx
-        exact .inr a.1
+        exact kept_again g h
     · cases hy
       rcases k x hx with low | t
       · rw [e] at low; have := (g.2 _ a.1).2; simp only at this; omega

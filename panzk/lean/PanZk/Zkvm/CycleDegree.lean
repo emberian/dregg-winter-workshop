@@ -94,6 +94,11 @@ def Evaluated (e : Envelope) (c : Consts E) (m : Maps ι) : Prop :=
   ∃ (key : Key) (P : KeyWeight.Point (Co ι)), m = key.maps c P ∧ P.Ok ∧ key.Fits e P.rho.length ∧
     P.tauR.length + P.tauL.length + P.tauP.length ≤ e.R
 
+/-- The maps of a key that passes the validation, at a point that the verifier draws. -/
+theorem evaluated_of_drawn {e : Envelope} (c : Consts E) {key : Key} {P : KeyWeight.Point (Co ι)} (drawn : ∀ p ∈ P.all, Drawn p)
+    (fits : key.Fits e P.rho.length) (ram : P.tauR.length + P.tauL.length + P.tauP.length ≤ e.R) : Evaluated e c (key.maps c P) :=
+  ⟨key, P, rfl, KeyWeight.Point.ok_of_drawn drawn, fits, ram⟩
+
 theorem Evaluated.degree {e : Envelope} {c : Consts E} {m : Maps ι} (h : Evaluated e c m) :
     KeyDegree e m := by
   obtain ⟨key, P, rfl, hP, hk, hR⟩ := h

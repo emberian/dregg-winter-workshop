@@ -34,6 +34,9 @@ across any number of later blocks using only the commitments those blocks publis
   surviving commitments appended (`spineStep_tct_mmr`), and a note witness for the pre-state
   extends by those public commitments to one for the post-state
   (`spineStep_extends_note_witness`); `spineRun_extends_note_witness` iterates over blocks.
+* **The append a node runs.** A root alone cannot be appended to: a node keeps the peaks behind it. `appendFrom` appends to
+  the forest that the node keeps for the root, and `tctIsMmr_of_kept` is `TctIsMmr` for it. `kept_run_extends_note_witness`
+  is the theorem about runs for that append, or two of the run's own forests have one root.
 
 `HN` (node) and `HB` (bag) are abstract; every soundness statement returns a collision of one of
 them as its alternative. -/
@@ -489,27 +492,81 @@ def spineRun (P : SpineParams) : NecessityState → List SpineBlock → Option N
 /-- The public commitments of a run of blocks. -/
 def runCms (blks : List SpineBlock) : List Digest50 := blks.flatMap blockCms
 
+/-- The forests of a run from `F`: before the first block and after each. -/
+def runForests (HN : Digest50 × Digest50 → Digest50) : MmrForest → List SpineBlock → List MmrForest
+  | F, [] => [F]
+  | F, blk :: rest => F :: runForests HN (F.appendMany HN (blockCms blk)) rest
+
+theorem mem_runForests_head (HN : Digest50 × Digest50 → Digest50) (F : MmrForest) (blks : List SpineBlock) : F ∈ runForests HN F blks := by
+  cases blks <;> exact List.mem_cons_self
+
 /-- **A note witness crosses any run of accepted blocks**, extended by the run's public
-commitments, when `tctAppend` is the MMR append on every forest. -/
+commitments, when `tctAppend` is the MMR append on the forests of the run. -/
 theorem spineRun_extends_note_witness {P : SpineParams} {HN : Digest50 × Digest50 → Digest50}
-    {HB : Nat × List Peak → Digest50} (hmmr : ∀ F, TctIsMmr P HN HB F) (leaf : Digest50) :
+    {HB : Nat × List Peak → Digest50} (leaf : Digest50) :
     ∀ (blks : List SpineBlock) (s s' : NecessityState) (F : MmrForest) (w : MmrWitness),
+      (∀ G ∈ runForests HN F blks, TctIsMmr P HN HB G) →
       spineRun P s blks = some s' → s.tctRoot = mmrRoot HB F → w.For F →
       mmrVerify HN HB s.tctRoot leaf w = true →
       s'.tctRoot = mmrRoot HB (F.appendMany HN (runCms blks)) ∧
         mmrVerify HN HB s'.tctRoot leaf (w.extendMany HN (runCms blks)) = true
-  | [], s, s', F, w, hrun, hroot, _, hv => by
+  | [], s, s', F, w, _, hrun, hroot, _, hv => by
     cases hrun
     exact ⟨hroot, hv⟩
-  | blk :: rest, s, s', F, w, hrun, hroot, hf, hv => by
+  | blk :: rest, s, s', F, w, hmmr, hrun, hroot, hf, hv => by
+    have here := hmmr F (mem_runForests_head HN F _)
     simp only [spineRun, Option.bind_eq_some_iff] at hrun
     obtain ⟨s1, h1, hrest⟩ := hrun
-    have hr1 := spineStep_tct_mmr h1 hroot (hmmr F)
-    obtain ⟨hv1, hf1⟩ := spineStep_extends_note_witness h1 hroot (hmmr F) leaf w hf hv
-    obtain ⟨a, b⟩ := spineRun_extends_note_witness hmmr leaf rest s1 s'
-      (F.appendMany HN (blockCms blk)) (w.extendMany HN (blockCms blk)) hrest hr1 hf1 hv1
+    have hr1 := spineStep_tct_mmr h1 hroot here
+    obtain ⟨hv1, hf1⟩ := spineStep_extends_note_witness h1 hroot here leaf w hf hv
+    obtain ⟨a, b⟩ := spineRun_extends_note_witness leaf rest s1 s'
+      (F.appendMany HN (blockCms blk)) (w.extendMany HN (blockCms blk)) (fun G hG => hmmr G (List.mem_cons_of_mem _ hG)) hrest hr1 hf1 hv1
     refine ⟨?_, ?_⟩
     · simp only [a, runCms, List.flatMap_cons, MmrForest.appendMany_append]
     · simp only [runCms, List.flatMap_cons, MmrWitness.extendMany_append]; exact b
+
+/-! ### The append of a node that keeps the peaks -/
+
+/-- The first of the kept forests with the root `r`. -/
+def keptAt (HB : Nat × List Peak → Digest50) (kept : List MmrForest) (r : Digest50) : Option MmrForest :=
+  kept.find? fun F => mmrRoot HB F == r
+
+/-- `tctAppend` of a node that keeps the forests `kept`: it appends to the one behind the root, and leaves a root that it knows nothing of. -/
+def appendFrom (HN : Digest50 × Digest50 → Digest50) (HB : Nat × List Peak → Digest50) (kept : List MmrForest) (r : Digest50)
+    (cms : List Digest50) : Digest50 :=
+  match keptAt HB kept r with
+  | some F => mmrRoot HB (F.appendMany HN cms)
+  | none => r
+
+/-- A kept forest is found by its root, or another kept one has that root. -/
+theorem keptAt_root (HB : Nat × List Peak → Digest50) {kept : List MmrForest} {F : MmrForest} (h : F ∈ kept) :
+    keptAt HB kept (mmrRoot HB F) = some F ∨ ∃ G ∈ kept, G ≠ F ∧ mmrRoot HB G = mmrRoot HB F := by
+  cases e : keptAt HB kept (mmrRoot HB F) with
+  | none => exact absurd (List.find?_eq_none.1 e F h) (by simp)
+  | some G =>
+    have root : mmrRoot HB G = mmrRoot HB F := by simpa using List.find?_some e
+    by_cases same : G = F
+    · exact .inl (by rw [same])
+    · exact .inr ⟨G, List.mem_of_find?_eq_some e, same, root⟩
+
+/-- **The append of a node that keeps the forest behind the root is the MMR append.** -/
+theorem tctIsMmr_of_kept {P : SpineParams} {HN : Digest50 × Digest50 → Digest50} {HB : Nat × List Peak → Digest50} {kept : List MmrForest}
+    {F : MmrForest} (runs : P.tctAppend = appendFrom HN HB kept) (at_ : keptAt HB kept (mmrRoot HB F) = some F) : TctIsMmr P HN HB F := by
+  intro cms
+  rw [runs]
+  simp only [appendFrom, at_]
+
+/-- **A note witness crosses any run of a node that keeps the run's forests**, or two of those forests are different and have one root. -/
+theorem kept_run_extends_note_witness {P : SpineParams} {HN : Digest50 × Digest50 → Digest50} {HB : Nat × List Peak → Digest50}
+    {blks : List SpineBlock} {F : MmrForest} (runs : P.tctAppend = appendFrom HN HB (runForests HN F blks)) (leaf : Digest50)
+    {s s' : NecessityState} {w : MmrWitness} (hrun : spineRun P s blks = some s') (hroot : s.tctRoot = mmrRoot HB F) (hf : w.For F)
+    (hv : mmrVerify HN HB s.tctRoot leaf w = true) :
+    (s'.tctRoot = mmrRoot HB (F.appendMany HN (runCms blks)) ∧
+        mmrVerify HN HB s'.tctRoot leaf (w.extendMany HN (runCms blks)) = true) ∨
+      ∃ G ∈ runForests HN F blks, ∃ G' ∈ runForests HN F blks, G ≠ G' ∧ mmrRoot HB G = mmrRoot HB G' := by
+  by_cases apart : ∃ G ∈ runForests HN F blks, ∃ G' ∈ runForests HN F blks, G ≠ G' ∧ mmrRoot HB G = mmrRoot HB G'
+  · exact .inr apart
+  · refine .inl (spineRun_extends_note_witness leaf blks s s' F w (fun G hG => tctIsMmr_of_kept runs ?_) hrun hroot hf hv)
+    exact (keptAt_root HB hG).resolve_right fun ⟨G', hG', ne, e⟩ => apart ⟨G', hG', G, hG, ne, e⟩
 
 end PanZk.Layerless.Mmr

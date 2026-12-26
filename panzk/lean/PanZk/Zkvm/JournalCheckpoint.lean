@@ -106,6 +106,36 @@ def Realizes : Prop :=
   ∀ op x, p.pins op x → r.valid x →
     ∃ a b, p.settled x = p.pair a b ∧ p.legal op a b
 
+/-- Statements that hold their endpoints: `ends x` are the states whose hash the statement settles, and
+validity is that the pinned operation takes the one to the other. -/
+theorem realizes_of_ends {r : Registry S D} {p : Policy S D A O} (ends : S → A × A)
+    (settles : ∀ x, p.settled x = p.pair (ends x).1 (ends x).2)
+    (steps : ∀ op x, p.pins op x → r.valid x → p.legal op (ends x).1 (ends x).2) : Realizes r p :=
+  fun op x pin v => ⟨_, _, settles x, steps op x pin v⟩
+
+section Machine
+variable (step : A → O → Option A) (statement : O × A × A → D) (join pair : D → D → D) (accepted : Nat → D → Prop)
+  (commit : A → D) (cone : Nat)
+
+/-- The journal of a machine: each statement is an operation and the states before and after it, valid when the machine takes the one to the other. -/
+def machineRegistry : Registry (O × A × A) D :=
+  ⟨statement, join, fun x => step x.2.1 x.1 = some x.2.2, accepted⟩
+
+/-- Its receiver asks for the operation, and settles the commitments of the two states. -/
+def machinePolicy : Policy (O × A × A) D A O where
+  pins op x := x.1 = op
+  pre x := x.2.1
+  settled x := pair (commit x.2.1) (commit x.2.2)
+  pair a b := pair (commit a) (commit b)
+  legal op a b := step a op = some b
+  cone := cone
+
+/-- **Every machine's journal says what the machine did.** -/
+theorem machine_realizes : Realizes (machineRegistry step statement join accepted) (machinePolicy step pair commit cone) :=
+  realizes_of_ends (fun x => x.2) (fun _ => rfl) fun _ _ pin v => pin ▸ v
+
+end Machine
+
 /-- A concrete alternative pair of authenticated endpoints with equal
 settlement digest. The receiver's application hash can differ from the
 journal's statement and link hashes. -/
@@ -227,9 +257,8 @@ theorem Path.extendRun {a b z : A} {n : Nat} {legal : A → A → Prop}
 
 /-- The direct route needs native validity for each suffix statement.
 Only an endpoint collision remains as a failure alternative here.
-`Realizes` is a hypothesis: the only instance, `PaymentCheckpoint.realizes`,
-derives it from the unproved `Extracts`. The same holds for
-`recursive_path`, `resume` and `commit_path`. -/
+`Realizes` is what the application shows of its statements, as `machine_realizes` does for a
+machine's; `recursive_path`, `resume` and `commit_path` ask for it too. -/
 theorem native_path (sem : Realizes r p) (h : Prepared r p base xs c)
     (valid : Native r xs) :
     Path p base.state xs c.state ∨ Located r p base xs (PairClash p) := by

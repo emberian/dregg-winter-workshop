@@ -365,6 +365,27 @@ theorem Inst.run_preserves : ∀ (es : List Event) (t : Inst),
     obtain ⟨h1, h2, h3⟩ := Inst.run_preserves es ((t.apply e).getD t)
     exact ⟨h1.trans hstep.1, fun a => (h2 a).trans (hstep.2.1 a), fun hb => h3 (hstep.2.2 hb)⟩
 
+/-- Child slots as they are registered: each port with what its child holds in all. -/
+def Kids.registered : List Inst → Kids
+  | [] => .nil
+  | k :: l => .cons k.total k (Kids.registered l)
+
+/-- **Registered children are backed**, when each is backed within. -/
+theorem Kids.registered_backed : ∀ (l : List Inst), (∀ k ∈ l, k.Backed) → (Kids.registered l).Backed
+  | [], _ => trivial
+  | k :: l, h => ⟨⟨fun _ _ => rfl, h k List.mem_cons_self⟩, Kids.registered_backed l fun j m => h j (List.mem_cons_of_mem _ m)⟩
+
+/-- An instance with accounts of its own and children as they are registered. -/
+theorem Inst.registered_backed (free : Amounts) {l : List Inst} (h : ∀ k ∈ l, k.Backed) : (Inst.live free (Kids.registered l)).Backed :=
+  Kids.registered_backed l h
+
+/-- **A rollup that registers children under other keys is backed**: each port holds what its child reports when it is registered. -/
+theorem Inst.registered_foreign_backed (free : Amounts) (reports : List Amounts) :
+    (Inst.live free (Kids.registered (reports.map Inst.foreign))).Backed :=
+  Inst.registered_backed free fun k hk => by
+    obtain ⟨c, _, rfl⟩ := List.mem_map.1 hk
+    trivial
+
 /-- **Conservation at every depth.** Start from a live root whose live children are backed by
 their ports (the root's `total` is the L1 supply of each asset). After any run of deposits,
 withdrawal claims of any size, foreign children's self-reports and events inside children at any

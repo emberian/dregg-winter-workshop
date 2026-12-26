@@ -1044,6 +1044,26 @@ theorem NoneBelow.step (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {
   | reclaim l d i k m c a b e => exact moves (.reclaim w l d i k m c a b e)
   | escape l d i k m st a b e => exact moves (.escape w l d i k m st a b e)
 
+theorem NoneBelow.steps (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {Moving : C → Prop} (rule : Comes depth may Moving)
+    (nb : NoneBelow depth Moving w) (s : Steps Runs depth may w w') : NoneBelow depth Moving w' := by
+  induction s with
+  | nil => exact nb
+  | cons s _ ih => exact ih (h.step s) (nb.step h deep rule s)
+
+/-- No account anywhere, nothing on its way, every layer alive. -/
+def empty : World L K C := ⟨fun _ _ => none, fun _ _ => none, fun _ => false⟩
+
+theorem empty_inv : Inv depth (empty : World L K C) := by constructor <;> intros <;> simp_all [empty]
+
+theorem empty_noneBelow {Moving : C → Prop} : NoneBelow depth Moving (empty : World L K C) := by
+  rintro r c _ ⟨⟨_, there⟩, _⟩
+  cases there
+
+/-- **So it is of every world that the layers come to.** From the empty one, where only accounts of programs that do not move are made below the first layer. -/
+theorem reached_noneBelow {N : Nat} (deep : ∀ l, depth l < N) {Moving : C → Prop} (rule : Comes depth may Moving)
+    (s : Steps Runs depth may empty w) : NoneBelow depth Moving w :=
+  empty_noneBelow.steps empty_inv deep rule s
+
 /-- **One account an address.** `top` is the first layer. With the rule kept, two accounts of programs that move, at one address on whatever
 layers, are one account. -/
 theorem one_account_an_address (h : Inv depth w) {N : Nat} (deep : ∀ l, depth l < N) {top : L} (first : ∀ l, depth l = 0 → l = top)
@@ -1062,6 +1082,89 @@ def Under (n : L → Nat) (w : World L K C) : Prop := ∀ l k m d i, w.slot l k 
 /-- An instance that counts its departures gives each a number of its own. -/
 theorem Under.fresh {n : L → Nat} (u : Under n w) (d : L) : ∀ l k m, w.slot l k ≠ some ⟨m, .away d (n d)⟩ :=
   fun _ _ _ e => Nat.lt_irrefl _ (u _ _ _ _ _ e)
+
+/-- Steps where each instance counts the departures to it: `n d` of them so far, which is the next one's number. -/
+inductive Counted (Runs : List (Change K C) → Prop) (depth : L → Nat) (may : L → Option C → C → Prop) :
+    (L → Nat) → World L K C → (L → Nat) → World L K C → Prop where
+  | nil (n : L → Nat) (w : World L K C) : Counted Runs depth may n w n w
+  | leave {n n' : L → Nat} {w' : World L K C} (w : World L K C) (l d : L) (k : K) (m : Option Nat) (c : C) (alive : w.dead l = false ∧ w.dead d = false)
+      (deeper : depth l < depth d) (at_ : w.slot l k = some ⟨m, .here c⟩)
+      (rest : Counted Runs depth may (fun x => if x = d then n x + 1 else n x)
+        { w with slot := upd w.slot l k (some ⟨m, .away d (n d)⟩), air := upd w.air d (n d) (some (false, k, c)) } n' w') :
+      Counted Runs depth may n w n' w'
+  | other {n n' : L → Nat} {w w' w'' : World L K C} (s : Step Runs depth may w w')
+      (stays : ∀ l d i k m c, w' ≠ { w with slot := upd w.slot l k (some ⟨m, .away d i⟩), air := upd w.air d i (some (false, k, c)) })
+      (rest : Counted Runs depth may n w' n' w'') : Counted Runs depth may n w n' w''
+
+theorem Under.leave {n : L → Nat} (u : Under n w) (l d : L) (k : K) (m : Option Nat) (a : L → Nat → Option (Bool × K × C)) :
+    Under (fun x => if x = d then n x + 1 else n x) { w with slot := upd w.slot l k (some ⟨m, .away d (n d)⟩), air := a } := by
+  intro l' k' m' d' i e
+  have grown : n d' ≤ if d' = d then n d' + 1 else n d' := by split <;> omega
+  by_cases q : l' = l ∧ k' = k
+  · obtain ⟨rfl, rfl⟩ := q
+    have e : upd w.slot l' k' (some ⟨m, .away d (n d)⟩) l' k' = some ⟨m', .away d' i⟩ := e
+    rw [upd_same] at e
+    cases e
+    simp
+  · have e : upd w.slot l k (some ⟨m, .away d (n d)⟩) l' k' = some ⟨m', .away d' i⟩ := e
+    rw [upd_other q] at e
+    exact Nat.lt_of_lt_of_le (u _ _ _ _ _ e) grown
+
+/-- What is away after a step that is no departure was away before it, under the same number. -/
+theorem Step.away_before (s : Step Runs depth may w w')
+    (stays : ∀ l d i k m c, w' ≠ { w with slot := upd w.slot l k (some ⟨m, .away d i⟩), air := upd w.air d i (some (false, k, c)) })
+    {l : L} {k : K} {m : Option Nat} {d : L} {i : Nat} (e : w'.slot l k = some ⟨m, .away d i⟩) : ∃ l' k' m', w.slot l' k' = some ⟨m', .away d i⟩ := by
+  have put : ∀ {f : L → K → Option (Slot L C)} {l₀ : L} {k₀ : K} {v : Option (Slot L C)}, upd f l₀ k₀ v l k = some ⟨m, .away d i⟩ →
+      v = some ⟨m, .away d i⟩ ∨ f l k = some ⟨m, .away d i⟩ := by
+    intro f l₀ k₀ v e
+    by_cases q : l = l₀ ∧ k = k₀
+    · obtain ⟨rfl, rfl⟩ := q; rw [upd_same] at e; exact .inl e
+    · rw [upd_other q] at e; exact .inr e
+  cases s with
+  | run l₀ rs alive once runs there fit =>
+    rcases ran_slot once there l k with q | ⟨_, _, c', _, _, _, b⟩
+    · exact ⟨l, k, m, q ▸ e⟩
+    · have e : ran w.slot l₀ rs l k = some ⟨m, .away d i⟩ := e
+      rw [b] at e; cases e
+  | born l₀ k₀ c alive free fit => rcases put e with v | q; · cases v
+                                   exact ⟨l, k, m, q⟩
+  | leave l₀ d₀ i₀ k₀ m₀ c alive deeper at_ fresh => exact absurd rfl (stays l₀ d₀ i₀ k₀ m₀ c)
+  | arrive d₀ i₀ k₀ c alive from_ free => rcases put e with v | q; · cases v
+                                          exact ⟨l, k, m, q⟩
+  | bounce d₀ i₀ k₀ c alive from_ taken => exact ⟨l, k, m, e⟩
+  | lift d₀ i₀ k₀ c alive at_ => rcases put e with v | q; · cases v
+                                 exact ⟨l, k, m, q⟩
+  | land l₀ d₀ i₀ k₀ m₀ c from_ shell => rcases put e with v | q; · cases v
+                                         exact ⟨l, k, m, q⟩
+  | die d₀ => exact ⟨l, k, m, e⟩
+  | reclaim l₀ d₀ i₀ k₀ m₀ c dead from_ shell => rcases put e with v | q; · cases v
+                                                 exact ⟨l, k, m, q⟩
+  | escape l₀ d₀ i₀ k₀ m₀ st dead at_ shell =>
+    rcases put e with v | q
+    · cases v; exact ⟨d₀, k₀, _, at_⟩
+    · rcases put q with v | q
+      · cases v
+      · exact ⟨l, k, m, q⟩
+
+theorem Under.counted {n n' : L → Nat} (u : Under n w) (s : Counted Runs depth may n w n' w') : Under n' w' := by
+  induction s with
+  | nil => exact u
+  | leave w l d k m c _ _ _ _ ih => exact ih (u.leave l d k m _)
+  | other s stays _ ih =>
+    exact ih fun l k m d i e => let ⟨l', k', m', q⟩ := s.away_before stays e; u l' k' m' d i q
+
+/-- **Counting is enough**: steps that count departures are steps, each under a number that no other is away under. -/
+theorem Counted.steps {n n' : L → Nat} (s : Counted Runs depth may n w n' w') : Under n w → Steps Runs depth may w w' := by
+  induction s with
+  | nil => exact fun _ => .nil _
+  | leave w l d k m c alive deeper at_ _ ih => exact fun u => .cons (.leave w l d _ k m c alive deeper at_ (u.fresh d)) (ih (u.leave l d k m _))
+  | other s stays _ ih =>
+    exact fun u => .cons s (ih fun l k m d i e => let ⟨l', k', m', q⟩ := s.away_before stays e; u l' k' m' d i q)
+
+theorem empty_under (n : L → Nat) : Under n (empty : World L K C) := fun _ _ _ _ _ e => nomatch e
+
+/-- In every world that counted steps come to from the empty one, all that is away is under a number that was counted. -/
+theorem reached_under {n n' : L → Nat} (s : Counted Runs depth may n empty n' w) : Under n' w := (empty_under n).counted s
 
 /-- **The number an account has is number enough.** Where all that goes to `d` goes from one layer `l` (an instance is settled on one), and each
 goes under the number it came to `l` under, no other is away under it. So one number goes with an account all the way down, and the digest
@@ -1114,6 +1217,7 @@ def waiting : World Nat Unit Nat where
 
 end Example
 
-#assert_std_axioms Inv.step one_place one_root moving_changes_nothing a_run_is_a_run can_come_home NoneBelow.step one_account_an_address own_number_is_fresh
+#assert_std_axioms Inv.step one_place one_root moving_changes_nothing a_run_is_a_run can_come_home NoneBelow.step reached_noneBelow one_account_an_address Under.counted Counted.steps
+  reached_under own_number_is_fresh
 
 end PanZk.Zkvm.AccountHomes

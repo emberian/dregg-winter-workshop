@@ -1055,6 +1055,31 @@ structure _root_.PanZk.Zkvm.KeyWeight.Point.Ok (P : Point (Co ι)) : Prop where
   zeta : GU P.zeta
   squeeze : GU P.squeeze
 
+/-- A coordinate that the verifier draws or the statement has: one coordinate of the play, or a constant. -/
+def Drawn (p : Co ι) : Prop := (∃ i, p = (fun x => x i, 1)) ∨ ∃ a, p = (fun _ => a, 0)
+
+theorem Drawn.coord (i : ι) : Drawn ((fun x => x i, 1) : Co ι) := .inl ⟨i, rfl⟩
+theorem Drawn.const (a : E) : Drawn ((fun _ => a, 0) : Co ι) := .inr ⟨a, rfl⟩
+
+theorem Drawn.affine {p : Co ι} (h : Drawn p) : SU p := by
+  rcases h with ⟨i, rfl⟩ | ⟨a, rfl⟩
+  · exact ⟨LineFold.coord i, Nat.le_refl 1⟩
+  · exact ⟨LineFold.const a, Nat.zero_le 1⟩
+
+/-- The coordinates of a point, all of them. -/
+def _root_.PanZk.Zkvm.KeyWeight.Point.all {R : Type} (P : Point R) : List R :=
+  P.outer ++ P.r0 ++ P.rBatch ++ P.rCoeffs ++ P.rho ++ [P.gammaW, P.gammaBe] ++ P.tailBit ++ P.tailSlot ++ P.tailLane ++ P.tauB ++ P.tauR ++
+    P.tauL ++ P.tauP ++ [P.betaT, P.betaF, P.eta] ++ P.alpha ++ P.zeta ++ P.squeeze
+
+/-- **A point whose coordinates are drawn has them all of degree at most one along every line.** -/
+theorem _root_.PanZk.Zkvm.KeyWeight.Point.ok_of_drawn {P : Point (Co ι)} (h : ∀ p ∈ P.all, Drawn p) : P.Ok := by
+  have one : ∀ p, p ∈ P.all → SU p := fun p hp => (h p hp).affine
+  have list : ∀ ps : List (Co ι), (∀ p ∈ ps, p ∈ P.all) → GU ps := fun ps sub =>
+    ⟨fun p hp => (one p (sub p hp)).1, fun p hp => (one p (sub p hp)).2⟩
+  constructor <;> first
+    | (apply list; intro p hp; simp [KeyWeight.Point.all, hp]; done)
+    | (apply one; simp [KeyWeight.Point.all]; done)
+
 /-- What `Maps::check` and the validation of a key fix about it, for a
     table of `n` variables, inside the envelope `e`. -/
 structure _root_.PanZk.Zkvm.KeyWeight.Key.Fits (k : Key) (e : Envelope) (n : Nat) : Prop where

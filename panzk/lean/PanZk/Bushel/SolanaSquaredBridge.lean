@@ -106,14 +106,14 @@ object's legs showed have one commitment. -/
 theorem bushel_step_preserves_solanasquared_conservation {cfg : Config} {s s' : L2State} {e : Exec P}
     (h : SolanaSquared.apply cfg be s (.exec e) = some s') {v : VkAccount} (at_ : SolanaSquared.get k s.accounts = some (.vk v))
     (hosted : Hosted be K open_ v.vk) {over : AssetId → Int} {n : Nat} {x : B.State} (stands : Exact K over v n x) :
-    (∃ w Q, SolanaSquared.get k s'.accounts = some (.vk w) ∧ Shown be K open_ k e.tx s.slot Q v w ∧ w.vk = v.vk ∧ w.floor = v.floor ∧
-      ((∃ n' x', Exact K over w n' x') ∨ SolanaSquaredInterop.Broken K.H ((n, x) :: Q))) ∧
+    (∃ w, SolanaSquared.get k s'.accounts = some (.vk w) ∧ (∃ Q, Shown be K open_ k e.tx s.slot Q v w) ∧ w.vk = v.vk ∧ w.floor = v.floor ∧
+      ∀ Q, Shown be K open_ k e.tx s.slot Q v w → (∃ n' x', Exact K over w n' x') ∨ SolanaSquaredInterop.Broken K.H ((n, x) :: Q)) ∧
     ∀ a, SolanaSquared.supply s' a - SolanaSquared.supply s a = net s'.vault a - net s.vault a := by
   refine ⟨?_, SolanaSquared.apply_conserves h⟩
   obtain ⟨_, _, _, _, _, ew, el, _, _, rfl⟩ := SolanaSquared.clear_some (SolanaSquared.exec_clears h).2
   obtain ⟨w, gw, u⟩ := SolanaSquared.legAllCfg_vk _ el (SolanaSquared.writeAll_vk _ ew at_)
   obtain ⟨Q, c⟩ := shown_of_updated (K := K) (open_ := open_) u
-  exact ⟨w, Q, gw, c, shown_exact c hosted stands⟩
+  exact ⟨w, gw, ⟨Q, c⟩, (shown_key c).1, (shown_key c).2, fun _ c => (shown_exact c hosted stands).2.2⟩
 
 end Step
 
@@ -158,8 +158,9 @@ theorem bushel_upgrade_preserves_floor_and_balance {allows : Floors} {f : Digest
       (∀ j, j ≠ k → SolanaSquared.get j s'.accounts = SolanaSquared.get j s.accounts) ∧
       (∀ a, SolanaSquared.supply s' a = SolanaSquared.supply s a) ∧
       ∀ (cfg' : Config) (acts : List (Action P)) (s'' : L2State), SolanaSquared.applyAll cfg' be s' acts = some s'' →
-        ∃ Q u, SolanaSquared.get k s''.accounts = some (.vk u) ∧ SolanaSquaredInterop.Chain be cfg' K (sessionOf K) k Q w u ∧
-          ((∃ n' x', Stands K (some f) (Hosted be K (sessionOf K)) over u n' x') ∨ SolanaSquaredInterop.Broken K.H ((n, x) :: Q)) := by
+        ∃ u, SolanaSquared.get k s''.accounts = some (.vk u) ∧ (∃ Q, SolanaSquaredInterop.Chain be cfg' K (sessionOf K) k Q w u) ∧
+          ∀ Q, SolanaSquaredInterop.Chain be cfg' K (sessionOf K) k Q w u →
+            (∃ n' x', Stands K (some f) (Hosted be K (sessionOf K)) over u n' x') ∨ SolanaSquaredInterop.Broken K.H ((n, x) :: Q) := by
   obtain ⟨gw, _, adm, others, same⟩ := SolanaSquaredInterop.upgrade_keeps h at_
   rw [fl] at adm
   have refines := sound f vk p adm

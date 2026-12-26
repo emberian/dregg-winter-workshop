@@ -143,7 +143,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 
 == Finding the relevant proof tree
 
-@fig-verif-roots maps the main packages used in Chapters 1–15. Every package is at Lean `v4.37.1` by its `lean-toolchain`; the figure leaves out `dsig-v2/lean-proximity`. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath` and `ClosedWorld.SovereignAgent`. A Veil check has its own evidence even when its module is imported.
+@fig-verif-roots maps the main packages used in Chapters 1–15. Every package is at Lean `v4.37.1` by its `lean-toolchain`, but for `dsig-v2/lean-proximity` at `v4.36.0`, which the figure leaves out. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath` and `ClosedWorld.SovereignAgent`. A Veil check has its own evidence even when its module is imported.
 
 #figure(
   fig-raw16(cetz.canvas(length: 1cm, {

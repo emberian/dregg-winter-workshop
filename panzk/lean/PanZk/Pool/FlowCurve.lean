@@ -1108,6 +1108,23 @@ structure FlowOrderNttSat
     wDecomp = crtAdd (crtAdd (crtIntt256 (crtDot4 bAggHat rHat)) (encodeIntPoly e2Tilde))
                      (encodeScaledSchedule sched)
 
+theorem intNormLe_of_range {B : Nat} {e : Fin 256 → Int} (lo : ∀ i, -(B : Int) ≤ e i) (hi : ∀ i, e i ≤ B) : IntNormLe B e :=
+  fun i => by have := lo i; have := hi i; omega
+
+/-- **Whoever has a funded note can make the order**: any short `r`, `ẽ₁`, `ẽ₂` and the ciphertext computed from them satisfy the relation, for
+the note that carries the schedule's tag and covers both sides of it. -/
+theorem flowOrderNttSat_complete (aHat : Fin 4 → CrtVec4) (bAggHat : CrtVec4) (collateralPerLot : Nat)
+    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin 4 → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+    (sched : FlowStepSchedule) (asset owner salt : List (BitVec 64)) (amount : BitVec 64)
+    (buy : sumTicks sched.buySteps * collateralPerLot ≤ amount.toNat) (sell : sumTicks sched.sellSteps * collateralPerLot ≤ amount.toNat)
+    (hr : ∀ k, IntNormLe 4 (rRaw k)) (h1 : ∀ k, IntNormLe (4 + 2 ^ 15) (e1Tilde k)) (h2 : IntNormLe (4 + 2 ^ 17) e2Tilde) :
+    let rHat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    FlowOrderNttSat aHat bAggHat collateralPerLot expectedAppTag (note5Commit asset amount owner (expectedAppTag sched) salt)
+      (fun i => crtAdd (crtIntt256 (crtMatVec4 aHat rHat i)) (encodeIntPoly (e1Tilde i)))
+      (crtAdd (crtAdd (crtIntt256 (crtDot4 bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule sched))
+      rRaw e1Tilde e2Tilde sched ⟨asset, amount, owner, expectedAppTag sched, salt⟩ :=
+  ⟨rfl, rfl, buy, sell, hr, h1, h2, fun _ => rfl, rfl⟩
+
 theorem crtDot4_add_right (u v1 v2 : CrtVec4) :
     crtDot4 u (fun k => crtAdd (v1 k) (v2 k)) = crtAdd (crtDot4 u v1) (crtDot4 u v2) := by
   funext idx

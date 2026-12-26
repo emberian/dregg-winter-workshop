@@ -1427,28 +1427,27 @@ theorem checked_tree (res : Residual R J L H G k p e) (ok : Decision k e a f κ 
   · exact .inr (.inl ⟨log, n, run, c⟩)
 
 /-- The chain form: a retained start `s0` and request list fix the start,
-    the length and the ordered digest. A different executed sequence gives
-    a located collision between the receiver's and the extracted inputs at
-    one index, or two distinct starts with one leaf digest.
+    the length and the ordered digest. Something with their digest was executed,
+    and whatever was, is what was asked, or it has a located collision with the
+    receiver's inputs at one index, or its start is another one with one leaf digest.
     Undischarged premise: `Residual`. -/
 theorem checked_request (res : Residual R (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (s0 : List Word) (want : List Entry) (len : want.length = value count)
     (pinned : rolling H (L s0) want = f.digest) :
-    (e.start a s0 ∧ Executed R s0 want f.state) ∨
-    (∃ s es, e.start a s ∧ Executed R s es f.state ∧
-      (Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0))) ∨
+    ((∃ s es, e.start a s ∧ es.length = want.length ∧ Executed R s es f.state ∧ rolling H (L s) es = f.digest) ∧
+      ∀ s es, es.length = want.length → rolling H (L s) es = f.digest →
+        (s = s0 ∧ es = want) ∨ Clash H (L s) (L s0) es want ∨ (s ≠ s0 ∧ L s = L s0)) ∨
     Failure A R (fun _ _ _ _ => False) L H G k p κ count coins := by
   by_cases fail : Failure A R (fun _ _ _ _ => False) L H G k p κ count coins
-  · exact .inr (.inr fail)
+  · exact .inr fail
   obtain ⟨s,es,st,n,exec,eq⟩ := reaches_chain res ok fail
-  rcases unroll H (L s) (L s0) es want (n.trans len.symm) (eq.trans pinned.symm) with
-    ⟨leaf, rfl⟩ | clash
+  refine .inl ⟨⟨s,es,st,n.trans len.symm,exec,eq⟩, fun s es n eq => ?_⟩
+  rcases unroll H (L s) (L s0) es want n (eq.trans pinned.symm) with ⟨leaf, rfl⟩ | clash
   · by_cases same : s = s0
-    · subst same
-      exact .inl ⟨st,exec⟩
-    · exact .inr (.inl ⟨s,es,st,exec,.inr ⟨same,leaf⟩⟩)
-  · exact .inr (.inl ⟨s,es,st,exec,.inl clash⟩)
+    · exact .inl ⟨same, rfl⟩
+    · exact .inr (.inr ⟨same,leaf⟩)
+  · exact .inr (.inl clash)
 
 #assert_std_axioms reaches reaches_chain checked_tree checked_request
 end PanZk.Zkvm.CycleSound

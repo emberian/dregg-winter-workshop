@@ -119,6 +119,15 @@ def PoolSays (H : Comp) (Q : Asked) (S : Nat → Word) : Prop :=
   Accepted H Q (dgS S (nameWords + preAt)) (dgS S (nameWords + instAt)) (dgS S (nameWords + settledAt))
     ((List.range 7).map fun i => S (nameWords + (outsAt + i)))
 
+/-- **What the constant-product pool's book accepts is a statement that says so.** -/
+theorem poolSays_of_accepted {inst pre post : Dg} {outs : List Word} (h : Accepted H Q pre inst post outs) : PoolSays H Q (statementAt inst pre post outs) := by
+  have len : outs.length = 7 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ := h
+    rfl
+  unfold PoolSays
+  rw [statementAt_outs _ _ _ len]
+  exact h
+
 /-- **A pool's account moves as its orders make it.** Its key names the shapes `l`, each of proofs of the pool's book, the pool's terms and its asset. A leg that a statement `S` makes
 under that key goes from a pool's commitment to that of the pool some orders `ks` leave, one lane an order, and moves the difference of what the two hold, of lamports and of
 that asset; and `S` has the orders' number and the digest of them with what each was paid. -/

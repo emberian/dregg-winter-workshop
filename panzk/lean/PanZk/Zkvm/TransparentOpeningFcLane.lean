@@ -39,6 +39,10 @@ variable (E : Env)
 /-- The word ids `I` are below the word counter and the field ids `J` below the field counter. -/
 def IdsX (I J : List Nat) (n e : Nat) : Prop := (∀ x ∈ I, x < n) ∧ ∀ y ∈ J, y < e
 
+/-- A program that is given `k` words starts with their ids below the word counter and no field id. -/
+theorem idsX_given {k n e : Nat} (h : k ≤ n) : IdsX (List.range k) [] n e :=
+  ⟨fun _ hx => Nat.lt_of_lt_of_le (List.mem_range.1 hx) h, fun _ hy => absurd hy List.not_mem_nil⟩
+
 theorem idsX_mono (I J : List Nat) : Mono (IdsX I J) := fun _ _ _ _ hn he ⟨h1, h2⟩ =>
   ⟨fun x hx => Nat.lt_of_lt_of_le (h1 x hx) hn, fun y hy => Nat.lt_of_lt_of_le (h2 y hy) he⟩
 

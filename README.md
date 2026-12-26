@@ -109,7 +109,7 @@ Several large directories come from earlier experimental phases of the workshop.
 
 ## Building & Verifying
 
-Toolchains: **Rust `1.99.1`** ([`rust-toolchain.toml`](rust-toolchain.toml)) and **Lean `v4.37.1`** (`lean-toolchain` across the Lake projects).
+Toolchains: **Rust `1.99.1`** ([`rust-toolchain.toml`](rust-toolchain.toml)) and **Lean `v4.37.1`** (`lean-toolchain` across the Lake projects, `v4.36.0` in `dsig-v2/lean-proximity`, the release of the Mathlib and ArkLib that it takes).
 
 1. **Emit generated artifacts** (books, circuits, Lean-emitted sBPF/EVM bytecodes, descriptors, wasm packages — none are tracked in Git; SPIR-V shaders compile at build time via pinned `glslang` `14.3.0`/`16.6.0` and `glslc` `v2026.4`):
    ```bash

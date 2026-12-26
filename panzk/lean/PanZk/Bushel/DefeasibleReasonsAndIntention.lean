@@ -2386,6 +2386,22 @@ theorem stepFill64_conserves_and_preserves_phi_min
           exact ⟨by omega, hSoldPos, by omega, hPro,
             ⟨htotPos, by dsimp only; omega, hCumPhi⟩, by omega, hSoldAdd.symm, hBuyAdd.symm, rfl, rfl⟩
 
+/-- A new order: nothing of it is filled yet. An order to sell nothing is refused, since a price per unit of it says nothing. -/
+def openFill64 (sellAsset buyAsset : List (BitVec 64)) (totalSell totalMinBuy minLot expirySlot : BitVec 64) : Option PartialFillForm64 :=
+  if totalSell = 0#64 then none
+  else some { sellAsset, buyAsset, totalSell, totalMinBuy, remSell := totalSell, minLot, expirySlot, cumSold := 0#64, cumBuyRcvd := 0#64 }
+
+/-- **A new order meets the invariant.** -/
+theorem openFill64_inv {sellAsset buyAsset : List (BitVec 64)} {totalSell totalMinBuy minLot expirySlot : BitVec 64} {f : PartialFillForm64}
+    (h : openFill64 sellAsset buyAsset totalSell totalMinBuy minLot expirySlot = some f) :
+    f.Inv ∧ f.totalSell = totalSell ∧ f.totalMinBuy = totalMinBuy ∧ f.cumSold = 0#64 ∧ f.cumBuyRcvd = 0#64 := by
+  unfold openFill64 at h
+  split at h
+  · cases h
+  · rename_i pos
+    cases h
+    refine ⟨⟨Nat.pos_of_ne_zero fun z => pos (BitVec.eq_of_toNat_eq z), ?_, ?_⟩, rfl, rfl, rfl, rfl⟩ <;> simp
+
 /-- Multi-step coalgebraic partial-fill chain executor (`runFillChain64`). -/
 def runFillChain64 : PartialFillForm64 → List FillStep64 → Except FillErr64 (List FillTurn64 × Option PartialFillForm64)
   | f, [] => .ok ([], some f)

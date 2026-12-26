@@ -191,11 +191,14 @@ theorem wfSt_foldl {b : SemBook} {src : SemSrc} (sb : Nat) : ∀ (ops : List COp
     rw [List.all_cons, Bool.and_eq_true] at hops
     exact wfSt_foldl sb ops (stepCOp sb p (.trapNz a)) hops.2 (h.of_eq rfl)
 
+/-- The state that a region's operations are emitted from has no effects yet, and the one that they leave has their links' widths. -/
+theorem wfSt_runOps (b : SemBook) (src : SemSrc) (hops : src.ops.all (wfOp b src) = true) : WfSt b src (runOps src) :=
+  wfSt_foldl src.slotBase _ _ (tight_holds _ rfl src hops) (by intro e he; exact absurd he (by simp [initSt]))
+
 /-- Every effect of a compiled region whose operations pass the scan has its links' widths. -/
 theorem compile_wf (b : SemBook) (src : SemSrc) (hops : src.ops.all (wfOp b src) = true) :
     ∀ e ∈ (compile src).effects, WfEffect b src e := by
-  have h0 : WfSt b src (runOps src) :=
-    wfSt_foldl src.slotBase _ _ (tight_holds _ rfl src hops) (by intro e he; exact absurd he (by simp [initSt]))
+  have h0 := wfSt_runOps b src hops
   intro e he
   have he' : e ∈ (sealStatus (runOps src)).2.effects := List.mem_reverse.mp he
   rw [sealStatus_effects_eq] at he'

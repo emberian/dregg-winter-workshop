@@ -176,6 +176,11 @@ def spendVecStep64 (bounds : AssetBounds) (ms : AssetMeters) (deltas : List (Nat
 def MetersWithin (bounds : AssetBounds) (ms : AssetMeters) : Prop :=
   ∀ a, (ms a).1.toNat ≤ (bounds a).1.toNat ∧ (bounds a).2.toNat ≤ (ms a).2.toNat
 
+/-- **An epoch opens within its bounds**: nothing is spent of any asset yet, and the vault has at least the reserve of each. -/
+theorem metersWithin_open {bounds : AssetBounds} {free : Nat → UInt64} (reserve : ∀ a, (bounds a).2 ≤ free a) :
+    MetersWithin bounds fun a => (0, free a) :=
+  fun a => ⟨Nat.zero_le _, UInt64.le_iff_toNat_le.mp (reserve a)⟩
+
 theorem spendAssetLeg64_keeps (bounds : AssetBounds) (ms ms' : AssetMeters) (leg : Nat × UInt64)
     (inv : MetersWithin bounds ms) (hok : spendAssetLeg64 bounds ms leg = some ms') :
     MetersWithin bounds ms' ∧

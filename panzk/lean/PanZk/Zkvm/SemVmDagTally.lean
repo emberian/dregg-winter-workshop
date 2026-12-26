@@ -292,6 +292,15 @@ theorem transition_on_tree {sponge : SpongeRel} {H : Block → Dig} (hH : Sponge
     post = root H n (tally n t arg) ∨ Broken H (Q ++ pathBlocks H n t arg) :=
   (runs_agree hH (spongeOf_fn H) h (tree_runs hlen n t arg ht)).imp And.left id
 
+/-- Two different blocks have one digest, each of them a block that `sponge` was asked, or one of `R`. -/
+def AskedAlike (sponge : SpongeRel) (H : Block → Dig) (R : List Block) : Prop :=
+  ∃ x y : Block, (sponge (x ++ H x) ∨ x ∈ R) ∧ (sponge (y ++ H y) ∨ y ∈ R) ∧ x.length = 8 ∧ y.length = 8 ∧ x ≠ y ∧ H x = H y
+
+theorem AskedAlike.of_broken {sponge : SpongeRel} {H : Block → Dig} {Q R : List Block} (asked : ∀ b ∈ Q, sponge (b ++ H b))
+    (h : Broken H (Q ++ R)) : AskedAlike sponge H R :=
+  let ⟨x, hx, y, hy, r⟩ := h
+  ⟨x, y, (List.mem_append.1 hx).imp_left (asked x), (List.mem_append.1 hy).imp_left (asked y), r⟩
+
 /-- The depth of the emitted book. -/
 def depth : Nat := 16
 
@@ -300,9 +309,8 @@ theorem tallyBook_anchors_ok : checkBookAnchors (tallyBook depth) 0 = true := by
 /-- **An accepted proof of the emitted book.** From the links and rows of a trace under the
 root-bound entry (`SemVmRootBound.root_bound_trace_sound`'s hypotheses): on status `0` the settled
 root is a `RootTransition` of `tallyP` from `pre_root`, and for every tree `t` that `pre_root`
-commits there is a list `Q` of blocks from the trace's own sponge tables such that the settled root
-is the root of `tally t arg1` or `Q` and the path's blocks contain a collision of the Keccak-p
-sponge; on any other status it is `pre_root`. -/
+commits the settled root is the root of `tally t arg1`, or two blocks among those of the trace's own
+sponge tables and the path's collide under the Keccak-p sponge; on any other status it is `pre_root`. -/
 theorem tally_sound (T : Trace) (rounds : Nat) (dom : UInt8)
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ (tallyBook depth).srcs ∧ (SemReg.compile l.1).circuit.Sat l.2 ∧
       (SemReg.compile l.1).FieldSat l.2)
@@ -315,9 +323,8 @@ theorem tally_sound (T : Trace) (rounds : Nat) (dom : UInt8)
       RootTransition T.spongeRel (spongeOutOf rounds dom) (tallyP depth) (entryPreRoots.map T.entry)
         (T.entry entryWArg1) (entrySettledRoots.map T.entry) ∧
       ∀ t : Tree depth, WellSized depth t → root (spongeOutOf rounds dom) depth t = entryPreRoots.map T.entry →
-        ∃ Q : List Block, (∀ b ∈ Q, b.length = 8 ∧ T.spongeRel (b ++ spongeOutOf rounds dom b)) ∧
-          (entrySettledRoots.map T.entry = root (spongeOutOf rounds dom) depth (tally depth t (T.entry entryWArg1)) ∨
-            Broken (spongeOutOf rounds dom) (Q ++ pathBlocks (spongeOutOf rounds dom) depth t (T.entry entryWArg1)))) ∧
+        entrySettledRoots.map T.entry = root (spongeOutOf rounds dom) depth (tally depth t (T.entry entryWArg1)) ∨
+          AskedAlike T.spongeRel (spongeOutOf rounds dom) (pathBlocks (spongeOutOf rounds dom) depth t (T.entry entryWArg1))) ∧
     (T.entry entryWStatus ≠ 0#64 → entrySettledRoots.map T.entry = entryPreRoots.map T.entry) := by
   have h := root_bound_trace_sound (tallyBook depth) 0 T tallyBook_anchors_ok rounds dom (tallyP depth)
     (tallyContracts depth T.spongeRel) (tallyBook_regions depth (by decide) T.spongeRel)
@@ -325,12 +332,12 @@ theorem tally_sound (T : Trace) (rounds : Nat) (dom : UInt8)
   have hlen : ∀ b : Block, b.length = 8 → (spongeOutOf rounds dom b).length = 4 := fun b _ => by simp [spongeOutOf]
   refine ⟨fun hz => ⟨h.1 hz, fun t ht hroot => ?_⟩, h.2⟩
   obtain ⟨Q, hQ, hex, _⟩ := h.1 hz
-  refine ⟨Q, hQ, ?_⟩
+  have asked : ∀ b ∈ Q, T.spongeRel (b ++ spongeOutOf rounds dom b) := fun b hb => (hQ b hb).2
   rcases hex with hex | hc
   · rw [← hroot] at hex
     have hr := evalDag_runs hlen (storeOf_linked _ Q) _ _ _ hex
-    exact transition_on_tree (spongeOf_fn _) hlen ht hr
-  · exact Or.inr (hc.mono fun b hb => List.mem_append_left _ hb)
+    exact (transition_on_tree (spongeOf_fn _) hlen ht hr).imp_right (.of_broken asked)
+  · exact Or.inr (.of_broken asked (hc.mono fun b hb => List.mem_append_left _ hb))
 
 /-- The `SVR1` bytes Rust loads. -/
 def tallyRootBook : ByteArray := encodeRootBoundBook (tallyBook depth)

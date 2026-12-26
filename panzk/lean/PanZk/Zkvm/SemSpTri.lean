@@ -453,6 +453,10 @@ variable (E : Env)
 def CellsInv (en c i : Nat) (ws : List Nat) (n _e : Nat) : Prop :=
   en < n ∧ c < n ∧ ws.length = 2 * i ∧ (∀ x ∈ ws, x < n) ∧ ∀ m < 2 * i, E.w (ws.getD m 0) = cellWord E.heap (E.w c) m
 
+/-- Before the first cell no word is read. -/
+theorem cellsInv_start {en c n e : Nat} (hen : en < n) (hc : c < n) : CellsInv E en c 0 [] n e :=
+  ⟨hen, hc, rfl, fun _ h => absurd h List.not_mem_nil, fun m hm => absurd hm (by omega)⟩
+
 theorem cellsInv_step (en c i : Nat) (ws : List Nat) (hen : (E.w en).getLsbD 0 = true) (m : SP Nat)
     (hm : Tri E (CellsInv E en c i ws) m
       (fun ad n e => CellsInv E en c i ws n e ∧ ad < n ∧ E.w ad = E.w c + BitVec.ofNat 64 i)) :
@@ -490,7 +494,7 @@ theorem tri_readCells (en c k : Nat) (hen : (E.w en).getLsbD 0 = true) :
   unfold readCells
   simp only [bind_pure]
   refine tri_conseq E (tri_forIn E (List.range k) _ (CellsInv E en c) ?_ [])
-    (fun n _ h => ⟨h.1, h.2, rfl, by simp, fun m hm => absurd hm (by omega)⟩) fun ws n e h => by
+    (fun n _ h => cellsInv_start E h.1 h.2) fun ws n e h => by
       rwa [List.length_range] at h
   intro i hi ws
   simp only [List.getElem_range]
@@ -773,6 +777,12 @@ theorem tri_called (R : Nat → Nat → Prop) (hR : Mono R) (c k a0 a1 : Nat) (c
 /-- Value ids below the counter `n` with known values. -/
 def Known (L : List (Nat × BitVec 64)) (n : Nat) : Prop := ∀ p ∈ L, p.1 < n ∧ E.w p.1 = p.2
 
+/-- What a program is given it knows: ids below the counter, each with the value that it has. -/
+theorem known_given {ids : List Nat} {n : Nat} (below : ∀ i ∈ ids, i < n) : Known E (ids.map fun i => (i, E.w i)) n := by
+  intro p hp
+  obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hp
+  exact ⟨below i hi, rfl⟩
+
 theorem known_mono (L : List (Nat × BitVec 64)) (F : Prop) : Mono fun n _ => Known E L n ∧ F :=
   fun _ _ _ _ h _ ⟨hk, hF⟩ => ⟨fun p hp => ⟨by have := (hk p hp).1; omega, (hk p hp).2⟩, hF⟩
 
@@ -876,11 +886,7 @@ theorem tri_runFieldHalf (E : Env) (rb : Nat) (fs : FcShape) (fd : FdShape) (pFC
       (fun _ _ _ => FieldCalls E rb fs fd (E.w pFC)) := by
   unfold runFieldHalf
   refine tri_conseq E (P := fun n _ => Known E [(pFC, E.w pFC), (qOn, 1#64)] n ∧ True) ?_
-    (fun n _ ⟨h1, h2, h3⟩ => ⟨fun p hp => by
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
-      rcases hp with rfl | rfl
-      · exact ⟨h1, rfl⟩
-      · exact ⟨h2, h3⟩, trivial⟩) fun _ _ _ h => h
+    (fun n _ ⟨h1, h2, h3⟩ => ⟨h3 ▸ known_given E (ids := [pFC, qOn]) (by simp [h1, h2]), trivial⟩) fun _ _ _ h => h
   refine tri_bind E (tri_constK E _ _ 1#64) fun one => ?_
   refine tri_bind E (tri_constK E _ _ 0#64) fun z => ?_
   refine tri_bind E (tri_conseq E (tri_frame E (tri_constMap E (fun k => BitVec.ofNat 64 (rb + k)) (List.range 8)) _

@@ -13,12 +13,10 @@ premise never established	PanZk.Bushel.CapSys.Confined	run: decidable of the run
 premise never established	PanZk.Bushel.CapSys.SlicesFit	size: every grant slice ends below 2^64
 premise never established	PanZk.Bushel.CompiledFloor.ProgFloorLive	to prove: liveness of the program P from every live state, per program
 premise never established	PanZk.Bushel.Cosigned.By	run: every cohort member is among the receipt's signers
-premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.PartialFillForm64.Inv	to prove: holds at creation (checked) and is kept by each fill step
 premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.PermanentlyBlocked	run: decidable of the world state: spent nullifier, expired slot or revoked leaf
 premise never established	PanZk.Bushel.DefeasibleReasonsAndIntention.UnfoundedSet	run: decidable bit-mask condition on the program's facts and rules
 premise never established	PanZk.Bushel.DelegatedOracle.Ready	run: the host checks a bound discharge token for each condition
 premise never established	PanZk.Bushel.Escrow.Call.At	run: the call's context words equal those of the auth context
-premise never established	PanZk.Bushel.Escrow.Inv	to prove: open escrow's settled within budget < 2^63; from open's checks and step
 premise never established	PanZk.Bushel.Escrow.VoucherClaim	run: the hash-chain claim on a voucher's words, checked by its receiver off the step
 premise never established	PanZk.Bushel.GuardedWallet.Commits	run: the guardian record's count, field fits and Merkle tree of the schedule
 premise never established	PanZk.Bushel.GuardedWallet.FormulaFits	size: formula fields below 256^8
@@ -28,12 +26,11 @@ premise never established	PanZk.Bushel.GuardedWallet.Tag.Fits	size: tag fields f
 premise never established	PanZk.Bushel.IConfluent.Lists	meant: any list enumerating exactly the set of calls
 premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin	trust: an honest watcher refutes every false pending claim before its deadline
 premise never established	PanZk.Bushel.MerkleCollisionIn	trust: located collision of leaf or node among the blocks hashed
-premise never established	PanZk.Bushel.MetaInv	to prove: holds at genesis and is kept by every admitted meta step
 premise never established	PanZk.Bushel.MixedJoint.ValidJoint	run: the joint balances per asset and every leg's opening checks
-premise never established	PanZk.Bushel.MultiCellMigInv	to prove: each cell's MigInv, kept by migration steps
 premise never established	PanZk.Bushel.Pool5CellBridge.CellBalanceAccounting	to prove: per spec, from its step function and chosen balance map
 premise never established	PanZk.Bushel.Pool5CellBridge.EncodesPoolPortFlow	run: the delta vector equals the port's note sums per asset; decidable
 premise never established	PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.Valid	run: what the port's checks decide: conservation, roots, spends, fresh outputs, bus commit
+premise never established	PanZk.Bushel.PqQuorumWallet.OutIn	run: L1 hashed the blocks of the wallet's exit leg
 premise never established	PanZk.Bushel.PqSmartWallet.BatchProof.KnownAt	trust: knowledge soundness of the batch proof at the proof in hand
 premise never established	PanZk.Bushel.PqSmartWallet.BatchRelDecoded	run: ML-DSA-65 quorum verification of the decoded approvals
 premise never established	PanZk.Bushel.PqSmartWallet.DecodedBatchProof.KnownAt	trust: knowledge soundness of the decoded batch proof at the proof in hand
@@ -84,7 +81,6 @@ premise never established	PanZk.Layerless.ChainBlock.prefers	run: the fork-choic
 premise never established	PanZk.Layerless.DpwtForkChoice.HonestPaid	run: decidable of the checkpoint's target, idleness and fee burned
 premise never established	PanZk.Layerless.Farkas.Feasible	run: fills within capacity and clearing; decidable
 premise never established	PanZk.Layerless.Farkas.UniformAt	run: each payment is the uniform price times flow
-premise never established	PanZk.Layerless.Mmr.TctIsMmr	to prove: for the deployed SpineParams, tctAppend is the MMR append, from its definition
 premise never established	PanZk.Layerless.Necessity.LiveLocalRule	meant: the class of live local rules the necessity law quantifies over
 premise never established	PanZk.Layerless.Spine.BatchTurnEcon.Conserves	run: per-asset sums of the turn's legs with the fee
 premise never established	PanZk.Layerless.Spine.NullifierClass.inU64	size: a mortal epoch below 2^64
@@ -214,8 +210,6 @@ premise never established	PanZk.ZkLean.SubstRow.Denotes	run: the substitution ro
 premise never established	PanZk.Zkvm.AccountHomes.Comes	meant: the layers' birth rule: a moving program's account below the first layer came down
 premise never established	PanZk.Zkvm.AccountHomes.Example.Init	meant: a fixture program that makes one thing once
 premise never established	PanZk.Zkvm.AccountHomes.Moves	run: a world step that is no run or birth: an account on its way or a death
-premise never established	PanZk.Zkvm.AccountHomes.NoneBelow	to prove: holds at genesis and is kept under Comes by every step
-premise never established	PanZk.Zkvm.AccountHomes.Under	to prove: departure numbers stay below the counter; kept by each step
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
 premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: threshold recombination correctness of the envelope scheme
 premise never established	PanZk.Zkvm.BlindSequencing.ReleaseRule	trust: an honest member hands out its share only for a locked batch
@@ -228,7 +222,6 @@ premise never established	PanZk.Zkvm.CrossInstanceAtomicCommit.Arbiter.Line	run
 premise never established	PanZk.Zkvm.CrossInstanceAtomicCommit.Arbiter.Word	run
 premise never established	PanZk.Zkvm.CrossInstanceAtomicCommit.Dict.RootIn	run
 premise never established	PanZk.Zkvm.CycleBase.BaseKey.Holds	run: the Base key's pieces hold on the table, as its constraints check
-premise never established	PanZk.Zkvm.CycleDegree.Evaluated	to prove: the maps are the Lean evaluator of a key at an affine point
 premise never established	PanZk.Zkvm.CycleJoin.fanShell	run: the Join shell's statement, tape and children as Cycle::read reads them
 premise never established	PanZk.Zkvm.CycleLanes.Lanes.Sat	run: the lane region's hashed lanes and state links
 premise never established	PanZk.Zkvm.CycleSegment.StepRel	run: the registered Step relation: segStep satisfied around the lane
@@ -238,10 +231,8 @@ premise never established	PanZk.Zkvm.CycleUnified.Registered	meant: the registra
 premise never established	PanZk.Zkvm.FixedPointSemVmVerifier.FixedPointTree.TreeVerified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Certified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.HonestOnce	trust: an honest member signs one hand-off, of the signatures shown (9dca43b6a)
-premise never established	PanZk.Zkvm.FractalSolanaSquared.Kids.Backed	to prove: each live child's totals equal its port; kept by settlement
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Opens	run: count of members that handed out a share for the tag
 premise never established	PanZk.Zkvm.FractalSolanaSquared.ZodaHeader.WellFormed	size: the three roots have the ZODA root length
-premise never established	PanZk.Zkvm.GigacircuitSparseRam.CellInv	to prove: loop invariant of the shard's ops over a slot
 premise never established	PanZk.Zkvm.GigacircuitSparseRam.RamPcdTree.TreeVerified	run: leaves refine RAM and merges match boundary slots
 premise never established	PanZk.Zkvm.GuestRoutes.CallBounds	run: call-count conditions of the trace over the book's sites
 premise never established	PanZk.Zkvm.HiddenBookSound.BookRuns	run: the proof's link coprocessor runs on the canonical layouts, which the verifier reads
@@ -257,12 +248,9 @@ premise never established	PanZk.Zkvm.InferenceGateVault.Opens	run: what the leg'
 premise never established	PanZk.Zkvm.InferenceGateVault.Shown	trust: the model evaluated as the claim says, from the shown receipt
 premise never established	PanZk.Zkvm.InferenceGateVault.VaultMove	run: what an accepted leg is: commitments, moves and payments
 premise never established	PanZk.Zkvm.JournalCheckpoint.Native	run: each suffix statement is valid natively
-premise never established	PanZk.Zkvm.JournalCheckpoint.Realizes	to prove: per application from what valid means; payments' Extracts is unproved
 premise never established	PanZk.Zkvm.JournalInduction.Continuous	run: each statement starts where the history before it finished
-premise never established	PanZk.Zkvm.KeyWeight.Point.Ok	to prove: every query coordinate is affine along the line; from how the point is drawn
 premise never established	PanZk.Zkvm.LineFold.Leak	trust: the bad event of a round; theorems take its negation on the tape
 premise never established	PanZk.Zkvm.LinkMatrix.Entry.Valid	size: entry fields below their shape's widths
-premise never established	PanZk.Zkvm.PancakeSemVmWeld.CapRingSafe	to prove: Hoare invariant of the ring buffer, kept by each operation
 premise never established	PanZk.Zkvm.PancakeSemVmWeld.RamEventW.Matches	run: the valuation's words are the RAM event's
 premise never established	PanZk.Zkvm.PrivateL3.RuntimeSound	trust: the private child's Solana program publishes only claims it checked
 premise never established	PanZk.Zkvm.PrivateL3.Told.Ok	run
@@ -277,7 +265,6 @@ premise never established	PanZk.Zkvm.ProofFission.Clmm.Shown.In	run
 premise never established	PanZk.Zkvm.ProofFission.Clmm.Taken	run
 premise never established	PanZk.Zkvm.ProofFission.Covers	run: u is n/parts rounded up, the lane's advice check
 premise never established	PanZk.Zkvm.ProofFission.Linked	run: adjacent lanes' post and pre agree
-premise never established	PanZk.Zkvm.ProofFission.Lob.Best	to prove: the scan's invariant over the slots seen
 premise never established	PanZk.Zkvm.ProofFission.Lob.Holds	run: the accumulator words hold the best quote so far
 premise never established	PanZk.Zkvm.ProofFission.Lob.LobOp.InRange	size: quote price and quantity below lim
 premise never established	PanZk.Zkvm.ProofFission.Lob.Named	size: makers' numbers below 2^64
@@ -304,7 +291,6 @@ premise never established	PanZk.Zkvm.SbpfChipletSound.HandsTo	run: the lane's ca
 premise never established	PanZk.Zkvm.SbpfChipletSound.PlaceOk	run: the read-only operand bounds check
 premise never established	PanZk.Zkvm.SbpfHost.Asks	run
 premise never established	PanZk.Zkvm.SbpfHost.Hosted	run
-premise never established	PanZk.Zkvm.SbpfRam.Distinct	to prove: from the dictionary's increasing-address check
 premise never established	PanZk.Zkvm.SbpfSparseSound.EntryCell	run: what entryCellW finds
 premise never established	PanZk.Zkvm.SbpfSysvarRecord.AnswersRent	run: the call record answers the rent sysvar
 premise never established	PanZk.Zkvm.SbpfWordSem.CollisionIn	trust: located collision among the compressed inputs
@@ -313,7 +299,6 @@ premise never established	PanZk.Zkvm.ScopedSheetpan.Contract	run: fixed-log cont
 premise never established	PanZk.Zkvm.ScopedSheetpan.ReceiptLowering	run: hand-modelled SLBC plan, segment layout, and non-Lean recursive verifier linkage (coprocessor error bounded via ReceiptCopBad)
 premise never established	PanZk.Zkvm.SemVmField192.FieldSat192	run
 premise never established	PanZk.Zkvm.SemVmLinks.AlignedOk	run: an aligned sponge port holds its companion in every lane
-premise never established	PanZk.Zkvm.SemVmLinks.WfSt	to prove: every emitted effect has its links' widths; kept by emission
 premise never established	PanZk.Zkvm.SemVmRefine.CallRow0Ok	run: StaticFact's row-0 call obligation, checked by the link
 premise never established	PanZk.Zkvm.SemVmRefine.LookOk	run: StaticFact's read obligation, checked by the link
 premise never established	PanZk.Zkvm.SemVmRefine.Sat2	run: rows, multiplications and boxes of a paired state hold
@@ -338,7 +323,6 @@ premise never established	PanZk.Zkvm.SlotEncryption.ReleaseRule	trust: an honest
 premise never established	PanZk.Zkvm.SolanaSquared.AllHomed	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precompile accepted the holder's signature on the consent
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BackFrom	run: decidable numbering of what goes back
-premise never established	PanZk.Zkvm.SolanaSquared.Book.Backed	to prove: ledger lamports equal the vault's; kept by every kernel step
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf	trust: the shown leaf proof's statement: a book step with held claims
 premise never established	PanZk.Zkvm.SolanaSquared.Book.ClosedStep	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Covers	run: the asked set holds the computed queries
@@ -365,7 +349,6 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Order.Runs	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.PortAdd	run: port balances after a deposit
 premise never established	PanZk.Zkvm.SolanaSquared.Book.QuorumIn	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Ran	run
-premise never established	PanZk.Zkvm.SolanaSquared.Book.RegisteredMints	to prove: the book's mint invariant, kept by every step
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Rel	run: the counters stand for the state between actions
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Rest	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn	run: the blocks up to the state root were asked
@@ -377,8 +360,6 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Tree.Ok	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.TreeIn	run: the tree's blocks were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.WriteOk	run: decidable shape of a written block
 premise never established	PanZk.Zkvm.SolanaSquared.Book.movesL1	run: what L1 compares before it moves by one proof
-premise never established	PanZk.Zkvm.SolanaSquared.Closing.OrdersSay	to prove: from the orders book's own soundness
-premise never established	PanZk.Zkvm.SolanaSquared.Closing.PoolSays	to prove: from cpmmFissionBook_sound
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.Proofs	trust: a tree of proofs whose batch leaves are IsRun, the soundness of their proofs
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.ProvenBy	run
 premise never established	PanZk.Zkvm.SolanaSquared.Closing.ShownBy	trust: what a closing run shows of a claim, held by Runs over Proofs, whose leaves are IsRun
@@ -399,14 +380,11 @@ premise never established	PanZk.Zkvm.SolanaSquared.ShieldedDispatch.Hot	run
 premise never established	PanZk.Zkvm.SolanaSquared.ShieldedDispatch.Legal	run
 premise never established	PanZk.Zkvm.SolanaSquared.Vault.vaultFloor	run: the floor's bounds on an update, checked
 premise never established	PanZk.Zkvm.SolanaSquaredPayWord.ownedBy	run: the account at the key is under vk
-premise never established	PanZk.Zkvm.SpTri.CellsInv	to prove: loop invariant of readCells
-premise never established	PanZk.Zkvm.SpTri.Known	to prove: invariant of known value ids below the counter
 premise never established	PanZk.Zkvm.StraightlineIvcReduction.ChainOk	run: consecutive states related by stepOk
 premise never established	PanZk.Zkvm.StraightlineIvcReduction.CollisionFree	trust: no two logged queries share a digest (located to the log)
 premise never established	PanZk.Zkvm.StraightlineTreeReduction.NodeSound	trust: Fiat-Shamir for a hash evaluated in a circuit
 premise never established	PanZk.Zkvm.ThreeStageFold.Link	run: the mux equations with result and inputs
 premise never established	PanZk.Zkvm.ThreeStageFold.Selector	run: the multiplexer equations
-premise never established	PanZk.Zkvm.TokenHomes.Shows	to prove: the books show the world from top; kept by steps
 premise never established	PanZk.Zkvm.TransparentClosingSpec.ConstOk	run: masked coordinates hold the constants
 premise never established	PanZk.Zkvm.TransparentClosingTiling.AxisOk	run: what Closing.ok requires of an axis
 premise never established	PanZk.Zkvm.TransparentClosingTiling.Sels	run: the selector registers hold selVal
@@ -418,7 +396,6 @@ premise never established	PanZk.Zkvm.TransparentOpeningBits.SubL	run
 premise never established	PanZk.Zkvm.TransparentOpeningClaim.Transposed	run
 premise never established	PanZk.Zkvm.TransparentOpeningClimb.ClimbLane	run: what a climb lane establishes
 premise never established	PanZk.Zkvm.TransparentOpeningDigestBytes.SpongeAt	run
-premise never established	PanZk.Zkvm.TransparentOpeningFcLane.IdsX	to prove: ids below the counters; kept by the lane
 premise never established	PanZk.Zkvm.TransparentOpeningField.ColsAt	run: the column check of claim 0 from the heap
 premise never established	PanZk.Zkvm.TransparentOpeningFoldSteps.LevelRel	run
 premise never established	PanZk.Zkvm.TransparentOpeningLater.StageOk	run: a later stage's folds and leaf openings
@@ -500,8 +477,10 @@ shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta0.padOk_pack	meant: t
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsMeta1.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.LcrsNodeLink.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
 shape[dead-quantifier]	PanZk.Zkvm.EqSatAndCfgBooks.ProofStepHdr.padOk_pack	meant: the generated pad check of a record whose fields fill its words, which has nothing to check
+shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel18_eq	meant: a selection identity at every model; neither side reads the model beyond its carrier
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel4_eq	meant: a selection identity at every model; neither side reads the model beyond its carrier
 shape[dead-quantifier]	PanZk.Zkvm.KeyWeightCSound.sel8_eq	meant: a selection identity at every model; neither side reads the model beyond its carrier
+shape[false-injectivity]	PanZk.Zkvm.SbpfChipletSound.RunsTo.inv	meant: IsRegion says src is the one source of the book's finite list with its number, not that numbers are injective; CallBook gives it for a book with distinct numbers
 shape[restates-premise]	PanZk.Bushel.BushelSpec.confluent_iconfluent	meant: names the proof that the bushel's ConfluentClass carries
 shape[restates-premise]	PanZk.Pancake.Compile.state_rel_locals	meant: state_rel does not relate the locals, and proofs replace them through this
 shape[restates-premise]	PanZk.ZkLean.LowEq.refl	meant: names a constructor of a wrapper

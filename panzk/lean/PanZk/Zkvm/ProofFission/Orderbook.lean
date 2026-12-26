@@ -249,11 +249,15 @@ theorem scan_best (sell : Bool) : ∀ (l seen : List Slot) (best : Option (Nat �
             · exact h₃ x hx mx
             · rw [List.mem_singleton.1 hx]; exact q
 
+/-- What `scan` finds is the best of all slots. -/
+theorem scan_is_best (sell : Bool) (l : List Slot) : Best sell l (scan sell l 0 none) :=
+  scan_best sell l [] none fun _ m => absurd m List.not_mem_nil
+
 /-- **The slot a taker meets next is the best there is.** -/
 theorem scan_some {sell : Bool} {l : List Slot} {i : Nat} {s : Slot} (h : scan sell l 0 none = some (i, s)) :
     l[i]? = some s ∧ s.meets sell = true ∧ ∀ t ∈ l, t.meets sell = true → t.before sell s = false := by
-  have := scan_best sell l [] none (fun _ m => absurd m List.not_mem_nil)
-  rw [List.nil_append, List.length_nil, h] at this
+  have := scan_is_best sell l
+  rw [h] at this
   exact this
 
 /-! ## Priority -/
