@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.TxKeys
-import Dreggference.Evm.SegStack
+import Dreggference.Evm.SegFrame
 import Dreggference.Evm.SegSuper
 
 /-!
@@ -74,6 +74,41 @@ def solveKey (L : Lowered) (pubV : List (BitVec 64)) : Bool × String × Array (
         if SlabSolve.checkB kc.base pubV wk && callsOkB kc wk then (true, "", wit)
         else (false, s!"the key: {SlabSolve.firstFailure kc.base pubV wk}", wit)
 
+/-- Sources of 256-bit values for the stage-map replay. Public indices are
+absolute within the stage, stack slots are relative to the entry depth. -/
+def routeText (offset : Nat) : Route → String
+  | .slot i => s!"s{i}"
+  | .pub i => s!"p{offset + i}"
+  | .lit v => "l" ++ ":".intercalate ((limbs64 v).map fun x => toString x.toNat)
+
+/-- The public indices consumed by `readsAt` and `reqsAt`. -/
+def readRoutes (p : SegPlan) (h : Mem) : List String :=
+  (p.spec.plan.mems.zipIdx.filterMap fun ((m, _, _), j) =>
+    if m.beqP h then some s!"r{p.spec.nmb + j}:{p.spec.nmb + p.spec.nm + j}" else none) ++
+  (p.spec.plan.reqs.zipIdx.filterMap fun ((m, _, _), j) =>
+    if m.beqP h then some s!"k{p.spec.nrb + j}:{p.spec.nrb + p.spec.nr + j}:{p.spec.nrb + 2 * p.spec.nr + j}"
+    else none)
+
+/-- The ordering of `slotsOf`, including empty writes. The table's own old
+values are omitted, as in `stripStep`. -/
+def memoryRoutes (p : SegPlan) (source : Expr → String) : Mem → List String
+  | .write h c o d =>
+    let pairs := (writeRecs p.spec.shape (h, c, o, d)).map fun (a, v) => source a ++ "/" ++ source v
+    memoryRoutes p source h ++ ("w" ++ ",".intercalate pairs) :: readRoutes p (.write h c o d)
+  | h => readRoutes p h
+
+/-- Template-side routes. These depend on the code and plan, independent
+of which instance, its witness or the values in the emitted memory log. -/
+def tableRoutes (p : SegPlan) : String :=
+  let steps := match p.cut with
+    | none => readRoutes p (.entry 0)
+    | some cut =>
+      let pubs := Seg.pubWords 0 p.depth (memFlat p.spec.shape cut.state.mem)
+      let offset := p.spec.nb + 2 * p.spec.nl + 2 * p.path.allWrites.length +
+        (Seg.pubWords 0 p.depth cut.state.stack).length
+      memoryRoutes p (fun e => routeText offset (routeOf 0 p.depth pubs e)) cut.state.mem
+  "|".intercalate ("e" :: steps)
+
 /-- A template's circuit counts: the path circuit's AND and multiplication rows, words and public
 words (its Keccak-f permutations as AND rows, as a batch member runs it), and the Keccak-f calls of
 its key (`keyOfWith`). -/
@@ -83,6 +118,9 @@ structure TStat where
   words : Nat := 0
   pub : Nat := 0
   kec : Nat := 0
+  depth : Nat := 0
+  cutStack : Option Nat := none
+  memory : String := ""
   deriving Inhabited
 
 /-- A template as an instance is proved against: its start pc, its extent and the offsets of the words
@@ -126,7 +164,8 @@ def solveAll (inst : Array (Nat × TKey × SegPlan × List (BitVec 64))) (circ :
           | none => 0
         let st : TStat :=
           { ands := L.circ.andRows.length, muls := L.circ.mulRows.length,
-            words := L.circ.numWords, pub := L.circ.pubIoWords.length, kec }
+            words := L.circ.numWords, pub := L.circ.pubIoWords.length, kec, depth := p.depth,
+            cutStack := p.cut.map (·.state.stack.length), memory := if keep then tableRoutes p else "" }
         tmpl := tmpl.push (key, st, if circ key then some L.circ else none)
         pure L
     low := if last[key]? == some i then low.erase key else low.insert key L
@@ -265,6 +304,7 @@ structure FrameSegs where
   /-- Whether the frame's read/write table holds over its instances' records (`tableRun`; `none`
   where a block has no template). -/
   table : Option Bool := none
+  outcome : Bool := false
   composed : String := "none"
   real : String := ""
   /-- Blocks with no template or whose checks fail, by reason. -/
@@ -274,7 +314,10 @@ structure FrameSegs where
   /-- The instances solved, and the templates lowered for them. -/
   insts : Array InstOut := #[]
   tmpls : Array (TKey × TStat × Option SlabCircuit) := #[]
-  /-- The frame's memory table records (`tableRun`): reads and writes. -/
+  /-- Stage and table records retained for the member map. -/
+  stages : Array Stage := #[]
+  routes : Array String := #[]
+  memory : Array String := #[]
   mreads : Nat := 0
   mwrites : Nat := 0
   /-- The links a single circuit of the block would carry: each handed-in word the next
@@ -321,21 +364,57 @@ program order (`Seg.instSteps`: each instance's entry reads, its writes, its cut
 receiver derives them from the published words and route maps; each range request's step reads the
 lifted memory's words at its aligned words, `reqWords`), run through a table whose words start at
 zero: every read finds the word the table holds, and every write sets its word. Returns whether
-every read held, the reads and writes, and the first read that did not. -/
-def tableRun (env : Env) (ps : List (Stage × SegPlan)) : Bool × Nat × Nat × String := Id.run do
+every read held, the reads and writes, and the first read that did not.
+Records are in table time order for each stage. Odd times are reads and
+even times are writes. A write's old value comes from the table. -/
+structure TableRun where
+  reads : Nat := 0
+  writes : Nat := 0
+  records : Array String := #[]
+  why : String := ""
+
+def tableRun (env : Env) (ps : List (Stage × SegPlan)) (keep : Bool) : TableRun := Id.run do
   let mut m : Std.HashMap Nat Nat := {}
   let mut nr := 0
   let mut nw := 0
+  let mut time := 0
+  let mut records := #[]
   for (s, p) in ps do
+    let mut rows := #[]
     for st in instSteps env s.base p s.pubIo (reqWords env s.base p) do
       for (A, v) in st.reads do
         nr := nr + 1
         if m.getD A 0 != v then
-          return (false, nr, nw, s!"the instance at pc {s.start} reads {v} at {A}, where the table holds {m.getD A 0}")
+          return ⟨nr, nw, records, s!"the instance at pc {s.start} reads {v} at {A}, where the table holds {m.getD A 0}"⟩
+        if keep then rows := rows.push s!"{time + 1}:{A}:{v}:{v}"
       for (A, _, v) in st.writes do
         nw := nw + 1
+        if keep then rows := rows.push s!"{time + 2}:{A}:{m.getD A 0}:{v}"
         m := m.insert A v
-  return (true, nr, nw, "")
+      time := time + 2
+    if keep then records := records.push (",".intercalate rows.toList)
+  return ⟨nr, nw, records, ""⟩
+
+/-- Hand-offs over the published words and the preceding stack, in top-first
+order, including jump operands. The receiver also checks every entry stack
+atom read by this template against its public word. -/
+def stageRoutes (stages : Array Stage) (plans : Array (Option SegPlan)) (k : Nat) : String := Id.run do
+  let some (some p) := plans[k]? | return "-\t-\t\t"
+  let atoms := p.spec.plan.base.zipIdx.filterMap fun (e, i) =>
+    match e with
+    | .obs j => if j < p.depth then some s!"{j}:{i}" else none
+    | _ => none
+  let vars := ",".intercalate atoms
+  let some next := stages[k + 1]? | return s!"end\t-\t\t{vars}"
+  let some cut := p.cut | return s!"-\t-\t\t{vars}"
+  let hand := stages[k]!.hand
+  let tag := match hand with
+    | .fall => "fall" | .jump => "jump"
+    | .jumpi true => "taken" | .jumpi false => "skip"
+  let routes := cutRoutes p.depth cut.state
+  let offset := p.spec.nb + 2 * p.spec.nl + 2 * p.path.allWrites.length
+  let src := (List.range (hand.drop + next.depth)).map fun j => routeText offset (routes j)
+  return s!"{tag}\t{cut.state.pc}\t{",".intercalate src}\t{vars}"
 
 /-- A region in short: the instructions of its runs, `T`/`F` for a `JUMPI` taken to one side, and
 `(nz|z)` for a fork. -/
@@ -579,8 +658,10 @@ def frameSegs (feats : List Feature) (L : Option Limits) (fr : FrameRec) (solve 
   -- the frame's read/write table over the instances' records
   if !unread && plans.all (·.isSome) then
     let ps := (stages.zip plans).toList.filterMap fun (s, p) => p.map (s, ·)
-    let ((ok, nr, nw, why), tTab) ← timed fun _ => tableRun env ps
-    f := { f with table := some ok, mreads := nr, mwrites := nw }
+    let (tab, tTab) ← timed fun _ => tableRun env ps keep
+    let why := tab.why
+    let ok := why.isEmpty
+    f := { f with table := some ok, mreads := tab.reads, mwrites := tab.writes, memory := tab.records }
     if !ok then
       f := f.note "memory table: a read the table does not hold"
       IO.eprintln s!"frame {fr.frame}: {why}"
@@ -593,10 +674,12 @@ def frameSegs (feats : List Feature) (L : Option Limits) (fr : FrameRec) (solve 
     let (ct, tTree) ← timed fun _ => chainTreeOf cfg c (fun st ex sp => (tmF.plans[(⟨st, ex, sp.map (·.2)⟩ : TKey)]?).bind (·.plan)) stages.toList
     match ct with
     | some t =>
-      let (res, tRun) ← timed fun _ => resKey (t.run env (strip r0.state))
-      f := { f with composed := res }
+      let (res, tRun) ← timed fun _ => t.run env (strip r0.state)
+      f := { f with composed := resKey res, outcome := frameOutcome res }
       slow "composed tree" [("tree", tTree), ("run", tRun)]
     | none => f := { f with composed := "no composed tree" }
+  if keep then
+    f := { f with stages, routes := Array.ofFn fun i : Fin stages.size => stageRoutes stages plans i.val }
   return (f, tm)
 
 /-- Little-endian bytes of a 64-bit word. -/
@@ -604,8 +687,23 @@ def le64 (b : ByteArray) (x : BitVec 64) : ByteArray :=
   let v := x.toNat
   (List.range 8).foldl (fun b i => b.push (UInt8.ofNat (v / 256 ^ i))) b
 
+/-- The stage map for one replayed frame. Template ids persist across batches.
+A missing id means no template. A missing lane means no member proof. -/
+structure FrameMap where
+  tx : Nat
+  frame : Nat
+  code : ByteArray
+  checked : Bool
+  stages : Array Stage
+  refs : Array (Option (Nat × Option Nat))
+  routes : Array String
+  memory : Array String
+  reads : Nat
+  writes : Nat
+
 /-- What a run gathers over the frames it checks. -/
 structure RunAcc where
+  maps : Array FrameMap := #[]
   frames : Nat := 0
   basic : Nat := 0
   ends : Std.HashMap String Nat := {}
@@ -621,9 +719,9 @@ structure RunAcc where
   /-- Frames whose table was run, and in how many it held. -/
   tables : Nat := 0
   tablesOk : Nat := 0
-  /-- Templates instantiated, by the code's hash, start pc and shape (`TKey`): their number, counts
+  /-- Templates instantiated, by the code's hash, exact-code bucket index, start pc and shape (`TKey`): their number, counts
   and instances (all, and with a witness that satisfies the key). -/
-  tmpl : Std.HashMap (UInt64 × TKey) (Nat × TStat × Nat × Nat) := {}
+  tmpl : Std.HashMap (UInt64 × Nat × TKey) (Nat × TStat × Nat × Nat) := {}
   /-- The templates planned so far, by the code's hash, then the code. -/
   cache : Std.HashMap UInt64 (Array (ByteArray × Tmpls)) := {}
   /-- With an output directory: each template's path circuit and its instances whose witness
@@ -644,8 +742,9 @@ def runTx (feats : List Feature) (L : Option Limits) (txi : Nat) (frames : Array
     let codes := a.cache.getD h #[]
     let i? := codes.findIdx? (·.1.data == code.data)
     let tm := (i?.bind (codes[·]?)).elim {} (·.2)
+    let bucket := i?.getD codes.size
     let known := a.tmpl
-    let (f, tm) ← frameSegs feats L fr solve tm only.isSome (fun st => out && !known.contains (h, st)) out
+    let (f, tm) ← frameSegs feats L fr solve tm only.isSome (fun st => out && !known.contains (h, bucket, st)) out
     a := { a with cache := a.cache.insert h (match i? with
       | some i => codes.set! i (code, tm)
       | none => codes.push (code, tm)) }
@@ -667,21 +766,57 @@ def runTx (feats : List Feature) (L : Option Limits) (txi : Nat) (frames : Array
       a := { a with frameWhy := a.frameWhy.insert k (a.frameWhy.getD k 0 + 1) }
     -- the templates lowered, numbered in the order they are first met
     for (key, st, cc) in f.tmpls do
-      if !a.tmpl.contains (h, key) then
+      if !a.tmpl.contains (h, bucket, key) then
         let id := a.tmpl.size
-        a := { a with tmpl := a.tmpl.insert (h, key) (id, st, 0, 0) }
+        a := { a with tmpl := a.tmpl.insert (h, bucket, key) (id, st, 0, 0) }
         if let some cc := cc then a := { a with circ := a.circ.insert id cc }
+    let mut refs : Array (Option (Nat × Option Nat)) := Array.replicate f.stages.size none
     for o in f.insts do
-      let some (id, st, n, nok) := a.tmpl[(h, o.key)]? | continue
-      a := { a with tmpl := a.tmpl.insert (h, o.key) (id, st, n + 1, nok + (if o.ok then 1 else 0)) }
+      let some (id, st, n, nok) := a.tmpl[(h, bucket, o.key)]? | continue
+      a := { a with tmpl := a.tmpl.insert (h, bucket, o.key) (id, st, n + 1, nok + (if o.ok then 1 else 0)) }
+      if out then refs := refs.set! o.stage (some (id, if o.ok then some nok else none))
       if out && o.ok then
         a := { a with mems := a.mems.insert id ((a.mems.getD id #[]).push (o.pub, o.wit)) }
+    if out then
+      let checked := solve && f.outcome && f.chains && f.table == some true && f.sat == f.blocks &&
+        f.blocks > 0 && f.linksOk + 1 == f.blocks && f.memOk == f.linksOk
+      a := { a with maps := a.maps.push ⟨txi, f.frame, code, checked, f.stages, refs, f.routes,
+        f.memory, f.mreads, f.mwrites⟩ }
     IO.println s!"{txi}\t{f.frame}\t{f.blocks}\t{f.planned}\t{f.fits}\t{f.hyp}\t{if solve then toString f.sat else "-"}\t\
       {f.links}\t{f.linksOk}\t{f.memOk}\t{match f.table with | some true => "holds" | some false => "FAILS" | none => "-"}\t\
       {if f.chains then "chains" else "no"}\t{(f.composed.take 60).toString}\t\
       {if same then "equal" else (f.real.take 60).toString}"
     (← IO.getStdout).flush
   return a
+
+/-- Resolve the member references only after trimming and writing the stacks.
+A frame marked checked has no holes, its lane map was checked against the code,
+and the hand-off and table checks of the recorded run passed. The output
+retains every stage of incomplete frames too, without claiming a frame proof. -/
+def writeStageMap (o : String) (feats : List Feature) (a : RunAcc)
+    (written : Std.HashMap Nat (Nat × Nat)) : IO Unit := do
+  let mut ms : Std.HashMap Nat StackMember := {}
+  for (id, _) in written.toArray do
+    let some cc := a.circ[id]? | throw (IO.userError "missing template")
+    let lanes := a.mems.getD id #[]
+    ms := ms.insert id ⟨cc, lanes.size, lanes.toList.flatMap Prod.fst⟩
+  let file ← IO.FS.Handle.mk s!"{o}/stages.tsv" .write
+  file.putStrLn "tx\tframe\tstage\tcount\tchecked\tpc\tdepth\ttemplate\tlane\tpublic\thand\tcut\troutes\tatoms\tmemory\treads\twrites"
+  let mut checked := 0
+  for f in a.maps do
+    let lanes := f.refs.map fun ref => ref.bind fun (id, lane) =>
+      if written.contains id then lane.map (id, ·) else none
+    if f.checked then
+      if !checkStageMap (fun id => ms[id]?) feats f.code f.stages.toList lanes.toList then
+        throw (IO.userError s!"tx {f.tx} frame {f.frame}: stage map does not match the template stacks")
+      checked := checked + 1
+    for s in f.stages, i in [0:f.stages.size] do
+      let id := (f.refs[i]!.map fun x => toString x.1).getD "-"
+      let lane := (lanes[i]!.map fun x => toString x.2).getD "-"
+      let words := ",".intercalate (s.pubIo.map fun x => toString x.toNat)
+      file.putStrLn s!"{f.tx}\t{f.frame}\t{i}\t{f.stages.size}\t{f.checked}\t{s.start}\t{s.depth}\t{id}\t{lane}\t{words}\t{f.routes[i]!}\t{f.memory.getD i ""}\t{f.reads}\t{f.writes}"
+  file.flush
+  IO.println s!"stage map: {checked} checked frames of {a.maps.size}"
 
 /-- `emit-evm-tx --segs[-nowit] <dir> <tx>|all [<frame>] [--out <dir>]`: one transaction's frames,
 or every transaction's; `L` what a region may hold, or `none` for basic blocks. -/
@@ -741,13 +876,14 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
       nm := nm + 1
       ni := ni + ms.size
       written := written.insert id (na, nmul)
-    let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, ⟨start, ex, sh⟩), (id, st, n, nok)) =>
+    let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, _, ⟨start, ex, sh⟩), (id, st, n, nok)) =>
       let (na, nmul) := written.getD id (0, 0)
       s!"{id}\t{h}\t{start}\t{ex.depth}:{ex.span.brief}\t{",".intercalate (sh.map toString)}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}\t\
-        {if written.contains id then "m" ++ toString id else "-"}\t{na}\t{nmul}"
+        {if written.contains id then "m" ++ toString id else "-"}\t{na}\t{nmul}\t{st.depth}\t{(st.cutStack.map toString).getD "-"}\t{st.memory}"
     IO.FS.writeFile s!"{o}/templates.tsv"
-      ("id\tcode hash\tstart pc\textent\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\temitted AND rows\temitted mul rows\n" ++
+      ("id\tcode hash\tstart pc\textent\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\temitted AND rows\temitted mul rows\ttemplate depth\tcut stack\tmemory routes\n" ++
         String.intercalate "\n" lines ++ "\n")
+    writeStageMap o feats a written
     IO.println s!"wrote {o}: {nm} batch members (m<id>.slbc, .pub, .wit), each a template's satisfied \
       instances side by side, {ni} instances, trimmed {savedAnd} AND and {savedMul} multiplication rows"
   IO.println "frames that do not chain, by their first reason:"
