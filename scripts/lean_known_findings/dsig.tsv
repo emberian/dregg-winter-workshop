@@ -47,7 +47,6 @@ premise never established	Dsig.Compiler.WRegion.Slab.allOk	run
 premise never established	Dsig.ConcreteSecurity.ChainVerifies	run: the receiver walks each chain to its public end
 premise never established	Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch	trust: HRS16 Theorem 1 quantum Avg-Search bound, cited; quantum queries not modelled
 premise never established	Dsig.ConcreteSecurity.TweakableHashReduction	trust: SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778)
-premise never established	Dsig.Crypto.AjtaiVerkleAndVolePsi.TreeValid	to prove: of trees built by fullRecommitTree; updates preserve it
 premise never established	Dsig.Crypto.BeltLatch.Covers	meant: the latch's invariant, carried by Next.covers
 premise never established	Dsig.Crypto.BinaryGkrDovetail.holds	run: a decidable layer claim, checked at the last layer
 premise never established	Dsig.Crypto.BitzZkBridge.LeafHonest	to prove: completeness of the leaf prover's round polynomials
@@ -61,13 +60,11 @@ premise never established	Dsig.Crypto.HiddenRun.Shaped	run: Tx::used_exactly and
 premise never established	Dsig.Crypto.LaBinius71Reduction.Tier0Accepts	run: the tier-0 verifier's equation A z = sum c_i t_i
 premise never established	Dsig.Crypto.LiftWhir.LineMutual	run
 premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.ModInfNormLe	run: the infinity-norm check of the response
-premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe	to prove: of the challenge set, from the fold ring's expansion factor
 premise never established	Dsig.Crypto.MicroVoleithAndFoldSound.OpensMod	run: the commitment equation A w = t mod q
 premise never established	Dsig.Crypto.OpeningMask.Solves	meant: the mask coefficients a solver returns for the target
 premise never established	Dsig.Crypto.OuterLabSound.HCommitMsg.shapeOk	run: the verifier checks the message's lengths
 premise never established	Dsig.Crypto.OuterLabSound.TCommitMsg.shapeOk	run: the verifier checks the message's lengths
 premise never established	Dsig.Crypto.Phi71LnpLiteZk.chal	run: the challenge sampler's range (nonzero, at most cmax)
-premise never established	Dsig.Crypto.Phi71LnpLiteZk.longMod	to prove: of the shipped q, T and shift, by a finite check
 premise never established	Dsig.Crypto.PikkuFoldSound.Opens	run: the commitment equation A w = t mod q
 premise never established	Dsig.Crypto.PqSequentialBeacon.Broken	trust: no collision among the inputs Q hashed (located)
 premise never established	Dsig.Crypto.QromSigAgg.QuorumWitnessValid	run: what QromBatchSigAggregator enforces of the shown witness
@@ -78,7 +75,6 @@ premise never established	Dsig.Crypto.SecGatedRelease.SharingAccepts	run: verify
 premise never established	Dsig.Crypto.SmallWood.ExtractFail	meant: the extraction-failure event the counting bound measures
 premise never established	Dsig.Crypto.SmallWood.Wrong	meant: the wrong-answer event the team bound splits on
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.DisjointPadRow	meant: a layout whose pad and data rows are disjoint
-premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.FLinear	to prove: of each observation map, linear by construction
 premise never established	Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling	to prove: from a right inverse of Coup (theorem at its line 227) for the shipped layout
 premise never established	Dsig.Crypto.Whir.CodeBounds	to prove: of each shipped schedule's codes, from the list and mutual-agreement bounds that its regime cites
 premise never established	Dsig.Crypto.Whir.GoodFold	run

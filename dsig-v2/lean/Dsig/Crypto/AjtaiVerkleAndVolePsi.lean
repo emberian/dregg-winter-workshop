@@ -491,6 +491,50 @@ theorem treeUpdateDelta_preserves_valid {Val : Type}
       · subst hjs; simp
       · simp [hjs]
 
+/-- **A recomputed tree is valid**: `fullRecommitTree` gives every node the Ajtai commitment of
+its recomputed children, at every depth. -/
+theorem fullRecommitTree_valid {Val : Type}
+    (A : Nat → Nat → List (List R)) (kappa arity : Nat)
+    (decompLeaf : Val → List R) (decompCommit : List R → List R) :
+    ∀ {d : Nat} (t : VerkleTree Val R d),
+      TreeValid A kappa arity decompLeaf decompCommit
+        (fullRecommitTree A kappa arity decompLeaf decompCommit t)
+  | 0, .leaf _ => trivial
+  | d + 1, .node children _ => by
+    show (∀ j < arity, TreeValid A kappa arity decompLeaf decompCommit
+        (fullRecommitTree A kappa arity decompLeaf decompCommit (children j))) ∧ _
+    exact ⟨fun j _ => fullRecommitTree_valid A kappa arity decompLeaf decompCommit (children j), rfl⟩
+
+/-- **Updates of a recomputed tree stay valid**: from a tree built by `fullRecommitTree`, any
+sequence of single-leaf `O(depth)` delta updates along in-range paths keeps every node's
+commitment equal to its full recomputation. -/
+theorem treeUpdates_fullRecommit_valid {Val : Type}
+    (A : Nat → Nat → List (List R)) (kappa arity : Nat) (cols : Nat → Nat)
+    (decompLeaf : Val → List R) (decompCommit : List R → List R)
+    (hA_rows : ∀ lvl j, j < arity → (A lvl j).length = kappa)
+    (hA_cols : ∀ lvl j, j < arity → ∀ row ∈ A lvl j, row.length = cols lvl)
+    (hLeaf_len : ∀ v, (decompLeaf v).length = cols 0)
+    (hCommit_len : ∀ lvl c, (decompCommit c).length = cols (lvl + 1))
+    {d : Nat} (t : VerkleTree Val R d) (ups : List ((Nat → Nat) × Val))
+    (hpaths : ∀ u ∈ ups, ∀ lvl < d, u.1 lvl < arity) :
+    TreeValid A kappa arity decompLeaf decompCommit
+      (ups.foldl (fun t' u => treeUpdateDelta A decompLeaf decompCommit t' u.1 u.2)
+        (fullRecommitTree A kappa arity decompLeaf decompCommit t)) := by
+  suffices h : ∀ (ups : List ((Nat → Nat) × Val)) (t' : VerkleTree Val R d),
+      (∀ u ∈ ups, ∀ lvl < d, u.1 lvl < arity) →
+      TreeValid A kappa arity decompLeaf decompCommit t' →
+      TreeValid A kappa arity decompLeaf decompCommit
+        (ups.foldl (fun t'' u => treeUpdateDelta A decompLeaf decompCommit t'' u.1 u.2) t') from
+    h ups _ hpaths (fullRecommitTree_valid A kappa arity decompLeaf decompCommit t)
+  intro ups
+  induction ups with
+  | nil => intro t' _ ht'; exact ht'
+  | cons u rest ih =>
+    intro t' hp ht'
+    exact ih _ (fun u' hu' => hp u' (List.mem_cons_of_mem _ hu'))
+      (treeUpdateDelta_preserves_valid A kappa arity cols decompLeaf decompCommit hA_rows hA_cols
+        hLeaf_len hCommit_len t' u.1 u.2 (hp u (List.mem_cons_self ..)) ht')
+
 /-- Folded witness `∑_{t < K} γ_t · W_t(j)` at slot `j`. -/
 def foldedSlotWitness (cols : Nat) (K : Nat) (gamma : Nat → R) (W : Nat → Nat → List R)
     (j : Nat) : List R :=
@@ -1025,6 +1069,8 @@ interpolates ALL `Q^m` target tuples (`overfitProb = 1 > 2^-1`), proving `m' > m
   updateDelta_eq_fullRecommit
   applyDeltaSeq_eq_fullRecommit
   treeUpdateDelta_preserves_valid
+  fullRecommitTree_valid
+  treeUpdates_fullRecommit_valid
   rlc_fold_linear_sound
   digitPow2_bound
   digitPow2_exact

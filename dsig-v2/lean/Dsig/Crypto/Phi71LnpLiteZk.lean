@@ -1002,6 +1002,90 @@ theorem shift_proj_256 (q T s : Int) (hq : 0 < q) (hs : longMod q T s)
   have := shift_rows_count q T s hq hs bs ys hmem
   rwa [hlen] at this
 
+/-- `longMod` read off the residue: `s` is more than `2T` from every multiple of `q` exactly when
+its residue modulo `q` lies strictly between `2T` and `q - 2T`. -/
+theorem longMod_iff (q T s : Int) (hq : 0 < q) :
+    longMod q T s ↔ 2 * T < s % q ∧ s % q + 2 * T < q := by
+  have hd := Int.emod_def s q
+  rw [Int.mul_comm] at hd
+  have hr0 := Int.emod_nonneg s (Int.ne_of_gt hq)
+  have hr1 := Int.emod_lt_of_pos s hq
+  constructor
+  · intro h
+    have h1 := h (s / q)
+    have h2 := h (s / q + 1)
+    rw [Int.add_mul, Int.one_mul] at h2
+    generalize s % q = r at *
+    generalize s / q * q = w at *
+    omega
+  · rintro ⟨h1, h2⟩ m
+    have e : s - m * q = s % q + (s / q - m) * q := by rw [Int.sub_mul]; omega
+    rcases Int.lt_trichotomy (s / q - m) 0 with hk | hk | hk
+    · have : (s / q - m) * q ≤ (-1) * q := Int.mul_le_mul_of_nonneg_right (by omega) (Int.le_of_lt hq)
+      right
+      generalize (s / q - m) * q = w at *
+      omega
+    · rw [hk, Int.zero_mul] at e
+      left
+      omega
+    · have : 1 * q ≤ (s / q - m) * q := Int.mul_le_mul_of_nonneg_right (by omega) (Int.le_of_lt hq)
+      left
+      generalize (s / q - m) * q = w at *
+      omega
+
+/-- A centred representative (`-q ≤ 2s ≤ q`) more than `2T` from zero is long, once `4T < q`. -/
+theorem longMod_of_centered (q T s : Int) (hq : 0 < q) (h4 : 4 * T < q)
+    (hcen : -q ≤ 2 * s ∧ 2 * s ≤ q) (hfar : 2 * T < s ∨ s < -(2 * T)) : longMod q T s := by
+  rw [longMod_iff q T s hq]
+  by_cases h : 0 ≤ s
+  · have hm : s % q = s := Int.emod_eq_of_lt h (by omega)
+    omega
+  · have hm : s % q = s + q := by
+      have e : (s + q * 1) % q = s % q := Int.add_mul_emod_self_left s q 1
+      rw [Int.mul_one] at e
+      rw [← e]
+      exact Int.emod_eq_of_lt (by omega) (by omega)
+    omega
+
+/-- The modulus of the shipped ring, `p = 2^61 - 2^54 + 1` (`LnpLiteShape` reduces modulo it). -/
+def shippedQ : Int := 2 ^ 61 - 2 ^ 54 + 1
+
+theorem shippedQ_pos : 0 < shippedQ := by decide
+
+/-- **Long coordinates at the shipped modulus.** `LnpLiteShape::new` admits a shape only when
+`n_bc * 2T * (2T + 1) < p` for its `n_bc ≥ 1` binary coefficients (no wraparound of the binary
+residual). That leaves `4T < p`, so every coordinate whose centred representative is more than
+`2T` from zero is `longMod p T`. -/
+theorem shipped_longMod (T s : Int) (nbc : Nat) (hn : 1 ≤ nbc) (hT : 0 ≤ T)
+    (hguard : (nbc : Int) * (2 * T) * (2 * T + 1) < shippedQ)
+    (hcen : -shippedQ ≤ 2 * s ∧ 2 * s ≤ shippedQ) (hfar : 2 * T < s ∨ s < -(2 * T)) :
+    longMod shippedQ T s := by
+  have hq := shippedQ_pos
+  have h4 : 4 * T < shippedQ := by
+    by_cases h0 : T ≤ 0
+    · omega
+    · have hA : 2 * T * 2 ≤ 2 * T * (2 * T + 1) :=
+        Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+      have hX : 0 ≤ 2 * T * (2 * T + 1) := Int.mul_nonneg (by omega) (by omega)
+      have hB : 1 * (2 * T * (2 * T + 1)) ≤ (nbc : Int) * (2 * T * (2 * T + 1)) :=
+        Int.mul_le_mul_of_nonneg_right (by omega) hX
+      rw [Int.mul_assoc] at hguard
+      generalize 2 * T * (2 * T + 1) = X at *
+      generalize (nbc : Int) * X = Y at *
+      omega
+  exact longMod_of_centered shippedQ T s hq h4 hcen hfar
+
+/-- **The second projection's extraction at the shipped modulus.** For a shape that passes the
+guard of `LnpLiteShape::new`, a coordinate `s` of `b` whose centred representative is more than
+`2T` from zero is accepted by 256 independent rows with weight at most `2^-256` of the total, for
+every shift `ys`. -/
+theorem shipped_shift_proj_256 (T s : Int) (nbc : Nat) (hn : 1 ≤ nbc) (hT : 0 ≤ T)
+    (hguard : (nbc : Int) * (2 * T) * (2 * T + 1) < shippedQ)
+    (hcen : -shippedQ ≤ 2 * s ∧ 2 * s ≤ shippedQ) (hfar : 2 * T < s ∨ s < -(2 * T))
+    (bs ys : List Int) (hmem : s ∈ bs) (hlen : ys.length = 256) :
+    2 ^ 256 * matW (winB shippedQ T) bs ys ≤ matW (fun _ => true) bs ys :=
+  shift_proj_256 shippedQ T s shippedQ_pos (shipped_longMod T s nbc hn hT hguard hcen hfar) bs ys hmem hlen
+
 /-! ## E. Box rejection -/
 
 theorem box_preimage_exists (v B M z : Int) (hv1 : -B ≤ v) (hv2 : v ≤ B) (hz1 : -(M - B) ≤ z)
@@ -1627,6 +1711,7 @@ theorem slbz_v2_hvzk_nonvacuous :
 #assert_std_axioms carry_ternary carry_bits projection_rhs_bound two_pow_pos bits_recompose_range
 #assert_std_axioms shift_row_exclusive winB_iff rowW_true rowW_le shift_row_weight_le_half shift_rows_core
 #assert_std_axioms shift_row_long matW_true shift_rows_count shift_proj_256 box_preimage_exists
+#assert_std_axioms longMod_iff longMod_of_centered shippedQ_pos shipped_longMod shipped_shift_proj_256
 #assert_std_axioms box_preimage_unique box_rejection_exact emod_range modAdd_inv modAdd_unique tr71_add
 #assert_std_axioms tr71_mask_mod matVec_zOf real_eq_sim recode_ok recode_injective recode_surjective
 #assert_std_axioms slbz_v2_end_to_end_hvzk_simulatable transcripts_independent_of_witness exChal ex_honest

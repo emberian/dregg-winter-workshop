@@ -136,6 +136,29 @@ def smul {I : Type} (c : F) (x : I → F) : I → F := fun i => c * x i
 def FLinear {I K : Type} (V : (I → F) → K → F) : Prop :=
   Additive V ∧ ∀ (c : F) (x : I → F), V (smul c x) = smul c (V x)
 
+/-- An observation that reads `m` entries of the table, at positions `pos o`, with weights `M o`:
+the form of each observation map of the whole proof. An opened fiber value, a limb of the claim
+coupling and a coefficient of a sum-check round polynomial are each a fixed weighted sum of
+committed entries, the weights being functions of the verifier's coins and the layout. -/
+def readMap {I K : Type} (m : Nat) (pos : K → Fin m → I) (M : K → Fin m → F) :
+    (I → F) → K → F :=
+  fun t o => rsum m (fun k => M o k * t (pos o k))
+
+/-- **A weighted read is `F`-linear**: every observation map of this form is linear by
+construction. -/
+theorem fLinear_readMap {I K : Type} (m : Nat) (pos : K → Fin m → I) (M : K → Fin m → F) :
+    FLinear (readMap m pos M) := by
+  refine ⟨fun a b => ?_, fun c x => ?_⟩
+  · funext o
+    simp only [readMap, add]
+    rw [← rsum_add]
+    exact rsum_congr fun k => by grind
+  · funext o
+    simp only [readMap, smul]
+    rw [show c * rsum m (fun k => M o k * x (pos o k)) = rsum m (fun k => M o k * x (pos o k)) * c by grind,
+      ← rsum_mul_right]
+    exact rsum_congr fun k => by grind
+
 /-- Finite linear combination `∑_{k < m} coeffs k • basis k` of tables. -/
 def linComb {Idx : Type} (m : Nat) (coeffs : Fin m → F) (basis : Fin m → Idx → F) : Idx → F :=
   fun i => rsum m (fun k => coeffs k * basis k i)
@@ -1102,6 +1125,7 @@ end Dsig.Crypto.UniformZkWholeProofHvzk
 #assert_std_axioms
   Dsig.Crypto.UniformZkWholeProofHvzk.pad_null_lifts_to_opening_kernel
   Dsig.Crypto.UniformZkWholeProofHvzk.padKernelReachesCoupling_of_rightInv
+  Dsig.Crypto.UniformZkWholeProofHvzk.fLinear_readMap
   Dsig.Crypto.UniformZkWholeProofHvzk.whole_masked_ker_of_four
   Dsig.Crypto.UniformZkWholeProofHvzk.MaskTape.shift_invol
   Dsig.Crypto.UniformZkWholeProofHvzk.MaskTape.shift_injective

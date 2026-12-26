@@ -1014,6 +1014,393 @@ theorem tooth_unbounded_k_wraps_pikku_q49_and_ring71_q61 :
     (4 * ring71OpBoundStd128 * 10 ^ 12 + 2 * 10 ^ 12 < p61Ring71) := by
   decide
 
+/-! ### The integer lift of `Ring71`: `Z[X]/Phi_71` as a `FoldRing 70`
+
+`zcycMul n` multiplies coefficient vectors in `Z[X]/(X^n - 1)`. `zphiMul n` is `Z[X]/(1 + X + ... + X^n)`
+in the power basis `c_0 .. c_{n-1}`: pad to `n + 1` coefficients, multiply cyclically, and subtract
+coefficient `n` from the others (`X^n = -(1 + ... + X^(n-1))`), as `Phi71LnpLiteZk.mulPhi71` and the
+Rust `Ring71Coeff` do at `n = 70`. `ring71FoldRing` is that ring at `n = 70`, `Z[X]/Phi_71(X)`.
+Its product obeys `‖c v‖_∞ ≤ 2 ‖c‖_1 ‖v‖_∞` (`phi_opNormLe`), so a challenge of
+`C_{t1, t2}` (`ring71::sample_chal71_split`) has operator bound `2 (t1 + 2 t2)`: `104 ≤ 124` for
+`C_{30, 11}` (`Standard128`) and `92 ≤ 113` for `C_{28, 9}` (`Everyday80`). -/
+
+private theorem qsumInt_ite_val : ∀ (n t : Nat) (f : Fin n → Int) (ht : t < n),
+    qsumInt n (fun i => if i.val = t then f i else 0) = f ⟨t, ht⟩
+  | 0, _, _, ht => absurd ht (Nat.not_lt_zero _)
+  | n + 1, t, f, ht => by
+    show qsumInt n (fun i => if i.castSucc.val = t then f i.castSucc else 0)
+        + (if (Fin.last n).val = t then f (Fin.last n) else 0) = f ⟨t, ht⟩
+    rcases Nat.lt_or_ge t n with h | h
+    · have ih := qsumInt_ite_val n t (fun i => f i.castSucc) h
+      rw [ite_eq_right (show ¬ ((Fin.last n).val = t) by simp only [Fin.val_last]; omega), Int.add_zero]
+      exact ih
+    · have hz : ∀ i : Fin n, (if i.castSucc.val = t then f i.castSucc else 0) = 0 :=
+        fun i => ite_eq_right (show ¬ (i.val = t) by have := i.isLt; omega)
+      rw [qsumInt_congr_fn hz, qsumInt_const, Int.mul_zero, Int.zero_add,
+        ite_eq_left (show (Fin.last n).val = t by simp only [Fin.val_last]; omega)]
+      exact congrArg f (Fin.ext (show n = t by omega))
+
+private theorem qsum_mul_right' (n : Nat) (f : Fin n → Nat) (c : Nat) :
+    qsum n (fun i => f i * c) = qsum n f * c := by
+  induction n with
+  | zero => simp
+  | succ n ih => rw [qsum_succ, qsum_succ, ih (fun i => f i.castSucc), Nat.add_mul]
+
+private theorem qsumInt_mul_right' (n : Nat) (f : Fin n → Int) (c : Int) :
+    qsumInt n f * c = qsumInt n (fun i => f i * c) := by
+  rw [Int.mul_comm, ← qsumInt_mul_left]
+  exact qsumInt_congr_fn fun i => Int.mul_comm _ _
+
+private theorem mul_qsumInt' (n : Nat) (c : Int) (f : Fin n → Int) :
+    c * qsumInt n f = qsumInt n (fun i => c * f i) := (qsumInt_mul_left c n f).symm
+
+/-- `(i + j) mod n = k` names `j` from `i` and `k`. -/
+private theorem cyc_index (n i j k : Nat) (hi : i < n) (hj : j < n) (hk : k < n) :
+    (i + j) % n = k ↔ j = (k + n - i) % n := by
+  have e1 : (i + j) % n = if i + j < n then i + j else i + j - n := by
+    split
+    · exact Nat.mod_eq_of_lt ‹_›
+    · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+  have e2 : (k + n - i) % n = if k + n - i < n then k + n - i else k + n - i - n := by
+    split
+    · exact Nat.mod_eq_of_lt ‹_›
+    · rw [Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
+  rw [e1, e2]
+  split <;> split <;> (constructor <;> intro <;> omega)
+
+private theorem cyc_idx_swap (n k i c : Nat) (hi : i < n) (hc : c < n) :
+    ((k + n - c) % n + n - i) % n = ((k + n - i) % n + n - c) % n := by
+  have h1 : (k + n - c) % n + n - i = (k + n - c) % n + (n - i) := by
+    generalize (k + n - c) % n = A; omega
+  have h2 : (k + n - i) % n + n - c = (k + n - i) % n + (n - c) := by
+    generalize (k + n - i) % n = A; omega
+  rw [h1, h2, Nat.mod_add_mod, Nat.mod_add_mod]
+  congr 1
+  omega
+
+/-- The index `(k - i) mod n`. -/
+def zcycIdx {n : Nat} (k i : Fin n) : Fin n := ⟨(k.val + n - i.val) % n, Nat.mod_lt _ k.pos⟩
+
+theorem zcycIdx_swap {n : Nat} (k c i : Fin n) : zcycIdx (zcycIdx k c) i = zcycIdx (zcycIdx k i) c :=
+  Fin.ext (cyc_idx_swap n k.val i.val c.val i.isLt c.isLt)
+
+/-- Coefficient `k` of the product of `x` and `y` in `Z[X]/(X^n - 1)`. -/
+def zcycMul (n : Nat) (x y : Fin n → Int) (k : Fin n) : Int :=
+  qsumInt n (fun i => qsumInt n (fun j => if (i.val + j.val) % n = k.val then x i * y j else 0))
+
+private theorem cyc_collapse_right {n : Nat} (i k : Fin n) (g : Fin n → Int) :
+    qsumInt n (fun j => if (i.val + j.val) % n = k.val then g j else 0) = g (zcycIdx k i) := by
+  have h : ∀ j : Fin n, (if (i.val + j.val) % n = k.val then g j else 0)
+      = if j.val = (zcycIdx k i).val then g j else 0 := fun j => by
+    have hiff := cyc_index n i.val j.val k.val i.isLt j.isLt k.isLt
+    by_cases hj : j.val = (zcycIdx k i).val
+    · rw [ite_eq_left (hiff.mpr hj), ite_eq_left hj]
+    · rw [ite_eq_right (fun h' => hj (hiff.mp h')), ite_eq_right hj]
+  exact (qsumInt_congr_fn h).trans (qsumInt_ite_val n _ g (zcycIdx k i).isLt)
+
+private theorem cyc_collapse_left {n : Nat} (j k : Fin n) (g : Fin n → Int) :
+    qsumInt n (fun i => if (i.val + j.val) % n = k.val then g i else 0) = g (zcycIdx k j) := by
+  have h : ∀ i : Fin n, (if (i.val + j.val) % n = k.val then g i else 0)
+      = if i.val = (zcycIdx k j).val then g i else 0 := fun i => by
+    have hiff : (i.val + j.val) % n = k.val ↔ i.val = (zcycIdx k j).val := by
+      rw [Nat.add_comm]; exact cyc_index n j.val i.val k.val j.isLt i.isLt k.isLt
+    by_cases hi : i.val = (zcycIdx k j).val
+    · rw [ite_eq_left (hiff.mpr hi), ite_eq_left hi]
+    · rw [ite_eq_right (fun h' => hi (hiff.mp h')), ite_eq_right hi]
+  exact (qsumInt_congr_fn h).trans (qsumInt_ite_val n _ g (zcycIdx k j).isLt)
+
+/-- A product coefficient as one sum over the left factor: `(x y)_k = Σ_i x_i y_{k - i}`. -/
+theorem zcycMul_eq_right {n : Nat} (x y : Fin n → Int) (k : Fin n) :
+    zcycMul n x y k = qsumInt n (fun i => x i * y (zcycIdx k i)) := by
+  unfold zcycMul
+  exact qsumInt_congr_fn fun i => cyc_collapse_right i k (fun j => x i * y j)
+
+/-- A product coefficient as one sum over the right factor: `(x y)_k = Σ_j x_{k - j} y_j`. -/
+theorem zcycMul_eq_left {n : Nat} (x y : Fin n → Int) (k : Fin n) :
+    zcycMul n x y k = qsumInt n (fun j => x (zcycIdx k j) * y j) := by
+  unfold zcycMul
+  rw [qsumInt_comm]
+  exact qsumInt_congr_fn fun j => cyc_collapse_left j k (fun i => x i * y j)
+
+theorem zcycMul_comm (n : Nat) (x y : Fin n → Int) (k : Fin n) : zcycMul n x y k = zcycMul n y x k := by
+  unfold zcycMul
+  rw [qsumInt_comm]
+  exact qsumInt_congr_fn fun j => qsumInt_congr_fn fun i => by rw [Nat.add_comm, Int.mul_comm]
+
+theorem zcycMul_assoc (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zcycMul n (zcycMul n x y) z k = zcycMul n x (zcycMul n y z) k := by
+  rw [zcycMul_eq_left (zcycMul n x y) z k, zcycMul_eq_right x (zcycMul n y z) k]
+  simp only [zcycMul_eq_right x y, zcycMul_eq_left y z, qsumInt_mul_right', mul_qsumInt']
+  rw [qsumInt_comm n n (fun c i => x i * y (zcycIdx (zcycIdx k c) i) * z c)]
+  exact qsumInt_congr_fn fun i => qsumInt_congr_fn fun c => by
+    show x i * y (zcycIdx (zcycIdx k c) i) * z c = x i * (y (zcycIdx (zcycIdx k i) c) * z c)
+    rw [zcycIdx_swap k c i, Int.mul_assoc]
+
+theorem zcycMul_add_left (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zcycMul n (fun i => x i + y i) z k = zcycMul n x z k + zcycMul n y z k := by
+  simp only [zcycMul_eq_left]
+  rw [← qsumInt_add]
+  exact qsumInt_congr_fn fun j => Int.add_mul _ _ _
+
+theorem zcycMul_sub_left (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zcycMul n (fun i => x i - y i) z k = zcycMul n x z k - zcycMul n y z k := by
+  simp only [zcycMul_eq_left]
+  rw [← qsumInt_sub]
+  exact qsumInt_congr_fn fun j => Int.sub_mul _ _ _
+
+theorem zcycMul_const_left (n : Nat) (c : Int) (w : Fin n → Int) (k : Fin n) :
+    zcycMul n (fun _ => c) w k = c * qsumInt n w := by
+  rw [zcycMul_eq_left]
+  exact qsumInt_mul_left c n w
+
+theorem zcycMul_one_left (n : Nat) (w : Fin n → Int) (k : Fin n) :
+    zcycMul n (fun i => if i.val = 0 then 1 else 0) w k = w k := by
+  rw [zcycMul_eq_right]
+  have h : ∀ i : Fin n, (if i.val = 0 then (1 : Int) else 0) * w (zcycIdx k i)
+      = if i.val = 0 then w (zcycIdx k i) else 0 := fun i => by
+    by_cases hi : i.val = 0 <;> simp [hi]
+  rw [qsumInt_congr_fn h, qsumInt_ite_val n 0 _ k.pos]
+  exact congrArg w (Fin.ext (show (k.val + n - 0) % n = k.val by
+    rw [Nat.sub_zero, Nat.add_mod_right, Nat.mod_eq_of_lt k.isLt]))
+
+/-- `|(x y)_k| ≤ ‖x‖_1 B` when every coefficient of `y` is at most `B` in absolute value. -/
+theorem zcycMul_natAbs_le (n : Nat) (x y : Fin n → Int) (B : Nat) (hy : ∀ j, (y j).natAbs ≤ B)
+    (k : Fin n) : (zcycMul n x y k).natAbs ≤ qsum n (fun i => (x i).natAbs) * B := by
+  rw [zcycMul_eq_right]
+  refine Nat.le_trans (qsumInt_natAbs_le n _) ?_
+  rw [← qsum_mul_right']
+  exact qsum_le_qsum fun i => by rw [Int.natAbs_mul]; exact Nat.mul_le_mul_left _ (hy _)
+
+/-- The coefficients `0 .. n - 1`, padded with a zero coefficient `n`. -/
+def zpadTop (n : Nat) (x : Fin n → Int) : Fin (n + 1) → Int :=
+  fun j => if h : j.val < n then x ⟨j.val, h⟩ else 0
+
+/-- Reduction modulo `1 + X + ... + X^n`: coefficient `n` is subtracted from the others. -/
+def zredTop (n : Nat) (u : Fin (n + 1) → Int) : Fin n → Int :=
+  fun k => u k.castSucc - u (Fin.last n)
+
+/-- The product of `Z[X]/(1 + X + ... + X^n)` in the basis `1, X, ..., X^(n-1)`. -/
+def zphiMul (n : Nat) (x y : Fin n → Int) : Fin n → Int :=
+  zredTop n (zcycMul (n + 1) (zpadTop n x) (zpadTop n y))
+
+theorem zpadTop_redTop (n : Nat) (u : Fin (n + 1) → Int) :
+    zpadTop n (zredTop n u) = fun j => u j - u (Fin.last n) := by
+  funext j
+  by_cases h : j.val < n
+  · show (if h : j.val < n then zredTop n u ⟨j.val, h⟩ else 0) = _
+    rw [dite_eq_left h]
+    rfl
+  · have hj : j = Fin.last n := Fin.ext (by have := j.isLt; simp only [Fin.val_last]; omega)
+    subst hj
+    show (if h : (Fin.last n).val < n then zredTop n u ⟨(Fin.last n).val, h⟩ else 0) = _
+    rw [dite_eq_right h, Int.sub_self]
+
+theorem zpadTop_add (n : Nat) (x y : Fin n → Int) :
+    zpadTop n (fun i => x i + y i) = fun j => zpadTop n x j + zpadTop n y j := by
+  funext j
+  by_cases h : j.val < n <;> simp [zpadTop, h]
+
+theorem zpadTop_sub (n : Nat) (x y : Fin n → Int) :
+    zpadTop n (fun i => x i - y i) = fun j => zpadTop n x j - zpadTop n y j := by
+  funext j
+  by_cases h : j.val < n <;> simp [zpadTop, h]
+
+/-- A multiple of `1 + X + ... + X^n` reduces to zero: padding a reduced factor changes nothing
+after the next reduction. -/
+theorem zredTop_cyc_absorb (n : Nat) (u w : Fin (n + 1) → Int) :
+    zredTop n (zcycMul (n + 1) (zpadTop n (zredTop n u)) w) = zredTop n (zcycMul (n + 1) u w) := by
+  funext k
+  rw [zpadTop_redTop]
+  unfold zredTop
+  rw [zcycMul_sub_left, zcycMul_sub_left, zcycMul_const_left, zcycMul_const_left]
+  omega
+
+theorem zphiMul_comm (n : Nat) (x y : Fin n → Int) : zphiMul n x y = zphiMul n y x := by
+  unfold zphiMul
+  rw [show zcycMul (n + 1) (zpadTop n x) (zpadTop n y) = zcycMul (n + 1) (zpadTop n y) (zpadTop n x) from
+    funext (zcycMul_comm (n + 1) _ _)]
+
+theorem zphiMul_assoc (n : Nat) (x y z : Fin n → Int) :
+    zphiMul n (zphiMul n x y) z = zphiMul n x (zphiMul n y z) := by
+  have hc : ∀ a b : Fin (n + 1) → Int, zcycMul (n + 1) a b = zcycMul (n + 1) b a :=
+    fun a b => funext (zcycMul_comm (n + 1) a b)
+  have ha : ∀ a b c : Fin (n + 1) → Int,
+      zcycMul (n + 1) (zcycMul (n + 1) a b) c = zcycMul (n + 1) a (zcycMul (n + 1) b c) :=
+    fun a b c => funext (zcycMul_assoc (n + 1) a b c)
+  unfold zphiMul
+  rw [zredTop_cyc_absorb,
+    hc (zpadTop n x) (zpadTop n (zredTop n (zcycMul (n + 1) (zpadTop n y) (zpadTop n z)))),
+    zredTop_cyc_absorb, ha, hc (zpadTop n x) (zcycMul (n + 1) (zpadTop n y) (zpadTop n z))]
+
+theorem zphiMul_add_left (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zphiMul n (fun i => x i + y i) z k = zphiMul n x z k + zphiMul n y z k := by
+  unfold zphiMul zredTop
+  rw [zpadTop_add, zcycMul_add_left, zcycMul_add_left]
+  omega
+
+theorem zphiMul_sub_left (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zphiMul n (fun i => x i - y i) z k = zphiMul n x z k - zphiMul n y z k := by
+  unfold zphiMul zredTop
+  rw [zpadTop_sub, zcycMul_sub_left, zcycMul_sub_left]
+  omega
+
+theorem zphiMul_add_right (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zphiMul n x (fun i => y i + z i) k = zphiMul n x y k + zphiMul n x z k := by
+  rw [zphiMul_comm n x (fun i => y i + z i), zphiMul_add_left, zphiMul_comm n y x, zphiMul_comm n z x]
+
+theorem zphiMul_sub_right (n : Nat) (x y z : Fin n → Int) (k : Fin n) :
+    zphiMul n x (fun i => y i - z i) k = zphiMul n x y k - zphiMul n x z k := by
+  rw [zphiMul_comm n x (fun i => y i - z i), zphiMul_sub_left, zphiMul_comm n y x, zphiMul_comm n z x]
+
+theorem zphiMul_one_left (n : Nat) (v : Fin n → Int) (k : Fin n) :
+    zphiMul n (fun i => if i.val = 0 then 1 else 0) v k = v k := by
+  have hpad : zpadTop n (fun i : Fin n => if i.val = 0 then (1 : Int) else 0)
+      = fun j => if j.val = 0 then 1 else 0 := by
+    funext j
+    by_cases h : j.val < n
+    · show (if h : j.val < n then (if (⟨j.val, h⟩ : Fin n).val = 0 then (1 : Int) else 0) else 0) = _
+      rw [dite_eq_left h]
+    · show (if h : j.val < n then (if (⟨j.val, h⟩ : Fin n).val = 0 then (1 : Int) else 0) else 0) = _
+      rw [dite_eq_right h, ite_eq_right (show ¬ (j.val = 0) by have := j.isLt; have := k.isLt; omega)]
+  show zcycMul (n + 1) (zpadTop n (fun i : Fin n => if i.val = 0 then (1 : Int) else 0)) (zpadTop n v) k.castSucc
+      - zcycMul (n + 1) (zpadTop n (fun i : Fin n => if i.val = 0 then (1 : Int) else 0)) (zpadTop n v) (Fin.last n)
+      = v k
+  rw [hpad, zcycMul_one_left, zcycMul_one_left]
+  have h1 : zpadTop n v k.castSucc = v k := dite_eq_left k.isLt
+  have h2 : zpadTop n v (Fin.last n) = 0 := dite_eq_right (by simp)
+  rw [h1, h2, Int.sub_zero]
+
+theorem zphiMul_dvd (n : Nat) (q : Int) (x v : Fin n → Int) (hv : ∀ k, q ∣ v k) (k : Fin n) :
+    q ∣ zphiMul n x v k := by
+  have hp : ∀ j, q ∣ zpadTop n v j := fun j => by
+    unfold zpadTop
+    split
+    · exact hv _
+    · exact Int.dvd_zero q
+  have hc : ∀ m, q ∣ zcycMul (n + 1) (zpadTop n x) (zpadTop n v) m := fun m => by
+    rw [zcycMul_eq_right]
+    exact dvd_qsumInt q _ _ fun i => Int.dvd_mul_of_dvd_right (hp _)
+  exact Int.dvd_sub (hc _) (hc _)
+
+/-- **`Z[X]/(1 + X + ... + X^n)` as a fold ring.** -/
+def phiFoldRing (n : Nat) : FoldRing n where
+  one := fun i => if i.val = 0 then 1 else 0
+  rmul := zphiMul n
+  rmul_one_left := zphiMul_one_left n
+  rmul_comm := fun x y k => congrFun (zphiMul_comm n x y) k
+  rmul_assoc := fun x y z k => congrFun (zphiMul_assoc n x y z) k
+  rmul_left_comm := fun x y z k => by
+    rw [← zphiMul_assoc n x y z, zphiMul_comm n x y, zphiMul_assoc n y x z]
+  rmul_add_left := zphiMul_add_left n
+  rmul_add_right := zphiMul_add_right n
+  rmul_sub_left := zphiMul_sub_left n
+  rmul_sub_right := zphiMul_sub_right n
+  dvd_rmul := fun q x v hv k => zphiMul_dvd n q x v hv k
+
+/-- **The integer lift of `Ring71 = Z_p[X]/Phi_71(X)`**, coefficients `c_0 .. c_69`. -/
+abbrev ring71FoldRing : FoldRing 70 := phiFoldRing 70
+
+theorem zpadTop_l1 (n : Nat) (c : Fin n → Int) :
+    qsum (n + 1) (fun i => (zpadTop n c i).natAbs) = qsum n (fun i => (c i).natAbs) := by
+  rw [qsum_succ]
+  have hl : zpadTop n c (Fin.last n) = 0 := dite_eq_right (by simp)
+  rw [hl, Int.natAbs_zero, Nat.add_zero]
+  exact qsum_congr fun i => congrArg Int.natAbs (show zpadTop n c i.castSucc = c i from dite_eq_left i.isLt)
+
+/-- **The expansion factor of `Z[X]/(1 + X + ... + X^n)` is at most `2`**: `‖c v‖_∞ ≤ 2 ‖c‖_1 ‖v‖_∞`.
+Each coefficient of the cyclic product is at most `‖c‖_1 ‖v‖_∞`, and the reduction subtracts one
+from another. -/
+theorem phi_opNormLe (n : Nat) (c : Fin n → Int) :
+    OpNormLe (phiFoldRing n) (2 * qsum n (fun i => (c i).natAbs)) c := by
+  intro B v hv k
+  show (zphiMul n c v k).natAbs ≤ 2 * qsum n (fun i => (c i).natAbs) * B
+  have hpv : ∀ j, (zpadTop n v j).natAbs ≤ B := fun j => by
+    unfold zpadTop
+    split
+    · exact hv _
+    · simp
+  have h1 := zcycMul_natAbs_le (n + 1) (zpadTop n c) (zpadTop n v) B hpv k.castSucc
+  have h2 := zcycMul_natAbs_le (n + 1) (zpadTop n c) (zpadTop n v) B hpv (Fin.last n)
+  rw [zpadTop_l1] at h1 h2
+  have h3 := Int.natAbs_sub_le (zcycMul (n + 1) (zpadTop n c) (zpadTop n v) k.castSucc)
+    (zcycMul (n + 1) (zpadTop n c) (zpadTop n v) (Fin.last n))
+  show (zcycMul (n + 1) (zpadTop n c) (zpadTop n v) k.castSucc
+      - zcycMul (n + 1) (zpadTop n c) (zpadTop n v) (Fin.last n)).natAbs ≤ _
+  rw [Nat.mul_assoc]
+  omega
+
+theorem OpNormLe.mono {d : Nat} {R : FoldRing d} {B B' : Nat} {c : Fin d → Int}
+    (h : OpNormLe R B c) (hle : B ≤ B') : OpNormLe R B' c :=
+  fun Bv v hv k => Nat.le_trans (h Bv v hv k) (Nat.mul_le_mul_right _ hle)
+
+/-- **`C_{t1, t2}`** (`ring71::sample_chal71_split`): `t1` coefficients in `{-1, 1}`, `t2` in
+`{-2, 2}`, the others `0`. -/
+structure InShortChal (t1 t2 : Nat) {d : Nat} (c : Fin d → Int) : Prop where
+  small : ∀ i, (c i).natAbs ≤ 2
+  ones : qsum d (fun i => if (c i).natAbs = 1 then 1 else 0) = t1
+  twos : qsum d (fun i => if (c i).natAbs = 2 then 1 else 0) = t2
+
+theorem InShortChal.l1 {t1 t2 d : Nat} {c : Fin d → Int} (hc : InShortChal t1 t2 c) :
+    qsum d (fun i => (c i).natAbs) = t1 + 2 * t2 := by
+  rw [← hc.ones, ← hc.twos]
+  have h : ∀ i, (c i).natAbs
+      = (if (c i).natAbs = 1 then 1 else 0) + (if (c i).natAbs = 2 then 1 else 0) * 2 := fun i => by
+    have := hc.small i
+    split <;> split <;> omega
+  rw [qsum_congr h, qsum_add, qsum_mul_right', Nat.mul_comm _ 2]
+
+/-- A challenge of `C_{t1, t2}` has `OpNormLe ring71FoldRing (2 (t1 + 2 t2))`. -/
+theorem ring71_chal_opNormLe (t1 t2 : Nat) (c : Fin 70 → Int) (hc : InShortChal t1 t2 c) :
+    OpNormLe ring71FoldRing (2 * (t1 + 2 * t2)) c := by
+  have h := phi_opNormLe 70 c
+  rwa [hc.l1] at h
+
+/-- `CHAL71_OP2_CEIL`, the `Everyday80` operator bound of `C_{28, 9}`. -/
+def ring71OpBoundEveryday80 : Nat := 113
+
+/-- **`C_{30, 11}` (`Standard128`) is within `ring71OpBoundStd128 = 124`**: `2 (30 + 22) = 104`. -/
+theorem ring71_chal_30_11_opNormLe (c : Fin 70 → Int) (hc : InShortChal 30 11 c) :
+    OpNormLe ring71FoldRing ring71OpBoundStd128 c :=
+  (ring71_chal_opNormLe 30 11 c hc).mono (by decide)
+
+/-- **`C_{28, 9}` (`Everyday80`) is within `113`**: `2 (28 + 18) = 92`. -/
+theorem ring71_chal_28_9_opNormLe (c : Fin 70 → Int) (hc : InShortChal 28 9 c) :
+    OpNormLe ring71FoldRing ring71OpBoundEveryday80 c :=
+  (ring71_chal_opNormLe 28 9 c hc).mono (by decide)
+
+/-- A member of `C_{30, 11}`: `+1` on coefficients `0 .. 29`, `-2` on `30 .. 40`. -/
+def chal30_11Example : Fin 70 → Int := fun i => if i.val < 30 then 1 else if i.val < 41 then -2 else 0
+
+theorem chal30_11Example_mem : InShortChal 30 11 chal30_11Example :=
+  ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩
+
+/-- A member of `C_{28, 9}`: `-1` on coefficients `0 .. 27`, `+2` on `28 .. 36`. -/
+def chal28_9Example : Fin 70 → Int := fun i => if i.val < 28 then -1 else if i.val < 37 then 2 else 0
+
+theorem chal28_9Example_mem : InShortChal 28 9 chal28_9Example :=
+  ⟨by decide +kernel, by decide +kernel, by decide +kernel⟩
+
+/-- **The deployed fold's norm budget over `Z[X]/Phi_71`** (`Standard128`): folding `K` instances
+with `c_0 = 1` and `c_1 .. c_{K-1} ∈ C_{30, 11}` keeps `‖w_acc‖_∞ ≤ B_in + (K - 1) 124 B_in`. -/
+theorem ring71_fold_inf_bound {n : Nat} (K B_in : Nat) (hK : 1 ≤ K)
+    (c : Fin K → Fin 70 → Int) (ws : Fin K → ModVec n 70)
+    (hc0 : c ⟨0, hK⟩ = ring71FoldRing.one)
+    (hchal : ∀ i : Fin K, 0 < i.val → InShortChal 30 11 (c i))
+    (hwNorm : ∀ i : Fin K, ModInfNormLe B_in (ws i)) :
+    ModInfNormLe (B_in + (K - 1) * ring71OpBoundStd128 * B_in) (foldModVec ring71FoldRing K c ws) :=
+  micro_fold_additive_inf_bound ring71FoldRing K ring71OpBoundStd128 B_in hK c ws hc0
+    (fun i hi => ring71_chal_30_11_opNormLe (c i) (hchal i hi)) hwNorm
+
+/-- The same over `C_{28, 9}` (`Everyday80`): `‖w_acc‖_∞ ≤ B_in + (K - 1) 113 B_in`. -/
+theorem ring71_fold_inf_bound_everyday80 {n : Nat} (K B_in : Nat) (hK : 1 ≤ K)
+    (c : Fin K → Fin 70 → Int) (ws : Fin K → ModVec n 70)
+    (hc0 : c ⟨0, hK⟩ = ring71FoldRing.one)
+    (hchal : ∀ i : Fin K, 0 < i.val → InShortChal 28 9 (c i))
+    (hwNorm : ∀ i : Fin K, ModInfNormLe B_in (ws i)) :
+    ModInfNormLe (B_in + (K - 1) * ring71OpBoundEveryday80 * B_in) (foldModVec ring71FoldRing K c ws) :=
+  micro_fold_additive_inf_bound ring71FoldRing K ring71OpBoundEveryday80 B_in hK c ws hc0
+    (fun i hi => ring71_chal_28_9_opNormLe (c i) (hchal i hi)) hwNorm
+
 end MicroPaymentFold
 
 end Dsig.Crypto.MicroVoleithAndFoldSound
@@ -1037,3 +1424,36 @@ end Dsig.Crypto.MicroVoleithAndFoldSound
   Dsig.Crypto.MicroVoleithAndFoldSound.deployed_micro_fold_k64_no_wrap
   Dsig.Crypto.MicroVoleithAndFoldSound.tooth_unbounded_k_wraps_modulus_q
   Dsig.Crypto.MicroVoleithAndFoldSound.tooth_unbounded_k_wraps_pikku_q49_and_ring71_q61
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycIdx_swap
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_eq_right
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_eq_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_comm
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_assoc
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_add_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_sub_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_const_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_one_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zcycMul_natAbs_le
+  Dsig.Crypto.MicroVoleithAndFoldSound.zpadTop_redTop
+  Dsig.Crypto.MicroVoleithAndFoldSound.zpadTop_add
+  Dsig.Crypto.MicroVoleithAndFoldSound.zpadTop_sub
+  Dsig.Crypto.MicroVoleithAndFoldSound.zredTop_cyc_absorb
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_comm
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_assoc
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_add_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_sub_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_add_right
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_sub_right
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_one_left
+  Dsig.Crypto.MicroVoleithAndFoldSound.zphiMul_dvd
+  Dsig.Crypto.MicroVoleithAndFoldSound.zpadTop_l1
+  Dsig.Crypto.MicroVoleithAndFoldSound.phi_opNormLe
+  Dsig.Crypto.MicroVoleithAndFoldSound.OpNormLe.mono
+  Dsig.Crypto.MicroVoleithAndFoldSound.InShortChal.l1
+  Dsig.Crypto.MicroVoleithAndFoldSound.ring71_chal_opNormLe
+  Dsig.Crypto.MicroVoleithAndFoldSound.ring71_chal_30_11_opNormLe
+  Dsig.Crypto.MicroVoleithAndFoldSound.ring71_chal_28_9_opNormLe
+  Dsig.Crypto.MicroVoleithAndFoldSound.chal30_11Example_mem
+  Dsig.Crypto.MicroVoleithAndFoldSound.chal28_9Example_mem
+  Dsig.Crypto.MicroVoleithAndFoldSound.ring71_fold_inf_bound
+  Dsig.Crypto.MicroVoleithAndFoldSound.ring71_fold_inf_bound_everyday80
