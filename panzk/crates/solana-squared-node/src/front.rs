@@ -258,7 +258,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -301,7 +301,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
@@ -1198,6 +1198,26 @@ mod tests {
         }
     }
 
+    /// Everything that the wallet asks of a node goes by here on a public site: a path that it names and this does not pass is a button that fails there and works on a developer's
+    /// own network. The paths are read out of the wallet's `Node`.
+    #[test]
+    fn what_the_wallet_asks_is_let_through() {
+        let node = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dreggference/web/wallet-ext/src/node.ts")).unwrap();
+        let desk = node.lines().find(|l| l.trim_start().starts_with("desk<")).expect("the wallet's desk calls");
+        let sent: Vec<&str> = desk.split('"').skip(1).step_by(2).filter(|p| p.starts_with('/')).collect();
+        assert!(sent.len() >= 5 && sent.contains(&"/swap"), "{sent:?}");
+        for p in &sent {
+            assert!(takes(p) && acts(p, b"{}").is_ok(), "the wallet sends {p}, which the front does not pass on");
+        }
+        // The first word of each other call. One that ends with a slash is of a page of its own, whose rules are tested where they are.
+        let asked: Vec<&str> = node.split("#ask").skip(1).filter_map(|c| c.split_once("(\"/").map(|(before, rest)| (before, rest.split(['"', '?']).next().unwrap()))).filter(|(before, _)| !before.contains('(')).map(|(_, p)| p).collect();
+        assert!(asked.len() > 15, "{asked:?}");
+        for p in asked.iter().filter(|p| !p.ends_with('/')) {
+            let p = format!("/{p}");
+            assert!(looks(&p) || takes(&p), "the wallet asks {p}, which the front does not pass on");
+        }
+    }
+
     /// The columns of docs/guide/http-api.md that say what is let through, against what is.
     #[test]
     fn guide_says_what_strangers_may_ask() {
@@ -1294,7 +1314,7 @@ mod tests {
             assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         // What the rules name has a way through, and what they do not has none.
-        for p in ["/submit", "/swap", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana", "/names/key", "/names/ask"] {
+        for p in ["/submit", "/swap", "/flow-settle", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana", "/names/key", "/names/ask"] {
             assert!(takes(p), "{p}");
         }
         for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/pool/buckets"] {
