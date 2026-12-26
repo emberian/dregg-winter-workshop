@@ -421,6 +421,19 @@ fn a_node_that_grows_is_said() {
     assert_eq!(h.said()["sequencer"], serde_json::json!(Most { most_mb: 3_500, at_batch: Some(64), last_mb: 3_200 }));
 }
 
+/// A machine that says that nobody listens is there. One that says nothing is not.
+#[test]
+fn a_machine_that_refuses_is_there() {
+    let here = std::net::IpAddr::from([127, 0, 0, 1]);
+    let l = std::net::TcpListener::bind((here, 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    assert!(run::answers(here, port));
+    drop(l);
+    assert!(run::answers(here, port));
+    // An address that is nobody's (RFC 5737).
+    assert!(!run::answers(std::net::IpAddr::from([192, 0, 2, 1]), 9));
+}
+
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
 #[test]
 fn a_door_says_whose_it_is() {

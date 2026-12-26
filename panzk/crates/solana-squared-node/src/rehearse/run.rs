@@ -353,20 +353,36 @@ fn get(url: &str) -> Result<Value, String> {
     }
 }
 
-/// How long a machine may leave a connection to its `ssh` open before it counts as away, in seconds.
+/// How long a machine may leave a call unanswered before it counts as away, in seconds.
 const MACHINE_ANSWERS: u64 = 3;
+
+/// Whether the machine at `addr` answers on `port`, if only that nothing is there.
+pub(super) fn answers(addr: std::net::IpAddr, port: u16) -> bool {
+    match std::net::TcpStream::connect_timeout(&SocketAddr::new(addr, port), Duration::from_secs(MACHINE_ANSWERS)) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+    }
+}
+
+/// The port that `m` is called on once a second. Its `ssh` takes many calls that ask for nothing as an attack, and then drops those that this command needs; so that one is only for a machine that lets
+/// no call through to a port where nobody listens.
+fn called_on(m: &Machine) -> u16 {
+    const NOBODYS: u16 = 9;
+    if answers(m.addr, NOBODYS) { NOBODYS } else { 22 }
+}
 
 /// When a machine did not answer at all, until `done`. No node of it can then, whatever it does, so the checker is told that they are cut off, as in [`Fault::Cut`], and that they are back when each can do
 /// its work again. What they owe afterwards they owe as before.
 fn machines_away(r: &Running<'_>, done: &AtomicBool) -> Vec<Value> {
     let (mut away, mut since) = (vec![], BTreeMap::new());
+    let ports: BTreeMap<&str, u16> = r.p.machines.iter().filter(|m| !m.is_here()).map(|m| (m.name.as_str(), called_on(m))).collect();
     let told = |e: Result<(), String>| e.unwrap_or_else(|e| r.fails(format!("a machine that did not answer: {e}")));
     while !done.load(Ordering::SeqCst) {
         // This command would not run either on a machine of its own that does not answer.
         for m in r.p.machines.iter().filter(|m| !m.is_here()) {
             // One that a fault has down is that fault's to bring back.
             let nodes = || m.runs.iter().filter(|n| r.net.urls.contains_key(*n) && !r.down.lock().unwrap_or_else(|e| e.into_inner()).contains(*n)).cloned().collect::<Vec<String>>();
-            let there = std::net::TcpStream::connect_timeout(&SocketAddr::new(m.addr, 22), Duration::from_secs(MACHINE_ANSWERS)).is_ok();
+            let there = answers(m.addr, ports[m.name.as_str()]);
             match (there, since.contains_key(&m.name)) {
                 (false, false) => {
                     let cut = nodes();
