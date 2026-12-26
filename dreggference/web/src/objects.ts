@@ -5,14 +5,25 @@
 // All of it is the node's word. What an account holds is checked where it is shown.
 import { createMemo, createResource, createRoot } from "solid-js";
 import type { Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
-import { type Chain, asked } from "./chain";
-import { base58, count, short, sol, some, token } from "./format";
+import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
+import type { NodeDesk } from "../wallet-ext/src/credentials";
+import { Reader, base58, said, count, short, sol, some, token } from "./format";
+
+export type KernelContract = Pick<Contract, "address" | "owner" | "reward" | "principal" | "bounty"> & {
+  kind: "kernel"; sponsor: string; weight: string | null; maxNodes: string; maxSteps: string;
+};
 
 /** A ledger that settles in this one, as `GET /layers` shows it. */
 export type Child = { number: number; address: string; batches: string; lamports: string; commitment: string; accounts: number; chain: string; waiting: number };
 type Layers = { child: Child | null; holder: string };
 /** /state can also include the separate pool for one-time keys (guide/trading). */
 type ProvedPool = { account: string; asset: string; feeParts: string; lamports: string; tokens: string };
+
+export function usableReserves(pool: NodeState["pool"] | undefined) {
+  if (!pool || !/^\d+$/.test(pool.lamports) || !/^\d+$/.test(pool.tokens)) return;
+  const lamports = BigInt(pool.lamports), tokens = BigInt(pool.tokens);
+  return lamports > 0n && tokens > 0n ? { lamports, tokens } : undefined;
+}
 
 export type Thing =
   | { kind: "notes"; address: string; of: NonNullable<NodeState["of"]>; cleared: NodeState["cleared"]; waiting: number }
@@ -23,6 +34,7 @@ export type Thing =
   | { kind: "hall"; address: string; of: Markets["hall"] }
   | { kind: "store"; address: string; hall: string; good: { asset: string; name: string } }
   | { kind: "claims"; address: string; of: ClaimMarket }
+  | { kind: "kernel"; address: string; of: KernelContract }
   | { kind: "contract"; address: string; of: Contract }
   | { kind: "identity"; address: string; of: Evolving }
   | { kind: "agent"; address: string; of: Agent }
@@ -40,6 +52,7 @@ export const KINDS: Record<Kind, { one: string; many: string; is: string; place:
   hall: { one: "Bundle hall", many: "Bundle hall", is: "Each batch clears orders for bundles at a single price per good.", place: "markets", guide: "trading" },
   store: { one: "Store account", many: "Store accounts", is: "The bundle hall holds one of its goods in this account.", place: "network", guide: "trading" },
   claims: { one: "Claim market", many: "Claim markets", is: "The outcome determines how the cost of a set is divided among its claims.", place: "markets", guide: "trading" },
+  kernel: { one: "Kernel bounty", many: "Kernel bounties", is: "The sponsor rewards a lower measured cost for the same computation.", place: "apps", guide: "replaceable-verifiers" },
   contract: { one: "Bounty contract", many: "Bounty contracts", is: "The bounty pays for a cheaper circuit that does the same work.", place: "apps", guide: "replaceable-verifiers" },
   identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", place: "apps", guide: "replaceable-verifiers" },
   agent: { one: "Agent", many: "Agents", is: "The terms of this account govern how the agent can spend.", place: "apps", guide: "http-api/agents" },
@@ -65,6 +78,8 @@ export const RECORDS = {
   deposit: ["Deposit", "network/moves"], withdrawal: ["Withdrawal", "network/moves"], vault: ["Solana vault", "network/vault"],
   proof: ["Batch proof", "network/provers"], prover: ["Prover", "network/provers"], producer: ["Producer", "network/participants"],
   committee: ["Committee", "network/participants"], staker: ["Staker", "network/participants"], sealed: ["Sealed order", "network/sealed"],
+  slab: ["Ticket slabs", "network/sealed"], window: ["Private order window", "network/sealed"],
+  job: ["Proof jobs", "network/provers"], door: ["Credential doors", "apps/credentials"],
   chain: ["Followed chain", "network/chains"], node: ["Node", "network/node"],
   wallet: ["Wallet", "you"], note: ["Private note", "you/notes"], link: ["Payment link", "you/pay"],
   range: ["Liquidity range", "markets/clmm"], offer: ["Offer", "markets/book"], order: ["Bundle order", "markets/hall"],
@@ -89,7 +104,7 @@ export function label(t: Thing): string {
 }
 /** What a thing is called where nothing else says which one it is: with its address, where there may be several of its name. */
 export function nameOf(t: Thing): string {
-  const several = t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
+  const several = t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
   return several ? (t.kind === "book" ? "Order book" : label(t)) + " " + short(base58(t.address), 5, 4) : label(t);
 }
 
@@ -101,12 +116,13 @@ export function standing(t: Thing): string {
       return `${n}, ${count(t.of.spent.length)} spent, ${some(t.waiting, "offer")} waiting`;
     }
     case "proved":
-    case "pool": return t.holds ? `${sol(t.holds.lamports)} and ${token(t.holds.tokens)}` : "Reserves unavailable";
+    case "pool": return t.holds && usableReserves(t.holds) ? `${sol(t.holds.lamports)} and ${token(t.holds.tokens)}` : "Reserves unavailable";
     case "clmm": return `${some(t.of.ranges.length, "range")} from ${some(new Set(t.of.ranges.map(r => r.owner)).size, "owner")}`;
     case "book": return `${some(t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").length, "offer")} from ${some(t.of.makers.length, "maker")}`;
     case "hall": return `${some(t.of.market.goods.length, "good")}, ${some(t.of.waiting.length, "order")} waiting, batch ${t.of.batch}`;
     case "store": return "Asset " + t.good.asset;
     case "claims": return t.of.outcome ? "Settled" : t.of.hall ? `Open, ${some(t.of.hall.waiting.length, "order")} waiting` : "Awaiting outcome";
+    case "kernel": return sol(t.of.bounty) + " remaining, " + (t.of.weight === null ? "weight unavailable" : "weight " + count(BigInt(t.of.weight)));
     case "contract": return `${sol(t.of.bounty)} remaining, ${count(BigInt(t.of.cost))} rows`;
     case "identity": return t.of.store === "opened" ? "Its state is public" : "Its state is committed";
     case "agent": return `${some(Number(t.of.episodes), "episode")}, ${some(t.of.inbox.length, "letter")} waiting`;
@@ -126,6 +142,7 @@ export function refs(t: Thing): Ref[] {
       ...t.of.resolved.flatMap(r => r.orders.map(o => ({ address: o.owner, as: "Order that was met", more: "batch " + r.batch })))];
     case "store": return [{ address: t.hall, as: "Its hall" }];
     case "claims": return [...(t.of.hall?.waiting ?? []).map(o => ({ address: o.owner, as: "Order that waits", more: "batch " + o.batch })), ...(t.of.hall?.ended ?? []).map(o => ({ address: o.owner, as: "Order to take out", more: "batch " + o.batch }))];
+    case "kernel": return [{ address: t.of.owner, as: "Owner" }, { address: t.of.sponsor, as: "Sponsor" }];
     case "contract": return [{ address: t.of.owner, as: "Owner" }];
     case "agent": return [...t.of.dues.map(d => ({ address: d.to, as: "Owed by the agent" })), ...t.of.inbox.map(l => ({ address: l.from, as: "Wrote to it" }))];
     case "child": return [{ address: t.holder, as: "Holder of its accounts here" }];
@@ -157,7 +174,10 @@ function make(chain: Chain) {
       markets.hall.market.goods.forEach((good, i) => { const at = markets.hall.stores[i]; if (at) things.push({ kind: "store", address: at, hall: markets.hall.address, good }); });
       for (const c of markets.claims) things.push({ kind: "claims", address: c.of.address, of: c });
     }
-    for (const c of s.contracts ?? []) things.push({ kind: "contract", address: c.address, of: c });
+    for (const c of (s.contracts ?? []) as (Contract | KernelContract)[]) {
+      if ("kind" in c && c.kind === "kernel") things.push({ kind: "kernel", address: c.address, of: c });
+      else if ("cost" in c) things.push({ kind: "contract", address: c.address, of: c });
+    }
     for (const c of s.cells ?? []) things.push({ kind: "identity", address: c.address, of: c });
     for (const a of s.agents ?? []) things.push({ kind: "agent", address: a.address, of: a });
     const key = names?.key_hex ?? studio?.key_hex;
@@ -165,6 +185,13 @@ function make(chain: Chain) {
     if (layers?.child) things.push({ kind: "child", address: layers.child.address, of: layers.child, holder: layers.holder });
     return { network, things, house: markets?.house ?? null, silent };
   });
+  // The issuer can be unavailable while the account index is complete.
+  const [desk, { refetch: refreshIssuer }] = createResource(
+    () => chain.network() && chain.runs().credentials && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
+    async () => ({ network: chain.network(), result: await chain.node().credentials().catch(e => ({ error: said(e) })) }),
+  );
+  const issuerResult = () => desk.latest?.network === chain.network() ? desk.latest?.result : undefined;
+  const issuer = () => { const d = issuerResult(); return d && !("error" in d) ? d : undefined; };
   // Keep the current list across batches, never across node switches or reconnects.
   const current = () => got.latest?.network === chain.network() ? got.latest : undefined;
   const all = () => current()?.things ?? [];
@@ -172,7 +199,7 @@ function make(chain: Chain) {
   const named = createMemo(() => { const m = new Map<string, { thing: Thing; ref: Ref }[]>(); for (const thing of all()) for (const ref of refs(thing)) m.set(ref.address, [...m.get(ref.address) ?? [], { thing, ref }]); return m; });
   return {
     /** Every thing, in the order of `KINDS`. */
-    all,
+    all, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,
@@ -197,7 +224,113 @@ export function directory(chain: Chain): Directory {
   return last = d;
 }
 /** What an address is called, where the list has been read and knows it. A page has one network. */
+export function accountHref(address: string): string {
+  const item = last?.at(address);
+  return item ? objectHref(item) : "#/network/account/" + base58(address);
+}
 export function called(address: string): string | undefined {
   const t = last?.at(address);
   return t ? nameOf(t) : last?.house() === address ? "The house" : undefined;
+}
+
+/** Read only on the Chains page or for a chain search. The reply contains full histories. */
+export async function chainHeads(chain: Chain) {
+  const network = chain.network(), data = await asked<{ followed_hex: string } | null>(chain.node(), "/chains");
+  return { network, rows: data ? followed(data.followed_hex) : [] };
+}
+
+export type RecordSpan = { id: string; chain: string; parents?: number;
+  finality?: { slot: bigint; committee: string; next?: string }; genesis?: string; recorded: number; newest?: bigint; hash?: string };
+
+/** Display the heights and hashes the node reports, without asserting finality.
+ * Mirrors Followed::write (chains.rs), Light::write (chain_heads.rs) and
+ * Blocks/Slots::write (market_evidence.rs). Skip large tables instead of retaining each record. */
+export function followed(hex: string): RecordSpan[] {
+  const r = new Reader(hex), spans: RecordSpan[] = [];
+  const check = (valid: boolean) => { if (!valid) throw new Error("Unrecognized chain record format."); };
+  const present = () => { const tag = r.u8(); check(tag <= 1); return tag === 1; };
+  for (let remaining = r.u32(); remaining > 0; remaining--) {
+    const id = r.u64(), length = r.u32(), recorded = r.u32();
+    const chain = id === 1n ? "Ethereum" : id === 8453n ? "Base" : id === 4663n ? "Robinhood Chain" : "EVM chain " + id;
+    check(length === 4 + recorded * 72);
+    const span: RecordSpan = { id: "evm-" + id, chain, recorded };
+    if (recorded) {
+      r.take((recorded - 1) * 72);
+      span.newest = r.u64(); span.hash = r.hex(32);
+      r.take(32);
+    }
+    span.parents = r.u32();
+    r.take(span.parents * 40);
+    if (present()) {
+      span.finality = { slot: r.u64(), committee: r.hex(32) };
+      if (present()) span.finality.next = r.hex(32);
+    }
+    spans.push(span);
+  }
+  for (let remaining = r.u32(); remaining > 0; remaining--) {
+    const genesis = base58(r.hex(32)), length = r.u32(), end = r.at + length;
+    const span: RecordSpan = { id: "solana-" + genesis, chain: "Solana", genesis, recorded: r.u32() };
+    for (let i = 0; i < span.recorded; ++i) {
+      const n = r.u32();
+      if (i + 1 === span.recorded) {
+        check(n >= 48 && new TextDecoder().decode(r.take(8)) === "SOLANCH2");
+        span.newest = r.u64();
+        span.hash = base58(r.hex(32));
+        r.take(n - 48);
+      } else r.take(n);
+    }
+    check(r.at === end);
+    spans.push(span);
+  }
+  check(!r.left);
+  return spans;
+}
+
+/** Public records belong to an endpoint, never to an invented ledger address. */
+export type ProofJob = ProofTask & { work?: ProofWork };
+export type Slab = { slab: number; epoch?: string; registered?: number; given?: number; wanted: boolean };
+export const doors = ["faucet", "poll", "pool"] as const;
+export type Door = typeof doors[number];
+export const doorNames = { faucet: "Faucet", poll: "Poll", pool: "Gated pool" };
+export type PublicRecord =
+  | { kind: "job"; of: ProofJob }
+  | { kind: "prover"; id: number }
+  | { kind: "slab"; of: Slab }
+  | { kind: "order"; of: WindowOrder }
+  | { kind: "chain"; of: RecordSpan }
+  | { kind: "door"; id: Door }
+  | { kind: "issuer"; of: NodeDesk };
+
+const jobNames: Record<string, string> = {
+  committee: "Committee proof", alone: "Single batch", child: "Batch for folding",
+  fold: "Combine proofs", root: "Root proof",
+};
+const jobId = (j: ProofTask) => [j.what, j.first, j.last].join("-");
+export function recordLink(t: PublicRecord): { text: string; href: string } {
+  switch (t.kind) {
+    case "job": return { text: jobNames[t.of.what] ?? t.of.what, href: "#/network/provers/job/" + jobId(t.of) };
+    case "prover": return { text: "Prover " + t.id, href: "#/network/provers/peer/" + t.id };
+    case "slab": return { text: "Slab " + t.of.slab, href: "#/network/sealed/slab/" + t.of.slab };
+    case "order": return { text: "Private order " + short(t.of.intent), href: "#/network/sealed/order/" + t.of.intent };
+    case "chain": return { text: t.of.chain, href: "#/network/chains/" + t.of.id };
+    case "door": return { text: doorNames[t.id], href: "#/apps/credentials/" + t.id };
+    case "issuer": return { text: "Issuer era " + t.of.era, href: "#/apps/credentials/era/" + t.of.era };
+  }
+}
+
+/** A lease can also occur in the last request. Only count a given task once. */
+export function proofJobs(status: Status | undefined): ProofJob[] {
+  const jobs = new Map<string, ProofJob>();
+  for (const work of status?.proving ?? []) jobs.set(jobId(work), { ...work, work });
+  for (const task of status?.to_prove ?? []) if (!jobs.has(jobId(task))) jobs.set(jobId(task), task);
+  return [...jobs.values()];
+}
+
+export function ticketSlabs(status: Status | undefined, pinned: boolean): Slab[] {
+  const t = status?.ticket_slabs;
+  const rows = new Map<number, Slab>();
+  if (pinned || t) rows.set(0, { slab: 0, wanted: false, ...(t && { given: t.first_given }) });
+  for (const s of t?.slabs ?? []) rows.set(s.slab, { ...s, wanted: false });
+  for (const s of t?.wanted ?? []) rows.set(s.slab, { ...rows.get(s.slab), ...s, wanted: true });
+  return [...rows.values()];
 }

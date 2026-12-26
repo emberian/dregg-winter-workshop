@@ -5,6 +5,7 @@ import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
 import { flowLimit, lotSize, split } from "../flow-order";
+import { usableReserves } from "../objects";
 import { recordQuoteMs } from "../lens";
 import {
   type DarkLadderBin,
@@ -63,17 +64,21 @@ function Actions(p: ObjectActions) {
       const of = chain.state()?.of;
       return of && (kind === "balance" || address === (kind === "notes" ? of.account : of.pool.slice(0, 64)));
     };
-    const reserves = createMemo(() => {
-      const pool = chain.state()?.pool;
-      if (!pool || BigInt(pool.lamports) <= 0n || BigInt(pool.tokens) <= 0n) return;
-      return { lamports: BigInt(pool.lamports), tokens: BigInt(pool.tokens) };
-    });
+    const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>
       <Show when={kind === "balance"}><h1>Private notes</h1></Show>
       <Show when={current()} fallback={<p class="empty" role="status">
       {kind === "balance" ? "Private notes are unavailable on this network." : "This venue is unavailable."} <a href="#/markets">View markets</a>
     </p>}>
-      <Cash chain={chain} session={session} kind={kind} at={at ?? ""} />
+      <Show when={kind === "balance" || reserves()} fallback={<p class="empty" role="status">
+        {chain.link().is === "up" ? "No active pool on this network" : "Pool offline"}. <a href="#/network/node">Check node</a>
+      </p>}>
+        <Cash chain={chain} session={session} kind={kind} at={at ?? ""} />
+      </Show>
+      <Show when={kind === "notes"}><nav class="actions">
+        <a href="#/network/sealed">Private order window</a>
+        <Show when={chain.runs().credentials}><a href="#/apps/credentials">Credential requirements</a></Show>
+      </nav></Show>
       <Show when={kind === "notes" && chain.network()?.flow && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
           <FlowCurveInstrument chain={chain} session={session} pool={pool()} />

@@ -10,7 +10,7 @@ import { type Thing, KINDS, PLACES, directory, label } from "../../objects";
 import type { Session } from "../../session";
 import { Copy, CopyButton, type Fact, Facts, Panel } from "../../ui";
 import { Seen } from "../links";
-import { Above, Change, Key, Sent, When, seconds, seenBy } from "./parts";
+import { Above, BookScope, Change, Key, Sent, When, seconds, seenBy } from "./parts";
 import { Held, Incomplete, References, What } from "./things";
 
 type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; held: { owner: string; data: string; number: string } | null };
@@ -92,7 +92,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
             ...(s().shell ? [["Crossing", `Departure ${s().shell!.number}: ${s().shell!.phase === "away" ? "it left Solana and has not come back" : "it is back on Solana"}`]] : [])] as Fact[]} />}</Match></Switch>
           <Show when={!side.error && side()?.solana && a() && !side()?.shell}><p class="fine">The two are separate accounts that share an address. SOL moves between them only by a deposit or a withdrawal.</p></Show></Panel>
       </div></div>
-      <AccountReference item={item()} address={key()!} />
+      <AccountReference item={item()} privateOnly={chain.network()?.oneTime} address={key()!} />
     </Show>
   </>;
 }
@@ -118,25 +118,42 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
     "a_ledgers_leg_is_its_own", "Zkvm/SolanaSquaredClosingVenue", "ledgers"],
 };
 
-type Request = [path: string, instructions: string, guide: string];
-const REQUESTS: Partial<Record<Thing["kind"], Request>> = {
-  pool: ["POST /submit", "Submit a signed fission_order with the direction, amount, minimum return, fee and expiry slot.", "http-api/actions"],
-  proved: ["POST /submit", "Sign fission_order with the account’s current one-time key. Leave signer_pubkey_hex empty.", "trading/where-l1-checks-proofs"],
-  notes: ["POST /swap", "Include venueId, until, spend, flowCiphertext, payout, change and keeperCap. The sequencer reads the terms in keeperCap.", "trading/a-private-order"],
-  clmm: ["POST /market", "Sign an order for this venue. To manage liquidity, use mint_range, burn_range or collect_range. A burn of zero sets aside fees only.", "trading/a-whole-trade"],
-  book: ["POST /market", "Use the order action to take an offer and quote to post one. A quote with zero quantity removes the offer.", "trading/the-acts"],
-  hall: ["POST /market", "Use basket for a public order and collect to withdraw the result. A slot-encrypted order goes to POST /submit as submit_blind_order.", "trading/the-acts"],
-  claims: ["POST /market", "Use act = claims. Set of.do to split, pay, merge, redeem, bid, offer or take. Each action has its own proof or signature requirements.", "markets/from-a-program"],
-  directory: ["POST /submit", "Use name for a signed registration or piece for a mint or transfer. Include the proof with the request.", "http-api/actions"],
-  contract: ["POST /improve", "Check the proposed circuit and certificate at POST /improve/check first. A certificate does not identify its finder.", "replaceable-verifiers/paid-improvement"],
-  identity: ["POST /verifier/check", "Check the proposed verifier and certificate before submitting a replacement with the account’s terms.", "replaceable-verifiers/who-may-replace-a-verifier"],
-  agent: ["POST /submit", "Use agent_move with mail to write a letter. The wallet signs the fee and encodes the letter as words.", "http-api/agents"],
-  child: ["GET /child", "Read the state of this child by its number.", "ledgers"],
+// The command consumes the complete serialized request. A field list is not a
+// transaction template: roots and u64s must survive the wallet's own serializer.
+type Request = [path: string, instructions: string, guide: string, file?: string];
+const order = "Use act = order with venue, owner_key, signer_pubkey_hex, sell, amount, least, fee, until and signature_hex. The optional limit is a decimal string.";
+const fission = "Use kind = fission_order with owner_key, signer_pubkey_hex, sell, amount, least, fee, until and signature_hex.";
+const REQUESTS: Record<Thing["kind"], Request> = {
+  pool: ["/submit", fission, "http-api/actions", "pool-order"],
+  proved: ["/state", "Read the one-time-key pool under provedPool if the node advertises it. Public pool orders require a signer.", "http-api/actions"],
+  notes: ["/swap", "Include until, spend, flowCiphertext and payout. The payout record contains commitment, leafIndex, ciphertext, body and optional sealed. Include venueId, change, keeperCap and epochKey as supplied by the wallet. The sequencer reads the terms in keeperCap.", "trading/a-private-order", "flow-order"],
+  clmm: ["/market", order + " For liquidity, use mint_range, burn_range or collect_range instead.", "trading/a-whole-trade", "order"],
+  book: ["/market", order + " To post or remove an offer use act = quote with book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until and signature_hex.", "trading/the-acts", "order"],
+  hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],
+  claims: ["/market", "Use act = claims. For a bid, of contains do = bid, market, batch, limit, lots, basket, salt_hex, owner_hex, payer and fee. An account payer wraps signer_pubkey_hex and signature_hex under account.", "markets/from-a-program", "claim-bid"],
+  directory: ["/submit", "For registration submit kind = name with tx_hex. For a mint or transfer use kind = piece with given_hex.", "http-api/actions", "registration"],
+  contract: ["/improve", "Check address, circuit and certificate at POST /improve/check first. Submit kind = bounty_improve with address_hex, salt, next_circuit_code_hex, zolean_cert_hex, to, to_new_commitment, auth_hex and the signer_pubkey_hex if applicable.", "replaceable-verifiers/paid-improvement", "improvement"],
+  kernel: ["/submit", "Use kind = kernel_bounty_improve with address_hex, salt, slbc_hex, slrn_hex, certificate_hex and finder_hex. For a local payout supply to, to_new_commitment, auth_hex and any signer_pubkey_hex.", "http-api/actions", "kernel-improvement"],
+  identity: ["/verifier/check", "Check verifier and certificate with this account’s address. Include programs and same to check the proposed translation. This only checks the proposal.", "replaceable-verifiers/who-may-replace-a-verifier", "verifier"],
+  agent: ["/submit", "For a letter use kind = agent_move with address_hex, number, what and with. Set what.move to mail with words and fee. Supply account, new_commitment, auth_hex and any signer_pubkey_hex under with.", "http-api/agents", "letter"],
+  store: ["/markets", "Read the bundle hall’s stores and goods in their listed order.", "trading/the-acts"],
+  child: ["/child", "Read the state of this child by its number.", "ledgers"],
 };
 
-function AccountReference(p: { item: Thing | undefined; address: string }) {
+function AccountReference(p: { item: Thing | undefined; privateOnly: boolean | undefined; address: string }) {
   const proof = () => RESULTS[p.item?.kind ?? "account"];
-  const request = () => p.item && REQUESTS[p.item.kind];
+  const request = () => {
+    if (!p.item) return;
+    if (p.item.kind !== "pool") return REQUESTS[p.item.kind];
+    if (p.privateOnly === undefined) return;
+    return p.privateOnly ? REQUESTS.notes : REQUESTS.pool;
+  };
+  const http = () => {
+    const r = request();
+    if (!r) return `curl -fsS "$NODE/light/account/${p.address}"`;
+    const path = p.item?.kind === "child" ? "/child/" + p.item.of.number : r[0];
+    return r[3] ? `curl -fsS -H 'Content-Type: application/json' --data-binary @${r[3]}.json "$NODE${path}"` : `curl -fsS "$NODE${path}"`;
+  };
   const command = () => {
     switch (p.item?.kind) {
       case "identity": return `solana-squared agile improve --network net/network.toml --address ${p.address} --offers offers --name tree --key me.seed`;
@@ -145,22 +162,27 @@ function AccountReference(p: { item: Thing | undefined; address: string }) {
     }
   };
   return <>
-    <Show when={proof()}>{r => <details class="chapter">
+    <details class="chapter">
       <summary>What is proved</summary>
+      <Show when={proof()} fallback={<BookScope />}>{r => <>
       <p>{r()[0]}</p>
       <p><a href={`https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/${r()[2]}.lean`}>
         <code>{r()[1]}</code> in {r()[2]}.lean</a></p>
       <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
-    </details>}</Show>
+      </>}</Show>
+      <p class="fine">This result concerns the model. The balance check above covers the signed state separately from the node’s descriptions.</p>
+    </details>
     <details class="chapter">
       <summary>{request() ? "Use this account without the app" : "Read this account via API"}</summary>
       <p class="note">The light client checks the balance against a signed state. The node supplies the history separately.</p>
       <p class="mono">{base58(p.address)}</p>
       <pre>{`GET /light/account/${p.address}\nGET /explore/account/${p.address}`}</pre>
       <Show when={request()}>{r => <>
-        <h3><code>{p.item?.kind === "child" ? "GET /child/" + p.item.of.number : r()[0]}</code></h3>
+        <h3><code>{r()[3] ? "POST " : "GET "}{p.item?.kind === "child" ? "/child/" + p.item.of.number : r()[0]}</code></h3>
         <p>{r()[1]} <a href={"#/docs/" + r()[2]}>Request format</a></p>
       </>}</Show>
+      <p class="note">Set NODE to your node URL. <Show when={request()?.[3]}>{file => <>Use the complete wallet or client request in <code>{file()}.json</code>. Verify the destination and amounts before sending.</>}</Show></p>
+      <div class="snippet"><pre>{http()}</pre><CopyButton text={http()} name="Copy HTTP command" /></div>
       <Show when={command()}>{cmd => <div class="snippet">
         <p class="note">{p.item?.kind === "agent" ? "Collect an outstanding payment using your local account key." :
           "Use your local account key and certified offers. Choose the offer name before running this command."}</p>

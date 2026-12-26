@@ -149,7 +149,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
       seconds: 3600n,
     });
     setLivePlan(next);
-    return `Drafted real DRGPOOL5 orderNote (${hex(next.note).slice(0, 12)}…) with 0 SOL needed on Solana.`;
+    return `Drafted a shielded order note (${hex(next.note).slice(0, 12)}…) with 0 SOL needed on Solana.`;
   });
 
   const signOfferAction = doing(async () => {
@@ -186,7 +186,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
     <Panel
       title="Zero-SOL Ethereum / Base OrderEscrow Onboarding"
       side={<Badge kind={badge().kind}>{badge().text}</Badge>}
-      note="1-signature ETH/Base funding into a shielded DRGPOOL5 SOL note via ERC-7683 OrderEscrow (no SOL gas required to start). In preview mode, exact wire bytes and EIP-712 digests are computed locally without sending a transaction."
+      note="1-signature ETH/Base funding into a shielded SOL note via ERC-7683 OrderEscrow (no SOL gas required to start). In preview mode, exact wire bytes and EIP-712 digests are computed locally without sending a transaction."
     >
       <div class="form" data-testid="evm-onboarding-card">
         <Choice

@@ -33,8 +33,8 @@ let failed = 0, checks = 0;
 const check = (name, ok, detail = "") => { checks++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${!ok && detail ? ": " + detail : ""}`); };
 const browser = await chromium.launch();
 const errors = [];
-async function open(path, scheme = "light") {
-  const context = await browser.newContext({ viewport: { width: 1320, height: 900 }, colorScheme: scheme });
+async function open(path, scheme = "light", viewport = { width: 1320, height: 900 }) {
+  const context = await browser.newContext({ viewport, colorScheme: scheme });
   const page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${path}: console: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${path}: page: ${e.message}`));
@@ -82,7 +82,8 @@ try {
     for(const hash of routes) {
       await page.evaluate(h=>{location.hash=h},hash);
       await page.waitForFunction(h=>location.hash===h,hash);
-      await page.waitForTimeout(100);
+      if (hash === "#/docs") await page.locator(".docs article h1").waitFor();
+      else await page.waitForTimeout(100);
       const headings = page.locator("main h1:visible");
       check(width + " " + hash, (await headings.count()) === 1 && !/page not found/i.test(await text(page,"main")) &&
         await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
@@ -95,6 +96,26 @@ try {
   await page.locator("summary", {hasText:"Ethereum escrow preview"}).click();
   await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
   check("Ethereum preview requires deliberate expansion", await page.locator('[data-testid="evm-onboarding-card"]').isVisible());
+  await page.context().close();
+
+  page = await open("/#/docs", "dark", { width: 390, height: 820 });
+  const heading = page.locator(".docs article h1");
+  await heading.waitFor();
+  const visible = () => heading.evaluate(h => {
+    const r = h.getBoundingClientRect();
+    return r.top >= 0 && r.bottom < innerHeight && r.width > 0 && h.innerText.length > 0 &&
+      document.elementFromPoint(r.x + 3, r.y + 3)?.closest("h1") === h && document.documentElement.scrollWidth <= innerWidth;
+  });
+  check("390 cold guide opens in the viewport", await visible());
+  if (SHOTS) await page.screenshot({path: SHOTS + "390-docs.png"});
+  await page.locator(".docs aside select").selectOption("architecture");
+  await page.getByRole("heading", {name: "Architecture and trust", exact:true}).waitFor();
+  check("390 guide picker opens the article", await visible());
+  await page.setViewportSize({width:1280,height:820});
+  check("resizing restores guide navigation", await page.locator('.docs nav[aria-label="Documentation"]').isVisible());
+  await page.goto(origin + "/#/markets/pool");
+  await page.getByRole("heading", { name: "Pool offline" }).waitFor();
+  check("direct offline pool has no quotes", !await page.locator(".sum output,.viz-svg,.quote").count());
   await page.context().close();
 
   // A page that the server made for a piece begins as the studio's, at the site's own place.

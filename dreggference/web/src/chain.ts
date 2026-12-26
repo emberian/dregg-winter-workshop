@@ -53,6 +53,15 @@ const local = (u: string) => URL.canParse(u) && /^(localhost|127\.[\d.]+|\[::1\]
 /** A network whose Solana is a runtime beside its nodes names it by an address that only they reach: whoever is elsewhere asks it by way of the node. */
 const reachable = (rpc: string, node: string) => local(rpc) && !local(node) ? node + "/solana" : rpc;
 
+export type ProofTask = { what: string; first: number; last: number };
+export type ProofWork = ProofTask & { provers: number[]; for_ms: number | null };
+export type TicketSlabs = {
+  tickets: number; first_given: number;
+  slabs: { slab: number; epoch: string; registered: number; given: number }[];
+  wanted: { slab: number; epoch: string }[];
+};
+export type WindowOrder = NodeState["window"][number] & { shut?: string };
+type State = Omit<NodeState, "window"> & { window: WindowOrder[] };
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
   role: string; /** The commit of the node's program, as whoever built it said. A node of before 24 December 2026 has no word of it. */ build?: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
@@ -63,6 +72,11 @@ export type Status = {
   l1?: { answered_ms_ago: number | null; error: string | null };
   /** `null` where one sequencer makes the batches, and where no orders are sealed to a round. */
   producers: Producers | null; sealed: Sealed | null;
+  proving?: ProofWork[];
+  to_prove?: ProofTask[];
+  together?: { joined: number; proved: number; proofs: number; root: { first: number; last: number; made: boolean } | null } | null;
+  ticket_slabs?: TicketSlabs;
+  inputs?: { sealed: number; last_ms: number; most_ms: number; opening: boolean };
 };
 /** Seconds that a batch takes to be checked on Solana, one after another: measured on this Devnet network, until this page has seen for itself. */
 const SETTLES = 6;
@@ -92,7 +106,7 @@ export function createChain() {
   const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
-  const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<NodeState>();
+  const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<State>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
   const [seen, setSeen] = createSignal<readonly Seen[]>([]), [round, setRound] = createSignal<Round | null>();
@@ -106,6 +120,7 @@ export function createChain() {
 
   /** What a visit begins with, asked at once and not one after the other: whether the network is the pinned one is looked at before any of it is used. */
   type First = { status: Promise<Status>; state: Promise<NodeState> };
+  let windowRead = 0;
   async function look(node: Node, mine: number, n: Network, first?: First) {
     const s = await (first?.status ?? asked<Status>(node, "/status"));
     if (mine !== run) return;
@@ -119,9 +134,13 @@ export function createChain() {
     setStatus(s);
     // The node asks a producer for this. When none answers, the rest is still there.
     if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
-    if (s.certified_seq === null ? state() : state()?.batches === String(s.certified_seq + 1)) return;
+    // A failed opening changes window[].shut without advancing the certified batch.
+    const sameBatch = s.certified_seq === null ? !!state() : state()?.batches === String(s.certified_seq + 1);
+    if (sameBatch && (!state()?.window.some(o => !o.shut) || Date.now() - windowRead < 15_000)) return;
     const next = await (first?.state ?? node.state()), core = await checker(), from = performance.now();
     if (mine !== run) return;
+    windowRead = Date.now();
+    if (sameBatch && next.commitment === state()?.commitment && JSON.stringify(next.window) === JSON.stringify(state()?.window)) return;
     if (next.light) {
       const bytes = unhex(next.light);
       try {

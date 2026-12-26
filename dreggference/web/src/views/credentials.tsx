@@ -4,6 +4,8 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal, onC
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
+import { type Door, directory, doors as doorIds, recordLink } from "../objects";
+import { RecordLink } from "./explorer/parts";
 import type { Chain } from "../chain";
 import { base58, count, said, short, size, sol, some, units } from "../format";
 import type { Session } from "../session";
@@ -25,22 +27,17 @@ import { Locked } from "./passkey";
 
 const NAMES = ["Age", "Region", "Person", "Accredited", "Day of issue", "Serial number"];
 const reads = (i: number, v: string) => i === 1 ? `${v} (ISO 3166-1)` : i === 2 || i === 3 ? (v === "1" ? "yes" : "no") : i === 4 ? new Date(Number(v) * 86_400_000).toLocaleDateString(undefined, { timeZone: "UTC" }) : v;
-type Door = "faucet" | "poll" | "pool";
 const DOORS: Record<Door, string> = { faucet: "The faucet", poll: "The poll", pool: "The gated pool" };
 
-export function Credentials(p: { chain: Chain; session: Session }) {
+export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
 
-  const [desk, { refetch }] = createResource(
-    () => chain.state() && chain.runs().credentials ? { network: chain.network(), batches: chain.state()!.batches } : undefined,
-    async key => ({ network: key.network, result: await chain.node().credentials().catch(e => ({ error: said(e) })) }),
-  );
-  const current = () => desk.latest?.network === chain.network() ? desk.latest?.result : undefined;
-  const now = () => good(current());
-  const [selected, setDoor] = createSignal<Door>("faucet");
+  const { issuerResult: current, issuer: now, refreshIssuer: refetch, issuerLoading } = directory(chain);
   const [device, setDevice] = createSignal(false);
-  const doors = () => (["faucet", "poll", "pool"] as const).filter(d => now()?.venues[d] != null);
-  const door = (): Door => doors().includes(selected()) ? selected() : "poll";
+  const doors = () => doorIds.filter(d => now()?.venues[d] != null);
+  const door = (): Door => doors().find(id => id === p.at) ?? "faucet";
+  const setDoor = (id: Door) => { location.hash = recordLink({ kind: "door", id }).href; };
+  const era = () => p.at.startsWith("era/") ? p.at.slice(4) : undefined;
   const identity = createMemo(() => {
     const d = now(), account = session.me()?.address, network = chain.network();
     if (!d || !account || !network || session.elsewhere()) return;
@@ -63,7 +60,7 @@ export function Credentials(p: { chain: Chain; session: Session }) {
   const changed = async () => { await Promise.all([refetch(), again()]); };
   // A list can change inside an era even when the enrolled count does not.
   const timer = setInterval(() => {
-    if (identity() && !held.loading && !desk.loading && document.visibilityState === "visible") void changed();
+    if (identity() && !held.loading && !issuerLoading() && document.visibilityState === "visible") void changed();
   }, 30_000);
   onCleanup(() => clearInterval(timer));
 
@@ -85,14 +82,15 @@ export function Credentials(p: { chain: Chain; session: Session }) {
     }>
       <Show when={now()} fallback={<Show when={bad(current())} fallback={<p class="empty" role="status">Checking the issuer and venues…</p>}>
         {e => <div class="actions"><p class="outcome" data-is="failed" role="alert">{e()}</p>
-          <button type="button" disabled={desk.loading} onClick={() => void refetch()}>Try again</button></div>}
+          <button type="button" disabled={issuerLoading()} onClick={() => void refetch()}>Try again</button></div>}
       </Show>}>{d => <>
         <div class="with">
           <span>Test issuer <Copy text={d().issuer} what="the issuer’s key" /></span>
           <span>{count(d().enrolled)} enrolled</span>
-          <span>Day {d().era}</span>
+          <RecordLink item={{ kind: "issuer", of: d() }} />
         </div>
-        <div class="columns">
+        <Show when={p.at && !(era() === d().era || doors().some(id => id === p.at))} fallback={
+          <div class="columns">
           <div class="stack">
             <Panel title="Your credential">
               <div class="form">
@@ -115,6 +113,7 @@ export function Credentials(p: { chain: Chain; session: Session }) {
             <Show when={mine()?.summary}><At desk={d()} door={door()} session={session} which={mine()!.whole?.slot} /></Show>
           </div>
           <div class="stack">
+            <PolicyDetails chain={chain} desk={d()} door={door()} showEra={era() !== undefined} />
             <Show when={mine()?.summary} fallback={
               <Panel title="Where you can use it">
                 <Facts of={[
@@ -133,7 +132,10 @@ export function Credentials(p: { chain: Chain; session: Session }) {
               <Show when={session.credentials.handed()}>{a => <Left admission={a()} />}</Show>
             </Show>
           </div>
-        </div>
+          </div>
+        }>
+          <p class="empty">This door or era is unavailable. <a href="#/apps/credentials">Show current credentials</a></p>
+        </Show>
       </>}</Show>
       <details class="chapter" onToggle={e => { if (e.currentTarget.open) setDevice(true); }}>
         <summary>Use a licence from this device’s wallet</summary>
@@ -141,7 +143,7 @@ export function Credentials(p: { chain: Chain; session: Session }) {
       </details>
     </Show>
     <details class="chapter">
-      <summary>What a credential proves</summary>
+      <summary>What is proved</summary>
       <div class="text">
         <p>A presentation proves the requested conditions and reveals the selected attributes. Each poll or faucet day accepts one tag per credential. Several credentials held by one person can have different tags.</p>
         <p>An issuer of a mobile licence or SD-JWT can compute your tag. The test issuer knows your attributes but has only a hash of the secret that determines your tag. <a href="#/docs/credentials">Privacy and trust</a></p>
@@ -154,15 +156,58 @@ export function Credentials(p: { chain: Chain; session: Session }) {
     </details>
     <Show when={chain.runs().credentials}>
       <details class="chapter">
-        <summary>Issuer and venue requests</summary>
+        <summary>Use credentials without the app</summary>
         <div class="text">
           <p>Read the policies, poll and current faucet day from this node. Set <code>NODE</code> to <Copy text={chain.url()} what="the node URL" />.</p>
           <pre>{'curl "$NODE/credentials"'}</pre>
-          <p>The wallet submits enrollment to <code>POST /credentials/enroll</code>. Proofs for claims and votes go to <code>POST /credentials/claim</code> and <code>POST /credentials/vote</code>. <a href="#/docs/http-api">HTTP API</a></p>
+          <p>The wallet submits enrollment to <code>POST /credentials/enroll</code>. Send <code>kind = faucet</code>, <code>window</code>, <code>to</code> and <code>admission</code> to <code>POST /credentials/claim</code>. Voting uses <code>poll</code>, <code>choice</code> and <code>admission</code> at <code>POST /credentials/vote</code>. <a href="#/docs/http-api">HTTP API</a></p>
         </div>
       </details>
     </Show>
   </>;
+}
+
+/** Fetch the larger public trees only when their roots are requested. */
+function PolicyDetails(p: { chain: Chain; desk: NodeDesk; door: Door; showEra: boolean }) {
+  const policy = () => p.desk.venues[p.door]!;
+  const network = p.chain.network;
+  const source = () => [p.chain.url(), network()?.vault, p.desk.issuer, p.desk.era, p.desk.enrolled].join("/");
+  const setsSource = () => source() + "/" + p.chain.state()?.batches;
+  const [tree, { refetch: retryTree }] = createResource(() => p.showEra && source(), async key => {
+    const t = await p.chain.node().issuerList();
+    if (t.era !== p.desk.era || t.attestation.issuer_epoch !== t.era) throw new Error("Issuer era changed.");
+    return { key, root: t.attestation.cred_root };
+  });
+  const [sets, { refetch: retrySets }] = createResource(() => p.door === "pool" && setsSource(), async key => {
+    const s = await p.chain.node().associationSets();
+    return { key, clean: s.clean_root, bad: s.bad_gap_root };
+  });
+  const required = () => NAMES.flatMap((name, i) => BigInt(policy().must_show) & (1n << BigInt(i)) ?
+    [name + " " + reads(i, policy().shown[i]!)] : []).join(", ");
+  return <Panel title={p.showEra ? "Issuer era " + p.desk.era : DOORS[p.door]}>
+    <Show when={p.showEra} fallback={<>
+      <Facts of={[
+        ["Proof profile", policy().profile === "standard128" ? "Standard128" : policy().profile === "everyday80" ? "Everyday80" : policy().profile],
+        ["Age range", policy().range.join(" to ")], ["Required attributes", required() || "None"],
+        ["Venue", <Copy text={policy().venue} what="venue identifier" />],
+        ...(p.door === "poll" ? [["Votes", count(p.desk.poll.acted)]] : p.door === "faucet" ? [["Claims this day", count(p.desk.faucet.acted)]] : []),
+      ] as Fact[]} />
+      <Show when={p.door === "pool"}>
+        <Show when={!sets.error && sets.latest?.key === setsSource() && sets.latest} fallback={
+          sets.error ? <p role="alert">Association roots unavailable. <button type="button" class="text" onClick={() => void retrySets()}>Retry</button></p> : <p role="status">Reading association roots…</p>
+        }>{s => <Facts of={[["Clean set root", <Copy text={s().clean} what="clean set root" />], ["Bad set gap root", <Copy text={s().bad} what="bad set gap root" />]]} />}</Show>
+        <a href="#/markets/notes">Private swaps</a>
+      </Show>
+    </>}>
+      <Facts of={[["Schema", p.desk.schema], ["Faucet window", p.desk.faucet.window]]} />
+      <Show when={!tree.error && tree.latest?.key === source() && tree.latest} fallback={
+        tree.error ? <p role="alert">Issuer root unavailable. <button type="button" class="text" onClick={() => void retryTree()}>Retry</button></p> : <p role="status">Reading issuer root…</p>
+      }>{t => <Facts of={[["Credential root", <Copy text={t().root} what="credential root" />]]} />}</Show>
+      <button type="button" class="text" disabled={tree.loading} onClick={() => void retryTree()}>Refresh issuer root</button>
+      <nav class="actions"><For each={doorIds.filter(id => p.desk.venues[id])}>{id => <RecordLink item={{ kind: "door", id }} />}</For></nav>
+    </Show>
+    <p class="fine">The node reports these values. The wallet checks the evidence when you present a credential.</p>
+  </Panel>;
 }
 
 function Held(p: { whole: Credential | undefined; standing: { era: string; among: number } | null }) {

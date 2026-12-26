@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What the explorer's pages are written with: accounts, times, transactions on Solana, and what a transaction did in words.
-import { For, type JSX, Show } from "solid-js";
-import type { Item, Step } from "../../batch";
+import { For, type JSX, Show, createMemo } from "solid-js";
+import { type Item, type Step, objectActs } from "../../batch";
 import type { Chain } from "../../chain";
 import { type Act, clock } from "../../explorer";
 import { ago, base58, count, decimal, money, short, sol } from "../../format";
-import { called } from "../../objects";
+import { type PublicRecord, accountHref, called, directory, nameOf, objectHref, recordLink } from "../../objects";
 import { Copy, CopyButton } from "../../ui";
 import { Seen } from "../links";
 
 /** An account of the ledger, by its 32 bytes in hex: by what it is called, where it is a pool, a book, a market or another thing of the network. */
-export const Who = (p: { of: string; whole?: boolean }) => <a classList={{ who: !called(p.of) }} href={"#/network/account/" + base58(p.of)} title={base58(p.of)}>{called(p.of) ?? (p.whole ? base58(p.of) : short(base58(p.of), 5, 4))}</a>;
+export const Who = (p: { of: string; whole?: boolean }) => <a classList={{ who: !called(p.of) }} href={accountHref(p.of)} title={base58(p.of)}>{called(p.of) ?? (p.whole ? base58(p.of) : short(base58(p.of), 5, 4))}</a>;
 /** An address on Solana, as Solana writes it. */
 export const Above = (p: { chain: Chain; of: string }) => <Seen chain={p.chain} of={p.of} is="address"><span class="who" title={p.of}>{short(p.of, 5, 4)}</span></Seen>;
 /** A transaction on Solana, by what it is called here. */
@@ -20,15 +20,44 @@ export const Key = (p: { of: string; what?: string }) => <Copy text={p.of.replac
 
 const exact = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 export const day = (ms: number) => new Intl.DateTimeFormat(undefined, { dateStyle: "long" }).format(ms);
-/** How long ago, with the time itself for whoever points at it. */
-export const When = (p: { at: number | null | undefined }) => <Show when={p.at} fallback="–">{at => <time dateTime={new Date(at()).toISOString()} title={exact.format(at())}>{ago(at(), clock())}</time>}</Show>;
+/** A local validator's clock can have a different epoch from this browser.
+ * made_at is milliseconds, settled.at seconds. Compare slots on the same L1
+ * if the two clocks disagree, without treating the newest batch as "now". */
+export function When(p: { at: number | null | undefined; chain?: Chain; slot?: number | null | undefined; slotMs?: number | null | undefined }) {
+  const elapsed = () => {
+    const tip = p.chain?.status()?.l1_slot, slot = p.slot;
+    if (tip == null || slot == null || tip < slot || p.chain?.link().is !== "up") return;
+    const n = tip - slot;
+    return { n, ms: p.slotMs && p.slotMs > 0 ? n * p.slotMs : undefined };
+  };
+  const text = () => {
+    const d = elapsed(), now = clock(), at = p.at;
+    if (d && d.ms !== undefined && (!at || Math.abs(now - at - d.ms) > 3_600_000)) return "≈ " + ago(now - d.ms, now);
+    if (d && (!at || at > now + 60_000 || d.ms === undefined && now - at > 86_400_000)) return d.n === 0 ? "Current slot" : count(d.n) + (d.n === 1 ? " slot ago" : " slots ago");
+    if (!at) return "–";
+    return at > now + 60_000 || !d && now - at > 48 * 3_600_000 ? day(at) : ago(at, now);
+  };
+  return <Show when={p.at} fallback={text()}>{at => <time dateTime={new Date(at()).toISOString()} title={exact.format(at())}>{text()}</time>}</Show>;
+}
 export const seconds = (at: number | null | undefined) => at ? at * 1000 : undefined;
 
 const all = <K extends Item["is"]>(s: Step, is: K) => s.items.filter((i): i is Extract<Item, { is: K }> => i.is === is);
 const abs = (n: bigint) => n < 0n ? -n : n;
 
-/** What a step did, in a sentence. */
-export function Told(p: { step: Step; pool: string | null }) {
+/** Directory names and inferred acts are separate from the amounts checked in the tape. */
+export function Told(p: { chain: Chain; step: Step; pool: string | null }) {
+  const acts = createMemo(() => objectActs(p.step, directory(p.chain).at));
+  return <Show when={acts().length} fallback={<Summary step={p.step} />}>
+    <For each={acts()}>{({ thing, act, detail }, i) => <>
+      {i() > 0 && ", "}{act} <a href={objectHref(thing)}>{thing.kind === "notes" ? "Shielded pool" : nameOf(thing)}</a>
+      {detail && <small> ({detail})</small>}
+    </>}</For>
+    <For each={all(p.step, "exit")}>{exit => <> · Withdrew {sol(exit.lamports)} to <Above chain={p.chain} of={base58(exit.to)} /> on Solana</>}</For>
+    <Show when={p.step.items.some(i => i.is === "upgrade" || i.is === "call")}> · <Summary step={p.step} /></Show>
+  </Show>;
+}
+
+function Summary(p: { step: Step }) {
   const legs = all(p.step, "leg"), from = legs.filter(l => l.lamports < 0n), to = legs.filter(l => l.lamports > 0n), exits = all(p.step, "exit"), up = all(p.step, "upgrade")[0], tokens = legs.some(l => l.amount !== 0n);
   const first = p.step.items[0];
   if (up) return <><Who of={up.account} /> replaced its key</>;
@@ -119,4 +148,16 @@ export function Reference(p: { chain: Chain; paths: string[]; children?: JSX.Ele
       <a href="#/docs/http-api">Node API reference</a>
     </details>
   </>;
+}
+
+export function RecordLink(p: { item: PublicRecord }) {
+  const link = () => recordLink(p.item);
+  return <a href={link().href}>{link().text}</a>;
+}
+
+/** A model result, separate from the status of an individual record. */
+export function BookScope() {
+  return <p>Under the book’s signature, claim and hash assumptions, an accepted batch follows the ledger rules between its two state roots.{" "}
+    <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/SolanaSquaredBook/Sound.lean"><code>settles_with_claims</code></a>{" "}
+    <a href="#/docs/architecture/what-is-proved">Assumptions and scope</a></p>;
 }

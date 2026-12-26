@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "solid-js";
+import { For, Match, Show, Suspense, Switch, createEffect, createSignal, lazy, on } from "solid-js";
 import { render } from "solid-js/web";
 import { address32 } from "../wallet-ext/src/wire";
 import { type Chain, PLACE, createChain } from "./chain";
@@ -7,7 +7,7 @@ import { base58, count, short, sol } from "./format";
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
-import { KINDS, PLACES, type Thing, directory, families, kinds, label, objectHref } from "./objects";
+import { KINDS, PLACES, type Thing, directory, doors, families, kinds, label, objectHref, recordLink } from "./objects";
 import { Outcome, doing } from "./ui";
 import { Names } from "./views/names";
 import { Tagged } from "./views/links";
@@ -125,11 +125,17 @@ function Overview(p: Context) {
 }
 
 function AppLinks(p: { chain: Chain }) {
+  const issuer = directory(p.chain).issuer;
   const records = () => directory(p.chain).all().find(t => t.kind === "directory");
   return <>
     <Show when={p.chain.runs().names}><li><a href="#/apps/names">Names</a><span>{records()?.names?.names ?? "–"}</span></li></Show>
     <Show when={p.chain.runs().studio}><li><a href="#/apps/studio">Studio</a><span>{records()?.studio?.pieces ?? "–"} pieces</span></li></Show>
     <li><a href="#/apps/credentials">Credentials</a><span>{p.chain.runs().credentials ? "Issuer and venues" : "Device only"}</span></li>
+    <Show when={issuer()}>{d => <For each={doors.filter(id => d().venues[id])}>{id => {
+      const link = recordLink({ kind: "door", id });
+      return <li><a href={link.href}>{link.text}</a><span>{id === "pool" ? "Credential required" :
+        id === "poll" ? count(d().poll.acted) + " votes" : count(d().faucet.acted) + " claims"}</span></li>;
+    }}</For>}</Show>
     <li><a href="#/apps/gate">Withdrawal policy</a><span>Demo</span></li>
   </>;
 }
@@ -137,6 +143,7 @@ function AppLinks(p: { chain: Chain }) {
 function Actions(p: Context & { item: Thing; at: string }) {
   const { chain, session, item } = p;
   switch (item.kind) {
+    case "kernel": return <p class="note">Use the node API to submit a kernel improvement. This wallet supports circuit bounties only.</p>;
     case "agent": return <Agents chain={chain} session={session} at={item.address} embedded />;
     case "contract": case "identity": return <Optimize chain={chain} session={session} at={item.address} embedded />;
     case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up or take a name</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse or mint pieces</a></Show></nav>;
@@ -171,7 +178,7 @@ function App() {
   // Replace the transient filter URL. Back should return to the list the reader came from.
   createEffect(() => {
     const filter = catalog() && !address() ? registered() : place() === "network" && kind() === "accounts" ? address() : undefined;
-    if (!filter || !dir.read() || dir.silent().length) return;
+    if (!filter || !dir.read() || chain.link().is !== "up") return;
     const entries = dir.all().filter(t => t.kind === filter);
     if (entries.length === 1) {
       history.replaceState(null, "", objectHref(entries[0]!));
@@ -234,12 +241,17 @@ function App() {
       <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
       <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. {chain.network()?.oneTime ? <>Your account still has what the last settled batch says, but this wallet cannot take it out to Solana yet. Keep your wallet or its recovery code.</> : <>An account under a Solana or Ed25519 key can leave for Solana as the last settled batch has it, with the command <code>solana-squared escape</code>.</>} <a href="#/docs/architecture">What leaves, and how</a></p></Show>
       <Switch fallback={unavailable()}>
-        <Match when={place() === "docs"}><Docs at={at()} chain={chain} session={session} /></Match>
+        <Match when={place() === "docs"}><Suspense fallback={<div role="status"><h1>Documentation</h1><p>Loading the guide…</p></div>}>
+          <Docs at={at()} chain={chain} session={session} />
+        </Suspense></Match>
         <Match when={place() === "apps" && kind() === "gate"}><Gate /></Match>
         <Match when={place() === "markets" && kind() === "interchain"}><Interchain at={address()} chain={chain} session={session} /></Match>
-        <Match when={place() === "apps" && kind() === "credentials"}><Credentials chain={chain} session={session} /></Match>
+        <Match when={place() === "apps" && kind() === "credentials"}><Credentials chain={chain} session={session} at={at().slice("credentials/".length)} /></Match>
         <Match when={place() === "network" && !account() && kind() !== "accounts"}><Ledger chain={chain} session={session} at={at()} /></Match>
         <Match when={!families.some(f => f === section())}>{unavailable()}</Match>
+        <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && chain.link().is === "down"}>
+          <h1>Pool offline</h1><p role="status">Connect to a node to see current reserves and prices. <a href="#/network/node">Check connection</a></p>
+        </Match>
         <Match when={!chain.state()}><Offline chain={chain} /></Match>
         <Match when={place() === ""}><Overview chain={chain} session={session} /></Match>
         <Match when={place() === "you"}><You chain={chain} session={session} at={at()} /></Match>
@@ -252,6 +264,9 @@ function App() {
         </Match>
         <Match when={place() === "apps" && kind() === "names"}><Names chain={chain} session={session} at={address()} /></Match>
         <Match when={place() === "markets" && at() === "new"}><h1>Open a claim market</h1><TradeCash chain={chain} session={session} kind="new" address="" /></Match>
+        <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind())}>
+          <h1>No active pool on this network</h1><a href="#/markets">View markets</a>
+        </Match>
         <Match when={object()}>{id =>
           <Show when={account() || lookup()?.kind === registered()} fallback={
             <><h1>Object lookup</h1><Incomplete chain={chain} />
@@ -267,6 +282,8 @@ function App() {
           <div class="section-head"><h1>{place() === "apps" ? "Apps" : "Markets"}</h1>
             <Show when={place() === "markets"}><nav class="actions">
               <Show when={chain.runs().markets}><a href="#/markets/new">Open a claim market</a></Show>
+              <a href="#/network/chains">Followed chains</a>
+              <a href="#/network/sealed">Sealed orders</a>
               <a href="#/markets/interchain">Interchain</a>
             </nav></Show>
           </div>

@@ -4,20 +4,27 @@
 import { createServer } from "vite";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const server = await createServer({
+  // The session imports this after the first render. Keep one Solid runtime for the entire check.
+  optimizeDeps: { include: ["@wallet-standard/core"] },
   server: { port: 0, strictPort: false, host: "127.0.0.1", hmr: false },
   plugins: [{
     name: "order-check", enforce: "pre",
     resolveId(source, importer) {
+      if (importer?.endsWith("/src/main.tsx") && source === "./chain") return "\0explorer-chain";
+      if (importer?.endsWith("/src/main.tsx") && source === "./session") return "\0explorer-session";
       if (!importer?.endsWith("/src/session.ts")) return;
       if (source === "../wallet-ext/src/embedded") return "\0test-embedded";
       if (source === "./chain") return "\0test-chain";
     },
     load(id) {
+      if (id === "\0explorer-chain") return 'export const PLACE = location.origin, createChain = () => window.testChain;';
+      if (id === "\0explorer-session") return 'export const createSession = () => window.testSession;';
       if (id === "\0test-chain") return 'export const checker = async () => ({}), walletBytes = () => {}, HOME = "/";';
       if (id === "\0test-embedded") return `
         export const extension = () => undefined;
         export const installEmbedded = ({ network }) => ({
-          keeper: { exists: async () => true, ofPasskey: async () => undefined, pageLists: () => ({}), remove: async () => {} },
+          keeper: { exists: async () => true, ofPasskey: async () => undefined, pageLists: () => ({}), remove: async () => {},
+            closeNaming: scope => window.closedNames.push(scope) },
           wallet: { features: {
             "standard:events": { on() {} },
             "standard:connect": { connect: async () => ({ accounts: [{ address: "same", publicKey: new Uint8Array(32) }] }) },
@@ -184,6 +191,7 @@ try {
     check("linear key evaluation and stable focus", keys === 1000 && document.activeElement === first);
     dispose();
     // A and B serve the same vault. Let B finish first, then release A's old overview.
+    window.closedNames = [];
     const { createSession } = await import("/src/session.ts");
     const { Ledger } = await import("/wallet-ext/src/ledger.ts");
     const [network, switchTo] = createSignal({ vault: "v", sequencer: "A" });
@@ -208,6 +216,7 @@ try {
     const old = wallet.ledger();
     switchTo(undefined);
     check("clear account on switch", !wallet.me() && !wallet.view());
+    check("close name lookup for the old account", window.closedNames.includes("v/same"));
     switchTo({ vault: "v", sequencer: "B" }); await wallet.resume();
     slow.resolve(); await initial;
     check("ignore A after B", wallet.view().account.endpoint === "B" && old !== wallet.ledger() &&
@@ -225,6 +234,125 @@ try {
     await wallet.disconnect(); slow.resolve(); await pending;
     check("disconnect discards pending overview", !timers.size && !wallet.me() && !wallet.view() && !wallet.trouble());
     dispose();
+    window.setTimeout = schedule; window.clearTimeout = cancel;
+    // Real tape offsets, little-endian words and shared directory links.
+    const { steps, objectActs } = await import("/src/batch.ts");
+    const { directory, followed, proofJobs, ticketSlabs, usableReserves } = await import("/src/objects.ts");
+    const { hex, base58 } = await import("/wallet-ext/src/wire.ts");
+    check("only positive reserves can be priced", !usableReserves(null) &&
+      !usableReserves({ lamports: "1", tokens: "0" }) && !usableReserves({ lamports: "bad", tokens: "100" }) &&
+      usableReserves({ lamports: "1", tokens: "100" }).tokens === 100n);
+    const { When, Told } = await import("/src/views/explorer/parts.tsx");
+    const bytes = new Uint8Array((20 + 16 + 40 + 40 + 8 + 4) * 8);
+    const put = (i, n) => new DataView(bytes.buffer).setBigInt64(i * 8, BigInt(n), true);
+    put(20, 6); put(36, 8); put(76, 8); put(116, 10); put(124, 3);
+    put(40, 1); put(80, 2); put(68, -7); put(108, 7);
+    bytes.set(new TextEncoder().encode("ssq-venu"), 29 * 8); put(30, 1);
+    const [step] = steps(hex(bytes), () => "");
+    const a = step.items[0].account, b = step.items[1].account;
+    const act = (kind, key = a, salt = step.salt) => objectActs({ ...step, salt },
+      address => address === key ? { kind, address, of: { inbox: [{ from: a, fee: "7" }] } } : undefined)[0]?.act;
+    check("book and pool order salts", act("book") === "Order in" && act("clmm") === "Order in");
+    check("range, spend, letter and bounty effects", act("clmm", b, "00".repeat(32)) === "Range in" &&
+      act("notes") === "Shielded spend in" && act("agent", b) === "Letter to" && act("contract") === "Bounty improvement on");
+    check("unknown account and untagged order stay generic", !act("account") && !act("book", a, "00".repeat(32)));
+    dispose = render(() => When({ at: Date.now() - 189 * 86400000, chain: { status: () => ({ l1_slot: 120 }), link: () => ({ is: "up" }) }, slot: 100, slotMs: 500 }), root);
+    check("local validator time uses the slot difference", root.innerText.includes("10 s ago")); dispose();
+    const job = { what: "fold", first: 2, last: 5 }, work = { ...job, provers: [7], for_ms: 382 };
+    const jobs = proofJobs({ proving: [work], to_prove: [job, { ...job, what: "root" }] });
+    check("queue joins leases only for the same job", jobs.length === 2 && jobs[0].work.provers[0] === 7 && !jobs[1].work);
+    const stock = { tickets: 16, first_given: 12, slabs: [{ slab: 1, epoch: "3", registered: 2, given: 4 }], wanted: [{ slab: 1, epoch: "3" }] };
+    const slabs = ticketSlabs({ ticket_slabs: stock }, true);
+    check("partial slab remains one record", slabs.length === 2 && slabs[1].wanted && slabs[1].given === 4);
+    const evm = "01000000" + "0100000000000000" + "4c00000001000000" + "2a00000000000000" + a + b +
+      "0000000001" + "6300000000000000" + b + "00" + "00000000";
+    const [head] = followed(evm);
+    check("execution and beacon heads are distinct", head.newest === 42n && head.hash === a && head.finality.slot === 99n && head.finality.committee === b);
+    let refused = false;
+    try { followed(evm + "00"); } catch { refused = true; }
+    check("reject trailing chain data", refused);
+
+    const net2 = { name: "Test", vault: "01", rpc: "test", oneTime: true, tickets: a };
+    const policy = { schema: "1", must_show: "4", shown: ["0","0","1"], venue: a, profile: "standard128", range: ["18","150"] };
+    const desk = { schema: "1", issuer: b, enrolled: 2, era: "3", venues: { faucet: policy, poll: policy, pool: policy },
+      poll: { question: "Test?", acted: 1 }, faucet: { window: "3", lamports: "3", acted: 0 } };
+    const agent = { address: "03".repeat(32), mind: { is: "brain", key: b, digest: a, name: "letters" }, memory: [],
+      held: "30", treasury: "30", reserve: "10", spent: "2", epoch: "1", epoch_cap: "20", spent_epoch: "1", epoch_slots: "40",
+      episodes: "0", least_fee: "7", room: 2, words: 4, inbox: [{ from: a, words: ["1","2"], fee: "7" }], dues: [], next: "cut" };
+    const state2 = { agents: [agent], of: { account: b, pool: a, asset: "1", records: [], spent: [] }, slot: "8", batches: "2", pool: null,
+      window: [{ intent: b, until: "10", shut: "Too few shares" }] };
+    const node = { url: location.origin, account: async () => null, credentials: async () => desk, markets: async () => null,
+      associationSets: async () => ({ clean_root: a, bad_gap_root: b }), issuerList: async () => ({ era: "3", attestation: { issuer_epoch: "3", cred_root: a } }) };
+    const responses = { "/chains": { followed_hex: evm }, "/manifest": { ticket_slab: { epoch: 1, threshold: 1, roots_hex: [a] } },
+      "/explore": { newest: [] } };
+    const fetchReal = window.fetch;
+    let allocations = 0;
+    window.fetch = (url, options) => {
+      const path = new URL(url, location.href).pathname;
+      if (path in responses || path.startsWith("/explore/")) return Promise.resolve(Response.json({ ok: responses[path] ?? { history: [], crossed: [] } }));
+      if (path === "/ggm/ticket") { allocations++; throw Error("Browsing allocated a ticket"); }
+      return fetchReal(url, options);
+    };
+    const [snapshot, connect] = createSignal();
+    window.testChain = { ...chain, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
+      runs: () => ({ credentials: true, markets: true }), restarted: () => false,
+      status: () => ({ proving: [work], ticket_slabs: stock, vault: { seq: 4 }, settled_by: "proof" }) };
+    window.testSession = { ...session, view: () => undefined, me: () => undefined, moved() {}, resume() {}, waits: () => false,
+      credentials: { handed: () => undefined }, crossing: async () => ({}) };
+    const wait = async (test, message) => {
+      for (let n = 0; n < 120; n++) { if (test()) return; await new Promise(r => setTimeout(r, 50)); }
+      const dir = directory(window.testChain);
+      throw Error(message + " at " + location.hash + ", directory " + (dir.loading() ? "loading" : dir.all().length) + ": " + document.body.innerText.slice(0, 750));
+    };
+    root.id = "app";
+    location.hash = "#/markets/pool";
+    connect(state2);
+    await import("/src/main.tsx");
+    await wait(() => root.innerText.includes("No active pool"), "empty pool");
+    check("singleton opens account and suppresses empty quotes", location.hash === "#/markets/pool/" + base58(a) &&
+      !el(".quote,.sum output,.viz-svg") && root.textContent.includes("settles_with_claims") && root.textContent.includes("flow-order.json") && !root.textContent.includes("fission_order"));
+    location.hash = "#/network/sealed";
+    await wait(() => el('a[href="#/network/sealed/slab/1"]'), "ticket slabs");
+    check("shut reason survives without slot sealing", root.innerText.includes("Too few shares"));
+    location.hash = "#/network/sealed/slab/0";
+    await wait(() => root.innerText.includes("Opening requires 1"), "first slab");
+    check("inspecting tickets never allocates one", !allocations);
+    location.hash = "#/network/chains";
+    await wait(() => root.innerText.includes("Finalized beacon slot"), "single chain");
+    check("single chain opens directly", root.innerText.includes("Ethereum") && root.innerText.includes("99"));
+    location.hash = "#/network/provers/peer/7";
+    await wait(() => el('a[href="#/network/provers/job/fold-2-5"]'), "prover jobs");
+    check("proof frontier links last settled batch", el('a[href="#/network/batch/3"]'));
+    location.hash = "#/apps/agent";
+    await wait(() => root.innerText.includes("Spending limits"), "agent");
+    check("agent inbox, budget, brain and account evidence", location.hash === "#/apps/agent/" + base58(agent.address) &&
+      root.innerText.includes("1 letter waiting") && root.textContent.includes("Epoch limit") &&
+      root.textContent.includes("The vault checks a batch proof") && !root.textContent.includes("accepts the committee certificate") &&
+      el('a[href$="/agents/brain/' + b + '"]') && el('a[href$="/light/agent/' + agent.address + '"]'));
+    location.hash = "#/apps/credentials/pool";
+    await wait(() => root.innerText.includes("Clean set root"), "pool policy");
+    check("gated pool policy and both roots", root.innerText.includes("Standard128") && root.innerText.includes("Bad set gap root"));
+    el('a[href="#/apps/credentials/era/3"]').click();
+    await wait(() => root.innerText.includes("Credential root"), "issuer era");
+    const search = async (q, hash) => {
+      el(".search-trigger").click();
+      input(el(".lookup input"), q);
+      el(".lookup form").requestSubmit();
+      await wait(() => location.hash === hash && !el(".lookup input"), "search " + q);
+    };
+    await search("Ethereum", "#/network/chains/evm-1");
+    await search(b, "#/network/sealed/order/" + b);
+    check("search resolves chains and open intents", root.innerText.includes("Too few shares"));
+    const probe = document.createElement("div"); document.body.append(probe);
+    dispose = render(() => Told({ chain: window.testChain, step, pool: "1" }), probe);
+    check("batch links to the canonical shielded account", probe.querySelector('a[href="#/markets/notes/' + base58(b) + '"]'));
+    dispose();
+    const withdrawal = { ...step, items: [{ ...step.items[0], account: b }, { is: "exit", to: a, lamports: 7n }] };
+    dispose = render(() => Told({ chain: window.testChain, step: withdrawal, pool: "1" }), probe);
+    check("shielded withdrawal keeps the Solana amount and destination", probe.innerText.includes("Shielded spend in") &&
+      probe.innerText.includes("0.000000007 SOL") && probe.querySelector('[title="' + base58(a) + '"]'));
+    dispose();
+    window.fetch = fetchReal;
     return passed;
   });
   if (errors.length) throw errors[0];

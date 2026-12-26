@@ -3,6 +3,7 @@
 // program ran on (`solana_squared::step`, `Batch::perform` and its neighbours write it). Read here into what the batch did.
 import { LENGTH } from "../wallet-ext/src/tape";
 import { unhex } from "../wallet-ext/src/wire";
+import type { Directory, Thing } from "./objects";
 import type { Made } from "./chain";
 import { Reader } from "./format";
 
@@ -32,7 +33,58 @@ export type Item =
   | { is: "upgrade"; account: string; from: string; to: string; floor: string | null; nonce: bigint };
 export type Holds = { lamports: bigint; asset: string; tokens: bigint } | null;
 /** One transaction, or what the ledger did outside of any. */
-export type Step = { digest: string | null; items: Item[] };
+export type Step = { digest: string | null; items: Item[]; salt?: string };
+
+/** The tape contains effects, not the mempool JSON. Match the transaction shape as
+ * well as the named venue. Salts are hints, never independent proof of intent.
+ * Look up the current directory at render time: the tape may arrive first. */
+export function objectActs(step: Step, at: Directory["at"]) {
+  const legs = step.items.filter(i => i.is === "leg");
+  const exits = step.items.some(i => i.is === "exit");
+  // markets.rs and book.rs put an eight-byte domain in the second salt word.
+  const domain = step.salt && new TextDecoder().decode(unhex(step.salt.slice(16, 32)));
+  const result: { thing: Thing; act: string; detail?: string }[] = [];
+  for (const [index, leg] of legs.entries()) {
+    const thing = at(leg.account);
+    if (!thing) continue;
+    const venue = index === 0 && domain === "ssq-venu" && step.salt?.slice(32) === leg.account.slice(0, 32);
+    const out = leg.lamports < 0n || leg.amount < 0n;
+    switch (thing.kind) {
+      case "book":
+        if (venue) result.push({ thing, act: "Order in", detail: "May include maker quotes" });
+        break;
+      case "clmm":
+        if (venue) result.push({ thing, act: "Order in" });
+        else if (step.salt && domain !== "ssq-venu" && !exits && (legs.length === 1 || legs.length === 2 && (index === 1 || out)))
+          result.push({ thing, act: "Range in" });
+        break;
+      case "notes":
+        if (domain === "ssq-renw" || domain === "ssq-cons") result.push({ thing, act: domain === "ssq-renw" ? "Note renewal in" : "Note consolidation in" });
+        else if (out || domain === "ssq-flow") result.push({ thing, act: "Shielded spend in" });
+        else if (leg.lamports > 0n || leg.amount > 0n) result.push({ thing, act: "Deposit into" });
+        break;
+      case "agent":
+        if (index === 1 && legs.length === 2 && !out && leg.amount === 0n && !exits) {
+          // Mail and funding have the same parties. The current inbox may already have been cut.
+          const matches = thing.of.inbox.some(l => l.from === legs[0]!.account && BigInt(l.fee) === leg.lamports);
+          result.push(matches ? { thing, act: "Letter to", detail: "Inbox match, possibly funding" } : { thing, act: "Letter or funding to" });
+        }
+        break;
+      case "contract":
+      case "kernel":
+        if (index === 0 && legs.length === 2 && leg.lamports < 0n && legs[1]!.lamports === -leg.lamports && !exits)
+          result.push({ thing, act: "Bounty improvement on" });
+        break;
+      case "proved":
+      case "pool":
+        if (index === 0 && domain === "ssq-net\0") result.push({ thing, act: "Order in" });
+        break;
+      case "hall": result.push({ thing, act: domain === "ssq-hall" ? "Clearing in" : "Order activity in" }); break;
+      case "claims": result.push({ thing, act: "Claim activity in" }); break;
+    }
+  }
+  return result;
+}
 
 const NONE = "0".repeat(64), PLAIN = "01" + "0".repeat(62);
 
@@ -55,7 +107,7 @@ export function steps(data: string, at: (key: string) => string): Step[] {
     if (length === undefined) throw new Error("The batch has an item of a kind this page does not know (" + tag + ").");
     switch (tag) {
       case 5: put({ is: "deposit", to: root(i), lamports: w(i + 24), made: false }); break;
-      case 6: out.push(open = { digest: root(i), items: [] }); break;
+      case 6: out.push(open = { digest: root(i), salt: root(i + 4), items: [] }); break;
       case 7: put({ is: "account", account: root(i), was: w(i + 21) ? holds(i + 8) : null, now: holds(i + 16) }); break;
       case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n }); break;
       case 9: put({ is: "exit", to: root(i), lamports: w(i + 12) }); break;

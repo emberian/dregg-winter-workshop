@@ -62,7 +62,7 @@ type Part = { page: Pick<Page, "name" | "title">; id: string; title: string; tex
 const words = (b: Block): string => b.is === "list" ? b.items.map(plain).join("  ") : b.is === "table" ? [b.head, ...b.rows].map(r => r.map(plain).filter(Boolean).join("  ")).join("  ") : b.is === "code" ? b.text : plain(b.text);
 const STRETCHES: Part[] = [...TOOLS.map(t => ({ page: t, id: "", title: t.title, text: t.text })), ...PAGES.flatMap(p => {
   const out: Part[] = [];
-  for (const b of p.blocks) if (b.is === "heading") out.push({ page: p, id: b.level === 1 ? "" : b.id, title: plain(b.text), text: "" }); else out[out.length - 1]!.text += " " + words(b);
+  for (const b of p.blocks) if (b.is === "heading") out.push({ page: p, id: b.level === 1 ? "" : b.id, title: plain(b.text), text: "" }); else if (out.length) out[out.length - 1]!.text += " " + words(b);
   return out;
 })];
 function find(asked: string) {
@@ -83,8 +83,8 @@ function Guide(p: { at: string }) {
   const beside = () => { const i = PAGES.indexOf(where().page!); return { before: PAGES[i - 1], after: PAGES[i + 1] }; };
   const headings = () => (where().page?.blocks ?? []).filter((b): b is Extract<Block, { is: "heading" }> => b.is === "heading" && b.level === 2);
   // Keep the menu accessible when resizing from phone to desktop or back.
-  const wide = matchMedia("(min-width: 761px)"), [open, setOpen] = createSignal(wide.matches);
-  const resetMenu = () => setOpen(wide.matches);
+  const wide = matchMedia("(min-width: 761px)"), [desktop, setDesktop] = createSignal(wide.matches);
+  const resetMenu = () => setDesktop(wide.matches);
   wide.addEventListener("change", resetMenu);
   onCleanup(() => wide.removeEventListener("change", resetMenu));
 
@@ -122,8 +122,19 @@ function Guide(p: { at: string }) {
             if (article.getBoundingClientRect().top < 0) scrollTo(0, 0);
           }} />
       </span></label>
-      <details open={open()} onToggle={e => setOpen(e.currentTarget.open)}>
-        <summary>All guides</summary>
+      <Show when={desktop()} fallback={
+        <label class="field">Guide
+          <select value={where().page?.name ?? ""} onChange={e => {
+            const name = e.currentTarget.value;
+            if (name === where().page?.name) reveal("");
+            else location.hash = at(name);
+          }}>
+            <For each={PARTS}>{([part, names]) => <optgroup label={part}>
+              <For each={names}>{name => <option value={name} selected={where().page?.name === name}>{PAGES.find(x => x.name === name)!.title}</option>}</For>
+            </optgroup>}</For>
+          </select>
+        </label>
+      }>
         <nav aria-label="Documentation">
           <For each={PARTS}>{([part, names]) => <section><strong class="guide-group">{part}</strong>
             <ul><For each={names}>{name => <li>
@@ -136,7 +147,7 @@ function Guide(p: { at: string }) {
             </li>}</For></ul>
           </section>}</For>
         </nav>
-      </details>
+      </Show>
     </aside>
     <article class="text" ref={article}>
       <Show when={found()} fallback={<Show when={where().page} fallback={<><h1>Guide not found</h1><p><a href="#/docs">Browse all guides</a></p></>}>{x => <>

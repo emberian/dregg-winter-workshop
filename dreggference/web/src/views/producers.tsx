@@ -2,11 +2,12 @@
 // Who makes a network's batches, how a batch becomes final, and what becomes of sealed orders: what the node this page reads has found.
 // Where the node does not know something, this says so.
 import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
-import type { Chain, Made, Orders, Producers, Round, Sealed, Status } from "../chain";
+import type { Chain, Made, Orders, Producers, Round, Sealed } from "../chain";
 import { base58, count, decimal, lasts, size, sol, some } from "../format";
 import { ByteFlipperVerifier, Copy, type Fact, Facts, Panel, TheoremChip } from "../ui";
 import { type Home, type Settled, live } from "../explorer";
-import { Reference, Sent, When, seconds } from "./explorer/parts";
+import { proofJobs, recordLink } from "../objects";
+import { BookScope, RecordLink, Reference, Sent, When, seconds } from "./explorer/parts";
 
 /** Parts of the stake, in percent with one decimal. */
 export const percent = (part: string, total: string) => BigInt(total) === 0n ? "Unavailable" : decimal(BigInt(part) * 1000n / BigInt(total), 1) + "%";
@@ -70,10 +71,10 @@ export function SealedOrders(p: { chain: Chain; of: Sealed; now: Round | null | 
       </table>
     </Show>
     <p class="fine">For orders sealed to a round, released keys can also open excluded orders. <a href="#/docs/consensus/sealed-orders">What the committee can read</a></p>
-    <Reference chain={p.chain} paths={["/status", "/next"]}>
+    <details class="settings"><summary>Slot encryption guarantees</summary>
       <p>Under its recovery and reading assumptions, slot encryption does not mark an honest order void.</p>
       <TheoremChip name="SlotEncryption.honest_never_voided" path="panzk/lean/PanZk/Zkvm/SlotEncryption.lean" />
-    </Reference>
+    </details>
   </>;
 }
 
@@ -93,23 +94,12 @@ export function OrdersOf(p: { of: Made; chain: Chain }) {
   </Panel></Show>;
 }
 
-type Task = { what: string; first: number; last: number };
-const jobNames: Record<string, string> = {
-  committee: "Committee proof", alone: "Single batch", child: "Batch for folding",
-  fold: "Combine proofs", root: "Root proof",
-};
-type Work = Task & { provers: number[]; for_ms: number | null };
-type ProverStatus = Status & {
-  proving?: Work[];
-  to_prove?: Task[];
-  together?: { joined: number; proved: number; proofs: number; root: { first: number; last: number; made: boolean } | null } | null;
-};
 const BatchLink = (p: { seq: number }) => <a href={"#/network/batch/" + p.seq}>{count(p.seq)}</a>;
 const Span = (p: { first: number; last: number }) => <><BatchLink seq={p.first} /><Show when={p.last !== p.first}> to <BatchLink seq={p.last} /></Show></>;
 
 /** A folded proof appears on every batch it covers, but only once on this list. */
-export function Provers(p: { chain: Chain }) {
-  const { chain } = p, status = () => chain.status() as ProverStatus | undefined;
+export function Provers(p: { chain: Chain; at: string }) {
+  const { chain } = p, status = () => chain.status();
   const index = live<Home>(chain, () => "");
   const proofs = createMemo(() => {
     const m = new Map<string, Settled>();
@@ -119,31 +109,37 @@ export function Provers(p: { chain: Chain }) {
     }
     return [...m.values()];
   });
+  const jobs = createMemo(() => proofJobs(status()));
+  const shown = () => p.at ? jobs().filter(j => recordLink({ kind: "job", of: j }).href === "#/network/provers/" + p.at ||
+    j.work?.provers.some(id => p.at === "peer/" + id)) : jobs();
+  const settled = () => status()?.vault?.seq;
   const [example, setExample] = createSignal(false);
   return <>
     <div class="columns">
       <Panel title="Proving jobs" class="wide" side={<a href="#/docs/provers">Run a prover</a>}>
         <p class="note">{chain.runs().provers ? "This network accepts proofs from outside provers." : "This network does not advertise outside proving."}</p>
-        <Show when={status()?.proving} fallback={<p class="empty">This node does not report the sequencer’s job queue.</p>}>{jobs =>
-          <Show when={jobs().length} fallback={<p class="empty">No jobs in progress.</p>}>
+        <Show when={p.at}><p class="crumbs"><a href="#/network/provers">All jobs</a>
+          {/^peer\/\d+$/.test(p.at) && "Prover " + p.at.slice(5)}</p></Show>
+        <Show when={status()?.proving || status()?.to_prove} fallback={<p class="empty">This node does not report the sequencer’s job queue.</p>}>
+          <Show when={shown().length} fallback={<p class="empty">{p.at ? "No matching job in the current queue." : "No jobs reported."}</p>}>
             <table class="stacks">
               <thead><tr><th scope="col">Job</th><th scope="col">Batches</th><th scope="col">Provers</th><th scope="col">Elapsed</th></tr></thead>
-              <tbody><For each={jobs()}>{j => <tr>
-                <td data-name="Job">{jobNames[j.what] ?? j.what}</td>
+              <tbody><For each={shown()}>{j => <tr>
+                <td data-name="Job"><RecordLink item={{ kind: "job", of: j }} /></td>
                 <td data-name="Batches"><Span first={j.first} last={j.last} /></td>
-                <td data-name="Provers">{j.provers.join(", ")}</td>
-                <td data-name="Elapsed">{j.for_ms == null ? "Unknown" : lasts(j.for_ms)}</td>
+                <td data-name="Provers"><For each={j.work?.provers} fallback={j.work ? "Unreported" : "Requested"}>
+                  {(id, i) => <>{i() > 0 && ", "}<RecordLink item={{ kind: "prover", id }} /></>}
+                </For></td>
+                <td data-name="Elapsed">{j.work?.for_ms == null ? "–" : lasts(j.work.for_ms)}</td>
               </tr>}</For></tbody>
             </table>
           </Show>
-        }</Show>
-        <Show when={status()?.to_prove?.length}><details class="settings">
-          <summary>Jobs at last request ({count(status()!.to_prove!.length)})</summary>
-          <ul><For each={status()!.to_prove}>{j => <li>{jobNames[j.what] ?? j.what} <Span first={j.first} last={j.last} /></li>}</For></ul>
-        </details></Show>
+        </Show>
       </Panel>
       <Panel title="Settlement" side={<a href="#/network/vault">Vault</a>}>
         <p>{status()?.settled_by === "committee" ? "The vault accepts committee signatures for settlement." : status()?.settled_by === "proof" ? "Solana checks a proof and signatures." : "Settlement method unavailable."}</p>
+        <Facts of={[[status()?.settled_by === "proof" ? "Settled by proof through" : "Settled through",
+          settled() === undefined ? "Unknown" : settled() === 0 ? "None yet" : <>Batch <BatchLink seq={settled()! - 1} /></>]]} />
         <Show when={status()?.together}>{t => <>
           <Facts of={[["Joined batches", count(t().joined)], ["Batches proved", count(t().proved)], ["Proofs", count(t().proofs)]]} />
           <Show when={t().root}>{r => <p>Root proof for batches <Span first={r().first} last={r().last} /> is {r().made ? "ready" : "pending"}.</p>}</Show>
@@ -171,6 +167,9 @@ export function Provers(p: { chain: Chain }) {
       <p class="fine">Change a bit in a sample header to see which check fails. Open a batch to inspect its own data.</p>
       <Show when={example()}><ByteFlipperVerifier initialKind="mosaic_gbf2" /></Show>
     </details>
-    <Reference chain={chain} paths={["/status", "/explore"]} />
+    <Reference chain={chain} paths={["/status", "/explore"]}>
+      <BookScope />
+      <p>The job queue records requests and leases. Only the vault reports settlement.</p>
+    </Reference>
   </>;
 }

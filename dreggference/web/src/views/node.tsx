@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Which node this page reads, and what to do when there is none.
-import { For, Match, Show, Switch, createResource, createSignal } from "solid-js";
-import { type Chain, HOME, LOCAL, asked } from "../chain";
-import { Reader, base58, count, said, some } from "../format";
+import { Show, createSignal } from "solid-js";
+import { type Chain, HOME, LOCAL } from "../chain";
+import { count, said, some } from "../format";
 import { Copy, Facts, Panel, type Fact, bad, good } from "../ui";
 import { Reference } from "./explorer/parts";
 
@@ -117,83 +117,5 @@ export function NodePage(p: { chain: Chain }) {
       </aside>
     </div>
     <Reference chain={chain} paths={["/network", "/status", "/state"]} />
-  </>;
-}
-
-type RecordSpan = { chain: string; genesis?: string; recorded: number; newest?: bigint; hash?: string };
-
-/** Display the heights and hashes the node reports, without asserting finality.
- * Mirrors Followed::write (chains.rs), Light::write (chain_heads.rs) and
- * Blocks/Slots::write (market_evidence.rs). Skip large tables instead of retaining each record. */
-function followed(hex: string): RecordSpan[] {
-  const r = new Reader(hex), spans: RecordSpan[] = [];
-  const check = (valid: boolean) => { if (!valid) throw new Error("Unrecognized chain record format."); };
-  const present = () => { const tag = r.u8(); check(tag <= 1); return tag === 1; };
-  for (let remaining = r.u32(); remaining > 0; remaining--) {
-    const id = r.u64(), length = r.u32(), recorded = r.u32();
-    const chain = id === 1n ? "Ethereum" : id === 8453n ? "Base" : id === 4663n ? "Robinhood Chain" : "EVM chain " + id;
-    check(length === 4 + recorded * 72);
-    if (recorded) {
-      r.take((recorded - 1) * 72);
-      spans.push({ chain, recorded, newest: r.u64(), hash: r.hex(32) });
-      r.take(32);
-    } else spans.push({ chain, recorded });
-    r.take(r.u32() * 40);
-    if (present()) {
-      r.take(8 + 32);
-      if (present()) r.take(32);
-    }
-  }
-  for (let remaining = r.u32(); remaining > 0; remaining--) {
-    const genesis = base58(r.hex(32)), length = r.u32(), end = r.at + length;
-    const span: RecordSpan = { chain: "Solana", genesis, recorded: r.u32() };
-    for (let i = 0; i < span.recorded; ++i) {
-      const n = r.u32();
-      if (i + 1 === span.recorded) {
-        check(n >= 48 && new TextDecoder().decode(r.take(8)) === "SOLANCH2");
-        span.newest = r.u64();
-        span.hash = base58(r.hex(32));
-        r.take(n - 48);
-      } else r.take(n);
-    }
-    check(r.at === end);
-    spans.push(span);
-  }
-  check(!r.left);
-  return spans;
-}
-
-export function Chains(p: { chain: Chain }) {
-  const { chain } = p;
-  const [records, { refetch }] = createResource(
-    () => chain.network() && chain.runs().markets && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
-    async () => {
-      const data = await asked<{ followed_hex: string } | null>(chain.node(), "/chains");
-      return data ? followed(data.followed_hex) : [];
-    });
-  return <>
-    <p class="lead">Market rules can use prices from other chains. <a href="#/docs/operating/follow-other-chains">How nodes follow a chain</a></p>
-    <Switch fallback={<p class="empty" role="status">Loading chain records…</p>}>
-      <Match when={!chain.runs().markets}><p class="empty">This network has no markets.</p></Match>
-      <Match when={records.error}><p class="banner" role="alert">
-        Chain records unavailable. {said(records.error)}{" "}
-        <button type="button" class="text" onClick={() => void refetch()}>Retry</button>
-      </p></Match>
-      <Match when={records.latest}>{rows =>
-        <Show when={rows().length} fallback={<p class="empty">The node reports no followed chains.</p>}>
-          <table class="stacks">
-            <thead><tr><th scope="col">Chain</th><th scope="col">Recorded</th><th scope="col">Latest height</th><th scope="col">Hash</th></tr></thead>
-            <tbody><For each={rows()}>{row => <tr>
-              <td data-name="Chain">{row.chain} <Show when={row.genesis}>{g => <Copy text={g()} what="genesis hash" />}</Show></td>
-              <td data-name="Recorded">{some(row.recorded, row.genesis ? "slot" : "block")}</td>
-              <td data-name="Latest height">{row.newest === undefined ? "–" : count(row.newest)}</td>
-              <td data-name="Hash"><Show when={row.hash} fallback="–">{h => <Copy text={h()} what="latest hash" />}</Show></td>
-            </tr>}</For></tbody>
-          </table>
-          <p class="fine">These are the node’s reported heights. They may lag the latest blocks or slots.</p>
-        </Show>
-      }</Match>
-    </Switch>
-    <Reference chain={chain} paths={["/chains"]} />
   </>;
 }

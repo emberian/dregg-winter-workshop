@@ -5,7 +5,7 @@ import { address32 } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { type Act, type Found, type Home, explore, live } from "../explorer";
 import { count, said, sol, some } from "../format";
-import { KINDS, PLACES, RECORDS, directory, label, nameOf, objectHref } from "../objects";
+import { KINDS, PLACES, RECORDS, chainHeads, directory, doors, label, nameOf, objectHref, proofJobs, recordLink, ticketSlabs } from "../objects";
 import type { Session } from "../session";
 import { Go, doing } from "../ui";
 import { Batch, Transaction } from "./explorer/batch";
@@ -13,8 +13,9 @@ import { Batches } from "./explorer/batches";
 import { Moves } from "./explorer/moves";
 import { Sent, acted } from "./explorer/parts";
 import { Participants, Vault } from "./explorer/vault";
-import { Chains, NodePage, Offline } from "./node";
-import { Provers, SealedOrders } from "./producers";
+import { Chains, Envelopes } from "./explorer/records";
+import { NodePage, Offline } from "./node";
+import { Provers } from "./producers";
 
 const PAGES = [
   ["batches", "Batches", "Transactions and settlement times"],
@@ -59,7 +60,8 @@ function NetworkList(p: { chain: Chain }) {
       case "vault": return v ? <>{v.frozen ? "Frozen" : sol(v.held_lamports)}<small class="under">{v.seq ? <>Settled through <a href={network("batch/" + (v.seq - 1))}>batch {count(v.seq - 1)}</a></> : "None settled"}</small></> : "Unavailable";
       case "participants": return s.producers ? some(s.producers.list.length, "producer") : "One sequencer";
       case "provers": return s.settled_by === "proof" ? "Proof settlement" : s.settled_by === "committee" ? "Committee settlement" : "Method unknown";
-      case "sealed": return s.sealed ? <>{s.sealed.threshold} of {s.sealed.seats} keys required</> : "Unavailable";
+      case "sealed": return s.ticket_slabs ? some(ticketSlabs(s, false).length, "ticket slab") :
+        s.sealed ? <>{s.sealed.threshold} of {s.sealed.seats} keys required</> : chain.state()?.window?.length ? some(chain.state()!.window.length, "private order") : "Unavailable";
       case "chains": return chain.runs().markets ? "Markets enabled" : "No markets";
       case "node": return chain.link().is === "up" ? s.role : chain.link().is === "down" ? "Disconnected" : "Connecting…";
     }
@@ -81,8 +83,9 @@ export function Ledger(p: { chain: Chain; session: Session; at: string }) {
   const { chain } = p;
   const batch = () => /^batch\/\d+$/.test(p.at) && Number.isSafeInteger(Number(p.at.slice(6))) && p.at.slice(6);
   const tx = () => /^tx\/[0-9a-fA-F]{1,100}$/.test(p.at) && p.at.slice(3);
-  const page = () => batch() || tx() ? "batches" : p.at;
-  const title = () => p.at !== "accounts" && PAGES.find(([id]) => p.at === id)?.[1];
+  const page = () => batch() || tx() ? "batches" : /^(provers|sealed|chains)\//.test(p.at) ? p.at.split("/")[0]! : p.at;
+  const child = () => p.at.slice(page().length + 1);
+  const title = () => p.at !== "accounts" && PAGES.find(([id]) => page() === id)?.[1];
   directory(chain);
   return <div class="explorer">
     <Show when={p.at}><NetworkTabs at={page()} /></Show>
@@ -99,13 +102,9 @@ export function Ledger(p: { chain: Chain; session: Session; at: string }) {
           <Match when={p.at === "moves"}><Moves chain={chain} /></Match>
           <Match when={p.at === "vault"}><Vault chain={chain} /></Match>
           <Match when={p.at === "participants"}><Participants chain={chain} /></Match>
-          <Match when={p.at === "provers"}><Provers chain={chain} /></Match>
-          <Match when={p.at === "chains"}><Chains chain={chain} /></Match>
-          <Match when={p.at === "sealed"}>
-            <Show when={chain.status()?.sealed} fallback={<p class="empty">This node has no sealed order data. <a href="#/docs/consensus/sealed-orders">How sealed orders work</a></p>}>
-              {s => <SealedOrders chain={chain} of={s()} now={chain.round()} many={!!chain.producers()} />}
-            </Show>
-          </Match>
+          <Match when={page() === "provers"}><Provers chain={chain} at={child()} /></Match>
+          <Match when={page() === "chains"}><Chains chain={chain} at={child()} /></Match>
+          <Match when={page() === "sealed"}><Envelopes chain={chain} at={child()} /></Match>
         </Switch>
       </>}</Match>
     </Switch>
@@ -144,6 +143,9 @@ export function Search(p: { chain: Chain; at: string }) {
     const q = query().trim().replace(/,(?=\d{3})/g, ""), start = revision;
     setAbove(undefined); setCalled([]);
     if (!q) return;
+    const orders = p.chain.state()?.window ?? [];
+    const order = orders.find(o => o.intent === q.toLowerCase());
+    if (order) return go(recordLink({ kind: "order", of: order }).href);
     const sequence = /^(?:batch\s*#?|#)(\d+)$/i.exec(q);
     if (sequence && Number.isSafeInteger(Number(sequence[1]))) return go(network("batch/" + Number(sequence[1])));
     if (q.startsWith("@")) {
@@ -158,7 +160,23 @@ export function Search(p: { chain: Chain; at: string }) {
         if (revision !== start) return;
       }
       const objects = dir.all().filter(t => [label(t), KINDS[t.kind].one, KINDS[t.kind].many].some(contains));
-      const links = [...objects.map(t => ({ text: nameOf(t), href: objectHref(t) })), ...destinations];
+      const jobs = proofJobs(p.chain.status());
+      const chains = [];
+      if (p.chain.runs().markets && /^(ethereum|eth|base|robinhood( chain)?|solana|evm( chain)?( \d+)?|chains?)$/i.test(q)) {
+        const found = await chainHeads(p.chain).catch(() => undefined);
+        if (revision !== start || found && found.network !== p.chain.network()) return;
+        if (!found && !destinations.length && !objects.length) throw new Error("Chain records unavailable. Check the node connection.");
+        for (const of of found?.rows ?? []) chains.push(recordLink({ kind: "chain", of }));
+      }
+      const publicLinks = [
+        ...chains,
+        ...orders.map(of => recordLink({ kind: "order", of })),
+        ...jobs.map(of => ({ ...recordLink({ kind: "job", of }), text: recordLink({ kind: "job", of }).text + " " + of.first + "–" + of.last })),
+        ...jobs.flatMap(j => (j.work?.provers ?? []).map(id => recordLink({ kind: "prover", id }))),
+        ...ticketSlabs(p.chain.status(), !!p.chain.network()?.tickets).map(of => recordLink({ kind: "slab", of })),
+        ...(dir.issuer() ? [recordLink({ kind: "issuer", of: dir.issuer()! }), ...doors.filter(id => dir.issuer()!.venues[id]).map(id => recordLink({ kind: "door", id }))] : []),
+      ].filter(x => contains(x.text));
+      const links = [...objects.map(t => ({ text: nameOf(t), href: objectHref(t) })), ...publicLinks, ...destinations];
       const matches = [...new Map(links.map(x => [x.href, x])).values()];
       if (matches.length === 1) return go(matches[0]!.href);
       if (matches.length) { setCalled(matches); return; }

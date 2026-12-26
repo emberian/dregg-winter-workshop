@@ -397,9 +397,9 @@ function ContractView(p: Page & { contract: Contract }) {
     <details class="chapter">
       <summary>What an improvement certificate proves</summary>
       <div class="text">
-        <p>The new circuit allows exactly the same payments. It needs fewer constraint rows, with no additional gates or private wires. Prizes cannot use the principal.</p>
+        <p>The new circuit accepts the same inputs and outputs. It costs fewer rows and uses no more steps or reads. The prize leaves the principal intact.</p>
         <div class="theorem-chips">
-          <TheoremChip name="Ratchets" path="panzk/lean/PanZk/ZkLean/ParetoRatchetFloor.lean" />
+          <TheoremChip name="ratchets_iff" path="panzk/lean/PanZk/ZkLean/ParetoRatchetFloor.lean" />
           <TheoremChip name="keeps_floor" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
           <TheoremChip name="surplus_stays" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
         </div>
@@ -438,8 +438,8 @@ function Verifiers(p: Page & { cell: Evolving }) {
       <div class="text">
         <p>Every replacement must preserve the account’s rules for assets and withdrawals and use only permitted assumptions. An improvement also publishes programs to translate proofs both ways.</p>
         <div class="theorem-chips">
-          <TheoremChip name="AdmitsVerifier" path="panzk/lean/PanZk/ZkLean/AgileVerifier.lean" />
-          <TheoremChip name="ParetoEquiv" path="panzk/lean/PanZk/ZkLean/AgileVerifier.lean" />
+          <TheoremChip name="run_admits" path="panzk/lean/PanZk/ZkLean/AgileVerifierChain.lean" />
+          <TheoremChip name="paretoEquiv_eliminates_ransom" path="panzk/lean/PanZk/ZkLean/AgileVerifierChain.lean" />
         </div>
         <p><a href="#/docs/replaceable-verifiers">Verifier requirements</a></p>
       </div>

@@ -4,7 +4,7 @@
 import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
-import { objectHref, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing } from "../../objects";
+import { objectHref, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
 import { Copy, type Fact, Facts, Panel } from "../../ui";
 import { priceOf } from "../ranges";
 import { Key, Who } from "./parts";
@@ -34,9 +34,9 @@ function State(p: { chain: Chain; of: Thing }) {
         ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />, {some(c.filled, "order")} filled, {count(c.passed.length + c.leftOut.length)} unfilled</>]] as Fact[] : [])]} />;
     }
     case "proved":
-    case "pool": return <Show when={t.holds} fallback={<p class="empty">Reserves unavailable.</p>}>{h => <Facts of={[["Reserves", both(h())],
+    case "pool": return <Show when={usableReserves(t.holds)} fallback={<p class="empty">No active reserves.</p>}>{h => <Facts of={[["Reserves", both(t.holds!)],
       ...(t.kind === "proved" ? [["Fee rate", decimal(BigInt(t.holds.feeParts), 2) + "%"]] as Fact[] : []),
-      ...(BigInt(h().lamports) > 0n ? [["Price", `${decimal(BigInt(h().tokens) * 1_000_000_000n / BigInt(h().lamports), 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />}</Show>;
+      ...(p.chain.link().is === "up" ? [["Price", `${decimal(h().tokens * 1_000_000_000n / h().lamports, 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />}</Show>;
     case "clmm": return <>
       <Facts of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
       <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
@@ -68,6 +68,9 @@ function State(p: { chain: Chain; of: Thing }) {
           rows={m.of.legs.map((leg, i) => [<a href={objectHref(t) + "/leg/" + i}>{leg}</a>, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
+    case "kernel": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Sponsor", <Who of={t.of.sponsor} />],
+      ["Bounty left", sol(t.of.bounty)], ["Reward per unit", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
+      ["Current weight", t.of.weight ?? "Unavailable"], ["Step limit", t.of.maxSteps], ["Node limit", t.of.maxNodes]]} />;
     case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Reward per row saved", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
       ["Current circuit", `${some(Number(t.of.cost), "row")}, ${some(Number(t.of.steps), "step")}`], ["Paid out so far", sol(t.of.released)]]} />;
     case "identity": return <Facts of={[["Verified by", t.of.by.name ? `the ${t.of.by.name} verifier` : <Key of={t.of.by.digest} what="the verifier's digest" />], ["Verifier cost", `${some(Number(t.of.by.steps), "step")}, ${some(t.of.by.size, "byte")}`],
@@ -75,9 +78,14 @@ function State(p: { chain: Chain; of: Thing }) {
     case "agent": {
       const a = t.of;
       return <>
-        <Facts of={[["Holds", sol(a.held)], ["Reserve", sol(a.reserve)], ["Epoch limit", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch === a.epoch ? a.spent : "0")], ["Episodes", count(BigInt(a.episodes))],
+        <Facts of={[["Holds", sol(a.held)], ["Treasury", sol(a.treasury)], ["Reserve", sol(a.reserve)], ["Epoch", a.epoch], ["Epoch limit", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch === a.epoch ? a.spent : "0")], ["Episodes", count(BigInt(a.episodes))],
           ["Mind", a.mind.is === "reflex" ? `${some(a.mind.rules.length, "rule")} that every receiver runs` : "A brain whose answers are proved"], ["Pending letters", count(a.inbox.length)],
+          ["Mind digest", <Key of={a.mind.digest} what="mind digest" />],
+          ["Evidence", <a href={p.chain.url() + "/light/agent/" + a.address} target="_blank" rel="noopener">Agent and account proof</a>],
           ["Next action", a.next === "cut" ? "Cut off the letters that wait" : a.next === "crank" ? "Have its next episode made" : a.next === "pass" ? "Pass this turn" : "Nothing: it waits for a letter"]]} />
+        <Show when={a.mind.is === "brain" && a.mind.key}>{key =>
+          <a href={p.chain.url() + "/agents/brain/" + key()} target="_blank" rel="noopener">Brain program and circuit</a>
+        }</Show>
         <Show when={a.dues.length}><Table head={["Recipient", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
     }
     case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
@@ -137,8 +145,10 @@ export function Incomplete(p: { chain: Chain }) {
 }
 
 function price(t: Thing) {
-  if ((t.kind === "pool" || t.kind === "proved") && t.holds && BigInt(t.holds.lamports))
-    return token(BigInt(t.holds.tokens) * 1_000_000_000n / BigInt(t.holds.lamports)) + " / SOL";
+  if (t.kind === "pool" || t.kind === "proved") {
+    const reserves = usableReserves(t.holds);
+    return reserves ? token(reserves.tokens * 1_000_000_000n / reserves.lamports) + " / SOL" : "No active pool";
+  }
   if (t.kind === "clmm") return sol(priceOf(t.of.sqrtPrice)) + " / " + TOKEN;
   if (t.kind === "claims") return sol(t.of.of.q) + " / set";
   if (t.kind === "book") {
@@ -158,7 +168,7 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
     return counts;
   });
   const kinds = () => [...totals().keys()];
-  const target = (kind: Kind) => totals().get(kind) === 1 && !things.silent().length
+  const target = (kind: Kind) => totals().get(kind) === 1 && p.chain.link().is === "up"
     ? objectHref(items().find(t => t.kind === kind)!) : all + "/" + kind;
   const shown = () => p.kind ? items().filter(t => t.kind === p.kind) : items();
   const all = "#/" + (p.place ?? "network/accounts");
@@ -189,7 +199,7 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
                 <td><a href={objectHref(t)}>{label(t)}</a><Show when={t.kind === "claims"}><small class="under">{KINDS[t.kind].one}</small></Show></td>
                 <td><Copy text={base58(t.address)} what="the account address" head={5} tail={4} /></td>
                 <td>{standing(t)}</td>
-                <td class="n"><Show when={p.place === "markets"} fallback={<span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span>}>{price(t)}</Show></td>
+                <td class="n"><Show when={p.place === "markets"} fallback={<span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span>}>{p.chain.link().is === "up" ? price(t) : "Offline"}</Show></td>
               </tr>;
             }}</For></tbody>
           </table>
