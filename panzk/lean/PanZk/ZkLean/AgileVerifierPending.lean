@@ -90,14 +90,14 @@ theorem run'_admits {id : Identity} {g : Impl} {r₀ : Nat} (hg : Admits id g) {
 invariant, the verifier in force is admitted, and a state with the invariant of the one the root is written for
 opens the root and is reached from the first by the history the identity allows; or the run is excused, at a
 named place. -/
-theorem deferred_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g)
+theorem deferred_chain_sound {Q : Nat → Nat → Prop} (cover : QueryCover I Q) (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g)
     (h₀ : holds I.H I.alu I.sg I.ex g.inv s₀) {es : List Event} {c : Cell'}
     (run : Run' I id ⟨g, g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
     Admits id c.impl ∧
       ((∃ s, c.root = root I.H I.alu I.sg I.ex c.written.com s ∧ holds I.H I.alu I.sg I.ex c.written.inv s ∧
           Tracks I id g s₀ es c.written s) ∨
-        Excused I id g s₀ es) :=
-  ⟨run'_admits hg run, (genealogy_chain_sound hl hg h₀ (run'_run run) cost).2⟩
+        Excused I Q id g s₀ es) :=
+  ⟨run'_admits hg run, (genealogy_chain_sound cover hl hg h₀ (run'_run run) cost).2⟩
 
 /-- **Who defers needs nothing of the state**: what a deferral asks holds of a cell with one root exactly when it
 holds of the cell with any other. -/
@@ -124,9 +124,9 @@ theorem deferred_way_out (hl : Lawful I.alu) {id : Identity} {start c : Cell'} {
 /-- **The holders' first move after a deferral**: a proof of the change of layout from the root held `root s` to
 `mid`, and a step of the new verifier from `mid` to `post`. Then `mid` opens to a state of the new layout that reads at
 every port as `s` does, and `post` to one that a step within the floor reaches from it, each with the new
-invariant. Otherwise a block hashed in `s` or in that state has a second preimage, or a challenge of one of the two
+invariant. Otherwise two inputs in the fixed query set collide, or a challenge of one of the two
 transcripts was one of the few bad ones. -/
-theorem pending_migration_step_sound (hl : Lawful I.alu) {id : Identity} {old new : Impl} {mg : Mig} (ha : Admits id new)
+theorem pending_migration_step_sound {Q : Nat → Nat → Prop} (cover : QueryCover I Q) (hl : Lawful I.alu) {id : Identity} {old new : Impl} {mg : Mig} (ha : Admits id new)
     (lbl : Holds I.H I.alu I.sg I.ex (vkOf I new.vk) new.labels) (hc : Carries mg old new) {s : Nat → Nat}
     (hi : holds I.H I.alu I.sg I.ex old.inv s) {mid post ctx : Nat} {inn out : Nat → Nat} {msgs msgs' : Nat → Nat → Nat}
     {chals chals' : Nat → Nat}
@@ -136,10 +136,10 @@ theorem pending_migration_step_sound (hl : Lawful I.alu) {id : Identity} {old ne
         (∀ i, look I.H I.alu I.sg I.ex old.view s i = look I.H I.alu I.sg I.ex new.view s₁ i) ∧
         ((∃ s₂, post = root I.H I.alu I.sg I.ex new.com s₂ ∧ holds I.H I.alu I.sg I.ex new.inv s₂ ∧
             Floor I.H I.alu I.sg I.ex id.ports new.view (dig I.H id.ports ctx mid post inn out) s₁ s₂ inn out) ∨
-          Clash I.H I.alu I.sg I.ex new.com s₁ ∨
+          RecordedAt I Q s₁ new.com ∨
           Lucky (accOf I new.code new.vk (head mid post ctx) inn out) (num new.bound) (stepGoal I id new s₁ post ctx inn out)
             new.rounds noMsgs zeros msgs' chals')) ∨
-      Clash I.H I.alu I.sg I.ex old.com s ∨
+      RecordedAt I Q s old.com ∨
       Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex old.com s) mid) zeros zeros) (num mg.bound)
         (moveGoal I old new s mid) mg.rounds noMsgs zeros msgs chals := by
   rcases sound_located _ _ _ _ _ _ msgs chals ((hc I.H I.alu I.sg I.ex hl s hi).1 mid) moved with p | l
@@ -149,9 +149,9 @@ theorem pending_migration_step_sound (hl : Lawful I.alu) {id : Identity} {old ne
       rcases sound_located _ _ _ _ _ _ msgs' chals' ((ha.2 I.H I.alu I.sg I.ex hl lbl).1 s₁ post ctx inn out hi₁) took with p | l
       · rcases either_iff.1 p with ⟨s₂, hp, hf, hi₂⟩ | cl
         · exact .inl ⟨s₂, hp, hi₂, hf⟩
-        · exact .inr (.inl cl)
+        · exact .inr (.inl (recorded_of_clash I cover cl))
       · exact .inr (.inr l)
-    · exact .inr (.inl cl)
+    · exact .inr (.inl (recorded_of_clash I cover cl))
   · exact .inr (.inr l)
 
 /-- The tree verifier takes effect without a signature and keeps the chain root. The
@@ -178,9 +178,9 @@ theorem deferred_then_settled (s₀ : Nat → Nat) :
 
 /-! ### Where no two blocks have one hash
 
-`Excused` and the theorems on one step say "or a block of the commitment has a second preimage" (`Clash`), and of a hash that gives fewer bits than it takes nearly every block has one, whoever knows it. So that half says
-something only of a hash without two blocks alike, and there it is gone (`no_clash`). A machine's own hash is read as one: `SolanaSquaredBook/ClosedProgramMeaning` does so (`bookH`), and names the two asked blocks with one
-digest that it takes otherwise. Here are the theorems for such a hash, with a bad challenge as the only excuse, and for verifiers of one message none. -/
+The query scope is fixed before choosing either state. The closed book's `bookH` uses a disjoint
+encoding outside it. Where the interpretation is injective we can use the empty query set,
+leaving a bad challenge as the only excuse, and for verifiers of one message none. -/
 
 /-- No two blocks have one hash. -/
 def OneToOne (I : Interp) : Prop := ∀ a b a' b', I.H a b = I.H a' b' → a = a' ∧ b = b'
@@ -195,9 +195,12 @@ inductive Lucked (I : Interp) (id : Identity) (g : Impl) (s₀ : Nat → Nat) : 
       Lucked I id g s₀ (es ++ [.upgrade new mg post msgs chals])
   | later {es : List Event} (e : Event) : Lucked I id g s₀ es → Lucked I id g s₀ (es ++ [e])
 
-theorem Excused.lucked (one : OneToOne I) {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : List Event} (x : Excused I id g s₀ es) : Lucked I id g s₀ es := by
+theorem Excused.lucked {Q : Nat → Nat → Prop} (one : OneToOne I) {id : Identity} {g : Impl} {s₀ : Nat → Nat} {es : List Event} (x : Excused I Q id g s₀ es) : Lucked I id g s₀ es := by
   induction x with
-  | clash _ c => exact absurd c (no_clash _ _ _ one _ _)
+  | clash _ c =>
+    obtain ⟨a, b, x, y, _, _, ne, e⟩ := c.queried
+    obtain ⟨rfl, rfl⟩ := one a b x y e
+    exact (ne rfl).elim
   | luckyStep t l => exact .step t l
   | luckyUpgrade t l => exact .upgrade t l
   | later e _ ih => exact .later e ih
@@ -228,7 +231,7 @@ theorem history_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {g :
     (run : Run' I id ⟨g, g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
     Admits id c.impl ∧
       ((∃ s, c.root = root I.H I.alu I.sg I.ex c.written.com s ∧ holds I.H I.alu I.sg I.ex c.written.inv s ∧ Tracks I id g s₀ es c.written s) ∨ (¬ OneMessage g es ∧ Lucked I id g s₀ es)) :=
-  have h := deferred_chain_sound hl hg h₀ run cost
+  have h := deferred_chain_sound (empty_query_cover I one) hl hg h₀ run cost
   ⟨h.1, h.2.elim .inl fun x => .inr ⟨(x.lucked one).none, x.lucked one⟩⟩
 
 /-- The same of the chain without deferrals (`genealogy_chain_sound`). -/
@@ -236,7 +239,7 @@ theorem genealogy_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity} {g
     (run : Run I id ⟨g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
     Admits id c.impl ∧
       ((∃ s, c.root = root I.H I.alu I.sg I.ex c.impl.com s ∧ holds I.H I.alu I.sg I.ex c.impl.inv s ∧ Tracks I id g s₀ es c.impl s) ∨ (¬ OneMessage g es ∧ Lucked I id g s₀ es)) :=
-  have h := genealogy_chain_sound hl hg h₀ run cost
+  have h := genealogy_chain_sound (empty_query_cover I one) hl hg h₀ run cost
   ⟨h.1, h.2.elim .inl fun x => .inr ⟨(x.lucked one).none, x.lucked one⟩⟩
 
 /-- **After an improvement nobody needs its author**, where no two blocks have one hash: whoever has a proof for the old verifier, and the signatures of the new step, has one for the new by the programs of the move. -/
@@ -250,8 +253,8 @@ theorem ransom_eliminated (one : OneToOne I) (hl : Lawful I.alu) {id : Identity}
       (head (root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s))
         (root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)) ctx)
       inn out (single (tab I.H I.alu I.sg I.ex (seen s (root I.H I.alu I.sg I.ex a.com s) post ctx inn out g m) t.wit zeros)) zeros := by
-  have steps := ((he I.H I.alu I.sg I.ex hl).1 s hi).2.2.2
-  have translated := (either_iff.1 (steps post ctx inn out m took)).resolve_right (no_clash _ _ _ one _ _)
+  have translated := (paretoEquiv_eliminates_ransom hl he hi (post := post) (ctx := ctx) (inn := inn)
+    (out := out) (m := m) took).resolve_right (fun c => no_clash _ _ _ one _ _ (ClashAt.clash c.2))
   exact translated.1 g signed
 
 /-- **The holders' first move after a deferral, and the next step**, where no two blocks have one hash: the state behind the root held reads the same at every port in the new layout, and the step from there is within the floor; or a
@@ -270,16 +273,16 @@ theorem pending_step_kept (one : OneToOne I) (hl : Lawful I.alu) {id : Identity}
             new.rounds noMsgs zeros msgs' chals')) ∨
       Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex old.com s) mid) zeros zeros) (num mg.bound)
         (moveGoal I old new s mid) mg.rounds noMsgs zeros msgs chals := by
-  rcases pending_migration_step_sound hl ha lbl hc hi moved took with ⟨s₁, h1, h2, h3, h4 | c | l⟩ | c | l
+  rcases pending_migration_step_sound (empty_query_cover I one) hl ha lbl hc hi moved took with ⟨s₁, h1, h2, h3, h4 | c | l⟩ | c | l
   · exact .inl ⟨s₁, h1, h2, h3, .inl h4⟩
-  · exact absurd c (no_clash _ _ _ one _ _)
+  · obtain ⟨_, _, _, _, h, _⟩ := c.queried; exact h.elim
   · exact .inl ⟨s₁, h1, h2, h3, .inr l⟩
-  · exact absurd c (no_clash _ _ _ one _ _)
+  · obtain ⟨_, _, _, _, h, _⟩ := c.queried; exact h.elim
   · exact .inr l
 
 end
 
-#assert_std_axioms Lucked.none history_kept genealogy_kept ransom_eliminated pending_step_kept
+#assert_std_axioms Excused.lucked Lucked.none history_kept genealogy_kept ransom_eliminated pending_step_kept
 #assert_std_axioms run'_run run'_admits deferred_chain_sound defer_any_root deferred_way_out pending_migration_step_sound
   deferred_then_settled
 

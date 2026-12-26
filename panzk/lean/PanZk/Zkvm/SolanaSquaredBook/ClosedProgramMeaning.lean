@@ -19,7 +19,7 @@ program:
   admission is a theorem (`direct_admits`, `tree_admits`). No asset leaves the wallet and its key stays, but in a step that the holder of the key signed. The third is of an account that a panel of
   arbiters lets go, which is no cell with a guard key: what it says is in `CrossRootPanelSound`.
 * `replacements_keep_the_identity`, `an_improvement_needs_nobody`, `a_deferred_layout_is_kept`: what is proved of the verifiers of an account that are replaced (`AgileVerifierChain`, `AgileVerifierPending`), with this hash. The
-  excuse that a block has a second preimage is then `Broken`: two blocks among those that were asked.
+  excuse that a block has a second preimage is then `Clash` on two distinct blocks among those that were asked.
 
 `ClosedProgramKey.program_is_not_one` says of the key that nobody signs for such an account as for a key of one.
 
@@ -39,21 +39,55 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked}
 
-/-- **The book's hash has no two pairs of numbers with one value**, unless two asked blocks have one digest. -/
-theorem bookH_inj (nb : ¬ Broken H Q) {a b a' b' : Nat} (h : bookH H Q a b = bookH H Q a' b') : a = a' ∧ b = b' := by
+/-- A pair queried in the book, as seen by the verifier interpreter. -/
+def queriedWords (Q : Asked) (x y : Nat) : Prop :=
+  x < 2 ^ 256 ∧ y < 2 ^ 256 ∧ Q (cellOf x) (cellOf y)
+
+/-- Distinct inputs with one digest must both have been queried by this run.
+The fallback encoding is disjoint from the range of machine digests. -/
+theorem book_query_cover (H : Comp) (Q : Asked) :
+    AgileVerifier.QueryCover (bookInterp H Q) (queriedWords Q) := by
+  intro a b a' b' h
+  change bookH H Q a b = bookH H Q a' b' at h
   unfold bookH at h
   split at h <;> split at h
   · rename_i p p'
-    obtain ⟨e₁, e₂⟩ := block_inj nb p.2.2 p'.2.2 (nat_inj h)
-    exact ⟨(nat_cellOf p.1).symm.trans ((congrArg Dg.nat e₁).trans (nat_cellOf p'.1)),
-      (nat_cellOf p.2.1).symm.trans ((congrArg Dg.nat e₂).trans (nat_cellOf p'.2.1))⟩
+    exact .inr ⟨p, p'⟩
   · have lt := Dg.nat_lt_two_pow (H (cellOf a) (cellOf b))
     rw [h] at lt
     exact absurd lt (Nat.not_lt.2 (Nat.le_add_right _ _))
   · have lt := Dg.nat_lt_two_pow (H (cellOf a') (cellOf b'))
     rw [← h] at lt
     exact absurd lt (Nat.not_lt.2 (Nat.le_add_right _ _))
-  · exact AgileVerifier.hashInj_inj (Nat.add_left_cancel h)
+  · exact .inl (AgileVerifier.hashInj_inj (Nat.add_left_cancel h))
+
+/-- A recorded collision survives decoding into machine words, with the two
+distinct inputs and both query receipts. -/
+theorem book_queried_clash (bad : AgileVerifier.QueriedClash (bookInterp H Q) (queriedWords Q)) :
+    Clash H Q := by
+  obtain ⟨a, b, x, y, u, v, ne, h⟩ := bad
+  change bookH H Q a b = bookH H Q x y at h
+  unfold queriedWords at u v
+  unfold bookH at h
+  rw [if_pos u, if_pos v] at h
+  refine ⟨cellOf a, cellOf b, cellOf x, cellOf y, u.2.2, v.2.2, ?_, nat_inj h⟩
+  intro same
+  obtain ⟨e₁, e₂⟩ := Prod.mk.inj same
+  apply ne
+  exact Prod.ext ((nat_cellOf u.1).symm.trans ((congrArg Dg.nat e₁).trans (nat_cellOf v.1)))
+    ((nat_cellOf u.2.1).symm.trans ((congrArg Dg.nat e₂).trans (nat_cellOf v.2.1)))
+
+/-- No assumption on zero digests is needed for injectivity. -/
+theorem book_one_to_one_of_no_clash (clean : ¬ Clash H Q) : AgileVerifier.OneToOne (bookInterp H Q) := by
+  intro a b x y h
+  rcases book_query_cover H Q a b x y h with same | ⟨u, v⟩
+  · exact same
+  · apply Prod.mk.inj
+    exact Classical.byContradiction fun ne => clean (book_queried_clash ⟨a, b, x, y, u, v, ne, h⟩)
+
+/-- **The book's hash has no two pairs of numbers with one value**, unless two asked blocks have one digest. -/
+theorem bookH_inj (nb : ¬ Broken H Q) {a b a' b' : Nat} (h : bookH H Q a b = bookH H Q a' b') : a = a' ∧ b = b' :=
+  book_one_to_one_of_no_clash (H := H) (Q := Q) (fun c => nb (.inl c)) a b a' b' h
 
 /-- The tape of a step's statement is the machine's `head`. -/
 theorem tapeOf_head (pre post ctx : Nat) : tapeOf [pre, post, ctx] = AgileVerifier.head pre post ctx := by
@@ -130,13 +164,13 @@ digest; or a verifier of several rounds is among them, and a challenge that it d
 theorem replacements_keep_the_identity {id : Identity} {g : Impl} {s₀ : Nat → Nat} (admitted : Admits id g) {es : List Event} {c : Cell'} :
     let I := bookInterp H Q
     AgileVerifier.holds I.H I.alu I.sg I.ex g.inv s₀ → Run' I id ⟨g, g, AgileVerifier.root I.H I.alu I.sg I.ex g.com s₀⟩ es c → LobCost I g es →
-      Broken H Q ∨ (Admits id c.impl ∧
+      Clash H Q ∨ (Admits id c.impl ∧
         ((∃ s, c.root = AgileVerifier.root I.H I.alu I.sg I.ex c.written.com s ∧ AgileVerifier.holds I.H I.alu I.sg I.ex c.written.inv s ∧ Tracks I id g s₀ es c.written s) ∨
           (¬ OneMessage g es ∧ Lucked I id g s₀ es))) := by
   intro I h₀ run cost
-  by_cases nb : Broken H Q
+  by_cases nb : Clash H Q
   · exact .inl nb
-  · exact .inr (AgileVerifier.history_kept (book_one_to_one nb) AgileVerifier.alu64_lawful admitted h₀ run cost)
+  · exact .inr (AgileVerifier.history_kept (book_one_to_one_of_no_clash nb) AgileVerifier.alu64_lawful admitted h₀ run cost)
 
 /-- **After an improvement nobody needs its author.** Let `t` be the programs that were put in force with it. Whoever has a proof for the old verifier of a step, and the holders' signatures of the same step in the new layout (`Resigned`),
 has a proof for the new one by running them; or two of the blocks in `Q` have one digest. -/
@@ -148,12 +182,12 @@ theorem an_improvement_needs_nobody {id : Identity} {a b : Impl} {t : Translatio
     AgileVerifier.holds I.H I.alu I.sg I.ex a.inv s →
     AgileVerifier.Acc I.H I.alu I.sg I.ex a.code (AgileVerifier.vkOf I a.vk) (AgileVerifier.head old post ctx) inn out (AgileVerifier.single m) AgileVerifier.zeros →
     AgileVerifier.Resigned I.H I.alu I.sg I.ex id.ports a.view s (AgileVerifier.dig I.H id.ports ctx old post inn out) (AgileVerifier.dig I.H id.ports ctx new after inn out) g →
-      Broken H Q ∨ AgileVerifier.Acc I.H I.alu I.sg I.ex b.code (AgileVerifier.vkOf I b.vk) (AgileVerifier.head new after ctx) inn out
+      Clash H Q ∨ AgileVerifier.Acc I.H I.alu I.sg I.ex b.code (AgileVerifier.vkOf I b.vk) (AgileVerifier.head new after ctx) inn out
         (AgileVerifier.single (AgileVerifier.tab I.H I.alu I.sg I.ex (AgileVerifier.seen s old post ctx inn out g m) t.wit AgileVerifier.zeros)) AgileVerifier.zeros := by
   intro I old new after hi took signed
-  by_cases nb : Broken H Q
+  by_cases nb : Clash H Q
   · exact .inl nb
-  · exact .inr (AgileVerifier.ransom_eliminated (book_one_to_one nb) AgileVerifier.alu64_lawful same hi took g signed)
+  · exact .inr (AgileVerifier.ransom_eliminated (book_one_to_one_of_no_clash nb) AgileVerifier.alu64_lawful same hi took g signed)
 
 /-- **The holders move the root to a layout that was deferred, and step**: when both verifiers take one message, the root that they move it to opens to a state that reads at every port as the old one does, and the step from there is within the
 floor; or two of the blocks in `Q` have one digest. -/
@@ -163,16 +197,17 @@ theorem a_deferred_layout_is_kept {id : Identity} {old new : Impl} {mg : Mig} (a
     AgileVerifier.Holds I.H I.alu I.sg I.ex (AgileVerifier.vkOf I new.vk) new.labels → AgileVerifier.holds I.H I.alu I.sg I.ex old.inv s →
     Took I mg.code mg.vk mg.rounds (AgileVerifier.pair (AgileVerifier.root I.H I.alu I.sg I.ex old.com s) mid) AgileVerifier.zeros AgileVerifier.zeros msgs chals →
     Took I new.code new.vk new.rounds (AgileVerifier.head mid post ctx) inn out msgs' chals' →
-      Broken H Q ∨ ∃ s₁ s₂, mid = AgileVerifier.root I.H I.alu I.sg I.ex new.com s₁ ∧ AgileVerifier.holds I.H I.alu I.sg I.ex new.inv s₁ ∧
+      Clash H Q ∨ ∃ s₁ s₂, mid = AgileVerifier.root I.H I.alu I.sg I.ex new.com s₁ ∧ AgileVerifier.holds I.H I.alu I.sg I.ex new.inv s₁ ∧
         (∀ i, AgileVerifier.look I.H I.alu I.sg I.ex old.view s i = AgileVerifier.look I.H I.alu I.sg I.ex new.view s₁ i) ∧
         post = AgileVerifier.root I.H I.alu I.sg I.ex new.com s₂ ∧ AgileVerifier.holds I.H I.alu I.sg I.ex new.inv s₂ ∧
         AgileVerifier.Floor I.H I.alu I.sg I.ex id.ports new.view (AgileVerifier.dig I.H id.ports ctx mid post inn out) s₁ s₂ inn out := by
   intro I lbl hi moved took
-  by_cases nb : Broken H Q
-  · exact .inl nb
-  rcases AgileVerifier.pending_step_kept (book_one_to_one nb) AgileVerifier.alu64_lawful admitted lbl carries hi moved took with ⟨s₁, h1, h2, h3, ⟨s₂, h4, h5, h6⟩ | l⟩ | l
+  rcases AgileVerifier.pending_migration_step_sound (book_query_cover H Q) AgileVerifier.alu64_lawful admitted lbl carries hi moved took with
+    ⟨s₁, h1, h2, h3, ⟨s₂, h4, h5, h6⟩ | c | l⟩ | c | l
   · exact .inr ⟨s₁, s₂, h1, h2, h3, h4, h5, h6⟩
+  · exact .inl (book_queried_clash c.queried)
   · rw [one] at l; exact l.elim
+  · exact .inl (book_queried_clash c.queried)
   · rw [one'] at l; exact l.elim
 
 /-- The wallet accepts a deferral at the original chain root. On the guard's signature,
@@ -193,6 +228,7 @@ example (s₀ : Nat → Nat) (ctx : Nat) (signed : AgileVerifier.Signed (bookInt
 
 end
 
+#assert_std_axioms book_query_cover book_queried_clash book_one_to_one_of_no_clash
 #assert_std_axioms bookH_inj tapeOf_head Ran.kept wallet_kept replacements_keep_the_identity an_improvement_needs_nobody a_deferred_layout_is_kept
 
 end PanZk.Zkvm.SolanaSquared.Book

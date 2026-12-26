@@ -27,7 +27,7 @@ theorem entries_shut : AllShut entries := by decide +kernel
 theorem entries_structs : ∀ ci ∈ entries, isStruct ci = true → ci.name = iAnd ∨ ci.name = iExists ∨ ci.name = iTrue := by decide +kernel
 
 /-- The declarations before the prelude's, newest first. -/
-def own : List ConstInfo := entries.take 99
+def own : List ConstInfo := entries.take 100
 
 theorem own_ok (hN : 0 < N) : AllOk (vals M) own :=
   ⟨ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_paretoEquiv,      -- iParetoEquiv
@@ -35,6 +35,7 @@ theorem own_ok (hN : 0 < N) : AllOk (vals M) own :=
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_landed,           -- iLanded
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_seen,             -- iSeen
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_resigned hN,      -- iResigned
+   ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_clashAt hN,       -- iClashAt
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_migrates,         -- iMigrates
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_carried,          -- iCarried
    ok_defn _ rfl (fun _ _ => by den) fun _ _ => d_pair,             -- iPair

@@ -125,11 +125,12 @@ set_option autoImplicit false
 @[match_pattern] abbrev iPair : Nat := 117
 @[match_pattern] abbrev iCarried : Nat := 118
 @[match_pattern] abbrev iMigrates : Nat := 119
-@[match_pattern] abbrev iResigned : Nat := 120
-@[match_pattern] abbrev iSeen : Nat := 121
-@[match_pattern] abbrev iLanded : Nat := 122
-@[match_pattern] abbrev iFollows : Nat := 123
-@[match_pattern] abbrev iParetoEquiv : Nat := 124
+@[match_pattern] abbrev iClashAt : Nat := 120
+@[match_pattern] abbrev iResigned : Nat := 121
+@[match_pattern] abbrev iSeen : Nat := 122
+@[match_pattern] abbrev iLanded : Nat := 123
+@[match_pattern] abbrev iFollows : Nat := 124
+@[match_pattern] abbrev iParetoEquiv : Nat := 125
 
 /-! ## Declarations -/
 
@@ -434,6 +435,19 @@ def migratesBody : Expr := L (k iCode) (L (k iTms) (L (k iNat) (L (k iBits) (L (
   iNat) (k iNat))) (L (Pi (k iNat) (k iNat)) (k iAcc ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (v 6) ⬝ (v 19) ⬝ (k iLook ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (v 6) ⬝ (v 18) ⬝
   (k iZeros)) ⬝ (k iPair ⬝ (k iRoot ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (v 6) ⬝ (v 15) ⬝ (v 4)) ⬝ (v 2)) ⬝ (k iZeros) ⬝ (k iZeros) ⬝ (v 1) ⬝ (v 0)))) ⬝ (v 15)
   ⬝ (k iNoMsgs) ⬝ (k iZeros)))))))))))))))))))))
+def clashAtBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
+  (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iTm) (L (Pi (k iNat) (k iNat)) (L
+  (Pi (k iNat) (k iNat)) (.const iTmRec [(.succ .zero)] ⬝ (L (k iTm) propS) ⬝ (L (k iBits) (k iAbsurd)) ⬝ (L (k iNat) (k iAbsurd)) ⬝ (L (k iTm) (L
+  (k iTm) (L propS (L propS (k iEither ⬝ (v 1) ⬝ (v 0)))))) ⬝ (L (k iTm) (L (k iTm) (L propS (L propS (k iEither ⬝ (v 1) ⬝ (k iEither ⬝ (v 0) ⬝ (k
+  iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 10 ⬝ (k iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k iOwn ⬝ (v 5)) ⬝ (v 3) ⬝ (k iZeros)) ⬝ (k
+  iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k iOwn ⬝ (v 5)) ⬝ (v 2) ⬝ (k iZeros))) ⬝ (v 10 ⬝ (k iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k iOwn ⬝ (v
+  4)) ⬝ (v 3) ⬝ (k iZeros)) ⬝ (k iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k iOwn ⬝ (v 4)) ⬝ (v 2) ⬝ (k iZeros)))) ⬝ (Pi (.const iEq [(.succ .zero)]
+  ⬝ (k iNat) ⬝ (k iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k iOwn ⬝ (v 5)) ⬝ (v 3) ⬝ (k iZeros)) ⬝ (k iVal ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 7) ⬝ (k
+  iOwn ⬝ (v 4)) ⬝ (v 3) ⬝ (k iZeros))) (Pi (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iVal ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (k iOwn ⬝ (v 6)) ⬝
+  (v 3) ⬝ (k iZeros)) ⬝ (k iVal ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (k iOwn ⬝ (v 5)) ⬝ (v 3) ⬝ (k iZeros))) (k iAbsurd)))))))))) ⬝ (L (k iTm) (L (k
+  iTm) (L propS (L propS (k iEither ⬝ (v 1) ⬝ (v 0)))))) ⬝ (L (k iTm) (L (k iTm) (L propS (L propS (k iEither ⬝ (v 1) ⬝ (v 0)))))) ⬝ (L (k iBits) (L
+  (k iTm) (L (k iTm) (L propS (L propS (k iEither ⬝ (v 1) ⬝ (v 0))))))) ⬝ (L (k iTm) (L (k iTm) (L (k iTm) (L (k iTm) (L propS (L propS (L propS (L
+  propS (k iEither ⬝ (v 3) ⬝ (k iEither ⬝ (v 2) ⬝ (k iEither ⬝ (v 1) ⬝ (v 0)))))))))))) ⬝ (L (k iNat) (k iAbsurd)) ⬝ (v 2))))))))
 def resignedBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iTms) (L (Pi (k
   iNat) (k iNat)) (L (k iNat) (L (k iNat) (L (Pi (k iNat) (k iNat)) (Pi (k iNat) (.const iNatRec [(.succ .zero)] ⬝ (L (k iNat) propS) ⬝ (k iTrue) ⬝
@@ -456,44 +470,51 @@ def landedBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) 
 def followsBody : Expr := L (Pi (k iNat) (Pi (k iNat) (k iNat))) (L (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (L (Pi (k iNat) (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat))))) (L (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (L (k iPorts) (L (k iCode) (L (Pi (k
   iNat) (k iNat)) (L (k iTm) (L (k iTms) (L (k iFm) (L (k iCode) (L (Pi (k iNat) (k iNat)) (L (k iTm) (L (k iTms) (L (k iFm) (L (k iTms) (L (k iTms)
-  (L (k iTms) (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (v 9) ⬝ (v 0)) (k iAnd ⬝ (k iInvHolds ⬝ (v 19) ⬝ (v
-  18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 5) ⬝ (k iLook ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 4) ⬝ (v 1))) ⬝ (k iAnd ⬝ (Pi (k iNat) (.const iEq [(.succ
-  .zero)] ⬝ (k iNat) ⬝ (k iLook ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 12) ⬝ (v 2) ⬝ (v 0)) ⬝ (k iLook ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 7)
-  ⬝ (k iLook ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 5) ⬝ (v 2)) ⬝ (v 0)))) ⬝ (k iAnd ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 20) ⬝ (v
-  19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 11) ⬝ (v 0)) (Pi (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 14) ⬝ (v
-  1)) ⬝ (k iRoot ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 14) ⬝ (v 3))) (k iEither ⬝ (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝
-  (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 10) ⬝ (k iLook ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 7) ⬝ (v 2))) ⬝ (k iRoot ⬝ (v 22) ⬝ (v 21) ⬝ (v 20)
-  ⬝ (v 19) ⬝ (v 10) ⬝ (k iLook ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 7) ⬝ (v 4)))) ⬝ (Pi (k iNat) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k
-  iLook ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 15) ⬝ (v 3) ⬝ (v 0)) ⬝ (k iLook ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 15) ⬝ (v 5) ⬝ (v 0))))) ⬝
-  (k iClash ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 15) ⬝ (v 4)))))) ⬝ (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k
-  iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (k iAcc ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 19) ⬝ (v 18) ⬝ (k iHead ⬝ (k iRoot ⬝ (v 24) ⬝ (v 23) ⬝ (v
-  22) ⬝ (v 21) ⬝ (v 17) ⬝ (v 6)) ⬝ (v 4) ⬝ (v 3)) ⬝ (v 2) ⬝ (v 1) ⬝ (k iSingle ⬝ (v 0)) ⬝ (k iZeros)) (k iEither ⬝ (k iAnd ⬝ (Pi (Pi (k iNat) (k
-  iNat)) (Pi (k iResigned ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 18) ⬝ (v 8) ⬝ (k iDig ⬝ (v 26) ⬝ (v 22) ⬝ (v 5) ⬝ (k iRoot ⬝ (v 26) ⬝ (v
-  25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 8)) ⬝ (v 6) ⬝ (v 4) ⬝ (v 3)) ⬝ (k iDig ⬝ (v 26) ⬝ (v 22) ⬝ (v 5) ⬝ (k iRoot ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v
-  23) ⬝ (v 14) ⬝ (k iLook ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 11) ⬝ (v 8))) ⬝ (k iRoot ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 14) ⬝ (k
-  iLanded ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 10) ⬝ (v 8) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2))) ⬝ (v 4) ⬝ (v 3)) ⬝ (v 0)) (k iAcc
-  ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 17) ⬝ (v 16) ⬝ (k iHead ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 15) ⬝ (k iLook ⬝ (v 27) ⬝ (v
-  26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 12) ⬝ (v 9))) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 15) ⬝ (k iLanded ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24)
-  ⬝ (v 20) ⬝ (v 11) ⬝ (v 9) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3))) ⬝ (v 6)) ⬝ (v 5) ⬝ (v 4) ⬝ (k iSingle ⬝ (k iTab ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝
-  (v 24) ⬝ (k iSeen ⬝ (v 9) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 20) ⬝ (v 9)) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 3)) ⬝ (v
-  10) ⬝ (k iZeros))) ⬝ (k iZeros)))) ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 6) ⬝ (k iRoot ⬝ (v 26) ⬝ (v 25) ⬝
-  (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 0))) (k iEither ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 15) ⬝
-  (k iLanded ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 20) ⬝ (v 11) ⬝ (v 9) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3))) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝
-  (v 25) ⬝ (v 24) ⬝ (v 15) ⬝ (k iLook ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 12) ⬝ (v 1)))) ⬝ (k iClash ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v
-  20) ⬝ (v 1)))))) ⬝ (k iClash ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 18) ⬝ (v 7)))))))))))))))))))))))))))))))
+  (L (k iTms) (L (k iTms) (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 10) ⬝ (v 0)) (k iAnd ⬝ (k iInvHolds ⬝
+  (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 6) ⬝ (k iLook ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 17) ⬝ (v 5) ⬝ (v 1))) ⬝ (k iAnd ⬝ (Pi (k iNat) (.const iEq
+  [(.succ .zero)] ⬝ (k iNat) ⬝ (k iLook ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 13) ⬝ (v 2) ⬝ (v 0)) ⬝ (k iLook ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18)
+  ⬝ (v 8) ⬝ (k iLook ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 6) ⬝ (v 2)) ⬝ (v 0)))) ⬝ (k iAnd ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v
+  21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 18) ⬝ (v 12) ⬝ (v 0)) (Pi (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v
+  15) ⬝ (v 1)) ⬝ (k iRoot ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 19) ⬝ (v 15) ⬝ (v 3))) (k iEither ⬝ (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k
+  iRoot ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 11) ⬝ (k iLook ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 8) ⬝ (v 2))) ⬝ (k iRoot ⬝ (v 23) ⬝ (v 22) ⬝
+  (v 21) ⬝ (v 20) ⬝ (v 11) ⬝ (k iLook ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 8) ⬝ (v 4)))) ⬝ (Pi (k iNat) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝
+  (k iLook ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 16) ⬝ (v 3) ⬝ (v 0)) ⬝ (k iLook ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 16) ⬝ (v 5) ⬝ (v 0)))))
+  ⬝ (k iClashAt ⬝ (v 23) ⬝ (v 22) ⬝ (v 21) ⬝ (v 20) ⬝ (v 16) ⬝ (v 4) ⬝ (v 2)))))) ⬝ (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k
+  iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (k iAcc ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 20) ⬝ (v 19) ⬝ (k iHead ⬝ (k iRoot ⬝ (v 25) ⬝ (v
+  24) ⬝ (v 23) ⬝ (v 22) ⬝ (v 18) ⬝ (v 6)) ⬝ (v 4) ⬝ (v 3)) ⬝ (v 2) ⬝ (v 1) ⬝ (k iSingle ⬝ (v 0)) ⬝ (k iZeros)) (k iEither ⬝ (k iAnd ⬝ (Pi (Pi (k
+  iNat) (k iNat)) (Pi (k iResigned ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 8) ⬝ (k iDig ⬝ (v 27) ⬝ (v 23) ⬝ (v 5) ⬝ (k iRoot ⬝ (v
+  27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 20) ⬝ (v 8)) ⬝ (v 6) ⬝ (v 4) ⬝ (v 3)) ⬝ (k iDig ⬝ (v 27) ⬝ (v 23) ⬝ (v 5) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v
+  25) ⬝ (v 24) ⬝ (v 15) ⬝ (k iLook ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 12) ⬝ (v 8))) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 15) ⬝
+  (k iLanded ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 20) ⬝ (v 11) ⬝ (v 8) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2))) ⬝ (v 4) ⬝ (v 3)) ⬝ (v 0)) (k
+  iAcc ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 18) ⬝ (v 17) ⬝ (k iHead ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 16) ⬝ (k iLook ⬝ (v 28)
+  ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 13) ⬝ (v 9))) ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 16) ⬝ (k iLanded ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v
+  25) ⬝ (v 21) ⬝ (v 12) ⬝ (v 9) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3))) ⬝ (v 6)) ⬝ (v 5) ⬝ (v 4) ⬝ (k iSingle ⬝ (k iTab ⬝ (v 28) ⬝ (v 27) ⬝ (v 26)
+  ⬝ (v 25) ⬝ (k iSeen ⬝ (v 9) ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 21) ⬝ (v 9)) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 1) ⬝ (v 3)) ⬝ (v
+  11) ⬝ (k iZeros))) ⬝ (k iZeros)))) ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (v 6) ⬝ (k iRoot ⬝ (v 27) ⬝ (v 26) ⬝
+  (v 25) ⬝ (v 24) ⬝ (v 20) ⬝ (v 0))) (k iEither ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 16) ⬝
+  (k iLanded ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 21) ⬝ (v 12) ⬝ (v 9) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3))) ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝
+  (v 26) ⬝ (v 25) ⬝ (v 16) ⬝ (k iLook ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 13) ⬝ (v 1)))) ⬝ (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝
+  (v 7) ⬝ (k iRoot ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 21) ⬝ (k iLanded ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 21) ⬝ (v 10) ⬝ (v 9) ⬝ (v 7) ⬝
+  (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3)))) ⬝ (k iClashAt ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v 25) ⬝ (v 21) ⬝ (v 1) ⬝ (k iLanded ⬝ (v 28) ⬝ (v 27) ⬝ (v 26) ⬝ (v
+  25) ⬝ (v 21) ⬝ (v 10) ⬝ (v 9) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3)))))))) ⬝ (k iAnd ⬝ (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v
+  26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (k iLanded ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 8) ⬝ (v 7) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2)
+  ⬝ (k iPush ⬝ (k iNatZero) ⬝ (k iPush ⬝ (k iNatZero) ⬝ (k iPush ⬝ (k iNatZero) ⬝ (v 1)))))) ⬝ (k iRoot ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19)
+  ⬝ (v 7))) ⬝ (k iClashAt ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 7) ⬝ (k iLanded ⬝ (v 26) ⬝ (v 25) ⬝ (v 24) ⬝ (v 23) ⬝ (v 19) ⬝ (v 8) ⬝
+  (v 7) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (k iPush ⬝ (k iNatZero) ⬝ (k iPush ⬝ (k iNatZero) ⬝ (k iPush ⬝ (k iNatZero) ⬝ (v
+  1)))))))))))))))))))))))))))))))))))))
 def paretoEquivBody : Expr := L (k iPorts) (L (k iCode) (L (k iTms) (L (k iTm) (L (k iTms) (L (k iFm) (L (k iCode) (L (k iTms) (L (k iTm) (L (k
   iTms) (L (k iFm) (L (k iTms) (L (k iTms) (L (k iTms) (L (k iTms) (L (k iTms) (L (k iTms) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat)
   (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi
   (k iNat) (k iNat))) (k iNat))) (Pi (k iLawful ⬝ (v 2)) (k iAnd ⬝ (k iFollows ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 21) ⬝ (v 20) ⬝ (k iLook ⬝ (v 4)
   ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 19) ⬝ (k iZeros)) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 15) ⬝ (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 14) ⬝ (k
-  iZeros)) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8)) ⬝ (k iAnd ⬝ (k iFollows ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 21) ⬝ (v 15) ⬝ (k iLook
-  ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 14) ⬝ (k iZeros)) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 20) ⬝ (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 19) ⬝
-  (k iZeros)) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5)) ⬝ (k iAnd ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝
-  (v 2) ⬝ (v 17) ⬝ (v 0)) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 20) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v
-  4) ⬝ (v 3) ⬝ (v 9) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 12) ⬝ (v 1)))) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 20) ⬝ (v 1)))))
-  ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 12) ⬝ (v 0)) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot
-  ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 15) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 12) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 9) ⬝
-  (v 1)))) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 15) ⬝ (v 1)))))))))))))))))))))))))))))
+  iZeros)) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 10) ⬝ (v 9) ⬝ (v 8) ⬝ (v 6)) ⬝ (k iAnd ⬝ (k iFollows ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 21) ⬝ (v 15) ⬝
+  (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝ (v 14) ⬝ (k iZeros)) ⬝ (v 13) ⬝ (v 12) ⬝ (v 11) ⬝ (v 20) ⬝ (k iLook ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 1) ⬝
+  (v 19) ⬝ (k iZeros)) ⬝ (v 18) ⬝ (v 17) ⬝ (v 16) ⬝ (v 7) ⬝ (v 6) ⬝ (v 5) ⬝ (v 9)) ⬝ (k iAnd ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 5) ⬝
+  (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 17) ⬝ (v 0)) (.const iEq [(.succ .zero)] ⬝ (k iNat) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 20) ⬝ (k iLook ⬝ (v
+  6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 9) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 12) ⬝ (v 1)))) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v
+  20) ⬝ (v 1))))) ⬝ (Pi (Pi (k iNat) (k iNat)) (Pi (k iInvHolds ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 2) ⬝ (v 12) ⬝ (v 0)) (.const iEq [(.succ .zero)] ⬝ (k
+  iNat) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 15) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 12) ⬝ (k iLook ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝
+  (v 3) ⬝ (v 9) ⬝ (v 1)))) ⬝ (k iRoot ⬝ (v 6) ⬝ (v 5) ⬝ (v 4) ⬝ (v 3) ⬝ (v 15) ⬝ (v 1)))))))))))))))))))))))))))))
 
 /-- The declarations, newest first. -/
 def entries : List ConstInfo :=
@@ -502,7 +523,7 @@ def entries : List ConstInfo :=
    ⟨iFollows, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
      (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iPorts) (Pi (k iCode) (Pi (Pi (k
      iNat) (k iNat)) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm) (Pi (k iCode) (Pi (Pi (k iNat) (k iNat)) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm) (Pi (k iTms)
-     (Pi (k iTms) (Pi (k iTms) propS)))))))))))))))))), .defn followsBody⟩,
+     (Pi (k iTms) (Pi (k iTms) (Pi (k iTms) propS))))))))))))))))))), .defn followsBody⟩,
    ⟨iLanded, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
      (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iTm) (Pi (k iTms) (Pi (Pi (k
      iNat) (k iNat)) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (Pi (k iNat) (k iNat)) (Pi (k iNat) (k
@@ -512,6 +533,9 @@ def entries : List ConstInfo :=
    ⟨iResigned, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
      (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iPorts) (Pi (k iTms) (Pi (Pi (k
      iNat) (k iNat)) (Pi (k iNat) (Pi (k iNat) (Pi (Pi (k iNat) (k iNat)) propS)))))))))), .defn resignedBody⟩,
+   ⟨iClashAt, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi
+     (k iNat) (Pi (k iNat) (k iNat))))) (Pi (Pi (k iNat) (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (k iNat))) (Pi (k iTm) (Pi (Pi (k iNat) (k iNat))
+     (Pi (Pi (k iNat) (k iNat)) propS))))))), .defn clashAtBody⟩,
    ⟨iMigrates, [], (Pi (k iCode) (Pi (k iTms) (Pi (k iNat) (Pi (k iBits) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm) (Pi (k iTm) (Pi (k iTms) (Pi (k iFm)
      propS)))))))))), .defn migratesBody⟩,
    ⟨iCarried, [], (Pi (Pi (k iNat) (Pi (k iNat) (k iNat))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi (k iNat) (k iNat)))) (Pi (Pi (k iNat) (Pi (k iNat) (Pi

@@ -296,6 +296,7 @@ noncomputable def constVal (i : Nat) (ns : List Nat) : Pt M :=
   | iPair => lean M AgileVerifier.pair
   | iCarried => lean M AgileVerifier.Carried
   | iMigrates => lean M AgileVerifier.Migrates
+  | iClashAt => lean M AgileVerifier.ClashAt
   | iResigned => lean M AgileVerifier.Resigned
   | iSeen => lean M AgileVerifier.seen
   | iLanded => lean M AgileVerifier.landed

@@ -15,8 +15,8 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
   the one that does not check the assets' equations (`minting_verifier_refuted`), the one whose signature is
   not over the step (`leaky_auth_refuted`), an external verifier the identity does not permit
   (`unpermitted_label_refuted`), and a permitted one taken to stand for another program (`relabelled_refuted`).
-* `dig_binds`: two steps with one digest are one step (context, roots, flows), or a block the digest hashed has
-  a second preimage. So a signature on a digest is a signature of one step at one place in one history.
+* `dig_binds`: two steps with one digest are one step (context, roots, flows), or both computations hashed
+  different blocks to the same image. So a signature on a digest is a signature of one step at one place in one history.
 * `sound_located`: against a round-by-round sound verifier, an accepted transcript gives the property or
   names the round whose challenge was one of the few bad ones (`bad_few`). `lucky_count` counts: of the
   `R ^ n` ways to answer `n` queries, each with at most `b` bad answers whatever was answered before, at most
@@ -25,18 +25,18 @@ About the statements of `PanZk.ZkLean.AgileVerifier`, none of this exported:
 * `genealogy_chain_sound`: a cell's verifier, key and layout may be replaced any number of times, each
   replacement admitted for the one identity and carried by a checked change of layout. Whatever the chain of
   replacements, a state opens the root it ends with, reached from the first state by steps within the floor
-  of the identity's ports and by changes of layout that read the same at every port, or a second preimage
-  or a bad challenge is named at the step that used it. What is assumed is the labels of the verifiers in
-  the chain (`LobCost`), and nothing when they have none.
+  of the identity's ports and by changes of layout that read the same at every port, or a collision of two
+  recorded blocks or a bad challenge is named at the step that used it. The interpreter must separate
+  all unrecorded blocks (`QueryCover`), and each verifier must meet its labels (`LobCost`).
 * A replacement is one of two things. An `upgrade` is signed by the holder of every key, and is carried by a
   verifier of the change of layout. An `improve` is signed by nobody: it comes with programs that take every
   state and every proof of the verifier in force to the new one's, and back (`Equivalent`, which is
   `ParetoEquiv`). `existential_exit_ransom_counterexample` is why admission and a carried layout are not enough
   without a signature: the tree's verifier that also asks for two factors of a number is admitted whenever the
   number has two, and its layout is the tree's, yet every proof that it takes has the factors in it, and
-  nobody learns them from a certificate. `paretoEquiv_eliminates_ransom` computes the tree proof from
-  a chain proof and the holders' new signatures when the hash is injective. In general the forward
-  clause of `Follows` is conditional on re-signing and admits a clash. `pareto_lock_is_public`
+  nobody learns them from a certificate. `paretoEquiv_eliminates_ransom` translates proofs for any
+  equivalent pair after re-signing, with exceptions at the two decoded source openings.
+  `chain_tree_eliminates_ransom` specializes this to the wallet when the hash is injective. `pareto_lock_is_public`
   shows that an improvement to the verifier asking for the factors has them in its public programs.
 -/
 
@@ -488,6 +488,45 @@ theorem no_clash {H : Nat → Nat → Nat} (alu : Nat → Nat → Nat → Nat) (
   | sig k m r t ihk ihm ihr iht => exact fun h => h False ihk fun h' => h' False ihm fun h'' => h'' False ihr iht
   | ext k => exact fun h => absurd_iff.1 h
 
+/-- Forgetting the second tape leaves a second preimage at the same node.
+Used only when consuming the single-tape admission contract. -/
+theorem ClashAt.clash {H : Nat → Nat → Nat} {alu : Nat → Nat → Nat → Nat}
+    {sg : Nat → Nat → Nat → Nat → Nat} {ex : Nat → (Nat → Nat → Nat) → Nat}
+    {com : Tm} {s t : Nat → Nat} (h : ClashAt H alu sg ex com s t) :
+    Clash H alu sg ex com s := by
+  induction com with
+  | lit | reg | ext => exact h
+  | rd _ _ l r | add _ _ l r | mul _ _ l r | op _ _ _ l r =>
+    exact fun P a b => h P (fun x => a (l x)) (fun y => b (r y))
+  | hash _ _ l r =>
+    exact fun P a b => h P (fun x => a (l x)) fun y =>
+      b fun Q f g => y Q (fun z => f (r z)) (fun z => g ⟨_, _, z⟩)
+  | sig _ _ _ _ a b c d =>
+    exact fun P f g => h P (fun x => f (a x)) fun y =>
+      g fun Q i j => y Q (fun x => i (b x)) fun z =>
+        j fun R k l => z R (fun x => k (c x)) (fun x => l (d x))
+
+/-- Identical openings cannot exhibit a collision at any node. -/
+theorem no_self_clash (J : Interp) (com : Tm) (s : Nat → Nat) :
+    ¬ ClashAt J.H J.alu J.sg J.ex com s s := by
+  induction com with
+  | lit | reg | ext => exact fun h => absurd_iff.1 h
+  | rd _ _ l r | add _ _ l r | mul _ _ l r | op _ _ _ l r =>
+    exact fun h => h False l r
+  | hash _ _ l r =>
+    exact fun h => h False l fun h' => h' False r fun z => absurd_iff.1 (z.2 rfl rfl)
+  | sig _ _ _ _ a b c d =>
+    exact fun h => h False a fun h' => h' False b fun h'' => h'' False c d
+
+/-- Even an interpreter that maps every pair to zero cannot excuse two
+identical openings with an unrelated second preimage. -/
+#tooth unrelated_second_preimage_rejected :
+    let J : Interp := ⟨fun _ _ => 0, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩
+    let c := Tm.hash (.lit .nil) (.lit .nil)
+    Clash J.H J.alu J.sg J.ex c zeros ∧ ¬ ClashAt J.H J.alu J.sg J.ex c zeros zeros := by
+  intro J c
+  exact ⟨fun _ _ g => g fun _ _ k => k ⟨1, 0, rfl, fun e _ => e⟩, no_self_clash J c zeros⟩
+
 /-- Under a signature check that takes everything, every key's holder has signed. -/
 theorem authd_all (H : Nat → Nat → Nat) (alu : Nat → Nat → Nat → Nat) (ex : Nat → (Nat → Nat → Nat) → Nat) (p : Ports)
     (exit : Nat) (view : Tms) (d : Nat) (s : Nat → Nat) : Authd H alu (fun _ _ _ _ => 1) ex p exit view d s := by
@@ -633,52 +672,54 @@ noncomputable def digBlocks (H : Nat → Nat → Nat) (p : Ports) (ctx pre post 
   (ctx, H pre (H post (flows H p inn out))) :: (pre, H post (flows H p inn out)) :: (post, flows H p inn out) ::
     flowBlocks H p inn out
 
-/-- One of the blocks has a second preimage. -/
-def SecondOf (H : Nat → Nat → Nat) (l : List (Nat × Nat)) : Prop :=
-  ∃ blk ∈ l, ∃ a b, H blk.1 blk.2 = H a b ∧ (a, b) ≠ blk
+/-- The two digest computations each used one of these different blocks. -/
+def SecondOf (H : Nat → Nat → Nat) (l r : List (Nat × Nat)) : Prop :=
+  ∃ x ∈ l, ∃ y ∈ r, H x.1 x.2 = H y.1 y.2 ∧ x ≠ y
 
 theorem hnode (H : Nat → Nat → Nat) {a b a' b' : Nat} (e : H a b = H a' b') :
-    (a = a' ∧ b = b') ∨ ∃ x y, H a b = H x y ∧ (x, y) ≠ (a, b) := by
+    (a = a' ∧ b = b') ∨ (H a b = H a' b' ∧ (a, b) ≠ (a', b')) := by
   by_cases h : a = a' ∧ b = b'
   · exact .inl h
-  · exact .inr ⟨a', b', e, fun he => h ⟨(Prod.mk.inj he).1.symm, (Prod.mk.inj he).2.symm⟩⟩
+  · exact .inr ⟨e, fun he => h (Prod.mk.inj he)⟩
 
 theorem flows_binds (H : Nat → Nat → Nat) : ∀ (p : Ports) (inn out inn' out' : Nat → Nat),
     flows H p inn out = flows H p inn' out' →
-    (∀ i, i < portCount p → inn i = inn' i ∧ out i = out' i) ∨ SecondOf H (flowBlocks H p inn out)
+    (∀ i, i < portCount p → inn i = inn' i ∧ out i = out' i) ∨ SecondOf H (flowBlocks H p inn out) (flowBlocks H p inn' out')
   | .nil, _, _, _, _, _ => .inl fun _ hi => absurd hi (Nat.not_lt_zero _)
   | .cons _ _ r, inn, out, inn', out', h => by
     have e : H (inn 0) (H (out 0) (flows H r (shift inn) (shift out))) =
         H (inn' 0) (H (out' 0) (flows H r (shift inn') (shift out'))) := h
-    rcases hnode H e with ⟨e1, e2⟩ | ⟨x, y, hx, hne⟩
-    · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨x, y, hx, hne⟩
-      · rcases flows_binds H r (shift inn) (shift out) (shift inn') (shift out') e4 with hr | ⟨blk, hm, rest⟩
+    rcases hnode H e with ⟨e1, e2⟩ | ⟨hx, hne⟩
+    · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨hx, hne⟩
+      · rcases flows_binds H r (shift inn) (shift out) (shift inn') (shift out') e4 with hr | ⟨blk, hm, other, hn, rest⟩
         · refine .inl fun i hi => ?_
           cases i with
           | zero => exact ⟨e1, e3⟩
           | succ j => exact hr j (Nat.lt_of_succ_lt_succ hi)
-        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm), rest⟩
-      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self), x, y, hx, hne⟩
-    · exact .inr ⟨_, List.mem_cons_self, x, y, hx, hne⟩
+        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm),
+            other, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hn), rest⟩
+      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self), _, List.mem_cons_of_mem _ (List.mem_cons_self), hx, hne⟩
+    · exact .inr ⟨_, List.mem_cons_self, _, List.mem_cons_self, hx, hne⟩
 
 /-- **A signature on a step's digest is a signature of that step.** Two steps of a cell with one digest have
-one context, the same two roots and the same flows at every port, or a block that the first digest hashed
-has a second preimage. So under a hash without second preimages, what a holder signed is one step, of one
+one context, the same two roots and the same flows at every port, or the two digest computations used two
+different blocks with one image. So under a hash without second preimages, what a holder signed is one step, of one
 cell, at one place in its history. -/
 theorem dig_binds (H : Nat → Nat → Nat) (p : Ports) (ctx pre post ctx' pre' post' : Nat) (inn out inn' out' : Nat → Nat)
     (h : dig H p ctx pre post inn out = dig H p ctx' pre' post' inn' out') :
     (ctx = ctx' ∧ pre = pre' ∧ post = post' ∧ ∀ i, i < portCount p → inn i = inn' i ∧ out i = out' i) ∨
-      SecondOf H (digBlocks H p ctx pre post inn out) := by
+      SecondOf H (digBlocks H p ctx pre post inn out) (digBlocks H p ctx' pre' post' inn' out') := by
   have e : H ctx (H pre (H post (flows H p inn out))) = H ctx' (H pre' (H post' (flows H p inn' out'))) := h
-  rcases hnode H e with ⟨e1, e2⟩ | ⟨x, y, hx, hne⟩
-  · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨x, y, hx, hne⟩
-    · rcases hnode H e4 with ⟨e5, e6⟩ | ⟨x, y, hx, hne⟩
-      · rcases flows_binds H p inn out inn' out' e6 with hr | ⟨blk, hm, rest⟩
+  rcases hnode H e with ⟨e1, e2⟩ | ⟨hx, hne⟩
+  · rcases hnode H e2 with ⟨e3, e4⟩ | ⟨hx, hne⟩
+    · rcases hnode H e4 with ⟨e5, e6⟩ | ⟨hx, hne⟩
+      · rcases flows_binds H p inn out inn' out' e6 with hr | ⟨blk, hm, other, hn, rest⟩
         · exact .inl ⟨e1, e3, e5, hr⟩
-        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm)), rest⟩
-      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self), x, y, hx, hne⟩
-    · exact .inr ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, x, y, hx, hne⟩
-  · exact .inr ⟨_, List.mem_cons_self, x, y, hx, hne⟩
+        · exact .inr ⟨blk, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hm)),
+            other, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hn)), rest⟩
+      · exact .inr ⟨_, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self), _, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self), hx, hne⟩
+    · exact .inr ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, _, List.mem_cons_of_mem _ List.mem_cons_self, hx, hne⟩
+  · exact .inr ⟨_, List.mem_cons_self, _, List.mem_cons_self, hx, hne⟩
 
 /-! ## Round by round, located -/
 
@@ -955,22 +996,87 @@ def stepGoal (id : Identity) (im : Impl) (s : Nat → Nat) (post ctx : Nat) (inn
 def moveGoal (im new : Impl) (s : Nat → Nat) (post : Nat) : Prop :=
   Either (Carried I.H I.alu I.sg I.ex im.view new.com new.view new.inv s post) (Clash I.H I.alu I.sg I.ex im.com s)
 
-/-- **What excuses a run**, named where it happened: a second preimage of a block that the commitment of a
-state on the history hashed, or a challenge of an accepted transcript that was one of the few bad ones. -/
-inductive Excused (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event → Prop where
+/-- The interpreter uses the submitted hash on the recorded blocks and
+separates every other block. This says nothing about collisions inside Q.
+The closed book discharges it by its fallback encoding outside Q. -/
+def QueryCover (Q : Nat → Nat → Prop) : Prop :=
+  ∀ a b x y, I.H a b = I.H x y → (a = x ∧ b = y) ∨ (Q a b ∧ Q x y)
+
+/-- The run asked both distinct blocks, independently of the state chosen
+by a soundness or migration proof. -/
+def QueriedClash (Q : Nat → Nat → Prop) : Prop :=
+  ∃ a b x y, Q a b ∧ Q x y ∧ (a, b) ≠ (x, y) ∧ I.H a b = I.H x y
+
+/-- A one-to-one interpretation has no exceptional blocks at all. -/
+theorem empty_query_cover (inj : ∀ a b x y, I.H a b = I.H x y → a = x ∧ b = y) :
+    QueryCover I (fun _ _ => False) :=
+  fun _ _ _ _ e => .inl (inj _ _ _ _ e)
+
+/-- Follow the actual commitment syntax to the node where the first
+recorded input was hashed. Neither query can be supplied by a different run. -/
+def RecordedAt (Q : Nat → Nat → Prop) (s : Nat → Nat) : Tm → Prop :=
+  Tm.rec (motive := fun _ => Prop)
+    (fun _ => False) (fun _ => False) (fun _ _ p q => p ∨ q)
+    (fun a b p q => p ∨ q ∨
+      let u := val I.H I.alu I.sg I.ex (own s) a zeros
+      let v := val I.H I.alu I.sg I.ex (own s) b zeros
+      ∃ x y, Q u v ∧ Q x y ∧ (u, v) ≠ (x, y) ∧ I.H u v = I.H x y)
+    (fun _ _ p q => p ∨ q) (fun _ _ p q => p ∨ q) (fun _ _ _ p q => p ∨ q)
+    (fun _ _ _ _ p q r t => p ∨ q ∨ r ∨ t) (fun _ => False)
+
+/-- Extract both query receipts without losing the node at which the
+first input occurred. -/
+theorem recorded_of_clash {Q : Nat → Nat → Prop} (cover : QueryCover I Q)
+    {com : Tm} {s : Nat → Nat} (c : Clash I.H I.alu I.sg I.ex com s) : RecordedAt I Q s com := by
+  induction com with
+  | lit | reg | ext => exact absurd_iff.1 c
+  | rd _ _ l r | add _ _ l r | mul _ _ l r | op _ _ _ l r =>
+    exact c _ (fun z => Or.inl (l z)) (fun z => Or.inr (r z))
+  | sig _ _ _ _ a b d e =>
+    exact c _ (fun z => Or.inl (a z)) fun z => z _ (fun w => Or.inr (Or.inl (b w))) fun w =>
+      w _ (fun v => Or.inr (Or.inr (Or.inl (d v)))) (fun v => Or.inr (Or.inr (Or.inr (e v))))
+  | hash _ _ l r =>
+    refine c _ (fun z => Or.inl (l z)) fun z => z _ (fun w => Or.inr (Or.inl (r w))) ?_
+    rintro ⟨x, y, eq, ne⟩
+    rcases cover _ _ _ _ eq with same | pair
+    · exact (absurd_iff.1 (ne same.1 same.2)).elim
+    · refine Or.inr (Or.inr ⟨x, y, pair.1, pair.2, ?_, eq⟩)
+      intro same
+      exact absurd_iff.1 (ne (Prod.mk.inj same).1 (Prod.mk.inj same).2)
+
+variable {I} in
+/-- Both receipts belong to the fixed query set even if the commitment
+state was supplied by an earlier migration proof. -/
+theorem RecordedAt.queried {Q : Nat → Nat → Prop} {s : Nat → Nat} {com : Tm}
+    (h : RecordedAt I Q s com) : QueriedClash I Q := by
+  induction com with
+  | lit | reg | ext => exact False.elim h
+  | rd _ _ l r | add _ _ l r | mul _ _ l r | op _ _ _ l r => exact Or.elim h l r
+  | sig _ _ _ _ a b c d => exact Or.elim h a fun z => Or.elim z b fun w => Or.elim w c d
+  | hash _ _ l r =>
+    exact Or.elim h l fun z => Or.elim z r fun hit => ⟨_, _, hit⟩
+
+/-- A recorded collision requires two different queries. -/
+#tooth one_query_no_clash : ∀ (J : Interp) (a b : Nat),
+    ¬ QueriedClash J (fun x y => x = a ∧ y = b) := by
+  rintro J a b ⟨u, v, x, y, ⟨rfl, rfl⟩, ⟨rfl, rfl⟩, ne, _⟩
+  exact ne rfl
+
+/-- **What excuses a run**, named where it happened: a collision of two inputs in the recorded query set, or a challenge of an accepted transcript that was one of the few bad ones. -/
+inductive Excused (Q : Nat → Nat → Prop) (id : Identity) (g : Impl) (s₀ : Nat → Nat) : List Event → Prop where
   | clash {es : List Event} {im : Impl} {s : Nat → Nat} : Tracks I id g s₀ es im s →
-      Clash I.H I.alu I.sg I.ex im.com s → Excused id g s₀ es
+      RecordedAt I Q s im.com → Excused Q id g s₀ es
   | luckyStep {es : List Event} {im : Impl} {s : Nat → Nat} {post : Nat} {inn out : Nat → Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks I id g s₀ es im s →
       Lucky (accOf I im.code im.vk (head (root I.H I.alu I.sg I.ex im.com s) post es.length) inn out) (num im.bound)
         (stepGoal I id im s post es.length inn out) im.rounds noMsgs zeros msgs chals →
-      Excused id g s₀ (es ++ [.step post inn out msgs chals])
+      Excused Q id g s₀ (es ++ [.step post inn out msgs chals])
   | luckyUpgrade {es : List Event} {im new : Impl} {mg : Mig} {s : Nat → Nat} {post : Nat} {msgs : Nat → Nat → Nat}
       {chals : Nat → Nat} : Tracks I id g s₀ es im s →
       Lucky (accOf I mg.code mg.vk (pair (root I.H I.alu I.sg I.ex im.com s) post) zeros zeros) (num mg.bound)
         (moveGoal I im new s post) mg.rounds noMsgs zeros msgs chals →
-      Excused id g s₀ (es ++ [.upgrade new mg post msgs chals])
-  | later {es : List Event} (e : Event) : Excused id g s₀ es → Excused id g s₀ (es ++ [e])
+      Excused Q id g s₀ (es ++ [.upgrade new mg post msgs chals])
+  | later {es : List Event} (e : Event) : Excused Q id g s₀ es → Excused Q id g s₀ (es ++ [e])
 
 /-- **What a run assumes**: the labels of its first verifier and of every verifier it takes. With no label
 anywhere this is `True` twice. -/
@@ -993,14 +1099,14 @@ theorem run_admits {id : Identity} {g : Impl} {r₀ : Nat} (hg : Admits id g) {e
 /-- **Every chain of replacements keeps the identity.** From a first verifier admitted for the identity and a
 first state with its invariant: after any run, the verifier in force is admitted for the same identity, and
 a state with its invariant opens the root held and is reached from the first state by the history the
-identity allows; or the run is excused, at a named place. What is assumed is the labels (`LobCost`). -/
-theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g)
+identity allows; or the run is excused, at a named place. The hash interpreter separates unrecorded blocks and the labels hold (`LobCost`). -/
+theorem genealogy_chain_sound {Q : Nat → Nat → Prop} (cover : QueryCover I Q) (hl : Lawful I.alu) {id : Identity} {g : Impl} {s₀ : Nat → Nat} (hg : Admits id g)
     (h₀ : holds I.H I.alu I.sg I.ex g.inv s₀) {es : List Event} {c : Cell}
     (run : Run I id ⟨g, root I.H I.alu I.sg I.ex g.com s₀⟩ es c) (cost : LobCost I g es) :
     Admits id c.impl ∧
       ((∃ s, c.root = root I.H I.alu I.sg I.ex c.impl.com s ∧ holds I.H I.alu I.sg I.ex c.impl.inv s ∧
           Tracks I id g s₀ es c.impl s) ∨
-        Excused I id g s₀ es) := by
+        Excused I Q id g s₀ es) := by
   refine ⟨(run_admits hg run cost).1, ?_⟩
   induction run with
   | nil => exact Or.inl ⟨s₀, rfl, h₀, .nil⟩
@@ -1014,7 +1120,7 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
       rcases sound_located _ _ _ _ _ _ msgs chals snd took with p | l
       · rcases either_iff.1 p with ⟨s', hp, hf, hi'⟩ | cl
         · exact Or.inl ⟨s', hp, hi', .step tr hf⟩
-        · exact Or.inr (.later _ (.clash tr cl))
+        · exact Or.inr (.later _ (.clash tr (recorded_of_clash I cover cl)))
       · exact Or.inr (.luckyStep tr l)
     · exact Or.inr (.later _ ex)
   | @upgrade es c new mg post msgs chals shown ctx run' ha hc took _ _ ih =>
@@ -1025,7 +1131,7 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
       rcases sound_located _ _ _ _ _ _ msgs chals snd took with p | l
       · rcases either_iff.1 p with ⟨s', hp, hsame, hi'⟩ | cl
         · exact Or.inl ⟨s', hp, hi', .upgrade tr hsame⟩
-        · exact Or.inr (.later _ (.clash tr cl))
+        · exact Or.inr (.later _ (.clash tr (recorded_of_clash I cover cl)))
       · exact Or.inr (.luckyUpgrade tr l)
     · exact Or.inr (.later _ ex)
   | @improve es c new t shown run' ha he _ _ opens _ ih =>
@@ -1034,7 +1140,7 @@ theorem genealogy_chain_sound (hl : Lawful I.alu) {id : Identity} {g : Impl} {s�
     · obtain ⟨lands, same, bound, _⟩ := (he I.H I.alu I.sg I.ex hl).1 s hi
       rcases either_iff.1 (bound shown ‹_› (opens.symm.trans hr)) with ⟨e, _⟩ | cl
       · exact Or.inl ⟨_, e, lands, .improve tr same⟩
-      · exact Or.inr (.later _ (.clash tr cl))
+      · exact Or.inr (.later _ (.clash tr (recorded_of_clash I cover (ClashAt.clash cl))))
     · exact Or.inr (.later _ ex)
 
 /-! ### The way out, as the chain takes it -/
@@ -1288,10 +1394,37 @@ theorem existential_exit_ransom_counterexample (n : Bits) (x y : Nat) (hf : (x +
         Acc I.H I.alu I.sg I.ex (lockedImpl n).code vk hd inn out (single m) zeros → (m 8 + 2) * (m 9 + 2) = num n :=
   ⟨locked_admits n x y hf, stay_carries _ _ rfl rfl rfl, fun _ _ _ _ _ _ h => (locked_took h).2⟩
 
+/-- **A replacement cannot keep its proof private.** For arbitrary implementations and
+hash functions the specified program supplies the new proof, and its computed root
+agrees with every source post-opening. An exception must show a collision between
+that opening and the decoded message at the same commitment node. -/
+theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu) {id : Identity} {a b : Impl} {t : Translation}
+    (he : Equivalent id a b t) {s : Nat → Nat} (hi : holds I.H I.alu I.sg I.ex a.inv s) {post ctx : Nat} {inn out m : Nat → Nat}
+    (took : Acc I.H I.alu I.sg I.ex a.code (vkOf I a.vk) (head (root I.H I.alu I.sg I.ex a.com s) post ctx) inn out (single m) zeros) :
+    let old := root I.H I.alu I.sg I.ex a.com s
+    let new := root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s)
+    let after := root I.H I.alu I.sg I.ex b.com (landed I.H I.alu I.sg I.ex a.com t.nxt s post ctx inn out m)
+    let decodedPre := landed I.H I.alu I.sg I.ex a.com t.nxt' s post ctx inn out (push 0 (push 0 (push 0 m)))
+    let decodedPost := landed I.H I.alu I.sg I.ex a.com t.nxt' s post ctx inn out m
+    ((∀ g : Nat → Nat,
+        Resigned I.H I.alu I.sg I.ex id.ports a.view s (dig I.H id.ports ctx old post inn out)
+          (dig I.H id.ports ctx new after inn out) g →
+        Acc I.H I.alu I.sg I.ex b.code (vkOf I b.vk) (head new after ctx)
+          inn out (single (tab I.H I.alu I.sg I.ex (seen s old post ctx inn out g m) t.wit zeros)) zeros) ∧
+      (∀ s', post = root I.H I.alu I.sg I.ex a.com s' →
+        after = root I.H I.alu I.sg I.ex b.com (look I.H I.alu I.sg I.ex t.to s') ∨
+          (post = root I.H I.alu I.sg I.ex a.com decodedPost ∧ ClashAt I.H I.alu I.sg I.ex a.com s' decodedPost))) ∨
+      (root I.H I.alu I.sg I.ex a.com decodedPre = old ∧ ClashAt I.H I.alu I.sg I.ex a.com s decodedPre) := by
+  intro old new after decodedPre decodedPost
+  have steps := ((he I.H I.alu I.sg I.ex hl).1 s hi).2.2.2
+  rcases either_iff.1 (steps post ctx inn out m took) with ⟨acc, align⟩ | bad
+  · exact .inl ⟨acc, fun s' opened => either_iff.1 (align s' opened)⟩
+  · exact .inr bad
+
 /-- For the chain-to-tree improvement the holder can build the entire new proof from the
 old state, the accepted message and the two new signature words. For an injective hash
 the computed tree root agrees with every opening of the accepted chain post-state. -/
-theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu)
+theorem chain_tree_eliminates_ransom {I : Interp} (hl : Lawful I.alu)
     (hinj : ∀ a b a' b', I.H a b = I.H a' b' → a = a' ∧ b = b')
     (s : Nat → Nat) {post ctx : Nat} {inn out m : Nat → Nat}
     (took : Acc I.H I.alu I.sg I.ex directCode zeros
@@ -1306,11 +1439,11 @@ theorem paretoEquiv_eliminates_ransom {I : Interp} (hl : Lawful I.alu)
     Acc I.H I.alu I.sg I.ex treeCode zeros (head pre after ctx) inn out (single proof) zeros ∧
       ∀ s', post = root I.H I.alu I.sg I.ex chainCom s' → after = I.H (I.H (s' 0) (s' 1)) (s' 2) := by
   intro pre after proof signed
-  have steps := ((chain_tree_equivalent I.H I.alu I.sg I.ex hl).1 s trivial).2.2.2
-  rcases either_iff.1 (steps post ctx inn out m took) with ⟨accept, aligned⟩ | clash
+  rcases paretoEquiv_eliminates_ransom (I := I) hl chain_tree_equivalent (s := s) trivial (post := post) (ctx := ctx)
+      (inn := inn) (out := out) (m := m) took with ⟨accept, aligned⟩ | clash
   · refine ⟨accept g signed, fun s' opened => ?_⟩
-    exact (either_iff.1 (aligned s' opened)).resolve_right (no_clash _ _ _ hinj _ _)
-  · exact (no_clash _ _ _ hinj _ _ clash).elim
+    exact (aligned s' opened).resolve_right (fun c => no_clash _ _ _ hinj _ _ (ClashAt.clash c.2))
+  · exact (no_clash _ _ _ hinj _ _ (ClashAt.clash clash.2)).elim
 
 /-- **An improvement to the verifier that asks for the factors has them in the open.** Whatever programs show the
 tree's verifier and that one `Equivalent`, the program `wit` among them, run on the step of the empty wallet in
@@ -1328,7 +1461,7 @@ theorem pareto_lock_is_public (n : Bits) (t : Translation) (he : Equivalent wall
   have steps := ((he hashInj alu64 (fun _ _ _ _ => 0) (fun _ _ => 0) alu64_lawful).1 zeros trivial).2.2.2
   rcases either_iff.1 (steps (hashInj (hashInj 0 0) 0) 0 zeros zeros zeros took) with ⟨h, _⟩ | c
   · exact (locked_took (I := ⟨hashInj, alu64, fun _ _ _ _ => 0, fun _ _ => 0⟩) (h zeros (resigned_unsigned _ _ _ _ _ _ _ _ _))).2
-  · exact (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ c).elim
+  · exact (no_clash _ _ _ (fun _ _ _ _ => hashInj_inj) _ _ (ClashAt.clash c.2)).elim
 
 /-- An always-accepting one-round verifier takes a mint of five from an empty wallet.
 The exact transcript fails the step goal and loses soundness at its only challenge. -/
@@ -1342,7 +1475,7 @@ The exact transcript fails the step goal and loses soundness at its only challen
       ¬ goal ∧
       Lucky (accOf I0 g1.code g1.vk hd zeros zeros) (num g1.bound)
         goal g1.rounds noMsgs zeros noMsgs zeros ∧
-      Excused I0 wallet g1 zeros [.step post zeros zeros noMsgs zeros] := by
+      Excused I0 (fun _ _ => False) wallet g1 zeros [.step post zeros zeros noMsgs zeros] := by
   intro I0 g1 post hd goal
   have invalid : ¬ goal := by
     intro sg
@@ -1355,10 +1488,10 @@ The exact transcript fails the step goal and loses soundness at its only challen
       goal g1.rounds noMsgs zeros noMsgs zeros := .inl fun hs => invalid (hs zeros trivial)
   exact ⟨trivial, invalid, lucky, .luckyStep (es := []) .nil lucky⟩
 
-#assert_std_axioms alu64_lawful no_clash dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
-  unpermitted_label_refuted relabelled_refuted dig_binds sound_located bad_few lucky_count run_admits genealogy_chain_sound wins_played way_out
+#assert_std_axioms alu64_lawful no_clash ClashAt.clash no_self_clash unrelated_second_preimage_rejected dead_verifier_refuted minting_verifier_refuted leaky_auth_refuted
+  unpermitted_label_refuted relabelled_refuted hnode flows_binds dig_binds sound_located bad_few lucky_count run_admits empty_query_cover recorded_of_clash RecordedAt.queried one_query_no_clash genealogy_chain_sound wins_played way_out
   direct_admits tree_admits fold_admits chain_to_tree tree_to_chain stay_carries replaced_twice asset_conserved
   chain_tree_equivalent tree_chain_equivalent existential_exit_ransom_counterexample
-  paretoEquiv_eliminates_ransom pareto_lock_is_public luckyStep_excused_witness
+  paretoEquiv_eliminates_ransom chain_tree_eliminates_ransom pareto_lock_is_public luckyStep_excused_witness
 
 end PanZk.ZkLean.AgileVerifier

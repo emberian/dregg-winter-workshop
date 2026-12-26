@@ -118,6 +118,8 @@ theorem d_dig : V (vals M) ℓ ρ digBody σ @AgileVerifier.dig := by
   delta digBody AgileVerifier.dig; den
 theorem d_kept : V (vals M) ℓ ρ keptBody σ @AgileVerifier.Kept := by
   delta keptBody AgileVerifier.Kept; den
+theorem d_clashAt (hN : 0 < N) : V (vals M) ℓ ρ clashAtBody σ @AgileVerifier.ClashAt := by
+  delta clashAtBody AgileVerifier.ClashAt; den
 theorem d_clash (hN : 0 < N) : V (vals M) ℓ ρ clashBody σ @AgileVerifier.Clash := by
   delta clashBody AgileVerifier.Clash; den
 theorem d_cage : V (vals M) ℓ ρ cageBody σ @AgileVerifier.Cage := by
@@ -152,5 +154,7 @@ theorem d_follows : V (vals M) ℓ ρ followsBody σ @AgileVerifier.Follows := b
   delta followsBody AgileVerifier.Follows; den
 theorem d_paretoEquiv : V (vals M) ℓ ρ paretoEquivBody σ @AgileVerifier.ParetoEquiv := by
   delta paretoEquivBody AgileVerifier.ParetoEquiv; den
+
+#assert_std_axioms d_clashAt d_follows d_paretoEquiv
 
 end PanZk.ZkLean.AgileVerifierModel
