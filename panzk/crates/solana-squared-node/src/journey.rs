@@ -668,7 +668,7 @@ impl Journey {
         buyer_note_cm: [u8; 32],
         pool_env: &PoolEnv,
         network: &Value,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<(u64, Option<u64>), String> {
         let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
         let flow_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
         if pool_env.flow_key.as_ref() != Some(&flow_key) {
@@ -743,7 +743,7 @@ impl Journey {
                 None => Ok((bought.is_some() && sold.is_some()).then_some(())),
             }
         })?;
-        let ((_, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
+        let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
         let seller_money_cm = sold["money"].as_str();
         self.certified()?;
 
@@ -753,7 +753,8 @@ impl Journey {
             return Err(format!("expected >= 2 filled orders in Op::Flow clearing, got {cleared}"));
         }
         let cleared_seq = num(&cleared["seq"])?;
-        let clearing_tick = num(if sold.is_null() { &cleared["clearing_tick"] } else { &sold["clearing_tick"] })?;
+        // The answer to an order says it, and nothing else does: whose answers were both lost knows it of neither.
+        let clearing_tick = [&sold, &bought].into_iter().find(|a| !a.is_null()).map(|a| num(&a["clearing_tick"])).transpose()?;
 
         // Verify both wallets scan their 2 output `DRGPOOL5` notes (plus buyer's change note).
         let (buyer_after, _) = buyer.scan(&after, pool_env.amm.asset)?;
@@ -845,7 +846,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     // Confidential DeFi path when the network has a shielded pool (DRGPOOL5 + oblivious buckets + GGM + FlowCurve).
     let mut shielded_note_cm: Option<String> = None;
     let mut ggm_ticket: Option<u32> = None;
-    let mut flow_cleared: Option<(u64, u64)> = None;
+    let mut flow_cleared: Option<(u64, Option<u64>)> = None;
     let mut bucket_count: Option<usize> = None;
     if let Some(pool_env) = PoolEnv::of(&j.m)? {
         let network = j.ask("/network", None)?;
@@ -876,7 +877,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         if flow_active {
             let (cleared_seq, tick) = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
             flow_cleared = Some((cleared_seq, tick));
-            j.say(format_args!("crossing FlowCurveOrders cleared via same-block Op::Flow in batch {cleared_seq} (tick {tick}) and settled on L1"));
+            j.say(format_args!("crossing FlowCurveOrders cleared via same-block Op::Flow in batch {cleared_seq}{} and settled on L1", tick.map_or(String::new(), |t| format!(" (tick {t})"))));
         }
     }
 
@@ -890,7 +891,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         "shielded_note_cm": shielded_note_cm,
         "ggm_ticket": ggm_ticket,
         "flow_cleared_seq": flow_cleared.map(|(s, _)| s),
-        "flow_clearing_tick": flow_cleared.map(|(_, t)| t),
+        "flow_clearing_tick": flow_cleared.and_then(|(_, t)| t),
         "seconds": j.begun.elapsed().as_secs(),
     }));
     Ok(())
