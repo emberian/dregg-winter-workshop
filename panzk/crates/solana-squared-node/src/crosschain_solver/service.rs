@@ -459,7 +459,11 @@ impl Solver {
             return Err("different delivery under this order".into());
         }
         if !self.path(&id, "quote").exists() {
-            self.save(&id, "quote", json!({"deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot)}))?;
+            self.save(&id, "quote", json!({
+                "deposit":address.to_string(), "order":hex::encode(id), "slot":hex::encode(slot),
+                "nonce":nonce, "recipient":recipient, "chain_id":c.chain_id, "token":c.token,
+                "lamports":lamports, "amount":amount, "genesis":c.genesis, "vault":self.route.vault,
+            }))?;
         }
         if balance < lamports {
             return Ok(format!("waiting for {lamports} lamports at {address}"));

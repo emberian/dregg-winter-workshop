@@ -2,7 +2,7 @@
 
 Alice has ETH and wants SOL in an account of the ledger. She locks the ETH in an escrow contract, under terms that name one deposit. A solver makes that deposit and takes the ETH. There is no wrapped token and no pool of bridged funds.
 
-The **solver** runs on a private test network. There is no public deployment here. The proved-root gate relies on a separate authority to register finalized Solana batch anchors.
+The **solver** has been exercised on private test networks. There is no public deployment here. The proved-root gate relies on a separate authority to register finalized Solana batch anchors.
 
 ## The way of an order
 
@@ -12,6 +12,12 @@ The **solver** runs on a private test network. There is no public deployment her
 4. **Settle.** Anybody shows the record to the escrow. It pays the solver for a fill and Alice for an expiry.
 
 An order has one record account, so it is filled or expired and never both (`SolanaSquaredBook/OrderFill.records_agree`). A filled order is in the vault's queue as its terms say (`filled_is_delivered`), and an expired one never is (`expired_is_not_delivered`).
+
+## Token funding
+
+For an ERC-20 order the recipient calls `NamedCrosschainInvoice::issue_token` with the token address. The maker checks the signed request, approves the configured `TokenOrderEscrow` for the exact base-unit amount and sends the packed `fund()` call **with zero ETH**. The vault still requires zero in bytes 96..128. The origin commits to the chain ID, the escrow, its gate and the token. The ETH entry point rejects a token request.
+
+The companion token escrow and reverse delivery contract are Solidity implementations. The Lean theorem below covers the native escrow. The integration test uses a six-decimal test token. Check the actual asset, proxy and transfer behavior before choosing a token.
 
 ## The escrow
 
@@ -137,9 +143,9 @@ Publish requests by atomically renaming a complete file into `orders` with a `.j
 * **Fill** (`kind = "fill"`). Supply `order_data_hex` from `Plan::order_data`, the `PaidNote` opening, and the `ShieldedRecordWire` discovery record. For a named invoice the payer first checks the signed request and directory. The solver needs neither the handle nor a spending key. The escrow transaction alone omits the invoice opening. The daemon watches the order's storage slot and checks the contract code and funding proof against the independently followed block. After the vault deposit reaches the ledger it submits `LandNote`.
 * **Reimburse**. Add `batch` to the fill file with `seq`, `bank_hash`, `anchor`, `index` and sixteen `siblings` from the leaf up. The authority must register the anchor. The solver reconstructs the root from its own vault record, proves the statement, submits `stageFront` and `admitBatch`, opens the leaf and settles. The solver cannot register anchors.
 * **Cash out** (`kind = "cashout"`). After receiving the note, the wallet authorizes a `ShieldedExit`. Supply `to`, `lamports`, `fee`, `spend_wire_hex`, `change` and any required `admission_hex`. The solver relays the proof and claims the exit from the settled batch. The holder keeps the spending key.
-* **Deliver** (`kind = "deliver"`). Supply a fresh 32-byte `nonce`, EVM `recipient`, input `lamports` and output `amount`. Take the unique Solana address from the corresponding `.quote` file. Send SOL to it once or use it as the wallet's cashout destination. For tokens the solver must approve `OrderDelivery`. After the EVM payment, the solver waits for a finalized storage proof of its receipt before collecting the SOL. The solver controls the deposit key. This direction requires trust in the solver to pay after receiving SOL and has no on-chain timeout or refund.
+* **Deliver** (`kind = "deliver"`). Supply a fresh 32-byte `nonce`, EVM `recipient`, input `lamports` and output `amount`. Match the nonce, chain, asset, recipient and both amounts in the private `.quote` file before giving out the deposit address. Keep the original price configuration and request until the corresponding `.delivered` marker appears. Retire that quote permanently. Send SOL to it once or use it as the wallet's cashout destination. For tokens the solver must approve `OrderDelivery`. After the EVM payment, the solver waits for a finalized storage proof of its receipt before collecting the SOL. The solver controls the deposit key. This direction requires trust in the solver to pay after receiving SOL and has no on-chain timeout or refund.
 
-**Solana finality.** By default the operator trusts the Solana endpoint's finalized account reads. To require account proofs too, build with `--features slot-receipts` and pass `--slot-receipts checkpoint.json`. Supply `genesis`, `capture_root`, `first_slot`, `carrier` and `directory`. Use an independently held checkpoint with the capture's parent bank, blockhash and voter set. Place consecutive Standard128 `slot-N.slotrcp2` files from `slot-receipt stream` in that directory. Name each account opening `<lowercase hex public key>.acctproof`. A gate batch in this mode uses the proof slot as its sequence and the same bank hash. Keep the stream for replay on restart. The solver checks its own view. It does not extend the market ledger's configured Solana checkpoints.
+**Solana finality.** By default the operator trusts the Solana endpoint's finalized account reads. To require account proofs too, build with `--features slot-receipts` and pass `--slot-receipts checkpoint.json`. Supply `genesis`, `capture_root`, `first_slot`, `carrier` and `directory`. Use an independently held checkpoint with the capture's parent bank, blockhash and voter set. Run `slot-receipt stream` with `--level standard-128`, the input bank directory `--sbnk-dir`, and the same output directory for `--out-dir` and `--export-account-proof`. Add `--account SLOT:HEX_PUBKEY` for each vault record PDA or reverse deposit address at the slot that writes it. Each key is 32 bytes in unprefixed hex. Supply consecutive `slot-N.slotrcp2` receipts and the selected `<lowercase hex public key>.acctproof` openings. The solver verifies each receipt from the checkpoint, ignoring any accompanying anchor files. A gate batch in this mode uses the proof slot as its sequence and the same bank hash. Keep the stream for replay on restart. The solver checks its own view. It does not extend the market ledger's configured Solana checkpoints.
 
 ## What the proofs about Ethereum say
 

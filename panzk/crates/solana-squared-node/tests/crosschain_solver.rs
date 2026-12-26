@@ -261,8 +261,11 @@ fn round_trip(token_order: bool) {
     let initial = balance(recipient);
     save(&orders.join("deliver.json"), &Intent::Deliver { nonce: [19;32], recipient: bytes(recipient), lamports, amount });
     let quote: Value = wait("reverse quote", || {
-        let path = fs::read_dir(&state).ok()?.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "quote"))?;
-        serde_json::from_slice(&fs::read(path).unwrap()).ok()
+        fs::read_dir(&state).ok()?.flatten().map(|f| f.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "quote"))
+            .filter_map(|p| serde_json::from_slice::<Value>(&fs::read(p).ok()?).ok())
+            .find(|q| q["nonce"] == json!(vec![19u8; 32]) && q["recipient"] == json!(bytes::<20>(recipient))
+                && q["token"] == json!(token) && q["lamports"] == lamports && q["amount"] == amount && q["chain_id"] == 8453)
     });
     let to = quote["deposit"].as_str().unwrap().parse::<Pubkey>().unwrap().to_bytes();
     assert_eq!(balance(recipient), initial, "no payment before the SOL exit");
