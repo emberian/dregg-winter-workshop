@@ -7,7 +7,6 @@ import Dsig.Compiler.FutamuraSlabEmit
 import Dsig.Spine.StatelessGapAndClockWheel
 import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
-import PanZk.Bushel.Authmesh
 import PanZk.Zkvm.SolanaSquaredL2
 
 /-!
@@ -25,7 +24,7 @@ The state of the account, what its commitment is of, and the only steps from one
 
 An item of the queue is committed to with its owner, its record and the digest of the payload that has its proof
 (`forcedQueueHead_binds`). With the key alone, one queue could be opened with two proofs, a good and a bad one.
-Whether a proof is good (`proofValid`) and whom a caller acts for (`AuthCtx`) are inputs of the step.
+A fixed verifier checks registration certificates and signatures over the full replacement record.
 -/
 
 namespace PanZk.Zkvm.ObliviousDirectoryAccount
@@ -36,7 +35,6 @@ open Dsig.Compiler.FutamuraSlabEmit (turboShake12)
 open Dsig.Spine.StatelessGapAndClockWheel (GapLeaf PartitionsDomain InSomeGap)
 open Dsig.Prelude.CountingGame (qsum natAbsDiff natAbsDiff_self)
 open Dsig.Prelude.ProbabilisticRelationalHoare (Dist)
-open PanZk.Bushel (PrincipalId ObjectName Target GrantScope AuthGrant AuthCtx)
 open PanZk.Zkvm.SolanaSquared (VkAccount L2State get)
 
 set_option autoImplicit false
@@ -110,29 +108,8 @@ def requiresToprf (loc : NameLocator) : Bool := loc.mode.requiresToprf
 
 end NameLocator
 
-/-- 256-bit `Authmesh` principal pin (`PrincipalGenesis::of_key` prefix), whose low 64 bits
-name the `PanZk.Bushel.PrincipalId`. -/
+/-- The full Authmesh principal commitment prefix. -/
 abbrev PrincipalPin := BitVec 256
-
-/-- Extract the 64-bit `PrincipalId` pinned by a 256-bit `PrincipalPin`. -/
-def pinnedPrincipal (pin : PrincipalPin) : PrincipalId :=
-  pin.setWidth 64
-
-/-- Canonical `"DRGNAME1"` little-endian `BushelId` for directory object authority checks. -/
-def namingBushelId : BushelId := 0x31454D414E475244#64
-
-/-- `Authmesh` operation bit 0: update record payload while keeping `ownerPin`. -/
-def opNameUpdate : Nat := 0
-
-/-- `Authmesh` operation bit 1: rotate `ownerPin` to a new controller principal. -/
-def opNameRotate : Nat := 1
-
-/-- Canonical `Authmesh` `Target` for a 50-byte `nameKey`. -/
-def nameTarget (nameKey : Digest50) : Target :=
-  ⟨namingBushelId, nameKey⟩
-
-theorem nameTarget_inj {k₁ k₂ : Digest50} (h : nameTarget k₁ = nameTarget k₂) : k₁ = k₂ := by
-  injection h
 
 /-! ### Constructive Sorted-Key Chain & Gap Split / Merge Partition Proofs -/
 
@@ -390,9 +367,9 @@ theorem removeSortedKeys_chain (pred : Nat → Bool) {lo MAX : Nat} {keys : List
 
 /-! ## The state and its steps -/
 
-/-- Domain tag `"DRGDIR/STATE/v2"` (15 ASCII bytes). -/
+/-- Domain tag `"DRGDIR/STATE/v3"` (15 ASCII bytes). -/
 def dirStateTag : List UInt8 :=
-  [0x44, 0x52, 0x47, 0x44, 0x49, 0x52, 0x2F, 0x53, 0x54, 0x41, 0x54, 0x45, 0x2F, 0x76, 0x32]
+  [0x44, 0x52, 0x47, 0x44, 0x49, 0x52, 0x2F, 0x53, 0x54, 0x41, 0x54, 0x45, 0x2F, 0x76, 0x33]
 
 /-- Domain tag `"DRGDIR/GAP/v2"` (13 ASCII bytes). -/
 def dirGapTag : List UInt8 :=
@@ -439,7 +416,6 @@ structure ForcedRegItem where
   feeNullifier : BitVec 256
   /-- What L1's entry commits to: the digest of the payload that has the proof. -/
   payloadDigest : BitVec 256
-  proofValid : Bool
   deriving DecidableEq, Repr
 
 /-- Circuit-checked deterministic refusal causes when draining an invalid or colliding forced item. -/
@@ -538,15 +514,34 @@ structure DirState where
   toprfKeyCommit : Digest50
   epoch : BitVec 64
   batchSeq : BitVec 64
-  forceWindow : Nat
-  currentSlot : Nat
+  forceWindow : BitVec 64
+  currentSlot : BitVec 64
   sortedKeys : List Nat
   entries : List DirEntry
   spentNullifiers : List (BitVec 256)
   refusalReceipts : List ForcedRefusalReceipt
   deriving DecidableEq, Repr
 
-/-- Exact 281-byte `"DRGDIR/STATE/v2"` preimage committed on-ledger in `VkAccount.commitment`. -/
+/-- The two history chains consume the newest event first, as do the
+record and wheel commitments. -/
+def nullifierRoot (spent : List (BitVec 256)) : Digest50 :=
+  spent.foldl (fun acc nf => turboShake12 0x1F
+    ("DRGDIR/NF/v3".toUTF8.data.toList ++ acc.toLeBytes ++ bitVec256ToLeBytes nf)) Digest50.zero
+
+def ForcedRefusalReason.code : ForcedRefusalReason → UInt8
+  | .invalidZeroRevealProof => 0
+  | .keyOutOfOpenDomain => 1
+  | .keyAlreadyRegistered => 2
+  | .duplicateFeeNullifier => 3
+  | .expiredLeaseAtArrival => 4
+
+def receiptsRoot (receipts : List ForcedRefusalReceipt) : Digest50 :=
+  receipts.foldl (fun acc r => turboShake12 0x1F
+    ("DRGDIR/RECEIPT/v3".toUTF8.data.toList ++ acc.toLeBytes ++
+      le8 (BitVec.ofNat 64 r.enqueuedSlot) ++ le8 (BitVec.ofNat 64 r.settledSlot) ++
+      r.nameKey.toLeBytes ++ bitVec256ToLeBytes r.feeNullifier ++ [r.reason.code])) Digest50.zero
+
+/-- Exact 397-byte `"DRGDIR/STATE/v3"` preimage committed on-ledger in `VkAccount.commitment`. -/
 def dirStatePreimage (st : DirState) : List UInt8 :=
   dirStateTag ++
   st.gapRoot.toLeBytes ++
@@ -555,19 +550,21 @@ def dirStatePreimage (st : DirState) : List UInt8 :=
   (forcedQueueHead st.forcedQueue).toLeBytes ++
   st.toprfKeyCommit.toLeBytes ++
   le8 st.epoch ++
-  le8 st.batchSeq
+  le8 st.batchSeq ++
+  (nullifierRoot st.spentNullifiers).toLeBytes ++
+  (receiptsRoot st.refusalReceipts).toLeBytes ++
+  le8 st.currentSlot ++
+  le8 st.forceWindow
 
 @[simp] theorem dirStatePreimage_length (st : DirState) :
-    (dirStatePreimage st).length = 281 := by
+    (dirStatePreimage st).length = 397 := by
   simp [dirStatePreimage, dirStateTag, le8]
 
-/-- 50-byte (`Digest50`) commitment of `DirState`:
-`TurboSHAKE256("DRGDIR/STATE/v2" || gapRoot || recordRoot || leaseWheelCommit || forcedQueueHead || toprfKeyCommit || le8(epoch) || le8(batchSeq), 0x1F)[0..50]`. -/
+/-- The settled commitment covers both histories and the clock policy. -/
 def dirStateCommit (st : DirState) : Digest50 :=
   turboShake12 0x1F (dirStatePreimage st)
 
-/-- Fixed-width preimage injectivity: equal 281-byte `"DRGDIR/STATE/v2"` preimages uniquely
-pin `(gapRoot, recordRoot, leaseWheelCommit, forcedQueueHead, toprfKeyCommit, epoch, batchSeq)`. -/
+/-- Equal fixed-width preimages pin all seven digests and four counters. -/
 theorem dirStatePreimage_inj {s₁ s₂ : DirState}
     (h : dirStatePreimage s₁ = dirStatePreimage s₂) :
     s₁.gapRoot = s₂.gapRoot ∧
@@ -576,7 +573,11 @@ theorem dirStatePreimage_inj {s₁ s₂ : DirState}
     forcedQueueHead s₁.forcedQueue = forcedQueueHead s₂.forcedQueue ∧
     s₁.toprfKeyCommit = s₂.toprfKeyCommit ∧
     s₁.epoch = s₂.epoch ∧
-    s₁.batchSeq = s₂.batchSeq := by
+    s₁.batchSeq = s₂.batchSeq ∧
+    nullifierRoot s₁.spentNullifiers = nullifierRoot s₂.spentNullifiers ∧
+    receiptsRoot s₁.refusalReceipts = receiptsRoot s₂.refusalReceipts ∧
+    s₁.currentSlot = s₂.currentSlot ∧
+    s₁.forceWindow = s₂.forceWindow := by
   unfold dirStatePreimage at h
   simp only [List.append_assoc] at h
   have h1 := List.append_cancel_left h
@@ -585,17 +586,25 @@ theorem dirStatePreimage_inj {s₁ s₂ : DirState}
   obtain ⟨hWhl, r3⟩ := List.append_inj r2 (by simp)
   obtain ⟨hFrc, r4⟩ := List.append_inj r3 (by simp)
   obtain ⟨hTop, r5⟩ := List.append_inj r4 (by simp)
-  obtain ⟨hEp, hBs⟩ := List.append_inj r5 (by simp [le8])
+  obtain ⟨hEp, r6⟩ := List.append_inj r5 (by simp [le8])
+  obtain ⟨hBs, r7⟩ := List.append_inj r6 (by simp [le8])
+  obtain ⟨hNf, r8⟩ := List.append_inj r7 (by simp)
+  obtain ⟨hRc, r9⟩ := List.append_inj r8 (by simp)
+  obtain ⟨hSlot, hWindow⟩ := List.append_inj r9 (by simp [le8])
   exact ⟨Digest50.toLeBytes_inj hGap,
          Digest50.toLeBytes_inj hRec,
          Digest50.toLeBytes_inj hWhl,
          Digest50.toLeBytes_inj hFrc,
          Digest50.toLeBytes_inj hTop,
          PanZk.Zkvm.SolanaSquared.le8_inj hEp,
-         PanZk.Zkvm.SolanaSquared.le8_inj hBs⟩
+         PanZk.Zkvm.SolanaSquared.le8_inj hBs,
+         Digest50.toLeBytes_inj hNf,
+         Digest50.toLeBytes_inj hRc,
+         PanZk.Zkvm.SolanaSquared.le8_inj hSlot,
+         PanZk.Zkvm.SolanaSquared.le8_inj hWindow⟩
 
 /-- Genesis `DirState` with empty `[⟨0, 2^400 - 1⟩]` gap interval and `forceWindow = max win 1`. -/
-def DirState.genesis (toprfKey : Digest50) (win : Nat := 16) : DirState :=
+def DirState.genesis (toprfKey : Digest50) (win : BitVec 64 := 16) : DirState :=
   let keys : List Nat := []
   let entries : List DirEntry := []
   { gapRoot := computeGapRoot (gapsOfKeys maxKey400 keys)
@@ -605,7 +614,7 @@ def DirState.genesis (toprfKey : Digest50) (win : Nat := 16) : DirState :=
     toprfKeyCommit := toprfKey
     epoch := 0#64
     batchSeq := 0#64
-    forceWindow := max win 1
+    forceWindow := if win = 0 then 1 else win
     currentSlot := 0
     sortedKeys := keys
     entries := entries
@@ -614,7 +623,7 @@ def DirState.genesis (toprfKey : Digest50) (win : Nat := 16) : DirState :=
 
 /-- Structural and cryptographic invariant of `ObliviousDirectoryAccount`. -/
 structure DirInv (st : DirState) : Prop where
-  windowPos : 0 < st.forceWindow
+  windowPos : 0 < st.forceWindow.toNat
   sortedValid : SortedKeySet maxKey400 st.sortedKeys
   gapRootConsistent : st.gapRoot = computeGapRoot (gapsOfKeys maxKey400 st.sortedKeys)
   recordRootConsistent : st.recordRoot = computeRecordRoot st.entries
@@ -625,9 +634,14 @@ structure DirInv (st : DirState) : Prop where
     ∀ w : LeaseWheelEntry, w ∈ st.leaseWheel ↔
       ∃ e ∈ st.entries, e.mode = .globalHandle ∧ w.nameKey = e.nameKey ∧ w.expirySlot = e.leaseExpiry
 
-theorem directoryGenesis_inv (toprfKey : Digest50) (win : Nat := 16) :
+theorem directoryGenesis_inv (toprfKey : Digest50) (win : BitVec 64 := 16) :
     DirInv (DirState.genesis toprfKey win) where
-  windowPos := by simp [DirState.genesis]; omega
+  windowPos := by
+    simp only [DirState.genesis]
+    split
+    · decide
+    · rename_i h
+      exact Nat.pos_of_ne_zero (fun e => h (BitVec.eq_of_toNat_eq e))
   sortedValid := maxKey400_pos
   gapRootConsistent := rfl
   recordRootConsistent := rfl
@@ -794,19 +808,68 @@ def isExpiredGlobalHandle (nextSlot : Nat) (e : DirEntry) : Bool :=
 
 /-- Classify whether a registration candidate can land in `st`, returning `none` if valid or
 `some reason` with the exact deterministic refusal cause. -/
-def classifyRegistrationRefusal (st : DirState) (proofValid : Bool) (nameKey : Digest50)
+def classifyRegistrationRefusal (st : DirState) (verified : Bool) (nameKey : Digest50)
     (mode : NameMode) (leaseExpiry : Nat) (feeNullifier : BitVec 256) :
     Option ForcedRefusalReason :=
-  if !proofValid then some .invalidZeroRevealProof
+  if !verified then some .invalidZeroRevealProof
   else if !(decide (0 < nameKey.toNat ∧ nameKey.toNat < maxKey400)) then some .keyOutOfOpenDomain
   else if (findDirEntry? nameKey st.entries).isSome then some .keyAlreadyRegistered
   else if st.spentNullifiers.contains feeNullifier then some .duplicateFeeNullifier
-  else if (mode == .globalHandle) && decide (leaseExpiry ≤ st.currentSlot) then some .expiredLeaseAtArrival
+  else if (mode == .globalHandle) && decide (leaseExpiry ≤ st.currentSlot.toNat) then some .expiredLeaseAtArrival
   else none
 
-/-- The right that an update asks of its caller: another owner is a rotation. -/
-def rightAsked (newOwnerPin oldOwnerPin : PrincipalPin) : Nat :=
-  if newOwnerPin == oldOwnerPin then opNameUpdate else opNameRotate
+/-- Public inputs to the proof of a locator derivation and registration.
+The certificate itself is identified by the digest of its authenticated
+payload. The same verifier handles direct and L1-ordered registrations. -/
+structure Registration where
+  toprfKey : Digest50
+  nameKey : Digest50
+  mode : NameMode
+  ownerPin : PrincipalPin
+  ctDigest : BitVec 256
+  blobDigest : BitVec 256
+  leaseExpiry : Nat
+  feeNullifier : BitVec 256
+
+def registrationDigest (home : Digest50) (r : Registration) : Digest50 :=
+  turboShake12 0x1F ("DRGDIR/REGISTER/v3".toUTF8.data.toList ++ home.toLeBytes ++
+    r.toprfKey.toLeBytes ++ r.nameKey.toLeBytes ++ [r.mode.toByte] ++
+    bitVec256ToLeBytes r.ownerPin ++ bitVec256ToLeBytes r.ctDigest ++ bitVec256ToLeBytes r.blobDigest ++
+    le8 (BitVec.ofNat 64 r.leaseExpiry) ++ bitVec256ToLeBytes r.feeNullifier)
+
+def updateDigest (home key : Digest50) (seq : Nat) (owner ct blob : BitVec 256) (lease : Nat) : Digest50 :=
+  turboShake12 0x1F ("DRGDIR/UPDATE/v3".toUTF8.data.toList ++ home.toLeBytes ++ key.toLeBytes ++
+    le8 (BitVec.ofNat 64 seq) ++ bitVec256ToLeBytes owner ++ bitVec256ToLeBytes ct ++
+    bitVec256ToLeBytes blob ++ le8 (BitVec.ofNat 64 lease))
+
+/-- Fixed by the directory program, outside the actions. The certificate
+checker returns the mode and key derived inside the verified statement.
+The last field states exactly the locator soundness required of the checker.
+The secret locator need never appear on the public action. -/
+structure Verifier where
+  home : Digest50
+  deriveKey : Digest50 → NameLocator → Option Digest50
+  certifiedKey : Digest50 → Digest50 → BitVec 256 → Option (NameMode × Digest50)
+  pinOf : List UInt8 → PrincipalPin
+  verifyUpdate : List UInt8 → Digest50 → List UInt8 → Bool
+  sound : ∀ top stmt proof mode key,
+    certifiedKey top stmt proof = some (mode, key) →
+    ∃ loc, loc.mode = mode ∧ deriveKey top loc = some key
+
+def certified (v : Verifier) (r : Registration) (proof : BitVec 256) : Bool :=
+  decide (r.leaseExpiry < 2^64) &&
+    decide (v.certifiedKey r.toprfKey (registrationDigest v.home r) proof = some (r.mode, r.nameKey))
+
+def ForcedRegItem.statement (item : ForcedRegItem) (st : DirState) : Registration :=
+  ⟨st.toprfKeyCommit, item.nameKey, item.mode, item.ownerPin, item.aeadCtDigest, item.blobDigest,
+    item.leaseExpiry, item.feeNullifier⟩
+
+theorem certified_locator {v : Verifier} {r : Registration} {proof : BitVec 256}
+    (ok : certified v r proof = true) :
+    v.certifiedKey r.toprfKey (registrationDigest v.home r) proof = some (r.mode, r.nameKey) ∧
+    ∃ loc, loc.mode = r.mode ∧ v.deriveKey r.toprfKey loc = some r.nameKey := by
+  simp only [certified, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨ok.2, v.sound _ _ _ _ _ ok.2⟩
 
 /-- Internal validated insertion helper shared by `Register` and `DrainForced`. -/
 def insertValidatedRegistration (st : DirState) (nameKey : Digest50) (mode : NameMode)
@@ -844,7 +907,7 @@ inductive DirectoryAction where
       (blobDigest : BitVec 256)
       (leaseExpiry : Nat)
       (feeNullifier : BitVec 256)
-      (proofValid : Bool)
+      (payloadDigest : BitVec 256)
   | updateOrRotate
       (nameKey : Digest50)
       (newSeq : Nat)
@@ -852,28 +915,30 @@ inductive DirectoryAction where
       (newCtDigest : BitVec 256)
       (newBlobDigest : BitVec 256)
       (newLeaseExpiry : Nat)
-      (callerPin : PrincipalPin)
-      (authCtx : AuthCtx)
+      (publicKey signature : List UInt8)
   | enqueueForced (item : ForcedRegItem)
   | drainForced
   | advanceClockWheel (nextSlot : Nat)
   | sealBatch (batchSlot : Nat)
 
 /-- Total step function of `ObliviousDirectoryAccount`. -/
-def directoryStep (st : DirState) : DirectoryAction → Option DirState
-  | .register nameKey mode ownerPin ctDig blobDig leaseExp feeNf proofOk =>
-    match classifyRegistrationRefusal st proofOk nameKey mode leaseExp feeNf with
+def directoryStep (v : Verifier) (st : DirState) : DirectoryAction → Option DirState
+  | .register nameKey mode ownerPin ctDig blobDig leaseExp feeNf payload =>
+    match classifyRegistrationRefusal st
+        (certified v ⟨st.toprfKeyCommit, nameKey, mode, ownerPin, ctDig, blobDig, leaseExp, feeNf⟩ payload)
+        nameKey mode leaseExp feeNf with
     | some _ => none
     | none => some (insertValidatedRegistration st nameKey mode ownerPin ctDig blobDig leaseExp feeNf)
-  | .updateOrRotate nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp callerPin authCtx =>
+  | .updateOrRotate nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp pk sig =>
     match findDirEntry? nameKey st.entries with
     | none => none
     | some oldEntry =>
-      let reqOp := rightAsked newOwnerPin oldEntry.ownerPin
-      let callerMatches := pinnedPrincipal callerPin == authCtx.caller
-      let authorized := authCtx.actsForSelf (nameTarget nameKey) reqOp == pinnedPrincipal oldEntry.ownerPin
+      let callerMatches := v.pinOf pk == oldEntry.ownerPin
+      let authorized := v.verifyUpdate pk
+        (updateDigest v.home nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp) sig &&
+        decide (newSeq < 2^64 ∧ newLeaseExp < 2^64)
       let seqOk := decide (newSeq = oldEntry.recordSeq + 1)
-      let leaseOk := !(oldEntry.mode == .globalHandle) || decide (st.currentSlot < newLeaseExp)
+      let leaseOk := !(oldEntry.mode == .globalHandle) || decide (st.currentSlot.toNat < newLeaseExp)
       if callerMatches && authorized && seqOk && leaseOk then
         let updated : DirEntry := {
           nameKey := nameKey
@@ -894,14 +959,14 @@ def directoryStep (st : DirState) : DirectoryAction → Option DirState
           leaseWheel := wheel' }
       else none
   | .enqueueForced item =>
-    if item.enqueuedSlot == st.currentSlot then
+    if item.enqueuedSlot == st.currentSlot.toNat && decide (item.leaseExpiry < 2^64) then
       some { st with forcedQueue := st.forcedQueue ++ [item] }
     else none
   | .drainForced =>
     match st.forcedQueue with
     | [] => none
     | item :: rest =>
-      match classifyRegistrationRefusal st item.proofValid item.nameKey item.mode
+      match classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
               item.leaseExpiry item.feeNullifier with
       | none =>
         let stInserted := insertValidatedRegistration st item.nameKey item.mode item.ownerPin
@@ -910,7 +975,7 @@ def directoryStep (st : DirState) : DirectoryAction → Option DirState
       | some reason =>
         let receipt : ForcedRefusalReceipt := {
           enqueuedSlot := item.enqueuedSlot
-          settledSlot := st.currentSlot
+          settledSlot := st.currentSlot.toNat
           nameKey := item.nameKey
           feeNullifier := item.feeNullifier
           reason := reason
@@ -919,14 +984,14 @@ def directoryStep (st : DirState) : DirectoryAction → Option DirState
           forcedQueue := rest
           refusalReceipts := receipt :: st.refusalReceipts }
   | .advanceClockWheel nextSlot =>
-    if decide (st.currentSlot ≤ nextSlot) then
+    if decide (st.currentSlot.toNat ≤ nextSlot ∧ nextSlot < 2^64) then
       let entries' := st.entries.filter (fun e => !isExpiredGlobalHandle nextSlot e)
       let evictedKeyPred : Nat → Bool := fun k =>
         st.entries.any (fun e => decide (e.nameKey.toNat = k) && isExpiredGlobalHandle nextSlot e)
       let keys' := removeSortedKeys evictedKeyPred st.sortedKeys
       let wheel' := st.leaseWheel.filter (fun w => decide (nextSlot < w.expirySlot))
       some { st with
-        currentSlot := nextSlot
+        currentSlot := BitVec.ofNat 64 nextSlot
         sortedKeys := keys'
         entries := entries'
         gapRoot := computeGapRoot (gapsOfKeys maxKey400 keys')
@@ -934,21 +999,23 @@ def directoryStep (st : DirState) : DirectoryAction → Option DirState
         leaseWheel := wheel' }
     else none
   | .sealBatch batchSlot =>
-    let noSlotRegression := decide (st.currentSlot ≤ batchSlot)
-    let noOverdueForced := st.forcedQueue.all (fun item => decide (batchSlot < item.enqueuedSlot + st.forceWindow))
+    let noSlotRegression := decide (st.currentSlot.toNat ≤ batchSlot ∧ batchSlot < 2^64)
+    let noOverdueForced := st.forcedQueue.all (fun item => decide (batchSlot < item.enqueuedSlot + st.forceWindow.toNat))
     if noSlotRegression && noOverdueForced then
       some { st with
-        currentSlot := batchSlot
+        currentSlot := BitVec.ofNat 64 batchSlot
         batchSeq := st.batchSeq + 1#64 }
     else none
 
 /-- Multi-step execution of `ObliviousDirectoryAccount`. -/
-def directorySteps : DirState → List DirectoryAction → Option DirState
+def directorySteps (v : Verifier) : DirState → List DirectoryAction → Option DirState
   | st, [] => some st
   | st, a :: as =>
-    match directoryStep st a with
+    match directoryStep v st a with
     | none => none
-    | some st' => directorySteps st' as
+    | some st' => directorySteps v st' as
+
+variable {v : Verifier}
 
 private theorem classifyRegistrationRefusal_none {st : DirState} {proofOk : Bool}
     {nameKey : Digest50} {mode : NameMode} {leaseExp : Nat} {feeNf : BitVec 256}
@@ -957,7 +1024,7 @@ private theorem classifyRegistrationRefusal_none {st : DirState} {proofOk : Bool
     0 < nameKey.toNat ∧ nameKey.toNat < maxKey400 ∧
     findDirEntry? nameKey st.entries = none ∧
     feeNf ∉ st.spentNullifiers ∧
-    (mode = .globalHandle → st.currentSlot < leaseExp) := by
+    (mode = .globalHandle → st.currentSlot.toNat < leaseExp) := by
   unfold classifyRegistrationRefusal at h
   cases proofOk with
   | false => simp at h
@@ -979,7 +1046,7 @@ private theorem classifyRegistrationRefusal_none {st : DirState} {proofOk : Bool
           refine ⟨rfl, hDom.1, hDom.2, rfl, hNotNf, ?_⟩
           intro hMode
           subst hMode
-          by_cases hExp : leaseExp ≤ st.currentSlot
+          by_cases hExp : leaseExp ≤ st.currentSlot.toNat
           · simp [hExp] at h
           · omega
     · simp [hDom] at h
@@ -1061,19 +1128,21 @@ private theorem eq_of_nameKey {es : List DirEntry} (hNd : (es.map DirEntry.nameK
 
 /-- Every step keeps `DirInv`, and with it the division of the domain into gaps. -/
 theorem directoryStep_preserves_inv {st st' : DirState} {act : DirectoryAction}
-    (hInv : DirInv st) (hStep : directoryStep st act = some st') :
+    (hInv : DirInv st) (hStep : directoryStep v st act = some st') :
     DirInv st' ∧ PartitionsDomain maxKey400 (gapsOfKeys maxKey400 st'.sortedKeys) st'.sortedKeys := by
   suffices h : DirInv st' from ⟨h, h.partitionsDomain⟩
   cases act with
-  | register nameKey mode ownerPin ctDig blobDig leaseExp feeNf proofOk =>
+  | register nameKey mode ownerPin ctDig blobDig leaseExp feeNf payload =>
     dsimp only [directoryStep] at hStep
-    cases hCl : classifyRegistrationRefusal st proofOk nameKey mode leaseExp feeNf with
+    cases hCl : classifyRegistrationRefusal st
+        (certified v ⟨st.toprfKeyCommit, nameKey, mode, ownerPin, ctDig, blobDig, leaseExp, feeNf⟩ payload)
+        nameKey mode leaseExp feeNf with
     | some _ => rw [hCl] at hStep; cases hStep
     | none =>
       rw [hCl] at hStep
       cases hStep
       exact insertValidatedRegistration_preserves_inv hInv hCl
-  | updateOrRotate nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp callerPin authCtx =>
+  | updateOrRotate nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp pk sig =>
     dsimp only [directoryStep] at hStep
     cases hFind : findDirEntry? nameKey st.entries with
     | none => rw [hFind] at hStep; cases hStep
@@ -1177,7 +1246,7 @@ theorem directoryStep_preserves_inv {st st' : DirState} {act : DirectoryAction}
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st item.proofValid item.nameKey item.mode
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier with
       | none =>
         rw [hCl] at hStep
@@ -1277,7 +1346,7 @@ theorem directoryStep_preserves_inv {st st' : DirState} {act : DirectoryAction}
 /-- `AdvanceClockWheel` evicts expired `GlobalHandle` leases while strictly preserving every
 `ScopedSecret`, `ScopedPublic`, and `WebAttested` record regardless of `nextSlot`. -/
 theorem advanceClockWheel_preserves_non_globalHandle {st st' : DirState} {nextSlot : Nat}
-    (hStep : directoryStep st (.advanceClockWheel nextSlot) = some st')
+    (hStep : directoryStep v st (.advanceClockWheel nextSlot) = some st')
     {e : DirEntry} (he : e ∈ st.entries) (hMode : e.mode ≠ .globalHandle) :
     e ∈ st'.entries := by
   dsimp only [directoryStep] at hStep
@@ -1289,30 +1358,50 @@ theorem advanceClockWheel_preserves_non_globalHandle {st st' : DirState} {nextSl
     simp [isExpiredGlobalHandle, hBeqFalse]
   · cases hStep
 
-/-- Any `UpdateOrRotate` whose `AuthCtx` fails to confer `oldEntry.ownerPin`'s authority on
-`nameTarget nameKey` (or whose sequence number is not `oldEntry.recordSeq + 1`) is refused. -/
-theorem unauthorized_updateOrRotate_refused (st : DirState) (nameKey : Digest50)
-    (newSeq : Nat) (newOwnerPin : PrincipalPin) (newCtDig newBlobDig : BitVec 256)
-    (newLeaseExp : Nat) (callerPin : PrincipalPin) (authCtx : AuthCtx)
-    (oldEntry : DirEntry) (hFind : findDirEntry? nameKey st.entries = some oldEntry)
-    (hBad :
-      authCtx.actsForSelf (nameTarget nameKey)
-        (rightAsked newOwnerPin oldEntry.ownerPin) ≠
-          pinnedPrincipal oldEntry.ownerPin ∨
-      newSeq ≠ oldEntry.recordSeq + 1) :
-    directoryStep st
-      (.updateOrRotate nameKey newSeq newOwnerPin newCtDig newBlobDig newLeaseExp callerPin authCtx) =
-      none := by
-  dsimp only [directoryStep]
-  rw [hFind]
-  dsimp only
-  split
-  · rename_i hOk
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hOk
-    rcases hBad with hNoAuth | hBadSeq
-    · exact False.elim (hNoAuth hOk.1.1.2)
-    · exact False.elim (hBadSeq hOk.1.2)
-  · rfl
+/-- Successful registration requires the certificate for this exact
+statement and a derivation from a locator of the registered mode. -/
+theorem register_requires_certificate {st st' : DirState} {key : Digest50} {mode : NameMode}
+    {pin ct blob nf proof : BitVec 256} {lease : Nat}
+    (step : directoryStep v st (.register key mode pin ct blob lease nf proof) = some st') :
+    let r : Registration := ⟨st.toprfKeyCommit, key, mode, pin, ct, blob, lease, nf⟩
+    v.certifiedKey st.toprfKeyCommit (registrationDigest v.home r) proof = some (mode, key) ∧
+      ∃ loc, loc.mode = mode ∧ v.deriveKey st.toprfKeyCommit loc = some key := by
+  dsimp only [directoryStep] at step
+  split at step
+  · cases step
+  · rename_i h
+    exact certified_locator (classifyRegistrationRefusal_none h).1
+
+/-- The signing key is checked against all 256 bits of the previous owner.
+The signature binds the directory, key, sequence and every replacement field. -/
+theorem update_requires_owner {st st' : DirState} {key : Digest50} {seq lease : Nat}
+    {pin ct blob : BitVec 256} {pk sig : List UInt8} {old : DirEntry}
+    (found : findDirEntry? key st.entries = some old)
+    (step : directoryStep v st (.updateOrRotate key seq pin ct blob lease pk sig) = some st') :
+    v.pinOf pk = old.ownerPin ∧
+    v.verifyUpdate pk (updateDigest v.home key seq pin ct blob lease) sig = true ∧
+    seq = old.recordSeq + 1 ∧ seq < 2^64 ∧ lease < 2^64 := by
+  dsimp only [directoryStep] at step
+  rw [found] at step
+  dsimp only at step
+  split at step
+  · rename_i guards
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guards
+    exact ⟨guards.1.1.1, guards.1.1.2.1, guards.1.2, guards.1.1.2.2⟩
+  · cases step
+
+theorem unauthorized_updateOrRotate_refused (st : DirState) (key : Digest50)
+    (seq : Nat) (pin ct blob : BitVec 256) (lease : Nat) (pk sig : List UInt8)
+    (old : DirEntry) (found : findDirEntry? key st.entries = some old)
+    (bad : v.pinOf pk ≠ old.ownerPin ∨
+      v.verifyUpdate pk (updateDigest v.home key seq pin ct blob lease) sig ≠ true ∨
+      seq ≠ old.recordSeq + 1) :
+    directoryStep v st (.updateOrRotate key seq pin ct blob lease pk sig) = none := by
+  cases step : directoryStep v st (.updateOrRotate key seq pin ct blob lease pk sig) with
+  | none => rfl
+  | some st' =>
+    obtain ⟨p, s, n, _⟩ := update_requires_owner found step
+    exact (bad.elim (· p) (fun h => h.elim (· s) (· n))).elim
 
 /-! ### What two readers of one ledger state see -/
 
@@ -1338,7 +1427,11 @@ theorem lastProof_universal_kt_auditor_no_split_view
      forcedQueueHead clientView₁.forcedQueue = forcedQueueHead clientView₂.forcedQueue ∧
      clientView₁.toprfKeyCommit = clientView₂.toprfKeyCommit ∧
      clientView₁.epoch = clientView₂.epoch ∧
-     clientView₁.batchSeq = clientView₂.batchSeq) ∨
+     clientView₁.batchSeq = clientView₂.batchSeq ∧
+     nullifierRoot clientView₁.spentNullifiers = nullifierRoot clientView₂.spentNullifiers ∧
+     receiptsRoot clientView₁.refusalReceipts = receiptsRoot clientView₂.refusalReceipts ∧
+     clientView₁.currentSlot = clientView₂.currentSlot ∧
+     clientView₁.forceWindow = clientView₂.forceWindow) ∨
     (∃ c : Digest50.Collision (turboShake12 0x1F),
       c.x = dirStatePreimage clientView₁ ∧ c.y = dirStatePreimage clientView₂) := by
   obtain ⟨v₁, hGet₁, hCom₁, _⟩ := hClient₁
@@ -1354,10 +1447,61 @@ theorem lastProof_universal_kt_auditor_no_split_view
   · exact .inl (dirStatePreimage_inj hPre)
   · exact .inr ⟨⟨dirStatePreimage clientView₁, dirStatePreimage clientView₂, hPre, hCommitEq⟩, rfl, rfl⟩
 
+/-- A disagreement below the outer hash is localized to a pair of openings
+of one particular chain. This does not assume global hash injectivity. -/
+inductive OpeningConflict (s t : DirState) : Prop where
+  | gaps (different : s.sortedKeys ≠ t.sortedKeys)
+      (same : computeGapRoot (gapsOfKeys maxKey400 s.sortedKeys) =
+              computeGapRoot (gapsOfKeys maxKey400 t.sortedKeys))
+  | records (different : s.entries ≠ t.entries)
+      (same : computeRecordRoot s.entries = computeRecordRoot t.entries)
+  | wheel (different : s.leaseWheel ≠ t.leaseWheel)
+      (same : leaseWheelCommit s.leaseWheel = leaseWheelCommit t.leaseWheel)
+  | queue (different : s.forcedQueue ≠ t.forcedQueue)
+      (same : forcedQueueHead s.forcedQueue = forcedQueueHead t.forcedQueue)
+  | fees (different : s.spentNullifiers ≠ t.spentNullifiers)
+      (same : nullifierRoot s.spentNullifiers = nullifierRoot t.spentNullifiers)
+  | refusals (different : s.refusalReceipts ≠ t.refusalReceipts)
+      (same : receiptsRoot s.refusalReceipts = receiptsRoot t.refusalReceipts)
+
+/-- Two invariant openings of the settled state agree on the entire next
+step, including refusal, unless a specific inner chain has two openings
+or the two state preimages collide. The verifier is fixed for both steps. -/
+theorem settled_step_unique (v : Verifier) (s t : DirState) (a : DirectoryAction)
+    (hs : DirInv s) (ht : DirInv t) (same : dirStateCommit s = dirStateCommit t) :
+    directoryStep v s a = directoryStep v t a ∨ OpeningConflict s t ∨
+      ∃ c : Digest50.Collision (turboShake12 0x1F),
+        c.x = dirStatePreimage s ∧ c.y = dirStatePreimage t := by
+  by_cases hp : dirStatePreimage s = dirStatePreimage t
+  · obtain ⟨gap, recs, wh, queue, top, ep, batch, nf, receipts, slot, window⟩ :=
+      dirStatePreimage_inj hp
+    by_cases keys : s.sortedKeys = t.sortedKeys
+    case neg => exact .inr (.inl (.gaps keys
+      (hs.gapRootConsistent.symm.trans (gap.trans ht.gapRootConsistent))))
+    by_cases entries : s.entries = t.entries
+    case neg => exact .inr (.inl (.records entries
+      (hs.recordRootConsistent.symm.trans (recs.trans ht.recordRootConsistent))))
+    by_cases wheel : s.leaseWheel = t.leaseWheel
+    case neg => exact .inr (.inl (.wheel wheel wh))
+    by_cases pending : s.forcedQueue = t.forcedQueue
+    case neg => exact .inr (.inl (.queue pending queue))
+    by_cases fees : s.spentNullifiers = t.spentNullifiers
+    case neg => exact .inr (.inl (.fees fees nf))
+    by_cases refusals : s.refusalReceipts = t.refusalReceipts
+    case neg => exact .inr (.inl (.refusals refusals receipts))
+    have eq : s = t := by
+      cases s
+      cases t
+      rw [DirState.mk.injEq]
+      exact
+        ⟨gap, recs, wheel, pending, top, ep, batch, window, slot, keys, entries, fees, refusals⟩
+    exact .inl (congrArg (fun st => directoryStep v st a) eq)
+  · exact .inr (.inr ⟨⟨_, _, hp, same⟩, rfl, rfl⟩)
+
 /-! ### What L1 ordered is done or answered for -/
 
 private theorem directoryStep_preserves_refusalReceipts {st st' : DirState} {act : DirectoryAction}
-    (hStep : directoryStep st act = some st') :
+    (hStep : directoryStep v st act = some st') :
     ∀ r ∈ st.refusalReceipts, r ∈ st'.refusalReceipts := by
   intro r hr
   cases act with
@@ -1382,7 +1526,7 @@ private theorem directoryStep_preserves_refusalReceipts {st st' : DirState} {act
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st item.proofValid item.nameKey item.mode
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier with
       | none =>
         rw [hCl] at hStep; cases hStep; exact hr
@@ -1399,7 +1543,7 @@ private theorem directoryStep_preserves_refusalReceipts {st st' : DirState} {act
     exact hr
 
 private theorem directoryStep_preserves_forceWindow {st st' : DirState} {act : DirectoryAction}
-    (hStep : directoryStep st act = some st') :
+    (hStep : directoryStep v st act = some st') :
     st'.forceWindow = st.forceWindow := by
   cases act with
   | register _ _ _ _ _ _ _ _ =>
@@ -1418,7 +1562,7 @@ private theorem directoryStep_preserves_forceWindow {st st' : DirState} {act : D
     | cons item rest =>
       rw [hQ] at hStep
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st item.proofValid item.nameKey item.mode
+      cases hCl : classifyRegistrationRefusal st (certified v (item.statement st) item.payloadDigest) item.nameKey item.mode
                     item.leaseExpiry item.feeNullifier <;>
         rw [hCl] at hStep <;> cases hStep <;> rfl
   | advanceClockWheel _ =>
@@ -1428,7 +1572,7 @@ private theorem directoryStep_preserves_forceWindow {st st' : DirState} {act : D
 
 private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act : DirectoryAction}
     {item : ForcedRegItem}
-    (hStep : directoryStep st act = some st')
+    (hStep : directoryStep v st act = some st')
     (hIn : item ∈ st.forcedQueue) :
     item ∈ st'.forcedQueue ∨
     (act = .drainForced ∧
@@ -1459,7 +1603,7 @@ private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act :
     | cons head rest =>
       rw [hQ] at hStep hIn
       dsimp only at hStep
-      cases hCl : classifyRegistrationRefusal st head.proofValid head.nameKey head.mode
+      cases hCl : classifyRegistrationRefusal st (certified v (head.statement st) head.payloadDigest) head.nameKey head.mode
                     head.leaseExpiry head.feeNullifier with
       | none =>
         rw [hCl] at hStep
@@ -1483,14 +1627,14 @@ private theorem directoryStep_settled_or_still_queued {st st' : DirState} {act :
     exact .inl hIn
 
 private theorem directorySteps_preserve_refusalReceipts :
-    ∀ (acts : List DirectoryAction) {u v : DirState}, directorySteps u acts = some v →
-      ∀ r ∈ u.refusalReceipts, r ∈ v.refusalReceipts
+    ∀ (acts : List DirectoryAction) {u t : DirState}, directorySteps v u acts = some t →
+      ∀ r ∈ u.refusalReceipts, r ∈ t.refusalReceipts
   | [], _, _, hs, _, hr => by
     simp only [directorySteps, Option.some.injEq] at hs
     exact hs ▸ hr
   | a :: rest, u, _, hs, r, hr => by
     simp only [directorySteps] at hs
-    cases hx : directoryStep u a with
+    cases hx : directoryStep v u a with
     | none => rw [hx] at hs; cases hs
     | some u' =>
       rw [hx] at hs
@@ -1499,8 +1643,8 @@ private theorem directorySteps_preserve_refusalReceipts :
 
 /-- No batch is sealed while an item of the queue is due. -/
 theorem sealBatch_refused_while_due (st : DirState) (item : ForcedRegItem) (batchSlot : Nat)
-    (hMem : item ∈ st.forcedQueue) (hDue : item.enqueuedSlot + st.forceWindow ≤ batchSlot) :
-    directoryStep st (.sealBatch batchSlot) = none := by
+    (hMem : item ∈ st.forcedQueue) (hDue : item.enqueuedSlot + st.forceWindow.toNat ≤ batchSlot) :
+    directoryStep v st (.sealBatch batchSlot) = none := by
   dsimp only [directoryStep]
   split
   · rename_i hOk
@@ -1515,11 +1659,11 @@ has a receipt for the item. -/
 theorem forced_registration_uncensorable_within_window :
     ∀ (acts : List DirectoryAction) (st₀ stₙ : DirState) (item : ForcedRegItem) (batchSlot : Nat),
       item ∈ st₀.forcedQueue →
-      item.enqueuedSlot + st₀.forceWindow ≤ batchSlot →
-      directorySteps st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ →
+      item.enqueuedSlot + st₀.forceWindow.toNat ≤ batchSlot →
+      directorySteps v st₀ (acts ++ [.sealBatch batchSlot]) = some stₙ →
       (∃ (before after : List DirectoryAction) (st : DirState),
         acts = before ++ .drainForced :: after ∧
-        directorySteps st₀ (before ++ [.drainForced]) = some st ∧
+        directorySteps v st₀ (before ++ [.drainForced]) = some st ∧
         ∃ e ∈ st.entries, e.nameKey = item.nameKey ∧ e.recordSeq = 1 ∧ e.ownerPin = item.ownerPin) ∨
       (∃ r ∈ stₙ.refusalReceipts,
         r.enqueuedSlot = item.enqueuedSlot ∧
@@ -1530,16 +1674,16 @@ theorem forced_registration_uncensorable_within_window :
   | nil =>
     intro st₀ stₙ item batchSlot hMem hDue hSteps
     simp only [List.nil_append, directorySteps] at hSteps
-    rw [sealBatch_refused_while_due st₀ item batchSlot hMem hDue] at hSteps
+    rw [sealBatch_refused_while_due (v := v) st₀ item batchSlot hMem hDue] at hSteps
     cases hSteps
   | cons a rest ih =>
     intro st₀ stₙ item batchSlot hMem hDue hSteps
     simp only [List.cons_append, directorySteps] at hSteps
-    cases hOne : directoryStep st₀ a with
+    cases hOne : directoryStep v st₀ a with
     | none => rw [hOne] at hSteps; cases hSteps
     | some st₁ =>
       rw [hOne] at hSteps
-      have hDue₁ : item.enqueuedSlot + st₁.forceWindow ≤ batchSlot := by
+      have hDue₁ : item.enqueuedSlot + st₁.forceWindow.toNat ≤ batchSlot := by
         rw [directoryStep_preserves_forceWindow hOne]; exact hDue
       rcases directoryStep_settled_or_still_queued hOne hMem with
         hStill | ⟨ha, hLanded⟩ | ⟨r, hr, h1, h2, h3⟩
@@ -1557,21 +1701,29 @@ theorem forced_registration_uncensorable_within_window :
 /-- The premises of `forced_registration_uncensorable_within_window` are met together. With one item queued at
 genesis, where the window is 16 slots, the batch at slot 16 is refused, and taking the item first and then sealing
 is a run. -/
-theorem forced_registration_trace_witness :
+theorem forced_registration_trace_witness (v : Verifier) :
     let item : ForcedRegItem :=
       { enqueuedSlot := 0, nameKey := 7#400, mode := .scopedPublic, ownerPin := 1#256,
         aeadCtDigest := 2#256, blobDigest := 3#256, leaseExpiry := 0, feeNullifier := 4#256,
-        payloadDigest := 5#256, proofValid := true }
+        payloadDigest := 5#256 }
     let st₀ : DirState := { DirState.genesis Digest50.zero with forcedQueue := [item] }
     item ∈ st₀.forcedQueue ∧
-    item.enqueuedSlot + st₀.forceWindow ≤ 16 ∧
-    directoryStep st₀ (.sealBatch 16) = none ∧
-    (directorySteps st₀ ([DirectoryAction.drainForced] ++ [.sealBatch 16])).isSome = true := by
-  decide +kernel
+    item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 ∧
+    directoryStep v st₀ (.sealBatch 16) = none ∧
+    (directorySteps v st₀ ([DirectoryAction.drainForced] ++ [.sealBatch 16])).isSome = true := by
+  intro item st₀
+  have mem : item ∈ st₀.forcedQueue := List.mem_cons_self
+  have due : item.enqueuedSlot + st₀.forceWindow.toNat ≤ 16 := by unfold st₀ item; decide
+  refine ⟨mem, due, sealBatch_refused_while_due _ _ _ mem due, ?_⟩
+  have q : st₀.forcedQueue = [item] := rfl
+  simp only [List.cons_append, List.nil_append, directorySteps, directoryStep, q]
+  cases classifyRegistrationRefusal st₀ (certified v (item.statement st₀) item.payloadDigest)
+    item.nameKey item.mode item.leaseExpiry item.feeNullifier <;> rfl
 
+#assert_std_axioms settled_step_unique
+#assert_std_axioms dirStatePreimage_length certified_locator register_requires_certificate update_requires_owner
 #assert_std_axioms maxKey400_pos
 #assert_std_axioms NameMode.toByte_inj
-#assert_std_axioms nameTarget_inj
 #assert_std_axioms chainInBounds_bounds
 #assert_std_axioms chainInBounds_nodup
 #assert_std_axioms gapsFrom_validBounds

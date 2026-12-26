@@ -2,7 +2,7 @@
 //! The state of an account that is a directory of names, and what may be done to it (Lean `PanZk.Zkvm.ObliviousDirectoryAccount`).
 //!
 //! The account's commitment ([`Directory::commitment`]) is of the gaps between the registered keys, of the records, of the leases that run out, of the registrations that L1 ordered and that
-//! wait here, of the key by which handles are evaluated, and of two counters. [`Directory::step`] is the only way from one state to the next:
+//! wait here, of the key by which handles are evaluated, and of the spent fees, refusal receipts, clock, deadline policy and batch counters. [`Directory::step`] is the only way from one state to the next:
 //!
 //! * a key is registered once, and a record is replaced by whoever acts for its owner, under the next number;
 //! * what L1 ordered waits in a queue, in order. [`Action::DrainForced`] takes the oldest: it is registered, or there is a [`Receipt`] that says why not;
@@ -12,19 +12,21 @@
 //! An entry of the queue is committed to with its owner, its record and the digest of the payload that has its proof ([`Forced`]). A queue that named the key alone could be opened with another
 //! proof, one that is no good, and the refusal of that would look like the refusal of what was sent.
 //!
-//! Whether a proof is good and whom a caller acts for is not this file's to say: [`Judge`] does. The commitments to the gaps and to the records are chains over all of them, so a new one
+//! The directory program supplies the registration verifier [`Judge`]. Updates verify the previous owner’s ML-DSA-44 signature here. The commitments to the gaps and to the records are chains over all of them, so a new one
 //! costs a pass over the directory. Whoever has to open one record under a root has the trees of `oblivious_naming`.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
+use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
 use dsig_field::keccak::turboshake256;
+use oblivious_naming::{PrincipalPin, principal_pin};
 
 use super::Digest;
 
 type Hash = [u8; 32];
 
-const STATE: &[u8] = b"DRGDIR/STATE/v2";
+const STATE: &[u8] = b"DRGDIR/STATE/v3";
 const GAP: &[u8] = b"DRGDIR/GAP/v2";
 const RECORD: &[u8] = b"DRGDIR/REC/v2";
 const WHEEL: &[u8] = b"DRGDIR/WHEEL/v2";
@@ -33,7 +35,7 @@ const FORCE: &[u8] = b"DRGDIR/FORCE/v2";
 const LEAST: Digest = [0; 50];
 const MOST: Digest = [0xff; 50];
 /// Bytes under [`Directory::commitment`].
-pub const PREIMAGE: usize = 15 + 5 * 50 + 2 * 8;
+pub const PREIMAGE: usize = 15 + 7 * 50 + 4 * 8;
 /// Slots that an entry of the queue may wait.
 pub const FORCE_WINDOW: u64 = 16;
 
@@ -65,7 +67,7 @@ pub enum Mode {
 pub struct Registration {
     pub name_key: Digest,
     pub mode: Mode,
-    pub owner_pin: Hash,
+    pub owner_pin: PrincipalPin,
     pub ciphertext_digest: Hash,
     pub blob_digest: Hash,
     pub lease_expiry: u64,
@@ -79,7 +81,7 @@ pub struct Entry {
     pub mode: Mode,
     /// 1 for the first, and one more with each change.
     pub seq: u64,
-    pub owner_pin: Hash,
+    pub owner_pin: PrincipalPin,
     pub ciphertext_digest: Hash,
     pub blob_digest: Hash,
     pub lease_expiry: u64,
@@ -99,26 +101,17 @@ pub struct Forced {
 pub struct Update {
     pub name_key: Digest,
     pub seq: u64,
-    pub owner_pin: Hash,
+    pub owner_pin: PrincipalPin,
     pub ciphertext_digest: Hash,
     pub blob_digest: Hash,
     pub lease_expiry: u64,
-}
-
-/// What an update asks its caller to be allowed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Right {
-    /// Another record of the same owner.
-    Update,
-    /// Another owner.
-    Rotate,
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
     /// With the proof that the key is of a name and that its owner registers it.
     Register(Registration, Vec<u8>),
-    /// With what shows whom the caller acts for.
+    /// With the previous owner’s canonical ML-DSA-44 key and signature.
     Update(Update, Vec<u8>),
     /// L1 ordered this in the present slot.
     EnqueueForced(Forced),
@@ -128,14 +121,52 @@ pub enum Action {
     SealBatch(u64),
 }
 
-/// Who says what the directory cannot see for itself.
+/// Verifier fixed by the directory program. The returned pair must be the
+/// mode and key derived from the *same* locator inside the verified proof.
+/// The public statement includes the directory and current TOPRF commitment.
+/// A submitter supplies only certificate bytes, never a verifier.
 pub trait Judge {
-    /// Whether `proof` shows the registration.
-    fn registers(&self, r: &Registration, proof: &[u8]) -> bool;
-    /// Whether `payload` is the one with this digest, and holds the registration and a proof that shows it. `None` for another payload than the entry's.
-    fn forced(&self, f: &Forced, payload: &[u8]) -> Option<bool>;
-    /// The principal for whom the caller that `shown` names has the right to do this to the key.
-    fn acts_for(&self, u: &Update, right: Right, shown: &[u8]) -> Option<Hash>;
+    fn home(&self) -> Digest;
+    fn certified_key(&self, toprf_key: &Digest, statement: &Digest, payload: &[u8]) -> Option<(Mode, Digest)>;
+}
+
+impl Registration {
+    pub fn statement(&self, home: &Digest, toprf_key: &Digest) -> Digest {
+        hash(&[
+            b"DRGDIR/REGISTER/v3", home, toprf_key, &self.name_key, &[self.mode as u8], &self.owner_pin,
+            &self.ciphertext_digest, &self.blob_digest, &self.lease_expiry.to_le_bytes(), &self.fee_nullifier,
+        ])
+    }
+
+    fn certified(&self, judge: &impl Judge, top: &Digest, payload: &[u8]) -> bool {
+        let statement = self.statement(&judge.home(), top);
+        judge.certified_key(top, &statement, payload) == Some((self.mode, self.name_key))
+    }
+}
+
+impl Forced {
+    pub fn digest(payload: &[u8]) -> Hash {
+        hash(&[b"DRGDIR/PAYLOAD/v3", payload])[..32].try_into().expect("32-byte prefix")
+    }
+}
+
+/// ML-DSA-44 context for the signature on the replacement record.
+pub const UPDATE_CONTEXT: &[u8] = b"DRGDIR/UPDATE/v3";
+
+impl Update {
+    pub fn digest(&self, home: &Digest) -> Digest {
+        hash(&[
+            UPDATE_CONTEXT, home, &self.name_key, &self.seq.to_le_bytes(), &self.owner_pin,
+            &self.ciphertext_digest, &self.blob_digest, &self.lease_expiry.to_le_bytes(),
+        ])
+    }
+
+    /// Canonical public key followed by the complete signature, with no trailing data.
+    fn authorized(&self, home: &Digest, old: &PrincipalPin, shown: &[u8]) -> bool {
+        let Some((pk, signature)) = shown.split_at_checked(MLDSA44_PK_LEN) else { return false };
+        signature.len() == MLDSA44_SIG_LEN && principal_pin(pk) == *old
+            && mldsa44_verify(pk, &self.digest(home), UPDATE_CONTEXT, signature)
+    }
 }
 
 /// Why something was not registered. The order is the one in which they are looked for.
@@ -211,6 +242,8 @@ pub struct Directory {
     wheel: Vec<Lease>,
     queue: VecDeque<Forced>,
     spent: BTreeSet<Hash>,
+    nullifiers: Vec<Hash>,
+    receipts: Vec<Receipt>,
     toprf_key: Digest,
     window: u64,
     slot: u64,
@@ -222,7 +255,8 @@ impl Directory {
     /// The directory of nobody.
     pub fn genesis(toprf_key: Digest, window: u64) -> Self {
         Directory {
-            entries: vec![], keys: BTreeSet::new(), wheel: vec![], queue: VecDeque::new(), spent: BTreeSet::new(), toprf_key, window: window.max(1), slot: 0, epoch: 0, batch_seq: 0,
+            entries: vec![], keys: BTreeSet::new(), wheel: vec![], queue: VecDeque::new(), spent: BTreeSet::new(),
+            nullifiers: vec![], receipts: vec![], toprf_key, window: window.max(1), slot: 0, epoch: 0, batch_seq: 0,
         }
     }
 
@@ -280,10 +314,31 @@ impl Directory {
         })
     }
 
+    /// As in Lean, histories are chained from the newest to the oldest.
+    pub fn nullifier_root(&self) -> Digest {
+        self.nullifiers.iter().rev().fold(LEAST, |acc, nf| hash(&[b"DRGDIR/NF/v3", &acc, nf]))
+    }
+
+    pub fn receipts(&self) -> &[Receipt] {
+        &self.receipts
+    }
+
+    pub fn receipts_root(&self) -> Digest {
+        self.receipts.iter().rev().fold(LEAST, |acc, r| {
+            hash(&[
+                b"DRGDIR/RECEIPT/v3", &acc, &r.enqueued_slot.to_le_bytes(), &r.settled_slot.to_le_bytes(),
+                &r.name_key, &r.fee_nullifier, &[r.reason as u8],
+            ])
+        })
+    }
+
     /// What [`Self::commitment`] is of.
     pub fn preimage(&self) -> [u8; PREIMAGE] {
-        let parts: [&[u8]; 8] =
-            [STATE, &self.gap_root(), &self.record_root(), &self.wheel_commitment(), &self.queue_head(), &self.toprf_key, &self.epoch.to_le_bytes(), &self.batch_seq.to_le_bytes()];
+        let parts: [&[u8]; 12] = [
+            STATE, &self.gap_root(), &self.record_root(), &self.wheel_commitment(), &self.queue_head(),
+            &self.toprf_key, &self.epoch.to_le_bytes(), &self.batch_seq.to_le_bytes(),
+            &self.nullifier_root(), &self.receipts_root(), &self.slot.to_le_bytes(), &self.window.to_le_bytes(),
+        ];
         parts.concat().try_into().expect("parts of fixed lengths")
     }
 
@@ -311,6 +366,7 @@ impl Directory {
     fn insert(&mut self, r: &Registration) {
         self.keys.insert(number(&r.name_key));
         self.spent.insert(r.fee_nullifier);
+        self.nullifiers.push(r.fee_nullifier);
         if r.mode == Mode::GlobalHandle {
             self.wheel.push(Lease { expiry: r.lease_expiry, name_key: r.name_key });
         }
@@ -329,7 +385,7 @@ impl Directory {
     pub fn step(&mut self, judge: &impl Judge, action: &Action) -> Result<Option<Receipt>, No> {
         match action {
             Action::Register(r, proof) => {
-                if let Some(why) = self.refusal(judge.registers(r, proof), r) {
+                if let Some(why) = self.refusal(r.certified(judge, &self.toprf_key, proof), r) {
                     return Err(No::Refused(why));
                 }
                 self.insert(r);
@@ -337,8 +393,7 @@ impl Directory {
             Action::Update(u, shown) => {
                 let slot = self.slot;
                 let e = self.entries.iter_mut().find(|e| e.name_key == u.name_key).ok_or(No::NoSuchName)?;
-                let right = if u.owner_pin == e.owner_pin { Right::Update } else { Right::Rotate };
-                if judge.acts_for(u, right, shown) != Some(e.owner_pin) {
+                if !u.authorized(&judge.home(), &e.owner_pin, shown) {
                     return Err(No::NotTheOwners);
                 }
                 if e.seq.checked_add(1) != Some(u.seq) {
@@ -360,13 +415,18 @@ impl Directory {
             }
             Action::DrainForced(payload) => {
                 let f = self.queue.front().ok_or(No::QueueEmpty)?;
-                let good = judge.forced(f, payload).ok_or(No::AnotherPayload)?;
+                if Forced::digest(payload) != f.payload_digest {
+                    return Err(No::AnotherPayload);
+                }
+                let good = f.of.certified(judge, &self.toprf_key, payload);
                 let why = self.refusal(good, &f.of);
                 let f = self.queue.pop_front().expect("it was there");
                 match why {
                     None => self.insert(&f.of),
                     Some(reason) => {
-                        return Ok(Some(Receipt { enqueued_slot: f.enqueued_slot, settled_slot: self.slot, name_key: f.of.name_key, fee_nullifier: f.of.fee_nullifier, reason }));
+                        let receipt = Receipt { enqueued_slot: f.enqueued_slot, settled_slot: self.slot, name_key: f.of.name_key, fee_nullifier: f.of.fee_nullifier, reason };
+                        self.receipts.push(receipt.clone());
+                        return Ok(Some(receipt));
                     }
                 }
             }
@@ -386,7 +446,7 @@ impl Directory {
                 if *at < self.slot {
                     return Err(No::SlotGoesBack);
                 }
-                if let Some(f) = self.queue.iter().find(|f| f.enqueued_slot.saturating_add(self.window) <= *at) {
+                if let Some(f) = self.queue.iter().find(|f| at.saturating_sub(f.enqueued_slot) >= self.window) {
                     return Err(No::Overdue { enqueued_slot: f.enqueued_slot });
                 }
                 self.slot = *at;
@@ -401,22 +461,54 @@ impl Directory {
 mod tests {
     use super::*;
 
-    /// A proof is good that is the fee's nullifier, a payload is its digest and then such a proof, and a caller shows who it acts for by its name.
-    struct Plain;
+    use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
-    impl Judge for Plain {
-        fn registers(&self, r: &Registration, proof: &[u8]) -> bool {
-            proof == r.fee_nullifier
-        }
+    // This fixture models a trusted certificate issuer. The account only
+    // receives its public key. The owner's update key is independent.
+    struct Issuer;
+    const HOME: Digest = [11; 50];
+    const TOP: Digest = [1; 50];
+    const CERT: &[u8] = b"test/locator/v3";
 
-        fn forced(&self, f: &Forced, payload: &[u8]) -> Option<bool> {
-            let (digest, proof) = payload.split_at_checked(32)?;
-            (digest == f.payload_digest).then(|| self.registers(&f.of, proof))
-        }
+    fn sign(key: u8, msg: &[u8], ctx: &[u8]) -> Vec<u8> {
+        let (mut pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[key; 32]);
+        pk.extend(ml_dsa_sign_deterministic(&sk, msg, ctx).unwrap());
+        pk
+    }
 
-        fn acts_for(&self, _: &Update, _: Right, shown: &[u8]) -> Option<Hash> {
-            shown.try_into().ok()
+    fn pin(key: u8) -> PrincipalPin {
+        principal_pin(&ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[key; 32]).0)
+    }
+
+    impl Judge for Issuer {
+        fn home(&self) -> Digest { HOME }
+
+        fn certified_key(&self, top: &Digest, statement: &Digest, proof: &[u8]) -> Option<(Mode, Digest)> {
+            let (derived, signed) = proof.split_at_checked(51)?;
+            let (pk, sig) = signed.split_at_checked(MLDSA44_PK_LEN)?;
+            let mode = match derived[0] {
+                0 => Mode::ScopedSecret,
+                1 => Mode::ScopedPublic,
+                2 => Mode::GlobalHandle,
+                3 => Mode::WebAttested,
+                _ => return None,
+            };
+            let msg = hash(&[top, statement, derived]);
+            (principal_pin(pk) == pin(77) && mldsa44_verify(pk, &msg, CERT, sig))
+                .then(|| (mode, derived[1..].try_into().unwrap()))
         }
+    }
+
+    fn certificate(r: &Registration, mode: Mode, key: Digest) -> Vec<u8> {
+        let mut derived = vec![mode as u8];
+        derived.extend(key);
+        derived.extend(sign(77, &hash(&[&TOP, &r.statement(&HOME, &TOP), &derived]), CERT));
+        derived
+    }
+
+    fn signed(u: Update, owner: u8) -> Action {
+        let shown = sign(owner, &u.digest(&HOME), UPDATE_CONTEXT);
+        Action::Update(u, shown)
     }
 
     fn reg(k: u8, mode: Mode, lease_expiry: u64) -> Registration {
@@ -426,12 +518,12 @@ mod tests {
     }
 
     fn register(r: &Registration) -> Action {
-        Action::Register(r.clone(), r.fee_nullifier.to_vec())
+        Action::Register(r.clone(), certificate(r, r.mode, r.name_key))
     }
 
     fn forced(enqueued_slot: u64, of: Registration) -> (Forced, Vec<u8>) {
-        let payload_digest = [of.owner_pin[0] ^ 9; 32];
-        let payload = [payload_digest, of.fee_nullifier].concat();
+        let payload = certificate(&of, of.mode, of.name_key);
+        let payload_digest = Forced::digest(&payload);
         (Forced { enqueued_slot, of, payload_digest }, payload)
     }
 
@@ -442,7 +534,7 @@ mod tests {
     /// Nothing changes where a step is refused.
     fn refused(d: &mut Directory, a: &Action) -> No {
         let before = d.clone();
-        let no = d.step(&Plain, a).unwrap_err();
+        let no = d.step(&Issuer, a).unwrap_err();
         assert_eq!(*d, before);
         no
     }
@@ -451,12 +543,16 @@ mod tests {
     #[test]
     fn the_commitment_has_the_bytes_it_says() {
         let mut d = Directory::genesis([1; 50], FORCE_WINDOW);
-        assert_eq!(hex(&d.commitment()), "947c3a96c3a58593475a1964e72c46db4c1b169965540b060f447cf1b059b7ae8a3c5fe0ccd3ebe233868b89709b4a098a5e");
-        d.step(&Plain, &register(&reg(9, Mode::GlobalHandle, 500))).unwrap();
-        d.step(&Plain, &register(&reg(5, Mode::WebAttested, 0))).unwrap();
-        d.step(&Plain, &Action::SealBatch(7)).unwrap();
-        d.step(&Plain, &Action::EnqueueForced(forced(7, reg(6, Mode::GlobalHandle, 900)).0)).unwrap();
-        assert_eq!(hex(&d.commitment()), "ac90e98866e12759bb423565c6fa839b32245635155a23f0b233bb79efd58b6c54be818f4ff2f61abc08d57582dc3a1e01f4");
+        assert_eq!(hex(&d.commitment()), "0ceefb00eef02c10ba1c269d3e6034e475166090e457c60e683fe7abeeb257bbc119b82a374d5269f37e44b22bfa74456fa2");
+        d.step(&Issuer, &register(&reg(9, Mode::GlobalHandle, 500))).unwrap();
+        d.step(&Issuer, &register(&reg(5, Mode::WebAttested, 0))).unwrap();
+        d.step(&Issuer, &Action::SealBatch(7)).unwrap();
+        let f = Forced { enqueued_slot: 7, of: reg(6, Mode::GlobalHandle, 900), payload_digest: [15; 32] };
+        d.step(&Issuer, &Action::EnqueueForced(f)).unwrap();
+        assert_eq!(hex(&d.commitment()), "daa9b6233ff1d7c10a9ad405d07a977f80b92c1391cabc82b6378c38e633d3942d4a8c7ebb16432dd455d6e9d3eb18e38813");
+        d.queue.front_mut().unwrap().payload_digest = Forced::digest(&[]);
+        d.step(&Issuer, &Action::DrainForced(vec![])).unwrap();
+        assert_eq!(hex(&d.commitment()), "1cbbaff53e0af751f668778c06ad738f58841d469df517ae89660bda185d9f95d94d27d58cf29269db2f078fb58057f6c99f");
     }
 
     fn hex(d: &Digest) -> String {
@@ -466,9 +562,9 @@ mod tests {
     #[test]
     fn a_key_is_registered_once_and_changed_by_its_owner_under_the_next_number() {
         let mut d = Directory::genesis([1; 50], FORCE_WINDOW);
-        let r = reg(5, Mode::WebAttested, 0);
+        let r = Registration { owner_pin: pin(5), ..reg(5, Mode::WebAttested, 0) };
         assert_eq!(refused(&mut d, &Action::Register(r.clone(), vec![])), No::Refused(Refusal::Proof));
-        d.step(&Plain, &register(&r)).unwrap();
+        d.step(&Issuer, &register(&r)).unwrap();
         assert_eq!(refused(&mut d, &register(&r)), No::Refused(Refusal::KeyTaken));
         let twice = Registration { fee_nullifier: r.fee_nullifier, ..reg(6, Mode::WebAttested, 0) };
         assert_eq!(refused(&mut d, &register(&twice)), No::Refused(Refusal::FeeSpent));
@@ -476,41 +572,110 @@ mod tests {
             let end = Registration { name_key, ..reg(7, Mode::WebAttested, 0) };
             assert_eq!(refused(&mut d, &register(&end)), No::Refused(Refusal::KeyOutOfDomain));
         }
-        let (mine, eves) = (r.owner_pin.to_vec(), vec![0xEE; 32]);
-        assert_eq!(refused(&mut d, &Action::Update(update(&r, 2, [0xEE; 32], 0), eves.clone())), No::NotTheOwners);
         for seq in [0, 1, 3] {
-            assert_eq!(refused(&mut d, &Action::Update(update(&r, seq, r.owner_pin, 0), mine.clone())), No::Seq { now: 1 });
+            assert_eq!(refused(&mut d, &signed(update(&r, seq, r.owner_pin, 0), 5)), No::Seq { now: 1 });
         }
-        d.step(&Plain, &Action::Update(update(&r, 2, [0xEE; 32], 0), mine.clone())).unwrap();
-        assert_eq!(refused(&mut d, &Action::Update(update(&r, 3, r.owner_pin, 0), mine)), No::NotTheOwners, "it has another owner now");
-        d.step(&Plain, &Action::Update(update(&r, 3, [0xEE; 32], 0), eves)).unwrap();
+        let u = update(&r, 2, pin(6), 0);
+        assert_eq!(refused(&mut d, &signed(u.clone(), 6)), No::NotTheOwners);
+        let shown = sign(5, &u.digest(&HOME), UPDATE_CONTEXT);
+        for changed in [
+            Update { seq: 3, ..u.clone() },
+            Update { owner_pin: pin(7), ..u.clone() },
+            Update { ciphertext_digest: [11; 32], ..u.clone() },
+            Update { blob_digest: [12; 32], ..u.clone() },
+            Update { lease_expiry: 1, ..u.clone() },
+        ] {
+            assert_eq!(refused(&mut d, &Action::Update(changed, shown.clone())), No::NotTheOwners);
+        }
+        let mut extended = shown.clone();
+        extended.push(0);
+        for wrong in [r.owner_pin.to_vec(), extended, sign(5, &u.digest(&[0; 50]), UPDATE_CONTEXT)] {
+            assert_eq!(refused(&mut d, &Action::Update(u.clone(), wrong)), No::NotTheOwners);
+        }
+        let mut alias = d.clone();
+        alias.entries[0].owner_pin[31] ^= 1;
+        assert_eq!(refused(&mut alias, &Action::Update(u.clone(), shown.clone())), No::NotTheOwners);
+        d.step(&Issuer, &Action::Update(u.clone(), shown)).unwrap();
+        assert_eq!(refused(&mut d, &signed(update(&r, 3, r.owner_pin, 0), 5)), No::NotTheOwners);
+        d.step(&Issuer, &signed(update(&r, 3, pin(6), 0), 6)).unwrap();
         assert_eq!(d.entry(&r.name_key).unwrap().seq, 3);
+    }
+
+    #[test]
+    fn registration_certifies_the_exact_derivation_and_payload() {
+        let mut d = Directory::genesis(TOP, FORCE_WINDOW);
+        let r = reg(3, Mode::GlobalHandle, 32);
+        let proof = certificate(&r, r.mode, r.name_key);
+        for changed in [
+            Registration { mode: Mode::ScopedPublic, ..r.clone() },
+            Registration { owner_pin: pin(4), ..r.clone() },
+            Registration { fee_nullifier: [45; 32], ..r.clone() },
+            Registration { name_key: [9; 50], ..r.clone() },
+            Registration { ciphertext_digest: [1; 32], ..r.clone() },
+            Registration { blob_digest: [8; 32], ..r.clone() },
+            Registration { lease_expiry: 33, ..r.clone() },
+        ] {
+            assert_eq!(refused(&mut d, &Action::Register(changed, proof.clone())), No::Refused(Refusal::Proof));
+        }
+        // A verified, but different, derivation cannot authorize this mode or key.
+        for other in [certificate(&r, Mode::ScopedSecret, r.name_key), certificate(&r, r.mode, [9; 50])] {
+            assert_eq!(refused(&mut d, &Action::Register(r.clone(), other)), No::Refused(Refusal::Proof));
+        }
+        let mut other = Directory::genesis([3; 50], FORCE_WINDOW);
+        assert_eq!(refused(&mut other, &Action::Register(r.clone(), proof)), No::Refused(Refusal::Proof));
+    }
+
+    #[test]
+    fn spent_fees_receipts_slot_and_deadline_change_the_commitment() {
+        let mut d = Directory::genesis(TOP, FORCE_WINDOW);
+        let base = d.commitment();
+        assert_ne!(base, Directory::genesis(TOP, FORCE_WINDOW + 1).commitment());
+        d.step(&Issuer, &Action::AdvanceClock(1)).unwrap();
+        assert_ne!(base, d.commitment());
+        let r = reg(2, Mode::GlobalHandle, 2);
+        d.step(&Issuer, &register(&r)).unwrap();
+        d.step(&Issuer, &Action::AdvanceClock(2)).unwrap();
+        let mut clean = Directory::genesis(TOP, FORCE_WINDOW);
+        clean.step(&Issuer, &Action::AdvanceClock(2)).unwrap();
+        assert_eq!(clean.record_root(), d.record_root());
+        assert_ne!(clean.commitment(), d.commitment());
+        let before = d.commitment();
+        let (f, payload) = forced(2, r);
+        d.step(&Issuer, &Action::EnqueueForced(f)).unwrap();
+        let receipt = d.step(&Issuer, &Action::DrainForced(payload)).unwrap().unwrap();
+        assert_eq!(receipt.reason, Refusal::FeeSpent);
+        assert_eq!(d.receipts(), &[receipt]);
+        assert_ne!(d.commitment(), before);
+        let after = d.commitment();
+        d.receipts[0].reason = Refusal::Proof;
+        assert_ne!(d.commitment(), after);
     }
 
     #[test]
     fn no_batch_is_sealed_while_an_entry_is_due() {
         let mut d = Directory::genesis([1; 50], FORCE_WINDOW);
-        d.step(&Plain, &Action::SealBatch(100)).unwrap();
+        d.step(&Issuer, &Action::SealBatch(100)).unwrap();
         let (good, with) = forced(100, reg(5, Mode::GlobalHandle, 1_000));
         assert_eq!(refused(&mut d, &Action::EnqueueForced(Forced { enqueued_slot: 84, ..good.clone() })), No::NotNow);
-        d.step(&Plain, &Action::EnqueueForced(good.clone())).unwrap();
+        d.step(&Issuer, &Action::EnqueueForced(good.clone())).unwrap();
         // The same name again, and one with a proof that is no good.
         let (again, with_again) = forced(100, Registration { fee_nullifier: [77; 32], ..good.of.clone() });
-        let (bad, mut with_bad) = forced(100, reg(6, Mode::GlobalHandle, 1_000));
+        let (mut bad, mut with_bad) = forced(100, reg(6, Mode::GlobalHandle, 1_000));
         with_bad[40] ^= 1;
-        d.step(&Plain, &Action::EnqueueForced(again)).unwrap();
-        d.step(&Plain, &Action::EnqueueForced(bad)).unwrap();
-        d.step(&Plain, &Action::SealBatch(115)).unwrap();
+        bad.payload_digest = Forced::digest(&with_bad);
+        d.step(&Issuer, &Action::EnqueueForced(again)).unwrap();
+        d.step(&Issuer, &Action::EnqueueForced(bad)).unwrap();
+        d.step(&Issuer, &Action::SealBatch(115)).unwrap();
         assert_eq!(refused(&mut d, &Action::SealBatch(116)), No::Overdue { enqueued_slot: 100 });
         // Whoever makes the batch cannot have the oldest refused by showing something else.
         assert_eq!(refused(&mut d, &Action::DrainForced(with_bad.clone())), No::AnotherPayload);
-        assert_eq!(d.step(&Plain, &Action::DrainForced(with)), Ok(None));
+        assert_eq!(d.step(&Issuer, &Action::DrainForced(with)), Ok(None));
         assert_eq!(d.entry(&good.of.name_key).unwrap().seq, 1);
         assert_eq!(refused(&mut d, &Action::SealBatch(116)), No::Overdue { enqueued_slot: 100 });
         let why = |r: Option<Receipt>| r.map(|r| (r.enqueued_slot, r.settled_slot, r.reason)).unwrap();
-        assert_eq!(why(d.step(&Plain, &Action::DrainForced(with_again)).unwrap()), (100, 115, Refusal::KeyTaken));
-        assert_eq!(why(d.step(&Plain, &Action::DrainForced(with_bad)).unwrap()), (100, 115, Refusal::Proof));
-        d.step(&Plain, &Action::SealBatch(116)).unwrap();
+        assert_eq!(why(d.step(&Issuer, &Action::DrainForced(with_again)).unwrap()), (100, 115, Refusal::KeyTaken));
+        assert_eq!(why(d.step(&Issuer, &Action::DrainForced(with_bad)).unwrap()), (100, 115, Refusal::Proof));
+        d.step(&Issuer, &Action::SealBatch(116)).unwrap();
         assert_eq!(refused(&mut d, &Action::DrainForced(vec![])), No::QueueEmpty);
     }
 
@@ -519,7 +684,7 @@ mod tests {
     fn the_queue_is_committed_with_all_that_an_entry_has() {
         let head = |f: Forced| {
             let mut d = Directory::genesis([1; 50], FORCE_WINDOW);
-            d.step(&Plain, &Action::EnqueueForced(f)).unwrap();
+            d.step(&Issuer, &Action::EnqueueForced(f)).unwrap();
             (d.queue_head(), d.commitment())
         };
         let f = forced(0, reg(5, Mode::GlobalHandle, 1_000)).0;
@@ -546,21 +711,21 @@ mod tests {
     fn a_handle_goes_back_when_its_lease_is_over_and_no_other_name_does() {
         let mut d = Directory::genesis([1; 50], FORCE_WINDOW);
         let empty = d.gap_root();
-        let (handle, web) = (reg(5, Mode::GlobalHandle, 50), reg(4, Mode::WebAttested, 50));
-        d.step(&Plain, &register(&web)).unwrap();
+        let (handle, web) = (Registration { owner_pin: pin(5), ..reg(5, Mode::GlobalHandle, 50) }, reg(4, Mode::WebAttested, 50));
+        d.step(&Issuer, &register(&web)).unwrap();
         let before = (d.gap_root(), d.record_root(), d.wheel_commitment());
-        d.step(&Plain, &register(&handle)).unwrap();
-        d.step(&Plain, &Action::Update(update(&handle, 2, handle.owner_pin, 60), handle.owner_pin.to_vec())).unwrap();
-        d.step(&Plain, &Action::AdvanceClock(59)).unwrap();
+        d.step(&Issuer, &register(&handle)).unwrap();
+        d.step(&Issuer, &signed(update(&handle, 2, handle.owner_pin, 60), 5)).unwrap();
+        d.step(&Issuer, &Action::AdvanceClock(59)).unwrap();
         assert_eq!(d.len(), 2);
-        assert_eq!(refused(&mut d, &Action::Update(update(&handle, 3, handle.owner_pin, 59), handle.owner_pin.to_vec())), No::LeaseOver);
-        d.step(&Plain, &Action::AdvanceClock(60)).unwrap();
+        assert_eq!(refused(&mut d, &signed(update(&handle, 3, handle.owner_pin, 59), 5)), No::LeaseOver);
+        d.step(&Issuer, &Action::AdvanceClock(60)).unwrap();
         assert_eq!((d.gap_root(), d.record_root(), d.wheel_commitment()), before, "the two gaps beside it are one again");
         assert_ne!(d.gap_root(), empty);
         assert_eq!(refused(&mut d, &Action::AdvanceClock(59)), No::SlotGoesBack);
         // Somebody else may have it, for a lease that is not over.
         let next = Registration { fee_nullifier: [70; 32], owner_pin: [71; 32], ..handle };
         assert_eq!(refused(&mut d, &register(&next)), No::Refused(Refusal::LeaseOver));
-        d.step(&Plain, &register(&Registration { lease_expiry: 61, ..next })).unwrap();
+        d.step(&Issuer, &register(&Registration { lease_expiry: 61, ..next })).unwrap();
     }
 }
