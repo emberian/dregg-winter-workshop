@@ -534,14 +534,16 @@ pub(crate) fn jobs_table_on() -> bool {
 }
 
 extern "C" fn print_jobs() {
+    use std::io::Write as _;
     let guard = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(t) = guard.as_ref() else { return };
     let sum = |i: usize| t.values().map(|v| v[i]).sum::<f64>();
-    eprintln!("[vk-jobs] {} jobs, {:.1} ms wall, {:.1} ms kernels, {} B up, {} B down", sum(0), sum(1), sum(2), sum(3), sum(4));
+    let _ = writeln!(std::io::stderr().lock(), "[vk-jobs] {} jobs, {:.1} ms wall, {:.1} ms kernels, {} B up, {} B down", sum(0), sum(1), sum(2), sum(3), sum(4));
     let mut rows: Vec<_> = t.iter().collect();
     rows.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
     for ((file, line), v) in rows {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr().lock(),
             "[vk-jobs] {:>7} jobs {:>10.2} ms wall {:>10.2} ms kernels {:>8.3} ms/job {:>12} B up {:>12} B down  {file}:{line}",
             v[0],
             v[1],
@@ -554,11 +556,11 @@ extern "C" fn print_jobs() {
     drop(guard);
     let guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(t) = guard.as_ref() else { return };
-    eprintln!("[vk-calls] {} waits on the service, {:.1} ms wall", t.values().map(|v| v[0]).sum::<f64>(), t.values().map(|v| v[1]).sum::<f64>());
+    let _ = writeln!(std::io::stderr().lock(), "[vk-calls] {} waits on the service, {:.1} ms wall", t.values().map(|v| v[0]).sum::<f64>(), t.values().map(|v| v[1]).sum::<f64>());
     let mut rows: Vec<_> = t.iter().collect();
     rows.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
     for ((file, line), v) in rows {
-        eprintln!("[vk-calls] {:>7} waits {:>10.2} ms wall {:>8.3} ms/wait  {file}:{line}", v[0], v[1], v[1] / v[0]);
+        let _ = writeln!(std::io::stderr().lock(), "[vk-calls] {:>7} waits {:>10.2} ms wall {:>8.3} ms/wait  {file}:{line}", v[0], v[1], v[1] / v[0]);
     }
 }
 

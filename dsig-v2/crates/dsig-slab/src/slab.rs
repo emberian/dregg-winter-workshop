@@ -51,9 +51,10 @@ impl Span {
 }
 
 pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
+    use std::io::Write as _;
     if let Some((t0, snap)) = start.0 {
         let traffic = dsig_field::traffic::snapshot().since(snap);
-        eprintln!("[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", t0.elapsed().as_secs_f64() * 1e3);
+        let _ = writeln!(std::io::stderr().lock(), "[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", t0.elapsed().as_secs_f64() * 1e3);
     }
 }
 

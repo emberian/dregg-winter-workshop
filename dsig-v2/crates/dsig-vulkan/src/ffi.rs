@@ -76,14 +76,15 @@ fn profiling_enabled() -> bool {
 }
 
 extern "C" fn print_profile() {
+    use std::io::Write as _;
     let guard = PROFILE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = guard.as_ref() else { return };
     let total: f64 = m.values().map(|v| v.1).sum();
-    eprintln!("[vk-prof] {total:.3} ms in {} dispatches", m.values().map(|v| v.0).sum::<u64>());
+    let _ = writeln!(std::io::stderr().lock(), "[vk-prof] {total:.3} ms in {} dispatches", m.values().map(|v| v.0).sum::<u64>());
     let mut rows: Vec<_> = m.iter().collect();
     rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
     for ((k, mode), (n, ms)) in rows {
-        eprintln!("[vk-prof] kernel {k:>3} mode {mode:>3}  {n:>7} dispatches  {ms:>10.3} ms");
+        let _ = writeln!(std::io::stderr().lock(), "[vk-prof] kernel {k:>3} mode {mode:>3}  {n:>7} dispatches  {ms:>10.3} ms");
     }
 }
 
@@ -3384,6 +3385,30 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise actual atexit callbacks in a child with a failing stderr.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracing_survives_stderr_write_errors() {
+        const CHILD: &str = "DSIG_TRACE_WRITE_ERROR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(profiling_enabled() && crate::jobs_table_on());
+            crate::count_call(std::panic::Location::caller(), std::time::Instant::now());
+            dsig_slab::slab::PhaseTimer::start().lap("receiver");
+            return;
+        }
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ffi::tests::tracing_survives_stderr_write_errors", "--nocapture"])
+            .env(CHILD, "1")
+            .env("DSIG_VK_PROF", "1")
+            .env("DSIG_VK_JOBS", "1")
+            .env("DSIG_SLAB_TRACE", "1")
+            .stderr(full)
+            .output().unwrap();
+        assert!(child.status.success(), "traced process exited with {}", child.status);
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn embedded_workgroup_limits() {
