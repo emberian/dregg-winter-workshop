@@ -6,13 +6,14 @@
 //! takes no list of that number any more, and the sequencer still does until it shows the inputs: so it has what the members have, one batch's time before they ask for it. A list that reaches only
 //! members costs that batch its seal and no more; the next lists have the action again.
 //!
-//! An action is owed when it still runs after all that the inputs take ([`Lists::check`]). One that does not is excused: it ran before, another of its account's came first, or there is no room left.
+//! Test each demand against the state before the batch. Only higher-ranked transactions can take its room or conflict with its account ([`Lists::check`]).
 //! A batch without a seal opens no order and no envelope, but it is a batch: this holds back what a sequencer earns by its private orders, and does not stop a ledger whose sequencer leaves somebody out.
 //! What is signed for one slot of the ledger is good in one batch alone, so it is signed for the batch that the member names in its answer. A network where nobody sends anything makes no batch for a
 //! list's sake before that one.
 //! A member whose state is behind the batches that are made judges nothing: where they come faster than their proofs, a list is a request, and no more.
 //! Not everything can be listed ([`listed`]): what only the sequencer can sign or prove, and what is encrypted.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::SigningKey;
@@ -33,10 +34,40 @@ const NEAR: u64 = 2;
 
 type Id = [u8; 32];
 
-/// An item as a list names it. No action says what it pays for a byte in one way, so all rank alike, and by their digests.
+/// Lamports offered to the ledger. Payments to an agent or a market are not transaction fees.
+fn lamport_fee(action: &MempoolAction) -> u64 {
+    use crate::claims::Act;
+    use MempoolAction::*;
+    match action.does() {
+        TransferOrExit { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
+        | Shield { fee, .. } | LandNote { fee, .. } | ShieldedExit { fee, .. } | AgileMove { fee, .. }
+        | BountyFund { fee, .. } | KernelBountyFund { fee, .. } | EvmAccountStep { fee, .. } => *fee,
+        SettleBelow(s) => s.fee,
+        Message { message_hex, .. } | SettleChild { above: crate::wire::SignedMessage { message_hex, .. }, .. } => {
+            use panzk_zkvm::solana_slot::partial_zk::{parse_solana_message, transaction_fee};
+            crate::book::unhex("a message", message_hex).and_then(|m| transaction_fee(&parse_solana_message(&m)?)).unwrap_or(0)
+        }
+        Market { act } => match act {
+            MarketAct::Order { fee, .. } | MarketAct::Quote { fee, .. } | MarketAct::Basket { fee, .. }
+            | MarketAct::MintRange { fee, .. } | MarketAct::DarkLadderPost { fee, .. }
+            | MarketAct::DarkLadderSweep { fee, .. } | MarketAct::DarkLadderTapOut { fee, .. } => *fee,
+            MarketAct::Claims { of } => match of {
+                Act::Split { fee, .. } | Act::Merge { fee, .. } | Act::Redeem { fee, .. }
+                | Act::Bid { fee, .. } | Act::Take { fee, to: Some(_), .. } | Act::SeedDealer { fee, .. }
+                | Act::DealerTrade { fee, .. } | Act::PolytopeCover { fee, .. } => *fee,
+                _ => 0,
+            },
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Size, fee rate and digest are all determined by the public item.
 fn entry_of(item: &PublicItem) -> TxEntry {
     let b = serde_json::to_vec(item).expect("an item is JSON");
-    TxEntry { digest: blake3::derive_key("solana-squared-node listed action v1", &b), bytes: b.len() as u64, fee_rate: 0 }
+    let bytes = b.len() as u64;
+    TxEntry { digest: blake3::derive_key("solana-squared-node listed action v1", &b), bytes, fee_rate: lamport_fee(&item.action) / bytes }
 }
 
 /// How a list names `action`, if it may.
@@ -100,8 +131,7 @@ impl Lists {
         if seq < open && !self.0.get(&seq).is_some_and(has) {
             return Ok(Heard::Nothing);
         }
-        let named: BTreeSet<Id> = list.entries.iter().map(|e| e.digest).collect();
-        let is_of = |e: &TxEntry| named.contains(&e.digest);
+        let is_of = |e: &TxEntry| list.entries.contains(e);
         let actions: Vec<(TxEntry, MempoolAction)> = actions.into_iter().take(LIST_ENTRIES).filter_map(|a| Some((listed(&a).ok().filter(is_of)?, a))).collect();
         let mut fresh = Seen::new(instance, seq);
         let s = self.0.get_mut(&seq).unwrap_or(&mut fresh);
@@ -139,13 +169,57 @@ impl Lists {
         if pre.ledger.inbox != p.inbox {
             return Err("inputs that begin elsewhere in L1's queue".into());
         }
-        let mut d = Draft::new(env, pre, &p.entries()?)?;
-        // What does nothing in the batch takes nobody's place.
-        let runs: Vec<TxEntry> = p.items.iter().filter(|i| d.offer(env, (*i).clone()).is_ok()).map(entry_of).collect();
-        let owed: BTreeSet<Id> = missing.into_iter().filter(|(_, a)| d.offer(env, a.clone().into()).is_ok()).map(|m| m.0).collect();
+        let entries = p.entries()?;
+        let rank = |e: &TxEntry| (Reverse(e.fee_rate), e.digest);
+        let mut owed = Vec::new();
+        for (_, action) in missing {
+            let item = PublicItem::from(action);
+            // Neither earlier demands nor any proposed item may consume this trial's room or nonce.
+            if Draft::new(env, pre, &entries)?.offer(env, item.clone()).is_ok() {
+                owed.push(item);
+            }
+        }
         checked::none_waits()?;
-        let there: BTreeSet<Id> = runs.iter().map(|e| e.digest).collect();
-        verify_anchor_satisfies_focil(&runs, &seen.lists, |e| there.contains(&e.digest) || owed.contains(&e.digest)).map_err(|e| e.to_string())
+        if owed.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Draft::new(env, pre, &entries)?;
+        let mut runs = Vec::new();
+        let mut conflicts = BTreeMap::<_, Vec<_>>::new();
+        for item in &p.items {
+            if batch.offer(env, item.clone()).is_ok() {
+                let e = entry_of(item);
+                for key in crate::book::touches(env, &item.action) {
+                    conflicts.entry(key).or_default().push((e, item));
+                }
+                runs.push(e);
+            }
+        }
+        let mut valid: BTreeMap<_, _> = runs.iter().map(|e| (e.digest, *e)).collect();
+        for item in owed {
+            let e = entry_of(&item);
+            // Sharing an address alone need not exclude either action. Require a higher-ranked
+            // included action which runs by itself and actually blocks this demand.
+            let mut excluded = false;
+            let mut tried = BTreeSet::new();
+            for key in crate::book::touches(env, &item.action) {
+                for (other, candidate) in conflicts.get(&key).into_iter().flatten() {
+                    if rank(other) < rank(&e) && tried.insert(other.digest) {
+                        let mut pair = Draft::new(env, pre, &entries)?;
+                        if pair.offer(env, (*candidate).clone()).is_ok() && pair.offer(env, item.clone()).is_err() {
+                            excluded = true;
+                            break;
+                        }
+                    }
+                }
+                if excluded { break; }
+            }
+            if !excluded {
+                valid.insert(e.digest, e);
+            }
+        }
+        checked::none_waits()?;
+        verify_anchor_satisfies_focil(&runs, &seen.lists, |e| valid.get(&e.digest) == Some(e)).map_err(|e| e.to_string())
     }
 
     /// How many lists there are of each batch.
@@ -268,6 +342,65 @@ mod tests {
         assert_eq!(said(l.hear(INST, &keys(), (5, 6), b.clone(), other.clone())), said(Ok::<_, String>(Heard::Twice(Box::new([a, b.clone()])))));
         assert!(l.missing(5, &[]).is_empty());
         assert_eq!(said(l.hear(INST, &keys(), (5, 6), b, other)), said(Ok::<_, String>(Heard::Nothing)));
+    }
+
+    #[test]
+    fn a_solana_message_pays_for_its_required_signature() {
+        // Legacy header, one signer, recent block hash, no instructions.
+        let raw = [&[1, 0, 0, 1][..], &[7; 32], &[8; 32], &[0]].concat();
+        let item = MempoolAction::Message { message_hex: hex::encode(raw), signatures_hex: vec![] };
+        let e = listed(&item).unwrap();
+        assert_eq!(e.fee_rate, 5_000 / e.bytes);
+        assert!(e.fee_rate > 0);
+    }
+
+    #[test]
+    fn a_seat_cannot_supply_the_fee_rate_or_size() {
+        let action = name(4);
+        let mut entry = listed(&action).unwrap();
+        entry.fee_rate = u64::MAX;
+        let list = FocilInclusionList::sign(&key(0), INST, 5, 0, vec![entry]);
+        let mut lists = Lists::default();
+        lists.hear(INST, &keys(), (4, 5), list, vec![action]).unwrap();
+        assert!(lists.missing(5, &[]).is_empty());
+    }
+
+    #[cfg(feature = "litesvm-backend")]
+    #[test]
+    fn only_a_better_order_can_hold_the_listed_account() {
+        use panzk_zkvm::solana_squared::fission::{Ask, Order};
+        use panzk_zkvm::solana_squared::step::wide;
+        let (mut n, user, other) = crate::markets::tests::two();
+        let venue = n.e().clmm;
+        let order = |u: &crate::markets::tests::User, fee, amount| {
+            let owner_key = u.at(0);
+            let nonce = n.state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
+            let o = Order { pool: wide(&venue), asset: n.e().asset, ask: Ask { sell: false, amount, least: 1 }, fee, until: n.slot() };
+            let signature_hex = u.sign(&o.signed_digest(&n.member.inst, &owner_key, nonce));
+            MempoolAction::Market { act: MarketAct::Order {
+                venue, owner_key, signer_pubkey_hex: u.hex(), sell: false, amount, least: 1, limit: None, fee, until: n.slot(), signature_hex,
+            }}
+        };
+        let low = order(&user, 500, 100_000_000);
+        let high = order(&user, 50_000, 100_000_000);
+        let unrelated = order(&other, 90_000, 100_000_000);
+        let tie = order(&user, 500, 100_000_001);
+        let e = listed(&high).unwrap();
+        assert_eq!(e.fee_rate, 50_000 / e.bytes);
+        let seq = n.state.seq;
+        let mut accepts = |asked: &MempoolAction, included: &[MempoolAction]| {
+            let (l, a) = list(0, seq - 1, std::slice::from_ref(asked));
+            let mut lists = Lists::default();
+            lists.hear(INST, &keys(), (seq, seq), l, a).unwrap();
+            let p = PublicPart { inbox: n.state.ledger.inbox, items: included.iter().cloned().map(Into::into).collect(), ..Default::default() };
+            lists.check(&mut n.member, Some(&n.state), seq, &p).is_ok()
+        };
+        assert!(!accepts(&high, &[]));
+        assert!(!accepts(&high, &[low.clone(), unrelated]));
+        assert!(accepts(&low, &[high]));
+        let (first, second) = if listed(&low).unwrap().digest < listed(&tie).unwrap().digest { (low, tie) } else { (tie, low) };
+        assert!(!accepts(&first, std::slice::from_ref(&second)));
+        assert!(accepts(&second, &[first]));
     }
 
     #[test]

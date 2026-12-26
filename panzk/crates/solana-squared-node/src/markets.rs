@@ -543,7 +543,9 @@ impl Markets {
         let waits = self.hall.entries().filter(|(_, x)| x.stage == basket::Stage::Waiting);
         let opened = waits.clone().count() == self.opened.len()
             && waits.into_iter().all(|(n, x)| self.opened.get(n).is_some_and(|t| e.market().backs(&x.deposit, t).is_ok()));
-        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && ladder && opened && claims::holds(&self.claims, l) {
+        if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), self.clmm.commitment()) && books && hall && ladder && opened && claims::holds(&self.claims, l)
+            && self.polytope_covers.iter().all(|c| c.backed(l))
+        {
             Ok(())
         } else {
             Err("the venues are not the ledger's".into())
@@ -987,6 +989,11 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.u8(9);
             b.bytes(&l.to_bytes());
         }
+        Proof::PolytopeCover(escrow) => {
+            b.u8(11);
+            b.root(&escrow.cover);
+            b.u64(escrow.posted);
+        }
         Proof::AutopoieticVenue(l) => {
             b.u8(10);
             b.bytes(&l.to_bytes());
@@ -1050,6 +1057,7 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
+        11 => Proof::PolytopeCover(panzk_zkvm::solana_squared::evidence::PolytopeEscrow { cover: r.root()?, posted: r.u64()? }),
         10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         _ => return None,
     })

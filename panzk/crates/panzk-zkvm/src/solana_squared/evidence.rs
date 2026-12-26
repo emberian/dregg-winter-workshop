@@ -460,6 +460,40 @@ pub fn home(vk: &Digest, floor: Option<&Digest>, commitment: &Digest, number: u6
     solana_key(of[..32].try_into().expect("32 bytes"))
 }
 
+/// A single posting of collateral. The node binds `cover` to the payer, position,
+/// markets and checked certificate. This key accepts only the initial deposit.
+/// There is no spending authority or withdrawal transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolytopeEscrow {
+    pub cover: Root,
+    pub posted: u64,
+}
+
+impl PolytopeEscrow {
+    pub fn vk(&self) -> Root {
+        step::short(&digest50(b"solana-squared.vk.polytope-escrow/v1", &[]))
+    }
+
+    pub fn commitment(&self) -> Root {
+        step::short(&digest50(b"solana-squared.polytope-escrow/v1", &[&step::wide(&self.cover), &self.posted.to_le_bytes()]))
+    }
+
+    pub fn address(&self) -> Root {
+        step::home_of(&self.vk(), None, &self.commitment(), 0)
+    }
+
+    fn check(&self, st: &LegStatement) -> Result<(), String> {
+        let amount = i64::try_from(self.posted).map_err(|_| "polytope deposit too large")?;
+        if st.key != step::wide(&self.address()) || st.nonce != 0
+            || st.before != step::wide(&self.commitment()) || st.after != st.before
+            || st.deltas.as_slice() != [Delta { asset: NATIVE, delta: amount }]
+        {
+            return Err("not the initial polytope cover deposit".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Proof {
     Solana(Box<SolanaProof>),
@@ -533,6 +567,8 @@ pub enum Proof {
     KernelBounty(Box<KernelLeg>),
     /// A keyless Q62 hull-projected `ScoringDealer` transition.
     ScoringDealer(Box<ScoringDealerLeg>),
+    /// The single credit of a cross-market collateral account.
+    PolytopeCover(PolytopeEscrow),
     /// A keyless reversible min-plus tap-out `DarkLadder` transition.
     DarkLadder(Box<DarkLadderLeg>),
     /// A move of a venue that notes hold shares of.
@@ -1964,6 +2000,7 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::KernelBounty(p) if self.name(&p.terms.digest()) == *vk => {
                 self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
             }
+            Proof::PolytopeCover(p) if step::wide(&p.vk()) == *vk => self.step_ledger().and_then(|_| p.check(st)),
             Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st),
             Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::AutopoieticVenue(p) if self.name(&p.key.digest()) == *vk => match self.form {

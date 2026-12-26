@@ -25,7 +25,7 @@ use dsig_solana_wire::ledger_run::Crossing;
 use panzk_unimodular_clearing::account::{Deposit, Resolution, Stage};
 use panzk_unimodular_clearing::bind::Terms as Opened;
 use panzk_unimodular_clearing::ticket::{self, Ticket};
-use panzk_zkvm::solana_squared::evidence::{Proof, VkDesc};
+use panzk_zkvm::solana_squared::evidence::{PolytopeEscrow, Proof, VkDesc};
 use panzk_zkvm::solana_squared::bounty::{Contract, Terms as ContractTerms};
 use panzk_zkvm::solana_squared::canonical_markets;
 use panzk_zkvm::solana_squared::market_evidence::Shown;
@@ -462,7 +462,37 @@ pub struct PolytopeCoverRecord {
     pub salt: Root,
 }
 
+/// The posted position includes the prompt convention and the shape of each signed row.
+fn position(salt: Root, coef: &[Vec<i64>], prompt: bool) -> Root {
+    let mut w = BinWriter::new();
+    w.root(&salt);
+    w.u8(u8::from(prompt));
+    for row in coef {
+        w.u64(row.len() as u64);
+        for &n in row {
+            w.fixed(&n.to_le_bytes());
+        }
+    }
+    key_of(&blake3::derive_key("solana-squared polytope position v1", &w.finish()))
+}
+
 impl PolytopeCoverRecord {
+    /// Anyone signing the payment can reconstruct its destination from the quote and the payer.
+    pub fn escrow(&self) -> PolytopeEscrow {
+        let mut w = BinWriter::new();
+        self.write(&mut w);
+        let cover = key_of(&blake3::derive_key("solana-squared polytope cover v1", &w.finish()));
+        PolytopeEscrow { cover, posted: self.posted }
+    }
+
+    pub fn backed(&self, ledger: &Ledger) -> bool {
+        let escrow = self.escrow();
+        ledger.get(&escrow.address()).and_then(Account::as_vk).is_some_and(|v| {
+            v.vk == wide(&escrow.vk()) && v.commitment == wide(&escrow.commitment())
+                && v.nonce == 1 && net(&v.port, NATIVE) >= i128::from(self.posted)
+        })
+    }
+
     pub fn write(&self, w: &mut BinWriter) {
         w.root(&self.owner);
         w.u32(self.markets.len() as u32);
@@ -492,6 +522,7 @@ impl PolytopeCoverRecord {
     pub fn view(&self) -> Value {
         json!({
             "owner": hex::encode(address_of(&self.owner)),
+            "escrow": hex::encode(address_of(&self.escrow().address())),
             "markets": self.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
             "posted": dec(self.posted),
             "separableCollateral": dec(self.separable_collateral),
@@ -1163,23 +1194,7 @@ impl Work {
         let cover = CoverProof::Polytope { posted, cert, bands_proof };
         let verified_posted = portfolio::verify_coef_cover(&terms, coef, prompt, &cover, env.profile())?;
         let from = payer.account(env)?;
-        let needed_balance = i128::from(verified_posted).saturating_add(i128::from(fee));
-        if matches!(payer, Payer::Account { .. }) {
-            let bal = self.batch.ledger().get(&from).map_or(0, |a| net(&a.holds(), NATIVE));
-            if bal < needed_balance {
-                return Err("account balance below polytope margin requirement plus fee".into());
-            }
-        }
-        let opening = Opening { exits: vec![], keys: vec![from] };
-        let (com, paid) = match payer {
-            Payer::Account { signer_pubkey_hex, signature_hex } => {
-                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
-                (com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?), signature: decode_hex_exact("a signature", signature_hex)? })
-            }
-            Payer::Note(x) => self.from_note(env, x, fee, salt, opening)?,
-        };
-        let legs = vec![leg(from, com, -signed(fee)?, (NATIVE, 0), Auth::Claimed)];
-        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![paid])?;
+        let total = verified_posted.checked_add(fee).filter(|n| *n < LIMIT).ok_or("polytope collateral plus fee exceeds the ledger limit")?;
         let record = PolytopeCoverRecord {
             owner: from,
             markets: markets.to_vec(),
@@ -1187,8 +1202,25 @@ impl Work {
             separable_collateral,
             bands_sets,
             cert_digest: *blake3::hash(&cert_bytes).as_bytes(),
-            salt,
+            salt: position(salt, coef, prompt),
         };
+        // A fresh keyless account per cover. Both payer paths authorize its address and
+        // the full debit. Only the fee leaves the two accounts.
+        let escrow = record.escrow();
+        self.register(escrow.vk());
+        let at = self.batch.create(escrow.vk(), None, escrow.commitment(), 0).map_err(why)?;
+        let (com, paid) = match payer {
+            Payer::Account { signer_pubkey_hex, signature_hex } => {
+                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                (com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?), signature: decode_hex_exact("a signature", signature_hex)? })
+            }
+            Payer::Note(x) => self.from_note(env, x, total, salt, Opening { exits: vec![], keys: vec![from, at] })?,
+        };
+        let legs = vec![
+            leg(from, com, -signed(total)?, (NATIVE, 0), Auth::Claimed),
+            leg(at, escrow.commitment(), signed(verified_posted)?, (NATIVE, 0), Auth::Claimed),
+        ];
+        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![paid, Proof::PolytopeCover(escrow)])?;
         let out = record.view();
         m.polytope_covers.push(record);
         if m.polytope_covers.len() > 64 {
@@ -1494,6 +1526,7 @@ pub fn quote_portfolio_margin(
         })
         .collect::<Result<_, _>>()?;
     let binding = portfolio::bands_binding(markets, &salt);
+    let position = position(salt, coef, prompt);
     if prove_bands {
         let mut rng = XofRng::from_seed(env.seed(b"polytope-bands4", &[&binding]));
         let plan = portfolio::prove_coef_polytope_cover(&terms, coef, prompt, &binding, env.profile(), &mut rng)?;
@@ -1506,6 +1539,7 @@ pub fn quote_portfolio_margin(
             "unit": dec(cert.unit),
             "certHex": cert_hex,
             "bindingHex": hex::encode(&binding),
+            "positionHex": hex::encode(address_of(&position)),
             "bandsSets": bands_proof.as_ref().map(|b| dec(b.sets)),
             "bandsProofHex": bands_proof.as_ref().map(|b| hex::encode(b.proof.to_bytes())),
             "bands4Proven": bands_proof.is_some(),
@@ -1528,6 +1562,7 @@ pub fn quote_portfolio_margin(
             "unit": dec(cert.unit),
             "certHex": hex::encode(cert.to_bytes()),
             "bindingHex": hex::encode(&binding),
+            "positionHex": hex::encode(address_of(&position)),
             "bandsSets": Value::Null,
             "bandsProofHex": Value::Null,
             "bands4Proven": false,

@@ -209,6 +209,7 @@ pub enum Does {
     Write { to: Whom, words: Vec<u64>, fee: Amount },
     Wake { after: u64 },
     Become { mind: Digest },
+    /// A zero ID in a reflex template asks for a fresh ID at each firing.
     Soon(SoonPortHeader),
     Ask { request: Digest, lamports: Amount },
     PayVec { to: Whom, deltas: Vec<(Asset, Amount)> },
@@ -579,7 +580,8 @@ impl Mind {
 }
 
 /// The memory after a reflex, and the acts (Lean `Reflex.think`).
-fn reflex(rules: &[Rule], memory: &[u64], cut: &Cut, seed: &Digest) -> (Vec<u64>, Vec<Act>) {
+fn reflex(rules: &[Rule], memory: &[u64], cut: &Cut, seed: &Digest, episode: u64) -> Result<(Vec<u64>, Vec<Act>), String> {
+    let mut issued = vec![0u64; rules.len()];
     let (mut memory, mut acts) = (memory.to_vec(), Vec::new());
     let met = cut.letters.iter().map(Some).chain(cut.woke.then_some(None));
     for (i, l) in met.enumerate() {
@@ -590,9 +592,22 @@ fn reflex(rules: &[Rule], memory: &[u64], cut: &Cut, seed: &Digest) -> (Vec<u64>
             memory.resize(j + 1, 0);
         }
         memory[j] += 1;
-        acts.extend(r.does.iter().filter_map(|d| d.act(l)));
+        for mut act in r.does.iter().filter_map(|d| d.act(l)) {
+            if let Act::Soon(p) = &mut act && p.soon_id == 0 {
+                // Reserve a place per rule for each occurrence, including repeated letters
+                // in one cut. Explicit promise IDs and brain outputs keep their meaning.
+                const PER_RULE: u64 = (MOST_ROOM + 1) * MOST_MIND as u64;
+                p.soon_id = episode.checked_mul(PER_RULE)
+                    .and_then(|v| v.checked_add(issued[j]))
+                    .and_then(|v| v.checked_mul(MOST_WORDS))
+                    .and_then(|v| v.checked_add(j as u64 + 1))
+                    .ok_or("episode promise ID exhausted")?;
+                issued[j] += 1;
+            }
+            acts.push(act);
+        }
     }
-    (memory, acts)
+    Ok((memory, acts))
 }
 
 // --- The rule ---
@@ -994,7 +1009,7 @@ impl Agent {
     pub fn episode(&self, t: &Terms, me: &Key, slot: u64, out: &dyn Outside, shown: Option<&Shown>) -> Result<(&Cut, Outcome), String> {
         let (c, seed) = self.ready(t, me, slot, out)?;
         let thought = match (&self.mind, shown) {
-            (Mind::Reflex(r), None) => reflex(r, &self.memory, c, &seed),
+            (Mind::Reflex(r), None) => reflex(r, &self.memory, c, &seed, self.episode)?,
             (Mind::Vk(key), Some(x)) => {
                 out.verify(key, &brain::given(self, c, &seed)?, x)?;
                 brain::read(&x.words)

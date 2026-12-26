@@ -36,7 +36,7 @@ pub struct RuleConfig {
 
 impl Default for RuleConfig {
     fn default() -> Self {
-        RuleConfig { keys: 150, quotient: 64, rise: 2, least: 500_000_000, comp: 30_000_000, epoch: 216_000, stake: 1_000_000_000 }
+        RuleConfig { keys: 150, quotient: 64, rise: 2, least: 500_000_000, comp: 30_000_000, epoch: 1_800, stake: 1_000_000_000 }
     }
 }
 
@@ -128,6 +128,11 @@ impl Audits {
 mod tests {
     use super::*;
     const RULE: RuleConfig = RuleConfig { keys: 10, quotient: 64, rise: 2, least: 500, comp: 30, epoch: 100, stake: 1000 };
+    #[test]
+    fn default_audit_epoch_is_1800_slots() {
+        assert_eq!(RuleConfig::default().epoch, 1_800);
+    }
+
     fn stakes(a: &Audits) -> Vec<u64> {
         a.bonds.seats().iter().map(|s| s.stake).collect()
     }

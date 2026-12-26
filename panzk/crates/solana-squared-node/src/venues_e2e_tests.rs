@@ -401,16 +401,21 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let bands_sets: u64 = quoted["bandsSets"].as_str().unwrap().parse().unwrap();
     assert_eq!(bands_sets, 1);
 
-    // Prepare Alice's signature for paying `FEE`.
-    let sign_cover = |n: &Net, salt: Root| {
-        let tx = tx_of(&salt, &[], std::iter::once(alice.at(0)));
+    let position = key_of(&decode_hex_exact("positionHex", quoted["positionHex"].as_str().unwrap()).unwrap());
+    let certificate = *blake3::hash(&hex::decode(&cert_hex).unwrap()).as_bytes();
+    let escrow = |owner| crate::claims::PolytopeCoverRecord {
+        owner, markets: mkts.clone(), posted, separable_collateral: separable, bands_sets: Some(bands_sets), cert_digest: certificate, salt: position,
+    }.escrow().address();
+    let total = posted + FEE;
+    let sign_cover = |n: &Net, amount: u64| {
+        let tx = tx_of(&salt, &[], [alice.at(0), escrow(alice.at(0))].into_iter());
         let next = n.next();
-        let d = leg_message(&n.member.inst, &next, tx, alice.at(0), &alice.pk(), Moves::lamports(-(FEE as i64))).unwrap();
+        let d = leg_message(&n.member.inst, &next, tx, alice.at(0), &alice.pk(), Moves::lamports(-(amount as i64))).unwrap();
         alice.sign(&d)
     };
 
     // Adversarial checks: under-posted collateral and tampered `bands4.slbc` proof MUST be refused!
-    let sig_bad = sign_cover(&n, salt);
+    let sig_bad = sign_cover(&n, total);
     assert!(!n
         .refused(MarketAct::Claims {
             of: Act::PolytopeCover {
@@ -447,21 +452,51 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
         })
         .is_empty());
 
-    // Genuine `PolytopeCover` with `PolytopeMarginCert` + `bands4.slbc` proof succeeds and appears on `GET /claims` & `GET /markets`.
-    let res = n.act(vec![MarketAct::Claims {
+    let cover = |payer| MarketAct::Claims {
         of: Act::PolytopeCover {
-            markets: mkts,
-            coef,
-            prompt: false,
-            posted,
-            cert_hex,
-            bands_proof_hex: Some(bands_proof_hex),
-            bands_sets: Some(bands_sets),
-            salt,
-            payer: Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: sig_bad },
-            fee: FEE,
+            markets: mkts.clone(), coef: coef.clone(), prompt: false, posted, cert_hex: cert_hex.clone(),
+            bands_proof_hex: Some(bands_proof_hex.clone()), bands_sets: Some(bands_sets), salt, payer, fee: FEE,
         },
-    }]);
+    };
+    let account = |signature_hex| cover(Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex });
+    let had = n.has(&alice.at(0), NATIVE)[0];
+    let at = escrow(alice.at(0));
+    let fee_only = account(sign_cover(&n, FEE));
+    assert!(!n.refused(fee_only).is_empty());
+    assert!(n.state.ledger.get(&at).is_none());
+    assert!(n.m().polytope_covers.is_empty());
+    assert_eq!(n.has(&alice.at(0), NATIVE)[0], had);
+    let short = setup_user(&mut n, 0x73, total - 1, 0);
+    let short_at = escrow(short.at(0));
+    let tx = tx_of(&salt, &[], [short.at(0), short_at].into_iter());
+    let d = leg_message(&n.member.inst, &n.next(), tx, short.at(0), &short.pk(), Moves::lamports(-(total as i64))).unwrap();
+    let unfunded = cover(Payer::Account { signer_pubkey_hex: short.hex(), signature_hex: short.sign(&d) });
+    assert!(!n.refused(unfunded).is_empty());
+    assert_eq!(n.has(&short.at(0), NATIVE)[0], i128::from(total - 1));
+    assert!(n.state.ledger.get(&short_at).is_none() && n.m().polytope_covers.is_empty());
+    let full = account(sign_cover(&n, total));
+    let res = n.act(vec![full]);
+    assert_eq!(n.has(&alice.at(0), NATIVE)[0], had - i128::from(total));
+    assert_eq!(n.has(&at, NATIVE)[0], i128::from(posted));
+    assert_eq!(res[0]["escrow"], hex::encode(address_of(&at)));
+    // The account's proof authorizes only the original credit. Check its verifier
+    // directly as well as the signed transaction, replay, and wire round trip above.
+    {
+        use panzk_zkvm::solana_squared::{Backend, Delta, LegStatement, evidence::{Form, Stripped, Verifier}};
+        let deposit = n.m().polytope_covers[0].escrow();
+        let v = Verifier::of(&n.member.world, Form::Step(&n.member.of), Stripped::Refuse);
+        let accepts = |nonce, delta| {
+            let statement = LegStatement {
+                tx: [0; 50], key: wide(&at), nonce, slot: n.slot(), before: wide(&deposit.commitment()), after: wide(&deposit.commitment()),
+                deltas: vec![Delta { asset: NATIVE, delta }],
+            };
+            v.leg(&wide(&deposit.vk()), &statement, &Proof::PolytopeCover(deposit))
+        };
+        assert!(accepts(0, posted as i64));
+        assert!(!accepts(0, -(posted as i64)));
+        assert!(!accepts(0, posted as i64 - 1));
+        assert!(!accepts(1, posted as i64));
+    }
     assert_eq!(res[0]["bands4Proven"], json!(true));
     assert_eq!(res[0]["savings"], json!(expected_savings.to_string()));
     let cview = endpoint_view(&n.member, n.m(), n.slot());
@@ -469,4 +504,38 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     assert_eq!(cview["polytopeCovers"][0]["bands4Proven"], json!(true));
     let mview = view(&n.member, &n.state);
     assert_eq!(mview["polytopeCovers"], cview["polytopeCovers"]);
+    // Even a fresh signature cannot post the same cover twice.
+    let duplicate = account(sign_cover(&n, total));
+    assert!(!n.refused(duplicate).is_empty());
+
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord};
+    let (pool, sk) = (n.member.pool.clone().unwrap(), [0x91; 32]);
+    let wallet = Wallet::from_seed(&[0x92; 32], &pool5_pk_prf(&sk));
+    n.batch(&[(pool.faucet, 1 << 44)], vec![]);
+    n.batch(&[], vec![MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(wallet.address(&wallet.index(&[0; 8])).0) }]);
+    let records = n.state.records.pool.iter().map(|r| NoteRecord {
+        kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()), body: decode_hex_exact("", &r.body_hex).unwrap(), cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
+    }).collect::<Vec<_>>();
+    let owned = amm::receive(&wallet, &sk, &records)[0].1;
+    let at = escrow(pool.notes);
+    let tx = tx_of(&salt, &[], [pool.notes, at].into_iter());
+    let from_note = |n: &Net, amount| {
+        let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, amount, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
+        cover(Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None })))
+    };
+    let had = n.has(&pool.notes, NATIVE)[0];
+    let fee_only = from_note(&n, FEE);
+    assert!(!n.refused(fee_only).is_empty());
+    assert!(n.state.ledger.get(&at).is_none());
+    assert_eq!(n.m().polytope_covers.len(), 1);
+    assert_eq!(n.has(&pool.notes, NATIVE)[0], had);
+    // Reuse the same input note. A failed payment must not consume its nullifier.
+    let full = from_note(&n, total);
+    n.act(vec![full]);
+    assert_eq!(n.has(&pool.notes, NATIVE)[0], had - i128::from(total));
+    assert_eq!(n.has(&at, NATIVE)[0], i128::from(posted));
+    assert_eq!(n.m().polytope_covers.len(), 2);
+    assert!(n.m().polytope_covers.iter().all(|c| c.backed(&n.state.ledger)));
 }

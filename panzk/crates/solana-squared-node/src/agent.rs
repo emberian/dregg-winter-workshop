@@ -152,6 +152,7 @@ fn does(d: &Does) -> String {
         Does::Write { to, fee, .. } => format!("write to {} with {}", whom(to), amount(fee)),
         Does::Wake { after } => format!("wake up {after} slots later"),
         Does::Become { mind } => format!("take the mind {}", hex::encode(&mind[..8])),
+        Does::Soon(promise) if promise.soon_id == 0 => format!("make a fresh promise under the key {}", hex::encode(&promise.constraint_book_vk[..8])),
         Does::Soon(promise) => format!("make promise {} under the key {}", promise.soon_id, hex::encode(&promise.constraint_book_vk[..8])),
         Does::PayVec { to, deltas } => {
             let parts: Vec<String> = deltas.iter().map(|(asset, n)| format!("{} of asset {asset}", amount(n).trim_end_matches(" lamports"))).collect();
@@ -188,9 +189,10 @@ fn port_name(vk: &Digest) -> Option<&'static str> {
 }
 
 /// A promise under `key` that is open for good, of an amount up to `most`.
-fn promises(id: u64, key: Digest, most: u64) -> Does {
+fn promises(key: Digest, most: u64) -> Does {
+    // Zero asks the reflex to number this promise by episode, firing and rule.
     Does::Soon(SoonPortHeader {
-        soon_id: id, mode: PipelineMode::Arg, constraint_book_vk: key, full_membrane_root: full_membrane_stack_root(&[]), open_era: 0, expiry_era: u64::MAX,
+        soon_id: 0, mode: PipelineMode::Arg, constraint_book_vk: key, full_membrane_root: full_membrane_stack_root(&[]), open_era: 0, expiry_era: u64::MAX,
         stapled_value_digest: [0; 32], lattice_bound_digest: IntervalBound::range(0, i128::from(most)).digest(),
     })
 }
@@ -224,9 +226,9 @@ impl GenesisAgentConfig {
         let rule = |tag, does| Rule { tag: Some(tag), odds: 256, times: u64::MAX, does };
         let pay = || Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) };
         let mind = Mind::Reflex(vec![
-            rule(1, vec![pay(), promises(1, grant, epoch_cap)]),
-            rule(2, vec![Does::PayVec { to: Whom::Sender, deltas: vec![(asset, Amount::Word(1))] }, promises(2, market, asset_cap)]),
-            rule(3, vec![pay(), promises(3, patronage, epoch_cap)]),
+            rule(1, vec![pay(), promises(grant, epoch_cap)]),
+            rule(2, vec![Does::PayVec { to: Whom::Sender, deltas: vec![(asset, Amount::Word(1))] }, promises(market, asset_cap)]),
+            rule(3, vec![pay(), promises(patronage, epoch_cap)]),
         ]);
         GenesisAgentConfig { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), lamports, assets: vec![(asset, tokens)] }
     }
@@ -803,7 +805,7 @@ fn answers_of(t: &Terms, odds: u64, times: u64) -> Mind {
     for (tag, c) in (2..).zip(&t.asset_caps) {
         rules.push(Rule { tag: Some(tag), odds, times, does: vec![Does::PayVec { to: Whom::Sender, deltas: vec![(c.asset, Amount::Word(1))] }] });
     }
-    let soons: Vec<Does> = (1..).zip(&t.soon_vks).map(|(id, vk)| promises(id, *vk, t.epoch_cap)).collect();
+    let soons: Vec<Does> = t.soon_vks.iter().map(|vk| promises(*vk, t.epoch_cap)).collect();
     rules.iter_mut().for_each(|r| r.does.extend(soons.iter().cloned()));
     Mind::Reflex(rules)
 }

@@ -120,6 +120,14 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     assert_eq!(v["asset_dues"][0]["deltas"], json!([{ "asset": usd.to_string(), "amount": "1000" }]));
     let ports: Vec<_> = v["soon_ports"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["last"]["id"].as_str().unwrap())).collect();
     assert_eq!(ports, [("grant", "1"), ("market", "2"), ("patronage", "3")]);
+    let promises = |out: &panzk_zkvm::solana_squared::agent::Outcome| {
+        out.acts.iter().filter_map(|act| match act {
+            Act::Soon(p) => Some(p.soon_id),
+            _ => None,
+        }).collect::<std::collections::BTreeSet<_>>()
+    };
+    let first = promises(o);
+    assert_eq!(first.len(), 4, "the market rule fired twice");
 
     // The tokens are for whoever wrote, and go once.
     let collect = |n: &Net, u: &User, number| n.agent_move(&key, u, AgentAct::CollectAsset { place: 0 }, |_| Move::CollectAsset { place: 0 }, Moves { lamports: 0, asset: usd, amount: 1_000 }, number);
@@ -128,6 +136,18 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     let (before, hers) = (n.has(&a.at(0), usd), collect(&n, &a, 10));
     n.done(&key, vec![hers]);
     assert_eq!((n.has(&a.at(0), usd)[1], n.agent(&key).asset_dues.len()), (before[1] + 1_000, 0));
+
+    // A second episode under the same rule produces a new port ID on both replicas.
+    let again = n.mail(&key, &a, &[2, 1_000], 11);
+    n.done(&key, vec![again]);
+    let cut = MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Cut, number: 12, with: None };
+    n.done(&key, vec![cut]);
+    n.done(&key, vec![]);
+    let crank = n.agent_move(&key, &b, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, Moves::lamports(FEE as i64), 13);
+    n.done(&key, vec![crank]);
+    let second = promises(&n.state.agents[&key].last.as_ref().unwrap().outcome);
+    assert_eq!(second.len(), 1);
+    assert!(first.is_disjoint(&second));
 }
 
 #[test]
