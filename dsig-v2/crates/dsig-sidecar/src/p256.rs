@@ -394,6 +394,11 @@ pub enum P256LinkedPhase2 {
 pub struct P256Linked;
 
 impl P256Linked {
+    /// Pre-initialize the cached P-256 linked sidecar circuit and circle domain for `profile`.
+    pub fn prewarm(profile: CircleP256Profile) {
+        let _ = linked_sidecar(profile);
+    }
+
     /// Phase 1: commit the signature's witness and the MAC mask bits `mac_masks`.
     #[allow(clippy::too_many_arguments)]
     pub fn commit(

@@ -44,10 +44,11 @@ export function answered(x: Exports, job: Uint8Array): Uint8Array {
   const at = new TextDecoder().decode(job.subarray(0, 8)) === CHECK ? x.ssq_check(p, n) : x.ssq_prove(p, n);
   const outPtr = Number(at >> 32n), outLen = Number(at & 0xffffffffn);
   // A copy, for no text is read out of shared memory.
-  const answer = new Uint8Array(x.memory.buffer, outPtr, outLen).slice();
+  const view = new Uint8Array(x.memory.buffer, outPtr, outLen);
+  const status = view[0], answer = view.slice(1);
   x.ssq_free?.(outPtr, outLen);
-  if (answer[0] !== 0) throw new Error(new TextDecoder().decode(answer.subarray(1)));
-  return answer.slice(1);
+  if (status !== 0) throw new Error(new TextDecoder().decode(answer));
+  return answer;
 }
 
 export const STOPPED = "The prover stopped. Nothing was proved.";

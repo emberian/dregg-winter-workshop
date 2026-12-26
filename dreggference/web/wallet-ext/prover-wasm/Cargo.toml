@@ -13,25 +13,49 @@ test = false
 doctest = false
 
 [features]
+default = ["spends", "credentials"]
+spends = [
+    "dep:chacha20poly1305",
+    "dep:panzk-unimodular-clearing",
+    "dep:dsig-solana-wire",
+    "dep:dreggference-wire",
+]
+credentials = ["dep:dsig-sidecar"]
 # For shared memory (`wasm32-wasip1-threads`): the engine runs on the threads that `webgpu-prover/threads.ts` gives it.
 threads = ["dsig-field/wasm-threads"]
 
+[[example]]
+name = "check_flow_order"
+required-features = ["spends"]
+
+[[test]]
+name = "prover"
+required-features = ["spends"]
+
+[[test]]
+name = "trade"
+required-features = ["spends", "credentials"]
+
 [dependencies]
+chacha20poly1305 = { version = "0.10", optional = true }
+panzk-unimodular-clearing = { path = "../../../../panzk/crates/panzk-unimodular-clearing", optional = true }
 dregg-authmesh = { path = "../../../../identity/crates/dregg-authmesh" }
 dregg-tab = { path = "../../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
+dsig-sidecar = { path = "../../../../dsig-v2/crates/dsig-sidecar", optional = true }
 dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
-dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std", "tables-at-start"] }
-dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
-# What tells the owner of a flow order's notes their amounts is sealed with it.
-chacha20poly1305 = "0.10"
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std", "tables-at-start"], optional = true }
+dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"], optional = true }
 zeroize = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 
 [workspace]
 
@@ -40,23 +64,11 @@ getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("full"))'] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# Where a proof's time goes.
-[profile.release.package.dsig-field]
-opt-level = 3
-[profile.release.package.dsig-binfield]
-opt-level = 3
-[profile.release.package.dsig-slab]
-opt-level = 2
-[profile.release.package.dsig-keccak-gkr]
-opt-level = 2
-[profile.release.package.dsig-solana-wire]
-opt-level = 2
 
 [profile.test]
 opt-level = 3

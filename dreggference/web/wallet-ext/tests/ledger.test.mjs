@@ -31,13 +31,14 @@ function played(net, list = []) {
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: method.startsWith("getMinimum") ? 890880 : { context: {}, value: method === "getBalance" ? 5000000 : null } }));
     }
     if (net.down) throw new TypeError("fetch failed");
-    if (pathname === "/state") return say({ batches: String(net.batches), slot: "9", commitment: "s", light: "00", of: null, pool: null, window: [] });
+    if (pathname === "/state") return say({ batches: String(net.batches), slot: "9", commitment: "s", light: "00", of: null, pool: null, window: [], ...net.state });
+    if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
     if (pathname.startsWith("/light/account/")) return say({ package_hex: "00", owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
     if (pathname.startsWith("/light/batch/")) return say({ header_hex: "00", exits: net.exits[Number(pathname.split("/").pop())] ?? [] });
     if (init?.method === "POST" || init?.body) { net.taken = JSON.parse(init.body); net.onTaken?.(); return say({ seq: String(net.batches - 1) }); }
     return new Response(JSON.stringify({ error: "no such thing here" }), { status: 404 });
   };
-  return { ledger: new Ledger(wallet, new Names(async () => { throw new Error("no names"); })), store };
+  return { wallet, ledger: new Ledger(wallet, new Names(async () => { throw new Error("no names"); })), store };
 }
 const pays = lamports => ({ recipient_hex: PAID, lamports: String(lamports), kind: 0, what_hex: "" });
 
@@ -86,8 +87,9 @@ function network1(vault = h(32)) {
   globalThis.fetch = async (url, init) => {
     const { pathname, port } = new URL(url), say = (ok, status = 200) => new Response(JSON.stringify(status === 200 ? { ok } : { error: ok }), { status });
     if (port === "1") return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: JSON.parse(init.body).method.startsWith("getMinimum") ? 890880 : { context: {}, value: net.balance ?? 0 } }));
-    if (pathname === "/state") return say({ batches: String(net.batches.length), slot: String(net.batches.length), commitment: "s", light: "00", of: null, pool: null, window: [] });
+    if (pathname === "/state") return say({ batches: String(net.batches.length), slot: String(net.batches.length), commitment: "s", light: "00", of: null, pool: null, window: [], ...net.state });
     if (pathname === "/next") return say({ seq: String(net.batches.length), slot: String(net.batches.length + 1) });
+    if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
     if (pathname.startsWith("/light/account/")) { const a = net.accounts.get(pathname.split("/").pop()); return say(a ? { package_hex: "00", owner_hex: null, data_hex: null, number: null, escape: { one_time: "00" } } : null); }
     if (pathname.startsWith("/light/batch/")) { const seq = Number(pathname.split("/").pop()); return say({ seq: String(seq), handoffs_hex: "", header_hex: "", cert_hex: "00".repeat(8), availability_hex: "00".repeat(55), exits: net.exits?.[seq] ?? [], data_hex: tape(net.batches[seq]) }); }
     if (pathname === "/submit") { const a = JSON.parse(init.body); net.sent.push(a); const r = net.takes(a, net.sent.length); if (r.dies) throw new TypeError("fetch failed"); return r.refuses ? say(r.refuses, 400) : say({ seq: Number(r.seq) }); }
@@ -245,4 +247,28 @@ test("what is signed for a batch is made again while others close batches first,
   await assert.rejects(inItsBatch(async () => "5", none, wrong, none), /more than the account has/); assert.equal(made, 1);
   made = 0; const forged = async () => { made++; throw new Error("The node: claim 0: the key's signature"); };
   await assert.rejects(inItsBatch(async () => "5", none, forged, none), /the key's signature/); assert.equal(made, 4);
+});
+
+test("a cleared escrow outlives expiry and both spent inputs, and can be collected from sealed activity", async () => {
+  const escrowCm = h(32), nullifier = ME, secondNullifier = HERE, money = PAID, goods = "ab".repeat(32);
+  const clear = { escrowCm, tick: 4, price: "14", size: "1", kBuy: "256", kSell: "256" };
+  const offer = { intent: escrowCm, sell: false, amount: "9000", least: "512", until: "2", nullifier, secondNullifier, to: "97" };
+  const of = { spent: [nullifier, secondNullifier], leaves: [], records: [], asset: "7" };
+  const net = { batches: 4, exits: {}, state: { of, pendingFlowSettles: [clear] } };
+  const { wallet, ledger } = played(net, [{ id: "order", status: "done", offer }]);
+  assert.equal((await ledger.overview()).waiting[0].cleared, true);
+  const packet = { escrowCm, moneyRecord: { commitment: money }, goodsRecord: { commitment: goods }, proof: "cafe" };
+  wallet.approve = async ({ settleFlowOrder: r }) => {
+    assert.deepEqual([r.nullifier, r.secondNullifier, r.until, r.tick, r.price, r.to], [nullifier, secondNullifier, "2", "4", "14", "97"]);
+    return packet;
+  };
+  net.settle = body => {
+    assert.deepEqual(body, packet);
+    net.state.pendingFlowSettles = [];
+    of.leaves.push(money, goods);
+    return { money, goods };
+  };
+  assert.equal((await ledger.settleFlow("order")).seq, "3");
+  assert.deepEqual((await ledger.overview()).waiting, []);
+  await assert.rejects(ledger.settleFlow("order"), /no pending payout/);
 });

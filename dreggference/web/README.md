@@ -19,6 +19,10 @@ each published byte is one the header commits to. Accounts are opened under the 
 
 ## Run it
 
+The wallet builds the Rust standard library with immediate abort so a panic traps in WebAssembly.
+Install the pinned toolchain once. Other modules use the repository toolchain.
+
+    rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
     npm ci
     npm run build:wasm        # Rust for wasm32-unknown-unknown and wasm32-wasip1-threads, the Lean toolchain of dsig-v2/lean, Binaryen
     npm run dev               # http://127.0.0.1:5173

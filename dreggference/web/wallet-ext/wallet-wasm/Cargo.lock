@@ -424,11 +424,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-agg"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-piop",
+ "dsig-ring-switch",
+ "dsig-slab",
+ "dsig-whir",
+]
+
+[[package]]
 name = "dsig-binfield"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
  "lean-c-link",
+]
+
+[[package]]
+name = "dsig-compress"
+version = "0.1.0"
+dependencies = [
+ "dsig-agg",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-lattice-pcs",
+ "dsig-ring-switch",
+ "dsig-slab",
 ]
 
 [[package]]
@@ -490,6 +516,18 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-whir",
+]
+
+[[package]]
+name = "dsig-sheetpan"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-compress",
+ "dsig-field",
+ "dsig-keccak-gkr",
+ "dsig-slab",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -1452,9 +1490,11 @@ dependencies = [
  "dsig-field",
  "dsig-mldsa",
  "dsig-realcrypto",
+ "dsig-sidecar",
  "dsig-slab",
  "dsig-solana-wire",
  "getrandom 0.2.17",
+ "panzk-unimodular-clearing",
  "zeroize",
 ]
 
@@ -1471,6 +1511,8 @@ dependencies = [
  "dsig-field",
  "dsig-mldsa",
  "dsig-realcrypto",
+ "dsig-sheetpan",
+ "dsig-slab",
  "dsig-solana-wire",
  "ed25519-dalek",
  "getrandom 0.2.17",

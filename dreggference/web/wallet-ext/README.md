@@ -71,6 +71,10 @@ address. The wallet's calls to Solana's RPC do not go that way.
 From `dreggference/web`, after `npm ci`. The module needs the Rust target `wasm32-unknown-unknown`, the Lean toolchain of
 `dsig-v2/lean`, and Binaryen (`wasm-opt`, `wasm-metadce`). Nothing built is in Git.
 
+The wallet builds the Rust standard library with immediate abort so a panic traps in WebAssembly.
+Install the pinned toolchain once. Other modules use the repository toolchain.
+
+    rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
     node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover,names,art}.wasm
     (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up

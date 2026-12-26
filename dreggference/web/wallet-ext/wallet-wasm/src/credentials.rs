@@ -13,7 +13,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 
 use crate::engine::Digest;
-use crate::engine::credentials::{self as engine, CredentialPolicy, Presenting, SetLists, claim_subject, door_scope, scope_id, vote_subject};
+use crate::engine::credentials::{self as engine, CredentialPolicy, Presenting, SetLists, claim_subject, UNLINKABLE_TRADE_SCOPE, scope_id, vote_subject};
 use crate::intent::{Effect, info, warn};
 use crate::json::{Bytes, Hex, Num, hex};
 use crate::solana::{base58, plain};
@@ -254,7 +254,7 @@ impl Policy {
         };
         let mut effects: Vec<Effect> = (0..UNIFORM_VC_ATTRS).map(one).collect();
         effects.extend([
-            warn("The venue knows you by", format!("{}…, a tag of this credential for {once}. It is the same each time this credential is used for that, from whatever address, and unrelated to its tag for anything else", hex(&tag[..8]))),
+            if *tag == UNLINKABLE_TRADE_SCOPE { info("Credential tag", "No credential-specific tag is shared for this trade") } else { warn("The venue knows you by", format!("{}…, a tag of this credential for {once}. It is the same each time this credential is used for that, from whatever address, and unrelated to its tag for anything else", hex(&tag[..8]))) },
             info("Which credential", format!("is not shown: one of the {among} in the issuer's list of era {era}")),
             info("The issuer", "enrolled this credential, and cannot tell that a tag is of it"),
         ]);
@@ -358,7 +358,7 @@ impl Gate {
         let (credential, among) = self.credential.at(&self.tree)?;
         let sets = self.sets()?;
         let mut effects = vec![info("The venue asks for a credential", hex(&policy.venue))];
-        effects.extend(self.policy.effects(&self.credential, &credential.tag(&door_scope(&policy, self.tree.era.0)), &format!("this venue in era {}", self.tree.era.0), (self.tree.era.0, among)));
+        effects.extend(self.policy.effects(&self.credential, &credential.tag(&UNLINKABLE_TRADE_SCOPE), "this trade", (self.tree.era.0, among)));
         if sets.is_some() {
             effects.push(info("The note", "is shown to be in the venue's clean set and outside its bad set, and to be yours. Which note it is, is not shown"));
         }

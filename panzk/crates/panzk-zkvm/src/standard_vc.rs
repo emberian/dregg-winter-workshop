@@ -977,6 +977,19 @@ impl StandardVcCircuit {
     }
 
     fn for_scope(format: Format, trade: bool) -> Result<&'static Self, StandardVcError> {
+        // The standalone browser prover packs its private copy in build.rs.
+        // Both loaders supply precisely the same SLCL and SLRN to Self::load.
+        macro_rules! descriptor {
+            ($file:literal) => {{
+                #[cfg(feature = "full")]
+                { include_bytes!(concat!("../descriptors/", $file)) as &[u8] }
+                #[cfg(not(feature = "full"))]
+                {
+                    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+                    BYTES.get_or_init(|| crate::descriptor::unpack(include_bytes!(concat!(env!("OUT_DIR"), "/", $file)), $file)).as_slice()
+                }
+            }};
+        }
         static SD_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         static MDL_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         static SD: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
@@ -984,16 +997,16 @@ impl StandardVcCircuit {
         match format {
             Format::SdJwt => (if trade { &SD_TRADE } else { &SD }).get_or_init(|| {
                 Self::load(
-                    include_bytes!("../descriptors/vc_sdjwt.slcl"),
-                    include_bytes!("../descriptors/vc_sdjwt.slrn"),
+                    descriptor!("vc_sdjwt.slcl"),
+                    descriptor!("vc_sdjwt.slrn"),
                     include_str!("../descriptors/vc_sdjwt.map"),
                     trade,
                 )
             }),
             Format::Mdl => (if trade { &MDL_TRADE } else { &MDL }).get_or_init(|| {
                 Self::load(
-                    include_bytes!("../descriptors/vc_mdl.slcl"),
-                    include_bytes!("../descriptors/vc_mdl.slrn"),
+                    descriptor!("vc_mdl.slcl"),
+                    descriptor!("vc_mdl.slrn"),
                     include_str!("../descriptors/vc_mdl.map"),
                     trade,
                 )

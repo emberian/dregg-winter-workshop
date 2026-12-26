@@ -63,7 +63,8 @@ export function actionJson(v: unknown): string {
 /** The four words of 32 bytes. */
 export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" + hex.slice(16 * i, 16 * i + 16).match(/../g)!.reverse().join("")));
 
-export type NodeState = { batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
+export type PendingFlow = { escrowCm: string; tick: number; price: string; size: string; kBuy: string; kSell: string };
+export type NodeState = { keeperlessFlow?: boolean; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 export type Cleared = { seq: string; sell: boolean; amount: string; paid: string; fee: string; rate: [string, string, string, string]; filled: number; passed: string[]; leftOut: string[] };
 /** A contract that pays whoever makes its circuit cheaper (`solana_squared::bounty`): what it is for good, and as the last batch has it. */
@@ -214,8 +215,8 @@ export class Node {
   ticket(): Promise<Ticket> { return this.#ask("/ggm/ticket"); }
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
-  /** `/faucet`, `/swap`, `/renew` and `/exit`, answered when the batch is certified. */
-  desk<T>(path: "/faucet" | "/swap" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
+  /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */
+  desk<T>(path: "/faucet" | "/swap" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
   /** Whether a contract would take a circuit. It signs nothing and changes nothing. */

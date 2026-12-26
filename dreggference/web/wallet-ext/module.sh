@@ -33,8 +33,10 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   local features="--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals $3" size packed
   # shellcheck disable=SC2086
   wasm-metadce $features -f "$WORK/interface.json" "$CARGO_TARGET_DIR/$2/release/solana2_$CRATE.wasm" -o "$WORK/$1" > /dev/null
+  local opt=-O3
+  if [ "$CRATE" = prover ]; then opt=-O1; fi
   # shellcheck disable=SC2086
-  wasm-opt $features -O3 "$WORK/$1" -o "$OUT/$1"
+  wasm-opt $features "$opt" "$WORK/$1" -o "$OUT/$1"
   size="$(wc -c < "$OUT/$1" | tr -d ' ')"
   # What a browser fetches (`scripts/pack.mjs`). Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
   packed="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/$1")"

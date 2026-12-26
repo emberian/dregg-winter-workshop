@@ -37,6 +37,7 @@ choice! {
         Tranches { attach: Vec<Num> },
         Loan { unit: Num, owed: Vec<Num> },
         Forecast { cells: u32, width: Num, degree: u32 },
+        Curve { degree: u32, knots: Vec<Num>, step: Num },
     }
 }
 
@@ -50,8 +51,6 @@ record! {
         start: Num,
         open: Num,
         clear: Num,
-        /// Who is paid for the legs that nobody would have.
-        rest: H32,
     }
 }
 
@@ -104,13 +103,14 @@ impl Claims {
             Shape::Tranches { attach } => Basis::Tranches { attach: nums(attach) },
             Shape::Loan { unit, owed } => Basis::Waterfall { unit: unit.0, owed: nums(owed) },
             Shape::Forecast { cells, width, degree } => Basis::Spline { cells: *cells, width: width.0, degree: *degree },
+            Shape::Curve { degree, knots, step } => Basis::Knots { degree: *degree, knots: nums(knots), step: step.0 },
         };
         let mut rest = &self.rule.0[..];
         let rule = Rule::read(&mut rest).filter(|_| rest.is_empty()).ok_or("a rule that the wallet does not read")?;
         let k = MarketKey {
             basis, q: self.q.0, rule,
             opens: self.opens.0, deadline: self.deadline.0, epoch_slots: self.epoch_slots.0,
-            hall: self.hall.as_ref().map(|h| HallTerms { lot: h.lot.0, level: h.level.0, levels: h.levels, start: h.start.0, open: h.open.0, clear: h.clear.0, rest: short(&h.rest.0) }),
+            hall: self.hall.as_ref().map(|h| HallTerms { lot: h.lot.0, level: h.level.0, levels: h.levels, start: h.start.0, open: h.open.0, clear: h.clear.0 }),
         };
         if k.sound() && k.basis.legs() == self.legs.len() { Ok(k) } else { Err("a market whose legs do not add up".into()) }
     }

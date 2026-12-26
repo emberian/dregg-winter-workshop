@@ -192,10 +192,13 @@ pub trait Json: Sized {
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().fold(String::with_capacity(2 * b.len()), |mut s, x| {
-        write!(s, "{x:02x}").expect("a string takes it");
-        s
-    })
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(2 * b.len());
+    for &byte in b {
+        s.push(DIGITS[(byte >> 4) as usize] as char);
+        s.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    s
 }
 
 fn unhex(v: &Value) -> Read<Vec<u8>> {
@@ -289,7 +292,12 @@ impl Json for String {
 
 impl<T: Json> Json for Vec<T> {
     fn read(v: &Value) -> Read<Self> {
-        if let Value::List(l) = v { l.iter().map(T::read).collect() } else { Err("not a list".into()) }
+        let Value::List(l) = v else { return Err("not a list".into()) };
+        let mut items = Vec::with_capacity(l.len());
+        for value in l {
+            items.push(T::read(value)?);
+        }
+        Ok(items)
     }
 
     fn write(&self) -> Value {
@@ -321,7 +329,7 @@ impl<A: Json, B: Json> Json for (A, B) {
 /// `null`, or no such field.
 impl<T: Json> Json for Option<T> {
     fn read(v: &Value) -> Read<Self> {
-        if *v == Value::Null { Ok(None) } else { T::read(v).map(Some) }
+        if matches!(v, Value::Null) { Ok(None) } else { T::read(v).map(Some) }
     }
 
     fn write(&self) -> Value {
@@ -362,9 +370,20 @@ pub fn fields<'a>(v: &'a Value, names: &[&str]) -> Read<&'a [(String, Value)]> {
     }
 }
 
-pub fn field<T: Json>(o: &[(String, Value)], name: &str) -> Read<T> {
+// Keep lookup and error formatting shared across every field type in the wallet.
+#[inline(never)]
+fn lookup<'a>(o: &'a [(String, Value)], name: &str) -> &'a Value {
     let name = camel(name);
-    T::read(o.iter().find(|f| f.0 == name).map_or(&Value::Null, |f| &f.1)).map_err(|e| format!("{name}: {e}"))
+    o.iter().find(|f| f.0 == name).map_or(&Value::Null, |f| &f.1)
+}
+
+#[cold]
+pub fn context(name: &str, error: String) -> String {
+    format!("{name}: {error}")
+}
+
+pub fn field<T: Json>(o: &[(String, Value)], name: &str) -> Read<T> {
+    T::read(lookup(o, name)).map_err(|e| context(&camel(name), e))
 }
 
 /// A choice's name, and what comes with it.
@@ -398,7 +417,7 @@ macro_rules! record {
 /// An enum that is only read: `"name"`, `{"name": value}` or `{"name": {fields}}`.
 #[macro_export]
 macro_rules! choice {
-    (@make $v:ident $x:ident) => { if *$x == $crate::json::Value::Null { Ok(Self::$v) } else { Err("nothing comes with it".to_string()) } };
+    (@make $v:ident $x:ident) => { if matches!($x, $crate::json::Value::Null) { Ok(Self::$v) } else { Err("nothing comes with it".to_string()) } };
     (@make $v:ident $x:ident ($i:ty)) => { <$i as $crate::json::Json>::read($x).map(Self::$v) };
     (@make $v:ident $x:ident { $($f:ident: $t:ty),* }) => {
         (|| {
@@ -413,7 +432,7 @@ macro_rules! choice {
             pub fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
                 let (name, x) = $crate::json::chosen(v)?;
                 $(if name == $crate::json::camel(stringify!($v)) {
-                    return $crate::choice!(@make $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| format!("{name}: {e}"));
+                    return $crate::choice!(@make $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| $crate::json::context(name, e));
                 })*
                 Err(format!("no such choice: {name}"))
             }

@@ -18,7 +18,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::disclose::{self, Disclosure};
 use crate::engine::step;
 use crate::engine::pq_wallet::{WALLET_CTX, device_digest};
-use crate::intent::{Pins, Request, Scheme, Signs, review, signs};
+use crate::intent::{Pins, Request, Scheme, Signs, signs};
 use crate::json::{Bytes, Hex, Json as _, Value};
 use crate::notes::NoteKeys;
 use crate::solana::base58;
@@ -210,14 +210,11 @@ impl Keys {
     /// ([`crate::take_job`]) and answer what the page gets beside the proof.
     pub fn authorize(&self, request: &Request, pins: &Pins, shown: &[u8; 50], random: &[u8; 32]) -> Result<Value, String> {
         let account = self.account();
-        let read = review(request, pins, &account, &self.notes);
-        if let Some(why) = read.refused {
-            return Err(format!("Blind signing refused: {why}"));
-        }
-        if read.shown.0 != *shown {
+        let approved = signs(request, pins, &account, &self.notes).map_err(|why| format!("Blind signing refused: {why}"))?;
+        if approved.shown() != *shown {
             return Err("The request is not the one that was shown.".into());
         }
-        match signs(request, pins, &account, &self.notes)? {
+        match approved {
             Signs::Transaction { mut wire, at, message } => {
                 wire[at..at + 64].copy_from_slice(&self.ed.sign(&message).to_bytes());
                 Ok(answer([("signedTransaction", Bytes(wire).write())]))
@@ -250,6 +247,12 @@ impl Keys {
             }
             Signs::Spend(plan) => {
                 let made = plan.job(self.notes.secret(b"proof", &[random, shown]));
+                let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
+                crate::leave_job(job);
+                Ok(public.write())
+            }
+            Signs::FlowSelfSettle(plan) => {
+                let made = plan.job(self.notes.secret(b"flow-self-settle-proof", &[random, shown]));
                 let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
                 crate::leave_job(job);
                 Ok(public.write())

@@ -10,9 +10,12 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
 use solana2_wallet::engine::operator::{Certificate, Step};
 use solana2_wallet::json::hex;
-use solana2_wallet::light::{Package, verify};
-use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, Offer, back_salt, note_asset, renew_binding, scope, seal_paid, swap_binding, told_paid};
+use solana2_wallet::light::{Package, settled, verify};
 use solana2_wallet::sealed::slab_word;
+use solana2_wallet::engine::shielded_note::{Offer, back_salt, seal_paid, swap_binding, told_paid};
+use solana2_prover::flow_curve::{FlowEpochKey, FlowOrderCiphertext, FlowSide};
+use solana2_prover::flow_keeper::{FlowClear, FlowLadder, GRAINS, KeeperFillCap};
+use solana2_wallet::engine::shielded_note::{CIRCUITS, Job, flow_order_binding, note_asset, renew_binding, scope};
 use solana2_wallet::engine::sealed_order::{Lane, Payload, slot_ticket};
 use solana2_wallet::engine::slot_encrypt::seal::{Sealers, batch_id};
 use solana2_wallet::engine::slot_encrypt::{
@@ -31,7 +34,40 @@ fn ask1(op: &str, v: Value) -> Result<Value, String> {
 }
 
 fn pins() -> Value {
-    json!({ "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]), "chain": hex(&[11; 50]), "instance": hex(&[10; 32]) })
+    json!({ "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]), "chain": hex(&[11; 50]), "instance": hex(&[10; 32]), "flow": flow_market() })
+}
+
+/// The market of flow orders that the network pins: a grain costs 10,000 lamports and one more a tick, and holds one unit.
+fn flow_market() -> &'static Value {
+    static MARKET: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    MARKET.get_or_init(|| {
+        let deal = solana2_wallet::engine::flow_curve::FlowKeyDeal::deal_seeded([0x33; 32], 4, 3, 0, 16).unwrap();
+        json!({ "keeper": "https://node.example", "epochKey": hex(&deal.epoch_key.to_bytes()), "base": "10000", "step": "1", "size": "1" })
+    })
+}
+
+/// What of an order's job the prover makes the spend from (`KeeperFillCap::spend_job` or `admit_spend_job`).
+fn spend_of(job: &[u8]) -> &[u8] {
+    use solana2_prover::flow_keeper::{FLOW_ADMIT_SPEND_JOB, FLOW_SPEND_JOB, KeeperFillCap};
+    let rest = if let Some(r) = job.strip_prefix(FLOW_ADMIT_SPEND_JOB) {
+        &r[32 + 32 + 5 * 8 + 32 + KeeperFillCap::WIRE_BYTES..]
+    } else {
+        let r = job.strip_prefix(FLOW_SPEND_JOB).expect("an order's job");
+        &r[8 + 32 + KeeperFillCap::WIRE_BYTES..]
+    };
+    let (n, rest) = rest.split_first_chunk::<4>().unwrap();
+    &rest[u32::from_le_bytes(*n) as usize + 4..]
+}
+
+fn unframe(mut b: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let (n, rest) = b.split_first_chunk::<4>().unwrap();
+        let len = u32::from_le_bytes(*n) as usize;
+        out.push(rest[..len].to_vec());
+        b = &rest[len..];
+    }
+    out
 }
 
 fn me() -> Value {
@@ -592,6 +628,33 @@ fn a_header_is_taken_with_its_committee_and_its_data() {
     assert!(err(&|q| q.word_vars = 24).contains("Not a header"));
 }
 
+/// A vault that a node shows has settled what the committee certified, all batches up to there, or it is not taken.
+#[test]
+fn a_vault_from_a_node_is_taken_with_the_header_of_its_last_batch() {
+    use dsig_solana_wire::bridge_vault::{V_DEPOSITS, V_LAST_BATCH, V_SEQ, V_STATE, VAULT_SEED, VAULT_SPACE};
+    let (anchor, p) = package(8);
+    let (a, bytes) = (anchor.to_bytes(), p.to_bytes());
+    let mut vault = vec![0; VAULT_SPACE];
+    vault[..8].copy_from_slice(VAULT_SEED);
+    vault[V_DEPOSITS..V_DEPOSITS + 8].copy_from_slice(&9u64.to_le_bytes());
+    let none = settled(&a, &[], &vault).unwrap();
+    assert_eq!((none.settled.0, none.deposits.0), (0, 9));
+    vault[V_STATE..V_LAST_BATCH].copy_from_slice(&p.header.post_state);
+    vault[V_LAST_BATCH..V_SEQ].copy_from_slice(&p.header.leaves(&H));
+    vault[V_SEQ..V_SEQ + 8].copy_from_slice(&(p.header.seq + 1).to_le_bytes());
+    assert_eq!(settled(&a, &bytes, &vault).unwrap().settled.0, p.header.seq + 1);
+    // Another state, other batches before it, another number, no header, and one that no quorum signed.
+    for at in [V_STATE, V_STATE + 49, V_LAST_BATCH, V_SEQ - 1, V_SEQ] {
+        let mut v = vault.clone();
+        v[at] ^= 1;
+        assert!(settled(&a, &bytes, &v).unwrap_err().contains("did not certify"), "{at}");
+    }
+    assert!(settled(&a, &[], &vault).is_err());
+    let mut few = p.clone();
+    few.cert.signatures.pop();
+    assert!(settled(&a, &few.to_bytes(), &vault).unwrap_err().contains("No quorum"));
+}
+
 #[test]
 fn payments_are_found_by_their_payee_alone() {
     me();
@@ -623,7 +686,7 @@ fn shielded() -> Value {
         "exit": { "verifier": hex(&[0xe5; 32]), "key": hex(&[0xe6; 32]), "tier": "1" }, "profile": "everyday80", "leaves": leaves, "spent": [], "records": records, "recordsWhole": true })
 }
 
-fn swap(of: &Value) -> Value {
+fn old_swap(of: &Value) -> Value {
     json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
 }
 
@@ -634,7 +697,7 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
     let of = shielded();
     let held = ask1("holdings", json!({ "of": of, "pins": pins() })).unwrap();
     assert_eq!(held.as_array().unwrap().iter().map(|h| (h["leafIndex"].as_str().unwrap(), h["asset"].as_str().unwrap())).collect::<Vec<_>>(), [("6", "0"), ("7", "0"), ("8", "7"), ("9", "0")]);
-    let request = swap(&of);
+    let request = old_swap(&of);
     let r = review(&request);
     assert_eq!(r["refused"], Value::Null, "{r}");
     let text = text_of(&r);
@@ -688,6 +751,155 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
         [("5000000000", false), ("3000000000", true), ("900", false), ("2000000000", false), ("450", false), ("500000000", false), ("500000000", false)]
     );
     // The next one takes another note.
+    assert!(text_of(&review(&old_swap(&after))).contains("a note of 5 SOL"));
+}
+
+fn swap(of: &Value) -> Value {
+    json!({ "submitFlowOrder": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
+}
+
+#[test]
+fn an_order_is_shown_and_then_left_for_the_prover() {
+    use dreggference_wire::pool_spend::quad_path_root;
+    use solana2_prover::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
+    use solana2_prover::flow_settle::{SelfTerms, check_self_settle};
+    use solana2_prover::shielded_note::flow_self_settle_binding;
+    use solana2_prover::shielded_spend::Spend;
+    me();
+    let mut of = shielded();
+    of["exit"] = Value::Null;
+    let held = ask1("holdings", json!({ "of": of, "pins": pins() })).unwrap();
+    assert_eq!(held.as_array().unwrap().iter().map(|h| (h["leafIndex"].as_str().unwrap(), h["asset"].as_str().unwrap())).collect::<Vec<_>>(), [("6", "0"), ("7", "0"), ("8", "7"), ("9", "0")]);
+    let request = swap(&of);
+    let mut unpinned = pins();
+    unpinned["flow"] = Value::Null;
+    assert!(ask1("review", json!({ "request": request, "pins": unpinned })).unwrap()["refused"].as_str().unwrap().contains("flow epoch key"));
+    let with_scope = ask1("holdingsWithScope", json!({ "of": of, "pins": pins() })).unwrap();
+    assert_eq!(with_scope[0], held);
+    assert_eq!(with_scope[1], ask1("noteScope", json!({ "of": of, "pins": pins() })).unwrap());
+    assert_ne!(review(&old_swap(&of))["shown"], review(&request)["shown"]);
+    // Default mode is keeperless zero-disclosure: no plaintext terms disclosed to the sequencer.
+    let r = review(&request);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let text = text_of(&r);
+    for says in ["Gives at most: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "2 lots of 256 units, at tick 127", "slot 99", "You must collect the payout", "Everyday80"] {
+        assert!(text.contains(says), "{says}: {text}");
+    }
+    assert!(take_job().is_none(), "a reading leaves nothing to prove");
+    assert!(sign(&request, &json!(hex(&[1; 50]))).unwrap_err().contains("not the one that was shown") && take_job().is_none());
+
+    let s = sign(&request, &r["shown"]).unwrap();
+    assert_eq!(s["keeperCap"], Value::Null, "keeperless mode must not emit plaintext keeperCap");
+    let bytes = take_job().expect("a job");
+    assert!(take_job().is_none(), "it is given once");
+    let job = Job::from_bytes(spend_of(&bytes)).unwrap();
+    let x = &job.spending;
+    // Explicit keeper opt-in still produces the capability and warns the user.
+    let mut keeper_req = request.clone();
+    keeper_req["submitFlowOrder"]["useKeeper"] = json!(true);
+    assert!(sign(&keeper_req, &r["shown"]).is_err() && take_job().is_none());
+    let mut vault_request = request.clone();
+    vault_request["submitFlowOrder"]["of"] = shielded();
+    assert!(review(&vault_request)["refused"].as_str().unwrap().contains("requires a keeper"));
+    vault_request["submitFlowOrder"]["useKeeper"] = json!(true);
+    assert_eq!(review(&vault_request)["refused"], Value::Null);
+    let kr = review(&keeper_req);
+    assert!(text_of(&kr).contains("https://node.example"));
+    let ks = sign(&keeper_req, &kr["shown"]).unwrap();
+    assert!(take_job().expect("keeper job").starts_with(b"SSQFLOW2"));
+    let cap = KeeperFillCap::from_bytes(&un(&ks["keeperCap"])).unwrap();
+    // What the node reads of the answer, by its own readers: the ciphertext, and the binding to the spend.
+    let wire = un(&s["flowCiphertext"]);
+    let ct = FlowOrderCiphertext::from_bytes(&wire).unwrap();
+    let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
+    assert_eq!((ct.to_bytes(), hex(&ct.venue_id), hex(&cap.venue_id)), (wire.clone(), s["venueId"].as_str().unwrap().into(), hex(&[0xb0; 32])));
+    assert_eq!((x.scope, x.binding, x.out, x.at, job.circuit), (at, flow_order_binding(&at, &cap.venue_id, 99, &wire), 0, 7, CIRCUITS[0]));
+    assert_eq!((x.owned.note.amount, x.owned.note.asset_id), (3_000_000_000, note_asset(0)));
+    assert_eq!(quad_path_root(&x.owned.note.commitment(), &x.path), x.root);
+    // The capability opens the escrow, which is the spend's first note, and pays for the order at every price up to its limit.
+    let (money, goods) = (note_asset(0), note_asset(7));
+    let ladder = FlowLadder { base: 10_000, step: 1, size: 1 };
+    assert_eq!((cap.escrow(&money, &goods), x.made[0].commitment()), (x.made[0], ct.escrow_note_cm));
+    assert_eq!((cap.spec.side, cap.spec.lot_qty, cap.spec.limit_tick, cap.amount), (FlowSide::Buy, 2, 127, 2_500_000_000));
+    cap.funded(&ladder).unwrap();
+    assert_eq!((x.made[1].amount, x.made[2].amount), (500_000_000, 0));
+    // `flow.json` is the market that the browser's test pins.
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/flow.json");
+    let made = flow_market().to_string() + "\n";
+    if std::env::var_os("WRITE_FIXTURES").is_some() {
+        std::fs::write(file, &made).unwrap();
+    }
+    assert!(std::fs::read_to_string(file).unwrap() == made, "fixtures/flow.json: run with WRITE_FIXTURES=1");
+    // The key it is encrypted under is the pinned one, and the prover returns framed `[spend, flowAdmit]`.
+    let key = FlowEpochKey::from_bytes(&un(&flow_market()["epochKey"])).unwrap();
+    let proved_parts = unframe(&solana2_prover::prove(&bytes).unwrap());
+    assert_eq!(proved_parts.len(), 2);
+    let proof = Spend::from_bytes(&proved_parts[0]).unwrap();
+    let admit = FlowAdmissionProof::from_bytes(&proved_parts[1]).unwrap();
+    assert_eq!((proof.made[0], hex(&proof.nullifiers[0])), (ct.escrow_note_cm, s["nullifier"].as_str().unwrap().into()));
+    let admit_st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
+    verify_flow_admission(&admit_st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile).unwrap();
+    // Of the note that is spent, no key, salt, owner or commitment is in the answer.
+    let told = s.to_string();
+    for secret in [&x.owned.key[..], &x.owned.guard, &x.owned.note.salt, &x.owned.note.owner_root, &x.owned.note.commitment()] {
+        assert!(!told.contains(&hex(secret)));
+    }
+
+    // A batch clears at tick 5 and the owner self-settles via `settleFlowOrder` (zero order grains revealed).
+    let clear = FlowClear::new(&ladder, 5, GRAINS, GRAINS).unwrap();
+    let settle_req = json!({
+        "settleFlowOrder": {
+            "of": of,
+            "nullifier": s["nullifier"],
+            "sell": false,
+            "amount": "2500000000",
+            "least": "400",
+            "until": "99",
+            "tick": clear.tick.to_string(),
+            "price": clear.price.to_string(),
+            "size": clear.size.to_string(),
+            "kBuy": clear.k_buy.to_string(),
+            "kSell": clear.k_sell.to_string(),
+        }
+    });
+    let mut bent = settle_req.clone();
+    bent["settleFlowOrder"]["price"] = json!("1");
+    assert!(review(&bent)["refused"].as_str().unwrap().contains("pinned ladder"));
+    let sr = review(&settle_req);
+    assert_eq!(sr["refused"], Value::Null, "{sr}");
+    assert!(text_of(&sr).contains("Receives money"));
+    let ss = sign(&settle_req, &sr["shown"]).unwrap();
+    let settle_job = take_job().expect("self-settle job");
+    let settle_parts = unframe(&solana2_prover::prove(&settle_job).unwrap());
+    assert_eq!(settle_parts.len(), 6);
+    let settle_proof = dsig_slab::slab_circuit::SlabCircuitProof::from_bytes(&settle_parts[5]).unwrap();
+    let self_terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
+    let settled_cms: [[u8; 32]; 3] = [
+        settle_parts[0].as_slice().try_into().unwrap(),
+        settle_parts[1].as_slice().try_into().unwrap(),
+        settle_parts[2].as_slice().try_into().unwrap(),
+    ];
+    check_self_settle(&self_terms, &settled_cms, &flow_self_settle_binding(&at), job.profile, &settle_proof).unwrap();
+
+    // The self-settled notes match the keeper payout rule bit-for-bit, and scanning finds them plus change.
+    let paid = cap.mint(&clear, &money, &goods).unwrap();
+    let back = 2_500_000_000 - 2 * GRAINS * 10_005;
+    assert_eq!((paid.goods.amount, paid.money.amount), (2 * GRAINS, back));
+    assert_eq!(settled_cms, [ct.escrow_note_cm, paid.money.commitment(), paid.goods.commitment()]);
+    assert_eq!(ss["escrowCm"], json!(hex(&ct.escrow_note_cm)));
+    let mut after = of.clone();
+    let mut push = |list: &str, v: Value| after[list].as_array_mut().unwrap().push(v);
+    push("leaves", ss["moneyRecord"]["commitment"].clone());
+    push("records", ss["moneyRecord"].clone());
+    push("leaves", ss["goodsRecord"]["commitment"].clone());
+    push("records", ss["goodsRecord"].clone());
+    push("leaves", s["change"]["commitment"].clone());
+    push("records", s["change"].clone());
+    push("spent", s["nullifier"].clone());
+    let held = ask1("holdings", json!({ "of": after, "pins": pins() })).unwrap();
+    let held: Vec<_> = held.as_array().unwrap().iter().map(|h| (h["asset"].as_str().unwrap(), h["amount"].as_str().unwrap().parse::<u64>().unwrap(), h["spent"].as_bool().unwrap())).collect();
+    assert_eq!(held, [("0", 5_000_000_000, false), ("0", 3_000_000_000, true), ("7", 900, false), ("0", 2_000_000_000, false), ("0", back, false), ("7", 2 * GRAINS, false), ("0", 500_000_000, false)]);
+    // The next one takes another note.
     assert!(text_of(&review(&swap(&after))).contains("a note of 5 SOL"));
 }
 
@@ -695,12 +907,13 @@ fn a_shielded_swap_is_shown_and_then_left_for_the_prover() {
 #[test]
 fn a_spend_of_a_whole_note_looks_like_any_other() {
     me();
-    let of = shielded();
+    let mut of = shielded();
+    of["exit"] = Value::Null;
     let mut whole = swap(&of);
-    whole["shieldedSwap"]["amount"] = json!("3000000000");
+    whole["submitFlowOrder"]["amount"] = json!("3000000000");
     let [part, all] = [swap(&of), whole].map(|request| {
         let s = sign(&request, &review(&request)["shown"]).unwrap();
-        (s, Job::from_bytes(&take_job().expect("a job")).unwrap().spending)
+        (s, Job::from_bytes(spend_of(&take_job().expect("a job"))).unwrap().spending)
     });
     assert_eq!((part.1.made[1].amount, all.1.made[1].amount), (500_000_000, 0));
     let shape = |s: &Value| s["change"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().map(str::len))).collect::<Vec<_>>();
@@ -716,11 +929,12 @@ fn a_spend_of_a_whole_note_looks_like_any_other() {
 #[test]
 fn an_offer_is_taken_back_by_its_owner_alone() {
     me();
-    let of = shielded();
+    let mut of = shielded();
+    of["exit"] = Value::Null;
     let offered = sign(&swap(&of), &review(&swap(&of))["shown"]).unwrap();
     drop(take_job());
     let mut next = swap(&of);
-    next["shieldedSwap"]["avoid"] = json!([offered["nullifier"]]);
+    next["submitFlowOrder"]["avoid"] = json!([offered["nullifier"]]);
     assert!(text_of(&review(&next)).contains("a note of 5 SOL"));
     let renew = json!({ "shieldedRenew": { "of": of, "nullifier": offered["nullifier"] } });
     let r = review(&renew);
@@ -743,15 +957,16 @@ fn an_offer_is_taken_back_by_its_owner_alone() {
 #[test]
 fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
     me();
-    let of = shielded();
+    let mut of = shielded();
+    of["exit"] = Value::Null;
     for (at, v, why) in [
-        ("/shieldedSwap/least", json!("0"), "without a limit"), ("/shieldedSwap/amount", json!("0"), "an offer of nothing"), ("/shieldedSwap/amount", json!("10000000001"), "no unspent note"),
-        ("/shieldedSwap/amount", json!("8000000001"), "consolidate up to 8 notes first"),
-        ("/shieldedSwap/of/leaves/7", json!(hex(&[9; 32])), "comes back"), ("/shieldedSwap/of/records", json!([]), "no unspent note"), ("/shieldedSwap/of/asset", json!("0"), "lamports for lamports"),
-        ("/shieldedSwap/to", json!("01"), "Not a payment address"),
+        ("/submitFlowOrder/least", json!("0"), "without a limit"), ("/submitFlowOrder/amount", json!("0"), "an order of nothing"), ("/submitFlowOrder/amount", json!("10000000001"), "no unspent note"),
+        ("/submitFlowOrder/amount", json!("8000000001"), "consolidate up to 8 notes first"),
+        ("/submitFlowOrder/of/leaves/7", json!(hex(&[9; 32])), "comes back"), ("/submitFlowOrder/of/records", json!([]), "no unspent note"), ("/submitFlowOrder/of/asset", json!("0"), "lamports for lamports"),
+        ("/submitFlowOrder/to", json!("01"), "Not a payment address"),
     ] {
         let mut request = swap(&of);
-        if at.ends_with("/to") { request["shieldedSwap"]["to"] = v } else { *request.pointer_mut(at).unwrap() = v }
+        if at.ends_with("/to") { request["submitFlowOrder"]["to"] = v } else { *request.pointer_mut(at).unwrap() = v }
         let r = review(&request);
         // A note that is not in the tree is passed over: the next one is taken.
         if why == "comes back" {
@@ -766,15 +981,21 @@ fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
     let friend = { open(&mut [8; 32]); let a = ask1("address", json!({ "nonce": "1" })).unwrap()["address"].clone(); me(); a };
     for (k, v) in [("sell", json!(true)), ("amount", json!("2500000001")), ("least", json!("399")), ("until", json!("100")), ("to", friend)] {
         let mut request = swap(&of);
-        request["shieldedSwap"][k] = v;
-        if k == "sell" { request["shieldedSwap"]["amount"] = json!("900") }
+        request["submitFlowOrder"][k] = v;
+        if k == "sell" { request["submitFlowOrder"]["amount"] = json!("768") }
         let r = review(&request);
         assert_eq!(r["refused"], Value::Null, "{k}");
         assert_eq!(text_of(&r).contains("Paid to somebody else"), k == "to");
         assert!(sign(&request, &shown).unwrap_err().contains("not the one that was shown") && take_job().is_none(), "{k}");
     }
+    // A sale is of whole lots, and no limit above the market's last price can be written down.
+    for (sell, amount, least, why) in [(true, "900", "400", "256-unit lots"), (true, "768", "900000000000", "No tick"), (false, "5000", "400", "No tick")] {
+        let mut request = swap(&of);
+        for (k, v) in [("sell", json!(sell)), ("amount", json!(amount)), ("least", json!(least))] { request["submitFlowOrder"][k] = v }
+        assert!(review(&request)["refused"].as_str().unwrap().contains(why), "{why}");
+    }
     let mut elsewhere = swap(&of);
-    elsewhere["shieldedSwap"]["of"]["account"] = json!(hex(&[0xc6; 32]));
+    elsewhere["submitFlowOrder"]["of"]["account"] = json!(hex(&[0xc6; 32]));
     assert!(sign(&elsewhere, &shown).is_err());
 }
 
@@ -1458,44 +1679,6 @@ fn an_envelope_under_a_ticket_is_opened_by_the_seats_alone() {
     assert!(ask1("authorize", json!({ "request": other, "pins": pins, "shown": look(&first)["shown"], "random": hex(&[3; 32]) })).unwrap_err().contains("not the one that was shown"));
 }
 
-/// A slab after the one that is pinned: a wallet seals to it when the committee that the hand-overs lead to signed it, every member its own root, and to nothing else.
-#[test]
-fn a_later_slab_is_its_committees_by_their_signatures() {
-    me();
-    let (_, first, _, told, mut pins) = slab(5);
-    let (anchor, p) = package(8);
-    pins["anchor"] = json!(hex(&anchor.to_bytes()));
-    let seats = committee(30);
-    let now = p.walk[1].next;
-    let handoffs = { let mut b = p.to_bytes(); let end = b.len() - Package { walk: vec![], ..p.clone() }.to_bytes().len() + 1; b.truncate(end); b };
-    let setup = Setup::new_single_use(first.seed, 4).unwrap();
-    let trees: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 2, [i as u8 + 40; 32]).build_slab_tree(&setup, 12, 8).unwrap()).collect();
-    let signatures: Vec<_> = (0..4).map(|i| hex(&seats[i].sign(&slab_word(&now, 12, i as u32, 8, &trees[i].root())).to_bytes())).collect();
-    let mut v = json!({ "ticket": 3, "token": null, "holds": { "name": { "transaction": hex(&[0xaa; 70]) } } });
-    v["columns"] = trees.iter().map(|t| t.open_column(3).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
-    v["slab"] = json!({ "seed": hex(&first.seed), "epoch": "2", "slab": 12, "tickets": 8, "threshold": 3, "roots": trees.iter().map(|t| hex(&t.root())).collect::<Vec<_>>() });
-    v["by"] = json!({ "first": told["slab"], "handoffs": hex(&handoffs), "members": seats.iter().map(|k| hex(k.verifying_key().as_bytes())).collect::<Vec<_>>(), "signatures": signatures });
-    let look = |v: &Value| ask1("review", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins })).unwrap();
-    let r = look(&v);
-    assert_eq!(r["refused"], Value::Null, "{r}");
-    let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
-    let e = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
-    assert_eq!((e.epoch, e.slab_id, e.ticket_j), (2, 12, 3));
-
-    let others: Vec<_> = committee(20).iter().map(|k| hex(k.verifying_key().as_bytes())).collect();
-    for (at, x) in [
-        ("slab/roots/1", json!(hex(&[6; 32]))), ("slab/epoch", json!("1")), ("slab/threshold", json!(2)), ("slab/tickets", json!(4)), ("slab/slab", json!(13)), ("slab/seed", json!(hex(&[4; 32]))),
-        ("by", Value::Null), ("by/first/threshold", json!(2)), ("by/handoffs", json!("00")), ("by/members", json!(others)), ("by/signatures/3", v["by"]["signatures"][0].clone()), ("by/signatures", json!([])),
-    ] {
-        let mut bent = v.clone();
-        *bent.pointer_mut(&format!("/{at}")).unwrap() = x;
-        assert!(look(&bent)["refused"].as_str().is_some_and(|w| w.contains("could read it now")), "{at}");
-    }
-    // What a member signs is what the node has it sign (`tickets::tests::a_word_is_what_the_wallet_reads`).
-    let of = Handoff { instance: [7; 32], epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], committee_size: 4, fault_bound: 1, quorum: 3 };
-    assert_eq!(hex(&slab_word(&of, 6, 2, 8, &[9; 32])), "99c26d8aedbae5fdf13513dc3835a29d951a2bdde8f71233d5de6d2c0d03adce35bd5f7bedd66a1ed5a7b49595cfe00c6fbd");
-}
-
 /// The least prices at which one bundle of two goods meets a seller of each, checked as a page checks it.
 #[test]
 fn a_cleared_batch_is_checked_without_the_node() {
@@ -1533,4 +1716,42 @@ fn a_part_of_a_bundle_that_nobody_took_goes_back() {
         *other.pointer_mut(at).unwrap() = v;
         assert!(shown.iter().all(|l| check(&{ let mut o = other.clone(); o["least"] = l.clone(); o }).is_err()), "{at}");
     }
+}
+
+/// A slab after the one that is pinned: a wallet seals to it when the committee that the hand-overs lead to signed it, every member its own root, and to nothing else.
+#[test]
+fn a_later_slab_is_its_committees_by_their_signatures() {
+    me();
+    let (_, first, _, told, mut pins) = slab(5);
+    let (anchor, p) = package(8);
+    pins["anchor"] = json!(hex(&anchor.to_bytes()));
+    let seats = committee(30);
+    let now = p.walk[1].next;
+    let handoffs = { let mut b = p.to_bytes(); let end = b.len() - Package { walk: vec![], ..p.clone() }.to_bytes().len() + 1; b.truncate(end); b };
+    let setup = Setup::new_single_use(first.seed, 4).unwrap();
+    let trees: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 2, [i as u8 + 40; 32]).build_slab_tree(&setup, 12, 8).unwrap()).collect();
+    let signatures: Vec<_> = (0..4).map(|i| hex(&seats[i].sign(&slab_word(&now, 12, i as u32, 8, &trees[i].root())).to_bytes())).collect();
+    let mut v = json!({ "ticket": 3, "token": null, "holds": { "name": { "transaction": hex(&[0xaa; 70]) } } });
+    v["columns"] = trees.iter().map(|t| t.open_column(3).unwrap()).map(|c| json!({ "member": c.member, "key": hex(&c.u_bytes), "path": hex(c.path.as_flattened()) })).collect();
+    v["slab"] = json!({ "seed": hex(&first.seed), "epoch": "2", "slab": 12, "tickets": 8, "threshold": 3, "roots": trees.iter().map(|t| hex(&t.root())).collect::<Vec<_>>() });
+    v["by"] = json!({ "first": told["slab"], "handoffs": hex(&handoffs), "members": seats.iter().map(|k| hex(k.verifying_key().as_bytes())).collect::<Vec<_>>(), "signatures": signatures });
+    let look = |v: &Value| ask1("review", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins })).unwrap();
+    let r = look(&v);
+    assert_eq!(r["refused"], Value::Null, "{r}");
+    let made = ask1("authorize", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins, "shown": r["shown"], "random": hex(&[3; 32]) })).unwrap();
+    let e = SingleUseTicketEnvelope::from_bytes(&un(&made["envelope"])).unwrap();
+    assert_eq!((e.epoch, e.slab_id, e.ticket_j), (2, 12, 3));
+
+    let others: Vec<_> = committee(20).iter().map(|k| hex(k.verifying_key().as_bytes())).collect();
+    for (at, x) in [
+        ("slab/roots/1", json!(hex(&[6; 32]))), ("slab/epoch", json!("1")), ("slab/threshold", json!(2)), ("slab/tickets", json!(4)), ("slab/slab", json!(13)), ("slab/seed", json!(hex(&[4; 32]))),
+        ("by", Value::Null), ("by/first/threshold", json!(2)), ("by/handoffs", json!("00")), ("by/members", json!(others)), ("by/signatures/3", v["by"]["signatures"][0].clone()), ("by/signatures", json!([])),
+    ] {
+        let mut bent = v.clone();
+        *bent.pointer_mut(&format!("/{at}")).unwrap() = x;
+        assert!(look(&bent)["refused"].as_str().is_some_and(|w| w.contains("could read it now")), "{at}");
+    }
+    // What a member signs is what the node has it sign (`tickets::tests::a_word_is_what_the_wallet_reads`).
+    let of = Handoff { instance: [7; 32], epoch: 5, prev_entry: [2; 32], prev_closing_batch: [3; 32], members_root: [1; 32], committee_size: 4, fault_bound: 1, quorum: 3 };
+    assert_eq!(hex(&slab_word(&of, 6, 2, 8, &[9; 32])), "99c26d8aedbae5fdf13513dc3835a29d951a2bdde8f71233d5de6d2c0d03adce35bd5f7bedd66a1ed5a7b49595cfe00c6fbd");
 }

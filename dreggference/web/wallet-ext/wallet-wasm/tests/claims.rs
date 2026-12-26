@@ -18,8 +18,6 @@ use solana2_wallet::{call, open, take_job};
 
 const MARKET: [u8; 32] = [0xe1; 32];
 const INSTANCE: [u8; 32] = [10; 32];
-/// Whom the hall's market pays for the legs that nobody would have.
-const REST: [u8; 32] = [8; 32];
 const Q: u64 = 1_000_000;
 const FEE: u64 = 5_000;
 
@@ -78,7 +76,7 @@ fn key() -> MarketKey {
 fn market(k: &MarketKey) -> Value {
     let mut rule = vec![];
     k.rule.write(&mut rule);
-    let hall = k.hall.as_ref().map(|h| json!({ "lot": h.lot.to_string(), "level": h.level.to_string(), "levels": h.levels, "start": h.start.to_string(), "open": h.open.to_string(), "clear": h.clear.to_string(), "rest": hex(&REST) }));
+    let hall = k.hall.as_ref().map(|h| json!({ "lot": h.lot.to_string(), "level": h.level.to_string(), "levels": h.levels, "start": h.start.to_string(), "open": h.open.to_string(), "clear": h.clear.to_string() }));
     json!({ "address": hex(&MARKET), "hall": hall, "shape": { "ranges": { "cuts": ["100"] } }, "legs": ["Under", "Over"], "q": Q.to_string(), "opens": "5", "deadline": "90", "epochSlots": "1000",
         "rule": hex(&rule), "profile": "everyday80", "leaves": [], "spent": [], "records": [], "recordsWhole": true })
 }
@@ -184,12 +182,12 @@ fn a_set_is_made_paid_on_and_redeemed_and_each_proof_is_of_what_the_ledger_check
 #[test]
 fn legs_are_sold_and_bought_in_the_hall_and_taken_out() {
     open(&mut [7; 32]);
-    let k = MarketKey { hall: Some(HallTerms { lot: 1, level: Q / 100, levels: 102, start: 0, open: 3, clear: 10, rest: short(&REST) }), ..key() };
+    let k = MarketKey { hall: Some(HallTerms { lot: 1, level: Q / 100, levels: 102, start: 0, open: 3, clear: 10 }), ..key() };
     let mut of = market(&k);
     assert_eq!(un(&ask(json!({ "claimsKey": { "of": of } })).unwrap()), k.digest()[..32]);
     let mut other = of.clone();
-    other["hall"]["rest"] = json!(hex(&[9; 32]));
-    assert_ne!(un(&ask(json!({ "claimsKey": { "of": other } })).unwrap()), k.digest()[..32], "who has what is left is in the key");
+    other["hall"]["clear"] = json!("11");
+    assert_ne!(un(&ask(json!({ "claimsKey": { "of": other } })).unwrap()), k.digest()[..32], "the hall's terms are in the key");
 
     let at = json!({ "nonce": "0", "slot": "9" });
     let account = json!({ "account": at });

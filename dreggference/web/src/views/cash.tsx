@@ -143,11 +143,11 @@ function Do(p: { session: Session; hand: Hand; needs?: boolean; children: JSX.El
 /** Offers whose price has not come. The notes are the wallet's all along. */
 function Waits(p: { session: Session }) {
   const all = () => p.session.view()?.waiting ?? [], amounts = (w: { sell: boolean; amount: string; least: string }) => w.sell ? [token(BigInt(w.amount)), sol(BigInt(w.least))] : [sol(BigInt(w.amount)), token(BigInt(w.least))];
-  const one = (id: string) => doing(() => p.session.act(x => x.renew(id)));
+  const one = (id: string, cleared = false) => doing(() => p.session.act(x => cleared ? x.settleFlow(id) : x.renew(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
-    <ul class="log"><Rows each={all()} by={w => w.id}>{w => { const back = one(w.id); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.over ? "over" : `until slot ${w.until}`}</span><p>{w.over ? "No batch fills it any more. Your note was never spent." : "Your note is not spent. Each batch tries again when the price moves."}</p>
-      <Go of={back} name="Take back" busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
+    <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared)}>{w => { const back = one(w.id, w.cleared); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
+      <span>{w.cleared ? "cleared" : w.over ? "over" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.over ? "No batch fills it any more. Your note was never spent." : "Your note is not spent. Each batch tries again when the price moves."}</p>
+      <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
   </Panel></Show>;
 }
 

@@ -362,7 +362,7 @@ try {
   assert.match((await ask(other, "disclose", { ...about, of: { ...about.of, records: [] } })).error, /None of these notes/);
   const notes = await answering(() => ask(other, "notes", of), press("Allow"));
   assert.deepEqual(notes.map(n => [n.leafIndex, n.asset, n.amount, n.spent]), [["2", "0", "5000000000", false], ["3", "0", "3000000000", false], ["4", "7", "900", false]]);
-  const swap = { of, sell: false, amount: "2500000000", least: "400" };
+  const swap = { of, useKeeper: true, sell: false, amount: "2500000000", least: "400" };
   let approved;
   const proved = await answering(() => ask(other, "swap", swap), press("Allow"), async w => { await press("Approve")(w); approved = performance.now(); });
   const swapTook = performance.now() - approved;
@@ -373,7 +373,7 @@ try {
   assert.deepEqual([handed.length, order.spend, order.until, order.venueId, proved.settled], [1, proved.spend, "99", of.pool.slice(0, 64), { waits: true, until: "99", met: false }]);
   // The spend makes the escrow that the ciphertext and the payout's record name, and the change.
   assert.deepEqual([part(1), part(3), part(4)], [proved.nullifier, order.payout.commitment, order.change.commitment]);
-  assert(order.flowCiphertext.includes(part(3)) && order.keeperCap.length > 0);
+  assert(order.flowCiphertext.includes(part(3)) && order.keeperCap.length > 0 && order.flowAdmit.length > 0);
   for (const kept of [order.keeperCap, order.flowCiphertext, order.payout.ciphertext]) assert(!JSON.stringify(proved).includes(kept), "the page is not told the order");
   assert(!JSON.stringify(proved).includes(mineNotes[1].commitment), "which note it was, the page is not told");
   assert.match((await answering(() => ask(other, "swap", swap), press("Decline"))).error, /declined/);

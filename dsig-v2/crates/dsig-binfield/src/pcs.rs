@@ -74,6 +74,7 @@ pub const DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"binpcs/4");
 
 /// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`], [`open`] and the verifier
 /// (`verify_inner`: before the query phase, then the query phase's parts) to stderr.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
@@ -81,8 +82,10 @@ fn trace_enabled() -> bool {
 
 /// The phase timer [`trace_enabled`] reports through: `lap(what)` prints the time and the bytes
 /// streamed ([`dsig_field::traffic`]) since the last lap.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct PhaseTrace(Option<(std::time::Instant, dsig_field::traffic::Traffic)>);
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl PhaseTrace {
     pub(crate) fn start() -> Self {
         Self(trace_enabled().then(|| (std::time::Instant::now(), dsig_field::traffic::snapshot())))
@@ -96,6 +99,27 @@ impl PhaseTrace {
             *traffic = now;
         }
     }
+}
+
+/// Zero-overhead phase timer on `wasm32-unknown-unknown` (no stderr/env; avoids linking `fmt::float`).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[inline(always)]
+fn trace_enabled() -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) struct PhaseTrace;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl PhaseTrace {
+    #[inline(always)]
+    pub(crate) fn start() -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    pub(crate) fn lap(&mut self, _what: core::fmt::Arguments<'_>) {}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

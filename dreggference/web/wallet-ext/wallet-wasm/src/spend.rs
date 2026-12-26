@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Spends of shielded notes: an offer to swap one against a ledger's public pool, the renewal that takes such an offer back, and an exit to an
-//! address on L1.
+//! Spends of shielded notes: an order of a flow curve, which is encrypted and escrows what it gives, the renewal that takes back the note of one that
+//! waits, and an exit to an address on L1.
 //!
 //! **The page does not say which note.** It gives the account as everybody sees it: all commitments, all nullifiers, all payments. The
 //! wallet finds its own notes among them, takes the least that is enough, and makes the tree and the root itself.
 //!
-//! **What is shown is what is proved.** [`plan`] makes the whole statement from the fields it shows: the notes the spend makes, the
+//! **What is shown is what is proved.** [`Swap::flow`] makes the whole statement from the fields it shows: the notes the spend makes, the
 //! account, the last slot. [`crate::keys::Keys::authorize`] makes the same plan again and hands its [`Job`] to the prover on this
 //! device. The page gets the proof, the terms it asked for, and of the note that was spent its nullifier. (A site that the
 //! user lets see the wallet's notes sees which one becomes spent.)
@@ -15,13 +15,15 @@
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_binfield::BinZkProfile;
+use crate::engine::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+use crate::engine::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap};
 use dsig_field::keccak::digest50_framed as digest50;
-use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
+use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
 
 use crate::engine::shielded_note::{
-    CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Offer, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
-    consolidate_binding, exit_binding, exit_notes_from_total, intent_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes, scope, swap_binding,
+    CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
+    Offer, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes, scope, seal_flow_amount,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -35,6 +37,8 @@ use crate::solana::{account, sol};
 
 /// Amounts of a step ledger are below this (`step::LIMIT`).
 const LIMIT: u64 = 1 << 62;
+/// Maximum single-order lot count admissible by `PanZk.Pool.FlowOrderAdmission` (`flow_admit::FLOW_ADMIT_MAX_LOTS`).
+const FLOW_ADMIT_MAX_LOTS: u64 = 1 << 30;
 
 /// The parameters of a ledger's proofs, or a venue's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +113,18 @@ record! {
 }
 
 record! {
+    /// The pinned market's epoch key and price ladder. Its sequencer acts as the holder's settlement keeper.
+    #[derive(Clone, Debug)]
+    pub struct FlowMarket {
+        pub epoch_key: Bytes,
+        pub keeper: String,
+        pub base: Num,
+        pub step: Num,
+        pub size: Num,
+    }
+}
+
+record! {
     #[derive(Clone, Debug)]
     pub struct Swap {
         of: Shielded,
@@ -124,6 +140,41 @@ record! {
         avoid: Option<Vec<Hex<32>>>,
         /// What the account's venue asks beside the spend, where it asks for anything.
         gate: Option<Gate>,
+        /// Explicit opt-in to disclose plaintext order terms (`KeeperFillCap`) to the sequencer for same-block keeper settlement.
+        /// Defaults to `false` (keeperless zero-disclosure mode: proved by `FlowOrderAdmission`, self-settled by the owner).
+        use_keeper: Option<bool>,
+    }
+}
+
+record! {
+    /// Owner self-settlement of a cleared keeperless flow-curve order (`PanZk.Pool.FlowSelfSettle`).
+    #[derive(Clone, Debug)]
+    pub struct SelfSettle {
+        of: Shielded,
+        /// Primary input nullifier of the submitted flow order (and optional second nullifier for 2-input spends).
+        nullifier: Hex<32>,
+        second_nullifier: Option<Hex<32>>,
+        sell: bool,
+        amount: Num,
+        least: Num,
+        until: Num,
+        to: Option<Bytes>,
+        /// Public clearing parameters from `/state`'s `pendingFlowSettles`.
+        tick: Num,
+        price: Num,
+        size: Num,
+        k_buy: Num,
+        k_sell: Num,
+    }
+}
+
+record! {
+    /// What is returned beside the `FlowSelfSettle` proof for `POST /flow-settle`.
+    #[derive(Clone, Debug)]
+    pub struct SelfSettlePublic {
+        pub escrow_cm: Hex<32>,
+        pub money_record: Record,
+        pub goods_record: Record,
     }
 }
 
@@ -147,30 +198,6 @@ record! {
         fee: Num,
         /// With it what is left of the note stays clean at the venue.
         gate: Option<Gate>,
-    }
-}
-
-record! {
-    /// A note of this wallet in a shielded account.
-    #[derive(Clone, Debug)]
-    pub struct Holding {
-        commitment: Hex<32>,
-        leaf_index: Num,
-        asset: Num,
-        amount: Num,
-        spent: bool,
-    }
-}
-
-record! {
-    #[derive(Clone, Debug)]
-    pub struct Terms {
-        sell: bool,
-        amount: Num,
-        least: Num,
-        owner: Hex<32>,
-        salt_in: Hex<24>,
-        salt_out: Hex<24>,
     }
 }
 
@@ -201,18 +228,114 @@ record! {
 }
 
 record! {
-    /// What the page gets beside the proof. Whoever clears a swap needs the offer; the records are for the ledger to publish.
+    /// A note of this wallet in a shielded account.
+    #[derive(Clone, Debug)]
+    pub struct Holding {
+        commitment: Hex<32>,
+        leaf_index: Num,
+        asset: Num,
+        amount: Num,
+        spent: bool,
+    }
+}
+
+record! {
+    #[derive(Debug)]
+    pub struct BucketBatch {
+        anchor: Hex<{ crate::light::ANCHOR_BYTES }>,
+        account: crate::node::Account,
+        first: Num,
+        from: Num,
+        epoch: Num,
+        buckets: Vec<Vec<Hex<32>>>,
+        notes: Bytes,
+    }
+}
+
+type Ladder = crate::engine::routed_nullifiers::ObliviousSync;
+type NetworkAnchor = Hex<{ crate::light::ANCHOR_BYTES }>;
+struct Synced { anchor: NetworkAnchor, address: Hex<32>, seq: u64, ladder: Ladder }
+thread_local! { static SYNC: RefCell<Option<Synced>> = const { RefCell::new(None) }; }
+
+pub fn bucket_cursor(anchor: &NetworkAnchor, address: &Hex<32>) -> Num {
+    SYNC.with_borrow(|s| Num(s.as_ref().filter(|c| c.anchor == *anchor && c.address == *address).map_or(0, |c| c.ladder.from())))
+}
+
+impl BucketBatch {
+    pub fn checked_holdings(self, package: &[u8], mut holdings: Vec<Holding>, scope: &Hex<32>, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
+        use crate::engine::shielded_note::{LADDER_DEPTH, LADDER_LEVELS, nullifiers_commitment_of_shown, words};
+        use crate::engine::routed_nullifiers::RoutedParams;
+        let account = self.account.verify(&self.anchor.0, package, None, None)?;
+        let root = account.commitment.ok_or("No certified shielded account commitment.")?;
+        let state = nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
+            .ok_or("The bucket commitment does not match the certified account.")?;
+        let address = Hex(self.account.at());
+        let buckets: Vec<_> = self.buckets.into_iter().map(|b| b.into_iter().map(|v| v.0).collect()).collect();
+        if self.from.0.checked_add(buckets.len() as u64).and_then(|n| n.checked_sub(1)) != Some(self.epoch.0) || self.epoch.0 == u64::MAX {
+            return Err("Invalid epoch range.".into());
+        }
+        SYNC.with_borrow_mut(|cached| {
+            let mut update = |c: &mut Synced| -> Result<(), String> {
+                if self.from.0 != c.ladder.from() || account.seq.0 < c.seq { return Err("Stale nullifier checkpoint.".into()); }
+                c.ladder.absorb(&buckets, &state)?;
+                c.seq = account.seq.0;
+                for h in &mut holdings {
+                    h.spent = !c.ladder.has_history_for_key(&keys.nullifier(&h.commitment.0, h.leaf_index.0, &scope.0));
+                }
+                Ok(())
+            };
+            if let Some(c) = cached.as_mut().filter(|c| c.anchor == self.anchor && c.address == address) {
+                update(c)?;
+            } else {
+                let ladder = Ladder::starting(RoutedParams { levels: LADDER_LEVELS, depth: LADDER_DEPTH }, self.first.0);
+                let mut c = Synced { anchor: self.anchor, address, seq: 0, ladder };
+                update(&mut c)?;
+                *cached = Some(c);
+            }
+            Ok(holdings)
+        })
+    }
+}
+
+record! {
+    #[derive(Clone, Debug)]
+    pub struct Terms {
+        sell: bool,
+        amount: Num,
+        least: Num,
+        owner: Hex<32>,
+        salt_in: Hex<24>,
+        salt_out: Hex<24>,
+    }
+}
+
+record! {
+    /// What is left beside the proof. An order's ciphertext and capability go to its keeper with it; the records are for the ledger to publish.
     #[derive(Clone, Debug)]
     pub struct Public {
         offer: Option<Terms>,
+        flow_ciphertext: Option<Bytes>,
+        keeper_cap: Option<Bytes>,
+        venue_id: Option<Hex<32>>,
         until: Option<Num>,
-        /// The payout's record. Its amount and commitment are the least it may be: the rate decides (`Record::sealed`).
+        /// The record of what the order is paid. Its commitment is the escrow's until the order clears.
         payout: Option<Record>,
         change: Option<Record>,
         nullifier: Hex<32>,
         second_nullifier: Option<Hex<32>>,
         root: Hex<32>,
     }
+}
+
+struct FlowJobMeta {
+    cap: KeeperFillCap,
+    enc_seed: Zeroizing<[u8; 32]>,
+    epoch_key: Bytes,
+    until: u64,
+    money: [u8; 32],
+    goods: [u8; 32],
+    ladder: FlowLadder,
+    most: u64,
 }
 
 /// A spend read, before it is approved.
@@ -224,6 +347,7 @@ pub struct Plan {
     circuit: Digest,
     spending: Spending,
     gate: Option<Gated>,
+    flow: Option<FlowJobMeta>,
 }
 
 impl Plan {
@@ -248,7 +372,10 @@ impl Plan {
 
     /// The digest of what a venue is shown beside the spend, or nothing.
     fn asked(&self) -> Vec<u8> {
-        self.gate.as_ref().map_or(Vec::new(), |g| [&g.policy.digest()[..], &g.credential.leaf(), &g.credential.attestation.cred_root].concat())
+        let mut asked = self.gate.as_ref().map_or(Vec::new(), |g| [&g.policy.digest()[..], &g.credential.leaf(), &g.credential.attestation.cred_root].concat());
+        // A change in who can read the order always requires fresh approval.
+        if self.flow.is_some() { asked.push(u8::from(self.public.keeper_cap.is_some())); }
+        asked
     }
 
     /// The job for the prover on this device, and what the page gets beside its answer. `None` for parameters that no prover here has.
@@ -258,7 +385,47 @@ impl Plan {
             None => spend.to_bytes(),
             Some(g) => GatedSpend { policy: g.policy, credential: g.credential, sets: g.sets, spend }.to_bytes(),
         };
-        Some((bytes?, self.public))
+        let bytes = bytes?;
+        let bytes = match self.flow {
+            None => bytes,
+            Some(f) => f.cap.admit_spend_job(f.money, f.goods, f.ladder, f.most, f.until, &f.enc_seed, &f.epoch_key.0, &bytes)?,
+        };
+        Some((bytes, self.public))
+    }
+}
+
+/// A keeperless owner self-settlement read, before it is approved.
+pub struct SelfSettlePlan {
+    pub title: &'static str,
+    pub effects: Vec<Effect>,
+    pub public: SelfSettlePublic,
+    profile: BinZkProfile,
+    scope: [u8; 32],
+    money: [u8; 32],
+    goods: [u8; 32],
+    clear: FlowClear,
+    cap: KeeperFillCap,
+}
+
+impl SelfSettlePlan {
+    pub fn shown(&self) -> Digest {
+        digest50(
+            b"solana2-wallet.flow-self-settle/v1",
+            &[
+                &self.scope,
+                &self.public.escrow_cm.0,
+                &self.public.money_record.commitment.0,
+                &self.public.goods_record.commitment.0,
+                &self.clear.to_bytes(),
+                &[self.profile as u8],
+            ],
+        )
+    }
+
+    pub fn job(self, seed: [u8; 32]) -> Option<(Zeroizing<Vec<u8>>, SelfSettlePublic)> {
+        let profile_idx = PROFILES.iter().position(|p| *p == self.profile)? as u8;
+        let bytes = self.cap.self_settle_job(profile_idx, &seed, &self.scope, &self.money, &self.goods, &self.clear);
+        Some((bytes, self.public))
     }
 }
 
@@ -375,15 +542,20 @@ impl Shielded {
             let nullifier = keys.nullifier(&cm, at as u64, scope);
             Some(Mine { owned, at: at as u32, nullifier, spent: spent.contains(&nullifier) })
         };
-        self.records.iter().flat_map(|r| keys.own_all(r, self.asset.0)).filter_map(own).collect()
+        keys.discovered(&self.records, self.asset.0).into_iter().filter_map(own).collect()
     }
 
     pub fn holdings(&self, pins: &Pins, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
+        Ok(self.holdings_with_scope(pins, keys)?.0)
+    }
+
+    pub fn holdings_with_scope(&self, pins: &Pins, keys: &NoteKeys) -> Result<(Vec<Holding>, Hex<32>), String> {
+        let scope = self.scope(pins)?;
         let of = |id: &[u8; 32]| [0, self.asset.0].into_iter().find(|a| note_asset(*a) == *id);
-        let mine = self.mine(keys, &self.scope(pins)?).into_iter();
-        Ok(mine.filter_map(|m| Some(Holding {
+        let mine = self.mine(keys, &scope).into_iter();
+        Ok((mine.filter_map(|m| Some(Holding {
             commitment: Hex(m.owned.note.commitment()), leaf_index: Num(m.at.into()), asset: Num(of(&m.owned.note.asset_id)?), amount: Num(m.owned.note.amount), spent: m.spent,
-        })).collect())
+        })).collect(), Hex(scope)))
     }
 
     /// The least single note of this wallet that has `amount` of `asset` and that `sets` take;
@@ -401,6 +573,7 @@ impl Shielded {
             .collect();
         let is_avoid = |m: &Mine| avoid.iter().any(|n| n.0 == m.nullifier);
 
+        // 1. Prefer the least single note that covers `amount` (100% identical to 1-input selection).
         if let Some(single) = eligible
             .iter()
             .filter(|m| m.owned.note.amount >= amount)
@@ -410,6 +583,7 @@ impl Shielded {
             return Ok(Pick { first: single, second: None });
         }
 
+        // 2. Otherwise select the minimal-sum pair of distinct notes covering `amount` (`in_notes[0]` + `in_notes[1]`).
         let mut best_pair: Option<((usize, u64, u32, u32), usize, usize)> = None;
         for i in 0..eligible.len() {
             for j in (i + 1)..eligible.len() {
@@ -431,6 +605,7 @@ impl Shielded {
             return Ok(Pick { first: eligible[i].clone(), second: Some(eligible[j].clone()) });
         }
 
+        // 3. Diagnose fragmentation (3+ notes sum to >= amount) vs clean-set filtering vs insufficient balance.
         let eligible_sum: u128 = eligible.iter().map(|m| u128::from(m.owned.note.amount)).sum();
         if eligible_sum >= u128::from(amount) {
             let held = u64::try_from(eligible_sum).unwrap_or(u64::MAX);
@@ -451,10 +626,22 @@ impl Shielded {
         Err(format!("no unspent note of this wallet has {}", of_asset(asset, amount)))
     }
 
-    pub fn tree(&self) -> Option<SparsePool5Tree> {
-        let mut t = SparsePool5Tree::new(POOL5_QUAD_DEPTH)?;
-        self.leaves.iter().try_for_each(|l| t.insert(l.0).map(drop))?;
-        Some(t)
+    pub fn tree(&self) -> Option<Rc<SparsePool5Tree>> {
+        // A reorg, a shorter history, or another account with a different prefix starts a new tree.
+        thread_local! {
+            static PREFIX: RefCell<Option<(Vec<Hex<32>>, Rc<SparsePool5Tree>)>> = const { RefCell::new(None) };
+        }
+        PREFIX.with_borrow_mut(|cache| {
+            if !cache.as_ref().is_some_and(|(leaves, _)| self.leaves.starts_with(leaves)) {
+                *cache = Some((Vec::new(), Rc::new(SparsePool5Tree::new(POOL5_QUAD_DEPTH)?)));
+            }
+            let (leaves, tree) = cache.as_mut()?;
+            for leaf in &self.leaves[leaves.len()..] {
+                Rc::make_mut(tree).insert(leaf.0)?;
+                leaves.push(*leaf);
+            }
+            Some(Rc::clone(tree))
+        })
     }
 
     fn about(&self, me: &[u8; 32]) -> [Effect; 2] {
@@ -481,8 +668,19 @@ impl Shielded {
         let spending = picked.spending(at, binding, &tree, made, out)?;
         effects.push(spends(0, &picked, out));
         effects.extend(self.about(&me.public_key.0));
-        let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root) };
-        Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, gate: None })
+        let public = Public {
+            offer: None,
+            flow_ciphertext: None,
+            keeper_cap: None,
+            venue_id: None,
+            until: None,
+            payout: None,
+            change: change_record,
+            nullifier: Hex(picked.first.nullifier),
+            second_nullifier: picked.second_nullifier(),
+            root: Hex(spending.root),
+        };
+        Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, gate: None, flow: None })
     }
 }
 
@@ -582,12 +780,210 @@ impl Swap {
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
+            flow_ciphertext: None, keeper_cap: None, venue_id: None,
             offer: Some(Terms {
                 sell: offer.sell, amount: Num(offer.amount), least: Num(offer.least), owner: Hex(offer.owner), salt_in: Hex(offer.salt_in), salt_out: Hex(offer.salt_out),
             }),
             until: Some(self.until), payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root),
         };
-        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
+        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
+    }
+}
+
+/// Submission and settlement must derive the very same escrow from the approved terms.
+struct FlowOrder<'a> {
+    market: &'a FlowMarket,
+    scope: [u8; 32],
+    venue: [u8; 32],
+    ladder: FlowLadder,
+    give: u64,
+    goods: u64,
+    spec: FlowOrderSpec,
+    collateral: u64,
+    amount: u64,
+    intent: Digest,
+}
+
+impl<'a> FlowOrder<'a> {
+    fn new(pins: &'a Pins, of: &Shielded, sell: bool, amount: u64, least: u64, until: u64, to: Option<&Bytes>) -> Result<Self, String> {
+        let market = pins.flow.as_ref().ok_or("No flow epoch key and settlement keeper are pinned for this network.")?;
+        if of.key().on_l1() { return Err("This account requires an L1 flow settlement verifier.".into()); }
+        if amount == 0 || amount >= LIMIT || least >= LIMIT || of.asset.0 == 0 {
+            return Err("an order of nothing, of more than a ledger holds, or of lamports for lamports".into());
+        }
+        if least == 0 {
+            return Err("an order without a limit takes any price".into());
+        }
+        let ladder = FlowLadder { base: market.base.0, step: market.step.0, size: market.size.0 };
+        let goods = ladder.size.checked_mul(GRAINS).filter(|&n| n != 0).ok_or("Invalid goods lot.")?;
+        let (side, give, lots) = if sell {
+            if !amount.is_multiple_of(goods) { return Err(format!("A sale must be a whole number of {goods}-unit lots.")); }
+            (FlowSide::Sell, of.asset.0, amount / goods)
+        } else { (FlowSide::Buy, 0, least.div_ceil(goods)) };
+        let fits = |t: &u8| ladder.collateral(FlowSide::Buy, *t).is_some_and(|unit| {
+            let money = u128::from(unit) * u128::from(lots);
+            if sell { money >= u128::from(least) } else { money <= u128::from(amount) }
+        });
+        let ticks = 0..128u8;
+        let limit_tick = if sell { ticks.clone().find(fits) } else { ticks.rev().find(fits) }.ok_or("No tick satisfies the order's limit.")?;
+        if lots == 0 || lots > FLOW_ADMIT_MAX_LOTS {
+            return Err("Order lot quantity exceeds flow admission circuit limit.".into());
+        }
+        let spec = FlowOrderSpec { side, lot_qty: lots, limit_tick };
+        let collateral = ladder.collateral(side, limit_tick).ok_or("Invalid lot collateral.")?;
+        let scope = of.scope(pins)?;
+        let venue: [u8; 32] = of.pool.0[..32].try_into().expect("32 bytes");
+        let intent = digest50(b"solana2-wallet.flow-intent/v1", &[&scope, &venue, &market.epoch_key.0, market.keeper.as_bytes(),
+            &[u8::from(sell)], &lots.to_le_bytes(), &[limit_tick], &amount.to_le_bytes(), &least.to_le_bytes(),
+            &collateral.to_le_bytes(), &until.to_le_bytes(), to.map_or(&[], |t| t.0.as_slice())]);
+        Ok(Self { market, scope, venue, ladder, give, goods, spec, collateral, amount, intent })
+    }
+
+    fn payout(&self, fresh: &Fresh<'_>, to: Option<&Bytes>) -> Result<(KeeperFillCap, crate::engine::shielded_note::NoteRecord), String> {
+        let Self { venue, spec, collateral, amount, ladder, give, .. } = *self;
+        let payee = to.map_or_else(|| Ok(fresh.address(b"payout")), |to| address(&to.0))?;
+        let (note, record) = pay_to(&payee, give, amount, &fresh.bytes(b"payout"))?;
+        let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot: collateral, amount, owner: note.owner_root,
+            salt: fresh.bytes(b"escrow")[..24].try_into().unwrap(), to: FlowPayee { money_owner: note.owner_root, goods_owner: note.owner_root, salt: note.salt } };
+        cap.funded(&ladder).map_err(|e| format!("Flow order collateral: {e:?}"))?;
+        Ok((cap, record))
+    }
+}
+
+impl Swap {
+    pub fn flow(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        let (amount, least) = (self.amount.0, self.least.0);
+        let order = FlowOrder::new(pins, &self.of, self.sell, amount, least, self.until.0, self.to.as_ref())?;
+        let FlowOrder { market, scope, venue, ladder, give, goods, spec, collateral, intent, .. } = order;
+        let FlowOrderSpec { lot_qty: lots, limit_tick, .. } = spec;
+        let keeperless = !self.use_keeper.unwrap_or(false);
+        if keeperless && self.of.exit.is_some() {
+            return Err("This vault requires a keeper. Review disclosure of the order terms before submitting.".into());
+        }
+        let key = FlowEpochKey::from_bytes(&market.epoch_key.0).map_err(|e| format!("Invalid pinned flow epoch key: {e:?}"))?;
+        let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
+        let total = picked.total()?;
+        let fresh = Fresh::for_pick(keys, &picked, &intent, &scope);
+        let (cap, mut record) = order.payout(&fresh, self.to.as_ref())?;
+        let (money_asset, goods_asset) = (note_asset(0), note_asset(self.of.asset.0));
+        let escrow = cap.escrow(&money_asset, &goods_asset);
+        let enc_seed = Zeroizing::new(fresh.bytes(b"encrypt"));
+        let (ct, _) = encrypt_flow_limit_order(&key, venue, spec, collateral, escrow, cap.to, &enc_seed).map_err(|e| format!("Cannot encrypt the flow order: {e:?}"))?;
+        let wire = ct.to_bytes();
+        let binding = flow_order_binding(&scope, &venue, self.until.0, &wire);
+        let (change, change_record) = fresh.change(give, total - amount)?;
+        let made = flow_order_notes_from_total(picked.first.owned.note.asset_id, total, amount, escrow.app_tag, escrow.owner_root, escrow.salt, change).ok_or("Invalid escrow amount.")?;
+        let tree = self.of.tree().ok_or("Invalid note tree.")?;
+        let spending = picked.spending(scope, binding, &tree, made, 0)?;
+        record.cm = ct.escrow_note_cm;
+        let want = if self.sell { 0 } else { self.of.asset.0 };
+        let terms_effect = if keeperless {
+            info(
+                "Who learns the terms",
+                "The sequencer receives an encrypted order. You must collect the payout after clearing.",
+            )
+        } else {
+            warn(
+                "Who learns the terms",
+                format!("{}, which settles the order. Everybody else gets a ciphertext, of which only the sum over a batch is ever opened", market.keeper),
+            )
+        };
+        let mut effects = vec![
+            effect(Level::Pay, "Gives at most", format!("{}, of a shielded note", of_asset(give, amount))),
+            effect(Level::Receive, "For at least", format!("{} where it is filled whole, as a new shielded note", of_asset(want, least))),
+            match &self.to {
+                None => info("Paid to", "a new address of this wallet"),
+                Some(t) => danger("Paid to somebody else", format!("the payment address {}, of owner {}. What the order does not use goes there too", hex(&digest50(b"solana2-wallet/address/v1", &[&t.0])[..16]), hex(&cap.owner))),
+            },
+            spends(give, &picked, amount),
+            info("Limit", format!("{lots} lots of {goods} units, at tick {limit_tick} of the market's prices")),
+            info("If the price does not reach the limit", format!("the note stays yours and the order waits, until slot {}. It may be filled in part, and then the rest comes back", self.until.0)),
+            terms_effect,
+        ];
+        let gate = gated(&self.gate, &mut effects)?;
+        effects.extend(self.of.about(&me.public_key.0));
+        let public = Public {
+            offer: None,
+            until: Some(self.until),
+            payout: Some(record.into()),
+            change: change_record,
+            nullifier: Hex(picked.first.nullifier),
+            second_nullifier: picked.second_nullifier(),
+            root: Hex(spending.root),
+            flow_ciphertext: Some(Bytes(wire)),
+            keeper_cap: (!keeperless).then(|| Bytes(cap.to_bytes())),
+            venue_id: Some(Hex(venue)),
+        };
+        Ok(Plan {
+            title: "Submit a shielded flow order",
+            effects,
+            public,
+            profile: self.of.profile.of(),
+            circuit: self.of.key().spend_circuit(),
+            spending,
+            gate,
+            flow: Some(FlowJobMeta {
+                cap,
+                enc_seed,
+                epoch_key: market.epoch_key.clone(),
+                until: self.until.0,
+                money: money_asset,
+                goods: goods_asset,
+                ladder,
+                most: FLOW_ADMIT_MAX_LOTS,
+            }),
+        })
+    }
+}
+
+impl SelfSettle {
+    pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<SelfSettlePlan, String> {
+        if self.of.exit.is_some() {
+            return Err("This vault requires keeper settlement.".into());
+        }
+        let order = FlowOrder::new(pins, &self.of, self.sell, self.amount.0, self.least.0, self.until.0, self.to.as_ref())?;
+        let FlowOrder { scope, intent, ladder, .. } = order;
+        let mut of_parts: Vec<&[u8]> = vec![&self.nullifier.0[..], &intent[..], &scope[..]];
+        if let Some(sec) = &self.second_nullifier {
+            of_parts.push(&sec.0[..]);
+        }
+        let fresh = Fresh { keys, of: of_parts };
+        let (cap, base_record) = order.payout(&fresh, self.to.as_ref())?;
+        let tick = u8::try_from(self.tick.0).map_err(|_| "Invalid clearing tick.")?;
+        let clear = FlowClear::new(&ladder, tick, self.k_buy.0, self.k_sell.0)
+            .filter(|c| c.price == self.price.0 && c.size == self.size.0)
+            .ok_or("Clearing does not match the pinned ladder.")?;
+        let (money_asset, goods_asset) = (note_asset(0), note_asset(self.of.asset.0));
+        let escrow_cm = cap.escrow(&money_asset, &goods_asset).commitment();
+        let paid = cap.mint(&clear, &money_asset, &goods_asset).ok_or("Clearing does not settle this escrow.")?;
+        let mut money_record: Record = base_record.clone().into();
+        money_record.commitment = Hex(paid.money.commitment());
+        money_record.sealed = Some(Bytes(seal_flow_amount(&paid.money)?.to_vec()));
+        let mut goods_record: Record = base_record.into();
+        goods_record.commitment = Hex(paid.goods.commitment());
+        goods_record.sealed = Some(Bytes(seal_flow_amount(&paid.goods)?.to_vec()));
+        let mut effects = vec![
+            effect(Level::Receive, "Receives money", format!("{} as a shielded note", of_asset(0, paid.money.amount))),
+            effect(Level::Receive, "Receives goods", format!("{} as a shielded note", of_asset(self.of.asset.0, paid.goods.amount))),
+            info("Cleared at", format!("tick {tick}, price {}, size {}", clear.price, clear.size)),
+            match &self.to {
+                None => info("Paid to", "a new address of this wallet"),
+                Some(_) => danger("Paid to somebody else", format!("both notes go to owner {}", hex(&cap.owner))),
+            },
+        ];
+        effects.extend(self.of.about(&me.public_key.0));
+        let public = SelfSettlePublic { escrow_cm: Hex(escrow_cm), money_record, goods_record };
+        Ok(SelfSettlePlan {
+            title: "Self-settle a cleared shielded flow order",
+            effects,
+            public,
+            profile: self.of.profile.of(),
+            scope,
+            money: money_asset,
+            goods: goods_asset,
+            clear,
+            cap,
+        })
     }
 }
 
@@ -615,8 +1011,8 @@ impl Renew {
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root) };
-        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
+        let public = Public { offer: None, flow_ciphertext: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root) };
+        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
 
@@ -640,8 +1036,19 @@ impl Exit {
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, until: None, payout: None, change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root) };
-        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate })
+        let public = Public {
+            offer: None,
+            flow_ciphertext: None,
+            keeper_cap: None,
+            venue_id: None,
+            until: None,
+            payout: None,
+            change: change_record,
+            nullifier: Hex(picked.first.nullifier),
+            second_nullifier: picked.second_nullifier(),
+            root: Hex(spending.root),
+        };
+        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
 
@@ -672,6 +1079,7 @@ impl Consolidate {
                     && !avoid.iter().any(|n| n.0 == m.nullifier)
             })
             .collect();
+        // Smallest dust notes first, deduplicating any duplicate leaf indices defensively.
         candidates.sort_by_key(|m| (m.owned.note.amount, m.at));
         let mut picked: Vec<Mine> = Vec::with_capacity(max_notes);
         let mut total = 0u64;

@@ -114,13 +114,13 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", submitFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
-type SubmittedFlow = { keeper: string; until: string; spend: string; nullifier: string; body: Record<string, unknown> };
+type SubmittedFlow = { keeper: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
 
 export class Wallet {
   readonly core: Core;
@@ -381,7 +381,7 @@ export class Wallet {
     if (request.submitFlowOrder) {
       const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
       if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
-      const terms = [origin, account.address, network.vault, network.anchor, network.flow, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
+      const terms = [origin, account.address, network.vault, network.anchor, network.flow, flow.useKeeper === true, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
       const key = "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
       const store = this.lists();
       const submit = async () => {
@@ -398,10 +398,16 @@ export class Wallet {
     const current = (await this.network())?.flow;
     if (!current || current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) throw new Error("The pinned flow keeper or epoch key changed.");
     const node = new Node(order.keeper);
-    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, until: order.until, settled });
+    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, settled });
     if (recovering) {
       const state = await node.state();
-      if (state.window.some(w => w.intent === order.spend.slice(192, 256))) {
+      const escrowCm = order.spend.slice(192, 256);
+      // A cleared order has already spent its inputs, but its owner can still collect both outputs.
+      if (state.pendingFlowSettles?.some(c => c.escrowCm === escrowCm)) {
+        await store.set(key, null);
+        return receipt({ pendingSelfSettle: true, escrowCm });
+      }
+      if (state.window.some(w => w.intent === escrowCm)) {
         await store.set(key, null);
         return receipt({ waits: true });
       }
@@ -445,20 +451,35 @@ export class Wallet {
         await this.#keepUses(all, signed.uses as Use[]);
         return signed;
       })) : authorize(), job = this.core.takeJob();
-      if (!job && kind === "submitFlowOrder") throw new Error("No flow spend was prepared.");
+      if (!job && (kind === "submitFlowOrder" || kind === "settleFlowOrder")) throw new Error("No flow proof was prepared.");
       if (!job) return signed;
       const proved = await this.prove(job);
       if (kind === "submitFlowOrder") {
         const flow = pins.flow as Network["flow"];
-        if (!flow || typeof signed.keeperCap !== "string" || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no settlement keeper or ciphertext.");
-        const parts = gated ? framed(proved) : [proved];
-        if (parts.length !== (gated ? 2 : 1)) throw new Error("Incomplete flow proof.");
+        if (!flow || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no flow market or ciphertext.");
+        const parts = framed(proved);
+        if (parts.length !== (gated ? 3 : 2) || parts.some(p => !p.length)) throw new Error("Incomplete flow proof.");
         const spend = hex(parts[0]!);
+        const flowAdmit = hex(parts[gated ? 2 : 1]!);
         if (!journal) throw new Error("No flow submission journal.");
         const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
-          until: signed.until, spend, epochKey: flow.epochKey, keeperCap: signed.keeperCap, payout: signed.payout, change: signed.change,
+          until: signed.until, spend, flowAdmit, epochKey: flow.epochKey,
+          ...(typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
+          payout: signed.payout, change: signed.change,
           ...(gated ? { admission: hex(parts[1]!) } : {}) };
-        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, until: String(signed.until), spend, nullifier: String(signed.nullifier), body }, false);
+        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, until: String(signed.until), spend, nullifier: String(signed.nullifier),
+          ...(typeof signed.secondNullifier === "string" ? { secondNullifier: signed.secondNullifier } : {}), body }, false);
+      }
+      if (kind === "settleFlowOrder") {
+        const parts = framed(proved);
+        const money = signed.moneyRecord as { commitment: string; sealed: string };
+        const goods = signed.goodsRecord as typeof money;
+        const expected = [signed.escrowCm, money.commitment, goods.commitment, money.sealed, goods.sealed];
+        if (parts.length !== 6 || !parts[5]!.length || expected.some((v, i) =>
+          parts[i]!.length !== (i < 3 ? 32 : 24) || hex(parts[i]!) !== v)) {
+          throw new Error("The settlement proof does not match the approved payouts.");
+        }
+        return { escrowCm: signed.escrowCm, moneyRecord: money, goodsRecord: goods, proof: hex(parts[5]!) };
       }
       if (presents) return { ...signed, admission: hex(proved) };
       if (kind.startsWith("claims")) return { ...signed, proofs: framed(proved).map(hex) };
@@ -538,7 +559,7 @@ export class Wallet {
       const n = await this.network();
       if (!n) throw new Error("No network is pinned.");
       const pins = await this.pins();
-      const holdings = this.core.call<Holding[]>({ holdings: { of, pins } });
+      const [holdings, scope] = this.core.call<[Holding[], string]>({ holdingsWithScope: { of, pins } });
       const address = of.account, anchor = n.anchor;
       const pool = anchor + "/" + address;
       const resume = await resumeBuckets(pool, this.core.call<string>({ bucketCursor: { anchor, address } }));
@@ -547,7 +568,6 @@ export class Wallet {
       const opening = b.account?.escape.self;
       if (!opening || !b.account) throw new Error("The node did not open the shielded account.");
       const batch = { anchor, account: { address, opening, held: null }, first: b.first_epoch, ...verificationBuckets(resume, b), epoch: b.epoch, notes: b.notes_hex };
-      const scope = this.core.call<string>({ noteScope: { of, pins } });
       const checked = this.core.call<Holding[]>({ syncBuckets: { batch, holdings, scope } }, unhex(b.account.package_hex));
       await rememberBuckets(pool, b);
       return checked;

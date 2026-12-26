@@ -31,6 +31,7 @@
 //! wallet that wants to know whether its own nullifiers were spent takes whole epochs ([`ObliviousSync`]) and names none. A note whose key, birth epoch, slot and openings stay with its owner is
 //! spent by one hiding proof of all the above ([`hiding`], Lean `PanZk.Pool.RoutedNullifiersSlab`).
 
+#[cfg(feature = "full")]
 pub mod hiding;
 
 use std::collections::HashMap;

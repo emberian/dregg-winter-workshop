@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { demoAttributes, policyOf, treeOf } from "../src/credentials.ts";
 import { verifyDisclosure } from "../src/disclosure.ts";
 import { backupOf, openText, sealText, sealedIn, storeKey } from "../src/vault.ts";
+import { answered, moduleOf } from "../src/prover.ts";
 import { Wallet } from "../src/wallet.ts";
 import { framed, hex } from "../src/wire.ts";
 
@@ -150,4 +151,24 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert.equal(seen.jobs, 1);
   assert.equal(submissions.length, 2);
   assert.equal(submissions[1], submissions[0]);
+  assert.equal(JSON.parse(submissions[0]).flowAdmit, "07");
+});
+
+test("the worker copies answers before releasing shared memory, including errors", () => {
+  for (const shared of [true, false]) {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared });
+    const bytes = new Uint8Array(memory.buffer);
+    let freed = 0;
+    const x = { memory, ssq_alloc: () => 32, ssq_prove: () => 3n,
+      ssq_free(p, n) { freed++; bytes.fill(0, p, p + n); } };
+    bytes.set([0, 9, 7]);
+    assert.deepEqual([...answered(x, new Uint8Array(1))], [9, 7]);
+    bytes.set([1, 110, 111]);
+    assert.throws(() => answered(x, new Uint8Array(1)), /no/);
+    assert.equal(freed, 2);
+  }
+  const modules = { spends: "s", credentials: "c", names: "n", pieces: "p" };
+  for (const [tag, want] of [["SSQVCJ01", "c"], ["SSQVCJ02", "c"], ["SSQFLOW2", "s"], ["SSQSELF1", "s"]]) {
+    assert.equal(moduleOf(new TextEncoder().encode(tag), modules), want);
+  }
 });

@@ -12,8 +12,10 @@ pub enum StatelessGapError {}
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/holder.rs"]
 #[allow(dead_code)]
 mod holder;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/presentation.rs"]
 #[allow(dead_code)]
 mod presentation;
 pub use holder::*;
+#[cfg(feature = "spends")]
 pub use presentation::*;

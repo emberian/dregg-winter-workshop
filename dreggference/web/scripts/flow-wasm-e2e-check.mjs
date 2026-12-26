@@ -140,7 +140,7 @@ async function order({ page, of }, sell, tick) {
   await page.evaluate(({ of, want }) => {
     window.proofs.length = 0; window.asked = performance.now();
     const w = window.wallet;
-    window.answer = w.features["solanasquared:shielded"].swap({ account: w.accounts[0], of, sell: want.sell, amount: BigInt(want.amount), least: BigInt(want.least), until: 99n })
+    window.answer = w.features["solanasquared:shielded"].swap({ account: w.accounts[0], of, useKeeper: true, sell: want.sell, amount: BigInt(want.amount), least: BigInt(want.least), until: 99n })
       .then(r => ({ at: performance.now(), keys: Object.keys(r), spend: Array.from(r.spend, x => x.toString(16).padStart(2, "0")).join(""), nullifier: r.nullifier, settled: r.settled }), e => ({ error: String(e?.message ?? e) }));
   }, { of, want });
   const approve = page.getByRole("button", { name: "Approve", exact: true });
@@ -220,7 +220,7 @@ async function workers(cdp) {
 /** The key that spends the notes, from the job that the wallet's module leaves for its prover: here, from the recovered seed. */
 function spendingKey(seed, of) {
   core.open(seed.slice());
-  const pins = { bridge: fill(32, 97), vault: light.anchor.slice(16, 80), chain: fill(50, 11), instance, flow: market }, request = { submitFlowOrder: { of, ...terms(false, 64), until: "99" } };
+  const pins = { bridge: fill(32, 97), vault: light.anchor.slice(16, 80), chain: fill(50, 11), instance, flow: market }, request = { submitFlowOrder: { of, useKeeper: true, ...terms(false, 64), until: "99" } };
   const { shown, refused } = core.call({ review: { request, pins } });
   assert.equal(refused, null, "the recovered wallet reads the same notes");
   core.call({ authorize: { request, pins, shown, random: fill(32, 1) } });
@@ -269,7 +269,7 @@ try {
   // --- What the node was sent ---
   const files = await Promise.all([cold, ...warm, prepared].map(async ({ packet: p }, i) => {
     const file = join(tmp, i + ".txt"), { account, asset } = a.of;
-    await writeFile(file, Object.entries({ instance, account, venue: p.venueId, until: p.until, ciphertext: p.flowCiphertext, cap: p.keeperCap, epochKey: p.epochKey, base: market.base, step: market.step, size: market.size, asset,
+    await writeFile(file, Object.entries({ instance, account, venue: p.venueId, until: p.until, ciphertext: p.flowCiphertext, cap: p.keeperCap, flowAdmit: p.flowAdmit, epochKey: p.epochKey, base: market.base, step: market.step, size: market.size, asset,
       spend: p.spend, nullifier: [cold, ...warm, prepared][i].answer.nullifier }).map(([k, v]) => `${k} ${v}\n`).join(""));
     return file;
   }));

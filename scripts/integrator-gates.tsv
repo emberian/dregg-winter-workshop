@@ -636,7 +636,7 @@ child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLAN
 ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	-	light	-	--nocapture
 ssq-credential-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	-	light	-	-
-ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:trade	-	trade_jobs_hide_the_pseudonym_and_verify_the_holder dovetail_job_is_scoped	heavy	-	--nocapture
+ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:trade	-	-	heavy	-	--nocapture
 ssq-credential-wallet	path:dreggference/web/wallet-ext/prover-wasm	test:prover	-	-	light	-	--nocapture
 solana-markets	solana-squared-node	lib	-	markets:: front::tests	light	-	--nocapture
 solana-markets	solana-squared-node	lib	-	claims::	light	-	--nocapture

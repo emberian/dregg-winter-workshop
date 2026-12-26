@@ -54,7 +54,7 @@ export type Entry = {
   /** Lamports in an account that this seed opens, for whoever has it. */
   link?: { seed: string; lamports: string; taken: boolean };
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
-  offer?: { intent: string; nullifier: string; sell: boolean; amount: string; least: string; until: string; gone?: boolean };
+  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; gone?: boolean };
   /** The name that was paid or taken, and of one that was paid the key that it went by. */
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
@@ -65,7 +65,7 @@ export type Entry = {
  *  its account tells the node whose it is. */
 export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
-export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean };
+export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean };
 /** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
 export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
@@ -277,13 +277,19 @@ export class Ledger {
     return { names, letters, network: { name: n.name, node: node.url }, batch, notes, asset: s.of?.asset ?? null, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
   }
 
-  /** The offers of this wallet whose notes nothing has spent. */
+  /** Include cleared escrows even after their inputs are spent or their order has expired. */
   #waiting(s: NodeState, activity: Entry[]): Waiting[] {
     const spent = new Set(s.of?.spent ?? []), there = new Set((s.of ? s.window : []).map(w => w.intent));
-    return activity.filter(a => a.offer && a.status === "done" && !spent.has(a.offer.nullifier))
-      .map(({ id, offer: o }) => ({ id, sell: o!.sell, amount: o!.amount, least: o!.least, until: o!.until, over: !there.has(o!.intent) }))
-      // One that is over, or was taken back by hand, is only a note again.
-      .filter(w => !w.over || BigInt(w.until) + WAITS > BigInt(s.slot));
+    const pending = new Set(s.pendingFlowSettles?.map(c => c.escrowCm));
+    const seen = new Set<string>();
+    return activity.flatMap(({ id, offer: o, status }) => {
+      if (!o || seen.has(o.intent)) return [];
+      const cleared = pending.has(o.intent), over = !cleared && !there.has(o.intent);
+      if (!cleared && (status !== "done" || spent.has(o.nullifier) || (o.secondNullifier && spent.has(o.secondNullifier)) ||
+        (over && BigInt(o.until) + WAITS <= BigInt(s.slot)))) return [];
+      seen.add(o.intent);
+      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(cleared ? { cleared } : {}) }];
+    });
   }
 
   /** Where the Solana account at `text` is, as each side says it. */
@@ -397,13 +403,15 @@ export class Ledger {
   swap(sell: boolean, amount: bigint, least: bigint, to?: string): Promise<Entry> {
     return this.#do("Private swap", async () => {
       const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
-      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier] : []);
+      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
-      const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, gate: await this.#gate(node) } });
-      const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier), sell, amount: String(amount), least: String(least), until: String(p.until) };
-      const result = p.settled as { unanswered?: boolean; closed?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
+      const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, useKeeper: of.exit != null, gate: await this.#gate(node) } });
+      const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
+        ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least), until: String(p.until) };
+      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Submit the same terms again to check it and retry the original order if needed." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
+      if (result.pendingSelfSettle) return { offer, detail: "The order cleared. Collect the payout from your waiting offers." };
       if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch." };
       if (!result.money || !result.goods || result.price === undefined) throw new Error("The keeper returned an incomplete settlement receipt.");
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq;
@@ -415,6 +423,31 @@ export class Ledger {
       const [received, returned] = (sell ? [money, goods] : [goods, money]).map(h => BigInt(h?.amount ?? "0")) as [bigint, bigint];
       if (returned > amount || received * amount < least * (amount - returned)) throw new Error("The payout notes do not satisfy the approved limit.");
       return { seq, detail: `The wallet opened ${received} ${sell ? "lamports" : "units of asset " + of.asset}, with ${returned} units of the input returned.` };
+    });
+  }
+
+  /** Recreate an order from the sealed activity log and the current public clearing. */
+  settleFlow(id: string): Promise<Entry> {
+    return this.#do("Collect a private swap", async () => {
+      const { node, n } = await this.#pinned(), state = await this.#shielded(node, n);
+      const offer = (await this.activity()).find(a => a.id === id)?.offer;
+      const clear = state.pendingFlowSettles?.find(c => c.escrowCm === offer?.intent);
+      if (!offer || !clear) throw new Error("This order has no pending payout.");
+      const { nullifier, secondNullifier, sell, amount, least, until, to } = offer;
+      const { tick, price, size, kBuy, kSell } = clear;
+      const packet = await this.wallet.approve({ settleFlowOrder: {
+        of: state.of, nullifier, secondNullifier, sell, amount, least, until, to, tick: String(tick), price, size, kBuy, kSell,
+      } });
+      if (packet.escrowCm !== offer.intent || !packet.proof) throw new Error("The proof is for another order.");
+      const receipt = await node.desk<{ money: string; goods: string }>("/flow-settle", packet);
+      if (receipt.money !== (packet.moneyRecord as { commitment: string }).commitment ||
+          receipt.goods !== (packet.goodsRecord as { commitment: string }).commitment) throw new Error("The node returned other payout notes.");
+      const s = await this.#shielded(node, n);
+      const checked = this.#checked(n, s);
+      if (!checked || !Array.isArray(s.of.leaves) || ![receipt.money, receipt.goods].every(cm => (s.of.leaves as string[]).includes(cm))) {
+        throw new Error("The wallet has not seen both payouts in a signed batch yet.");
+      }
+      return { seq: checked.seq, detail: "The wallet found both payout notes." };
     });
   }
 

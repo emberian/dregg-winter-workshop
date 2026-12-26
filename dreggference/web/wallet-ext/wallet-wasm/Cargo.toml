@@ -18,6 +18,7 @@ dregg-authmesh = { path = "../../../../identity/crates/dregg-authmesh" }
 dregg-tab = { path = "../../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-sheetpan = { path = "../../../../dsig-v2/crates/dsig-sheetpan" }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
@@ -39,6 +40,7 @@ sha3 = "0.10"
 zeroize = "1"
 
 [dev-dependencies]
+dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
 serde_json = "1"
 # What this module leaves for the prover is proved, and what it verifies was made by it.
 solana2-prover = { path = "../prover-wasm" }
@@ -58,14 +60,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# Where the light client's time goes.
-[profile.release.package.dsig-field]
-opt-level = "s"
-[profile.release.package.dsig-binfield]
-opt-level = 2
-[profile.release.package.curve25519-dalek]
-opt-level = "s"
 
 [profile.test]
 opt-level = 3

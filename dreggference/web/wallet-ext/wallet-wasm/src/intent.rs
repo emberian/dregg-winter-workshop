@@ -130,6 +130,8 @@ pub enum Signs {
     Envelope(Box<Envelope>, Digest),
     /// A spend of a shielded note: a proof authorizes it, not a signature.
     Spend(Box<Plan>),
+    /// Keeperless owner self-settlement of a cleared flow order: a proof authorizes it.
+    FlowSelfSettle(Box<spend::SelfSettlePlan>),
     /// An `8-to-1` dust consolidation of shielded notes: a proof authorizes it.
     Consolidate(Box<spend::ConsolidatePlan>),
     /// An update of the wallet's account under its one-time keys.
@@ -145,12 +147,13 @@ pub enum Signs {
 }
 
 impl Signs {
-    fn shown(&self) -> Digest {
+    pub(crate) fn shown(&self) -> Digest {
         match self {
             Signs::Transaction { message: b, .. } | Signs::Message(b) => digest50(b"solana2-wallet.shown/v1", &[b]),
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Several(l) => digest50(b"solana2-wallet.several/v1", &[l.as_flattened()]),
             Signs::Spend(p) => p.shown(),
+            Signs::FlowSelfSettle(p) => p.shown(),
             Signs::Consolidate(p) => p.shown(),
             Signs::Update(u) => u.shown(),
             Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) => *shown,
@@ -181,6 +184,7 @@ record! {
         pub tickets: Option<H32>,
         /// The committee's entry, from which hand-overs lead to the later ones ([`crate::light`]).
         pub anchor: Option<Hex<{ crate::light::ANCHOR_BYTES }>>,
+        pub flow: Option<spend::FlowMarket>,
     }
 }
 
@@ -442,6 +446,8 @@ choice! {
         ClaimsOrder(Box<claims::Order>),
         ClaimsTake(Box<claims::Take>),
         ShieldedSwap(Box<spend::Swap>),
+        SubmitFlowOrder(Box<spend::Swap>),
+        SettleFlowOrder(Box<spend::SelfSettle>),
         ShieldedExit(Box<spend::Exit>),
         ShieldedRenew(Box<spend::Renew>),
         ShieldedConsolidate(Box<spend::Consolidate>),
@@ -853,6 +859,7 @@ fn of_claims(mut p: claims::Plan) -> Read {
     Read { title: p.title.into(), effects: std::mem::take(&mut p.effects), signs: Signs::Claims(Box::new(p)) }
 }
 
+#[inline(never)]
 fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read, String> {
     match r {
         Request::Message { message } => {
@@ -920,6 +927,12 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::ClaimsOrder(x) => x.plan(pins, me, notes).map(of_claims),
         Request::ClaimsTake(x) => x.plan(pins, me, notes).map(of_claims),
         Request::ShieldedSwap(s) => s.plan(pins, me, notes).map(of_plan),
+        Request::SubmitFlowOrder(s) => s.flow(pins, me, notes).map(of_plan),
+        Request::SettleFlowOrder(s) => s.plan(pins, me, notes).map(|mut p| Read {
+            title: p.title.into(),
+            effects: std::mem::take(&mut p.effects),
+            signs: Signs::FlowSelfSettle(Box::new(p)),
+        }),
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedConsolidate(x) => x.plan(pins, me, notes).map(|mut p| Read {
@@ -970,6 +983,7 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
 }
 
 /// What `r` does. A request the wallet cannot read is refused, and has no digest.
+#[inline(never)]
 pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Review {
     match read(r, pins, me, notes) {
         Ok(x) => {
@@ -987,6 +1001,7 @@ pub fn review(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Revie
 }
 
 /// What approving `r` signs.
+#[inline(never)]
 pub fn signs(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Signs, String> {
     read(r, pins, me, notes).map(|x| x.signs)
 }

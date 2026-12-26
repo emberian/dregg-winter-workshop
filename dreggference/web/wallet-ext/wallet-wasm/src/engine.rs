@@ -17,6 +17,20 @@ pub mod qwen_gate;
 #[allow(dead_code)]
 pub mod guarded_wallet;
 
+pub mod tree {
+    pub use panzk_unimodular_clearing::trie::{Trie, value_hash};
+}
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/routed_nullifiers.rs"]
+#[allow(dead_code)]
+pub mod routed_nullifiers;
+
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_curve.rs"]
+#[allow(dead_code)]
+pub mod flow_curve;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_keeper.rs"]
+#[allow(dead_code)]
+pub mod flow_keeper;
+
 /// Notes, offers and spends of a shielded account.
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
 #[allow(dead_code)]

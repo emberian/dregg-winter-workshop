@@ -6,7 +6,9 @@
 use dreggference_wire::pool5::{pool5_nullifier, pool5_pk_prf};
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address, CT_BYTES, Wallet};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+use std::cell::RefCell;
+use dreggference_wire::pool5::DrgPool5Note;
 
 use crate::engine::held;
 use crate::engine::shielded_note::{NoteRecord, Owned, pay_to};
@@ -15,18 +17,37 @@ use crate::json::{Bytes, Hex, Num};
 pub struct NoteKeys {
     spend: Zeroizing<[u8; 32]>,
     view: Wallet,
+    scan: RefCell<Discovery>,
+}
+
+// The spend key stays in NoteKeys. Only matching openings and the public records reviewed so far are retained.
+#[derive(Default)]
+struct Discovery {
+    asset: u64,
+    records: Vec<Record>,
+    found: Vec<(DrgPool5Note, [u8; 32])>,
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        for (note, guard) in &mut self.found {
+            note.salt.zeroize();
+            note.amount.zeroize();
+            guard.zeroize();
+        }
+    }
 }
 
 record! {
     /// A payment as it is published.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Record {
         pub commitment: Hex<32>,
         pub leaf_index: Num,
         pub ciphertext: Bytes,
         pub body: Hex<40>,
         /// Of a swap's payout, what it was paid and what came back of the offer, sealed to its owner.
-        pub sealed: Option<Hex<16>>,
+        pub sealed: Option<Bytes>,
     }
 }
 
@@ -74,7 +95,7 @@ pub fn address(b: &[u8]) -> Result<Address, String> {
 
 impl NoteKeys {
     pub fn new(spend: &[u8; 32], view: &[u8; 32]) -> Self {
-        NoteKeys { spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
+        NoteKeys { scan: RefCell::default(), spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
     }
 
     pub fn at(&self, nonce: u64) -> Address {
@@ -108,10 +129,21 @@ impl NoteKeys {
         match &r.sealed {
             None => self.own(r).into_iter().collect(),
             Some(s) => {
-                let both = Self::read(r).and_then(|x| x.open_swap(&self.view, &self.spend, &s.0, [0, asset]));
-                both.into_iter().flat_map(|(paid, back)| [Some(paid), back]).flatten().collect()
+                Self::read(r).map_or_else(Vec::new, |x| x.open_payout(&self.view, &self.spend, &s.0, [0, asset]))
             }
         }
+    }
+
+    pub fn discovered(&self, records: &[Record], asset: u64) -> Vec<Owned> {
+        let mut scan = self.scan.borrow_mut();
+        if scan.asset != asset || !records.starts_with(&scan.records) {
+            *scan = Discovery { asset, records: Vec::new(), found: Vec::new() };
+        }
+        for record in &records[scan.records.len()..] {
+            scan.found.extend(self.own_all(record, asset).into_iter().map(|o| (o.note, o.guard)));
+            scan.records.push(record.clone());
+        }
+        scan.found.iter().map(|&(note, guard)| Owned { note, guard, key: *self.spend }).collect()
     }
 
     fn read(r: &Record) -> Option<NoteRecord> {

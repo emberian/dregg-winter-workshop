@@ -91,6 +91,126 @@ fn a_job_that_does_not_add_up_is_not_proved() {
 }
 
 #[test]
+fn flow_job_binds_the_escrow_and_expiry() {
+    use solana2_prover::flow_curve::{FlowKeyDeal, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+    use solana2_prover::flow_keeper::{FlowPayee, KeeperFillCap};
+    use solana2_prover::shielded_note::flow_order_binding;
+
+    let mut j = job(BinZkProfile::Everyday80);
+    let cap = KeeperFillCap {
+        venue_id: [0x10; 32], spec: FlowOrderSpec { side: FlowSide::Buy, lot_qty: 100, limit_tick: 5 },
+        collateral_per_lot: 10_000, amount: 1_000_000, owner: [0x31; 32], salt: [0x32; 24],
+        to: FlowPayee { money_owner: [0x33; 32], goods_owner: [0x34; 32], salt: [0x35; 24] },
+    };
+    let key = FlowKeyDeal::deal_seeded([0x11; 32], 4, 3, 0, 16).unwrap().epoch_key.clone();
+    let seed = [0x39; 32];
+    let escrow = cap.escrow(&note_asset(0), &note_asset(ASSET));
+    let (ct, _) = encrypt_flow_limit_order(&key, cap.venue_id, cap.spec, cap.collateral_per_lot, escrow, cap.to, &seed).unwrap();
+    j.spending.made[0] = escrow;
+    j.spending.binding = flow_order_binding(&j.spending.scope, &cap.venue_id, 75, &ct.to_bytes());
+    let inner = j.to_bytes().unwrap();
+    let legacy = cap.spend_job(75, &seed, &key.to_bytes(), &inner).unwrap();
+    assert!(prove(&legacy).unwrap_err().contains("admission proof"));
+    let ladder = solana2_prover::flow_keeper::FlowLadder { base: 10, step: 1, size: 1 };
+    let other = cap.admit_spend_job(note_asset(0), note_asset(ASSET), ladder,
+        solana2_prover::flow_admit::FLOW_ADMIT_MAX_LOTS, 76, &seed, &key.to_bytes(), &inner).unwrap();
+    assert!(prove(&other).unwrap_err().contains("expiry"));
+}
+
+#[test]
+fn flow_admit_and_self_settle_jobs_prove_and_verify() {
+    use dsig_slab::slab_circuit::SlabCircuitProof;
+    use solana2_prover::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
+    use solana2_prover::flow_curve::{FlowKeyDeal, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
+    use solana2_prover::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap};
+    use solana2_prover::flow_settle::{SelfTerms, check_self_settle};
+    use solana2_prover::shielded_note::{flow_order_binding, flow_self_settle_binding};
+
+    let unframe = |mut b: &[u8]| {
+        let mut out = Vec::new();
+        while !b.is_empty() {
+            let (n, rest) = b.split_first_chunk::<4>().unwrap();
+            let len = u32::from_le_bytes(*n) as usize;
+            out.push(rest[..len].to_vec());
+            b = &rest[len..];
+        }
+        out
+    };
+
+    let mut j = job(BinZkProfile::Everyday80);
+    let ladder = FlowLadder { base: 10, step: 1, size: 7 };
+    let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 2, limit_tick: 60 };
+    let collateral_per_lot = ladder.collateral(spec.side, spec.limit_tick).unwrap();
+    let cap = KeeperFillCap {
+        venue_id: [0x10; 32],
+        spec,
+        collateral_per_lot,
+        amount: spec.lot_qty * collateral_per_lot + 50,
+        owner: [0x31; 32],
+        salt: [0x32; 24],
+        to: FlowPayee { money_owner: [0x33; 32], goods_owner: [0x34; 32], salt: [0x35; 24] },
+    };
+    let (money, goods) = (note_asset(0), note_asset(ASSET));
+    let key = FlowKeyDeal::deal_seeded([0x11; 32], 4, 3, 0, 16).unwrap().epoch_key.clone();
+    let seed = [0x39; 32];
+    let escrow = cap.escrow(&money, &goods);
+    let (ct, _) = encrypt_flow_limit_order(&key, cap.venue_id, cap.spec, cap.collateral_per_lot, escrow, cap.to, &seed).unwrap();
+    j.spending.made[0] = escrow;
+    j.spending.made[1].amount = j.spending.owned.note.amount - escrow.amount;
+    j.spending.binding = flow_order_binding(&j.spending.scope, &cap.venue_id, 75, &ct.to_bytes());
+    let inner = j.to_bytes().unwrap();
+
+    // 1. FlowOrderAdmission + Pool5Spend job (`SSQFLOW2`).
+    let admit_frame = cap.admit_spend_job(money, goods, ladder, FLOW_ADMIT_MAX_LOTS, 75, &seed, &key.to_bytes(), &inner).unwrap();
+    if let Some(dir) = std::env::var_os("SSQ_WASM_BENCH_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("flow.job"), &*admit_frame).unwrap();
+    }
+    let parts = unframe(&prove(&admit_frame).unwrap());
+    assert_eq!(parts.len(), 2);
+    let sp = Spend::from_bytes(&parts[0]).unwrap();
+    assert_eq!(sp.made[0], ct.escrow_note_cm);
+    sp.check(&j.spending.scope, 0, &j.spending.binding, j.profile).unwrap();
+    let admit = FlowAdmissionProof::from_bytes(&parts[1]).unwrap();
+    let st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
+    verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, j.profile).unwrap();
+
+    // 2. Keeperless FlowSelfSettle job (`SSQSELF1`).
+    let clear = FlowClear::new(&ladder, 60, 128, GRAINS).unwrap();
+    let self_frame = cap.self_settle_job(0, &[0x44; 32], &j.spending.scope, &money, &goods, &clear);
+    let self_parts = unframe(&prove(&self_frame).unwrap());
+    assert_eq!(self_parts.len(), 6);
+    let settled: [[u8; 32]; 3] = [
+        self_parts[0].as_slice().try_into().unwrap(),
+        self_parts[1].as_slice().try_into().unwrap(),
+        self_parts[2].as_slice().try_into().unwrap(),
+    ];
+    let proof = SlabCircuitProof::from_bytes(&self_parts[5]).unwrap();
+    let paid = cap.mint(&clear, &money, &goods).unwrap();
+    assert_eq!(settled, [ct.escrow_note_cm, paid.money.commitment(), paid.goods.commitment()]);
+    let self_terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
+    check_self_settle(&self_terms, &settled, &flow_self_settle_binding(&j.spending.scope), j.profile, &proof).unwrap();
+}
+
+#[test]
+fn flow_payout_memos_open_only_the_committed_amount() {
+    use solana2_prover::shielded_note::seal_flow_amount;
+    let sk = [0x41; 32];
+    let wallet = Wallet::from_seed(&[0x31; 32], &pool5_pk_prf(&sk));
+    let to = wallet.address(&wallet.index(b"payout01"));
+    let (original, mut record) = pay_to(&to, ASSET, 900, &[0x29; 32]).unwrap();
+    for (a, amount) in [(0, 175), (ASSET, 388)] {
+        let note = DrgPool5Note::standard(note_asset(a), amount, original.owner_root, original.salt);
+        record.cm = note.commitment();
+        let mut memo = seal_flow_amount(&note).unwrap();
+        let opened = record.open_payout(&wallet, &sk, &memo, [0, ASSET]);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].note, note);
+        memo[0] ^= 1;
+        assert!(record.open_payout(&wallet, &sk, &memo, [0, ASSET]).is_empty());
+    }
+}
+
+#[test]
 fn two_input_job_and_consolidate_job_prove_and_verify() {
     let key = [7; 32];
     let wallet = Wallet::from_seed(&[8; 32], &pool5_pk_prf(&key));

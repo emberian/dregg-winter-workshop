@@ -3,6 +3,8 @@
 //! the engine's own prover, and checks it as a receiver does before anybody gets it. A job is one of
 //!
 //! * a [`Job`]: a spend of a shielded note (`panzk_zkvm::solana_squared::shielded_spend`);
+//! * a flow order with its admission (SSQFLOW2), or a cleared order's owner payout (SSQSELF1);
+//! * a standard credential presentation (SSQVCJ01 for a trade, SSQVCJ02 for a scoped action);
 //! * a [`Presenting`]: what a credential shows at a venue, and nothing else of it (`solana_squared::credentials`);
 //! * a [`GatedSpend`]: a spend with what a venue asks beside it, which is a credential and that the note is innocent;
 //! * a [`ClaimJob`]: a set of a market of claims, and spends of its notes (`solana_squared::partition_split`);
@@ -12,30 +14,58 @@
 //! four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`), so it has no way to send what it is
 //! given anywhere; and those calls get only what a proof's verifier has too (`device::WebGpu::PUBLIC`).
 
+#[cfg(feature = "spends")]
 use zeroize::Zeroize;
 
 // What the engine's files take from their crate.
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
 #[allow(dead_code)]
 pub mod shielded_note;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_consolidate.rs"]
 #[allow(dead_code)]
 pub mod shielded_consolidate;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_keeper.rs"]
+#[allow(dead_code)]
+pub mod flow_keeper;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_curve.rs"]
+#[allow(dead_code)]
+pub mod flow_curve;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/tape.rs"]
+#[allow(dead_code)]
+mod tape;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_settle.rs"]
+#[allow(dead_code)]
+pub mod flow_settle;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_admit.rs"]
+#[allow(dead_code)]
+pub mod flow_admit;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
 #[allow(dead_code)]
 pub mod market_rule;
 /// Programs over the claims of several markets.
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/portfolio.rs"]
 #[allow(dead_code)]
 pub mod portfolio;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
 #[allow(dead_code)]
 pub mod partition_key;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_split.rs"]
 #[allow(dead_code)]
 pub mod partition_split;
@@ -44,7 +74,17 @@ pub mod partition_split;
 #[path = "../../../webgpu-prover/wasm/src/device.rs"]
 pub mod device;
 
+#[cfg(feature = "spends")]
 pub mod credentials;
+#[cfg(feature = "credentials")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/standard_vc.rs"]
+#[allow(dead_code)]
+pub mod standard_vc;
+#[cfg(feature = "credentials")]
+mod vc_job;
+#[cfg(feature = "credentials")]
+mod descriptor;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
 #[allow(dead_code)]
 pub mod pool5_joinsplit_poi;
@@ -55,13 +95,17 @@ pub mod tab;
 pub mod uniform_blind_vc;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/wire.rs"]
 #[allow(dead_code)]
-mod wire;
+pub mod wire;
 
 pub type Digest = [u8; 50];
+#[cfg(feature = "spends")]
 type Key = Digest;
+#[cfg(feature = "spends")]
 type Asset = u64;
+#[cfg(feature = "spends")]
 const NATIVE: Asset = 0;
 
+#[cfg(feature = "spends")]
 mod step {
     pub type Root = [u64; 4];
 }
@@ -71,6 +115,7 @@ mod bushel_host {
 }
 
 /// `panzk_zkvm::checked`, by which a node checks a proof once for as long as it runs. An instance of this module makes one answer and is gone, so it remembers nothing.
+#[cfg(feature = "spends")]
 mod checked {
     use dsig_binfield::{BinZkProfile, Destination};
     use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, verify_slab_circuit};
@@ -88,17 +133,28 @@ mod checked {
     }
 }
 
+#[cfg(feature = "spends")]
 use credentials::{
-    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend, context, door, door_scope,
-    no_grants, present, trees,
+    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend,
+    UNLINKABLE_TRADE_SCOPE, present, trees,
 };
+#[cfg(feature = "spends")]
+use credentials::{context, door, no_grants};
+#[cfg(feature = "spends")]
 use partition_key::ClaimJob;
+#[cfg(feature = "spends")]
 use shielded_note::{ConsolidateJob, Hash, Job, wide_circuit};
+#[cfg(feature = "spends")]
 use shielded_spend::{l1_spend_key, spend_circuit};
+#[cfg(feature = "spends")]
 use shielded_consolidate::consolidate_circuit;
-use uniform_blind_vc::{IssuerFreshnessPolicy, UniformBlindVcCircuit, VerificationPolicy};
+#[cfg(feature = "spends")]
+use uniform_blind_vc::UniformBlindVcCircuit;
+#[cfg(feature = "spends")]
+use uniform_blind_vc::{IssuerFreshnessPolicy, VerificationPolicy};
 
 /// The seed of one of the engine's proofs. The randomness came with the job, from the browser: this module has no source of its own.
+#[cfg(feature = "spends")]
 fn fresh_zk_seed(domain: &[u8], entropy: Hash) -> Result<Hash, std::io::Error> {
     if entropy == [0; 32] {
         return Err(std::io::Error::other("a job without randomness"));
@@ -117,27 +173,151 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
 /// Prove `job`: the bytes of a spend ([`shielded_spend::Spend`]) or of an [`Admission`]; for a [`GatedSpend`] the spend and the admission,
 /// and for [`HeldNotes`] an [`Innocence`] of each, every one after its length in four bytes.
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "spends")]
     let bad = |_| "Not a job this prover knows.";
     match job.first_chunk::<8>() {
+        #[cfg(feature = "spends")]
+        // A v1 job lacks the ladder and asset pair needed to prove admission.
+        Some(flow_keeper::FLOW_SPEND_JOB) => Err("Approve the order again to include its admission proof.".into()),
+        #[cfg(feature = "spends")]
+        Some(flow_keeper::FLOW_ADMIT_SPEND_JOB) => prove_flow_admit(&job[8..]),
+        #[cfg(feature = "spends")]
+        Some(flow_keeper::FLOW_SELF_SETTLE_JOB) => prove_flow_self_settle(&job[8..]),
+        #[cfg(feature = "credentials")]
+        Some(vc_job::TAG) => vc_job::answer(&job[8..], true),
+        #[cfg(feature = "credentials")]
+        Some(vc_job::SCOPED) => vc_job::answer(&job[8..], false),
+        #[cfg(feature = "spends")]
         Some(Presenting::TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
+        #[cfg(feature = "spends")]
         Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
+        #[cfg(feature = "spends")]
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
+        #[cfg(feature = "spends")]
         Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        #[cfg(feature = "spends")]
         Some(ConsolidateJob::TAG) => {
             let mut job = ConsolidateJob::from_bytes(job).ok_or("Not a consolidation to prove.")?;
             let proved = prove_consolidate(&job);
             wipe_consolidate(&mut job);
             proved
         }
+        #[cfg(feature = "spends")]
         _ => {
             let mut job = Job::from_bytes(job).ok_or("Not a spend to prove.")?;
             let proved = prove_spend(&job);
             wipe(&mut job);
             proved
         }
+        #[cfg(not(feature = "spends"))]
+        _ => Err("Not a job this prover knows.".into()),
     }
 }
 
+#[cfg(feature = "spends")]
+fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use flow_admit::{AdmitStatement, prove_flow_admission};
+    use flow_admit::verify_flow_admission;
+    use flow_curve::{FlowEpochKey, encrypt_flow_limit_order};
+    use flow_curve::verify_flow_order_ntt_relation;
+    use flow_keeper::{FlowLadder, KeeperFillCap};
+    let mut r = wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
+    let money: Hash = r.arr().map_err(|e| e.to_string())?;
+    let goods: Hash = r.arr().map_err(|e| e.to_string())?;
+    let ladder = FlowLadder {
+        base: r.u64().map_err(|e| e.to_string())?,
+        step: r.u64().map_err(|e| e.to_string())?,
+        size: r.u64().map_err(|e| e.to_string())?,
+    };
+    let most = r.u64().map_err(|e| e.to_string())?;
+    let until = r.u64().map_err(|e| e.to_string())?;
+    let seed = zeroize::Zeroizing::new(r.arr().map_err(|e| e.to_string())?);
+    if *seed == [0; 32] { return Err("Missing flow encryption randomness.".into()); }
+    let error = |e| format!("Invalid flow order: {e:?}");
+    let cap = KeeperFillCap::from_bytes(r.take(KeeperFillCap::WIRE_BYTES).map_err(|e| e.to_string())?).map_err(error)?;
+    let key = FlowEpochKey::from_bytes(r.blob(1 << 20).map_err(|e| e.to_string())?).map_err(error)?;
+    let inner = r.blob(wire::MAX_WIRE_BYTES).map_err(|e| e.to_string())?;
+    r.end().map_err(|e| e.to_string())?;
+
+    let st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most };
+    let prove_admit = |job: &Job| -> Result<Vec<u8>, String> {
+        let s = &job.spending;
+        let escrow = s.made[0];
+        if escrow != cap.escrow(&money, &goods) || cap.collateral_per_lot == 0 || s.out != 0 {
+            return Err("The first output does not fund the approved escrow.".into());
+        }
+        let (ct, witness) = encrypt_flow_limit_order(&key, cap.venue_id, cap.spec, cap.collateral_per_lot, escrow, cap.to, &seed).map_err(error)?;
+        verify_flow_order_ntt_relation(&key, &ct, &witness).map_err(error)?;
+        if s.binding != shielded_note::flow_order_binding(&s.scope, &cap.venue_id, until, &ct.to_bytes()) {
+            return Err("The spend does not bind the approved ciphertext and expiry.".into());
+        }
+        let admit_seed = fresh_zk_seed(b"flow-admit", job.seed).map_err(|e| e.to_string())?;
+        let admit = prove_flow_admission(&st, &cap, &key, &ct, &witness.r_o[..], job.profile, admit_seed)?;
+        verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile)?;
+        Ok(admit.to_bytes())
+    };
+    if inner.starts_with(GatedSpend::TAG) {
+        let mut gated = GatedSpend::from_bytes(inner).map_err(|e| e.to_string())?;
+        let admit = match prove_admit(&gated.spend) {
+            Ok(a) => a,
+            Err(e) => {
+                wipe(&mut gated.spend);
+                forget(&mut gated.credential);
+                return Err(e);
+            }
+        };
+        let gated_bytes = prove_gated(gated)?;
+        // `prove_gated` returns framed `[spend, admission]`; append `admit` as the 3rd framed item.
+        let mut out = gated_bytes;
+        out.extend_from_slice(&(admit.len() as u32).to_le_bytes());
+        out.extend_from_slice(&admit);
+        Ok(out)
+    } else {
+        let mut job = Job::from_bytes(inner).ok_or("Invalid flow spend job.")?;
+        let res = (|| {
+            let admit = prove_admit(&job)?;
+            let spend = prove_spend(&job)?;
+            Ok(framed(&[spend, admit]))
+        })();
+        wipe(&mut job);
+        res
+    }
+}
+
+#[cfg(feature = "spends")]
+fn prove_flow_self_settle(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use flow_keeper::{FlowClear, KeeperFillCap};
+    use flow_settle::{SelfTerms, prove_self_settle};
+    use flow_settle::check_self_settle;
+    let mut r = wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
+    let [prof_idx] = r.arr::<1>().map_err(|e| e.to_string())?;
+    let profile = *shielded_note::PROFILES.get(prof_idx as usize).ok_or("Unknown proof profile.")?;
+    let seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
+    if *seed == [0; 32] { return Err("Missing self-settlement randomness.".into()); }
+    let scope: Hash = r.arr().map_err(|e| e.to_string())?;
+    let money: Hash = r.arr().map_err(|e| e.to_string())?;
+    let goods: Hash = r.arr().map_err(|e| e.to_string())?;
+    let clear_bytes: [u8; 33] = r.arr().map_err(|e| e.to_string())?;
+    let clear = FlowClear::from_bytes(&clear_bytes).ok_or("Invalid clearing parameters.")?;
+    let cap = KeeperFillCap::from_bytes(r.take(KeeperFillCap::WIRE_BYTES).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Invalid self-settlement capability: {e:?}"))?;
+    r.end().map_err(|e| e.to_string())?;
+
+    let terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
+    let binding = shielded_note::flow_self_settle_binding(&scope);
+    let (settled, amounts, proof) = prove_self_settle(&terms, &cap, &binding, profile, *seed)?;
+    check_self_settle(&terms, &settled, &binding, profile, &proof)?;
+    Ok(framed(&[
+        settled[0].to_vec(),
+        settled[1].to_vec(),
+        settled[2].to_vec(),
+        amounts[0].to_vec(),
+        amounts[1].to_vec(),
+        proof.to_bytes(),
+    ]))
+}
+
+#[cfg(feature = "spends")]
 fn wipe(job: &mut Job) {
     job.seed.zeroize();
     job.spending.owned.key.zeroize();
@@ -146,11 +326,13 @@ fn wipe(job: &mut Job) {
     }
 }
 
+#[cfg(feature = "spends")]
 fn wipe_consolidate(job: &mut ConsolidateJob) {
     job.seed.zeroize();
     job.consolidating.sk_spend.zeroize();
 }
 
+#[cfg(feature = "spends")]
 fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
     if *consolidate_circuit().digest50() != job.circuit {
         return Err("The account's notes are consolidated by another circuit than this prover's.".into());
@@ -163,11 +345,13 @@ fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
     proved.map_err(|e| format!("The consolidation was not proved: {e}"))
 }
 
+#[cfg(feature = "spends")]
 fn forget(c: &mut Credential) {
     c.blind.zeroize();
     c.attrs.zeroize();
 }
 
+#[cfg(feature = "spends")]
 fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
     // The circuit's digest says which form the account's key asks for: one that each receiver checks, or one that a program on Solana does.
     let l1 = job.circuit == wide_circuit(&l1_spend_key().1);
@@ -175,28 +359,35 @@ fn prove_spend(job: &Job) -> Result<Vec<u8>, String> {
         return Err("The account's notes are spent by another circuit than this prover's.".into());
     }
     let s = &job.spending;
-    let proved = s.prove_for(job.profile, job.seed, l1).and_then(|p| p.check_of(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding, job.profile, l1).map(|()| p.to_bytes()));
+    let proved = s.prove_for(job.profile, job.seed, l1).and_then(|p| {
+        p.check_of(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding, job.profile, l1)?;
+        Ok(p.to_bytes())
+    });
     proved.map_err(|e| format!("The spend was not proved: {e}"))
 }
 
-/// The bytes of `a`, once the credential's proof and signatures hold at the venue for `scope` and `subject`.
+/// The bytes of `a`, checking the proof before returning.
+#[cfg(feature = "spends")]
 fn checked(a: &Admission, policy: &CredentialPolicy, scope: &Hash, subject: &Hash) -> Result<Vec<u8>, String> {
-    let presentation = a.presentation.uniform_blind().ok_or("This prover makes presentations of the venue's own issuer's credentials alone.")?;
-    let att = &presentation.issuer_attestation;
-    let asked = VerificationPolicy {
-        expected_issuer_vk: &policy.issuer,
-        freshness: IssuerFreshnessPolicy::ExactCredRoot { expected_cred_root: att.cred_root, min_issuer_epoch: att.issuer_epoch },
-        expected_cap_root_digest: &door(&policy.venue).cap.cap_id(),
-        expected_reg_root: &no_grants(),
-        current_slot: 0,
-        context: &context(policy, scope, subject),
-        expected_profile: policy.profile,
-    };
-    let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
-    circuit.verify_at_context(presentation, &asked).map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
+    {
+        let presentation = a.presentation.uniform_blind().ok_or("This prover makes presentations of the venue's own issuer's credentials alone.")?;
+        let att = &presentation.issuer_attestation;
+        let asked = VerificationPolicy {
+            expected_issuer_vk: &policy.issuer,
+            freshness: IssuerFreshnessPolicy::ExactCredRoot { expected_cred_root: att.cred_root, min_issuer_epoch: att.issuer_epoch },
+            expected_cap_root_digest: &door(&policy.venue).cap.cap_id(),
+            expected_reg_root: &no_grants(),
+            current_slot: 0,
+            context: &context(policy, scope, subject),
+            expected_profile: policy.profile,
+        };
+        let circuit = UniformBlindVcCircuit::load().map_err(|e| format!("{e:?}"))?;
+        circuit.verify_at_context(presentation, &asked).map_err(|e| format!("The credential's proof does not hold: {e:?}"))?;
+    }
     a.to_bytes()
 }
 
+#[cfg(feature = "spends")]
 fn prove_presentation(mut p: Presenting) -> Result<Vec<u8>, String> {
     let made = present(&p.policy, &p.credential, &p.scope, &p.subject, None, p.entropy);
     let answer = made.and_then(|presentation| checked(&Admission { presentation: Presentation::UniformBlind(presentation), innocence: None }, &p.policy, &p.scope, &p.subject));
@@ -206,17 +397,24 @@ fn prove_presentation(mut p: Presenting) -> Result<Vec<u8>, String> {
 }
 
 /// Items, each after its length.
+#[cfg(feature = "spends")]
 fn framed(items: &[Vec<u8>]) -> Vec<u8> {
-    items.iter().flat_map(|b| [&(b.len() as u32).to_le_bytes()[..], b].concat()).collect()
+    let mut out = Vec::with_capacity(items.iter().map(|b| 4 + b.len()).sum());
+    for b in items {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out
 }
 
+#[cfg(feature = "spends")]
 fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
     let answer = (|| {
         let (policy, s, seed) = (&g.policy, &g.spend.spending, g.spend.seed);
         let sets = g.sets.as_ref().map(trees).transpose()?;
         let era = g.credential.attestation.issuer_epoch;
         let a = admission_for_spend(policy, &g.credential, era, s, seed, sets.as_ref().map(|(c, b)| (c, b)), seed)?;
-        let admission = checked(&a, policy, &door_scope(policy, era), &s.nullifier())?;
+        let admission = checked(&a, policy, &UNLINKABLE_TRADE_SCOPE, &s.nullifier())?;
         if let (Some(i), Some((clean, bad))) = (&a.innocence, &sets) {
             let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
             i.check_held(clean.depth(), &roots, &s.scope, &s.root, &a.presentation.outputs().1, policy.profile).map_err(|e| e.to_string())?;
@@ -229,11 +427,13 @@ fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
 }
 
 /// The split's proof, if there is a split, and then each spend.
+#[cfg(feature = "spends")]
 fn prove_claims(mut j: ClaimJob) -> Result<Vec<u8>, String> {
     let split = |s: &partition_key::Splitting| {
         let cms: Vec<Hash> = s.notes.iter().map(|n| n.commitment()).collect();
         let proof = s.prove(j.profile, j.seed)?;
-        partition_split::check(&s.scope, &s.of, &cms, &proof, j.profile).map(|()| proof.to_bytes())
+        partition_split::check(&s.scope, &s.of, &cms, &proof, j.profile)?;
+        Ok::<Vec<u8>, String>(proof.to_bytes())
     };
     let answer = (|| {
         let first = j.split.as_ref().map(split).transpose()?;
@@ -245,6 +445,7 @@ fn prove_claims(mut j: ClaimJob) -> Result<Vec<u8>, String> {
     answer
 }
 
+#[cfg(feature = "spends")]
 fn prove_held(mut h: HeldNotes) -> Result<Vec<u8>, String> {
     let answer = (|| {
         let (clean, bad) = trees(&h.sets)?;
@@ -252,8 +453,11 @@ fn prove_held(mut h: HeldNotes) -> Result<Vec<u8>, String> {
         let one = |n: &Job| {
             let s = &n.spending;
             let i = Innocence::prove(s, n.seed, &clean, &bad, &h.memo, n.profile, n.seed)?;
-            let name = i.check_held(clean.depth(), &roots, &s.scope, &s.root, &h.memo, n.profile).map_err(|e| e.to_string())?;
-            if name != s.nullifier() { Err("The proof is of another note.".to_string()) } else { Ok(i.to_bytes()) }
+            {
+                let name = i.check_held(clean.depth(), &roots, &s.scope, &s.root, &h.memo, n.profile).map_err(|e| e.to_string())?;
+                if name != s.nullifier() { return Err("The proof is of another note.".to_string()); }
+            }
+            Ok::<Vec<u8>, String>(i.to_bytes())
         };
         Ok(framed(&h.notes.iter().map(one).collect::<Result<Vec<_>, _>>()?))
     })();
@@ -262,6 +466,7 @@ fn prove_held(mut h: HeldNotes) -> Result<Vec<u8>, String> {
 }
 
 /// Whether the innocence of a held note is what its reader asked for ([`HeldCheck`]).
+#[cfg(feature = "spends")]
 pub fn check(asked: &[u8]) -> Result<(), String> {
     let c = HeldCheck::from_bytes(asked).map_err(|_| "Not something this module checks.")?;
     let i = Innocence::from_bytes(&c.innocence).ok_or("Not a proof that a note is innocent.")?;
@@ -269,18 +474,32 @@ pub fn check(asked: &[u8]) -> Result<(), String> {
     if name == c.name { Ok(()) } else { Err("The proof is of a note with another name.".into()) }
 }
 
+#[cfg(not(feature = "spends"))]
+pub fn check(_asked: &[u8]) -> Result<(), String> {
+    Err("This prover module does not check held-note proofs.".into())
+}
+
 /// Warm static circuit descriptors, Solana verification keys, and worker threads before user interaction.
 pub fn prewarm() {
-    let c = spend_circuit();
-    let _ = l1_spend_key();
-    let _ = dreggference_wire::pool5_banked::bank_map(
-        dreggference_wire::pool5_banked::BankedCircuit::Spend,
-        dreggference_wire::pool5::POOL5_QUAD_DEPTH,
-    );
-    let _ = UniformBlindVcCircuit::load();
+    #[cfg(feature = "spends")]
+    {
+        let c = spend_circuit();
+        let _ = l1_spend_key();
+        let _ = dreggference_wire::pool5_banked::bank_map(
+            dreggference_wire::pool5_banked::BankedCircuit::Spend,
+            dreggference_wire::pool5::POOL5_QUAD_DEPTH,
+        );
+        let _ = UniformBlindVcCircuit::load();
+        let _ = c.digest50();
+    }
+    #[cfg(feature = "credentials")]
+    {
+        let _ = standard_vc::StandardVcCircuit::prewarm(standard_vc::Format::Mdl, true);
+        let _ = standard_vc::StandardVcCircuit::prewarm(standard_vc::Format::SdJwt, true);
+        dsig_sidecar::p256::P256Linked::prewarm(dsig_sidecar::CircleP256Profile::Everyday80);
+    }
     let workers = dsig_field::par::threads().max(1);
     dsig_field::par::for_each_worker(workers, |_| {});
-    let _ = c.digest50();
 }
 
 #[cfg(target_arch = "wasm32")]

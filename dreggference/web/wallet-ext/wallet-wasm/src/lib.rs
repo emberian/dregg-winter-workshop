@@ -154,6 +154,8 @@ choice! {
         Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
         /// What the pinned vault's account on L1 says. The blob is its data.
         Vault,
+        /// The same of an account that a node shows. The blob is the [`light::Package`] of the last batch that it has settled, of `light` bytes, and then its data.
+        SettledVault { anchor: Hex<{ light::ANCHOR_BYTES }>, light: usize },
         /// What the shell of `account` says. The blob is its data.
         Shell { pins: intent::Pins, account: Hex<32> },
         /// The numbers of the exits of a batch that pay `to`, each checked against the header.
@@ -194,6 +196,10 @@ choice! {
         /// The payments to this wallet among `records`.
         Scan { records: Vec<notes::Record>, scope: Hex<32> },
         /// The notes of this wallet in a shielded account.
+        BucketCursor { anchor: Hex<{ light::ANCHOR_BYTES }>, address: Hex<32> },
+        SyncBuckets { batch: spend::BucketBatch, holdings: Vec<spend::Holding>, scope: Hex<32> },
+        NoteScope { of: spend::Shielded, pins: intent::Pins },
+        HoldingsWithScope { of: spend::Shielded, pins: intent::Pins },
         Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
         Pay { address: json::Bytes, note: notes::Payment, random: Hex<32> },
@@ -261,6 +267,10 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         }
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
         Call::Vault => out(node::vault(blob)?),
+        Call::SettledVault { anchor, light } => {
+            let (package, data) = blob.split_at_checked(light).ok_or("Not a vault with its evidence.")?;
+            out(light::settled(&anchor.0, package, data)?)
+        }
         Call::Shell { pins, account } => out(node::shell(&account.0, blob, &pins)?),
         Call::Exits { pins, of, to } => out(of.paying(&pins, &to.0)?),
         Call::Whole { of } => out(of.is_whole(blob)?),
@@ -280,6 +290,10 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Recovery(r) => out(r.check()?),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
+        Call::BucketCursor { anchor, address } => out(spend::bucket_cursor(&anchor, &address)),
+        Call::SyncBuckets { batch, holdings, scope } => with_keys(|k| out(batch.checked_holdings(blob, holdings, &scope, k.notes())?)),
+        Call::NoteScope { of, pins } => out(Hex(of.scope(&pins)?)),
+        Call::HoldingsWithScope { of, pins } => with_keys(|k| out(of.holdings_with_scope(&pins, k.notes())?)),
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
         Call::Letters { letters } => with_keys(|k| out(naming::open(k, &letters))),

@@ -37,7 +37,16 @@ fn h32(v: &Value) -> [u8; 32] {
 }
 
 fn pins() -> Value {
-    json!({ "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]), "chain": hex(&[11; 50]), "instance": hex(&[10; 32]) })
+    json!({ "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]), "chain": hex(&[11; 50]), "instance": hex(&[10; 32]), "flow": flow_market() })
+}
+
+/// The market of flow orders that the network pins.
+fn flow_market() -> &'static Value {
+    static MARKET: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    MARKET.get_or_init(|| {
+        let deal = solana2_wallet::engine::flow_curve::FlowKeyDeal::deal_seeded([0x33; 32], 4, 3, 0, 16).unwrap();
+        json!({ "keeper": "https://node.example", "epochKey": hex(&deal.epoch_key.to_bytes()), "base": "10000", "step": "1", "size": "1" })
+    })
 }
 
 fn review(request: &Value) -> Value {
@@ -252,22 +261,24 @@ fn a_gated_swap_is_proved_with_its_admission_and_of_a_note_the_venue_takes() {
     // The least note that is enough, of 3 SOL at 7, is bad, so the one of 5 SOL at 6 is taken.
     let (of, sets) = shielded(&[], &[7]);
     let swap = |sets: Option<&SetLists>, credential: &Value| {
-        json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99",
+        json!({ "submitFlowOrder": { "of": of, "useKeeper": true, "sell": false, "amount": "2500000000", "least": "400", "until": "99",
             "gate": { "policy": l.policy(Some(6)), "credential": credential, "tree": tree, "sets": sets.map(written) } } })
     };
     let request = swap(Some(&sets), &alice);
     let text = text_of(&review(&request));
-    for says in ["a note of 5 SOL", "Age: proved to be from 18 to 150", "Region: shown as it is: 756", "this venue in era 40", "clean set and outside its bad set"] {
+    for says in ["a note of 5 SOL", "Age: proved to be from 18 to 150", "Region: shown as it is: 756", "No credential-specific tag is shared for this trade", "clean set and outside its bad set"] {
         assert!(text.contains(says), "{says}: {text}");
     }
     let (out, told) = proved(&request, 5);
     let out = parts(&out);
+    assert_eq!(out.len(), 3);
+    assert!(solana2_prover::flow_admit::FlowAdmissionProof::from_bytes(&out[2]).is_some());
     let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
     assert_eq!((spend.nullifiers[0], spend.anchor), (h32(&told["nullifier"]), h32(&told["root"])));
     let p = a.presentation.uniform_blind().expect("of the venue's own issuer");
     let (st, i) = (p.statement, a.innocence.as_ref().expect("the venue asks for it"));
     assert_eq!((i.ownership.nf0, i.ownership.nf1), (spend.nullifiers[0], spend.nullifiers[1]));
-    assert_eq!((st.scope, st.disclosed_attrs), (scope_id(&VENUE, b"door", ERA), [0, 756, 1, 0, 0, 0]));
+    assert_eq!((st.scope, st.scope_tag, st.disclosed_attrs), ([0; 32], [0; 32], [0, 756, 1, 0, 0, 0]));
     let (clean, bad) = trees(&sets).unwrap();
     let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
     let check = |roots: &_, memo: &_| i.check_held(6, roots, &i.ownership.pool_scope, &spend.anchor, memo, p.profile);
@@ -288,14 +299,14 @@ fn a_gated_swap_is_proved_with_its_admission_and_of_a_note_the_venue_takes() {
     // An offer that waits is taken back with the credential, so that the new note is as clean as the old one, if that one is.
     let renew = |sets: &SetLists| {
         let mut r = swap(Some(sets), &alice);
-        let gate = r["shieldedSwap"]["gate"].take();
+        let gate = r["submitFlowOrder"]["gate"].take();
         json!({ "shieldedRenew": { "of": of, "nullifier": told["nullifier"], "gate": gate } })
     };
     assert!(text_of(&review(&renew(&sets))).contains("Region: shown as it is: 756"));
     assert!(refused(&renew(&none)).contains("not in the venue's clean set"));
     // With no venue the same swap takes the note of 3 SOL, and what was shown with one does not approve it.
     let mut plain = request.clone();
-    plain["shieldedSwap"].as_object_mut().unwrap().remove("gate");
+    plain["submitFlowOrder"].as_object_mut().unwrap().remove("gate");
     assert!(text_of(&review(&plain)).contains("a note of 3 SOL"));
     assert!(authorize(&plain, &review(&request)["shown"], 1).unwrap_err().contains("not the one that was shown"));
 }
@@ -437,7 +448,7 @@ fn two_input_gated_spend_proves_innocence_for_both_inputs() {
     // Mark the 5 SOL note (leaf 6) bad so the 4 SOL swap must pair 3 SOL (leaf 7) + 2 SOL (leaf 9).
     let (of, sets) = shielded(&[], &[6]);
     let req = |sets: &SetLists| {
-        json!({ "shieldedSwap": { "of": of, "sell": false, "amount": "4000000000", "least": "400", "until": "99",
+        json!({ "submitFlowOrder": { "of": of, "useKeeper": true, "sell": false, "amount": "4000000000", "least": "400", "until": "99",
             "gate": { "policy": l.policy(Some(6)), "credential": alice, "tree": tree, "sets": written(sets) } } })
     };
     let request = req(&sets);
@@ -445,6 +456,8 @@ fn two_input_gated_spend_proves_innocence_for_both_inputs() {
     assert!(text.contains("two notes of"), "{text}");
     let (out, told) = proved(&request, 9);
     let out = parts(&out);
+    assert_eq!(out.len(), 3);
+    assert!(solana2_prover::flow_admit::FlowAdmissionProof::from_bytes(&out[2]).is_some());
     let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
     assert_eq!(spend.nullifiers[0], h32(&told["nullifier"]));
     assert_eq!(spend.nullifiers[1], h32(&told["secondNullifier"]));
@@ -455,6 +468,7 @@ fn two_input_gated_spend_proves_innocence_for_both_inputs() {
     let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
     assert_eq!(i.check_held(6, &roots, &i.ownership.pool_scope, &spend.anchor, &st.bus_port_commit, p.profile), Ok(spend.nullifiers[0]));
 
+    // Marking the second note (leaf 9) bad too leaves only 3 SOL clean, so 4 SOL is refused before proving.
     let (_, bad_second) = shielded(&[], &[6, 9]);
     assert!(refused(&req(&bad_second)).contains("in its bad one"));
 }
