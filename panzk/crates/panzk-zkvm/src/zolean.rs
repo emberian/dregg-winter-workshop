@@ -23,7 +23,7 @@ use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
 use crate::sem_vm::{
     ArenaShape, CondSClkEnvelope, EnvelopeBucket, SemExecution, SemOutcome,
     SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, SemVmZkProof,
-    SemBinPcsPolicy, SemHidingPolicy, SemProveOptions,
+    SemBinPcsPolicy, SemHidingPolicy, SemProveOptions, SemRandomness,
 };
 #[cfg(test)]
 use crate::zkhol::Step as HolStep;
@@ -4975,26 +4975,51 @@ impl ZoleanCert {
         ))
     }
 
+    // A kept certificate owns its witness. Retain just the public metadata and
+    // execution when constructing the padded tables and proving the statement.
+    fn prove_zklean_hiding(
+        env: &HolographicEnv,
+        witness: impl std::borrow::Borrow<ZoleanWitness>,
+        profile: BinZkProfile,
+        randomness: SemRandomness,
+        padding: impl FnOnce(&SemVmProgram, &SemExecution) -> Option<ZoleanSmoothBucket>,
+    ) -> Result<Self, ZoleanError> {
+        let wit = witness.borrow();
+        let (exec, goal_hash) = wit.execute(env)?;
+        let mode = wit.entry_mode();
+        let ports = wit.public_bus_ports();
+        drop(witness);
+
+        let prog = zklean_semvm_program();
+        let bucket = padding(prog, &exec);
+        let envelope = bucket.as_ref().map(ZoleanSmoothBucket::to_envelope);
+        let dest = dsig_binfield::Destination::Offchain;
+        let policy = match &envelope {
+            Some(e) => SemHidingPolicy::oblivious(profile, dest, e),
+            None => SemHidingPolicy::new(profile, dest),
+        };
+        let statement = envelope.as_ref().map(|e| e.quantize_statement(prog, &exec.statement));
+        let pf = prog.prove(&exec, &SemProveOptions { policy, randomness, device: Default::default() })?;
+        Ok(Self::from_exec(
+            ZoleanDomain::ZkLean,
+            mode,
+            *prog.book_digest(),
+            env.env_root,
+            goal_hash,
+            ports,
+            bucket,
+            statement.as_ref().unwrap_or(&exec.statement),
+            ZoleanProof::Zk(pf),
+        ))
+    }
+
     pub fn prove_zklean_zk(
         env: &HolographicEnv,
         wit: &ZoleanWitness,
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<Self, ZoleanError> {
-        let (exec, goal_hash) = wit.execute(env)?;
-        let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
-        Ok(Self::from_exec(
-            ZoleanDomain::ZkLean,
-            wit.entry_mode(),
-            *prog.book_digest(),
-            env.env_root,
-            goal_hash,
-            wit.public_bus_ports(),
-            None,
-            &exec.statement,
-            ZoleanProof::Zk(pf),
-        ))
+        Self::prove_zklean_hiding(env, wit, profile, SemRandomness::CallerEntropy(seed), |_, _| None)
     }
 
     /// Reproducible fixed-seed variant of [`Self::prove_zklean_zk`] for differential parity tests
@@ -5006,20 +5031,7 @@ impl ZoleanCert {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<Self, ZoleanError> {
-        let (exec, goal_hash) = wit.execute(env)?;
-        let prog = zklean_semvm_program();
-        let pf = prog.prove(&exec, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::new(profile, dsig_binfield::Destination::Offchain), seed))?;
-        Ok(Self::from_exec(
-            ZoleanDomain::ZkLean,
-            wit.entry_mode(),
-            *prog.book_digest(),
-            env.env_root,
-            goal_hash,
-            wit.public_bus_ports(),
-            None,
-            &exec.statement,
-            ZoleanProof::Zk(pf),
-        ))
+        Self::prove_zklean_hiding(env, wit, profile, SemRandomness::FixedSeedForTesting(seed), |_, _| None)
     }
 
     /// Prove in zero-knowledge WITH `CondSClkEnvelope` smooth-bucket padding (`Fable T6`),
@@ -5031,22 +5043,7 @@ impl ZoleanCert {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<Self, ZoleanError> {
-        let (exec, goal_hash) = wit.execute(env)?;
-        let prog = zklean_semvm_program();
-        let env_cfg = bucket.to_envelope();
-        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
-        Ok(Self::from_exec(
-            ZoleanDomain::ZkLean,
-            wit.entry_mode(),
-            *prog.book_digest(),
-            env.env_root,
-            goal_hash,
-            wit.public_bus_ports(),
-            Some(bucket),
-            &q_stmt,
-            ZoleanProof::Zk(pf),
-        ))
+        Self::prove_zklean_hiding(env, wit, profile, SemRandomness::CallerEntropy(seed), |_, _| Some(bucket))
     }
 
     /// Prove in zero-knowledge WITH automatic uniform smooth-bucket padding (`M-01` / `Fable T6`),
@@ -5057,23 +5054,9 @@ impl ZoleanCert {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<Self, ZoleanError> {
-        let (exec, goal_hash) = wit.execute(env)?;
-        let prog = zklean_semvm_program();
-        let bucket = ZoleanSmoothBucket::for_execution(prog, &exec);
-        let env_cfg = bucket.to_envelope();
-        let q_stmt = env_cfg.quantize_statement(prog, &exec.statement);
-        let pf = prog.prove(&exec, &SemProveOptions::new(SemHidingPolicy::oblivious(profile, dsig_binfield::Destination::Offchain, &env_cfg), seed))?;
-        Ok(Self::from_exec(
-            ZoleanDomain::ZkLean,
-            wit.entry_mode(),
-            *prog.book_digest(),
-            env.env_root,
-            goal_hash,
-            wit.public_bus_ports(),
-            Some(bucket),
-            &q_stmt,
-            ZoleanProof::Zk(pf),
-        ))
+        Self::prove_zklean_hiding(env, wit, profile, SemRandomness::CallerEntropy(seed), |prog, exec| {
+            Some(ZoleanSmoothBucket::for_execution(prog, exec))
+        })
     }
 
     /// Prove an in-circuit custom user inductive block + theorem (`R_23: custom_ind_root`) via

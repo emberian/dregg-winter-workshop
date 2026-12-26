@@ -63,14 +63,14 @@ fn kept_with_bytes<T>(
     Ok((bytes, made, Some(took)))
 }
 
-// Consume the witness so it is released before encoding and checking a newly made certificate.
+// The proof takes ownership so the witness can be released as soon as the execution is ready.
 fn prove_bytes(env: &HolographicEnv, wit: ZoleanWitness, profile: BinZkProfile, padded: bool, seed: [u8; 32]) -> Result<Vec<u8>, String> {
     if u16::try_from(wit.exprs.len()).is_err() {
         return Err(format!("{} expressions exceed the book's u16 limit of {}", wit.exprs.len(), u16::MAX));
     }
-    let prove = if padded { ZoleanCert::prove_zklean_zk_padded } else { ZoleanCert::prove_zklean_zk };
-    let cert = prove(env, &wit, profile, seed).map_err(|e| format!("{e:?}"))?;
-    drop(wit);
+    let cert = ZoleanCert::prove_zklean_hiding(env, wit, profile, crate::sem_vm::SemRandomness::CallerEntropy(seed), |prog, exec| {
+        padded.then(|| super::ZoleanSmoothBucket::for_execution(prog, exec))
+    }).map_err(|e| format!("{e:?}"))?;
     Ok(cert.to_bytes())
 }
 
