@@ -332,8 +332,16 @@ fn put_form(out: &mut Vec<u8>, f: &Form) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CIRCUIT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ORDER_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Circuit {
     pub fn decode(bytes: &[u8]) -> Result<Self, HuntError> {
+        #[cfg(test)]
+        CIRCUIT_DECODES.set(CIRCUIT_DECODES.get() + 1);
         let mut r = In(bytes);
         if &r.take()? != b"SLBC" {
             return Err(HuntError::Malformed("not a circuit"));
@@ -439,6 +447,8 @@ impl Circuit {
 
 impl Order {
     pub fn decode(bytes: &[u8]) -> Result<Self, HuntError> {
+        #[cfg(test)]
+        ORDER_DECODES.set(ORDER_DECODES.get() + 1);
         let mut r = In(bytes);
         if &r.take()? != b"SLRN" || r.u32()? != 1 {
             return Err(HuntError::Malformed("not an order"));
@@ -1522,10 +1532,46 @@ impl Upgrade {
     }
 }
 
+/// One move borrows its current kernel. A leg can check the prior commitment
+/// before replaying the certificate, then reuse exactly that circuit for replay.
+pub(super) struct KernelInput<'a> {
+    slbc: &'a [u8],
+    slrn: &'a [u8],
+    parsed: std::cell::OnceCell<Result<(Circuit, Cost), HuntError>>,
+}
+
+impl<'a> KernelInput<'a> {
+    pub(super) fn new(slbc: &'a [u8], slrn: &'a [u8]) -> Self {
+        Self { slbc, slrn, parsed: std::cell::OnceCell::new() }
+    }
+
+    fn read(&self) -> Result<&(Circuit, Cost), HuntError> {
+        self.parsed.get_or_init(|| {
+            let circuit = Circuit::decode(self.slbc)?;
+            let cost = circuit.cost();
+            Ok((circuit, cost))
+        }).as_ref().map_err(Clone::clone)
+    }
+
+    pub(super) fn weight(&self, weights: &Weights) -> Result<u128, String> {
+        Ok(self.read().map_err(|e| format!("the kernel in force: {e:?}"))?.1.weigh(weights))
+    }
+}
+
+pub(super) struct Measurements {
+    pub weights: [u128; 2],
+    pub definitions: [usize; 2],
+    pub new_nodes: u64,
+}
+
 /// What a receiver asks of an offer: that it is of these two circuits and this finder, that its passes lead from one to the other, that the new one runs from the
 /// inputs of the old and that it weighs less. The weights before and after. Every bounty says how many of the public words are the prompt's (`given`): each input must be one of those, and take the
 /// value at its own place (Lean `Brain.runs`), so a submitter can never omit `given` or mark output wires as fake inputs with `defs: []`.
 pub fn check(old: (&[u8], &[u8]), new: (&[u8], &[u8]), certificate: &[u8], finder: &[u8; 32], weights: &Weights, given: usize) -> Result<[u128; 2], HuntError> {
+    Ok(check_measured(&KernelInput::new(old.0, old.1), new, certificate, finder, weights, given)?.weights)
+}
+
+pub(super) fn check_measured(old: &KernelInput<'_>, new: (&[u8], &[u8]), certificate: &[u8], finder: &[u8; 32], weights: &Weights, given: usize) -> Result<Measurements, HuntError> {
     let mut r = In(certificate);
     if &r.take()? != CERT {
         return Err(HuntError::Malformed("not a certificate"));
@@ -1533,14 +1579,15 @@ pub fn check(old: (&[u8], &[u8]), new: (&[u8], &[u8]), certificate: &[u8], finde
     if r.take()? != *finder {
         return Err(HuntError::Refused("it names another finder"));
     }
-    if r.take()? != digest(&[old.0, old.1]) || r.take()? != digest(&[new.0, new.1]) {
+    if r.take()? != digest(&[old.slbc, old.slrn]) || r.take()? != digest(&[new.0, new.1]) {
         return Err(HuntError::Refused("it is of other circuits"));
     }
-    let (a, b) = (Circuit::decode(old.0)?, Circuit::decode(new.0)?);
-    if replay(&a, &decode_passes(r.0)?).as_ref() != Some(&b) {
+    let (a, cost) = old.read()?;
+    let b = Circuit::decode(new.0)?;
+    if replay(a, &decode_passes(r.0)?).as_ref() != Some(&b) {
         return Err(HuntError::Refused("its passes do not lead there"));
     }
-    let (was, is) = (Order::decode(old.1)?, Order::decode(new.1)?);
+    let (was, is) = (Order::decode(old.slrn)?, Order::decode(new.1)?);
     let values: HashSet<u32> = was.inputs.iter().map(|p| p.1).collect();
     if !run_ok(&b, &is) || !is.inputs.iter().all(|p| values.contains(&p.1)) {
         return Err(HuntError::Order);
@@ -1548,11 +1595,11 @@ pub fn check(old: (&[u8], &[u8]), new: (&[u8], &[u8]), certificate: &[u8], finde
     if !is.inputs.iter().all(|(w, at)| (*at as usize) < given && b.public.get(*at as usize) == Some(w)) {
         return Err(HuntError::Refused("an input that is not of the prompt"));
     }
-    let w = [a.cost().weigh(weights), b.cost().weigh(weights)];
+    let w = [cost.weigh(weights), b.cost().weigh(weights)];
     if w[1] >= w[0] || b.words > a.words {
         return Err(HuntError::Refused("it is no cheaper"));
     }
-    Ok(w)
+    Ok(Measurements { weights: w, definitions: [was.defs.len(), is.defs.len()], new_nodes: b.nodes(&is) })
 }
 
 /// The place in the committee's schedule that an envelope is for.

@@ -32,7 +32,7 @@ use dsig_solana_wire::claim_run::Reader;
 use dsig_solana_wire::ledger_run::{Crossing, compress};
 use dsig_solana_wire::vault_floor::{Circuit, floor_digest, satisfied};
 
-use super::bounty_hunter::{self, Order, Weights};
+use super::bounty_hunter::{self, KernelInput, Order, Weights};
 use super::evidence::{Address, VkDesc};
 use super::operator::signed_by;
 use super::self_upgrade::{Candidate, certificate, interface, read};
@@ -487,6 +487,24 @@ pub struct KernelLeg {
     pub signature: Option<[u8; 64]>,
 }
 
+struct KernelTransition {
+    after: KernelContract,
+    gain: i128,
+    paid: Paid,
+    /// None when the circuit stayed the same.
+    new_weight: Option<u128>,
+}
+
+impl KernelTransition {
+    fn commitment(&self, old: &KernelInput<'_>, t: &KernelTerms) -> Result<Digest, String> {
+        let weight = match self.new_weight {
+            Some(w) => w,
+            None => old.weight(&t.weights)?,
+        };
+        Ok(self.after.commitment_at_weight(weight))
+    }
+}
+
 impl KernelContract {
     /// One that nobody has paid into yet.
     pub fn new(slbc: Vec<u8>, slrn: Vec<u8>) -> Self {
@@ -515,26 +533,42 @@ impl KernelContract {
 
     /// What the kernel in force weighs (Lean `Kernel.cost`).
     pub fn weight(&self, t: &KernelTerms) -> Result<u128, String> {
-        Ok(bounty_hunter::Circuit::decode(&self.slbc).map_err(|e| format!("the kernel in force: {e:?}"))?.cost().weigh(&t.weights))
+        self.input().weight(&t.weights)
+    }
+
+    fn input(&self) -> KernelInput<'_> {
+        KernelInput::new(&self.slbc, &self.slrn)
+    }
+
+    fn name_parts(&self, weight: u128) -> [Root; 2] {
+        let inner = short(&digest50(b"solana-squared.kernel/v1", &[&self.slbc, &self.slrn]));
+        [inner, [u64::try_from(weight).unwrap_or(u64::MAX), 0, 0, 0]]
+    }
+
+    fn name_at_weight(&self, weight: u128) -> Root {
+        let [inner, cost] = self.name_parts(weight);
+        compress(&inner, &cost)
+    }
+
+    fn commitment_at_weight(&self, weight: u128) -> Digest {
+        wide(&compress(&self.name_at_weight(weight), &[0, self.principal, self.bounty, 0]))
     }
 
     /// What the account calls its kernel: the digest of its circuit and of its order beside a block that begins with what it weighs, where [`circuit_name`] has a
     /// circuit's rows.
     pub fn kernel_name(&self, t: &KernelTerms) -> Result<Digest, String> {
-        let weight = u64::try_from(self.weight(t)?).unwrap_or(u64::MAX);
-        Ok(wide(&compress(&short(&digest50(b"solana-squared.kernel/v1", &[&self.slbc, &self.slrn])), &[weight, 0, 0, 0])))
+        Ok(wide(&self.name_at_weight(self.weight(t)?)))
     }
 
     pub fn commitment(&self, t: &KernelTerms) -> Result<Digest, String> {
-        Ok(wide(&compress(&short(&self.kernel_name(t)?), &[0, self.principal, self.bounty, 0])))
+        Ok(self.commitment_at_weight(self.weight(t)?))
     }
 
     /// The two sides of a digest on the way down to the kernel's weight (`Contract::COST`), for whoever shows it under a root of the ledger.
     pub fn sides(&self, t: &KernelTerms, x: &Root) -> Option<[Root; 2]> {
-        let weight = u64::try_from(self.weight(t).ok()?).unwrap_or(u64::MAX);
-        let name = short(&self.kernel_name(t).ok()?);
-        let inner = short(&digest50(b"solana-squared.kernel/v1", &[&self.slbc, &self.slrn]));
-        let there = [[name, [0, self.principal, self.bounty, 0]], [inner, [weight, 0, 0, 0]]];
+        let [inner, cost] = self.name_parts(self.weight(t).ok()?);
+        let name = compress(&inner, &cost);
+        let there = [[name, [0, self.principal, self.bounty, 0]], [inner, cost]];
         there.into_iter().find(|[l, r]| compress(l, r) == *x)
     }
 
@@ -545,39 +579,53 @@ impl KernelContract {
     /// weighs less. The finder has `reward` for each unit of weight saved, or what is left of the bounty. A refund leaves `reward` for each unit of the weight of the
     /// kernel in force, which is all that improvements of it can ever earn (Lean `prizes_bounded`, `refund_leaves_prizes`).
     pub fn after(&self, t: &KernelTerms, m: &KernelMove) -> Result<(KernelContract, i128, Paid), String> {
-        let c = self.clone();
-        Ok(match m {
+        let change = self.transition(t, m, &self.input())?;
+        Ok((change.after, change.gain, change.paid))
+    }
+
+    /// The same move with its resulting commitment for the ledger.
+    pub fn after_with_commitment(&self, t: &KernelTerms, m: &KernelMove) -> Result<(KernelContract, i128, Paid, Digest), String> {
+        let current = self.input();
+        let change = self.transition(t, m, &current)?;
+        let commitment = change.commitment(&current, t)?;
+        Ok((change.after, change.gain, change.paid, commitment))
+    }
+
+    fn transition(&self, t: &KernelTerms, m: &KernelMove, current: &KernelInput<'_>) -> Result<KernelTransition, String> {
+        let mut new_weight = None;
+        let (after, gain, paid) = match m {
             KernelMove::Fund { principal, bounty } => {
                 let sum = |a: u64, b: u64| a.checked_add(b).ok_or("more lamports than there are");
-                (KernelContract { principal: sum(self.principal, *principal)?, bounty: sum(self.bounty, *bounty)?, ..c }, i128::from(*principal) + i128::from(*bounty), Paid::Nobody)
+                (KernelContract { principal: sum(self.principal, *principal)?, bounty: sum(self.bounty, *bounty)?, ..self.clone() }, i128::from(*principal) + i128::from(*bounty), Paid::Nobody)
             }
             KernelMove::Pay { lamports } => {
                 let principal = self.principal.checked_sub(*lamports).ok_or("more than the principal")?;
-                (KernelContract { principal, ..c }, -i128::from(*lamports), Paid::Owner(*lamports))
+                (KernelContract { principal, ..self.clone() }, -i128::from(*lamports), Paid::Owner(*lamports))
             }
             KernelMove::Improve { slbc, slrn, certificate, finder } => {
                 let given = usize::try_from(t.given).map_err(|_| "more given words than a kernel has")?;
-                let [was, is] = bounty_hunter::check((&self.slbc, &self.slrn), (slbc, slrn), certificate, finder, &t.weights, given).map_err(|e| format!("no improvement: {e:?}"))?;
-                let order = |b: &[u8]| Order::decode(b).map_err(|e| format!("an order: {e:?}"));
-                let (old, new) = (order(&self.slrn)?, order(slrn)?);
-                let nodes = bounty_hunter::Circuit::decode(slbc).map_err(|e| format!("a circuit: {e:?}"))?.nodes(&new);
-                if new.defs.len() > old.defs.len() || new.defs.len() as u64 > t.max_steps {
+                let report = bounty_hunter::check_measured(current, (slbc, slrn), certificate, finder, &t.weights, given).map_err(|e| format!("no improvement: {e:?}"))?;
+                let [was, is] = report.weights;
+                let [old, new] = report.definitions;
+                if new > old || new as u64 > t.max_steps {
                     return Err("an order of more definitions than the kernel in force has, or than the terms allow".into());
                 }
-                if nodes > t.max_nodes {
+                if report.new_nodes > t.max_nodes {
                     return Err("a kernel of more nodes than the terms allow".into());
                 }
                 let prize = (u128::from(t.reward).saturating_mul(was - is)).min(u128::from(self.bounty)) as u64;
-                (KernelContract { slbc: slbc.clone(), slrn: slrn.clone(), bounty: self.bounty - prize, ..c }, -i128::from(prize), Paid::Finder(*finder, prize))
+                new_weight = Some(is);
+                (KernelContract { slbc: slbc.clone(), slrn: slrn.clone(), bounty: self.bounty - prize, principal: self.principal }, -i128::from(prize), Paid::Finder(*finder, prize))
             }
             KernelMove::Refund { lamports } => {
-                let kept = u128::from(t.reward).saturating_mul(self.weight(t)?).saturating_add(u128::from(*lamports));
+                let kept = u128::from(t.reward).saturating_mul(current.weight(&t.weights)?).saturating_add(u128::from(*lamports));
                 if kept > u128::from(self.bounty) {
                     return Err("a prize could still reach it".into());
                 }
-                (KernelContract { bounty: self.bounty - lamports, ..c }, -i128::from(*lamports), Paid::Sponsor(*lamports))
+                (KernelContract { bounty: self.bounty - lamports, ..self.clone() }, -i128::from(*lamports), Paid::Sponsor(*lamports))
             }
-        })
+        };
+        Ok(KernelTransition { after, gain, paid, new_weight })
     }
 }
 
@@ -606,11 +654,13 @@ impl KernelLeg {
         if !self.terms.fits() {
             return Err("invalid kernel bounty terms".into());
         }
-        if name(&self.before.commitment(&self.terms)?) != st.before {
+        let current = self.before.input();
+        if name(&self.before.commitment_at_weight(current.weight(&self.terms.weights)?)) != st.before {
             return Err("not the kernel contract as it is now".into());
         }
-        let (after, gain, paid) = self.before.after(&self.terms, &self.action)?;
-        if name(&after.commitment(&self.terms)?) != st.after {
+        let change = self.before.transition(&self.terms, &self.action, &current)?;
+        let (gain, paid) = (change.gain, change.paid);
+        if name(&change.commitment(&current, &self.terms)?) != st.after {
             return Err("the kernel contract after it is another".into());
         }
         if st.deltas.iter().any(|d| d.asset != NATIVE && d.delta != 0) || st.deltas.iter().map(|d| d.delta as i128).sum::<i128>() != gain {
@@ -668,7 +718,16 @@ mod kernel_tests {
         let c = KernelContract { slbc, slrn, principal: 1_000, bounty: 10_000 };
         let improve = |finder: [u8; 32]| KernelMove::Improve { slbc: up.slbc.clone(), slrn: up.slrn.clone(), certificate: certificate.clone(), finder };
 
+        use bounty_hunter::{CIRCUIT_DECODES, ORDER_DECODES};
+        CIRCUIT_DECODES.set(0);
+        ORDER_DECODES.set(0);
         let (next, gain, paid) = c.after(&t, &improve(finder)).unwrap();
+        assert_eq!((CIRCUIT_DECODES.get(), ORDER_DECODES.get()), (2, 2));
+        CIRCUIT_DECODES.set(0);
+        ORDER_DECODES.set(0);
+        let committed = c.after_with_commitment(&t, &improve(finder)).unwrap();
+        assert_eq!((CIRCUIT_DECODES.get(), ORDER_DECODES.get()), (2, 2));
+        assert_eq!(committed, (next.clone(), gain, paid, next.commitment(&t).unwrap()));
         let saved = u64::try_from(c.weight(&t).unwrap() - next.weight(&t).unwrap()).unwrap();
         assert!(saved > 0);
         assert_eq!((gain, paid), (-i128::from(100 * saved), Paid::Finder(finder, 100 * saved)));
@@ -720,7 +779,11 @@ mod kernel_tests {
         let tx = wide(&tx_of(&salt, &exits, std::iter::once(key)));
         let st = LegStatement { tx, key: wide(&key), nonce: 0, slot: 1, before: c.commitment(&t).unwrap(), after: after.commitment(&t).unwrap(), deltas: vec![Delta { asset: NATIVE, delta: gain as i64 }] };
         let leg = KernelLeg { terms: t, before: c.clone(), action: action.clone(), salt, payout: KernelPayout::Above, signature: None };
+        use bounty_hunter::{CIRCUIT_DECODES, ORDER_DECODES};
+        CIRCUIT_DECODES.set(0);
+        ORDER_DECODES.set(0);
         leg.check(&|d| *d, &st, &st.digest()).unwrap();
+        assert_eq!((CIRCUIT_DECODES.get(), ORDER_DECODES.get()), (2, 2));
 
         // Redirecting the exit to another pubkey is refused because `st.tx` mismatches.
         let stolen = LegStatement { tx: wide(&tx_of(&salt, &[Crossing::value(key_of(&[0xaa; 32]), prize)], std::iter::once(key))), ..st.clone() };
