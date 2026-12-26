@@ -24,7 +24,7 @@ batch opens to (`bought_of_aggregate`, `sold_of_aggregate`), whoever settles whi
 * `exact_fill_or_full_refund_conservation`: the notes of a batch and what the venue gave and took are the escrows, to the unit.
 * `SettleOk.conserves`: the same of an accepted proof, of which nobody has to believe the orders' ciphertexts.
 * `keeper_zero_theft_authority`: the notes beside an order's escrow note are its owner's, for the amounts of the rule.
-* `uniform_two_note_batch_timing_hiding`: the public words of two batches of as many orders have one shape, however they were filled.
+* `uniform_two_note_batch_timing_hiding`: at a common clearing height, equal-size batches place both outputs of each order in that block, at the same slot index.
 * `clearing_tick_exists`, `clears_most`: there is a tick at which rationing the orders of that tick suffices, and no tick trades more.
 -/
 
@@ -1075,11 +1075,8 @@ theorem keeper_zero_theft_authority {n : Nat} {m : Market} {c : Clear} {d : Bord
 /-- The slot of an order in the block that clears at `c`. -/
 def Order.slot (m : Market) (c : Clear) (o : Order) : Slot := (o.note m, (o.paidMoney m c).commit, (o.paidGoods m c).commit)
 
-/-- **Every order leaves the same trace of its settlement.** Take two batches of as many orders, cleared as may be: filled, in part or not at all. In the
-block of its clearing each order has one escrow note consumed and two notes made, and the public words of the two batches are as many, each at the same place. So
-neither when an order is settled nor how many notes it makes says whether it was filled. (That a commitment does not say what it holds is the hash's,
-under the owner's salt, and not a theorem here.) -/
-theorem uniform_two_note_batch_timing_hiding (m m' : Market) (c c' : Clear) (d d' : Border) (hm : m.Shaped) (hm' : m'.Shaped) (l l' : List Order)
+/-- Equal-size lists give equal public shapes, independently of their fills. -/
+theorem uniform_two_note_batch_shape (m m' : Market) (c c' : Clear) (d d' : Border) (hm : m.Shaped) (hm' : m'.Shaped) (l l' : List Order)
     (B : Nat) (h : l.length = B) (h' : l'.length = B) :
     (∀ o ∈ l, Slot.Shaped (o.slot m c)) ∧
     ((l.map (Order.slot m c)).flatMap fun s => [s.2.1, s.2.2]).length = 2 * B ∧
@@ -1110,6 +1107,62 @@ theorem uniform_two_note_batch_timing_hiding (m m' : Market) (c c' : Clear) (d d
       | cons o l ih => rw [List.map_cons, ih]; rfl
     rw [const, const, h, h']
   · simp only [publics, List.length_append, words, hm.venue, hm.money, hm.goods, hm'.venue, hm'.money, hm'.goods, h, h', List.length_cons, List.length_nil]
+
+/-- A clearing step appends one settlement to the block history. The tick clears
+the aggregate and the slots settle the given orders without padding. -/
+inductive ClearingStep (m : Market) (c : Clear) (d : Border) (orders : List Order)
+    (before : List (List Word)) : List (List Word) → Prop where
+  | post {tick : Fin 128} {slots : List Slot}
+      (atTick : c.tick.toNat = tick.val) (clears : Clears (sumSchedules (orders.map Order.schedule)) tick)
+      (ok : SettleOk m c d slots (orders.map some)) :
+      ClearingStep m c d orders before (before ++ [publics m c d slots])
+
+/-- Recover the actual sequence of output pairs from the settlement relation. -/
+theorem slots_of_orders {m : Market} {c : Clear} {l : List Order} {slots : List Slot}
+    (ok : Each (SlotOk m c) slots (l.map some)) : slots = l.map (Order.slot m c) := by
+  induction l generalizing slots with
+  | nil => cases ok; rfl
+  | cons o l ih =>
+    cases ok with
+    | cons h tail =>
+      obtain ⟨_, _, a, b, ha, hb, rfl⟩ := h
+      have ea : a = BitVec.ofNat 64 (o.mint c).1 := by rw [← ha, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+      have eb : b = BitVec.ofNat 64 (o.mint c).2 := by rw [← hb, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+      rw [ea, eb, ih tail]
+      rfl
+
+/-- At height h the published block contains the order at index i together
+with its two output commitments at the very same index. -/
+def PlacedAt (chain : List (List Word)) (h : Nat) (m : Market) (c : Clear) (d : Border) (l : List Order) : Prop :=
+  ∃ slots : List Slot, chain[h]? = some (publics m c d slots) ∧ slots = l.map (Order.slot m c) ∧
+    ∀ (i : Nat) (o : Order), l[i]? = some o → slots[i]? = some (o.note m, (o.paidMoney m c).commit, (o.paidGoods m c).commit)
+
+theorem ClearingStep.placed {m c d l before after} (step : ClearingStep m c d l before after) :
+    PlacedAt after before.length m c d l := by
+  cases step with
+  | post _ _ ok =>
+    refine ⟨_, ?_, slots_of_orders ok.each, ?_⟩
+    · simp
+    · intro i o e
+      rw [slots_of_orders ok.each, List.getElem?_map, e]
+      rfl
+
+/-- Given clearing steps at equal heights, the placements of the two outputs
+coincide in height and slot across both batches. Scheduling a clearing step
+and hiding the contents of commitments are separate questions. -/
+theorem uniform_two_note_batch_timing_hiding {m m' : Market} {c c' : Clear} {d d' : Border}
+    {l l' : List Order} {a b a' b' : List (List Word)} (hm : m.Shaped) (hm' : m'.Shaped)
+    (x : ClearingStep m c d l a b) (y : ClearingStep m' c' d' l' a' b')
+    (height : a.length = a'.length) (size : l.length = l'.length) :
+    PlacedAt b a.length m c d l ∧ PlacedAt b' a.length m' c' d' l' ∧
+    (b[a.length]?.map List.length) = (b'[a.length]?.map List.length) ∧
+    ((l.map (Order.slot m c)).flatMap fun s => [s.2.1, s.2.2]).length = 2 * l.length := by
+  have yp : PlacedAt b' a.length m' c' d' l' := height.symm ▸ y.placed
+  obtain ⟨_, pairs, _, words⟩ := uniform_two_note_batch_shape m m' c c' d d' hm hm' l l' l.length rfl size.symm
+  refine ⟨x.placed, yp, ?_, pairs⟩
+  obtain ⟨_, e, rfl, _⟩ := x.placed
+  obtain ⟨_, e', rfl, _⟩ := yp
+  simp [e, e', words]
 
 /-! ## The circuit that is proved -/
 
@@ -1186,7 +1239,8 @@ end PanZk.Pool.FlowKeeperSettle
   PanZk.Pool.FlowKeeperSettle.exact_fill_or_full_refund_conservation
   PanZk.Pool.FlowKeeperSettle.SettleOk.conserves
   PanZk.Pool.FlowKeeperSettle.keeper_zero_theft_authority
-  PanZk.Pool.FlowKeeperSettle.uniform_two_note_batch_timing_hiding
+  PanZk.Pool.FlowKeeperSettle.slots_of_orders PanZk.Pool.FlowKeeperSettle.ClearingStep.placed
+  PanZk.Pool.FlowKeeperSettle.uniform_two_note_batch_shape PanZk.Pool.FlowKeeperSettle.uniform_two_note_batch_timing_hiding
   PanZk.Pool.FlowKeeperSettle.settleCircuit_sound
   PanZk.Pool.FlowKeeperSettle.settleKey_settles
   PanZk.Pool.FlowKeeperSettle.settleKey_complete
