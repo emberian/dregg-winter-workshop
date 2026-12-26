@@ -186,6 +186,172 @@ def rstart (cl : List UInt64) : RTb D b hb :=
 noncomputable def rrun (cl : List UInt64) : RTb D b hb :=
   ClaimBatchC.receive (H := RHb D b hb) (T := RTb D b hb) (rstart hb cl) (UInt64.ofNat cl.length) false
 
+/-! ### Publicity of every tested value
+
+In this finite example every constant and coordinate is public and the two arithmetic
+operations preserve publicity. Thus the conditions on tested operands hold even for
+selectors skipped before the final output. The claims and prover messages need no such
+condition. -/
+
+section publicWeights
+
+open Dsig.Verifier.ClaimBatchC
+open Dsig.Verifier.ClaimBatchCEnd
+
+variable {H T : Type} [Ops H T] {P : H → Prop}
+
+structure PublicOps {H T : Type} [Ops H T] (P : H → Prop) : Prop where
+  zero : P ClaimBatchC.zero
+  one : P ClaimBatchC.one
+  coord : ∀ i, P (Ops.coord i)
+  add : ∀ {a b}, P a → P b → P (Ops.add a b)
+  mul : ∀ {a b}, P a → P b → P (Ops.mul a b)
+
+namespace PublicOps
+
+variable (h : PublicOps P)
+include h
+
+theorem product (a b k j : UInt64) (x : H) (hx : P x) : P (pairProd a b k j x) := by
+  rw [pairProd]
+  split
+  · exact product a b k (j + 1) _ (h.mul hx (h.add (h.add h.one (h.coord _)) (h.coord _)))
+  · exact hx
+termination_by (k - j).toNat
+decreasing_by exact sub_succ_lt ‹j < k›
+
+theorem running (b n k j : UInt64) (x : H) (hx : P x) :
+    Tests.eqLoop P b n k j x ∧ P (eqGo b n k j x) := by
+  rw [Tests.eqLoop, eqGo]
+  by_cases hj : j < n
+  · simp only [hj, ↓reduceDIte]
+    by_cases hz : Ops.isZero x = true
+    · simp [hz, hx]
+    · have hu : P (ClaimBatchC.eqBit (Ops.coord (b + j)) (ClaimBatchC.bit k j)) := by
+        unfold ClaimBatchC.eqBit; split
+        · exact h.coord _
+        · exact h.add h.one (h.coord _)
+      have hr := running b n k (j + 1) _ (h.mul hx hu)
+      rw [ite_eq_right hz]
+      exact ⟨⟨hx, fun _ => hr.1⟩, hr.2⟩
+  · simp [hj, hx]
+termination_by (n - j).toNat
+decreasing_by exact sub_succ_lt hj
+
+theorem select (b n k : UInt64) :
+    Tests.selector P b n k ∧ P (eqAtC b n k) := by
+  unfold Tests.selector eqAtC
+  split
+  · rename_i e
+    exact ⟨fun hn => absurd e hn, h.zero⟩
+  · have hr := h.running b n k 0 _ h.one
+    exact ⟨fun _ => hr.1, hr.2⟩
+
+theorem prefixLoop (zb live j : UInt64) (p e : H) (hp : P p) (he : P e) : P (prefixGo zb live j p e) := by
+  rw [prefixGo]
+  split
+  · split
+    · exact prefixLoop zb live (j - 1) _ _ (h.add hp (h.mul (h.add h.one (h.coord _)) he)) (h.mul (h.coord _) he)
+    · exact prefixLoop zb live (j - 1) _ _ hp (h.mul (h.add h.one (h.coord _)) he)
+  · exact hp
+termination_by j.toNat
+decreasing_by all_goals exact pred_lt ‹0 < j›
+
+theorem prefixValue (zb v live : UInt64) : P (prefixAt zb v live) := by
+  unfold prefixAt
+  split
+  · exact h.prefixLoop _ _ _ _ _ h.zero h.one
+  · exact h.prefixLoop _ _ _ _ _ h.one h.zero
+
+theorem axes (zb nc sel kEnd k zpos rpos : UInt64) (x : H) (hx : P x) :
+    Tests.axes P zb nc sel kEnd k zpos rpos x := by
+  rw [Tests.axes]
+  split
+  · dsimp only
+    split
+    · refine ⟨(h.select _ _ _).1, ?_⟩
+      have hp := h.product (zb + zpos) rpos (rd H (oA H + 4 * k + 2)) 0 _
+        (h.mul hx (h.select (zb + zpos + rd H (oA H + 4 * k + 2))
+          (rd H (oA H + 4 * k) - rd H (oA H + 4 * k + 2)) (rd H (oA H + 4 * k + 3))).2)
+      exact ⟨hp, fun _ => axes _ _ _ _ (k + 1) _ _ _ hp⟩
+    · exact axes _ _ _ _ (k + 1) _ _ _ (h.mul hx (h.add h.one (h.prefixValue _ _ _)))
+  · trivial
+termination_by (kEnd - k).toNat
+decreasing_by all_goals exact sub_succ_lt ‹k < kEnd›
+
+theorem piece (zb rb nc q : UInt64) : Tests.piece P zb rb nc q :=
+  h.axes _ _ _ _ _ _ _ _ h.one
+
+theorem pieces (zb rb nc qEnd q : UInt64) : Tests.pieces P zb rb nc qEnd q := by
+  rw [Tests.pieces]
+  split
+  · exact ⟨h.piece _ _ _ _, pieces _ _ _ _ (q + 1)⟩
+  · trivial
+termination_by (qEnd - q).toNat
+decreasing_by exact sub_succ_lt ‹q < qEnd›
+
+theorem segments (zb rb n nc nS s : UInt64) : Tests.segments P zb rb n nc nS s := by
+  rw [Tests.segments]
+  split
+  · exact ⟨(h.select _ _ _).1, (h.select _ _ _).2, fun _ => h.pieces _ _ _ _ _, segments _ _ _ _ _ (s + 1)⟩
+  · trivial
+termination_by (nS - s).toNat
+decreasing_by exact sub_succ_lt ‹s < nS›
+
+theorem claim (zb rb : UInt64) : Tests.claim P zb rb :=
+  fun _ => h.segments _ _ _ _ _ _
+
+theorem loop (zb rb n K i : UInt64) : Tests.loop P zb rb n K i := by
+  rw [Tests.loop]
+  split
+  · exact ⟨h.claim _ _, loop _ _ _ _ (i + 1)⟩
+  · trivial
+termination_by (K - i).toNat
+decreasing_by exact sub_succ_lt ‹i < K›
+
+end PublicOps
+end publicWeights
+
+include hb in
+/-- At these operations each expression made from constants and coordinates meets all
+its call clauses and names a public value. -/
+theorem publicOps :
+    PublicOps (ClaimBatchCEnd.Testable (ops D) (cbClear (env D) D.Ph b) (D.arena.atCb b)) where
+  zero := by
+    refine ⟨?_, ?_⟩
+    · show (carry (ClaimBatchC.Ops.zero (H := UInt64) (self := (ops D).toOps))).eval b = (zero : GF2)
+      exact eval_pubW' b _
+    · show car (ClaimBatchC.Ops.zero (H := UInt64) (self := (ops D).toOps)) = false
+      exact car_pubW _
+  one := by
+    refine ⟨?_, ?_⟩
+    · show (carry (ClaimBatchC.Ops.one (H := UInt64) (self := (ops D).toOps))).eval b = (one : GF2)
+      exact eval_pubW' b _
+    · show car (ClaimBatchC.Ops.one (H := UInt64) (self := (ops D).toOps)) = false
+      exact car_pubW _
+  coord i := ⟨eval_pubW' b _, car_pubW _⟩
+  add {a c} ha hc := by
+    refine ⟨⟨ha.1, hc.1, eval_addW b a.a c.a⟩, ?_⟩
+    change car (addW a.a c.a) = false
+    rw [addW, show car a.a = false from ha.2, show car c.a = false from hc.2]
+    exact car_pubW _
+  mul {a c} ha hc := by
+    have h1 : car a.a = false := ha.2
+    have h2 : car c.a = false := hc.2
+    refine ⟨⟨ha.1, hc.1, mulEq hb _ _ (by simp [mulOk, h1])⟩, ?_⟩
+    change car (mulW D.prods a.a c.a) = false
+    simp only [mulW, h1, Bool.false_eq_true, ↓reduceIte]
+    split
+    · exact h2
+    · rfl
+
+include hb in
+/-- The actual initial handle tested by a nonempty selector product already meets both
+the call and the publicity conditions. -/
+theorem first_test :
+    ClaimBatchCEnd.Testable (ops D) (cbClear (env D) D.Ph b) (D.arena.atCb b) ClaimBatchC.one :=
+  (publicOps hb).one
+
 /-- **A checked run that ends in `ok = true`, at the scratch list's length, meets `OpsSound`.** -/
 theorem sound (cl : List UInt64)
     (h : ((rrun hb cl).ok && decide (D.scr.length = (rrun hb cl).p.t.toNat)) = true) :
@@ -195,13 +361,14 @@ theorem sound (cl : List UInt64)
   have e : (rrun hb cl).p = ClaimBatchCEnd.run (ops D) (cbClear (env D) D.Ph b) (D.arena.atCb b)
       (UInt64.ofNat cl.length) ((vals cl).map (BH.eval b)) (UInt64.ofNat cl.length) false :=
     ClaimBatchCRecv.receive_hom (refHom hb) (rstart hb cl) _ false
-  refine ⟨fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_⟩
+  refine ⟨fun _ => rfl, fun x hx => ?_, fun _ => ?_, fun _ => ?_, fun _ _ _ => ?_⟩
   · have hx' : car x = false := hx
     refine Eq.trans ?_ (zeroB_pub b x hx').symm
     show isZ x = _
     unfold isZ; rw [hx']; rfl
   · rw [← e]; exact (rrun hb cl).g h.1
   · rw [← e]; exact of_decide_eq_true h.2
+  · exact (publicOps hb).loop _ _ _ _ _
 
 end ref
 
@@ -299,6 +466,23 @@ set_option maxRecDepth 100000 in
     (checkClear { workedClear with scr := [] } (holds_of (by kernel_rfl))).ok = false := by
   kernel_rfl
 
-#assert_std_axioms refHom sound worked_hiding worked_holds workedClear_holds worked_transparent tooth_empty_scratch
+
+set_option maxRecDepth 100000 in
+/-- The transparent worked example reaches the selector test of the first segment. With
+the same values, scratch list and receiver, deleting only the arena's public marks breaks
+the contract. -/
+#tooth erased_publicity :
+    let A := { workedClear.arena.atCb bank with pub := fun _ => False }
+    ¬ ClaimBatchCEnd.OpsSound (ops workedClear) (cbClear (env workedClear) workedClear.Ph bank)
+      A 2 ((vals claimsClear).map (BH.eval bank)) 2 false := by
+  intro A hs
+  have h := hs.tests rfl (by kernel_rfl) rfl
+  unfold ClaimBatchCEnd.Tests.batch at h
+  rw [ClaimBatchCEnd.Tests.loop, dite_eq_left (show (0 : UInt64) < 2 by decide)] at h
+  have hc := h.1 (by kernel_rfl)
+  rw [ClaimBatchCEnd.Tests.segments, dite_eq_left (by change (0 : UInt64) < 1; decide)] at hc
+  exact hc.2.1.2
+
+#assert_std_axioms erased_publicity PublicOps.loop publicOps first_test refHom sound worked_hiding worked_holds workedClear_holds worked_transparent tooth_empty_scratch
 
 end Dsig.Verifier.WorkedClaimBatch
