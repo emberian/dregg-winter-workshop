@@ -167,7 +167,8 @@ demand vector up to order a list of assignments with integer weights of a common
 part for every multiset of $B - d$ positive parts. For a multiset that is not generating it names a demand vector that no
 assignment pays. For a generating one it gives weights $u_{x,i}$ for a few demand vectors $x$ such that at each amount
 $v$ the weights $u_{x,i}$ with $x_i = v$ sum to zero, and a number $c_x$ that bounds $\sum_i u_{x,i} C_i$ from below over
-all assignments that pay $x$. Since the expected counts at one amount lie in an interval of length $\eps$,
+all assignments that pay $x$. For the permutation-averaged rule above, whose variation is still at most $\eps$, the
+expected counts at one amount lie in an interval of length $\eps$, so
 \[
   \sum_x c_x \;\le\; \sum_{x, i} u_{x,i}\, \E_x C_i \;\le\; \eps \sum_{x, i} \max(0, u_{x,i}) ,
 \]
