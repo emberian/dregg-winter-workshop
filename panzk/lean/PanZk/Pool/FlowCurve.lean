@@ -1154,6 +1154,38 @@ theorem flowOrderNttSat_complete (aHat : Fin flowRank → CrtVecFlow) (bAggHat :
     · intro sat
       exact False.elim (bad ⟨sat.app_tag_eq, sat.buy_funded, sat.sell_funded, sat.r_short, sat.e1_short, sat.e2_short⟩)
 
+/-- Every correctly tagged, funded opening admits a successful execution. In
+particular the caller need not supply a proof that a short witness exists.
+Zero coefficients serve only as an existence witness here. -/
+theorem funded_order_constructible
+    (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (sched : FlowStepSchedule)
+    (note : EscrowNoteOpening) (tag : note.appTag = expectedAppTag sched)
+    (buy : sumTicks sched.buySteps * collateralPerLot ≤ note.amount.toNat)
+    (sell : sumTicks sched.sellSteps * collateralPerLot ≤ note.amount.toNat) :
+    ∃ cm u w, makeFlowOrderNtt aHat bAggHat collateralPerLot expectedAppTag
+        (fun _ _ => 0) (fun _ _ => 0) (fun _ => 0) sched note = some (cm, u, w) ∧
+      FlowOrderNttSat aHat bAggHat collateralPerLot expectedAppTag cm u w
+        (fun _ _ => 0) (fun _ _ => 0) (fun _ => 0) sched note := by
+  have sat := flowOrderNttSat_of_formulas aHat bAggHat collateralPerLot expectedAppTag
+    (fun _ _ => 0) (fun _ _ => 0) (fun _ => 0) sched note.asset note.owner note.salt
+    note.amount buy sell (fun _ _ => Nat.zero_le _) (fun _ _ => Nat.zero_le _) (fun _ => Nat.zero_le _)
+  rw [← tag] at sat
+  exact ⟨_, _, _, (flowOrderNttSat_complete _ _ _ _ _ _ _ _ _ _ _ _).mpr sat, sat⟩
+
+/-- Keeping the constructor's ciphertext and opening while replacing the
+commitment fails the relation, even with all the original short witnesses. -/
+#tooth changed_commitment_refused :
+    ∀ {a : Fin flowRank → CrtVecFlow} {b : CrtVecFlow} {price : Nat}
+      {tag : FlowStepSchedule → List (BitVec 64)} {r e₁ : Fin flowRank → Fin 256 → Int}
+      {e₂ : Fin 256 → Int} {s : FlowStepSchedule} {n : EscrowNoteOpening}
+      {cm cm' : List (BitVec 64)} {u : CrtVecFlow} {w : CrtPoly},
+    makeFlowOrderNtt a b price tag r e₁ e₂ s n = some (cm, u, w) → cm ≠ cm' →
+      ¬ FlowOrderNttSat a b price tag cm' u w r e₁ e₂ s n := by
+  intro a b price tag r e₁ e₂ s n cm cm' u w built changed sat
+  have orig := (flowOrderNttSat_complete _ _ _ _ _ _ _ _ _ _ _ _).mp built
+  exact changed (orig.cm_eq.symm.trans sat.cm_eq)
+
 theorem crtDot_add_right {k : Nat} (u v1 v2 : CrtVec k) :
     crtDot u (fun i => crtAdd (v1 i) (v2 i)) = crtAdd (crtDot u v1) (crtDot u v2) := by
   funext idx
@@ -1811,6 +1843,7 @@ theorem batch_hint_pad_view_hiding_bijection (su0 su1 : CrtPoly) :
   crtDot_add_left
   crtDot_matVec_eq_transpose
   flowOrderNttSat_of_formulas flowOrderNttSat_complete
+  funded_order_constructible changed_commitment_refused
   flowOrderNttSat_sound
   encodeScaledSchedule_sum_linear
   roundDelta_exact_of_noise_lt_half
