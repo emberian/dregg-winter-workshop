@@ -947,6 +947,24 @@ theorem payBackend_replays (be : Backend Unit) (empty : Digest) : Replays (payBa
   have n : t.amount = amount := by simpa only [BitVec.ofNat_toNat, BitVec.setWidth_eq] using n
   rw [← gate, ← n]; exact ran
 
+/-- The payment names the recipient encoded on the wire. The address
+has four words even though the kernel key type is wider. -/
+theorem GatePayment.pays (t : GatePayment) :
+    Pays t.gate (txDigest t.message) (number (addressWords t.payee)) t.amount.toNat := by
+  refine ⟨addressWords t.payer, limbs 4 t.lifetime.toNat, rfl, rfl, ?_⟩
+  have addr : limbs 4 (number (addressWords t.payee)) = addressWords t.payee :=
+    limbs_number (addressWords t.payee)
+  rw [addr]
+  rfl
+
+/-- The very digest accepted by the replay verifier satisfies the
+withdrawal gate's payment predicate for its decoded recipient. -/
+theorem payBackend_pays {be : Backend Unit} {empty : Digest} {st : SolanaSquared.SvmStatement}
+    {t : GatePayment} (h : Accepted (payBackend be empty) st t) :
+    Pays t.gate st.tx (number (addressWords t.payee)) t.amount.toNat := by
+  rw [(payBackend_replays be empty).digest h]
+  exact t.pays
+
 /-- Keeping the message and its digest but neither writing nor moving anything is no run of it. -/
 #tooth tooth_transfer_without_writes :
     ∀ (P : Type) (empty : Digest) (s : L2State) (e : Exec P) (k : Key) (msg : List UInt8),
@@ -1006,6 +1024,13 @@ does not take nineteen written there, nor the twenty written to somebody else. -
     v.builtin (SolanaSquared.statementOf start (pays tx 77#400 19)) toNew = false ∧
     v.builtin (SolanaSquared.statementOf start (pays tx 78#400 20)) toNew = false :=
   fun _ is => ⟨rfl, pays_new is⟩
+
+theorem payment_to_new_address : Pays pool (txDigest toNew.message) 77 20 := by
+  have good := pays_replayed (txDigest toNew.message)
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at good
+  have ok := (pays_checked (tx := txDigest toNew.message) rfl 77#400 20).trans good.1
+  exact payBackend_pays (be := SolanaSquared.Example.be) (empty := 0#400) (t := toNew)
+    (st := SolanaSquared.statementOf start (pays (txDigest toNew.message) 77#400 20)) (.inl ok)
 
 end NewAddress
 
@@ -1337,6 +1362,7 @@ theorem kernel_fallback {P : Type} {be : Backend P} {S : Setup} (cfg : Config)
 #assert_std_axioms readLE_word readNonce_message readKey_message gateAccounts_message gateTable_names
   FallbackNames.of_kernel tooth_kernel_reserves_names tooth_fallback_program_key tooth_fallback_wrong_instance kernel_fallback
 
+#assert_std_axioms GatePayment.pays payBackend_pays payment_to_new_address
 #assert_std_axioms fallback_complete substituted_payee gate_key written_ledger transfer_credit transfer_credit_or_collision
 #assert_std_axioms creditLamports_holds called_legs TransferRuns.of_replayed unwritten_vk leg_was_vk payment_lands payBackend_builtin payBackend_replays pays_new gate_release_lands tooth_transfer_without_writes FallbackNames.of_book
 #assert_std_axioms tooth_transfer_to_a_new_address gate_release FallbackNames.fresh tooth_duplicate_fallback_name gate_fallback
