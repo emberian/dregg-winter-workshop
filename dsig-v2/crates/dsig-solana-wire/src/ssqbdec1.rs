@@ -204,6 +204,25 @@ impl Circuit {
         frame: &Frame,
         witness: &[E; 32],
     ) -> Result<Vec<u8>, Error> {
+        self.prove_committing(hash, pinned, frame, witness, self, witness)
+    }
+
+    /// The prover a verifier has to be tested against: it argues about this
+    /// circuit and `witness`, and builds the trees and the key from the
+    /// matrices of `committed` and from `opened`. Every path and every link
+    /// between two stages of such a proof holds. Only the last fold of a
+    /// tree differs from the final value of the argument, unless the tables
+    /// are the same, and then this is `prove`.
+    #[doc(hidden)]
+    pub fn prove_committing(
+        &self,
+        hash: Sha256,
+        pinned: Digest,
+        frame: &Frame,
+        witness: &[E; 32],
+        committed: &Circuit,
+        opened: &[E; 32],
+    ) -> Result<Vec<u8>, Error> {
         let mut z: Vec<E> = witness
             .iter()
             .copied()
@@ -227,8 +246,10 @@ impl Circuit {
         let domain = Domain::new();
         let mut matrices = self.0.each_ref().map(|m| m.to_vec());
         let mut wit = witness.to_vec();
-        let mut wt = vec![Tree::new(hash, &domain, 0, 48, &wit)];
-        let mut st = vec![Tree::new(hash, &domain, 0, 96, self.0.as_flattened())];
+        let mut tables = committed.0.each_ref().map(|m| m.to_vec());
+        let mut opened = opened.to_vec();
+        let mut wt = vec![Tree::new(hash, &domain, 0, 48, &opened)];
+        let mut st = vec![Tree::new(hash, &domain, 0, 96, committed.0.as_flattened())];
         let mut out = frame.to_vec();
         out.extend(descriptor());
         out.extend(st[0].root());
@@ -259,12 +280,12 @@ impl Circuit {
             }
             out.extend(coeff.into_iter().flat_map(|x| x.to_bytes()));
             let r = absorb(hash, &mut d, &out[out.len() - 72..]);
-            for v in gates.iter_mut().chain(matrices.iter_mut()) {
+            for v in gates.iter_mut().chain(&mut matrices).chain(&mut tables) {
                 fold(v, r);
             }
             fold(&mut eq, r);
         }
-        st.push(Tree::new(hash, &domain, 2, 96, &matrices.concat()));
+        st.push(Tree::new(hash, &domain, 2, 96, &tables.concat()));
         out.extend(st[1].root());
         absorb(hash, &mut d, &st[1].root());
         out.extend(gates.iter().flat_map(|v| v[0].to_bytes()));
@@ -279,20 +300,21 @@ impl Circuit {
             }
             out.extend(coeff.into_iter().flat_map(|x| x.to_bytes()));
             let r = absorb(hash, &mut d, &out[out.len() - 48..]);
-            for v in &mut matrices {
+            for v in matrices.iter_mut().chain(&mut tables) {
                 fold(v, r);
             }
             fold(&mut z, r);
             if j > 0 {
                 fold(&mut wit, r);
+                fold(&mut opened, r);
             }
             let start = out.len();
             if (1..5).contains(&j) {
-                wt.push(Tree::new(hash, &domain, j, 48, &wit));
+                wt.push(Tree::new(hash, &domain, j, 48, &opened));
                 out.extend(wt.last().unwrap().root());
             }
             if j % 2 == 1 {
-                st.push(Tree::new(hash, &domain, 3 + j, 96, &matrices.concat()));
+                st.push(Tree::new(hash, &domain, 3 + j, 96, &tables.concat()));
                 out.extend(st.last().unwrap().root());
             }
             if out.len() != start {

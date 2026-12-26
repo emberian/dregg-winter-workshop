@@ -694,6 +694,69 @@ fn the_ends_of_the_last_batches_are_checked() {
     world.done();
 }
 
+/// A prover whose trees are of other tables than the ones it argues about.
+/// Every path of its proof holds, every link between two stages, and both
+/// sumcheck tests: only the comparison of the last fold of a tree with the
+/// final value of the argument can refuse. One proof opens a witness that
+/// does not satisfy the circuit; the other is under the key of a circuit
+/// that the witness does not satisfy.
+#[test]
+fn trees_of_other_tables_than_the_argument_are_refused() {
+    let p = &*ONE;
+    let (c, w) = sample(&p.frame);
+    let mut opened = w;
+    opened[0] += E::ONE;
+    assert_eq!(c.prove(sha, p.key, &p.frame, &opened), Err(Error::Gate(0)));
+    let witness = c
+        .prove_committing(sha, p.key, &p.frame, &w, &c, &opened)
+        .unwrap();
+    let mut committed = Circuit(c.0);
+    committed.0[3][0] += E::ONE;
+    let key = committed.key_id(sha);
+    assert_eq!(committed.prove(sha, key, &p.frame, &w), Err(Error::Gate(0)));
+    let structure = c
+        .prove_committing(sha, key, &p.frame, &w, &committed, &w)
+        .unwrap();
+    assert_eq!(own_key(&structure), key);
+
+    let (mut world, payer) = World::new();
+    // The last stage of the witness is stage 4 of a query, that of the
+    // structure stage 9.
+    for (name, forged, last) in [("witness", &witness, 4), ("structure", &structure, 9)] {
+        let what = format!("{name} trees of other tables");
+        let stop = world.both_refuse(&what, &payer, p, forged, Error::Opening, 0);
+        // In the first query a changed sibling of that stage is found
+        // before, when its root is compared; a change in what follows the
+        // stage is not read at all.
+        let (at, leaf, siblings) = STAGES[last];
+        let mut units = [0; 2];
+        for (i, byte) in [at + leaf, at + leaf + 32 * siblings]
+            .into_iter()
+            .enumerate()
+        {
+            let what = format!("{what}, byte {byte} of the first query");
+            let mut changed = flipped(forged, HEADER + byte, 0);
+            redigest(&mut changed, 0);
+            let (accepted, used) = world.run(&what, &payer, &changed);
+            world.expect(accepted == 0, || {
+                format!("{what}: accepted {accepted} calls")
+            });
+            units[i] = used;
+        }
+        eprintln!(
+            "{what}: refused at {stop} units, the root of the last stage at {}, the next read at {}",
+            units[0], units[1]
+        );
+        world.expect(units[0] < stop && units[1] == stop, || {
+            format!(
+                "{what}: refused at {stop} units, the root of the last stage at {}, the next read at {}",
+                units[0], units[1]
+            )
+        });
+    }
+    world.done();
+}
+
 /// After call 1 the state names one proof account and one header. Call 3
 /// takes no other, and reads nothing of the 64 bytes before the payload.
 #[test]
