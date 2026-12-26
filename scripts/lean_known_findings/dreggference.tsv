@@ -11,6 +11,8 @@ premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal cre
 premise never established	Dreggference.Evm.BlockTrie.Closed	run: what the block circuit checks of the touched accounts after the block: storage writes, emptied roots, the state trie written
 premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust: the proof system, at the proof shown
 premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust: no keccak collision between the two lists' blocks, nor one to zero (located)
+premise never established	Dreggference.Evm.ForcedInclusionInbox.Bad	meant: two given byte strings with one Keccak-256 hash; only its growth along the port (Bad.grows) assumes it
+premise never established	Dreggference.Evm.ForcedInclusionInbox.LinkClash	meant: a located collision between two lists' links; only its monotonicity (LinkClash.mono) assumes it
 premise never established	Dreggference.Evm.Jsp2TreeCall.JExit	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk	run: the sibling branch's check on the call data
 premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles	run: the verifier program's state at this point, set by the code before it
@@ -89,6 +91,9 @@ premise never established	Dreggference.Evm.Seg.KeccakReqs	trust: the Keccak copr
 premise never established	Dreggference.Evm.Seg.MemTable.Holds	trust: the memory table's and Keccak coprocessor's proofs, at the proofs shown
 premise never established	Dreggference.Evm.Seg.SegChain	run: the receiver's checks of a frame's instances and hand-offs
 premise never established	Dreggference.Evm.SegStack.Plain	run: a shape test of the template (no blocks, no lookups)
+premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.ChecksRun	trust: the verifier of Solana's side, at the proof shown: an accepted one means the transfer program ran (SvmRan)
+premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.LeavingShown	run: what the vault checks of a holder's showing: the nodes' hashes from the frozen commitment and the holder's signature
+premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.SignedBy	run: the leaving holder's own secp256k1 signature, made with its key
 premise never established	Dreggference.Evm.StateHolds.AcctHeld	run: the account's trie value from its fields and storage root
 premise never established	Dreggference.Evm.StateSuffixRel	meant: the stack-suffix relation of the compile proof
 premise never established	Dreggference.Evm.StateTrie.Clash	run
@@ -150,6 +155,7 @@ premise never established	Dreggference.Finality.LiveHead.Certified	run: each tip
 premise never established	Dreggference.Finality.Ordered	run: the slot, period and count order the receiver checks
 premise never established	Dreggference.Finality.Program.Faithful	run: blst and the SSZ checks of eth_replay set the observation bits
 premise never established	Dreggference.Finality.Program.Linked	run: the current committee and the faithful observation bits
+premise never established	Dreggference.Finality.RollupL2Bridge.Clash	meant: two of the given byte strings with one Keccak-256 hash; only its monotonicity (Clash.mono) assumes it
 premise never established	Dreggference.Finality.Ssz.LightHeader.checked	run: is_valid_light_client_header's SSZ branch
 premise never established	Dreggference.Finality.Transport.Allowed	size: a packet length between 92 bytes and 192 KiB
 premise never established	Dreggference.Finality.Trie.Binds	trust: no keccak collision between the two walks' hashed nodes (located)
