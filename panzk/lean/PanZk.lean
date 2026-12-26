@@ -519,6 +519,9 @@ import PanZk.Zkvm.MlDsaBook.Ball
 import PanZk.Zkvm.MlDsaBook.Row
 import PanZk.Zkvm.MlDsaBook.Sig
 import PanZk.Zkvm.MlDsaBook.Sound
+import PanZk.Zkvm.WalletBook.Program
+import PanZk.Zkvm.WalletBook.Sound
+import PanZk.Zkvm.WalletBook.Payments
 import PanZk.Zkvm.UpgradeBridge
 import PanZk.Bushel.ConstructionS
 import PanZk.Bushel.SuccinctOpening

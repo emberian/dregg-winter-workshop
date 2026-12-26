@@ -73,6 +73,11 @@ root = "TransparentRunsEmit"
 name = "ssq-fold-emit"
 root = "SsqFoldEmit"
 
+# One wallet leg under its devices and recovery policy.
+[[lean_exe]]
+name = "wallet-book-emit"
+root = "WalletBookEmit"
+
 # A batch and the proofs of its claims as one proof: `lake exe ssq-closing-emit <panzk-zkvm/artifacts/sem_vm>`.
 [[lean_exe]]
 name = "ssq-closing-emit"

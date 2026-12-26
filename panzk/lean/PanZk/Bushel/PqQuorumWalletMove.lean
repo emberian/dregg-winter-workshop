@@ -238,8 +238,8 @@ def stated (i : Bool) := legSt (tx i) (nar pool) cm (amount i) 0 0 cm (nonce i) 
 def message (i : Bool) := signedBytes (chain toyHash (blocks i))
 
 def inputs : List (List Dg) :=
-  [policyBlocks alone, stateBlocks three,
-    [chain toyHash (policyBlocks alone), chain toyHash (stateBlocks three), walletTag], blocks false, blocks true]
+  [formulaBlocks alone.recovery, policyBlocks toyHash alone, keysetBlocks three.keyset,
+    walletBlocks toyHash alone three, blocks false, blocks true]
 
 def pairs (a : Dg) : List Dg → List (Dg × Dg)
   | [] => []
@@ -268,7 +268,8 @@ theorem intact : ¬ Book.Broken toyHash asked := by
 
 theorem stands : Stands toyHash asked alone three cm := by
   refine ⟨toys_fit.1, toys_fit.2.1, rfl, ?_, rfl⟩
-  exact ⟨covered (by simp [inputs]), covered (by simp [inputs]), covered (by simp [inputs])⟩
+  exact ⟨trivial, trivial, covered (by simp [inputs]), covered (by simp [inputs]),
+    covered (by simp [inputs]), by simp [three], trivial, covered (by simp [inputs])⟩
 
 def blank : Native Unit :=
   ⟨fun _ _ => false, fun _ => Dg.zero, fun _ => false, fun _ _ => none, fun _ _ _ _ => false,
@@ -297,7 +298,7 @@ def backend : Backend Proof where
   floor f vk _ := Example.be.floor f vk ()
 
 theorem wallet : WalletKey toyHash asked toyChecks seen Dg.zero backend (wide x) := by
-  have cert := sight_is (H := toyHash) (Q := asked) toyChecks blank x
+  have cert := sight_is intact toyChecks blank x
   refine ⟨by rw [nar_wide], by rw [nar_wide]; exact cert.1, fun st p h => ?_⟩
   simp only [backend, ite_true, Bool.and_eq_true, matchesLeg_iff] at h
   have queried : ChainIn toyHash asked Dg.zero (blocks p.1) :=

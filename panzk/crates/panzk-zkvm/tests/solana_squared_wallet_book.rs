@@ -6,12 +6,13 @@ use dsig_solana_wire::claim_run::book_vk;
 use dsig_solana_wire::wind_out::exit_leg;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemTileCounts};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain, VkDesc, World};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval, Devices, Formula, Move, Policy, State, WalletLeg, event};
-use panzk_zkvm::solana_squared::pq_wallet::{Keyset, WALLET_CTX, device_digest};
+use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, WALLET_CTX, device_digest};
 use panzk_zkvm::solana_squared::step::claims::{self, ClaimBundle};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, Root, StepLeg, Transaction, tx_of};
-use panzk_zkvm::solana_squared::wallet_book::{Exit, InPlace, MoveOver, Shown, address, alone, commitment, device_name};
+use panzk_zkvm::solana_squared::wallet_book::{Exit, InPlace, MoveOver, Shown, address, alone, commitment, device_name, wallet_book};
 use panzk_zkvm::solana_squared::{Digest, NATIVE, VkAccount, solana_key};
 use pqtr_sched::{Epoch, Master, Release};
 
@@ -107,7 +108,9 @@ impl Book<'_> {
 fn setup<'a>(holder: &'a SigningKey, devices: &[Device], vks: &[Digest]) -> Book<'a> {
     let of = StepChain { id: solana_key(&[0xc0; 32]), profile: dsig_binfield::BinZkProfile::Everyday80, solana: None, floors: None };
     let mut w = World { wallet_book: Some(BOOK), ..World::default() };
-    devices.iter().for_each(|d| drop(w.devices.add(&d.1).unwrap()));
+    for d in devices {
+        w.devices.add(&d.1).unwrap();
+    }
     let mut b = Batch::new(of.instance(), &Ledger::genesis(vec![], &[]).unwrap());
     let signer = step::short(&VkDesc::Signer(holder.verifying_key().to_bytes()).digest());
     for vk in vks.iter().map(step::short).chain([signer, book_vk(&BOOK)]) {
@@ -120,6 +123,14 @@ fn setup<'a>(holder: &'a SigningKey, devices: &[Device], vks: &[Digest]) -> Book
 
 fn wide_name(d: &Device) -> Digest {
     device_name(&d.1)
+}
+
+fn execute(shown: &Shown, keys: &DeviceKeys) -> SemExecution {
+    let exec = shown.run(wallet_book(), keys).unwrap();
+    let counts = SemTileCounts::of(&exec);
+    assert!(counts.fits(&step::l1_wallet::room()), "{counts:?}");
+    assert_eq!(exec.statement.settled_root, shown.digest());
+    exec
 }
 
 #[test]
@@ -169,7 +180,12 @@ fn a_guarded_wallet_goes_over_loses_its_devices_and_pays() {
     let old = Policy {
         guardians: guardians.iter().map(|g| g.1.commitment()).collect(),
         posters: vec![device_digest(&dev[5].1)],
-        recovery: Formula::Threshold(2, (0..3).map(Formula::Guardian).collect()),
+        // The empty threshold and elapsed delay both hold, the absent guardian does not.
+        // The remaining vote requires two releases from the three registered guardians.
+        recovery: Formula::Threshold(3, vec![
+            Formula::Threshold(2, (0..3).map(Formula::Guardian).collect()),
+            Formula::After(DELAY), Formula::Threshold(0, vec![]), Formula::Guardian(99),
+        ]),
         delay: DELAY,
     };
     let was = State::new(&old, Devices { keys: dev[..3].iter().map(|d| device_digest(&d.1)).collect(), need: 2, freeze: 1 });
@@ -226,13 +242,31 @@ fn a_guarded_wallet_goes_over_loses_its_devices_and_pays() {
     let none = || Approval::Signed(vec![]);
     let ends = exit.shown(leg(&lost, of(&[1, 2]), none())).unwrap();
     assert!(ends.check(&l.w.devices).unwrap().is_empty());
+    let finish = execute(&ends, &l.w.devices);
+    assert_eq!(finish.activation_counts[20], 2);
+    assert!(finish.activation_counts[21] > 0);
+    assert_eq!(&finish.activation_counts[22..24], &[8, 7]);
+    assert_eq!(finish.activation_counts[26], 1);
     let at = |s: &State| commitment(&p, s).unwrap();
     assert_eq!(ends.digest(), exit_leg(&vault, &to, &book_vk(&BOOK), &exit.to, &at(&lost), &at(&s), 0, 9, exit.slot));
     let pays = Exit { lamports: 89_990, nonce: 10, ..exit };
     let signed = step::wide(&pays.digest(&at(&s), &at(&s)));
     let shown = |e: &Exit, l: &[(u8, &Device)]| e.shown(leg(&s, Move::Spend, by(l, &signed))).unwrap();
     let both: &[(u8, &Device)] = &[(0, &dev[3]), (1, &dev[4])];
-    shown(&pays, both).check(&l.w.devices).unwrap();
+    let payment = shown(&pays, both);
+    let paid = execute(&payment, &l.w.devices);
+    assert_eq!(paid.activation_counts[16], 2);
+    assert_eq!(paid.statement.settled_root, step::short(&signed));
+    // Drop the second signature in advice, after the host has checked both approvals.
+    let mut missing = payment.memory(&l.w.devices).unwrap();
+    let action = missing[2 * 30 + 1] as usize;
+    let keyset = missing[2 * action + 2] as usize;
+    let presence = 2 * (keyset + 4 + 4 + 2);
+    assert_eq!(missing[presence], 1);
+    missing[presence] = 0;
+    let one = wallet_book().execute(0, 0, 0, paid.statement.fuel_limit, payment.digest(), missing).unwrap();
+    assert_eq!(one.activation_counts[16], 1);
+    assert_eq!(one.statement.outcome, SemOutcome::Trap);
     // Fewer devices, one twice, the lost ones, another recipient, more lamports, another vault, a later leg.
     for few in [&both[..1], &[both[0], both[0]], two] {
         shown(&pays, few).check(&l.w.devices).unwrap_err();
@@ -251,6 +285,51 @@ fn a_guarded_wallet_goes_over_loses_its_devices_and_pays() {
     }
 }
 
+/// Run a poster and every device action in the emitted VM, including nonempty slots on cancellation and rotation.
+#[test]
+fn emitted_wallet_transitions() {
+    let book = wallet_book();
+    let hex: String = book.book_digest().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, include_str!("../artifacts/sem_vm/solana_squared_wallet.digest").trim());
+    let (owner, poster) = (Device::new(81), Device::new(82));
+    let mut keys = DeviceKeys::default();
+    keys.add(&owner.1).unwrap();
+    keys.add(&poster.1).unwrap();
+    let policy = Policy { posters: vec![wide_name(&owner), wide_name(&poster)], ..alone() };
+    let new = |d| Devices { keys: vec![wide_name(d)], need: 1, freeze: 1 };
+    let mut before = State::new(&policy, new(&owner));
+    let mut exit = Exit { vault: [42; 32], book: BOOK, key: [4; 4], to: [6; 32], lamports: 0, nonce: 0, slot: 11 };
+    for action in [Move::Post(1, new(&poster)), Move::Freeze, Move::Unfreeze, Move::Cancel,
+                   Move::Post(1, new(&poster)), Move::Rotate(new(&poster))] {
+        let posting = matches!(action, Move::Post(..));
+        let after = before.next(&policy, exit.slot, &action).unwrap();
+        let mut shown = exit.shown(WalletLeg { policy: policy.clone(), before, action, approval: Approval::Signed(vec![]) }).unwrap();
+        shown.step.approval = by(&[(0, if posting { &poster } else { &owner })], &step::wide(&shown.digest()));
+        let exec = execute(&shown, &keys);
+        assert_eq!(exec.activation_counts[if posting { 25 } else { 24 }], 1);
+        assert_eq!(exec.activation_counts[16], 1);
+        if exit.nonce == 0 {
+            // After the host checks, corrupt the slots digest or the second poster's ML-DSA
+            // challenge (Lean `aHash`), keeping the statement fixed. The VM must trap on each.
+            let memory = shown.memory(&keys).unwrap();
+            let action = memory[2 * 30 + 1] as usize;
+            let posters = memory[2 * action + 3] as usize;
+            let sig = memory[2 * (posters + 4 + 2) + 1] as usize;
+            let challenge = 2 * (sig + 128);
+            let Approval::Signed(approval) = &shown.step.approval else { unreachable!() };
+            assert_eq!(memory[challenge].to_le_bytes(), approval[0].1[..8]);
+            for word in [2 * 26, challenge] {
+                let mut bad = memory.clone();
+                bad[word] ^= 1;
+                let wrong = book.execute(0, 0, 0, exec.statement.fuel_limit, shown.digest(), bad).unwrap();
+                assert_eq!(wrong.statement.outcome, SemOutcome::Trap);
+            }
+        }
+        before = after;
+        exit.nonce += 1;
+    }
+}
+
 /// Lean has the same four words (`PqQuorumWalletBook.lean`, "The words of Rust").
 #[test]
 fn commitments_are_leans() {
@@ -259,7 +338,7 @@ fn commitments_are_leans() {
     let policy = Policy { guardians: vec![g], posters: vec![narrow(7), narrow(8)], recovery: Formula::Threshold(1, vec![Formula::Guardian(0), Formula::After(9)]), delay: 4 };
     let state = State::new(&policy, Devices { keys: vec![narrow(1), narrow(2)], need: 2, freeze: 1 });
     let asked = state.next(&policy, 5, &Move::Post(1, Devices { keys: vec![narrow(4)], need: 1, freeze: 1 })).unwrap();
-    assert_eq!(commitment(&policy, &state).unwrap(), [0xcfbc624a3e6f5049, 0xfd44a9fd2a08aa77, 0x46838d5c1293a409, 0xc8fc3dd02dba4266]);
-    assert_eq!(commitment(&policy, &asked).unwrap(), [0x06a98c88f39da69b, 0x0eaf2e4d757cb28e, 0x7bf94f848d70a272, 0xcba1d3583aa8d4ca]);
+    assert_eq!(commitment(&policy, &state).unwrap(), [0xa8c4524dca569dd7, 0xb07f474d90be8663, 0x4bc09b7af2a15596, 0x473a5a0dcfc6bda0]);
+    assert_eq!(commitment(&policy, &asked).unwrap(), [0x58b02d76e2503628, 0x1e5915f3e2bf7ff0, 0xe452ae034e4f783d, 0x9334931376c55cd7]);
     assert_eq!(step::short(&device_name(&[5; 1952])), [0x93e8ae02f02c4c2c, 0x367a3661e68c1348, 0xcfc67f6a52d332b6, 0x886f220164f438c7]);
 }

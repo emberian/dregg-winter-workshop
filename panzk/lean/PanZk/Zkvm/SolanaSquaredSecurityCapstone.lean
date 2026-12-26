@@ -4125,9 +4125,11 @@ def buildCapstoneRoWorld : OracleComp (roSpec (Dg × Dg) R256) CapstoneWorldHash
   let pol := PanZk.Bushel.PqQuorumWallet.alone
   let ws  := PanZk.Bushel.PqQuorumWallet.three
   -- 1. Option B `PqQuorumWallet` `CommitIn` chains (`alone`, `three`):
-  let polDg ← roChain (PanZk.Bushel.PqQuorumWallet.policyBlocks pol)
-  let ksDg  ← roChain (PanZk.Bushel.PqQuorumWallet.stateBlocks ws)
-  let cmWal ← roChain [polDg, ksDg, PanZk.Bushel.PqQuorumWallet.walletTag]
+  -- No guardians, posters or slots in this fixture. Each empty chain is zero.
+  let recovery ← roChain (PanZk.Bushel.PqQuorumWallet.formulaBlocks pol.recovery)
+  let polDg ← roChain [Dg.zero, Dg.zero, recovery, Dg.zero]
+  let ksDg  ← roChain (PanZk.Bushel.PqQuorumWallet.keysetBlocks ws.keyset)
+  let cmWal ← roChain [polDg, ksDg, Dg.zero, Dg.zero, PanZk.Bushel.PqQuorumWallet.walletTag]
   -- 2. `enc` records of the 3 multi-custody accounts (slots 1, 2, 3) and `homeOf` batch account:
   let leafWal  ← roChain (enc (wide capstoneWalSlot1)
     (.vk ⟨wide capstoneWalletBookKey, none, wide cmWal, [(native, 500)], 0⟩))
@@ -4161,9 +4163,10 @@ theorem withinBudget_buildCapstoneRoWorld :
       buildCapstoneRoWorld := by
   unfold buildCapstoneRoWorld
   refine withinBudget_mono
-    (withinBudget_bindM (withinBudget_roChain_len _ 2 rfl) fun polDg =>
-      withinBudget_bindM (withinBudget_roChain_len _ 5 rfl) fun ksDg =>
-      withinBudget_bindM (withinBudget_roChain_len _ 3 rfl) fun cmWal =>
+    (withinBudget_bindM (withinBudget_roChain_len _ 1 rfl) fun recovery =>
+      withinBudget_bindM (withinBudget_roChain_len _ 4 rfl) fun polDg =>
+      withinBudget_bindM (withinBudget_roChain_len _ 4 rfl) fun ksDg =>
+      withinBudget_bindM (withinBudget_roChain_len _ 5 rfl) fun cmWal =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafWal =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafPool =>
       withinBudget_bindM (withinBudget_roChain_len _ 6 rfl) fun leafNat =>
@@ -4321,9 +4324,10 @@ theorem buildCapstoneRoWorld_all_invariants
     let pol := PanZk.Bushel.PqQuorumWallet.alone
     let ws := PanZk.Bushel.PqQuorumWallet.three
     have hChain :=
-      roEnsures_bind (roEnsures_chain (PanZk.Bushel.PqQuorumWallet.policyBlocks pol)) fun polDg =>
-      roEnsures_bind (roEnsures_chain (PanZk.Bushel.PqQuorumWallet.stateBlocks ws)) fun ksDg =>
-      roEnsures_bind (roEnsures_chain [polDg, ksDg, PanZk.Bushel.PqQuorumWallet.walletTag]) fun cmWal =>
+      roEnsures_bind (roEnsures_chain (PanZk.Bushel.PqQuorumWallet.formulaBlocks pol.recovery)) fun recovery =>
+      roEnsures_bind (roEnsures_chain [Dg.zero, Dg.zero, recovery, Dg.zero]) fun polDg =>
+      roEnsures_bind (roEnsures_chain (PanZk.Bushel.PqQuorumWallet.keysetBlocks ws.keyset)) fun ksDg =>
+      roEnsures_bind (roEnsures_chain [polDg, ksDg, Dg.zero, Dg.zero, PanZk.Bushel.PqQuorumWallet.walletTag]) fun cmWal =>
       roEnsures_bind (roEnsures_chain (enc (wide capstoneWalSlot1)
         (.vk ⟨wide capstoneWalletBookKey, none, wide cmWal, [(native, 500)], 0⟩))) fun leafWal =>
       roEnsures_bind (roEnsures_chain (enc (wide capstonePoolSlot2)
@@ -4346,7 +4350,8 @@ theorem buildCapstoneRoWorld_all_invariants
       roEnsures_bind (roEnsures_chain [capstoneVaultAddr, capstonePoolSlot2, capstoneRecipient, Dg.zero,
         capstoneNf0, capstoneNf1, ⟨13#64, 150#64, 0#64, 0#64⟩]) fun noteOutP =>
       roEnsures_pure (⟨cmWal, kHomed, preRootM, preRootB, postRootB, outLegWal, noteOutP⟩ : CapstoneWorldHashes)
-    obtain ⟨polDg, ⟨hPolE, hPolI⟩,
+    obtain ⟨recovery, ⟨hRecE, hRecI⟩,
+            polDg, ⟨hPolE, hPolI⟩,
             ksDg,  ⟨hKsE,  hKsI⟩,
             cmWal, ⟨hCmE,  hCmI⟩,
             leafWal,  ⟨hLwE, hLwI⟩,
@@ -4371,13 +4376,14 @@ theorem buildCapstoneRoWorld_all_invariants
     let H := compOfRoTable tabF
     let Q := askedOfRoTable tabF
     -- 1. `Stands H Q alone three cmWal`:
+    rw [hRecE] at hPolE hPolI
     rw [hPolE, hKsE] at hCmE hCmI
     have hStands : PanZk.Bushel.PqQuorumWallet.Stands H Q
         PanZk.Bushel.PqQuorumWallet.alone PanZk.Bushel.PqQuorumWallet.three cmWal :=
       ⟨PanZk.Bushel.PqQuorumWallet.toys_fit.1,
        PanZk.Bushel.PqQuorumWallet.toys_fit.2.1,
        rfl,
-       ⟨hPolI, hKsI, hCmI⟩,
+       ⟨trivial, trivial, hRecI, hPolI, hKsI, by simp [PanZk.Bushel.PqQuorumWallet.three], trivial, hCmI⟩,
        hCmE⟩
     -- 2. `StateIn` & `RootIn` for `mkCapstoneMultiState cmWal`:
     have hSparseEqM : evalSparse Dg.zero [(1, leafWal), (2, leafPool), (3, leafNat)] =

@@ -1033,7 +1033,8 @@ condenser	dragons-breath-condenser	test:net_workers	-	-	light	-	-
 condenser	dragons-breath-condenser	test:condenser_triad	insecure-synthetic-pki	-	light	-	-
 condenser	dragons-breath-condenser	test:proved_projection	-	-	light	-	--nocapture
 ssq-crossing	panzk-zkvm	test:solana_squared_e2e	-	crossing::	light	-	--nocapture
-wallet-book	panzk-zkvm	test:solana_squared_wallet_book	-	a_keysets_wallet a_guarded_wallet commitments_are_leans	light	-	-
+wallet-book	panzk-zkvm	test:solana_squared_wallet_book	-	a_keysets_wallet a_guarded_wallet commitments_are_leans emitted_wallet_transitions	light	-	-
+wallet-book-slots	panzk-zkvm	lib	-	slot_memory_keeps_empty_space_out_of_the_commitment	light	-	-
 proof-settled-flow	solana-squared-node	test:chaos_netsim	-	proved_flow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 mosaic-gbf2	dsig-binfield	lib	-	mosaic_gbf2::tests::	light	-	-
 demo-seeder	solana-squared-node	lib	-	demo_seed::tests::	light	-	--nocapture

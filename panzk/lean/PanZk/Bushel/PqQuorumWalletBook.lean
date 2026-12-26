@@ -13,9 +13,9 @@ one book and one first wallet (`an_address_is_of_one_wallet`). L1 is told nothin
 The machine is `GuardedWallet`'s (`makes`): a quorum of the devices spends, rotates, cancels and unfreezes; a poster asks for other devices; guardians' releases finish a request after its
 delay. A wallet without guardians and posters is one that nobody but its devices can change (`alone_stays`).
 
-`Shows` is what a proof of the book says of a digest `d`: that it is of a leg, that the leg's commitments are of one policy and of two states between which the wallet makes a step,
+`Says` is what a proof of the book says of a digest `d`: that it is of a leg, that the wallet of the leg's commitment before, whichever that is, makes a step to the one after,
 and that the signatures are of `d` itself. `BookSound` is what is taken for granted of whoever has a finished check of such a proof on L1: the book is sound, so are the proof system and
-L1's check. `BookMade` is that a proof can be had of what is so.
+L1's check. `BookMade` is that a proof can be had of a step that a wallet makes (`Shows`).
 
 * `mldsa_wallet_escapes_frozen_vault_zero_l1_change`: with a quorum's signatures of the exit, L1 as it is pays the account out of a frozen vault.
 * `recovered_wallet_escapes_frozen_vault`: the devices are lost, a request stands and its delay is over. The guardians' releases bring the new devices in, by a leg that moves nothing, and
@@ -64,13 +64,14 @@ theorem dgB_inj {a b : Bytes} (ha : a.length = 32) (hb : b.length = 32) (h : dgB
 
 def keysetBlocks (ks : Keyset) : List Dg := ⟨w64 ks.k, w64 ks.freezeK, w64 ks.devices.length, 0#64⟩ :: ks.devices.flatMap fun d => [dgB d]
 
-def slotBlocks (x : Slot) : List Dg :=
+def slotBlocks (H : Comp) (x : Slot) : List Dg :=
   match x.request with
   | none => [⟨0#64, w64 x.count, 0#64, 0#64⟩]
-  | some r => ⟨1#64, w64 x.count, w64 r.lane, w64 r.postedAt⟩ :: keysetBlocks r.newKeyset
+  | some r => [⟨1#64, w64 x.count, w64 r.lane, w64 r.postedAt⟩, chain H (keysetBlocks r.newKeyset)]
 
-def stateBlocks (s : State) : List Dg :=
-  ⟨w64 s.keysetEpoch, w64 s.freezeEpoch, if s.frozen then 1#64 else 0#64, w64 s.slots.length⟩ :: (keysetBlocks s.keyset ++ s.slots.flatMap slotBlocks)
+/-- A state: the digest of its devices, that of its slots, and the rest. So whoever shows a payment shows who the devices are, and of the slots their digest. -/
+def stateBlocks (H : Comp) (s : State) : List Dg :=
+  [chain H (keysetBlocks s.keyset), chain H (s.slots.flatMap (slotBlocks H)), ⟨w64 s.keysetEpoch, w64 s.freezeEpoch, if s.frozen then 1#64 else 0#64, w64 s.slots.length⟩]
 
 def guardianBlocks (g : GuardianRec) : List Dg := [⟨w64 g.member, w64 g.chainId, w64 g.epoch, w64 g.count⟩, dgN g.root]
 
@@ -85,17 +86,35 @@ def formulasBlocks : List Formula → List Dg
   | c :: cs => formulaBlocks c ++ formulasBlocks cs
 end
 
-def policyBlocks (P : Policy) : List Dg :=
-  ⟨w64 P.guardians.length, w64 P.posters.length, w64 P.delay, 0#64⟩ :: (P.guardians.flatMap guardianBlocks ++ (P.posters.flatMap (fun d => [dgB d]) ++ formulaBlocks P.recovery))
+/-- A policy: the digests of its guardians, of its posters and of its formula, and the rest. -/
+def policyBlocks (H : Comp) (P : Policy) : List Dg :=
+  [chain H (P.guardians.flatMap guardianBlocks), chain H (P.posters.flatMap fun d => [dgB d]), chain H (formulaBlocks P.recovery),
+    ⟨w64 P.guardians.length, w64 P.posters.length, w64 P.delay, 0#64⟩]
 
 def walletTag : Dg := ⟨22#64, 0#64, 0#64, 0#64⟩
 
-/-- **The commitment of a wallet's account.** -/
-def commit (H : Comp) (P : Policy) (s : State) : Dg := chain H [chain H (policyBlocks P), chain H (stateBlocks s), walletTag]
+/-- What the commitment of a wallet's account is of. -/
+def walletBlocks (H : Comp) (P : Policy) (s : State) : List Dg := chain H (policyBlocks H P) :: (stateBlocks H s ++ [walletTag])
 
-/-- Its blocks were hashed. -/
-def CommitIn (H : Comp) (Q : Asked) (P : Policy) (s : State) : Prop :=
-  ChainIn H Q Dg.zero (policyBlocks P) ∧ ChainIn H Q Dg.zero (stateBlocks s) ∧ ChainIn H Q Dg.zero [chain H (policyBlocks P), chain H (stateBlocks s), walletTag]
+/-- **The commitment of a wallet's account.** -/
+def commit (H : Comp) (P : Policy) (s : State) : Dg := chain H (walletBlocks H P s)
+
+/-- The blocks of a keyset were hashed. -/
+def KeysetIn (H : Comp) (Q : Asked) (ks : Keyset) : Prop := ChainIn H Q Dg.zero (keysetBlocks ks)
+
+/-- The blocks of a slot's request were hashed. -/
+def SlotIn (H : Comp) (Q : Asked) (x : Slot) : Prop := ∀ r ∈ x.request, KeysetIn H Q r.newKeyset
+
+/-- The commitment's blocks were hashed. -/
+structure CommitIn (H : Comp) (Q : Asked) (P : Policy) (s : State) : Prop where
+  guardians : ChainIn H Q Dg.zero (P.guardians.flatMap guardianBlocks)
+  posters : ChainIn H Q Dg.zero (P.posters.flatMap fun d => [dgB d])
+  recovery : ChainIn H Q Dg.zero (formulaBlocks P.recovery)
+  policy : ChainIn H Q Dg.zero (policyBlocks H P)
+  keyset : KeysetIn H Q s.keyset
+  requests : ∀ x ∈ s.slots, SlotIn H Q x
+  slots : ChainIn H Q Dg.zero (s.slots.flatMap (slotBlocks H))
+  all : ChainIn H Q Dg.zero (walletBlocks H P s)
 
 /-! ### The blocks read back -/
 
@@ -116,7 +135,7 @@ theorem reads_keysetBlocks : Reads (KeysetFits · 32) keysetBlocks := fun a b x 
   simp only at e1 e2 e
   exact ⟨by rw [e1, e2, e], h⟩
 
-theorem reads_slotBlocks : Reads (SlotFits · 32) slotBlocks := fun a b x y ha hb h => by
+theorem reads_slotBlocks {H : Comp} {Q : Asked} (nb : ¬ Clashes H Q) : Reads (fun x => SlotFits x 32 ∧ SlotIn H Q x) (slotBlocks H) := fun a b x y ha hb h => by
   obtain ⟨c, r⟩ := a
   obtain ⟨d, q⟩ := b
   cases r with
@@ -124,7 +143,7 @@ theorem reads_slotBlocks : Reads (SlotFits · 32) slotBlocks := fun a b x y ha h
     cases q with
     | none =>
       simp only [slotBlocks, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at h
-      have e := w_inj ha.1 hb.1 h.1
+      have e := w_inj ha.1.1 hb.1.1 h.1
       simp only at e
       exact ⟨by rw [e], h.2⟩
     | some q => simp only [slotBlocks, List.cons_append, List.cons.injEq, Dg.mk.injEq] at h; exact absurd h.1.1 (by decide)
@@ -132,30 +151,17 @@ theorem reads_slotBlocks : Reads (SlotFits · 32) slotBlocks := fun a b x y ha h
     cases q with
     | none => simp only [slotBlocks, List.cons_append, List.cons.injEq, Dg.mk.injEq] at h; exact absurd h.1.1 (by decide)
     | some q =>
-      obtain ⟨a1, a2, a3⟩ := ha.2 r rfl
-      obtain ⟨b1, b2, b3⟩ := hb.2 q rfl
-      simp only [slotBlocks, List.cons_append, List.cons.injEq, Dg.mk.injEq, true_and] at h
-      obtain ⟨⟨e0, e1, e2⟩, h₁⟩ := h
-      obtain ⟨e3, h₂⟩ := reads_keysetBlocks _ _ _ _ a3 b3 h₁
-      have e0 := w_inj ha.1 hb.1 e0
+      obtain ⟨a1, a2, a3⟩ := ha.1.2 r rfl
+      obtain ⟨b1, b2, b3⟩ := hb.1.2 q rfl
+      simp only [slotBlocks, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, true_and] at h
+      obtain ⟨⟨e0, e1, e2⟩, k, h₁⟩ := h
+      have e3 := (reads_keysetBlocks _ _ [] [] a3 b3 (by rw [chain_eq nb (ha.2 r rfl) (hb.2 q rfl) k])).1
+      have e0 := w_inj ha.1.1 hb.1.1 e0
       have e1 := w_inj a1 b1 e1
       have e2 := w_inj a2 b2 e2
       cases r; cases q
       simp only at e0 e1 e2 e3
-      exact ⟨by rw [e0, e1, e2, e3], h₂⟩
-
-theorem reads_stateBlocks : Reads (State.Fits · 32) stateBlocks := fun a b x y ha hb h => by
-  obtain ⟨k, ke, fe, f, sl⟩ := a
-  obtain ⟨k', ke', fe', g, sl'⟩ := b
-  simp only [stateBlocks, List.cons_append, List.append_assoc, List.cons.injEq, Dg.mk.injEq] at h
-  obtain ⟨⟨e1, e2, e3, e4⟩, h⟩ := h
-  obtain ⟨e5, h⟩ := reads_keysetBlocks _ _ _ _ ha.1 hb.1 h
-  obtain ⟨e6, h⟩ := reads_items reads_slotBlocks _ _ _ _ (w_inj ha.2.2.2.1 hb.2.2.2.1 e4) ha.2.2.2.2 hb.2.2.2.2 h
-  have e1 := w_inj ha.2.1 hb.2.1 e1
-  have e2 := w_inj ha.2.2.1 hb.2.2.1 e2
-  have e3 : f = g := by cases f <;> cases g <;> simp at e3 ⊢
-  simp only at e1 e2 e5 e6
-  exact ⟨by rw [e1, e2, e3, e5, e6], h⟩
+      exact ⟨by rw [e0, e1, e2, e3], h₁⟩
 
 theorem reads_guardianBlocks : Reads GuardianFits guardianBlocks := fun a b x y ha hb h => by
   cases a; cases b
@@ -199,18 +205,6 @@ theorem reads_formulasBlocks : ∀ (l m : List Formula) (x y : List Dg), l.lengt
     exact ⟨by rw [e, e'], h2⟩
 end
 
-theorem policyBlocks_inj {P P' : Policy} (hP : P.Fits 32) (hP' : P'.Fits 32) (h : policyBlocks P = policyBlocks P') : P = P' := by
-  obtain ⟨g, p, r, d⟩ := P
-  obtain ⟨g', p', r', d'⟩ := P'
-  simp only [policyBlocks, List.cons.injEq, Dg.mk.injEq, and_true] at h
-  obtain ⟨⟨e1, e2, e3⟩, h⟩ := h
-  obtain ⟨e4, h⟩ := reads_items reads_guardianBlocks _ _ _ _ (w_inj hP.1.1 hP'.1.1 e1) hP.1.2 hP'.1.2 h
-  obtain ⟨e5, h⟩ := reads_items reads_name _ _ _ _ (w_inj hP.2.1.1 hP'.2.1.1 e2) hP.2.1.2 hP'.2.1.2 h
-  obtain ⟨e6, -⟩ := reads_formulaBlocks r r' [] [] hP.2.2.1 hP'.2.2.1 (by simpa using h)
-  have e3 := w_inj hP.2.2.2 hP'.2.2.2 e3
-  simp only at e3 e4 e5
-  rw [e3, e4, e5, e6]
-
 /-- The account with the commitment `c` is the wallet with the policy `P` in the state `s`. -/
 structure Stands (H : Comp) (Q : Asked) (P : Policy) (s : State) (c : Dg) : Prop where
   policy : P.Fits 32
@@ -223,10 +217,35 @@ variable {H : Comp} {Q : Asked}
 
 /-- **A commitment is of one wallet**: one policy, and one state. -/
 theorem Stands.one (nb : ¬ Clashes H Q) {P P' : Policy} {s s' : State} {c : Dg} (h : Stands H Q P s c) (h' : Stands H Q P' s' c) : P = P' ∧ s = s' := by
-  have e := chain_eq nb h.asked.2.2 h'.asked.2.2 (h.is.symm.trans h'.is)
-  simp only [List.cons.injEq, and_true] at e
-  refine ⟨policyBlocks_inj h.policy h'.policy (chain_eq nb h.asked.1 h'.asked.1 e.1), ?_⟩
-  exact (reads_stateBlocks s s' [] [] h.state h'.state (by rw [chain_eq nb h.asked.2.1 h'.asked.2.1 e.2])).1
+  have e := chain_eq nb h.asked.all h'.asked.all (h.is.symm.trans h'.is)
+  simp only [walletBlocks, stateBlocks, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true] at e
+  obtain ⟨p, k, sl, e1, e2, e3, e4⟩ := e
+  have p := chain_eq nb h.asked.policy h'.asked.policy p
+  simp only [policyBlocks, List.cons.injEq, Dg.mk.injEq, and_true] at p
+  obtain ⟨pg, pp, pf, p1, p2, p3⟩ := p
+  constructor
+  · obtain ⟨g, po, f, d⟩ := P
+    obtain ⟨g', po', f', d'⟩ := P'
+    have a := h.policy
+    have b := h'.policy
+    have eg := (reads_items reads_guardianBlocks _ _ [] [] (w_inj a.1.1 b.1.1 p1) a.1.2 b.1.2 (by rw [chain_eq nb h.asked.guardians h'.asked.guardians pg])).1
+    have ep := (reads_items reads_name _ _ [] [] (w_inj a.2.1.1 b.2.1.1 p2) a.2.1.2 b.2.1.2 (by rw [chain_eq nb h.asked.posters h'.asked.posters pp])).1
+    have ef := (reads_formulaBlocks _ _ [] [] a.2.2.1 b.2.2.1 (by rw [chain_eq nb h.asked.recovery h'.asked.recovery pf])).1
+    have ed := w_inj a.2.2.2 b.2.2.2 p3
+    simp only at eg ep ef ed
+    rw [eg, ep, ef, ed]
+  · obtain ⟨ks, ke, fe, f, l⟩ := s
+    obtain ⟨ks', ke', fe', f', l'⟩ := s'
+    have a := h.state
+    have b := h'.state
+    have ek := (reads_keysetBlocks _ _ [] [] a.1 b.1 (by rw [chain_eq nb h.asked.keyset h'.asked.keyset k])).1
+    have es := (reads_items (reads_slotBlocks nb) _ _ [] [] (w_inj a.2.2.2.1 b.2.2.2.1 e4) (fun x m => ⟨a.2.2.2.2 x m, h.asked.requests x m⟩)
+      (fun x m => ⟨b.2.2.2.2 x m, h'.asked.requests x m⟩) (by rw [chain_eq nb h.asked.slots h'.asked.slots sl])).1
+    have e1 := w_inj a.2.1 b.2.1 e1
+    have e2 := w_inj a.2.2.1 b.2.2.1 e2
+    have e3 : f = f' := by cases f <;> cases f' <;> simp at e3 ⊢
+    simp only at ek es e1 e2
+    rw [ek, es, e1, e2, e3]
 
 /-- **An address is of one book and one first wallet.** -/
 theorem an_address_is_of_one_wallet (nb : ¬ Clashes H Q) {fd fd' : Bool} {X X' fl fl' c c' : Dg} {n n' : Word} (hq : ChainIn H Q Dg.zero (homeOf fd X fl c n))
@@ -255,28 +274,43 @@ theorem signedBytes_inj {x y : Dg} (h : signedBytes x = signedBytes y) : x = y :
 def Steps (H : Comp) (Q : Asked) (C : Checks) (slot : Nat) (msg : Bytes) (funds : Bool) (before after : Dg) : Prop :=
   ∃ (P : Policy) (s t : State) (m : Move) (ap : Approval), Stands H Q P s before ∧ makes C P slot msg funds s m ap = some t ∧ Stands H Q P t after
 
-/-- **What a proof of the wallets' book says of the digest `d`**: it is a leg's, by which the wallet of the commitment before makes a step to the one of the commitment after. -/
-def Shows (H : Comp) (Q : Asked) (C : Checks) (d : Dg) : Prop :=
+/-- `d` is the digest of a leg by which `R` holds, of its slot, what is signed of it, whether it moves anything, and the commitments before and after. -/
+def OfLeg (H : Comp) (Q : Asked) (R : Nat → Bytes → Bool → Dg → Dg → Prop) (d : Dg) : Prop :=
   ∃ (tx key com : Dg) (d0 a d1 : Word) (before vk inst : Dg) (nonce slot : Word), ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before vk inst nonce slot) ∧
-    d = chain H (legOf tx key com d0 a d1 before vk inst nonce slot) ∧ Steps H Q C slot.toNat (signedBytes d) (moving (deltasOf d0 a d1)) before com
+    d = chain H (legOf tx key com d0 a d1 before vk inst nonce slot) ∧ R slot.toNat (signedBytes d) (moving (deltasOf d0 a d1)) before com
+
+/-- **What can be proved with the wallets' book of the digest `d`**: it is a leg's, by which the wallet of the commitment before makes a step to the one of the commitment after. -/
+def Shows (H : Comp) (Q : Asked) (C : Checks) : Dg → Prop := OfLeg H Q (Steps H Q C)
+
+/-- **What a proof of the book says of `d`**: it is a leg's, and whatever wallet the commitment before is of makes a step in it to the commitment after. A proof opens of a wallet what the step asks for, and a
+commitment that is no wallet's is nobody's account. -/
+def Says (H : Comp) (Q : Asked) (C : Checks) : Dg → Prop :=
+  OfLeg H Q fun slot msg funds before after => ∀ (P : Policy) (s : State), Stands H Q P s before → ∃ (t : State) (m : Move) (ap : Approval), makes C P slot msg funds s m ap = some t ∧ Stands H Q P t after
 
 variable {M : Type}
 
 /-- Whoever has a finished check under `X` has what the book says. -/
-def BookSound (H : Comp) (Q : Asked) (C : Checks) (N : Native M) (X : Dg) : Prop := ∀ d, N.proves X d = true → Shows H Q C d
+def BookSound (H : Comp) (Q : Asked) (C : Checks) (N : Native M) (X : Dg) : Prop := ∀ d, N.proves X d = true → Says H Q C d
 
-/-- What the book says can be proved, and the proof checked. -/
+/-- What can be shown can be proved, and the proof checked. -/
 def BookMade (H : Comp) (Q : Asked) (C : Checks) (N : Native M) (X : Dg) : Prop := ∀ d, Shows H Q C d → N.proves X d = true
 
+/-- What can be shown is what the book says. -/
+theorem shows_says (nb : ¬ Clashes H Q) {C : Checks} {d : Dg} (h : Shows H Q C d) : Says H Q C d := by
+  obtain ⟨tx, key, com, d0, a, d1, before, vk, inst, nonce, slot, q, e, P, s, t, m, ap, st, mk, st'⟩ := h
+  refine ⟨tx, key, com, d0, a, d1, before, vk, inst, nonce, slot, q, e, fun P' s' other => ?_⟩
+  obtain ⟨rfl, rfl⟩ := st.one nb other
+  exact ⟨t, m, ap, mk, st'⟩
+
 open Classical in
-/-- L1 with finished checks, under `X`, of what the book says and of nothing else. -/
+/-- L1 with finished checks, under `X`, of what can be shown and of nothing else. -/
 noncomputable def sight (H : Comp) (Q : Asked) (C : Checks) (N : Native M) (X : Dg) : Native M :=
   { N with proves := fun x d => if x = X then decide (Shows H Q C d) else N.proves x d }
 
 /-- There is such an L1, whatever it saw under other keys: both premises are met together. -/
-theorem sight_is (C : Checks) (N : Native M) (X : Dg) : BookSound H Q C (sight H Q C N X) X ∧ BookMade H Q C (sight H Q C N X) X ∧
+theorem sight_is (nb : ¬ Clashes H Q) (C : Checks) (N : Native M) (X : Dg) : BookSound H Q C (sight H Q C N X) X ∧ BookMade H Q C (sight H Q C N X) X ∧
     ∀ x d, x ≠ X → (sight H Q C N X).proves x d = N.proves x d :=
-  ⟨fun d h => by simpa [sight] using h, fun d h => by simpa [sight] using h, fun x d ne => by simp [sight, ne]⟩
+  ⟨fun d h => shows_says nb (by simpa [sight] using h), fun d h => by simpa [sight] using h, fun x d ne => by simp [sight, ne]⟩
 
 variable {C : Checks} {N : Native M} {X vault : Dg}
 
@@ -357,17 +391,24 @@ theorem recovered_wallet_escapes_frozen_vault (nb : ¬ Clashes H Q) (made : Book
 
 /-! ## Nobody else -/
 
+/-- A receiver who hashed this leg and opened its old commitment can read
+the step of that wallet from what the book says about the leg digest. -/
+theorem says_step (nb : ¬ Clashes H Q) {tx key com : Dg} {d0 a d1 : Word} {before inst : Dg} {nonce slot : Word}
+    (hl : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before X inst nonce slot)) {P : Policy} {s : State} (stands : Stands H Q P s before)
+    (h : Says H Q C (chain H (legOf tx key com d0 a d1 before X inst nonce slot))) :
+    ∃ t m ap, makes C P slot.toNat (signedBytes (chain H (legOf tx key com d0 a d1 before X inst nonce slot))) (moving (deltasOf d0 a d1)) s m ap = some t ∧ Stands H Q P t com := by
+  obtain ⟨tx', key', com', d0', a', d1', before', vk', inst', nonce', slot', ql, e, says⟩ := h
+  have l := chain_eq nb hl ql e
+  simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at l
+  obtain ⟨rfl, rfl, rfl, ⟨rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩ := l
+  exact says P s stands
+
 /-- **What L1 is shown of a wallet's account is a step of that wallet.** The leg is one L1 hashed, live or out of the frozen vault, and the account stands at the wallet `P`, `s`. -/
 theorem a_leg_is_a_step (nb : ¬ Clashes H Q) (book : BookSound H Q C N X) {tx key com : Dg} {d0 a d1 : Word} {before inst : Dg} {nonce slot : Word}
     (hl : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before X inst nonce slot)) {P : Policy} {s : State} (stands : Stands H Q P s before)
     (h : N.proves X (chain H (legOf tx key com d0 a d1 before X inst nonce slot)) = true) :
-    ∃ t m ap, makes C P slot.toNat (signedBytes (chain H (legOf tx key com d0 a d1 before X inst nonce slot))) (moving (deltasOf d0 a d1)) s m ap = some t ∧ Stands H Q P t com := by
-  obtain ⟨tx', key', com', d0', a', d1', before', vk', inst', nonce', slot', ql, e, P', s', t, m, ap, st, mk, st'⟩ := book _ h
-  have l := chain_eq nb hl ql e
-  simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at l
-  obtain ⟨rfl, rfl, rfl, ⟨rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl⟩ := l
-  obtain ⟨rfl, rfl⟩ := stands.one nb st
-  exact ⟨t, m, ap, mk, st'⟩
+    ∃ t m ap, makes C P slot.toNat (signedBytes (chain H (legOf tx key com d0 a d1 before X inst nonce slot))) (moving (deltasOf d0 a d1)) s m ap = some t ∧ Stands H Q P t com :=
+  says_step nb hl stands (book _ h)
 
 /-- Of a message with the signatures of no device but those at the places `held`, and those fewer than `need`, no approval is a quorum. -/
 theorem no_quorum {ks : Keyset} {msg : Bytes} {need : Nat} {held : List Nat} (few : held.length < need)
@@ -476,8 +517,8 @@ private def rustState : State := ⟨⟨[List.replicate 32 1, List.replicate 32 2
 
 private def rustNext : Option State := next ⟨fun _ _ _ => false, keccakNum⟩ rustPolicy 5 rustState (.post 1 ⟨[List.replicate 32 4], 1, 1⟩)
 
-#guard commit rustComp rustPolicy rustState == ⟨0xcfbc624a3e6f5049#64, 0xfd44a9fd2a08aa77#64, 0x46838d5c1293a409#64, 0xc8fc3dd02dba4266#64⟩
-#guard rustNext.map (commit rustComp rustPolicy) == some ⟨0x06a98c88f39da69b#64, 0x0eaf2e4d757cb28e#64, 0x7bf94f848d70a272#64, 0xcba1d3583aa8d4ca#64⟩
+#guard commit rustComp rustPolicy rustState == ⟨0xa8c4524dca569dd7#64, 0xb07f474d90be8663#64, 0x4bc09b7af2a15596#64, 0x473a5a0dcfc6bda0#64⟩
+#guard rustNext.map (commit rustComp rustPolicy) == some ⟨0x58b02d76e2503628#64, 0x1e5915f3e2bf7ff0#64, 0xe452ae034e4f783d#64, 0x9334931376c55cd7#64⟩
 #guard dgB (deviceName (List.replicate 1952 5)) == ⟨0x93e8ae02f02c4c2c#64, 0x367a3661e68c1348#64, 0xcfc67f6a52d332b6#64, 0x886f220164f438c7#64⟩
 
 end Words
@@ -526,6 +567,6 @@ theorem toys_fit : alone.Fits 32 ∧ three.Fits 32 ∧ guarded.Fits 32 ∧ lost.
 end Teeth
 
 #assert_std_axioms Stands.one an_address_is_of_one_wallet signedBytes_inj sight_is quorum_steps guardians_step mldsa_wallet_escapes_frozen_vault_zero_l1_change recovered_wallet_escapes_frozen_vault
-  a_leg_is_a_step no_quorum mldsa_wallet_no_quorum_pays_nothing no_quorum_no_exit frozen_pays_nothing alone_stays opened_iff unsigned_iff tooth_two_of_three tooth_recovered_pays toys_fit
+  says_step a_leg_is_a_step no_quorum mldsa_wallet_no_quorum_pays_nothing no_quorum_no_exit frozen_pays_nothing alone_stays opened_iff unsigned_iff tooth_two_of_three tooth_recovered_pays toys_fit
 
 end PanZk.Bushel.PqQuorumWallet

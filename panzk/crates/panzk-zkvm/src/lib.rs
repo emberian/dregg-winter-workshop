@@ -57,6 +57,8 @@ pub mod lair;
 pub mod layerless_bridge;
 #[cfg(feature = "full")]
 pub mod layerless_spine;
+#[cfg(feature = "full")]
+pub mod mldsa_book;
 pub mod mmr;
 pub mod pancake_weld;
 #[cfg(feature = "full")]

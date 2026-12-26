@@ -82,7 +82,7 @@ solana-squared deposit --manifest network.toml --payer-key solana.json --to <you
 
 The lamports wait in the vault's queue until a batch takes them in. **Make the account first**, and check the address: nobody has the key of an account that a deposit makes.
 
-**Several devices for one account.** A quorum of ML-DSA-65 device keys, with guardians who can replace lost ones, is an account of a network that settles by a quorum (`solana_squared::pq_wallet`). It has no way out of a frozen vault today. The kind that has one, `WalletBook`, is proved in Lean (`mldsa_wallet_escapes_frozen_vault_zero_l1_change`), and the program that proves its moves is not made yet. Until it is, a treasury of devices should not be the only holder of anything here.
+**Several devices for one account.** On a network that settles by quorum, several ML-DSA-65 devices can share a wallet and guardians can replace lost devices. **No command takes this wallet out of a frozen vault.** The [WalletBook program](architecture.md) can check a recovery and a payment in the VM. That path requires moving the wallet under the book's key while batches still settle. Keep another way to reach your funds.
 
 **From Ethereum, without SOL.** You would lock ETH in an escrow with one transaction. A solver makes your deposit on Solana and is paid the ETH, and your wallet moves what arrived into a private note. **This cannot be used.** No escrow is deployed on Ethereum or Base, there is no solver, and the escrow's gate has no verifier that knows finality on Solana. [Orders from Ethereum](ethereum-orders.md) has the contract and what is proved of it.
 

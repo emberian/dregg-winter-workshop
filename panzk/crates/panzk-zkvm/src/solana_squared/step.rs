@@ -46,6 +46,7 @@ mod keys;
 pub mod l1;
 pub mod l1_claims;
 pub mod l1_floor;
+pub mod l1_wallet;
 pub mod last_wire;
 pub mod orders;
 mod replay;
