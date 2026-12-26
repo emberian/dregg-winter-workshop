@@ -26,7 +26,6 @@ premise never established	PanZk.Bushel.IConfluent.Lists	meant: any list enumerat
 premise never established	PanZk.Bushel.IdealVat.HonestWatcherWithin	trust: an honest watcher refutes every false pending claim before its deadline
 premise never established	PanZk.Bushel.MerkleCollisionIn	trust: located collision of leaf or node among the blocks hashed
 premise never established	PanZk.Bushel.MixedJoint.ValidJoint	run: the joint balances per asset and every leg's opening checks
-premise never established	PanZk.Bushel.Pool5CellBridge.CellBalanceAccounting	to prove: per spec, from its step function and chosen balance map
 premise never established	PanZk.Bushel.Pool5CellBridge.EncodesPoolPortFlow	run: the delta vector equals the port's note sums per asset; decidable
 premise never established	PanZk.Bushel.Pool5CellBridge.Pool5CellValuePort.Valid	run: what the port's checks decide: conservation, roots, spends, fresh outputs, bus commit
 premise never established	PanZk.Bushel.PqQuorumWallet.OutIn	run: L1 hashed the blocks of the wallet's exit leg
