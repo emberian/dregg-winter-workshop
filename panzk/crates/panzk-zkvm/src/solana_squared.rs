@@ -37,6 +37,8 @@
 //!   saying which, and one act a credential a scope (`CredentialGate.lean`);
 //! * `devnet` and `lifecycle` (feature `devnet`): the L1 vault in LiteSVM, and an instance's life against it, for the
 //!   `solana_squared` program;
+//! * [`focil`]: what the seats have seen for a batch, and which batches they sign for it: a leader leaves out nothing that there is room for
+//!   (`FocilInclusionList.lean`);
 //! * [`blind_seq`]: orders sealed to a round of the committee, ordered as ciphertexts and opened by the batch it locks
 //!   (`BlindSequencing.lean`);
 //! * [`slot_encrypt`]: orders sealed to the whole committee under one short lattice ciphertext, opened by the keys
@@ -78,6 +80,7 @@ pub mod flow_curve;
 pub mod flow_handover;
 pub mod flow_keeper;
 pub mod flow_settle;
+pub mod focil;
 #[cfg(test)]
 mod refusals;
 pub mod gate;

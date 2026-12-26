@@ -1051,25 +1051,27 @@ impl SoonTable {
             }
         }
 
-        // Also catch revoked-membrane entries in future buckets so O(1) revocation propagates cleanly.
-        let future_revoked: Vec<(SoonId, MembraneId)> = self
-            .entries
+        // A dependency can already be broken when its dependent is allocated.
+        // Seed those cascades too, with membrane revocation taking precedence.
+        let newly_broken: Vec<(SoonId, BrokenReason)> = self.entries
             .iter()
             .filter_map(|(&sid, e)| {
-                if matches!(e.state, SoonState::Narrowing { .. }) {
-                    e.membrane_stack
-                        .iter()
-                        .copied()
-                        .find(|&m| !registry.is_live(m))
-                        .map(|m| (sid, m))
-                } else {
-                    None
+                if !matches!(e.state, SoonState::Narrowing { .. }) {
+                    return None;
                 }
+                if let Some(&m) = e.membrane_stack.iter()
+                    .find(|&&m| !registry.is_live(m))
+                {
+                    return Some((sid, BrokenReason::MembraneRevoked(m)));
+                }
+                e.dependencies.iter()
+                    .find(|&dep| self.entries.get(dep).is_some_and(Soonvar::is_broken))
+                    .map(|&dep| (sid, BrokenReason::UpstreamBroken(dep)))
             })
             .collect();
-        for (sid, m) in future_revoked {
+
+        for (sid, reason) in newly_broken {
             if let Some(entry) = self.entries.get_mut(&sid) {
-                let reason = BrokenReason::MembraneRevoked(m);
                 entry.state = SoonState::Broken(reason.clone());
                 broken_now.push((sid, reason));
                 roots_to_cascade.push(sid);
