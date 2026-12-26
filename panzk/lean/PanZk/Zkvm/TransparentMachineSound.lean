@@ -98,6 +98,10 @@ theorem extAt_alone (S : Streams) (s off : Nat) (heap : Heap) (t : Nat) (h0 : S 
   rw [extAt_bin192, h0, h1, h2]
   rfl
 
+-- Keep the checker and the heap equations in the same form for arithmetic.
+private theorem listView_num (D : List (BitVec 64)) : (listView D).num = num D := rfl
+private theorem listView_originOf (D : List (BitVec 64)) : (listView D).originOf = originOf D := rfl
+
 theorem load_said (H : Holds heap main D) (al : Array (Option Nat)) (packs : Array Nat)
     (HP : ∀ p off : Nat, packs[p]? = some off → ∀ e < 3,
       word heap (2 * main + (num D 16 + 3 * p) + e) = streamsOf heap main D al 5 (off + e))
@@ -106,7 +110,7 @@ theorem load_said (H : Holds heap main D) (al : Array (Option Nat)) (packs : Arr
   unfold loadVal
   cases l with
   | const c =>
-    simp only [loadIs, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+    simp only [loadIs, DescriptorView.loadIs, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
     obtain ⟨⟨h1, h2⟩, h3⟩ := h
     rw [h1, ite_eq_right (by decide)]
     show _ = c
@@ -117,8 +121,8 @@ theorem load_said (H : Holds heap main D) (al : Array (Option Nat)) (packs : Arr
     exact (H _ (by omega)).symm
   | word s off =>
     show _ = extAt (streamsOf heap main D al) s off
-    unfold loadIs at h
-    dsimp only at h
+    unfold loadIs DescriptorView.loadIs at h
+    dsimp only [listView_originOf, listView_num] at h
     by_cases h4 : s < 4
     · rw [ite_eq_left h4] at h
       simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h
@@ -170,7 +174,7 @@ theorem load_said (H : Holds heap main D) (al : Array (Option Nat)) (packs : Arr
 
 theorem entry_said (H : Holds heap main D) (rec_ i : Nat) (h : 2 * rec_ + i < D.length) :
     entry heap (main + rec_) i = num D (2 * rec_ + i) := by
-  unfold entry num
+  unfold entry num DescriptorView.num
   rw [show 2 * (main + rec_) + i = 2 * main + (2 * rec_ + i) by omega, H _ h]
 
 theorem all_zipIdx {α : Type} (p : α × Nat → Bool) (l : List α) (h : l.zipIdx.all p = true) (j : Nat) (x : α) (hx : l[j]? = some x) :
@@ -183,8 +187,8 @@ theorem rec_said (H : Holds heap main D) (rec_ : Nat) (h : recIs D rec_ = true) 
     (∀ i < 6, entry heap (main + rec_) i = num D (2 * rec_ + i)) ∧ num D (2 * rec_ + 0) < num D (2 * rec_ + 1) ∧
       (∀ i < 6, num D (2 * rec_ + i) < 274877906944) ∧ 2 * num D (2 * rec_ + 1) ≤ D.length ∧ 2 * num D (2 * rec_ + 3) ≤ D.length ∧
       2 * num D (2 * rec_ + 5) ≤ D.length ∧ SegFits heap (main + rec_) := by
-  unfold recIs at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
+  unfold recIs DescriptorView.recIs at h
+  simp only [listView_num, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
   obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h
   have p38 : (2 : Nat) ^ 38 = 274877906944 := by decide
   have p40 : (2 : Nat) ^ 40 = 1099511627776 := by decide
@@ -197,7 +201,7 @@ theorem rec_said (H : Holds heap main D) (rec_ : Nat) (h : recIs D rec_ = true) 
 theorem ties_said (H : Holds heap main D) (rec_ : Nat) (ts : List (Nat × Option Nat)) (h : tiesIs D rec_ ts = true) (file : Nat)
     (SH : SegHolds heap main (main + rec_) file) : ∀ T ∈ ts, word heap (2 * main + T.1) =
       match T.2 with | some a => word heap (2 * main + a) | none => 0#64 := by
-  unfold tiesIs at h
+  unfold tiesIs DescriptorView.tiesIs at h
   dsimp only at h
   rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true] at h
   obtain ⟨⟨⟨⟨hr, -⟩, -⟩, hl⟩, ht⟩ := h
@@ -237,8 +241,8 @@ theorem seg_said (H : Holds heap main D) (al : Array (Option Nat)) (packs : Arra
       ∀ file, (∀ p off : Nat, packs[p]? = some off → ∀ e < 3,
           word heap (2 * main + (num D 16 + 3 * p) + e) = streamsOf heap main D al 5 (off + e)) →
         SegHolds heap main (main + rec_) file → s.Holds (streamsOf heap main D al) (fileAt heap file) := by
-  unfold segIs at h
-  dsimp only at h
+  unfold segIs DescriptorView.segIs at h
+  dsimp only [listView_num, listView_originOf] at h
   rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true] at h
   obtain ⟨⟨⟨⟨⟨hr, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩ := h
   simp only [beq_iff_eq] at h7 h9 h10
@@ -434,8 +438,8 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
     rw [readBy_length] at hi
     exact (readBy_getD _ _ _ hi).symm
   -- What the descriptor says.
-  unfold describes at hD
-  dsimp only at hD
+  unfold describes DescriptorView.describes at hD
+  dsimp only [listView_num] at hD
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true, List.mem_range, Bool.or_eq_true] at hD
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨-, hlen⟩, hl0⟩, hsm⟩, h23⟩, h3l⟩, hcallsD⟩, h16⟩, hsp0⟩, hspl⟩, ⟨⟨hds1, hds2⟩, hds3⟩⟩, hdom⟩, hlanes⟩, hcev⟩, hal3⟩, h7⟩, h8⟩, hrm⟩, hties⟩, hsegs⟩ := hD
   have p38 : (2 : Nat) ^ 38 = 274877906944 := by decide
@@ -443,7 +447,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
   rw [p38] at hlen hrm hsm hds3
   have small : ∀ i, 0 < i → i < 18 → num D i < 274877906944 := fun i h0 hi => (hsm i hi).resolve_left (by omega)
   have hd : ∀ i, 0 < i → i < 32 → word E.heap (2 * main + i) = BitVec.ofNat 64 (num D i) := fun i _ hi => by
-    rw [H i (by omega)]; unfold num; rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    rw [H i (by omega)]; unfold num DescriptorView.num; rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
   have n2 := small 2 (by omega) (by omega); have n3 := small 3 (by omega) (by omega); have n4 := small 4 (by omega) (by omega)
   have n5 := small 5 (by omega) (by omega); have n6 := small 6 (by omega) (by omega); have n7 := small 7 (by omega) (by omega)
   have n8 := small 8 (by omega) (by omega); have n9 := small 9 (by omega) (by omega); have n11 := small 11 (by omega) (by omega)
@@ -465,8 +469,8 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
     have := hsegs (s, j) (by rw [List.mem_zipIdx_iff_getElem?]; exact hs)
     rwa [show num D 6 + 4 * (j + 1) = num D 6 + 4 + 4 * j by omega] at this
   have htr := hties
-  unfold tiesIs at htr
-  dsimp only at htr
+  unfold DescriptorView.tiesIs at htr
+  dsimp only [listView_num] at htr
   rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true] at htr
   obtain ⟨⟨⟨⟨tr, t23⟩, t01⟩, -⟩, -⟩ := htr
   have t23 : num D (2 * num D 6 + 2) = num D (2 * num D 6 + 3) := by simpa using t23
@@ -491,7 +495,7 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
   have HP : ∀ p off : Nat, (packsOf c.aliases).toArray[p]? = some off → ∀ e < 3,
       word E.heap (2 * main + (num D 16 + 3 * p) + e) = streamsOf E.heap main D c.aliases.toArray 5 (off + e) := fun p off hp e he => by
     have := tie (num D 16 + 3 * p + e, (c.aliases.toArray.getD (off + e) none).map (num D 13 + ·)) (by
-      unfold tiesOf
+      unfold tiesWith
       refine List.mem_append_left _ (List.mem_append_left _ (List.mem_flatMap.mpr ⟨(off, p), ?_, List.mem_map.mpr ⟨e, List.mem_range.mpr he, rfl⟩⟩))
       rw [List.mem_zipIdx_iff_getElem?]; simpa using hp)
     dsimp only at this
@@ -554,14 +558,14 @@ theorem machine_sound (b : SemBook) (hb : IsMachine b) (heap : Heap) (dom : UInt
     | none => rfl
     | some a => exact (streams_lt _ _ _ _ 3 a (by decide)).symm
   · have := tie (num D 4 + i, some (num D 4 + w)) (by
-      unfold tiesOf
+      unfold tiesWith
       exact List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨(i, w), hw, rfl⟩)))
     dsimp only at this
     rw [streams_lt _ _ _ _ 0 _ (by decide), streams_lt _ _ _ _ 0 _ (by decide)]
     show word E.heap (2 * main + num D 4 + i) = word E.heap (2 * main + num D 4 + w)
     rw [Nat.add_assoc, Nat.add_assoc, this]
   · have := tie (2 * num D 9 + 4 + j, some (num D 4 + i)) (by
-      unfold tiesOf
+      unfold tiesWith
       refine List.mem_append_right _ (List.mem_map.mpr ⟨(i, j), ?_, rfl⟩)
       rw [List.mem_zipIdx_iff_getElem?]; exact hj)
     dsimp only at this
