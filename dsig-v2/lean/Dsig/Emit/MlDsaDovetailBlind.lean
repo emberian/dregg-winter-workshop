@@ -3,6 +3,8 @@ import Dsig.Emit.MlDsa65DovetailArith
 import Dsig.Emit.MlDsa.Shake
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
+import Dsig.Piop.TwistNodes
+import Dsig.Piop.Ext5Inv
 
 /-! # The challenge of an ML-DSA-65 signature kept in committed cells
 
@@ -25,7 +27,7 @@ candidate `m` (`cand`), and the first block has 128 candidates.
   nonzero coefficient, and its sign. `stepRead`, `slotRead`: whether a later step moved the value
   on, and `stepNeg`, `slotNeg` the sign of one that stayed.
 
-**The constraints** (`Cells.Ok`) are the ones the prover's opening checks: every cell is a bit (or
+**The exact constraints** (`Cells.ExactCellConstraints`) are the intended integer equations: every cell is a bit (or
 an 8-bit word of bits), linear identities over the integers, and products of at most three linear
 forms that vanish (the gates, written here as the integer products). `nz_def` and `neg_def` are
 identities of 256-vectors; the opening checks them at a random point of their multilinear
@@ -37,9 +39,12 @@ takes at most one live write away, also at `j_k`, so the number of live writes a
 never falls; `nz` is that number at the end and is a bit. So at no time are two writes live at one
 coefficient, and a step that skipped the live write at `j_k`, or read a stale one, would leave two.
 
-* `blindChallengeCell_sound`: `Ok` forces `(nz, neg)` to be `SampleInBall` of the stream.
+* `blindChallengeCell_sound`: `ExactCellConstraints` forces `(nz, neg)` to be `SampleInBall` of the stream.
 * `blindChallenge_weight`: 49 of the `nz` are set.
-* `blind_record_sound`: `record_sound` with the challenge read from the cells.
+* `trace_sound` recovers every accepted candidate by stream position and rank.
+* `blind_record_sound` starts after binding the two linear openings, with the gate
+  sum-check transcript. It separates the sampled checks from the exact equations and names
+  the possible challenge collisions. The PCS, hash binding and Fiat-Shamir analysis are external.
 * `blindLinearModule_iff`: the challenge's term of the module equation as a linear form in the
   cells, with the quotient a committed word.
 -/
@@ -94,33 +99,16 @@ def live (m : Nat) : Int := (sumZ cands fun i => (w.fin i : Int)) - sumZ m fun i
 def j (k : Nat) : Int :=
   (sumZ 16 fun a => 16 * (a : Int) * w.jHi k a) + sumZ 16 fun b => (b : Int) * w.jLo k b
 
-/-- What the opening checks of the cells for the stream `s`. -/
-structure Ok (s : List UInt8) : Prop where
-  -- rejection
+/-- Range guarantees from the bit commitment and the eight-bit gap encoding. -/
+structure BitRanges : Prop where
   acc_bit : ∀ m, m < cands → w.acc m ≤ 1
   fin_bit : ∀ m, m < cands → w.fin m ≤ 1
   rej_bit : ∀ m, m < cands → w.rej m ≤ 1
   gap_lt : ∀ m, m < cands → w.gap m < 256
-  fin_one : (sumZ cands fun i => (w.fin i : Int)) = 1
-  acc_total : (sumZ cands fun i => (w.acc i : Int)) = tau
-  fin_gate : ∀ m, m < cands → (w.fin m : Int) * (1 - w.acc m) = 0
-  rej_def : ∀ m, m < cands → (w.rej m : Int) + w.acc m = w.live m
-  gap_def : ∀ m, m < cands →
-    (cand s m : Int) - (w.count m + w.live m - 1) - 208 + 256 * (1 - (w.rej m : Int)) = w.gap m
-  -- where a step reads
   posHi_bit : ∀ k u, k < tau → u < 16 → w.posHi k u ≤ 1
   posLo_bit : ∀ k v, k < tau → v < 8 → w.posLo k v ≤ 1
-  posHi_one : ∀ k, k < tau → (sumZ 16 fun u => (w.posHi k u : Int)) = 1
-  posLo_one : ∀ k, k < tau → (sumZ 8 fun v => (w.posLo k v : Int)) = 1
   jHi_bit : ∀ k a, k < tau → a < 16 → w.jHi k a ≤ 1
   jLo_bit : ∀ k b, k < tau → b < 16 → w.jLo k b ≤ 1
-  jHi_one : ∀ k, k < tau → (sumZ 16 fun a => (w.jHi k a : Int)) = 1
-  jLo_one : ∀ k, k < tau → (sumZ 16 fun b => (w.jLo k b : Int)) = 1
-  pos_gate : ∀ k u v, k < tau → u < 16 → v < 8 →
-    (w.posHi k u : Int) * w.posLo k v *
-      ((w.j k - cand s (8 * u + v)) + 256 * (1 - (w.acc (8 * u + v) : Int)) +
-        512 * (w.count (8 * u + v) - k)) = 0
-  -- what a step moves
   rdStep_bit : ∀ k' k, k' < k → k < tau → w.rdStep k' k ≤ 1
   rdSlot_bit : ∀ l k, l < k → k < tau → w.rdSlot l k ≤ 1
   moved_bit : ∀ k, k < tau → w.moved k ≤ 1
@@ -129,6 +117,27 @@ structure Ok (s : List UInt8) : Prop where
   slotRead_bit : ∀ k, k < tau → w.slotRead k ≤ 1
   stepNeg_bit : ∀ k, k < tau → w.stepNeg k ≤ 1
   slotNeg_bit : ∀ k, k < tau → w.slotNeg k ≤ 1
+  nz_bit : ∀ x, x < 256 → w.nz x ≤ 1
+  neg_bit : ∀ x, x < 256 → w.neg x ≤ 1
+
+/-- Exact integer equations extracted from the sampled checks below. -/
+structure ExactCellConstraints (s : List UInt8) : Prop extends w.BitRanges where
+  fin_one : (sumZ cands fun i => (w.fin i : Int)) = 1
+  acc_total : (sumZ cands fun i => (w.acc i : Int)) = tau
+  fin_gate : ∀ m, m < cands → (w.fin m : Int) * (1 - w.acc m) = 0
+  rej_def : ∀ m, m < cands → (w.rej m : Int) + w.acc m = w.live m
+  gap_def : ∀ m, m < cands →
+    (cand s m : Int) - (w.count m + w.live m - 1) - 208 + 256 * (1 - (w.rej m : Int)) = w.gap m
+  -- where a step reads
+  posHi_one : ∀ k, k < tau → (sumZ 16 fun u => (w.posHi k u : Int)) = 1
+  posLo_one : ∀ k, k < tau → (sumZ 8 fun v => (w.posLo k v : Int)) = 1
+  jHi_one : ∀ k, k < tau → (sumZ 16 fun a => (w.jHi k a : Int)) = 1
+  jLo_one : ∀ k, k < tau → (sumZ 16 fun b => (w.jLo k b : Int)) = 1
+  pos_gate : ∀ k u v, k < tau → u < 16 → v < 8 →
+    (w.posHi k u : Int) * w.posLo k v *
+      ((w.j k - cand s (8 * u + v)) + 256 * (1 - (w.acc (8 * u + v) : Int)) +
+        512 * (w.count (8 * u + v) - k)) = 0
+  -- what a step moves
   rdStep_gate : ∀ k' k, k' < k → k < tau →
     (w.rdStep k' k : Int) * ((w.j k - w.j k') + 256 * ((w.movedNeg k : Int) - sgn s k')) = 0
   rdSlot_gate : ∀ l k, l < k → k < tau →
@@ -144,8 +153,6 @@ structure Ok (s : List UInt8) : Prop where
   stepNeg_gate : ∀ k, k < tau → (1 - (w.stepRead k : Int)) * sgn s k = w.stepNeg k
   slotNeg_gate : ∀ l, l < tau → (1 - (w.slotRead l : Int)) * w.movedNeg l = w.slotNeg l
   -- the coefficients
-  nz_bit : ∀ x, x < 256 → w.nz x ≤ 1
-  neg_bit : ∀ x, x < 256 → w.neg x ≤ 1
   nz_def : ∀ x, x < 256 → (w.nz x : Int) =
     (sumZ tau fun k => (1 - (w.stepRead k : Int)) * (w.jHi k (x / 16) * w.jLo k (x % 16))) +
       (if 207 ≤ x then (w.moved (x - 207) : Int) - w.slotRead (x - 207) else 0)
@@ -324,7 +331,7 @@ private theorem cand_lt (s : List UInt8) (m : Nat) : cand s m < 256 := by
 private theorem sgn_le_one (s : List UInt8) (k : Nat) : sgn s k ≤ 1 := by
   unfold sgn; split <;> omega
 
-private theorem j_spec {s : List UInt8} {w : Cells} (h : w.Ok s) {k : Nat} (hk : k < tau) :
+private theorem j_spec {s : List UInt8} {w : Cells} (h : w.ExactCellConstraints s) {k : Nat} (hk : k < tau) :
     ∃ a b, a < 16 ∧ b < 16 ∧
       w.jHi k a = 1 ∧ (∀ a', a' < 16 → a' ≠ a → w.jHi k a' = 0) ∧
       w.jLo k b = 1 ∧ (∀ b', b' < 16 → b' ≠ b → w.jLo k b' = 0) ∧
@@ -341,7 +348,7 @@ private theorem j_spec {s : List UInt8} {w : Cells} (h : w.Ok s) {k : Nat} (hk :
   push_cast
   omega
 
-private theorem jMask_eq {s : List UInt8} {w : Cells} (h : w.Ok s) {k : Nat} (hk : k < tau)
+private theorem jMask_eq {s : List UInt8} {w : Cells} (h : w.ExactCellConstraints s) {k : Nat} (hk : k < tau)
     {jNat : Nat} (hj : w.j k = (jNat : Int)) {x : Nat} (hx : x < 256) :
     ((w.jHi k (x / 16) : Int) * (w.jLo k (x % 16) : Int)) = if x = jNat then 1 else 0 := by
   obtain ⟨a, b, ha, hb, hja, hja0, hjb, hjb0, hjk⟩ := j_spec h hk
@@ -410,8 +417,15 @@ private theorem poly_ext {a b : Poly} (ha : a.size = 256) (hb : b.size = 256)
 
 /-- The rejection cells and the read positions: the loop of Algorithm 29 over the stream accepts 49
     candidates among the first 128, the `k`-th of them is `j k`, and `j k ≤ 207 + k`. -/
-theorem trace_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w : Cells) (h : w.Ok s) :
+theorem trace_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w : Cells) (h : w.ExactCellConstraints s) :
     ∃ jv : Nat → Nat, (∀ k, k < tau → w.j k = (jv k : Int) ∧ jv k ≤ 207 + k) ∧
+      (∀ k, k < tau → ∃ m, m < cands ∧ w.acc m = 1 ∧ w.count m = k ∧ cand s m = jv k) ∧
+      (∀ m, m < cands →
+        (w.acc m = 1 ↔ w.count m < (tau : Int) ∧ (cand s m : Int) ≤ 207 + w.count m)) ∧
+      (∀ m, m ≤ cands →
+        ((s.drop 8).take m).foldl (fun st b => sibStep (byteBit s) st b.toNat)
+          ⟨256 - tau, tab fun _ => 0⟩ =
+          ⟨207 + (w.count m).toNat, fySeq s jv (w.count m).toNat⟩) ∧
       (s.drop 8).foldl (fun st b => sibStep (byteBit s) st b.toNat) ⟨256 - tau, tab fun _ => 0⟩ =
         ⟨256, fySeq s jv tau⟩ := by
   -- Locate the unique finishing candidate `mFin < cands`.
@@ -577,7 +591,31 @@ theorem trace_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w : Cells) (h : 
           change cnt m + w.acc m = tau; omega
         rw [hcm_eq, hstep]
         exact sibStep_done (byteBit s) (fySeq s jv tau) (cand s m)
-  refine ⟨jv, hj_bound, ?_⟩
+  refine ⟨jv, hj_bound, ?_, ?_, ?_, ?_⟩
+  · intro k hk
+    obtain ⟨m, hm, ha, hc, hj⟩ := hpos_dec k hk
+    exact ⟨m, hm, ha, (hcnt_cast m).symm.trans (congrArg Int.ofNat hc), hj⟩
+  · intro m hm
+    rw [← hcnt_cast m]
+    by_cases hle : m ≤ mFin
+    · have hcm : cnt m ≤ cnt mFin := sumN_mono hle
+      have hb := h.acc_bit m hm
+      constructor
+      · intro ha
+        have := hgap_acc m hle ha
+        unfold tau at *
+        omega
+      · intro htest
+        by_cases ha : w.acc m = 1
+        · exact ha
+        · have := hgap_rej m hle (by omega)
+          omega
+    · have := hcnt_after m (by omega) (by omega)
+      have := hacc_after m (by omega) hm
+      omega
+  · intro m hm
+    rw [← hcnt_cast m, Int.toNat_natCast]
+    exact hloop m hm
   rw [← List.take_append_drop cands (s.drop 8), List.foldl_append, hloop cands (Nat.le_refl _),
     hcnt_cands]
   exact foldl_sibStep_done (byteBit s) (fySeq s jv tau) ((s.drop 8).drop cands)
@@ -618,12 +656,12 @@ private theorem slotReadAt_succ (w : Cells) (t l : Nat) (h : l < t) :
     slotReadAt w (t + 1) l = slotReadAt w t l + (w.rdSlot l t : Int) := by
   simp only [slotReadAt, sumZ, ite_eq_left h]
 
-private theorem stepReadAt_le_stepRead {s : List UInt8} {w : Cells} (h : w.Ok s) {t k' : Nat}
+private theorem stepReadAt_le_stepRead {s : List UInt8} {w : Cells} (h : w.ExactCellConstraints s) {t k' : Nat}
     (ht : t ≤ tau) (hk' : k' < tau) : stepReadAt w t k' ≤ (w.stepRead k' : Int) := by
   rw [h.stepRead_def k' hk']
   exact sumZ_mono ht fun k _ => by split <;> omega
 
-private theorem slotReadAt_le_slotRead {s : List UInt8} {w : Cells} (h : w.Ok s) {t l : Nat}
+private theorem slotReadAt_le_slotRead {s : List UInt8} {w : Cells} (h : w.ExactCellConstraints s) {t l : Nat}
     (ht : t ≤ tau) (hl : l < tau) : slotReadAt w t l ≤ (w.slotRead l : Int) := by
   rw [h.slotRead_def l hl]
   exact sumZ_mono ht fun k _ => by split <;> omega
@@ -635,7 +673,7 @@ private theorem slotReadAt_nonneg (w : Cells) (t l : Nat) : 0 ≤ slotReadAt w t
   sumZ_nonneg fun k _ => by split <;> omega
 
 /-- The cells of the moves: after the 49 steps the polynomial is the one `nz` and `neg` hold. -/
-theorem core_sound (s : List UInt8) (w : Cells) (h : w.Ok s) (jv : Nat → Nat)
+theorem core_sound (s : List UInt8) (w : Cells) (h : w.ExactCellConstraints s) (jv : Nat → Nat)
     (hj : ∀ k, k < tau → w.j k = (jv k : Int) ∧ jv k ≤ 207 + k) :
     (∀ x, x < 256 → (fySeq s jv tau).getD x 0 = coef (w.nz x) (w.neg x)) ∧
       ∀ x, x < 256 → w.neg x ≤ w.nz x := by
@@ -1155,9 +1193,9 @@ theorem core_sound (s : List UInt8) (w : Cells) (h : w.Ok s) (jv : Nat → Nat)
     omega
 
 /-- **The cells hold `SampleInBall` of the stream.** -/
-theorem blindChallengeCell_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w : Cells) (h : w.Ok s) :
+theorem blindChallengeCell_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w : Cells) (h : w.ExactCellConstraints s) :
     sibOf s = some w.challenge ∧ ∀ x, x < 256 → w.neg x ≤ w.nz x ∧ w.nz x ≤ 1 := by
-  obtain ⟨jv, hj, hfold⟩ := trace_sound s hlen w h
+  obtain ⟨jv, hj, -, -, -, hfold⟩ := trace_sound s hlen w h
   obtain ⟨hcoef, hneg⟩ := core_sound s w h jv hj
   refine ⟨?_, fun x hx => ⟨hneg x hx, h.nz_bit x hx⟩⟩
   unfold sibOf
@@ -1167,7 +1205,7 @@ theorem blindChallengeCell_sound (s : List UInt8) (hlen : 136 ≤ s.length) (w :
   rw [hcoef x hx, Cells.challenge, tab_getD _ hx]
 
 /-- 49 coefficients are nonzero. -/
-theorem blindChallenge_weight (s : List UInt8) (w : Cells) (h : w.Ok s) :
+theorem blindChallenge_weight (s : List UInt8) (w : Cells) (h : w.ExactCellConstraints s) :
     (sumZ 256 fun x => (w.nz x : Int)) = tau := by
   have h1 : (sumZ 256 fun x => (w.nz x : Int)) =
       (sumZ 256 fun x => sumZ tau fun k => (1 - (w.stepRead k : Int)) * (w.jHi k (x / 16) * w.jLo k (x % 16))) +
@@ -1226,17 +1264,16 @@ theorem blindChallenge_weight (s : List UInt8) (w : Cells) (h : w.Ok s) :
   generalize sumZ tau (fun l => (w.slotRead l : Int)) = b
   omega
 
-/-- `sampleInBall` on any number of blocks is the challenge of cells that are `Ok` for its stream. -/
+/-- `sampleInBall` on any number of blocks is the challenge of cells that satisfy the exact constraints for its stream. -/
 theorem sampleInBall_of_cells (blocks : Nat) (ct : List UInt8) (w : Cells)
-    (hlen : 136 ≤ (shake256 ct (136 * blocks)).length) (h : w.Ok (shake256 ct (136 * blocks))) :
+    (hlen : 136 ≤ (shake256 ct (136 * blocks)).length) (h : w.ExactCellConstraints (shake256 ct (136 * blocks))) :
     sampleInBall blocks ct = some w.challenge :=
   (sampleInBall_eq_sibOf blocks ct).trans (blindChallengeCell_sound _ hlen w h).1
 
-/-- One record whose challenge is in cells: everything the opening checks makes FIPS 204
-    Algorithm 8 (decoded) accept. `record_sound` with `sampleInBall 2 ctilde` read from the cells. -/
-theorem blind_record_sound (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu ctilde : List UInt8)
+/-- Decoded FIPS 204 verification, once all individual equations are known. -/
+theorem verifyDecoded_of_exact_record (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat → Nat) (mu ctilde : List UInt8)
     (w : Cells) (z : Nat → Nat → Int) (cells : Nat → Nat → HintCell)
-    (hw : w.Ok (shake256 ctilde (136 * 2)))
+    (hw : w.ExactCellConstraints (shake256 ctilde (136 * 2)))
     (hz : ∀ s j, s < lCols → j < 256 → (z s j).natAbs ≤ gamma1 - beta - 1)
     (hcells : ∀ r j, r < kRows → j < 256 → (cells r j).Ranges ∧ (cells r j).Linear)
     (hntt : ∀ r, r < kRows → ∀ j, j < 256 →
@@ -1348,8 +1385,806 @@ theorem blindLinearModule_iff (u W : Nat → Int) (hW : ∀ i, i < 256 → CongQ
     obtain ⟨Q, hQeq⟩ := hS0
     exact blind_q_exists S Q p hS hQeq
 
+/-! ## Extracting the equations from the blinded opening
+
+We work with the integer residuals of the opened forms. The combined opening
+authenticates all four terminal evaluations of a 14-round degree-four sum-check.
+The gate table calibration relates the true hypercube sum to the weighted gate
+residuals, without assuming that sum is zero. All coefficients are fixed before
+the corresponding batching challenge. -/
+
+private def rows (n : Nat) (f : Nat → Int) := (List.range n).map f
+private def groups (n : Nat) (f : Nat → List Int) := (List.range n).flatMap f
+private def zeros (xs : List Int) := ∀ x ∈ xs, x = 0
+
+private theorem zeros_append (a b : List Int) : zeros (a ++ b) ↔ zeros a ∧ zeros b := by
+  simp [zeros, or_imp, forall_and]
+
+private theorem zeros_rows (n : Nat) (f : Nat → Int) :
+    zeros (rows n f) ↔ ∀ i, i < n → f i = 0 := by
+  simp [zeros, rows]
+
+private theorem zeros_groups (n : Nat) (f : Nat → List Int) :
+    zeros (groups n f) ↔ ∀ i, i < n → zeros (f i) := by
+  unfold groups zeros
+  constructor
+  · intro h i hi x hx
+    exact h x (List.mem_flatMap.mpr ⟨i, List.mem_range.mpr hi, hx⟩)
+  · intro h x hx
+    obtain ⟨i, hi, hxi⟩ := List.mem_flatMap.mp hx
+    exact h i (List.mem_range.mp hi) x hxi
+
+private theorem rows_len (n : Nat) (f : Nat → Int) : (rows n f).length = n := by simp [rows]
+private theorem groups_len (n : Nat) (f : Nat → List Int) :
+    (groups n f).length = ((List.range n).map fun i => (f i).length).sum := by
+  simp [groups, List.length_flatMap]
+
+namespace Cells
+variable (w : Cells)
+
+/-- The 601 blind linear rows, in opening order. The rejection and gap rows use
+the prefix of `fin`, as in the verifier, before `fin_one` is known. -/
+def linear (s : List UInt8) : List Int :=
+  [(sumZ cands fun i => (w.fin i : Int)) - 1, (sumZ cands fun i => (w.acc i : Int)) - tau] ++
+  rows cands (fun m => (w.rej m : Int) + w.acc m + (sumZ m fun i => (w.fin i : Int)) - 1) ++
+  rows cands (fun m => (cand s m : Int) - w.count m + (sumZ m fun i => (w.fin i : Int)) -
+    256 * w.rej m - w.gap m + 48) ++
+  rows tau (fun k => (sumZ 16 fun u => (w.posHi k u : Int)) - 1) ++
+  rows tau (fun k => (sumZ 8 fun v => (w.posLo k v : Int)) - 1) ++
+  rows tau (fun k => (sumZ 16 fun a => (w.jHi k a : Int)) - 1) ++
+  rows tau (fun k => (sumZ 16 fun b => (w.jLo k b : Int)) - 1) ++
+  rows tau (fun k => (w.moved k : Int) -
+    ((sumZ k fun j => (w.rdStep j k : Int)) + sumZ k fun j => (w.rdSlot j k : Int))) ++
+  rows tau (fun j => (w.stepRead j : Int) - sumZ tau fun k => if j < k then (w.rdStep j k : Int) else 0) ++
+  rows tau (fun j => (w.slotRead j : Int) - sumZ tau fun k => if j < k then (w.rdSlot j k : Int) else 0)
+
+/-- Gate products before the two special coefficient groups. -/
+def gates (s : List UInt8) : List Int :=
+  rows cands (fun m => (w.fin m : Int) * (1 - w.acc m)) ++
+  groups tau (fun k => groups 16 fun u => rows 8 fun v =>
+    (w.posHi k u : Int) * w.posLo k v *
+      ((w.j k - cand s (8 * u + v)) + 256 * (1 - (w.acc (8 * u + v) : Int)) +
+        512 * (w.count (8 * u + v) - k))) ++
+  groups tau (fun k => rows k fun j =>
+    (w.rdStep j k : Int) * ((w.j k - w.j j) + 256 * ((w.movedNeg k : Int) - sgn s j))) ++
+  groups tau (fun k => rows k fun l =>
+    (w.rdSlot l k : Int) *
+      ((w.j k - 207 - l) + 512 * ((w.movedNeg k : Int) - w.movedNeg l) + 2048 * (1 - (w.moved l : Int)))) ++
+  rows tau (fun k => (w.movedNeg k : Int) * (1 - w.moved k)) ++
+  rows tau (fun k => (1 - (w.stepRead k : Int)) * sgn s k - w.stepNeg k) ++
+  rows tau (fun l => (1 - (w.slotRead l : Int)) * w.movedNeg l - w.slotNeg l)
+
+/-- Coefficient tables of the two special sums. The gate residual has sign
+`A B C - D`, so the mobile writes have positive sign. -/
+def nzError (x : Nat) : Int :=
+  (sumZ tau fun k => (1 - (w.stepRead k : Int)) * (w.jHi k (x / 16) * w.jLo k (x % 16))) +
+    (if 207 ≤ x then (w.moved (x - 207) : Int) - w.slotRead (x - 207) else 0) - w.nz x
+
+def negError (x : Nat) : Int :=
+  (sumZ tau fun k => (w.stepNeg k : Int) * (w.jHi k (x / 16) * w.jLo k (x % 16))) +
+    (if 207 ≤ x then (w.slotNeg (x - 207) : Int) else 0) - w.neg x
+
+theorem linear_length (s : List UInt8) : (w.linear s).length = 601 := by
+  simp only [linear, List.length_append, rows_len, List.length_cons, List.length_nil]
+  rfl
+
+theorem gates_length (s : List UInt8) : (w.gates s).length = 8899 := by
+  simp only [gates, List.length_append, rows_len, groups_len]
+  decide +kernel
+
+private theorem extract (s : List UInt8) (hb : w.BitRanges) (hl : zeros (w.linear s))
+    (hg : zeros (w.gates s)) (hn : ∀ x, x < 256 → w.nzError x = 0)
+    (he : ∀ x, x < 256 → w.negError x = 0) : w.ExactCellConstraints s := by
+  simp only [linear, zeros_append, zeros_rows, Int.sub_eq_zero] at hl
+  simp only [gates, zeros_append, zeros_groups, zeros_rows, Int.sub_eq_zero] at hg
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨ht, hr⟩, hgap⟩, hph⟩, hpl⟩, hjh⟩, hjl⟩, hm⟩, hsr⟩, hsl⟩ := hl
+  simp only [zeros, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp,
+    forall_eq, Int.sub_eq_zero] at ht
+  obtain ⟨⟨⟨⟨⟨⟨hf, hp⟩, hrd⟩, hrs⟩, hmg⟩, hsn⟩, hln⟩ := hg
+  refine ⟨hb, ht.1, ht.2, hf, ?_, ?_, hph, hpl, hjh, hjl, fun k u v hk hu hv =>
+    hp k hk u hu v hv, fun j k hj hk => hrd k hk j hj, fun j k hj hk => hrs k hk j hj,
+    hm, hmg, hsr, hsl, hsn, hln, ?_, ?_⟩
+  · intro m h
+    unfold live
+    rw [ht.1]
+    have := hr m h
+    omega
+  · intro m h
+    unfold live
+    rw [ht.1]
+    have := hgap m h
+    omega
+  · intro x hx
+    exact (Int.sub_eq_zero.mp (hn x hx)).symm
+  · intro x hx
+    exact (Int.sub_eq_zero.mp (he x hx)).symm
+
+end Cells
+
+open Dsig.Piop CommRingOps LawfulCommRing
+
+section Projections
+
+variable {F : Type} [LawfulIntegralDomain F]
+
+/-- The scalar combination hit zero with a nonzero coefficient. -/
+def PowerMiss (coeffs : List F) (a : F) : Prop :=
+  (∃ x ∈ coeffs, x ≠ zero) ∧ UniPoly.evalCoeffs coeffs a = zero
+
+theorem powerMiss_bound [DecidableEq F] {cs : List F} {a : F} (h : PowerMiss cs a)
+    (S : List F) (hs : S.Nodup) :
+    (S.filter fun t => decide (UniPoly.evalCoeffs cs t = zero)).length ≤ cs.length - 1 :=
+  schwartzZippel_roots_le_deg _ ⟨cs⟩ S hs (show cs.length ≤ cs.length - 1 + 1 by omega) h.1
+
+/-- The sampled multilinear evaluation vanished despite a nonzero entry. -/
+def PointMiss (v : Nat → F) (n : Nat) (rs : List F) : Prop :=
+  (∃ i, i < 2^n ∧ v i ≠ zero) ∧ rs.length = n ∧ Twist.mle v rs = zero
+
+theorem pointMiss_bound [DecidableEq F] {v : Nat → F} {n : Nat} {rs : List F}
+    (h : PointMiss v n rs) (S : List F) (hs : S.Nodup) :
+    ((Twist.tuples S n).filter fun t => decide (Twist.mle v t = zero)).length * S.length
+      ≤ n * S.length ^ n :=
+  Twist.mle_zero_count S hs v n h.1
+
+/-- Projection challenges of the blinded gate sum-check. -/
+structure GateCoins (F : Type) where
+  rho : List F
+  x : List F
+  nz : F
+  neg : F
+
+namespace Cells
+
+variable (w : Cells) (s : List UInt8) (embed : Int → F) (g : GateCoins F)
+
+def gateTable (i : Nat) : F := embed ((w.gates s).getD i 0)
+def nzTable (i : Nat) : F := embed (w.nzError i)
+def negTable (i : Nat) : F := embed (w.negError i)
+
+def gateSum : F := Twist.mle (w.gateTable s embed) g.rho
+def nzSum : F := Twist.mle (w.nzTable embed) g.x
+def negSum : F := Twist.mle (w.negTable embed) g.x
+
+/-- The weighted gate equation for this one transcript. The ordinary gates use
+the 14-variable equality weights. Both special groups use the same eight
+coordinates, with independent mixing challenges. -/
+structure Ok : Prop where
+  bits : w.BitRanges
+  gateDim : g.rho.length = 14
+  coeffDim : g.x.length = 8
+  weighted : add (add (w.gateSum s embed g) (mul g.nz (w.nzSum embed g)))
+    (mul g.neg (w.negSum embed g)) = zero
+
+def Miss : Prop :=
+  PowerMiss [add (w.gateSum s embed g) (mul g.nz (w.nzSum embed g)), w.negSum embed g] g.neg ∨
+  PowerMiss [w.gateSum s embed g, w.nzSum embed g] g.nz ∨
+  PointMiss (w.gateTable s embed) 14 g.rho ∨
+  PointMiss (w.nzTable embed) 8 g.x ∨
+  PointMiss (w.negTable embed) 8 g.x
+
+/-- Integer room in the opening field. Only bounds are required. -/
+structure Room (p : Nat) : Prop where
+  gate : ∀ z ∈ w.gates s, z.natAbs < p
+  nz : ∀ i, i < 256 → (w.nzError i).natAbs < p
+  neg : ∀ i, i < 256 → (w.negError i).natAbs < p
+
+private theorem extractPoint (f : Nat → Int) (n : Nat) (rs : List F) (hlen : rs.length = n)
+    (h : Twist.mle (fun i => embed (f i)) rs = zero) (hn : ¬ PointMiss (fun i => embed (f i)) n rs)
+    {p : Nat} (e : ∀ z : Int, z.natAbs < p → embed z = zero → z = 0) :
+    ∀ i, i < 2^n → (f i).natAbs < p → f i = 0 := by
+  intro i hi hr
+  apply e _ hr
+  exact Classical.byContradiction fun hne => hn ⟨⟨i, hi, hne⟩, hlen, h⟩
+
+private theorem splitMix {a b x : F} (h : add a (mul x b) = zero)
+    (hn : ¬ PowerMiss [a,b] x) : a = zero ∧ b = zero := by
+  have hb : b = zero := Classical.byContradiction fun ne =>
+    hn ⟨⟨b, by simp, ne⟩, by simpa only [UniPoly.evalCoeffs, mul_zero, add_zero] using h⟩
+  rw [hb, mul_zero, add_zero] at h
+  exact ⟨h, hb⟩
+
+/-- The sampled tests recover both entire coefficient tables outside the
+specified collisions. No per-index identities are assumed. -/
+theorem exact_of_ok {p : Nat} (e : ∀ z : Int, z.natAbs < p → embed z = zero → z = 0)
+    (room : w.Room s p) (hl : ∀ z ∈ w.linear s, z = 0)
+    (h : w.Ok s embed g) (hn : ¬ w.Miss s embed g) : w.ExactCellConstraints s := by
+  obtain ⟨ha, hb⟩ := splitMix h.weighted (fun hit => hn (.inl hit))
+  obtain ⟨hc, hd⟩ := splitMix ha (fun hit => hn (.inr (.inl hit)))
+  refine w.extract s h.bits hl ?_ ?_ ?_
+  · intro z hz
+    obtain ⟨i, hi, hi'⟩ := List.getElem_of_mem hz
+    have hread : (w.gates s).getD i 0 = z := by simp [List.getD_eq_getElem?_getD, hi, hi']
+    have hbound : i < 2^14 := by rw [w.gates_length s] at hi; omega
+    have hh := extractPoint embed (fun j => (w.gates s).getD j 0) 14 g.rho h.gateDim
+      hc (fun hit => hn (.inr (.inr (.inl hit)))) e i hbound
+    rw [hread] at hh
+    exact hh (room.gate z hz)
+  · exact fun i hi => extractPoint embed w.nzError 8 g.x h.coeffDim hd
+      (fun hit => hn (.inr (.inr (.inr (.inl hit))))) e i hi (room.nz i hi)
+  · exact fun i hi => extractPoint embed w.negError 8 g.x h.coeffDim hb
+      (fun hit => hn (.inr (.inr (.inr (.inr hit))))) e i hi (room.neg i hi)
+
+end Cells
+
+/-- Decoded inputs and committed record cells. -/
+structure BlindRecord where
+  aHat : Nat → Nat → Nat → Nat
+  t1 : Nat → Nat → Nat
+  mu : List UInt8
+  ctilde : List UInt8
+  w : Cells
+  z : Nat → Nat → Int
+  cells : Nat → Nat → HintCell
+  slack : Nat
+
+namespace BlindRecord
+
+variable (r : BlindRecord)
+
+def stream := shake256 r.ctilde (136 * 2)
+
+def hints (row j : Nat) := (r.cells row j).hint
+
+def flagCount := sumRange kRows fun i => sumRange 256 fun j =>
+  (r.cells i j).dp + (r.cells i j).dm
+
+private def hintRows (f : HintCell → Int) : List Int :=
+  groups kRows fun i => rows 256 fun j => f (r.cells i j)
+
+/-- Four blocks of 1,536 linear identities plus the weight/slack identity. -/
+def hintEqs : List Int :=
+  r.hintRows (fun c => (c.wp : Int) -
+    (2 * (gamma2 : Int) * ((c.w1 : Int) - c.dp + c.dm + 16 * c.op - 16 * c.om) +
+      (gamma2 : Int) * c.s + c.L + 1 - gamma2)) ++
+  r.hintRows (fun c => ((c.dp + c.dm + c.d0 : Nat) : Int) - 1) ++
+  r.hintRows (fun c => (c.s : Int) - ((c.dp + c.a : Nat) : Int)) ++
+  r.hintRows (fun c => ((c.s + c.dm + c.b : Nat) : Int) - 1) ++
+  [((r.flagCount + r.slack : Nat) : Int) - omega]
+
+theorem hintEqs_length : r.hintEqs.length = 6145 := by
+  simp only [hintEqs, hintRows, List.length_append, groups_len, rows_len,
+    List.length_cons, List.length_nil]
+  decide +kernel
+
+private theorem hintEqs_sound (h : zeros r.hintEqs) :
+    (∀ i j, i < kRows → j < 256 → (r.cells i j).Linear) ∧ hintWeight r.hints ≤ omega := by
+  simp only [hintEqs, hintRows, zeros_append, zeros_groups, zeros_rows, Int.sub_eq_zero] at h
+  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
+  have lin : ∀ i j, i < kRows → j < 256 → (r.cells i j).Linear := by
+    intro i j hi hj
+    have := h2 i hi j hj
+    have := h3 i hi j hj
+    have := h4 i hi j hj
+    exact ⟨h1 i hi j hj, by omega, by omega, by omega⟩
+  have eq : hintWeight r.hints = r.flagCount := by
+    apply sumRange_ext
+    intro i hi
+    apply sumRange_ext
+    intro j hj
+    have := (lin i j hi hj).2.1
+    simp only [hints, HintCell.hint, beq_iff_eq]
+    split <;> omega
+  have hw := h5 _ List.mem_cons_self
+  rw [eq]
+  exact ⟨lin, by omega⟩
+
+/-- One residue per row and transform coordinate. -/
+def nttError (i : Nat) : Int :=
+  let row := i / 256
+  let j := i % 256
+  ((ntt (tab fun k => (r.cells row k).wp)).getD j 0 : Int) -
+    wHatCoeff r.aHat (fun s k => (ntt (tab fun l => zModQ (r.z s l))).getD k 0)
+      (fun k => (ntt r.w.challenge).getD k 0)
+      (fun k => (ntt (tab fun l => r.t1 row l * 2 ^ dBits % q)).getD k 0) row j
+
+def combination (b : List Nat) : Int :=
+  sumZ (kRows * 256) fun j => (b.getD j 0 : Int) * r.nttError j
+
+/-- Six independent vectors all hide a nonzero residue. -/
+def ModuleMiss (b : Nat → List Nat) : Prop :=
+  (∃ j, j < kRows * 256 ∧ r.nttError j % q ≠ 0) ∧
+    (∀ rep, rep < 6 → (b rep) ∈ allVecs (kRows * 256) ∧ r.combination (b rep) % q = 0)
+
+/-- At most a 1/q fraction of the candidate vectors per repetition. -/
+theorem moduleMiss_bound {b : Nat → List Nat} (h : r.ModuleMiss b) :
+    ((allVecs (kRows * 256)).filter fun t => decide (r.combination t % q = 0)).length ≤
+      q ^ (kRows * 256 - 1) :=
+  lincomb_sound _ _ h.1
+
+/-- Independent repetitions raise the per-vector fraction to the sixth power.
+Only the cardinalities enter, so no independence between rows of the record
+is required. -/
+theorem moduleMiss_six_bound {b : Nat → List Nat} (h : r.ModuleMiss b) :
+    ((allVecs (kRows * 256)).filter fun t => decide (r.combination t % q = 0)).length ^ 6 * q ^ 6 ≤
+      (allVecs (kRows * 256)).length ^ 6 := by
+  rw [← Nat.mul_pow, allVecs_length]
+  apply Nat.pow_le_pow_left
+  have hb := Nat.mul_le_mul_right q (r.moduleMiss_bound h)
+  rw [← Nat.pow_succ, show (kRows * 256 - 1).succ = kRows * 256 by decide] at hb
+  exact hb
+
+/-- Six linear combinations after transposing the challenge transform into
+the two bit columns. `rest` collects the terms in w' and z. Each quotient
+comes from the second commitment. -/
+structure ModuleOpening where
+  b : Nat → List Nat
+  u : Nat → Nat → Int
+  weight : Nat → Nat → Int
+  rest : Nat → Int
+  qc : Nat → Nat
+
+def total (m : ModuleOpening) (rep : Nat) : Int :=
+  m.rest rep + sumZ 256 fun i => m.weight rep i * ((r.w.nz i : Int) - 2 * r.w.neg i)
+
+def moduleEqs (m : ModuleOpening) := rows 6 fun rep =>
+  r.total m rep - (q : Int) * ((m.qc rep : Int) - 2 ^ 35)
+
+/-- Calibration of the key-dependent linear forms against the drawn vectors.
+The right side of `link` is computed on the committed record and need not
+vanish. Neither coefficientwise agreement nor a zero combination is assumed. -/
+structure Calibrated (m : ModuleOpening) : Prop where
+  vectors : ∀ rep, rep < 6 → m.b rep ∈ allVecs (kRows * 256)
+  quotient : ∀ rep, rep < 6 → m.qc rep < 2 ^ 36
+  room : ∀ rep, rep < 6 → (r.total m rep).natAbs < 2 ^ 57
+  weights : ∀ rep, rep < 6 → ∀ i, i < 256 → CongQ (m.weight rep i) (nttT (m.u rep) i)
+  link : ∀ rep, rep < 6 →
+    CongQ (m.rest rep + sumZ 256 fun j => m.u rep j * (((ntt r.w.challenge).getD j 0 : Nat) : Int))
+      (r.combination (m.b rep))
+
+/-- If a residual survives, each accepted quotient supplies an actual
+cancelling combination. This locates the exceptional challenge vectors. -/
+theorem moduleMiss_of_opened_rows {m : ModuleOpening} {p : Nat} (hp : 2 ^ 57 + q * 2 ^ 35 ≤ p)
+    (hlen : r.ctilde.length = 48) (cal : r.Calibrated m) (hw : r.w.ExactCellConstraints r.stream)
+    (h : ∀ z ∈ r.moduleEqs m, z % p = 0)
+    (hne : ∃ j, j < kRows * 256 ∧ r.nttError j % q ≠ 0) : r.ModuleMiss m.b := by
+  refine ⟨hne, ?_⟩
+  intro rep hr
+  have hslen : 136 ≤ r.stream.length := by
+    unfold stream
+    rw [shake256_sib r.ctilde hlen]
+    simp
+  have he := (blindChallengeCell_sound _ hslen r.w hw).2
+  have hv := (blindLinearModule_iff _ _ (cal.weights rep hr) r.w he _ p (cal.room rep hr) hp).mp
+    ⟨m.qc rep, cal.quotient rep hr, h _ (List.mem_map.mpr ⟨rep, List.mem_range.mpr hr, rfl⟩)⟩
+  have hc := (cal.link rep hr).symm.trans hv
+  unfold CongQ at hc
+  rw [Int.sub_zero] at hc
+  exact ⟨cal.vectors rep hr, Int.emod_eq_zero_of_dvd hc⟩
+
+private theorem moduleEqs_sound {m : ModuleOpening} {p : Nat} (hp : 2 ^ 57 + q * 2 ^ 35 ≤ p)
+    (hlen : r.ctilde.length = 48) (cal : r.Calibrated m) (hw : r.w.ExactCellConstraints r.stream)
+    (h : ∀ z ∈ r.moduleEqs m, z % p = 0) (hn : ¬ r.ModuleMiss m.b) :
+    ∀ j, j < kRows * 256 → r.nttError j % q = 0 := by
+  intro j hj
+  exact Classical.byContradiction fun he =>
+    hn (r.moduleMiss_of_opened_rows hp hlen cal hw h ⟨j, hj, he⟩)
+
+private theorem nttError_sound (h : ∀ j, j < kRows * 256 → r.nttError j % q = 0) :
+    ∀ i, i < kRows → ∀ j, j < 256 →
+      (ntt (tab fun k => (r.cells i k).wp)).getD j 0 =
+        wHatCoeff r.aHat (fun s k => (ntt (tab fun l => zModQ (r.z s l))).getD k 0)
+          (fun k => (ntt r.w.challenge).getD k 0)
+          (fun k => (ntt (tab fun l => r.t1 i l * 2 ^ dBits % q)).getD k 0) i j := by
+  intro i hi j hj
+  have ht := h (256*i+j) (by omega)
+  unfold nttError at ht
+  simp only [show (256*i+j) / 256 = i by omega, show (256*i+j) % 256 = j by omega] at ht
+  exact CongQ.eq_of_lt (Int.dvd_of_emod_eq_zero ht) (nttUpTo_lt _ 8 j (by decide))
+    (Nat.mod_lt _ (by decide))
+
+end BlindRecord
+
+end Projections
+
+variable {F : Type} [LawfulField F]
+
+namespace BlindRecord
+
+/-- The degree-four gate sum-check. The prover message at each round
+depends only on the preceding challenges. The four terminal values are
+claimed on the A, B, C and D tables, in that order. -/
+structure Terminal (F : Type) where
+  weight : Nat → F
+  table : Nat → Nat → F
+  rounds : List F → List F
+  point : List F
+  claimed : Nat → F
+
+namespace Terminal
+variable (t : Terminal F)
+
+def actual (k : Nat) := Twist.mle (t.table k) t.point
+
+def differences : List F :=
+  (List.range 4).map fun i => sub (t.actual i) (t.claimed i)
+
+/-- The summand is M · A · B · C − M · D. -/
+def terms : List (Twist.Term F) :=
+  [(one, [.full t.weight, .full (t.table 0), .full (t.table 1), .full (t.table 2)]),
+   (neg one, [.full t.weight, .full (t.table 3)])]
+
+def response (v : Nat → F) : F :=
+  let m := Twist.mle t.weight t.point
+  mul m (sub (mul (mul (v 0) (v 1)) (v 2)) (v 3))
+
+/-- Nodes 0 through 4 of `eval_deg4`. Each four-element wire message
+contains the values at 0, 2, 3 and 4. `scRunNodes` fills in the missing
+value at 1 as the current claim minus the first entry, then interpolates. -/
+def node : Nat → F
+  | 0 => zero
+  | 1 => one
+  | n + 2 => add one (node (n + 1))
+
+def Accepted : Prop :=
+  Twist.NodesDistinct (node (F := F)) 5 ∧ t.point.length = 14 ∧
+  Twist.scRunNodes node t.rounds (fun _ => 4) [] zero t.point = some (t.response t.claimed)
+
+def Miss : Prop :=
+  zero ≠ Twist.cubeSum t.terms 14 ∧ Twist.NodesDistinct (node (F := F)) 5 ∧
+    t.point.length = 14 ∧
+    Twist.scRunNodes node t.rounds (fun _ => 4) [] zero t.point = some (Twist.evalMle t.terms t.point)
+
+theorem sumcheck_bound [DecidableEq F] (h : t.Miss) (S : List F) (hs : S.Nodup) :
+    ((Twist.tuples S 14).filter (fun rs => decide
+      (Twist.scRunNodes node t.rounds (fun _ => 4) [] zero rs = some (Twist.evalMle t.terms rs)))).length *
+      S.length ≤ 56 * S.length ^ 14 := by
+  have hv : Twist.TermsValid t.terms := by
+    intro u hu f hf
+    simp only [terms, List.mem_cons, List.not_mem_nil, or_false] at hu
+    rcases hu with rfl | rfl <;>
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+    · rcases hf with rfl | rfl | rfl | rfl <;> exact Twist.Factor.full_valid _
+    · rcases hf with rfl | rfl <;> exact Twist.Factor.full_valid _
+  have hd : ∀ u ∈ t.terms, ∀ i, Twist.termDeg u i ≤ 4 := by
+    intro u hu i
+    simp only [terms, List.mem_cons, List.not_mem_nil, or_false] at hu
+    rcases hu with rfl | rfl <;> simp [Twist.termDeg, Twist.Factor.full]
+  exact Twist.sumcheck_sound_terms_nodes S hs node rfl rfl 14 t.terms hv (fun _ => 4)
+    (fun _ => h.2.1) hd t.rounds zero h.1
+
+theorem authenticated (h : t.Accepted)
+    (eq : ∀ k, k < 4 → t.actual k = t.claimed k) (no : ¬ t.Miss) :
+    Twist.cubeSum t.terms 14 = zero := by
+  have hv : t.response t.claimed = Twist.evalMle t.terms t.point := by
+    unfold response
+    rw [← eq 0 (by decide), ← eq 1 (by decide), ← eq 2 (by decide), ← eq 3 (by decide)]
+    simp only [terms, actual, Twist.evalMle, Twist.prodMle, Twist.Factor.full, mul_one,
+      neg_mul, one_mul, add_zero, left_distrib, mul_neg, sub_eq_add_neg, mul_assoc]
+  exact Classical.byContradiction fun he =>
+    no ⟨Ne.symm he, h.1, h.2.1, h.2.2.trans (congrArg some hv)⟩
+
+end Terminal
+
+variable (r : BlindRecord) (m : ModuleOpening) (embed : Int → F) (g : GateCoins F) (t : Terminal F)
+
+/-- The difference of the main and quotient opening expressions after
+cancelling the bound hash lift, in order of increasing powers of alpha. -/
+def coefficients : List F :=
+  (r.hintEqs ++ r.moduleEqs m ++ r.w.linear r.stream).map embed ++ t.differences
+
+theorem coefficients_length : (r.coefficients m embed t).length = 6756 := by
+  simp only [coefficients, List.length_append, List.length_map, hintEqs_length,
+    moduleEqs, rows_len, Cells.linear_length, Terminal.differences, List.length_range]
+
+/-- Facts about the decoded commitment, allowed integer ranges and the
+public key. The gate calibration states what the table sum computes,
+including when it is nonzero. No individual linear identities are included. -/
+structure OpeningContext (p : Nat) : Prop where
+  large : 2 ^ 57 + q * 2 ^ 35 ≤ p
+  reduce : ∀ z, embed z = zero → z % p = 0
+  calibrated : r.Calibrated m
+  gateRoom : r.w.Room r.stream p
+  linearRoom : ∀ z ∈ r.hintEqs ++ r.w.linear r.stream, z.natAbs < p
+  bits : r.w.BitRanges
+  zBound : ∀ i j, i < lCols → j < 256 → (r.z i j).natAbs ≤ gamma1 - beta - 1
+  hintRanges : ∀ i j, i < kRows → j < 256 → (r.cells i j).Ranges
+  length : r.ctilde.length = 48
+  hash : shake256 (r.mu ++ w1Encode fun i j => (r.cells i j).w1) 48 = r.ctilde
+  rhoLength : g.rho.length = 14
+  pointLength : g.x.length = 8
+  gateTableSum : Twist.cubeSum t.terms 14 =
+    add (add (r.w.gateSum r.stream embed g) (mul g.nz (r.w.nzSum embed g)))
+      (mul g.neg (r.w.negSum embed g))
+
+/-- The semantic equality certified by the two bound linear openings. -/
+def CombinedOpening (α : F) : Prop := UniPoly.evalCoeffs (r.coefficients m embed t) α = zero
+
+/-- The main and quotient forms side by side. The hash lift is handled
+separately. The main form includes the public offsets and the Dovetail
+right-hand sides. The quotient form only reads the six raw committed
+quotient words, in their corresponding slots. -/
+def openingPairs : List (F × F) :=
+  (r.hintEqs.map fun z => (embed z, zero)) ++
+    ((List.range 6).map fun i =>
+      (embed (r.total m i + (q : Int) * 2 ^ 35), embed ((q : Int) * m.qc i))) ++
+    ((r.w.linear r.stream).map fun z => (embed z, zero)) ++
+    (t.differences.map fun d => (d, zero))
+
+private theorem eval_pairs (xs : List (F × F)) (α : F) :
+    UniPoly.evalCoeffs (xs.map fun p => sub p.1 p.2) α =
+      sub (UniPoly.evalCoeffs (xs.map Prod.fst) α) (UniPoly.evalCoeffs (xs.map Prod.snd) α) := by
+  induction xs with
+  | nil => exact (sub_self _).symm
+  | cons p ps ih =>
+    simp only [List.map_cons, UniPoly.evalCoeffs, ih, mul_sub, add_sub_sub_comm]
+
+theorem openingPairs_difference (hs : ∀ a b, embed (a - b) = sub (embed a) (embed b)) :
+    ((r.openingPairs m embed t).map fun p => sub p.1 p.2) = r.coefficients m embed t := by
+  have eq (i : Nat) : sub (embed (r.total m i + (q : Int) * 2 ^ 35)) (embed ((q : Int) * m.qc i)) =
+      embed (r.total m i - (q : Int) * ((m.qc i : Int) - 2 ^ 35)) := by
+    rw [← hs, Int.mul_sub]
+    congr 1
+    omega
+  simp only [openingPairs, coefficients, moduleEqs, rows, List.map_append, List.map_map,
+    Function.comp_def, sub_zero, eq, List.map_id_fun', id_eq]
+
+/-- Equality of the independent opening answers after the hash check.
+The quotient answer enters the main verifier's right-hand side. -/
+theorem combinedOpening_of_bound_forms (hs : ∀ a b, embed (a - b) = sub (embed a) (embed b))
+    (α lift expected qValue : F)
+    (hLift : lift = expected)
+    (hQ : UniPoly.evalCoeffs ((r.openingPairs m embed t).map Prod.snd) α = qValue)
+    (hMain : add lift (UniPoly.evalCoeffs ((r.openingPairs m embed t).map Prod.fst) α) =
+      add expected qValue) :
+    r.CombinedOpening m embed t α := by
+  rw [hLift] at hMain
+  unfold CombinedOpening
+  rw [← r.openingPairs_difference m embed t hs, eval_pairs, hQ, add_left_cancel hMain, sub_self]
+
+def Collision (α : F) : Prop :=
+  PowerMiss (r.coefficients m embed t) α ∨ r.w.Miss r.stream embed g ∨ r.ModuleMiss m.b ∨ t.Miss
+
+theorem alpha_bound [DecidableEq F] {α : F} (h : PowerMiss (r.coefficients m embed t) α)
+    (S : List F) (hs : S.Nodup) :
+    (S.filter fun a => decide (UniPoly.evalCoeffs (r.coefficients m embed t) a = zero)).length ≤ 6755 :=
+  by simpa only [coefficients_length] using powerMiss_bound h S hs
+
+private theorem small_zero {p : Nat} (red : ∀ z, embed z = zero → z % p = 0)
+    (z : Int) (hz : z.natAbs < p) (he : embed z = zero) : z = 0 := by
+  have hd : (p : Int) ∣ z := Int.dvd_of_emod_eq_zero (red z he)
+  have hn := Int.ofNat_dvd_left.mp hd
+  by_cases h : z.natAbs = 0
+  · omega
+  · have := Nat.le_of_dvd (by omega) hn
+    omega
+
+/-- The batching step authenticates the four evaluations and recovers all
+the integer rows. This result deliberately exposes the sampled gate test. -/
+theorem unpackOpening {p : Nat} (ctx : r.OpeningContext m embed g t p) {α : F}
+    (sc : t.Accepted) (no : ¬ t.Miss)
+    (h : r.CombinedOpening m embed t α) (hn : ¬ PowerMiss (r.coefficients m embed t) α) :
+    r.w.Ok r.stream embed g ∧
+      (∀ z ∈ r.hintEqs, z = 0) ∧
+      (∀ z ∈ r.w.linear r.stream, z = 0) ∧
+      (∀ z ∈ r.moduleEqs m, z % p = 0) := by
+  have all : ∀ c ∈ r.coefficients m embed t, c = zero :=
+    fun c hc => Classical.byContradiction fun ne => hn ⟨⟨c, hc, ne⟩, h⟩
+  have lin : ∀ z ∈ r.hintEqs ++ r.moduleEqs m ++ r.w.linear r.stream, embed z = zero :=
+    fun z hz => all _ (List.mem_append_left _ (List.mem_map.mpr ⟨z, hz, rfl⟩))
+  have term : ∀ i, i < 4 → t.actual i = t.claimed i :=
+    fun i hi => eq_of_sub_eq_zero
+      (all _ (List.mem_append_right _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩)))
+  refine ⟨⟨ctx.bits, ctx.rhoLength, ctx.pointLength, ctx.gateTableSum.symm.trans (t.authenticated sc term no)⟩, ?_, ?_, ?_⟩
+  · exact fun z hz => small_zero embed ctx.reduce z (ctx.linearRoom z (List.mem_append_left _ hz))
+      (lin z (List.mem_append_left _ (List.mem_append_left _ hz)))
+  · exact fun z hz => small_zero embed ctx.reduce z (ctx.linearRoom z (List.mem_append_right _ hz))
+      (lin z (List.mem_append_right _ hz))
+  · exact fun z hz => ctx.reduce z (lin z (List.mem_append_left _ (List.mem_append_right _ hz)))
+
+end BlindRecord
+
+/-- A single accepted combined opening implies decoded verification or an
+explicit cancellation. `BlindRecord.alpha_bound`, `powerMiss_bound` (degree
+one for each gamma), `pointMiss_bound` (14 or 8 variables), `BlindRecord.Terminal.sumcheck_bound` (56),
+and `BlindRecord.moduleMiss_bound` give the separate counts. -/
+theorem blind_record_sound (r : BlindRecord) (m : BlindRecord.ModuleOpening)
+    (embed : Int → F) (g : GateCoins F) (t : BlindRecord.Terminal F) {p : Nat}
+    (ctx : r.OpeningContext m embed g t p) (sc : t.Accepted) {α : F}
+    (h : r.CombinedOpening m embed t α) :
+    verifyDecoded 2 r.aHat r.t1 r.mu r.ctilde r.z r.hints = true ∨ r.Collision m embed g t α := by
+  by_cases miss : r.Collision m embed g t α
+  · exact .inr miss
+  obtain ⟨hg, hh, hl, hm⟩ := r.unpackOpening m embed g t ctx sc
+    (fun e => miss (.inr (.inr (.inr e)))) h (fun e => miss (.inl e))
+  have hw := r.w.exact_of_ok r.stream embed g (BlindRecord.small_zero embed ctx.reduce)
+    ctx.gateRoom hl hg (fun e => miss (.inr (.inl e)))
+  obtain ⟨linear, weight⟩ := r.hintEqs_sound hh
+  have hv := r.moduleEqs_sound ctx.large ctx.length ctx.calibrated hw hm
+    (fun e => miss (.inr (.inr (.inl e))))
+  exact .inl (verifyDecoded_of_exact_record r.aHat r.t1 r.mu r.ctilde r.w r.z r.cells hw
+    ctx.zBound (fun i j hi hj => ⟨ctx.hintRanges i j hi hj, linear i j hi hj⟩)
+    (r.nttError_sound hv) weight ctx.length ctx.hash)
+
+/-- Verification from the two individual linear opening answers, given
+the matching hash lift and calibration of the public linear forms. -/
+theorem blind_bound_forms_sound (r : BlindRecord) (m : BlindRecord.ModuleOpening)
+    (embed : Int → F) (g : GateCoins F) (t : BlindRecord.Terminal F) {p : Nat}
+    (ctx : r.OpeningContext m embed g t p) (sc : t.Accepted)
+    (hs : ∀ a b, embed (a - b) = sub (embed a) (embed b))
+    (α lift expected qValue : F)
+    (hLift : lift = expected)
+    (hQ : UniPoly.evalCoeffs ((r.openingPairs m embed t).map Prod.snd) α = qValue)
+    (hMain : add lift (UniPoly.evalCoeffs ((r.openingPairs m embed t).map Prod.fst) α) =
+      add expected qValue) :
+    verifyDecoded 2 r.aHat r.t1 r.mu r.ctilde r.z r.hints = true ∨ r.Collision m embed g t α :=
+  blind_record_sound r m embed g t ctx sc
+    (r.combinedOpening_of_bound_forms m embed t hs α lift expected qValue hLift hQ hMain)
+
+#assert_std_axioms blind_bound_forms_sound
+
+/-- The collision alternative is necessary. A changed pair of linear rows
+can agree at one alpha, but the very same pair fails at zero. -/
+#tooth tooth_blind_linear_cancel :
+    PowerMiss ([1, -1] : List Int) 1 ∧
+    UniPoly.evalCoeffs ([1, -1] : List Int) 0 ≠ zero :=
+  ⟨⟨⟨1, List.mem_cons_self, by decide⟩, by decide⟩, by decide⟩
+
+#assert_std_axioms Cells.linear_length Cells.gates_length Cells.exact_of_ok
+  powerMiss_bound pointMiss_bound BlindRecord.hintEqs_length BlindRecord.coefficients_length
+  BlindRecord.moduleMiss_bound BlindRecord.moduleMiss_six_bound BlindRecord.alpha_bound BlindRecord.unpackOpening
+  BlindRecord.Terminal.sumcheck_bound BlindRecord.Terminal.authenticated
+  blind_record_sound tooth_blind_linear_cancel
+
+/-- The embedding used by the Ext5 verifier. The integer-lift margin covers
+the entire signed 36-bit quotient range. -/
+def liftExt5 (z : Int) : Ext5 :=
+  ⟨Fp61.ofNat (z % (p61 : Int)).toNat, zero, zero, zero, zero⟩
+
+/-- The five interpolation nodes of the shipped verifier are distinct. -/
+theorem ext5_gate_nodes :
+    Twist.NodesDistinct (BlindRecord.Terminal.node (F := Ext5)) 5 ∧
+      ∀ i : Fin 5, BlindRecord.Terminal.node (F := Ext5) i.val = liftExt5 i.val := by
+  have h : ∀ i j : Fin 5, BlindRecord.Terminal.node (F := Ext5) i.val =
+      BlindRecord.Terminal.node (F := Ext5) j.val → i.val = j.val := by decide +kernel
+  exact ⟨fun i j hi hj => h ⟨i, hi⟩ ⟨j, hj⟩, by decide +kernel⟩
+
+theorem liftExt5_spec :
+    2 ^ 57 + q * 2 ^ 35 ≤ p61 ∧ ∀ z : Int, liftExt5 z = zero → z % (p61 : Int) = 0 := by
+  refine ⟨by decide, ?_⟩
+  intro z h
+  have h0 := Int.emod_nonneg z (show (p61 : Int) ≠ 0 by decide)
+  have h1 := Int.emod_lt_of_pos z (show (0 : Int) < p61 by decide)
+  have hh : (z % (p61 : Int)).toNat % p61 = 0 := congrArg (fun a : Ext5 => a.c0.val) h
+  rw [Nat.mod_eq_of_lt (by omega)] at hh
+  omega
+
+/-- A one-bit mutation at the first coefficient is visible at the all-zero
+point. With zero nz weight its contribution vanishes, while weight one makes
+it nonzero. -/
+#tooth tooth_blind_nz_mutation :
+    ∀ w : Cells, w.nz 0 = 0 → w.nzError 0 = 0 →
+      let bad := { w with nz := fun i => if i = 0 then 1 else w.nz i }
+      let x : List Ext5 := (List.replicate 8 false).map Twist.bitVal
+      let d := Twist.mle (bad.nzTable liftExt5) x
+      mul zero d = zero ∧ mul one d ≠ zero := by
+  intro w h0 he bad x d
+  refine ⟨zero_mul _, ?_⟩
+  have hd : bad.nzError 0 = -1 := by
+    unfold Cells.nzError at he ⊢
+    simp only [bad, ↓reduceIte]
+    omega
+  have hi : Twist.bitIndex (List.replicate 8 false) = 0 := by decide
+  unfold d x
+  rw [one_mul, Twist.mle_bits, hi, Cells.nzTable, hd]
+  intro h
+  have := liftExt5_spec.2 _ h
+  exact absurd this (by decide)
+
+#assert_std_axioms liftExt5_spec ext5_gate_nodes tooth_blind_nz_mutation
+
+/-- Flipping an unset, correctly encoded coefficient makes the actual gate
+predicate fail at the Boolean origin whenever its mixing scalar is nonzero. -/
+#tooth tooth_blind_sampled_rejection :
+    ∀ (s : List UInt8) (w : Cells) (rho : List Ext5) (a b : Ext5),
+      let g : GateCoins Ext5 := ⟨rho, (List.replicate 8 false).map Twist.bitVal, a, b⟩
+      let bad := { w with nz := fun i => if i = 0 then 1 else w.nz i }
+      w.nz 0 = 0 → w.nzError 0 = 0 → a ≠ zero →
+      w.Ok s liftExt5 g → ¬ bad.Ok s liftExt5 g := by
+  intro s w rho a b g bad h0 he ha ok fail
+  have same : add (w.gateSum s liftExt5 g) (mul a (w.nzSum liftExt5 g)) =
+      add (w.gateSum s liftExt5 g) (mul a (bad.nzSum liftExt5 g)) :=
+    add_right_cancel (ok.weighted.trans fail.weighted.symm)
+  have eq := LawfulIntegralDomain.mul_left_cancel ha (add_left_cancel same)
+  have hn : w.nzSum liftExt5 g = zero := by
+    change Twist.mle (w.nzTable liftExt5) ((List.replicate 8 false).map Twist.bitVal) = zero
+    rw [Twist.mle_bits, show Twist.bitIndex (List.replicate 8 false) = 0 by decide, Cells.nzTable, he]
+    rfl
+  have visible : mul one (bad.nzSum liftExt5 g) ≠ zero := (tooth_blind_nz_mutation w h0 he).2
+  exact visible ((one_mul _).trans (eq.symm.trans hn))
+
+namespace BlindRecord.Terminal
+
+/-- A zero gate table, with just the terminal claim on D parameterized. -/
+private def sample (d : Ext5) : Terminal Ext5 where
+  weight := fun _ => one
+  table := fun _ _ => zero
+  rounds := fun _ => [zero, zero, zero, zero]
+  point := (List.replicate 14 false).map Twist.bitVal
+  claimed := fun i => if i = 3 then d else zero
+
+private theorem zero_rounds (n : Nat) (pref : List Ext5) :
+    Twist.scRunNodes node (sample zero).rounds (fun _ => 4) pref zero
+      ((List.replicate n false).map Twist.bitVal) = some zero := by
+  induction n generalizing pref with
+  | zero => rfl
+  | succ n ih =>
+    let msg : List Ext5 := [zero, zero, zero, zero]
+    have step : Twist.nodeNext node zero msg zero = (zero : Ext5) :=
+      Twist.interpAt_node node (Twist.decodeRound zero msg) 5 ext5_gate_nodes.1 0 (by decide)
+    change Twist.scRunNodes node (sample zero).rounds (fun _ => 4) (pref ++ [zero])
+      (Twist.nodeNext node zero msg zero) ((List.replicate n false).map Twist.bitVal) = some zero
+    rw [step]
+    exact ih _
+
+/-- A complete 14-round gate transcript passes. Changing just the last
+claimed evaluation from zero to one forces rejection. -/
+#tooth tooth_blind_terminal :
+    (sample zero).Accepted ∧ ¬ (sample one).Accepted := by
+  have resp (d : Ext5) : (sample d).response (sample d).claimed = sub zero d := by
+    simp only [response, sample, Twist.mle_bits]
+    change mul one (sub (mul (mul zero zero) zero) d) = _
+    rw [one_mul, zero_mul, zero_mul]
+  constructor
+  · refine ⟨ext5_gate_nodes.1, rfl, ?_⟩
+    rw [resp, sub_self]
+    exact zero_rounds 14 []
+  · intro h
+    have hh := h.2.2
+    rw [resp] at hh
+    have he : (zero : Ext5) = sub zero one := Option.some.inj ((zero_rounds 14 []).symm.trans hh)
+    have hc := congrArg (fun x : Ext5 => add x one) he
+    rw [zero_add, sub_add_cancel] at hc
+    exact LawfulIntegralDomain.zero_ne_one hc.symm
+
+/-- An error at a single nonzero Boolean index of D. -/
+private def spike (j : Nat) (d : Ext5) : Terminal Ext5 :=
+  { sample zero with table := fun k i => if k = 3 ∧ i = j then d else zero }
+
+/-- The transcript of the zero table passes on a table with any single
+nonzero D error away from index zero when all 14 challenges are zero.
+Both the point-collision event and the false-sum event occur. -/
+#tooth tooth_blind_spike :
+    ∀ j d, 0 < j → j < 2^14 → d ≠ zero →
+      (spike j d).Accepted ∧
+      PointMiss ((spike j d).table 3) 14 (spike j d).point ∧
+      (spike j d).Miss := by
+  intro j d hj hj' hd
+  have hpoint : Twist.bitIndex (List.replicate 14 false) = 0 := by decide
+  have he (k : Nat) : Twist.mle ((spike j d).table k) (spike j d).point = zero := by
+    change Twist.mle (fun i => if k = 3 ∧ i = j then d else zero)
+      ((List.replicate 14 false).map Twist.bitVal) = zero
+    rw [Twist.mle_bits, hpoint, ite_eq_right (fun h => (Nat.ne_of_gt hj) h.2.symm)]
+  have hu (i : Nat) : Twist.evalTerms (spike j d).terms i =
+      neg (if i = j then d else zero) := by
+    simp [Twist.evalTerms, Twist.prodAt, terms, Twist.Factor.full, spike, sample,
+      zero_mul, mul_one, zero_add, add_zero, neg_mul, one_mul]
+  have hs : Twist.cubeSum (spike j d).terms 14 = neg d := by
+    unfold Twist.cubeSum
+    rw [Twist.sumTo_single _ hj' (fun i _ hij => by rw [hu, ite_eq_right hij, neg_zero]), hu,
+      ite_eq_left rfl]
+  have hbad : zero ≠ Twist.cubeSum (spike j d).terms 14 := by
+    rw [hs]
+    intro h
+    have e := congrArg (neg (R := Ext5)) h
+    rw [neg_zero, neg_neg] at e
+    exact hd e.symm
+  have eval : Twist.evalMle (spike j d).terms (spike j d).point = zero := by
+    simp only [terms, Twist.evalMle, Twist.prodMle, Twist.Factor.full, he, zero_mul,
+      mul_zero, add_zero]
+  refine ⟨tooth_blind_terminal.1, ⟨⟨j, hj', ?_⟩, rfl, he 3⟩,
+    ⟨hbad, ext5_gate_nodes.1, rfl, ?_⟩⟩
+  · simpa [spike] using hd
+  · rw [eval]
+    exact zero_rounds 14 []
+
+end BlindRecord.Terminal
+
+#assert_std_axioms BlindRecord.Terminal.tooth_blind_spike BlindRecord.moduleMiss_of_opened_rows
+  BlindRecord.openingPairs_difference BlindRecord.combinedOpening_of_bound_forms
+#assert_std_axioms tooth_blind_sampled_rejection BlindRecord.Terminal.tooth_blind_terminal
+
 #assert_std_axioms sampleInBall_eq_sibOf trace_sound core_sound blindChallengeCell_sound
-  blindChallenge_weight sampleInBall_of_cells blind_record_sound ntt_transpose coef_cong
+  blindChallenge_weight sampleInBall_of_cells verifyDecoded_of_exact_record ntt_transpose coef_cong
   blindLinearModule_iff
 
 end Dsig.Emit.MlDsa.Dovetail.Blind
