@@ -33,10 +33,21 @@ it.
 namespace Dreggference.Evm.NamedCollisions
 open Lean Elab Command Meta
 
+/-- Non-internal declarations of imported modules under `Dreggference`. -/
+private def dreggferenceDecls (env : Environment) : Array (Name × ConstantInfo) := Id.run do
+  let mut decls := #[]
+  for (m, d) in env.header.moduleNames.zip env.header.moduleData do
+    unless (`Dreggference).isPrefixOf m do continue
+    for n in d.constNames do
+      if n.isInternal then continue
+      let some ci := env.find? n | continue
+      decls := decls.push (n, ci)
+  return decls
+
 /-- Where a declaration's statement, one of its premises, a defined proposition's body or a
 structure's field states or assumes a collision nobody located. -/
-def unlocatedIn (env : Environment) (isOurs : Name → Bool) (ci : ConstantInfo) : MetaM (Option String) := do
-  let check (e : Expr) : MetaM (Option String) := OleanAudit.Shape.claimsCollision env isOurs 6 [] e
+def unlocatedIn (env : Environment) (isOurs : Name → Bool) (hidden : NameSet) (ci : ConstantInfo) : MetaM (Option String) := do
+  let check (e : Expr) : MetaM (Option String) := OleanAudit.Shape.claimsCollision env isOurs hidden 6 [] e
   let premises (t : Expr) : MetaM (Option String) := forallTelescope t fun xs _ => do
     for x in xs do
       if let some w ← check (← inferType x) then return some s!"takes a premise that {w}"
@@ -56,15 +67,13 @@ def unlocatedIn (env : Environment) (isOurs : Name → Bool) (ci : ConstantInfo)
 collision nobody located, with what it does. -/
 def unlocated (env : Environment) : MetaM (Array (Name × String) × NameSet) := do
   let isOurs := OleanAudit.inScope env #[`Dreggference]
+  let decls := dreggferenceDecls env
+  let hidden ← OleanAudit.Shape.hiddenCollisions env decls
   let mut out := #[]
   let mut seen : NameSet := {}
-  for (m, d) in env.header.moduleNames.zip env.header.moduleData do
-    unless (`Dreggference).isPrefixOf m do continue
-    for n in d.constNames do
-      if n.isInternal then continue
-      let some ci := env.find? n | continue
-      seen := seen.insert n
-      if let some w ← unlocatedIn env isOurs ci then out := out.push (n, w)
+  for (n, ci) in decls do
+    seen := seen.insert n
+    if let some w ← unlocatedIn env isOurs hidden ci then out := out.push (n, w)
   return (out.qsort (fun a b => a.1.toString < b.1.toString), seen)
 
 /-- Refuse to elaborate while a declaration under `Dreggference` that this file imports states or
@@ -93,10 +102,11 @@ theorem probeAssumes (_h : ∀ n : Nat, ¬ StateTrie.Collision → n = n) : True
 elab "#refuses " ns:ident* : command => do
   let env ← getEnv
   let isOurs := OleanAudit.inScope env #[`Dreggference]
+  let hidden ← liftTermElabM (OleanAudit.Shape.hiddenCollisions env (dreggferenceDecls env))
   for n in ns do
     let name ← liftCoreM (realizeGlobalConstNoOverload n)
     let some ci := env.find? name | throwError m!"{name} is not declared"
-    let r ← liftTermElabM (unlocatedIn env isOurs ci)
+    let r ← liftTermElabM (unlocatedIn env isOurs hidden ci)
     if r.isNone then throwError m!"{name} states or assumes an unnamed collision and was not refused"
 
 #refuses probeConcludes probeAssumes

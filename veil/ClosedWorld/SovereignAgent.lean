@@ -117,7 +117,7 @@ def planted (H : H_) : List (String × Mind Reflex × Game) :=
 /-! ## Worlds -/
 
 /-- What an episode did, whatever else the agent has. -/
-abbrev Did := List Nat × Nat × Nat × List Due × Option Nat
+abbrev Did := List Nat × Nat × Nat × List Due × List AssetDue × Option Nat
 
 structure World where
   s : S
@@ -137,7 +137,7 @@ inductive Act_ where
 
 /-- All that the episode can come to now, whatever is shown. -/
 def dids (g : Game) (w : World) : List Did :=
-  ((showings g.host w.s).filterMap fun x => (g.rule w.slot w.s (.crank x)).map fun t => (t.memory, t.spent, w.s.treasury - t.treasury, t.dues.drop w.s.dues.length, t.wakeAt)).eraseDups
+  ((showings g.host w.s).filterMap fun x => (g.rule w.slot w.s (.crank x)).map fun t => (t.memory, t.spent, w.s.treasury - t.treasury, t.dues.drop w.s.dues.length, t.assetDues.drop w.s.assetDues.length, t.wakeAt)).eraseDups
 
 def noted (g : Game) (w : World) : World :=
   if w.s.cut.isNone then { w with first := none } else { w with first := w.first.orElse fun _ => (dids g w).head? }
@@ -191,6 +191,9 @@ def tell : Act_ → String
   | .move (.collect _) => "a payment is collected"
   | .move (.lapse _) => "a payment goes back"
   | .move (.adopt _) => "another mind"
+  | .move (.fundVec ds) => s!"{ds.map fun (a, n) => (a.toNat, n)} for the vaults"
+  | .move (.collectAsset _) => "an asset payment is collected"
+  | .move (.lapseAsset _) => "an asset payment goes back"
 
 /-- The rule to `depth` moves, which has to be fine, and each planted fault, which has to be found within `faults`. -/
 def check (H : Host Reflex) (depth faults : Nat) : IO Unit := do
