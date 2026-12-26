@@ -466,6 +466,9 @@ order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expir
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	heavy	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow EVM_ORDER_GATE=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-gate	--ignored --nocapture
 order-fill	solana-squared-node	lib	-	crosschain_solver::admission::tests::stage_commits_to_the_exact_rebased_call	light	-	--exact
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
+order-fill	solana-squared-node	test:crosschain_solver	-	a_named_token_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
+order-fill	panzk-zkvm	lib	-	reverse_order::	light	-	-
+order-fill	solana-squared-node	lib	-	a_reverse_order_pays_by_its_receipt_or_goes_back	light	-	-
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	evm_crosschain	light	-	-
 ssq-messages	panzk-zkvm	test:solana_squared_e2e	-	calls::	light	-	--nocapture
@@ -802,7 +805,7 @@ semvm-examples	panzk-zkvm	example:hol_call	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:upgrade_publication	-	-	light	-	-
 semvm-examples	panzk-zkvm	example:proof_repository	-	-	light	-	-
 bushel-umem	panzk-zkvm	test:pool5_joinsplit_poi	-	poi_inclusion_exclusion	light	-	-
-evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifacts/evm	forge	-	DreggFi\w+Test DreggPortalTest SolanaFillTest Zku1SemVmVerifierTest CohortPrefixTest Weth9BatchPosted Quarter\w+Test Jsp2\w+Test BinPcs\w+Test TensorTreeTest WhirKeccak\w+	light	-	-
+evm-contracts	tree:dreggference/evm,dreggference/crates/dreggference-sdk/artifacts/evm	forge	-	DreggFi\w+Test DreggPortalTest SolanaFillTest Zku1SemVmVerifierTest CohortPrefixTest OrderDeliveryTest Weth9BatchPosted Quarter\w+Test Jsp2\w+Test BinPcs\w+Test TensorTreeTest WhirKeccak\w+	light	-	-
 web-wallet	tree:dreggference/web/wallet-ext	node	-	'tests/*.test.mjs'	light	-	-
 census	dsig-piop	test:law1_ast_gate	-	-	light	-	-
 one-network	panzk-zkvm	lib	-	l1_follows_an_account proofs_for_l1 solana_squared::tree::	light	-	--nocapture
