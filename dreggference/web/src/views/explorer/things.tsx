@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What an account of the ledger is, where it is more than an account that pays (`objects.ts`): its state as its kind has it, the accounts that it names, and
 // for any account what it has in the pools, books, halls and contracts of the network. And the list of all of them.
-import { For, type JSX, Match, Show, Switch } from "solid-js";
+import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain } from "../../chain";
-import { TOKEN, base58, count, decimal, short, sol, some, token } from "../../format";
+import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
 import { KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing } from "../../objects";
-import { type Fact, Facts, Panel } from "../../ui";
+import { Copy, type Fact, Facts, Panel } from "../../ui";
 import { priceOf } from "../ranges";
 import { Key, Who } from "./parts";
 
@@ -14,14 +14,14 @@ const at = (address: string) => "#/ledger/account/" + base58(address);
 export const Named = (p: { of: Thing }) => <a href={at(p.of.address)} title={base58(p.of.address)}>{nameOf(p.of)}</a>;
 const both = (h: { lamports: string; tokens: string }) => `${sol(h.lamports)} and ${token(h.tokens)}`;
 const Batch = (p: { seq: string }) => <a href={"#/ledger/" + p.seq}>{count(BigInt(p.seq))}</a>;
-/** A table that a narrow screen shows row by row, each cell after the first with its column's name. A column with `"n"` is of numbers. */
+/** A table that a narrow screen shows row by row, each cell with its column's name. A column with `"n"` is of numbers. */
 function Table(p: { head: readonly (string | readonly [string, "n"])[]; rows: readonly (readonly JSX.Element[])[] }) {
   const name = (i: number) => { const h = p.head[i]!; return typeof h === "string" ? h : h[0]; }, n = (i: number) => typeof p.head[i] === "string" ? undefined : "n";
   return <div class="scroll"><table class="stacks"><thead><tr><For each={p.head}>{(_, i) => <th scope="col" class={n(i())}>{name(i())}</th>}</For></tr></thead>
-    <tbody><For each={p.rows}>{cells => <tr><For each={cells}>{(c, i) => <td class={n(i())} data-name={i() ? name(i()) : undefined}>{c}</td>}</For></tr>}</For></tbody></table></div>;
+    <tbody><For each={p.rows}>{cells => <tr><For each={cells}>{(c, i) => <td class={n(i())} data-name={name(i())}>{c}</td>}</For></tr>}</For></tbody></table></div>;
 }
 
-const SHAPES: Record<string, string> = { ranges: "The range that the number falls in", tranches: "Tranches, the first paid first", loan: "A loan: lenders first, the borrower the rest", forecast: "How near a forecast came", curve: "A curve over the number" };
+const SHAPES: Record<string, string> = { ranges: "Outcome range", tranches: "Tranches paid in order", loan: "Lenders first, then the borrower", forecast: "Forecast accuracy", curve: "Payout curve" };
 const ASKS: Record<string, string> = { last: "the last price", mean: "the mean price", least: "the least price", most: "the highest price", touches: "whether the price touches a level", within: "whether the price stays within two levels" };
 const WAYS: Record<string, string> = { here: "to an account here", above: "to Solana", letter: "by a letter", call: "for a call outside" };
 
@@ -31,66 +31,86 @@ function State(p: { chain: Chain; of: Thing }) {
   switch (t.kind) {
     case "notes": {
       const c = t.cleared;
-      return <Facts of={[["Notes", count((t.of as { leaves?: unknown[] }).leaves?.length ?? 0)], ["Spent", count(t.of.spent.length)], ["Payments recorded", count(t.of.records.length)], ["Offers that wait", count(t.waiting)],
-        ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />: {some(c.filled, "order")} met, {count(c.passed.length + c.leftOut.length)} not</>]] as Fact[] : [])]} />;
+      return <Facts of={[["Notes", Array.isArray(t.of.leaves) ? count(t.of.leaves.length) : "Unavailable"], ["Spent", count(t.of.spent.length)], ["Payments recorded", count(t.of.records.length)], ["Pending offers", count(t.waiting)],
+        ...(c ? [["Last clearing", <>Batch <Batch seq={c.seq} />, {some(c.filled, "order")} filled, {count(c.passed.length + c.leftOut.length)} unfilled</>]] as Fact[] : [])]} />;
     }
-    case "pool": return <Show when={t.holds} fallback={<p class="empty">It holds nothing.</p>}>{h => <Facts of={[["Holds", both(h())],
+    case "proved":
+    case "pool": return <Show when={t.holds} fallback={<p class="empty">Reserves unavailable.</p>}>{h => <Facts of={[["Reserves", both(h())],
+      ...(t.kind === "proved" ? [["Fee rate", decimal(BigInt(t.holds.feeParts), 2) + "%"]] as Fact[] : []),
       ...(BigInt(h().lamports) > 0n ? [["Price", `${decimal(BigInt(h().tokens) * 1_000_000_000n / BigInt(h().lamports), 6)} ${TOKEN} for 1 SOL`]] as Fact[] : [])]} />}</Show>;
     case "clmm": return <>
-      <Facts of={[["Holds", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
+      <Facts of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
       <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
-        rows={t.of.ranges.map(r => ["Range " + r.id, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
+        rows={t.of.ranges.map(r => [r.id, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
     case "book": {
       const offers = () => t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").sort((a, b) => Number(b.ask) - Number(a.ask) || Number(BigInt(a.price) - BigInt(b.price)));
       return <>
         <Facts of={[["Makers", <For each={t.of.makers}>{m => <><Who of={m} /> </>}</For>], ["Offers", count(offers().length)]]} />
-        <Show when={offers().length} fallback={<p class="empty">No offer rests in it.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}
+        <Show when={offers().length} fallback={<p class="empty">No open offers.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}
           rows={offers().map(s => [s.ask ? "Sells" : "Buys", sol(s.price), token(s.qty), t.of.makers[s.maker - 1] ? <Who of={t.of.makers[s.maker - 1]!} /> : "–"])} /></Show></>;
     }
     case "hall": {
       const goods = t.of.market.goods, things = directory(p.chain);
       return <>
         <Facts of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={at(s().address)}>{g.name}</a>}</Show></>}</For>],
-          ["Batch of the hall", count(BigInt(t.of.batch))], ["It closes at slot", count(BigInt(t.of.closes))], ["Orders that wait", count(t.of.waiting.length)], ["Orders to take out", count(t.of.ended.length)]]} />
-        <Show when={t.of.resolved.length}><Table head={["Batch of the hall", ["In batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}
+          ["Hall batch", count(BigInt(t.of.batch))], ["Closing slot", count(BigInt(t.of.closes))], ["Pending orders", count(t.of.waiting.length)], ["Ready to collect", count(t.of.ended.length)]]} />
+        <Show when={t.of.resolved.length}><Table head={["Hall batch", ["Ledger batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}
           rows={t.of.resolved.map(r => ["Batch " + count(BigInt(r.batch)), <Batch seq={r.seq} />, ...goods.map((_, i) => r.prices[i] === undefined ? "–" : sol(r.prices[i]!)), count(r.orders.length)])} /></Show></>;
     }
     case "store": return <Facts of={[["Good", `${t.good.name} (asset ${t.good.asset})`], ["Its hall", <Who of={t.hall} />]]} />;
     case "claims": {
       const m = t.of, w = m.watch, out = m.outcome;
       return <>
-        <Facts of={[["Paid by", SHAPES[Object.keys(m.of.shape)[0]!] ?? Object.keys(m.of.shape)[0]!], ["The number is", `${ASKS[w.asks.of] ?? w.asks.of}, at ${some(w.count, "slot")} from ${count(BigInt(w.from))} to ${count(BigInt(w.until))}`],
-          ["Slots read so far", `${count(w.taken)} of ${count(w.count)}`], ["Sets of claims out", count(BigInt(m.sets))],
-          ...(out ? [["Outcome", out.number === null ? "Its batches were not made in time: each claim is paid an even part" : "The number came to " + count(BigInt(out.number))]] as Fact[] : [["Deadline", "slot " + count(BigInt(m.of.deadline))]] as Fact[]),
-          ...(m.hall ? [["Orders that wait", count(m.hall.waiting.length)], ["Orders to take out", count(m.hall.ended.length)]] as Fact[] : [])]} />
+        <Facts of={[["Payout rule", SHAPES[Object.keys(m.of.shape)[0]!] ?? Object.keys(m.of.shape)[0]!], ["Observation", `${ASKS[w.asks.of] ?? w.asks.of}, at ${some(w.count, "slot")} from ${count(BigInt(w.from))} to ${count(BigInt(w.until))}`],
+          ["Slots read so far", `${count(w.taken)} of ${count(w.count)}`], ["Outstanding sets", count(BigInt(m.sets))],
+          ...(out ? [["Outcome", out.number === null ? "Deadline missed. Each claim pays an equal share." : count(BigInt(out.number))]] as Fact[] : [["Deadline", "slot " + count(BigInt(m.of.deadline))]] as Fact[]),
+          ...(m.hall ? [["Pending orders", count(m.hall.waiting.length)], ["Ready to collect", count(m.hall.ended.length)]] as Fact[] : [])]} />
         <Table head={["Claim", ...(out ? [["Paid", "n"] as const] : []), ...(m.hall?.last ? [["Last price", "n"] as const] : [])]}
-          rows={m.of.legs.map((leg, i) => [leg, ...(out ? [sol(out.pays[i] ?? "0")] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
+          rows={m.of.legs.map((leg, i) => [leg, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
-    case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Paid for each row saved", sol(t.of.reward)], ["Principal, which no improvement touches", sol(t.of.principal)],
-      ["Its circuit now", `${some(Number(t.of.cost), "row")}, ${some(Number(t.of.steps), "step")}`], ["Paid out so far", sol(t.of.released)]]} />;
-    case "identity": return <Facts of={[["Verified by", t.of.by.name ? `the ${t.of.by.name} verifier` : <Key of={t.of.by.digest} what="the verifier's digest" />], ["The verifier takes", `${some(Number(t.of.by.steps), "step")}, ${some(t.of.by.size, "byte")}`],
-      ["Its state", t.of.store === "opened" ? "Public" : "Committed: its stewards sign for each new root"], ["Bounty left", sol(t.of.bounty)], ["Paid for each step saved", sol(t.of.reward)], ["Stewards", count(t.of.stewards.length)], ["Payments in that wait", count(t.of.inbox.length)]]} />;
+    case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Reward per row saved", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
+      ["Current circuit", `${some(Number(t.of.cost), "row")}, ${some(Number(t.of.steps), "step")}`], ["Paid out so far", sol(t.of.released)]]} />;
+    case "identity": return <Facts of={[["Verified by", t.of.by.name ? `the ${t.of.by.name} verifier` : <Key of={t.of.by.digest} what="the verifier's digest" />], ["Verifier cost", `${some(Number(t.of.by.steps), "step")}, ${some(t.of.by.size, "byte")}`],
+      ["State", t.of.store === "opened" ? "Public" : "Committed: its stewards sign for each new root"], ["Bounty left", sol(t.of.bounty)], ["Paid for each step saved", sol(t.of.reward)], ["Stewards", count(t.of.stewards.length)], ["Pending payments", count(t.of.inbox.length)]]} />;
     case "agent": {
       const a = t.of;
       return <>
-        <Facts of={[["Holds", sol(a.held)], ["Reserve, which it never spends", sol(a.reserve)], ["May spend in an epoch", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch)], ["Episodes", count(BigInt(a.episodes))],
-          ["Mind", a.mind.is === "reflex" ? `${some(a.mind.rules.length, "rule")} that every receiver runs` : "A brain whose answers are proved"], ["Letters that wait", count(a.inbox.length)],
-          ["What anybody can do now", a.next === "cut" ? "Cut off the letters that wait" : a.next === "crank" ? "Have its next episode made" : a.next === "pass" ? "Pass this turn" : "Nothing: it waits for a letter"]]} />
-        <Show when={a.dues.length}><Table head={["It owes", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
+        <Facts of={[["Holds", sol(a.held)], ["Reserve", sol(a.reserve)], ["Epoch limit", sol(a.epoch_cap)], ["Spent in this epoch", sol(a.spent_epoch === a.epoch ? a.spent : "0")], ["Episodes", count(BigInt(a.episodes))],
+          ["Mind", a.mind.is === "reflex" ? `${some(a.mind.rules.length, "rule")} that every receiver runs` : "A brain whose answers are proved"], ["Pending letters", count(a.inbox.length)],
+          ["Next action", a.next === "cut" ? "Cut off the letters that wait" : a.next === "crank" ? "Have its next episode made" : a.next === "pass" ? "Pass this turn" : "Nothing: it waits for a letter"]]} />
+        <Show when={a.dues.length}><Table head={["Recipient", ["Amount", "n"], "How"]} rows={a.dues.map(d => [<Who of={d.to} />, sol(d.lamports), WAYS[d.way] ?? d.way])} /></Show></>;
     }
     case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
-    case "child": return <Facts of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Accounts on their way down", count(t.of.waiting)], ["Holder of its accounts here", <Who of={t.holder} />]]} />;
+    case "child": return <Facts of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Incoming accounts", count(t.of.waiting)], ["Parent account", <Who of={t.holder} />]]} />;
   }
 }
 
-/** What the account at an address is, where it is more than an account that pays. */
+/** Open the object itself when the destination has a route for its address. */
+function destination(t: Thing): string {
+  const byAddress = ["book", "claims", "contract", "identity", "agent"].includes(t.kind);
+  return "#/" + KINDS[t.kind].at + (byAddress ? "/" + t.address : "");
+}
+
+/** The node's object data is separate from the balance that the browser verifies. */
 export function What(p: { chain: Chain; address: string }) {
   const thing = () => directory(p.chain).at(p.address);
-  return <Show when={thing()} keyed>{t => <Panel title={KINDS[t.kind].one} note={KINDS[t.kind].is} side={<a href={"#/" + KINDS[t.kind].at}>{KINDS[t.kind].act}</a>}>
-    <State chain={p.chain} of={t} />
-    <p class="fine">The node says this of it.</p></Panel>}</Show>;
+  return <Show when={thing()} keyed>{t => {
+    const links = new Map<string, Set<string>>();
+    for (const ref of refs(t)) {
+      if (!links.has(ref.address)) links.set(ref.address, new Set());
+      links.get(ref.address)!.add(ref.as);
+    }
+    return <Panel title={label(t)} note={KINDS[t.kind].is} side={<a href={destination(t)}>{KINDS[t.kind].act}</a>}>
+      <State chain={p.chain} of={t} />
+      <Show when={links.size}><details class="settings">
+        <summary>{some(links.size, "linked account")}</summary>
+        <Table head={["Account", "Role"]} rows={[...links].map(([address, roles]) => [<Who of={address} />, [...roles].join(", ")])} />
+      </details></Show>
+      <p class="fine">Reported by the node. <a href={"#/ledger/objects/" + t.kind}>{KINDS[t.kind].many} in Explorer</a></p>
+    </Panel>;
+  }}</Show>;
 }
 
 /** What an account has in the things of the network. */
@@ -106,22 +126,64 @@ export function Held(p: { chain: Chain; address: string }) {
     return [...lines.values()];
   };
   const which = (l: string[]) => l.length <= 6 ? l.join(", ") : `${l.slice(0, 5).join(", ")} and ${count(l.length - 5)} more`;
-  return <Show when={held().length}><Panel title="Across the network" note="Where a pool, a book, a hall, a market or a contract names this account.">
-    <Table head={["Where", "As", ["Times", "n"], "Which"]} rows={held().map(h => [<Named of={h.thing} />, h.as, count(h.times), which(h.which) || "–"])} /></Panel></Show>;
+  return <Show when={held().length}><Panel title="Objects linked to this account">
+    <Table head={["Object", "Role", ["References", "n"], "Details"]} rows={held().map(h => [<Named of={h.thing} />, h.as, count(h.times), which(h.which) || "–"])} /></Panel></Show>;
 }
 
-/** Every thing of the network, kind by kind. */
-export function Things(p: { chain: Chain }) {
-  const things = directory(p.chain), kinds = () => (Object.keys(KINDS) as Kind[]).filter(k => things.all().some(t => t.kind === k));
-  return <Switch>
-    <Match when={!things.read()}><p class="empty" role="status">Reading what this ledger keeps…</p></Match>
-    <Match when={true}>
-      <Show when={things.silent().length}><p class="banner" role="alert">The node did not answer for {things.silent().join(", ")}. What is theirs is not in this list, and may well exist.</p></Show>
-      <Show when={kinds().length} fallback={<p class="empty">{p.chain.network()?.name} keeps accounts that pay, and nothing else.</p>}>
-        <Panel title="What this ledger keeps" note="Each of these lives in an account of the ledger. Open one for its state, and for the accounts that it names.">
-          <For each={kinds()}>{k => <><h3>{KINDS[k].many}</h3>
-            <Table head={["Which", "Address", "Where it stands", ["Accounts it names", "n"]]} rows={things.all().filter(t => t.kind === k).map(t => [<a href={at(t.address)}>{label(t)}</a>,
-              <span class="who" title={base58(t.address)}>{short(base58(t.address), 5, 4)}</span>, standing(t), count(new Set(refs(t).map(r => r.address)).size)])} /></>}</For></Panel></Show>
-    </Match>
-  </Switch>;
+/** Partial responses must never look like an empty ledger. */
+export function Incomplete(p: { chain: Chain }) {
+  const things = directory(p.chain);
+  return <Show when={things.silent().length}>
+    <p class="banner" role="alert">Missing object data from {things.silent().join(", ")}.{" "}
+      <button class="text" type="button" disabled={things.loading()} onClick={things.retry}>{things.loading() ? "Retrying…" : "Retry"}</button>
+    </p>
+  </Show>;
+}
+
+/** A kind is a route so Back returns to the same list after opening an account. */
+export function Things(p: { chain: Chain; kind: string }) {
+  const things = directory(p.chain);
+  const totals = createMemo(() => {
+    const counts = new Map<Kind, number>();
+    for (const t of things.all()) counts.set(t.kind, (counts.get(t.kind) ?? 0) + 1);
+    return counts;
+  });
+  const kinds = () => [...totals().keys()];
+  const shown = () => p.kind ? things.all().filter(t => t.kind === p.kind) : things.all();
+  const all = "#/ledger/objects";
+  return <Show when={things.read()} fallback={<p class="empty" role="status">Loading objects…</p>}>
+    <Incomplete chain={p.chain} />
+    <Show when={things.all().length} fallback={<Show when={!things.silent().length}>
+      <p class="empty">No objects listed on {p.chain.network()?.name}. Search for an account by address or <a href="#/ledger">browse batches</a>.</p>
+    </Show>}>
+      <div class="object-directory">
+        <nav aria-label="Object types">
+          <a href={all} aria-current={!p.kind ? "page" : undefined}>All objects <span>{count(things.all().length)}</span></a>
+          <For each={kinds()}>{k =>
+            <a href={all + "/" + k} aria-current={p.kind === k ? "page" : undefined}>{KINDS[k].many} <span>{count(totals().get(k)!)}</span></a>
+          }</For>
+        </nav>
+        <label class="object-picker">Type
+          <select onChange={e => { location.hash = e.currentTarget.value; }}>
+            <option value={all} selected={!p.kind}>All objects ({count(things.all().length)})</option>
+            <For each={kinds()}>{k => <option value={all + "/" + k} selected={p.kind === k}>{KINDS[k].many} ({count(totals().get(k)!)})</option>}</For>
+          </select>
+        </label>
+        <Show when={shown().length} fallback={<p class="empty">No objects of this type. <a href={all}>Show all objects</a></p>}>
+          <table class="object-list" aria-label="Objects reported by the node">
+            <thead><tr><th scope="col">Object</th><th scope="col">Address</th><th scope="col">State</th><th scope="col" class="n">Linked accounts</th></tr></thead>
+            <tbody><For each={shown()}>{t => {
+              const linked = new Set(refs(t).map(r => r.address)).size;
+              return <tr data-kind={KINDS[t.kind].many}>
+                <td><a href={at(t.address)}>{label(t)}</a><Show when={t.kind === "claims"}><small class="under">{KINDS[t.kind].one}</small></Show></td>
+                <td><Copy text={base58(t.address)} what="the account address" head={5} tail={4} /></td>
+                <td>{standing(t)}</td>
+                <td class="n"><span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span></td>
+              </tr>;
+            }}</For></tbody>
+          </table>
+        </Show>
+      </div>
+    </Show>
+  </Show>;
 }

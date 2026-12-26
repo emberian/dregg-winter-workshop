@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Alpenglow Unified-Log Proof Explorer & Interactive Byte-Flipper Verifier:
-// search, batches, L1 crossings, vault root frame, and live 1-bit proof/cert refuter.
-import { For, Match, Show, Switch, createEffect, createSignal, on } from "solid-js";
+// One search across the explorer. Object names come from the current ledger directory.
+import { For, Match, Show, Switch, createEffect, createSignal, on, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { type Act, type Found, explore } from "../explorer";
 import { base58, count, said, short } from "../format";
@@ -29,42 +28,40 @@ import { Named, Things } from "./explorer/things";
 import { Vault } from "./explorer/vault";
 import { SealedOrders } from "./producers";
 
-const PAGES = [["", "Batches"], ["objects", "Objects"], ["moves", "Deposits and withdrawals"], ["vault", "Vault"]] as const;
+const PAGES = [["", "Batches"], ["objects", "Objects"], ["moves", "Transfers"], ["vault", "Vault"]] as const;
 
 export function Ledger(p: { chain: Chain; session: Session; at: string; embedded?: boolean }) {
-  const { chain } = p, page = () => PAGES.find(x => x[0] === p.at)?.[0];
+  const { chain } = p;
+  const objects = () => p.at === "objects" || p.at.startsWith("objects/");
+  const page = () => objects() ? "objects" : PAGES.find(x => x[0] === p.at)?.[0];
   // Every page of the explorer names accounts by what they are.
   directory(chain);
   const latestBatch = () => {
     const b = chain.state()?.batches;
-    return b && b !== "0" ? count(BigInt(b) - 1n) : "0";
+    return b && b !== "0" ? count(BigInt(b) - 1n) : "";
+  };
+  const latestSettled = () => {
+    const seq = chain.status()?.vault?.seq;
+    return seq === undefined || seq <= 0 ? "None" : `#${count(seq - 1)}`;
   };
   const vaultRoot = () => chain.network()?.vault ?? "";
   /** By whose stake the last batch is final, where producers vote on it, and otherwise what Solana takes a batch on. */
   const finality = () => {
     const s = chain.status(), f = s?.producers?.final;
     if (f?.signed && f.total) return { value: `batch ${f.seq}`, sub: `final by ${f.signed} of ${f.total} stake` };
-    return { value: s?.certified_seq == null ? "no batch yet" : `batch ${s.certified_seq}`, sub: s?.settled_by === "proof" ? "certified, settled by proof" : s?.settled_by === "committee" ? "certified, settled by committee" : "certified" };
+    if (s?.certified_seq == null) return { value: "no batch yet", sub: "" };
+    const settled = chain.settles(s.certified_seq).done;
+    return { value: `batch ${s.certified_seq}`, sub: settled && s.settled_by ? `certified, settled by ${s.settled_by}` : "certified" };
   };
-
-  return <div class="bn">
-    <Show when={!p.embedded && page() !== undefined}>
-      <div class="lens-head">
-        <div>
-          <h1>Explorer</h1>
-          <Show when={lens() !== "trade"}>
-            <p class="lead">
-              Batches as this browser checks them, deposits and withdrawals, the vault, and a framed specimen whose bytes can be flipped.
-            </p>
-          </Show>
-        </div>
-        <div class="actions">
-          <a class="button" href="#/studio">ZK Generative Studio</a>
-        </div>
-      </div>
-    </Show>
-
+  return <div class="explorer">
+    <div class="explorer-head">
+      <Show when={!p.embedded && page() !== undefined} fallback={<a href="#/ledger">Explorer</a>}><h1>Explorer</h1></Show>
+      <Search chain={chain} at={p.at} />
+    </div>
     <Show when={page() !== undefined}>
+      <nav class="tabs" aria-label="Explorer">
+        <For each={PAGES}>{([at, name]) => <a href={"#/ledger" + (at && "/" + at)} aria-current={page() === at ? "page" : undefined}>{name}</a>}</For>
+      </nav>
       <Plates label="What the network last made final">
         <Plate
           label="Finality"
@@ -73,21 +70,21 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
           state={chain.link().is === "up" ? "ok" : "wait"}
         />
         <Plate
-          label="Settled Batches"
-          value={`#${latestBatch()}`}
-          sub={chain.state()?.slot ? `slot ${count(BigInt(chain.state()!.slot))} of the ledger` : undefined}
+          label="Latest settled batch"
+          value={latestSettled()}
+          sub={latestBatch() ? `Latest known batch #${latestBatch()}` : "No known batch yet"}
         />
       </Plates>
 
       <Show when={lens() === "verify"}>
         <Panel
-          title="Flip a byte of a framed specimen"
-          note="An 80-byte frame laid out as the head of a proof is. Flip one bit and its verifier says which check refuses the frame, and at which byte. It is not a proof of a batch: those are checked on the batch's own page."
+          title="Test the proof header"
+          note="Change one bit in a sample header to see which check fails. Open a batch to check its actual data."
           side={<Badge kind="browser">Checked in this browser</Badge>}
         >
           <ByteFlipperVerifier initialKind="mosaic_gbf2" />
         </Panel>
-        <Panel title="Root Public Input Frame & Mechanized Soundness" side={<Badge kind="browser">Verify / Math</Badge>}>
+        <Panel title="Proof inputs and theorems" side={<Badge kind="browser">Verify / Math</Badge>}>
           <div class="theorem-chips">
             <TheoremChip name="SolanaSquaredBook.ClosedSound" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/ClosedSound.lean" />
             <TheoremChip name="Samasika.Theorem2" path="panzk/lean/PanZk/Zkvm/Samasika/Theorem2.lean" />
@@ -98,13 +95,13 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
             of={[
               ["Public frame tuple", "(pre_root, post_root, inputs_chain, exits_root, roster_or_qax_root)"],
               ["Vault identity", short(vaultRoot(), 12, 8)],
-              ["Unilateral exit bound", "ESCAPE / RESOLVE_LIVENESS guaranteed <= 2 Td without committee liveness"],
+              ["Withdrawal rules", <a href="#/ledger/vault">View vault conditions</a>],
             ]}
           />
         </Panel>
       </Show>
 
-      <Show when={lens() === "wire"}>
+      <Show when={lens() === "wire" && latestBatch()}>
         <AgentIntentHook
           intent="solana2.explorer.verify_batch_proof"
           schema={{
@@ -116,16 +113,14 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
             },
           }}
           cli={`solana-squared ledger verify --batch ${latestBatch().replaceAll(",", "")}`}
-          sdk={`await chain.node().batch(${latestBatch().replaceAll(",", "")});`}
+          sdk={`await chain.batch(${latestBatch().replaceAll(",", "")});`}
         />
       </Show>
     </Show>
 
-    <Search chain={chain} small={page() === undefined} at={p.at} />
-    <Show when={page() !== undefined}><nav class="tabs" aria-label="Explorer"><For each={PAGES}>{([at, name]) => <a href={"#/ledger" + (at && "/" + at)} aria-current={p.at === at ? "page" : undefined}>{name}</a>}</For></nav></Show>
     <Switch fallback={<p class="empty">The explorer has no page {p.at}.</p>}>
       <Match when={p.at === ""}><Batches chain={chain} /><Show when={chain.status()?.sealed}>{s => <SealedOrders of={s()} now={chain.round()} many={!!chain.producers()} />}</Show></Match>
-      <Match when={p.at === "objects"}><Things chain={chain} /></Match>
+      <Match when={objects()}><Things chain={chain} kind={p.at.slice("objects/".length)} /></Match>
       <Match when={p.at === "moves"}><Moves chain={chain} /></Match>
       <Match when={p.at === "vault"}><Vault chain={chain} /></Match>
       <Match when={/^\d+$/.test(p.at) && p.at}>{at => <Batch chain={chain} seq={Number(at())} />}</Match>
@@ -136,29 +131,46 @@ export function Ledger(p: { chain: Chain; session: Session; at: string; embedded
 }
 
 /** Finds a batch by its number, an account by its address, and a transaction by its digest here or its signature on Solana. */
-function Search(p: { chain: Chain; small: boolean; at: string }) {
+function Search(p: { chain: Chain; at: string }) {
   const [query, setQuery] = createSignal(""), [above, setAbove] = createSignal<Found & { is: "solana" }>(), [called, setCalled] = createSignal<Thing[]>([]);
-  createEffect(on(() => p.at, () => { setQuery(""); setAbove(undefined); setCalled([]); find.clear(); }, { defer: true }));
-  /** The things of the network whose name or kind has the words in it. An address or a number is none of them. */
-  const byName = (q: string) => q.length < 3 || /^\d+$/.test(q) || /^[0-9A-Za-z]{32,}$/.test(q) ? [] : directory(p.chain).all().filter(t => [label(t), KINDS[t.kind].one, KINDS[t.kind].many].some(n => n.toLowerCase().includes(q.toLowerCase())));
-  const go = (to: string) => { setQuery(""); location.hash = "#/ledger/" + to; };
+  // A slow reply must not take someone away from a different page or a newer search.
+  let revision = 0;
+  const clear = (text: string) => { revision++; setQuery(text); setAbove(undefined); setCalled([]); find.clear(); };
+  onCleanup(() => revision++);
+  createEffect(on(() => p.at, () => clear(""), { defer: true }));
+  const go = (to: string) => { clear(""); location.hash = "#/ledger/" + to; };
   const find = doing(async () => {
-    const q = query().trim().replace(/,(?=\d{3})/g, "");
+    const q = query().trim().replace(/,(?=\d{3})/g, ""), start = revision;
     setAbove(undefined); setCalled([]);
     if (!q) return;
-    const things = byName(q);
-    if (things.length === 1) return go("account/" + base58(things[0]!.address));
-    if (things.length) { setCalled(things); return; }
-    if (!/^[0-9A-Za-z]{1,100}$/.test(q)) throw new Error("Nothing of this network is called so. A batch number, an address and a transaction have no spaces or signs in them.");
-    const { found: f } = await explore<{ found: Found | null }>(p.chain, "/find/" + q).catch(e => { throw new Error("The search does not answer. " + said(e)); });
+    const dir = directory(p.chain);
+    if (!/^\d+$/.test(q) && !/^[0-9A-Za-z]{32,}$/.test(q)) {
+      if (!dir.read()) throw new Error("Object names are still loading. Try again in a moment.");
+      const matches = dir.all().filter(t => [label(t), KINDS[t.kind].one, KINDS[t.kind].many].some(n => n.toLowerCase().includes(q.toLowerCase())));
+      if (matches.length === 1) return go("account/" + base58(matches[0]!.address));
+      if (matches.length) { setCalled(matches); return; }
+      if (dir.silent().length) throw new Error("No match in the available objects. Some object data is missing.");
+      throw new Error("No matching object. Enter a batch number, an address, or a transaction to search the ledger.");
+    }
+    if (!/^[0-9A-Za-z]{1,100}$/.test(q)) throw new Error("Check the length of the address or transaction.");
+    const response = await explore<{ found: Found | null }>(p.chain, "/find/" + q).catch(e => {
+      if (start === revision) throw new Error("Search failed. " + said(e));
+    });
+    if (start !== revision || !response) return;
+    const f = response.found;
     if (f?.is === "batch") go(String(f.seq)); else if (f?.is === "transaction") go("tx/" + f.digest); else if (f?.is === "account") go("account/" + f.address);
     else if (f?.is === "solana") setAbove(f);
-    else throw new Error(/^\d+$/.test(q) ? `There is no batch ${q} yet.` : "Nothing here has this. A transaction appears a few seconds after it was sent. One on Solana is found if it named this network's vault.");
+    else throw new Error(/^\d+$/.test(q) ? `There is no batch ${q} yet.` : "No match. Check the address or transaction. Recent transactions may take a few seconds to appear.");
   });
-  return <form class="search" classList={{ small: p.small }} role="search" onSubmit={e => { e.preventDefault(); void find.start(); }}>
-    <label class="field"><span classList={{ unseen: p.small }}>Batch, address, transaction or name</span><span class="box"><input type="text" value={query()} placeholder={p.small ? "Batch, address, transaction or name" : ""} autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => { setQuery(e.currentTarget.value); find.clear(); setAbove(undefined); setCalled([]); }} /></span></label>
-    <Go of={find} name="Search" busy="Searching…" quiet />
-    <Show when={called().length}><p class="outcome" role="status">{called().length} are called so: <For each={called()}>{(t, i) => <>{i() > 0 && ", "}<Named of={t} /></>}</For></p></Show>
+  return <form class="search" role="search" onSubmit={e => { e.preventDefault(); void find.start(); }}>
+    <label class="field"><span class="unseen">Batch, address, transaction or object name</span>
+      <span class="box"><input type="text" value={query()} placeholder="Batch, address, transaction or name" autocomplete="off" autocapitalize="off" spellcheck={false} onInput={e => clear(e.currentTarget.value)} /></span>
+    </label>
+    <Go of={find} name="Search" busy="Searching…" disabled={!query().trim()} />
+    <Show when={called().length}><div class="search-results">
+      <p role="status">{count(called().length)} matching objects</p>
+      <ul><For each={called()}>{t => <li><Named of={t} /></li>}</For></ul>
+    </div></Show>
     <Show when={above()}>{f => <p class="outcome" role="status">That is a transaction on Solana. <For each={f().acts as Act[]}>{a => <Show when={acted(a)}>{t => <>{t()}. </>}</Show>}</For><Show when={f().seq !== null}><a href={"#/ledger/" + f().seq}>Batch {f().seq}</a>, </Show><Sent chain={p.chain} of={f().signature}>see it on Solana</Sent></p>}</Show>
   </form>;
 }

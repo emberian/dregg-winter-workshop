@@ -12,15 +12,25 @@ const stake = (n: string) => decimal(BigInt(n), 6) + " DREGG";
 
 function Alone(p: { chain: Chain; v: At & { read: true } }) {
   const v = () => p.v, now = () => p.chain.status()?.l1_slot ?? v().slot, wait = () => v().freezes_slot === null ? undefined : between(now(), v().freezes_slot!, v().slot_ms);
-  return <Panel title="If the network stops" note={v().frozen ? "The vault is frozen for good. What the last settled batch says of an account is what its holder can take out." : "What the vault program on Solana lets a holder do without the operator."}>
+  return <Panel title="If the network stops" side={<a href="#/docs/user-manual/when-no-batch-comes-any-more">Recovery guide</a>}>
     <dl class="rights">
-      <dt>Collect a withdrawal</dt><dd><b data-tone="good">Now.</b> Once a batch has settled, anybody can have Solana pay what it pays out. The SOL can only go to the address in the batch.</dd>
-      <Show when={!v().frozen} fallback={<><dt>Take the account's SOL</dt><dd><b data-tone="good">Now.</b> The holder signs where it should go, and shows the vault the account's path under the last settled state. The command is <code>solana-squared escape</code>, for accounts under a key whose file you have. The wallet of this site cannot do it yet.</dd>
-        <dt>Take back a deposit</dt><dd><b data-tone="good">Now,</b> if no batch had taken it in. Anybody can have Solana send it back.</dd></>}>
-        <dt>Settle a batch</dt><dd><b data-tone="good">Now,</b> for whoever has the batch, its {v().settles_by === "proof" ? "signatures and its proof" : "signatures"}. It does not have to be the operator.</dd>
-        <dt>Freeze the vault</dt><dd><Show when={v().freezes_slot !== null} fallback="Never: this vault was opened without a time for it."><Show when={v().freezes_slot! > now()} fallback={<b data-tone="bad">Now: no batch has settled for too long.</b>}><b>In {apart(now(), v().freezes_slot!, v().slot_ms)},</b>{wait() !== undefined && <> on {day(Date.now() + wait()!)},</>} if no batch settles before then. Each batch starts the time again.</Show></Show></dd>
-        <dt>Take the account's SOL</dt><dd>After that. The holder signs where it should go, and shows the vault the account's path in the last settled state. Any node that kept that state can give the path. The wallet of this site cannot do it yet. Deposits that no batch took go back.</dd></Show>
-    </dl></Panel>;
+      <dt>Collect a withdrawal</dt>
+      <dd>Anyone can claim a settled withdrawal. The SOL goes to the address in the batch.</dd>
+      <Show when={!v().frozen} fallback={<>
+        <dt>Recover a deposit</dt><dd>Anyone can return a deposit that no batch took.</dd>
+      </>}>
+        <dt>Settle a batch</dt><dd>Anyone with the batch and its {v().settles_by === "proof" ? "signatures and proof" : "signatures"} can submit it.</dd>
+        <dt>Freeze the vault</dt>
+        <dd><Show when={v().freezes_slot !== null} fallback="This vault has no freeze deadline.">
+          <Show when={v().freezes_slot! > now()} fallback={<b data-tone="bad">The freeze deadline has passed.</b>}>
+            Anyone can freeze the vault in <strong>{apart(now(), v().freezes_slot!, v().slot_ms)}</strong>{wait() !== undefined && <> on {day(Date.now() + wait()!)}</>} if no further batch settles.
+          </Show>
+        </Show></dd>
+      </Show>
+      <dt>Recover SOL after a freeze</dt>
+      <dd>Use <code>solana-squared escape</code> with your key file or recovery code and evidence from the last settled state. The web wallet cannot do this. Funds left in pools, order books and other markets cannot be recovered this way.</dd>
+    </dl>
+  </Panel>;
 }
 
 export function Vault(p: { chain: Chain }) {
@@ -28,21 +38,26 @@ export function Vault(p: { chain: Chain }) {
   const how = (x: At & { read: true }) => x.settles_by === "proof" ? "A proof of each batch, which the vault checks" : x.settles_by === "run" ? "Running each batch on Solana" : "The committee's signatures";
   const events = () => (v()?.events ?? []).flatMap(e => e.acts.flatMap(a => { const text = acted(a); return text && !["deposit", "entry", "paid", "settled"].includes(a.is) ? [{ e, text }] : []; }));
   const now = () => chain.status()?.l1_slot ?? v()!.slot, last = () => between(v()!.last_settled_slot, now(), v()!.slot_ms);
-  return <Show when={v()} fallback={<p class={at.error() ? "banner" : "empty wait"} role="status">{at.error() ?? "Reading the vault from Solana…"}</p>}>{v => <>
-    <p class="lead">{v().frozen ? "The vault is frozen for good." : <>The vault holds {sol(v().held_lamports)}{s()?.owed_lamports != null && (s()!.solvent ? <>, which covers all {sol(s()!.owed_lamports!)} that accounts here have</> : <b data-tone="bad">, and owes {sol(s()!.owed_lamports!)}</b>)}.</>}</p>
-    <div class="columns"><div class="stack wide"><Alone chain={chain} v={v()} />
-      <Show when={v().committee}>{c => <Panel title={chain.producers() ? "Producers" : "Committee"} note={<>A batch needs the signatures of {c().quorum} of {c().size} members. They say that its data was published{v().settles_by === "proof" ? "; that its payments are correct is proved" : ", and that its payments are correct"}.</>}>
-        <table><thead><tr><th scope="col">Member</th><th scope="col">Key</th><th scope="col" class="n">Signed, of the last {count(c().counted)}</th></tr></thead>
-          <tbody><For each={c().members}>{(m, i) => <tr><td>{i() + 1}</td><td><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n">{count(m.signed)}</td></tr>}</For></tbody></table>
-        <p class="fine">Epoch {count(c().epoch)}. The first {c().quorum} signatures to arrive go into a batch, so a member that is always a moment later signs few. At each hand-over the members make new keys and give up the old ones.</p></Panel>}</Show>
-      <Show when={events().length}><Panel title="What else happened to the vault">
-        <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col">Transaction</th></tr></thead><tbody><For each={events()}>{x => <tr><td class="n"><When at={seconds(x.e.at)} /></td><td>{x.text}</td><td><Sent chain={chain} of={x.e.signature} /></td></tr>}</For></tbody></table></Panel></Show>
+  return <Show when={v()} fallback={<p class={at.error() ? "banner" : "empty wait"} role="status">{at.error() ?? (at.value() ? "This node could not read the vault on Solana." : "Reading the vault from Solana…")}</p>}>{v => <>
+    <Show when={v().frozen}><p class="banner" role="alert">The vault is permanently frozen.</p></Show>
+    <div class="columns"><div class="stack wide">
+      <Panel title="Vault on Solana" side={<a href="#/ledger/moves">View transfers</a>}>
+        <Facts of={[
+          ["Held", <strong>{sol(v().held_lamports)}</strong>],
+          ["Owed to accounts", s()?.owed_lamports == null ? "Unavailable" : sol(s()!.owed_lamports!), s()?.solvent === false ? "bad" : undefined],
+          ["Vault", <Above chain={chain} of={v().vault} />], ["Program", <Above chain={chain} of={v().program} />], ["State", <Key of={v().state} what="the state's root" />], ["Batches settled", count(v().next_batch)],
+        ["Last settlement", v().next_batch === 0 ? "none yet" : last() === undefined ? apart(v().last_settled_slot, now(), null) + " ago" : <When at={Date.now() - last()!} />], ["Deposits", `${count(v().deposits)}, ${v().waiting.length ? count(v().waiting.length) : "none"} waiting`],
+        ["Settlement method", how(v())], ...(v().room ? [["Batch limits", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
+      <Show when={v().committee}>{c => <Panel title={chain.producers() ? "Producers" : "Committee"} note={<>{c().quorum} of {c().size} members must sign each batch.</>}>
+        <table class="stacks"><thead><tr><th scope="col">Member</th><th scope="col">Key</th><th scope="col" class="n">Signed in last {count(c().counted)}</th></tr></thead>
+          <tbody><For each={c().members}>{(m, i) => <tr><td data-name="Member">{i() + 1}</td><td data-name="Key"><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n" data-name={"Signed in last " + count(c().counted)}>{count(m.signed)}</td></tr>}</For></tbody></table>
+        <p class="fine">Epoch {count(c().epoch)}. Only the first {c().quorum} signatures count toward each batch. Members rotate keys at each handover.</p></Panel>}</Show>
+      <Show when={events().length}><Panel title="Vault events">
+        <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">Event</th><th scope="col">Transaction</th></tr></thead><tbody><For each={events()}>{x => <tr><td data-name="When"><When at={seconds(x.e.at)} /></td><td data-name="Event">{x.text}</td><td data-name="Transaction"><Sent chain={chain} of={x.e.signature} /></td></tr>}</For></tbody></table></Panel></Show>
     </div><div class="stack">
-      <Panel title="On Solana"><Facts of={[["Vault", <Above chain={chain} of={v().vault} />], ["Program", <Above chain={chain} of={v().program} />], ["State", <Key of={v().state} what="the state's root" />], ["Batches settled", count(v().next_batch)],
-        ["Last one", v().next_batch === 0 ? "none yet" : last() === undefined ? apart(v().last_settled_slot, now(), null) + " ago" : <When at={Date.now() - last()!} />], ["Deposits", `${count(v().deposits)}, ${v().waiting.length ? count(v().waiting.length) : "none"} waiting`],
-        ["Settles by", how(v())], ...(v().room ? [["Room in a batch", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
-      <Panel title="Stake" note="The operator's stake is lost if it signs two different batches for one place."><Facts of={[["Staked", stake(v().staked)], ["Least", stake(v().min_bond)]]} />
-        <For each={v().stakers}>{x => <Facts of={[["Staker", <Above chain={chain} of={x.key} />], ["Has", stake(x.bonded) + (x.convicted ? ", convicted" : "")], ...(x.unbonding !== "0" ? [["Leaving", stake(x.unbonding)]] : [])] as Fact[]} />}</For></Panel>
+      <Alone chain={chain} v={v()} />
+      <Panel title="Stake" note="The operator's stake is lost if it signs two different batches for one place."><Facts of={[["Staked", stake(v().staked)], ["Minimum", stake(v().min_bond)]]} />
+        <For each={v().stakers}>{x => <Facts of={[["Staker", <Above chain={chain} of={x.key} />], ["Bonded", stake(x.bonded) + (x.convicted ? ", convicted" : "")], ...(x.unbonding !== "0" ? [["Leaving", stake(x.unbonding)]] : [])] as Fact[]} />}</For></Panel>
     </div></div>
   </>}</Show>;
 }

@@ -4,7 +4,7 @@ import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Home, type Row, between, explore, live } from "../../explorer";
 import { about, count, lasts, round, some, sol } from "../../format";
-import { Go, bad, doing } from "../../ui";
+import { Facts, Go, bad, doing } from "../../ui";
 import { onDevnet } from "../links";
 import { Glance } from "./pace";
 import { Sent, When } from "./parts";
@@ -26,19 +26,31 @@ export function Batches(p: { chain: Chain }) {
   const each = (h: Home) => { const n = h.totals.transactions; return n > 0 && h.settled >= settled(h) ? { on: Math.round(h.totals.l1_transactions / n), fees: BigInt(h.totals.l1_fees) / BigInt(n) } : undefined; };
   /** How many Solana has settled the vault itself says. The index adds what they cost. */
   const settled = (h: Home) => Math.min(h.batches, chain.status()?.vault?.seq ?? h.settled);
-  return <Show when={home.value()} fallback={<p class={home.error() ? "banner" : "empty wait"} role="status">{home.error() ? "This node has no list of batches: " + home.error() : "Reading the batches…"}</p>}>{h => <>
-    <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's newest state: {e()}</p>}</Show>
-    <Show when={h().batches} fallback={<p class="lead">No batch has been made yet. The first payment makes one.</p>}>
+  return <Show when={home.value()} fallback={<p class={home.error() ? "banner" : "empty wait"} role="status">{home.error() ? "Could not load batches. " + home.error() : "Reading the batches…"}</p>}>{h => <>
+    <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/node">Check node</a></p>}</Show>
+    <Show when={h().batches} fallback={<p class="lead">No batches yet.</p>}>
       <Glance chain={chain} of={h()} settled={settled(h())} />
-      <Show when={each(h())}>{e => <p class="fine load">At this load Solana runs {some(e().on, "transaction")} and takes {sol(e().fees)} for each transaction here. A batch costs the same when it is full.{onDevnet(chain) && " We check this network with payments of our own, and they are among these."}</p>}</Show></Show>
+      <details class="settings">
+        <summary>Finality and Solana fees</summary>
+        <Facts of={[
+          ["Latest certified batch", chain.status()?.certified_seq == null ? "Unavailable" : count(chain.status()!.certified_seq!)],
+          ["Latest settled batch", settled(h()) > 0 ? <a href={"#/ledger/" + (settled(h()) - 1)}>{count(settled(h()) - 1)}</a> : "None yet"],
+          ["Ledger slot", chain.state()?.slot ? count(BigInt(chain.state()!.slot)) : "Unavailable"],
+          ["Settlement", chain.status()?.settled_by === "proof" ? "Proof" : chain.status()?.settled_by === "committee" ? "Committee signatures" : "Unavailable"],
+        ]} />
+        <Show when={chain.producers()?.final}>{f => <p>Batch {count(f().seq)} is final{f().signed && f().total ? ` with ${f().signed} of ${f().total} stake` : ""}.</p>}</Show>
+        <Show when={h().settled}><p>Each settled batch averaged {sol(BigInt(h().totals.l1_fees) / BigInt(h().settled))} and {round(BigInt(h().totals.l1_units) / BigInt(h().settled))} compute units.</p></Show>
+        <Show when={each(h())}>{e => <p>Each ledger transaction averaged {some(e().on, "Solana transaction")} and {sol(e().fees)} in fees.{onDevnet(chain) && " Totals include test payments."}</p>}</Show>
+      </details>
+    </Show>
     <Show when={rows().length}><section class="panel" aria-label="Batches">
-      <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">What happened</th><th scope="col">Solana's check</th><th scope="col">Settled</th></tr></thead>
+      <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">Activity</th><th scope="col">Solana usage</th><th scope="col">Settlement</th></tr></thead>
         <tbody><For each={rows()}>{r => <tr>
-          <td><a href={"#/ledger/" + r.seq}>{count(r.seq)}</a></td><td class="n"><When at={r.made_at ?? (r.settled?.at ? r.settled.at * 1000 : undefined)} /></td><td>{did(r, chain.network()?.oneTime !== false)}</td>
-          <td class="n" data-name={r.settled || chain.settles(r.seq).done ? "Solana's check:" : undefined}><Show when={r.settled} fallback={chain.settles(r.seq).done ? "not known here" : <span class="waits">{waits(r)}</span>}>{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
-          <td class="n" data-name={r.settled || chain.settles(r.seq).done ? "Settled:" : undefined}><Show when={r.settled} fallback={chain.settles(r.seq).done ? "yes" : ""}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "yes" : "after " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
+          <td data-name="Batch"><a href={"#/ledger/" + r.seq}>{count(r.seq)}</a></td><td data-name="Made"><When at={r.made_at} /></td><td data-name="Activity">{did(r, chain.network()?.oneTime !== false)}</td>
+          <td data-name="Solana usage"><Show when={r.settled} fallback="–">{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
+          <td data-name="Settlement"><Show when={r.settled} fallback={chain.settles(r.seq).done ? "Settled" : <span class="waits">{waits(r)}</span>}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "Settled" : "Settled in " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
       <Show when={rows().at(-1)!.seq > 0}><div class="more"><Go of={more} name="Show older batches" busy="Reading…" quiet /></div></Show>
     </section></Show>
-    <Show when={h().behind}><p class="fine">The index cannot read this network's Solana, so when the newest batches were made and what their check cost is missing.</p></Show>
+    <Show when={h().behind}><p class="fine">The index could not read Solana. Recent batch times and settlement costs may be missing.</p></Show>
   </>}</Show>;
 }
