@@ -183,7 +183,7 @@ fn taken(heap: &mut Vec<u64>, shape: &Descriptor, proof: &LastWireProof, names: 
 }
 
 /// The record of the leg of a ledger inside (Lean `belowProg`); `keys` is the cell of the names of the keys and how many they are.
-fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &BelowLeg) -> Result<Vec<u64>, StepError> {
+fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &BelowLeg) -> Result<[Root; 7], StepError> {
     let Claim::Leg { nonce, slot, .. } = claim else {
         return Err(StepError::Shape("a claim that is no ledger's"));
     };
@@ -207,25 +207,25 @@ fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &
     }
     let len = |n: usize| n as u64;
     Ok([
-        &[base, by.span.key as u64, names[0], names[1]][..],
-        &by.program,
-        &s.key,
-        &[s.number, *nonce, *slot, len(place(&s.key)?)],
-        &[touched, len(s.touched.len()), len(home), 0],
-        &[deposits, len(s.deposits.len()), exits, len(s.exits.len())],
-        &owed,
-    ]
-    .concat())
+        [base, by.span.key as u64, names[0], names[1]],
+        by.program,
+        s.key,
+        [s.number, *nonce, *slot, len(place(&s.key)?)],
+        [touched, len(s.touched.len()), len(home), 0],
+        [deposits, len(s.deposits.len()), exits, len(s.exits.len())],
+        owed,
+    ])
 }
 
 /// The record of a leg that a proof shows (Lean `legM`).
-fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<Vec<u64>, StepError> {
+fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<[Root; 9], StepError> {
     let Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. } = claim else {
         return Err(StepError::Shape("a claim that no program's proof shows"));
     };
-    let [lamports, asset, amount, _] = moves.words();
-    let said = [&tx[..], key, commitment, &[lamports, asset, amount, 0], before, &[*nonce, *slot, 0, 0], &chain(&by.key.shapes), &by.key.terms].concat();
-    Ok([&said[..], &taken(heap, &by.shape, &by.proof, &by.key.shapes)?].concat())
+    Ok([
+        *tx, *key, *commitment, moves.words(), *before, [*nonce, *slot, 0, 0], chain(&by.key.shapes), by.key.terms,
+        taken(heap, &by.shape, &by.proof, &by.key.shapes)?,
+    ])
 }
 
 /// Every proof puts its whole main block in the arena. Skip prefixes that cannot even hold
@@ -265,11 +265,11 @@ impl ClosingBook {
         };
         for s in shown {
             match s {
-                Shown::Left => records.extend([&[LEFT, 0, 0, 0][..], &next(1)?].concat()),
+                Shown::Left => records.extend_from_slice([[LEFT, 0, 0, 0], next(1)?].as_flattened()),
                 Shown::Proven(claim, by) => {
                     next(1)?;
                     records.extend([PROVED, 0, 0, 0]);
-                    records.extend(leg(&mut heap, claim, by)?);
+                    records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
                 }
                 Shown::Traded(orders, claim, by) => {
                     next(orders.proof.statement.outs[0])?;
@@ -277,12 +277,12 @@ impl ClosingBook {
                     records.extend([TRADED, 0, 0, 0]);
                     let base = orders.shape.append_main_block(&mut heap, &orders.proof.streams()?)?;
                     records.extend([base, ORDERS_KEY as u64, names[0], names[1]]);
-                    records.extend(leg(&mut heap, claim, by)?);
+                    records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
                 }
                 Shown::Below(claim, by) => {
                     next(1)?;
                     records.extend([BELOW, 0, 0, 0]);
-                    records.extend(below(&mut heap, keys, names, claim, by)?);
+                    records.extend_from_slice(below(&mut heap, keys, names, claim, by)?.as_flattened());
                 }
             }
         }
@@ -295,7 +295,7 @@ impl ClosingBook {
     }
 
     fn execute(&self, inst: &Root, keys: &Root, pre: Root, heap: Vec<u64>) -> Result<SemExecution, SemVmError> {
-        self.program.execute_with_args(ENTRY, 0, 0, &[*inst, *keys].concat(), FUEL, pre, heap)
+        self.program.execute_with_args(ENTRY, 0, 0, [*inst, *keys].as_flattened(), FUEL, pre, heap)
     }
 
     /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.

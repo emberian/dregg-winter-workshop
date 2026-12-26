@@ -109,18 +109,23 @@ pub(super) fn arena(tx: &Root, orders: &[Filled]) -> Option<Vec<u64>> {
     const HEAD: usize = 12;
     const EACH: usize = 24;
     let first = &orders.first()?.order;
-    let mut a = [&tx[..], &first.market, &[first.asset, 0, HEAD as u64 / 2, orders.len() as u64]].concat();
-    let mut far = Vec::new();
-    let mut at = |l: &[Root]| {
-        far.extend(l.iter().copied());
-        ((HEAD + EACH * orders.len()) / 2 + 2 * (far.len() - l.len())) as u64
-    };
+    let records = HEAD + EACH * orders.len();
+    let roots: usize = orders.iter().map(|f| f.signature.shown.len() + f.signature.path.len()).sum();
+    let mut a = Vec::with_capacity(records + 4 * roots);
+    a.extend_from_slice([*tx, first.market, [first.asset, 0, HEAD as u64 / 2, orders.len() as u64]].as_flattened());
+    // The signatures follow all records. Each root occupies two cells.
+    let mut cell = (records / 2) as u64;
     for f in orders {
         let (o, s) = (&f.order, &f.signature);
-        a.extend([f.key, f.commitment, f.vk].concat());
-        a.extend([s.nonce, f.slot, o.sell as u64, o.amount, o.least, f.paid, o.fee, o.last, s.salt, at(&s.shown), at(&s.path), 0]);
+        let path = cell + 2 * s.shown.len() as u64;
+        a.extend_from_slice([f.key, f.commitment, f.vk].as_flattened());
+        a.extend([s.nonce, f.slot, o.sell as u64, o.amount, o.least, f.paid, o.fee, o.last, s.salt, cell, path, 0]);
+        cell = path + 2 * s.path.len() as u64;
     }
-    a.extend(far.as_flattened());
+    for f in orders {
+        a.extend_from_slice(f.signature.shown.as_flattened());
+        a.extend_from_slice(f.signature.path.as_flattened());
+    }
     Some(a)
 }
 

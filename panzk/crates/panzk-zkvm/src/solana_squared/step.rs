@@ -577,10 +577,12 @@ fn l1_way(w: &Way) -> Vec<u8> {
 
 /// The words that a run begins with: the tape and its end, then the digests that it points to, each pointer a cell.
 fn arena(tape: &[u64], far: &[Root], refs: &[usize], far_refs: &[usize]) -> Vec<u64> {
-    let mut a = [tape, &[3, 0, 0, 0]].concat();
+    let mut a = Vec::with_capacity(tape.len() + 4 + far.as_flattened().len());
+    a.extend_from_slice(tape);
+    a.extend([3, 0, 0, 0]);
     let at = a.len();
     let base = at as u64 / 2;
-    a.extend(far.as_flattened());
+    a.extend_from_slice(far.as_flattened());
     refs.iter().copied().chain(far_refs.iter().map(|i| at + i)).for_each(|i| a[i] = base + 2 * a[i]);
     a
 }
@@ -608,7 +610,8 @@ pub struct Batch {
 impl Batch {
     pub fn new(inst: Root, ledger: &Ledger) -> Self {
         let l = ledger;
-        let mut tape = [l.acc.root(), l.done.root(), l.registry.root()].concat();
+        let mut tape = Vec::with_capacity(ProvingTape::HEADER);
+        tape.extend_from_slice([l.acc.root(), l.done.root(), l.registry.root()].as_flattened());
         // The tape starts at cell 10.
         tape.extend([l.vault, l.fees, l.inbox, l.slot, l.bond_pool, 10, 0, 0]);
         Batch {
@@ -739,15 +742,16 @@ impl Batch {
         let old = self.ledger.get(&to).cloned();
         let vault = self.ledger.vault.checked_add(lamports).filter(|v| *v < LIMIT).ok_or(amount)?;
         let was = old.as_ref().map(|a| record(&to, a).ok_or(StepError::Shape("an account"))).transpose()?;
-        let mut new = old.clone().unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
+        let mut new = old.unwrap_or(Account::Svm { lamports: 0, token: None, data: wide(&EMPTY_DATA) });
         match &mut new {
             Account::Svm { lamports: l, .. } | Account::Mint { lamports: l, .. } => *l += lamports,
             Account::Vk(v) => super::bump(&mut v.port, NATIVE, lamports as i128),
         }
-        let way = self.ledger.put(to, new.clone())?;
-        if new.as_vk().is_some() {
+        let keyed = new.as_vk().is_some();
+        let way = self.ledger.put(to, new)?;
+        if keyed {
             self.tag(5);
-            self.tape.extend(was.expect("a key's account is there").concat());
+            self.tape.extend_from_slice(was.expect("a key's account is there").as_flattened());
             self.tape.push(lamports);
             self.way(way);
             self.tape.extend([0, 0]);
@@ -755,7 +759,7 @@ impl Batch {
         } else {
             self.tag(12);
             let r = was.unwrap_or([ZERO; 6]);
-            self.tape.extend([to, r[1], r[2]].concat());
+            self.tape.extend_from_slice([to, r[1], r[2]].as_flattened());
             self.tape.push(lamports);
             self.way(way);
             self.tape.extend([was.is_some() as u64, 0]);
@@ -803,7 +807,7 @@ impl Batch {
         self.tape.push(lamports);
         self.way(way);
         self.tape.extend([was.is_some() as u64, was.unwrap_or(0)]);
-        self.tape.extend([back, what].concat());
+        self.tape.extend_from_slice([back, what].as_flattened());
         self.ledger.inbox = inbox;
         self.deposits.push(Crossing { to, n: lamports, kind: wire::ACCOUNT, data: carried(&back, &what) });
         self.acts += 1;
@@ -821,7 +825,7 @@ impl Batch {
             return Err(StepError::Shape("an amount, or more exits than a settlement records"));
         }
         self.tag(17);
-        self.tape.extend([to, back, what].concat());
+        self.tape.extend_from_slice([to, back, what].as_flattened());
         self.tape.extend([lamports, kind, 0, 0]);
         self.claims.push(Claim::Stuck { root: self.ledger.root(), to, what, lamports, kind });
         self.exits.push(Crossing::given_back(back, lamports, self.ledger.inbox));
@@ -840,7 +844,7 @@ impl Batch {
         }
         let x = Crossing::token_back(back, amount, decimals, mint);
         self.tag(18);
-        self.tape.extend([to, back, mint].concat());
+        self.tape.extend_from_slice([to, back, mint].as_flattened());
         self.tape.extend([amount, x.kind, 0, 0]);
         self.exits.push(x);
         self.ledger.inbox = inbox;
@@ -858,7 +862,7 @@ impl Batch {
         self.try_append(|next| {
             next.credited(to, lamports)?;
             let data = carried(&back, &t.salt);
-            next.tape.extend([back, t.salt].concat());
+            next.tape.extend_from_slice([back, t.salt].as_flattened());
             next.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data });
             next.acts += 1;
             next.perform(t, true)
@@ -883,7 +887,7 @@ impl Batch {
         let way = self.ledger.put(to, new)?;
         self.tag(16);
         let r = was.unwrap_or([ZERO; 6]);
-        self.tape.extend([to, r[1], r[2]].concat());
+        self.tape.extend_from_slice([to, r[1], r[2]].as_flattened());
         self.tape.push(lamports);
         self.way(way);
         self.tape.extend([was.is_some() as u64, 0]);
@@ -929,7 +933,7 @@ impl Batch {
         let v = VkAccount { vk: wide(&vk), floor: floor.as_ref().map(wide), commitment: wide(&commitment), port, nonce: 0 };
         let way = self.ledger.put(key, Account::Vk(v))?;
         self.tag(14);
-        self.tape.extend([vk, floor.unwrap_or(ZERO), commitment].concat());
+        self.tape.extend_from_slice([vk, floor.unwrap_or(ZERO), commitment].as_flattened());
         self.way(way);
         self.way(known);
         self.tape.extend([floor.is_some() as u64, number, was.is_some() as u64, was.unwrap_or(0), 0, 0]);
@@ -974,7 +978,7 @@ impl Batch {
         let done = Ledger::mark(&mut self.ledger.done, u, ZERO)?;
         let way = self.ledger.put(key, Account::Vk(v))?;
         self.tag(11);
-        self.tape.extend(rec.concat());
+        self.tape.extend_from_slice(rec.as_flattened());
         self.tape.extend(next);
         self.way(way);
         self.way(known);
@@ -1071,7 +1075,7 @@ impl Batch {
             v.nonce = nonce + 1;
             let way = self.ledger.put(g.key, Account::Vk(v))?;
             self.tag(8);
-            self.tape.extend(rec.concat());
+            self.tape.extend_from_slice(rec.as_flattened());
             self.tape.extend(g.commitment);
             self.tape.extend(&g.moves.words()[..3]);
             self.tape.push(how);
