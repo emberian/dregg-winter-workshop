@@ -192,12 +192,12 @@ valid ladder. The empty list is important even if the comparison path exists. -/
 def At.candidates (a : At) (price : Nat → Word) (size : Word) : List Clear :=
   let buysLong := decide (a.sell ≤ a.buy)
   let (long, past, short) := if buysLong then (a.buy, a.pastBuy, a.sell) else (a.sell, a.pastSell, a.buy)
-  if short = 0 then [] else
+  if short = 0 ∨ a.t ≥ 128 ∨ price a.t = 0#64 ∨ size = 0#64 then [] else
     let num := grains * (short - past)
     let den := long - past
     let k := if den = 0 then grains else num / den
     let ks := if den = 0 ∨ num % den = 0 then [k] else [k, k + 1]
-    ks.map fun r =>
+    (ks.filter (· ≤ grains)).map fun r =>
       ⟨BitVec.ofNat 64 a.t, price a.t, size, BitVec.ofNat 64 (if buysLong then r else grains),
         BitVec.ofNat 64 (if buysLong then grains else r)⟩
 
@@ -316,7 +316,22 @@ theorem projected_exact (m : Int) (errors : List Int) (len : errors.length ≤ 1
 
 /-- Extra public input to the clearing fee on venues with a reserve. -/
 def tape (reserve : Bool) (s : FlowStepSchedule) : View × Option Nat :=
-  (observe s, if reserve then some (buyDemandByTick s 0) else none)
+  let v := observe s
+  (v, if reserve then some (if (readView v).t = 0 then v.buy else buyDemandByTick s 0) else none)
+
+/-- At zero the fee reuses the terminal buy opening. The result is exact
+before applying the same amount, overflow and reserve policy on either side. -/
+theorem fee_input (os : List FlowStepSchedule) :
+    let s := sumSchedules os
+    (tape true s).2 = some (buyDemandByTick s 0) := by
+  intro s
+  have eq : readView (observe s) = full s := (read_exact os).2
+  have buy : (observe s).buy = buyDemandByTick s (tick (first s)) :=
+    congrArg At.buy eq
+  simp only [tape, ↓reduceIte, eq, full, buy]
+  by_cases h : first s = 0
+  · rw [ite_eq_left h, h]; rfl
+  · rw [ite_eq_right h]
 
 private def pair (bid : Fin 128) : FlowStepSchedule :=
   ⟨fun i => if i = bid then 2 else 0, fun i => if i = 1 then 3 else 0⟩
@@ -331,7 +346,24 @@ theorem distinct_books :
     readView (observe (pair 125)) = ⟨1, 2, 3, 2, 0⟩ ∧
     readView (observe (pair 31)) = ⟨1, 2, 3, 2, 0⟩ := by decide +kernel
 
+private def seller : Order :=
+  ⟨true, 768#64, 3#64, 1#64, 256#64, List.replicate 4 0#64, List.replicate 3 0#64,
+    List.replicate 4 0#64, List.replicate 4 0#64, List.replicate 3 0#64⟩
+
+set_option maxRecDepth 4096 in
+/-- Both feasible grain roundings give actual different fills. An extra bid
+below all boundaries changes the reserve fee without changing any probe. -/
+theorem two_rations_and_fee :
+    let s := pair 125
+    let u : FlowStepSchedule := ⟨fun i => if i = 0 then 1 else s.buySteps i, s.sellSteps⟩
+    let a := readView (observe s)
+    ((a.candidates (fun _ => 1#64) 1#64).map fun c =>
+      (c.kSell.toNat, seller.fill c, boughtOf s 1 c.kBuy.toNat, soldOf s 1 c.kSell.toNat)) =
+      [(170, 510, 512, 510), (171, 513, 512, 513)] ∧
+    observe s = observe u ∧ (tape true s).2 = some 2 ∧ (tape true u).2 = some 3 := by
+  decide +kernel
+
 #assert_std_axioms first_spec read_exact same_clearing_and_fills same_view_iff bits_from_tick
-  projected_exact distinct_books
+  projected_exact distinct_books two_rations_and_fee fee_input
 
 end PanZk.Pool.FlowClearingSearch
