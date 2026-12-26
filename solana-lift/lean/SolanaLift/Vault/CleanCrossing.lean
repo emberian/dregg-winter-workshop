@@ -310,8 +310,8 @@ def escape : Stm :=
       zAccount 5 (acct 5) false false, .st .b1 (lit zData) 0 (lit Clean.opEscapeFrozen), toVault 6 1],
     must 347 (eq (w1 vault (aData + Clean.v3Frozen)) 1), must 348 (eq (notOf used) 0), must 348 (eq (w8 used aData) (.lit (word "SSQESCAP"))),
     putName 0 "SSQESCAP", Life.findPdaBy vaultProgram [(lit (nameAt 0), 8), (vault + lit aKey, 32), (rcpt + lit (aData + 200), 32)], isPda 349 used,
-    -- The receipt, as the vault reads it.
-    same 350 32 rcpt vault aOwner (aData + Clean.v3Decider), must 351 (.mk .ge (w8 rcpt aLen) (lit Clean.receiptMinLen)), must 352 (eq (w8 rcpt aData) 2),
+    -- The receipt, as the vault reads it: whose it is stands beside the circuit in what the vault pinned (355).
+    must 351 (.mk .ge (w8 rcpt aLen) (lit Clean.receiptMinLen)), must 352 (eq (w8 rcpt aData) 2),
     allZero 353 56 rcpt (aData + 392), allZero 354 80 rcpt (aData + 312),
     putName 0 "SSQEVK01", hash (lit xNode) [(lit (nameAt 0), 8), (rcpt + lit aOwner, 32), (rcpt + lit (aData + 8), 32), (rcpt + lit (aData + 136), 32)],
     same 355 32 (lit xNode) vault 0 (aData + Clean.v3EscapeVkHash), same 356 32 rcpt vault (aData + 136) aKey, same 357 32 rcpt vault (aData + 168) (aData + Clean.v3StateRoot),

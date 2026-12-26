@@ -6,11 +6,13 @@
 //! What the ledger does between is a settled batch that these tests write, with a receipt in the decider's name.
 
 use dsig_solana_wire::bridge_vault as v;
-use dsig_solana_wire::claim_run::{BRIDGE, TOKEN};
+use dsig_solana_wire::claim_run::{BRIDGE, TOKEN, dg};
 use dsig_solana_wire::crossing as x;
 use dsig_solana_wire::crossing::{MINT_LEN, TOKEN_LEN};
+use dsig_solana_wire::escape_item as item;
 use dsig_solana_wire::keccak::HostKeccak256 as H;
-use dsig_solana_wire::ledger_run::bytes as dg_bytes;
+use dsig_solana_wire::ledger_run::{ZERO, bytes as dg_bytes, chain_from};
+use dsig_solana_wire::places::{EMPTY, digit, lone, place};
 use litesvm::LiteSVM;
 use solana_account::Account;
 use solana_address::Address;
@@ -25,6 +27,8 @@ const CROSSING: Address = Address::new_from_array([97; 32]);
 const VAULT_PROGRAM: Address = Address::new_from_array([94; 32]);
 const TRAMPOLINE: Address = Address::new_from_array([98; 32]);
 const DECIDER: Address = Address::new_from_array([95; 32]);
+/// The program of the vault's way out, which is not the one that settles.
+const ESCAPER: Address = Address::new_from_array([99; 32]);
 const COUNTERS: Address = Address::new_from_array([0xC0; 32]);
 const COUNTER: Address = Address::new_from_array([0xC1; 32]);
 const SYSTEM: Address = Address::new_from_array([0; 32]);
@@ -32,7 +36,6 @@ const SPL: Address = Address::new_from_array(TOKEN);
 const COMPUTE_BUDGET: Address = Address::from_str_const("ComputeBudget111111111111111111111111111111");
 const LOADER: Address = Address::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
 const BATCH_KEY: [u8; 32] = [0xC1; 32];
-const ESCAPE_KEY: [u8; 32] = [0xE1; 32];
 const LAMPORTS: u64 = 5_000_000;
 const FEE: u64 = 5_000;
 const WIND: u64 = 300;
@@ -54,6 +57,15 @@ fn metas(ms: &[v::V3AccountMeta]) -> Vec<AccountMeta> {
 }
 fn alice() -> Keypair {
     Keypair::new_from_array([1; 32])
+}
+/// What the vault pins of the program of its way out, and its name.
+fn pins() -> [u8; item::PINS] {
+    let mut p = [31; item::PINS];
+    p[128..].copy_from_slice(&1u64.to_le_bytes());
+    p
+}
+fn escape_key() -> [u8; 32] {
+    item::pinned_name(&H, &pins())
 }
 fn count(n: u64) -> Vec<u8> {
     [alice().pubkey().as_ref(), &n.to_le_bytes()].concat()
@@ -80,7 +92,7 @@ impl World {
     /// The vault, the mint of its tickets, the counter and the record that its program's accounts cross.
     fn new() -> Self {
         let mut svm = LiteSVM::new().with_feature_set(LiteSVM::mainnet_feature_set()).with_builtins().with_precompiles().with_sigverify(true);
-        for (at, so) in [(CROSSING, "crossing.so"), (VAULT_PROGRAM, "vault_node.so"), (TRAMPOLINE, "trampoline.so"), (COUNTERS, "crossing_counter.so")] {
+        for (at, so) in [(CROSSING, "crossing.so"), (VAULT_PROGRAM, "vault_node.so"), (TRAMPOLINE, "trampoline.so"), (COUNTERS, "crossing_counter.so"), (ESCAPER, "escape_item.so")] {
             svm.add_program(at, &Self::artifact(so)).unwrap();
         }
         let payer = Keypair::new_from_array([2; 32]);
@@ -96,7 +108,7 @@ impl World {
             DECIDER.as_array(),
             TRAMPOLINE.as_array(),
             &v::settle_vk_hash_v3(&H, DECIDER.as_array(), &BATCH_KEY, vault.as_array()),
-            &v::escape_vk_hash_v3(&H, DECIDER.as_array(), &ESCAPE_KEY, vault.as_array()),
+            &v::escape_vk_hash_v3(&H, ESCAPER.as_array(), &escape_key(), vault.as_array()),
             &[0x55; 32],
             &[0xEE; 32],
             &[0x11; 32],
@@ -218,9 +230,14 @@ impl World {
 
     /// Settle a batch that takes in the whole queue and has the exits `exits`.
     fn settle(&mut self, exits: &[v::ExitV3]) -> (u64, Address) {
+        let mut post = self.state().state_root;
+        post[0] = post[0].wrapping_add(1);
+        self.settle_to(post, exits)
+    }
+
+    /// The same, to the state with the root `post_root`.
+    fn settle_to(&mut self, post_root: [u8; 32], exits: &[v::ExitV3]) -> (u64, Address) {
         let (vault, me, s) = (self.vault, self.payer.pubkey(), self.state());
-        let mut post_root = s.state_root;
-        post_root[0] = post_root[0].wrapping_add(1);
         let stmt = v::SettleStatementV3 {
             instance_id: *vault.as_array(),
             pre_root: s.state_root,
@@ -477,10 +494,10 @@ fn out_of_a_frozen_vault_by_its_last_state() {
                 decimals: 0,
                 amount: LAMPORTS - 2,
             };
-            stmt.to_verified_receipt(&ESCAPE_KEY, &[1; 32], &[2; 32], me.as_array()).to_vec()
+            stmt.to_verified_receipt(&escape_key(), &[1; 32], &[2; 32], me.as_array()).to_vec()
         };
         let rcpt = Address::new_from_array([0x6A; 32]);
-        w.put(rcpt, DECIDER, 10_000_000, receipt(&w, &count(5), &COUNTER));
+        w.put(rcpt, ESCAPER, 10_000_000, receipt(&w, &count(5), &COUNTER));
         let used = w.at(&[b"SSQESCAP", w.vault.as_ref(), &dg_bytes(&x::marked(mark, COUNTERS.as_array(), &count(5)))], &VAULT_PROGRAM);
         let accounts = vec![by(me), rw(w.vault), ro(rcpt), rw(used), rw(COUNTER), ro(SYSTEM), rw(shell), rw(w.entry(mark - 1)), ro(VAULT_PROGRAM), ro(SPL)];
         let told = |data: &[u8]| [&[x::ESCAPE][..], COUNTERS.as_ref(), &[0], data].concat();
@@ -507,6 +524,31 @@ fn out_of_a_frozen_vault_by_its_last_state() {
     }
 }
 
+/// The receipt is the one that `escape_item.so` writes: whoever asks shows the account in the last state, its owner and its bytes, and the item is the digest that `crossing.so` asks for.
+#[test]
+fn the_program_of_the_vaults_way_out_brings_the_counter_home() {
+    let (mut w, _) = away();
+    let (mark, me, shell) = (w.mark(), w.payer.pubkey(), w.shell());
+    let now = x::marked(mark, COUNTERS.as_array(), &count(5));
+    let key = dg(COUNTER.as_ref());
+    let rec = [key, now, [1, LAMPORTS - 2, 0, 0], ZERO, ZERO, ZERO];
+    let a = chain_from(ZERO, &[lone(digit(&place(&key), 0), chain_from(ZERO, &rec)), [1; 4], [7, 2, 0, 0]]);
+    let root = dg_bytes(&chain_from(ZERO, &[a, [2; 4], [LAMPORTS, 5, 9, 0]]));
+    let opening: Vec<u8> = [&[[1; 4], [2; 4], [LAMPORTS, 7, 5, 9]][..], &rec].concat().as_flattened().iter().chain(&[1]).chain(EMPTY.as_flattened()).flat_map(|x| x.to_le_bytes()).collect();
+    w.settle_to(root, &[]);
+    w.clock(100 + WIND + 1);
+    let run = w.at(&[item::ACCOUNT_SEED, me.as_ref(), &1u64.to_le_bytes()], &ESCAPER);
+    let shows = [&mark.to_le_bytes()[..], COUNTERS.as_ref(), &[0], &count(5)].concat();
+    let data = item::Account { by: item::GUEST, vault: w.vault.as_array(), root: &root, inbox: 2, pins: &pins(), to: COUNTER.as_array(), opening: &opening, unmade: None }.data(1, &shows);
+    w.send(ESCAPER, vec![by(me), rw(run), ro(SYSTEM)], data, &[]).unwrap();
+    let used = w.at(&[b"SSQESCAP", w.vault.as_ref(), &dg_bytes(&now)], &VAULT_PROGRAM);
+    let accounts = vec![by(me), rw(w.vault), ro(run), rw(used), rw(COUNTER), ro(SYSTEM), rw(shell), rw(w.entry(mark - 1)), ro(VAULT_PROGRAM), ro(SPL)];
+    w.send(CROSSING, accounts, [&[x::ESCAPE][..], COUNTERS.as_ref(), &[0], &count(5)].concat(), &[]).unwrap();
+    w.fetch().unwrap();
+    let c = w.get(&COUNTER);
+    assert_eq!((c.owner, c.data, c.lamports), (COUNTERS, count(5), LAMPORTS - 2));
+}
+
 #[test]
 fn a_receipt_that_pays_another_brings_nothing_home() {
     let (mut w, _) = away();
@@ -516,7 +558,7 @@ fn a_receipt_that_pays_another_brings_nothing_home() {
     let item = dg_bytes(&x::marked(mark, COUNTERS.as_array(), &count(5)));
     let stmt = v::EscapeStatementV3 { instance_id: *w.vault.as_array(), frozen_state_root: w.state().state_root, escape_item_id: item, mint: [0; 32], recipient: *me.as_array(), decimals: 0, amount: 1 };
     let rcpt = Address::new_from_array([0x6A; 32]);
-    w.put(rcpt, DECIDER, 10_000_000, stmt.to_verified_receipt(&ESCAPE_KEY, &[1; 32], &[2; 32], me.as_array()).to_vec());
+    w.put(rcpt, ESCAPER, 10_000_000, stmt.to_verified_receipt(&escape_key(), &[1; 32], &[2; 32], me.as_array()).to_vec());
     let used = w.at(&[b"SSQESCAP", w.vault.as_ref(), &item], &VAULT_PROGRAM);
     let accounts = vec![by(me), rw(w.vault), ro(rcpt), rw(used), rw(COUNTER), ro(SYSTEM), rw(shell), rw(w.entry(mark - 1)), ro(VAULT_PROGRAM), ro(SPL)];
     assert!(w.send(CROSSING, accounts, [&[x::ESCAPE][..], COUNTERS.as_ref(), &[0], &count(5)].concat(), &[]).is_err());

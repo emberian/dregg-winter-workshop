@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What `escape_item.so` (Lean `SolanaLift.Shown.EscapeItem`) is told of an account that leaves a frozen vault whole: the program whose receipts `ESCAPE_FROZEN` pays.
+//!
+//! An account of the ledger is one item, under one id, or it holds for others: then what is in it leaves by items of its own (a private note, a cleared order), or not at all (a venue, a market, a child ledger).
+//! Which it is stands in its record, so nothing is paid as both (Lean `PanZk.Zkvm.FrozenVaultItems`).
+//!
+//! * [`Account`] asks for one: a Solana account by its key's own signature in the transaction ([`SELF`]), an account of a key by what [`crate::wind_out::Escape::asks`] says, what waits at the address of one that
+//!   nobody made ([`Account::unmade`]), and the account of a Solana program that came down ([`GUEST`]), which goes to its own address and is what `crossing.so` asks for.
+//! * A treasury and an account under a book's key leave by steps ([`STEP`]): the run counts what they release, and the step that its holder calls the last makes the receipt. The id is used once, so what the last step leaves
+//!   in the account stays in the vault.
+
+use crate::bridge_vault::EscapeStatementV3;
+use crate::claim_run::{bytes, dg};
+use crate::keccak::{Digest, Keccak256Oracle};
+use crate::ledger_run::{Dg, ZERO, chain_from};
+use crate::wind_out::Unmade;
+#[cfg(doc)]
+use crate::wind_out::SELF;
+#[cfg(feature = "std")]
+use alloc::vec::Vec;
+
+/// The instructions beside those of a note's or an order's run (10, 11, 12).
+pub const CLOSE: u8 = 2;
+pub const ACCOUNT: u8 = 13;
+pub const STEP: u8 = 14;
+/// A run that reads the signature of a one-time key ([`crate::ledger_run`]'s items), its items, and its end.
+pub const CONSENT: u8 = 63;
+pub const CONSENT_ITEMS: u8 = 43;
+pub const CONSENT_CLOSE: u8 = 44;
+
+/// How an account is asked for: [`crate::wind_out`]'s kinds from [`SELF`] to [`crate::wind_out::PROVED`], or the account of a program that came down.
+pub const GUEST: u8 = 7;
+
+/// An account's run or receipt is at `[ACCOUNT_SEED, payer, salt]`, and a signature's run at `[ledger_run::RUN_SEED, vault, payer, salt]`.
+pub const ACCOUNT_SEED: &[u8; 8] = b"SSQESACT";
+/// Bytes of what a vault pins, as the program is shown them.
+pub const PINS: usize = 136;
+
+/// The id under which the account at `key` leaves, whatever its kind: made or not, it is one account. One that came down has the digest of its record for an id ([`crate::crossing::marked`]).
+pub fn account_id(h: &impl Keccak256Oracle, key: &Dg) -> Digest {
+    h.keccak256_slices(&[b"SSQEACCT", bytes(key)])
+}
+
+/// The name under which a vault pins the program's circuits (`bridge_vault::escape_vk_hash_v3`'s circuit).
+pub fn pinned_name(h: &impl Keccak256Oracle, pins: &[u8; PINS]) -> Digest {
+    h.keccak256_slices(&[b"SSQESCK1", pins])
+}
+
+/// One account of a settled state, and how it is asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Account<'a> {
+    pub by: u8,
+    pub vault: &'a [u8; 32],
+    /// The state's root and how many entries it took in.
+    pub root: &'a [u8; 32],
+    pub inbox: u64,
+    pub pins: &'a [u8; PINS],
+    pub to: &'a [u8; 32],
+    /// The opening of the record at the account's address (`step::Ledger::opening`).
+    pub opening: &'a [u8],
+    /// What the address is made of, where nobody made the account.
+    pub unmade: Option<&'a Unmade>,
+}
+
+#[cfg(feature = "std")]
+impl Account<'_> {
+    /// The data of [`ACCOUNT`]. `shows` is what the kind asks for beside: for one that signs with an Ed25519 key which of the transaction's instructions has the signature and then `asks`' data; for one that came down
+    /// the number it left L1 under, its owner, and its bytes ([`crate::crossing`]'s, after a 0; or a 1 and where they are in the fourth account); else nothing.
+    pub fn data(&self, salt: u64, shows: &[u8]) -> Vec<u8> {
+        let made_of = self.unmade.map(Unmade::bytes);
+        [
+            &[ACCOUNT][..], &salt.to_le_bytes(), &[self.by], self.vault, self.root, &self.inbox.to_le_bytes(), self.pins, self.to, &[made_of.is_some() as u8], self.opening,
+            made_of.as_ref().map_or(&[][..], |b| &b[..]), shows,
+        ]
+        .concat()
+    }
+}
+
+/// What the receipt says of `amount` lamports of the item `id`.
+pub fn statement(vault: &[u8; 32], root: &[u8; 32], id: Digest, to: &[u8; 32], amount: u64) -> EscapeStatementV3 {
+    EscapeStatementV3 { instance_id: *vault, frozen_state_root: *root, escape_item_id: id, mint: [0; 32], recipient: *to, decimals: 0, amount }
+}
+
+/// The data of [`CONSENT`]: the last one-time key of `vk`, a key of `generation`, signs [`crate::wind_out::consent`] with the salt `signed`.
+#[cfg(feature = "std")]
+pub fn consent_data(salt: u64, vault: &[u8; 32], key: &Dg, vk: &Dg, to: &[u8; 32], signed: u64, generation: u64) -> Vec<u8> {
+    [&[CONSENT][..], &salt.to_le_bytes(), bytes(key), bytes(vk), to, &signed.to_le_bytes(), &generation.to_le_bytes(), vault].concat()
+}
+
+/// What the owner of a treasury signs for one step of it ([`crate::wind_out::release`]): `last` says that nothing more is asked of it.
+pub fn release(vault: &[u8; 32], key: &Dg, to: &[u8; 32], from: u64, after: u64, last: bool) -> Dg {
+    chain_from(ZERO, &[dg(vault), *key, dg(to), [11, from, after, last as u64]])
+}
+
+/// The transaction that a leg of an account under a book's key names ([`crate::wind_out::exit_leg`]), and whether the leg is the last.
+pub fn exit_tx(vault: &[u8; 32], key: &Dg, to: &[u8; 32], last: bool) -> Dg {
+    chain_from(ZERO, &[dg(vault), *key, dg(to), [12, last as u64, 0, 0]])
+}

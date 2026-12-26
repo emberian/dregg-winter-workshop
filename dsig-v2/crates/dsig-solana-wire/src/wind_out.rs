@@ -413,8 +413,13 @@ impl Escape {
 /// `exitLeg`). It is a leg's statement ([`crate::claim_run::leg`]) whose transaction says who is paid, and whose instance is the vault.
 #[allow(clippy::too_many_arguments)]
 pub fn exit_leg(vault: &Key, key: &Dg, vk: &Dg, to: &Key, before: &Dg, after: &Dg, lamports: u64, nonce: u64, slot: u64) -> Dg {
-    let tx = chain_from(ZERO, &[dg(vault), *key, dg(to), [12, 0, 0, 0]]);
-    chain_from(ZERO, &[tx, *key, *after, [lamports.wrapping_neg(), 0, 0, 0], *before, *vk, dg(vault), [1, nonce, slot, 0]])
+    leg_named(&crate::escape_item::exit_tx(vault, key, to, false), vault, key, vk, before, after, lamports, nonce, slot)
+}
+
+/// The same of the leg that names the transaction `tx`: out of a vault that pays by receipts, a step says whether it is the last ([`crate::escape_item::exit_tx`]).
+#[allow(clippy::too_many_arguments)]
+pub fn leg_named(tx: &Dg, vault: &Key, key: &Dg, vk: &Dg, before: &Dg, after: &Dg, lamports: u64, nonce: u64, slot: u64) -> Dg {
+    chain_from(ZERO, &[*tx, *key, *after, [lamports.wrapping_neg(), 0, 0, 0], *before, *vk, dg(vault), [1, nonce, slot, 0]])
 }
 
 /// What the holder of the account at `key` signs to have its lamports at `to` when `vault` is frozen: its four words with a one-time
@@ -427,7 +432,7 @@ pub fn consent(vault: &[u8; 32], key: &Dg, to: &[u8; 32]) -> Dg {
 /// What the owner of the treasury at `key` signs, by the 50 bytes of [`wide`], to have `to` paid what its count gains from `from` to `after`
 /// when `vault` is frozen. The count only grows, so each is of one payment.
 pub fn release(vault: &[u8; 32], key: &Dg, to: &[u8; 32], from: u64, after: u64) -> Dg {
-    chain_from(ZERO, &[dg(vault), *key, dg(to), [11, from, after, 0]])
+    crate::escape_item::release(vault, key, to, from, after, false)
 }
 
 #[cfg(all(test, feature = "std"))]
