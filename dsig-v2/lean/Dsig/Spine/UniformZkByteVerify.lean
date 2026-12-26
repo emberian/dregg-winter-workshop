@@ -52,6 +52,7 @@ set_option autoImplicit false
 set_option exponentiation.threshold 8192
 
 open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit
+open Dsig.Emit.Duplex (Permutation)
 open Dsig.Spine (laneDot)
 open Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkVerifySound (UniformPlanSpec)
@@ -261,7 +262,7 @@ def wcBad (r : Row) (numClaims : Nat) : Option WordClaim → Bool
 
 /-- Bound `BinPcs` verifier (`verify_bound_with_words`) delegating every check and the entire query
 phase directly to `Dsig.Spine.BinPcsVerify`; its coins are `BinPcsVerify.coinsBound`. -/
-def verifyBoundWithWords (r : Row) (root : Bytes) (claims : List (Claim E))
+def verifyBoundWithWords [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
     (wc : Option WordClaim) (pf : BinPcsVerify.Proof) (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if wcBad r claims.length wc then .error .claims else
@@ -294,7 +295,7 @@ inductive Zku1Err
   | pcs (e : Err)
   deriving DecidableEq, Repr
 
-def drawExts : Nat → Transcript → List E × Transcript
+def drawExts [Permutation] : Nat → Transcript → List E × Transcript
   | 0, t => ([], t)
   | n + 1, t =>
     let (x, t1) := t.challengeExt
@@ -307,7 +308,7 @@ def recordZero (h : Hid) (qs : Array SparseQuery) : Option (Array SparseQuery) :
   else
     some (qs.push ⟨h.terms, h.c⟩)
 
-def replayOuterDeg3 : List (List E) → Nat → Hid → Transcript → Option (List E × Hid × Nat × Transcript)
+def replayOuterDeg3 [Permutation] : List (List E) → Nat → Hid → Transcript → Option (List E × Hid × Nat × Transcript)
   | [], slot, claim, t => some ([], claim, slot, t)
   | m :: ms, slot, claim, t =>
     match m with
@@ -320,7 +321,7 @@ def replayOuterDeg3 : List (List E) → Nat → Hid → Transcript → Option (L
       | some (rs, fin, slot', t3) => some (r :: rs, fin, slot', t3)
     | _ => none
 
-def replayQuad : List (E × E) → Nat → Hid → Transcript → List E × Hid × Nat × Transcript
+def replayQuad [Permutation] : List (E × E) → Nat → Hid → Transcript → List E × Hid × Nat × Transcript
   | [], slot, claim, t => ([], claim, slot, t)
   | (c0, c2) :: ms, slot, claim, t =>
     let t1 := t.absorbExts [c0, c2]
@@ -329,7 +330,7 @@ def replayQuad : List (E × E) → Nat → Hid → Transcript → List E × Hid 
     let (rs, fin, slot', t3) := replayQuad ms (slot + 2) nextClaim t2
     (r :: rs, fin, slot', t3)
 
-def foldBankQueries (rp : ReservedPlacement) (numMasks : Nat) (qs : Array SparseQuery)
+def foldBankQueries [Permutation] (rp : ReservedPlacement) (numMasks : Nat) (qs : Array SparseQuery)
     (t : Transcript) : Option (Option WordClaim × Transcript) :=
   if qs.isEmpty then some (none, t) else
   let (lam, t1) := t.challengeExt
@@ -423,7 +424,7 @@ def statementBytesOf (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArr
   Dsig.Verifier.SlabStatement.wordsBytes
     (Dsig.Verifier.SlabStatement.statementWords digest50 pubIo.toList context.data.toList)
 
-def runWiringCoprocessor (wiring : WiringSpec) (segVars layoutBitVars wordSlots : Nat)
+def runWiringCoprocessor [Permutation] (wiring : WiringSpec) (segVars layoutBitVars wordSlots : Nat)
     (wirPf : HiddenProofWire WiringProofWire) (claims1 : List (List E × Hid))
     (qs3 : Array SparseQuery) (t : Transcript) :
     Except Zku1Err (List (List E × Hid) × Array SparseQuery × Transcript × Hid) :=
@@ -456,7 +457,7 @@ def runWiringCoprocessor (wiring : WiringSpec) (segVars layoutBitVars wordSlots 
         | some qs5 => .ok (claims1 ++ [(fullPt, hWVal)], qs5, t, Hid.add (Hid.const tgt) hSum)
     | _ => .error .wiringShape
 
-def runCoprocessorsAndBatch (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
+def runCoprocessorsAndBatch [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
     (wire : SlabProofWire) (prof : BinZkProfile) (plan : UniformPlanConfig)
     (reserved : ReservedPlacement) (segVars layoutBitVars rowVars wordSlots copSlots : Nat)
     (rl : RowLayoutInfo) (wiring : WiringSpec) :
@@ -565,7 +566,7 @@ def profileMismatchBool (req : Option BinZkProfile) (prof : BinZkProfile) : Bool
 /-- Full executable verifier returning either a structured refusal reason or the verified
 transcript/PCS witness; `dest` is the destination the protocol fixes on both sides (Rust
 `prove_slab_circuit*` / `verify_slab_circuit*` at `PlanChoice::Table(dest)`). -/
-def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
+def verifyUniformSlabZkWith [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (context : ByteArray)
     (reqProfile : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray) :
     Except Zku1Err Zku1Verified :=
   if !circuitSupportedBool c then .error .unsupportedCircuit else
@@ -601,7 +602,7 @@ def verifyUniformSlabZkWith (c : SlabCircuit) (pubIo : Array UInt64) (context : 
           | .ok () => .ok ⟨wire, prof, plan, reserved, rBatch, codeClaim, codeWc, tPcs, replay⟩
 
 /-- **Executable byte-level hiding `ZKU1` `SlabCircuit` verifier (`verifyUniformSlabZkBytes`).** -/
-def verifyUniformSlabZkBytes (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
+def verifyUniformSlabZkBytes [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
     (proofBytes : ByteArray) : Bool :=
   (verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes).isOk
 
@@ -771,7 +772,7 @@ theorem wcBad_eq_false_iff (r : Row) (n : Nat) (wc : Option WordClaim) :
 
 /-- Direct delegation theorem: when `wc = none` and the post-binding transcripts agree,
 `verifyBoundWithWords` is identically `Dsig.Spine.BinPcsVerify.verify`. -/
-theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem verifyBoundWithWords_none_eq_binPcsVerify [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : BinPcsVerify.Proof) (t tBare : Transcript)
     (hAlign : bindBound t = bindStatement (.turboShake r.target.digestBytes) r root claims tBare) :
     verifyBoundWithWords r root claims none pf t = BinPcsVerify.verify (.turboShake r.target.digestBytes) r root claims pf tBare := by
@@ -780,14 +781,14 @@ theorem verifyBoundWithWords_none_eq_binPcsVerify (r : Row) (root : Bytes) (clai
   rfl
 
 /-- Without a word claim, `verifyBoundWithWords` is the bound verifier `BinPcsVerify.verifyBound`. -/
-theorem verifyBoundWithWords_none_eq_verifyBound (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem verifyBoundWithWords_none_eq_verifyBound [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : BinPcsVerify.Proof) (t : Transcript) :
     verifyBoundWithWords r root claims none pf t = BinPcsVerify.verifyBound (.turboShake r.target.digestBytes) r root claims pf t := by
   unfold verifyBoundWithWords BinPcsVerify.verifyBound BinPcsVerify.verifyAt wcBad sumcheckOkWithWords BinPcsVerify.sumcheckOk
   simp only [Bool.false_eq_true, ↓reduceIte]
 
 /-- Exact acceptance characterization of `verifyBoundWithWords`. -/
-theorem verifyBoundWithWords_accept_iff (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem verifyBoundWithWords_accept_iff [Permutation] (r : Row) (root : Bytes) (claims : List (Claim E))
     (wc : Option WordClaim) (pf : BinPcsVerify.Proof) (t : Transcript) :
     verifyBoundWithWords r root claims wc pf t = .ok () ↔
       claimsBad r claims = false ∧
@@ -882,7 +883,7 @@ accepting `proofBytes` implies well-formed `SLP1` + `ZKU1` wire header (its root
 challenges, passing `WordAndCo` / `Wiring` / `ClaimBatch` / bank-fold checks, and
 `verifyBoundWithWords = .ok ()` (giving `colsOk`, `sumcheckOkWithWords`, grinding, `queryPhase = .ok ()`,
 and `BinPcsVerify.verify = .ok ()` directly whenever `codeWordClaim = none`). -/
-theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
+theorem verifyUniformSlabZkBytes_accept_iff [Permutation] (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination)
     (proofBytes : ByteArray) :
     verifyUniformSlabZkBytes c pubIo dest proofBytes = true ↔
       ∃ v : Zku1Verified,
@@ -949,7 +950,7 @@ theorem verifyUniformSlabZkBytes_accept_iff (c : SlabCircuit) (pubIo : Array UIn
 def pubIoToBitVecs (pubIo : Array UInt64) : List (BitVec 64) :=
   pubIo.toList.map fun w => BitVec.ofNat 64 w.toNat
 
-theorem verifyUniformSlabZkWith_pubIoLen (c : SlabCircuit) (pubIo : Array UInt64)
+theorem verifyUniformSlabZkWith_pubIoLen [Permutation] (c : SlabCircuit) (pubIo : Array UInt64)
     (ctx : ByteArray) (req : Option BinZkProfile) (dest : Destination) (proofBytes : ByteArray)
     (v : Zku1Verified) (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v) :
     (pubIoToBitVecs pubIo).length = c.pubIoWords.length := by
@@ -1135,7 +1136,7 @@ def outerStrategy (bank : Nat → E) : List (List E) → Nat → E → List E �
     | r :: rs => outerStrategy bank ms (slot + 3) (p.eval r) rs
   | _, _, _, _ => ⟨[]⟩
 
-private theorem replayOuter_sc (bank : Nat → E) (ms : List (List E)) (slot : Nat) (claim : Hid)
+private theorem replayOuter_sc [Permutation] (bank : Nat → E) (ms : List (List E)) (slot : Nat) (claim : Hid)
     (t : Transcript) (rs : List E) (fin : Hid) (slot' : Nat) (t' : Transcript)
     (ok : replayOuterDeg3 ms slot claim t = some (rs, fin, slot', t'))
     (P : List E → UniPoly E) (pref : List E)
@@ -1165,12 +1166,12 @@ private theorem replayOuter_sc (bank : Nat → E) (ms : List (List E)) (slot : N
       rw [List.append_assoc, List.singleton_append, matchP, outerStrategy, ← heval])
     exact ⟨h.1, congrArg Nat.succ h.2⟩
 
-private theorem drawExts_length (n : Nat) (t : Transcript) : (drawExts n t).1.length = n := by
+private theorem drawExts_length [Permutation] (n : Nat) (t : Transcript) : (drawExts n t).1.length = n := by
   induction n generalizing t with
   | zero => rfl
   | succ n ih => simp only [drawExts, List.length_cons, ih]
 
-private theorem wiring_equations {wiring : WiringSpec} {segVars layoutBitVars wordSlots : Nat}
+private theorem wiring_equations [Permutation] {wiring : WiringSpec} {segVars layoutBitVars wordSlots : Nat}
     {wirPf : HiddenProofWire WiringProofWire} {claims claims' : List (List E × Hid)}
     {qs qs' : Array SparseQuery} {t t' : Transcript} {diff : Hid} {bank : Nat → E}
     (h : runWiringCoprocessor wiring segVars layoutBitVars wordSlots wirPf claims qs t =
@@ -1205,7 +1206,7 @@ def ReplayChecks (wire : SlabProofWire) (r : StatementReplay) (rowVars : Nat) (b
   r.rho.length = 6 + rowVars ∧ r.tau.length = 6 + rowVars
 
 /-- The exact sparse queries whose random combination was passed to the PCS verifier. -/
-def Folded (r : StatementReplay) (plan : UniformPlanConfig) (rp : ReservedPlacement)
+def Folded [Permutation] (r : StatementReplay) (plan : UniformPlanConfig) (rp : ReservedPlacement)
     (wc : Option WordClaim) (t : Transcript) : Prop :=
   ∃ raw, foldBankQueries rp r.numMasks r.queries r.beforeFold = some (raw, t) ∧
     wc = raw.map fun w => ⟨w.terms.map fun (i, a) => (plan.codeIndex i, a), w.value⟩
@@ -1216,7 +1217,7 @@ private theorem uniform_guard {α : Type} {b : Bool} {x y : α}
   · cases h
   · exact Except.ok.inj h
 
-private theorem coprocessor_equations {c : SlabCircuit} {pubIo : Array UInt64} {ctx : ByteArray}
+private theorem coprocessor_equations [Permutation] {c : SlabCircuit} {pubIo : Array UInt64} {ctx : ByteArray}
     {wire : SlabProofWire} {prof : BinZkProfile} {plan : UniformPlanConfig}
     {reserved : ReservedPlacement} {segVars layoutBitVars rowVars wordSlots copSlots : Nat}
     {rl : RowLayoutInfo} {wiring : WiringSpec} {rBatch : List E} {claim : Claim E}
@@ -1266,7 +1267,7 @@ private theorem coprocessor_equations {c : SlabCircuit} {pubIo : Array UInt64} {
 
 /-- The byte execution exposes its exact bank fold. There are no multiplication or
 lookup rounds on this wire format. -/
-theorem verifyUniformSlabZkWith_folded {c : SlabCircuit} {pubIo : Array UInt64}
+theorem verifyUniformSlabZkWith_folded [Permutation] {c : SlabCircuit} {pubIo : Array UInt64}
     {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
     {v : Zku1Verified}
     (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
@@ -1301,7 +1302,7 @@ theorem verifyUniformSlabZkWith_folded {c : SlabCircuit} {pubIo : Array UInt64}
 
 /-- Byte-level evaluation equations require only the sparse bank-opening contract.
 There are no multiplication or lookup rounds on this wire format. -/
-theorem verifyUniformSlabZkWith_equations {c : SlabCircuit} {pubIo : Array UInt64}
+theorem verifyUniformSlabZkWith_equations [Permutation] {c : SlabCircuit} {pubIo : Array UInt64}
     {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
     {v : Zku1Verified} {bank : Nat → E}
     (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
@@ -1313,7 +1314,7 @@ theorem verifyUniformSlabZkWith_equations {c : SlabCircuit} {pubIo : Array UInt6
 
 /-- With a proposed bank, acceptance gives the verifier equations or a particular failing
 query from the very array combined into the accepted opening. -/
-theorem verifyUniformSlabZkWith_replay_or_miss {c : SlabCircuit} {pubIo : Array UInt64}
+theorem verifyUniformSlabZkWith_replay_or_miss [Permutation] {c : SlabCircuit} {pubIo : Array UInt64}
     {ctx : ByteArray} {req : Option BinZkProfile} {dest : Destination} {proofBytes : ByteArray}
     {v : Zku1Verified} (h : verifyUniformSlabZkWith c pubIo ctx req dest proofBytes = .ok v)
     (bank : Nat → E) :
@@ -1340,12 +1341,12 @@ def bankClaim (wc : Option WordClaim) : Option (WordClaimOn E) :=
 def bankWeight (claims : List (Claim E)) (wc : Option WordClaim) (η α : E) (rs : List E) : E :=
   Dsig.Spine.withWord claims.length η (wEvalOf claims η α rs) (wc.map fun w => w.mle rs)
 
-def openingCoin (r : Row) (pf : BinPcsVerify.Proof) (t : Transcript) : Zku1OpenCoin :=
+def openingCoin [Permutation] (r : Row) (pf : BinPcsVerify.Proof) (t : Transcript) : Zku1OpenCoin :=
   let cn := coinsBound (.turboShake r.target.digestBytes) r pf t
   (cn.powWord, ((cn.eta, cn.alpha), (cn.rs, cn.qIdx)))
 
 /-- Use the transcript actually read by the bound verifier, including a nonempty bank opening. -/
-theorem opening_at_bound_coins {r : Row} {root : Bytes} {claims : List (Claim E)}
+theorem opening_at_bound_coins [Permutation] {r : Row} {root : Bytes} {claims : List (Claim E)}
     {wc : Option WordClaim} {pf : BinPcsVerify.Proof} {t : Transcript}
     (h : verifyBoundWithWords r root claims wc pf t = .ok ()) :
     UniformZkVerifySound.binPcsPowAcceptsWords r root claims pf (bankClaim wc)
@@ -1394,7 +1395,7 @@ private theorem scRun_prefix (P Q : List E → UniPoly E) (rs pref : List E) (c 
       simpa using h (i + 1) (by simpa using hi)
     · rfl
 
-def StatementFamily.accept (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified) :
+def StatementFamily.accept [Permutation] (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified) :
     Zku1StmtCoin × Zku1OpenCoin → Bool :=
   zku1VerifyAtWords v.plan.toUniformPlanSpec v.wire.opening.root F.claims F.proof
     F.andP (fun _ _ => ⟨[]⟩) (fun _ _ => ⟨[]⟩)
@@ -1403,7 +1404,7 @@ def StatementFamily.accept (F : StatementFamily) (bank : Nat → E) (v : Zku1Ver
     (fun cs => bankWeight (F.claims cs) (F.wc cs))
 
 /-- One byte execution at the actual transcript coins. No statistical premise occurs here. -/
-theorem verifyUniformSlabZkWith_accept_at {c : SlabCircuit} {pubIo : Array UInt64}
+theorem verifyUniformSlabZkWith_accept_at [Permutation] {c : SlabCircuit} {pubIo : Array UInt64}
     {dest : Destination} {proofBytes : ByteArray} {v : Zku1Verified} {bank : Nat → E}
     {F : StatementFamily}
     (h : verifyUniformSlabZkWith c pubIo ByteArray.empty none dest proofBytes = .ok v)
@@ -1419,7 +1420,7 @@ theorem verifyUniformSlabZkWith_accept_at {c : SlabCircuit} {pubIo : Array UInt6
   obtain ⟨⟨pub, sc, _, _⟩, _, _⟩ := verifyUniformSlabZkWith_equations h hv
   have eq := scRun_prefix (F.andP v.replay.tau) (outerStrategy bank v.wire.andProof.inner.outer 0 zero)
     v.replay.rho [] zero (by simpa using hf.rounds)
-  unfold StatementFamily.accept zku1VerifyAtWords
+  unfold StatementFamily.accept zku1VerifyAtWords UniformZkVerifySound.verifyWithQuery
   simp only [hf.claim, hf.word, hf.proof]
   simp only [StatementReplay.coin, hf.wiring, hf.gate, pub, eq, sc, decide_true, Bool.true_and,
     scRun]
@@ -1427,7 +1428,7 @@ theorem verifyUniformSlabZkWith_accept_at {c : SlabCircuit} {pubIo : Array UInt6
 
 /-- Keep the statistical hypothesis on the full product of statement and opening coins
 separate from the predicate about one observed transcript. -/
-def StatementFamily.AboveBound (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified)
+def StatementFamily.AboveBound [Permutation] (F : StatementFamily) (bank : Nat → E) (v : Zku1Verified)
     (N rowVars numMembers pubLen : Nat) : Prop :=
   let coins := zku1CoinSpace v.plan.row N rowVars 0 0
   zku1SoundnessBound v.plan.row numMembers pubLen rowVars 0 0 <
@@ -1450,7 +1451,7 @@ private theorem frac_lt_of_certified {α : Type} (space : List α) (good accept 
 
 /-- It suffices to count any certified subset of the joint experiments. Filtering the
 original space preserves its multiplicities, including repetitions of successful coins. -/
-theorem StatementFamily.aboveBound_of_count {F : StatementFamily} {bank : Nat → E}
+theorem StatementFamily.aboveBound_of_count [Permutation] {F : StatementFamily} {bank : Nat → E}
     {v : Zku1Verified} {N rowVars numMembers pubLen : Nat}
     (good : Zku1StmtCoin × Zku1OpenCoin → Bool)
     (ok : ∀ x ∈ zku1CoinSpace v.plan.row N rowVars 0 0,
@@ -1526,7 +1527,7 @@ open Dsig.Piop.Twist (mle_const)
 open Dsig.Spine.UniformZkVerifySound (mulDefectTab mulSumcheckTerms shoutDefectTab
   shoutDefectList shoutSumcheckTerms)
 
-private theorem supported_binding {F : StatementFamily} {bank : Nat → E} {u : UniformPlanSpec}
+theorem supported_binding {F : StatementFamily} {bank : Nat → E} {u : UniformPlanSpec}
     {P : SlabPlan} {c : SlabCircuit} {pubIo : List (BitVec 64)} {members : List (BinPcsMember bin320)}
     (hm : c.mulRows = []) (hs : c.allShoutReads = []) (h : F.Binds bank u P c pubIo members) :
     Zku1MemberBinding u c P pubIo F.claims (fun γ => unmask bank (F.publicDiff γ))
@@ -1549,7 +1550,7 @@ private theorem supported_binding {F : StatementFamily} {bank : Nat → E} {u : 
 /-- Conditional composition for a byte execution. The first conclusion is the actual family
 run at the recorded coins, including the optional bank claim. The strict statistical
 hypothesis concerns the whole interactive experiment. One accepted string does not imply it. -/
-theorem verifyUniformSlabZkBytes_sound_exists_sat
+theorem verifyUniformSlabZkBytes_sound_exists_sat [Permutation]
     (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destination) (proofBytes : ByteArray)
     (hAcc : verifyUniformSlabZkBytes c pubIo dest proofBytes = true)
     (P : SlabPlan) (N : Nat) (hN : 0 < N)
