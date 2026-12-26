@@ -1109,6 +1109,8 @@ impl Server {
     }
 
     async fn pass(&self, to: &[String], method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        // A connection failure can move the request to another upstream. All attempts share the payload.
+        let body = Bytes::from(body);
         let mut sent = None;
         for at in to {
             let req = self.http.request(method.clone(), format!("{at}{path}")).timeout(ANSWER_TIMEOUT);
