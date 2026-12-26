@@ -177,8 +177,6 @@ premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound	trust: Rust's opera
 premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCHidEnd.RunSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCModel.Accepts	run: the compiled flat verifier accepts, draws from the duplex
-premise never established	Dsig.Verifier.FlatCSound.BatchCounted	to prove: by ClaimBatchCRun.receive_sound at the fixed environment
-premise never established	Dsig.Verifier.FlatCSound.RunCounted	to prove: by each run's receiver soundness theorem at the fixed environment
 premise never established	Dsig.Verifier.FlatCStmt.BindingIs	run: flat_lean::statement writes the binding words
 premise never established	Dsig.Verifier.HidArena.Prod	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.HidArena.Zero	trust: Rust's operations under the compiled hiding verifier
