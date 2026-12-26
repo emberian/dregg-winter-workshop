@@ -904,13 +904,13 @@ CHECK_TARGET = GATE / "target-checks" if LIGHT_PART else ROOT / "target-head"
 
 
 def cargo_checks(c, who, view=None):
-    """The step of CHECK_STEPS longest without a result, when one is due: hourly on forge, beside its loop; every six hours on hbox, where
+    """The step of CHECK_STEPS longest without a result, when one is due: hourly on forge, beside its loop; every six hours on hbox (a red one after a quarter), where
     the emission waits for it, a quarter of an hour. True when one ran."""
     inside = view.inside if view else lambda cmd, cwd: cmd
     src, sel = CHECK_ROOT / "src", []
     for n in CHECK_STEPS:
         old = S["cargo_at"].get(n, [None, 0])            # the commit, when, and whether it was green
-        wait = 300 if LIGHT_PART and not (old + [True])[2] else 3600 if LIGHT_PART else 6 * 3600      # one that is red is seen again soon after its fix
+        wait = (300 if LIGHT_PART else 900) if not (old + [True])[2] else 3600 if LIGHT_PART else 6 * 3600      # one that is red is seen again soon after its fix
         diff = changed(old[0], c)
         if time.time() - old[1] > wait and (diff is None or any(re.search(r"\.rs$|Cargo\.(toml|lock)$", x) for x in diff)):
             sel.append(n)
