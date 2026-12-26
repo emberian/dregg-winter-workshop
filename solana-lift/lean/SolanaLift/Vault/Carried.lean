@@ -278,27 +278,38 @@ theorem _root_.SolanaLift.Vault.Kept.or {N : Native Unit} {vault : Dg} {v len : 
   intro _ _ _ _ _ _ _ _ _ _ b1 b2 b3 b4 b5 _ _ _ _ _ _ c1 c2 c3 c4 c5 c6 c7 c8
   exact h b1 b2 b3 b4 b5 c1 c2 c3 c4 c5 c6 c7 c8
 
-/-- **The transaction is one more step of the program's life**, in the slot `now`, and by it the vault `V`, account `v` of the instruction `op`, came to the port `P'` that one move of the model led to; or `C` is
-so, which is nothing at all for a handler that is `Sure`, and for a claim that two things hashed for it have one digest (`Clash`). -/
-theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
-    (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (N : Allowed W ns) (d : data.length < 2 ^ 20)
+/-- Lift a handler-specific step to the same port and batch list in the new
+world. The caller shows both that the step is legal and that the handler
+actually produces it on the transaction's input. -/
+theorem one_more_using {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+    (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (on : clock ≤ now) (host : Host S₀ S K I h now) (N : Allowed W ns) (d : data.length < 2 ^ 20)
     {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (ne : op = Settle.opSettle → ns.length ≠ 7) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
-    {C : GuestMem → Nat → (Nat → Nat) → Nat → List (List Exit) → Prop} (kept : KeptOr ns.length C Nt V S K Q v s)
+    {C : GuestMem → Nat → (Nat → Nat) → Nat → List (List Exit) → Prop}
     (signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ I Vs k) (heard : Heard S Q (inputOf W I ns data))
     (made : ∀ {m u : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → Walks S (inputOf W I ns data) m → Leaves_ S m u → ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).nobodys → (Acc.mk u (headOf W ns i)).own I →
       ∀ V, Vs V → ∀ {t : Kind} {n : Nat}, At S₀ I V t n (keyOf_ m (headOf W ns) i) → (Acc.mk u (headOf W ns i)).w 0 = some (Kit.word t.tag))
     (goes : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → ∃ g', Thru S 1 s m g' ∧ Ends m g') {vm : VmState} (E : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} (pays : Affords out.prog h k vm)
-    {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more) :
+    {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more)
+    (step : GuestMem → Port → List (List Exit) → List (Dg × Nat) → Prop)
+    (legal : ∀ {m P' Bs' ps}, step m P' Bs' ps → P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more))
+    (kept : ∀ {m u : GuestMem} {n r : Nat}, Begins W I ns data m → s.eval S statements (n + 1) 1 m = .ok u →
+      let A := headOf W ns
+      let D := dataOf W ns
+      Setting S Q m u ns.length A D data.length v → progOf m D data.length ≠ Dg.zero →
+      (∀ i, i < ns.length → (Acc.mk m (A i)).own (progOf m D data.length) → (Acc.mk m (A i)).w 0 = some Settle.checkTag → WasTold K ⟨m, A i⟩) →
+      Held P r m (A v) → Seat more P Bs m (A v) → Right S K Q m m ns.length A D data.length v P Bs →
+      C m ns.length A D Bs ∨ ∃ P' Bs' ps, step m P' Bs' ps ∧ Mine P' ∧ Held P' r u (A v) ∧ Seat more P' Bs' u (A v) ∧
+        TagSame m u ∧ Right S K Q m u ns.length A D data.length v P' Bs' ∧ Beside S K Q m ns.length A D data.length v P P' Bs Bs' ∧
+        Foot S (WasTold K) m u ns.length A D data.length v) :
     ∃ g' m, Begins W I ns data m ∧ Whole m (dataOf W ns) data.length ∧ Thru S 1 s m g' ∧ Ends m g' ∧
       (C m ns.length (headOf W ns) (dataOf W ns) Bs ∨ Life S₀ K Q I Vs out (⟨W, afterOf W ns g', now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
-        ∃ P' Bs' rent' ps, (P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more)) ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
+        ∃ P' Bs' rent' ps, step m P' Bs' ps ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
           ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') := by
   obtain ⟨F, -⟩ := input_laid (I := I) N d
   obtain ⟨u, m, acc, En, wk, B, Wm, tag, r⟩ := one_run b host.answers N d hs hd goes E hm pays
   rw [hm] at wk
   have hvl : v < ns.length := (List.getElem?_eq_some_iff.1 here).1
   have small : op < 256 := of_decide_eq_true (List.all_eq_true.mp (show handlers.all (fun x => decide (x.1 < 256)) = true by decide) _ hs)
-  have T := host.tidy; have Y := host.system
   have cert : ∀ {m' : GuestMem}, Begins W I ns data m' → Walks S (inputOf W I ns data) m' → (at_ tagAt).val m' = some (.ofNat Settle.opSettle) → op = Settle.opSettle := fun {m'} B' wk' t => by
     rw [at_val, show wd m' tagAt = wd m tagAt from (walks_same wk wk').all B.flat _ _] at t
     rw [at_val] at tag
@@ -336,7 +347,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
       asked := tn.asked
       signs := by rw [eI, key]; exact fun i hi s h1 h2 _ _ a => (tn.signs i hi s h1 h2 _ hV).2 _ _ ((at_iff dv).1 a) }
   have tx : ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).own (progOf m (dataOf W ns) data.length) → (Acc.mk m (headOf W ns i)).w 0 = some Settle.checkTag → WasTold K ⟨m, headOf W ns i⟩ := fun i hi o w => tn.had st checks_told.like hi (eI ▸ o) w
-  have all := kept rfl B r1 set (by rw [eI]; exact nz) tx (Nat.le_trans le on) host.clock since bk.mine (early.slots on host.clock hn ht) held seat right
+  have all := kept B r1 set (by rw [eI]; exact nz) tx held seat right
   -- Every vault there is afterwards was one before.
   have back : (∀ i, i < ns.length → Did S (WasTold K) I V (keyOf_ m (headOf W ns) i) ⟨m, headOf W ns i⟩ ⟨u.mem, headOf W ns i⟩) → ∀ k, IsVault (afterOf W ns u.mem k) I → Vs k := fun foot k iv' => by
     by_cases q : ∃ i, i < ns.length ∧ k = keyOf_ m (headOf W ns) i
@@ -367,7 +378,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
       | others no some_ still => exact absurd iv'.own still
     · rw [tn.rest k fun i hi e => q ⟨i, hi, e⟩] at iv'; exact st.begun k iv'
   refine ⟨u.mem, m, B, Wm, ⟨n, hr⟩, En, ?_⟩
-  rcases all with clash | ⟨P', Bs', ps, step, mine, held', seat', -, right', beside, foot⟩
+  rcases all with clash | ⟨P', Bs', ps, took, mine, held', seat', -, right', beside, foot⟩
   · exact .inl clash
   have next : Life S₀ K Q I Vs out (⟨W, afterOf W ns u.mem, now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns u.mem) := by
     have := Life.ran life on host E (by rw [hm]; exact F) acc (by rw [hm]; exact fun a b => turn a b) (back fun i hi => by have := foot i hi; rwa [eI, key] at this)
@@ -386,7 +397,7 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
         rw [eI, key] at this
         rw [tn.rest k q]; exact (rec_iff dv).1 this
   have goes_on : ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P' := by
-    rcases step with rfl | act
+    rcases legal took with rfl | act
     · exact ⟨slot, Nat.le_trans le on, since, early.later on⟩
     · exact ⟨now, Nat.le_refl _, .then_ now (Nat.le_trans le on) since act, early.acts on act⟩
   -- And all that is so at each moment is so again.
@@ -407,12 +418,30 @@ theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I V
     · subst e
       obtain ⟨s2, h1, h2, h3⟩ := goes_on
       exact ⟨stays, P', Bs', rent1, more, s2, h1, h2, h3, books⟩
-  exact .inr ⟨next, still, stays, P', Bs', rent1, ps, step, books, goes_on⟩
+  exact .inr ⟨next, still, stays, P', Bs', rent1, ps, took, books, goes_on⟩
 
-/-- A settlement that comes with a check has eight accounts, so its header is of what the check was told and nobody's word is asked. -/
-theorem settle_or {N : Native Unit} {vault : Dg} (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) : KeptOr 8 (fun g c A D Bs => Clash K g c A D 1 Bs) N vault S K Q 1 Settle.settle := by
-  intro _ _ _ _ _ _ _ _ _ c8 b1 b2 b3 b4 b5 _ _ _ _ _ _ c1 c2 c3 c4 c5 c6 c7 c8'
-  exact Settle.settle_kept T Y hK (fun _ h => h) b1 b2 b3 b4 b5 (fun c7' => absurd (c8.symm.trans c7') (by decide)) c1 c2 c3 c4 c5 c6 c7 c8'
+/-- **The transaction is one more step of the program's life**, in the slot `now`, and by it the vault `V`, account `v` of the instruction `op`, came to the port `P'` that one move of the model led to; or `C` is
+so, which is nothing at all for a handler that is `Sure`, and for a claim that two things hashed for it have one digest (`Clash`). -/
+theorem one_more {out : Assembled} (b : build = .ok out) (names : Names S₀ I Vs) {Nt : Native Unit} {rs : List Past_} {clock now : Nat} (life : Life S₀ K Q I Vs out rs clock W)
+    (st : Stands S₀ (WasTold K) K Q Nt I Vs rs.length clock W) (hn : rs.length < 2 ^ 36) (ht : now < 2 ^ 62) (on : clock ≤ now) (host : Host S₀ S K I h now) (N : Allowed W ns) (d : data.length < 2 ^ 20)
+    {op v : Nat} {s : Stm} (hs : (op, s) ∈ handlers) (ne : op = Settle.opSettle → ns.length ≠ 7) (hd : data[0]? = some (.ofNat op)) {V : Dg} {s' w' : Bool} (here : ns[v]? = some (Passed.new V s' w')) (iv : IsVault (W V) I)
+    {C : GuestMem → Nat → (Nat → Nat) → Nat → List (List Exit) → Prop} (kept : KeptOr ns.length C Nt V S K Q v s)
+    (signs : ∀ (j : Nat) k w, ns[j]? = some (Passed.new k true w) → Nowhere S₀ I Vs k) (heard : Heard S Q (inputOf W I ns data))
+    (made : ∀ {m u : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → Walks S (inputOf W I ns data) m → Leaves_ S m u → ∀ i, i < ns.length → (Acc.mk m (headOf W ns i)).nobodys → (Acc.mk u (headOf W ns i)).own I →
+      ∀ V, Vs V → ∀ {t : Kind} {n : Nat}, At S₀ I V t n (keyOf_ m (headOf W ns) i) → (Acc.mk u (headOf W ns i)).w 0 = some (Kit.word t.tag))
+    (goes : ∀ {m : GuestMem}, Begins W I ns data m → Whole m (dataOf W ns) data.length → ∃ g', Thru S 1 s m g' ∧ Ends m g') {vm : VmState} (E : Entry vm) (hm : vm.mem = inputOf W I ns data) {k : Nat} (pays : Affords out.prog h k vm)
+    {P : Port} {Bs : List (List Exit)} {rent more slot : Nat} (le : slot ≤ clock) (since : Since turbo Q Nt V slot (Settle.patient P more)) (early : Early rs.length clock P) (bk : BooksOf S₀ K Q I W V P Bs rent more) :
+    ∃ g' m, Begins W I ns data m ∧ Whole m (dataOf W ns) data.length ∧ Thru S 1 s m g' ∧ Ends m g' ∧
+      (C m ns.length (headOf W ns) (dataOf W ns) Bs ∨ Life S₀ K Q I Vs out (⟨W, afterOf W ns g', now, S, inputOf W I ns data⟩ :: rs) now (afterOf W ns g') ∧ Stands S₀ (WasTold K) K Q Nt I Vs (rs.length + 1) now (afterOf W ns g') ∧ IsVault (afterOf W ns g' V) I ∧
+        ∃ P' Bs' rent' ps, (P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more)) ∧ BooksOf S₀ K Q I (afterOf W ns g') V P' Bs' rent' more ∧
+          ∃ slot', slot' ≤ now ∧ Since turbo Q Nt V slot' (Settle.patient P' more) ∧ Early (rs.length + 1) now P') := by
+  refine one_more_using (C := C) b names life st on host N d hs ne hd here iv signs heard made goes E hm pays le since early bk
+    (fun _ P' _ ps => P' = P ∨ Acts turbo Q Nt V now (Settle.patient P more) ps (Settle.patient P' more))
+    (fun h => h) ?_
+  intro m u n r B run
+  dsimp only
+  exact fun setting nz tx held seat right =>
+    kept rfl B run setting nz tx (Nat.le_trans le on) host.clock since bk.mine (early.slots on host.clock hn ht) held seat right
 
 /-! ## Anybody ends a vault whose time is over -/
 
@@ -522,5 +551,5 @@ theorem anyone_freezes {out : Assembled} (b : build = .ok out) (names : Names S�
   · obtain ⟨v', sent', window', gap'⟩ := P'
     exact freezes_only (P := Settle.patient P more) (P' := Settle.patient ⟨v', sent', window', gap'⟩ more) live act shut_
 end
-#assert_std_axioms one_run sent_turn one_more anyone_freezes
+#assert_std_axioms one_run sent_turn one_more_using one_more anyone_freezes
 end SolanaLift.Vault

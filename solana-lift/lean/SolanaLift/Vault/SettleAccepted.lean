@@ -1,13 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.OpenAccepted
 import SolanaLift.Vault.SettledKept
+import Dsig.Tooth
 
 /-!
 # A batch settles for whoever holds a finished check
 
 `settle_accepted`: in a vault that takes batches of entries alone nobody's word is asked, so whoever has a finished check of the vault's next batch settles it (`Settle.settle`). The premises are of the chain as it
 is when the instruction runs, and of the transaction that carries it. It is said of a batch that comes alone, which is enough: nobody has to wait for another batch, or to have the check of more than one, to settle what is
-due. That the run is the model's step, and keeps the vault's records, is `settle_kept`.
+due. `settle_run` supplies the exact step and the resulting records. `settle_kept` projects the common handler invariant.
 -/
 
 namespace SolanaLift.Vault
@@ -611,13 +612,62 @@ theorem Thru.of_heads {d : Nat} {g' : GuestMem} : ∀ (n : Nat) {s : Stm} {g : G
   | _ + 1, .skip, _, ⟨_, h, e⟩ | _ + 1, .st .., _, ⟨_, h, e⟩ | _ + 1, .sys .., _, ⟨_, h, e⟩ | _ + 1, .refuse _, _, ⟨_, h, e⟩ | _ + 1, .unless .., _, ⟨_, h, e⟩ | _ + 1, .loop .., _, ⟨_, h, e⟩ | _ + 1, .call _, _, ⟨_, h, e⟩ | _ + 1, .raw _, _, ⟨_, h, e⟩
   | _ + 1, .ask .., _, ⟨_, h, e⟩ | _ + 1, .ite .., _, ⟨_, h, e⟩ => by cases e; exact h
 
+/-- A batch with at least one paying exit needs a record even if the other
+exits are zero. The amount test in the instruction is exactly this condition. -/
+theorem exits_pay_iff (xs : List Exit) :
+    amt (Life.flows xs) ≠ 0 ↔ ∃ e ∈ xs, e.n ≠ 0 := by
+  induction xs with
+  | nil => simp [Life.flows, amt]
+  | cons x xs ih =>
+    have step : amt (Life.flows (x :: xs)) = x.n.toNat + amt (Life.flows xs) := by
+      simp [Life.flows, amt]
+    rw [step]
+    constructor
+    · intro nz
+      by_cases hx : x.n = 0
+      · have z : x.n.toNat = 0 := congrArg UInt64.toNat hx
+        rw [z, Nat.zero_add] at nz
+        obtain ⟨e, he, pay⟩ := ih.mp nz
+        exact ⟨e, List.mem_cons.mpr (.inr he), pay⟩
+      · exact ⟨x, List.mem_cons.mpr (.inl rfl), hx⟩
+    · rintro ⟨e, he, pay⟩
+      rcases List.mem_cons.mp he with same | he
+      · rw [← same]
+        have nz : e.n.toNat ≠ 0 := fun h => pay (UInt64.toNat_inj.mp h)
+        omega
+      · have nz := ih.mpr ⟨e, he, pay⟩
+        omega
+
+/-- A positive exit forces the batch tag and length in the returned memory. -/
+def BatchWritten (xs : List Exit) (g' : GuestMem) (a : Nat) : Prop :=
+  (∀ e ∈ xs, e.n = 0) ∨ ((∃ e ∈ xs, e.n ≠ 0) ∧ wd g' (a + aData) = some (Kit.word "SSQBATCH") ∧
+    wd g' (a + aLen) = some (.ofNat batchLen))
+
+theorem BatchWritten.of_paying {xs : List Exit} {m : GuestMem} {a : Nat}
+    (w : BatchWritten xs m a) (h : ∃ e ∈ xs, e.n ≠ 0) :
+    wd m (a + aData) = some (Kit.word "SSQBATCH") ∧ wd m (a + aLen) = some (.ofNat batchLen) := by
+  rcases w with none_ | ⟨_, written⟩
+  · obtain ⟨e, he, pos⟩ := h
+    exact absurd (none_ e he) pos
+  · exact written
+
+#tooth tooth_paying_batch_wrong_tag :
+    ∀ {xs : List Exit} {m : GuestMem} {a : Nat}, (∃ e ∈ xs, e.n ≠ 0) →
+      wd m (a + aData) ≠ some (Kit.word "SSQBATCH") → ¬ BatchWritten xs m a :=
+  fun pos wrong w => wrong (w.of_paying pos).1
+
+#tooth tooth_paying_batch_wrong_length :
+    ∀ {xs : List Exit} {m : GuestMem} {a : Nat}, (∃ e ∈ xs, e.n ≠ 0) →
+      wd m (a + aLen) ≠ some (.ofNat batchLen) → ¬ BatchWritten xs m a :=
+  fun pos wrong w => wrong (w.of_paying pos).2
+
 set_option maxRecDepth 8000 in
 set_option maxHeartbeats 6400000 in
 /-- **A batch settles for whoever holds a finished check of it**, in a vault that takes batches of entries alone: nobody's word is asked. The accounts are the settler, the vault, the batch's record, the record of the last
 entry that the batch takes, that of the first it leaves behind, the instructions sysvar, the System program and the check; the data are the header, of one batch and no more: it is enough that each batch settles by itself. `es` are the batch's exits and `ib` how many entries are taken in with it.
 
 What is due is taken: the first entry that is left behind, if there is one, still may wait (`left`). A deposit may land before the settlement does, so the settler names the address of the entry number `ib` whether or not
-one is there. The batch's record is made where the batch has exits, at an address that may hold lamports already. -/
+one is there. A positive total makes a record at an address that may hold lamports already. A nonempty all-zero list takes the zero-total branch. -/
 theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate years : UInt64} (Rn : Rents S rate years) (T : Tidy' S) (Y : SystemDoes S) (hK : Hashes S K) {now : Nat} (tells : Tells S now) (B : Began g0 g 8 A L D 443) (W : Whole g D 443)
     (here : OurVault (progOf g D 443) ⟨g, A 1⟩) (hV : Held P rent g (A 1)) {more : Nat} (seat : Seat more P Bs g (A 1)) (live : P.v.frozen = false) (alone : g.load .b1 (.ofNat (A 1 + (aData + vEntries))) = some 1) (numbers : Bs.length + 1 < 2 ^ 64)
     (header : GoesOn g (A 1) D) (of : HeaderOf K g (A 1) D es) (check : Finished K (progOf g D 443) g (A 7) (A 1) D es) (hib : wd g (D + hInbox) = some ib) (on : P.v.inbox ≤ ib.toNat) (resolved : ∃ x, dw g (A 1) vResolved = some x ∧ ib.toNat ≤ x.toNat)
@@ -625,7 +675,7 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
     (left : ib.toNat < P.v.deposits.length → EntryHere S K Q (progOf g D 443) (keyOf_ g A 1) P Bs ⟨g, A 4⟩ ib.toNat ∧ ∀ u, P.sent[ib.toNat]? = some u → now ≤ u + P.window + more)
     (covers : amt P.v.exits + amt (Life.flows es) ≤ amt (P.v.deposits.take ib.toNat)) (signs : g.load .b1 (.ofNat (A 0 + aSigner)) = some 1) (sys : ∀ j, j < 4 → wd g (A 6 + (aKey + 8 * j)) = some 0) (others : Others A)
     (make : amt (Life.flows es) ≠ 0 → MakesBatch S (progOf g D 443) (keyOf_ g A 1) Bs.length g A (perByte rate years)) :
-    ∃ g', Thru S 1 settle g g' ∧ Ends g g' ∧ (amt (Life.flows es) ≠ 0 → wd g' (A 2 + aData) = some (Kit.word "SSQBATCH") ∧ wd g' (A 2 + aLen) = some (.ofNat batchLen)) := by
+    ∃ g', Thru S 1 settle g g' ∧ Ends g g' ∧ BatchWritten es g' (A 2) := by
   have F := B.flat
   have h0 : heap = 12884901888 := rfl
   have i0 : input = 17179869184 := rfl
@@ -850,7 +900,8 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
   by_cases none0 : amt (Life.flows es) = 0
   · have z : xt = 0 := UInt64.toNat_inj.mp (by rw [xt2, none0]; rfl)
     obtain ⟨-, g', -, -, r9, -, ends⟩ := end_goes (A := A) T Y hw l2 st7 good7.1 good7.2.1 (by omega) header sq1
-    exact ⟨g', all (Thru.held (t := totalT) (by rw [tt, z]; rfl)) r9, ends, fun h => absurd none0 h⟩
+    exact ⟨g', all (Thru.held (t := totalT) (by rw [tt, z]; rfl)) r9, ends,
+      .inl fun e he => Classical.byContradiction fun hn => (exits_pay_iff es).2 ⟨e, he, hn⟩ none0⟩
   · -- The record is made.
     obtain ⟨at_, free, payer, x, hx, has⟩ := make none0
     have z : xt ≠ 0 := fun h => none0 (by rw [← xt2, h]; rfl)
@@ -908,8 +959,8 @@ theorem settle_accepted (Sv : Serves S) (Py : Pays S (progOf g D 443)) {rate yea
     obtain ⟨u, y1, y2⟩ := Thrus.cut (a := leavesT.take 1) (b := madeS.list.take 5) r8
     have md : Thru S 1 madeS u m9 := Thru.of_list (by rw [show madeS.list = madeS.list.take 5 ++ [.call 4] from rfl]; exact y2.append ⟨_, r9, rfl⟩)
     refine ⟨g', all (Thru.other (t := totalT) (by rw [tt, beq_eq_false_iff_ne.2 z]) (Thru.of_list (s := innerOf (text.getD 26 .skip)) (by
-      rw [show (innerOf (text.getD 26 .skip)).list = leavesT.take 1 ++ ([madeS] ++ leavesT.drop 2) from rfl]; exact y1.append (Thrus.append ⟨_, md, rfl⟩ r10)))) r11, ends, fun _ => ⟨name, long⟩⟩
+      rw [show (innerOf (text.getD 26 .skip)).list = leavesT.take 1 ++ ([madeS] ++ leavesT.drop 2) from rfl]; exact y1.append (Thrus.append ⟨_, md, rfl⟩ r10)))) r11, ends, .inr ⟨(exits_pay_iff es).1 none0, name, long⟩⟩
 end
-#assert_std_axioms settle_accepted
+#assert_std_axioms exits_pay_iff BatchWritten.of_paying tooth_paying_batch_wrong_tag tooth_paying_batch_wrong_length settle_accepted
 end Settle
 end SolanaLift.Vault

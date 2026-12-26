@@ -2,11 +2,12 @@
 import SolanaLift.Vault.RecordsKept
 import SolanaLift.Vault.Stages
 import SolanaLift.Vault.ToldKept
+import Dsig.Tooth
 
 /-!
 # A settlement keeps the records, whoever certifies
 
-`settle_kept`: a settlement of any vault is the model's (`Acts.settle`) and leaves all its records right: of entries alone, of a committee or of stakers, with a step ledger or without. The handler is run
+`settle_run` identifies the exact settlement. Its projection `settle_kept` supplies the common handler invariant. A settlement of any vault is the model's (`Acts.settle`) and leaves all its records right: of entries alone, of a committee or of stakers, with a step ledger or without. The handler is run
 on symbols from its beginning to its end, for each way in which its accounts can be the same, in a few legs (`legs`): between two of them the states go that contradict themselves.
 
 * The signatures and the chain's tip are run through as pieces of which only is asked where they write (`signedJ`, `tipJ`): the model's settlement asks for neither.
@@ -813,10 +814,6 @@ theorem Ran.port (R : Ran S g0 g g' c D l A L ε U o) (p1 : Place ε U g A D l c
   · obtain ⟨x, a, b⟩ := hV.lamports
     exact ⟨x, (p1.same W B H (by decide) wl).trans a, b⟩
 
-/-- What a settlement leaves of books that are right. -/
-def Leaves_ (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (Tx : Acc → Prop) (K : List UInt8 → Nat → UInt64) (Q : Asked) (g g' : GuestMem) (c : Nat) (A : Nat → Nat) (D l : Nat) (P : Port) (Bs : List (List Exit)) (rent more now : Nat) : Prop :=
-  ∃ P' Bs' ps, (P' = P ∨ Acts H Q N vault now (patient P more) ps (patient P' more)) ∧ Mine P' ∧ Held P' rent g' (A 1) ∧ Seat more P' Bs' g' (A 1) ∧ TagSame g g' ∧ Right S K Q g g' c A D l 1 P' Bs' ∧ Beside S K Q g c A D l 1 P P' Bs Bs' ∧ Foot S Tx g g' c A D l 1
-
 /-- With what is so of who paid for the new record. -/
 theorem Ran.withBare_ (R : Ran S g0 g g' c D l A L ε U o) (p0 : Place ε U g A D l c 0) {tot : UInt64} {rt : Nat → UInt64} (nr : NewRec S g g' A D l tot rt) : Holds ε U (withBare o).at_.sym g' :=
   R.holds.found (l := [[payerBare]]) fun x hx => by
@@ -869,6 +866,28 @@ theorem more_before : ∀ n, before (more_ Bs n) (more_ Bs n).length = before Bs
     show before (more_ Bs n ++ [[]]) (more_ Bs n ++ [[]]).length = _
     rw [List.length_append, List.length_singleton, before_succ (es := []) (by simp), before_append (Nat.le_refl _), more_before n]; rfl
 
+/-- The two header words select the inbox and the last batch number. All the
+exits go on the first new batch. Any remaining batches have no exits. -/
+def Leaves_ (H : Comp) (N : Native Unit) (vault : Dg) (S : Runtime) (Tx : Acc → Prop)
+    (K : List UInt8 → Nat → UInt64) (Q : Asked) (g g' : GuestMem) (c : Nat) (A : Nat → Nat)
+    (D l : Nat) (P : Port) (Bs : List (List Exit)) (rent more now : Nat) (es : List Exit) : Prop :=
+  ∃ (ib seq : UInt64) (n : Nat), wd g (D + hInbox) = some ib ∧ wd g (D + hSeq) = some seq ∧
+    seq.toNat = Bs.length + n ∧
+    let P' := settledPort P ib.toNat es (dgOf g (.ofNat (D + hPost))) now
+    let Bs' := more_ (Bs ++ [es]) n
+    Acts H Q N vault now (patient P more) [] (patient P' more) ∧
+    Mine P' ∧ Held P' rent g' (A 1) ∧ Seat more P' Bs' g' (A 1) ∧ TagSame g g' ∧
+    Right S K Q g g' c A D l 1 P' Bs' ∧ Beside S K Q g c A D l 1 P P' Bs Bs' ∧ Foot S Tx g g' c A D l 1
+
+/-- A stale header cannot justify the post-state of a later batch. -/
+#tooth tooth_settlement_replayed :
+    ∀ {H : Comp} {N : Native Unit} {vault : Dg} {Tx : Acc → Prop} {rent more now : Nat}
+      {es : List Exit} {seq : UInt64}, wd g (D + hSeq) = some seq → seq.toNat < Bs.length →
+      ¬ Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now es := by
+  rintro H N vault Tx rent more now es seq header stale ⟨_, q, n, _, read, hn, _⟩
+  obtain rfl := Option.some.inj (read.symm.trans header)
+  omega
+
 /-- **What a settlement did to every account that it was given**, whatever the books of its vault say and whoever certified it. -/
 theorem settled_foot (T : Tidy' S) (Y : SystemDoes S) {Tx : Acc → Prop} {Ks : List Nat} {who : Nat → Nat} (kt : ∀ i ∈ K7, i ∈ Ks) (lt : ∀ i ∈ Ks, i < c) (q : SameOf Ks A who) (ex : ε.ext = extOf L)
     (R : Ran S g0 g g' c D l A L ε (regionsOf Ks who) o) {tot : V} {rt : Nat → V} (says : settledSays Ks who tot rt o = true) : Foot S Tx g g' c A D l 1 := by
@@ -889,7 +908,7 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
     (st : Setting S Q g g' c A D l 1) (q : SameOf Ks A who) (H' : Holds ε (regionsOf Ks who) o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) (ex : ε.ext = extOf L)
     (R : Ran S g0 g g' c D l A L ε (regionsOf Ks who) o) {tot : V} {rt : Nat → V} (says : settledSays Ks who tot rt o = true) {es : List Exit}
     (paid : PaysThese K g (A 1) (tot.val ε) (fun j => (rt j).val ε) es) {rent more slot now : Nat} (clk : Tells S now) (since : Since H Q N vault slot (patient P more))
-    (mine : Mine P) (hV : Held P rent g (A 1)) (seat : Seat more P Bs g (A 1)) (right : Right S K Q g g c A D l 1 P Bs) : Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now := by
+    (mine : Mine P) (hV : Held P rent g (A 1)) (seat : Seat more P Bs g (A 1)) (right : Right S K Q g g c A D l 1 P Bs) : Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now es := by
   have W := st.whole
   have says_ := says
   simp only [settledSays, Bool.and_eq_true, decide_eq_true_eq] at says
@@ -962,7 +981,8 @@ theorem settled_kept (T : Tidy' S) (Y : SystemDoes S) {H : Comp} {N : Native Uni
     simp only [Fact.holds, evalJcc64, beq_iff_eq] at f
     rw [← paid.total]
     exact congrArg UInt64.toNat f
-  refine ⟨_, more_ (Bs ++ [es]) n, [], .inr acts, mine, held, seat', tag, ?_, ?_, settled_foot T Y kt lt q ex R says_⟩
+  refine ⟨(hd hInbox).val ε, (hd hSeq).val ε, n, R.head (by decide), R.head (by decide),
+    by rw [hn, es_, sx2], acts, mine, held, seat', tag, ?_, ?_, settled_foot T Y kt lt q ex R says_⟩
   rotate_left
   · -- No other account is at the address of the new record, if one was made.
     intro k y ne r
@@ -1111,12 +1131,21 @@ theorem settle_foot {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {Q : Asked} {
     obtain ⟨-, e, -, -, says⟩ := says
     exact settled_foot T Y kt lt q ex (ran_of B st lt says eb ex e0 H' log evs) says
 
-/-- **A settlement's books**, of a run of which `HeaderSays` holds. -/
+/-- The exits read by either settlement mode, at the addresses of this run. -/
+def BatchSource (K : List UInt8 → Nat → UInt64) (g : GuestMem) (c : Nat) (A : Nat → Nat)
+    (D : Nat) (es : List Exit) : Prop :=
+  (c = 7 ∧ HeaderOf K g (A 1) D es) ∨ (c = 8 ∧ Told K g (A 7) es)
+
+/-- A successful settlement has a source for the exits. The exact step and
+books hold for every matching opening, so a caller can use its own batch
+without assuming uniqueness of the hash preimage. -/
 theorem settle_run {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt8 → Nat → UInt64} (hK : Hashes S K) {H : Comp} {N : Native Unit} {vault : Dg} {Q : Asked} {Tx : Acc → Prop} (told : ∀ x, Tx x → ∃ es, Telling K x.g x.a es)
     {g0 g g' : GuestMem} {c D l n : Nat} {A L : Nat → Nat} (B : Began g0 g c A L D l) (r : settle.eval S statements (n + 1) 1 g = .ok g') (st : Setting S Q g g' c A D l 1)
     (chk : ∀ i, i < c → (Acc.mk g (A i)).own (progOf g D l) → (Acc.mk g (A i)).w 0 = some checkTag → Tx ⟨g, A i⟩) (word : HeaderSays K g c A D)
     {P : Port} {Bs : List (List Exit)} {rent more slot now : Nat} (clk : Tells S now) (since : Since H Q N vault slot (patient P more)) (mine : Mine P) (hV : Held P rent g (A 1)) (seat : Seat more P Bs g (A 1))
-    (right : Right S K Q g g c A D l 1 P Bs) : Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now := by
+    (right : Right S K Q g g c A D l 1 P Bs) :
+    (∃ es, BatchSource K g c A D es) ∧
+    ∀ es, BatchSource K g c A D es → Leaves_ H N vault S Tx K Q g g' c A D l P Bs rent more now es := by
   obtain ⟨Ks, who, o, ε, -, -, -, says, kt, lt, q, eb, ex, e0, H', log, evs, -⟩ := settle_ran T Y B r
   rcases says with ⟨rfl, rfl, says⟩ | ⟨rfl, rfl, says⟩
   · simp only [says7, Bool.and_eq_true] at says
@@ -1133,7 +1162,10 @@ theorem settle_run {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt
       · exact z1
       · exact z2
       · exact z3
-    exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.said hd_) clk since mine hV seat right
+    refine ⟨⟨es, .inl ⟨rfl, hd_⟩⟩, ?_⟩
+    rintro fs (⟨_, header⟩ | ⟨bad, _⟩)
+    · exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.said header) clk since mine hV seat right
+    · cases bad
   · simp only [says8, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at says
     obtain ⟨⟨w7, -⟩, e, he, rt, says⟩ := says
     have R := ran_of B st lt says eb ex e0 H' log evs
@@ -1144,14 +1176,19 @@ theorem settle_run {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt
     simp only [rootIs, Bool.and_eq_true] at nm
     obtain ⟨own, tag⟩ := named_ok st.whole B H' e0 eb (by decide) nm.1.1.1.1.1.1
     obtain ⟨es, tl⟩ := told _ (chk 7 (by decide) own tag)
-    exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.root T hK p1 p7 he rt tl.told) clk since mine hV seat right
+    refine ⟨⟨es, .inr ⟨rfl, tl.told⟩⟩, ?_⟩
+    rintro fs (⟨bad, _⟩ | ⟨_, source⟩)
+    · cases bad
+    · exact settled_kept T Y kt lt B st q H' e0 eb ex R says (R.root T hK p1 p7 he rt source) clk since mine hV seat right
 
-/-- **A settlement of any vault keeps its books**: of entries alone, of a committee, or of stakers. One thing is asked of the run beside what every handler has (`Kept`), and that only where the vault names no
+/-- The common handler invariant projected from `settle_run`. One thing is asked of the run beside what every handler has (`Kept`), and that only where the vault names no
 step ledger: that the header that was certified is of some exits (`HeaderSays`). Nothing on L1 says so but the word of who certified it. -/
 theorem settle_kept {S : Runtime} (T : Tidy' S) (Y : SystemDoes S) {K : List UInt8 → Nat → UInt64} (hK : Hashes S K) {H : Comp} {N : Native Unit} {vault : Dg} {Q : Asked} {Tx : Acc → Prop} (told : ∀ x, Tx x → ∃ es, Telling K x.g x.a es) :
     KeptWhen (fun g c A D _ => HeaderSays K g c A D) H N vault S Tx K Q 1 settle := by
   intro g0 g g' c D l n A L B r st _ chk w P Bs rent more slot now _ clk since mine _ hV seat right
-  exact .inr (settle_run T Y hK told B r st chk w clk since mine hV seat right)
-#assert_std_axioms runs_7 runs_8 settle_ran settle_foot settle_run settle_kept
+  obtain ⟨⟨es, source⟩, result⟩ := settle_run T Y hK told B r st chk w clk since mine hV seat right
+  obtain ⟨ib, seq, k, _, _, _, step, rest⟩ := result es source
+  exact .inr ⟨settledPort P ib.toNat es (dgOf g (.ofNat (D + hPost))) now, more_ (Bs ++ [es]) k, [], .inr step, rest⟩
+#assert_std_axioms runs_7 runs_8 tooth_settlement_replayed settle_ran settle_foot settle_run settle_kept
 end Settle
 end SolanaLift.Vault
