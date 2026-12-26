@@ -88,11 +88,11 @@ fn encode_qax_cert(stmt: &CertStatement, proof: &CertificateProof) -> Vec<u8> {
 
 fn decode_qax_cert(bytes: &[u8]) -> Option<(CertStatement, CertificateProof)> {
     let mut rest = bytes.strip_prefix(b"SSQQAXC1")?;
-    let take = |rest: &mut &[u8], n: usize| -> Option<&[u8]> {
+    fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         let (h, t) = rest.split_at_checked(n)?;
         *rest = t;
         Some(h)
-    };
+    }
     let s_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().ok()?) as usize;
     let stmt = CertStatement::from_bytes(take(&mut rest, s_len)?)?;
     let p_len = u32::from_le_bytes(take(&mut rest, 4)?.try_into().ok()?) as usize;
@@ -1389,9 +1389,10 @@ mod tests {
         }
 
         // Honest SignsOnce WAL: idempotent replay succeeds, conflicting seal at same log_seq is refused.
-        let replay_v0 = signers[0].sign_once(&mut wals[0].0, &mut wals[0].1, 0, &seal_a).unwrap();
+        let (wal, replay) = &mut wals[0];
+        let replay_v0 = signers[0].sign_once(wal, replay, 0, &seal_a).unwrap();
         assert_eq!(replay_v0, votes[0]);
-        assert!(signers[0].sign_once(&mut wals[0].0, &mut wals[0].1, 0, &seal_b).unwrap_err().contains("SignsOnce"));
+        assert!(signers[0].sign_once(wal, replay, 0, &seal_b).unwrap_err().contains("SignsOnce"));
 
         // Sub-2/3 (seats 0..23 -> 1,950 / 3,000) and exact 2/3 (seats 0..24 -> 2,000 / 3,000) MUST FAIL.
         assert!(WitnessSeal::assemble_auto(&seal_a, &roster, Some((params, kinds)), &votes[..23]).is_err());
