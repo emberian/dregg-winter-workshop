@@ -248,7 +248,7 @@ fn index_of_min(inventory: &[u64]) -> usize {
 /// Enforces the proved Lean approximation domain `0 < b <= Q62_ONE`.
 pub fn prices_of(b: u64, scale: u64, inventory: &[u64]) -> Result<Vec<u64>, ScoringDealerError> {
     let k = inventory.len();
-    if b == 0 || b > Q62_ONE || k == 0 || (scale as usize) < k {
+    if b == 0 || b > Q62_ONE || k == 0 || scale < k as u64 {
         return Err(ScoringDealerError::InvalidParameters);
     }
     let es = exponentials(b, inventory);
@@ -876,6 +876,17 @@ pub struct HullPriceCert {
 }
 
 impl HullPriceCert {
+    // Each checker visits every coordinate of every atom. Evaluate each spline row only once.
+    fn payoff_atoms(&self, spec: &NurbsSpec, width: usize) -> Option<Vec<HullAtom<Vec<u64>>>> {
+        if width != spec.legs() || self.atoms.len() > width || !spec.sound() {
+            return None;
+        }
+        Some(self.atoms.iter().map(|a| HullAtom {
+            world: spec.basis(a.world),
+            weight: a.weight,
+        }).collect())
+    }
+
     /// Verify the exact zero-residual rational Carathéodory hull identity (`exact_num / (mass * Q62_ONE)`).
     pub fn verify_exact(&self, spec: &NurbsSpec) -> bool {
         let Ok(mass_i128) = i128::try_from(self.mass) else {
@@ -889,34 +900,42 @@ impl HullPriceCert {
         else {
             return false;
         };
+        if mass_i128.checked_mul(i128::from(Q62_ONE)).is_none()
+            || self.mass != self.atoms.iter().map(|a| u128::from(a.weight)).sum::<u128>()
+        {
+            return false;
+        }
+        let Some(rows) = self.payoff_atoms(spec, self.exact_num.len()) else { return false };
         check_hull_price_cert(
-            |&world, j| mass_i128 * i128::from(spec.basis(world)[j]),
+            |row, j| mass_i128 * i128::from(row[j]),
             &exact_num_i128,
             spec.legs(),
-            &self.atoms,
+            &rows,
         )
     }
 
     /// Verify that the exposed Q62 quotes `prices_q62` pass `< 1` ULP Carathéodory hull certification
     /// (`check_hull_price_cert_ulp`).
     pub fn verify_q62_ulp(&self, spec: &NurbsSpec) -> bool {
+        let Some(rows) = self.payoff_atoms(spec, self.prices_q62.len()) else { return false };
         let prices_i128: Vec<i128> = self.prices_q62.iter().map(|&v| i128::from(v)).collect();
         check_hull_price_cert_ulp(
-            |&world, j| i128::from(spec.basis(world)[j]),
+            |row, j| i128::from(row[j]),
             &prices_i128,
             spec.legs(),
-            &self.atoms,
+            &rows,
         )
     }
 
     /// Verify that the exposed Q62 quotes `prices_q62` pass exact zero-residual `check_hull_price_cert`.
     pub fn verify_q62_exact(&self, spec: &NurbsSpec) -> bool {
+        let Some(rows) = self.payoff_atoms(spec, self.prices_q62.len()) else { return false };
         let prices_i128: Vec<i128> = self.prices_q62.iter().map(|&v| i128::from(v)).collect();
         check_hull_price_cert(
-            |&world, j| i128::from(spec.basis(world)[j]),
+            |row, j| i128::from(row[j]),
             &prices_i128,
             spec.legs(),
-            &self.atoms,
+            &rows,
         )
     }
 }
@@ -1300,25 +1319,34 @@ fn find_nullspace_vector(cols: &[&[u64]], k: usize) -> Option<Vec<BigInt>> {
 /// Genuine Carathéodory reduction: reduces any `M`-atom positive mixture
 /// `sum_{m=0}^{M-1} w_m * R(x_m)` (`sum_j R_j(x) = Q62_ONE`) down to `<= legs` positive atoms
 /// via Bareiss nullspace elimination while rescaling active weights back to `<= 62` bits after
-/// each step (`< 2^-62` drift per step, keeping runtime sub-millisecond for all `M, K`).
+/// each step. Rescaling can round small weights down.
 fn caratheodory_reduce(
     xs: &[i64],
     payoffs: &[Vec<u64>],
     boltzmann: &[u64],
     legs: usize,
 ) -> Option<Vec<(i64, BigInt)>> {
-    let mut active: Vec<(i64, Vec<u64>, BigInt)> = xs
-        .iter()
-        .zip(payoffs)
-        .zip(boltzmann)
-        .filter_map(|((&x, pay), &w)| (w > 0).then(|| (x, pay.clone(), BigInt::from_u64(w))))
-        .collect();
+    // Equal payoff rows share their first world. Add their full weights before any rescaling.
+    let mut grouped = std::collections::BTreeMap::<&[u64], usize>::new();
+    let mut active: Vec<(i64, &[u64], BigInt)> = Vec::new();
+    for ((&x, pay), &weight) in xs.iter().zip(payoffs).zip(boltzmann) {
+        if weight == 0 {
+            continue;
+        }
+        let row = pay.as_slice();
+        let idx = *grouped.entry(row).or_insert_with(|| {
+            active.push((x, row, BigInt::zero()));
+            active.len() - 1
+        });
+        active[idx].2 = active[idx].2.add(&BigInt::from_u64(weight));
+    }
+    drop(grouped);
     if active.is_empty() {
         return None;
     }
     while active.len() > legs {
         let r = legs + 1;
-        let col_refs: Vec<&[u64]> = active[..r].iter().map(|a| a.1.as_slice()).collect();
+        let col_refs: Vec<&[u64]> = active[..r].iter().map(|a| a.1).collect();
         let mut v = find_nullspace_vector(&col_refs, legs)?;
         if !v.iter().any(BigInt::is_neg) {
             for x in &mut v {
@@ -1370,9 +1398,8 @@ fn caratheodory_reduce(
 }
 
 /// Project dealer inventory onto the NURBS convex hull `conv{ R(x_m) }` with at most `K`
-/// Carathéodory support atoms via exact full-grid Carathéodory nullspace reduction (preserving the
-/// true full-domain Boltzmann expectation across all `M` states without left-domain bias),
-/// dropping zero-quantized tail atoms, gcd-reducing weights, and returning both the exact rational
+/// Carathéodory support atoms. Reduce the full grid, drop zero-quantized tail atoms and
+/// gcd-reduce weights. For this reduced mixture return both the exact rational
 /// hull witness (`exact_num / mass`, zero residual) and Hamilton-rounded `prices_q62` (strictly
 /// `< 1` Q62 ULP on every leg, exact whenever divisible).
 pub fn project_and_certify_hull_prices(
@@ -1415,16 +1442,13 @@ pub fn project_and_certify_hull_prices(
         .collect::<Result<_, _>>()?;
     let boltzmann = exponentials(b, &grid_inv);
 
-    // Perform exact full-grid Carathéodory reduction from `M` states down to `<= K` support atoms,
-    // preserving the exact full-domain Boltzmann expectation `sum_m boltzmann[m] * R(x_m)`.
+    // Reduce all M states to at most K support atoms.
     let reduced = caratheodory_reduce(&xs, &payoffs, &boltzmann, legs)
         .ok_or(ScoringDealerError::InvalidHullCertificate)?;
 
     // Quantize exact `BigInt` Carathéodory weights uniformly so `mass * Q62_ONE` fits cleanly in
     // `i128` regardless of `legs`, dropping zero-quantized tail atoms and gcd-reducing.
-    let per_atom_cap = ((1u128 << 60) / (reduced.len().max(1) as u128))
-        .min(1u128 << 30)
-        .max(1) as u64;
+    let per_atom_cap = ((1u128 << 62) / reduced.len().max(1) as u128).max(1) as u64;
     let cap_bits = (64 - per_atom_cap.leading_zeros()) as usize;
     let max_bits = reduced.iter().map(|(_, w)| w.bit_len()).max().unwrap_or(1);
     let mut shift = max_bits.saturating_sub(cap_bits);
@@ -1776,7 +1800,20 @@ impl ScoringDealerState {
 
     /// Hull-projected LMSR potential `cash + hull_lmsr_value(b, states, inventory)`.
     pub fn potential(&self) -> Result<i128, ScoringDealerError> {
-        Ok(self.cash + hull_lmsr_value(self.b, &self.states, &self.inventory)?)
+        self.cash
+            .checked_add(hull_lmsr_value(self.b, &self.states, &self.inventory)?)
+            .ok_or(ScoringDealerError::ArithmeticOutOfBounds)
+    }
+
+    // Quotes and fills must both be representable as cash and as a post-fill potential.
+    fn cash_after(&self, debit: i128, fee: u64, cur_pot: i128, w_after: i128) -> Result<i128, ScoringDealerError> {
+        let effective = debit.checked_sub(i128::from(fee)).ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
+        if effective > self.cash {
+            return Err(ScoringDealerError::Insolvent { cash: self.cash, potential: cur_pot });
+        }
+        let cash = self.cash.checked_sub(effective).ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
+        cash.checked_add(w_after).ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
+        Ok(cash)
     }
 
     /// Dealer wealth if categorical leg `leg` pays `1` and all others pay `0`.
@@ -1861,7 +1898,7 @@ impl ScoringDealerState {
                 potential: cur_pot,
             });
         }
-        let w_before = hull_lmsr_value(self.b, &self.states, &self.inventory)?;
+        let w_before = cur_pot - self.cash;
         let w_after = hull_lmsr_value(self.b, &self.states, &next_inv)?;
         let delta_legs: Vec<i128> = deliver
             .iter()
@@ -1870,15 +1907,7 @@ impl ScoringDealerState {
             .collect();
         let fee = dispersion_fee(self.kappa_bps, self.kappa_prime_bps, FEE_BPS_DENOM, &delta_legs)?;
         let debit = w_after - w_before;
-        let effective_debit = debit
-            .checked_sub(i128::from(fee))
-            .ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
-        if effective_debit > self.cash {
-            return Err(ScoringDealerError::Insolvent {
-                cash: self.cash,
-                potential: cur_pot,
-            });
-        }
+        self.cash_after(debit, fee, cur_pot, w_after)?;
         Ok(ScoringDealerFill {
             receive,
             deliver,
@@ -1945,7 +1974,7 @@ impl ScoringDealerState {
             });
         }
 
-        let w_before = hull_lmsr_value(self.b, &self.states, &self.inventory)?;
+        let w_before = cur_pot - self.cash;
         let w_after = hull_lmsr_value(self.b, &self.states, &next_inv)?;
         if fill.debit > w_after - w_before {
             return Err(ScoringDealerError::PotentialDecreased {
@@ -1954,21 +1983,7 @@ impl ScoringDealerState {
                 effective_debit: fill.debit,
             });
         }
-        let effective_debit = fill
-            .debit
-            .checked_sub(i128::from(fill.fee))
-            .ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
-        if effective_debit > self.cash {
-            return Err(ScoringDealerError::Insolvent {
-                cash: self.cash,
-                potential: cur_pot,
-            });
-        }
-
-        let next_cash = self
-            .cash
-            .checked_sub(effective_debit)
-            .ok_or(ScoringDealerError::ArithmeticOutOfBounds)?;
+        let next_cash = self.cash_after(fill.debit, fill.fee, cur_pot, w_after)?;
         Ok(Self {
             b: self.b,
             cash: next_cash,
@@ -2005,6 +2020,33 @@ pub fn mosaic_vk_digest(mosaic_subcube_desc: &[u8], gbf_structure_root: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hull_projection_keeps_small_weights_and_combines_equal_rows() {
+        assert_eq!(prices_of(1, Q62_ONE, &[0, 0]), Ok(vec![Q62_ONE / 2; 2]));
+        let line = NurbsSpec::clamped(0, 1, &[], 1, None);
+        let cert = project_and_certify_hull_prices(&line, 1, &[0, 31], &[0, 1]).unwrap();
+        assert_eq!(cert.atoms.len(), 2);
+        assert_eq!(cert.prices_q62[1], (1u64 << 31) - 1);
+        let constant = NurbsSpec::clamped(0, 4095, &[], 0, None);
+        let grid: Vec<_> = (0..4096).collect();
+        let cert = project_and_certify_hull_prices(&constant, 1, &[0], &grid).unwrap();
+        assert_eq!(cert.atoms, vec![HullAtom { world: 0, weight: 1 }]);
+        assert_eq!(cert.prices_q62, [Q62_ONE]);
+        assert!(cert.verify_q62_exact(&constant));
+    }
+
+    #[test]
+    fn quote_and_fill_refuse_unrepresentable_cash_or_potential() {
+        let dealer = ScoringDealerState::founded(1, i128::MAX, 2, 0, 100).unwrap();
+        let fill = ScoringDealerFill { receive: vec![200, 0], deliver: vec![0, 0], debit: 1, fee: 2 };
+        assert_eq!(dealer.quote_fill(fill.receive.clone(), fill.deliver.clone()), Err(ScoringDealerError::ArithmeticOutOfBounds));
+        assert_eq!(dealer.apply_fill(&fill), Err(ScoringDealerError::ArithmeticOutOfBounds));
+        let mut hull = ScoringDealerState::founded_with_states(1, i128::MAX, vec![vec![Q62_ONE, 0]], 0, 100).unwrap();
+        assert_eq!(hull.quote_fill(vec![200, 0], vec![0, 0]), Err(ScoringDealerError::ArithmeticOutOfBounds));
+        hull.inventory[0] = 200;
+        assert_eq!(hull.potential(), Err(ScoringDealerError::ArithmeticOutOfBounds));
+    }
 
     #[test]
     fn scoring_rule_corpus_matches_lean_bit_for_bit() {

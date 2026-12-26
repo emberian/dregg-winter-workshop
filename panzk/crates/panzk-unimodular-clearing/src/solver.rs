@@ -24,8 +24,7 @@
 
 use crate::ClearingError;
 use crate::no_starvation::{
-    NoStarveCert, NoStarveVerdict, SequencedOrder, Side, Window, check_no_starve_kkt_cert,
-    solve_no_starve_clearing,
+    NoStarveCert, NoStarveVerdict, SequencedOrder, Side, Window, solve_with_verdict,
 };
 use crate::unimodular::{
     BasketShape, DualOrderWitness, OrderSide, TightArc, UnimodularOrder, ValuationTier,
@@ -725,20 +724,23 @@ fn window_book(window: &Window, orders: &[SequencedOrder]) -> Result<Vec<Unimodu
                 Side::Buy => OrderSide::Buy,
                 Side::Sell => OrderSide::Sell,
             };
-            let limit = i64::try_from(o.limit).map_err(|_| ClearingError::ArithmeticOutOfBounds)?;
             let lots = if o.market == window.market { o.capacity } else { 0 };
+            let limit = if lots == 0 {
+                0
+            } else {
+                i64::try_from(o.limit).map_err(|_| ClearingError::ArithmeticOutOfBounds)?
+            };
             UnimodularOrder::limit(BasketShape::SingleGood(0), side, limit, lots)
         })
         .collect()
 }
 
-/// Clear a window of the log by [`solve_no_starve_clearing`] and hold the result against the certificate every other book is held to.
+/// Clear a window by [`crate::no_starvation::solve_no_starve_clearing`] and check the general book certificate too.
 ///
 /// [`solve_unimodular_equilibrium`] chooses among equilibria: it takes the least price, and which of the orders at the price are filled
 /// is up to the order they are listed in. Here the log, the price rule and the drawn tie order leave no choice.
 pub fn solve_sequenced_window(window: &Window, orders: &[SequencedOrder]) -> Result<SolvedWindow, ClearingError> {
-    let cert = solve_no_starve_clearing(window, orders)?;
-    let verdict = check_no_starve_kkt_cert(window, orders, &cert)?;
+    let (cert, verdict) = solve_with_verdict(window, orders)?;
     let book = window_book(window, orders)?;
     let prices = vec![i64::try_from(cert.price).map_err(|_| ClearingError::ArithmeticOutOfBounds)?];
     let dual = |o: &UnimodularOrder| Ok(DualOrderWitness { indirect_utility: o.evaluate_at_prices(&prices)?.0 });
@@ -798,6 +800,29 @@ mod tests {
             higher += u32::from(least.certificate.prices[0] < solved.certificate.prices[0]);
         }
         assert!(traded > 200 && higher > 30, "{traded} {higher}");
+    }
+
+    #[test]
+    fn a_foreign_limit_need_not_fit_the_active_book() {
+        let buy = SequencedOrder { log_seq: 0, ticket_id: [0; 4], market: 9, side: Side::Buy, limit: 6, capacity: 1 };
+        let orders = [
+            buy,
+            SequencedOrder { log_seq: 1, ticket_id: [1; 4], side: Side::Sell, limit: 4, ..buy },
+            SequencedOrder { log_seq: 2, ticket_id: [2; 4], market: 8, limit: u64::MAX, ..buy },
+        ];
+        let window = Window {
+            settled: 0,
+            next: 3,
+            prev_chain: [0; 4],
+            chain: fold_order_window([0; 4], &orders),
+            beacon: [0; 4],
+            market: 9,
+            scale: 10,
+        };
+        let solved = solve_sequenced_window(&window, &orders).unwrap();
+        assert_eq!(solved.cert, NoStarveCert { price: 5, lots: vec![1, 1, 0] });
+        assert_eq!(solved.verdict, NoStarveVerdict { volume: 1, surplus: 2 });
+        assert_eq!(crate::no_starvation::check_no_starve_kkt_cert(&window, &orders, &solved.cert), Ok(solved.verdict));
     }
 
     #[test]

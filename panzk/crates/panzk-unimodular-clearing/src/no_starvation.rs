@@ -201,7 +201,7 @@ pub fn check_no_starve_kkt_cert(
     cert: &NoStarveCert,
 ) -> Result<NoStarveVerdict, NoStarveRefusal> {
     let keys = check_log(window, orders)?;
-    check_fills(window, orders, &keys, cert)
+    check_fills(window, orders, &keys, cert, None)
 }
 
 fn check_fills(
@@ -209,12 +209,15 @@ fn check_fills(
     orders: &[SequencedOrder],
     keys: &[u64],
     cert: &NoStarveCert,
+    known_price: Option<u64>,
 ) -> Result<NoStarveVerdict, NoStarveRefusal> {
     let &NoStarveCert { price, ref lots } = cert;
     if lots.len() != orders.len() {
         return Err(NoStarveRefusal::LengthMismatch { orders: orders.len(), lots: lots.len() });
     }
-    let canonical = canonical_clearing_price(window, orders).ok_or(NoStarveRefusal::NoClearingPrice)?;
+    let canonical = known_price
+        .or_else(|| canonical_clearing_price(window, orders))
+        .ok_or(NoStarveRefusal::NoClearingPrice)?;
     if price != canonical {
         return Err(NoStarveRefusal::NotCanonicalPrice { price, canonical });
     }
@@ -340,12 +343,19 @@ fn fills_at(window: &Window, orders: &[SequencedOrder], keys: &[u64], price: u64
 ///
 /// The orders alone decide both: whoever runs this has the same answer.
 pub fn solve_no_starve_clearing(window: &Window, orders: &[SequencedOrder]) -> Result<NoStarveCert, NoStarveRefusal> {
+    solve_with_verdict(window, orders).map(|(cert, _)| cert)
+}
+
+pub(crate) fn solve_with_verdict(
+    window: &Window,
+    orders: &[SequencedOrder],
+) -> Result<(NoStarveCert, NoStarveVerdict), NoStarveRefusal> {
     let keys = check_log(window, orders)?;
     let price = canonical_clearing_price(window, orders).ok_or(NoStarveRefusal::NoClearingPrice)?;
     let lots = fills_at(window, orders, &keys, price).ok_or(NoStarveRefusal::NoClearingPrice)?;
     let cert = NoStarveCert { price, lots };
-    check_fills(window, orders, &keys, &cert)?;
-    Ok(cert)
+    let verdict = check_fills(window, orders, &keys, &cert, Some(price))?;
+    Ok((cert, verdict))
 }
 
 /// Words of [`statement_words`].

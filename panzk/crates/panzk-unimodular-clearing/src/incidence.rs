@@ -271,9 +271,8 @@ impl RatPrice {
         if self.num.iter().any(|&p| p < 0) {
             return false;
         }
-        let sum: i128 = self.num.iter().map(|&p| i128::from(p)).sum();
-        let target = i128::from(price_scale) * i128::from(self.denom);
-        sum == target
+        let sum: u128 = self.num.iter().map(|&p| p as u128).sum();
+        sum == u128::from(price_scale) * u128::from(self.denom)
     }
 
     /// Exact numerator `<num, demand_vector(leg)>` (rational leg price is `leg_quote_num / denom`).
@@ -535,7 +534,9 @@ pub fn verify_incidence_rat_certificate(
     if primal_surplus_scaled > dual_bound_scaled {
         return Err(ClearingError::StrongDualityGap);
     }
-    let duality_gap_scaled = dual_bound_scaled - primal_surplus_scaled;
+    let duality_gap_scaled = dual_bound_scaled
+        .checked_sub(primal_surplus_scaled)
+        .ok_or(ClearingError::ArithmeticOutOfBounds)?;
     if cert.primal_surplus_scaled != primal_surplus_scaled
         || cert.dual_bound_scaled != dual_bound_scaled
         || cert.duality_gap_scaled != duality_gap_scaled
@@ -568,8 +569,11 @@ fn eval_primal(
             .checked_add(o.utility(z)?)
             .ok_or(ClearingError::ArithmeticOutOfBounds)?;
     }
+    let cost = i128::from(sets)
+        .checked_mul(i128::from(price_scale))
+        .ok_or(ClearingError::ArithmeticOutOfBounds)?;
     let surplus = util
-        .checked_sub(i128::from(sets) * i128::from(price_scale))
+        .checked_sub(cost)
         .ok_or(ClearingError::ArithmeticOutOfBounds)?;
     Ok((surplus, sets))
 }
@@ -680,8 +684,8 @@ fn ridge_rays(orders: &[IncidenceOrder], price: &RatPrice) -> Result<Vec<Vec<i64
 
 /// Lower the convex piecewise-linear dual `L_denom(num)` over `{ num >= 0 : sum(num) = price_scale * denom }` from `start`, or from equal
 /// prices, by the steepest of a set of balanced directions, with steps `2^p, .., 2, 1`: all pairs of disjoint subsets up to six goods,
-/// [`ridge_rays`] beyond. What it returns is a bound whatever the directions are; that it is the least is not claimed beyond six goods,
-/// where [`supporting_prices`] gives the least wherever a zero gap can be had.
+/// plus single-coordinate balancing for intervals, and [`ridge_rays`] beyond. The result is a
+/// dual bound. These directions need not find every mixed-book minimum.
 fn minimize_dual_simplex(
     k_goods: usize,
     price_scale: u64,
@@ -696,7 +700,30 @@ fn minimize_dual_simplex(
     });
     let mut cur_price = RatPrice::new(num, denom)?;
     let mut cur_val = evaluate_incidence_dual(orders, &cur_price)?;
-    let every_ray = (k_goods <= 6).then(|| balanced_subset_rays(k_goods));
+    let every_ray = (k_goods <= 6).then(|| {
+        let mut rays = balanced_subset_rays(k_goods);
+        if orders.iter().any(|o| matches!(o.leg, RootIncidenceLeg::Interval { .. })) {
+            // Interval ridges may need a third magnitude. One good balances unit moves on all others.
+            for free in 0..k_goods {
+                for mut code in 0..3usize.pow((k_goods - 1) as u32) {
+                    let mut ray = vec![0i64; k_goods];
+                    let mut sum = 0i64;
+                    for (i, x) in ray.iter_mut().enumerate() {
+                        if i != free {
+                            *x = (code % 3) as i64 - 1;
+                            code /= 3;
+                            sum += *x;
+                        }
+                    }
+                    if sum.abs() >= 2 {
+                        ray[free] = -sum;
+                        rays.push(ray);
+                    }
+                }
+            }
+        }
+        rays
+    });
 
     // The largest power of 2 that is no more than the total, and down to 1.
     let mut step = if total > 0 { 1i64 << total.ilog2() } else { 0 };
@@ -743,6 +770,34 @@ enum Supporting {
     Exact(Vec<i64>),
     /// Within one part of such prices in every good, where those themselves are no whole number of parts.
     Near(Vec<i64>),
+}
+
+/// Search unions of principal order ideals depth first. Equal-sized ideals can have different
+/// overlaps with the next one, so only identical unions can share a search state.
+fn rising_ideal(k_goods: usize, together: &[Vec<usize>], missing: usize) -> Option<Vec<bool>> {
+    let empty = vec![false; k_goods];
+    if missing == 0 {
+        return Some(empty);
+    }
+    let mut pending = vec![(empty, 0)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((set, size)) = pending.pop() {
+        for more in together {
+            let extra = more.iter().filter(|&&g| !set[g]).count();
+            if extra == 0 || extra > missing - size {
+                continue;
+            }
+            let mut next = set.clone();
+            more.iter().for_each(|&g| next[g] = true);
+            if size + extra == missing {
+                return Some(next);
+            }
+            if seen.insert(next.clone()) {
+                pending.push((next, size + extra));
+            }
+        }
+    }
+    None
 }
 
 /// Prices that support an allocation of a book of single goods, spreads and complete sets, with `sets` sets minted.
@@ -836,28 +891,51 @@ fn supporting_prices(
         .filter(|&g| !held(g, ground))
         .map(|g| (0..k_goods).filter(|&h| h == g || held(g, h)).collect())
         .collect();
-    // For each number of goods one set of so many that may rise by a part, grown from smaller ones.
-    let mut rising: Vec<Option<Vec<bool>>> = vec![None; missing + 1];
-    rising[0] = Some(vec![false; k_goods]);
-    for size in 0..missing {
-        let Some(set) = rising[size].clone() else { continue };
-        for more in &together {
-            let mut next = set.clone();
-            more.iter().for_each(|&g| next[g] = true);
-            let count = next.iter().filter(|x| **x).count();
-            if count <= missing && rising[count].is_none() {
-                rising[count] = Some(next);
-            }
-        }
-    }
     let raised = |set: &dyn Fn(usize) -> bool| -> Result<Vec<i64>, ClearingError> {
         let price = |(g, p): (usize, &i128)| i64::try_from(p + i128::from(set(g)));
         prices.iter().enumerate().map(price).collect::<Result<_, _>>().map_err(|_| ClearingError::ArithmeticOutOfBounds)
     };
-    Ok(Some(match &rising[missing] {
+    Ok(Some(match rising_ideal(k_goods, &together, missing) {
         Some(set) => Supporting::Exact(raised(&|g| set[g])?),
         None => Supporting::Near(raised(&|g| g < missing)?),
     }))
+}
+
+fn priced(orders: &[IncidenceOrder], num: Vec<i64>, denom: u64) -> Result<(RatPrice, i128), ClearingError> {
+    let price = RatPrice::new(num, denom)?;
+    let dual = evaluate_incidence_dual(orders, &price)?;
+    Ok((price, dual))
+}
+
+/// The prices with the least dual of all, where lots can be split and that gains more than whole ones.
+///
+/// Every lot is cut into as many parts as all of `1..=k_goods` divide. The dual grows by that factor at every price and so has the same
+/// least prices, and the best split has whole parts: for a given number of sets the book is a network, and the number of sets at which its
+/// best allocation changes is a whole number over at most `k_goods`, the goods that the ground does not balance. So the parts have
+/// supporting prices, and no price has a lower dual. `None`: they are no whole number of parts of `denom`, no set is minted and they come
+/// to less than the scale, or the parts are too many to count.
+fn split_lot_prices(
+    k_goods: usize,
+    price_scale: u64,
+    orders: &[IncidenceOrder],
+    denom: u64,
+) -> Result<Option<Vec<i64>>, ClearingError> {
+    let parts = (1..=k_goods as u64).try_fold(1u64, |all, n| {
+        all.checked_mul(n / gcd_usize(all as usize, n as usize) as u64)
+    });
+    let split = |o: &IncidenceOrder| {
+        let tiers = o.tiers.iter().map(|t| Some(ValuationTier { lots: t.lots.checked_mul(parts?)?, ..*t }));
+        Some(IncidenceOrder { tiers: tiers.collect::<Option<_>>()?, total_lots: o.total_lots.checked_mul(parts?)?, ..*o })
+    };
+    let Some(split) = orders.iter().map(split).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let solved = solve_network_incidence_primal(k_goods, price_scale, &split).and_then(|(_, sets, alloc)| {
+        supporting_prices(k_goods, price_scale, &split, &alloc, sets, denom)
+    });
+    match solved {
+        Ok(Some(Supporting::Exact(num))) => Ok(Some(num)),
+        Ok(_) | Err(ClearingError::ArithmeticOutOfBounds) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1192,12 +1270,24 @@ fn solve_network_incidence_primal(
     orders: &[IncidenceOrder],
 ) -> Result<(i128, u64, Vec<u64>), ClearingError> {
     let mut max_sell = 0i128;
-    let mut max_buy = 0i128;
+    // Maximum positive net demand by good. Complete-set orders are accounted for separately
+    // in solve_complete_sets_at_snet, and a sold spread consumes its delivery good.
+    let mut upper = vec![0i128; k_goods];
     for o in orders {
         let q = i128::from(o.total_lots());
-        match o.side {
-            OrderSide::Sell => max_sell += q,
-            OrderSide::Buy => max_buy += q,
+        let target = match (o.leg, o.side) {
+            (RootIncidenceLeg::SingleGood(g), OrderSide::Buy) => Some(g),
+            (RootIncidenceLeg::SingleGood(_), OrderSide::Sell) => None,
+            (RootIncidenceLeg::Spread { receive_good, .. }, OrderSide::Buy) => Some(receive_good),
+            (RootIncidenceLeg::Spread { deliver_good, .. }, OrderSide::Sell) => Some(deliver_good),
+            (RootIncidenceLeg::CompleteSet, _) => continue,
+            (RootIncidenceLeg::Interval { .. }, _) => return Err(ClearingError::InvalidBasketRange),
+        };
+        if o.side == OrderSide::Sell {
+            max_sell = max_sell.checked_add(q).ok_or(ClearingError::ArithmeticOutOfBounds)?;
+        }
+        if let Some(g) = target {
+            upper[g] = upper[g].checked_add(q).ok_or(ClearingError::ArithmeticOutOfBounds)?;
         }
     }
 
@@ -1230,7 +1320,7 @@ fn solve_network_incidence_primal(
         }
     }
     let s_min = feas_lo;
-    let s_max = (max_buy + max_sell).max(s_min);
+    let s_max = upper.into_iter().max().unwrap_or(0).max(s_min);
 
     // Concave ternary search on `[s_min, s_max]` down to an interval of width <= 6,
     // then inspect every integer in the final bracket.
@@ -1272,10 +1362,12 @@ fn solve_network_incidence_primal(
 ///
 /// - For all `{SingleGood, Spread, CompleteSet}` books, solves the primal allocation to **exact
 ///   global integer optimality** via pre-saturated SSP min-cost flow + concave ternary search over
-///   complete-set injection `s_net`, and takes the prices from its residual network ([`supporting_prices`]), for any number of goods. Where
-///   sets are minted the gap is zero for every `denom` that all of `1..=k_goods` divide.
-/// - For mixed `{Interval, Spread}` books (outside the network-incidence boundary), runs exact
-///   dual descent + multi-step single/pairwise primal ascent and certifies the exact duality gap.
+///   complete-set injection `s_net`, and takes the prices from its residual network ([`supporting_prices`]), for any number of goods.
+///   The gap that is left may be no fault of the prices: spreads beside complete sets are not unimodular, and splitting lots can gain more
+///   than any whole allocation does. The prices are then those of the book whose lots are split ([`split_lot_prices`]), which no others
+///   are better than.
+/// - For mixed `{Interval, Spread}` books (outside the network-incidence boundary), runs
+///   heuristic dual descent and single/pairwise primal ascent and certifies the exact gap.
 pub fn solve_incidence_clearing(
     k_goods: usize,
     price_scale: u64,
@@ -1289,6 +1381,21 @@ pub fn solve_incidence_clearing(
         o.leg.validate(k_goods)?;
     }
 
+    // Preserve order indices and borrow the original book unless a run has a simpler spelling.
+    let mut normalized = std::borrow::Cow::Borrowed(orders);
+    for (i, o) in orders.iter().enumerate() {
+        if let RootIncidenceLeg::Interval { start, end } = o.leg {
+            let leg = if start == end {
+                RootIncidenceLeg::SingleGood(start)
+            } else if start == 0 && end == k_goods - 1 {
+                RootIncidenceLeg::CompleteSet
+            } else {
+                continue;
+            };
+            normalized.to_mut()[i].leg = leg;
+        }
+    }
+    let orders = normalized.as_ref();
     let denom_i = i128::from(denom);
 
     let has_interval = orders
@@ -1298,12 +1405,10 @@ pub fn solve_incidence_clearing(
     let (rat_price, dual_bound_scaled, best_surplus, best_sets, alloc) = if !has_interval {
         let (surplus, sets, alloc) = solve_network_incidence_primal(k_goods, price_scale, orders)?;
         let (price, dual) = match supporting_prices(k_goods, price_scale, orders, &alloc, sets, denom)? {
-            Some(Supporting::Exact(num)) => {
-                let price = RatPrice::new(num, denom)?;
-                let dual = evaluate_incidence_dual(orders, &price)?;
-                (price, dual)
-            }
-            near => {
+            Some(Supporting::Exact(num)) => priced(orders, num, denom)?,
+            near => if let Some(num) = split_lot_prices(k_goods, price_scale, orders, denom)? {
+                priced(orders, num, denom)?
+            } else {
                 let mut best = minimize_dual_simplex(k_goods, price_scale, orders, denom, None)?;
                 if let Some(Supporting::Near(num)) = near {
                     let other = minimize_dual_simplex(k_goods, price_scale, orders, denom, Some(num))?;
@@ -1329,10 +1434,10 @@ pub fn solve_incidence_clearing(
         }
 
         let (mut best_surplus, mut best_sets) = eval_primal(k_goods, price_scale, orders, &alloc)?;
-        let target_surplus = dual_bound_scaled / denom_i;
+        let target_surplus = dual_bound_scaled.div_euclid(denom_i);
 
         let mut improved = true;
-        while improved && best_surplus * denom_i < dual_bound_scaled {
+        while improved && best_surplus < target_surplus {
             improved = false;
             for idx in 0..orders.len() {
                 let cap = orders[idx].total_lots();
@@ -1344,7 +1449,7 @@ pub fn solve_incidence_clearing(
                 let mut candidates = vec![lo, hi, 0, cap];
                 let mut d = 1u64;
                 while d <= cap {
-                    if cur + d <= cap {
+                    if d <= cap - cur {
                         candidates.push(cur + d);
                     }
                     if cur >= d {
@@ -1371,7 +1476,7 @@ pub fn solve_incidence_clearing(
                     }
                 }
             }
-            if best_surplus * denom_i >= dual_bound_scaled {
+            if best_surplus >= target_surplus {
                 break;
             }
             let m = orders.len();
@@ -1431,7 +1536,9 @@ pub fn solve_incidence_clearing(
     let primal_surplus_scaled = best_surplus
         .checked_mul(denom_i)
         .ok_or(ClearingError::ArithmeticOutOfBounds)?;
-    let duality_gap_scaled = dual_bound_scaled - primal_surplus_scaled;
+    let duality_gap_scaled = dual_bound_scaled
+        .checked_sub(primal_surplus_scaled)
+        .ok_or(ClearingError::ArithmeticOutOfBounds)?;
     let cert = IncidenceRatCertificate {
         k_goods,
         price_scale,
@@ -1449,6 +1556,84 @@ pub fn solve_incidence_clearing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supporting_prices_keep_distinct_ideals_of_the_same_size() {
+        // Closed triples 012, 345 and 367. Only the latter two overlap to give five.
+        let edges = [(0, 1), (1, 2), (2, 0), (4, 5), (5, 4), (4, 3), (6, 7), (7, 6), (6, 3)];
+        let orders = edges.map(|(receive_good, deliver_good)| {
+            let leg = RootIncidenceLeg::Spread { receive_good, deliver_good };
+            IncidenceOrder::limit(leg, OrderSide::Sell, 0, 1).unwrap()
+        });
+        let result = supporting_prices(8, 5, &orders, &[1; 9], 0, 1).unwrap();
+        let Some(Supporting::Exact(num)) = result else { panic!("missed a feasible union") };
+        assert_eq!(num, [0, 0, 0, 1, 1, 1, 1, 1]);
+        assert_eq!(priced(&orders, num, 1).unwrap().1, 0);
+    }
+
+    #[test]
+    fn equivalent_runs_use_the_network_solver() {
+        use RootIncidenceLeg::{CompleteSet, Interval, SingleGood};
+        let buy = |leg, price| IncidenceOrder::limit(leg, OrderSide::Buy, price, 1).unwrap();
+        let mut orders = [buy(SingleGood(0), 2), buy(Interval { start: 1, end: 1 }, 1), buy(SingleGood(2), 1)];
+        let cert = solve_incidence_clearing(3, 3, &orders, 1).unwrap();
+        assert_eq!(cert.allocations, [1, 1, 1]);
+        assert_eq!(cert.complete_sets_minted, 1);
+        assert!(verify_incidence_rat_certificate(&orders, &cert).unwrap().is_exact_walrasian);
+        orders[1].leg = SingleGood(1);
+        assert_eq!(solve_incidence_clearing(3, 3, &orders, 1), Ok(cert));
+        let run = [buy(Interval { start: 0, end: 2 }, 4)];
+        let cert = solve_incidence_clearing(3, 3, &run, 1).unwrap();
+        assert!(verify_incidence_rat_certificate(&run, &cert).unwrap().is_exact_walrasian);
+        assert_eq!(solve_incidence_clearing(3, 3, &[buy(CompleteSet, 4)], 1), Ok(cert));
+    }
+
+    #[test]
+    fn supply_probes_do_not_add_unrelated_capacities() {
+        use RootIncidenceLeg::{CompleteSet, SingleGood};
+        let buy = |leg| IncidenceOrder::limit(leg, OrderSide::Buy, 2, u64::MAX).unwrap();
+        for orders in [vec![buy(CompleteSet)], vec![buy(SingleGood(0)), buy(SingleGood(1))]] {
+            let cert = solve_incidence_clearing(2, 1, &orders, 1).unwrap();
+            assert_eq!(cert.complete_sets_minted, u64::MAX);
+            assert_eq!(cert.allocations, vec![u64::MAX; orders.len()]);
+            assert!(verify_incidence_rat_certificate(&orders, &cert).unwrap().is_exact_walrasian);
+        }
+    }
+
+    #[test]
+    fn mixed_ridge_needs_three_nonzero_magnitudes_with_sign() {
+        use RootIncidenceLeg::{Interval, SingleGood, Spread};
+        let run = Interval { start: 0, end: 1 };
+        let mut orders = vec![
+            IncidenceOrder::limit(run, OrderSide::Buy, 4, 1).unwrap(),
+            IncidenceOrder::limit(run, OrderSide::Sell, 4, 1).unwrap(),
+        ];
+        for (receive_good, deliver_good) in [(1, 2), (2, 1), (2, 3), (3, 2)] {
+            let leg = Spread { receive_good, deliver_good };
+            orders.push(IncidenceOrder::limit(leg, OrderSide::Buy, 0, 1).unwrap());
+        }
+        orders.push(IncidenceOrder::limit(SingleGood(1), OrderSide::Buy, 3, 1).unwrap());
+        let (price, dual) = minimize_dual_simplex(5, 10, &orders, 1, None).unwrap();
+        assert_eq!((price.num, dual), (vec![1, 3, 3, 3, 0], 4));
+    }
+
+    #[test]
+    fn simplex_product_and_gap_use_checked_widths() {
+        assert!(!RatPrice::new(vec![1], u64::MAX).unwrap().simplex_valid(u64::MAX));
+        let orders = [IncidenceOrder::limit(RootIncidenceLeg::SingleGood(0), OrderSide::Buy, i64::MAX, u64::MAX).unwrap()];
+        let value = i128::from(i64::MAX) * i128::from(u64::MAX);
+        let cert = IncidenceRatCertificate {
+            k_goods: 2,
+            price_scale: i64::MAX as u64,
+            rat_price: RatPrice::from_integer(vec![0, i64::MAX]).unwrap(),
+            allocations: vec![0],
+            complete_sets_minted: u64::MAX,
+            primal_surplus_scaled: -value,
+            dual_bound_scaled: value,
+            duality_gap_scaled: 0,
+        };
+        assert_eq!(verify_incidence_rat_certificate(&orders, &cert), Err(ClearingError::ArithmeticOutOfBounds));
+    }
 
     #[test]
     fn root_system_spreads_are_totally_unimodular() {
@@ -1622,17 +1807,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn many_goods_with_spreads_have_prices_without_a_gap() {
+    // Preserve the exact stream that produced #1318, including the first book.
+    fn many_good_books() -> impl Iterator<Item = (usize, u64, Vec<IncidenceOrder>)> {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        let mut below = |n: u64| {
+        let mut below = move |n: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed % n
         };
-        let mut minted = 0;
-        for round in 0..150 {
+        (0..150).map(move |round| {
             let k = 7 + (round % 3);
             // All of 1..=k divide it.
             let denom = [420, 840, 2520][round % 3];
@@ -1652,14 +1836,110 @@ mod tests {
                     IncidenceOrder::concave(leg, side, tiers.to_vec()).unwrap()
                 })
                 .collect();
+            (k, denom, orders)
+        })
+    }
+
+    fn split_lots(orders: &[IncidenceOrder], parts: u64) -> Vec<IncidenceOrder> {
+        orders.iter().map(|o| {
+            let tiers = o.tiers().iter().map(|t| ValuationTier { lots: t.lots * parts, ..*t }).collect();
+            IncidenceOrder::concave(o.leg, o.side, tiers).unwrap()
+        }).collect()
+    }
+
+    #[test]
+    fn many_goods_with_spreads_have_prices_without_a_gap() {
+        use RootIncidenceLeg::{SingleGood, Spread};
+        for (round, (k, _, mut orders)) in many_good_books().enumerate() {
+            orders.retain(|o| o.leg.is_pure_network_incidence());
+            let spread = Spread { receive_good: round % k, deliver_good: (round + 1) % k };
+            orders.push(IncidenceOrder::limit(spread, OrderSide::Sell, 0, 2).unwrap());
+            // The order columns are TU, but variable minting itself adds an all-ones column.
+            // Pin supply with a bid on a separate good. Beyond that bid an extra set earns
+            // at most k * (40 + (k - 1) * 15) on simple network paths, below its cost.
+            let sets = 1 + round as u64 % 5;
+            orders.push(IncidenceOrder::limit(SingleGood(k), OrderSide::Buy, 2001, sets).unwrap());
+            let legs: Vec<_> = orders.iter().map(|o| o.leg).collect();
+            assert!(matches!(check_incidence_tu(k + 1, &legs), Ok(UnimodularityReport::Unimodular { .. })));
+            let cert = solve_incidence_clearing(k + 1, 2000, &orders, 1).unwrap();
+            let verdict = verify_incidence_rat_certificate(&orders, &cert).unwrap();
+            assert_eq!(cert.complete_sets_minted, sets, "round {round}");
+            assert!(verdict.is_exact_walrasian, "round {round}: {verdict:?}");
+            assert_eq!(verdict.duality_gap_scaled, 0);
+        }
+    }
+
+    #[test]
+    fn many_goods_with_spreads_have_the_least_prices_there_are() {
+        let (mut whole, mut half) = (0, 0);
+        for (round, (k, denom, orders)) in many_good_books().enumerate() {
             let cert = solve_incidence_clearing(k, 100, &orders, denom).unwrap();
             let verdict = verify_incidence_rat_certificate(&orders, &cert).unwrap();
-            if cert.complete_sets_minted > 0 {
-                minted += 1;
-                assert!(verdict.is_exact_walrasian, "round {round}: {verdict:?} {orders:?}");
+            let legs: Vec<_> = orders.iter().map(|o| o.leg).collect();
+            let report = check_incidence_tu(k, &legs).unwrap();
+            match report {
+                UnimodularityReport::Unimodular { .. } => {
+                    assert!(verdict.is_exact_walrasian, "TU round {round}: {verdict:?}");
+                }
+                UnimodularityReport::NonUnimodular { determinant, .. } => assert_eq!(determinant.abs(), 2),
+            }
+            if verdict.is_exact_walrasian {
+                whole += 1;
+            }
+            // A minor of magnitude two alone doesn't tell us which LP vertices are optimal.
+            // Split the lots to witness the relaxation, and compare both duals in the same units.
+            let parts = split_lots(&orders, denom);
+            let split = solve_incidence_clearing(k, 100, &parts, denom).unwrap();
+            if split.complete_sets_minted > 0 {
+                assert_eq!(split.duality_gap_scaled, 0, "round {round}: {orders:?}");
+                assert_eq!(split.dual_bound_scaled, i128::from(denom) * verdict.dual_bound_scaled, "round {round}: {orders:?}");
+                let fraction = split.complete_sets_minted % denom;
+                if fraction == 0 {
+                    // At fixed integral supply, the remaining problem is a network flow.
+                    assert!(verdict.is_exact_walrasian, "integral round {round}: {verdict:?}");
+                } else if fraction == denom / 2 {
+                    // Rounding up the supply costs at most another half set.
+                    assert!(verdict.duality_gap_scaled <= i128::from(100u64) * i128::from(denom) / 2,
+                        "half-integral round {round}: {verdict:?}");
+                    half += 1;
+                }
             }
         }
-        assert!(minted > 50, "{minted}");
+        assert!(whole > 100 && half > 0, "{whole} exact, {half} half-integral");
+    }
+
+    #[test]
+    fn round_zero_has_a_half_integral_optimum_and_a_real_gap() {
+        use RootIncidenceLeg::{CompleteSet, Spread};
+        let (k, denom, orders) = many_good_books().next().unwrap();
+        assert_eq!((k, denom), (7, 420));
+        let spread = Spread { receive_good: 1, deliver_good: 6 };
+        assert!(orders.iter().any(|o| o.leg == CompleteSet));
+        assert!(orders.iter().any(|o| o.leg == spread));
+        let columns = [CompleteSet, spread].map(|leg| leg.demand_vector(k).unwrap());
+        let minor = [1usize, 6].map(|i| columns.iter().map(|c| i128::from(c[i])).collect::<Vec<_>>());
+        assert_eq!(exact_integer_det(&minor), Ok(-2));
+
+        let cert = solve_incidence_clearing(k, 100, &orders, denom).unwrap();
+        let verdict = verify_incidence_rat_certificate(&orders, &cert).unwrap();
+        assert_eq!(cert.complete_sets_minted, 17);
+        assert_eq!(verdict.primal_surplus_scaled, 419 * i128::from(denom));
+        assert_eq!(verdict.dual_bound_scaled, 420 * i128::from(denom));
+        assert_eq!(verdict.duality_gap_scaled, 420);
+        assert!(!verdict.is_exact_walrasian);
+        for (s_net, expected) in [(0, 412), (1, 419), (2, 415)] {
+            let (utility, _) = solve_single_spread_network_at_snet(k, &orders, s_net).unwrap().unwrap();
+            let (surplus, _, _) = solve_complete_sets_at_snet(100, &orders, s_net).unwrap();
+            assert_eq!(utility + surplus, expected);
+        }
+
+        // In half lots, minting 33 halves attains the same bound, proving D_LP = 420.
+        let halves = split_lots(&orders, 2);
+        let split = solve_incidence_clearing(k, 100, &halves, denom).unwrap();
+        let relaxed = verify_incidence_rat_certificate(&halves, &split).unwrap();
+        assert_eq!(split.complete_sets_minted, 33);
+        assert_eq!(relaxed.primal_surplus_scaled, 2 * verdict.dual_bound_scaled);
+        assert!(relaxed.is_exact_walrasian);
     }
 
     #[test]

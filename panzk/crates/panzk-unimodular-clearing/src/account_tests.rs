@@ -514,8 +514,16 @@ fn a_bundle_comes_good_by_good() {
     assert!(s.waits(&name, 0) && s.leave(&m, 199, &[name]).is_err());
     assert_eq!(s.claims(&m), BTreeMap::from([(20, 10), (21, 10)]));
     // Nobody resolved the batch: it leaves good by good, each once.
+    let before = s.clone();
+    assert_eq!(s.leave_part(&m, 200, &[name, name], 20), Err(ClearingError::NoSuchDeposit));
+    assert_eq!(s, before);
     assert_eq!(s.leave_part(&m, 200, &[name], 20).unwrap().1, 10);
+    let mut shown = before.part(&[name], &s);
+    assert_eq!(shown.leave_part(&m, 200, &[name], 20), Ok((d.owner, 10)));
+    assert_eq!(shown.committed(), s.committed());
+    let before = s.clone();
     assert!(s.leave_part(&m, 200, &[name], 20).is_err());
+    assert_eq!(s, before);
     assert_eq!(s.leave_part(&m, 200, &[name], 21).unwrap().1, 10);
     assert!(s.entries().next().is_none());
     // A deposit of more goods than the market has, or of money in a row, is none.
@@ -569,6 +577,24 @@ fn any_bundles_clear_without_a_venue() {
 
 fn tiered(m: &Market, who: u8, basket: (u8, u8), sell: bool, tiers: &[(u32, u64)]) -> TieredTerms {
     TieredTerms { market: m.id(), batch: 0, owner: [who; 32], sell, basket, tiers: tiers.to_vec(), salt: [who; 32] }
+}
+
+#[test]
+fn payouts_require_the_whole_basket_and_a_feasible_fill() {
+    let m = two_goods();
+    let plain = terms(&m, 1, (0, 1), false, 7, 1);
+    let stepped = tiered(&m, 1, (0, 1), false, &[(7, 1)]);
+    let both = |fill, prices: &[i64], back: &[u64]| {
+        let paid = m.owed(&plain, fill, prices, back);
+        assert_eq!(paid, m.owed_tiered(&stepped, fill, prices, back));
+        paid
+    };
+    for n in [0, 1, 3] {
+        assert_eq!(both(1, &[3, 4], &vec![0; n]), Err(ClearingError::InvalidDimensions));
+        assert_eq!(both(1, &vec![0; n], &[0, 0]), Err(ClearingError::InvalidDimensions));
+    }
+    assert_eq!(both(2, &[3, 4], &[0, 0]), Err(ClearingError::InvalidDimensions));
+    assert_eq!(both(1, &[3, 4], &[0, 0]), Ok(vec![(20, 5), (21, 5)]));
 }
 
 fn tiered_deposit(m: &Market, t: &TieredTerms) -> Deposit {

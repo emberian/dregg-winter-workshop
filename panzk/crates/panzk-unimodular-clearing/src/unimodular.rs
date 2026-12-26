@@ -293,28 +293,25 @@ pub fn check_demand_type_unimodular(
     if k_goods == 0 || demand_vectors.iter().any(|v| v.len() != k_goods) {
         return Err(ClearingError::InvalidDimensions);
     }
-    // Deduplicate nonzero vectors up to sign `+-v`.
+    // Widen before negation (including i64::MIN), keeping the original columns as witnesses.
     let mut pool: Vec<Vec<i64>> = Vec::new();
-    let mut push_canon = |v: Vec<i64>| {
-        if let Some(&first_nz) = v.iter().find(|&&x| x != 0) {
-            let canon: Vec<i64> = if first_nz < 0 {
-                v.into_iter().map(|x| -x).collect()
-            } else {
-                v
-            };
-            if !pool.contains(&canon) {
-                pool.push(canon);
-            }
+    let mut seen = std::collections::BTreeSet::<Vec<i128>>::new();
+    let mut push_canon = |v: &[i64]| {
+        let Some(&first) = v.iter().find(|&&x| x != 0) else { return };
+        let sign = if first < 0 { -1i128 } else { 1i128 };
+        let key = v.iter().map(|&x| sign * i128::from(x)).collect();
+        if seen.insert(key) {
+            pool.push(v.to_vec());
         }
     };
     for v in demand_vectors {
-        push_canon(v.clone());
+        push_canon(v);
     }
     if include_coordinate_axes {
         for g in 0..k_goods {
             let mut e = vec![0i64; k_goods];
             e[g] = 1;
-            push_canon(e);
+            push_canon(&e);
         }
     }
     if pool.len() < k_goods {
@@ -825,6 +822,19 @@ pub fn verify_least_prefix_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_columns_are_deduplicated_without_negating_i64_min() {
+        let columns = [vec![-1, i64::MIN], vec![1, i64::MIN]];
+        assert!(matches!(
+            check_demand_type_unimodular(2, &columns, false),
+            Ok(UnimodularityReport::NonUnimodular { determinant, .. }) if determinant == 1i128 << 64
+        ));
+        assert_eq!(
+            check_demand_type_unimodular(2, &[vec![-1, 2], vec![1, -2]], false),
+            Ok(UnimodularityReport::Unimodular { bases_checked: 0 })
+        );
+    }
 
     #[test]
     fn baldwin_klemperer_ann_bo_det2_counterexample_vs_maximal_interval_baskets() {

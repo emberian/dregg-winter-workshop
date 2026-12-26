@@ -143,7 +143,11 @@ impl Market {
     /// What an order takes out when `fill` lots of it are filled at `prices` and `back` lots of each good of its basket come back (Lean `owed`): the lots
     /// it has then, and the money it did not spend, or was paid.
     pub fn owed(&self, t: &Terms, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
-        let budget = if t.sell { 0 } else { self.limit(t)? as i128 * t.lots as i128 };
+        let budget = if t.sell {
+            0
+        } else {
+            i128::from(self.limit(t)?).checked_mul(i128::from(t.lots)).ok_or(ClearingError::ArithmeticOutOfBounds)?
+        };
         self.pays(t.shape(), t.sell, t.lots, budget, fill, prices, back)
     }
 
@@ -151,11 +155,17 @@ impl Market {
     #[allow(clippy::too_many_arguments)]
     fn pays(&self, shape: BasketShape, sell: bool, lots: u64, budget: i128, fill: u64, prices: &[i64], back: &[u64]) -> Result<Vec<(Asset, u64)>, ClearingError> {
         let (l, r) = shape.span(self.goods.len())?;
+        if prices.len() != self.goods.len() || back.len() != r - l + 1 || fill > lots {
+            return Err(ClearingError::InvalidDimensions);
+        }
         let price: i128 = prices[l..=r].iter().map(|p| *p as i128).sum();
         let gained = if sell { fill as i128 - lots as i128 } else { fill as i128 };
         let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds);
         let money = amount(price.checked_mul(gained).and_then(|p| budget.checked_sub(p)).ok_or(ClearingError::ArithmeticOutOfBounds)?)?;
-        let lots = |b: &u64| amount(self.lot as i128 * (fill as i128 + *b as i128));
+        let lots = |b: &u64| {
+            let n = i128::from(fill) + i128::from(*b);
+            amount(i128::from(self.lot).checked_mul(n).ok_or(ClearingError::ArithmeticOutOfBounds)?)
+        };
         let goods = self.goods[l..=r].iter().zip(back).map(|(g, b)| Ok((*g, lots(b)?))).collect::<Result<Vec<_>, ClearingError>>()?;
         Ok(std::iter::once((self.money, money)).chain(goods).filter(|x| x.1 != 0).collect())
     }
@@ -582,23 +592,30 @@ impl State {
     /// `enter`).
     fn seat(&mut self, market: &Market, name: Hash, d: Deposit) -> Result<(), ClearingError> {
         let side = |x: &Deposit| (x.batch, x.asset == market.money);
-        let beside = || self.waiting.iter().filter(|(_, e)| side(&e.deposit) == side(&d));
-        if beside().count() >= MOST_WAITING {
-            let least = beside().min_by_key(|(n, e)| (e.deposit.amount, **n)).map(|(n, e)| (*n, e.deposit));
+        let mut count = 0;
+        let least = self.waiting.iter()
+            .filter(|(_, e)| side(&e.deposit) == side(&d))
+            .inspect(|_| count += 1)
+            .min_by_key(|(n, e)| (e.deposit.amount, **n))
+            .map(|(n, e)| (*n, e.deposit));
+        // The last payment and any eviction must succeed together, even on a partial tree.
+        let mut changes = Vec::new();
+        if self.others.get(&name)?.is_some() {
+            changes.push((name, None));
+        }
+        let evicted = if count >= MOST_WAITING {
             let (out, deposit) = least.filter(|(_, x)| x.amount < d.amount).ok_or(ClearingError::NoRoom)?;
-            self.others.put(out, Entry { deposit, stage: Stage::Passed })?;
+            changes.push((out, Some(Entry { deposit, stage: Stage::Passed })));
+            Some(out)
+        } else {
+            None
+        };
+        self.others.change_all(changes)?;
+        if let Some(out) = evicted {
             self.waiting.remove(&out);
         }
         self.waiting.insert(name, Entry { deposit: d, stage: Stage::Waiting });
         Ok(())
-    }
-
-    /// What there is under `name`, taken out.
-    fn out(&mut self, name: &Hash) -> Result<Entry, ClearingError> {
-        match self.waiting.remove(name) {
-            Some(e) => Ok(e),
-            None => self.others.take(name)?.ok_or(ClearingError::NoSuchDeposit),
-        }
     }
 
     /// Lean `Step.payIn`: the deposit's name. With `only`, the part of it that is of that asset (`PartStep.begin`, `more`, `enter`): it waits when all are
@@ -623,14 +640,11 @@ impl State {
             return Err(ClearingError::DuplicateDeposit);
         }
         came.extend(part);
-        let mut s = self.clone();
         if came.len() == held.len() {
-            s.others.take(&name)?;
-            s.seat(market, name, d)?;
+            self.seat(market, name, d)?;
         } else {
-            s.others.put(name, Entry { deposit: d, stage: Stage::Paying(came) })?;
+            self.others.put(name, Entry { deposit: d, stage: Stage::Paying(came) })?;
         }
-        *self = s;
         Ok(name)
     }
 
@@ -696,51 +710,71 @@ impl State {
         Ok(cross)
     }
 
-    /// Lean `Step.settle` and `Step.refund`, of deposits of one owner: the owner, and what they take out.
-    pub fn leave(&mut self, market: &Market, now: u64, names: &[Hash]) -> Result<(Hash, Vec<(Asset, u64)>), ClearingError> {
-        let mut left = self.clone();
+    /// Check all claims, including the totals of assets left behind, before changing either map.
+    fn withdraw(
+        &mut self,
+        market: &Market,
+        now: u64,
+        names: &[Hash],
+        only: Option<Asset>,
+    ) -> Result<(Hash, Vec<(Asset, u64)>), ClearingError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut changes = Vec::with_capacity(names.len());
         let mut out: BTreeMap<Asset, u64> = BTreeMap::new();
         let mut owner = None;
-        for name in names {
-            let Entry { deposit: d, stage } = left.out(name)?;
+        for &name in names {
+            if !seen.insert(name) {
+                return Err(ClearingError::NoSuchDeposit);
+            }
+            let waiting = self.waiting.get(&name);
+            let entry = match waiting {
+                Some(e) => e,
+                None => self.others.get(&name)?.ok_or(ClearingError::NoSuchDeposit)?,
+            };
+            let d = entry.deposit;
             let dead = market.window(d.batch).is_some_and(|(_, dead)| now >= dead);
-            let takes = match stage {
-                Stage::Filled(owed) | Stage::Paying(owed) => owed,
+            let mut takes = match &entry.stage {
+                Stage::Filled(owed) | Stage::Paying(owed) => owed.clone(),
                 Stage::Waiting if !dead => return Err(ClearingError::NoExit),
                 Stage::Passed | Stage::Waiting => d.held(market).ok_or(ClearingError::CollateralMismatch)?,
             };
             if *owner.get_or_insert(d.owner) != d.owner {
                 return Err(ClearingError::NoExit);
             }
-            for (a, n) in takes {
+            for &(a, n) in &takes {
                 let sum = out.entry(a).or_default();
                 *sum = sum.checked_add(n).filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)?;
             }
+            takes.retain(|&(a, _)| only.is_some_and(|asset| a != asset));
+            if !takes.is_empty() {
+                let stage = if matches!(&entry.stage, Stage::Paying(_)) { Stage::Paying(takes) } else { Stage::Filled(takes) };
+                changes.push((name, Some(Entry { deposit: d, stage })));
+            } else if waiting.is_none() {
+                changes.push((name, None));
+            }
         }
-        *self = left;
-        Ok((owner.ok_or(ClearingError::NoSuchDeposit)?, out.into_iter().collect()))
+        let owner = owner.ok_or(ClearingError::NoSuchDeposit)?;
+        let paid = match only {
+            Some(asset) => vec![(asset, out.remove(&asset).ok_or(ClearingError::NoSuchDeposit)?)],
+            None => out.into_iter().collect(),
+        };
+        self.others.change_all(changes)?;
+        for name in names {
+            self.waiting.remove(name);
+        }
+        Ok((owner, paid))
+    }
+
+    /// Lean `Step.settle` and `Step.refund`, of deposits of one owner: the owner, and what they take out.
+    pub fn leave(&mut self, market: &Market, now: u64, names: &[Hash]) -> Result<(Hash, Vec<(Asset, u64)>), ClearingError> {
+        self.withdraw(market, now, names, None)
     }
 
     /// The part of [`Self::leave`] that is of `asset`: a ledger whose transactions move one asset beside its money pays a filled order in as many (Lean
     /// `PartStep`). A deposit is gone with the last of it.
     pub fn leave_part(&mut self, market: &Market, now: u64, names: &[Hash], asset: Asset) -> Result<(Hash, u64), ClearingError> {
-        let mut left = self.clone();
-        let (owner, all) = self.clone().leave(market, now, names)?;
-        let amount = all.iter().find(|x| x.0 == asset).ok_or(ClearingError::NoSuchDeposit)?.1;
-        for name in names {
-            let Entry { deposit, stage } = left.out(name)?;
-            let (paying, mut rest) = match stage {
-                Stage::Paying(came) => (true, came),
-                Stage::Filled(owed) => (false, owed),
-                Stage::Passed | Stage::Waiting => (false, deposit.held(market).ok_or(ClearingError::CollateralMismatch)?),
-            };
-            rest.retain(|x| x.0 != asset);
-            if !rest.is_empty() {
-                left.others.put(*name, Entry { deposit, stage: if paying { Stage::Paying(rest) } else { Stage::Filled(rest) } })?;
-            }
-        }
-        *self = left;
-        Ok((owner, amount))
+        let (owner, paid) = self.withdraw(market, now, names, Some(asset))?;
+        Ok((owner, paid[0].1))
     }
 
     /// What the deposits may take out (Lean `claims`): what the account must hold.

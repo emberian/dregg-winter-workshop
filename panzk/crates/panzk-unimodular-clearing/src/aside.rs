@@ -86,12 +86,27 @@ impl<T: Thing> Aside<T> {
     /// [`Self::put`] all of `things`, or none of them when one is in a part that is not here. The tree's nodes are shared, so the
     /// one that is given up when that happens costs only the paths that were made.
     pub fn put_all(&mut self, things: Vec<(Hash, T)>) -> Result<(), Unseen> {
+        self.change_all(things.into_iter().map(|(name, t)| (name, Some(t))).collect())
+    }
+
+    /// Stage replacements and removals on shared paths. Touch the map only once every path succeeds.
+    pub(crate) fn change_all(&mut self, changes: Vec<(Hash, Option<T>)>) -> Result<(), Unseen> {
         let mut tree = self.tree.clone();
-        for (name, t) in &things {
-            tree.put(&key(name), leaf(t)).ok_or(Unseen)?;
+        for (name, value) in &changes {
+            match value {
+                Some(t) => tree.put(&key(name), leaf(t)),
+                None => tree.take(&key(name)),
+            }
+            .ok_or(Unseen)?;
         }
         self.tree = tree;
-        self.here.extend(things);
+        for (name, value) in changes {
+            if let Some(t) = value {
+                self.here.insert(name, t);
+            } else {
+                self.here.remove(&name);
+            }
+        }
         Ok(())
     }
 

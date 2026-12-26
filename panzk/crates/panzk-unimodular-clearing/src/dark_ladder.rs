@@ -207,8 +207,7 @@ impl DarkLadderVault {
             })
     }
 
-    /// Construct a backed `DarkLadderVault` from a non-decreasing book and initial cursor.
-    pub fn new(book: Vec<LadderLot>, cursor: usize) -> Result<Self, DarkLadderError> {
+    fn check_sorted(book: &[LadderLot]) -> Result<(), DarkLadderError> {
         for i in 1..book.len() {
             if book[i - 1].price > book[i].price {
                 return Err(DarkLadderError::UnsortedBook {
@@ -218,12 +217,12 @@ impl DarkLadderVault {
                 });
             }
         }
-        if cursor > book.len() {
-            return Err(DarkLadderError::CursorOutOfRange {
-                cursor,
-                len: book.len(),
-            });
-        }
+        Ok(())
+    }
+
+    /// Construct a backed `DarkLadderVault` from a non-decreasing book and initial cursor.
+    pub fn new(book: Vec<LadderLot>, cursor: usize) -> Result<Self, DarkLadderError> {
+        Self::check_sorted(&book)?;
         let quote_y = Self::prefix_cost(&book, cursor)?;
         let base_x = (book.len() - cursor) as u64;
         Ok(Self {
@@ -236,20 +235,12 @@ impl DarkLadderVault {
 
     /// Check the canonical vault backing invariant (`DarkLadderVenue.Backed`).
     pub fn is_backed(&self) -> bool {
-        if self.cursor > self.book.len() {
-            return false;
-        }
-        if self.book.windows(2).any(|w| w[0].price > w[1].price) {
-            return false;
-        }
-        let Ok(cost) = Self::prefix_cost(&self.book, self.cursor) else {
-            return false;
-        };
-        self.base_x == (self.book.len() - self.cursor) as u64 && self.quote_y == cost
+        self.assert_backed().is_ok()
     }
 
-    /// Check vault backing or return `DarkLadderError::UnbackedVault`.
+    /// Check book order, cursor and both backing balances.
     pub fn assert_backed(&self) -> Result<(), DarkLadderError> {
+        Self::check_sorted(&self.book)?;
         let cost = Self::prefix_cost(&self.book, self.cursor)?;
         if self.base_x != (self.book.len() - self.cursor) as u64 || self.quote_y != cost {
             return Err(DarkLadderError::UnbackedVault {
@@ -267,18 +258,16 @@ impl DarkLadderVault {
     /// (`cost(next_cursor) - cost(cur)`). Round-tripping `k -> k' -> k` yields exact zero net payment.
     pub fn move_cursor(&mut self, next_cursor: usize) -> Result<i128, DarkLadderError> {
         self.assert_backed()?;
-        if next_cursor > self.book.len() {
-            return Err(DarkLadderError::CursorOutOfRange {
-                cursor: next_cursor,
-                len: self.book.len(),
-            });
-        }
         let next_cost = Self::prefix_cost(&self.book, next_cursor)?;
+        Ok(self.set_prefix(next_cursor, next_cost))
+    }
+
+    fn set_prefix(&mut self, next_cursor: usize, next_cost: u64) -> i128 {
         let net_quote_in = i128::from(next_cost) - i128::from(self.quote_y);
         self.cursor = next_cursor;
         self.base_x = (self.book.len() - next_cursor) as u64;
         self.quote_y = next_cost;
-        Ok(net_quote_in)
+        net_quote_in
     }
 
     /// Apply a min-plus `ClampBlock` to the current cursor, clamping within `[0, book.len()]`.
@@ -391,35 +380,43 @@ impl DarkLadderVault {
         boundary_price: Option<u64>,
     ) -> Result<PrefixOptimalCert, DarkLadderError> {
         self.assert_backed()?;
-        let p = match boundary_price {
-            Some(p) => p,
-            None => {
-                if self.cursor > 0 {
-                    self.book[self.cursor - 1].price
-                } else {
-                    0
-                }
-            }
-        };
+        self.cert_at(self.cursor, self.quote_y, boundary_price)
+    }
+
+    fn cert_at(&self, cursor: usize, cost: u64, boundary_price: Option<u64>) -> Result<PrefixOptimalCert, DarkLadderError> {
+        let p = boundary_price.unwrap_or_else(|| cursor.checked_sub(1).map_or(0, |i| self.book[i].price));
         let lhs = u128::from(p)
-            .checked_mul(self.cursor as u128)
+            .checked_mul(cursor as u128)
             .ok_or(DarkLadderError::ArithmeticOverflow)?;
-        let cost = u128::from(self.quote_y);
-        if lhs < cost {
-            return Err(DarkLadderError::InvalidCertificate);
-        }
-        let discount = u64::try_from(lhs - cost)
+        let discount = lhs.checked_sub(u128::from(cost)).ok_or(DarkLadderError::InvalidCertificate)?;
+        let discount = u64::try_from(discount)
             .map_err(|_| DarkLadderError::ArithmeticOverflow)?;
         let cert = PrefixOptimalCert {
-            cursor: self.cursor,
+            cursor,
             boundary_price: p,
-            cost: self.quote_y,
+            cost,
             discount,
         };
         if !cert.verify(&self.book) {
             return Err(DarkLadderError::InvalidCertificate);
         }
         Ok(cert)
+    }
+
+    // Both clearing paths check the opening vault first. Even a representable new cost can have
+    // a discount too large for the certificate, so commit the prefix only after verification.
+    fn certified_move(&mut self, cursor_after: usize) -> Result<LadderFlowClearResult, DarkLadderError> {
+        let cursor_before = self.cursor;
+        let cost = Self::prefix_cost(&self.book, cursor_after)?;
+        let cert = self.cert_at(cursor_after, cost, None)?;
+        let net_quote_into_vault = self.set_prefix(cursor_after, cost);
+        Ok(LadderFlowClearResult {
+            cursor_before,
+            cursor_after,
+            net_quote_into_vault,
+            net_base_out: cursor_after as i64 - cursor_before as i64,
+            cert,
+        })
     }
 
     /// Clear against net aggregate demand `(buy_demand, sell_supply)` via the exact Lean
@@ -430,20 +427,10 @@ impl DarkLadderVault {
         sell_supply: u64,
     ) -> Result<LadderFlowClearResult, DarkLadderError> {
         self.assert_backed()?;
-        let cursor_before = self.cursor;
         let signed = i128::from(buy_demand) - i128::from(sell_supply);
         let shift = signed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         let block = ClampBlock::new(shift, 0, self.book.len() as i64)?;
-        let net_quote_into_vault = self.apply_clamp_block(&block)?;
-        let cursor_after = self.cursor;
-        let cert = self.prefix_optimal_cert(None)?;
-        Ok(LadderFlowClearResult {
-            cursor_before,
-            cursor_after,
-            net_quote_into_vault,
-            net_base_out: cursor_after as i64 - cursor_before as i64,
-            cert,
-        })
+        self.certified_move(block.apply(self.cursor as i64) as usize)
     }
 
     /// Clear against a full `FLOW_TICKS` excess-demand schedule `(buy_demand_by_tick,
@@ -567,23 +554,28 @@ impl DarkLadderVault {
             }
         }
 
-        let cursor_before = self.cursor;
         let k = self.cursor + open_matched - filled_matched;
-        let net_quote_into_vault = self.move_cursor(k)?;
-        let cert = self.prefix_optimal_cert(None)?;
-        Ok(LadderFlowClearResult {
-            cursor_before,
-            cursor_after: k,
-            net_quote_into_vault,
-            net_base_out: k as i64 - cursor_before as i64,
-            cert,
-        })
+        self.certified_move(k)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_discount_overflow_leaves_both_clears_uncommitted() {
+        let high = (1u64 << 63) + 2;
+        let book = [1, 1, high].into_iter().map(|price| LadderLot { owner: 1, price }).collect();
+        let mut vault = DarkLadderVault::new(book, 0).unwrap();
+        let before = vault.clone();
+        assert_eq!(vault.clear_against_net_demand(3, 0), Err(DarkLadderError::ArithmeticOverflow));
+        assert_eq!(vault, before);
+        assert_eq!(vault.clear_against_excess_demand_ticks(&[3], &[0], &[high]), Err(DarkLadderError::ArithmeticOverflow));
+        assert_eq!(vault, before);
+        vault.book.swap(0, 2);
+        assert!(matches!(vault.assert_backed(), Err(DarkLadderError::UnsortedBook { index: 1, .. })));
+    }
 
     #[test]
     fn dark_ladder_demo_reversibility_and_prefix_optimality() {
