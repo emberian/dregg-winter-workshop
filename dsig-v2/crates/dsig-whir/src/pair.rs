@@ -25,7 +25,7 @@ mod degree_cap;
 use degree_cap::{DegreeCap, final_cap_sum};
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dsig_field::poly::{eq_eval, fold, horner};
 use dsig_field::sumcheck::quadratic_message;
@@ -576,7 +576,7 @@ pub fn open_pair_with_rem(
 
     // 1. Commitment A: round 0 plus any staggered prefix rounds `1..prefix_rounds`.
     let ra: Round0 = round0(&a_params, &mut sa, claims[0], t);
-    let mut a_coef = ra.coef;
+    let mut a_coef = Arc::new(ra.coef);
     let mut a_hyp = ra.hyp;
     let mut a_w = ra.w;
     let mut a_sigma = ra.sigma;
@@ -591,7 +591,7 @@ pub fn open_pair_with_rem(
     for p in 0..ps.prefix_rounds - 1 {
         let cur = ps.single.rounds[p];
         let next = ps.single.rounds[p + 1];
-        let nstream = Streamed::<TurboShake400>::new(a_coef.clone(), next.log_domain, next.fold_vars);
+        let nstream = Streamed::<TurboShake400>::new(Arc::clone(&a_coef), next.log_domain, next.fold_vars);
         let root = nstream.tree.root();
         t.absorb_digest(b"whir/root", &root);
         let omegas = t.challenge_exts(cur.ood_next);
@@ -641,7 +641,7 @@ pub fn open_pair_with_rem(
             r_next.push(r);
             a_hyp = fold(&a_hyp, r);
             a_w = fold(&a_w, r);
-            a_coef = fold_coeffs(&a_coef, r);
+            a_coef = Arc::new(fold_coeffs(&a_coef, r));
         }
         a_r_last = r_next;
         a_beta_last = None;
@@ -651,9 +651,11 @@ pub fn open_pair_with_rem(
     // 2. Commitment B: round 0, then stack `G(b, x) = (1 - b) f_A(x) + b g_B(x)`.
     let rb: Round0 = round0(&b_params, &mut sb, claims[1], t);
     let xi = t.challenge_ext();
-    let (mut coef, mut hyp, mut w, mut sigma) = stack_pair(
+    let (coef, mut hyp, mut w, mut sigma) = stack_pair(
         &a_coef, &a_hyp, &a_w, a_sigma, &rb.coef, &rb.hyp, &rb.w, rb.sigma, xi,
     )?;
+    #[cfg(test)]
+    let mut coef = coef;
     #[cfg(test)]
     if hooks::forge() {
         let half = a_hyp.len();
@@ -666,10 +668,13 @@ pub fn open_pair_with_rem(
         }
     }
 
+    drop((a_coef, a_hyp, a_w, rb.coef, rb.hyp, rb.w));
+    let mut coef = Arc::new(coef);
+
     // 3. Commit stacked oracle `G`, open `A`'s last prefix tree and `B`'s round-0 tree.
     let gs = &ps.g_rounds;
     let g0 = gs[0];
-    let mut streamed = Streamed::<TurboShake400>::new(coef.clone(), g0.log_domain, g0.fold_vars);
+    let mut streamed = Streamed::<TurboShake400>::new(Arc::clone(&coef), g0.log_domain, g0.fold_vars);
     let g_root = streamed.tree.root();
     t.absorb_digest(b"whir/root", &g_root);
     let omegas = t.challenge_exts(ps.g_ood);
@@ -763,7 +768,7 @@ pub fn open_pair_with_rem(
             r_round.push(r);
             hyp = fold(&hyp, r);
             w = fold(&w, r);
-            coef = fold_coeffs(&coef, r);
+            coef = Arc::new(fold_coeffs(&coef, r));
         }
         if j + 1 < gs.len() {
             let next = gs[j + 1];
@@ -776,12 +781,13 @@ pub fn open_pair_with_rem(
                 let (new_coef, new_hyp, new_w, new_sigma) = stack_pair(
                     &coef, &hyp, &w, sigma, &r_rem.coef, &r_rem.hyp, &r_rem.w, r_rem.sigma, xi_rem,
                 )?;
-                coef = new_coef;
+                drop((r_rem.coef, r_rem.hyp, r_rem.w));
+                coef = Arc::new(new_coef);
                 hyp = new_hyp;
                 w = new_w;
                 sigma = new_sigma;
 
-                let nstream = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::<TurboShake400>::new(Arc::clone(&coef), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
                 t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);
@@ -843,7 +849,7 @@ pub fn open_pair_with_rem(
                 });
                 streamed = nstream;
             } else {
-                let nstream = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::<TurboShake400>::new(Arc::clone(&coef), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
                 t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);
@@ -891,7 +897,7 @@ pub fn open_pair_with_rem(
         g_ood,
         opening0: [opening0_a, opening0_b],
         rounds,
-        final_poly: coef,
+        final_poly: Arc::unwrap_or_clone(coef),
         pow_nonces,
     })
 }

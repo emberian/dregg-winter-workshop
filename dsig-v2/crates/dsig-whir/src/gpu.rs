@@ -10,6 +10,8 @@
 
 use std::fmt;
 
+use std::sync::Arc;
+
 use dsig_field::poly::{fold, horner};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::quadratic_message;
@@ -169,10 +171,11 @@ pub fn open_gpu(
     let rounds = &s.rounds;
 
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } =
+    let Round0 { ood, first, coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } =
         round0_with_coeffs::<_, TurboShake400>(params, &state.coeffs, mask, claims, t);
     state.coeffs = Vec::new();
 
+    let mut coef = Arc::new(coef);
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
     let mut later: Option<Streamed> = None;
@@ -195,12 +198,12 @@ pub fn open_gpu(
                 r_round.push(r);
                 hyp = fold(&hyp, r);
                 w = fold(&w, r);
-                coef = fold_coeffs(&coef, r);
+                coef = Arc::new(fold_coeffs(&coef, r));
             }
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let streamed = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
+            let streamed = Streamed::<TurboShake400>::new(Arc::clone(&coef), next.log_domain, next.fold_vars);
             let root: Digest = streamed.tree.root();
             t.absorb_digest(b"whir/root", &root);
             rp.next_root = Some(root);
@@ -242,7 +245,7 @@ pub fn open_gpu(
         proofs.push(rp);
     }
     debug_assert_eq!(coef.len(), s.final_dim);
-    Ok(WhirProof { ood, rounds: proofs, final_poly: coef, pow_nonces })
+    Ok(WhirProof { ood, rounds: proofs, final_poly: Arc::unwrap_or_clone(coef), pow_nonces })
 }
 
 #[cfg(test)]

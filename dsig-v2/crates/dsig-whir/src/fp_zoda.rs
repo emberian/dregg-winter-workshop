@@ -206,9 +206,13 @@ fn encode<T: NttValue>(input: &[T]) -> Vec<T> {
 fn transpose(rows: &[Vec<Fp>]) -> Vec<Vec<Fp>> {
     let mut out = vec![vec![Fp::ZERO; rows.len()]; rows[0].len()];
     par::for_each_chunk_mut(&mut out, 32, |off, cols| {
-        for (i, row) in rows.iter().enumerate() {
-            for (col, &x) in cols.iter_mut().zip(&row[off..]) {
-                col[i] = x;
+        // Bound the number of live destination cache lines even with one worker.
+        for (tile, strip) in cols.chunks_mut(64).enumerate() {
+            let start = off + tile * 64;
+            for (i, row) in rows.iter().enumerate() {
+                for (col, &x) in strip.iter_mut().zip(&row[start..]) {
+                    col[i] = x;
+                }
             }
         }
     });
@@ -442,12 +446,16 @@ impl State {
         let (nr, nc) = (1 << p.r, 1 << p.c);
         let (gn, gk) = (eq_table(rn), eq_table(rk));
         let y = par::map_range(nr, 16, |i| dot_base(&gk, &self.data[i * nc..(i + 1) * nc]));
-        let w = par::map_range(nc, 16, |j| {
-            self.data
-                .chunks_exact(nc)
-                .zip(&gn)
-                .map(|(row, a)| *a * row[j])
-                .sum()
+        let mut w = vec![Ext5::ZERO; nc];
+        par::for_each_chunk_mut(&mut w, 32, |off, cols| {
+            for (tile, strip) in cols.chunks_mut(256).enumerate() {
+                let start = off + tile * 256;
+                for (row, &a) in self.data.chunks_exact(nc).zip(&gn) {
+                    for (dst, &x) in strip.iter_mut().zip(&row[start..]) {
+                        *dst += a * x;
+                    }
+                }
+            }
         });
         let value = dot(&gn, &y);
         let (r, c) = p.queries(t, &self.commitment(), target, (rn, rk), &y, &w);

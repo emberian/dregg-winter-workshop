@@ -2,6 +2,8 @@
 
 mod selector;
 
+use std::sync::Arc;
+
 use dsig_field::ext5::dot_base;
 use dsig_field::poly::{fold, horner};
 use dsig_field::sumcheck::quadratic_message;
@@ -284,7 +286,9 @@ pub(crate) fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
 /// so at most a wave of blocks is held at once ([`Streamed::wave`]); a round whose codeword is a
 /// single block holds that block, the whole (small) codeword.
 pub(crate) struct Streamed<H: WhirHash = TurboShake400> {
-    coef: Vec<Ext5>,
+    // The prover reads this same allocation until its first fold. Later
+    // queries regenerate the original fibers from this handle.
+    coef: Arc<Vec<Ext5>>,
     log_domain: usize,
     fold_vars: usize,
     pub(crate) tree: H::Tree,
@@ -318,7 +322,7 @@ impl<H: WhirHash> Streamed<H> {
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
     /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing leaf
     /// digests directly into the heap tree buffer with zero per-leaf allocations.
-    pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
+    pub(crate) fn new(coef: Arc<Vec<Ext5>>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
         assert!(block % width == 0, "a block holds whole fibers");
@@ -590,7 +594,8 @@ pub(crate) fn finish_rounds<T: WordChannel, H: WhirHash>(
     t: &mut T,
 ) -> Result<WhirProof<H>, WhirError> {
     let rounds = &s.rounds;
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } = start;
+    let Round0 { ood, first, coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } = start;
+    let mut coef = Arc::new(coef);
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
     let mut later: Option<Streamed<H>> = None;
@@ -613,12 +618,12 @@ pub(crate) fn finish_rounds<T: WordChannel, H: WhirHash>(
                 r_round.push(r);
                 hyp = fold(&hyp, r);
                 w = fold(&w, r);
-                coef = fold_coeffs(&coef, r);
+                coef = Arc::new(fold_coeffs(&coef, r));
             }
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let streamed = Streamed::<H>::new(coef.clone(), next.log_domain, next.fold_vars);
+            let streamed = Streamed::<H>::new(Arc::clone(&coef), next.log_domain, next.fold_vars);
             let root: H::Digest = H::root(&streamed.tree);
             t.absorb_bytes(b"whir/root", root.as_ref());
             rp.next_root = Some(root);
@@ -662,7 +667,7 @@ pub(crate) fn finish_rounds<T: WordChannel, H: WhirHash>(
         proofs.push(rp);
     }
     debug_assert_eq!(coef.len(), s.final_dim);
-    Ok(WhirProof { ood, rounds: proofs, final_poly: coef, pow_nonces })
+    Ok(WhirProof { ood, rounds: proofs, final_poly: Arc::unwrap_or_clone(coef), pow_nonces })
 }
 
 #[cfg(test)]
