@@ -37,6 +37,12 @@ Implements the algebraic and deferred-accumulation core of Lock A over binary ex
      while one is pending (`verifiedFold_without_discharge_promotes_nothing`), and `AccOp.discharge`
      removes it only against openings that combine to the reduced values. Those are then the
      evaluations of the stacked committed tables (`discharge_is_stack_eval`).
+   - What a run reads from the tables behind the commitments (`runAccActs`, one `SourceRead` per
+     reading): a direct fold is `buildBatchFoldOps` and reads two tables per claim at the claim's own
+     points (`directActs_run`); a verified fold reads nothing, its discharge reads each table of the
+     batch once at the reduced point, and the root decision promotes the batch exactly when those
+     readings combine to the reduced values (`verified_batch_decision`), which are then the stacked
+     tables' evaluations (`sourceDischarge_is_stack_eval`).
    - Proves explicit round-by-round (RBR) bad-challenge bounds via `schwartzZippel_roots_le_deg` over
      any finite `LawfulIntegralDomain` (`gbf2ClaimBatch_badChallenges_le`,
      `gbf2FoldRounds_rbr_bad_le_deg_mul_K`), instantiated concretely at `K192` (`|K192| = 2^192`,

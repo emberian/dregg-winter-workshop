@@ -20,7 +20,10 @@ import Hfhss.ZeroCustodianRlwe
 5. **Canaries** (`canary_accepts_iff`, `single_canary_accepting_positions`, `constant_cheat_extract`): a batch is
    accepted exactly when all replies are well-formed and every canary opens correctly; a uniformly placed canary accepts in
    `n - #corrupted` of its `n` positions; a constant `kappa * X^0` answer extracts a value independent of `x`.
-6. **Retirement** (`retired_absorbs`, `failed_canary_retires`).
+6. **Retirement** (`retired_absorbs`, `failed_canary_retires`). The verdict both use is the batch verifier's:
+   with one canary among well-formed replies `verifyBatch` is the equality test of the count
+   (`verifyBatch_oneCanary`, `single_canary_batch_accepting_positions`), and a wrong canary reply erases the key
+   (`wrong_canary_reply_retires`).
 7. **Gated product** (`quarter_square`, `quarter_square_mod`).
 
 Not formalized here: pseudorandomness of the ring public-key encryptions, the preimage resistance that stops a
