@@ -33,7 +33,8 @@ The 128 ticks of a side are cut into `V` blocks of `ticksPerSide V = 128 / V` fo
 
 * `venue_selector_one_hot`, `superpositionOrderSat_sound`: an order that satisfies the spend relation with a selector of
   bits that add up to one has exactly one venue, the schedule of every other venue is zero, the escrow is the one that the
-  spend relation funds, and the ciphertext decrypts to that schedule.
+  spend relation funds, and the ciphertext decrypts to that schedule. `superpositionOrderSat_complete`: a trader with a
+  funded note makes such an order for any venue and any schedule.
 * `embedVenue_total_buy`, `embedVenue_total_sell`: the lots of the wide schedule are the lots of its one venue, so one
   escrow covers the order and the other `V - 1` venues ask for nothing.
 * `superposition_zero_cross_venue_interference`: an order for one venue adds zero at every tick of another.
@@ -674,6 +675,76 @@ theorem superpositionOrderSat_sound {V : Nat} (hV : VenueCount V)
   · rw [← tb]; exact hbuy
   · rw [← ts]; exact hsell
 
+private theorem sum_indicator {α : Type} [DecidableEq α] (a : α) : ∀ l : List α, l.Nodup → a ∈ l →
+    (l.map fun b => if b = a then 1 else 0).sum = 1
+  | [], _, h => absurd h List.not_mem_nil
+  | x :: xs, hn, h => by
+    have hn' := List.nodup_cons.mp hn
+    rw [List.map_cons, List.sum_cons]
+    by_cases hx : x = a
+    · have hz : (xs.map fun b => if b = a then 1 else 0).sum = 0 :=
+        List.sum_eq_zero_iff_forall_eq_nat.mpr fun n hmem => by
+          obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hmem
+          have hba : b ≠ a := fun e => hn'.1 (by rw [hx, ← e]; exact hb)
+          simp [hba]
+      rw [hz]
+      simp [hx]
+    · have ha : a ∈ xs := by
+        rcases List.mem_cons.mp h with e | e
+        · exact absurd e.symm hx
+        · exact e
+      rw [sum_indicator a xs hn'.2 ha]
+      simp [hx]
+
+/-- **Whoever has a funded note can make the order for a venue.** A trader for venue `v` writes any schedule into block
+`v`, sets the one bit of `v`, and computes the ciphertext from any short `r`, `ẽ₁`, `ẽ₂`: the relation is satisfied for the
+note that carries the tag of `v` and of the venue's part of what was written, and covers both sides of it. So
+`superpositionOrderSat_sound` and `superpositionOrderSat_decrypts` are of orders that exist. -/
+theorem superpositionOrderSat_complete {V : Nat} (v : Fin V)
+    (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64))
+    (rRaw e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+    (s : FlowStepSchedule) (asset owner salt : List (BitVec 64)) (amount : BitVec 64)
+    (buy : sumTicks (embedVenue V v.val s).buySteps * collateralPerLot ≤ amount.toNat)
+    (sell : sumTicks (embedVenue V v.val s).sellSteps * collateralPerLot ≤ amount.toNat)
+    (hr : ∀ k, IntNormLe 4 (rRaw k)) (h1 : ∀ k, IntNormLe (4 + 2 ^ 15) (e1Tilde k))
+    (h2 : IntNormLe (4 + 2 ^ 17) e2Tilde) :
+    let wide := embedVenue V v.val s
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    SuperpositionOrderSat V aHat bAggHat collateralPerLot expectedAppTag
+      (note5Commit asset amount owner (expectedAppTag v (extractVenue V v.val wide)) salt)
+      (fun i => crtAdd (crtIntt256 (crtMatVec aHat rHat i)) (encodeIntPoly (e1Tilde i)))
+      (crtAdd (crtAdd (crtIntt256 (crtDot bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule wide))
+      rRaw e1Tilde e2Tilde (fun v' => if v' = v then 1 else 0) wide
+      ⟨asset, amount, owner, expectedAppTag v (extractVenue V v.val wide), salt⟩ := by
+  intro wide rHat
+  have off : ∀ (f : Fin 128 → Nat) (i : Fin 128) (v' : Fin V), v' ≠ v →
+      i.val / ticksPerSide V = v'.val → embedSteps V v.val f i = 0 := by
+    intro f i v' hne hi
+    have hv : i.val / ticksPerSide V ≠ v.val := fun e => hne (Fin.ext (hi.symm.trans e))
+    simp [embedSteps, hv]
+  refine ⟨⟨fun v' => ?_, ?_, fun i v' hi => ?_, fun i v' hi => ?_⟩, fun v' hv' => ?_⟩
+  · by_cases h : v' = v <;> simp [h]
+  · exact sum_indicator v _ (List.nodup_finRange V) (List.mem_finRange v)
+  · by_cases h : v' = v
+    · simp [h]
+    · have hz : wide.buySteps i = 0 := off s.buySteps i v' h hi
+      rw [hz]
+      simp
+  · by_cases h : v' = v
+    · simp [h]
+    · have hz : wide.sellSteps i = 0 := off s.sellSteps i v' h hi
+      rw [hz]
+      simp
+  · have hv : v' = v := by
+      by_cases h : v' = v
+      · exact h
+      · simp [h] at hv'
+    rw [hv]
+    exact flowOrderNttSat_complete aHat bAggHat collateralPerLot
+      (fun _ => expectedAppTag v (extractVenue V v.val wide)) rRaw e1Tilde e2Tilde wide asset owner salt amount
+      buy sell hr h1 h2
+
 /-! ### A batch of orders for many venues -/
 
 /-- One order of a batch: the venue that it is for, its schedule on that venue's ticks, its ciphertext, and the noise that
@@ -1280,6 +1351,7 @@ theorem superposition_cover_has_no_venue (V : Nat) (v v' : Nat) :
   embedVenue_total_sell
   venue_selector_one_hot
   superpositionOrderSat_sound
+  superpositionOrderSat_complete
   extractVenue_superposition_sum
   keyMask_canonical
   keyMask_add
