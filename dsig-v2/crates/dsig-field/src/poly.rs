@@ -140,11 +140,23 @@ pub fn fold_base(v: &[Fp], r: Ext5) -> Vec<Ext5> {
 /// The multilinear extension of `v` at `point`.
 pub fn mle_eval<F: Field>(v: &[F], point: &[F]) -> F {
     assert_eq!(v.len(), 1 << point.len());
-    let mut cur = v.to_vec();
-    for &r in point {
-        cur = fold(&cur, r);
+    match point.split_first() {
+        None => v[0],
+        Some((&r, rest)) => finish_mle(fold(v, r), rest),
     }
-    cur[0]
+}
+
+// The first fold reads the caller's table directly. Alternate the two largest
+// outputs for the remaining folds, keeping the field's batched fold kernel.
+fn finish_mle<F: Field>(mut src: Vec<F>, point: &[F]) -> F {
+    let Some((&r, rest)) = point.split_first() else { return src[0] };
+    let mut dst = fold(&src, r);
+    for &r in rest {
+        src.truncate(dst.len() / 2);
+        fold_into(&dst, r, &mut src);
+        core::mem::swap(&mut src, &mut dst);
+    }
+    dst[0]
 }
 
 /// The multilinear extension of a base-field `Fp` table at `point`.
@@ -153,11 +165,25 @@ pub fn mle_eval_base(v: &[Fp], point: &[Ext5]) -> Ext5 {
     if point.is_empty() {
         return Ext5::from_base(v[0]);
     }
-    let mut cur = fold_base(v, point[0]);
-    for &r in &point[1..] {
-        cur = fold(&cur, r);
+    if point.len() < 8 {
+        return finish_mle(fold_base(v, point[0]), &point[1..]);
     }
-    cur[0]
+    // Index i = block * lo.len() + j has weight hi[block] * lo[j].
+    // Keep at most 40 KiB of low weights hot, and reduce the five limbs
+    // once per 64 base-field products instead of folding an Ext5 table.
+    let split = point.len().div_ceil(2).clamp(6, 10);
+    let lo = eq_table(&point[..split]);
+    let hi = eq_table(&point[split..]);
+    par::fold_range(
+        hi.len(),
+        FOLD_CHUNK / lo.len(),
+        || Ext5::ZERO,
+        |sum, block| {
+            let row = &v[block * lo.len()..][..lo.len()];
+            sum + hi[block] * crate::ext5::dot_base(&lo, row)
+        },
+        |a, b| a + b,
+    )
 }
 
 /// Evaluate the degree-`< evals.len()` polynomial satisfying `p(domain_node(i)) = evals[i]` at `r`,
@@ -263,6 +289,25 @@ mod tests {
         let fp_pt: Vec<Fp> = (0..4).map(|_| rng.fp()).collect();
         let fp_eq = eq_table(&fp_pt);
         assert_eq!(mle_eval(&base, &fp_pt), base.iter().zip(&fp_eq).map(|(a, b)| *a * *b).sum());
+    }
+
+    #[test]
+    fn mle_buffers_and_base_blocks_match_adjacent_pair_folds() {
+        let mut rng = SplitMix64::new(131);
+        for k in [0, 1, 2, 3, 7, 8, 13, 16] {
+            let base: Vec<_> = (0..1 << k).map(|_| rng.fp()).collect();
+            let values: Vec<_> = base.iter().copied().map(Ext5::from_base).collect();
+            let mut point: Vec<_> = (0..k).map(|_| rng.ext5()).collect();
+            for endpoints in [false, true] {
+                if endpoints && k >= 3 {
+                    point[1] = Ext5::ONE;
+                    point[k - 1] = Ext5::ZERO;
+                }
+                let expected = point.iter().fold(values.clone(), |v, &r| fold(&v, r))[0];
+                assert_eq!(mle_eval(&values, &point), expected);
+                assert_eq!(mle_eval_base(&base, &point), expected);
+            }
+        }
     }
 
     /// Past `EQ_LOW` coordinates the table is the product of two small tables: the same entries
