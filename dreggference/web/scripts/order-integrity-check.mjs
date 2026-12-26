@@ -17,7 +17,7 @@ const server = await createServer({
       if (id === "\0test-embedded") return `
         export const extension = () => undefined;
         export const installEmbedded = ({ network }) => ({
-          keeper: { ofPasskey: async () => undefined, pageLists: () => ({}), remove: async () => {} },
+          keeper: { exists: async () => true, ofPasskey: async () => undefined, pageLists: () => ({}), remove: async () => {} },
           wallet: { features: {
             "standard:events": { on() {} },
             "standard:connect": { connect: async () => ({ accounts: [{ address: "same", publicKey: new Uint8Array(32) }] }) },
@@ -218,6 +218,12 @@ try {
     check("recovery clears retry", !timers.size);
     failSolana = true; await wallet.refresh(); await wallet.disconnect();
     check("disconnect clears retry and view", !timers.size && !wallet.view() && !wallet.me());
+    slow = Promise.withResolvers();
+    switchTo(undefined); switchTo({ vault: "other", sequencer: "A" });
+    const pending = wallet.resume(); await tick();
+    check("new account is waiting on its overview", wallet.me() && !wallet.view());
+    await wallet.disconnect(); slow.resolve(); await pending;
+    check("disconnect discards pending overview", !timers.size && !wallet.me() && !wallet.view() && !wallet.trouble());
     dispose();
     return passed;
   });

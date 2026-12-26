@@ -203,8 +203,10 @@ export function createSession(chain: Chain) {
     if (made && made.at === chain.url() && made.vault !== chain.network()?.vault) { setOpening(false); return; }
     // Lists without their wallet are of somebody who signed out, or whose key the browser dropped: nobody here can go on with them, and the next one is not to read them.
     try {
-      if (!me() && !await connect(true) && keeper && !await keeper.exists() && current === generation && !me()) forget();
+      if (me() || await connect(true) || current !== generation) return;
+      if (keeper && !await keeper.exists() && current === generation && !me()) forget();
     } catch (e) {
+      if (current !== generation) return;
       const kept = await keeper?.exists().catch(() => true);
       if (current === generation) setTrouble(kept ? KEPT + said(e) : said(e));
     } finally { if (current === generation) setOpening(false); }
