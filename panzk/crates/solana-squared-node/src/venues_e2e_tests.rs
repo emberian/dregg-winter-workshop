@@ -101,7 +101,6 @@ fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_ke
     let dealer_addr = n.m().claims[&market_key].dealer.as_ref().unwrap().address;
 
     // 3. A fill moves its claims as its lamports: Alice's leg gives the dealer claims of the first leg. She has none, so the trade is refused, and the dealer has what it had.
-    // A step ledger's account has lamports and one other asset and owes nothing (`step::port_words`), so a dealer issues no claims in one yet, and nobody has any to bring.
     let salt = [0xD1, 0xD2, 0xD3, 1];
     let tx = tx_of(&salt, &[], [alice.at(0), dealer_addr].into_iter());
     let claim = panzk_zkvm::solana_squared::scoring_dealer::dealer_leg_sub_asset(&panzk_zkvm::solana_squared::step::wide(&dealer_addr), 0);
@@ -580,4 +579,316 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     n.act(vec![MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex, receipts: vec![receipt], legacy: opening(false) } }]);
     assert_eq!(n.has(&alice.at(0), NATIVE)[0], had + i128::from(posted));
     assert_eq!(n.has(&at, NATIVE)[0], 0);
+}
+
+fn account_payer(u: &User) -> Payer {
+    Payer::Account { signer_pubkey_hex: u.hex(), signature_hex: String::new() }
+}
+
+fn authorize(n: &Net, u: &User, mut of: Act) -> MarketAct {
+    let q = quote(&n.member, &n.state, &MarketQuote::BearerTrade { of: Box::new(of.clone()) }).unwrap();
+    let msg = hex::decode(q["message_hex"].as_str().unwrap()).unwrap();
+    let payer = match &mut of {
+        Act::DealerTrade { payer, .. } | Act::AutopoieticVenue { payer, .. } => payer,
+        _ => unreachable!(),
+    };
+    let Payer::Account { signature_hex, .. } = payer else { unreachable!() };
+    *signature_hex = u.sign(&msg);
+    MarketAct::Claims { of }
+}
+
+fn balance(l: &Ledger, home: Root, kind: u64, owner: Root) -> i64 {
+    panzk_zkvm::solana_squared::step::OwingPort { home, kind, owner }.balance(l).unwrap()
+}
+
+#[test]
+fn normalized_spline_bearers_issue_from_zero_and_return_to_zero() {
+    use panzk_zkvm::solana_squared::step::claims::stripped;
+    let mut n = Net::new();
+    let alice = setup_user(&mut n, 0x25, 30 * SOL, 0);
+    let bob = setup_user(&mut n, 0x26, 30 * SOL, 0);
+    n.sequencer.house = None;
+    n.member.house = None;
+    let (&market, h) = n.m().claims.iter().find(|(_, h)| h.of.name == "A forecast of the price").unwrap();
+    let dealer = h.dealer.as_ref().unwrap();
+    let home = dealer.address;
+    let k = dealer.state.inventory.len();
+    assert!(k >= 3 && dealer.nurbs.is_some());
+    assert_eq!(dealer.state.inventory, vec![0; k]);
+    let mut amounts = vec![0; k];
+    amounts[..3].copy_from_slice(&[1_000_000, 420_000, 75_000]);
+    let trade = |user, receive, deliver, id| Act::DealerTrade {
+        market, receive, deliver, max_cost: None, min_payout: None, salt: [0xD3, id, 0, 0], payer: account_payer(user), fee: FEE,
+    };
+    let buy = authorize(&n, &alice, trade(&alice, vec![0; k], amounts.clone(), 1));
+    let mut altered = buy.clone();
+    if let MarketAct::Claims { of: Act::DealerTrade { deliver, .. } } = &mut altered {
+        deliver[2] += 1;
+    }
+    n.refused(altered);
+    let mut replay = n.state.ledger.clone();
+    let a = n.batch(&[], vec![MempoolAction::Market { act: buy.clone() }]);
+    a.tape.run().unwrap();
+    replay.replay(&a.tape.published()).unwrap();
+    assert_eq!(replay.root(), n.state.ledger.root());
+    for (i, &amount) in amounts.iter().enumerate() {
+        assert_eq!(balance(&replay, home, i as u64, alice.at(0)), amount as i64);
+        assert_eq!(balance(&replay, home, i as u64, home), -(amount as i64));
+    }
+    let d = n.m().claims[&market].dealer.as_ref().unwrap();
+    assert_eq!(d.state.inventory.iter().min(), Some(&0));
+    assert_eq!(n.has(&home, 0)[0] - d.state.cash, 1_000_000);
+    let i = a.proofs.iter().position(|p| matches!(p, Proof::OwingPort(_))).unwrap();
+    let mut wrong = a.proofs.clone();
+    if let Proof::OwingPort(c) = &mut wrong[i] { c.home = bob.at(0); }
+    assert!(stripped(&n.member.world, &n.member.of, a.batch.claims(), &wrong).is_err());
+    let mut missing = a.batch.claims().to_vec();
+    missing.remove(i);
+    let mut proofs = a.proofs.clone();
+    proofs.remove(i);
+    assert!(stripped(&n.member.world, &n.member.of, &missing, &proofs).is_err());
+    n.refused(buy);
+    n.refused(authorize(&n, &bob, trade(&bob, amounts.clone(), vec![0; k], 2)));
+    let sell = authorize(&n, &alice, trade(&alice, amounts, vec![0; k], 3));
+    let a = n.batch(&[], vec![MempoolAction::Market { act: sell }]);
+    a.tape.run().unwrap();
+    for i in 0..k as u64 {
+        assert_eq!(balance(&n.state.ledger, home, i, alice.at(0)), 0);
+        assert_eq!(balance(&n.state.ledger, home, i, home), 0);
+    }
+    let d = n.m().claims[&market].dealer.as_ref().unwrap();
+    assert_eq!(d.state.inventory, vec![0; k]);
+    assert_eq!(n.has(&home, 0)[0], d.state.cash);
+}
+
+#[test]
+fn autopoietic_lp_lock_trade_fee_split_and_burn() {
+    use panzk_zkvm::solana_squared::autopoietic_venue::*;
+    use panzk_zkvm::solana_squared::bounty::KernelTerms;
+    let mut n = Net::new();
+    let lp = setup_user(&mut n, 0x28, 10 * SOL, 100_000);
+    let trader = setup_user(&mut n, 0x29, 10 * SOL, 0);
+    let words = |ns: &[u32]| ns.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let slbc = [b"SLBC".to_vec(), words(&[1, 1, 1, 0, 0, 0, 0, 0])].concat();
+    let slrn = [b"SLRN".to_vec(), words(&[1, 1, 0, 0, 0])].concat();
+    let key = VenueKey {
+        base: n.e().asset, quote: NATIVE, reward: n.e().asset, lot_size: 100, prices: vec![100_000, 120_000, 140_000],
+        kappa_bps: 120, kappa_prime_bps: 80, dealer: None, compile_bps: 1_500, keeper_bps: 500,
+        reserve_floor: 0, epoch_cap: 0, epoch_slots: 1, liquidity: DepthCurve { target: 1, per_slot: 0 },
+        feeds: vec![], keeper: Curve { grace: 1000, per_slot: 0, cap: 0 },
+        kernel: KernelTerms { owner: [0; 32], sponsor: [0; 32], reward: 0, given: 1, weights: Default::default(),
+            max_steps: 8, max_nodes: 64, number: 0 },
+        first_kernel: kernel_digest(&slbc, &slrn), min_shares: 10, start_slot: n.slot(), number: 0,
+    };
+    let home = short(&key.home());
+    let epoch = n.slot();
+    let venue = key.genesis(slbc, slrn).unwrap();
+    let run = |n: &mut Net, u: &User, before, action| {
+        let proof = AutopoieticLeg { key: key.clone(), before, action };
+        let act = authorize(n, u, Act::AutopoieticVenue {
+            leg_hex: hex::encode(proof.to_bytes()), payer: account_payer(u), salt: [0xAA, n.slot(), 1, 2], fee: FEE,
+        });
+        let a = n.batch(&[], vec![MempoolAction::Market { act }]);
+        a.tape.run().unwrap();
+        let v = a.results[0].as_ref().unwrap();
+        AutopoieticLeg::from_bytes(&hex::decode(v["next_leg_hex"].as_str().unwrap()).unwrap()).unwrap().before
+    };
+    let locked = run(&mut n, &lp, venue, AutopoieticMove::LockShieldedLp { shares: 10, open_at: Some(1) });
+    assert_eq!(balance(&n.state.ledger, home, lp_kind(epoch), home), -10);
+    assert_eq!(balance(&n.state.ledger, home, lp_kind(epoch), lp.at(0)), 10);
+    let traded = run(&mut n, &trader, locked, AutopoieticMove::TradeWithFeeSplit { route: Route::Ladder { delta_lots: 2 } });
+    assert!(traded.vault.fee_pot > 0 && traded.gauge.keeper_pot > 0 && traded.gauge.kernel.bounty > 0);
+    assert_eq!(n.has(&trader.at(0), key.base)[1], 200);
+    let closed = run(&mut n, &lp, traded, AutopoieticMove::BurnShieldedLp { epoch, shares: 10 });
+    assert_eq!(closed.vault.depth(), 0);
+    assert_eq!(balance(&n.state.ledger, home, lp_kind(epoch), home), 0);
+    assert_eq!(balance(&n.state.ledger, home, lp_kind(epoch), lp.at(0)), 0);
+    assert_eq!(n.has(&home, key.base)[1], 0);
+}
+
+#[test]
+fn a_dealer_right_moves_into_pool5_and_back_once() {
+    use crate::claims::Bearer;
+    use panzk_zkvm::solana_squared::shielded_amm::{Owned, Shielded, ShieldedKey, owner_of, shield_salt};
+    use panzk_zkvm::solana_squared::step::StepRightsBook;
+    let mut n = Net::new();
+    let user = setup_user(&mut n, 0x32, 8 * SOL, 0);
+    let (&market, d) = n.m().claims.iter().find_map(|(at, h)| Some((at, h.dealer.as_ref()?))).unwrap();
+    let (home, k) = (d.address, d.state.inventory.len());
+    let mut deliver = vec![0; k];
+    deliver[0] = 300_000;
+    let buy = authorize(&n, &user, Act::DealerTrade { market, receive: vec![0; k], deliver, max_cost: None, min_payout: None,
+        payer: account_payer(&user), salt: [0xD3, 4, 1, 0], fee: FEE });
+    n.act(vec![buy]);
+    let asset = panzk_zkvm::solana_squared::scoring_dealer::dealer_leg_sub_asset(&wide(&home), 0);
+    let key = ShieldedKey { asset, pool: wide(&home), slack: [0; 2], floor: 1, epoch_slots: 128, out: None };
+    let first = Shielded::new(key, n.member.inst, [0; 4], 0).commitment();
+    let pool = home_of(&short(&key.digest()), None, &first, 0);
+    let sh = Shielded::new(key, n.member.inst, pool, 0);
+    let qty = 200_000;
+    let note = DrgPool5Note::standard(note_asset(asset), qty, owner_of(&[9; 32], &[8; 32]), [7; 24]);
+    let owned = Owned { note, key: [9; 32], guard: [8; 32] };
+    let route = |n: &Net, deposit: bool, salt: Root| {
+        let at = user.at(0);
+        let (from, to) = if deposit { (at, pool) } else { (pool, at) };
+        let rights = StepRightsBook::transfer(home, 0, from, to, qty).unwrap();
+        let keys: Vec<_> = [from, to].into_iter().chain(rights.keys()).collect();
+        let tx = tx_of(&salt, &[], keys.iter().copied());
+        let v = n.state.ledger.get(&at).unwrap().as_vk().unwrap();
+        let claim = Claim::Leg { tx, key: at, before: short(&v.commitment), commitment: short(&v.commitment),
+            moves: Moves::lamports(-(FEE as i64)), slot: n.slot(), nonce: v.nonce, vk: short(&v.vk) };
+        let signature_hex = user.sign(&rights.message(&n.member.inst, &claim).unwrap());
+        (tx, Opening { exits: vec![], keys }, Bearer::Account { signer_pubkey_hex: user.hex(), signature_hex })
+    };
+    let pool_leg = |made: &panzk_zkvm::solana_squared::shielded_amm::Made| Bearer::Pool {
+        address: pool, commitment: made.after.commitment(),
+        proof_hex: hex::encode(crate::wire::encode_claim_proof(&Proof::Shielded(Box::new(made.leg.clone()))).unwrap()),
+    };
+    let salt = shield_salt(&[note], 0);
+    let (_, opening, from) = route(&n, true, salt);
+    let made = sh.shield(vec![note], 0, opening, n.slot()).unwrap();
+    n.act(vec![MarketAct::Claims { of: Act::BearerTransfer { home, kind: 0, from, to: pool_leg(&made), amount: qty, salt, fee: FEE } }]);
+    assert_eq!(balance(&n.state.ledger, home, 0, pool), 200_000);
+    assert_eq!(balance(&n.state.ledger, home, 0, user.at(0)), 100_000);
+    assert_eq!(balance(&n.state.ledger, home, 0, home), -300_000);
+    let salt = [71, 11, 9, 12];
+    let (tx, opening, to) = route(&n, false, salt);
+    let spend = made.after.pay_right(&owned, qty, &tx, [2; 24], n.member.of.profile, [5; 32]).unwrap();
+    let paid = made.after.paid_right(spend, qty, salt, opening, n.slot()).unwrap();
+    let withdraw = MarketAct::Claims { of: Act::BearerTransfer { home, kind: 0, from: pool_leg(&paid), to, amount: qty, salt, fee: FEE } };
+    n.act(vec![withdraw.clone()]);
+    assert_eq!(balance(&n.state.ledger, home, 0, pool), 0);
+    assert_eq!(balance(&n.state.ledger, home, 0, user.at(0)), 300_000);
+    n.refused(withdraw);
+}
+
+#[test]
+fn bearer_bin_and_whole_cover_round_trip_under_both_ledger_forms() {
+    use panzk_zkvm::solana_squared::{Action, Delta, Exec, Leg, Rules, State as Kernel, VkAccount, evidence, step};
+    use panzk_zkvm::solana_squared::dark_ladder::{EntrySide, bin_sub_asset_kind};
+    use panzk_zkvm::solana_squared::scoring_dealer::derive_drg_right_sub_asset;
+    use panzk_zkvm::solana_squared::step::claims::stripped;
+    use panzk_zkvm::sbpf_zk_exec::cpi::{Programs, Reserved, RENT};
+    use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
+
+    let n = Net::new();
+    let chain = evidence::Chain {
+        id: [1; 50], assets: Default::default(), bridged: Default::default(), profile: n.member.of.profile,
+        programs: Programs { deployed: vec![], token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: RENT },
+    };
+    let user = User(SigningKey::from_bytes(&[0x37; 32]));
+    let desc = VkDesc::Signer(user.pk());
+    let owner = user.at(0);
+    let user_vk = |vk, cash| VkAccount { vk, commitment: wide(&PLAIN), nonce: 0, floor: None, port: vec![(NATIVE, cash), (7, 50)] };
+    let both = |vk, first, kind, steps: [(Proof, [u8; 50], i64, i64); 2]| {
+        let at = home_of(&short(&vk), None, &short(&first), 0);
+        let home = evidence::home(&vk, None, &first, 0);
+        let mut world = evidence::World::default();
+        let asset = world.register_sub_asset(&chain, home, kind).unwrap();
+        assert_eq!(asset, derive_drg_right_sub_asset(&home, kind));
+        let verifier = evidence::Verifier::new(&world, &chain);
+        let rules = Rules {
+            bridged: &|a| chain.is_bridged(a), asset_of: &|k| chain.asset_of(k), first: 0, deposits: &[],
+            empty: chain.empty_account(), place: None, names: &|_| Some(vec![wide(&owner), home]),
+            handover_tx: &|_, _, _| unreachable!(), home: &evidence::home,
+        };
+        let mut state = Kernel::default().apply(&rules, &verifier, &Action::Register(vk)).unwrap();
+        state = state.apply(&rules, &verifier, &Action::Create { vk, floor: None, commitment: first, number: 0, admission: None }).unwrap();
+        state.accounts.put(wide(&owner), Account::Vk(user_vk(desc.digest(), 1000))).unwrap();
+        let genesis = Ledger::genesis(vec![(owner, Account::Vk(user_vk(wide(&vk_of(&desc)), 0)))], &[short(&vk)]).unwrap();
+        let mut b = step::Batch::new(n.member.inst, &genesis);
+        b.deposit(owner, 1000).unwrap();
+        assert_eq!(b.create(short(&vk), None, short(&first), 0).unwrap(), at);
+        let mut proofs = vec![];
+        for (i, (proof, after, cash, tokens)) in steps.into_iter().enumerate() {
+            let units = if i == 0 { 1 } else { -1 };
+            let mut rights = step::StepRightsBook::default();
+            rights.issue(at, kind, owner, units).unwrap();
+            let leg = |key, commitment, sign: i64| StepLeg { key, commitment, auth: Auth::Claimed, moves: Moves {
+                lamports: sign * cash, asset: if tokens == 0 { NATIVE } else { 7 }, amount: sign * tokens,
+            }};
+            let salt = [30, i as u64, 1, 2];
+            let tx = Transaction { salt, legs: vec![leg(owner, PLAIN, -1), leg(at, short(&after), 1)], ..Default::default() };
+            let cells = b.transaction_with_rights(&tx, &rights).unwrap();
+            let msg = rights.message(&n.member.inst, &b.claims()[proofs.len()]).unwrap();
+            proofs.push(Proof::Signed { desc: desc.clone(), signature: user.0.sign(&msg).to_bytes() });
+            proofs.push(proof.clone());
+            proofs.extend(cells);
+            assert_eq!(balance(b.ledger(), at, kind, owner), 1 - i as i64);
+            assert_eq!(balance(b.ledger(), at, kind, at), i as i64 - 1);
+
+            let deltas = |sign: i64| [(NATIVE, cash), (7, tokens), (asset, -units)].into_iter()
+                .filter(|(_, d)| *d != 0).map(|(asset, n)| Delta { asset, delta: n * sign }).collect();
+            let tx = wide(&salt);
+            let mut pay = Leg { key: wide(&owner), commitment: wide(&PLAIN), deltas: deltas(-1), proof: proof.clone(), skip: 0 };
+            let account = state.accounts.get(&pay.key).unwrap().unwrap().as_vk().unwrap();
+            let signature = user.0.sign(&account.states(tx, state.slot, &pay).digest()).to_bytes();
+            pay.proof = Proof::Signed { desc: desc.clone(), signature };
+            let issue = Leg { key: home, commitment: after, deltas: deltas(1), proof, skip: 0 };
+            state = state.apply(&rules, &verifier, &Action::Exec(Exec { tx, writes: vec![], evidence: None,
+                legs: vec![pay, issue], exits: vec![], fee: 0 })).unwrap();
+            for (k, expected) in [(wide(&owner), 1 - i as i128), (home, i as i128 - 1)] {
+                assert_eq!(net(&state.accounts.get(&k).unwrap().unwrap().holds(), asset), expected);
+            }
+        }
+        b.proving_tape().run().unwrap();
+        stripped(&n.member.world, &n.member.of, b.claims(), &proofs).unwrap();
+    };
+
+    let cover = evidence::PolytopeEscrow { cover: [87; 4], posted: 125 };
+    let fund = Proof::PolytopeCover(cover);
+    both(cover.bearer_vk(), wide(&cover.commitment()), step::bearer_venues::COVER_KIND, [
+        (fund.clone(), wide(&cover.bearer_state(1).unwrap()), 125, 0),
+        (fund, wide(&cover.bearer_state(2).unwrap()), -125, 0),
+    ]);
+    let key = DarkLadderKey { asset: 7, lot_size: 5, number: 9 };
+    let kind = bin_sub_asset_kind(1, EntrySide::Base);
+    let label = DarkLadderLeg::bin_label(kind);
+    let empty = DarkLadderVault::new(vec![], 0).unwrap();
+    let post = DarkLadderLeg { before: empty.clone(), key, signature: None,
+        action: DarkLadderMove::PostBin { owner: label, price: 50, lots: 3 } };
+    let funded = post.step().unwrap().0;
+    let tap = DarkLadderLeg { before: funded.clone(), key, signature: None,
+        action: DarkLadderMove::TapOut { owner: label, price: None } };
+    let closed = tap.step().unwrap().0;
+    both(key.bearer_vk(), vault_commitment(&empty), kind, [
+        (Proof::DarkLadder(Box::new(post)), vault_commitment(&funded), 0, 15),
+        (Proof::DarkLadder(Box::new(tap)), vault_commitment(&closed), 0, -15),
+    ]);
+}
+
+#[test]
+fn cell_registration_and_insufficient_funds_roll_back_atomically() {
+    use panzk_zkvm::solana_squared::step::{Batch, OwingPort, StepRightsBook, account};
+    let (home, holder) = ([13; 4], [19; 4]);
+    let vk = [21; 4];
+    let leg = |key| StepLeg { key, commitment: PLAIN, moves: Moves::default(), auth: Auth::Claimed };
+    let t = Transaction { legs: vec![leg(holder), leg(home)], ..Default::default() };
+    let cell = OwingPort { home, kind: 3, owner: holder };
+    let genesis = |reg: &[Root]| Ledger::genesis(vec![(home, account(&vk, &PLAIN)), (holder, account(&vk, &PLAIN))], reg).unwrap();
+    let mut rights = StepRightsBook::default();
+    rights.issue(home, 3, holder, 11).unwrap();
+    let refuse = |l: Ledger, t: &Transaction, r: &StepRightsBook| {
+        let mut b = Batch::new([4; 4], &l);
+        let before = b.proving_tape();
+        assert!(b.transaction_with_rights(t, r).is_err());
+        assert_eq!(before, b.proving_tape());
+    };
+    let mut occupied = cell.vk();
+    occupied[2] ^= 1;
+    refuse(genesis(&[occupied]), &t, &rights);
+    let mut more = rights.clone();
+    more.0[0].1 += 1;
+    refuse(genesis(&[]), &t, &more);
+    let mut duplicate = rights.clone();
+    duplicate.0.extend_from_slice(&rights.0);
+    refuse(genesis(&[]), &t, &duplicate);
+    let mut foreign = rights.clone();
+    for (opening, _) in &mut foreign.0 { opening.home = [9; 4]; }
+    refuse(genesis(&[]), &t, &foreign);
+    let mut overdraft = t.clone();
+    overdraft.legs[1].moves = Moves { lamports: 0, asset: 7, amount: -1 };
+    refuse(genesis(&[]), &overdraft, &rights);
+    overdraft.legs[1].moves = Moves::lamports(-1);
+    refuse(genesis(&[]), &overdraft, &rights);
 }

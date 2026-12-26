@@ -54,7 +54,7 @@ fn lamport_fee(action: &MempoolAction) -> u64 {
             MarketAct::Claims { of } => match of {
                 Act::Split { fee, .. } | Act::Merge { fee, .. } | Act::Redeem { fee, .. }
                 | Act::Bid { fee, .. } | Act::Take { fee, to: Some(_), .. } | Act::SeedDealer { fee, .. }
-                | Act::DealerTrade { fee, .. } | Act::PolytopeCover { fee, .. } => *fee,
+                | Act::BearerTransfer { fee, .. } | Act::AutopoieticVenue { fee, .. } | Act::DealerTrade { fee, .. } | Act::PolytopeCover { fee, .. } => *fee,
                 _ => 0,
             },
             _ => 0,

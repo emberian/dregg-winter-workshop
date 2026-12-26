@@ -1006,6 +1006,12 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.root(&escrow.cover);
             b.u64(escrow.posted);
         }
+        Proof::OwingPort(cell) => {
+            b.u8(13);
+            b.root(&cell.home);
+            b.u64(cell.kind);
+            b.root(&cell.owner);
+        }
         Proof::AutopoieticVenue(l) => {
             b.u8(10);
             b.bytes(&l.to_bytes());
@@ -1075,6 +1081,9 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::PolytopeSettle(Box::new(panzk_zkvm::solana_squared::polytope_margin::settlement::Release { cover, position }))
         }
         11 => Proof::PolytopeCover(panzk_zkvm::solana_squared::evidence::PolytopeEscrow { cover: r.root()?, posted: r.u64()? }),
+        13 => Proof::OwingPort(Box::new(panzk_zkvm::solana_squared::step::OwingPort {
+            home: r.root()?, kind: r.u64()?, owner: r.root()?,
+        })),
         10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         _ => return None,
     })
@@ -2149,6 +2158,8 @@ pub enum MarketQuote {
     ClaimNotes { address: String },
     /// Live quote from a claims market's keyless Q62 hull `ScoringDealer`.
     ScoringDealer { address: String, receive: Vec<u64>, deliver: Vec<u64> },
+    /// Full next-slot signing payload for a dealer or LP move.
+    BearerTrade { of: Box<claims::Act> },
     /// Live reversible quote from the `DarkLadder` vault for a signed `delta_lots` sweep.
     DarkLadder { delta_lots: i64 },
     /// Quote required cash + source-good `DrgPool5Note` escrow terms for a root-system combinatorial order.
@@ -2208,6 +2219,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
         MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
+        MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),
         MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(m, address, receive, deliver),
         MarketQuote::DarkLadder { delta_lots } => {
             let mut sim = m.dark_ladder.clone();

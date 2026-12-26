@@ -348,6 +348,39 @@ pub struct ScoringDealerLeg {
     pub action: DealerMove,
 }
 
+/// Separate the signed number of whole sets retired from the inventory
+/// change. Each set pays one in every state. A negative minimum therefore
+/// locks that much cash behind the newly issued claims. The Q62 verifier
+/// still runs on nonnegative inventory with a zero coordinate.
+fn normalized(
+    state: &ScoringDealerState, receive: &[u64], deliver: &[u64],
+) -> Result<(Vec<u64>, Vec<u64>, i128), String> {
+    if receive.len() != state.inventory.len() || deliver.len() != receive.len() {
+        return Err("wrong number of dealer legs".into());
+    }
+    let raw: Vec<_> = state.inventory.iter().zip(receive).zip(deliver)
+        .map(|((&n, &r), &d)| i128::from(n) + i128::from(r) - i128::from(d)).collect();
+    let retired = *raw.iter().min().ok_or("empty dealer inventory")?;
+    let (mut take, mut give) = (Vec::new(), Vec::new());
+    for (n, &old) in raw.into_iter().zip(&state.inventory) {
+        let next = u64::try_from(n - retired).map_err(|_| "dealer inventory overflow")?;
+        take.push(next.saturating_sub(old));
+        give.push(old.saturating_sub(next));
+    }
+    Ok((take, give, retired))
+}
+
+/// Quote physical bearer quantities. The debit includes any sets retired
+/// (or, with the opposite sign, the reserve for sets created).
+pub fn quote_bearer_fill(
+    state: &ScoringDealerState, receive: Vec<u64>, deliver: Vec<u64>,
+) -> Result<ScoringDealerFill, String> {
+    let (take, give, retired) = normalized(state, &receive, &deliver)?;
+    let mut fill = state.quote_fill(take, give).map_err(|e| format!("scoring dealer quote refused: {e:?}"))?;
+    fill.debit = fill.debit.checked_add(retired).ok_or("dealer debit overflow")?;
+    Ok(ScoringDealerFill { receive, deliver, ..fill })
+}
+
 impl ScoringDealerLeg {
     /// Apply `action` to `before` and return `(after, lamport_gain_into_dealer)`.
     pub fn step(&self) -> Result<(ScoringDealerState, i128), String> {
@@ -373,9 +406,12 @@ impl ScoringDealerLeg {
             }
             DealerMove::Trade { fill } => {
                 let w_before = hull_lmsr_value(b.b, &b.states, &b.inventory).map_err(|e| format!("{e:?}"))?;
-                let after = b.apply_fill(fill).map_err(|e| format!("scoring dealer refused fill: {e:?}"))?;
+                let (receive, deliver, retired) = normalized(b, &fill.receive, &fill.deliver)?;
+                let debit = fill.debit.checked_sub(retired).ok_or("dealer debit overflow")?;
+                let fill = ScoringDealerFill { receive, deliver, debit, fee: fill.fee };
+                let after = b.apply_fill(&fill).map_err(|e| format!("scoring dealer refused fill: {e:?}"))?;
                 let w_after = hull_lmsr_value(after.b, &after.states, &after.inventory).map_err(|e| format!("{e:?}"))?;
-                let gain = after.cash.checked_sub(b.cash).ok_or("dealer cash delta overflow")?;
+                let gain = after.cash.checked_sub(b.cash).and_then(|n| n.checked_sub(retired)).ok_or("dealer cash delta overflow")?;
                 // Verify the exact 5-conjunct `scoringDealerCircuit_sat_sound` relation over shifted u64 words.
                 let shift = w_before.max(w_after).max(0);
                 let cash_before = u64::try_from(b.cash.checked_add(shift).ok_or("dealer shift")?).map_err(|_| "dealer cash out of u64")?;
@@ -385,7 +421,7 @@ impl ScoringDealerLeg {
                 let (debit_out, cash_in) = if fill.debit >= 0 {
                     (u64::try_from(fill.debit).map_err(|_| "debit out of u64")?, fill.fee)
                 } else {
-                    let abs_d = u64::try_from(-fill.debit).map_err(|_| "debit out of u64")?;
+                    let abs_d = u64::try_from(fill.debit.unsigned_abs()).map_err(|_| "debit out of u64")?;
                     (0, abs_d.checked_add(fill.fee).ok_or("cash_in overflow")?)
                 };
                 let pub_in = ScoringClearPublicInputs {

@@ -36,6 +36,7 @@
 //!
 //! The digests here are 32 bytes; as the engine's 50-byte digests they end in 18 zeros ([`wide`]).
 
+pub mod bearer_venues;
 pub mod child;
 pub mod claims;
 pub mod closed;
@@ -48,6 +49,8 @@ pub mod l1_floor;
 pub mod last_wire;
 pub mod orders;
 mod replay;
+pub mod rights;
+pub use rights::{OwingPort, StepRightsBook};
 pub mod settle;
 pub mod span;
 pub mod stuck;
@@ -140,7 +143,8 @@ fn place(k: &Root) -> u64 {
 
 // --- Records ---
 
-/// Lean `portW`, of balances the program keeps: lamports first, and one other asset at most.
+/// Lean `portW` for the ordinary port. Signed bearer balances are VK
+/// commitments in the same accounts tree (see [`StepRightsBook`]).
 fn port_words(p: &Balances) -> Option<Root> {
     let amount = |n: i128| u64::try_from(n).ok().filter(|n| *n < LIMIT);
     match p[..] {

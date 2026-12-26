@@ -214,10 +214,10 @@ fn check_evidence(chain: &Chain, tx: &Root, slot: u64, fee: u64, items: &[EvItem
     p.verify_as(chain, &SvmStatement { tx: tx_digest(&p.message), slot, before, after, calls, exits, fee }, &|a, marks| step_account_of(a, marks), items.first() == Some(&EvItem::Posted))
 }
 
-fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> Result<(), String> {
+fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof, rights: Option<&super::StepRightsBook>) -> Result<(), String> {
     let ok = match claim {
         Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } => {
-            let st = LegStatement {
+            let mut st = LegStatement {
                 tx: wide(tx),
                 key: wide(key),
                 nonce: *nonce,
@@ -226,6 +226,25 @@ fn check(v: &Verifier<'_>, solana: Option<&Chain>, claim: &Claim, p: &Proof) -> 
                 after: wide(commitment),
                 deltas: deltas_of(moves),
             };
+            if let Some(book) = rights {
+                book.extend(&mut st.deltas)?;
+                match p {
+                    Proof::Signed { desc: super::super::evidence::VkDesc::Signer(pk), signature } => {
+                        let Form::Step(of) = v.form else { return Err("not a step ledger".into()) };
+                        let msg = book.message(&of.instance(), claim).ok_or("a bearer signature")?;
+                        if *vk != vk_of(&super::super::evidence::VkDesc::Signer(*pk))
+                            || !super::super::operator::signed_by(pk, &msg, signature) {
+                            return Err("the bearer's signature".into());
+                        }
+                        v.orders.signs(st.tx, st.key);
+                        return Ok(());
+                    }
+                    Proof::DarkLadder(p) if *vk == short(&p.key.bearer_vk()) => {}
+                    Proof::PolytopeCover(p) if *vk == short(&p.bearer_vk()) => {}
+                    Proof::ScoringDealer(_) | Proof::AutopoieticVenue(_) | Proof::Shielded(_) => {}
+                    _ => return Err("this key does not authorize bearer changes".into()),
+                }
+            }
             v.leg(&wide(vk), &st, p)
         }
         Claim::Consent { vk, key, next, nonce } => {
@@ -265,11 +284,13 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
         }
     }
     let v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
+    let rights = super::rights::checked(solana, claims, proofs)?;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
-            (_, Proof::PolytopeSettle(release)) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
-            _ => check(&v, solana, c, p),
+            (_, Proof::PolytopeSettle(release)) if !rights.contains_key(&i) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
+            (_, Proof::OwingPort(_)) => Ok(()),
+            _ => check(&v, solana, c, p, rights.get(&i)),
         };
         if let Err(e) = shown && !checked::pending() {
             return Err(format!("claim {i}: {e}"));

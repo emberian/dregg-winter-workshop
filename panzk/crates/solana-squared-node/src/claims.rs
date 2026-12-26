@@ -25,10 +25,12 @@ use dsig_solana_wire::ledger_run::Crossing;
 use panzk_unimodular_clearing::account::{Deposit, Resolution, Stage};
 use panzk_unimodular_clearing::bind::Terms as Opened;
 use panzk_unimodular_clearing::ticket::{self, Ticket};
+use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove, lp_kind, lp_sub_asset};
+use panzk_zkvm::solana_squared::step::{Moves, StepRightsBook, claims::Claim};
 use panzk_zkvm::solana_squared::evidence::{PolytopeEscrow, Proof, VkDesc};
 use panzk_zkvm::solana_squared::bounty::{Contract, Terms as ContractTerms};
 use panzk_zkvm::solana_squared::canonical_markets;
-use panzk_zkvm::solana_squared::market_evidence::Shown;
+use panzk_zkvm::solana_squared::market_evidence::{Seen, Shown};
 use panzk_zkvm::solana_squared::market_rule::Feed;
 use panzk_zkvm::solana_squared::partition_hall::{self, take_salt};
 use panzk_zkvm::solana_squared::partition_market::{Basis, HallTerms, Market, MarketKey, Move, Outcome, Payout, Redeemed, To, spend_salt, split_salt};
@@ -36,7 +38,7 @@ use panzk_zkvm::solana_squared::polytope_margin::{self, PolytopeMarginCert, Sett
 use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Plan, Position, Release};
 use panzk_zkvm::solana_squared::portfolio::{self, BandsCoverProof, CoverProof, Part};
 use panzk_zkvm::solana_squared::scoring_dealer::{
-    DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment,
+    DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment, quote_bearer_fill,
     even_failure_state_q62, identity_states_q62, nurbs_states_q62, prices_of, project_and_certify_hull_prices,
     read_dealer_state, subsidy_of, write_dealer_state, Q62_ONE,
 };
@@ -632,7 +634,6 @@ fn settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy:
 }
 
 pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>) -> Result<Value, String> {
-    use panzk_zkvm::solana_squared::step::{Moves, claims::Claim};
     let (_, _, plan) = settlement(env, m, ledger, escrow_hex, legacy)?;
     let slot = ledger.slot.checked_add(1).ok_or("slot overflow")?;
     let tx = plan.tx();
@@ -794,6 +795,183 @@ pub fn read(inst: &Root, pool: Root, pins: &Pins, r: &mut BinReader<'_>) -> Opti
 
 // --- Actions ---
 
+/// The two ordinary legs carry cash and at most one fungible reserve.
+/// All bearer differences live in the same transaction as those legs.
+struct BearerTrade {
+    home: Root,
+    holder: Root,
+    after: Root,
+    moved: Moves,
+    rights: StepRightsBook,
+}
+
+impl BearerTrade {
+    fn dealer(d: &ScoringDealerVault, holder: Root, receive: &[u64], deliver: &[u64]) -> Result<(Self, ScoringDealerLeg, ScoringDealerState), String> {
+        let fill = quote_bearer_fill(&d.state, receive.to_vec(), deliver.to_vec())?;
+        let proof = ScoringDealerLeg { key: d.key, before: d.state.clone(), action: DealerMove::Trade { fill } };
+        let (after, gain) = proof.step()?;
+        let mut rights = StepRightsBook::default();
+        for (kind, (&r, &g)) in receive.iter().zip(deliver).enumerate() {
+            rights.issue(d.address, kind as u64, holder, signed(g)? - signed(r)?).map_err(why)?;
+        }
+        let moved = Moves::lamports(signed_delta(gain)?);
+        Ok((Self { home: d.address, holder, after: short(&dealer_commitment(&after)), moved, rights }, proof, after))
+    }
+
+    fn venue(env: &Env, seen: &Seen, ledger: &Ledger, slot: u64, holder: Root, leg_hex: &str) -> Result<(Self, AutopoieticLeg, AutopoieticLeg), String> {
+        let proof = AutopoieticLeg::from_bytes(&unhex("a venue leg", leg_hex)?).ok_or("invalid venue leg")?;
+        let key = &proof.key;
+        if !key.sound() {
+            return Err("invalid venue terms".into());
+        }
+        let home = short(&key.home());
+        let before = short(&proof.before.commitment());
+        match ledger.get(&home).and_then(Account::as_vk) {
+            Some(v) if v.commitment == wide(&before) && v.vk == wide(&short(&key.digest())) => {}
+            Some(_) => return Err("stale venue opening".into()),
+            None => {
+                let k = &proof.before.gauge.kernel;
+                if key.genesis(k.slbc.clone(), k.slrn.clone())? != proof.before {
+                    return Err("a new venue must begin empty".into());
+                }
+            }
+        }
+        let mut rights = StepRightsBook::default();
+        let lp = match &proof.action {
+            AutopoieticMove::LockShieldedLp { shares, .. } => Some((slot / key.epoch_slots, signed(*shares)?)),
+            AutopoieticMove::BurnShieldedLp { epoch, shares } => Some((*epoch, -signed(*shares)?)),
+            AutopoieticMove::TradeWithFeeSplit { .. } | AutopoieticMove::Endow { .. }
+            | AutopoieticMove::ClaimRelayerBounty { .. } => None,
+            _ => return Err("unsupported venue action".into()),
+        };
+        let done = proof.before.step(key, slot, &proof.action, &env.inst, seen)?;
+        let share = if let Some((epoch, n)) = lp {
+            rights.issue(home, lp_kind(epoch), holder, n).map_err(why)?;
+            Some(lp_sub_asset(&wide(&home), epoch))
+        } else { None };
+        let mut moved = Moves::lamports(signed_delta(net(&done.moved, NATIVE))?);
+        for &(a, n) in &done.moved {
+            if n == 0 || a == NATIVE || Some(a) == share {
+                continue;
+            }
+            if moved.asset != NATIVE {
+                return Err("a venue move needs more than one ordinary token reserve".into());
+            }
+            moved.asset = a;
+            moved.amount = signed_delta(n)?;
+        }
+        let after = short(&done.after.commitment());
+        let next = AutopoieticLeg { key: key.clone(), before: done.after, action: AutopoieticMove::TickGauge };
+        Ok((Self { home, holder, after, moved, rights }, proof, next))
+    }
+
+    fn transaction(&self, com: Root, salt: Root, fee: u64) -> Result<Transaction, String> {
+        let cash = signed_delta(-i128::from(self.moved.lamports) - i128::from(fee))?;
+        let legs = vec![
+            leg(self.holder, com, cash, (self.moved.asset, -self.moved.amount), Auth::Claimed),
+            leg(self.home, self.after, self.moved.lamports, (self.moved.asset, self.moved.amount), Auth::Claimed),
+        ];
+        Ok(Transaction { salt, legs, fee, ..Transaction::default() })
+    }
+
+    fn execute(&self, work: &mut Work, com: Root, salt: Root, fee: u64, paid: Proof, venue: Proof) -> Result<(), String> {
+        let (tx, cells) = work.batch.prepare_rights(&self.transaction(com, salt, fee)?, &self.rights).map_err(why)?;
+        let mut proofs = vec![paid, venue];
+        proofs.extend(cells);
+        work.run(&tx, proofs)
+    }
+}
+
+fn signed_delta(n: i128) -> Result<i64, String> {
+    i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("venue delta out of range".into())
+}
+
+/// Quote the next slot's exact signed payload, including all bearer changes.
+/// The signature field in the supplied action can be empty.
+pub fn quote_bearer(env: &Env, m: &Markets, ledger: &Ledger, act: &Act) -> Result<Value, String> {
+    let slot = ledger.slot.checked_add(1).ok_or("slot overflow")?;
+    let (trade, salt, fee) = match act {
+        Act::DealerTrade { market, receive, deliver, payer, salt, fee, .. } => {
+            let d = m.claims.get(market).and_then(|h| h.dealer.as_ref()).ok_or("no dealer here")?;
+            (BearerTrade::dealer(d, payer.account(env)?, receive, deliver)?.0, *salt, *fee)
+        }
+        Act::AutopoieticVenue { leg_hex, payer, salt, fee } => {
+            let mut watched = m.watched.clone();
+            watched.follow(ledger, None)?;
+            let mut seen = Seen::default();
+            seen.ledgers.insert(env.inst, watched.0);
+            m.chains.seen(&mut seen);
+            (BearerTrade::venue(env, &seen, ledger, slot, payer.account(env)?, leg_hex)?.0, *salt, *fee)
+        }
+        _ => return Err("expected a bearer trade".into()),
+    };
+    let holder = trade.holder;
+    let v = vk_account(ledger, &holder)?;
+    let before = narrow(&v.commitment).ok_or("a commitment")?;
+    let t = trade.transaction(before, salt, fee)?;
+    let tx = tx_of(&salt, &[], [holder, trade.home].into_iter().chain(trade.rights.keys()));
+    let moves = t.legs[0].moves;
+    let claim = Claim::Leg { tx, key: holder, commitment: before, moves, before, vk: short(&v.vk), nonce: v.nonce, slot };
+    let msg = trade.rights.message(&env.inst, &claim).ok_or("a signing message")?;
+    let mut holdings = Vec::new();
+    for (cell, delta) in &trade.rights.0 {
+        if cell.owner == holder {
+            holdings.push(json!({ "asset": dec(cell.asset()), "kind": dec(cell.kind), "change": delta.to_string(),
+                "balance": cell.balance(ledger).map_err(why)?.to_string() }));
+        }
+    }
+    Ok(json!({ "message_hex": hex::encode(msg), "slot": dec(slot), "tx": hex::encode(address_of(&tx)),
+        "holder": hex::encode(address_of(&holder)), "home": hex::encode(address_of(&trade.home)),
+        "lamports": moves.lamports.to_string(), "asset": dec(moves.asset), "amount": moves.amount.to_string(), "rights": holdings }))
+}
+
+/// A holder of a right, either an account or a pool with a verified
+/// DRGPOOL5 shield or spend. The latter supplies its new state opening.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bearer {
+    Account { signer_pubkey_hex: String, signature_hex: String },
+    Pool { address: Root, commitment: Root, proof_hex: String },
+}
+
+impl Bearer {
+    fn key(&self) -> Result<Root, String> {
+        match self {
+            Self::Account { signer_pubkey_hex, .. } => Ok(crate::markets::holding(&decode_hex_exact("signer", signer_pubkey_hex)?, 0)),
+            Self::Pool { address, .. } => Ok(*address),
+        }
+    }
+
+    fn authorize(&self, work: &mut Work, receive: bool, asset: u64) -> Result<(Root, Proof), String> {
+        let at = self.key()?;
+        match self {
+            Self::Account { signer_pubkey_hex, signature_hex } => {
+                let com = narrow(&vk_account(work.batch.ledger(), &at)?.commitment).ok_or("a commitment")?;
+                Ok((com, Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer", signer_pubkey_hex)?),
+                    signature: decode_hex_exact("a signature", signature_hex)? }))
+            }
+            Self::Pool { commitment, proof_hex, .. } => {
+                use panzk_zkvm::solana_squared::shielded_amm::{Op, Shielded};
+                let wire = unhex("shielded proof", proof_hex)?;
+                if wire.first() != Some(&5) { return Err("expected a shielded leg".into()); }
+                let Some(Proof::Shielded(p)) = crate::wire::decode_claim_proof(&wire) else { return Err("invalid shielded leg".into()) };
+                if p.key.asset != asset || p.key.epoch_slots == 0 ||
+                    !matches!((receive, &p.op), (true, Op::Shield { .. }) | (false, Op::Pay { .. })) {
+                    return Err("wrong pool asset or operation".into());
+                }
+                if work.batch.ledger().get(&at).and_then(Account::as_vk).is_none() {
+                    let vk = short(&p.key.digest());
+                    let first = Shielded::new(p.key, *work.batch.instance(), at, 0).commitment();
+                    if !receive || home_of(&vk, None, &first, 0) != at { return Err("another pool home".into()); }
+                    work.register(vk);
+                    work.batch.create(vk, None, first, 0).map_err(why)?;
+                }
+                Ok((*commitment, Proof::Shielded(p)))
+            }
+        }
+    }
+}
+
 /// Whose lamports pay for a split.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -879,6 +1057,12 @@ pub enum Act {
         payer: Payer,
         fee: u64,
     },
+    /// Transfer bearer units, including to or from a shielded account.
+    /// The account side pays the fee on a withdrawal from notes.
+    BearerTransfer { home: Root, kind: u64, from: Bearer, to: Bearer, amount: u64, salt: Root, fee: u64 },
+    /// Canonical AutopoieticLeg bytes, including the current venue opening.
+    /// The first lock creates the venue at its deterministic home.
+    AutopoieticVenue { leg_hex: String, salt: Root, payer: Payer, fee: u64 },
     /// Verify and register a cross-market `PolytopeMarginCert` (+ optional `bands4.slbc` ZK proof) as accepted
     /// cross-market collateral cover alongside separable `cover[m]`.
     PolytopeCover {
@@ -934,6 +1118,7 @@ impl Taker {
 /// Every account of its owner that an act moves.
 pub fn touches(a: &Act) -> Vec<Root> {
     let signer = match a {
+        Act::BearerTransfer { from, to, .. } => return [from, to].into_iter().filter_map(|x| x.key().ok()).collect(),
         Act::PolytopeSettle { escrow_hex, receipts, .. } => {
             return decode_hex_exact("", escrow_hex).map(|k| key_of(&k)).into_iter().chain(
                 receipts.iter().filter_map(|r| decode_hex_exact("", &r.signer_pubkey_hex).ok().map(|pk| crate::markets::holding(&pk, 0)))
@@ -945,6 +1130,7 @@ pub fn touches(a: &Act) -> Vec<Root> {
         | Act::Bid { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
         | Act::Take { to: Some(Taker::Account { signer_pubkey_hex: s, .. }), .. }
         | Act::SeedDealer { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
+        | Act::AutopoieticVenue { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
         | Act::DealerTrade { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
         | Act::PolytopeCover { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. } => s,
         _ => return vec![],
@@ -1084,6 +1270,36 @@ impl Work {
             Act::SeedDealer { market, config, salt, payer, fee } => {
                 return self.seed_dealer(env, m, *market, config, *salt, payer, *fee);
             }
+            Act::BearerTransfer { home, kind, from, to, amount, salt, fee } => {
+                let (a, b) = (from.key()?, to.key()?);
+                let rights = StepRightsBook::transfer(*home, *kind, a, b, *amount).map_err(why)?;
+                let asset = rights.0[0].0.asset();
+                let (ca, pa) = from.authorize(self, false, asset)?;
+                let (cb, pb) = to.authorize(self, true, asset)?;
+                let (fa, fb) = if matches!(from, Bearer::Pool { .. }) { (0, signed(*fee)?) } else { (signed(*fee)?, 0) };
+                let legs = vec![leg(a, ca, -fa, (NATIVE, 0), Auth::Claimed), leg(b, cb, -fb, (NATIVE, 0), Auth::Claimed)];
+                let t = Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() };
+                let (tx, cells) = self.batch.prepare_rights(&t, &rights).map_err(why)?;
+                self.run(&tx, [pa, pb].into_iter().chain(cells).collect())?;
+                return Ok(json!({ "asset": dec(asset), "amount": dec(*amount) }));
+            }
+            Act::AutopoieticVenue { leg_hex, salt, payer, fee } => {
+                let from = payer.account(env)?;
+                let (trade, proof, next) = BearerTrade::venue(env, &env.world.seen, self.batch.ledger(), self.slot(), from, leg_hex)?;
+                let Payer::Account { signer_pubkey_hex, signature_hex } = payer else { return Err("an LP trade needs its holder account".into()) };
+                if self.batch.ledger().get(&trade.home).and_then(Account::as_vk).is_none() {
+                    let vk = short(&proof.key.digest());
+                    self.register(vk);
+                    let created = self.batch.create(vk, None, short(&proof.before.commitment()), 0).map_err(why)?;
+                    if created != trade.home { return Err("another venue home".into()); }
+                }
+                let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
+                let paid = Proof::Signed { desc: VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
+                    signature: decode_hex_exact("a signature", signature_hex)? };
+                trade.execute(self, com, *salt, *fee, paid, Proof::AutopoieticVenue(Box::new(proof)))?;
+                return Ok(json!({ "home": hex::encode(address_of(&trade.home)), "next_leg_hex": hex::encode(next.to_bytes()),
+                    "depth": dec(next.before.vault.depth()), "feePot": dec(next.before.vault.fee_pot) }));
+            }
             Act::DealerTrade { market, receive, deliver, max_cost, min_payout, salt, payer, fee } => {
                 return self.dealer_trade(env, m, *market, receive, deliver, *max_cost, *min_payout, *salt, payer, *fee);
             }
@@ -1101,6 +1317,8 @@ impl Work {
             | Act::Follow { .. }
             | Act::Show { .. }
             | Act::SeedDealer { .. }
+            | Act::BearerTransfer { .. }
+            | Act::AutopoieticVenue { .. }
             | Act::DealerTrade { .. }
             | Act::PolytopeCover { .. }
             | Act::PolytopeSettle { .. }
@@ -1230,11 +1448,12 @@ impl Work {
             return Err("the market already has an outcome".into());
         }
         let d = h.dealer.as_mut().ok_or("this market has no keyless scoring dealer")?;
-        let fill = d.state.quote_fill(receive.to_vec(), deliver.to_vec()).map_err(|e| format!("scoring dealer quote refused: {e:?}"))?;
-        let leg_proof = ScoringDealerLeg { key: d.key, before: d.state.clone(), action: DealerMove::Trade { fill: fill.clone() } };
-        let (after, gain) = leg_proof.step()?;
-        let gain_i64 = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("dealer cash delta out of range")?;
-        let trader_lamports = (-gain_i64).checked_sub(signed(fee)?).ok_or("an amount")?;
+        let from = payer.account(env)?;
+        let (trade, leg_proof, after) = BearerTrade::dealer(d, from, receive, deliver)?;
+        let DealerMove::Trade { fill } = &leg_proof.action else { unreachable!() };
+        let (fee_collected, debit) = (fill.fee, fill.debit);
+        let gain = trade.moved.lamports;
+        let trader_lamports = signed_delta(-i128::from(gain) - i128::from(fee))?;
         if gain > 0 {
             let cost = gain as u64;
             if max_cost.is_some_and(|cap| cost > cap) {
@@ -1246,14 +1465,7 @@ impl Work {
                 return Err(format!("dealer payout {payout} below min_payout"));
             }
         }
-        // A leg moves lamports and one other asset.
-        let claim = match leg_proof.claims_moved(&wide(&d.address))[..] {
-            [] => (NATIVE, 0),
-            [(a, n)] => (a, i64::try_from(n).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?),
-            _ => return Err("a trade of more than one claim at once".into()),
-        };
-        let from = payer.account(env)?;
-        let opening = Opening { exits: vec![], keys: vec![from, d.address] };
+        let opening = Opening { exits: vec![], keys: [from, d.address].into_iter().chain(trade.rights.keys()).collect() };
         let (com, paid) = match payer {
             Payer::Account { signer_pubkey_hex, signature_hex } => {
                 let com = narrow(&vk_account(self.batch.ledger(), &from)?.commitment).ok_or("a commitment")?;
@@ -1267,19 +1479,14 @@ impl Work {
                 self.from_note(env, x, out, salt, opening)?
             }
         };
-        let legs = vec![
-            leg(from, com, trader_lamports, (claim.0, -claim.1), Auth::Claimed),
-            leg(d.address, short(&dealer_commitment(&after)), gain_i64, claim, Auth::Claimed),
-        ];
-        let proofs = vec![paid, Proof::ScoringDealer(Box::new(leg_proof))];
-        self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
+        trade.execute(self, com, salt, fee, paid, Proof::ScoringDealer(Box::new(leg_proof)))?;
         d.state = after;
         d.trades = d.trades.saturating_add(1);
-        d.fees_collected = d.fees_collected.saturating_add(fill.fee);
+        d.fees_collected = d.fees_collected.saturating_add(fee_collected);
         Ok(json!({
             "dealer": hex::encode(address_of(&d.address)),
-            "debit": fill.debit.to_string(),
-            "fee": dec(fill.fee),
+            "debit": debit.to_string(),
+            "fee": dec(fee_collected),
             "netLamportsIntoDealer": gain.to_string(),
             "potential": d.state.potential().unwrap_or(0).to_string(),
             "inventory": numbers(&d.state.inventory),
@@ -1707,9 +1914,8 @@ pub fn endpoint_view(env: &Env, m: &Markets, slot: u64) -> Value {
 pub fn quote_dealer(m: &Markets, address: &str, receive: &[u64], deliver: &[u64]) -> Result<Value, String> {
     let h = m.claims.get(&key_of(&decode_hex_exact("a market", address)?)).ok_or("no such market")?;
     let d = h.dealer.as_ref().ok_or("this market has no keyless scoring dealer")?;
-    let fill = d.state.quote_fill(receive.to_vec(), deliver.to_vec()).map_err(|e| format!("scoring dealer quote refused: {e:?}"))?;
-    let after = d.state.apply_fill(&fill).map_err(|e| format!("scoring dealer apply refused: {e:?}"))?;
-    let gain = after.cash - d.state.cash;
+    let fill = quote_bearer_fill(&d.state, receive.to_vec(), deliver.to_vec())?;
+    let (after, gain) = ScoringDealerLeg { key: d.key, before: d.state.clone(), action: DealerMove::Trade { fill: fill.clone() } }.step()?;
     Ok(json!({
         "dealer": hex::encode(address_of(&d.address)),
         "debit": fill.debit.to_string(),

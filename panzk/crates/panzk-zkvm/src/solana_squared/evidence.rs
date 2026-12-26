@@ -510,6 +510,8 @@ impl PolytopeEscrow {
 
 #[derive(Clone, Debug)]
 pub enum Proof {
+    /// A signed bearer cell, checked together with its owner's leg in step::claims.
+    OwingPort(Box<step::OwingPort>),
     Solana(Box<SolanaProof>),
     /// The authority of `desc` signs: a leg of a signature key, or a handover.
     Signed { desc: VkDesc, signature: [u8; 64] },
@@ -2035,6 +2037,8 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::KernelBounty(p) if self.name(&p.terms.digest()) == *vk => {
                 self.step_ledger().and_then(|_| p.check(&|d| self.name(d), st, &self.usage(vk, st)))
             }
+            Proof::PolytopeCover(p) if self.name(&p.bearer_vk()) == *vk => p.check_bearer(st, matches!(self.form, Form::Step(_))),
+            Proof::DarkLadder(p) if self.name(&p.key.bearer_vk()) == *vk => p.check_bearer(st, matches!(self.form, Form::Step(_))),
             Proof::PolytopeCover(p) if step::wide(&p.vk()) == *vk => self.step_ledger().and_then(|_| p.check(st)),
             Proof::ScoringDealer(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st),
             Proof::DarkLadder(p) if self.name(&p.key.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),

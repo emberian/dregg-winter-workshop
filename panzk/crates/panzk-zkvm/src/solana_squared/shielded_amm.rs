@@ -1528,10 +1528,15 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check_for(scope, out, &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1())?;
+                // The same opening binds a payment in the pool's other asset.
+                // Verify the public asset in the spend, even when the quantity
+                // and transaction happen to agree with a lamport payment.
+                let token = fission::moved(st, key.asset)? == [0, -(out as i64)];
+                let asset = note_asset(if token { key.asset } else { NATIVE });
+                spend.check_of(scope, (&asset, out), &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1())?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
-                [-(out as i64), 0]
+                if token { [0, -(out as i64)] } else { [-(out as i64), 0] }
             }
             Op::Renew { spend, salt } => {
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
@@ -2215,6 +2220,29 @@ impl Shielded {
     /// The payment of `out` lamports to other accounts that the owner proved as `spend`, elsewhere, at `slot`.
     pub fn paid(&self, spend: Spend, out: u64, salt: Root, opening: Opening, slot: u64) -> Result<Made, String> {
         self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, [-i64::try_from(out).map_err(|_| "an amount")?, 0], slot)
+    }
+
+    /// Release bearer units to the other legs of the transaction.
+    pub fn paid_right(&self, spend: Spend, out: u64, salt: Root, opening: Opening, slot: u64) -> Result<Made, String> {
+        if out == 0 || out >= LIMIT || self.key.asset == NATIVE {
+            return Err("invalid bearer payment".into());
+        }
+        self.made(Op::Pay { spend: Box::new(spend), out, salt, opening }, [0, -(out as i64)], slot)
+    }
+
+    /// Prove a payment in this account's bearer asset and keep any change.
+    pub fn pay_right(&self, owned: &Owned, out: u64, tx: &Root, change_salt: [u8; 24], profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
+        let asset = note_asset(self.key.asset);
+        if owned.note.asset_id != asset || self.key.asset == NATIVE || out == 0 || out >= LIMIT {
+            return Err("invalid bearer payment".into());
+        }
+        let left = owned.note.amount.checked_sub(out).ok_or("more than the note has")?;
+        let made = std::array::from_fn(|i| {
+            let mut salt = change_salt;
+            salt[0] ^= i as u8;
+            DrgPool5Note::standard(asset, if i == 0 { left } else { 0 }, owned.note.owner_root, salt)
+        });
+        self.spend(owned, made, out, pay_binding(&self.scope(), tx, out), profile, seed)
     }
 
     /// Prove the payment of `out` lamports of `owned` in the transaction `tx`.
