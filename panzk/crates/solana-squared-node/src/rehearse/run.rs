@@ -264,7 +264,8 @@ fn machines_away(r: &Running<'_>, done: &AtomicBool) -> Vec<Value> {
     let (mut away, mut since) = (vec![], BTreeMap::new());
     let told = |e: Result<(), String>| e.unwrap_or_else(|e| r.fails(format!("a machine that did not answer: {e}")));
     while !done.load(Ordering::SeqCst) {
-        for m in &r.p.machines {
+        // This command would not run either on a machine of its own that does not answer.
+        for m in r.p.machines.iter().filter(|m| !m.is_here()) {
             // One that a fault has down is that fault's to bring back.
             let nodes = || m.runs.iter().filter(|n| r.net.urls.contains_key(*n) && !r.down.lock().unwrap_or_else(|e| e.into_inner()).contains(*n)).cloned().collect::<Vec<String>>();
             let there = std::net::TcpStream::connect_timeout(&SocketAddr::new(m.addr, 22), Duration::from_secs(MACHINE_ANSWERS)).is_ok();

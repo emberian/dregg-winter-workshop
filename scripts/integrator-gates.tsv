@@ -572,6 +572,7 @@ samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
 ssq-rehearse	solana-squared-node	lib	-	rehearse::	light	-	--nocapture
+ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1
 watch	solana-squared-node	lib	-	watch::tests	light	-	-
 watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1
 chain-heads	solana-squared-node	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-

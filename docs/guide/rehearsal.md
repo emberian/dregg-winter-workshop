@@ -13,6 +13,12 @@ It makes the network by the steps of a public one: the vault's programs are depl
 * One of them has the Solana tools 4.5.0.
 * Both of Solana's programs are built from the commit of `solana-squared` itself (`cargo build-sbf --arch v3`). Those of another commit may take everything but the one kind of batch that has changed since, and then the network stands at the first of those.
 
+## On one machine
+
+A machine in the plan without `ssh` is the one you give the command on, and needs no `ssh`. Two of them, with a directory each and the addresses `127.0.0.1` and `127.0.0.2`, are two machines to a rehearsal, and one of the two can be cut off. Without `tools` under `[solana]` the L1 is the program's own, which `localnet` has too: the slots at the end pass at once, nothing is deployed, and `solana-squared` has to be built with the feature `litesvm-backend`.
+
+The test `rehearsal::a_network_is_used_broken_and_ended` does this with every new `main`, with [this plan](../../panzk/crates/solana-squared-node/tests/multi_node/rehearsal.toml).
+
 ## The plan
 
 ```toml
@@ -46,6 +52,8 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 
 | Key | Default | |
 |---|---|---|
+| `tools` of `[solana]` | none | The directory of Solana's tools. Without it the L1 is the program's own, and `vault` names its program |
+| `ssh` of a machine | this machine | `<user>@<host>` |
 | `kind` | `one-sequencer` | Or `samasika`, with `producers = [30, 25, 25, 20]`: their stakes. They run as `sequencer`, `producer-1` and so on, each beside its `committee-<i>` |
 | `settled_by` | `proof` | Or `committee` |
 | `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |

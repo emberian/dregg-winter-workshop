@@ -88,6 +88,8 @@ mod names;
 mod outside;
 #[path = "multi_node/producers.rs"]
 mod producers;
+#[path = "multi_node/rehearsal.rs"]
+mod rehearsal;
 #[path = "multi_node/roots.rs"]
 mod roots;
 #[path = "multi_node/studio.rs"]

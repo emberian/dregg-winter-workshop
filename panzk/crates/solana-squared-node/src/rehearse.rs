@@ -25,7 +25,7 @@ use solana_address::Address as Pubkey;
 
 use crate::cli::{KeygenOptions, fresh_secret, generate_cluster_configs};
 use crate::config::{ClusterManifest, L1ExecutionKind, RoleConfig, RoleKind};
-use crate::deploy::{Control, Processes, Start, emit_deployment, plain};
+use crate::deploy::{Control, HERE, Processes, Start, emit_deployment, plain};
 
 mod far;
 mod run;
@@ -164,14 +164,15 @@ fn max_seqs() -> u64 {
     1_024
 }
 
-/// The validator, and the programs that are deployed to it.
+/// The validator, and the programs that are deployed to it. Without `tools` it is `l1-server`, the embedded L1 of a localnet, whose slots pass when they are told to.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Solana {
     /// The machine it runs on, by its name in the plan.
     pub machine: String,
     /// The directory there with `solana-test-validator` and `solana`.
-    pub tools: PathBuf,
+    #[serde(default)]
+    pub tools: Option<PathBuf>,
     /// A file with the features that it is to lack, one on each line, as a cluster lacks them.
     #[serde(default)]
     pub features_off: Option<PathBuf>,
@@ -186,7 +187,8 @@ pub struct Solana {
 #[serde(deny_unknown_fields)]
 pub struct Machine {
     pub name: String,
-    /// `<user>@<host>`, as `ssh` on this machine takes it.
+    /// `<user>@<host>`, as `ssh` on this machine takes it. Without it, it is this machine.
+    #[serde(default = "here")]
     pub ssh: String,
     /// Its address on a network that the machines have to themselves. Everything listens there: the nodes' token goes over it as it is.
     pub addr: std::net::IpAddr,
@@ -207,6 +209,9 @@ pub struct Machine {
 
 fn disk_gb() -> u64 {
     40
+}
+fn here() -> String {
+    format!("me@{HERE}")
 }
 
 /// Whether `what` runs beside the nodes that `keygen` makes: what strangers use, and strangers who go by the front alone.
@@ -285,8 +290,14 @@ impl Plan {
         if distinct.len() != self.machines.len() || hosts.len() != self.machines.len() {
             return Err("two machines of one name, or one directory twice".into());
         }
-        self.machine(&self.solana.machine)?;
-        plain("solana.tools", &self.solana.tools.to_string_lossy(), "/._-")?;
+        let chain = self.machine(&self.solana.machine)?;
+        match &self.solana.tools {
+            Some(t) => plain("solana.tools", &t.to_string_lossy(), "/._-")?,
+            None if !chain.is_here() || self.solana.vault.is_none() || self.solana.features_off.is_some() => {
+                return Err("without solana.tools the L1 is this program's own: it runs on this machine, has every feature, and vault names its program".into());
+            }
+            None => {}
+        }
         for r in self.machines.iter().flat_map(|m| &m.runs).filter(|r| r.starts_with(FOLLOWER) || r.starts_with(OUTSIDE)) {
             if self.on("front").is_none() {
                 return Err(format!("{r} is a stranger and comes by the front, which runs nowhere"));
@@ -398,10 +409,16 @@ const SSH: [&str; 8] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", 
 const MARK: &str = ".rehearsal";
 
 impl Machine {
+    fn is_here(&self) -> bool {
+        self.ssh.ends_with(&format!("@{HERE}"))
+    }
+
     /// What `script` prints there. It is read whole before it runs, and no process has it in its command line.
     fn bytes(&self, script: &str) -> Result<Vec<u8>, String> {
         let said = |what: String| format!("{}: {what}", self.name);
-        let mut c = Command::new("ssh").args(SSH).args([&self.ssh, "bash -s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| said(format!("ssh: {e}")))?;
+        let mut c = if self.is_here() { Command::new("bash") } else { Command::new("ssh") };
+        if self.is_here() { c.arg("-s") } else { c.args(SSH).args([&self.ssh, "bash -s"]) };
+        let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| said(format!("ssh: {e}")))?;
         let sent = c.stdin.take().expect("it was asked for").write_all(read_whole(script).as_bytes());
         let o = c.wait_with_output().map_err(|e| said(format!("ssh: {e}")))?;
         sent.map_err(|e| said(format!("ssh: {e}")))?;
@@ -415,7 +432,8 @@ impl Machine {
     /// Copy files or directories of this machine into the directory `to` there.
     fn put(&self, from: &[&Path], to: &str) -> Result<(), String> {
         self.sh(&format!("umask 077; mkdir -p '{to}'"))?;
-        let o = Command::new("rsync").args(["-r", "--checksum", "--perms", "-e", &format!("ssh {}", SSH.join(" "))]).args(from).arg(format!("{}:{to}/", self.ssh)).output().map_err(|e| format!("rsync: {e}"))?;
+        let to = if self.is_here() { format!("{to}/") } else { format!("{}:{to}/", self.ssh) };
+        let o = Command::new("rsync").args(["-r", "--checksum", "--perms", "-e", &format!("ssh {}", SSH.join(" "))]).args(from).arg(to).output().map_err(|e| format!("rsync: {e}"))?;
         if o.status.success() { Ok(()) } else { Err(format!("{}: rsync: {}", self.name, String::from_utf8_lossy(&o.stderr).trim())) }
     }
 
@@ -571,6 +589,8 @@ fn until(what: &str, within: Duration, mut f: impl FnMut() -> Result<(), String>
 
 const PAYER_LAMPORTS: u64 = 100_000_000_000;
 const FAUCET_LAMPORTS: u64 = 1_000_000_000_000;
+/// What the deployer has on an L1 of this program's own, as the mint of a validator's has more than anybody takes.
+const OWN_LAMPORTS: u64 = 100_000_000_000_000_000;
 
 /// A network that is up: what its nodes and strangers go by, and where each node is.
 struct Net {
@@ -608,9 +628,12 @@ fn up(p: &Plan) -> Result<Net, String> {
     let (deployer, vault, verifier) = (keys.join("deployer.json"), keys.join("vault.json"), keys.join("verifier.json"));
     let mint = Pubkey::new_from_array(solana_key(&deployer)?);
     let programs = Programs { vault: solana_key(&vault)?, verifier: solana_key(&verifier)? };
-    steps.step(&format!("a validator on {}", chain.name), || start_solana(p, chain, binary, &mint, None))?;
+    if p.solana.tools.is_some() {
+        steps.step(&format!("a validator on {}", chain.name), || start_solana(p, chain, binary, &mint, None))?;
+    }
 
     let made = steps.step("the network's keys", || generate_cluster_configs(&p.keygen(&net, &programs)?))?;
+    let (so, check) = (net.join("vault.so"), net.join("verifier.so"));
     steps.step("the vault's programs", || {
         let at = format!("{}/solana", p.root(chain));
         for (named, what) in [(p.solana.vault.as_ref(), "vault"), (Some(&p.solana.verifier), "verifier")] {
@@ -620,18 +643,26 @@ fn up(p: &Plan) -> Result<Net, String> {
                 return Err(format!("{what} = {}: it {e}", f.display()));
             }
         }
-        let so = net.join("vault.so");
         fs::write(&so, crate::vault_program::of(&made.manifest, p.solana.vault.as_deref())?).map_err(|e| format!("{}: {e}", so.display()))?;
-        let check = net.join("verifier.so");
         fs::copy(&p.solana.verifier, &check).map_err(|e| format!("{}: {e}", p.solana.verifier.display()))?;
+        let Some(tools) = &p.solana.tools else { return Ok(String::new()) };
         chain.put(&[&deployer, &vault, &verifier, &so, &check], &at)?;
         chain.sh(&format!(
             "cd '{at}'; for w in vault verifier; do '{0}/solana' -u http://127.0.0.1:{1} -k deployer.json program deploy --program-id $w.json --upgrade-authority deployer.json $w.so; done",
-            p.solana.tools.display(),
+            tools.display(),
             p.port(SOLANA)
         ))
     })?;
-    steps.step("the vault", || crate::bootstrap::bootstrap(&net, &deployer, PAYER_LAMPORTS, FAUCET_LAMPORTS))?;
+    steps.step("the vault", || {
+        if p.solana.tools.is_some() {
+            return crate::bootstrap::bootstrap(&net, &deployer, PAYER_LAMPORTS, FAUCET_LAMPORTS);
+        }
+        start_own(p, chain, binary, &net)?;
+        let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&made.manifest, None, None)?;
+        let faucet = crate::config::load_ed25519_signing_key(made.keys_dir.join("faucet.key"))?.verifying_key().to_bytes();
+        l1.airdrop_rpc(&faucet, FAUCET_LAMPORTS)?;
+        l1.airdrop_rpc(&mint.to_bytes(), OWN_LAMPORTS)
+    })?;
 
     let rollout = out.join("rollout");
     let nodes = steps.step("what each machine is sent", || {
@@ -696,8 +727,8 @@ impl Net {
 
 /// The validator, which this machine alone reaches, and before it what every node asks, on the network that the machines share. With `warp` it goes on from its ledger in that slot.
 fn start_solana(p: &Plan, chain: &Machine, binary: &str, mint: &Pubkey, warp: Option<u64>) -> Result<(), String> {
-    let (root, tools) = (p.root(chain), p.solana.tools.display().to_string());
-    let (dir, far) = (format!("{root}/solana"), format!("{root}/far"));
+    let (root, tools) = (p.root(chain), p.solana.tools.as_ref().ok_or("the plan has no validator")?.display().to_string());
+    let dir = format!("{root}/solana");
     let mut off = String::new();
     if let Some(f) = &p.solana.features_off {
         let text = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
@@ -711,13 +742,44 @@ fn start_solana(p: &Plan, chain: &Machine, binary: &str, mint: &Pubkey, warp: Op
         "{tools}/solana-test-validator --quiet --ledger {dir}/ledger --mint {mint} --bind-address 127.0.0.1 --rpc-port {} --faucet-port {} --gossip-port {} --dynamic-port-range {}-{} --limit-ledger-size 1000000{off}{warp}",
         p.port(SOLANA), p.port(AIRDROP), p.port(GOSSIP), p.port(DYNAMIC), p.port(DYNAMIC_LAST),
     );
-    let of = |dir, gb, command| Control { dir, hours: p.hours, under: chain.under.as_ref().map(|u| u.replace("{gb}", &format!("{gb}"))).unwrap_or_default(), env: vec![], command };
-    chain.start(&of(&dir, 16, command))?;
+    chain.start(&beside_it(p, chain, &dir, 16, vec![], command))?;
     until("a slot of the validator's", Duration::from_secs(120), || chain.sh(&format!("'{tools}/solana' -u http://127.0.0.1:{} slot", p.port(SOLANA))).map(|_| ()))
         .map_err(|e| format!("{e}\n{}", chain.sh(&format!("tail -n 20 '{dir}/log'")).unwrap_or_default()))?;
+    before_solana(p, chain, binary)
+}
+
+/// The L1 of this program's own, with the vault opened by the keys that are on this machine. It is there when it answers.
+fn start_own(p: &Plan, chain: &Machine, binary: &str, net: &Path) -> Result<(), String> {
+    let root = p.root(chain);
+    let (dir, own) = (format!("{root}/solana"), format!("127.0.0.1:{}", p.port(SOLANA)));
+    // A process is known by its directory, which its command names.
+    chain.put(&[&net.join("vault.so"), &net.join("verifier.so")], &dir)?;
+    let net = net.display();
+    let command = format!("{root}/bin/{binary} l1-server --bind-addr {own} --program {dir}/vault.so --manifest {net}/network.toml --bootstrap-keys-dir {net}/keys");
+    chain.start(&beside_it(p, chain, &dir, 16, vec![format!("DSIG_SOLANA_SBF_SO={dir}/verifier.so")], command))?;
+    until("the embedded L1", Duration::from_secs(300), || {
+        // One that has ended says why, and nobody waits for it.
+        let runs = chain.sh(&format!("'{dir}/run' state"))? == "runs";
+        if !runs || std::net::TcpStream::connect(&own).is_ok() { Ok(()) } else { Err("it does not listen".into()) }
+    })?;
+    if chain.sh(&format!("'{dir}/run' state"))? != "runs" {
+        return Err(format!("the embedded L1 ended:\n{}", chain.sh(&format!("tail -n 20 '{dir}/log'")).unwrap_or_default()));
+    }
+    before_solana(p, chain, binary)
+}
+
+/// A process of `chain`'s that is no node, with `gb` of memory at the most.
+fn beside_it<'a>(p: &Plan, chain: &Machine, dir: &'a str, gb: u32, env: Vec<String>, command: String) -> Control<'a> {
+    Control { dir, hours: p.hours, under: chain.under.as_ref().map(|u| u.replace("{gb}", &gb.to_string())).unwrap_or_default(), env, command }
+}
+
+/// What every node asks in place of the L1 itself: a rehearsal moves it away.
+fn before_solana(p: &Plan, chain: &Machine, binary: &str) -> Result<(), String> {
+    let root = p.root(chain);
+    let far = format!("{root}/far");
     chain.sh(&format!("umask 077; mkdir -p '{far}'; [ -f '{far}/ms' ] || echo 0 > '{far}/ms'"))?;
     let bind = std::net::SocketAddr::new(chain.addr, p.port(FAR));
-    chain.start(&of(&far, 1, format!("{root}/bin/{binary} rehearse far --bind-addr {bind} --to 127.0.0.1:{} --ms {far}/ms", p.port(SOLANA))))?;
+    chain.start(&beside_it(p, chain, &far, 1, vec![], format!("{root}/bin/{binary} rehearse far --bind-addr {bind} --to 127.0.0.1:{} --ms {far}/ms", p.port(SOLANA))))?;
     let url = p.solana_url()?;
     whole(each(p, |m| {
         until("an answer of Solana's", Duration::from_secs(20), || m.sh(&format!("curl -sSf --max-time 5 '{url}' -H 'Content-Type: application/json' -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSlot\"}}' | grep -q result")).map(|_| ()))

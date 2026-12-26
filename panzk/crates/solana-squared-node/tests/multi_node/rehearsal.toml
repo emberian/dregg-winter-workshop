@@ -1,0 +1,31 @@
+# What the gate `rehearsal::` runs: two machines that are this one, at two addresses, and an L1 of the network's own. The test puts in what is in capitals.
+name = "gate"
+hours = 1
+base_port = BASE_PORT
+gather_ms = 1000
+lease_slots = 3000
+wind_slots = 3000
+first_epoch = 1024
+purse = { burst = 100000, every_ms = 1000, settle_lamports = 1750000 }
+
+[solana]
+machine = "one"
+vault = "VAULT"
+verifier = "VERIFIER"
+
+[[machine]]
+name = "one"
+addr = "127.0.0.1"
+dir = "DIR/one"
+disk_gb = 4
+threads = 4
+runs = ["sequencer", "committee-0..2", "prover-0", "light-client", "front", "faucet"]
+
+# It has one member, so it may be cut off and a quorum is up.
+[[machine]]
+name = "two"
+addr = "127.0.0.2"
+dir = "DIR/two"
+disk_gb = 4
+threads = 4
+runs = ["committee-3", "watchtower", "follower-0"]

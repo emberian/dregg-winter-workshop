@@ -27,8 +27,11 @@ impl Running<'_> {
     /// Solana goes on `slots` later, with all that it had: the validator stops, and starts again in a later slot.
     fn pass(&self, slots: u64) -> Result<(), String> {
         let (p, m) = (self.p, self.p.machine(&self.p.solana.machine)?);
+        let Some(tools) = &p.solana.tools else {
+            return crate::l1::SolanaRpcL1Client::from_manifest(&NetworkManifest::load(&self.net.manifest)?, None, None)?.warp_slots_rpc(slots).map(drop);
+        };
         let root = p.root(m);
-        let ask = |what: &str| m.sh(&format!("'{}/solana' -u http://127.0.0.1:{} {what}", p.solana.tools.display(), p.port(SOLANA)));
+        let ask = |what: &str| m.sh(&format!("'{}/solana' -u http://127.0.0.1:{} {what}", tools.display(), p.port(SOLANA)));
         let slot = |c: &str| ask(&format!("slot --commitment {c}")).and_then(|s| s.parse::<u64>().map_err(|_| format!("a slot: {s}")));
         let was = slot("processed")?;
         // A validator that starts again has what was final and forgets the rest, and it starts from a snapshot, which it makes every hundred slots.

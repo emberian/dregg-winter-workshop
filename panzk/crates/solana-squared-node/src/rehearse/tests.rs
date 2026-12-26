@@ -58,6 +58,7 @@ fn a_plan_says_where_everything_is() {
         ("\"prover-0\", ", "", "nobody proves"),
         ("hours = 1", "hours = 1\nproducers = [3, 2]", "of kind samasika"),
         ("hours = 1", "hours = 0", "hours"),
+        ("tools = \"/opt/agave/bin\"\n", "", "runs on this machine"),
     ] {
         assert!(PLAN.contains(from));
         let e = plan(dir.path(), &PLAN.replacen(from, to, 1)).unwrap_err();
@@ -254,6 +255,45 @@ fn faults_are_those_of_their_seed() {
         assert!(all.iter().any(|f| matches!(&f.1, Fault::Behind { node, batches } if node.starts_with("committee-") && *batches > crate::core::KEPT as u64)), "{seed}");
     }
     assert_eq!((kinds.len(), blank), (5, BTreeSet::from(["follower-0", "light-client", "watchtower"])));
+}
+
+/// A machine without `ssh` is this one. What the script does to it, it does without `ssh`; what is another's still goes there.
+#[test]
+fn a_plan_may_be_of_this_machine_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = PLAN.replace("ssh = \"me@a\"\n", "").replace("tools = \"/opt/agave/bin\"", "vault = \"vault.so\"");
+    let p = plan(dir.path(), &own).unwrap();
+    assert!(p.machines[0].is_here() && !p.machines[1].is_here());
+    assert_eq!(p.machines[0].sh("echo here").unwrap(), "here");
+    assert_eq!(p.processes().under("here", 12), "env SWARM_MEM_MAX=12G swarm-build");
+    fs::write(dir.path().join("a file"), "of it").unwrap();
+    let to = dir.path().join("to").to_string_lossy().into_owned();
+    p.machines[0].put(&[&dir.path().join("a file")], &to).unwrap();
+    assert_eq!(fs::read_to_string(format!("{to}/a file")).unwrap(), "of it");
+}
+
+/// The rehearsal that is a gate breaks something of every kind that has room in its minutes. A change of [`run::faults`] or of its plan asks for another seed there.
+#[test]
+fn the_gate_has_its_faults() {
+    use run::{Fault, faults};
+    let test = include_str!("../../tests/multi_node/rehearsal.rs");
+    let of = |name: &str| test.split_once(&format!("const {name}: &str = \"")).and_then(|s| s.1.split_once('"')).unwrap().0.parse::<u64>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let text = include_str!("../../tests/multi_node/rehearsal.toml").replace("BASE_PORT", "10000").replace("DIR", "/srv");
+    let p = plan(dir.path(), &text).unwrap();
+    let every = |seed| {
+        let all = faults(&p, seed, of("MINUTES"));
+        let has = |f: &dyn Fn(&Fault) -> bool| all.iter().any(|x| f(&x.1));
+        let long = |f: &Fault| matches!(f, Fault::Behind { batches, .. } if *batches > crate::core::KEPT as u64);
+        !has(&long)
+            && has(&|f| matches!(f, Fault::Cut { .. }))
+            && has(&|f| matches!(f, Fault::Far { .. }))
+            && has(&|f| matches!(f, Fault::Blank { .. }))
+            && has(&|f| matches!(f, Fault::Behind { .. }))
+            && has(&|f| matches!(f, Fault::Away { node, .. } if node == "sequencer"))
+            && has(&|f| matches!(f, Fault::Away { node, .. } if node.starts_with("committee-")))
+    };
+    assert!(every(of("SEED")), "{:?}: the first seeds that have them are {:?}", faults(&p, of("SEED"), of("MINUTES")), (0..20_000).filter(|s| every(*s)).take(5).collect::<Vec<_>>());
 }
 
 /// The front is told who asks by the door alone: what a visitor writes there itself is taken out.

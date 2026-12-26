@@ -499,7 +499,7 @@ BINARY="${BINARY:-@BINARY@}"
 KEYS_DIR="${KEYS_DIR:-}"
 SSH_OPTS=(-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes)
 RSH="ssh ${SSH_OPTS[*]}"
-only=("$@")
+@HERE@only=("$@")
 
 [ -f "$BINARY" ] || { echo "no binary at $BINARY (set BINARY)" >&2; exit 1; }
 
@@ -564,6 +564,22 @@ deploy() {
   fi
 }
 
+"#;
+
+/// The host of a rehearsal's machine that is the one the command runs on: nothing goes through `ssh` to it.
+pub(crate) const HERE: &str = "here";
+
+/// The same commands for [`HERE`], and those of the system for all others.
+const ROLLOUT_HERE: &str = r#"ssh() {
+  local all=("$@")
+  while [ "$1" = -o ]; do shift 2; done
+  case "$1" in *@here) shift; bash -c "$*" ;; *) command ssh "${all[@]}" ;; esac
+}
+rsync() {
+  local all=() w
+  for w in "$@"; do all+=("${w#*@here:}"); done
+  command rsync "${all[@]}"
+}
 "#;
 
 /// The part of the script for a cluster that has relays.
@@ -692,6 +708,7 @@ pub fn emit_deployment(manifest: &ClusterManifest, out_dir: &Path, start: Start<
             ("@UNIT@", "solana-squared-$1.service"),
             ("@UNIT_TO@", ".config/systemd/user/"),
             ("@UNITS_DIR@", " ~/.config/systemd/user"),
+            ("@HERE@", ""),
             // Without lingering a user's services stop when the user logs out.
             ("@RESTART@", r#"ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'""#),
             ("@LOG@", "journalctl --user -u '$unit' -n 40 --no-pager"),
@@ -700,6 +717,7 @@ pub fn emit_deployment(manifest: &ClusterManifest, out_dir: &Path, start: Start<
             ("@UNIT@", "$1.run"),
             ("@UNIT_TO@", "$dir/run"),
             ("@UNITS_DIR@", ""),
+            ("@HERE@", ROLLOUT_HERE),
             ("@RESTART@", r#"ssh "${SSH_OPTS[@]}" "$target" "chmod 700 '$dir/run' && '$dir/run' stop && '$dir/run' start""#),
             ("@LOG@", "tail -n 40 '$dir/log'"),
         ],
