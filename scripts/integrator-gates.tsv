@@ -508,6 +508,8 @@ fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	ligh
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: claims:: guests:: invoke:: crank:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word
 ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	lifecycle:: last_proofs_word	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
+closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	whatever_is_sent_nobody_else_has_less	light	CLOSED_WORLD_ADVERSARY=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-adversary LEAN_NUM_THREADS=6	--ignored --nocapture
+closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	a_check_that_is_missing_is_found	light	CLOSED_WORLD_ADVERSARY=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-adversary LEAN_NUM_THREADS=6	--ignored --nocapture
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	-	-	light	-	--nocapture

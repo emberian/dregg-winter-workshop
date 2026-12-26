@@ -13,8 +13,7 @@ What is looked for is a state from which the vault cannot be emptied to everybod
 what gives an entry back, claims an exit, takes an account out of the last state or brings `nest` home, by nobody's leave, until nothing more goes through. Then the vault has its rent and nothing else,
 and alice and mallory have each what they had, less what they gave the other. So a payment made twice, one to somebody else, and one that nobody can get all show, whoever's instruction made the state.
 
-A settled batch's exits and state are the ledger's. The committee's signatures are not here: the vault settles as one of entries alone does, for the moment of the settlement, since only one with a
-committee takes accounts in.
+A settled batch's exits and state are the ledger's. A committee of four settles, of which three sign and one may be corrupt, and one holder opens what is sealed (`terms`).
 -/
 
 namespace ClosedWorld.Ends
@@ -27,7 +26,10 @@ set_option autoImplicit false
 
 def dgOf (b : B) (o : Nat := 0) : Dg := ⟨.ofNat _ (word64 b o), .ofNat _ (word64 b (o + 8)), .ofNat _ (word64 b (o + 16)), .ofNat _ (word64 b (o + 24))⟩
 def ofDg (x : Dg) : B := x.words.foldl (fun b w => b ++ u64 w.toNat) .empty
-def H (a b : Dg) : Dg := dgOf (turbo (ofDg a) (ofDg b))
+def H (a b : Dg) : Dg :=
+  let w (x : Word) : UInt64 := ⟨x⟩
+  let (p, q, r, s) := turbo8 (w a.a) (w a.b) (w a.c) (w a.d) (w b.a) (w b.b) (w b.c) (w b.d)
+  ⟨p.toBitVec, q.toBitVec, r.toBitVec, s.toBitVec⟩
 def keyOf (k : Pubkey) : Key := wide (dgOf k.bytes)
 
 instance : Inhabited Dg := ⟨Dg.zero⟩
@@ -99,6 +101,18 @@ structure Entry where
   payer : Pubkey
   /-- Of an account that comes down, its digest: the queue has that hashed with whom it goes back to, and the record has it as it is. -/
   account : Option Dg
+  /-- Of a sealed one, the key and the message that open it. One without them is sealed for good. -/
+  secret : Option (B × B) := none
+
+/-- Four sit in the committee, and the last of them is mallory's. -/
+def seats : List Sign.Signer := [1001, 1002, 1003, 1004].map Sign.signer
+def terms : Terms := { window := 50, gap := some 1, room := 2, pace := 2, corrupt := 1, quorum := 3, seats, waits := 4, holders := [Sign.signer 2001], wind := 10 }
+
+/-- An empty address of mallory's, which signs, and that of her seat, with whose key she stakes too. -/
+def burrow := key 104
+def seat4 : Sign.Signer := seats[3]!
+def villain : Pubkey := (Pubkey.ofBytes? seat4.key).getD default
+def theirs : List Pubkey := [mallory, burrow, villain]
 
 def depositOf (e : Entry) : Deposit where
   asset := native
@@ -200,22 +214,33 @@ def homeCall (w : World) : Option (B × Call) := do
     let d : B := ⟨#[0]⟩ ++ first ++ ⟨#[0]⟩ ++ bare
     return (told d, ⟨"ESCAPE of nest", accounts, ⟨#[74, 1]⟩ ++ Bytes.le 4 5 ++ Bytes.le 4 d.size⟩)
 
-/-- All that there may be to send when somebody wants what is due. -/
-def dues (w : World) : List Call :=
-  let entries := w.entries.zipIdx.flatMap fun (e, i) =>
+/-- What gives an entry back, or closes the record of one that a batch took. -/
+def ofEntries (w : World) : List Call := w.entries.zipIdx.flatMap fun (e, i) =>
     let r := entryAt i
-    if e.e.kind = kAccount then [⟨s!"RECLAIM of nest, entry {i}", [rw vault, rw r, rw e.payer, rw nest, rw nestShell], ⟨#[75]⟩⟩, ⟨s!"DEPOSIT_CLOSE {i}", [rw vault, rw r, rw e.payer], ⟨#[66]⟩⟩]
+    let to := (Pubkey.ofBytes? e.e.to).getD default
+    if e.e.kind = kAccount then [⟨s!"RECLAIM of an account, entry {i}", [rw vault, rw r, rw e.payer, rw to, rw (shellOf to)], ⟨#[75]⟩⟩, ⟨s!"DEPOSIT_CLOSE {i}", [rw vault, rw r, rw e.payer], ⟨#[66]⟩⟩]
     else [⟨s!"RECLAIM {i}", [rw vault, rw r, rw e.back, rw e.payer], ⟨#[61]⟩⟩, ⟨s!"DEPOSIT_CLOSE {i}", [rw vault, rw r, rw e.payer], ⟨#[66]⟩⟩]
-  let exits := w.paid.flatMap fun o =>
+
+/-- What pays the exits of settled batches. -/
+def ofExits (w : World) : List Call := w.paid.flatMap fun o =>
     let batch := batchAt o.seq
     let to := (Pubkey.ofBytes? o.x.to).getD default
-    if o.x.kind = kAccount then [⟨s!"LAND {o.seq}.{o.index}", [by_ carrier, rw vault, rw batch, rw carrier, rw nest, rw nestShell, ro system, ro system], ⟨#[72]⟩ ++ claimData o ++ bare⟩]
-    else if to == nestShell then [⟨s!"LAND {o.seq}.{o.index}, given back", [by_ carrier, rw vault, rw batch, rw carrier, rw nest, rw nestShell, ro system, ro system], ⟨#[72]⟩ ++ claimData o⟩]
-    else [⟨s!"CLAIM {o.seq}.{o.index}", [rw vault, rw batch, rw to, rw carrier], ⟨#[35]⟩ ++ claimData o⟩]
-  let plain := [alice, mallory, carrier, nest].filterMap fun k => (get (keyOf k) w.last.1.accounts).bind fun a =>
+    -- Who paid for the batch's record has it back.
+    let sponsor := (Pubkey.ofBytes? (dg (Chain.data w.c batch) bPayer)).getD carrier
+    if o.x.kind = kAccount then [⟨s!"LAND {o.seq}.{o.index}", [by_ carrier, rw vault, rw batch, rw sponsor, rw nest, rw nestShell, ro system, ro system], ⟨#[72]⟩ ++ claimData o ++ bare⟩]
+    else if to == nestShell then [⟨s!"LAND {o.seq}.{o.index}, given back", [by_ carrier, rw vault, rw batch, rw sponsor, rw nest, rw nestShell, ro system, ro system], ⟨#[72]⟩ ++ claimData o⟩]
+    else [⟨s!"CLAIM {o.seq}.{o.index}", [rw vault, rw batch, rw to, rw sponsor], ⟨#[35]⟩ ++ claimData o⟩]
+
+/-- What pays the accounts of the last state at their own addresses. -/
+def ofAccounts (w : World) : List Call := [alice, mallory, carrier, nest].filterMap fun k => (get (keyOf k) w.last.1.accounts).bind fun a =>
     if lamportsAt w.last.1 k = 0 then none else some (⟨s!"ESCAPE of {if k == alice then "alice" else if k == mallory then "mallory" else if k == nest then "nest, plain" else "the settler"}",
       [by_ carrier, rw vault, rw (placesOf k), rw k, ro system], ⟨#[62, 0]⟩ ++ openingOf w.last.1 (keyOf k) a⟩ : Call)
-  entries ++ exits ++ plain ++ ((homeCall w).map (·.2)).toList ++ [⟨"BACK", [rw nest, ro system, rw nestShell, rw carrier, rw carrier], ⟨#[73]⟩⟩]
+
+/-- What brings `nest` home. -/
+def ofNest (w : World) : List Call := ((homeCall w).map (·.2)).toList ++ [⟨"BACK", [rw nest, ro system, rw nestShell, rw carrier, rw carrier], ⟨#[73]⟩⟩]
+
+/-- All that there may be to send when somebody wants what is due. -/
+def dues (w : World) : List Call := ofEntries w ++ ofExits w ++ ofAccounts w ++ ofNest w
 
 /-- The bytes that a call reads from an account are in one. -/
 def stocked (w : World) : Chain := match homeCall w with
@@ -267,6 +292,10 @@ inductive Move where
   /-- `nest` goes on into the instance; or leaves for home. -/
   | further | homeward
   | round
+  /-- Alice sends a sealed entry, which its holder can open. -/
+  | seals
+  /-- Some slots go by. -/
+  | waits
   /-- One of `dues`, by its number, sent by anybody. -/
   | due (i : Nat)
   /-- The same with the account number `j` another, `k` of those that there are. -/
@@ -277,23 +306,67 @@ inductive Move where
 
 def person : Nat → Pubkey | 0 => alice | 1 => mallory | _ => nest
 
-/-- What a lamport from the one to the other gives alice. -/
-def gives (a b : Pubkey) : Int := if a == mallory ∧ b != mallory then 1 else if a != mallory ∧ b == mallory then -1 else 0
+/-- What a lamport from the one to the other gives alice, who has `nest` too: from an address of mallory's, or to one. -/
+def gives (a b : Pubkey) : Int :=
+  let (hers, ours) := (fun k => theirs.contains k, fun k => k == alice || k == nest)
+  if hers a && ours b then 1 else if ours a && hers b then -1 else 0
 
 def fresh (w : World) : Digest := wide (H (dgOf (u64 w.s.done.length ++ zeros 24)) (dgOf (u64 7 ++ zeros 24)))
 
-/-- An action of the ledger that writes these and has these legs. -/
+/-- An action of the ledger that writes these and has these legs. An account is made where the place of its address is free: the step book opens the leaf there, and it has nothing. -/
 def act (s : L2State) (writes : List (Key × Account)) (legs : List (Leg Unit)) (exits : Nat) (tx : Digest) : Option L2State :=
+  if writes.any fun (k, _) => (get k s.accounts).isNone && !free (cfg []) k s.accounts then none else
   apply (cfg []) be s (.exec ⟨tx, writes, .builtin (), legs, if exits = 0 then [] else [(native, exits)], 0⟩)
 
-/-- The settler's batch: up to `room` entries, and the exits that wait. When there is no entry it makes one. -/
-def round (t : Terms) (w : World) : Except String World := do
-  let (c, entries) ← if field w.c vInbox < field w.c vDeposits then pure (w.c, w.entries) else do
-    if w.outs.isEmpty then throw "nothing to settle"
-    let c ← labelled "the settler's entry" (deposit carrier carrier carrier 1 w.c)
-    pure (c, w.entries ++ [⟨⟨carrier.bytes, 1, kValue, zeros 32⟩, carrier, carrier, none⟩])
+/-! ### What is sealed -/
+
+/-- What seals `m`, which `who` signs, under `k`. -/
+def sealOf (who : Pubkey) (k m : B) : B := keccak [text "SSQSEAL1", vault.bytes, keccak [text "SSQSIGN1", who.bytes], k, m]
+
+/-- `who` sends an entry with this commitment. -/
+def sealed (who payer : Pubkey) (n : Nat) (commitment : B) (c : Chain) : List Named × B :=
+  ([by_ payer, rw vault, rw (entryAt (field c vDeposits)), ro system, by_ who], ⟨#[84]⟩ ++ u64 n ++ who.bytes ++ commitment ++ ⟨#[1, 2, 3]⟩)
+
+/-- What the first entries that wait became, by the holders' word where one of them is theirs to say: at most eight. -/
+def resolution (t : Terms) (w : World) : Option (List (Pubkey × List Named × B)) :=
+  let first := field w.c vResolved
+  let n := min 8 (field w.c vDeposits - first)
+  if n = 0 then none else
+  let out := (List.range n).foldl (fun b i =>
+    let r := Chain.data w.c (entryAt (first + i))
+    if word64 r dKind != kSealed then b ++ ⟨#[0]⟩ else
+    if w.c.slot > word64 r dSlot + t.waits then b ++ ⟨#[3]⟩ else
+    match (w.entries[first + i]?).bind (·.secret) with
+    | some (k, m) => b ++ ⟨#[1]⟩ ++ k ++ Bytes.le 2 m.size ++ m
+    | none => b ++ ⟨#[2]⟩) ByteArray.empty
+  let word := text "SSQOPEN1" ++ vault.bytes ++ u64 first ++ keccak [out]
+  some [(Pubkey.ed25519Precompile, [], Sign.shown (t.holders.map (·, word))),
+    (program, [rw vault, ro Pubkey.sysvarInstructions] ++ (List.range n).map fun i => rw (entryAt (first + i)), ⟨#[85, 0, t.holders.length.toUInt8]⟩ ++ rosterOf t.holders ++ out)]
+
+/-- The entries that were sealed are what the vault has them as now. They are of as much, and for whom they were. -/
+def unsealed (w : World) : Except String World := do
+  let entries ← w.entries.zipIdx.mapM fun (e, i) => do
+    if e.e.kind != kSealed || i ≥ field w.c vResolved then return e
+    let x := entryOf w.c i
+    if x.kind != kCall || x.n != e.e.n || x.to != e.e.to then throw s!"the sealed entry {i} became another"
+    return { e with e := x }
+  return { w with entries }
+
+/-- All that waits for its turn gets it. -/
+def resolved (t : Terms) : Nat → World → Except String World
+  | 0, w => .ok w
+  | n + 1, w => match resolution t w with
+    | none => .ok w
+    | some is => do
+      let c ← labelled "RESOLVE" (w.c.send carrier is)
+      resolved t n (← unsealed { w with c })
+
+/-- The next batch, of up to `room` entries and the exits that wait, and the world when it settled: all but its chain. -/
+def nextBatch (t : Terms) (w : World) : Except String (World × Batch) := do
+  let (c, entries) := (w.c, w.entries)
   let inbox := field c vInbox
-  let n := min t.room (field c vDeposits - inbox)
+  let n := min t.room (field c vResolved - inbox)
+  if n = 0 then throw "nothing to settle"
   let cf := cfg (entries.map depositOf)
   let mut s := w.s
   let mut backs : List Crossed := []
@@ -306,19 +379,28 @@ def round (t : Terms) (w : World) : Except String World := do
     match took with
     | some s' =>
       s := s'
-      if e.e.kind = kAccount then
+      if e.e.kind = kAccount ∧ e.e.to = nest.bytes then
         at_ := .ledger
         mark := inbox + i
-      if e.payer != carrier ∧ e.payer != stranger then given := given + e.e.n * gives e.payer ((Pubkey.ofBytes? e.e.to).getD default)
+      given := given + e.e.n * gives e.payer ((Pubkey.ofBytes? e.e.to).getD default)
     | none =>
       let some s' := apply cf be s (.refund (depositOf e)) | throw "the ledger neither takes an entry nor gives it back"
       s := s'; backs := backs ++ [⟨e.back.bytes, e.e.n, kBack, small (inbox + i)⟩]
   let seq := field c vSeq
   let outs := backs ++ w.outs
   let ins := (List.range n).map fun i => entryOf c (inbox + i)
-  let flag (c : Chain) (b : UInt8) : Chain := match c.get vault with | some a => c.put vault { a with data := a.data.set! vEntries b } | none => c
-  let c ← settleAs t (flag c 1) ⟨ins, outs, ofDg (rootOf s)⟩
-  return { w with c := { flag c 0 with slot := c.slot + t.pace }, s, entries, outs := [], at_, mark, given, gift := given, last := (s, w.below, at_), paid := w.paid ++ outs.zipIdx.map fun (x, i) => ⟨seq, i, x, outs⟩ }
+  return ({ w with s, outs := [], at_, mark, given, gift := given, last := (s, w.below, at_), paid := w.paid ++ outs.zipIdx.map fun (x, i) => ⟨seq, i, x, outs⟩ }, ⟨ins, outs, ofDg (rootOf s)⟩)
+
+/-- The settler's round: what waits gets its turn, and the next batch settles. When there is no entry the settler makes one. -/
+def round (t : Terms) (w : World) : Except String World := do
+  let w ← if field w.c vInbox < field w.c vDeposits then pure w else do
+    if w.outs.isEmpty then throw "nothing to settle"
+    let c ← labelled "the settler's entry" (deposit carrier carrier carrier 1 w.c)
+    pure { w with c, entries := w.entries ++ [⟨⟨carrier.bytes, 1, kValue, zeros 32⟩, carrier, carrier, none, none⟩] }
+  let w ← resolved t 8 w
+  let (v, b) ← nextBatch t w
+  let c ← settleAs t w.c b
+  return { v with c := { c with slot := c.slot + t.pace } }
 
 /-- Those that a wrong account may be. -/
 def others : List Pubkey := [vault, alice, mallory, nest, nestShell, placesOf alice, placesOf nest, wentOf instKey, placesBelow nest, entryAt 0, entryAt 1, batchAt 0, batchAt 1, carrier, system, husk]
@@ -327,17 +409,17 @@ def step (t : Terms) (w : World) : Move → Option World
   | .sends a b n =>
     let (p, q) := (person a, person b)
     match deposit p q p n w.c with
-    | .ok c => some { w with c, entries := w.entries ++ [⟨⟨q.bytes, n, kValue, zeros 32⟩, p, p, none⟩] }
+    | .ok c => some { w with c, entries := w.entries ++ [⟨⟨q.bytes, n, kValue, zeros 32⟩, p, p, none, none⟩] }
     | .error _ => none
   | .posts =>
     let i := field w.c vDeposits
     match post w.c with
-    | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, stranger, stranger, none⟩] }
+    | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, stranger, stranger, none, none⟩] }
     | .error _ => none
   | .down =>
     let i := field w.c vDeposits
     match takeNest w.c with
-    | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, nestShell, carrier, some (dgOf (Chain.data c (entryAt i)) depositLen)⟩] }
+    | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, nestShell, carrier, some (dgOf (Chain.data c (entryAt i)) depositLen), none⟩] }
     | .error _ => none
   | .pays a b n => do
     let (p, q) := (keyOf (person a), keyOf (person b))
@@ -366,6 +448,18 @@ def step (t : Terms) (w : World) : Move → Option World
   | .round => match round t w with
     | .ok w => some w
     | .error e => if e = "nothing to settle" then none else some { w with refused := some e }
+  | .seals =>
+    let i := field w.c vDeposits
+    let m : B := ⟨#[1, 0, 1, 2]⟩ ++ alice.bytes ++ system.bytes ++ blockhash ++ ⟨#[0]⟩
+    let k := keccak [u64 i]
+    let (accounts, data) := sealed alice alice 7 (sealOf alice k m) w.c
+    match w.c.send carrier [(program, accounts, data)] with
+    | .ok c => some { w with c, entries := w.entries ++ [⟨entryOf c i, alice, alice, none, some (k, m)⟩] }
+    | .error _ => none
+  -- A settler that keeps the pace of the queue leaves nobody waiting for long.
+  | .waits =>
+    let first := field w.c vInbox
+    if first < field w.c vDeposits && w.c.slot ≥ word64 (Chain.data w.c (entryAt first)) dSlot + 20 then none else some { w with c := { w.c with slot := w.c.slot + 3 } }
   | .due i => do
     let x ← (dues w)[i]?
     let c ← (x.go (stocked w)).toOption
@@ -387,7 +481,7 @@ def moves (wrongs : Bool) (w : World) : List Move :=
   let n := (dues w).length
   let anybody := (List.range n).map Move.due
   let crooked := if wrongs then (dues w).zipIdx.flatMap fun (x, i) => (List.range x.accounts.length).flatMap fun j => (List.range others.length).map (Move.wrong i j ·) else []
-  let live := [.sends 0 0, .sends 1 1, .sends 1 2, .posts, .down, .pays 0 1, .pays 1 0, .pays 1 2, .exits 0, .exits 1, .further, .homeward, .round, .freeze]
+  let live := [.sends 0 0, .sends 1 1, .sends 1 2, .posts, .down, .pays 0 1, .pays 1 0, .pays 1 2, .exits 0, .exits 1, .further, .homeward, .round, .seals, .waits, .freeze]
   (if isFrozen_ w then [] else live) ++ anybody ++ crooked
 
 def account (k : Key × Account) : UInt64 := hash (repr k.2).pretty
@@ -402,13 +496,15 @@ def start (elf : B) (t : Terms) : Except String World := do
   let below : L2State := ⟨[], [], [], 0, 0, [], 0, 0⟩
   let s : L2State := ⟨[], [instVk], [], 0, 0, [], 0, 0⟩
   let some s := apply (cfg []) be s (.create instVk none (wide (rootOf below)) 0 ()) | throw "the instance is not made"
-  let c ← c.send authority [(program, [by_ authority, rw vault, ro bonds, ro system], openDataAt (ofDg (rootOf s)) 10 t)]
-  let c := match c.get vault with | some a => c.put vault { a with data := a.data.set! vEntries 0 } | none => c
+  let c ← c.send authority [(program, [by_ authority, rw vault, ro bonds, ro system], openData t (ofDg (rootOf s)))]
+  -- The ledger's first slot has a block already.
+  let c := { c with slot := c.slot + 1 }
   return ⟨c, c.lamports vault, s, below, [], [], [], (s, below, .nowhere), .nowhere, 0, 0, 0, none⟩
 
 def tell (w : World) : Move → String
   | .sends a b n => s!"{name a} sends {name b} {n}" | .posts => "a stranger posts a message" | .down => "nest goes down" | .pays a b n => s!"{name a} pays {name b} {n} below"
   | .exits a n => s!"{name a} takes {n} out" | .further => "nest goes on into the instance" | .homeward => "nest leaves for home" | .round => "the settler's batch"
+  | .seals => "alice sends a sealed entry" | .waits => "three slots go by"
   | .due i => ((dues w)[i]?.map (·.what)).getD "" | .freeze => "the lease is over, and the vault is frozen"
   | .wrong i j k => s!"{((dues w)[i]?.map (·.what)).getD ""}, with account {j} the one of number {k}"
 where name : Nat → String | 0 => "alice" | 1 => "mallory" | _ => "nest"

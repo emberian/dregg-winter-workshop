@@ -28,15 +28,15 @@ lean_exe «closed-world-ledger» where
 lean_exe «closed-world-vault» where
   root := `ClosedWorldVault
 
-/-- `lake exe closed-world-ends PROGRAM.so DEPTH [wrongs] [own]` -/
+/-- `lake exe closed-world-ends PROGRAM.so DEPTH [wrongs]` -/
 @[default_target]
 lean_exe «closed-world-ends» where
   root := `ClosedWorldEnds
 
-/-- `lake exe closed-world-walks PROGRAM.so|lean|without:CHECK WALKS STEPS SEED [wrongs] [own]`. It has nothing of Veil's. -/
+/-- `lake exe closed-world-adversary TOKEN.so answers|sweep|far|faults|...`. It has nothing of Veil's. -/
 @[default_target]
-lean_exe «closed-world-walks» where
-  root := `ClosedWorldWalks
+lean_exe «closed-world-adversary» where
+  root := `ClosedWorldAdversary
 
 /-- `lake exe closed-world-agent [DEPTH]` -/
 @[default_target]
