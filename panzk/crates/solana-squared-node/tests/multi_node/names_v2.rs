@@ -398,7 +398,7 @@ fn multi_seat_directory_graduation_and_recovery() {
     use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
     use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, WALLET_CTX};
     use wallet_authority::{
-        anonymous_recovery::{Enrollment, Pqtr16Proof},
+        anonymous_recovery::{Enrollment, GuardianBook, Pqtr16Proof},
         recovery::clock_event,
         Gate,
     };
@@ -447,12 +447,12 @@ fn multi_seat_directory_graduation_and_recovery() {
     };
     let mut draft = spec.enrollment_charter(&inst).unwrap();
     let enrollment = Enrollment::new(&draft, &Gate::threshold(2, 8).unwrap()).unwrap();
-    let invitation = enrollment.schedule();
+    // Each guardian is sent the wallet's home and commits under it. It releases by that home.
+    let invitation = enrollment.invitation();
     let guardians: [_; 8] = std::array::from_fn(|i| {
         let member = i as u32 + 10;
-        let master = Master::from_secret([member as u8; 32].into());
-        let epoch = master.commit(member, &invitation.tags()).unwrap();
-        (epoch.commitment(), master.release(&epoch, invitation.event(0)).unwrap())
+        let mut book = GuardianBook::new(Master::from_secret([member as u8; 32].into()), member);
+        (book.enroll(&invitation).unwrap(), book.release(&invitation.home, 0).unwrap())
     });
     let tree = enrollment
         .finish(&mut draft, guardians.each_ref().map(|g| g.0))
@@ -541,7 +541,7 @@ fn multi_seat_directory_graduation_and_recovery() {
             )
         };
         match &r.action {
-            Action::Post { .. } => r.approvals.push(sign(2)),
+            Action::OpenAnonymous { .. } => r.approvals.push(sign(2)),
             Action::Finish => r.witnesses.push(sign(3)),
             Action::Hot { .. } => r.approvals.push(sign(if ok { 1 } else { 0 })),
             _ => {}
@@ -550,7 +550,7 @@ fn multi_seat_directory_graduation_and_recovery() {
             view = post(r).unwrap();
         } else {
             let expected = match r.action {
-                Action::OpenAnonymous { .. } => Some("it is open already"),
+                Action::OpenAnonymous { .. } => Some("invalid PQTR16 guardian proof"),
                 Action::Finish => Some("its time has not come"),
                 _ => None,
             };
@@ -571,17 +571,34 @@ fn multi_seat_directory_graduation_and_recovery() {
         m.extend(amount.to_le_bytes());
         hex::encode(m)
     };
-    take(Action::Post { devices: devices(1) }, true);
+    // The request and its opening are one turn of the poster. The proof is for the keys it brings.
     let releases = [0u8, 3].map(|i| (i, guardians[i as usize].1.clone()));
-    let p = Pqtr16Proof::prove(&charter, 0, 0, &tree, &releases).unwrap();
-    let open = Action::OpenAnonymous {
-        proof: hex::encode(&p.proof),
+    let open = |from: usize, to: usize| {
+        let wallet_authority::Turn::OpenAnonymous { keys, .. } = request(
+            Action::OpenAnonymous {
+                devices: devices(from),
+                proof: String::new(),
+            },
+            None,
+        )
+        .turn()
+        .unwrap() else {
+            unreachable!()
+        };
+        let p = Pqtr16Proof::prove(&charter, 0, 0, &keys, &tree, &releases).unwrap();
+        Action::OpenAnonymous {
+            devices: devices(to),
+            proof: hex::encode(&p.proof),
+        }
     };
-    let mut exposed = serde_json::to_value(&open).unwrap();
+    let mut exposed = serde_json::to_value(open(1, 1)).unwrap();
     exposed["active_mask"] = serde_json::json!(9);
     assert!(serde_json::from_value::<Action>(exposed).is_err());
-    take(open.clone(), true);
-    take(open, false);
+    // A proof made for other keys opens nothing. The accepted one takes lane zero,
+    // after which the same proof is for a lane the seat has left.
+    take(open(0, 1), false);
+    take(open(1, 1), true);
+    take(open(1, 1), false);
     let tick = |time: u64| Action::Tick {
         time,
         releases: vec![(
@@ -604,6 +621,8 @@ fn multi_seat_directory_graduation_and_recovery() {
     assert_eq!(view.key_epoch, 1);
     assert_eq!(view.devices.keys, devices(1).keys);
     assert!(view.claim.is_none());
+    // Of the three openings sent, the accepted one alone took a lane.
+    assert_eq!(view.requests, 1);
     assert!(n.shown(&key_of(&home)).lamports <= SOL - 15_000);
     for daemon in s.servers {
         rt.block_on(daemon.shutdown());

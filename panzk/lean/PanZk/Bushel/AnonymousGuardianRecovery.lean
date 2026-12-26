@@ -14,9 +14,11 @@ The PQTR16 circuit imports this specification. The eight slots are positions in 
 complete tree. Their salts, the gate and the single eight-bit response mask are private.
 A claim opens once. No spent set or signer identifiers enter the public trace.
 
-Schedule issuance precedes policy commitment. The guardian gets a wallet-specific
-schedule domain derived from the charter before enrollment, the secret salt and gate.
-The proof opens the final charter digest to that same charter and the computed policy.
+Schedule issuance precedes policy commitment. A guardian is sent the wallet's home,
+which is the charter before enrollment, and one digest of the secret salt and gate. It
+computes the schedule domain from the two itself, so the events it commits to and later
+releases are those of the wallet it was named. The proof opens the final charter digest
+to that same home and the computed policy.
 -/
 
 namespace PanZk.Bushel.AnonymousGuardianRecovery
@@ -61,7 +63,8 @@ def nodeTag := "WA/GNODE/v1".toUTF8.data.toList
 def policyTag := "WA/GPROOT/v2".toUTF8.data.toList
 def addressTag := "WA/GADDR/v2".toUTF8.data.toList
 def charterTag := "WA/GCHART/v2".toUTF8.data.toList
-def scopeTag := "WA/GSCOPE/v2".toUTF8.data.toList
+def innerTag := "WA/GINNER/v3".toUTF8.data.toList
+def scopeTag := "WA/GSCOPE/v3".toUTF8.data.toList
 def slotTag := "pqtr/v2/slot-leaf".toUTF8.data.toList
 def pathTag := "pqtr/v1/node".toUTF8.data.toList
 def eventPrefix : Bytes := 0 :: "pqtr/v1/slot".toUTF8.data.toList
@@ -89,8 +92,13 @@ def charterDigest (home address policy : Words) : Words :=
   let assigned := hash50 (addressTag ++ (address.flatMap le8 ++ digestBytes policy))
   hash50 (charterTag ++ (digestBytes home ++ digestBytes assigned))
 
-def scheduleScope (home salt : Words) (gate : Word) : Words :=
-  hash50 (scopeTag ++ (digestBytes home ++ (salt ++ [gate]).flatMap le8))
+/-- What a guardian is sent beside the wallet's home. It hides the salt and the gate. -/
+def scheduleInner (salt : Words) (gate : Word) : Words :=
+  hash50 (innerTag ++ (salt ++ [gate]).flatMap le8)
+
+/-- The schedule's domain, from what a guardian holds: the home and the inner digest. -/
+def scheduleScope (home inner : Words) : Words :=
+  hash50 (scopeTag ++ (digestBytes home ++ digestBytes inner))
 
 def walletLane (scope : Words) (lane : Word) : Word :=
   scope.getD 2 0#64 ^^^ lane
@@ -139,7 +147,9 @@ structure Policy where
   member : Nat → Word
   root : Nat → Words
 
-def Policy.scope (p : Policy) := scheduleScope p.home p.salt p.gate
+def Policy.inner (p : Policy) := scheduleInner p.salt p.gate
+
+def Policy.scope (p : Policy) := scheduleScope p.home p.inner
 
 def Policy.commitment (p : Policy) (i : Nat) : Bytes :=
   header (p.member i) (p.scope.getD 0 0#64) (p.scope.getD 1 0#64) ++ (p.root i).flatMap le8
@@ -804,7 +814,7 @@ theorem opens_or_collision {P : AnonCharter} {p : Policy} {addr : Words} {lane :
         List.append_assoc, List.append_assoc] at hp
       have salt := List.append_inj_left hp (by rw [flatMap_le8_length, flatMap_le8_length, hv.salt, he.salt])
       refine .inl ⟨hg, hs, ?_⟩
-      simp only [Policy.scope, scheduleScope, List.flatMap_append, hh, salt, gate]
+      simp only [Policy.scope, Policy.inner, scheduleScope, scheduleInner, List.flatMap_append, hh, salt, gate]
     · exact .inr (.inl ⟨hp, hv.policy.symm.trans he.root⟩)
   · refine .inr (.inr (.inr ⟨hc, ?_⟩))
     have h := hv.charter
@@ -1516,8 +1526,8 @@ def honestHome : Words := List.replicate 7 0#64
 def honestSalt : Words := List.replicate 4 0#64
 
 def honestRoot (lane : Word) (i : Nat) : Words :=
-  if i = 0 then honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane
-  else unusedRoot i (honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane)
+  if i = 0 then honestResponse.root (scheduleScope honestHome (scheduleInner honestSalt 1#64)) lane
+  else unusedRoot i (honestResponse.root (scheduleScope honestHome (scheduleInner honestSalt 1#64)) lane)
 
 /-- One release of eight is asked for, and slot 0 gives it. -/
 def honestWitness (lane : Word) : Witness where
@@ -1559,7 +1569,7 @@ theorem word_ne_succ (x : Word) : x ≠ x + 1#64 := by
 theorem honestRoot_inj (lane : Word) {i j : Nat} (hi : i < 8) (hj : j < 8)
     (h : honestRoot lane i = honestRoot lane j) : i = j := by
   unfold honestRoot at h
-  generalize honestResponse.root (scheduleScope honestHome honestSalt 1#64) lane = r at h
+  generalize honestResponse.root (scheduleScope honestHome (scheduleInner honestSalt 1#64)) lane = r at h
   by_cases hi0 : i = 0 <;> by_cases hj0 : j = 0
   · rw [hi0, hj0]
   · rw [ite_eq_left hi0, ite_eq_right hj0] at h

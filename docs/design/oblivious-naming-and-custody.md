@@ -152,7 +152,7 @@ pub enum RoutedCapSlot {
 
 #### 2. Anonymous guardian recovery in `wallet-authority`
 
-A recovery turn carries the poster seat and one PQTR16 proof. The receiver reads the charter and pending request from its own state. The verification key has exactly 15 public words, in order – the policy root (7), the final charter digest (7) and the claim lane (1). Each 50-byte digest uses six little-endian words and a final zero-extended two-byte word. The seat is also bound in the proof transcript.
+A recovery turn carries the poster seat, the new devices and one PQTR16 proof, and the seat's poster signs it: the request and its opening are one turn. The receiver reads the charter and the seat's next lane from its own state. A poster's request alone is refused, so nothing takes a lane without the guardians' quorum, and an open request is replaced only by another accepted proof. The verification key has exactly 15 public words, in order – the policy root (7), the final charter digest (7) and the claim lane (1). Each 50-byte digest uses six little-endian words and a final zero-extended two-byte word. The seat and the digest of the new devices are also bound in the proof transcript.
 
 **Enrollment.** Start a fresh `Enrollment` for each named wallet. The charter has no public guardians and uses the constant closed formula `Threshold(1, [])`. Posters, delay and the presence of a Solana address are fixed before enrollment. Let `home` be the 50-byte digest of this charter with the anonymous policy absent and any Solana address set to zero. The actual address is assigned from the ledger key and genesis state after enrollment.
 
@@ -161,7 +161,8 @@ The owner privately gives each guardian a schedule invitation. A general-purpose
 Use TurboSHAKE256 with domain byte `0x1f` and 50 output bytes for `H50`. All integers below are little-endian.
 
 ```text
-scope  = H50("WA/GSCOPE/v2" || home || charter_salt32 || u64(gateSpec))
+inner  = H50("WA/GINNER/v3" || charter_salt32 || u64(gateSpec))
+scope  = H50("WA/GSCOPE/v3" || home || inner)
 leaf_i = H50("WA/GLEAF/v1" || leaf_salt_i32 || u32(i) || commitment_i56)
 node   = H50("WA/GNODE/v1" || left50 || right50)
 policy = H50("WA/GPROOT/v2" || charter_salt32 || u64(8) || u64(gateSpec) || tree_root50)
@@ -169,11 +170,11 @@ assigned = H50("WA/GADDR/v2" || solana_address_or_zero32 || policy)
 charter_digest = H50("WA/GCHART/v2" || home || assigned)
 ```
 
-For `pqtr_sched::Tag::round`, the first three words of `scope` give the chain, epoch and round mask. The round is the mask XOR the claim lane, with outcome zero. `GuardianSchedule::tags` provisions lanes 0 through 15. The sorted Merkle position can differ from the lane. Each guardian returns a 56-byte commitment containing the member (4), chain (8), epoch (8), count (4) and root (32). The prover needs the full private tree, including inactive slots. Keep this material available for recovery. The charter salt and eight leaf salts are independent OS-random draws.
+A guardian is sent `home` and `inner` (an `Invitation`), compares `home` with the wallet it means to guard, and derives `scope` itself. Its `GuardianBook` commits and releases by `home`, so an event it releases is one of the wallet it was asked about. For `pqtr_sched::Tag::round`, the first three words of `scope` give the chain, epoch and round mask. The round is the mask XOR the claim lane, with outcome zero. `GuardianSchedule::tags` provisions lanes 0 through 15. The sorted Merkle position can differ from the lane. Each guardian returns a 56-byte commitment containing the member (4), chain (8), epoch (8), count (4) and root (32). The prover needs the full private tree, including inactive slots. Keep this material available for recovery. The charter salt and eight leaf salts are independent OS-random draws.
 
 **Opening.** The low gate byte is the minimum number of responding slots. Each nonzero higher byte names a conjunction of required slots. If any are present, at least one must hold. The all-zero gate fails closed. The packer rejects formulas it cannot represent. One private bit per slot selects a response. The circuit checks eight pairwise distinct schedule roots, computes the full three-level policy tree and checks the private gate on that same mask. Each selected seed and key hash must open the committed PQTR leaf through a four-sibling Keccak-256 path. The extra PQTR seed-to-key fraud check runs at the prover.
 
-No per-guardian value is published. Hiding relies on the salted commitments and the zero-knowledge proof. Raw responses must stay private. The response domain identifies the enrollment, while the proof binds the final address and policy too. Never reuse a private enrollment for another account. The fixed schedule needs a provisioned lane for each request. A veto consumes a request, and a later post gets a fresh lane. Only an unopened pending claim can start its timelock.
+No per-guardian value is published. Hiding relies on the salted commitments and the zero-knowledge proof. Raw responses must stay private. The response domain identifies the enrollment, while the proof binds the final address and policy too. Never reuse a private enrollment for another account. The fixed schedule has a provisioned lane for each of sixteen accepted openings in a wallet's life. A vetoed request has spent its lane, and the next opening needs releases for the next one.
 
 ---
 

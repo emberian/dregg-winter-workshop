@@ -361,8 +361,8 @@ theorem preonboardClaimCircuit_sound {pub : Words} {w : Trace}
 /-! ## Eight-slot monotone gates -/
 
 open PanZk.Bushel.AnonymousGuardianRecovery
-  (activeBit activeCount clause covers evalGateMask leafTag nodeTag policyTag scopeTag charterTag addressTag
-   leafHash nodeHash treeRoot computeGuardianPolicyRoot scheduleScope walletLane)
+  (activeBit activeCount clause covers evalGateMask leafTag nodeTag policyTag innerTag scopeTag charterTag addressTag
+   leafHash nodeHash treeRoot computeGuardianPolicyRoot scheduleInner scheduleScope walletLane)
 
 namespace Guardian
 
@@ -729,7 +729,8 @@ def recoveryBody (sch : Family α) : SlabM (Handles α) := do
   let assigned ← hash50W addressTag (full address.words ++ digest policy)
   let finalDigest ← hash50W charterTag (digest home ++ digest assigned)
   assertEqVec charter finalDigest
-  let scope ← hash50W scopeTag (digest home ++ full (salt.append (WVec.ofSingle gate)).words)
+  let inner ← hash50W innerTag (full (salt.append (WVec.ofSingle gate)).words)
+  let scope ← hash50W scopeTag (digest home ++ digest inner)
   let round ← andLinW ((scopeWord scope 2).lin.xor lane.lin) (SlabLin.const (BitVec.allOnes 64))
   let p : Private := ⟨gate, mask, scope, round⟩
   let slots ← tabulateW (slotW (p.schedule sch) p) 7
@@ -749,7 +750,7 @@ structure Handles.Valid (sch : Family α) (h : Handles α) (w : Trace) : Prop wh
     PanZk.Bushel.AnonymousGuardianRecovery.charterDigest (h.home.vals w) (h.address.vals w)
       (h.statement.guardianPolicyRoot.vals w)
   scope : h.secret.scope.vals w =
-    scheduleScope (h.home.vals w) (h.charterSalt.vals w) (h.secret.gateSpec.val w)
+    scheduleScope (h.home.vals w) (scheduleInner (h.charterSalt.vals w) (h.secret.gateSpec.val w))
   round : h.secret.lane.val w = walletLane (h.secret.scope.vals w) (h.statement.claimLane.val w)
   slots : ∀ i < 8, Slot.Valid (h.secret.schedule sch) h.secret w i (h.slots i)
   distinct : PairwiseActiveNeq ((List.range 8).map fun i => (true, (h.slots i).guardianRoot.vals w))
@@ -782,6 +783,7 @@ theorem recoveryBody_sound (w : Trace) (sch : Family α) :
   apply (hash50W_sound w _ _).step; intro assigned ha
   apply (hash50W_sound w _ _).step; intro finalDigest hf
   apply (assertEqVec_sound w charter finalDigest).step; intro _ he
+  apply (hash50W_sound w _ _).step; intro inner hinner
   apply (hash50W_sound w _ _).step; intro scope hscope
   apply (andLinW_sound w _ _).step; intro round hr
   let p : Private := ⟨gate, mask, scope, round⟩
@@ -796,7 +798,8 @@ theorem recoveryBody_sound (w : Trace) (sch : Family α) :
   apply SlabSound.pure
   rw [bytes_append, bytes_vec, bytes_digest] at ha
   rw [bytes_append, bytes_digest, bytes_digest, ha] at hf
-  rw [bytes_append, bytes_digest, bytes_vec, WVec.vals_append, WVec.vals_ofSingle] at hscope
+  rw [bytes_vec, WVec.vals_append, WVec.vals_ofSingle] at hinner
+  rw [bytes_append, bytes_digest, bytes_digest, hinner] at hscope
   rw [eval_xor, WWord.eval_lin, WWord.eval_lin, eval_const, BitVec.and_allOnes,
     scopeWord_val _ _ 2 (by decide)] at hr
   rw [bytes_append, bytes_vec, WVec.vals_append, WVec.vals_cons, WVec.vals_ofSingle,
@@ -840,7 +843,8 @@ theorem namingCircuit_block_sizes :
     seedTag.length + 8 + 32 ≤ 135 ∧
     leafTag.length + 32 + 4 + 32 ≤ 135 ∧
     addressTag.length + 32 + 50 ≤ 135 ∧
-    scopeTag.length + 50 + 32 + 8 ≤ 135 ∧
+    innerTag.length + 32 + 8 ≤ 135 ∧
+    scopeTag.length + 50 + 50 ≤ 135 ∧
     charterTag.length + 50 + 50 ≤ 135 ∧
     nodeTag.length + 50 + 50 ≤ 135 ∧
     policyTag.length + 32 + 8 + 8 + 50 ≤ 135 := by decide
@@ -1178,7 +1182,7 @@ theorem pqtr16_refines_statement (s : Statement) (hlen : s.policy.length = 7) {w
 
 /-! ## Concrete traces
 
-Independent PyCryptodome TurboSHAKE256 (domain 31) and Keccak-256 outputs. Supply the
+TurboSHAKE256 (domain 31) and Keccak-256 outputs of a separate implementation. Supply the
 public words and private inputs, schedule the remaining words from the rows, and evaluate
 every row. The invalid cases include the recomputed hashes of the changed input.
 -/
@@ -1228,7 +1232,7 @@ def claimExample (bad : Bool) : Option Nat :=
     put h.canonHandleWords handle ++ put h.senderSalt salt ++ put h.notaryFactDigest fact ++
     (List.range 8).map fun i => (act + i, if i = 0 then 0x010101 else 0))
 
-/-- PyCryptodome vectors for distinct and repeated roots. The second
+/-- Vectors for distinct and repeated roots. The second
 case recomputes the entire tree and both public digests. -/
 def recoveryExample {α : Type} (body : SlabM (Handles α)) (duplicate : Bool)
     (outputs : Words × Words) (root : Nat → Words) (advice : Nat → α → Inputs) : Option Nat :=
@@ -1243,32 +1247,32 @@ def recoveryExample {α : Type} (body : SlabM (Handles α)) (duplicate : Bool)
         advice (source i) slot.opening.witness)
 
 def directRoot : Nat → Words
-  | 0 => [0x6f7f84df30642594,0x25cc010478e36f60,0x7fe69d4097321359,0x44eaf30aee56003d]
-  | 2 => [0x8afe403b4f326c15,0x2a8de969cfd69418,0x5a25378585d2431f,0x4fb26bc26f6ce3be]
-  | 7 => [0x246ca166f6915b91,0x9c1c321bd7c26c1f,0x9c44f91ccd34057d,0x32a07cb4f5cb33f3]
+  | 0 => [0xdd13a829683314c1,0x22422664efe8a047,0x10db5a1f6bafff2,0x4c9d36121b2bde6d]
+  | 2 => [0x91b94d92e4f1960c,0xccdaa7973fa196bd,0x66fa847322c4023,0x14a2b3b941ca06f2]
+  | 7 => [0x4edbb7b0091eb38,0x42a0c1aec8d50098,0xb1d31a5b8811657d,0xb95f584677322701]
   | i => [BitVec.ofNat 64 (1+i),0,0,0]
 
 def directExample (duplicate : Bool) : Option Nat :=
   let outputs : Words × Words := if duplicate then
-    ([0x5343afd820b71530,0xa54bb064e4e0bc57,0xc9cab48898d5083,0xe675c2fc278b01fd,0x1271a6092d0b4feb,0xa9a99b9e9fbbe9bb,0x828c],
-     [0x698168fff12f69a8,0x9ba715c4df11023a,0xbb7367c21a55c897,0x5aae71292ee55cba,0x35bf35b33e1b341b,0xde92ea7f017d26ff,0xcec1]) else
-    ([0xfec6ff32a524ceed,0xf4fd34c2ca448083,0xae0b4245dd9283bd,0x50a978da02c30aec,0x126634a4884b9564,0x462906d81efe89a2,0x1210],
-     [0x1790b00d2ae0f040,0xce951d4a37774f8,0xee0c3ecab9d6530b,0x9ac971cf8197a900,0x6a3af2c923c54d93,0x16157ae70fec473b,0xced3])
+    ([0xc4caf6d03180bbbc,0xccee2db687cc00e3,0xe775bf9fa974e7ac,0xc44716fc7b636f9a,0x14c07a2b7d899a1d,0xfad20eea8da0c1d,0x3faf],
+     [0x9457026348ff359,0xe8a9ef11461794d4,0x9ad99c033c02c21a,0x3dfad16e614d8c39,0xdf87a11c737bb303,0xeab7ddac5a622b8e,0x1a0e]) else
+    ([0xdf7c97959b1b6a85,0x56bd91f26c0a7d0e,0xad3b5d6854456313,0xe49594b6089c52f4,0x8072f8ec95a6b043,0xdf749eed97a5835d,0x50c9],
+     [0x91f88b375c18df1a,0x8b2a238c2be7f6c1,0x1d14e0df614f00da,0x64d15ce504b2399b,0x13decc32f6da73e6,0x4366d212c9c810ab,0x379d])
   recoveryExample anonGuardianRecoveryBody duplicate outputs directRoot
     (fun i v => put v [BitVec.ofNat 64 (1+i),2,3,4])
 
 def pqtrRoot : Nat → Words
-  | 0 => [0x6da3d57ee93a9368,0x5f3dfed7d654c5af,0xa96a11d5b0fbee74,0xb97e04e6a2a681cc]
-  | 2 => [0x9a1da11e9d921d94,0xa4479f4e026058bb,0xbdc7853d4732fbca,0xf170e51e8f2f4ab0]
-  | 7 => [0xa553d20c35b85e26,0xc66237c567ad6f87,0xb7d7b5e15b384901,0x83fb48131091bd1a]
+  | 0 => [0x5a5982c7954e07dc,0x93487fe30a41853,0x29306ed60b278cd3,0xf9c0b85cf2b8da8d]
+  | 2 => [0xb526cabfa29b9c5a,0x5867719c1e42bb00,0x831b7de15a153273,0x8908d394bfbcb8d9]
+  | 7 => [0x34d466241568612,0xcd266fdece9a6a5,0xd671e3be6e8ad321,0x2fe9f93cf65b5dc3]
   | i => [BitVec.ofNat 64 (1+i),0,0,0]
 
 def pqtrExample (duplicate wrongIndex : Bool) : Option Nat :=
   let outputs : Words × Words := if duplicate then
-    ([0xaf03760a8a7897b5,0x21aa38341b83d786,0x7d100f071f9182f1,0xc154ca44fe6fe8c1,0x6ae41a723a9d31da,0x6450707e0ee609bc,0x6c12],
-     [0xa575292e185b2891,0xc3f8de8ce3b1b55f,0x323aa28da2f0578f,0x4cbd5dc7222022a7,0x33e104a0ab7b14e8,0xaffedff9cb1ebbee,0xa09b]) else
-    ([0xb46838e7dc63e4d1,0x6f10d69e3d0cb7d5,0x14a5b2ed54650967,0x7ac0ce81bd898099,0xb2967ed9069a0622,0x80800843ffcdd799,0x9fd6],
-     [0xf46c67bb287e1c14,0x929fd98fc78db752,0x471f22c920bb1466,0x79c3374bfd2f893d,0x1331116fb9ff94df,0xc4a211f9bc90d937,0x75cc])
+    ([0x7e5c31c016f14617,0x8a422d084e79131c,0xee770eeaab96c396,0xb0bba1a40807e595,0x2377c702d558606,0xa024fa0ed7d33360,0xae28],
+     [0x95b1f838ac3d3e19,0xec81b65f9d3dfe5,0xac2b67116f3e9e32,0x29f2038031514d39,0x388eaec79409e9f,0xdcf4bdb9f80922ac,0x73d]) else
+    ([0x147e9a24ea7511ac,0xe18e34f92abcc31b,0xbb5b3ac798df5baa,0xc93a52cdf31bc310,0x4d6f9126b9c14773,0xf4fbf8f08c2f981c,0xc35c],
+     [0x918ecb8a3e1bd748,0x33b9d66aed13a68c,0x7369077b03d445d5,0x8a44793f4035977,0x88981abaf0682a0c,0xc345b6892e9e7bd3,0x9da1])
   recoveryExample pqtr16GuardianRecoveryBody duplicate outputs pqtrRoot fun i r =>
     [(r.member.idx, BitVec.ofNat 64 (100+i)), (r.index.idx, if wrongIndex && i == 0 then 12 else 13)] ++
       put r.seed [BitVec.ofNat 64 (1+i),2,3,4,5,6,7,8] ++ put r.keyHash [9,10,11,12] ++

@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Private guardian enrollment and proof-only recovery.
 //!
-//! Freeze the wallet, call [`Enrollment::new`], then send only the resulting
-//! [`GuardianSchedule`] to each guardian. Each privately returns a 16-event commitment
-//! for this wallet. Keep the [`SaltedGuardianTree`] off the ledger. At recovery
-//! the prover collects releases privately and sends only [`Pqtr16Proof`].
+//! Freeze the wallet, call [`Enrollment::new`], then send its [`Invitation`] to each
+//! guardian: the wallet's home and one digest of what only the owner holds. A guardian
+//! keeps a [`GuardianBook`], which derives the sixteen events from the two and commits
+//! to them under the wallet it was named. Keep the [`SaltedGuardianTree`] off the
+//! ledger. At recovery each guardian releases by the wallet's home, the prover collects
+//! the releases privately, and the request reaches the ledger with its [`Pqtr16Proof`]
+//! in one turn.
 
 mod pqtr16;
 pub use pqtr16::Pqtr16Proof;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use dsig_field::{keccak::turboshake256, rng::XofRng};
 use panzk_zkvm::solana_squared::guarded_wallet::Formula;
 use pqtr_core::Slot;
-use pqtr_sched::{Commitment, FraudProof, Release, Tag};
+use pqtr_sched::{Commitment, FraudProof, Master, Release, Tag};
 use zeroize::Zeroizing;
 
 use crate::floor::State;
-use crate::policy::Charter;
+use crate::policy::{Charter, Keys};
 use crate::quorum::Gate;
 use crate::{Digest, Refusal};
 
@@ -114,7 +117,30 @@ impl AnonymousGuardianCharter {
     }
 }
 
-/// Private invitation. All tags of one PQTR epoch share the same chain and epoch.
+/// What a guardian is sent. `home` is the wallet: its charter before enrollment, which
+/// the guardian compares with the wallet it is asked to guard. `inner` commits to the
+/// charter salt and the gate and tells the guardian neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invitation {
+    pub home: Digest,
+    pub inner: Digest,
+}
+
+impl Invitation {
+    fn of(home: &Digest, salt: &[u8; 32], spec: u64) -> Self {
+        Self { home: *home, inner: ts256(&[b"WA/GINNER/v3", salt, &spec.to_le_bytes()]) }
+    }
+
+    /// The events of the wallet `home`. Whoever holds the invitation computes them;
+    /// nobody is handed a schedule to take on trust.
+    pub fn schedule(&self) -> GuardianSchedule {
+        let scope: Digest = ts256(&[b"WA/GSCOPE/v3", &self.home, &self.inner]);
+        let word = |i| u64::from_le_bytes(scope[i..i + 8].try_into().unwrap());
+        GuardianSchedule { chain_id: word(0), epoch: word(8), lane_mask: word(16) }
+    }
+}
+
+/// All tags of one PQTR epoch share the same chain and epoch.
 /// XOR is a permutation of u64, so no two requests in a wallet share a round.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct GuardianSchedule {
@@ -124,11 +150,6 @@ pub struct GuardianSchedule {
 }
 
 impl GuardianSchedule {
-    fn derive(home: &Digest, salt: &[u8; 32], spec: u64) -> Self {
-        let scope: Digest = ts256(&[b"WA/GSCOPE/v2", home, salt, &spec.to_le_bytes()]);
-        let word = |i| u64::from_le_bytes(scope[i..i + 8].try_into().unwrap());
-        Self { chain_id: word(0), epoch: word(8), lane_mask: word(16) }
-    }
 
     pub fn event(&self, lane: u64) -> Tag {
         Tag::round(Slot {
@@ -178,8 +199,13 @@ impl Enrollment {
         })
     }
 
+    /// What each guardian is sent.
+    pub fn invitation(&self) -> Invitation {
+        Invitation::of(&self.home, &self.salt, self.spec)
+    }
+
     pub fn schedule(&self) -> GuardianSchedule {
-        GuardianSchedule::derive(&self.home, &self.salt, self.spec)
+        self.invitation().schedule()
     }
 
     /// Install only the public root. The unused public formula is cleared.
@@ -235,18 +261,65 @@ impl SaltedGuardianTree {
     }
 }
 
-impl State {
-    /// Only the receiver determines the expected charter and pending request.
-    /// Seat counters survive vetoes and rotations. A successful proof spends
-    /// the claim by starting its timelock.
-    pub fn open_anonymous(&mut self, charter: &Charter, seat: u32, proof: &Pqtr16Proof) -> Result<(), Refusal> {
-        let claim = self.claim(seat)?;
-        if claim.ready.is_some() {
-            return Err(Refusal::Recovery("it is open already"));
+/// A guardian's enrollments under one master secret, by the wallet each is for.
+/// It commits and releases by a wallet's home alone and derives the events itself,
+/// so every release it gives is an event of the wallet it was asked about.
+pub struct GuardianBook {
+    master: Master,
+    member: u32,
+    wallets: BTreeMap<Digest, Digest>,
+}
+
+impl GuardianBook {
+    pub fn new(master: Master, member: u32) -> Self {
+        Self { master, member, wallets: BTreeMap::new() }
+    }
+
+    /// The enrollments to keep: each wallet's home and the inner digest it came with.
+    pub fn enrolled(&self) -> impl Iterator<Item = Invitation> + '_ {
+        self.wallets.iter().map(|(home, inner)| Invitation { home: *home, inner: *inner })
+    }
+
+    /// Commit to the sixteen events of the wallet `invitation.home`. The guardian has
+    /// compared that home with the wallet it means to guard. A wallet is enrolled once:
+    /// a second invitation for it has to be the first.
+    pub fn enroll(&mut self, invitation: &Invitation) -> Result<Commitment, Refusal> {
+        if self.wallets.get(&invitation.home).is_some_and(|inner| *inner != invitation.inner) {
+            return Err(Refusal::Recovery("this wallet is enrolled under another invitation"));
         }
+        let commitment = self.epoch(invitation)?.commitment();
+        self.wallets.insert(invitation.home, invitation.inner);
+        Ok(commitment)
+    }
+
+    fn epoch(&self, invitation: &Invitation) -> Result<pqtr_sched::Epoch, Refusal> {
+        self.master
+            .commit(self.member, &invitation.schedule().tags())
+            .map_err(|_| Refusal::Recovery("the guardian's schedule"))
+    }
+
+    /// The release for request `lane` of the wallet `home`. The guardian has established
+    /// that this wallet's owner asks. No argument names an event: it is the wallet's.
+    pub fn release(&self, home: &Digest, lane: u64) -> Result<Release, Refusal> {
+        let inner = self.wallets.get(home).ok_or(Refusal::Recovery("the guardian is not enrolled for this wallet"))?;
+        let invitation = Invitation { home: *home, inner: *inner };
+        self.master
+            .release(&self.epoch(&invitation)?, invitation.schedule().event(lane))
+            .map_err(|_| Refusal::Recovery("no event of this wallet has that lane"))
+    }
+}
+
+impl State {
+    /// A request and its opening, in one turn. The receiver reads the charter and the
+    /// seat's next lane from its own state; the proof is for that lane and these keys.
+    /// Only an accepted proof takes the lane and replaces a request that stands, so a
+    /// poster without the guardians' quorum changes nothing. The timelock starts here.
+    pub fn open_anonymous(&mut self, charter: &Charter, seat: u32, keys: &Keys, proof: &Pqtr16Proof) -> Result<(), Refusal> {
+        let lane = self.next_lane(seat)?;
         let ready = self.clock.checked_add(charter.timelock()).ok_or(Refusal::Overflow)?;
-        proof.verify(charter, seat, claim.lane)?;
-        self.seats[seat as usize].claim.as_mut().expect("pending claim").ready = Some(ready);
+        proof.verify(charter, seat, lane, keys)?;
+        self.place(seat, keys)?;
+        self.seats[seat as usize].claim.as_mut().expect("the request just placed").ready = Some(ready);
         Ok(())
     }
 }

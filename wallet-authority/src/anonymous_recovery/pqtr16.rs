@@ -11,12 +11,12 @@ const CIRCUIT: &[u8] =
     include_bytes!("../../../dreggference/crates/oblivious-naming/artifacts/pqtr16_guardian_recovery_v1.slbc");
 const RUN: &[u8] = include_bytes!("../../../dreggference/crates/oblivious-naming/artifacts/pqtr16_guardian_recovery_v1.slrn");
 const CIRCUIT_SHA: [u8; 32] = [
-    0xea, 0x6f, 0x2e, 0xde, 0x09, 0x7a, 0x18, 0x92, 0x0e, 0xf1, 0xd0, 0x8f, 0x2f, 0x7c, 0xd3, 0xad,
-    0xb5, 0x4f, 0xb0, 0xb9, 0x59, 0x22, 0x1d, 0x0c, 0x50, 0x3d, 0x58, 0x45, 0xd6, 0xc2, 0x4d, 0xf0,
+    0xe5, 0x4f, 0xde, 0x5a, 0x19, 0x83, 0xd3, 0x18, 0x69, 0x40, 0xd7, 0x6e, 0xff, 0x8c, 0xab, 0x65,
+    0x3f, 0x1c, 0x28, 0x02, 0xd6, 0x97, 0x09, 0x61, 0x30, 0x08, 0xc4, 0xc8, 0x08, 0x90, 0xcb, 0xd3,
 ];
 const RUN_SHA: [u8; 32] = [
-    0xe6, 0x06, 0x0c, 0xb4, 0xd7, 0xf2, 0x45, 0xce, 0xc6, 0x8d, 0xc6, 0xc0, 0xed, 0x24, 0x1b, 0x3b,
-    0xcc, 0xc6, 0xc2, 0x0f, 0xe1, 0x28, 0x2d, 0xa6, 0xd6, 0x29, 0x92, 0x5f, 0xcc, 0x90, 0x8d, 0x3e,
+    0xe6, 0x00, 0xbc, 0xa3, 0x14, 0xe0, 0x63, 0x83, 0xa7, 0x7f, 0xa4, 0x9f, 0xec, 0x7d, 0x5e, 0xd3,
+    0x67, 0xb7, 0xae, 0x93, 0xf8, 0x8c, 0x3e, 0x25, 0x51, 0x8e, 0x48, 0xe7, 0xed, 0x27, 0x9b, 0x57,
 ];
 const INVALID: Refusal = Refusal::Recovery("invalid PQTR16 guardian proof");
 
@@ -28,7 +28,7 @@ fn circuit() -> Result<&'static LoadedSlabCircuit, Refusal> {
                 return None;
             }
             let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
-            (c.mosaic_cost_counts() == (37362, 37195, 0, 0, 0) && c.pub_io_words().iter().copied().eq(0..15)).then_some(c)
+            (c.mosaic_cost_counts() == (37688, 37522, 0, 0, 0) && c.pub_io_words().iter().copied().eq(0..15)).then_some(c)
         })
         .as_ref()
         .ok_or(Refusal::Recovery("PQTR16 artifact mismatch"))
@@ -40,12 +40,12 @@ fn circuit() -> Result<&'static LoadedSlabCircuit, Refusal> {
 fn direct_guardian_descriptor_pin() {
     let bytes = include_bytes!("../../../dreggference/crates/oblivious-naming/artifacts/anon_guardian_recovery_v1.slbc");
     let pin: [u8; 32] = [
-        0x75, 0xed, 0xc3, 0xeb, 0x4b, 0xd6, 0x73, 0xdb, 0x1b, 0x77, 0x6e, 0x91, 0xae, 0xf8, 0xd4, 0x16,
-        0xb9, 0xf5, 0x50, 0x03, 0x79, 0x5d, 0x6f, 0x9e, 0xf5, 0xe2, 0x78, 0xab, 0xbb, 0x29, 0xe0, 0x8b,
+        0x7a, 0x4b, 0xc8, 0xda, 0x57, 0xea, 0xc4, 0x2c, 0xfb, 0xda, 0x53, 0xc3, 0x6c, 0xcf, 0x5f, 0x66,
+        0x7d, 0x13, 0x03, 0xd6, 0x3a, 0x59, 0x9d, 0x56, 0x9f, 0x59, 0x50, 0x3a, 0x94, 0x38, 0x3e, 0x04,
     ];
     assert_eq!(sha256(bytes), pin);
     let c = LoadedSlabCircuit::from_slbc_bytes(bytes).unwrap();
-    assert_eq!(c.mosaic_cost_counts(), (9370, 9355, 0, 0, 0));
+    assert_eq!(c.mosaic_cost_counts(), (9696, 9682, 0, 0, 0));
     assert!(c.pub_io_words().iter().copied().eq(0..15));
 }
 
@@ -73,7 +73,8 @@ pub(super) fn packed(gate: &Gate) -> Result<u64, Refusal> {
 }
 
 /// The wire form is one canonical SlabCircuitProof. The receiver constructs
-/// the statement from the wallet and claim, including all 50 charter bytes.
+/// the statement from the wallet and the seat's next lane, including all 50
+/// charter bytes, and the transcript's context from the seat and the new keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pqtr16Proof {
     pub proof: Vec<u8>,
@@ -92,8 +93,10 @@ fn public(charter: &Charter, lane: u64) -> Result<[u64; 15], Refusal> {
     Ok(public)
 }
 
-fn context(seat: u32) -> Vec<u8> {
-    [b"wallet-authority/pqtr16/v2".as_slice(), &seat.to_le_bytes()].concat()
+/// A proof is for one seat and one set of new devices. Another request in
+/// the same lane, with other keys, needs another proof.
+fn context(seat: u32, keys: &Keys) -> Vec<u8> {
+    [b"wallet-authority/pqtr16/v3".as_slice(), &seat.to_le_bytes(), &keys.digest()].concat()
 }
 
 fn gate_open(spec: u64, mask: u8) -> bool {
@@ -157,6 +160,7 @@ impl Pqtr16Proof {
         charter: &Charter,
         seat: u32,
         lane: u64,
+        keys: &Keys,
         tree: &SaltedGuardianTree,
         releases: &[(u8, Release)],
     ) -> Result<Self, Refusal> {
@@ -171,15 +175,16 @@ impl Pqtr16Proof {
         let witness = Zeroizing::new(c.run(RUN, &inputs).map_err(|_| INVALID)?);
         let mut rng = XofRng::from_os().map_err(|_| Refusal::Recovery("guardian proof entropy unavailable"))?;
         let proof = prove_slab_circuit(
-            c, &public, &witness, &context(seat), BinZkProfile::Standard128, Destination::Offchain, &mut rng,
+            c, &public, &witness, &context(seat, keys), BinZkProfile::Standard128, Destination::Offchain, &mut rng,
         ).map_err(|_| INVALID)?.to_wire_bytes();
         Ok(Self { proof })
     }
 
-    pub fn verify(&self, charter: &Charter, seat: u32, lane: u64) -> Result<(), Refusal> {
+    pub fn verify(&self, charter: &Charter, seat: u32, lane: u64, keys: &Keys) -> Result<(), Refusal> {
         let public = public(charter, lane)?;
         let proof = SlabCircuitProof::from_wire_bytes(&self.proof).map_err(|_| INVALID)?;
-        verify_slab_circuit(circuit()?, &public, &context(seat), BinZkProfile::Standard128, Destination::Offchain, &proof)
+        let context = context(seat, keys);
+        verify_slab_circuit(circuit()?, &public, &context, BinZkProfile::Standard128, Destination::Offchain, &proof)
             .map_err(|_| INVALID)
     }
 }

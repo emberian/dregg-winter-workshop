@@ -30,6 +30,7 @@ impl Devices {
 
 /// Threshold ML-DSA devices, a single poster and a PQTR16 guardian policy.
 /// Neither the guardian schedules nor a private opening are wire fields.
+/// A request for new devices reaches the ledger with its guardian proof.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -176,8 +177,7 @@ pub enum Action {
     Standard { message: String, balance: u64, price: u64 },
     Cold { message: String },
     Freeze,
-    Post { devices: Devices },
-    OpenAnonymous { proof: String },
+    OpenAnonymous { devices: Devices, proof: String },
     Veto,
     Tick { time: u64, releases: Vec<(u32, String)> },
     Finish,
@@ -211,9 +211,8 @@ impl Request {
                 quote: Some(Quote(vec![Holding { asset: Asset::Sol, balance: (*balance).into(), price: *price }])) },
             Action::Cold { message } => Turn::Cold(wa::ColdAct::Execute(sol(message)?)),
             Action::Freeze => Turn::Freeze,
-            Action::Post { devices } => Turn::Post { seat: 0, keys: devices.read()? },
-            Action::OpenAnonymous { proof } => Turn::OpenAnonymous {
-                seat: 0, proof: Pqtr16Proof { proof: unhex("guardian proof", proof)? },
+            Action::OpenAnonymous { devices, proof } => Turn::OpenAnonymous {
+                seat: 0, keys: devices.read()?, proof: Pqtr16Proof { proof: unhex("guardian proof", proof)? },
             },
             Action::Veto => Turn::VetoClaim { seat: 0 },
             Action::Tick { time, releases } => Turn::Tick { time: *time, releases: releases.iter().map(|(i, r)| {

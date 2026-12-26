@@ -42,9 +42,10 @@ pub enum Turn {
     Post { seat: u32, keys: Keys },
     /// Anybody, with the guardians' releases for the request's lane.
     Open { seat: u32, releases: Releases },
-    /// The seat and a canonical PQTR16 proof. The verifier reads the wallet
-    /// and claim lane from the charter and local state.
-    OpenAnonymous { seat: u32, proof: crate::anonymous_recovery::Pqtr16Proof },
+    /// The poster of the seat, with a canonical PQTR16 proof for these keys in the
+    /// seat's next lane: a request and its opening at once. The verifier reads the
+    /// wallet and the lane from the charter and local state.
+    OpenAnonymous { seat: u32, keys: Keys, proof: crate::anonymous_recovery::Pqtr16Proof },
     /// Any one device, from its vetoes.
     VetoClaim { seat: u32 },
     /// The witnesses.
@@ -97,8 +98,8 @@ impl Turn {
                 w.u8(11).u64(*seat as u64).raw(&keys.digest());
             }
             Turn::Open { seat, releases } => write_releases(w.u8(12).u64(*seat as u64), releases)?,
-            Turn::OpenAnonymous { seat, proof } => {
-                w.u8(19).u64(*seat as u64).bytes(&proof.proof);
+            Turn::OpenAnonymous { seat, keys, proof } => {
+                w.u8(19).u64(*seat as u64).raw(&keys.digest()).bytes(&proof.proof);
             }
             Turn::VetoClaim { seat } => {
                 w.u8(13).u64(*seat as u64);
@@ -127,7 +128,7 @@ impl Turn {
 #[derive(Clone, Debug)]
 pub struct Envelope {
     pub turn: Turn,
-    /// By the devices; of a post, by its poster, at place 0.
+    /// By the devices; of a post or an anonymous opening, by its poster, at place 0.
     pub approval: Approval,
     pub witnesses: Approval,
 }
@@ -214,8 +215,8 @@ impl State {
             Turn::Cold(_) | Turn::QueueExit(_) | Turn::VetoExit | Turn::RunExit(_) => self.message(charter, 2, self.cold_nonce, 0, true, &what),
             Turn::Freeze => self.message(charter, 3, self.freeze_epoch, 0, false, &what),
             Turn::VetoClaim { seat } => self.message(charter, 4, self.claim(*seat)?.lane, 0, false, &what),
-            Turn::Post { seat, .. } => self.message(charter, 5, self.next_lane(*seat)?, 0, false, &what),
-            Turn::Open { .. } | Turn::OpenAnonymous { .. } | Turn::Tick { .. } => self.message(charter, 6, self.turns, 0, false, &what),
+            Turn::Post { seat, .. } | Turn::OpenAnonymous { seat, .. } => self.message(charter, 5, self.next_lane(*seat)?, 0, false, &what),
+            Turn::Open { .. } | Turn::Tick { .. } => self.message(charter, 6, self.turns, 0, false, &what),
         })
     }
 
@@ -225,11 +226,11 @@ impl State {
             Turn::Spend { hot: false, .. } | Turn::Pulled { .. } => By::Gate(self.keys.standard.clone()),
             Turn::Cold(_) | Turn::Rotate(_) | Turn::QueueExit(_) => By::Gate(self.keys.cold.clone()),
             Turn::Freeze | Turn::VetoExit | Turn::VetoClaim { .. } => By::Device,
-            Turn::Post { seat, .. } => {
+            Turn::Post { seat, .. } | Turn::OpenAnonymous { seat, .. } => {
                 let p = charter.recovery.posters.get(*seat as usize).ok_or(Refusal::Recovery("no such seat"))?;
                 By::Poster(Authority::MlDsa65(*p))
             }
-            Turn::RunExit(_) | Turn::Open { .. } | Turn::OpenAnonymous { .. } | Turn::Finish { .. } | Turn::Tick { .. } => By::Nobody,
+            Turn::RunExit(_) | Turn::Open { .. } | Turn::Finish { .. } | Turn::Tick { .. } => By::Nobody,
         })
     }
 
@@ -352,9 +353,9 @@ impl State {
                 self.exit = None;
                 effects = self.exit_effects(charter, p)?;
             }
-            Turn::Post { seat, keys } => self.post(*seat, keys)?,
+            Turn::Post { seat, keys } => self.post(charter, *seat, keys)?,
             Turn::Open { seat, releases } => self.open(charter, *seat, releases)?,
-            Turn::OpenAnonymous { seat, proof } => self.open_anonymous(charter, *seat, proof)?,
+            Turn::OpenAnonymous { seat, keys, proof } => self.open_anonymous(charter, *seat, keys, proof)?,
             Turn::VetoClaim { seat } => self.veto_claim(charter, *seat, device.ok_or(Refusal::GateClosed)?)?,
             Turn::Finish { seat } => {
                 let keys = self.mature(*seat)?.clone();

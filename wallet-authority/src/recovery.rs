@@ -71,7 +71,17 @@ impl State {
         self.seats.get(seat as usize).and_then(|s| s.claim.as_ref()).ok_or(Refusal::Recovery("no request there"))
     }
 
-    pub(crate) fn post(&mut self, seat: u32, keys: &Keys) -> Result<(), Refusal> {
+    /// A poster's request alone. Where the guardians are anonymous a request comes with its opening
+    /// ([`State::open_anonymous`]): a schedule has sixteen events, and a request by itself takes none.
+    pub(crate) fn post(&mut self, charter: &Charter, seat: u32, keys: &Keys) -> Result<(), Refusal> {
+        if charter.anonymous_guardians.is_some() {
+            return Err(Refusal::Recovery("this charter takes a request with its anonymous opening"));
+        }
+        self.place(seat, keys)
+    }
+
+    /// The request for `keys` at `seat`, in the seat's next lane, in place of the one that stood there.
+    pub(crate) fn place(&mut self, seat: u32, keys: &Keys) -> Result<(), Refusal> {
         keys.validate()?;
         let (lane, posted_at) = (self.next_lane(seat)?, self.clock);
         let s = &mut self.seats[seat as usize];
