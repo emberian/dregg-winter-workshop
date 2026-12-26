@@ -172,10 +172,6 @@ premise never established	Dsig.Spine.StatelessGapAndClockWheel.ValidGapSplit	run
 premise never established	Dsig.Tactics.AxiomAudit.UndocumentedExternalRel	meant
 premise never established	Dsig.Verifier.ArxCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step
 premise never established	Dsig.Verifier.ClaimBatchSpec.Placed.WF	meant: a placed piece's axes fit its segment and table
-premise never established	Dsig.Verifier.FlatCHidEnd.Calls	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.FlatCHidEnd.OpsSound	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.FlatCHidEnd.ReceiverSound	trust: Rust's operations under the compiled hiding verifier
-premise never established	Dsig.Verifier.FlatCHidEnd.RunSound	trust: Rust's operations under the compiled hiding verifier
 premise never established	Dsig.Verifier.FlatCModel.Accepts	run: the compiled flat verifier accepts, draws from the duplex
 premise never established	Dsig.Verifier.FlatCStmt.BindingIs	run: flat_lean::statement writes the binding words
 premise never established	Dsig.Verifier.IntMulCEnd.Inv	meant: the invariant tying Rust's scratch list to the model, step by step

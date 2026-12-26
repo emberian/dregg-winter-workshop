@@ -33,7 +33,11 @@ opening is that run's.
 
 **The trust.** `FlatC.verify` reads only words for its control flow, so the calls `fl_verify` makes
 are the runs `0 .. E.w 2` in order on their records and then the ending
-(`FlatCHidModel.verify_hid_state`). `OpsSound` has one clause for each: `RunSound` (`fl_run`,
+(`FlatCHidModel.verify_hid_state`). The clauses are stated of any operations on words (`Supplied`: the
+words read, each receiver's operations, the product check's, the claim batch's); Rust's are
+`Supplied.extern`, and `Dsig.Verifier.WorkedFlatHid` meets every clause with operations written in Lean,
+at an evaluation that did not fail and at a bank at which everything it kept holds. `OpsSound` has one
+clause for each: `RunSound` (`fl_run`,
 `fl_seal` of one run), the claims (`fl_claim`), `BatchSound` (`fl_hbatch`), `FoldRun`
 (`fl_fold`). Each asks the receiver's own per-call `OpsSound` of the arena that call left, and what
 the glue of `flat_lean.rs` adds: the product check reads the factors the receiver multiplied, every
@@ -80,12 +84,36 @@ structure HFArena (F : Type) where
   foldCx : UInt64
   fold : HArena F
 
+/-- **The operations the calls of one evaluation are made with**, each by the address its call was given: the words
+`fl_word` reads, the receivers' (`wr_*`, `im_*`, `ax_*`, `sw_*`), the product check's and the bank fold's (`se_*`), the
+claim batch's (`cb_*`). The clauses below are stated of any such operations. Rust's are the bodiless externs
+(`Supplied.extern`), of which Lean proves nothing; `Dsig.Verifier.WorkedFlatHid` writes some in Lean and meets every
+clause with them, at an evaluation that did not fail. -/
+structure Supplied where
+  word : UInt64 → UInt64 → UInt64
+  wr : UInt64 → WordRowsC.RecvOps UInt64 UInt64
+  im : UInt64 → IntMulC.Ops UInt64 UInt64
+  ax : UInt64 → ArxC.Ops UInt64 UInt64
+  wi : UInt64 → WiringC.RecvOps UInt64 UInt64
+  se : UInt64 → SealC.Ops UInt64 UInt64
+  cb : UInt64 → ClaimBatchC.RecvOps UInt64 UInt64
+
+/-- Rust's operations: the externs the compiled sequence and its receivers are linked with. -/
+def Supplied.extern : Supplied where
+  word := FlatC.cWord
+  wr cx := WordRowsC.instRecv cx
+  im cx := IntMulC.instHd cx
+  ax cx := ArxC.instHd cx
+  wi cx := WiringC.instRecv cx
+  se cx := SealC.instHd cx
+  cb cx := ClaimBatchC.instRecv cx
+
 /-- The trust in the receiver of kind `kind` for run `k`. -/
-def ReceiverSound (E : HFlatEnv F) (k kind a bb cx : UInt64) (R : HArena F) : Prop :=
-  if kind = 0 then WordRowsSound (WordRowsC.instRecv cx) (E.wr k.toNat) (E.Ph k.toNat) R
-  else if kind = 1 then IntMulSound (IntMulC.instHd cx) (E.im k.toNat) (E.Ph k.toNat) R
-  else if kind = 2 then ArxSound (ArxC.instHd cx) (E.ax k.toNat) (E.Ph k.toNat) R
-  else if kind = 3 then WiringSound (WiringC.instRecv cx) (E.wi k.toNat) (E.Ph k.toNat) R a bb
+def ReceiverSound (X : Supplied) (E : HFlatEnv F) (k kind a bb cx : UInt64) (R : HArena F) : Prop :=
+  if kind = 0 then WordRowsSound (X.wr cx) (E.wr k.toNat) (E.Ph k.toNat) R
+  else if kind = 1 then IntMulSound (X.im cx) (E.im k.toNat) (E.Ph k.toNat) R
+  else if kind = 2 then ArxSound (X.ax cx) (E.ax k.toNat) (E.Ph k.toNat) R
+  else if kind = 3 then WiringSound (X.wi cx) (E.wi k.toNat) (E.Ph k.toNat) R a bb
   else False
 
 /-- **`fl_run` and `fl_seal` of run `k`**, its record at word `o` (`kind, a, b, base, sends,
@@ -101,12 +129,12 @@ prods`).
   `base + sends + 3 j` (`Recorder::product_wire`).
 * `slots`: the run's slots are bank slots (the caller's layout).
 * `kept`: the queries of both are kept. -/
-structure RunSound (E : HFlatEnv F) (A : HFArena F) (o k : UInt64) : Prop where
+structure RunSound (X : Supplied) (E : HFlatEnv F) (A : HFArena F) (o k : UInt64) : Prop where
   ok : (A.run k.toNat).rcv.ok = true ∧ (A.run k.toNat).chk.ok = true
-  receiver : ReceiverSound E k (E.w o) (E.w (o + 1)) (E.w (o + 2)) (A.run k.toNat).recCx (A.run k.toNat).rcv
+  receiver : ReceiverSound X E k (E.w o) (E.w (o + 1)) (E.w (o + 2)) (A.run k.toNat).recCx (A.run k.toNat).rcv
   ch : ∀ b, (A.run k.toNat).rcv.Holds b →
     (A.run k.toNat).ch = (hrunOf E b k (E.w o) (E.w (o + 1)) (E.w (o + 2))).ch
-  check : ∀ b, (A.run k.toNat).chk.Holds b → SealCEnd.CheckSound (SealC.instHd (A.run k.toNat).sealCx)
+  check : ∀ b, (A.run k.toNat).chk.Holds b → SealCEnd.CheckSound (X.se (A.run k.toNat).sealCx)
     (sealEnvAt E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))) ((A.run k.toNat).chk.at b)
   clear : (A.run k.toNat).chk.prods = []
   factors : (A.run k.toNat).rcv.prods = (List.range (E.w (o + 5)).toNat).map fun j =>
@@ -126,10 +154,10 @@ def claimsOf (E : HFlatEnv F) (A : HFArena F) (o k : UInt64) : List (List F × B
 operations met their clauses and it multiplied no two carried values (`Padded::mul` refuses), its
 query is kept, and the reduced claim is the challenges after the first with the scratch list's last
 value. -/
-structure BatchSound (E : HFlatEnv F) (A : HFArena F) : Prop where
+structure BatchSound (X : Supplied) (E : HFlatEnv F) (A : HFArena F) : Prop where
   points : A.claims.all (fun c => c.1.length == (E.cbw 1).toNat) = true
   ok : A.batch.ok = true
-  batch : ClaimBatchSound (ClaimBatchC.instRecv A.batchCx) (E.cbEnv (A.claims.flatMap (·.1))) E.cbPh A.batch
+  batch : ClaimBatchSound (X.cb A.batchCx) (E.cbEnv (A.claims.flatMap (·.1))) E.cbPh A.batch
     (UInt64.ofNat A.claims.length) (A.claims.map (·.2)) (UInt64.ofNat A.claims.length)
   clear : A.batch.prods = []
   kept : ∀ q, q ∈ A.batch.qs → q ∈ A.qs
@@ -201,15 +229,15 @@ def Opened (A : HFArena F) (b : Nat → F) : Prop :=
 
 /-- **`fl_fold`** on every query kept. The Rust recorder must account for each product by a
 carried multiplication and each query by a zero assertion in the compiled fold. -/
-structure FoldRun (E : HFlatEnv F) (A : HFArena F) : Prop where
+structure FoldRun (X : Supplied) (E : HFlatEnv F) (A : HFArena F) : Prop where
   ok : A.fold.ok = true
   fold : ∀ b, A.fold.Holds b →
-    SealCEnd.FoldSound (SealC.instHd A.foldCx) (foldEnv E b A.qs) (A.fold.at b)
+    SealCEnd.FoldSound (X.se A.foldCx) (foldEnv E b A.qs) (A.fold.at b)
   count : A.qs.length < 2 ^ 64
   products : A.fold.prods.length ≤ (FoldTrace.cost (UInt64.ofNat A.qs.length)).products
   queries : A.fold.qs.length ≤ (FoldTrace.cost (UInt64.ofNat A.qs.length)).checks
 
-theorem FoldRun.shape {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A) :
+theorem FoldRun.shape {X : Supplied} {E : HFlatEnv F} {A : HFArena F} (h : FoldRun X E A) :
     A.fold.prods = [] ∧ A.fold.qs = A.fold.qs.head?.toList := by
   have hp := h.products
   have hq := h.queries
@@ -224,7 +252,7 @@ theorem FoldRun.shape {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A) :
     | nil => rfl
     | cons q' qs' => simp at hl
 
-theorem FoldRun.holds {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A)
+theorem FoldRun.holds {X : Supplied} {E : HFlatEnv F} {A : HFArena F} (h : FoldRun X E A)
     {b : Nat → F} (hb : Opened A b) : A.fold.Holds b := by
   refine ⟨fun p hp => ?_, fun q hq => ?_⟩
   · rw [h.shape.1] at hp
@@ -236,9 +264,9 @@ theorem FoldRun.holds {E : HFlatEnv F} {A : HFArena F} (h : FoldRun E A)
 a second query. -/
 #tooth extra_fold_query : ∀ (A : HFArena F) (b : Nat → F),
     let R := { A with fold := { A.fold with prods := [], qs := [BH.pub zero, BH.pub one] } }
-    Opened R b ∧ ¬ R.fold.Holds b ∧ ∀ E, ¬ FoldRun E R := by
+    Opened R b ∧ ¬ R.fold.Holds b ∧ ∀ X E, ¬ FoldRun X E R := by
   intro A b R
-  refine ⟨fun q h => ?_, fun h => ?_, fun E h => ?_⟩
+  refine ⟨fun q h => ?_, fun h => ?_, fun X E h => ?_⟩
   · have : BH.pub (zero : F) = q := Option.some.inj h
     subst q
     rfl
@@ -314,19 +342,20 @@ theorem EndingApart.of_bounds (w : UInt64 → UInt64)
 
 /-- The calls of an evaluation that did not fail, each met. `words`: the flat words are ones the
 sequence runs (`fl_words_ok`) with the hiding ending (`Ending::Hiding`). -/
-structure Calls (E : HFlatEnv F) (A : HFArena F) : Prop where
+structure Calls (X : Supplied) (E : HFlatEnv F) (A : HFArena F) : Prop where
   words : (∀ b, FlatC.wordsOk (HTk E b) = true) ∧ E.w 0 = 2
   apart : EndingApart E.w
-  runs : ∀ k, k ∈ idx 0 (E.w 2) → RunSound E A (E.w (3 + E.w 1 + k)) k
+  runs : ∀ k, k ∈ idx 0 (E.w 2) → RunSound X E A (E.w (3 + E.w 1 + k)) k
   claims : A.claims = (idx 0 (E.w 2)).flatMap fun k => claimsOf E A (E.w (3 + E.w 1 + k)) k
-  batch : BatchSound E A
-  fold : FoldRun E A
+  batch : BatchSound X E A
+  fold : FoldRun X E A
 
-/-- **The trust in Rust's operations, for one hiding evaluation of `fl_verify`** (`cx` its address):
-`fl_word` reads the words `E.w`, and if the evaluation did not fail, every call met its clause. -/
-structure OpsSound (cx : UInt64) (E : HFlatEnv F) (A : HFArena F) : Prop where
-  word : ∀ i, FlatC.cWord cx i = E.w i
-  calls : A.ok = true → Calls E A
+/-- **The trust in the operations `X`, for one hiding evaluation of `fl_verify`** (`cx` its address):
+`fl_word` reads the words `E.w`, and if the evaluation did not fail, every call met its clause. Of Rust's it is
+`OpsSound Supplied.extern cx E A`. -/
+structure OpsSound (X : Supplied) (cx : UInt64) (E : HFlatEnv F) (A : HFArena F) : Prop where
+  word : ∀ i, X.word cx i = E.w i
+  calls : A.ok = true → Calls X E A
 
 /-! ## The two events of the drawn challenges -/
 
@@ -356,10 +385,10 @@ def ProductMiss (E : HFlatEnv F) (b : Nat → F) : Prop :=
 
 section run
 
-variable {E : HFlatEnv F} {A : HFArena F}
+variable {X : Supplied} {E : HFlatEnv F} {A : HFArena F}
 
 /-- The receiver's End theorem, whichever its kind. -/
-theorem receiver_end {k kind a bb cx : UInt64} {R : HArena F} (hs : ReceiverSound E k kind a bb cx R)
+theorem receiver_end {k kind a bb cx : UInt64} {R : HArena F} (hs : ReceiverSound X E k kind a bb cx R)
     (hok : R.ok = true) (b : Nat → F) (hb : R.Holds b) :
     Ends R b (hrunOf E b k kind a bb).ok (hrunOf E b k kind a bb).qs (hrunOf E b k kind a bb).s := by
   unfold ReceiverSound at hs
@@ -383,7 +412,7 @@ theorem receiver_end {k kind a bb cx : UInt64} {R : HArena F} (hs : ReceiverSoun
 
 /-- The product check of a run accepts at `SealCModel` under a bank at which every query kept is
 zero. -/
-theorem check_ok {o k : UInt64} (hr : RunSound E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero) :
+theorem check_ok {o k : UInt64} (hr : RunSound X E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero) :
     (SealC.check (SealCModel.Model (sealEnvAt E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))))
       (⟨[], true⟩ : SealCModel.Tok (sealEnvAt E b k.toNat (E.w (o + 3)) (E.w (o + 4)) (E.w (o + 5))))).ok = true := by
   have hh : (A.run k.toNat).chk.Holds b :=
@@ -392,7 +421,7 @@ theorem check_ok {o k : UInt64} (hr : RunSound E A o k) (b : Nat → F) (hq : �
 
 /-- **A run's arena holds** at a bank at which every query kept is zero, unless a product is missed
 by its check. -/
-theorem run_holds {o k : UInt64} (hr : RunSound E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero)
+theorem run_holds {o k : UInt64} (hr : RunSound X E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero)
     (hm : ∀ j < (E.w (o + 5)).toNat, ¬ ProductMissAt E b o k j) : (A.run k.toNat).rcv.Holds b := by
   refine ⟨fun p hp => ?_, fun q hqm => hq q (hr.kept q (Or.inl hqm))⟩
   rw [hr.factors, List.mem_map] at hp
@@ -414,7 +443,7 @@ theorem run_holds {o k : UInt64} (hr : RunSound E A o k) (b : Nat → F) (hq : �
 
 /-- **One run at the hiding model**: its receiver and its product check accept with every query zero
 under the bank, and its scratch list and draws are Rust's. -/
-theorem run_end {o k : UInt64} (hr : RunSound E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero)
+theorem run_end {o k : UInt64} (hr : RunSound X E A o k) (b : Nat → F) (hq : ∀ q, q ∈ A.qs → q.eval b = zero)
     (hm : ∀ j < (E.w (o + 5)).toNat, ¬ ProductMissAt E b o k j) :
     ((hrunRes E b o k).out.ok && (hrunRes E b o k).chk.st.ok) = true ∧
       qsOk b ((hrunRes E b o k).out.qs ++ (hrunRes E b o k).chk.st.qs) = true ∧
@@ -543,11 +572,11 @@ end ending
 
 section accepts
 
-variable {E : HFlatEnv F} {A : HFArena F}
+variable {X : Supplied} {E : HFlatEnv F} {A : HFArena F}
 
 /-- **The fold binds the queries**: when the opening's word claim holds of the bank, every query
 kept is zero under it, or `λ` is one of the few values of `FoldMiss`. -/
-theorem queries_zero (hc : Calls E A) (b : Nat → F) (hb : Opened A b) :
+theorem queries_zero (hc : Calls X E A) (b : Nat → F) (hb : Opened A b) :
     (∀ q, q ∈ A.qs → q.eval b = zero) ∨ FoldMiss E A b := by
   by_cases hall : ∀ i < A.qs.length, (getH A.qs i).eval b = zero
   · refine Or.inl fun q hq => ?_
@@ -675,7 +704,7 @@ structure ClearChecks (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop wh
 structure ClearEnded (E : HFlatEnv F) (A : HFArena F) (b : Nat → F) : Prop extends ClearChecks E A b where
   transparent : Transparent E A b
 
-theorem verify_batched {b : Nat → F} (hc : Calls E A) (c : ClearChecks E A b) : Transparent E A b := by
+theorem verify_batched {b : Nat → F} (hc : Calls X E A) (c : ClearChecks E A b) : Transparent E A b := by
   have hw := batched_words E b hc.apart (hc.words.1 b)
   have he : (batched E b).w 0 = 1 := rfl
   obtain ⟨_, hcl, _, hbat⟩ := FlatCModel.verify_spec _ hw
@@ -705,7 +734,7 @@ committed bank `b`. Then the hiding model accepts at `E` with every query zero u
 what Rust collected and hands the opening is the model's (`Ended`); or a drawn challenge is one of
 the few values that the messages before it fix: `λ` (`FoldMiss`) or some run's `e`
 (`ProductMiss`). -/
-theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
+theorem accepts {cx : UInt64} (hs : OpsSound X cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
     Ended E A b ∨ FoldMiss E A b ∨ ProductMiss E b := by
   have hc := hs.calls hok
   rcases queries_zero hc b hb with hq | hf
@@ -815,7 +844,7 @@ theorem accepts {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Na
 /-- **What an accepted hiding evaluation means of the committed values**: `accepts`, its clear half.
 The clear verifier runs on `batched E b`, with ending 1. Its verdict and outputs are in
 `ClearEnded.transparent`. A theorem about Fiat–Shamir still needs its own log condition. -/
-theorem accepts_clear {cx : UInt64} (hs : OpsSound cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
+theorem accepts_clear {cx : UInt64} (hs : OpsSound X cx E A) (hok : A.ok = true) (b : Nat → F) (hb : Opened A b) :
     ClearEnded E A b ∨ FoldMiss E A b ∨ ProductMiss E b :=
   (accepts hs hok b hb).imp_left Ended.clear
 

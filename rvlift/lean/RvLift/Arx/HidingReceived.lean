@@ -9,8 +9,9 @@ import Dsig.Tooth
 
 The bank opening discharges the optional single query of the fold. The other
 opening is the reduced claim at the table committed for the claim batch.
-The two openings have separate hypotheses. Rust's per-operation clauses,
-including the shape of the fold arena, are in `FlatCHidEnd.OpsSound`.
+The two openings have separate hypotheses. The per-operation clauses,
+including the shape of the fold arena, are in `FlatCHidEnd.OpsSound`, stated of
+any operations `X`; Rust's are `Supplied.extern`.
 
 After removing the masks, `replay` identifies the transparent environment at
 the sampled challenges with a split game. Its receivers take the prefix and
@@ -30,7 +31,7 @@ namespace RvLift.Arx
 open RvLift RvLift.Isa Dsig
 open Dsig.Compiler.SlabKey (Rels Key Recomputed)
 open Dsig.Verifier.FlatCHidModel (HFlatEnv)
-open Dsig.Verifier.FlatCHidEnd (HFArena OpsSound Opened FoldMiss ProductMiss accepts_clear batched)
+open Dsig.Verifier.FlatCHidEnd (HFArena Supplied OpsSound Opened FoldMiss ProductMiss accepts_clear batched)
 open Dsig.Verifier.FlatCSound Dsig.Verifier.FlatCModel
 open Dsig.Piop.Twist (tuples mle)
 
@@ -244,7 +245,7 @@ a counted receiver event or one of the two explicit hiding events. -/
 theorem hiding_received {R : Rels} (hR : ArxRel R) (hC : ArxComplete R) {F : Dsig.BinField.ChallengeField}
     [DecidableEq F.E] {node : Nat → F.E} (hn : Nodes F node) (hM : ∀ e, MemAccepted F node R e)
     {Hk : Key → Digest50} {g : Guest} {id : Digest50} (hreg : Recomputed (rvCanon hR hC hn hM) Hk g id)
-    {cx : UInt64} {E : HFlatEnv F.E} {A : HFArena F.E} (hs : OpsSound cx E A) (hok : A.ok = true)
+    {X : Supplied} {cx : UInt64} {E : HFlatEnv F.E} {A : HFArena F.E} (hs : OpsSound X cx E A) (hok : A.ok = true)
     (b : Nat → F.E) (hb : Opened A b)
     {io : List Word} {k : Key} (hk : Hk k = id)
     (P : HidingPlan F) (hp : P.Covers R k io) (c : List F.E) (hc : c ∈ tuples P.challenges P.size)
