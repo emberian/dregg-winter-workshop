@@ -62,7 +62,7 @@ use crate::doors::SETS_DEPTH;
 use crate::holder::Holder;
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client};
 use crate::wire::{
-    AgentAct, AgentParty, BinWriter, MempoolAction, PaidNote, ShieldedRecordWire,
+    AgentAct, AgentParty, BinWriter, MempoolAction,
     write_bounty_terms,
 };
 
@@ -913,42 +913,7 @@ impl Seeder {
                             .account_raw(&maker_acct.account())?
                             .ok_or("missing flow-maker account")?;
                         let v = acct.as_vk().ok_or("flow-maker not VkAccount")?;
-                        let before = narrow(&v.commitment).ok_or("flow-maker commitment")?;
-                        let turn = maker_acct.keys.turn(v, choice)?;
-                        let salt = amm::shield_salt(&[note], turn.nonce);
-                        let tx = tx_of(&salt, &[], [maker_acct.account(), pool_env.notes].into_iter());
-                        let leg = Claim::Leg {
-                            tx,
-                            key: maker_acct.account(),
-                            commitment: COMMITMENT,
-                            moves: Moves::lamports(-(need as i64)),
-                            before,
-                            vk: turn.vk(),
-                            nonce: turn.nonce,
-                            slot,
-                        };
-                        let auth_hex = turn.sign(&leg.digest(&inst).ok_or("shield leg")?)?;
-                        let shield = MempoolAction::Shield {
-                            from: maker_acct.account(),
-                            from_new_commitment: COMMITMENT,
-                            notes: vec![PaidNote {
-                                asset: NATIVE,
-                                amount: note.amount,
-                                owner_hex: hex::encode(note.owner_root),
-                                salt_hex: hex::encode(note.salt),
-                            }],
-                            records: vec![ShieldedRecordWire {
-                                commitment_hex: hex::encode(rec.cm),
-                                leaf_index: 0,
-                                ciphertext_hex: hex::encode(&rec.kem[..]),
-                                body_hex: hex::encode(rec.body),
-                                sealed_hex: None,
-                            }],
-                            fee: ACTION_FEE,
-                            auth_hex,
-                            signer_pubkey_hex: None,
-                        };
-                        Ok(turn.then(shield))
+                        maker_acct.keys.turn(v, choice)?.shields(&inst, pool_env.notes, (&note, &rec), ACTION_FEE, slot)
                     })
                 })?;
                 self.certified()?;

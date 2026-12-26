@@ -15,13 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use dsig_field::keccak::digest50_framed;
-use panzk_zkvm::solana_squared::VkAccount;
-use panzk_zkvm::solana_squared::step::{CHOICES, Keys, Root, home_of, narrow, wide};
+use dreggference_wire::pool5::DrgPool5Note;
+use dsig_solana_wire::ledger_run::next_first;
+use panzk_zkvm::solana_squared::shielded_amm::{NoteRecord, note_asset, shield_salt};
+use panzk_zkvm::solana_squared::step::claims::Claim;
+use panzk_zkvm::solana_squared::step::{CHOICES, Keys, Moves, Root, home_of, narrow, tx_of, wide};
+use panzk_zkvm::solana_squared::{NATIVE, VkAccount};
 
 use crate::book::PLAIN;
 use crate::cli::fresh_secret;
 use crate::config::load_secret_32;
-use crate::wire::MempoolAction;
+use crate::wire::{MempoolAction, PaidNote, ShieldedRecordWire};
 
 /// How the ledger says that a key or its change has another's place: whoever signs has [`CHOICES`] keys to choose from.
 pub const TAKEN: &str = "another has the place of this key or of the change to it: sign the change to your next choice";
@@ -101,6 +105,10 @@ pub struct Holder {
 pub struct Turn {
     keys: Keys,
     pub nonce: u64,
+    /// The account's own number when what this signs comes to it, after the change of key if one is due. It is less than [`Self::nonce`] where a signature before this one was lost.
+    count: u64,
+    /// What the account's balances are hidden by, as it is.
+    before: Option<Root>,
     account: Root,
     change: Option<String>,
 }
@@ -149,17 +157,17 @@ impl Holder {
 
     /// What signs one message next for the account as it is, where a key is due the `choice`th there is. Its nonces are used by this, signed or not.
     pub fn turn(&self, v: &VkAccount, choice: u32) -> Result<Turn, String> {
-        let (now, account) = (self.keys(v)?, self.account);
+        let (now, account, before) = (self.keys(v)?, self.account, narrow(&v.commitment));
         let draw = u64::from_le_bytes(fresh_secret()?[..8].try_into().expect("8 bytes"));
         self.signed.next(&self.inst, |had| {
             let p = crate::honest_cores::holder_plan(v.nonce, had, choice, draw)
                 .ok_or("the account has no one-time key left that signs this")?;
             let Some(at) = p.change else {
-                return Ok((vec![p.leg], Turn { keys: now, nonce: p.leg, account, change: None }));
+                return Ok((vec![p.leg], Turn { keys: now, nonce: p.leg, count: v.nonce, before, account, change: None }));
             };
-            let keys = now.next(v.nonce, choice).ok_or("an account that has counted to its end")?;
+            let (keys, count) = now.next(v.nonce, choice).zip(next_first(at)).ok_or("an account that has counted to its end")?;
             let by = now.changes(&account, &keys.vk(), at, &self.inst).ok_or("the account has only the one-time key left by which its lamports leave a frozen vault")?;
-            Ok((vec![at, p.leg], Turn { keys, nonce: p.leg, account, change: Some(hex::encode(by.to_bytes())) }))
+            Ok((vec![at, p.leg], Turn { keys, nonce: p.leg, count, before, account, change: Some(hex::encode(by.to_bytes())) }))
         })
     }
 
@@ -191,6 +199,42 @@ impl Turn {
         self.change.as_deref().map(|auth| (self.keys.vk(), auth))
     }
 
+    /// The payment of `note` and of `fee` out of the account into the shielded account `pool`, at `slot`. The salt of its transaction has the account's number in it, and not the signature's: the ledger
+    /// makes it from the account that it has.
+    pub fn shields(self, inst: &Root, pool: Root, (note, record): (&DrgPool5Note, &NoteRecord), fee: u64, slot: u64) -> Result<MempoolAction, String> {
+        if note.asset_id != note_asset(NATIVE) {
+            return Err("a note of another asset than lamports".into());
+        }
+        let gone = note.amount.checked_add(fee).and_then(|n| i64::try_from(n).ok()).ok_or("an amount")?;
+        let leg = Claim::Leg {
+            tx: tx_of(&shield_salt(&[*note], self.count), &[], [self.account, pool].into_iter()),
+            key: self.account,
+            commitment: PLAIN,
+            moves: Moves::lamports(-gone),
+            before: self.before.ok_or("a commitment")?,
+            vk: self.vk(),
+            nonce: self.nonce,
+            slot,
+        };
+        let auth_hex = self.sign(&leg.digest(inst).ok_or("a payment into a note")?)?;
+        let action = MempoolAction::Shield {
+            from: self.account,
+            from_new_commitment: PLAIN,
+            notes: vec![PaidNote { asset: NATIVE, amount: note.amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }],
+            records: vec![ShieldedRecordWire {
+                commitment_hex: hex::encode(record.cm),
+                leaf_index: 0,
+                ciphertext_hex: hex::encode(&record.kem[..]),
+                body_hex: hex::encode(record.body),
+                sealed_hex: None,
+            }],
+            fee,
+            auth_hex,
+            signer_pubkey_hex: None,
+        };
+        Ok(self.then(action))
+    }
+
     /// `action`, which this turn signed, and before it the change of key if one is due.
     pub fn then(self, action: MempoolAction) -> MempoolAction {
         match self.change {
@@ -203,8 +247,8 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Moves, Signature, StepLeg, Transaction, tx_of};
-    use panzk_zkvm::solana_squared::{Account, NATIVE};
+    use panzk_zkvm::solana_squared::Account;
+    use panzk_zkvm::solana_squared::step::{Auth, Batch, Ledger, Signature, StepLeg, Transaction};
 
     /// What a turn signs, put into a batch: the ledger after it.
     fn taken(h: &Holder, ledger: &Ledger, choice: u32, salt: u64) -> Result<(Ledger, Turn), String> {

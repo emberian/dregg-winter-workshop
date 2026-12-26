@@ -2128,7 +2128,8 @@ pub enum MempoolAction {
         /// By which their owner finds them.
         records: Vec<ShieldedRecordWire>,
         fee: u64,
-        /// As [`Self::TransferOrExit`] has them, of the transaction whose salt is `shielded_amm::shield_salt` of the notes and the account's number.
+        /// As [`Self::TransferOrExit`] has them, of the transaction whose salt is `shielded_amm::shield_salt` of the notes and the account's number,
+        /// as the account has it when this comes to it: a signature for a later one leaves the salt as it is.
         auth_hex: String,
         #[serde(default)]
         signer_pubkey_hex: Option<String>,

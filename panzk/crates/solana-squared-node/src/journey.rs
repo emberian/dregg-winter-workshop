@@ -36,7 +36,7 @@ use crate::config::{NetworkManifest, decode_hex_exact, load_secret_32, write_sec
 use crate::holder::Holder;
 use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::note_history::{History, Told};
-use crate::wire::{BinReader, MempoolAction, PaidNote, ShieldedRecordWire, decode_availability, read_op_cert};
+use crate::wire::{BinReader, MempoolAction, decode_availability, read_op_cert};
 
 /// Lamports paid in, paid on, and taken out.
 const IN: u64 = 20_000_000;
@@ -338,16 +338,6 @@ impl ShieldedWallet {
     }
 }
 
-fn wired_record(r: &NoteRecord) -> ShieldedRecordWire {
-    ShieldedRecordWire {
-        commitment_hex: hex::encode(r.cm),
-        leaf_index: 0,
-        ciphertext_hex: hex::encode(&r.kem[..]),
-        body_hex: hex::encode(r.body),
-        sealed_hex: None,
-    }
-}
-
 fn wallet_record_json(r: &NoteRecord) -> Value {
     json!({
         "commitment": hex::encode(r.cm),
@@ -479,30 +469,7 @@ impl Journey {
         let seq = self.act(from, needed, |_| Ok(true), |slot| {
             let (account, _) = self.shown(from)?.ok_or("no account")?;
             let a = account.as_vk().ok_or("not an account of a key")?;
-            let before = narrow(&a.commitment).ok_or("a commitment")?;
-            let turn = from.keys.turn(a, 0)?;
-            let salt = amm::shield_salt(&[note], turn.nonce);
-            let tx = tx_of(&salt, &[], [from.account(), pool_env.notes].into_iter());
-            let leg = Claim::Leg {
-                tx,
-                key: from.account(),
-                commitment: COMMITMENT,
-                moves: Moves::lamports(-(needed as i64)),
-                before,
-                vk: turn.vk(),
-                nonce: turn.nonce,
-                slot,
-            };
-            let auth_hex = turn.sign(&leg.digest(&inst).ok_or("a shield leg")?)?;
-            Ok(turn.then(MempoolAction::Shield {
-                from: from.account(),
-                from_new_commitment: COMMITMENT,
-                notes: vec![PaidNote { asset: 0, amount: note.amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }],
-                records: vec![wired_record(&rec)],
-                fee: SHIELD_FEE,
-                auth_hex,
-                signer_pubkey_hex: None,
-            }))
+            from.keys.turn(a, 0)?.shields(&inst, pool_env.notes, (&note, &rec), SHIELD_FEE, slot)
         })?;
         self.certified()?;
         is("alice after shield", self.holds(from)?, before_bal - needed)?;

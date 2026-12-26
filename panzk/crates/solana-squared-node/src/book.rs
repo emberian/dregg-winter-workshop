@@ -63,7 +63,7 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, solana_run, stripp
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
-use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
 use panzk_zkvm::vk_refine::CircuitDesc;
@@ -1322,6 +1322,8 @@ pub(crate) struct Work {
     book: names::Book,
     /// Single-use GGM envelopes taken directly from unified-log L1 `SEAL (84)` entries.
     l1_sealed: Vec<SingleUseTicketEnvelope>,
+    /// The first signature that was not of what it came with, for whoever is told that the ledger refuses it.
+    unsigned: Option<String>,
 }
 
 /// The envelope that an action brings.
@@ -1466,9 +1468,30 @@ impl Work {
     }
 
     pub(crate) fn run(&mut self, t: &Transaction, proofs: Vec<Proof>) -> Result<(), String> {
+        if self.unsigned.is_none() {
+            self.unsigned = self.not_signed(t);
+        }
         self.batch.transaction(t).map_err(why)?;
         self.proofs.extend(proofs);
         Ok(())
+    }
+
+    /// Which one-time signature of `t` is not of this transaction and of its account as they are here, and what it had to be of. The batch's program refuses such a transaction and says no more.
+    fn not_signed(&self, t: &Transaction) -> Option<String> {
+        let tx = t.digest();
+        t.legs.iter().enumerate().find_map(|(i, g)| {
+            let Auth::Signed(s) = &g.auth else { return None };
+            // A second leg of an account is signed for what the first leaves of it, which is not here yet.
+            if t.legs[..i].iter().any(|h| h.key == g.key) {
+                return None;
+            }
+            let v = self.batch.ledger().get(&g.key).and_then(Account::as_vk)?;
+            let m = self.batch.leg_digest_for(&tx, &g.key, &g.commitment, &g.moves, s.nonce)?;
+            (!narrow(&v.vk).is_some_and(|vk| sig_ok(&vk, s.nonce, &m, s))).then(|| {
+                let of = hex::encode(address_of(&g.key));
+                format!("the signature with the number {} is not one of the account {of} for this transaction: the account is at {}, and the ledger at slot {}", s.nonce, v.nonce, self.slot())
+            })
+        })
     }
 
     /// Run a Solana message, which `enter` writes into the batch. `paid` is who has just been given how much to pay for it. The message has its
@@ -2368,7 +2391,7 @@ impl Draft {
             crate::claims::follow(env, m, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
-        let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), l1_sealed: vec![] };
+        let mut w = Work { batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), l1_sealed: vec![], unsigned: None };
         w.book.forced(&mut w.state.names, env.of.profile);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
@@ -3120,7 +3143,7 @@ impl Draft {
 /// copy of `w`. So a batch has no action that its proof or a member of the committee would refuse.
 fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<(Work, R), String> {
     let alone = |env: &mut Env| {
-        let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], ..w.clone() };
+        let mut alone = Work { batch: Batch::new(env.inst, w.batch.ledger()), proofs: vec![], unsigned: None, ..w.clone() };
         f(env, &mut alone)?;
         // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
         // kind of action it is that they leave by.
@@ -3128,7 +3151,7 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
         env.shows(alone.batch.claims(), &alone.proofs)?;
-        alone.batch.proving_tape().run().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
+        alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
         all_shown(env, alone.batch.claims(), &alone.proofs)
     };
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
@@ -3497,6 +3520,7 @@ mod tests {
     use dsig_realcrypto::mlkem_diversified::Wallet;
     use panzk_zkvm::solana_squared::shielded_amm::NoteRecord;
 
+    use crate::holder::Holder;
     use panzk_zkvm::solana_squared::step::{HiddenBatch, Keys};
 
     const SOL: u64 = 1_000_000_000;
@@ -3726,6 +3750,45 @@ mod tests {
         assert_eq!(has(&t), (third.vk(), 2_048, 4_995));
         let slot = t.state.ledger.slot + 1;
         assert!(t.batch(&[], vec![leaves(&first, 1, slot, 5)], &[]).results[0].is_err());
+    }
+
+    /// **A payment into a note is taken after signatures that were lost, and after a change of key**: the salt of its transaction has the account's number in it, and those leave the account where it was.
+    /// One that is signed for another slot says so.
+    #[test]
+    fn a_payment_into_a_note_is_taken_after_a_lost_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &made.manifest).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let (inst, pool, mut w) = (t.member.inst, t.member.pool.as_ref().unwrap().notes, Trader::new(9));
+        let h = Holder::new([9; 32], &inst);
+        h.opened().unwrap();
+        t.batch(&[], vec![MempoolAction::CreateAccount { vk: h.first, commitment: PLAIN, number: 0, signer_pubkey_hex: None }], &[]);
+        t.batch(&[(address_of(&h.account), SOL)], vec![], &[]);
+        let account = |t: &Two| t.state.ledger.get(&h.account).unwrap().as_vk().unwrap().clone();
+        let mut pays = |t: &Two, by: &Holder, slot: u64| {
+            let (note, record) = amm::pay_to(&w.payee(), NATIVE, 1_000, &[slot as u8; 32]).unwrap();
+            by.turn(&account(t), 0).unwrap().shields(&inst, pool, (&note, &record), 9, slot).unwrap()
+        };
+        // For the batch before: it had closed when this came.
+        let slot = t.state.ledger.slot;
+        let late = pays(&t, &h, slot);
+        let a = t.batch(&[], vec![late], &[]);
+        assert!(a.results[0].as_ref().is_err_and(|e| e.contains("the signature with the number 0") && e.contains(&format!("at slot {}", slot + 1))), "{:?}", a.results);
+        let next = pays(&t, &h, t.state.ledger.slot + 1);
+        assert!(matches!(next, MempoolAction::Shield { .. }));
+        let a = t.batch(&[], vec![next], &[]);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert_eq!((account(&t).nonce, net(&account(&t).port, NATIVE)), (2, i128::from(SOL - 1_009)));
+        // Another device with the secret does not know what was signed, and goes over to another key first, of which it takes any.
+        let next = pays(&t, &Holder::new([9; 32], &inst), t.state.ledger.slot + 1);
+        assert!(matches!(next, MempoolAction::ChangeKey { .. }));
+        let a = t.batch(&[], vec![next], &[]);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert!(account(&t).nonce > 1_024 && net(&account(&t).port, NATIVE) == i128::from(SOL - 2_018));
+        assert_eq!(net(&t.state.ledger.get(&pool).unwrap().holds(), NATIVE), 2_000);
     }
 
     /// Names on a vault whose batches Solana checks by proof: a batch that registers some leaves nothing to be shown, its proof has room, a member that makes it again gets
