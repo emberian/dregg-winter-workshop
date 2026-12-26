@@ -156,6 +156,7 @@ mod tape;
 pub mod tree;
 pub mod universal_vk;
 pub mod vault;
+pub mod venue_circuit;
 pub mod venue_superposition;
 pub mod wallet_book;
 

@@ -430,9 +430,7 @@ impl DarkLadderLeg {
                     return Err("dark ladder sweep failed backing or PrefixOptimalCert".into());
                 }
                 let pub_in = DarkLadderClearPublicInputs::from_clear_result(&after, &res, 0, after.book.len() as u64);
-                if !pub_in.verify_committed_sound_relation(&after.book) {
-                    return Err("dark ladder sweep failed sound public-input relation".into());
-                }
+                super::venue_circuit::ladder(&pub_in, &after.book)?;
                 let tokens_delta = -i128::from(res.net_base_out).checked_mul(lot_size).ok_or("dark ladder token overflow")?;
                 Ok((after, res.net_quote_into_vault, tokens_delta, Some(res)))
             }
@@ -444,9 +442,7 @@ impl DarkLadderLeg {
                     return Err("dark ladder flow clear failed backing or PrefixOptimalCert".into());
                 }
                 let pub_in = DarkLadderClearPublicInputs::from_clear_result(&after, &res, 0, after.book.len() as u64);
-                if !pub_in.verify_committed_sound_relation(&after.book) {
-                    return Err("dark ladder flow clear failed sound public-input relation".into());
-                }
+                super::venue_circuit::ladder(&pub_in, &after.book)?;
                 let tokens_delta = -i128::from(res.net_base_out).checked_mul(lot_size).ok_or("dark ladder token overflow")?;
                 Ok((after, res.net_quote_into_vault, tokens_delta, Some(res)))
             }

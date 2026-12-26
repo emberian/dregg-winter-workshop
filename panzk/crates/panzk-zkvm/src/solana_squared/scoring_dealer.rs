@@ -72,7 +72,7 @@ impl ScoringClearPublicInputs {
         ]
     }
 
-    /// Check the full committed soundness invariant proved in Lean
+    /// Check the accounting part of the committed relation in Lean
     /// `PanZk.Zkvm.ScoringDealer.scoringDealerCircuit_sat_sound` against before/after state
     /// witnesses `(cash_before, cost_before, inv_before)` and `(cash_after, cost_after, inv_after)`:
     /// state commitments, domain bounds (`1 <= b <= Q62_ONE`, `1 <= bps_denom`), solvency,
@@ -412,7 +412,7 @@ impl ScoringDealerLeg {
                 let after = b.apply_fill(&fill).map_err(|e| format!("scoring dealer refused fill: {e:?}"))?;
                 let w_after = hull_lmsr_value(after.b, &after.states, &after.inventory).map_err(|e| format!("{e:?}"))?;
                 let gain = after.cash.checked_sub(b.cash).and_then(|n| n.checked_sub(retired)).ok_or("dealer cash delta overflow")?;
-                // Verify the exact 5-conjunct `scoringDealerCircuit_sat_sound` relation over shifted u64 words.
+                // Check native accounting at every width, then run the emitted market circuit where the payout basis fits.
                 let shift = w_before.max(w_after).max(0);
                 let cash_before = u64::try_from(b.cash.checked_add(shift).ok_or("dealer shift")?).map_err(|_| "dealer cash out of u64")?;
                 let cash_after = u64::try_from(after.cash.checked_add(shift).ok_or("dealer shift")?).map_err(|_| "dealer cash out of u64")?;
@@ -444,6 +444,9 @@ impl ScoringDealerLeg {
                     &after.inventory,
                 ) {
                     return Err("scoring dealer public inputs failed soundness relation".into());
+                }
+                if super::venue_circuit::dealer_supported(b) {
+                    super::venue_circuit::dealer(&pub_in, b, &after, [cash_before, cost_before, cash_after, cost_after])?;
                 }
                 Ok((after, gain))
             }
