@@ -179,6 +179,9 @@ try {
   }, nodeUrl);
   await context.addInitScript(() => {
     if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.__copied = t; };
+    // The wallet in the page asks in a dialog under a closed shadow root. This script has to read and answer it as the stranger does.
+    const attach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (o) { return attach.call(this, { ...o, mode: "open" }); };
   });
 
   const page = await context.newPage();
@@ -323,7 +326,8 @@ try {
     await flowPanel.waitFor();
     const submitBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
     await page.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(3).click();
-    await page.getByLabel("Amount to split").fill(net.oneTime ? "0.003" : "1");
+    const gives = net.oneTime ? "0.003" : "1";
+    await page.getByLabel("Amount to split").fill(gives);
     await submitBtn.waitFor();
     await until("executable order", () => submitBtn.isEnabled());
     const beforeSwap = await fetchJson(`${nodeUrl}/state`);
@@ -332,6 +336,14 @@ try {
     await submitBtn.click();
     const receipt = flowPanel.getByRole("list", { name: "Order receipts" }).locator("li");
     const failed = flowPanel.locator(".go .outcome[data-is=failed]");
+    // The wallet in the page submits no order that its user has not read: the terms are in its own dialog, and nothing is sent before Approve.
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await approve.or(failed).first().waitFor();
+    if (await failed.count()) throw new Error(await failed.innerText());
+    const asked = await page.locator("dialog main").innerText();
+    assert.match(asked, /^Submit a shielded flow order/);
+    assert.match(asked, new RegExp(`Gives at most\\s+${gives.replace(".", "\\.")} SOL, of a shielded note`));
+    await approve.click();
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const result = await receipt.innerText();
