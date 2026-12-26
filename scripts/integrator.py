@@ -2199,7 +2199,7 @@ def batch_of(c, wide, asked, alone):
             BUILDING.clear()
         if rnd == 2 or not libs:
             break
-        tip = aim(fetch())
+        tip = fetch() if asked else aim(fetch())     # what a lane asked is of the tip, and is never left for the older commit that the batches judge
         moved = changed(c, tip) if tip != c else []
         if any(under(p, ws.closure(n)) for n in libs if n in ws.member for p in moved or []):
             log(f"batch {bid} {c[:9]}: left for {tip[:9]}, which changes {', '.join(sorted(libs))}, not compiling here")
