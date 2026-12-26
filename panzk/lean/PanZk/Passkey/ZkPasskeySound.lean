@@ -1,7 +1,6 @@
 import PanZk.Passkey.Final
 import PanZk.Passkey.ClientDataXorAnd
 import PanZk.Passkey.MacLink
-import PanZk.Passkey.JointWhirP256
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.VoleQsRbr
 import Dsig.Tactics.StdAxioms
