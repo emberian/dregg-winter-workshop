@@ -72,11 +72,13 @@ impl Keyset {
 pub struct DeviceKeys(BTreeMap<Digest, Arc<KeyData>>);
 
 impl DeviceKeys {
-    /// Know the key `pk` (1,952 bytes), and return the digest it goes by.
+    /// Know the key `pk` (1,952 bytes), and return the digest it goes by. In wallets under a book's key it goes by its name ([`super::wallet_book::device_name`]), and is known by that too.
     pub fn add(&mut self, pk: &[u8]) -> Option<Digest> {
         let d = device_digest(pk);
         if !self.0.contains_key(&d) {
-            self.0.insert(d, KeyData::new(pk)?);
+            let key = KeyData::new(pk)?;
+            self.0.insert(super::wallet_book::device_name(pk), key.clone());
+            self.0.insert(d, key);
         }
         Some(d)
     }

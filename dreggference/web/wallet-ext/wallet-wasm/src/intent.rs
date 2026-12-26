@@ -755,7 +755,7 @@ fn read_guarded(g: &GuardedLeg, pins: &Pins, me: &Account) -> Result<Read, Strin
         return Err("this wallet is not among the devices that sign the move".into());
     }
     let after = before.next(&policy, g.slot.0, &g.r#move.read_into()).map_err(|e| format!("the wallet refuses the move: {e}"))?;
-    if !matches!(g.r#move, Move::Spend) && !g.deltas.is_empty() {
+    if !matches!(g.r#move, Move::Spend) && g.deltas.iter().any(|d| d.delta.0 != 0) {
         return Err("a move that is no spend moves something".into());
     }
     let mut effects = vec![info("Account", account(&g.key.0, &me.public_key.0))];

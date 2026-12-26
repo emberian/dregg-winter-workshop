@@ -113,21 +113,16 @@ fn deltas_of(m: &Moves) -> Vec<Delta> {
     d
 }
 
-/// What the holder of the key `vk` signs of a leg's statement: the digest the program makes of it, which names the instance.
-pub(in super::super) fn leg_usage(inst: &Root, vk: &Digest, st: &LegStatement) -> Digest {
+/// The statement of a leg of an account under `vk` in the instance `inst`, in the program's blocks (Lean `legOf`).
+pub(in super::super) fn leg_blocks(inst: &Root, vk: &Digest, st: &LegStatement) -> [Root; 8] {
     let lamports = st.deltas.first().map_or(0, |d| d.delta);
     let (asset, amount) = st.deltas.get(1).map_or((NATIVE, 0), |d| (d.asset, d.delta));
-    let claim = Claim::Leg {
-        tx: short(&st.tx),
-        key: short(&st.key),
-        commitment: short(&st.after),
-        moves: Moves { lamports, asset, amount },
-        before: short(&st.before),
-        vk: short(vk),
-        nonce: st.nonce,
-        slot: st.slot,
-    };
-    wide(&claim.digest(inst).expect("a leg has a digest"))
+    [short(&st.tx), short(&st.key), short(&st.after), Moves { lamports, asset, amount }.words(), short(&st.before), short(vk), *inst, [1, st.nonce, st.slot, 0]]
+}
+
+/// What the holder of the key `vk` signs of a leg's statement: the digest the program makes of it, which names the instance.
+pub(in super::super) fn leg_usage(inst: &Root, vk: &Digest, st: &LegStatement) -> Digest {
+    wide(&chain(&leg_blocks(inst, vk, st)))
 }
 
 /// What the holder of a leg's key signs, of the leg's claim.

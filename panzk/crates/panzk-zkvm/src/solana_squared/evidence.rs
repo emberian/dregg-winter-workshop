@@ -37,6 +37,8 @@
 //!   whole batch ([`Proof::PqStripped`], [`pq_wallet::Aggregate`]);
 //! * a policy of guardians over devices ([`guarded_wallet`](super::guarded_wallet)): a leg shows the wallet's state and one move
 //!   of it, signed by a quorum of the devices in force, or by releases of the guardians when it replaces them;
+//! * the wallets' book ([`wallet_book`](super::wallet_book)), in a step ledger: the same machine, and the policy is in the commitment beside the state, so that one key serves every wallet and a proof of the book
+//!   shows a leg to L1;
 //! * a house's owner and authors ([`home`](super::home)), in a step ledger: a leg shows the house and its calls, whose callers' accounts sign
 //!   the transaction, or posts that their authors signed;
 //! * a payment channel's terms ([`payword`](super::payword)): the commitment counts the ticks settled, and one leg settles any
@@ -99,6 +101,7 @@ use super::step::claims::{ClaimBundle, discharge};
 use super::step::child::{self, ChildLeg};
 use super::step::{self, BatchZk, Root};
 use super::vault::{self, Checker, FloorRegistry, VaultProof};
+use super::wallet_book::Shown;
 use super::{Account, Asset, Backend, Delta, Deposit, Digest, Key, LegStatement, NATIVE, SvmStatement, solana_key};
 use crate::bushel_host::digest50;
 use dsig_solana_wire::bridge_vault::{Call, call_digest, message_salt, message_signers};
@@ -306,6 +309,8 @@ pub enum VkDesc {
     Step(Digest),
     PqWallet(Keyset),
     GuardedWallet(Policy),
+    /// The wallets' book, by the digest of its sealed key. Who the devices are is in the account's commitment ([`wallet_book`](super::wallet_book)).
+    WalletBook(Address),
     House(HouseKey),
     PayWord(Channel),
     /// A market whose legs divide one hoard.
@@ -348,6 +353,7 @@ impl VkDesc {
             VkDesc::Step(chain) => digest50(b"solana-squared.vk.step/v1", &[chain]),
             VkDesc::PqWallet(keyset) => keyset.digest(),
             VkDesc::GuardedWallet(policy) => policy.digest(),
+            VkDesc::WalletBook(key) => step::wide(&dsig_solana_wire::claim_run::book_vk(key)),
             VkDesc::House(key) => key.digest(),
             VkDesc::PayWord(channel) => channel.digest(),
             VkDesc::Partition(key) => key.digest(),
@@ -380,6 +386,7 @@ impl VkDesc {
             | VkDesc::Step(_)
             | VkDesc::PqWallet(_)
             | VkDesc::GuardedWallet(_)
+            | VkDesc::WalletBook(_)
             | VkDesc::House(_)
             | VkDesc::PayWord(_)
             | VkDesc::Partition(_)
@@ -439,6 +446,8 @@ pub enum Proof {
     PqStripped { desc: VkDesc, approval: StrippedApproval },
     /// A move of a wallet of devices and guardians.
     GuardedWallet(Box<WalletLeg>),
+    /// The same of a wallet under the wallets' book. The receiver makes the step that a proof of the book would be of.
+    WalletBook(Box<WalletLeg>),
     /// Calls of a house, or posts on its board, in a step ledger.
     House(Box<HouseLeg>),
     /// A move of a payment channel.
@@ -1393,6 +1402,8 @@ pub struct World {
     pub tree: Option<Arc<super::step::fold::Keys>>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
+    /// The digest of the sealed key of the wallets' book, whose steps this receiver makes itself.
+    pub wallet_book: Option<Address>,
     /// The language models gates ask, by their commitments.
     pub screens: Screens,
     /// The tables of stakes of the receiver's own instance as L1 has them, by their epochs: what its book may say of them.
@@ -1782,7 +1793,7 @@ impl Backend<Proof> for Verifier<'_> {
         // Whose holder signs what the leg states, and so its transaction. An order, a quote, a recovery and a voucher are good in any.
         let signs = match p {
             Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::PqSigned { .. } | Proof::PqStripped { .. } => true,
-            Proof::GuardedWallet(p) => p.action == WalletMove::Spend,
+            Proof::GuardedWallet(p) | Proof::WalletBook(p) => p.action == WalletMove::Spend,
             _ => false,
         };
         let ok = self.ok(match p {
@@ -1858,6 +1869,10 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::PayWord(p) if self.name(&p.channel.digest()) == *vk => p.check(&|d| self.name(d), st, &self.usage(vk, st)),
             Proof::GuardedWallet(p) if self.name(&p.policy.digest()) == *vk => {
                 p.check(&self.world.devices, &|d| self.name(d), st, &self.usage(vk, st)).and_then(|c| self.leave(c))
+            }
+            Proof::WalletBook(p) if self.world.wallet_book.is_some_and(|k| VkDesc::WalletBook(k).digest() == *vk) => {
+                let shown = self.step_ledger().map(|of| Shown::live(&of.instance(), vk, st, (**p).clone()));
+                shown.and_then(|s| s.check(&self.world.devices)).and_then(|c| self.leave(c))
             }
             Proof::House(p) if self.name(&p.key.digest()) == *vk => {
                 self.step_ledger().and_then(|of| p.check(&of.instance(), of.solana.as_ref().and_then(|d| self.world.chains.get(d)), &self.world.devices, &self.orders, st))

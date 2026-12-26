@@ -397,7 +397,6 @@ import PanZk.Zkvm.ShieldedPublicLiquidity
 import PanZk.Zkvm.ShieldedIntentReclaim
 import PanZk.Zkvm.ShieldedFrozenExit
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
-import PanZk.Zkvm.SolanaSquaredBook.PqFrozenEscape
 import PanZk.Zkvm.PrivateTier
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
@@ -486,6 +485,8 @@ import PanZk.Zkvm.HonestCoresC
 import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredPayWord
+import PanZk.Bushel.PqQuorumWalletBook
+import PanZk.Bushel.PqQuorumWalletMove
 import PanZk.Zkvm.UpgradeBridge
 import PanZk.Bushel.ConstructionS
 import PanZk.Bushel.SuccinctOpening

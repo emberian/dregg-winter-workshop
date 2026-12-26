@@ -7,7 +7,7 @@
 //! itself ([`WalletLeg::check`], Lean `accepts`).
 //!
 //! * A quorum of the devices signs a spend, a rotation, a cancellation and an unfreeze; fewer, if the keyset says so, a
-//!   freeze. A leg that moves anything is a spend (Lean `funds_need_quorum`).
+//!   freeze. A leg that moves anything is a spend (Lean `funds_need_quorum`). A ledger's leg lists lamports also when none move, and a zero is no spend (`moving`).
 //! * A poster signs a request for a new keyset, in its own slot: what others post is in nobody's way
 //!   (`post_leaves_others`). The request gets a lane no request had before (`laneOf_inj`).
 //! * After the delay anybody finishes the request with guardians' releases of that lane's event, each the 64-byte seed
@@ -32,7 +32,7 @@ pub struct Devices {
 }
 
 impl Devices {
-    fn well_formed(&self) -> bool {
+    pub fn well_formed(&self) -> bool {
         let n = self.keys.len();
         (1..=n).contains(&(self.need as usize)) && (1..=n).contains(&(self.freeze as usize))
     }
@@ -278,13 +278,9 @@ impl WalletLeg {
         })
     }
 
-    /// Lean `accepts`, of a leg whose account has this policy's key; `signed` is what its signers sign of `st`, and
-    /// `name` how the ledger names a digest. The claims a stripped approval leaves to the batch's aggregate.
-    pub fn check(&self, keys: &DeviceKeys, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<Vec<SigClaim>, String> {
-        if name(&self.before.commitment()) != st.before || self.before.slots.len() != self.policy.posters.len() {
-            return Err("not the wallet's state".into());
-        }
-        if self.action != Move::Spend && !st.deltas.is_empty() {
+    /// Lean `makes`: the wallet after the move at `slot`, `signed` being what is signed of it, and `funds` whether anything moves. And the claims that a stripped approval leaves to an aggregate.
+    pub fn makes(&self, keys: &DeviceKeys, slot: u64, signed: &Digest, funds: bool) -> Result<(State, Vec<SigClaim>), String> {
+        if funds && self.action != Move::Spend {
             return Err("a move that is no spend moves something".into());
         }
         let claims = match (self.signers()?, &self.approval) {
@@ -292,7 +288,17 @@ impl WalletLeg {
             (Some(k), Approval::Signed(a)) => check_signed(keys, &k, signed, a).map(|()| Vec::new())?,
             (Some(k), Approval::Stripped(a)) => claims_of(keys, &k, signed, a)?,
         };
-        if name(&self.before.next(&self.policy, st.slot, &self.action)?.commitment()) != st.after {
+        Ok((self.before.next(&self.policy, slot, &self.action)?, claims))
+    }
+
+    /// Lean `accepts`, of a leg whose account has this policy's key; `signed` is what its signers sign of `st`, and
+    /// `name` how the ledger names a digest.
+    pub fn check(&self, keys: &DeviceKeys, name: &dyn Fn(&Digest) -> Digest, st: &LegStatement, signed: &Digest) -> Result<Vec<SigClaim>, String> {
+        if name(&self.before.commitment()) != st.before || self.before.slots.len() != self.policy.posters.len() {
+            return Err("not the wallet's state".into());
+        }
+        let (after, claims) = self.makes(keys, st.slot, signed, st.deltas.iter().any(|d| d.delta != 0))?;
+        if name(&after.commitment()) != st.after {
             return Err("the wallet's state after".into());
         }
         Ok(claims)

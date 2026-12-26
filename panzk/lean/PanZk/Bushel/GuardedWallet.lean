@@ -16,8 +16,11 @@ receiver makes the move itself (`accepts`). Keysets, quorums, formulas and slots
 
 * `release_sound`: an accepted release shows the seed that the guardian's committed schedule has for
   this very event, or two of the strings hashed collide; `release_one_event`: so one seed serves one event;
+* `makes` is the machine without any encoding: who agreed to a move, and the state after it. `accepts` is `makes` between the
+  commitments of a leg; the wallets whose devices are in their commitment (`PqQuorumWalletBook`) have commitments of their own;
 * `funds_need_quorum`: a leg that moves anything is a spend that a quorum of the devices in force
-  signed, on a wallet that is not frozen;
+  signed, on a wallet that is not frozen. A leg of zeros moves nothing (`moving`): the ledger's form of a leg always has a place
+  for lamports, and a recovery's has a zero there;
 * `finish_needs_guardians`: a keyset is replaced without the devices only by the request that stands in
   its slot, past its delay, under the formula over releases of that request's own lane, and moves nothing;
 * `freeze_revokes`: no leg signed before a freeze is accepted after it, or two states collide;
@@ -343,10 +346,10 @@ theorem release_one_event {H : Bytes → Nat} (hH : ∀ b, H b < word) {g : Guar
     · exact List.mem_append_left _ hx
     · exact List.mem_append_right _ (List.mem_append_right _ hx)
 
-/-! ## Bytes that read back -/
+/-! ## Strings that read back -/
 
-/-- `enc` can be read off the front of a string, for the values `P` allows. -/
-def Reads {A : Type} (P : A → Prop) (enc : A → Bytes) : Prop :=
+/-- `enc` can be read off the front of a string, for the values `P` allows. The string is of bytes here, and of a ledger's blocks in `PqQuorumWalletBook`. -/
+def Reads {A B : Type} (P : A → Prop) (enc : A → List B) : Prop :=
   ∀ a b x y, P a → P b → enc a ++ x = enc b ++ y → a = b ∧ x = y
 
 theorem reads_le (k : Nat) : Reads (· < 256 ^ k) (le k) := fun a b _ _ ha hb h =>
@@ -355,8 +358,8 @@ theorem reads_le (k : Nat) : Reads (· < 256 ^ k) (le k) := fun a b _ _ ha hb h 
 
 def encList {A : Type} (enc : A → Bytes) (l : List A) : Bytes := le 8 l.length ++ l.flatMap enc
 
-theorem reads_items {A : Type} {P : A → Prop} {enc : A → Bytes} (R : Reads P enc) :
-    ∀ (l m : List A) (x y : Bytes), l.length = m.length → (∀ a ∈ l, P a) → (∀ a ∈ m, P a) →
+theorem reads_items {A B : Type} {P : A → Prop} {enc : A → List B} (R : Reads P enc) :
+    ∀ (l m : List A) (x y : List B), l.length = m.length → (∀ a ∈ l, P a) → (∀ a ∈ m, P a) →
       l.flatMap enc ++ x = m.flatMap enc ++ y → l = m ∧ x = y
   | [], [], _, _, _, _, _, h => ⟨rfl, by simpa using h⟩
   | [], _ :: _, _, _, hl, _, _, _ => by simp at hl
@@ -408,26 +411,27 @@ def State.bytes (s : State) : Bytes :=
   encKeyset s.keyset ++ (le 8 s.keysetEpoch ++ (le 8 s.freezeEpoch ++ (le 1 (if s.frozen then 1 else 0) ++
     encList encSlot s.slots)))
 
-def KeysetFits (ks : Keyset) : Prop :=
-  ks.k < 256 ^ 8 ∧ ks.freezeK < 256 ^ 8 ∧ ks.devices.length < 256 ^ 8 ∧ ∀ d ∈ ks.devices, d.length = 50
+/-- The numbers are of 64 bits, and a device goes by `width` bytes: 50 here, 32 where the wallet is in its account's commitment (`PqQuorumWalletBook`). -/
+def KeysetFits (ks : Keyset) (width : Nat := 50) : Prop :=
+  ks.k < 256 ^ 8 ∧ ks.freezeK < 256 ^ 8 ∧ ks.devices.length < 256 ^ 8 ∧ ∀ d ∈ ks.devices, d.length = width
 
-instance (ks : Keyset) : Decidable (KeysetFits ks) := by unfold KeysetFits; exact inferInstance
+instance (ks : Keyset) (width : Nat) : Decidable (KeysetFits ks width) := by unfold KeysetFits; exact inferInstance
 
-def RequestFits (r : Request) : Prop := r.lane < 256 ^ 8 ∧ r.postedAt < 256 ^ 8 ∧ KeysetFits r.newKeyset
+def RequestFits (r : Request) (width : Nat := 50) : Prop := r.lane < 256 ^ 8 ∧ r.postedAt < 256 ^ 8 ∧ KeysetFits r.newKeyset width
 
-instance (r : Request) : Decidable (RequestFits r) := by unfold RequestFits; exact inferInstance
+instance (r : Request) (width : Nat) : Decidable (RequestFits r width) := by unfold RequestFits; exact inferInstance
 
-def SlotFits (x : Slot) : Prop := x.count < 256 ^ 8 ∧ ∀ r ∈ x.request, RequestFits r
+def SlotFits (x : Slot) (width : Nat := 50) : Prop := x.count < 256 ^ 8 ∧ ∀ r ∈ x.request, RequestFits r width
 
-instance (x : Slot) : Decidable (SlotFits x) := by unfold SlotFits; exact inferInstance
+instance (x : Slot) (width : Nat) : Decidable (SlotFits x width) := by unfold SlotFits; exact inferInstance
 
-def State.Fits (s : State) : Prop :=
-  KeysetFits s.keyset ∧ s.keysetEpoch < 256 ^ 8 ∧ s.freezeEpoch < 256 ^ 8 ∧ s.slots.length < 256 ^ 8 ∧
-    ∀ x ∈ s.slots, SlotFits x
+def State.Fits (s : State) (width : Nat := 50) : Prop :=
+  KeysetFits s.keyset width ∧ s.keysetEpoch < 256 ^ 8 ∧ s.freezeEpoch < 256 ^ 8 ∧ s.slots.length < 256 ^ 8 ∧
+    ∀ x ∈ s.slots, SlotFits x width
 
-instance (s : State) : Decidable s.Fits := by unfold State.Fits; exact inferInstance
+instance (s : State) (width : Nat) : Decidable (s.Fits width) := by unfold State.Fits; exact inferInstance
 
-theorem reads_keyset : Reads KeysetFits encKeyset := fun a b x y ha hb h => by
+theorem reads_keyset : Reads (KeysetFits · 50) encKeyset := fun a b x y ha hb h => by
   cases a; cases b
   simp only [encKeyset, List.append_assoc] at h
   obtain ⟨e1, h⟩ := reads_le 8 _ _ _ _ ha.1 hb.1 h
@@ -436,7 +440,7 @@ theorem reads_keyset : Reads KeysetFits encKeyset := fun a b x y ha hb h => by
   simp only at e1 e2 e3
   exact ⟨by rw [e1, e2, e3], h⟩
 
-theorem reads_slot : Reads SlotFits encSlot := fun a b x y ha hb h₀ => by
+theorem reads_slot : Reads (SlotFits · 50) encSlot := fun a b x y ha hb h₀ => by
   obtain ⟨c, r⟩ := a
   obtain ⟨d, q⟩ := b
   simp only [encSlot, List.append_assoc] at h₀
@@ -467,7 +471,7 @@ theorem reads_slot : Reads SlotFits encSlot := fun a b x y ha hb h₀ => by
       simp only at e1 e2 e3
       exact ⟨by rw [e1, e2, e3], h4⟩
 
-theorem reads_state : Reads State.Fits State.bytes := fun a b x y ha hb h => by
+theorem reads_state : Reads (State.Fits · 50) State.bytes := fun a b x y ha hb h => by
   obtain ⟨k, ke, fe, f, sl⟩ := a
   obtain ⟨k', ke', fe', g, sl'⟩ := b
   simp only [State.bytes, List.append_assoc] at h
@@ -492,16 +496,18 @@ inductive Move where
   | post (i : Nat) (ks : Keyset)
   | finish (i : Nat) (rels : List (Nat × Release))
 
-/-- What the machine is given: a signature check (key digest, message, signature), the guardians' hash,
-the hash of commitments, and what is signed of a leg. -/
-structure Ctx where
+/-- What the machine checks with: signatures (a device's name, the message, the signature), and the guardians' hash. -/
+structure Checks where
   sv : Bytes → Bytes → Bytes → Bool
   H : Bytes → Nat
+
+/-- What the receiver of a leg has beside that: the hash of commitments, and what is signed of a leg. -/
+structure Ctx extends Checks where
   D : Bytes → Dsig.Digest50
   msg : LegStatement → Bytes
 
 /-- Who signs a move: the devices in force, a poster, or nobody. -/
-def signedOk (C : Ctx) (P : Policy) (s : State) (m : Bytes) (ap : Approval) : Move → Bool
+def signedOk (C : Checks) (P : Policy) (s : State) (m : Bytes) (ap : Approval) : Move → Bool
   | .spend | .unfreeze | .rotate _ | .cancel => quorum C.sv s.keyset m s.keyset.k ap
   | .freeze => quorum C.sv s.keyset m s.keyset.freezeK ap
   | .post i _ =>
@@ -511,13 +517,13 @@ def signedOk (C : Ctx) (P : Policy) (s : State) (m : Bytes) (ap : Approval) : Mo
   | .finish _ _ => true
 
 /-- Guardian `i` released the event of `lane`. -/
-def releasedAt (C : Ctx) (P : Policy) (lane : Nat) (rels : List (Nat × Release)) (i : Nat) : Bool :=
+def releasedAt (C : Checks) (P : Policy) (lane : Nat) (rels : List (Nat × Release)) (i : Nat) : Bool :=
   match P.guardians[i]? with
   | some g => rels.any fun r => r.1 == i && releaseOk C.H g lane r.2
   | none => false
 
 /-- The state after a move at `slot`. -/
-def next (C : Ctx) (P : Policy) (slot : Nat) (s : State) : Move → Option State
+def next (C : Checks) (P : Policy) (slot : Nat) (s : State) : Move → Option State
   | .spend => if s.frozen then none else some s
   | .freeze => some { s with freezeEpoch := s.freezeEpoch + 1, frozen := true }
   | .unfreeze => if s.frozen then some { s with frozen := false } else none
@@ -540,51 +546,49 @@ def Move.spends : Move → Bool
   | .spend => true
   | _ => false
 
+/-- Whether a leg moves anything. The ledger's form of a leg lists lamports always, also when none move. -/
+def moving (ds : DeltaVec) : Bool := ds.any fun x => x.delta != 0#64
+
+/-- **The wallet's step.** At `slot`, a wallet in the state `s` makes the move `m`, `signed` being what is signed of it, and `funds` whether
+anything moves: the state after, or nothing where funds move by no spend, or whoever has to sign did not. -/
+def makes (C : Checks) (P : Policy) (slot : Nat) (signed : Bytes) (funds : Bool) (s : State) (m : Move) (ap : Approval) : Option State :=
+  if (m.spends || !funds) && signedOk C P s signed ap m then next C P slot s m else none
+
 /-- **What the receiver of a leg checks.** -/
 def accepts (C : Ctx) (P : Policy) (st : LegStatement) (s : State) (m : Move) (ap : Approval) : Bool :=
   decide (s.Fits ∧ s.slots.length = P.posters.length ∧ C.D s.bytes = st.before) &&
-    (m.spends || st.deltas.isEmpty) && signedOk C P s (C.msg st) ap m &&
-    match next C P st.slot s m with
+    match makes C.toChecks P st.slot (C.msg st) (moving st.deltas) s m ap with
     | some t => decide (t.Fits ∧ C.D t.bytes = st.after)
     | none => false
 
-section Facts
-variable {C : Ctx} {P : Policy} {st : LegStatement} {s : State} {m : Move} {ap : Approval}
+section Step
+variable {C : Checks} {P : Policy} {slot : Nat} {signed : Bytes} {funds : Bool} {s t : State} {m : Move} {ap : Approval}
 
-theorem accepts_parts (h : accepts C P st s m ap = true) :
-    s.Fits ∧ C.D s.bytes = st.before ∧ (m.spends = true ∨ st.deltas = []) ∧
-      signedOk C P s (C.msg st) ap m = true ∧
-      ∃ t, next C P st.slot s m = some t ∧ t.Fits ∧ C.D t.bytes = st.after := by
-  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, List.isEmpty_iff] at h
-  obtain ⟨⟨⟨⟨f, -, b⟩, d⟩, g⟩, n⟩ := h
-  split at n
-  · rename_i t e
-    exact ⟨f, b, d, g, t, e, of_decide_eq_true n⟩
-  · cases n
+theorem makes_some : makes C P slot signed funds s m ap = some t ↔
+    (m.spends = true ∨ funds = false) ∧ signedOk C P s signed ap m = true ∧ next C P slot s m = some t := by
+  simp only [makes, Option.ite_none_right_eq_some, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', and_assoc]
 
-/-- **What moves is a quorum's to move**: a leg that moves anything is a spend, signed by a quorum of the
-devices in force, of a wallet that is not frozen. -/
-theorem funds_need_quorum (h : accepts C P st s m ap = true) (moves : st.deltas ≠ []) :
-    m = .spend ∧ s.frozen = false ∧ quorum C.sv s.keyset (C.msg st) s.keyset.k ap = true := by
-  obtain ⟨-, -, d, g, t, e, -⟩ := accepts_parts h
-  have d := d.resolve_right moves
+/-- **What moves is a quorum's to move**: a step that moves anything is a spend, signed by a quorum of the devices in force, of a wallet that
+is not frozen, and the state stays as it is. -/
+theorem spend_needs_quorum (h : makes C P slot signed funds s m ap = some t) (moves : funds = true) :
+    m = .spend ∧ s.frozen = false ∧ quorum C.sv s.keyset signed s.keyset.k ap = true ∧ t = s := by
+  obtain ⟨d, g, e⟩ := makes_some.1 h
+  have d := d.resolve_right (by simp [moves])
   cases m <;> simp only [Move.spends, Bool.false_eq_true] at d
-  refine ⟨rfl, ?_, g⟩
   simp only [next] at e
   split at e
   · cases e
-  · rename_i q; simpa using q
+  · rename_i q; cases e; exact ⟨rfl, by simpa using q, g, rfl⟩
 
-/-- **Who replaces the devices.** A move after which other devices are in force is a rotation their
-quorum signed; or it finishes the request that stands in a slot, past its delay, under the formula over
-releases of that request's own lane, and then it moves nothing and leaves the freeze as it was. -/
-theorem finish_needs_guardians (h : accepts C P st s m ap = true) {t : State}
-    (e : next C P st.slot s m = some t) (other : t.keyset ≠ s.keyset) :
-    (∃ ks, m = .rotate ks ∧ quorum C.sv s.keyset (C.msg st) s.keyset.k ap = true) ∨
-      ∃ i rels r, m = .finish i rels ∧ standing s.slots i = some r ∧ r.postedAt + P.delay ≤ st.slot ∧
-        Formula.eval (releasedAt C P r.lane rels) (st.slot - r.postedAt) P.recovery = true ∧
-        t.keyset = r.newKeyset ∧ st.deltas = [] ∧ t.frozen = s.frozen ∧ ∀ j, standing t.slots j = none := by
-  obtain ⟨-, -, d, g, -⟩ := accepts_parts h
+/-- **Who replaces the devices.** A step after which other devices are in force is a rotation their quorum signed; or it finishes the request that
+stands in a slot, past its delay, under the formula over releases of that request's own lane, and then it moves nothing and leaves the freeze as
+it was. -/
+theorem keyset_needs_quorum_or_guardians (h : makes C P slot signed funds s m ap = some t) (other : t.keyset ≠ s.keyset) :
+    (∃ ks, m = .rotate ks ∧ quorum C.sv s.keyset signed s.keyset.k ap = true) ∨
+      ∃ i rels r, m = .finish i rels ∧ standing s.slots i = some r ∧ r.postedAt + P.delay ≤ slot ∧
+        Formula.eval (releasedAt C P r.lane rels) (slot - r.postedAt) P.recovery = true ∧
+        t.keyset = r.newKeyset ∧ funds = false ∧ t.frozen = s.frozen ∧ ∀ j, standing t.slots j = none := by
+  obtain ⟨d, g, e⟩ := makes_some.1 h
   cases m with
   | rotate ks => exact .inl ⟨ks, rfl, g⟩
   | finish i rels =>
@@ -601,8 +605,53 @@ theorem finish_needs_guardians (h : accepts C P st s m ap = true) {t : State}
   | spend | unfreeze | post _ _ => simp only [next] at e; split at e <;> cases e; exact absurd rfl other
   | freeze | cancel => cases e; exact absurd rfl other
 
+end Step
+
+section Facts
+variable {C : Ctx} {P : Policy} {st : LegStatement} {s : State} {m : Move} {ap : Approval}
+
+theorem accepts_parts (h : accepts C P st s m ap = true) :
+    s.Fits ∧ C.D s.bytes = st.before ∧ ∃ t, makes C.toChecks P st.slot (C.msg st) (moving st.deltas) s m ap = some t ∧ t.Fits ∧ C.D t.bytes = st.after := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨f, -, b⟩, n⟩ := h
+  split at n
+  · rename_i t e
+    exact ⟨f, b, t, e, of_decide_eq_true n⟩
+  · cases n
+
+/-- **What moves is a quorum's to move**: a leg that moves anything is a spend, signed by a quorum of the
+devices in force, of a wallet that is not frozen. -/
+theorem funds_need_quorum (h : accepts C P st s m ap = true) (moves : moving st.deltas = true) :
+    m = .spend ∧ s.frozen = false ∧ quorum C.sv s.keyset (C.msg st) s.keyset.k ap = true := by
+  obtain ⟨-, -, t, e, -⟩ := accepts_parts h
+  obtain ⟨a, b, c, -⟩ := spend_needs_quorum e moves
+  exact ⟨a, b, c⟩
+
+/-- **Who replaces the devices** (`keyset_needs_quorum_or_guardians`), of a leg. -/
+theorem finish_needs_guardians (h : accepts C P st s m ap = true) {t : State}
+    (e : next C.toChecks P st.slot s m = some t) (other : t.keyset ≠ s.keyset) :
+    (∃ ks, m = .rotate ks ∧ quorum C.sv s.keyset (C.msg st) s.keyset.k ap = true) ∨
+      ∃ i rels r, m = .finish i rels ∧ standing s.slots i = some r ∧ r.postedAt + P.delay ≤ st.slot ∧
+        Formula.eval (releasedAt C.toChecks P r.lane rels) (st.slot - r.postedAt) P.recovery = true ∧
+        t.keyset = r.newKeyset ∧ moving st.deltas = false ∧ t.frozen = s.frozen ∧ ∀ j, standing t.slots j = none := by
+  obtain ⟨-, -, t', e', -⟩ := accepts_parts h
+  obtain ⟨-, -, n⟩ := makes_some.1 e'
+  obtain rfl : t' = t := Option.some.inj (n.symm.trans e)
+  exact keyset_needs_quorum_or_guardians e' other
+
+/-- **A recovery can be shown**, by a leg in the ledger's own form, which lists lamports and none of them: when a request stands past its delay and
+the releases satisfy the formula, nobody has to sign, and the leg to the state with the requested devices is accepted. -/
+theorem a_recovery_can_be_shown {i : Nat} {rels : List (Nat × Release)} {r : Request} (fits : s.Fits) (slots : s.slots.length = P.posters.length)
+    (at_ : C.D s.bytes = st.before) (zeros : moving st.deltas = false) (stands : standing s.slots i = some r) (late : r.postedAt + P.delay ≤ st.slot)
+    (released : Formula.eval (releasedAt C.toChecks P r.lane rels) (st.slot - r.postedAt) P.recovery = true)
+    (then_ : State) (is : then_ = { s with keyset := r.newKeyset, keysetEpoch := s.keysetEpoch + 1, slots := clearSlots s.slots })
+    (fits' : then_.Fits) (after : C.D then_.bytes = st.after) : accepts C P st s (.finish i rels) [] = true := by
+  have e : makes C.toChecks P st.slot (C.msg st) (moving st.deltas) s (.finish i rels) [] = some then_ :=
+    makes_some.2 ⟨.inr zeros, rfl, by simp only [next, stands, late, released, and_self, ite_true, is]⟩
+  simp only [accepts, e, fits, slots, at_, fits', after, and_self, decide_true, Bool.and_self]
+
 /-- No move takes the freeze epoch back, and a freeze moves it on. -/
-theorem freezeEpoch_grows {slot : Nat} {t : State} (e : next C P slot s m = some t) :
+theorem freezeEpoch_grows {slot : Nat} {t : State} (e : next C.toChecks P slot s m = some t) :
     s.freezeEpoch ≤ t.freezeEpoch ∧ (m = .freeze → s.freezeEpoch < t.freezeEpoch) := by
   cases m with
   | finish i rels =>
@@ -628,7 +677,7 @@ theorem freeze_revokes {s' : State} {m' : Move} {ap' : Approval} (h : accepts C 
   exact Nat.lt_irrefl _ later
 
 /-- What others post is in nobody's way. -/
-theorem post_leaves_others {slot i j : Nat} {ks : Keyset} {t : State} (e : next C P slot s (.post j ks) = some t)
+theorem post_leaves_others {slot i j : Nat} {ks : Keyset} {t : State} (e : next C.toChecks P slot s (.post j ks) = some t)
     (h : j ≠ i) : standing t.slots i = standing s.slots i ∧ t.keyset = s.keyset := by
   simp only [next] at e
   split at e <;> cases e
@@ -705,9 +754,9 @@ def GuardianFits (g : GuardianRec) : Prop :=
 def Policy.bytes (P : Policy) : Bytes :=
   encList encGuardian P.guardians ++ (encList id P.posters ++ (encFormula P.recovery ++ le 8 P.delay))
 
-def Policy.Fits (P : Policy) : Prop :=
+def Policy.Fits (P : Policy) (width : Nat := 50) : Prop :=
   (P.guardians.length < 256 ^ 8 ∧ ∀ g ∈ P.guardians, GuardianFits g) ∧
-    (P.posters.length < 256 ^ 8 ∧ ∀ d ∈ P.posters, d.length = 50) ∧ FormulaFits P.recovery ∧ P.delay < 256 ^ 8
+    (P.posters.length < 256 ^ 8 ∧ ∀ d ∈ P.posters, d.length = width) ∧ FormulaFits P.recovery ∧ P.delay < 256 ^ 8
 
 theorem reads_guardian : Reads GuardianFits encGuardian := fun a b x y ha hb h => by
   cases a; cases b
@@ -815,7 +864,7 @@ private def rustP : Policy :=
 private def rustS : State :=
   ⟨⟨[List.replicate 50 1, List.replicate 50 2], 2, 1⟩, 0, 0, false, List.replicate 2 ⟨0, none⟩⟩
 
-private def rustC : Ctx := ⟨fun _ _ _ => false, keccakNum, fun _ => 0#400, fun _ => []⟩
+private def rustC : Checks := ⟨fun _ _ _ => false, keccakNum⟩
 
 private def rustAsked : Option State := next rustC rustP 5 rustS (.post 1 ⟨[List.replicate 50 4], 1, 1⟩)
 
@@ -851,13 +900,22 @@ def d50 (n : Nat) : Bytes := UInt8.ofNat n :: List.replicate 49 0
 
 def toyP : Policy := ⟨[toyG 0, toyG 1, toyG 2], [d50 10, d50 11], .thr 2 [.guardian 0, .guardian 1, .guardian 2], 100⟩
 
-def toyC : Ctx := ⟨fun _ _ _ => true, toyH, fun _ => 0#400, fun _ => []⟩
+def toyC : Checks := ⟨fun _ _ _ => true, toyH⟩
+
+def toyCtx : Ctx := ⟨toyC, fun _ => 0#400, fun _ => []⟩
 
 /-- Poster 1 asked at slot 5 for device 4: lane 1. -/
 def asked : State := ⟨⟨[d50 1, d50 2], 2, 1⟩, 0, 0, false, [⟨0, none⟩, ⟨1, some ⟨1, ⟨[d50 4], 1, 1⟩, 5⟩⟩]⟩
 
 theorem recovery_works : (next toyC toyP 105 asked (.finish 1 [toyRel 0 1, toyRel 2 1])).map (·.keyset) =
     some ⟨[d50 4], 1, 1⟩ := by kernel_decide
+
+/-- The leg that ends that recovery, with the zero lamports that the ledger lists: it is taken. With one lamport it is not, and neither is a spend that nobody signed. -/
+def toyLeg (n : BitVec 64) : LegStatement := ⟨0#400, 0#400, 0, 105, 0#400, 0#400, [⟨Zkvm.SolanaSquared.native, n⟩]⟩
+
+#tooth tooth_a_recovery_lists_zero : accepts toyCtx toyP (toyLeg 0#64) asked (.finish 1 [toyRel 0 1, toyRel 2 1]) [] = true ∧
+    accepts toyCtx toyP (toyLeg 1#64) asked (.finish 1 [toyRel 0 1, toyRel 2 1]) [] = false ∧
+    accepts toyCtx toyP (toyLeg 1#64) asked .spend [] = false := by kernel_decide
 
 /-- One guardian of two, or one given twice, is no quorum. -/
 #tooth tooth_subquorum : (next toyC toyP 105 asked (.finish 1 [toyRel 0 1])).isNone = true ∧
@@ -876,8 +934,8 @@ theorem recovery_works : (next toyC toyP 105 asked (.finish 1 [toyRel 0 1, toyRe
 #tooth tooth_stale_lane : ((next toyC toyP 6 asked (.post 1 ⟨[d50 9], 1, 1⟩)).bind fun s =>
     next toyC toyP 200 s (.finish 1 [toyRel 0 1, toyRel 2 1])).isNone = true := by kernel_decide
 
-#assert_std_axioms keccakNum_lt climb_sound release_sound release_one_event state_bytes_inj policy_of_key funds_need_quorum
-  finish_needs_guardians freezeEpoch_grows freeze_revokes post_leaves_others keyed_account guarded_account recovery_works
+#assert_std_axioms keccakNum_lt climb_sound release_sound release_one_event state_bytes_inj policy_of_key spend_needs_quorum keyset_needs_quorum_or_guardians
+  funds_need_quorum finish_needs_guardians a_recovery_can_be_shown tooth_a_recovery_lists_zero freezeEpoch_grows freeze_revokes post_leaves_others keyed_account guarded_account recovery_works
   tooth_subquorum tooth_wrong_event tooth_early_or_cancelled tooth_stale_lane
 
 end PanZk.Bushel.GuardedWallet

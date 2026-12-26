@@ -77,7 +77,10 @@ pub struct LegStatement {
     pub slot: u64,
     pub before: Digest,
     pub after: Digest,
-    pub deltas: Vec<(u64, i64)>,
+    pub deltas: Vec<Delta>,
+}
+pub struct Delta {
+    pub delta: i64,
 }
 
 pub fn solana_key(address: &[u8; 32]) -> Digest {

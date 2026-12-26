@@ -16,6 +16,7 @@
 //! * [`pq_wallet`]: accounts under a quorum of ML-DSA-65 device keys, whose legs carry the signatures
 //!   or leave them to one proof a batch;
 //! * [`guarded_wallet`]: accounts of devices that guardians can give other devices, by releases of one event;
+//! * [`wallet_book`]: such wallets under one book's key, the wallet in the account's commitment, so that proofs of the book take it out of a vault that has ended (`PqQuorumWalletBook.lean`);
 //! * [`home`]: accounts that are an owner's house, of escrows, capabilities and voices whose steps are the program Lean emitted for them;
 //! * [`gate`]: accounts that hold a withdrawal until their key proves a verdict on it, or a review is over;
 //! * [`agent`]: agents that nobody has the key of, whose episodes anybody makes, each with one outcome;
@@ -112,6 +113,7 @@ pub mod step;
 mod tape;
 pub mod tree;
 pub mod vault;
+pub mod wallet_book;
 
 use std::collections::BTreeMap;
 

@@ -153,16 +153,17 @@ fn guardians_replace_lost_devices_in_a_batch() {
     relabelled.tag = event(&guardians[2].1.commitment(), lane);
     let forged = Move::Finish(1, vec![(0, guardians[0].release(lane)), (2, relabelled)]);
     assert!(refused(wal.act(&mut p, DELAY, forged, 0, &[])));
-    // The same releases move no lamports, whoever sends them.
+    // The same releases move no lamports, whoever sends them. A leg that lists none of them, as every leg of a step ledger does, moves none.
     {
         let m = message(p.chain(), 99, &alice.verifying_key().to_bytes(), &[]);
         let be = Verifier::new(&w, &w.chains[&chain]);
-        let accepts = |delta| {
-            let leg = wal.leg(&p, &m, DELAY, of(&[0, 2], lane), delta, &[]);
-            let st = p.leg_statement(&m, solana_key(&wal.at), leg.commitment, leg.deltas.clone()).unwrap();
+        let accepts = |deltas: &[i64]| {
+            let leg = wal.leg(&p, &m, DELAY, of(&[0, 2], lane), 0, &[]);
+            let deltas = deltas.iter().map(|&delta| Delta { asset: NATIVE, delta }).collect();
+            let st = p.leg_statement(&m, solana_key(&wal.at), leg.commitment, deltas).unwrap();
             be.leg(&vk, &st, &leg.proof)
         };
-        assert_eq!((accepts(0), accepts(-1), accepts(1)), (true, false, false));
+        assert_eq!([&[][..], &[0], &[-1], &[1]].map(accepts), [true, true, false, false]);
     }
     wal.act(&mut p, DELAY, of(&[0, 2], lane), 0, &[]).unwrap();
     assert_eq!(wal.state.devices, wanted);
