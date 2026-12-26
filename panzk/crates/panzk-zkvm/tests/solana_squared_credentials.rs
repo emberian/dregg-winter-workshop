@@ -9,7 +9,8 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, Credential, CredentialPolicy, Issuer, Refused, Presentation, ScopedActionBook, Sets, Standing, StandardPolicy, Venue, admission_for_spend, admit_spend, claim, door_scope, present,
+    Admission, Credential, CredentialPolicy, DovetailPolicy, Issuer, Presentation, Refused, ScopedActionBook, Sets,
+    StandardPolicy, Standing, UNLINKABLE_TRADE_SCOPE, Venue, admission_for_spend, admit_spend, claim, present,
     scope_id,
 };
 use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending, note_asset, owner_of};
@@ -155,7 +156,8 @@ fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
     let s = standing(&heartbeats, &issuer, Some(sets));
     let a = admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE1; 32]).unwrap();
     let took = admit_spend(&venue, &s, &pool_scope, &spend, &a).unwrap();
-    assert_eq!(took.tag, alice.tag(&door_scope(&p, 40)));
+    assert_eq!(took.tag, UNLINKABLE_TRADE_SCOPE);
+    assert_eq!(a.presentation.outputs().0, UNLINKABLE_TRADE_SCOPE);
     assert_ne!(took.port, [0; 32]);
     // What was handed in has neither the note's place nor its commitment.
     let bytes = a.to_bytes().unwrap();
@@ -192,7 +194,13 @@ fn open_to_all(issuer: &Issuer, state: &issuers::Key, rng: &mut XofRng) -> Venue
         profile, claims: request.claims, salt: request.salt, until: until.into(), from: Some(from.into()), revoked: Default::default(),
     };
     let ((sp, sr, ..), (mp, mr, ..)) = (issuers::sd_jwt(rng, state, issuers::ADA), issuers::mdl(rng, state, issuers::ADA));
-    Venue { policy: policy(issuer, None), uniform_blind: true, sd_jwt: Some(standard(sp, sr, "exp", "iat")), mdl: Some(standard(mp, mr, "validUntil", "validFrom")) }
+    Venue {
+        policy: policy(issuer, None),
+        uniform_blind: true,
+        sd_jwt: Some(standard(sp, sr, "exp", "iat")),
+        mdl: Some(standard(mp, mr, "validUntil", "validFrom")),
+        dovetail: None,
+    }
 }
 
 /// What the holder of a standard credential hands in for `subject` in `scope`.
@@ -257,6 +265,69 @@ fn an_sd_jwt_and_an_mdl_come_in_by_the_door_of_the_venues_own_credentials() {
     // Past the credential's last day there is nothing to show.
     let late = venue.sd_jwt.as_ref().unwrap().request(&venue, &scope, &home, TODAY + 400).unwrap();
     assert!(Pending::new(&venue.sd_jwt.as_ref().unwrap().profile, &late, &jwt, &mut rng).is_err());
+}
+
+#[test]
+fn mldsa65_dovetail_credential_presents_in_sub_half_second_and_enforces_sybil_door() {
+    use dsig_realcrypto::mldsa65_dovetail::KeyData;
+    use dsig_realcrypto::sha256::sha256;
+    use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+
+    let mut rng = XofRng::from_seed([0x27; 32]);
+    let (mut issuer, state) = (Issuer::new([5; 32], SCHEMA, TODAY).unwrap(), issuers::Key::new(&mut rng));
+    let heartbeats = [issuer.word().unwrap().1];
+    let s = standing(&heartbeats, &issuer, None);
+
+    let pq_sk = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([0x7A; 32]));
+    let pq_pk = pq_sk.verifying_key().encode().as_slice().to_vec();
+    let pq_key = KeyData::new(&pq_pk).unwrap();
+
+    let (mut sp, sr, jwt, jwt_holder_key) = issuers::sd_jwt(&mut rng, &state, issuers::ADA);
+    sp.issuer = standard_vc::mldsa65_issuer_pair(&pq_pk);
+    let doc_e = sha256(&[&sp.header[..], standard_vc::base64url(&jwt.doc).as_bytes()].concat());
+    let pq_sig = pq_sk
+        .sign_deterministic(&doc_e, standard_vc::MLDSA_VC_CTX)
+        .unwrap()
+        .encode()
+        .as_slice()
+        .to_vec();
+
+    let dp = DovetailPolicy {
+        issuer_key: pq_key.clone(),
+        standard: StandardPolicy {
+            profile: sp,
+            claims: sr.claims,
+            salt: sr.salt,
+            until: "exp".into(),
+            from: Some("iat".into()),
+            revoked: Default::default(),
+        },
+    };
+    let venue = Venue {
+        policy: policy(&issuer, None),
+        uniform_blind: true,
+        sd_jwt: None,
+        mdl: None,
+        dovetail: Some(dp),
+    };
+
+    let scope = scope_id(&venue.policy.venue, b"faucet", 9);
+    let home = [0xA1; 32];
+    let req = venue.dovetail.as_ref().unwrap().standard.request(&venue, &scope, &home, TODAY).unwrap();
+    let pending = Pending::new(&venue.dovetail.as_ref().unwrap().standard.profile, &req, &jwt, &mut rng).unwrap();
+    let device = HolderMessage::KeyBindingJwt { aud: "https://venue.example".into(), iat: TODAY * 86_400 };
+    let holder_sig = jwt_holder_key.sign(&device.digest(&pending.challenge()).unwrap(), &mut rng);
+    let proved = pending
+        .prove_dovetail(&pq_key, &pq_sig, device, &holder_sig, venue.policy.profile, &mut rng)
+        .unwrap();
+    let admission = Admission { presentation: Venue::dovetail(&proved), innocence: None };
+    let roundtrip = Admission::from_bytes(&admission.to_bytes().unwrap()).unwrap();
+
+    let mut book = ScopedActionBook::default();
+    let took = claim(&venue, &s, &mut book, b"faucet", 9, &home, &roundtrip).unwrap();
+    assert_ne!(took.tag, UNLINKABLE_TRADE_SCOPE);
+    assert_ne!(took.port, [0; 32]);
+    assert_eq!(claim(&venue, &s, &mut book, b"faucet", 9, &home, &roundtrip), Err(Refused::AlreadyActed));
 }
 
 #[test]

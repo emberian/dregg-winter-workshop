@@ -63,11 +63,23 @@ pub struct Issuer {
     /// By slot, the attributes and what the holder gave of the blinding factor. `None` once revoked.
     people: Vec<Option<([u64; UNIFORM_VC_ATTRS], Hash)>>,
     tree: QuadMerkleTree,
+    active: BTreeSet<Hash>,
+    issuer_digest: Hash,
 }
 
 impl Issuer {
     pub fn new(seed: [u8; 32], schema_id: u64, era: u64) -> Result<Self, String> {
-        Ok(Issuer { signer: TabSigner::mldsa44(seed), schema_id, era, people: Vec::new(), tree: QuadMerkleTree::new(UNIFORM_CRED_DEPTH) })
+        let signer = TabSigner::mldsa44(seed);
+        let issuer_digest = issuer_pk_digest(&signer.verifier_key());
+        Ok(Issuer {
+            signer,
+            schema_id,
+            era,
+            people: Vec::new(),
+            tree: QuadMerkleTree::new(UNIFORM_CRED_DEPTH),
+            active: BTreeSet::new(),
+            issuer_digest,
+        })
     }
 
     pub fn key(&self) -> PqVerifierKey {
@@ -80,7 +92,7 @@ impl Issuer {
 
     /// How many credentials are in the tree.
     pub fn enrolled(&self) -> usize {
-        self.people.iter().flatten().count()
+        self.active.len()
     }
 
     /// The leaves of the tree in their places. Whoever was revoked has a zero.
@@ -89,17 +101,18 @@ impl Issuer {
     }
 
     fn leaf(&self, attrs: &[u64; UNIFORM_VC_ATTRS], hold: &Hash) -> Hash {
-        vc_held_leaf(self.schema_id, self.era, &issuer_pk_digest(&self.key()), attrs, hold)
+        vc_held_leaf(self.schema_id, self.era, &self.issuer_digest, attrs, hold)
     }
 
     /// Enroll somebody with `attrs`, who has given [`vc_hold`](crate::uniform_blind_vc::vc_hold) of the blinding factor they chose: the slot of their credential.
     pub fn enroll(&mut self, attrs: [u64; UNIFORM_VC_ATTRS], hold: Hash) -> Result<u64, String> {
-        if self.people.iter().flatten().any(|p| p.1 == hold) {
+        if self.active.contains(&hold) {
             return Err("a blinding factor that is enrolled".into());
         }
         let slot = self.people.len();
         self.tree.set_leaf(slot, self.leaf(&attrs, &hold)).map_err(|_| "the issuer's tree is full")?;
         self.people.push(Some((attrs, hold)));
+        self.active.insert(hold);
         Ok(slot as u64)
     }
 
@@ -130,9 +143,12 @@ impl Issuer {
 
     /// Take the credential at `slot` out of the tree. A receiver that has the issuer's next word takes none of its earlier ones any more.
     pub fn revoke(&mut self, slot: u64) -> Result<(), String> {
-        self.people.get(slot as usize).copied().flatten().ok_or("no such credential")?;
-        self.tree.set_leaf(slot as usize, [0; 32]).map_err(|e| format!("{e:?}"))?;
-        self.people[slot as usize] = None;
+        let i = usize::try_from(slot).map_err(|_| "no such credential")?;
+        let (_, hold) = self.people.get(i).copied().flatten()
+            .ok_or("no such credential")?;
+        self.tree.set_leaf(i, [0; 32]).map_err(|e| format!("{e:?}"))?;
+        self.people[i] = None;
+        self.active.remove(&hold);
         Ok(())
     }
 
@@ -235,6 +251,30 @@ impl StandardPolicy {
     }
 }
 
+/// Policy for post-quantum FIPS 204 `ML-DSA-65` Dovetail credential presentations (`SVP2`).
+#[derive(Clone, Debug)]
+pub struct DovetailPolicy {
+    pub issuer_key: std::sync::Arc<dsig_realcrypto::mldsa65_dovetail::KeyData>,
+    pub standard: StandardPolicy,
+}
+
+impl PartialEq for DovetailPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.issuer_key.pk.bytes == other.issuer_key.pk.bytes && self.standard == other.standard
+    }
+}
+
+impl Eq for DovetailPolicy {}
+
+impl DovetailPolicy {
+    fn digest(&self) -> Digest {
+        digest50(
+            b"solana-squared.dovetail-policy/v1",
+            &[&self.issuer_key.pk.bytes, &self.standard.digest()],
+        )
+    }
+}
+
 /// A venue's door (Lean `Door`): what it asks, and of which kinds of credential. The policy's name, association sets and proof profile are those of
 /// every kind; the rest of it is asked of a credential of its own issuer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -244,19 +284,36 @@ pub struct Venue {
     pub uniform_blind: bool,
     pub sd_jwt: Option<StandardPolicy>,
     pub mdl: Option<StandardPolicy>,
+    pub dovetail: Option<DovetailPolicy>,
 }
 
 impl From<CredentialPolicy> for Venue {
     /// A venue that takes its own issuer's credentials alone.
     fn from(policy: CredentialPolicy) -> Self {
-        Venue { policy, uniform_blind: true, sd_jwt: None, mdl: None }
+        Venue { policy, uniform_blind: true, sd_jwt: None, mdl: None, dovetail: None }
     }
 }
 
 impl Venue {
     pub fn digest(&self) -> Digest {
         let one = |p: &Option<StandardPolicy>| p.as_ref().map_or(Vec::new(), |p| p.digest().to_vec());
-        digest50(b"solana-squared.venue/v1", &[&self.policy.digest(), &[self.uniform_blind as u8], &one(&self.sd_jwt), &one(&self.mdl)])
+        if let Some(dp) = &self.dovetail {
+            digest50(
+                b"solana-squared.venue/v1",
+                &[
+                    &self.policy.digest(),
+                    &[self.uniform_blind as u8],
+                    &one(&self.sd_jwt),
+                    &one(&self.mdl),
+                    &dp.digest(),
+                ],
+            )
+        } else {
+            digest50(
+                b"solana-squared.venue/v1",
+                &[&self.policy.digest(), &[self.uniform_blind as u8], &one(&self.sd_jwt), &one(&self.mdl)],
+            )
+        }
     }
 
     /// What a holder of an SD-JWT or an mDL hands in, once the presentation is proved.
@@ -266,6 +323,26 @@ impl Venue {
             Format::SdJwt => Presentation::StandardSdJwt(shown),
             Format::Mdl => Presentation::StandardMdl(shown),
         }
+    }
+
+    /// What a holder of a post-quantum `ML-DSA-65` Dovetail credential hands in once proved (`SVP2`).
+    pub fn dovetail(p: &standard_vc::DovetailPresentation) -> Presentation {
+        Presentation::DovetailMlDsa65(StandardShown {
+            scope_tag: p.scope_tag,
+            bus_port_commit: p.bus_port_commit,
+            proof: p.to_bytes(),
+        })
+    }
+
+    /// What a holder of a blinded-challenge post-quantum `ML-DSA-65` Dovetail credential hands in (`SVP3`).
+    /// Its issuer proof is zero-knowledge (`MLDZ1`), so this is the `ML-DSA-65` presentation that
+    /// [`UNLINKABLE_TRADE_SCOPE`] admits: `SVP2` carries `c_tilde` and is refused there.
+    pub fn dovetail_blind(p: &standard_vc::DovetailBlindPresentation) -> Presentation {
+        Presentation::DovetailMlDsa65(StandardShown {
+            scope_tag: p.scope_tag,
+            bus_port_commit: p.bus_port_commit,
+            proof: p.to_bytes(),
+        })
     }
 }
 
@@ -287,6 +364,7 @@ fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admi
         Presentation::UniformBlind(p) if venue.uniform_blind => shown_uniform_blind(&venue.policy, s, scope, subject, p),
         Presentation::StandardSdJwt(p) => shown_standard(venue, Format::SdJwt, s, scope, subject, p),
         Presentation::StandardMdl(p) => shown_standard(venue, Format::Mdl, s, scope, subject, p),
+        Presentation::DovetailMlDsa65(p) => shown_dovetail(venue, s, scope, subject, p),
         Presentation::UniformBlind(_) => Err(Refused::Kind),
     }
 }
@@ -295,7 +373,11 @@ fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admi
 fn shown_uniform_blind(policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Hash, p: &UniformBlindVcPresentation) -> Result<Admitted, Refused> {
     let st = &p.statement;
     let heartbeat = s.heartbeats.iter().rev().find(|h| h.era == s.era && h.cred_root == st.cred_root).ok_or(Refused::Stale)?;
-    if st.scope != *scope || st.scope_tag == [0; 32] {
+    if *scope == UNLINKABLE_TRADE_SCOPE {
+        if st.scope != UNLINKABLE_TRADE_SCOPE || st.scope_tag != UNLINKABLE_TRADE_SCOPE {
+            return Err(Refused::Scope);
+        }
+    } else if st.scope != *scope || st.scope_tag == [0; 32] {
         return Err(Refused::Scope);
     }
     if st.schema_id != policy.schema_id {
@@ -337,14 +419,42 @@ fn shown_standard(venue: &Venue, format: Format, s: &Standing<'_>, scope: &Hash,
         Format::Mdl => &venue.mdl,
     };
     let policy = policy.as_ref().filter(|p| p.profile.format == format).ok_or(Refused::Kind)?;
-    if policy.revoked.contains(&p.scope_tag) {
+    // A hidden tag cannot discharge a policy requiring a comparison with revoked tags.
+    if (*scope == UNLINKABLE_TRADE_SCOPE && !policy.revoked.is_empty()) || policy.revoked.contains(&p.scope_tag) {
         return Err(Refused::Revoked);
     }
     let bad = |e: String| Refused::Credential(e);
     let request = policy.request(venue, scope, subject, s.era).ok_or_else(|| bad("the venue's policy names a cell that its form does not have".into()))?;
     let presentation = standard_vc::Presentation::from_bytes(&p.proof, p.scope_tag, p.bus_port_commit).map_err(|e| bad(e.to_string()))?;
     let out = standard_vc::verify(&policy.profile, &request, venue.policy.profile, &presentation).map_err(|e| bad(format!("{e:?}")))?;
-    Ok(Admitted { tag: out.scope_tag, port: out.bus_port_commit })
+    let tag = if *scope == UNLINKABLE_TRADE_SCOPE { UNLINKABLE_TRADE_SCOPE } else { out.scope_tag };
+    Ok(Admitted { tag, port: out.bus_port_commit })
+}
+
+fn shown_dovetail(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, p: &StandardShown) -> Result<Admitted, Refused> {
+    let dp = venue.dovetail.as_ref().ok_or(Refused::Kind)?;
+    let policy = &dp.standard;
+    // A hidden tag cannot discharge a policy requiring a comparison with revoked tags.
+    if (*scope == UNLINKABLE_TRADE_SCOPE && !policy.revoked.is_empty()) || policy.revoked.contains(&p.scope_tag) {
+        return Err(Refused::Revoked);
+    }
+    let bad = |e: String| Refused::Credential(e);
+    let request = policy
+        .request(venue, scope, subject, s.era)
+        .ok_or_else(|| bad("the venue's policy names a cell that its form does not have".into()))?;
+    let out = if p.proof.starts_with(b"SVP3") {
+        let presentation = standard_vc::DovetailBlindPresentation::from_bytes(&p.proof, p.scope_tag, p.bus_port_commit)
+            .map_err(|e| bad(e.to_string()))?;
+        standard_vc::verify_dovetail_blind(&policy.profile, &dp.issuer_key, &request, venue.policy.profile, &presentation)
+            .map_err(|e| bad(format!("{e:?}")))?
+    } else {
+        let presentation = standard_vc::DovetailPresentation::from_bytes(&p.proof, p.scope_tag, p.bus_port_commit)
+            .map_err(|e| bad(e.to_string()))?;
+        standard_vc::verify_dovetail(&policy.profile, &dp.issuer_key, &request, venue.policy.profile, &presentation)
+            .map_err(|e| bad(format!("{e:?}")))?
+    };
+    let tag = if *scope == UNLINKABLE_TRADE_SCOPE { UNLINKABLE_TRADE_SCOPE } else { out.scope_tag };
+    Ok(Admitted { tag, port: out.bus_port_commit })
 }
 
 // --- One act a credential a scope ---
@@ -357,7 +467,11 @@ pub struct ScopedActionBook {
 
 impl ScopedActionBook {
     /// Write `tag` down for `scope`, unless it is there (Lean `Book.act`).
+    /// Unlinkable zero-scope presentations (`scope == [0; 32]` or `tag == [0; 32]`) are forbidden in action books.
     pub fn act(&mut self, scope: &Hash, tag: &Hash) -> Result<(), Refused> {
+        if *scope == UNLINKABLE_TRADE_SCOPE || *tag == UNLINKABLE_TRADE_SCOPE {
+            return Err(Refused::Scope);
+        }
         if self.acted.entry(*scope).or_default().insert(*tag) { Ok(()) } else { Err(Refused::AlreadyActed) }
     }
 
@@ -417,7 +531,7 @@ pub fn claim(
 }
 
 /// Admit a spend of a shielded note at a gated venue: an intent of a swap, or any other spend the venue takes. The subject is the
-/// spend's first nullifier.
+/// spend's first nullifier, and the scope is [`UNLINKABLE_TRADE_SCOPE`] (`[0u8; 32]`) so gated trades emit zero linkable daily tags.
 pub fn admit_spend(venue: &Venue, s: &Standing<'_>, scope: &Hash, spend: &Spend, a: &Admission) -> Result<Admitted, Refused> {
-    admit(venue, s, &door_scope(&venue.policy, s.era), &spend.nullifiers[0], a, Some(Spent { scope, spend }))
+    admit(venue, s, &UNLINKABLE_TRADE_SCOPE, &spend.nullifiers[0], a, Some(Spent { scope, spend }))
 }

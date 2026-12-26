@@ -17,18 +17,23 @@
 //!   window, the scope of the pseudonym, and the bus port, as in [`crate::uniform_blind_vc`].
 //! * **Signatures**: the issuer's on the message digest, and the holder's on a digest the verifier
 //!   computes from the request's challenge ([`HolderMessage`]: a key-binding JWT, a WebAuthn
-//!   assertion, or an mdoc `DeviceAuthentication`). Each is a `dsig-sidecar` proof
+//!   assertion, or an mdoc `DeviceAuthentication`, also as a phone's wallet signs them for a page that asks through the browser). Each is a `dsig-sidecar` proof
 //!   ([`dsig_sidecar::p256::P256Linked`]) whose key and digest stay in it, tied to the trace by a MAC under
 //!   challenges drawn after both commitments.
 //!
 //! The pseudonym is per credential, not per person: copies of one credential that an issuer hands out in
 //! a batch have different salts and keys, and so different pseudonyms.
 
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
+use dsig_realcrypto::mldsa65_dovetail::{
+    DovetailLinked, DovetailLinkedProof, DovetailPhase2, DovetailZkBlindLinked, DovetailZkError, DovetailZkPhase2,
+    DovetailZkProof, KeyData as MlDsaKeyData, SecurityTier,
+};
 use dsig_realcrypto::sha256::{compress, sha256};
 use dsig_sidecar::CircleP256Profile;
 use dsig_sidecar::mac_link::{MAC_BITS, REPS, SHARED_BITS, mac_challenges, mac_positions};
@@ -54,6 +59,27 @@ const CHALLENGE_TAG: &[u8] = b"panzk-zkvm/standard-vc/holder-challenge/v1";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/standard-vc/context/v1";
 /// Lean `credSecretTag`.
 const CRED_SECRET_TAG: &[u8] = b"DRGVC/CSEC/v1";
+/// FIPS 204 `ML-DSA-65` context string for post-quantum Dovetail credential issuer signatures.
+pub const MLDSA_VC_CTX: &[u8] = b"DRGVC/MLDSA65/v1";
+const MLDSA_ISSUER_PAIR_TAG: &[u8] = b"DRGVC/MLDSA65-PAIR/v1";
+
+/// Derive the 64-byte `(issuer.0, issuer.1)` public interface pair pinned in `Profile.issuer`
+/// (statement regions `38` and `39` of `vc_sdjwt` / `vc_mdl`) from an `ML-DSA-65` public key.
+pub fn mldsa65_issuer_pair(pk: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut m = Vec::with_capacity(MLDSA_ISSUER_PAIR_TAG.len() + pk.len());
+    m.extend_from_slice(MLDSA_ISSUER_PAIR_TAG);
+    m.extend_from_slice(pk);
+    let mut out = [0u8; 64];
+    turboshake256(&m, 0x1F, &mut out);
+    (out[..32].try_into().unwrap(), out[32..].try_into().unwrap())
+}
+
+fn dovetail_tier(p: BinZkProfile) -> SecurityTier {
+    match p {
+        BinZkProfile::Everyday80 => SecurityTier::Everyday80,
+        _ => SecurityTier::Standard128,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandardVcError {
@@ -525,6 +551,134 @@ pub enum HolderMessage {
     WebAuthn { rp_id: String, origin: String, authenticator_data: Vec<u8>, client_data_json: Vec<u8> },
     /// An mdoc `DeviceAuthentication` whose session transcript is the challenge.
     MdocDevice { doc_type: String },
+    /// The `DeviceAuthentication` that a phone's wallet signs when a page at `origin` asks it through the Digital Credentials API. Its nonce is
+    /// [`session_challenge`], for the page asks before it has the credential.
+    DcApiMdoc { origin: String, handover: Handover, doc_type: String },
+    /// The key-binding JWT of an SD-JWT that a wallet gave a page at `origin` by OpenID4VP over that API: its header and payload as signed. The wallet
+    /// writes `sd_hash` into it, a digest of the credential: **whoever sees two of these can tell that they are of one, and its issuer whose**. So no
+    /// presentation in the scope of zeros takes it.
+    DcApiSdJwt { origin: String, signed: String },
+}
+
+/// How a page asked for an mdoc through the Digital Credentials API, and the P-256 key it asked to have the answer encrypted to. Both are in what the device signs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// `openid4vp-v1-unsigned` and its signed kinds (OpenID4VP 1.0, B.2.6.2), with the RFC 7638 thumbprint of the key. None for an answer in the clear (`dc_api`).
+    OpenId4Vp { thumbprint: Option<[u8; 32]> },
+    /// `org-iso-mdoc` (ISO/IEC 18013-7, Annex C), whose answer is always encrypted.
+    IsoMdoc { x: [u8; 32], y: [u8; 32] },
+}
+
+impl Handover {
+    /// `SessionTranscript` for `nonce` and a page at `origin`.
+    pub fn session_transcript(&self, origin: &str, nonce: &[u8; 32]) -> Vec<u8> {
+        let mut info = Vec::new();
+        let name = match self {
+            Self::OpenId4Vp { thumbprint } => {
+                info.push(0x83);
+                cbor_text(&mut info, origin);
+                cbor_text(&mut info, &base64url(nonce));
+                match thumbprint {
+                    Some(t) => cbor_bytes(&mut info, t),
+                    None => info.push(0xF6),
+                }
+                "OpenID4VPDCAPIHandover"
+            }
+            Self::IsoMdoc { x, y } => {
+                info.push(0x82);
+                cbor_text(&mut info, &base64url(&encryption_info(nonce, x, y)));
+                cbor_text(&mut info, origin);
+                "dcapi"
+            }
+        };
+        let mut out = vec![0x83, 0xF6, 0xF6, 0x82];
+        cbor_text(&mut out, name);
+        cbor_bytes(&mut out, &sha256(&info));
+        out
+    }
+}
+
+/// `EncryptionInfo` of a request by `org-iso-mdoc`: the nonce and the COSE key that the answer is encrypted to.
+pub fn encryption_info(nonce: &[u8; 32], x: &[u8; 32], y: &[u8; 32]) -> Vec<u8> {
+    let mut out = vec![0x82];
+    cbor_text(&mut out, "dcapi");
+    out.push(0xA2);
+    cbor_text(&mut out, "nonce");
+    cbor_bytes(&mut out, nonce);
+    cbor_text(&mut out, "recipientPublicKey");
+    out.extend_from_slice(&[0xA4, 0x01, 0x02, 0x20, 0x01, 0x21]);
+    cbor_bytes(&mut out, x);
+    out.push(0x22);
+    cbor_bytes(&mut out, y);
+    out
+}
+
+/// The digest that an mdoc's device signs: `DeviceAuthentication = ["DeviceAuthentication", SessionTranscript, DocType, #6.24(h'A0')]`, for a device that adds no element of its own.
+fn device_digest(transcript: &[u8], doc_type: &str) -> [u8; 32] {
+    let mut da = vec![0x84];
+    cbor_text(&mut da, "DeviceAuthentication");
+    da.extend_from_slice(transcript);
+    cbor_text(&mut da, doc_type);
+    da.extend_from_slice(&[0xD8, 0x18, 0x41, 0xA0]);
+    let mut tagged = vec![0xD8, 0x18];
+    cbor_bytes(&mut tagged, &da);
+    sha256(&sig_structure(&tagged))
+}
+
+/// An origin as a browser writes it: a scheme and a host, with nothing after them.
+fn is_origin(o: &str) -> bool {
+    let host = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://").filter(|h| *h == "localhost" || h.starts_with("localhost:")));
+    host.is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._:[]".contains(&b)))
+}
+
+/// The members of a JSON object of strings and numbers, each name once: `None` for the value of a number. Anything else is not read: an escape other than `\/`,
+/// an object inside, a member twice.
+fn flat_json(b: &[u8]) -> Option<Vec<(String, Option<String>)>> {
+    fn skip(b: &mut &[u8]) {
+        while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..] = b {
+            *b = rest;
+        }
+    }
+    fn eat(b: &mut &[u8], c: u8) -> Option<()> {
+        skip(b);
+        *b = b.strip_prefix(&[c])?;
+        Some(())
+    }
+    fn string(b: &mut &[u8]) -> Option<String> {
+        eat(b, b'"')?;
+        let n = string_len(b)?;
+        let s = std::str::from_utf8(&b[..n]).ok()?.replace("\\/", "/");
+        *b = &b[n + 1..];
+        (!s.contains('\\')).then_some(s)
+    }
+    let (mut b, mut out) = (b, Vec::<(String, Option<String>)>::new());
+    eat(&mut b, b'{')?;
+    loop {
+        let name = string(&mut b)?;
+        eat(&mut b, b':')?;
+        skip(&mut b);
+        let value = if b.first() == Some(&b'"') {
+            Some(string(&mut b)?)
+        } else {
+            let n = b.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+            b = b.get(n..).filter(|_| n > 0)?;
+            None
+        };
+        if out.iter().any(|m| m.0 == name) {
+            return None;
+        }
+        out.push((name, value));
+        skip(&mut b);
+        match b.split_first()? {
+            (b',', rest) => b = rest,
+            (b'}', rest) => {
+                b = rest;
+                skip(&mut b);
+                return b.is_empty().then_some(out);
+            }
+            _ => return None,
+        }
+    }
 }
 
 impl HolderMessage {
@@ -555,21 +709,84 @@ impl HolderMessage {
                 Some(sha256(&[&authenticator_data[..], &sha256(client_data_json)].concat()))
             }
             Self::MdocDevice { doc_type } => {
-                // DeviceAuthentication = ["DeviceAuthentication", SessionTranscript, DocType, #6.24(h'A0')]
-                let mut da = vec![0x84];
-                cbor_text(&mut da, "DeviceAuthentication");
-                da.push(0x81);
-                cbor_head(&mut da, 2, 32);
-                da.extend_from_slice(challenge);
-                cbor_text(&mut da, doc_type);
-                da.extend_from_slice(&[0xD8, 0x18, 0x41, 0xA0]);
-                let mut tagged = vec![0xD8, 0x18];
-                cbor_head(&mut tagged, 2, da.len());
-                tagged.extend_from_slice(&da);
-                Some(sha256(&sig_structure(&tagged)))
+                let mut transcript = vec![0x81];
+                cbor_bytes(&mut transcript, challenge);
+                Some(device_digest(&transcript, doc_type))
+            }
+            Self::DcApiMdoc { origin, handover, doc_type } => {
+                is_origin(origin).then(|| device_digest(&handover.session_transcript(origin, challenge), doc_type))
+            }
+            Self::DcApiSdJwt { origin, signed } => {
+                // RFC 9901 §4.3 and OpenID4VP 1.0 B.3.6: whom it is for is the page's origin. That specification writes it with and without a slash at its end.
+                let (header, payload) = signed.split_once('.')?;
+                let part = |t: &str| flat_json(&base64url_decode(t.as_bytes())?);
+                let (header, payload) = (part(header)?, part(payload)?);
+                let has = |of: &[(String, Option<String>)], name: &str| of.iter().find(|m| m.0 == name).and_then(|m| m.1.clone());
+                let aud = has(&payload, "aud")?;
+                let ok = is_origin(origin)
+                    && has(&header, "alg")? == "ES256"
+                    && has(&header, "typ")? == "kb+jwt"
+                    && has(&payload, "nonce")? == nonce
+                    && aud.strip_suffix('/').unwrap_or(&aud).strip_prefix("origin:") == Some(origin)
+                    && has(&payload, "sd_hash")?.len() == 43
+                    && payload.iter().any(|m| m.0 == "iat");
+                ok.then(|| sha256(signed.as_bytes()))
             }
         }
     }
+
+    /// Enforce unlinkability constraints for zero-scope (`scope == [0; 32]`) presentations:
+    /// `DcApiSdJwt` embeds a static credential-identifying `sd_hash`, and `WebAuthn` broadcasts
+    /// plaintext `authenticator_data` (including monotonic `signCount`) on the wire.
+    pub fn check_scope(&self, scope: &[u8; 32]) -> Result<(), StandardVcError> {
+        if *scope == [0; 32] {
+            match self {
+                Self::DcApiSdJwt { .. } => {
+                    return Err(StandardVcError::Statement(
+                        "a key-binding JWT names its credential, and this scope says that nothing does",
+                    ));
+                }
+                Self::WebAuthn { .. } => {
+                    return Err(StandardVcError::Statement(
+                        "a WebAuthn assertion carries authenticator data and sign count, and this scope requires unlinkability",
+                    ));
+                }
+                Self::KeyBindingJwt { .. } | Self::MdocDevice { .. } | Self::DcApiMdoc { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The challenge that this message is to carry in a presentation with the outputs `o`.
+    fn challenge(&self, p: &Profile, r: &Request, o: &Outputs) -> Result<[u8; 32], StandardVcError> {
+        self.check_scope(&r.scope)?;
+        match self {
+            Self::DcApiMdoc { .. } | Self::DcApiSdJwt { .. } => Ok(session_challenge(p, r)),
+            _ => Ok(holder_challenge(p, r, o)),
+        }
+    }
+}
+
+const SESSION_TAG: &[u8] = b"panzk-zkvm/standard-vc/session/v1";
+
+/// The nonce of a page's request through the Digital Credentials API. The page asks before it has a credential, so this is of the profile and the request alone, whose
+/// context has to be the verifier's for one use: what is presented twice for one context is one device's answer. The proof binds the outputs.
+pub fn session_challenge(p: &Profile, r: &Request) -> [u8; 32] {
+    let part = |put: &dyn Fn(&mut WireWriter)| {
+        let mut w = WireWriter::new();
+        put(&mut w);
+        w.finish()
+    };
+    let mut w = WireWriter::new();
+    w.raw(SESSION_TAG);
+    w.blob(&part(&|w| p.put_wire(w)));
+    w.blob(&part(&|w| r.put_wire(w)));
+    sha256(&w.finish())
+}
+
+fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    cbor_head(out, 2, b.len());
+    out.extend_from_slice(b);
 }
 
 /// A CBOR head in shortest form.
@@ -687,6 +904,56 @@ impl Map {
     }
 }
 
+/// Project canonical `SLCL` v1 bytes by removing `pubIoWords` falling inside `drop_range`,
+/// producing the exact byte-for-byte encoding of Lean `StandardVcEmit.tradeCircuit`.
+pub fn project_slcl_pub_io(slcl: &[u8], drop_range: core::ops::Range<u32>) -> Result<Vec<u8>, StandardVcError> {
+    let bad = || StandardVcError::Descriptor("not a slab circuit");
+    let u32_at = |b: &[u8], off: usize| -> Result<u32, StandardVcError> {
+        Ok(u32::from_le_bytes(b.get(off..off + 4).ok_or_else(bad)?.try_into().unwrap()))
+    };
+    if slcl.get(0..4) != Some(b"SLCL") || u32_at(slcl, 4)? != 1 {
+        return Err(bad());
+    }
+    let slbc_len = u32_at(slcl, 8)? as usize;
+    let slbc_end = 12usize.checked_add(slbc_len).filter(|&e| e <= slcl.len()).ok_or_else(bad)?;
+    let slbc = &slcl[12..slbc_end];
+    if slbc.get(0..4) != Some(b"SLBC") {
+        return Err(bad());
+    }
+    let version = u32_at(slbc, 4)?;
+    let pub_off: usize = match version {
+        1 => 32,
+        2 => 36,
+        4 => 40,
+        _ => return Err(bad()),
+    };
+    let n_pub = u32_at(slbc, 12)? as usize;
+    let pub_end = pub_off.checked_add(n_pub.checked_mul(4).ok_or_else(bad)?).filter(|&e| e <= slbc.len()).ok_or_else(bad)?;
+    let mut kept = Vec::with_capacity(n_pub);
+    for chunk in slbc[pub_off..pub_end].chunks_exact(4) {
+        let w = u32::from_le_bytes(chunk.try_into().unwrap());
+        if !drop_range.contains(&w) {
+            kept.push(w);
+        }
+    }
+    let dropped = n_pub - kept.len();
+    let new_slbc_len = u32::try_from(slbc_len - 4 * dropped).map_err(|_| bad())?;
+    let new_n_pub = u32::try_from(kept.len()).map_err(|_| bad())?;
+    let mut out = Vec::with_capacity(slcl.len() - 4 * dropped);
+    out.extend_from_slice(b"SLCL");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&new_slbc_len.to_le_bytes());
+    out.extend_from_slice(&slbc[0..12]);
+    out.extend_from_slice(&new_n_pub.to_le_bytes());
+    out.extend_from_slice(&slbc[16..pub_off]);
+    for w in kept {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(&slbc[pub_end..]);
+    out.extend_from_slice(&slcl[slbc_end..]);
+    Ok(out)
+}
+
 /// A pinned credential circuit.
 pub struct StandardVcCircuit {
     circuit: LoadedSlabCircuit,
@@ -696,21 +963,35 @@ pub struct StandardVcCircuit {
 
 impl StandardVcCircuit {
     pub fn get(format: Format) -> Result<&'static Self, StandardVcError> {
+        Self::for_scope(format, false)
+    }
+
+    /// Pre-initialize the cached credential circuit for `(format, trade)`.
+    pub fn prewarm(format: Format, trade: bool) -> Result<(), StandardVcError> {
+        let _ = Self::for_scope(format, trade)?;
+        Ok(())
+    }
+
+    fn for_scope(format: Format, trade: bool) -> Result<&'static Self, StandardVcError> {
+        static SD_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
+        static MDL_TRADE: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         static SD: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         static MDL: OnceLock<Result<StandardVcCircuit, StandardVcError>> = OnceLock::new();
         match format {
-            Format::SdJwt => SD.get_or_init(|| {
+            Format::SdJwt => (if trade { &SD_TRADE } else { &SD }).get_or_init(|| {
                 Self::load(
                     include_bytes!("../descriptors/vc_sdjwt.slcl"),
                     include_bytes!("../descriptors/vc_sdjwt.slrn"),
                     include_str!("../descriptors/vc_sdjwt.map"),
+                    trade,
                 )
             }),
-            Format::Mdl => MDL.get_or_init(|| {
+            Format::Mdl => (if trade { &MDL_TRADE } else { &MDL }).get_or_init(|| {
                 Self::load(
                     include_bytes!("../descriptors/vc_mdl.slcl"),
                     include_bytes!("../descriptors/vc_mdl.slrn"),
                     include_str!("../descriptors/vc_mdl.map"),
+                    trade,
                 )
             }),
         }
@@ -718,13 +999,39 @@ impl StandardVcCircuit {
         .map_err(Clone::clone)
     }
 
-    fn load(slcl: &[u8], run: &'static [u8], map: &str) -> Result<Self, StandardVcError> {
-        let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl).map_err(|_| StandardVcError::Descriptor("not a slab circuit"))?;
+    fn load(slcl: &[u8], run: &'static [u8], map: &str, trade: bool) -> Result<Self, StandardVcError> {
         let map = Map::parse(map).ok_or(StandardVcError::Descriptor("not a map"))?;
-        if map.regions.len() != REGIONS || circuit.num_words() != map.words || circuit.pub_io_len() != map.region(REGIONS) {
+        if map.regions.len() != REGIONS {
             return Err(StandardVcError::Descriptor("the map is not this circuit's"));
         }
+        let tag = map.region(34)..map.region(35);
+        if tag.len() != 4 {
+            return Err(StandardVcError::Descriptor("unexpected public credential words"));
+        }
+        let projected;
+        let slcl_bytes = if trade {
+            projected = project_slcl_pub_io(slcl, tag.start as u32..tag.end as u32)?;
+            projected.as_slice()
+        } else {
+            slcl
+        };
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(slcl_bytes).map_err(|_| StandardVcError::Descriptor("not a slab circuit"))?;
+        if circuit.num_words() != map.words {
+            return Err(StandardVcError::Descriptor("the map is not this circuit's"));
+        }
+        let visible = (0..map.region(REGIONS)).filter(|i| !trade || !tag.contains(i));
+        if circuit.pub_io_words().iter().copied().ne(visible) {
+            return Err(StandardVcError::Descriptor("unexpected public credential words"));
+        }
         Ok(Self { circuit, run, map })
+    }
+
+    fn presentation_words(&self, outputs: &Outputs, words: &mut Vec<u64>) -> Result<(), StandardVcError> {
+        if outputs.scope == [0; 32] {
+            if outputs.scope_tag != [0; 32] { return Err(StandardVcError::Statement("a trade cannot publish a credential tag")); }
+            words.drain(self.map.region(34)..self.map.region(35));
+        }
+        Ok(())
     }
 
     pub fn circuit(&self) -> &LoadedSlabCircuit {
@@ -981,44 +1288,21 @@ impl Presentation {
         let mut w = WireWriter::new();
         w.raw(Self::MAGIC);
         w.u8(self.tier.id());
-        match &self.holder {
-            HolderMessage::KeyBindingJwt { aud, iat } => {
-                w.u8(0);
-                w.blob(aud.as_bytes());
-                w.u64(*iat);
-            }
-            HolderMessage::WebAuthn { rp_id, origin, authenticator_data, client_data_json } => {
-                w.u8(1);
-                [rp_id.as_bytes(), origin.as_bytes(), authenticator_data, client_data_json].iter().for_each(|b| w.blob(b));
-            }
-            HolderMessage::MdocDevice { doc_type } => {
-                w.u8(2);
-                w.blob(doc_type.as_bytes());
-            }
-        }
-        [self.proof.to_bytes(), self.link.to_bytes(), self.signatures[0].to_bytes(), self.signatures[1].to_bytes()].iter().for_each(|b| w.blob(b));
+        self.holder.put_wire(&mut w);
+        w.blob(&self.proof.to_bytes());
+        w.blob(&self.link.to_bytes());
+        w.blob(&self.signatures[0].to_bytes());
+        w.blob(&self.signatures[1].to_bytes());
         self.macs.iter().flatten().for_each(|m| w.u128(*m));
         w.finish()
     }
 
     pub fn from_bytes(b: &[u8], scope_tag: [u8; 32], bus_port_commit: [u8; 32]) -> Result<Self, WireError> {
-        const TEXT: usize = 1 << 12;
         const PROOF: usize = 1 << 21;
         let bad = WireError::Invalid;
         let mut r = WireReader::new(b.strip_prefix(Self::MAGIC).ok_or(bad("a standard presentation"))?)?;
         let tier = BinZkProfile::from_id(r.u8()?).ok_or(bad("a proof profile"))?;
-        let text = |r: &mut WireReader<'_>| String::from_utf8(r.blob(TEXT)?.to_vec()).map_err(|_| bad("a text"));
-        let holder = match r.u8()? {
-            0 => HolderMessage::KeyBindingJwt { aud: text(&mut r)?, iat: r.u64()? },
-            1 => HolderMessage::WebAuthn {
-                rp_id: text(&mut r)?,
-                origin: text(&mut r)?,
-                authenticator_data: r.blob(TEXT)?.to_vec(),
-                client_data_json: r.blob(TEXT)?.to_vec(),
-            },
-            2 => HolderMessage::MdocDevice { doc_type: text(&mut r)? },
-            _ => return Err(bad("a holder's message")),
-        };
+        let holder = HolderMessage::get_wire(&mut r)?;
         let proof = SlabCircuitProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a circuit's proof"))?;
         let link = LinkProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a link's proof"))?;
         let mut signature = || P256LinkedProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a signature's proof"));
@@ -1035,11 +1319,12 @@ impl Presentation {
 /// A presentation waiting for the holder's signature on [`Pending::challenge`].
 pub struct Pending<'a> {
     circuit: &'static StandardVcCircuit,
-    profile: &'a Profile,
-    request: &'a Request,
-    credential: &'a Credential,
+    profile: Cow<'a, Profile>,
+    request: Cow<'a, Request>,
+    credential: Cow<'a, Credential>,
     pub outputs: Outputs,
     bus_salt: [u8; 32],
+    witness_tag: [u8; 32],
     /// The document and the opened claims in their forms, and the claims' bytes.
     filled: Filled,
     items: [(Vec<u8>, Filled); ITEMS],
@@ -1103,7 +1388,29 @@ fn cred_blind(salt: &[u8], x: &[u8; 32], y: &[u8; 32]) -> [u64; 3] {
 impl<'a> Pending<'a> {
     /// Check a credential against a profile and a request and compute what its presentation publishes.
     pub fn new(profile: &'a Profile, request: &'a Request, credential: &'a Credential, rng: &mut XofRng) -> Result<Self, StandardVcError> {
-        let circuit = StandardVcCircuit::get(profile.format)?;
+        Self::build(Cow::Borrowed(profile), Cow::Borrowed(request), Cow::Borrowed(credential), rng)
+    }
+
+    /// Owned variant of [`Self::new`] for caching across multi-step worker handshakes.
+    pub fn new_owned(profile: Profile, request: Request, credential: Credential, rng: &mut XofRng) -> Result<Pending<'static>, StandardVcError> {
+        Pending::build(Cow::Owned(profile), Cow::Owned(request), Cow::Owned(credential), rng)
+    }
+
+    pub fn profile(&self) -> &Profile {
+        self.profile.as_ref()
+    }
+
+    pub fn request(&self) -> &Request {
+        self.request.as_ref()
+    }
+
+    fn build(
+        profile: Cow<'a, Profile>,
+        request: Cow<'a, Request>,
+        credential: Cow<'a, Credential>,
+        rng: &mut XofRng,
+    ) -> Result<Self, StandardVcError> {
+        let circuit = StandardVcCircuit::for_scope(profile.format, request.scope == [0; 32])?;
         let b64 = circuit.map.b64;
         let doc = &credential.doc;
         let filled = cred(profile.doc.fill(doc), "the signed document is not of the profile's form")?;
@@ -1137,24 +1444,26 @@ impl<'a> Pending<'a> {
         rng.fill(&mut bus_salt);
         let text = if b64 { base64url(doc).into_bytes() } else { doc.clone() };
         let e = sha256(&[&profile.header[..], &text].concat());
-        let mut outputs = request.outputs(profile, [0; 32], [0; 32]);
+        let mut outputs = request.outputs(profile.as_ref(), [0; 32], [0; 32]);
         let leaf = vc_attr_leaf(outputs.schema_id, outputs.issuer_epoch, &outputs.issuer_pk_digest, &attrs, &blind);
-        outputs.scope_tag = vc_scope_nullifier(outputs.schema_id, &blind, &outputs.scope);
+        let witness_tag = vc_scope_nullifier(outputs.schema_id, &blind, &outputs.scope);
+        if request.scope != [0; 32] { outputs.scope_tag = witness_tag; }
         outputs.bus_port_commit =
             vc_bus_port_commit(outputs.bus_schema, &leaf, &outputs.leaf_holder, outputs.eff_budget, outputs.eff_ops, &bus_salt);
-        Ok(Self { circuit, profile, request, credential, outputs, bus_salt, filled, items, slots, key: (x, y), e })
+        Ok(Self { circuit, profile, request, credential, outputs, bus_salt, witness_tag, filled, items, slots, key: (x, y), e })
     }
 
     /// What the holder's device signs, wrapped as a [`HolderMessage`].
     pub fn challenge(&self) -> [u8; 32] {
-        holder_challenge(self.profile, self.request, &self.outputs)
+        holder_challenge(self.profile.as_ref(), self.request.as_ref(), &self.outputs)
     }
 
     /// Prove, with the device's signature on `holder`.
     pub fn prove(self, holder: HolderMessage, signature: &[u8; 64], tier: BinZkProfile, rng: &mut XofRng) -> Result<Presentation, StandardVcError> {
-        let digest = cred(holder.digest(&self.challenge()), "the holder's message does not carry the challenge")?;
+        holder.check_scope(&self.request.scope)?;
+        let digest = cred(holder.digest(&holder.challenge(self.profile.as_ref(), self.request.as_ref(), &self.outputs)?), "the holder's message does not carry the challenge")?;
         let (c, m) = (self.circuit, &self.circuit.map);
-        let pub_io = c.pub_io(self.profile, self.request, &self.outputs, &digest)?;
+        let mut pub_io = c.pub_io(self.profile.as_ref(), self.request.as_ref(), &self.outputs, &digest)?;
         let masks: [[u128; REPS]; 2] = core::array::from_fn(|_| {
             core::array::from_fn(|_| {
                 let mut b = [0u8; 16];
@@ -1164,6 +1473,7 @@ impl<'a> Pending<'a> {
         });
         // The inputs, in the order of Lean `inputs`.
         let mut values = pub_io.clone();
+        values[m.region(34)..m.region(35)].copy_from_slice(&words32(&self.witness_tag));
         values.extend(words32(&self.bus_salt));
         values.extend(masks.iter().flatten().flat_map(|&b| [b as u64, (b >> 64) as u64]));
         let before = self.profile.header.len() / 64 * 64;
@@ -1182,6 +1492,7 @@ impl<'a> Pending<'a> {
         }
         let prove_err = |e: SlabCircuitError| StandardVcError::Prove(format!("{e:?}"));
         let witness = c.circuit.run(c.run, &values).map_err(prove_err)?;
+        c.presentation_words(&self.outputs, &mut pub_io)?;
         let split = |s: &[u8; 64]| -> ([u8; 32], [u8; 32]) { (s[..32].try_into().unwrap(), s[32..].try_into().unwrap()) };
         let sigs = [split(&self.credential.signature), split(signature)];
         let sides = [(self.profile.issuer.0, self.profile.issuer.1, self.e), (self.key.0, self.key.1, digest)];
@@ -1190,6 +1501,11 @@ impl<'a> Pending<'a> {
         let mut sig_rng = XofRng::from_seed({
             let mut s = [0u8; 32];
             rng.fill(&mut s);
+            s
+        });
+        let sig_seeds: [[u8; 32]; 2] = core::array::from_fn(|_| {
+            let mut s = [0u8; 32];
+            sig_rng.fill(&mut s);
             s
         });
         let (proof, link) = prove_slab_circuit_linked(
@@ -1201,14 +1517,21 @@ impl<'a> Pending<'a> {
             Destination::Offchain,
             rng,
             |plan, root| {
-                let mut phase2 = Vec::with_capacity(2);
-                for (i, why) in ["the issuer's signature does not verify", "the holder's signature does not verify"].into_iter().enumerate() {
-                    let ((qx, qy, e), (r, s)) = (&sides[i], &sigs[i]);
-                    let committed = P256Linked::commit(qx, qy, e, r, s, &masks[i], p256, &mut sig_rng)
-                        .map_err(|_| StandardVcError::Credential(why))?;
-                    phase2.push(committed.draw_phase2(root));
-                }
-                let phase2: [P256LinkedPhase2; 2] = phase2.try_into().ok().expect("two signatures");
+                let (c0, c1) = dsig_field::par::join(
+                    || {
+                        let ((qx, qy, e), (r, s)) = (&sides[0], &sigs[0]);
+                        let mut r0 = XofRng::from_seed(sig_seeds[0]);
+                        P256Linked::commit(qx, qy, e, r, s, &masks[0], p256, &mut r0)
+                            .map_err(|_| StandardVcError::Credential("the issuer's signature does not verify"))
+                    },
+                    || {
+                        let ((qx, qy, e), (r, s)) = (&sides[1], &sigs[1]);
+                        let mut r1 = XofRng::from_seed(sig_seeds[1]);
+                        P256Linked::commit(qx, qy, e, r, s, &masks[1], p256, &mut r1)
+                            .map_err(|_| StandardVcError::Credential("the holder's signature does not verify"))
+                    },
+                );
+                let phase2 = [c0?.draw_phase2(root), c1?.draw_phase2(root)];
                 let links = [0, 1].map(|i| (phase2[i].link_challenge(), *phase2[i].macs()));
                 second = Some(phase2);
                 Ok(c.link(plan, &links))
@@ -1235,16 +1558,18 @@ impl<'a> Pending<'a> {
 
 /// Verify a presentation of a credential of `profile` for `request` at `tier`, and return its outputs.
 pub fn verify(profile: &Profile, request: &Request, tier: BinZkProfile, p: &Presentation) -> Result<Outputs, StandardVcError> {
-    let c = StandardVcCircuit::get(profile.format)?;
+    p.holder.check_scope(&request.scope)?;
+    let c = StandardVcCircuit::for_scope(profile.format, request.scope == [0; 32])?;
     if p.tier != tier {
         return Err(StandardVcError::Rejected("tier", "not the tier asked for".into()));
     }
     let outputs = request.outputs(profile, p.scope_tag, p.bus_port_commit);
     let digest = p
         .holder
-        .digest(&holder_challenge(profile, request, &outputs))
+        .digest(&p.holder.challenge(profile, request, &outputs)?)
         .ok_or(StandardVcError::Rejected("holder", "the message does not carry the challenge".into()))?;
-    let pub_io = c.pub_io(profile, request, &outputs, &digest)?;
+    let mut pub_io = c.pub_io(profile, request, &outputs, &digest)?;
+    c.presentation_words(&outputs, &mut pub_io)?;
     let root = p.proof.opening.commitment_root();
     let mut links = [([0u8; 40], [0u128; REPS]); 2];
     for (i, side) in ["issuer signature", "holder signature"].into_iter().enumerate() {
@@ -1257,4 +1582,778 @@ pub fn verify(profile: &Profile, request: &Request, tier: BinZkProfile, p: &Pres
     })
     .map_err(|e| StandardVcError::Rejected("circuit", format!("{e:?}")))??;
     Ok(outputs)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Post-Quantum Dovetail `ML-DSA-65` Issuer Presentations (`SVP2`)
+// ------------------------------------------------------------------------------------------------
+
+/// One proved presentation whose issuer signed the document digest `e` with FIPS 204 `ML-DSA-65`
+/// (verified via binary-tower Keccak GKR + `OuterLab71` bit-lifted [`DovetailLinked`])
+/// and whose holder signed the session challenge with their hardware device key (`P256Linked`),
+/// welded directly into `DRGLINK/BUS/v1` `vc_bus_port_commit` and `vc_scope_nullifier`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DovetailPresentation {
+    pub tier: BinZkProfile,
+    pub scope_tag: [u8; 32],
+    pub bus_port_commit: [u8; 32],
+    pub holder: HolderMessage,
+    pub proof: SlabCircuitProof,
+    pub link: LinkProof,
+    pub issuer_sig: DovetailLinkedProof,
+    pub holder_sig: P256LinkedProof,
+    pub macs: [[u128; REPS]; 2],
+}
+
+impl DovetailPresentation {
+    const MAGIC: &'static [u8; 4] = b"SVP2";
+
+    pub fn proof_bytes(&self) -> usize {
+        self.proof.byte_len()
+            + self.link.wire_len()
+            + self.issuer_sig.to_bytes().len()
+            + self.holder_sig.byte_len()
+            + 2 * 16 * REPS
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.raw(Self::MAGIC);
+        w.u8(self.tier.id());
+        self.holder.put_wire(&mut w);
+        w.blob(&self.proof.to_bytes());
+        w.blob(&self.link.to_bytes());
+        w.blob(&self.issuer_sig.to_bytes());
+        w.blob(&self.holder_sig.to_bytes());
+        self.macs.iter().flatten().for_each(|m| w.u128(*m));
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], scope_tag: [u8; 32], bus_port_commit: [u8; 32]) -> Result<Self, WireError> {
+        const PROOF: usize = 1 << 21;
+        let bad = WireError::Invalid;
+        let mut r = WireReader::new(b.strip_prefix(Self::MAGIC).ok_or(bad("a dovetail presentation"))?)?;
+        let tier = BinZkProfile::from_id(r.u8()?).ok_or(bad("a proof profile"))?;
+        let holder = HolderMessage::get_wire(&mut r)?;
+        let proof = SlabCircuitProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a circuit's proof"))?;
+        let link = LinkProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a link's proof"))?;
+        let issuer_sig = DovetailLinkedProof::from_bytes(dovetail_tier(tier), r.blob(PROOF)?)
+            .ok_or(bad("an ML-DSA-65 dovetail proof"))?;
+        let holder_sig = P256LinkedProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a holder signature's proof"))?;
+        let mut macs = [[0u128; REPS]; 2];
+        for m in macs.iter_mut().flatten() {
+            *m = u128::from_le_bytes(r.arr()?);
+        }
+        r.end()?;
+        Ok(Self { tier, scope_tag, bus_port_commit, holder, proof, link, issuer_sig, holder_sig, macs })
+    }
+}
+
+impl<'a> Pending<'a> {
+    /// Prove a credential signed by a post-quantum `ML-DSA-65` issuer (`issuer_key`, `issuer_sig`
+    /// under [`MLDSA_VC_CTX`]) via [`DovetailLinked`], with holder device signature
+    /// `holder_signature` on `holder`.
+    pub fn prove_dovetail(
+        self,
+        issuer_key: &Arc<MlDsaKeyData>,
+        issuer_sig: &[u8],
+        holder: HolderMessage,
+        holder_signature: &[u8; 64],
+        tier: BinZkProfile,
+        rng: &mut XofRng,
+    ) -> Result<DovetailPresentation, StandardVcError> {
+        if self.request.scope == [0; 32] {
+            return Err(StandardVcError::Statement("SVP2 carries a stable issuer signature field and requires a scoped presentation"));
+        }
+        holder.check_scope(&self.request.scope)?;
+        if self.profile.issuer != mldsa65_issuer_pair(&issuer_key.pk.bytes) {
+            return Err(StandardVcError::Credential("the profile's issuer pair does not match the ML-DSA-65 key"));
+        }
+        let digest = cred(holder.digest(&holder.challenge(self.profile.as_ref(), self.request.as_ref(), &self.outputs)?), "the holder's message does not carry the challenge")?;
+        let (c, m) = (self.circuit, &self.circuit.map);
+        let mut pub_io = c.pub_io(self.profile.as_ref(), self.request.as_ref(), &self.outputs, &digest)?;
+        let masks: [[u128; REPS]; 2] = core::array::from_fn(|_| {
+            core::array::from_fn(|_| {
+                let mut b = [0u8; 16];
+                rng.fill(&mut b);
+                u128::from_le_bytes(b)
+            })
+        });
+        let mut values = pub_io.clone();
+        values[m.region(34)..m.region(35)].copy_from_slice(&words32(&self.witness_tag));
+        values.extend(words32(&self.bus_salt));
+        values.extend(masks.iter().flatten().flat_map(|&b| [b as u64, (b >> 64) as u64]));
+        let before = self.profile.header.len() / 64 * 64;
+        values.extend(c.text_inputs(
+            m.doc,
+            &self.profile.doc,
+            &self.filled,
+            &self.credential.doc,
+            before,
+            &self.profile.header[before..],
+        ));
+        let slot_base = m.region(6);
+        for (i, (bytes, item)) in self.items.iter().enumerate() {
+            let form = &self.request.claims[i].form;
+            values.extend(c.text_inputs(m.item, form, item, bytes, 0, &[]));
+            values.extend([self.slots[i] as u64, pub_io[slot_base + self.slots[i]]]);
+            if !m.b64 {
+                values.push(form.cbor_cell().map_or(0, |(_, width)| (width - item.gaps[0]) as u64));
+            }
+        }
+        if values.len() != pub_io.len() + m.inputs {
+            return Err(StandardVcError::Descriptor("the inputs are not this circuit's"));
+        }
+        let prove_err = |e: SlabCircuitError| StandardVcError::Prove(format!("{e:?}"));
+        let witness = c.circuit.run(c.run, &values).map_err(prove_err)?;
+        c.presentation_words(&self.outputs, &mut pub_io)?;
+        let (h_r, h_s): ([u8; 32], [u8; 32]) = (
+            holder_signature[..32].try_into().unwrap(),
+            holder_signature[32..].try_into().unwrap(),
+        );
+        let dt_tier = dovetail_tier(tier);
+        let p256 = p256_tier(tier);
+        let mut blinder_seed = [0u8; 32];
+        rng.fill(&mut blinder_seed);
+        let mut holder_sig_seed = [0u8; 32];
+        rng.fill(&mut holder_sig_seed);
+        let issuer_pair = self.profile.issuer;
+        let doc_e = self.e;
+        let holder_xy = self.key;
+        let mut second: Option<(DovetailPhase2, P256LinkedPhase2)> = None;
+        let (proof, link) = prove_slab_circuit_linked(
+            &c.circuit,
+            &pub_io,
+            &witness,
+            &self.request.proof_context(),
+            tier,
+            Destination::Offchain,
+            rng,
+            |plan, root| {
+                let (dt_c, p256_c) = dsig_field::par::join(
+                    || {
+                        DovetailLinked::commit_digest32(
+                            dt_tier,
+                            issuer_key,
+                            MLDSA_VC_CTX,
+                            &issuer_pair,
+                            &doc_e,
+                            issuer_sig,
+                            &masks[0],
+                            blinder_seed,
+                        )
+                        .map_err(|_| StandardVcError::Credential("the issuer's ML-DSA-65 signature does not verify"))
+                    },
+                    || {
+                        let mut sig_rng = XofRng::from_seed(holder_sig_seed);
+                        P256Linked::commit(
+                            &holder_xy.0,
+                            &holder_xy.1,
+                            &digest,
+                            &h_r,
+                            &h_s,
+                            &masks[1],
+                            p256,
+                            &mut sig_rng,
+                        )
+                        .map_err(|_| StandardVcError::Credential("the holder's signature does not verify"))
+                    },
+                );
+                let p2_dt = dt_c?.draw_phase2(root);
+                let p2_holder = p256_c?.draw_phase2(root);
+                let links = [
+                    (p2_dt.link_challenge(), *p2_dt.macs()),
+                    (p2_holder.link_challenge(), *p2_holder.macs()),
+                ];
+                second = Some((p2_dt, p2_holder));
+                Ok(c.link(plan, &links))
+            },
+        )
+        .map_err(prove_err)??;
+        let (p2_dt, p2_holder) = second.expect("the link was made");
+        let macs = [*p2_dt.macs(), *p2_holder.macs()];
+        let (dt_res, holder_res) = dsig_field::par::join(|| p2_dt.finish(), || p2_holder.finish());
+        Ok(DovetailPresentation {
+            tier,
+            scope_tag: self.outputs.scope_tag,
+            bus_port_commit: self.outputs.bus_port_commit,
+            holder,
+            proof,
+            link,
+            issuer_sig: dt_res.map_err(|e| StandardVcError::Prove(format!("mldsa65-dovetail: {e:?}")))?,
+            holder_sig: holder_res.map_err(|e| StandardVcError::Prove(format!("holder signature: {e:?}")))?,
+            macs,
+        })
+    }
+}
+
+/// Verify a post-quantum [`DovetailPresentation`] against `profile`, `issuer_key`, `request` and `tier`.
+pub fn verify_dovetail(
+    profile: &Profile,
+    issuer_key: &Arc<MlDsaKeyData>,
+    request: &Request,
+    tier: BinZkProfile,
+    p: &DovetailPresentation,
+) -> Result<Outputs, StandardVcError> {
+    if request.scope == [0; 32] {
+        return Err(StandardVcError::Statement("SVP2 requires a scoped presentation"));
+    }
+    p.holder.check_scope(&request.scope)?;
+    if profile.issuer != mldsa65_issuer_pair(&issuer_key.pk.bytes) {
+        return Err(StandardVcError::Rejected("issuer", "profile issuer pair does not match ML-DSA-65 key".into()));
+    }
+    let c = StandardVcCircuit::for_scope(profile.format, request.scope == [0; 32])?;
+    if p.tier != tier {
+        return Err(StandardVcError::Rejected("tier", "not the tier asked for".into()));
+    }
+    let outputs = request.outputs(profile, p.scope_tag, p.bus_port_commit);
+    let digest = p
+        .holder
+        .digest(&p.holder.challenge(profile, request, &outputs)?)
+        .ok_or(StandardVcError::Rejected("holder", "the message does not carry the challenge".into()))?;
+    let mut pub_io = c.pub_io(profile, request, &outputs, &digest)?;
+    c.presentation_words(&outputs, &mut pub_io)?;
+    let root = p.proof.opening.commitment_root();
+    let ch0 = DovetailLinked::verify_digest32(
+        dovetail_tier(tier),
+        issuer_key,
+        MLDSA_VC_CTX,
+        &profile.issuer,
+        root,
+        &p.macs[0],
+        &p.issuer_sig,
+    )
+    .map_err(|e| StandardVcError::Rejected("issuer mldsa65-dovetail", format!("{e:?}")))?;
+    let ch1 = P256Linked::verify(root, &p.macs[1], p256_tier(tier), &p.holder_sig)
+        .map_err(|e| StandardVcError::Rejected("holder signature", format!("{e:?}")))?;
+    let links = [(ch0, p.macs[0]), (ch1, p.macs[1])];
+    verify_slab_circuit_linked(
+        &c.circuit,
+        &pub_io,
+        &request.proof_context(),
+        tier,
+        Destination::Offchain,
+        &p.proof,
+        &p.link,
+        |plan| Ok::<_, StandardVcError>(c.link(plan, &links)),
+    )
+    .map_err(|e| StandardVcError::Rejected("circuit", format!("{e:?}")))??;
+    Ok(outputs)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Post-Quantum Blinded-Challenge Dovetail `ML-DSA-65` Issuer Presentations (`SVP3`)
+// ------------------------------------------------------------------------------------------------
+
+/// How often a holder starts an `SVP3` showing again. A showing stops, before it has sent
+/// anything, when one of its masked integers leaves its window: with probability below `2^-15`,
+/// whatever the credential is ([`DovetailZkError::Restart`]).
+const SVP3_ATTEMPTS: usize = 8;
+
+/// One proved presentation whose issuer signed the document digest `e` with FIPS 204 `ML-DSA-65`
+/// via [`DovetailZkBlindLinked`] (`MLDZ1`) and whose holder signed the session challenge with their
+/// hardware device key (`P256Linked`).
+///
+/// The signature, `c_tilde` and `c = SampleInBall(c_tilde)` are cells of a hidden table, and every
+/// message of the issuer proof is under a mask committed for that showing alone: it carries no
+/// weight, projection or evaluation of the table. Two showings of one credential therefore share
+/// nothing, and the presentation is admitted at every scope, `[0; 32]` (no tag) included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DovetailBlindPresentation {
+    pub tier: BinZkProfile,
+    pub scope_tag: [u8; 32],
+    pub bus_port_commit: [u8; 32],
+    pub holder: HolderMessage,
+    pub proof: SlabCircuitProof,
+    pub link: LinkProof,
+    pub issuer_sig: DovetailZkProof,
+    pub holder_sig: P256LinkedProof,
+    pub macs: [[u128; REPS]; 2],
+}
+
+impl DovetailBlindPresentation {
+    const MAGIC: &'static [u8; 4] = b"SVP3";
+
+    pub fn proof_bytes(&self) -> usize {
+        self.proof.byte_len()
+            + self.link.wire_len()
+            + self.issuer_sig.to_bytes().len()
+            + self.holder_sig.byte_len()
+            + 2 * 16 * REPS
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.raw(Self::MAGIC);
+        w.u8(self.tier.id());
+        self.holder.put_wire(&mut w);
+        w.blob(&self.proof.to_bytes());
+        w.blob(&self.link.to_bytes());
+        w.blob(&self.issuer_sig.to_bytes());
+        w.blob(&self.holder_sig.to_bytes());
+        self.macs.iter().flatten().for_each(|m| w.u128(*m));
+        w.finish()
+    }
+
+    pub fn from_bytes(b: &[u8], scope_tag: [u8; 32], bus_port_commit: [u8; 32]) -> Result<Self, WireError> {
+        const PROOF: usize = 1 << 21;
+        let bad = WireError::Invalid;
+        let mut r = WireReader::new(b.strip_prefix(Self::MAGIC).ok_or(bad("a blinded dovetail presentation"))?)?;
+        let tier = BinZkProfile::from_id(r.u8()?).ok_or(bad("a proof profile"))?;
+        let holder = HolderMessage::get_wire(&mut r)?;
+        let proof = SlabCircuitProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a circuit's proof"))?;
+        let link = LinkProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a link's proof"))?;
+        let issuer_sig = DovetailZkProof::from_bytes(dovetail_tier(tier), r.blob(PROOF)?)
+            .ok_or(bad("a blinded ML-DSA-65 dovetail proof"))?;
+        let holder_sig = P256LinkedProof::from_bytes(r.blob(PROOF)?).ok_or(bad("a holder signature's proof"))?;
+        let mut macs = [[0u128; REPS]; 2];
+        for m in macs.iter_mut().flatten() {
+            *m = u128::from_le_bytes(r.arr()?);
+        }
+        r.end()?;
+        Ok(Self { tier, scope_tag, bus_port_commit, holder, proof, link, issuer_sig, holder_sig, macs })
+    }
+}
+
+impl<'a> Pending<'a> {
+    /// Prove a credential signed by a post-quantum `ML-DSA-65` issuer (`issuer_key`, `issuer_sig`
+    /// under [`MLDSA_VC_CTX`]) via [`DovetailZkBlindLinked`] (`SVP3`) in zero knowledge, at any
+    /// scope. `rng` is the showing's randomness and must be fresh for every showing.
+    pub fn prove_dovetail_blind(
+        self,
+        issuer_key: &Arc<MlDsaKeyData>,
+        issuer_sig: &[u8],
+        holder: HolderMessage,
+        holder_signature: &[u8; 64],
+        tier: BinZkProfile,
+        rng: &mut XofRng,
+    ) -> Result<DovetailBlindPresentation, StandardVcError> {
+        holder.check_scope(&self.request.scope)?;
+        if self.profile.issuer != mldsa65_issuer_pair(&issuer_key.pk.bytes) {
+            return Err(StandardVcError::Credential("the profile's issuer pair does not match the ML-DSA-65 key"));
+        }
+        let digest = cred(
+            holder.digest(&holder.challenge(self.profile.as_ref(), self.request.as_ref(), &self.outputs)?),
+            "the holder's message does not carry the challenge",
+        )?;
+        let (c, m) = (self.circuit, &self.circuit.map);
+        let mut pub_io = c.pub_io(self.profile.as_ref(), self.request.as_ref(), &self.outputs, &digest)?;
+        let masks: [[u128; REPS]; 2] = core::array::from_fn(|_| {
+            core::array::from_fn(|_| {
+                let mut b = [0u8; 16];
+                rng.fill(&mut b);
+                u128::from_le_bytes(b)
+            })
+        });
+        let mut values = pub_io.clone();
+        values[m.region(34)..m.region(35)].copy_from_slice(&words32(&self.witness_tag));
+        values.extend(words32(&self.bus_salt));
+        values.extend(masks.iter().flatten().flat_map(|&b| [b as u64, (b >> 64) as u64]));
+        let before = self.profile.header.len() / 64 * 64;
+        values.extend(c.text_inputs(
+            m.doc,
+            &self.profile.doc,
+            &self.filled,
+            &self.credential.doc,
+            before,
+            &self.profile.header[before..],
+        ));
+        let slot_base = m.region(6);
+        for (i, (bytes, item)) in self.items.iter().enumerate() {
+            let form = &self.request.claims[i].form;
+            values.extend(c.text_inputs(m.item, form, item, bytes, 0, &[]));
+            values.extend([self.slots[i] as u64, pub_io[slot_base + self.slots[i]]]);
+            if !m.b64 {
+                values.push(form.cbor_cell().map_or(0, |(_, width)| (width - item.gaps[0]) as u64));
+            }
+        }
+        if values.len() != pub_io.len() + m.inputs {
+            return Err(StandardVcError::Descriptor("the inputs are not this circuit's"));
+        }
+        let prove_err = |e: SlabCircuitError| StandardVcError::Prove(format!("{e:?}"));
+        let witness = c.circuit.run(c.run, &values).map_err(prove_err)?;
+        c.presentation_words(&self.outputs, &mut pub_io)?;
+        let (h_r, h_s): ([u8; 32], [u8; 32]) = (
+            holder_signature[..32].try_into().unwrap(),
+            holder_signature[32..].try_into().unwrap(),
+        );
+        let dt_tier = dovetail_tier(tier);
+        let p256 = p256_tier(tier);
+        let issuer_pair = self.profile.issuer;
+        let doc_e = self.e;
+        let holder_xy = self.key;
+        for _ in 0..SVP3_ATTEMPTS {
+            let mut blinder_seed = [0u8; 32];
+            rng.fill(&mut blinder_seed);
+            let mut holder_sig_seed = [0u8; 32];
+            rng.fill(&mut holder_sig_seed);
+            let mut second: Option<(DovetailZkPhase2, P256LinkedPhase2)> = None;
+            let (proof, link) = prove_slab_circuit_linked(
+                &c.circuit,
+                &pub_io,
+                &witness,
+                &self.request.proof_context(),
+                tier,
+                Destination::Offchain,
+                rng,
+                |plan, root| {
+                    let (dt_c, p256_c) = dsig_field::par::join(
+                        || {
+                            DovetailZkBlindLinked::commit_digest32(
+                                dt_tier,
+                                issuer_key,
+                                MLDSA_VC_CTX,
+                                &issuer_pair,
+                                &doc_e,
+                                issuer_sig,
+                                &masks[0],
+                                blinder_seed,
+                            )
+                            .map_err(|_| StandardVcError::Credential("the issuer's ML-DSA-65 signature does not verify"))
+                        },
+                        || {
+                            let mut sig_rng = XofRng::from_seed(holder_sig_seed);
+                            P256Linked::commit(
+                                &holder_xy.0,
+                                &holder_xy.1,
+                                &digest,
+                                &h_r,
+                                &h_s,
+                                &masks[1],
+                                p256,
+                                &mut sig_rng,
+                            )
+                            .map_err(|_| StandardVcError::Credential("the holder's signature does not verify"))
+                        },
+                    );
+                    let p2_dt = dt_c?.draw_phase2(root);
+                    let p2_holder = p256_c?.draw_phase2(root);
+                    let links = [
+                        (p2_dt.link_challenge(), *p2_dt.macs()),
+                        (p2_holder.link_challenge(), *p2_holder.macs()),
+                    ];
+                    second = Some((p2_dt, p2_holder));
+                    Ok(c.link(plan, &links))
+                },
+            )
+            .map_err(prove_err)??;
+            let (p2_dt, p2_holder) = second.expect("the link was made");
+            let macs = [*p2_dt.macs(), *p2_holder.macs()];
+            let (dt_res, holder_res) = dsig_field::par::join(|| p2_dt.finish(), || p2_holder.finish());
+            let issuer_sig = match dt_res {
+                Ok(proof) => proof,
+                // Nothing of this showing has left the prover: start it again with fresh randomness.
+                Err(DovetailZkError::Restart) => continue,
+                Err(e) => return Err(StandardVcError::Prove(format!("mldsa65-dovetail-zk: {e:?}"))),
+            };
+            return Ok(DovetailBlindPresentation {
+                tier,
+                scope_tag: self.outputs.scope_tag,
+                bus_port_commit: self.outputs.bus_port_commit,
+                holder,
+                proof,
+                link,
+                issuer_sig,
+                holder_sig: holder_res.map_err(|e| StandardVcError::Prove(format!("holder signature: {e:?}")))?,
+                macs,
+            });
+        }
+        Err(StandardVcError::Prove("mldsa65-dovetail-zk: every attempt stopped at a mask window".into()))
+    }
+}
+
+/// Verify a post-quantum blinded-challenge [`DovetailBlindPresentation`] (`SVP3`) against
+/// `profile`, `issuer_key`, `request` and `tier`.
+pub fn verify_dovetail_blind(
+    profile: &Profile,
+    issuer_key: &Arc<MlDsaKeyData>,
+    request: &Request,
+    tier: BinZkProfile,
+    p: &DovetailBlindPresentation,
+) -> Result<Outputs, StandardVcError> {
+    p.holder.check_scope(&request.scope)?;
+    if profile.issuer != mldsa65_issuer_pair(&issuer_key.pk.bytes) {
+        return Err(StandardVcError::Rejected("issuer", "profile issuer pair does not match ML-DSA-65 key".into()));
+    }
+    let c = StandardVcCircuit::for_scope(profile.format, request.scope == [0; 32])?;
+    if p.tier != tier {
+        return Err(StandardVcError::Rejected("tier", "not the tier asked for".into()));
+    }
+    let outputs = request.outputs(profile, p.scope_tag, p.bus_port_commit);
+    let digest = p
+        .holder
+        .digest(&p.holder.challenge(profile, request, &outputs)?)
+        .ok_or(StandardVcError::Rejected("holder", "the message does not carry the challenge".into()))?;
+    let mut pub_io = c.pub_io(profile, request, &outputs, &digest)?;
+    c.presentation_words(&outputs, &mut pub_io)?;
+    let root = p.proof.opening.commitment_root();
+    let ch0 = DovetailZkBlindLinked::verify_digest32(
+        dovetail_tier(tier),
+        issuer_key,
+        MLDSA_VC_CTX,
+        &profile.issuer,
+        root,
+        &p.macs[0],
+        &p.issuer_sig,
+    )
+    .map_err(|e| StandardVcError::Rejected("issuer mldsa65-dovetail-zk", format!("{e:?}")))?;
+    let ch1 = P256Linked::verify(root, &p.macs[1], p256_tier(tier), &p.holder_sig)
+        .map_err(|e| StandardVcError::Rejected("holder signature", format!("{e:?}")))?;
+    let links = [(ch0, p.macs[0]), (ch1, p.macs[1])];
+    verify_slab_circuit_linked(
+        &c.circuit,
+        &pub_io,
+        &request.proof_context(),
+        tier,
+        Destination::Offchain,
+        &p.proof,
+        &p.link,
+        |plan| Ok::<_, StandardVcError>(c.link(plan, &links)),
+    )
+    .map_err(|e| StandardVcError::Rejected("circuit", format!("{e:?}")))??;
+    Ok(outputs)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wire Codecs for Worker / WASM Prover Jobs
+// ------------------------------------------------------------------------------------------------
+
+impl HolderMessage {
+    pub fn put_wire(&self, w: &mut WireWriter) {
+        match self {
+            HolderMessage::KeyBindingJwt { aud, iat } => {
+                w.u8(0);
+                w.blob(aud.as_bytes());
+                w.u64(*iat);
+            }
+            HolderMessage::WebAuthn { rp_id, origin, authenticator_data, client_data_json } => {
+                w.u8(1);
+                for b in [rp_id.as_bytes(), origin.as_bytes(), authenticator_data, client_data_json] {
+                    w.blob(b);
+                }
+            }
+            HolderMessage::MdocDevice { doc_type } => {
+                w.u8(2);
+                w.blob(doc_type.as_bytes());
+            }
+            HolderMessage::DcApiMdoc { origin, handover, doc_type } => {
+                w.u8(3);
+                w.blob(origin.as_bytes());
+                match handover {
+                    Handover::OpenId4Vp { thumbprint: None } => w.u8(0),
+                    Handover::OpenId4Vp { thumbprint: Some(t) } => {
+                        w.u8(1);
+                        w.raw(t);
+                    }
+                    Handover::IsoMdoc { x, y } => {
+                        w.u8(2);
+                        w.raw(x);
+                        w.raw(y);
+                    }
+                }
+                w.blob(doc_type.as_bytes());
+            }
+            HolderMessage::DcApiSdJwt { origin, signed } => {
+                w.u8(4);
+                w.blob(origin.as_bytes());
+                w.blob(signed.as_bytes());
+            }
+        }
+    }
+
+    pub fn get_wire(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        const TEXT: usize = 1 << 12;
+        let bad = WireError::Invalid;
+        let text = |r: &mut WireReader<'_>| String::from_utf8(r.blob(TEXT)?.to_vec()).map_err(|_| bad("a text"));
+        match r.u8()? {
+            0 => Ok(HolderMessage::KeyBindingJwt { aud: text(r)?, iat: r.u64()? }),
+            1 => Ok(HolderMessage::WebAuthn {
+                rp_id: text(r)?,
+                origin: text(r)?,
+                authenticator_data: r.blob(TEXT)?.to_vec(),
+                client_data_json: r.blob(TEXT)?.to_vec(),
+            }),
+            2 => Ok(HolderMessage::MdocDevice { doc_type: text(r)? }),
+            3 => {
+                let origin = text(r)?;
+                let handover = match r.u8()? {
+                    0 => Handover::OpenId4Vp { thumbprint: None },
+                    1 => Handover::OpenId4Vp { thumbprint: Some(r.arr()?) },
+                    2 => Handover::IsoMdoc { x: r.arr()?, y: r.arr()? },
+                    _ => return Err(bad("a handover")),
+                };
+                Ok(HolderMessage::DcApiMdoc { origin, handover, doc_type: text(r)? })
+            }
+            4 => Ok(HolderMessage::DcApiSdJwt { origin: text(r)?, signed: text(r)? }),
+            _ => Err(bad("a holder's message")),
+        }
+    }
+}
+
+impl Form {
+    pub fn put_wire(&self, w: &mut WireWriter) {
+        w.u32(self.cells.len() as u32);
+        for (c, name) in &self.cells {
+            match *c {
+                Cell::Lit(b) => {
+                    w.u8(0);
+                    w.u8(b);
+                }
+                Cell::Text { width, any } => {
+                    w.u8(1 + u8::from(any));
+                    w.u32(width as u32);
+                }
+                Cell::Digits { width, any } => {
+                    w.u8(3 + u8::from(any));
+                    w.u32(width as u32);
+                }
+                Cell::Raw { width } => {
+                    w.u8(5);
+                    w.u32(width as u32);
+                }
+                Cell::CborText { width } => {
+                    w.u8(6);
+                    w.u32(width as u32);
+                }
+            }
+            w.flag(name.is_some());
+            if let Some(n) = name {
+                w.blob(n.as_bytes());
+            }
+        }
+    }
+
+    pub fn get_wire(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let count = r.count(2, 1 << 14)?;
+        let mut cells = Vec::with_capacity(count);
+        let mut width = 0usize;
+        for _ in 0..count {
+            let cell = match r.u8()? {
+                0 => Cell::Lit(r.u8()?),
+                1 => Cell::Text { width: r.u32()? as usize, any: false },
+                2 => Cell::Text { width: r.u32()? as usize, any: true },
+                3 => Cell::Digits { width: r.u32()? as usize, any: false },
+                4 => Cell::Digits { width: r.u32()? as usize, any: true },
+                5 => Cell::Raw { width: r.u32()? as usize },
+                6 => Cell::CborText { width: r.u32()? as usize },
+                _ => return Err(WireError::Invalid("a form cell")),
+            };
+            width = width.checked_add(cell.width()).filter(|&n| n <= 4096).ok_or(WireError::Limit("padded form width"))?;
+            let name = if r.flag()? {
+                Some(String::from_utf8(r.blob(256)?.to_vec()).map_err(|_| WireError::Invalid("a cell name"))?)
+            } else {
+                None
+            };
+            cells.push((cell, name));
+        }
+        Ok(Form { cells })
+    }
+}
+
+impl Num {
+    pub fn put_wire(&self, w: &mut WireWriter) {
+        w.u32(self.off as u32);
+        w.u64(self.lo);
+        w.u64(self.hi);
+        w.u32(self.digits.len() as u32);
+        for &d in &self.digits {
+            w.u8(u8::from(d));
+        }
+    }
+
+    pub fn get_wire(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let off = r.u32()? as usize;
+        let (lo, hi) = (r.u64()?, r.u64()?);
+        let n = r.count(1, NUM_WINDOW)?;
+        let mut digits = Vec::with_capacity(n);
+        for _ in 0..n {
+            digits.push(r.u8()? != 0);
+        }
+        Ok(Num { off, digits, lo, hi })
+    }
+}
+
+impl Profile {
+    pub fn put_wire(&self, w: &mut WireWriter) {
+        w.u8(match self.format {
+            Format::SdJwt => 0,
+            Format::Mdl => 1,
+        });
+        w.raw(&self.issuer.0);
+        w.raw(&self.issuer.1);
+        w.blob(&self.header);
+        self.doc.put_wire(w);
+        w.u32(self.digests.len() as u32);
+        for d in &self.digests {
+            w.blob(d.as_bytes());
+        }
+        w.blob(self.key_x.as_bytes());
+        w.blob(self.key_y.as_bytes());
+    }
+
+    pub fn get_wire(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let format = match r.u8()? {
+            0 => Format::SdJwt,
+            1 => Format::Mdl,
+            _ => return Err(WireError::Invalid("a standard credential format")),
+        };
+        let issuer = (r.arr()?, r.arr()?);
+        let header = r.blob(1 << 14)?.to_vec();
+        let doc = Form::get_wire(r)?;
+        let n = r.count(4, SLOTS)?;
+        let text = |r: &mut WireReader<'_>| {
+            String::from_utf8(r.blob(256)?.to_vec()).map_err(|_| WireError::Invalid("a cell name"))
+        };
+        let mut digests = Vec::with_capacity(n);
+        for _ in 0..n {
+            digests.push(text(r)?);
+        }
+        let key_x = text(r)?;
+        let key_y = text(r)?;
+        Ok(Profile { format, issuer, header, doc, digests, key_x, key_y })
+    }
+}
+
+impl Request {
+    pub fn put_wire(&self, w: &mut WireWriter) {
+        for c in &self.claims {
+            c.form.put_wire(w);
+            c.num.put_wire(w);
+        }
+        for n in &self.nums {
+            n.put_wire(w);
+        }
+        w.blob(self.salt.as_bytes());
+        w.u64(self.issuer_epoch);
+        w.raw(&self.scope);
+        w.raw(&self.leaf_holder);
+        w.u64(self.eff_budget);
+        w.u64(self.eff_ops);
+        w.u64(self.bus_schema);
+        w.blob(&self.context);
+    }
+
+    pub fn get_wire(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let claim = |r: &mut WireReader<'_>| Ok(Claim { form: Form::get_wire(r)?, num: Num::get_wire(r)? });
+        let claims = [claim(r)?, claim(r)?];
+        let nums = [Num::get_wire(r)?, Num::get_wire(r)?, Num::get_wire(r)?];
+        let salt = String::from_utf8(r.blob(256)?.to_vec()).map_err(|_| WireError::Invalid("a salt cell"))?;
+        let issuer_epoch = r.u64()?;
+        let scope = r.arr()?;
+        let leaf_holder = r.arr()?;
+        let (eff_budget, eff_ops, bus_schema) = (r.u64()?, r.u64()?, r.u64()?);
+        let context = r.blob(1 << 14)?.to_vec();
+        Ok(Request {
+            claims,
+            nums,
+            salt,
+            issuer_epoch,
+            scope,
+            leaf_holder,
+            eff_budget,
+            eff_ops,
+            bus_schema,
+            context,
+        })
+    }
 }

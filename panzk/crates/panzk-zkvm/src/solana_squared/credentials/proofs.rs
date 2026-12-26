@@ -18,7 +18,7 @@ use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_ci
 
 use zeroize::Zeroizing;
 
-use super::held::{Credential, CredentialPolicy, SetLists, Sets, context, door_scope, short};
+use super::held::{Credential, CredentialPolicy, SetLists, Sets, UNLINKABLE_TRADE_SCOPE, context, short};
 use super::shielded_note::{Hash, Spending};
 use super::shielded_spend::Spend;
 use crate::bushel_host::digest50;
@@ -84,6 +84,8 @@ pub enum Presentation {
     StandardSdJwt(StandardShown),
     /// Of an ISO/IEC 18013-5 mobile document.
     StandardMdl(StandardShown),
+    /// Of a document signed with post-quantum FIPS 204 `ML-DSA-65` (`standard_vc::DovetailPresentation`).
+    DovetailMlDsa65(StandardShown),
 }
 
 impl Presentation {
@@ -92,7 +94,9 @@ impl Presentation {
     pub fn outputs(&self) -> (Hash, Hash) {
         match self {
             Presentation::UniformBlind(p) => (p.statement.scope_tag, p.statement.bus_port_commit),
-            Presentation::StandardSdJwt(p) | Presentation::StandardMdl(p) => (p.scope_tag, p.bus_port_commit),
+            Presentation::StandardSdJwt(p) | Presentation::StandardMdl(p) | Presentation::DovetailMlDsa65(p) => {
+                (p.scope_tag, p.bus_port_commit)
+            }
         }
     }
 
@@ -336,7 +340,7 @@ pub fn present(policy: &CredentialPolicy, c: &Credential, scope: &Hash, subject:
         disclose_mask: policy.must_show,
         range_lo: policy.range.0,
         range_hi: policy.range.1,
-        scope: Some(*scope),
+        scope: (*scope != UNLINKABLE_TRADE_SCOPE).then_some(*scope),
         root_cap: door.cap,
         cap_hops: Vec::new(),
         bus_link: port.map(|bus_salt| UniformBusLink { bus_schema: PORT_SCHEMA, bus_salt }),
@@ -351,12 +355,12 @@ pub fn present(policy: &CredentialPolicy, c: &Credential, scope: &Hash, subject:
 /// What a holder hands in with the spend `spending`, proved from `seed`: a presentation with a port, and with association the
 /// notes' innocence by `sets`.
 pub fn admission_for_spend(
-    policy: &CredentialPolicy, c: &Credential, era: u64, spending: &Spending, seed: [u8; 32], sets: Option<(&CleanAssociationTree, &BadDepositGapTree)>, entropy: [u8; 32],
+    policy: &CredentialPolicy, c: &Credential, _era: u64, spending: &Spending, seed: [u8; 32], sets: Option<(&CleanAssociationTree, &BadDepositGapTree)>, entropy: [u8; 32],
 ) -> Result<Admission, String> {
     let mut rng = XofRng::bound(entropy, b"solana-squared/credential-admission/v1", &[&spending.binding, &spending.root], &[&c.blind[..]]);
     let mut fresh = || super::shielded_note::bytes(&std::array::from_fn(|_| rng.next_u64()));
     let (salt, e1, e2) = (fresh(), fresh(), fresh());
-    let presentation = present(policy, c, &door_scope(policy, era), &spending.nullifier(), Some(salt), e1)?;
+    let presentation = present(policy, c, &UNLINKABLE_TRADE_SCOPE, &spending.nullifier(), Some(salt), e1)?;
     let port = presentation.statement.bus_port_commit;
     let innocence = match (policy.association, sets) {
         (None, _) => None,
@@ -471,6 +475,7 @@ impl Admission {
             }
             Presentation::StandardSdJwt(p) => (1, Some(p)),
             Presentation::StandardMdl(p) => (2, Some(p)),
+            Presentation::DovetailMlDsa65(p) => (3, Some(p)),
         };
         if let Some(p) = standard {
             out.push(kind);
@@ -497,6 +502,7 @@ impl Admission {
             [0] => Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?),
             [1] => Presentation::StandardSdJwt(standard(b)?),
             [2] => Presentation::StandardMdl(standard(b)?),
+            [3] => Presentation::DovetailMlDsa65(standard(b)?),
             _ => return None,
         };
         let innocence = match take(b, 1)? {

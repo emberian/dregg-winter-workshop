@@ -48,6 +48,9 @@ impl CredentialPolicy {
     }
 }
 
+/// Trade presentations use zero scope and publish no credential-specific tag. A door that permits one act per credential uses a nonzero scope.
+pub const UNLINKABLE_TRADE_SCOPE: Hash = [0u8; 32];
+
 /// A venue's name for one thing that a credential does once: `kind` in the window `window`.
 pub fn scope_id(venue: &Hash, kind: &[u8], window: u64) -> Hash {
     short(&digest50(b"solana-squared.credential-scope/v1", &[venue, kind, &window.to_le_bytes()]))
@@ -56,11 +59,6 @@ pub fn scope_id(venue: &Hash, kind: &[u8], window: u64) -> Hash {
 /// What a presentation's proof and signature are bound to: the policy, the scope and what it is for.
 pub fn context(policy: &CredentialPolicy, scope: &Hash, subject: &Hash) -> Vec<u8> {
     [&b"solana-squared.credential/v1"[..], &policy.digest(), scope, subject].concat()
-}
-
-/// The scope of a venue's door in an era: whoever trades there has one tag an era, by which the issuer can revoke it.
-pub fn door_scope(policy: &CredentialPolicy, era: u64) -> Hash {
-    scope_id(&policy.venue, b"door", era)
 }
 
 /// What the proof of a claim is for: what is done once, `kind` in the window `window`, and the address that is paid.
@@ -88,9 +86,13 @@ pub struct Credential {
 }
 
 impl Credential {
-    /// The tag of this credential in `scope`.
+    /// The tag of this credential in `scope` (`[0; 32]` in [`UNLINKABLE_TRADE_SCOPE`]).
     pub fn tag(&self, scope: &Hash) -> Hash {
-        vc_scope_nullifier(self.schema_id, &self.blind, scope)
+        if *scope == UNLINKABLE_TRADE_SCOPE {
+            UNLINKABLE_TRADE_SCOPE
+        } else {
+            vc_scope_nullifier(self.schema_id, &self.blind, scope)
+        }
     }
 
     pub fn leaf(&self) -> Hash {
