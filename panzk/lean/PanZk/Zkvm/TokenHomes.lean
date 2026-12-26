@@ -294,6 +294,67 @@ theorem Shows.move {depth : L → Nat} {w w' : World L K C} (h : Inv depth w) {N
     have is : Is w (top, k) c := ⟨⟨_, q⟩, p, a⟩
     exact ((moving_changes_nothing h deep mv _ _).1 is).2
 
+/-! ### Token writes and recovery below the bridge -/
+
+/-- Away from the root, writing a balance may change its amount, but the
+mint (including the absence of a token account) has to be preserved. -/
+def writeOk (t : Holds C M) (depth : L → Nat) (l : L) (old : Option C) (new : C) : Bool :=
+  depth l == 0 || decide ((old.bind t).map Prod.fst = (t new).map Prod.fst)
+
+/-- Each mint separately satisfies the birth rule, including a write to
+an empty address or to an account of another program. -/
+theorem mint_comes (t : Holds C M) (depth : L → Nat) (mint : M) :
+    Comes depth (fun l old new => writeOk t depth l old new = true)
+      (fun c => ∃ amount, t c = some (mint, amount)) := by
+  rintro l old new below ok ⟨amount, hn⟩
+  simp only [writeOk, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, hn, Option.map_some] at ok
+  have same := ok.resolve_left (Nat.ne_of_gt below)
+  obtain ⟨⟨m, n⟩, prev, rfl⟩ := Option.map_eq_some_iff.mp same
+  obtain ⟨c, hc, held⟩ := Option.bind_eq_some_iff.mp prev
+  exact ⟨c, hc, n, held⟩
+
+/-- Apply the birth check over a history, including messages in transit. -/
+theorem no_token_born_below {depth : L → Nat} {N : Nat} (deep : ∀ l, depth l < N)
+    {w : World L K C} (s : AccountHomes.Steps Runs depth
+      (fun l old new => writeOk t depth l old new = true) empty w)
+    {l : L} {k : K} {c : C} (a : Is w (l, k) c) {m : M} {n : Nat} (coin : t c = some (m, n)) :
+    depth l = 0 := by
+  have none := reached_noneBelow deep (mint_comes t depth m) s
+  exact Nat.eq_zero_of_not_pos fun pos => none (l, k) c pos a ⟨n, coin⟩
+
+/-- Take the last settled state from a dead child into its parent's shell.
+The state may itself be a shell for a deeper account. -/
+theorem escape_moves {depth : L → Nat} {w : World L K C} {l d : L} {k : K} {i : Nat}
+    {m : Option Nat} {st : State L C} (dead : w.dead d = true)
+    (last : w.slot d k = some ⟨some i, st⟩) (shell : w.slot l k = some ⟨m, .away d i⟩) :
+    Moves depth w { w with slot := upd (upd w.slot d k none) l k (some ⟨m, st⟩) } :=
+  .escape w l d i k m st dead last shell
+
+/-- An escape between two lower layers needs no change to the top-level
+token books. In particular there is no second draw from the reserve. -/
+theorem Shows.escape_below {depth : L → Nat} {w : World L K C} {top l d : L} {k : K} {i : Nat}
+    {b : Books K C M} {m : Option Nat} {st : State L C} (h : Inv depth w) {N : Nat}
+    (deep : ∀ a, depth a < N) (s : Shows w top b)
+    (born : ∀ a x, w.slot top a = some x → x.mark = none)
+    (parent : top ≠ l) (child : top ≠ d) (dead : w.dead d = true)
+    (last : w.slot d k = some ⟨some i, st⟩) (shell : w.slot l k = some ⟨m, .away d i⟩) :
+    Shows { w with slot := upd (upd w.slot d k none) l k (some ⟨m, st⟩) } top b := by
+  apply s.move h deep born (escape_moves dead last shell)
+  intro a
+  dsimp only
+  rw [upd_other (fun eq => parent eq.1), upd_other (fun eq => child eq.1)]
+
+/-- Zero balances are still accounts of their mint. A lower layer can
+refill one, but cannot create or retag it. -/
+#tooth tooth_empty_balance_is_not_an_empty_address :
+    let check := writeOk (fun x : Nat × Nat => some x) (fun x : Nat => x)
+    check 1 (some (3, 0)) (3, 8) = true ∧ check 1 none (3, 0) = false ∧
+      check 1 (some (4, 0)) (3, 0) = false ∧ check 0 none (3, 0) = true := by
+  decide
+
+#assert_std_axioms mint_comes no_token_born_below escape_moves Shows.escape_below
+  tooth_empty_balance_is_not_an_empty_address
+
 namespace Example
 
 /-- Two accounts of one mint, with 100 tokens and 5. -/
