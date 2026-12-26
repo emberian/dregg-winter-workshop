@@ -180,6 +180,30 @@ theorem StakeInvokes.outside {q : List UInt64} (i : StakeInvokes q) : Clean.outs
   obtain ⟨S, out, h, vm, v, k, -, K, -, -, F, -, i⟩ := i
   exact stake_invokes K F i
 
+/-- A runtime refusing a program outside the system and token allowlist still
+reaches the exact memory of the accepted clean machine execution. -/
+theorem clean_noninterference {S : Runtime} {out : Assembled} {h : SyscallHandler}
+    {vm v : VmState} {k : Nat} {q : List UInt64} (b : Clean.build = .ok out)
+    (K : LaysOut S) (hs : Answers h S) (E : Entry vm) (F : Flat vm.mem)
+    (run : Accepts out.prog h k vm v) (unlisted : Clean.outside q = false) :
+    Clean.main.eval (S.only (· != q)) Clean.statements k 0 vm.mem = .ok v.mem := by
+  refine Classical.byContradiction fun denied => ?_
+  have allowed := CleanInvokes.outside (CleanInvokes.of_denied b K hs E F run denied)
+  rw [unlisted] at allowed
+  cases allowed
+
+/-- A runtime refusing a program outside the system and token allowlist still
+reaches the exact memory of the accepted stake machine execution. -/
+theorem stake_noninterference {S : Runtime} {out : Assembled} {h : SyscallHandler}
+    {vm v : VmState} {k : Nat} {q : List UInt64} (b : Stake.build = .ok out)
+    (K : LaysOut S) (hs : Answers h S) (E : Entry vm) (F : Flat vm.mem)
+    (run : Accepts out.prog h k vm v) (unlisted : Clean.outside q = false) :
+    Stake.main.eval (S.only (· != q)) Stake.statements k 0 vm.mem = .ok v.mem := by
+  refine Classical.byContradiction fun denied => ?_
+  have allowed := StakeInvokes.outside (StakeInvokes.of_denied b K hs E F run denied)
+  rw [unlisted] at allowed
+  cases allowed
+
 /-- Count in the abstract stack with the repeat-address rule. -/
 theorem stack_count {I : List UInt64} (own : Clean.outside I = false) {st : List (List UInt64)}
     (s : Stack I st) : st.count I ≤ 1 := by
@@ -1099,6 +1123,8 @@ theorem no_immediate_receipt_replay {preRoot postRoot vaultRoot : List UInt64}
   claim_call_full_path_invokes_nobody
   CleanInvokes.of_denied
   StakeInvokes.of_denied
+  clean_noninterference
+  stake_noninterference
   unique_programs
   stack_count
   leaf_position

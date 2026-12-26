@@ -429,4 +429,36 @@ theorem starts {op : Nat} (F0 : Flat g0) (La : Laid g0 c P A L D l) (W : Whole g
 end
 
 #assert_std_axioms Stm.eval_one starts
+
+/-- The runtime and the initial memory fix the instruction pointer, the length
+word and the dispatched byte, even when the two walks use different fuel. -/
+theorem InputOpcode.unique {S : Runtime} {g0 m m' : GuestMem} {D l D' l' : Nat}
+    (a : InputOpcode S g0 m D l) (b : InputOpcode S g0 m' D' l') :
+    UInt64.ofNat D = .ofNat D' ∧ UInt64.ofNat l = .ofNat l' ∧
+    (at_ tagAt).val m = (at_ tagAt).val m' := by
+  obtain ⟨_, _, h, ptr, len, -, -⟩ := a.walk
+  obtain ⟨_, _, h', ptr', len', -, -⟩ := b.walk
+  obtain rfl := Stm.eval_one h h'
+  have dp := Option.some.inj (ptr.symm.trans ptr')
+  exact ⟨dp, Option.some.inj (len.symm.trans len'), by rw [a.tag, b.tag, dp]⟩
+
+/-- Replacing the dispatch heap cannot change the selected opcode, even if
+the replacement also supplies its own pointer and length witnesses. -/
+#tooth tooth_retagged_instruction : ∀ {S : Runtime} {g0 m m' : GuestMem} {D l D' l' : Nat},
+    InputOpcode S g0 m D l → (at_ tagAt).val m ≠ (at_ tagAt).val m' →
+    ¬ InputOpcode S g0 m' D' l' := by
+  intro S g0 m m' D l D' l' a changed b
+  exact changed (a.unique b).2.2
+
+/-- A missing tag or a word outside the byte range would evade every handler. -/
+#tooth tooth_skipped_dispatch : ∀ {S : Runtime} {g0 m : GuestMem} {D l : Nat},
+    (∀ op : Nat, op < 256 → (at_ tagAt).val m ≠ some (.ofNat op)) →
+    ¬ InputOpcode S g0 m D l := by
+  intro S g0 m D l skip a
+  obtain ⟨x, hx, first⟩ := a.listed
+  have small : x.1 < 256 := of_decide_eq_true (List.all_eq_true.mp
+    (show handlers.all (fun y => decide (y.1 < 256)) = true by decide) x hx)
+  exact skip x.1 small (a.tag.trans first)
+
+#assert_std_axioms InputOpcode.unique tooth_retagged_instruction tooth_skipped_dispatch
 end SolanaLift.Vault
