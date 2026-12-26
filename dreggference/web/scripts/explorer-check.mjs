@@ -15,7 +15,9 @@ const browser = await playwright[process.env.PLAYWRIGHT_BROWSER ?? "chromium"].l
 async function visit(name, viewport) {
   const page = await (await browser.newContext({ viewport })).newPage(), errors = [];
   page.on("pageerror", e => errors.push(String(e)));
-  page.on("console", m => { if (m.type() === "error" && !m.location().url.includes("solana.com")) errors.push(m.text() + " " + m.location().url); });
+  // A node on this machine that is not the gateway of two relays says 404 when the wallet asks it, and the wallet knows it by that.
+  const alone = m => /status of 404/.test(m.text()) && new URL(m.location().url, at).pathname.endsWith("/relays");
+  page.on("console", m => { if (m.type() === "error" && !m.location().url.includes("solana.com") && !alone(m)) errors.push(m.text() + " " + m.location().url); });
   const panel = title => page.getByRole("region", { name: title, exact: true });
   const go = async (hash, heading) => { await page.goto(at + "/#/" + hash); await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor(); };
   const fits = async what => { assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), what + " is wider than the screen"); if (shots) await page.screenshot({ path: join(shots, `${what}-${name}.png`), fullPage: true }); };

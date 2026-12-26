@@ -17,10 +17,12 @@ for (const [name, viewport] of [["desk", { width: 1280, height: 900 }], ["phone"
   const context = await browser.newContext({ viewport, deviceScaleFactor: 1 }), page = await context.newPage();
   let at = "";
   const note = what => wrong.push(`${name} #/${at}: ${what}`);
-  page.on("console", m => { if (m.type() === "error" || m.type() === "warning") note(`console: ${m.text()}`); });
+  // The wallet asks a node on this machine whether it is the gateway of two relays. A node that is none says 404, by which the wallet knows it, and Chromium writes that to the console.
+  const alone = url => new URL(url, site).pathname.endsWith("/relays");
+  page.on("console", m => { if ((m.type() === "error" || m.type() === "warning") && !(/status of 404/.test(m.text()) && alone(m.location().url))) note(`console: ${m.text()}`); });
   page.on("pageerror", e => note(`threw: ${e.message}`));
   page.on("requestfailed", r => { if (!/ERR_ABORTED/.test(r.failure()?.errorText ?? "")) note(`${r.url()}: ${r.failure()?.errorText}`); });
-  page.on("response", r => { if (r.status() >= 400) note(`${r.status()} ${r.url()}`); });
+  page.on("response", r => { if (r.status() >= 400 && !(r.status() === 404 && alone(r.url()))) note(`${r.status()} ${r.url()}`); });
   await page.goto(site);
   if (network) {
     const which = page.locator(".which select");
