@@ -1340,6 +1340,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/descriptors/eth_light/mainnet.2.pairing.wit
 
 # emit-all (late): written by scripts/emit-all, listed in scripts/artifacts.tsv
+/solana-lift/artifacts/sbpf_cfg/
 /dsig-v2/crates/dsig-sheetpan/descriptors/blocks.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/carry.spg
