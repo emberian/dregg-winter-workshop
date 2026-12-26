@@ -1,0 +1,15 @@
+% Untyped conversion joins any two closed terms.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{n/.style={bx,fill=white,minimum height=0.55cm,font=\footnotesize,inner sep=3.5pt}}
+\node[n,densely dashed] (l) at (1.65,1.5) {$\mathsf{rec}\,M\,x\,y\,a$};
+\node[n,densely dashed] (r) at (6.35,1.5) {$\mathsf{rec}\,M\,x\,y\,b$};
+\node[n] (x) at (1.65,0) {$x$};
+\node[n] (y) at (6.35,0) {$y$};
+\node[n] (ab) at (4,2.75) {$a \equiv b : T$, \ $T : \mathsf{Prop}$};
+\draw[<->] (l) -- node[lbl,above] {congruence} (r);
+\draw[->] (l) -- node[lbl,left] {$\iota,\beta$} (x);
+\draw[->] (r) -- node[lbl,right] {$\iota,\beta$} (y);
+\draw[->,densely dotted] (ab) -- (4,1.85);
+\node[lbl,anchor=west] at (4.75,2.27) {proof irrelevance};
+\draw[<->,line width=0.9pt] (x) -- node[lbl,above] {$x \equiv y$ for all closed $x$, $y$} (y);
+\end{tikzpicture}

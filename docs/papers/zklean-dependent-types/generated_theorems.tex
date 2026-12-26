@@ -1,0 +1,597 @@
+% ExtractTheorems.lean — compiled signatures
+% source dsig-v2/lean/Dsig/BinField/Algebra.lean 84af27351c21d513e06a34cfbf0c79a7f6b166da
+% source dsig-v2/lean/Dsig/BinField/BinExt.lean 4e0fcd64238928c1f3daaed3f7a282e53d195f37
+% source dsig-v2/lean/Dsig/BinField/ChallengeField.lean aac4a5821049e1d28029dcd95d930df957714df2
+% source dsig-v2/lean/Dsig/BinField/ChallengeFieldAlg.lean 50692622f4933d76ebf66f6bd05fe9adcd21e490
+% source dsig-v2/lean/Dsig/BinField/GF2.lean 3bc4a9f40d23ba286fa26723aed221cd64f66285
+% source dsig-v2/lean/Dsig/BinField/GF2_64.lean b6c0b4cd369f80c0b2120f4a3c087363a99aa869
+% source dsig-v2/lean/Dsig/BinField/GF64Spread.lean be64ecd8dc8b62b34eebb79e33c69538418792e4
+% source dsig-v2/lean/Dsig/BinField/GF64Words.lean 616ff7a8ed3ef4c82e3f516a3f5575909f1ab4b0
+% source dsig-v2/lean/Dsig/BinField/Irred.lean 1728f9c6cc7c225f4bd804466e089271fa3695ad
+% source dsig-v2/lean/Dsig/BinField/K192.lean 46021b6be608452f97877fc64cea7eca2a8db2db
+% source dsig-v2/lean/Dsig/BinField/Poly.lean b00bfac51648bd009b69ef276fbca69e2f88c34b
+% source dsig-v2/lean/Dsig/BinField/Quot.lean 0c16e37d1dc5e042680dc232eb5df9b5b6c98e22
+% source dsig-v2/lean/Dsig/Category/HypergraphOptic.lean d3267b28f648faf82463228788905b0541c7cd96
+% source dsig-v2/lean/Dsig/Compiler/PanCatenaWeld.lean b346f2f2522246c948c9e2e6ac381ba7f78bbf1c
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Builder.lean 8b8cca56d400aede2420ea406dd9454585c9decd
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Circuit.lean cf725351355ab2824a7bf7751bc234e667b7b0df
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Compile.lean 8023a35500cb041b179d47bec32c59f90a565d86
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/CompileBit.lean 92d1b8a2c31d8fc3158da5a5100d32e66311b763
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Descriptor.lean 45bc1bada0c1b64c5680cfff227d4981a4878a27
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/Lower.lean b4f581b79c7726d1ddde2d112413536ba1f04a63
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordBits.lean 27ed502ccedc8f6d1b0d536caf1dd195857a6b7f
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCells.lean 679f2e97229a32a6817d2f33128f3fa2627ed62b
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCircuit.lean 3cb98f7002d1150a02fc343ed6f8881210f6e204
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordCompile.lean 3c51c6aca1c5598095ee05adf6aa34bd618c126c
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordDescriptor.lean 919b9dd4290b07defeaa5318379c47b2ed840444
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordFalsifiers.lean 723f4ec51d1ff2ebda5c1014f6d6c03d397d5219
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordOps.lean 8bb19e6455971b07f21e57976117ec1e626eb016
+% source dsig-v2/lean/Dsig/Compiler/RegionDescriptor/WordWitness.lean ce8c1fec7823359c6c6c63bdff0745c58c75a958
+% source dsig-v2/lean/Dsig/Compiler/SlabCircuit.lean e9b4114a0353b3ea686b5e61ee0e382a1342e62e
+% source dsig-v2/lean/Dsig/Compiler/SlabCircuitCodec.lean ef73ed650c6972e15fd1e1c8e20e35bd406e8151
+% source dsig-v2/lean/Dsig/Compiler/SlabDsl.lean e5a2344cff4fa95b1a584014427bc0cbf31a26e6
+% source dsig-v2/lean/Dsig/Compiler/SlabGadgets.lean 9368e3f7e837534bfe43dfc324ea11dc15c70384
+% source dsig-v2/lean/Dsig/Compiler/SlabKeccak.lean f0b175598859bac4796de94da4f18cf12a29ba14
+% source dsig-v2/lean/Dsig/Compiler/SlabSum.lean cc1e9ffaadcf71b28b27ca7069addf7fdd416c6a
+% source dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean 54b8711c3451585ac30b0c235836ce85a0ddfaac
+% source dsig-v2/lean/Dsig/ConcreteSecurity/Counting.lean ff01f3b1009133ab495baa1fa5a70f9df825b98e
+% source dsig-v2/lean/Dsig/ConcreteSecurity/Frac.lean b8d9adb2a1ad8664e58bc1f6b1d8016f7aafb752
+% source dsig-v2/lean/Dsig/ConcreteSecurity/Whir.lean 6450f6d3bf304f3269f8a487df3751eba198e3f7
+% source dsig-v2/lean/Dsig/Crypto/RingSwitchSubfield.lean b8dd60115bcee55890f2f0e0302f8f4589b7469d
+% source dsig-v2/lean/Dsig/Curves/Fp25519.lean 2e6ce43bd834937494fe1d9152e53275ba9939b0
+% source dsig-v2/lean/Dsig/Curves/Limbs.lean 1444afc283dd97e3b7c8a14a93054071eb1ce950
+% source dsig-v2/lean/Dsig/Digest50.lean 1537b093928702432fd155f7b05879f6f261d4ff
+% source dsig-v2/lean/Dsig/Emit/Dcbor.lean f3d0a023acdaa8e66b1ad5f510cb256c86c23903
+% source dsig-v2/lean/Dsig/Emit/DcborEmit.lean 67c198d2ca90319eb9b5a36fbb4467358a464ff8
+% source dsig-v2/lean/Dsig/Emit/MlDsa/Bits.lean 4ba13e501f9ca58b44d2b0a1dd2645e9c725d33f
+% source dsig-v2/lean/Dsig/Emit/MlDsa/KeccakBits.lean f51d5b349e0f199b83f2165eefc315d02913930c
+% source dsig-v2/lean/Dsig/Emit/MlDsa/Spec.lean 775142966fee9c4d0caf01e02bbfebd33360f244
+% source dsig-v2/lean/Dsig/Emit/Pass.lean a4c0f8eaba2a3530a27c2bbffb1eeea6ac033574
+% source dsig-v2/lean/Dsig/Emit/RealCryptoDescriptors.lean 0759ab418a828efa3d103db5a4ee177a01339c6e
+% source dsig-v2/lean/Dsig/Emit/TurboShake.lean 149c2601430088ddbf5fd15d95160280e0e195da
+% source dsig-v2/lean/Dsig/Ir/IntReflect.lean 0fe756ba363096ea4c14be2421a0725d8f415be7
+% source dsig-v2/lean/Dsig/Ir/LogUpBridge.lean 4d0bf4a53c530b073f4909494a92bec6a88af841
+% source dsig-v2/lean/Dsig/Ir/UnifiedSatAndDcbor.lean 54e5f7e6808ef9fb50d8e4ef4d234e71ad4b9435
+% source dsig-v2/lean/Dsig/Piop/Core.lean 30be15a55843d6cf3021c14876b7710843e572bd
+% source dsig-v2/lean/Dsig/Piop/LinearCapabilityChannel.lean be8dd7613659be7523dac7759de6fd0b9d652eaf
+% source dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean 992b40d738ab6d9183e54aa9be3f80ca62a7c79b
+% source dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean 997c5933d05e8f9095d982ee7f3e4f92ff1e4a0f
+% source dsig-v2/lean/Dsig/Piop/PointerLinkMirror.lean bf35256fbae2a17de17229ad53a4d63fdda9160a
+% source dsig-v2/lean/Dsig/Piop/PointerLinkParts.lean 7c3922c1608b8cda0d5388487c5e7a8d82db3564
+% source dsig-v2/lean/Dsig/Piop/PointerLinkRows.lean 53bccacac8372e89aff2dcc2358cf431e5b14e08
+% source dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean 4d1b240bc0a5bbf7781e55a503ca3f8117770b0b
+% source dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean de45d1db34b1ae9fdedfc87a0f0ed6a0df011238
+% source dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean 9555de9ed7146cccc397332da79f7b14ae867a49
+% source dsig-v2/lean/Dsig/Piop/Twist.lean 459106155189f615ea56037141d97c309aaa6ef0
+% source dsig-v2/lean/Dsig/Piop/TwistChar2.lean 52a8f155445e36d41afe6f6d26d7eea33bc59d3d
+% source dsig-v2/lean/Dsig/Piop/TwistClosedForms.lean 1a7da0226fa674ed6db54b011588a388f153e452
+% source dsig-v2/lean/Dsig/Piop/TwistCycle.lean 80ff27056361f602f3c0423a663e1a57f50f292b
+% source dsig-v2/lean/Dsig/Piop/TwistEndToEnd.lean ecd3df8b3e567c74e64223e5d970a145e55d2a4c
+% source dsig-v2/lean/Dsig/Piop/TwistEndToEndBinExt.lean 758ac530b56212188eff8f993294233b5ffff1b5
+% source dsig-v2/lean/Dsig/Piop/TwistEndToEndChar2.lean d95cb0fcf28b43888c59fc1f29b94f3facd51539
+% source dsig-v2/lean/Dsig/Piop/TwistFirstCycle.lean e287b9be7ee237a78a0b26237f3eee591611c636
+% source dsig-v2/lean/Dsig/Piop/TwistInterp.lean f304cee8822174ccebb5ae7dd68c3c6f545a4548
+% source dsig-v2/lean/Dsig/Piop/TwistMleAlgebra.lean f5687948230038a1a582fd071c31763e6fddf4eb
+% source dsig-v2/lean/Dsig/Piop/TwistMultilinear.lean ac6ac33d326d230335964a1de531411070eb0bb4
+% source dsig-v2/lean/Dsig/Piop/TwistNodes.lean 50e2b26033c0c3c6fef49cdbd2b73ff6908e7f33
+% source dsig-v2/lean/Dsig/Piop/TwistOneBit.lean b6cd62540837d2d5edb1df5cdfade7510acc1ae5
+% source dsig-v2/lean/Dsig/Piop/TwistPorts.lean 8fe9d9772ee32755c4a2e752c65ad38cd341aea6
+% source dsig-v2/lean/Dsig/Piop/TwistSharedAlg.lean d6dbfdfae2b00e35b5b16c51276c6f5473c3d428
+% source dsig-v2/lean/Dsig/Piop/TwistSumcheck.lean 1fa0544ed9e4746d9fb8c3444f443b4d9770a7c4
+% source dsig-v2/lean/Dsig/Piop/TwistWideDefects.lean 20bee5ebad032490b7e01beb9297c8010eac9704
+% source dsig-v2/lean/Dsig/Piop/TwistWideTerms.lean e3f818d1f8a9c6c0526273a1c80e5a687bcbe77e
+% source dsig-v2/lean/Dsig/Piop/TwistZeroCheck.lean f43f2189acf0315db55caa29a6aed9bc9f436e12
+% source dsig-v2/lean/Dsig/Sidecar/Prime.lean b11f0ca8160a48157fab3316f56114d59d4500b8
+% source dsig-v2/lean/Dsig/Spine/Batch.lean 3869d8fc40911fe9d5d854620b622dc82e0f848a
+% source dsig-v2/lean/Dsig/Spine/ClaimBatch.lean 4f3732db4404f4c64a4afd63207ef7be2df2e023
+% source dsig-v2/lean/Dsig/Spine/HonestRounds.lean 826ff8c34864613c8c2a6863301cb98de2a6d46d
+% source dsig-v2/lean/Dsig/Spine/IntMulExponent.lean f1d1d651de29940d93380083f41ced70b76d5dc3
+% source dsig-v2/lean/Dsig/Spine/IntMulOrder.lean 8fc7945368cffcc00e26ad829b6c2ddc8948208a
+% source dsig-v2/lean/Dsig/Spine/IntMulOrder192.lean 21b58a442d0d86543e08ec18135a91d21108845d
+% source dsig-v2/lean/Dsig/Spine/LinearBatch.lean 447c25628bd7053ca2b282e7c65d911c3cb5a5a6
+% source dsig-v2/lean/Dsig/Spine/Tiling.lean e5f12b7db295c47a922a16f10d83f647f096538f
+% source dsig-v2/lean/Dsig/Tactics.lean 5306eae7ecb07f9d94fb44751ebacacbd791fb35
+% source dsig-v2/lean/Dsig/Tactics/AxiomAudit.lean 7d3036432fb5a8b8cc634aa57b08bcd677f2d0f7
+% source dsig-v2/lean/Dsig/Tactics/FieldAlg.lean 7a7d7df20b6766d47321a71bf8ae11c9f80850f5
+% source dsig-v2/lean/Dsig/Tactics/KernelDecide.lean 56c1e37f28445220a334431e177e32d402d206f7
+% source dsig-v2/lean/Dsig/Tactics/SoundnessBound.lean 91526b028dd6d4fdff0ee5d9caf0b55a125d4a67
+% source dsig-v2/lean/Dsig/Tactics/StdAxioms.lean 128e2dc093f99f1b1c95b46a8b657dbfaa003c89
+% source dsig-v2/lean/Dsig/Tooth.lean 6f85262152f5469d03f3aeb389882e86118ff17d
+% source panzk/lean/PanZk/Compile/Correct.lean 4286c39cbcb562cc5679d29c266b768d576d95cb
+% source panzk/lean/PanZk/Compile/CrepSem.lean da1e39d65df5a613812f61742aaa2fd256c7abf3
+% source panzk/lean/PanZk/Compile/Frag.lean b9f411c31af03a94be6acdd34c20f34714bb5bf0
+% source panzk/lean/PanZk/Compile/FragSem.lean 29f43dc17b8e75df5a5246b9b6dee7ebd0a8475c
+% source panzk/lean/PanZk/Compile/FragmentSim.lean e9de93473bed07d177a2651465b30f4d7564393e
+% source panzk/lean/PanZk/Compile/ToRegion.lean 76382ebf63ed899ee13f96ec911720dde891e9b9
+% source panzk/lean/PanZk/HolMeta/Deriv.lean 989757e22cd6e680af79cb8bcffd0348651d78e5
+% source panzk/lean/PanZk/HolMeta/Sem.lean 7064255d2faf51e0dd3b710144f2799c726b0765
+% source panzk/lean/PanZk/HolMeta/Subst.lean 7dc4b053461305e799bf794387c0b1fc645842b2
+% source panzk/lean/PanZk/HolMeta/TypeDef.lean 2ee59af60cdb116ec5184cab8b037a5ff11a706a
+% source panzk/lean/PanZk/OpenTheory/Check.lean b97f48f3929c2bf42f08e84abfc3ced7764bfc67
+% source panzk/lean/PanZk/Pancake/Codec.lean 61320de91c5c509f8d7660b7927ea752f321bace
+% source panzk/lean/PanZk/Pancake/Crep.lean cac0b63171cee944a41d53f29089439ad81a6f1d
+% source panzk/lean/PanZk/Pancake/Machine.lean d621d147597bc6a3755354d7298c4d50b91ec042
+% source panzk/lean/PanZk/Pancake/Sexp.lean d12f88a57523c51c54fedfdb11df797122f9b1c4
+% source panzk/lean/PanZk/Pancake/Syntax.lean adabc342194e80ea4bfd8c17eb76a0b1ca559c74
+% source panzk/lean/PanZk/Pancake/Vector.lean 67f1a046219e9eded0cfa5ef75a555edb4d5d220
+% source panzk/lean/PanZk/ZkHol/Arena.lean 9b46fb015f926aa23b40c6549d23354feea7c32f
+% source panzk/lean/PanZk/ZkHol/RuleCheck.lean 5972a8c21389f2c26a2e8c481222cf297deecb35
+% source panzk/lean/PanZk/ZkHol/Soundness.lean 8da45864e8618296cf8ce4ad1a5541e6250c8839
+% source panzk/lean/PanZk/ZkHol/SubstMemo.lean 3798ff1f905d33c02d6b67c5cdac8b540aff476d
+% source panzk/lean/PanZk/ZkLean/CertScaffolding.lean 34bcd508d8ee738908b80759111f640cd7cd4b4a
+% source panzk/lean/PanZk/ZkLean/ClosureNbeAndPropErasure.lean e2db2d11a59ebd1d6ac770902274a97a1a8d143a
+% source panzk/lean/PanZk/ZkLean/ConvCert.lean 949b27542dc5f0eeb5bccda7d834c4695ed55eab
+% source panzk/lean/PanZk/ZkLean/ExprFast.lean 0e50649723370dfcc4ad948716546ead59be2944
+% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean d268e8a1290fedbc760f5889c3cb43a260efb083
+% source panzk/lean/PanZk/ZkLean/InductiveKernelCheck.lean b25697ca1f744fa5b0d2c5b167d9fd1fb28f279b
+% source panzk/lean/PanZk/ZkLean/InductiveSynth.lean 018ca83c4a9a01cb63f2eb293f9ef5a489be21bb
+% source panzk/lean/PanZk/ZkLean/KernelConsistency.lean 614c17c857e3d32583639c85a450cfff478505a7
+% source panzk/lean/PanZk/ZkLean/KernelConsistencyBook.lean 787cefc1af17ca5da22676f9259032447988c471
+% source panzk/lean/PanZk/ZkLean/KernelData.lean 708089716b653fef13142e951ca8563ec0b381b7
+% source panzk/lean/PanZk/ZkLean/KernelEntries.lean 462f32ded9b62599111fe6aa94f257b826330b9b
+% source panzk/lean/PanZk/ZkLean/KernelFixture.lean 824e6fd96e5c719b23214abb1e2558fe78d2db0b
+% source panzk/lean/PanZk/ZkLean/KernelFixtureModel.lean 697efffd7f16780efc96dbd7eaa5b82c61bc1541
+% source panzk/lean/PanZk/ZkLean/KernelGrammar.lean a004f8b28ea14207195b886d78a96350a7166aee
+% source panzk/lean/PanZk/ZkLean/KernelLow.lean fd5fc05f64127cd35f14bb85b3a668bea6db5eb4
+% source panzk/lean/PanZk/ZkLean/KernelModel.lean 19503b7e07b1541c14082c5d76c6cb68f0f7449a
+% source panzk/lean/PanZk/ZkLean/KernelPrelude.lean cc1b7ae17b968525e80ca261c8d6116edbf75fdf
+% source panzk/lean/PanZk/ZkLean/KernelPreludeConsistency.lean d96a58bca62f39f020147758fd71c8dcdda3517e
+% source panzk/lean/PanZk/ZkLean/KernelPreludeLogic.lean 1fe3eaea91ede5c016df63521b5d0d56e86ccd5d
+% source panzk/lean/PanZk/ZkLean/KernelPreludeModel.lean 4c5c3a5931a101844746058dfaf102e62f54312e
+% source panzk/lean/PanZk/ZkLean/KernelPreludeValues.lean 3a1ec790c47cbeb8726bd7a1ffccf683b21178dc
+% source panzk/lean/PanZk/ZkLean/KernelReps.lean e3f8a250273ce210f75130c5366158a5bf2afea1
+% source panzk/lean/PanZk/ZkLean/KernelSets.lean 6a57b0c0378e70560d57aac5a189e271adcbb2b6
+% source panzk/lean/PanZk/ZkLean/KernelSorts.lean ad28062f4f475082cfd3bf310246ece732673566
+% source panzk/lean/PanZk/ZkLean/KernelSortsCert.lean 310ef948e40e444e5cee95d1e499c1fc83bddb80
+% source panzk/lean/PanZk/ZkLean/KernelSound.lean 5cee8bce404ff0ae394b31556be399adece047de
+% source panzk/lean/PanZk/ZkLean/LevelNorm.lean 429c732db6faec22d2c650def97b3d6f0a488094
+% source panzk/lean/PanZk/ZkLean/NextSizeUpgrade.lean a683c19deaa2cc40a7dd726cc47eb2f06822c8ac
+% source panzk/lean/PanZk/ZkLean/PaymentGoal.lean dddaf985a40abef7e268cc1cd1b647b3f7a8eefb
+% source panzk/lean/PanZk/ZkLean/PaymentMeaning.lean ccc898a032a3625c66723ac0ea32cb93871e1563
+% source panzk/lean/PanZk/ZkLean/ProofCompiler.lean de8e7bf7f3258605ce1dbb7cb80694a74eb8e3a5
+% source panzk/lean/PanZk/ZkLean/ProofDag.lean ab9a61f90d201335cd1d692f7203efd64f368c6d
+% source panzk/lean/PanZk/ZkLean/RawConv.lean 42a1fcc45d026e85f11f0e924a10b542329b2e77
+% source panzk/lean/PanZk/ZkLean/SemVmBook.lean 06a66636d2fdedaef9b6ee09dfb87395b342c1d5
+% source panzk/lean/PanZk/ZkLean/SemVmBookSoundBase.lean f3e010a255c82c93c36c1a52efb4154dbead1e9a
+% source panzk/lean/PanZk/ZkLean/SemVmBookTraps.lean 3c19c8ccd82b96edad99b5dc6fbbdb663ab8e63d
+% source panzk/lean/PanZk/ZkLean/ShardedProof.lean 0e72d8f2a86770a575432cd413a0ac19b550cae5
+% source panzk/lean/PanZk/ZkLean/Syntax.lean 4d93a0eb539ecf466559206347a4c57ca8315232
+% source panzk/lean/PanZk/ZkLean/Teeth.lean b25c4874c4246d0d2da1e1d8414a7766bdedc152
+% source panzk/lean/PanZk/ZkLean/TypeCheckCert.lean 2ae8025184b0078a951c6c5c1f0a055461494bd5
+% source panzk/lean/PanZk/ZkLean/UpgradeFloor.lean 299c6d32eb7b43e7d9685f26131df24dd259c75e
+% source panzk/lean/PanZk/ZkLean/UpgradePolicyProgram.lean c729eac568b46ea091b2f1681b61af42a3822190
+% source panzk/lean/PanZk/ZkLean/VaultFloor.lean b6fc9360265845fcc77e3d7c15ecc7bae3b482cb
+% source panzk/lean/PanZk/ZkLean/VkRefinement.lean cf364ae4700ee6bf5ff00338f3aa6e3b47882564
+% source panzk/lean/PanZk/ZkLean/ZkHolBookSoundContracts.lean b7ca271bcd8503e97fad5634a05bb00eabf6c5f2
+% source panzk/lean/PanZk/ZkLean/ZkHolBookSoundSem.lean 8729d9395fdaac5dff021fce1609c5cbd1a9759f
+% source panzk/lean/PanZk/ZkLean/ZkHolRegionsCore.lean 7d117ffeb836b7c3b504346352b3b1c3fc59d8fa
+% source panzk/lean/PanZk/ZkLean/ZkLeanCheckTableSound.lean 005f60945c3306b1368ad2d5c4647d646e92de87
+% source panzk/lean/PanZk/ZkLean/ZkLeanCiteSem.lean da59917ab7a6dee5b169acf231927b618c2ecaf0
+% source panzk/lean/PanZk/ZkLean/ZkLeanContext.lean af56841f6491dfd997a5c360a4b16a953804022b
+% source panzk/lean/PanZk/ZkLean/ZkLeanDefeqSound.lean 9530eceaeddcc09f1210552a20a0458e44693247
+% source panzk/lean/PanZk/ZkLean/ZkLeanEntryBoundary.lean 06f620432e90b323557218f42523198f04cc4fdf
+% source panzk/lean/PanZk/ZkLean/ZkLeanEnv.lean e890c77e866978af7d6afd63365520accdf47b20
+% source panzk/lean/PanZk/ZkLean/ZkLeanExprTable.lean 6ebf6e1200a2102f6856d65dc631421d391cd64e
+% source panzk/lean/PanZk/ZkLean/ZkLeanFacts.lean 1d534605e9a8d844ba6741974f2358da6c6613ef
+% source panzk/lean/PanZk/ZkLean/ZkLeanHashOf.lean 55688382ccee48708786b1e28f44a0ad9dd11e33
+% source panzk/lean/PanZk/ZkLean/ZkLeanKernelRefine.lean 0fbb584478cfaacb2cdc5f89580230b31552af83
+% source panzk/lean/PanZk/ZkLean/ZkLeanLinksWF.lean b25db10a310d9725d5fa1264128e24abb51d5937
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsBus.lean 3cf4649829b4be99d235d968106f11321a576ea5
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsCite.lean 0ee2b0c1c6627c1584a818d191883acd79c32f09
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsExpr.lean 61a64b544e24c8995c1fe3d33b23bb7a37300bcd
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsLevel.lean 831559c7c0a968280c127e415b36c93f4757c419
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsLookup.lean da8251b78a330a96a494209d8643271de260255e
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsMerkle.lean 7cd5d67cb1578d6f8764a869e12f5a518bc35e70
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsNat.lean f9116488c7bf1df13d0e017d358b224330eb3483
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsReflect.lean bd588a26f58c61d6e85632228e3fd96f6d527a1e
+% source panzk/lean/PanZk/ZkLean/ZkLeanRegionsRoot.lean 628bf10834630216d7f5bf4e9b2d1e4c4258f167
+% source panzk/lean/PanZk/ZkLean/ZkLeanRun.lean ad30d8e9cf7945049c74a933eb8d9a8711e67088
+% source panzk/lean/PanZk/ZkLean/ZkLeanStructuralSound.lean 6a9ee2f73f03d1e1c331e98d0c40c7b03e9a8ba2
+% source panzk/lean/PanZk/ZkLean/ZkLeanTables.lean 6377f09194ad38b4081f35dde452d53ce3b743f9
+% source panzk/lean/PanZk/ZkLean/ZkLeanTablesOk.lean f4aa7c7c4b5c08b3c7f148f25512cee9059adf33
+% source panzk/lean/PanZk/ZkLean/ZkLeanTraceReceiver.lean dc8cbec9786c78e734ee1b3c65a2a781e171584b
+% source panzk/lean/PanZk/ZkLean/ZkLeanTraceSound.lean 0711a1e933f6317327fc7273916c5cfad1d7e79d
+% source panzk/lean/PanZk/ZkLean/ZkLeanWholeBook.lean 2052ba986278ee0285b03627526162163f74a078
+% source panzk/lean/PanZk/Zkvm/ActivationChannel.lean 28d8677407da1a1b5bcacf72ab1fbb35fed059a2
+% source panzk/lean/PanZk/Zkvm/BinExtRecursion.lean 3b8933f981d15237cfa24a395e2f8e6ecbe5aefe
+% source panzk/lean/PanZk/Zkvm/BinExtVole.lean 70f0a659d65ec3f19c7fdca6a0ffe64e8eb634c6
+% source panzk/lean/PanZk/Zkvm/BinaryCircuit.lean db8b0fb328dd09127b21077f11939bd70f6bfbe8
+% source panzk/lean/PanZk/Zkvm/BinaryCompile.lean ca9cdf0bf2d0c59d8d4e250aa436f949ee22888d
+% source panzk/lean/PanZk/Zkvm/ExecLookup.lean 2358d8d4f4801e5adc82462d8b945028955fae9a
+% source panzk/lean/PanZk/Zkvm/PortChecks.lean 9e08a7baa31b5b9d162c8f2ad7f5e23e4fcbb79b
+% source panzk/lean/PanZk/Zkvm/SemBookLookFree.lean f7e6674dbbdb5f882788e56ad204a8be87343f4a
+% source panzk/lean/PanZk/Zkvm/SemBookWP.lean 558bc51ddc715783f0d83a0b486f27f3b4c7e45f
+% source panzk/lean/PanZk/Zkvm/SemDsl.lean e2b54a8c81a35057f65ed905162ea8fa1c7e773e
+% source panzk/lean/PanZk/Zkvm/SemVmBookDigest.lean 128dd540911e4b0dfead1187f8d9e8e937b80564
+% source panzk/lean/PanZk/Zkvm/SemVmLinkChecks.lean 001500d2064cc03e615c6c015abe2929c1888459
+% source panzk/lean/PanZk/Zkvm/SemVmLinks.lean d1a5b7847f82dff987ba966cbdd519da429a8e79
+% source panzk/lean/PanZk/Zkvm/SemVmLinksPlain.lean 9fb1dfe2296d57bf15a56b88b99669b1a45b406a
+% source panzk/lean/PanZk/Zkvm/SemVmRefine.lean c84a65fc84280675ba31a6921bf98097f1d35600
+% source panzk/lean/PanZk/Zkvm/SemVmRefineCanaries.lean 0a0e4431f7a8b516558d5a21ca1c2db01b7ea77b
+% source panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean ea06d62b78417ecf8876e8d9468aecee8bcfa56a
+% source panzk/lean/PanZk/Zkvm/SemVmState.lean 35f6d8f623b8b316e9ee730e5857a5004d67d95c
+% source panzk/lean/PanZk/Zkvm/Sha256XorAnd.lean 792561255f2011fabbd50abc06210711beb87dc6
+% source panzk/lean/PanZk/Zkvm/VoleQs.lean b052e51ad422babadcb46a47150288e42beec90d
+% source panzk/lean/PanZk/Zkvm/WordCompile.lean 858d6d8a89a12f0bbe65ffa8a795d59865301843
+% source panzk/lean/PanZk/Zkvm/WordFuse.lean 0768e27a01a650095a248c64b309364de2f9dfcc
+% source panzk/lean/PanZk/Zkvm/XorAnd.lean 95da6e3dab019c5f6db299dc5417be220e068c2b
+% theorem CertSound PanZk.ZkLean.ConvCert PanZk.ZkLean.checkTy_sound [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanCertSound}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}checkTy\_sound\ (T\ :\ TCtx)\ (\ensuremath{\Gamma}\ :\ LCtx)\\
+\ \ (c\ :\ TyCert)\ (e\ A\ :\ Expr)\ :\\
+\ \ checkTy\ T\ \ensuremath{\Gamma}\ c\ =\ some\ (e,\ A)\ \ensuremath{\to}\ HasType\ T\ \ensuremath{\Gamma}\ e\ A
+\end{leanbox}}
+% theorem CertComplete PanZk.ZkLean.CertScaffolding PanZk.ZkLean.ProofCompiler.hasType_iff_exists_tyCert [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanCertComplete}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ProofCompiler.\allowbreak{}hasType\_iff\_exists\_tyCert\\
+\ \ (env\ :\ TCtx)\ (\ensuremath{\Gamma}\ :\ LCtx)\ (e\ A\ :\ Expr)\ :\\
+\ \ HasType\ env\ \ensuremath{\Gamma}\ e\ A\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ensuremath{\exists}\ c,\ checkTy\ env\ \ensuremath{\Gamma}\ c\ =\ some\ (e,\ A)
+\end{leanbox}}
+% theorem CompileCost PanZk.ZkLean.ProofCompiler PanZk.ZkLean.ProofCompiler.compileTyCertWith_cost_le [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanCompileCost}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ProofCompiler.\allowbreak{}compileTyCertWith\_cost\_le\\
+\ \ (env\ :\ TCtx)\ (cuts\ :\ ReflectionCutTable\ env)\\
+\ \ (c\ :\ TyCert)\ (pf\ T\ :\ Expr)\\
+\ \ (hc\ :\ checkTy\ env\ []\ c\ =\ some\ (pf,\ T))\ :\\
+\ \ compiledCertCost\ (compileTyCertWith\ env\ cuts\ c\ T)\ \ensuremath{\le}\\
+\ \ \ \ tyCertCost\ c
+\end{leanbox}}
+% theorem Receiver PanZk.ZkLean.HolographicEnv PanZk.ZkLean.HolographicEnv.receiver_sound [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanReceiver}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}HolographicEnv.\allowbreak{}receiver\_sound\\
+\ \ \{H\ :\ Sponge64\}\ \{mem\ :\ Heap\}\ \{rec\ :\ SRec\}\\
+\ \ (hsem\ :\ BookSem\ zkLeanSemBook\ mem\ (SemSponge\ H)\ rec)\\
+\ \ (hentry\ :\ rec.\allowbreak{}region\ =\ 0\#64)\\
+\ \ (hok\ :\ rec.\allowbreak{}status\ =\ 0\#64)\ (env\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ :\ Env)\\
+\ \ (entries\ :\ List\ EnvEntry)\\
+\ \ (hE\ :\ entriesOk\ env\ entries\ =\ true)\ (goal\ :\ Expr)\\
+\ \ (hb\ :\ exprBounded64\ goal)\\
+\ \ (hS\ :\\
+\ \ \ \ readHash4\ mem\ rec.\allowbreak{}ret\ =\\
+\ \ \ \ \ \ settledRoot\ H\ (holographicEnvRoot\ H\ env\ensuremath{{}_0}\ entries)\\
+\ \ \ \ \ \ \ \ (tableDepth\ entries.\allowbreak{}length)\\
+\ \ \ \ \ \ \ \ (holographicGoalHash\ H\ env\ensuremath{{}_1}\ goal)\ rec.\allowbreak{}arg1)\ :\\
+\ \ \ensuremath{\exists}\ blocks,\\
+\ \ \ \ (\ensuremath{\forall}\ (x\ :\ Block64),\\
+\ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ TraceQueriedSponge\ zkLeanSemBook\ mem\ H\ x\\
+\ \ \ \ \ \ \ \ \ \ \ \ rec)\ \ensuremath{\land}\\
+\ \ \ \ \ \ ((HashEvent\ H\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ statementBlocks\ H\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ entries\ goal\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ rec.\allowbreak{}arg1)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ pf,\\
+\ \ \ \ \ \ \ \ \ \ LowTyped\ \{\ env\ :=\ env,\ lps\ :=\ []\ \}\ []\ pf\\
+\ \ \ \ \ \ \ \ \ \ \ \ goal)
+\end{leanbox}}
+% theorem Table PanZk.ZkLean.HolographicEnv PanZk.ZkLean.HolographicEnv.envTable_opens_iff [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTable}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}HolographicEnv.\allowbreak{}envTable\_opens\_iff\\
+\ \ \{H\ :\ Sponge64\}\ \{Q\ :\ Block64\ \ensuremath{\to}\ Prop\}\\
+\ \ (hH\ :\ SpongeInjOn\ H\ Q)\ (hZ\ :\ \ensuremath{\neg}ZeroPreimageAmong\ H\ Q)\\
+\ \ (env\ensuremath{{}_0}\ :\ Env)\ \{entries\ :\ List\ EnvEntry\}\ \{d\ :\ Nat\}\\
+\ \ (hd\ :\ entries.\allowbreak{}length\ \ensuremath{\le}\ 2\ \textasciicircum{}\ d)\ (count\ :\ BitVec\ 64)\\
+\ \ (hQ\ :\\
+\ \ \ \ \ensuremath{\forall}\ (b\ :\ Block64),\\
+\ \ \ \ \ \ b\ \ensuremath{\in}\ envStatementBlocks\ H\ env\ensuremath{{}_0}\ d\ entries\ count\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Q\ b)\\
+\ \ \{x\ :\ Block64\}\ (hx\ :\ Q\ x)\ :\\
+\ \ Opens\ H\ Q\ d\ (envStatementTree\ H\ env\ensuremath{{}_0}\ d\ entries).\allowbreak{}root\\
+\ \ \ \ \ \ x\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ensuremath{\exists}\ en,\\
+\ \ \ \ \ \ en\ \ensuremath{\in}\ entries\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ EnvEntry.\allowbreak{}block\ H\ (EnvEntry.\allowbreak{}canon\ H\ env\ensuremath{{}_0}\ en)\ =\\
+\ \ \ \ \ \ \ \ \ \ some\ x
+\end{leanbox}}
+% theorem Core PanZk.ZkLean.ZkLeanEntryBoundary PanZk.ZkLean.EntryBoundary.entry_run_core [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanCore}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}EntryBoundary.\allowbreak{}entry\_run\_core\\
+\ \ \{heap\ :\ BitVec\ 64\ \ensuremath{\to}\ BitVec\ 64\ \ensuremath{\times}\ BitVec\ 64\}\\
+\ \ \{sponge\ :\ List\ (BitVec\ 64)\ \ensuremath{\to}\ Prop\}\ \{r\ :\ SRec\}\\
+\ \ (h\ :\ BookSem\ zkLeanSemBook\ heap\ sponge\ r)\\
+\ \ (he\ :\ r.\allowbreak{}region\ =\ 0\#64\ \ensuremath{\lor}\ r.\allowbreak{}region\ =\ 15\#64)\ :\\
+\ \ BookSem\ coreBook\ heap\ sponge\ r
+\end{leanbox}}
+% theorem CoreRegion PanZk.ZkLean.ZkLeanEntryBoundary PanZk.ZkLean.EntryBoundary.coreBook_region [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanCoreRegion}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}EntryBoundary.\allowbreak{}coreBook\_region\\
+\ \ \{heap\ :\ BitVec\ 64\ \ensuremath{\to}\ BitVec\ 64\ \ensuremath{\times}\ BitVec\ 64\}\\
+\ \ \{sponge\ :\ List\ (BitVec\ 64)\ \ensuremath{\to}\ Prop\}\ \{r\ :\ SRec\}\\
+\ \ (h\ :\ BookSem\ coreBook\ heap\ sponge\ r)\ :\\
+\ \ r.\allowbreak{}region\ \ensuremath{\in}\ coreRegions
+\end{leanbox}}
+% theorem Trace PanZk.ZkLean.ZkLeanTraceReceiver PanZk.ZkLean.TraceReceiver.trace_receiver_sound [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTrace}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}TraceReceiver.\allowbreak{}trace\_receiver\_sound\\
+\ \ \{R\ :\ Type\}\ [LawfulIntegralDomain\ R]\ [DecidableEq\ R]\\
+\ \ (S\ :\ List\ R)\ (hS\ :\ S.\allowbreak{}Nodup)\ (T\ :\ Trace)\\
+\ \ (hSat\ :\\
+\ \ \ \ \ensuremath{\forall}\ (l\ :\ SemSrc\ \ensuremath{\times}\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ l\ \ensuremath{\in}\ tableLanes\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ l.\allowbreak{}fst\ \ensuremath{\in}\ zkLeanSemBook.\allowbreak{}srcs\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ (SemReg.\allowbreak{}compile\ l.\allowbreak{}fst).\allowbreak{}circuit.\allowbreak{}Sat\ l.\allowbreak{}snd\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (SemReg.\allowbreak{}compile\ l.\allowbreak{}fst).\allowbreak{}FieldSat\ l.\allowbreak{}snd)\\
+\ \ (rounds\ :\ Nat)\ (dom\ :\ UInt8)\\
+\ \ (hTab\ :\\
+\ \ \ \ \ensuremath{\forall}\ (j\ :\ Nat),\\
+\ \ \ \ \ \ j\ \ensuremath{<}\ 2\ \textasciicircum{}\ T.\allowbreak{}spongeLg\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ v,\\
+\ \ \ \ \ \ \ \ \ \ (keccakSponge64Circuit\ rounds\ dom).\allowbreak{}Sat\ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ spongeRec\ T\ j\ =\ spongeRecOf\ rounds\ v)\\
+\ \ (hComp\ :\\
+\ \ \ \ \ensuremath{\forall}\ (t\ :\ SemSrc\ \ensuremath{\times}\ List\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ t\ \ensuremath{\in}\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (p\ :\ Port),\\
+\ \ \ \ \ \ \ \ \ \ p\ \ensuremath{\in}\ (SemReg.\allowbreak{}compile\ t.\allowbreak{}fst).\allowbreak{}alignedPorts\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}isPerm\ p\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ t.\allowbreak{}snd.\allowbreak{}length\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ v,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (keccakSponge64Circuit\ rounds\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ dom).\allowbreak{}Sat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ compRec\ T\ t.\allowbreak{}fst\ p\ i\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ spongeRecOf\ rounds\ v)\\
+\ \ (hPerm\ :\\
+\ \ \ \ \ensuremath{\forall}\ (t\ :\ SemSrc\ \ensuremath{\times}\ List\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ t\ \ensuremath{\in}\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (p\ :\ Port),\\
+\ \ \ \ \ \ \ \ \ \ p\ \ensuremath{\in}\ (SemReg.\allowbreak{}compile\ t.\allowbreak{}fst).\allowbreak{}alignedPorts\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ isPerm\ p\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (w\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ w\ \ensuremath{\in}\ t.\allowbreak{}snd\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ PermReal\ rounds\ (List.\allowbreak{}map\ w\ p.\allowbreak{}vals))\\
+\ \ (hEn\ :\ T.\allowbreak{}entry\ entryWEn\ =\ BitVec.\allowbreak{}allOnes\ 64)\\
+\ \ (hCopy\ :\ T.\allowbreak{}RootCopy\ entryRecord)\ (e\ :\ SRec)\\
+\ \ (he\ :\ e\ =\ recOfVals\ (List.\allowbreak{}map\ T.\allowbreak{}entry\ entryRecord))\\
+\ \ (hregion\ :\ e.\allowbreak{}region\ =\ 0\#64)\ (hok\ :\ e.\allowbreak{}status\ =\ 0\#64)\\
+\ \ (env\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ :\ Env)\ (entries\ :\ List\ EnvEntry)\\
+\ \ (hE\ :\ entriesOk\ env\ entries\ =\ true)\ (goal\ :\ Expr)\\
+\ \ (hb\ :\ exprBounded64\ goal)\\
+\ \ (hRoot\ :\\
+\ \ \ \ readHash4\ (heapOf\ T.\allowbreak{}arena)\ e.\allowbreak{}ret\ =\\
+\ \ \ \ \ \ settledRoot\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ (holographicEnvRoot\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_0}\ entries)\\
+\ \ \ \ \ \ \ \ (tableDepth\ entries.\allowbreak{}length)\\
+\ \ \ \ \ \ \ \ (holographicGoalHash\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_1}\ goal)\\
+\ \ \ \ \ \ \ \ e.\allowbreak{}arg1)\ :\\
+\ \ (\ensuremath{\exists}\ pf,\\
+\ \ \ \ \ \ LowTyped\ \{\ env\ :=\ env,\ lps\ :=\ []\ \}\ []\ pf\ goal)\ \ensuremath{\lor}\\
+\ \ \ \ (\ensuremath{\exists}\ blocks,\\
+\ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (x\ :\ Block64),\\
+\ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ TraceQueriedSponge\ zkLeanSemBook\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (heapOf\ T.\allowbreak{}arena)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (realSponge\ rounds\ dom)\ x\ e)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ HashEvent\ (realSponge\ rounds\ dom)\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ statementBlocks\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ entries\ goal\ e.\allowbreak{}arg1)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ensuremath{\exists}\ c,\ c\ \ensuremath{\in}\ T.\allowbreak{}checks\ zkLeanSemBook\ \ensuremath{\land}\ c.\allowbreak{}Small\ S
+\end{leanbox}}
+% theorem EqSound PanZk.ZkLean.KernelSound PanZk.ZkLean.KernelModel.eqIn_sound [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanEqSound}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelModel.\allowbreak{}eqIn\_sound.\allowbreak{}\{w\}\ \{N\ :\ Nat\}\\
+\ \ \{M\ :\ SetModel\ N\}\ \{env\ :\ Env\}\ (E\ :\ EnvModel\ M\ env)\\
+\ \ \{S\ :\ Level\ \ensuremath{\to}\ Prop\}\ \{lps\ :\ List\ Nat\}\ \{\ensuremath{\ell}\ :\ Nat\ \ensuremath{\to}\ Nat\}\\
+\ \ (hS\ :\ \ensuremath{\forall}\ (u\ :\ Level),\ S\ u\ \ensuremath{\to}\ Level.\allowbreak{}eval\ \ensuremath{\ell}\ u\ \ensuremath{<}\ N)\\
+\ \ \{\ensuremath{\Gamma}\ :\ LCtx\}\ \{a\ b\ A\ :\ Expr\}\\
+\ \ (h\ :\ EqIn\ S\ \{\ env\ :=\ env,\ lps\ :=\ lps\ \}\ \ensuremath{\Gamma}\ a\ b\ A)\ :\\
+\ \ Valid\ E.\allowbreak{}C\ \ensuremath{\ell}\ \ensuremath{\Gamma}\ a\ b\ A
+\end{leanbox}}
+% theorem DenUnique PanZk.ZkLean.KernelModel PanZk.ZkLean.KernelModel.den_unique [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanDenUnique}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelModel.\allowbreak{}den\_unique.\allowbreak{}\{w\}\ \{N\ :\ Nat\}\\
+\ \ \{M\ :\ SetModel\ N\}\ \{C\ :\ Vals\ M\}\ \{\ensuremath{\ell}\ :\ Nat\ \ensuremath{\to}\ Nat\}\\
+\ \ \{\ensuremath{\rho}\ :\ Nat\ \ensuremath{\to}\ Pt\ M\}\ \{e\ :\ Expr\}\ \{\ensuremath{\sigma}\ :\ List\ (Pt\ M)\}\\
+\ \ \{v\ v\textquotesingle{}\ T\ :\ M.\allowbreak{}V\}\ (h\ :\ Den\ M\ C\ \ensuremath{\ell}\ \ensuremath{\rho}\ e\ \ensuremath{\sigma}\ v\ T)\\
+\ \ (h\textquotesingle{}\ :\ Den\ M\ C\ \ensuremath{\ell}\ \ensuremath{\rho}\ e\ \ensuremath{\sigma}\ v\textquotesingle{}\ T)\ :\ v\ =\ v\textquotesingle{}
+\end{leanbox}}
+% theorem TyUnique PanZk.ZkLean.KernelModel PanZk.ZkLean.KernelModel.ty_unique [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTyUnique}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelModel.\allowbreak{}ty\_unique.\allowbreak{}\{w\}\ \{N\ :\ Nat\}\\
+\ \ \{M\ :\ SetModel\ N\}\ \{C\ :\ Vals\ M\}\ \{\ensuremath{\ell}\ :\ Nat\ \ensuremath{\to}\ Nat\}\\
+\ \ \{\ensuremath{\rho}\ :\ Nat\ \ensuremath{\to}\ Pt\ M\}\ \{e\ :\ Expr\}\ \{\ensuremath{\sigma}\ :\ List\ (Pt\ M)\}\\
+\ \ \{P\ P\textquotesingle{}\ :\ M.\allowbreak{}V\}\ (h\ :\ Ty\ M\ C\ \ensuremath{\ell}\ \ensuremath{\rho}\ e\ \ensuremath{\sigma}\ P)\\
+\ \ (h\textquotesingle{}\ :\ Ty\ M\ C\ \ensuremath{\ell}\ \ensuremath{\rho}\ e\ \ensuremath{\sigma}\ P\textquotesingle{})\ :\ P\ =\ P\textquotesingle{}
+\end{leanbox}}
+% theorem Below PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.consistent_below_three [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanBelow}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}consistent\_below\_three\\
+\ \ (lps\ :\ List\ Nat)\ :\\
+\ \ \ensuremath{\neg}\ensuremath{\exists}\ pf,\\
+\ \ \ \ \ \ EqIn\ (Below\ 3)\ \{\ env\ :=\ E,\ lps\ :=\ lps\ \}\ []\ pf\ pf\\
+\ \ \ \ \ \ \ \ falseE
+\end{leanbox}}
+% theorem Levels PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.consistent_iff_levels [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanLevels}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}consistent\_iff\_levels\\
+\ \ (T\ :\ TCtx)\ (A\ :\ Expr)\ :\\
+\ \ (\ensuremath{\neg}\ensuremath{\exists}\ pf,\ HasType\ T\ []\ pf\ A)\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ensuremath{\forall}\ (N\ :\ Nat),\ \ensuremath{\neg}\ensuremath{\exists}\ pf,\ EqIn\ (Below\ N)\ T\ []\ pf\ pf\ A
+\end{leanbox}}
+% theorem Tower PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.consistent_of_tower [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTower}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}consistent\_of\_tower.\allowbreak{}\{w\}\\
+\ \ (tower\ :\ \ensuremath{\forall}\ (N\ :\ Nat),\ Nonempty\ (SetModel\ N))\\
+\ \ (lps\ :\ List\ Nat)\ :\\
+\ \ \ensuremath{\neg}\ensuremath{\exists}\ pf,\ HasType\ \{\ env\ :=\ E,\ lps\ :=\ lps\ \}\ []\ pf\ falseE
+\end{leanbox}}
+% theorem RunFalse PanZk.ZkLean.KernelConsistencyBook PanZk.ZkLean.KernelConsistencyBook.run_not_false [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanRunFalse}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistencyBook.\allowbreak{}run\_not\_false\\
+\ \ \{H\ :\ Sponge64\}\ (r\ :\ AcceptedRun\ H\ E\ falseE)\ :\ r.\allowbreak{}Event
+\end{leanbox}}
+% theorem Built PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.built_model [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanBuilt}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}built\_model.\allowbreak{}\{w\}\ \{N\ :\ Nat\}\\
+\ \ (M\ :\ SetModel\ N)\ \{cs\ :\ List\ ConstInfo\}\\
+\ \ \{ds\ :\ List\ Nat\}\ (h\ :\ Built\ N\ cs\ ds)\ :\\
+\ \ Nonempty\\
+\ \ \ \ (EnvModel\ M\ \{\ consts\ :=\ cs,\ natIds\ :=\ none\ \})
+\end{leanbox}}
+% theorem BuiltConsistent PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.built_consistent [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanBuiltConsistent}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}built\_consistent.\allowbreak{}\{w\}\\
+\ \ \{N\ :\ Nat\}\ (M\ :\ SetModel\ N)\ (hN\ :\ 0\ \ensuremath{<}\ N)\\
+\ \ \{cs\ :\ List\ ConstInfo\}\ \{ds\ :\ List\ Nat\}\\
+\ \ (h\ :\ Built\ N\ cs\ ds)\ (lps\ :\ List\ Nat)\ :\\
+\ \ \ensuremath{\neg}\ensuremath{\exists}\ pf,\\
+\ \ \ \ \ \ EqIn\ (Below\ N)\\
+\ \ \ \ \ \ \ \ \{\ env\ :=\ \{\ consts\ :=\ cs,\ natIds\ :=\ none\ \},\\
+\ \ \ \ \ \ \ \ \ \ lps\ :=\ lps\ \}\\
+\ \ \ \ \ \ \ \ []\ pf\ pf\ KernelPreludeModel.\allowbreak{}falseE
+\end{leanbox}}
+% theorem Refutes PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.receiver_refutes [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanRefutes}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}receiver\_refutes\\
+\ \ \{H\ :\ Sponge64\}\ \{mem\ :\ Heap\}\ \{rec\ :\ SRec\}\\
+\ \ (hsem\ :\ BookSem\ zkLeanSemBook\ mem\ (SemSponge\ H)\ rec)\\
+\ \ (hentry\ :\ rec.\allowbreak{}region\ =\ 0\#64)\\
+\ \ (hok\ :\ rec.\allowbreak{}status\ =\ 0\#64)\ \{cs\ :\ List\ ConstInfo\}\\
+\ \ \{ds\ :\ List\ Nat\}\ (hB\ :\ Built\ 3\ cs\ ds)\\
+\ \ (env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ :\ Env)\ (entries\ :\ List\ EnvEntry)\\
+\ \ (hE\ :\\
+\ \ \ \ entriesOk\ \{\ consts\ :=\ cs,\ natIds\ :=\ none\ \}\\
+\ \ \ \ \ \ \ \ entries\ =\\
+\ \ \ \ \ \ true)\\
+\ \ (hS\ :\\
+\ \ \ \ readHash4\ mem\ rec.\allowbreak{}ret\ =\\
+\ \ \ \ \ \ settledRoot\ H\ (holographicEnvRoot\ H\ env\ensuremath{{}_0}\ entries)\\
+\ \ \ \ \ \ \ \ (tableDepth\ entries.\allowbreak{}length)\\
+\ \ \ \ \ \ \ \ (holographicGoalHash\ H\ env\ensuremath{{}_1}\\
+\ \ \ \ \ \ \ \ \ \ KernelPreludeModel.\allowbreak{}falseE)\\
+\ \ \ \ \ \ \ \ rec.\allowbreak{}arg1)\ :\\
+\ \ \ensuremath{\exists}\ blocks,\\
+\ \ \ \ (\ensuremath{\forall}\ (x\ :\ Block64),\\
+\ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ TraceQueriedSponge\ zkLeanSemBook\ mem\ H\ x\\
+\ \ \ \ \ \ \ \ \ \ \ \ rec)\ \ensuremath{\land}\\
+\ \ \ \ \ \ HashEvent\ H\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\\
+\ \ \ \ \ \ \ \ \ \ \ \ statementBlocks\ H\ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ entries\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ KernelPreludeModel.\allowbreak{}falseE\ rec.\allowbreak{}arg1
+\end{leanbox}}
+% theorem TraceRefutes PanZk.ZkLean.ZkLeanTraceReceiver PanZk.ZkLean.TraceReceiver.trace_receiver_refutes [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTraceRefutes}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}TraceReceiver.\allowbreak{}trace\_receiver\_refutes\\
+\ \ \{R\ :\ Type\}\ [LawfulIntegralDomain\ R]\ [DecidableEq\ R]\\
+\ \ (S\ :\ List\ R)\ (hS\ :\ S.\allowbreak{}Nodup)\ (T\ :\ Trace)\\
+\ \ (hSat\ :\\
+\ \ \ \ \ensuremath{\forall}\ (l\ :\ SemSrc\ \ensuremath{\times}\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ l\ \ensuremath{\in}\ tableLanes\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ l.\allowbreak{}fst\ \ensuremath{\in}\ zkLeanSemBook.\allowbreak{}srcs\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ (SemReg.\allowbreak{}compile\ l.\allowbreak{}fst).\allowbreak{}circuit.\allowbreak{}Sat\ l.\allowbreak{}snd\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (SemReg.\allowbreak{}compile\ l.\allowbreak{}fst).\allowbreak{}FieldSat\ l.\allowbreak{}snd)\\
+\ \ (rounds\ :\ Nat)\ (dom\ :\ UInt8)\\
+\ \ (hTab\ :\\
+\ \ \ \ \ensuremath{\forall}\ (j\ :\ Nat),\\
+\ \ \ \ \ \ j\ \ensuremath{<}\ 2\ \textasciicircum{}\ T.\allowbreak{}spongeLg\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\exists}\ v,\\
+\ \ \ \ \ \ \ \ \ \ (keccakSponge64Circuit\ rounds\ dom).\allowbreak{}Sat\ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ spongeRec\ T\ j\ =\ spongeRecOf\ rounds\ v)\\
+\ \ (hComp\ :\\
+\ \ \ \ \ensuremath{\forall}\ (t\ :\ SemSrc\ \ensuremath{\times}\ List\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ t\ \ensuremath{\in}\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (p\ :\ Port),\\
+\ \ \ \ \ \ \ \ \ \ p\ \ensuremath{\in}\ (SemReg.\allowbreak{}compile\ t.\allowbreak{}fst).\allowbreak{}alignedPorts\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}isPerm\ p\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ t.\allowbreak{}snd.\allowbreak{}length\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ v,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (keccakSponge64Circuit\ rounds\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ dom).\allowbreak{}Sat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ compRec\ T\ t.\allowbreak{}fst\ p\ i\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ spongeRecOf\ rounds\ v)\\
+\ \ (hPerm\ :\\
+\ \ \ \ \ensuremath{\forall}\ (t\ :\ SemSrc\ \ensuremath{\times}\ List\ (Nat\ \ensuremath{\to}\ BitVec\ 64)),\\
+\ \ \ \ \ \ t\ \ensuremath{\in}\ T.\allowbreak{}tabs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (p\ :\ Port),\\
+\ \ \ \ \ \ \ \ \ \ p\ \ensuremath{\in}\ (SemReg.\allowbreak{}compile\ t.\allowbreak{}fst).\allowbreak{}alignedPorts\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ isPerm\ p\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (w\ :\ Nat\ \ensuremath{\to}\ BitVec\ 64),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ w\ \ensuremath{\in}\ t.\allowbreak{}snd\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ PermReal\ rounds\ (List.\allowbreak{}map\ w\ p.\allowbreak{}vals))\\
+\ \ (hEn\ :\ T.\allowbreak{}entry\ entryWEn\ =\ BitVec.\allowbreak{}allOnes\ 64)\\
+\ \ (hCopy\ :\ T.\allowbreak{}RootCopy\ entryRecord)\ (e\ :\ SRec)\\
+\ \ (he\ :\ e\ =\ recOfVals\ (List.\allowbreak{}map\ T.\allowbreak{}entry\ entryRecord))\\
+\ \ (hregion\ :\ e.\allowbreak{}region\ =\ 0\#64)\ (hok\ :\ e.\allowbreak{}status\ =\ 0\#64)\\
+\ \ \{cs\ :\ List\ ConstInfo\}\ \{ds\ :\ List\ Nat\}\\
+\ \ (hB\ :\ KernelGrammar.\allowbreak{}Built\ 3\ cs\ ds)\ (env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ :\ Env)\\
+\ \ (entries\ :\ List\ EnvEntry)\\
+\ \ (hE\ :\\
+\ \ \ \ entriesOk\ \{\ consts\ :=\ cs,\ natIds\ :=\ none\ \}\\
+\ \ \ \ \ \ \ \ entries\ =\\
+\ \ \ \ \ \ true)\\
+\ \ (hRoot\ :\\
+\ \ \ \ readHash4\ (heapOf\ T.\allowbreak{}arena)\ e.\allowbreak{}ret\ =\\
+\ \ \ \ \ \ settledRoot\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ (holographicEnvRoot\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_0}\ entries)\\
+\ \ \ \ \ \ \ \ (tableDepth\ entries.\allowbreak{}length)\\
+\ \ \ \ \ \ \ \ (holographicGoalHash\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_1}\ KernelPreludeModel.\allowbreak{}falseE)\\
+\ \ \ \ \ \ \ \ e.\allowbreak{}arg1)\ :\\
+\ \ (\ensuremath{\exists}\ blocks,\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (x\ :\ Block64),\\
+\ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ TraceQueriedSponge\ zkLeanSemBook\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (heapOf\ T.\allowbreak{}arena)\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ x\ e)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ HashEvent\ (realSponge\ rounds\ dom)\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ blocks\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ statementBlocks\ (realSponge\ rounds\ dom)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ env\ensuremath{{}_0}\ env\ensuremath{{}_1}\ entries\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ KernelPreludeModel.\allowbreak{}falseE\ e.\allowbreak{}arg1)\ \ensuremath{\lor}\\
+\ \ \ \ \ensuremath{\exists}\ c,\ c\ \ensuremath{\in}\ T.\allowbreak{}checks\ zkLeanSemBook\ \ensuremath{\land}\ c.\allowbreak{}Small\ S
+\end{leanbox}}
+% theorem Example PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.example_built [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanExample}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}example\_built\ :\\
+\ \ Built\ 3\ cs\ensuremath{{}_2}\ [5,\ 1]
+\end{leanbox}}
+% theorem ExampleChecked PanZk.ZkLean.KernelGrammar PanZk.ZkLean.KernelGrammar.example_checked [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanExampleChecked}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelGrammar.\allowbreak{}example\_checked\ :\\
+\ \ (admit\ natD\ Env.\allowbreak{}empty).\allowbreak{}bind\ (admit\ listD)\ =\\
+\ \ \ \ some\ \{\ consts\ :=\ cs\ensuremath{{}_0},\ natIds\ :=\ none\ \}
+\end{leanbox}}
+% theorem RawTotal PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.raw_total [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanRawTotal}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}raw\_total\ \{T\ :\ TCtx\}\\
+\ \ (hT\ :\ T.\allowbreak{}env\ =\ E)\ (\ensuremath{\Gamma}\ :\ LCtx)\ \{x\ y\ :\ Expr\}\\
+\ \ (hx\ :\ x.\allowbreak{}bvarRange\ =\ 0)\ (hy\ :\ y.\allowbreak{}bvarRange\ =\ 0)\ :\\
+\ \ RawConv\ T\ \ensuremath{\Gamma}\ x\ y
+\end{leanbox}}
+% theorem RawAll PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.untyped_conversion_types_all [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanRawAll}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}untyped\_conversion\_types\_all\\
+\ \ (J\ :\ Expr\ \ensuremath{\to}\ Expr\ \ensuremath{\to}\ Prop)\\
+\ \ (kernel\ :\\
+\ \ \ \ \ensuremath{\forall}\ (e\ A\ :\ Expr),\\
+\ \ \ \ \ \ HasType\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ e\ A\ \ensuremath{\to}\ J\ e\ A)\\
+\ \ (conv\ :\\
+\ \ \ \ \ensuremath{\forall}\ (e\ A\ B\ :\ Expr),\\
+\ \ \ \ \ \ J\ e\ A\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ RawConv\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ A\ B\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ J\ e\ B)\ :\\
+\ \ J\ propS\ falseE
+\end{leanbox}}
+% theorem RawNot PanZk.ZkLean.KernelConsistency PanZk.ZkLean.KernelConsistency.untyped_conversion_not_derivable [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanRawNot}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}untyped\_conversion\_not\_derivable\ :\\
+\ \ \ensuremath{\neg}\ensuremath{\forall}\ (e\ A\ B\ :\ Expr),\\
+\ \ \ \ \ \ EqIn\ (Below\ 3)\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ e\ e\ A\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ RawConv\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ A\ B\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ EqIn\ (Below\ 3)\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ e\ e\\
+\ \ \ \ \ \ \ \ \ \ \ \ B
+\end{leanbox}}
+% end of compiled signatures

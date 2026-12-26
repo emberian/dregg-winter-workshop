@@ -1,0 +1,2012 @@
+name	source	status	kind	lparams	module
+Init.Data.Option.Lemmas._auxLemma.8	names	absent			
+Classical.not_forall_not	names	present	thm	1	Init.Classical
+Lean.unifConstraint	names	present	def	0	Init.NotationExtra
+Lean.Parser.Tactic.Conv.simpMatch	names	present	def	0	Init.Conv
+Lean.version.getSpecialDesc	names	present	opaque	0	Init.Meta.Defs
+Lean.Parser.equalS	names	present	def	0	Init.Guard
+String.singleton	names	present	def	0	Init.Data.String.Bootstrap
+BitVec.cast_eq	names	present	thm	0	Init.Data.BitVec.Basic
+instInhabitedSubstring	names	absent			
+Nat.Linear.Expr.eq_of_toNormPoly_eq	names	absent			
+Lean.Name.appendCore	names	present	def	0	Init.Prelude
+String.instInhabitedString	names	absent			
+seqRight_eq_bind	names	present	thm	2	Init.Control.Lawful.Basic
+Lean.mkCIdent	names	present	def	0	Init.Meta.Defs
+String.dropWhile	names	present	def	0	Init.Data.String.TakeDrop
+IO.waitAny	names	present	opaque	0	Init.System.IO
+BitVec.«toNat_zeroExtend\\'»	names	absent			
+System.FilePath.metadata	names	present	opaque	0	Init.System.IO
+Int.le_min	names	present	thm	0	Init.Data.Int.Order
+BitVec.eq_of_toFin_eq	names	present	thm	0	Init.Data.BitVec.Lemmas
+Nat.lt_add_of_pos_left	names	present	thm	0	Init.Data.Nat.Basic
+Lean.Syntax.node.inj	names	present	thm	0	Init.Core
+Lean.Syntax.instReprPreresolved	names	present	def	0	Init.Meta.Defs
+Lean.Syntax.getKind.match_1	names	absent			
+Subarray.getD	names	present	def	1	Init.Data.Array.Subarray
+instInhabitedUInt16	names	present	def	0	Init.Prelude
+Quotient.ind₂	names	present	thm	2	Init.Core
+Lean.Syntax.instReprTSyntax	names	present	def	0	Init.Meta.Defs
+BitVec.zeroExtend	names	present	def	0	Init.Data.BitVec.Basic
+Lean.Parser.Category.conv	names	present	def	0	Init.Conv
+BitVec.lt_of_getLsb	names	absent			
+Float.ofNat	names	present	def	0	Init.Data.OfScientific
+BitVec.msb_zeroExtend	names	absent			
+Lean.Parser.Tactic.withUnfoldingAll	names	present	def	0	Init.Tactics
+Fin.cases	names	present	def	1	Init.Data.Fin.Lemmas
+Lean.Omega.Int.ofNat_sub_dichotomy	names	present	thm	0	Init.Omega.Int
+Lean.Parser.Tactic.declareSimpLikeTactic	names	present	def	0	Init.Meta
+Lean.expandBrackedBindersAux	names	absent			
+Fin.hIterateFrom._unary.proof_2	names	absent			
+Array.reverse.loop._unary	names	present	def	1	Init.Data.Array.Basic
+Fin.add.proof_1	names	absent			
+Fin.shiftRight.proof_1	names	absent			
+Nat.decidableExistsLE	names	present	def	0	Init.Data.Nat.Lemmas
+Fin.shiftLeft	names	present	def	0	Init.Data.Fin.Basic
+instModUInt16	names	present	def	0	Init.Data.UInt.Basic
+Int.le_max_left	names	present	thm	0	Init.Data.Int.Order
+unexpandTSyntax	names	present	def	0	Init.NotationExtra
+term_	names	absent			
+Except.map_id	names	present	thm	2	Init.Control.Except
+UInt16.instOfNat	names	present	def	0	Init.Data.UInt.BasicAux
+Int.negSucc_lt_zero	names	present	thm	0	Init.Data.Int.Order
+Nat.add_lt_add	names	present	thm	0	Init.Data.Nat.Basic
+instMulUInt64	names	present	def	0	Init.Data.UInt.Basic
+Lean.Omega.LowerBound	names	present	def	0	Init.Omega.Constraint
+Lean.Omega.tidyCoeffs	names	present	def	0	Init.Omega.Constraint
+Array.elem	names	present	def	1	Init.Data.Array.Basic
+String.quote	names	present	def	0	Init.Data.Repr
+Lean.Omega.Int.ofNat_shiftRight_eq_div_pow	names	present	thm	0	Init.Omega.Int
+BitVec.adc	names	present	def	0	Init.Data.BitVec.Bitblast
+BitVec.ofNat_lt_ofNat	names	present	thm	0	Init.Data.BitVec.Lemmas
+term__	names	absent			
+IO.Process.StdioConfig.stderr	names	present	def	0	Init.System.IO
+Int.max_comm	names	present	thm	0	Init.Data.Int.Order
+Lean.Syntax.isIdOrAtom	names	absent			
+Fin.mk_succ_pos	names	present	thm	0	Init.Data.Fin.Lemmas
+ByteArray.forIn.loop.proof_2	names	absent			
+Int.bmod_add_bmod_congr	names	absent			
+instHashableFin	names	present	def	0	Init.Data.Hashable
+Lean.Omega.Coeffs.get_of_length_le	names	present	thm	0	Init.Omega.Coeffs
+Array.binInsertM	names	present	def	2	Init.Data.Array.BinSearch
+System.Uri.UriEscape.letterf	names	present	def	0	Init.System.Uri
+Std.Range.term	names	absent			
+Nat.Linear.Context	names	absent			
+instSTWorld	names	absent			
+Char.quote	names	present	def	0	Init.Data.Repr
+System.instHashableFilePath	names	present	def	0	Init.System.FilePath
+Lean.mkIdentFromRef	names	present	def	0	Init.Meta.Defs
+Subarray.get	names	present	def	1	Init.Data.Array.Subarray
+Lean.Omega.instReprConstraint	names	present	def	0	Init.Omega.Constraint
+ReaderT.run	names	present	def	2	Init.Prelude
+BitVec.sub_ofFin	names	present	thm	0	Init.Data.BitVec.Lemmas
+IO.FS.Stream.Buffer.data	names	present	def	0	Init.System.IO
+List.foldl_nil	names	present	thm	2	Init.Data.List.Basic
+IO.Channel.recv.proof_1	names	absent			
+Ordering.lt.sizeOf_spec	names	present	thm	0	Init.Data.Ord.Basic
+Int.repr	names	present	def	0	Init.Data.Int.Repr
+UInt64.toFloat	names	present	def	0	Init.Data.Float.Float
+Option.join_ne_none	names	present	thm	1	Init.Data.Option.Lemmas
+instToStreamRange	names	absent			
+List.take_zero	names	present	thm	1	Init.Data.List.Basic
+Add.add	names	present	def	1	Init.Prelude
+Setoid.iseqv	names	present	thm	1	Init.Core
+SeqRight.seqRight	names	present	def	2	Init.Prelude
+FloatArray.recOn	names	present	def	1	Init.Data.FloatArray.Basic
+Lean.Syntax.getHeadInfo	names	present	def	0	Init.Prelude
+Ordering.isEq	names	present	def	0	Init.Data.Ord.Basic
+Lean.Parser.Tactic.rotateRight	names	present	def	0	Init.Tactics
+Nat.lt.base	names	present	thm	0	Init.Data.Nat.Basic
+termMax_prec	names	present	def	0	Init.Notation
+BitVec.add_def	names	present	thm	0	Init.Data.BitVec.Lemmas
+Lean.Macro.Exception.error.sizeOf_spec	names	present	thm	0	Init.SizeOf
+IO.FS.Stream.Buffer.pos	names	present	def	0	Init.System.IO
+Lean.Omega.Constraint.lowerBound	names	present	def	0	Init.Omega.Constraint
+Nat.Linear.ExprCnstr.denote_toPoly	names	absent			
+Lean.MacroScopesView.mainModule	names	absent			
+Lean.Syntax.isLit	names	absent			
+List.foldlM_append	names	present	thm	3	Init.Data.List.Lemmas
+ShareCommonM	names	present	def	1	Init.ShareCommon
+IO.Error.mkAlreadyExistsFile	names	present	def	0	Init.System.IOError
+Subtype.property	names	present	thm	1	Init.Prelude
+instCoeHTCTInt	names	absent			
+instOrOpUInt64	names	present	def	0	Init.Data.UInt.Basic
+instPow	names	absent			
+Lean.Omega.LinearCombo.casesOn	names	present	def	1	Init.Omega.LinearCombo
+SizeOf.casesOn	names	present	def	2	Init.SizeOf
+Lean.Omega.Coeffs.combo_eq_smul_add_smul	names	present	thm	0	Init.Omega.Coeffs
+instHashableBool.match_1	names	present	def	1	Init.Data.Hashable
+Lean.Syntax.instReprSyntax	names	absent			
+Fin.val_two	names	present	thm	0	Init.Data.Fin.Lemmas
+instToStringIdType	names	absent			
+CoeHTC.recOn	names	present	def	3	Init.Coe
+Int.default_eq_zero	names	present	thm	0	Init.Data.Int.Basic
+System.FilePath.casesOn	names	present	def	1	Init.System.FilePath
+ToString.casesOn	names	present	def	2	Init.Data.ToString.Basic
+instInhabitedPSum_1	names	absent			
+DoResultBC.casesOn	names	present	def	2	Init.Core
+instReprTuple	names	absent			
+UInt64.toUInt16	names	present	def	0	Init.Data.UInt.BasicAux
+Lean.evalOptPrio	names	present	def	0	Init.Meta.Defs
+IO.FS.Mode.append.sizeOf_spec	names	present	thm	0	Init.System.IO
+Or.elim	names	present	thm	0	Init.Prelude
+MonadExcept.recOn	names	present	def	4	Init.Prelude
+Alternative.failure	names	present	def	2	Init.Control.Basic
+Lean.Syntax.Prec	names	present	def	0	Init.Meta.Defs
+Fin.one_pos	names	present	thm	0	Init.Data.Fin.Lemmas
+USize.decEq	names	present	def	0	Init.Prelude
+Subarray.any	names	present	def	1	Init.Data.Array.Subarray
+instLawfulMonadOptionInstMonadOption	names	absent			
+Lean.Omega.Int.ofNat_sub_eq_zero	names	present	thm	0	Init.Omega.Int
+PSigma.lexNdep	names	present	def	2	Init.WF
+Nat.le_add_of_sub_le	names	present	thm	0	Init.Data.Nat.Basic
+Init.Data.Fin.Lemmas._auxLemma.13	names	absent			
+Option.map_eq_map	names	present	thm	1	Init.Data.Option.Lemmas
+Lean.Parser.Tactic.withReducible	names	present	def	0	Init.Tactics
+HasEquiv.noConfusionType	names	present	def	3	Init.Core
+Lean.Syntax.TSepArray.elemsAndSeps	names	present	def	0	Init.Prelude
+EStateM.instReprResult	names	present	def	1	Init.Control.EState
+Lean.Name.mkStr5	names	present	def	0	Init.Prelude
+System.Uri.UriEscape.decodeUri.match_1	names	absent			
+Lean.Data.AC.Context.evalList_sort_congr	names	present	thm	1	Init.Data.AC
+Lean.instInhabitedSourceInfo	names	present	def	0	Init.Prelude
+Int.lt_iff_le_not_le	names	present	def	0	Init.Data.Int.Order
+List.«forM_nil\\'»	names	absent			
+exists_prop_decidable.match_1	names	present	def	0	Init.PropLemmas
+maxOfLe	names	present	def	1	Init.Prelude
+IO.FS.SystemTime.noConfusionType	names	present	def	1	Init.System.IO
+Array.mkArray6	names	present	def	1	Init.Prelude
+term	names	absent			
+Char.utf8Size.proof_5	names	absent			
+PSigma.recOn	names	present	def	3	Init.Core
+List.get.match_1	names	present	def	2	Init.Prelude
+false_iff	names	present	thm	0	Init.SimpLemmas
+instModUSize	names	present	def	0	Init.Data.UInt.Basic
+Substring.noConfusionType	names	absent			
+Lean.Omega.normalizeConstraint	names	present	def	0	Init.Omega.Constraint
+Bind.noConfusionType	names	present	def	3	Init.Prelude
+Lean.expandExplicitBindersAux.loop.match_2	names	absent			
+Lean.Meta.Simp.Config.maxDischargeDepth	names	present	def	0	Init.MetaTypes
+Lean.Syntax.isStrLit	names	absent			
+Lean.Name.appendBefore.match_1	names	absent			
+ST.Ref._sizeOf_inst	names	present	def	0	Init.System.ST
+Subarray.h₁	names	absent			
+Nat.le_total.match_1	names	absent			
+map_congr	names	present	thm	2	Init.Control.Lawful.Basic
+Nat.Linear.Expr.ibelow	names	absent			
+Int.min_eq_right	names	present	thm	0	Init.Data.Int.Order
+_private.Init.Meta.0.Lean.Syntax.isNatLitAux.match_1	names	absent			
+Nat.toSuperDigits	names	present	def	0	Init.Data.Repr
+_private.Init.Meta.0.Lean.Syntax.decodeOctalLitAux	names	absent			
+instReprFloat	names	present	def	0	Init.Data.Float.Float
+instDivFloat	names	present	def	0	Init.Data.Float.Float
+ULift.down	names	present	def	2	Init.Prelude
+Bool.casesOn	names	present	def	1	Init.Prelude
+List.casesOn	names	present	def	2	Init.Prelude
+Dvd.noConfusionType	names	present	def	2	Init.Prelude
+Inter.casesOn	names	present	def	2	Init.Core
+Int.max_le	names	present	thm	0	Init.Data.Int.Order
+Array.binSearchAux	names	present	def	2	Init.Data.Array.BinSearch
+Lean.Syntax.TSepArray.noConfusionType	names	present	def	1	Init.Prelude
+Array.foldrM_eq_reverse_foldlM_data	names	absent			
+StateT	names	present	def	2	Init.Control.State
+dite_eq_right_iff	names	present	thm	1	Init.PropLemmas
+Lean.Parser.Tactic.runTac	names	present	def	0	Init.Tactics
+String.Iterator.prevn	names	absent			
+String.capitalize	names	present	def	0	Init.Data.String.Modify
+StateT.run_pure	names	present	thm	2	Init.Control.Lawful.Instances
+String.revPosOf	names	absent			
+Lean.instInhabitedMacroScopesView	names	present	def	0	Init.Prelude
+ReprTuple.noConfusionType	names	present	def	2	Init.Data.Repr
+Int.neg_lt_neg	names	present	thm	0	Init.Data.Int.Order
+instToStringIterator	names	present	def	0	Init.Data.String.Iterator
+Id	names	present	def	1	Init.Control.Id
+UInt64.shiftRight	names	present	def	0	Init.Data.UInt.Basic
+CoeTC.recOn	names	present	def	3	Init.Coe
+String.foldl	names	present	def	1	Init.Data.String.Iterate
+Except.recOn	names	present	def	3	Init.Prelude
+floatDecLe	names	absent			
+Lean.SyntaxNodeKind	names	present	def	0	Init.Prelude
+Lean.Omega.Constraint.map	names	present	def	0	Init.Omega.Constraint
+not_not_em	names	present	thm	0	Init.PropLemmas
+instOfNatNat	names	present	def	0	Init.Prelude
+Lean.Parser.colonEqD	names	present	def	0	Init.Guard
+Empty.casesOn	names	present	def	1	Init.Prelude
+MonadFinally.noConfusionType	names	present	def	3	Init.Control.Except
+Nat.«sub_le_iff_le_add\\'»	names	absent			
+List.foldl.match_1	names	present	def	3	Init.Prelude
+List.getLast	names	present	def	1	Init.Data.List.Basic
+Int.lt_iff_le_and_ne	names	present	thm	0	Init.Data.Int.Order
+Substring.lt_next	names	absent			
+Sigma.noConfusionType	names	present	def	3	Init.Core
+Lean.Data.AC.Context.arbitrary	names	present	def	1	Init.Data.AC
+term_	names	absent			
+Option.instForMOption	names	absent			
+List.partitionM.go.match_1	names	absent			
+Lean.Parser.Tactic.tacticApply_mod_cast_	names	present	def	0	Init.TacticsExtra
+Int.emod_emod	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Nat.sub_mul_mod	names	present	thm	0	Init.Data.Nat.Lemmas
+instLTOption	names	present	def	1	Init.Data.Option.Basic
+LawfulMonad.bind_pure_comp	names	present	thm	2	Init.Control.Lawful.Basic
+Sum.getRight.match_1	names	present	def	3	Init.Data.Sum.Basic
+Float.log	names	present	opaque	0	Init.Data.Float.Float
+term_	names	absent			
+UInt16.div	names	present	def	0	Init.Data.UInt.Basic
+String.intercalate.go.match_1	names	absent			
+_private.Init.Data.Nat.Linear.0.Nat.Linear.Poly.denote.match_1.splitter	names	absent			
+Nat.pow_le_pow_of_le_right	names	absent			
+StateT.instMonadLiftStateT	names	absent			
+_private.Init.Meta.0.Lean.findLeadingSpacesSize.consumeSpaces._unary._mutual	names	absent			
+Lean.Name.mkNum	names	present	def	0	Init.Prelude
+IO.Error.mkAlreadyExists	names	present	def	0	Init.System.IOError
+Char.casesOn	names	present	def	1	Init.Prelude
+Lean.Data.AC.EvalInformation.noConfusionType	names	present	def	3	Init.Data.AC
+EStateM.instToStringResult	names	present	def	1	Init.Control.EState
+UInt16.toNat	names	present	def	0	Init.Data.UInt.BasicAux
+MonadWithReaderOf.casesOn	names	present	def	3	Init.Prelude
+Char.utf8Size.proof_1	names	absent			
+Nat.lt_iff_le_not_le.match_1	names	absent			
+List.getD_eq_get.match_1	names	absent			
+Array.insertionSort.swapLoop.match_1	names	absent			
+Fin.addNat_cast	names	present	thm	0	Init.Data.Fin.Lemmas
+Nat.le_min	names	present	thm	0	Init.Data.Nat.MinMax
+Nat.lt_or_eq_of_le	names	present	thm	0	Init.Data.Nat.Basic
+_private.Init.System.FilePath.0.System.decEqFilePath.proof_2._.Init.System.FilePath._hyg.24	names	absent			
+Ordering._sizeOf_inst	names	present	def	0	Init.Data.Ord.Basic
+Lean.Syntax.instToFormatSyntax	names	absent			
+Array.foldrM_push	names	present	thm	3	Init.Data.Array.Lemmas
+Std.Format.prefixJoin.match_1	names	absent			
+Lean.Data.AC.ContextInformation.isNeutral	names	present	def	1	Init.Data.AC
+UInt32.decEq.proof_1	names	absent			
+Option.isSome_some	names	present	thm	1	Init.Data.Option.Basic
+Lean.Name.append.match_1	names	present	def	1	Init.Prelude
+term_	names	absent			
+Nat.«add_lt_of_lt_sub\\'»	names	absent			
+term_	names	absent			
+List.foldrM_cons	names	present	thm	3	Init.Data.List.Lemmas
+term_	names	absent			
+Lean.Parser.Tactic.Conv.unfold	names	present	def	0	Init.Conv
+List.hasDecEq.match_3	names	absent			
+EStateM.tryCatch.match_1	names	present	def	2	Init.Prelude
+IO.FS.Stream.casesOn	names	present	def	1	Init.System.IO
+Fin.val_mul	names	present	thm	0	Init.Data.Fin.Lemmas
+List.erase.match_2	names	absent			
+Bool.instDecidableExistsBool.match_2	names	absent			
+Subtype.instDecidableEqSubtype.proof_1	names	absent			
+FloatArray.instInhabitedFloatArray	names	absent			
+IsLawfulSingleton.casesOn	names	absent			
+String.Pos.noConfusionType	names	present	def	1	Init.Data.String.Defs
+instLEFloat	names	present	def	0	Init.Data.Float.Float
+Std.Range.instForMRangeNat	names	absent			
+Quot.recOnSubsingleton	names	present	def	2	Init.Core
+instLEFin	names	present	def	0	Init.Prelude
+decide_false_eq_false	names	absent			
+PSigma.skipLeft	names	present	def	2	Init.WF
+IO.FS.Stream.Buffer.noConfusionType	names	present	def	1	Init.System.IO
+EIO.toIO	names	present	def	0	Init.System.IO
+Option.bind_eq_bind	names	present	thm	1	Init.Data.Option.Lemmas
+Nat.modCore	names	present	def	0	Init.Prelude
+Lean.Omega.IntList.combo_eq_smul_add_smul	names	present	thm	0	Init.Omega.IntList
+BaseIO.toEIO.match_1	names	absent			
+Nat.mul_mod	names	present	thm	0	Init.Data.Nat.Lemmas
+Lean.Loop._sizeOf_inst	names	present	def	0	Init.While
+_private.Init.Data.Fin.Iterate.0.Fin.hIterateFrom_elim	names	present	thm	1	Init.Data.Fin.Iterate
+List.getLast_eq_get.match_1	names	absent			
+ExceptT.bindCont.match_1	names	present	def	2	Init.Control.Except
+false_imp_iff	names	present	thm	0	Init.Core
+instHSub	names	present	def	1	Init.Prelude
+Lean.nullKind	names	present	def	0	Init.Prelude
+List.hasDecEq.match_2	names	absent			
+Nat.right_distrib	names	present	thm	0	Init.Data.Nat.Basic
+Subsingleton.recOn	names	present	def	2	Init.Core
+Nat.instDivNat	names	absent			
+ST.Ref.mk.inj	names	present	thm	0	Init.System.ST
+BitVec.nil	names	present	def	0	Init.Data.BitVec.Basic
+Nat.mul_lt_mul_of_pos_left	names	present	thm	0	Init.Data.Nat.Basic
+Lean.Name.mkStr7	names	present	def	0	Init.Prelude
+Decidable.not_imp_self	names	present	thm	0	Init.PropLemmas
+forall₄_congr	names	present	thm	4	Init.PropLemmas
+Int.decEq.proof_4	names	absent			
+Nat.mul_mod_left	names	present	thm	0	Init.Data.Nat.Div.Basic
+term_	names	absent			
+Nat.shiftLeft.match_1	names	present	def	1	Init.Data.Nat.Bitwise.Basic
+term	names	absent			
+StateT.instMonadExceptOfStateT	names	absent			
+Std.Associative.casesOn	names	present	def	2	Init.Core
+unexpandMkArray1	names	present	def	0	Init.NotationExtra
+IO.Error.mkInterrupted	names	present	def	0	Init.System.IOError
+Trans.recOn	names	present	def	7	Init.Prelude
+Nat.Linear.Poly.cancelAux.match_2	names	absent			
+Nat.repeat	names	present	def	1	Init.Data.Nat.Basic
+IO.AccessRight.casesOn	names	present	def	1	Init.System.IO
+BitVec.ofNat_eq_ofNat	names	present	thm	0	Init.Data.BitVec.Basic
+EStateM.orElse	names	present	def	1	Init.Prelude
+Array.modify	names	present	def	1	Init.Data.Array.Basic
+Fin.rev_castAdd	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.Omega.IntList.set_nil_zero	names	present	thm	0	Init.Omega.IntList
+Substring.next	names	present	def	0	Init.Data.String.Substring
+Lean.Parser.Tactic.dsimpTrace	names	present	def	0	Init.Tactics
+_private.Init.Meta.0.Lean.quoteArray.go	names	absent			
+List.head	names	present	def	1	Init.Data.List.Basic
+Nat.SOM.Mon.mul.go.match_1	names	absent			
+System.Uri.escapeUri	names	present	def	0	Init.System.Uri
+PProd.noConfusionType	names	present	def	3	Init.Prelude
+UInt32.noConfusionType	names	present	def	1	Init.Prelude
+Std.IdempotentOp.noConfusion	names	absent			
+Lean.Macro.Context.currMacroScope	names	present	def	0	Init.Prelude
+Nat.Linear.Expr.num.sizeOf_spec	names	absent			
+List.elem	names	present	def	1	Init.Data.List.Basic
+IO.currentDir	names	present	opaque	0	Init.System.IO
+instToStringPos	names	absent			
+Std.IdempotentOp.idempotent	names	present	thm	1	Init.Core
+Lean.Data.AC.Context.noConfusionType	names	present	def	2	Init.Data.AC
+Int.mul_ediv_self_le	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Std.Format.noConfusion	names	present	def	1	Init.Data.Format.Basic
+Lean.Parser.Tactic.discharger	names	present	def	0	Init.Tactics
+Bool.and_or_distrib_left	names	present	thm	0	Init.Data.Bool
+MonadStateOf.get	names	present	def	2	Init.Prelude
+IO.Ref	names	present	def	0	Init.System.IO
+Lean.Parser.Tactic.«refine\\'»	names	absent			
+Lean.Name.toStringWithSep.match_1	names	absent			
+CoeSort.noConfusionType	names	present	def	3	Init.Coe
+Singleton.noConfusion	names	present	def	3	Init.Core
+DoResultBC._sizeOf_1	names	present	def	1	Init.Core
+Init.Data.Fin.Lemmas._auxLemma.36	names	absent			
+Subtype.mk.inj	names	present	thm	1	Init.Core
+BitVec.getMsb	names	present	def	0	Init.Data.BitVec.Basic
+Int.mul_emod_left	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Lean.Syntax.setTailInfoAux.match_1	names	absent			
+Fin.val_rev	names	present	thm	0	Init.Data.Fin.Lemmas
+Classical.or_iff_not_imp_right	names	present	thm	0	Init.Classical
+SeqRight.noConfusion	names	present	def	3	Init.Prelude
+instInhabitedForInStep	names	present	def	1	Init.Core
+Prod.mk.sizeOf_spec	names	present	thm	2	Init.SizeOf
+Lean.Omega.Int.lt_le_asymm	names	present	thm	0	Init.Omega.Int
+Lean.Name.mkStr6	names	present	def	0	Init.Prelude
+Float.tanh	names	present	opaque	0	Init.Data.Float.Float
+Nat.add_mul_mod_self_left	names	present	thm	0	Init.Data.Nat.Div.Basic
+IO.Process.SpawnArgs.toStdioConfig	names	present	def	0	Init.System.IO
+Nat.zero_le	names	present	thm	0	Init.Prelude
+String.extract.go₂	names	absent			
+Init.Data.Nat.Lemmas._auxLemma.15	names	absent			
+StateCpsT.run_eq	names	present	thm	2	Init.Control.StateCps
+Int.lt_trans	names	present	thm	0	Init.Data.Int.Order
+unexpandMkArray2	names	present	def	0	Init.NotationExtra
+Lean.Parser.Tactic.Conv.convSeq	names	present	def	0	Init.Conv
+Quotient.inductionOn₃	names	present	thm	3	Init.Core
+Sigma._sizeOf_1	names	present	def	2	Init.Core
+instToStringUSize	names	present	def	0	Init.Data.ToString.Basic
+Sum.instBEqSum	names	absent			
+ToBool.recOn	names	present	def	2	Init.Control.Basic
+Nat.Linear.ExprCnstr.denote	names	absent			
+instMonadControlOptionT	names	absent			
+instReprSigma	names	present	def	2	Init.Data.Repr
+ByteArray.size.match_1	names	present	def	1	Init.Prelude
+LawfulApplicative.seqRight_eq	names	present	thm	2	Init.Control.Lawful.Basic
+Nat.gcd	names	present	def	0	Init.Data.Nat.Gcd
+HasSubset.noConfusion	names	present	def	2	Init.Core
+Max.noConfusion	names	present	def	2	Init.Prelude
+IO.FS.rename	names	present	opaque	0	Init.System.IO
+Std.ToFormat.recOn	names	present	def	2	Init.Data.Format.Basic
+Int.negSucc_ne_zero	names	present	thm	0	Init.Data.Int.Lemmas
+Int.div.match_1	names	absent			
+Lean.Macro.Exception.casesOn	names	present	def	1	Init.Prelude
+Std.Queue.enqueueAll	names	present	def	1	Init.Data.Queue
+Classical.ofNonempty	names	present	def	1	Init.Prelude
+UInt8.decLt	names	present	def	0	Init.Prelude
+Std.LeftIdentity.recOn	names	present	def	3	Init.Core
+«iff_def\\'»	names	absent			
+Nat.add_le_of_le_sub.match_1	names	absent			
+Nat.SOM.Poly.add.go.match_1	names	absent			
+Int.instLawfulBEqIntInstBEqInstDecidableEqInt	names	absent			
+instStreamRangeNat	names	absent			
+Lean.MonadRef.mkInfoFromRefPos	names	present	def	0	Init.Prelude
+Option.mem_unique	names	present	thm	1	Init.Data.Option.Lemmas
+Lean.TrailingParserDescr	names	present	def	0	Init.Prelude
+IO.Process.run	names	present	def	0	Init.System.IO
+Nat.log2	names	present	def	0	Init.Data.Nat.Log2
+Nat.dvd_of_mul_dvd_mul_right	names	present	thm	0	Init.Data.Nat.Dvd
+instSubsingletonForAll	names	absent			
+HAnd.noConfusion	names	present	def	4	Init.Prelude
+BitVec.toNat_shiftLeft	names	present	thm	0	Init.Data.BitVec.Lemmas
+Option.min_none_none	names	absent			
+Fin.eq_zero_or_eq_succ	names	present	thm	0	Init.Data.Fin.Lemmas
+Nat.Linear.instLawfulBEqPolyCnstrInstBEqPolyCnstr.match_1	names	absent			
+ne_false_of_self	names	present	thm	0	Init.Core
+Int.add_zero	names	present	thm	0	Init.Data.Int.Lemmas
+Lean.MonadQuotation.getCurrMacroScope	names	present	def	0	Init.Prelude
+CoeHead.coe	names	present	def	2	Init.Coe
+FloatArray.foldlM	names	present	def	2	Init.Data.FloatArray.Basic
+String.back	names	present	def	0	Init.Data.String.Search
+PProd.recOn	names	present	def	3	Init.Prelude
+Fin.instOfNat	names	present	def	0	Init.Data.Fin.Basic
+Int.neg_zero	names	present	thm	0	Init.Data.Int.Lemmas
+instDecidableLtUInt32InstLTUInt32	names	absent			
+Nat.eq_of_le_of_lt_succ	names	present	thm	0	Init.Data.Nat.Basic
+BitVec.term__	names	absent			
+BitVec.extractLsb_toNat	names	present	thm	0	Init.Data.BitVec.Lemmas
+List.head.match_1	names	present	def	2	Init.Data.List.Basic
+LawfulBEq.recOn	names	present	def	2	Init.Core
+String.takeRightWhile	names	absent			
+Nat.lt_min	names	present	thm	0	Init.Data.Nat.MinMax
+Array.sequenceMap	names	absent			
+FloatArray.instForInFloatArrayFloat	names	absent			
+Array.setD	names	absent			
+Int.ofNat_emod	names	absent			
+GetElem.casesOn	names	present	def	4	Init.GetElem
+Decidable.of_not_imp	names	present	thm	0	Init.PropLemmas
+unexpandListCons	names	present	def	0	Init.NotationExtra
+Lean.Syntax.Ident	names	present	def	0	Init.Meta.Defs
+BaseIO.bindTask	names	present	opaque	1	Init.System.IO
+Array.toListLitAux.match_1	names	present	def	2	Init.Data.Array.GetLit
+Option.liftOrGet_none_right	names	absent			
+Lean.Syntax.decodeNameLit.match_1	names	absent			
+Nat.Linear.monomialToExpr	names	absent			
+Int.add_def	names	present	thm	0	Init.Data.Int.Lemmas
+_private.Init.Prelude.0.Lean.eraseMacroScopesAux.match_1	names	present	def	1	Init.Prelude
+unexpandMkStr5	names	absent			
+HOrElse.noConfusion	names	present	def	4	Init.Prelude
+instDecidableEqQuotient.proof_1	names	absent			
+Option.choice_isSome_iff_nonempty	names	absent			
+instOrdUInt8	names	absent			
+Int.add_left_cancel	names	present	thm	0	Init.Data.Int.Lemmas
+Int.sub_zero	names	present	thm	0	Init.Data.Int.Lemmas
+USize.ofNatCore	names	absent			
+TC.wf	names	absent			
+Lean.Omega.Coeffs.findIdx	names	absent			
+Int.ofNat_mul_ofNat	names	present	thm	0	Init.Data.Int.Lemmas
+Nat.«pow_mul\\'»	names	absent			
+String.Pos.min	names	absent			
+withPtrEqDecEq.proof_3	names	absent			
+IO.FS.DirEntry._sizeOf_inst	names	present	def	0	Init.System.IO
+exists_eq_right	names	present	thm	1	Init.PropLemmas
+Option.map_map	names	present	thm	3	Init.Data.Option.Lemmas
+HMul.noConfusion	names	present	def	4	Init.Prelude
+List.getLast.match_1	names	present	def	2	Init.Data.List.Basic
+List.get.proof_1	names	absent			
+ByteArray._sizeOf_inst	names	present	def	0	Init.SizeOf
+Array.eraseIdxAux.proof_1	names	absent			
+Nat.Linear.Expr.add.injEq	names	absent			
+Char.noConfusion	names	present	def	1	Init.Prelude
+List.map_id	names	present	thm	1	Init.Data.List.Lemmas
+instDecidableLtUSizeInstLTUSize	names	absent			
+UInt32._sizeOf_inst	names	present	def	0	Init.SizeOf
+Nat.not_succ_le_zero.match_2	names	absent			
+instInhabitedUSize.match_1	names	absent			
+IO.FS.SystemTime.mk.sizeOf_spec	names	present	thm	0	Init.System.IO
+Nat.Linear.Poly.denote_sort_go	names	absent			
+«forall_congr\\'»	names	absent			
+Eq.mpr_not	names	present	thm	0	Init.SimpLemmas
+Lean.Module.noConfusionType	names	present	def	1	Init.MetaTypes
+Sigma.ext	names	present	thm	2	Init.Ext
+ofBoolUsing_eq_true	names	absent			
+DoResultSBC.casesOn	names	present	def	2	Init.Core
+Lean.binderIdent	names	present	def	0	Init.Notation
+Lean.Parser.Tactic.Conv.case	names	present	def	0	Init.Conv
+Lean.Omega.IntList.mul_distrib_left	names	present	thm	0	Init.Omega.IntList
+IO.Error.noFileOrDirectory.injEq	names	present	thm	0	Init.System.IOError
+Int.pow	names	present	def	0	Init.Data.Int.Basic
+Array.pop	names	present	def	1	Init.Data.Array.Basic
+Applicative.toSeqRight	names	present	def	2	Init.Prelude
+Bool.lt_of_le_of_ne	names	present	thm	0	Init.Data.Bool
+List.reverseAux_reverseAux	names	present	thm	1	Init.Data.List.Basic
+_private.Init.Data.Nat.Log2.0.Nat.log2._unfold	names	absent			
+Init.Data.Nat.Basic._auxLemma.5	names	absent			
+or_or_distrib_right	names	present	thm	0	Init.PropLemmas
+Nat.Linear.Expr.toPoly	names	absent			
+IO.FS.Mode.noConfusionType	names	present	def	1	Init.System.IO
+Lean.Meta.instReprConfig_1	names	present	def	0	Init.Meta.Defs
+Decidable.not_forall_not	names	present	thm	1	Init.PropLemmas
+BitVec.xor	names	present	def	0	Init.Data.BitVec.Basic
+List.mapMonoM	names	present	def	2	Init.Data.List.BasicAux
+UInt64.mul	names	present	def	0	Init.Data.UInt.Basic
+Lean.Omega.Coeffs.dot_distrib_left	names	present	thm	0	Init.Omega.Coeffs
+ExceptT.instMonadLiftExceptExceptT	names	absent			
+instDecidableEqSum.proof_6	names	absent			
+Lean.binderTerm	names	absent			
+Array.push_data	names	absent			
+Fin.castAdd_zero	names	present	thm	0	Init.Data.Fin.Lemmas
+Nat.Linear.Var.denote	names	absent			
+Int.add_emod	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+true_imp_iff	names	present	thm	0	Init.Core
+BitVec.getLsb_cons	names	absent			
+Nat.mul_mod_mul_right	names	present	thm	0	Init.Data.Nat.Lemmas
+Nat.one_sub	names	present	thm	0	Init.Data.Nat.Lemmas
+DoResultPRBC._sizeOf_1	names	present	def	1	Init.Core
+Float.scaleB	names	present	opaque	0	Init.Data.Float.Float
+instAndOpUInt8	names	present	def	0	Init.Data.UInt.Basic
+ReprAtom.recOn	names	present	def	2	Init.Data.Repr
+List.eraseDups.loop	names	absent			
+IO.FS.Stream.ofHandle	names	present	def	0	Init.System.IO
+Init.Data.Int.Lemmas._auxLemma.11	names	absent			
+Lean.Omega.IntList.sdiv	names	present	def	0	Init.Omega.IntList
+BitVec.smod	names	present	def	0	Init.Data.BitVec.Basic
+Lean.Omega.LinearCombo.coeffs	names	present	def	0	Init.Omega.LinearCombo
+Nat.le_lt_asymm	names	present	thm	0	Init.Data.Nat.Basic
+Lean.Module.mk.injEq	names	present	thm	0	Init.MetaTypes
+Lean.Omega.Int.add_le_zero_iff_le_neg	names	present	thm	0	Init.Omega.Int
+Int.bmod_add_cancel	names	absent			
+Nat.le_log2	names	present	thm	0	Init.Data.Nat.Lemmas
+Fin.pred_le_pred_iff	names	present	thm	0	Init.Data.Fin.Lemmas
+IO.FS.Metadata.modified	names	present	def	0	Init.System.IO
+USize.toUInt64.match_1	names	absent			
+IO.Condvar	names	absent			
+System.FilePath.pathExists	names	present	def	0	Init.System.IO
+Eq.subst	names	present	thm	1	Init.Prelude
+and_congr_left_eq	names	present	thm	0	Init.PropLemmas
+Int.Int.emod_sub_cancel	names	absent			
+Int.dvd_sub	names	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Fin.natAdd_subNat_cast	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.Data.AC.Context.mk.sizeOf_spec	names	present	thm	1	Init.Data.AC
+bool	names	present	def	2	Init.Control.Basic
+ST.Ref.mk.injEq	names	present	thm	0	Init.System.ST
+Option.pmap.proof_1	names	absent			
+StateCpsT.runK_pure	names	present	thm	2	Init.Control.StateCps
+MonadReaderOf.read	names	present	def	2	Init.Prelude
+List.join	names	absent			
+List.instLawfulBEqListInstBEqList	names	absent			
+List.zipWith_nil_left	names	present	thm	3	Init.Data.List.Basic
+CoeTC.coe	names	present	def	2	Init.Coe
+Fin.coe_cast	names	present	thm	0	Init.Data.Fin.Lemmas
+Fin.induction_zero	names	present	thm	1	Init.Data.Fin.Lemmas
+instToStringFormat	names	present	def	0	Init.Data.ToString.Basic
+Lean.Meta.Rewrite.Config.casesOn	names	present	def	1	Init.Meta.Defs
+Lean.Syntax.formatStxAux	names	present	opaque	0	Init.Data.Format.Syntax
+Decidable.not_imp_comm	names	present	thm	0	Init.PropLemmas
+Bind.recOn	names	present	def	3	Init.Prelude
+Lean.Parser.Tactic.tacticSimp	names	absent			
+IO.Error.resourceExhausted.sizeOf_spec	names	present	thm	0	Init.System.IOError
+Fin.one_lt_succ_succ	names	present	thm	0	Init.Data.Fin.Lemmas
+Nat.isPowerOfTwo_nextPowerOfTwo.isPowerOfTwo_go._unary	names	absent			
+IO.getEnv	names	present	opaque	0	Init.System.IO
+Array.findSomeM.match_2	names	absent			
+instHashableUInt64	names	present	def	0	Init.Data.Hashable
+Fin.le_zero_iff	names	present	thm	0	Init.Data.Fin.Lemmas
+Classical.em.match_2	names	absent			
+Fin.modn.match_1	names	present	def	1	Init.Data.Fin.Basic
+List.noConfusion	names	present	def	2	Init.Prelude
+congrArg	names	present	thm	2	Init.Prelude
+Float.toUSize	names	present	def	0	Init.Data.Float.Float
+Lean.Name.beq_iff_eq	names	present	thm	0	Init.Meta.Defs
+Lean.Parser.Tactic.traceMessage	names	present	def	0	Init.Tactics
+Nat.SOM.Expr.noConfusionType	names	absent			
+Bool.instDecidableExistsBool.proof_3	names	absent			
+Option.getD_map	names	present	thm	2	Init.Data.Option.Lemmas
+Lean.Parser.Category.rintroPat	names	present	def	0	Init.RCases
+Mul.casesOn	names	present	def	2	Init.Prelude
+Std.Identity.casesOn	names	present	def	2	Init.Core
+_private.Init.Meta.0.Lean.Name.hasNum	names	absent			
+or	names	absent			
+Nat.max_zero	names	present	thm	0	Init.Data.Nat.MinMax
+_private.Init.System.IO.0.IO.FS.beqSystemTime.match_1._.Init.System.IO._hyg.2536	names	absent			
+_private.Init.Omega.Constraint.0.Lean.Omega.beqConstraint.match_1._.Init.Omega.Constraint._hyg.65	names	absent			
+BitVec.decEq	names	present	def	0	Init.Prelude
+Nat.testBit_or	names	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+BitVec.eq_of_getMsb_eq	names	absent			
+Nat.Linear.Poly.isZero.match_1	names	absent			
+Subtype.eta	names	present	thm	1	Init.Core
+instBEq	names	absent			
+Float.log10	names	present	opaque	0	Init.Data.Float.Float
+HSub.hSub	names	present	def	3	Init.Prelude
+Lean.Omega.LinearCombo.mul_eval	names	present	thm	0	Init.Omega.LinearCombo
+Lean.Parser.Tactic.Conv.convErw_	names	absent			
+Lean.evalPrio	names	present	def	0	Init.Meta.Defs
+term	names	absent			
+Nat.Linear.PolyCnstr.rhs	names	absent			
+Nat.pow_le_pow_of_le_right.match_1	names	absent			
+Iff.subst	names	present	thm	0	Init.Core
+usize_size_gt_zero	names	absent			
+ExceptT.lift_pure	names	present	thm	2	Init.Control.Lawful.Instances
+Nat.lt_wfRel.match_1	names	absent			
+Lean.Syntax.setInfo	names	present	def	0	Init.Meta.Defs
+HMod.casesOn	names	present	def	4	Init.Prelude
+IO.Process.Stdio.null.sizeOf_spec	names	present	thm	0	Init.System.IO
+IO.Channel.State.closed	names	absent			
+Fin.natAdd_mk	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.Data.AC.Context.unwrap_isNeutral	names	present	thm	1	Init.Data.AC
+UInt16.xor	names	present	def	0	Init.Data.UInt.Basic
+Lean.ParserDescr._sizeOf_1	names	present	def	0	Init.SizeOf
+Std.LawfulLeftIdentity.recOn	names	present	def	3	Init.Core
+Nat.SOM.Mon	names	absent			
+stdNext	names	present	def	0	Init.Data.Random
+Fin.addNat_one	names	present	thm	0	Init.Data.Fin.Lemmas
+PSigma.instWellFoundedRelationPSigma	names	absent			
+Array.unzip.match_1	names	absent			
+Nat.min_eq_min	names	present	thm	0	Init.Data.Nat.MinMax
+EIO.bindTask	names	present	def	1	Init.System.IO
+Int.le_of_add_le_add_left	names	present	thm	0	Init.Data.Int.Order
+List.unzip.match_2	names	absent			
+List.isPrefixOf_nil_left	names	present	thm	1	Init.Data.List.Basic
+not_or_intro	names	present	thm	0	Init.PropLemmas
+FloatArray.toList	names	present	def	0	Init.Data.FloatArray.Basic
+_private.Init.Data.String.Basic.0.String.decEqIterator.proof_1._.Init.Data.String.Basic._hyg.3444	names	absent			
+HOr.noConfusion	names	present	def	4	Init.Prelude
+Array.push	names	present	def	1	Init.Prelude
+Classical.or_iff_not_imp_left	names	present	thm	0	Init.Classical
+CoeTail.casesOn	names	present	def	3	Init.Coe
+BitVec.mul_one	names	present	thm	0	Init.Data.BitVec.Lemmas
+IO.Promise.new	names	present	opaque	0	Init.System.Promise
+_private.Init.Dynamic.0.TypeNameData.proof_1	names	absent			
+ByteArray.forIn.loop	names	present	def	2	Init.Data.ByteArray.Basic
+instReprAtomChar	names	present	def	0	Init.Data.Repr
+Superset	names	present	def	1	Init.Core
+Lean.ParserDescr.nonReservedSymbol.sizeOf_spec	names	present	thm	0	Init.SizeOf
+List.reverseAux_eq	names	present	thm	1	Init.Data.List.Lemmas
+Fin.addCases.proof_2	names	absent			
+unexpandGetElem	names	present	def	0	Init.NotationExtra
+Fin.ne_of_gt	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.MacroScopesView.review.match_1	names	absent			
+Lean.Data.AC.Expr.toList	names	present	def	0	Init.Data.AC
+Int.le_toNat	names	present	thm	0	Init.Data.Int.Order
+Quotient.exact	names	present	thm	1	Init.Core
+instNegFloat	names	present	def	0	Init.Data.Float.Float
+Classical.byContradiction	names	present	thm	0	Init.Classical
+BitVec.iunfoldr	names	present	def	1	Init.Data.BitVec.Folds
+term_	names	absent			
+LawfulMonad.bind_assoc	names	present	thm	2	Init.Control.Lawful.Basic
+HEq.ndrecOn	names	present	def	2	Init.Core
+PSum.inl.injEq	names	present	thm	2	Init.Core
+IO.Process.Stdio.piped.sizeOf_spec	names	present	thm	0	Init.System.IO
+Nat.testBit_implies_ge	names	absent			
+Lean.expandMacros	names	present	opaque	0	Init.Meta.Defs
+Subarray.get	names	present	def	1	Init.Data.Array.Subarray
+Bool.xor_comm	names	present	thm	0	Init.Data.Bool
+Array.reverse.loop._unary.proof_5	names	absent			
+Option.all_some	names	present	thm	1	Init.Data.Option.Basic
+Nat.succ_lt_of_lt_pred	names	present	thm	0	Init.Data.Nat.Basic
+Bool.lt_of_lt_of_le	names	present	thm	0	Init.Data.Bool
+Option.eq_some_iff_get_eq	names	present	thm	1	Init.Data.Option.Lemmas
+Lean.Omega.Coeffs.gcd	names	present	def	0	Init.Omega.Coeffs
+Lean.Omega.LinearCombo.sub_eq_add_neg	names	present	thm	0	Init.Omega.LinearCombo
+Lean.Omega.Fin.ofNat_val_natCast	names	present	thm	0	Init.Omega.Int
+Sep.recOn	names	present	def	3	Init.Core
+IO.Error.timeExpired.sizeOf_spec	names	present	thm	0	Init.System.IOError
+NatPow.noConfusionType	names	present	def	2	Init.Prelude
+Lean.Parser.Tactic.tacticErw__	names	absent			
+Nat.lt_add_left	names	present	thm	0	Init.Data.Nat.Basic
+BitVec.not_def	names	present	thm	0	Init.Data.BitVec.Lemmas
+Bool.ne_of_lt	names	present	thm	0	Init.Data.Bool
+Bool.xor_left_comm	names	present	thm	0	Init.Data.Bool
+System.FilePath.fileName	names	present	def	0	Init.System.FilePath
+String.utf8GetAux	names	present	def	0	Init.Data.String.Basic
+ne_false_of_eq_true.match_1	names	absent			
+ToBool.noConfusionType	names	present	def	2	Init.Control.Basic
+Repr.addAppParen	names	present	def	0	Init.Data.Repr
+term_	names	absent			
+Nat.Linear.Poly.fuse	names	absent			
+HOr.casesOn	names	present	def	4	Init.Prelude
+_private.Init.Data.List.Basic.0.List.reverseAux._eq_2	names	absent			
+Nat.Linear.PolyCnstr.eq_false_of_isUnsat	names	absent			
+Nat.Linear.Expr.of_cancel_le	names	absent			
+Std.Format.defIndent	names	present	def	0	Init.Data.Format.Basic
+Array.insertAt.loop.proof_2	names	absent			
+System.Platform.numBits	names	present	def	0	Init.Prelude
+Nat.mod_div_self	names	present	thm	0	Init.Data.Nat.Lemmas
+Std.Format.joinSep	names	present	def	1	Init.Data.Format.Basic
+Array.uget	names	present	def	1	Init.Data.Array.Basic
+Nat.mul_mod_right	names	present	thm	0	Init.Data.Nat.Div.Basic
+IO.bindTask	names	present	def	1	Init.System.IO
+termWithout_expected_type_	names	present	def	0	Init.Notation
+Array.filter	names	present	def	1	Init.Data.Array.Basic
+Option.not_isSome_iff_eq_none	names	present	thm	1	Init.Data.Option.Lemmas
+Nat.add_one_sub_one	names	present	thm	0	Init.Data.Nat.Basic
+Inter.noConfusionType	names	present	def	2	Init.Core
+UInt64.lt	names	present	def	0	Init.Data.UInt.Basic
+Sigma.mk.sizeOf_spec	names	present	thm	2	Init.Core
+USize.mul	names	present	def	0	Init.Data.UInt.Basic
+IO.FS.Mode.noConfusion	names	present	def	1	Init.System.IO
+Nat.not_succ_le_zero.match_3	names	absent			
+String.set.match_1	names	absent			
+List.get_mem	names	present	thm	1	Init.Data.List.Lemmas
+UInt8.le	names	present	def	0	Init.Prelude
+RandomGen.split	names	present	def	1	Init.Data.Random
+Equivalence.noConfusion	names	absent			
+Lean.Omega.instBEqConstraint	names	present	def	0	Init.Omega.Constraint
+List.getLast_eq_get.match_2	names	absent			
+StateT.instLawfulMonadStateTInstMonadStateT	names	absent			
+Nat.Linear.Expr.of_cancel_lt	names	absent			
+Nat.sub_sub_eq_min.match_1	names	absent			
+Lean.Omega.IntList.sub_eq_add_neg	names	present	thm	0	Init.Omega.IntList
+ByteArray.forIn.loop.proof_4	names	absent			
+Lean.termMacro	names	absent			
+List.enumFrom.match_1	names	absent			
+Lean.Parser.Tactic.inductionAlt	names	present	def	0	Init.Tactics
+SizeOf.noConfusionType	names	present	def	2	Init.SizeOf
+Lean.NameGenerator._sizeOf_1	names	present	def	0	Init.MetaTypes
+ST.Prim.Ref.modify	names	present	def	0	Init.System.ST
+Lean.Parser.Tactic.rcasesPat.explicit	names	present	def	0	Init.RCases
+DoResultSBC.continue.sizeOf_spec	names	present	thm	1	Init.Core
+Int.add_ediv_of_dvd_left	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+List.get_append.match_1	names	absent			
+Nat.pow_two	names	present	thm	0	Init.Data.Nat.Lemmas
+Array.appendList_eq_append	names	present	thm	1	Init.Data.Array.Bootstrap
+Nat.eq_add_of_sub_eq	names	present	thm	0	Init.Data.Nat.Basic
+System.Uri.UriEscape.nine	names	present	def	0	Init.System.Uri
+MonadReaderOf.noConfusionType	names	present	def	3	Init.Prelude
+Fin.mul_comm	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.extractMacroScopes	names	present	def	0	Init.Prelude
+forall_eq	names	present	thm	1	Init.PropLemmas
+Ordering.instDecidableEqOrdering.proof_2	names	absent			
+Int.sub_mul	names	present	thm	0	Init.Data.Int.Lemmas
+Lean.replaceRef	names	present	def	0	Init.Prelude
+optional	names	present	def	2	Init.Control.Basic
+IO.Channel.State.casesOn	names	absent			
+FloatSpec.lt	names	absent			
+Repr.reprPrec	names	present	def	1	Init.Data.Repr
+stdNext.match_1	names	absent			
+Nat.Linear.Expr.toNormPoly	names	absent			
+Std.Format.text.inj	names	present	thm	0	Init.Data.Format.Basic
+Array.insertionSort.swapLoop	names	absent			
+Lean.Omega.LinearCombo.coordinate_eval_8	names	present	thm	0	Init.Omega.LinearCombo
+Nat.recOn	names	present	def	1	Init.Prelude
+sizeOf_thunk	names	present	thm	1	Init.SizeOf
+modify	names	present	def	2	Init.Prelude
+Subtype.existsOfSubtype.match_1	names	absent			
+Option.eq_none_of_isNone.match_1	names	absent			
+ToStream.noConfusion	names	absent			
+ShareCommon.StateFactoryBuilder.recOn	names	present	def	1	Init.ShareCommon
+UInt32._sizeOf_1	names	present	def	0	Init.SizeOf
+ne_true_of_not	names	present	thm	0	Init.Core
+Nat.mul_add_div	names	present	thm	0	Init.Data.Nat.Lemmas
+Nat.add_min_add_right	names	present	thm	0	Init.Data.Nat.MinMax
+Lean.Data.AC.Expr._sizeOf_1	names	present	def	0	Init.Data.AC
+BitVec.getLsb_ofNatLt	names	absent			
+Pow.recOn	names	present	def	3	Init.Prelude
+Not.intro	names	present	thm	0	Init.Core
+instDecidableEqQuotient.match_1	names	absent			
+Fin.natAdd	names	present	def	0	Init.Data.Fin.Basic
+iff_def	names	present	thm	0	Init.Core
+Lean.Parser.Syntax.exact	names	absent			
+Fin.reverseInduction.proof_2	names	absent			
+exists_congr	names	present	thm	1	Init.PropLemmas
+Int.emod_lt_of_pos	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Lean.Parser.Tactic.Conv.convRight	names	present	def	0	Init.Conv
+PSigma.fst	names	present	def	2	Init.Core
+Nat.sub_le_iff_le_add	names	present	thm	0	Init.Data.Nat.Lemmas
+Int.mul_zero	names	present	thm	0	Init.Data.Int.Lemmas
+Array.eq_of_isEqv	names	present	thm	1	Init.Data.Array.DecidableEq
+String.utf8SetAux_of_gt.match_1	names	absent			
+decide_false_eq_false.match_1	names	absent			
+BitVec.toNat_ge_of_msb_true	names	present	thm	0	Init.Data.BitVec.Lemmas
+Classical.inhabited_of_nonempty	names	present	def	1	Init.Classical
+Lean.Parser.Tactic.rcasesPat.quot	names	present	def	0	Init.RCases
+Array.ofSubarray	names	present	def	1	Init.Data.Slice.Array.Iterator
+Decidable.«or_congr_left\\'»	names	absent			
+Nat.fold	names	present	def	1	Init.Data.Nat.Fold
+Task.noConfusionType	names	present	def	2	Init.Core
+Lean.Omega.Int.lt_of_not_ge	names	present	thm	0	Init.Omega.Int
+List.append_cancel_left_eq	names	present	thm	1	Init.Data.List.BasicAux
+UInt16.ofNat	names	present	def	0	Init.Data.UInt.BasicAux
+WellFoundedRelation.noConfusionType	names	present	def	2	Init.WF
+_private.Init.Data.Nat.Linear.0.Nat.Linear.Poly.isZero.match_1.eq_2	names	absent			
+List.drop.match_1	names	absent			
+Fin.sub	names	present	def	0	Init.Data.Fin.Basic
+Lean.Macro.Context.noConfusion	names	present	def	1	Init.Prelude
+Nat.lt_of_sub_pos	names	present	thm	0	Init.Data.Nat.Basic
+Bool.and_or_distrib_right	names	present	thm	0	Init.Data.Bool
+Bool.eq_false_of_le_false	names	present	thm	0	Init.Data.Bool
+Option.instLawfulBEqOptionInstBEqOption.match_1	names	absent			
+Lean.Meta.TransparencyMode.recOn	names	present	def	1	Init.MetaTypes
+List.decidableBEx.proof_1	names	absent			
+Fin.castSucc_lt_succ	names	present	thm	0	Init.Data.Fin.Lemmas
+Lean.NameGenerator.noConfusionType	names	present	def	1	Init.MetaTypes
+List.mapTR	names	present	def	2	Init.Data.List.Basic
+Nat.«le_sub_iff_add_le\\'»	names	absent			
+List.get_cons_succ	names	present	thm	1	Init.Data.List.Lemmas
+List.lengthTR	names	present	def	1	Init.Prelude
+Lean.Omega.IntList.«gcd_cons_div_right\\'»	names	absent			
+instAddFloat	names	present	def	0	Init.Data.Float.Float
+_private.Init.Data.AC.0.Lean.Data.AC.evalList._eq_3	names	absent			
+instMonadOption	names	present	def	1	Init.Data.Option.Basic
+List.head	names	present	def	1	Init.Data.List.Basic
+PProd._sizeOf_1	names	present	def	2	Init.SizeOf
+Substring.toName	names	absent			
+_private.Init.MetaTypes.0.Lean.Meta.beqTransparencyMode._.Init.MetaTypes._hyg.67	names	absent			
+unexpandTSepArray	names	present	def	0	Init.NotationExtra
+«not_and\\'»	names	absent			
+unexpandListToArray	names	present	def	0	Init.NotationExtra
+Lean.Omega.LinearCombo.add	names	present	def	0	Init.Omega.LinearCombo
+String.decLt	names	absent			
+instDecidableEqProd.proof_2	names	absent			
+Nat.dvd_of_mul_dvd_mul_left.match_1	names	absent			
+_private.Init.Meta.0.Lean.Syntax.reprSyntax._.Init.Meta._hyg.3436	names	absent			
+IO.FS.Stream.putStr	names	present	def	0	Init.System.IO
+Substring.takeRightWhileAux.proof_1	names	absent			
+Nat.le.dest.match_1	names	absent			
+eq_of_heq	names	present	thm	1	Init.Prelude
+Option.toList	names	present	def	1	Init.Data.Option.Basic
+Lean.Parser.Tactic.Conv.convNext__	names	absent			
+Lean.instEvalIO	names	absent			
+List.get_cons_zero	names	present	thm	1	Init.Data.List.Lemmas
+Fin.cast_natAdd	names	present	thm	0	Init.Data.Fin.Lemmas
+List.mem_map_of_mem	names	present	thm	2	Init.Data.List.Lemmas
+Nat.add_max_add_right	names	present	thm	0	Init.Data.Nat.MinMax
+Lean.Module.casesOn	names	present	def	1	Init.MetaTypes
+Not.elim	names	present	def	1	Init.Core
+ShareCommon.StateFactoryBuilder.setFind	names	absent			
+String.isEmpty	names	present	def	0	Init.Data.String.Defs
+Int.zero_emod	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+IO.Process.Child.noConfusion	names	present	def	1	Init.System.IO
+ExceptT.run_bind.match_1	names	present	def	2	Init.Control.Lawful.Instances
+ByteArray.size	names	present	def	0	Init.Prelude
+Nat.brecOn	names	present	def	1	Init.Prelude
+imp_self	names	present	thm	0	Init.Core
+String.Iterator.extract	names	absent			
+List.all	names	present	def	1	Init.Data.List.Basic
+Bool.atLeastTwo_false_right	names	present	thm	0	Init.Data.BitVec.Bitblast
+Coe.noConfusionType	names	present	def	3	Init.Coe
+String.foldr	names	present	def	1	Init.Data.String.Iterate
+_auto._.Init.Control.Lawful._hyg.1733	names	absent			
+Nat.nextPowerOfTwo.proof_1	names	absent			
+Unit	names	present	def	0	Init.Prelude
+Nat.repr	names	present	def	0	Init.Data.Repr
+ShareCommon.StateFactoryBuilder.mapInsert	names	present	def	0	Init.ShareCommon
+SizeOf.sizeOf	names	present	def	1	Init.SizeOf
+_private.Init.Data.Fin.Iterate.0.Fin.hIterateFrom_elim.match_1	names	absent			
+default.sizeOf	names	present	def	1	Init.SizeOf
+Char.isValidChar_of_isValidChar_Nat	names	absent			
+Fin.exists_fin_two	names	present	thm	0	Init.Data.Fin.Lemmas
+BitVec.instReprBitVec	names	absent			
+Array.findRevM	names	absent			
+Lean.evalOptPrio.match_1	names	absent			
+or_assoc	names	present	thm	0	Init.SimpLemmas
+Int.ediv_neg	names	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+BitVec.instComplementBitVec	names	absent			
+Lean.Parser.Tactic.Conv.nestedConv	names	present	def	0	Init.Conv
+term_	names	absent			
+IO.instNonemptyPromise	names	present	thm	0	Init.System.Promise
+Nat.le_succ	names	present	thm	0	Init.Prelude
+String.startsWith	names	present	def	0	Init.Data.String.TakeDrop
+String.Iterator.prev	names	absent			
+IO.Process.StdioConfig.mk.sizeOf_spec	names	present	thm	0	Init.System.IO
+IO.FS.Stream.putStrLn	names	present	def	0	Init.System.IO
+USize.le	names	present	def	0	Init.Data.UInt.BasicAux
+List.reverse_nil	names	present	thm	1	Init.Data.List.Basic
+UInt8.shiftLeft	names	present	def	0	Init.Data.UInt.Basic
+Acc.brecOn	names	present	thm	1	Init.WF
+String.utf8SetAux	names	present	def	0	Init.Data.String.Basic
+Option.getD_some	names	present	thm	1	Init.Data.Option.Basic
+List.eq_nil_iff_forall_not_mem	names	present	thm	1	Init.Data.List.Lemmas
+Lean.binderTerm	names	absent			
+String.toNat	names	absent			
+Lean.MonadQuotation.recOn	names	present	def	1	Init.Prelude
+Lean.Parser.Tactic.«refine\\'»	names	absent			
+BitVec.«toNat_zeroExtend\\'»	names	absent			
+Nat.«add_lt_of_lt_sub\\'»	names	absent			
+Nat.«sub_le_iff_le_add\\'»	names	absent			
+Nat.«le_sub_iff_add_le\\'»	names	absent			
+Lean.Omega.IntList.«gcd_cons_div_right\\'»	names	absent			
+Fin.le_def	names	present	thm	0	Init.Data.Fin.Lemmas
+«forall_congr\\'»	names	absent			
+Int.eq_natAbs_of_zero_le.match_1	names	absent			
+Lean.Omega.LinearCombo.const	names	present	def	0	Init.Omega.LinearCombo
+Int.subNatNat_elim.match_1	names	absent			
+List.«forM_nil\\'»	names	absent			
+Int.lt_of_sub_pos	names	present	thm	0	Init.Data.Int.Order
+Substring.takeRight	names	absent			
+iff_true	names	present	thm	0	Init.SimpLemmas
+ForIn.recOn	names	present	def	5	Init.Core
+«not_and\\'»	names	absent			
+Substring.dropWhile	names	absent			
+String.foldrAux._unary.proof_1	names	absent			
+instReprExcept.match_1	names	present	def	3	Init.Data.ToString.Basic
+OptionT.tryCatch	names	present	def	3	Init.Control.Option
+String.get	names	present	def	0	Init.Data.String.Basic
+«iff_def\\'»	names	absent			
+FloatArray.foldlM.loop	names	absent			
+instMinFloat	names	present	def	0	Init.Data.Float.Float
+_private.Init.Data.Nat.Basic.0.Nat.repeatTR.loop._eq_2	names	absent			
+Nat.le_max_left	names	present	thm	0	Init.Data.Nat.MinMax
+String.Pos.mk.sizeOf_spec	names	present	thm	0	Init.Data.String.Defs
+StdGen.noConfusion	names	present	def	1	Init.Data.Random
+Lean.Omega.instDecidableEqLinearCombo	names	present	def	0	Init.Omega.LinearCombo
+HomogeneousPow.noConfusion	names	present	def	2	Init.Prelude
+Nat.«pow_mul\\'»	names	absent			
+PSum.inr.sizeOf_spec	names	present	thm	2	Init.Core
+Substring.bsize	names	present	def	0	Init.Data.String.Substring
+Int.noConfusion	names	present	def	1	Init.Data.Int.Basic
+Int.zero_ne_negSucc	names	present	thm	0	Init.Data.Int.Lemmas
+Lean.Omega.Constraint.noConfusion	names	present	def	1	Init.Omega.Constraint
+List.notElem	names	absent			
+Int.add_assoc.match_1	names	absent			
+Lean.Omega.LinearCombo.noConfusion	names	present	def	1	Init.Omega.LinearCombo
+Array.append_eq_append	names	present	thm	1	Init.Data.Array.Bootstrap
+List.enumFrom	names	absent			
+Int.ofNat_add_negSucc	names	present	thm	0	Init.Data.Int.Lemmas
+Subtype._sizeOf_inst	names	present	def	1	Init.SizeOf
+Std.Associative.noConfusion	names	absent			
+Insert.noConfusion	names	present	def	3	Init.Core
+ULift._sizeOf_1	names	present	def	2	Init.SizeOf
+Nat.Linear.Expr.add.inj	names	absent			
+Int.sub_eq_add_neg	names	present	thm	0	Init.Data.Int.Lemmas
+Option.instForAllOptionDecidableForAllMemInstMembershipOption.match_1	names	absent			
+Lean.Data.AC.removeNeutrals	names	present	def	1	Init.Data.AC
+HAppend.noConfusion	names	present	def	4	Init.Prelude
+Lean.Name.beq.match_1	names	absent			
+List.append_cancel_left	names	present	thm	1	Init.Data.List.BasicAux
+IO.Channel.State._sizeOf_1	names	absent			
+Bool.or_eq_true_iff	names	present	thm	0	Init.Data.Bool
+Decidable.«or_congr_left\\'»	names	absent			
+instDecidableEqPos	names	absent			
+Subtype.sizeOf	names	present	thm	1	Init.SizeOfLemmas
+Fin.val_lt_of_le	names	present	thm	0	Init.Data.Fin.Basic
+Lean.Omega.IntList.sum_cons	names	present	thm	0	Init.Omega.IntList
+System.FilePath.walkDir.go.match_1	names	absent			
+Std.LawfulIdentity.noConfusion	names	absent			
+IO.FileRight._sizeOf_1	names	present	def	0	Init.System.IO
+Nat.Linear.Poly.sort.go	names	absent			
+IO.Error.inappropriateType.inj	names	present	thm	0	Init.System.IOError
+Nat.sub_self	names	present	thm	0	Init.Data.Nat.Basic
+Int.le_min.match_1	names	absent			
+OptionT.instMonadOptionT	names	absent			
+Nat.div_le_of_le_mul.match_1	names	absent			
+Std.Format._sizeOf_inst	names	present	def	0	Init.Data.Format.Basic
+System.FilePath.fileStem.match_1	names	absent			
+Int.toNat_add.match_1	names	absent			
+Array.mapIdxM.map.match_1	names	absent			
+and_congr_left_iff	names	present	thm	0	Init.SimpLemmas
+Int.dvd_neg.match_1	names	absent			
+Int.lt.dest.match_1	names	absent			
+Ordering.noConfusion	names	present	def	1	Init.Data.Ord.Basic
+IO.FS.instBEqSystemTime	names	present	def	0	Init.System.IO
+Std.Format.tag.sizeOf_spec	names	present	thm	0	Init.Data.Format.Basic
+Array.anyM.loop.proof_4	names	absent			
+MonadExcept.noConfusion	names	present	def	4	Init.Prelude
+Lean.Omega.IntList.get_cons_succ	names	present	thm	0	Init.Omega.IntList
+Lean.Meta.Occurrences.neg.injEq	names	present	thm	0	Init.MetaTypes
+Nat.«add_sub_cancel\\'»	names	absent			
+Lean.SourceInfo._sizeOf_inst	names	present	def	0	Init.SizeOf
+List.isPrefixOf_cons₂	names	present	thm	1	Init.Data.List.Basic
+Nat.sub_lt_succ	names	present	thm	0	Init.Data.Nat.Lemmas
+Lean.Loop.noConfusionType	names	present	def	1	Init.While
+Int.toNat_add	names	present	thm	0	Init.Data.Int.Order
+List.findSomeM	names	absent			
+Lean.Data.AC.evalList	names	present	def	2	Init.Data.AC
+Nat.Linear.PolyCnstr.mk.sizeOf_spec	names	absent			
+Nat.Linear.Expr._sizeOf_inst	names	absent			
+Bool.atLeastTwo_true_right	names	present	thm	0	Init.Data.BitVec.Bitblast
+ShareCommon.StateFactoryBuilder.noConfusionType	names	present	def	1	Init.ShareCommon
+Nat.allM.loop	names	absent			
+Array.findIdx.loop.proof_4	names	absent			
+List.zipWith_cons_cons	names	present	thm	3	Init.Data.List.Basic
+Lean.Omega.IntList.set_cons_succ	names	present	thm	0	Init.Omega.IntList
+EStateM.Result.ok.injEq	names	present	thm	1	Init.Core
+Lean.Omega.Coeffs.map_length	names	present	thm	0	Init.Omega.Coeffs
+Bool.lt_of_le_of_lt	names	present	thm	0	Init.Data.Bool
+instMonadBaseIO	names	present	def	0	Init.System.IO
+ByteArray.instGetElemByteArrayNatUInt8LtInstLTNatSize	names	absent			
+Lean.Data.AC.Variable.mk.inj	names	present	thm	1	Init.Data.AC
+List.hasDecidableLt.match_2	names	absent			
+Lean.Omega.Decidable.not_iff_iff_and_not_or_not_and	names	present	thm	0	Init.Omega.Logic
+IO.FS.SystemTime.mk.injEq	names	present	thm	0	Init.System.IO
+IO.Error.toString.match_1	names	absent			
+IO.FS.Metadata._sizeOf_inst	names	present	def	0	Init.System.IO
+List.reverse_append	names	present	thm	1	Init.Data.List.Lemmas
+Nat.eq_zero_of_add_eq_zero.match_1	names	absent			
+Int.mul_def	names	present	thm	0	Init.Data.Int.Lemmas
+Lean.Omega.LinearCombo.sub_coeffs	names	present	thm	0	Init.Omega.LinearCombo
+Nat.pred_inj.match_1	names	absent			
+UInt8.noConfusionType	names	present	def	1	Init.Prelude
+Nat.Linear.Expr.mulL.sizeOf_spec	names	absent			
+List.zipWithAll_cons_cons	names	present	thm	3	Init.Data.List.Basic
+Lean.ParserDescr.symbol.sizeOf_spec	names	present	thm	0	Init.SizeOf
+Option.join_join	names	present	thm	1	Init.Data.Option.Lemmas
+_private.Init.Omega.Constraint.0.Lean.Omega.Constraint.«sat\\'»._eq_1	names	absent			
+cast_heq	names	present	thm	1	Init.Core
+Nat.SOM.Expr.add.injEq	names	absent			
+Lean.Macro.Exception.noConfusion	names	present	def	1	Init.Prelude
+Array.forIn.loop.proof_3	names	absent			
+PSigma.lexNdepWf	names	present	thm	2	Init.WF
+Bool.decide_true_eq	names	present	thm	0	Init.Data.Bool
+dite_cond_eq_true	names	present	thm	1	Init.SimpLemmas
+Nat.Linear.PolyCnstr.eq_true_of_isValid	names	absent			
+Int.ofNat_mul_negOfNat	names	present	thm	0	Init.Data.Int.Lemmas
+Nat.instTransNatLeInstLENatLtInstLTNat	names	absent			
+Lean.Omega.Constraint._sizeOf_1	names	present	def	0	Init.Omega.Constraint
+TC.accessible	names	absent			
+Lean.Meta.instBEqOccurrences	names	present	def	0	Init.MetaTypes
+Nat.le_zero	names	present	thm	0	Init.Data.Nat.Basic
+Lean.Meta.TransparencyMode.noConfusionType	names	present	def	1	Init.MetaTypes
+Nat.forM.loop	names	absent			
+Bool.xor_right_comm	names	present	thm	0	Init.Data.Bool
+ShareCommon.StateFactoryImpl.noConfusion	names	present	def	1	Init.ShareCommon
+And.imp	sample:Init	present	thm	0	Init.PropLemmas
+Array.all_filterMap'	sample:Init	present	thm	2	Init.Data.Array.Lemmas
+Array.any_eq_false._simp_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.append_inj_left	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.attachWith_eq_map_attach	sample:Init	present	thm	1	Init.Data.Array.Attach
+Array.back?_pop	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.compare_eq_compareLex	sample:Init	present	thm	1	Init.Data.Ord.Array
+Array.countP_push_of_pos	sample:Init	present	thm	1	Init.Data.Array.Count
+Array.elem_eq_mem	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.eraseIdx_replicate	sample:Init	present	thm	1	Init.Data.Array.Erase
+Array.erase_of_not_mem	sample:Init	present	thm	1	Init.Data.Array.Erase
+Array.extract_eq_pop	sample:Init	present	thm	1	Init.Data.Array.Extract
+Array.filterMap_map	sample:Init	present	thm	3	Init.Data.Array.Lemmas
+Array.finIdxOf?_eq_none_iff	sample:Init	present	thm	1	Init.Data.Array.Find
+Array.find?_replicate_eq_some_iff	sample:Init	present	thm	1	Init.Data.Array.Find
+Array.findIdx?_eq_some_le_of_findIdx?_eq_some	sample:Init	present	thm	1	Init.Data.Array.Find
+Array.findSome?_replicate_of_isNone	sample:Init	present	thm	2	Init.Data.Array.Find
+Array.flatten_eq_empty_iff	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.foldlM_wfParam	sample:Init	present	thm	3	Init.Data.Array.Monadic
+Array.foldrM.eq_1	sample:Init	present	thm	3	Init.Data.Array.Bootstrap
+Array.foldr_hom	sample:Init	present	thm	3	Init.Data.Array.Lemmas
+Array.forM_eq_forM	sample:Init	present	thm	3	Init.Data.Array.Basic
+Array.getElem?_extract_of_lt._proof_2	sample:Init	present	thm	1	Init.Data.Array.Extract
+Array.getElem?_zipWithAll	sample:Init	present	thm	3	Init.Data.Array.Zip
+Array.getElem_insertIdx_self	sample:Init	present	thm	1	Init.Data.Array.InsertIdx
+Array.getElem_shrink	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.idRun_forIn_yield_eq_foldl	sample:Init	present	thm	2	Init.Data.Array.Monadic
+Array.instIsLinearOrderOfLawfulOrderLT	sample:Init	present	thm	1	Init.Data.Array.Lex.Lemmas
+Array.isEqvAux.match_1.congr_eq_2	sample:Init	present	thm	2	Init.Data.Array.DecidableEq
+Array.le_total	sample:Init	present	thm	1	Init.Data.Array.Lex.Lemmas
+Array.mapFinIdx_append._proof_4	sample:Init	present	thm	1	Init.Data.Array.MapIdx
+Array.mapIdx_eq_replicate_iff	sample:Init	present	thm	2	Init.Data.Array.MapIdx
+Array.map_eq_foldl	sample:Init	present	thm	2	Init.Data.Array.Lemmas
+Array.map_toList_inj	sample:Init	present	thm	2	Init.Data.Array.Monadic
+Array.mem_eraseP_of_neg._simp_1	sample:Init	present	thm	1	Init.Data.Array.Erase
+Array.mem_pmap_of_mem	sample:Init	present	thm	2	Init.Data.Array.Attach
+Array.min?_toList._cbv_eval_1	sample:Init	present	thm	1	Init.Data.Array.MinMax
+Array.mul_length_le_sum_of_min?_eq_some_nat	sample:Init	present	thm	0	Init.Data.Array.Nat
+Array.ofFn_succ'	sample:Init	present	thm	1	Init.Data.Array.OfFn
+Array.popWhile_filter	sample:Init	present	thm	1	Init.Data.Array.Extract
+Array.qpartition.congr_simp	sample:Init	present	thm	1	Init.Data.Array.QSort.Basic
+Array.replicate_inj._simp_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.reverse_zipWith	sample:Init	present	thm	3	Init.Data.Array.Zip
+Array.set_pop	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.size_filter_pos_iff	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.size_zipWith	sample:Init	present	thm	3	Init.Data.Array.Lemmas
+Array.sum_replicate_int	sample:Init	present	thm	0	Init.Data.Array.Int
+Array.toArray_toList	sample:Init	present	thm	1	Init.Data.Array.Basic
+Array.toList_mkSlice_rii	sample:Init	present	thm	1	Init.Data.Slice.Array.Lemmas
+Array.uset.eq_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+Array.zip_map	sample:Init	present	thm	4	Init.Data.Array.Zip
+BitVec.add_def	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.and_self	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.clz._proof_2	sample:Init	present	thm	0	Init.Data.BitVec.Basic
+BitVec.cpopLayer._proof_2	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.divRec_succ	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.extractLsb'_cons	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.flattenList_eq_flattenListFast	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.getElem_ofBool	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.getElem_xor	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.getLsbD_of_zero_length	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.getMsbD_add	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.getMsbD_srem	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.instLinearOrderPackage._proof_5	sample:Init	present	thm	0	Init.Data.BitVec.Package
+BitVec.le_toNat_iff_getLsbD_eq_true	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.msb_eq_getLsbD_last	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.mulRec.eq_2	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.neg_mul_comm	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.not_neg	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.ofFin_uInt8ToFin	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+BitVec.ofNat_mul	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.replicate_succ'._proof_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.sdiv_eq_and	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.setWidth_setWidth_eq_self	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.signExtend_eq	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.srem_one	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.sub_toNat_mod_cancel_of_msb_true	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.toFin_sshiftRight_of_msb_true	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.toInt_mul_of_not_smulOverflow	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.toInt_sub_toInt_lt_twoPow_iff	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.toNat_lt_iff_getLsbD_eq_false	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.toNat_smod	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+BitVec.udiv_eq	sample:Init	present	thm	0	Init.Data.BitVec.Basic
+BitVec.uppcRec_true_iff	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+BitVec.zero_eq	sample:Init	present	thm	0	Init.Data.BitVec.Basic
+Bool.and_or_inj_right	sample:Init	present	thm	0	Init.Data.Bool
+Bool.cond_eq_true_distrib	sample:Init	present	thm	0	Init.Data.Bool
+Bool.dite_then_true	sample:Init	present	thm	0	Init.PropLemmas
+Bool.eq_true_or_eq_false_self._simp_1	sample:Init	present	thm	0	Init.Data.Bool
+Bool.ite_false_left_eq_true._simp_1	sample:Init	present	thm	0	Init.PropLemmas
+Bool.not_and_eq_left_iff_and._simp_1	sample:Init	present	thm	0	Init.Data.Bool
+Bool.or_eq_false_iff._simp_1	sample:Init	present	thm	0	Init.Data.Bool
+Bool.toNat_le	sample:Init	present	thm	0	Init.Data.Bool
+ByteArray.append_eq_empty_iff._simp_1	sample:Init	present	thm	0	Init.Data.ByteArray.Lemmas
+ByteArray.extract_append_eq_right	sample:Init	present	thm	0	Init.Data.ByteArray.Lemmas
+ByteArray.instLinearOrderPackage._proof_1	sample:Init	present	thm	0	Init.Data.ByteArray.Lex
+ByteArray.toList.eq_1	sample:Init	present	thm	0	Init.Data.ByteArray.Lemmas
+ByteArray.utf8DecodeChar?.assemble₄.eq_def	sample:Init	present	thm	0	Init.Data.String.Decode
+Char.instLawfulHasSize_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.Char
+Char.map_ordinal_succ?	sample:Init	present	thm	0	Init.Data.Char.Ordinal
+Char.succ?_eq	sample:Init	present	thm	0	Init.Data.Char.Ordinal
+Classical.imp_and_neg_imp_iff	sample:Init	present	thm	0	Init.Classical
+Decidable.imp_or	sample:Init	present	thm	0	Init.PropLemmas
+DoResultPR.pure.inj	sample:Init	present	thm	1	Init.Core
+Dyadic.blt.eq_1	sample:Init	present	thm	0	Init.Data.Dyadic.Basic
+Dyadic.neg.eq_1	sample:Init	present	thm	0	Init.Data.Dyadic.Basic
+Dyadic.toRat._proof_4	sample:Init	present	thm	0	Init.Data.Dyadic.Basic
+EStateM.Result.ok.injEq	sample:Init	present	thm	1	Init.Core
+Except.map.eq_2	sample:Init	present	thm	3	Init.Control.Except
+ExceptT.run_bind	sample:Init	present	thm	2	Init.Control.Lawful.Instances
+Fin.addNat_mk	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.castSucc_lt_iff_succ_le	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.eq_last_of_not_lt	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.foldr.loop.match_1.congr_eq_2	sample:Init	present	thm	2	Init.Data.Fin.Fold
+Fin.instLawfulOrderLT	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.le_or_lt	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.mk_uInt8ToNat._proof_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+Fin.ofNat_val_eq_self	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.rev_le_rev	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.succ_cast_eq	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Fin.val_ne_iff	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+Float.Model.UnpackedFloat.Accuracy.inexact.injEq	sample:Init	present	thm	0	Init.Data.Float.Model.Unpacked.Round
+Float.Model.valid	sample:Init	present	thm	0	Init.Data.Float.Model.Float
+Function.LeftInverse.id	sample:Init	present	thm	2	Init.Data.Function
+IO.Error.interrupted.injEq	sample:Init	present	thm	0	Init.System.IOError
+IO.FS.FileType.symlink.sizeOf_spec	sample:Init	present	thm	0	Init.System.IO
+ISize.add_eq_left._simp_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.le_antisymm_iff	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.minValue_le	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.neg_zero	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.ofIntClamp_int16ToInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.ofNat_le_iff_le	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.toBitVec32_abs	sample:Init	present	thm	0	Init.Data.SInt.IntToBitVec
+ISize.toBitVec64_toInt32	sample:Init	present	thm	0	Init.Data.SInt.IntToBitVec
+ISize.toInt16_ofInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.toInt8_neg	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.toInt_ofNat_of_lt_two_pow_numBits	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+ISize.toUSize_or	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Iff.refl	sample:Init	present	thm	0	Init.Core
+Int.Internal.Linear.Expr.neg.sizeOf_spec	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.Poly.addConst_k_eq_addConst	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.Poly.div.eq_def	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.Poly.leadCoeff.match_1.congr_eq_1	sample:Init	present	thm	1	Init.Data.Int.Linear
+Int.Internal.Linear.cooper_dvd_right_split_ineq_cert.eq_1	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.ediv_emod	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.eq_of_le_ge_cert.eq_1	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.mod_eq	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.Internal.Linear.sub_fold	sample:Init	present	thm	0	Init.Data.Int.Linear
+Int.add_le_add_iff_left	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.add_neg_fmod_self	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.bmod_add_bmod	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.compare_swap	sample:Init	present	thm	0	Init.Data.Int.Compare
+Int.dvd_lcm_left	sample:Init	present	thm	0	Init.Data.Int.Gcd
+Int.dvd_zero._simp_1	sample:Init	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Int.ediv_lt_ediv_iff_of_dvd_of_neg_of_neg	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.emod_emod	sample:Init	present	thm	0	Init.Data.Int.DivMod.Bootstrap
+Int.eq_neg_of_eq_neg	sample:Init	present	thm	0	Init.Data.Int.Lemmas
+Int.fdiv_eq_zero_of_lt	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.fmod_nonneg	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.gcd_eq_right	sample:Init	present	thm	0	Init.Data.Int.Gcd
+Int.gcd_pos_of_ne_zero_right	sample:Init	present	thm	0	Init.Data.Int.Gcd
+Int.getElem!_toArray_rcc_eq_add	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.getElem?_toArray_rco_eq_some	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.getElem_toArray_roo	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.isLE_compare	sample:Init	present	thm	0	Init.Data.Int.Compare
+Int.lcm_eq_right_iff_dvd	sample:Init	present	thm	0	Init.Data.Int.Gcd
+Int.le_add_of_sub_left_le	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.le_shiftRight_of_nonneg	sample:Init	present	thm	0	Init.Data.Int.Bitwise.Lemmas
+Int.lt_mul_of_tdiv_lt	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.map_add_toList_roc'	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.mul_add_fdiv_right	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.mul_fmod	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.mul_neg_one	sample:Init	present	thm	0	Init.Data.Int.Lemmas
+Int.natAbs_add_of_nonpos	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.natAbs_sub_of_nonneg_of_le	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.neg.match_1.congr_eq_1	sample:Init	present	thm	1	Init.Data.Int.Order
+Int.neg_add	sample:Init	present	thm	0	Init.Data.Int.Lemmas
+Int.neg_lt_iff	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.neg_ofNat_succ	sample:Init	present	thm	0	Init.Data.Int.Lemmas
+Int.ofNat.injEq	sample:Init	present	thm	0	Init.Data.Int.Basic
+Int.one_ediv	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.shiftLeft_shiftRight_eq_shiftLeft_of_le	sample:Init	present	thm	0	Init.Data.Int.Bitwise.Lemmas
+Int.sign_nonneg_iff._simp_1	sample:Init	present	thm	0	Init.Data.Int.Order
+Int.sub_emod_left	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.sub_mul_emod_self_right	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.tdiv_eq_zero_of_lt	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+Int.toArray_rcc_eq_empty_iff._simp_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.toArray_roc_eq_singleton_iff	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.toList_rcc_succ_succ	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.toList_roo_eq_if	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+Int.toNat_pow_of_nonneg	sample:Init	present	thm	0	Init.Data.Int.Pow
+Int.zero_max_ofNat	sample:Init	present	thm	0	Init.Data.Int.Order
+Int16.iSizeMinValue_le_toInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.lt_trans	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.neg_one_xor	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int16.ofIntClamp.eq_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.ofNat_int8ToNatClampNeg	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.toBitVec64_toISize	sample:Init	present	thm	0	Init.Data.SInt.IntToBitVec
+Int16.toISize_ofNat	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.toInt64_or	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int16.toInt_ofIntTruncate	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int16.toUInt16_xor	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int32.and_not_self	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int32.left_eq_add._simp_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.neg_mul	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.ofBitVec_le_iff_sle	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.ofInt_eq_iff_bmod_eq_toInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.shiftRight_or	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int32.toBitVec_toInt16	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.toInt64_and	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int32.toInt_le_iSizeMaxValue	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int32.toNat_toInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.add_left_neg	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.le_minValue_iff._simp_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.ne_iff_toBitVec_ne	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.not_xor	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+Int64.ofIntLE_int32ToInt._proof_2	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.one_mul	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.toBitVec_minValue	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.toInt16_ofInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.toInt_bmod_size	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int64.toNatClampNeg_pos_iff	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.add_eq_left._simp_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.le_iff_lt_or_eq	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.mul_neg	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.not_maxValue_lt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.ofIntLE_int64ToInt	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.pow_zero	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.toBitVec_ofNat	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.toInt16_neg_of_ne	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.toInt64_toISize	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.toInt_toInt64	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+Int8.xor_right_inj._simp_1	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+LawfulMonad.map_pure'	sample:Init	present	thm	2	Init.Control.Lawful.Basic
+Lean.Data.AC.List.two_step_induction._proof_2	sample:Init	present	thm	0	Init.Data.AC
+Lean.Data.AC.sort.loop.match_1.congr_eq_2	sample:Init	present	thm	1	Init.Data.AC
+Lean.Grind.AC.Seq.denote_union	sample:Init	present	thm	1	Init.Grind.AC
+Lean.Grind.AC.Seq.union_k.eq_1	sample:Init	present	thm	0	Init.Grind.AC
+Lean.Grind.AC.eq_simp_rhs_suffix	sample:Init	present	thm	1	Init.Grind.AC
+Lean.Grind.AddCommGroup.sub_eq_add_neg	sample:Init	present	thm	1	Init.Grind.Module.Basic
+Lean.Grind.CommRing.Expr.denoteS_add_of	sample:Init	present	thm	1	Init.Grind.Ring.CommSemiringAdapter
+Lean.Grind.CommRing.Expr.eq_of_kronLin	sample:Init	present	thm	1	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.Expr.mul.inj	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Expr.toLinQ.eq_def	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.Expr.toPoly.match_4.congr_eq_4	sample:Init	present	thm	1	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Expr.toPolyQ_cert.eq_1	sample:Init	present	thm	0	Init.Grind.Ring.FieldSolver
+Lean.Grind.CommRing.Expr.toPoly_nc.eq_11	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.MList.nil.sizeOf_spec	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.Mon.denote_mulPow_nc	sample:Init	present	thm	1	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Mon.revlexFuel.eq_def	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.PPoly.NonNeg.coeff	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.PPoly.denoteG_neg	sample:Init	present	thm	1	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.PPoly.kron_neg	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.PPoly.norm1_pairs_k	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.Poly.add.inj	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Poly.combineC._unary._proof_3	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Poly.denoteS.match_1.congr_eq_2	sample:Init	present	thm	1	Init.Grind.Ring.CommSemiringAdapter
+Lean.Grind.CommRing.Poly.denote_mulC_go	sample:Init	present	thm	1	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Poly.insert.eq_def	sample:Init	present	thm	0	Init.Grind.Ring.CommSemiringAdapter
+Lean.Grind.CommRing.Poly.mulConstC.eq_1	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.Poly.norm1_k_eq	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.Poly.toPolyQ.eq_1	sample:Init	present	thm	0	Init.Grind.Ring.FieldSolver
+Lean.Grind.CommRing.Stepwise.d_stepsP	sample:Init	present	thm	1	Init.Grind.Ring.Packed
+Lean.Grind.CommRing.d_normEq0_cert.eq_1	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.eq_norm_unsat_expr	sample:Init	present	thm	0	Init.Grind.Ring.IntSolver
+Lean.Grind.CommRing.instBEqPoly.beq_spec_1	sample:Init	present	thm	0	Init.Grind.Ring.CommSolver
+Lean.Grind.CommRing.le_of_kronQLin_rel	sample:Init	present	thm	1	Init.Grind.Ring.Kronecker
+Lean.Grind.CommRing.lt_of_kron_rel	sample:Init	present	thm	1	Init.Grind.Ring.Kronecker
+Lean.Grind.Field.IsOrdered.lt_mul_inv_iff_lt_mul_of_neg	sample:Init	present	thm	1	Init.Grind.Ordered.Field
+Lean.Grind.Field.intCast_div_of_dvd	sample:Init	present	thm	1	Init.Grind.Ring.Field
+Lean.Grind.Fin.neg_mul	sample:Init	present	thm	0	Init.GrindInstances.Ring.Fin
+Lean.Grind.IntModule.OfNatModule.instOrderedAddQ	sample:Init	present	thm	1	Init.Grind.Module.Envelope
+Lean.Grind.IsCharP.ofNat_eq_zero_iff	sample:Init	present	thm	1	Init.Grind.Ring.Basic
+Lean.Grind.Linarith.Expr.toPoly'.eq_1	sample:Init	present	thm	0	Init.Grind.Ordered.Linarith
+Lean.Grind.Linarith.Poly.denote'.go.match_1.congr_eq_2	sample:Init	present	thm	1	Init.Grind.Ordered.Linarith
+Lean.Grind.Linarith.eq_diseq_subst1_cert.eq_1	sample:Init	present	thm	0	Init.Grind.Ordered.Linarith
+Lean.Grind.LinearOrder.le_of_not_lt	sample:Init	present	thm	1	Init.Grind.Ordered.Order
+Lean.Grind.Order.le_eq_true_of_le_k	sample:Init	present	thm	1	Init.Grind.Order
+Lean.Grind.OrderedAdd.add_lt_right	sample:Init	present	thm	1	Init.Grind.Ordered.Module
+Lean.Grind.OrderedRing.neg_one_lt_zero	sample:Init	present	thm	1	Init.Grind.Ordered.Ring
+Lean.Grind.Ring.OfSemiring.mk_le_mk	sample:Init	present	thm	1	Init.Grind.Ring.Envelope
+Lean.Grind.Ring.intCast_mul_comm	sample:Init	present	thm	1	Init.Grind.Ring.Basic
+Lean.Grind.Semiring.natCast_zero	sample:Init	present	thm	1	Init.Grind.Ring.Basic
+Lean.Grind.beq_eq_false_of_diseq	sample:Init	present	thm	1	Init.Grind.Lemmas
+Lean.Grind.imp_eq_of_eq_false_left	sample:Init	present	thm	0	Init.Grind.Lemmas
+Lean.Grind.instCommRingUInt16._proof_1	sample:Init	present	thm	0	Init.GrindInstances.Ring.UInt
+Lean.Grind.instIsCharPUInt16OfNatNat	sample:Init	present	thm	0	Init.GrindInstances.Ring.UInt
+Lean.Grind.of_decide_eq_false	sample:Init	present	thm	0	Init.Grind.Lemmas
+Lean.Meta.LiftLetsConfig.mk.sizeOf_spec	sample:Init	present	thm	0	Init.MetaTypes
+Lean.Omega.Coeffs.combo_eq_smul_add_smul	sample:Init	present	thm	0	Init.Omega.Coeffs
+Lean.Omega.Constraint.trivial_say	sample:Init	present	thm	0	Init.Omega.Constraint
+Lean.Omega.Int.ofNat_natAbs	sample:Init	present	thm	0	Init.Omega.Int
+Lean.Omega.IntList.get.eq_1	sample:Init	present	thm	0	Init.Omega.IntList
+Lean.Omega.IntList.sum_cons	sample:Init	present	thm	0	Init.Omega.IntList
+Lean.Omega.bmod_coeffs.eq_1	sample:Init	present	thm	0	Init.Omega.Constraint
+Lean.Order.FlatOrder.instOrder._proof_2	sample:Init	present	thm	1	Init.Internal.Order.Basic
+Lean.Order.Seq.monotone_seq	sample:Init	present	thm	3	Init.Internal.Order.Lemmas
+Lean.Order.instCCPOESTOfNonempty._proof_3	sample:Init	present	thm	0	Init.Internal.Order.Basic
+Lean.Order.instMonoBindEST	sample:Init	present	thm	0	Init.Internal.Order.Basic
+Lean.Order.prod_csup_eq	sample:Init	present	thm	2	Init.Internal.Order.Basic
+Lean.Sym.Char.lt_eq_true	sample:Init	present	thm	0	Init.Sym.Lemmas
+Lean.Sym.Rat.eq_eq_true	sample:Init	present	thm	0	Init.Sym.Lemmas
+Lean.Sym.dite_cond_congr	sample:Init	present	thm	1	Init.Sym.Lemmas
+Lean.TSyntax.mk.sizeOf_spec	sample:Init	present	thm	0	Init.SizeOf
+List.IsPrefix.findIdx_eq_of_findIdx_lt_length	sample:Init	present	thm	1	Init.Data.List.Find
+List.MergeSort.Internal.mergeSort_eq_mergeSortTR₂	sample:Init	present	thm	1	Init.Data.List.Sort.Impl
+List.Pairwise.eraseP	sample:Init	present	thm	1	Init.Data.List.Erase
+List.Perm.flatMap_right	sample:Init	present	thm	2	Init.Data.List.Perm
+List.Sublist.filterMap	sample:Init	present	thm	2	Init.Data.List.Sublist
+List.all_filter	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.any_unattach	sample:Init	present	thm	1	Init.Data.List.Attach
+List.append_lt_append_of_lt_of_not_prefix	sample:Init	present	thm	1	Init.Data.List.Lex
+List.attachWith.eq_1	sample:Init	present	thm	1	Init.Data.List.Attach
+List.beq_eq_decide	sample:Init	present	thm	1	Init.Data.List.Nat.BEq
+List.concat.match_1.congr_eq_2	sample:Init	present	thm	2	Init.Data.List.Basic
+List.cons_subset_cons	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.countP_pmap	sample:Init	present	thm	2	Init.Data.List.Attach
+List.count_tail	sample:Init	present	thm	1	Init.Data.List.Count
+List.dropLast_singleton	sample:Init	present	thm	1	Init.Data.List.Basic
+List.drop_of_length_le	sample:Init	present	thm	1	Init.Data.List.TakeDrop
+List.eq_iff_flatten_eq	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.eraseIdx_eq_dropLast	sample:Init	present	thm	1	Init.Data.List.Nat.Erase
+List.eraseP_ne_nil_iff	sample:Init	present	thm	1	Init.Data.List.Erase
+List.exists_of_eraseP	sample:Init	present	thm	1	Init.Data.List.Erase
+List.filterMapM_wfParam	sample:Init	present	thm	3	Init.Data.List.Monadic
+List.filterTR_loop_eq	sample:Init	present	thm	1	Init.Data.List.Basic
+List.finRange_succ	sample:Init	present	thm	0	Init.Data.List.FinRange
+List.find?_subtype	sample:Init	present	thm	1	Init.Data.List.Attach
+List.findIdx?_flatten	sample:Init	present	thm	1	Init.Data.List.Find
+List.findSome?_append	sample:Init	present	thm	2	Init.Data.List.Impl
+List.flatMapM_nil	sample:Init	present	thm	3	Init.Data.List.Monadic
+List.flatten_replicate_nil	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.foldl_flatMap	sample:Init	present	thm	3	Init.Data.List.Lemmas
+List.foldr_append	sample:Init	present	thm	2	Init.Data.List.Lemmas
+List.forIn'_cons	sample:Init	present	thm	3	Init.Data.List.Monadic
+List.get.match_1.congr_eq_1	sample:Init	present	thm	2	Init.Data.List.BasicAux
+List.getElem?_map	sample:Init	present	thm	2	Init.Data.List.Lemmas
+List.getElem?_zipWithAll._sparseCasesOn_1.else_eq	sample:Init	present	thm	2	Init.Data.List.Zip
+List.getElem_get_maxIdxOn?._proof_2	sample:Init	present	thm	2	Init.Data.List.MinMaxIdx
+List.getElem_ofFn	sample:Init	present	thm	1	Init.Data.List.OfFn
+List.getLast!.eq_2	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.getLast?_range'	sample:Init	present	thm	0	Init.Data.List.Nat.Range
+List.getLast_filterMap_of_eq_some	sample:Init	present	thm	2	Init.Data.List.Lemmas
+List.head.congr_simp	sample:Init	present	thm	1	Init.Data.List.Basic
+List.head_append	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.head_pmap._proof_1	sample:Init	present	thm	2	Init.Data.List.Attach
+List.idxOf_lt_length_of_mem	sample:Init	present	thm	1	Init.Data.List.Find
+List.insert_nil	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.intercalate_cons_cons	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.isEqv_toArray	sample:Init	present	thm	1	Init.Data.Array.DecidableEq
+List.isSome_find?	sample:Init	present	thm	1	Init.Data.List.Find
+List.le_antisymm	sample:Init	present	thm	1	Init.Data.List.BasicAux
+List.length.eq_2	sample:Init	present	thm	1	Init.Data.List.Basic
+List.length_flatten	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.length_zip	sample:Init	present	thm	2	Init.Data.List.Nat.TakeDrop
+List.lt_asymm	sample:Init	present	thm	1	Init.Data.List.Lex
+List.mapFinIdx_cons	sample:Init	present	thm	2	Init.Data.List.MapIdx
+List.mapIdx_cons	sample:Init	present	thm	2	Init.Data.List.MapIdx
+List.mapTR.loop.eq_def	sample:Init	present	thm	2	Init.Data.List.Basic
+List.map_inj_right	sample:Init	present	thm	2	Init.Data.List.Lemmas
+List.max?_eq_some_iff	sample:Init	present	thm	1	Init.Data.List.MinMax
+List.maxOn?_eq_if	sample:Init	present	thm	2	Init.Data.List.MinMaxOn
+List.mem_attachWith	sample:Init	present	thm	1	Init.Data.List.Attach
+List.mem_mapFinIdx	sample:Init	present	thm	2	Init.Data.List.MapIdx
+List.mem_take_iff_getElem	sample:Init	present	thm	1	Init.Data.List.Nat.TakeDrop
+List.min?_replicate_of_pos	sample:Init	present	thm	1	Init.Data.List.MinMax
+List.minOn?_singleton	sample:Init	present	thm	2	Init.Data.List.MinMaxOn
+List.mkSlice_ric_eq_mkSlice_rio	sample:Init	present	thm	1	Init.Data.Slice.List.Lemmas
+List.modify_zero_cons	sample:Init	present	thm	1	Init.Data.List.Nat.Modify
+List.nil_suffix._simp_1	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.ofFn.eq_1	sample:Init	present	thm	1	Init.Data.List.OfFn
+List.pairwise_mergeSort	sample:Init	present	thm	1	Init.Data.List.Sort.Lemmas
+List.pmap.eq_def	sample:Init	present	thm	2	Init.Data.List.Attach
+List.prefix_nil	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.range'_eq_cons_iff	sample:Init	present	thm	0	Init.Data.List.Range
+List.replace_cons_self	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.reverseAux.eq_def	sample:Init	present	thm	1	Init.Data.List.Basic
+List.reverse_unattach	sample:Init	present	thm	1	Init.Data.List.Attach
+List.scanr_singleton	sample:Init	present	thm	2	Init.Data.List.Scan.Lemmas
+List.singleton_suffix_append_singleton_iff	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.splitOnP_cons_eq_if_modifyHead	sample:Init	present	thm	1	Init.Data.List.SplitOn.Lemmas
+List.sublist_nil._simp_1	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.suffix_replicate_iff	sample:Init	present	thm	1	Init.Data.List.Sublist
+List.tail_eq_of_cons_eq	sample:Init	present	thm	1	Init.Data.List.Lemmas
+List.take_add	sample:Init	present	thm	1	Init.Data.List.Nat.TakeDrop
+List.take_take	sample:Init	present	thm	1	Init.Data.List.Nat.TakeDrop
+List.toListRev_toArray	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+List.utf8Encode_append	sample:Init	present	thm	0	Init.Data.String.Defs
+List.zipWithM'_cons_cons	sample:Init	present	thm	4	Init.Data.List.Monadic
+List.zip_eq_zipTR	sample:Init	present	thm	2	Init.Data.List.Impl
+ListSlice.toList_eq	sample:Init	present	thm	1	Init.Data.Slice.List.Lemmas
+Nat.Coprime.gcd_mul_left_cancel_right	sample:Init	present	thm	0	Init.Data.Nat.Coprime
+Nat.Internal.Linear.Expr.toPoly.go.match_1.congr_eq_1	sample:Init	present	thm	1	Init.Data.Nat.Internal.Linear
+Nat.Internal.Linear.Poly.denote_eq_cancel	sample:Init	present	thm	0	Init.Data.Nat.Internal.Linear
+Nat.Internal.Linear.PolyCnstr.mk.inj	sample:Init	present	thm	0	Init.Data.Nat.Internal.Linear
+Nat.Simproc.add_sub_cancel	sample:Init	present	thm	0	Init.Data.Nat.Simproc
+Nat.add_eq_zero	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.add_mul_mod_self_right	sample:Init	present	thm	0	Init.Data.Nat.Div.Basic
+Nat.all_succ	sample:Init	present	thm	0	Init.Data.Nat.Fold
+Nat.bitwise_mul_two_pow	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+Nat.decidableExistsFin._proof_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.dfold_zero._proof_7	sample:Init	present	thm	0	Init.Data.Nat.Fold
+Nat.div_add_mod._unary	sample:Init	present	thm	0	Init.Data.Nat.Div.Basic
+Nat.div_mul_cancel	sample:Init	present	thm	0	Init.Data.Nat.Dvd
+Nat.dvd_mul_right_of_dvd	sample:Init	present	thm	0	Init.Data.Nat.Dvd
+Nat.eq_zero_of_dvd_of_div_eq_zero	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.extendedGcd_zero_right	sample:Init	present	thm	0	Init.Data.Nat.ExtendedGcd
+Nat.gcd_div_gcd_div_gcd_of_pos_right	sample:Init	present	thm	0	Init.Data.Nat.Gcd
+Nat.gcd_mul_right_right	sample:Init	present	thm	0	Init.Data.Nat.Gcd
+Nat.getD_toArray_roc	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.getElem!_toList_rcc_eq_add	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.getElem?_toArray_rio_eq_some	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.getElem?_toList_roc_eq_none_iff._simp_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.instCommutativeHXor	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+Nat.isNone_getElem?_toList_rio_eq	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.lcm_lcm_self_left_right	sample:Init	present	thm	0	Init.Data.Nat.Lcm
+Nat.le_lcm_left	sample:Init	present	thm	0	Init.Data.Nat.Lcm
+Nat.le_refl._simp_1	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.lt_add_left_iff_pos._simp_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.lt_of_le_sub_one	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.map_add_toArray_ric	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.min_eq_zero_iff._simp_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.mod_mod_eq_mod_mod_of_dvd	sample:Init	present	thm	0	Init.Data.Nat.Div.Lemmas
+Nat.mul_div_cancel_left	sample:Init	present	thm	0	Init.Data.Nat.Div.Basic
+Nat.mul_max_mul_right	sample:Init	present	thm	0	Init.Data.Nat.MinMax
+Nat.ne_of_lt'	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.one_add	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.or_mod_two	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+Nat.pow_lcm_pow	sample:Init	present	thm	0	Init.Data.Nat.Lcm
+Nat.pred_lt_pred	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.shiftLeft_succ	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.sub_eq_of_eq_add'	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+Nat.sub_one_lt_of_lt	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.succ_ne_self._simp_1	sample:Init	present	thm	0	Init.Data.Nat.Basic
+Nat.three_eq_digitChar._simp_1	sample:Init	present	thm	0	Init.Data.Nat.ToString
+Nat.toArray_ric_eq_singleton_append_iff	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.toArray_roc_eq_toArray_rcc	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.toList_rcc_eq_if	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.toList_ric_eq_toList_rio_append	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.toList_roo_add_right_eq_map	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Nat.two_pow_mod_two_eq_one	sample:Init	present	thm	0	Init.Data.Nat.Mod
+Nat.zero_lt_getElem!_toList_roc_iff	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+Option.all_filter	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.attachWith_some	sample:Init	present	thm	1	Init.Data.Option.Attach
+Option.bind_guard	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.eq_none_or_eq_some	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.filter_wfParam	sample:Init	present	thm	1	Init.Data.Option.Attach
+Option.get!_some	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.get_none	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.instIdempotentOpOr	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.isSome_choice	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.join_eq_get	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.map.eq_2	sample:Init	present	thm	2	Init.Control.Lawful.Instances
+Option.max_eq_none_iff	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.merge_eq_none_iff	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.none_or	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.pbind_join	sample:Init	present	thm	2	Init.Data.Option.Lemmas
+Option.pmap_eq_some_iff._simp_1	sample:Init	present	thm	2	Init.Data.Option.Lemmas
+Option.some_get!	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+Option.tryCatch_eq_or	sample:Init	present	thm	1	Init.Data.Option.Monadic
+OptionT.run_seqLeft	sample:Init	present	thm	2	Init.Control.Lawful.Instances
+Ordering.gt_then	sample:Init	present	thm	0	Init.Data.Ord.Basic
+Ordering.isLE_iff_eq_lt_or_eq_eq	sample:Init	present	thm	0	Init.Data.Ord.Basic
+Ordering.right_eq_eq_of_then_eq_eq	sample:Init	present	thm	0	Init.Data.Ord.Basic
+PProd.mk.inj	sample:Init	present	thm	2	Init.Core
+Prod.exists._simp_1	sample:Init	present	thm	2	Init.Data.Prod
+Quotient.inductionOn	sample:Init	present	thm	1	Init.Core
+Rat.ceil_le_iff	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.floor_intCast	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.le_antisymm_iff	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.mkRat_eq_zero	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.natCast_le_natCast	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.normalize_eq_iff	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+Rat.one_mul	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+ReaderT.ext_iff	sample:Init	present	thm	2	Init.Control.Lawful.Instances
+Sigma.ext_iff	sample:Init	present	thm	2	Init.Ext
+StateT.run_seq	sample:Init	present	thm	2	Init.Control.Lawful.Instances
+Std.Internal.Array.countP_eq_zero_of_forall	sample:Init	present	thm	1	Init.Data.Array.Count
+Std.Iter.IsPlausibleIndirectSuccessorOf.brecOn	sample:Init	present	thm	1	Init.Data.Iterators.Basic
+Std.Iter.anyM_filterMapM	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.FilterMap
+Std.Iter.filter_eq_toIter_filter_toIterM	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.FilterMap
+Std.Iter.fold_mapM	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.FilterMap
+Std.Iter.isPlausibleStep_iff_step_eq	sample:Init	present	thm	1	Init.Data.Iterators.Lemmas.Consumers.Loop
+Std.Iter.toArray.eq_1	sample:Init	present	thm	1	Init.Data.Iterators.Lemmas.Combinators.FlatMap
+Std.Iter.toList_eq_fold	sample:Init	present	thm	1	Init.Data.Iterators.Lemmas.Consumers.Loop
+Std.IterM.DefaultConsumers.forIn'.wf._unary._proof_4	sample:Init	present	thm	3	Init.Data.Iterators.Consumers.Monadic.Loop
+Std.IterM.TerminationMeasures.Finite.rel_trans	sample:Init	present	thm	2	Init.Data.Iterators.Basic
+Std.IterM.any_mapM	sample:Init	present	thm	3	Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap
+Std.IterM.fold_eq_forIn	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Consumers.Monadic.Loop
+Std.IterM.length_uLift	sample:Init	present	thm	4	Init.Data.Iterators.Lemmas.Combinators.Monadic.ULift
+Std.IterM.toArray.go._proof_1	sample:Init	present	thm	2	Init.Data.Iterators.Consumers.Monadic.Collect
+Std.IterM.toListRev.go.eq_1	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Consumers.Monadic.Collect
+Std.IterM.toList_filterMapWithPostcondition	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap
+Std.IterStep.successor.eq_3	sample:Init	present	thm	2	Init.Data.Iterators.Basic
+Std.Iterators.PostconditionT.operation_bind'	sample:Init	present	thm	2	Init.Data.Iterators.PostconditionMonad
+Std.Iterators.Types.Attach.mk.sizeOf_spec	sample:Init	present	thm	2	Init.Data.Iterators.Combinators.Monadic.Attach
+Std.Iterators.Types.ListIterator.instIterator.match_3.congr_eq_2	sample:Init	present	thm	3	Init.Data.Iterators.Producers.Monadic.List
+Std.LawfulBEqCmp.lawfulEqCmp	sample:Init	present	thm	1	Init.Data.Order.Ord
+Std.LawfulOrderMax.of_le_max	sample:Init	present	thm	1	Init.Data.Order.Factories
+Std.LinearPreorderPackage.ofOrd._proof_6	sample:Init	present	thm	1	Init.Data.Order.PackageFactories
+Std.OrientedCmp.not_isLE_of_lt	sample:Init	present	thm	1	Init.Data.Order.Ord
+Std.PRange.UpwardEnumerable.exists_of_succ_lt	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.PRange.UpwardEnumerable.succMany?_succ?	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.UpwardEnumerable
+Std.Packages.LinearOrderOfOrdArgs.mk.injEq	sample:Init	present	thm	1	Init.Data.Order.PackageFactories
+Std.Rcc.LawfulRcoIntersection.mem_intersection_iff	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.PRange
+Std.Rcc.toArray_eq_ite_roc	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Rci.size_eq_size_roi	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Rco.mk.sizeOf_spec	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.PRange
+Std.Ric.forIn'_toArray_eq_forIn'	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+Std.Rii.eq_succMany?_of_toArray_eq_append_append	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Rio.eq_succMany?_of_toArray_eq_append_append	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Rio.toArray_toList	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Roc.size.match_1.congr_eq_1	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+Std.Roi.mk.inj	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.PRange
+Std.Roo.isSome_succMany?_of_lt_length_toList	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+Std.Rxc.Iterator.instIteratorLoop._proof_6	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.RangeIterator
+Std.Rxi.Iterator.Monadic.step_eq_step	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.RangeIterator
+Std.Rxo.Iterator.instIteratorLoop.loop._proof_1	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.RangeIterator
+Std.Slice.Internal.foldl_iter	sample:Init	present	thm	3	Init.Data.Slice.Lemmas
+Std.TransOrd.isGE_trans	sample:Init	present	thm	1	Init.Data.Order.Ord
+Std.instLawfulOrderBEq_ofOrd	sample:Init	present	thm	1	Init.Data.Order.FactoriesExtra
+Std.instTrichotomousOfTotal	sample:Init	present	thm	1	Init.Data.Order.Lemmas
+Std.min_lt_iff	sample:Init	present	thm	1	Init.Data.Order.Lemmas
+String.Legacy.Iterator.sizeOf_eq	sample:Init	present	thm	0	Init.Data.String.Iterator
+String.Pos.Raw.byteIdx_add_slide	sample:Init	present	thm	0	Init.Data.String.Defs
+String.Pos.Raw.isValid.eq_def	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Pos.Raw.isValid_rawEndPos	sample:Init	present	thm	0	Init.Data.String.Defs
+String.Pos.Raw.unoffsetBy_le_self	sample:Init	present	thm	0	Init.Data.String.PosRaw
+String.Pos.Splits.pastSet	sample:Init	present	thm	0	Init.Data.String.Lemmas.Modify
+String.Pos.cast_rfl	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Pos.get_ofToSlice._proof_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Basic
+String.Pos.le_refl	sample:Init	present	thm	0	Init.Data.String.Defs
+String.Pos.next._proof_2	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Pos.ofSliceTo_le_ofSliceTo_iff	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Pos.offset_le_rawEndPos._simp_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Order
+String.Pos.prev_ne_endPos._simp_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.FindPos
+String.Pos.skip?_toSlice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.Pos.splits_next	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+String.Slice.Model.revPositionsFrom_eq_cons	sample:Init	present	thm	0	Init.Data.String.Lemmas.Iterate
+String.Slice.Pattern.ForwardSliceSearcher.instIteratorIdSearchStep._proof_26	sample:Init	present	thm	0	Init.Data.String.Pattern.String
+String.Slice.Pattern.Model.Char.isLongestMatchAtChain_startPos_endPos_iff_toList	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Char
+String.Slice.Pattern.Model.CharPred.Decidable.isLongestMatch_iff_isLongestMatch_decide	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Pred
+String.Slice.Pattern.Model.CharPred.isRevMatch_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Pred
+String.Slice.Pattern.Model.ForwardStringSearcher.instNoSuffixPatternModel	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.Basic
+String.Slice.Pattern.Model.IsLongestMatch.of_eq	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Basic
+String.Slice.Pattern.Model.IsValidRevSearchFrom.brecOn	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Basic
+String.Slice.Pattern.Model.Pos.skipWhile_eq_self_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.Slice.Pattern.Model.isMatch_iff_exists_splits	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Basic
+String.Slice.Pattern.Model.revAll_eq_true_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.Slice.Pattern.SearchStep.matched.inj	sample:Init	present	thm	0	Init.Data.String.Pattern.Basic
+String.Slice.Pos.Splits.exists_eq_singleton_append_of_ne_startPos	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+String.Slice.Pos.cast_eq_endPos._simp_1	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Slice.Pos.get?_eq_dite	sample:Init	present	thm	0	Init.Data.String.Lemmas.Slice
+String.Slice.Pos.le_endPos._simp_1	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Slice.Pos.mk.injEq	sample:Init	present	thm	0	Init.Data.String.Defs
+String.Slice.Pos.ofSliceFrom_lt_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Order
+String.Slice.Pos.offset_copy	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Slice.Pos.prevAux_lt_self	sample:Init	present	thm	0	Init.Data.String.Basic
+String.Slice.Pos.revSkip?_string_eq_revSkip?_toSlice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardPattern
+String.Slice.Pos.sliceFrom_eq_startPos	sample:Init	present	thm	0	Init.Data.String.Lemmas.Basic
+String.Slice.Pos.splits_ofToSlice_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+String.Slice.RevPosIterator.mk.sizeOf_spec	sample:Init	present	thm	0	Init.Data.String.Iterate
+String.Slice.Subslice.copy_eq	sample:Init	present	thm	0	Init.Data.String.Subslice
+String.Slice.apply_skipSuffixWhile_prop._proof_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Pred
+String.Slice.copy_sliceTo_eq_iff_exists_splits	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+String.Slice.dropWhile_congr	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.Slice.eq_append_of_dropPrefix?_prop_eq_some	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Pred
+String.Slice.instInhabitedSubslice._proof_1	sample:Init	present	thm	0	Init.Data.String.Subslice
+String.Slice.le_posLE_iff._simp_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.FindPos
+String.Slice.posLE._proof_1	sample:Init	present	thm	0	Init.Data.String.FindPos
+String.Slice.skipPrefix?_slice_eq_some_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.String
+String.Slice.sliceFrom_slice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Basic
+String.Slice.startPos_ne_endPos_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.IsEmpty
+String.Slice.takeWhile_copy	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.all_toSlice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.contains_slice_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Find.String
+String.dropWhile_eq_toSlice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.find?_bool_eq_some_iff_splits	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Find.Pred
+String.instDecidableLeRaw._proof_1	sample:Init	present	thm	0	Init.Data.String.PosRaw
+String.isEmpty_takeEndWhile_eq_true	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.mapAux._unary.induct_unfolding	sample:Init	present	thm	0	Init.Data.String.Lemmas.Modify
+String.posGE_eq_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.FindPos
+String.push_inj	sample:Init	present	thm	0	Init.Data.String.Lemmas.Basic
+String.skipPrefixWhile_toSlice	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.splits_singleton_iff	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+String.takeEndWhile_takeEndWhile	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+String.toList_mapAux	sample:Init	present	thm	0	Init.Data.String.Lemmas.Modify
+String.utf8Encode_toList	sample:Init	present	thm	0	Init.Data.String.Basic
+Subarray.sliceFoldl_eq_foldl	sample:Init	present	thm	2	Init.Data.Slice.Array.Lemmas
+Subtype.beq_iff	sample:Init	present	thm	1	Init.Data.Bool
+Sum.elim_comp_inr	sample:Init	present	thm	3	Init.Data.Sum.Lemmas
+Sum.inl_getLeft	sample:Init	present	thm	2	Init.Data.Sum.Lemmas
+Sum.lex_inr_inl._simp_1	sample:Init	present	thm	2	Init.Data.Sum.Basic
+System.Platform.numBits_pos._simp_1	sample:Init	present	thm	0	Init.System.Platform
+UInt16.div_zero	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.lt_iff_toBitVec_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.neg_mul_neg	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.ofBitVec_pow	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.ofNatLT_eq_ofNat	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.one_def	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.sub_zero	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.toFin_mul	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.toNat_mod_uInt32Size	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.toUInt32_mod_65536	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.toUInt64_ofNatTruncate_of_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.toUSize_le	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt16.zero_lt_one	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.forall_iff_forall_ofBitVec	sample:Init	present	thm	0	Init.Data.UInt.Decidable
+UInt32.lt_ofNat_iff	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.neg_one_eq	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.ofBitVec_toBitVec	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.ofNatLT_lt_iff_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.one_def	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.succ?_ofBitVec	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.UInt
+UInt32.toFin_not	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt32.toNat_neg	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.toUInt16_ofNatTruncate_of_le	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.toUInt64_toUSize	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt32.toUSize_ofNat	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.add_def	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.instLawfulUpwardEnumerableLE	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.UInt
+UInt64.lt_asymm	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.neg_eq_neg_one_mul	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.ofBitVec_not	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt64.ofNatClamp_toNat	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.ofNat_mod_size	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.pow_zero	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.toBitVec_mul	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.toFin_sub	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.toNat_powMod_zero	sample:Init	present	thm	0	Init.Data.UInt.Modular
+UInt64.toUInt32_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.toUInt8_ofNatLT	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt64.xor_eq_zero_iff	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt8.and_le_right	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt8.le_iff_toBitVec_le._simp_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.mul_neg	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.not_or_self	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt8.ofFin_toFin	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.ofNat_mod	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.size_lt_usizeSize	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.toBitVec_shiftRight	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt8.toInt8_ofNat'	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+UInt8.toNat_xor	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+UInt8.toUInt32_mod	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.toUInt64_ofNatTruncate_of_le	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+UInt8.toUSize_toUInt64	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.add_eq_left._simp_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.instLawfulUpwardEnumerableLT	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.UInt
+USize.lt_one_iff	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.neg_one_or	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+USize.ofBitVec_uInt16ToBitVec	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.ofNatLT_le_iff_le	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.or_eq_zero_iff._simp_1	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+USize.sub_right_inj._simp_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.toBitVec64_pow	sample:Init	present	thm	0	Init.Data.UInt.IntToBitVec
+USize.toFin_and	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+USize.toNat_mul	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.toUInt16_ofNatClamp_of_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.toUInt64_lt	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+USize.toUInt8_sub	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+Vector.Perm.push	sample:Init	present	thm	1	Init.Data.Vector.Perm
+Vector.anyM_congr	sample:Init	present	thm	2	Init.Data.Vector.Lemmas
+Vector.append_left_le	sample:Init	present	thm	1	Init.Data.Vector.Lex
+Vector.back._proof_1	sample:Init	present	thm	0	Init.Data.Vector.Basic
+Vector.cast_eq_cast	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.countP_map	sample:Init	present	thm	2	Init.Data.Vector.Count
+Vector.count_toArray	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.eraseIdx_mk	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.extract_push._proof_2	sample:Init	present	thm	0	Init.Data.Vector.Extract
+Vector.find?_push_eq_some._simp_1	sample:Init	present	thm	0	Init.Data.Vector.Find
+Vector.findSome?.eq_1	sample:Init	present	thm	2	Init.Data.Vector.Lemmas
+Vector.flatMap_mk	sample:Init	present	thm	2	Init.Data.Vector.Lemmas
+Vector.foldl_map	sample:Init	present	thm	3	Init.Data.Vector.Lemmas
+Vector.forIn'_mk._proof_1	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.getElem?_extract	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.getElem?_zipWith'	sample:Init	present	thm	3	Init.Data.Vector.Zip
+Vector.getElem_insertIdx_of_lt._proof_4	sample:Init	present	thm	0	Init.Data.Vector.InsertIdx
+Vector.getElem_sub	sample:Init	present	thm	1	Init.Data.Vector.Algebra
+Vector.insertIdx_mk	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.instNatModule._proof_1	sample:Init	present	thm	1	Init.Data.Vector.Algebra
+Vector.lex_empty	sample:Init	present	thm	1	Init.Data.Vector.Lex
+Vector.mapFinIdx_eq_ofFn._proof_1	sample:Init	present	thm	0	Init.Data.Vector.MapIdx
+Vector.map_const	sample:Init	present	thm	2	Init.Data.Vector.Lemmas
+Vector.map_sub_range'	sample:Init	present	thm	0	Init.Data.Vector.Range
+Vector.mem_mk._simp_1	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.mk.sizeOf_spec	sample:Init	present	thm	1	Init.Data.Vector.Basic
+Vector.not_mem_empty	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.pmap_eq_map	sample:Init	present	thm	2	Init.Data.Vector.Attach
+Vector.propagateMark_eq	sample:Init	present	thm	2	Init.Data.Vector.Basic
+Vector.replace_replicate_ne	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.set!_eq_setIfInBounds	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.size_eq_one	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.swap_mk._proof_4	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.toArray_range	sample:Init	present	thm	0	Init.Data.Vector.Lemmas
+Vector.toList_replicate	sample:Init	present	thm	1	Init.Data.Vector.Lemmas
+Vector.zipIdx_append	sample:Init	present	thm	1	Init.Data.Vector.Range
+WellFounded.apply	sample:Init	present	thm	1	Init.WF
+_private.Init.Control.Lawful.Instances.0.Option.elim.match_1.eq_2	sample:Init	present	thm	3	Init.Control.Lawful.Instances
+_private.Init.Data.AC.0.Lean.Data.AC.removeNeutrals.loop.match_1.eq_1	sample:Init	present	thm	1	Init.Data.AC
+_private.Init.Data.Array.Basic.0.Array.firstM.go._proof_1	sample:Init	present	thm	1	Init.Data.Array.Basic
+_private.Init.Data.Array.Basic.0.List.toArrayAux.match_1.eq_1	sample:Init	present	thm	2	Init.Data.Array.Basic
+_private.Init.Data.Array.BinSearch.0.Array.binInsertAux._unary._proof_15	sample:Init	present	thm	1	Init.Data.Array.BinSearch
+_private.Init.Data.Array.BinSearch.0.Array.binSearchAux._proof_3	sample:Init	present	thm	1	Init.Data.Array.BinSearch
+_private.Init.Data.Array.DecidableEq.0.Array.isEqv_eq_decide._simp_1_3	sample:Init	present	thm	0	Init.Data.Array.DecidableEq
+_private.Init.Data.Array.Erase.0.List.eraseP_filterMap.match_1.eq_1	sample:Init	present	thm	2	Init.Data.Array.Erase
+_private.Init.Data.Array.Extract.0.Array.popWhile_replicate_eq_filter_not._simp_1_1	sample:Init	present	thm	1	Init.Data.Array.Extract
+_private.Init.Data.Array.Find.0.Array.getElem?_zero_flatten._simp_1_1	sample:Init	present	thm	1	Init.Data.Array.Find
+_private.Init.Data.Array.InsertIdx.0.Array.insertIdx_eraseIdx._proof_1_1	sample:Init	present	thm	1	Init.Data.Array.InsertIdx
+_private.Init.Data.Array.Lemmas.0.Array.back?_eq_none_iff._simp_1_2	sample:Init	present	thm	3	Init.Data.Array.Lemmas
+_private.Init.Data.Array.Lemmas.0.Array.foldlM_start_stop._proof_1_9	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+_private.Init.Data.Array.Lemmas.0.Array.getElem?_replace._simp_1_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+_private.Init.Data.Array.Lemmas.0.Array.mem_append._simp_1_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+_private.Init.Data.Array.Lemmas.0.Array.size_leftpad._proof_1_1	sample:Init	present	thm	1	Init.Data.Array.Lemmas
+_private.Init.Data.Array.Lemmas.0.Option.getD.match_1.eq_1	sample:Init	present	thm	2	Init.Data.Array.Lemmas
+_private.Init.Data.Array.MapIdx.0.List.mapFinIdx.go.match_1.eq_1	sample:Init	present	thm	3	Init.Data.Array.MapIdx
+_private.Init.Data.Array.Nat.0.Array.sum_pos_iff_exists_pos_nat._simp_1_1	sample:Init	present	thm	1	Init.Data.Array.Nat
+_private.Init.Data.Array.QSort.Basic.0.Array.qpartition.loop._unary._proof_16	sample:Init	present	thm	0	Init.Data.Array.QSort.Basic
+_private.Init.Data.Array.Range.0.Array.find?_range'_eq_some._simp_1_2	sample:Init	present	thm	0	Init.Data.Array.Range
+_private.Init.Data.Array.Sort.Basic.0.Subarray.mergeSort._unary.eq_def	sample:Init	present	thm	1	Init.Data.Array.Sort.Basic
+_private.Init.Data.Array.Zip.0.Array.getElem?_zipWithAll.match_1.eq_2	sample:Init	present	thm	3	Init.Data.Array.Zip
+_private.Init.Data.BitVec.Bitblast.0.BitVec.addRecAux_cpopTree	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.bit_neg_eq_neg._simp_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.extractLsb'_extractAndExtendAux._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.getElem_sdiv.match_1.eq_1	sample:Init	present	thm	1	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.lawful_divRec._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.msb_srem._simp_1_6	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.resRec_true_iff._proof_1_5	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.ssubOverflow_eq._simp_1_1	sample:Init	present	thm	1	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Bitblast.0.BitVec.ult_eq_not_carry._proof_1_7	sample:Init	present	thm	0	Init.Data.BitVec.Bitblast
+_private.Init.Data.BitVec.Lemmas.0.BitVec.Nat.sub_mul_eq_mod_of_lt_of_le	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.clzAuxRec_le._proof_1_3	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.cpopNatRec_zero_le._proof_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.extractLsb'_setWidth_of_le._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.getElem_rev._simp_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.getLsbD_rev._simp_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.getMsbD_concat._proof_1_5	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.getMsbD_setWidth'._simp_1_3	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.le_toNat_iff_getLsbD_eq_true._proof_1_3	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.msb_setWidth._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.ofBoolListBE.match_1.eq_1	sample:Init	present	thm	1	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.setWidth_eq_append_extractLsb'._proof_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.signExtend_extractLsb_setWidth._proof_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.toFin_shiftLeftZeroExtend._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.toInt_intMin_le._proof_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.toInt_shiftLeftZeroExtend._proof_1_1	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.toNat_cpop._proof_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.toNat_ofNatClamp_of_le._proof_1_2	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Lemmas.0.BitVec.two_pow_dvd_mul_mod	sample:Init	present	thm	0	Init.Data.BitVec.Lemmas
+_private.Init.Data.BitVec.Package.0.BitVec.compare_toNat._simp_1_1	sample:Init	present	thm	1	Init.Data.BitVec.Package
+_private.Init.Data.ByteArray.Lemmas.0.ByteArray.extract_eq_extract_iff_getElem._proof_1_3	sample:Init	present	thm	0	Init.Data.ByteArray.Lemmas
+_private.Init.Data.Char.Lemmas.0.Char.toNat_inj._simp_1_2	sample:Init	present	thm	0	Init.Data.Char.Lemmas
+_private.Init.Data.Char.Ordinal.0.Char.succ?_eq._proof_1_9	sample:Init	present	thm	0	Init.Data.Char.Ordinal
+_private.Init.Data.Dyadic.Basic.0.Dyadic.toRat_add._proof_1_10	sample:Init	present	thm	0	Init.Data.Dyadic.Basic
+_private.Init.Data.Fin.Fold.0.Fin.foldlM.loop.eq_def	sample:Init	present	thm	2	Init.Data.Fin.Fold
+_private.Init.Data.Fin.Lemmas.0.Fin.castSucc_eq_zero_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+_private.Init.Data.Fin.Lemmas.0.Nat.mod_eq_sub_of_lt_two_mul._proof_1_1	sample:Init	present	thm	0	Init.Data.Fin.Lemmas
+_private.Init.Data.Int.Bitwise.Lemmas.0.Int.not.eq_1	sample:Init	present	thm	0	Init.Data.Int.Bitwise.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.add_bmod_eq_add_bmod_left._simp_1_1	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.bmod_sub_cancel_left._proof_1_3	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.ediv_lt_self_of_pos_of_ne_one._proof_1_2	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.fmod_add_fmod._proof_1_2	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.natAbs_ediv_le_natAbs.aux	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.neg_one_ediv._proof_1_3	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.DivMod.Lemmas.0.Int.tmod_eq_emod._simp_1_1	sample:Init	present	thm	0	Init.Data.Int.DivMod.Lemmas
+_private.Init.Data.Int.Gcd.0.Int.lcm_eq_left_iff_dvd._simp_1_2	sample:Init	present	thm	0	Init.Data.Int.Gcd
+_private.Init.Data.Int.LemmasAux.0.Int.mul_le_mul_of_natAbs_le._proof_1_2	sample:Init	present	thm	0	Init.Data.Int.LemmasAux
+_private.Init.Data.Int.Linear.0.Int.Internal.Linear.Expr.denote.match_1.eq_3	sample:Init	present	thm	1	Init.Data.Int.Linear
+_private.Init.Data.Int.Linear.0.Int.Internal.Linear.cooper_right_core._simp_1_1	sample:Init	present	thm	0	Init.Data.Int.Linear
+_private.Init.Data.Int.Linear.0.Int.Internal.Linear.mul_eq_zero_iff	sample:Init	present	thm	0	Init.Data.Int.Linear
+_private.Init.Data.Int.Pow.0.Int.two_pow_pred_sub_two_pow._proof_1_1	sample:Init	present	thm	0	Init.Data.Int.Pow
+_private.Init.Data.Iterators.Combinators.Monadic.FlatMap.0.Std.Iterators.Types.Flatten.productiveRel_of_right₂	sample:Init	present	thm	2	Init.Data.Iterators.Combinators.Monadic.FlatMap
+_private.Init.Data.Iterators.Lemmas.Combinators.Append.0.Std.Iter.step_append.match_1.eq_3	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.Append
+_private.Init.Data.Iterators.Lemmas.Combinators.FilterMap.0.Std.IterM.step_filterMapWithPostcondition.match_1.eq_2	sample:Init	present	thm	3	Init.Data.Iterators.Lemmas.Combinators.FilterMap
+_private.Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap.0.List.filterMap.match_1.eq_2	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap
+_private.Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap.0.Std.IterM.toArray_filterMapM_map._simp_1_1	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.Monadic.FilterMap
+_private.Init.Data.Iterators.Lemmas.Combinators.Monadic.FlatMap.0.Std.IterM.toArray_flattenAfter._simp_1_1	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.Monadic.FlatMap
+_private.Init.Data.Iterators.Lemmas.Combinators.ULift.0.Std.Iter.step_uLift.match_1.eq_3	sample:Init	present	thm	2	Init.Data.Iterators.Lemmas.Combinators.ULift
+_private.Init.Data.Iterators.Lemmas.Consumers.Loop.0.Std.Iter.mem_toList_iff_isPlausibleIndirectOutput._simp_1_2	sample:Init	present	thm	1	Init.Data.Iterators.Lemmas.Consumers.Loop
+_private.Init.Data.Iterators.Lemmas.Consumers.Monadic.Loop.0.Std.IterM.DefaultConsumers.forIn'_eq_match_step.match_3.eq_2	sample:Init	present	thm	3	Init.Data.Iterators.Lemmas.Consumers.Monadic.Loop
+_private.Init.Data.List.Attach.0.List.countP_attach._simp_1_1	sample:Init	present	thm	2	Init.Data.List.Attach
+_private.Init.Data.List.Basic.0.List.replicate.match_1.eq_2	sample:Init	present	thm	2	Init.Data.List.Basic
+_private.Init.Data.List.Count.0.List.boole_getElem_le_countP._simp_1_1	sample:Init	present	thm	0	Init.Data.List.Count
+_private.Init.Data.List.Find.0.List.filterMap.match_1.eq_1	sample:Init	present	thm	2	Init.Data.List.Find
+_private.Init.Data.List.Find.0.List.findIdx_cons.findIdx_go_succ	sample:Init	present	thm	1	Init.Data.List.Find
+_private.Init.Data.List.Impl.0.List.dropLast.match_1.eq_3	sample:Init	present	thm	2	Init.Data.List.Impl
+_private.Init.Data.List.Impl.0.List.getLast?.match_1.eq_1	sample:Init	present	thm	2	Init.Data.List.Impl
+_private.Init.Data.List.Impl.0.List.isPermTR.match_1.eq_2	sample:Init	present	thm	2	Init.Data.List.Impl
+_private.Init.Data.List.Impl.0.List.unzipTR.match_3.congr_eq_1	sample:Init	present	thm	3	Init.Data.List.Impl
+_private.Init.Data.List.Lemmas.0.List.findSome?.match_1.eq_1	sample:Init	present	thm	2	Init.Data.List.Lemmas
+_private.Init.Data.List.Lemmas.0.List.getLast_filter_of_pos._simp_1_1	sample:Init	present	thm	1	Init.Data.List.Lemmas
+_private.Init.Data.List.Lex.0.List.append_left_lt._simp_1_1	sample:Init	present	thm	1	Init.Data.List.Lex
+_private.Init.Data.List.MapIdx.0.List.getElem_mapFinIdx_go._proof_1_2	sample:Init	present	thm	2	Init.Data.List.MapIdx
+_private.Init.Data.List.MinMax.0.List.getLast?.match_1.eq_2	sample:Init	present	thm	2	Init.Data.List.MinMax
+_private.Init.Data.List.MinMaxIdx.0.List.minIdxOn.go.congr_simp	sample:Init	present	thm	2	Init.Data.List.MinMaxIdx
+_private.Init.Data.List.MinMaxOn.0.List.getLast?.match_1.eq_2	sample:Init	present	thm	2	Init.Data.List.MinMaxOn
+_private.Init.Data.List.Monadic.0.List.forIn'_cons.match_1.eq_1	sample:Init	present	thm	2	Init.Data.List.Monadic
+_private.Init.Data.List.Nat.Basic.0.List.length_filterMap_lt_length_iff_exists._simp_1_2	sample:Init	present	thm	0	Init.Data.List.Nat.Basic
+_private.Init.Data.List.Nat.Erase.0.List.getElem?_eraseIdx._simp_1_2	sample:Init	present	thm	0	Init.Data.List.Nat.Erase
+_private.Init.Data.List.Nat.InsertIdx.0.List.getElem_insertIdx_of_gt._proof_1_2	sample:Init	present	thm	1	Init.Data.List.Nat.InsertIdx
+_private.Init.Data.List.Nat.Perm.0.List.set_set_perm._proof_1_3	sample:Init	present	thm	1	Init.Data.List.Nat.Perm
+_private.Init.Data.List.Nat.Range.0.List.pairwise_lt_range'._simp_1_3	sample:Init	present	thm	1	Init.Data.List.Nat.Range
+_private.Init.Data.List.Nat.Sum.0.List.min_mul_length_le_sum_nat._proof_1_2	sample:Init	present	thm	0	Init.Data.List.Nat.Sum
+_private.Init.Data.List.Nat.TakeDrop.0.List.length_take_le'._simp_1_1	sample:Init	present	thm	0	Init.Data.List.Nat.TakeDrop
+_private.Init.Data.List.Pairwise.0.List.Pairwise.forall_of_forall_of_flip._simp_1_1	sample:Init	present	thm	1	Init.Data.List.Pairwise
+_private.Init.Data.List.Pairwise.0.List.pairwise_pmap._simp_1_4	sample:Init	present	thm	0	Init.Data.List.Pairwise
+_private.Init.Data.List.Scan.Lemmas.0.List.getElem_succ_scanl._simp_1_1	sample:Init	present	thm	0	Init.Data.List.Scan.Lemmas
+_private.Init.Data.List.Sort.Basic.0.List.mergeSort.match_1._arg_pusher	sample:Init	present	thm	4	Init.Data.List.Sort.Basic
+_private.Init.Data.List.Sort.Impl.0.List.MergeSort.Internal.mergeTR.eq_1	sample:Init	present	thm	1	Init.Data.List.Sort.Impl
+_private.Init.Data.List.Sort.Impl.0.List.merge.match_1.eq_3	sample:Init	present	thm	2	Init.Data.List.Sort.Impl
+_private.Init.Data.List.Sort.Lemmas.0.List.mergeSort_zipIdx._proof_1_5	sample:Init	present	thm	1	Init.Data.List.Sort.Lemmas
+_private.Init.Data.List.Sublist.0.List.filterMap_subset._simp_1_1	sample:Init	present	thm	2	Init.Data.List.Sublist
+_private.Init.Data.List.TakeDrop.0.List.dropWhile_filter._simp_1_1	sample:Init	present	thm	1	Init.Data.List.TakeDrop
+_private.Init.Data.List.ToArray.0.Array.insertIdxIfInBounds.eq_1	sample:Init	present	thm	1	Init.Data.List.ToArray
+_private.Init.Data.List.ToArray.0.List.idxAuxOf_toArray._proof_1_2	sample:Init	present	thm	1	Init.Data.List.ToArray
+_private.Init.Data.List.ToArray.0.List.takeWhile_go_toArray	sample:Init	present	thm	1	Init.Data.List.ToArray
+_private.Init.Data.Nat.Bitwise.Basic.0.Nat.shiftRight_eq_div_pow._simp_1_3	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Basic
+_private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.testBit_succ_zero	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+_private.Init.Data.Nat.Bitwise.Lemmas.0.Nat.zero_lt_pow._simp_1	sample:Init	present	thm	0	Init.Data.Nat.Bitwise.Lemmas
+_private.Init.Data.Nat.Div.Lemmas.0.Nat.succ_div_of_dvd._simp_1_4	sample:Init	present	thm	0	Init.Data.Nat.Div.Lemmas
+_private.Init.Data.Nat.Fold.0.Nat.apply_dfoldCast._proof_6	sample:Init	present	thm	0	Init.Data.Nat.Fold
+_private.Init.Data.Nat.Fold.0.Nat.dfoldRev_add._proof_7	sample:Init	present	thm	0	Init.Data.Nat.Fold
+_private.Init.Data.Nat.Fold.0.Nat.foldTR.loop._proof_2	sample:Init	present	thm	0	Init.Data.Nat.Fold
+_private.Init.Data.Nat.Internal.Linear.0.Nat.Internal.Linear.Poly.denote.match_1.eq_1	sample:Init	present	thm	1	Init.Data.Nat.Internal.Linear
+_private.Init.Data.Nat.Lemmas.0.Nat.add_eq_two_iff._proof_1_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+_private.Init.Data.Nat.Lemmas.0.Nat.decidableExistsLT._simp_8	sample:Init	present	thm	1	Init.Data.Nat.Lemmas
+_private.Init.Data.Nat.Lemmas.0.Nat.lt_one_add_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+_private.Init.Data.Nat.Lemmas.0.Nat.self_sub_mod._proof_1_1	sample:Init	present	thm	0	Init.Data.Nat.Lemmas
+_private.Init.Data.Nat.Power2.Lemmas.0.Nat.le_of_isPowerOfTwo_of_lt_two_mul	sample:Init	present	thm	0	Init.Data.Nat.Power2.Lemmas
+_private.Init.Data.Nat.ToString.0.Nat.toDigitsCore.match_1.eq_2	sample:Init	present	thm	1	Init.Data.Nat.ToString
+_private.Init.Data.Option.Lemmas.0.Option.isNone_merge._simp_1_1	sample:Init	present	thm	1	Init.Data.Option.Lemmas
+_private.Init.Data.Ord.Basic.0.List.compareLex.match_1.eq_2	sample:Init	present	thm	2	Init.Data.Ord.Basic
+_private.Init.Data.Order.Lemmas.0.Std.le_refl._simp_1_1	sample:Init	present	thm	1	Init.Data.Order.Lemmas
+_private.Init.Data.Order.Ord.0.List.compareLex_append_append_of_not_prefix	sample:Init	present	thm	1	Init.Data.Order.Ord
+_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._unary._proof_4	sample:Init	present	thm	0	Init.Data.Range.Basic
+_private.Init.Data.Range.Polymorphic.BitVec.0.BitVec.instLawfulUpwardEnumerable._simp_2	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.BitVec
+_private.Init.Data.Range.Polymorphic.Instances.0.Std.Rxc.instIsAlwaysFiniteOfLawfulHasSize._proof_4	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Instances
+_private.Init.Data.Range.Polymorphic.IntLemmas.0.Int.induct_rcc_left._proof_1_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+_private.Init.Data.Range.Polymorphic.IntLemmas.0.Int.toArray_rcc_succ_right_eq_append_map._simp_1_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+_private.Init.Data.Range.Polymorphic.IntLemmas.0.Int.toList_roc_add_right_eq_map._proof_1_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.IntLemmas
+_private.Init.Data.Range.Polymorphic.Internal.SignedBitVec.0.BitVec.Signed.intMaxSealed_eq_intMinSealed_add._simp_1_5	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.Internal.SignedBitVec
+_private.Init.Data.Range.Polymorphic.Internal.SignedBitVec.0.BitVec.Signed.sle_iff_rotate_le_rotate._simp_1_5	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.Internal.SignedBitVec
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Iter.forIn'_eq_match_step.match_3.eq_1	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Rci.mem_of_mem_roi._simp_1_2	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Ric.forIn'_congr._simp_1_1	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Rio.forIn'_congr._simp_1_1	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Roc.toArray_eq_match_rcc._simp_1_1	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.Lemmas.0.Std.Roo.toList_succ_succ_eq_map._simp_1_1	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.Lemmas
+_private.Init.Data.Range.Polymorphic.NatLemmas.0.Nat.getElem!_toArray_rco._simp_1_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+_private.Init.Data.Range.Polymorphic.NatLemmas.0.Nat.induct_rco_left._proof_1_2	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+_private.Init.Data.Range.Polymorphic.NatLemmas.0.Nat.toArray_rcc_succ_right_eq_append_map._simp_1_2	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.NatLemmas
+_private.Init.Data.Range.Polymorphic.NatLemmas.0.Nat.toList_rcc_eq_singleton_iff._proof_1_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+_private.Init.Data.Range.Polymorphic.NatLemmas.0.Nat.zero_lt_getElem!_toList_ric_iff._simp_1_2	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.NatLemmas
+_private.Init.Data.Range.Polymorphic.RangeIterator.0.Std.Rxc.Iterator.instFinitenessRelation._simp_6	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.RangeIterator
+_private.Init.Data.Range.Polymorphic.RangeIterator.0.Std.Rxi.Iterator.instFinitenessRelation._proof_2	sample:Init	present	thm	1	Init.Data.Range.Polymorphic.RangeIterator
+_private.Init.Data.Range.Polymorphic.RangeIterator.0.Std.Rxo.Iterator.instIteratorLoop.loop_eq_wf	sample:Init	present	thm	2	Init.Data.Range.Polymorphic.RangeIterator
+_private.Init.Data.Range.Polymorphic.SInt.0.HasModel.succMany?_eq._simp_1_3	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.SInt
+_private.Init.Data.Range.Polymorphic.SInt.0.Int16.instRxiHasSize_eq	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.SInt
+_private.Init.Data.Range.Polymorphic.SInt.0.Int64.instLawfulUpwardEnumerableLE	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.SInt
+_private.Init.Data.Range.Polymorphic.UInt.0.UInt16.instLawfulHasSize._simp_1	sample:Init	present	thm	0	Init.Data.Range.Polymorphic.UInt
+_private.Init.Data.Rat.Lemmas.0.Rat.add_mul._simp_1_2	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+_private.Init.Data.Rat.Lemmas.0.Rat.lt_ceil_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.Rat.Lemmas
+_private.Init.Data.Repr.0.Nat.toDigitsCore.match_1.congr_eq_2	sample:Init	present	thm	1	Init.Data.Nat.ToString
+_private.Init.Data.SInt.Bitwise.0.Int16.shiftRight_and._simp_1_1	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+_private.Init.Data.SInt.Bitwise.0.Int64.not_xor._simp_1_1	sample:Init	present	thm	0	Init.Data.SInt.Bitwise
+_private.Init.Data.SInt.IntToBitVec.0.ISize.lt_iff_toBitVec64_slt._simp_1_1	sample:Init	present	thm	0	Init.Data.SInt.IntToBitVec
+_private.Init.Data.SInt.Lemmas.0.ISize.neg_nonpos_iff._simp_1_2	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.ISize.toInt_ofInt_of_le._proof_1_2	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int16.minValue_le._simp_1_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int16.toNatClampNeg_ofIntClamp_of_lt._proof_1_4	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int32.sub_le._proof_1_2	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int64.lt_of_le_of_lt._simp_1_2	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int8.le_iff_lt_or_eq._proof_1_4	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Lemmas.0.Int8.toBitVec_min._simp_1_1	sample:Init	present	thm	0	Init.Data.SInt.Lemmas
+_private.Init.Data.SInt.Package.0.instLinearOrderPackageISize._proof_2	sample:Init	present	thm	0	Init.Data.SInt.Package
+_private.Init.Data.Slice.Array.Iterator.0.SubarrayIterator.instFinitelessRelation._proof_1	sample:Init	present	thm	1	Init.Data.Slice.Array.Iterator
+_private.Init.Data.Slice.Array.Lemmas.0.Subarray.size_mkSlice_rco._simp_1_1	sample:Init	present	thm	1	Init.Data.Slice.Array.Lemmas
+_private.Init.Data.Slice.List.Lemmas.0.List.toArray_mkSlice_roc._simp_1_1	sample:Init	present	thm	1	Init.Data.Slice.List.Lemmas
+_private.Init.Data.String.Basic.0.ByteArray.utf8Decode?_utf8Encode_singleton_append._proof_1_3	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.Pos.Raw.isValidForSlice_sliceFrom._proof_1_6	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.Pos.Raw.offsetOfPosAux._unary._proof_3	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.Pos.ofSliceTo_sliceTo._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.Slice.Pos.lt_next._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.Slice.Pos.prevAux.go.match_1.eq_2	sample:Init	present	thm	1	Init.Data.String.Basic
+_private.Init.Data.String.Basic.0.String.startPos_eq_endPos_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Basic
+_private.Init.Data.String.Decode.0.ByteArray.utf8DecodeChar?.assemble₁_eq_some_iff_utf8EncodeChar_eq._simp_1_9	sample:Init	present	thm	0	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.ByteArray.utf8DecodeChar?.assemble₄_eq_some_iff_utf8EncodeChar_eq._proof_1_5	sample:Init	present	thm	0	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.ByteArray.utf8DecodeChar?.match_1.eq_5	sample:Init	present	thm	1	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.ByteArray.utf8DecodeChar?_append_eq_some._proof_1_1	sample:Init	present	thm	0	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.String.Internal.utf8DecodeList.match_6.eq_2	sample:Init	present	thm	1	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.String.utf8EncodeChar_eq_utf8EncodeCharFast._simp_1_4	sample:Init	present	thm	0	Init.Data.String.Decode
+_private.Init.Data.String.Decode.0.utf8DecodeChar?_eq_assemble₃._proof_1_2	sample:Init	present	thm	0	Init.Data.String.Decode
+_private.Init.Data.String.Extra.0.String.crlfToLf.go._unary._proof_1	sample:Init	present	thm	0	Init.Data.String.Extra
+_private.Init.Data.String.Iterate.0.String.Slice.PosIterator.finitenessRelation._proof_1	sample:Init	present	thm	1	Init.Data.String.Iterate
+_private.Init.Data.String.Legacy.0.String.splitOnAux._unary._proof_4	sample:Init	present	thm	0	Init.Data.String.Legacy
+_private.Init.Data.String.Lemmas.Decode.0.Char.utf8Size_le_of_le._proof_1_10	sample:Init	present	thm	0	Init.Data.String.Lemmas.Decode
+_private.Init.Data.String.Lemmas.Decode.0.String.utf8EncodeChar_lt_utf8EncodeChar_of_utf8Size_lt._proof_1_10	sample:Init	present	thm	0	Init.Data.String.Lemmas.Decode
+_private.Init.Data.String.Lemmas.FindPos.0.String.Slice.Pos.posGE_offset._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.FindPos
+_private.Init.Data.String.Lemmas.Intercalate.0.String.intercalate.match_1.eq_1	sample:Init	present	thm	1	Init.Data.String.Lemmas.Intercalate
+_private.Init.Data.String.Lemmas.Iterate.0.String.Model.positionsFrom.eq_def	sample:Init	present	thm	0	Init.Data.String.Lemmas.Iterate
+_private.Init.Data.String.Lemmas.Lossy.0.String.fromUTF8Lossy.go.eq_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Lossy
+_private.Init.Data.String.Lemmas.Lossy.0.String.skipContinuationBytes_of_not_isUTF8ContinuationByte	sample:Init	present	thm	0	Init.Data.String.Lemmas.Lossy
+_private.Init.Data.String.Lemmas.Order.0.String.Pos.ofSlice_ne_startPos._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Order
+_private.Init.Data.String.Lemmas.Order.0.String.Slice.Pos.le_slice_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Order
+_private.Init.Data.String.Lemmas.Order.0.String.Slice.Pos.sliceFrom_lt_iff._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Order
+_private.Init.Data.String.Lemmas.Pattern.Basic.0.String.Slice.Pattern.Model.isLongestMatch_iff_isLongestMatchAt_ofSliceFrom._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Basic
+_private.Init.Data.String.Lemmas.Pattern.Char.0.String.Slice.Pattern.Model.Char.isLongestMatchAtChain_iff_toList._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Char
+_private.Init.Data.String.Lemmas.Pattern.Char.0.String.Slice.Pattern.Model.Char.matchAt?_eq._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Char
+_private.Init.Data.String.Lemmas.Pattern.Find.Basic.0.String.Slice.Pattern.Model.find?_eq_some_iff._proof_1_8	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Find.Basic
+_private.Init.Data.String.Lemmas.Pattern.Find.Pred.0.String.Pos.find?_bool_eq_none_iff._simp_1_1	sample:Init	present	thm	2	Init.Data.String.Lemmas.Pattern.Find.Pred
+_private.Init.Data.String.Lemmas.Pattern.Find.Pred.0.String.find?_bool_eq_some_iff_splits._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Find.Pred
+_private.Init.Data.String.Lemmas.Pattern.Pred.0.String.Slice.Pattern.Model.CharPred.Decidable.isRevMatch_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Pred
+_private.Init.Data.String.Lemmas.Pattern.Pred.0.String.Slice.Pattern.Model.CharPred.isRevMatch_iff._simp_1_3	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Pred
+_private.Init.Data.String.Lemmas.Pattern.Split.Basic.0.String.Slice.Pattern.Model.split.eq_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.Split.Basic
+_private.Init.Data.String.Lemmas.Pattern.String.Basic.0.String.Slice.Pattern.Model.ForwardSliceSearcher.isLongestMatchAt_iff_extract._simp_1_3	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.Basic
+_private.Init.Data.String.Lemmas.Pattern.String.Basic.0.String.Slice.Pattern.Model.ForwardStringSearcher.isLongestMatchAt_iff_isLongestMatchAt_toSlice._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.Basic
+_private.Init.Data.String.Lemmas.Pattern.String.ForwardPattern.0.String.Slice.Pattern.ForwardSliceSearcher.startsWith_iff._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardPattern
+_private.Init.Data.String.Lemmas.Pattern.String.ForwardSearcher.0.String.Slice.Pattern.Model.ForwardSliceSearcher.Invariants.isValidSearchFrom_toList._proof_1_18	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardSearcher
+_private.Init.Data.String.Lemmas.Pattern.String.ForwardSearcher.0.String.Slice.Pattern.Model.ForwardSliceSearcher.PartialMatch.le_prefixFunction._proof_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardSearcher
+_private.Init.Data.String.Lemmas.Pattern.String.ForwardSearcher.0.String.Slice.Pattern.Model.ForwardSliceSearcher.prefixFunction.go._proof_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardSearcher
+_private.Init.Data.String.Lemmas.Pattern.String.ForwardSearcher.0.String.Slice.Pattern.Model.ForwardSliceSearcher.prefixFunction_le	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.String.ForwardSearcher
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.Basic.0.String.Slice.Pos.revSkipWhile.eq_def	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.Basic.0.String.isEmpty_takeWhile._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Basic
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.Char.0.String.Slice.startsWith_char_eq_false_iff_forall_append._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Char
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.Pred.0.String.Pos.skip?_bool_eq_some_iff._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Pred
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.Pred.0.String.apply_skipSuffixWhile_bool_eq_false._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Pattern.TakeDrop.Pred
+_private.Init.Data.String.Lemmas.Pattern.TakeDrop.String.0.String.Slice.startsWith_slice_iff._simp_1_5	sample:Init	present	thm	1	Init.Data.String.Lemmas.Pattern.TakeDrop.String
+_private.Init.Data.String.Lemmas.Splits.0.String.Pos.Splits.get_eq_of_singleton._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+_private.Init.Data.String.Lemmas.Splits.0.String.copy_sliceTo_eq_iff_exists_splits._simp_1_2	sample:Init	present	thm	0	Init.Data.String.Lemmas.Splits
+_private.Init.Data.String.OrderInstances.0.String.Pos.Raw.instAntisymmLe._proof_1	sample:Init	present	thm	0	Init.Data.String.OrderInstances
+_private.Init.Data.String.Pattern.Memcmp.0.String.Slice.Pattern.Internal.offsetBy_increaseBy_le_rawEndPos_str._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Pattern.Memcmp
+_private.Init.Data.String.Pattern.String.0.String.Slice.Pattern.ForwardSliceSearcher.buildTable.computeDistance.eq_def	sample:Init	present	thm	0	Init.Data.String.Pattern.String
+_private.Init.Data.String.Pattern.String.0.String.Slice.Pattern.ForwardSliceSearcher.instIteratorIdSearchStep.match_1.eq_2	sample:Init	present	thm	1	Init.Data.String.Pattern.String
+_private.Init.Data.String.PosRaw.0.String.Pos.Raw.unoffsetBy_lt_unoffsetBy_of_le_of_lt._simp_1_1	sample:Init	present	thm	0	Init.Data.String.PosRaw
+_private.Init.Data.String.Slice.Pattern.0.String.Slice.RevSplitIterator.instIteratorOfPure.match_3.eq_1	sample:Init	present	thm	2	Init.Data.String.Slice.Pattern
+_private.Init.Data.String.Slice.Pattern.0.String.Slice.contains.match_1.congr_eq_1	sample:Init	present	thm	1	Init.Data.String.Lemmas.Pattern.Find.Basic
+_private.Init.Data.String.Termination.0.String.Pos.lt_iff_remainingBytes_lt._simp_1_1	sample:Init	present	thm	0	Init.Data.String.Termination
+_private.Init.Data.UInt.Bitwise.0.UInt16.right_le_or._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+_private.Init.Data.UInt.Bitwise.0.UInt32.shiftLeft_add_of_toNat_lt._proof_1_2	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+_private.Init.Data.UInt.Bitwise.0.UInt64.shiftLeft_and._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+_private.Init.Data.UInt.Bitwise.0.UInt8.shiftRight_and._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+_private.Init.Data.UInt.Bitwise.0.USize.shiftRight_xor._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+_private.Init.Data.UInt.Lemmas.0.UInt16.not_le._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.UInt32.le_iff_lt_or_eq._simp_1_3	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.UInt32.toUInt64_sub._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.UInt64.ofNat_mul._simp_1_1	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.UInt8.lt_or_le._proof_1_3	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.UInt8.toUSize_le._simp_1_2	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Lemmas.0.USize.not_lt._simp_1_2	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+_private.Init.Data.UInt.Modular.0.UInt64.invMod?_go_spec._proof_1_4	sample:Init	present	thm	0	Init.Data.UInt.Modular
+_private.Init.Data.Vector.Attach.0.Vector.pmapImpl.eq_1	sample:Init	present	thm	2	Init.Data.Vector.Attach
+_private.Init.Data.Vector.Basic.0.Vector.mapM.go._proof_2	sample:Init	present	thm	0	Init.Data.Vector.Basic
+_private.Init.Data.Vector.Extract.0.Vector.extract_append_right._proof_1	sample:Init	present	thm	0	Init.Data.Vector.Extract
+_private.Init.Data.Vector.InsertIdx.0.Vector.getElem?_insertIdx_of_ge._proof_1_2	sample:Init	present	thm	1	Init.Data.Vector.InsertIdx
+_private.Init.Data.Vector.Lemmas.0.Vector.append_eq_append_iff._proof_1	sample:Init	present	thm	0	Init.Data.Vector.Lemmas
+_private.Init.Data.Vector.Lemmas.0.Vector.getElem_cast._proof_1	sample:Init	present	thm	0	Init.Data.Vector.Lemmas
+_private.Init.Data.Vector.Lemmas.0.Vector.replace_replicate_self._proof_1	sample:Init	present	thm	0	Init.Data.Vector.Lemmas
+_private.Init.Data.Vector.MapIdx.0.Vector.mapFinIdx_eq_mapIdx._simp_1_1	sample:Init	present	thm	2	Init.Data.Vector.MapIdx
+_private.Init.Data.Vector.OfFn.0.Vector.back_ofFn._proof_1	sample:Init	present	thm	0	Init.Data.Vector.OfFn
+_private.Init.Data.Vector.Range.0.Vector.mk_add_mem_zipIdx_iff_getElem?._simp_1_1	sample:Init	present	thm	1	Init.Data.Vector.Range
+_private.Init.Grind.FieldNormNum.0.Lean.Grind.Field.NormNum.dvd_helper₂	sample:Init	present	thm	0	Init.Grind.FieldNormNum
+_private.Init.Grind.Module.Envelope.0.Lean.Grind.IntModule.OfNatModule.rel._proof_1	sample:Init	present	thm	1	Init.Grind.Module.Envelope
+_private.Init.Grind.Ordered.Field.0.Lean.Grind.Field.IsOrdered.le_mul_of_le_mul_inv	sample:Init	present	thm	1	Init.Grind.Ordered.Field
+_private.Init.Grind.Ordered.Module.0.Lean.Grind.OrderedAdd.nsmul_lt_nsmul_iff._simp_1_1	sample:Init	present	thm	1	Init.Grind.Ordered.Module
+_private.Init.Grind.Ring.Basic.0.Lean.Grind.Ring.intCast_add._proof_1_5	sample:Init	present	thm	0	Init.Grind.Ring.Basic
+_private.Init.Grind.Ring.CommSolver.0.Lean.Grind.CommRing.Expr.toPoly.match_4.eq_9	sample:Init	present	thm	1	Init.Grind.Ring.CommSolver
+_private.Init.Grind.Ring.CommSolver.0.Lean.Grind.CommRing.Poly.denote_cancelVar'._simp_1_3	sample:Init	present	thm	1	Init.Grind.Ring.CommSolver
+_private.Init.Grind.Ring.Envelope.0.Lean.Grind.Ring.OfSemiring.mk_lt_mk	sample:Init	present	thm	1	Init.Grind.Ring.Envelope
+_private.Init.Grind.Ring.IntSolver.0.Lean.Grind.CommRing.le_norm_tight_expr._proof_1_9	sample:Init	present	thm	0	Init.Grind.Ring.IntSolver
+_private.Init.Grind.Ring.Kronecker.0.Lean.Grind.CommRing.Expr.toLinQ_spec._proof_1_11	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+_private.Init.Grind.Ring.Kronecker.0.Lean.Grind.CommRing.MList.toPP_spec._proof_1_1	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+_private.Init.Grind.Ring.Kronecker.0.Lean.Grind.CommRing.PPoly.monDenote_kron._proof_1_1	sample:Init	present	thm	0	Init.Grind.Ring.Kronecker
+_private.Init.Grind.Ring.Packed.0.Lean.Grind.CommRing.Expr.toPPAcc_k_spec._proof_1_2	sample:Init	present	thm	0	Init.Grind.Ring.Packed
+_private.Init.GrindInstances.Nat.0.Lean.Grind.instExistsAddOfLTNat._proof_1	sample:Init	present	thm	0	Init.GrindInstances.Nat
+_private.Init.Internal.Order.Basic.0.Lean.Order.instMonoBindEIO._proof_1	sample:Init	present	thm	0	Init.Internal.Order.Basic
+_private.Init.Omega.Constraint.0.Option.merge.match_1.eq_2	sample:Init	present	thm	2	Init.Omega.Constraint
+_private.Init.PropLemmas.0.Decidable.iff_congr_left._simp_1_1	sample:Init	present	thm	0	Init.PropLemmas
+_private.Init.Sym.Lemmas.0.Lean.Sym.or_forall_eq._simp_1_6	sample:Init	present	thm	0	Init.Sym.Lemmas
+_private.Init.WFExtrinsicFix.0.WellFounded.extrinsicFix₂.eq_1	sample:Init	present	thm	3	Init.WFExtrinsicFix
+and_imp	sample:Init	present	thm	0	Init.SimpLemmas
+bne_iff_ne	sample:Init	present	thm	1	Init.SimpLemmas
+decide_not	sample:Init	present	thm	0	Init.SimpLemmas
+eq_false_of_decide	sample:Init	present	thm	0	Init.SimpLemmas
+exists_false	sample:Init	present	thm	1	Init.PropLemmas
+flip.eq_1	sample:Init	present	thm	3	Init.Core
+ge_iff_le._simp_1	sample:Init	present	thm	1	Init.Core
+iff_comm	sample:Init	present	thm	0	Init.Core
+implies_congr_left	sample:Init	present	thm	2	Init.SimpLemmas
+instAssociativeUInt64HMul	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+instCommutativeUInt64HAdd	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+instDecidableEqProd.match_3.congr_eq_1	sample:Init	present	thm	3	Init.Data.List.Zip
+instIdempotentOpUInt8HAnd	sample:Init	present	thm	0	Init.Data.UInt.Bitwise
+instLawfulCommIdentityUInt8HMulOfNat	sample:Init	present	thm	0	Init.Data.UInt.Lemmas
+instLinearOrderPackageUInt16._proof_7	sample:Init	present	thm	0	Init.Data.UInt.Package
+instMonadLiftTOfMonadLift_instMonadLiftTOfPure	sample:Init	present	thm	3	Init.Control.Lawful.MonadLift.Lemmas
+ite_decide_not_self_right	sample:Init	present	thm	0	Init.PropLemmas
+ite_true_right._simp_1	sample:Init	present	thm	0	Init.PropLemmas
+minOn_assoc	sample:Init	present	thm	2	Init.Data.Order.MinMaxOn
+not_and._simp_1	sample:Init	present	thm	0	Init.SimpLemmas
+or_congr_left	sample:Init	present	thm	0	Init.PropLemmas
+seqLeft_pure	sample:Init	present	thm	2	Init.Control.Lawful.Basic

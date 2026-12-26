@@ -1,0 +1,25 @@
+% From a Lean proof term to what the receiver learns.
+\begin{tikzpicture}[x=1cm,y=1cm]
+\tikzset{b/.style={bx,minimum height=0.95cm,fill=white,font=\footnotesize,inner sep=4pt}}
+\node[lbl,anchor=west] at (0,2.72) {\textbf{prover} (untrusted, private)};
+\node[b] (t) at (1.35,1.85) {Lean proof\\term $t$};
+\node[b] (c) at (4.7,1.85) {typed certificate\\(Section~\ref{sec:cert})};
+\node[b] (f) at (8.25,1.85) {tables of levels,\\expressions, facts};
+\node[b,grey] (r) at (11.75,1.85) {accepted run of\\the fixed checker};
+\node[b] (p) at (15.35,1.85) {succinct\\argument $\pi$};
+\draw[->] (t) -- node[lbl,above] {search} (c);
+\draw[->] (c) -- node[lbl,above] {compile} (f);
+\draw[->] (f) -- node[lbl,above] {check} (r);
+\draw[->] (r) -- node[lbl,above] {prove} (p);
+\draw[densely dotted] (0,0.98) -- (16.6,0.98);
+\node[lbl,anchor=west] at (0,0.66) {\textbf{receiver}};
+\node[b] (e) at (1.65,-0.2) {environment $E$,\\goal $G$};
+\node[b] (d) at (5.7,-0.2) {two digests, one\\statement digest $\rho(E,G)$};
+\node[b] (v) at (15.35,-0.2) {verify $\pi$\\against $\rho(E,G)$};
+\node[b,line width=0.9pt] (g) at (10.6,-0.2) {$\exists t.\ E \vdash t : G$, \emph{or} a hash event,\\\emph{or} a link check that passes at few challenges};
+\draw[->] (e) -- node[lbl,above] {hash} (d);
+\draw[->] (p) -- (v);
+\draw[->] (v) -- (g);
+\draw[->] (d.south) -- ++(0,-0.28) -| (v.south);
+\node[lbl] at (10.6,-1.2) {$\rho(E,G)$};
+\end{tikzpicture}

@@ -1,0 +1,1012 @@
+name	success	setup_s	prove_s	verify_s
+Init.Data.Option.Lemmas._auxLemma.8	0			
+Classical.not_forall_not	0			
+Lean.unifConstraint	0			
+Lean.Parser.Tactic.Conv.simpMatch	0			
+Lean.version.getSpecialDesc	0			
+Lean.Parser.equalS	0			
+String.singleton	0			
+BitVec.cast_eq	0			
+instInhabitedSubstring	0			
+Nat.Linear.Expr.eq_of_toNormPoly_eq	0			
+Lean.Name.appendCore	0			
+String.instInhabitedString	0			
+seqRight_eq_bind	0			
+Lean.mkCIdent	0			
+String.dropWhile	0			
+IO.waitAny	0			
+BitVec.toNat_zeroExtend\\'	0			
+System.FilePath.metadata	0			
+Int.le_min	0			
+BitVec.eq_of_toFin_eq	0			
+Nat.lt_add_of_pos_left	0			
+Lean.Syntax.node.inj	0			
+Lean.Syntax.instReprPreresolved	0			
+Lean.Syntax.getKind.match_1	0			
+Subarray.getD	0			
+instInhabitedUInt16	0			
+Quotient.ind₂	0			
+Lean.Syntax.instReprTSyntax	0			
+BitVec.zeroExtend	0			
+Lean.Parser.Category.conv	1	2.430	0.611	0.178
+BitVec.lt_of_getLsb	0			
+Float.ofNat	0			
+BitVec.msb_zeroExtend	0			
+Lean.Parser.Tactic.withUnfoldingAll	0			
+Fin.cases	0			
+Lean.Omega.Int.ofNat_sub_dichotomy	0			
+Lean.Parser.Tactic.declareSimpLikeTactic	0			
+Lean.expandBrackedBindersAux	0			
+Fin.hIterateFrom._unary.proof_2	0			
+Array.reverse.loop._unary	0			
+Fin.add.proof_1	0			
+Fin.shiftRight.proof_1	0			
+Nat.decidableExistsLE	0			
+Fin.shiftLeft	0			
+instModUInt16	0			
+Int.le_max_left	0			
+unexpandTSyntax	0			
+term_	0			
+Except.map_id	0			
+UInt16.instOfNat	0			
+Int.negSucc_lt_zero	0			
+Nat.add_lt_add	0			
+instMulUInt64	0			
+Lean.Omega.LowerBound	1	7.013	1.434	0.068
+Lean.Omega.tidyCoeffs	0			
+Array.elem	0			
+String.quote	0			
+Lean.Omega.Int.ofNat_shiftRight_eq_div_pow	0			
+BitVec.adc	0			
+BitVec.ofNat_lt_ofNat	0			
+term__	0			
+IO.Process.StdioConfig.stderr	1	10.439	2.132	0.230
+Int.max_comm	0			
+Lean.Syntax.isIdOrAtom	0			
+Fin.mk_succ_pos	0			
+ByteArray.forIn.loop.proof_2	0			
+Int.bmod_add_bmod_congr	0			
+instHashableFin	0			
+Lean.Omega.Coeffs.get_of_length_le	0			
+Array.binInsertM	0			
+System.Uri.UriEscape.letterf	0			
+Std.Range.term	0			
+Nat.Linear.Context	1	7.262	1.444	0.052
+instSTWorld	1	15.386	3.301	0.258
+Char.quote	0			
+System.instHashableFilePath	0			
+Lean.mkIdentFromRef	0			
+Subarray.get	0			
+Lean.Omega.instReprConstraint	0			
+ReaderT.run	1	19.521	3.838	0.185
+BitVec.sub_ofFin	0			
+IO.FS.Stream.Buffer.data	1	18.904	3.990	1.726
+List.foldl_nil	1	19.155	3.955	0.222
+IO.Channel.recv.proof_1	1	21.231	4.216	0.248
+Ordering.lt.sizeOf_spec	1	20.911	4.209	0.283
+Int.repr	0			
+UInt64.toFloat	1	19.122	3.626	1.609
+Option.join_ne_none	0			
+instToStreamRange	1	20.605	3.966	0.364
+List.take_zero	1	28.240	5.672	0.323
+Add.add	1	23.834	3.851	0.155
+Setoid.iseqv	1	30.216	6.081	0.527
+SeqRight.seqRight	1	27.648	5.502	0.248
+FloatArray.recOn	1	31.669	6.287	1.134
+Lean.Syntax.getHeadInfo	1	27.984	5.306	2.641
+Ordering.isEq	1	34.529	7.170	0.177
+Lean.Parser.Tactic.rotateRight	0			
+Nat.lt.base	1	28.424	5.609	0.762
+termMax_prec	0			
+BitVec.add_def	0			
+Lean.Macro.Exception.error.sizeOf_spec	0			
+IO.FS.Stream.Buffer.pos	1	32.685	10.396	5.191
+Lean.Omega.Constraint.lowerBound	1	14.742	2.936	0.391
+Nat.Linear.ExprCnstr.denote_toPoly	0			
+Lean.MacroScopesView.mainModule	1	29.033	5.785	1.975
+Lean.Syntax.isLit	0			
+List.foldlM_append	0			
+ShareCommonM	1	13.758	2.814	0.097
+IO.Error.mkAlreadyExistsFile	1	39.569	9.026	2.755
+Subtype.property	1	35.547	6.887	0.213
+instCoeHTCTInt	1	42.078	8.188	0.426
+instOrOpUInt64	0			
+instPow	1	52.758	10.611	0.289
+Lean.Omega.LinearCombo.casesOn	1	50.449	10.210	0.444
+SizeOf.casesOn	1	54.105	10.916	0.269
+Lean.Omega.Coeffs.combo_eq_smul_add_smul	0			
+instHashableBool.match_1	1	56.191	11.045	0.189
+Lean.Syntax.instReprSyntax	1	41.529	8.055	3.192
+Fin.val_two	0			
+instToStringIdType	1	16.683	3.312	1.806
+CoeHTC.recOn	1	61.908	12.566	0.219
+Int.default_eq_zero	1	19.586	3.989	0.365
+System.FilePath.casesOn	1	54.083	10.201	1.801
+ToString.casesOn	1	70.685	13.852	1.844
+instInhabitedPSum_1	1	56.495	10.969	0.379
+DoResultBC.casesOn	1	71.611	14.234	0.212
+instReprTuple	1	73.765	15.036	2.438
+UInt64.toUInt16	0			
+Lean.evalOptPrio	0			
+IO.FS.Mode.append.sizeOf_spec	1	19.581	4.095	0.288
+Or.elim	1	83.633	16.745	0.226
+MonadExcept.recOn	1	80.363	16.496	0.355
+Alternative.failure	1	67.762	12.560	2.343
+Lean.Syntax.Prec	0			
+Fin.one_pos	0			
+USize.decEq	0			
+Subarray.any	0			
+instLawfulMonadOptionInstMonadOption	0			
+Lean.Omega.Int.ofNat_sub_eq_zero	0			
+PSigma.lexNdep	1	63.076	12.769	0.281
+Nat.le_add_of_sub_le	0			
+Init.Data.Fin.Lemmas._auxLemma.13	1	108.575	21.397	0.916
+Option.map_eq_map	1	108.012	21.321	0.379
+Lean.Parser.Tactic.withReducible	0			
+HasEquiv.noConfusionType	1	110.256	22.231	0.180
+Lean.Syntax.TSepArray.elemsAndSeps	1	50.456	9.986	2.749
+EStateM.instReprResult	0			
+Lean.Name.mkStr5	1	53.941	10.389	1.867
+System.Uri.UriEscape.decodeUri.match_1	1	106.025	23.532	2.130
+Lean.Data.AC.Context.evalList_sort_congr	0			
+Lean.instInhabitedSourceInfo	1	29.201	5.884	2.200
+Int.lt_iff_le_not_le	0			
+List.forM_nil\\'	1	108.817	23.772	1.323
+exists_prop_decidable.match_1	1	110.515	22.084	0.296
+maxOfLe	1	119.746	24.480	0.435
+IO.FS.SystemTime.noConfusionType	1	104.025	23.742	1.010
+Array.mkArray6	1	127.412	26.738	0.562
+term	0			
+Char.utf8Size.proof_5	0			
+PSigma.recOn	1	71.969	13.708	0.263
+List.get.match_1	1	116.638	23.212	0.268
+false_iff	1	125.523	25.214	0.403
+instModUSize	0			
+Substring.noConfusionType	1	127.960	26.399	1.890
+Lean.Omega.normalizeConstraint	0			
+Bind.noConfusionType	1	133.030	27.376	0.232
+Lean.expandExplicitBindersAux.loop.match_2	1	68.483	13.324	0.212
+Lean.Meta.Simp.Config.maxDischargeDepth	1	29.223	5.797	0.698
+Lean.Syntax.isStrLit	0			
+Lean.Name.appendBefore.match_1	1	127.745	26.022	1.970
+ST.Ref._sizeOf_inst	1	138.963	28.540	0.876
+Subarray.h₁	1	133.515	25.945	4.735
+Nat.le_total.match_1	1	139.569	29.195	0.561
+map_congr	0			
+Nat.Linear.Expr.ibelow	1	141.342	29.990	0.416
+Int.min_eq_right	0			
+_private.Init.Meta.0.Lean.Syntax.isNatLitAux.match_1	1	103.533	20.629	1.844
+Nat.toSuperDigits	1	19.317	3.987	1.656
+_private.Init.Meta.0.Lean.Syntax.decodeOctalLitAux	1	25.415	5.217	1.863
+instReprFloat	0			
+instDivFloat	1	27.977	5.302	0.964
+ULift.down	1	17.295	3.347	0.136
+Bool.casesOn	1	30.181	6.221	0.126
+List.casesOn	1	72.386	14.189	0.226
+Dvd.noConfusionType	1	110.399	21.949	0.179
+Inter.casesOn	1	53.624	10.335	0.200
+Int.max_le	0			
+Array.binSearchAux	1	28.694	6.025	0.580
+Lean.Syntax.TSepArray.noConfusionType	1	157.699	33.394	2.757
+Array.foldrM_eq_reverse_foldlM_data	0			
+StateT	1	16.377	3.233	0.051
+dite_eq_right_iff	0			
+Lean.Parser.Tactic.runTac	0			
+String.Iterator.prevn	0			
+String.capitalize	0			
+StateT.run_pure	1	148.655	29.451	1.478
+String.revPosOf	0			
+Lean.instInhabitedMacroScopesView	1	39.070	7.801	2.045
+ReprTuple.noConfusionType	1	148.466	29.441	2.355
+Int.neg_lt_neg	0			
+instToStringIterator	0			
+Id	1	2.866	0.612	0.029
+UInt64.shiftRight	0			
+CoeTC.recOn	1	61.369	12.074	0.219
+String.foldl	0			
+Except.recOn	1	77.872	15.888	0.259
+floatDecLe	1	130.806	25.448	0.863
+Lean.SyntaxNodeKind	1	16.208	3.104	0.237
+Lean.Omega.Constraint.map	1	88.514	20.147	0.391
+not_not_em	1	54.437	11.011	0.236
+instOfNatNat	1	18.114	3.670	0.248
+Lean.Parser.colonEqD	0			
+Empty.casesOn	1	15.125	3.398	0.061
+MonadFinally.noConfusionType	1	171.670	35.413	0.489
+Nat.sub_le_iff_le_add\\'	0			
+List.foldl.match_1	1	116.886	23.284	0.296
+List.getLast	0			
+Int.lt_iff_le_and_ne	0			
+Substring.lt_next	0			
+Sigma.noConfusionType	1	217.703	45.071	0.244
+Lean.Data.AC.Context.arbitrary	1	69.331	13.713	2.124
+term_	0			
+Option.instForMOption	1	229.260	43.234	1.425
+List.partitionM.go.match_1	1	145.790	30.233	0.394
+Lean.Parser.Tactic.tacticApply_mod_cast_	0			
+Int.emod_emod	0			
+Nat.sub_mul_mod	0			
+instLTOption	1	227.319	60.427	0.437
+LawfulMonad.bind_pure_comp	1	243.813	48.763	6.849
+Sum.getRight.match_1	1	113.544	22.304	0.245
+Float.log	1	12.493	2.631	0.865
+term_	0			
+UInt16.div	0			
+String.intercalate.go.match_1	1	115.573	23.284	1.815
+_private.Init.Data.Nat.Linear.0.Nat.Linear.Poly.denote.match_1.splitter	1	239.170	49.655	0.477
+Nat.pow_le_pow_of_le_right	0			
+StateT.instMonadLiftStateT	1	251.081	52.557	1.442
+_private.Init.Meta.0.Lean.findLeadingSpacesSize.consumeSpaces._unary._mutual	0			
+Lean.Name.mkNum	1	24.818	5.011	1.852
+IO.Error.mkAlreadyExists	1	34.698	7.309	2.743
+Char.casesOn	1	226.052	46.988	1.649
+Lean.Data.AC.EvalInformation.noConfusionType	1	264.491	55.909	0.375
+EStateM.instToStringResult	0			
+UInt16.toNat	1	35.712	7.216	0.845
+MonadWithReaderOf.casesOn	1	77.264	17.201	0.292
+Char.utf8Size.proof_1	0			
+Nat.lt_iff_le_not_le.match_1	1	150.400	45.007	1.176
+List.getD_eq_get.match_1	1	276.278	59.756	0.438
+Array.insertionSort.swapLoop.match_1	1	124.622	23.867	0.334
+Fin.addNat_cast	0			
+Nat.le_min	0			
+Nat.lt_or_eq_of_le	0			
+_private.Init.System.FilePath.0.System.decEqFilePath.proof_2._.Init.System.FilePath._hyg.24	1	266.977	56.218	1.970
+Ordering._sizeOf_inst	1	51.792	10.370	0.300
+Lean.Syntax.instToFormatSyntax	1	37.786	7.597	3.185
+Array.foldrM_push	0			
+Std.Format.prefixJoin.match_1	1	110.474	21.731	0.286
+Lean.Data.AC.ContextInformation.isNeutral	1	21.963	4.224	0.343
+UInt32.decEq.proof_1	1	143.959	31.018	0.996
+Option.isSome_some	1	37.801	7.038	0.599
+Lean.Name.append.match_1	1	136.767	27.412	0.236
+term_	0			
+Nat.add_lt_of_lt_sub\\'	0			
+term_	0			
+List.foldrM_cons	0			
+term_	0			
+Lean.Parser.Tactic.Conv.unfold	0			
+List.hasDecEq.match_3	1	287.724	63.432	0.411
+EStateM.tryCatch.match_1	1	371.115	46.901	0.293
+IO.FS.Stream.casesOn	0			
+Fin.val_mul	0			
+List.erase.match_2	1	115.537	23.046	0.270
+Bool.instDecidableExistsBool.match_2	1	308.053	67.952	0.442
+Subtype.instDecidableEqSubtype.proof_1	0			
+FloatArray.instInhabitedFloatArray	1	33.488	6.644	1.184
+IsLawfulSingleton.casesOn	1	255.668	53.378	0.997
+String.Pos.noConfusionType	1	138.414	27.276	0.503
+instLEFloat	1	20.758	4.245	0.948
+Std.Range.instForMRangeNat	0			
+Quot.recOnSubsingleton	0			
+instLEFin	1	71.080	14.191	0.683
+decide_false_eq_false	1	250.770	58.182	0.469
+PSigma.skipLeft	0			
+IO.FS.Stream.Buffer.noConfusionType	1	110.272	22.122	2.326
+EIO.toIO	1	248.288	53.098	2.966
+Option.bind_eq_bind	1	106.546	21.241	0.384
+Nat.modCore	0			
+Lean.Omega.IntList.combo_eq_smul_add_smul	0			
+BaseIO.toEIO.match_1	1	432.574	49.883	0.404
+Nat.mul_mod	0			
+Lean.Loop._sizeOf_inst	1	36.659	7.566	0.264
+_private.Init.Data.Fin.Iterate.0.Fin.hIterateFrom_elim	0			
+List.getLast_eq_get.match_1	1	365.774	50.493	0.481
+ExceptT.bindCont.match_1	1	112.732	22.782	0.245
+false_imp_iff	1	58.616	10.999	0.290
+instHSub	1	65.417	12.805	0.337
+Lean.nullKind	0			
+List.hasDecEq.match_2	1	118.371	23.626	0.431
+Nat.right_distrib	0			
+Subsingleton.recOn	1	57.524	11.269	0.365
+Nat.instDivNat	0			
+ST.Ref.mk.inj	1	339.791	92.399	0.749
+BitVec.nil	0			
+Nat.mul_lt_mul_of_pos_left	0			
+Lean.Name.mkStr7	1	59.725	12.591	1.888
+Decidable.not_imp_self	1	410.671	89.789	0.565
+forall₄_congr	1	292.964	63.329	0.582
+Int.decEq.proof_4	0			
+Nat.mul_mod_left	0			
+term_	0			
+Nat.shiftLeft.match_1	1	75.009	14.850	0.207
+term	0			
+StateT.instMonadExceptOfStateT	1	442.777	99.879	1.546
+Std.Associative.casesOn	1	106.461	21.366	0.494
+unexpandMkArray1	0			
+IO.Error.mkInterrupted	1	26.174	5.412	2.725
+Trans.recOn	1	233.441	47.537	0.535
+Nat.Linear.Poly.cancelAux.match_2	1	62.086	12.692	0.211
+Nat.repeat	1	434.348	92.062	0.195
+IO.AccessRight.casesOn	1	56.504	11.223	0.262
+BitVec.ofNat_eq_ofNat	0			
+EStateM.orElse	1	259.719	56.562	0.515
+Array.modify	0			
+Fin.rev_castAdd	0			
+Lean.Omega.IntList.set_nil_zero	1	44.933	8.981	0.491
+Substring.next	0			
+Lean.Parser.Tactic.dsimpTrace	0			
+_private.Init.Meta.0.Lean.quoteArray.go	0			
+List.head	1	35.397	7.274	0.415
+Nat.SOM.Mon.mul.go.match_1	1	573.208	128.894	0.817
+System.Uri.escapeUri	0			
+PProd.noConfusionType	1	156.615	36.768	0.214
+UInt32.noConfusionType	1	125.266	28.768	0.864
+Std.IdempotentOp.noConfusion	1	495.829	112.562	0.568
+Lean.Macro.Context.currMacroScope	1	36.541	7.297	3.271
+Nat.Linear.Expr.num.sizeOf_spec	1	436.132	94.998	0.768
+List.elem	1	534.852	120.948	0.436
+IO.currentDir	0			
+instToStringPos	0			
+Std.IdempotentOp.idempotent	1	38.944	8.693	0.359
+Lean.Data.AC.Context.noConfusionType	1	432.616	91.860	2.174
+Int.mul_ediv_self_le	0			
+Std.Format.noConfusion	0			
+Lean.Parser.Tactic.discharger	0			
+Bool.and_or_distrib_left	1	490.825	114.729	0.428
+MonadStateOf.get	1	114.280	21.470	0.921
+IO.Ref	1	13.907	2.928	0.072
+Lean.Parser.Tactic.refine\\'	0			
+Lean.Name.toStringWithSep.match_1	1	529.764	93.062	2.053
+CoeSort.noConfusionType	1	159.640	31.883	0.213
+Singleton.noConfusion	1	538.648	132.542	0.558
+DoResultBC._sizeOf_1	1	487.555	112.520	0.414
+Init.Data.Fin.Lemmas._auxLemma.36	0			
+Subtype.mk.inj	1	446.895	99.772	0.556
+BitVec.getMsb	0			
+Int.mul_emod_left	0			
+Lean.Syntax.setTailInfoAux.match_1	1	111.996	22.720	2.814
+Fin.val_rev	1	537.761	118.028	1.313
+Classical.or_iff_not_imp_right	0			
+SeqRight.noConfusion	1	575.837	139.566	0.688
+instInhabitedForInStep	1	36.351	7.295	0.245
+Prod.mk.sizeOf_spec	1	502.704	119.273	0.962
+Lean.Omega.Int.lt_le_asymm	0			
+Lean.Name.mkStr6	1	67.849	11.913	1.896
+Float.tanh	1	12.480	2.605	0.855
+Nat.add_mul_mod_self_left	0			
+IO.Process.SpawnArgs.toStdioConfig	1	33.525	6.780	2.437
+Nat.zero_le	1	504.817	115.798	0.422
+String.extract.go₂	0			
+Init.Data.Nat.Lemmas._auxLemma.15	1	222.966	46.011	0.620
+StateCpsT.run_eq	1	163.968	37.730	1.525
+Int.lt_trans	0			
+unexpandMkArray2	0			
+Lean.Parser.Tactic.Conv.convSeq	0			
+Quotient.inductionOn₃	0			
+Sigma._sizeOf_1	1	580.658	130.554	0.507
+instToStringUSize	0			
+Sum.instBEqSum	1	254.089	54.563	0.381
+ToBool.recOn	1	40.772	8.496	0.246
+Nat.Linear.ExprCnstr.denote	0			
+instMonadControlOptionT	1	266.852	56.428	1.554
+instReprSigma	0			
+ByteArray.size.match_1	1	61.298	12.387	2.265
+LawfulApplicative.seqRight_eq	1	290.914	58.982	5.131
+Nat.gcd	0			
+HasSubset.noConfusion	1	902.001	112.398	0.512
+Max.noConfusion	1	907.490	152.309	0.484
+IO.FS.rename	0			
+Std.ToFormat.recOn	1	64.086	13.134	2.369
+Int.negSucc_ne_zero	1	666.597	162.414	0.549
+Int.div.match_1	1	441.395	86.206	0.904
+Lean.Macro.Exception.casesOn	1	72.602	16.639	2.762
+Std.Queue.enqueueAll	1	551.875	132.463	0.394
+Classical.ofNonempty	1	14.097	2.890	0.137
+UInt8.decLt	0			
+Std.LeftIdentity.recOn	1	115.051	22.635	0.251
+iff_def\\'	1	272.565	56.751	0.342
+Nat.add_le_of_le_sub.match_1	1	689.713	161.564	2.111
+Nat.SOM.Poly.add.go.match_1	1	604.602	160.957	0.612
+Int.instLawfulBEqIntInstBEqInstDecidableEqInt	0			
+instStreamRangeNat	0			
+Lean.MonadRef.mkInfoFromRefPos	1	209.655	45.986	3.862
+Option.mem_unique	1	344.712	76.073	0.369
+Lean.TrailingParserDescr	1	20.489	4.135	0.317
+IO.Process.run	0			
+Nat.log2	0			
+Nat.dvd_of_mul_dvd_mul_right	0			
+instSubsingletonForAll	0			
+HAnd.noConfusion	1	645.001	157.258	0.649
+BitVec.toNat_shiftLeft	0			
+Option.min_none_none	1	30.207	6.201	0.406
+Fin.eq_zero_or_eq_succ	0			
+Nat.Linear.instLawfulBEqPolyCnstrInstBEqPolyCnstr.match_1	1	463.993	99.895	0.905
+ne_false_of_self	1	76.132	15.330	0.232
+Int.add_zero	1	164.716	61.501	0.879
+Lean.MonadQuotation.getCurrMacroScope	1	56.342	11.536	2.918
+CoeHead.coe	1	31.414	6.277	0.193
+FloatArray.foldlM	0			
+String.back	0			
+PProd.recOn	1	69.457	13.893	0.240
+Fin.instOfNat	0			
+Int.neg_zero	1	19.435	3.983	0.363
+instDecidableLtUInt32InstLTUInt32	0			
+Nat.eq_of_le_of_lt_succ	0			
+BitVec.term__	0			
+BitVec.extractLsb_toNat	0			
+List.head.match_1	1	233.677	48.750	0.449
+LawfulBEq.recOn	1	147.644	26.731	0.786
+String.takeRightWhile	0			
+Nat.lt_min	0			
+Array.sequenceMap	0			
+FloatArray.instForInFloatArrayFloat	0			
+Array.setD	0			
+Int.ofNat_emod	0			
+GetElem.casesOn	1	140.526	31.111	0.375
+Decidable.of_not_imp	1	102.667	20.676	0.228
+unexpandListCons	0			
+Lean.Syntax.Ident	0			
+BaseIO.bindTask	1	30.558	6.307	0.569
+Array.toListLitAux.match_1	1	696.682	161.452	1.908
+Option.liftOrGet_none_right	1	672.526	170.586	0.510
+Lean.Syntax.decodeNameLit.match_1	1	122.993	25.503	1.926
+Nat.Linear.monomialToExpr	1	698.344	190.745	0.613
+Int.add_def	1	642.152	157.132	1.253
+_private.Init.Prelude.0.Lean.eraseMacroScopesAux.match_1	1	131.300	29.495	1.957
+unexpandMkStr5	0			
+HOrElse.noConfusion	1	722.967	186.821	0.802
+instDecidableEqQuotient.proof_1	0			
+Option.choice_isSome_iff_nonempty	0			
+instOrdUInt8	0			
+Int.add_left_cancel	0			
+Int.sub_zero	1	633.623	158.942	0.721
+USize.ofNatCore	0			
+TC.wf	0			
+Lean.Omega.Coeffs.findIdx	0			
+Int.ofNat_mul_ofNat	0			
+Nat.pow_mul\\'	0			
+String.Pos.min	0			
+withPtrEqDecEq.proof_3	0			
+IO.FS.DirEntry._sizeOf_inst	0			
+exists_eq_right	0			
+Option.map_map	0			
+HMul.noConfusion	0			
+List.getLast.match_1	0			
+List.get.proof_1	0			
+ByteArray._sizeOf_inst	0			
+Array.eraseIdxAux.proof_1	0			
+Nat.Linear.Expr.add.injEq	0			
+Char.noConfusion	0			
+List.map_id	0			
+instDecidableLtUSizeInstLTUSize	0			
+UInt32._sizeOf_inst	0			
+Nat.not_succ_le_zero.match_2	0			
+instInhabitedUSize.match_1	0			
+IO.FS.SystemTime.mk.sizeOf_spec	0			
+Nat.Linear.Poly.denote_sort_go	0			
+forall_congr\\'	1	107.100	21.457	0.266
+Eq.mpr_not	1	149.856	30.578	0.244
+Lean.Module.noConfusionType	1	121.080	27.195	2.768
+Sigma.ext	0			
+ofBoolUsing_eq_true	0			
+DoResultSBC.casesOn	1	134.854	27.613	0.342
+Lean.binderIdent	0			
+Lean.Parser.Tactic.Conv.case	0			
+Lean.Omega.IntList.mul_distrib_left	0			
+IO.Error.noFileOrDirectory.injEq	0			
+Int.pow	0			
+Array.pop	0			
+Applicative.toSeqRight	1	34.135	7.039	0.921
+Bool.lt_of_le_of_ne	1	620.358	179.515	0.566
+List.reverseAux_reverseAux	0			
+_private.Init.Data.Nat.Log2.0.Nat.log2._unfold	0			
+Init.Data.Nat.Basic._auxLemma.5	0			
+or_or_distrib_right	0			
+Nat.Linear.Expr.toPoly	0			
+IO.FS.Mode.noConfusionType	0			
+Lean.Meta.instReprConfig_1	0			
+Decidable.not_forall_not	0			
+BitVec.xor	0			
+List.mapMonoM	0			
+UInt64.mul	0			
+Lean.Omega.Coeffs.dot_distrib_left	0			
+ExceptT.instMonadLiftExceptExceptT	1	138.233	30.244	1.443
+instDecidableEqSum.proof_6	0			
+Lean.binderTerm	0			
+Array.push_data	0			
+Fin.castAdd_zero	0			
+Nat.Linear.Var.denote	0			
+Int.add_emod	0			
+true_imp_iff	1	38.700	8.364	0.256
+BitVec.getLsb_cons	0			
+Nat.mul_mod_mul_right	0			
+Nat.one_sub	0			
+DoResultPRBC._sizeOf_1	0			
+Float.scaleB	1	17.174	3.166	1.011
+instAndOpUInt8	0			
+ReprAtom.recOn	1	36.317	7.987	0.142
+List.eraseDups.loop	0			
+IO.FS.Stream.ofHandle	0			
+Init.Data.Int.Lemmas._auxLemma.11	0			
+Lean.Omega.IntList.sdiv	0			
+BitVec.smod	0			
+Lean.Omega.LinearCombo.coeffs	1	13.064	2.724	0.397
+Nat.le_lt_asymm	0			
+Lean.Module.mk.injEq	0			
+Lean.Omega.Int.add_le_zero_iff_le_neg	0			
+Int.bmod_add_cancel	0			
+Nat.le_log2	0			
+Fin.pred_le_pred_iff	0			
+IO.FS.Metadata.modified	1	21.558	4.262	1.279
+USize.toUInt64.match_1	0			
+IO.Condvar	1	1.126	0.273	0.033
+System.FilePath.pathExists	0			
+Eq.subst	1	84.795	17.433	0.232
+and_congr_left_eq	1	624.833	151.936	0.645
+Int.Int.emod_sub_cancel	0			
+Int.dvd_sub	0			
+Fin.natAdd_subNat_cast	0			
+Lean.Data.AC.Context.mk.sizeOf_spec	0			
+bool	1	62.027	11.899	0.222
+ST.Ref.mk.injEq	0			
+Option.pmap.proof_1	1	60.759	10.972	0.341
+StateCpsT.runK_pure	1	37.952	7.747	0.264
+MonadReaderOf.read	1	31.411	6.854	0.192
+List.join	0			
+List.instLawfulBEqListInstBEqList	0			
+List.zipWith_nil_left	1	33.063	6.697	0.365
+CoeTC.coe	1	30.718	5.955	0.182
+Fin.coe_cast	1	60.037	11.329	0.765
+Fin.induction_zero	0			
+instToStringFormat	0			
+Lean.Meta.Rewrite.Config.casesOn	1	91.774	14.233	0.633
+Lean.Syntax.formatStxAux	1	34.908	6.714	3.248
+Decidable.not_imp_comm	1	204.739	42.706	0.394
+Bind.recOn	1	67.579	14.146	0.303
+Lean.Parser.Tactic.tacticSimp	0			
+IO.Error.resourceExhausted.sizeOf_spec	0			
+Fin.one_lt_succ_succ	0			
+Nat.isPowerOfTwo_nextPowerOfTwo.isPowerOfTwo_go._unary	0			
+IO.getEnv	1	127.366	23.766	4.539
+Array.findSomeM.match_2	1	83.171	16.468	0.263
+instHashableUInt64	1	19.693	3.796	0.930
+Fin.le_zero_iff	0			
+Classical.em.match_2	1	137.983	28.765	0.491
+Fin.modn.match_1	1	132.397	27.332	0.693
+List.noConfusion	0			
+congrArg	1	157.142	25.131	0.244
+Float.toUSize	0			
+Lean.Name.beq_iff_eq	0			
+Lean.Parser.Tactic.traceMessage	0			
+Nat.SOM.Expr.noConfusionType	1	281.042	60.801	0.346
+Bool.instDecidableExistsBool.proof_3	1	147.688	31.114	0.324
+Option.getD_map	0			
+Lean.Parser.Category.rintroPat	1	1.103	0.273	0.078
+Mul.casesOn	1	61.609	11.543	0.201
+Std.Identity.casesOn	1	144.149	30.535	0.608
+_private.Init.Meta.0.Lean.Name.hasNum	0			
+or	1	31.078	5.921	0.099
+Nat.max_zero	0			
+_private.Init.System.IO.0.IO.FS.beqSystemTime.match_1._.Init.System.IO._hyg.2536	1	149.773	29.353	1.111
+_private.Init.Omega.Constraint.0.Lean.Omega.beqConstraint.match_1._.Init.Omega.Constraint._hyg.65	1	138.417	29.548	0.507
+BitVec.decEq	0			
+Nat.testBit_or	0			
+BitVec.eq_of_getMsb_eq	0			
+Nat.Linear.Poly.isZero.match_1	1	135.199	27.876	0.485
+Subtype.eta	0			
+instBEq	1	131.245	27.391	0.526
+Float.log10	1	12.493	2.743	0.857
+HSub.hSub	1	49.638	9.574	0.232
+Lean.Omega.LinearCombo.mul_eval	0			
+Lean.Parser.Tactic.Conv.convErw_	0			
+Lean.evalPrio	0			
+term	0			
+Nat.Linear.PolyCnstr.rhs	1	15.953	3.074	0.522
+Nat.pow_le_pow_of_le_right.match_1	1	149.461	35.301	0.684
+Iff.subst	1	131.744	24.558	0.397
+usize_size_gt_zero	0			
+ExceptT.lift_pure	0			
+Nat.lt_wfRel.match_1	1	158.563	34.299	0.691
+Lean.Syntax.setInfo	0			
+HMod.casesOn	1	120.292	22.964	0.279
+IO.Process.Stdio.null.sizeOf_spec	1	19.381	4.243	0.284
+IO.Channel.State.closed	1	33.293	6.415	1.140
+Fin.natAdd_mk	0			
+Lean.Data.AC.Context.unwrap_isNeutral	0			
+UInt16.xor	0			
+Lean.ParserDescr._sizeOf_1	0			
+Std.LawfulLeftIdentity.recOn	1	164.966	37.020	0.618
+Nat.SOM.Mon	1	7.312	1.445	0.061
+stdNext	0			
+Fin.addNat_one	0			
+PSigma.instWellFoundedRelationPSigma	0			
+Array.unzip.match_1	1	119.161	23.801	0.460
+Nat.min_eq_min	0			
+EIO.bindTask	1	426.421	64.782	0.740
+Int.le_of_add_le_add_left	0			
+List.unzip.match_2	1	247.294	53.432	0.447
+List.isPrefixOf_nil_left	0			
+not_or_intro	1	80.297	16.173	0.240
+FloatArray.toList	1	16.242	3.282	1.112
+_private.Init.Data.String.Basic.0.String.decEqIterator.proof_1._.Init.Data.String.Basic._hyg.3444	1	39.299	8.867	1.990
+HOr.noConfusion	1	638.415	159.666	0.662
+Array.push	1	547.225	131.395	0.370
+Classical.or_iff_not_imp_left	0			
+CoeTail.casesOn	1	69.030	13.856	0.229
+BitVec.mul_one	0			
+IO.Promise.new	1	249.865	48.792	2.116
+_private.Init.Dynamic.0.TypeNameData.proof_1	1	30.727	5.805	1.925
+ByteArray.forIn.loop	0			
+instReprAtomChar	1	17.799	3.565	1.614
+Superset	1	31.131	5.881	0.172
+Lean.ParserDescr.nonReservedSymbol.sizeOf_spec	0			
+List.reverseAux_eq	0			
+Fin.addCases.proof_2	0			
+unexpandGetElem	0			
+Fin.ne_of_gt	0			
+Lean.MacroScopesView.review.match_1	1	106.035	21.564	0.351
+Lean.Data.AC.Expr.toList	0			
+Int.le_toNat	0			
+Quotient.exact	0			
+instNegFloat	1	25.503	5.642	0.971
+Classical.byContradiction	0			
+BitVec.iunfoldr	0			
+term_	0			
+LawfulMonad.bind_assoc	1	282.460	52.249	6.866
+HEq.ndrecOn	1	277.566	55.434	0.681
+PSum.inl.injEq	0			
+IO.Process.Stdio.piped.sizeOf_spec	1	21.205	4.155	0.285
+Nat.testBit_implies_ge	0			
+Lean.expandMacros	0			
+Subarray.get	0			
+Bool.xor_comm	0			
+Array.reverse.loop._unary.proof_5	0			
+Option.all_some	1	25.794	5.710	0.278
+Nat.succ_lt_of_lt_pred	0			
+Bool.lt_of_lt_of_le	0			
+Option.eq_some_iff_get_eq	0			
+Lean.Omega.Coeffs.gcd	0			
+Lean.Omega.LinearCombo.sub_eq_add_neg	0			
+Lean.Omega.Fin.ofNat_val_natCast	0			
+Sep.recOn	1	113.696	13.448	0.259
+IO.Error.timeExpired.sizeOf_spec	0			
+NatPow.noConfusionType	1	119.958	25.351	0.258
+Lean.Parser.Tactic.tacticErw__	0			
+Nat.lt_add_left	0			
+BitVec.not_def	0			
+Bool.ne_of_lt	1	706.758	187.097	0.589
+Bool.xor_left_comm	0			
+System.FilePath.fileName	0			
+String.utf8GetAux	0			
+ne_false_of_eq_true.match_1	1	349.627	61.449	0.988
+ToBool.noConfusionType	1	112.490	22.763	0.225
+Repr.addAppParen	0			
+term_	0			
+Nat.Linear.Poly.fuse	0			
+HOr.casesOn	1	116.381	22.775	0.279
+_private.Init.Data.List.Basic.0.List.reverseAux._eq_2	1	407.036	112.364	0.774
+Nat.Linear.PolyCnstr.eq_false_of_isUnsat	0			
+Nat.Linear.Expr.of_cancel_le	0			
+Std.Format.defIndent	1	6.250	1.300	0.119
+Array.insertAt.loop.proof_2	0			
+System.Platform.numBits	1	137.991	21.954	0.120
+Nat.mod_div_self	0			
+Std.Format.joinSep	1	682.245	169.766	2.567
+Array.uget	0			
+Nat.mul_mod_right	0			
+IO.bindTask	1	321.652	68.116	3.284
+termWithout_expected_type_	0			
+Array.filter	0			
+Option.not_isSome_iff_eq_none	0			
+Nat.add_one_sub_one	1	17.927	3.433	0.291
+Inter.noConfusionType	1	124.414	24.303	0.194
+UInt64.lt	1	68.901	14.146	0.851
+Sigma.mk.sizeOf_spec	1	501.303	117.290	0.971
+USize.mul	0			
+IO.FS.Mode.noConfusion	0			
+Nat.not_succ_le_zero.match_3	1	65.899	13.313	0.210
+String.set.match_1	1	84.795	17.760	1.846
+List.get_mem	0			
+UInt8.le	1	215.884	39.354	1.998
+RandomGen.split	1	31.127	5.890	0.443
+Equivalence.noConfusion	0			
+Lean.Omega.instBEqConstraint	0			
+List.getLast_eq_get.match_2	1	545.371	112.924	0.565
+StateT.instLawfulMonadStateTInstMonadStateT	0			
+Nat.Linear.Expr.of_cancel_lt	0			
+Nat.sub_sub_eq_min.match_1	0			
+Lean.Omega.IntList.sub_eq_add_neg	0			
+ByteArray.forIn.loop.proof_4	0			
+Lean.termMacro	0			
+List.enumFrom.match_1	1	292.600	49.036	0.737
+Lean.Parser.Tactic.inductionAlt	0			
+SizeOf.noConfusionType	1	230.484	43.863	0.493
+Lean.NameGenerator._sizeOf_1	0			
+ST.Prim.Ref.modify	1	56.939	10.895	0.942
+Lean.Parser.Tactic.rcasesPat.explicit	0			
+DoResultSBC.continue.sizeOf_spec	1	463.107	105.260	0.935
+Int.add_ediv_of_dvd_left	0			
+List.get_append.match_1	0			
+Nat.pow_two	0			
+Array.appendList_eq_append	0			
+Nat.eq_add_of_sub_eq	0			
+System.Uri.UriEscape.nine	0			
+MonadReaderOf.noConfusionType	1	158.092	32.021	0.217
+Fin.mul_comm	0			
+Lean.extractMacroScopes	0			
+forall_eq	1	279.480	56.872	0.383
+Ordering.instDecidableEqOrdering.proof_2	1	186.769	43.914	0.348
+Int.sub_mul	0			
+Lean.replaceRef	1	52.242	10.297	5.616
+optional	1	241.674	56.187	1.200
+IO.Channel.State.casesOn	1	116.668	22.590	1.186
+FloatSpec.lt	1	23.084	4.906	0.476
+Repr.reprPrec	1	71.622	12.141	4.311
+stdNext.match_1	1	58.282	11.454	0.249
+Nat.Linear.Expr.toNormPoly	0			
+Std.Format.text.inj	1	571.444	126.329	2.537
+Array.insertionSort.swapLoop	0			
+Lean.Omega.LinearCombo.coordinate_eval_8	0			
+Nat.recOn	1	33.512	7.539	0.172
+sizeOf_thunk	1	46.116	9.162	0.445
+modify	1	100.941	20.029	0.501
+Subtype.existsOfSubtype.match_1	1	131.166	39.642	0.680
+Option.eq_none_of_isNone.match_1	0			
+ToStream.noConfusion	1	454.168	119.878	0.474
+ShareCommon.StateFactoryBuilder.recOn	1	92.514	16.805	2.551
+UInt32._sizeOf_1	0			
+ne_true_of_not	1	92.835	19.460	0.277
+Nat.mul_add_div	0			
+Nat.add_min_add_right	0			
+Lean.Data.AC.Expr._sizeOf_1	0			
+BitVec.getLsb_ofNatLt	0			
+Pow.recOn	1	128.630	23.423	0.428
+Not.intro	1	4.513	0.908	0.065
+instDecidableEqQuotient.match_1	1	145.407	29.308	0.756
+Fin.natAdd	0			
+iff_def	1	317.623	64.060	0.789
+Lean.Parser.Syntax.exact	0			
+Fin.reverseInduction.proof_2	1	538.425	123.562	1.819
+exists_congr	1	586.240	114.178	0.761
+Int.emod_lt_of_pos	0			
+Lean.Parser.Tactic.Conv.convRight	0			
+PSigma.fst	1	37.688	7.167	0.223
+Nat.sub_le_iff_le_add	0			
+Int.mul_zero	1	591.554	126.734	0.473
+Array.eq_of_isEqv	0			
+String.utf8SetAux_of_gt.match_1	1	185.517	42.150	1.479
+decide_false_eq_false.match_1	1	83.223	16.873	0.267
+BitVec.toNat_ge_of_msb_true	0			
+Classical.inhabited_of_nonempty	1	44.473	8.666	0.553
+Lean.Parser.Tactic.rcasesPat.quot	0			
+Array.ofSubarray	0			
+Decidable.or_congr_left\\'	0			
+Nat.fold	1	460.256	98.835	0.210
+Task.noConfusionType	1	111.249	22.023	0.164
+Lean.Omega.Int.lt_of_not_ge	0			
+List.append_cancel_left_eq	0			
+UInt16.ofNat	0			
+WellFoundedRelation.noConfusionType	1	129.834	28.216	0.602
+_private.Init.Data.Nat.Linear.0.Nat.Linear.Poly.isZero.match_1.eq_2	0			
+List.drop.match_1	1	214.667	46.178	0.379
+Fin.sub	0			
+Lean.Macro.Context.noConfusion	0			
+Nat.lt_of_sub_pos	0			
+Bool.and_or_distrib_right	1	607.344	138.276	0.458
+Bool.eq_false_of_le_false	1	326.672	65.923	0.304
+Option.instLawfulBEqOptionInstBEqOption.match_1	1	80.693	16.698	0.232
+Lean.Meta.TransparencyMode.recOn	1	45.909	8.872	0.185
+List.decidableBEx.proof_1	0			
+Fin.castSucc_lt_succ	0			
+Lean.NameGenerator.noConfusionType	1	121.680	23.674	1.945
+List.mapTR	0			
+Nat.le_sub_iff_add_le\\'	0			
+List.get_cons_succ	0			
+List.lengthTR	1	521.943	118.607	0.343
+Lean.Omega.IntList.gcd_cons_div_right\\'	0			
+instAddFloat	1	30.276	5.696	0.987
+_private.Init.Data.AC.0.Lean.Data.AC.evalList._eq_3	0			
+instMonadOption	1	544.465	140.588	1.321
+List.head	1	38.669	7.823	0.420
+PProd._sizeOf_1	1	570.794	128.966	0.490
+Substring.toName	0			
+_private.Init.MetaTypes.0.Lean.Meta.beqTransparencyMode._.Init.MetaTypes._hyg.67	1	710.023	179.845	0.470
+unexpandTSepArray	0			
+not_and\\'	1	155.393	31.685	0.355
+unexpandListToArray	0			
+Lean.Omega.LinearCombo.add	0			
+String.decLt	0			
+instDecidableEqProd.proof_2	1	549.368	125.662	0.460
+Nat.dvd_of_mul_dvd_mul_left.match_1	0			
+_private.Init.Meta.0.Lean.Syntax.reprSyntax._.Init.Meta._hyg.3436	1	59.690	11.264	6.804
+IO.FS.Stream.putStr	0			
+Substring.takeRightWhileAux.proof_1	0			
+Nat.le.dest.match_1	1	704.801	156.193	1.796
+eq_of_heq	0			
+Option.toList	1	84.059	16.780	0.254
+Lean.Parser.Tactic.Conv.convNext__	0			
+Lean.instEvalIO	1	548.658	117.097	6.762
+List.get_cons_zero	0			
+Fin.cast_natAdd	0			
+List.mem_map_of_mem	0			
+Nat.add_max_add_right	0			
+Lean.Module.casesOn	1	72.309	14.064	2.759
+Not.elim	1	38.473	6.553	0.130
+ShareCommon.StateFactoryBuilder.setFind	1	109.091	22.226	2.183
+String.isEmpty	0			
+Int.zero_emod	0			
+IO.Process.Child.noConfusion	0			
+ExceptT.run_bind.match_1	1	121.174	23.943	0.253
+ByteArray.size	1	552.814	136.085	2.427
+Nat.brecOn	1	844.494	104.904	0.549
+imp_self	1	35.940	8.104	0.256
+String.Iterator.extract	0			
+List.all	1	524.436	121.179	0.340
+Bool.atLeastTwo_false_right	0			
+Coe.noConfusionType	1	155.140	33.507	0.216
+String.foldr	0			
+_auto._.Init.Control.Lawful._hyg.1733	0			
+Nat.nextPowerOfTwo.proof_1	0			
+Unit	1	1.247	0.289	0.034
+Nat.repr	0			
+ShareCommon.StateFactoryBuilder.mapInsert	1	120.703	22.766	2.229
+SizeOf.sizeOf	1	36.582	6.916	0.574
+_private.Init.Data.Fin.Iterate.0.Fin.hIterateFrom_elim.match_1	1	743.441	153.101	1.775
+default.sizeOf	1	4.866	1.000	0.143
+Char.isValidChar_of_isValidChar_Nat	0			
+Fin.exists_fin_two	0			
+BitVec.instReprBitVec	0			
+Array.findRevM	0			
+Lean.evalOptPrio.match_1	0			
+or_assoc	1	559.963	149.264	0.497
+Int.ediv_neg	0			
+BitVec.instComplementBitVec	0			
+Lean.Parser.Tactic.Conv.nestedConv	0			
+term_	0			
+IO.instNonemptyPromise	1	60.497	11.630	0.683
+Nat.le_succ	1	34.019	6.240	0.324
+String.startsWith	0			
+String.Iterator.prev	0			
+IO.Process.StdioConfig.mk.sizeOf_spec	1	551.608	118.252	0.948
+IO.FS.Stream.putStrLn	0			
+USize.le	0			
+List.reverse_nil	1	25.039	5.040	0.321
+UInt8.shiftLeft	0			
+Acc.brecOn	0			
+String.utf8SetAux	0			
+Option.getD_some	1	20.410	3.935	0.206
+List.eq_nil_iff_forall_not_mem	0			
+Lean.binderTerm	0			
+String.toNat	0			
+Lean.MonadQuotation.recOn	1	84.229	19.021	3.007
+Lean.Parser.Tactic.refine\\'	0			
+BitVec.toNat_zeroExtend\\'	0			
+Nat.add_lt_of_lt_sub\\'	0			
+Nat.sub_le_iff_le_add\\'	0			
+Nat.le_sub_iff_add_le\\'	0			
+Lean.Omega.IntList.gcd_cons_div_right\\'	0			
+Fin.le_def	1	76.280	16.621	0.780
+forall_congr\\'	1	105.970	22.096	0.267
+Int.eq_natAbs_of_zero_le.match_1	1	107.046	23.823	0.462
+Lean.Omega.LinearCombo.const	1	10.920	2.361	0.300
+Int.subNatNat_elim.match_1	1	127.513	24.357	0.334
+List.forM_nil\\'	1	124.037	24.235	1.332
+Int.lt_of_sub_pos	0			
+Substring.takeRight	0			
+iff_true	1	151.704	28.445	0.419
+ForIn.recOn	1	131.549	31.713	1.552
+not_and\\'	1	208.978	53.135	0.374
+Substring.dropWhile	0			
+String.foldrAux._unary.proof_1	0			
+instReprExcept.match_1	1	272.251	53.612	0.762
+OptionT.tryCatch	1	251.844	53.881	1.268
+String.get	0			
+iff_def\\'	1	268.394	57.904	0.347
+FloatArray.foldlM.loop	0			
+instMinFloat	1	460.342	71.290	1.783
+_private.Init.Data.Nat.Basic.0.Nat.repeatTR.loop._eq_2	1	341.836	89.442	0.645
+Nat.le_max_left	0			
+String.Pos.mk.sizeOf_spec	1	465.565	104.760	0.808
+StdGen.noConfusion	1	483.029	118.354	0.548
+Lean.Omega.instDecidableEqLinearCombo	0			
+HomogeneousPow.noConfusion	1	500.623	124.120	0.563
+Nat.pow_mul\\'	0			
+PSum.inr.sizeOf_spec	1	465.192	112.322	0.952
+Substring.bsize	1	494.776	129.106	2.016
+Int.noConfusion	1	517.090	136.786	0.618
+Int.zero_ne_negSucc	1	445.197	138.788	0.522
+Lean.Omega.Constraint.noConfusion	1	508.697	140.905	0.791
+List.notElem	1	561.882	149.460	0.525
+Int.add_assoc.match_1	1	526.701	181.670	1.570
+Lean.Omega.LinearCombo.noConfusion	1	560.837	141.079	0.785
+Array.append_eq_append	0			
+List.enumFrom	1	575.555	150.817	0.623
+Int.ofNat_add_negSucc	1	585.367	153.267	1.083
+Subtype._sizeOf_inst	1	570.699	156.438	0.657
+Std.Associative.noConfusion	1	623.184	157.310	0.862
+Insert.noConfusion	1	566.858	161.538	0.696
+ULift._sizeOf_1	1	515.737	167.880	0.544
+Nat.Linear.Expr.add.inj	1	624.361	165.406	0.965
+Int.sub_eq_add_neg	1	510.625	142.489	1.071
+Option.instForAllOptionDecidableForAllMemInstMembershipOption.match_1	1	764.940	172.559	0.518
+Lean.Data.AC.removeNeutrals	1	678.209	190.756	0.731
+HAppend.noConfusion	1	788.743	188.923	0.729
+Lean.Name.beq.match_1	0			
+List.append_cancel_left	0			
+IO.Channel.State._sizeOf_1	0			
+Bool.or_eq_true_iff	0			
+Decidable.or_congr_left\\'	0			
+instDecidableEqPos	0			
+Subtype.sizeOf	0			
+Fin.val_lt_of_le	0			
+Lean.Omega.IntList.sum_cons	0			
+System.FilePath.walkDir.go.match_1	0			
+Std.LawfulIdentity.noConfusion	0			
+IO.FileRight._sizeOf_1	0			
+Nat.Linear.Poly.sort.go	0			
+IO.Error.inappropriateType.inj	0			
+Nat.sub_self	0			
+Int.le_min.match_1	0			
+OptionT.instMonadOptionT	0			
+Nat.div_le_of_le_mul.match_1	0			
+Std.Format._sizeOf_inst	0			
+System.FilePath.fileStem.match_1	0			
+Int.toNat_add.match_1	0			
+Array.mapIdxM.map.match_1	0			
+and_congr_left_iff	0			
+Int.dvd_neg.match_1	0			
+Int.lt.dest.match_1	0			
+Ordering.noConfusion	0			
+IO.FS.instBEqSystemTime	0			
+Std.Format.tag.sizeOf_spec	0			
+Array.anyM.loop.proof_4	0			
+MonadExcept.noConfusion	0			
+Lean.Omega.IntList.get_cons_succ	0			
+Lean.Meta.Occurrences.neg.injEq	0			
+Nat.add_sub_cancel\\'	0			
+Lean.SourceInfo._sizeOf_inst	0			
+List.isPrefixOf_cons₂	0			
+Nat.sub_lt_succ	0			
+Lean.Loop.noConfusionType	0			
+Int.toNat_add	0			
+List.findSomeM	0			
+Lean.Data.AC.evalList	0			
+Nat.Linear.PolyCnstr.mk.sizeOf_spec	0			
+Nat.Linear.Expr._sizeOf_inst	0			
+Bool.atLeastTwo_true_right	0			
+ShareCommon.StateFactoryBuilder.noConfusionType	0			
+Nat.allM.loop	0			
+Array.findIdx.loop.proof_4	0			
+List.zipWith_cons_cons	0			
+Lean.Omega.IntList.set_cons_succ	0			
+EStateM.Result.ok.injEq	0			
+Lean.Omega.Coeffs.map_length	0			
+Bool.lt_of_le_of_lt	0			
+instMonadBaseIO	0			
+ByteArray.instGetElemByteArrayNatUInt8LtInstLTNatSize	0			
+Lean.Data.AC.Variable.mk.inj	0			
+List.hasDecidableLt.match_2	0			
+Lean.Omega.Decidable.not_iff_iff_and_not_or_not_and	0			
+IO.FS.SystemTime.mk.injEq	0			
+IO.Error.toString.match_1	0			
+IO.FS.Metadata._sizeOf_inst	0			
+List.reverse_append	0			
+Nat.eq_zero_of_add_eq_zero.match_1	0			
+Int.mul_def	0			
+Lean.Omega.LinearCombo.sub_coeffs	0			
+Nat.pred_inj.match_1	0			
+UInt8.noConfusionType	0			
+Nat.Linear.Expr.mulL.sizeOf_spec	0			
+List.zipWithAll_cons_cons	0			
+Lean.ParserDescr.symbol.sizeOf_spec	0			
+Option.join_join	0			
+_private.Init.Omega.Constraint.0.Lean.Omega.Constraint.sat\\'._eq_1	0			
+cast_heq	0			
+Nat.SOM.Expr.add.injEq	0			
+Lean.Macro.Exception.noConfusion	0			
+Array.forIn.loop.proof_3	0			
+PSigma.lexNdepWf	0			
+Bool.decide_true_eq	0			
+dite_cond_eq_true	0			
+Nat.Linear.PolyCnstr.eq_true_of_isValid	0			
+Int.ofNat_mul_negOfNat	0			
+Nat.instTransNatLeInstLENatLtInstLTNat	0			
+Lean.Omega.Constraint._sizeOf_1	0			
+TC.accessible	0			
+Lean.Meta.instBEqOccurrences	0			
+Nat.le_zero	0			
+Lean.Meta.TransparencyMode.noConfusionType	0			
+Nat.forM.loop	0			
+Bool.xor_right_comm	0			
+ShareCommon.StateFactoryImpl.noConfusion	0			
