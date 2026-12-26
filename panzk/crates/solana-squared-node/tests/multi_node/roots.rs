@@ -84,10 +84,11 @@ pub(super) fn settlements(e: &Events) -> Vec<(u64, u64, u64)> {
     e.seen.lock().unwrap().iter().filter_map(|e| if let WsEvent::BatchSettledOnL1 { first_seq, seq, units, .. } = e { Some((*first_seq, *seq, *units)) } else { None }).collect()
 }
 
-/// Three provers outside do all the work, one that the operator named and two whom nobody knows. Under a light load each batch settles by itself. Then the queue of L1 fills, L1 is so far away that it takes as long for a settlement as a prover for a fold and a root, and batches wait: their proofs are folded, the one with a name is killed while
-/// it has a fold or a root in hand, somebody pays in and somebody takes out meanwhile, and everything settles, many batches at once. Each exit is claimed, by the settlement that has it. The explorer says
-/// of each batch with which others it settled, and every prover is paid, the one that is gone too. A stranger's follower has it all, and when every machine of the operator's is gone it takes both users out of the frozen
-/// vault, whose last state a root has left.
+/// Three outside provers each earn a payment under light load, one batch at a time. Then
+/// a burst of deposits ages past L1's window. The named prover dies with a fold or root
+/// on lease, the other two finish the work, and somebody pays in and Alice takes out
+/// meanwhile. The explorer and a stranger's follower see every batch of the settlement.
+/// After the operator's machines are gone the follower takes both users out of the vault.
 #[test]
 fn many_batches_settle_as_one_while_a_prover_dies() {
     let keys = tempfile::tempdir().unwrap();
@@ -99,7 +100,7 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
     let far = Far::from(&format!("http://127.0.0.1:{port}"), 0);
     // SAFETY: the tests of this file run one after another, and no thread of this process reads its environment now.
     unsafe { std::env::set_var(solana_squared_node::l1::RPC_URL, &far.url) };
-    let n = Net::made(
+    let mut n = Net::made(
         |o| {
             o.execution = L1ExecutionKind::in_room("open");
             o.lease_slots = solana_squared_node::cli::own_lease(&o.execution, &o.producers, o.slot_len);
@@ -111,61 +112,83 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
         },
     );
     unsafe { std::env::remove_var(solana_squared_node::l1::RPC_URL) };
+    // Only the nodes are far from L1. Net made its own client while the override was set too.
+    n.l1 = SolanaRpcL1Client::from_manifest(n.m(), Some(&n.of.dir.join("keys/payer.key")), None).unwrap();
     n.of.kill("prover-0").unwrap();
     assert!(n.m().execution.takes_roots(), "a new network takes roots");
     let threads = (std::thread::available_parallelism().unwrap().get() / 3).max(1);
-    let mut provers: Vec<Option<Prover>> = (0..3).map(|i| Some(Prover::start(&n, &file(i), threads))).collect();
-    let addresses: Vec<[u8; 32]> = provers.iter().flatten().map(|p| p.address).collect();
-
+    let start = |i| Prover::start(&n, &file(i), threads);
     let events = Events::of(&n.sequencer);
     let (alice, bob) = (user(60), user(61));
-    [&alice, &bob].into_iter().for_each(|k| n.open_account(k));
+    // A duplicate earns nothing. Give each key one batch on its own before they race.
+    for (i, k) in [(1, &alice), (2, &bob)] {
+        let _prover = start(i);
+        n.open_account(k);
+    }
+    let named = start(0);
     n.deposit(&address_of(&account_of(&alice)), 50_000_000);
+    let mut provers = [Some(named), Some(start(1)), Some(start(2))];
+    let addresses = provers.each_ref().map(|p| p.as_ref().unwrap().address);
     let dir = tempfile::tempdir().unwrap();
     let f = Follower::of(&[&n.gateway], dir.path());
     let light = settlements(&events);
     assert!(!light.is_empty() && light.iter().all(|s| s.0 == s.1), "each batch by itself: {light:?}");
     let begun = n.see().seq;
 
-    // As far as a cluster: a settlement asks a dozen times, one after another.
+    // Once entries have waited out the window, L1 needs all of them in the same settlement.
+    // Keep the burst within one root even if each entry gets a batch of its own. A long trickle
+    // through the delay used to leave more than MOST_AT_ONCE batches due before the first fold.
     far.ms.store(400, Ordering::Relaxed);
     let t = Instant::now();
-    const PAID: u64 = 240;
-    for i in 0..PAID {
+    // Three full batches require a fold of folds even when every batch is packed.
+    let entries = 3 * step::fold::room("open").unwrap().deposits as u64;
+    for i in 0..entries {
         n.l1.deposit(1_000 + i, &wide(&account_of(&bob)), None).unwrap();
     }
-    println!("{PAID} entries in L1's queue after {:.1?}", t.elapsed());
-    // Two provers are left soon. While L1 takes one settlement they make four such proofs, which is what four batches cost. Nearer, two at a time are as fast, and that is what the sequencer does.
-    let takes = &n.status()["together"]["takes_ms"];
-    let ms = 400 * (num(&takes["fold"]) + num(&takes["root"])) / num(&takes["settlement"]).max(1);
-    far.ms.store(ms.max(400), Ordering::Relaxed);
-    println!("a request to L1 takes {ms} ms longer from here on: {takes}");
+    // L1 spaces the slots from which entries wait, even when they arrive in one slot.
+    let queue = n.see();
+    let last = queue.pending_deposits.last().unwrap().since;
+    let now = n.l1.warp_slots_rpc(last.saturating_sub(queue.slot) + queue.window + 1).unwrap();
+    assert_eq!(queue.asks(now), queue.deposits_total_count);
+    println!("{entries} entries past L1's window after {:.1?}", t.elapsed());
     let (mut killed, mut left, mut paid_in, mut most, mut why) = (false, None, false, 0, String::new());
     let end = Instant::now() + Duration::from_secs(1_500);
     loop {
         let (s, l1) = (n.status(), n.see());
         let (next, together) = (num(&s["next_seq"]), &s["together"]);
-        most = most.max(next - l1.seq);
-        let folding = num(&together["proofs"]) > 1 || !together["root"].is_null();
+        most = most.max(next.saturating_sub(l1.seq));
+        // The sole named prover is the first outside one. Kill it with a live job, before
+        // the deposit and the withdrawal give it time to return the proof.
+        if !killed
+            && let Some(job) = s["proving"].as_array().unwrap().iter().find(|job| {
+                matches!(job["what"].as_str(), Some("fold" | "root"))
+                    && job["provers"].as_array().unwrap().iter().any(|p| p == solana_squared_node::prove::OUTSIDE)
+            })
+        {
+            drop(provers[0].take());
+            killed = true;
+            println!("a prover is gone after {:.1?}: {job} {together}", t.elapsed());
+        }
         // While its proof is one of many, somebody pays in, and Alice leaves for Solana.
-        if folding && !paid_in {
+        if killed && !paid_in {
             n.l1.deposit(7_000_000, &wide(&account_of(&bob)), None).unwrap();
             paid_in = true;
         }
-        if folding && left.is_none() {
+        if killed && left.is_none() {
             let made = n.transfer([1, 0xe2f, 0, 0], &alice, To::Above([0x77; 32]), 9_000_000, None, num(&s["next_slot"]));
             match n.post("/submit", &serde_json::to_value(made).unwrap()) {
-                Ok(r) => left = Some(num(&r["seq"])),
+                Ok(r) => {
+                    left = Some(num(&r["seq"]));
+                    why.clear();
+                }
                 Err(e) => why = e,
             }
         }
-        if folding && !killed {
-            drop(provers[0].take());
-            killed = true;
-            println!("a prover is gone after {:.1?}: {together}", t.elapsed());
-        }
-        if left.is_some() && l1.seq == next && l1.inbox == l1.deposits_total_count {
-            break;
+        if l1.seq == next && l1.inbox == l1.deposits_total_count {
+            assert!(killed, "the burst settled without a fold or root leased to the named prover: {s}");
+            if left.is_some() {
+                break;
+            }
         }
         assert!(Instant::now() < end, "batch {} of {next}, {} entries wait; Alice, who leaves: {left:?} {why}: {s}", l1.seq, l1.deposits_total_count - l1.inbox);
         std::thread::sleep(Duration::from_millis(200));
@@ -181,7 +204,7 @@ fn many_batches_settle_as_one_while_a_prover_dies() {
     assert!(killed && heavy.iter().any(|s| s.1 > s.0 + 1), "three batches or more by one proof: {heavy:?}");
 
     // What came in is there, and what left is paid by the settlement that has it.
-    let paid: u64 = (0..PAID).map(|i| 1_000 + i).sum();
+    let paid: u64 = (0..entries).map(|i| 1_000 + i).sum();
     assert_eq!(n.shown(&account_of(&bob)).lamports, paid + 7_000_000);
     assert_eq!(n.shown(&account_of(&alice)).lamports, 41_000_000);
     let left = left.unwrap();
