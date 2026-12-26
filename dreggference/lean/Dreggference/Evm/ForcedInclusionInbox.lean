@@ -835,23 +835,28 @@ theorem Answers.ran_in_ledger {H : Comp} {Q : Asked} {T : Tie p c} {e : Entry} {
     obtain ⟨xs, m, ks, eq, asked, _⟩ := hashed
     exact ⟨names, (ran_true u.good u.within u.asked u.root eq asked done).resolve_left nb⟩
 
-open PanZk.Zkvm.SolanaSquared.Book (path_in depth setLeaf slotOf treeRoot accLeaf vaultW w64 setLeaf_cons slot_wide headerRoot)
+open PanZk.Zkvm.SolanaSquared.Book (ChainIn chain whole_found chain_ne_zero regNum_wide regL_wide elemL
+  setLeaf slotOf mapRoot accLeaf vaultW w64 setLeaf_cons headerRoot)
 
 /-- The executed transaction is at the head of the successor's done set. Read its
-actual path out of the successor's commitment queries. -/
+two-block record and its full-key path out of the successor's commitment queries. -/
 theorem done_after_exec {H : Comp} {Q : Asked} {T : Tie p c} {s t : L2State} {call : Exec T.Proof} {tx : Dg}
-    (ran : exec T.cfg T.backend s call = some t) (named : call.tx = wide tx) (post : Kept H Q t) :
+    (ran : exec T.cfg T.backend s call = some t) (named : call.tx = wide tx) (post : Kept H Q t) (nb : ¬ Broken H Q) :
     DoneUnder H Q (rootOf H t) tx := by
   obtain ⟨_, _, _, _, _, _, _, _, _, result⟩ := clear_some (exec_clears ran).2
   have done : t.done = wide tx :: s.done := by rw [result]; simp only [named]
-  obtain ⟨sibs, hl, path⟩ := path_in depth (setLeaf t.done) (slotOf tx) (Nat.mod_lt _ (Nat.two_pow_pos _)) post.within.done
-  have leaf : setLeaf t.done (slotOf tx) = tx := by
-    rw [done, setLeaf_cons, slot_wide, nar_wide]
+  have asked : ChainIn H Q Dg.zero [tx, Dg.zero] := by
+    have q := post.within.done.records (wide tx) (by rw [done]; exact List.mem_cons_self)
+    rwa [regL_wide, elemL] at q
+  have leaf : setLeaf H t.done (slotOf tx) = chain H [tx, Dg.zero] := by
+    rw [done, setLeaf_cons, regNum_wide, regL_wide]
     exact ite_eq_left rfl
+  have path := whole_found nb post.within.done.tree (i := slotOf tx)
+    (by rw [leaf]; exact chain_ne_zero nb asked (by simp))
   rw [leaf] at path
-  refine ⟨treeRoot H depth (accLeaf H t.accounts), treeRoot H depth (setLeaf t.done), treeRoot H depth (setLeaf t.registry),
+  refine ⟨mapRoot H (accLeaf H t.accounts), mapRoot H (setLeaf H t.done), mapRoot H (setLeaf H t.registry),
     ⟨w64 t.fees, w64 t.inbox, 0#64, 0#64⟩, ⟨vaultW t.vault, w64 t.slot, w64 t.bondPool, 0#64⟩,
-    ⟨sibs, hl, path⟩, post.root.1, ?_, ?_⟩
+    ⟨asked, _, path.put⟩, post.root.1, ?_, ?_⟩
   · simpa only [header, commit, nar_wide] using post.root.2
   · simp only [rootOf, headerRoot, header, commit, nar_wide]
 
@@ -863,7 +868,7 @@ theorem process_trade {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s : L2St
     (u : Under H Q v s) (fit : e.Fits) (kind : e.kind = .trade) (records : Nat) :
     Answers H Q T e ⟨v.root, records, .malformed⟩ ∨ Answers H Q T e ⟨v.root, records, .back⟩ ∨
     ∃ call t, T.request e call ∧ exec T.cfg T.backend s call = some t ∧ t.done = call.tx :: s.done ∧
-      ∀ (tx : Dg) (xs : List Crossing), call.tx = wide tx → Pays H Q tx xs → Kept H Q t →
+      ∀ (tx : Dg) (xs : List Crossing), call.tx = wide tx → Pays H Q tx xs → Kept H Q t → ¬ Broken H Q →
         Answers H Q T e ⟨rootOf H t, records, .ran tx⟩ := by
   obtain ⟨payload, opened⟩ := fit.payload
   cases decoded : T.decode e.kind e.recipient payload with
@@ -874,15 +879,15 @@ theorem process_trade {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s : L2St
     | none => exact .inr (.inl (.back _ _ call posted ⟨s, ⟨u.good, u.within, u.asked⟩, u.root.symm, ran⟩))
     | some t =>
       obtain ⟨_, _, _, _, _, _, _, _, _, result⟩ := clear_some (exec_clears ran).2
-      exact .inr (.inr ⟨call, t, posted, ran, by rw [result], fun tx xs named hashed post =>
-        .ran _ _ tx kind ⟨call, posted, named⟩ ⟨xs, hashed⟩ (done_after_exec (T := T) ran named post)⟩)
+      exact .inr (.inr ⟨call, t, posted, ran, by rw [result], fun tx xs named hashed post nb =>
+        .ran _ _ tx kind ⟨call, posted, named⟩ ⟨xs, hashed⟩ (done_after_exec (T := T) ran named post nb)⟩)
 
 /-- Totality for trades on the ledger the book keeps. The raw kernel also accepts
 states outside the book's word bounds. Only successful calls need the successor
 and transaction queries, since no done-set opening is needed for the other answers. -/
 theorem trade_answer_total {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s : L2State} {e : Entry}
     (u : Under H Q v s) (fit : e.Fits) (kind : e.kind = .trade) (records : Nat)
-    (book : ∀ call t, T.request e call → exec T.cfg T.backend s call = some t →
+    (nb : ¬ Broken H Q) (book : ∀ call t, T.request e call → exec T.cfg T.backend s call = some t →
       Kept H Q t ∧ ∃ tx xs, call.tx = wide tx ∧ Pays H Q tx xs) :
     ∃ t answer, (t = s ∨ ∃ call, T.request e call ∧ exec T.cfg T.backend s call = some t) ∧
       Answers H Q T e ⟨rootOf H t, records, answer⟩ := by
@@ -890,7 +895,7 @@ theorem trade_answer_total {H : Comp} {Q : Asked} {T : Tie p c} {v : Vault} {s :
   · exact ⟨s, .malformed, .inl rfl, by rw [← u.root]; exact malformed⟩
   · exact ⟨s, .back, .inl rfl, by rw [← u.root]; exact refused⟩
   · obtain ⟨post, tx, xs, named, hashed⟩ := book call t posted ran
-    exact ⟨t, .ran tx, .inr ⟨call, posted, ran⟩, certify tx xs named hashed post⟩
+    exact ⟨t, .ran tx, .inr ⟨call, posted, ran⟩, certify tx xs named hashed post nb⟩
 
 /-! A one-byte test decoder. Both messages name transaction 1 writing the same
 zero-balance account on an empty ledger. The verifier accepts just the second
@@ -899,7 +904,7 @@ evidence byte. All other aspects of execution use the ordinary kernel. -/
 namespace EvidenceTest
 
 open PanZk.Zkvm.SolanaSquared (native)
-open PanZk.Zkvm.SolanaSquared.Book (TreeIn RootIn backed_opened)
+open PanZk.Zkvm.SolanaSquared.Book (WholeIn RootIn backed_opened)
 
 def ledger : L2State := ⟨[], [], [(native, 0)], 0, 0, [], 0, 0⟩
 
@@ -936,7 +941,7 @@ def entry : Entry := ⟨.trade, 1, keccakNat [0], 0⟩
 backed empty ledger. Changing only the evidence makes the transaction executable,
 yet the unmodified post has an actual refusal answer. -/
 #tooth tooth_cannot_supply_a_missing_proof : ∀ (T : Tie p c) {H : Comp} {Q : Asked},
-    TreeIn H Q depth (setLeaf []) → RootIn H Q ledger →
+    WholeIn H Q (setLeaf H []) → RootIn H Q ledger →
     entry.Fits ∧ (∃ v, Under H Q v ledger) ∧
       (tie T).request entry (attempt false) ∧
       (tie T).decode .trade 1 [1] = some { attempt false with evidence := .builtin true } ∧
@@ -947,7 +952,7 @@ yet the unmodified post has an actual refusal answer. -/
     ⟨⟨⟨by simp [ledger], by simp [ledger], by simp [ledger]⟩,
       ⟨by simp [ledger], by simp [ledger]⟩, ⟨by simp [ledger], by simp [ledger]⟩,
       ⟨0, by decide, rfl⟩, by decide, by decide, by decide, by decide⟩,
-     ⟨⟨tree, by simp [ledger]⟩, tree, tree, by simp [PanZk.Zkvm.SolanaSquared.Book.MintsIn, ledger]⟩, asked⟩
+     ⟨⟨tree, by simp [ledger]⟩, ⟨tree, by simp [ledger]⟩, ⟨tree, by simp [ledger]⟩, by simp [PanZk.Zkvm.SolanaSquared.Book.MintsIn, ledger]⟩, asked⟩
   have payload : entry.Payload [0] := ⟨by decide, by decide, rfl⟩
   have posted : (tie T).request entry (attempt false) := ⟨[0], payload, rfl⟩
   have yes : (exec config backend ledger (attempt true)).isSome = true := by decide
@@ -1023,7 +1028,7 @@ open PanZk.Zkvm.SolanaSquared.Book (Cx ChainIn accBlocks topBlocks chain account
 /-- A tick already supplies a batch. The local deposit queue is caught up, and the record
 account opens under the root after the tick. No claim, deposit or exit needs to be invented. -/
 theorem tick_batch {H : Comp} {Q : Asked} {T : Tie p c} {now : Nat} {a : Port} {r : Dg}
-    (state : Cx) (idle : state.op = 0#64) (room : state.slot + 1#64 ≠ 0#64)
+    (nb : ¬ Broken H Q) (state : Cx) (idle : state.op = 0#64) (room : state.slot + 1#64 ≠ 0#64)
     (cfg : BookCfg H Q T.cfg) (sigs : TakesSigs H Q T.backend state.inst)
     (old : chain H (topBlocks H state) = a.v.root) (acc : ChainIn H Q Dg.zero (accBlocks state))
     (pre : ChainIn H Q Dg.zero (topBlocks H state))
@@ -1039,7 +1044,7 @@ theorem tick_batch {H : Comp} {Q : Asked} {T : Tie p c} {now : Nat} {a : Port} {
         a.sent, a.window, a.gap⟩ r.nat := by
   have step : BookStep H Q a.v.root state.inst (chain H (topBlocks H { state with slot := state.slot + 1#64 })) { acts := 1 } :=
     ⟨4, state, idle, rfl, acc, pre, old, .more (.tick state idle room) (.halt _ idle acc post)⟩
-  have path := account_opens backed stored
+  have path := account_opens nb backed stored
   change PanZk.Zkvm.SolanaSquared.Book.Opens H Q v.root (PanZk.Zkvm.SolanaSquared.Book.slot (wide T.recordsKey))
     (enc (wide T.recordsKey) (.vk account)) at path
   rw [slot_wide, after] at path
