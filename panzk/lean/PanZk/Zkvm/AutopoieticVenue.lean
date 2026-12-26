@@ -483,6 +483,25 @@ theorem pool_is_vaults {v : DarkLadderVenue.Vault} (b : DarkLadderVenue.Backed v
 def Ladder.swap (a b : Ladder) (base quote base' quote' : Nat) : Prop :=
   b.book = a.book ∧ b.depth = a.depth ∧ base' + a.depth * (a.book.length - a.k) + b.part = base + b.depth * (b.book.length - b.k) + a.part ∧ quote' + a.quote = quote + b.quote
 
+/-- The unsold base after subtracting the part sold in the current bin. -/
+def Ladder.unsold (l : Ladder) : Nat := l.depth * (l.book.length - l.k) - l.part
+
+/-- Reserve the unsold amount and all proceeds, with any extra inventory. -/
+theorem Ladder.funded (l : Ladder) (x y : Nat) : l.Holds (l.unsold + x) (l.quote + y) := by
+  unfold Holds unsold
+  constructor <;> omega
+
+/-- Moving the cursor on the same book and depth is a swap when the two
+surpluses are carried through. A partial sale must fit the remaining lots. -/
+theorem Ladder.move {a b : Ladder} (book : b.book = a.book) (depth : b.depth = a.depth)
+    (left : a.part ≤ a.depth * (a.book.length - a.k))
+    (right : b.part ≤ b.depth * (b.book.length - b.k)) (x y : Nat) :
+    a.swap b (a.unsold + x) (a.quote + y) (b.unsold + x) (b.quote + y) := by
+  refine ⟨book, depth, ?_, ?_⟩
+  · unfold unsold
+    omega
+  · omega
+
 theorem Ladder.swap.holds {a b : Ladder} {base quote base' quote' : Nat} (s : a.swap b base quote base' quote') (h : a.Holds base quote) : b.Holds base' quote' := by
   obtain ⟨_, _, h1, h2⟩ := s
   obtain ⟨g1, g2⟩ := h
@@ -1398,6 +1417,21 @@ really does reveal a share movement to the observer. -/
   rw [ok]
   decide
 
+/-- After epoch zero, redeeming ten shares actually discloses the note.
+Switching only the holder changes the observed burn. -/
+#tooth tooth_burn_distinguishes_holders :
+    let s := { demoStart with vault := { reserves := [10, 0], cohorts := [⟨0, 0, 0, 10⟩] } }
+    let seen := fun owner => observeShares demo 0 s [(11, .burn 0 10)] (fun _ => (owner, 12#400))
+    let links := fun (trace : Option (List VenueView)) => trace.map (fun vs => vs.flatMap fun v => v.2.2)
+    links (seen 11#400) = some [((11#400, 12#400), 10)] ∧
+      links (seen 13#400) = some [((13#400, 12#400), 10)] ∧ seen 11#400 ≠ seen 13#400 := by
+  intro s seen links
+  have left : links (seen 11#400) = some [((11#400, 12#400), 10)] := rfl
+  have right : links (seen 13#400) = some [((13#400, 12#400), 10)] := rfl
+  refine ⟨left, right, fun same => ?_⟩
+  rw [same, right] at left
+  exact (by decide : (some [((13#400, 12#400), (10 : Int))]) ≠ some [((11#400, 12#400), 10)]) left
+
 /-- Someone endows it; 20 shares are locked at slot 1 and 10 more at slot 3; a trade at a fee of 100; news; a lighter circuit; and all shares are redeemed in the next epoch. -/
 def demoMoves : List (Nat × Move ReplayProof Bool) :=
   [(0, .fund 1000), (1, .lock 20 [20, 0]), (3, .lock 10 []), (3, .trade [25, 15] 100), (6, .relay 0 6 true),
@@ -1418,8 +1452,8 @@ def demoMoves : List (Nat × Move ReplayProof Bool) :=
 #assert_std_axioms q62_eq q62_pos le_up floor_cross sum_floor_mul owed_cons total_cons notes_within notes_total notes_are_covered owed_grows owed_after
   Funded.earnFee Funded.earnInc total_issue total_retire feeStart_is incStart_is owed_issue owed_retire Funded.joinWith pot_after Funded.exit earned_in_pot
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
-  tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.swap.holds
-  ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split tooth_split_and_lock Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
+  tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.funded Ladder.move Ladder.swap.holds
+  ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split tooth_split_and_lock tooth_burn_distinguishes_holders Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
   relay_in_parts relay_whole relay_step_tip relay_after_tip relay_no_drip lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
   Kept.refl Kept.trans stream_le touch_kept parts_le parts_sum own_trade_never_profits act_kept step_kept Run.kept
   autopoietic_endowment_conservation_and_reserve_floor shielded_lp_vault_always_solvent net_issuedOf lp_holders_have_the_shares
