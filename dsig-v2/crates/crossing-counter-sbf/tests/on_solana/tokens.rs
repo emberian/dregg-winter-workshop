@@ -103,7 +103,6 @@ impl Tokens {
     }
 }
 
-/// Alice's account and another's leave, she pays 30 there, and the other is home first, with more than it left with. The reserve is what is away at every moment.
 #[test]
 fn entries_only_vault_refuses_token_departure_without_transferring_tokens() {
     for program in [TOKEN, TOKEN_2022] {
@@ -117,6 +116,7 @@ fn entries_only_vault_refuses_token_departure_without_transferring_tokens() {
     }
 }
 
+/// Alice's account and another's leave, she pays 30 there, and the other is home first, with more than it left with. The reserve is what is away at every moment.
 #[test]
 fn token_accounts_go_down_and_come_home_with_what_they_have_then() {
     for program in [TOKEN, TOKEN_2022] {
