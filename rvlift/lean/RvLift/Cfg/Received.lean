@@ -18,6 +18,9 @@ without wrapping and set exactly one of the continuation and halt words, so the 
 lane twice and ends at a lane that halts. Those lanes, in that order, are the frames of
 `CfgProofValid`, and `cfgReceived_halts_sound` is the run.
 
+Conversely, `cfgReceived_of_ordered` supplies the lookup obligations for any permutation of
+a checked frame sequence, including the exclusive choice of continuation or halt.
+
 Enabled lanes off the walk take no part in the statement. Each of their ports is a lookup into
 a table that the walk's lanes are checked against by themselves, and the memory history is one
 list whose prefix the walk consumes in order. So neither the receiver's stamp and order tables
@@ -182,6 +185,100 @@ private theorem follows_indexed {p : Nat × Array Word} {rest : List (Nat × Arr
     | zero => exact hl
     | succ k =>
       exact ih ht k (by simp only [List.length_cons] at hk ⊢; omega)
+
+private theorem follows_of_indexed {p : Nat × Array Word} {rest : List (Nat × Array Word)}
+    (h : ∀ (k : Nat) (hk : k + 1 < (p :: rest).length),
+      ((p :: rest)[k]'(Nat.lt_of_succ_lt hk)).2[39]! = 1#64 ∧
+      ∀ j < 39, ((p :: rest)[k + 1]'hk).2[j]! =
+        ((p :: rest)[k]'(Nat.lt_of_succ_lt hk)).2[39 + j]!) :
+    Follows p rest := by
+  induction rest generalizing p with
+  | nil => trivial
+  | cons q rest ih =>
+    refine ⟨h 0 (by simp), ih (p := q) fun k hk => ?_⟩
+    exact h (k + 1) (by simp only [List.length_cons] at hk ⊢; omega)
+
+/-- Propagate the root memory cursor and input length along a checked path.
+The row semantics force the two enable words to be complementary. -/
+private theorem links_of_follows {e : Elf} {ops : List Arx.PW} {input output padding : List UInt8}
+    {p : Nat × Array Word} {rest : List (Nat × Array Word)}
+    (he : e.imageOk = true) (hv : Arx.PortRun e.portKey e.imageByte ops)
+    (h : Follows p rest)
+    (per : ∀ f ∈ p :: rest, LaneLinked (partitionElf e) ops (input ++ padding) output f)
+    (hc : (p.2[34]!).toNat ≤ ops.length) (hn : (p.2[38]!).toNat = input.length)
+    (ht : (lastOf p rest).2[80]! = 1#64) :
+    ∀ f ∈ p :: rest,
+      (f.2[39]! = 1#64 ∧ f.2[80]! = 0#64 ∧
+        ∃ q ∈ p :: rest, ∀ j < 39, q.2[j]! = f.2[39 + j]!) ∨
+      (f.2[39]! = 0#64 ∧ f.2[80]! = 1#64 ∧ f = lastOf p rest) := by
+  induction rest generalizing p with
+  | nil =>
+    intro f hf
+    rcases List.mem_singleton.mp hf with rfl
+    obtain ⟨_, _, _, shape⟩ := lane_shape he hv (per _ List.mem_cons_self) hc hn
+    rcases shape with ⟨_, h80⟩ | ⟨h39, h80⟩
+    · exact absurd (h80.symm.trans ht) (by decide)
+    · exact .inr ⟨h39, h80, rfl⟩
+  | cons q rest ih =>
+    obtain ⟨⟨h39, next⟩, tail⟩ := h
+    obtain ⟨_, h73, h77, shape⟩ := lane_shape he hv (per _ List.mem_cons_self) hc hn
+    have e34 : q.2[34]! = p.2[73]! := next 34 (by decide)
+    have e38 : q.2[38]! = p.2[38]! := (next 38 (by decide)).trans h77
+    intro f hf
+    rcases List.mem_cons.mp hf with rfl | hf
+    · rcases shape with ⟨_, h80⟩ | ⟨off, _⟩
+      · exact .inl ⟨h39, h80, q, List.mem_cons_of_mem _ List.mem_cons_self, next⟩
+      · exact absurd (off.symm.trans h39) (by decide)
+    · have restLinks := ih (p := q) tail (fun x hx => per _ (List.mem_cons_of_mem _ hx))
+        (by rw [e34]; exact h73) (by rw [e38]; exact hn) ht f hf
+      rcases restLinks with ⟨on, off, y, hy, link⟩ | stop
+      · exact .inl ⟨on, off, y, List.mem_cons_of_mem _ hy, link⟩
+      · exact .inr stop
+
+/-- Any permutation of the ordered, checked path meets the receiver's
+unordered lookup obligations. Every frame is linked to the same valid
+memory and input tables, and exactly one of continuation and halt is set.
+No extra check of these two enable words is assumed. -/
+theorem cfgReceived_of_ordered {e : Elf} {input output : List UInt8}
+    {frames lanes : List (Nat × Array Word)}
+    (he : e.imageOk = true) (h : CfgProofValid (partitionElf e) input output frames)
+    (hp : lanes.Perm frames) :
+    CfgReceived (partitionElf e) input output lanes ∧
+      ∃ ops padding, Arx.PortValid e ops ∧ ∀ f ∈ lanes,
+        LaneLinked (partitionElf e) ops (input ++ padding) output f ∧
+        ((f.2[39]! = 1#64 ∧ f.2[80]! = 0#64) ∨ (f.2[39]! = 0#64 ∧ f.2[80]! = 1#64)) := by
+  cases frames with
+  | nil => exact False.elim (h.choose rfl)
+  | cons p rest =>
+    obtain ⟨hne, ops, padding, pv, fit, root, links, halt, out, exitCode, _, rows⟩ := h
+    have per : ∀ f ∈ p :: rest, LaneLinked (partitionElf e) ops (input ++ padding) output f := rows
+    have h34 : p.2[34]! = 0#64 := (root 34 (by decide)).trans rfl
+    have h38 : p.2[38]! = BitVec.ofNat 64 input.length := (root 38 (by decide)).trans rfl
+    have hc : (p.2[34]!).toNat ≤ ops.length := by simp [h34]
+    have hn : (p.2[38]!).toNat = input.length := by
+      rw [h38, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fit]
+    rw [getLast_eq_lastOf] at halt out exitCode
+    have walkLinks := links_of_follows he (Arx.portRun_of_valid pv) (follows_of_indexed links)
+      per hc hn halt
+    refine ⟨⟨ops, padding, pv, fit, ⟨p, hp.mem_iff.mpr List.mem_cons_self, root⟩, ?_, ?_,
+      fun f hf => per f (hp.mem_iff.mp hf)⟩, ops, padding, pv, ?_⟩
+    · intro f hf on
+      rcases walkLinks f (hp.mem_iff.mp hf) with ⟨_, _, q, hq, next⟩ | ⟨off, _⟩
+      · exact ⟨q, hp.mem_iff.mpr hq, next⟩
+      · exact absurd (off.symm.trans on) (by decide)
+    · intro f hf on
+      rcases walkLinks f (hp.mem_iff.mp hf) with ⟨_, off, _⟩ | ⟨_, _, last⟩
+      · exact absurd (off.symm.trans on) (by decide)
+      · rw [last]
+        exact ⟨out, exitCode⟩
+    · intro f hf
+      have mem := hp.mem_iff.mp hf
+      refine ⟨per f mem, ?_⟩
+      rcases walkLinks f mem with ⟨on, off, _⟩ | ⟨off, on, _⟩
+      · exact .inl ⟨on, off⟩
+      · exact .inr ⟨off, on⟩
+
+#assert_std_axioms follows_of_indexed links_of_follows cfgReceived_of_ordered
 
 /-- The walk from an enabled lane whose cursor lies within the history: the lanes that follow
 it are enabled lanes, the last of them halts, and its step is the first step plus their
