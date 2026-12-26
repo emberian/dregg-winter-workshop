@@ -26,6 +26,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -80,6 +81,10 @@ const CHECKERS: usize = 4;
 const CORE_QUEUE: usize = 1_024;
 /// Messages that wait for one peer. More are dropped, as a network would: the protocol's timers send again.
 const PEER_QUEUE: usize = 1_024;
+/// A message that waited so long for the ones before it is not sent. What it says is of a round that is over, and one to a peer that is away is lost sooner: whoever lacks something asks for it.
+const STALE: Duration = Duration::from_secs(10);
+/// How often a node says of a peer that it is behind.
+const SAYS_BEHIND: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 1_024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -119,7 +124,7 @@ struct Effects {
     committee: Vec<u32>,
     producers: u32,
     watchtowers: u32,
-    outboxes: HashMap<PeerId, mpsc::Sender<WireMsg>>,
+    outboxes: HashMap<PeerId, Queue>,
     seats: Seated,
     ws: broadcast::Sender<WsEvent>,
     alarms: Arc<Alarms>,
@@ -135,10 +140,17 @@ struct Effects {
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
 }
 
+/// What waits to be sent to a peer, each with when it was said, and how many did not fit.
+#[derive(Clone)]
+struct Queue {
+    tx: mpsc::Sender<(Instant, WireMsg)>,
+    lost: Arc<AtomicU64>,
+}
+
 /// Where the members' nodes are, and who speaks for them.
 struct Seated {
     /// The members' queues at the addresses of the manifest, and the seats that went to addresses of their own.
-    first: HashMap<PeerId, mpsc::Sender<WireMsg>>,
+    first: HashMap<PeerId, Queue>,
     at: HashMap<u32, Holder>,
     known: Known,
     opens: Opens,
@@ -184,8 +196,8 @@ impl Effects {
     fn send(&self, to: PeerId, msg: WireMsg) {
         match self.outboxes.get(&to) {
             Some(q) => {
-                if q.try_send(msg).is_err() {
-                    eprintln!("[{}] {to:?} is behind: a message to it is dropped", self.role.as_str());
+                if q.tx.try_send((Instant::now(), msg)).is_err() {
+                    q.lost.fetch_add(1, Ordering::Relaxed);
                 }
             }
             None => eprintln!("[{}] no address for {to:?}: a message to it is dropped", self.role.as_str()),
@@ -559,13 +571,15 @@ struct Opens {
 
 impl Opens {
     /// The queue of what is sent to `to`, until the node stops or the queue is dropped.
-    fn outbox(&self, rt: &tokio::runtime::Handle, to: PeerId, way: Way) -> mpsc::Sender<WireMsg> {
+    fn outbox(&self, rt: &tokio::runtime::Handle, to: PeerId, way: Way) -> Queue {
         let (tx, rx) = mpsc::channel(PEER_QUEUE);
+        let q = Queue { tx, lost: Arc::default() };
+        let lost = q.lost.clone();
         let (out, mut stopping) = (Outbox { to, way, by: self.clone() }, self.stop.clone());
         rt.spawn(async move {
-            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx) => {} }
+            tokio::select! { () = set(&mut stopping) => {}, () = out.run(rx, &lost) => {} }
         });
-        tx
+        q
     }
 }
 
@@ -577,9 +591,36 @@ struct Outbox {
 
 impl Outbox {
     /// Send a peer its messages in order, and take what it answers.
-    async fn run(self, mut rx: mpsc::Receiver<WireMsg>) {
-        while let Some(msg) = rx.recv().await {
-            match self.post(&msg).await {
+    async fn run(self, mut rx: mpsc::Receiver<(Instant, WireMsg)>, lost: &AtomicU64) {
+        let (mut stale, mut said, mut last) = (0u64, None::<Instant>, None::<(usize, String, Duration)>);
+        while let Some((at, msg)) = rx.recv().await {
+            let waited = at.elapsed();
+            if waited > STALE || lost.load(Ordering::Relaxed) > 0 {
+                stale += u64::from(waited > STALE);
+                if said.is_none_or(|t| t.elapsed() > SAYS_BEHIND) {
+                    said = Some(Instant::now());
+                    let full = lost.swap(0, Ordering::Relaxed);
+                    let why = last.as_ref().map_or(String::new(), |(bytes, kind, took)| format!("; the last one sent, {kind} of {bytes} bytes, took {} ms", took.as_millis()));
+                    eprintln!("{:?} is behind: {stale} messages to it were too old to send and {full} did not fit, {} wait{why}", self.to, rx.len());
+                    stale = 0;
+                }
+            }
+            if waited > STALE {
+                continue;
+            }
+            let begun = Instant::now();
+            let body = match serde_json::to_vec(&peers::Out { from: self.by.me, msg: &msg }) {
+                Ok(b) => Bytes::from(b),
+                Err(e) => {
+                    eprintln!("a message to {:?} cannot be written: {e}", self.to);
+                    continue;
+                }
+            };
+            let sent = self.post(&body).await;
+            let head = String::from_utf8_lossy(&body[..body.len().min(200)]);
+            let kind = head.split_once("\"type\":\"").and_then(|h| h.1.split('"').next()).unwrap_or("a message");
+            last = Some((body.len(), kind.into(), begun.elapsed()));
+            match sent {
                 Ok(answers) => {
                     for msg in answers {
                         if self.by.core.send(CoreCmd::Event(NodeIn::Net { from: self.to, msg })).await.is_err() {
@@ -592,8 +633,7 @@ impl Outbox {
         }
     }
 
-    async fn post(&self, msg: &WireMsg) -> Result<Vec<WireMsg>, String> {
-        let body = Bytes::from(serde_json::to_vec(&peers::Out { from: self.by.me, msg }).map_err(|e| e.to_string())?);
+    async fn post(&self, body: &Bytes) -> Result<Vec<WireMsg>, String> {
         let mut wait = Duration::from_millis(50);
         let mut tried = 0;
         let r = loop {
@@ -602,7 +642,7 @@ impl Outbox {
             if let Some(t) = self.by.token.as_ref().filter(|_| self.way.own) {
                 req = req.bearer_auth(t);
             } else if let Some(k) = self.by.key.as_ref() {
-                req = req.header(header::AUTHORIZATION, peers::sign(k, &self.by.vault, self.by.me, self.way.is, &body));
+                req = req.header(header::AUTHORIZATION, peers::sign(k, &self.by.vault, self.by.me, self.way.is, body));
             }
             match req.send().await {
                 Ok(r) => break r,
@@ -1941,7 +1981,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (ready_tx, ready) = oneshot::channel();
     let alarms = Arc::<Alarms>::default();
     let (core_cfg, core_manifest, core_ws, core_alarms) = (cfg.clone(), manifest.clone(), ws.clone(), alarms.clone());
-    let queues: Arc<Mutex<HashMap<PeerId, mpsc::Sender<WireMsg>>>> = Arc::default();
+    let queues: Arc<Mutex<HashMap<PeerId, Queue>>> = Arc::default();
     let core_queues = queues.clone();
     let (go_tx, go) = std_mpsc::channel::<Opens>();
     let known: Known = Arc::default();
@@ -2219,6 +2259,47 @@ pub async fn run_daemon(role_cfg: RoleConfig, manifest: NetworkManifest) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was said to a peer long ago is not sent before what is said now.
+    #[test]
+    fn a_peer_that_was_behind_is_told_what_is_said_now() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/peer", listener.local_addr().unwrap());
+        let (got_tx, got) = std_mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::{BufRead as _, Read as _, Write as _};
+            for conn in listener.incoming() {
+                let mut r = std::io::BufReader::new(conn.unwrap());
+                let mut len = 0;
+                loop {
+                    let mut l = String::new();
+                    if r.read_line(&mut l).unwrap() == 0 || l == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut b = vec![0; len];
+                r.read_exact(&mut b).unwrap();
+                r.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"ok\":[]}").unwrap();
+                let _ = got_tx.send(String::from_utf8(b).unwrap());
+            }
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (core, _cmds) = mpsc::channel(1);
+        let (_stop, stop) = watch::channel(false);
+        let opens = Opens { me: PeerId::Sequencer, vault: [0; 32], token: None, key: None, http: reqwest::Client::new(), core, stop };
+        let q = opens.outbox(rt.handle(), PeerId::Committee(0), Way { url, is: PeerId::Committee(0), own: false });
+        let long_ago = Instant::now().checked_sub(2 * STALE).unwrap();
+        for i in 0..40 {
+            q.tx.blocking_send((long_ago, WireMsg::FetchHandoffs { from: i })).unwrap();
+        }
+        q.tx.blocking_send((Instant::now(), WireMsg::FetchHandoffs { from: 40 })).unwrap();
+        let first = got.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(first.contains("fetch_handoffs") && first.contains("40"), "{first}");
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+    }
 
     /// A node whose prover, or whoever makes its keys or its slots, is gone answers everything and does nothing. So a thread that panics ends the node, and whoever runs it starts it again.
     #[test]

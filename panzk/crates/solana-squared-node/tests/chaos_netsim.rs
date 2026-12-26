@@ -1285,7 +1285,9 @@ fn a_member_takes_the_state_after_a_batch_that_it_has() {
     s.run(1_000);
     assert_eq!(at(&s, member).map_or(0, |v| v.0), lacks);
     assert!(s.vault().seq - lacks <= 2 * EVERY, "it asks for the next batch first");
+    // The sequencer keeps its last 64 batches with their scripts, and the member lacks an older one.
     s.cuts.clear();
+    s.cuts.push(Box::new(move |from, to, m| (from, to) == (SEQ, member) && matches!(m, WireMsg::PublishDaStrip { .. })));
     let there = |s: &Sim| s.sequencer().and_then(NodeCore::view).map(|v| (v.state.seq, v.state.ledger.commitment()));
     s.until("the state", 30_000, |s| at(s, member).is_some() && at(s, member) == there(s));
     assert!(s.parts.contains_key(&member), "it was not taken whole");
