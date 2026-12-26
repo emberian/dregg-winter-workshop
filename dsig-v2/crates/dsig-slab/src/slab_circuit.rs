@@ -5725,6 +5725,10 @@ mod tests {
     /// An 18-word circuit with public word `w16` and one 2-bit witness-slice table over
     /// `w12..w16`, written as v1 when `blocks` is empty and as v2 otherwise.
     fn slbc(blocks: &[Vec<u8>], ands: &[Vec<u8>], reads: &[Vec<u8>]) -> Vec<u8> {
+        slbc_with_table(blocks, ands, reads, [vec![1], u32s(&[12])].concat())
+    }
+
+    fn slbc_with_table(blocks: &[Vec<u8>], ands: &[Vec<u8>], reads: &[Vec<u8>], source: Vec<u8>) -> Vec<u8> {
         let version = if blocks.is_empty() { 1 } else { 2 };
         let mut b = b"SLBC".to_vec();
         b.extend(u32s(&[version, 18, 1, ands.len() as u32, 0, 1, reads.len() as u32]));
@@ -5733,7 +5737,8 @@ mod tests {
         }
         b.extend(u32s(&[16]));
         b.extend(ands.concat());
-        b.extend([u32s(&[2, 1]), vec![1], u32s(&[12])].concat());
+        b.extend(u32s(&[2, 1]));
+        b.extend(source);
         b.extend(reads.concat());
         b.extend(blocks.concat());
         b
@@ -5802,21 +5807,27 @@ mod tests {
             block_bytes(4, 4, &block_refs(), &[template_and()], &[]),
             block_bytes(0, 4, &block_refs(), &[template_and()], &[]),
         ];
-        let c = LoadedSlabCircuit::from_slbc_bytes(&slbc(&blocks, &[flat_and()], &[flat_read()])).unwrap();
-        assert_eq!((c.block_count(), c.system.blocks.len()), (3, 1));
         let (io, expected) = blocked_witness();
-        // Supply the even words, addresses, table and flat read. Define the four odd words and flat AND.
+        // A public copy of the table lets SLRN define w17 from the first flat read,
+        // which follows four block reads in the lowered circuit.
+        let mut source = vec![0];
+        for entry in &expected[12..16] {
+            source.extend(entry.to_le_bytes());
+        }
+        let bytes = slbc_with_table(&blocks, &[flat_and()], &[flat_read()], source);
+        let c = LoadedSlabCircuit::from_slbc_bytes(&bytes).unwrap();
+        assert_eq!((c.block_count(), c.system.blocks.len()), (3, 1));
         let plan = |block| {
             let mut bytes = b"SLRN".to_vec();
-            bytes.extend(u32s(&[1, 13]));
-            for i in (0..8).step_by(2).chain(8..16).chain([17]) {
+            bytes.extend(u32s(&[1, 12]));
+            for i in (0..8).step_by(2).chain(8..16) {
                 bytes.extend(u32s(&[i, i]));
             }
-            bytes.extend(u32s(&[5]));
+            bytes.extend(u32s(&[6]));
             for i in 0..4 {
                 bytes.extend(u32s(&[3, 2 * i + 1, block, i, 0]));
             }
-            bytes.extend(u32s(&[0, 16, 0]));
+            bytes.extend(u32s(&[0, 16, 0, 11, 17, 0]));
             bytes
         };
         let w = c.run(&plan(1), &expected).unwrap();
@@ -5825,6 +5836,16 @@ mod tests {
             assert_eq!(c.run(&plan(block), &expected), Err(SlabCircuitError::Malformed("run block out of range")));
         }
         c.check_witness(&io, &w).unwrap();
+
+        // Compare each block opcode with its flat counterpart on instance zero.
+        let flat = LoadedSlabCircuit::from_slbc_bytes(&unrolled_bytes()).unwrap();
+        let step = |op: &[u32]| [b"SLRN".to_vec(), u32s(&[1, 1, 0, 0, 1]), u32s(op)].concat();
+        for (blk, row) in [(3, 0), (4, 2), (10, 9), (13, 12)] {
+            let actual = c.run(&step(&[blk, 1, 1, 0, 0]), &expected).unwrap();
+            assert_eq!(actual, flat.run(&step(&[row, 1, 0]), &expected).unwrap());
+        }
+        let masked = c.run(&step(&[8, 1, 16, 1, 0, 0, 0]), &expected).unwrap();
+        assert_eq!(masked, flat.run(&step(&[7, 1, 16, 0, 0]), &expected).unwrap());
     }
 
     #[test]
