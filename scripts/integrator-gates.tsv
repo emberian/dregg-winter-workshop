@@ -46,6 +46,7 @@ mesh-market	dreggference-wire	lib	-	pool5_association init_rejects_zero_or_equal
 mesh-market	dreggference-node	lib	-	pool5_events	light	-	-
 mesh-market	dreggference-wire	lib	-	pool5_memo	light	-	-
 naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_name_is_looked_up_over_bytes_alone tests::one_step_zero_reveal mail::tests persistence::tests	light	-	--nocapture
+naming	oblivious-naming	lib	-	silent_preonboard::tests::	light	-	--nocapture
 naming	oblivious-naming	test:preonboarding_claim	-	preonboarding_claim_binds_the_billing_principal_and_reply_key	light	-	--exact
 naming	dreggference-sdk	test:capability_directory	-	only_a_current_named_solver_can_endorse_an_order	light	-	-
 naming	dreggference-sdk	test:delegated_watch	-	delegated_watch_rechecks_authority_and_earnings_before_scheduling	light	-	-
