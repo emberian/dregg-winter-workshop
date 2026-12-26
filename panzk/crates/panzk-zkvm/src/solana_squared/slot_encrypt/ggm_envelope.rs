@@ -948,6 +948,10 @@ pub(super) struct HeaderReach {
 }
 
 impl HeaderReach {
+    fn observe_flood(&mut self, flood: &[i32; adaptive::COMPACT_COORDS]) {
+        self.flood = flood.iter().fold(self.flood, |most, &v| most.max(i64::from(v.unsigned_abs())));
+    }
+
     pub(super) fn reach(&self) -> i64 {
         GGM_TICKET_KEY_BOUND as i64 * self.short + self.flood
     }
@@ -965,7 +969,7 @@ impl HeaderCoins for HeaderReach {
     }
 
     fn seat(&mut self, _member: usize, _dot: &[i64; adaptive::COMPACT_COORDS], flood: &[i32; adaptive::COMPACT_COORDS], _dither: &[u8; adaptive::COMPACT_DITHER_BYTES]) {
-        self.flood = flood.iter().fold(self.flood, |most, &v| most.max(i64::from(v.unsigned_abs())));
+        self.observe_flood(flood);
     }
 }
 
@@ -982,22 +986,46 @@ fn build_ggm_header(
     ggm_header(setup, domain, id, t, profile, u_keys, tape, &mut ())
 }
 
-/// Tapes that a sender tries before it gives up: the first comes from its seed as it is, and each further one from the seed and its number.
-pub(super) const GGM_SEAL_ATTEMPTS: u32 = 16;
+// Rank five adds 256 terms to each of the two sums in HeaderReach. At
+// 64 seats it can take hundreds of candidates, even for ordinary keys.
+// Bound the extra work on the sender only. The network's rank-four setup
+// retains its original budget, as do L1 windows.
+const GGM_SEAL_ATTEMPTS: u32 = 16;
+const RANK_FIVE_SEAL_ATTEMPTS: u32 = 4_096;
 
-/// The tape that a sender seals with and the header it makes: the first tape of `raw_seed` whose coins stay within `radius` ([`HeaderReach`]). An opener reads no other
-/// ([`ticket_plaintext_of_tape`]), so a sender passes over a tape that leaves the radius: at 4 to 64 seats that takes a rounding sum more than three standard deviations over
-/// its mean together with a flooding coin at the very end of its range. `None`: none of [`GGM_SEAL_ATTEMPTS`] tapes stays within.
+type SeatDraw = ([i32; adaptive::COMPACT_COORDS], [u8; adaptive::COMPACT_DITHER_BYTES]);
+
+/// Take the first tape inside the same radius the opener checks. Keep
+/// the seed and retry order, including every previously successful seal.
 pub(super) fn sealing_tape(
     ctx: &TicketContext<'_>,
     raw_seed: &[u8; GGM_TAPE_BYTES],
     radius: i64,
 ) -> Option<([u8; GGM_TAPE_BYTES], Vec<u8>)> {
-    (0..GGM_SEAL_ATTEMPTS).find_map(|attempt| {
+    let wide = ctx.setup.k == 5;
+    let attempts = if wide { RANK_FIVE_SEAL_ATTEMPTS } else { GGM_SEAL_ATTEMPTS };
+    // Only seats with keys consume draws. Retain them across the check
+    // for rank five, and stream them directly into the wraps at rank four.
+    let held = if wide { ctx.u_keys.iter().filter(|key| !key.is_empty()).count() } else { 0 };
+    let mut saved = Zeroizing::new(vec![([0; adaptive::COMPACT_COORDS], [0; adaptive::COMPACT_DITHER_BYTES]); held]);
+    (0..attempts).find_map(|attempt| {
         let seed = if attempt == 0 { *raw_seed } else { read(&mut xof(&[b"ssq/ggm-ticket/reseal/v1", raw_seed, &attempt.to_le_bytes()])) };
         let tape = ctx.canonical_tape(&seed);
         let mut reach = HeaderReach::default();
-        let header = ggm_header(ctx.setup, &ctx.domain, &ctx.id, ctx.t, ctx.profile, ctx.u_keys, &tape, &mut reach);
+        let (r, c1, mut draws) = draw_header(ctx, &tape, &mut reach);
+        // The maximum can only increase. Skip interpolation and all seat
+        // products for a candidate already outside the radius.
+        if reach.reach() > radius {
+            return None;
+        }
+        for draw in saved.iter_mut() {
+            *draw = draws.next().expect("unbounded seat draws");
+            reach.observe_flood(&draw.0);
+            if reach.reach() > radius {
+                return None;
+            }
+        }
+        let header = wrap_header(ctx, &tape, r, c1, saved.iter().copied().chain(draws), &mut reach);
         (reach.reach() <= radius).then_some((tape, header))
     })
 }
@@ -1014,6 +1042,47 @@ pub(super) fn ggm_header<C: HeaderCoins>(
     tape: &[u8; GGM_TAPE_BYTES],
     coins: &mut C,
 ) -> Vec<u8> {
+    let ctx = TicketContext { setup, t, u_keys, profile, id: *id, domain: *domain };
+    let (r, c1, draws) = draw_header(&ctx, tape, coins);
+    wrap_header(&ctx, tape, r, c1, draws, coins)
+}
+
+/// Both sealing and reconstruction draw r, e, then one (noise, dither) pair per occupied seat.
+fn draw_header<C: HeaderCoins>(
+    ctx: &TicketContext<'_>,
+    tape: &Hash,
+    coins: &mut C,
+) -> (Vector, Vector, impl Iterator<Item = SeatDraw> + use<C>) {
+    let TicketContext { setup, ref domain, ref id, .. } = *ctx;
+    let mut rng = xof(&[b"ssq/ggm-ticket/coins/v1", domain, id, tape]);
+    let std = 15.9 / libm::sqrt(std::f64::consts::TAU);
+    let flood = adaptive::compact_flood_std(setup.n, setup.k);
+    let mut sample_vec = || {
+        let mut v = vec![[0i32; D]; setup.k];
+        super::cipher::normals(&mut rng, std, v.as_flattened_mut());
+        v
+    };
+    let r = sample_vec();
+    let e = sample_vec();
+    let c1 = setup.product_plus(&r, &e, false);
+    coins.shared(setup, &r, &e, &c1);
+    let seats = std::iter::repeat_with(move || {
+        let mut noise = [0; adaptive::COMPACT_COORDS];
+        super::cipher::normals(&mut rng, flood, &mut noise);
+        (noise, read(&mut rng))
+    });
+    (r, c1, seats)
+}
+
+fn wrap_header(
+    ctx: &TicketContext<'_>,
+    tape: &Hash,
+    r: Vector,
+    c1: Vector,
+    mut draws: impl Iterator<Item = SeatDraw>,
+    coins: &mut impl HeaderCoins,
+) -> Vec<u8> {
+    let TicketContext { setup, t, u_keys, profile, ref domain, ref id } = *ctx;
     let width = match profile {
         GgmWrapProfile::Compact10 => 1usize,
         GgmWrapProfile::SmallCommittee24 => 8usize,
@@ -1039,19 +1108,7 @@ pub(super) fn ggm_header<C: HeaderCoins>(
     let targets: Vec<u16> = (1..=setup.n as u16).collect();
     let shares = interpolate(&inputs, &input_words, &targets, width);
 
-    let mut rng = xof(&[b"ssq/ggm-ticket/coins/v1", domain, id, tape]);
-    let std = 15.9 / libm::sqrt(std::f64::consts::TAU);
-    let flood = adaptive::compact_flood_std(setup.n, setup.k);
-    let mut sample_vec = || {
-        let mut v = vec![[0i32; D]; setup.k];
-        super::cipher::normals(&mut rng, std, v.as_flattened_mut());
-        v
-    };
-    let r = sample_vec();
-    let e = sample_vec();
     let q = setup.ring.q;
-    let c1 = setup.product_plus(&r, &e, false);
-    coins.shared(setup, &r, &e, &c1);
     let mut raw = pack(
         c1.into_iter()
             .flatten()
@@ -1067,9 +1124,7 @@ pub(super) fn ggm_header<C: HeaderCoins>(
             continue;
         }
         let dot = adaptive::inner_stride4(&u_keys[i], &r);
-        let mut noise64 = [0i32; adaptive::COMPACT_COORDS];
-        super::cipher::normals(&mut rng, flood, &mut noise64);
-        let dither: [u8; adaptive::COMPACT_DITHER_BYTES] = read(&mut rng);
+        let (noise64, dither) = draws.next().expect("one draw per occupied seat");
         coins.seat(i, &dot, &noise64, &dither);
         let (hint_bytes, r_seed) = adaptive::reconcile_seal_64(&dot, &noise64, &dither, q);
         raw.extend_from_slice(&hint_bytes);
@@ -1253,7 +1308,9 @@ pub fn canonical_ggm_tape(
 }
 
 /// Seal `plaintext` (typically [`SealedPayload::to_bytes`]) to single-use ticket `(slab_id, ticket_j)`
-/// for ANY committee size `N >= 4` and threshold `2 <= t <= N` (`Setup` rank 4 or 5). A seat whose key is the empty vector has none
+/// for committee size `N >= 4` and threshold `2 <= t <= N` (`Setup` rank 4 or 5). Prefer [`Setup::new_single_use`] for tickets.
+/// Returns [`GgmEnvelopeError::Parameters`] if no tape fits in the bounded search (16 candidates at rank four, 4,096 at rank five).
+/// A seat whose key is the empty vector has none
 /// ([`NO_TICKET_KEYS`]): the envelope has no share for it, and `t` is at most the number of the others.
 pub fn seal_single_use_ticket(
     setup: &Setup,
@@ -2543,8 +2600,15 @@ mod tests {
     /// envelope, and by no fewer, whatever a seat without keys gives. Its domain says which seats those are.
     #[test]
     fn a_slab_without_some_seats_is_opened_by_as_many_of_the_others() {
-        for (n, t, without) in [(4usize, 3usize, vec![0usize]), (4, 3, vec![2]), (7, 5, vec![1, 6]), (27, 19, vec![0, 3, 9, 26])] {
-            let setup = Setup::new_single_use([0x51; 32], n).unwrap();
+        for (n, t, rank, without) in [
+            (4usize, 3usize, 4, vec![0usize]),
+            (4, 3, 4, vec![2]),
+            (7, 5, 4, vec![1, 6]),
+            (27, 19, 4, vec![0, 3, 9, 26]),
+            (7, 5, 5, vec![1, 6]),
+            (27, 19, 5, vec![0, 3, 9, 26]),
+        ] {
+            let setup = Setup::with_rank([0x51; 32], n, rank).unwrap();
             let (epoch, slab, tickets, j) = (7u64, 3u32, 8u32, 2u32);
             let mut masters: Vec<_> = (0..n).map(|i| GgmTicketMaster::from_seed(i, epoch, [i as u8 + 1; 32])).collect();
             let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, slab, tickets).unwrap()).collect();
@@ -2589,10 +2653,11 @@ mod tests {
             assert_eq!(seal_single_use_ticket(&setup, epoch, slab, j, t, &few, None, b"", &[0x33; 32]).map(|_| ()), Err(GgmEnvelopeError::Parameters));
 
             let (envelope, tape) = seal_single_use_ticket(&setup, epoch, slab, j, t, &u, None, b"a quorum's slab", &[0x33; 32]).unwrap();
-            assert_eq!(envelope.ciphertext.len(), SingleUseTicketEnvelope::header_bytes_for(n, t) + b"a quorum's slab".len() + GGM_AEAD_TAG_BYTES);
+            let header = SingleUseTicketEnvelope::header_bytes_for_setup(&setup, t);
+            assert_eq!(envelope.ciphertext.len(), header + b"a quorum's slab".len() + GGM_AEAD_TAG_BYTES);
             // The envelope says whom it is sealed to, and one that is cut short says nothing.
             assert_eq!(single_use_envelope_seats(&setup, t, &envelope), Ok(held.clone()));
-            let short = SingleUseTicketEnvelope { ciphertext: envelope.ciphertext[..SingleUseTicketEnvelope::header_bytes_for(n, t) - 1].to_vec(), ..envelope.clone() };
+            let short = SingleUseTicketEnvelope { ciphertext: envelope.ciphertext[..header - 1].to_vec(), ..envelope.clone() };
             assert_eq!(single_use_envelope_seats(&setup, t, &short), Err(GgmEnvelopeError::Ciphertext));
             assert_eq!(reopen_single_use_ticket(&setup, t, &u, &envelope, &tape).unwrap(), b"a quorum's slab");
             // More seats than have keys open nothing: such an envelope is not made.
@@ -2692,7 +2757,7 @@ mod tests {
                 &[0x77; 32],
             )
             .unwrap();
-            let (env_exc, _tape_exc) = seal_single_use_ticket(
+            let (env_exc, tape_exc) = seal_single_use_ticket(
                 &setup,
                 epoch,
                 slab_id,
@@ -2705,6 +2770,12 @@ mod tests {
             )
             .unwrap();
 
+            // First passing candidates from full header construction, counting the original seed as zero.
+            if rank == 5 && n == 64 {
+                for (seed, attempt, tape) in [(0x77, 89u32, tape_inc), (0x88, 232u32, tape_exc)] {
+                    assert_eq!(tape, read::<32>(&mut xof(&[b"ssq/ggm-ticket/reseal/v1", &[seed; 32], &attempt.to_le_bytes()])));
+                }
+            }
             assert_eq!(
                 env_inc.ciphertext.len(),
                 header + GGM_AEAD_TAG_BYTES + pt_bytes.len()
