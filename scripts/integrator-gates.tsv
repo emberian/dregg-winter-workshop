@@ -909,6 +909,7 @@ web-wallet	tree:dreggference/web	node	-	scripts/quoting-check.mjs	light	-	-
 #cannot-run	web-wallet	tree:dreggference/web	node	scripts/order-integrity-check.mjs	needs Chromium and Playwright, which no machine that runs gates has
 #cannot-run	web-wallet	tree:dreggference/web	node	scripts/shell-check.mjs	needs Chromium and Playwright, which no machine that runs gates has, and a built page
 #cannot-run	web-wallet	tree:dreggference/web	node	wallet-ext/passkey-check.mjs	needs Chromium and Playwright, which no machine that runs gates has, and the built modules
+#cannot-run	web-wallet	tree:dreggference/web	node	scripts/demo-journeys.test.mjs	needs Chromium and Playwright, which no machine that runs gates has, and a page, its modules and a network of one commit
 web-wallet	tree:dreggference/web,panzk/crates/panzk-zkvm/tests/data	node	-	scripts/dcapi-check.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-
