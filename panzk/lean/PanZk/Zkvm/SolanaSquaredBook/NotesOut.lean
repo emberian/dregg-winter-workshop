@@ -42,12 +42,37 @@ def PaymentOpening (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Wor
   ∃ (pub : SpendPub) (q : Word) (o : ExitOpen d scope), ExitOpen.Of pub q o ∧ q.toNat = n ∧ o.in₀.Hashed P ∧ o.in₁.Hashed P ∧
       pub.nf₀ = nf₀.words ∧ pub.nf₁ = nf₁.words ∧ pub.anchor ∈ L₀.anchors ∧ pub.nf₀ ∉ L₀.spent ∧ pub.nf₁ ∉ L₀.spent
 
+/-- The word of an amount is that of the amount `2^64` more. -/
+theorem w64_wraps (n : Nat) : w64 (n + 2 ^ 64) = w64 n := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [w64, BitVec.toNat_ofNat]
+  omega
+
+/-- What the vault is shown of an exit says the amount by its word alone, so two amounts `2^64` apart are shown as one. -/
+theorem noteOut_wraps (H : Comp) (vault k to cm nf₀ nf₁ : Dg) (n : Nat) :
+    noteOut H vault k to cm nf₀ nf₁ (n + 2 ^ 64) = noteOut H vault k to cm nf₀ nf₁ n := by
+  unfold noteOut
+  rw [w64_wraps]
+
 /-- **What a finished check of a note's exit is of**, for the account at `k` under the key `x` whose notes, in the state with the commitment `cm` that the account stands in, are `L₀`: a spend whose
-trace opens, under a root those notes keep, with the two nullifiers the vault is shown, which the notes do not have, and that moves out the lamports the vault pays. -/
+trace opens, under a root those notes keep, with the two nullifiers the vault is shown, which the notes do not have, and that moves out the lamports the vault pays. It is said of the amounts that a word
+holds, which are those the check binds (`noteOut_wraps`). -/
 def SpendSeen (N : Native M) (H : Comp) (P : PanZk.Pool.NoteLedger.Asked) (d : Nat) (scope : List Word) (vault k x cm : Dg) (L₀ : Notes) : Prop :=
-  ∀ to nf₀ nf₁ n, N.proves x (noteOut H vault k to cm nf₀ nf₁ n) = true →
-    ∃ (pub : SpendPub) (q : Word) (o : ExitOpen d scope), ExitOpen.Of pub q o ∧ q.toNat = n ∧ o.in₀.Hashed P ∧ o.in₁.Hashed P ∧
-      pub.nf₀ = nf₀.words ∧ pub.nf₁ = nf₁.words ∧ pub.anchor ∈ L₀.anchors ∧ pub.nf₀ ∉ L₀.spent ∧ pub.nf₁ ∉ L₀.spent
+  ∀ to nf₀ nf₁ n, n < 2 ^ 64 → N.proves x (noteOut H vault k to cm nf₀ nf₁ n) = true → PaymentOpening P d scope L₀ nf₀ nf₁ n
+
+/-- **Said of every natural number, it is said of a system that finishes no check.** An opening has the amount in a word, and the check of `n` is the check of `n + 2^64`, which no word is. So the
+bound in `SpendSeen` is what lets a system that checks an exit have it. -/
+theorem seen_of_every_amount_checks_none {x k cm : Dg} {L₀ : Notes}
+    (seen : ∀ to nf₀ nf₁ n, N.proves x (noteOut H vault k to cm nf₀ nf₁ n) = true → PaymentOpening P d scope L₀ nf₀ nf₁ n)
+    (to nf₀ nf₁ : Dg) (n : Nat) : N.proves x (noteOut H vault k to cm nf₀ nf₁ n) = false := by
+  cases h : N.proves x (noteOut H vault k to cm nf₀ nf₁ n) with
+  | false => rfl
+  | true =>
+    have h' : N.proves x (noteOut H vault k to cm nf₀ nf₁ (n + 2 ^ 64)) = true := by rw [noteOut_wraps]; exact h
+    obtain ⟨_, q, _, _, en, _⟩ := seen to nf₀ nf₁ (n + 2 ^ 64) h'
+    have lt := q.isLt
+    exfalso
+    omega
 
 /-- **A frozen vault pays every note.** The account at `k` holds notes that its lamports covered at the last settlement. `F` is what the vault paid out of it since the freeze
 and the nullifiers it was shown, with the notes' ledger `L` behind. A check has finished of a spend that moves `n` lamports to `to`, with nullifiers the vault has not been
@@ -94,13 +119,13 @@ theorem a_frozen_vault_pays_every_note (nb : ¬ Broken H Q) {v : Vault} (h : Rea
     (paid : out v.escaped (slot k) = F.paid) (marks : ∀ m ∈ F.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v.shown)
     {now n : Nat} {to nf₀ nf₁ : Dg}
     (shown : N.proves (nar w.vk) (noteOut H vault (nar k) to (stand v.went (slot k) (nar w.commitment)) nf₀ nf₁ n) = true)
-    (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (pos : 0 < n) :
+    (new : (slot k, nf₀) ∉ v.shown ∧ (slot k, nf₁) ∉ v.shown) (pos : 0 < n) (word : n < 2 ^ 64) :
     (∃ v' G L', Moves H Q N vault now v [(to, n)] v' ∧ v'.frozen = true ∧ Under H Q v' s ∧ Behind P d scope L₀ G L' ∧ out v'.escaped (slot k) = G.paid ∧
         ∀ m ∈ G.marks, ∃ nf : Dg, nf.words = m ∧ (slot k, nf) ∈ v'.shown) ∨
       ∃ o : ExitOpen d scope, ∃ y ∈ [o.in₀, o.in₁], Break P d L₀.made y :=
   a_frozen_vault_pays_open_note nb h f u here covered behind paid marks
-    (seen to nf₀ nf₁ n shown) shown new pos
+    (seen to nf₀ nf₁ n word shown) shown new pos
 
-#assert_std_axioms Dg.words_inj a_frozen_vault_pays_open_note a_frozen_vault_pays_every_note
+#assert_std_axioms Dg.words_inj w64_wraps noteOut_wraps seen_of_every_amount_checks_none a_frozen_vault_pays_open_note a_frozen_vault_pays_every_note
 
 end PanZk.Zkvm.SolanaSquared.Book

@@ -347,7 +347,7 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Rest	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn	run: the blocks up to the state root were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RunsHere	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Sound	trust: the proof system, for the step book's keys
-premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust: the proof system, for a note's exit; the circuit's half is to prove
+premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust: the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace
 premise never established	PanZk.Zkvm.SolanaSquared.Book.StateIn	run: the state's tree blocks were asked and mints registered
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Tree.Ok	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.TreeIn	run: the tree's blocks were asked
