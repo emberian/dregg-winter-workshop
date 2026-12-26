@@ -82,6 +82,7 @@ use panzk_zkvm::solana_squared::{agile, bounty};
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
+use crate::prover_market::Event;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
@@ -209,8 +210,8 @@ pub enum NodeEffect {
     Check { id: u64, jobs: Checks },
     /// Submit an L1 transaction via `L1Adapter`.
     SubmitL1(L1Action),
-    /// The prover with this number brought the proof of `task`, and it is good.
-    Proved { by: u32, task: Task },
+    /// What became of the proofs of batches, for whoever pays those who made them. A prover is its number.
+    Proofs(Event<u32>),
 }
 
 /// Checks of proofs, which whoever comes first makes.

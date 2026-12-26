@@ -405,7 +405,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.kill(p).unwrap());
     n.l1.deposit(9_000_000, &wide(&account_of(&alice)), None).unwrap();
     let me = PeerId::Prover(7);
-    let job = until("a job", || match &peer(&n.sequencer, me, &WireMsg::PollProverJob { prover_id: 7 }).unwrap()[..] {
+    let job = until("a job", || match &peer(&n.sequencer, me, &WireMsg::PollProverJob { prover_id: 7, within: None }).unwrap()[..] {
         [WireMsg::ProverJobAssigned { job: Some(j) }] => Some(j.clone()),
         _ => None,
     });

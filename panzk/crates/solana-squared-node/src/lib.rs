@@ -63,6 +63,7 @@ pub mod onion;
 pub mod outcomes;
 pub mod peers;
 pub mod prove;
+pub mod prover_market;
 pub mod purse;
 pub mod seats;
 pub mod slots;

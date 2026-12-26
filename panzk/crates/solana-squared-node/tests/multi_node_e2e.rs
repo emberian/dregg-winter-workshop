@@ -582,12 +582,12 @@ fn the_transport_keeps_its_limits(n: &Net) {
     let member = n.m().members[2].endpoint.trim_end_matches('/').to_string();
     let error = |r: ureq::Response| serde_json::from_reader::<_, Value>(r.into_reader()).unwrap()["error"].as_str().map(str::to_owned);
     // Strangers, and web pages, do not speak for peers.
-    let poll = json!({ "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
+    let poll = json!({ "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0, within: None } }).to_string();
     let (typed, wrong) = (("Content-Type", "application/json"), ("Authorization", "Bearer something else"));
     for (headers, status) in [(vec![typed], 401), (vec![typed, wrong], 401), (vec![("Authorization", &n.bearer[..])], 415)] {
         assert_eq!(http("POST", &format!("{}/peer", n.sequencer), &headers, Some(poll.as_bytes())).0, status);
     }
-    let tunnel = json!({ "method": "peer_message", "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0 } }).to_string();
+    let tunnel = json!({ "method": "peer_message", "from": PeerId::Prover(0), "msg": WireMsg::PollProverJob { prover_id: 0, within: None } }).to_string();
     let (status, r) = http("POST", &format!("{}/rpc", n.sequencer), &[], Some(tunnel.as_bytes()));
     assert_eq!((status, r.header("Access-Control-Allow-Origin")), (400, Some("*")));
     let (status, r) = http("OPTIONS", &format!("{}/swap", n.gateway), &[("Origin", "https://desk.example")], None);
@@ -806,7 +806,7 @@ fn order(n: &Net, network: &Value, w: &Notes, state: &Value, (at, note): &(u32, 
     let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, salt);
     let ct = encrypt_flow_limit_order(&key, venue, spec, collateral_per_lot, escrow, payee, &[payees[0] ^ 0x55; 32]).unwrap().0.to_bytes();
     let last = num(&state["slot"]) + 40;
-    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(n.m().bin_profile(), [payees[0]; 32], false).unwrap();
+    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(n.m().bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
     let body = json!({
         "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct),
         "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),
@@ -884,11 +884,8 @@ fn notes_trade_and_leave(n: &Net) {
     let give = 1_000_000_000u64;
     let pays = num(&n.post("/quote", &json!({ "sell": false, "amount": give.to_string() })).unwrap()["pays"]);
     assert_eq!(num(&n.post("/quote", &json!({ "sell": false, "amount": give })).unwrap()["pays"]), pays, "a number is as good as a string");
-    // L1 has no way yet to be shown how a flow curve's orders are paid, so a network whose vault follows the notes takes none.
-    assert_eq!(network["flow"].is_null(), l1);
-    if !l1 {
-        orders_cross_by_their_sum(n, &network, &w, &state);
-    }
+    assert!(!network["flow"].is_null());
+    orders_cross_by_their_sum(n, &network, &w, &state);
     if !network["tickets"].is_null() {
         an_envelope_is_opened(n, &network);
     }

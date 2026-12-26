@@ -743,7 +743,7 @@ pub struct RoleConfig {
     /// The sequencer's: the public keys (hex, or as Solana addresses) of provers outside the network, which have no `auth_token` ([`crate::prove`]).
     #[serde(default)]
     pub prover_keys: Vec<String>,
-    /// The sequencer's: lamports that its payer pays one of those for the proof by which a full batch settles alone. Others are paid by how much longer they take ([`crate::till::worth`]).
+    /// The sequencer's: lamports that its payer pays one of those for the proof by which a full batch settles alone. Others are paid by how much longer they take ([`crate::prover_market::worth`]).
     #[serde(default)]
     pub prover_lamports: u64,
     #[serde(default)]

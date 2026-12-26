@@ -2,6 +2,7 @@
 //! The rule on a clock of its own: L1 and provers that take as long as [`Pace`] says. The proofs are of nothing, so what a proof is checked for is not asked here.
 
 use super::*;
+use std::collections::BTreeSet;
 use panzk_zkvm::solana_squared::step::fold::ROOMS;
 use dsig_solana_wire::bridge_vault::MOST_AT_ONCE;
 use dsig_solana_wire::ledger_run::Crossing;
@@ -321,4 +322,58 @@ fn a_batch_with_a_ledger_inside_settles_by_a_root() {
     // Refused, it is tried again by another root.
     r.give_up(0);
     assert_eq!(never(&mut r, 300)[0], root);
+}
+
+/// Twenty batches that wait, proved by whoever comes, each at any of the jobs that there are: in whatever order they bring the proofs, what comes of it is the tree of the batches ([`crate::prover_market::folds`]),
+/// and no proof was made in vain.
+#[test]
+fn whatever_the_order_the_tree_is_the_same() {
+    use crate::prover_market::folds;
+    for first in [0, 3, 7] {
+        for order in 0..40u64 {
+            let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+            let end = first + 20;
+            (first..end).for_each(|n| r.add(n, 0, told(n, 0), false));
+            r.batches.values_mut().for_each(|b| b.how = How::Joined);
+            r.goal = Some(end);
+            let (mut left, mut made): (Vec<Task>, _) = ((first..end).map(Task::Child).collect(), BTreeSet::new());
+            let mut x = order;
+            while !left.is_empty() {
+                x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+                let t = left.swap_remove((x >> 33) as usize % left.len());
+                assert!(r.says(&t).is_some(), "{t:?} is of no use any more");
+                r.take(&t, child());
+                made.insert(t);
+                left.retain(|t| matches!(t, Task::Child(_)));
+                left.extend(r.folds());
+            }
+            assert_eq!(made.into_iter().filter(|t| matches!(t, Task::Fold { .. })).collect::<BTreeSet<_>>(), folds(first, end - 1).into_iter().collect());
+            assert_eq!(r.parts.values().map(|p| (p.first, p.last)).collect::<Vec<_>>(), [(first, end - 1)]);
+        }
+    }
+}
+
+/// A settlement has to end inside what is folded already. That is taken apart, and no more of it than has to be.
+#[test]
+fn what_is_folded_across_the_end_is_taken_apart() {
+    let mut r = Roots::new(8, LEASE);
+    (3..16).for_each(|n| r.add(n, 0, told(n, 0), false));
+    r.batches.values_mut().for_each(|b| b.how = How::Joined);
+    (3..16).for_each(|n| r.take(&Task::Child(n), child()));
+    while let Some(t) = r.folds().first().copied() {
+        r.take(&t, child());
+    }
+    let has = |r: &Roots| r.parts.values().map(|p| (p.first, p.last)).collect::<Vec<_>>();
+    assert_eq!(has(&r), [(3, 7), (8, 15)]);
+    // One settlement takes eight batches, and L1 wants the ninth.
+    let l1 = L1 { next: 3, busy_ms: 0 };
+    let tasks = r.plan(0, l1, 1, 0, &[], |_| false, |_| 9);
+    assert_eq!(has(&r), [(3, 7), (8, 9), (10, 10), (11, 11), (12, 15)]);
+    let fold = |first, mid, last| Task::Fold { first, mid, last };
+    // What is after the end is folded for the settlement after this one.
+    assert_eq!(tasks, [fold(8, 10, 10), fold(11, 12, 15)]);
+    r.take(&tasks[0], child());
+    assert_eq!(r.plan(1, l1, 1, 0, &[], |_| false, |_| 9)[0], fold(3, 8, 10));
+    r.take(&fold(3, 8, 10), child());
+    assert_eq!(r.plan(2, l1, 1, 0, &[], |_| false, |_| 9)[0], Task::Root { first: 3, last: 10 });
 }

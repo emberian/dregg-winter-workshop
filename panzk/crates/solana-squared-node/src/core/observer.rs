@@ -77,7 +77,7 @@ impl Worker {
         if self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
             self.asked_ms = Some(c.now_ms);
             self.asked += 1;
-            out.push(send(c.maker(self.asked), WireMsg::PollProverJob { prover_id: self.id }));
+            out.push(send(c.maker(self.asked), WireMsg::PollProverJob { prover_id: self.id, within: None }));
         }
         Ok(out)
     }

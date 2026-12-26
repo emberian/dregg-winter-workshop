@@ -289,19 +289,30 @@ impl Env {
         self.of.profile
     }
 
-    /// Take what pays an order of the flow curve out of `a`, and keep it if it is that order's. It reads the order, so nothing that leaves this node has it.
-    pub(crate) fn keep_cap(&mut self, a: &mut MempoolAction, slot: u64) -> Result<(), String> {
-        let MempoolAction::FlowCurveOrder { keeper_cap_hex, until, .. } = a else { return Ok(()) };
-        let (Some(cap), until) = (keeper_cap_hex.take(), *until) else { return Ok(()) };
-        let cap = KeeperFillCap::from_bytes(&unhex("keeper_cap_hex", &cap)?).map_err(|e| format!("a keeper's capability: {e:?}"))?;
-        let p = self.pool.as_ref().ok_or("no shielded account")?;
-        cap.funded(&p.ladder).map_err(|e| format!("an escrow that does not pay for its order: {e:?}"))?;
-        let cm = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(p.shielded.asset)).commitment();
-        if intent_of(a) != Some(cm) || cap.venue_id != amm::flow_venue(&p.shielded) {
-            return Err("a keeper's capability of another order".into());
+    /// Parse and validate a `FlowCurveOrder`'s `KeeperFillCap` without mutating `self.flow_caps`.
+    fn read_cap(&self, a: &MempoolAction, slot: u64) -> Result<Option<(Hash, KeeperFillCap, u64)>, String> {
+        let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(cap), until, .. } = a else { return Ok(None) };
+        if *until < slot {
+            return Err("an offer past its last slot".into());
         }
-        self.flow_caps.retain(|_, c| c.1 >= slot);
-        self.flow_caps.insert(cm, (cap, until));
+        let cap = KeeperFillCap::from_bytes(&unhex("keeper_cap_hex", cap)?).map_err(|e| format!("a keeper's capability: {e:?}"))?;
+        let p = self.pool.as_ref().ok_or("no shielded account")?;
+        let cm = intent_of(a).ok_or("not a spend")?;
+        validate_flow_cap(p, &amm::flow_venue(&p.shielded), &cm, &cap)?;
+        Ok(Some((cm, cap, *until)))
+    }
+
+    /// Take what pays an order of the flow curve out of `a`, and keep it if it is that order's. It reads the order, so nothing that leaves this node has it.
+    #[cfg(test)]
+    pub(crate) fn keep_cap(&mut self, a: &mut MempoolAction, slot: u64) -> Result<(), String> {
+        let res = self.read_cap(a, slot);
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = a {
+            *keeper_cap_hex = None;
+        }
+        if let Some((cm, cap, until)) = res? {
+            self.flow_caps.retain(|_, c| c.1 >= slot);
+            self.flow_caps.insert(cm, (cap, until));
+        }
         Ok(())
     }
 
@@ -2173,6 +2184,16 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     }
 }
 
+/// Verify a `KeeperFillCap` opens the order's escrow commitment (`spend.made[0]`), belongs to `venue_id`, and is funded on the pool's ladder.
+fn validate_flow_cap(p: &PoolEnv, venue_id: &[u8; 32], escrow_cm: &Hash, cap: &KeeperFillCap) -> Result<(), String> {
+    cap.funded(&p.ladder).map_err(|e| format!("an escrow that does not pay for its order: {e:?}"))?;
+    let cm = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(p.shielded.asset)).commitment();
+    if cm != *escrow_cm || cap.venue_id != *venue_id || cap.venue_id != amm::flow_venue(&p.shielded) {
+        return Err("a keeper's capability of another order".into());
+    }
+    Ok(())
+}
+
 /// The change of a spend, whose commitment is `cm`, comes with its record, also when nothing is left. Everybody reads the commitments and which of them have a record: a
 /// spend without one would say that its note was of just what it paid.
 pub(crate) fn recorded(change: Option<&ShieldedRecordWire>, cm: &Hash) -> Result<(), String> {
@@ -2379,7 +2400,10 @@ impl Draft {
     /// Take an action into the batch, or say why it cannot be and change nothing.
     /// What pays an order of the flow curve is kept here and is not in the draft: it reads the order.
     pub fn offer(&mut self, env: &mut Env, mut item: PublicItem) -> Result<(), String> {
-        env.keep_cap(&mut item.action, self.w.slot())?;
+        let cap = env.read_cap(&item.action, self.w.slot())?;
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut item.action {
+            *keeper_cap_hex = None;
+        }
         let size = serde_json::to_vec(&item).map_err(why)?.len();
         if self.bytes + size > MOST_ITEMS {
             return Err(format!("{NO_ROOM} for its bytes: send it for the next"));
@@ -2387,6 +2411,11 @@ impl Draft {
         let step = self.read(env, &item)?;
         // All that a draft takes passes here, so nothing is in one whose proof waits for its check, whatever kind of action it is.
         env.takes()?;
+        if let Some((cm, cap, until)) = cap {
+            let slot = self.w.slot();
+            env.flow_caps.retain(|_, c| c.1 >= slot);
+            env.flow_caps.insert(cm, (cap, until));
+        }
         self.take_in(step, item);
         self.bytes += size;
         Ok(())
@@ -2537,7 +2566,7 @@ impl Draft {
             payout,
             change,
             admission_hex,
-            keeper_cap_hex: _,
+            keeper_cap_hex,
         } = a
         else {
             return Err("not a confidential flow-curve order".into());
@@ -2572,6 +2601,19 @@ impl Draft {
         }
         if self.w.slot() > *until {
             return Err("an offer past its last slot".into());
+        }
+        if !payout.sized()
+            || payout.sealed_hex.is_some()
+            || !payout.commitment_hex.eq_ignore_ascii_case(&hex::encode(spend.made[0]))
+        {
+            return Err("flow order payout record must match spend's escrow commitment with no pre-filled sealed memo".into());
+        }
+        if let Some(cap_hex) = keeper_cap_hex {
+            let cap = KeeperFillCap::from_bytes(&unhex("keeper_cap_hex", cap_hex)?)
+                .map_err(|e| format!("a keeper's capability: {e:?}"))?;
+            validate_flow_cap(p, &venue_id, &spend.made[0], &cap)?;
+        } else if let Some((cap, _)) = env.flow_caps.get(&spend.made[0]) {
+            validate_flow_cap(p, &venue_id, &spend.made[0], cap)?;
         }
         recorded(change.as_ref(), &spend.made[1])?;
         fresh(env, &self.w.state, &notes, &spend, 0, &flow_order_binding(&notes.scope(), &venue_id, *until, &wire))?;
@@ -4015,6 +4057,86 @@ mod tests {
         assert_eq!(a_cancel.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true, false]);
         assert!(a_cancel.results[0].as_ref().unwrap_err().contains("took the note back"));
         assert!(t.state.window.is_empty());
+    }
+
+    /// Tampered `FlowCurveOrder` payout records or `KeeperFillCap`s are rejected at ingress
+    /// (`Draft::offer` / `flow_order`) without poisoning `env.flow_caps` or stalling honest orders
+    /// clearing in the same batch.
+    #[test]
+    fn tampered_flow_payout_or_cap_is_rejected_at_ingress_without_harming_honest_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        let venue_id = address_of(&pool.pool);
+        t.batch(&[(pool.faucet, 1 << 44), (venue_id, m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut who: Vec<Trader> = (0..4).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+
+        let until = t.state.tip.slot + 3;
+        let (honest_buy, _) = who[0].offer(&t, false, 3 * SOL, 80, until);
+        let (honest_sell, _) = who[1].offer(&t, true, 300_000_000, 50, until);
+        let (template, template_spend) = who[2].offer(&t, false, 2 * SOL, 75, until);
+
+        // 1. Payout commitment mismatch against `spend.made[0]`.
+        let mut bad_payout_cm = template.clone();
+        if let MempoolAction::FlowCurveOrder { payout, .. } = &mut bad_payout_cm {
+            let mut cm = template_spend.made[0];
+            cm[0] ^= 1;
+            payout.commitment_hex = hex::encode(cm);
+        }
+        // 2. Pre-filled `payout.sealed_hex` at ingress.
+        let mut bad_payout_sealed = template.clone();
+        if let MempoolAction::FlowCurveOrder { payout, .. } = &mut bad_payout_sealed {
+            payout.sealed_hex = Some("00".repeat(16));
+        }
+        // 3. Truncated / malformed `keeper_cap_hex`.
+        let mut bad_cap_bytes = template.clone();
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut bad_cap_bytes {
+            *keeper_cap_hex = Some("deadbeef".into());
+        }
+        // 4. Validly encoded `KeeperFillCap` mutated to open a different escrow commitment.
+        let mut bad_cap_escrow = template.clone();
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut bad_cap_escrow {
+            let mut cap = KeeperFillCap::from_bytes(&hex::decode(keeper_cap_hex.as_ref().unwrap()).unwrap()).unwrap();
+            cap.salt[0] ^= 0xff;
+            *keeper_cap_hex = Some(hex::encode(cap.to_bytes()));
+        }
+        // 5. Valid `KeeperFillCap` paired with a corrupted `flow_ciphertext_wire_hex` — must fail
+        //    atomically without leaving the rejected capability behind in `env.flow_caps`.
+        let mut bad_ct_with_good_cap = template.clone();
+        if let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex, .. } = &mut bad_ct_with_good_cap {
+            let mut bytes = hex::decode(&*flow_ciphertext_wire_hex).unwrap();
+            bytes[0] ^= 0xff;
+            *flow_ciphertext_wire_hex = hex::encode(bytes);
+        }
+
+        let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        for bad in [&bad_payout_cm, &bad_payout_sealed, &bad_cap_bytes, &bad_cap_escrow, &bad_ct_with_good_cap] {
+            assert!(draft.offer(&mut t.sequencer, bad.clone().into()).is_err(), "tampered order must fail at ingress");
+            assert!(!t.sequencer.flow_caps.contains_key(&template_spend.made[0]), "rejected order must not pollute flow_caps");
+        }
+        assert!(draft.swaps.is_empty());
+
+        // `keep_cap` strips `keeper_cap_hex` even when rejecting a bad capability, so nothing private leaks out.
+        let mut stripped = bad_cap_escrow.clone();
+        assert!(t.sequencer.keep_cap(&mut stripped, t.state.tip.slot + 1).is_err());
+        assert!(matches!(stripped, MempoolAction::FlowCurveOrder { keeper_cap_hex: None, .. }));
+
+        // Now run a real batch mixing honest orders with tampered ones: tampered items are rejected
+        // by both sequencer and member while the two honest orders clear cleanly via `Op::Flow`.
+        let mixed = vec![bad_payout_cm, bad_payout_sealed, bad_ct_with_good_cap, honest_buy, honest_sell];
+        let a = t.batch(&[], mixed, &[]);
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, false, false, true, true], "{:?}", a.results);
+        let fc = t.state.cleared.clone().unwrap().flow_curve.expect("honest orders clear cleanly");
+        assert_eq!(fc.order_count, 2);
+        assert!(fc.matched_lots > 0);
     }
 
     /// Deterministic total `TurnSys` execution order:

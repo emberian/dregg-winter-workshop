@@ -2439,9 +2439,11 @@ pub enum WireMsg {
         digest_hex: String,
         signature_hex: String,
     },
-    /// Prover Worker polls Sequencer for the next unassigned or lease-expired proving job.
+    /// A prover asks for something to prove. With `within`, for a proof of batches between those two.
     PollProverJob {
         prover_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<(u64, u64)>,
     },
     /// The prover is still at the job that the sequencer gave it last, so nobody else needs to make that proof.
     AtProverJob {

@@ -404,6 +404,7 @@ import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
+import PanZk.Zkvm.SplitRangeProverMarket
 import PanZk.Zkvm.CommitteeHandover
 import PanZk.Zkvm.CommitteeSeats
 import PanZk.Zkvm.CommitteeFloor

@@ -59,6 +59,7 @@ use crate::names_desk::{Desk, No, private};
 use crate::studio_desk::{Proofs, is_process};
 use crate::peers;
 use crate::prove::{self, Asker, Lease, Outsiders};
+use crate::prover_market::Event;
 use crate::seats::{Holder, Sitting};
 use crate::terms::KeyJob;
 use crate::credentials::admitted;
@@ -124,8 +125,7 @@ struct Effects {
     checks: std_mpsc::Sender<(u64, Checks)>,
     /// The provers outside, what one is paid for the smallest proof, and where that is kept until it is paid.
     outsiders: prove::Outsiders,
-    pays: u64,
-    till: std_mpsc::Sender<([u8; 32], u64)>,
+    till: std_mpsc::Sender<Event<Option<[u8; 32]>>>,
     /// Peers that wait for the answer to a message whose proofs are being checked, by the number of the checks.
     unchecked: HashMap<u64, (PeerId, PeerReply)>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
@@ -237,12 +237,8 @@ impl Effects {
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
                 }
-                NodeEffect::Proved { by, task } => {
-                    let who = self.outsiders.key_of(by);
-                    if let Some(who) = who.filter(|_| self.pays > 0) {
-                        let _ = self.till.send((who, self.pays.saturating_mul(crate::till::worth(&task))));
-                    }
-                }
+                // Where nobody is paid, nobody listens.
+                NodeEffect::Proofs(e) => drop(self.till.send(e.map(|by| self.outsiders.key_of(by)))),
             }
         }
         answers
@@ -545,10 +541,10 @@ impl Outbox {
         let mut tried = 0;
         let r = loop {
             let mut req = self.by.http.post(&self.way.url).header(header::CONTENT_TYPE, "application/json").body(body.clone());
-            // The token goes to nobody else's process.
+            // The token goes to nobody else's process; when no shared bearer token is configured, seats sign `/peer` with Ed25519 `peers::sign`.
             if let Some(t) = self.by.token.as_ref().filter(|_| self.way.own) {
                 req = req.bearer_auth(t);
-            } else if let Some(k) = self.by.key.as_ref().filter(|_| !self.way.own) {
+            } else if let Some(k) = self.by.key.as_ref() {
                 req = req.header(header::AUTHORIZATION, peers::sign(k, &self.by.vault, self.by.me, self.way.is, &body));
             }
             match req.send().await {
@@ -1005,10 +1001,19 @@ impl Server {
         if theirs != book {
             return refuse(StatusCode::CONFLICT, &format!("this network's ledger is of the step book {book}, and the prover's program has {theirs}: prove with a build of the network's own commit"));
         }
+        // Half open, as a span of the log is.
+        let within = match (query(q, "start_seq"), query(q, "end_seq")) {
+            (Err(_), Err(_)) => None,
+            (Ok(a), Ok(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) if a < b => Some((a, b - 1)),
+                _ => return refuse(StatusCode::BAD_REQUEST, "start_seq and end_seq are the numbers of a batch and of one after it"),
+            },
+            _ => return refuse(StatusCode::BAD_REQUEST, "start_seq and end_seq go together"),
+        };
         let wait = query_num(q, "wait_ms").map_or(Duration::ZERO, Duration::from_millis).min(prove::MOST_WAIT);
         let (end, mut stop) = (Instant::now() + wait, self.stop.clone());
         loop {
-            let job = match self.of_prover(by, WireMsg::PollProverJob { prover_id: by.id }).await {
+            let job = match self.of_prover(by, WireMsg::PollProverJob { prover_id: by.id, within }).await {
                 Ok(m) => m.into_iter().find_map(|m| if let WireMsg::ProverJobAssigned { job } = m { job } else { None }),
                 Err(r) => return r,
             };
@@ -1699,8 +1704,8 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let onion_addr = onion.as_ref().map(|(l, _)| l.local_addr()).transpose().map_err(|e| e.to_string())?;
     let makes = role == RoleKind::Sequencer;
     let provers = Outsiders::of(manifest.vault_address()?, if makes { &cfg.prover_keys } else { &[] }, makes && manifest.any_prover)?;
-    if (provers.any || !provers.keys.is_empty()) && cfg.auth_token.is_none() {
-        return Err("prover_keys, and any_prover in the manifest, are for provers outside the network, and without an auth_token everybody outside is a peer".into());
+    if (provers.any || !provers.keys.is_empty()) && cfg.auth_token.is_none() && !cfg.outside {
+        return Err("prover_keys, and any_prover in the manifest, are for provers outside the network, and without an auth_token or outside = true everybody outside is a peer".into());
     }
     let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(ANSWER_TIMEOUT).build().map_err(|e| format!("the HTTP client: {e}"))?;
     let credentials = match &cfg.credentials {
@@ -1719,7 +1724,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
-    let (till_tx, till_rx) = std_mpsc::channel::<([u8; 32], u64)>();
+    let (till_tx, till_rx) = std_mpsc::channel();
     let (outsiders, pays) = (provers.clone(), cfg.prover_lamports);
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
@@ -1734,7 +1739,15 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let known: Known = Arc::default();
     {
         let mut known = known.write().unwrap_or_else(|e| e.into_inner());
-        if manifest.producers.is_none() {
+        if let Some(p) = &manifest.producers {
+            for (i, entry) in p.list.iter().enumerate() {
+                known.push((
+                    PeerId::Producer(i as u32),
+                    crate::config::decode_hex_exact("producer ed25519_pubkey_hex", &entry.ed25519_pubkey_hex)?,
+                ));
+            }
+            known.extend((0..).map(PeerId::Committee).zip(manifest.member_pubkeys()?));
+        } else {
             known.push((PeerId::Sequencer, manifest.operator_pubkey()?));
             known.extend((0..).map(PeerId::Committee).zip(manifest.member_pubkeys()?));
         }
@@ -1769,7 +1782,6 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             keys: keys_tx,
             checks: checks_tx,
             outsiders,
-            pays,
             till: till_tx,
             unchecked: HashMap::new(),
             pending: HashMap::new(),
@@ -1835,7 +1847,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
         let (payer, m) = (cfg.payer_key_file.clone(), manifest.clone());
         thread("ssq-till", &ended_tx, move || {
             let mut client = None;
-            till.run(&till_rx, role.as_str(), |till| match &client {
+            till.run(&till_rx, pays, role.as_str(), |till| match &client {
                 Some(l1) => till.pay(l1),
                 None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
                     client = Some(l1);
@@ -1843,6 +1855,9 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
                 }),
             });
         })?;
+    } else {
+        // So that nothing waits there for ever.
+        drop(till_rx);
     }
 
     // A member's keys of the epoch that comes.

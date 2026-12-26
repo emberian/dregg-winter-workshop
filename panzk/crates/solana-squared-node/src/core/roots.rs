@@ -2,8 +2,8 @@
 //! Which batches settle alone, and which together by one proof of their proofs (`panzk_zkvm::solana_squared::step::fold`).
 //!
 //! L1 takes settlements one after another, and each costs the same whatever it settles. While it keeps up, a batch settles by itself: its proof is made at once and nothing is sooner. When more batches
-//! come than L1 takes, those that would wait are *joined*. Each is proved as it comes, a prover folds two proofs that lie beside each other into one whenever there are two, and a *root* over the
-//! first that is left when L1 comes to it settles all that is under it.
+//! come than L1 takes, those that would wait are *joined*. Each is proved as it comes, proofs that lie beside each other are folded into one, and a *root* over the
+//! first that is left when L1 comes to it settles all that is under it. Which are folded says [`crate::prover_market`]: a span of batches has one tree, whoever proves it and in whatever order.
 //!
 //! A batch in which a ledger inside this one settled is always joined: its proof takes in that ledger's ([`super::prove_span`]), and L1 has no other way to know of it. So a root may be of one batch.
 //!
@@ -24,15 +24,17 @@
 //! what L1 asks for is among the 64 that settle at once, and of the same epoch, a network that fell behind gets through**, however long it was away
 //! (`a_network_that_fell_behind_gets_through`).
 //!
-//! What has been folded keeps the proofs that it was made of until L1 has settled them. So a fold can be taken apart when its first batch settled by itself.
+//! What has been folded keeps the proofs that it was made of until L1 has settled them. So a fold can be taken apart when its first batch settled by itself, or when a settlement has to end inside it.
 //!
 //! Every proof is of what this node knows the batches to have done ([`Told`]), and was checked before it comes here. Nothing here is on the disk: after a restart the batches that L1 waits for are proved
 //! again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use panzk_zkvm::solana_squared::step::fold::{Child, Told};
+
+use crate::prover_market::{OPEN, is_node, split};
 
 /// What a prover is given to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -204,6 +206,8 @@ pub struct Roots {
     parts: BTreeMap<u64, Part>,
     /// In order. Of the last alone the proof may still be to be made: so what comes meanwhile is folded, and is under the next.
     roots: Vec<Root>,
+    /// Where the settlement that has to go some way ends, and nothing is folded across: the number after its last batch ([`Self::reach`]).
+    goal: Option<u64>,
     /// Until when each batch settles alone, because nobody made the last root ([`Roots::miss`]).
     rests_until_ms: u64,
     /// The shortest lease of a prover.
@@ -236,7 +240,7 @@ pub struct L1 {
 
 impl Roots {
     pub fn new(most: usize, least_lease_ms: u64) -> Self {
-        Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], rests_until_ms: 0, least_lease_ms, missed: None }
+        Roots { pace: Pace::default(), most: most as u64, batches: BTreeMap::new(), parts: BTreeMap::new(), roots: vec![], goal: None, rests_until_ms: 0, least_lease_ms, missed: None }
     }
 
     /// How long a root may be to be made. The first prover that has it may be gone. Then its lease runs out, whoever is free next has a proof to finish first, and is given as long a lease. With less, one prover that is
@@ -346,7 +350,7 @@ impl Roots {
                 _ => {}
             }
         }
-        tasks.extend(self.folds(busy));
+        tasks.extend(self.folds());
         tasks
     }
 
@@ -356,26 +360,46 @@ impl Roots {
         let lands = l1.busy_ms + pace.settles;
         if let Some(i) = self.roots.iter().position(|r| r.part.first == next) {
             if self.roots[i].part.last >= takes(lands) {
+                self.goal = None;
                 return next;
             }
             let p = self.roots.remove(i).part;
             self.parts.insert(p.first, p);
         } else if takes(lands + if alone { 0 } else { pace.of(&Task::Alone(next)) }) <= next {
+            self.goal = None;
             return next;
         }
         // By the time that a root is there L1 asks for more, and for more yet while something is still to be folded.
         let far = takes(lands + pace.root()).max(next);
         let joined = takes(lands + 3 * pace.root()).max(far);
         self.batches.range_mut(next..=joined).for_each(|b| b.1.how = How::Joined);
-        // Two that are more than one settlement has room for are not folded: the later one is taken apart until they are.
-        while let Some(p) = self.parts.get(&next).filter(|p| p.last < far)
-            && let Some(q) = self.parts.get(&(p.last + 1)).filter(|q| p.epoch == q.epoch && q.of.is_some() && p.with(q, self.most).is_none())
-        {
-            let (at, of) = (q.first, q.of.clone());
-            self.parts.remove(&at);
-            of.iter().flat_map(|of| of.iter()).for_each(|x| drop(self.parts.insert(x.first, x.clone())));
+        if self.goal.is_none_or(|e| e <= far) {
+            self.goal = self.end(next, far, joined);
+        }
+        // What is folded across the end, or was folded for a span that began or ended elsewhere, is taken apart until the rest of the tree is made of it.
+        if let Some(e) = self.goal {
+            while let Some(p) = self.parts.range(next..e).map(|p| p.1).find(|p| p.of.is_some() && !is_node(next, e, p.first, p.last + 1)) {
+                let (at, of) = (p.first, p.of.clone());
+                self.parts.remove(&at);
+                of.iter().flat_map(|of| of.iter()).for_each(|x| drop(self.parts.insert(x.first, x.clone())));
+            }
         }
         far
+    }
+
+    /// Where a settlement from the batch `next` to `far` or farther ends: after `joined` and after what that is folded with, if one settlement has room for as much, and otherwise as far as it has. `None` when it has
+    /// no room for what it must have.
+    fn end(&self, next: u64, far: u64, joined: u64) -> Option<u64> {
+        let wanted = self.part_with(joined).map_or(joined, |p| p.last) + 1;
+        let first = self.batches.get(&next)?;
+        let (mut told, mut e) = (first.told.clone(), next + 1);
+        while e < wanted.min(next + self.most)
+            && let Some(b) = self.batches.get(&e).filter(|b| b.epoch == first.epoch)
+            && let Some(both) = told.then(&b.told)
+        {
+            (told, e) = (both, e + 1);
+        }
+        Some(e).filter(|e| *e > far)
     }
 
     /// Nobody made the root `m`. It may be that nobody can: that no prover has the memory, or that the two proofs do not fit. Whatever it is, L1 waits for that batch, so
@@ -418,22 +442,38 @@ impl Roots {
         }
     }
 
-    /// The folds that can be made at once, of neighbours that are the least together: so that a late batch keeps back nothing but itself, and provers work beside each other.
-    /// Those that provers have in hand stay as they are.
-    fn folds(&self, busy: &[Task]) -> Vec<Task> {
-        let mut all: Vec<Task> = busy.iter().filter(|t| matches!(t, Task::Fold { .. }) && self.says(t).is_some()).copied().collect();
-        let at_hand = |p: &Part| all.iter().any(|t| (t.first()..=t.last()).contains(&p.first));
-        let l: Vec<&Part> = self.parts.values().filter(|p| !at_hand(p)).collect();
-        let mut pairs: Vec<(u64, usize)> = l
-            .windows(2)
-            .enumerate()
-            .filter(|(_, p)| p[0].with(p[1], self.most).is_some())
-            .map(|(i, p)| (p[0].batches() + p[1].batches(), i))
+    /// The first of the joined batches that lie before `seq` without a gap, in one epoch and under no root: where the settlement that has `seq` begins, as far as is known.
+    fn begins(&self, mut seq: u64) -> u64 {
+        let epoch = self.batches.get(&seq).map(|b| b.epoch);
+        while let Some(n) = seq.checked_sub(1)
+            && self.batches.get(&n).is_some_and(|b| b.how == How::Joined && Some(b.epoch) == epoch)
+            && !self.is_under(n)
+        {
+            seq = n;
+        }
+        seq
+    }
+
+    /// The folds that can be made at once, the smallest first, and before the others those that a settlement with a goal is made of: those of the tree of what settles together, wherever that will end. No two of them have a batch in common, and none is ever in another's way, so it does not
+    /// matter to what provers have in hand which of them others take.
+    fn folds(&self) -> Vec<Task> {
+        let mut all: Vec<Task> = self
+            .parts
+            .values()
+            .zip(self.parts.values().skip(1))
+            .filter(|(p, q)| {
+                let (a, mid, b) = (p.first, q.first, q.last + 1);
+                let (lo, hi) = match self.goal {
+                    Some(e) if a < e => (self.begins(a), e),
+                    Some(e) => (self.begins(a).max(e), OPEN),
+                    None => (self.begins(a), OPEN),
+                };
+                is_node(lo, hi, a, b) && split(a, b) == mid && p.with(q, self.most).is_some()
+            })
+            .map(|(p, q)| Task::Fold { first: p.first, mid: q.first, last: q.last })
             .collect();
-        pairs.sort_unstable();
-        let mut taken = BTreeSet::new();
-        pairs.retain(|(_, i)| !taken.contains(i) && !taken.contains(&(i + 1)) && taken.insert(*i) && taken.insert(i + 1));
-        all.extend(pairs.into_iter().map(|(_, i)| Task::Fold { first: l[i].first, mid: l[i + 1].first, last: l[i + 1].last }));
+        // L1 waits for what has to end at the goal, and for nothing after it.
+        all.sort_by_key(|t| (self.goal.is_some_and(|e| t.first() >= e), t.last() - t.first(), t.first()));
         all
     }
 

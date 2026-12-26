@@ -52,6 +52,7 @@ use crate::l1_proof::{self, Claimed, Takes, Words};
 use crate::tickets::{self, Stock};
 use crate::wal::RecordedPreconf;
 use crate::prove::is_stranger;
+use crate::prover_market;
 use crate::purse::Purse;
 use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
@@ -354,22 +355,22 @@ struct Lease {
 
 /// A job that provers are given: who has it, until when and since when, and who is passed over for it and until when.
 ///
-/// **Strangers** ([`is_stranger`]) have a job beside whoever of the network's own provers has it, and never in its way: `own` is lent as if there were no strangers. So whatever strangers do, and however many keys
-/// they come with, a batch waits no longer for the network's own provers than it would without them.
+/// **No claim keeps out a proof**: the first good one is taken, whoever has the job and whoever brings it ([`crate::prover_market`]). A claim only says what the next that asks is given.
 ///
-/// Nor is a stranger in another's way. Keys cost nothing, so a lease that kept others out would be had for good by whoever comes back under a new one, and never proves. A stranger's lease is a hint: each gets the
-/// job that strangers were given least often, any number may be at one, and the first good proof is taken. A proof is work, and what is none costs its sender's address a part of what the front lets it send.
+/// **The network's own provers** share the jobs among them, so that no two make one proof on the operator's machines: `own` is one of those. They are lent jobs as if there were no strangers, so whatever strangers
+/// do, and however many keys they come with, a batch waits no longer than it would without them.
+///
+/// **A stranger** ([`is_stranger`]) may be at any job, beside whoever else is, and also beside one of the network's own that is gone. What it is given is drawn ([`prover_market::draw`]) and depends on no other
+/// stranger's claims: keys cost nothing, so whoever claims under many of them would otherwise send the honest ones elsewhere. Or it says itself which batches it wants to prove.
 #[derive(Default)]
 struct Lent {
     own: Option<Lease>,
     /// Those that are at it, the last [`KNOWN`] of them.
     strangers: Vec<Lease>,
-    /// How often strangers were given it.
-    asked: u32,
     passed: BTreeMap<u32, u64>,
 }
 
-/// Strangers at one job who are remembered: whoever is not may still bring its proof, where none of the network's own has the job.
+/// Strangers at one job who are remembered. Whoever is not may bring its proof all the same.
 const KNOWN: usize = 64;
 
 impl Lent {
@@ -396,7 +397,7 @@ impl Lent {
         self.passed.retain(|_, until| *until > now);
     }
 
-    /// Whether `id` may have it: nobody has whom it would be in the way of.
+    /// Whether `id`, one of the network's own, may have it.
     fn free_for(&self, id: u32) -> bool {
         self.own.is_none() && !self.passed.contains_key(&id)
     }
@@ -414,11 +415,6 @@ impl Lent {
             self.strangers.remove(0);
         }
         self.strangers.push(lease);
-    }
-
-    /// A stranger's proof is looked at where it was given the job, or none of the network's own has it.
-    fn takes_from(&self, by: u32) -> Result<(), String> {
-        if is_stranger(by) && self.own.is_some() && !self.has(by) { Err("one of the network's own provers has this job: ask for another".into()) } else { Ok(()) }
     }
 
     /// What `by` sent is not the job's proof. One of the network's own is passed over until then; of a stranger that would say nothing, who has another key.
@@ -524,6 +520,10 @@ pub(super) struct Sequencer {
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
     provers: BTreeMap<u32, u64>,
+    /// What was to be proved when a prover asked last, the most urgent first.
+    wanted: Vec<Task>,
+    /// The first batch that L1 had not settled when the till was told last.
+    paid_to: Option<u64>,
     sent: Option<Sent>,
     /// Something that was sent is not in the draft, for it has no more room: then it is closed.
     full: bool,
@@ -724,6 +724,8 @@ impl Sequencer {
             roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
+            wanted: vec![],
+            paid_to: None,
             sent: None,
             full: false,
             keys: BTreeMap::new(),
@@ -829,6 +831,7 @@ impl Sequencer {
                 let by: Vec<Lease> = l.own.iter().chain(&l.strangers).copied().collect();
                 json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": by.iter().map(|b| c.now_ms.saturating_sub(b.since)).max() })
             }).collect::<Vec<_>>(),
+            "to_prove": self.wanted.iter().map(|t| json!({ "what": t.name(), "first": t.first(), "last": t.last() })).collect::<Vec<_>>(),
             "together": self.roots.as_ref().map(|r| {
                 let (joined, proved, proofs, root) = r.told();
                 let [settles, fold, made] = r.pace.told();
@@ -2456,8 +2459,8 @@ impl Sequencer {
         })
     }
 
-    /// What the prover `id` does next: what it has a lease on, or the first job that nobody has.
-    fn assign(&mut self, c: &Common, from: PeerId, id: u32) -> Result<Effects, String> {
+    /// What the prover `id` does next: what it has a lease on, or another of the jobs that are to be done. With `within`, the first and the last batch, one of those between them, and that of just them if there is one.
+    fn assign(&mut self, c: &Common, from: PeerId, id: u32, within: Option<(u64, u64)>) -> Result<Effects, String> {
         let now = c.now_ms;
         if !is_stranger(id) {
             self.provers.insert(id, now);
@@ -2466,15 +2469,26 @@ impl Sequencer {
         self.lent.retain(|t, _| tasks.contains(t));
         let lease = self.leases(c);
         self.lent.iter_mut().for_each(|(t, l)| l.expire(now, lease(t)));
-        let first = |may: &dyn Fn(&Lent) -> bool| tasks.iter().find(|t| self.lent.get(*t).map_or_else(|| may(&Lent::default()), may)).copied();
-        let asked = |t: &Task| self.lent.get(t).map_or(0, |l| l.asked);
-        let t = first(&|l| l.has(id)).or_else(|| if is_stranger(id) {
-            // The one that the fewest were given, the first of several.
-            tasks.iter().filter(|t| self.lent.get(*t).is_none_or(|l| l.free_for(id))).min_by_key(|t| asked(t)).copied()
-        } else {
-            // What a stranger works at is taken last.
-            first(&|l| l.free_for(id) && l.strangers.is_empty()).or_else(|| first(&|l| l.free_for(id)))
-        });
+        let t = {
+            let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b));
+            let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);
+            let may: Vec<Task> = tasks.iter().filter(wanted).copied().collect();
+            let had = may.iter().find(|t| lent(t).has(id));
+            let next = || {
+                let open: Vec<Task> = may.iter().filter(|t| is_stranger(id) || lent(t).free_for(id)).copied().collect();
+                let just = open.iter().find(|t| within == Some((t.first(), t.last())));
+                if just.is_some() || !is_stranger(id) {
+                    return just.or(open.first()).copied();
+                }
+                // What none of the network's own is at comes first, and with nothing left of that it helps with the rest.
+                let left: Vec<Task> = open.iter().filter(|t| lent(t).own.is_none()).copied().collect();
+                let of = if left.is_empty() { open } else { left };
+                let seed = digest50_framed(b"solana-squared.prover-draw/v1", &[&id.to_le_bytes(), &now.to_le_bytes()]);
+                prover_market::draw(of.len(), u64::from_le_bytes(seed[..8].try_into().expect("8 bytes"))).map(|i| of[i])
+            };
+            had.copied().or_else(next)
+        };
+        self.wanted = tasks;
         let mut out: Effects = self.roots.as_mut().and_then(|r| r.missed.take()).map(|m| alert("root_not_made", format!("nobody made the one proof of the batches {} to {} in {} s: they settle one by one", m.first, m.last, m.lost_ms / 1_000))).into_iter().collect();
         let Some(t) = t else {
             out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
@@ -2502,18 +2516,13 @@ impl Sequencer {
         }
     }
 
-    /// Whether a proof of `t` by `by` is looked at.
-    fn takes_from(&self, t: &Task, by: u32) -> Result<(), String> {
-        self.lent.get(t).map_or_else(|| Lent::default().takes_from(by), |l| l.takes_from(by))
-    }
-
     /// The proof of `t` is here and good. What it took counts for the next.
     fn proved(&mut self, c: &Common, t: &Task, by: u32) -> NodeEffect {
         let since = self.lent.remove(t).and_then(|l| l.of(by)).map(|l| l.since);
         if let (Some(r), Some(since)) = (&mut self.roots, since) {
             r.pace.proved(t, c.now_ms.saturating_sub(since));
         }
-        NodeEffect::Proved { by, task: *t }
+        NodeEffect::Proofs(prover_market::Event::Proved { by, task: *t })
     }
 
     /// `by` sent something else than the proof of `t`.
@@ -2552,7 +2561,6 @@ impl Sequencer {
                 if self.behind.get(&seq).is_none_or(|q| q.settled.is_some()) {
                     return Ok(vec![]);
                 }
-                self.takes_from(&t, by)?;
                 let Some(q) = self.behind.get_mut(&seq) else { return Ok(vec![]) };
                 // A prover is not trusted: what it sends is checked here as the members check it.
                 let s = unhex("a batch", &settled_wire_hex).and_then(|b| decode_settled_step_batch(&b).ok_or_else(|| "not a proved batch".into()));
@@ -2584,7 +2592,6 @@ impl Sequencer {
                 if matches!(t, Task::Alone(_)) && self.behind.get(&first).is_none_or(|q| q.l1_proof.is_some()) {
                     return Ok(vec![]);
                 }
-                self.takes_from(&t, by)?;
                 let keys = if matches!(t, Task::Root { .. }) { super::root_key()? } else { super::vault_key(&c.manifest)? };
                 let ours = hex::encode(crate::l1::sealed_key_digest(&keys[0]));
                 let told = self.roots.as_ref().and_then(|r| r.says(&t));
@@ -2612,7 +2619,6 @@ impl Sequencer {
                 let t = if first == last { Task::Child(first) } else { Task::Fold { first, mid, last } };
                 // A proof that came too late is no fault.
                 let Some(told) = self.roots.as_ref().and_then(|r| r.says(&t)) else { return Ok(vec![]) };
-                self.takes_from(&t, by)?;
                 let read = super::tree_keys().and_then(|keys| Child::read(&child, &keys, &told).ok_or_else(|| "not a proof that is folded".into()));
                 let good = read.and_then(|c| c.holds().map(|()| c));
                 checked::none_waits()?;
@@ -2761,6 +2767,7 @@ impl Sequencer {
         }
         if let (Some(s), Some(r)) = (again.filter(|s| s.last > first && s.refused >= MOST_REFUSED), &mut self.roots) {
             r.give_up(first);
+            out.push(NodeEffect::Proofs(prover_market::Event::GivenUp { first, last: s.last }));
             out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
         }
         let Some((action, last)) = self.next_settlement(c, first)? else { return Ok(out) };
@@ -2831,7 +2838,12 @@ impl Sequencer {
         // A batch from before a restart that L1 still waits for goes on in the account of its work. With none, whatever is there is of a settlement
         // that ended without its last steps. The batch may have been proposed again since the start, before L1 answered.
         let left = self.begun.take().is_some_and(|b| !b.contains(&l1.seq));
+        let next = l1.seq;
         let mut out = self.settled(c, wal)?;
+        if self.paid_to != Some(next) {
+            self.paid_to = Some(next);
+            out.push(NodeEffect::Proofs(prover_market::Event::Settled { next }));
+        }
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
         out.extend(self.push(c)?);
         Ok(out)
@@ -2934,7 +2946,7 @@ impl Sequencer {
             }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
             WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),
-            WireMsg::PollProverJob { prover_id } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id),
+            WireMsg::PollProverJob { prover_id, within } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, within),
             WireMsg::AtProverJob { prover_id } if from == PeerId::Prover(prover_id) => {
                 self.still_at(c, prover_id);
                 Ok(vec![])
@@ -3050,7 +3062,7 @@ mod tests {
     use super::super::{NodeIn, Role};
     use super::*;
 
-    /// Any number of strangers, whatever they do, leave the network's own prover what it would have without them; and where that is gone, one who proves has the job whoever else has it and never proves.
+    /// Any number of strangers, whatever they do, leave the network's own provers what they would have without them, and those leave each job to one of them.
     #[test]
     fn strangers_are_in_nobodys_way() {
         use crate::prove::{OUTSIDE, STRANGE};
@@ -3060,25 +3072,22 @@ mod tests {
                 let mut l = Lent::default();
                 // One person with so many keys: each is given the job and lets the lease run out, or sends what is no proof, over and over.
                 for s in 0..strangers {
-                    assert!(l.free_for(STRANGE + s) && l.takes_from(STRANGE + s).is_ok());
                     l.lend(STRANGE + s, 0, 100);
                     if spoil {
                         l.passes(STRANGE + s, 100);
                     }
                 }
-                // Another stranger is given it as if they were not there, at once, and its proof is looked at.
                 let honest = STRANGE + strangers;
-                assert!(l.free_for(honest) && l.strangers.len() <= KNOWN && l.passed.is_empty());
+                assert!(l.strangers.len() <= KNOWN && l.passed.is_empty());
                 l.lend(honest, 5, 105);
                 l.lend(honest, 50, 505);
-                assert!(l.takes_from(honest).is_ok() && l.of(honest).is_some_and(|t| t.until == 105), "asking again makes no lease longer");
+                assert!(l.of(honest).is_some_and(|t| t.until == 105), "asking again makes no lease longer");
                 assert!(l.free_for(own) && l.free_for(named));
                 l.lend(own, 0, 100);
-                assert!(l.has(own) && !l.free_for(named) && !l.free_for(honest + 1), "one of the network's own has it, and nobody starts beside it");
-                assert!(l.takes_from(honest).is_ok() && l.takes_from(honest + 1).is_err());
+                assert!(l.has(own) && !l.free_for(named), "one of the network's own has it, and no other of those starts beside it");
                 // One of the network's own that lets its lease run out is passed over for a while.
                 l.expire(100, 100);
-                assert!(!l.free_for(own) && l.free_for(named) && l.free_for(honest + 1) && l.takes_from(honest + 1).is_ok());
+                assert!(!l.free_for(own) && l.free_for(named));
                 l.expire(200, 100);
                 assert!(l.free_for(own) && !l.is_lent());
             }

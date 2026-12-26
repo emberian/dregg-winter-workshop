@@ -9,10 +9,12 @@
 //!   digest of the prover's step book in hex: a prover of another book makes no proof of this ledger, and gets no job but an error that names both;
 //! * `POST /v1/prover/submit` takes a [`ProverOutput`] and answers `{"ok": …}` when the proof is accepted, or `{"error": …}` with what is wrong with it.
 //!
-//! A job is leased, and a prover that is gone loses it to the next that asks when the lease is over. Asking again does not make a lease longer.
-//! **Who may.** The provers in the sequencer's `prover_keys` are the operator's: a job that one of them has nobody else is given. With `any_prover` in the manifest every other key may prove as well. Such a stranger gets a
-//! job that none of the network's own has, and one of those still gets it beside it, so strangers make a batch sooner or leave it as it is. Several strangers may have one job, since keys cost nothing and a
-//! lease for one alone would be had by whoever has most of them: the first good proof is taken.
+//! With `start_seq=a&end_seq=b` a prover says itself which batches of the log it wants to prove: it gets the job of just `[a, b)` if there is one, and otherwise one inside. `to_prove` in the sequencer's `/status` has
+//! all jobs there are.
+//!
+//! **Who may.** The provers in the sequencer's `prover_keys` are the operator's, and share the jobs among them: what one has the others are not given until its lease is over. With `any_prover` in the manifest every
+//! other key may prove as well. Such a stranger may be at any job, whoever else is, and no lease keeps its proof out: the first good one is taken ([`crate::prover_market`]). So strangers make a batch sooner or leave it
+//! as it is, and one of the operator's provers that is gone holds up nothing that a stranger proves.
 //!
 //! The sequencer checks what it gets as the committee and L1 do ([`crate::l1_proof`]), so the worst that a prover can do is to waste its own
 //! lease; it is then passed over for that batch while others ask.
@@ -20,8 +22,10 @@
 //! Every request is signed ([`sign_request`]) for one vault, method, target and body, at one time. The answers are not encrypted here: a job
 //! has the batch before it is published, so whoever runs the sequencer outside one machine puts TLS or an SSH tunnel in front.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +54,10 @@ const MOST_STRANGERS: usize = 4_096;
 pub const MOST_WAIT: Duration = Duration::from_secs(25);
 /// How far the clocks of a prover and the sequencer may be apart.
 const SKEW_MS: u64 = 60_000;
+/// Signed requests remembered per prover key within the replay window.
+const REMEMBERED_PER_KEY: usize = 4_096;
+/// Distinct prover keys tracked in the replay window at once.
+const MOST_SEEN_KEYS: usize = 4_096;
 const SCHEME: &str = "SolanaSquared-Prover ";
 /// The largest job taken.
 const MAX_JOB: u64 = 64 << 20;
@@ -64,7 +72,7 @@ pub struct Lease {
     pub job: Option<ProverJob>,
 }
 
-/// Whether nobody named this prover. The sequencer gives it a job that none of the network's own has, waits for nobody because of it, and gives the same job to other strangers too.
+/// Whether nobody named this prover. The sequencer gives it any job, first one that none of the network's own has, waits for nobody because of it, and gives the same job to other strangers too.
 pub fn is_stranger(id: u32) -> bool {
     id >= STRANGE
 }
@@ -77,9 +85,17 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Monotonic millisecond timestamp so rapid requests from one prover never reuse the same signature.
+fn stamp_ms() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(now.max(last + 1))).expect("always some");
+    now.max(last + 1)
+}
+
 /// The `Authorization` of a request with `body` to the sequencer of `vault`.
 pub fn sign_request(key: &SigningKey, vault: &[u8; 32], method: &str, target: &str, body: &[u8]) -> String {
-    sign_at(key, vault, method, target, body, now_ms())
+    sign_at(key, vault, method, target, body, stamp_ms())
 }
 
 fn sign_at(key: &SigningKey, vault: &[u8; 32], method: &str, target: &str, body: &[u8], at: u64) -> String {
@@ -97,6 +113,54 @@ pub struct Outsiders {
     /// Whether any other key may prove too.
     pub any: bool,
     strangers: Arc<Mutex<Strangers>>,
+    seen: Arc<Mutex<ReplayGuard>>,
+}
+
+/// Bounded per-key replay guard inside the `SKEW_MS` timestamp window: each signed request is taken once.
+#[derive(Debug, Default)]
+struct ReplayGuard {
+    of: BTreeMap<[u8; 32], ReplayWindow>,
+}
+
+#[derive(Debug, Default)]
+struct ReplayWindow {
+    floor: u64,
+    seen: BTreeSet<(u64, [u8; 32])>,
+}
+
+impl ReplayGuard {
+    fn take(&mut self, key: [u8; 32], at: u64, digest: [u8; 32], now: u64) -> Result<(), String> {
+        let cutoff = now.saturating_sub(SKEW_MS);
+        if self.of.len() >= MOST_SEEN_KEYS && !self.of.contains_key(&key) {
+            self.of.retain(|_, w| w.seen.last().is_some_and(|&(t, _)| t >= cutoff));
+            if self.of.len() >= MOST_SEEN_KEYS
+                && let Some(oldest) = self.of.iter().min_by_key(|(_, w)| w.seen.last().map_or(w.floor, |&(t, _)| t)).map(|(k, _)| *k)
+            {
+                self.of.remove(&oldest);
+            }
+        }
+        let w = self.of.entry(key).or_default();
+        while let Some(&(t, _)) = w.seen.first() {
+            if t >= cutoff {
+                break;
+            }
+            w.seen.pop_first();
+            w.floor = w.floor.max(t);
+        }
+        if at <= w.floor || w.seen.contains(&(at, digest)) {
+            return Err("replayed prover request".into());
+        }
+        if w.seen.len() >= REMEMBERED_PER_KEY
+            && let Some((t, _)) = w.seen.pop_first()
+        {
+            w.floor = w.floor.max(t);
+            if at <= w.floor {
+                return Err("replayed prover request".into());
+            }
+        }
+        w.seen.insert((at, digest));
+        Ok(())
+    }
 }
 
 /// Numbers for keys that nobody named, in the order in which they came.
@@ -148,7 +212,7 @@ impl Outsiders {
             let b58 = || bs58::decode(s).into_vec().ok().and_then(|v| v.try_into().ok());
             decode_hex_exact("prover_keys", s).ok().or_else(b58).ok_or_else(|| format!("prover_keys: {s:?} is no public key"))
         };
-        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default() })
+        Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default(), seen: Arc::default() })
     }
 
     /// The key of the prover `id`, if it is one outside: its pay goes there.
@@ -180,6 +244,14 @@ impl Outsiders {
         if !signed_by(&key, &message(&self.vault, method, target, at, &body), &sig) {
             return Err("not the key's signature of this request".into());
         }
+        let mut h = blake3::Hasher::new();
+        h.update(&self.vault);
+        h.update(method.as_bytes());
+        h.update(target.as_bytes());
+        h.update(&at.to_le_bytes());
+        h.update(&body);
+        h.update(&sig);
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).take(key, at, *h.finalize().as_bytes(), now)?;
         let id = named.map_or_else(|| self.strangers.lock().unwrap_or_else(|e| e.into_inner()).number(key), |i| OUTSIDE + i as u32);
         Ok(Asker { id, body })
     }
@@ -248,7 +320,13 @@ impl Outside {
 
     /// Ask for a job. An error is of the connection or of who this is.
     pub fn lease(&self, wait: Duration) -> Result<Lease, String> {
-        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])?).map_err(|e| e.to_string())
+        self.lease_in(None, wait)
+    }
+
+    /// Ask for the job of just these batches, or for one inside them.
+    pub fn lease_in(&self, span: Option<Range<u64>>, wait: Duration) -> Result<Lease, String> {
+        let span = span.map_or_else(String::new, |s| format!("&start_seq={}&end_seq={}", s.start, s.end));
+        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}{span}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])?).map_err(|e| e.to_string())
     }
 
     pub fn submit(&self, output: &ProverOutput) -> Result<(), String> {
@@ -378,27 +456,33 @@ mod tests {
         assert_eq!(who.id, OUTSIDE + 1);
         assert!(who.sent(b"proof") && !who.sent(b"other"));
         let no = |o: &Outsiders, a: Option<&str>, method, target, now| o.asker_at(a, method, target, now).unwrap_err();
+        // Replaying the exact captured request inside the 60-second window is refused.
+        assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS).contains("replayed"));
+        assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now).contains("replayed"));
         assert!(no(&all, Some(&a), "GET", SUBMIT_PATH, now).contains("signature"));
         assert!(no(&all, Some(&a), "POST", LEASE_PATH, now).contains("signature"));
         assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now + SKEW_MS + 1).contains("clock"));
-        assert!(no(&Outsiders { vault: [4; 32], ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("signature"));
-        assert!(no(&Outsiders { keys: vec![[9; 32]], ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("no prover"));
+        assert!(no(&all, Some(&a), "POST", SUBMIT_PATH, now - SKEW_MS - 1).contains("clock"));
+        assert!(no(&Outsiders { vault: [4; 32], seen: Arc::default(), ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("signature"));
+        assert!(no(&Outsiders { keys: vec![[9; 32]], seen: Arc::default(), ..all.clone() }, Some(&a), "POST", SUBMIT_PATH, now).contains("no prover"));
         // Another body's digest under the same signature.
         let other = a.replace(&*blake3::hash(b"proof").to_hex(), &blake3::hash(b"other").to_hex());
         assert!(no(&all, Some(&other), "POST", SUBMIT_PATH, now).contains("signature"));
         assert!(no(&all, None, "POST", SUBMIT_PATH, now).contains("signs"));
         assert!(Outsiders::of(vault, &["not a key".into()], false).is_err());
         // Where any key may prove, one that nobody named has a number of its own, the same each time, and still signs for itself.
-        let open = Outsiders { any: true, keys: vec![[9; 32]], ..all.clone() };
+        let open = Outsiders { any: true, keys: vec![[9; 32]], strangers: Arc::default(), seen: Arc::default(), ..all.clone() };
         let stranger = open.asker_at(Some(&a), "POST", SUBMIT_PATH, now).unwrap();
         let b = sign_at(&SigningKey::from_bytes(&[8; 32]), &vault, "POST", SUBMIT_PATH, b"proof", now);
         let next = open.asker_at(Some(&b), "POST", SUBMIT_PATH, now).unwrap();
         assert!(is_stranger(stranger.id) && is_stranger(next.id) && next.id != stranger.id && !is_stranger(who.id));
-        assert_eq!(open.asker_at(Some(&a), "POST", SUBMIT_PATH, now), Ok(stranger));
+        assert!(no(&open, Some(&a), "POST", SUBMIT_PATH, now).contains("replayed"));
+        let a_next = sign_at(&key, &vault, "POST", SUBMIT_PATH, b"proof", now + 1);
+        assert_eq!(open.asker_at(Some(&a_next), "POST", SUBMIT_PATH, now + 1), Ok(stranger));
         // Each is paid at its own key.
         assert_eq!([who.id, stranger.id, next.id].map(|n| if n == who.id { all.key_of(n) } else { open.key_of(n) }), [Some(key.verifying_key().to_bytes()), Some(key.verifying_key().to_bytes()), Some(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes())]);
         assert_eq!([0, OUTSIDE + 2, STRANGE + 2].map(|n| open.key_of(n)), [None; 3]);
-        assert!(no(&open, Some(&a), "GET", SUBMIT_PATH, now).contains("signature"));
+        assert!(no(&open, Some(&a_next), "GET", SUBMIT_PATH, now + 1).contains("signature"));
     }
 
     #[test]

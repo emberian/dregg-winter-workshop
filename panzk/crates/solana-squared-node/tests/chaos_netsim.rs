@@ -59,6 +59,8 @@ mod json;
 mod light;
 #[path = "netsim/sealed.rs"]
 mod sealed;
+#[path = "netsim/proved_flow.rs"]
+mod proved_flow;
 
 const TICK: u64 = 50;
 /// Milliseconds of a slot, and between two observations of L1.
@@ -577,7 +579,7 @@ impl Sim {
                     }
                     self.alerts.push((p, kind));
                 }
-                NodeEffect::WsBroadcast(_) | NodeEffect::Proved { .. } => {}
+                NodeEffect::WsBroadcast(_) | NodeEffect::Proofs(_) => {}
                 NodeEffect::RunProverJob(job) => {
                     let PeerId::Prover(id) = p else { panic!("{p:?} is no prover") };
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
@@ -1519,7 +1521,7 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
         s.nodes.insert(PeerId::Prover(p), None);
     }
     let tell = |s: &mut Sim, from: PeerId, msg: WireMsg| s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from, msg });
-    let poll = |s: &mut Sim, id: u32| match &tell(s, PeerId::Prover(id), WireMsg::PollProverJob { prover_id: id }).unwrap()[..] {
+    let poll = |s: &mut Sim, id: u32| match &tell(s, PeerId::Prover(id), WireMsg::PollProverJob { prover_id: id, within: None }).unwrap()[..] {
         [NodeEffect::Send { to, msg: WireMsg::ProverJobAssigned { job } }] if *to == PeerId::Prover(id) => job.clone(),
         other => panic!("{other:?}"),
     };
@@ -1562,11 +1564,51 @@ fn a_prover_holds_a_job_no_longer_than_its_lease() {
     assert!([5, 6, 9].iter().all(|p| !first(&mut s, *p)));
     assert!(first(&mut s, 7));
     // Nobody else speaks for a prover.
-    tell(&mut s, PeerId::Prover(6), WireMsg::PollProverJob { prover_id: 7 }).unwrap_err();
+    tell(&mut s, PeerId::Prover(6), WireMsg::PollProverJob { prover_id: 7, within: None }).unwrap_err();
     tell(&mut s, PeerId::Committee(1), WireMsg::SubmitProverOutput { output: output.clone() }).unwrap_err();
 
     let asks = tell(&mut s, PeerId::Prover(7), WireMsg::SubmitProverOutput { output }).unwrap();
     assert!(asks.iter().any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::CertifySettledBatch { .. }, .. })), "the committee is asked to sign");
+}
+
+/// One of the network's own provers has a batch, says that it is at it, and never proves it. A crowd has it too and proves nothing. A stranger is given it all the same, at once, and its proof is taken: no lease has to be
+/// over for that. Whoever says which batches it wants gets those or nothing.
+#[test]
+fn no_claim_keeps_out_a_proof() {
+    use solana_squared_node::{core::Task, prove::STRANGE, prover_market::Event};
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    for p in [0, 1] {
+        s.nodes.insert(PeerId::Prover(p), None);
+    }
+    let tell = |s: &mut Sim, id: u32, msg: WireMsg| s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg });
+    let asks = |s: &mut Sim, id: u32, within| match &tell(s, id, WireMsg::PollProverJob { prover_id: id, within }).unwrap()[..] {
+        [NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job }, .. }] => job.as_ref().map(|j| if let ProverJob::OffchainStepBatch { seq, .. } = j { (*seq, j.clone()) } else { panic!("{j:?}") }),
+        other => panic!("{other:?}"),
+    };
+    let (seq, _) = (0..600).find_map(|_| {
+        s.run(TICK);
+        asks(&mut s, 9, None)
+    }).expect("a job");
+    let begun = s.now;
+    for k in 1..200 {
+        assert_eq!(asks(&mut s, STRANGE + k, None).map(|j| j.0), Some(seq));
+    }
+    tell(&mut s, 9, WireMsg::AtProverJob { prover_id: 9 }).unwrap();
+    assert!(asks(&mut s, 8, None).is_none(), "the network's own do not make a proof twice");
+    let honest = STRANGE;
+    assert!(asks(&mut s, honest, Some((seq + 1, seq + 9))).is_none());
+    let (_, job) = asks(&mut s, honest, Some((seq, seq))).expect("the batch that it asks for");
+    let output = execute_prover_job(&job, c.manifest.bin_profile(), honest, false).unwrap();
+    // One who never asked brings what is no proof, and that changes nothing.
+    let ProverOutput::OffchainStepBatch { job_id, settled_wire_hex, .. } = &output else { panic!("a batch's proof") };
+    let bent = ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id: 7, seq, settled_wire_hex: settled_wire_hex[..settled_wire_hex.len() - 2].into() };
+    tell(&mut s, STRANGE + 500, WireMsg::SubmitProverOutput { output: bent }).unwrap_err();
+    let fx = tell(&mut s, honest, WireMsg::SubmitProverOutput { output: output.clone() }).unwrap();
+    let proved = Event::Proved { by: honest, task: Task::Committee(seq) };
+    assert!(fx.iter().any(|e| matches!(e, NodeEffect::Proofs(p) if *p == proved)) && s.now == begun, "it is the stranger's, at once");
+    // The same again is nobody's.
+    assert!(tell(&mut s, STRANGE + 1, WireMsg::SubmitProverOutput { output }).unwrap().is_empty());
 }
 
 /// Where the vault takes proofs, a batch has two to be made, and two provers have them at once: the one for L1 waits for no certificate, and not for the committee's proof.
@@ -1578,7 +1620,7 @@ fn a_batch_s_two_proofs_are_lent_at_once() {
     for p in [0, 1] {
         s.nodes.insert(PeerId::Prover(p), None);
     }
-    let poll = |s: &mut Sim, id: u32| match &s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg: WireMsg::PollProverJob { prover_id: id } }).unwrap()[..] {
+    let poll = |s: &mut Sim, id: u32| match &s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg: WireMsg::PollProverJob { prover_id: id, within: None } }).unwrap()[..] {
         [NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job }, .. }] => job.clone(),
         other => panic!("{other:?}"),
     };
