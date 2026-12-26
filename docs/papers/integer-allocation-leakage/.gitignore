@@ -1,0 +1,11 @@
+/.lake/
+/lake-manifest.json
+/statements.tex
+/tickets.json
+/*.aux
+/*.out
+/*.blg
+/*.bbl
+/*.pdf
+/*.zip
+/__pycache__/

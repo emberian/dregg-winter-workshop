@@ -1,0 +1,27 @@
+name = "allocation"
+defaultTargets = ["ExtractTheorems"]
+
+[[lean_lib]]
+name = "Coordination"
+srcDir = "../.."
+roots = ["Coordination"]
+globs = [
+  "Coordination.Denominations",
+  "Coordination.DenominationsLower",
+  "Coordination.DenominationsMinimax",
+  "Coordination.DenominationsMinimaxAudit",
+  "Coordination.DenominationsModel",
+  "Coordination.DenominationsOffset",
+  "Coordination.DenominationsRoutes",
+  "Coordination.DenominationsTargets",
+  "Coordination.DenominationsTen",
+  "Coordination.DenominationsTransport"
+]
+
+[[lean_lib]]
+name = "Dsig"
+srcDir = "../../../dsig-v2/lean"
+roots = ["Dsig.Tactics.StdAxioms"]
+
+[[lean_lib]]
+name = "ExtractTheorems"
