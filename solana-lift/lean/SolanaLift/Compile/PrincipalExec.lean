@@ -299,8 +299,8 @@ set_option maxRecDepth 8000 in
     * if account `0` did not sign, it fails with the program error `3`, and if it signed and `kr`
       is not `root`, with `6`; the accounts are as before.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell registry`
-    (it evaluates both equations when it writes the registry's ELF and its bound); `rc`,
+    Hypotheses, and who discharges them: `h`, `hB` and `hframe`, the emitter
+    `solana-lift-cell registry` (it evaluates the equations when it writes the registry's ELF and its bound); `rc`,
     `certifyRuntime` on the ELF's bytes; `prog`, `call`, `hroot`, `hacct`, the transaction
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flags, the deployment (the registry's program owns its accounts), the runtime's
@@ -317,6 +317,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     {out : CompiledElf} (rc : RuntimeCertificate env.features out.elf)
     (hvas : (Svm.SerializeCfg.ofFeatures env.features).vasAdjust = false)
     (h : compileToElf (regProgram root) = .ok out) {B : Nat} (hB : stepBound out.prog = some B)
+    (hframe : frameWords (regProgram root) = 0)
     {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kr kp : Svm.Pubkey}
     {aa ra pa : Svm.Account}
     (prog : t.programKey? instr = some pk) (call : RegCall t instr ka kr kp aa ra pa)
@@ -432,7 +433,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
   have hnt : res ≠ .typeError := by rcases hvm with e | e <;> rw [e] <;> nofun
   have hexit : outcomeExitCode res = .ok := by rcases hvm with e | e <;> rw [e] <;> rfl
   -- The deployed program runs as the function evaluates.
-  have hfuel : cellFuel regSg (regPre root) [] 6 regProg * 32767 < 2 ^ 63 := by
+  have hfuel : (cellFuel regSg (regPre root) [] 6 regProg + 1) * 32767 < 2 ^ 63 := by
     have e : cellFuel regSg (regPre root) [] 6 regProg =
         cellFuel regSg (regPre ⟨0, 0, 0, 0⟩) [] 6 regProg := rfl
     rw [e]
@@ -443,14 +444,17 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     rw [Int64.toInt_ofInt, Int.bmod_eq_of_le (by simp [Int64.size]) (by simp [Int64.size]; omega)]
   have hcu0 : st0.cu = Int64.ofInt ((cu - Svm.heapCost env.heapSize : Nat) : Int) := by
     rw [hst0]; rfl
-  have hcap : cellFuel regSg (regPre root) [] 6 regProg * out.prog.numSlots < 2 ^ 63 :=
+  have hcap : (cellFuel regSg (regPre root) [] 6 regProg + 1) * out.prog.numSlots < 2 ^ 63 :=
     Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ (compileToElf_numSlots h)) hfuel
+  have hav : ∀ k, AccessOk k res := fun k e => by
+    rcases hvm with e' | e' <;> rw [e'] at e <;> cases e
   obtain ⟨o', hrunE, hmatch, hlo⟩ := compileToElf_start_stepBound _ out h B hB _ hcap st0.mem
-    (fun _ => some .erased) res hres hno hnt st0 (by rw [hp, hst0]; rfl) (by rw [hst0]; rfl)
-    (by rw [hst0]; simp [MainnetBench.scenarioVm]) (by rw [hst0]; rfl) rfl
+    (fun _ => some .erased) res hres hno hnt (hav _) st0 (by rw [hp, hst0]; rfl) (by rw [hst0]; rfl)
+    (by rw [hst0]; simp [MainnetBench.scenarioVm]) (by rw [hst0]; rfl)
+    (by rw [hframe]; exact frameReady_zero st0) (by rw [hframe]; rfl)
     (by rw [hcu0, hc]; omega) B (Nat.le_refl _)
   rw [hexit, hp] at hrunE
-  rw [hexit] at hmatch
+  rw [hexit, hframe] at hmatch
   have hle := Weth.runFuel_cu_le rc.prog B st0
   rw [hrunE] at hle
   simp only [StepOutcome.cu] at hle
@@ -482,6 +486,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     simp only at hrun
     rw [hrun] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
+    rw [frameMask_zero] at hmo
     rw [exec code t r0 (by rw [hmo, hin]) (fun e => absurd e hc0), ite_eq_right hc0]
   have pass : ∀ s, s = true → keyAddr kr = root →
       preFail st0.mem 0x400000000 (regPre root) = regFail root s kr →
@@ -497,6 +502,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     obtain ⟨m', hm', hcl, e⟩ := hrun
     rw [e] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
+    rw [frameMask_zero] at hmo
     rw [← hmo] at hm' hcl
     have sz : o'.mem.input.data.size = sr.buffer.size := hm'.inSize
     have c0 : regLayout.cellOff 0 = rootRecOff + 88 := rfl
@@ -627,6 +633,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     obtain ⟨m', hm', e⟩ := hrun
     rw [e] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
+    rw [frameMask_zero] at hmo
     rw [← hmo] at hm'
     rw [exec rejectCode t r0 hm'.inSize (fun e => absurd e (by decide)), ite_eq_right (by decide)]
 

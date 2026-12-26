@@ -82,6 +82,9 @@ def compileCmd (name : String) (p : Prog) (addr : Addr) (path : String) : IO UIn
   match compileToElf (p.fn addr) with
   | .error e => throw <| IO.userError s!"compileToElf {name}: {repr e}"
   | .ok out =>
+    -- `hframe` of `cell_bpfExecute` and `register_bpfExecute`.
+    unless frameWords (p.fn addr) == 0 do
+      throw <| IO.userError s!"{name}: the compiler keeps {frameWords (p.fn addr)} words in the stack frame"
     IO.FS.writeBinFile path out.elf
     let bound := match stepBound out.prog with
       | some b => s!"{b}"
