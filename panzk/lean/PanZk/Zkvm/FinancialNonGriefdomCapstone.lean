@@ -3,6 +3,7 @@ import Dsig.Tactics.KernelDecide
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 import PanZk.Zkvm.SolanaSquaredBook.NotesOut
+import PanZk.Zkvm.SolanaSquaredBook.StepRightsBook
 import PanZk.Zkvm.RightsOnLedger
 import PanZk.Zkvm.DarkLadderVenue
 import PanZk.Zkvm.ScoringDealer
@@ -35,9 +36,9 @@ other two circuits.
 
 **What is not so.**
 
-* `settled_ledgers_owe_no_rights`: a state that the step book commits to (`Good`) has no account below nothing in anything, so no right circulates in it. `Beneath` is `Under` with accounts that owe rights. The vault takes such a
-  root; the step book as it is settles none.
-* A record has room for lamports and one other asset (`portW`). So a venue owes one kind of right in it, and a pool holds one.
+* `settled_ledgers_owe_no_rights` concerns ordinary `portW` balances only. Live step batches carry signed balances in separate VK commitments, one per holder and asset.
+  `StepRightsBook.step_owing_port_conserves_non_home_and_nets_home_rights_to_zero` proves their conservation alongside the ordinary ports. The frozen
+  `rightsIn` decoder below still reads the single-asset record and does not open those cells.
 * `tooth_small_orders_pay_no_fee`: `dispersionFee` rounds down, so an order cut small enough pays nothing. What can be got out of the dealer does not depend on the fee.
 * `tooth_two_kinds_have_one_id`: an id is 63 bits of a hash, and two kinds of one venue have the same. So a redemption asks that the kind is the one the id was opened with.
 * The circuits of the ladder and the dealer say nothing of who is paid, and the ladder's digest is of its prices and not of its cursor. `LadderCheck` puts the statement and the state beside the circuit; the circuit alone does not bind them.
@@ -836,7 +837,7 @@ theorem market_rates_covered {Ω : Type} {K q : Nat} (B : PartitionMarket.Basis 
 
 /-! ### What fails without each of these -/
 
-/-- **A state that the step book commits to has no right out**: its accounts have no less than nothing of anything, a venue among them, so where the venue alone issues a right nobody has any. -/
+/-- **The ordinary port of a step account has no right out**: its accounts have no less than nothing of anything, a venue among them, so where the venue alone issues a right nobody has any. -/
 theorem settled_ledgers_owe_no_rights {s : L2State} (g : Book.Good s) {home : Key} {w : VkAccount} (at_ : SolanaSquared.get home s.accounts = some (.vk w)) {a : Asset} (sole : Sole s.accounts home a) : bearerCirculating home s.accounts a = 0 := by
   have c := circulating_nonneg sole.1
   have : GoodAcc (.vk w) := g.ledger.accounts _ (mem_key_of_get at_)
