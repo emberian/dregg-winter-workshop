@@ -102,7 +102,7 @@ export function Clearing(p: { chain: Chain; kind: string; address?: string }) {
   return <ErrorBoundary fallback={<p role="alert">The node’s clearing data could not be read.</p>}>
     <Show when={p.address} fallback={<>
       <nav class="crumbs"><a href="#/markets">Markets</a></nav>
-      <h1>{root() ? "Combinatorial orders" : KINDS[p.kind as Kind].many}</h1>
+      <h1>{root() ? "RootBook" : KINDS[p.kind as Kind].many}</h1>
       <Show when={dir.read()} fallback={<p role="status">Reading markets…</p>}>
         <Show when={!dir.silent().includes("the markets")} fallback={<Incomplete chain={p.chain} />}>
           <Show when={root() && (all()?.rootBook?.queueIndicative ?? all()?.rootBook?.indicative) && all()?.rootBook} fallback={<p role="status">Inactive on this network.</p>}>
