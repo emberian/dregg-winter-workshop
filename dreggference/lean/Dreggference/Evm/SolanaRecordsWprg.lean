@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.WhirOrderGate
+import Dreggference.Evm.ShieldedIntentOnboarding
+import PanZk.Solana.Account
 import Dreggference.Evm.Erc8551Screen
 import Dreggference.Evm.KeccakSlabVerifier
 import PanZk.Solana.Blake3Slab
@@ -14,11 +15,11 @@ whose public words are those that `WhirOrderGate` hashes: the statement
 `keccak256("DRGXC/RECORDS/v1" ‖ program ‖ genesis ‖ seq ‖ root ‖ anchorDigest)`, the program, the
 genesis hash, `seq`, `root`, the L1-authorized `anchorDigest`, and the verdict.
 
-**Unbounded batches under one immutable verifying key.** Unlike a circuit that bakes fixed batch
+**Successive batches under one immutable verifying key.** Unlike a circuit that bakes fixed batch
 hashes into its verifying key, `RecordsConfig` fixes only `(program, genesis, minSlot)` and binds
 the per-batch `anchorDigest` through public words `17..20`. On Ethereum, `WhirOrderGate` verifies
-that `anchorDigest ≠ 0` was registered by `p.anchorAuthority` (`setAnchor`), so ONE deployed gate
-and ONE immutable `vkDigest cfg` settles unbounded sequences `seq = 1, 2, 3, ...`.
+that `anchorDigest ≠ 0` was registered by `p.anchorAuthority` (`setAnchor`). One deployed gate
+can reuse `vkDigest cfg` for successive batches with `cfg.minSlot ≤ seq < 2^63`.
 
 **What a trace with verdict 1 says.** `(seq, root)` and the private `bankHash` hash, by one keyed
 BLAKE3 compression under a key made of `program` and `genesis`, to the public non-zero `anchorDigest`
@@ -232,7 +233,7 @@ theorem batchAnchorDigest_lt (program genesis seq root bankHash : Nat) :
 /-- Domain parameters baked into the immutable `V_solana_records_wprg` verifying key.
 Per-batch `anchorDigest` values are bound dynamically via public statement words (`17..20`) and
 authorized on-chain by `WhirOrderGate.Params.anchorAuthority`, so ONE immutable `vkDigest cfg`
-settles unbounded sequences `seq = 1, 2, 3, ...`. -/
+serves every `cfg.minSlot ≤ seq < 2^63`. -/
 structure RecordsConfig where
   program : Nat
   genesis : Nat
@@ -963,6 +964,7 @@ theorem recordsCheckW_sound (w : Nat → BitVec 64) {cfg : RecordsConfig} {progr
       pub.root.vals w = digestWords root →
       pub.anchor.vals w = digestWords anchor →
       RecordsStatementOk cfg program genesis seq root anchor ∧
+        natOfDigestWords (pub.root.w0.val w) (pub.root.w1.val w) (pub.root.w2.val w) (pub.root.w3.val w) = root ∧
         natOfDigestWords (bhW.w0.val w) (bhW.w1.val w) (bhW.w2.val w) (bhW.w3.val w) < 2 ^ 256 ∧
         batchAnchorDigest cfg.program cfg.genesis seq root
           (natOfDigestWords (bhW.w0.val w) (bhW.w1.val w) (bhW.w2.val w) (bhW.w3.val w)) = anchor) := by
@@ -1079,6 +1081,9 @@ theorem recordsCheckW_sound (w : Nat → BitVec 64) {cfg : RecordsConfig} {progr
   have hbhLt : bh < 2 ^ 256 := natOfDigestWords_lt _ _ _ _
   have hbhDig : digestWords bh = bhW.vals w := digestWords_natOfDigestWords _ _ _ _
   have hbhNz : bh ≠ 0 := fun e => hBankNzW (by rw [← hbhDig, e]; decide)
+  have rootEq : natOfDigestWords (pub.root.w0.val w) (pub.root.w1.val w)
+      (pub.root.w2.val w) (pub.root.w3.val w) = root :=
+    digestWords_inj (natOfDigestWords_lt _ _ _ _) hr ((digestWords_natOfDigestWords _ _ _ _).trans hRt)
   -- Extract each word equality from `hRt` and `hbhDig`
   have hRtW : pub.root.w0.val w = u256Limb root 0 ∧ pub.root.w1.val w = u256Limb root 1 ∧
       pub.root.w2.val w = u256Limb root 2 ∧ pub.root.w3.val w = u256Limb root 3 := by
@@ -1166,7 +1171,16 @@ theorem recordsCheckW_sound (w : Nat → BitVec 64) {cfg : RecordsConfig} {progr
   have hAnchorEq : batchAnchorDigest cfg.program cfg.genesis seq root bh = anchor :=
     digestWords_inj (batchAnchorDigest_lt _ _ _ _ _) ha (hPackOut.symm.trans (hAncEqW.trans hAn))
   exact ⟨⟨hProgEq, hGenEq, hSeqMin, hSeqLt63, hRootNz, hRootEmp, hStmtNz, hAncNz,
-    ⟨bh, hbhLt, hbhNz, hAnchorEq⟩⟩, hbhLt, hAnchorEq⟩
+    ⟨bh, hbhLt, hbhNz, hAnchorEq⟩⟩, rootEq, hbhLt, hAnchorEq⟩
+
+/-- The records root decoded from the public input words of the trace. -/
+def recordsRootOf (w : Nat → BitVec 64) : Nat := natOfDigestWords (w 13) (w 14) (w 15) (w 16)
+
+theorem solanaRecordsProg_root (cfg : RecordsConfig) :
+    ((solanaRecordsProg cfg).run SlabSt.empty).1.1.root = ⟨⟨13⟩, ⟨14⟩, ⟨15⟩, ⟨16⟩⟩ := by
+  unfold solanaRecordsProg
+  simp only [SlabM.run_bind, SlabM.run_pure]
+  rfl
 
 /-- The bank hash that a trace holds in its four private words (`21..24`). -/
 def bankHashOf (w : Nat → BitVec 64) : Nat := natOfDigestWords (w 21) (w 22) (w 23) (w 24)
@@ -1178,14 +1192,15 @@ theorem solanaRecordsProg_bank (cfg : RecordsConfig) :
   rfl
 
 /-- **What a trace with verdict `1#64` says**: every claim of `RecordsStatementOk`, and that the
-bank hash in the trace's own private words opens the public `anchorDigest`, with the public `seq` and `root`. -/
+public words decode to the exact `root`. The bank hash in the trace's private words
+opens the public `anchorDigest` with the same `seq` and `root`. -/
 theorem solanaRecordsCircuit_opens {cfg : RecordsConfig} {program genesis seq root anchor : Nat}
     (hp : program < 2 ^ 256) (hg : genesis < 2 ^ 256) (hs : seq < 2 ^ 64) (hr : root < 2 ^ 256)
     (ha : anchor < 2 ^ 256) {w : Nat → BitVec 64}
     (h : (solanaRecordsCircuit cfg).Sat
       (digestWords (configStatement cfg seq root anchor) ++ digestWords program ++ digestWords genesis ++
        [BitVec.ofNat 64 seq] ++ digestWords root ++ digestWords anchor ++ [1#64]) w) :
-    RecordsStatementOk cfg program genesis seq root anchor ∧ bankHashOf w < 2 ^ 256 ∧
+    RecordsStatementOk cfg program genesis seq root anchor ∧ recordsRootOf w = root ∧ bankHashOf w < 2 ^ 256 ∧
       batchAnchorDigest cfg.program cfg.genesis seq root (bankHashOf w) = anchor := by
   obtain ⟨hio, hand, hmul, -⟩ := (sat_iff_pubIo _ _ w).1 h
   have hrows : ((solanaRecordsProg cfg).run SlabSt.empty).2.RowsSat w :=
@@ -1220,6 +1235,7 @@ theorem solanaRecordsCircuit_opens {cfg : RecordsConfig} {program genesis seq ro
       res.1.root.vals w = digestWords root →
       res.1.anchor.vals w = digestWords anchor →
       RecordsStatementOk cfg program genesis seq root anchor ∧
+        natOfDigestWords (res.1.root.w0.val w) (res.1.root.w1.val w) (res.1.root.w2.val w) (res.1.root.w3.val w) = root ∧
         natOfDigestWords (res.2.1.w0.val w) (res.2.1.w1.val w) (res.2.1.w2.val w) (res.2.1.w3.val w) < 2 ^ 256 ∧
         batchAnchorDigest cfg.program cfg.genesis seq root
           (natOfDigestWords (res.2.1.w0.val w) (res.2.1.w1.val w) (res.2.1.w2.val w) (res.2.1.w3.val w)) = anchor) := by
@@ -1232,7 +1248,7 @@ theorem solanaRecordsCircuit_opens {cfg : RecordsConfig} {program genesis seq ro
   have out := hsound.hold SlabSt.empty
   rw [← hq] at out
   have out := out hrows hv1 hstmt.symm hprog.symm hgen.symm hseqW hroot.symm hanc.symm
-  rw [hq, solanaRecordsProg_bank cfg] at out
+  rw [hq, solanaRecordsProg_root cfg, solanaRecordsProg_bank cfg] at out
   exact out
 
 theorem solanaRecordsCircuit_sound {cfg : RecordsConfig} {program genesis seq root anchor : Nat}
@@ -1251,8 +1267,8 @@ def Blake3Collides (key : Blake3.W8) (m₁ : Blake3.W16) (t₁ : Nat) (m₂ : Bl
     Blake3.first8 (Blake3.compress key m₁ t₁ 64 batchCompressFlags) =
     Blake3.first8 (Blake3.compress key m₂ t₂ 64 batchCompressFlags)
 
-/-- An unbounded-sequence Solana batch `(seq, root, bankHash)` whose anchor digest may be registered
-on Ethereum via `WhirOrderGate.setAnchor`. -/
+/-- A Solana batch `(seq, root, bankHash)` with a 64-bit sequence number.
+Its anchor digest may be registered on Ethereum via `WhirOrderGate.setAnchor`. -/
 structure AnchoredBatch where
   seq : Nat
   root : Nat
@@ -1303,7 +1319,7 @@ authorized anchor digest**, in its public words and its four private words (`ban
          [BitVec.ofNat 64 seq] ++ digestWords madeRoot ++ digestWords anchor ++ [1#64]) w →
       SecondOpening cfg batches seq madeRoot (bankHashOf w) := by
   intro cfg B batches hAnc seq madeRoot anchor hs hr ha hB hNotIn w hSat
-  obtain ⟨-, hlt, heq⟩ := solanaRecordsCircuit_opens cfg.small.1 cfg.small.2.1 hs hr ha hSat
+  obtain ⟨-, -, hlt, heq⟩ := solanaRecordsCircuit_opens cfg.small.1 cfg.small.2.1 hs hr ha hSat
   rcases records_member_or_second_opening hAnc hs hr hlt hB heq with ⟨b, hbIn, hSeq, hRt⟩ | hCol
   · rcases hNotIn b hbIn with hNeS | hNeR
     · exact absurd hSeq hNeS
@@ -1319,7 +1335,7 @@ theorem madeRoot_unsat {cfg : RecordsConfig} {B : Nat → Prop} {batches : List 
     ¬ (solanaRecordsCircuit cfg).Sat (recordsPublicWords cfg seq madeRoot anchor 1#64) w := fun sat =>
   hard _ (natOfDigestWords_lt _ _ _ _) (tooth_madeRoot_second_opening hAnc hs hr ha hB out w sat)
 
-/-- Sample configuration and unbounded batch sequence (`seq = 1..5`) settled under ONE immutable VK. -/
+/-- Sample configuration and batch sequence (`seq = 1..5`) settled under ONE immutable VK. -/
 def sampleHonestRoot : Nat := 0xdeadbeef12345678
 def sampleHonestBank : Nat := 0xabcdef0123456789
 def sampleMadeRoot : Nat := 0xbadf00d0deadbeef
@@ -1466,51 +1482,233 @@ theorem sat_of_traceCheck {cfg : RecordsConfig} {seq root anchor bankHash : Nat}
 def recordLeaf (record : List UInt8) : Nat :=
   keccakNat ("JSP2REV1/ACCOUNT/v1".toUTF8.toList ++ record)
 
-/-- **What whoever authorizes an anchor digest should have checked of its batch.**
-* `stmtOk`: what a trace says (`batchAnchorDigest cfg.program cfg.genesis seq root bankHash = anchor`).
-* `slotFinalized`: a receipt of slot `seq` that `Solana.SlotReceipt.receive` takes, whose bank hash
-  opens `anchor`.
-* `recordsBound`: `root` is of a tree over `records`. -/
-structure FinalizedRecords (cfg : RecordsConfig) (p : Params) (seq root anchor : Nat) : Prop where
-  stmtOk : RecordsStatementOk cfg p.program p.genesis seq root anchor
-  slotFinalized :
-    ∃ (h : Solana.SlotReceipt.Held) (r : Solana.SlotReceipt.SlotReceipt)
-      (st : Solana.SlotReceipt.Statement) (s : PanZk.Solana.BankOpen.Shape) (wb : Nat → BitVec 64),
-      st.target.slot = seq ∧
-      batchAnchorDigest cfg.program cfg.genesis seq root st.target.bank = anchor ∧
-      Solana.Votor.receive (Solana.AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target ∧
-      Solana.Root.Chain (Solana.Step.parentState wb) [Solana.OpenStep.blockOf wb s] (Solana.OpenStep.childState wb s) ∧
-      (Solana.OpenStep.childState wb s).hash = PanZk.Passkey.beBytes 32 st.target.bank ∧
-      PanZk.Solana.Poh.Gives .alpenglow h.parentLast st.poh (Solana.OpenStep.blockOf wb s).last
-        (Solana.OpenStep.blockOf wb s).signatures
-  recordsBound :
-    ∃ (records : List (List UInt8)),
-      0 < records.length ∧ records.length ≤ 2 ^ depth ∧
-      ∀ (i : Nat) (rec : List UInt8), records[i]? = some rec →
-        ∃ sibs : List Nat, sibs.length = depth ∧ climbs (recordLeaf rec) i sibs = root
+/-- A selected live outcome account. Its 101 data bytes are the bytes after
+the program, genesis and account address in the escrow's record. -/
+structure SlotRecord where
+  address : Vector UInt8 32
+  lamports : UInt64
+  data : Vector UInt8 101
 
-/-- A received slot whose bank hash opens `anchor`, with a tree of records under `root`, is `FinalizedRecords`. -/
+def SlotRecord.bytes (p : Params) (a : SlotRecord) : List UInt8 :=
+  word p.program ++ word p.genesis ++ a.address.toList ++ a.data.toList
+
+/-- The SIMD-0215 post-image uses the same address and data as the gate leaf.
+Its owner must be the configured program and the account must be non-executable. -/
+def SlotRecord.bankRoot (p : Params) (a : SlotRecord) : Solana.Root.Root :=
+  Solana.Root.rootOf (image a.address.toList ⟨a.lamports, a.data.toList, false, word p.program⟩)
+
+/-- The outcome accounts selected for a batch need not exhaust the slot's changes.
+Each one must open a changed live image in this particular bank step. -/
+structure SlotRecord.InBank (p : Params) (block : Solana.Root.Block) (a : SlotRecord) : Prop where
+  live : 0 < a.lamports.toNat
+  outcome : a.data.toList.take 8 = "JSP2REV1".toUTF8.toList
+  post : a.bankRoot p ∈ block.delta.post
+
+open Dreggference.Evm.ShieldedIntentOnboarding (above)
+
+/-- The gate's fixed-depth tree pads vacant leaves with zero. -/
+def slotLeaves (p : Params) (records : List SlotRecord) (i : Nat) : Nat :=
+  (records[i]?).elim 0 fun a => recordLeaf (a.bytes p)
+
+/-- Siblings come from the same tree at every height. -/
+def slotSiblings (leaves : Nat → Nat) : Nat → Nat → Nat → List Nat
+  | 0, _, _ => []
+  | n + 1, k, i =>
+    above leaves k (if i % 2 = 1 then 2 * (i / 2) else 2 * (i / 2) + 1) ::
+      slotSiblings leaves n (k + 1) (i / 2)
+
+theorem slotSiblings_climb (leaves : Nat → Nat) (n k i : Nat) :
+    (slotSiblings leaves n k i).length = n ∧
+    climbs (above leaves k i) i (slotSiblings leaves n k i) =
+      above leaves (k + n) (i / 2 ^ n) := by
+  induction n generalizing k i with
+  | zero => simp [slotSiblings, climbs]
+  | succ n ih =>
+    obtain ⟨len, path⟩ := ih (k + 1) (i / 2)
+    rw [WhirOrderGate.half_pow, show k + 1 + n = k + (n + 1) by omega] at path
+    rw [slotSiblings, List.length_cons, len, climbs, ← path]
+    refine ⟨rfl, ?_⟩
+    rw [above]
+    split
+    · rw [show 2 * (i / 2) + 1 = i by omega]
+    · rw [show 2 * (i / 2) = i by omega]
+
+/-- What the authorizer checks in addition to the WPRG statement. The receiver,
+the certificate, the bank trace and the post-images are indexed by the same
+receipt and statement. Record bytes come from changed live accounts.
+The authority commits to one ordered tree over those distinct accounts. -/
+structure FinalizedRecords (cfg : RecordsConfig) (p : Params) (seq root anchor : Nat)
+    (h : Solana.SlotReceipt.Held) (r : Solana.SlotReceipt.SlotReceipt)
+    (st : Solana.SlotReceipt.Statement) (s : PanZk.Solana.BankOpen.Shape)
+    (wb : Nat → BitVec 64) (records : List SlotRecord) : Prop where
+  stmtOk : RecordsStatementOk cfg p.program p.genesis seq root anchor
+  received : Solana.SlotReceipt.receive h r = some st
+  slot : st.target.slot = seq
+  digest : batchAnchorDigest cfg.program cfg.genesis seq root st.target.bank = anchor
+  slotFinalized :
+    Solana.Votor.receive (Solana.AlpenglowBlock.runChecks r.opening) h.schedule [] r.cert ⟨st.target, 0⟩ = some st.target
+  shape : s.Ok
+  closed : s.reads = 0
+  trace : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo wb
+  chain : Solana.Root.Chain (Solana.Step.parentState wb) [Solana.OpenStep.blockOf wb s] (Solana.OpenStep.childState wb s)
+  bank : (Solana.OpenStep.childState wb s).hash = PanZk.Passkey.beBytes 32 st.target.bank
+  poh : PanZk.Solana.Poh.Gives .alpenglow h.parentLast st.poh (Solana.OpenStep.blockOf wb s).last
+    (Solana.OpenStep.blockOf wb s).signatures
+  size : 0 < records.length ∧ records.length ≤ 2 ^ depth
+  distinct : (records.map SlotRecord.address).Nodup
+  accounts : ∀ a ∈ records, a.InBank p (Solana.OpenStep.blockOf wb s)
+  tree : above (slotLeaves p records) depth 0 = root
+
+section
+variable {cfg : RecordsConfig} {p : Params} {seq root anchor : Nat}
+    {h : Solana.SlotReceipt.Held} {r : Solana.SlotReceipt.SlotReceipt}
+    {st : Solana.SlotReceipt.Statement} {s : PanZk.Solana.BankOpen.Shape}
+    {wb : Nat → BitVec 64} {records : List SlotRecord}
+
+/-- The finalized bank's signature count and last hash are those of the
+entries read from this receipt. Each selected leaf opens in that bank and
+has a path computed from the entire selected list. -/
+theorem FinalizedRecords.recordsBound
+    (f : FinalizedRecords cfg p seq root anchor h r st s wb records) :
+    ∃ read : List (PanZk.Solana.Poh.Entry × List Solana.SlotReceipt.Signed),
+      r.entries.mapM Solana.SlotReceipt.EntryRec.read = some read ∧
+      st.items = (read.flatMap (·.2)).flatMap Solana.SlotReceipt.Signed.items ∧
+      PanZk.Solana.Poh.Gives .alpenglow h.parentLast (read.map (·.1))
+        (Solana.OpenStep.blockOf wb s).last (Solana.OpenStep.blockOf wb s).signatures ∧
+      ∀ (i : Nat) (a : SlotRecord), records[i]? = some a →
+        a.InBank p (Solana.OpenStep.blockOf wb s) ∧ i < 2 ^ depth ∧
+        (slotSiblings (slotLeaves p records) depth 0 i).length = depth ∧
+        climbs (recordLeaf (a.bytes p)) i (slotSiblings (slotLeaves p records) depth 0 i) = root := by
+  obtain ⟨read, _, _, _, entries, poh, items, _⟩ := Solana.SlotReceipt.receive_some f.received
+  refine ⟨read, entries, items, poh ▸ f.poh, ?_⟩
+  intro i a atIndex
+  have bound := Nat.lt_of_lt_of_le (List.getElem?_eq_some_iff.mp atIndex).1 f.size.2
+  obtain ⟨len, path⟩ := slotSiblings_climb (slotLeaves p records) depth 0 i
+  have leaf : above (slotLeaves p records) 0 i = recordLeaf (a.bytes p) := by
+    rw [above, slotLeaves, atIndex]; rfl
+  rw [leaf, Nat.zero_add, Nat.div_eq_of_lt bound, f.tree] at path
+  exact ⟨f.accounts a (List.mem_of_getElem? atIndex), bound, len, path⟩
+
+open Dreggference.Evm.ShieldedIntentOnboarding (Clash climbs_tree pathBlocks treeBlocks) in
+/-- Conversely, an in-range path under the authorized root selects a record
+in that bank, unless an empty leaf was used or the indicated calls clash.
+Neither the proof path nor its siblings are assumed to be canonical. -/
+theorem FinalizedRecords.provedLeaf
+    (f : FinalizedRecords cfg p seq root anchor h r st s wb records)
+    {leaf i : Nat} {sibs : List Nat} (small : leaf < 2 ^ 256)
+    (bound : i < 2 ^ depth) (len : sibs.length = depth) (path : climbs leaf i sibs = root) :
+    (∃ a : SlotRecord, records[i]? = some a ∧ a.InBank p (Solana.OpenStep.blockOf wb s) ∧
+      leaf = recordLeaf (a.bytes p)) ∨ leaf = 0 ∨
+    Clash (pathBlocks leaf i sibs) (treeBlocks (slotLeaves p records) 0 sibs.length i) := by
+  have sizes : ∀ j, above (slotLeaves p records) 0 j < 2 ^ 256 := by
+    intro j
+    rw [above, slotLeaves]
+    cases records[j]? with
+    | none => exact Nat.pow_pos (by decide)
+    | some a => exact Jaune.U256.toNat_lt _
+  have rootAt : climbs leaf i sibs =
+      above (slotLeaves p records) (0 + sibs.length) (i / 2 ^ sibs.length) := by
+    rw [Nat.zero_add, len, Nat.div_eq_of_lt bound, f.tree, path]
+  rcases climbs_tree _ sibs 0 leaf i small sizes rootAt with eq | clash
+  · rw [above, slotLeaves] at eq
+    cases atIndex : records[i]? with
+    | none =>
+      rw [atIndex] at eq
+      exact .inr (.inl eq)
+    | some a =>
+      rw [atIndex] at eq
+      exact .inl ⟨a, rfl, f.accounts a (List.mem_of_getElem? atIndex), eq⟩
+  · exact .inr (.inr clash)
+
+/-- A receipt with unreadable entries cannot stand in for the recorded slot,
+even if all the fields of the supplied statement are left unchanged. -/
+#tooth tooth_unreadable_slot_records :
+    r.entries.mapM Solana.SlotReceipt.EntryRec.read = none →
+    ¬ FinalizedRecords cfg p seq root anchor h r st s wb records := by
+  intro bad f
+  obtain ⟨_, read, _⟩ := f.recordsBound
+  rw [bad] at read
+  cases read
+
+/-- Replacing a leaf by a record absent from this bank fails even if the
+authority supplies an entirely new tree and anchor for that list. -/
+#tooth tooth_foreign_record_rejected :
+    ∀ (i : Nat) (a : SlotRecord), records[i]? = some a → a.bankRoot p ∉ (Solana.OpenStep.blockOf wb s).delta.post →
+    ¬ FinalizedRecords cfg p seq root anchor h r st s wb records := by
+  intro i a found foreign f
+  exact foreign (f.accounts a (List.mem_of_getElem? found)).post
+
+/-- Receipt acceptance and the bank proof supply finality. The authority
+opens the selected records in that trace and recomputes one tree for them. -/
 theorem finalizedRecords_of_slotReceipt
-    {cfg : RecordsConfig} {p : Params} {seq root anchor : Nat}
     (hStmt : RecordsStatementOk cfg p.program p.genesis seq root anchor)
     (hE : Dsig.Bls12381.EndoG1)
-    {h : Solana.SlotReceipt.Held} {r : Solana.SlotReceipt.SlotReceipt}
-    {st : Solana.SlotReceipt.Statement}
     (hslot : st.target.slot = seq)
     (hdig : batchAnchorDigest cfg.program cfg.genesis seq root st.target.bank = anchor)
     (ok : Solana.SlotReceipt.receive h r = some st)
     (cert : Dsig.Sidecar.Bls.Received st.payload
       (Solana.Consensus.keyTable (Solana.Votor.ranks h.schedule) r.cert.notar.bits) st.signature)
-    {s : PanZk.Solana.BankOpen.Shape} (hs : s.Ok) (hr : s.reads = 0)
-    {wb : Nat → BitVec 64} (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo wb)
-    {records : List (List UInt8)}
+    (hs : s.Ok) (hr : s.reads = 0) (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo wb)
     (hpos : 0 < records.length) (hlen : records.length ≤ 2 ^ depth)
-    (htree : ∀ (i : Nat) (rec : List UInt8), records[i]? = some rec →
-      ∃ sibs : List Nat, sibs.length = depth ∧ climbs (recordLeaf rec) i sibs = root) :
-    FinalizedRecords cfg p seq root anchor := by
+    (hdistinct : (records.map SlotRecord.address).Nodup)
+    (hbankRecords : ∀ a ∈ records, a.InBank p (Solana.OpenStep.blockOf wb s))
+    (htree : above (slotLeaves p records) depth 0 = root) :
+    FinalizedRecords cfg p seq root anchor h r st s wb records := by
   obtain ⟨hvotor, _, hchain, hbank, hpoh⟩ :=
     Solana.SlotReceipt.receive_sound hE ok cert hs hr bank
-  exact ⟨hStmt, ⟨h, r, st, s, wb, hslot, hdig, hvotor, hchain, hbank, hpoh⟩, ⟨records, hpos, hlen, htree⟩⟩
+  exact ⟨hStmt, ok, hslot, hdig, hvotor, hs, hr, bank, hchain, hbank, hpoh,
+    ⟨hpos, hlen⟩, hdistinct, hbankRecords, htree⟩
+
+open Dreggference.Evm.ShieldedIntentOnboarding (Clash pathBlocks treeBlocks) in
+/-- Authorizing a path with both proofs in hand. The WPRG trace must contain
+the bank hash named by the received statement. Its root words and the gate's
+selected leaf then refer to the tree over that bank's opened accounts. -/
+theorem provedLeaf_of_verified_slot
+    {w : Nat → BitVec 64} (hsq : seq < 2 ^ 64) (hr : root < 2 ^ 256) (ha : anchor < 2 ^ 256)
+    (sat : (solanaRecordsCircuit cfg).Sat
+      (digestWords (configStatement cfg seq root anchor) ++ digestWords p.program ++ digestWords p.genesis ++
+       [BitVec.ofNat 64 seq] ++ digestWords root ++ digestWords anchor ++ [1#64]) w)
+    (pin : bankHashOf w = st.target.bank)
+    (hE : Dsig.Bls12381.EndoG1) (hslot : st.target.slot = seq)
+    (ok : Solana.SlotReceipt.receive h r = some st)
+    (cert : Dsig.Sidecar.Bls.Received st.payload
+      (Solana.Consensus.keyTable (Solana.Votor.ranks h.schedule) r.cert.notar.bits) st.signature)
+    (hs : s.Ok) (closed : s.reads = 0) (bank : (PanZk.Solana.BankOpen.stepCircuit s).Sat st.pubIo wb)
+    (hpos : 0 < records.length) (hlen : records.length ≤ 2 ^ depth)
+    (hdistinct : (records.map SlotRecord.address).Nodup)
+    (accounts : ∀ a ∈ records, a.InBank p (Solana.OpenStep.blockOf wb s))
+    (tree : above (slotLeaves p records) depth 0 = root)
+    {leaf i : Nat} {sibs : List Nat} (small : leaf < 2 ^ 256)
+    (bound : i < 2 ^ depth) (len : sibs.length = depth) (path : climbs leaf i sibs = root) :
+    recordsRootOf w = root ∧ FinalizedRecords cfg p seq root anchor h r st s wb records ∧
+    ((∃ a : SlotRecord, records[i]? = some a ∧ a.InBank p (Solana.OpenStep.blockOf wb s) ∧
+      leaf = recordLeaf (a.bytes p)) ∨ leaf = 0 ∨
+    Clash (pathBlocks leaf i sibs) (treeBlocks (slotLeaves p records) 0 sibs.length i)) := by
+  obtain ⟨stmt, decoded, _, digest⟩ :=
+    solanaRecordsCircuit_opens p.small.2.2.1 p.small.2.2.2.1 hsq hr ha sat
+  rw [pin] at digest
+  have finalized := finalizedRecords_of_slotReceipt stmt hE hslot digest ok cert hs closed bank
+    hpos hlen hdistinct accounts tree
+  exact ⟨decoded, finalized, finalized.provedLeaf small bound len path⟩
+
+/-- Reconcile the registered digests against the authority's receipt journal.
+The coverage check is on digests alone. Each digest must have a finalized
+receipt for the exact batch and bank hash in its journal row. -/
+theorem anchorsBackedBy_of_finalized {B : Nat → Prop}
+    (journal : List (Nat × AnchoredBatch))
+    (covered : ∀ a, B a → a ∈ journal.map Prod.fst)
+    (checked : ∀ x ∈ journal, ∃ (held : Solana.SlotReceipt.Held) (receipt : Solana.SlotReceipt.SlotReceipt)
+      (statement : Solana.SlotReceipt.Statement) (shape : PanZk.Solana.BankOpen.Shape)
+      (trace : Nat → BitVec 64) (accounts : List SlotRecord),
+      statement.target.bank = x.2.bankHash ∧
+      FinalizedRecords cfg p x.2.seq x.2.root x.1 held receipt statement shape trace accounts) :
+    AnchorsBackedBy cfg B (journal.map Prod.snd) := by
+  intro a registered
+  obtain ⟨x, mem, eq⟩ := List.mem_map.mp (covered a registered)
+  obtain ⟨_, _, _, _, _, _, bank, f⟩ := checked x mem
+  refine ⟨x.2, List.mem_map.mpr ⟨x, mem, rfl⟩, ?_⟩
+  rw [← bank, f.digest, eq]
+end
 
 #assert_std_axioms
   emptyRoot16_lt bswap64_invol natOfDigestWords_lt digestWords_natOfDigestWords digestWords_inj
@@ -1521,10 +1719,12 @@ theorem finalizedRecords_of_slotReceipt
   solanaRecordsCircuit_shape solanaRecordsCircuit_solvable_shape
   recordsPublicPairs_values recordsPublicPairs_indices
   recordsPublicPairs_eq_gate recordsStatementsRoot_eq_gate
-  solanaRecordsProg_bank solanaRecordsCircuit_opens solanaRecordsCircuit_sound
+  recordsCheckW_sound solanaRecordsProg_root solanaRecordsProg_bank solanaRecordsCircuit_opens solanaRecordsCircuit_sound
   records_member_or_second_opening tooth_madeRoot_second_opening madeRoot_unsat sat_of_traceCheck
   tooth_wprg_wrong_program_unsat tooth_wprg_wrong_genesis_unsat
   tooth_wprg_empty_root_unsat tooth_wprg_zero_seq_unsat tooth_wprg_zero_anchor_unsat
-  finalizedRecords_of_slotReceipt
+  slotSiblings_climb FinalizedRecords.recordsBound FinalizedRecords.provedLeaf
+  tooth_unreadable_slot_records tooth_foreign_record_rejected finalizedRecords_of_slotReceipt
+  provedLeaf_of_verified_slot anchorsBackedBy_of_finalized
 
 end Dreggference.Evm.SolanaRecordsWprg
