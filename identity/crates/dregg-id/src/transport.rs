@@ -272,6 +272,39 @@ struct DerivedSchedule {
     confirm_tag: [u8; CONFIRM_TAG_LEN],
 }
 
+impl Zeroize for DerivedSchedule {
+    fn zeroize(&mut self) {
+        self.c2s_key.zeroize();
+        self.s2c_key.zeroize();
+        self.c2s_iv.zeroize();
+        self.s2c_iv.zeroize();
+        self.confirm_tag.zeroize();
+    }
+}
+
+impl Drop for DerivedSchedule {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_schedule_wipes_both_directions_and_confirmation() {
+        assert!(core::mem::needs_drop::<DerivedSchedule>());
+        let mut schedule = derive_session_schedule(&[1; X448_LEN], &[2; 32], b"client", b"server");
+        schedule.zeroize();
+        assert_eq!(schedule.c2s_key, [0; 32]);
+        assert_eq!(schedule.s2c_key, [0; 32]);
+        assert_eq!(schedule.c2s_iv, [0; 12]);
+        assert_eq!(schedule.s2c_iv, [0; 12]);
+        assert_eq!(schedule.confirm_tag, [0; CONFIRM_TAG_LEN]);
+    }
+}
+
 fn derive_session_schedule(
     ss_x448: &[u8; X448_LEN],
     ss_pq: &[u8; 32],

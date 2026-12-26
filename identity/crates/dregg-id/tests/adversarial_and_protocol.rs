@@ -420,6 +420,14 @@ fn node_descriptor_and_epoch_directory_adversarial_tests() {
         .expect("diverse cohort");
     assert_eq!(total, 100_000 + 250_000 + 300_000 + 400_000);
 
+    for (second, expected) in [(1, Ok(u64::MAX)), (2, Err(IdError::BondOverflow))] {
+        let mut pair = vec![e1.clone(), e2.clone()];
+        pair[0].bonded_dregg = u64::MAX - 1;
+        pair[1].bonded_dregg = second;
+        let large = EpochDirectory::new(epoch, pair).unwrap();
+        assert_eq!(large.verify_cohort_diversity(&[id1, id2], ROLE_STREAM_WORKER, 2, 1, 1), expected);
+    }
+
     // Duplicate OperatorId rejected
     assert_eq!(
         dir.verify_cohort_diversity(&[id1, id1, id2, id3], ROLE_STREAM_WORKER, 4, 2, 2),

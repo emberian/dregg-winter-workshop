@@ -66,6 +66,8 @@ pub enum IdError {
     IoError,
     /// Stream reached EOF unexpectedly.
     UnexpectedEof,
+    /// The selected cohort's total bond exceeds u64.
+    BondOverflow,
 }
 
 impl fmt::Display for IdError {
@@ -85,6 +87,7 @@ impl fmt::Display for IdError {
             Self::UnbondedOperator => "operator has zero bonded stake",
             Self::DuplicateOperator => "duplicate operator ID",
             Self::MissingRequiredRole => "operator missing required role flags",
+            Self::BondOverflow => "cohort bond total exceeds u64",
             Self::InsufficientCohortSize => "cohort size below minimum threshold",
             Self::OperatorConcentrationExceeded => "operator concentration cap exceeded",
             Self::DomainConcentrationExceeded => {

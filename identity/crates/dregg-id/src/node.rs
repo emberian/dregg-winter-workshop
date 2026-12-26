@@ -609,7 +609,9 @@ impl EpochDirectory {
                 return Err(IdError::DomainConcentrationExceeded);
             }
 
-            total_bonded = total_bonded.saturating_add(entry.bonded_dregg);
+            total_bonded = total_bonded
+                .checked_add(entry.bonded_dregg)
+                .ok_or(IdError::BondOverflow)?;
         }
 
         Ok(total_bonded)
