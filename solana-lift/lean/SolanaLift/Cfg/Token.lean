@@ -327,9 +327,15 @@ def key (elf : ByteArray) (im : LoadedElf) (p : VerifiedProgram) : Except String
           text := (Array.range 12826).map fun i => readU64LE im.text (i*8)
           rodataVaddr := im.rodataVaddr, rodata := im.rodata, regions := rs}
 
-private def image (d : Run) : Cells := Id.run do
+-- Match the receiver before assembling aligned cells. Adjacent mappings
+-- may share a word but never a byte. Check offset arithmetic before narrowing.
+private def image (d : Run) : Except String Cells := do
   let mut cells : Cells := {}
+  let mut limit := 0
   for r in d.input do
+    unless limit ≤ r.off && r.off < 2^32 && r.off + r.data.size ≤ 2^32 do
+      throw "invalid SPL input mapping"
+    limit := r.off + r.data.size
     for i in [:r.data.size] do
       let a := input + (r.off+i).toUInt64
       let b := a &&& (ones-7)
@@ -363,13 +369,15 @@ def witness (k : Codec.Key) (im : LoadedElf) (p : VerifiedProgram) (d : Run) :
   unless readU64LE tail.data 8 == size.toUInt64 do throw "instruction length mismatch"
   let ix := tail.data.extract 16 (16+size)
   let mut state := #[(1 : UInt64),0,0,0,1,225,0,d.cu.toUInt64] ++ d.regs.extract 0 11
-  let mut cells := image d
+  let mut cells ← image d
   let mut memory := #[]
   let mut calls : Array Codec.Call := #[]
   let mut groups := k.regions.map fun r =>
     let width := (r.slbc.get! 8).toNat + 256*(r.slbc.get! 9).toNat
     Codec.Group.mk r.id width #[]
   let mut steps := 0
+  -- All registered paths have the same four levels. The entry selects
+  -- 1 or 2, which select among 3..6, and 7 returns to the loader.
   for _ in [:4] do
     let some id := k.regions.findIdx? (fun r => r.pc == state[5]!) | throw "unregistered successor"
     let (r,s) ← (region im p id).run {ws := state ++ #[ones,0],cells}
