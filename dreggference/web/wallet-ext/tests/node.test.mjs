@@ -111,3 +111,17 @@ test("a transaction is signed for the pinned network's own Solana, and never for
     await assert.rejects(sign("https://rpc.example", "solana:devnet"), /not for the Solana of the pinned network/);
   } finally { globalThis.fetch = fetched; }
 });
+
+test("an action that may have run is not one that was refused", async () => {
+  const { Node, Unanswered } = await import("../src/node.ts"), real = globalThis.fetch;
+  const says = async error => {
+    globalThis.fetch = async () => new Response(JSON.stringify({ error }), { status: 400, headers: { "content-type": "application/json" } });
+    return new Node("https://node.example").submit({ kind: "x" }).then(() => undefined, e => e);
+  };
+  try {
+    // Whoever takes this for a refusal signs another, and pays twice.
+    const open = await says("it may have run: the other producers have it as well. Look at the account before it is signed again. Here it is refused: signature");
+    assert.ok(open instanceof Unanswered); assert.match(open.message, /it may have run/);
+    const no = await says("the signature is of another slot"); assert.ok(no instanceof Error && !(no instanceof Unanswered));
+  } finally { globalThis.fetch = real; }
+});

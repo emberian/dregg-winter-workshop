@@ -15,6 +15,9 @@ export function baseUrl(text: unknown, what: string): string {
   return u.href.replace(/\/+$/, "");
 }
 
+/** What a node's answer begins with when it cannot say that the action came to nothing (`MAY_HAVE_RUN` in the node's sequencer.rs): another node may have it, or a batch that this one did not see. */
+const MAY_HAVE_RUN = "it may have run";
+
 /** Something that says nothing of the request itself: it was let through by nobody, or nobody knows what became of it. */
 export class Unanswered extends Error {}
 
@@ -26,7 +29,7 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
   } catch (e) { throw new Unanswered(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
   const v: unknown = await r.json().catch(() => undefined);
   if (!v || typeof v !== "object") throw new Unanswered(`${what} answered ${r.status} and nothing that can be read.`);
-  if (typeof (v as { error?: unknown }).error === "string" && (r.status === 429 || r.status >= 500)) throw new Unanswered(what + ": " + (v as { error: string }).error);
+  if (typeof (v as { error?: unknown }).error === "string" && (r.status === 429 || r.status >= 500 || (v as { error: string }).error.startsWith(MAY_HAVE_RUN))) throw new Unanswered(what + ": " + (v as { error: string }).error);
   return v as Record<string, unknown>;
 }
 

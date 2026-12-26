@@ -554,7 +554,8 @@ export class Ledger {
           break;
         } catch (e) {
           // What was signed is for one batch, and for the public account as it was.
-          if (tries === 4 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
+          // One that nobody knows the end of is not signed again: it would be paid twice.
+          if (e instanceof Unanswered || tries === 4 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
           await this.#after(node, slot);
         }
       }
