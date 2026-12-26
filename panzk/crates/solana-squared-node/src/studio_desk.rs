@@ -35,6 +35,8 @@ const LOCK: &str = ".lock";
 
 struct CachedBook {
     book: Arc<Book>,
+    /// Current public versions by piece number, distinct from the archive's history.
+    current: Arc<[Option<String>]>,
     listed: Vec<StudioPieceMeta>,
     showcase_json: Bytes,
     whole: Option<Bytes>,
@@ -81,17 +83,17 @@ struct StudioIndexFile {
 
 /// A piece as the book has it, or as a file of the archive does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredPiece {
+pub struct StoredPiece<C = Box<[u64; CANVAS_WORDS]>> {
     pub content_id: String,
     pub number: u64,
     pub process: [u8; 50],
     pub record: Record,
-    pub canvas: Box<[u64; CANVAS_WORDS]>,
+    pub canvas: C,
 }
 
-impl StoredPiece {
+impl<C: std::ops::Deref<Target = [u64; CANVAS_WORDS]>> StoredPiece<C> {
     /// The piece of these parts, under the name that they have.
-    pub fn new(number: u64, process: [u8; 50], record: Record, canvas: Box<[u64; CANVAS_WORDS]>) -> Self {
+    pub fn new(number: u64, process: [u8; 50], record: Record, canvas: C) -> Self {
         StoredPiece { content_id: content_id_of(&process, &record, &canvas), number, process, record, canvas }
     }
 
@@ -125,7 +127,9 @@ impl StoredPiece {
         b.extend_from_slice(sum.as_bytes());
         b
     }
+}
 
+impl StoredPiece {
     /// `None` unless the bytes are one piece's, whole. Its name is computed from them, and is not read.
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() != PIECE_BYTES {
@@ -151,9 +155,16 @@ impl StoredPiece {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ID_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The name of a piece, 64 hexadecimal digits: of its process, of every field of its record, and of its canvas. Two pieces that differ in any of
 /// them have two names, so a name can be kept for as long as anybody likes.
 pub fn content_id_of(process: &[u8; 50], record: &Record, canvas: &[u64; CANVAS_WORDS]) -> String {
+    #[cfg(test)]
+    ID_HASHES.set(ID_HASHES.get() + 1);
     let mut pixels = blake3::Hasher::new();
     for w in canvas.iter() {
         pixels.update(&w.to_le_bytes());
@@ -238,11 +249,35 @@ fn choose<'a>(all: &'a [StudioPieceMeta], id: &str) -> Option<&'a StudioPieceMet
     }
 }
 
-/// Every piece of a book.
+type BorrowedPiece<'a> = StoredPiece<&'a [u64; CANVAS_WORDS]>;
+
+/// A shared canvas, process and record pin every input of the content ID.
+/// Keep the previous book alive during comparison, even on a fork or rollback.
+fn version<'a>(book: &'a Book, i: usize, previous: Option<(&Book, &[Option<String>])>) -> Option<BorrowedPiece<'a>> {
+    let number = i as u64;
+    let (record, process, canvas) = (book.records.get(i)?, book.process(number)?, book.canvases.get(i)?);
+    let cached = previous.and_then(|(old, ids)| {
+        let id = ids.get(i)?.as_ref()?;
+        (std::ptr::eq(old.records.get(i)?, record)
+            && std::ptr::eq(old.process(number)?, process)
+            && std::ptr::eq(old.canvases.get(i)?, canvas)).then_some(id)
+    });
+    let content_id = cached.cloned().unwrap_or_else(|| content_id_of(process, record, canvas));
+    Some(StoredPiece { content_id, number, process: *process, record: *record, canvas: canvas.as_ref() })
+}
+
+fn shown_versions<'a>(book: &'a Book, previous: Option<(&Book, &[Option<String>])>) -> Vec<BorrowedPiece<'a>> {
+    book.records.iter().enumerate().filter(|(_, r)| r.shown).filter_map(|(i, _)| version(book, i, previous)).collect()
+}
+
+fn owned(p: BorrowedPiece<'_>) -> StoredPiece {
+    let StoredPiece { content_id, number, process, record, canvas } = p;
+    StoredPiece { content_id, number, process, record, canvas: Box::new(*canvas) }
+}
+
+/// Every piece of a book, with an owned copy of each picture.
 pub fn pieces_of_book(book: &Book) -> Vec<StoredPiece> {
-    (0..book.records.len())
-        .filter_map(|i| Some(StoredPiece::new(i as u64, *book.process(i as u64)?, *book.records.get(i)?, book.canvases.get(i)?.clone())))
-        .collect()
+    (0..book.records.len()).filter_map(|i| version(book, i, None)).map(owned).collect()
 }
 
 /// The piece of a book that `id` names, shown or not: whoever calls decides what to say of one that is not.
@@ -250,15 +285,24 @@ pub fn resolve_in_book(book: &Book, id: &str) -> Option<StoredPiece> {
     if !is_studio_id(id) {
         return None;
     }
-    let pieces = pieces_of_book(book);
-    let metas: Vec<StudioPieceMeta> = pieces.iter().map(StoredPiece::meta).collect();
+    if let Some(number) = number_of(id) {
+        return Some(owned(version(book, number as usize, None)?));
+    }
+    let metas: Vec<_> = (0..book.records.len()).filter_map(|i| version(book, i, None)).map(|p| p.meta()).collect();
     let hit = choose(&metas, id)?;
-    pieces.into_iter().find(|p| p.content_id == hit.content_id)
+    let i = hit.number as usize;
+    Some(StoredPiece {
+        content_id: hit.content_id.clone(),
+        number: hit.number,
+        process: *book.process(hit.number)?,
+        record: *book.records.get(i)?,
+        canvas: book.canvases.get(i)?.clone(),
+    })
 }
 
 /// The pieces of a book whose pictures are shown.
 pub fn showcase_of_book(book: &Book) -> Vec<StudioPieceMeta> {
-    pieces_of_book(book).into_iter().filter(|p| p.record.shown).map(|p| p.meta()).collect()
+    shown_versions(book, None).iter().map(StoredPiece::meta).collect()
 }
 
 /// The archive is one process's at a time: `<dir>/.lock`, which another waits for, held until this is dropped.
@@ -325,7 +369,7 @@ impl StudioStore {
     ///
     /// A piece that is not shown is left out, and one that an earlier version of this kept is taken out again. Nothing else is ever taken out:
     /// what the archive lists and these pieces do not have stays. A file that is not what its name says is written again from a piece that has it.
-    fn merge(&self, pieces: &[StoredPiece]) -> Result<Vec<StudioPieceMeta>, String> {
+    fn merge<C: std::ops::Deref<Target = [u64; CANVAS_WORDS]>>(&self, pieces: &[StoredPiece<C>]) -> Result<Vec<StudioPieceMeta>, String> {
         fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         let _held = Held::of(&self.dir)?;
         let before = self.try_index()?;
@@ -382,8 +426,12 @@ impl StudioStore {
 
     /// Keep every shown piece of a book, and say what the archive lists then: these, and what it had.
     pub fn sync_book(&self, book: &Book) -> Result<Vec<StudioPieceMeta>, String> {
+        self.sync_shown(&shown_versions(book, None))
+    }
+
+    fn sync_shown(&self, pieces: &[BorrowedPiece<'_>]) -> Result<Vec<StudioPieceMeta>, String> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.merge(&pieces_of_book(book))
+        self.merge(pieces)
     }
 
     /// Every version the archive lists, in the order they came.
@@ -426,22 +474,6 @@ fn public_showcase_of(all: &[StudioPieceMeta]) -> Vec<StudioPieceMeta> {
     last.into_iter().cloned().collect()
 }
 
-/// Find the shown piece matching `content_id` inside `book` without touching disk.
-fn shown_piece_in_book(book: &Book, content_id: &str) -> Option<StoredPiece> {
-    for i in 0..book.records.len() {
-        let record = *book.records.get(i)?;
-        if !record.shown {
-            continue;
-        }
-        let process = *book.process(i as u64)?;
-        let canvas = book.canvases.get(i)?;
-        if content_id_of(&process, &record, canvas) == content_id {
-            return Some(StoredPiece { content_id: content_id.to_owned(), number: i as u64, process, record, canvas: canvas.clone() });
-        }
-    }
-    None
-}
-
 impl Proofs {
     pub fn new(dir: PathBuf) -> Self {
         let studio_dir = dir.parent().map_or_else(|| dir.join("studio"), |p| p.join("studio"));
@@ -480,14 +512,20 @@ impl Proofs {
         if let Some(json) = self.cached_showcase(book) {
             return Ok(json);
         }
-        let listed = self.store.sync_book(book)?;
+        let previous = self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| (c.book.clone(), c.current.clone()));
+        let shown = shown_versions(book, previous.as_ref().map(|(b, ids)| (b.as_ref(), ids.as_ref())));
+        let listed = self.store.sync_shown(&shown)?;
+        let mut current = vec![None; book.records.len()];
+        for p in shown {
+            current[p.number as usize] = Some(p.content_id);
+        }
         let showcase = public_showcase_of(&listed);
         let showcase_json = Bytes::from(serde_json::json!({ "ok": showcase }).to_string().into_bytes());
         let live: HashSet<&str> = listed.iter().map(|m| m.content_id.as_str()).collect();
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut pieces_by_cid = guard.take().map(|c| c.pieces_by_cid).unwrap_or_default();
         pieces_by_cid.retain(|cid, _| live.contains(cid.as_str()));
-        *guard = Some(CachedBook { book: Arc::clone(book), listed, showcase_json: showcase_json.clone(), whole: None, pieces_by_cid });
+        *guard = Some(CachedBook { book: Arc::clone(book), current: current.into(), listed, showcase_json: showcase_json.clone(), whole: None, pieces_by_cid });
         Ok(showcase_json)
     }
 
@@ -522,7 +560,7 @@ impl Proofs {
             return Ok(None);
         }
         self.sync_book_arc(book)?;
-        let cid = {
+        let (cid, number) = {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cached) = guard.as_ref().filter(|c| Arc::ptr_eq(&c.book, book)) else {
                 return Ok(self.served_piece(id).map(Bytes::from));
@@ -533,13 +571,18 @@ impl Proofs {
             if let Some(b) = cached.pieces_by_cid.get(&hit.content_id) {
                 return Ok(Some(b.clone()));
             }
-            hit.content_id.clone()
+            (hit.content_id.clone(), hit.number)
         };
-        let piece = shown_piece_in_book(book, &cid).or_else(|| self.store.read_piece(&cid));
-        let Some(piece) = piece.filter(|p| p.record.shown) else {
+        // Historical versions may only be on disk. Always confirm the selected
+        // record is shown and has the requested ID before serving any bytes.
+        let current = usize::try_from(number).ok().and_then(|i| version(book, i, None));
+        let bytes = if let Some(piece) = current.filter(|p| p.record.shown && p.content_id == cid) {
+            Bytes::from(piece.to_bytes())
+        } else if let Some(piece) = self.store.read_piece(&cid) {
+            Bytes::from(piece.to_bytes())
+        } else {
             return Ok(None);
         };
-        let bytes = Bytes::from(piece.to_bytes());
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.as_mut().filter(|c| Arc::ptr_eq(&c.book, book)) {
             if cached.pieces_by_cid.len() >= MAX_CACHED_PIECES
@@ -867,9 +910,9 @@ mod tests {
         let process = [0x11u8.wrapping_add(number as u8); 50];
         let record = Record {
             kind,
-            art: [0x22u8.wrapping_add(number as u8); 50],
+            art: if shown { collection::digest(&collection::art::art_commit(&canvas)) } else { [0x22u8.wrapping_add(number as u8); 50] },
             traits: [0x33; 50],
-            cipher: [0x44u8.wrapping_add(number as u8); 50],
+            cipher: if shown { [0x44u8.wrapping_add(number as u8); 50] } else { collection::digest(&collection::art::cipher_commit(&canvas)) },
             content: [0x55; 50],
             shown,
             holder: [0x66; 50],
@@ -1258,5 +1301,43 @@ mod tests {
         let parsed3: serde_json::Value = serde_json::from_slice(&sc3).unwrap();
         assert_eq!(parsed3["ok"].as_array().unwrap().len(), 2);
         assert_eq!(proofs.sync_and_piece(&b2, "2").unwrap().unwrap().as_ref(), &shown2.to_bytes()[..]);
+    }
+
+    #[test]
+    fn studio_archive_borrows_images_and_repairs_shared_versions_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let proofs = Proofs::new(dir.path().join("pieces"));
+        let first = sample_piece(0, 0, true);
+        let hidden = sample_piece(1, 2, false);
+        let later = moved(&first);
+        let initial = book_of(&[first.clone(), hidden.clone()]);
+        let shared = Arc::new((*initial).clone());
+        let changed = book_of(&[later.clone(), hidden.clone()]);
+        let versions = shown_versions(&shared, None);
+        assert_eq!(versions.len(), 1);
+        assert!(std::ptr::eq(versions[0].canvas, initial.canvases[0].as_ref()));
+        assert_eq!(versions[0].to_bytes(), first.to_bytes());
+        assert_eq!(showcase_of_book(&initial), [first.meta()]);
+        ID_HASHES.set(0);
+        assert_eq!(resolve_in_book(&initial, "1").as_ref(), Some(&hidden));
+        assert_eq!(ID_HASHES.replace(0), 1);
+        assert_eq!(resolve_in_book(&initial, &first.content_id).as_ref(), Some(&first));
+        assert_eq!(ID_HASHES.get(), initial.records.len());
+
+        let start = proofs.sync_book_arc(&initial).unwrap();
+        let file = proofs.store.file_of(&first.content_id);
+        fs::write(&file, b"torn").unwrap();
+        assert!(proofs.store.resolve("0").is_none());
+        ID_HASHES.set(0);
+        assert_eq!(proofs.sync_book_arc(&shared).unwrap(), start);
+        assert_eq!(ID_HASHES.get(), 0, "a shared image was rehashed");
+        assert_eq!(fs::read(file).unwrap(), first.to_bytes());
+        let latest = proofs.sync_book_arc(&changed).unwrap();
+        assert_ne!(latest, start);
+        assert_eq!(proofs.sync_book_arc(&initial).unwrap(), latest);
+        assert_eq!(proofs.store.index(), [first.meta(), later.meta()]);
+        assert_eq!(proofs.sync_and_piece(&initial, "0").unwrap().unwrap().as_ref(), &later.to_bytes()[..]);
+        assert_eq!(proofs.sync_and_piece(&initial, &first.content_id).unwrap().unwrap().as_ref(), &first.to_bytes()[..]);
+        assert!(proofs.sync_and_piece(&initial, &hidden.content_id).unwrap().is_none());
     }
 }
