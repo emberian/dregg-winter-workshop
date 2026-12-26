@@ -476,6 +476,56 @@ mod records {
         Rec { layout, co, words }
     }
 
+    /// Every pointer is to the first record, in the target's order of parts, that has the port's values, and is written nowhere else: among
+    /// records of which many are equal, in a small part and a large one that pointers count the other way round, entered by several threads.
+    #[test]
+    fn a_pointer_is_to_the_first_record_of_its_values() {
+        let (small, large, lanes) = (6usize, 13usize, 11usize);
+        let layout =
+            Layout::new(&[("pa", lanes + 6 + 2), ("large", 7 + large), ("ha", lanes + 10), ("small", 6 + small + 1), ("pb", 6), ("hb", 8)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let target = LinkTarget::records(vec![
+            TargetPart { seg: id("small"), entry_vars: small, slot_vars: 6, columns: vec![0, 1 << (6 + small)] },
+            TargetPart { seg: id("large"), entry_vars: large, slot_vars: 7, columns: vec![64, 0] },
+        ]);
+        let port = |at: usize| LinkPort { en_word: at, addr_word: None, val_words: vec![at + 1, at + 2] };
+        let hosts = vec![
+            LinkHost { seg: id("ha"), lane_vars: lanes, stride_vars: 10, ptr_seg: id("pa"), ports: vec![port(0), port(3), port(6)] },
+            LinkHost { seg: id("hb"), lane_vars: 0, stride_vars: 8, ptr_seg: id("pb"), ports: vec![port(1)] },
+        ];
+        let co: PointerLinkCo = PointerLinkCo::new(&layout, target, hosts).unwrap();
+        let mut rng = XofRng::from_seed([77; 32]);
+        // About as many different records as there are entries, half of them few.
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| if rng.next_u64() & 1 == 0 { rng.next_u64() % 3 } else { rng.next_u64() % 200 }).collect();
+        let mut expected = words.clone();
+        let (w, first) = co.target.placement();
+        assert!(first[0] > first[1], "the larger part is placed first");
+        let mut entries = std::collections::HashMap::new();
+        for (part, from) in co.target.parts.iter().zip(first) {
+            let seg = &words[layout.word_range(part.seg)];
+            for j in 0..1 << part.entry_vars {
+                entries.entry([seg[part.word_of(0, j)], seg[part.word_of(1, j)]]).or_insert(from + j);
+            }
+        }
+        let (mut found, mut missed) = (0, 0);
+        for h in &co.hosts {
+            for lane in 0..1usize << h.lane_vars {
+                for (p, port) in h.ports.iter().enumerate() {
+                    let at = layout.word_range(h.seg).start + (lane << (h.stride_vars - 6));
+                    let entry = entries.get(&[words[at + port.val_words[0]], words[at + port.val_words[1]]]);
+                    let on = words[at + port.en_word] & 1 == 1;
+                    (found, missed) = (found + usize::from(on && entry.is_some()), missed + usize::from(on && entry.is_none()));
+                    let sigma = entry.filter(|_| on).copied().unwrap_or(0);
+                    assert!(sigma < 1 << w);
+                    expected[layout.word_range(h.ptr_seg).start + (lane << h.port_vars()) + p] = PointerLinkCo::<BinExt>::encode_pointer(co.widths(), sigma);
+                }
+            }
+        }
+        assert!(found > 1000 && missed > 100, "{found} found, {missed} not");
+        co.fill_pointers(&layout, &mut words);
+        assert!(words == expected);
+    }
+
     fn check_rec(r: &Rec, words: Vec<u64>) -> Result<(), String> {
         let mut t = BinTranscript::new(b"records");
         let mut p = SlabProver::commit(r.layout.clone(), words, TARGET, dsig_binfield::Destination::Offchain, b"", &mut t).unwrap();

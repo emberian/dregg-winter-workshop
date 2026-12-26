@@ -106,6 +106,7 @@
 //! is the paper's Theorem 5.5 and Lemma 4.2 restricted to lookups (no state link); the rows are
 //! Lean `Dsig.Piop.PointerLinkRows` (`mle_portRows`, `rows_lookup_rejects`, `rows_onehot_rejects`).
 
+mod records;
 mod shared;
 
 use std::collections::HashMap;
@@ -1571,43 +1572,51 @@ pub(crate) fn touched_pairs(mut touched: Vec<usize>) -> Vec<usize> {
 }
 
 /// Write every pointer word of `hosts` from the host and target words already in `words` (see
-/// [`PointerLinkCo::fill_pointers`]).
+/// [`PointerLinkCo::fill_pointers`]). No pointer segment is another's, a host's or the target's
+/// (`PointerLinkCo::check`), so they are written where they lie while the others are read.
 fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[usize], layout: &Layout, words: &mut [u64]) {
-    let (w, first) = t.placement();
-    let mut by_record: HashMap<Vec<u64>, usize> = HashMap::new();
-    if !t.indexed {
-        for (part, &f) in t.parts.iter().zip(&first).rev() {
-            let target = &words[layout.word_range(part.seg)];
-            for j in (0..1usize << part.entry_vars).rev() {
-                by_record.insert((0..part.columns.len()).map(|c| target[part.word_of(c, j)]).collect(), f + j);
-            }
-        }
+    let w = t.entry_vars();
+    let mut order: Vec<usize> = (0..hosts.len()).collect();
+    order.sort_by_key(|&k| layout.word_range(hosts[k].ptr_seg).start);
+    // The words before, between and after the pointer segments, each run with where it starts.
+    let mut kept: Vec<(usize, &[u64])> = Vec::with_capacity(hosts.len() + 1);
+    let mut pointers: Vec<(&LinkHost, &mut [u64])> = Vec::with_capacity(hosts.len());
+    let (mut rest, mut at) = (words, 0);
+    for k in order {
+        let own = layout.word_range(hosts[k].ptr_seg);
+        let (before, after) = rest.split_at_mut(own.start - at);
+        let (mine, after) = after.split_at_mut(own.len());
+        kept.push((at, before));
+        pointers.push((&hosts[k], mine));
+        (rest, at) = (after, own.end);
     }
-    for h in hosts {
-        let host_off = layout.word_range(h.seg).start;
-        let ptr_off = layout.word_range(h.ptr_seg).start;
+    kept.push((at, rest));
+    let read = |seg: SegId| {
+        let r = layout.word_range(seg);
+        let (from, run) = kept[kept.partition_point(|(from, _)| *from <= r.start) - 1];
+        &run[r.start - from..r.end - from]
+    };
+    let records = (!t.indexed).then(|| records::Records::new(t, read));
+    for (h, pointers) in pointers {
+        let table = read(h.seg);
         let lane_words = 1usize << (h.stride_vars - BIT_VARS);
-        let ptr_lane_words = 1usize << h.port_vars();
-        let np = h.ports.len();
-        // The host's pointer words, lane-major, read from its own words in parallel; the pointer
-        // segment is another segment, written after.
-        let table = &*words;
-        let ptrs = par::map_range(np << h.lane_vars, 256, |i| {
-            let (lane, port) = (i / np, &h.ports[i % np]);
-            let base = host_off + lane * lane_words;
-            let sigma = if table[base + port.en_word] & 1 == 0 {
-                0
-            } else if let Some(a) = port.addr_word {
-                table[base + a] as usize & ((1 << w) - 1)
-            } else {
-                let rec: Vec<u64> = port.val_words.iter().map(|&v| table[base + v]).collect();
-                by_record.get(&rec).copied().unwrap_or(0)
-            };
-            PointerLinkCo::<BinExt>::encode_pointer(widths, sigma)
+        let slots = 1usize << h.port_vars();
+        par::for_each_aligned_chunk_mut(pointers, slots, 256usize.div_ceil(h.ports.len()), |from, part| {
+            for (i, out) in part.chunks_exact_mut(slots).enumerate() {
+                let lane = &table[(from / slots + i) * lane_words..][..lane_words];
+                for (port, out) in h.ports.iter().zip(out) {
+                    let sigma = if lane[port.en_word] & 1 == 0 {
+                        0
+                    } else if let Some(a) = port.addr_word {
+                        lane[a] as usize & ((1 << w) - 1)
+                    } else {
+                        let values = port.val_words.iter().map(|&v| lane[v]);
+                        records.as_ref().and_then(|r| r.find(values)).unwrap_or(0)
+                    };
+                    *out = PointerLinkCo::<BinExt>::encode_pointer(widths, sigma);
+                }
+            }
         });
-        for (i, x) in ptrs.into_iter().enumerate() {
-            words[ptr_off + (i / np) * ptr_lane_words + i % np] = x;
-        }
     }
 }
 
