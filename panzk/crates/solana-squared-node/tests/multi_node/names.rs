@@ -199,3 +199,6 @@ fn a_name_is_found_and_paid_by_the_whole_directory() {
 fn a_name_is_found_and_paid_by_private_queries() {
     found_and_paid(true);
 }
+
+#[path = "names_v2.rs"]
+mod v2;

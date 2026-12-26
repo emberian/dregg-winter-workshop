@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Independent HTTP seats follow the same certified ledger from their own
+//! WALs. Disposable keys on a local network only.
+use super::super::*;
+use dsig_field::keccak::digest50_framed;
+use dsig_realcrypto::mlkem1024::MlKem1024DecapsKey;
+use oblivious_naming::silent_preonboard::*;
+use oblivious_naming::toprf::*;
+use oblivious_naming::vpir::*;
+use oblivious_naming::{
+    ledger,
+    living::{LivingPrincipalRecord, NameLocator},
+    remote::compact,
+    DirectoryRoot,
+};
+use pqtr_sched::{Commitment, Kind, Master, Slot, Tag};
+use solana_squared_node::book::custody;
+use solana_squared_node::names::v2::{
+    self as directory, registration_message, Approval, Gift, Hash, Lock, Op, Pins, Schedule, Setup,
+};
+use solana_squared_node::names_desk::v2::Share;
+use solana_squared_node::net::{spawn_daemon_with_local_names, Daemon};
+use std::fs;
+const SOL: u64 = 1_000_000_000;
+
+fn sig(sk: &SigningKey, msg: &[u8]) -> String {
+    hex::encode(sk.sign(msg).to_bytes())
+}
+fn pk(sk: &SigningKey) -> Hash {
+    sk.verifying_key().to_bytes()
+}
+type Owner = ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>;
+fn principal(n: u8) -> Owner {
+    Owner::from_seed(&ml_dsa::Seed::from([n; 32]))
+}
+fn owner_pin(sk: &Owner) -> Hash {
+    oblivious_naming::principal_pin(sk.verifying_key().encode().as_slice())
+}
+fn owner_sig(sk: &Owner, msg: &[u8], ctx: &[u8]) -> String {
+    let mut bytes = sk.verifying_key().encode().as_slice().to_vec();
+    bytes.extend_from_slice(sk.sign_deterministic(msg, ctx).unwrap().encode().as_slice());
+    hex::encode(bytes)
+}
+
+fn signing_key(seed: u8) -> ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65> {
+    ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::Seed::from([seed; 32]))
+}
+
+fn attest(seed: u8, ctx: &[u8], value: &[u8]) -> Vec<u8> {
+    let framed = dsig_realcrypto::mldsa65::format_message(value, ctx).unwrap();
+    signing_key(seed)
+        .sign_internal(&[&framed], &ml_dsa::B32::from([7; 32]))
+        .encode()
+        .to_vec()
+}
+
+struct Seats<'a> {
+    n: &'a Net,
+    servers: Vec<Daemon>,
+    mint: RateIssuer,
+    params: ToprfPublicParams,
+}
+impl Seats<'_> {
+    fn call(&self, i: usize, path: &str, body: Option<&[u8]>, status: u16) -> Vec<u8> {
+        let url = format!("http://{}/names/v2{path}", self.servers[i].addr);
+        let (code, res) = http(
+            if body.is_some() { "POST" } else { "GET" },
+            &url,
+            &[("Authorization", &self.n.bearer)],
+            body,
+        );
+        let mut raw = Vec::new();
+        res.into_reader().read_to_end(&mut raw).unwrap();
+        assert_eq!(
+            code,
+            status,
+            "{path}: {}",
+            String::from_utf8_lossy(&raw[..raw.len().min(256)])
+        );
+        raw
+    }
+    fn wait(&self) {
+        let next = self.n.still().0;
+        for s in &self.servers {
+            until("directory responder to replay certified batch", || {
+                let v = ask("GET", &format!("http://{}/state", s.addr), None).ok()?;
+                (num(&v["batches"]) == next).then_some(())
+            });
+        }
+    }
+    fn submit(&self, op: Op) {
+        let v = self
+            .n
+            .post("/names/v2/submit", &serde_json::to_value(op).unwrap())
+            .unwrap();
+        let seq = num(&v["seq"]);
+        until("directory operation on L1", || (self.n.see().seq > seq).then_some(()));
+        self.wait();
+    }
+    fn pins(&self) -> Pins {
+        let v: Value = serde_json::from_slice(&self.call(0, "", None, 200)).unwrap();
+        let v = &v["ok"];
+        let root = DirectoryRoot::from_bytes(&unhex(&v["root_hex"])).unwrap();
+        let chain = unhex(&v["letters_chain_hex"]).try_into().unwrap();
+        let digest = ledger::names(&root, &chain, num(&v["letters"]));
+        let state = ledger::state(
+            &digest,
+            &unhex(&v["studio_hex"]).try_into().unwrap(),
+            &unhex(&v["doors_hex"]).try_into().unwrap(),
+        );
+        let certified = self.n.shown(&key_of(&ledger::ACCOUNT));
+        assert_eq!(state, certified.account.as_vk().unwrap().commitment[..32]);
+        let meta = &v["v2"];
+        assert_eq!(unhex(&meta["preimage"]).len(), 397);
+        let scope = solana_squared_node::names::Names::scope(&self.n.inst);
+        assert_eq!(root.directory_scope, scope);
+        let pins = Pins::read(meta, &scope, &chain).unwrap();
+        assert_eq!(pins.committee, self.params.toprf_key_commit);
+        let mut wrong = meta.clone();
+        wrong["dirStateCommit"] = json!(hex::encode([0; 50]));
+        assert!(Pins::read(&wrong, &scope, &chain).is_err());
+        pins
+    }
+    fn keys(&self, pins: &Pins, locator: &NameLocator, id: u8) -> ToprfUnblindedKeys {
+        let (domain, input) = locator.toprf_scope_and_input().unwrap();
+        // Registration and lookup must agree across overlapping quorums.
+        let quorum = if id % 2 == 1 { [0, 2] } else { [1, 2] };
+        let ticket = self.mint.issue(self.params.epoch, &quorum, [id; 32]).unwrap();
+        let (req, client) =
+            ToprfClient::blind_deterministic(&self.params, &domain, &input, ticket, &[id + 40; 32]).unwrap();
+        let wire = req.to_bytes();
+        let path = |state| format!("/toprf/{}/{}", hex::encode(pins.committee), hex::encode(state));
+        let route = path(pins.directory);
+        if id == 1 {
+            // Expect a final status without sending any bytes of the body.
+            // Racing a large upload against an early refusal can yield EPIPE.
+            let addr = self.servers[0].addr;
+            for (auth, len, status) in [
+                (String::new(), wire.len(), 404),
+                (format!("Authorization: {}\r\n", self.n.bearer), MAX_REQUEST_BYTES + 1, 413),
+            ] {
+                let mut socket = TcpStream::connect(addr).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                write!(socket, "POST /names/v2{route} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Length: {len}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
+                let mut first = [0; 12];
+                socket.read_exact(&mut first).unwrap();
+                assert_eq!(&first, format!("HTTP/1.1 {status}").as_bytes());
+            }
+            self.call(0, &path([0; 50]), Some(&wire), 400);
+            let mut corrupt = wire.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            self.call(2, &route, Some(&corrupt), 400);
+            self.call(1, &route, Some(&wire), 400);
+        }
+        let mut shares = vec![];
+        for i in quorum {
+            let response = self.call(usize::from(i), &route, Some(&wire), 200);
+            let part = ToprfSeatShare::read_shares(&response).unwrap();
+            assert_eq!(part.len(), 1);
+            assert_eq!(part[0].seat_id, i);
+            println!("seat {i}, request {} B, response {} B", wire.len(), response.len());
+            shares.extend(part);
+        }
+        self.call(usize::from(quorum[0]), &route, Some(&wire), 400);
+        assert!(ToprfClient::unblind(&self.params, &client, &quorum, &shares[..1]).is_err());
+        ToprfClient::unblind(&self.params, &client, &quorum, &shares).unwrap()
+    }
+    fn read(&self, locator: &NameLocator, id: u8) -> LivingPrincipalRecord {
+        let pins = self.pins();
+        let scope = pins.root.directory_scope;
+        let descriptor = self.call(1, "/snapshot", None, 200);
+        let records = compact::read(&descriptor, &pins.descriptor, &pins.root, &pins.directory).unwrap();
+        let keys = self.keys(&pins, locator, id);
+        let path = format!("/ask/{}", hex::encode(pins.descriptor));
+        let (wire, q) = records.ask(&keys.name_key, &[id + 80; 32]).unwrap();
+        let response = self.call(2, &path, Some(&wire), 200);
+        let raw = q.finish(&response).unwrap().unwrap();
+        let (row, blob) = raw.split_at(COMPACT_RECORD_ROW_BYTES);
+        let header = CompactRecordHeaderRow::from_bytes(row).unwrap();
+        assert_eq!(header.name_key, keys.name_key);
+        if matches!(locator, NameLocator::WebAttested { .. }) {
+            assert!(!blob.is_empty(), "recover the sidecar through the third PIR table");
+        }
+        assert_eq!(VPIR_ACTIVE_PROBES, 4);
+        header.open_living(blob, &keys.k_enc, &scope).unwrap()
+    }
+}
+#[test]
+fn multi_seat_directory_graduation_and_recovery() {
+    let n = Net::with(|o| {
+        // One minute on local L1. The policy proof is checked again by
+        // three independent readers alongside the committee and gateway.
+        o.lease_slots = 300;
+        o.pool = true;
+        o.relays = Some(0);
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let committee = ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[42; 32]).unwrap();
+    let mint = RateIssuer::new([52; 32]);
+    let scope = solana_squared_node::names::Names::scope(&n.inst);
+    let auth = n.key("authority.key");
+    let notary = user(83);
+    let tag = Tag::new(
+        Kind::OwnChain,
+        Slot {
+            chain_id: 42,
+            epoch: 7,
+            round: 0,
+            outcome: 0,
+        },
+    );
+    let mut servers = Vec::new();
+    let mut schedules = Vec::new();
+    let mut members = Vec::new();
+    let mut published = Vec::new();
+    let mut verifier_keys = Vec::new();
+    for i in 0..3 {
+        let mut cfg = RoleConfig::load(n.of.dir.join("light-client.toml")).unwrap();
+        cfg.bind_addr = "127.0.0.1:0".into();
+        cfg.wal_dir = n.of.dir.join(format!("reader-{i}"));
+        cfg.onion_bind_addr = None;
+        cfg.onion_key_file = None;
+        cfg.relayer = None;
+        let dir = cfg.wal_dir.join("names-v2");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("params.bin"), committee.public.to_bytes()).unwrap();
+        fs::write(dir.join("seat.bin"), committee.seats[i].export_private().as_slice()).unwrap();
+        fs::write(dir.join("committee.pin"), committee.public.toprf_key_commit).unwrap();
+        let quorum = [0, 1, 2];
+        fs::write(
+            dir.join("rate.json"),
+            json!({"issuer":mint.issuer_pin(),"quorum":quorum}).to_string(),
+        )
+        .unwrap();
+        if i == 0 {
+            assert!(rt
+                .block_on(spawn_daemon_with_local_names(cfg.clone(), n.m().clone(), None))
+                .is_err());
+        }
+        fs::write(dir.join("spent.bin"), []).unwrap();
+        let seat = SilentPreOnboardSeat::provision(
+            i as u32,
+            Master::from_secret([23 + i as u8; 32].into()),
+            &[tag],
+            [64 + i as u8; 32],
+            dir.join("release"),
+            [128 + i as u8; 32],
+            signing_key(85).verifying_key().encode().to_vec(),
+        )
+        .unwrap();
+        let slot = seat.publish_slot_key(tag).unwrap();
+        published.push(hex::encode(slot.encode().unwrap()));
+        members.push((seat.commitment(), slot));
+        verifier_keys.push((seat.commitment(), seat.auth_pk_bytes().to_vec()));
+        schedules.push(Schedule {
+            commitment: hex::encode(seat.commitment_bytes_56()),
+            auth_pk: hex::encode(seat.auth_pk_bytes()),
+        });
+        let daemon = rt
+            .block_on(spawn_daemon_with_local_names(cfg, n.m().clone(), Some(seat)))
+            .unwrap();
+        servers.push(daemon);
+    }
+    let params = committee.public;
+    let setup = Setup {
+        authority: pk(&auth),
+        notary: pk(&notary),
+        fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
+        threshold: 2,
+        schedules,
+        toprf_key_commit: hex::encode(params.toprf_key_commit),
+        params: hex::encode(params.to_bytes()),
+    };
+    let s = Seats {
+        n: &n,
+        servers,
+        mint,
+        params,
+    };
+    s.submit(Op::Configure {
+        signature: sig(&auth, &setup.message(&scope)),
+        setup,
+    });
+    let global = NameLocator::GlobalHandle { handle: "alice".into() };
+    let owner = principal(7);
+    let keys = s.keys(&s.pins(), &global, 1);
+    let record = LivingPrincipalRecord {
+        record_seq: 1,
+        principal_pin: owner_pin(&owner),
+        edge_label: None,
+        slots: vec![],
+    };
+    let raw = seal_living_record(&keys.k_enc, &scope, &keys.name_key, 2, 0, 1_000_000, &record, [8; 24]).unwrap();
+    let op = Op::Register {
+        record: hex::encode(&raw),
+        signature: owner_sig(
+            &owner,
+            &registration_message(&scope, &raw, None),
+            directory::OWNER_CONTEXT,
+        ),
+        attestation: Some(sig(
+            &notary,
+            &directory::locator_message(&scope, &s.params.toprf_key_commit, &raw).unwrap(),
+        )),
+    };
+    s.submit(op);
+    assert_eq!(s.read(&global, 2), record);
+    let policy =
+        SilentPreOnboardPolicy::new(WebOrigin::BlueskyPds("bsky.network".into()), "bob-aurora", [85; 32]).unwrap();
+    let web = NameLocator::WebAttested {
+        origin: "bsky.network".into(),
+        handle: "bob-aurora".into(),
+    };
+    let escrow = SilentPreOnboardEscrow::new(tag, 2, policy.claim_policy_commit(), members).unwrap();
+    let seed = [27; 32];
+    let (anchor, ciphertext) = escrow.seal_note_seed(&seed, SOL).unwrap();
+    let gift = Gift::derive(&scope, &seed, SOL).unwrap();
+    let gate = gift.gate;
+    let note = gift.note.note().unwrap();
+    let lock = Lock {
+        gate: pk(&gate),
+        incarnation: 0,
+        tag: hex::encode(tag.encode()),
+        policy: hex::encode(policy.claim_policy_commit()),
+        ciphertext: hex::encode(&ciphertext),
+        seed_commit: anchor.drgpool5_note_cm,
+        published,
+        note: gift.note,
+        memo: gift.memo,
+    };
+    assert_eq!(lock.anchor().unwrap().ct_da_digest, anchor.ct_da_digest);
+    let invoice = lock
+        .invoice(&scope, PoolEnv::of(n.m()).unwrap().unwrap().notes)
+        .unwrap();
+    n.deposit(&address_of(&invoice.address()), SOL);
+    s.submit(Op::Lock {
+        signature: sig(&gate, &lock.message(&scope)),
+        lock: lock.clone(),
+    });
+    let web_keys = s.keys(&s.pins(), &web, 3);
+    let key = web_keys.name_key;
+    let claimant = principal(25);
+    let dk = MlKem1024DecapsKey::keygen_from_seed(&[18; 32], &[39; 32]);
+    let req = ModeEClaimRequest::build(
+        lock.gate,
+        0,
+        &anchor,
+        &policy,
+        *dk.encapsulation_key(),
+        owner_pin(&claimant),
+    )
+    .unwrap();
+    let nf = req.claim_nullifier;
+    let mut claim = Approval {
+        gate: lock.gate,
+        incarnation: 0,
+        tag: lock.tag.clone(),
+        policy: lock.policy.clone(),
+        ek_r: hex::encode(req.ek_r),
+        principal: owner_pin(&claimant),
+        nf,
+        ct_da_digest: anchor.ct_da_digest,
+        note_cm: anchor.drgpool5_note_cm,
+        fact_signature: hex::encode(attest(84, PREONBOARD_FACT_TAG, &req.zk_witness.notary_fact_digest)),
+        fact: req.zk_witness.notary_fact_digest,
+        proof: hex::encode(&req.zk_witness.proof_bytes),
+        name_key: hex::encode(key),
+        notary_sig: String::new(),
+    };
+    claim.notary_sig = sig(&notary, &claim.message(&scope).unwrap());
+    let path = format!("/release/{}", hex::encode(nf));
+    let missing = s.call(1, &path, Some(&[0; 3309]), 400);
+    assert!(String::from_utf8_lossy(&missing).contains("no such outstanding certified approval"));
+    s.submit(Op::Approve { claim });
+    let digest = s.call(0, &format!("/approval/{}", hex::encode(nf)), None, 200);
+    let signed = attest(85, APPROVAL_CTX, &digest);
+    s.call(1, &path, Some(&attest(84, APPROVAL_CTX, &digest)), 400);
+    let shares: Vec<_> = [1, 2]
+        .map(|i| {
+            let raw = s.call(i, &path, Some(&signed), 200);
+            assert_eq!(s.call(i, &path, Some(&signed), 200), raw);
+            let share = serde_json::from_slice::<Share>(&raw).unwrap();
+            assert_eq!(share.seat, i as u32);
+            share.open(&req).unwrap()
+        })
+        .into_iter()
+        .collect();
+    let keys: Vec<_> = verifier_keys.iter().map(|(c, k)| (*c, k.as_slice())).collect();
+    let graduate = |v: &[ModeESealedShare]| {
+        GraduatedClaimOutput::claim_and_graduate(&escrow, &anchor, &ciphertext, &req, &dk, &policy, &keys, v)
+    };
+    assert!(graduate(&shares[..1]).is_err());
+    let output = graduate(&shares).unwrap();
+    let recovered = Gift::derive(&scope, &output.drgpool5_note_seed, output.value).unwrap();
+    let owner = claimant;
+    let inst = n.inst;
+    use custody::{Action, Devices, Opening, Request, Spec};
+    use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+    use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, WALLET_CTX};
+    use wallet_authority::{
+        anonymous_recovery::{Enrollment, Pqtr16Proof},
+        recovery::clock_event,
+        Gate,
+    };
+    let signers = [30u8, 31, 32, 33].map(|i| ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([i; 32])));
+    let public = signers
+        .each_ref()
+        .map(|sk| sk.verifying_key().encode().as_slice().to_vec());
+    let ids = public
+        .each_ref()
+        .map(|k| hex::encode(DeviceKeys::default().add(k).unwrap()));
+    let devices = |i: usize| Devices {
+        keys: vec![ids[i].clone()],
+        need: [1; 3],
+    };
+    let blank = |member| Commitment {
+        member,
+        chain_id: 7,
+        epoch: 12,
+        count: 0,
+        root: [0; 32],
+    };
+    let clock = Master::from_secret([101; 32].into());
+    let tags: Vec<_> = (0..4).map(|lane| clock_event(&blank(101), lane)).collect();
+    let epoch = clock.commit(101, &tags).unwrap();
+    let shop = [71; 32];
+    let mut spec = Spec {
+        name_key: hex::encode(key),
+        principal: owner_pin(&owner),
+        number: 1,
+        devices: devices(0),
+        poster: ids[2].clone(),
+        witnesses: vec![ids[3].clone()],
+        need_witnesses: 1,
+        guardian_root: String::new(),
+        clocks: vec![hex::encode(encode_schedule_commitment_56(&epoch.commitment()))],
+        need_clocks: 1,
+        tick: 1,
+        delay: 2,
+        window: 3,
+        freeze_for: 2,
+        vetoes: 1,
+        pinned: vec![shop],
+        haven: [72; 32],
+        caps: [100_000, 200_000, 800_000_000],
+        drawdown_bps: 1000,
+    };
+    let mut draft = spec.enrollment_charter(&inst).unwrap();
+    let enrollment = Enrollment::new(&draft, &Gate::threshold(2, 8).unwrap()).unwrap();
+    let invitation = enrollment.schedule();
+    let guardians: [_; 8] = std::array::from_fn(|i| {
+        let member = i as u32 + 10;
+        let master = Master::from_secret([member as u8; 32].into());
+        let epoch = master.commit(member, &invitation.tags()).unwrap();
+        (epoch.commitment(), master.release(&epoch, invitation.event(0)).unwrap())
+    });
+    let tree = enrollment
+        .finish(&mut draft, guardians.each_ref().map(|g| g.0))
+        .unwrap();
+    spec.guardian_root = hex::encode(draft.anonymous_guardians.unwrap().guardian_policy_root);
+    let (charter, initial) = spec.wallet(&inst).unwrap();
+    let home = charter.solana.unwrap();
+    let record = LivingPrincipalRecord {
+        principal_pin: output.principal.principal_pin,
+        record_seq: 1,
+        edge_label: Some("bob-aurora".into()),
+        slots: vec![spec.route(&inst).unwrap()],
+    };
+    let raw = seal_living_record(&web_keys.k_enc, &scope, &key, 3, 1, 0, &record, [55; 24]).unwrap();
+    let msg = registration_message(&scope, &raw, Some(&nf));
+    let graduation = |discovery| Op::Graduate {
+        nf,
+        record: hex::encode(&raw),
+        signature: owner_sig(&owner, &msg, directory::OWNER_CONTEXT),
+        discovery,
+        gate_sig: sig(
+            &recovered.gate,
+            &digest50_framed(b"solana-squared.graduate/v2", &[&msg, &lock.message(&scope)]),
+        ),
+    };
+    let mut damaged = recovered.discovery.clone();
+    damaged.ciphertext_hex = "00".repeat(damaged.ciphertext_hex.len() / 2);
+    let before = s.pins();
+    n.refused("malformed gift discovery", |_| MempoolAction::NameV2 {
+        tx_hex: hex::encode(graduation(damaged.clone()).encode()),
+    });
+    assert_eq!(before, s.pins());
+    s.submit(graduation(recovered.discovery.clone()));
+    assert_eq!(s.read(&web, 4), record);
+    s.call(1, &path, Some(&signed), 400);
+    let recipient = Notes {
+        sk: recovered.spend,
+        wallet: recovered.wallet,
+    };
+    let (notes, _) = recipient.find(&ask("GET", &format!("{}/state", n.gateway), None).unwrap());
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1.note, note);
+    n.refused("duplicate graduation", |_| MempoolAction::NameV2 {
+        tx_hex: hex::encode(graduation(recovered.discovery.clone()).encode()),
+    });
+
+    let request = |action, before| Request {
+        spec: spec.clone(),
+        before,
+        action,
+        public_keys: vec![],
+        approvals: vec![],
+        witnesses: vec![],
+    };
+    let post = |r: Request| {
+        let v = n.post("/custody", &serde_json::to_value(r).unwrap())?;
+        n.still();
+        let opening: Opening = serde_json::from_value(v["state"].clone()).unwrap();
+        let mut state = initial.clone();
+        opening.apply(&mut state).unwrap();
+        let expected = wide(&step::short(&state.commitment()));
+        assert_eq!(n.shown(&key_of(&home)).account.as_vk().unwrap().commitment, expected);
+        Ok::<Opening, String>(opening)
+    };
+    let create = Action::Create {
+        signature: owner_sig(&owner, &spec.creation_message(&inst), directory::OWNER_CONTEXT),
+    };
+    let mut view = post(request(create, None)).unwrap();
+    n.deposit(&home, SOL);
+    let mut take = |action: Action, ok: bool| {
+        let mut r = request(action, Some(view.clone()));
+        let mut before = initial.clone();
+        view.apply(&mut before).unwrap();
+        let msg = before.signing_digest(&charter, &r.turn().unwrap()).unwrap();
+        let mut sign = |i: usize| {
+            r.public_keys.push(hex::encode(&public[i]));
+            (
+                0u8,
+                hex::encode(
+                    signers[i]
+                        .sign_deterministic(&msg, WALLET_CTX)
+                        .unwrap()
+                        .encode()
+                        .as_slice(),
+                ),
+            )
+        };
+        match &r.action {
+            Action::Post { .. } => r.approvals.push(sign(2)),
+            Action::Finish => r.witnesses.push(sign(3)),
+            Action::Hot { .. } => r.approvals.push(sign(if ok { 1 } else { 0 })),
+            _ => {}
+        }
+        if ok {
+            view = post(r).unwrap();
+        } else {
+            let expected = match r.action {
+                Action::OpenAnonymous { .. } => Some("it is open already"),
+                Action::Finish => Some("its time has not come"),
+                _ => None,
+            };
+            let old = n.see().state;
+            let Err(e) = post(r) else { panic!("accepted refused custody turn") };
+            if let Some(reason) = expected { assert!(e.contains(reason), "{e}"); }
+            assert_eq!(n.see().state, old);
+        }
+    };
+    let pay = |amount: u64| {
+        let mut m = vec![1, 0, 0, 3];
+        m.extend(home);
+        m.extend(shop);
+        m.extend([0; 32]);
+        m.extend([0x5a; 32]);
+        m.extend([1, 2, 2, 0, 1, 12]);
+        m.extend(2u32.to_le_bytes());
+        m.extend(amount.to_le_bytes());
+        hex::encode(m)
+    };
+    take(Action::Post { devices: devices(1) }, true);
+    let releases = [0u8, 3].map(|i| (i, guardians[i as usize].1.clone()));
+    let p = Pqtr16Proof::prove(&charter, 0, 0, &tree, &releases).unwrap();
+    let open = Action::OpenAnonymous {
+        proof: hex::encode(&p.proof),
+    };
+    let mut exposed = serde_json::to_value(&open).unwrap();
+    exposed["active_mask"] = serde_json::json!(9);
+    assert!(serde_json::from_value::<Action>(exposed).is_err());
+    take(open.clone(), true);
+    take(open, false);
+    let tick = |time: u64| Action::Tick {
+        time,
+        releases: vec![(
+            0,
+            hex::encode(clock.release(&epoch, tags[time as usize]).unwrap().encode().unwrap()),
+        )],
+    };
+    take(tick(1), true);
+    take(Action::Finish, false);
+    take(tick(2), true);
+    take(Action::Finish, true);
+    n.l1.airdrop_rpc(&shop, RENT).unwrap();
+    let was = n.balances(&[shop]);
+    take(Action::Hot { message: pay(15_000) }, false);
+    assert_eq!(n.shown(&key_of(&home)).lamports, SOL);
+    assert_eq!(n.balances(&[shop]), was);
+    take(Action::Hot { message: pay(15_000) }, true);
+    n.paid_out(n.still().0 - 1, &[(shop, 15_000)], &was);
+    assert_eq!(n.balances(&[shop]), [was[0] + 15_000]);
+    assert_eq!(view.key_epoch, 1);
+    assert_eq!(view.devices.keys, devices(1).keys);
+    assert!(view.claim.is_none());
+    assert!(n.shown(&key_of(&home)).lamports <= SOL - 15_000);
+    for daemon in s.servers {
+        rt.block_on(daemon.shutdown());
+    }
+}

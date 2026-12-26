@@ -166,6 +166,29 @@ From a shell:
 solana-squared submit --manifest network.toml --action action.json
 ```
 
+### Testing the v2 directory and custody
+
+**Use disposable keys on an isolated local network.** The experimental TOPRF has an unresolved key confidentiality issue. Keep the role token private. A ticket limits use but does not protect the committee key.
+
+Start the local network first. Leave `SSQ_NAMES_V2` unset on ordinary nodes. Give each additional responder a distinct WAL and set `SSQ_NAMES_V2=enabled` for that process only. Use a direct loopback address, a nonempty role token and `outside = false`. Under that role's WAL, provision a private `names-v2/` directory with the following files. The listener checks the committee and its private share at startup. Only the host can supply the scheduled release seat, through `spawn_daemon_with_release_seat`.
+
+| File | Contents |
+|---|---|
+| `params.bin` | Public bytes from `ToprfPublicParams::to_bytes`, with threshold at least two |
+| `committee.pin` | The 50 raw bytes of the expected committee commitment |
+| `seat.bin` | This seat's `ToprfSeat::export_private` output |
+| `rate.json` | An `issuer` array of 32 public pin bytes and a `quorum` array of allowed seat indices. Each grant selects a threshold subset including its recipient |
+| `spent.bin` | An existing empty file for a fresh issuer. Preserve this locked journal across restarts. A signed request consumes its ticket before circuit verification |
+
+The public front does not serve these routes. Successful snapshot, TOPRF, query and release replies use raw bodies outside the usual JSON wrapper.
+
+1. Submit a signed setup or registration as a JSON `Op` to `POST /names/v2/submit`. Wait for settlement. For the following reads and seat requests, use the role bearer token.
+2. Check the account proof from `GET /names/v2` and verify the opening including `letters_chain_hex`. Use that chain and your ledger's scope with `Pins::read`. The directory state commitment covers the 397-byte preimage. Check `GET /names/v2/snapshot` against the descriptor, record root and directory commitment with `compact::read`.
+3. POST the same blinded request to `/names/v2/toprf/<toprfKeyCommit>/<dirStateCommit>` on each seat in the grant. Use hex digests. Verify the distinct replies together and unblind locally. POST the reader's single three-table query to `/names/v2/ask/<snapshot>`. The verified reply includes the encrypted sidecar.
+4. For a silent gift, fund the invoice before submitting the lock. The ledger signer checks the finalized approval and its 32-byte digest from `GET /names/v2/approval/<nullifier>`, then signs the digest under `APPROVAL_CTX`. POST the raw ML-DSA-65 signature to `/names/v2/release/<nullifier>` on the scheduled seats. Unseal enough replies locally. One signed graduation publishes the living record and lands the note together.
+
+`POST /custody` takes a wallet `Request`. A wallet authority action returns its certified result, including `state`, also when sent through `/submit` or `/rpc`. Apply the opening to the original wallet state and compare its commitment with the certified account before signing another turn. Anonymous opening sends the PQTR16 proof without guardian identities or nullifiers.
+
 ### Clearing venues
 
 On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_post`, `dark_ladder_tap_out` or `dark_ladder_sweep`. A positive sweep buys base lots. A negative sweep sells them. A tap-out needs both the liquidity provider and account signatures.
