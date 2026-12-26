@@ -3,9 +3,17 @@
 //!
 //! Each directory entry opens (solely to holders of `K_enc`) to a versioned capability router
 //! [`LivingPrincipalRecord`] carrying typed [`RoutedCapSlot`] endpoints (`/pay`, `/custody`,
-//! `/chain/...`, `/agent`, `/guard`, `/sub/<seg>`). Client resolution enforces strict Zooko
-//! priority (`LocalPetname > EdgeName > DirectoryName > Direct`) so neither global directory
-//! renames nor peer-asserted edge labels can override a user's local petname pin.
+//! `/chain/...`, `/agent`, `/guard`, `/sub/<seg>`). [`SealedLivingRecord::open`] returns a record
+//! only when the principal it declares is the owner root of the entry it was opened under.
+//!
+//! [`ZookoNameResolver`] resolves in the order `LocalPetname > EdgeName > DirectoryName > Direct`
+//! and keeps every record with the source it was read under: a petname, an edge label, a
+//! directory handle, or a mount of a parent. A source takes a record only for the owner root of
+//! the entry it was read under, and only with a sequence number not below the last one that
+//! source took. A record read under one name is never served for another.
+//!
+//! That the owner root handed to the resolver is the one the directory holds for the entry rests
+//! on the lookup that produced the entry, which this module does not perform.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -705,9 +713,36 @@ impl SealedLivingRecord {
         )
     }
 
-    /// Deterministic sealing under explicit 24-byte `nonce`, padding plaintext to a uniform
-    /// 64-byte block multiple (`u32_le(plain_len) || canonical_bytes || zero_pad`) to hide slot counts.
+    /// Deterministic sealing under explicit 24-byte `nonce`, padding plaintext to a
+    /// 64-byte block multiple (`u32_le(plain_len) || canonical_bytes || zero_pad`).
+    ///
+    /// `owner_principal_commit` is the owner root of the entry the record is sealed for. A record
+    /// that declares another `principal_pin` is refused with [`NamingError::OwnerAuthMismatch`],
+    /// as [`Self::open`] would refuse it.
     pub fn seal_with_nonce(
+        k_enc: &[u8; 32],
+        directory_scope: &[u8; 32],
+        name_key: &Digest50,
+        owner_principal_commit: &[u8; 32],
+        lease_expiry: u64,
+        record: &LivingPrincipalRecord,
+        nonce: [u8; NAMING_AEAD_NONCE_BYTES],
+    ) -> Result<Self, NamingError> {
+        if !ct_eq_32(&record.principal_pin, owner_principal_commit) {
+            return Err(NamingError::OwnerAuthMismatch);
+        }
+        Self::seal_frame(
+            k_enc,
+            directory_scope,
+            name_key,
+            owner_principal_commit,
+            lease_expiry,
+            record,
+            nonce,
+        )
+    }
+
+    fn seal_frame(
         k_enc: &[u8; 32],
         directory_scope: &[u8; 32],
         name_key: &Digest50,
@@ -744,6 +779,16 @@ impl SealedLivingRecord {
     }
 
     /// Constant-time MAC-before-decrypt opening under `k_enc`.
+    ///
+    /// `owner_principal_commit` is the owner root of the entry the ciphertext was read under and
+    /// `expected_record_seq` the sequence number of that entry; both are associated data. The
+    /// record is returned only if it carries that sequence number and declares that owner root
+    /// as its `principal_pin`: a record that names another principal fails with
+    /// [`NamingError::OwnerAuthMismatch`], a wrong key or altered ciphertext with
+    /// [`NamingError::AeadAuthFailed`].
+    ///
+    /// This says the entry and its record agree. Whether the sequence number is new is for the
+    /// reader that remembers the last one, [`ZookoNameResolver`].
     pub fn open(
         &self,
         k_enc: &[u8; 32],
@@ -786,6 +831,9 @@ impl SealedLivingRecord {
         if rec.record_seq != expected_record_seq {
             return Err(NamingError::AeadAuthFailed);
         }
+        if !ct_eq_32(&rec.principal_pin, owner_principal_commit) {
+            return Err(NamingError::OwnerAuthMismatch);
+        }
         Ok(rec)
     }
 }
@@ -803,16 +851,20 @@ pub enum ZookoTier {
     Direct,
 }
 
-/// Authenticated peer-asserted edge label cached from prior verified interactions.
+/// A peer-asserted edge label, the principal it names, and the record last observed under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeNameEntry {
     pub display_label: String,
     pub skeleton: String,
     pub principal_pin: PrincipalPin,
     pub last_record_seq: u64,
+    pub record: LivingPrincipalRecord,
 }
 
 /// Output of resolving a root principal through [`ZookoNameResolver`].
+///
+/// `record` is the one kept with the source that answered (the petname, the edge label or the
+/// directory handle). A direct key has no source and carries none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZookoPrincipalResolution {
     pub tier: ZookoTier,
@@ -833,13 +885,47 @@ pub struct ResolvedCapEndpoint {
 
 /// Isolated Cipherclerk Zooko resolver enforcing `LocalPetname > EdgeName > DirectoryName > Direct`
 /// and attenuated hierarchical `@owner/sub/slot` capability delegation.
+///
+/// Every record is kept with the source it was read under and is served for that source only.
+/// Each function that takes a record also takes `entry_owner`, the owner root of the directory
+/// entry the record was opened under ([`SealedLivingRecord::open`]'s `owner_principal_commit`),
+/// and refuses a record whose `principal_pin` is not that owner. Within one source a record
+/// replaces the stored one only with a higher `record_seq`; the stored record itself is accepted
+/// again.
+///
+/// The resolver does not look entries up. That `entry_owner` is the owner the directory holds
+/// for the entry is as good as the lookup that produced it.
 #[derive(Clone, Debug, Default)]
 pub struct ZookoNameResolver {
     petnames: PetnameBook,
+    petname_records: BTreeMap<String, LivingPrincipalRecord>,
     edge_by_skeleton: BTreeMap<String, EdgeNameEntry>,
-    records_by_pin: BTreeMap<PrincipalPin, LivingPrincipalRecord>,
     directory_by_handle: BTreeMap<String, LivingPrincipalRecord>,
     sub_mounts: BTreeMap<(PrincipalPin, String), LivingPrincipalRecord>,
+}
+
+/// A record enters the resolver only as the record of the owner of the entry it was read under.
+fn check_entry_owner(
+    entry_owner: &PrincipalPin,
+    record: &LivingPrincipalRecord,
+) -> Result<(), NamingError> {
+    record.validate()?;
+    if !ct_eq_32(&record.principal_pin, entry_owner) {
+        return Err(NamingError::OwnerAuthMismatch);
+    }
+    Ok(())
+}
+
+/// Whether `next` may follow `prev` under one source: a higher sequence number, or `prev` again.
+/// `Err` carries the lowest sequence number the source would take.
+fn seq_continues(prev: &LivingPrincipalRecord, next: &LivingPrincipalRecord) -> Result<(), u64> {
+    if next.record_seq > prev.record_seq || next == prev {
+        Ok(())
+    } else if next.record_seq == prev.record_seq {
+        Err(prev.record_seq.saturating_add(1))
+    } else {
+        Err(prev.record_seq)
+    }
 }
 
 impl ZookoNameResolver {
@@ -851,8 +937,20 @@ impl ZookoNameResolver {
         &self.petnames
     }
 
-    /// Pin a local human petname (`LocalPetname`, highest Zooko priority).
-    /// Also caches `record` under `principal_pin` if supplied.
+    fn stored_records(&self) -> impl Iterator<Item = &LivingPrincipalRecord> + '_ {
+        self.petname_records
+            .values()
+            .chain(self.edge_by_skeleton.values().map(|e| &e.record))
+            .chain(self.directory_by_handle.values())
+            .chain(self.sub_mounts.values())
+    }
+
+    /// Pin a local human petname (`LocalPetname`, highest Zooko priority) to `principal_pin` and
+    /// the directory entry at `pinned_name_key`.
+    ///
+    /// `record`, when given, is the record read under that entry. It must declare
+    /// `principal_pin`, and it becomes the record the petname serves. Nothing is pinned when it
+    /// is refused.
     pub fn pin_local_petname(
         &mut self,
         display_petname: &str,
@@ -860,35 +958,90 @@ impl ZookoNameResolver {
         pinned_name_key: Digest50,
         record: Option<LivingPrincipalRecord>,
     ) -> Result<(), NamingError> {
+        if let Some(rec) = &record {
+            check_entry_owner(&principal_pin, rec)?;
+        }
         let min_seq = record.as_ref().map_or(1, |r| r.record_seq);
-        self.petnames.pin_petname(
-            display_petname,
-            principal_pin,
-            pinned_name_key,
-            None,
-            min_seq,
-        )?;
+        let skeleton = self
+            .petnames
+            .pin_petname(
+                display_petname,
+                principal_pin,
+                pinned_name_key,
+                None,
+                min_seq,
+            )?
+            .skeleton
+            .clone();
         if let Some(rec) = record {
-            if !ct_eq_32(&rec.principal_pin, &principal_pin) {
-                return Err(NamingError::PrincipalKeyMismatch);
-            }
-            self.records_by_pin.insert(principal_pin, rec);
+            self.petname_records.insert(skeleton, rec);
         }
         Ok(())
     }
 
-    /// Cache a peer-asserted `EdgeName` (tier 2: strictly below `LocalPetname`, above `DirectoryName`).
+    /// Replace the record a pinned petname serves by a newer one read under the pinned entry.
+    ///
+    /// `entry_name_key` and `entry_owner` are the name key and the owner root of the entry the
+    /// record was read under. The record is taken only if the name key is the petname's pinned
+    /// one, the owner is the pinned principal, the record declares that principal, and its
+    /// `record_seq` is not below the stored record's (or, with none stored, the sequence number
+    /// the petname was pinned at).
+    pub fn refresh_petname_record(
+        &mut self,
+        display_petname: &str,
+        entry_name_key: &Digest50,
+        entry_owner: PrincipalPin,
+        record: LivingPrincipalRecord,
+    ) -> Result<(), NamingError> {
+        let pet = self
+            .petnames
+            .get_by_petname(display_petname)?
+            .ok_or_else(|| PetnameError::UnknownPetname(display_petname.to_string()))?;
+        if *entry_name_key != pet.pinned_name_key {
+            return Err(PetnameError::NameKeyMismatch.into());
+        }
+        if !ct_eq_32(&entry_owner, &pet.owner_auth_root) {
+            return Err(PetnameError::PinnedOwnerMismatch {
+                petname: pet.display_petname.clone(),
+                expected_owner: pet.owner_auth_root,
+                resolved_owner: entry_owner,
+            }
+            .into());
+        }
+        check_entry_owner(&entry_owner, &record)?;
+        let floor = match self.petname_records.get(&pet.skeleton) {
+            Some(prev) => seq_continues(prev, &record),
+            None if record.record_seq < pet.min_record_seq => Err(pet.min_record_seq),
+            None => Ok(()),
+        };
+        if let Err(min_seq) = floor {
+            return Err(PetnameError::RecordSequenceRollback {
+                petname: pet.display_petname.clone(),
+                min_seq,
+                got_seq: record.record_seq,
+            }
+            .into());
+        }
+        let skeleton = pet.skeleton.clone();
+        self.petname_records.insert(skeleton, record);
+        Ok(())
+    }
+
+    /// Keep a peer-asserted `EdgeName` (tier 2: strictly below `LocalPetname`, above
+    /// `DirectoryName`) with the record read under the entry owned by `entry_owner`.
+    ///
+    /// The record must declare `entry_owner`. A label whose skeleton is already kept for another
+    /// principal is refused, and so is a record older than the one kept under that skeleton.
     pub fn observe_edge_name(
         &mut self,
         edge_label: &str,
+        entry_owner: PrincipalPin,
         record: LivingPrincipalRecord,
     ) -> Result<(), NamingError> {
-        record.validate()?;
+        check_entry_owner(&entry_owner, &record)?;
         let skeleton = petname_confusable_skeleton(edge_label)?;
         if let Some(existing) = self.edge_by_skeleton.get(&skeleton) {
-            // Do not allow silent takeover of an existing edge skeleton by a different principal
-            // or sequence rollback on the same principal.
-            if !ct_eq_32(&existing.principal_pin, &record.principal_pin) {
+            if !ct_eq_32(&existing.principal_pin, &entry_owner) {
                 return Err(NamingError::Petname(
                     PetnameError::ConfusableSkeletonCollision {
                         proposed: edge_label.to_string(),
@@ -897,11 +1050,11 @@ impl ZookoNameResolver {
                     },
                 ));
             }
-            if record.record_seq < existing.last_record_seq {
+            if let Err(min_seq) = seq_continues(&existing.record, &record) {
                 return Err(NamingError::Petname(
                     PetnameError::RecordSequenceRollback {
                         petname: existing.display_label.clone(),
-                        min_seq: existing.last_record_seq,
+                        min_seq,
                         got_seq: record.record_seq,
                     },
                 ));
@@ -912,61 +1065,117 @@ impl ZookoNameResolver {
             EdgeNameEntry {
                 display_label: edge_label.to_string(),
                 skeleton,
-                principal_pin: record.principal_pin,
+                principal_pin: entry_owner,
                 last_record_seq: record.record_seq,
+                record,
             },
         );
-        self.records_by_pin.insert(record.principal_pin, record);
         Ok(())
     }
 
-    /// Index a `vPIR`-resolved global/web directory entry (`DirectoryName`, tier 3).
+    /// Keep the record of a global or web directory entry (`DirectoryName`, tier 3) under its
+    /// handle. `entry_owner` is the owner root of that entry, and the record must declare it.
+    ///
+    /// Under a handle already kept, a record older than the kept one is refused with
+    /// [`NamingError::ExpectedRecordSeqMismatch`], and an entry with another owner is refused
+    /// with [`PetnameError::PinnedOwnerMismatch`] naming both owners: a handle that changed
+    /// hands is kept again only after [`Self::forget_directory_record`].
     pub fn register_directory_record(
         &mut self,
         handle: &str,
+        entry_owner: PrincipalPin,
         record: LivingPrincipalRecord,
     ) -> Result<(), NamingError> {
-        record.validate()?;
+        check_entry_owner(&entry_owner, &record)?;
         let key = handle.strip_prefix('@').unwrap_or(handle).to_string();
-        if let Some(prev) = self.records_by_pin.get(&record.principal_pin) {
-            if record.record_seq < prev.record_seq {
+        if let Some(prev) = self.directory_by_handle.get(&key) {
+            if !ct_eq_32(&prev.principal_pin, &entry_owner) {
+                return Err(PetnameError::PinnedOwnerMismatch {
+                    petname: format!("@{key}"),
+                    expected_owner: prev.principal_pin,
+                    resolved_owner: entry_owner,
+                }
+                .into());
+            }
+            if let Err(expected) = seq_continues(prev, &record) {
                 return Err(NamingError::ExpectedRecordSeqMismatch {
-                    expected: prev.record_seq,
+                    expected,
                     got: record.record_seq,
                 });
             }
         }
-        self.records_by_pin
-            .insert(record.principal_pin, record.clone());
         self.directory_by_handle.insert(key, record);
         Ok(())
     }
 
-    /// Index an SDSI child sub-directory record `@<parent_pin>/<segment>` for hierarchical mounts.
+    /// Drop what is kept under a directory handle, so that its entry can be kept anew (a handle
+    /// whose owner changed, or one that lapsed and was registered again). Returns whether
+    /// anything was kept.
+    pub fn forget_directory_record(&mut self, handle: &str) -> bool {
+        let key = handle.strip_prefix('@').unwrap_or(handle);
+        self.directory_by_handle.remove(key).is_some()
+    }
+
+    /// Keep the record of the child that `parent_pin` mounts at `segment`. `entry_owner` is the
+    /// owner root of the entry the child record was read under, and the record must declare it.
+    ///
+    /// A record kept for `parent_pin` must have a `SubDirectoryMount` for `segment`
+    /// ([`NamingError::NameNotRegistered`] otherwise) whose `child_owner_root` is `entry_owner`
+    /// ([`NamingError::PrincipalKeyMismatch`] otherwise). A record older than the one kept for
+    /// the same child at this mount is refused with [`NamingError::ExpectedRecordSeqMismatch`].
     pub fn register_sub_directory_record(
         &mut self,
         parent_pin: PrincipalPin,
         segment: &str,
+        entry_owner: PrincipalPin,
         child_record: LivingPrincipalRecord,
     ) -> Result<(), NamingError> {
-        child_record.validate()?;
+        check_entry_owner(&entry_owner, &child_record)?;
         validate_canonical_path(segment)?;
-        self.records_by_pin
-            .insert(child_record.principal_pin, child_record.clone());
-        self.sub_mounts
-            .insert((parent_pin, segment.to_string()), child_record);
+        let mut mounted = false;
+        let mut names_child = false;
+        for parent in self
+            .stored_records()
+            .filter(|r| ct_eq_32(&r.principal_pin, &parent_pin))
+        {
+            if let Some((child_root, _)) = parent.find_sub_mount(segment) {
+                mounted = true;
+                names_child |= ct_eq_32(&child_root, &entry_owner);
+            }
+        }
+        if !mounted {
+            return Err(NamingError::NameNotRegistered);
+        }
+        if !names_child {
+            return Err(NamingError::PrincipalKeyMismatch);
+        }
+        let key = (parent_pin, segment.to_string());
+        if let Some(prev) = self.sub_mounts.get(&key) {
+            if ct_eq_32(&prev.principal_pin, &entry_owner) {
+                if let Err(expected) = seq_continues(prev, &child_record) {
+                    return Err(NamingError::ExpectedRecordSeqMismatch {
+                        expected,
+                        got: child_record.record_seq,
+                    });
+                }
+            }
+        }
+        self.sub_mounts.insert(key, child_record);
         Ok(())
     }
 
     /// Resolve a root label or direct `0x<64-hex>` principal pin strictly following Zooko priority:
     /// `LocalPetname > EdgeName > DirectoryName > Direct`.
+    ///
+    /// The record returned is the one kept with the tier that answered: for a petname, the
+    /// record it was pinned or refreshed with and no other.
     pub fn resolve_principal(&self, query: &str) -> Result<ZookoPrincipalResolution, NamingError> {
         let trimmed = query.trim();
         let bare = trimmed.strip_prefix('@').unwrap_or(trimmed);
 
         // Tier 1: LocalPetname (highest priority — checked by confusable homograph skeleton!).
         if let Ok(Some(pet)) = self.petnames.get_by_petname(bare) {
-            let rec = self.records_by_pin.get(&pet.owner_auth_root).cloned();
+            let rec = self.petname_records.get(&pet.skeleton).cloned();
             if let Some(r) = &rec {
                 if !ct_eq_32(&r.principal_pin, &pet.owner_auth_root) {
                     return Err(NamingError::Petname(PetnameError::PinnedOwnerMismatch {
@@ -984,14 +1193,14 @@ impl ZookoNameResolver {
             });
         }
 
-        // Tier 2: EdgeName (authenticated peer label, only if unshadowed by LocalPetname).
+        // Tier 2: EdgeName (peer label, only if unshadowed by LocalPetname).
         if let Ok(skel) = petname_confusable_skeleton(bare) {
             if let Some(edge) = self.edge_by_skeleton.get(&skel) {
                 return Ok(ZookoPrincipalResolution {
                     tier: ZookoTier::EdgeName,
                     display_name: edge.display_label.clone(),
                     principal_pin: edge.principal_pin,
-                    record: self.records_by_pin.get(&edge.principal_pin).cloned(),
+                    record: Some(edge.record.clone()),
                 });
             }
         }
@@ -1014,7 +1223,7 @@ impl ZookoNameResolver {
                         tier: ZookoTier::Direct,
                         display_name: format!("0x{}", hex_str.to_ascii_lowercase()),
                         principal_pin: pin,
-                        record: self.records_by_pin.get(&pin).cloned(),
+                        record: None,
                     });
                 }
             }
@@ -1024,8 +1233,13 @@ impl ZookoNameResolver {
     }
 
     /// Resolve a hierarchical capability path `<root>/<sub_1>/.../<slot_key>` (such as
-    /// `@alice/ops/agent`, `Alice/treasury/pay`, or `@org/eng/bot/agent`), verifying every
-    /// `SubDirectoryMount`'s child `principal_pin` and monotonically attenuating `effective_ops_mask`!
+    /// `@alice/ops/agent`, `Alice/treasury/pay`, or `@org/eng/bot/agent`).
+    ///
+    /// The root record is the one [`Self::resolve_principal`] returns. Each further segment is
+    /// followed only through the child record kept for that mount of the current principal
+    /// ([`Self::register_sub_directory_record`]), which must declare the `child_owner_root` the
+    /// current record mounts there. `effective_ops_mask` is the AND of every mount's mask on the
+    /// path and of an `AgentSoonPort` slot's own.
     pub fn resolve_hierarchical_slot(
         &self,
         hierarchical_query: &str,
@@ -1058,7 +1272,6 @@ impl ZookoNameResolver {
             let child_rec = self
                 .sub_mounts
                 .get(&(cur_pin, seg.to_string()))
-                .or_else(|| self.records_by_pin.get(&expected_child_pin))
                 .ok_or(NamingError::NameNotRegistered)?
                 .clone();
 
@@ -1264,6 +1477,87 @@ mod tests {
         );
     }
 
+    fn pay_to(byte: u8) -> RoutedCapSlot {
+        RoutedCapSlot::ShieldedPay {
+            mlkem1024_ek_digest: [byte; 32],
+            fmd_detect_tag: [byte; 32],
+            pool_home: [byte; 32],
+        }
+    }
+
+    fn record_of(pin: PrincipalPin, seq: u64, slots: Vec<RoutedCapSlot>) -> LivingPrincipalRecord {
+        LivingPrincipalRecord {
+            record_seq: seq,
+            principal_pin: pin,
+            edge_label: None,
+            slots,
+        }
+    }
+
+    #[test]
+    fn a_sealed_record_opens_only_under_the_owner_root_it_declares() {
+        let alice_pin = [0x11; 32];
+        let mallory_pin = [0xEE; 32];
+        let loc = NameLocator::ScopedSecret {
+            salt256: [0x6D; 32],
+            path: "mallory".to_string(),
+        };
+        let (name_key, k_enc) = loc.derive_zero_committee_keys().unwrap();
+        let scope = [0x91; 32];
+        let nonce = [0x21; NAMING_AEAD_NONCE_BYTES];
+        let poses_as_alice = record_of(alice_pin, 4, vec![pay_to(0xEE)]);
+
+        assert_eq!(
+            SealedLivingRecord::seal_with_nonce(
+                &k_enc,
+                &scope,
+                &name_key,
+                &mallory_pin,
+                9,
+                &poses_as_alice,
+                nonce,
+            ),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+
+        // A writer that seals such a record all the same: key, tag and frame are good.
+        let sealed = SealedLivingRecord::seal_frame(
+            &k_enc,
+            &scope,
+            &name_key,
+            &mallory_pin,
+            9,
+            &poses_as_alice,
+            nonce,
+        )
+        .unwrap();
+        assert_eq!(
+            sealed.open(&k_enc, &scope, &name_key, &mallory_pin, 4, 9),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        // Read as an entry of Alice's, it is some other entry's ciphertext.
+        assert_eq!(
+            sealed.open(&k_enc, &scope, &name_key, &alice_pin, 4, 9),
+            Err(NamingError::AeadAuthFailed)
+        );
+
+        let own = record_of(mallory_pin, 4, vec![pay_to(0xEE)]);
+        let sealed_own = SealedLivingRecord::seal_with_nonce(
+            &k_enc,
+            &scope,
+            &name_key,
+            &mallory_pin,
+            9,
+            &own,
+            nonce,
+        )
+        .unwrap();
+        assert_eq!(
+            sealed_own.open(&k_enc, &scope, &name_key, &mallory_pin, 4, 9),
+            Ok(own)
+        );
+    }
+
     #[test]
     fn zooko_resolver_enforces_priority_and_blocks_homograph_and_directory_phishing() {
         let mut resolver = ZookoNameResolver::new();
@@ -1280,40 +1574,45 @@ mod tests {
 
         // 1. Pin local petname "Alice" -> honest_alice_pin.
         resolver
-            .pin_local_petname("Alice", honest_alice_pin, [0xA1; 50], Some(alice_rec))
+            .pin_local_petname("Alice", honest_alice_pin, [0xA1; 50], Some(alice_rec.clone()))
             .unwrap();
 
         // 2. Peer asserts EdgeName "BobPeer", and Directory holds "@charlie".
-        resolver.observe_edge_name("BobPeer", bob_rec).unwrap();
         resolver
-            .register_directory_record("charlie", charlie_rec)
+            .observe_edge_name("BobPeer", peer_bob_pin, bob_rec.clone())
+            .unwrap();
+        resolver
+            .register_directory_record("charlie", dir_charlie_pin, charlie_rec)
             .unwrap();
 
         // 3. Attacker hijacks "@alice" in global DirectoryName AND broadcasts EdgeName "аlice"
         //    (Cyrillic 'а' U+0430 homograph) AND "@bobpeer" in DirectoryName!
         resolver
-            .register_directory_record("alice", attacker_rec.clone())
+            .register_directory_record("alice", attacker_pin, attacker_rec.clone())
             .unwrap();
         resolver
-            .observe_edge_name("\u{0430}lice", attacker_rec.clone())
+            .observe_edge_name("\u{0430}lice", attacker_pin, attacker_rec.clone())
             .unwrap();
         resolver
-            .register_directory_record("bobpeer", attacker_rec)
+            .register_directory_record("bobpeer", attacker_pin, attacker_rec)
             .unwrap();
 
         // LocalPetname unconditionally defeats both global directory "@alice" AND Cyrillic homograph "аlice"!
         let r_ascii = resolver.resolve_principal("alice").unwrap();
         assert_eq!(r_ascii.tier, ZookoTier::LocalPetname);
         assert_eq!(r_ascii.principal_pin, honest_alice_pin);
+        assert_eq!(r_ascii.record, Some(alice_rec.clone()));
 
         let r_homograph = resolver.resolve_principal("\u{0430}l1ce").unwrap();
         assert_eq!(r_homograph.tier, ZookoTier::LocalPetname);
         assert_eq!(r_homograph.principal_pin, honest_alice_pin);
+        assert_eq!(r_homograph.record, Some(alice_rec));
 
         // EdgeName beats DirectoryName for "bobpeer".
         let r_bob = resolver.resolve_principal("@bobpeer").unwrap();
         assert_eq!(r_bob.tier, ZookoTier::EdgeName);
         assert_eq!(r_bob.principal_pin, peer_bob_pin);
+        assert_eq!(r_bob.record, Some(bob_rec));
 
         // DirectoryName resolves "@charlie".
         let r_charlie = resolver.resolve_principal("@charlie").unwrap();
@@ -1325,6 +1624,7 @@ mod tests {
         let r_direct = resolver.resolve_principal(&direct_hex).unwrap();
         assert_eq!(r_direct.tier, ZookoTier::Direct);
         assert_eq!(r_direct.principal_pin, [0x7F; 32]);
+        assert_eq!(r_direct.record, None);
     }
 
     #[test]
@@ -1333,6 +1633,7 @@ mod tests {
         let owner_pin = [0x10; 32];
         let ops_pin = [0x20; 32];
         let bot_pin = [0x30; 32];
+        let other_pin = [0x99; 32];
 
         // Root `@aurora` mounts `/sub/ops` with attenuated mask `0b0110` (bits 1 and 2 only).
         let root_rec = LivingPrincipalRecord {
@@ -1376,14 +1677,19 @@ mod tests {
             }],
         };
 
+        // A child is kept only once a record kept for its parent mounts it.
+        assert_eq!(
+            resolver.register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec.clone()),
+            Err(NamingError::NameNotRegistered)
+        );
         resolver
-            .register_directory_record("aurora", root_rec)
+            .register_directory_record("aurora", owner_pin, root_rec)
             .unwrap();
         resolver
-            .register_sub_directory_record(owner_pin, "ops", ops_rec)
+            .register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec.clone())
             .unwrap();
         resolver
-            .register_sub_directory_record(ops_pin, "bot", bot_rec)
+            .register_sub_directory_record(ops_pin, "bot", bot_pin, bot_rec)
             .unwrap();
 
         // 1-hop `@aurora/ops/pay` requiring bit 2 (`0b0100`) succeeds!
@@ -1411,10 +1717,11 @@ mod tests {
             Err(NamingError::NotAuthorized)
         );
 
-        // Forged child record whose `principal_pin != child_owner_root` is REFUSED!
+        // A record of a principal the mount does not name is REFUSED at the mount, whether it
+        // declares its own pin or the mounted child's.
         let forged_bot = LivingPrincipalRecord {
             record_seq: 2,
-            principal_pin: [0x99; 32],
+            principal_pin: other_pin,
             edge_label: None,
             slots: vec![RoutedCapSlot::AgentSoonPort {
                 agent_home: [0xDD; 32],
@@ -1422,12 +1729,378 @@ mod tests {
                 ops_mask: u64::MAX,
             }],
         };
+        assert_eq!(
+            resolver.register_sub_directory_record(ops_pin, "bot", other_pin, forged_bot.clone()),
+            Err(NamingError::PrincipalKeyMismatch)
+        );
+        let mut posing_as_bot = forged_bot.clone();
+        posing_as_bot.principal_pin = bot_pin;
+        assert_eq!(
+            resolver.register_sub_directory_record(ops_pin, "bot", other_pin, posing_as_bot),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        assert_eq!(
+            resolver
+                .resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010)
+                .unwrap()
+                .leaf_principal,
+            bot_pin
+        );
+
+        // When `@aurora/ops` mounts another child at `bot`, the record kept for the former child
+        // whose `principal_pin != child_owner_root` is REFUSED on the path!
+        let mut ops_rec_v2 = ops_rec;
+        ops_rec_v2.record_seq = 2;
+        ops_rec_v2.slots[1] = RoutedCapSlot::SubDirectoryMount {
+            segment: "bot".to_string(),
+            child_owner_root: other_pin,
+            attenuated_ops_mask: 0b0010,
+        };
         resolver
-            .register_sub_directory_record(ops_pin, "bot", forged_bot)
+            .register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec_v2)
             .unwrap();
         assert_eq!(
             resolver.resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010),
             Err(NamingError::PrincipalKeyMismatch)
+        );
+        resolver
+            .register_sub_directory_record(ops_pin, "bot", other_pin, forged_bot)
+            .unwrap();
+        let moved_ep = resolver
+            .resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010)
+            .unwrap();
+        assert_eq!(moved_ep.leaf_principal, other_pin);
+        assert_eq!(moved_ep.effective_ops_mask, 0b0010);
+    }
+
+    #[test]
+    fn a_record_read_under_another_name_is_never_served_for_a_pinned_principal() {
+        let alice_pin = [0x11; 32];
+        let mallory_pin = [0xEE; 32];
+        let alice_rec = record_of(alice_pin, 3, vec![pay_to(0xA1)]);
+        // Read under `@mallory`, declaring Alice's pin, newer than Alice's own, paying Mallory.
+        let poses_as_alice = record_of(alice_pin, 4, vec![pay_to(0xEE)]);
+        let mallory_rec = record_of(
+            mallory_pin,
+            1,
+            vec![
+                pay_to(0xE1),
+                RoutedCapSlot::SubDirectoryMount {
+                    segment: "friend".to_string(),
+                    child_owner_root: alice_pin,
+                    attenuated_ops_mask: u64::MAX,
+                },
+            ],
+        );
+
+        let mut resolver = ZookoNameResolver::new();
+        resolver
+            .pin_local_petname("Alice", alice_pin, [0xA1; 50], Some(alice_rec.clone()))
+            .unwrap();
+        resolver
+            .register_directory_record("mallory", mallory_pin, mallory_rec)
+            .unwrap();
+
+        let alice_is_unchanged = |resolver: &ZookoNameResolver| {
+            let res = resolver.resolve_principal("Alice").unwrap();
+            assert_eq!(res.tier, ZookoTier::LocalPetname);
+            assert_eq!(res.principal_pin, alice_pin);
+            assert_eq!(res.record, Some(alice_rec.clone()));
+            let pay = resolver.resolve_hierarchical_slot("Alice/pay", 0).unwrap();
+            assert_eq!(pay.root_tier, ZookoTier::LocalPetname);
+            assert_eq!(pay.leaf_principal, alice_pin);
+            assert_eq!(pay.slot, pay_to(0xA1));
+        };
+
+        // Under the owner of the entry it was read under, every source refuses it.
+        assert_eq!(
+            resolver.register_directory_record("mallory", mallory_pin, poses_as_alice.clone()),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        assert_eq!(
+            resolver.observe_edge_name("Mallory", mallory_pin, poses_as_alice.clone()),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        assert_eq!(
+            resolver.register_sub_directory_record(
+                mallory_pin,
+                "friend",
+                mallory_pin,
+                poses_as_alice.clone()
+            ),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        assert_eq!(
+            resolver.refresh_petname_record(
+                "Alice",
+                &[0xA1; 50],
+                mallory_pin,
+                poses_as_alice.clone()
+            ),
+            Err(NamingError::Petname(PetnameError::PinnedOwnerMismatch {
+                petname: "Alice".to_string(),
+                expected_owner: alice_pin,
+                resolved_owner: mallory_pin,
+            }))
+        );
+        alice_is_unchanged(&resolver);
+
+        // Kept under other names with Alice's pin given as the entry owner, it stays with those
+        // names: the petname serves the record it was pinned with.
+        resolver
+            .register_directory_record("mallory-alt", alice_pin, poses_as_alice.clone())
+            .unwrap();
+        resolver
+            .observe_edge_name("Trudy", alice_pin, poses_as_alice.clone())
+            .unwrap();
+        resolver
+            .register_sub_directory_record(mallory_pin, "friend", alice_pin, poses_as_alice)
+            .unwrap();
+        alice_is_unchanged(&resolver);
+    }
+
+    #[test]
+    fn each_source_refuses_a_rollback_and_a_second_record_at_one_sequence_number() {
+        let alice_pin = [0x11; 32];
+        let bob_pin = [0x22; 32];
+        let carol_pin = [0x33; 32];
+        let dave_pin = [0x44; 32];
+        let erin_pin = [0x55; 32];
+        let other_pin = [0x66; 32];
+        let key_a = [0xA1; 50];
+        let key_b = [0xB2; 50];
+        let mut resolver = ZookoNameResolver::new();
+
+        // A petname.
+        let alice_v3 = record_of(alice_pin, 3, vec![pay_to(0xA3)]);
+        resolver
+            .pin_local_petname("Alice", alice_pin, key_a, Some(alice_v3.clone()))
+            .unwrap();
+        let petname_rollback = |petname: &str, min_seq: u64, got_seq: u64| {
+            NamingError::Petname(PetnameError::RecordSequenceRollback {
+                petname: petname.to_string(),
+                min_seq,
+                got_seq,
+            })
+        };
+        assert_eq!(
+            resolver.refresh_petname_record(
+                "Alice",
+                &key_a,
+                alice_pin,
+                record_of(alice_pin, 2, vec![pay_to(0xA2)])
+            ),
+            Err(petname_rollback("Alice", 3, 2))
+        );
+        assert_eq!(
+            resolver.refresh_petname_record(
+                "Alice",
+                &key_a,
+                alice_pin,
+                record_of(alice_pin, 3, vec![pay_to(0xFF)])
+            ),
+            Err(petname_rollback("Alice", 4, 3))
+        );
+        resolver
+            .refresh_petname_record("Alice", &key_a, alice_pin, alice_v3.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_principal("Alice").unwrap().record,
+            Some(alice_v3)
+        );
+        let alice_v5 = record_of(alice_pin, 5, vec![pay_to(0xA5)]);
+        assert_eq!(
+            resolver.refresh_petname_record("Alice", &[0xCC; 50], alice_pin, alice_v5.clone()),
+            Err(NamingError::Petname(PetnameError::NameKeyMismatch))
+        );
+        assert_eq!(
+            resolver.refresh_petname_record(
+                "Alice",
+                &key_a,
+                alice_pin,
+                record_of(other_pin, 9, vec![])
+            ),
+            Err(NamingError::OwnerAuthMismatch)
+        );
+        assert_eq!(
+            resolver.refresh_petname_record("Nobody", &key_a, alice_pin, alice_v5.clone()),
+            Err(NamingError::Petname(PetnameError::UnknownPetname(
+                "Nobody".to_string()
+            )))
+        );
+        resolver
+            .refresh_petname_record("Alice", &key_a, alice_pin, alice_v5.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_principal("Alice").unwrap().record,
+            Some(alice_v5)
+        );
+
+        // A petname pinned without a record takes its first one from the pinned entry.
+        resolver
+            .pin_local_petname("Bob", bob_pin, key_b, None)
+            .unwrap();
+        assert_eq!(resolver.resolve_principal("Bob").unwrap().record, None);
+        let bob_v1 = record_of(bob_pin, 1, vec![pay_to(0xB1)]);
+        resolver
+            .refresh_petname_record("Bob", &key_b, bob_pin, bob_v1.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_principal("Bob").unwrap().record,
+            Some(bob_v1)
+        );
+
+        // An edge label.
+        let carol_v4 = record_of(carol_pin, 4, vec![pay_to(0xC4)]);
+        resolver
+            .observe_edge_name("Carol", carol_pin, carol_v4.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.observe_edge_name(
+                "Carol",
+                carol_pin,
+                record_of(carol_pin, 3, vec![pay_to(0xC3)])
+            ),
+            Err(petname_rollback("Carol", 4, 3))
+        );
+        assert_eq!(
+            resolver.observe_edge_name(
+                "Carol",
+                carol_pin,
+                record_of(carol_pin, 4, vec![pay_to(0xFF)])
+            ),
+            Err(petname_rollback("Carol", 5, 4))
+        );
+        resolver
+            .observe_edge_name("Carol", carol_pin, carol_v4)
+            .unwrap();
+        let carol_v6 = record_of(carol_pin, 6, vec![pay_to(0xC6)]);
+        resolver
+            .observe_edge_name("Carol", carol_pin, carol_v6.clone())
+            .unwrap();
+        let carol = resolver.resolve_principal("Carol").unwrap();
+        assert_eq!(carol.tier, ZookoTier::EdgeName);
+        assert_eq!(carol.record, Some(carol_v6));
+
+        // A directory handle.
+        let dave_v2 = record_of(
+            dave_pin,
+            2,
+            vec![
+                pay_to(0xD2),
+                RoutedCapSlot::SubDirectoryMount {
+                    segment: "ops".to_string(),
+                    child_owner_root: erin_pin,
+                    attenuated_ops_mask: u64::MAX,
+                },
+            ],
+        );
+        resolver
+            .register_directory_record("@dave", dave_pin, dave_v2.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.register_directory_record(
+                "dave",
+                dave_pin,
+                record_of(dave_pin, 1, vec![pay_to(0xD1)])
+            ),
+            Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 2,
+                got: 1
+            })
+        );
+        assert_eq!(
+            resolver.register_directory_record(
+                "dave",
+                dave_pin,
+                record_of(dave_pin, 2, vec![pay_to(0xFF)])
+            ),
+            Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 3,
+                got: 2
+            })
+        );
+        let other_v7 = record_of(other_pin, 7, vec![pay_to(0x67)]);
+        assert_eq!(
+            resolver.register_directory_record("dave", other_pin, other_v7.clone()),
+            Err(NamingError::Petname(PetnameError::PinnedOwnerMismatch {
+                petname: "@dave".to_string(),
+                expected_owner: dave_pin,
+                resolved_owner: other_pin,
+            }))
+        );
+        let dave = resolver.resolve_principal("@dave").unwrap();
+        assert_eq!(dave.tier, ZookoTier::DirectoryName);
+        assert_eq!(dave.record, Some(dave_v2));
+
+        // A mount.
+        let erin_v2 = record_of(erin_pin, 2, vec![pay_to(0xE2)]);
+        assert_eq!(
+            resolver.register_sub_directory_record(dave_pin, "nope", erin_pin, erin_v2.clone()),
+            Err(NamingError::NameNotRegistered)
+        );
+        resolver
+            .register_sub_directory_record(dave_pin, "ops", erin_pin, erin_v2.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.register_sub_directory_record(
+                dave_pin,
+                "ops",
+                erin_pin,
+                record_of(erin_pin, 1, vec![pay_to(0xE1)])
+            ),
+            Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 2,
+                got: 1
+            })
+        );
+        assert_eq!(
+            resolver.register_sub_directory_record(
+                dave_pin,
+                "ops",
+                erin_pin,
+                record_of(erin_pin, 2, vec![pay_to(0xFF)])
+            ),
+            Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 3,
+                got: 2
+            })
+        );
+        resolver
+            .register_sub_directory_record(dave_pin, "ops", erin_pin, erin_v2)
+            .unwrap();
+        assert_eq!(
+            resolver
+                .resolve_hierarchical_slot("@dave/ops/pay", 0)
+                .unwrap()
+                .slot,
+            pay_to(0xE2)
+        );
+        resolver
+            .register_sub_directory_record(
+                dave_pin,
+                "ops",
+                erin_pin,
+                record_of(erin_pin, 3, vec![pay_to(0xE3)]),
+            )
+            .unwrap();
+        assert_eq!(
+            resolver
+                .resolve_hierarchical_slot("@dave/ops/pay", 0)
+                .unwrap()
+                .slot,
+            pay_to(0xE3)
+        );
+
+        // A handle that changed hands is kept again only once it has been forgotten.
+        assert!(resolver.forget_directory_record("@dave"));
+        assert!(!resolver.forget_directory_record("@dave"));
+        resolver
+            .register_directory_record("dave", other_pin, other_v7.clone())
+            .unwrap();
+        assert_eq!(
+            resolver.resolve_principal("@dave").unwrap().record,
+            Some(other_v7)
         );
     }
 }
