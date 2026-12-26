@@ -468,7 +468,7 @@ fn run_network() {
         }
         let frame = t.member.custody_frame(&l, &batch).unwrap();
         let nonce = nonce_of(&m.vault_shares(), seq, 0).unwrap();
-        let word = settlement_word(&frame.statement, nonce, &t.member.inst);
+        let word = settlement_word(&frame.statement, &panzk_zkvm::solana_squared::batch::data_root(&batch.header.zoda), nonce, &t.member.inst);
         let signatures = SIGNERS.into_iter().map(|i| {
             let mut signer = SeatKeys::open(&plans[e].files[3*i], &t.member.inst).unwrap();
             (i as u32, signer.sign(nonce, &word).unwrap())

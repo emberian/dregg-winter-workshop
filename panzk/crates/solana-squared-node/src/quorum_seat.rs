@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault::SettleStatementV3;
 use dsig_solana_wire::claim_run::{bytes, dg};
+use panzk_zkvm::solana_squared::batch::data_root;
 use panzk_zkvm::solana_squared::step::approval::{Approval, settlement_word};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::signed_by;
@@ -187,6 +188,8 @@ impl Seated {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settlement {
     pub statement: SettleStatementV3,
+    /// The root of the data that the batch publishes. The vault does not see it: the program that reads the signatures is given it with them.
+    pub data: [u8; 32],
     /// The number of the one-time keys, and what each signs.
     pub nonce: u64,
     pub word: Root,
@@ -226,7 +229,9 @@ pub fn settlement(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, 
         l1_ref_slot: l1.genesis.saturating_add(public.slot.saturating_mul(l1.slot_len)).max(l1.last_ref).max(taken().map(|d| d.since).max().unwrap_or(0)),
     };
     let nonce = nonce_of(shares, h.seq, 0).ok_or("an epoch with more batches than its keys sign")?;
-    Ok(Some(Settlement { statement, nonce, word: settlement_word(&statement, nonce, inst) }))
+    // Of the data that this node made the batch with, and not of what somebody says of it.
+    let data = data_root(&h.zoda);
+    Ok(Some(Settlement { statement, data, nonce, word: settlement_word(&statement, &data, nonce, inst) }))
 }
 
 fn gcd(a: u64, b: u64) -> u64 {

@@ -104,10 +104,10 @@ impl Bus {
         }
     }
 
-    fn approval(&self, seq: u64) -> Option<(SettleStatementV3, Approval)> {
+    fn approval(&self, seq: u64) -> Option<(SettleStatementV3, [u8; 32], Approval)> {
         let node = &self.nodes[&PeerId::Sequencer];
         let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
-        s.approval(&node.common, seq).map(|(s, a)| (s.statement, a))
+        s.approval(&node.common, seq).map(|(s, a)| (s.statement, s.data, a))
     }
 }
 
@@ -153,10 +153,10 @@ fn the_network_goes_on_under_the_next_keys() {
     for seq in 0..3 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
         b.until(&format!("the committee's word for batch {seq}"), |b| b.approval(seq).is_some());
-        let (statement, a) = b.approval(seq).unwrap();
+        let (statement, data, a) = b.approval(seq).unwrap();
         let head = b.l1.head().unwrap();
         assert_eq!((head.batch, head.committee, head.epoch), if seq == 2 { (2, next, 1) } else { (seq, first, 0) });
-        a.check(&head.committee, &settlement_word(&statement, a.nonce, &inst)).unwrap();
+        a.check(&head.committee, &settlement_word(&statement, &data, a.nonce, &inst)).unwrap();
         let frame = Frame { batch: seq, statement, rotation: (seq == 1).then_some(rotation) };
         assert_eq!(statement.next_committee_or_enc_update, frame.rotation.map_or([0; 32], |r| r.commitment()));
         let mut witness = [Ext3::ZERO; 32];
@@ -212,13 +212,17 @@ fn the_seats_sign_what_a_batch_settles_as() {
     b.loses = None;
     b.until("the word of the one that lost it", |b| b.approval(0).is_some());
 
-    let (s, a) = b.approval(0).unwrap();
+    let (s, data, a) = b.approval(0).unwrap();
     let head = b.l1.head().unwrap();
     assert_eq!((s.instance_id, s.pre_root, s.consumed_to, s.consumed_inbox_chain), (b.l1.vault_address, head.state, 1, head.tip));
     assert!((s.proved_committee_root, s.next_committee_or_enc_update) == (head.committee, [0; 32]) && s.l1_ref_slot >= b.l1.inbox_record(0).unwrap().posted_slot && s.l1_ref_slot <= head.slot);
     let inst = b.nodes[&PeerId::Sequencer].common.env.inst;
     assert_eq!(a.nonce, nonce_of(&b.made.manifest.vault_shares(), 0, 0).unwrap());
-    a.check(&head.committee, &settlement_word(&s, a.nonce, &inst)).unwrap();
+    a.check(&head.committee, &settlement_word(&s, &data, a.nonce, &inst)).unwrap();
+    // It is their word for the data of the header that they certified, and for no other.
+    let strip = b.nodes[&PeerId::Sequencer].common.views[&0].header.zoda;
+    assert_eq!(data, panzk_zkvm::solana_squared::batch::data_root(&strip));
+    assert!(a.check(&head.committee, &settlement_word(&s, &[9; 32], a.nonce, &inst)).is_err());
     // Whatever a member sent, before its restart and after it, is one signature.
     for i in 0..quorum {
         let mut all: Vec<_> = b.sent.iter().filter(|x| x.0 == i).map(|x| &x.1).collect();
