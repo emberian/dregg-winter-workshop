@@ -27,8 +27,8 @@ Implements the algebraic and deferred-accumulation core of Lock A over binary ex
 
 2. **`WARP` (`2025/753`) × `Π_GBF2` (`2026/538`) Commitment-Free Holographic Deferred Accumulation**:
    - Adapts the deferred-accumulation structure (`OuterAccClaim`, `DeferredAccState` with `claimsRoot`,
-     `AccOp.fold`, `AccOp.decideRoot`): internal nodes fold `K` child claims with **`0` codeword
-     openings and `0` committed structure-matrix openings** (`batchFoldOps_zero_deciderCost`), while
+     `AccOp.fold`, `AccOp.decideRoot`): internal nodes fold `K` independently answered claims
+     with no root-decider calls (`batchFoldOps_zero_deciderCost`), while
      the root decider flushes `claimsRoot = []` (`decideRoot_flushes_claims_root`) and rejects any
      invalid folded evaluation or `Π_GBF2` structure claim (`decideRoot_rejects_invalid_folded_claim`).
    - A verified batch fold (`buildVerifiedFoldOps`, Rust `verify_gbf2_batch_fold`) enters its claims
@@ -966,12 +966,25 @@ def emptyDeferredAccState (E : Type) [CommRingOps E] : DeferredAccState E where
   lastDeciderVerdict := none
   rejectedBatches    := 0
 
-/-- Root decider verification predicate checking BOTH the folded `WARP` evaluation claim AND the
-folded commitment-free `Π_GBF2` holographic structure equation, with no reduced claim of a verified
-batch fold left undischarged. -/
+/-- The two folded equations submitted together to a root decider. A call
+contains the exact pending batch and both answers and targets before reset.
+Its cost here is one invocation of this algebraic test. -/
+structure RootRequest (E : Type) where
+  pending : List (E × OuterAccClaim E)
+  reduced : List (Gbf2Reduced E)
+  evalAnswer : E
+  evalTarget : E
+  structAnswer : E
+  structTarget : E
+
+def rootRequest {E : Type} (s : DeferredAccState E) : RootRequest E :=
+  ⟨s.claimsRoot, s.pendingReduced, s.foldedWitEval, s.foldedEvalTarget, s.foldedWitStruct, s.foldedStructTarget⟩
+
+def RootRequest.check {E : Type} [DecidableEq E] (r : RootRequest E) : Bool :=
+  decide (r.evalAnswer = r.evalTarget ∧ r.structAnswer = r.structTarget ∧ r.reduced = [])
+
 def deciderChecksPass {E : Type} [DecidableEq E] (s : DeferredAccState E) : Bool :=
-  decide (s.foldedWitEval = s.foldedEvalTarget ∧ s.foldedWitStruct = s.foldedStructTarget ∧
-    s.pendingReduced = [])
+  (rootRequest s).check
 
 /-- Flushed accumulator invariant (`claimsRoot = []`, zeroed folded accumulators, nothing pending). -/
 def IsFlushedAccState {E : Type} [CommRingOps E] (s : DeferredAccState E) : Prop :=
@@ -995,20 +1008,10 @@ inductive AccOp (E : Type) where
   | discharge (openedEval openedStruct : List E)
   deriving DecidableEq, Repr
 
-/-- Execute one `AccOp E`. -/
-def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
-    (s : DeferredAccState E) : AccOp E → DeferredAccState E
-  | .fold γ cl u v =>
-    { s with
-      phaseCount         := s.phaseCount + 1
-      rbrNum             := s.rbrNum + cl.stepRbrCharge
-      claimsRoot         := s.claimsRoot ++ [(γ, cl)]
-      foldedWitEval      := add s.foldedWitEval (mul γ u)
-      foldedEvalTarget   := add s.foldedEvalTarget (mul γ cl.evalTarget)
-      foldedWitStruct    := add s.foldedWitStruct (mul γ v)
-      foldedStructTarget := add s.foldedStructTarget (mul γ cl.gbfStructTarget) }
-  | .decideRoot =>
-    if deciderChecksPass s then
+/-- Update the queue from the actual decision returned by the callback. -/
+def finishRoot {E : Type} [CommRingOps E] (s : DeferredAccState E) (ok : Bool) :
+    DeferredAccState E :=
+    if ok then
       { phaseCount         := s.phaseCount
         rbrNum             := s.rbrNum
         decided            := s.decided ++ s.claimsRoot.map Prod.snd
@@ -1032,6 +1035,19 @@ def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
         foldedStructTarget := zero
         lastDeciderVerdict := some false
         rejectedBatches    := s.rejectedBatches + 1 }
+/-- Execute one `AccOp E`. -/
+def stepAccOp {E : Type} [CommRingOps E] [DecidableEq E]
+    (s : DeferredAccState E) : AccOp E → DeferredAccState E
+  | .fold γ cl u v =>
+    { s with
+      phaseCount         := s.phaseCount + 1
+      rbrNum             := s.rbrNum + cl.stepRbrCharge
+      claimsRoot         := s.claimsRoot ++ [(γ, cl)]
+      foldedWitEval      := add s.foldedWitEval (mul γ u)
+      foldedEvalTarget   := add s.foldedEvalTarget (mul γ cl.evalTarget)
+      foldedWitStruct    := add s.foldedWitStruct (mul γ v)
+      foldedStructTarget := add s.foldedStructTarget (mul γ cl.gbfStructTarget) }
+  | .decideRoot => finishRoot s (deciderChecksPass s)
   | .reduced p => { s with pendingReduced := s.pendingReduced ++ [p] }
   | .discharge oe os => { s with pendingReduced := gbf2DischargeHead oe os s.pendingReduced }
 
@@ -1056,58 +1072,147 @@ def countDeciderOps {E : Type} : List (AccOp E) → Nat
   | .reduced _ :: rest => countDeciderOps rest
   | .discharge _ _ :: rest => countDeciderOps rest
 
-/-- Honest `K`-claim internal folding batch at per-claim challenges `(γ_i, claim_i)`. -/
-def buildBatchFoldOps {E : Type} (batch : List (E × OuterAccClaim E)) : List (AccOp E) :=
-  batch.map fun p => AccOp.fold p.1 p.2 p.2.evalTarget p.2.gbfStructTarget
+/-- The prover supplies both evaluations by key and point. Neither operation
+receives a claimed value or a batching scalar. Authentication of this source
+against commitments is external to the algebraic accumulator. -/
+structure FoldSource (E : Type) where
+  witness : List UInt8 → List E → E
+  matrix : List UInt8 → List E → E
+
+def FoldSource.evalAt {E : Type} (src : FoldSource E) (c : OuterAccClaim E) :=
+  src.witness c.wordRoot c.evalPoint
+
+def FoldSource.structAt {E : Type} (src : FoldSource E) (c : OuterAccClaim E) :=
+  src.matrix c.vkDigest c.structPoint
+
+def buildBatchFoldOps {E : Type} (src : FoldSource E)
+    (batch : List (E × OuterAccClaim E)) : List (AccOp E) :=
+  batch.map fun p => .fold p.1 p.2 (src.evalAt p.2) (src.structAt p.2)
 
 def sumBatchRbr {E : Type} : List (E × OuterAccClaim E) → Nat
   | [] => 0
   | (_, cl) :: rest => cl.stepRbrCharge + sumBatchRbr rest
 
-/-- **$K$-Claim Internal `WARP` × `Π_GBF2` Folding Uses Zero Decider Openings
-(`batchFoldOps_zero_deciderCost`)**:
-For any $K$ and arbitrary challenges $\gamma_i \in E$, internal folding incurs `0` decider openings,
-records all `(γ_i, claim_i)` in `claimsRoot`, advances `phaseCount` by `K` and `rbrNum` by
-`sumBatchRbr batch`, and preserves folded evaluation & structure equality. -/
+/-- Instrumented execution. The callback result logged for a root is the
+one used for promotion or rejection. Internal folds have no callback. -/
+def runWithDecider {E : Type} [CommRingOps E] [DecidableEq E]
+    (check : RootRequest E → Bool) :
+    DeferredAccState E → List (AccOp E) → DeferredAccState E × List (RootRequest E × Bool)
+  | s, [] => (s, [])
+  | s, .fold γ c u v :: rest => runWithDecider check (stepAccOp s (.fold γ c u v)) rest
+  | s, .reduced p :: rest => runWithDecider check (stepAccOp s (.reduced p)) rest
+  | s, .discharge oe os :: rest => runWithDecider check (stepAccOp s (.discharge oe os)) rest
+  | s, .decideRoot :: rest =>
+    let req := rootRequest s
+    let ok := check req
+    let result := runWithDecider check (finishRoot s ok) rest
+    (result.1, (req, ok) :: result.2)
+
+/-- The instrumented run agrees with the original machine, including
+arbitrary interleavings and rejected batches. -/
+theorem decider_trace {E : Type} [CommRingOps E] [DecidableEq E]
+    (s : DeferredAccState E) (ops : List (AccOp E)) :
+    let out := runWithDecider RootRequest.check s ops
+    out.1 = runAccOps s ops ∧ out.2.length = countDeciderOps ops := by
+  induction ops generalizing s with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons op rest ih =>
+    cases op with
+    | fold γ c u v => exact ih (stepAccOp s (.fold γ c u v))
+    | reduced p => exact ih (stepAccOp s (.reduced p))
+    | discharge oe os => exact ih (stepAccOp s (.discharge oe os))
+    | decideRoot =>
+      obtain ⟨a, b⟩ := ih (stepAccOp s .decideRoot)
+      exact ⟨a, (congrArg Nat.succ b).trans (Nat.add_comm _ 1)⟩
+
+def weighted {E : Type} [CommRingOps E] (f : OuterAccClaim E → E) (start : E)
+    (batch : List (E × OuterAccClaim E)) : E :=
+  batch.foldl (fun a p => add a (mul p.1 (f p.2))) start
+
+/-- No root-check calls for any callback, including a rejecting one. For
+arbitrary answers, the two updated witness folds are computed from the source
+and the target folds from the claims. No initial equality is required. -/
 theorem batchFoldOps_zero_deciderCost {E : Type} [CommRingOps E] [DecidableEq E]
-    (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E)
-    (hEvalEq : s.foldedWitEval = s.foldedEvalTarget)
-    (hStructEq : s.foldedWitStruct = s.foldedStructTarget) :
-    let sEnd := runAccOps s (buildBatchFoldOps batch)
-    countDeciderOps (buildBatchFoldOps batch) = 0 ∧
-    sEnd.decided = s.decided ∧
-    sEnd.claimsRoot = s.claimsRoot ++ batch ∧
-    sEnd.phaseCount = s.phaseCount + batch.length ∧
-    sEnd.rbrNum = s.rbrNum + sumBatchRbr batch ∧
-    sEnd.foldedWitEval = sEnd.foldedEvalTarget ∧
-    sEnd.foldedWitStruct = sEnd.foldedStructTarget := by
+    (src : FoldSource E) (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E) :
+    let ops := buildBatchFoldOps src batch
+    let t := runAccOps s ops
+    countDeciderOps ops = 0 ∧
+    t.decided = s.decided ∧
+    t.claimsRoot = s.claimsRoot ++ batch ∧
+    t.phaseCount = s.phaseCount + batch.length ∧
+    t.rbrNum = s.rbrNum + sumBatchRbr batch ∧
+    (∀ check, runWithDecider check s ops = (t, [])) ∧
+    t.foldedWitEval = weighted src.evalAt s.foldedWitEval batch ∧
+    t.foldedEvalTarget = weighted OuterAccClaim.evalTarget s.foldedEvalTarget batch ∧
+    t.foldedWitStruct = weighted src.structAt s.foldedWitStruct batch ∧
+    t.foldedStructTarget = weighted OuterAccClaim.gbfStructTarget s.foldedStructTarget batch := by
   induction batch generalizing s with
   | nil =>
-    exact ⟨rfl, rfl, (List.append_nil s.claimsRoot).symm,
-      (Nat.add_zero _).symm, (Nat.add_zero _).symm, hEvalEq, hStructEq⟩
-  | cons hd tl ih =>
-    rcases hd with ⟨γ, cl⟩
-    let s₁ := stepAccOp s (.fold γ cl cl.evalTarget cl.gbfStructTarget)
-    have hE₁ : s₁.foldedWitEval = s₁.foldedEvalTarget := by
-      dsimp only [s₁, stepAccOp]; rw [hEvalEq]
-    have hS₁ : s₁.foldedWitStruct = s₁.foldedStructTarget := by
-      dsimp only [s₁, stepAccOp]; rw [hStructEq]
-    obtain ⟨hC, hDec, hCr, hPh, hRbr, hEEnd, hSEnd⟩ := ih s₁ hE₁ hS₁
-    simp only [s₁, buildBatchFoldOps, List.map_cons, runAccOps, countDeciderOps, sumBatchRbr,
-      List.length_cons, stepAccOp] at hC hDec hCr hPh hRbr hEEnd hSEnd ⊢
-    refine ⟨hC, hDec, ?_, ?_, ?_, hEEnd, hSEnd⟩
-    · rw [hCr, List.append_assoc, List.singleton_append]
-    · omega
-    · omega
+    exact ⟨rfl, rfl, (List.append_nil s.claimsRoot).symm, rfl, rfl,
+      fun _ => rfl, rfl, rfl, rfl, rfl⟩
+  | cons p tl ih =>
+    obtain ⟨γ, cl⟩ := p
+    obtain ⟨hc, hd, hq, hn, hr, ht, he, hu, hs, hv⟩ :=
+      ih (stepAccOp s (.fold γ cl (src.evalAt cl) (src.structAt cl)))
+    refine ⟨hc, hd, ?_, ?_, ?_, ht, he, hu, hs, hv⟩
+    · exact hq.trans (List.append_assoc s.claimsRoot [(γ, cl)] tl)
+    · simp only [stepAccOp] at hn
+      exact hn.trans (by simp only [List.length_cons]; omega)
+    · simp only [stepAccOp] at hr
+      exact hr.trans (Nat.add_assoc _ _ _)
 
-/-- **Root Decider Flushes `claimsRoot = []` in Cost `1` (`decideRoot_flushes_claims_root`)**. -/
+/-- The honest case follows from pointwise agreement at the actual queries. -/
+theorem batchFoldOps_correct {E : Type} [CommRingOps E] [DecidableEq E]
+    (src : FoldSource E) (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E)
+    (ready : s.pendingReduced = [])
+    (he : s.foldedWitEval = s.foldedEvalTarget)
+    (hs : s.foldedWitStruct = s.foldedStructTarget)
+    (h : ∀ p ∈ batch, src.evalAt p.2 = p.2.evalTarget ∧ src.structAt p.2 = p.2.gbfStructTarget) :
+    deciderChecksPass (runAccOps s (buildBatchFoldOps src batch)) = true := by
+  induction batch generalizing s with
+  | nil => exact decide_eq_true ⟨he, hs, ready⟩
+  | cons p rest ih =>
+    obtain ⟨a, b⟩ := h p List.mem_cons_self
+    apply ih (stepAccOp s (.fold p.1 p.2 (src.evalAt p.2) (src.structAt p.2)))
+    · exact ready
+    · simp only [stepAccOp, he, a]
+    · simp only [stepAccOp, hs, b]
+    · exact fun q hq => h q (List.mem_cons_of_mem _ hq)
+
+/-- A single callback on the pre-flush queue, on both outcomes. Its reply
+determines exactly which claims are promoted and whether a rejection is charged. -/
 theorem decideRoot_flushes_claims_root {E : Type} [CommRingOps E] [DecidableEq E]
     (s : DeferredAccState E) :
-    let s' := stepAccOp s .decideRoot
-    IsFlushedAccState s' ∧ countDeciderOps ([AccOp.decideRoot] : List (AccOp E)) = 1 := by
-  intro s'
-  dsimp only [s', stepAccOp, IsFlushedAccState, countDeciderOps]
-  cases deciderChecksPass s <;> exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
+    let t := stepAccOp s .decideRoot
+    IsFlushedAccState t ∧
+    runWithDecider RootRequest.check s [.decideRoot] =
+      (t, [(rootRequest s, deciderChecksPass s)]) ∧
+    t.lastDeciderVerdict = some (deciderChecksPass s) ∧
+    t.decided = (if deciderChecksPass s then s.decided ++ s.claimsRoot.map Prod.snd else s.decided) ∧
+    t.rejectedBatches = s.rejectedBatches + (if deciderChecksPass s then 0 else 1) ∧
+    countDeciderOps ([AccOp.decideRoot] : List (AccOp E)) = 1 := by
+  intro t
+  refine ⟨?_, rfl, ?_⟩ <;>
+    simp only [t, stepAccOp, finishRoot, IsFlushedAccState, countDeciderOps] <;>
+    cases deciderChecksPass s <;> simp
+
+/-- Changing just the final structure target keeps both supplied answers
+fixed. With nonzero weight, an accepted batch must now be rejected, even
+if some earlier terms canceled each other. -/
+#tooth changed_structure_target_rejected :
+    ∀ {E : Type} [LawfulIntegralDomain E] [DecidableEq E] (src : FoldSource E)
+      (s : DeferredAccState E) (c : OuterAccClaim E) (γ x : E),
+      γ ≠ zero → x ≠ c.gbfStructTarget →
+      deciderChecksPass (runAccOps s (buildBatchFoldOps src [(γ, c)])) = true →
+      deciderChecksPass (runAccOps s
+        (buildBatchFoldOps src [(γ, { c with gbfStructTarget := x })])) = false := by
+  intro E _ _ src s c γ x hγ hx h
+  unfold deciderChecksPass RootRequest.check at h
+  have good : add s.foldedWitStruct (mul γ (src.structAt c)) =
+      add s.foldedStructTarget (mul γ c.gbfStructTarget) := (of_decide_eq_true h).2.1
+  apply decide_eq_false
+  intro bad
+  exact hx (LawfulIntegralDomain.mul_left_cancel hγ (add_left_cancel (bad.2.1.symm.trans good)))
 
 /-- **`#tooth` — Root Decider Rejects Invalid Folded Claims (`decideRoot_rejects_invalid_folded_claim`)**:
 Whenever `foldedWitEval ≠ foldedEvalTarget` or `foldedWitStruct ≠ foldedStructTarget`, `.decideRoot`
@@ -1122,17 +1227,23 @@ and promotes **zero** invalid claims into `decided`. -/
       s'.decided = s.decided ∧
       s'.claimsRoot = [] := by
   intro E _ _ s hInvalid s'
-  dsimp only [s', stepAccOp]
+  dsimp only [s', stepAccOp, finishRoot]
   rw [hInvalid]
   exact ⟨rfl, rfl, rfl, rfl⟩
 
 /-! ### 4.1 The reduced claim of a verified batch fold -/
 
+/-- In the verified sum-check path, staged targets remain provisional until
+the corresponding reduced claim is discharged. Only buildVerifiedFoldOps
+exposes this construction and always appends the obligation. -/
+private def provisionalFolds {E : Type} (batch : List (E × OuterAccClaim E)) : List (AccOp E) :=
+  batch.map fun p => .fold p.1 p.2 p.2.evalTarget p.2.gbfStructTarget
+
 /-- The internal folds of a batch change neither the decided claims nor the pending reduced ones. -/
 theorem batchFoldOps_keeps {E : Type} [CommRingOps E] [DecidableEq E]
     (batch : List (E × OuterAccClaim E)) (s : DeferredAccState E) :
-    (runAccOps s (buildBatchFoldOps batch)).decided = s.decided ∧
-    (runAccOps s (buildBatchFoldOps batch)).pendingReduced = s.pendingReduced := by
+    (runAccOps s (provisionalFolds batch)).decided = s.decided ∧
+    (runAccOps s (provisionalFolds batch)).pendingReduced = s.pendingReduced := by
   induction batch generalizing s with
   | nil => exact ⟨rfl, rfl⟩
   | cons hd tl ih =>
@@ -1142,7 +1253,7 @@ theorem batchFoldOps_keeps {E : Type} [CommRingOps E] [DecidableEq E]
 folds, then the reduced claim `p` they end at. -/
 def buildVerifiedFoldOps {E : Type} (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) :
     List (AccOp E) :=
-  buildBatchFoldOps batch ++ [AccOp.reduced p]
+  provisionalFolds batch ++ [AccOp.reduced p]
 
 theorem verifiedFoldOps_state {E : Type} [CommRingOps E] [DecidableEq E]
     (batch : List (E × OuterAccClaim E)) (p : Gbf2Reduced E) (s : DeferredAccState E) :
@@ -1342,7 +1453,7 @@ theorem deployableMosaicExample_valid_witness :
 2. 3-claim `WARP` × `Π_GBF2` commitment-free internal folding (`countDeciderOps = 0`, `phaseCount = 3`,
    `claimsRoot.length = 3`) followed by `.decideRoot` flush (`claimsRoot = []`, `lastDeciderVerdict = some true`,
    all 3 claims promoted to `decided`);
-3. Dishonest folded claim rejection (`lastDeciderVerdict = some false`, `rejectedBatches = 1`, `decided = []`). -/
+3. Mutation of the last structure target in the same batch causes rejection (`lastDeciderVerdict = some false`, `rejectedBatches = 1`, `decided = []`). -/
 theorem mosaicGbf2Acc_k192_end_to_end_witness :
     let desc := packMosaicLayout [(0, 2), (1, 1), (2, 1)]
     let t0 : List K192 := [K192.ofWords 3 1 0, K192.ofWords 5 2 1, K192.ofWords 7 0 4, K192.ofWords 9 8 2]
@@ -1355,26 +1466,39 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
     let G := assembleMosaicTable K192 desc tables
     let r2 : List K192 := [K192.ofWords 0x1234 5 9, K192.ofWords 0x5678 3 1]
     let r1 : List K192 := [K192.ofWords 0x9abc 7 2]
+    let src : FoldSource K192 :=
+      { witness := fun root r =>
+          let slot : MosaicSubcubeSlot :=
+            if root = [1, 2] then ⟨0, 2, 0⟩ else if root = [3, 4] then ⟨1, 1, 4⟩ else ⟨2, 1, 6⟩
+          mleEvalPoly G (r ++ slot.suffixPoint K192 3)
+        matrix := fun key r =>
+          let slot : MosaicSubcubeSlot :=
+            if key = [9, 1] then ⟨1, 1, 4⟩ else if key = [9, 2] then ⟨2, 1, 6⟩ else ⟨0, 2, 0⟩
+          mleEvalPoly G (r ++ slot.suffixPoint K192 3) }
     let cl₁ : OuterAccClaim K192 :=
-      ⟨[1, 2], [9, 9], r2, mleEvalPoly t0 r2, r1, K192.ofWords 42 1 0, 3⟩
+      ⟨[1, 2], [9, 1], r2, mleEvalPoly t0 r2, r1, mleEvalPoly t1 r1, 3⟩
     let cl₂ : OuterAccClaim K192 :=
-      ⟨[3, 4], [9, 9], r1, mleEvalPoly t1 r1, r1, K192.ofWords 77 2 0, 3⟩
+      ⟨[3, 4], [9, 2], r1, mleEvalPoly t1 r1, r1, mleEvalPoly t2 r1, 3⟩
     let cl₃ : OuterAccClaim K192 :=
-      ⟨[5, 6], [9, 9], r1, mleEvalPoly t2 r1, r1, K192.ofWords 91 4 0, 3⟩
+      ⟨[5, 6], [9, 3], r1, mleEvalPoly t2 r1, r2, mleEvalPoly t0 r2, 3⟩
     let batch : List (K192 × OuterAccClaim K192) :=
       [(K192.ofWords 2 1 0, cl₁), (K192.ofWords 5 3 1, cl₂), (K192.ofWords 9 7 2, cl₃)]
     let s₀ := emptyDeferredAccState K192
-    let inFlight := runAccOps s₀ (buildBatchFoldOps batch)
+    let inFlight := runAccOps s₀ (buildBatchFoldOps src batch)
     let flushed := stepAccOp inFlight .decideRoot
-    let badCl : OuterAccClaim K192 := ⟨[1], [9], [], one, [], one, 1⟩
-    let bad := stepAccOp (stepAccOp s₀ (.fold one badCl zero one)) .decideRoot
+    let badCl := { cl₃ with gbfStructTarget := add cl₃.gbfStructTarget one }
+    let badBatch := [(K192.ofWords 2 1 0, cl₁), (K192.ofWords 5 3 1, cl₂), (K192.ofWords 9 7 2, badCl)]
+    let bad := stepAccOp (runAccOps s₀ (buildBatchFoldOps src badBatch)) .decideRoot
     desc.valid = true ∧
     desc.fitsWire = true ∧
     G.length = 8 ∧
     mleEvalPoly G (r2 ++ (⟨0, 2, 0⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t0 r2 ∧
     mleEvalPoly G (r1 ++ (⟨1, 1, 4⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t1 r1 ∧
     mleEvalPoly G (r1 ++ (⟨2, 1, 6⟩ : MosaicSubcubeSlot).suffixPoint K192 3) = mleEvalPoly t2 r1 ∧
-    countDeciderOps (buildBatchFoldOps batch) = 0 ∧
+    countDeciderOps (buildBatchFoldOps src batch) = 0 ∧
+    (∀ check, runWithDecider check s₀ (buildBatchFoldOps src batch) = (inFlight, [])) ∧
+    runWithDecider RootRequest.check inFlight [.decideRoot] =
+      (flushed, [(rootRequest inFlight, true)]) ∧
     inFlight.claimsRoot.length = 3 ∧
     inFlight.phaseCount = 3 ∧
     inFlight.rbrNum = 9 ∧
@@ -1384,7 +1508,7 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
     bad.lastDeciderVerdict = some false ∧
     bad.rejectedBatches = 1 ∧
     bad.decided = [] := by
-  intro desc t0 t1 t2 tables G r2 r1 cl₁ cl₂ cl₃ batch s₀ inFlight flushed badCl bad
+  intro desc t0 t1 t2 tables G r2 r1 src cl₁ cl₂ cl₃ batch s₀ inFlight flushed badCl badBatch bad
   have hVal : desc.valid = true := by decide
   have hNu : desc.totalVars = 3 := by decide
   have hSizes : ∀ s ∈ desc.slots, (tables s.tableId).length = 2 ^ s.logSize := by
@@ -1398,28 +1522,33 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
   have c2 := mosaicSubcube_complete desc tables ⟨2, 1, 6⟩ r1 hVal hSizes (by decide) rfl
   dsimp only at c0 c1 c2
   rw [hNu] at c0 c1 c2
-  have hBatch := batchFoldOps_zero_deciderCost batch s₀ rfl rfl
-  dsimp only at hBatch
-  have hPass : deciderChecksPass inFlight = true :=
-    decide_eq_true ⟨hBatch.2.2.2.2.2.1, hBatch.2.2.2.2.2.2, (batchFoldOps_keeps batch s₀).2⟩
-  have hFlushedCr : flushed.claimsRoot = [] := by
-    dsimp only [flushed, stepAccOp]; rw [hPass]; rfl
-  have hFlushedV : flushed.lastDeciderVerdict = some true := by
-    dsimp only [flushed, stepAccOp]; rw [hPass]; rfl
-  have hFlushedD : flushed.decided = [cl₁, cl₂, cl₃] := by
-    dsimp only [flushed, stepAccOp]; rw [hPass]; simp only [↓reduceIte]
-    rw [hBatch.2.1, hBatch.2.2.1]; rfl
-  have hBadFail : deciderChecksPass (stepAccOp s₀ (.fold one badCl zero one)) = false := by
-    unfold deciderChecksPass
-    refine decide_eq_false ?_
-    rintro ⟨hEq, _⟩
-    dsimp only [s₀, emptyDeferredAccState, stepAccOp, badCl] at hEq
-    rw [mul_zero, add_zero, mul_one, zero_add] at hEq
-    exact absurd hEq (by decide +kernel)
+  obtain ⟨hc, hd, hq, hn, hr, ht, _⟩ := batchFoldOps_zero_deciderCost src batch s₀
+  have hPass : deciderChecksPass inFlight = true := by
+    apply batchFoldOps_correct src batch s₀ rfl rfl rfl
+    intro p hp
+    simp only [batch, List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl | rfl
+    · exact ⟨c0.2.2, c1.2.2⟩
+    · exact ⟨c1.2.2, c2.2.2⟩
+    · exact ⟨c2.2.2, c0.2.2⟩
+  obtain ⟨hFlush, hRun, hVerdict, hPromote, _⟩ := decideRoot_flushes_claims_root inFlight
+  rw [hPass] at hRun hVerdict hPromote
+  have hDecided : flushed.decided = [cl₁, cl₂, cl₃] := by
+    change inFlight.decided = s₀.decided at hd
+    change inFlight.claimsRoot = s₀.claimsRoot ++ batch at hq
+    rw [hd, hq] at hPromote
+    exact hPromote
+  have hWrong : add cl₃.gbfStructTarget one ≠ cl₃.gbfStructTarget := by
+    intro h
+    exact LawfulIntegralDomain.zero_ne_one (add_left_cancel (h.trans (add_zero _).symm)).symm
+  let s₂ := runAccOps s₀ (buildBatchFoldOps src
+    [(K192.ofWords 2 1 0, cl₁), (K192.ofWords 5 3 1, cl₂)])
+  have hBadFail := changed_structure_target_rejected src s₂ cl₃ (K192.ofWords 9 7 2)
+    (add cl₃.gbfStructTarget one) (by decide +kernel) hWrong hPass
   have hBad := decideRoot_rejects_invalid_folded_claim _ hBadFail
   exact ⟨hVal, by decide, c0.1, c0.2.2, c1.2.2, c2.2.2,
-    hBatch.1, by rw [hBatch.2.2.1]; rfl, hBatch.2.2.2.1, hBatch.2.2.2.2.1,
-    hFlushedCr, hFlushedV, hFlushedD, hBad.1, hBad.2.1, hBad.2.2.1⟩
+    hc, ht, hRun, congrArg List.length hq, hn, hr, hFlush.1, hVerdict, hDecided,
+    hBad.1, hBad.2.1, hBad.2.2.1⟩
 
 #assert_std_axioms
   mleEvalPoly_eq_binPcsMleEval
@@ -1432,7 +1561,10 @@ theorem mosaicGbf2Acc_k192_end_to_end_witness :
   mosaicSubcube_extract_unique
   mosaicSubcube_complete
   mosaic_overlapping_subcubes_alias_tooth
+  decider_trace
   batchFoldOps_zero_deciderCost
+  batchFoldOps_correct
+  changed_structure_target_rejected
   decideRoot_flushes_claims_root
   decideRoot_rejects_invalid_folded_claim
   batchFoldOps_keeps

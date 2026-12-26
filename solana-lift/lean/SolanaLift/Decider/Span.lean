@@ -132,10 +132,10 @@ theorem settled_span_receipt
     (joins : List (PairRecord K192)) (root : PairRecord K192)
     (tree : SpanTree H Q s.inst registered keys s.pre s.post s.outputs
       (joins.map PairRecord.pending))
-    (out : DeferredAccState K192)
+    (src : FoldSource K192) (out : DeferredAccState K192)
     (decision : settle (joins.map PairRecord.pending)
       (runAccOps (emptyDeferredAccState K192)
-        (buildBatchFoldOps (pairClaims (joins ++ [root])))) root.pending = some out)
+        (buildBatchFoldOps src (pairClaims (joins ++ [root])))) root.pending = some out)
     {p proof opener frame : List UInt8} (matchesPublic : s.matchesFrame frame)
     (q : Query) (he : q.ex.length = 8) (hs : q.sx.length = 8)
     (link : root.pending = pending (q.packed (s.boundary registry) (frameBoundary frame)))
@@ -161,8 +161,8 @@ theorem settled_span_receipt
        ∃ w, (p.drop offWitRoot0).take 32 = assignmentRoot w ∧
          circuitSatisfied reducedCircuit ((state.drop 136).take frameBytes) w)) := by
   intro state
-  obtain ⟨run, _, _, _, _, checks, _, flushed, _, promoted, count⟩ :=
-    span_claims_single_decision nb leafSound joins root tree out decision
+  obtain ⟨run, _, _, _, _, _, checks, _, flushed, _, promoted, count⟩ :=
+    span_claims_single_decision nb leafSound joins root tree src out decision
   have h := checks root.pending List.mem_cons_self
   rw [link] at h
   obtain ⟨valid, f, key, ok⟩ := registered_span_satisfying_opening

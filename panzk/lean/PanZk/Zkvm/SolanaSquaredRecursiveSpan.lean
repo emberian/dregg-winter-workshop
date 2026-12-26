@@ -67,7 +67,7 @@ theorem decidePending_spec {s out : DeferredAccState E} {p : PendingReducedFold 
     cases Option.some.inj ok
     obtain ⟨a, b⟩ := (discharge_iff p).mp hp
     refine ⟨a, b, (decideRoot_flushes_claims_root s).1, ?_⟩
-    simp [stepAccOp, hs]
+    simp [stepAccOp, finishRoot, hs]
   · contradiction
 
 #tooth pending_matrix_mismatch_blocks_promotion :
@@ -164,19 +164,22 @@ private theorem pairClaims_length (records : List (PairRecord E)) :
 /-- Each of the n−1 joins and the last frame pair records two claims.
 In the worker's postorder the unreleased accumulator contains exactly
 these 2n entries. Successful discharge followed by the single root
-decision promotes those same entries in order, with no earlier decision. -/
+decision promotes those same entries in order, with no earlier decision.
+The independently supplied evaluations are indexed by root or key and point. -/
 theorem span_claims_single_decision
     (nb : ¬ Book.Broken H Q)
     (leafSound : ∀ key u v w, registered key u v w → IsRun H Q inst u v w)
     (joins : List (PairRecord E)) (root : PairRecord E)
     (tree : SpanTree H Q inst registered ks a b o (joins.map PairRecord.pending))
-    (out : DeferredAccState E) :
+    (src : FoldSource E) (out : DeferredAccState E) :
     let batch := pairClaims (joins ++ [root])
-    let ops := buildBatchFoldOps batch
+    let ops := buildBatchFoldOps src batch
     let waiting := runAccOps (emptyDeferredAccState E) ops
     settle (joins.map PairRecord.pending) waiting root.pending = some out →
       IsRun H Q inst a b o ∧
-      countDeciderOps ops = 0 ∧ waiting.decided = [] ∧
+      countDeciderOps ops = 0 ∧
+      (∀ check, runWithDecider check (emptyDeferredAccState E) ops = (waiting, [])) ∧
+      waiting.decided = [] ∧
       waiting.claimsRoot = batch ∧ waiting.phaseCount = 2 * ks.length ∧
       (∀ q ∈ root.pending :: joins.map PairRecord.pending, q.witness.holds ∧ q.matrix.holds) ∧
       out = stepAccOp waiting .decideRoot ∧ IsFlushedAccState out ∧
@@ -185,8 +188,8 @@ theorem span_claims_single_decision
   intro batch ops waiting ok
   obtain ⟨run, n, checked, empty, verdict, promoted⟩ :=
     heterogeneous_span_settles nb leafSound tree ok
-  obtain ⟨cost, undecided, entries, count, _⟩ :=
-    batchFoldOps_zero_deciderCost batch (emptyDeferredAccState E) rfl rfl
+  obtain ⟨cost, undecided, entries, count, _, trace, _⟩ :=
+    batchFoldOps_zero_deciderCost src batch (emptyDeferredAccState E)
   have size : batch.length = 2 * ks.length := by
     rw [List.length_map] at n
     simp only [batch, pairClaims_length, List.length_append, List.length_singleton, n]
@@ -197,7 +200,7 @@ theorem span_claims_single_decision
     rw [Nat.zero_add, size] at count
     exact count
   rw [pre, pending, List.nil_append] at promoted
-  refine ⟨run, cost, pre, pending, phases, checked, ?_, empty, verdict, promoted, ?_⟩
+  refine ⟨run, cost, trace, pre, pending, phases, checked, ?_, empty, verdict, promoted, ?_⟩
   · unfold settle at ok
     split at ok
     · unfold decidePending at ok
