@@ -857,6 +857,24 @@
         {"lean": "cPush", "symbol": "tl_push", "rust": "identity/crates/dregg-toolcall/src/layout.rs::tl_push", "member": "PanZk.WitnessedCall.LayoutC.Ops.push", "model": "PanZk.WitnessedCall.LayoutCSound.instModel", "meaning": "appends w to the output, whose length is the token t, and returns the new length (the model: append)"}
       ]
     },
+    "panzk/lean/PanZk/Zkvm/HonestCoresC.lean": {
+      "namespace": "PanZk.Zkvm.HonestCoresC",
+      "linked_by": "panzk/crates/solana-squared-node/build.rs",
+      "model_files": [
+        "panzk/lean/PanZk/Zkvm/HonestCoresCSound.lean"
+      ],
+      "models": "One instance, `PanZk.Zkvm.HonestCoresCSound.instModel`: the input a list of naturals, the output a list a push appends to; `decideSignsOnce_eq_model` proves `hc_signs_once_decide` equal to `SignsOnce.write` over `(run, height, round)` places with compaction floor, `decideVoter_eq_model` proves `hc_voter_decide` equal to the monotone finality voter WAL guard, `decideHolderRecord_eq_model` proves `hc_holder_record_decide` equal to `SignsOnce.write Signed.place` (`HolderRecord`), and `runHolderPlan_eq_planned` proves `hc_holder_plan` equal to `Holder.planned`.",
+      "leaves_to_rust": [
+        {
+          "source": "panzk/crates/solana-squared-node/src/honest_cores.rs",
+          "text": "This module supplies those two operations (`hc_word`, `hc_push`) over a [`Cx`] whose address every call passes, so the code keeps no global state, and writes the inputs in the encodings the Lean module's docstring fixes."
+        }
+      ],
+      "ops": [
+        {"lean": "cWord", "symbol": "hc_word", "rust": "panzk/crates/solana-squared-node/src/honest_cores.rs::hc_word", "member": "PanZk.Zkvm.HonestCoresC.Ops.word", "model": "PanZk.Zkvm.HonestCoresCSound.instModel", "meaning": "word i of the input, zero past its end (the model: entry i of the list L)"},
+        {"lean": "cPush", "symbol": "hc_push", "rust": "panzk/crates/solana-squared-node/src/honest_cores.rs::hc_push", "member": "PanZk.Zkvm.HonestCoresC.Ops.push", "model": "PanZk.Zkvm.HonestCoresCSound.instModel", "meaning": "appends w to the output, whose length is the token t, and returns the new length (the model: append)"}
+      ]
+    },
     "dsig-v2/lean/Dsig/Verifier/FlatC.lean": {
       "namespace": "Dsig.Verifier.FlatC",
       "linked_by": "dsig-v2/crates/dsig-slab/build.rs",
