@@ -721,7 +721,7 @@ fn every_kind_of_step_is_drawn() {
             let names: BTreeSet<String> = s.steps.iter().map(|t| format!("{:?}", t.1).split(['(', ' ']).next().unwrap().to_string()).collect();
             names.into_iter().for_each(|n| *kinds.entry(n).or_default() += 1);
         }
-        let want = if family == Family::Committee { 17 } else { 13 };
+        let want = if family == Family::Committee { 17 } else { 14 };
         assert!(kinds.len() == want && kinds.values().all(|n| *n >= 200), "{kinds:?}");
         let has = |of: &dyn Fn(&Scenario) -> bool| all.iter().filter(|s| of(s)).count();
         let downs = |s: &Scenario, of: &dyn Fn(usize, u64) -> bool| s.steps.iter().any(|t| matches!(&t.1, Step::Down { who, ms, .. } if of(who.len(), *ms)));
