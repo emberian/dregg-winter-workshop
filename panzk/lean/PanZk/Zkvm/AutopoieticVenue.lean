@@ -33,7 +33,7 @@ news of other chains; a cheaper circuit, out of a part of the fees; and batches 
 * A batch is paid at most what of its own fee did not go to the shares, so trading with oneself earns nothing (`own_trade_never_profits`).
 
 **What is a parameter.** `Terms.swap` says which trades of the reserves are taken. The ladder's are `Ladder.swap`, whose backing lasts through
-joins and exits (`ladder_survives_join`, `ladder_survives_exit`); a scoring dealer's keep its potential (`dealer_floor_survives_fee_split`). `Terms.displays` is the check
+joins and exits (`ladder_survives_join`, `ladder_survives_exit`); a scoring dealer's keep its potential (`dealer_floor_survives_fee_split`), and in a venue that takes trades by the dealer's rule every trade does (`dealer_venue_keeps_floor`). `Terms.displays` is the check
 of a chain's evidence, and `Terms.checker` that of a cheaper circuit.
 
 **What this does not say.** How much is locked and redeemed is public, and so is the epoch of the shares; who does it is hidden by the note
@@ -1098,6 +1098,100 @@ theorem dealer_floor_survives_fee_split [DecidableEq Key] {T : Terms P E} {s : V
     simp only [net, ite_true, b, ScoringDealer.Fill.next]
     omega
 
+/-! ### A venue that is a dealer -/
+
+/-- The dealer whose cash and inventory the reserves are. -/
+def dealerOf (rs : List Nat) : ScoringDealer.DealerState := ⟨(rs.headD 0 : Nat), rs.tail⟩
+
+/-- The fill between two states of the reserves: of each leg what came or what went, and the cash that left. -/
+def dealerFill (cur next : List Nat) (fee : Nat) : ScoringDealer.FillWithFee :=
+  ⟨⟨List.zipWith (fun h n => n - h) cur.tail next.tail, List.zipWith (fun h n => h - n) cur.tail next.tail,
+    (cur.headD 0 : Int) - (next.headD 0 : Int)⟩, fee⟩
+
+/-- **The trades that a dealer's venue takes**: those that pass the fee and the price of its rule, with some leg of which it has nothing left. These are the tests of `DealerRule.check` on the gross fill. That check
+is of a dealer who keeps the fee in cash (`effectiveFill`). Here the fee goes to the three pots, so the reserves move by the gross fill alone. -/
+def dealerSwap (R : ScoringDealer.DealerRule) (cur next : List Nat) (fee : Nat) : Bool :=
+  decide (0 < cur.length ∧ next.length = cur.length ∧
+    ScoringDealer.dispersionFee R.kappa R.kappaPrime R.denominator (dealerFill cur next fee).netDeltaLegs ≤ fee ∧
+    (cur.headD 0 : Int) - (next.headD 0 : Int) ≤ R.potential.value next.tail - R.potential.value cur.tail) &&
+  next.tail.any (· == 0)
+
+private theorem fill_leads : ∀ (a b : List Nat), b.length = a.length →
+    ScoringDealer.Fill.nextInventory a ⟨List.zipWith (fun h n => n - h) a b, List.zipWith (fun h n => h - n) a b, 0⟩ = b
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+  | x :: a, y :: b, h => by
+    have ih := fill_leads a b (Nat.succ.inj h)
+    simp only [ScoringDealer.Fill.nextInventory, List.zipWith_cons_cons] at ih ⊢
+    rw [ih]
+    congr 1
+    omega
+
+/-- **It takes admissible fills and no others**: the reserves are a dealer's, the fill between them passes the rule at that dealer, and the new reserves are what the fill leaves. -/
+theorem dealerSwap_sound {R : ScoringDealer.DealerRule} {cur next : List Nat} {fee : Nat} (ok : dealerSwap R cur next fee = true) :
+    let a := dealerOf cur
+    let f := dealerFill cur next fee
+    cur = dealerReserves a ∧ f.admissible R.potential R.kappa R.kappaPrime R.denominator a ∧ next = dealerReserves (f.fill.next a) := by
+  simp only [dealerSwap, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨some_, len, fees, price⟩, z, mem, rfl⟩ := ok
+  obtain ⟨c, cs, rfl⟩ := List.exists_cons_of_length_pos some_
+  obtain ⟨n, ns, rfl⟩ := List.exists_cons_of_length_pos (len ▸ some_)
+  have len : ns.length = cs.length := Nat.succ.inj len
+  have leads := fill_leads cs ns len
+  have lands : (dealerFill (c :: cs) (n :: ns) fee).fill.nextInventory cs = ns := leads
+  refine ⟨rfl, ⟨fees, ?_, ?_, fun i hi => ?_, ?_, ?_⟩, ?_⟩
+  · simp [dealerFill, dealerOf, len]
+  · simp [dealerFill, dealerOf, len]
+  · have hi : i < cs.length := hi
+    have hn : i < ns.length := len ▸ hi
+    simp only [dealerFill, dealerOf, List.tail_cons, ScoringDealer.valueAt, List.getElem?_zipWith, List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hn, Option.getD_some]
+    omega
+  · obtain ⟨j, hj, e⟩ : ∃ (j : Nat) (h : j < ns.length), ns[j] = 0 := List.getElem_of_mem mem
+    show ScoringDealer.normalized ((dealerFill (c :: cs) (n :: ns) fee).fill.nextInventory cs)
+    rw [lands]
+    exact ⟨j, hj, by simp [ScoringDealer.valueAt, List.getElem?_eq_getElem hj, e]⟩
+  · show (c : Int) - (n : Int) ≤ R.potential.value ((dealerFill (c :: cs) (n :: ns) fee).fill.nextInventory cs) - R.potential.value cs
+    rw [lands]; exact price
+  · show n :: ns = ((c : Int) - ((c : Int) - (n : Int))).toNat :: (dealerFill (c :: cs) (n :: ns) fee).fill.nextInventory cs
+    rw [lands, show ((c : Int) - ((c : Int) - (n : Int))).toNat = n by omega]
+
+/-- The venue `T` with a dealer for its trades. -/
+def Terms.dealing (T : Terms P E) (R : ScoringDealer.DealerRule) : Terms P E := { T with swap := dealerSwap R }
+
+/-- **Every trade that a dealer's venue takes keeps the dealer's floor**, whoever sends it: nothing is assumed of the fill. It is one the rule admits, the dealer had the cash it pays, and the fee is in the three pots
+and the rebate, all of it. -/
+theorem dealer_venue_keeps_floor [DecidableEq Key] {T : Terms P E} {R : ScoringDealer.DealerRule} {s t : Venue} {slot fee : Nat} {next : List Nat} {d : Balances}
+    (floor : 0 ≤ (dealerOf s.vault.reserves).potential R.potential) (ok : s.step (T.dealing R) slot (.trade next fee) = some (t, d)) :
+    let a := dealerOf s.vault.reserves
+    let f := dealerFill s.vault.reserves next fee
+    f.admissible R.potential R.kappa R.kappaPrime R.denominator a ∧ f.fill.debit ≤ a.cash ∧ dealerOf t.vault.reserves = f.fill.next a ∧
+      0 ≤ (dealerOf t.vault.reserves).potential R.potential ∧
+      t.vault.feePot + t.compilePot + t.keeperPot + s.rebate (T.dealing R) slot fee = s.vault.feePot + s.compilePot + s.keeperPot + fee := by
+  intro a f
+  have taken : s.lastSlot ≤ slot ∧ 0 < s.vault.depth ∧ dealerSwap R s.vault.reserves next fee = true := by
+    unfold Venue.step at ok
+    split at ok
+    · rename_i time
+      simp only [Venue.act] at ok
+      split at ok
+      · rename_i c; exact ⟨time, c.1, c.2.2⟩
+      · cases ok
+    · cases ok
+  obtain ⟨time, depth, swap⟩ := taken
+  obtain ⟨stock, adm, leads⟩ := dealerSwap_sound swap
+  have cash : 0 ≤ a.cash := Int.natCast_nonneg _
+  obtain ⟨kept, paid, t', d', run, res, _, _, _, _, _, pots, _⟩ := dealer_floor_survives_fee_split (T := T.dealing R) time depth R.potential R.kappa R.kappaPrime R.denominator
+    a f stock cash floor adm (by rw [← leads]; exact swap)
+  rw [← leads] at run
+  obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj (run.symm.trans ok))
+  have next_ : dealerOf t'.vault.reserves = f.fill.next a := by
+    rw [res]
+    have pos : 0 ≤ (f.fill.next a).cash := Int.sub_nonneg.mpr paid
+    show (⟨((f.fill.next a).cash.toNat : Nat), (f.fill.next a).inventory⟩ : ScoringDealer.DealerState) = _
+    rw [Int.toNat_of_nonneg pos]
+  exact ⟨adm, paid, next_, by rw [next_]; exact kept, pots⟩
+
 /-- **Trading with oneself earns nothing**, for one who has all the shares too: what comes back to the shares and as the rebate is at most the fee. -/
 theorem own_trade_never_profits (T : Terms P E) (s : Venue) (slot fee : Nat) : s.rebate T slot fee + lpPart T fee ≤ fee := by
   have := parts_sum T fee
@@ -1482,6 +1576,17 @@ really does reveal a share movement to the observer. -/
   rw [ok]
   decide
 
+/-- **The premise that was dropped was needed.** A dealer has ten in cash against a potential of minus five. A venue that takes every trade lets anybody have the ten for nothing, and the floor is gone. With the
+dealer's rule that trade is refused, and one that pays for what it takes goes through. -/
+#tooth tooth_open_venue_loses_the_floor :
+    let rule : ScoringDealer.DealerRule := ⟨⟨fun _ => -5, fun _ _ _ => by omega⟩, 1, 1, 10000, fun _ => ScoringDealer.founded 0 0⟩
+    let s := { demoStart with vault := { reserves := [10, 0], cohorts := [⟨0, 0, 0, 10⟩] } }
+    let after := fun (T : Terms ReplayProof Bool) (next : List Nat) => (s.step T 0 (.trade next 100)).map fun x => decide (0 ≤ (dealerOf x.1.vault.reserves).potential rule.potential)
+    0 ≤ (dealerOf s.vault.reserves).potential rule.potential ∧ after { demo with swap := fun _ _ _ => true } [0, 0] = some false ∧
+      after (demo.dealing rule) [0, 0] = none ∧ after (demo.dealing rule) [12, 0] = some true := by
+  intro rule s after
+  exact ⟨by decide, rfl, by kernel_decide, by kernel_decide⟩
+
 /-- After epoch zero, redeeming ten shares actually discloses the note.
 Switching only the holder changes the observed burn. -/
 #tooth tooth_burn_distinguishes_holders :
@@ -1519,7 +1624,7 @@ def demoMoves : List (Nat × Move ReplayProof Bool) :=
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
   tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.funded Ladder.move Ladder.swap.holds
   Ladder.pricesFrom_iff Ladder.checkVault_iff Ladder.checked_pool tooth_checked_pool
-  ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split tooth_split_and_lock tooth_burn_distinguishes_holders Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
+  ladder_forgets_the_way net_column_other dealer_quote dealer_floor_survives_fee_split dealerSwap_sound dealer_venue_keeps_floor tooth_open_venue_loses_the_floor tooth_split_and_lock tooth_burn_distinguishes_holders Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
   relay_in_parts relay_whole relay_step_tip relay_after_tip relay_no_drip lpKind_inj lpSubAsset_msg_inj lpSubAsset_ne_native Good.genesis net_column_add net_column_split net_issue net_retire
   Kept.refl Kept.trans stream_le touch_kept parts_le parts_sum own_trade_never_profits act_kept step_kept Run.kept
   autopoietic_endowment_conservation_and_reserve_floor shielded_lp_vault_always_solvent net_issuedOf lp_holders_have_the_shares
