@@ -17,8 +17,8 @@ normally: the contract's last check held,
 with `C` the constant of `P3S03Program.system gateBasis pub` and `V` the multilinear extension of
 its weights, both at the transcript's challenges `u`, `γ`, `η` and the table point `(sel, v)`,
 `σ` and `W` the claim and weight the wiring rounds leave, and `y` the claimed reading at
-call-data byte 3168; or a frame of the ordinary evaluator in the frame's world fetched a second
-preimage of its tape from `tapeAt` (`FetchCollides`). So
+call-data byte 3168; or this verifier reached a STATICCALL whose ordinary child fetched a second
+preimage of its tape from `tapeAt` (`FinishedCollision`). So
 `P3S03Program.sound` applies to the deployed verifier's closing check.
 
 The proof runs the contract's own statements in order: `P3AirPrefix.prefix_spec`,
@@ -39,7 +39,7 @@ open Dreggference.Evm.P3WideTimes (word word_length)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_lt)
 open Dreggference.Evm.P3OrdinaryTape (tight s03 tape plan)
-open Dreggference.Evm.P3OrdinaryEvm (FetchCollides)
+open Dreggference.Evm.P3OrdinaryEvm (FinishedCollision)
 open Dreggference.Evm.P3OrdinaryProg (bs)
 open Dreggference.Evm.P3MaskBasis (gateBasis)
 open Dreggference.Evm.P3AirS03
@@ -75,6 +75,77 @@ theorem hoare_append {P M Q : Frame.State → Prop} {l1 l2 : List EvmStmt} (h1 :
     (hb : EvmHoare fns ctx rank hidden M Q R (EvmDsl.seqList l2)) :
     EvmHoare fns ctx rank hidden P Q R (EvmDsl.seqList (l1 ++ l2)) :=
   P3OrdinaryFront.hoare_of_eval (fun s => (eval_seqList_append l1 l2 h1 h2 s).symm) (hoare_seq ha hb)
+
+/-- Group adjacent statements without changing their stack check or emitted bytes.
+This permits using the prefix proof in the middle of a flat statement list. -/
+private def LayoutEq (a b : EvmStmt) : Prop :=
+  (∀ rank height, checkStmtStack rank a height = checkStmtStack rank b height) ∧
+    ∀ offsets pc, emitStmt offsets a pc = emitStmt offsets b pc
+
+private theorem LayoutEq.trans {a b c} (h : LayoutEq a b) (g : LayoutEq b c) : LayoutEq a c :=
+  ⟨fun r n => (h.1 r n).trans (g.1 r n), fun o p => (h.2 o p).trans (g.2 o p)⟩
+
+private theorem LayoutEq.right (a : EvmStmt) {b c} (h : LayoutEq b c) :
+    LayoutEq (.seq a b) (.seq a c) := by
+  constructor
+  · intro rank height
+    simp only [checkStmtStack, h.1]
+  · intro offsets pc
+    simp only [emitStmt, h.2]
+
+private theorem LayoutEq.assoc (a b c : EvmStmt) : LayoutEq (.seq (.seq a b) c) (.seq a (.seq b c)) := by
+  constructor
+  · intro rank height
+    simp only [checkStmtStack, bind, Except.bind]
+    cases h : checkStmtStack rank a height with
+    | error _ => rfl
+    | ok mid =>
+      cases mid with
+      | none => rfl
+      | some n =>
+        cases hb : checkStmtStack rank b n with
+        | error _ => simp only [hb]
+        | ok m => cases m <;> simp only [hb]
+  · intro offsets pc
+    simp only [emitStmt, stmtByteSize, List.append_assoc, Nat.add_assoc]
+
+private theorem LayoutEq.append (l1 l2 : List EvmStmt) (h1 : l1 ≠ []) (h2 : l2 ≠ []) :
+    LayoutEq (.seq (EvmDsl.seqList l1) (EvmDsl.seqList l2)) (EvmDsl.seqList (l1 ++ l2)) := by
+  induction l1 with
+  | nil => exact absurd rfl h1
+  | cons a t ih =>
+    cases t with
+    | nil =>
+      obtain ⟨b, l2', rfl⟩ := List.exists_cons_of_ne_nil h2
+      exact ⟨fun _ _ => rfl, fun _ _ => rfl⟩
+    | cons b t =>
+      exact (LayoutEq.assoc a (EvmDsl.seqList (b :: t)) _).trans
+        (LayoutEq.right a (ih (by simp)))
+
+private theorem LayoutEq.carry {a b} (h : LayoutEq a b) {frame s : Frame.State}
+    (hb : P3AirInvoke.AtStep fns ctx frame b s) : P3AirInvoke.AtStep fns ctx frame a s := by
+  obtain ⟨pc, hp, offs, out, hf, hc, ha⟩ := hb
+  exact ⟨pc, hp, offs, out, hf, by rw [h.1]; exact hc, by rw [h.2]; exact ha⟩
+
+private theorem hoare_reached_append {P M Q : Frame.State → Prop} {frame : Frame.State}
+    {l1 l2 : List EvmStmt} (h1 : l1 ≠ []) (h2 : l2 ≠ [])
+    (ha : EvmHoare fns ctx fns.size 0 P M R (EvmDsl.seqList l1))
+    (hb : EvmHoare fns ctx fns.size 0
+      (fun t => M t ∧ P3AirInvoke.AtStep fns ctx frame (EvmDsl.seqList l2) t) Q R (EvmDsl.seqList l2)) :
+    EvmHoare fns ctx fns.size 0
+      (fun s => P s ∧ P3AirInvoke.AtStep fns ctx frame (EvmDsl.seqList (l1 ++ l2)) s) Q R
+      (EvmDsl.seqList (l1 ++ l2)) := by
+  rintro s ⟨hs, hpos⟩
+  rw [eval_seqList_append l1 l2 h1 h2 s]
+  exact P3AirInvoke.hoare_next ha hb s ⟨hs, (LayoutEq.append l1 l2 h1 h2).carry hpos⟩
+
+/-- A pair of reached statements can each use their own compiled position. -/
+private theorem hoare_both {P M Q : Frame.State → Prop} {frame : Frame.State} {a b : EvmStmt}
+    (ha : EvmHoare fns ctx fns.size 0 (fun s => P s ∧ P3AirInvoke.AtStep fns ctx frame a s) M R a)
+    (hb : EvmHoare fns ctx fns.size 0 (fun t => M t ∧ P3AirInvoke.AtStep fns ctx frame b t) Q R b) :
+    EvmHoare fns ctx fns.size 0 (fun s => P s ∧ P3AirInvoke.AtStep fns ctx frame (.seq a b) s) Q R (.seq a b) := by
+  rintro s ⟨hs, pc, hp, hl⟩
+  exact P3AirInvoke.hoare_next ha hb s ⟨⟨hs, pc, hp, hl.left⟩, pc, hp, hl⟩
 
 /-- A run that ends normally only when `C` holds. -/
 def Ends (C : Prop) (e : Except Fault Frame.Exit) : Prop := (∃ o x, e = .ok (.finished o x)) → C
@@ -138,13 +209,21 @@ theorem xor_rep3 (r x y : Nat) (hr : r < 2 ^ 256) (m : F) (h : r ^^^ (x ^^^ y) =
 
 /-! ## The closing check -/
 
-/-- The S03 AIR verifier's closing check on call data `cd` for the program commitment `program`:
-`σ + W · C = V · y` at the transcript's challenges, or a frame of the ordinary evaluator's code
-`codeO`, started on an empty stack in the world `w`, fetched from `tapeAt` a second preimage of the
-ordinary tape. -/
-def Closing (w : World) (cd : Bytes) (program tapeAt : Nat) (codeO : ByteArray) : Prop :=
-  (∃ (ctxO : CallContext) (sO : Frame.State), ctxO.code = codeO ∧ sO.world = w ∧ sO.machine.stack = [] ∧
-    FetchCollides ctxO tapeAt (plan s03).size (plan s03).digest 1456 sO (bs (tape s03))) ∨
+/-- The closing equation for this verifier, or a second preimage witnessed by its
+own ordinary STATICCALL child. The exception records the call site, the child's
+recipient, transcript data, normal return and the reached read in that child. -/
+def Closing (ctx : CallContext) (frame : Frame.State) (program ordinary tapeAt : Nat)
+    (codeO : ByteArray) : Prop :=
+  let cd := ctx.calldata
+  (∃ (ctxO : CallContext) (sO : Frame.State) (oO : Bytes) (xO : Frame.State),
+    P3AirInvoke.Child ctx frame ctxO sO ∧ ctxO.recipient = (Nat.toU256 ordinary).toAddress ∧
+    ctxO.code = codeO ∧ sO.world = frame.world ∧ sO.machine.stack = [] ∧
+    P3OrdinaryEvm.Calldata ctxO.calldata
+      (us (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd ++
+       vs (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd ++
+       [γ (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd]) (pub cd) ∧
+    Frame.run ⟨0, ctxO, sO⟩ = .ok (.finished oO xO) ∧
+    FinishedCollision ctxO tapeAt (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) oO xO) ∨
     add (sigIn (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd)
         (mul (wtIn (P3AirPrefix.salt 5) (P3AirPrefix.s0 cd program) cd)
           ((P3S03Program.system gateBasis (pub cd)).program.constant
@@ -178,45 +257,76 @@ theorem tail_assoc {fns : Array EvmFn} {rank hidden : Nat} {R : Except Fault Fra
     rw [P3OrdinaryFront.eval_assoc]
     exact P3OrdinaryFront.eval_right i2 (fun t' => P3OrdinaryFront.eval_assoc st fin X t') t) s
 
+/-- Reassociate the two calls and final check together with their bytecode location. -/
+private theorem tail_reached {fns : Array EvmFn} {R : Except Fault Frame.Exit → Prop}
+    {P Q : Frame.State → Prop} {frame : Frame.State} {i1 i2 st fin X : EvmStmt}
+    (h : EvmHoare fns ctx fns.size 0
+      (fun s => P s ∧ P3AirInvoke.AtStep fns ctx frame (.seq i1 (.seq i2 (.seq (.seq st fin) X))) s)
+      Q R (.seq i1 (.seq i2 (.seq (.seq st fin) X)))) :
+    EvmHoare fns ctx fns.size 0
+      (fun s => P s ∧ P3AirInvoke.AtStep fns ctx frame (.seq (.seq i1 (.seq i2 st)) (.seq fin X)) s)
+      Q R (.seq (.seq i1 (.seq i2 st)) (.seq fin X)) := by
+  refine tail_assoc (hoare_weaken ?_ (fun _ h => h) (fun _ h => h) h)
+  rintro s ⟨hs, pc, hp, hl⟩
+  have rot := (LayoutEq.assoc i1 (.seq i2 st) (.seq fin X)).trans
+    (LayoutEq.right i1 (LayoutEq.assoc i2 st (.seq fin X)))
+  have inv := LayoutEq.right i1 (LayoutEq.right i2 (LayoutEq.assoc st fin X))
+  have eb := inv.trans (show LayoutEq (.seq i1 (.seq i2 (.seq st (.seq fin X))))
+      (.seq (.seq i1 (.seq i2 st)) (.seq fin X)) from
+    ⟨fun r n => (rot.1 r n).symm, fun o p => (rot.2 o p).symm⟩)
+  exact ⟨hs, eb.carry ⟨pc, hp, hl⟩⟩
+
+/-- Keep the statement argument shared when exposing the deployed statement list. -/
+private def FromEntry (ctx : CallContext) (frame : Frame.State) (P Q : Frame.State → Prop)
+    (R : Except Fault Frame.Exit → Prop) (stmt : EvmStmt) : Prop :=
+  EvmHoare P3Wide.fns ctx P3Wide.fns.size 0
+    (fun s => P s ∧ P3AirInvoke.AtStep P3Wide.fns ctx frame stmt s) Q R stmt
+
+set_option maxRecDepth 8192 in
 /-- **The contract's main statement.** -/
 theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true)
     {program regular ordinary tapeAt : Nat} {codeR codeO : ByteArray}
     (hr : regular < 2 ^ 256) (ho : ordinary < 2 ^ 256)
     (hcR : P3NativeRegular.prog.compile = .ok codeR)
     (hcO : (P3NativeOrdinary.prog tapeAt (plan s03)).compile = .ok codeO)
-    {w : World} (hwR : (Jaune.State.get w.state (Nat.toU256 regular).toAddress).code = codeR)
-    (hwO : (Jaune.State.get w.state (Nat.toU256 ordinary).toAddress).code = codeO)
+    {frame : Frame.State} (hwR : (Jaune.State.get frame.world.state (Nat.toU256 regular).toAddress).code = codeR)
+    (hwO : (Jaune.State.get frame.world.state (Nat.toU256 ordinary).toAddress).code = codeO)
     (hdR : getDelegatedCodeAddress codeR = none) (hdO : getDelegatedCodeAddress codeO = none)
     (hpR : ¬ ctx.block.rules.isPrecompile (Nat.toU256 regular).toAddress)
     (hpO : ¬ ctx.block.rules.isPrecompile (Nat.toU256 ordinary).toAddress) (M : Nat → UInt8) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line w M []) (fun _ => Closing w ctx.calldata program tapeAt codeO)
-      (Ends (Closing w ctx.calldata program tapeAt codeO)) (P3NativeAir.profile true program regular ordinary 0).main := by
-  have hR : HaltOk (Ends (Closing w ctx.calldata program tapeAt codeO)) := fun _ _ ⟨_, _, h⟩ => by cases h
-  have hE : ∀ e, Ends (Closing w ctx.calldata program tapeAt codeO) (.error e) := fun _ ⟨_, _, h⟩ => by cases h
-  have hRev : ∀ o, IsRevertOrHalt o → Ends (Closing w ctx.calldata program tapeAt codeO) o :=
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0
+      (fun s => Line frame.world M [] s ∧ P3AirInvoke.AtStep P3Wide.fns ctx frame
+        (P3NativeAir.profile true program regular ordinary 0).main s)
+      (fun _ => Closing ctx frame program ordinary tapeAt codeO)
+      (Ends (Closing ctx frame program ordinary tapeAt codeO)) (P3NativeAir.profile true program regular ordinary 0).main := by
+  have hR : HaltOk (Ends (Closing ctx frame program ordinary tapeAt codeO)) := fun _ _ ⟨_, _, h⟩ => by cases h
+  have hE : ∀ e, Ends (Closing ctx frame program ordinary tapeAt codeO) (.error e) := fun _ ⟨_, _, h⟩ => by cases h
+  have hRev : ∀ o, IsRevertOrHalt o → Ends (Closing ctx frame program ordinary tapeAt codeO) o :=
     fun o h ⟨_, _, e⟩ => by subst e; exact h.elim
   have hfn : P3Wide.fns[0]? = some P3Wide.productFn := rfl
   have hrank : 0 < P3Wide.fns.size := by decide
-  show EvmHoare _ _ _ _ _ _ _ (EvmDsl.seqList (P3AirPrefix.prefixS03 program ++
+  show FromEntry ctx frame (Line frame.world M []) _ _ (EvmDsl.seqList (P3AirPrefix.prefixS03 program ++
     [outerS03, innerS03, P3AirCommon.maskWeight 22 71, P3AirCommon.direct regular ordinary 1456 1456,
       P3AirCommon.finish 3168, _]))
-  refine hoare_append (by simp [P3AirPrefix.prefixS03]) (by simp)
+  unfold FromEntry
+  refine hoare_reached_append (l1 := P3AirPrefix.prefixS03 program) (frame := frame)
+    (by simp [P3AirPrefix.prefixS03]) (by simp)
     (P3AirPrefix.prefix_spec hR hE hRev program M) ?_
-  rintro t ⟨G0, hl0, hT0, hz0, hs0⟩
-  refine hoare_seq (outer_spec hR hE hRev hfn hrank hz0 hs0 hT0) ?_ t hl0
-  rintro t ⟨G1, hl1, hO⟩
-  refine hoare_seq (inner_spec hR hE hfn hrank hO) ?_ t hl1
-  rintro t ⟨G2, hl2, hI⟩
-  refine hoare_seq (s03_masks hR hE hfn hrank hO hI) ?_ t hl2
-  rintro t ⟨G3, hl3, hsig, hkept, hmask⟩
-  refine tail_assoc (hoare_seq (P3AirInvoke.invoke_spec hR hE hRev hsg regular 0x1900 2 1456 hr
-    (by decide) (by decide) (by decide) hwR hdR hpR) ?_) t hl3
-  rintro t ⟨ctxR, sR, oR, xR, hcdR, hccR, hsR, hwsR, hrunR, hl4⟩
-  have hxw : xR.world = w := (P3AirInvoke.run_world hcR regular_main regular_fns hccR hsR hrunR).trans hwsR
+  rintro t ⟨⟨G0, hl0, hT0, hz0, hs0⟩, p0⟩
+  refine P3AirInvoke.hoare_next (outer_spec hR hE hRev hfn hrank hz0 hs0 hT0) ?_ t ⟨hl0, p0⟩
+  rintro t ⟨⟨G1, hl1, hO⟩, p1⟩
+  refine P3AirInvoke.hoare_next (inner_spec hR hE hfn hrank hO) ?_ t ⟨hl1, p1⟩
+  rintro t ⟨⟨G2, hl2, hI⟩, p2⟩
+  refine P3AirInvoke.hoare_next (s03_masks hR hE hfn hrank hO hI) ?_ t ⟨hl2, p2⟩
+  rintro t ⟨⟨G3, hl3, hsig, hkept, hmask⟩, p3⟩
+  refine tail_reached (hoare_both (P3AirInvoke.invoke_spec hR hE hRev hsg regular 0x1900 2 1456 hr
+    (by decide) (by decide) (by decide) hwR hdR hpR) ?_) t ⟨hl3, p3⟩
+  rintro t ⟨⟨ctxR, sR, oR, xR, _, _, hcdR, hccR, hsR, hwsR, hrunR, hl4⟩, pc4, path4, loc4⟩
+  have hxw : xR.world = frame.world := (P3AirInvoke.run_world hcR regular_main regular_fns hccR hsR hrunR).trans hwsR
   rw [hxw] at hl4
   refine hoare_seq (P3AirInvoke.invoke_spec hR hE hRev hsg ordinary 0x1940 4 1456 ho
-    (by decide) (by decide) (by decide) hwO hdO hpO) ?_ t hl4
-  rintro t ⟨ctxO, sO, oO, xO, hcdO, hccO, hsO, hwsO, hrunO, hl5⟩
+    (by decide) (by decide) (by decide) hwO hdO hpO) ?_ t ⟨hl4, pc4, path4, loc4.left⟩
+  rintro t ⟨ctxO, sO, oO, xO, hspawn, htgt, hcdO, hccO, hsO, hwsO, hrunO, hl5⟩
   have hcnt : 0x1900 + 64 * P3AirMaskTable.cnt (3 * 22 + 5) 0 = 0x2200 := by decide
   have hw1 : (word 1).length = 32 := word_length 1
   have hcd := child_calldata hO hI
@@ -228,7 +338,8 @@ theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true
     (us_length _ _ _) (vs_length _ _ _) (pub_length _) (by rw [hcdR, eR]; exact hcd)
     (by rw [hcdO, eO, eR]; exact hcd) codeR codeO tapeAt hcR hccR hcO hccO sR sO hsR hsO oR oO xR xO
     hrunR hrunO with hcol | ⟨A, B, A', B', h1, h2, h3, h4⟩
-  · exact hoare_const (.inl ⟨ctxO, sO, hccO, hwsO, hsO, hcol⟩) (fun _ => True) _ t trivial
+  · exact hoare_const (.inl ⟨ctxO, sO, oO, xO, hspawn, htgt, hccO, hwsO, hsO,
+      by rw [hcdO, eO, eR]; exact hcd, hrunO, hcol⟩) (fun _ => True) _ t trivial
   have t1 : oR.take 64 = word A ++ word B := by
     rw [h1, List.take_of_length_le (by simp [word_length])]
   have t2 : oO.take 64 = word A' ++ word B' := by
@@ -279,8 +390,8 @@ theorem main_spec (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true
 /-- **The deployed S03 AIR verifier's closing check.** A frame of the compiled
 `P3NativeAir.profile true program regular ordinary 0` that returns normally had its closing check
 hold: `σ + W · C = V · y` with `C` the constant and `V` the weight extension of
-`P3S03Program.system gateBasis (pub cd)` at the transcript's challenges (`Closing`), or a frame of the
-ordinary evaluator's code in the world this frame started in fetched a second preimage of its tape.
+`P3S03Program.system gateBasis (pub cd)` at the transcript's challenges (`Closing`), or the ordinary
+child spawned from this frame on those challenges reached a second preimage of its tape.
 
 Hypotheses and who discharges them:
 * `hsg`: the chain's fork has no state gas (Sepolia and mainnet today);
@@ -306,18 +417,20 @@ theorem closing (hsg : ctx.block.rules.stateGas = none) (ht : tight s03 = true)
     (hpR : ¬ ctx.block.rules.isPrecompile (Nat.toU256 regular).toAddress)
     (hpO : ¬ ctx.block.rules.isPrecompile (Nat.toU256 ordinary).toAddress)
     {out : Bytes} {x : Frame.State} (hrun : Frame.run ⟨0, ctx, frame⟩ = .ok (.finished out x)) :
-    Closing frame.world ctx.calldata program tapeAt codeO := by
-  have hobs : ∀ e₁ e₂, ExitObsEq e₁ e₂ → Ends (Closing frame.world ctx.calldata program tapeAt codeO) e₂ →
-      Ends (Closing frame.world ctx.calldata program tapeAt codeO) e₁ := by
+    Closing ctx frame program ordinary tapeAt codeO := by
+  have hobs : ∀ e₁ e₂, ExitObsEq e₁ e₂ → Ends (Closing ctx frame program ordinary tapeAt codeO) e₂ →
+      Ends (Closing ctx frame program ordinary tapeAt codeO) e₁ := by
     rintro e₁ e₂ h h2 ⟨o, y, rfl⟩
     match e₂, h with
     | .ok (.finished _ _), _ => exact h2 ⟨_, _, rfl⟩
   exact Tactics.hoare_to_jaune_run hc hCode hobs (fun _ h _ => h)
-    (main_spec hsg ht hr ho hcR hcO hwR hwO hdR hdO hpR hpO (mb frame.machine.memory)) frame hEmpty
-    ⟨rfl, rfl, by rw [hEmpty]; rfl⟩ ⟨out, x, hrun⟩
+    (main_spec (frame := frame) hsg ht hr ho hcR hcO hwR hwO hdR hdO hpR hpO (mb frame.machine.memory)) frame hEmpty
+    ⟨⟨rfl, rfl, by rw [hEmpty]; rfl⟩, 0, .refl, Located.of_compile hc hCode hEmpty⟩ ⟨out, x, hrun⟩
 
 end Main
 
+#assert_std_axioms LayoutEq.trans LayoutEq.right LayoutEq.assoc LayoutEq.append LayoutEq.carry
+#assert_std_axioms hoare_reached_append hoare_both tail_reached
 #assert_std_axioms regular_main regular_fns main_spec closing
 
 end Dreggference.Evm.P3AirS03End

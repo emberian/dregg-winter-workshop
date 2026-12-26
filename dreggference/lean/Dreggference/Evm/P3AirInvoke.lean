@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.P3AirFinish
+import Dreggference.Evm.CompileSoundLocated
+import Dsig.Tooth
 import Dreggference.Evm.P3OrdinaryFetch
 
 /-!
@@ -174,21 +176,42 @@ structure Returned (rest : List U256) (M : Nat → UInt8) (w : World) (target : 
     t.machine.stack = 1 :: rest ∧ mb t.machine.memory = upd M oi (o.take os) ∧ t.world = x.world ∧
     t.machine.returnData = o ∧ ctxC.recipient = target ∧ ctxC.block = blk ∧ ∀ k, mb sC.machine.memory k = 0
 
+/-- The actual spawn and entry of a static call, before hiding the caller's state. -/
+def Spawned (ctx : CallContext) (s : Frame.State) (ctxC : CallContext) (sC : Frame.State) : Prop :=
+  ∃ child pending, MessageOp.step ctx s .staticcall = .spawn child pending ∧
+    enter child = .run ⟨0, ctxC, sC⟩
+
+/-- The spawned non-precompile call enters the child at its checkpoint world.
+The caller's step fixes the child whose entry state we derive. -/
+theorem spawned_of_staticcall {s : Frame.State} {child : Frame} {pending : Pending}
+    {gas : Nat} {target : Address} {cd : Bytes} {code : ByteArray}
+    (he : MessageOp.step ctx s .staticcall = .spawn child pending)
+    (hm : child.message = callMessage ctx gas 0 ctx.recipient target target true true cd code false)
+    (hpre : ¬ ctx.block.rules.isPrecompile target) :
+    Spawned ctx s child.message.context
+      (child.entered child.startState child.checkpoint.world).state :=
+  ⟨child, pending, he, enter_call hm hpre⟩
+
 /-- **`STATICCALL` run by the DSL evaluator**, without state gas, on its six operands, when the
 target's code is not a delegation designator and the target is not a precompile: if the
 instruction completes, either the status word is 0, or the child, a frame of the target's code on
 the input bytes from an empty stack in the caller's world, finished with output `o`; the status is
 1, the caller's memory has `o`'s first `os` bytes at the output window, its world is the child's
 final world and its return data is `o`. -/
-theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
+theorem run_cases_from (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
     {gw aw iw nw ow zw : U256} {rest : List U256}
     (hs : s.machine.stack = gw :: aw :: iw :: nw :: ow :: zw :: rest)
     (hdel : getDelegatedCodeAddress (s.code aw.toAddress) = none)
     (hpre : ¬ ctx.block.rules.isPrecompile aw.toAddress)
     (h : runNextOpJaune ctx s (.message .staticcall) = .cont t) :
     t.machine.stack = 0 :: rest ∨
-      Returned rest (mb s.machine.memory) s.world aw.toAddress iw.toNat nw.toNat ow.toNat zw.toNat
-        (s.code aw.toAddress) ctx.block t := by
+      ∃ (ctxC : CallContext) (sC : Frame.State) (o : Bytes) (x : Frame.State),
+        Spawned ctx s ctxC sC ∧ ctxC.calldata = rd (mb s.machine.memory) iw.toNat nw.toNat ∧
+        ctxC.code = s.code aw.toAddress ∧ sC.machine.stack = [] ∧ sC.world = s.world ∧
+        Frame.run ⟨0, ctxC, sC⟩ = .ok (.finished o x) ∧ t.machine.stack = 1 :: rest ∧
+        mb t.machine.memory = upd (mb s.machine.memory) ow.toNat (o.take zw.toNat) ∧
+        t.world = x.world ∧ t.machine.returnData = o ∧ ctxC.recipient = aw.toAddress ∧
+        ctxC.block = ctx.block ∧ ∀ k, mb sC.machine.memory k = 0 := by
   unfold runNextOpJaune at h
   rcases step_cases (ctx := ctx) hsg hs hdel with ⟨e, he⟩ | ⟨t', he, hst⟩ |
     ⟨child, gas, he, hm, hcs, hcm, hcw⟩
@@ -224,7 +247,8 @@ theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
         | finished o x =>
           simp only [bind, Except.bind, settle, hk] at hres
           cases hres
-          refine .inr ⟨⟨_, _, o, x, ?_, ?_, rfl, ?_, hrun, ?_, ?_, ?_, ?_⟩⟩
+          refine .inr ⟨_, _, o, x, ?_, ?_, ?_, rfl, ?_, hrun, ?_, ?_, ?_, ?_⟩
+          · exact spawned_of_staticcall he hm hpre
           · rw [hm]; rfl
           · rw [hm]; rfl
           · show child.checkpoint.world = _
@@ -235,6 +259,19 @@ theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
           · refine ⟨by rw [e3]; rfl, by rw [hm]; rfl, by rw [hm]; rfl, fun k => ?_⟩
             show mb Memory.empty k = 0
             simp [mb, Memory.empty]
+
+theorem run_cases (hsg : ctx.block.rules.stateGas = none) {s t : Frame.State}
+    {gw aw iw nw ow zw : U256} {rest : List U256}
+    (hs : s.machine.stack = gw :: aw :: iw :: nw :: ow :: zw :: rest)
+    (hdel : getDelegatedCodeAddress (s.code aw.toAddress) = none)
+    (hpre : ¬ ctx.block.rules.isPrecompile aw.toAddress)
+    (h : runNextOpJaune ctx s (.message .staticcall) = .cont t) :
+    t.machine.stack = 0 :: rest ∨
+      Returned rest (mb s.machine.memory) s.world aw.toAddress iw.toNat nw.toNat ow.toNat zw.toNat
+        (s.code aw.toAddress) ctx.block t := by
+  rcases run_cases_from hsg hs hdel hpre h with h0 | ⟨c, u, o, x, _, hrun⟩
+  · exact .inl h0
+  · exact .inr ⟨⟨c, u, o, x, hrun⟩⟩
 
 /-! ## The instruction in the DSL evaluator, and `invoke` -/
 
@@ -258,14 +295,18 @@ def Called (w : World) (F : Nat → UInt8) (code : ByteArray) (i n out z : Nat) 
 `code` is not a delegation designator and `a` is not a precompile: it halts exceptionally, or
 pushes 0 (memory and world unknown), or pushes 1 after a child running `code` on the input bytes
 finished normally (`Called`). -/
-theorem line_call (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hsg : ctx.block.rules.stateGas = none)
+theorem line_call_from {P : Frame.State → Prop} {Q : CallContext → Frame.State → Prop}
+    (link : ∀ s c u, P s → Spawned ctx (padHiddenStack hidden s) c u → Q c u)
+    (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hsg : ctx.block.rules.stateGas = none)
     {w : World} {F : Nat → UInt8} {code : ByteArray} (g a i n o z : Nat)
     (hcode : (Jaune.State.get w.state (Nat.toU256 a).toAddress).code = code)
     (hdel : getDelegatedCodeAddress code = none)
     (hpre : ¬ ctx.block.rules.isPrecompile (Nat.toU256 a).toAddress) :
-    EvmHoare fns ctx rank hidden (Line w F [g, a, i, n, o, z])
-      (fun t => (∃ w' F', Line w' F' [0] t) ∨ Called w F code i n o z [1] t) R (.prim (.coreOp 0xfa)) := by
-  intro s hs
+    EvmHoare fns ctx rank hidden (fun s => Line w F [g, a, i, n, o, z] s ∧ P s)
+      (fun t => (∃ w' F', Line w' F' [0] t) ∨ ∃ c u y x,
+        Q c u ∧ c.recipient = (Nat.toU256 a).toAddress ∧ c.calldata = rd F i n ∧ c.code = code ∧ u.machine.stack = [] ∧ u.world = w ∧
+        Frame.run ⟨0, c, u⟩ = .ok (.finished y x) ∧ Line x.world (upd F o (y.take z)) [1] t) R (.prim (.coreOp 0xfa)) := by
+  rintro s ⟨hs, hp⟩
   have hdec : primOpToNextOp (.coreOp 0xfa) = some (.message .staticcall) := by decide
   obtain ⟨x1, x2, x3, r1, hl1, -, h2, h3, hr1⟩ := map_cons3 hs.2.2
   obtain ⟨x4, x5, x6, r2, hl2, h4, h5, h6, hr2⟩ := map_cons3 hr1
@@ -283,11 +324,11 @@ theorem line_call (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hsg : ctx.block.ru
   | halt out => exact P3OrdinaryFetch.halt_of_message hR hE h
   | cont t =>
     simp only
-    rcases run_cases hsg hpre' (by rw [hc']; exact hdel) (by rw [hx2]; exact hpre) h with h0 | ⟨hc⟩
+    rcases run_cases_from hsg hpre' (by rw [hc']; exact hdel) (by rw [hx2]; exact hpre) h with h0 | hc
     · refine .inl ⟨t.world, mb t.machine.memory, ?_⟩
       exact ⟨rfl, rfl, by rw [strip_stack hidden t [0] h0]; rfl⟩
-    · obtain ⟨ctxC, sC, out, x, hcd, hcc, hsC, hwC, hrun, hst, hmem, hwt, -⟩ := hc
-      refine .inr ⟨ctxC, sC, out, x, ?_, ?_, hsC, ?_, hrun, hwt, ?_, ?_⟩
+    · obtain ⟨ctxC, sC, out, x, hspawn, hcd, hcc, hsC, hwC, hrun, hst, hmem, hwt, _, htgt, _⟩ := hc
+      refine .inr ⟨ctxC, sC, out, x, link s ctxC sC hp hspawn, by rw [htgt, hx2], ?_, ?_, hsC, ?_, hrun, hwt, ?_, ?_⟩
       · rw [hcd, h3, h4]; exact congrArg (fun G => rd G _ _) hs.2.1
       · rw [hcc, hc']
       · rw [hwC]; exact hs.1
@@ -295,6 +336,20 @@ theorem line_call (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hsg : ctx.block.ru
         rw [hmem, h5, h6]; exact congrArg (fun G => upd G _ _) hs.2.1
       · show (stripHiddenStack hidden t).machine.stack.map U256.toNat = [1]
         rw [strip_stack hidden t [1] hst]; rfl
+
+theorem line_call (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hsg : ctx.block.rules.stateGas = none)
+    {w : World} {F : Nat → UInt8} {code : ByteArray} (g a i n o z : Nat)
+    (hcode : (Jaune.State.get w.state (Nat.toU256 a).toAddress).code = code)
+    (hdel : getDelegatedCodeAddress code = none)
+    (hpre : ¬ ctx.block.rules.isPrecompile (Nat.toU256 a).toAddress) :
+    EvmHoare fns ctx rank hidden (Line w F [g, a, i, n, o, z])
+      (fun t => (∃ w' F', Line w' F' [0] t) ∨ Called w F code i n o z [1] t) R (.prim (.coreOp 0xfa)) := by
+  refine hoare_weaken (fun _ hs => ⟨hs, trivial⟩) ?_ (fun _ h => h)
+    (line_call_from (P := fun _ => True) (Q := fun _ _ => True)
+      (fun _ _ _ _ _ => trivial) hR hE hsg g a i n o z hcode hdel hpre)
+  rintro t (h0 | ⟨c, u, y, x, _, _, hrun⟩)
+  · exact .inl h0
+  · exact .inr ⟨c, u, y, x, hrun⟩
 
 theorem small (k : Nat) (h : k < 2 ^ 64) : k % 2 ^ 256 = k := Nat.mod_eq_of_lt (by omega)
 
@@ -314,11 +369,61 @@ theorem load_run (cd : Bytes) (G : Nat → UInt8) (a : Nat) (ha : a < 2 ^ 64) :
 theorem hoare_false (stmt : EvmStmt) {Q : Frame.State → Prop} :
     EvmHoare fns ctx rank hidden (fun _ => False) Q R stmt := fun _ h => h.elim
 
+/-- A point of the deployed main program, reached from its entry state. -/
+def AtStep (fns : Array EvmFn) (ctx : CallContext) (frame : Frame.State) (stmt : EvmStmt)
+    (s : Frame.State) : Prop :=
+  ∃ pc, RunPrefix ⟨0, ctx, frame⟩ ⟨pc, ctx, s⟩ ∧ Located fns ctx pc stmt s
+
+/-- The caller reaches the STATICCALL instruction which spawns exactly this child. -/
+def Child (ctx : CallContext) (frame : Frame.State) (ctxC : CallContext) (sC : Frame.State) : Prop :=
+  ∃ pc s child pending next,
+    RunPrefix ⟨0, ctx, frame⟩ ⟨pc, ctx, s⟩ ∧
+    Jaune.ByteArray.getOp ctx.code pc = some (.next (.message .staticcall)) ∧
+    Jaune.step ⟨pc, ctx, s⟩ = .ok (.spawn child pending next) ∧ enter child = .run ⟨0, ctxC, sC⟩
+
+/-- Even an independently successful evaluator with matching calldata cannot be
+cited for a parent whose first instruction exited. -/
+#tooth stopped_parent_has_no_child :
+    ∀ {ctx : CallContext} {s : Frame.State} {e : Frame.Exit},
+      Jaune.step ⟨0, ctx, s⟩ = .ok (.exit e) → ∀ c u, ¬ Child ctx s c u := by
+  rintro ctx s e hs c u ⟨pc, t, child, pending, next, hprefix, _, hspawn, _⟩
+  rw [hprefix.eq_of_exit hs, hs] at hspawn
+  cases hspawn
+
+variable {frame : Frame.State}
+
+theorem AtStep.child {s c u}
+    (h : AtStep fns ctx frame (.prim (.coreOp 0xfa)) s)
+    (hspawn : Spawned ctx (padHiddenStack 0 s) c u) : Child ctx frame c u := by
+  obtain ⟨pc, hp, ha⟩ := h
+  obtain ⟨child, pending, hs, he⟩ := hspawn
+  simp only [padHiddenStack, List.replicate_zero, List.append_nil, setStateStack_self] at hs
+  refine ⟨pc, s, child, pending, pc + 1, hp, ha.staticcall, ?_, he⟩
+  unfold Jaune.step Jaune.Frame.Running.getOp
+  simp only [ha.staticcall, NextOp.step, hs, MessageOp.Outcome.toStep]
+  rfl
+
+/-- Carry the compiled position through a continuing statement. -/
+theorem hoare_next {a b : EvmStmt} {P M Q : Frame.State → Prop}
+    (ha : EvmHoare fns ctx fns.size 0 P M R a)
+    (hb : EvmHoare fns ctx fns.size 0 (fun t => M t ∧ AtStep fns ctx frame b t) Q R b) :
+    EvmHoare fns ctx fns.size 0 (fun s => P s ∧ AtStep fns ctx frame (.seq a b) s) Q R (.seq a b) := by
+  rintro s ⟨hs, pc, hp, hl⟩
+  have h := ha s hs
+  rw [evalStmt]
+  cases he : evalStmt fns ctx fns.size a 0 s with
+  | halt _ => rw [he] at h; exact h
+  | cont t =>
+    rw [he] at h
+    exact hb t ⟨h, _, hp.trans (hl.left.advance he), hl.right he⟩
+
 /-- What `invoke` leaves: a child running `code` on the `size` bytes at `raw` from an empty stack
 in the caller's world finished with output `o`; the world is the child's final world, the memory
 `F` with `o`'s first 64 bytes at `out` and the status word 1 at `tmp`. -/
-def Invoked (w : World) (F : Nat → UInt8) (code : ByteArray) (size out : Nat) (t : Frame.State) : Prop :=
+def Invoked (ctx : CallContext) (frame : Frame.State) (w : World) (F : Nat → UInt8) (code : ByteArray)
+    (addr size out : Nat) (t : Frame.State) : Prop :=
   ∃ (ctxC : CallContext) (sC : Frame.State) (o : Bytes) (x : Frame.State),
+    Child ctx frame ctxC sC ∧ ctxC.recipient = (Nat.toU256 addr).toAddress ∧
     ctxC.calldata = rd F 0x1300 size ∧ ctxC.code = code ∧ sC.machine.stack = [] ∧ sC.world = w ∧
     Frame.run ⟨0, ctxC, sC⟩ = .ok (.finished o x) ∧
     Line x.world (upd (upd F out (o.take 64)) 0x5e0 (word 1)) [] t
@@ -335,35 +440,42 @@ theorem invoke_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hRev : ∀ o, Is
     (hcode : (Jaune.State.get w.state (Nat.toU256 addr).toAddress).code = code)
     (hdel : getDelegatedCodeAddress code = none)
     (hpre : ¬ ctx.block.rules.isPrecompile (Nat.toU256 addr).toAddress) :
-    EvmHoare fns ctx rank hidden (Line w F []) (Invoked w F code size out) R
+    EvmHoare fns ctx fns.size 0
+      (fun s => Line w F [] s ∧ AtStep fns ctx frame (P3AirCommon.invoke addr out err size) s)
+      (Invoked ctx frame w F code addr size out) R
       (P3AirCommon.invoke addr out err size) := by
   show EvmHoare _ _ _ _ _ _ _ (.seq (P3AirCommon.c 64) (.seq (P3AirCommon.c out) (.seq (P3AirCommon.c size)
     (.seq (P3AirCommon.c P3AirCommon.raw) (.seq (P3AirCommon.c addr) (.seq EvmDsl.eGas
     (.seq (.prim (.coreOp 0xfa)) (.seq (P3AirCommon.c P3AirCommon.tmp) (.seq (.prim (.coreOp 0x52))
     (.seq (P3AirCommon.must (P3AirCommon.g P3AirCommon.tmp) err)
       (P3AirCommon.must (EvmDsl.eEq EvmDsl.eReturndataSize (P3AirCommon.c 64)) (err + 1))))))))))))
-  refine hp hR (push_run _ _ _ 64 (by decide)) (hp hR (push_run _ _ _ out (by omega))
-    (hp hR (push_run _ _ _ size (by omega)) (hp hR (push_run _ _ _ 0x1300 (by decide))
-    (hp hR (push_run _ _ _ addr ha) ?_))))
-  refine hoare_seq (P3OrdinaryFetch.line_gas hR _) (P3OrdinaryRun.hoare_ex fun g => ?_)
-  refine hoare_seq (line_call hR hE hsg g addr 0x1300 size out 64 hcode hdel hpre) ?_
+  refine hoare_next (prun_sound hR _ (push_run _ _ _ 64 (by decide))) ?_
+  refine hoare_next (prun_sound hR _ (push_run _ _ _ out (by omega))) ?_
+  refine hoare_next (prun_sound hR _ (push_run _ _ _ size (by omega))) ?_
+  refine hoare_next (prun_sound hR _ (push_run _ _ _ 0x1300 (by decide))) ?_
+  refine hoare_next (prun_sound hR _ (push_run _ _ _ addr ha)) ?_
+  refine hoare_next (P3OrdinaryFetch.line_gas hR _) ?_
+  rintro u ⟨⟨g, hg⟩, pc, hpath, hl⟩
+  refine hoare_seq (line_call_from (P := AtStep fns ctx frame (.prim (.coreOp 0xfa)))
+    (Q := Child ctx frame) (fun _ _ _ h => h.child) hR hE hsg g addr 0x1300 size out 64 hcode hdel hpre)
+    ?_ u ⟨hg, pc, hpath, hl.left⟩
   intro s hs
-  rcases hs with ⟨w', F', hs⟩ | ⟨ctxC, sC, o, x, hcd, hcc, hsC, hwC, hrun, hs⟩
+  rcases hs with ⟨w', F', hs⟩ | ⟨ctxC, sC, o, x, horigin, htgt, hcd, hcc, hsC, hwC, hrun, hs⟩
   · -- status 0: the status check reverts
     refine (hp hR (push_run _ _ _ 0x5e0 (by decide)) (hp hR (store_run _ F' 0x5e0 0 []) (hoare_seq (P3AirFinish.must_spec (Q := fun _ => True)
         (P := fun v => v = 0) hR hRev err (by omega) (hq hR (load_run _ _ 0x5e0 (by decide))
           fun t ht => ⟨_, _, trivial, P3OrdinaryRun.val_word _ _ (by decide), ht⟩))
         (hoare_weaken (P := fun _ => False) (fun _ ⟨_, _, _, v, hv, hv0⟩ => hv0 hv) (fun _ h => h)
           (fun _ h => h) (hoare_false _))))) s hs
-  · have hm2 : EvmHoare fns ctx rank hidden (Line x.world (upd (upd F out (o.take 64)) 0x5e0 (word 1)) [])
-        (Invoked w F code size out) R (.seq (P3AirCommon.must (P3AirCommon.g P3AirCommon.tmp) err)
+  · have hm2 : EvmHoare fns ctx fns.size 0 (Line x.world (upd (upd F out (o.take 64)) 0x5e0 (word 1)) [])
+        (Invoked ctx frame w F code addr size out) R (.seq (P3AirCommon.must (P3AirCommon.g P3AirCommon.tmp) err)
           (P3AirCommon.must (EvmDsl.eEq EvmDsl.eReturndataSize (P3AirCommon.c 64)) (err + 1))) := by
       refine hoare_seq (P3AirFinish.must_spec (Q := fun G => G = upd (upd F out (o.take 64)) 0x5e0 (word 1))
         (P := fun _ => True) hR hRev err (by omega)
           (hq hR (load_run _ _ 0x5e0 (by decide)) fun t ht => ⟨_, _, rfl, trivial, ht⟩)) ?_
       intro t ⟨G, hG, ht, _⟩
       subst hG
-      have hx2 : EvmHoare fns ctx rank hidden (Line x.world (upd (upd F out (o.take 64)) 0x5e0 (word 1)) [])
+      have hx2 : EvmHoare fns ctx fns.size 0 (Line x.world (upd (upd F out (o.take 64)) 0x5e0 (word 1)) [])
           (fun t => ∃ G' v, G' = upd (upd F out (o.take 64)) 0x5e0 (word 1) ∧ True ∧ Line x.world G' [v] t) R
           (EvmDsl.eEq EvmDsl.eReturndataSize (P3AirCommon.c 64)) :=
         hoare_weaken (fun _ h => h) (fun t ⟨v, h⟩ => ⟨_, v, rfl, trivial, h⟩) (fun _ h => h)
@@ -373,7 +485,7 @@ theorem invoke_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hRev : ∀ o, Is
         (P3AirFinish.must_spec hR hRev (err + 1) he hx2) t ht
       rintro t' ⟨G', hG', ht', _⟩
       subst hG'
-      exact ⟨ctxC, sC, o, x, hcd, hcc, hsC, hwC, hrun, ht'⟩
+      exact ⟨ctxC, sC, o, x, horigin, htgt, hcd, hcc, hsC, hwC, hrun, ht'⟩
     exact (hp hR (push_run _ _ _ 0x5e0 (by decide)) (hp hR (store_run _ (upd F out (o.take 64)) 0x5e0 1 [])
       hm2)) s hs
 
@@ -443,6 +555,6 @@ theorem run_world {prog : EvmProg} {code : ByteArray} (hc : prog.compile = .ok c
   rw [hrun] at h
   exact h
 
-#assert_std_axioms step_cases run_cases line_call invoke_spec opsPure_world run_world
+#assert_std_axioms stopped_parent_has_no_child step_cases spawned_of_staticcall run_cases_from run_cases line_call_from line_call AtStep.child hoare_next invoke_spec opsPure_world run_world
 
 end Dreggference.Evm.P3AirInvoke

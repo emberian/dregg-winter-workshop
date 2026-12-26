@@ -11,7 +11,8 @@ extension once the masks' word is the masks' closed form. `P3AirMaskWeight.s03_m
 `exit_mask` say the AIR contracts' `maskWeight` leaves exactly that closed form, with the gate
 field's monomial basis. Joined: after `maskWeight`, the word at `mask` XOR the evaluators' second
 words is the weight extension of `system gateBasis pub`, and the XOR of their first words is its
-constant.
+constant. The exception gives both the reached ordinary read and the rest of the run
+from that state to the supplied normal return (`FinishedCollision`).
 
 * `s03_air_closing`, `exit_air_closing`.
 
@@ -28,7 +29,7 @@ open Dreggference.Evm.P3WideTimes (word)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep)
 open Dreggference.Evm.P3OrdinaryTape
-open Dreggference.Evm.P3OrdinaryEvm (Calldata FetchCollides exitWords)
+open Dreggference.Evm.P3OrdinaryEvm (Calldata FinishedCollision exitWords)
 open Dreggference.Evm.P3OrdinaryProg (bs)
 open Dreggference.Evm.P3ExitTape (exitp)
 open Dreggference.Evm.P3MaskBasis (gateBasis)
@@ -60,7 +61,7 @@ theorem s03_air_closing (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]
     (hg : val M0 0x4c0 = rep γ) (he : val M0 0x4e0 = rep η) (hs : val M0 0x480 = rep s0) :
     EvmHoare fns ctx rank hidden (Line w M0 [])
       (fun st => ∃ G, Line w G [] st ∧ val G 0x480 = rep s0 ∧ Kept 22 M0 G ∧
-        (FetchCollides ctxO addr (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+        (FinishedCollision ctxO addr (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) oO xO ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
           A ^^^ A' = rep ((P3S03Program.system gateBasis pub).program.constant u γ η) ∧
           val G 0x620 ^^^ (B ^^^ B') =
             rep (mle (NativePaymentSound.dup ((P3S03Program.system gateBasis pub).program.weight u γ η)).tab
@@ -93,7 +94,7 @@ theorem exit_air_closing (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0
     (hg : val M0 0x4c0 = rep γ) (he : val M0 0x4e0 = rep η) (hs : val M0 0x480 = rep s0) :
     EvmHoare fns ctx rank hidden (Line w M0 [])
       (fun st => ∃ G, Line w G [] st ∧ val G 0x480 = rep s0 ∧ Kept 20 M0 G ∧
-        (FetchCollides ctxO addr (plan exitp).size (plan exitp).digest 1144 sO (bs (tape exitp)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+        (FinishedCollision ctxO addr (plan exitp).size (plan exitp).digest 1144 sO (bs (tape exitp)) oO xO ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
           A ^^^ A' = rep ((P3ExitProgram.system gateBasis pub).program.constant u γ η) ∧
           val G 0x620 ^^^ (B ^^^ B') =
             rep (mle (NativePaymentSound.dup ((P3ExitProgram.system gateBasis pub).program.weight u γ η)).tab

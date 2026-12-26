@@ -20,7 +20,8 @@ XOR the two second words. For each payment relation:
 So the closing values the AIR contracts combine are the programs' (`P3S03Program.sound`,
 `P3ExitProgram.sound`) once their masks' word is the masks' closed form. Both hold for every
 statement, basis, point and pair of challenges; the alternative is that the bytes the ordinary
-evaluator's run fetched by digest are a second preimage of the ordinary tape (`FetchCollides`).
+evaluator's run fetched by digest are a second preimage of the ordinary tape (`FinishedCollision`).
+The Jaune state holding those bytes continues to this evaluator’s exact output and exit state.
 Hypotheses: the call-data layout (`Calldata`), the build-evaluated `tight` and `kernelTight`,
 `pub.length = 44` for S03, and for ExitP's regular evaluator a frame that starts with empty memory,
 as every call frame does.
@@ -32,7 +33,7 @@ open Dreggference.Evm.P3WideTimes (word)
 open Dreggference.Evm.P3GateField (F)
 open Dreggference.Evm.P3WideField (rep rep_add)
 open Dreggference.Evm.P3OrdinaryTape
-open Dreggference.Evm.P3OrdinaryEvm (Calldata FetchCollides exitWords)
+open Dreggference.Evm.P3OrdinaryEvm (Calldata FinishedCollision exitWords)
 open Dreggference.Evm.P3OrdinaryProg (Returns bs)
 open Dreggference.Evm.P3ExitTape (exitp)
 open Dreggference.Evm.P3PolyNorm (two_F)
@@ -51,7 +52,7 @@ theorem s03_closing (ht : tight s03 = true) (basis : Nat → F) (u v : List F) (
     (sR sO : Frame.State) (hER : sR.machine.stack = []) (hEO : sO.machine.stack = [])
     (oR oO : Bytes) (xR xO : Frame.State)
     (hR : Frame.run ⟨0, ctxR, sR⟩ = .ok (.finished oR xR)) (hO : Frame.run ⟨0, ctxO, sO⟩ = .ok (.finished oO xO)) :
-    FetchCollides ctxO addr (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+    FinishedCollision ctxO addr (plan s03).size (plan s03).digest 1456 sO (bs (tape s03)) oO xO ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
       A ^^^ A' = rep ((P3S03Program.system basis pub).program.constant u g e) ∧
       rep (P3MaskClosed.maskClosed basis P3S03Program.maskAt 22 u g e ((v.take 22).take 6) ((v.take 22).drop 6)) ^^^
           (B ^^^ B') =
@@ -67,7 +68,7 @@ theorem s03_closing (ht : tight s03 = true) (basis : Nat → F) (u v : List F) (
     refine ⟨_, _, _, _, r, o, ?_, ?_⟩
     · rw [cc, pc, rep_add]
     · rw [cm, pm, rep_add, rep_add, Nat.xor_comm, Nat.xor_assoc]
-  · exact .inl k
+  · exact .inl (k.finished hO)
 
 /-- **The ExitP closing values from the deployed evaluators.** -/
 theorem exit_closing (ht : tight exitp = true) (hk : P3ExitTape.kernelTight = true) (basis : Nat → F)
@@ -82,7 +83,7 @@ theorem exit_closing (ht : tight exitp = true) (hk : P3ExitTape.kernelTight = tr
     (hEO : sO.machine.stack = [])
     (oR oO : Bytes) (xR xO : Frame.State)
     (hR : Frame.run ⟨0, ctxR, sR⟩ = .ok (.finished oR xR)) (hO : Frame.run ⟨0, ctxO, sO⟩ = .ok (.finished oO xO)) :
-    FetchCollides ctxO addr (plan exitp).size (plan exitp).digest 1144 sO (bs (tape exitp)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
+    FinishedCollision ctxO addr (plan exitp).size (plan exitp).digest 1144 sO (bs (tape exitp)) oO xO ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
       A ^^^ A' = rep ((P3ExitProgram.system basis pub).program.constant u g e) ∧
       rep (P3MaskClosed.maskClosed basis P3ExitGraph.maskAt 20 u g e (v.take 6) (v.drop 6)) ^^^ (B ^^^ B') =
         rep (mle (NativePaymentSound.dup ((P3ExitProgram.system basis pub).program.weight u g e)).tab (s :: v)) := by
@@ -96,7 +97,7 @@ theorem exit_closing (ht : tight exitp = true) (hk : P3ExitTape.kernelTight = tr
     refine ⟨_, _, _, _, r, o, ?_, ?_⟩
     · rw [cc, pc]; simp only [rep_add]
     · rw [cm, pm]; simp only [rep_add]; ac_rfl
-  · exact .inl k
+  · exact .inl (k.finished hO)
 
 #assert_std_axioms s03_closing exit_closing
 
