@@ -1004,7 +1004,7 @@ theorem batch_sound (P : Plan) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w 
     exact this.1.2
   have hL : LanesHold w P.B.lanes :=
     lanesHold_of_blocks w (8 + P.B.nIns) P.B.lib hok (fun e he => hblk e.block (List.mem_map_of_mem he))
-      (fun e he f hf r hr => hsat.2 _ (List.mem_singleton_self _) f (List.mem_flatMap.2 ⟨e, he, hf⟩) r hr)
+      (fun e he => callsHold_of_sat (List.mem_singleton_self _) rfl (fun f hf => List.mem_flatMap.2 ⟨e, he, hf⟩) hsat)
   have hflat : (SlabM.build (batchM P P.B.lanes)).Sat pubIo w :=
     (sat_iff_blocks _ pubIo w).2 ⟨hio, fun b hb => by simp [SlabM.build, SlabSt.toCircuit] at hb, hand, hmul, hrd⟩
   obtain ⟨hpub, h⟩ := SlabM.run_sound (batchM_sound w P hP hL) hflat

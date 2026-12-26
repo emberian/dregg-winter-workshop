@@ -17,7 +17,6 @@ premise never established	Dreggference.Evm.Jsp2TreeCall.sibOk	run: the sibling b
 premise never established	Dreggference.Evm.KeccakSlab.Run.Nibbles	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.MarketEvidence.Apart	trust: no two of the nodes shown have one digest
 premise never established	Dreggference.Evm.MarketEvidence.Evidence	run
-premise never established	Dreggference.Evm.NodeTmpl.CallsHold	trust: the Keccak coprocessor's proof, at the proof shown
 premise never established	Dreggference.Evm.P3EqTable.In	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.P3ExitTape.dummyBit	meant: which gate bits belong to dummy round gates
 premise never established	Dreggference.Evm.P3Hiding.Observer.avoids	meant: the class of observers that never query a hidden input
@@ -123,7 +122,6 @@ premise never established	Dreggference.Evm.SysStmt.SysEnd.OfEnd	run: a check on 
 premise never established	Dreggference.Evm.SysStmt.SysEnd.Rest	to prove: for a frame whose selected path makes a message call; CallTree.published gives the output of a path that makes none
 premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
 premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
-premise never established	Dreggference.Evm.TrieCircuit.Digest	trust: the Keccak coprocessor's proof, at the proof shown
 premise never established	Dreggference.Evm.TrieOpen.KidsRel	run: the opened children's reference words against their nodes
 premise never established	Dreggference.Evm.TxCallCircuit.AccsOk	size: each access entry has four words per field
 premise never established	Dreggference.Evm.TxCallCircuit.CallFork	run: the block's fork is one this circuit prices

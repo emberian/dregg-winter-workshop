@@ -759,6 +759,17 @@ theorem block_view (e : Entry) (r : Nat) (w : Nat → BitVec 64) {k : Nat} (hk :
 def CallsHold (w : Nat → BitVec 64) (e : Entry) : Prop :=
   ∀ f ∈ e.fams, ∀ r, r < f.count → keccakFCo.Rel ((f.inWords r).map w) ((f.outWords r).map w)
 
+/-- **An entry's calls hold of every witness of a circuit that carries them.** `c` has a block of Keccak-f calls (`b`) with every family of the
+entry among its families; `CallsHold` is then that block's clause of `c.Sat`, read at the entry's families. The circuits that take
+`lanesHold_of_blocks` (`BlockState.stateCircuit`, `Weth9BlockCircuit.batchCircuit`) carry the families of all their lanes as their one block
+of calls, so each gets `CallsHold` from its own witness and from nothing else. -/
+theorem callsHold_of_sat {c : Dsig.Compiler.SlabCall.Circuit} {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    {b : Dsig.Compiler.SlabCall.CallBlock} (hb : b ∈ c.calls) (hco : b.co = keccakFCo) {e : Entry}
+    (hfam : ∀ f ∈ e.fams, f ∈ b.families) (hsat : c.Sat pubIo w) : CallsHold w e := by
+  intro f hf r hr
+  rw [← hco]
+  exact hsat.2 b hb f (hfam f hf) r hr
+
 /-- **Each instance satisfies its template's circuit with calls** when the entry's block and its
 call families hold. -/
 theorem lane_sat (w : Nat → BitVec 64) (e : Entry) (hok : e.ok = true) (hco : ∀ b ∈ e.c.calls, b.co = keccakFCo)

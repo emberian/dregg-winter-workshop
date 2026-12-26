@@ -561,6 +561,16 @@ theorem keccakLayW_digest (w : Nat → BitVec 64) (gs : List Seg) (hok : segsOk 
   rw [wordBytes_vals, this, KeccakBridge.keccak256Words_eq_jaune]
   rfl
 
+/-- **The digest words of a hashed node, of one run of the layer.** From any state `s`, where the rows that the Keccak layer over the segments
+`gs` leaves hold of `w` and the segments spell `n`'s encoding, the layer's four words are `n`'s Keccak-256. The permutation's rows are in the
+circuit itself (`keccakLayW_sound`), so nothing outside it is asked. Every `Digest` that a theorem below or in `TrieKey`, `TrieAcct` and
+`TrieOpen` takes as a premise is this one of a layer that the same circuit ran before (`SlabSound.step` hands it on). -/
+theorem digest_of_rows (w : Nat → BitVec 64) (gs : List Seg) (hok : segsOk w 0 gs) (n : Node)
+    (he : gs.flatMap (Seg.eval w) = n.enc) (s : SlabSt)
+    (rows : ((keccakLayW (segsLen gs) (segLay 0 gs)).run s).2.RowsSat w) :
+    Digest w ((keccakLayW (segsLen gs) (segLay 0 gs)).run s).1 n :=
+  (keccakLayW_digest w gs hok n he).hold s rows
+
 /-- Digests up the levels `ls` from the digest `bot` of the bottom node. -/
 def chainW (sb : Nat) : Nat → List Level → WVec 4 → SlabM (WVec 4)
   | _, [], bot => pure bot
