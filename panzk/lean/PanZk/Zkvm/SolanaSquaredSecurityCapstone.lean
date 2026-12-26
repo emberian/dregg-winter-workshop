@@ -6,6 +6,7 @@ import Dsig.Prelude.FinDist
 import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Prelude.OracleComp
 import Dsig.Crypto.PadCouplingZk
+import Dsig.Crypto.UniformZkWholeProofHvzk
 import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.NodeLogSigns
 import PanZk.Zkvm.PositionFreeL1Envelope
@@ -50,11 +51,16 @@ signature `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`:
    Proves that prior to anchor commit / threshold epoch share release (`f + e < k` via
    `decisionRule_exposure_lt_threshold`), any budgeted `OracleComp` adversary's total-variation
    distinguishing advantage between real and simulated sealed batch views (threshold KEM envelope,
-   fixed-width multi-round straightline ZK proof transcript via `PadCouplingZk`, and salted sparse
-   Merkle leaf delta via `saltedLeaf_hides_value` / `saltSwap`) satisfies:
+   a proof transcript whose prover coins pair off between any two valid witnesses
+   (`HidingProofView`), and salted sparse Merkle leaf delta via `saltedLeaf_hides_value` /
+   `saltSwap`) satisfies:
    `Adv_priv ≤ Adv_{KemRelease}(B_kem) + q_RO / |Salt|`
    (with `Adv_{KemRelease}(B_kem) = M · Adv^{IND-CCA}_{KEM}(R(B_kem))` via
-   `kemReleaseReduction_advantage_eq` and exact `ε_zk = 0` via `padCoupling_sampleDist_tv_zero`).
+   `kemReleaseReduction_advantage_eq`; the proof costs nothing, by the pairing).
+   Two proof systems give the pairing: the whole-proof view of a `UniformWholeSystem` under its rank
+   conditions (`uniformWholeView`, `gradual_release_privacy_uniformWhole`), and the pad machine of
+   `PadCouplingZk` (`padCouplingView`), a model with no verifier in which each message has a pad of
+   its own.
 
 4. **`inhabited_solanaSquared_capstone_world` & Four `#tooth` Mutation Gates:**
    Constructs a concrete 4-seat (`f = 1`, quorum `3`) settled-batch, shielded-note, and Option B
@@ -2303,6 +2309,81 @@ theorem saltedLeaf_lazyRo_tv_le {SaltCard R : Nat} {α : Type} [DecidableEq α]
       _ = q_RO * (SaltCard * C_ro) := by
           rw [Nat.mul_comm C_ro q_RO, Nat.mul_assoc, Nat.mul_comm C_ro SaltCard]
 
+/-! ### What Theorem 3 asks of the proof system -/
+
+/-- A proof transcript sampled from the prover's coins, with a pairing of the coins of any two valid
+witnesses under which the two transcripts are the same. `gradual_release_privacy` uses nothing else
+of the proof system: the transcript in the sealed view is `sample`, and the hop from one witness to
+the other is `mapIdx`. A proof system enters Theorem 3 by giving this pairing. -/
+structure HidingProofView (W PV : Type) where
+  card : Nat
+  cardPos : 0 < card
+  valid : W → Prop
+  sample : W → Fin card → PV
+  mapIdx : W → W → Fin card → Fin card
+  unmapIdx : W → W → Fin card → Fin card
+  unmap_map : ∀ (w₁ w₂ : W) (i : Fin card), unmapIdx w₁ w₂ (mapIdx w₁ w₂ i) = i
+  map_unmap : ∀ (w₁ w₂ : W) (j : Fin card), mapIdx w₁ w₂ (unmapIdx w₁ w₂ j) = j
+  sample_map : ∀ (w₁ w₂ : W), valid w₁ → valid w₂ → ∀ i : Fin card,
+    sample w₂ (mapIdx w₁ w₂ i) = sample w₁ i
+
+/-- The pad machine of `PadCouplingZk`: every committed message is masked by a pad of its own, and
+every witness is valid. It is a model of a transcript, with no verifier in it. -/
+def padCouplingView {W Ch Tag R : Type} (G : Char2Group R) (prog : List (FsStep W Ch Tag R))
+    (hFixed : IsFixedWidthProg prog) (st₀ : FsState Ch Tag R) (S : FinitePadSpace G prog st₀) :
+    HidingProofView W (PublicFsOut Ch Tag R) where
+  card := S.card
+  cardPos := S.cardPos
+  valid := fun _ => True
+  sample := fun w i => eraseTapeFs (evalProg G prog w (retapeFs (S.toTape i) st₀))
+  mapIdx := S.mapIdx
+  unmapIdx := S.unmapIdx
+  unmap_map := S.unmap_map
+  map_unmap := S.map_unmap
+  sample_map := fun w₁ w₂ _ _ i => by
+    show eraseTapeFs (evalProg G prog w₂ (retapeFs (S.toTape (S.mapIdx w₁ w₂ i)) st₀)) =
+      eraseTapeFs (evalProg G prog w₁ (retapeFs (S.toTape i) st₀))
+    have hBij := (evalProg_pad_bijection G prog hFixed w₁ w₂ st₀).2.2
+      (S.toTape i) (S.provisioned i)
+    have hLoc : ∀ (p : List (FsStep W Ch Tag R)) (w : W) (st₁ st₂ : FsState Ch Tag R),
+        eraseTapeFs st₁ = eraseTapeFs st₂ →
+        (∀ n, st₁.nonce ≤ n → n < st₁.nonce + commitCount p → st₁.padTape n = st₂.padTape n) →
+        eraseTapeFs (evalProg G p w st₁) = eraseTapeFs (evalProg G p w st₂) := by
+      intro p
+      induction p with
+      | nil => intro _ _ _ hP _; exact hP
+      | cons hd rest ih =>
+        intro w st₁ st₂ hP hL
+        cases hd with
+        | commit tag payload =>
+          have hTr := congrArg PublicFsOut.transcript hP
+          have hCh := congrArg PublicFsOut.challenges hP
+          have hNo := congrArg PublicFsOut.nonce hP
+          dsimp only [eraseTapeFs] at hTr hCh hNo
+          have hTape : st₁.padTape st₁.nonce = st₂.padTape st₂.nonce := by
+            rw [← hNo]; exact hL st₁.nonce (Nat.le_refl _) (Nat.lt_add_of_pos_right (Nat.succ_pos _))
+          refine ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTape, hTr, hCh, hNo]) (fun n hGe hUp => ?_)
+          have hAssoc : (st₁.nonce + 1) + commitCount rest = st₁.nonce + (commitCount rest + 1) := by
+            rw [Nat.add_assoc, Nat.add_comm 1]
+          exact hL n (Nat.le_of_lt hGe) (hAssoc ▸ hUp)
+        | publicMsg tag pubW =>
+          have hTr := congrArg PublicFsOut.transcript hP
+          have hCh := congrArg PublicFsOut.challenges hP
+          have hNo := congrArg PublicFsOut.nonce hP
+          dsimp only [eraseTapeFs] at hTr hCh hNo
+          exact ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTr, hCh, hNo]) hL
+        | squeeze ro =>
+          have hTr := congrArg PublicFsOut.transcript hP
+          have hCh := congrArg PublicFsOut.challenges hP
+          have hNo := congrArg PublicFsOut.nonce hP
+          dsimp only [eraseTapeFs] at hTr hCh hNo
+          exact ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTr, hCh, hNo]) hL
+    rw [hLoc prog w₂
+      (retapeFs (S.toTape (S.mapIdx w₁ w₂ i)) st₀)
+      (retapeFs (padMap G prog w₁ w₂ st₀ (S.toTape i)) st₀)
+      rfl (fun n h1 h2 => S.toTape_map_eq w₁ w₂ i n h1 h2)]
+    exact hBij
+
 /-! ### Full Pre-Seal Gradual-Release Privacy Reduction (`gradual_release_privacy`) -/
 
 /-- A KEM with a characteristic-2 symmetric key group (`Char2Group Key`) and bijective `randKey`,
@@ -2316,13 +2397,13 @@ structure SymmetricKem (KCoins ECoins SCoins : Nat) (EK DK CT Key : Type) extend
 
 /-- Public sealed batch view prior to anchor commit / threshold share release:
 1. Public KEM keys `eks : Fin M_slots → EK` and sealed envelope `(ct, maskedEnv)` on target `slotIdx`;
-2. Fixed-width multi-round straightline ZK proof transcript `zkTranscript` (`PadCouplingZk`);
+2. The proof transcript `zkTranscript`, sampled by a `HidingProofView`;
 3. Public salted-leaf commitment digest `leafDigest : Fin R_ro`. -/
-structure PublicSealedView (M_slots : Nat) (EK CT Key Ch Tag R_pad : Type) (R_ro : Nat) where
+structure PublicSealedView (M_slots : Nat) (EK CT Key PV : Type) (R_ro : Nat) where
   eks          : Fin M_slots → EK
   slotIdx      : Fin M_slots
   ctOpt        : Option (CT × Key)
-  zkTranscript : PublicFsOut Ch Tag R_pad
+  zkTranscript : PV
   leafDigest   : Fin R_ro
 
 /-- Private witness tuple behind a `PublicSealedView`. -/
@@ -2346,14 +2427,14 @@ abbrev privacyOracleSpec (SaltCard R_ro N_seats : Nat) (Msg Sig : Type)
 ahead of a `privacyOracleSpec` distinguisher `A`, after slicing `RO`, `Sign`, and `SvmHost` into a
 pure `multiKemSpec` computation for `OracleComp.kemReleaseReduction`. -/
 def buildKemChallengeComp {SaltCard R_ro N_seats : Nat} {Msg Sig : Type}
-    {M_slots SCoins : Nat} {EK DK CT Key Ch Tag R_pad HostAsk HostAns St_sh : Type}
+    {M_slots SCoins : Nat} {EK DK CT Key PV HostAsk HostAns St_sh : Type}
     (G_key : Char2Group Key) (hR_ro : 0 < R_ro) (q_RO : Nat)
     (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
     (eks : Fin M_slots → EK) (slotIdx : Fin M_slots) (envPayload : Key)
-    (zkOut : PublicFsOut Ch Tag R_pad)
+    (zkOut : PV)
     (v₀ : BitVec 64) (sStar : Fin SaltCard) (cLeaf : Fin R_ro)
     (roTape : Fin (powCoins R_ro q_RO)) (stSh : St_sh)
-    (A : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro →
+    (A : PublicSealedView M_slots EK CT Key PV R_ro →
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool) :
     OracleComp (multiKemSpec M_slots SCoins DK CT Key) Bool := do
   let chalResp ← OracleComp.queryOne (spec := multiKemSpec M_slots SCoins DK CT Key) () (.challenge slotIdx)
@@ -2361,7 +2442,7 @@ def buildKemChallengeComp {SaltCard R_ro N_seats : Nat} {Msg Sig : Type}
     match chalResp with
     | .challengeAns (some (ct, chalK)) => some (ct, G_key.add envPayload chalK)
     | _ => none
-  let view : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro :=
+  let view : PublicSealedView M_slots EK CT Key PV R_ro :=
     ⟨eks, slotIdx, ctOpt, zkOut, cLeaf⟩
   -- Interpret RO (seeded with `((v₀, sStar), cLeaf)`), Sign, and SvmHost locally around `A view`:
   let rec loop :
@@ -2384,29 +2465,28 @@ def buildKemChallengeComp {SaltCard R_ro N_seats : Nat} {Msg Sig : Type}
 
 /-- Induced `SampleDist Bool` of `A` in the Real (`useRandKem = false`) or Simulated-Key
 (`useRandKem = true`) pre-seal batch privacy experiment over the full product coin space
-`(KEM keys × encap/rand/share coins) × (PadCouplingZk coins) × (Salt × cLeaf × RO tape) × (Sign/Host coins)`. -/
+`(KEM keys × encap/rand/share coins) × (proof coins) × (Salt × cLeaf × RO tape) × (Sign/Host coins)`. -/
 def sealedViewDist {KCoins ECoins SCoins M_slots SaltCard R_ro N_seats : Nat}
-    {EK DK CT Key W Ch Tag R_pad Msg Sig HostAsk HostAns St_sh : Type}
+    {EK DK CT Key W PV Msg Sig HostAsk HostAns St_sh : Type}
     [DecidableEq CT]
     (SKem : SymmetricKem KCoins ECoins SCoins EK DK CT Key) (k_thresh q_kem : Nat)
-    (G_pad : Char2Group R_pad) (zkProg : List (FsStep W Ch Tag R_pad))
-    (stZk₀ : FsState Ch Tag R_pad) (S_pad : FinitePadSpace G_pad zkProg stZk₀)
+    (Z : HidingProofView W PV)
     (hSalt : 0 < SaltCard) (hR_ro : 0 < R_ro) (q_RO : Nat)
     (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
     (slotIdx : Fin M_slots) (useRandKem : Bool) (sec : SecretSealedInputs Key W)
-    (A : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro →
+    (A : PublicSealedView M_slots EK CT Key PV R_ro →
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool) :
     SampleDist Bool :=
   let C_kem := powCoins KCoins M_slots * (ECoins * (ECoins * powCoins SCoins q_kem))
   let C_roAll := SaltCard * (R_ro * powCoins R_ro q_RO)
-  let C_tail := S_pad.card * (C_roAll * H_sh.coins)
+  let C_tail := Z.card * (C_roAll * H_sh.coins)
   have hKemPos : 0 < C_kem :=
     Nat.mul_pos (powCoins_pos SKem.kPos M_slots)
       (Nat.mul_pos SKem.ePos (Nat.mul_pos SKem.ePos (powCoins_pos SKem.sPos q_kem)))
   have hRoPos : 0 < C_roAll :=
     Nat.mul_pos hSalt (Nat.mul_pos hR_ro (powCoins_pos hR_ro q_RO))
   have hTailPos : 0 < C_tail :=
-    Nat.mul_pos S_pad.cardPos (Nat.mul_pos hRoPos H_sh.coinsPos)
+    Nat.mul_pos Z.cardPos (Nat.mul_pos hRoPos H_sh.coinsPos)
   { card := C_kem * C_tail
     cardPos := Nat.mul_pos hKemPos hTailPos
     sample := fun ω =>
@@ -2420,7 +2500,7 @@ def sealedViewDist {KCoins ECoins SCoins M_slots SaltCard R_ro N_seats : Nat}
       let (cLeaf, roTape) := finProdSplit r4
       let eks := fun j => (SKem.keygen (tupleGet kTuple j)).1
       let dks := fun j => (SKem.keygen (tupleGet kTuple j)).2
-      let zkOut := eraseTapeFs (evalProg G_pad zkProg sec.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+      let zkOut := Z.sample sec.zkWitness padIdx
       let comp := buildKemChallengeComp SKem.keyGroup hR_ro q_RO H_sh eks slotIdx sec.envPayload
         zkOut (sec.leafStore 0) sStar cLeaf roTape (H_sh.init shCoin) A
       runMultiKemGame SKem.toKemScheme k_thresh useRandKem eks dks eCoin rCoin q_kem
@@ -2428,23 +2508,22 @@ def sealedViewDist {KCoins ECoins SCoins M_slots SaltCard R_ro N_seats : Nat}
 
 /-- Black-box `multiKemSpec` adversary `B_kem` parameterized by deterministic non-KEM coins `wTail`. -/
 def privacyKemAdversaryAt {KCoins ECoins SCoins M_slots SaltCard R_ro N_seats : Nat}
-    {EK DK CT Key W Ch Tag R_pad Msg Sig HostAsk HostAns St_sh : Type}
+    {EK DK CT Key W PV Msg Sig HostAsk HostAns St_sh : Type}
     (SKem : SymmetricKem KCoins ECoins SCoins EK DK CT Key)
-    (G_pad : Char2Group R_pad) (zkProg : List (FsStep W Ch Tag R_pad))
-    (stZk₀ : FsState Ch Tag R_pad) (S_pad : FinitePadSpace G_pad zkProg stZk₀)
+    (Z : HidingProofView W PV)
     (hR_ro : 0 < R_ro) (q_RO : Nat)
     (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
     (slotIdx : Fin M_slots) (sec : SecretSealedInputs Key W)
-    (A : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro →
+    (A : PublicSealedView M_slots EK CT Key PV R_ro →
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool)
-    (wTail : Fin (S_pad.card * ((SaltCard * (R_ro * powCoins R_ro q_RO)) * H_sh.coins)))
+    (wTail : Fin (Z.card * ((SaltCard * (R_ro * powCoins R_ro q_RO)) * H_sh.coins)))
     (eks : Fin M_slots → EK) :
     OracleComp (multiKemSpec M_slots SCoins DK CT Key) Bool :=
   let (padIdx, r3) := finProdSplit wTail
   let (roAll, shCoin) := finProdSplit r3
   let (sStar, r4) := finProdSplit roAll
   let (cLeaf, roTape) := finProdSplit r4
-  let zkOut := eraseTapeFs (evalProg G_pad zkProg sec.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+  let zkOut := Z.sample sec.zkWitness padIdx
   buildKemChallengeComp SKem.keyGroup hR_ro q_RO H_sh eks slotIdx sec.envPayload
     zkOut (sec.leafStore 0) sStar cLeaf roTape (H_sh.init shCoin) A
 
@@ -2530,13 +2609,13 @@ private theorem sampleDist_tv_bool_le {C : Nat} (hC : 0 < C)
 /-- Extract the pure `roSpec (BitVec 64 × Fin SaltCard) R_ro` slice of `buildKemChallengeComp`
 for fixed KEM and Sign/Host coins, proving `WithinBudget` when `A` has RO budget `≤ q_RO`. -/
 private def buildRoSliceOfPrivacy {KCoins ECoins SCoins M_slots SaltCard R_ro N_seats : Nat}
-    {EK DK CT Key Ch Tag R_pad Msg Sig HostAsk HostAns St_sh : Type} [DecidableEq CT]
+    {EK DK CT Key PV Msg Sig HostAsk HostAns St_sh : Type} [DecidableEq CT]
     (SKem : SymmetricKem KCoins ECoins SCoins EK DK CT Key) (k_thresh : Nat) (useRandKem : Bool)
     (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
     (eks : Fin M_slots → EK) (dks : Fin M_slots → DK) (eCoin rCoin : Fin ECoins)
     (q_kem : Nat) (sTape : Fin (powCoins SCoins q_kem))
-    (slotIdx : Fin M_slots) (envPayload : Key) (zkOut : PublicFsOut Ch Tag R_pad) (stSh : St_sh)
-    (A : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro →
+    (slotIdx : Fin M_slots) (envPayload : Key) (zkOut : PV) (stSh : St_sh)
+    (A : PublicSealedView M_slots EK CT Key PV R_ro →
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool)
     (cLeaf : Fin R_ro) :
     OracleComp (roSpec (BitVec 64 × Fin SaltCard) R_ro) Bool :=
@@ -2544,7 +2623,7 @@ private def buildRoSliceOfPrivacy {KCoins ECoins SCoins M_slots SaltCard R_ro N_
   let chalK := if useRandKem then SKem.randKey rCoin else realK
   let stKem₁ : MultiKemState M_slots CT :=
     { MultiKemState.init M_slots CT with challenged := some (slotIdx, ctStar) }
-  let view : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro :=
+  let view : PublicSealedView M_slots EK CT Key PV R_ro :=
     ⟨eks, slotIdx, some (ctStar, SKem.keyGroup.add envPayload chalK), zkOut, cLeaf⟩
   let rec go (q : Nat) (stK : MultiKemState M_slots CT) (sT : Fin (powCoins SCoins q)) (stS : St_sh) :
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool →
@@ -2598,8 +2677,9 @@ Prior to anchor commit / threshold epoch share release (`0 < k_thresh`, enforced
 multi-round ZK witness `zkWitness`, and salted sparse-tree leaf store `leafStore`) and any budgeted
 `OracleComp` adversary `A` over `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost` making at most `q_RO`
 salted-leaf Random Oracle queries:
-1. Comparing `sec₁`'s real sealed view against `sec₂`'s random-key simulated view (`ε_zk = 0` via
-   `PadCouplingZk.padCoupling_sampleDist_tv_zero` + `saltedLeaf_hides_value` / `saltSwap`) satisfies:
+1. Comparing `sec₁`'s real sealed view against `sec₂`'s random-key simulated view (the proof costs
+   nothing, by the pairing of `Z` for the two valid witnesses, + `saltedLeaf_hides_value` /
+   `saltSwap`) satisfies:
    $$\mathsf{TV}(\mathcal{D}_{\mathrm{real}}(\mathsf{sec}_1), \mathcal{D}_{\mathrm{sim}}(\mathsf{sec}_2)) \le \mathsf{Adv}_{\mathsf{KemRelease}}(\mathcal{B}_{\mathrm{kem}}) + \frac{q_{\mathrm{RO}}}{|\mathsf{Salt}|}$$
    with $\mathsf{Adv}_{\mathsf{KemRelease}}(\mathcal{B}_{\mathrm{kem}}) = M_{\mathrm{slots}} \cdot \mathsf{Adv}^{\mathrm{IND\text{-}CCA}}_{\mathsf{KEM}}(\mathcal{R}(\mathcal{B}_{\mathrm{kem}}))$
    by `OracleComp.kemReleaseReduction_advantage_eq`;
@@ -2610,25 +2690,24 @@ salted-leaf Random Oracle queries:
 theorem gradual_release_privacy
     {KCoins ECoins SCoins M_slots k_thresh SaltCard R_ro N_seats : Nat}
     (hM : 0 < M_slots) (hk : 0 < k_thresh) (hSalt : 0 < SaltCard) (hR_ro : 0 < R_ro)
-    {EK DK CT Key W Ch Tag R_pad Msg Sig HostAsk HostAns St_sh : Type}
-    [DecidableEq CT] [DecidableEq Ch] [DecidableEq Tag] [DecidableEq R_pad]
+    {EK DK CT Key W PV Msg Sig HostAsk HostAns St_sh : Type}
+    [DecidableEq CT]
     (SKem : SymmetricKem KCoins ECoins SCoins EK DK CT Key) (q_kem q_RO : Nat)
-    (G_pad : Char2Group R_pad) (zkProg : List (FsStep W Ch Tag R_pad))
-    (hFixed : IsFixedWidthProg zkProg)
-    (stZk₀ : FsState Ch Tag R_pad) (S_pad : FinitePadSpace G_pad zkProg stZk₀)
+    (Z : HidingProofView W PV)
     (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
     (slotIdx : Fin M_slots) (sec₁ sec₂ : SecretSealedInputs Key W)
+    (hv₁ : Z.valid sec₁.zkWitness) (hv₂ : Z.valid sec₂.zkWitness)
     (b : Budget (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns))
     (hBudgetRo : b.perDom (.inl ()) ≤ q_RO)
-    (A : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro →
+    (A : PublicSealedView M_slots EK CT Key PV R_ro →
       OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool)
     (hw : ∀ view, WithinBudget b (A view)) :
-    let dReal₁ := sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx false sec₁ A
-    let dSim₂  := sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true  sec₂ A
-    let dReal₂ := sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx false sec₂ A
-    ∃ (wTail₁ wTail₂ : Fin (S_pad.card * ((SaltCard * (R_ro * powCoins R_ro q_RO)) * H_sh.coins))),
-      let B_kem₁ := privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁
-      let B_kem₂ := privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₂ A wTail₂
+    let dReal₁ := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec₁ A
+    let dSim₂  := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true  sec₂ A
+    let dReal₂ := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec₂ A
+    ∃ (wTail₁ wTail₂ : Fin (Z.card * ((SaltCard * (R_ro * powCoins R_ro q_RO)) * H_sh.coins))),
+      let B_kem₁ := privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁
+      let B_kem₂ := privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂
       QProb.le (SampleDist.tv dReal₁ dSim₂)
         (QProb.add (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem B_kem₁)
                    ⟨q_RO, SaltCard, hSalt⟩) ∧
@@ -2643,15 +2722,15 @@ theorem gradual_release_privacy
   intro dReal₁ dSim₂ dReal₂
   let C_kem := powCoins KCoins M_slots * (ECoins * (ECoins * powCoins SCoins q_kem))
   let C_roAll := SaltCard * (R_ro * powCoins R_ro q_RO)
-  let C_tail := S_pad.card * (C_roAll * H_sh.coins)
+  let C_tail := Z.card * (C_roAll * H_sh.coins)
   have hKemPos : 0 < C_kem :=
     Nat.mul_pos (powCoins_pos SKem.kPos M_slots)
       (Nat.mul_pos SKem.ePos (Nat.mul_pos SKem.ePos (powCoins_pos SKem.sPos q_kem)))
   have hRoPos : 0 < C_roAll :=
     Nat.mul_pos hSalt (Nat.mul_pos hR_ro (powCoins_pos hR_ro q_RO))
   have hTailPos : 0 < C_tail :=
-    Nat.mul_pos S_pad.cardPos (Nat.mul_pos hRoPos H_sh.coinsPos)
-  let dSim₁ := sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true sec₁ A
+    Nat.mul_pos Z.cardPos (Nat.mul_pos hRoPos H_sh.coinsPos)
+  let dSim₁ := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true sec₁ A
   -- Helper: find argmax `wTail : Fin C_tail` maximizing `f wTail` so average ≤ max!
   have hMaxFin : ∀ {L : Nat} (hL : 0 < L) (f : Fin L → Nat),
       ∃ m : Fin L, qsum L f ≤ L * f m := by
@@ -2680,16 +2759,16 @@ theorem gradual_release_privacy
   -- Hop 1 (`dReal_u` vs `dSim_u` for `sec = sec₁` and `sec = sec₂`): bounded by `multiKemReleaseAdv` at maximizing `wTail`!
   have hKemHop : ∀ sec : SecretSealedInputs Key W,
       ∃ wTail : Fin C_tail,
-        let B_kem := privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec A wTail
+        let B_kem := privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec A wTail
         QProb.le
           (SampleDist.tv
-            (sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx false sec A)
-            (sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true  sec A))
+            (sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec A)
+            (sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true  sec A))
           (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem B_kem) := by
     intro sec
     let sliceGap (wTail : Fin C_tail) : Nat :=
       (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-        (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec A wTail)).num
+        (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec A wTail)).num
     obtain ⟨wStar, hMax⟩ := hMaxFin hTailPos sliceGap
     refine ⟨wStar, ?_⟩
     apply sampleDist_tv_bool_le (Nat.mul_pos hKemPos hTailPos) _ _ hKemPos
@@ -2699,10 +2778,10 @@ theorem gradual_release_privacy
     have hDiffLe :
         natAbsDiff
           (qsum C_tail (fun wT => qsum C_kem (fun wK =>
-            if (sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx false sec A).sample
+            if (sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec A).sample
               (finProdJoin wK wT) then 1 else 0)))
           (qsum C_tail (fun wT => qsum C_kem (fun wK =>
-            if (sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true sec A).sample
+            if (sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true sec A).sample
               (finProdJoin wK wT) then 1 else 0))) ≤
         qsum C_tail sliceGap := by
       refine Nat.le_trans (natAbsDiff_qsum_le _ _) ?_
@@ -2718,15 +2797,15 @@ theorem gradual_release_privacy
           rw [Nat.mul_comm C_tail (sliceGap wStar), Nat.mul_assoc, Nat.mul_comm C_tail C_kem]
   obtain ⟨wTail₁, hHop₁⟩ := hKemHop sec₁
   obtain ⟨wTail₂, hHop₂⟩ := hKemHop sec₂
-  -- Hop 2 (`dSim₁` -> `dSimMid` switching `envPayload` via `randKey` XOR bijection AND `zkWitness` via `PadCouplingZk` at TV = 0!):
+  -- Hop 2 (`dSim₁` -> `dSimMid` switching `envPayload` via `randKey` XOR bijection and `zkWitness` via the pairing of `Z`, at TV = 0):
   let secMid : SecretSealedInputs Key W := ⟨sec₂.envPayload, sec₂.zkWitness, sec₁.leafStore⟩
-  let dSimMid := sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true secMid A
+  let dSimMid := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true secMid A
   have hCannotInit : (MultiKemState.init M_slots CT).cannotChallenge k_thresh slotIdx = false := by
     unfold MultiKemState.cannotChallenge MultiKemState.init
     simp [show ¬ (k_thresh ≤ 0) by omega]
   have hTvZeroMid : (SampleDist.tv dSim₁ dSimMid).num = 0 := by
     -- Bijection on `C_kem * C_tail`: shift `rCoin` by `envPayload₁ ⊕ envPayload₂` via `SKem.keyGroup`,
-    -- and permute `padIdx` via `S_pad.mapIdx sec₁.zkWitness sec₂.zkWitness` (`PadCouplingZk`, `ε_zk = 0`)!
+    -- and permute `padIdx` via `Z.mapIdx sec₁.zkWitness sec₂.zkWitness`, the proof view's coupling.
     let Δenv := SKem.keyGroup.add sec₁.envPayload sec₂.envPayload
     let shiftR (r : Fin ECoins) : Fin ECoins :=
       SKem.randKeyInv (SKem.keyGroup.add (SKem.randKey r) Δenv)
@@ -2745,10 +2824,10 @@ theorem gradual_release_privacy
       simp only [finProdSplit_join, hShiftRInvol, finProdJoin_split]
     let mapTail (wT : Fin C_tail) : Fin C_tail :=
       let (padIdx, r3) := finProdSplit wT
-      finProdJoin (S_pad.mapIdx sec₁.zkWitness sec₂.zkWitness padIdx) r3
+      finProdJoin (Z.mapIdx sec₁.zkWitness sec₂.zkWitness padIdx) r3
     let unmapTail (wT : Fin C_tail) : Fin C_tail :=
       let (padIdx, r3) := finProdSplit wT
-      finProdJoin (S_pad.unmapIdx sec₁.zkWitness sec₂.zkWitness padIdx) r3
+      finProdJoin (Z.unmapIdx sec₁.zkWitness sec₂.zkWitness padIdx) r3
     let fwd (ω : Fin (C_kem * C_tail)) : Fin (C_kem * C_tail) :=
       let (wK, wT) := finProdSplit ω
       finProdJoin (permKem wK) (mapTail wT)
@@ -2759,61 +2838,20 @@ theorem gradual_release_privacy
     · intro ω
       dsimp only [dSim₁, sealedViewDist] at ω
       dsimp only [fwd, bwd, mapTail, unmapTail]
-      simp only [finProdSplit_join, hPermKemInvol, S_pad.unmap_map, finProdJoin_split] <;> rfl
+      simp only [finProdSplit_join, hPermKemInvol, Z.unmap_map, finProdJoin_split] <;> rfl
     · intro ω
       dsimp only [dSimMid, sealedViewDist] at ω
       dsimp only [fwd, bwd, mapTail, unmapTail]
-      simp only [finProdSplit_join, hPermKemInvol, S_pad.map_unmap, finProdJoin_split] <;> rfl
+      simp only [finProdSplit_join, hPermKemInvol, Z.map_unmap, finProdJoin_split] <;> rfl
     · intro ω
       dsimp only [dSim₁, dSimMid, sealedViewDist, fwd, permKem, mapTail]
       simp only [finProdSplit_join]
       let padIdx := (finProdSplit (finProdSplit ω).2).1
-      -- 1) ZK transcript equality from `PadCouplingZk`:
+      -- 1) The two transcripts are the same under the pairing:
       have hZkEq :
-          eraseTapeFs (evalProg G_pad zkProg sec₂.zkWitness
-            (retapeFs (S_pad.toTape (S_pad.mapIdx sec₁.zkWitness sec₂.zkWitness padIdx)) stZk₀)) =
-          eraseTapeFs (evalProg G_pad zkProg sec₁.zkWitness
-            (retapeFs (S_pad.toTape padIdx) stZk₀)) := by
-        have hBij := (evalProg_pad_bijection G_pad zkProg hFixed sec₁.zkWitness sec₂.zkWitness stZk₀).2.2
-          (S_pad.toTape padIdx) (S_pad.provisioned padIdx)
-        have hLoc : ∀ (p : List (FsStep W Ch Tag R_pad)) (w : W) (st₁ st₂ : FsState Ch Tag R_pad),
-            eraseTapeFs st₁ = eraseTapeFs st₂ →
-            (∀ n, st₁.nonce ≤ n → n < st₁.nonce + commitCount p → st₁.padTape n = st₂.padTape n) →
-            eraseTapeFs (evalProg G_pad p w st₁) = eraseTapeFs (evalProg G_pad p w st₂) := by
-          intro p
-          induction p with
-          | nil => intro _ _ _ hP _; exact hP
-          | cons hd rest ih =>
-            intro w st₁ st₂ hP hL
-            cases hd with
-            | commit tag payload =>
-              have hTr := congrArg PublicFsOut.transcript hP
-              have hCh := congrArg PublicFsOut.challenges hP
-              have hNo := congrArg PublicFsOut.nonce hP
-              dsimp only [eraseTapeFs] at hTr hCh hNo
-              have hTape : st₁.padTape st₁.nonce = st₂.padTape st₂.nonce := by
-                rw [← hNo]; exact hL st₁.nonce (Nat.le_refl _) (Nat.lt_add_of_pos_right (Nat.succ_pos _))
-              refine ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTape, hTr, hCh, hNo]) (fun n hGe hUp => ?_)
-              have hAssoc : (st₁.nonce + 1) + commitCount rest = st₁.nonce + (commitCount rest + 1) := by
-                rw [Nat.add_assoc, Nat.add_comm 1]
-              exact hL n (Nat.le_of_lt hGe) (hAssoc ▸ hUp)
-            | publicMsg tag pubW =>
-              have hTr := congrArg PublicFsOut.transcript hP
-              have hCh := congrArg PublicFsOut.challenges hP
-              have hNo := congrArg PublicFsOut.nonce hP
-              dsimp only [eraseTapeFs] at hTr hCh hNo
-              exact ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTr, hCh, hNo]) hL
-            | squeeze ro =>
-              have hTr := congrArg PublicFsOut.transcript hP
-              have hCh := congrArg PublicFsOut.challenges hP
-              have hNo := congrArg PublicFsOut.nonce hP
-              dsimp only [eraseTapeFs] at hTr hCh hNo
-              exact ih w _ _ (by dsimp [evalStep, eraseTapeFs]; rw [hTr, hCh, hNo]) hL
-        rw [hLoc zkProg sec₂.zkWitness
-          (retapeFs (S_pad.toTape (S_pad.mapIdx sec₁.zkWitness sec₂.zkWitness padIdx)) stZk₀)
-          (retapeFs (padMap G_pad zkProg sec₁.zkWitness sec₂.zkWitness stZk₀ (S_pad.toTape padIdx)) stZk₀)
-          rfl (fun n h1 h2 => S_pad.toTape_map_eq sec₁.zkWitness sec₂.zkWitness padIdx n h1 h2)]
-        exact hBij
+          Z.sample sec₂.zkWitness (Z.mapIdx sec₁.zkWitness sec₂.zkWitness padIdx) =
+          Z.sample sec₁.zkWitness padIdx :=
+        Z.sample_map sec₁.zkWitness sec₂.zkWitness hv₁ hv₂ padIdx
       dsimp only [secMid]
       rw [hZkEq]
       -- 2) Masked KEM envelope equality under `shiftR`:
@@ -2876,7 +2914,7 @@ theorem gradual_release_privacy
       let (cLeaf, roTape) := finProdSplit r4
       let eks := fun j => (SKem.keygen (tupleGet kTuple j)).1
       let dks := fun j => (SKem.keygen (tupleGet kTuple j)).2
-      let zkOut := eraseTapeFs (evalProg G_pad zkProg sec₂.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+      let zkOut := Z.sample sec₂.zkWitness padIdx
       let sliceComp := buildRoSliceOfPrivacy SKem k_thresh true H_sh eks dks eCoin rCoin q_kem sTape
         slotIdx sec₂.envPayload zkOut (H_sh.init shCoin) A cLeaf
       roTouchesSalt sStar (lazyRoRun hR_ro q_RO sliceComp [] roTape).1
@@ -2891,10 +2929,10 @@ theorem gradual_release_privacy
         let (cLeaf, roTape) := finProdSplit r4
         let eks := fun j => (SKem.keygen (tupleGet kTuple j)).1
         let dks := fun j => (SKem.keygen (tupleGet kTuple j)).2
-        let zkOut := eraseTapeFs (evalProg G_pad zkProg sec₂.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+        let zkOut := Z.sample sec₂.zkWitness padIdx
         let sliceComp := buildRoSliceOfPrivacy SKem k_thresh true H_sh eks dks eCoin rCoin q_kem sTape
           slotIdx sec₂.envPayload zkOut (H_sh.init shCoin) A cLeaf
-        (sealedViewDist SKem k_thresh q_kem G_pad zkProg stZk₀ S_pad hSalt hR_ro q_RO H_sh slotIdx true
+        (sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx true
           ⟨sec₂.envPayload, sec₂.zkWitness, store⟩ A).sample ω =
         (lazyRoRun hR_ro q_RO sliceComp [((store 0, sStar), cLeaf)] roTape).2 := by
       intro store ω
@@ -2918,10 +2956,10 @@ theorem gradual_release_privacy
       let roTape := (finProdSplit (finProdSplit roAll).2).2
       let eks := fun j => (SKem.keygen (tupleGet kTuple j)).1
       let dks := fun j => (SKem.keygen (tupleGet kTuple j)).2
-      let zkOut := eraseTapeFs (evalProg G_pad zkProg sec₂.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+      let zkOut := Z.sample sec₂.zkWitness padIdx
       let ctStar := (SKem.encap (eks slotIdx) eCoin).1
       let chalK := SKem.randKey rCoin
-      let view : PublicSealedView M_slots EK CT Key Ch Tag R_pad R_ro :=
+      let view : PublicSealedView M_slots EK CT Key PV R_ro :=
         ⟨eks, slotIdx, some (ctStar, SKem.keyGroup.add sec₂.envPayload chalK), zkOut, cLeaf⟩
       have hLoopGo : ∀ (c : OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool)
           (remRo : Nat) (tabRo : RoTable (BitVec 64 × Fin SaltCard) R_ro) (tapeRo : Fin (powCoins R_ro remRo))
@@ -2984,7 +3022,7 @@ theorem gradual_release_privacy
         { MultiKemState.init M_slots CT with challenged := some (slotIdx, ctStar) } sTape (H_sh.init shCoin)
     -- Budget preservation on `buildRoSliceOfPrivacy`:
     have hSliceBudget : ∀ (eks : Fin M_slots → EK) (dks : Fin M_slots → DK) (eCoin rCoin : Fin ECoins)
-        (sTape : Fin (powCoins SCoins q_kem)) (zkOut : PublicFsOut Ch Tag R_pad) (stSh : St_sh) (cLeaf : Fin R_ro),
+        (sTape : Fin (powCoins SCoins q_kem)) (zkOut : PV) (stSh : St_sh) (cLeaf : Fin R_ro),
         WithinBudget ⟨fun _ => b.perDom (.inl ()), b.steps⟩
           (buildRoSliceOfPrivacy SKem k_thresh true H_sh eks dks eCoin rCoin q_kem sTape
             slotIdx sec₂.envPayload zkOut stSh A cLeaf) := by
@@ -3060,8 +3098,8 @@ theorem gradual_release_privacy
         qsum C_tail (fun wT => if bad (finProdJoin wK wT) then 1 else 0) * SaltCard ≤
         q_RO * C_tail := by
       intro wK
-      rw [qsum_mul_prod S_pad.card (C_roAll * H_sh.coins), qsum_mul_right S_pad.card SaltCard]
-      have hPerPad : ∀ padIdx : Fin S_pad.card,
+      rw [qsum_mul_prod Z.card (C_roAll * H_sh.coins), qsum_mul_right Z.card SaltCard]
+      have hPerPad : ∀ padIdx : Fin Z.card,
           qsum (C_roAll * H_sh.coins) (fun r3 => if bad (finProdJoin wK (finProdJoin padIdx r3)) then 1 else 0) * SaltCard ≤
           q_RO * (C_roAll * H_sh.coins) := by
         intro padIdx
@@ -3084,7 +3122,7 @@ theorem gradual_release_privacy
             let eCoin := (finProdSplit (finProdSplit wK).2).1
             let rCoin := (finProdSplit (finProdSplit (finProdSplit wK).2).2).1
             let sTape := (finProdSplit (finProdSplit (finProdSplit wK).2).2).2
-            let zkOut := eraseTapeFs (evalProg G_pad zkProg sec₂.zkWitness (retapeFs (S_pad.toTape padIdx) stZk₀))
+            let zkOut := Z.sample sec₂.zkWitness padIdx
             let sliceComp := buildRoSliceOfPrivacy SKem k_thresh true H_sh eks dks eCoin rCoin q_kem sTape
               slotIdx sec₂.envPayload zkOut (H_sh.init shCoin) A cLeaf
             have hWb := hSliceBudget eks dks eCoin rCoin sTape zkOut (H_sh.init shCoin) cLeaf
@@ -3125,23 +3163,23 @@ theorem gradual_release_privacy
       QProb.le (SampleDist.tv dReal₁ dSim₂)
         (QProb.add
           (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-            (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁))
+            (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁))
           ⟨q_RO, SaltCard, hSalt⟩) :=
     QProb.le_trans (sampleDistTv_triangle dReal₁ dSim₁ dSim₂) (QProb.add_le_add hHop₁ hSim₁To₂)
   have hKemEq₁ := (kemReleaseReduction_advantage_eq hM SKem.toKemScheme k_thresh q_kem
-    (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).1
+    (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).1
   have hSingle :
       QProb.le (SampleDist.tv dReal₁ dSim₂)
         (QProb.add
           (QProbAux.scaleNat M_slots (reducedSingleKemCcaAdv hM SKem.toKemScheme k_thresh q_kem
-            (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)))
+            (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)))
           ⟨q_RO, SaltCard, hSalt⟩) :=
     QProb.le_trans hMain (QProb.add_le_add hKemEq₁ (QProbAux.le_refl _))
   -- Also prove Two-View Real-vs-Real (`dReal₁` vs `dReal₂`) bound!
   have hHop₂Symm :
       QProb.le (SampleDist.tv dSim₂ dReal₂)
         (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-          (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)) := by
+          (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)) := by
     have hSymmNum : (SampleDist.tv dSim₂ dReal₂).num = (SampleDist.tv dReal₂ dSim₂).num := by
       let supp : List Bool := [true, false]
       have hNd : VecNodup supp := .cons (by simp) (.cons (by simp) .nil)
@@ -3180,9 +3218,9 @@ theorem gradual_release_privacy
         (QProb.add
           (QProb.add
             (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-              (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁))
+              (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁))
             (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-              (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)))
+              (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)))
           ⟨q_RO, SaltCard, hSalt⟩) := by
     have hT := QProb.le_trans (sampleDistTv_triangle dReal₁ dSim₂ dReal₂)
       (QProb.add_le_add hMain hHop₂Symm)
@@ -3190,13 +3228,13 @@ theorem gradual_release_privacy
     unfold QProb.le QProb.add
     dsimp only
     let a1 := (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-      (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).num
+      (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).num
     let d1 := (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-      (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).den
+      (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁)).den
     let a2 := (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-      (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)).num
+      (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)).num
     let d2 := (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
-      (privacyKemAdversaryAt SKem G_pad zkProg stZk₀ S_pad hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)).den
+      (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)).den
     change ((a1 * SaltCard + q_RO * d1) * d2 + a2 * (d1 * SaltCard)) * (d1 * d2 * SaltCard) ≤
       ((a1 * d2 + a2 * d1) * SaltCard + q_RO * (d1 * d2)) * (d1 * SaltCard * d2)
     have hEqL : ((a1 * SaltCard + q_RO * d1) * d2 + a2 * (d1 * SaltCard)) =
@@ -3213,6 +3251,104 @@ theorem gradual_release_privacy
     rw [hEqL, hEqR]
     exact Nat.le_refl _
   exact ⟨wTail₁, wTail₂, hMain, hSingle, hTwoReal⟩
+
+/-! ### The whole-proof view of a `UniformWholeSystem` enters Theorem 3 -/
+
+open Dsig.Crypto.UniformZkWholeProofHvzk Dsig.Crypto.OpeningMask in
+/-- The view of a `UniformWholeSystem` under its four rank conditions (H1 to H4), sampled over the
+mask tape. The pairing of coins is the shift of `uniform_whole_proof_two_witness_bijection`, and
+the valid witnesses are those of the statement. Here the transcript is one that a verifier checks
+(opened fibers, the claim coupling, the sum-check messages, and whether the prover aborted), and it
+still does not depend on which valid witness was used. -/
+noncomputable def uniformWholeView {F : Type} [Lean.Grind.CommRing F] (h2 : (2 : F) = 0)
+    {Idx KF KL KS KW Shape PubIo Witness Coins : Type} {tapeSize : Nat} (hTape : 0 < tapeSize)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (codec : TapeCodec F Idx sys.pad sys.row tapeSize)
+    (hpads : PadsReachFibers sys.pad sys.row sys.Fib)
+    (hrows : RowsReachStage sys.row sys.Fib sys.S)
+    (hearly : KernelReachesEarlyKer sys.row sys.Fib sys.S sys.LR sys.W)
+    (hcoup : PadKernelReachesCoupling (uniform sys.pad sys.row) sys.Fib sys.S sys.LR sys.Coup)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) :
+    HidingProofView Witness (Option (WholeUniformView F KF KL KS)) :=
+  open Classical in
+  let φ : Witness → Witness → MaskTape F Idx sys.pad sys.row → MaskTape F Idx sys.pad sys.row :=
+    fun w₁ w₂ =>
+      if h : sys.validWitness stmt w₁ ∧ sys.validWitness stmt w₂ then
+        Classical.choose (uniform_whole_proof_two_witness_bijection h2 sys hpads hrows hearly hcoup stmt coins w₁ w₂ h.1 h.2)
+      else id
+  have hφ : ∀ w₁ w₂ r, φ w₁ w₂ (φ w₁ w₂ r) = r := by
+    intro w₁ w₂ r
+    by_cases h : sys.validWitness stmt w₁ ∧ sys.validWitness stmt w₂
+    · simp only [φ, dif_pos h]
+      exact (Classical.choose_spec (uniform_whole_proof_two_witness_bijection h2 sys hpads hrows hearly hcoup stmt coins w₁ w₂ h.1 h.2)).1 r
+    · simp only [φ, dif_neg h, id]
+  { card := tapeSize
+    cardPos := hTape
+    valid := sys.validWitness stmt
+    sample := fun w i => sys.proverOut stmt coins w (codec.decode i)
+    mapIdx := fun w₁ w₂ i => codec.encode (φ w₁ w₂ (codec.decode i))
+    unmapIdx := fun w₁ w₂ i => codec.encode (φ w₁ w₂ (codec.decode i))
+    unmap_map := fun w₁ w₂ i => by
+      show codec.encode (φ w₁ w₂ (codec.decode (codec.encode (φ w₁ w₂ (codec.decode i))))) = i
+      rw [codec.decode_encode, hφ, codec.encode_decode]
+    map_unmap := fun w₁ w₂ j => by
+      show codec.encode (φ w₁ w₂ (codec.decode (codec.encode (φ w₁ w₂ (codec.decode j))))) = j
+      rw [codec.decode_encode, hφ, codec.encode_decode]
+    sample_map := fun w₁ w₂ hv₁ hv₂ i => by
+      show sys.proverOut stmt coins w₂ (codec.decode (codec.encode (φ w₁ w₂ (codec.decode i)))) =
+        sys.proverOut stmt coins w₁ (codec.decode i)
+      have hSpec := Classical.choose_spec (uniform_whole_proof_two_witness_bijection h2 sys hpads hrows hearly hcoup stmt coins w₁ w₂ hv₁ hv₂)
+      have hφv : φ w₁ w₂ = Classical.choose (uniform_whole_proof_two_witness_bijection h2 sys hpads hrows hearly hcoup stmt coins w₁ w₂ hv₁ hv₂) := by
+        simp only [φ, dif_pos (And.intro hv₁ hv₂)]
+      rw [codec.decode_encode, hφv]
+      unfold UniformWholeSystem.proverOut
+      rw [← hSpec.2.2.2.1 (codec.decode i), ← hSpec.2.2.2.2.2 (codec.decode i)] }
+
+open Dsig.Crypto.UniformZkWholeProofHvzk Dsig.Crypto.OpeningMask in
+/-- **Theorem 3 for a `UniformWholeSystem` (`gradual_release_privacy_uniformWhole`).**
+When the proof in the sealed view is the whole-proof view of a `UniformWholeSystem` under H1 to H4,
+two real sealed views whose proofs are of two valid witnesses of one statement differ by at most
+the two KEM advantages and `q_RO / |Salt|`. That the prover that runs sends the messages of such a
+system, and that its layout meets H1 to H3, is not proved here or in `UniformZkWholeProofHvzk`. -/
+theorem gradual_release_privacy_uniformWhole
+    {KCoins ECoins SCoins M_slots k_thresh SaltCard R_ro N_seats : Nat}
+    (hM : 0 < M_slots) (hk : 0 < k_thresh) (hSalt : 0 < SaltCard) (hR_ro : 0 < R_ro)
+    {EK DK CT Key Msg Sig HostAsk HostAns St_sh : Type} [DecidableEq CT]
+    (SKem : SymmetricKem KCoins ECoins SCoins EK DK CT Key) (q_kem q_RO : Nat)
+    {F : Type} [Lean.Grind.CommRing F] (h2 : (2 : F) = 0)
+    {Idx KF KL KS KW Shape PubIo Witness Coins : Type} {tapeSize : Nat} (hTape : 0 < tapeSize)
+    (sys : UniformWholeSystem F Idx KF KL KS KW Shape PubIo Witness Coins)
+    (codec : TapeCodec F Idx sys.pad sys.row tapeSize)
+    (hpads : PadsReachFibers sys.pad sys.row sys.Fib)
+    (hrows : RowsReachStage sys.row sys.Fib sys.S)
+    (hearly : KernelReachesEarlyKer sys.row sys.Fib sys.S sys.LR sys.W)
+    (hcoup : PadKernelReachesCoupling (uniform sys.pad sys.row) sys.Fib sys.S sys.LR sys.Coup)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins)
+    (H_sh : StatefulHandler (multiSignSpec N_seats Msg Sig ⊕ₒ svmHostSpec HostAsk HostAns) St_sh)
+    (slotIdx : Fin M_slots) (sec₁ sec₂ : SecretSealedInputs Key Witness)
+    (hv₁ : sys.validWitness stmt sec₁.zkWitness) (hv₂ : sys.validWitness stmt sec₂.zkWitness)
+    (b : Budget (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns))
+    (hBudgetRo : b.perDom (.inl ()) ≤ q_RO)
+    (A : PublicSealedView M_slots EK CT Key (Option (WholeUniformView F KF KL KS)) R_ro →
+      OracleComp (privacyOracleSpec SaltCard R_ro N_seats Msg Sig M_slots SCoins DK CT Key HostAsk HostAns) Bool)
+    (hw : ∀ view, WithinBudget b (A view)) :
+    let Z := uniformWholeView h2 hTape sys codec hpads hrows hearly hcoup stmt coins
+    let dReal₁ := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec₁ A
+    let dReal₂ := sealedViewDist SKem k_thresh q_kem Z hSalt hR_ro q_RO H_sh slotIdx false sec₂ A
+    ∃ (wTail₁ wTail₂ : Fin (Z.card * ((SaltCard * (R_ro * powCoins R_ro q_RO)) * H_sh.coins))),
+      QProb.le (SampleDist.tv dReal₁ dReal₂)
+        (QProb.add
+          (QProb.add
+            (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
+              (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₁ A wTail₁))
+            (multiKemReleaseAdv SKem.toKemScheme k_thresh q_kem
+              (privacyKemAdversaryAt SKem Z hR_ro q_RO H_sh slotIdx sec₂ A wTail₂)))
+          ⟨q_RO, SaltCard, hSalt⟩) := by
+  intro Z dReal₁ dReal₂
+  obtain ⟨wTail₁, wTail₂, -, -, h⟩ :=
+    gradual_release_privacy hM hk hSalt hR_ro SKem q_kem q_RO Z H_sh slotIdx sec₁ sec₂ hv₁ hv₂
+      b hBudgetRo A hw
+  exact ⟨wTail₁, wTail₂, h⟩
 
 /-- Pre-seal BFT share-exposure + `AmbientFlowPrivacy` composition:
 1. Prior to anchor commit on target slot `s*`, `decisionRule_exposure_lt_threshold` ensures
@@ -4741,7 +4877,7 @@ theorem withinBudget_capstoneSafetyAdv (pks : Fin 4 → Bool) :
 non-target slot `1`, queries `2` salted-leaf Random Oracle points, queries `SvmHost`, and tests the
 masked envelope + leaf digest. -/
 def capstonePrivacyAdv
-    (view : PublicSealedView 2 Bool Bool Bool UInt64 Nat UInt64 16) :
+    (view : PublicSealedView 2 Bool Bool Bool (PublicFsOut UInt64 Nat UInt64) 16) :
     OracleComp (privacyOracleSpec 16 16 4 AnchorVote Bool 2 2 Bool Bool Bool Nat Bool) Bool := do
   let _ ← OracleComp.queryOne
     (spec := privacyOracleSpec 16 16 4 AnchorVote Bool 2 2 Bool Bool Bool Nat Bool)
@@ -4774,7 +4910,7 @@ def capstonePrivacyBudget :
   steps := 5
 
 theorem withinBudget_capstonePrivacyAdv
-    (view : PublicSealedView 2 Bool Bool Bool UInt64 Nat UInt64 16) :
+    (view : PublicSealedView 2 Bool Bool Bool (PublicFsOut UInt64 Nat UInt64) 16) :
     WithinBudget capstonePrivacyBudget (capstonePrivacyAdv view) :=
   .query _ _ _ (by decide) (by decide) fun _ =>
   .query _ _ _ (by decide) (by decide) fun _ =>
@@ -4813,11 +4949,15 @@ theorem inhabited_solanaSquared_capstone_world :
     let sec₂ : SecretSealedInputs Bool ThreeRoundWitness64 :=
       ⟨true,  (0xCAFE_BABE_DEAD_BEEF, 0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210), fun _ => 99#64⟩
     let stZk₀ : FsState UInt64 Nat UInt64 := ⟨[], [], 0, fun _ => none⟩
-    let dReal₁ := sealedViewDist capstoneSymmetricKem 3 2 Char2Group.ofUInt64 adaptiveThreeRoundProg64
-      stZk₀ threeRoundFinSpace64 (by decide : 0 < 16) (by decide : 0 < 16) 2
+    let dReal₁ := sealedViewDist capstoneSymmetricKem 3 2
+      (padCouplingView Char2Group.ofUInt64 adaptiveThreeRoundProg64
+      adaptiveThreeRoundProg64_fixedWidth stZk₀ threeRoundFinSpace64)
+      (by decide : 0 < 16) (by decide : 0 < 16) 2
       capstoneSignHostHandler ⟨0, by decide⟩ false sec₁ capstonePrivacyAdv
-    let dSim₂  := sealedViewDist capstoneSymmetricKem 3 2 Char2Group.ofUInt64 adaptiveThreeRoundProg64
-      stZk₀ threeRoundFinSpace64 (by decide : 0 < 16) (by decide : 0 < 16) 2
+    let dSim₂  := sealedViewDist capstoneSymmetricKem 3 2
+      (padCouplingView Char2Group.ofUInt64 adaptiveThreeRoundProg64
+      adaptiveThreeRoundProg64_fixedWidth stZk₀ threeRoundFinSpace64)
+      (by decide : 0 < 16) (by decide : 0 < 16) 2
       capstoneSignHostHandler ⟨0, by decide⟩ true  sec₂ capstonePrivacyAdv
     let stExp : ShareExposureState 4 Bool := ⟨capstoneIsCorrupt, fun _ _ => false⟩
     -- 1. Concrete `depth = 32` world integrity & settled multi-asset conserving batch:
@@ -4846,8 +4986,10 @@ theorem inhabited_solanaSquared_capstone_world :
     stExp.honestExposure true = 0 ∧
     stExp.advShares true < 3 ∧
     (∃ wTail₁,
-      let B_kem₁ := privacyKemAdversaryAt capstoneSymmetricKem Char2Group.ofUInt64
-        adaptiveThreeRoundProg64 stZk₀ threeRoundFinSpace64 (by decide : 0 < 16) 2
+      let B_kem₁ := privacyKemAdversaryAt capstoneSymmetricKem
+        (padCouplingView Char2Group.ofUInt64 adaptiveThreeRoundProg64
+      adaptiveThreeRoundProg64_fixedWidth stZk₀ threeRoundFinSpace64)
+        (by decide : 0 < 16) 2
         capstoneSignHostHandler ⟨0, by decide⟩ sec₁ capstonePrivacyAdv wTail₁
       QProb.le (SampleDist.tv dReal₁ dSim₂)
         (QProb.add (multiKemReleaseAdv capstoneSymmetricKem.toKemScheme 3 2 B_kem₁)
@@ -4920,9 +5062,10 @@ theorem inhabited_solanaSquared_capstone_world :
   obtain ⟨wTail₁, _, hPrivMain, hPrivSingle, _⟩ :=
     gradual_release_privacy (by decide : 0 < 2) (by decide : 0 < 3)
       (by decide : 0 < 16) (by decide : 0 < 16)
-      capstoneSymmetricKem 2 2 Char2Group.ofUInt64 adaptiveThreeRoundProg64
-      adaptiveThreeRoundProg64_fixedWidth stZk₀ threeRoundFinSpace64
-      capstoneSignHostHandler ⟨0, by decide⟩ sec₁ sec₂
+      capstoneSymmetricKem 2 2
+      (padCouplingView Char2Group.ofUInt64 adaptiveThreeRoundProg64
+      adaptiveThreeRoundProg64_fixedWidth stZk₀ threeRoundFinSpace64)
+      capstoneSignHostHandler ⟨0, by decide⟩ sec₁ sec₂ trivial trivial
       capstonePrivacyBudget (Nat.le_refl 2) capstonePrivacyAdv withinBudget_capstonePrivacyAdv
   exact ⟨capstone_not_broken, hValidBatch, hThm1, hExitOptB, hExitNote,
     hThm2OptB.1, hThm2OptB.2, hThm2Note.1, hThm2Note.2,
@@ -5154,6 +5297,7 @@ end PanZk.Zkvm.SolanaSquaredSecurityCapstone
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.censorship_and_exit
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.saltedLeaf_lazyRo_tv_le
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.gradual_release_privacy
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.gradual_release_privacy_uniformWhole
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.preSeal_exposure_and_ambient_flow_bound
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.capstone_runsHere
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.withinBudget_buildCapstoneRoWorld
