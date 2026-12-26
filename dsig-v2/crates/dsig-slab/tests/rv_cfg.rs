@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Tests of the region ABI independent of a cross compiler. The small book
+//! here tests the wiring contract, not instruction decoding.
+use dsig_binfield::{BinTarget, BinZkProfile, mosaic_gbf2::MosaicSubcubeDesc};
+use dsig_field::rng::XofRng;
+use dsig_slab::mosaic_vk::{MosaicVkArtifact, derive_gbf_root_from_bytes, derive_mosaic_vk};
+use dsig_slab::rv_cfg::{RvCfgMode, RvCfgShape, RvCfgVerifyingKey};
+
+const SP: u64 = 0x7ff00000;
+const WORDS: usize = 96;
+
+fn u32s(out: &mut Vec<u8>, xs: &[usize]) {
+    for &x in xs {
+        out.extend_from_slice(&(x as u32).to_le_bytes());
+    }
+}
+fn u64s(out: &mut Vec<u8>, xs: &[u64]) {
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn lin(c: u64, terms: &[(usize, u8)]) -> Vec<u8> {
+    let mut b = c.to_le_bytes().to_vec();
+    u32s(&mut b, &[terms.len()]);
+    for &(i, s) in terms {
+        u32s(&mut b, &[i]);
+        b.extend([u8::from(s != 0), s]);
+    }
+    b
+}
+
+fn word(i: usize) -> Vec<u8> {
+    lin(0, &[(i, 0)])
+}
+
+// Slot 0 takes an input byte, stores it in a zero-initialized cell and
+// branches on bit 3. The other two slots load the cell, write and halt.
+fn lane(pc: u64, byte: u64) -> [u64; WORDS] {
+    let mut x = [0; WORDS];
+    let last = u64::from(pc != 0x100);
+    x[0] = 1;
+    x[1] = pc;
+    x[3] = SP;
+    x[4] = last * byte;
+    x[33..39].copy_from_slice(&[last, last, last, 0, 0, 1]);
+    x[39] = 1 - last;
+    x[40] = 0x104 | (byte & 8);
+    x[42] = SP;
+    x[43] = byte;
+    x[72..81].copy_from_slice(&[last + 1, last + 1, 1, last, 0, 1, last, 0, last]);
+    x[81..89].copy_from_slice(&[!0, SP - 8, last * byte, byte, byte & 8, 0x104, 0x100, 4]);
+    x[89] = byte * byte;
+    x
+}
+
+fn circuit(pc: u64) -> Vec<u8> {
+    // The enable expands to a mask m by m XOR (m << 1) = enable.
+    let mut rows = vec![
+        [word(0), lin(!1, &[]), lin(0, &[])],
+        [
+            lin(0, &[]),
+            lin(0, &[]),
+            lin(0, &[(0, 0), (81, 0), (81, 1)]),
+        ],
+        [word(84), lin(8, &[]), word(85)],
+        [
+            lin(0, &[]),
+            lin(0, &[]),
+            lin(0, &[(40, 0), (85, 0), (86, 0)]),
+        ],
+    ];
+    for (i, v) in lane(pc, 0).into_iter().enumerate() {
+        match i {
+            40 | 81 | 84 | 85 | 89 => (),
+            43 => rows.push([word(84), word(81), word(i)]),
+            4 | 83 if pc != 0x100 => rows.push([word(84), word(81), word(i)]),
+            _ => rows.push([word(81), lin(v, &[]), word(i)]),
+        }
+    }
+    let mut out = b"SLBC".to_vec();
+    u32s(&mut out, &[1, WORDS, 0, rows.len(), 1, 0, 0]);
+    for row in rows {
+        for side in row {
+            out.extend(side);
+        }
+    }
+    for i in [84, 84, 89, 90] {
+        out.extend(word(i));
+    }
+    out
+}
+
+fn key() -> (Vec<u8>, MosaicVkArtifact) {
+    let mut b = b"RVCFGK01".to_vec();
+    b.extend([3; 32]);
+    u64s(&mut b, &[0x100, SP]);
+    u32s(&mut b, &[3, 2, 3]);
+    for pc in [0x100, 0x104, 0x10c] {
+        u64s(&mut b, &[pc, 0, 0, 0, 0, 0, 4]);
+    }
+    u32s(&mut b, &[1]);
+    u64s(&mut b, &[0x100, 0]);
+    u32s(&mut b, &[28]);
+    u64s(&mut b, &[0x100, 16]);
+    u32s(&mut b, &[5]);
+    u64s(&mut b, &[0]);
+    for (i, pc) in [0x100, 0x104, 0x10c].into_iter().enumerate() {
+        let c = circuit(pc);
+        u32s(&mut b, &[i]);
+        b.push(u8::from(i == 2));
+        u64s(&mut b, &[pc]);
+        u32s(&mut b, &[1, c.len()]);
+        b.extend(c);
+        u32s(&mut b, &[1, 0, 0, 1, 90, 90, 90, 90, 90, 88]); // text
+        u32s(&mut b, &[1, 0, 0, 87, 90]); // ROM
+        u32s(&mut b, &[1, 0, 34, 82, 83, 84]); // memory
+        if i == 0 {
+            u32s(&mut b, &[1, 0, 35, 84, 0]);
+        } else {
+            u32s(&mut b, &[0, 1, 0, 36, 83]);
+        }
+    }
+    let desc = MosaicSubcubeDesc::pack_layout(&[(0, 13), (1, 13), (2, 13)]);
+    let gbf_structure_root = derive_gbf_root_from_bytes(&b);
+    let vk = derive_mosaic_vk(&desc, &gbf_structure_root);
+    (
+        b,
+        MosaicVkArtifact {
+            desc,
+            gbf_structure_root,
+            vk,
+        },
+    )
+}
+
+fn run(id: &[u8; 32], byte: u8) -> Vec<u8> {
+    let mut b = b"RVCFGW01".to_vec();
+    b.extend(id);
+    u64s(&mut b, &[2, 2, 1]);
+    b.push(byte);
+    u64s(&mut b, &[1]);
+    b.push(byte);
+    let x = u64::from(byte);
+    u64s(&mut b, &[2, SP - 8, 0, x, SP - 8, x, x]);
+    u32s(&mut b, &[3]);
+    for (i, pc) in [0x100, 0x104, 0x10c].into_iter().enumerate() {
+        let active = i == 0 || pc == 0x104 | (x & 8);
+        u32s(&mut b, &[i, WORDS, usize::from(active)]);
+        if active {
+            u64s(&mut b, &lane(pc, x));
+        }
+    }
+    b
+}
+
+fn policy(vk: &RvCfgVerifyingKey) -> RvCfgShape {
+    RvCfgShape {
+        lanes: vec![2, 1, 4],
+        memory: 4,
+        input: 4,
+        pages: vk.pages([SP - 8]).unwrap(),
+    }
+}
+
+// Walk the successful hiding wire, then flip a payload byte in the
+// opening and in every coprocessor (including state, memory and Twist).
+// Avoid testing just the magic or length prefixes.
+fn corruptions(
+    vk: &RvCfgVerifyingKey,
+    out: &[u8],
+    shape: &RvCfgShape,
+    mode: RvCfgMode,
+    proof: &mut Vec<u8>,
+) {
+    let count = |i: usize| u64::from_le_bytes(proof[i..i + 8].try_into().unwrap()) as usize;
+    let mut offsets = vec![16 + count(8) / 2];
+    let mut at = 16 + count(8);
+    while at < proof.len() {
+        let len = count(at);
+        offsets.push(at + 8 + len - 1);
+        at += 8 + len.next_multiple_of(8);
+        at += 8 + count(at) * 3 * dsig_binfield::BIN_EXT_BYTES;
+    }
+    assert_eq!(at, proof.len());
+    for pos in offsets {
+        proof[pos] ^= 1;
+        assert!(
+            vk.verify(out, shape, mode, proof).is_err(),
+            "accepted mutation at {pos}"
+        );
+        proof[pos] ^= 1;
+    }
+    proof.push(0);
+    assert!(vk.verify(out, shape, mode, proof).is_err());
+    proof.pop();
+}
+
+#[test]
+fn rv_cfg_ragged_roundtrip() {
+    let (b, m) = key();
+    let vk = RvCfgVerifyingKey::from_bytes(&b, &m.to_mosvk_bytes()).unwrap();
+    let mut rng = XofRng::from_os().unwrap();
+    let shape = policy(&vk);
+    let mode = RvCfgMode::Hiding(BinZkProfile::Everyday80);
+    let mut len = None;
+    for x in [5, 9, 13] {
+        let w = run(&m.vk, x);
+        let (out, mut proof) = vk.prove(&w, &shape, mode, &mut rng).unwrap();
+        assert_eq!(out, [x]);
+        // The PCS multiproof coalesces siblings of random queries. The
+        // coprocessor wire after that opening has a fixed shape.
+        let opening = u64::from_le_bytes(proof[8..16].try_into().unwrap()) as usize;
+        let body = proof.len() - 16 - opening;
+        assert_eq!(*len.get_or_insert(body), body);
+        vk.verify(&out, &shape, mode, &proof).unwrap();
+        assert!(vk.verify(&[x ^ 1], &shape, mode, &proof).is_err());
+        if x == 9 {
+            corruptions(&vk, &out, &shape, mode, &mut proof);
+            let shape = vk.transparent_shape(&w).unwrap();
+            assert_eq!(shape.lanes, [1, 0, 1]);
+            let mode = RvCfgMode::Transparent(BinTarget::Everyday80);
+            let (out, p) = vk.prove(&w, &shape, mode, &mut rng).unwrap();
+            vk.verify(&out, &shape, mode, &p).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rv_cfg_rejects_bad_files_and_lanes() {
+    let (mut b, m) = key();
+    let vk = RvCfgVerifyingKey::from_bytes(&b, &m.to_mosvk_bytes()).unwrap();
+    b[8] ^= 1;
+    assert!(RvCfgVerifyingKey::from_bytes(&b, &m.to_mosvk_bytes()).is_err());
+    let mut rng = XofRng::from_os().unwrap();
+    let shape = policy(&vk);
+    let mode = RvCfgMode::Hiding(BinZkProfile::Everyday80);
+    let mut w = run(&m.vk, 5);
+    let start = 8 + 32 + 24 + 1 + 8 + 1 + 8 + 48 + 4 + 12;
+    let last = start + 8 * WORDS + 12;
+    // Wrong key, stale read, next pc, neighboring byte, duplicate step, exit.
+    for pos in [
+        8,
+        start - 16 - 16,
+        start + 40 * 8,
+        start + 84 * 8 + 1,
+        last + 33 * 8,
+        last + 79 * 8,
+    ] {
+        w[pos] ^= 1;
+        assert!(vk.prove(&w, &shape, mode, &mut rng).is_err(), "{pos}");
+        w[pos] ^= 1;
+    }
+    w.push(0);
+    assert!(vk.prove(&w, &shape, mode, &mut rng).is_err());
+}
