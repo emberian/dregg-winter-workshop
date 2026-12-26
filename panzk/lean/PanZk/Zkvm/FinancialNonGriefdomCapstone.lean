@@ -1327,12 +1327,10 @@ opening of the modified message with the original witness. -/
     exact absurd (honest.1.1.1.2.symm.trans altered.1.1.1.2) (show dealerPub ≠ dealerPub.set 14 16#64 by decide)
   simp only [withDealer, beq_self_eq_true, ite_true, List.any_cons, bad, Bool.true_and, List.any_nil, Bool.or_false]
 
-/-- **The band circuit accepts**: under one posted set, four sold bands of one each. The circuit is what the compiler makes, and its optimizer keeps a hash table that the kernel does not run, so that it makes one is checked where this file is
-elaborated and not in the statement. -/
-theorem band_key_accepts {c : Dsig.Compiler.SlabCircuit.SlabCircuit} (e : SolanaSquared.PolytopeVault.bandCircuit = some c) : ∃ w, c.Sat [1#64, 1#64] w :=
-  SolanaSquared.PolytopeVault.bandCircuit_admits_unit e
-
-#guard SolanaSquared.PolytopeVault.bandCircuit.isSome
+/-- **The band circuit accepts**: under one posted set, the commitment of four sold bands of one each has a proof, whatever its salt. -/
+theorem band_key_accepts (s t : Word) :
+    ∃ w, SolanaSquared.PolytopeVault.bandCircuit.Sat (1#64 :: SolanaSquared.PolytopeVault.bandCommit 1#64 1#64 1#64 1#64 s t) w :=
+  SolanaSquared.PolytopeVault.bandCircuit_admits_unit s t
 
 end Circuits
 
@@ -1847,6 +1845,35 @@ theorem no_free_option_and_prepaid_order_nongriefdom
   rcases Nat.lt_or_ge o.i st.m.p.v.inbox with past | pending
   · exact .inl ⟨past, h.paid past⟩
   · exact .inr ⟨pending, fun _ on due => h.return_order pending on due⟩
+
+/-- With the desk's deposit check, the funds in the coverage inequality are
+the payer's recorded funds. The resolution, fee and certified position all
+come from the one event that crossed the order's index. -/
+theorem NoFreeOption.funded {Ω : Type} (h : NoFreeOption S R says D H Q N vault o events clock st)
+    (paid : AccountableLiveness.PaidIn st) (taken : o.i < st.m.p.v.inbox)
+    (b : TradingBook Ω) (verified : b.Verified D) :
+    ∃ now before after d who, (now, before, after) ∈ events ∧
+      AccountableLiveness.Step S R says D H Q N vault now before [] after ∧
+      o.recorded before ∧ before.m.p.v.inbox ≤ o.i ∧ o.i < after.m.p.v.inbox ∧
+      before.m.q.outs[o.i]? = some d ∧ d.amount = o.amount ∧
+      o.fee ≤ before.purse after.m.p.v.inbox ∧
+      after.earned = (who, before.purse after.m.p.v.inbox + before.bounty D now after.m.p.v.inbox) :: before.earned ∧
+      ∀ p, b.order d = some p →
+        b.Checked before.m.p.v.root after.m.p.v.root o.i d p ∧
+        b.Covered before.m.p.v.root after.m.p.v.root o.i o.amount p := by
+  have matchesPost : principal o.order = o.amount := by
+    have same := paid o.i o.t o.order o.payer o.amount h.1.1.1 h.1.1.2.2.1
+    cases e : o.order <;> rw [e] at same
+    · exact same.2
+    · exact same
+  obtain ⟨_, receipt⟩ := h.2.2.resolve_right (fun pending => Nat.not_lt_of_ge pending.1 taken)
+  obtain ⟨now, before, after, who, d, mem, step, recorded, lo, hi, entry, _, face, slice, fee, earned, _⟩ := receipt
+  have amount := face.trans matchesPost
+  refine ⟨now, before, after, d, who, mem, step, recorded, lo, hi, entry, amount, fee, earned, fun p requested => ?_⟩
+  obtain ⟨checked, covered⟩ := slice.2.1 b verified p requested
+  exact ⟨checked, amount ▸ covered⟩
+
+#assert_std_axioms NoFreeOption.funded
 
 namespace FourSales
 
