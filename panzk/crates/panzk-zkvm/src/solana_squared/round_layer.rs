@@ -14,7 +14,8 @@
 //!
 //! **The shares.** A share is sixteen elements of GF(2^16), the 256 bits the sealing key is drawn from, at the point `seat + 1` ([`super::slot_encrypt`]'s interpolation, whose time depends on
 //! the number of the shares alone). The shares of the first `n - f` seats are their pads, the sharing polynomial goes through them, and a layer carries for each later seat what its share
-//! differs from its pad by ([`RoundLayer::corrections`]).
+//! differs from its pad by ([`RoundLayer::corrections`]). Lean `DsigReal.RoundKeySharing`: the pads of any `n - f` seats with the corrections give the secret, and those of fewer are the pads
+//! of every other secret too.
 //!
 //! **What is paid before.** Each member hands every other one, in private, the pad that its seeds yield for that dealer in every round the epoch names ([`RoundSeeds::grant`]): 32 bytes a round.
 //! A dealer cannot check a pad it was handed, so its layer has a short tag for each seat's share, and an opener drops the shares whose tags fail: a false pad costs the seat that granted it its

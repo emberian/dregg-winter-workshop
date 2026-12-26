@@ -29,9 +29,10 @@ its precommit of a round carries that round's seed.
 
 ## What is not said here
 
-That a seed of one round is no share of another round's keys, and that fewer than `t` shares say nothing of a key, are
-facts about the construction (pads from a hash of the seed, the round's index, the holder and the dealer; a polynomial of
-degree `t - 1` over GF(2^16)). `Keys` takes them as given: it counts the seeds of one round. The Rust tests try both
+That a seed of one round is no share of another round's keys is a fact about the pads, which are a hash of the seed,
+the round's index, the holder and the dealer. `Keys` takes it as given: it counts the seeds of one round. That `t` shares
+give a key and fewer say nothing of it is `DsigReal.RoundKeySharing` (`opened_eq_secret`, `fewer_say_nothing`), for the
+sharing polynomial over any field. The Rust tests try both
 (`a_layer_opens_with_any_quorum_of_seeds_of_its_round_and_no_fewer`,
 `six_rounds_of_locking_again_leave_the_batch_that_lost_sealed`).
 -/
