@@ -266,7 +266,8 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined;
     const notes = objects.all().find(t => t.kind === "notes");
     for (const w of session.view()?.waiting ?? []) {
       const give = w.sell ? token(w.amount) : sol(w.amount), get = w.sell ? sol(w.least) : token(w.least);
-      result.push({ href: notes ? objectHref(notes) : "#/you/notes", name: "Private offer", holding: give + " for at least " + get, status: "Until slot " + w.until });
+      result.push({ href: notes ? objectHref(notes) : "#/you/notes", name: "Private offer", holding: give + " for at least " + get, status:
+        w.cleared ? "Collect payout" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : "Until slot " + w.until });
     }
     return result.concat(found());
   });
@@ -627,6 +628,10 @@ function Activity(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false), list = () => p.session.view()?.activity ?? [];
   const state = (e: Entry) => {
     if (e.status === "unconfirmed") return "Unconfirmed";
+    if (e.offer && !e.offer.gone) {
+      const order = p.session.view()?.waiting.find(w => w.id === e.id);
+      if (order) return order.cleared ? "Collect payout" : order.over ? "Window closed without a trade" : order.unknown ? "Checking the order" : "Waiting for a trade";
+    }
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
     if (e.exit?.claimed) return "Arrived on Solana";
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";

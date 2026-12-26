@@ -292,7 +292,9 @@ export function createSession(chain: Chain) {
 
   /** Read again what changed: called whenever the node's state or the vault moved. */
   function moved(): void {
-    const now = chain.state()?.batches + "/" + chain.status()?.vault?.seq;
+    const state = chain.state();
+    const now = state?.batches + "/" + chain.status()?.vault?.seq + "/" +
+      (state?.window.filter(o => o.shut).map(o => o.intent).join(",") ?? "");
     if (!ledger || now === seen || document.visibilityState !== "visible" || Date.now() - touched > 5 * 60_000) return;
     seen = now;
     void again();

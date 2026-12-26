@@ -21,6 +21,9 @@ const MAY_HAVE_RUN = "it may have run";
 /** Something that says nothing of the request itself: it was let through by nobody, or nobody knows what became of it. */
 export class Unanswered extends Error {}
 
+/** What is sent was turned away before the node saw it: whoever serves the node takes no more from this address for now. The same bytes may be sent again. */
+export class NotTaken extends Error {}
+
 /** A write for which the node cannot rule out execution. Preserve the
  * distinction across extension boundaries that carry only error text. */
 export class Unconfirmed extends Unanswered {
@@ -54,6 +57,7 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
     const error = (v as { error?: unknown }).error;
     // The node asks to be asked again, so a reading is: a page that showed this as an error would drop what it shows, and a form with it. What is sent is not sent twice.
     if (body === undefined && asks < 8 && typeof error === "string" && NOT_YET.test(error)) { await new Promise(done => setTimeout(done, 250)); continue; }
+    if (what === "The node" && body !== undefined && r.status === 429 && typeof error === "string" && !error.startsWith(MAY_HAVE_RUN)) throw new NotTaken(what + ": " + error);
     if (typeof error === "string" && (error.startsWith(MAY_HAVE_RUN) || r.status === 429 || r.status >= 500)) throw new Unanswered(what + ": " + error);
     // Solana says that it is busy with an object, not a sentence. `Solana.ask` waits and asks again: a transaction that comes twice runs once.
     const busy = what === "Solana" && r.status === 429 && !!error;

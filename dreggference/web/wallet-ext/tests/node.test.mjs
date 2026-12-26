@@ -2,7 +2,7 @@
 // Numbers, addresses and pins as the wallet hands them to a node. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Node, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, words } from "../src/node.ts";
+import { Node, NotTaken, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, unconfirmed, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
 import { Wallet, readNetwork } from "../src/wallet.ts";
 import { address32, base58, eitherWay, units } from "../src/wire.ts";
@@ -178,4 +178,17 @@ test("the unlocked wallet leases each ticket to its own fresh key before review"
   await assert.rejects(ask(), /did not lease/);
   assert.equal(approved, 1);
   assert.equal(new Set(nonces).size, 2);
+});
+
+test("what the front turns away for now has not run, and what the node may have run is unconfirmed", async t => {
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  const said = async (status, error) => {
+    globalThis.fetch = async () => Response.json({ error }, { status });
+    return new Node("https://a.example").submit({ kind: "name" }).then(() => undefined, e => e);
+  };
+  const away = await said(429, "this address is sending too much at once");
+  assert.ok(away instanceof NotTaken && !unconfirmed(away));
+  for (const [status, error] of [[429, "it may have run: ask again"], [502, "the node does not answer"], [400, "it may have run: look at your account"]])
+    assert.ok(unconfirmed(await said(status, error)), status + " " + error);
 });

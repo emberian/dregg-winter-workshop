@@ -153,8 +153,8 @@ function Waits(p: { session: Session }) {
   const all = () => p.session.view()?.waiting ?? [], amounts = (w: { sell: boolean; amount: string; least: string }) => w.sell ? [token(BigInt(w.amount)), sol(BigInt(w.least))] : [sol(BigInt(w.amount)), token(BigInt(w.least))];
   const one = (id: string, cleared = false) => doing(() => p.session.act(x => cleared ? x.settleFlow(id) : x.renew(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
-    <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared)}>{w => { const back = one(w.id, w.cleared); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.cleared ? "cleared" : w.over ? "over" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.over ? "No batch fills it any more. Your note was never spent." : "Your note is not spent. Each batch tries again when the price moves."}</p>
+    <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared) + String(w.over) + String(w.unknown)}>{w => { const back = one(w.id, w.cleared); return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
+      <span>{w.cleared ? "cleared" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span><p>{w.cleared ? "Prove the payout to release both notes." : w.over ? "The note is still in your wallet. You can take it back." : w.unknown ? "The node has not shown this order in the current window." : "Your note is not spent. Each batch tries again when the price moves."}</p>
       <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet /></li>; }}</Rows></ul>
   </Panel></Show>;
 }

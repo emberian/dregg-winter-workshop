@@ -66,7 +66,7 @@ export function Envelopes(p: Page) {
             <tbody><For each={intent() ? [intent()!] : orders()}>{o => <tr>
               <td data-name="Order"><RecordLink item={{ kind: "order", of: o }} /></td>
               <td data-name="Last slot">{count(BigInt(o.until))}</td>
-              <td data-name="Status">{o.shut ? <>Closed<small class="under">{o.shut}</small></> :
+              <td data-name="Status">{o.shut ? <>Window closed without a trade<small class="under">{o.shut}</small></> :
                 BigInt(o.until) < BigInt(chain.state()!.slot) ? "Expired" : "Waiting"}</td>
             </tr>}</For></tbody>
           </table>

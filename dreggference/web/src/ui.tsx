@@ -2,6 +2,7 @@
 // What the pages are made of: panels, readouts, forms, and the three lenses of a panel with the blocks that Verify and Wire add.
 import { type Accessor, For, type JSX, Show, createEffect, createMemo, createSignal, mergeProps } from "solid-js";
 import { encode } from "uqr";
+import { unconfirmed } from "../wallet-ext/src/node";
 import { eitherWay } from "../wallet-ext/src/wire";
 import { said, short } from "./format";
 
@@ -482,7 +483,7 @@ export function Tabs<T extends string>(p: { name: string; of: readonly (readonly
 }
 
 export function doing(run: () => Promise<string | void>) {
-  const [state, setState] = createSignal<{ is: "idle" | "busy" } | { is: "done" | "failed"; text: string }>({ is: "idle" });
+  const [state, setState] = createSignal<{ is: "idle" | "busy" } | { is: "done" | "failed" | "unconfirmed"; text: string }>({ is: "idle" });
   const start = async () => {
     if (state().is === "busy") return;
     setState({ is: "busy" });
@@ -490,7 +491,7 @@ export function doing(run: () => Promise<string | void>) {
       const text = await run();
       setState(text ? { is: "done", text } : { is: "idle" });
     } catch (e) {
-      setState({ is: "failed", text: said(e) });
+      setState({ is: unconfirmed(e) ? "unconfirmed" : "failed", text: said(e) });
     }
   };
   return {

@@ -4,7 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, Solana, U64, Unanswered, type VenueProof, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
 import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -71,7 +71,7 @@ export type Entry = {
  *  its account tells the node whose it is. */
 export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
-export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean };
+export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean };
 /** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
 export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
@@ -270,9 +270,21 @@ export class Ledger {
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
     const notes = good && s.of ? await this.wallet.holdings(s.of) : [];
-    const activity = await this.activity(), waiting = this.#waiting(s, activity);
+    const activity = await this.activity(), waiting = good ? this.#waiting(s, activity) : [];
     if (good) {
       for (const a of activity) if (a.leaving && a.status !== "working") await this.#looks(node, s, a);
+      // A window can shut without another batch. A cleared escrow still
+      // takes precedence, even if its input has been spent.
+      for (const w of waiting) {
+        if (w.unknown) continue;
+        const a = activity.find(a => a.id === w.id)!;
+        const detail = w.cleared ? "The order cleared. Collect the payout from your waiting offers." :
+          w.over ? "Window closed without a trade. The note is still in your wallet." : "The encrypted order is waiting for a clearing batch.";
+        if (a.status !== "done" || a.detail !== detail) {
+          a.status = "done"; a.detail = detail;
+          await this.#note(a.id, { status: a.status, detail });
+        }
+      }
       // The list may let go of an offer that no batch fills any more.
       for (const a of activity) if (s.of && a.offer && !a.offer.gone && a.status === "done" && !waiting.some(w => w.id === a.id)) await this.#note(a.id, { offer: { ...a.offer, gone: true } });
     }
@@ -297,16 +309,18 @@ export class Ledger {
 
   /** Include cleared escrows even after their inputs are spent or their order has expired. */
   #waiting(s: NodeState, activity: Entry[]): Waiting[] {
-    const spent = new Set(s.of?.spent ?? []), there = new Set((s.of ? s.window : []).map(w => w.intent));
+    const spent = new Set(s.of?.spent ?? []), there = new Map((s.of ? s.window : []).map(w => [w.intent, w]));
     const pending = new Set(s.pendingFlowSettles?.map(c => c.escrowCm));
     const seen = new Set<string>();
     return activity.flatMap(({ id, offer: o, status }) => {
       if (!o || seen.has(o.intent)) return [];
-      const cleared = pending.has(o.intent), over = !cleared && !there.has(o.intent);
-      if (!cleared && (status !== "done" || spent.has(o.nullifier) || (o.secondNullifier && spent.has(o.secondNullifier)) ||
+      const cleared = pending.has(o.intent), live = there.get(o.intent);
+      const over = !cleared && (!!live?.shut || BigInt(live?.until ?? o.until) < BigInt(s.slot));
+      const unknown = !cleared && !over && !live;
+      if (!cleared && ((status !== "done" && !(status === "unconfirmed" && live)) || spent.has(o.nullifier) || (o.secondNullifier && spent.has(o.secondNullifier)) ||
         (over && BigInt(o.until) + WAITS <= BigInt(s.slot)))) return [];
       seen.add(o.intent);
-      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(cleared ? { cleared } : {}) }];
+      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(unknown ? { unknown } : {}), ...(cleared ? { cleared } : {}) }];
     });
   }
 
@@ -327,7 +341,7 @@ export class Ledger {
 
   async activity(): Promise<Entry[]> {
     const l = (await this.#lists.get("activity") ?? []) as Entry[];
-    return l.map(e => e.status === "working" && !this.#working.has(e.id) ? { ...e, status: "failed", detail: "The page was closed before this was done. It may have gone through: check your balance." } : e);
+    return l.map(e => e.status === "working" && !this.#working.has(e.id) ? { ...e, status: "unconfirmed", detail: "The page closed before the result arrived. Check the account before trying again." } : e);
   }
 
   #note(id: string, change: Partial<Entry>): Promise<void> {
@@ -351,7 +365,7 @@ export class Ledger {
       await this.#note(id, { status: "done", ...await run(id) });
       done = (await this.activity()).find(e => e.id === id)!;
     } catch (e) {
-      await this.#note(id, { status: "failed", detail: said(e) });
+      await this.#note(id, { status: unconfirmed(e) ? "unconfirmed" : "failed", detail: said(e) });
       throw e;
     } finally { this.#working.delete(id); if (!this.#working.size) this.#held = undefined; }
     return done;
@@ -360,9 +374,11 @@ export class Ledger {
   /** Until the node has batch `seq`: the state then, checked. */
   async #until(node: Node, n: Network, seq: bigint): Promise<NodeState> {
     for (let pause = 100, end = Date.now() + PATIENCE; ; await wait(pause), pause = Math.min(300, pause * 2)) {
-      const s = await node.state();
+      // The POST already returned a receipt. Losing this subsequent read
+      // says nothing about whether that batch executed the action.
+      const s = await node.state().catch(e => { throw new Unconfirmed(said(e)); });
       if (BigInt(s.batches) > seq) { this.#checked(n, s); return s; }
-      if (Date.now() > end) throw new Error("The node has not shown batch " + seq + " yet.");
+      if (Date.now() > end) throw new Unconfirmed("The node has not shown batch " + seq + " yet.");
     }
   }
 
@@ -429,8 +445,9 @@ export class Ledger {
       const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, useKeeper: of.exit != null, gate: await this.#gate(node) } });
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least), until: String(p.until) };
-      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
+      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
+      if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
       if (result.pendingSelfSettle) return { offer, detail: "The order cleared. Collect the payout from your waiting offers." };
       if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch." };
@@ -539,7 +556,7 @@ export class Ledger {
     const s = await node.state();
     this.#checked(n, s);
     const left = await this.#left(node, seq, BigInt(s.batches), to, lamports, ofNote);
-    if (!left) throw new Error("The node took this, and shows no batch that pays it yet. The wallet goes on looking.");
+    if (!left) throw new Unconfirmed("The wallet is still looking for the batch that pays this exit.");
     return left;
   }
 
@@ -1351,18 +1368,29 @@ export class Ledger {
         const { spend } = await this.wallet.approve({ name: { name, account: address, replaces: null } });
         try {
           // The proof does not say which name it takes, but whoever sees it before the batch is made could test a guess and be first.
-          ({ seq } = await this.#handIn(node, n.tickets ? await this.#sealed(node, { name: { transaction: spend } }) : { kind: "name", tx_hex: spend }));
-          await this.#until(node, n, BigInt(seq));
+          if (n.tickets) {
+            // Sealed envelopes are desk actions. Their answer is an opening,
+            // not a preconfirmation with a batch number (book::assemble).
+            const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds: { name: { transaction: spend } } } });
+            const reply: unknown = await node.submit({ kind: "sealed_gg_envelope", envelope_wire_hex: envelope });
+            if (!reply || typeof reply !== "object" || !("opened" in reply) || reply.opened !== true ||
+                !("ticket_j" in reply) || typeof reply.ticket_j !== "number" || !Number.isSafeInteger(reply.ticket_j) || reply.ticket_j < 0)
+              throw new Unconfirmed("The node did not confirm the ticket opening.");
+          } else {
+            ({ seq } = await this.#handIn(node, { kind: "name", tx_hex: spend }));
+            await this.#until(node, n, BigInt(seq));
+          }
           break;
         } catch (e) {
-          // One that was handed in twice, for want of an answer, is refused the second time.
-          const now = await failing(this.find(name)) as Found | null | undefined;
-          if (now?.account === address) break;
+          // Before getting another ticket, reconcile the name. An uncertain
+          // submission never authorizes another envelope.
+          const now = await failing(this.find(name));
+          if (now && "account" in now && now.account === address) break;
           // Another name went into the ledger while this one was proved, and the proof was of the names before it.
-          if (now || tries === 3 || !/Refused/.test((e as Error).message)) throw e;
+          if (now || tries === 3 || e instanceof Unanswered || (!(e instanceof RetryTicket) && !/Refused/.test(said(e)))) throw e;
         }
       }
-      const now = await this.find(name);
+      const now = await this.#appears(() => this.find(name)).catch(e => { throw new Unconfirmed(said(e)); });
       if (now?.account !== address) throw new Error(now ? `Somebody else took @${name} first.` : "The batch went without the name. Try again.");
       await this.#remember(name);
       return { ...(seq === undefined ? {} : { seq: String(seq) }), detail: "" };
@@ -1371,22 +1399,10 @@ export class Ledger {
 
   async #remember(name: string): Promise<void> { await this.#lists.set("names", [...new Set([...(await this.#lists.get("names") ?? []) as string[], name])]); }
 
-  /** `holds` in an envelope that the seats open once its place in the ledger is fixed. The wallet checks their keys against the slab that it has pinned, or a later one that its committee signed. Letters to agents and
-   *  improvements of contracts are not sent so: they need a signature of whoever sends them, which such an envelope has no room for. */
-  async #sealed(node: Node, holds: Record<string, unknown>): Promise<Record<string, unknown>> {
-    // The ticket is asked for under a key that the wallet makes of a fresh nonce. The seats sign that the ticket is that key's and open only what it signs under the ticket, so the node
-    // that gives tickets cannot give this one to another and read the envelope by having the other's opened.
-    const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
-    const owner = this.wallet.core.call<string>({ ticketOwner: { nonce } });
-    const { slab, ticket, columns, by, lease } = await node.ticket(owner);
-    const { envelope } = await this.wallet.approve({ submitSealedEnvelope: { holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } });
-    return { kind: "sealed_gg_envelope", envelope_wire_hex: envelope };
-  }
-
-  /** Hand in what is for no batch in particular, until one has room for it. */
+  /** Hand in what is for no batch in particular, until one has room for it. What may have run is not handed in again. */
   async #handIn(node: Node, action: Record<string, unknown>): Promise<{ seq: number }> {
     for (let tries = 1; ; tries++) {
-      try { return await node.submit(action); } catch (e) { if (tries === 8 || !(full(e) || e instanceof Unanswered)) throw e; await wait(2_000); }
+      try { return await node.submit(action); } catch (e) { if (tries === 8 || !(full(e) || e instanceof NotTaken)) throw e; await wait(2_000); }
     }
   }
 
@@ -1474,7 +1490,7 @@ export class Ledger {
     try {
       ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given) }));
       await this.#until(node, n, BigInt(seq));
-    } catch (e) { if (!there(await this.pieces(studio, false))) throw e; }
+    } catch (e) { if (!there(await this.pieces(studio, false).catch(() => []))) throw e; }
     if (!there(await this.pieces(studio, false))) throw new Error("The batch went without the piece. Try again.");
     return seq === undefined ? undefined : String(seq);
   }

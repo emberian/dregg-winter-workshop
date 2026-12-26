@@ -132,7 +132,7 @@ test("a withdrawal whose answer was lost is found, and its payout can be claimed
   await assert.rejects(ledger.withdraw(1_000_000n, base58));
   assert.ok(net.taken, "the node had it");
   const [lost] = store.get("activity");
-  assert.deepEqual([lost.status, lost.leaving.to, lost.leaving.lamports, lost.leaving.from], ["failed", PAID, "1000000", "4"]);
+  assert.deepEqual([lost.status, lost.leaving.to, lost.leaving.lamports, lost.leaving.from], ["unconfirmed", PAID, "1000000", "4"]);
 
   net.down = false; net.batches = 6;
   const { exits } = await ledger.overview();
@@ -354,4 +354,56 @@ test("a cleared escrow outlives expiry and both spent inputs, and can be collect
   assert.equal((await ledger.settleFlow("order")).seq, "3");
   assert.deepEqual((await ledger.overview()).waiting, []);
   await assert.rejects(ledger.settleFlow("order"), /no pending payout/);
+});
+
+test("a shut window ends an offer without a new batch, but an escrow still pays", async () => {
+  const offer = { intent: "a", sell: false, amount: "5", least: "2", until: "33", nullifier: "n" };
+  const state = { of: { spent: [], leaves: [], records: [] }, window: [{ intent: "a", until: "33" }] };
+  const { ledger } = played({ batches: 2, exits: {}, state }, [{ id: "order", status: "done", offer }]);
+  assert.equal((await ledger.overview()).waiting[0].over, false);
+  state.window[0].shut = "no batch pays this one";
+  const view = await ledger.overview();
+  assert.equal(view.waiting[0].over, true);
+  assert.match(view.activity[0].detail, /^Window closed without a trade/);
+  state.pendingFlowSettles = [{ escrowCm: "a" }];
+  assert.equal((await ledger.overview()).waiting[0].cleared, true);
+});
+
+test("a closed page preserves uncertainty and a failed read alone is not a submission", async () => {
+  const { ledger, wallet } = played({ batches: 2 }, [{ id: "lost", status: "working" }]);
+  assert.equal((await ledger.activity())[0].status, "unconfirmed");
+  wallet.network = async () => { throw new Error("no pinned network"); };
+  await assert.rejects(ledger.take(SEED), /no pinned network/);
+  assert.equal((await ledger.activity())[0].status, "failed");
+});
+
+test("name tickets are reapproved only after definite nonexecution and a fresh lookup", async () => {
+  for (const message of ["Nothing in it ran: seal it to another ticket", "It is in no batch: send it again", "it may have run: Refused"]) {
+    const { wallet } = played({ batches: 2 });
+    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
+    let requests = 0, approved = 0, looks = 0;
+    wallet.approve = async r => {
+      if (r.name) return { spend: "ab" };
+      assert.deepEqual(r.submitSealedEnvelope, { holds: { name: { transaction: "ab" } } });
+      assert.equal(looks, approved + 1);
+      return { envelope: "ab".repeat(++approved) };
+    };
+    const ledger = new Ledger(wallet, { find: async () => { looks++; return requests === 2 ? { account: HERE } : null; } });
+    const read = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (!url.endsWith("/submit")) return read(url, init);
+      assert.deepEqual(JSON.parse(init.body), { kind: "sealed_gg_envelope", envelope_wire_hex: "ab".repeat(approved) });
+      return ++requests === 1 ? Response.json({ error: message }) : Response.json({ ok: { opened: true, ticket_j: 9 } });
+    };
+    if (message.startsWith("it may")) {
+      await assert.rejects(ledger.takeName("alice"), /unconfirmed/);
+      assert.equal((await ledger.activity())[0].status, "unconfirmed");
+      assert.equal(requests, 1);
+    } else {
+      const entry = await ledger.takeName("alice");
+      assert.equal(entry.status, "done");
+      assert.equal(entry.seq, undefined);
+      assert.equal(requests, 2);
+    }
+  }
 });
