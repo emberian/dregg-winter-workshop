@@ -32,17 +32,24 @@ test("owner collection must match the pending escrow and both approved commitmen
 
 test("only the selected request and a matching settled batch pass the gate", async t => {
   const before = { batches: "2", pool: { tokens: "1", lamports: "1" }, of: { account: "test", leaves: [], spent: [] } };
-  let state = before, l1 = 1;
+  let state = before, l1 = 1, manifest = {};
   const server = createServer((req, res) => {
     const ok = {
       "/node/network": { vault: "test", settledBy: "proof", flow: { keeper: "sequencer", epochKey: "test" } },
-      "/node/manifest": { custody: {} }, "/node/state": state, "/node/status": { l1_seq: l1 },
+      "/node/manifest": manifest, "/node/state": state, "/node/status": { l1_seq: l1 },
     }[req.url];
     res.end(JSON.stringify({ ok }));
   }).listen(0, "127.0.0.1");
   t.after(() => { server.close(); server.closeAllConnections(); });
   await once(server, "listening");
   const site = "http://127.0.0.1:" + server.address().port;
+  // Whoever checks the proofs is named: the custody programs, or the verifier of notes beside a vault that checks its batches itself.
+  await assert.rejects(readyNode(site, undefined, 1000, true), /neither custody programs nor an exit verifier/);
+  manifest = { genesis_pool: { exit_verifier_hex: "00".repeat(32) } };
+  await assert.rejects(readyNode(site, undefined, 1000, true), /neither custody programs nor an exit verifier/);
+  manifest = { genesis_pool: { exit_verifier_hex: "ab".repeat(32) } };
+  assert.equal(await readyNode(site, undefined, 2000, true), site + "/node");
+  manifest = { custody: {} };
   const url = await readyNode(site, undefined, 2000, true);
   assert.equal(url, site + "/node");
   const context = new EventEmitter();

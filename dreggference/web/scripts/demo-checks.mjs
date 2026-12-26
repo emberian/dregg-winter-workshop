@@ -45,7 +45,11 @@ export async function readyNode(site, explicit, timeout, proof = false) {
       if (!state.of?.account || !(BigInt(state.pool?.lamports) > 0n && BigInt(state.pool.tokens) > 0n)) throw new Error("unfunded pool");
       const status = await getJson(url + "/status");
       if (!status.l1_seq || BigInt(status.l1_seq) === 0n) throw new Error("waiting for the first settled batch");
-      if (!(await getJson(url + "/manifest")).custody) throw new Error("missing custody manifest");
+      // A vault beside a verifier names its programs under custody. A vault that checks proofs itself names who checks the proofs of notes that leave it.
+      const manifest = await getJson(url + "/manifest");
+      if (!manifest.custody && !/^(?!0{64})[0-9a-f]{64}$/.test(manifest.genesis_pool?.exit_verifier_hex ?? "")) {
+        throw new Error("the manifest names neither custody programs nor an exit verifier");
+      }
     }
     return url;
   });
