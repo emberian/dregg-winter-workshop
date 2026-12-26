@@ -369,8 +369,8 @@ variable {pcs : ScopedSheetpan.Pcs State D} {log : ScopedSheetpan.Log State D}
     {coin : SheetpanCoin} {vk : D} {g cur : State} {base : Nat}
 
 theorem lowering_contract (lower : Lowering p pcs log coin vk g base) :
-    ScopedSheetpan.Contract pcs log coin vk g (blockOk p) := by
-  intro c h root acc found holds
+    ScopedSheetpan.Contract pcs (fun _ _ _ => False) log coin vk g (blockOk p) := by
+  intro c h root acc found holds _
   obtain ⟨q, mem, parent, ranges⟩ := lower.links c h root acc found holds
   exact ⟨q, mem, parent, (block_iff p _ _).mpr
     ⟨_, lower.rows c h root acc holds, ranges_link p ranges⟩⟩
@@ -380,7 +380,7 @@ at genesis. A higher block has a verified parent at exactly the previous
 height, and runs k transitions from that parent's state. -/
 theorem unroll (lower : Lowering p pcs log coin vk g base)
     {height : Nat} {root : D} (ok : ScopedSheetpan.Accepts pcs coin vk g cur height root)
-    (good : ¬ ScopedSheetpan.Bad pcs log coin vk g height cur root) :
+    (good : ¬ ScopedSheetpan.Bad pcs (fun _ _ _ => False) log coin vk g height cur root) :
     match height with
     | 0 => Run (Step p) p.k g cur
     | h + 1 => ∃ prev parent, ScopedSheetpan.Accepts pcs coin vk g prev h parent ∧
@@ -392,8 +392,8 @@ theorem unroll (lower : Lowering p pcs log coin vk g base)
   have holds : ScopedSheetpan.Holds (pcs vk g cur height root) := by
     by_cases hall : ScopedSheetpan.Holds (pcs vk g cur height root)
     · exact hall
-    · exact (good ⟨ok, Or.inr hall⟩).elim
-  obtain ⟨q, _, link, block⟩ := lowering_contract p lower cur height root ok logged holds
+    · exact (good ⟨ok, Or.inr (Or.inl hall)⟩).elim
+  obtain ⟨q, _, link, block⟩ := lowering_contract p lower cur height root ok logged holds (fun h => h)
   have run := block_run p ((block_iff p _ _).mp block)
   cases height with
   | zero =>
@@ -417,7 +417,7 @@ theorem knowledge_sound (Xof : List Nat → D)
     ((∃ ss, (extractIvcChain log decodeSheetpan (blockOk p) vk g height cur root).1 =
        .chain ss ∧ ValidChain (blockOk p) g cur height ss) ∧ Run (Step p) steps g cur) ∨
     Nonempty (FramedXofCollision Xof (loggedInputs log)) ∨
-    ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs log coin vk g j c r := by
+    ∃ j c r, j ≤ height ∧ ScopedSheetpan.Bad pcs (fun _ _ _ => False) log coin vk g j c r := by
   rcases ScopedSheetpan.knowledge_sound Xof consistent (lowering_contract p lower) ok with
     ⟨ss, extracted, valid⟩ | exception
   · have run := chain_run p (n := height + 1) (by omega) valid
