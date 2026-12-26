@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+pragma solidity ^0.8.24;
+
+interface OrderToken {
+    function transfer(address, uint256) external returns (bool);
+    function transferFrom(address, address, uint256) external returns (bool);
+    function balanceOf(address) external view returns (uint256);
+}
+
+interface RecordGate {
+    function known(bytes32) external view returns (bool);
+}
+
+/// Only use allowlisted, exact-transfer tokens. The balance check also
+/// excludes a transfer that returns true but charges the recipient a tax.
+library ExactPayment {
+    function pay(OrderToken token, address from, address to, uint256 amount) internal {
+        require(to != address(0) && to != from && amount > 0);
+        uint256 before = token.balanceOf(to);
+        require(from == address(this) ? token.transfer(to, amount) : token.transferFrom(from, to, amount));
+        require(token.balanceOf(to) == before + amount);
+    }
+}
+
+/// A solver can pay one order once. The receipt is in the solver's own
+/// namespace, so a stranger cannot prevent payment by registering the id.
+/// A reverted transfer leaves no receipt. No keys or balances are pooled.
+contract OrderDelivery {
+    function pay(bytes32 order, address token, address payable recipient, uint256 amount) external payable {
+        require(recipient != address(0) && recipient != msg.sender && amount != 0);
+        bytes32 key = keccak256(abi.encode(msg.sender, order));
+        bytes32 value = keccak256(abi.encode(token, recipient, amount));
+        assembly {
+            if sload(key) { revert(0, 0) }
+            sstore(key, value)
+        }
+        if (token == address(0)) {
+            require(msg.value == amount);
+            (bool sent,) = recipient.call{value: amount}("");
+            require(sent);
+        } else {
+            require(msg.value == 0);
+            ExactPayment.pay(OrderToken(token), msg.sender, recipient, amount);
+        }
+    }
+}
+
+/// Companion of the native OrderEscrow. Same packed fund and settle calls,
+/// order slot, invoice and Solana record. The immutable token and this
+/// contract's own address are in the origin, separating its unit from ETH.
+/// Amounts are token base units. The maker approves this escrow before fund.
+contract TokenOrderEscrow {
+    OrderToken public immutable token;
+    RecordGate public immutable gate;
+    bytes32 public immutable origin;
+    bytes32 public immutable target;
+    bytes32 public immutable program;
+    bytes32 public immutable genesis;
+
+    constructor(OrderToken asset, RecordGate records, bytes32 owner, bytes32 cluster, bytes32 vault) {
+        require(address(asset).code.length > 0 && address(records).code.length > 0);
+        token = asset;
+        gate = records;
+        program = owner;
+        genesis = cluster;
+        target = keccak256(abi.encodePacked("DRGPOOL5/SCOPE/v1", owner, cluster, vault));
+        origin = keccak256(abi.encodePacked("DRGXC/TOKEN/v1", block.chainid, address(this), address(records), address(asset)));
+    }
+
+    function fund() external {
+        bytes calldata b = msg.data;
+        require(b.length == 394 && bytes14(b[4:18]) == "DRGXC/TERMS/v1");
+        require(bytes32(b[18:50]) == origin && bytes32(b[50:82]) == target);
+        require(bytes32(b[82:114]) != 0 && bytes32(b[114:146]) == 0 && bytes32(b[162:194]) == 0);
+        uint128 amount = uint128(bytes16(b[146:162]));
+        uint128 lamports = uint128(bytes16(b[194:210]));
+        require(lamports > 0 && lamports <= type(uint64).max);
+        require(bytes32(b[210:242]) != 0 && bytes32(b[210:242]) == bytes32(b[274:306]));
+        require(uint256(bytes32(b[242:274])) == uint160(msg.sender));
+        require(uint64(bytes8(b[306:314])) > block.timestamp && bytes32(b[362:394]) != 0);
+        bytes32 id = keccak256(b[4:394]);
+        assembly {
+            if sload(id) { revert(0, 0) }
+            sstore(id, 1)
+        }
+        ExactPayment.pay(token, msg.sender, address(this), amount);
+    }
+
+    function settle() external {
+        bytes calldata b = msg.data;
+        require(b.length == 610 && bytes19(b[394:413]) == "JSP2REV1/ACCOUNT/v1");
+        require(bytes32(b[413:445]) == program && bytes32(b[445:477]) == genesis);
+        bytes32 id = keccak256(b[4:394]);
+        require(bytes8(b[509:517]) == "JSP2REV1" && bytes32(b[517:549]) == id);
+        assembly {
+            if iszero(eq(sload(id), 1)) { revert(0, 0) }
+            sstore(id, 2)
+        }
+        require(gate.known(keccak256(b[394:610])));
+        bool filled = uint64(bytes8(b[550:558])) <= uint64(bytes8(b[306:314]));
+        require(uint8(b[549]) == (filled ? 1 : 2));
+        address to = filled ? address(bytes20(b[590:610])) : address(bytes20(b[254:274]));
+        ExactPayment.pay(token, address(this), to, uint128(bytes16(b[146:162])));
+    }
+}
