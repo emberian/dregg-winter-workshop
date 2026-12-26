@@ -1,4 +1,5 @@
 import Dsig.Compiler.SlabDsl
+import Dsig.Tooth
 import PanZk.Pool.Pool5SpendSlabEmit
 import PanZk.Pool.CoReceiptFillSlabEmit
 
@@ -972,13 +973,13 @@ theorem pool5ConsolidateCircuit_sound (width : ConsolidateWidth) (d : Nat) (hd :
 
 /-- Mutating any padded public nullifier to a nonzero value rules out every satisfying
 trace, including one with adversarial private enable masks. -/
-theorem tooth_consolidate_nonzero_padding_unsat (width : ConsolidateWidth)
+#tooth tooth_consolidate_nonzero_padding_unsat : ∀ (width : ConsolidateWidth)
     (d : Nat) (hd : 2 * d < 64) (w : Nat → BitVec 64) (pubIo : List (BitVec 64))
     (hbad : ∃ nf ∈ [consPub.nf0, consPub.nf1, consPub.nf2, consPub.nf3,
       consPub.nf4, consPub.nf5, consPub.nf6, consPub.nf7].drop width.capacity,
-      nf.vals w ≠ List.replicate 4 0#64) :
+      nf.vals w ≠ List.replicate 4 0#64),
     ¬ (pool5ConsolidateCircuit d width).Sat pubIo w := by
-  intro hsat
+  intro width d hd w pubIo hbad hsat
   have h := SlabM.run_soundAt (pool5ConsolidateM_soundAt width w d hd) hsat
   unfold pool5ConsolidateM at h
   simp only [SlabM.run_bind, pool5ConsolidateBody_fst] at h
@@ -998,6 +999,26 @@ theorem tooth_consolidate_nonzero_padding_unsat (width : ConsolidateWidth)
     · exact v.in5.hinactiveNf (c5 (by decide))
     · exact v.in6.hinactiveNf (c6 (by decide))
     · exact v.in7.hinactiveNf (c7 (by decide))
+
+/-- Setting any private enable word past the selected capacity to a nonzero value
+cannot satisfy the circuit, even with a zero public nullifier at that slot. -/
+#tooth tooth_consolidate_padding_mask_unsat : ∀ (width : ConsolidateWidth)
+    (d k : Nat) (w : Nat → BitVec 64) (pubIo : List (BitVec 64)),
+    2 * d < 64 → width.capacity ≤ k → k < 8 →
+    w (consInBase 48 d width k) ≠ 0#64 → ¬ (pool5ConsolidateCircuit d width).Sat pubIo w := by
+  intro width d k w pubIo hd hw hk hbad hsat
+  have hmin : 2 ≤ width.capacity := by cases width <;> decide
+  have hslot : k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 := by omega
+  obtain ⟨v, _, _, _, _, p2, p3, p4, p5, p6, p7, _, _, c2, c3, c4, c5, c6, c7⟩ :=
+    SlabM.run_soundAt (pool5ConsolidateM_soundAt width w d hd) hsat
+  apply hbad
+  rcases hslot with rfl | rfl | rfl | rfl | rfl | rfl
+  · exact p2.1 (c2 hw)
+  · exact p3.1 (c3 hw)
+  · exact p4.1 (c4 hw)
+  · exact p5.1 (c5 hw)
+  · exact p6.1 (c6 hw)
+  · exact p7.1 (c7 hw)
 
 /-- **Negative Overflow Tooth (`tooth_consolidate_overflow_unsat`):**
 No valid `8-to-1` consolidation can wrap 64-bit unsigned addition: the natural-number sum of all
@@ -1120,6 +1141,7 @@ end PanZk.Pool.Pool5Consolidate
   PanZk.Pool.Pool5Consolidate.consolidateSlot_adv
   PanZk.Pool.Pool5Consolidate.consolidateSlot_soundAt
   PanZk.Pool.Pool5Consolidate.tooth_consolidate_nonzero_padding_unsat
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_padding_mask_unsat
   PanZk.Pool.Pool5Consolidate.consolidateInputW_soundAt
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateBody_soundAt
   PanZk.Pool.Pool5Consolidate.pool5ConsolidateM_soundAt
