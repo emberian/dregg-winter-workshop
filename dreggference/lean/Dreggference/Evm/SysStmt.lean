@@ -48,21 +48,6 @@ set_option autoImplicit false
 
 /-! ## The system frame -/
 
-section
-variable (block : BlockContext) (st : State) (target : Address) (code : ByteArray) (data : Bytes)
-
-/-- The system call's top-level frame, as Jaune's `TopLevel.systemInput` builds it. -/
-def sysFrame : Frame :=
-  ⟨(TopLevel.systemInput block st target code data).message,
-    (TopLevel.systemInput block st target code data).checkpoint⟩
-
-/-- The running frame at the system contract's first instruction. -/
-def sysRunning : Frame.Running :=
-  Frame.entered (sysFrame block st target code data) (sysFrame block st target code data).checkpoint
-    (sysFrame block st target code data).checkpoint.world
-
-end
-
 @[simp] theorem sysFrame_block (block : BlockContext) (st : State) (target : Address) (code : ByteArray)
     (data : Bytes) : (sysFrame block st target code data).message.context.block = block := rfl
 
@@ -177,6 +162,7 @@ every view `g` the frame's accesses `evs` replay to from the state's view, the f
 says. -/
 def SysRuns (block : BlockContext) (target : Address) (code : ByteArray) (data : Bytes) (evs : List Acc)
     (o : SysEnd) (seen : State → List (List UInt8)) : Prop :=
+  FrameQueries (fun st => sysRunning block st target code data) seen ∧
   ∀ (st : State) (g : Key → Val), ¬ Clash (seen st) → st.getCode target = code →
     Acc.steps (view st) evs = some g → o.Holds block st target code data g
 
@@ -199,7 +185,7 @@ theorem sys_view {block : BlockContext} {target : Address} {code : ByteArray} {d
   obtain ⟨g1, hev, h2⟩ := steps_frame h1
   have hcode := getCode_of_view (fun cl => hc (cl.mono fun x hx => by
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hx ⊢; rcases hx with h | h <;> simp [h])) hvT hTc
-  exact ⟨hcode, g1, hR st g1 (fun cl => hc (cl.mono fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
+  exact ⟨hcode, g1, hR.2 st g1 (fun cl => hc (cl.mono fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx)))
     hcode hev, steps_nil h2⟩
 
 /-- **A pre-execution system call inhabits `OpStmt`.** For a system frame that runs as `o` says on
@@ -229,6 +215,7 @@ def sysStmt {block : BlockContext} (target : Address) (dataE : Except Transition
   pre := Q
   post := Q
   requests := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  located := ⟨data, code, T, evs, o.keep, seen, hdata, hTc, hnet, hR.1, fun _ => rfl⟩
   checked := fun p _ hr hQp hc => by
     have hc := (consistent_queries _).mp hc
     obtain ⟨hcode, g1, hho, hv⟩ := sys_view hc hTc hR hnet hr
@@ -288,6 +275,7 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
   pre := m.Holds
   post := { m with reqs := reqAfter m.reqs type out }.Holds
   requests := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  located := ⟨[], code, T, evs, true, seen, rfl, hTc, hnet, hR.1, fun _ => rfl⟩
   checked := fun p _ hr hp hc => by
     have hc := (consistent_queries _).mp hc
     obtain ⟨hcode, g1, ⟨e, hrun, hve, hrf⟩, hv⟩ := sys_view hc hTc hR hnet hr
@@ -352,6 +340,7 @@ theorem keyTree_sysRuns {block : BlockContext} {target : Address} {code : ByteAr
       K.Linked (sysRunning block st target code data) ∧ K.acc (sysRunning block st target code data) = some evs ∧
       ∀ r, K.toCall.res (sysRunning block st target code data) = some r → o.Rest r) :
     SysRuns block target code data evs o (fun st => [] :: K.codes (sysRunning block st target code data)) := by
+  refine ⟨.inr ⟨K, hacc, fun _ => rfl⟩, ?_⟩
   intro st g hc hcode hs
   obtain ⟨hl, ha, hrest⟩ := hdet st hc hcode g hs
   obtain ⟨w', hw'⟩ := hw st
@@ -462,6 +451,7 @@ def depositStmt (block : BlockContext) (m : OutW) : OpStmt X block .depositReque
   pre := m.Holds
   post := { m with reqs := depAfter m.reqs m.deps }.Holds
   requests := fun _ => []
+  located := fun _ => rfl
   checked := fun p _ _ hp _ => by
     let p' : Body.Prefix := { p with
       requests := if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests }
@@ -480,6 +470,7 @@ def buildStmt (block : BlockContext) (Q : BlockOutput → Prop)
   pre := Q
   post := Q
   requests := fun _ => []
+  located := fun _ => rfl
   checked := fun p _ _ hp _ =>
     ⟨{ p with blockAccessList := match block.rules.blockAccessListRules with
         | none => []
@@ -493,6 +484,7 @@ def limitStmt (block : BlockContext) (Q : BlockOutput → Prop) : OpStmt X block
   pre := fun o => Q o ∧ checkBlockAccessListGasLimit block.rules block.gasLimit o.blockAccessList = .ok ()
   post := Q
   requests := fun _ => []
+  located := fun _ => rfl
   checked := fun p _ _ hp _ => by
     have h2 : checkBlockAccessListGasLimit block.rules block.gasLimit p.blockAccessList = .ok () := hp.2
     refine ⟨p, ?_, hp.1, rfl⟩

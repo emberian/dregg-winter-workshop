@@ -27,41 +27,6 @@ open Dreggference.Evm.TxTreeStmt
 open Dreggference.Evm.TxAuth (xferWorld transfer_bal acctW_of_view)
 set_option autoImplicit false
 
-section
-variable (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-
-/-- The address a creation transaction creates: Keccak-256 of the sender and the nonce. -/
-def newAddr : Address := computeContractAddress a.sender tx.nonce
-
-/-- The creation's top-level message: no call data, the transaction's data as the code. -/
-def cmessage : Message :=
-  { message block st a tx (newAddr a tx) with
-    context := { context block st a tx (newAddr a tx) with calldata := [], code := ⟨⟨tx.data⟩⟩ }
-    kind := .create, codeAddress := none, target := none }
-
-/-- The checkpoint the init frame rolls back to: the world after preparation. -/
-def ccheckpoint : Frame.State :=
-  (cmessage block st a tx).initialCheckpoint ⟨charged block st a tx, .empty, .emptyWithCapacity⟩
-    (warmAddresses block a tx (newAddr a tx)) (warmKeys tx) .emptyWithCapacity .emptyWithCapacity
-
-/-- What `Transaction.prepare` gives a creation. -/
-def cprepared : Transaction.Prepared :=
-  ⟨a.blockOutput, a.sender, a.effectiveGasPrice, a.txBlobGasUsed, a.calldataFloorGasCost,
-    ⟨cmessage block st a tx, ccheckpoint block st a tx, tx.authorizationList⟩⟩
-
-/-- The init frame. -/
-def cframe : Frame := ⟨cmessage block st a tx, ccheckpoint block st a tx⟩
-
-/-- The world the init code starts on: the new address set up, then the value moved to it. -/
-def cworld : World :=
-  xferWorld a tx (newAddr a tx) ((ccheckpoint block st a tx).world.createSetUp (newAddr a tx))
-
-/-- The running init frame. -/
-def crunning : Frame.Running :=
-  Frame.entered (cframe block st a tx) (ccheckpoint block st a tx) (cworld block st a tx)
-
-end
-
 /-! ## Preparation and the top level -/
 
 theorem charged_nonce_sender {block : BlockContext} {st : State} {bout : BlockOutput}
@@ -513,6 +478,8 @@ init frame's run (Jaune's `Frame.run` of `crunning`, running the transaction's d
 says. -/
 def InitRuns (block : BlockContext) (tx : Jaune.Transaction) (A : Transaction.Admitted → Prop)
     (evs : List Acc) (o : InitEnd) (seen : State → Transaction.Admitted → List (List UInt8)) : Prop :=
+  FrameQueries (fun i : State × Transaction.Admitted =>
+    crunning block i.1 i.2 tx) (fun i => seen i.1 i.2) ∧
   ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted) (g : Key → Val),
     ¬ Clash (seen st a) → Transaction.admit block st bout tx index = .ok a → A a →
     accountHasCodeOrNonce (charged block st a tx) (newAddr a tx) = false →
@@ -623,6 +590,8 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
     match Transaction.admit block st bout tx m.txs with
     | .ok a => ((charged block st a tx).get (newAddr a tx)).code.data.toList :: rs st a
     | .error _ => []
+  located := .create snd S rs hto
+    (Acc.net_first hnet (by simp [createAcc, Acc.firstIn, Acc.firstAt])) hR.1
   run := fun st bout hI hr hG hc => by
     try simp only [] at hc
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
@@ -672,7 +641,7 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
       rw [xferAcc_message, hsetup]
       exact hx0
     rw [← hworld] at hevs
-    have hho := hR st bout m.txs a g2
+    have hho := hR.2 st bout m.txs a g2
       (fun cl => hc (cl.mono fun x hx => List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ hx))))
       hadm hA' hcol hevs
     have hrules : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := hfl
@@ -806,6 +775,8 @@ def collideStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address
   post := (m.tx (RootEnd.halted.used block.rules tx.gasLimit (Transaction.intrinsicGas block.rules tx 0).2)
     (getTotalBlobGas tx) m.deps).Holds
   seen := fun st _ => [[], (st.get snd).code.data.toList]
+  located := .occupied snd S hto
+    (Acc.net_first hnet (by simp [collideAcc, Acc.firstIn, Acc.firstAt]))
   run := fun st bout _ hr hG hc => by
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
     simp only [collideAcc] at hall

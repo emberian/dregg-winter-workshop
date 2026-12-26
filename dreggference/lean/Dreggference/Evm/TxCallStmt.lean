@@ -111,6 +111,7 @@ theorem frameRuns_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {snd 
     RootRuns block tx t code (fun a => a.sender = snd ∧ t ≠ a.sender) (frameAcc t reads R.writes)
       (.finished (tx.gasLimit - (Transaction.intrinsicGas block.rules tx 0).1 - R.gas) R.refund R.logs)
       (fun _ _ => []) := by
+  refine ⟨.inl (fun _ => rfl), ?_⟩
   intro st bout index a g _ hadm ⟨hsnd, hts⟩ hcode hs
   replace hs : Acc.steps (view (entryState block st a tx t).world.state) _ = some g := hs
   rw [arunning_nil] at hcode

@@ -2,6 +2,7 @@
 import Dreggference.Evm.CallTreeEnd
 import Dreggference.Evm.TxEnvelope
 import Dreggference.Evm.TxAuth
+import Dreggference.Evm.BlockLog
 
 /-!
 # A transaction that runs code, as a block statement
@@ -41,60 +42,6 @@ open Dreggference.Finality.History (Raw)
 open Dreggference.Evm.StateHolds (codeBytes mem_codeBytes)
 set_option autoImplicit false
 
-/-! ## Account words the envelope writes -/
-
-/-- An account's words with `v` added to its balance, as Jaune's `addBalance` adds. -/
-def credit (W : AcctW) (v : U256) : AcctW := { W with balance := (W.balance.toU256 + v).toNat }
-
-/-- An account's words with `v` taken from its balance. -/
-def debit (W : AcctW) (v : U256) : AcctW := { W with balance := (W.balance.toU256 - v).toNat }
-
-/-- The sender's words after preparation: the nonce plus one, the up-front fee `up` debited. -/
-def charge1 (S : AcctW) (up : Nat) : AcctW := ⟨S.nonce + 1, S.balance - up, S.code⟩
-
-/-- The value transfer at the top-level frame's entry, on the view. -/
-def xferW (snd t : Address) (v : U256) (Wc We : AcctW) : List Acc :=
-  if v ≠ 0 then
-    [.rd (.acct snd) (.acct Wc), .wr (.acct snd) (.acct (debit Wc v)),
-     .rd (.acct t) (.acct We), .wr (.acct t) (.acct (credit We v))]
-  else []
-
-theorem xferAcc_message (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
-    (t : Address) (Wc We : AcctW) :
-    xferAcc (message block st a tx t) Wc We = xferW a.sender t tx.value.toU256 Wc We := by
-  simp only [xferAcc, xferW, message, context, debit, credit, true_and]
-
-/-! ## How the top-level frame ends -/
-
-/-- How the top-level frame ends, in the words the transaction's settlement reads. -/
-inductive RootEnd where
-  | finished (gasLeft refund : Nat) (logs : List Log)
-  | reverted (gasLeft : Nat)
-  | halted
-
-/-- Whether the frame's writes survive. -/
-def RootEnd.keep : RootEnd → Bool
-  | .finished .. => true
-  | _ => false
-
-/-- The logs the transaction's receipt carries: the frame's when it finished, none otherwise. -/
-def RootEnd.logs : RootEnd → List Log
-  | .finished _ _ L => L
-  | _ => []
-
-/-- The gas the transaction uses (`settleTransactionGas`: the authorization refund `R` and the
-frame's refund, capped, the call data floor; a halted frame leaves no gas). -/
-def RootEnd.used (rules : ForkRules) (gasLimit floor : Nat) (R : Nat := 0) : RootEnd → Nat
-  | .finished gl rf _ => (settleTransactionGas rules gasLimit floor gl 0 (R + rf) 0).gasUsed
-  | .reverted gl => (settleTransactionGas rules gasLimit floor gl 0 R 0).gasUsed
-  | .halted => (settleTransactionGas rules gasLimit floor 0 0 R 0).gasUsed
-
-/-- The gas the sender gets back. -/
-def RootEnd.left (rules : ForkRules) (gasLimit floor : Nat) (R : Nat := 0) : RootEnd → Nat
-  | .finished gl rf _ => (settleTransactionGas rules gasLimit floor gl 0 (R + rf) 0).gasLeft
-  | .reverted gl => (settleTransactionGas rules gasLimit floor gl 0 R 0).gasLeft
-  | .halted => (settleTransactionGas rules gasLimit floor 0 0 R 0).gasLeft
-
 /-- The touched-account sweep changes nothing of the view: every touched account that is empty
 holds no storage. -/
 def SweepOk (l : List Address) (w : State) : Prop :=
@@ -129,30 +76,11 @@ precompile target (`pc`) Jaune runs the precompile at the frame's entry instead 
 def RootRuns (block : BlockContext) (tx : Jaune.Transaction) (t : Address) (code : ByteArray)
     (A : Transaction.Admitted → Prop) (evs : List Acc) (o : RootEnd) (seen : State → Transaction.Admitted → List Raw)
     (dl : Option Address := none) (ws : List AuthW := []) (pc : Bool := false) : Prop :=
+  FrameQueries (fun i : State × Transaction.Admitted =>
+    arunning block i.1 i.2 tx t ws dl) (fun i => seen i.1 i.2) ∧
   ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted) (g : Key → Val),
     ¬ Clash (seen st a) → Transaction.admit block st bout tx index = .ok a → A a →
     (arunning block st a tx t ws dl).context.code = code → Acc.steps (view (aworld block st a tx t ws).state) evs = some g → o.Holds block st a tx t g dl ws pc
-
-/-- **The transaction's accesses on the block's view**: preparation, the target's account, the
-top-level frame (value transfer, then the frame's accesses), the refund and the fee. `S`, `T`, `Sf`,
-`Cf` are the sender's and the target's words before, and the sender's and the coinbase's words
-when the frame has ended. `dr` reads the delegate's account when the target's code designates
-one (`delAcc`); `ws` are a set-code transaction's tuples after preparation (`TxAuth.authAcc`: each
-authority's words read, and written where its tuple applies), whose applied tuples add the
-authorization refund `authR` to the settlement, and after which the value moves from the sender's
-words as the tuples left them (`authSnd`). -/
-def txAcc (block : BlockContext) (tx : Jaune.Transaction) (snd t : Address) (p : Nat)
-    (S T Sf Cf : AcctW) (evs : List Acc) (o : RootEnd) (dr : List Acc := []) (ws : List AuthW := []) : List Acc :=
-  let fl := (Transaction.intrinsicGas block.rules tx 0).2
-  let S1 := charge1 S (tx.gasLimit * p + blobFee block tx)
-  let R := authR block.rules ws
-  .rd (.acct snd) (.acct S) :: .wr (.acct snd) (.acct S1) :: (authAcc ws ++ .rd (.acct t) (.acct T) :: (dr ++
-  [.frame (xferW snd t tx.value.toU256 (authSnd snd ws S1) T ++ evs) o.keep,
-   .rd (.acct snd) (.acct Sf),
-   .wr (.acct snd) (.acct (credit Sf (o.left block.rules tx.gasLimit fl R * p).toU256)),
-   .rd (.acct block.coinbase) (.acct Cf),
-   .wr (.acct block.coinbase)
-     (.acct (credit Cf (o.used block.rules tx.gasLimit fl R * (p - block.baseFeePerGas)).toU256))]))
 
 /-! ## The envelope's steps on the view -/
 
@@ -296,11 +224,6 @@ theorem sweepNeeds_settle {rules : ForkRules} {l : List Address} {w : State} {sn
 
 /-! ## The statement -/
 
-/-- The delegate's account read, when the target's code designates one. -/
-def delAcc : Option (Address × AcctW) → List Acc
-  | none => []
-  | some (d, D) => [.rd (.acct d) (.acct D)]
-
 theorem steps_delAcc {f g : Key → Val} {rest : List Acc} (dl : Option (Address × AcctW))
     (h : Acc.steps f (delAcc dl ++ rest) = some g) :
     (∀ d D, dl = some (d, D) → f (.acct d) = .acct D) ∧ Acc.steps f rest = some g := by
@@ -385,6 +308,8 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
     | .ok a => codeBytes (acp block st a tx t ws).world.state ++
         authCodes ws (prepared block st a tx t).input.checkpoint ++ rs st a
     | .error _ => []
+  located := .root snd t C code dl ws p S T Sf Cf evs o rs hto hsk hdelC hTc
+    (by rcases dl with _ | ⟨d, D⟩ <;> exact hcode) hnet hR.1
   run := fun st bout hI hr hG hc => by
     try simp only [] at hc
     have hall := (Acc.net_iff _ (view st) (upd (view st) writes)).mpr ⟨reads, writes, hnet, hr, rfl⟩
@@ -470,7 +395,7 @@ def rootCore {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
       rw [xferAcc_message]
       exact hx0
     rw [← hentry] at hev
-    have hho := hR st bout m.txs a g1 (fun cl => hc (cl.mono fun x hx => inA x (.inr (.inr (.inr (.inr hx))))))
+    have hho := hR.2 st bout m.txs a g1 (fun cl => hc (cl.mono fun x hx => inA x (.inr (.inr (.inr (.inr hx))))))
       hadm hA' hcodeR hev
     have hrules : (Transaction.intrinsicGas block.rules tx 0).2 = a.calldataFloorGasCost := hfl
     cases o with
@@ -651,6 +576,7 @@ theorem emptyRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Address} 
     (hTe : Te ≠ emptyW ∨ block.rules.settlement.touchedSweep = false) :
     RootRuns block tx t ByteArray.empty (fun a => a.intrinsicGas = ig) [.rd (.acct t) (.acct Te)]
       (.finished (tx.gasLimit - ig) 0 []) (fun _ _ => []) := by
+  refine ⟨.inl (fun _ => rfl), ?_⟩
   intro st bout index a g _ _ hA hcode hs
   rw [arunning_nil] at hcode
   simp only [RootEnd.Holds, aexit, arunning_nil]
@@ -781,6 +707,7 @@ theorem keyTree_rootRuns {block : BlockContext} {tx : Jaune.Transaction} {t : Ad
         o.Rest r) :
     RootRuns block tx t code A evs o
       (fun st a => [] :: T.codes ⟨0, context block st a tx t, entryState block st a tx t⟩) := by
+  refine ⟨.inr ⟨T, hacc, fun i => by simp only [arunning_nil]⟩, ?_⟩
   intro st bout index a g hc hadm hA hcode hs
   rw [arunning_nil] at hcode
   obtain ⟨hl, ha, hrest⟩ := hdet st bout index a hc hadm hA hcode g hs

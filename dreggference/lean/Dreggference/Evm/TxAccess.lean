@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.BlockLog
+import Dreggference.Evm.BlockView
 
 /-!
 # A transaction's state accesses at frame granularity, and its net reads and writes

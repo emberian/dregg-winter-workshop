@@ -94,6 +94,7 @@ def plainStmt {block : BlockContext} {tx : Jaune.Transaction} (snd t : Address)
   pre := m.Holds
   post := (m.tx gu (getTotalBlobGas tx) m.deps).Holds
   seen := fun st _ => [[], (st.get snd).code.data.toList, (st.get t).code.data.toList]
+  located := .plain snd t S T hto (by simp) (by simp) hTc
   run := fun st bout _ hr hG hc => by
     have rS : acctW (st.get snd) = S := by
       have := hr _ (List.mem_cons_self ..); simpa [view] using this
@@ -689,6 +690,11 @@ def tmplCore {pubIo : List (BitVec 64)} (ok : TmplOk pubIo)
     pre := P.pre
     post := P.post
     seen := P.seen
+    located := by
+      have hw : P.writes = writesOf pubIo snd t block.coinbase := by
+        simp only [P, plainStmt, writesOf, ok.sAfter, ok.tAfter, ok.cAfter, hval, hB]
+      rw [← hw]
+      exact P.located
     run := by
       have hw : P.writes = writesOf pubIo snd t block.coinbase := by
         simp only [P, plainStmt, writesOf, ok.sAfter, ok.tAfter, ok.cAfter, hval, hB]
