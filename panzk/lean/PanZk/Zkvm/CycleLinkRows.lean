@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.CycleResidualSound
 import PanZk.Zkvm.TransparentLinksLowered
+import Dsig.Tooth
 
 /-! # The emitted pointer-link program in the recursive child verifier
 
@@ -9,13 +10,15 @@ Its three exports precede the unification of the five claims. Here the
 same program is used in the held verifier of an individual child and in
 that of a pool member. The caller supplies the tape binding and Keccak
 part. The reduction replaces the link *acceptance* check in child
-extraction by satisfaction of the emitted template and input equations.
+extraction by satisfaction of the emitted template and input equations,
+and the three claims read off the exports by the claims of the model's
+verifier at the same prover words and draws (`lookupClaims_eq`).
 -/
 namespace PanZk.Zkvm.CycleLinkRows
 
 open PanZk.Zkvm.TransparentRun PanZk.Zkvm.TransparentVm
 open PanZk.Zkvm.TransparentSheetpan PanZk.Zkvm.TransparentLinks
-open PanZk.Zkvm.TransparentLinksSound
+open PanZk.Zkvm.TransparentLinksSound PanZk.Zkvm.TransparentLinksSpec
 open PanZk.Zkvm.TransparentLinksLowered (progOf)
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CyclePool PanZk.Zkvm.LineFold
 open PanZk.Zkvm.CycleBase (ι)
@@ -78,40 +81,144 @@ def lookupClaims (L : Link) (S : Streams) : List (List E × E) :=
   let host := L.hosts.headD default
   [readClaim L S 0 (L.parts.headD default).seg, readClaim L S 1 host.seg, readClaim L S 2 host.ptrSeg]
 
+/-- The claims of the model's verifier: the target, host and pointer
+segment's lifted points with the values the prover sent for them. -/
+def modelClaims (L : Link) (S : Streams) : List (List E × E) :=
+  let Sh := shapeOf L
+  let P := proverOf S L {}
+  let u := chalOf S L {}
+  let p := L.parts.headD default
+  let h := L.hosts.headD default
+  [(One.V.ptT Sh u ++ One.bitsPt p.seg.sel (L.bitVars - p.seg.vars), One.V.tbv Sh P u),
+   (One.V.ptH Sh u ++ One.bitsPt h.seg.sel (L.bitVars - h.seg.vars), One.V.hbv Sh P u),
+   (One.V.ptP Sh u ++ One.bitsPt h.ptrSeg.sel (L.bitVars - h.ptrSeg.vars), One.V.pbv Sh P u)]
+
+/-- Each segment point has the segment's own number of coordinates, so the
+exported point splits where `readClaim` splits it. -/
+theorem point_lengths {L : Link} {p : Part} {h : Host} (H : OneShape L p h) {u : List BinExt320}
+    (hu : u.length = (shapeOf L).N) :
+    (One.V.ptT (shapeOf L) u).length = p.seg.vars ∧ (One.V.ptH (shapeOf L) u).length = h.seg.vars ∧
+      (One.V.ptP (shapeOf L) u).length = h.ptrSeg.vars := by
+  have F := H.facts
+  have hc := c_eqs H
+  have hev := H.entryVars
+  have hseg : ∀ m k, m + k ≤ (shapeOf L).N → (Dsig.Piop.Twist.seg u m k).length = k := fun m k hmk => by
+    unfold Dsig.Piop.Twist.seg; simp; omega
+  have hcs : (shapeOf L).c1 = 7 + (shapeOf L).n + 1 + (shapeOf L).d ∧
+      (shapeOf L).c2 = (shapeOf L).c1 + (shapeOf L).w ∧ (shapeOf L).c3 = (shapeOf L).c2 + 1 + (shapeOf L).ft ∧
+      (shapeOf L).c4 = (shapeOf L).c3 + 2 + (shapeOf L).n ∧ (shapeOf L).c5 = (shapeOf L).c4 + 1 + (shapeOf L).st ∧
+      (shapeOf L).N = (shapeOf L).c5 + 7 := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have e1 := sh_w H
+  have e2 := sh_ft H
+  have e3 := sh_n H
+  have e4 := sh_st H
+  refine ⟨?_, ?_, ?_⟩
+  · unfold One.V.ptT One.V.xt One.V.rI
+    rw [List.length_append, List.length_append, List.length_take, List.length_take, List.length_drop,
+      hseg _ _ (by omega), hseg _ _ (by omega), sh_sv H, sh_wk H, sh_ft H, sh_w H]
+    have := F.sv6; have := F.fits; omega
+  · unfold One.V.ptH One.V.xh One.V.rpt
+    rw [List.length_append, List.length_drop, hseg _ _ (by omega), hseg _ _ (by omega), sh_st H, sh_n H, sh_pv H,
+      F.hvars, Host.rowVars]
+    omega
+  · unfold One.V.ptP One.V.xp One.V.rpt
+    rw [List.length_append, hseg _ _ (by omega), hseg _ _ (by omega), sh_n H, F.pvars, Host.rowVars]
+    omega
+
+/-- A claim exported at its slot is the claim read there. -/
+theorem readClaim_eq {L : Link} {S : Streams} {slot e : Nat} {s : TransparentLinks.Seg} {pt : List BinExt320}
+    {v : BinExt320} (hp : pt.length = s.vars) (hs : s.vars ≤ L.bitVars) (he : e = 6 * (slot * (L.bitVars + 1)))
+    (h : ExportsAt S e (pt ++ One.bitsPt s.sel (L.bitVars - s.vars) ++ [v])) :
+    readClaim L S slot s = (pt ++ One.bitsPt s.sel (L.bitVars - s.vars), v) := by
+  have hb : (One.bitsPt (R := BinExt320) s.sel (L.bitVars - s.vars)).length = L.bitVars - s.vars := by
+    simp [One.bitsPt]
+  have cell : ∀ j, j < L.bitVars + 1 → extAt (F := bin320) S 2 (6 * (slot * (L.bitVars + 1) + j)) =
+      (pt ++ One.bitsPt s.sel (L.bitVars - s.vars) ++ [v]).getD j 0 := fun j hj => by
+    rw [Nat.mul_add, ← he]
+    exact h j (by rw [List.length_append, List.length_append, hp, hb, List.length_singleton]; omega)
+  unfold readClaim
+  refine Prod.ext (congrArg (· ++ One.bitsPt s.sel (L.bitVars - s.vars)) ?_) ?_
+  · refine List.ext_getElem (by simp [hp]) fun i h1 h2 => ?_
+    rw [List.getElem_map, List.getElem_range, cell i (by omega), List.append_assoc, List.getD_eq_getElem?_getD,
+      List.getElem?_append_left h2, List.getElem?_eq_getElem h2, Option.getD_some]
+  · show extAt (F := bin320) S 2 (6 * (slot * (L.bitVars + 1) + L.bitVars)) = v
+    rw [cell _ (Nat.lt_succ_self _), List.getD_eq_getElem?_getD, List.getElem?_append_right
+      (by rw [List.length_append, hp, hb]; omega), List.length_append, hp, hb,
+      show L.bitVars - (s.vars + (L.bitVars - s.vars)) = 0 by omega]
+    rfl
+
+/-- **The claims handed to the unified argument are the model's.** The
+exports of an accepted link hold, at the offsets `prepare_link` reads, the
+points of the drawn challenges and the values of the accepted prover. -/
+theorem lookupClaims_eq {L : Link} {S : Streams} {p : Part} {h : Host}
+    (H : OneShape L p h) (m : model L S) : lookupClaims L S = modelClaims L S := by
+  have F := H.facts
+  have hpd : L.parts.headD default = p := by rw [H.parts]; rfl
+  have hhd : L.hosts.headD default = h := by rw [H.hosts]; rfl
+  obtain ⟨l1, l2, l3⟩ := point_lengths H (u := chalOf S L {}) (by simp [chalOf])
+  have len : ∀ (s : TransparentLinks.Seg) (pt : List BinExt320) (v : BinExt320), pt.length = s.vars →
+      s.vars ≤ L.bitVars → (pt ++ One.bitsPt s.sel (L.bitVars - s.vars) ++ [v]).length = L.bitVars + 1 := by
+    intro s pt v hp hs
+    simp [One.bitsPt, hp]; omega
+  have ex := m.2
+  unfold claimsOf ExportsClaims ExportsClaims ExportsClaims at ex
+  simp only [hpd, hhd] at ex
+  obtain ⟨x1, x2, x3, -⟩ := ex
+  rw [len _ _ _ l1 F.tseg.1] at x2 x3
+  rw [len _ _ _ l2 F.hseg.1] at x3
+  unfold lookupClaims modelClaims
+  simp only [hpd, hhd]
+  rw [readClaim_eq l1 F.tseg.1 (by omega) x1, readClaim_eq l2 F.hseg.1 (by omega) x2,
+    readClaim_eq l3 F.pseg.1 (by omega) x3]
+
 variable {A H O Pf : Type}
 
 /-- `P.held` verifies the two Keccak claims. `bind` pairs a particular
 child's held proof with the transcript streams for its lookup.
-`L` is the link shape and placement chosen by the registration. -/
+`L` is the link shape and placement chosen by the registration. `claims` are
+the three prior claims of the lookup, by default as `prepare_link` reads them. -/
 def links (P : Pool A ι H O Pf) (L : Digest → Link) (bind : Digest → H → Streams → Prop)
-    (check : Link → Streams → Prop) : Pool A ι H O Pf :=
+    (check : Link → Streams → Prop) (claims : Link → Streams → List (List E × E) := lookupClaims) :
+    Pool A ι H O Pf :=
   {P with held := fun d h priors => ∃ out inp S,
     P.held d h [out, inp] ∧ bind d h S ∧ check (L d) S ∧
-    priors = out :: inp :: lookupClaims (L d) S}
+    priors = out :: inp :: claims (L d) S}
 
 theorem held_model (P : Pool A ι H O Pf) (L : Digest → Link) (bind : Digest → H → Streams → Prop)
     {d : Digest} {h : H} {priors : List (List E × E)}
     (shape : ∃ part host, OneShape (L d) part host)
     (proof : (links P L bind rows).held d h priors) :
-    (links P L bind model).held d h priors ∧ priors.length = 5 := by
+    (links P L bind model modelClaims).held d h priors ∧ priors.length = 5 := by
   obtain ⟨part, host, ok⟩ := shape
   obtain ⟨out, inp, S, kg, tape, hr, rfl⟩ := proof
-  exact ⟨⟨out, inp, S, kg, tape, rows_model ok hr, rfl⟩, rfl⟩
+  have m := rows_model ok hr
+  exact ⟨⟨out, inp, S, kg, tape, m, by rw [lookupClaims_eq ok m]⟩, rfl⟩
 
-/-- Only extraction for the *model* verifier is required to use the
-compiled child. The accepted unified proof, its opening, the child tape
+/-- Rows that hold do not let a child hand on other lookup claims than the
+model's at the words and draws of its own tape. -/
+#tooth other_lookup_claims_refused : ∀ {A H O Pf : Type} (P : Pool A ι H O Pf) (L : Digest → Link)
+    (bind : Digest → H → Streams → Prop) (d : Digest) (h : H) (out inp : List E × E) (cs : List (List E × E)),
+    (∃ part host, OneShape (L d) part host) → (∀ S, bind d h S → cs ≠ modelClaims (L d) S) →
+    ¬ (links P L bind rows).held d h (out :: inp :: cs) := by
+  intro A H O Pf P L bind d h out inp cs shape other held
+  obtain ⟨⟨_, _, S, _, tape, _, eq⟩, _⟩ := held_model P L bind shape held
+  exact other S tape (List.cons.inj (List.cons.inj eq).2).2
+
+/-- Only extraction for the *model* verifier, on the model's own claims, is
+required to use the compiled child. The accepted unified proof, its opening, the child tape
 and the key digest do not change. -/
 theorem extraction (P : Pool A ι H O Pf) (L : Digest → Link) (bind : Digest → H → Streams → Prop)
     (k : KeyList ι) (e : Experiment A ι)
     (shape : ∀ κ : CycleSound.Kind, k.Has κ → ∃ part host, OneShape (L (k.digest κ)) part host)
-    (ext : CycleResolve.Extraction k (links P L bind model).parts.verifier e) :
+    (ext : CycleResolve.Extraction k (links P L bind model modelClaims).parts.verifier e) :
     CycleResolve.Extraction k (links P L bind rows).parts.verifier e := by
   intro κ has tape a f n y π recorded accept
   obtain ⟨sh, key, o, hk, dyn, proof, opening⟩ := accept
   exact ext κ has tape a f n y π recorded
     ⟨sh, key, o, hk, dyn, (held_model P L bind (shape κ has) proof).1, opening⟩
 
-#assert_std_axioms of_segment rows_model held_model extraction
+#assert_std_axioms of_segment rows_model point_lengths readClaim_eq lookupClaims_eq held_model
+  other_lookup_claims_refused extraction
 
 
 open PanZk.Zkvm.CycleResidualSound PanZk.Zkvm.CycleSegment PanZk.Zkvm.CycleWork
@@ -119,7 +226,8 @@ open PanZk.Zkvm.CycleStep (StepKey)
 
 /-- A four-lane endpoint with a template-backed pointer link in every
 child. The decision and failure event use the emitted link rows.
-Knowledge extraction is required only for the model verifier. The
+Knowledge extraction is required only for the model verifier on its own
+lookup claims. The
 Keccak argument, transcript binding, registration and table extraction
 remain inputs to this reduction. -/
 theorem endpoint {deg : Nat} (P : Pool A ι (ForestHeld ι) E ForestProof) (idx : List ι) (seen : OpeningLog)
@@ -138,7 +246,7 @@ theorem endpoint {deg : Nat} (P : Pool A ι (ForestHeld ι) E ForestProof) (idx 
     (hg : P.g.Fits) (hgs : sk.geo = P.g) (hgj : t.j2.geo = P.g)
     (shape : ∀ κ : CycleSound.Kind, (keys P ds t zero).Has κ →
       ∃ part host, OneShape (L ((keys P ds t zero).digest κ)) part host)
-    (ext : CycleResolve.Extraction (keys P ds t zero) (links (forest P idx seen) L bind model).parts.verifier
+    (ext : CycleResolve.Extraction (keys P ds t zero) (links (forest P idx seen) L bind model modelClaims).parts.verifier
       (experiment (links (forest P idx seen) L bind rows) (exceptional P idx seen other)
         (keys P ds t zero) play b sk t))
     {a : A} {f : Frame} {κ : CycleSound.Kind} {n : Counter} {coins : List E}
