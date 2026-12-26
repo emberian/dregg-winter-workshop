@@ -86,9 +86,74 @@ theorem rows_determine_weights {m d : Nat} {X : Nat → Nat → Int} (spans : Sp
   have e := (solve w j hj).symm.trans ((sum_congr fun i hi => by rw [same i hi]).trans (solve w' j hj))
   exact Int.eq_of_mul_eq_mul_left nz e
 
+/-! ## Row sets that span -/
+
+/-- `A X = δ I` on `d` columns with `δ ≠ 0`, checked entry by entry: a certificate the kernel evaluates
+for concrete matrices. -/
+def checkInverse (m d : Nat) (A X : Nat → Nat → Int) (δ : Int) : Bool :=
+  δ != 0 && (List.range d).all fun j => (List.range d).all fun k =>
+    (sum m fun i => A j i * X i k) == if k = j then δ else 0
+
+theorem spans_of_check {m d : Nat} {A X : Nat → Nat → Int} {δ : Int} (h : checkInverse m d A X δ = true) :
+    Spans m d X := by
+  simp only [checkInverse, Bool.and_eq_true, bne_iff_ne, ne_eq, List.all_eq_true, List.mem_range,
+    beq_iff_eq] at h
+  exact ⟨A, δ, h.1, fun j hj k hk => h.2 j hj k hk⟩
+
+/-- Row `i` sets features `0` to `i`: the queries that switch a network's inputs on one after another. -/
+def prefixRows (i k : Nat) : Int := if k ≤ i then 1 else 0
+
+/-- Their left inverse: each row less the one before it. -/
+def prefixInverse (j i : Nat) : Int := if i = j then 1 else if i + 1 = j then -1 else 0
+
+/-- **The `d` prefix rows span**, with `δ = 1`: row `j` less row `j - 1` is the `j`-th unit row. -/
+theorem prefixRows_spans (d : Nat) : Spans d d prefixRows := by
+  refine ⟨prefixInverse, 1, by decide, fun j hj k hk => ?_⟩
+  have split : ∀ i, prefixInverse j i * prefixRows i k =
+      (if i = j then prefixRows j k else 0) + (if i + 1 = j then -prefixRows i k else 0) := by
+    intro i
+    unfold prefixInverse
+    by_cases h1 : i = j
+    · subst h1
+      rw [ite_eq_left rfl, ite_eq_left rfl, ite_eq_right (Nat.succ_ne_self i), Int.one_mul, Int.add_zero]
+    · by_cases h2 : i + 1 = j
+      · rw [ite_eq_right h1, ite_eq_left h2, ite_eq_right h1, ite_eq_left h2, Int.zero_add, Int.neg_one_mul]
+      · rw [ite_eq_right h1, ite_eq_right h2, ite_eq_right h1, ite_eq_right h2, Int.zero_mul, Int.add_zero]
+  rw [sum_congr fun i _ => split i, sum_add, sum_only d j hj (fun _ => prefixRows j k)]
+  unfold prefixRows
+  cases j with
+  | zero =>
+    rw [sum_congr (g := fun _ => 0) fun i _ => ite_eq_right (by omega), sum_zero, Int.add_zero]
+    by_cases hk0 : k = 0
+    · subst hk0; rfl
+    · rw [ite_eq_right (by omega), ite_eq_right hk0]
+  | succ j =>
+    have e : (sum d fun i => if i + 1 = j + 1 then -(if k ≤ i then (1 : Int) else 0) else 0) =
+        -(if k ≤ j then 1 else 0) := by
+      rw [sum_congr (g := fun i => if i = j then -(if k ≤ i then (1 : Int) else 0) else 0)
+        fun i _ => by by_cases e : i = j <;> simp [e]]
+      exact sum_only d j (by omega) _
+    rw [e]
+    by_cases a : k = j + 1
+    · subst a
+      rw [ite_eq_left (Nat.le_refl _), ite_eq_right (by omega), ite_eq_left rfl]; rfl
+    · by_cases b : k ≤ j
+      · rw [ite_eq_left (by omega), ite_eq_left b, ite_eq_right a]; rfl
+      · rw [ite_eq_right (by omega), ite_eq_right b, ite_eq_right a]; rfl
+
+/-- **Products at the prefix queries give the weights away**: two matrices that answer the `d` prefix
+queries alike are one matrix. -/
+theorem prefix_queries_determine_weights (d : Nat) (w w' : Nat → Int)
+    (same : ∀ i < d, (sum d fun k => prefixRows i k * w k) = sum d fun k => prefixRows i k * w' k) :
+    ∀ j < d, w j = w' j :=
+  rows_determine_weights (prefixRows_spans d) w w' same
+
+example : checkInverse 4 4 prefixInverse prefixRows 1 = true := by decide
+
 /-- One known code and one product give a block's scale: `12 · 2^s` for `x = 1` is not the same for any two of the shifts. -/
 #tooth tooth_scale_from_one_product : ∀ s < 29, ∀ t < 29, (1 : Int) * (12 * 2 ^ s) = 1 * (12 * 2 ^ t) → s = t := by decide
 
-#assert_std_axioms rows_determine_weights tooth_scale_from_one_product
+#assert_std_axioms rows_determine_weights spans_of_check prefixRows_spans prefix_queries_determine_weights
+  tooth_scale_from_one_product
 
 end Dreggference.Moe.PublicRows

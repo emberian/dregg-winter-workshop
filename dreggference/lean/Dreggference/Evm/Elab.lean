@@ -425,6 +425,73 @@ theorem keccakPackM_nested_disjoint (fields : List PackedFieldM)
     rw [hRunEq]
     refine ⟨ext, hLog, fun rInner hr => Or.inl (hGe rInner hr)⟩
 
+/-- The expression of a field, if it has one. -/
+def PackedFieldM.expr : PackedFieldM → Option EvmExprM
+  | .ascii _ => none
+  | .b32 m | .b24 m | .b16 m | .addr m | .u128 m | .u64 m | .u32 m => some m
+
+/-- The expressions the DSL writes into a field: a value, an operation on the value of one such
+expression (`sload[e]`, `cd[e]`, …), and a pack whose fields are such expressions. -/
+inductive PackExpr : EvmExprM → Prop
+  | pure (e : EvmStmt) : PackExpr (pure e)
+  | map (f : EvmStmt → EvmStmt) {m : EvmExprM} : PackExpr m → PackExpr (do return f (← m))
+  | pack {fields : List PackedFieldM} :
+      (∀ fd ∈ fields, ∀ m, fd.expr = some m → PackExpr m) → PackExpr (keccakPackM fields)
+
+theorem PackedFieldM.respected_of_expr (fd : PackedFieldM)
+    (h : ∀ m, fd.expr = some m → ScratchCursorRespected m) : fd.Respected := by
+  cases fd with
+  | ascii _ => trivial
+  | b32 m | b24 m | b16 m | addr m | u128 m | u64 m | u32 m => exact h m rfl
+
+/-- **Every expression the DSL writes respects the scratch cursor**, by structural recursion over its
+elaboration: a value allocates nothing, an operation allocates what its argument does, and a pack
+allocates its own frame above the cursor and then its fields' frames above that one. -/
+theorem PackExpr.respected {m : EvmExprM} (h : PackExpr m) : ScratchCursorRespected m := by
+  induction h with
+  | pure e => exact pure_scratchRespected e
+  | map f _ ih => exact bind_scratchRespected ih fun _ => pure_scratchRespected _
+  | @pack fields _ ih =>
+    exact (keccakPackM_nested_disjoint fields fun fd hfd =>
+      fd.respected_of_expr fun m hm => ih fd hfd m hm).1
+
+/-- A field whose expression the DSL wrote is `Respected`. -/
+theorem PackedFieldM.respected (fd : PackedFieldM) (h : ∀ m, fd.expr = some m → PackExpr m) :
+    fd.Respected :=
+  fd.respected_of_expr fun m hm => (h m hm).respected
+
+theorem PackExpr.fields_nil : ∀ fd ∈ ([] : List PackedFieldM), ∀ m, fd.expr = some m → PackExpr m :=
+  fun _ h => absurd h List.not_mem_nil
+
+theorem PackExpr.fields_cons {fd : PackedFieldM} {fs : List PackedFieldM}
+    (h : ∀ m, fd.expr = some m → PackExpr m) (t : ∀ fd ∈ fs, ∀ m, fd.expr = some m → PackExpr m) :
+    ∀ fd' ∈ fd :: fs, ∀ m, fd'.expr = some m → PackExpr m := by
+  intro fd' hfd'
+  rcases List.mem_cons.mp hfd' with rfl | hin
+  · exact h
+  · exact t fd' hin
+
+/-- A field expression that moves the cursor and leaves it moved does not respect it, which is why a
+field needs `PackExpr`. -/
+theorem cursor_mover_not_respected :
+    ¬ ScratchCursorRespected ((modify fun st => { st with scratchCursor := st.scratchCursor + 32 }) *>
+      (pure (pushNat 0) : EvmExprM)) := by
+  intro h
+  exact absurd (h EvmBuildState.entrypoint).1 (by decide)
+
+/-- **Packs nest at any depth with disjoint frames**, for every pack the DSL writes:
+`keccakPackM_nested_disjoint` with each field's `Respected` from `PackedFieldM.respected`. -/
+theorem keccakPackM_disjoint_of_exprs (fields : List PackedFieldM)
+    (h : ∀ fd ∈ fields, ∀ m, fd.expr = some m → PackExpr m) :
+    ScratchCursorRespected (keccakPackM fields) ∧
+    ∀ st : EvmBuildState,
+      let rOuter : ScratchRegion :=
+        { base := st.scratchCursor, size := keccakFrameSize (packedFieldsMByteLen fields) }
+      ∃ innerAllocs : List ScratchRegion,
+        ((keccakPackM fields).run st).2.allocLog = st.allocLog ++ [rOuter] ++ innerAllocs ∧
+        ∀ rInner ∈ innerAllocs, rOuter.disjoint rInner :=
+  keccakPackM_nested_disjoint fields fun fd hfd => fd.respected (h fd hfd)
+
 /-! ## 4. Monadic Statement & Expression Combinators -/
 
 def requireM (condM : EvmExprM) (errSig : String) : EvmBuildM Unit := do
@@ -510,6 +577,17 @@ def eTloadM (slotM : EvmExprM) : EvmExprM := do return eTload (← slotM)
 def eTloadMapM (mapId : Nat) (keyM : EvmExprM) : EvmExprM := do return eTloadMap (← keyM) mapId
 def eMloadM (offM : EvmExprM) : EvmExprM := do return eMload (← offM)
 def eCdM (offM : EvmExprM) : EvmExprM := do return eCalldataLoad (← offM)
+
+/-- Proves `PackExpr e` for an expression the DSL wrote, through its packs, fields and operations. -/
+macro "pack_expr" : tactic => `(tactic| repeat' first
+  | assumption
+  | exact PackExpr.fields_nil
+  | refine PackExpr.fields_cons ?_ ?_
+  | (intro _ h; cases h)
+  | with_reducible exact PackExpr.pure _
+  | with_reducible refine PackExpr.pack ?_
+  | with_reducible refine PackExpr.map _ ?_
+  | simp only [eSloadM, eSloadMapM, eTloadM, eTloadMapM, eMloadM, eCdM])
 
 /-! ## 5. Lean 4 `syntax` & `macro_rules` Structured EVM DSL -/
 
@@ -717,6 +795,28 @@ theorem nestedKeccakDemo_disjoint :
       [{ base := 0x0600, size := 128 }, { base := 0x0680, size := 96 }] ∧
     ScratchRegion.disjoint { base := 0x0600, size := 128 } { base := 0x0680, size := 96 } := by
   refine ⟨by decide, Or.inl (by decide)⟩
+
+/-- The fields of `nestedKeccakDemoM`. -/
+def nestedKeccakDemoFields : List PackedFieldM := [
+    .ascii "OUTER/DOMAIN/v1",
+    .b32 (keccak_pack[ascii: "INNER/DOMAIN/v1", b32: (pushNat 42), u128: (pushNat 100)]),
+    .addr (pushNat 0x1234)]
+
+/-- From any builder state, `nestedKeccakDemoM` leaves the cursor where it found it, puts its own
+128-byte frame at the cursor, and every frame allocated for its fields after that one. -/
+theorem nestedKeccakDemo_disjoint_anywhere (st : EvmBuildState) :
+    (nestedKeccakDemoM.run st).2.scratchCursor = st.scratchCursor ∧
+    ∃ inner : List ScratchRegion,
+      (nestedKeccakDemoM.run st).2.allocLog =
+        st.allocLog ++ [{ base := st.scratchCursor, size := 128 }] ++ inner ∧
+      ∀ r ∈ inner, ScratchRegion.disjoint { base := st.scratchCursor, size := 128 } r := by
+  have h := keccakPackM_disjoint_of_exprs nestedKeccakDemoFields (by unfold nestedKeccakDemoFields; pack_expr)
+  have size : keccakFrameSize (packedFieldsMByteLen nestedKeccakDemoFields) = 128 := by decide
+  have e : nestedKeccakDemoM = keccakPackM nestedKeccakDemoFields := rfl
+  obtain ⟨inner, log, apart⟩ := h.2 st
+  rw [size] at log apart
+  rw [e]
+  exact ⟨(h.1 st).1, inner, log, apart⟩
 
 /-- When `runEntrypointChecked m = .ok s`, every local lies in slots 1 to 31 and every scratch frame ends
 at or below `0x0c00`, where the return buffer starts. -/

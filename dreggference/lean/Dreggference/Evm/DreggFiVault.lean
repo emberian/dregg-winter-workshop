@@ -301,6 +301,14 @@ theorem flashFillStatementsRoot_nested_disjoint :
     0x0740 + 352 ≤ scratchArenaLimit := by
   refine ⟨by decide, Or.inl (by decide), by decide⟩
 
+/-- For any `minBuyReq` and `solver` the DSL writes, the flash-fill pack respects the scratch cursor
+from any builder state, its nested `termsHash` pack included. -/
+theorem flashFillStatementsRoot_respected (minBuyReq solver : EvmExprM) (h₁ : Elab.PackExpr minBuyReq)
+    (h₂ : Elab.PackExpr solver) :
+    Elab.ScratchCursorRespected (eFlashFillStatementsRootNestedM minBuyReq solver) := by
+  unfold eFlashFillStatementsRootNestedM eLocalCoReceiptAppTagM
+  exact (Elab.keccakPackM_disjoint_of_exprs _ (by pack_expr)).1
+
 /-- Compute `flashFillStatementsRoot` for `FlashFillParams` at byte `4` (`608` B; `terms` at `68`). -/
 def eFlashFillStatementsRootAt4 (termsHash minBuyReq solver : EvmStmt) : EvmStmt :=
   evm_expr {

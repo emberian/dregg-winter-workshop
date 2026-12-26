@@ -43,9 +43,14 @@ here are listed with the owner of each hypothesis.
    imply `check`. Owner: the prover implementation.
 2. `released`: the tape selected by replay of the prover's own messages, in
    the hybrid where leaf hashes are independent labels. Hypothesis:
-   `Implements`, a pointwise link between the Rust prover and the tape fibers.
-   Undischarged. The sampler `simulated` enumerates tapes. It is a statement
-   about distributions. An efficient sampler programs the oracle instead.
+   `Implements`, a pointwise link between the prover and the tape fibers.
+   `implements_replay` proves it for the run that draws each challenge from
+   its messages so far (`publish`), given that the messages through round `j`
+   read only the challenges before `j` (`Causal`, from `causal_of_rounds`);
+   `publish_released` is `released` for that run. That the Rust prover is such
+   a run is not stated in Lean. The sampler `simulated` enumerates tapes. It is
+   a statement about distributions. An efficient sampler programs the oracle
+   instead.
 3. From labels to salted Keccak leaves, from ideal coins to one 32-byte seed
    and from a classical random oracle to Keccak: paper arguments in
    docs/notes/p3-salted-simulation.md. `untilHit` is their only Lean step.
@@ -270,6 +275,171 @@ theorem retries {R : Type} (distinct : coins.Nodup) (full : ∀ r, r ∈ coins)
   simp only [counts]
   exact (p.map some).append (List.Perm.refl _)
 
+/-! ## The publishing run, by replay
+
+A tape is a list of challenges. The prover draws challenge `j` as the label `hash` of its messages
+through round `j`, and its messages through round `j` depend on the challenges before `j` alone.
+The publishing run builds its tape that way, round by round (`forward`), and hands its view to the
+release, which recomputes the tape from the view's messages (`replayTape`) and refuses a view whose
+tape is not the one it was measured at. `implements_replay`: this run is `Implements`, because the
+only tape a view replays to is the one the run built. -/
+
+section Replay
+variable {C M : Type} [DecidableEq C]
+variable (k : Nat) (transcript : View m n h q → List M) (hash : List M → C)
+
+/-- The tape the view's messages draw. -/
+def replayTape (view : View m n h q) : List C :=
+  (List.range k).map fun j => hash ((transcript view).take (j + 1))
+
+/-- The fiber whose release takes a view only at the tape its messages draw. -/
+def replayFiber (maps : List C → Maps b v h q) (screen : List C → View m n h q → Option O) :
+    Fiber (List C) O m n b v h q :=
+  ⟨maps, fun t view => if replayTape k transcript hash view = t then screen t view else none⟩
+
+variable (maps : List C → Maps b v h q) (w : Source (List C) m n v)
+
+/-- The view of the prover at tape `t` with coins `r`. -/
+def viewAt (t : List C) (r : Coins m n b v q) : View m n h q :=
+  real (w.gate t) (maps t) (w.offset t) r
+
+/-- The tape the prover builds: challenge `j` is drawn from its messages through round `j`, measured
+at the challenges it has so far. -/
+def forward (r : Coins m n b v q) : Nat → List C
+  | 0 => []
+  | j + 1 => forward r j ++ [hash ((transcript (viewAt maps w (forward r j) r)).take (j + 1))]
+
+/-- The publishing run: build the tape, measure the view there and hand it to the release. -/
+def publish (screen : List C → View m n h q → Option O) (r : Coins m n b v q) : Option O :=
+  (replayFiber k transcript hash maps screen).release (forward transcript hash maps w r k)
+    (viewAt maps w (forward transcript hash maps w r k) r)
+
+variable {k transcript hash maps w}
+
+/-- Messages through round `j` are those of the challenges before `j`. -/
+def Causal (transcript : View m n h q → List M) (maps : List C → Maps b v h q)
+    (w : Source (List C) m n v) : Prop :=
+  ∀ (t t' : List C) (r : Coins m n b v q) (j : Nat), t.take j = t'.take j →
+    (transcript (viewAt maps w t r)).take (j + 1) = (transcript (viewAt maps w t' r)).take (j + 1)
+
+omit [DecidableEq C] in
+/-- **A prover that sends one message a round, each read off the challenges before it, is `Causal`.** -/
+theorem causal_of_rounds (rounds : Nat) (msg : Nat → List C → Coins m n b v q → M)
+    (sends : ∀ t r, transcript (viewAt maps w t r) = (List.range rounds).map fun j => msg j (t.take j) r) :
+    Causal transcript maps w := by
+  intro t t' r j same
+  rw [sends, sends, ← List.map_take, ← List.map_take]
+  apply List.map_congr_left
+  intro i hi
+  have hij : i ≤ j := by
+    have := List.mem_range.mp (List.mem_of_mem_take hi)
+    rw [List.take_range, List.mem_range] at hi
+    omega
+  rw [show t.take i = (t.take j).take i by rw [List.take_take, Nat.min_eq_left hij],
+    show t'.take i = (t'.take j).take i by rw [List.take_take, Nat.min_eq_left hij], same]
+
+omit [DecidableEq C] in
+theorem forward_length (r : Coins m n b v q) : ∀ j, (forward transcript hash maps w r j).length = j
+  | 0 => rfl
+  | j + 1 => by rw [forward, List.length_append, forward_length r j]; rfl
+
+omit [DecidableEq C] in
+theorem forward_take (r : Coins m n b v q) {i j : Nat} (hij : i ≤ j) :
+    (forward transcript hash maps w r j).take i = forward transcript hash maps w r i := by
+  induction j with
+  | zero => rw [Nat.le_zero.mp hij]; rfl
+  | succ j ih =>
+    rcases Nat.lt_or_eq_of_le hij with lt | rfl
+    · rw [forward, List.take_append_of_le_length (by rw [forward_length]; omega), ih (by omega)]
+    · exact List.take_of_length_le (Nat.le_of_eq (forward_length r _))
+
+omit [DecidableEq C] in
+theorem forward_getElem? (r : Coins m n b v q) {j k : Nat} (hj : j < k) :
+    (forward transcript hash maps w r k)[j]? =
+      some (hash ((transcript (viewAt maps w (forward transcript hash maps w r j) r)).take (j + 1))) := by
+  rw [← List.getElem?_take_of_lt (show j < j + 1 by omega), forward_take r (show j + 1 ≤ k by omega),
+    forward, List.getElem?_append_right (Nat.le_of_eq (forward_length r j)), forward_length, Nat.sub_self]
+  rfl
+
+omit [DecidableEq C] in
+/-- **The built tape is the one its view replays to.** -/
+theorem replay_forward (causal : Causal transcript maps w) (r : Coins m n b v q) :
+    replayTape k transcript hash (viewAt maps w (forward transcript hash maps w r k) r) =
+      forward transcript hash maps w r k := by
+  apply List.ext_getElem?
+  intro j
+  by_cases hj : j < k
+  · rw [replayTape, List.getElem?_map, List.getElem?_range hj, Option.map_some, forward_getElem? r hj,
+      causal (forward transcript hash maps w r k) (forward transcript hash maps w r j) r j
+        (by rw [forward_take r (Nat.le_of_lt hj),
+          List.take_of_length_le (Nat.le_of_eq (forward_length r j))])]
+  · rw [List.getElem?_eq_none (by rw [replayTape, List.length_map, List.length_range]; omega),
+      List.getElem?_eq_none (by rw [forward_length]; omega)]
+
+omit [DecidableEq C] in
+/-- **No other tape replays to itself**: a tape that its own view's messages draw is the built one,
+by induction over its rounds. -/
+theorem replay_unique (causal : Causal transcript maps w) (r : Coins m n b v q) (t : List C)
+    (fixed : replayTape k transcript hash (viewAt maps w t r) = t) :
+    t = forward transcript hash maps w r k := by
+  have len : t.length = k := by rw [← fixed, replayTape, List.length_map, List.length_range]
+  have step : ∀ j, j ≤ k → t.take j = forward transcript hash maps w r j := by
+    intro j
+    induction j with
+    | zero => intro _; rfl
+    | succ j ih =>
+      intro hj
+      have prev := ih (by omega)
+      have at_j : t[j]? = some (hash ((transcript (viewAt maps w t r)).take (j + 1))) := by
+        have e := congrArg (fun l : List C => l[j]?) fixed
+        simp only [replayTape, List.getElem?_map, List.getElem?_range (show j < k by omega)] at e
+        exact e.symm
+      rw [List.take_add_one, prev, at_j, Option.toList_some, forward,
+        causal t (forward transcript hash maps w r j) r j
+          (by rw [prev, List.take_of_length_le (Nat.le_of_eq (forward_length r j))])]
+  rw [← step k (Nat.le_refl k), List.take_of_length_le (by omega)]
+
+omit [DecidableEq C] in
+private theorem filterMap_single {α β : Type} [DecidableEq α] (g : α → Option β) :
+    ∀ (xs : List α) (a : α), xs.Nodup → a ∈ xs → (∀ x ∈ xs, x ≠ a → g x = none) →
+      xs.filterMap g = (g a).toList
+  | [], _, _, h, _ => absurd h List.not_mem_nil
+  | x :: xs, a, nd, mem, other => by
+    rw [List.nodup_cons] at nd
+    rw [List.filterMap_cons]
+    by_cases e : x = a
+    · subst e
+      have rest : xs.filterMap g = [] :=
+        List.filterMap_eq_nil_iff.mpr fun y hy => other y (List.mem_cons_of_mem _ hy)
+          fun eq => nd.1 (eq ▸ hy)
+      cases hg : g x <;> simp [rest]
+    · rw [other x List.mem_cons_self e]
+      exact filterMap_single g xs a nd.2 ((List.mem_cons.mp mem).resolve_left (Ne.symm e))
+        fun y hy => other y (List.mem_cons_of_mem _ hy)
+
+/-- **The publishing run implements the replay fiber** over any list of tapes that holds every tape of
+`k` challenges once: at each coin, the only tape whose release can pass is the one the run built. -/
+theorem implements_replay (causal : Causal transcript maps w) (screen : List C → View m n h q → Option O)
+    (ts : List (List C)) (distinct : ts.Nodup) (every : ∀ t : List C, t.length = k → t ∈ ts) :
+    Implements (replayFiber k transcript hash maps screen) w ts
+      (publish k transcript hash maps w screen) := by
+  intro r
+  have built := forward_length (transcript := transcript) (hash := hash) (maps := maps) (w := w) r k
+  exact filterMap_single _ ts _ distinct (every _ built) fun t _ ne => by
+    show (if replayTape k transcript hash (viewAt maps w t r) = t then _ else none) = none
+    rw [ite_eq_right fun fixed => ne (replay_unique causal r t fixed)]
+
+/-- **What the publishing run releases has the sampler's multiplicities**: `released` for the run that
+draws its tape by replaying its own messages. -/
+theorem publish_released (causal : Causal transcript maps w) (screen : List C → View m n h q → Option O)
+    (coins : List (Coins m n b v q)) (distinct : coins.Nodup) (full : ∀ r, r ∈ coins)
+    (ts : List (List C)) (tapes : ts.Nodup) (every : ∀ t : List C, t.length = k → t ∈ ts) :
+    (coins.filterMap (publish k transcript hash maps w screen)).Perm
+      (simulated (replayFiber k transcript hash maps screen) coins ts) :=
+  released _ w coins distinct full ts _ (implements_replay causal screen ts tapes every)
+
+end Replay
+
 /-- A finite adaptive classical observer. Fix its private coins first. -/
 inductive Observer (A D R : Type) where
   | done : R → Observer A D R
@@ -302,3 +472,5 @@ end Dreggference.Evm.P3Hiding
 #print axioms Dreggference.Evm.P3Hiding.released
 #print axioms Dreggference.Evm.P3Hiding.retries
 #print axioms Dreggference.Evm.P3Hiding.untilHit
+#print axioms Dreggference.Evm.P3Hiding.implements_replay
+#print axioms Dreggference.Evm.P3Hiding.publish_released

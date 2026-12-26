@@ -9,7 +9,6 @@ premise never established	Dreggference.Evm.BlockLog.Source	run: the read's sourc
 premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	run: the block plan gives every read a source and chains pre/post
 premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal credit wraps a balance (ether supply far below 2^256)
 premise never established	Dreggference.Evm.BlockTrie.Closed	run: what the block circuit checks of the touched accounts after the block: storage writes, emptied roots, the state trie written
-premise never established	Dreggference.Evm.Elab.PackedFieldM.Respected	to prove: by structural recursion over the field's elaboration
 premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust: the proof system, at the proof shown
 premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust: no keccak collision between the two lists' blocks, nor one to zero (located)
 premise never established	Dreggference.Evm.Jsp2TreeCall.JExit	run: the verifier program's state at this point, set by the code before it
@@ -20,7 +19,6 @@ premise never established	Dreggference.Evm.MarketEvidence.Evidence	run
 premise never established	Dreggference.Evm.NodeTmpl.CallsHold	trust: the Keccak coprocessor's proof, at the proof shown
 premise never established	Dreggference.Evm.P3EqTable.In	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.P3ExitTape.dummyBit	meant: which gate bits belong to dummy round gates
-premise never established	Dreggference.Evm.P3Hiding.Implements	to prove: of the publishing run, by its replay of the gates
 premise never established	Dreggference.Evm.P3Hiding.Observer.avoids	meant: the class of observers that never query a hidden input
 premise never established	Dreggference.Evm.P3OrdinaryFront.DecAt	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.P3OrdinaryPrefix.PreAt	run: the verifier program's state at this point, set by the code before it
@@ -165,7 +163,6 @@ premise never established	Dreggference.Moe.Memory.Read.True	meant: a read whose 
 premise never established	Dreggference.Moe.Mxfp4.Block.Ok	run: a block's scale within the unit's range (NaN excluded)
 premise never established	Dreggference.Moe.Nibbles.Bits	run: the word's lanes are the bits the circuit packs
 premise never established	Dreggference.Moe.Private.Lanes	run: an input word's lanes from the features
-premise never established	Dreggference.Moe.PublicRows.Spans	to prove: of each public row set, by a rational left inverse
 premise never established	Dreggference.ObliviousNaming.IsCanonicalPadded64	run: the name canonicality checks of the padded words
 premise never established	Dreggference.R1Composition.accepted	run: authorize returns the release at step k
 premise never established	Dreggference.TabEscrow.Action.ClaimsOnChain	run: a claim carries the payer's preimage, checked by hashing
