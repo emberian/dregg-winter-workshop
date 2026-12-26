@@ -1129,11 +1129,40 @@ mod tests {
 
     fn assert_same(stage: &str, gpu: &CkksChannelCt, cpu: &CkksChannelCt) {
         assert_eq!(gpu.meta(), cpu.meta(), "{stage}: bookkeeping differs");
+        assert_eq!(gpu.ct.a.len(), gpu.level(), "{stage}: device a limb count");
+        assert_eq!(cpu.ct.a.len(), cpu.level(), "{stage}: CPU a limb count");
         for j in 0..cpu.level() {
+            assert_eq!(gpu.ct.b[j].len(), cpu.ct.b[j].len(), "{stage}: limb {j} b length");
+            assert_eq!(gpu.ct.a[j].len(), cpu.ct.a[j].len(), "{stage}: limb {j} a length");
             let mb = gpu.ct.b[j].iter().zip(&cpu.ct.b[j]).filter(|(x, y)| x != y).count();
             let ma = gpu.ct.a[j].iter().zip(&cpu.ct.a[j]).filter(|(x, y)| x != y).count();
             assert_eq!((mb, ma), (0, 0), "{stage}: limb {j} has {mb} / {ma} mismatched b / a residues");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "limb 0 a length")]
+    fn parity_rejects_truncated_limb() {
+        let cpu = CkksChannelCt {
+            ct: RVecCt { k: 1, b: vec![vec![1, 2]], a: vec![vec![3, 4]], seed_a: None },
+            seq_len: 1, scale: 1.0, slot_msg_bound: 1.0, slot_err_bound: 0.0, err_bound: 0.0, s_can_bound: 1.0,
+        };
+        let mut gpu = cpu.clone();
+        gpu.ct.a[0].pop();
+        assert_same("truncated", &gpu, &cpu);
+    }
+
+    #[test]
+    fn parity_rejects_unavailable_device() {
+        // Select a nonexistent device in a child so other Vulkan tests keep their environment.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "c127_gpu_uplift::tests::gpu_uplift_and_1scalar_rmsnorm_match_cpu_bit_exact", "--nocapture"])
+            .env("DSIG_VULKAN_REQUIRE_GPU", "1")
+            .env("DPW_VK_DEVICE", usize::MAX.to_string())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("uplift parity requires a Vulkan device"), "{out:?}");
     }
 
     fn int6_values(channels: usize, seed: u64) -> Vec<f64> {
@@ -1149,18 +1178,12 @@ mod tests {
     /// Every stage of the device uplift (full-ring and subring ingress, `ModRaise` + `KS` + `Trace_X`, BSGS
     /// `CoeffToSlot_W`, `P_6` and `P_12` wrap strips, the direct odd-polynomial strip) and of the `1`-scalar `RMSNorm`
     /// (blinded sum of squares + egress `ModSwitch`, `inv_rms` broadcast + gate) equals the CPU result bit for bit,
-    /// residues and bookkeeping. Skips (with a message) only when no Vulkan device opens.
+    /// residues and bookkeeping. The full block requires a Vulkan device with integer dot products.
     #[test]
     fn gpu_uplift_and_1scalar_rmsnorm_match_cpu_bit_exact() {
         let profile = SingleServerProfile::SmokeTestOnly { ring_n: 64, l_data: 14, l_special: 3, limbs_per_rescale: 1 };
         let ring = profile.build_ring();
-        let mut g = match GpuFhe::new(&ring) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("SKIP gpu_uplift_and_1scalar_rmsnorm_match_cpu_bit_exact: no Vulkan compute device ({e})");
-                return;
-            }
-        };
+        let mut g = GpuFhe::new(&ring).expect("uplift parity requires a Vulkan device");
         let eng = CkksEngine::new(&ring);
         let seeds = SeedSource::FixedForBenchmark(b"gpu-uplift-parity");
         let policy = ProfilePolicy::AllowNonProductionForTestsAndBenchmarks;
@@ -1242,17 +1265,8 @@ mod tests {
         // 15 data limbs: 15 -> 14 (CtS) -> 7 (P_6 + 4 squarings) -> 5 (GDN_0) -> 4 (RMSNorm) -> 2 (GDN_1) -> 1 (egress).
         let profile = SingleServerProfile::SmokeTestOnly { ring_n: 64, l_data: 15, l_special: 3, limbs_per_rescale: 1 };
         let ring = profile.build_ring();
-        let mut g = match GpuFhe::new(&ring) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("SKIP full GPU block: no Vulkan compute device ({e})");
-                return;
-            }
-        };
-        if !g.has_int_dot() {
-            eprintln!("SKIP full GPU block: gemm_pt32 needs shaderIntegerDotProduct");
-            return;
-        }
+        let mut g = GpuFhe::new(&ring).expect("full block parity requires a Vulkan device");
+        assert!(g.has_int_dot(), "full block parity requires shaderIntegerDotProduct on {}: {:?}", g.device_name(), g.int8_unavailable);
         let eng = CkksEngine::new(&ring);
         let sc = eng.enc.slot_count();
         let half = eng.enc.seq_cap();
