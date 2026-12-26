@@ -1079,3 +1079,28 @@ fn releasing_the_logical_table_preserves_the_opening() {
         assert_eq!(t.device_duplex(), reference.device_duplex());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A trace line that standard error does not take is dropped, and the traced process goes on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trace_survives_a_full_stderr() {
+        const CHILD: &str = "DSIG_SLAB_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(super::trace_enabled());
+            super::PhaseTimer::start().lap("receiver");
+            return;
+        }
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "slab::tests::a_trace_survives_a_full_stderr", "--nocapture"])
+            .env(CHILD, "1")
+            .env("DSIG_SLAB_TRACE", "1")
+            .stderr(full)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "the traced process exited with {}", child.status);
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+}

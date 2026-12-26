@@ -359,7 +359,7 @@ fn directory(samples: usize) {
         let w = RequestWitness::of(&p, &state).unwrap();
         let req = VerifiedRequest::from_opening(&p, &b, &w.commitment(), &w).unwrap();
         let shares = sample("toprf.eval", 1, || {
-            ids.map(|i| (i, seats[usize::from(i)].share(&p, quorum, &req, &[31 + i as u8; 32]).unwrap()))
+            ids.map(|i| seats[usize::from(i)].share(&p, quorum, &req, &[31 + i as u8; 32]).unwrap())
         });
         let out = sample("toprf.unblind", 1, || unblind(&p, &state, &ids, &shares).unwrap());
         assert_eq!(*reference.get_or_insert(out), out);
@@ -369,7 +369,7 @@ fn directory(samples: usize) {
             p.to_bytes().len(),
             payload(&b[..]),
             w.commitment().len(),
-            payload(&[shares[0].1]),
+            payload(&[shares[0].y]) + ShareProof::BYTES,
             out.len()
         );
     }

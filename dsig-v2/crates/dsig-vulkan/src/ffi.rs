@@ -3394,7 +3394,6 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             assert!(profiling_enabled() && crate::jobs_table_on());
             crate::count_call(std::panic::Location::caller(), std::time::Instant::now());
-            dsig_slab::slab::PhaseTimer::start().lap("receiver");
             return;
         }
         let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
@@ -3403,7 +3402,6 @@ mod tests {
             .env(CHILD, "1")
             .env("DSIG_VK_PROF", "1")
             .env("DSIG_VK_JOBS", "1")
-            .env("DSIG_SLAB_TRACE", "1")
             .stderr(full)
             .output().unwrap();
         assert!(child.status.success(), "traced process exited with {}", child.status);
