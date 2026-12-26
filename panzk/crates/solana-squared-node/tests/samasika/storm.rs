@@ -353,8 +353,8 @@ impl World for Storm {
             }
             Step::Net { delay, drop, double } => (self.s.delay, self.s.lost, self.s.twice) = (Some(*delay), *drop, *double),
             // The tests of these are the other network's: here nobody gives a ticket, and one round is one producer's try.
-            Step::Trade { .. } | Step::Envelope(_) | Step::Dies { .. } | Step::Rival(_) => {}
-            Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } => {
+            Step::Trade { .. } | Step::Envelope(_) | Step::Order { .. } | Step::Dies { .. } | Step::Rival(_) => {}
+            Step::Wall { .. } | Step::Slow { .. } | Step::L1 { .. } | Step::Behind { .. } => {
                 self.s.weather.takes(step);
                 self.count("walls and L1");
             }

@@ -87,6 +87,10 @@ pub const MAY_HAVE_RUN: &str = "it may have run";
 const MOST_ASKED_MS: u64 = 60_000;
 /// Rounds that the last batch of an epoch waits for the members of whom a quorum need not wait.
 const HEIRS_ROUNDS: u64 = 20;
+/// Rounds, and milliseconds at the least, that what a quorum sealed waits for the members who open it. The seal cannot be taken back: what it is for is in no other batch, so a member that is only slow
+/// is waited for. A batch is locked by a quorum too, so while there is none this keeps nobody from anything.
+const OPENS_ROUNDS: u64 = 20;
+const OPENS_MS: u64 = 30_000;
 /// Tickets whose keys are kept, at most: 13 kB each at four members.
 const MOST_COLUMNS: usize = 1_024;
 /// The members' keys of so many tickets are here before anybody asks for one.
@@ -573,6 +577,13 @@ pub(super) struct Sequencer {
     unsealed: Option<u64>,
     /// How many batches' inputs a quorum sealed since the start, and how long the last took.
     seals: (u64, u64),
+    /// How long a quorum has to seal inputs that open something, and since when the last ones that it did not seal in time had been out: a signature that comes later says how long it takes.
+    seal_ms: u64,
+    unanswered: BTreeMap<u64, u64>,
+    /// The envelopes that wait for a member's key without which nothing opens them, by their tickets: since when, and when it was last asked for.
+    lacks: BTreeMap<u32, (u64, u64)>,
+    /// The orders of the flow curve that wait, with what pays them, as the log has them.
+    taken: BTreeMap<[u8; 32], MempoolAction>,
     /// The orders whose sum was opened, by their escrow notes, and the tickets that were: none of them is opened again. The log has both.
     summed: BTreeSet<[u8; 32]>,
     opened_tickets: BTreeSet<u32>,
@@ -606,6 +617,9 @@ struct Sealing {
     given: BTreeMap<u32, Vec<Release>>,
     since_ms: u64,
     sent_ms: u64,
+    /// How often it was sent, and when a quorum had sealed it.
+    sent: u32,
+    sealed_ms: u64,
 }
 
 impl Sealing {
@@ -730,6 +744,16 @@ impl Sequencer {
             resume.insert(*seq, Proposal::from_bytes(b).ok_or("a proposal in the log that does not read")?);
         }
         c.advance(&head)?;
+        let mut taken = BTreeMap::new();
+        for b in &replay.flow_taken {
+            let a: MempoolAction = serde_json::from_slice(b).map_err(why)?;
+            let of = intent_of(&a).ok_or("an order in the log that is none")?;
+            // One that is past its last slot is nobody's any more.
+            if !replay.flow_opened.contains(&of) && c.env.keep_cap(&mut a.clone(), head.ledger.slot + 1).is_ok() {
+                taken.insert(of, a);
+            }
+        }
+        let window = head.window.iter().filter_map(|r| taken.get(&r.intent).cloned()).collect();
         let begun = match &c.chain {
             None => resume.keys().copied().collect(),
             Some(k) => (head.seq..k.locked()).collect(),
@@ -750,7 +774,7 @@ impl Sequencer {
             draft: None,
             since: None,
             waiting: vec![],
-            window: vec![],
+            window,
             tried: None,
             thoughts: crate::agent::Thoughts::default(),
             reservations: vec![],
@@ -789,6 +813,10 @@ impl Sequencer {
             sealing: None,
             unsealed: None,
             seals: (0, 0),
+            seal_ms: c.round_ms,
+            unanswered: BTreeMap::new(),
+            lacks: BTreeMap::new(),
+            taken,
             stock: Stock::after(c.tickets.as_deref(), place, &replay.ggm_used),
             opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().map(|t| t.1)).collect(),
             summed: replay.flow_opened,
@@ -858,7 +886,7 @@ impl Sequencer {
         let (next, (prev, pair)) = (self.next_seq(), self.before(c));
         json!({
             // Batches whose inputs the members sealed before anything of them was opened, and how long that took last.
-            "inputs": json!({ "sealed": self.seals.0, "last_ms": self.seals.1 }),
+            "inputs": json!({ "sealed": self.seals.0, "last_ms": self.seals.1, "most_ms": self.seal_ms, "opening": self.sealing.as_ref().is_some_and(|s| s.seal.is_some()) }),
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
@@ -983,6 +1011,16 @@ impl Sequencer {
             // Nothing opens an envelope in a batch whose inputs nobody sealed: it is of the next one.
             if self.unsealed == Some(self.head.seq) && matches!(a, MempoolAction::SealedGgEnvelope { .. }) {
                 held.push_back(Waits { req_id, action: a, rounds });
+                continue;
+            }
+            if let Some(wait) = self.lacks_keys(c, &a) {
+                match wait {
+                    Ok(asks) => {
+                        out.extend(asks);
+                        held.push_back(Waits { req_id, action: a, rounds });
+                    }
+                    Err(e) => out.extend(tell(req_id, Err(e))),
+                }
                 continue;
             }
             if own.iter().any(|k| moved.contains(k)) || self.checking.len() >= MOST_CHECKING {
@@ -1293,6 +1331,10 @@ impl Sequencer {
 
     pub(super) fn tick(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         c.advance(&self.head)?;
+        // An order that is in the window, and that a quorum sealed for a batch which did not open it, is in no other: whoever reads the state is told.
+        if self.sealing.is_none() && self.flight.is_none() && self.resume.is_empty() {
+            c.shut = self.head.window.iter().map(|r| r.intent).filter(|n| self.summed.contains(n)).collect();
+        }
         if self.moved_ms == 0 || (self.behind.is_empty() && self.flight.is_none()) {
             self.moved_ms = c.now_ms;
         }
@@ -1392,7 +1434,7 @@ impl Sequencer {
             out.push(NodeEffect::ProveSlot(Box::new(making.clone())));
             Ok::<_, String>((win, making, None))
         });
-        let s = Sealing { public, of, won: won.transpose()?, votes: vec![], seal: None, shares: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms };
+        let s = Sealing { public, of, won: won.transpose()?, votes: vec![], seal: None, shares: BTreeMap::new(), given: BTreeMap::new(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0, sealed_ms: 0 };
         out.extend(s.asks().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
         self.sealing = Some(s);
         Ok(out)
@@ -1421,29 +1463,57 @@ impl Sequencer {
         let Some(s) = self.sealing.take() else { return Ok(vec![]) };
         let mut out = vec![];
         self.unsealed = Some(self.head.seq);
-        let again = self.unmade(&mut out);
-        self.queue.extend(again.into_iter().map(Waits::new));
+        for (req_id, action) in self.unmade(&mut out) {
+            // Its keys are given, so nothing opens it again.
+            if s.seal.is_some() && let Some(e) = envelope_of(&action) && s.of.envelopes.iter().any(|x| x.ticket_j == e.ticket_j) {
+                out.extend(tell(req_id, Err(format!("the members gave their keys of ticket {}, and too few of them came in time to open it in a batch. Nothing in it ran, and no batch opens it: seal it to another ticket", e.ticket_j))));
+                continue;
+            }
+            self.queue.push_back(Waits::new((req_id, action)));
+        }
         if let Some((win, ..)) = s.won {
             out.extend(self.block_of(c, win)?);
         }
         Ok(out)
     }
 
-    /// Send again what was not answered. A batch with nothing to open does not wait long for its seal, and none waits longer than a round.
+    /// The time for what opens a seal.
+    fn opens_ms(c: &Common) -> u64 {
+        (OPENS_ROUNDS * c.round_ms).max(OPENS_MS)
+    }
+
+    /// Send again what was not answered, to those who have not. A batch with nothing to open does not wait long for its seal. One that opens something waits for it as long as a quorum takes ([`Self::seal_ms`]),
+    /// and then for those who open it. The slot that one of many producers won goes stale, so there both take a round at most; and no batch waits so long that L1's queue is over its window.
     fn seal_on(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(s) = &self.sealing else { return Ok(vec![]) };
         // The slot is still being proved.
         let Some(asks) = s.asks() else { return Ok(vec![]) };
         let seq = self.head.seq;
-        let (opens, again) = (s.opens(), !s.of.envelopes.is_empty() || s.won.is_some());
-        let most = if opens { c.round_ms } else { MICRO_BATCH_VIEW_TIMEOUT_MS };
-        if c.now_ms.saturating_sub(s.since_ms) >= most {
-            let mut out = vec![];
+        let opens = s.opens();
+        let (since, most) = match (&s.won, &s.seal) {
+            _ if !opens => (s.since_ms, MICRO_BATCH_VIEW_TIMEOUT_MS),
+            (Some(_), _) => (s.since_ms, c.round_ms),
+            (None, None) => (s.since_ms, self.seal_ms),
+            (None, Some(_)) => (s.sealed_ms, Self::opens_ms(c)),
+        };
+        // What came to L1's queue since is in no batch before the next.
+        let after = s.public.inbox + s.public.deposits.len() as u64;
+        let pressed = c.l1.as_ref().is_some_and(|l| l.waited(after, c.l1_slot).is_some_and(|w| w >= (l.window / 2) as i64));
+        let took = c.now_ms.saturating_sub(since);
+        if took >= most || pressed && took >= c.round_ms {
+            let (mut out, won) = (vec![], s.won.is_some());
             if opens {
-                out.push(alert("inputs_not_sealed", format!("the members did not seal and open the inputs of batch {seq} in {most} ms: its private orders and envelopes wait")));
+                let (orders, envelopes) = (s.of.orders.len(), s.of.envelopes.len());
+                out.push(match &s.seal {
+                    None => alert("inputs_not_sealed", format!("no quorum sealed the inputs of batch {seq} in {took} ms: its {orders} private orders and {envelopes} envelopes wait for the next")),
+                    Some(_) => alert("inputs_not_opened", format!("a quorum sealed the inputs of batch {seq}, and too few members opened them in {took} ms: its {orders} private orders and {envelopes} envelopes are in no batch, and their owners send them anew")),
+                });
+                if s.seal.is_none() && s.won.is_none() {
+                    keep(&mut self.unanswered, seq, s.since_ms);
+                }
             }
-            // Its envelopes are of the next batch, so the draft is made again without them.
-            if again {
+            if opens || won {
+                // The draft is made again without the envelopes.
                 out.extend(self.seal_fails(c)?);
             } else {
                 (self.unsealed, self.sealing) = (Some(seq), None);
@@ -1451,18 +1521,30 @@ impl Sequencer {
             }
             return Ok(out);
         }
-        if c.now_ms.saturating_sub(s.sent_ms) < c.retry_ms() {
+        // Each time it waits longer: whoever is slow has the more to do the more often it is asked.
+        if c.now_ms.saturating_sub(s.sent_ms) < (c.retry_ms() << s.sent.min(8)).min((4 * c.round_ms).max(c.retry_ms())) {
             return Ok(vec![]);
         }
         let mut out: Effects = s.of.envelopes.iter().flat_map(|e| self.ask_opening(c, e.ticket_j)).collect();
         // A member that has started again since has the inputs no more, and signs them again.
-        out.extend([Some(asks), s.sealed()].into_iter().flatten().map(|m| to_all(BroadcastTarget::AllCommittee, m)));
-        self.sealing.as_mut().expect("a sealing").sent_ms = c.now_ms;
+        let (sealed, orders, envelopes) = (s.sealed(), s.of.sum.is_some(), !s.of.envelopes.is_empty());
+        for i in 0..c.roster.len() as u32 {
+            let answered = if sealed.is_some() { (!orders || s.shares.contains_key(&i)) && (!envelopes || s.given.contains_key(&i)) } else { s.votes.iter().any(|v| u32::from(v.seat()) == i) };
+            if !answered {
+                out.extend([Some(asks.clone()), sealed.clone()].into_iter().flatten().map(|m| send(PeerId::Committee(i), m)));
+            }
+        }
+        let s = self.sealing.as_mut().expect("a sealing");
+        (s.sent_ms, s.sent) = (c.now_ms, s.sent + 1);
         Ok(out)
     }
 
     /// A member's signature of the inputs. With more than two thirds of them, or of the stake, what is to be opened is asked for.
     fn on_sealed(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, vote: &[u8]) -> Result<Effects, String> {
+        if let (PeerId::Committee(_), Some(since)) = (from, self.unanswered.get(&seq)) {
+            // It was given too little time. Twice what it took is enough for the next, if a quorum is no slower.
+            self.seal_ms = self.seal_ms.max((2 * c.now_ms.saturating_sub(*since)).min(Self::opens_ms(c)));
+        }
         let Some(s) = self.sealing.as_mut().filter(|_| seq == self.head.seq) else { return Ok(vec![]) };
         if s.seal.is_some() {
             // It signed after the quorum, and may have heard of the seal before it knew the inputs.
@@ -1478,7 +1560,9 @@ impl Sequencer {
             s.votes.push(vote);
         }
         let Some(seal) = by.assemble(&s.of.seal, &s.votes) else { return Ok(vec![]) };
+        s.sealed_ms = c.now_ms;
         self.seals = (self.seals.0 + 1, c.now_ms.saturating_sub(s.since_ms));
+        self.seal_ms = self.seal_ms.min(4 * self.seals.1).max(c.round_ms);
         // From here on any member may open them. They are in no other sum, and under no other seal, also after a restart.
         let (orders, tickets) = (s.of.orders.clone(), s.of.envelopes.iter().map(|e| e.ticket_j).collect());
         s.seal = Some(seal);
@@ -1633,6 +1717,14 @@ impl Sequencer {
             (None, Some(win)) => out.extend(self.block_of(c, win)?),
             (Some(p), None) => {
                 let waiting = std::mem::take(&mut self.waiting);
+                // The batch does not say what pays an order. Whoever starts again pays it by the log.
+                for a in waiting.iter().map(|w| &w.action).filter(|a| matches!(a, MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. })) {
+                    let of = intent_of(a).ok_or("not an order")?;
+                    if !self.summed.contains(&of) && !self.taken.contains_key(&of) {
+                        wal.append(&WalRecord::FlowOrderTaken { order: serde_json::to_vec(a).map_err(why)? }).map_err(|e| e.to_string())?;
+                        self.taken.insert(of, a.clone());
+                    }
+                }
                 self.log(c, wal, &p)?;
                 out.extend(self.launch(c, p, waiting)?);
             }
@@ -1683,10 +1775,31 @@ impl Sequencer {
         out
     }
 
+    /// Whether `a` is an envelope that nothing opens yet, since a member's key of its ticket is not here. It is in no batch before: one that the members seal without that key is lost, and holds up the
+    /// others. What asks for the key, or what its sender is told when it does not come.
+    fn lacks_keys(&mut self, c: &Common, a: &MempoolAction) -> Option<Result<Effects, String>> {
+        let (t, e) = c.tickets.as_ref().zip(envelope_of(a))?;
+        let j = e.ticket_j;
+        if !t.names(&e) || self.opened_tickets.contains(&j) || self.columns.get(&j).is_some_and(|k| k.len() == t.slab.roots.len()) {
+            self.lacks.remove(&j);
+            return None;
+        }
+        let at = self.lacks.entry(j).or_insert((c.now_ms, 0));
+        if c.now_ms.saturating_sub(at.0) >= MOST_ASKED_MS {
+            self.lacks.remove(&j);
+            return Some(Err(format!("a member did not send its key of ticket {j}, without which nothing opens it. It is in no batch: send it again")));
+        }
+        if at.1 != 0 && c.now_ms.saturating_sub(at.1) < c.retry_ms() {
+            return Some(Ok(vec![]));
+        }
+        at.1 = c.now_ms.max(1);
+        Some(Ok(self.ask_opening(c, j)))
+    }
+
     fn on_column(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, ticket: u32, column: &[u8]) -> Result<Effects, String> {
         let (t, mut r) = (c.tickets.as_ref().ok_or("no tickets here")?.clone(), BinReader::new(column));
         let k = tickets::read_column(&mut r).filter(|_| r.is_empty()).ok_or("not a ticket's key")?;
-        let asked_for = matches!(from, PeerId::Producer(_)) || self.stock.ahead(&t, AHEAD).contains(&ticket) || self.ticket_asks.iter().any(|a| a.1 == ticket) || self.sealing.as_ref().is_some_and(|s| s.of.envelopes.iter().any(|e| e.ticket_j == ticket));
+        let asked_for = matches!(from, PeerId::Producer(_)) || self.lacks.contains_key(&ticket) || self.stock.ahead(&t, AHEAD).contains(&ticket) || self.ticket_asks.iter().any(|a| a.1 == ticket) || self.sealing.as_ref().is_some_and(|s| s.of.envelopes.iter().any(|e| e.ticket_j == ticket));
         if !asked_for {
             return Ok(vec![]);
         }
@@ -2556,7 +2669,16 @@ impl Sequencer {
         // What waits after this batch, of what waited before and what came in it.
         let before = std::mem::take(&mut self.window).into_iter();
         let all: Vec<MempoolAction> = before.chain(PublicPart::from_bytes(&f.p.public)?.items.into_iter().map(|i| i.action)).filter(|x| intent_of(x).is_some()).collect();
-        self.window = a.after.window.iter().filter(|r| !self.summed.contains(&r.intent)).filter_map(|r| all.iter().find(|x| intent_of(x) == Some(r.intent)).cloned()).collect();
+        self.window = a.after.window.iter().filter(|r| !self.summed.contains(&r.intent)).filter_map(|r| self.taken.get(&r.intent).or_else(|| all.iter().find(|x| intent_of(x) == Some(r.intent))).cloned()).collect();
+        // Two that wait make a sum, so this batch had them and nobody sealed it: the next offers them again, whatever the price is.
+        if self.window.len() >= crate::inputs::LEAST_ORDERS {
+            self.tried = None;
+        }
+        // Those of the batches that are made again are not in the window yet.
+        if self.resume.is_empty() {
+            let window: BTreeSet<_> = self.window.iter().filter_map(intent_of).collect();
+            self.taken.retain(|n, _| window.contains(n));
+        }
         let block = f.block;
         let lock = f.p.lock.expect("a lock");
         let mut out = vec![];
@@ -3184,6 +3306,9 @@ impl Sequencer {
         kept.extend(c.tickets.as_ref().map(|t| self.stock.taken(t)).filter(|r| !r.is_empty()).map(|runs| WalRecord::GgmTicketsUsed { runs }));
         kept.extend((!self.opened_tickets.is_empty()).then(|| Self::opened_record(0, &self.opened_tickets)));
         kept.extend((!self.summed.is_empty()).then(|| WalRecord::FlowOrdersOpened { orders: self.summed.iter().copied().collect() }));
+        for a in self.taken.values() {
+            kept.push(WalRecord::FlowOrderTaken { order: serde_json::to_vec(a).map_err(why)? });
+        }
         for (seq, r) in self.recorded.range(from..) {
             kept.push(WalRecord::SequencerPreconf {
                 instance: r.preconf.instance,

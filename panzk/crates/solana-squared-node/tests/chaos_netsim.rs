@@ -396,6 +396,10 @@ impl Sim {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..n {
             std::fs::copy(c.key(&format!("committee-{i}.master.key")), dir.path().join(format!("committee-{i}.master.key"))).unwrap();
+            let flow = format!("committee-{i}.flow.key");
+            if c.key(&flow).exists() {
+                std::fs::copy(c.key(&flow), dir.path().join(flow)).unwrap();
+            }
         }
         let mut s = Sim {
             com: c.committee(),
@@ -445,6 +449,7 @@ impl Sim {
         cfg.purse = self.purse;
         if let PeerId::Committee(i) = p {
             cfg.member_master_seed_file = Some(self.dir.path().join(format!("committee-{i}.master.key")));
+            cfg.flow_secret_file = cfg.flow_secret_file.map(|_| self.dir.path().join(format!("committee-{i}.flow.key")));
         }
         let genesis = self.genesis.clone();
         let mut node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
@@ -488,7 +493,7 @@ impl Sim {
             return;
         }
         for _ in 0..1 + u64::from(self.rng.percent(self.faults.double)) {
-            let when = self.now + 1 + self.rng.below(self.faults.delay);
+            let when = self.now + 1 + self.weather.slowness(to) + self.rng.below(self.faults.delay);
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }

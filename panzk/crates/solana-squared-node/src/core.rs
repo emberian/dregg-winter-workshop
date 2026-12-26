@@ -531,6 +531,8 @@ struct Common {
     terms_ms: u64,
     /// Members' keys as they sent them, of this epoch and the next: what a batch may bring.
     told: BTreeMap<(u64, u32), Registration>,
+    /// Orders of the window whose sum a quorum sealed for a batch that did not open it.
+    shut: BTreeSet<[u8; 32]>,
     /// The committee's seats by the last state that this node goes by, and that state's number; the gifts of seats that no batch has brought yet; and what was last said of who sits.
     seats: (u64, Seats),
     gifts: BTreeMap<(u64, u32), Gift>,
@@ -1481,7 +1483,13 @@ impl Common {
                 "recordsWhole": self.notes.as_ref().is_some_and(|n| n.whole(s.seq)), "leaves": hashes(&mut s.leaves.iter().skip(leaves)), "spent": hashes(&mut s.spent.iter().skip(spent).map(|x| &x.0)), "records": records,
             })
         });
-        let window: Vec<Value> = s.window.iter().map(|r| json!({ "intent": hex::encode(r.intent), "until": dec(r.until) })).collect();
+        let window: Vec<Value> = s.window.iter().map(|r| {
+            let mut w = json!({ "intent": hex::encode(r.intent), "until": dec(r.until) });
+            if self.shut.contains(&r.intent) {
+                w["shut"] = "the members sealed a sum with this order, and too few of them opened it in time. No order is in two sums, so no batch pays this one, and its note is not spent: offer it anew".into();
+            }
+            w
+        }).collect();
         let cleared = s.cleared.as_ref().map(|c| {
             json!({
                 "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
@@ -1703,6 +1711,7 @@ impl NodeCore {
             terms,
             terms_ms: 0,
             told: BTreeMap::new(),
+            shut: BTreeSet::new(),
             seats: (0, Seats::default()),
             gifts: BTreeMap::new(),
             sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },

@@ -189,3 +189,113 @@ fn a_sequencer_that_dies_with_a_seal_goes_on_without_it() {
     assert!(s.receipt(id).unwrap().seq == seq);
     s.until("it settles", 120_000, |s| s.vault().seq > seq);
 }
+
+/// Two traders with notes of the faucet's, and a first batch.
+fn two_traders(s: &mut Sim) -> [Trader; 2] {
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    let mut all = [Trader::new(1), Trader::new(2)];
+    let ids = all.each_mut().map(|t| s.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    all.iter_mut().for_each(|t| t.look(s.sequencer().unwrap(), s.last_notes()));
+    all
+}
+
+/// What the state says to the owner of the order `a`: whether it is in the window, and whether it is shut.
+fn in_window(s: &mut Sim, a: &MempoolAction) -> Option<bool> {
+    let id = s.ask(SEQ, RpcRequest::GetDeskState);
+    let v = s.told(id).unwrap();
+    let mine = hex::encode(intent_of(a).unwrap());
+    v["window"].as_array().unwrap().iter().find(|w| w["intent"] == mine.as_str()).map(|w| w["shut"].is_string())
+}
+
+fn slow_members(s: &mut Sim, by: u64) {
+    let who = (0..4).map(PeerId::Committee).collect();
+    s.weather.now = s.now;
+    s.weather.takes(&super::scenario::Step::Slow { who, by, ms: super::scenario::ALWAYS });
+}
+
+/// An order waits, and the sequencer starts again from its log. Then every member is slower than a round, for good. The order meets another all the same, and both are paid.
+#[test]
+fn orders_clear_however_slow_the_members_are_and_across_a_restart() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 23, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let gives = buyer.largest(NATIVE);
+    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
+    let id = s.submit(buy.clone());
+    assert_eq!(s.told(id).unwrap()["waits"], true);
+    s.down(SEQ, false);
+    s.up(SEQ);
+    s.until("the sequencer is back", 60_000, |s| s.open().is_some());
+    slow_members(&mut s, 2_500);
+    let gives = seller.largest(usd(s.sequencer().unwrap()));
+    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &gives, 200_000_000, 50, 1_000);
+    let id = s.submit(sell);
+    s.until("an answer", 120_000, |s| s.replies.contains_key(&id));
+    // Where the first seal took longer than it had, the answer is that the order waits, and the next batch has both.
+    s.until("both are paid", 120_000, |s| s.sequencer().unwrap().head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
+    // Wallets read the state that is certified, which slow members take their time for.
+    let seq = s.sequencer().unwrap().head().unwrap().seq;
+    s.until("it is certified", 120_000, |s| s.vault().seq >= seq);
+    assert_eq!(in_window(&mut s, &buy), None);
+}
+
+/// A quorum seals two orders and an envelope, and nothing that opens them ever arrives. The batches go on, each owner is told, and what they send anew is in a batch.
+#[test]
+fn what_is_sealed_and_never_opened_is_told_to_its_owner() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 29, 0, None);
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let gives = buyer.largest(NATIVE);
+    let (buy, _, _) = buyer.offer_of(s.sequencer().unwrap(), FlowSide::Buy, &gives, SOL, 80, 1_000);
+    let id = s.submit(buy.clone());
+    assert_eq!((s.told(id).unwrap()["waits"].clone(), in_window(&mut s, &buy)), (json!(true), Some(false)));
+
+    let alice = user(0);
+    let before = s.account(&alice);
+    let pay = serde_json::to_vec(&s.pay(&alice, recipient(0xA1), SOL, 0)).unwrap();
+    let (_, sealed) = s.envelope(&pay);
+    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::AnchorOpened { .. })));
+    let from = seller.largest(usd(s.sequencer().unwrap()));
+    let (sell, _, _) = seller.offer_of(s.sequencer().unwrap(), FlowSide::Sell, &from, 200_000_000, 50, 1_000);
+    let ids = [s.submit(sell), s.submit(sealed)];
+    let since = s.now;
+    let why = ids.map(|id| s.told(id).unwrap_err());
+    assert!(why[0].contains("in a sum that was opened") && why[1].contains("another ticket"), "{why:?}");
+    // A quorum's seal is not given up for a member that is slow.
+    assert!(s.now - since >= 30_000, "{} ms", s.now - since);
+    assert_eq!(s.account(&alice).nonce, before.nonce);
+    s.until("the owner of the first is told", 60_000, |s| s.alerts.iter().any(|a| a.1 == "inputs_not_opened") && s.open().is_some());
+    s.run(TICK);
+    assert_eq!(in_window(&mut s, &buy), Some(true));
+
+    s.cuts.clear();
+    let ids = [buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80).0, seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50).0].map(|a| s.submit(a));
+    let told = ids.map(|id| s.told(id).unwrap());
+    assert!(told.iter().any(|t| t["money"].is_string()), "{told:?}");
+}
+
+/// The sequencer starts again and has lost the members' keys of a ticket, and one member is away. The envelope is not sealed before that member's key is there, so its ticket is not lost.
+#[test]
+fn an_envelope_waits_for_the_key_that_opens_it() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 31, 0, None);
+    s.until("a first batch", 30_000, |s| s.open().is_some());
+    let alice = user(0);
+    let pay = serde_json::to_vec(&s.pay(&alice, recipient(0xA1), SOL, 0)).unwrap();
+    let (ticket, sealed) = s.envelope(&pay);
+    s.down(PeerId::Committee(2), false);
+    s.down(SEQ, false);
+    s.up(SEQ);
+    s.until("the sequencer is back", 60_000, |s| s.open().is_some());
+    let id = s.submit(sealed.clone());
+    let id2 = s.submit(s.pay(&user(1), recipient(0xA2), SOL, 0));
+    // Nobody else waits for it.
+    s.told(id2).unwrap();
+    assert!(s.audit.tickets.is_empty() && !s.replies.contains_key(&id));
+    s.up(PeerId::Committee(2));
+    // It was signed for a slot, so whether it still pays is the batch's to say: it is opened.
+    let told = s.told(id);
+    assert!(told.is_ok() || !told.as_ref().unwrap_err().contains("ticket"), "ticket {ticket}: {told:?}");
+    assert!(s.audit.tickets.len() >= 3);
+}

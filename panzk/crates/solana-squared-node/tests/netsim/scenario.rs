@@ -126,6 +126,8 @@ pub enum Step {
     Blind(u64),
     /// A payment in an envelope under a ticket that opens once.
     Envelope(u64),
+    /// An order of the flow curve from private notes, which is in no batch but by a sum of two or more.
+    Order { user: u64, sell: bool },
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
@@ -136,6 +138,8 @@ pub enum Step {
     Rival(u64),
     /// Nothing gets from the one side to the other.
     Wall { from: Vec<PeerId>, to: Vec<PeerId>, both: bool, ms: u64 },
+    /// What is for one of these gets to it `by` milliseconds later than it would: a machine that is busy, or far away. [`ALWAYS`]: also after the storm.
+    Slow { who: Vec<PeerId>, by: u64, ms: u64 },
     /// From now on: the longest delay of a message, and how many in a hundred are lost and come twice.
     Net { delay: u64, drop: u64, double: u64 },
     /// From now on, of a hundred transactions of nodes: how many L1 never has, how many land and are not answered, and how many land up to so many slots late.
@@ -167,6 +171,9 @@ impl fmt::Display for Scenario {
         self.steps.iter().try_for_each(|(at, s)| writeln!(f, "  {at:>7} {s:?}"))
     }
 }
+
+/// For how long somebody is slow who is so for good.
+pub const ALWAYS: u64 = 1 << 40;
 
 /// Milliseconds that a node is away: less than a round, some rounds, or longer than the lease of 100 slots.
 fn away(r: &mut Rng) -> u64 {
@@ -244,6 +251,15 @@ impl Scenario {
         for at in often(r, 12) {
             steps.push((at, Step::Envelope(user(r))));
         }
+        if family == Family::Committee {
+            let r = &mut of("private orders");
+            let mut at = often(r, 16);
+            at.sort_unstable();
+            // One and then the other side, so that most of them meet somebody.
+            for (n, at) in at.into_iter().enumerate() {
+                steps.push((at, Step::Order { user: n as u64, sell: (n % 2 == 1) != r.percent(10) }));
+            }
+        }
         let r = &mut of("deposits");
         for at in often(r, 12) {
             steps.push((at, Step::Deposit { user: user(r), lamports: r.one(&[1, 1_000, 1_000_000_000]) }));
@@ -289,6 +305,18 @@ impl Scenario {
             let to = if r.percent(70) { all.iter().copied().filter(|p| !from.contains(p)).collect() } else { some_of(r, &all, 35) };
             steps.push((at, Step::Wall { from, to, both: r.percent(70), ms: away(r) }));
         }
+        let r = &mut of("slowness");
+        let members: Vec<PeerId> = (0..kind.members()).map(PeerId::Committee).collect();
+        for at in often(r, 4) {
+            // A round here is 1,500 ms.
+            let who = match r.below(4) {
+                0 => vec![r.one(&all)],
+                1 => some_of(r, &members, 50),
+                _ => members.clone(),
+            };
+            let ms = if r.percent(30) { ALWAYS } else { away(r) };
+            steps.push((at, Step::Slow { who, by: r.one(&[200, 700, 1_600, 2_500, 5_000]), ms }));
+        }
         let r = &mut of("levels");
         for at in often(r, 6) {
             let level = [(20, 0, 0), (150, 8, 15), (400, 20, 20), (1_500, 5, 5), (100, 45, 0)];
@@ -322,6 +350,8 @@ struct Wall {
 #[derive(Default)]
 pub struct Weather {
     walls: Vec<Wall>,
+    /// Who is slow, by how much, and until when.
+    slow: Vec<(BTreeSet<PeerId>, u64, u64)>,
     pub now: u64,
     /// Of a hundred transactions: those that L1 never has, those that nobody is told of, and those that land up to `slots` late.
     lost: u64,
@@ -351,6 +381,7 @@ impl Weather {
     pub fn takes(&mut self, step: &Step) -> bool {
         match step {
             Step::Wall { from, to, both, ms } => self.walls.push(Wall { from: from.iter().copied().collect(), to: to.iter().copied().collect(), both: *both, until: self.now + ms }),
+            Step::Slow { who, by, ms } => self.slow.push((who.iter().copied().collect(), *by, self.now + ms)),
             Step::L1 { lost, unanswered, late, slots } => (self.lost, self.unanswered, self.late, self.slots) = (*lost, *unanswered, *late, *slots),
             Step::Behind { who, slots } => drop(self.behind.insert(*who, *slots as usize)),
             _ => return false,
@@ -358,8 +389,19 @@ impl Weather {
         true
     }
 
-    /// Nothing is in anybody's way from now on. The clocks stay as they are.
+    /// How much later than it would `p` gets what is sent to it now.
+    pub fn slowness(&self, p: PeerId) -> u64 {
+        self.slow.iter().filter(|s| s.2 > self.now && s.0.contains(&p)).map(|s| s.1).max().unwrap_or(0)
+    }
+
+    /// By how much the slowest is slow now.
+    pub fn slowest(&self) -> u64 {
+        self.slow.iter().filter(|s| s.2 > self.now).map(|s| s.1).max().unwrap_or(0)
+    }
+
+    /// Nothing is in anybody's way from now on. The clocks stay as they are, and so does who is slow for good.
     pub fn clears(&mut self) {
+        self.slow.retain(|s| s.2 >= ALWAYS);
         self.walls.clear();
         self.behind.clear();
         (self.lost, self.unanswered, self.late) = (0, 0, 0);
@@ -670,7 +712,7 @@ fn every_kind_of_step_is_drawn() {
             let names: BTreeSet<String> = s.steps.iter().map(|t| format!("{:?}", t.1).split(['(', ' ']).next().unwrap().to_string()).collect();
             names.into_iter().for_each(|n| *kinds.entry(n).or_default() += 1);
         }
-        let want = if family == Family::Committee { 14 } else { 12 };
+        let want = if family == Family::Committee { 16 } else { 13 };
         assert!(kinds.len() == want && kinds.values().all(|n| *n >= 200), "{kinds:?}");
         let has = |of: &dyn Fn(&Scenario) -> bool| all.iter().filter(|s| of(s)).count();
         let downs = |s: &Scenario, of: &dyn Fn(usize, u64) -> bool| s.steps.iter().any(|t| matches!(&t.1, Step::Down { who, ms, .. } if of(who.len(), *ms)));

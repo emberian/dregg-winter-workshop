@@ -88,11 +88,17 @@ impl Trader {
 
     /// An order of the flow curve that escrows `amount`, and what the keeper pays it by.
     pub fn offer(&mut self, n: &NodeCore, side: FlowSide, amount: u64, limit_tick: u8) -> (MempoolAction, KeeperFillCap) {
+        let owned = self.largest(if side == FlowSide::Sell { usd(n) } else { NATIVE });
+        let (action, cap, _) = self.offer_of(n, side, &owned, amount, limit_tick, 15);
+        (action, cap)
+    }
+
+    /// The same from the note `owned`, good for `lasts` slots, with the nullifiers that say when it is paid.
+    pub fn offer_of(&mut self, n: &NodeCore, side: FlowSide, owned: &Owned, amount: u64, limit_tick: u8, lasts: u64) -> (MempoolAction, KeeperFillCap, [[u8; 32]; 2]) {
         let env = n.env();
         let pool = env.pool.as_ref().unwrap();
         let (usd, venue_id) = (pool.shielded.asset, amm::flow_venue(&pool.shielded));
         let gives = if side == FlowSide::Sell { usd } else { NATIVE };
-        let owned = self.largest(gives);
         let (to, back, m) = (self.address(), self.address(), self.drawn);
         let collateral_per_lot = pool.ladder.collateral(side, limit_tick).unwrap();
         let spec = FlowOrderSpec { side, lot_qty: amount / collateral_per_lot, limit_tick };
@@ -108,9 +114,10 @@ impl Trader {
         // The wallet encrypts to the key that the manifest has.
         let key = pool.flow_key.as_ref().unwrap();
         let (ct, _) = encrypt_flow_limit_order(key, venue_id, spec, collateral_per_lot, escrow, payee, &[m ^ 0x55; 32]).unwrap();
-        let until = slot(n) + 15;
+        let until = slot(n) + lasts;
         let notes = n.head().unwrap().notes.as_ref().unwrap();
-        let spend = notes.escrow(&owned, [escrow, change, none], until, flow_ciphertext_digest(&ct.to_bytes()), env.profile(), [m; 32]).unwrap().spend;
+        let spend = notes.escrow(owned, [escrow, change, none], until, flow_ciphertext_digest(&ct.to_bytes()), env.profile(), [m; 32]).unwrap().spend;
+        let nullifiers = spend.nullifiers;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),
             until,
@@ -121,7 +128,7 @@ impl Trader {
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
             admission_hex: None,
         };
-        (action, cap)
+        (action, cap, nullifiers)
     }
 
     /// Spend all of `owned` to itself.

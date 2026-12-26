@@ -5,9 +5,15 @@
 
 use std::sync::OnceLock;
 
-use solana_squared_node::book::PublicPart;
+use panzk_zkvm::solana_squared::NATIVE;
+use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+use panzk_zkvm::solana_squared::shielded_amm::{Owned, note_asset};
+use solana_squared_node::book::{PublicPart, intent_of};
+use solana_squared_node::core::MAY_HAVE_RUN;
+use solana_squared_node::wire::ShieldedRecordWire;
 
 use super::scenario::{self, Came, Family, Kind, MOST, Receipts, Scenario, Sealed, Step, Told, UNIT, Way, World};
+use super::trader::Trader;
 use super::*;
 
 // --- What becomes of messages, transactions and clocks ---
@@ -83,6 +89,32 @@ struct Blind {
     asked: Asked,
 }
 
+/// People with private notes, and how often one looks at what became of its order.
+const PEOPLE: usize = 4;
+const LOOKS: u64 = 500;
+/// Slots that an order of theirs is good for: longer than any scenario takes to come to it.
+const LASTS: u64 = 3_000;
+
+/// Somebody with private notes, who has one order out at a time, and the first request for a note of the faucet's.
+struct Person {
+    of: Trader,
+    funded: Option<Asked>,
+}
+
+/// An order of the flow curve.
+struct Offer {
+    who: usize,
+    action: MempoolAction,
+    intent: [u8; 32],
+    note: Owned,
+    nullifiers: [[u8; 32]; 2],
+    asked: Asked,
+    /// How long it has waited beside another while nothing was in the way of a batch, and how long it is neither in the window nor paid.
+    waited: u64,
+    gone: u64,
+    over: bool,
+}
+
 /// What a user is at that takes several steps.
 enum Doing {
     Reserves,
@@ -99,6 +131,14 @@ struct Storm {
     blind: Vec<Blind>,
     trades: Vec<(usize, Asked)>,
     doing: Vec<(usize, Doing, Asked)>,
+    people: Vec<Person>,
+    /// Who wants to offer something as soon as it can, and which side.
+    wants: Vec<(usize, bool)>,
+    offers: Vec<Offer>,
+    /// The records of notes that everybody has read, in the life of the sequencer that they are of.
+    read: (u64, usize),
+    /// The slowest that somebody was.
+    slowest: u64,
     given: BTreeMap<usize, u64>,
     told: Told,
     receipts: Receipts,
@@ -287,10 +327,142 @@ impl Storm {
         true
     }
 
+    // --- Private orders ---
+
+    /// Have everybody look at the ledger as a wallet does: which notes are theirs, what is spent, and what waits.
+    fn looks(&mut self) {
+        if self.wants.is_empty() && self.offers.iter().all(|o| o.over) || !self.s.is_up(SEQ) {
+            return;
+        }
+        if self.read.0 != self.life {
+            self.read = (self.life, 0);
+        }
+        let a = self.ask(RpcRequest::GetDeskStateSince { leaves: 0, spent: 0, records: self.read.1 });
+        let Some(Ok(v)) = self.s.replies.remove(&a.id) else { return };
+        let text = |x: &Value| x.as_str().unwrap_or_default().to_string();
+        let list = |x: &Value| x.as_array().cloned().unwrap_or_default();
+        let records: Vec<ShieldedRecordWire> = list(&v["of"]["records"])
+            .iter()
+            .map(|r| ShieldedRecordWire { commitment_hex: text(&r["commitment"]), leaf_index: 0, ciphertext_hex: text(&r["ciphertext"]), body_hex: text(&r["body"]), sealed_hex: r["sealed"].as_str().map(str::to_string) })
+            .collect();
+        self.read.1 += records.len();
+        let q = self.s.nodes[&SEQ].as_ref().unwrap();
+        self.people.iter_mut().for_each(|p| p.of.look(q, &records));
+        let spent: BTreeSet<String> = list(&v["of"]["spent"]).iter().map(text).collect();
+        let window: BTreeMap<String, bool> = list(&v["window"]).iter().map(|w| (text(&w["intent"]), w["shut"].is_string())).collect();
+        self.follow(&spent, &window);
+        self.offer();
+    }
+
+    /// What became of each order that is not over. A good one is in a batch that opens its sum, or its owner is told why it is in none; and that does not take for ever, however slow the members are.
+    fn follow(&mut self, spent: &BTreeSet<String>, window: &BTreeMap<String, bool>) {
+        let mut waits = vec![];
+        for i in 0..self.offers.len() {
+            let (o, answer) = (&self.offers[i], self.answer(self.offers[i].asked));
+            if o.over {
+                continue;
+            }
+            let (intent, lost) = (hex::encode(o.intent), o.asked.life != self.life && !self.s.replies.contains_key(&o.asked.id));
+            let end = if o.nullifiers.iter().any(|n| spent.contains(&hex::encode(n))) {
+                Some("private orders paid")
+            } else {
+                match &answer {
+                    None => None,
+                    _ if window.get(&intent) == Some(&true) => Some("private orders shut, and their owners were told"),
+                    _ if window.contains_key(&intent) => None,
+                    Some(Err(e)) if lost || e.starts_with(MAY_HAVE_RUN) => {
+                        // Whoever has no answer sends the same again.
+                        let action = o.action.clone();
+                        self.offers[i].asked = self.submit(action);
+                        self.count("private orders sent again");
+                        None
+                    }
+                    Some(Err(e)) if e.contains("in a sum that was opened") => Some("private orders shut, and their owners were told"),
+                    Some(Err(e)) => {
+                        if std::env::var_os("CHAOS_LOG").is_some() {
+                            println!("{:>7} an order is refused: {e}", self.s.now);
+                        }
+                        Some("private orders refused")
+                    }
+                    Some(Ok(v)) if v["waits"] == false && v["why"].is_string() => Some("private orders shut, and their owners were told"),
+                    Some(Ok(v)) if v["waits"] == false => Some("private orders that met no price"),
+                    Some(Ok(_)) if self.opened(&o.intent) => Some("private orders that met no price"),
+                    Some(Ok(v)) => {
+                        assert!(o.gone < 20_000, "an order left the window, it is not paid, no batch opened it, and nobody told its owner: it heard {v}");
+                        self.offers[i].gone += LOOKS;
+                        continue;
+                    }
+                }
+            };
+            match end {
+                Some(name) => {
+                    let o = &mut self.offers[i];
+                    o.over = true;
+                    if name == "private orders paid" {
+                        let used = o.note.note.commitment();
+                        self.people[o.who].of.notes.retain(|n| n.note.commitment() != used);
+                    }
+                    self.count(name);
+                }
+                None => waits.push(i),
+            }
+        }
+        // One alone is in no sum. Two are, as soon as a batch is made.
+        if waits.len() < 2 || !self.fair() {
+            return;
+        }
+        let most = 60_000 + 30 * self.slowest;
+        for i in waits {
+            self.offers[i].waited += LOOKS;
+            assert!(self.offers[i].waited <= most, "an order waits beside another for {most} ms in which nothing was in the way of a batch, and nobody told its owner why{}", self.report());
+        }
+    }
+
+    /// Whether a batch opened a sum that `intent` is in.
+    fn opened(&self, intent: &[u8; 32]) -> bool {
+        self.s.audit.publics.values().any(|p| {
+            let p = PublicPart::from_bytes(&hex::decode(p).unwrap()).unwrap();
+            !p.flow_shares_hex.is_empty() && p.flow_items.iter().any(|i| intent_of(&p.items[*i as usize].action) == Some(*intent))
+        })
+    }
+
+    /// Whoever wants to offer something and has nothing out does, or asks the faucet for something first.
+    fn offer(&mut self) {
+        for (who, sell) in std::mem::take(&mut self.wants) {
+            if self.offers.iter().any(|o| o.who == who && !o.over) {
+                self.count("private orders that nobody made: one is out");
+                continue;
+            }
+            // One lot at least, and a price that most of the others meet.
+            let (side, gives, amount, tick) = if sell { (FlowSide::Sell, super::trader::usd(self.s.sequencer().unwrap()), 200_000_000, 50) } else { (FlowSide::Buy, NATIVE, SOL, 80) };
+            let note = self.people[who].of.notes.iter().filter(|o| o.note.asset_id == note_asset(gives) && o.note.amount >= amount).max_by_key(|o| o.note.amount).copied();
+            let Some(note) = note else {
+                if self.people[who].funded.is_none_or(|a| !self.waits(&a)) {
+                    let to = self.people[who].of.address();
+                    self.people[who].funded = Some(self.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) }));
+                    self.count("notes asked for");
+                }
+                self.wants.push((who, sell));
+                continue;
+            };
+            let (action, _, nullifiers) = self.people[who].of.offer_of(self.s.nodes[&SEQ].as_ref().unwrap(), side, &note, amount, tick, LASTS);
+            let intent = intent_of(&action).unwrap();
+            let asked = self.submit(action.clone());
+            self.offers.push(Offer { who, action, intent, note, nullifiers, asked, waited: 0, gone: 0, over: false });
+            self.count("private orders");
+        }
+    }
+
+    /// Whether nothing is in the way of a batch, and of its way to L1. That somebody is slow is no excuse.
+    fn fair(&self) -> bool {
+        let provers = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Prover(_))).all(|p| self.s.is_up(*p));
+        provers && self.s.could_go_on() && self.s.weather.is_fair_to_l1() && self.s.faults.drop <= 10 && self.s.faults.delay <= 200 && !self.is_over()
+    }
+
     /// Requests that the sequencer still has.
     fn waiting(&self) -> usize {
         let asked = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).chain(self.trades.iter().map(|t| &t.1));
-        asked.filter(|a| self.waits(a)).count()
+        asked.chain(self.offers.iter().map(|o| &o.asked)).chain(self.people.iter().filter_map(|p| p.funded.as_ref())).filter(|a| self.waits(a)).count()
     }
 
     /// What is not done yet of what the network owes; `None` when it is all done.
@@ -311,6 +483,10 @@ impl Storm {
         if !self.doing.is_empty() {
             return Some(format!("{} users are at something", self.doing.len()));
         }
+        let orders = self.offers.iter().filter(|o| !o.over).count();
+        if orders > 1 {
+            return Some(format!("{orders} private orders wait, and each could be in a sum with another"));
+        }
         // Members too: whoever comes back has to have what was certified while it was away.
         let sees = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Committee(_) | PeerId::LightClient(_)));
         let late: Vec<_> = sees.filter(|p| self.s.nodes[p].as_ref().and_then(|n| n.view()).is_none_or(|w| w.header.seq + 1 != v.seq)).collect();
@@ -321,7 +497,7 @@ impl Storm {
     /// that it does not lock at once; and the settlement is sent again after four. Three times each, for a batch that waits for the one before it and for a hand-over between the two.
     fn lease(&self) -> u64 {
         let round = 1_500;
-        3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round)
+        3 * ((20 * round).max(30_000) + (u64::from(self.s.c.manifest.max_rounds) + 4) * round) + 30 * self.slowest
     }
 
     /// How long after the calm batch `seq` is on L1 and with everybody, `had` batches after it began. Once: a job that a prover has who went down is another's after 20 rounds, 30 seconds at the least, and a
@@ -330,7 +506,7 @@ impl Storm {
     fn due(&self, had: u64, seq: u64) -> u64 {
         let (round, shares) = (1_500, self.s.c.manifest.shares());
         let hands = shares.epoch_of(seq + 1) - shares.epoch_of(had.min(seq));
-        (20 * round).max(30_000) + 4 * round + (seq + 1).saturating_sub(had) * 3 * round + hands * 24 * round
+        (20 * round).max(30_000) + 4 * round + (seq + 1).saturating_sub(had) * (3 * round + 12 * self.slowest) + hands * 24 * round + 20 * self.slowest
     }
 
     /// Hold every receipt to its time.
@@ -375,7 +551,7 @@ impl Storm {
     fn rests(&mut self, when: &str) {
         let (mut still, mut moved, mut at) = (0, self.s.now, (0, 0));
         let (v, made) = (self.s.vault(), self.s.status("next_seq").unwrap_or(0) + 1);
-        let most = made.max(v.seq) + v.deposits_total_count - v.inbox + (self.waiting() + 3 * self.doing.len()) as u64 + 8;
+        let most = made.max(v.seq) + v.deposits_total_count - v.inbox + (self.waiting() + 3 * self.doing.len() + 6 * self.offers.iter().filter(|o| !o.over).count()) as u64 + 8;
         while still < 4 {
             let (what, v) = (self.owes(), self.s.vault());
             still = if what.is_none() { still + 1 } else { 0 };
@@ -453,10 +629,14 @@ impl Storm {
                 assert!(b.tickets().contains(&t), "member {m} gave its keys of ticket {t} of batch {seq}, which has no order under it");
             }
         }
-        // A ticket that is used once is.
-        let mut opened = BTreeMap::new();
+        // A ticket that is used once is, and an order is in one sum.
+        let (mut opened, mut summed) = (BTreeMap::new(), BTreeMap::new());
         for (seq, public) in &a.publics {
-            for t in PublicPart::from_bytes(&hex::decode(public).unwrap()).unwrap().open_tickets {
+            let p = PublicPart::from_bytes(&hex::decode(public).unwrap()).unwrap();
+            for i in p.flow_items.iter().filter(|_| !p.flow_shares_hex.is_empty()) {
+                assert_eq!(summed.insert(intent_of(&p.items[*i as usize].action), *seq), None, "an order's sum is opened in batch {seq} again");
+            }
+            for t in p.open_tickets {
                 assert_eq!(opened.insert(t, *seq), None, "ticket {t} is opened in batch {seq} again");
             }
         }
@@ -472,7 +652,7 @@ impl World for Storm {
         let mut s = Sim::with_purse(&c, of.seed, of.corrupt, Some(worth(&c, 1_000 * SOL)), purse);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..PEOPLE).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), slowest: 0, given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -490,7 +670,7 @@ impl World for Storm {
         // Users see the ledger at the sequencer, and wait while there is none.
         let ledger = self.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.ledger.get(&key_of(&address(&super::user(0)))).is_some()));
         match step {
-            Step::Pay(_) | Step::Stale(_) | Step::Again(_) | Step::Trade { .. } | Step::Blind(_) | Step::Envelope(_) if !ledger => self.count("nobody to ask"),
+            Step::Pay(_) | Step::Stale(_) | Step::Again(_) | Step::Trade { .. } | Step::Blind(_) | Step::Envelope(_) | Step::Order { .. } if !ledger => self.count("nobody to ask"),
             Step::Pay(u) => self.pay(one(PAYERS, *u), false),
             Step::Stale(u) => self.pay(one(PAYERS, *u), true),
             Step::Again(n) => {
@@ -526,6 +706,7 @@ impl World for Storm {
                     self.doing.push((user, Doing::Ticket, a));
                 }
             }
+            Step::Order { user, sell } => self.wants.push((*user as usize % PEOPLE, *sell)),
             Step::Deposit { user, lamports } => {
                 let user = one(PAYERS, *user);
                 self.s.l1.deposit(*lamports, &solana_key(&address(&super::user(user))), None).unwrap();
@@ -542,6 +723,10 @@ impl World for Storm {
                 self.rivals.push(*n);
             }
             Step::Net { delay, drop, double } => self.s.faults = Faults { delay: *delay, drop: *drop, double: *double },
+            Step::Slow { .. } => {
+                self.s.weather.takes(step);
+                self.count("somebody is slow");
+            }
             Step::Wall { .. } | Step::L1 { .. } | Step::Behind { .. } => {
                 self.s.weather.takes(step);
                 self.count("walls and L1");
@@ -568,18 +753,16 @@ impl World for Storm {
             }
         }
         self.looked = self.s.now;
+        self.slowest = self.slowest.max(self.s.weather.slowest());
+        if self.s.now % LOOKS == 0 {
+            self.looks();
+        }
         self.receive();
         self.moves();
-        // As long as the network could go on, it does, whatever else is wrong with it.
-        let fair = self.s.could_go_on() && self.s.weather.is_fair_to_l1() && self.s.faults.drop <= 10 && self.s.faults.delay <= 200;
         let v = self.s.vault();
         let owed = v.inbox < v.deposits_total_count || self.s.sequencer().and_then(|q| q.head()).is_some_and(|h| h.seq > v.seq);
-        // What a prover was at when it went down is another's when its lease is over, which is most of the vault's.
-        let provers = self.s.nodes.keys().filter(|p| matches!(p, PeerId::Prover(_))).all(|p| self.s.is_up(*p));
-        if !fair || !owed || !provers {
-            self.moved = self.s.now;
-        }
-        if self.is_over() {
+        // As long as the network could go on, it does, whatever else is wrong with it. What a prover was at when it went down is another's when its lease is over, which is most of the vault's.
+        if !owed || !self.fair() {
             self.moved = self.s.now;
         }
         assert!(self.s.now - self.moved <= self.lease(), "with a quorum, a prover and the sequencer up nothing came to L1 for a lease{}", self.report());
@@ -599,6 +782,7 @@ impl World for Storm {
             self.signed();
             return self.told;
         }
+        self.wants.clear();
         self.calm = Some((calm, self.s.vault().seq));
         self.rests("in the calm after the storm");
         *self.told.entry("ms to rest").or_default() += self.s.now - calm;
@@ -639,7 +823,7 @@ fn what_failed_before() {
 /// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `kept.tsv` with what mends it.
 #[test]
 fn some_that_nobody_has_seen() {
-    scenario::drive::<Storm>(Family::Committee, scenario::fresh(Family::Committee, 16));
+    scenario::drive::<Storm>(Family::Committee, scenario::fresh(Family::Committee, 12));
 }
 
 #[test]

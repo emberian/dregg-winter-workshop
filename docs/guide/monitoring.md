@@ -68,6 +68,8 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `root_not_made` | a sequencer | No prover made [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) that it had asked for. They settle one by one, and others for a while. Look at whether the provers have the memory for a root |
 | `root_refused` | a sequencer | Solana did not take [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) after four attempts. They settle one by one |
 | `queue_entry_unprovable` | a sequencer | No batch can take in this entry of Solana's queue. Batches go on without it and the ones after it, and it is tried again with each |
+| `inputs_not_sealed` | a sequencer | No quorum sealed a batch's inputs in time. Its private orders and envelopes wait for the next batch, for which the members have more time. Often: members are slow, down, or refuse what they are shown |
+| `inputs_not_opened` | a sequencer | A quorum sealed them and too few members opened them in 20 rounds. Those orders and envelopes are in no batch, and their owners are told to send them anew. Look at what the members refuse |
 | `hand_over` | a member | It could not sign the next committee's entry. Nothing settles after this epoch until a quorum has |
 | `epoch_over` | a member | It has handed over, and its secrets are gone. This is as it should be |
 | `producer` | a producer | A slot it won made no block, or a tick failed |

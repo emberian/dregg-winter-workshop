@@ -77,6 +77,7 @@ pub(super) struct Seat {
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
     flow: Option<FlowSeatSecret>,
+    flow_file: Option<PathBuf>,
     /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
     qax: Option<SeatQAxSigner>,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
@@ -167,7 +168,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -189,16 +190,19 @@ impl Seat {
             if let Some(t) = &c.tickets {
                 seat.tickets = Some(Keys::open(t, &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?);
             }
-            // It is for the first epoch, as they are, and beside that epoch's secret.
-            if let (Some(f), Some(key)) = (&cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref())) {
-                seat.flow = Some(read_flow(f, index, key)?);
-            }
             if let Some(q) = &c.qax {
                 let candidate = SeatQAxSigner::from_seed(q.params, q.kinds, index, &load_secret_32(&seat.first_secret)?);
                 if q.pubkeys.get(index as usize) == Some(&candidate.pubkey) {
                     seat.qax = Some(candidate);
                 }
             }
+        }
+        // Orders are encrypted to the manifest's key in every epoch, so whoever has a share of it keeps that when the first epoch's secret is gone, and has it again when it starts.
+        if let (true, Some(f), Some(key)) = (first, &cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()))
+            && (seat.first_secret.exists() || f.exists())
+        {
+            seat.flow = Some(read_flow(f, index, key)?);
+            seat.flow_file = Some(f.clone());
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
         slots.iter_mut().take(said.committee_floor.1 as usize).for_each(Vec::clear);
@@ -345,6 +349,9 @@ impl Seat {
         }
         for epoch in self.forgot..=now.epoch + 1 {
             forget(&self.secret_of(c, epoch)).map_err(|e| format!("the secret of epoch {epoch}: {e}"))?;
+        }
+        if let Some(f) = self.flow_file.take() {
+            forget(&f).map_err(|e| format!("the share of the flow key: {e}"))?;
         }
         self.over = true;
         Ok(vec![super::alert("epoch_over", format!("another committee has the vault from epoch {}: this member's secrets are gone", next.epoch))])

@@ -65,7 +65,7 @@ Where `/network` has `flow`, `POST /swap` takes an order that a private note pay
 | `keeperCap` | What settles the order (`KeeperFillCap`): its side, its lots, its limit and who is paid. **The sequencer reads it**, and refuses an order without it |
 
 * **The prices.** `flow` has `base`, `step` and `size`. Tick `t`, from 0 to 127, is `base + step * t` lamports for a grain of `size` units of the token, and a lot is 256 grains. The escrow holds what all the lots cost at your limit.
-* **The answer.** `{"waits": true}` until there is a second order. When the batch clears, `money` and `goods` are the two notes that you were paid, with `clearing_tick`, `price` and `size`. `{"waits": false, "met": false}` says that the sum was opened and no price served both sides: offer it anew. No order is in two sums, and its note is not spent.
+* **The answer.** `{"waits": true}` until there is a second order. When the batch clears, `money` and `goods` are the two notes that you were paid, with `clearing_tick`, `price` and `size`. `{"waits": false, "met": false}` says that the sum was opened and no price served both sides: offer it anew. No order is in two sums, and its note is not spent. The same holds for an order that waited and has `shut` in the `window` of `GET /state`: the committee sealed a sum with it and too few members opened that in time.
 * **One limit.** The ciphertext can hold a step at each price. The capability has one side, one size and one limit, so that is what an order is.
 
 `solana-squared journey` sends two that cross and checks what they were paid. Its `build_flow_order` in `panzk/crates/solana-squared-node/src/journey.rs` makes each field. The request `submitFlowOrder` is the wallet's name for it in work that is not on `main` yet.
@@ -78,7 +78,7 @@ Where `/network` has `tickets`, whatever you would post to `/submit` or as an `o
 2. Check the digest of its `slab` against `tickets` in `/network`, and each key against its member's root (`verify_all_ticket_columns`).
 3. Seal the action's JSON as `/submit` takes it (`seal_single_use_ticket`). An act for `/market` is `{"kind": "market", "act": {"act": "order", …}}` there. Post `{"kind": "sealed_gg_envelope", "envelope_wire_hex": …}` to `/submit`.
 
-The answer comes when the batch is certified. An envelope that the batch left out is never opened, so take another ticket and send again. A private order goes to `/swap` and not into an envelope. On a network that settles by proof an envelope holds only what such a network takes without one.
+The answer comes when the batch is certified. An envelope that the batch left out is never opened, so take another ticket and send again. When a member's key of the ticket is missing at the sequencer, the envelope is in no batch until that comes, and after a minute you are told; that ticket is still good. A private order goes to `/swap` and not into an envelope. On a network that settles by proof an envelope holds only what such a network takes without one.
 
 ## Limits
 

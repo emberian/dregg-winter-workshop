@@ -158,6 +158,10 @@ pub enum WalRecord {
     FlowOrdersOpened {
         orders: Vec<[u8; 32]>,
     },
+    /// A sequencer's: an order of a flow curve that it proposes a batch with, as JSON, with what pays it, which no batch has.
+    FlowOrderTaken {
+        order: Vec<u8>,
+    },
 }
 
 /// Tickets as runs.
@@ -366,6 +370,10 @@ impl WalRecord {
                 out.push(15);
                 put_bytes(&mut out, orders.as_flattened());
             }
+            WalRecord::FlowOrderTaken { order } => {
+                out.push(16);
+                put_bytes(&mut out, order);
+            }
         }
         out
     }
@@ -475,6 +483,7 @@ impl WalRecord {
                 WalRecord::GgmTicketsUsed { runs: all.iter().map(|r| (word(r, 0), word(r, 4), word(r, 8))).collect() }
             }
             15 => WalRecord::FlowOrdersOpened { orders: take_hashes(&mut b)? },
+            16 => WalRecord::FlowOrderTaken { order: take_vec(&mut b)? },
             _ => return None,
         };
         b.is_empty().then_some(rec)
@@ -553,6 +562,8 @@ pub struct ReplayState {
     pub ggm_used: BTreeSet<(u32, u32)>,
     /// Every order of a flow curve that was in a sum this node gave a share of, by its escrow note. A floor takes none of them away: two sums that differ in one order say what it is.
     pub flow_opened: BTreeSet<[u8; 32]>,
+    /// The orders of a flow curve that a sequencer proposed batches with.
+    pub flow_taken: Vec<Vec<u8>>,
     /// Where a sequencer's ledger is: the state that is in a file, with what is beside it, and the steps since by their batches.
     pub base: Option<(u64, Whole, Vec<u8>)>,
     pub steps: BTreeMap<u64, Step>,
@@ -653,6 +664,7 @@ impl ReplayState {
             }
             WalRecord::GgmTicketsUsed { runs } => self.ggm_used.extend(runs.iter().flat_map(|&(slab, first, last)| (first..=last).map(move |j| (slab, j)))),
             WalRecord::FlowOrdersOpened { orders } => self.flow_opened.extend(orders),
+            WalRecord::FlowOrderTaken { order } => self.flow_taken.push(order.clone()),
         }
     }
 }
@@ -1110,6 +1122,7 @@ mod tests {
             WalRecord::WitnessAnchorSeal { log_seq: 65, inputs_root: [0x21; 32], zoda_da_root: [0x22; 32], vote_wire: vec![0x31; 68] },
             WalRecord::FlowShareRelease { log_seq: 65, venue_id: [0x41; 32], batch_digest: [0x42; 32], orders: vec![[0x44; 32], [0x45; 32]], share_wire: vec![0x43; 128] },
             WalRecord::FlowOrdersOpened { orders: vec![[0x46; 32]] },
+            WalRecord::FlowOrderTaken { order: vec![0x47; 77] },
             WalRecord::GgmTicketRelease { log_seq: 65, batch_digest: [0x51; 32], tickets: vec![(0, 7), (3, u32::MAX)], tickets_wire: vec![0x52; 96] },
             WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
         ]
