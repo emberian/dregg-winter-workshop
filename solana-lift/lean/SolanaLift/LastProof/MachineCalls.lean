@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.LastProof.MultiCall
 import SolanaLift.LastProof.CallReturn
 
@@ -128,6 +129,60 @@ theorem Runs.emitted {xs : List (List Step × Nat)} {σ : VSt} {i : Nat} {prior 
 def Recorded (a : Image p cap) (calls : List (Call a.out)) (I state : Bytes) (base : UInt64) : Prop :=
   Runs a I state base calls (pieces p cap) (initV I) 0 (fun _ u => u.mem.byte = I)
 
+/-- Recover an image from a bounded input segment and unchanged backing
+memory. Only complete words are loaded. The trailing bytes never require a
+read past the end of the input, including when there is no complete word. -/
+private theorem input_of_words {M N : Bytes} {start n : Nat}
+    (words : ∀ q : Nat, q < n / 8 →
+      get64 M (adr (start + 8*q)) = get64 N (adr (start + 8*q)))
+    (tail : ∀ k : Nat, k < n % 8 →
+      M (adr (start + 8*(n/8) + k)) = N (adr (start + 8*(n/8) + k)))
+    (back : ∀ b : UInt64, b.toNat < start ∨ start + n ≤ b.toNat → M b = N b) : M = N := by
+  funext b
+  by_cases outside : b.toNat < start ∨ start + n ≤ b.toNat
+  · exact back b outside
+  let q := (b.toNat - start) / 8
+  let k := (b.toNat - start) % 8
+  have hk : k < 8 := Nat.mod_lt _ (by decide)
+  have address : start + 8*q + k = b.toNat := by unfold q k; omega
+  have at_ : adr (start + 8*q + k) = b := by rw [address]; exact UInt64.ofNat_toNat
+  by_cases full : q < n / 8
+  · have e := congrArg (fun v : UInt64 => (v >>> UInt64.ofNat (8*k)).toUInt8) (words q full)
+    simpa only [byte_of_get64 _ _ hk, ← UInt64.ofNat_add, at_] using e
+  · have last : q = n / 8 := by omega
+    rw [last] at at_
+    rw [← at_]
+    exact tail k (by omega)
+
+/-- Check the finite statement and proof in the first selected body, with
+the actual complete-word count and any remaining bytes. The backing-memory
+premise applies only outside that segment. Continuations retain the separate
+saved-account and restored-prefix obligations of `Runs.more`. -/
+theorem recorded_of_words (fits : statementAt + (statementBytes + p.bytes) ≤ 2^64)
+    (h : Runs a I state base calls (pieces p cap) (initV I) 0 (fun _ u =>
+      (∀ q : Nat, q < (statementBytes + p.bytes) / 8 →
+        get64 u.mem.byte (adr (statementAt + 8*q)) = get64 I (adr (statementAt + 8*q))) ∧
+      (∀ k : Nat, k < (statementBytes + p.bytes) % 8 →
+        u.mem.byte (adr (statementAt + 8*((statementBytes + p.bytes)/8) + k)) =
+          I (adr (statementAt + 8*((statementBytes + p.bytes)/8) + k))) ∧
+      ∀ b : UInt64, b.toNat < statementAt ∨ statementAt + (statementBytes + p.bytes) ≤ b.toNat → u.mem.byte b = I b)) :
+    Recorded a calls I state base ∧ ∀ j : Nat, j < statementBytes + p.bytes →
+      (adr (statementAt + j)).toNat = statementAt + j := by
+  refine ⟨?_, fun j hj => toNat_adr (by omega)⟩
+  unfold Recorded
+  generalize pieces p cap = xs at h ⊢
+  cases h with
+  | finish req out layout obs =>
+    refine .finish req out layout ?_
+    intro s u v t visit
+    obtain ⟨called, ⟨words, tail, back⟩, rest⟩ := obs s u v t visit
+    exact ⟨called, input_of_words words tail back, rest⟩
+  | more req writeFits readFits obs later =>
+    refine .more req writeFits readFits ?_ later
+    intro s u v t visit
+    obtain ⟨called, ⟨words, tail, back⟩, rest⟩ := obs s u v t visit
+    exact ⟨called, input_of_words words tail back, rest⟩
+
 theorem Recorded.receipt (h : Recorded a calls I state base) : Receipt p cap I state base :=
   ⟨a.plan, Runs.emitted h⟩
 
@@ -147,6 +202,20 @@ theorem Recorded.checked (h : Recorded a calls I state base) :
       get64 state (base + adr (saidAt + 8*j)) = get64 I (adr (statementAt + 8*j)) :=
   h.receipt.checked
 
+/-- The same machine trace supplies the complete receipt, its exact number
+of calls and the actual state-account status and statement words. -/
+theorem Recorded.complete (h : Recorded a calls I state base) :
+    Completed p cap I ∧ calls.length = p.cuts.length + 1 ∧ get64 state base = 2 ∧
+      ∀ j, j < statementWords → get64 state (base + adr (saidAt + 8*j)) = get64 I (adr (statementAt + 8*j)) :=
+  ⟨⟨state, base, h.receipt⟩, h.count, h.checked⟩
+
+/-- Copying another statement's output word into the state account is detectable. -/
+#tooth wrong_receipt_word : ∀ j, j < statementWords →
+    get64 state (base + adr (saidAt + 8*j)) ≠ get64 I (adr (statementAt + 8*j)) →
+    ¬ Recorded a calls I state base := by
+  intro j hj different h
+  exact different (h.complete.2.2.2 j hj)
+
 attribute [local irreducible] runV mainSteps
 
 theorem Recorded.facts (h : Recorded a calls I state base)
@@ -154,12 +223,13 @@ theorem Recorded.facts (h : Recorded a calls I state base)
     (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok) :
     (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts :=
   by
-    have done : Completed p cap I := ⟨state, base, h.receipt⟩
+    have done := h.complete.1
     have hf := done.facts
     generalize mainSteps p cap false = steps at hf ok ⊢
     generalize (verifier p cap).functions = fs at K hf
     exact hf K ok
 
-#assert_std_axioms visit same_accounts Runs.emitted Recorded.receipt Recorded.count Recorded.checked Recorded.facts
+#assert_std_axioms visit same_accounts Runs.emitted recorded_of_words Recorded.receipt Recorded.count
+  Recorded.checked Recorded.complete wrong_receipt_word Recorded.facts
 end MachineCalls
 end SolanaLift.LastProof
