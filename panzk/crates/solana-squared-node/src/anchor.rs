@@ -1650,7 +1650,8 @@ mod tests {
 
         let seal_a = AnchorSeal {
             vault: [0xaa; 32],
-            log_seq: 11,
+            // The fixture's keys have a tree of 16 leaves, two for each number.
+            log_seq: 5,
             inputs_root: [0x51; 32],
             zoda_da_root: [0x52; 32],
         };
@@ -1693,7 +1694,7 @@ mod tests {
         let frame = chain.into_root_public_frame(&[1; 32], &[2; 32], &[3; 32], 0, 0, &roster.roster_or_qax_root());
         assert_eq!(words4_to_bytes32(&frame.roster_or_qax_root), roster.roster_or_qax_root());
 
-        // Dishonest seat 200 double-seals at log_seq 11 -> DoubleQAxSeal extracted & verified.
+        // Dishonest seat 200 double-seals at that number -> DoubleQAxSeal extracted & verified.
         let leaf = params.leaf_of(seal_a.log_seq, u64::from(QAX_ANCHOR_KIND));
         let root200 = &signers[200].pubkey[params.n..];
         let path200 = qax::KeyPair::path_of(&signers[200].tree, leaf);
