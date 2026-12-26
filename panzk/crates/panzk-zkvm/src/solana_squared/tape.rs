@@ -145,11 +145,23 @@ impl Tape {
 
     /// `turboShake1BlockW`: the state after `tag` and `words` are absorbed, and after each round.
     pub fn sponge(&mut self, tag: &[u8], words: &[u64]) -> [u64; 4] {
-        let mut block = tag.to_vec();
-        block.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-        assert!(block.len() <= 135, "one block");
-        block.push(0x1f);
-        block.resize(200, 0);
+        self.sponge_parts(tag, &[words])
+    }
+
+    /// Absorb the little-endian words in order, even when the tag ends mid-word.
+    pub fn sponge_parts(&mut self, tag: &[u8], parts: &[&[u64]]) -> [u64; 4] {
+        let mut block = [0u8; 200];
+        let mut at = tag.len();
+        assert!(at <= 135, "one block");
+        block[..at].copy_from_slice(tag);
+        for &part in parts {
+            assert!(part.len() <= (135 - at) / 8, "one block");
+            for word in part {
+                block[at..at + 8].copy_from_slice(&word.to_le_bytes());
+                at += 8;
+            }
+        }
+        block[at] = 0x1f;
         block[135] ^= 0x80;
         let mut st: State = std::array::from_fn(|i| u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().expect("8 bytes")));
         self.words(st);

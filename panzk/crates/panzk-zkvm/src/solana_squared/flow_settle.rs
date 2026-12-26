@@ -95,7 +95,8 @@ impl SelfTerms {
             return None;
         }
         let c = &self.clear;
-        let mut p: Vec<u64> = [&self.venue, &self.money, &self.goods].into_iter().flat_map(words).collect();
+        let mut p = Vec::with_capacity(29);
+        p.extend([&self.venue, &self.money, &self.goods].into_iter().flat_map(words));
         p.extend([c.tick.into(), c.price, c.size, c.k_buy, c.k_sell]);
         p.extend(settled.iter().flat_map(words));
         Some(p)
@@ -133,9 +134,8 @@ impl SelfTerms {
     fn witness(&self, cap: &KeeperFillCap, paid: &KeeperMint, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
         let fill = cap.fill(&self.clear)?.0;
         let (into, out) = if cap.spec.side == FlowSide::Sell { (0, fill) } else { (fill, 0) };
-        let mut t = Tape(public.to_vec());
         // Private `(into, out)` allocated at the end of `allocSelf`.
-        t.words([into, out]);
+        let mut t = settlement_tape(public, &[into, out], 1);
         body_witness(self.venue, self.money, self.goods, &self.clear, into, out, core::slice::from_ref(cap), core::slice::from_ref(paid), 1, &mut t)?;
         Some(Zeroizing::new(t.0))
     }
@@ -188,7 +188,8 @@ impl Terms {
             return None;
         }
         let c = &self.clear;
-        let mut p: Vec<u64> = [&self.venue, &self.money, &self.goods].into_iter().flat_map(words).collect();
+        let mut p = Vec::with_capacity(19 + 12 * SIZES[at]);
+        p.extend([&self.venue, &self.money, &self.goods].into_iter().flat_map(words));
         p.extend([c.tick.into(), c.price, c.size, c.k_buy, c.k_sell, self.into, self.out]);
         p.extend(orders.iter().flatten().flat_map(words));
         p.resize(p.len() + 12 * (SIZES[at] - orders.len()), 0);
@@ -254,10 +255,20 @@ impl Terms {
 
     /// The words that Lean `settleM` allocates.
     fn witness(&self, caps: &[KeeperFillCap], paid: &[KeeperMint], size: usize, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
-        let mut t = Tape(public.to_vec());
+        let mut t = settlement_tape(public, &[], size);
         body_witness(self.venue, self.money, self.goods, &self.clear, self.into, self.out, caps, paid, size, &mut t)?;
         Some(Zeroizing::new(t.0))
     }
+}
+
+/// Reserve the entire unpruned tape before writing any private words.
+fn settlement_tape(public: &[u64], private: &[u64], size: usize) -> Tape {
+    // asksM, order fields, arithmetic and selects, five 13-state sponges, running sums.
+    const SLOT: usize = 19 + 21 + 10 + 5 * 13 * 25 + 4;
+    let mut t = Tape(Vec::with_capacity(public.len() + private.len() + 7 + size * SLOT + 1));
+    t.0.extend_from_slice(public);
+    t.0.extend_from_slice(private);
+    t
 }
 
 /// The words that Lean `FlowKeeperSettle.bodyM` allocates for `size` slots, appended to `t`.
@@ -318,11 +329,11 @@ fn body_witness(
             return None;
         }
         let asset = t.select(sell, goods, money);
-        let terms = t.sponge(TERMS_TAG, &[&to_money[..], &to_goods, &salt_out, &[mask(sell), limit, qty]].concat());
-        let tag = t.sponge(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue[..], &terms, &[collateral]].concat());
-        t.sponge(NOTE_TAG, &[&asset[..], &[amount], &owner, &tag, &salt_in].concat());
-        t.sponge(NOTE_TAG, &[&money[..], &[m], &to_money, &none, &salt_out].concat());
-        t.sponge(NOTE_TAG, &[&goods[..], &[g], &to_goods, &none, &salt_out].concat());
+        let terms = t.sponge_parts(TERMS_TAG, &[&to_money, &to_goods, &salt_out, &[mask(sell), limit, qty]]);
+        let tag = t.sponge_parts(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue, &terms, &[collateral]]);
+        t.sponge_parts(NOTE_TAG, &[&asset, &[amount], &owner, &tag, &salt_in]);
+        t.sponge_parts(NOTE_TAG, &[&money, &[m], &to_money, &none, &salt_out]);
+        t.sponge_parts(NOTE_TAG, &[&goods, &[g], &to_goods, &none, &salt_out]);
         let [b] = t.select(sell, [0], [fill]);
         let [o] = t.select(sell, [fill], [0]);
         bought = t.add(bought, b)?;
@@ -353,6 +364,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn segmented_sponge_matches_the_full_one_block_trace() {
+        use dsig_field::keccak::{RC12, State, round, turboshake256};
+        let check = |tag: &[u8], parts: &[&[u64]]| {
+            let mut block = tag.to_vec();
+            block.extend(parts.concat().iter().flat_map(|w| w.to_le_bytes()));
+            let mut digest = [0; 32];
+            turboshake256(&block, 0x1f, &mut digest);
+            block.push(0x1f);
+            block.resize(200, 0);
+            block[135] ^= 0x80;
+            let mut st: State = std::array::from_fn(|i| u64::from_le_bytes(block[8 * i..8 * i + 8].try_into().unwrap()));
+            let mut tape = Tape(Vec::with_capacity(13 * 25));
+            assert_eq!(tape.sponge_parts(tag, parts), words(&digest));
+            assert_eq!(&tape.0[..25], &st);
+            for (i, rc) in RC12.into_iter().enumerate() {
+                round(&mut st, rc);
+                assert_eq!(&tape.0[25 * (i + 1)..25 * (i + 2)], &st);
+            }
+        };
+        let w: [u64; 16] = std::array::from_fn(|i| 0xfedc_ba98_7654_3210 ^ i as u64);
+        check(TERMS_TAG, &[&w[..4], &w[4..8], &w[8..11], &w[11..14]]);
+        check(FLOW_ESCROW_APP_TAG_DOMAIN, &[&w[..4], &w[4..8], &w[8..9]]);
+        check(NOTE_TAG, &[&w[..4], &w[4..5], &w[5..9], &w[9..13], &w[13..]]);
+        for n in 0..=135 {
+            check(&NOTE_TAG[..n % 8], &[&[], &w[..n / 8], &[]]);
+        }
+    }
+
     /// Buyers of 1 lot at 70, 2 at 60 and 1 at 40, sellers of 2 at 50: at 60 the second buyer has half of what it asked for.
     fn batch() -> (Terms, Vec<KeeperFillCap>) {
         let caps = vec![cap(FlowSide::Buy, 1, 70, 1), cap(FlowSide::Buy, 2, 60, 2), cap(FlowSide::Sell, 2, 50, 3), cap(FlowSide::Buy, 1, 40, 4)];
@@ -373,7 +413,9 @@ mod tests {
             public.resize(19 + 12 * size, 0);
             let key = &keys()[at];
             let of = |w: &[u64]| key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>();
-            let w = of(&terms.witness(&caps, &paid, size, &public).unwrap());
+            let full = terms.witness(&caps, &paid, size, &public).unwrap();
+            assert_eq!(full.len(), full.capacity());
+            let w = of(&full);
             assert!(key.circuit.lean_check(&public, &w), "{size}");
             // The first buyer's money note is said to be of the second's: another commitment than the witness has.
             let mut stolen = public.clone();
@@ -437,6 +479,7 @@ mod tests {
             let public = st.public_words(&settled).unwrap();
             assert_eq!(public.len(), 29);
             let full = st.witness(c, &paid, &public).unwrap();
+            assert_eq!(full.len(), full.capacity());
             let w: Vec<u64> = key.kept.iter().map(|k| full[*k]).collect();
             assert!(key.circuit.lean_check(&public, &w));
             // Tampering with the money note commitment fails the Lean check.

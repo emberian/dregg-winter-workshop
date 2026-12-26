@@ -16,7 +16,7 @@
 //! It needs hashes alone, so the browser wallet includes this file.
 
 use dreggference_wire::pool5::DrgPool5Note;
-use dsig_field::keccak::turboshake256;
+use dsig_field::keccak::TurboShake256;
 use zeroize::Zeroize;
 
 use super::flow_curve::{AggregateExcessDemand, FLOW_MAX_AGGREGATE_LOTS, FLOW_TICKS, FlowError, FlowOrderSpec, FlowSide, flow_escrow_app_tag};
@@ -41,8 +41,10 @@ pub struct FlowPayee {
 pub fn flow_terms(spec: &FlowOrderSpec, to: &FlowPayee) -> Hash {
     let mask = if spec.side == FlowSide::Sell { u64::MAX } else { 0 };
     let mut out = [0; 32];
-    let words = [mask, u64::from(spec.limit_tick), spec.lot_qty].map(u64::to_le_bytes);
-    turboshake256(&[&TERMS_TAG[..], &to.money_owner, &to.goods_owner, &to.salt, words.as_flattened()].concat(), 0x1f, &mut out);
+    let mut hash = TurboShake256::new(0x1f);
+    hash.absorb(TERMS_TAG).absorb(&to.money_owner).absorb(&to.goods_owner).absorb(&to.salt);
+    hash.absorb_u64(mask).absorb_u64(spec.limit_tick.into()).absorb_u64(spec.lot_qty);
+    hash.squeeze(&mut out);
     out
 }
 
@@ -271,6 +273,11 @@ impl KeeperFillCap {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(Self::WIRE_BYTES);
+        self.append_to(&mut b);
+        b
+    }
+
+    fn append_to(&self, b: &mut Vec<u8>) {
         b.extend(CAP_MAGIC);
         b.extend(self.venue_id);
         b.extend([self.spec.side as u8, self.spec.limit_tick]);
@@ -280,7 +287,6 @@ impl KeeperFillCap {
         b.extend(self.to.money_owner);
         b.extend(self.to.goods_owner);
         b.extend(self.to.salt);
-        b
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, FlowError> {
@@ -318,18 +324,27 @@ pub const FLOW_ADMIT_SPEND_JOB: &[u8; 8] = b"SSQFLOW2";
 pub const FLOW_SELF_SETTLE_JOB: &[u8; 8] = b"SSQSELF1";
 
 impl KeeperFillCap {
-    pub fn spend_job(&self, until: u64, enc_seed: &[u8; 32], epoch_key: &[u8], inner: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    /// Both spend frames end with the capability and two length-prefixed byte strings.
+    fn spend_frame(&self, header: &[&[u8]], epoch_key: &[u8], inner: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let key_len = u32::try_from(epoch_key.len()).ok()?;
+        let inner_len = u32::try_from(inner.len()).ok()?;
+        let fixed = header.iter().map(|p| p.len()).sum::<usize>() + Self::WIRE_BYTES + 2 * 4;
+        let len = fixed.checked_add(epoch_key.len())?.checked_add(inner.len())?;
         let mut out = zeroize::Zeroizing::new(Vec::new());
-        out.extend(FLOW_SPEND_JOB);
-        out.extend(until.to_le_bytes());
-        out.extend(enc_seed);
-        let cap = zeroize::Zeroizing::new(self.to_bytes());
-        out.extend_from_slice(&cap);
-        out.extend(u32::try_from(epoch_key.len()).ok()?.to_le_bytes());
-        out.extend(epoch_key);
-        out.extend(u32::try_from(inner.len()).ok()?.to_le_bytes());
-        out.extend(inner);
+        out.try_reserve_exact(len).ok()?;
+        for part in header {
+            out.extend_from_slice(part);
+        }
+        self.append_to(&mut out);
+        out.extend(key_len.to_le_bytes());
+        out.extend_from_slice(epoch_key);
+        out.extend(inner_len.to_le_bytes());
+        out.extend_from_slice(inner);
         Some(out)
+    }
+
+    pub fn spend_job(&self, until: u64, enc_seed: &[u8; 32], epoch_key: &[u8], inner: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.spend_frame(&[FLOW_SPEND_JOB, &until.to_le_bytes(), enc_seed], epoch_key, inner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -344,19 +359,8 @@ impl KeeperFillCap {
         epoch_key: &[u8],
         inner: &[u8],
     ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        let mut out = zeroize::Zeroizing::new(Vec::new());
-        out.extend(FLOW_ADMIT_SPEND_JOB);
-        out.extend(money);
-        out.extend(goods);
-        [ladder.base, ladder.step, ladder.size, most, until].iter().for_each(|w| out.extend(w.to_le_bytes()));
-        out.extend(enc_seed);
-        let cap = zeroize::Zeroizing::new(self.to_bytes());
-        out.extend_from_slice(&cap);
-        out.extend(u32::try_from(epoch_key.len()).ok()?.to_le_bytes());
-        out.extend(epoch_key);
-        out.extend(u32::try_from(inner.len()).ok()?.to_le_bytes());
-        out.extend(inner);
-        Some(out)
+        let params = [ladder.base, ladder.step, ladder.size, most, until].map(u64::to_le_bytes);
+        self.spend_frame(&[FLOW_ADMIT_SPEND_JOB, &money, &goods, params.as_flattened(), enc_seed], epoch_key, inner)
     }
 
     pub fn self_settle_job(
@@ -376,8 +380,7 @@ impl KeeperFillCap {
         out.extend(money);
         out.extend(goods);
         out.extend(clear.to_bytes());
-        let cap = zeroize::Zeroizing::new(self.to_bytes());
-        out.extend_from_slice(&cap);
+        self.append_to(&mut out);
         out
     }
 }
@@ -458,6 +461,34 @@ mod tests {
             }
         }
         assert!(part > 50 && none > 50, "{part} {none}");
+    }
+
+    #[test]
+    fn keeper_jobs_match_the_wire_and_fill_their_reservation() {
+        let c = cap(FlowSide::Sell, 7, 64, 3, 1);
+        let seed = [5; 32];
+        let key = vec![6; 102_732];
+        let cap_bytes = c.to_bytes();
+        let check = |job: &[u8], capacity: usize, parts: &[&[u8]]| {
+            assert_eq!(job, parts.concat());
+            assert_eq!(job.len(), capacity);
+        };
+        for n in [0, 1, 2_048, 65_536] {
+            let inner = vec![7; n];
+            let mut tail = cap_bytes.clone();
+            for part in [&key, &inner] {
+                tail.extend((part.len() as u32).to_le_bytes());
+                tail.extend_from_slice(part);
+            }
+            let job = c.spend_job(123, &seed, &key, &inner).unwrap();
+            check(&job, job.capacity(), &[b"SSQFLOW1", &123u64.to_le_bytes(), &seed, &tail]);
+            let job = c.admit_spend_job(MONEY, GOODS, LADDER, 99, 123, &seed, &key, &inner).unwrap();
+            let fields = [3, 2, 5, 99, 123].map(u64::to_le_bytes);
+            check(&job, job.capacity(), &[b"SSQFLOW2", &MONEY, &GOODS, fields.as_flattened(), &seed, &tail]);
+        }
+        let clear = FlowClear::new(&LADDER, 60, 128, GRAINS).unwrap();
+        let job = c.self_settle_job(2, &seed, &[9; 32], &MONEY, &GOODS, &clear);
+        check(&job, job.capacity(), &[b"SSQSELF1", &[2], &seed, &[9; 32], &MONEY, &GOODS, &clear.to_bytes(), &cap_bytes]);
     }
 
     #[test]
