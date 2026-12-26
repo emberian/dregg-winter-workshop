@@ -111,6 +111,9 @@ pub struct Plan {
     pub kind: Kind,
     #[serde(default)]
     pub settled_by: SettledBy,
+    /// Fund the demo books at creation. Configure their directory and check settlement before reporting ready.
+    #[serde(default)]
+    pub rich: bool,
     /// The longest that any process of it runs, whatever happens to this command.
     pub hours: u32,
     /// The nodes have the ports from here on, as `keygen` gives them, and what is beside them those from 200 later on.
@@ -298,6 +301,9 @@ impl Plan {
             return Err("two machines of one name, or one directory twice".into());
         }
         let chain = self.machine(&self.solana.machine)?;
+        if self.rich && self.on("front").is_none() {
+            return Err("a rich rehearsal needs a front for its gateway checks".into());
+        }
         if self.solana.custody && self.settled_by != SettledBy::Proof {
             return Err("solana.custody requires settlement by proof".into());
         }
@@ -387,6 +393,7 @@ impl Plan {
             max_seqs: self.max_seqs,
             first_epoch: self.producers.is_empty().then_some(self.first_epoch.min(self.max_seqs)),
             custody: self.solana.custody,
+            agent_lamports: if self.rich { crate::agent::DESK_LAMPORTS } else { 0 },
             program_id: Some(at.vault),
             exit_verifier: Some(at.verifier),
             slot_len: self.slot_len.unwrap_or(if self.producers.is_empty() { made.slot_len } else { 1 }),
@@ -665,7 +672,10 @@ fn up(p: &Plan) -> Result<Net, String> {
     let (deployer, vault, verifier) = (keys.join("deployer.json"), keys.join("vault.json"), keys.join("verifier.json"));
     let mint = Pubkey::new_from_array(solana_key(&deployer)?);
     let programs = Programs { vault: solana_key(&vault)?, verifier: solana_key(&verifier)? };
-    let made = steps.step("the network's keys", || generate_cluster_configs(&p.keygen(&net, &programs)?))?;
+    let made = steps.step("the network's keys", || {
+        let o = p.keygen(&net, &programs)?;
+        if p.rich { crate::cli::generate_network(&o, true) } else { generate_cluster_configs(&o) }
+    })?;
     program_keys(&made.manifest, &net, &keys)?;
     let rollout = out.join("rollout");
     let nodes = steps.step("what each machine is sent", || {
@@ -761,6 +771,11 @@ ${{w%%=*}}: $said"; done; [ -z "$bad" ] || {{ echo "not reached or not ready:$ba
             ))
         }))
     })?;
+    if p.rich {
+        let cohort = steps.step("the funded books and the directory on L1", || crate::demo_seed::cohort::seed(&out, 600))?;
+        steps.keep(&serde_json::json!({ "cohort": cohort }))?;
+        println!("cohort    {cohort}");
+    }
     let took = steps.begun.elapsed().as_secs_f64();
     steps.keep(&serde_json::json!({ "up_seconds": took.round(), "nodes": nodes.len(), "vault": made.manifest.vault_address_hex }))?;
     println!("{} nodes on {} machines are ready, {took:.0} s after the first look", nodes.len(), p.machines.len());

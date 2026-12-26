@@ -1,0 +1,31 @@
+# Run from a private directory containing the two .so files and this plan.
+# Create /srv/ssq/one and /srv/ssq/two, or set dir to two existing absolute paths.
+name = "cohort"
+hours = 1
+rich = true
+settled_by = "proof"
+base_port = 26000
+gather_ms = 1000
+first_epoch = 1024
+purse = { burst = 100000, every_ms = 1000, settle_lamports = 1750000 }
+
+[solana]
+machine = "one"
+vault = "solana_squared_sbf.so"
+verifier = "dsig_solana_sbf.so"
+
+[[machine]]
+name = "one"
+addr = "127.0.0.1"
+dir = "/srv/ssq/one"
+disk_gb = 4
+threads = 4
+runs = ["sequencer", "committee-0..2", "prover-0", "light-client", "front", "faucet"]
+
+[[machine]]
+name = "two"
+addr = "127.0.0.2"
+dir = "/srv/ssq/two"
+disk_gb = 4
+threads = 4
+runs = ["committee-3", "watchtower", "follower-0"]

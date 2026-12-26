@@ -402,6 +402,8 @@ pub enum Commands {
     },
     /// Idempotently seed a live network so every visitor surface is populated (demo credential holder, funded keyless SovereignAgent, resting FlowCurve liquidity, and optional bounty offers).
     SeedDemo(crate::demo_seed::SeedDemoArgs),
+    /// Configure the private directory of a rich rehearsal and check the funded books against its L1 vault.
+    CohortSeed(crate::demo_seed::cohort::CohortSeedArgs),
     /// Do what a user does on a network that runs, and check each step: two accounts, a deposit from L1, a payment, and an exit that L1 pays.
     Journey {
         /// Where the two users' keys are kept, under `keys`: the directory `keygen` wrote, or any other.
@@ -912,6 +914,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         },
         Commands::Bootstrap { dir, funder_key, payer_lamports, faucet_lamports } => crate::bootstrap::bootstrap(&dir, &funder_key, payer_lamports, faucet_lamports),
         Commands::SeedDemo(args) => crate::demo_seed::run(&args),
+        Commands::CohortSeed(args) => {
+            println!("{}", crate::demo_seed::cohort::seed(&args.dir, args.timeout_secs)?);
+            Ok(())
+        }
         Commands::Journey { dir, manifest, payer_key, patience_s } => {
             crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s))
         }

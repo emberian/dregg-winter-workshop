@@ -16,6 +16,9 @@
 //!    when contract offers (`offers.json` + `.zolean` certificates) are provided and no open
 //!    funded contract exists yet, creates and funds one idempotently.
 
+#[path = "cohort_seed.rs"]
+pub mod cohort;
+
 #[path = "market_seed.rs"]
 pub(crate) mod market_seed;
 

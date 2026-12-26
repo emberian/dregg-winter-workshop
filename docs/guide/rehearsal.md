@@ -56,6 +56,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `custody` of `[solana]` | false | Use the seven-instruction vault and the verifier of the two circuits named below |
 | `ssh` of a machine | this machine | `<user>@<host>` |
 | `kind` | `one-sequencer` | Or `samasika`, with `producers = [30, 25, 25, 20]`: their stakes. They run as `sequencer`, `producer-1` and so on, each beside its `committee-<i>` |
+| `rich` | false | Fund the demo cohort and verify the public gateway against L1 before returning from `up` |
 | `settled_by` | `proof` | Or `committee` |
 | `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |
 | `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
@@ -69,6 +70,30 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `under`, `threads`, `disk_gb` of a machine | none, all, 40 | What each process is started under, where `{gb}` is 12 for a prover, 16 for the validator, 4 for other nodes and less for what is beside them; threads of each node; and the free disk below which nothing is started |
 
 Files are named from the plan's own directory.
+
+## A funded proof rehearsal
+
+Copy [rich.toml](rich.toml) to a private working directory beside the two programs it names. Set each machine's `dir` to a different existing absolute path. The example runs two groups of nodes on Linux loopback addresses and uses LiteSVM. For a local validator add `tools` under `[solana]` as above. Build the programs and emit the rooms from the same revision as the node.
+
+To include HOOD on Robinhood Chain 4663, export `SSQ_ROBINHOOD_EQUITY_ORACLE` and `SSQ_ROBINHOOD_EQUITY_SLOT` with the verified price contract address and storage slot, respectively 20 and 32 bytes in hex. Without them the plan omits HOOD. A single value is an error. The ETH/USD, SOL/USD and Base 8453 markets use the demo checkpoints. An operator still needs to relay observations for external outcomes to resolve.
+
+```sh
+solana-squared rehearse up --plan rich.toml
+```
+
+The plan commits accounts at genesis and deposits the cash through the L1 vault. It seeds the Q62 scoring dealers, including a spline density, a dark ladder, a multi-asset agent, a reducible SLBC/SLRN kernel bounty and a venue with 64 LP shares. Test DREGG covering the gauge is set aside at an address without a signing key. It gives no voting stake and cannot be withdrawn. The combinatorial book opens with indicative bids and asks. These use public sample openings and reserve no spendable notes.
+
+The operator signs the directory setup once. The three shares of its two-of-three committee are in `cohort/net/keys/directory/{0,1,2}/names-v2`. This rehearsal keeps them together. It does not start three independent responder services. Keep each responder's ticket log with its share. A disposable wallet checks PQTR16 guardian recovery locally. No participant wallet is enrolled by the operator.
+
+Before reporting success, the command checks the public front's `/state`, `/markets`, `/markets/quote`, `/bounties` and `/names`. It checks the directory's 397-byte v3 preimage, opens the accounts under the settled L1 state, and records the vault address, sequence, consumed deposits and state commitment in `steps.jsonl`. To retry after starting the nodes, or to verify the same fresh cohort again, run
+
+```sh
+solana-squared cohort-seed --dir cohort
+```
+
+This command reads the existing manifest and keys. It cannot add genesis accounts to an older network. It never deposits a second time or replaces a directory. A changed bounty or a missing share fails the check. Run `solana-squared rehearse down --plan rich.toml` to stop the network and remove its keys.
+
+The default vault checks batch proofs itself. With `settled_by = "committee"` the report says `proof_settled: false`. The proof path admits deposits and directory updates. Moving market positions or paying the kernel prize needs committee execution. Agent episodes also need Samasika producers. Custody requires the separate verifier and circuit receipts below.
 
 ## A vault beside a verifier
 
