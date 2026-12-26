@@ -113,20 +113,19 @@ impl Record {
     }
 }
 
+/// The custody leaf of each exit, in order. The ledger debited lamports for every one of them, whatever came along,
+/// so every one has a leaf: a batch with an exit that had none could never settle, and no batch after it.
+/// A call keeps its preimage's digest. An entry given back and an account that leaves are paid as lamports.
 pub fn leaves(exits: &[Exit]) -> Result<Vec<ExitLeaf>, String> {
-    exits
+    Ok(exits
         .iter()
         .map(|x| {
-            let call_hash = match x.kind {
-                ledger_run::VALUE => [0; 32],
-                ledger_run::CALL => ledger_run::bytes(&x.data),
-                _ => return Err("an account crossing is not a custody exit".into()),
-            };
+            let call_hash = if x.kind == ledger_run::CALL { ledger_run::bytes(&x.data) } else { [0; 32] };
             let recipient =
                 if x.recipient == vault::SETTLER && x.kind == ledger_run::VALUE { vault::SETTLER_SENTINEL_V3 } else { x.recipient };
-            Ok(ExitLeaf { mint: [0; 32], amount: x.amount, decimals: 0, recipient, call_hash })
+            ExitLeaf { mint: [0; 32], amount: x.amount, decimals: 0, recipient, call_hash }
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn root(vault: &Address, seq: u64, exits: &[ExitLeaf]) -> Result<Address, String> {
@@ -1165,6 +1164,47 @@ mod tests {
         assert!(!Head { frozen: true, ..expired }.can_self_propose());
         assert!(frame(Head { frozen: true, ..h }, 8, Some(33)).is_err());
         assert!(frame(Head { state: [4; 32], ..h }, 8, Some(33)).is_err());
+    }
+
+    #[test]
+    fn every_exit_of_a_batch_has_a_custody_leaf() {
+        use dsig_solana_wire::ledger_run::Crossing;
+        let (back, to) = ([9; 32], [7; 32]);
+        let given_back = Exit::of(&Crossing::given_back(dsig_solana_wire::claim_run::dg(&back), 1_000, 41));
+        assert_eq!(given_back.kind, ledger_run::BACK);
+        let call = Exit { recipient: to, amount: 5, kind: ledger_run::CALL, data: [1, 2, 3, 4] };
+        let account = Exit { recipient: to, amount: 6, kind: ledger_run::ACCOUNT, data: [5, 6, 7, 8] };
+        let settler = Exit::pay(vault::SETTLER, 3);
+        let l = leaves(&[given_back, call, account, settler, Exit::pay(to, 2)]).unwrap();
+        // What the place of another key sent back is lamports for whom the entry named.
+        assert_eq!(l[0], ExitLeaf { mint: [0; 32], amount: 1_000, decimals: 0, recipient: back, call_hash: [0; 32] });
+        assert_eq!(l[1].call_hash, ledger_run::bytes(&[1, 2, 3, 4]));
+        assert_eq!(l[2], ExitLeaf { mint: [0; 32], amount: 6, decimals: 0, recipient: to, call_hash: [0; 32] });
+        assert_eq!(l[3].recipient, vault::SETTLER_SENTINEL_V3);
+        // The settlement's lamports are the sum over all of them, and the tree has them all.
+        let head = Head {
+            state: [1; 32],
+            committee: [2; 32],
+            epoch_key_hash: [0; 32],
+            epoch: 1,
+            batch: 5,
+            total: 7,
+            tip: [5; 32],
+            consumed: 7,
+            last_ref: 30,
+            last_settle: 54,
+            last_inbox_progress_slot: 35,
+            lag: 5,
+            force: 20,
+            wind: 100,
+            reserve: 1_016,
+            frozen: false,
+            slot: 55,
+        };
+        let f = head.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).unwrap();
+        assert_eq!((f.statement.exits_count, f.statement.exits_sol_total), (5, 1_016));
+        assert_eq!(f.statement.exits_merkle_root, root(&[3; 32], 5, &l).unwrap());
+        assert!(Head { reserve: 1_015, ..head }.frame([3; 32], [4; 32], &l, 7, [0; 32], None, None).is_err());
     }
 
     #[test]
