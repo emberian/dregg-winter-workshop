@@ -8,9 +8,9 @@
 //!
 //! The path is a [`dregg_onion::blind_stream`], one stream a request. Inside it a request is sealed to the node's own key, and the
 //! answer under a key of that request, so the egress relay carries both without reading or changing them. Lengths are filled up to one of
-//! a few sizes ([`filled`]), of which the least holds a trade of notes, a sealed envelope and any look: a relay does not tell one from another by how
-//! long it is. What is left to see is that a wallet talks to an ingress relay, when, and how long the node takes: a trade is answered when its batch is certified, and a
-//! look at once. Who watches both relays can match streams by their times.
+//! a few sizes ([`filled`]). The first request size holds a proved trade of notes, a sealed envelope and a lookup. A relay sees the size class.
+//! The ingress relay sees when the wallet connects and how long the node takes. A trade waits for certification. A lookup can return at once.
+//! Who watches both relays can match streams by their times.
 //!
 //! **Whose relays.** A network says in its manifest which two there are ([`RelayPath`]), and each is vouched for by the key of another seat of the committee, neither of them the
 //! operator's ([`OnionRoute::of`]). So one seat alone has both ends only if it holds another's key. That two seats are two people is as true as it is of the committee.
@@ -64,8 +64,9 @@ const MAGIC: &[u8; 8] = b"SSQONIO1";
 /// Which side a sealed text is of, in the place of [`seal_worker_payload`]'s tick.
 const ASKED: u64 = 0;
 const ANSWERED: u64 = 1;
-/// The least that a text is filled up to. It holds what a trade of notes sends, which is 250 KB: the proof of its spend and its curve, in hex.
-pub(crate) const LEAST: usize = 512 << 10;
+/// The least that a request is filled up to. It holds a private order, which is 1.33 MB: the proofs of its spend and of its admission, in hex. So a look is as long as an order.
+const LEAST_REQUEST: usize = 2 << 20;
+const LEAST_ANSWER: usize = 512 << 10;
 /// Each size has this many times the one before.
 const STEP: usize = 4;
 /// What a text has beside its body: a path of at most 64 KiB, and lengths.
@@ -85,14 +86,14 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The size that a text of `len` bytes is filled up to: [`LEAST`], [`STEP`] times that, and so on, and `most` at last.
-fn filled(len: usize, most: usize) -> usize {
-    std::iter::successors(Some(LEAST), |s| s.checked_mul(STEP)).find(|s| *s >= len).map_or(most, |s| s.min(most)).max(len)
+/// The size that a text of `len` bytes is filled up to: `least`, [`STEP`] times that, and so on, and `most` at last.
+fn filled(len: usize, least: usize, most: usize) -> usize {
+    std::iter::successors(Some(least), |s| s.checked_mul(STEP)).find(|s| *s >= len).map_or(most, |s| s.min(most)).max(len)
 }
 
 /// `head || length (u32) || body`, and zeros up to the size for bodies of at most `most` bytes.
-fn padded(mut head: Vec<u8>, body: &[u8], most: usize) -> Vec<u8> {
-    let len = filled(head.len() + 4 + body.len(), most + BESIDE);
+fn padded(mut head: Vec<u8>, body: &[u8], least: usize, most: usize) -> Vec<u8> {
+    let len = filled(head.len() + 4 + body.len(), least, most + BESIDE);
     head.reserve_exact(len - head.len());
     head.extend_from_slice(&(body.len() as u32).to_le_bytes());
     head.extend_from_slice(body);
@@ -144,7 +145,7 @@ impl OnionRequest {
         head.push(u8::from(self.post));
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(self.target.as_bytes());
-        Ok(padded(head, &self.body, MAX_BODY))
+        Ok(padded(head, &self.body, LEAST_REQUEST, MAX_BODY))
     }
 
     fn decode(plain: &[u8]) -> Option<(u64, Self)> {
@@ -469,7 +470,7 @@ impl Listener {
         let status = answer.status().as_u16();
         let body = answer.into_body().collect().await.ok()?.to_bytes();
         let (status, body) = if body.len() > MAX_ANSWER { (StatusCode::BAD_GATEWAY.as_u16(), Bytes::from_static(b"{\"error\":\"an answer that is too large for the relays\"}")) } else { (status, body) };
-        let sealed = seal_worker_payload(&key, ANSWERED, 0, &padded(status.to_le_bytes().to_vec(), &body, MAX_ANSWER)).ok()?;
+        let sealed = seal_worker_payload(&key, ANSWERED, 0, &padded(status.to_le_bytes().to_vec(), &body, LEAST_ANSWER, MAX_ANSWER)).ok()?;
         let write = async {
             conn.write_all(&(sealed.len() as u32).to_le_bytes()).await?;
             conn.write_all(&sealed).await?;
@@ -563,21 +564,21 @@ mod tests {
     #[test]
     fn a_request_reads_back_and_its_length_says_little() {
         let mut lens = std::collections::BTreeSet::new();
-        // A look, a sealed envelope with what its account signs, and a trade of notes: its spend, and its curve of 17 KB, in hex.
-        for n in [0, 1, 2 * 2_432 + 70_000, 210_000 + 2 * 16_968] {
+        // Include a body larger than the first reply class. The relay test sends a real proved order.
+        for n in [0, 1, 2 * 2_432 + 70_000, LEAST_ANSWER, LEAST_REQUEST - 24] {
             let r = OnionRequest { post: n > 0, target: "/swap?x=1".into(), body: vec![7; n] };
             let plain = r.encode(9).unwrap();
             assert_eq!(OnionRequest::decode(&plain), Some((9, r)));
             assert_eq!(OnionRequest::decode(&plain[..20]), None);
             lens.insert(plain.len());
         }
-        assert_eq!(lens.into_iter().collect::<Vec<_>>(), [LEAST]);
+        assert_eq!(lens.into_iter().collect::<Vec<_>>(), [LEAST_REQUEST]);
         assert!(OnionRequest { post: true, target: "/submit".into(), body: vec![0; MAX_BODY + 1] }.encode(0).is_err());
         let most = OnionRequest { post: true, target: "x".repeat(u16::MAX as usize), body: vec![0; MAX_BODY] }.encode(0).unwrap();
         assert!(most.len() + WORKER_E2E_OVERHEAD <= most_sealed(MAX_BODY));
         // Of all lengths there are a few, and none is longer than what the other side reads.
-        let sizes: std::collections::BTreeSet<_> = (0..=MAX_ANSWER + BESIDE).step_by(99_991).map(|n| filled(n, MAX_ANSWER + BESIDE)).collect();
-        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [LEAST, LEAST << 2, LEAST << 4, LEAST << 6, MAX_ANSWER + BESIDE]);
+        let sizes: std::collections::BTreeSet<_> = (0..=MAX_ANSWER + BESIDE).step_by(99_991).map(|n| filled(n, LEAST_ANSWER, MAX_ANSWER + BESIDE)).collect();
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [LEAST_ANSWER, LEAST_ANSWER << 2, LEAST_ANSWER << 4, LEAST_ANSWER << 6, MAX_ANSWER + BESIDE]);
     }
 
     /// A wallet goes by the network's relays only where two seats vouch for them, neither of them the operator's.

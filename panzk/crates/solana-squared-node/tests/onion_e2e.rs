@@ -10,12 +10,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dregg_onion::blind_stream::BlindRelayHandle;
-use dregg_onion::hornet::WorkerKeypair;
+use dregg_onion::hornet::{SETUP_CAPSULE_LEN, WORKER_E2E_OVERHEAD, WorkerKeypair};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dsig_realcrypto::mlkem_diversified::Wallet;
+use panzk_zkvm::solana_squared::NATIVE;
+use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
+use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
+use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
 use serde_json::{Value, json};
+use solana_squared_node::book::PoolEnv;
 use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
-use solana_squared_node::config::{RoleConfig, write_secret_0600};
+use solana_squared_node::config::{NetworkManifest, RoleConfig, write_secret_0600};
 use solana_squared_node::net::{Daemon, spawn_daemon_with_shutdown};
 use solana_squared_node::onion::{OnionClient, OnionRequest, OnionRoute, load_key, public_hex, run_gateway, spawn_relay};
+
+const REQUEST_HEADER: usize = 8 + SETUP_CAPSULE_LEN + 4;
 
 /// Copies connections to `to`, keeps what goes there, and flips a bit of the last byte while `spoil` is set.
 struct Tap {
@@ -33,7 +43,7 @@ fn tap(to: SocketAddr) -> Tap {
             let (mut from, sent, spoil) = (conn.unwrap(), sent.clone(), spoil.clone());
             std::thread::spawn(move || {
                 // The one request: its head has its length.
-                let mut wire = vec![0u8; 8 + 1144 + 4];
+                let mut wire = vec![0u8; REQUEST_HEADER];
                 from.read_exact(&mut wire).unwrap();
                 let at = wire.len();
                 wire.resize(at + u32::from_le_bytes(wire[at - 4..].try_into().unwrap()) as usize, 0);
@@ -51,6 +61,7 @@ fn tap(to: SocketAddr) -> Tap {
 
 struct Net {
     node: Daemon,
+    manifest: NetworkManifest,
     tap: Tap,
     route: OnionRoute,
     _relays: [BlindRelayHandle; 2],
@@ -68,7 +79,7 @@ async fn net(dir: &Path) -> Net {
         onion_key_file: Some(key_file.clone()),
         ..RoleConfig::load(&made.sequencer).unwrap()
     };
-    let node = spawn_daemon_with_shutdown(cfg, made.manifest).await.unwrap();
+    let node = spawn_daemon_with_shutdown(cfg, made.manifest.clone()).await.unwrap();
     let tap = tap(node.onion_addr.unwrap());
 
     let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -84,7 +95,7 @@ async fn net(dir: &Path) -> Net {
         node_addr: tap.addr.to_string(),
         node_key_hex: public_hex(&load_key(&key_file).unwrap().public),
     };
-    Net { node, tap, route, _relays: [ingress, egress] }
+    Net { node, manifest: made.manifest, tap, route, _relays: [ingress, egress] }
 }
 
 /// The node's answer over plain HTTP.
@@ -101,9 +112,23 @@ fn through(c: &OnionClient, target: &str, body: Option<&Value>) -> Result<(u16, 
     c.call(&req).map(|(status, b)| (status, serde_json::from_slice(&b).unwrap()))
 }
 
-fn shielded_swap() -> Value {
-    let record = json!({ "commitment": "11".repeat(32), "leafIndex": "0", "ciphertext": "22".repeat(64), "body": "33".repeat(64) });
-    json!({ "venueId": "44".repeat(32), "until": "9", "spend": "77".repeat(100), "flowCiphertext": "55".repeat(64), "flowAdmit": "66".repeat(64), "payout": record })
+include!("multi_node/swap.rs");
+
+/// A real order under this network's epoch key, spending a note in a tree the sequencer has never seen.
+/// The sequencer checks the admission proof before it looks up the spend's anchor.
+fn shielded_swap(m: &NetworkManifest) -> Value {
+    let pool = PoolEnv::of(m).unwrap().unwrap();
+    let key = pool.flow_key.as_ref().unwrap();
+    let (side, tick) = (FlowSide::Sell, 50);
+    let lot = pool.ladder.collateral(side, tick).unwrap();
+    let sk = [0x43; 32];
+    let wallet = Wallet::from_seed(&[0x94; 32], &pool5_pk_prf(&sk));
+    let to = wallet.address(&wallet.index(&[1; 8]));
+    let (note, record) = amm::pay_to(&to, pool.amm.asset, 2 * lot, &[0x53; 32]).unwrap();
+    let owned = record.open(&wallet, &sk).unwrap();
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (at, _) = tree.insert(note.commitment()).unwrap();
+    wallet_swap(m, key, &pool.ladder, &wallet, &(at, owned), &tree, side, lot, tick, [2, 3], 9).0
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -119,7 +144,8 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
     tokio::task::spawn_blocking(move || {
         let wallet = OnionClient::new(route.clone()).unwrap();
         // The same answers as of the node itself, for what it shows and for orders its state machine judges.
-        let swap = shielded_swap();
+        let swap = shielded_swap(&net.manifest);
+        println!("{} bytes in a proved /swap request body", swap.to_string().len());
         let quote = json!({ "sell": true, "amount": "1000000" });
         let rpc_health = json!({ "method": "health" });
         let asked: [(&str, Option<&Value>); 7] = [
@@ -156,16 +182,17 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             "without L1 or a certified batch, ledger state queries wait: {quote_refused}"
         );
         let (status, refused) = http(&direct, "/swap", Some(&swap));
-        assert!(status == 400 && !refused["error"].as_str().unwrap().starts_with("the request:"), "the state machine judged it: {refused}");
+        assert_eq!((status, refused), (400, json!({ "error": "a spend under a root the account does not keep" })));
         // Peers' messages have a token, and no way in here.
         assert_eq!(through(&wallet, "/peer", Some(&json!({}))).unwrap().0, 404);
 
         // The egress relay sees one length for all of these, and none of their words.
         let seen = std::mem::take(&mut *sent.lock().unwrap());
         assert_eq!(seen.len(), 18);
+        let proof = swap["flowAdmit"].as_str().unwrap().as_bytes();
         for wire in &seen {
-            assert_eq!(wire.len(), seen[0].len());
-            for word in [&b"swap"[..], b"quote", b"health", b"getBalance", &[b'7'; 16]] {
+            assert_eq!(wire.len(), REQUEST_HEADER + (2 << 20) + WORKER_E2E_OVERHEAD);
+            for word in [&b"swap"[..], b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16]] {
                 assert!(!wire.windows(word.len()).any(|w| w == word));
             }
         }
@@ -181,7 +208,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             conn.read_to_end(&mut b).unwrap();
             b.len()
         };
-        assert_eq!(answer_len(network), 4 + (512 << 10) + 28);
+        assert_eq!(answer_len(network), 4 + (512 << 10) + WORKER_E2E_OVERHEAD);
 
         // Fresh streams from this egress still share the front's limits.
         for (target, body, status) in [

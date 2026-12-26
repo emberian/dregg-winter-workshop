@@ -99,7 +99,7 @@ Without further steps, a node sees your IP address beside your request, and Sola
 | Solana's RPC | no: it sees the node's | the balances, blockhashes and transactions that the node asks for |
 
 * **Two seats vouch for the relays.** The manifest names both, each with the signature of another member of the committee, and the node's own key with the operator's. The gateway takes no way on which one key vouches for two of the three, or on which two of them are on one host (`onion::OnionRoute::of`). It cannot see whether two seats are one person. If they are, that person can put your address beside your request's time and size.
-* **Padding hides length within a bucket.** The buckets are 512 KiB, 2 MiB, 8 MiB and 32 MiB, with a final answer bucket of 64 MiB plus 128 KiB. The proof, admission and hex encoding of a private order can push it beyond the smallest bucket.
+* **Padding hides length within a bucket.** A lookup and a private order with both proofs share the first request bucket, which is 2 MiB. Larger requests go to 8 MiB. Replies start at 512 KiB and grow to 2, 8 or 32 MiB. At the limit, a request uses 16 MiB plus 128 KiB and a reply uses 64 MiB plus 128 KiB. A relay can see which bucket each uses.
 * **Times say more.** A look is answered at once, and a trade when its batch is certified. So the first relay can tell that you probably traded, though not what. Somebody who watches both relays can match requests by time.
 * **A browser cannot do it alone.** The gateway is a program on your machine, and the page is pointed at its address.
 

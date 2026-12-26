@@ -503,36 +503,13 @@ impl Notes {
     }
 }
 
-fn record(r: &NoteRecord) -> Value {
-    json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "sealed": null })
-}
+include!("swap.rs");
 
 /// An order of the flow curve as a wallet makes it, by what `/network` says: the body of `/swap`, and what comes back of the note.
 #[allow(clippy::too_many_arguments)]
-fn order(n: &Net, network: &Value, w: &Notes, state: &Value, (at, note): &(u32, Owned), tree: &SparsePool5Tree, side: FlowSide, give: u64, limit_tick: u8, payees: [u8; 2]) -> (Value, DrgPool5Note) {
-    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
-    let (flow, scope, venue) = (&network["flow"], amm::scope(&n.inst, &env.notes), amm::flow_venue(&env.shielded));
+fn order(n: &Net, network: &Value, w: &Notes, state: &Value, input: &(u32, Owned), tree: &SparsePool5Tree, side: FlowSide, give: u64, limit_tick: u8, payees: [u8; 2]) -> (Value, DrgPool5Note) {
+    let flow = &network["flow"];
     let ladder = FlowLadder { base: num(&flow["base"]), step: num(&flow["step"]), size: num(&flow["size"]) };
     let key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])).unwrap();
-    let gives = if side == FlowSide::Sell { env.amm.asset } else { NATIVE };
-    let [to, back] = payees.map(|i| w.payee(i));
-    let collateral_per_lot = ladder.collateral(side, limit_tick).unwrap();
-    let spec = FlowOrderSpec { side, lot_qty: give / collateral_per_lot, limit_tick };
-    let (paid, mut payout) = amm::pay_to(&to, gives, give, &[payees[0]; 32]).unwrap();
-    let payee = FlowPayee { money_owner: paid.owner_root, goods_owner: paid.owner_root, salt: paid.salt };
-    let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot, amount: give, owner: paid.owner_root, salt: [payees[0] ^ 0x33; 24], to: payee };
-    let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(env.amm.asset));
-    payout.cm = escrow.commitment();
-    let (left, change) = amm::pay_to(&back, gives, note.note.amount - give, &[payees[1]; 32]).unwrap();
-    let mut salt = left.salt;
-    salt[0] ^= 1;
-    let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, salt);
-    let (ct, admission) = solana_squared_node::demo_seed::admitted_order(&env, &key, &cap, n.m().bin_profile()).unwrap();
-    let last = num(&state["slot"]) + 40;
-    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(n.m().bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
-    let body = json!({
-        "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct), "flowAdmit": admission,
-        "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),
-    });
-    (body, left)
+    wallet_swap(n.m(), &key, &ladder, &w.wallet, input, tree, side, give, limit_tick, payees, num(&state["slot"]) + 40)
 }

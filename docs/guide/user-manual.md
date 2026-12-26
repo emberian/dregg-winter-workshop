@@ -104,7 +104,7 @@ A note (`DRGPOOL5`) is an amount with an owner, of which the ledger keeps only a
 solana-squared onion-gateway --network network.toml --bind-addr 127.0.0.1:18990
 ```
 
-The first relay sees your IP address and not the request, and the node sees the request and not your IP address. Requests and answers are filled up to 512 KiB, or to 2, 8 or 32 MiB. The last answer bucket is 64 MiB plus 128 KiB. The vault comes as one answer that is the same for everybody, `GET /v1/oblivious/l1-snapshot`, and calls of Solana go by the node, `POST /solana`. Three limits:
+The first relay sees your IP address. The node sees what you ask. Even a small lookup uploads a full 2 MiB of padded data so it can travel in the same [size bucket](privacy.md#what-the-network-layer-shows) as a private order. Replies start at 512 KiB. The vault comes as one answer that is the same for everybody, `GET /v1/oblivious/l1-snapshot`, and calls of Solana go by the node, `POST /solana`. Three limits:
 
 - Your balance on Solana is asked for by name, so the node and its RPC see that Solana address, though not whose IP address it is.
 - Whoever watches both relays can match requests by time. If one person runs both, they see who asks.
