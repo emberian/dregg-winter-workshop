@@ -41,6 +41,9 @@ The 128 ticks of a side are cut into `V` blocks of `ticksPerSide V = 128 / V` fo
   decryption, rounded, is the sum of the schedules, and its block `v` is the demand and supply of the orders for `v`, for
   every `v` at once. The premises are that each ciphertext decrypts with a noise, that the noises and the flood of the
   partial decryption add up to less than half of `Δ`, and that no step of the sum is above `2 ^ 38` lots.
+* `order_decrypts`, `superpositionOrderSat_decrypts`: an order that satisfies the spend relation is such a ciphertext, with
+  the noise `orderNoise` of its witness. `passed_batch_extracts_exact_per_venue_excess_demand`: so a batch of orders that
+  passed opens to every venue's demand and supply, under the two bounds alone.
 * `superposition_hides_target_venue`: with the mask of an order drawn from all of `R_q`, the masks under which an order for
   one venue is a given ciphertext go one to one to the masks under which an order for another venue, or one that asks for
   nothing, is that ciphertext; and the shares of the key that fewer seats than the threshold hold are the shares of any key.
@@ -1011,6 +1014,191 @@ theorem superposition_extracts_exact_per_venue_excess_demand
   rw [hopen, hext]
   exact ⟨rfl, hcurves.1, hcurves.2.1⟩
 
+/-! ### An order that passed the spend relation is an order of such a batch -/
+
+/-- The numbers of venues are the powers of two up to `2 ^ 4`, which `SuperpositionFlowDirectory::new` takes. -/
+theorem venueCount_two_pow {k : Nat} (hk : k ≤ 4) : VenueCount (2 ^ k) := by
+  unfold VenueCount
+  have h : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
+  rcases h with rfl | rfl | rfl | rfl | rfl <;> decide
+
+private theorem lifts_unique {a b : CrtPoly} {z : Fin 256 → Int} (ha : Lifts a z) (hb : Lifts b z) :
+    a = b := by
+  funext i
+  have h0 : ((a i).1 : Int) = ((b i).1 : Int) := (ha i).1.trans (hb i).1.symm
+  have h1 : ((a i).2 : Int) = ((b i).2 : Int) := (ha i).2.trans (hb i).2.symm
+  exact Prod.ext (by omega) (by omega)
+
+private theorem lifts_centered {p : CrtPoly} (hp : p.Canonical) : Lifts p (fun i => centeredLift (p i)) :=
+  fun i => by
+    obtain ⟨h0, h1⟩ := lifts_of_canonical hp i
+    show ((p i).1 : Int) = centeredLift (p i) % (q0 : Int) ∧
+      ((p i).2 : Int) = centeredLift (p i) % (q1 : Int)
+    unfold centeredLift
+    by_cases hc : modulusQ / 2 < crtReconstruct (p i).1 (p i).2
+    · rw [ite_eq_left hc]
+      constructor
+      · simp only [modulusQ, q0, q1] at h0 ⊢; omega
+      · simp only [modulusQ, q0, q1] at h1 ⊢; omega
+    · rw [ite_eq_right hc]
+      exact ⟨h0, h1⟩
+
+/-- The noise that an order's ciphertext decrypts with, `⟨e_pk, r⟩ + ẽ₂ - ⟨s, ẽ₁⟩`: each product as its integers of least
+size, so that short `r`, `ẽ₁`, `ẽ₂` under a short key give a noise that is short as an integer. -/
+def orderNoise (sHat ePkHat : CrtVecFlow) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+    (e2Tilde : Fin 256 → Int) : Fin 256 → Int :=
+  fun i => centeredLift (keyMask ePkHat (fun k => encodeIntPoly (rRaw k)) i) + e2Tilde i -
+    centeredLift (keyMask sHat (fun k => encodeIntPoly (e1Tilde k)) i)
+
+private theorem decrypts_of_parts {X P E w m S : CrtPoly} {e2 δ : Fin 256 → Int}
+    (hX : X.Canonical) (hP : P.Canonical) (hE : E.Canonical) (hS : Lifts S δ)
+    (hw : w = crtAdd (crtAdd (crtAdd X P) (encodeIntPoly e2)) S) (hm : m = crtAdd X E) :
+    w = crtAdd (crtAdd m (encodeIntPoly (fun i => centeredLift (P i) + e2 i - centeredLift (E i)))) S := by
+  subst hw hm
+  refine lifts_unique
+    (z := fun i => (crtReconstruct (X i).1 (X i).2 : Int) + centeredLift (P i) + e2 i + δ i) ?_ ?_
+  · exact lifts_congr (lifts_add (lifts_add (lifts_add (lifts_of_canonical hX) (lifts_centered hP))
+      (lifts_encodeInt e2)) hS) (fun _ => rfl)
+  · exact lifts_congr (lifts_add (lifts_add (lifts_add (lifts_of_canonical hX) (lifts_centered hE))
+      (lifts_encodeInt _)) hS) (fun i => by first | omega | (dsimp only; omega))
+
+/-- **The ciphertext of the order relation decrypts.** Under the key `b̂ = Âᵀ ŝ + ê_pk`, the `u` and `w` that
+`FlowOrderNttSat` computes from `r`, `ẽ₁`, `ẽ₂` and a schedule are `w = sᵀ u + noise + Δ · δ` with the noise `orderNoise`:
+the cancellation of `flowOrderNttSat_sound` with the noise on one side, which is the form `SuperpositionOrder.Decrypts`
+and the opening of a batch read. -/
+theorem order_decrypts (aHat : Fin flowRank → CrtVecFlow) (sHat ePkHat : CrtVecFlow)
+    (uDecomp : CrtVecFlow) (wDecomp : CrtPoly) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+    (e2Tilde : Fin 256 → Int) (sched : FlowStepSchedule)
+    (hu : ∀ i : Fin flowRank, uDecomp i =
+      crtAdd (crtIntt256 (crtMatVec aHat (fun k => crtNtt256 (encodeIntPoly (rRaw k))) i))
+        (encodeIntPoly (e1Tilde i)))
+    (hw : wDecomp =
+      crtAdd (crtAdd (crtIntt256 (crtDot (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
+          (fun k => crtNtt256 (encodeIntPoly (rRaw k))))) (encodeIntPoly e2Tilde))
+        (encodeScaledSchedule sched)) :
+    wDecomp = crtAdd (crtAdd (keyMask sHat uDecomp)
+        (encodeIntPoly (orderNoise sHat ePkHat rRaw e1Tilde e2Tilde)))
+      (encodeScaledSchedule sched) := by
+  have huHat : (fun k => crtNtt256 (uDecomp k)) = fun i =>
+      crtAdd (crtMatVec aHat (fun k => crtNtt256 (encodeIntPoly (rRaw k))) i)
+        (crtNtt256 (encodeIntPoly (e1Tilde i))) :=
+    funext fun i => by
+      (rw [hu i, crtNtt256_add,
+        crtNtt256_crtIntt256 (crtMatVec aHat _ i) (crtDot_canonical (aHat i) _)]) <;> rfl
+  have hm : keyMask sHat uDecomp =
+      crtAdd (crtIntt256 (crtDot (crtMatTransposeVec aHat sHat)
+          (fun k => crtNtt256 (encodeIntPoly (rRaw k)))))
+        (keyMask sHat (fun k => encodeIntPoly (e1Tilde k))) := by
+    show crtIntt256 (crtDot sHat (fun k => crtNtt256 (uDecomp k))) = _
+    rw [huHat, crtDot_add_right, crtDot_matVec_eq_transpose]
+    exact crtIntt256_add _ _
+  have hb : crtIntt256 (crtDot (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
+        (fun k => crtNtt256 (encodeIntPoly (rRaw k)))) =
+      crtAdd (crtIntt256 (crtDot (crtMatTransposeVec aHat sHat)
+          (fun k => crtNtt256 (encodeIntPoly (rRaw k)))))
+        (keyMask ePkHat (fun k => encodeIntPoly (rRaw k))) := by
+    rw [crtDot_add_left]
+    exact crtIntt256_add _ _
+  rw [hb] at hw
+  exact decrypts_of_parts (crtIntt256_canonical _) (keyMask_canonical _ _) (keyMask_canonical _ _)
+    (lifts_encodeScaled sched) hw hm
+
+/-- The order of a batch that a satisfied spend relation is, for the venue `v` that its selector names: the venue's part of
+the wide schedule, the ciphertext, and the noise of its witness. -/
+def satOrder {V : Nat} (sHat ePkHat : CrtVecFlow) (v : Fin V) (wide : FlowStepSchedule)
+    (uDecomp : CrtVecFlow) (wDecomp : CrtPoly) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+    (e2Tilde : Fin 256 → Int) : SuperpositionOrder V :=
+  ⟨v, extractVenue V v.val wide, uDecomp, wDecomp, orderNoise sHat ePkHat rRaw e1Tilde e2Tilde⟩
+
+/-- **Every order that passes is an order that a batch can open.** Under the key `b̂ = Âᵀ ŝ + ê_pk` the selector names one
+venue `v`, and the order `satOrder` of that venue has its schedule on the venue's own ticks, encrypts the wide schedule of
+the relation, and decrypts under `ŝ` with the noise `orderNoise` of its witness. -/
+theorem superpositionOrderSat_decrypts {V : Nat} (hV : VenueCount V)
+    (aHat : Fin flowRank → CrtVecFlow) (sHat ePkHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64))
+    (escrowCm : List (BitVec 64)) (uDecomp : CrtVecFlow) (wDecomp : CrtPoly)
+    (rRaw : Fin flowRank → Fin 256 → Int) (e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+    (sel : Fin V → Nat) (wide : FlowStepSchedule) (note : EscrowNoteOpening)
+    (hsat : SuperpositionOrderSat V aHat (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
+      collateralPerLot expectedAppTag escrowCm uDecomp wDecomp rRaw e1Tilde e2Tilde sel wide note) :
+    ∃ v : Fin V, sel v = 1 ∧
+      Narrow V (satOrder sHat ePkHat v wide uDecomp wDecomp rRaw e1Tilde e2Tilde).sched ∧
+      (satOrder sHat ePkHat v wide uDecomp wDecomp rRaw e1Tilde e2Tilde).wide = wide ∧
+      (satOrder sHat ePkHat v wide uDecomp wDecomp rRaw e1Tilde e2Tilde).Decrypts sHat := by
+  obtain ⟨v, hv1, _, hnarrow, hwide⟩ := venue_selector_one_hot hV hsat.selector
+  have hspend := hsat.spend v hv1
+  refine ⟨v, hv1, hnarrow, hwide.symm, ?_⟩
+  show wDecomp = crtAdd (crtAdd (keyMask sHat uDecomp)
+      (encodeIntPoly (orderNoise sHat ePkHat rRaw e1Tilde e2Tilde)))
+    (encodeScaledSchedule (embedVenue V v.val (extractVenue V v.val wide)))
+  rw [← hwide]
+  exact order_decrypts aHat sHat ePkHat uDecomp wDecomp rRaw e1Tilde e2Tilde wide
+    hspend.u_ntt_rel hspend.w_ntt_rel
+
+private theorem passed_order {V : Nat} (hV : VenueCount V)
+    (aHat : Fin flowRank → CrtVecFlow) (sHat ePkHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64)) (o : SuperpositionOrder V)
+    (h : ∃ (escrowCm : List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+        (e2Tilde : Fin 256 → Int) (sel : Fin V → Nat) (wide : FlowStepSchedule) (note : EscrowNoteOpening),
+      SuperpositionOrderSat V aHat (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
+        collateralPerLot expectedAppTag escrowCm o.u o.w rRaw e1Tilde e2Tilde sel wide note ∧
+      sel o.venue = 1 ∧ o.sched = extractVenue V o.venue.val wide ∧
+      o.noise = orderNoise sHat ePkHat rRaw e1Tilde e2Tilde) :
+    Narrow V o.sched ∧ o.Decrypts sHat := by
+  obtain ⟨escrowCm, rRaw, e1Tilde, e2Tilde, sel, wide, note, hsat, hsel, hsched, hnoise⟩ := h
+  obtain ⟨v, _, hoff, hnarrow, hwide⟩ := venue_selector_one_hot hV hsat.selector
+  have hv : o.venue = v := by
+    by_cases e : o.venue = v
+    · exact e
+    · have h0 := (hoff o.venue e).1
+      omega
+  subst hv
+  have hspend := hsat.spend o.venue hsel
+  have hdec := order_decrypts aHat sHat ePkHat o.u o.w rRaw e1Tilde e2Tilde wide
+    hspend.u_ntt_rel hspend.w_ntt_rel
+  refine ⟨by rw [hsched]; exact hnarrow, ?_⟩
+  show o.w = crtAdd (crtAdd (keyMask sHat o.u) (encodeIntPoly o.noise))
+    (encodeScaledSchedule (embedVenue V o.venue.val o.sched))
+  rw [hnoise, hsched, ← hwide]
+  exact hdec
+
+/-- **A batch of orders that passed opens to every venue's demand and supply.** The orders of
+`superposition_extracts_exact_per_venue_excess_demand` with nothing asked of them but what a verifier of their spend proofs
+has: each satisfied `SuperpositionOrderSat` under the key `b̂ = Âᵀ ŝ + ê_pk` with its `u` and `w`, is for the venue that its
+selector names, and has that venue's part of its wide schedule and the noise of its witness. What is left to whoever opens
+is the two bounds: the noises less the flood within half of `Δ`, and no step of the sum over `2 ^ 38` lots. -/
+theorem passed_batch_extracts_exact_per_venue_excess_demand
+    {V : Nat} (hV : VenueCount V) (aHat : Fin flowRank → CrtVecFlow) (sHat ePkHat : CrtVecFlow)
+    (collateralPerLot : Nat) (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64))
+    (orders : List (SuperpositionOrder V))
+    (hpass : ∀ o ∈ orders,
+      ∃ (escrowCm : List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int)
+        (e2Tilde : Fin 256 → Int) (sel : Fin V → Nat) (wide : FlowStepSchedule) (note : EscrowNoteOpening),
+      SuperpositionOrderSat V aHat (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
+        collateralPerLot expectedAppTag escrowCm o.u o.w rRaw e1Tilde e2Tilde sel wide note ∧
+      sel o.venue = 1 ∧ o.sched = extractVenue V o.venue.val wide ∧
+      o.noise = orderNoise sHat ePkHat rRaw e1Tilde e2Tilde)
+    (eHint : Fin 256 → Int)
+    (hvol : ∀ i : Fin 256, slotOf (sumSchedules (orders.map (·.wide))) i ≤ flowMaxAggregateLots)
+    (hnoise : ∀ i : Fin 256,
+      -((flowDelta / 2 : Nat) : Int) ≤ noiseSum orders i - eHint i ∧
+        noiseSum orders i - eHint i < ((flowDelta / 2 : Nat) : Int)) :
+    let U := crtVecSumBatch (orders.map (·.u))
+    let W := crtSumBatch (orders.map (·.w))
+    let D := crtAdd (keyMask sHat U) (encodeIntPoly eHint)
+    let opened := decodeAggregate (crtSub W D)
+    opened = sumSchedules (orders.map (·.wide)) ∧
+    ∀ v : Fin V,
+      extractVenue V v.val opened = sumSchedules (venueSchedules v orders) ∧
+      (∀ t : Fin 128, buyDemandByTick (extractVenue V v.val opened) t =
+        sumCurveAt buyDemandByTick (venueSchedules v orders) t) ∧
+      (∀ t : Fin 128, sellSupplyByTick (extractVenue V v.val opened) t =
+        sumCurveAt sellSupplyByTick (venueSchedules v orders) t) :=
+  superposition_extracts_exact_per_venue_excess_demand hV sHat orders
+    (fun o ho => (passed_order hV aHat sHat ePkHat collateralPerLot expectedAppTag o (hpass o ho)).1)
+    (fun o ho => (passed_order hV aHat sHat ePkHat collateralPerLot expectedAppTag o (hpass o ho)).2)
+    eHint hvol hnoise
+
 /-! ### What is seen of one order before its batch is opened -/
 
 /-- What fewer seats than the threshold see of one order before its batch is opened: the directory of the epoch's venues,
@@ -1099,6 +1287,10 @@ theorem superposition_cover_has_no_venue (V : Nat) (v v' : Nat) :
   decodeSlot_exact
   decodeAggregate_exact
   superposition_extracts_exact_per_venue_excess_demand
+  venueCount_two_pow
+  order_decrypts
+  superpositionOrderSat_decrypts
+  passed_batch_extracts_exact_per_venue_excess_demand
   superposition_hides_target_venue
   superposition_cover_has_no_venue
 

@@ -14,6 +14,8 @@ address is `Error`. So the two semantics agree up to crepLang reporting `Error`:
 * `simM_forward_precise`: and `Error` happens only when the run leaves the declared memory
   (`SafeRun` fails);
 * `simM_forward_safe`: a run that stays in the declared memory is a normal crepLang evaluation;
+* `safeRun_of_pureS`: every run of a statement without `load` and `store` does, whatever is declared;
+  `loadStmt_declared_runs`: so does a load of a declared cell, and `embedStmt_run` evaluates it;
 * `simM_backward`: a normal crepLang evaluation is a `PanCatenaWeld` run;
 * `embedStmt_run`, `embedStmt_sound`: the last two from any crepLang state that has the variables and a cell at
   every declared address, with the `PanCatenaWeld` state read off it.
@@ -172,6 +174,36 @@ theorem pureS_memS {nv : Nat} : ∀ st : PStmt, PureS nv st → MemS nv st
   | .seq a b, ⟨ha, hb⟩ => ⟨pureS_memS a ha, pureS_memS b hb⟩
   | .ite c t e, ⟨hc, ht, he⟩ => ⟨pureE_memE c hc, pureS_memS t ht, pureS_memS e he⟩
   | .while c b, ⟨hc, hb⟩ => ⟨pureE_memE c hc, pureS_memS b hb⟩
+
+/-- An expression without `load` asks nothing of the declared addresses. -/
+theorem safeE_of_pureE {nv : Nat} (M : List Word) (s : State) : ∀ e : PExp, PureE nv e → SafeE M s e
+  | .const _, _ => trivial
+  | .var _, _ => trivial
+  | .load _, h => h.elim
+  | .bin _ a b, ⟨_, ha, hb⟩ => ⟨safeE_of_pureE M s a ha, safeE_of_pureE M s b hb⟩
+
+/-- **A statement without `load` and `store` is safe for every set of declared addresses**, the empty one
+included, on every fuel and from every state: the statements of `FragmentSim` meet the premise of
+`simM_forward_safe` and `embedStmt_run` whatever memory the caller declares. -/
+theorem safeRun_of_pureS {nv : Nat} (M : List Word) :
+    ∀ (f : Nat) (st : PStmt) (s : State), PureS nv st → SafeRun M f st s
+  | 0, _, _, _ => by simp only [SafeRun]
+  | _ + 1, .skip, _, _ => by simp only [SafeRun]
+  | _ + 1, .assign _ e, s, ⟨_, he⟩ => by
+    simp only [SafeRun]
+    exact safeE_of_pureE M s e he
+  | _ + 1, .store _ _, _, h => h.elim
+  | f + 1, .seq a b, s, ⟨ha, hb⟩ => by
+    simp only [SafeRun]
+    exact ⟨safeRun_of_pureS M f a s ha, fun s1 _ => safeRun_of_pureS M f b s1 hb⟩
+  | f + 1, .ite c t e, s, ⟨hc, ht, he⟩ => by
+    simp only [SafeRun]
+    exact ⟨safeE_of_pureE M s c hc, fun _ => safeRun_of_pureS M f t s ht,
+      fun _ => safeRun_of_pureS M f e s he⟩
+  | f + 1, .while c b, s, ⟨hc, hb⟩ => by
+    simp only [SafeRun]
+    exact ⟨safeE_of_pureE M s c hc, fun _ =>
+      ⟨safeRun_of_pureS M f b s hb, fun s1 _ => safeRun_of_pureS M f (.while c b) s1 ⟨hc, hb⟩⟩⟩
 
 /-- A store of a word at a word address keeps the memories related, whether or not the address
 is declared. -/
@@ -647,6 +679,31 @@ related, `PanCatenaWeld` loads cell 8, and crepLang reports `Error`. The run is 
   refine ⟨memS_loadStmt, ⟨rel_memState _ _, fun w hw => by cases hw⟩, ⟨_, rfl⟩, ?_, ?_⟩
   · simp [loadStmt, embedStmt, embedExp, evaluate_assign, Crep.eval, memLoadWord, memState]
   · simp [loadStmt, SafeRun, SafeE]
+
+/-- With cell 8 declared the same load is `SafeRun`, from every state. -/
+theorem safeRun_loadStmt (s : State) : SafeRun [8] 1 loadStmt s := by
+  simp [loadStmt, SafeRun, SafeE, PExp.eval]
+
+/-- **The premises of `embedStmt_run` are met together by a statement that reads memory.** From any crepLang
+state that declares cell 8 alone, with variable 0 set and a word in the cell, the load of
+`tooth_load_undeclared` is a normal evaluation on every clock from some bound, and ends related to the
+`PanCatenaWeld` state with the cell's word in variable 0. -/
+theorem loadStmt_declared_runs (cs : CrepState) (hM : cs.memaddrs = [8])
+    (hv : (lookup 0 cs.locals).isSome = true) (hm : (lookup (8 : Word) cs.memory).isSome = true) :
+    ∃ k, ∀ clock, k ≤ clock → ∃ cs',
+      Crep.evaluate (embedStmt loadStmt) { cs with clock := clock } = .ok (none, cs') ∧
+      RelM 1 ((ofCrep cs).setVar 0 ((ofCrep cs).mem 8)) cs' ∧ cs'.clock + k = clock ∧
+      cs'.memaddrs = cs.memaddrs := by
+  refine embedStmt_run 1 1 loadStmt cs _ memS_loadStmt (fun x hx => ?_) (fun w hw => ?_) rfl ?_
+  · have h0 : x = 0 := by omega
+    subst h0
+    exact hv
+  · rw [hM] at hw
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
+    subst hw
+    exact hm
+  · rw [hM]
+    exact safeRun_loadStmt (ofCrep cs)
 
 /-- Without the memory half of `RelM`: the variables are related and cell 8 is declared, but it
 holds 5 in crepLang and 0 in `PanCatenaWeld`. Both sides load it normally and the results are not
