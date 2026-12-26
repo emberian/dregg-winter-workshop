@@ -1,38 +1,33 @@
-\para{Multisets that pay every demand.} Patt-Shamir, Tsiounis and Frankel~\cite{pattshamir2000exact} introduced
-the $k$-payment problem: to represent a budget of $N$ units by coins so that any $k$ exact payments of total at
-most $N$ can be made from disjoint sets of the coins. They characterize the solutions, show that the least number
-of coins is about $k \ln(N/k)$, and give an algorithm that finds a smallest solution. Our generating multisets are
-their solutions for $k = r - 1$, and \eqref{eq:criterion} is their condition written for sorted parts. Jones and
-Carlsson~\cite{jones2019generating} pose the same question as that of a smallest partition that generates all
-partitions with at most $k$ parts, and solve it by a greedy construction. For two recipients these are the
-complete partitions of Brown and Park~\cite{brown1961complete,park1998complete}, which generalize the perfect
-partitions of MacMahon~\cite{macmahon1886perfect}. In all of these works the
-question is whether an assignment exists. The assignment is deterministic, and nothing is asked about what a
-recipient can infer from it. We take the generating multisets as given; the criterion is not a contribution of
-this paper, which only includes a machine-checked proof of it.
+\para{Generating partitions.} A perfect partition in MacMahon's sense~\cite{macmahon1886perfect}
+represents each subtotal uniquely as a subpartition. Brown~\cite{brown1961complete} studied complete
+sequences and Park~\cite{park1998complete} studied finite complete partitions, allowing several
+representations. The latter are precisely the generating partitions for two recipients. Park's
+$r$-complete partitions~\cite{park1998rcomplete} allow bounded reuse for one subtotal.
 
-\para{Rounding with a fixed sum.} Step~2 of Section~\ref{sec:upper} is systematic sampling with unequal
-probabilities: cumulative totals and one uniform start~\cite{madow1949systematic}. Grimmett~\cite{grimmett2004apportionment}
-uses it, after a random permutation, to apportion seats so that every state receives its quota rounded down or up
-and its exact quota in expectation; G\"olz, Peters and Procaccia~\cite{golz2022apportionment} and Correa et
-al.~\cite{correa2024monotone} study monotonicity properties of randomized apportionment rules, which compare the
-outcomes at two inputs. The dependent rounding of Srinivasan~\cite{srinivasan2001levelsets} and Gandhi et
-al.~\cite{gandhi2006dependent} adds negative correlation, which systematic sampling does not have in general and
-which we do not need. We use only that the marginal law of each coordinate is the two-point law of its target,
-whatever the other targets are. The rounding is known. What is new here is its input, the target intervals of
-Step~1.
+Patt-Shamir, Tsiounis and Frankel~\cite{pattshamir2000exact} characterize inventories for $k$ disjoint
+exact payments of total at most $B$ and minimize inventory length, allowing payments online. Taking
+$k=r-1$ and giving the remainder to the last recipient gives~\eqref{eq:criterion}. Jones and
+Carlsson~\cite{jones2019generating} minimize the length of a partition generating all partitions of
+bounded length. OEIS~\cite{oeis} records the number of complete partitions in A126796 and the successive
+increments of the maximum budget for three recipients in A005428. Indeed, at subtotal $s$,
+\eqref{eq:criterion} allows the next part to be as large as $1+\fl{s/2}=\ce{(s+1)/2}$.
 
-\para{Denominations and what an observer sees.} Electronic cash in the line of Chaum~\cite{chaum1983blind} is issued in coins of fixed denominations, and
-divisible coins were introduced so that a wallet need not hold many of them~\cite{okamoto1992universal}. In transaction mixing, Maurer, Neudecker and Florian~\cite{maurer2017coinjoin}
-split outputs so that several mappings between inputs and outputs are consistent with the public amounts, and Ni,
-Cheng and Chen~\cite{ni2022mixing} minimize the number of parts of such a decomposition under an anonymity
-condition, which they show to be NP-hard. WabiSabi~\cite{ficsor2021wabisabi} replaces fixed denominations by
-credentials over committed amounts and leaves the choice of output amounts open. In these works the amounts are
-known when the parts are cut, and the observer is an outsider who sees the sizes of all parts. Here the parts are
-cut before the demand is known, and the observer is a recipient who sees its own amount and its own count.
+\para{Rounding with a fixed sum.} Madow's systematic sampling~\cite{madow1949systematic}
+uses cumulative totals and one uniform start. Grimmett~\cite{grimmett2004apportionment} also randomizes
+the order when apportioning seats. G\"olz, Peters and Procaccia~\cite{golz2022apportionment}
+and Correa et al.~\cite{correa2024monotone} study monotonicity across inputs.
+Srinivasan~\cite{srinivasan2001levelsets} and Gandhi et al.~\cite{gandhi2006dependent} obtain
+prescribed marginals with additional negative correlation properties. Here a fixed order suffices,
+and the transport formula follows from coupling the two marginal roundings in order.
 
-\para{What is new.} We found no earlier statement of the question of Section~\ref{sec:model} or of a bound on
-it. New are the objective, the lower bound of Result~\ref{res:lower}, the target intervals that attain it in two
-families (Results~\ref{res:first} and~\ref{res:second}), and the two separations (Results~\ref{res:nine}
-and~\ref{res:three}). Known are the criterion~\eqref{eq:criterion} and the rounding of Result~\ref{res:round},
-whose statement for the 1-Wasserstein distance is an elementary property of the two-point laws.
+\para{Denominations and observations.} Exact payments motivated multiple denominations in electronic
+cash~\cite{chaum1988cash} and divisible coins~\cite{okamoto1992universal}. Maurer, Neudecker and
+Florian~\cite{maurer2017coinjoin} split outputs to leave several assignments compatible with visible
+amounts. For given amounts, Ni, Cheng and Chen~\cite{ni2022mixing} minimize the number of pieces subject
+to an anonymity condition on equal sizes. CashFusion~\cite{cashfusion} permits several outputs of
+nonstandard sizes, and WabiSabi~\cite{ficsor2021wabisabi} permits variable amounts.
+
+Our question fixes the multiset before the amounts are known and compares one recipient's counts at a
+fixed amount. The contributions are the bounds for every multiset, the target intervals that make
+systematic rounding optimal, and the examples separating the chain bound and the choice of part sizes
+from the optimum.

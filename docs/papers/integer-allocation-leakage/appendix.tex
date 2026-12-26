@@ -1,19 +1,18 @@
 \section{Machine-checked Lean 4 statements}\label{app:statements}
 
-This appendix reproduces the Lean~4 declarations behind Section~\ref{sec:proved}, in \NumBoxes{} boxes. They were
-not typed by hand. A Lean program imports the compiled modules, checks for each declaration that it is defined in the module
+This appendix reproduces the Lean~4 declarations behind Section~\ref{sec:proved}, in \NumBoxes{} boxes. The program
+\lean{ExtractTheorems.lean} imports the compiled modules, checks for each declaration that it is defined in the module
 named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}, and prints
 it with Lean's own printer; the text between two rules is that output. A theorem is printed as its statement,
 with named hypotheses and without its proof. A definition is printed with its body, except the three constructions
 of targets and the rule \lean{tenLaw}, whose bodies contain proofs and which are printed as their types. An
 inductive type or a structure is printed with its constructors or fields. Table~\ref{tab:sources} gives the Git
 blob identifier (SHA-1) of each source file at commit \texttt{a7f1028b2} of the development repository. The
-modules were compiled with Lean 4.37.1 on 26 December 2026. The source files are in the archive deposited with
-this paper, with a program that rebuilds them and compares the printed statements.
+modules were compiled with Lean 4.37.1 on 26 December 2026. The accompanying archive includes the sources and a program that rebuilds them and compares the statements.
 
 \begin{table}[h]
-\caption{Source files of the statements, with their Git blob identifiers and the number of printed declarations
-taken from each. Module \texttt{M} is the file \texttt{docs/Coordination/M.lean}, and its Lean name is
+\caption{Source files of the statements, with their Git blob identifiers and the number of statement groups
+taken from each. Module \texttt{M} is the file \texttt{proofs/Coordination/M.lean}, and its Lean name is
 \texttt{Coordination.M}.}\label{tab:sources}
 \centering\fontsize{6.3}{7.8}\selectfont\setlength{\tabcolsep}{2.5pt}
 \begin{tabular}{@{}llr@{}}
@@ -119,14 +118,9 @@ therefore the value of the linear program
 in the variables $q_x$, $\ell_{i,v}$ and $\eps$, and $\eps^*(B, r, d)$ is the least of these values over the
 finitely many generating partitions of $B$ into $B - d$ parts.
 
-\para{Two computations.} The first program solves this linear program as written, for every partition of $B$, in
-floating-point arithmetic. The second uses exact rational arithmetic. Averaging a rule over the permutations of
-the recipients does not increase its variation, because each difference of expected counts of the averaged rule is
-an average of such differences of the original rule; so one demand vector for each multiset of amounts suffices,
-and $\ell$ depends on $v$ alone. The second program solves the reduced linear program by the dual simplex method
-with Bland's rule over the rationals, and checks the primal solution and a dual certificate of optimality against
-the program before it reports a value. Both programs cover the same 75 triples $(r, B, d)$ with $d \ge 1$, and
-their values agree, the floating-point ones to within $10^{-6}$.
+\para{Reduction by symmetry.} Average a rule over all simultaneous permutations of demands and labels. Each difference of expected counts in the new rule is an average of such differences in the old one, so the maximum cannot increase. One ordered representative of each multiset of amounts suffices and the lower endpoint depends on the amount alone. Within each group of equal amounts average the counts of each feasible assignment. Conversely a random permutation within each group realizes precisely these averages, and relabelling gives a rule for every ordering.
+
+\para{Exact certificates.} The program \texttt{alloc\_lp.py} enumerates all partitions, discarding each one for which some request has no assignment. It uses dual simplex with Bland's rule. One may take each lower endpoint nonnegative since all counts are nonnegative. With the inequalities written $Az\le b$, $z\ge0$ and $z_1=\eps$, it checks a feasible $z$ and multipliers $u\ge0$ with $u^\top A\ge-e_1^\top$ and $u^\top b=-z_1$. Applying these inequalities to any other feasible point proves optimality. All calculations use rational arithmetic.
 
 \begin{table}[!t]
 \caption{The optimum $\eps^*(B, r, d)$ for every $d \ge 1$ that admits a generating multiset; $n$ is
@@ -153,6 +147,5 @@ part of size three. For $r = 3$ the entries that are not bold all equal $1/2$.
 each demand vector it lists seven assignments, of which one is drawn uniformly. The expected saving of a recipient
 owed $v$ is $4\clip{(v-1)/7}$ when no amount is zero and $4\clip{(v-3/2)/7}$ when some amount is, and the saving takes the
 two integers nearest to its expectation, so that the laws of the count at two demand vectors with the same amount
-are at 1-Wasserstein distance at most $2/7$, as in~\ref{r:w1}. The table is generated from the Lean definition of
-\lean{tenLaw}, and each of its 98 assignments was checked again outside Lean.
+are at 1-Wasserstein distance at most $2/7$, as in~\ref{r:w1}. The table comes from the executable Lean definition \lean{tenLaw}.
 
