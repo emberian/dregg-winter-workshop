@@ -2165,6 +2165,7 @@ def batch_of(c, wide, asked, alone):
         for x in used:
             if x not in shas:
                 shas[x] = file_sha(x)
+        g["bins"] = sha("".join(shas[x] for x in g["exes"]))              # what the slow loop finds again in its hard links; `sha` has the Lean programs of the row too
         g["sha"] = sha("".join(shas[x] for x in used) + ("".join(oid(c, x) for x in g["closure"]) if g.get("cmd") else ""))
         old = S["gates"].get(g["id"])
         # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
@@ -2372,7 +2373,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
 
 
 def may_name(rq, f):
@@ -2641,7 +2642,7 @@ def slow_loop(who, heavy):
                     (LOOP / "wants.json").unlink(missing_ok=True)
             PRESSING.on = S["gates"].get(gid, {}).get("status") != "green"
             exes = [str(HEAVY_BINS / j["own"] / Path(x).name) for x in j["exes"]]
-            if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != j["sha"]):
+            if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != (j.get("bins") or j["sha"])):
                 with LOCK:
                     RUNNING.discard(j["own"])
                     S["gates"][gid].update(queued=False, exe=None, note="its executable was replaced; the next batch queues it again")
