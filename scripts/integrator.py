@@ -60,6 +60,15 @@ ROOTS = {"hbox": Path("/home/hbox/lanes/dww-integ"), "dregg-forge": Path("/srv/l
 FORGE = socket.gethostname() == "dregg-forge"
 ROOT = ROOTS["dregg-forge" if FORGE else "hbox"]
 LOOP = ROOT / "loop"
+# hbox's part may be divided between a server of ours, laid out at the same paths, and hbox, which then keeps what it alone can do: the gates of its GPU
+# and of data on its /tank. The file loop/role of each says which: `box <name>` or `gpu`; without one hbox does all. The Mac knows the server by BOX_AT:
+# {"ssh": its login, "from": its login as hbox and forge reach it, "key": the file on them that opens it}. Without that file there is none.
+ROLE, _, NAME = ((LOOP / "role").read_text().strip() if (LOOP / "role").exists() else "").partition(" ")
+BOX, GPU = ROLE == "box", ROLE == "gpu"
+BOX_AT = Path.home() / "swarm/integrator-box.json"
+THE_BOX = json.loads(BOX_AT.read_text()) if sys.platform == "darwin" and BOX_AT.exists() else None
+if THE_BOX:
+    ROOTS[THE_BOX["ssh"]] = ROOTS["hbox"]
 GIT = ROOT / "repo.git"
 GATE = ROOT / "batch"                                # src, target: the batches' own
 LEAN = Path("/tank/lanes/dww-integ-loop")            # src, logs, cache: the loop's own Lean tree, on hbox
@@ -70,22 +79,22 @@ TREES = ROOT / "trees"                               # a batch's tree for each b
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 4, 300, 240 if FORGE else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 5 if FORGE else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
+MEM_SUM = 5 if FORGE else 100 if BOX else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
 ASKED_GB = 10                                        # and a lane's request, which nothing else can run
 PART = 20                                            # gates of one executable in one run
 # GB: what the light runs beside each other needed last time, together. Not on forge: there each start asks the machine itself (step_once), and a run
 # that held its share while it waited for room kept every smaller one out, with 14 GB free.
-MEM_CHARGE = 1000 if FORGE else 48
+MEM_CHARGE = 1000 if FORGE else MEM_SUM
 SLICE = "dwwinteg.slice"
 FORGE_SLOW_GB = 5                                    # the most a slow gate may have there, for it runs beside the batches: one with 6 GB kept a build waiting for ten minutes
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 FORGE_HAS_GB = 13                                    # what it has when nothing of this loop runs, a little less. A run that waited for 14 could not begin,
                                                      # and until 2026-12-24 every one that had passed 3 GB did: it stood in line until its batch was over
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
-BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("48G", 14)
+BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 20) if BOX else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
-WIDE_S = 3600                                        # hbox starts a batch this often while heavy gates wait
+WIDE_S = 1200 if BOX else 3600                                    # hbox starts a batch this often while heavy gates wait
 ALONE_S = 5400                                       # forge builds the standalone workspaces at most this often: minutes, while requests wait
 FEATURES_S = 4 * 3600                                # gates of a feature set are built this often
 GATES = "scripts/integrator-gates.tsv"
@@ -409,7 +418,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
         argv = ["systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--slice={SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=50",
                 "--", "nice", "-n", "15"] + argv[1:]
     if slot:
-        argv = [f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", slot, "--jobs", str(jobs)] + argv
+        argv = [f"{os.environ['HOME']}/.local/bin/swarm-slot", "--lane", "integrator", "--slot", slot, "--jobs", str(jobs * 2 if BOX and jobs < 16 else jobs)] + argv
     e = dict(os.environ, SWARM_MEM_MAX=mem, **({"SWARM_BUILD_INNER": "1"} if FORGE else {}), **(env or {}))
     t0 = time.time()
     with open(logf, "w") as out:
@@ -695,7 +704,7 @@ def emit(commit, long=False):
             exes.setdefault(proj, dict())[n] = 1
     for proj, n in gate_lean_exes(src):
         exes.setdefault(proj, dict())[n] = 1
-    env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "8"}
+    env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "20" if BOX else "8"}
     unite = uniting(src, True)
     if unite:
         (LOOP / "emit-bin").mkdir(exist_ok=True)
@@ -708,7 +717,7 @@ def emit(commit, long=False):
             continue
         doing("lean", f"building the emitters of {proj} at {commit[:9]}")
         rc, s, _, _ = step("lean", "exes", "lake build -q --log-level=error " + " ".join(names),
-                           d / f"build-{proj.replace('/', '_')}.log", "48G", 2 * 3600, src / proj, env, "integ-lean", weight=400)
+                           d / f"build-{proj.replace('/', '_')}.log", BUILD_MEM, 2 * 3600, src / proj, env, "integ-lean", weight=400)
         secs += s
         with LOCK:
             S["built"][proj] = [] if rc else sorted(names)
@@ -785,8 +794,8 @@ def emit(commit, long=False):
         if names:
             doing("lean", f"emitting {len(names)} of {len(jobs)} artifact jobs at {commit[:9]}{', those that go through cargo' if k else ''}")
             lg = d / f"emit-{k}.log"
-            rc, s, _, _ = step("lean", "emit", "bash scripts/emit-all --reuse -j 6 --if-new " + shlex.quote(" ".join(sorted(maybe))) + " " + " ".join(map(shlex.quote, names)),
-                               lg, "48G", 3 * 3600, src, env, "integ-lean", weight=400)
+            rc, s, _, _ = step("lean", "emit", f"bash scripts/emit-all --reuse -j {12 if BOX else 6} --if-new " + shlex.quote(" ".join(sorted(maybe))) + " " + " ".join(map(shlex.quote, names)),
+                               lg, BUILD_MEM, 3 * 3600, src, env, "integ-lean", weight=400)
             secs += s
             out = lg.read_text(errors="replace")
             bad = set(re.findall(r"^emit-all: (?:FAIL|SKIP) (\S+)", out, re.M)) | set(re.findall(r"^NOT EMITTED +\S+ +\((\S+)\)", out, re.M))
@@ -1916,6 +1925,11 @@ def for_hbox(g):
     return g["class"] == "heavy" or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
 
 
+def only_hbox(g):
+    """Of what forge cannot run, what no other machine of ours can: it needs the GPU, or data of hbox's /tank. The drivers of the GPU's crates are there too."""
+    return on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
+
+
 RED_S = 3600                 # what is built apart, and seldom, is built again this soon while a gate of it is not green
 
 
@@ -1928,7 +1942,7 @@ def due_set():
     not green, and then before all others: also before one that was never built."""
     sets = {}
     for g in gate_rows(GATE / "src"):
-        if g.get("features") and not g.get("request") and for_hbox(g) != FORGE:
+        if g.get("features") and not g.get("request") and for_hbox(g) != FORGE and not (BOX and only_hbox(g) or GPU and not only_hbox(g)):
             k = f"{g['crate']} {g['features']}"
             sets[k] = min(sets.get(k, FEATURES_S), RED_S if not_green(g["id"]) else FEATURES_S)
     late = {k: time.time() - S["wide"].get(k, 0) - wait for k, wait in sets.items()}
@@ -1972,7 +1986,7 @@ def batch_loop():
             # Always the newest commit; when its artifacts are not emitted yet, the last ones, and what fails
             # then is reported as such.
             pick = fetch()
-            if FORGE and (LOOP / "emitted.json").exists():        # the Mac brought hbox's artifacts
+            if (FORGE or GPU) and (LOOP / "emitted.json").exists():        # the relay brought the artifacts of the machine that emits
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
             reqs = list((LOOP / "requests").glob("*.json"))
             # While a batch's tests run, requests have builds of their own, and once more before the next batch, which needs what they build and
@@ -2118,7 +2132,7 @@ def batch_of(c, wide, asked, alone):
     # hbox takes what needs its memory, its GPU or its /tank; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     big = [g for g in good if (for_hbox(g) or g["id"] in away) and not g.get("request")]
-    good = [g for g in good if g not in big] if FORGE else big
+    good = [g for g in good if g not in big] if FORGE else [g for g in big if not (BOX and only_hbox(g) or GPU and not only_hbox(g))]
     with LOCK:
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if FORGE}
         for k in [k for k in S["gates"] if k not in mine]:
@@ -2532,7 +2546,7 @@ def for_away(gid):
 def only_away(gid):
     """It is not for this machine's slow loops: its row says that it needs more than any run may have here, or the other machine is larger and has
     answered for the last quarter of an hour. Both once took from the same line, and a proof held five of hbox's cores beside an idle place there."""
-    return says(S["gates"][gid]["line"], 0) > MEM_SUM << 10 or not FORGE and AWAY_GB > MEM_SUM and time.time() - AWAY_LOST[0] > 900 and for_away(gid)
+    return says(S["gates"][gid]["line"], 0) > MEM_SUM << 10 or not FORGE and AWAY_GB > MEM_SUM and ROLE == "" and time.time() - AWAY_LOST[0] > 900 and for_away(gid)
 
 
 def away_loop(who):
@@ -2768,15 +2782,15 @@ def findings_line(got):
 
 def render(states):
     """The verdict of one machine's state or of both: {machine: (state, what its threads do, load, free GB)}."""
-    o, g, lean, emit_, sbf_, locks = [], {}, {}, {}, {}, {}
+    o, g, lean, emit_, sbf_, locks, emits = [], {}, {}, {}, {}, {}, "hbox"
     heads = [st["head"] for st, *_ in states.values() if st.get("head")]
     o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {(heads or ['?'])[-1][:9]}.")
     tip = (heads or [""])[-1]
     for h, (st, now, load, free) in states.items():
         g |= {k: x | {"host": h} for k, x in st["gates"].items()}
         lean |= {k: x | {"host": h} for k, x in st["lean"].items() if x.get("at", 0) >= lean.get(k, {}).get("at", 0)}      # both machines have some
-        if h != "dregg-forge":
-            emit_, sbf_ = st["emit"], st["sbf"]
+        if h != "dregg-forge" and st.get("role") != "gpu":
+            emit_, sbf_, emits = st["emit"], st["sbf"], h
         locks |= st["locks"]
         b = next((b for b in reversed(st["batches"]) if not b.get("wide")), None)
         if b:
@@ -2831,7 +2845,7 @@ def render(states):
     progs = [(n, x) for n, x in sorted(sbf_.items()) if x["status"] == "red"]
     o.append(f"Not green: {len(steps)} whole-project steps, {len(emit_)} emit jobs, {len(progs)} programs, and {len(red)} gates with {len(by)} causes; {late} of the gates ran on artifacts older than their commit.")
     o += [f"  {x['status']} since {x['since'][:9]}: {n}, at {x['commit'][:9]}, {x['secs']}s  {x['host']}:{x['log']}" for n, x in steps]
-    o += [f"  emit red since {x['since'][:9]}: {n}  hbox:{x['log']}" for n, x in sorted(emit_.items())]
+    o += [f"  emit red since {x['since'][:9]}: {n}  {emits}:{x['log']}" for n, x in sorted(emit_.items())]
     o += [f"  program red since {x['since'][:9]}: {n}  {x['log']}" for n, x in progs]
     if by:
         o.append("Causes (tests, gates, since; what failed and where; the first test, gates, its log):")
@@ -2854,7 +2868,7 @@ def render(states):
 
 def write_verdict():
     with LOCK:
-        me = "dregg-forge" if FORGE else "hbox"
+        me = "dregg-forge" if FORGE else NAME or "hbox"
         now = {"load": os.getloadavg()[0], "free": free_gb(), "now": NOW}
         (LOOP / "now.json").write_text(json.dumps(now))
         for name, text in zip(("verdict.txt", "verdict-detail.txt"), render({me: (S, NOW, now["load"], now["free"])})):
@@ -2888,6 +2902,12 @@ def run():
             x["cut"] = (x["cut"] + [[at, c, "stopped with this loop"]])[-20:]
     for k in [k for k, x in S["runs"].items() if max([a for a, _, _ in x["cut"]] + [(x["last"] or {}).get("at", 0)]) < time.time() - 30 * 86400]:
         del S["runs"][k]
+    S["role"] = ROLE
+    if BOX:
+        (LEAN / "logs").mkdir(parents=True, exist_ok=True)
+        S["lean"] = {k: x for k, x in S["lean"].items() if k == "cargo:vulkan"}      # the rest is told by hbox, where the desk's machines bring what they built
+    if GPU:
+        S["emit"] = {}
     mine = [] if FORGE else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
     if mine:                                              # a pass the last loop did not live to record
         d = mine[-1]
@@ -2948,7 +2968,9 @@ def run():
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if FORGE:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops + [(slow_loop, ("slow2", False))] if FORGE else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, *range(2, AT_AWAY["loops"] + 1))]:
+    for f, a in loops + [(slow_loop, ("slow2", False))] if FORGE else loops + [(slow_loop, ("heavy", True))] if GPU \
+            else loops + [(lean_loop, ()), (slow_loop, ("slow2", False))] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3, 4, 5, 6)] if BOX \
+            else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, *range(2, AT_AWAY["loops"] + 1))]:
         threading.Thread(target=f, args=a, daemon=True).start()
     while True:
         for _ in range(120):
@@ -2958,7 +2980,7 @@ def run():
                 NEXT.replace(LOOP / "integrator.py")
                 subprocess.Popen(["bash", "-c", "sleep 3; " + start_line(LOOP)], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 leave()
-            if not FORGE:                                  # an emission takes minutes; the follower's builds end meanwhile
+            if not FORGE and not BOX:                      # an emission takes minutes; the follower's builds end meanwhile
                 try:
                     followed()
                     save(every=20)
@@ -3031,6 +3053,19 @@ def relay():
     """Artifacts that hbox emitted, to forge, when they are newer than forge's: the files, then the
     marker that names their commit, under the store lock of each side."""
     a, b = ROOTS["hbox"], ROOTS["dregg-forge"]
+    if THE_BOX:                                      # hbox and forge fetch them themselves, from the server that emits
+        want = ssh(THE_BOX["ssh"], f"cat {a}/loop/emitted.json").stdout
+        for h, r in ROOTS.items() if want else []:
+            if h == THE_BOX["ssh"] or want == ssh(h, f"cat {r}/loop/emitted.json 2>/dev/null").stdout:
+                continue
+            t0, sh = time.time(), f"ssh -i {THE_BOX['key']} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+            there = f"-e {shlex.quote(sh)} {THE_BOX['from']}:{a}"
+            fetch_ = (f"rsync -a --delete --compress-choice=zstd --compress-level=1 -z --timeout=600 --rsync-path={shlex.quote(f'flock -s -w 500 {a}/store.lock rsync')} {there}/artifacts/ {r}/artifacts/"
+                      f" && rsync -a --timeout=60 {there}/loop/outputs {r}/loop/outputs.new && mv {r}/loop/outputs.new {r}/loop/outputs")
+            got = ssh(h, f"mkdir -p {r}/artifacts && flock -x -w 500 {r}/store.lock bash -c {shlex.quote(fetch_)} && cat > {r}/loop/emitted.new && mv {r}/loop/emitted.new {r}/loop/emitted.json", want, timeout=3600)
+            with open(ST / "mac.log", "a") as g:
+                g.write(time.strftime("%m-%d %H:%M:%S ") + f"the artifacts of {json.loads(want)['commit'][:9]} to {h} in {time.time() - t0:.0f}s: {'taken' if not got.returncode else got.stderr[-200:]}\n")
+        return
     want = ssh("hbox", f"cat {a}/loop/emitted.json").stdout
     if not want or want == ssh("dregg-forge", f"cat {b}/loop/emitted.json 2>/dev/null").stdout:
         return
@@ -3184,7 +3219,7 @@ def mac():
                 owed.pop(0)
             (ST / "owed.json").write_text(json.dumps(owed))
             states = {}
-            for h in ("dregg-forge", "hbox"):
+            for h in ("dregg-forge", *(h for h in ROOTS if h != "dregg-forge")):
                 try:
                     if time.time() > away.get(h, 0):
                         replies(h)
@@ -3197,7 +3232,8 @@ def mac():
                     n = json.loads((ST / h / "now.json").read_text())
                     states[h] = (json.loads((ST / h / "state.json").read_text()), n["now"], n["load"], n["free"])
             if "dregg-forge" in states:                     # gates that needed more memory than forge has
-                ssh("hbox", f"cat > {ROOTS['hbox']}/loop/extra.json", json.dumps(states["dregg-forge"][0]["elsewhere"]))
+                for h in set(ROOTS) - {"dregg-forge"}:
+                    ssh(h, f"cat > {ROOTS[h]}/loop/extra.json", json.dumps(states["dregg-forge"][0]["elsewhere"]))
             for name, text in zip(("verdict.txt", "verdict-detail.txt"), render(states)):
                 (ST / f"{name}.new").write_text(text)
                 (ST / f"{name}.new").replace(ST / name)

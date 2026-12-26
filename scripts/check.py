@@ -1846,7 +1846,7 @@ def of_main(root, crate, target, filters):
     integrator on forge, on the tip and a warm build."""
     def git(*a):
         return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True).stdout
-    for h in ("dregg-forge", "hbox"):
+    for h in I.ROOTS:
         try:
             gates = json.loads((BUS / f"integrator/{h}/state.json").read_text())["gates"].values()
         except (OSError, ValueError, KeyError):
