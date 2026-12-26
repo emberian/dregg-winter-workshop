@@ -31,7 +31,11 @@ def targets : Array (String × Name × Name) := #[
   ("ExampleChecked", `PanZk.ZkLean.KernelGrammar, `PanZk.ZkLean.KernelGrammar.example_checked),
   ("RawTotal", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.raw_total),
   ("RawAll", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.untyped_conversion_types_all),
-  ("RawNot", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.untyped_conversion_not_derivable)
+  ("RawNot", `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.KernelConsistency.untyped_conversion_not_derivable),
+  ("EventAnswers", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.no_hashEvent),
+  ("AnswerCount", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.badAnswers_le),
+  ("Attempt", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.attempt_passes_le),
+  ("Total", `PanZk.ZkLean.ZkLeanErrorBound, `PanZk.ZkLean.ErrorBound.total_error_le)
 ]
 
 def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
@@ -53,7 +57,7 @@ def texChar : Char → String
   | '⋯' => "\\ensuremath{\\cdots}" | 'ℓ' => "\\ensuremath{\\ell}" | 'κ' => "\\ensuremath{\\kappa}"
   | 'ν' => "\\ensuremath{\\nu}" | '.' => ".\\allowbreak{}"
   | ' ' => "\\ " | '\n' => "\\\\\n"
-  | 'Γ' => "\\ensuremath{\\Gamma}" | 'ₗ' => "\\ensuremath{{}_l}"
+  | 'Ω' => "\\ensuremath{\\Omega}" | 'Γ' => "\\ensuremath{\\Gamma}" | 'ₗ' => "\\ensuremath{{}_l}"
   | c => String.singleton c
 
 def tex (s : String) : String := String.join (s.toList.map texChar)
@@ -104,7 +108,8 @@ def printPaperTheorems (env : Environment) : IO Unit := do
     unless env.header.moduleNames[i.toNat]! == mod do
       throw <| IO.userError s!"{decl} does not belong to {mod}"
     let (sig, axs) ← statement env decl [decl.getPrefix, mod, `PanZk.ZkLean, `PanZk.ZkLean.SemVmBook, `PanZk.ZkLean.SemVmBookSound, `PanZk.ZkLean.KernelModel,
-      `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.Teeth, `PanZk.ZkLean.HolographicEnv, `PanZk.Zkvm.SemVmRefine, `PanZk.Zkvm.SemBookWP, `PanZk.Zkvm.SemVmLinks, `PanZk.Zkvm.SemVmRegionsEmit, `Dsig.Piop]
+      `PanZk.ZkLean.KernelConsistency, `PanZk.ZkLean.Teeth, `PanZk.ZkLean.HolographicEnv, `PanZk.Zkvm.SemVmRefine, `PanZk.Zkvm.SemBookWP, `PanZk.Zkvm.SemVmLinks, `PanZk.Zkvm.SemVmRegionsEmit, `Dsig.Piop,
+      `Dsig.Piop.Twist, `Dsig.ConcreteSecurity]
     for ax in axs do
       unless allowed.contains ax do throw <| IO.userError s!"{decl} depends on {ax}"
     let used := String.intercalate "," ((axs.map toString).qsort (· < ·)).toList

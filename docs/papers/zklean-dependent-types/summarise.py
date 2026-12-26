@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compute every number of the sections on coverage and cost from data/, and write numbers.tex.
+"""Compute coverage and cost summaries from data/ and the published projection rates.
 
   python3 summarise.py            write numbers.tex
   python3 summarise.py --check    fail if numbers.tex is not what data/ gives
@@ -74,6 +74,10 @@ def main():
     decl = {r["name"]: r for r in decls if r["row"] == "decl"}
     target = {r["name"]: r for r in decls if r["row"] == "target"}
     proved = {r["name"]: r for r in proofs if r["status"] == "ok"}
+    if len(decl) + len(target) != len(decls) or len(proved) != len(proofs):
+        sys.exit("expected unique declaration and target rows and one verified argument per name")
+    if any(r["threads"] != "8" for r in proofs):
+        sys.exit("Table 4 requires eight threads per measured argument")
     zk = {}
     for r in rows("zkpi.tsv"):
         zk[r["name"]] = zk.get(r["name"], False) or r["success"] == "1"
@@ -99,6 +103,9 @@ def main():
             both = sum(zk.get(n, False) for n in cone)
             out["ZkpiBoth"], out["ZkpiOnlyTheirs"] = num(both), num(t - both)
     both = {n for n in list(here) + list(init) if n in decl}
+    if set(proved) != {n for n in both if decl[n]["status"] == "ok"}:
+        sys.exit("the cost sample must match the accepted sample declarations")
+    out["Overlap"] = num(len(here.keys() & init.keys() & decl.keys()))
     out["PolyShare"] = f"{100 * sum(int(decl[n]['lparams']) > 0 for n in both) / len(both):.0f}"
     out["ConeDecls"] = num(len(decl))
     out["ConeOkPct"] = f"{100 * sum(r['status'] == 'ok' for r in decl.values()) / len(decl):.1f}"
@@ -122,9 +129,12 @@ def main():
     out["CostRows"] = " \\\\\n".join(f"{l} & " + " & ".join(g(x) for x in (st.median(v), q(v, .9), q(v, .95), max(v))) for l, v, g in lines) + " \\\\"
     out["ProveMed"], out["VerifyMed"], out["BytesMed"] = sig(st.median(f("prove_ms", 1e-3))), num(st.median(f("verify_ms"))), num(st.median(f("proof_bytes", 1e-3)))
     small = [r for r in P if int(r["facts"]) <= 100]
+    out["SmallN"] = num(len(small))
     out["SmallFacts"], out["SmallProve"] = "100", sig(st.median([float(r["prove_ms"]) / 1e3 for r in small]))
 
     ok = [r for r in rows("zkpi.tsv") if r["success"] == "1"]
+    out["ZkpiRows"] = num(len(rows("zkpi.tsv")))
+    out["ZkpiUniqueOk"] = num(sum(zk.values()))
     out["ZkpiTheirsAll"] = num(len(ok))
     out["ZkpiProveMed"], out["ZkpiSetupMed"] = num(st.median(float(r["prove_s"]) for r in ok)), num(st.median(float(r["setup_s"]) for r in ok))
 
@@ -136,7 +146,7 @@ def main():
     s = lambda r: float(r["prove_ms"]) / 1e3
     out["ColdRow"] = f"three arguments for $1 + 1 = 2$ made one after the other in a fresh process take {sig(s(one[0]))}, {sig(s(one[1]))} and {sig(s(one[2]))}\\,s"
     out["RoundFacts"] = num(int(rt[0]["facts"]))
-    out["RoundDirect"] = num(st.median(map(s, rt)))
+    out["RoundDirect"] = sig(st.median(map(s, rt)))
     out["RoundMem"] = num(max(float(r["peak_rss_kb"]) for r in rt) * 1.024e-6)
     rv = {r["name"]: r for r in rows("riscv.tsv")}
     tot = lambda n: int(rv[n]["total"])
@@ -150,8 +160,8 @@ def main():
     paired = sorted((n for n in sample if n in direct), key=tot)
     ratio = [direct[n] / projected(tot(n)) for n in paired]
     out["RvPaired"] = num(len(paired))
-    wins = sum(x < 1 for x in ratio)
-    out["RvRatioText"] = (f"the shorter one for {len(paired) - wins} of the {len(paired)} declarations that both routes handled; "
+    wins = sum(x > 1 for x in ratio)
+    out["RvRatioText"] = (f"the shorter one for {wins} of the {len(paired)} declarations that both routes handled; "
                           f"the ratio of direct to projected time is {st.median(ratio):.1f} at the median and ranges from {min(ratio):.1f} to {max(ratio):.0f}")
     pick = [paired[int(p * (len(paired) - 1))] for p in (0, .25, .5, .75, 1)]
     shown = pick + ["ZkLeanBench.one_add_one", "ZkLeanBench.u64_roundtrip"]

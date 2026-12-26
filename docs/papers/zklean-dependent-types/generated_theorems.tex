@@ -122,7 +122,7 @@
 % source panzk/lean/PanZk/ZkLean/ClosureNbeAndPropErasure.lean e2db2d11a59ebd1d6ac770902274a97a1a8d143a
 % source panzk/lean/PanZk/ZkLean/ConvCert.lean 949b27542dc5f0eeb5bccda7d834c4695ed55eab
 % source panzk/lean/PanZk/ZkLean/ExprFast.lean 0e50649723370dfcc4ad948716546ead59be2944
-% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean d268e8a1290fedbc760f5889c3cb43a260efb083
+% source panzk/lean/PanZk/ZkLean/HolographicEnv.lean c80d5454ece2e80f4bf9944833e44e1f591988f7
 % source panzk/lean/PanZk/ZkLean/InductiveKernelCheck.lean b25697ca1f744fa5b0d2c5b167d9fd1fb28f279b
 % source panzk/lean/PanZk/ZkLean/InductiveSynth.lean 018ca83c4a9a01cb63f2eb293f9ef5a489be21bb
 % source panzk/lean/PanZk/ZkLean/KernelConsistency.lean 614c17c857e3d32583639c85a450cfff478505a7
@@ -151,7 +151,7 @@
 % source panzk/lean/PanZk/ZkLean/ProofCompiler.lean de8e7bf7f3258605ce1dbb7cb80694a74eb8e3a5
 % source panzk/lean/PanZk/ZkLean/ProofDag.lean ab9a61f90d201335cd1d692f7203efd64f368c6d
 % source panzk/lean/PanZk/ZkLean/RawConv.lean 42a1fcc45d026e85f11f0e924a10b542329b2e77
-% source panzk/lean/PanZk/ZkLean/SemVmBook.lean 06a66636d2fdedaef9b6ee09dfb87395b342c1d5
+% source panzk/lean/PanZk/ZkLean/SemVmBook.lean 4fecc16c3b540f511d28b92cf55f61f7548426d7
 % source panzk/lean/PanZk/ZkLean/SemVmBookSoundBase.lean f3e010a255c82c93c36c1a52efb4154dbead1e9a
 % source panzk/lean/PanZk/ZkLean/SemVmBookTraps.lean 3c19c8ccd82b96edad99b5dc6fbbdb663ab8e63d
 % source panzk/lean/PanZk/ZkLean/ShardedProof.lean 0e72d8f2a86770a575432cd413a0ac19b550cae5
@@ -164,13 +164,14 @@
 % source panzk/lean/PanZk/ZkLean/VkRefinement.lean cf364ae4700ee6bf5ff00338f3aa6e3b47882564
 % source panzk/lean/PanZk/ZkLean/ZkHolBookSoundContracts.lean b7ca271bcd8503e97fad5634a05bb00eabf6c5f2
 % source panzk/lean/PanZk/ZkLean/ZkHolBookSoundSem.lean 8729d9395fdaac5dff021fce1609c5cbd1a9759f
-% source panzk/lean/PanZk/ZkLean/ZkHolRegionsCore.lean 7d117ffeb836b7c3b504346352b3b1c3fc59d8fa
+% source panzk/lean/PanZk/ZkLean/ZkHolRegionsCore.lean 49c34e31f77e0d48b440f27ec4e8df71002fc8e4
 % source panzk/lean/PanZk/ZkLean/ZkLeanCheckTableSound.lean 005f60945c3306b1368ad2d5c4647d646e92de87
 % source panzk/lean/PanZk/ZkLean/ZkLeanCiteSem.lean da59917ab7a6dee5b169acf231927b618c2ecaf0
 % source panzk/lean/PanZk/ZkLean/ZkLeanContext.lean af56841f6491dfd997a5c360a4b16a953804022b
 % source panzk/lean/PanZk/ZkLean/ZkLeanDefeqSound.lean 9530eceaeddcc09f1210552a20a0458e44693247
 % source panzk/lean/PanZk/ZkLean/ZkLeanEntryBoundary.lean 06f620432e90b323557218f42523198f04cc4fdf
 % source panzk/lean/PanZk/ZkLean/ZkLeanEnv.lean e890c77e866978af7d6afd63365520accdf47b20
+% source panzk/lean/PanZk/ZkLean/ZkLeanErrorBound.lean 9a1f5d21398a421218cd65683e480ea415e23e19
 % source panzk/lean/PanZk/ZkLean/ZkLeanExprTable.lean 6ebf6e1200a2102f6856d65dc631421d391cd64e
 % source panzk/lean/PanZk/ZkLean/ZkLeanFacts.lean 1d534605e9a8d844ba6741974f2358da6c6613ef
 % source panzk/lean/PanZk/ZkLean/ZkLeanHashOf.lean 55688382ccee48708786b1e28f44a0ad9dd11e33
@@ -593,5 +594,72 @@ theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}KernelConsistency.\allowbreak{}u
 \ \ \ \ \ \ \ \ RawConv\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ A\ B\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ EqIn\ (Below\ 3)\ \{\ env\ :=\ E,\ lps\ :=\ []\ \}\ []\ e\ e\\
 \ \ \ \ \ \ \ \ \ \ \ \ B
+\end{leanbox}}
+% theorem EventAnswers PanZk.ZkLean.ZkLeanErrorBound PanZk.ZkLean.ErrorBound.no_hashEvent [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanEventAnswers}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ErrorBound.\allowbreak{}no\_hashEvent\ (H\ :\ Sponge64)\\
+\ \ (blocks\ :\ List\ Block64)\\
+\ \ (good\ :\\
+\ \ \ \ badAnswers\ (List.\allowbreak{}map\ (fun\ x\ \ensuremath{\mapsto}\ code\ (H\ x))\ blocks)\ =\\
+\ \ \ \ \ \ false)\ :\\
+\ \ \ensuremath{\neg}HashEvent\ H\ fun\ x\ \ensuremath{\mapsto}\ x\ \ensuremath{\in}\ blocks
+\end{leanbox}}
+% theorem AnswerCount PanZk.ZkLean.ZkLeanErrorBound PanZk.ZkLean.ErrorBound.badAnswers_le [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanAnswerCount}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ErrorBound.\allowbreak{}badAnswers\_le\ (q\ :\ Nat)\ :\\
+\ \ List.\allowbreak{}countP\ badAnswers\ (words\ (2\ \textasciicircum{}\ 256)\ q)\ *\\
+\ \ \ \ \ \ 2\ \textasciicircum{}\ 257\ \ensuremath{\le}\\
+\ \ \ \ (q\ *\ (q\ {-}\ 1)\ +\ 2\ *\ q\ *\ (1\ +\ 2\ \textasciicircum{}\ 160))\ *\\
+\ \ \ \ \ \ (2\ \textasciicircum{}\ 256)\ \textasciicircum{}\ q
+\end{leanbox}}
+% theorem Attempt PanZk.ZkLean.ZkLeanErrorBound PanZk.ZkLean.ErrorBound.attempt_passes_le [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanAttempt}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ErrorBound.\allowbreak{}attempt\_passes\_le\\
+\ \ \{R\ History\ :\ Type\}\ (S\ :\ List\ R)\\
+\ \ (histories\ :\ List\ History)\ (k\ :\ Nat)\\
+\ \ (check\ :\ History\ \ensuremath{\to}\ CoinCheck\ R)\\
+\ \ (hk\ :\ \ensuremath{\forall}\ (h\ :\ History),\ (check\ h).\allowbreak{}coins\ =\ k)\\
+\ \ (small\ :\ \ensuremath{\forall}\ (h\ :\ History),\ (check\ h).\allowbreak{}Small\ S)\ :\\
+\ \ List.\allowbreak{}countP\ (fun\ o\ \ensuremath{\mapsto}\ (check\ o.\allowbreak{}fst).\allowbreak{}pass\ o.\allowbreak{}snd)\\
+\ \ \ \ \ \ \ \ (List.\allowbreak{}flatMap\\
+\ \ \ \ \ \ \ \ \ \ (fun\ h\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ List.\allowbreak{}map\ (fun\ z\ \ensuremath{\mapsto}\ (h,\ z))\ (tuples\ S\ k))\\
+\ \ \ \ \ \ \ \ \ \ histories)\ *\\
+\ \ \ \ \ \ S.\allowbreak{}length\ \ensuremath{\le}\\
+\ \ \ \ k\ *\ (histories.\allowbreak{}length\ *\ S.\allowbreak{}length\ \textasciicircum{}\ k)
+\end{leanbox}}
+% theorem Total PanZk.ZkLean.ZkLeanErrorBound PanZk.ZkLean.ErrorBound.total_error_le [Classical.choice,Quot.sound,propext]
+\newcommand{\LeanTotal}{\begin{leanbox}
+theorem\ PanZk.\allowbreak{}ZkLean.\allowbreak{}ErrorBound.\allowbreak{}total\_error\_le\ \{\ensuremath{\Omega}\ :\ Type\}\\
+\ \ (outcomes\ :\ List\ \ensuremath{\Omega})\ (q\ s\ :\ Nat)\\
+\ \ (wrong\ argument\ event\ :\ \ensuremath{\Omega}\ \ensuremath{\to}\ Bool)\\
+\ \ (links\ :\ List\ ((Nat\ \ensuremath{\to}\ \ensuremath{\Omega}\ \ensuremath{\to}\ Bool)\ \ensuremath{\times}\ Nat))\\
+\ \ (cases\ :\\
+\ \ \ \ \ensuremath{\forall}\ (o\ :\ \ensuremath{\Omega}),\\
+\ \ \ \ \ \ wrong\ o\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ argument\ o\ =\ true\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ (\ensuremath{\exists}\ j,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ j\ \ensuremath{<}\ q\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ c,\ c\ \ensuremath{\in}\ links\ \ensuremath{\land}\ c.\allowbreak{}fst\ j\ o\ =\ true)\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ event\ o\ =\ true)\\
+\ \ (link\ :\\
+\ \ \ \ \ensuremath{\forall}\ (j\ :\ Nat),\\
+\ \ \ \ \ \ j\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (c\ :\ (Nat\ \ensuremath{\to}\ \ensuremath{\Omega}\ \ensuremath{\to}\ Bool)\ \ensuremath{\times}\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ c\ \ensuremath{\in}\ links\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ List.\allowbreak{}countP\ (c.\allowbreak{}fst\ j)\ outcomes\ *\ s\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ c.\allowbreak{}snd\ *\ outcomes.\allowbreak{}length)\\
+\ \ (hash\ :\\
+\ \ \ \ List.\allowbreak{}countP\ event\ outcomes\ *\ 2\ \textasciicircum{}\ 257\ \ensuremath{\le}\\
+\ \ \ \ \ \ (q\ *\ (q\ {-}\ 1)\ +\ 2\ *\ q\ *\ (1\ +\ 2\ \textasciicircum{}\ 160))\ *\\
+\ \ \ \ \ \ \ \ outcomes.\allowbreak{}length)\ :\\
+\ \ List.\allowbreak{}countP\ wrong\ outcomes\ *\ (s\ *\ 2\ \textasciicircum{}\ 257)\ \ensuremath{\le}\\
+\ \ \ \ List.\allowbreak{}countP\ argument\ outcomes\ *\ (s\ *\ 2\ \textasciicircum{}\ 257)\ +\\
+\ \ \ \ \ \ \ \ q\ *\ (List.\allowbreak{}map\ (fun\ x\ \ensuremath{\mapsto}\ x.\allowbreak{}snd)\ links).\allowbreak{}sum\ *\\
+\ \ \ \ \ \ \ \ \ \ \ \ outcomes.\allowbreak{}length\ *\\
+\ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ 257\ +\\
+\ \ \ \ \ \ (q\ *\ (q\ {-}\ 1)\ +\ 2\ *\ q\ *\ (1\ +\ 2\ \textasciicircum{}\ 160))\ *\\
+\ \ \ \ \ \ \ \ \ \ outcomes.\allowbreak{}length\ *\\
+\ \ \ \ \ \ \ \ s
 \end{leanbox}}
 % end of compiled signatures

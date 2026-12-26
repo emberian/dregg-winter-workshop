@@ -33,7 +33,7 @@ if "--offline" not in sys.argv:
         boxes = new
     need(new == boxes, "generated_theorems.tex differs from the compiled modules; --write replaces it")
 listed = re.findall(r"^% theorem (\w+) (\S+) (\S+) \[(.*)\]$", boxes, re.M)
-need(len(listed) == 24, f"{len(listed)} statements, not 24")
+need(len(listed) == 28, f"{len(listed)} statements, not 28")
 need(len({label for label, *_ in listed}) == len({name for _, _, name, _ in listed}) == len(listed),
      "duplicate theorem or box label")
 for _, _, name, axioms in listed:

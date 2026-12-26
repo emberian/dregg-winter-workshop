@@ -1,9 +1,9 @@
 \section{Machine-checked statements}\label{app:statements}
 
-This appendix reproduces the Lean~4 statements behind Results~\ref{res:cert} to~\ref{res:raw}. They were not typed by hand. A Lean program imports the
+This appendix reproduces the Lean~4 statements behind Results~\ref{res:cert} to~\ref{res:error}. A Lean program imports the
 compiled modules, checks for each theorem that it is defined in the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer; the text between two rules is that output. Hypotheses are printed with their names, and proofs are omitted. The
-generated file records the Git blob identifier of every source file that the modules import.
+generated file records the Git blob identifier of each imported Dsig and PanZk source. The toolchain pins Lean's own modules.
 
 \para{Names.} The development uses its own names, which the body of the paper replaces by standard terms.
 \begin{itemize}\raggedright
@@ -15,15 +15,17 @@ generated file records the Git blob identifier of every source file that the mod
   record of a run of the program \lean{b} over the memory \lean{mem} with the hash relation \lean{h}; its \lean{region} is the procedure entered and \lean{status}
   zero means accepted.
 \item \lean{settledRoot}, \lean{holographicEnvRoot}, \lean{holographicGoalHash}: the statement digest $\rho$, and the digests of environment and goal. \lean{entriesOk} is
-  the receiver's check of its entries.
+  the receiver's check of its entries and table depth.
 \item \lean{HashEvent H Q}: events (a) to (c) of Section~\ref{sec:receiver} among the blocks \lean{Q}. \lean{TraceQueriedSponge}: a block that the run hashed.
-\item \lean{CoinCheck.Small}: a link check that passes on at most the fraction $k/|S|$ of the tuples of its $k$ challenges.
+\item \lean{CoinCheck.Small}: the number of passing tuples times $|S|$ is at most $k|S|^k$ for $k$ challenges.
 \item \lean{SetModel N}, \lean{EnvModel M E}: set models with $N$ universes, and models of an environment in them. \lean{Den} and \lean{Ty}: the value of a term at
   a type, and the set a type denotes.
 \item \lean{Built N cs ds}: the declarations \lean{cs} are in the grammar; \lean{ds} are the names of the plain types among them. \lean{falseE} is
   $\forall P : \Prp.\,P$ in Result~\ref{res:grammar} and the inductive \texttt{False} in Results~\ref{res:sound} and~\ref{res:raw}.
 \item \lean{Teeth.E}: the fixed environment of Result~\ref{res:raw}, with \texttt{False}, equality, numbers, \lean{Exists}, a proposition with two constructors
   and a definition. \lean{RawConv}: untyped conversion.
+\item \lean{code}: a hash value as a number below $2^{256}$. \lean{badAnswers}: a word of hash values that fails the condition of Result~\ref{res:error}(a).
+  \lean{words D q}: the words of $q$ numbers below $D$. \lean{countP p}: how many elements of a list satisfy \lean{p}.
 \end{itemize}
 
 \subsection{Certificates (Result~\ref{res:cert})}
@@ -57,3 +59,8 @@ generated file records the Git blob identifier of every source file that the mod
 \LeanRawTotal
 \LeanRawAll
 \LeanRawNot
+\subsection{Error bounds (Result~\ref{res:error})}
+\LeanEventAnswers
+\LeanAnswerCount
+\LeanAttempt
+\LeanTotal

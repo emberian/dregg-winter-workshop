@@ -11,6 +11,7 @@ import PanZk.ZkLean.KernelModel
 import PanZk.ZkLean.KernelConsistency
 import PanZk.ZkLean.KernelConsistencyBook
 import PanZk.ZkLean.KernelGrammar
+import PanZk.ZkLean.ZkLeanErrorBound
 
 -- The command sees the environment populated by the ordinary Lean importer.
 run_cmd do
