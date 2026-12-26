@@ -247,6 +247,40 @@ impl XofRng {
     /// same thing from the same seed, and then they are the same proof.
     #[cfg(feature = "alloc")]
     pub fn bound(seed: [u8; 32], label: &[u8], parts: &[&[u8]], tables: &[&[u64]]) -> Self {
+        Self::bound_inner(seed, label, parts, None, tables)
+    }
+
+    /// Like [`Self::bound`] with an additional first table, the concatenation of the slices
+    /// passed to `write`. Only one group of eight chunks and the chunk digests are buffered.
+    #[cfg(feature = "alloc")]
+    pub fn bound_streaming(
+        seed: [u8; 32],
+        label: &[u8],
+        parts: &[&[u8]],
+        emit: impl FnOnce(&mut dyn FnMut(&[u64])),
+        tables: &[&[u64]],
+    ) -> Self {
+        let first = {
+            let mut batch = alloc::vec::Vec::new();
+            let mut digests = alloc::vec::Vec::new();
+            emit(&mut |mut words| {
+                while !words.is_empty() {
+                    let n = words.len().min(8 * CHUNK_WORDS - batch.len());
+                    batch.extend_from_slice(&words[..n]);
+                    words = &words[n..];
+                    if batch.len() == 8 * CHUNK_WORDS {
+                        digests.extend(words_digest_x8(&batch));
+                        batch.clear();
+                    }
+                }
+            });
+            finish_table_digest(&digests, &batch)
+        };
+        Self::bound_inner(seed, label, parts, Some(first), tables)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn bound_inner(seed: [u8; 32], label: &[u8], parts: &[&[u8]], first: Option<[u8; 32]>, tables: &[&[u64]]) -> Self {
         let mut s = Sponge::new(12);
         s.absorb(&(label.len() as u64).to_le_bytes());
         s.absorb(label);
@@ -256,7 +290,10 @@ impl XofRng {
             s.absorb(&(p.len() as u64).to_le_bytes());
             s.absorb(p);
         }
-        s.absorb(&(tables.len() as u64).to_le_bytes());
+        s.absorb(&(tables.len() as u64 + u64::from(first.is_some())).to_le_bytes());
+        if let Some(digest) = first {
+            s.absorb(&digest);
+        }
         for t in tables {
             s.absorb(&table_digest(t));
         }
@@ -328,22 +365,30 @@ fn words_digest_x8(words: &[u64]) -> [[u8; 32]; 8] {
     })
 }
 
+#[cfg(feature = "alloc")]
+const CHUNK_WORDS: usize = 1 << 15;
+
 /// A 32-byte digest of a word table: [`words_digest`] of each `2^15`-word chunk (eight at a time, and in
 /// parallel), then `TurboSHAKE256(len || chunk digests)`. One pass over the table at hashing speed, spread
 /// over the worker pool.
 #[cfg(feature = "alloc")]
 pub fn table_digest(words: &[u64]) -> [u8; 32] {
-    const CHUNK_WORDS: usize = 1 << 15;
     let (eights, rest) = words.split_at(words.len() - words.len() % (8 * CHUNK_WORDS));
     let first = crate::par::map_range(eights.len() / (8 * CHUNK_WORDS), 1, |i| {
         words_digest_x8(&eights[8 * CHUNK_WORDS * i..][..8 * CHUNK_WORDS])
     });
+    finish_table_digest(first.as_flattened(), rest)
+}
+
+#[cfg(feature = "alloc")]
+fn finish_table_digest(first: &[[u8; 32]], rest: &[u64]) -> [u8; 32] {
+    let len = first.len() as u64 * CHUNK_WORDS as u64 + rest.len() as u64;
     let last = crate::par::map_range(rest.len().div_ceil(CHUNK_WORDS), 1, |i| {
         words_digest(&rest[CHUNK_WORDS * i..((i + 1) * CHUNK_WORDS).min(rest.len())])
     });
     let mut s = Sponge::new(12);
-    s.absorb(&(words.len() as u64).to_le_bytes());
-    for p in first.as_flattened().iter().chain(&last) {
+    s.absorb(&len.to_le_bytes());
+    for p in first.iter().chain(&last) {
         s.absorb(p);
     }
     let mut out = [0u8; 32];
@@ -371,6 +416,14 @@ mod tests {
             let mut expect = [0u8; 32];
             turboshake256(&cat, DOMAIN_PROVER_RNG, &mut expect);
             assert_eq!(table_digest(&words), expect, "n={n}");
+            let streamed = XofRng::bound_streaming([7; 32], b"t", &[b"stmt"], |write| {
+                write(&[]);
+                for part in words.chunks(1031) {
+                    write(part);
+                }
+            }, &[&[42]]);
+            let flat = XofRng::bound([7; 32], b"t", &[b"stmt"], &[&words, &[42]]);
+            assert_eq!(streamed.position(), flat.position(), "n={n}");
         }
 
         let seed = [7u8; 32];
