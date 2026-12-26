@@ -325,6 +325,30 @@ impl Pins {
     }
 }
 
+/// Slots that a registration by L1's queue may be sealed ahead of the next. Its owner signs the slot when the upload is sent, and cannot know how many names register before its last
+/// part is taken in: sealed for the next slot alone, one registration by anybody ended it. Whoever would end it now registers as many names as it is ahead, in the batches before that
+/// one. The bound keeps one registration from using up the numbers.
+pub const AHEAD: u64 = 1 << 32;
+
+/// How an operation came: in a batch, in a batch and through the account's queue as every first registration goes, or by L1's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Came {
+    Batch = 0,
+    Queued = 1,
+    L1 = 3,
+}
+
+impl Came {
+    fn forced(self) -> bool {
+        self != Came::Batch
+    }
+
+    fn read(b: u8) -> Option<Self> {
+        [Came::Batch, Came::Queued, Came::L1].into_iter().find(|c| *c as u8 == b)
+    }
+}
+
 #[derive(Clone)]
 pub struct State {
     pub setup: Option<Setup>,
@@ -334,7 +358,7 @@ pub struct State {
     pub locks: BTreeMap<Tag, Lock>,
     pub approvals: BTreeMap<Hash, Approval>,
     board: PreOnboardIncarnationBoard,
-    log: Vec<(u64, bool, Arc<[u8]>)>,
+    log: Vec<(u64, Came, Arc<[u8]>)>,
     chain: Hash,
     pins: OnceLock<Result<(Hash, DirectoryRoot), String>>,
     closed: Closed,
@@ -370,18 +394,21 @@ impl State {
         Ok(())
     }
 
-    fn register(&mut self, scope: &Hash, payload: &[u8], forced: bool, record: &str, sig: &str,
+    fn register(&mut self, scope: &Hash, payload: &[u8], came: Came, record: &str, sig: &str,
                 claim: Option<&Approval>, attest: Option<&str>) -> Result<(), String> {
+        let forced = came.forced();
         let raw = hex::decode(record).map_err(err)?;
         let h = header(&raw)?;
         let at = if h.record_seq == 1 { self.records.len() } else {
             self.records.iter().position(|b| header(b).is_ok_and(|r| r.name_key == h.name_key)).ok_or("no such registration")?
         };
         let slot = if h.record_seq == 1 { self.next_slot } else { header(&self.records[at])?.slot_idx };
+        // What L1 ordered was sealed before the names of the batches since: it may be ahead of the next slot, and the slots in between stay empty.
+        let ahead = came == Came::L1 && h.record_seq == 1 && h.slot_idx.checked_sub(slot).is_some_and(|n| n <= AHEAD);
         // A duplicate ordered by L1 still earns a committed refusal receipt,
         // even if another upload has already occupied its proposed slot.
         let occupied = forced && self.machine.entry(&h.name_key).is_some();
-        if h.slot_idx != slot && !occupied { return Err("seal for the current registration slot".into()); }
+        if h.slot_idx != slot && !ahead && !occupied { return Err("seal for the current registration slot".into()); }
         let setup = self.setup.as_ref().ok_or("no directory setup")?;
         if h.mode_tag >= 2 && setup.params.is_empty() { return Err("missing TOPRF committee".into()); }
         let top = bytes(&setup.toprf_key_commit)?;
@@ -415,7 +442,7 @@ impl State {
             self.machine.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?)).map_err(err)?;
         }
         if h.record_seq == 1 {
-            self.next_slot = self.next_slot.checked_add(1).ok_or("no more record slots")?;
+            self.next_slot = h.slot_idx.checked_add(1).ok_or("no more record slots")?;
             self.records.push(raw);
         } else {
             self.records[at] = raw;
@@ -425,8 +452,9 @@ impl State {
 
     /// Execute on a private copy. Caller checks the live funding leg and
     /// submits the returned payout in the very same draft.
-    pub(crate) fn apply(&mut self, scope: &Hash, authority: &Hash, slot: u64, payload: &[u8], forced: bool)
+    pub(crate) fn apply(&mut self, scope: &Hash, authority: &Hash, slot: u64, payload: &[u8], came: Came)
         -> Result<Option<(Lock, ShieldedRecordWire)>, String> {
+        let forced = came.forced();
         let op = Op::decode(payload)?;
         if op.encode() != payload { return Err("non-canonical directory operation".into()); }
         if forced && !matches!(op, Op::Register { .. }) { return Err("not a registration".into()); }
@@ -455,7 +483,7 @@ impl State {
                 self.setup = Some(setup);
             }
             Op::Register { record, signature, attestation } =>
-                self.register(scope, payload, forced, &record, &signature, None, attestation.as_deref())?,
+                self.register(scope, payload, came, &record, &signature, None, attestation.as_deref())?,
             Op::Lock { lock, signature } => {
                 let setup = self.setup.as_ref().ok_or("missing schedule")?;
                 let anchor = lock.anchor()?;
@@ -482,25 +510,25 @@ impl State {
                 let lock = self.locks.remove(&req.slot_tag).ok_or("no escrow")?;
                 let msg = registration_message(scope, &hex::decode(&record).map_err(err)?, Some(&nf));
                 signed(&lock.gate, &digest50_framed(b"solana-squared.graduate/v2", &[&msg, &lock.message(scope)]), &gate_sig)?;
-                self.register(scope, payload, false, &record, &signature, Some(&c), None)?;
+                self.register(scope, payload, Came::Batch, &record, &signature, Some(&c), None)?;
                 self.board.mark_swept(&nf).map_err(err)?;
                 payout = Some((lock, discovery));
             }
         }
-        self.append(slot, forced, payload);
+        self.append(slot, came, payload);
         Ok(payout)
     }
 
-    fn append(&mut self, slot: u64, forced: bool, payload: &[u8]) {
-        self.chain = short_digest(b"solana-squared.directory-action/v2", &[&self.chain, &slot.to_le_bytes(), &[u8::from(forced)], payload]);
-        self.log.push((slot, forced, Arc::from(payload)));
+    fn append(&mut self, slot: u64, came: Came, payload: &[u8]) {
+        self.chain = short_digest(b"solana-squared.directory-action/v2", &[&self.chain, &slot.to_le_bytes(), &[came as u8], payload]);
+        self.log.push((slot, came, Arc::from(payload)));
         self.pins.take();
     }
 
     fn close(&mut self, slot: u64) -> Result<(), String> {
         self.advance(slot)?;
         self.machine.step(&Clock, &od::Action::SealBatch(slot)).map_err(err)?;
-        self.append(slot, false, &[]);
+        self.append(slot, Came::Batch, &[]);
         Ok(())
     }
 
@@ -571,9 +599,9 @@ impl State {
     pub(super) fn write(&self, w: &mut BinWriter) {
         if self.log.is_empty() { return; }
         w.fixed(MAGIC);
-        for (slot, forced, bytes) in &self.log {
+        for (slot, came, bytes) in &self.log {
             w.u64(*slot);
-            w.u8(u8::from(*forced));
+            w.u8(*came as u8);
             w.bytes(bytes);
         }
     }
@@ -583,16 +611,16 @@ impl State {
         if r.is_empty() { return Some(state); }
         if r.fixed::<8>()? != *MAGIC { return None; }
         while !r.is_empty() {
-            let (slot, forced, payload) = (r.u64()?, r.bool()?, r.slice(MAX_TX_BYTES)?);
+            let (slot, came, payload) = (r.u64()?, Came::read(r.u8()?)?, r.slice(MAX_TX_BYTES)?);
             if payload.is_empty() {
-                if forced { return None; }
+                if came.forced() { return None; }
                 state.close(slot).ok()?;
             } else {
                 let authority = match Op::decode(payload).ok()? {
                     Op::Configure { setup, .. } => setup.authority,
                     _ => state.setup.as_ref()?.authority,
                 };
-                state.apply(scope, &authority, slot, payload, forced).ok()?;
+                state.apply(scope, &authority, slot, payload, came).ok()?;
             }
         }
         if !state.log.last()?.2.is_empty() { return None; }
@@ -608,10 +636,11 @@ impl Book {
         if !inbox { self.room()?; }
         // FOCIL and ordinary first registrations follow the same FIFO
         // transition as completed uploads, including its refusal semantics.
-        let forced = forced || matches!(Op::decode(payload)?, Op::Register { ref record, .. }
+        let first = matches!(Op::decode(payload)?, Op::Register { ref record, .. }
             if header(&hex::decode(record).map_err(err)?)?.record_seq == 1);
+        let came = if inbox { Came::L1 } else if first { Came::Queued } else { Came::Batch };
         let mut next = (*names.v2).clone();
-        let output = next.apply(&names.dir.directory_scope(), authority, slot, payload, forced)?;
+        let output = next.apply(&names.dir.directory_scope(), authority, slot, payload, came)?;
         if !inbox && next.machine.receipts().len() != names.v2.machine.receipts().len() {
             return Err("registration refused".into());
         }

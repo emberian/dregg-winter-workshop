@@ -149,6 +149,56 @@ fn forced_registration_and_both_active_readers_use_the_sealed_root() {
     assert_eq!(restored.names.v2.machine.queue().count(), 0);
 }
 
+/// The owner of a name that goes by L1's queue seals its record before the names of the batches in between are known. Sealed some slots ahead, it is registered though another name
+/// was first. A batch's own registration is for the next slot and no other, one by L1 is not behind it nor further ahead than any may be, and whoever restores the state goes on
+/// from the same.
+#[test]
+fn a_registration_by_l1_outlasts_the_names_that_register_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let sealed = |owner: u8, key: Digest, slot: u64| {
+        let owner = principal(owner);
+        let record = LivingPrincipalRecord { record_seq: 1, principal_pin: owner_pin(&owner), edge_label: None, slots: vec![] };
+        let raw = seal_living_record(&[6; 32], &scope, &key, 0, slot, 0, &record, [8; 24]).unwrap();
+        Op::Register { record: hex::encode(&raw), signature: owner_sig(&owner, &registration_message(&scope, &raw, None), names::v2::OWNER_CONTEXT),
+            attestation: Some(sig(&notary, &names::v2::locator_message(&scope, &[0; 50], &raw).unwrap())) }
+    };
+    let by_l1 = |op: &Op| {
+        let (id, parts) = oblivious_naming::forced::upload(&op.encode()).unwrap();
+        let entries: Vec<Entry> = parts.into_iter().map(|brings| {
+            let what = dsig_solana_wire::claim_run::dg(&HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]));
+            Entry { of: Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what }, brings }
+        }).collect();
+        (id, entries)
+    };
+    // Alice seals for five slots ahead and sends all but the last part. Bob's name is in a batch before the one that takes that part in.
+    let (alice, bob) = ([17; 50], [18; 50]);
+    let (id, mut entries) = by_l1(&sealed(7, alice, 5));
+    let last = entries.pop().unwrap();
+    t.take(entries, vec![], &[]);
+    one(&mut t, sealed(8, bob, 0));
+    let told = names_of(&t.take(vec![last], vec![], &[]).data).unwrap();
+    assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
+    let state = &t.state.names.v2;
+    assert_eq!((state.machine.entry(&alice).is_some(), state.machine.entry(&bob).is_some(), state.records.len()), (true, true, 2));
+    let meta = t.state.names.v2_metadata(false).unwrap();
+    assert_eq!(meta["nextSlot"], 6);
+    // The readers' snapshot is of both, with the slots between them empty.
+    names::v2::Pins::read(&meta, &scope, &t.state.names.mail().0).unwrap();
+
+    assert!(t.batch(&[], vec![item(sealed(9, [19; 50], 9))], &[]).results[0].is_err());
+    one(&mut t, sealed(9, [19; 50], 6));
+    let far = 7 + names::v2::AHEAD;
+    for (key, slot, what) in [([20; 50], 6, names::Outcome::Refused), ([21; 50], far + 1, names::Outcome::Refused), ([22; 50], far, names::Outcome::Done)] {
+        let (id, entries) = by_l1(&sealed(key[0], key, slot));
+        assert_eq!(names_of(&t.take(entries, vec![], &[]).data).unwrap().ordered, [(id, what)], "slot {slot}");
+    }
+    let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+    assert_eq!(restored.names.v2.machine.commitment(), t.state.names.v2.machine.commitment());
+    assert_eq!(restored.names.mail(), t.state.names.mail());
+    assert_eq!(restored.names.v2_metadata(false).unwrap()["nextSlot"], far + 1);
+}
+
 #[test]
 fn a_long_sidecar_takes_its_own_room_and_a_batch_closes_once() {
     use panzk_zkvm::solana_squared::oblivious_directory_account as od;
