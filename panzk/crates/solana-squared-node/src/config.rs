@@ -635,7 +635,7 @@ impl NetworkManifest {
         let vault = self.vault_address()?;
         let [chain, instance] = [&self.chain_digest_hex, &self.step_instance_hex].map(|s| s.trim().to_ascii_lowercase());
         let handoff = self.handoff()?;
-        let flow = self.genesis_pool.as_ref().filter(|g| !g.shown_to_l1)
+        let flow = self.genesis_pool.as_ref()
             .and_then(|g| g.flow_epoch_key_hex.as_ref().map(|key| (g, key)))
             .map(|(g, key)| -> Result<_, String> {
                 g.flow_key()?;

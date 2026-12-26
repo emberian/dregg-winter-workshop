@@ -61,6 +61,12 @@ fn salt(p: &ProvedSlab) -> [u8; 32] {
     HostKeccak256.keccak256(&p.proof_bytes)
 }
 
+/// The keys of the circuits of private notes as the slab verifier on Solana seals them.
+fn l1_circuit_keys() -> [(&'static [u8], [u8; 32]); 3] {
+    use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_flow_key, l1_spend_key};
+    [l1_spend_key(), l1_clear_key(), l1_flow_key()]
+}
+
 impl<R: L1Rpc> VaultClient<R> {
     /// The sealed key `payload`, a circuit's with the digest `digest`, of the slab verifier's program at `verifier`; made unless it is there.
     pub fn seal_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
@@ -112,10 +118,9 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Lamports for the accounts of the keys that [`Self::seal_circuits`] has still to make.
     pub fn circuits_cost(&self, m: &NetworkManifest) -> Result<u64, String> {
-        use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
         let Some(p) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1) else { return Ok(0) };
         let program = Pubkey::new_from_array(crate::config::decode_hex_exact("exit_verifier_hex", &p.exit_verifier_hex)?);
-        [l1_spend_key(), l1_clear_key()].into_iter().try_fold(0u64, |sum, (k, d)| {
+        l1_circuit_keys().into_iter().try_fold(0u64, |sum, (k, d)| {
             let at = Pubkey::find_program_address(&[wire::VK_SEED, &self.authority, &d], &program).0;
             let there = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.is_some_and(|h| !h.is_empty());
             Ok(sum + if there { 0 } else { self.rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + k.len())? })
@@ -124,16 +129,14 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Seal the keys of the circuits of private notes, once for the network, by the key that opens its vault: whoever settles finds them under the manifest's names.
     pub fn seal_circuits(&self, m: &NetworkManifest) -> Result<(), String> {
-        use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
         let Some(v) = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1).map(|p| &p.exit_verifier_hex) else { return Ok(()) };
         let verifier = crate::config::decode_hex_exact("exit_verifier_hex", v)?;
-        [l1_spend_key(), l1_clear_key()].into_iter().try_for_each(|(k, d)| self.seal_circuit(&verifier, k, &d).map(|_| ()))
+        l1_circuit_keys().into_iter().try_for_each(|(k, d)| self.seal_circuit(&verifier, k, &d).map(|_| ()))
     }
 
-    /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and both are known here.
+    /// The sealed key of the circuit that `p` is of. Which one that is, is in the account's key, and all are known here.
     fn circuit_of(&self, c: &SlabCheck) -> Result<Pubkey, String> {
-        use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
-        let of = [l1_spend_key(), l1_clear_key()].into_iter().find(|k| k.1 == c.proof.vk_digest).ok_or("a proof of a circuit that this node does not know")?;
+        let of = l1_circuit_keys().into_iter().find(|k| k.1 == c.proof.vk_digest).ok_or("a proof of a circuit that this node does not know")?;
         self.seal_circuit(&c.verifier, of.0, &of.1)
     }
 
@@ -185,9 +188,8 @@ fn checked<R: L1Rpc>(by: &mut impl By<R>, key: Pubkey, c: &SlabCheck) -> Result<
                     }
                 }
                 _ => {
-                    use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
                     if heads.is_none() {
-                        let payload = [l1_spend_key(), l1_clear_key()].into_iter().find(|k| k.1 == p.vk_digest).ok_or("a proof of a circuit that this node does not know")?.0;
+                        let payload = l1_circuit_keys().into_iter().find(|k| k.1 == p.vk_digest).ok_or("a proof of a circuit that this node does not know")?.0;
                         heads = Some(counted_cranks(payload, p, COUNTED.into()).map_err(|e| format!("a proof that does not check: {e}"))?);
                     }
                     let heads = heads.as_ref().expect("just made");

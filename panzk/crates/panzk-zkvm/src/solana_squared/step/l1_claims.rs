@@ -18,6 +18,7 @@ use dsig_solana_wire::vault_floor::{Circuit, Terms};
 
 use super::super::evidence::{Address, Chain, Marks, Proof, SolanaProof, StepChain, VkDesc, World, message_accounts, sizes};
 use super::super::shielded_amm::OnL1;
+use super::super::wallet_book::Shown as WalletShown;
 use super::super::{Delta, Digest, LegStatement, NATIVE, solana_key};
 use super::claims::{Claim, EvItem, consent_digest, leg_usage_of};
 use super::stuck::StuckProof;
@@ -43,6 +44,8 @@ pub enum Show {
     Stuck(StuckProof),
     /// A leg of an account of private notes: the data of `CLAIMS_NOTES`, what is written before it, and the proofs that the program at `verifier` checks beside it.
     Notes { verifier: Address, begin: Vec<u8>, leg: Box<OnL1> },
+    /// A leg under a book's key (`CLAIMS_PROVED`): the book's sealed key digest, the leg's statement digest (`claim_run::proven_leg`), and the 176-byte payload.
+    Proved { book: Address, statement: Root, data: Vec<u8> },
 }
 
 /// The wires of treasuries' updates, by their claims' places.
@@ -212,6 +215,30 @@ pub fn script(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof],
                 let pool = [t.fee.parts, t.fee.cap, t.transfer.parts, t.transfer.cap, p.pool.lamports, p.pool.tokens, p.pool.fees, p.pool.withheld].map(u64::to_le_bytes).concat();
                 Show::Call { op: CLAIMS_POOL, data: [&words(&[*commitment])[..], &numbers, super::super::fission::book().book_digest(), &pool].concat(), signed: Vec::new() }
             }
+            (Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot }, Proof::WalletBook(p)) => {
+                let book = world.wallet_book.filter(|k| l1::book_vk(k) == *vk).ok_or_else(|| no("a wallets' book this world does not know".into()))?;
+                let mut deltas = vec![Delta { asset: NATIVE, delta: moves.lamports }];
+                if moves.asset != NATIVE {
+                    deltas.push(Delta { asset: moves.asset, delta: moves.amount });
+                }
+                let st = LegStatement { tx: wide(tx), key: wide(key), nonce: *nonce, slot: *slot, before: wide(before), after: wide(commitment), deltas };
+                let shown = WalletShown::live(&inst, &wide(vk), &st, (**p).clone());
+                if !shown.check(&world.devices).map_err(no)?.is_empty() {
+                    return Err(no("a wallet leg with stripped signatures cannot be shown to L1".into()));
+                }
+                let statement = dsig_solana_wire::ledger_run::chain_from(
+                    dsig_solana_wire::ledger_run::ZERO,
+                    &[*tx, *key, *commitment, [moves.lamports as u64, moves.asset, moves.amount as u64, 0], *before, *vk, inst, [1, *nonce, *slot, 0]],
+                );
+                let data = [
+                    words(&[*tx, *key, *commitment]),
+                    [moves.lamports as u64, moves.asset, moves.amount as u64].map(u64::to_le_bytes).concat(),
+                    words(&[*before, *vk]),
+                    [*nonce, *slot].map(u64::to_le_bytes).concat(),
+                ]
+                .concat();
+                Show::Proved { book, statement, data }
+            }
             (Claim::Leg { .. }, Proof::Child(_)) => return Err(no("a ledger inside this one, which the batch's own proof shows".into())),
             (Claim::Consent { key, next, nonce, .. }, Proof::Signed { desc, signature }) => {
                 let (kind, pk, of) = holder(desc).map_err(no)?;
@@ -293,7 +320,7 @@ fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Dig
     for (i, show) in s.shows.iter().enumerate() {
         let signed: &[Signed] = match show {
             Show::Call { signed, .. } | Show::Transaction { signed, .. } => signed,
-            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } => &[],
+            Show::Admitted { .. } | Show::Stuck(_) | Show::Notes { .. } | Show::Proved { .. } => &[],
         };
         let by = |k: &Address, m: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == m && super::super::operator::signed_by(k, m, &s.1));
         let r = match show {
@@ -301,6 +328,7 @@ fn carried_out(world: &World, of: &StepChain, s: &Script, checks: &BTreeMap<(Dig
             Show::Call { op: CLAIMS_CONSENT, data, .. } => l1::consent(h, data, by),
             Show::Call { op: CLAIMS_POOL, data, .. } => shielded::pool(h, data),
             Show::Notes { verifier, begin, leg } => leg.run(h, m, l1::data_at(s.stack, s.heap), begin, verifier, 1_300_000).map(|_| ()),
+            Show::Proved { book, statement, data } => l1::proven_leg(h, data, checks.get(&(wide(&l1::dg(book)), wide(statement))).map_or(&[], |c| c)),
             Show::Call { data, .. } => l1::floor(h, data),
             Show::Admitted { floor, circuit, numbers, data } => numbers
                 .iter()

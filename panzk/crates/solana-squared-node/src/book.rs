@@ -2552,6 +2552,9 @@ impl Draft {
         let good = |s: &&FlowSwap| env.flow_caps.contains_key(&s.spend.made[0]) && !before.contains(&s.spend.made[0]);
         let mut all: Vec<u32> = self.swaps.iter().filter(good).filter_map(|s| Some(s.item? as u32)).collect();
         all.sort_unstable();
+        if self.w.state.notes.as_ref().is_some_and(|n| n.key.on_l1()) {
+            all.truncate(dsig_solana_wire::claim_run::shielded::MAX_FLOW_ORDERS);
+        }
         if all.len() < LEAST_ORDERS { vec![] } else { all }
     }
 
@@ -2597,9 +2600,6 @@ impl Draft {
             .map_err(|e| format!("malformed Hint-MLWE FlowOrderCiphertext: {e:?}"))?;
         if ciphertext.escrow_note_cm != spend.made[0] {
             return Err("flow ciphertext escrow_note_cm does not match spend's first output note".into());
-        }
-        if notes.key.on_l1() {
-            return Err("this network shows L1 every leg of its shielded account, and L1 has no way yet to be shown how a flow curve's orders are paid: your note is not spent".into());
         }
         if venue_id != amm::flow_venue(&notes.key) {
             return Err("the shielded account trades with its pool alone, and the order is of another venue".into());

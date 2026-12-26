@@ -14,17 +14,33 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
+use dsig_solana_wire::claim_run::shielded as on_l1;
+use dsig_solana_wire::prover::{encode_slbc_vk_payload_for_sbf, extend_slbc_witness, prove_solana_slab_batch_for_sbf};
 use zeroize::Zeroizing;
 
 use super::flow_curve::{FLOW_ESCROW_APP_TAG_DOMAIN, FlowSide};
 use super::flow_keeper::{FlowClear, GRAINS, KeeperFillCap, KeeperMint, TERMS_TAG};
-use super::shielded_note::{Hash, words};
+use super::shielded_note::{FLOW_KEY_SBF, Hash, bytes, words};
+use super::shielded_spend::{Proven, tier};
 use super::tape::Tape;
 use crate::checked;
 
 /// The orders that each of the two circuits settles at most.
 pub const SIZES: [usize; 2] = [4, 16];
+/// The orders that the L1 slab verifier circuit (`flow_settle_4.slbc`) settles at most.
+pub const L1_SIZE: usize = SIZES[0];
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
+
+const L1_FLOW: &[u8] = include_bytes!("../../artifacts/private_defi/flow_settle_4.slbc");
+
+/// `FlowKeeperSettle.settleKey 4` as the verifier on Solana has it, and the digest it is sealed under there.
+pub fn l1_flow_key() -> (&'static [u8], [u8; 32]) {
+    static K: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
+    let k = K.get_or_init(|| encode_slbc_vk_payload_for_sbf(L1_FLOW).expect("the flow settlement circuit lowers to the verifier on Solana"));
+    assert_eq!(k.1, FLOW_KEY_SBF, "FLOW_KEY_SBF mismatch: got {:02x?}", k.1);
+    assert_eq!(k.1, on_l1::FLOW_KEY_SBF, "on_l1::FLOW_KEY_SBF mismatch: got {:02x?}", k.1);
+    (&k.0, k.1)
+}
 
 /// A circuit, and for each of its words the word of Lean `settleCircuit` it is.
 struct Key {
@@ -62,9 +78,13 @@ pub struct Terms {
 }
 
 impl Terms {
-    /// The least circuit with room for the orders, and the public words (Lean `publics`).
-    fn statement(&self, orders: &[Settled]) -> Option<(&'static Key, usize, Vec<u64>)> {
-        let at = SIZES.iter().position(|n| orders.len() <= *n)?;
+    /// The least circuit with room for the orders (or the L1-sized 4-order circuit when `l1`), and the public words (Lean `publics`).
+    fn statement_for(&self, orders: &[Settled], l1: bool) -> Option<(&'static Key, usize, Vec<u64>)> {
+        let at = if l1 {
+            (orders.len() <= L1_SIZE).then_some(0)?
+        } else {
+            SIZES.iter().position(|n| orders.len() <= *n)?
+        };
         // A slot of zeros is an empty one, and the rations are the verifier's to bound.
         if orders.is_empty() || !self.clear.well_formed() || self.money == self.goods || orders.iter().flatten().any(|h| *h == [0; 32]) {
             return None;
@@ -77,25 +97,60 @@ impl Terms {
         Some((&keys()[at], SIZES[at], p))
     }
 
+    #[cfg(test)]
+    fn statement(&self, orders: &[Settled]) -> Option<(&'static Key, usize, Vec<u64>)> {
+        self.statement_for(orders, false)
+    }
+
+    /// Public words of the statement (Lean `publics`), for off-chain or L1 slab verification.
+    pub fn public_words(&self, orders: &[Settled], l1: bool) -> Option<Vec<u64>> {
+        self.statement_for(orders, l1).map(|(_, _, p)| p)
+    }
+
     /// Check that `orders` were paid by these terms. `binding` is what the proof is good for.
     pub fn check(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
-        let (key, _, public) = self.statement(orders).ok_or("no settlement")?;
+        let (key, _, public) = self.statement_for(orders, false).ok_or("no settlement")?;
         checked::slab(&key.circuit, &public, binding, profile, proof).map_err(|e| format!("the settlement: {e}"))
     }
 
-    /// Settle the orders of `caps`: the commitments, in their order, and the proof.
+    /// Check in either off-chain or L1 slab form (`l1` says which form the account's key asks for).
+    pub fn check_for(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &Proven, l1: bool) -> Result<(), String> {
+        let (key, _, public) = self.statement_for(orders, l1).ok_or("no settlement")?;
+        match (proof, l1) {
+            (Proven::Here(p), false) => checked::slab(&key.circuit, &public, binding, profile, p),
+            (p @ Proven::OnL1(_), true) => p.check_l1(l1_flow_key(), &public, profile),
+            _ => Err("a settlement in another form than the account's key asks for".into()),
+        }
+        .map_err(|e| format!("the settlement: {e}"))
+    }
+
+    /// Settle the orders of `caps`: the commitments, in their order, and the off-chain proof.
     pub fn prove(&self, caps: &[KeeperFillCap], binding: &[u8], profile: BinZkProfile, seed: [u8; 32]) -> Result<(Vec<Settled>, SlabCircuitProof), String> {
+        let (orders, proof) = self.prove_for(caps, binding, profile, seed, false)?;
+        let Proven::Here(p) = proof else { unreachable!("off-chain proof") };
+        Ok((orders, p))
+    }
+
+    /// Settle the orders of `caps`, proving for the slab verifier on Solana when `l1` is set.
+    pub fn prove_for(&self, caps: &[KeeperFillCap], binding: &[u8], profile: BinZkProfile, seed: [u8; 32], l1: bool) -> Result<(Vec<Settled>, Proven), String> {
         let paid = caps.iter().map(|c| c.mint(&self.clear, &self.money, &self.goods)).collect::<Option<Vec<_>>>().ok_or("an escrow that does not cover its order")?;
         let orders: Vec<Settled> = caps
             .iter()
             .zip(&paid)
             .map(|(c, m)| [c.escrow(&self.money, &self.goods).commitment(), m.money.commitment(), m.goods.commitment()])
             .collect();
-        let (key, size, public) = self.statement(&orders).ok_or("no settlement")?;
+        let (key, size, public) = self.statement_for(&orders, l1).ok_or("no settlement")?;
         let w = self.witness(caps, &paid, size, &public).ok_or("orders that these terms do not settle")?;
         let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
         let mut rng = XofRng::bound(seed, b"solana-squared/flow-settle/v1", &[binding], &[&w]);
-        let proof = prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("the settlement: {e:?}"))?;
+        let proof = if l1 {
+            let w = Zeroizing::new(extend_slbc_witness(L1_FLOW, &w).map_err(|e| format!("the settlement: {e:?}"))?);
+            let placed: Vec<(u16, u64)> = (0..).zip(public.iter().copied()).collect();
+            let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
+            Proven::OnL1(prove_solana_slab_batch_for_sbf(l1_flow_key().0, &[&w], &[&placed], tier(profile), &entropy).proof_bytes)
+        } else {
+            Proven::Here(prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("the settlement: {e:?}"))?)
+        };
         Ok((orders, proof))
     }
 
@@ -241,5 +296,18 @@ mod tests {
         let into = 2 * (200 - 128);
         let (o, p) = Terms { into, ..more }.prove(&caps, b"leg", BinZkProfile::Everyday80, [7; 32]).unwrap();
         Terms { into, ..more }.check(&o, b"leg", BinZkProfile::Everyday80, &p).unwrap();
+    }
+
+    #[test]
+    fn an_l1_settlement_is_proved_for_the_verifier_on_solana() {
+        let (terms, caps) = batch();
+        let (orders, proof) = terms.prove_for(&caps, b"leg", BinZkProfile::Everyday80, [9; 32], true).unwrap();
+        assert!(matches!(proof, Proven::OnL1(_)));
+        terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).unwrap();
+        assert!(terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, false).is_err());
+        let mut swapped = orders.clone();
+        (swapped[0][1], swapped[1][1]) = (orders[1][1], orders[0][1]);
+        assert!(terms.check_for(&swapped, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
+        assert!(Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
     }
 }

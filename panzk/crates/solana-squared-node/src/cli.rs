@@ -1227,8 +1227,7 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
     let pool = GenesisPoolConfig {
-        // L1 has no way yet to be shown how a flow curve's orders are paid.
-        flow_epoch_key_hex: (!proved && has_pool).then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
+        flow_epoch_key_hex: has_pool.then(|| flow_key(n, &keys_dir)).transpose()?.flatten(),
         pool_address_hex: hex::encode(POOL),
         notes_address_hex: hex::encode(NOTES),
         faucet_pubkey_hex: hex::encode(faucet),

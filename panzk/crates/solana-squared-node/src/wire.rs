@@ -38,6 +38,7 @@ use panzk_zkvm::solana_squared::agile;
 use panzk_zkvm::solana_squared::bounty;
 use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, StepProof, VkDesc};
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolKey, PoolLeg, Rate, Terms as PoolTerms};
+use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
 use panzk_zkvm::solana_squared::operator;
 use panzk_zkvm::solana_squared::private_l3::{Hidden, Pays, PrivateLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
@@ -55,7 +56,8 @@ use panzk_zkvm::solana_squared::vault::{FloorSpec, VaultProof};
 use panzk_zkvm::solana_squared::{Account, Deposit};
 use panzk_zkvm::vk_refine::CircuitDesc;
 use pqtr_core::merkle::Path as MerklePath;
-use pqtr_sched::{Commitment, PublishedTicketKey, TicketRelease};
+use pqtr_core::Slot as EventSlot;
+use pqtr_sched::{Commitment, Kind as EventKind, PublishedTicketKey, Release as SchedRelease, Tag as EventTag, TicketRelease};
 use serde::{Deserialize, Serialize};
 
 use crate::l1_shown::Shown;
@@ -954,6 +956,10 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(8);
             w.bytes(&t.to_bytes());
         }
+        VkDesc::WalletBook(book) => {
+            w.u8(28);
+            w.fixed(book);
+        }
         other => return Err(format!("unsupported VkDesc wire variant: {other:?}")),
     }
     Ok(())
@@ -984,6 +990,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
             let mut b = r.slice(1 << 14)?;
             VkDesc::Agile(Box::new(agile::Terms::read(&mut b).filter(|_| b.is_empty())?))
         }
+        28 => VkDesc::WalletBook(r.fixed::<32>()?),
         _ => return None,
     })
 }
@@ -1329,6 +1336,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.u8(10);
             w.bytes(&l.to_bytes());
         }
+        Proof::WalletBook(l) => {
+            w.u8(28);
+            write_wallet_leg(w, l);
+        }
         // The accounts of the other venues.
         other => {
             w.u8(40);
@@ -1342,6 +1353,225 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
 
 /// Bytes of a leg of a step across instances, at most: it has lines of other instances' statements.
 const MOST_ACROSS: usize = 32 << 20;
+
+fn write_wallet_devices(w: &mut BinWriter, d: &WalletDevices) {
+    w.u8(d.need);
+    w.u8(d.freeze);
+    w.u32(d.keys.len() as u32);
+    for k in &d.keys {
+        w.fixed(k);
+    }
+}
+
+fn read_wallet_devices(r: &mut BinReader<'_>) -> Option<WalletDevices> {
+    let (need, freeze, n) = (r.u8()?, r.u8()?, r.u32()? as usize);
+    if n > 64 {
+        return None;
+    }
+    let keys = (0..n).map(|_| r.fixed::<50>()).collect::<Option<_>>()?;
+    Some(WalletDevices { keys, need, freeze })
+}
+
+fn write_wallet_formula(w: &mut BinWriter, f: &WalletFormula) {
+    match f {
+        WalletFormula::Guardian(i) => {
+            w.u8(0);
+            w.u32(*i);
+        }
+        WalletFormula::After(t) => {
+            w.u8(1);
+            w.u64(*t);
+        }
+        WalletFormula::Threshold(k, l) => {
+            w.u8(2);
+            w.u32(*k);
+            w.u32(l.len() as u32);
+            l.iter().for_each(|sub| write_wallet_formula(w, sub));
+        }
+    }
+}
+
+fn read_wallet_formula(r: &mut BinReader<'_>, depth: usize) -> Option<WalletFormula> {
+    if depth > 32 {
+        return None;
+    }
+    Some(match r.u8()? {
+        0 => WalletFormula::Guardian(r.u32()?),
+        1 => WalletFormula::After(r.u64()?),
+        2 => {
+            let (k, n) = (r.u32()?, r.u32()? as usize);
+            if n > 64 {
+                return None;
+            }
+            let subs = (0..n).map(|_| read_wallet_formula(r, depth + 1)).collect::<Option<_>>()?;
+            WalletFormula::Threshold(k, subs)
+        }
+        _ => return None,
+    })
+}
+
+fn write_wallet_leg(w: &mut BinWriter, l: &WalletLeg) {
+    w.u32(l.policy.guardians.len() as u32);
+    l.policy.guardians.iter().for_each(|g| write_commitment(w, g));
+    w.u32(l.policy.posters.len() as u32);
+    l.policy.posters.iter().for_each(|p| w.fixed(p));
+    write_wallet_formula(w, &l.policy.recovery);
+    w.u64(l.policy.delay);
+
+    write_wallet_devices(w, &l.before.devices);
+    w.u64(l.before.keyset_epoch);
+    w.u64(l.before.freeze_epoch);
+    w.bool(l.before.frozen);
+    w.u32(l.before.slots.len() as u32);
+    for s in &l.before.slots {
+        w.u64(s.count);
+        w.opt(s.request.as_ref(), |w, req| {
+            w.u64(req.lane);
+            write_wallet_devices(w, &req.devices);
+            w.u64(req.posted_at);
+        });
+    }
+
+    match &l.action {
+        WalletMove::Spend => w.u8(0),
+        WalletMove::Freeze => w.u8(1),
+        WalletMove::Unfreeze => w.u8(2),
+        WalletMove::Rotate(d) => {
+            w.u8(3);
+            write_wallet_devices(w, d);
+        }
+        WalletMove::Cancel => w.u8(4),
+        WalletMove::Post(i, d) => {
+            w.u8(5);
+            w.u32(*i);
+            write_wallet_devices(w, d);
+        }
+        WalletMove::Finish(i, rels) => {
+            w.u8(6);
+            w.u32(*i);
+            w.u32(rels.len() as u32);
+            for (g, rel) in rels {
+                w.u32(*g);
+                w.u32(rel.member);
+                w.u8(rel.tag.kind as u8);
+                w.u64(rel.tag.slot.chain_id);
+                w.u64(rel.tag.slot.epoch);
+                w.u64(rel.tag.slot.round);
+                w.u32(rel.tag.slot.outcome);
+                w.fixed(&rel.seed);
+                w.fixed(&rel.key_hash);
+                write_merkle_path(w, &rel.path);
+            }
+        }
+    }
+
+    match &l.approval {
+        WalletApproval::Signed(sigs) => {
+            w.u8(0);
+            w.u32(sigs.len() as u32);
+            for (i, s) in sigs {
+                w.u8(*i);
+                w.bytes(s);
+            }
+        }
+        WalletApproval::Stripped(items) => {
+            w.u8(1);
+            w.u32(items.len() as u32);
+            for (i, h) in items {
+                w.u8(*i);
+                w.fixed(h);
+            }
+        }
+    }
+}
+
+fn read_wallet_leg(r: &mut BinReader<'_>) -> Option<WalletLeg> {
+    let ng = r.u32()? as usize;
+    if ng > 64 {
+        return None;
+    }
+    let guardians = (0..ng).map(|_| read_commitment(r)).collect::<Option<_>>()?;
+    let np = r.u32()? as usize;
+    if np > 64 {
+        return None;
+    }
+    let posters = (0..np).map(|_| r.fixed::<50>()).collect::<Option<_>>()?;
+    let recovery = read_wallet_formula(r, 0)?;
+    let delay = r.u64()?;
+    let policy = WalletPolicy { guardians, posters, recovery, delay };
+
+    let devices = read_wallet_devices(r)?;
+    let (keyset_epoch, freeze_epoch, frozen) = (r.u64()?, r.u64()?, r.bool()?);
+    let ns = r.u32()? as usize;
+    if ns > 64 {
+        return None;
+    }
+    let slots = (0..ns)
+        .map(|_| {
+            let count = r.u64()?;
+            let request = r.opt(|r| {
+                Some(WalletRequest {
+                    lane: r.u64()?,
+                    devices: read_wallet_devices(r)?,
+                    posted_at: r.u64()?,
+                })
+            })?;
+            Some(WalletSlot { count, request })
+        })
+        .collect::<Option<_>>()?;
+    let before = WalletState { devices, keyset_epoch, freeze_epoch, frozen, slots };
+
+    let action = match r.u8()? {
+        0 => WalletMove::Spend,
+        1 => WalletMove::Freeze,
+        2 => WalletMove::Unfreeze,
+        3 => WalletMove::Rotate(read_wallet_devices(r)?),
+        4 => WalletMove::Cancel,
+        5 => WalletMove::Post(r.u32()?, read_wallet_devices(r)?),
+        6 => {
+            let (slot_idx, nr) = (r.u32()?, r.u32()? as usize);
+            if nr > 64 {
+                return None;
+            }
+            let rels = (0..nr)
+                .map(|_| {
+                    let g = r.u32()?;
+                    let member = r.u32()?;
+                    let kind = EventKind::from_u8(r.u8()?)?;
+                    let slot = EventSlot { chain_id: r.u64()?, epoch: r.u64()?, round: r.u64()?, outcome: r.u32()? };
+                    let seed = r.fixed::<64>()?;
+                    let key_hash = r.fixed::<32>()?;
+                    let path = read_merkle_path(r)?;
+                    Some((g, SchedRelease { member, tag: EventTag::new(kind, slot), seed, key_hash, path }))
+                })
+                .collect::<Option<_>>()?;
+            WalletMove::Finish(slot_idx, rels)
+        }
+        _ => return None,
+    };
+
+    let approval = match r.u8()? {
+        0 => {
+            let n = r.u32()? as usize;
+            if n > 64 {
+                return None;
+            }
+            let sigs = (0..n).map(|_| Some((r.u8()?, r.vec(8_192)?))).collect::<Option<_>>()?;
+            WalletApproval::Signed(sigs)
+        }
+        1 => {
+            let n = r.u32()? as usize;
+            if n > 64 {
+                return None;
+            }
+            let items = (0..n).map(|_| Some((r.u8()?, r.fixed::<48>()?))).collect::<Option<_>>()?;
+            WalletApproval::Stripped(items)
+        }
+        _ => return None,
+    };
+
+    Some(WalletLeg { policy, before, action, approval })
+}
 
 /// A leg of [`MempoolAction::AcrossInstances`]: what becomes of an account, and what shows that it may.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1653,6 +1883,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         22 => Proof::Agile(Box::new(agile::AgileLeg::from_bytes(r.slice(MOST_VERIFIER)?)?)),
         23 => Proof::AgileFirst(Box::new(agile::First::from_bytes(r.slice(MOST_VERIFIER)?)?)),
+        28 => Proof::WalletBook(Box::new(read_wallet_leg(r)?)),
         9 => Proof::Bounty(Box::new(bounty::BountyLeg {
             terms: read_bounty_terms(r)?,
             before: read_contract(r)?,
