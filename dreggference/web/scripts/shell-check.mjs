@@ -3,6 +3,7 @@
 // Run against a built site via DIST. Live instruments require real reserves and are checked by the journey scripts.
 //   npm run build && node scripts/shell-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import { createServer } from "node:http";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { extname, join } from "node:path";
@@ -33,19 +34,200 @@ let failed = 0, checks = 0;
 const check = (name, ok, detail = "") => { checks++; if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${!ok && detail ? ": " + detail : ""}`); };
 const browser = await chromium.launch();
 const errors = [];
-async function open(path, scheme = "light", viewport = { width: 1320, height: 900 }) {
+async function open(path, scheme = "light", viewport = { width: 1320, height: 900 }, node) {
   const context = await browser.newContext({ viewport, colorScheme: scheme });
   const page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${path}: console: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${path}: page: ${e.message}`));
-  // No node runs here. It answers every look with a refusal that the page reads.
-  await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ error: "no node in this check" }) }));
+  if (node) await page.routeWebSocket(/.*/, () => {});
+  await page.route(u => u.origin !== origin, r => {
+    const req = r.request(), path = new URL(req.url()).pathname;
+    const answer = node ? { ok: node(path, req.postData()) } : { error: "no node in this check" };
+    return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answer) });
+  });
   page.setDefaultTimeout(6000);
   await page.goto(origin + path);
   await page.waitForSelector("header.top nav a");
   return page;
 }
 const text = (page, sel) => page.locator(sel).first().innerText();
+
+// The live-route tests use a recording node. No action can reach a network.
+const word = n => n.toString(16).padStart(2, "0").repeat(32);
+function fixture() {
+  return {
+    "/network": { name: "Shell fixture", rpc: "http://127.0.0.1", anchor: "00".repeat(156), chain: "00".repeat(50),
+      bridge: word(1), instance: word(2), vault: word(3), oneTime: true, notes: false, markets: true, contracts: true },
+    "/status": { certified_seq: null, vault: null }, "/relays": { relays: 2 },
+    "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
+    "/evm": { accounts: [], admittedCircuits: [] },
+    "/markets": null,
+  };
+}
+
+async function clearingChecks() {
+  const data = fixture(), sent = [], receipt = { promised: false, seq: 7 };
+  const node = (path, raw) => {
+    if (path === "/markets/quote") {
+      const req = JSON.parse(raw);
+      if (req.venue === "root_book") return { venue: word(5), indicative: true, requiredCash: "80", requiredGoods: ["0"] };
+      if (req.venue === "dark_ladder") return { current: data["/markets"].darkLadder, cursorBefore: 1, cursorAfter: 0,
+        netQuoteIntoVault: "-80", netBaseOut: "-1", certValid: true };
+    }
+    if (["/market", "/submit", "/evm/create", "/evm/step"].includes(path)) {
+      sent.push({ path, raw, body: JSON.parse(raw) });
+      if (path !== "/market") return receipt;
+      return sent.at(-1).body.act === "root_book_order" ? { indicative: true, queued: 1 } : { indicative: true, orders: 1, seq: "3" };
+    }
+    if (path.startsWith("/explore/account/")) return { history: [], crossed: [] };
+    return data[path] ?? null;
+  };
+  const page = await open("/#/markets/root-book", "dark", { width: 390, height: 820 }, node);
+  const go = async (hash, title) => {
+    await page.goto(origin + "/#/" + hash);
+    await page.getByRole("heading", { level: 1, name: title, exact: true }).waitFor();
+  };
+  const fit = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  const button = name => page.getByRole("button", { name, exact: true });
+  const fill = async fields => {
+    for (const [name, val] of Object.entries(fields)) await page.locator('[name="' + name + '"]').fill(val);
+  };
+  const dispatch = async name => {
+    await button("Review " + name).click();
+    await button("Send " + name).click();
+    await page.getByText("Node receipt", { exact: true }).first().waitFor();
+    return sent.at(-1);
+  };
+  try {
+    for (const [route, title] of [["root-book", "RootBook"], ["dark-ladder", "DarkLadder"], ["scoring-dealer", "Scoring dealers"], ["polytope-margin", "Polytope margin escrows"]]) {
+      await go("markets/" + route, title);
+      await page.getByText("Inactive on this network.", { exact: true }).waitFor();
+      check("inactive " + route + " has no order form", !await page.locator("main form,main .quote").count() && await fit());
+    }
+    const kernel = { kind: "kernel", address: word(9), owner: word(10), sponsor: word(11), weight: "3", reward: "10", given: "1",
+      bounty: "80", principal: "100", maxNodes: "100", maxSteps: "50", number: "0", slbc: "01", slrn: "02",
+      weights: { mul: "1", and: "2", shifted: "3", shout: "4" } };
+    data["/state"].contracts.push(kernel);
+    // A one-leaf Ethereum account trie. Only the path check uses real evidence.
+    const hash = h => Buffer.from(keccak_256(Buffer.from(h, "hex"))).toString("hex");
+    const leaf = "f86aa120" + hash("ab".repeat(20)) + "b846f8448080a0" + word(20) + "a0" + word(21);
+    data["/evm"].accounts.push({ address: word(255), root: hash(leaf), asset: "0", seq: "0", chain: "1", token: "ab".repeat(20),
+      reserve: "12".repeat(20), vk: "cd".repeat(50), port: [], unit: "1", verifiedWeth9: false, hasLocalVault: true });
+    data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), ranges: [], sqrtPrice: "18446744073709551616" },
+      hall: { address: word(14), market: { goods: [] }, waiting: [], ended: [], resolved: [] },
+      darkLadder: { address: word(4), asset: "1", lotSize: "10", cursor: 1, totalLots: 2, baseLots: "1", quoteLamports: "80",
+        backed: true, boundaryPrice: "80", lastClear: null, bins: [{ price: "80", filledLots: "1", openLots: "1", totalLots: "2" }] },
+      rootBook: { venue: word(5), cash: word(6), assets: [word(7)], channels: 2, tiers: 4, queuedOrders: 1, indicative: true, lastClear: null },
+      claims: [{ name: "Weather", of: { address: word(15), q: "100", shape: { ranges: { cuts: ["10"] } }, legs: ["Cold", "Warm"] },
+        dealer: { address: word(8), cash: "12", b: "4", subsidy: "9", inventory: ["2","3"], pricesQ62: [], nurbsDensity: [],
+          trades: "1", feesCollected: "1", kappaBps: "2", kappaPrimeBps: "3" } }],
+      polytopeCovers: [{ escrow: word(16), owner: word(17), posted: "120", lockedLamports: "120", settled: false,
+        markets: [word(15)], separableCollateral: "130", savings: "10", certDigest: word(18), bands4Proven: false, needsOpening: true }] };
+    await page.reload();
+    await go("markets/scoring-dealer", "Scoring dealer");
+    await page.getByText("Cash / subsidy", { exact: true }).waitFor();
+    check("dealer opens its canonical account", page.url().includes("/scoring-dealer/") && await fit());
+    await go("markets/polytope-margin", "Polytope margin");
+    await page.getByText("Originally posted", { exact: true }).waitFor();
+    check("margin links its covered market", (await text(page, "main")).includes("Weather") && await fit());
+    await go("markets/blind-combinatorial", "RootBook");
+    await fill({ owner_hex: word(8), lots: "1 0" });
+    await button("Review order").click();
+    await page.getByText(/Enter 8 numbers/).waitFor();
+    check("invalid tier vector cannot send", sent.length === 0 && !await button("Send order").count());
+    await fill({ lots: "1 0 0 0 0 0 0 0" });
+    const order = await dispatch("order");
+    check("RootBook submits quoted amounts and distinct salts", order.path === "/market" && order.body.act === "root_book_order" &&
+      order.body.cash_amount === 80 && order.body.good_amounts[0] === 0 && order.body.cash_salt_hex.length === 48 &&
+      order.body.good_salts_hex[0] !== order.body.cash_salt_hex && await fit());
+    await button("New request").click();
+    const clear = await dispatch("clear");
+    check("clear uses the bounded search", clear.body.act === "root_book_clear" && clear.body.search_budget === 4096);
+    await go("markets/dark-ladder", "DarkLadder");
+    const sign = async (act, index = 0) => {
+      const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Reversible liquidity ladder" })});
+      if (!await panel.locator("details").evaluate(d => d.open)) await panel.locator("summary").click();
+      await panel.getByLabel(/Signer public key/).fill(word(2));
+      await panel.getByLabel(/Owner account address/).fill(word(255));
+      await panel.getByText("Enter signatures for this request").click();
+      await panel.getByLabel(/Account signature/).fill("01".repeat(64));
+      if (act === "dark_ladder_tap_out") await panel.getByLabel(/Liquidity owner/).fill("02".repeat(64));
+      const response = page.waitForResponse(r => new URL(r.url()).pathname === "/market");
+      await panel.getByText("Submit signed action").click();
+      await response;
+      const result = sent.at(-1);
+      check(act + " uses lossless roots", result.body.act === act && result.raw.includes("18446744073709551615"));
+      return result.body;
+    };
+    await page.getByLabel(/Price per lot/).fill("80");
+    await page.getByLabel("Lots", { exact: true }).fill("1");
+    await sign("dark_ladder_post");
+    await button("Exit all").click();
+    const tap = await sign("dark_ladder_tap_out");
+    check("tap out keeps both signatures", tap.price === null && tap.lp_signature_hex !== tap.account_signature_hex);
+    await button("Sell base").click();
+    await page.getByLabel("Lots to sweep").fill("1");
+    await button("Quote sweep").click();
+    const sweep = await sign("dark_ladder_sweep", 1);
+    check("sell sweep binds the quoted floor", sweep.delta_lots === -1 && sweep.min_quote === 80 && await fit());
+
+    await go("apps/kernel", "Kernel bounty");
+    await fill({ from: word(255), from_new_commitment: word(11), salt: word(10), auth_hex: "01", bounty: "80" });
+    check("kernel fund via direct node", (await dispatch("funding")).body.kind === "kernel_bounty_fund");
+    for (const [action, name] of [["Pay", "payment"], ["Refund", "refund"]]) {
+      await button(action).click();
+      await fill({ to_hex: word(8), lamports: "51", signature_hex: "01".repeat(64) });
+      if (action === "Refund") {
+        await button("Review refund").click();
+        await page.getByText(/exceeds the available amount/).waitFor();
+        check("unreachable bounty only", !await button("Send refund").count());
+        await fill({ lamports: "50" });
+      }
+      const sentAction = await dispatch(name);
+      check("kernel " + action, sentAction.path === "/submit" && sentAction.body.kind === "kernel_bounty_" + action.toLowerCase());
+    }
+    await button("Improve").click();
+    await fill({ salt: word(9), finder_hex: word(11), slbc_hex: "01", slrn_hex: "02", certificate_hex: "03" });
+    check("kernel improvement distinct from row offers", (await dispatch("improvement")).body.kind === "kernel_bounty_improve" && await fit());
+    await go("apps/kernel/new", "Create kernel bounty");
+    await fill({ terms_hex: "01".repeat(136), slbc_hex: "01", slrn_hex: "02" });
+    check("create kernel", (await dispatch("kernel bounty")).body.kind === "kernel_bounty_create");
+    await go("apps/evm/new", "Create EVM account");
+    await fill({ terms_hex: "01".repeat(104) + "000000" });
+    const create = await dispatch("EVM account");
+    check("EVM create uses the front route", create.path === "/evm/create" && !("kind" in create.body));
+    await go("apps/evm", "EVM account");
+    await page.getByText("Inspect storage root and code hash").click();
+    await fill({ path: leaf });
+    await button("Check account path").click();
+    await page.getByText("Storage root", { exact: true }).waitFor();
+    check("account path opens storage and code under the reported root",
+      await page.getByTitle(word(20)).count() === 1 && await page.getByTitle(word(21)).count() === 1);
+    await fill({ path: leaf.slice(0, -2) + "ff" });
+    await button("Check account path").click();
+    check("a changed leaf cannot retain the old storage root", !await page.getByTitle(word(20)).count());
+    await fill({ salt: word(3), moved: "-7", after_root_hex: word(22), evm_proof_hex: "00" + word(4) + "00".repeat(24) });
+    await button("Review step").click();
+    await page.getByText(/starts at another state root/).waitFor();
+    check("stale EVM witness is refused", !await button("Send step").count());
+    await fill({ evm_proof_hex: "00" + hash(leaf) + "00".repeat(24) });
+    const step = await dispatch("step");
+    check("EVM signed step and batch receipt", step.path === "/evm/step" && step.raw.includes("18446744073709551615") &&
+      step.body.moved === -7 && (await text(page, "main")).includes("batch 7") && await fit());
+    if (SHOTS) await page.screenshot({path: SHOTS + "390-evm.png", fullPage: true});
+    await go("apps/kernel/new", "Create kernel bounty");
+    delete receipt.seq;
+    await fill({ terms_hex: "01".repeat(136), slbc_hex: "01", slrn_hex: "02" });
+    await button("Review kernel bounty").click();
+    await button("Send kernel bounty").click();
+    await page.getByText(/incomplete receipt/).waitFor();
+    check("malformed preconfirmation gives no receipt link", !await page.locator('a[href$="/undefined"]').count() &&
+      !await page.getByText("Node receipt", { exact: true }).count());
+  } catch (e) {
+    console.error("On", page.url(), sent.map(t => t.body.kind ?? t.body.act), (await text(page, "main")).slice(0, 1200), errors.slice(-4));
+    throw e;
+  } finally { await page.context().close(); }
+}
 
 try {
   let page = await open("/");
@@ -112,6 +294,7 @@ try {
   await page.getByRole("heading", {name: "Architecture and trust", exact:true}).waitFor();
   check("390 guide picker opens the article", await visible());
   await page.setViewportSize({width:1280,height:820});
+  await page.locator('.docs nav[aria-label="Documentation"]').waitFor({ state: "visible" });
   check("resizing restores guide navigation", await page.locator('.docs nav[aria-label="Documentation"]').isVisible());
   await page.goto(origin + "/#/markets/pool");
   await page.getByRole("heading", { name: "Pool offline" }).waitFor();
@@ -129,6 +312,7 @@ try {
   check("a piece by its digest boots too", (await page.evaluate(() => location.hash)) === "#/apps/studio/0123456789abcdef0123");
   await page.context().close();
 
+  await clearingChecks();
   check("no console error and no page error", errors.length === 0, errors.slice(0, 6).join(" | "));
 } finally {
   await browser.close();

@@ -4,12 +4,16 @@
 // that each one names, so that any page can say of an address what it is and what else is its. A kind of thing that the ledger gets is added here once.
 // All of it is the node's word. What an account holds is checked where it is shown.
 import { createMemo, createResource, createRoot } from "solid-js";
-import type { Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
+import type { DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
 import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
 import type { NodeDesk } from "../wallet-ext/src/credentials";
 import { Reader, base58, said, count, short, sol, some, token } from "./format";
+import type { RootBook } from "./lib/clearing";
+import type { EvmAccount, EvmView } from "./lib/kernel_evm";
 
 export type KernelContract = Pick<Contract, "address" | "owner" | "reward" | "principal" | "bounty"> & {
+  slbc: string; slrn: string; given: string; number: string;
+  weights: { mul: string; and: string; shifted: string; shout: string };
   kind: "kernel"; sponsor: string; weight: string | null; maxNodes: string; maxSteps: string;
 };
 
@@ -34,6 +38,10 @@ export type Thing =
   | { kind: "hall"; address: string; of: Markets["hall"] }
   | { kind: "store"; address: string; hall: string; good: { asset: string; name: string } }
   | { kind: "claims"; address: string; of: ClaimMarket }
+  | { kind: "dark-ladder"; address: string; of: DarkLadder }
+  | { kind: "scoring-dealer"; address: string; of: ScoringDealer; market: string; legs: string[] }
+  | { kind: "polytope-margin"; address: string; of: PolytopeCover }
+  | { kind: "evm"; address: string; of: EvmAccount }
   | { kind: "kernel"; address: string; of: KernelContract }
   | { kind: "contract"; address: string; of: Contract }
   | { kind: "identity"; address: string; of: Evolving }
@@ -52,6 +60,10 @@ export const KINDS: Record<Kind, { one: string; many: string; is: string; place:
   hall: { one: "Bundle hall", many: "Bundle hall", is: "Each batch clears orders for bundles at a single price per good.", place: "markets", guide: "trading" },
   store: { one: "Store account", many: "Store accounts", is: "The bundle hall holds one of its goods in this account.", place: "network", guide: "trading" },
   claims: { one: "Claim market", many: "Claim markets", is: "The outcome determines how the cost of a set is divided among its claims.", place: "markets", guide: "trading" },
+  "dark-ladder": { one: "DarkLadder", many: "DarkLadder", is: "Depth is grouped by price. A sweep moves the boundary between filled and open lots.", place: "markets", guide: "http-api/clearing-venues" },
+  "scoring-dealer": { one: "Scoring dealer", many: "Scoring dealers", is: "The dealer prices a basket against its current inventory.", place: "markets", guide: "http-api/clearing-venues" },
+  "polytope-margin": { one: "Polytope margin", many: "Polytope margin escrows", is: "One escrow covers a position across several claim markets.", place: "markets", guide: "http-api/clearing-venues" },
+  evm: { one: "EVM account", many: "EVM accounts", is: "Each step changes a token state committed by an Ethereum state root.", place: "apps", guide: "http-api/evm-accounts" },
   kernel: { one: "Kernel bounty", many: "Kernel bounties", is: "The sponsor rewards a lower measured cost for the same computation.", place: "apps", guide: "replaceable-verifiers" },
   contract: { one: "Bounty contract", many: "Bounty contracts", is: "The bounty pays for a cheaper circuit that does the same work.", place: "apps", guide: "replaceable-verifiers" },
   identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", place: "apps", guide: "replaceable-verifiers" },
@@ -82,6 +94,7 @@ export const RECORDS = {
   job: ["Proof jobs", "network/provers"], door: ["Credential doors", "apps/credentials"],
   chain: ["Followed chain", "network/chains"], node: ["Node", "network/node"],
   wallet: ["Wallet", "you"], note: ["Private note", "you/notes"], link: ["Payment link", "you/pay"],
+  rootBook: ["RootBook", "markets/root-book"], blindCombinatorial: ["BlindCombinatorial", "markets/root-book"],
   range: ["Liquidity range", "markets/clmm"], offer: ["Offer", "markets/book"], order: ["Bundle order", "markets/hall"],
   claim: ["Claim", "markets/claims"], interchain: ["Interchain", "network/chains"],
   name: ["Names", "apps/names"], piece: ["Studio", "apps/studio"], issuer: ["Issuer", "apps/credentials"],
@@ -104,7 +117,7 @@ export function label(t: Thing): string {
 }
 /** What a thing is called where nothing else says which one it is: with its address, where there may be several of its name. */
 export function nameOf(t: Thing): string {
-  const several = t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
+  const several = t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
   return several ? (t.kind === "book" ? "Order book" : label(t)) + " " + short(base58(t.address), 5, 4) : label(t);
 }
 
@@ -122,6 +135,10 @@ export function standing(t: Thing): string {
     case "hall": return `${some(t.of.market.goods.length, "good")}, ${some(t.of.waiting.length, "order")} waiting, batch ${t.of.batch}`;
     case "store": return "Asset " + t.good.asset;
     case "claims": return t.of.outcome ? "Settled" : t.of.hall ? `Open, ${some(t.of.hall.waiting.length, "order")} waiting` : "Awaiting outcome";
+    case "dark-ladder": return t.of.backed ? some(t.of.totalLots, "lot") + ", " + t.of.baseLots + " open" : "Backing unavailable";
+    case "scoring-dealer": return t.of.trades + " trades, " + sol(t.of.cash) + " cash";
+    case "polytope-margin": return t.of.settled ? "Settled" : t.of.lockedLamports ? sol(t.of.lockedLamports) + " locked" : sol(t.of.posted) + " posted";
+    case "evm": return "Chain " + t.of.chain + ", asset " + t.of.asset + ", step " + t.of.seq;
     case "kernel": return sol(t.of.bounty) + " remaining, " + (t.of.weight === null ? "weight unavailable" : "weight " + count(BigInt(t.of.weight)));
     case "contract": return `${sol(t.of.bounty)} remaining, ${count(BigInt(t.of.cost))} rows`;
     case "identity": return t.of.store === "opened" ? "Its state is public" : "Its state is committed";
@@ -142,6 +159,8 @@ export function refs(t: Thing): Ref[] {
       ...t.of.resolved.flatMap(r => r.orders.map(o => ({ address: o.owner, as: "Order that was met", more: "batch " + r.batch })))];
     case "store": return [{ address: t.hall, as: "Its hall" }];
     case "claims": return [...(t.of.hall?.waiting ?? []).map(o => ({ address: o.owner, as: "Order that waits", more: "batch " + o.batch })), ...(t.of.hall?.ended ?? []).map(o => ({ address: o.owner, as: "Order to take out", more: "batch " + o.batch }))];
+    case "scoring-dealer": return [{ address: t.market, as: "Claim market" }];
+    case "polytope-margin": return [{ address: t.of.owner, as: "Owner" }, ...t.of.markets.map(address => ({ address, as: "Covered market" }))];
     case "kernel": return [{ address: t.of.owner, as: "Owner" }, { address: t.of.sponsor, as: "Sponsor" }];
     case "contract": return [{ address: t.of.owner, as: "Owner" }];
     case "agent": return [...t.of.dues.map(d => ({ address: d.to, as: "Owed by the agent" })), ...t.of.inbox.map(l => ({ address: l.from, as: "Wrote to it" }))];
@@ -155,11 +174,11 @@ type Source = "the markets" | "the directory" | "the studio" | "the ledgers insi
 export type Directory = ReturnType<typeof make>;
 
 function make(chain: Chain) {
-  type Got = { network: ReturnType<Chain["network"]>; things: Thing[]; house: string | null; silent: Source[] };
+  type Got = { network: ReturnType<Chain["network"]>; things: Thing[]; markets: (Markets & { rootBook?: RootBook }) | null; house: string | null; silent: Source[] };
   const [got, { refetch }] = createResource(() => chain.network() && chain.state() ? chain.url() + " " + chain.state()!.batches : undefined, async (): Promise<Got> => {
     const network = chain.network(), node = chain.node(), s = chain.state()!, runs = chain.runs(), silent: Source[] = [], things: Thing[] = [];
     const from = <T,>(has: boolean, ask: () => Promise<T>, what: Source): Promise<T | null> => has ? ask().catch(() => { silent.push(what); return null; }) : Promise.resolve(null);
-    const [markets, names, studio, layers] = await Promise.all([from(runs.markets, () => node.markets(), "the markets"), from(runs.names, () => node.names(), "the directory"),
+    const [markets, names, studio, layers] = await Promise.all([from(runs.markets, () => node.markets() as Promise<(Markets & { rootBook?: RootBook }) | null>, "the markets"), from(runs.names, () => node.names(), "the directory"),
       from(runs.studio, () => node.studio(), "the studio"), from(runs.layers, () => asked<Layers>(node, "/layers"), "the ledgers inside")]);
     if (s.of) {
       things.push({ kind: "notes", address: s.of.account, of: s.of, cleared: s.cleared, waiting: s.window.length });
@@ -172,7 +191,12 @@ function make(chain: Chain) {
       for (const b of markets.books) things.push({ kind: "book", address: b.address, of: b });
       things.push({ kind: "hall", address: markets.hall.address, of: markets.hall });
       markets.hall.market.goods.forEach((good, i) => { const at = markets.hall.stores[i]; if (at) things.push({ kind: "store", address: at, hall: markets.hall.address, good }); });
-      for (const c of markets.claims) things.push({ kind: "claims", address: c.of.address, of: c });
+      if (markets.darkLadder) things.push({ kind: "dark-ladder", address: markets.darkLadder.address, of: markets.darkLadder });
+      for (const c of markets.claims) {
+        things.push({ kind: "claims", address: c.of.address, of: c });
+        if (c.dealer) things.push({ kind: "scoring-dealer", address: c.dealer.address, of: c.dealer, market: c.of.address, legs: c.of.legs });
+      }
+      for (const cover of markets.polytopeCovers ?? []) things.push({ kind: "polytope-margin", address: cover.escrow, of: cover });
     }
     for (const c of (s.contracts ?? []) as (Contract | KernelContract)[]) {
       if ("kind" in c && c.kind === "kernel") things.push({ kind: "kernel", address: c.address, of: c });
@@ -183,8 +207,14 @@ function make(chain: Chain) {
     const key = names?.key_hex ?? studio?.key_hex;
     if (key) things.push({ kind: "directory", address: key, names, studio });
     if (layers?.child) things.push({ kind: "child", address: layers.child.address, of: layers.child, holder: layers.holder });
-    return { network, things, house: markets?.house ?? null, silent };
+    return { network, things, markets, house: markets?.house ?? null, silent };
   });
+  // Earlier fronts do not serve /evm. Never delay unrelated account pages on it.
+  const [evmData, { refetch: refreshEvm }] = createResource(
+    () => chain.network() && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
+    async () => ({ network: chain.network(), view: await asked<EvmView>(chain.node(), "/evm").catch(() => null) }),
+  );
+  const evm = () => evmData.latest?.network === chain.network() ? evmData.latest?.view : undefined;
   // The issuer can be unavailable while the account index is complete.
   const [desk, { refetch: refreshIssuer }] = createResource(
     () => chain.network() && chain.runs().credentials && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
@@ -194,12 +224,15 @@ function make(chain: Chain) {
   const issuer = () => { const d = issuerResult(); return d && !("error" in d) ? d : undefined; };
   // Keep the current list across batches, never across node switches or reconnects.
   const current = () => got.latest?.network === chain.network() ? got.latest : undefined;
-  const all = () => current()?.things ?? [];
+  const all = createMemo<Thing[]>(() => [
+    ...current()?.things ?? [],
+    ...(evm()?.accounts ?? []).map(of => ({ kind: "evm" as const, address: of.address, of })),
+  ]);
   const by = createMemo(() => new Map(all().map(t => [t.address, t])));
   const named = createMemo(() => { const m = new Map<string, { thing: Thing; ref: Ref }[]>(); for (const thing of all()) for (const ref of refs(thing)) m.set(ref.address, [...m.get(ref.address) ?? [], { thing, ref }]); return m; });
   return {
     /** Every thing, in the order of `KINDS`. */
-    all, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
+    all, markets: () => current()?.markets, evm, refreshEvm, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,

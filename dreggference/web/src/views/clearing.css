@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+.ladder-depth { max-height: 22rem; }
+.dealer-position { width: 100%; }
+.dealer-density { color: var(--blue); }
+.dealer-payout { color: var(--good); }
