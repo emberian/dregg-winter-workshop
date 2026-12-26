@@ -1290,6 +1290,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_parity.so
+/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_note_out.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.opcodes
 /dsig-v2/crates/crossing-counter-sbf/artifacts/stake.so
