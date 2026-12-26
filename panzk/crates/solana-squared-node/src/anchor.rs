@@ -76,7 +76,7 @@ pub fn batch_seal(instance: &[u8; 32], seq: u64, inputs: &[u8]) -> Result<Anchor
         vault: batch_domain(instance),
         log_seq: seq,
         inputs_root: HostKeccak256.keccak256(inputs),
-        zoda_da_root: HostKeccak256.keccak256(&zoda),
+        zoda_da_root: panzk_zkvm::solana_squared::batch::data_root(&zoda),
     })
 }
 

@@ -1443,6 +1443,62 @@ mod tests {
         assert_eq!(node.common.terms.as_ref().unwrap().signers(), [2]);
     }
 
+    /// A member takes the data that a quorum's header commits to and makes the state of that header from it. Whoever serves the batch may sign other data under the header, with the header's own opening or
+    /// with one made for the other data, or a header that names the other data: no member takes any of them.
+    #[test]
+    fn a_member_takes_no_other_data_than_a_quorum_signed() {
+        use crate::again::After;
+        use crate::book::assemble;
+        use crate::config::load_ed25519_signing_key;
+        use crate::core::{Strip, strip_message};
+        use panzk_zkvm::solana_squared::batch::{Availability, publish};
+        use panzk_zkvm::solana_squared::operator::Certificate;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let key = |cfg: &std::path::Path| load_ed25519_signing_key(RoleConfig::load(cfg).unwrap().secret_key_file.unwrap()).unwrap();
+        let (operator, members) = (key(&made.sequencer), made.committee.iter().map(|c| key(c)).collect::<Vec<_>>());
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let every = node.common.manifest.whole_every;
+        let pre = node.common.genesis.clone();
+        let public = PublicPart { slot: 1, prices: [1, 1, 1000], ..PublicPart::default() };
+        let a = assemble(&mut node.common.env, &pre, &public, &[], false).unwrap();
+        let after = After::of(&a.after, every).0;
+        let quorum = |m: &[u8]| Certificate {
+            members: made.manifest.member_pubkeys().unwrap(),
+            signatures: members.iter().enumerate().take(node.common.com.roster.quorum as usize).map(|(i, k)| (i as u32, k.sign(m).to_bytes())).collect(),
+        };
+        let good = Strip {
+            header: a.header, cert: quorum(&cert_message(&digest_of(&a.header))), data: a.data.clone(), availability: a.availability.clone(), operator_sig: [0; 64],
+            after_cert: quorum(&after.message(&a.header)), after, records: a.after.records.clone(), script: Some(a.script.to_bytes()), shown: None,
+        };
+        // The one who makes batches serves each, and signs it.
+        let served = |s: Strip| Strip { operator_sig: operator.sign(&strip_message(&s.header, &s.data, &s.availability)).to_bytes(), ..s };
+        let mut data = good.data.clone();
+        data[0] ^= 1;
+        let (zoda, coded) = publish(&data).unwrap();
+        assert_ne!(zoda, a.header.zoda);
+        let opened = |h: &Header| Availability::open(h, &data, &coded).unwrap();
+        let named = Header { zoda, ..a.header };
+        let short = Strip { data: good.data[..good.data.len() - 8].to_vec(), ..good.clone() };
+        for (what, bad, why) in [
+            ("a changed byte", Strip { data: data.clone(), ..good.clone() }, "does not open under the header"),
+            ("a missing word", short, "does not open under the header"),
+            ("another opening", Strip { data: data.clone(), availability: opened(&a.header), ..good.clone() }, "does not open under the header"),
+            ("another header", Strip { header: named, data: data.clone(), availability: opened(&named), ..good.clone() }, "signed the header"),
+        ] {
+            let e = node.handle(NodeIn::Net { from: PeerId::Sequencer, msg: served(bad).to_msg() }).unwrap_err();
+            assert!(e.contains(why), "{what}: {e}");
+            assert_eq!(node.common.newest().seq, 0, "{what}");
+        }
+        node.handle(NodeIn::Net { from: PeerId::Sequencer, msg: served(good).to_msg() }).unwrap();
+        let made = node.common.newest();
+        assert_eq!((made.seq, made.ledger.commitment()), (1, a.header.post_state));
+    }
+
     /// A seat that sends the members a batch of its own, in the last round there is, takes nobody's vote from the sequencer's.
     #[test]
     fn nobody_but_the_sequencer_has_a_batch_voted_on() {

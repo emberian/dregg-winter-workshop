@@ -390,6 +390,12 @@ pub fn publish(bytes: &[u8]) -> Result<([u8; 144], ZodaProverState), BatchError>
     Ok((com.to_bytes(), state))
 }
 
+/// The root of what is published under the commitment `zoda` ([`publish`]), as the members of a committee sign it: of a batch's inputs before anything of them is opened, and of its data in the word that a
+/// custody vault settles by (Lean `settleOf`).
+pub fn data_root(zoda: &[u8; 144]) -> [u8; 32] {
+    HostKeccak256.keccak256(zoda)
+}
+
 impl Availability {
     pub fn open(header: &Header, bytes: &[u8], state: &ZodaProverState) -> Result<Self, BatchError> {
         Self::open_under(&header.to_bytes(), bytes, state)
@@ -460,6 +466,33 @@ fn availability_matches_borrowed_publication_at_size_boundaries() {
     }
     assert_eq!(matrix_vars((16 << 20) - 8), 21);
     assert_eq!(matrix_vars(16 << 20), 22);
+}
+
+/// As many rows of the coded matrix as it has rows of data, whichever they are, make the bytes again, and the root says whether they are those. One fewer make nothing, and a changed one makes other bytes, or none.
+#[test]
+fn any_k_rows_make_the_published_bytes_again() {
+    use dsig_binfield::zoda::reconstruct_from_rows;
+    let data: Vec<u8> = (0..20_000u32).map(|i| (i * 37 + i / 251) as u8).collect();
+    let (zoda, state) = publish(&data).unwrap();
+    let plan = state.plan();
+    let (k, n) = (plan.rows(), plan.encoded_rows());
+    assert!(3 * k < n, "{k} of {n}: the rows of a third of the seats are enough");
+    let again = |rows: &[(usize, Vec<GF2_64>)]| -> Option<Vec<u8>> {
+        let bytes = unmatrix(&reconstruct_from_rows(plan, rows).ok()?)?;
+        (data_root(&publish(&bytes).ok()?.0) == data_root(&zoda)).then_some(bytes)
+    };
+    let rows = |of: &mut dyn Iterator<Item = usize>| of.map(|i| (i, state.x_row(i).to_vec())).collect::<Vec<_>>();
+    // The first, the last, every third, and some out of order.
+    let good = [rows(&mut (0..k)), rows(&mut (n - k..n)), rows(&mut (0..k).map(|i| 3 * i + 1)), rows(&mut (0..k).map(|i| (n - 1 - i * 5 % n) % n))];
+    for r in &good {
+        assert_eq!(again(r).as_ref(), Some(&data));
+        assert_eq!(again(&r[1..]), None);
+    }
+    for (row, word) in [(0, 0), (k / 2, plan.cols() - 1), (k - 1, 1)] {
+        let mut bad = good[1].clone();
+        bad[row].1[word].0 ^= 1;
+        assert_eq!(again(&bad), None);
+    }
 }
 
 // --- Settlement on L1 ---
