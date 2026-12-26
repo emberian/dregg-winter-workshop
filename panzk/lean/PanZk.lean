@@ -421,6 +421,7 @@ import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
 import PanZk.Zkvm.RoundKeyLayer
 import PanZk.Zkvm.MemberVotes
+import PanZk.Zkvm.CommitteeProgram
 import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
