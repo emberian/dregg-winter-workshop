@@ -1,4 +1,6 @@
 import SolanaLift.Bytes
+import SolanaLift.Refine.Loaded
+import Trjitt.SvmSyscalls
 import Dsig.Tooth
 
 /-!
@@ -21,8 +23,9 @@ to that statement.
   halts with success, and the output buffer serializes the circuit's output
   images. The guard and the stores enter only through `OwnerInput.guard`,
   `OwnerInput.balances` and `Certificate.scenario`.
-* `relation_executes` and `transfers` restate this for the registered
-  relation and for an accepted cycle receipt.
+* `relation_executes` gives the run for each step of the registered relation.
+* `transfers` checks the whole ELF against the mainnet manifest and relates
+  each step of an accepted receipt to that program and its runtime load.
 -/
 
 namespace SolanaLift.Transfer
@@ -34,7 +37,7 @@ set_option maxRecDepth 48000
 
 /-- The program address the rows fix as the owner of both accounts is
     trjitt's SPL Token program id. -/
-example : ∀ i, i < 4 → programWord i = (readU64LE MainnetBench.splTokenProgramId (8 * i)).toBitVec := by
+theorem token_program_word : ∀ i, i < 4 → programWord i = (readU64LE MainnetBench.splTokenProgramId (8 * i)).toBitVec := by
   decide
 
 /-! ## The serialized input -/
@@ -436,8 +439,52 @@ theorem relation_path {s x t : List Word} (rel : Relation transferStep ports s x
   rw [← e] at stores
   exact stores
 
-/-- The registration supplies one certificate for the bytes. Every step
-    uses this same verified program on any matching serialized input. -/
+/-! ## The program recorded for the Transfer cycle -/
+
+/-- SHA-256 of the captured mainnet SPL Token ELF. -/
+def mainnetTokenDigest : ByteArray := ⟨#[
+  0x81, 0x90, 0xd3, 0xf7, 0xce, 0xb6, 0xcb, 0x7a, 0x7a, 0x8d, 0x89, 0x24, 0xbf, 0xf8, 0x9f, 0x9f,
+  0x61, 0x1e, 0x15, 0xce, 0x1f, 0x80, 0x6f, 0x2b, 0x62, 0x37, 0xf3, 0x31, 0x1a, 0x98, 0xf6, 0x97]⟩
+
+/-- The checked-in record includes the filename and the program address. -/
+def tokenManifest : String := include_str "../../programs/SHA256SUMS"
+
+def tokenManifestEntry (digest : ByteArray) : String :=
+  let hex := digest.data.toList.map fun byte =>
+    let digits := String.ofList (Nat.toDigits 16 byte.toNat)
+    if byte < 16 then "0" ++ digits else digits
+  String.join hex ++ "  spl_token.so  TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\n"
+
+theorem mainnetToken_entry : tokenManifestEntry mainnetTokenDigest = tokenManifest := by
+  decide +kernel
+
+/-- `solana-lift-replay` uses the copied-input ABI with v0 stack frame gaps. -/
+def transferFeatures : Svm.FeatureSet :=
+  { active := fun g => g != Svm.Feature.virtual_address_space_adjustments }
+
+def tokenPin (size : Nat) (digest : ByteArray) : Bool :=
+  decide (size = 108600) && decide (digest = mainnetTokenDigest)
+
+/-- A change to the last bit of the digest or to the ELF length fails the pin. -/
+#tooth tooth_token_pin :
+    tokenPin 108600 mainnetTokenDigest = true ∧
+    tokenPin 108600 (mainnetTokenDigest.set! 31 0x96) = false ∧
+    tokenPin 108599 mainnetTokenDigest = false := by decide +kernel
+
+/-- Check the entire ELF, the lifted instruction path and the runtime's
+load and verification of the same bytes. -/
+def checkTransferProgram (elf : ByteArray) : Bool :=
+  tokenPin elf.size (Trjitt.SvmSyscalls.sha256 elf) &&
+    (Trjitt.Decompile.SplToken.certify elf).isOk &&
+    (Refine.certifyRuntime transferFeatures elf).isOk
+
+private theorem ok_of_isOk {ε α : Type} {r : Except ε α} (ok : r.isOk = true) :
+    ∃ x, r = .ok x := by
+  cases r with
+  | ok x => exact ⟨x, rfl⟩
+  | error e => cases ok
+
+/-- Every step uses this same verified program on any matching serialized input. -/
 def Ran {elf : ByteArray} (c : Certificate elf) (s x t : List Word) : Prop :=
   ∀ (n : UInt64) (b : ByteArray), Input n b s x →
     ∀ (sys : SyscallHandler) (cu : Int64) (fuel : Nat), 76 ≤ cu.toInt →
@@ -460,31 +507,49 @@ variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : PanZk.Zkvm.C
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
-/-- **A receipt of the Transfer cycle**, as the instance of
-    `CycleSound.reaches_chain` at the relation of the emitted circuit: outside
-    the failure event, an accepted receipt at count `n` is `n` consecutive
-    steps from a start the registration admits, rolled into the digest from
-    that start's leaf digest; each is a successful run of the program
-    bytes on any serialized input holding its pre-state, and each is the
-    account effect `effect` with well-formed changes.
-    The caller supplies the certificate of the registered ELF and
-    `Residual` (see `CycleSound`). -/
-theorem transfers {registered : ByteArray} (cert : Certificate registered)
+/-- An accepted Transfer receipt outside the failure event gives a chain
+of the stated length and digest. The checked program hashes to the mainnet
+manifest entry. Its certified image and program agree with the runtime's
+loader and verifier, and every step runs that program on any matching
+serialized input. Both accounts name the SPL Token program as owner. -/
+theorem transfers (elf : ByteArray) (approved : checkTransferProgram elf = true)
     (res : Residual (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
     (clean : ¬ Failure e (Relation transferStep ports) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
-    ∃ (s : List Word) (es : List Entry), e.start a s ∧
-      es.length = PanZk.Zkvm.CycleCounter.value count ∧
-      Executed (Ran cert) s es f.state ∧
-      Executed (fun s _ t => ∀ c ∈ (effect s t).changes, c.WF) s es f.state ∧
-      rolling H (L s) es = f.digest := by
-  obtain ⟨s, es, st, len, exec, digest⟩ := reaches_chain res ok clean
-  exact ⟨s, es, st, len,
-    exec.mono (fun _ _ _ rel _ _ ser sys cu fuel budget =>
+    elf.size = 108600 ∧ Trjitt.SvmSyscalls.sha256 elf = mainnetTokenDigest ∧
+    tokenManifestEntry (Trjitt.SvmSyscalls.sha256 elf) = tokenManifest ∧
+    ∃ (cert : Certificate elf) (loaded : Svm.Elf.Loaded),
+      Trjitt.Decompile.SplToken.certify elf = .ok cert ∧
+      Svm.Elf.load (Svm.Elf.configFor transferFeatures false) elf = .ok loaded ∧
+      loaded.valid transferFeatures false = true ∧
+      Refine.ProgRel cert.prog (loaded.toProgram transferFeatures) ∧
+      Refine.rodataB cert.image loaded = true ∧
+      ∃ (s : List Word) (es : List Entry), e.start a s ∧
+        es.length = PanZk.Zkvm.CycleCounter.value count ∧
+        Executed (Ran cert) s es f.state ∧
+        Executed (fun s x _ => ∀ i, i < 4 →
+          view s x (srcW + 23 + i) = (readU64LE MainnetBench.splTokenProgramId (8 * i)).toBitVec ∧
+          view s x (dstW + 23 + i) = (readU64LE MainnetBench.splTokenProgramId (8 * i)).toBitVec)
+          s es f.state ∧
+        Executed (fun s _ t => ∀ c ∈ (effect s t).changes, c.WF) s es f.state ∧
+        rolling H (L s) es = f.digest := by
+  simp only [checkTransferProgram, tokenPin, Bool.and_eq_true, decide_eq_true_eq] at approved
+  obtain ⟨⟨⟨size, digest⟩, path⟩, runtime⟩ := approved
+  obtain ⟨cert, hc⟩ := ok_of_isOk path
+  obtain ⟨rc, _⟩ := ok_of_isOk runtime
+  obtain ⟨image, prog⟩ := rc.transfer cert rfl
+  obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
+  refine ⟨size, digest, by rw [digest, mainnetToken_entry], cert, rc.loaded, hc, rc.load,
+    rc.valid, by rw [prog]; exact rc.progRel, by rw [image]; exact rc.rodata,
+    s, es, st, len, exec.mono (fun _ _ _ rel _ _ ser sys cu fuel budget =>
       relation_executes rel cert ser sys cu fuel budget),
-    exec.mono (fun _ _ _ rel => (relation_effect rel).1), digest⟩
+    exec.mono (fun _ _ _ rel i hi => ?_),
+    exec.mono (fun _ _ _ rel => (relation_effect rel).1), roll⟩
+  rw [← token_program_word i hi]
+  exact relation_program rel i hi
 
-#assert_std_axioms relation_executes relation_path tooth_empty_elf transfers
+#assert_std_axioms relation_executes relation_path tooth_empty_elf
+#assert_std_axioms token_program_word mainnetToken_entry tooth_token_pin transfers
 
 end SolanaLift.Transfer
