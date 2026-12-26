@@ -119,7 +119,7 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
@@ -518,6 +518,12 @@ export class Wallet {
       }
       if (presents) return { ...signed, admission: hex(proved) };
       if (kind.startsWith("claims")) return { ...signed, proofs: framed(proved).map(hex) };
+      if (kind === "shieldedConsolidate") {
+        // Alone, or with what the venue asks beside it.
+        const [consolidation, admission] = gated ? framed(proved) : [proved];
+        if (!consolidation?.length || (gated && !admission?.length)) throw new Error("Incomplete consolidation proof.");
+        return { ...signed, consolidation: hex(consolidation), ...(admission ? { admission: hex(admission) } : {}) };
+      }
       if (!gated) return { ...signed, spend: hex(proved) };
       const [spend, admission] = framed(proved);
       return { ...signed, spend: hex(spend!), admission: hex(admission!) };

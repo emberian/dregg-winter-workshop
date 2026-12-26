@@ -17,6 +17,8 @@
 //! * with association ([`Innocence`]), for a spend of a shielded note: a JoinSplit proof of the spend's own nullifiers, whose memo
 //!   is the presentation's `DRGLINK/BUS/v1` port, and an association proof of each of its links. The note that is spent is then in
 //!   the clean set and outside the bad one, and its owner named the credential (Lean `gated_trade_sound`). Nobody learns which note.
+//!   A consolidation of up to eight notes comes with a [`MergeAdmission`], which has such a proof for the notes two by two ([`admit_merge`],
+//!   Lean `gated_merge_innocent`): what it makes is clean when every note it takes is.
 //!
 //! **Everybody presents under the venue's own capability** ([`door`]): its key comes from the venue's name, so its holder and its
 //! signature are the same for all and say nothing of who presents. The proof is bound to what it is for by its context
@@ -364,7 +366,7 @@ impl Venue {
 /// What a receiver checks of `a`, handed in at a venue for `subject` in `scope` (Lean `Door.Admits`, `door_sound`). `spent` is the spend it
 /// comes with, if the venue's spends are gated.
 pub fn admit(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission, spent: Option<Spent<'_>>) -> Result<Admitted, Refused> {
-    let admitted = shown(venue, s, scope, subject, a)?;
+    let admitted = shown(venue, s, scope, subject, &a.presentation)?;
     if let Some(depth) = venue.policy.association {
         let no = Refused::Innocence;
         let (sets, spent, i) = (s.sets.ok_or(no("the venue has no association sets"))?, spent.ok_or(no("no spend"))?, a.innocence.as_ref().ok_or(no("none was handed in"))?);
@@ -374,8 +376,8 @@ pub fn admit(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &
 }
 
 /// The presentation's part of [`admit`]: the credential, and nothing of a note.
-fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, a: &Admission) -> Result<Admitted, Refused> {
-    match &a.presentation {
+fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, presentation: &Presentation) -> Result<Admitted, Refused> {
+    match presentation {
         Presentation::UniformBlind(p) if venue.uniform_blind => shown_uniform_blind(&venue.policy, s, scope, subject, p),
         Presentation::StandardSdJwt(p) => shown_standard(venue, Format::SdJwt, s, scope, subject, p),
         Presentation::StandardMdl(p) => shown_standard(venue, Format::Mdl, s, scope, subject, p),
@@ -540,7 +542,7 @@ pub fn claim(
     if book.has(&scope, &a.presentation.outputs().0) {
         return Err(Refused::AlreadyActed);
     }
-    let admitted = shown(venue, s, &scope, subject, a)?;
+    let admitted = shown(venue, s, &scope, subject, &a.presentation)?;
     book.act(&scope, &admitted.tag)?;
     Ok(admitted)
 }
@@ -549,4 +551,30 @@ pub fn claim(
 /// spend's first nullifier, and the scope is [`UNLINKABLE_TRADE_SCOPE`] (`[0u8; 32]`) so gated trades emit zero linkable daily tags.
 pub fn admit_spend(venue: &Venue, s: &Standing<'_>, scope: &Hash, spend: &Spend, a: &Admission) -> Result<Admitted, Refused> {
     admit(venue, s, &UNLINKABLE_TRADE_SCOPE, &spend.nullifiers[0], a, Some(Spent { scope, spend }))
+}
+
+/// Admit a merge of shielded notes at a gated venue (Lean `gated_merge_innocent`): a consolidation under the account's `scope` and the root `anchor` whose
+/// active nullifiers are `nullifiers`. The subject is the first of them and the scope is [`UNLINKABLE_TRADE_SCOPE`], as for a spend. Where the venue asks
+/// for innocence, every proof that is handed in is of notes of that tree under that scope, whose owner names the presentation's port, and every merged
+/// note's nullifier is one of theirs: so each note that the consolidation takes is in the clean set and outside the bad one, and what it makes is clean.
+pub fn admit_merge(venue: &Venue, s: &Standing<'_>, scope: &Hash, anchor: &Hash, nullifiers: &[Hash], a: &MergeAdmission) -> Result<Admitted, Refused> {
+    let no = Refused::Innocence;
+    let subject = nullifiers.first().ok_or(no("no note is merged"))?;
+    let admitted = shown(venue, s, &UNLINKABLE_TRADE_SCOPE, subject, &a.presentation)?;
+    if let Some(depth) = venue.policy.association {
+        let sets = s.sets.ok_or(no("the venue has no association sets"))?;
+        // Each proof is of two notes at most, and a receiver checks no more of them than the merged notes ask for.
+        if a.innocence.len() > nullifiers.len().div_ceil(2) {
+            return Err(no("more proofs than the merged notes ask for"));
+        }
+        let mut innocent = Vec::with_capacity(2 * a.innocence.len());
+        for i in &a.innocence {
+            i.check_held(depth, &sets, scope, anchor, &admitted.port, venue.policy.profile)?;
+            innocent.extend([i.ownership.nf0, i.ownership.nf1]);
+        }
+        if !nullifiers.iter().all(|n| innocent.contains(n)) {
+            return Err(no("a merged note is not shown innocent"));
+        }
+    }
+    Ok(admitted)
 }

@@ -2496,6 +2496,9 @@ pub enum MempoolAction {
     ShieldedConsolidate {
         consolidation_wire_hex: String,
         kept: ShieldedRecordWire,
+        /// With it the merged note is clean before a gated pool: it shows every note that is merged innocent (`MergeAdmission`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_hex: Option<String>,
     },
     /// Settle a `PrivateL3` confidential sBPF v3 child ledger batch into its parent account.
     PrivateL3Settle {

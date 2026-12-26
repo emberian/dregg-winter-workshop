@@ -108,6 +108,7 @@ One JSON object a message, by its `event`:
 | `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer has both notes that it was paid, `{money, goods, clearing_tick, price, size}`. `{waits: false, met: false}`: the sum was opened and no price served both sides. No order is in two sums, so offer it anew; its note is not spent. An error with `in a sum that was opened` says the same of an order whose sum was sealed and not opened in time, and the order that waited beside it has `shut` in the `window` of `/state`. With many producers, whoever takes the order passes it to all the others, with what pays it (`keeperCap`), for any of them may make the next batch: so every producer can read it |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
+| `POST /consolidate` | yes | Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. Before a pool that asks for credentials, `admission` shows every merged note clean, and the new note is clean then; without it the notes are merged and the new one is not |
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
@@ -155,7 +156,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
 | `across_instances` | no | One step of an exchange between ledgers that do not know each other |
-| `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew` | no | What `/faucet`, `/swap`, `/exit` and `/renew` make |
+| `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
 
 An exit is a `transfer_or_exit` with `exit_recipient_hex` and no `to`. To pay an address that has no account yet, give `to_new_vk` and `to_new_commitment`, and the account is made first.
 

@@ -3,13 +3,13 @@
 //!
 //! The browser wallet (`dreggference/web/wallet-ext/wallet-wasm`) includes this file, so the scopes, the tags and the bindings it shows
 //! its user are those a receiver checks. It needs hashes alone. `proofs.rs` makes the proofs, on the same device
-//! (`prover-wasm`), from a [`Presenting`], a [`GatedSpend`] or [`HeldNotes`] in bytes.
+//! (`prover-wasm`), from a [`Presenting`], a [`GatedSpend`], a [`GatedMerge`] or [`HeldNotes`] in bytes.
 
 use dsig_binfield::BinZkProfile;
 use zeroize::Zeroizing;
 
 use super::Digest;
-use super::shielded_note::{Hash, Job};
+use super::shielded_note::{ConsolidateJob, Hash, Job};
 use crate::bushel_host::digest50;
 use crate::tab::{PqSignature, PqVerifierKey};
 use crate::uniform_blind_vc::{IssuerRootAttestation, QuadAuthStep, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, issuer_pk_digest, vc_held_leaf, vc_hold, vc_scope_nullifier};
@@ -138,6 +138,15 @@ pub struct GatedSpend {
     pub credential: Credential,
     pub sets: Option<SetLists>,
     pub spend: Job,
+}
+
+/// Prove a consolidation and what a gated venue asks with it (`admission_for_merge`). The randomness of all is the consolidation's seed.
+#[derive(Clone, Debug)]
+pub struct GatedMerge {
+    pub policy: CredentialPolicy,
+    pub credential: Credential,
+    pub sets: Option<SetLists>,
+    pub merge: ConsolidateJob,
 }
 
 /// Show notes that are held innocent (`Innocence::prove`) to who knows `memo`. Each is a spend under the reader's scope that is of nothing and is
@@ -320,6 +329,32 @@ impl GatedSpend {
         let sets = if r.flag()? { Some(get_sets(&mut r)?) } else { None };
         let g = GatedSpend { policy, credential, sets, spend: get_job(&mut r)? };
         r.end().map(|()| g)
+    }
+}
+
+impl GatedMerge {
+    pub const TAG: &'static [u8; 8] = b"SSQGMRG1";
+
+    /// `None` when the consolidation asks for a profile that no ledger has, or is of other than two to eight notes ([`ConsolidateJob::to_bytes`]).
+    pub fn to_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let merge = self.merge.to_bytes()?;
+        let mut w = writer(Self::TAG, ROOM + self.sets.as_ref().map_or(0, SetLists::room) + merge.len());
+        put_policy(&mut w, &self.policy);
+        put_credential(&mut w, &self.credential);
+        w.flag(self.sets.is_some());
+        if let Some(s) = &self.sets {
+            put_sets(&mut w, s);
+        }
+        w.blob(&merge);
+        Some(Zeroizing::new(w.finish()))
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
+        let mut r = reader(Self::TAG, b)?;
+        let (policy, credential) = (get_policy(&mut r)?, get_credential(&mut r)?);
+        let sets = if r.flag()? { Some(get_sets(&mut r)?) } else { None };
+        let merge = ConsolidateJob::from_bytes(r.blob(1 << 16)?).ok_or(WireError::Invalid("a consolidation to prove"))?;
+        r.end().map(|()| GatedMerge { policy, credential, sets, merge })
     }
 }
 

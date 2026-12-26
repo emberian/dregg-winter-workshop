@@ -86,6 +86,7 @@ Know these limits:
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
 * A batch takes sixteen names, claims and votes together.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
+* A merge of up to eight notes needs none either, and the note it makes without one is not clean. With an admission that shows every merged note in the clean set and outside the bad one, two notes to a proof, the note it makes is clean (Lean `gated_merge_innocent`). The wallet merges only clean notes when it shows its credential.
 
 ## Whom you trust
 

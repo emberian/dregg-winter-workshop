@@ -2148,6 +2148,11 @@ impl Work {
         self.state.doors.as_ref().zip(env.doors.as_ref()).map_or(Ok(true), |(d, e)| d.passes(e, spend, admission, trades))
     }
 
+    /// Whether the note that `merged` makes is clean, by its admission ([`Doors::passes_merge`]).
+    pub(crate) fn passes_merge(&self, env: &Env, merged: &Consolidation, admission: Option<&str>) -> Result<bool, String> {
+        self.state.doors.as_ref().zip(env.doors.as_ref()).map_or(Ok(true), |(d, e)| d.passes_merge(e, merged, admission))
+    }
+
     pub(crate) fn spent(&mut self, key: &ShieldedKey, nfs: impl IntoIterator<Item = Hash>) {
         let epoch = key.epoch(self.slot());
         self.history.spend(nfs, epoch);
@@ -2351,14 +2356,14 @@ impl Work {
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
             }
-            MempoolAction::ShieldedConsolidate { consolidation_wire_hex, kept } => {
+            MempoolAction::ShieldedConsolidate { consolidation_wire_hex, kept, admission_hex } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let consolidation = Consolidation::from_bytes(&unhex("a consolidation", consolidation_wire_hex)?)
                     .ok_or("not a consolidation")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &consolidation.out_cm)?;
                 fresh_consolidate(env, self, notes, &consolidation, &consolidate_binding(&notes.scope()))?;
-                let clean = env.doors.as_ref().and_then(|d| d.pool.as_ref()).is_none();
+                let clean = self.passes_merge(env, &consolidation, admission_hex.as_deref())?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, CONSOLIDATE_SALT, 0, 0];
                 let out_cm = consolidation.out_cm;
                 let nfs = consolidation.active_nullifiers();
@@ -6820,6 +6825,7 @@ mod tests {
         let action = MempoolAction::ShieldedConsolidate {
             consolidation_wire_hex: hex::encode(consolidation.to_bytes()),
             kept: wired(&kept),
+            admission_hex: None,
         };
         let b = t.batch(&[], vec![action.clone()], &[]);
         assert!(b.results[0].is_ok(), "{:?}", b.results);

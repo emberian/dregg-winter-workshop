@@ -366,6 +366,7 @@ import PanZk.Pool.AmbientFlowPrivacy
 import PanZk.Pool.AmbientFlowCurve
 import PanZk.Zkvm.CredentialGate
 import PanZk.Zkvm.CredentialLedger
+import PanZk.Zkvm.CredentialMerge
 import PanZk.Keccak.Keccak256Slab
 import PanZk.Keccak.KeccakCall
 import PanZk.Pool.Pool5JoinSplitEvmSlabEmit

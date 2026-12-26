@@ -3,8 +3,8 @@
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
-use panzk_zkvm::solana_squared::credentials::{Credential, admission_for_spend, claim_subject, vote_subject};
-use panzk_zkvm::solana_squared::shielded_note::Spending;
+use panzk_zkvm::solana_squared::credentials::{Credential, MergeAdmission, admission_for_merge, admission_for_spend, claim_subject, vote_subject};
+use panzk_zkvm::solana_squared::shielded_note::{Consolidating, Owned, Spending, consolidate_binding};
 use panzk_zkvm::uniform_blind_vc::vc_hold;
 
 use super::*;
@@ -165,8 +165,8 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     assert!(DeskState::from_bytes(&n.t.member, &other.to_bytes()).is_err());
 }
 
-/// The admission of `who`'s last offer, by the sets that everybody sees.
-fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<String, String> {
+/// What everybody sees of the pool's sets and of the shielded account: the sets as their trees, the account's notes as a tree, and its scope.
+fn seen(n: &Network) -> (Value, CleanAssociationTree, BadDepositGapTree, SparsePool5Tree, [u8; 32]) {
     let e = n.t.member.doors.as_ref().unwrap();
     let told = n.doors().sets(e, n.t.state.notes.as_ref().unwrap().note_root()).unwrap();
     let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
@@ -177,8 +177,14 @@ fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<Stri
     assert_eq!((clean.root(), bad.root()), (holder::hash(&told["clean_root"]), holder::hash(&told["bad_gap_root"])));
     let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
     n.t.state.leaves.iter().for_each(|cm| drop(tree.insert(*cm).unwrap()));
-    let (owned, made, _until, proved) = who.last.as_ref().unwrap();
     let scope = holder::hash(&told["scope"]);
+    (told, clean, bad, tree, scope)
+}
+
+/// The admission of `who`'s last offer, by the sets that everybody sees.
+fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<String, String> {
+    let (told, clean, bad, tree, scope) = seen(n);
+    let (owned, made, _until, proved) = who.last.as_ref().unwrap();
     let at = n.t.state.leaves.iter().position(|l| *l == owned.note.commitment()).unwrap();
     let spending = Spending::new(scope, who.binding, owned, at.try_into().unwrap(), &tree, *made, 0).unwrap();
     assert_eq!(spending.root, holder::hash(&told["anchor"]));
@@ -244,6 +250,68 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     assert!(n.word(TODAY));
     refused(&n.t.batch(&[], vec![early], &[]).results[0], "other sets");
     assert!(admission(&n, &who[0], &alice, 5).unwrap_err().contains("bad set"));
+}
+
+/// A consolidation of `of`, notes of `who`, into one note at a new address of theirs, proved from `seed`: the action without an admission, and what an
+/// admission of it is made from.
+fn merge(n: &Network, who: &mut Trader, of: &[Owned], seed: u8) -> (MempoolAction, Consolidating) {
+    let (_, _, _, tree, scope) = seen(n);
+    let at = |o: &Owned| u32::try_from(n.t.state.leaves.iter().position(|l| *l == o.note.commitment()).unwrap()).unwrap();
+    let to = who.payee();
+    let (note, kept) = amm::pay_to(&to, NATIVE, of.iter().map(|o| o.note.amount).sum(), &[seed; 32]).unwrap();
+    let inputs: Vec<(&Owned, u32)> = of.iter().map(|o| (o, at(o))).collect();
+    let merging = Consolidating::new(scope, consolidate_binding(&scope), &inputs, &tree, who.guard_of(&to.owner_root()), note.salt).unwrap();
+    let proved = merging.prove(n.t.member.profile(), [seed; 32]).unwrap();
+    (MempoolAction::ShieldedConsolidate { consolidation_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), admission_hex: None }, merging)
+}
+
+/// Clean notes that are merged with an admission make a clean note, at whoever makes the batch and whoever makes it again. The admission shows every
+/// merged note innocent: one that leaves a note out, one of a spend and one that is no admission merge nothing. Merged without one, clean notes make
+/// a note that is good for no trade.
+#[test]
+fn a_gated_pool_keeps_merged_notes_clean_with_an_admission() {
+    let mut n = Network::new(true);
+    n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
+    assert!(n.word(TODAY));
+    let alice = n.held(0, ALICE);
+    let pool = n.t.member.pool.clone().unwrap();
+    n.t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), 400_000_000_000)], vec![], &[]);
+    let mut w = Trader::new(0);
+    let pays = (0..4).map(|_| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+    assert!(n.t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), n.t.state.notes.as_ref().unwrap().note_root()).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
+    let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
+    let paid = all(&n);
+    assert_eq!(clean(&n), paid, "what the faucet pays is clean");
+    let sol = w.notes(&n.t, NATIVE);
+    assert_eq!(sol.len(), 4);
+
+    // Three of the four, two by one proof and the third by another.
+    let (bare, merging) = merge(&n, &mut w, &sol[..3], 1);
+    let (_, clean_set, bad_set, _, _) = seen(&n);
+    let a = admission_for_merge(&policy(&n.told(), "pool"), &alice, &merging, [1; 32], Some((&clean_set, &bad_set)), [2; 32]).unwrap();
+    assert_eq!(a.innocence.len(), 2);
+    let part = MergeAdmission { presentation: a.presentation.clone(), innocence: vec![a.innocence[0].clone()] };
+    let [a, part] = [a, part].map(|a| hex::encode(a.to_bytes().unwrap()));
+    // An admission of a spend: the last offer's, which is of the first note.
+    let until = n.t.state.tip.slot + 40;
+    w.offer(&n.t, false, SOL, 1, until);
+    let of_a_spend = admission(&n, &w, &alice, 3).unwrap();
+    let r = n.t.batch(&[], vec![with(&bare, &part), with(&bare, &of_a_spend), with(&bare, "00"), with(&bare, &a)], &[]).results;
+    refused(&r[0], "a merged note is not shown innocent");
+    refused(&r[1], "not an admission of a merge");
+    refused(&r[2], "not an admission of a merge");
+    assert!(r[3].as_ref().unwrap()["commitment"].is_string(), "{r:?}");
+    let merged = all(&n);
+    assert!(merged.len() == paid.len() + 1 && clean(&n) == merged, "what an admitted merge makes is clean");
+
+    // The fourth note and the merged one, with no word of whose they are: they are merged, and the note they make is clean before nobody.
+    let now = w.notes(&n.t, NATIVE);
+    assert_eq!(now.len(), 2);
+    let (bare, _) = merge(&n, &mut w, &now, 4);
+    assert!(n.t.batch(&[], vec![bare], &[]).results[0].is_ok());
+    assert!(all(&n).len() == merged.len() + 1 && clean(&n) == merged);
+    assert_eq!(w.notes(&n.t, NATIVE).iter().map(|o| o.note.amount).sum::<u64>(), sol.iter().map(|o| o.note.amount).sum::<u64>());
 }
 
 #[test]

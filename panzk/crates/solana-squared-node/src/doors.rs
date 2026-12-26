@@ -14,7 +14,8 @@
 //! holds bad. After a revocation no list from before it counts, so whoever has a proof by one makes it again (`CredentialLedger.revoked_stays_out`).
 //!
 //! **The gated pool** takes a swap only with an admission. A spend without one is let through where it is no trade, and the notes it makes are not clean; nor are the change of a
-//! payment out of a note, and any other note that comes without somebody having said that it is clean ([`Doors::notes`]).
+//! payment out of a note, and any other note that comes without somebody having said that it is clean ([`Doors::notes`]). Notes that are merged make a clean one when the
+//! merge comes with an admission that shows each of them innocent ([`Doors::passes_merge`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,9 +23,10 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, CredentialPolicy, Issuer, ScopedActionBook, Sets, Standing, Venue, admit_spend, claim, claim_subject, no_grants, scope_id, vote_subject,
+    Admission, CredentialPolicy, Innocence, Issuer, MergeAdmission, ScopedActionBook, Sets, Standing, Venue, admit_merge, admit_spend, claim, claim_subject, no_grants, scope_id,
+    vote_subject,
 };
-use panzk_zkvm::solana_squared::shielded_amm::Spend;
+use panzk_zkvm::solana_squared::shielded_amm::{Consolidation, Spend};
 use panzk_zkvm::solana_squared::shielded_note;
 use panzk_zkvm::solana_squared::step::Root;
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
@@ -591,11 +593,24 @@ impl Doors {
             return if trades { Err("This pool takes a trade only with a credential's admission.".into()) } else { Ok(false) };
         };
         let a = Admission::from_bytes(&unhex("admission", hex)?).ok_or("not an admission")?;
-        // By which of the last roots it is, it says itself. The bad set is always the one of now.
-        let by = a.innocence.as_ref().map(|i| i.association[0].0.clean_assoc_root).filter(|r| self.clean.roots.contains(r));
-        let sets = Sets { clean_root: by.unwrap_or_else(|| self.clean.set.root()), bad_gap_root: self.bad.root() };
-        let s = Standing { heartbeats: &self.heartbeats(env), wheel: None, era: self.era, slot: 0, sets: Some(sets) };
+        let s = Standing { heartbeats: &self.heartbeats(env), wheel: None, era: self.era, slot: 0, sets: Some(self.sets_by(a.innocence.as_ref())) };
         admit_spend(venue, &s, scope, spend, &a).map(|_| true).map_err(|e| e.to_string())
+    }
+
+    /// Whether what `merged` makes is clean: before a gated pool, with an admission that shows every note it takes innocent ([`admit_merge`]). An admission
+    /// that is no good is an error. Without one the notes are merged, and what they make is not clean.
+    pub fn passes_merge(&self, env: &DoorsEnv, merged: &Consolidation, admission: Option<&str>) -> Result<bool, String> {
+        let Some((venue, scope)) = &env.pool else { return Ok(true) };
+        let Some(hex) = admission else { return Ok(false) };
+        let a = MergeAdmission::from_bytes(&unhex("admission", hex)?).ok_or("not an admission of a merge")?;
+        let s = Standing { heartbeats: &self.heartbeats(env), wheel: None, era: self.era, slot: 0, sets: Some(self.sets_by(a.innocence.first())) };
+        admit_merge(venue, &s, scope, &merged.anchor, &merged.active_nullifiers(), &a).map(|_| true).map_err(|e| e.to_string())
+    }
+
+    /// The sets an admission is checked by. By which of the last roots of the clean set it is, it says itself. The bad set is always the one of now.
+    fn sets_by(&self, i: Option<&Innocence>) -> Sets {
+        let by = i.map(|i| i.association[0].0.clean_assoc_root).filter(|r| self.clean.roots.contains(r));
+        Sets { clean_root: by.unwrap_or_else(|| self.clean.set.root()), bad_gap_root: self.bad.root() }
     }
 
     /// Take the notes that came to the shielded account at the places from `from` on: into the clean set, or down as not clean. What of it is for the batch's data.

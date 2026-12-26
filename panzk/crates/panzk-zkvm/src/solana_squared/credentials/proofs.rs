@@ -19,7 +19,7 @@ use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_ci
 use zeroize::Zeroizing;
 
 use super::held::{Credential, CredentialPolicy, SetLists, Sets, UNLINKABLE_TRADE_SCOPE, context, short};
-use super::shielded_note::{Hash, Spending};
+use super::shielded_note::{Consolidating, Hash, Spending};
 use super::shielded_spend::Spend;
 use crate::bushel_host::digest50;
 use crate::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode, Pool5PoiPublic, Pool5PoiWitness, prove_poi_uniform, verify_poi_uniform};
@@ -110,6 +110,14 @@ impl Presentation {
 pub struct Admission {
     pub presentation: Presentation,
     pub innocence: Option<Innocence>,
+}
+
+/// What whoever merges notes hands in at a gated venue: one presentation, and the innocence of the notes that are merged, two by two, the last alone when
+/// their number is odd (`Consolidating::pairs`).
+#[derive(Clone, Debug)]
+pub struct MergeAdmission {
+    pub presentation: Presentation,
+    pub innocence: Vec<Innocence>,
 }
 
 /// The spend a gated admission is for, as the venue's account sees it.
@@ -370,9 +378,30 @@ pub fn admission_for_spend(
     Ok(Admission { presentation: Presentation::UniformBlind(presentation), innocence })
 }
 
+/// What a holder hands in with the consolidation `merging`, proved from `seed`: a presentation with a port for the first note's nullifier, and with
+/// association the innocence of every note that is merged, by `sets`. A note that is not in the clean set, or is in the bad one, is an error.
+pub fn admission_for_merge(
+    policy: &CredentialPolicy, c: &Credential, merging: &Consolidating, seed: [u8; 32], sets: Option<(&CleanAssociationTree, &BadDepositGapTree)>, entropy: [u8; 32],
+) -> Result<MergeAdmission, String> {
+    let nullifiers = merging.nullifiers();
+    let subject = nullifiers.first().ok_or("A merge of no notes.")?;
+    let mut rng = XofRng::bound(entropy, b"solana-squared/credential-merge/v1", &[&merging.binding, &merging.root, nullifiers.as_flattened()], &[&c.blind[..]]);
+    let mut fresh = || super::shielded_note::bytes(&std::array::from_fn(|_| rng.next_u64()));
+    let (salt, e1) = (fresh(), fresh());
+    let presentation = present(policy, c, &UNLINKABLE_TRADE_SCOPE, subject, Some(salt), e1)?;
+    let port = presentation.statement.bus_port_commit;
+    let innocence = match (policy.association, sets) {
+        (None, _) => Vec::new(),
+        (Some(_), None) => return Err("The venue asks for the notes' innocence.".into()),
+        (Some(_), Some((clean, bad))) => merging.pairs().iter().map(|pair| Innocence::prove(pair, seed, clean, bad, &port, policy.profile, fresh())).collect::<Result<_, _>>()?,
+    };
+    Ok(MergeAdmission { presentation: Presentation::UniformBlind(presentation), innocence })
+}
+
 // --- Bytes ---
 
 const MAGIC: &[u8; 5] = b"SQAD2";
+const MERGE_MAGIC: &[u8; 5] = b"SQAM1";
 /// The most bytes of a standard presentation.
 const STANDARD: usize = 4 << 20;
 
@@ -462,15 +491,13 @@ impl Innocence {
     }
 }
 
-impl Admission {
-    /// `SQAD2`, the kind, the presentation (`UVP1`; or the two outputs and `SVP1`), and a byte that says whether innocence follows
-    /// ([`Innocence::to_bytes`]).
-    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut out = MAGIC.to_vec();
-        let (kind, standard) = match &self.presentation {
+impl Presentation {
+    /// The kind, and the presentation (`UVP1`; or the two outputs and `SVP1`).
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let (kind, standard) = match self {
             Presentation::UniformBlind(p) => {
                 out.push(0);
-                put_blob(&mut out, &p.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
+                put_blob(out, &p.to_wire_bytes().map_err(|e| format!("{e:?}"))?);
                 (0, None)
             }
             Presentation::StandardSdJwt(p) => (1, Some(p)),
@@ -480,8 +507,63 @@ impl Admission {
         if let Some(p) = standard {
             out.push(kind);
             out.extend([p.scope_tag, p.bus_port_commit].concat());
-            put_blob(&mut out, &p.proof);
+            put_blob(out, &p.proof);
         }
+        Ok(())
+    }
+
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        let standard = |b: &mut &[u8]| {
+            let shown = StandardShown { scope_tag: take_hash(b)?, bus_port_commit: take_hash(b)?, proof: take_blob(b)?.to_vec() };
+            (shown.proof.len() <= STANDARD).then_some(shown)
+        };
+        Some(match take(b, 1)? {
+            [0] => Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?),
+            [1] => Presentation::StandardSdJwt(standard(b)?),
+            [2] => Presentation::StandardMdl(standard(b)?),
+            [3] => Presentation::DovetailMlDsa65(standard(b)?),
+            _ => return None,
+        })
+    }
+}
+
+impl MergeAdmission {
+    /// The most proofs of innocence: one for every two notes of a consolidation.
+    pub const MOST: usize = dreggference_wire::pool5::POOL5_CONSOLIDATE_INPUTS.div_ceil(2);
+
+    /// `SQAM1`, the presentation as an [`Admission`] has it, how many proofs of innocence follow, and each ([`Innocence::to_bytes`]).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.innocence.len() > Self::MOST {
+            return Err("more proofs of innocence than a consolidation has pairs of notes".into());
+        }
+        let mut out = MERGE_MAGIC.to_vec();
+        self.presentation.put(&mut out)?;
+        out.push(self.innocence.len() as u8);
+        self.innocence.iter().for_each(|i| i.put(&mut out));
+        Ok(out)
+    }
+
+    pub fn from_bytes(mut b: &[u8]) -> Option<Self> {
+        let b = &mut b;
+        if take(b, MERGE_MAGIC.len())? != MERGE_MAGIC {
+            return None;
+        }
+        let presentation = Presentation::read(b)?;
+        let n = usize::from(take(b, 1)?[0]);
+        if n > Self::MOST {
+            return None;
+        }
+        let innocence = (0..n).map(|_| Innocence::read(b)).collect::<Option<Vec<_>>>()?;
+        b.is_empty().then_some(MergeAdmission { presentation, innocence })
+    }
+}
+
+impl Admission {
+    /// `SQAD2`, the kind, the presentation (`UVP1`; or the two outputs and `SVP1`), and a byte that says whether innocence follows
+    /// ([`Innocence::to_bytes`]).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut out = MAGIC.to_vec();
+        self.presentation.put(&mut out)?;
         out.push(self.innocence.is_some() as u8);
         if let Some(i) = &self.innocence {
             i.put(&mut out);
@@ -494,17 +576,7 @@ impl Admission {
         if take(b, MAGIC.len())? != MAGIC {
             return None;
         }
-        let standard = |b: &mut &[u8]| {
-            let shown = StandardShown { scope_tag: take_hash(b)?, bus_port_commit: take_hash(b)?, proof: take_blob(b)?.to_vec() };
-            (shown.proof.len() <= STANDARD).then_some(shown)
-        };
-        let presentation = match take(b, 1)? {
-            [0] => Presentation::UniformBlind(UniformBlindVcPresentation::from_wire_bytes(take_blob(b)?).ok()?),
-            [1] => Presentation::StandardSdJwt(standard(b)?),
-            [2] => Presentation::StandardMdl(standard(b)?),
-            [3] => Presentation::DovetailMlDsa65(standard(b)?),
-            _ => return None,
-        };
+        let presentation = Presentation::read(b)?;
         let innocence = match take(b, 1)? {
             [0] => None,
             [1] => Some(Innocence::read(b)?),

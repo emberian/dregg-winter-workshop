@@ -895,7 +895,7 @@ fn renew_action(r: RenewRequest) -> MempoolAction {
 }
 
 fn consolidate_action(r: ConsolidateRequest) -> MempoolAction {
-    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: r.consolidation, kept: r.kept.into() }
+    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: r.consolidation, kept: r.kept.into(), admission_hex: None }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
@@ -1721,7 +1721,7 @@ impl Server {
             "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
             "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
-            "/consolidate" => self.act(path, body, |b| parse(b).map(consolidate_action)).await,
+            "/consolidate" => self.act(path, body, |b| admitted(b, |b| parse(b).map(consolidate_action))).await,
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| (p, r.same)) }).await,
                 Err(e) => bad(e),

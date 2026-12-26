@@ -375,7 +375,10 @@ pub(crate) fn admitted(body: &[u8], read: impl FnOnce(&[u8]) -> Result<MempoolAc
 /// Put the admission that came beside `a` into it. An action that no gate looks at drops it.
 pub(crate) fn with_admission(a: &mut MempoolAction, admission: String) {
     match a {
-        MempoolAction::FlowCurveOrder { admission_hex, .. } | MempoolAction::ShieldedRenew { admission_hex, .. } | MempoolAction::ShieldedExit { admission_hex, .. } => {
+        MempoolAction::FlowCurveOrder { admission_hex, .. }
+        | MempoolAction::ShieldedRenew { admission_hex, .. }
+        | MempoolAction::ShieldedExit { admission_hex, .. }
+        | MempoolAction::ShieldedConsolidate { admission_hex, .. } => {
             *admission_hex = Some(admission);
         }
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } }

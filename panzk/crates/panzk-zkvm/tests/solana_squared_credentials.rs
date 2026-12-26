@@ -9,11 +9,11 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, Credential, CredentialPolicy, DovetailPolicy, Issuer, Presentation, Refused, ScopedActionBook, Sets,
-    StandardPolicy, Standing, UNLINKABLE_TRADE_SCOPE, Venue, admission_for_spend, admit_spend, claim, present,
+    Admission, Credential, CredentialPolicy, DovetailPolicy, Issuer, MergeAdmission, Presentation, Refused, ScopedActionBook, Sets,
+    StandardPolicy, Standing, UNLINKABLE_TRADE_SCOPE, Venue, admission_for_merge, admission_for_spend, admit_merge, admit_spend, claim, present,
     scope_id,
 };
-use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending, note_asset, owner_of};
+use panzk_zkvm::solana_squared::shielded_note::{Consolidating, Owned, Spending, consolidate_binding, note_asset, owner_of};
 use panzk_zkvm::standard_vc::{self, Format, HolderMessage, Pending};
 use panzk_zkvm::uniform_blind_vc::{IssuerEraHeartbeat, vc_hold};
 
@@ -377,6 +377,83 @@ fn two_input_gated_spend_checks_innocence_of_both_notes() {
             .unwrap_err()
             .contains("bad set")
     );
+}
+
+/// Three clean notes at three addresses of one key are merged at a gated venue: the admission shows each of them innocent, two by one proof and the third by
+/// another, and the venue takes the merge as clean. It takes none that leaves a merged note out, none under another root, and none of another
+/// consolidation; and whoever has a merged note in the bad set has no admission to hand in.
+#[test]
+fn a_merge_at_a_gated_venue_shows_every_merged_note_innocent() {
+    let mut issuer = Issuer::new([5; 32], SCHEMA, 40).unwrap();
+    let p = policy(&issuer, Some(6));
+    let venue = Venue::from(p.clone());
+    let alice = enrolled(&mut issuer, ADULT_HERE, 0xA11CE);
+    let heartbeats = [issuer.word().unwrap().1];
+
+    let (pool_scope, asset, key) = ([0x77; 32], note_asset(0), [0x51; 32]);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (mut clean, mut bad) = (CleanAssociationTree::new(6).unwrap(), BadDepositGapTree::new(6).unwrap());
+    // Four notes of the key. The fourth came without anybody having said that it is clean.
+    let owned: Vec<(Owned, u32)> = (0..4u8)
+        .map(|i| {
+            let guard = [0x60 + i; 32];
+            let note = DrgPool5Note::standard(asset, 1_000 + u64::from(i), owner_of(&key, &guard), [9 + i; 24]);
+            let (at, _) = tree.insert(note.commitment()).unwrap();
+            if i < 3 {
+                clean.insert_clean(at.into(), note.commitment()).unwrap();
+            }
+            (Owned { note, key, guard }, at)
+        })
+        .collect();
+    let merging = |of: &[usize]| {
+        let inputs: Vec<(&Owned, u32)> = of.iter().map(|i| (&owned[*i].0, owned[*i].1)).collect();
+        Consolidating::new(pool_scope, consolidate_binding(&pool_scope), &inputs, &tree, [0x6F; 32], [0x2A; 24]).unwrap()
+    };
+    let three = merging(&[0, 1, 2]);
+    let seed = [0x5F; 32];
+    let merged = three.prove(E80, seed).unwrap();
+    merged.check(&pool_scope, &consolidate_binding(&pool_scope), E80).unwrap();
+    let nullifiers = merged.active_nullifiers();
+    assert_eq!((nullifiers.len(), &nullifiers), (3, &three.nullifiers()));
+
+    let sets = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    let s = standing(&heartbeats, &issuer, Some(sets));
+    let a = admission_for_merge(&p, &alice, &three, seed, Some((&clean, &bad)), [0xE4; 32]).unwrap();
+    assert_eq!(a.innocence.len(), 2);
+    let a = MergeAdmission::from_bytes(&a.to_bytes().unwrap()).unwrap();
+    let took = admit_merge(&venue, &s, &pool_scope, &merged.anchor, &nullifiers, &a).unwrap();
+    assert_eq!(took.tag, UNLINKABLE_TRADE_SCOPE);
+    assert_ne!(took.port, [0; 32]);
+
+    let no = |why| Err(Refused::Innocence(why));
+    // The third note's proof is left out, or the first two's.
+    for kept in [0, 1] {
+        let part = MergeAdmission { presentation: a.presentation.clone(), innocence: vec![a.innocence[kept].clone()] };
+        assert_eq!(admit_merge(&venue, &s, &pool_scope, &merged.anchor, &nullifiers, &part), no("a merged note is not shown innocent"));
+    }
+    // The same proof three times is more than three notes ask for, and says nothing of the third.
+    let padded = MergeAdmission { presentation: a.presentation.clone(), innocence: vec![a.innocence[0].clone(); 3] };
+    assert_eq!(admit_merge(&venue, &s, &pool_scope, &merged.anchor, &nullifiers, &padded), no("more proofs than the merged notes ask for"));
+    // Another root of the account, and another account.
+    assert_eq!(admit_merge(&venue, &s, &pool_scope, &[0x44; 32], &nullifiers, &a), no("it is of another spend"));
+    assert_eq!(admit_merge(&venue, &s, &[0x78; 32], &merged.anchor, &nullifiers, &a), no("it is of another spend"));
+    // A consolidation that takes the fourth note too: the three proofs are of three of its four notes, and its first nullifier is the same, so the
+    // presentation holds and the fourth note is what is missing.
+    let four = merging(&[0, 1, 2, 3]);
+    assert_eq!(admit_merge(&venue, &s, &pool_scope, &merged.anchor, &four.nullifiers(), &a), no("a merged note is not shown innocent"));
+    // Whoever merges it has nothing to hand in: the fourth note is in no clean set.
+    assert!(admission_for_merge(&p, &alice, &four, seed, Some((&clean, &bad)), [0xE5; 32]).unwrap_err().contains("clean set"));
+    // Nor has the holder of a note that the issuer holds bad.
+    bad.sanction_deposit(owned[1].1.into()).unwrap();
+    assert!(admission_for_merge(&p, &alice, &three, seed, Some((&clean, &bad)), [0xE6; 32]).unwrap_err().contains("bad set"));
+    // A venue that asks for no innocence takes the credential alone.
+    let open = policy(&issuer, None);
+    let alone = admission_for_merge(&open, &alice, &three, seed, None, [0xE7; 32]).unwrap();
+    assert!(alone.innocence.is_empty());
+    admit_merge(&Venue::from(open), &standing(&heartbeats, &issuer, None), &pool_scope, &merged.anchor, &nullifiers, &alone).unwrap();
+    // The gated one takes no credential alone.
+    let bare = MergeAdmission { presentation: a.presentation.clone(), innocence: Vec::new() };
+    assert_eq!(admit_merge(&venue, &s, &pool_scope, &merged.anchor, &nullifiers, &bare), no("a merged note is not shown innocent"));
 }
 
 #[test]

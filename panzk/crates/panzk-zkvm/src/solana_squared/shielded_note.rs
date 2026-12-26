@@ -798,6 +798,27 @@ impl Consolidating {
     pub fn nullifiers(&self) -> Vec<Hash> {
         self.inputs.iter().map(|inp| pool5_nullifier(&self.sk_spend, &inp.note.commitment(), inp.at.into(), &self.scope)).collect()
     }
+
+    /// The notes two by two, the last alone when their number is odd, each pair as a spend of nothing that is never made: what their innocence before a
+    /// gated venue is proved from (`credentials::admission_for_merge`). The nullifiers of the pairs are [`Self::nullifiers`], in order.
+    pub fn pairs(&self) -> Vec<Spending> {
+        let owned = |i: &ConsolidateInput| Owned { note: i.note, key: self.sk_spend, guard: i.guard };
+        let nothing = DrgPool5Note::standard(self.tx_asset_id, 0, owner_of(&self.sk_spend, &self.out_guard), self.out_salt);
+        self.inputs
+            .chunks(2)
+            .map(|c| Spending {
+                scope: self.scope,
+                binding: self.binding,
+                owned: owned(&c[0]),
+                at: c[0].at,
+                path: c[0].path.clone(),
+                second: c.get(1).map(|i| SecondInput { owned: owned(i), at: i.at, path: i.path.clone() }),
+                root: self.root,
+                made: [nothing; 3],
+                out: 0,
+            })
+            .collect()
+    }
 }
 
 /// An `8-to-1` dust consolidation job for `prover.wasm`. Carries `sk_spend`.
