@@ -20,10 +20,12 @@ premise never established	SolanaLift.Path.ReqHolds	run: the request the hash and
 premise never established	SolanaLift.Path.Table.Matches	run: the table's accesses are the path's records, in order
 premise never established	SolanaLift.Ran.Away	run: two accounts the callee writes back lie apart in the caller memory; came_back proves it under List.Pairwise
 premise never established	SolanaLift.Ran.Builtin	run: the program of the instruction is a precompile or owned by the native loader, read off the table
+premise never established	SolanaLift.Ran.Course.Careful	to prove: of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written
 premise never established	SolanaLift.Ran.Course.Comes	run: the run of the program comes to this call in this state (Meets from its start)
 premise never established	SolanaLift.Ran.Course.Hashed	run: the runtime epoch-rewards sysvar has a 32-byte parent blockhash, as every decoded one has
 premise never established	SolanaLift.Ran.Course.Steady	trust: the programs the run invokes (System, token) leave the same memory when asked the same twice
 premise never established	SolanaLift.Ran.Course.Tokens	trust: the token programs, files on the chain, change no account owner or length when the run invokes them
+premise never established	SolanaLift.Ran.Distinct	to prove: from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that
 premise never established	SolanaLift.Ran.Log	run: the runs of I the executor made in an instruction; a builtin among them made none and kept our System accounts
 premise never established	SolanaLift.Ran.LogAll	run: the runs of I in each instruction of a transaction, by Log
 premise never established	SolanaLift.Ran.Native_.On	meant: KeptAt of the state, the invariant the native programs keep (Inv); resized_on is one step of it
