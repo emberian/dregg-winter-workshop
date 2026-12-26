@@ -1005,6 +1005,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
     let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
     let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
 
+    let one = std::cell::Cell::new(0);
     // A batch of `actions`, made, proved, looked over as the sequencer does, and settled.
     let batch = |env: &mut Env, state: &mut DeskState, actions: Vec<MempoolAction>| -> Assembled {
         l.warp_slots(n.manifest.slot_len).unwrap();
@@ -1039,7 +1040,38 @@ fn accounts_and_private_notes_settle_by_proofs() {
             assert_eq!(l.observe_vault().unwrap().seq, s.seq);
         }
         let t = std::time::Instant::now();
-        let units = l.execute_action(&action(shown)).unwrap();
+        // The turns that the settlement takes, by a stranger that has `lamports`.
+        let by = |lamports: u64, loses: Loses, shown: Option<Shown>| {
+            let prover = Arc::new(Keypair::new());
+            l.airdrop(&prover.pubkey().to_bytes(), lamports).unwrap();
+            let theirs = VaultClient::new(Arc::new(Silent::new(&l, loses)), &n.manifest, Some(prover), None).unwrap();
+            for attempt in 0.. {
+                match theirs.execute_action(&action(shown.clone())) {
+                    Ok(units) => return (units, theirs.rpc.turns.load(Ordering::Relaxed)),
+                    Err(e) => assert!(e.contains("no answer") && attempt < 1_000, "{e}"),
+                }
+            }
+            unreachable!()
+        };
+        let least = l.needs_to_settle(&n.manifest.execution).unwrap();
+        let units = match checks {
+            0 => l.execute_action(&action(shown)).unwrap(),
+            // Whoever has the rent of both proofs' accounts waits for them together.
+            1 => {
+                let (units, turns) = by(least, Loses::Nothing, shown);
+                one.set(turns);
+                units
+            }
+            2 if one.get() > 0 => {
+                let (units, turns) = by(3 * least, Loses::Nothing, shown);
+                println!("one proof takes {} turns, two {turns}", one.get());
+                // What is more is the second leg's, and none of its proof's.
+                assert!(turns <= one.get() + 4, "one proof takes {} turns, two {turns}", one.get());
+                units
+            }
+            // Whoever has what `needs_to_settle` says settles both, wherever it is stopped.
+            _ => by(least, Loses::Answers, shown).0,
+        };
         println!("batch {}: {claims} claims, {checks} proofs of owners, {calls} calls: {units} units, {} ms", s.seq, t.elapsed().as_millis());
         assert_eq!(l.observe_vault().unwrap().seq, s.seq + 1);
         *state = a.after.clone();
@@ -1079,22 +1111,24 @@ fn accounts_and_private_notes_settle_by_proofs() {
     assert_eq!((has(&state, &alice), has(&state, &p.notes)), (i128::from(11 * SOL - fee), i128::from(9 * SOL)));
 
     // Two owners cut their notes into what they keep and a lamport note of one SOL. Nobody is told whose notes they were.
-    let cuts = mine
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            let note = |n, k: u8| DrgPool5Note::standard([0; 32], n, o.note.owner_root, [k + i as u8; 24]);
-            let made = state.notes.as_ref().unwrap().renew(
-                o, o.note.amount - SOL, (o.note.owner_root, [0x40 + i as u8; 24]), (o.note.owner_root, [0x60 + i as u8; 24]), [0; 4], slot(&state), env.profile(), [i as u8; 32],
-            );
-            let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-            assert_eq!(spend.made[1], note(SOL, 0x60).commitment());
-            MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: crate::book::a_record(&spend.made[0]), admission_hex: None }
-        })
-        .collect::<Vec<_>>();
-    for cut in cuts {
-        batch(&mut env, &mut state, vec![cut]);
-    }
+    let cut = |state: &DeskState, of: &[Owned], salts: [u8; 2], env: &Env| -> Vec<MempoolAction> {
+        of.iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let i = i as u8;
+                let note = |n, k: u8| DrgPool5Note::standard([0; 32], n, o.note.owner_root, [k + i; 24]);
+                let made = state.notes.as_ref().unwrap().renew(
+                    o, o.note.amount - SOL, (o.note.owner_root, [salts[0] + i; 24]), (o.note.owner_root, [salts[1] + i; 24]), [0; 4], slot(state), env.profile(), [salts[0] + i; 32],
+                );
+                let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
+                assert_eq!(spend.made[1], note(SOL, salts[1]).commitment());
+                MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: crate::book::a_record(&spend.made[0]), admission_hex: None }
+            })
+            .collect()
+    };
+    // Both in one batch, which has two proofs then.
+    let cuts = cut(&state, &mine, [0x40, 0x60], &env);
+    batch(&mut env, &mut state, cuts);
 
     // One takes the lamports that were left out, to an address on L1. Nobody is told whose note it was.
     let left = Owned { note: DrgPool5Note::standard([0; 32], SOL, mine[0].note.owner_root, [0x60; 24]), ..mine[0] };
@@ -1112,6 +1146,11 @@ fn accounts_and_private_notes_settle_by_proofs() {
     l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 0 }).unwrap();
     assert_eq!(l.balance(&to).unwrap(), gone - fee);
     assert!(l.observe_vault().unwrap().vault_lamports >= 1);
+
+    // Both once more, of what they kept.
+    let kept: Vec<Owned> = (0..2).map(|i| Owned { note: DrgPool5Note::standard([0; 32], mine[i].note.amount - SOL, mine[i].note.owner_root, [0x40 + i as u8; 24]), ..mine[i] }).collect();
+    let cuts = cut(&state, &kept, [0x80, 0xA0], &env);
+    batch(&mut env, &mut state, cuts);
 }
 
 /// An L1 whose answer to the `n`th question for accounts, from 0, is `answer(n, keys)`.
@@ -1237,6 +1276,8 @@ enum Loses {
     Answers,
     /// It carries out every second one.
     Both,
+    /// It answers all of them.
+    Nothing,
 }
 
 /// An L1 that answers no transaction.
@@ -1246,6 +1287,14 @@ struct Silent {
     seen: AtomicU64,
     /// Transactions that landed.
     landed: AtomicU64,
+    /// How often some were waited for.
+    turns: AtomicU64,
+}
+
+impl Silent {
+    fn new(l: &InMemoryLiteSvmL1, loses: Loses) -> Self {
+        Silent { l1: l.rpc.clone(), loses, seen: 0.into(), landed: 0.into(), turns: 0.into() }
+    }
 }
 
 impl L1Rpc for Silent {
@@ -1266,11 +1315,18 @@ impl L1Rpc for Silent {
     }
     fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
         let n = self.seen.fetch_add(1, Ordering::Relaxed);
+        if self.loses == Loses::Nothing {
+            return self.l1.submit(tx);
+        }
         if self.loses == Loses::Answers || n % 2 == 1 {
             self.l1.submit(tx)?;
             self.landed.fetch_add(1, Ordering::Relaxed);
         }
         Err(Unlanded::Unanswered("no answer".into()))
+    }
+    fn submit_all(&self, txs: &[VersionedTransaction], _until: Until) -> Result<Landed, Unlanded> {
+        self.turns.fetch_add(1, Ordering::Relaxed);
+        txs.iter().try_fold(Landed::default(), |l, tx| Ok(Landed { units: l.units + self.submit(tx)?, slot: 0 }))
     }
 }
 
@@ -1278,7 +1334,7 @@ impl Net {
     /// A client of the same keys whose L1 answers no transaction.
     fn cutting(&self, l: &InMemoryLiteSvmL1, loses: Loses) -> VaultClient<Silent> {
         let key = |k: &str| Some(Arc::new(load_solana_keypair(self.keys.join(k)).unwrap()));
-        let rpc = Silent { l1: l.rpc.clone(), loses, seen: 0.into(), landed: 0.into() };
+        let rpc = Silent::new(l, loses);
         VaultClient::new(Arc::new(rpc), &self.manifest, key("payer.key"), key("operator.key")).unwrap()
     }
 }
@@ -1346,8 +1402,8 @@ impl L1Rpc for Early {
     }
 }
 
-/// Every attempt is stopped by its first transaction. Each goes on from the one before, so together they send what one would that nothing stops: `(n, attempts)`
-/// for `n` transactions, and the payer is out no rent.
+/// No transaction is answered, so an attempt is stopped by its first, or goes on past those whose doing it can see ([`VaultClient::write_bytes`]). Each goes on from the one before, so together they send
+/// what one would that nothing stops: `(n, attempts)` for `n` transactions, and the payer is out no rent.
 fn settles_when_nothing_is_answered(n: &Net, l: &InMemoryLiteSvmL1, a: &L1Action, loses: Loses) -> (u64, u64) {
     let cut = n.cutting(l, loses);
     let mut attempts = 1;
@@ -1358,7 +1414,7 @@ fn settles_when_nothing_is_answered(n: &Net, l: &InMemoryLiteSvmL1, a: &L1Action
     }
     // The last one had only the deposits' records to close, and whether that lands does not matter.
     let landed = cut.rpc.landed.load(Ordering::Relaxed) - u64::from(loses == Loses::Answers);
-    assert_eq!(attempts - 1, if loses == Loses::Both { 2 * landed } else { landed });
+    assert!(attempts - 1 <= if loses == Loses::Both { 2 * landed } else { landed }, "{attempts} attempts for {landed} transactions");
     for left in [cut.check_address().unwrap().0, cut.claims_address().unwrap().0, cut.run_address(u64::MAX).unwrap()] {
         assert!(l.account(&left).unwrap().is_none_or(|a| a.owner != l.program_id), "an account is left");
     }

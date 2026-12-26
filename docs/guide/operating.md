@@ -90,6 +90,8 @@ KEYS_DIR=<dir>/keys rollout/rollout.sh committee-2    # only this one
 
 **Give nobody else the token.** Who has [a seat of the committee](consensus.md#a-seat-goes-to-somebody-else) and is not you signs each message with the key of the seat, and your nodes sign what they send there and leave the token out. Such a member reaches your nodes by the front: `POST /node/peer` is the sequencer's and `POST /node/peer/light-client` the light client's, and both take a message only with the signature of a key that has a seat now or in one of the two epochs that come.
 
+**What a settler's account holds.** Solana keeps the rent of what a settlement writes until it is over, and `bootstrap` gives whoever settles enough for one proof about private notes at a time. A batch with private orders has one for each order and one for all of them. With 5.2 SOL more for each, which comes back within the minute, they are checked side by side: that batch then settles in about as many blocks as one with a single proof.
+
 ## What machine it takes
 
 Read from the processes of the public Devnet network: memory and processor time of the six hours since they were last started, and the disk that all its 182 batches had taken:
