@@ -32,12 +32,10 @@ fn wallet_swap(
     let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot, amount: give, owner: paid.owner_root, salt: [payees[0] ^ 0x33; 24], to: payee };
     let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(env.amm.asset));
     payout.cm = escrow.commitment();
-    let (left, change) = amm::pay_to(&back, gives, note.note.amount - give, &[payees[1]; 32]).unwrap();
-    let mut salt = left.salt;
-    salt[0] ^= 1;
-    let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, salt);
+    let third = cap.third_output(&escrow, env.shielded.on_l1()).unwrap();
+    let (left, change) = amm::pay_to(&back, gives, note.note.amount - give - third.amount, &[payees[1]; 32]).unwrap();
     let (ct, admission) = solana_squared_node::demo_seed::admitted_order(&env, key, &cap, m.bin_profile()).unwrap();
-    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, none], 0).unwrap().prove_for(m.bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
+    let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, third], 0).unwrap().prove_for(m.bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
     let body = json!({
         "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct), "flowAdmit": admission,
         "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),

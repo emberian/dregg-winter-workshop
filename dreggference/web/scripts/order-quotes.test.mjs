@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as q from "../src/quoting.ts";
-import { flowLimit, lotSize, split } from "../src/flow-order.ts";
+import { flowLimit, flowQuote, lotSize, split } from "../src/flow-order.ts";
 import { units } from "../wallet-ext/src/wire.ts";
 
 const check = (name, ok) => assert.ok(ok, name);
@@ -53,6 +53,17 @@ test("Flow sells split whole lots and use the pinned ladder", () => {
   check("sell first matching tick", flowLimit(flow, true, 3n * lot, 3n * 10n * 256n + 1n)?.tick === 1);
   check("buy last matching tick with rounded lots", flowLimit(flow, false, 24n * 256n, lot + 1n)?.tick === 1);
   check("no matching tick", !flowLimit(flow, false, 10n * 256n - 1n, 1n) && !flowLimit(flow, true, lot, 264n * 256n + 1n));
+});
+
+test("Private buy quotes and limits fund the same whole lots as the wallet", () => {
+  const flow = { size: "4096", base: "284", step: "284" }, lot = lotSize(flow);
+  const price = 4_653_056n, rate = 5_000n, budget = 3n * (price + rate);
+  assert.deepEqual(flowQuote(flow, false, budget, rate, price, lot), { tick: 63, lots: 3n, pays: 3n * lot, fee: 15_000n });
+  assert.deepEqual(flowLimit(flow, false, budget, 3n * lot, rate), { tick: 63, lots: 3n, unit: price, fee: 15_000n });
+  assert.equal(flowLimit(flow, false, budget - 1n, 3n * lot, rate)?.tick, 62);
+  assert.equal(flowQuote(flow, false, price + rate - 1n, rate, price, lot), undefined);
+  assert.equal(flowQuote(flow, true, lot, rate, price, lot)?.fee, 0n);
+  assert.equal(flowQuote(flow, false, price, 0n, price, lot)?.fee, 0n);
 });
 
 test("A hall clears at the least prices, against orders of its own batch", () => {

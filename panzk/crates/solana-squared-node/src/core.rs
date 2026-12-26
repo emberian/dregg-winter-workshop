@@ -62,7 +62,7 @@ use panzk_zkvm::solana_squared::evidence::Proof;
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, signed_by};
 use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
+use panzk_zkvm::solana_squared::shielded_amm::Hash;
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
 use panzk_zkvm::solana_squared::step::child::ChildLeg;
 use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, Shown as Closes};
@@ -84,7 +84,7 @@ use panzk_zkvm::solana_squared::atomic::wire::Wire as _;
 use crate::again::{After, Parts, Script, records_digest};
 use crate::anchor::Sealers;
 use venue_modes::ProofMode;
-use crate::book::{CLEARING_FEE, DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
+use crate::book::{DeskState, Env, PublicPart, Seats, accounts_of, flows_of, unhex};
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
@@ -1747,6 +1747,7 @@ impl Common {
             "venueProofs": venue_modes::venue_proofs(&self.env, s),
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             // What the flow venue's reserve holds (crossings fill it and draw on it), and the lamports of fees that the ledger has collected, which no action pays out yet.
+            "flowBuyLotFee": s.notes.as_ref().map(|n| dec(if n.key.on_l1() { 0 } else { crate::book::CLEARING_FEE })),
             "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
@@ -1797,12 +1798,7 @@ impl Common {
 
     fn quote(&self, sell: bool, amount: u64) -> Result<Value, String> {
         let (p, pool) = self.env.pool.as_ref().zip(self.state().pool).ok_or("no pool")?;
-        if amount >= panzk_zkvm::solana_squared::step::LIMIT {
-            return Err("an amount".into());
-        }
-        let offer = Offer { sell, amount, least: 1, owner: [0; 32], salt_in: [0; 24], salt_out: [0; 24] };
-        let c = amm::clear(&p.shielded, &p.amm, &pool, &[offer], CLEARING_FEE).filter(|c| c.left == 0).ok_or("the pool does not serve this amount")?;
-        Ok(json!({ "pays": c.fills[0].paid.to_string() }))
+        p.quote_flow(&pool, sell, amount)
     }
 
     /// An account with what shows it, which has passed the light client's own check here.

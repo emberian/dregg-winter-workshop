@@ -132,7 +132,7 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
     assert.equal(viaOnion.vault, net.vault, "onion gateway /network vault must match direct node");
     assert.equal(viaOnion.anchor, net.anchor, "onion gateway /network anchor must match direct node");
     const quote = await fetchJson(onionUrl + "/quote", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sell: false, amount: "1000000" }),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sell: false, amount: "100000000" }), // some lots, and the fee of each
     });
     assert.ok(BigInt(quote.pays) > 0n, "gateway quote did not reach a funded pool");
     step(`onion gateway verified over 2 HORNET relays (${onionUrl})`);

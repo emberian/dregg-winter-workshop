@@ -17,7 +17,8 @@ batches in time, and the rest for the shares; whoever brings the batch has some 
   its own fee back loses by it.
 * `sale_of_a_batch_conserves`, `purchase_of_a_batch_conserves`: a batch with its crossing makes no lamports and no tokens. What the orders'
   account gave is what the ladder or the dealer took, what the pots gained, and of a purchase what its whole lots did not take, which is
-  the proposer's; the orders' notes and the reserve after are the reserve before and what the venue gave (`FlowReserve.settle`).
+  the proposer's; the orders' notes and the reserve after are the reserve before and what the venue gave (`FlowReserve.settle`). They hold for any `cap` on what the reserve gives. The node's is zero here: only
+  the public pool is helped out of the reserve, and a venue pays the batch's price in full.
 * `most_is_one`: a purchase takes as many lots as its lamports pay for. Where what the venue takes grows with the number, there is one
   such number: whoever makes a batch and whoever checks it find the same.
 * `better_ge`, `better_first`: of the ladder's fill and the dealer's the one that pays the orders more is taken, and the ladder's where
@@ -129,8 +130,8 @@ theorem purchase_gave (x : Purchase) : x.gave + x.s.back = x.raw + x.s.fee := by
 /-- **A batch whose orders sold more than they bought, with the venue.** Lamports: what the ladder or the dealer paid and the pots
 before are what the orders' account has and the pots after. And of what the account has, the notes are owed `owed` and the reserve has
 the rest, or gives what is missing. -/
-theorem sale_of_a_batch_conserves {x : Sale} {p q : Pots} {owed has after : Nat}
-    (hp : p.after x.s = some q) (hs : settle owed has x.paid = some after) :
+theorem sale_of_a_batch_conserves {x : Sale} {p q : Pots} {owed has after cap : Nat}
+    (hp : p.after x.s = some q) (hs : settle owed has x.paid cap = some after) :
     x.raw + p.all = x.paid + q.all ∧ has + x.paid = owed + after := by
   have f := fee_is_somebodys hp
   have g := sale_paid x
@@ -139,8 +140,8 @@ theorem sale_of_a_batch_conserves {x : Sale} {p q : Pots} {owed has after : Nat}
 /-- **A batch whose orders bought more than they sold, with the venue.** Lamports: the grains' price `amount` that the orders' account
 gives, and the pots before, are what the ladder or the dealer took, the pots after, and what the whole lots did not take, which is the
 proposer's. Tokens: the reserve before and what the venue gave are what the notes are owed and the reserve after. -/
-theorem purchase_of_a_batch_conserves {x : Purchase} {p q : Pots} {amount over owed has tokens after : Nat}
-    (hp : p.after x.s = some q) (ho : amount = x.gave + over) (hs : settle owed has tokens = some after) :
+theorem purchase_of_a_batch_conserves {x : Purchase} {p q : Pots} {amount over owed has tokens after cap : Nat}
+    (hp : p.after x.s = some q) (ho : amount = x.gave + over) (hs : settle owed has tokens cap = some after) :
     amount + p.all = x.raw + q.all + over ∧ has + tokens = owed + after := by
   have f := fee_is_somebodys hp
   have g := purchase_gave x
@@ -228,7 +229,7 @@ lamports and are owed 327,680 tokens. The venue's ladder sells fifteen lots for 
 the 1,172,320 tokens beyond what the notes are owed. -/
 theorem premises_of_a_purchase :
     (⟨0, 0, 0⟩ : Pots).after purchaseOfFifteen.s = some ⟨28801, 5400, 1794⟩ ∧ purchaseOfFifteen.gave = 1835995 ∧
-      1840320 = purchaseOfFifteen.gave + 4325 ∧ settle 327680 0 1500000 = some 1172320 ∧ 0 < purchaseOfFifteen.s.shares := by
+      1840320 = purchaseOfFifteen.gave + 4325 ∧ settle 327680 0 1500000 0 = some 1172320 ∧ 0 < purchaseOfFifteen.s.shares := by
   refine ⟨by decide, by decide, by decide, by decide, by decide⟩
 
 /-- Three lots back into a ladder that stands at 145,000 lamports: it pays 435,000, and the fee of 3 parts in 1,000 and one lamport comes
@@ -238,7 +239,7 @@ def saleOfThree : Sale := ⟨435000, ⟨1306, 195, 65, 0, by decide, by decide�
 /-- **A sale, as the engine's test has it**, into a batch whose notes are owed 400,000 lamports. -/
 theorem premises_of_a_sale :
     (⟨0, 0, 0⟩ : Pots).after saleOfThree.s = some ⟨1046, 195, 65⟩ ∧ saleOfThree.paid = 433694 ∧
-      settle 400000 0 saleOfThree.paid = some 33694 := by
+      settle 400000 0 saleOfThree.paid 0 = some 33694 := by
   refine ⟨by decide, by decide, by decide⟩
 
 #assert_std_axioms after_spec fee_is_somebodys shares_have_the_rest back_lt_fee sale_paid purchase_gave sale_of_a_batch_conserves

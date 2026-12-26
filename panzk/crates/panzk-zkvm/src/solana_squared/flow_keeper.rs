@@ -25,6 +25,15 @@ type Hash = [u8; 32];
 
 /// Grains of a lot (Lean `grains`).
 pub const GRAINS: u64 = 256;
+/// Lamports set aside per buy lot in a clearing with a reserve (Lean `FlowReserve.clearingFee`).
+pub const CLEARING_FEE: u64 = 5_000;
+
+/// A reserve-bearing venue charges submitted buy lots only when their escrow spend lands.
+/// L1 follows the original two-change-output rule and keeps no reserve.
+pub fn clearing_fee(lots: u64, on_l1: bool) -> Option<u64> {
+    lots.checked_mul(if on_l1 { 0 } else { CLEARING_FEE })
+}
+
 /// Lean `termsTagBytes`.
 pub const TERMS_TAG: &[u8; 11] = b"DRGFKEEP/v1";
 const CAP_MAGIC: &[u8; 8] = b"FLOWCAP1";
@@ -232,6 +241,24 @@ impl KeeperFillCap {
     /// The escrow note (Lean `Order.note`), where `money` pays for `goods`.
     pub fn escrow(&self, money: &Hash, goods: &Hash) -> DrgPool5Note {
         DrgPool5Note { asset_id: *self.asset(money, goods), amount: self.amount, owner_root: self.owner, app_tag: self.app_tag(), salt: self.salt }
+    }
+
+    /// Third output of the order spend. Admission proves this commitment beside the escrow.
+    /// When the batch spends it, the amount goes to ledger fees and this output never enters the tree.
+    pub fn fee_note(&self, escrow: &DrgPool5Note) -> Option<DrgPool5Note> {
+        let lots = if self.spec.side == FlowSide::Buy { self.spec.lot_qty } else { 0 };
+        Some(DrgPool5Note { amount: clearing_fee(lots, false)?, app_tag: escrow.commitment(), ..*escrow })
+    }
+
+    /// The third spend output. L1 still inserts a zero change note and follows no reserve.
+    pub fn third_output(&self, escrow: &DrgPool5Note, on_l1: bool) -> Option<DrgPool5Note> {
+        if on_l1 {
+            let mut salt = escrow.salt;
+            salt[0] ^= 1;
+            Some(DrgPool5Note::standard(escrow.asset_id, 0, escrow.owner_root, salt))
+        } else {
+            self.fee_note(escrow)
+        }
     }
 
     /// Whether the escrow pays for the order at every tick that can clear it (Lean `Order.funded`).

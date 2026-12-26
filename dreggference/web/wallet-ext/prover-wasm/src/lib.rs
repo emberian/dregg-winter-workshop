@@ -251,6 +251,9 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
         if s.binding != shielded_note::flow_order_binding(&s.scope, &cap.venue_id, until, &ct.to_bytes()) {
             return Err("The spend does not bind the approved ciphertext and expiry.".into());
         }
+        if job.circuit != wide_circuit(&shielded_note::SPEND_KEY_SBF) && cap.fee_note(&escrow) != Some(s.made[2]) {
+            return Err("The spend does not fund the approved clearing fee.".into());
+        }
         let admit_seed = fresh_zk_seed(b"flow-admit", job.seed).map_err(|e| e.to_string())?;
         let admit = prove_flow_admission(&st, &cap, &key, &ct, &witness.r_o[..], job.profile, admit_seed)?;
         verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile)?;

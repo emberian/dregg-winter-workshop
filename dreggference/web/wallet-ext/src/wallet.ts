@@ -129,7 +129,7 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
-type SubmittedFlow = { keeper: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
+type SubmittedFlow = { keeper: string; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
 
 export class Wallet {
   readonly core: Core;
@@ -469,7 +469,7 @@ export class Wallet {
     const current = (await this.network())?.flow;
     if (!current) throw new Error("No pinned flow market.");
     const node = new Node(current.keeper);
-    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, settled });
+    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled });
     if (recovering) {
       const state = await node.state();
       const escrowCm = order.spend.slice(192, 256);
@@ -562,7 +562,7 @@ export class Wallet {
           ...(typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
           payout: signed.payout, change: signed.change,
           ...(gated ? { admission: hex(parts[1]!) } : {}) };
-        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, until: String(signed.until), spend, nullifier: String(signed.nullifier),
+        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, clearingFee: String(signed.clearingFee ?? "0"), until: String(signed.until), spend, nullifier: String(signed.nullifier),
           ...(typeof signed.secondNullifier === "string" ? { secondNullifier: signed.secondNullifier } : {}), body }, false);
       }
       if (kind === "settleFlowOrder") {

@@ -853,9 +853,10 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let (money, goods) = (note_asset(0), note_asset(7));
     let ladder = FlowLadder { base: 10_000, step: 1, size: 1 };
     assert_eq!((cap.escrow(&money, &goods), x.made[0].commitment()), (x.made[0], ct.escrow_note_cm));
-    assert_eq!((cap.spec.side, cap.spec.lot_qty, cap.spec.limit_tick, cap.amount), (FlowSide::Buy, 2, 127, 2_500_000_000));
+    assert_eq!((cap.spec.side, cap.spec.lot_qty, cap.spec.limit_tick, cap.amount), (FlowSide::Buy, 2, 127, 2_499_990_000));
     cap.funded(&ladder).unwrap();
-    assert_eq!((x.made[1].amount, x.made[2].amount), (500_000_000, 0));
+    assert_eq!((x.made[1].amount, x.made[2].amount), (500_000_000, 10_000));
+    assert_eq!(x.made[2], cap.fee_note(&x.made[0]).unwrap());
     // `flow.json` is the market that the browser's test pins.
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/flow.json");
     let made = flow_market().to_string() + "\n";
@@ -870,6 +871,8 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let proof = Spend::from_bytes(&proved_parts[0]).unwrap();
     let admit = FlowAdmissionProof::from_bytes(&proved_parts[1]).unwrap();
     assert_eq!((proof.made[0], hex(&proof.nullifiers[0])), (ct.escrow_note_cm, s["nullifier"].as_str().unwrap().into()));
+    assert_eq!(admit.fee_cm, proof.made[2]);
+    assert_eq!(s["clearingFee"], json!("10000"));
     let admit_st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
     verify_flow_admission(&admit_st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile).unwrap();
     // Of the note that is spent, no key, salt, owner or commitment is in the answer.
@@ -939,7 +942,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
 
     // The self-settled notes match the keeper payout rule bit-for-bit, and scanning finds them plus change.
     let paid = cap.mint(&clear, &money, &goods).unwrap();
-    let back = 2_500_000_000 - 2 * GRAINS * 10_005;
+    let back = 2_499_990_000 - 2 * GRAINS * 10_005;
     assert_eq!((paid.goods.amount, paid.money.amount), (2 * GRAINS, back));
     assert_eq!(settled_cms, [ct.escrow_note_cm, paid.money.commitment(), paid.goods.commitment()]);
     assert_eq!(ss["escrowCm"], json!(hex(&ct.escrow_note_cm)));
@@ -1090,8 +1093,8 @@ fn a_spend_that_does_not_add_up_is_refused_before_it_is_proved() {
         assert_eq!(text_of(&r).contains("Paid to somebody else"), k == "to");
         assert!(sign(&request, &shown).unwrap_err().contains("not the one that was shown") && take_job().is_none(), "{k}");
     }
-    // A sale is of whole lots, and no limit above the market's last price can be written down.
-    for (sell, amount, least, why) in [(true, "900", "400", "256-unit lots"), (true, "768", "900000000000", "No tick"), (false, "5000", "400", "No tick")] {
+    // A sale is of whole lots, and no limit above the market's last price can be written down. Of a purchase of two lots 10,000 lamports are the fee.
+    for (sell, amount, least, why) in [(true, "900", "400", "256-unit lots"), (true, "768", "900000000000", "No tick"), (false, "9999", "400", "clearing fee"), (false, "15000", "400", "No tick")] {
         let mut request = swap(&of);
         for (k, v) in [("sell", json!(sell)), ("amount", json!(amount)), ("least", json!(least))] { request["submitFlowOrder"][k] = v }
         assert!(review(&request)["refused"].as_str().unwrap().contains(why), "{why}");

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
 use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Header, V_LAST_BATCH, V_SEQ, V_STATE, cert_message};
@@ -650,10 +650,12 @@ impl Journey {
         let (scope, venue) = (amm::scope(&inst, &pool_env.notes), amm::flow_venue(&pool_env.shielded));
         let gives = if side == FlowSide::Sell { pool_env.amm.asset } else { NATIVE };
         let collateral_per_lot = ladder.collateral(side, limit_tick).ok_or("flow ladder collateral")?;
-        if give < collateral_per_lot || owned.note.amount < give {
-            return Err(format!("note amount {} insufficient for flow order give={give} (collateral_per_lot={collateral_per_lot})", owned.note.amount));
+        let rate = if side == FlowSide::Buy && !pool_env.shielded.on_l1() { crate::book::CLEARING_FEE } else { 0 };
+        let unit = collateral_per_lot.checked_add(rate).ok_or("flow lot overflow")?;
+        if give < unit || owned.note.amount < give {
+            return Err(format!("note amount {} insufficient for flow order give={give} (a lot with its fee costs {unit})", owned.note.amount));
         }
-        let lot_qty = give / collateral_per_lot;
+        let lot_qty = give / unit;
         let actual_give = lot_qty.checked_mul(collateral_per_lot).ok_or("flow give overflow")?;
         let spec = FlowOrderSpec { side, lot_qty, limit_tick };
         let (to_payee, back_payee) = (w.next_payee(), w.next_payee());
@@ -663,14 +665,12 @@ impl Journey {
         let cap = KeeperFillCap { venue_id: venue, spec, collateral_per_lot, amount: actual_give, owner: paid.owner_root, salt: cap_salt, to: payee };
         let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(pool_env.amm.asset));
         payout.cm = escrow.commitment();
-        let (left, change) = amm::pay_to(&back_payee, gives, owned.note.amount - actual_give, &fresh_secret()?)
+        let third = cap.third_output(&escrow, pool_env.shielded.on_l1()).ok_or("flow fee overflow")?;
+        let (left, change) = amm::pay_to(&back_payee, gives, owned.note.amount.checked_sub(actual_give).and_then(|n| n.checked_sub(third.amount)).ok_or("flow budget including fee")?, &fresh_secret()?)
             .map_err(|e| format!("flow change note: {e:?}"))?;
-        let mut dummy_salt = left.salt;
-        dummy_salt[0] ^= 1;
-        let none = DrgPool5Note::standard(left.asset_id, 0, left.owner_root, dummy_salt);
         let (ct, flow_admit_hex) = crate::demo_seed::admitted_order(pool_env, flow_key, &cap, self.m.bin_profile())?;
         let until = slot + 40;
-        let spend = Spending::new(scope, flow_order_binding(&scope, &venue, until, &ct), owned, *at, tree, [escrow, left, none], 0)
+        let spend = Spending::new(scope, flow_order_binding(&scope, &venue, until, &ct), owned, *at, tree, [escrow, left, third], 0)
             .ok_or("flow spend: note not in tree")?
             .prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1())
             .map_err(|e| format!("flow spend proof: {e:?}"))?;

@@ -155,6 +155,9 @@ fn flow_job_binds_the_escrow_and_expiry() {
     let other = cap.admit_spend_job(note_asset(0), note_asset(ASSET), ladder,
         solana2_prover::flow_admit::FLOW_ADMIT_MAX_LOTS, 76, &seed, &key.to_bytes(), &inner).unwrap();
     assert!(prove(&other).unwrap_err().contains("expiry"));
+    let unpaid = cap.admit_spend_job(note_asset(0), note_asset(ASSET), ladder,
+        solana2_prover::flow_admit::FLOW_ADMIT_MAX_LOTS, 75, &seed, &key.to_bytes(), &inner).unwrap();
+    assert!(prove(&unpaid).unwrap_err().contains("clearing fee"));
 }
 
 #[test]
@@ -196,7 +199,8 @@ fn flow_admit_and_self_settle_jobs_prove_and_verify() {
     let escrow = cap.escrow(&money, &goods);
     let (ct, _) = encrypt_flow_limit_order(&key, cap.venue_id, cap.spec, cap.collateral_per_lot, escrow, cap.to, &seed).unwrap();
     j.spending.made[0] = escrow;
-    j.spending.made[1].amount = j.spending.owned.note.amount - escrow.amount;
+    j.spending.made[2] = cap.fee_note(&escrow).unwrap();
+    j.spending.made[1].amount = j.spending.owned.note.amount - escrow.amount - j.spending.made[2].amount;
     j.spending.binding = flow_order_binding(&j.spending.scope, &cap.venue_id, 75, &ct.to_bytes());
     let inner = j.to_bytes().unwrap();
 
@@ -211,6 +215,7 @@ fn flow_admit_and_self_settle_jobs_prove_and_verify() {
     assert_eq!(sp.made[0], ct.escrow_note_cm);
     sp.check(&j.spending.scope, 0, &j.spending.binding, j.profile).unwrap();
     let admit = FlowAdmissionProof::from_bytes(&parts[1]).unwrap();
+    assert_eq!(sp.made[2], admit.fee_cm);
     let st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
     verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, j.profile).unwrap();
 

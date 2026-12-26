@@ -73,8 +73,8 @@ theorem place_lt {o : Order} (h : o.tick.toNat < 128) : place o < 256 := by unfo
 /-- **An accepted admission is a draw that passes.** Where an equation it was given is the combination of `rs` by `gs`, that draw is among those that
 `combine_count` counts, for the order in the escrow and the short words that the digest fixes. So when an equation of `rs` fails for them, the draw was
 one of at most a `1/|S|` part. (`Admitted` is the case of `cuts` and `blocks`.) -/
-theorem AdmittedOf.passes {cs : List Cut} {n : Nat} {q : Nat} [PrimeModulus q] {m : Market} {l : Ladder} {cm digest : List Word} {eqs : List (Nat × Equation)} {o : Order}
-    {bs : List (List Word)} (ok : AdmittedOf cs n m l cm digest eqs o bs) {e : Equation} (he : (q, e) ∈ eqs) {S : List (PField q)} {rs : List Row}
+theorem AdmittedOf.passes {cs : List Cut} {n : Nat} {q : Nat} [PrimeModulus q] {m : Market} {l : Ladder} {cm feeCm digest : List Word} {eqs : List (Nat × Equation)} {o : Order}
+    {bs : List (List Word)} (ok : AdmittedOf cs n m l cm feeCm digest eqs o bs) {e : Equation} (he : (q, e) ∈ eqs) {S : List (PField q)} {rs : List Row}
     {gs : List (PField q)} (hg : gs ∈ tuples S rs.length) (is : Is q e (combine (gs.map PField.val) rs) (short cs bs).length) :
     gs ∈ passing S rs (short cs bs) (place o) o.qty.toNat :=
   mem_passing.2 ⟨hg, (is.holds (place_lt ok.tick)).1 (ok.each _ he)⟩

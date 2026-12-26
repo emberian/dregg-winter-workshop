@@ -181,7 +181,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
       const numerator = isSellTokens ? r.lamports * FLOW_TICK_DEN : r.tokens * num;
       const denominator = isSellTokens ? r.tokens * num : r.lamports * FLOW_TICK_DEN;
       const rawLeast = (amountAtoms * numerator + denominator - 1n) / denominator;
-      const limit = flowLimit(market, isSellTokens, amountAtoms, rawLeast);
+      const limit = flowLimit(market, isSellTokens, amountAtoms, rawLeast, BigInt(p.chain.state()?.flowBuyLotFee ?? "0"));
       if (!limit) return [];
       out.push({ ...raw[i]!, amountAtoms, leastAtoms: rawLeast, tick: limit.tick, unit: limit.unit });
     }

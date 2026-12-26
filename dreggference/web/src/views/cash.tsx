@@ -9,7 +9,7 @@ import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
-import { flowLimit, lotSize } from "../flow-order";
+import { flowLimit, flowQuote, lotSize } from "../flow-order";
 import { recordQuoteMs } from "../lens";
 import { quoteConstantProductLocal } from "../quoting";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
@@ -180,8 +180,12 @@ function Outside(p: { chain: Chain; session: Session }) {
 function fees(f: ClearedFlow): string {
   const abs = (n: bigint) => n < 0n ? -n : n;
   const said = (n: bigint, of: (n: bigint) => string) => n === 0n ? [] : [`the venue's reserve ${n > 0n ? "gained" : "gave"} ${of(abs(n))}`];
-  const taken = [...(f.poolFee !== "0" ? [`${sol(f.poolFee)} to the pool`] : []), ...(f.settlerFee !== "0" ? [`${sol(f.settlerFee)} to the proposer`] : [])];
-  return [...(taken.length ? taken : ["none: the offers trade with each other for nothing"]), ...said(BigInt(f.reserveGain[0]), sol), ...said(BigInt(f.reserveGain[1]), token)].join("; ");
+  const clearing = BigInt(f.clearingFee ?? "0"), residual = BigInt(f.settlerFee) - clearing;
+  const taken = [];
+  if (clearing > 0n) taken.push(`${sol(clearing)} in clearing fees from buyers`);
+  if (f.poolFee !== "0") taken.push(`${sol(f.poolFee)} to the pool`);
+  if (residual > 0n) taken.push(`${sol(residual)} to the ledger from the crossing`);
+  return [...(taken.length ? taken : ["none"]), ...said(BigInt(f.reserveGain[0]), sol), ...said(BigInt(f.reserveGain[1]), token)].join(", ");
 }
 
 /** The last batch of private swaps, in what everybody can see of it. */
@@ -213,9 +217,15 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const open = p.is === "order";
   const to = addressed(p.session, "payment"), gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
+  const buyLotFee = () => BigInt(p.chain.state()?.flowBuyLotFee ?? "0");
   const localQuote = createMemo(() => {
     const l = p.chain.state()?.pool, n = give();
     if (!l || !n) return undefined;
+    if (!open) {
+      const market = p.chain.network()?.flow;
+      const q = market && flowQuote(market, sell(), n, buyLotFee(), BigInt(l.lamports), BigInt(l.tokens));
+      return q ? { give: n, pays: q.pays, impact: undefined } : { error: "The order must fund a whole lot at the current price." };
+    }
     const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, feeOf(l));
     recordQuoteMs(res.quoteMs);
     return res.paysAtoms > 0n ? { give: n, pays: res.paysAtoms, impact: res.impactPct } : { error: "Amount is too small for one atom of output." };
@@ -230,10 +240,14 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     if (!open && market && sell() && n % lotSize(market) !== 0n) return `Sell in whole lots of ${token(lotSize(market))}.`;
     if (l && l >= 1n << 62n) return "The minimum exceeds the order limit.";
     if (!l) return p.is === "limit" ? "Enter a positive minimum." : bad(localQuote()) ?? "Check the amount and price tolerance.";
-    if (!open && market && !flowLimit(market, sell(), n, l)) return "No tick on this market satisfies that amount and minimum.";
+    if (!open && market && !flowLimit(market, sell(), n, l, buyLotFee())) return "No tick on this market satisfies that amount and minimum.";
   };
   const out = (n: bigint) => sell() ? sol(n) : token(n);
   const impact = () => good(localQuote())?.impact;
+  const clearingFee = () => {
+    const market = p.chain.network()?.flow, n = give(), l = least();
+    return !open && market && n && l ? flowLimit(market, sell(), n, l, buyLotFee())?.fee : undefined;
+  };
   const account = () => { const a = good(p.session.view()?.account); return a?.mine && !a.plain ? a : undefined; };
   const go = doing(async () => {
     const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
@@ -258,6 +272,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
+      clearingFee() !== undefined && ["Clearing fee included", sol(clearingFee()!)],
       impact() !== undefined && p.is !== "limit" && ["Price impact incl. fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],
       p.is !== "limit" && ["Minimum received", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
       p.is === "limit" && ["Until the price comes", "your note stays yours, and you can take the offer back"]]} />

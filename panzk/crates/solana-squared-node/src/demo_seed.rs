@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_nullifier, pool5_pk_prf};
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_nullifier, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
@@ -994,7 +994,9 @@ impl Seeder {
         } else {
             owned.note.amount.min(min_sol)
         };
-        let lot_qty = (max_spend / collateral_per_lot).max(1);
+        let rate = if side == FlowSide::Buy && !pool_env.shielded.on_l1() { crate::book::CLEARING_FEE } else { 0 };
+        let unit = collateral_per_lot.checked_add(rate).ok_or("flow lot overflow")?;
+        let lot_qty = (max_spend / unit).max(1);
         let amount = lot_qty
             .checked_mul(collateral_per_lot)
             .filter(|a| *a <= owned.note.amount)
@@ -1025,11 +1027,9 @@ impl Seeder {
         let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(usd_asset));
         payout_rec.cm = escrow.commitment();
 
-        let (change, kept_rec) = amm::pay_to(&back, gives, owned.note.amount - amount, &s3)?;
-        let mut zero_salt = change.salt;
-        zero_salt[0] ^= 1;
-        let zero_note = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, zero_salt);
-        let made = [escrow, change, zero_note];
+        let third = cap.third_output(&escrow, pool_env.shielded.on_l1()).ok_or("flow fee overflow")?;
+        let (change, kept_rec) = amm::pay_to(&back, gives, owned.note.amount.checked_sub(amount).and_then(|n| n.checked_sub(third.amount)).ok_or("flow budget including fee")?, &s3)?;
+        let made = [escrow, change, third];
 
         let (ct_bytes, flow_admit_hex) = admitted_order(&pool_env, &flow_key, &cap, self.m.bin_profile())?;
 

@@ -26,7 +26,7 @@ function played({ own = false, refused = null } = {}) {
     if (r.standings) return r.standings.credentials.map((_, i) => i === 0 ? { era: "40", among: 1 } : null);
     if (r.standing) return { era: "40", among: 1 };
     if (r.review) return { title: "", effects: [], shown: "digest", refused };
-    if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.submitFlowOrder ? { venueId: VENUE, flowCiphertext: "feed", keeperCap: "private-opening", until: "99", nullifier: "n" } : r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
+    if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.submitFlowOrder ? { venueId: VENUE, flowCiphertext: "feed", clearingFee: "5", keeperCap: "private-opening", until: "99", nullifier: "n" } : r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
     throw new Error("not played: " + JSON.stringify(r));
   } };
   const ask = async (kind, details) => { seen.asks.push([kind, details]); return kind === "permission" ? true : details.review.refused === null ? "digest" : undefined; };
@@ -168,6 +168,9 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert.equal(submissions.length, 2);
   assert.equal(submissions[1], submissions[0]);
   assert.equal(JSON.parse(submissions[0]).flowAdmit, "07");
+  assert.equal(first.clearingFee, "5");
+  assert.equal(second.clearingFee, "5");
+  assert.equal("clearingFee" in JSON.parse(submissions[0]), false);
 });
 
 test("the worker copies answers before releasing shared memory, including errors", () => {

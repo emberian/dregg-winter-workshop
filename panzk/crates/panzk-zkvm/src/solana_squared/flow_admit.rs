@@ -3,7 +3,7 @@
 //! committed in its `DRGPOOL5` escrow note (Lean `PanZk.Pool.FlowOrderAdmission`).
 //!
 //! Public inputs are the market `(venue, money, goods)`, price ladder `(base, step, size, most)`,
-//! escrow commitment `cm`, blinded `TurboSHAKE256` chain digest `digest` of the packed short words
+//! escrow and fee commitments, blinded `TurboSHAKE256` chain digest `digest` of the packed short words
 //! `(r_o, \tilde{e}_1, \tilde{e}_2)`, and four Fiat–Shamir random linear combinations of the CRT
 //! MLWE equations modulo `[Q0, Q0, Q1, Q1]` derived deterministically from `(market, ladder, cm,
 //! digest, epoch_key, ciphertext)`.
@@ -29,7 +29,7 @@ use super::flow_curve::{
     crt_ntt_pointwise_mul_acc, crt_poly_sub, crt_reconstruct_centered, expand_flow_matrix_ntt,
     i128_to_crt, intt256_q0, intt256_q1, mul_mod, ntt256_q0, ntt256_q1,
 };
-use super::flow_keeper::{FlowLadder, GRAINS, KeeperFillCap, TERMS_TAG};
+use super::flow_keeper::{CLEARING_FEE, FlowLadder, GRAINS, KeeperFillCap, TERMS_TAG};
 use super::shielded_note::{Hash, flow_admit_binding, flow_ciphertext_digest, words};
 use super::tape::Tape;
 use crate::checked;
@@ -163,26 +163,29 @@ impl AdmissionEquation {
     }
 }
 
-/// Zero-knowledge ciphertext-to-escrow admission proof (`[digest (32 B) || proof_bytes]`).
+/// Zero-knowledge ciphertext-to-escrow admission proof (`[digest (32 B) || fee commitment (32 B) || proof_bytes]`).
 #[derive(Clone, Debug)]
 pub struct FlowAdmissionProof {
     pub digest: Hash,
+    pub fee_cm: Hash,
     pub proof: SlabCircuitProof,
 }
 
 impl FlowAdmissionProof {
     pub fn to_bytes(&self) -> Vec<u8> {
         let p = self.proof.to_bytes();
-        let mut out = Vec::with_capacity(32 + p.len());
+        let mut out = Vec::with_capacity(64 + p.len());
         out.extend_from_slice(&self.digest);
+        out.extend_from_slice(&self.fee_cm);
         out.extend_from_slice(&p);
         out
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let (digest, rest) = b.split_first_chunk::<32>()?;
+        let (fee_cm, rest) = rest.split_first_chunk::<32>()?;
         let proof = SlabCircuitProof::from_bytes(rest)?;
-        Some(FlowAdmissionProof { digest: *digest, proof })
+        Some(FlowAdmissionProof { digest: *digest, fee_cm: *fee_cm, proof })
     }
 }
 
@@ -395,14 +398,15 @@ pub fn derive_flow_admission_equations(
 }
 
 /// Assemble Lean `FlowOrderAdmission.publics`:
-/// `venue(4) ++ money(4) ++ goods(4) ++ [base, step, size, most] ++ cm(4) ++ digest(4) ++ eqWords(eqs)`.
-pub fn public_words(st: &AdmitStatement, cm: &Hash, digest: &Hash, eqs: &[(u64, AdmissionEquation); 4]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(24 + 4 * (2 * SHORT_WORDS + 2 * FLOW_DEGREE + 2));
+/// `venue(4) ++ money(4) ++ goods(4) ++ [base, step, size, most] ++ cm(4) ++ fee_cm(4) ++ digest(4) ++ eqWords(eqs)`.
+pub fn public_words(st: &AdmitStatement, cm: &Hash, fee_cm: &Hash, digest: &Hash, eqs: &[(u64, AdmissionEquation); 4]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(28 + 4 * (2 * SHORT_WORDS + 2 * FLOW_DEGREE + 2));
     for h in [&st.venue, &st.money, &st.goods] {
         out.extend_from_slice(&words(h));
     }
     out.extend_from_slice(&[st.ladder.base, st.ladder.step, st.ladder.size, st.most]);
     out.extend_from_slice(&words(cm));
+    out.extend_from_slice(&words(fee_cm));
     out.extend_from_slice(&words(digest));
     for (_, eq) in eqs {
         eq.extend_public(&mut out);
@@ -602,7 +606,11 @@ fn build_witness(
     let asset = t.select(sell, goods_w, money_w);
     let terms = t.sponge(TERMS_TAG, &[&money_owner[..], &goods_owner, &salt_out, &[mask(sell), tick_u64, qty]].concat());
     let tag = t.sponge(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue_w[..], &terms, &[cap.collateral_per_lot]].concat());
-    t.sponge(NOTE_TAG, &[&asset[..], &[cap.amount], &owner, &tag, &salt_in].concat());
+    let cm = t.sponge(NOTE_TAG, &[&asset[..], &[cap.amount], &owner, &tag, &salt_in].concat());
+    let rate = t.word(CLEARING_FEE);
+    let [buy_lots] = t.select(sell, [0], [qty]);
+    let fee = t.word(buy_lots.checked_mul(rate).ok_or("flow fee overflow")?);
+    t.sponge(NOTE_TAG, &[&asset[..], &[fee], &owner, &cm, &salt_in].concat());
 
     // `allocBlocks blocks`
     for b in blocks {
@@ -707,7 +715,8 @@ pub fn prove_flow_admission(
     let digest_w = chain_blocks(&blocks);
     let digest: Hash = std::array::from_fn(|i| digest_w[i / 8].to_le_bytes()[i % 8]);
     let eqs = derive_flow_admission_equations(st, &cm, &digest, epoch_key, ct)?;
-    let public = public_words(st, &cm, &digest, &eqs);
+    let fee_cm = cap.fee_note(&cap.escrow(&st.money, &st.goods)).ok_or("flow fee overflow")?.commitment();
+    let public = public_words(st, &cm, &fee_cm, &digest, &eqs);
     let full = build_witness(st, cap, &blocks, &eqs, &public)?;
     let key = admit_key()?;
     let mut w = Zeroizing::new(Vec::with_capacity(key.kept.len()));
@@ -719,7 +728,7 @@ pub fn prove_flow_admission(
     let mut prove_rng = XofRng::bound(seed, b"solana-squared/flow-admit-prove/v1", &[&binding], &[&w]);
     let proof = prove_slab_circuit(&key.circuit, &public, &w, &binding, profile, Destination::Offchain, &mut prove_rng)
         .map_err(|e| format!("flow admission proof: {e:?}"))?;
-    Ok(FlowAdmissionProof { digest, proof })
+    Ok(FlowAdmissionProof { digest, fee_cm, proof })
 }
 
 /// Verify a [`FlowAdmissionProof`] against `(st, cm, epoch_key, ct)` without knowing any order plaintext.
@@ -738,7 +747,7 @@ pub fn verify_flow_admission(
         return Err("flow admission ciphertext header mismatch".into());
     }
     let eqs = derive_flow_admission_equations(st, cm, &admit.digest, epoch_key, ct)?;
-    let public = public_words(st, cm, &admit.digest, &eqs);
+    let public = public_words(st, cm, &admit.fee_cm, &admit.digest, &eqs);
     let ct_dg = flow_ciphertext_digest(&ct.to_bytes());
     let binding = flow_admit_binding(&st.venue, cm, &admit.digest, &ct_dg);
     checked::slab(&admit_key()?.circuit, &public, &binding, profile, &admit.proof)
@@ -840,7 +849,10 @@ mod tests {
             let digest_w = chain_blocks(&blocks);
             let digest: Hash = std::array::from_fn(|i| digest_w[i / 8].to_le_bytes()[i % 8]);
             let eqs = derive_flow_admission_equations(&st, &cm, &digest, &key, &ct).unwrap();
-            let public = public_words(&st, &cm, &digest, &eqs);
+            let note = cap.fee_note(&cap.escrow(&st.money, &st.goods)).unwrap();
+            assert_eq!(note.amount, if side == FlowSide::Buy { 15_000 } else { 0 });
+            let fee_cm = note.commitment();
+            let public = public_words(&st, &cm, &fee_cm, &digest, &eqs);
             let full = build_witness(&st, &cap, &blocks, &eqs, &public).unwrap();
             let adm_key = admit_key().unwrap();
             let w: Vec<u64> = adm_key.kept.iter().map(|&k| full[k]).collect();
@@ -852,7 +864,7 @@ mod tests {
             poisoned_bytes[last] ^= 1;
             let poisoned_ct = FlowOrderCiphertext::from_bytes(&poisoned_bytes).unwrap();
             let bad_eqs = derive_flow_admission_equations(&st, &cm, &digest, &key, &poisoned_ct).unwrap();
-            let bad_pub = public_words(&st, &cm, &digest, &bad_eqs);
+            let bad_pub = public_words(&st, &cm, &fee_cm, &digest, &bad_eqs);
             assert!(build_witness(&st, &cap, &blocks, &bad_eqs, &bad_pub).is_err());
         }
     }
@@ -865,6 +877,10 @@ mod tests {
         let wire = admit.to_bytes();
         let decoded = FlowAdmissionProof::from_bytes(&wire).unwrap();
         verify_flow_admission(&st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).unwrap();
+
+        let mut changed = decoded.clone();
+        changed.fee_cm[0] ^= 1;
+        assert!(verify_flow_admission(&st, &cm, &key, &ct, &changed, BinZkProfile::Everyday80).is_err());
 
         // Poisoned ciphertext must fail verification.
         let mut bad_ct_bytes = ct.to_bytes();

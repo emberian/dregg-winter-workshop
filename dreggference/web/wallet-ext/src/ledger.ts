@@ -492,7 +492,10 @@ export class Ledger {
       if (!money && !goods) throw new Error("The keeper reported settlement but this wallet could not open either payout.");
       if ((money && money.asset !== "0") || (goods && goods.asset !== String(of.asset))) throw new Error("The payout has an unexpected asset.");
       const [received, returned] = (sell ? [money, goods] : [goods, money]).map(h => BigInt(h?.amount ?? "0")) as [bigint, bigint];
-      if (returned > amount || received * amount < least * (amount - returned)) throw new Error("The payout notes do not satisfy the approved limit.");
+      // The locally approved fee is fixed even on a partial fill. The limit
+      // applies to the portion of the escrow traded, excluding that fee.
+      const escrow = amount - BigInt(String(p.clearingFee ?? "0"));
+      if (escrow <= 0n || returned > escrow || received * escrow < least * (escrow - returned)) throw new Error("The payout notes do not satisfy the approved limit.");
       return { seq, detail: `The wallet opened ${received} ${sell ? "lamports" : "units of asset " + of.asset}, with ${returned} units of the input returned.` };
     });
   }

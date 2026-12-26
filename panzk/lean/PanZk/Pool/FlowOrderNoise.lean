@@ -414,13 +414,13 @@ theorem admitted_batch_exact {B : Nat} (a : Fin flowRank → CrtVecFlow)
     {s pk : FlowCoeffs} {K : Nat} (hs : KeyBound K s) (hp : KeyBound K pk) (keyCap : K ≤ 2 ^ 40)
     {market : Market} {ladder : Ladder} (most : ladder.most.toNat ≤ 2 ^ 30)
     (xs : List (Order × List (List Word))) (count : xs.length ≤ B) (cap : B ≤ 48)
-    (passed : ∀ x ∈ xs, ∃ cm digest eqs, Admitted market ladder cm digest eqs x.1 x.2)
+    (passed : ∀ x ∈ xs, ∃ cm feeCm digest eqs, Admitted market ladder cm feeCm digest eqs x.1 x.2)
     (flood : Fin 256 → Int) (hf : IntNormLe (2048 * 2 ^ 64) flood) :
     OpensExactly (flowHat s) (xs.map (admissionEntry a s pk)) flood := by
   apply bounded_batch_opens keyCap _ _ (by rw [List.length_map]; exact count : _ ≤ B) cap flood hf
   intro o ho
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp ho
-  obtain ⟨cm, digest, eqs, ok⟩ := passed x hx
+  obtain ⟨cm, feeCm, digest, eqs, ok⟩ := passed x hx
   obtain ⟨hr, hu, hw⟩ := packed_norms x.2
   refine ⟨?_, orderNoise_norm hs hp hr hu hw, ?_⟩
   · rw [SuperpositionOrder.Decrypts, wide_one]
@@ -435,6 +435,7 @@ theorem admitted_batch_exact {B : Nat} (a : Fin flowRank → CrtVecFlow)
 namespace Rank25Example
 
 open PanZk.Pool.FlowOrderAdmission (blocks chain Equation nats dot moduli)
+open PanZk.Pool.Pool5Spend (note5Commit)
 
 private def secret : FlowCoeffs := fun _ _ => 1
 private def keyError : FlowCoeffs := fun _ _ => -1
@@ -485,6 +486,9 @@ private def order : Order :=
     List.replicate 4 3#64, List.replicate 4 4#64, List.replicate 3 5#64⟩
 private def market : Market := ⟨List.replicate 4 1#64, List.replicate 4 2#64, List.replicate 4 3#64⟩
 private def ladder : Ladder := ⟨1#64, 1#64, 1#64, 1#64⟩
+/-- The third output of the order's spend: the fee of its one lot. -/
+private def feeCm : List Word :=
+  note5Commit (market.pick order.sell) 5000#64 order.owner (order.note market) order.saltIn
 private def words : List (List Word) := List.replicate blocks (List.replicate 12 0#64)
 private def row : Equation :=
   ⟨List.replicate 13056 0#64, List.replicate 13056 0#64, 1#64 :: List.replicate 255 0#64,
@@ -508,13 +512,13 @@ theorem two_admissions (a : Fin flowRank → CrtVecFlow) :
     let eqs := moduli.map (fun q => (q, row))
     let o := admissionEntry a secret keyError (order, words)
     (∀ e ∈ eqs, e.2.Shaped) ∧
-    Admitted market ladder (order.note market) (chain (List.replicate 4 0#64) words) eqs order words ∧
+    Admitted market ladder (order.note market) feeCm (chain (List.replicate 4 0#64) words) eqs order words ∧
     OpensExactly (flowHat secret) [o, o] flood ∧
     (sumSchedules [o.wide, o.wide]).buySteps 0 = 2 := by
   intro eqs o
-  have ok : Admitted market ladder (order.note market) (chain (List.replicate 4 0#64) words)
+  have ok : Admitted market ladder (order.note market) feeCm (chain (List.replicate 4 0#64) words)
       eqs order words := by
-    refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, by decide, by decide, by decide, by decide,
+    refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, ⟨5000#64, by decide, by rw [feeCm]⟩, by decide, by decide, by decide, by decide,
       by decide, List.length_replicate, ?_, rfl, ?_⟩
     · intro b hb
       obtain rfl := (List.mem_replicate.mp hb).2
@@ -534,7 +538,7 @@ theorem two_admissions (a : Fin flowRank → CrtVecFlow) :
         intro x hx
         have e : x = (order, words) := by simpa using hx
         rw [e]
-        exact ⟨_, _, _, ok⟩) flood hf
+        exact ⟨_, _, _, _, ok⟩) flood hf
   · rw [wide_one]
     rfl
 

@@ -1,11 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Pool.FlowSelfSettle
+import PanZk.Pool.FlowReserve
 
 /-!
 # An order of a flow curve is the one it encrypts
 
 An order that nobody but its owner reads is summed as a ciphertext and settled from its escrow note (`FlowSelfSettle`). `admitCircuit` ties the two: the
 order in the note is funded, and it satisfies linear equations modulo the two primes together with the short words of its encryption.
+The statement also binds the third output used to pay for clearing on accounts with a reserve. It has the escrow commitment as its
+tag and the same private owner and salt. The output commits to zero for a sale, so neither the side nor the fee is public.
 
 **The equations are drawn after the short words are fixed.** `chain` is a digest of the words, which are blinded, and the note fixes the order
 (`Order.note_inj`). Whoever checks draws a random combination of the ciphertext's coefficient equations from the digest, the note and the ciphertext,
@@ -516,9 +519,11 @@ def Ladder.unit (l : Ladder) (o : Order) : Nat := if o.sell then l.size.toNat el
 def place (o : Order) : Nat := (if o.sell then 128 else 0) + o.tick.toNat
 
 /-- **What an accepted admission says**, of short words cut by `cs` from `n` blocks. -/
-structure AdmittedOf (cs : List Cut) (n : Nat) (m : Market) (l : Ladder) (cm digest : List Word) (eqs : List (Nat × Equation)) (o : Order) (bs : List (List Word)) : Prop where
+structure AdmittedOf (cs : List Cut) (n : Nat) (m : Market) (l : Ladder) (cm feeCm digest : List Word) (eqs : List (Nat × Equation)) (o : Order) (bs : List (List Word)) : Prop where
   shaped : o.Shaped
   note : cm = o.note m
+  fee : ∃ amount : Word, amount.toNat = FlowReserve.feeOf o ∧
+    feeCm = note5Commit (m.pick o.sell) amount o.owner cm o.saltIn
   tick : o.tick.toNat < 128
   some_ : o.qty ≠ 0#64
   most : o.qty.toNat ≤ l.most.toNat
@@ -540,10 +545,11 @@ structure PubWires where
   size : WWord
   most : WWord
   cm : WVec 4
+  feeCm : WVec 4
   digest : WVec 4
 
 def PubWires.words (p : PubWires) (w : Nat → Word) : List Word :=
-  p.venue.vals w ++ p.money.vals w ++ p.goods.vals w ++ [p.base.val w, p.step.val w, p.size.val w, p.most.val w] ++ p.cm.vals w ++ p.digest.vals w
+  p.venue.vals w ++ p.money.vals w ++ p.goods.vals w ++ [p.base.val w, p.step.val w, p.size.val w, p.most.val w] ++ p.cm.vals w ++ p.feeCm.vals w ++ p.digest.vals w
 def PubWires.market (p : PubWires) (w : Nat → Word) : Market := ⟨p.venue.vals w, p.money.vals w, p.goods.vals w⟩
 def PubWires.ladder (p : PubWires) (w : Nat → Word) : Ladder := ⟨p.base.val w, p.step.val w, p.size.val w, p.most.val w⟩
 
@@ -556,8 +562,9 @@ def allocPub : SlabM PubWires := do
   let size ← allocPubWord
   let most ← allocPubWord
   let cm ← allocPubVec 4
+  let feeCm ← allocPubVec 4
   let digest ← allocPubVec 4
-  return { venue, money, goods, base, step, size, most, cm, digest }
+  return { venue, money, goods, base, step, size, most, cm, feeCm, digest }
 
 def allocEq : SlabM EqWires := do
   let lo ← allocPubVec 13056
@@ -639,14 +646,21 @@ def orderM (p : PubWires) : SlabM OrderWires := do
   let tag ← turboShake1BlockW flowTagBytes (p.venue ++w terms ++w WVec.ofSingle collateral) poolDomain
   let cm ← turboShake1BlockW note5Tag (asset ++w WVec.ofSingle amount ++w owner ++w tag ++w saltIn) poolDomain
   assertEqVec p.cm cm
+  let rate ← litW FlowReserve.clearingFee
+  let buyLots ← selectMaskW sell zero qty
+  let fee ← mulW buyLots rate
+  let feeCm ← turboShake1BlockW note5Tag (asset ++w WVec.ofSingle fee ++w owner ++w p.cm ++w saltIn) poolDomain
+  assertEqVec p.feeCm feeCm
   return { zero, none4, sell, ticks, qty }
 
 @[simp] theorem orderM_pub (p : PubWires) (st : SlabSt) : ((orderM p).run st).2.pubIoRev = st.pubIoRev := by simp [orderM, bitsM_pub, weighM_pub]
 
 /-- What `orderM` says. -/
-structure OrderOk (w : Nat → Word) (m : Market) (l : Ladder) (cm : List Word) (x : OrderWires) (o : Order) (gs : List Bool) : Prop where
+structure OrderOk (w : Nat → Word) (m : Market) (l : Ladder) (cm feeCm : List Word) (x : OrderWires) (o : Order) (gs : List Bool) : Prop where
   shaped : o.Shaped
   note : cm = o.note m
+  fee : ∃ amount : Word, amount.toNat = FlowReserve.feeOf o ∧
+    feeCm = note5Commit (m.pick o.sell) amount o.owner cm o.saltIn
   tick : o.tick.toNat = ofBits gs
   some_ : o.qty ≠ 0#64
   most : o.qty.toNat ≤ l.most.toNat
@@ -660,7 +674,7 @@ structure OrderOk (w : Nat → Word) (m : Market) (l : Ladder) (cm : List Word) 
   qty : x.qty.val w = o.qty
 
 theorem orderM_sound (w : Nat → Word) (p : PubWires) :
-    SlabSound w (orderM p) (fun x => ∃ o gs, OrderOk w (p.market w) (p.ladder w) (p.cm.vals w) x o gs) := by
+    SlabSound w (orderM p) (fun x => ∃ o gs, OrderOk w (p.market w) (p.ladder w) (p.cm.vals w) (p.feeCm.vals w) x o gs) := by
   unfold orderM
   apply (litW_sound w 0 (by decide)).step; intro zero hz
   have hz : zero.val w = 0#64 := BitVec.eq_of_toNat_eq hz
@@ -694,8 +708,13 @@ theorem orderM_sound (w : Nat → Word) (p : PubWires) :
   apply (turboShake1BlockW_sound w flowTagBytes _ poolDomain).step; intro tag htag
   apply (turboShake1BlockW_sound w note5Tag _ poolDomain).step; intro cm hcm
   apply (assertEqVec_sound w p.cm cm).step; intro _ e
+  apply (litW_sound w FlowReserve.clearingFee (by decide)).step; intro rate hr
+  apply (selectMaskW_sound w sell zero qty).step; intro lots ⟨_, ly, ln⟩
+  apply (mulW_sound w lots rate).step; intro fee hf
+  apply (turboShake1BlockW_sound w note5Tag _ poolDomain).step; intro feeCm hfee
+  apply (assertEqVec_sound w p.feeCm feeCm).step; intro _ ef
   apply SlabSound.pure
-  simp only [WVec.vals_append, WVec.vals_ofSingle, turboShake1Block32_eq_hash32Lo] at hterms htag hcm
+  simp only [WVec.vals_append, WVec.vals_ofSingle, turboShake1Block32_eq_hash32Lo] at hterms htag hcm hfee
   rw [hterms] at htag
   rw [htag] at hcm
   obtain ⟨g, side⟩ : ∃ g, sell.val w = maskOf g := by
@@ -712,10 +731,17 @@ theorem orderM_sound (w : Nat → Word) (p : PubWires) :
     | true => rw [u₁ side]; rfl
   refine ⟨⟨g, amount.val w, qty.val w, tick.val w, collateral.val w, owner.vals w, saltIn.vals w, moneyOwner.vals w, goodsOwner.vals w, saltOut.vals w⟩, gs,
     ⟨owner.vals_length w, saltIn.vals_length w, moneyOwner.vals_length w, goodsOwner.vals_length w, saltOut.vals_length w⟩,
-    ?_, htick, hq, hmost, ?_, ?_, len, hz, hn, side, ht, rfl⟩
+    ?_, ?_, htick, hq, hmost, ?_, ?_, len, hz, hn, side, ht, rfl⟩
   · rw [e, hcm, as, side]
     simp only [Order.note, Order.flowTag, Order.terms, Order.termWords, note5Commit, note5Words, PubWires.market, List.append_assoc, List.cons_append,
       List.nil_append]
+  · refine ⟨fee.val w, ?_, ?_⟩
+    · rw [hf, hr]
+      cases g with
+      | false => rw [ln side]; rfl
+      | true => rw [ly side, hz]; rfl
+    · rw [ef, hfee, as]
+      simp only [note5Commit, note5Words, List.append_assoc, List.cons_append, List.nil_append]
   · rw [hleast, hfull, un] at hcol
     exact hcol
   · rw [hneed] at hamount
@@ -743,7 +769,7 @@ theorem flat_vals (w : Nat → Word) : ∀ l : List (WVec 12), vals w (l.flatMap
     exact List.map_append
 
 theorem bodyOf_sound (w : Nat → Word) (cs : List Cut) (n : Nat) (p : PubWires) (eqs : List (Nat × EqWires)) (hq : ∀ e ∈ eqs, e.1 < 2 ^ 64) :
-    SlabSound w (bodyOf cs n p eqs) (fun _ => ∃ o bs, AdmittedOf cs n (p.market w) (p.ladder w) (p.cm.vals w) (p.digest.vals w) (readEqs w eqs) o bs) := by
+    SlabSound w (bodyOf cs n p eqs) (fun _ => ∃ o bs, AdmittedOf cs n (p.market w) (p.ladder w) (p.cm.vals w) (p.feeCm.vals w) (p.digest.vals w) (readEqs w eqs) o bs) := by
   unfold bodyOf
   apply (orderM_sound w p).step; intro x ⟨o, gs, ok⟩
   apply (allocBlocks_sound w n).step; intro bs hbs
@@ -756,7 +782,7 @@ theorem bodyOf_sound (w : Nat → Word) (cs : List Cut) (n : Nat) (p : PubWires)
   refine (equationsM_sound w x.zero ok.zero xs _ x.qty (o.sell :: gs) masks eqs hq).weaken fun _ h => ?_
   have at_ : ofBits (o.sell :: gs) = place o := by
     simp only [ofBits, place, ok.len, ok.tick]
-  refine ⟨o, bs.map fun b => b.vals w, ok.shaped, ok.note, ?_, ok.some_, ok.most, ok.least, ok.funded, by simp [hbs], ?_, by rw [e, hd, ok.none4], ?_⟩
+  refine ⟨o, bs.map fun b => b.vals w, ok.shaped, ok.note, ok.fee, ?_, ok.some_, ok.most, ok.least, ok.funded, by simp [hbs], ?_, by rw [e, hd, ok.none4], ?_⟩
   · have := ofBits_lt gs; rw [ok.len] at this; rw [ok.tick]; exact this
   · intro b m; obtain ⟨v, _, rfl⟩ := List.mem_map.1 m; exact v.vals_length w
   · intro r m
@@ -770,7 +796,7 @@ theorem bodyM_pub (p : PubWires) (eqs : List (Nat × EqWires)) (st : SlabSt) : (
   bodyOf_pub cuts blocks p eqs st
 
 theorem bodyM_sound (w : Nat → Word) (p : PubWires) (eqs : List (Nat × EqWires)) (hq : ∀ e ∈ eqs, e.1 < 2 ^ 64) :
-    SlabSound w (bodyM p eqs) (fun _ => ∃ o bs, Admitted (p.market w) (p.ladder w) (p.cm.vals w) (p.digest.vals w) (readEqs w eqs) o bs) :=
+    SlabSound w (bodyM p eqs) (fun _ => ∃ o bs, Admitted (p.market w) (p.ladder w) (p.cm.vals w) (p.feeCm.vals w) (p.digest.vals w) (readEqs w eqs) o bs) :=
   bodyOf_sound w cuts blocks p eqs hq
 
 def admitM (qs : List Nat) : SlabM (PubWires × List (Nat × EqWires)) := do
@@ -788,8 +814,8 @@ def admitCircuit : SlabCircuit := admitCircuitOf moduli
 def eqWords (l : List (Nat × Equation)) : List Word := l.flatMap fun e => e.2.words
 
 /-- The public words, in order. -/
-def publics (m : Market) (l : Ladder) (cm digest : List Word) (eqs : List (Nat × Equation)) : List Word :=
-  m.venue ++ m.money ++ m.goods ++ [l.base, l.step, l.size, l.most] ++ cm ++ digest ++ eqWords eqs
+def publics (m : Market) (l : Ladder) (cm feeCm digest : List Word) (eqs : List (Nat × Equation)) : List Word :=
+  m.venue ++ m.money ++ m.goods ++ [l.base, l.step, l.size, l.most] ++ cm ++ feeCm ++ digest ++ eqWords eqs
 
 theorem allocPub_sound (w : Nat → Word) : SlabSoundPub w allocPub (fun p => p.words w) (fun _ => True) where
   pub_map s := by simp [allocPub, allocPubVec, allocPubWord, PubWires.words, WWord.val, List.append_assoc]
@@ -842,11 +868,11 @@ theorem eqs_inj : ∀ {l m : List (Nat × Equation)}, l.map Prod.fst = m.map Pro
     rw [hq.1, show a = b from e, eqs_inj hq.2 (fun x m => hl x (List.mem_cons_of_mem _ m)) (fun x m => hm x (List.mem_cons_of_mem _ m)) h]
 
 /-- **A satisfying trace is an order that satisfies the equations it was given.** No hash is assumed anything of. -/
-theorem admitCircuit_sound {m : Market} {l : Ladder} {cm digest : List Word} {eqs : List (Nat × Equation)} (hm : m.Shaped) (hc : cm.length = 4)
+theorem admitCircuit_sound {m : Market} {l : Ladder} {cm feeCm digest : List Word} {eqs : List (Nat × Equation)} (hm : m.Shaped) (hc : cm.length = 4) (hf : feeCm.length = 4)
     (hd : digest.length = 4) (hq : eqs.map Prod.fst = moduli) (he : ∀ e ∈ eqs, e.2.Shaped) {w : Nat → Word}
-    (sat : admitCircuit.Sat (publics m l cm digest eqs) w) : ∃ o bs, Admitted m l cm digest eqs o bs := by
+    (sat : admitCircuit.Sat (publics m l cm feeCm digest eqs) w) : ∃ o bs, Admitted m l cm feeCm digest eqs o bs := by
   have key : SlabSoundPub w (admitM moduli) (fun x => x.1.words w ++ eqWords (readEqs w x.2)) (fun x => x.2.map Prod.fst = moduli ∧
-      ∃ o bs, Admitted (x.1.market w) (x.1.ladder w) (x.1.cm.vals w) (x.1.digest.vals w) (readEqs w x.2) o bs) := {
+      ∃ o bs, Admitted (x.1.market w) (x.1.ladder w) (x.1.cm.vals w) (x.1.feeCm.vals w) (x.1.digest.vals w) (readEqs w x.2) o bs) := {
     pub_map := fun s => by
       simp only [admitM, SlabM.run_bind, SlabM.run_pure, bodyM_pub]
       rw [allocEqs_pub w, (allocPub_sound w).pub_map, List.append_assoc]
@@ -868,6 +894,7 @@ theorem admitCircuit_sound {m : Market} {l : Ladder} {cm digest : List Word} {eq
   obtain ⟨e₃, hio⟩ := List.append_inj hio (by simp [hm.goods])
   obtain ⟨e₄, hio⟩ := List.append_inj hio rfl
   obtain ⟨e₅, hio⟩ := List.append_inj hio (by simp [hc])
+  obtain ⟨ef, hio⟩ := List.append_inj hio (by simp [hf])
   obtain ⟨e₆, hio⟩ := List.append_inj hio (by simp [hd])
   simp only [List.cons.injEq, and_true] at e₄
   obtain ⟨q₁, q₂, q₃, q₄⟩ := e₄
@@ -878,7 +905,7 @@ theorem admitCircuit_sound {m : Market} {l : Ladder} {cm digest : List Word} {eq
       exact ⟨v.2.lo.vals_length w, v.2.hi.vals_length w, v.2.lotLo.vals_length w, v.2.lotHi.vals_length w⟩
   obtain ⟨mv, mm, mg⟩ := m; obtain ⟨lb, ls, lz, lm⟩ := l
   simp only at e₁ e₂ e₃ q₁ q₂ q₃ q₄
-  subst e₁ e₂ e₃ q₁ q₂ q₃ q₄ e₅ e₆ e₇
+  subst e₁ e₂ e₃ q₁ q₂ q₃ q₄ e₅ ef e₆ e₇
   exact ⟨o, bs, ok⟩
 
 /-! ## The circuit that is proved -/
@@ -922,11 +949,11 @@ theorem admitKey_complete {key : SlabCircuit} {kept : Array Nat} (h : admitKey =
 
 /-- **An accepted key's trace is an admitted order.** -/
 theorem admitKey_admits {key : SlabCircuit} {kept : Array Nat} (h : admitKey = some (key, kept))
-    {m : Market} {l : Ladder} {cm digest : List Word} {eqs : List (Nat × Equation)} (hm : m.Shaped) (hc : cm.length = 4)
+    {m : Market} {l : Ladder} {cm feeCm digest : List Word} {eqs : List (Nat × Equation)} (hm : m.Shaped) (hc : cm.length = 4) (hf : feeCm.length = 4)
     (hd : digest.length = 4) (hq : eqs.map Prod.fst = moduli) (he : ∀ e ∈ eqs, e.2.Shaped) {w : Nat → Word}
-    (sat : key.Sat (publics m l cm digest eqs) w) : ∃ o bs, Admitted m l cm digest eqs o bs :=
+    (sat : key.Sat (publics m l cm feeCm digest eqs) w) : ∃ o bs, Admitted m l cm feeCm digest eqs o bs :=
   let ⟨_, v⟩ := admitKey_sound h sat
-  admitCircuit_sound hm hc hd hq he v
+  admitCircuit_sound hm hc hf hd hq he v
 
 end PanZk.Pool.FlowOrderAdmission
 

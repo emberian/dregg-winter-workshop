@@ -58,7 +58,7 @@ fn admission_proof(encoded: Option<&str>) -> Result<FlowAdmissionProof, String> 
 
 /// Both the sequencer and a seat asked to sign a sum check the same public statement.
 /// Use the pool's pinned key and ladder even if a wallet also sent a key.
-pub(crate) fn check_flow_admission(env: &Env, order: &FlowOrderCiphertext, encoded: Option<&str>) -> Result<(), String> {
+pub(crate) fn check_flow_admission(env: &Env, order: &FlowOrderCiphertext, third: &Hash, encoded: Option<&str>) -> Result<(), String> {
     let pool = env.pool.as_ref().ok_or("no shielded account")?;
     let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
     let statement = AdmitStatement {
@@ -69,6 +69,9 @@ pub(crate) fn check_flow_admission(env: &Env, order: &FlowOrderCiphertext, encod
         most: FLOW_ADMIT_MAX_LOTS,
     };
     let proof = admission_proof(encoded)?;
+    if !pool.shielded.on_l1() && &proof.fee_cm != third {
+        return Err("flow fee commitment differs from the third spend output".into());
+    }
     verify_flow_admission(&statement, &order.escrow_note_cm, key, order, &proof, env.profile())
         .map_err(|e| format!("Flow admission failed: {e}"))
 }
@@ -101,10 +104,14 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
     let mut admitted = AdmittedFlow::new(terms, key);
     for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
-        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, .. } = a else {
+        let MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex: x, flow_admit_hex, spend_wire_hex, .. } = a else {
             return Err("something else than an order in the sum".to_string());
         };
         let proof = admission_proof(flow_admit_hex.as_deref())?;
+        // Spend::to_bytes starts with the anchor, two nullifiers and three outputs.
+        if !pool.shielded.on_l1() && spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
+            return Err("flow fee commitment differs from the third spend output".into());
+        }
         let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?)
             .map_err(|e| format!("an order's ciphertext: {e:?}"))?;
         let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;

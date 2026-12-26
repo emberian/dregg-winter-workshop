@@ -16,7 +16,7 @@
 use dreggference_wire::pool5::SparsePool5Tree;
 use dsig_binfield::BinZkProfile;
 use crate::engine::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
-use crate::engine::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap};
+use crate::engine::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap, clearing_fee};
 use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
 use std::{cell::RefCell, rc::Rc};
@@ -371,6 +371,8 @@ record! {
     pub struct Public {
         offer: Option<Terms>,
         flow_ciphertext: Option<Bytes>,
+        /// For the wallet's local receipt check only. Never post this with the order.
+        clearing_fee: Option<Num>,
         keeper_cap: Option<Bytes>,
         venue_id: Option<Hex<32>>,
         until: Option<Num>,
@@ -711,7 +713,7 @@ impl Shielded {
         effects.extend(self.about(&me.public_key.0));
         let public = Public {
             offer: None,
-            flow_ciphertext: None,
+            flow_ciphertext: None, clearing_fee: None,
             keeper_cap: None,
             venue_id: None,
             until: None,
@@ -821,7 +823,7 @@ impl Swap {
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
-            flow_ciphertext: None, keeper_cap: None, venue_id: None,
+            flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None,
             offer: Some(Terms {
                 sell: offer.sell, amount: Num(offer.amount), least: Num(offer.least), owner: Hex(offer.owner), salt_in: Hex(offer.salt_in), salt_out: Hex(offer.salt_out),
             }),
@@ -870,6 +872,10 @@ impl<'a> FlowOrder<'a> {
             if !amount.is_multiple_of(goods) { return Err(format!("A sale must be a whole number of {goods}-unit lots.")); }
             (FlowSide::Sell, of.asset.0, amount / goods)
         } else { (FlowSide::Buy, 0, least.div_ceil(goods)) };
+        // The approved maximum includes the fee. Reconstruct the identical net
+        // escrow here both when placing the order and when collecting it.
+        let fee = clearing_fee(if sell { 0 } else { lots }, of.key().on_l1()).ok_or("Flow fee overflow.")?;
+        let amount = amount.checked_sub(fee).ok_or("The buy budget does not cover its clearing fee.")?;
         let fits = |t: &u8| ladder.collateral(FlowSide::Buy, *t).is_some_and(|unit| {
             let money = u128::from(unit) * u128::from(lots);
             if sell { money >= u128::from(least) } else { money <= u128::from(amount) }
@@ -929,7 +935,9 @@ impl Swap {
         let wire = ct.to_bytes();
         let binding = flow_order_binding(&scope, &venue, self.until.0, &wire);
         let (change, change_record) = fresh.change(give, total - amount)?;
-        let made = flow_order_notes_from_total(picked.first.owned.note.asset_id, total, amount, escrow.app_tag, escrow.owner_root, escrow.salt, change).ok_or("Invalid escrow amount.")?;
+        let third = cap.third_output(&escrow, self.of.key().on_l1()).ok_or("Flow fee overflow.")?;
+        let mut made = flow_order_notes_from_total(picked.first.owned.note.asset_id, total - third.amount, cap.amount, escrow.app_tag, escrow.owner_root, escrow.salt, change).ok_or("Invalid escrow amount.")?;
+        made[2] = third;
         let tree = self.of.tree().ok_or("Invalid note tree.")?;
         let spending = picked.spending(scope, binding, &tree, made, 0)?;
         record.cm = ct.escrow_note_cm;
@@ -953,6 +961,7 @@ impl Swap {
                 Some(t) => danger("Paid to somebody else", format!("the payment address {}, of owner {}. What the order does not use goes there too", hex(&digest50(b"solana2-wallet/address/v1", &[&t.0])[..16]), hex(&cap.owner))),
             },
             spends(give, &picked, amount),
+            info("Clearing fee", format!("{} lamports included in the maximum, charged once when the batch spends the order, even on a partial fill or refund", made[2].amount)),
             info("Limit", format!("{lots} lots of {goods} units, at tick {limit_tick} of the market's prices")),
             info("If the price does not reach the limit", format!("the note stays yours and the order waits, until slot {}. It may be filled in part, and then the rest comes back", self.until.0)),
             terms_effect,
@@ -973,6 +982,7 @@ impl Swap {
             second_nullifier: picked.second_nullifier(),
             root: Hex(spending.root),
             flow_ciphertext: Some(Bytes(wire)),
+            clearing_fee: Some(Num(made[2].amount)),
             keeper_cap: (!keeperless).then(|| Bytes(cap.to_bytes())),
             venue_id: Some(Hex(venue)),
         };
@@ -1074,7 +1084,7 @@ impl Renew {
         ];
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, flow_ciphertext: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root) };
+        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root) };
         Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
     }
 }
@@ -1101,7 +1111,7 @@ impl Exit {
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: None,
-            flow_ciphertext: None,
+            flow_ciphertext: None, clearing_fee: None,
             keeper_cap: None,
             venue_id: None,
             until: None,

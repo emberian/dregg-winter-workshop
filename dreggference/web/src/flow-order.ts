@@ -6,18 +6,35 @@ const GRAINS = 256n, LIMIT = 1n << 62n;
 export const lotSize = (flow: Ladder) => BigInt(flow.size) * GRAINS;
 
 /** Match wallet-wasm/spend.rs. A sell needs a minimum tick, a buy needs a maximum. */
-export function flowLimit(flow: Ladder, sell: boolean, amount: bigint, least: bigint) {
+export function flowLimit(flow: Ladder, sell: boolean, amount: bigint, least: bigint, buyLotFee = 0n) {
   const lot = lotSize(flow);
   if (amount <= 0n || least <= 0n || amount >= LIMIT || least >= LIMIT || lot <= 0n || lot >= 1n << 64n) return;
   if (sell && amount % lot !== 0n) return;
   const lots = sell ? amount / lot : (least + lot - 1n) / lot;
   if (lots === 0n || lots > 1n << 30n) return;
-  const base = BigInt(flow.base), step = BigInt(flow.step);
+  const base = BigInt(flow.base), step = BigInt(flow.step), fee = sell ? 0n : buyLotFee * lots;
   for (let i = 0; i < 128; i++) {
     const tick = sell ? i : 127 - i;
     const unit = (base + step * BigInt(tick)) * GRAINS;
     if (unit <= 0n || unit >= 1n << 64n) continue;
-    if (sell ? unit * lots >= least : unit * lots <= amount) return { tick, lots, unit };
+    if (sell ? unit * lots >= least : unit * lots + fee <= amount) return { tick, lots, unit, fee };
+  }
+}
+
+/** The same whole-lot estimate as PoolEnv::quote_flow, without sending the amount to a node. */
+export function flowQuote(flow: Ladder, sell: boolean, amount: bigint, buyLotFee: bigint, lamports: bigint, tokens: bigint) {
+  const goods = lotSize(flow), spot = lamports * BigInt(flow.size);
+  if (amount <= 0n || amount >= LIMIT || goods <= 0n || tokens <= 0n || spot <= 0n || buyLotFee < 0n || (sell && amount % goods)) return;
+  for (let i = 0; i < 128; i++) {
+    const tick = sell ? 127 - i : i;
+    const price = BigInt(flow.base) + BigInt(flow.step) * BigInt(tick);
+    if (sell ? price * tokens > spot : price * tokens < spot) continue;
+    const money = price * GRAINS;
+    if (money <= 0n || money >= 1n << 64n || goods >= 1n << 64n) return;
+    const lots = amount / (sell ? goods : money + buyLotFee);
+    const pays = lots * (sell ? money : goods);
+    if (!lots || lots > 1n << 30n || pays >= LIMIT) return;
+    return { tick, lots, pays, fee: sell ? 0n : lots * buyLotFee };
   }
 }
 

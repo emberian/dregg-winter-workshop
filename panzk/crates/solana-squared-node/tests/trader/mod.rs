@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Somebody with private notes, and what a wallet makes of a node's answers: orders of the flow curve, renewals of notes, and envelopes under tickets that are used once.
 
-use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
+use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::NATIVE;
@@ -112,16 +112,14 @@ impl Trader {
         let cap = KeeperFillCap { venue_id, spec, collateral_per_lot, amount, owner: paid.owner_root, salt: [m ^ 0x33; 24], to: payee };
         let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(usd));
         payout.cm = escrow.commitment();
-        let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount, &[m ^ 0x80; 32]).unwrap();
-        let mut salt = change.salt;
-        salt[0] ^= 1;
-        let none = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, salt);
+        let third = cap.third_output(&escrow, pool.shielded.on_l1()).unwrap();
+        let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount - third.amount, &[m ^ 0x80; 32]).unwrap();
         // The wallet encrypts to the key that the manifest has.
         let key = pool.flow_key.as_ref().unwrap();
         let (ct, admission) = solana_squared_node::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
         let until = slot(n) + lasts;
         let notes = n.head().unwrap().notes.as_ref().unwrap();
-        let spend = notes.escrow(owned, [escrow, change, none], until, flow_ciphertext_digest(&ct), env.profile(), [m; 32]).unwrap().spend;
+        let spend = notes.escrow(owned, [escrow, change, third], until, flow_ciphertext_digest(&ct), env.profile(), [m; 32]).unwrap().spend;
         let nullifiers = spend.nullifiers;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),

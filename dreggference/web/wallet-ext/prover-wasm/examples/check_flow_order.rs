@@ -54,6 +54,7 @@ fn main() {
         let admit = FlowAdmissionProof::from_bytes(&bytes("flowAdmit")).expect("order admission");
         let statement = AdmitStatement { venue, ladder, money: note_asset(0), goods: note_asset(number("asset")), most: FLOW_ADMIT_MAX_LOTS };
         verify_flow_admission(&statement, &ct.escrow_note_cm, &deal.epoch_key, &ct, &admit, profile).expect("admitted ciphertext");
+        assert_eq!(spend.made[2], admit.fee_cm, "the third spend output funds the admitted fee");
         let checked = began.elapsed();
         assert!(!holds(&spend, until + 1, &wire), "another expiry");
         let mut refused = 1;
