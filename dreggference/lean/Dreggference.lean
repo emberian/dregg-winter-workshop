@@ -15,6 +15,7 @@ import Dreggference.InterchainRefund
 import Dreggference.MerkleOpening
 import Dreggference.ObliviousNaming
 import Dreggference.ObliviousNamingCheck
+import Dreggference.ObliviousNamingCircuits
 import Dreggference.ObliviousNamingLookup
 import Dreggference.FlappyRunSlabEmit
 import Dreggference.Moe.Mxfp4
@@ -111,6 +112,8 @@ theorem inputs) covering the deployed zero-alloc SBF programs:
   privacy in ideal models (`directory_zone_non_enumerable_pRHL` for salted names, `one_time_pad_query_pRHL` for a
   one-time pad) and the petname book.
 - `Dreggference.ObliviousNamingCheck`: the compiled witness check decides the naming circuit's `Sat` on its emitted bytes.
+- `Dreggference.ObliviousNamingCircuits` proves the pre-onboarding policy opening and eight-slot
+  guardian recovery relations, including the gate and request-scoped nullifiers.
 - `Dreggference.ObliviousNamingLookup`: what the holder of the directory's digest learns from an opened answer
   (`settled_name_lookup`), and that the directory has one for every key.
 - `Dreggference.FlappyRunSlabEmit`: single-source `SlabDsl` `SLBC` circuit (`flappy_run_v1.slbc`)
