@@ -499,7 +499,7 @@ impl View {
 }
 
 /// How many published batches a node keeps for others.
-const KEPT: usize = 64;
+pub(crate) const KEPT: usize = 64;
 
 fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
     m.insert(seq, v);

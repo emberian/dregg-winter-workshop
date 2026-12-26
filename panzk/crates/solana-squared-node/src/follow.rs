@@ -379,8 +379,9 @@ impl Follower {
             return Some(format!("Solana has not answered for {} seconds: {}", at.elapsed().as_secs(), self.l1_trouble.as_deref().unwrap_or("")));
         }
         (l1.seq > self.at.next).then(|| {
-            let of: Vec<String> = self.sources.iter().map(|s| format!("{}: {}", s.url, s.trouble.as_deref().unwrap_or("being asked"))).collect();
-            format!("Solana has settled the batches before {}, and here are those before {} ({})", l1.seq, self.at.next, of.join("; "))
+            let lacks = format!("{} the batches from {} on, of which Solana has settled those before {}", crate::health::LACKS, self.at.next, l1.seq);
+            let trouble = self.sources.iter().filter_map(|s| Some(format!("{}: {}", s.url, s.trouble.as_deref()?)));
+            std::iter::once(lacks).chain(trouble).collect::<Vec<_>>().join("; ")
         })
     }
 

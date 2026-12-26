@@ -247,6 +247,12 @@ fn faults_are_those_of_their_seed() {
             Fault::Far { ms, .. } => assert!((100..=600).contains(ms)),
         }
     }
+    // Every seed has each kind when there is time for it, and a member that is away for longer than the others keep.
+    for seed in 0..40 {
+        let all = faults(&p, seed, 40);
+        assert!(all.iter().any(|f| matches!(f.1, Fault::Cut { .. })), "{seed}");
+        assert!(all.iter().any(|f| matches!(&f.1, Fault::Behind { node, batches } if node.starts_with("committee-") && *batches > crate::core::KEPT as u64)), "{seed}");
+    }
     assert_eq!((kinds.len(), blank), (5, BTreeSet::from(["follower-0", "light-client", "watchtower"])));
 }
 

@@ -28,7 +28,8 @@ fn vault(slot: u64, seq: u64, last: u64) -> Vault {
 }
 
 fn says(role: &str, ready: bool, l1: u64, certified: Option<u64>) -> Answer {
-    Answer::Says { ready: Some(ready), status: json!({ "role": role, "certified_seq": certified, "vault": { "seq": l1, "solvent": true }, "l1": { "patience_ms": PATIENCE } }) }
+    let why = if ready { String::new() } else { format!("{LACKS} the state after batch {}, the last that L1 settled", l1.saturating_sub(1)) };
+    Answer::Says { ready: Some(ready), why, status: json!({ "role": role, "certified_seq": certified, "vault": { "seq": l1, "solvent": true }, "l1": { "patience_ms": PATIENCE } }) }
 }
 
 /// The one thing that is broken.
@@ -202,7 +203,7 @@ fn whoever_pays_unannounced_is_seen() {
     none(&after(&[Word::Down("sequencer".into())], &|v| v.frozen = true));
 
     let mut w = Watch::new(plan());
-    w.node(1, 2, "committee-1", Answer::Says { ready: Some(false), status: json!({ "role": "committee", "vault": { "seq": 4, "solvent": false, "held_lamports": "5", "owed_lamports": "6" } }) });
+    w.node(1, 2, "committee-1", Answer::Says { ready: Some(false), why: "the vault holds 5 lamports and owes 6".into(), status: json!({ "role": "committee", "vault": { "seq": 4, "solvent": false, "held_lamports": "5", "owed_lamports": "6" } }) });
     one(&w, Statement::NobodyPays, &["committee-1", "\"5\"", "\"6\""]);
 }
 
@@ -288,6 +289,34 @@ fn an_honest_history_breaks_nothing() {
     assert!(r.seen["slowest_receipt_slots"].as_u64().unwrap() > LEASE && r.seen["nodes"]["light-client"]["not_ready_ms"].as_u64().unwrap() > 0, "{}", r.seen);
     // Prover 0 never came back, and was asked before.
     r.result().unwrap();
+}
+
+/// A light client that is up, not ready and no nearer after a lease is seen; one that comes nearer, that says what is the matter, or that nobody could help, is not.
+#[test]
+fn a_node_that_never_gets_there_is_seen() {
+    // L1 settles a batch in half a lease; `has` is the light client's last batch after so many of those.
+    let run = |has: &dyn Fn(u64) -> u64, why: &str, down: bool| {
+        let mut w = Watch::new(plan());
+        if down {
+            w.word(0, &Word::Down("sequencer".into()));
+        }
+        for i in 0..12 {
+            let (ms, seq) = (1_000 * (i + 1), 20 + i);
+            w.vault(ms, vault(100 + i * LEASE / 2, seq, 100 + i * LEASE / 2));
+            let Answer::Says { ready, why: lacks, status } = says("light-client", false, seq, Some(has(i))) else { unreachable!() };
+            w.node(ms + 1, ms + 2, "light-client", Answer::Says { ready, why: [&lacks, why].concat(), status });
+        }
+        w
+    };
+    // It stands, or L1 goes on as fast as it does.
+    for has in [&(|_| 3u64) as &dyn Fn(u64) -> u64, &|i| 3 + i] {
+        one(&run(has, "", false), Statement::GetsThere, &["light-client", "lacked 16 batches", "after batch"]);
+    }
+    none(&run(&|i| 3 + 2 * i, "", false));
+    none(&run(&|_| 3, "; L1 has not answered for 40 s: connection refused", false));
+    none(&run(&|_| 3, "", true));
+    // It has all of the state, and never the notes.
+    one(&run(&|i| 19 + i, "", false), Statement::GetsThere, &["lacked 0 batches"]);
 }
 
 #[test]

@@ -145,6 +145,9 @@ impl Alarms {
     }
 }
 
+/// How a reason begins that is no more than how far the node is behind: that passes, or something else is the matter, which it says too.
+pub const LACKS: &str = "it does not have";
+
 /// Why a node of `role` with this status cannot do its work; empty when it can.
 pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
     let mut why: Vec<String> = l1.trouble().into_iter().collect();
@@ -154,10 +157,10 @@ pub fn unready(role: RoleKind, l1: &L1Watch, status: &Value) -> Vec<String> {
         why.push("the vault is frozen: this network has ended".into());
     }
     if role == RoleKind::LightClient && status["shows_settled"] == false {
-        why.push(format!("it does not have the state after batch {}, the last that L1 settled", vault["seq"].as_u64().unwrap_or(0).saturating_sub(1)));
+        why.push(format!("{LACKS} the state after batch {}, the last that L1 settled", vault["seq"].as_u64().unwrap_or(0).saturating_sub(1)));
     }
     if role == RoleKind::LightClient && status["notes_whole"] == false {
-        why.push("it does not have the notes of every batch yet: a wallet that asks it may miss some of its own".into());
+        why.push(format!("{LACKS} the notes of every batch yet: a wallet that asks it may miss some of its own"));
     }
     if vault["solvent"] == false {
         why.push(format!("the vault holds {} lamports and owes {}", vault["held_lamports"], vault["owed_lamports"]));

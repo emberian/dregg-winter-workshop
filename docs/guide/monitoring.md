@@ -94,6 +94,7 @@ solana-squared watch --manifest network.toml \
 | Every promise is kept | An entry of Solana's queue waits past the vault's window. A batch with a receipt is not settled after a lease for each batch up to it. A node that says it is ready lacks what Solana settled a lease ago |
 | Nobody honest pays | The vault holds less than it owes. The operator's stake shrinks, tokens are burnt or the vault is frozen, and nobody said so before |
 | A node that says it is ready is | It does not answer for 12 seconds. Or it lacks what Solana had settled when it last had to have heard from Solana |
+| A node that is not ready gets there | Over a lease in which it and enough of the network are up it comes no nearer to what Solana has settled, and `/ready` says no more than that it is behind |
 
 It asks the nodes over HTTP and WebSocket, and Solana, and believes none of them over another. It takes the sequencer, the producers, the members, the watchtower and the light client from the manifest. Name provers and followers with `--node`, since no manifest does. It cannot know what you do on purpose, so write that to the file of `--control`, a line each:
 

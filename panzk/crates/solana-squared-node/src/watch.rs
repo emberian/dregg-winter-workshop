@@ -7,6 +7,7 @@
 //!   that L1 had yet to settle up to it. What L1 settled is, a lease later, at every node that says it is ready and shows the ledger.
 //! * **Nobody honest pays.** The vault holds what it owes; no stake is taken, no token burnt and nothing frozen that was not said before.
 //! * **A node that says it is ready is.** It answers within the time that a busy one may take, and does not lack what L1 had settled when it can last have heard from L1.
+//! * **One that is not ready gets there.** Over any lease in which it is up and enough of the network is, it comes nearer to what L1 has settled, or it says what is the matter beside that it is behind.
 //!
 //! The bounds are the vault's and the nodes' own. Solana's slots are the clock of what is owed there. The watcher asks over HTTP, WebSocket and Solana's RPC and is part of nothing. It is told
 //! what is done to the network on purpose ([`Word`]): of a node that does not answer it never supposes that it is meant to be down.
@@ -26,6 +27,7 @@ use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
+use crate::health::LACKS;
 use crate::l1::{L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client};
 use crate::ops::LOOK;
 use crate::wire::{WsEvent, read_header};
@@ -187,8 +189,8 @@ impl From<&L1VaultSnapshot> for Vault {
 /// What came of asking a node how it is.
 #[derive(Clone, Debug)]
 pub enum Answer {
-    /// `ready`: what `GET /ready` said; `None` where that is not to be asked, as at a front. `status`: `null` where it was too busy to say.
-    Says { ready: Option<bool>, status: Value },
+    /// `ready`: what `GET /ready` said; `None` where that is not to be asked, as at a front. `why`: why it is not, as it says. `status`: `null` where it was too busy to say.
+    Says { ready: Option<bool>, why: String, status: Value },
     Silence(String),
 }
 
@@ -207,6 +209,7 @@ pub enum Statement {
     Promises,
     NobodyPays,
     Ready,
+    GetsThere,
 }
 
 impl fmt::Display for Statement {
@@ -217,6 +220,7 @@ impl fmt::Display for Statement {
             Statement::Promises => "every promise is kept",
             Statement::NobodyPays => "nobody honest pays",
             Statement::Ready => "a node that says it is ready is",
+            Statement::GetsThere => "a node that is not ready gets there",
         })
     }
 }
@@ -279,6 +283,8 @@ struct Node {
     /// For how long it said that it was not ready, and since when it does.
     unready_ms: u64,
     unready: Option<u64>,
+    /// While it says no more than that it is behind: the slots of the looks at L1, and how many batches it lacked then of those that L1 had settled. The first is a lease old, or the first there is.
+    lacks: VecDeque<(u64, u64)>,
 }
 
 /// Batches of which it is remembered what was shown.
@@ -354,6 +360,7 @@ impl Watch {
                 self.down.remove(n);
                 let node = self.nodes.entry(n.clone()).or_default();
                 (node.silent, node.up_ms, node.up_slot, node.certified, node.unready) = (None, ms, None, None, None);
+                node.lacks.clear();
             }
             Word::Conviction => drop(self.expected.insert("conviction")),
             Word::Unstake => drop(self.expected.insert("unstake")),
@@ -551,6 +558,7 @@ impl Watch {
         let (slot, can) = (self.l1.as_ref().map(|l| (l.slot, l.lease)), self.makes.is_some());
         // What L1 had settled by the look that is `back` milliseconds before the question.
         let had = |back: u64| asked.checked_sub(back).and_then(|t| self.looks.iter().rfind(|l| l.0 <= t)).map(|l| l.2);
+        let settled = self.l1.as_ref().map(|l| l.seq);
         let lease_ago = slot.and_then(|(now, lease)| now.checked_sub(lease)).and_then(|then| self.looks.iter().rfind(|l| l.1 <= then)).map(|l| l.2);
         let n = self.nodes.entry(name.into()).or_default();
         // It was asked while it was down, or before it was back.
@@ -565,7 +573,7 @@ impl Watch {
                     all.push((Statement::Ready, format!("silence of {name} since {since}"), format!("{name} has not answered for {:.1} s, and nobody said that it would be down: {why}", (ms - since) as f64 / 1_000.0)));
                 }
             }
-            Answer::Says { ready, status } => {
+            Answer::Says { ready, why, status } => {
                 n.silent = None;
                 n.answers += 1;
                 match (ready, n.unready) {
@@ -579,6 +587,28 @@ impl Watch {
                     all.push((Statement::NobodyPays, "solvent".into(), said));
                 }
                 n.certified = status["certified_seq"].as_u64();
+                let shows = matches!(status["role"].as_str(), Some("light-client" | "committee" | "follower" | "sequencer"));
+                let behind = ready == Some(false) && why.split("; ").all(|w| w.starts_with(LACKS));
+                match (slot, settled) {
+                    (Some((now, lease)), Some(settled)) if behind && can && !status.is_null() => {
+                        let has = if shows { n.certified.map_or(0, |c| c + 1) } else { vault["seq"].as_u64().unwrap_or(0) };
+                        if n.lacks.back().is_none_or(|l| l.0 < now) {
+                            n.lacks.push_back((now, settled.saturating_sub(has)));
+                        }
+                        while n.lacks.get(1).is_some_and(|l| l.0.saturating_add(lease) < now) {
+                            n.lacks.pop_front();
+                        }
+                        if let (Some(&(then, lacked)), Some(&(_, lacks))) = (n.lacks.front(), n.lacks.back())
+                            && then.saturating_add(lease) < now
+                            && lacks >= lacked
+                        {
+                            all.push((Statement::GetsThere, format!("{name} since {:?}", n.unready), format!(
+                                "{name} is up and not ready, lacked {lacked} batches of those that L1 had settled at slot {then}, and lacks {lacks} at slot {now}, more than a lease of {lease} slots later. It says no more than: {why}"
+                            )));
+                        }
+                    }
+                    _ => n.lacks.clear(),
+                }
                 if ready == Some(true) {
                     // It says itself for how long L1 may be silent before it is not ready.
                     let patience = status["l1"]["patience_ms"].as_u64().unwrap_or(crate::health::LEAST_PATIENCE.as_millis() as u64);
@@ -587,7 +617,6 @@ impl Watch {
                     {
                         all.push((Statement::Ready, format!("{name} behind {l1}"), format!("{name} says that it is ready and that L1 has settled the batches before {has}, and those before {l1} were settled {patience} ms ago")));
                     }
-                    let shows = matches!(status["role"].as_str(), Some("light-client" | "committee" | "follower" | "sequencer"));
                     let long = n.up_slot.zip(slot).is_some_and(|(up, (now, lease))| now > up.saturating_add(lease));
                     if shows && long && can
                         && let Some(l1) = lease_ago
@@ -709,8 +738,8 @@ pub struct Watcher {
 
 enum Got {
     Ok(Value),
-    /// It answered, with this status.
-    No(u16),
+    /// It answered, with this status, and what it says of it.
+    No(u16, String),
     Silence(String),
 }
 
@@ -728,7 +757,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Got {
             Ok(mut v) => Got::Ok(v["ok"].take()),
             Err(e) => Got::Silence(format!("{url}: {e}")),
         },
-        Err(ureq::Error::Status(s, _)) => Got::No(s),
+        Err(ureq::Error::Status(s, r)) => Got::No(s, r.into_json::<Value>().ok().and_then(|v| Some(v["error"].as_str()?.to_owned())).unwrap_or_default()),
         Err(e) => Got::Silence(e.to_string()),
     }
 }
@@ -754,19 +783,19 @@ fn ask_node(s: &Shared, agent: &ureq::Agent, name: &str, url: &str, asked: &mut 
     }
     let at = s.ms();
     let ready = get(agent, &format!("{url}/ready"));
-    let ready = match ready {
-        Got::Ok(_) => Some(true),
-        Got::No(503) => Some(false),
+    let (ready, why) = match ready {
+        Got::Ok(_) => (Some(true), String::new()),
+        Got::No(503, why) => (Some(false), why),
         // A front does not pass it on.
-        Got::No(_) => None,
+        Got::No(..) => (None, String::new()),
         Got::Silence(why) => return s.lock().node(at, s.ms(), name, Answer::Silence(why)),
     };
     let status = match get(agent, &format!("{url}/status")) {
         Got::Ok(v) => v,
-        Got::No(_) => Value::Null,
+        Got::No(..) => Value::Null,
         Got::Silence(why) => return s.lock().node(at, s.ms(), name, Answer::Silence(why)),
     };
-    s.lock().node(at, s.ms(), name, Answer::Says { ready, status: status.clone() });
+    s.lock().node(at, s.ms(), name, Answer::Says { ready, why, status: status.clone() });
     let (Some(last), Some("light-client" | "committee" | "follower")) = (status["certified_seq"].as_u64(), status["role"].as_str()) else { return };
     let mut wanted: Vec<u64> = vec![];
     let next = asked.next.get_or_insert(last.saturating_sub(BEFORE));

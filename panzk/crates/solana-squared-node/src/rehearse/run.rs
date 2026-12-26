@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::core::KEPT;
 
 pub(super) mod door;
 mod end;
@@ -89,21 +90,34 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
     let forget: Vec<&String> = nodes.iter().copied().filter(|n| may_forget(n)).collect();
     // What a cut machine runs is told apart from what this command needs to go on: Solana, and the way in.
     let cut: Vec<&Machine> = p.machines.iter().filter(|m| m.name != p.solana.machine && !m.runs.iter().any(|r| r == "front")).collect();
-    let (mut all, mut at) = (vec![], 0);
+    let makers: Vec<&String> = nodes.iter().copied().filter(|n| *n == "sequencer" || n.starts_with("producer-")).collect();
+    let members: Vec<&String> = nodes.iter().copied().filter(|n| n.starts_with("committee-")).collect();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind { Away, Behind, Long, Blank, Cut, Far, Maker }
+    let can = |k: &Kind| match k {
+        Kind::Long => !members.is_empty(),
+        Kind::Blank => !forget.is_empty(),
+        Kind::Cut => !cut.is_empty(),
+        _ => true,
+    };
+    // They are dealt and not drawn one by one: whatever the seed, all kinds come before one comes more often than here.
+    let deck: Vec<Kind> = [Kind::Away, Kind::Away, Kind::Behind, Kind::Long, Kind::Blank, Kind::Cut, Kind::Far, Kind::Maker].into_iter().filter(can).collect();
+    let (mut all, mut at, mut dealt) = (vec![], 0, vec![]);
     while at < minutes * 60 {
+        if dealt.is_empty() {
+            dealt = deck.clone();
+        }
+        let kind = dealt.swap_remove(d.below(dealt.len() as u64) as usize);
         let (quiet, node) = (d.between(10, 40), d.of(&nodes).to_string());
-        let (fault, takes) = match d.below(10) {
-            0..=3 => { let seconds = d.between(0, 5); (Fault::Away { node, seconds }, seconds) }
-            4 | 5 => { let batches = d.between(3, 20); (Fault::Behind { node, batches }, 5 * batches) }
-            6 if !forget.is_empty() => (Fault::Blank { node: d.of(&forget).to_string() }, 5),
-            7 if !cut.is_empty() => { let seconds = d.between(10, 60); (Fault::Cut { machine: d.of(&cut).name.clone(), seconds }, seconds) }
-            8 => { let seconds = d.between(30, 90); (Fault::Far { ms: d.between(100, 600), seconds }, seconds) }
-            // Whoever makes the batches is away for a while.
-            _ => {
-                let makers: Vec<&String> = nodes.iter().copied().filter(|n| *n == "sequencer" || n.starts_with("producer-")).collect();
-                let seconds = d.between(5, 60);
-                (Fault::Away { node: d.of(&makers).to_string(), seconds }, seconds)
-            }
+        let (fault, takes) = match kind {
+            Kind::Away => { let seconds = d.between(0, 5); (Fault::Away { node, seconds }, seconds) }
+            Kind::Behind => { let batches = d.between(3, 20); (Fault::Behind { node, batches }, 5 * batches) }
+            // Longer than the others keep what it lacks: it has to begin from a state of theirs.
+            Kind::Long => { let batches = KEPT as u64 + d.between(2, 10); (Fault::Behind { node: d.of(&members).to_string(), batches }, 5 * batches) }
+            Kind::Blank => (Fault::Blank { node: d.of(&forget).to_string() }, 5),
+            Kind::Cut => { let seconds = d.between(10, 60); (Fault::Cut { machine: d.of(&cut).name.clone(), seconds }, seconds) }
+            Kind::Far => { let seconds = d.between(30, 90); (Fault::Far { ms: d.between(100, 600), seconds }, seconds) }
+            Kind::Maker => { let seconds = d.between(5, 60); (Fault::Away { node: d.of(&makers).to_string(), seconds }, seconds) }
         };
         at += quiet + takes + 5;
         all.push((quiet, fault));
@@ -116,7 +130,7 @@ pub(super) fn faults(p: &Plan, seed: u64, minutes: u64) -> Vec<(u64, Fault)> {
 /// How long a node that was started again may take until it can do its work.
 const BACK_WITHIN: Duration = Duration::from_secs(180);
 /// And the longest that the others are waited for to be some batches further.
-const FURTHER_WITHIN: Duration = Duration::from_secs(300);
+const FURTHER_WITHIN: Duration = Duration::from_secs(900);
 
 pub(super) struct Running<'a> {
     pub p: &'a Plan,
