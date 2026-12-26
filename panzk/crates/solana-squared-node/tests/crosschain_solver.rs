@@ -77,10 +77,12 @@ fn tool(name: &str) -> PathBuf {
     name.into()
 }
 
-fn delivery_code() -> String {
-    if let Ok(bin) = std::env::var("ORDER_DELIVERY_BIN") { return fs::read_to_string(bin).unwrap() }
+fn code(source: &str, name: &str) -> String {
+    if let Some(dir) = std::env::var_os("ORDER_BIN_DIR") {
+        return fs::read_to_string(PathBuf::from(dir).join(format!("{name}.bin"))).unwrap();
+    }
     let forge = Command::new(tool("forge")).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dreggference/evm"))
-        .args(["inspect", "src/CrosschainOrders.sol:OrderDelivery", "bytecode"]).output().unwrap();
+        .args(["inspect", &format!("{source}:{name}"), "bytecode"]).output().unwrap();
     assert!(forge.status.success(), "{}", String::from_utf8_lossy(&forge.stderr));
     String::from_utf8(forge.stdout).unwrap().trim().trim_start_matches("0x").to_owned()
 }
@@ -88,6 +90,11 @@ fn delivery_code() -> String {
 #[test]
 #[ignore = "needs Anvil, the emitted Solana program and evm-crosschain-deploy"]
 fn a_named_order_becomes_sol_and_pays_back_on_base() {
+    round_trip(false);
+    round_trip(true);
+}
+
+fn round_trip(token_order: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let base = ports::free_ports();
@@ -111,8 +118,8 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() {
         assert_eq!(r["status"], "0x1", "{r}");
         r
     };
-    let balance = |who: &Value| u128::from_str_radix(&rpc("eth_getBalance", json!([who,"latest"])).as_str().unwrap()[2..], 16).unwrap();
-    let delivery = send(json!({"from":maker,"data":format!("0x{}",delivery_code())}))["contractAddress"].clone();
+
+    let delivery = send(json!({"from":maker,"data":format!("0x{}",code("src/CrosschainOrders.sol", "OrderDelivery"))}))["contractAddress"].clone();
     let delivery = Contract { address: bytes(&delivery), code_hash: H.keccak256(&hex::decode(&rpc("eth_getCode", json!([delivery,"latest"])).as_str().unwrap()[2..]).unwrap()) };
     let net = Net(localnet_up(&LocalnetOptions {
         base_port: base, binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"))),
@@ -143,22 +150,52 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() {
         }
     }
     let (verifier, gate, escrow) = (contract(1), contract(2), contract(3));
+    let word = |n: u128| format!("{n:064x}");
+    let address = |a: &[u8;20]| format!("{:0>64}", hex::encode(a));
+    let (token, escrow) = if token_order {
+        let mock = code("test/DreggFiTestHelpers.sol", "MockERC20");
+        let name = format!("{}{:0<64}", word(4), hex::encode("Test"));
+        let args = [word(96), word(160), word(6), name.clone(), name].concat();
+        let token = bytes::<20>(&send(json!({"from":maker,"data":format!("0x{mock}{args}")}))["contractAddress"]);
+        let init = code("src/CrosschainOrders.sol", "TokenOrderEscrow");
+        let args = [address(&token), address(&gate.address), hex::encode(program), hex::encode(genesis), hex::encode(vault)].concat();
+        let at = send(json!({"from":maker,"data":format!("0x{init}{args}")}))["contractAddress"].clone();
+        let runtime = rpc("eth_getCode", json!([at,"latest"]));
+        let escrow = Contract { address: bytes(&at), code_hash: H.keccak256(&hex::decode(&runtime.as_str().unwrap()[2..]).unwrap()) };
+        let call = |sender: &Value, method: &str, to: &[u8;20]| {
+            let selector = hex(&H.keccak256(method.as_bytes())[..4]);
+            send(json!({"from":sender, "to":hex(&token), "data":format!("{selector}{}{}",address(to),word(500_000_000))}));
+        };
+        call(maker, "mint(address,uint256)", &bytes(maker));
+        call(maker, "approve(address,uint256)", &escrow.address);
+        call(payee, "approve(address,uint256)", &delivery.address);
+        (token, escrow)
+    } else {
+        ([0;20], escrow)
+    };
+    let balance = |who: &Value| {
+        let v = if token_order {
+            rpc("eth_call", json!([{"to":hex(&token),"data":format!("0x70a08231{}",address(&bytes(who)))},"latest"]))
+        } else { rpc("eth_getBalance", json!([who,"latest"])) };
+        u128::from_str_radix(&v.as_str().unwrap()[2..], 16).unwrap()
+    };
     let route = Route { src_chain_id: 8453, escrow: escrow.address, gate: gate.address, program, genesis, vault, notes };
     let now = u64::from_str_radix(&rpc("eth_getBlockByNumber", json!(["latest",false]))["timestamp"].as_str().unwrap()[2..],16).unwrap();
     let request = Request {
         name_key: NamingScopeMode::GlobalHandle { handle: "alice".into() }.derive_name_key().unwrap(),
         principal_pin: NamedCrosschainInvoice::principal_pin(&[9;32]), min_record_seq: 1,
-        route, token: [0;20], amount: 500_000_000_000_000_000, maker: bytes(maker), lamports: 100_000_000,
+        route, token, amount: if token_order { 500_000_000 } else { 500_000_000_000_000_000 }, maker: bytes(maker), lamports: 100_000_000,
         fee: 50_000, back: [11;32], expiry: now + 86400, nullifier: [12;32],
     };
     let sk = [4; 32];
     let wallet = Wallet::from_seed(&[3;32], &pool5_pk_prf(&sk));
     let destination = wallet.address(&wallet.index(&[7;8]));
-    let bill = NamedCrosschainInvoice::issue(request, &destination, &[9;32], &[14;32]).unwrap();
+    let issue = if token_order { NamedCrosschainInvoice::issue_token } else { NamedCrosschainInvoice::issue };
+    let bill = issue(request, &destination, &[9;32], &[14;32]).unwrap();
     let plan = *bill.compile(&request, now).unwrap().plan();
     let id = plan.id().unwrap();
     let at = Pubkey::find_program_address(&[MAGIC, &id], &Pubkey::from(program)).0;
-    send(json!({"from":maker,"to":hex(&escrow.address),"value":format!("{:#x}",request.amount),"data":hex(&plan.fund_call().unwrap())}));
+    send(json!({"from":maker,"to":hex(&escrow.address),"value":format!("{:#x}",if token_order { 0 } else { request.amount }),"data":hex(&plan.fund_call().unwrap())}));
     let orders = dir.join("orders");
     fs::create_dir(&orders).unwrap();
     let state = dir.join("state");
@@ -168,10 +205,10 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() {
         let cfg = Config {
             network: net.0.dir.join("network.toml"), payer_key: net.0.dir.join("keys/payer.key"),
             orders: orders.clone(), state: state.clone(), chain_id: 8453, signer_rpc: url.clone(), payee: bytes(payee),
-            genesis, escrow, gate, verifier, delivery, token: [0;20], records_wprg: dir.join("records.wprg"),
+            genesis, escrow, gate, verifier, delivery, token, records_wprg: dir.join("records.wprg"),
             vk_digest: bytes(&bundle["records"]["vkDigest"]), max_fee_per_gas: 3_000_000_000,
-            max_debit_lamports: 500_000_000, max_landing_fee: 100_000, buy_per_sol: 100_000_000_000_000_000,
-            sell_per_sol: 90_000_000_000_000_000, min_spread: 1, extra_lamports: 10_000_000, extra_cost: 0,
+            max_debit_lamports: 500_000_000, max_landing_fee: 100_000, buy_per_sol: if token_order { 100_000_000 } else { 100_000_000_000_000_000 },
+            sell_per_sol: if token_order { 90_000_000 } else { 90_000_000_000_000_000 }, min_spread: 1, extra_lamports: 10_000_000, extra_cost: 0,
             chains: serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"final_blocks_hex":[hex::encode(bytes::<32>(&head["hash"]))]}]})).unwrap(),
             relayer: serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"rpc_url":url}],"poll_interval_ms":750})).unwrap(),
         };
@@ -220,7 +257,7 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() {
     let owned = bill.record.open(&wallet, &sk).unwrap();
     let scope = amm::scope(&m.step_chain().unwrap().instance(), &notes);
     let (lamports, fee) = (75_000_000, 50_000);
-    let amount = 1_000_000_000_000_000u64;
+    let amount = if token_order { 1_000_000 } else { 1_000_000_000_000_000u64 };
     let initial = balance(recipient);
     save(&orders.join("deliver.json"), &Intent::Deliver { nonce: [19;32], recipient: bytes(recipient), lamports, amount });
     let quote: Value = wait("reverse quote", || {
@@ -237,13 +274,35 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() {
         to, lamports, fee, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&memo)), admission_hex: None,
     });
     wait("solver reimbursement", || (balance(payee) > before + request.amount / 2).then_some(()));
-    wait("reverse ETH payout", || (balance(recipient) == initial + u128::from(amount)).then_some(()));
-    assert!(state.join(format!("{}.exit", hex::encode(H.keccak256(&spend.to_bytes())))).is_file(), "exit recovered from published batch");
+    wait("reverse payout", || (balance(recipient) == initial + u128::from(amount)).then_some(()));
+    let exit_path = state.join(format!("{}.exit", hex::encode(H.keccak256(&spend.to_bytes()))));
+    let seq = wait("published exit journal", || fs::read(&exit_path).ok());
     assert_eq!(l1.balance(&to).unwrap(), lamports, "payment not final at old checkpoint");
     drop(solver);
+    // Drop only the receipt, retaining the pre-submit cursor as if the
+    // node's reply had been lost in transit.
+    fs::remove_file(&exit_path).unwrap();
     checkpoint();
     let _again = start();
+    assert_eq!(wait("exit recovered after restart", || fs::read(&exit_path).ok()), seq);
     wait("sweep after storage proof", || (l1.balance(&to).unwrap() == 0).then_some(()));
     assert_eq!(balance(recipient), initial + u128::from(amount));
+    let height = u64::from_str_radix(&rpc("eth_blockNumber", json!([])).as_str().unwrap()[2..], 16).unwrap();
+    let mut calls = Vec::new();
+    for n in 1..=height {
+        let b = rpc("eth_getBlockByNumber", json!([format!("{n:#x}"),true]));
+        for tx in b["transactions"].as_array().unwrap() {
+            if &tx["from"] != payee || tx["to"] == hex(&token) { continue }
+            let raw = rpc("eth_getRawTransactionByHash", json!([tx["hash"]]));
+            let size = (raw.as_str().unwrap().len() - 2) / 2;
+            let selector = &tx["input"].as_str().unwrap()[..10];
+            println!("{selector} {size} signed bytes");
+            assert!(size < 131_072);
+            calls.push(selector.to_string());
+        }
+    }
+    let expected = ["stageFront(bytes32,bytes32,bytes,bytes32)", "admitBatch(bytes32,uint64,bytes32,bytes)",
+        "proveLeaf(bytes32,bytes32,uint256,bytes32[16])", "settle()", "pay(bytes32,address,address,uint256)"];
+    assert_eq!(calls, expected.map(|s| hex(&H.keccak256(s.as_bytes())[..4])));
     assert_eq!(read_state()["leaves"].as_array().unwrap().iter().filter(|v| *v == &cm).count(), 1);
 }

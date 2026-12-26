@@ -2532,7 +2532,7 @@ impl Work {
                 self.spent(&p.shielded, nfs);
                 let t = Transaction { salt, legs, exits: vec![Crossing::value(key_of(&to), *lamports)], fee: *fee, writes: vec![] };
                 self.run(&t, vec![Proof::Shielded(Box::new(m.leg))])?;
-                Ok(json!({ "lamports": dec(*lamports) }))
+                Ok(json!({ "lamports": dec(*lamports), "seq": dec(self.state.seq) }))
             }
             MempoolAction::PrivateL3Settle { child_account, funder_account, funder_auth_hex, funder_signer_pubkey_hex, private_leg_wire_hex } => {
                 let raw = unhex("a private leg", private_leg_wire_hex)?;

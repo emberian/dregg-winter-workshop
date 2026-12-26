@@ -40,9 +40,9 @@ impl Stream {
         Ok(Self { directory: cfg.directory, next: cap.slot, receiver })
     }
 
-    pub fn tick(&mut self, slots: &mut Slots) -> Result<(), String> {
+    pub fn tick(&mut self, slots: &mut Slots) -> Result<bool, String> {
         let path = self.directory.join(format!("slot-{}.slotrcp2", self.next));
-        if !path.try_exists().map_err(|e| e.to_string())? { return Ok(()) }
+        if !path.try_exists().map_err(|e| e.to_string())? { return Ok(false) }
         if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 64 << 20 {
             return Err("slot receipt exceeds 64 MiB".into());
         }
@@ -58,6 +58,6 @@ impl Stream {
         self.next = next;
         // The receiver uses the last slot to check succession.
         if self.receiver.verified_slots.len() > 1 { self.receiver.verified_slots.remove(0); }
-        Ok(())
+        Ok(true)
     }
 }

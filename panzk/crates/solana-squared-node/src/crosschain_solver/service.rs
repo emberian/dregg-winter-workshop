@@ -150,6 +150,9 @@ struct Solver {
     route: Route,
     wprg: Vec<u8>,
     openings: Option<PathBuf>,
+    // Retain authenticated observations while older slots leave the
+    // bounded history. On restart the receiver replays its checkpoint.
+    verified: RefCell<std::collections::BTreeMap<Word, (u64, Word)>>,
 }
 
 fn io(e: std::io::Error) -> String { e.to_string() }
@@ -185,7 +188,7 @@ impl Solver {
         if dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[]).1 != cfg.vk_digest {
             return Err("unrecognized records circuit".into());
         }
-        Ok(Self { cfg, payer, l1, node, evm, route, wprg, openings: None })
+        Ok(Self { cfg, payer, l1, node, evm, route, wprg, openings: None, verified: RefCell::default() })
     }
 
     /// A record is immutable and a deposit key is unique to one order.
@@ -193,6 +196,13 @@ impl Solver {
     /// finalized account must agree, including the exact balance.
     fn included(&self, seen: &Seen, address: Word, account: &crate::l1::L1Account, batch: Option<&Opening>) -> Result<(), String> {
         let Some(dir) = &self.openings else { return Ok(()) };
+        let key = H.keccak256_slices(&[
+            &self.route.genesis, &address, &account.owner, &[account.executable as u8],
+            &account.lamports.to_le_bytes(), &account.data,
+        ]);
+        if let Some(&(slot, bank)) = self.verified.borrow().get(&key) {
+            if batch.is_none_or(|b| b.seq == slot && b.bank_hash == bank) { return Ok(()) }
+        }
         let path = dir.join(format!("{}.acctproof", hex::encode(address)));
         if fs::metadata(&path).map_err(io)?.len() > 32 << 20 { return Err("oversized account proof".into()); }
         let proof = panzk_zkvm::solana_slot::account_proof::AccountInfoProof::from_bytes(&fs::read(path).map_err(io)?)?;
@@ -207,6 +217,7 @@ impl Solver {
         {
             return Err("account proof does not match the order".into());
         }
+        self.verified.borrow_mut().insert(key, (anchor.slot, anchor.bank_hash));
         Ok(())
     }
 
@@ -232,7 +243,7 @@ impl Solver {
         let c = &self.cfg;
         let funded = self.evm.proven(seen, c.escrow, id)?;
         if funded == word(2) {
-            return Ok("settled".into());
+            return Ok("escrow closed by a fill or expiry".into());
         }
         if funded != word(1) {
             return Ok("waiting for final funding".into());
@@ -265,7 +276,7 @@ impl Solver {
         let validator = SolverQuoteValidator {
             route: self.route, payer: self.payer.pubkey().to_bytes(), payee: c.payee,
             wei_per_sol: c.buy_per_sol.into(), max_landing_fee: c.max_landing_fee, max_debit_lamports: c.max_debit_lamports,
-            max_gas: gas, max_fees_wei: u128::from(gas) * u128::from(c.max_fee_per_gas) + u128::from(c.extra_cost),
+            max_gas: gas, max_fees_wei: u128::from(gas) * costs.wei_per_gas + costs.extra_wei,
             min_spread_wei: c.min_spread.into(),
         };
         let funding = Funding { chain: c.chain_id, escrow: c.escrow.address, order_id: id, word: funded };
@@ -274,13 +285,29 @@ impl Solver {
         } else {
             validator.validate_token(c.token, &plan, &n, &r, funding, costs, time)
         }.map_err(|e| format!("quote refused: {e:?}"))?;
+        let box_path = format!("/light/account/{}", hex::encode(&plan.invoice.to[..32]));
         let Some(a) = account else {
             let vault = self.l1.observe_vault()?;
             if vault.frozen || self.l1.rpc.accounts(&[at])?.remove(0).is_some() {
                 return Ok("waiting for live vault or final record".into());
             }
+            // The same box can receive more than one deposit. Record
+            // which nonce this order found before committing the funds.
+            if !self.path(&id, "before").exists() {
+                let b = self.node.ask(&box_path, None)?;
+                let nonce = if b["nonce"].is_null() { 0 } else { num(&b, "nonce")? };
+                self.save(&id, "before", json!(nonce))?;
+            }
             self.evm.proven(seen, c.gate, word(0))?;
-            self.evm.proven(seen, c.verifier, word(0))?;
+            if self.evm.proven(seen, c.verifier, word(0))? == word(0) {
+                return Err("verifier has no commitment contract".into());
+            }
+            if c.token != [0; 20] {
+                let token = self.evm.preview(c.escrow.address, &call("token()", &[]))?;
+                if token.len() != 32 || token[12..] != c.token {
+                    return Err("escrow takes a different token".into());
+                }
+            }
             let key = self.route.vault;
             let deposit = Pubkey::find_program_address(&[DEPOSIT_SEED, &key, &vault.deposits_total_count.to_le_bytes()], &program).0;
             let ix = Instruction {
@@ -304,12 +331,25 @@ impl Solver {
         let cm = hex::encode(n.commitment());
         let state = self.node.ask("/state", None)?;
         let of = &state["of"];
-        if !of["leaves"].as_array().is_some_and(|l| l.iter().any(|s| s == &cm)) {
-            let fee = plan.invoice.amount - note.amount;
+        let b = self.node.ask(&box_path, None)?;
+        let nonce = if b["nonce"].is_null() { 0 } else { num(&b, "nonce")? };
+        let before = self.path(&id, "before");
+        let prior = if before.exists() { read::<u64>(&before)? } else { 0 };
+        if !b.is_null() && num(&b, "lamports")? >= plan.invoice.amount {
+            let pending = self.path(&id, "landing");
+            if pending.exists() && read::<u64>(&pending)? >= num(&state, "batches")? {
+                return Ok("waiting for note publication".into());
+            }
+            let fee = plan.invoice.amount.checked_sub(note.amount).ok_or("note exceeds deposit")?;
             let v = self.submit(MempoolAction::LandNote {
-                salt: shield_salt(&[n], 0), memo: plan.memo, note, fee, record: Some(record),
+                salt: shield_salt(&[n], nonce), memo: plan.memo, note, fee, record: Some(record),
             })?;
-            return Ok(format!("waiting for note in batch {}", num(&v, "seq")?));
+            let seq = num(&v, "seq")?;
+            self.save(&id, "landing", json!(seq))?;
+            return Ok(format!("waiting for note in batch {seq}"));
+        }
+        if nonce <= prior || !of["leaves"].as_array().is_some_and(|l| l.iter().any(|s| s == &cm)) {
+            return Ok("waiting for the deposit and note".into());
         }
         if !of["records"].as_array().is_some_and(|l| l.iter().any(|v| {
             v["commitment"] == cm && v["ciphertext"] == record.ciphertext_hex
@@ -387,7 +427,7 @@ impl Solver {
             b"DRGXC/DELIVERY/v1", &c.genesis, &self.route.vault, &self.payer.pubkey().to_bytes(), &word(c.chain_id),
             &c.delivery.address, &c.payee, &c.token, &recipient, &word(lamports), &word(amount), &nonce,
         ]);
-        let key = blake3::keyed_hash(&self.payer.secret_bytes().to_owned(), &id);
+        let key = blake3::keyed_hash(self.payer.secret_bytes(), &id);
         let deposit = Keypair::new_from_array(*key.as_bytes());
         let address = deposit.pubkey();
         let addr = |a: Address| {
@@ -410,6 +450,7 @@ impl Solver {
             if balance >= lamports {
                 let ix = solana_system_interface::instruction::transfer(&address, &self.payer.pubkey(), lamports);
                 self.l1.send(&[ix], &[&self.payer, &deposit], 30_000)?;
+                return Ok("waiting for finalized collection".into());
             }
             self.save(&id, "delivered", json!({"order":hex::encode(id), "slot":hex::encode(slot)}))?;
             return Ok(format!("delivered {}", hex::encode(id)));
@@ -435,8 +476,7 @@ impl Solver {
         let seq = if journal.exists() {
             read::<u64>(&journal)?
         } else {
-            // The certified desk reply contains the amount, not a batch
-            // number. Save the lower bound *before* submission. A lost
+            // Save the lower bound before submission. A lost
             // reply is recoverable without making another withdrawal.
             let cursor = self.path(&id, "search");
             let state = self.node.ask("/state", None)?;
@@ -453,7 +493,10 @@ impl Solver {
                 let h = hex::encode(nf);
                 spent.iter().any(|s| s == &h)
             }) {
-                self.submit(action)?;
+                let result = self.submit(action)?;
+                if let Ok(seq) = num(&result, "seq") {
+                    self.save(&id, "exit", json!(seq))?;
+                }
                 return Ok("waiting for exit to be published".into());
             }
             let last = end.min(start.saturating_add(32));
@@ -482,10 +525,12 @@ impl Solver {
             Ok((read_header(&decode("header_hex")?)?, flows_of(&decode("data_hex")?).ok_or("bad batch")?.1))
         })?;
         if let Some(all) = paid {
-            let index = all.own.clone().find(|&i| all.exits[i].recipient == to && all.exits[i].lamports() == lamports)
-                .ok_or("batch does not contain the requested SOL exit")?;
-            if self.l1.unclaimed(all.first, all.exits.len())?.contains(&index) {
-                self.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits, index })?;
+            let matches = |&i: &usize| all.exits[i].recipient == to && all.exits[i].lamports() == lamports;
+            let mut matching = all.own.clone().filter(matches).peekable();
+            matching.peek().ok_or("batch does not contain the requested SOL exit")?;
+            let unclaimed = self.l1.unclaimed(all.first, all.exits.len())?;
+            for index in matching.filter(|i| unclaimed.contains(i)) {
+                self.l1.execute_action(&L1Action::ClaimExit { first: all.first, exits: all.exits.clone(), index })?;
             }
         }
         Ok(format!("SOL exit paid by batch {seq}"))
@@ -560,6 +605,22 @@ pub fn run(args: Args) -> Result<(), String> {
         if args.once {
             return if failed || !tick.refused.is_empty() { Err("one or more requests failed".into()) } else { Ok(()) };
         }
-        std::thread::sleep(Duration::from_millis(cfg.relayer.poll_interval_ms.max(250)));
+        let interval = Duration::from_millis(cfg.relayer.poll_interval_ms.max(250));
+        #[cfg(feature = "slot-receipts")]
+        if let Some(stream) = &mut stream {
+            // Continue receiving during the EVM poll interval. A missing
+            // receipt blocks its children, never the other chains.
+            let start = Instant::now();
+            while start.elapsed() < interval {
+                let mut held = view.held.borrow_mut();
+                match stream.tick(held.solana.entry(cfg.genesis).or_default()) {
+                    Ok(true) => continue,
+                    Ok(false) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => { std::thread::sleep(interval.saturating_sub(start.elapsed())); break }
+                }
+            }
+            continue;
+        }
+        std::thread::sleep(interval);
     }
 }
