@@ -398,11 +398,10 @@ impl Follower {
     }
 
     /// Take the notes' history that a server told, when it is of the ledger that is here. `false`: it is of an earlier or a later one, and another time will do.
-    fn take_notes(&mut self, t: &Told) -> Result<bool, String> {
+    fn take_notes(&mut self, t: Told, reset: bool) -> Result<bool, String> {
         let Some((pool, inst)) = self.pool.as_ref().filter(|_| t.seq == self.at.next) else { return Ok(false) };
         let a = self.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).ok_or("the ledger has no account of private notes")?;
-        self.notes.take(t, pool, *inst, &a)?;
-        self.marks.put(NOTES, &self.notes.to_bytes()).map_err(disk)?;
+        self.notes.take_and_save(t, pool, *inst, &a, reset, |notes| notes.save(&mut self.marks, NOTES).map_err(disk))?;
         Ok(true)
     }
 
@@ -564,20 +563,9 @@ impl Shared {
                 let Ok(Said::Got(v)) = get(&self.agent, &format!("{url}/light/notes?leaves={l}&spent={s}&records={r}")) else { break };
                 let Ok(told) = serde_json::from_value::<Told>(v) else { break };
                 let mut f = self.lock();
-                let kept = f.notes.clone();
-                if [l, s, r] == [0; 3] {
-                    f.notes = Kept::default();
-                }
-                match f.take_notes(&told) {
-                    Ok(true) => return,
-                    Ok(false) => {
-                        f.notes = kept;
-                        return;
-                    }
-                    Err(e) => {
-                        f.notes = kept;
-                        eprintln!("{url}: the notes' history that it gave is not this network's: {e}");
-                    }
+                match f.take_notes(told, [l, s, r] == [0; 3]) {
+                    Ok(_) => return,
+                    Err(e) => eprintln!("{url}: the notes' history that it gave is not this network's: {e}"),
                 }
             }
         }

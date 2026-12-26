@@ -493,6 +493,37 @@ fn nobody_shuts_a_market_with_dust() {
     assert_eq!(part.leave(&m, 10_000, &[lying]), Err(ClearingError::Unseen));
 }
 
+#[test]
+fn whole_and_staged_admissions_preserve_historical_deposits() {
+    let m = Market { facility: None, ..two_goods() };
+    let bundle = deposit(&terms(&m, 5, (0, 1), true, 7, 2), (20, 2, 10));
+    let mut book = State::default();
+    for amount in 1..=10_000 {
+        book.pay_in(&m, 1, Deposit { amount, ..bundle }, Some(21)).unwrap();
+    }
+    let key = bundle.commitment(&m);
+    let storage = |s: &State| match &s.entry(&key).unwrap().stage {
+        Stage::Paying(v) => v.as_ptr(),
+        _ => panic!("the pending bundle changed"),
+    };
+    let original = storage(&book);
+    let mut staged = book.clone();
+    for amount in 10_001..=10_256 {
+        let d = Deposit { amount, ..bundle };
+        let fresh = book.pay_in(&m, 1, d, None).unwrap();
+        staged.pay_in(&m, 1, d, Some(20)).unwrap();
+        assert_eq!(staged.pay_in(&m, 1, d, Some(21)), Ok(fresh));
+    }
+    assert_eq!(storage(&book), original);
+    assert_eq!(book.committed(), staged.committed());
+    assert!(book.to_bytes() == staged.to_bytes());
+    let before = book.committed();
+    assert_eq!(book.pay_in(&m, 1, bundle, Some(20)), Err(ClearingError::NoRoom));
+    assert_eq!(book.committed(), before);
+    assert_eq!(storage(&book), original);
+    assert_eq!(book.entry(&key).unwrap().quote_leave(&m, 1), Ok(BTreeMap::from([(21, 10)])));
+}
+
 /// Lean `bundle_enters_in_parts`: a deposit of two goods waits when both are there. Until then it is in no batch, and its owner takes out what came.
 #[test]
 fn a_bundle_comes_good_by_good() {

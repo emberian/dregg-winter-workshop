@@ -336,6 +336,28 @@ fn leg_of(n: &Net, at: &Root, o: &Owned) -> u16 {
     (0..32).find(|i| panzk_zkvm::solana_squared::partition_market::leg_asset(&scope, usize::from(*i)) == o.note.asset_id).unwrap()
 }
 
+#[test]
+fn large_hall_lists_partial_deposits_in_book_order_without_changing_the_root() {
+    let n = Net::new();
+    let mut h = n.m().claims[&named(&n, "A loan")].clone();
+    let m = partition_hall::market(&h.market.key).unwrap();
+    let book = &mut h.market.state.hall.as_mut().unwrap().book;
+    for i in 1..=10_000 {
+        let d = Deposit { batch: 0, asset: m.goods[0], span: 2, amount: i, owner: [7; 32], tag: [8; 32], salt: [9; 24] };
+        book.pay_in(&m, m.start, d, Some(m.goods[1])).unwrap();
+    }
+    let before = book.committed();
+    let expected: Vec<_> = book.entries().map(|(name, x)| json!({
+        "deposit": hex::encode(name), "batch": "0", "owner": hex::encode([7; 32]), "lamports": "0",
+        "legs": [{ "leg": 1, "amount": dec(x.deposit.amount) }],
+    })).collect();
+    let view = hall_view(&h, m.start);
+    assert_eq!(view["waiting"], json!([]));
+    assert_eq!(view["ended"].as_array().unwrap().len(), 10_000);
+    assert!(serde_json::to_vec(&view["ended"]).unwrap() == serde_json::to_vec(&expected).unwrap());
+    assert_eq!(h.market.state.hall.as_ref().unwrap().book.committed(), before);
+}
+
 /// Two who never met make a loan through the market's hall: each pays for its own leg, the market makes the sets, and nobody sold anything. The one then sells its leg to the other, who has
 /// whole sets by that, and sells some of them back to the market. The rest is redeemed.
 #[test]
@@ -363,6 +385,14 @@ fn legs_are_bought_when_nobody_sells_them_and_whole_sets_go_back() {
     assert_eq!((hall["waiting"].as_array().unwrap().len(), hall["ended"].as_array().unwrap().len()), (2, 0));
     let r = cleared(&mut n, &at);
     assert_eq!((r.sets, n.m().claims[&at].market.state.sets), (4, 4));
+    let held = &n.m().claims[&at];
+    let hall = held.market.state.hall.as_ref().unwrap();
+    let expected: Vec<_> = hall.book.entries().map(|(name, x)| {
+        let (owner, money, legs) = held.market.comes_to(name, n.slot()).unwrap();
+        let legs: Vec<_> = legs.into_iter().map(|(leg, amount)| json!({ "leg": leg, "amount": dec(amount) })).collect();
+        json!({ "deposit": hex::encode(name), "batch": dec(x.deposit.batch), "owner": hex::encode(owner), "lamports": dec(money), "legs": legs })
+    }).collect();
+    assert_eq!(serde_json::to_vec(&hall_view(held, n.slot())["ended"]).unwrap(), serde_json::to_vec(&expected).unwrap());
     assert!(n.refused(of(late)).contains("has closed"));
     // Nobody else takes it out.
     let t = take_out(&n, &b, at, &borrower, lent);

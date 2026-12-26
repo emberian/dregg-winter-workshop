@@ -17,6 +17,7 @@
 //! So who lists the orders decides which take part, and nothing else. What the account holds is what its deposits may take out, whoever that
 //! is (Lean `port_is_claims`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use dreggference_wire::pool5::DrgPool5Note;
@@ -413,6 +414,31 @@ pub struct Entry {
     pub stage: Stage,
 }
 
+impl Entry {
+    fn payout(&self, market: &Market, now: u64) -> Result<Cow<'_, [(Asset, u64)]>, ClearingError> {
+        match &self.stage {
+            Stage::Filled(owed) | Stage::Paying(owed) => Ok(Cow::Borrowed(owed)),
+            Stage::Waiting if !market.window(self.deposit.batch).is_some_and(|(_, dead)| now >= dead) => Err(ClearingError::NoExit),
+            Stage::Passed | Stage::Waiting => self.deposit.held(market).map(Cow::Owned).ok_or(ClearingError::CollateralMismatch),
+        }
+    }
+
+    /// Amounts a single deposit can withdraw, using the same deadlines and totals as [`State::leave`].
+    pub fn quote_leave(&self, market: &Market, now: u64) -> Result<BTreeMap<Asset, u64>, ClearingError> {
+        let mut out = BTreeMap::new();
+        add_payout(&mut out, &self.payout(market, now)?)?;
+        Ok(out)
+    }
+}
+
+fn add_payout(out: &mut BTreeMap<Asset, u64>, takes: &[(Asset, u64)]) -> Result<(), ClearingError> {
+    for &(a, n) in takes {
+        let sum = out.entry(a).or_default();
+        *sum = sum.checked_add(n).filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)?;
+    }
+    Ok(())
+}
+
 /// An order of a batch, opened, with the lots it is filled by: those a buyer gets, or a seller keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Listed {
@@ -590,7 +616,7 @@ impl State {
 
     /// Let `d` wait for its batch, under its name. Where [`MOST_WAITING`] of its side do, the one with the least in it makes room if `d` has more: it is over, as one that was passed over (Lean
     /// `enter`).
-    fn seat(&mut self, market: &Market, name: Hash, d: Deposit) -> Result<(), ClearingError> {
+    fn seat(&mut self, market: &Market, name: Hash, d: Deposit, completing: bool) -> Result<(), ClearingError> {
         let side = |x: &Deposit| (x.batch, x.asset == market.money);
         let mut count = 0;
         let least = self.waiting.iter()
@@ -600,7 +626,7 @@ impl State {
             .map(|(n, e)| (*n, e.deposit));
         // The last payment and any eviction must succeed together, even on a partial tree.
         let mut changes = Vec::new();
-        if self.others.get(&name)?.is_some() {
+        if completing {
             changes.push((name, None));
         }
         let evicted = if count >= MOST_WAITING {
@@ -610,7 +636,9 @@ impl State {
         } else {
             None
         };
-        self.others.change_all(changes)?;
+        if !changes.is_empty() {
+            self.others.change_all(changes)?;
+        }
         if let Some(out) = evicted {
             self.waiting.remove(&out);
         }
@@ -627,21 +655,29 @@ impl State {
         }
         let held = d.held(market).filter(|_| d.amount != 0 && d.amount < LIMIT).ok_or(ClearingError::CollateralMismatch)?;
         let name = d.commitment(market);
-        let mut came = match self.others.get(&name)?.map(|e| &e.stage) {
-            None if !self.waiting.contains_key(&name) => vec![],
-            Some(Stage::Paying(came)) => came.clone(),
+        let previous = match self.others.get(&name)?.map(|e| &e.stage) {
+            None if !self.waiting.contains_key(&name) => None,
+            Some(Stage::Paying(came)) => Some(came),
             _ => return Err(ClearingError::DuplicateDeposit),
         };
-        let part: Vec<_> = held.iter().filter(|h| only.is_none_or(|a| h.0 == a)).copied().collect();
-        if part.is_empty() {
+        // A whole fresh payment needs neither a second lookup nor a list of instalments.
+        if previous.is_none() && only.is_none() {
+            self.seat(market, name, d, false)?;
+            return Ok(name);
+        }
+        let part = held.iter().filter(|h| only.is_none_or(|a| h.0 == a));
+        let mut came = previous.cloned().unwrap_or_default();
+        for &item in part {
+            if previous.is_some_and(|paid| paid.contains(&item)) {
+                return Err(ClearingError::DuplicateDeposit);
+            }
+            came.push(item);
+        }
+        if came.len() == previous.map_or(0, Vec::len) {
             return Err(ClearingError::CollateralMismatch);
         }
-        if part.iter().any(|p| came.contains(p)) {
-            return Err(ClearingError::DuplicateDeposit);
-        }
-        came.extend(part);
         if came.len() == held.len() {
-            self.seat(market, name, d)?;
+            self.seat(market, name, d, previous.is_some())?;
         } else {
             self.others.put(name, Entry { deposit: d, stage: Stage::Paying(came) })?;
         }
@@ -732,20 +768,13 @@ impl State {
                 None => self.others.get(&name)?.ok_or(ClearingError::NoSuchDeposit)?,
             };
             let d = entry.deposit;
-            let dead = market.window(d.batch).is_some_and(|(_, dead)| now >= dead);
-            let mut takes = match &entry.stage {
-                Stage::Filled(owed) | Stage::Paying(owed) => owed.clone(),
-                Stage::Waiting if !dead => return Err(ClearingError::NoExit),
-                Stage::Passed | Stage::Waiting => d.held(market).ok_or(ClearingError::CollateralMismatch)?,
-            };
+            let takes = entry.payout(market, now)?;
             if *owner.get_or_insert(d.owner) != d.owner {
                 return Err(ClearingError::NoExit);
             }
-            for &(a, n) in &takes {
-                let sum = out.entry(a).or_default();
-                *sum = sum.checked_add(n).filter(|n| *n < LIMIT).ok_or(ClearingError::ArithmeticOutOfBounds)?;
-            }
-            takes.retain(|&(a, _)| only.is_some_and(|asset| a != asset));
+            add_payout(&mut out, &takes)?;
+            let mut takes = if only.is_some() { takes.into_owned() } else { Vec::new() };
+            takes.retain(|&(a, _)| only != Some(a));
             if !takes.is_empty() {
                 let stage = if matches!(&entry.stage, Stage::Paying(_)) { Stage::Paying(takes) } else { Stage::Filled(takes) };
                 changes.push((name, Some(Entry { deposit: d, stage })));

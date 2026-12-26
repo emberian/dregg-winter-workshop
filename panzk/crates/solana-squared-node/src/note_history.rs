@@ -9,6 +9,7 @@
 //! state of one of them. So an owner needs their recovery code, a follower and Solana, and nobody of the network (Lean `PanZk.Zkvm.ShieldedFrozenExit`).
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
 
 use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::Wallet;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::book::PoolEnv;
-use crate::wire::{BinReader, BinWriter, ShieldedRecordWire};
+use crate::wire::{BinReader, ShieldedRecordWire};
 
 type Hash = [u8; 32];
 
@@ -155,7 +156,25 @@ pub struct Kept {
     leaves: Vec<Hash>,
     spent: Vec<(Hash, u64)>,
     records: Vec<ShieldedRecordWire>,
+    // Compact JSON bytes between the brackets, so a checkpoint only has to count the delta.
+    record_bytes: u64,
     points: VecDeque<Point>,
+}
+
+fn record_bytes(records: &[ShieldedRecordWire]) -> u64 {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, records).expect("records are JSON");
+    count.0 - 2
 }
 
 impl Kept {
@@ -177,43 +196,134 @@ impl Kept {
 
     /// Go on by what a server told after [`Self::had`], if that makes the account with this commitment. Otherwise everything is as it was.
     pub fn take(&mut self, t: &Told, pool: &PoolEnv, inst: Root, commitment: &Root) -> Result<(), String> {
-        let mut h = History { leaves: self.leaves.clone(), spent: self.spent.clone(), records: self.records.clone(), ..History::default() };
-        h.go_on(t)?;
-        h.account(pool, inst, commitment)?;
-        self.points.retain(|p| p.seq < t.seq);
-        self.points.push_back(Point { seq: t.seq, leaves: h.leaves.len(), spent: h.spent.len(), epoch: h.epoch, anchors: h.anchors });
-        while self.points.len() > LAST {
-            self.points.pop_front();
+        self.take_and_save(t.clone(), pool, inst, commitment, false, |_| Ok(()))
+    }
+
+    /// Append in place. Until the checkpoint is durable, retain the old points and remember
+    /// where each list ended. A replacement history starts separately and only swaps in on success.
+    pub(crate) fn take_and_save(
+        &mut self, mut t: Told, pool: &PoolEnv, inst: Root, commitment: &Root, reset: bool,
+        save: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if reset {
+            let mut fresh = Self::default();
+            fresh.take_and_save(t, pool, inst, commitment, false, save)?;
+            *self = fresh;
+            return Ok(());
         }
-        (self.leaves, self.spent, self.records) = (h.leaves, h.spent, h.records);
-        Ok(())
+
+        let [l, s, r] = self.had();
+        let records = std::mem::take(&mut t.records);
+        let mut h = History {
+            leaves: std::mem::take(&mut self.leaves),
+            spent: std::mem::take(&mut self.spent),
+            ..History::default()
+        };
+        let checked = h.go_on(&t).and_then(|()| h.account(pool, inst, commitment).map(drop));
+        (self.leaves, self.spent) = (h.leaves, h.spent);
+        let old_bytes = self.record_bytes;
+        let old_points = self.points.clone();
+        let result = checked.and_then(|()| {
+            self.record_bytes += record_bytes(&records) + u64::from(r != 0 && !records.is_empty());
+            self.records.extend(records);
+            self.points.retain(|p| p.seq < t.seq);
+            self.points.push_back(Point { seq: t.seq, leaves: self.leaves.len(), spent: self.spent.len(), epoch: h.epoch, anchors: h.anchors });
+            while self.points.len() > LAST {
+                self.points.pop_front();
+            }
+            save(self)
+        });
+        if result.is_err() {
+            self.leaves.truncate(l);
+            self.spent.truncate(s);
+            self.records.truncate(r);
+            self.record_bytes = old_bytes;
+            self.points = old_points;
+        }
+        result
     }
 
     /// What whoever asks this follower is told of the account after `seq` batches.
     pub fn told(&self, seq: u64, had: [usize; 3]) -> Option<Told> {
-        let h = self.at(seq)?;
+        let p = self.points.iter().find(|p| p.seq == seq)?;
         Some(Told {
             seq,
-            epoch: h.epoch,
-            anchors: h.anchors.iter().map(hex::encode).collect(),
-            leaves: h.leaves.iter().skip(had[0]).map(hex::encode).collect(),
-            spent: h.spent.iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
-            records: h.records.into_iter().skip(had[2]).collect(),
+            epoch: p.epoch,
+            anchors: p.anchors.iter().map(hex::encode).collect(),
+            leaves: self.leaves[..p.leaves].iter().skip(had[0]).map(hex::encode).collect(),
+            spent: self.spent[..p.spent].iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
+            // Payment records, unlike commitments and spends, have no per-point cutoff.
+            records: self.records.iter().skip(had[2]).cloned().collect(),
         })
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.u32(self.leaves.len() as u32);
-        self.leaves.iter().for_each(|l| w.fixed(l));
-        w.u32(self.spent.len() as u32);
+    fn write_to(&self, mut w: impl Write) -> io::Result<()> {
+        let count = |n: u64| u32::try_from(n).map(u32::to_le_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "notes history exceeds its wire length"));
+        w.write_all(&count(self.leaves.len() as u64)?)?;
+        w.write_all(self.leaves.as_flattened())?;
+        w.write_all(&count(self.spent.len() as u64)?)?;
         for (n, e) in &self.spent {
+            w.write_all(n)?;
+            w.write_all(&e.to_le_bytes())?;
+        }
+        w.write_all(&count(self.record_bytes + 2)?)?;
+        serde_json::to_writer(&mut w, &self.records).map_err(io::Error::other)?;
+        w.write_all(&count(self.points.len() as u64)?)?;
+        for p in &self.points {
+            for n in [p.seq, p.leaves as u64, p.spent as u64, p.epoch] {
+                w.write_all(&n.to_le_bytes())?;
+            }
+            w.write_all(&count(p.anchors.len() as u64)?)?;
+            w.write_all(p.anchors.as_flattened())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save(&self, marks: &mut crate::durable::Records, name: &str) -> io::Result<()> {
+        // Four u32 lengths, two JSON brackets, and four u64 fields plus an anchor count per point.
+        let points = self.points.iter().map(|p| 36 + 32 * p.anchors.len() as u64).sum::<u64>();
+        let len = 18 + 32 * self.leaves.len() as u64 + 40 * self.spent.len() as u64 + self.record_bytes + points;
+        marks.put_stream(name, len, |w| self.write_to(w))
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes).expect("notes fit the checkpoint format");
+        bytes
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let mut r = BinReader::new(b);
+        let leaves = (0..r.u32()?).map(|_| r.fixed()).collect::<Option<Vec<Hash>>>()?;
+        let spent = (0..r.u32()?).map(|_| Some((r.fixed()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+        let records: Vec<ShieldedRecordWire> = serde_json::from_slice(r.slice(b.len())?).ok()?;
+        let point = |r: &mut BinReader<'_>| {
+            let [seq, l, s, epoch] = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
+            let anchors = (0..r.u32()?).map(|_| r.fixed()).collect::<Option<_>>()?;
+            Some(Point { seq, leaves: usize::try_from(l).ok().filter(|n| *n <= leaves.len())?, spent: usize::try_from(s).ok().filter(|n| *n <= spent.len())?, epoch, anchors })
+        };
+        let points = (0..r.u32()?).map(|_| point(&mut r)).collect::<Option<_>>()?;
+        r.is_empty().then(|| Kept { leaves, spent, record_bytes: record_bytes(&records), records, points })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The original length-prefixed checkpoint, independent of the stream encoder.
+    fn original(k: &Kept) -> Vec<u8> {
+        let mut w = crate::wire::BinWriter::new();
+        w.u32(k.leaves.len() as u32);
+        k.leaves.iter().for_each(|l| w.fixed(l));
+        w.u32(k.spent.len() as u32);
+        for (n, e) in &k.spent {
             w.fixed(n);
             w.u64(*e);
         }
-        w.bytes(&serde_json::to_vec(&self.records).expect("records are JSON"));
-        w.u32(self.points.len() as u32);
-        for p in &self.points {
+        w.bytes(&serde_json::to_vec(&k.records).unwrap());
+        w.u32(k.points.len() as u32);
+        for p in &k.points {
             [p.seq, p.leaves as u64, p.spent as u64, p.epoch].into_iter().for_each(|n| w.u64(n));
             w.u32(p.anchors.len() as u32);
             p.anchors.iter().for_each(|a| w.fixed(a));
@@ -221,17 +331,101 @@ impl Kept {
         w.finish()
     }
 
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let mut r = BinReader::new(b);
-        let leaves = (0..r.u32()?).map(|_| r.fixed()).collect::<Option<Vec<Hash>>>()?;
-        let spent = (0..r.u32()?).map(|_| Some((r.fixed()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
-        let records = serde_json::from_slice(r.slice(b.len())?).ok()?;
-        let point = |r: &mut BinReader<'_>| {
-            let [seq, l, s, epoch] = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
-            let anchors = (0..r.u32()?).map(|_| r.fixed()).collect::<Option<_>>()?;
-            Some(Point { seq, leaves: usize::try_from(l).ok().filter(|n| *n <= leaves.len())?, spent: usize::try_from(s).ok().filter(|n| *n <= spent.len())?, epoch, anchors })
+    fn record(i: u64) -> ShieldedRecordWire {
+        ShieldedRecordWire {
+            commitment_hex: "ac".repeat(32),
+            leaf_index: i,
+            ciphertext_hex: "42".repeat(1584),
+            body_hex: "7e".repeat(40),
+            sealed_hex: (i == 2).then(|| "a\"b\\c".into()),
+        }
+    }
+
+    #[test]
+    fn historical_offsets_and_checkpoint_bytes() {
+        let records: Vec<_> = (0..25).map(record).collect();
+        let k = Kept {
+            leaves: vec![[7; 32], [8; 32], [9; 32]],
+            spent: vec![([1; 32], 1), ([2; 32], 2)],
+            record_bytes: record_bytes(&records),
+            records,
+            points: VecDeque::from([
+                Point { seq: 10, leaves: 1, spent: 1, epoch: 1, anchors: vec![[3; 32]] },
+                Point { seq: 11, leaves: 3, spent: 2, epoch: 2, anchors: vec![[4; 32], [5; 32]] },
+            ]),
         };
-        let points = (0..r.u32()?).map(|_| point(&mut r)).collect::<Option<_>>()?;
-        r.is_empty().then_some(Kept { leaves, spent, records, points })
+        let bytes = original(&k);
+        assert_eq!(k.to_bytes(), bytes);
+        assert_eq!(Kept::from_bytes(&bytes).unwrap().to_bytes(), bytes);
+        assert_eq!(k.told(9, [0; 3]), None);
+        for seq in [10, 11] {
+            let h = k.at(seq).unwrap();
+            for had in [[0; 3], [1, 0, 22], [2, 1, 24], k.had(), [usize::MAX; 3]] {
+                let expected = Told {
+                    seq,
+                    epoch: h.epoch,
+                    anchors: h.anchors.iter().map(hex::encode).collect(),
+                    leaves: h.leaves.iter().skip(had[0]).map(hex::encode).collect(),
+                    spent: h.spent.iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
+                    records: h.records.iter().skip(had[2]).cloned().collect(),
+                };
+                assert_eq!(k.told(seq, had), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn append_and_reset_keep_the_old_history_on_failure() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        use crate::durable::{Records, Step};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let pool = PoolEnv::of(&generate_cluster_configs(&opts).unwrap().manifest).unwrap().unwrap();
+        let inst = [1; 4];
+        let batch = |i: u8| Told {
+            seq: i.into(), epoch: 0, anchors: vec![hex::encode([i; 32])],
+            leaves: vec![hex::encode([i; 32])], spent: vec![], records: vec![record(i.into())],
+        };
+        let digest = |leaves: &[Hash], i| {
+            Shielded::restore(pool.shielded, inst, pool.notes, 0, leaves, vec![[i; 32]], &[], 0).unwrap().commitment()
+        };
+        let first = digest(&[[1; 32]], 1);
+        let mut k = Kept::default();
+        k.take(&batch(1), &pool, inst, &first).unwrap();
+        let before = original(&k);
+        let start = k.records[0].ciphertext_hex.as_ptr();
+        let mut bad = batch(2);
+        bad.leaves.push("not a hash".into());
+        assert!(k.take(&bad, &pool, inst, &first).is_err());
+        assert!(k.take(&batch(2), &pool, inst, &first).is_err());
+        assert_eq!(k.to_bytes(), before);
+
+        for reset in [false, true] {
+            let root = if reset { digest(&[[2; 32]], 2) } else { digest(&[[1; 32], [2; 32]], 2) };
+            let mut next = if reset { Kept::default() } else { k.clone() };
+            next.take(&batch(2), &pool, inst, &root).unwrap();
+            let after = original(&next);
+            for step in Step::ALL {
+                let at = dir.path().join("state");
+                let mut marks = Records::open(&at).unwrap();
+                marks.put("notes", &before).unwrap();
+                marks.stop_after(step);
+                assert!(k.take_and_save(batch(2), &pool, inst, &root, reset, |state| {
+                    state.save(&mut marks, "notes").map_err(|e| e.to_string())
+                }).is_err());
+                assert_eq!(k.to_bytes(), before);
+                assert_eq!(k.records[0].ciphertext_hex.as_ptr(), start);
+                drop(marks);
+                let mut reopened = Records::open(&at).unwrap();
+                let disk = reopened.get("notes").unwrap().unwrap();
+                assert_eq!(&disk, if matches!(step, Step::Written | Step::Linked) { &before } else { &after });
+                next.save(&mut reopened, "notes").unwrap();
+                assert_eq!(reopened.get("notes").unwrap().as_ref(), Some(&after));
+            }
+        }
+        k.take(&batch(2), &pool, inst, &digest(&[[1; 32], [2; 32]], 2)).unwrap();
+        assert_eq!(k.records[0].ciphertext_hex.as_ptr(), start);
+        assert_eq!(k.had(), [2, 0, 2]);
+        assert_eq!(k.to_bytes(), original(&k));
     }
 }

@@ -16,7 +16,7 @@
 //! **The legs trade** in a hall of the market's own account ([`partition_hall`]). A batch of it is resolved with all its orders, by itself, in the first batch of
 //! the ledger after its window ([`Work::clear_claims`]), and what nobody would have of a leg is burned when there is an outcome ([`Work::burn_claims`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
@@ -1401,38 +1401,37 @@ fn numbers(l: &[u64]) -> Vec<Value> {
 fn hall_view(h: &Held, slot: u64) -> Value {
     let Some((m, hall)) = partition_hall::market(&h.market.key).zip(h.market.state.hall.as_ref()) else { return Value::Null };
     let batch = slot.saturating_sub(m.start) / m.open;
-    let waits = |n: &Hash| h.market.opened().get(n).filter(|t| m.window(t.batch).is_some_and(|(_, dead)| slot < dead));
-    let waiting = hall.book.entries().filter_map(|(n, _)| waits(n).map(|t| (n, t))).map(|(n, t)| {
-        json!({ "deposit": hex::encode(n), "batch": dec(t.batch), "sell": t.sell, "basket": [t.basket.0, t.basket.1], "limit": dec(t.limit), "lots": dec(t.lots), "owner": hex::encode(t.owner),
-            "late": dec(m.window(t.batch).map_or(0, |w| w.1)) })
-    });
-    let ended = hall.book.entries().filter(|(n, x)| x.stage != Stage::Waiting || waits(n).is_none()).filter_map(|(n, x)| {
-        // Mirror a single deposit's leave without copying or mutating the hall.
-        let held;
-        let owed = match &x.stage {
-            Stage::Filled(v) | Stage::Paying(v) => v.as_slice(),
-            Stage::Waiting if !m.window(x.deposit.batch).is_some_and(|(_, dead)| slot >= dead) => return None,
-            Stage::Passed | Stage::Waiting => {
-                held = x.deposit.held(&m)?;
-                held.as_slice()
+    // Index the open orders only. The book's iteration order determines both response arrays.
+    let open: HashMap<_, _> = h.market.opened().iter().filter_map(|(n, t)| {
+        let (_, dead) = m.window(t.batch)?;
+        (slot < dead).then_some((*n, (t, dead)))
+    }).collect();
+    let (mut waiting, mut ended) = (Vec::new(), Vec::new());
+    for (n, x) in hall.book.entries() {
+        if let Some(&(t, dead)) = open.get(n) {
+            waiting.push(json!({ "deposit": hex::encode(n), "batch": dec(t.batch), "sell": t.sell, "basket": [t.basket.0, t.basket.1],
+                "limit": dec(t.limit), "lots": dec(t.lots), "owner": hex::encode(t.owner), "late": dec(dead) }));
+            if x.stage == Stage::Waiting {
+                continue;
             }
-        };
-        let mut sums = BTreeMap::<u64, u64>::new();
-        for &(asset, amount) in owed {
-            let v = sums.entry(asset).or_default();
-            *v = v.checked_add(amount).filter(|v| *v < LIMIT)?;
         }
+        let Ok(mut sums) = x.quote_leave(&m, slot) else { continue };
         let money = sums.remove(&NATIVE).unwrap_or(0);
-        let legs: Vec<Value> = sums.into_iter().map(|(asset, amount)| json!({ "leg": asset - 1, "amount": dec(amount) })).collect();
-        Some(json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "lamports": dec(money), "legs": legs }))
-    });
+        let legs = sums.into_iter().map(|(asset, amount)| json!({ "leg": asset - 1, "amount": dec(amount) })).collect();
+        let mut row = json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "lamports": dec(money) });
+        row["legs"] = Value::Array(legs);
+        ended.push(row);
+    }
     let last = h.cleared.as_ref().map(|(seq, r)| {
         json!({ "seq": dec(*seq), "batch": dec(r.batch), "prices": r.prices.iter().map(ToString::to_string).collect::<Vec<_>>(), "sets": r.sets.to_string(), "orders": r.listed.len() })
     });
-    json!({
+    let mut view = json!({
         "most": dec(m.shape.max_quantity()), "batch": dec(batch), "closes": dec(m.window(batch).map_or(0, |w| w.0)),
-        "waiting": waiting.collect::<Vec<_>>(), "ended": ended.collect::<Vec<_>>(), "last": last,
-    })
+        "waiting": null, "ended": null, "last": last,
+    });
+    view["waiting"] = Value::Array(waiting);
+    view["ended"] = Value::Array(ended);
+    view
 }
 
 /// What a market's hall is under, as its key has it.

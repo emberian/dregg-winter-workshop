@@ -95,6 +95,24 @@ fn framed(name: &str, value: &[u8]) -> Vec<u8> {
     b
 }
 
+/// Feed the checksum exactly the bytes accepted by the file, including partial writes.
+struct RecordWriter<'a> {
+    file: &'a mut File,
+    hash: &'a mut blake3::Hasher,
+}
+
+impl io::Write for RecordWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 fn unframed(name: &str, b: &[u8]) -> Option<Vec<u8>> {
     let (body, sum) = b.split_last_chunk::<32>()?;
     if blake3::hash(body) != *sum {
@@ -150,13 +168,35 @@ impl Records {
     }
 
     pub fn put(&mut self, name: &str, value: &[u8]) -> io::Result<()> {
+        self.put_with(name, |f| f.write_all(&framed(name, value)))
+    }
+
+    /// The same frame and replacement as `put`, without assembling a large record in memory.
+    pub(crate) fn put_stream(&mut self, name: &str, len: u64, write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> io::Result<()> {
+        self.put_with(name, |file| {
+            let mut hash = blake3::Hasher::new();
+            let header = [&MAGIC[..], &(name.len() as u32).to_le_bytes(), name.as_bytes(), &len.to_le_bytes()].concat();
+            {
+                let mut w = io::BufWriter::with_capacity(64 * 1024, RecordWriter { file, hash: &mut hash });
+                w.write_all(&header)?;
+                write(&mut w)?;
+                w.flush()?;
+            }
+            if hash.count() - header.len() as u64 != len {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong streamed record length"));
+            }
+            file.write_all(hash.finalize().as_bytes())
+        })
+    }
+
+    fn put_with(&mut self, name: &str, write_frame: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
         if name.is_empty() || name == LOCK || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a record's name"));
         }
         let [live, new, old] = ["", NEW, OLD].map(|x| self.dir.join(format!("{name}{x}")));
         reclaim(&live, &old)?;
         let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
-        f.write_all(&framed(name, value))?;
+        write_frame(&mut f)?;
         f.sync_all()?;
         self.done(Step::Written)?;
         let had = there(fs::hard_link(&live, &old))?.is_some();
@@ -227,6 +267,26 @@ mod tests {
                 assert!(!left(0xA1) && !left(0xB2) && left(0xC3), "{step:?}");
             }
         }
+    }
+
+    #[test]
+    fn streamed_frames_match_and_failed_writes_never_replace_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Records::open(dir.path()).unwrap();
+        let value = vec![0x5a; 130_000];
+        r.put_stream("one", value.len() as u64, |w| {
+            for part in value.chunks(1000) {
+                w.write_all(part)?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(fs::read(dir.path().join("one")).unwrap(), framed("one", &value));
+        assert!(r.put_stream("one", 2, |w| w.write_all(b"x")).is_err());
+        assert!(r.put_stream("one", 2, |w| {
+            w.write_all(b"xy")?;
+            Err(io::Error::other("interrupted"))
+        }).is_err());
+        assert_eq!(r.get("one").unwrap(), Some(value));
     }
 
     #[test]
