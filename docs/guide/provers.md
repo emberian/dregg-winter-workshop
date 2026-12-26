@@ -15,9 +15,11 @@ target/release/solana-squared prove \
 
 The key file is made if there is none, and the command prints its public key. Nobody has to know that key: a network that `keygen` made since 24 December 2026 takes proofs from everybody (`any_prover` in its manifest), through its public address if its [front](operating.md#face-strangers) names the sequencer. The public Devnet network of 23 December does not.
 
-**A stranger's proof helps and never holds up.** The sequencer gives a stranger a batch that none of the network's own provers has at that moment, and those may take the same batch beside it. So a batch settles by whichever proof is there first, and where the network's own provers are gone, by the strangers'.
+**No claim keeps out a proof.** The sequencer takes the first good proof of a job, whoever brings it and whoever else is at it. The network's own provers share the jobs among them, and may take one that a stranger is at. So strangers make a batch sooner or leave it as it is, and one of the network's own provers that is gone holds up nothing that a stranger proves.
 
-**Nor does one stranger hold up another.** A key costs nothing, so no stranger has a job for itself: you are given the one that strangers were given least often, others may be at it too, and the first good proof is taken. Where few batches wait and many prove, you may work for nothing. What is no proof costs whoever sends it a part of what the front takes from one address (`proofs`, 200 in ten minutes).
+**Nor does one stranger hold up another.** A key costs nothing, so no stranger has a job for itself, and what others claim has no part in what you are given: you are given one of the jobs that no prover of the network's own is at, drawn so that urgent ones come up more often, or one of the others when there is none left. Where few batches wait and many prove, you may work for nothing. What is no proof costs whoever sends it a part of what the front takes from one address (`proofs`, 200 in ten minutes).
+
+You may also choose: `to_prove` in the sequencer's `/status` has every job there is, the most urgent first, and a [request](#the-requests) with `start_seq` and `end_seq` asks for one of them.
 
 An operator can name provers in `prover_keys`. Those are waited for like the network's own.
 
@@ -80,7 +82,7 @@ The sequencer decides by itself, and there is nothing to set. It measures how lo
 
 A batch may also come too late. Solana's vault takes none that leaves a deposit behind which has waited out the vault's window, whenever the batch was made. It asks that of the last batch of a settlement alone, so the sequencer sees to it that a root goes far enough, and a network whose provers were away gets through. That works for as long as the batch that took the oldest deposit in is among the next 64.
 
-Any two neighbours can be folded, so provers who know nothing of each other work side by side, and a batch that is late keeps back nobody but itself. A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
+**Which proofs are folded follows from the numbers of the batches.** The batches `a` to `b - 1` are folded at the number strictly between `a` and `b` that the largest power of two divides, and both halves in the same way: 3 to 9 are 3 and 4 to 7 in one half, and 8 and 9 in the other. So provers who know nothing of each other make proofs that fit, whatever the order, and none becomes useless because another chose other pairs. A batch that is late keeps back only the folds that have it. `n` batches take `n - 1` folds, of which at most `log2 n + 2` lie on top of one another. As long as somebody proves what can be proved, a span is done in that many rounds, whoever stalls (`PanZk.Zkvm.SplitRangeProverMarket`). A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
 
 A network takes roots if its vault was opened with their key, which `keygen --execution l1-proof` does since 24 December 2026. The vault's name has its keys in it, so an older one never does, and settles batch after batch as before.
 
@@ -90,7 +92,7 @@ A job holds the batch before it is published. The answers are not encrypted by t
 
 | Request | |
 |---|---|
-| `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
+| `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. With `&start_seq=a&end_seq=b`, the job of the batches `a` to `b - 1` if there is one, otherwise one inside them, otherwise none. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
 | `POST /v1/prover/submit` | The proof. `{"ok": "accepted"}`, or `{"error": …}` with what is wrong with it |
 
 Both are signed by the prover's key for one vault, method, target, body and time. The two clocks may be a minute apart. `solana-squared-node/src/prove.rs` has the bytes.
@@ -104,5 +106,9 @@ The operator pays outside provers in SOL at the address of the key that signed t
 The sequencer credits the work when Solana settles the batches. A batch earns either the standalone rate or its share of the root tree. For example, a two-batch root pays for two children, one fold and one root, even if a standalone proof arrived later. Committee proofs count separately. The operator keeps the share of its own provers.
 
 Once you are owed at least 0.001 SOL, the sequencer checks for payment every half minute. It records the transaction before sending it so it can resume an interrupted payment without paying twice.
+
+**What a settlement pays is known before anybody proves.** `n` batches under one root cost `2n + 8(n - 1) + 8` times `prover_lamports`, and 2 more for each batch's proof for the committee, whatever provers do. All of that is paid out, each part to who made that proof, and no more (`split_range_pay_exact_conservation`). What the network's own provers made stays with the operator. Many keys earn what one earns for the same work (`sybil_split_neutrality`). A proof that no settlement used earns nothing: one of a batch that settled in another way after all, because Solana would have waited for the rest.
+
+The operator decides which jobs there are, and pays from its own purse: no contract holds it to the price.
 
 An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way. No node makes that exit by itself.

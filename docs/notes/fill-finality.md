@@ -5,6 +5,40 @@ the fill leaf from an authenticated target block. The existing PikkuFold
 fixture can exercise the bridge's proof interface with the registrar removed.
 It leaves the choice of which fill actually happened to the proof producer.
 
+## From Ethereum's finality to the target block
+
+*26 December 2026.* The pinned target block that the test below trusts can now come
+from a final state of Ethereum's. [RollupL2Bridge.lean](../../dreggference/lean/Dreggference/Finality/RollupL2Bridge.lean)
+and [l2_rollup_finality.rs](../../panzk/crates/panzk-zkvm/src/solana_squared/l2_rollup_finality.rs)
+open the rollup's contract in that state, check what the anchor is a hash of, read
+the L2 header, walk to earlier headers, and read the `DRGFEV03`, `04` or `05`
+receipts there. The contracts were read on the mainnet:
+
+| | Base, 8453 | Robinhood Chain, 4663 |
+|---|---|---|
+| Contract | `AnchorStateRegistry` 3.7.0, `0x909f…4E72` | `RollupProxy` with BoLD, `0x23A1…2D94` |
+| Slot | 2: the address of `anchorGame` | 116: `_latestConfirmed` |
+| Then | the game's code hash and code; `rootClaim` is bytes 118 to 150 | nothing |
+| Hash of | version 0, state root, message passer root, block hash | parent assertion, hash of the state after it (block hash, send root, inbox position, status), inbox accumulator |
+| Header | 21 fields | 16 fields |
+
+The registry's slots 3 and 4 are the root it began with, long out of date. The older
+Nitro rollup had `confirmData` in each node from its creation, so that word shows
+what a validator claimed and not that it was confirmed. Neither is used.
+
+Both chains make several blocks a second, so a block may have its parent's timestamp,
+and the first transaction of each block is the chain's own. `DRGFEV01` and `02`,
+which are for transactions 0 and 1, have no instance there.
+
+`authenticate_8453_and_4663_crosschain_fill` says that two receivers of the light
+client get one record for one order at one place in the block, or a hash collision is
+at hand. It leaves these to others: the choice of contracts, vault and code hash; the
+keys that can upgrade the rollup's contracts; the rollup's own proofs or challenges;
+and that the vault's code fills an order once. An anchor is also late: Robinhood
+Chain's confirmation takes 45,818 blocks of Ethereum, over six days.
+
+This covers which fill happened. The lanes and the whole tip, below, are still open.
+
 ## Follow the money
 
 In [`_settleObservedFill`](../../dreggference/evm/test/DreggFiSpineBridge.t.sol),

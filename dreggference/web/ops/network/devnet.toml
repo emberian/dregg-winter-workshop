@@ -1,4 +1,10 @@
 # What the public Devnet network shows strangers of itself: `solana-squared follow`, `vault`, `escape` and the rest take it as --manifest. Written by `solana-squared manifest`; a new vault has a new one.
+#
+# This network follows no other chain. One that does has it here from its beginning, for instance
+#   [genesis_markets.chains]
+#   rollups = [8453, 4663]
+# with the committee of Ethereum that it begins with. Where that is read is each operator's own: `[relayer]` in the node's file
+# (docs/guide/operating.md, "Follow other chains"). Endpoints never belong here, for this file is public.
 name = "Solana² Devnet"
 program_id_hex = "740729315a9cb8406df034f1e8ec3a2499cd751d8c821d3311f67deba483d511"
 vault_address_hex = "994bcdcd61baa2d26175ececb677611f5b34c7c811c7e588d58feca3f2257e7a"

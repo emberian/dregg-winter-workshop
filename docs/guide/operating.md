@@ -134,6 +134,54 @@ In `sequencer.toml`:
 
 The purse controls which fees the operator volunteers to pay. Monitor the oldest queued entry and the [reference and force windows](#when-the-inbox-falls-behind) independently.
 
+## Follow other chains
+
+A market can read a price in the state of Ethereum, of Base, of Robinhood Chain or of Solana. The network follows those that `network.toml` names. It is the same for every node and is there from the beginning:
+
+```toml
+[genesis_markets.chains]
+rollups = [8453, 4663]                 # Base and Robinhood Chain, which settle to Ethereum
+
+[[genesis_markets.chains.ethereum]]
+chain_id = 1
+
+[genesis_markets.chains.ethereum.light]
+slot = 15867904                        # a finalized slot of the beacon chain, the more recent the better
+committee_root_hex = "<64 hex>"        # the root of the sync committee that signs in that slot's period
+genesis_validators_root_hex = "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"
+
+[[genesis_markets.chains.ethereum.light.forks]]
+slot = 13164544                        # the first slot of the fork
+version_hex = "06000000"
+layout = "fulu"                        # or "gloas"
+```
+
+Everybody can compare the committee's root with the chain, and nobody can change it afterwards. A fork of the beacon chain that is not in the list stops the network from following Ethereum until every node has it.
+
+Somebody has to bring what is new. That takes no key and no trust: every node checks the committee's signatures and the proofs itself. A node does it whose own file has the endpoints, and it settles markets too, by the proofs that their rules ask for. One is enough, and two do no harm:
+
+```toml
+[relayer]
+node_url = "http://127.0.0.1:8080"     # by default the node that the manifest names for reading
+poll_interval_ms = 12000
+most_wait_ms = 600000                  # the longest that an endpoint which fails is left alone
+most_bytes = 4194304                   # the longest answer that is read
+
+[[relayer.ethereum]]
+chain_id = 1
+rpc_url = "https://<JSON-RPC with eth_getProof>"
+beacon_url = "https://<a beacon node with the light client's requests>"
+
+[[relayer.ethereum]]
+chain_id = 8453
+rpc_url = "https://<JSON-RPC of Base>"
+```
+
+* An endpoint's address often has a key in it. So `[relayer]` belongs in a node's own file, never in `network.toml`, which everybody reads, and the log names no address.
+* What Base and Robinhood Chain hold for final is days old. A market on them that reads a block needs an endpoint that still has that block's state.
+* The network keeps 4,096 blocks of a chain, and a new one pushes out the lowest. A market's block has to be shown before that.
+* Of Solana a network follows only the slots that its configuration names (`[[genesis_markets.chains.solana]]`, `slot_anchors_hex`), which the relayer reads from `<anchors_url>/<digest>`. No node checks a slot that came after.
+
 ## Face strangers
 
 One process faces the outside: `solana-squared front`. It serves the built web app at `/` and, under `/node`, what a browser needs of the light client. It has no key. When it begins to listen it has given up all files and all TCP ports but its own few, by Landlock, which needs version 4 of that, in Linux 6.7 and later. On an older kernel, that of WSL among them, and on another system it serves only the machine it runs on: an address of 127.0.0.1 and no proxy. Nor does a test build (one with debug assertions) start at any address but this machine's own: what others use is built with `--release`.
