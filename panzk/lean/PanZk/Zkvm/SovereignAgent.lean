@@ -62,7 +62,7 @@ structure AssetVault where
   spent : Nat
   deriving DecidableEq, Repr
 
-/-- A non-native multi-asset `DeltaVec` payment waiting to be collected or lapsed. -/
+/-- One non-native asset waiting to be collected or lapsed. Its entries add up. -/
 structure AssetDue where
   to : Key
   deltas : List (Asset × Nat)
@@ -396,7 +396,7 @@ inductive Move (M : Type) where
   /-- Fund non-native multi-asset `DeltaVec` balances (`a ≠ native`), of assets that the terms name: no other is ever spent, and an agent has a vault for each of those
   and no more. -/
   | fundVec (deltas : List (Asset × Nat))
-  /-- Collect or lapse a non-native multi-asset `AssetDue`. -/
+  /-- Collect or lapse one non-native asset payment. -/
   | collectAsset (i : Nat)
   | lapseAsset (i : Nat)
 
@@ -428,11 +428,16 @@ def Act.cost : Act → Option Nat
   | .pay _ n | .send _ n | .write _ _ n | .ask _ n => some n
   | .wake _ | .become _ | .soon _ | .payVec _ _ => none
 
+/-- One Step amount per asset, in the order in which the assets first occur. -/
+def assetTotals (ds : List (Asset × Nat)) : List (Asset × Nat) :=
+  (ds.map Prod.fst).eraseDups.map fun a => (a, deltaSumAt ds a)
+
 def Purse.admits (T : Terms) (p : Purse) (a : Act) : Bool :=
   match a with
   | .soon hdr => T.soonVks.contains hdr.constraintBookVk
   | .payVec _ deltas =>
-    !deltas.isEmpty && decide (0 < p.assetPlaces) &&
+    let totals := assetTotals deltas
+    !deltas.isEmpty && decide (totals.length ≤ p.assetPlaces) && totals.all (fun d => decide (d.2 < 2 ^ 62)) &&
       (trySpendAssetDeltas T p.assetSpent p.assetBudget deltas).isSome
   | _ =>
     match a.cost with
@@ -444,7 +449,7 @@ def Purse.after (T : Terms) (p : Purse) (a : Act) : Purse :=
   | .payVec _ deltas =>
     match trySpendAssetDeltas T p.assetSpent p.assetBudget deltas with
     | some (sp', bg') =>
-      { p with assetSpent := sp', assetBudget := bg', assetPlaces := p.assetPlaces - 1 }
+      { p with assetSpent := sp', assetBudget := bg', assetPlaces := p.assetPlaces - (assetTotals deltas).length }
     | none => p
   | _ =>
     match a.cost with
@@ -464,9 +469,34 @@ def paidAssets (as : List Act) : List (Asset × Nat) :=
     | _ => []
 
 def assetDuesOf (last : Nat) (as : List Act) : List AssetDue :=
-  as.filterMap fun
-    | .payVec to ds => some ⟨to, ds, last⟩
-    | _ => none
+  as.flatMap fun
+    | .payVec to ds =>
+      match assetTotals ds with
+      | [_] => [⟨to, ds, last⟩] -- retain the existing encoding for a single asset
+      | totals => totals.map fun d => ⟨to, [d], last⟩
+    | _ => []
+
+/-- The number of places charged by admission is exactly the number appended at the crank. -/
+theorem payVec_places (last : Nat) (to : Key) (ds : List (Asset × Nat)) :
+    (assetDuesOf last [.payVec to ds]).length = (assetTotals ds).length := by
+  simp only [assetDuesOf, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  split <;> simp_all
+
+/-- For a multi-asset act, each asset named gets its own collectable total with the same
+beneficiary and deadline. Repeating an asset does not create a separate payment. -/
+theorem payVec_collectable (last : Nat) (to : Key) (ds : List (Asset × Nat))
+    (multi : 2 ≤ (assetTotals ds).length) (a : Asset) (mem : a ∈ ds.map Prod.fst) :
+    (⟨to, [(a, deltaSumAt ds a)], last⟩ : AssetDue) ∈ assetDuesOf last [.payVec to ds] := by
+  have total : (a, deltaSumAt ds a) ∈ assetTotals ds :=
+    List.mem_map.mpr ⟨a, List.mem_eraseDups.mpr mem, rfl⟩
+  simp only [assetDuesOf, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  split
+  · rename_i _ one
+    simp [one] at multi
+  · exact List.mem_map.mpr ⟨_, total, rfl⟩
+
+#guard (assetDuesOf 53 [.payVec 1#400 [(9#64, 10), (7#64, 20), (9#64, 3), (8#64, 5)]]).map (·.deltas) ==
+  [[(9#64, 13)], [(7#64, 20)], [(8#64, 5)]]
 
 def dueOf (last : Nat) (ask : Ask) : Act → Option Due
   | .pay to n => some ⟨to, n, .here, last⟩
@@ -1686,7 +1716,10 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
       · exact e
     exact keyless none_ acts h gu same
 
-#assert_std_axioms futamuraSoonGate_two_owners admitted_soons_whitelisted admits_soon_eq_gate admitted_fits Good.genesis step_good step_calls Run.good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
+#assert_std_axioms payVec_places payVec_collectable owed_append fees_append owed_duesOf Purse.after_none_fields Purse.admits_of_cost_some
+  owed_eraseIdx owed_erase owes_some calls_duesOf crank_some pass_some collect_some fulfil_some Agent.finish_good Good.used
+  Run.append step_reserve Meanwhile.keeps mem_or_eraseIdx owes_erase Run.over AllAllowed.run
+  futamuraSoonGate_two_owners admitted_soons_whitelisted admits_soon_eq_gate admitted_fits Good.genesis step_good step_calls Run.good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
   crank_never_waits_for_anybody brain_never_blocks pass_is_after_every_crank a_call_is_paid_on_a_receipt fulfil_iff
   fulfil_commutes_out_of_order a_call_is_paid_once receipt_pays_once letters_can_be_sealed a_mind_is_its_own_choice carriers_choose_nothing agent_over_batch agent_keeps keyless
 

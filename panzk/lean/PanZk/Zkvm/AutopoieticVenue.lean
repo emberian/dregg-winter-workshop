@@ -1255,7 +1255,7 @@ def demoMoves : List (Nat × Move (List Pass) Bool) :=
 #guard (play demo demoStart (demoMoves.take 6 ++ [(11, .burn 0 31)])).isNone
 
 #assert_std_axioms q62_eq q62_pos le_up floor_cross sum_floor_mul owed_cons total_cons notes_within notes_total notes_are_covered owed_grows owed_after
-  Funded.earnFee Funded.earnInc total_issue total_retire feeStart_is incStart_is owed_issue owed_retire Funded.joinWith Funded.exit earned_in_pot
+  Funded.earnFee Funded.earnInc total_issue total_retire feeStart_is incStart_is owed_issue owed_retire Funded.joinWith pot_after Funded.exit earned_in_pot
   atLeast_map zipWith_map_self join_scale exit_scale join_depth exit_depth shielded_lp_no_dilution_on_join_or_exit round_trip_never_profits
   tooth_unindexed_join_steals_prior_fees rescale_holds ladder_survives_join ladder_survives_exit pool_is_vaults Ladder.swap.holds
   ladder_forgets_the_way dealer_floor_survives_fee_split Curve.mono Curve.strict Curve.healthy DepthCurve.mono DepthCurve.strict DepthCurve.healthy
