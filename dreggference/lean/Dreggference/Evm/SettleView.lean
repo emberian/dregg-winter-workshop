@@ -1,11 +1,13 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.CallTreeSwap
+import Dreggference.Evm.StateInvFrame
 
 /-! # Settlement from one account read
 
 The ordinary account word suffices whenever it differs from the empty
 word. Only an empty word needs a membership bit, since a missing entry
-and a present empty account have the same word. -/
+and a present empty account have the same word. For runs preserving
+EIP-161 the frame invariants supply this bit, even on a failed call. -/
 namespace Dreggference.Evm.Sym
 open Jaune Dreggference.Evm.BlockLog Dreggference.Evm.StateTrie
 set_option autoImplicit false
@@ -57,6 +59,58 @@ theorem settleAgree_of_word {w : AcctW} (hne : w ≠ emptyW)
     SettleAgree child Sc S x := by
   have h := emptyTouch_of_word hs ht hne
   cases x <;> exact h
+
+/-- An empty recipient is absent on a fork that preserves EIP-161.
+This applies to the checkpoint on failure and to the exit on success. -/
+theorem settleAgree_of_noEmpty
+    (hl : StateInv.NoEmpty (settleStates child Sc S x).1)
+    (hr : StateInv.NoEmpty (settleStates child Sc S x).2) :
+    SettleAgree child Sc S x := by
+  have absent : ∀ {w : State}, StateInv.NoEmpty w → ∀ a, ¬ accountExistsAndIsEmpty w a :=
+    fun hw a h => (StateInv.NoEmpty.exists_iff hw a).mp h.1 h.2
+  have h := iff_of_false (absent hl child.message.context.recipient)
+    (absent hr child.message.context.recipient)
+  cases x <;> exact h
+
+/-- Entry and execution preserve absence of present empty accounts.
+No relation between the two recipients' codes or account words is required. -/
+theorem settleAgree_of_runs {X : Address → Prop} {other : Frame} {r r' : Frame.Running}
+    {y : Frame.Exit} (hf : StateInv.FrameOk X child) (hf' : StateInv.FrameOk X other)
+    (he : enter child = .run r) (he' : enter other = .run r')
+    (hx : Frame.run r = .ok x) (hy : Frame.run r' = .ok y) :
+    SettleAgree child other.checkpoint.world.state y.state.world.state x := by
+  have exitOk : ∀ {f : Frame} {cr : Frame.Running} {z : Frame.Exit},
+      StateInv.FrameOk X f → enter f = .run cr → Frame.run cr = .ok z →
+      StateInv.NoEmpty z.state.world.state := by
+    intro f cr z h ent run
+    have hi : StateInv.EntryOk X f (enter f) := StateInv.enterWith_inv h f.startState
+    rw [ent] at hi
+    exact (StateInv.Frame.run_inv hi.1 run).1
+  have h := exitOk hf he hx
+  have h' := exitOk hf' he' hy
+  apply settleAgree_of_noEmpty
+  · cases x
+    · exact h'
+    · exact hf'.1
+    · exact hf'.1
+  · cases x
+    · exact h
+    · exact hf.1
+    · exact hf.1
+
+/-- The actual settlement equation, using the two executions instead of
+a nonempty word or a separately published membership bit. -/
+theorem settle_of_runs {X : Address → Prop} {other : Frame} {r r' : Frame.Running}
+    {y : Frame.Exit} (hk : child.message.kind = .call) (O : State)
+    (hf : StateInv.FrameOk X child) (hf' : StateInv.FrameOk X other)
+    (he : enter child = .run r) (he' : enter other = .run r')
+    (hx : Frame.run r = .ok x) (hy : Frame.run r' = .ok y) :
+    Jaune.settle ⟨reMsg O child.message, reState other.checkpoint.world.state child.checkpoint⟩
+        (reExit y.state.world.state x) =
+      (Jaune.settle child x).map (reRes y.state.world.state) :=
+  settle_re hk O _ _ x (settleAgree_of_runs hf hf' he he' hx hy)
+
+#assert_std_axioms settleAgree_of_noEmpty settleAgree_of_runs settle_of_runs
 
 /-- A matching nonempty read at the head of both replay suffixes
 suffices for the whole settlement equation. -/
