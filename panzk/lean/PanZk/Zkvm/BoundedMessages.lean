@@ -264,42 +264,62 @@ theorem whoever_is_away_comes_back {w : Wire} {s : Net L} (r : Reached w s) :
     obtain ⟨t, l, a, b, c⟩ := ih _ (step_good g h) (by show s.certified.length - (s.has + 1) = k; omega)
     exact ⟨t, .more h l, a, b, c⟩
 
-/-- Begin, fetch each indexed slice once, then decode. The result includes
-the assembled bytes even for an empty encoding or a short last part. -/
-theorem a_whole_state_is_enough {w : Wire} {s : Net L} (codec : Codec L) (behind : s.has < s.certified.length) :
-    ∃ t, Steps w (parts w s.certified s.certified.length + 2) s t ∧
-      t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified ∧
-      t.buffer = codec.encode (L.after s.certified) ∧ codec.decode t.buffer = some t.state := by
+/-- The receiver just after i parts. At zero it has only requested the state.
+The message and buffer use the very same indexed slice. -/
+def Net.receiving (s : Net L) (w : Wire) (data : List UInt8) (i : Nat) : Net L :=
   let n := s.certified.length
-  let data := codec.encode (L.after s.certified)
-  have covers : data.length ≤ parts w s.certified n * w.part := by
-    simp only [data, parts, n, Nat.sub_self, List.drop_zero, codec.size]
+  let sent : List (Msg L) := match i with
+    | 0 => [.askPart n 0]
+    | j + 1 => [.askPart n j, .part n j ((data.drop (j * w.part)).take w.part) (levels (parts w s.certified n))]
+  { s with taking := some (n, i), buffer := data.take (i * w.part), sent := sent }
+
+/-- Count a sequence of consecutive transfers followed by one installation. -/
+theorem Steps.through {w : Wire} {k : Nat} {t : Net L} (stage : Nat → Net L)
+    (pieces : ∀ i < k, Step w (stage i) (stage (i + 1))) (last : Step w (stage k) t) :
+    Steps w (k + 1) (stage 0) t := by
+  induction k generalizing stage with
+  | zero => exact .more last (.none _)
+  | succ k ih =>
+    exact .more (pieces 0 (Nat.zero_lt_succ k))
+      (ih (fun i => stage (i + 1)) (fun i hi => pieces (i + 1) (Nat.succ_lt_succ hi)) last)
+
+/-- Begin, fetch each indexed slice once, then decode. The intermediate
+networks expose each response, including the possibly short final part. -/
+theorem a_whole_state_is_enough {w : Wire} {s : Net L} (codec : Codec L) (behind : s.has < s.certified.length) :
+    let data := codec.encode (L.after s.certified)
+    let count := parts w s.certified s.certified.length
+    let stage := s.receiving w data
+    ∃ t, Steps w (count + 2) s t ∧
+      t.certified = s.certified ∧ t.has = s.certified.length ∧ t.state = L.after s.certified ∧
+      t.buffer = data ∧ codec.decode t.buffer = some t.state ∧
+      Step w s (stage 0) ∧ (∀ i < count, Step w (stage i) (stage (i + 1))) ∧
+      (stage count).buffer = data ∧ Step w (stage count) t := by
+  intro data count stage
+  let n := s.certified.length
+  have start : Step w s (stage 0) := by
+    simpa [stage, Net.receiving] using Step.begin (w := w) s n behind (Nat.le_refl _)
+  have pieces : ∀ i < count, Step w (stage i) (stage (i + 1)) := by
+    intro i hi
+    let piece := (data.drop (i * w.part)).take w.part
+    have h := Step.part (w := w) (stage i) n i codec piece rfl hi
+      (by change piece = ((codec.encode (L.after (s.certified.drop (s.certified.length - n)))).drop _).take _
+          simp [n, piece, data])
+    have join : data.take ((i + 1) * w.part) = data.take (i * w.part) ++ piece := by
+      rw [Nat.succ_mul, List.take_add]
+    simpa only [stage, Net.receiving, join, piece, n] using h
+  have full : (stage count).buffer = data := by
+    apply List.take_of_length_le
+    simp only [data, count, parts, Nat.sub_self, List.drop_zero, codec.size]
     have h := (Nat.div_lt_iff_lt_mul w.part_pos).1
       (Nat.lt_succ_self ((L.stateLen (L.after s.certified) + w.part - 1) / w.part))
     rw [Nat.succ_mul] at h
     omega
-  have go : ∀ k i (u : Net L), u.certified = s.certified → u.taking = some (n, i) →
-      u.buffer = data.take (i * w.part) → i + k = parts w s.certified n →
-      ∃ t, Steps w (k + 1) u t ∧ t.certified = s.certified ∧ t.has = n ∧ t.state = L.after s.certified ∧
-        t.buffer = data ∧ codec.decode t.buffer = some t.state := by
-    intro k
-    induction k with
-    | zero =>
-      intro i u c now buf e
-      have full : u.buffer = data := by rw [buf, show i = parts w s.certified n from e, List.take_of_length_le covers]
-      have read : codec.decode u.buffer = some (L.after s.certified) := by rw [full]; exact codec.back _
-      exact ⟨_, .more (.whole u n codec _ (by rw [now, c, ← e]; rfl) (by rw [c]; exact Nat.le_refl _)
-        (by rw [c]; simpa [n, data] using full) read) (.none _), c, rfl, rfl, full, read⟩
-    | succ k ih =>
-      intro i u c now buf e
-      let piece := (data.drop (i * w.part)).take w.part
-      have step := Step.part (w := w) u n i codec piece now (by rw [c]; omega) (by simp [c, n, piece, data])
-      have next : u.buffer ++ piece = data.take ((i + 1) * w.part) := by rw [buf, Nat.succ_mul, List.take_add]
-      obtain ⟨t, l, rest⟩ := ih (i + 1) { u with taking := some (n, i + 1), buffer := u.buffer ++ piece, sent := [.askPart n i, .part n i piece (levels (parts w u.certified n))] } c rfl next (by omega)
-      exact ⟨t, .more step l, rest⟩
-  obtain ⟨t, l, rest⟩ := go (parts w s.certified n) 0
-    { s with taking := some (n, 0), sent := [.askPart n 0], buffer := [] } rfl rfl (by simp) (by omega)
-  exact ⟨t, .more (.begin s n behind (Nat.le_refl _)) l, rest⟩
+  have read : codec.decode (stage count).buffer = some (L.after s.certified) := by
+    rw [full]; exact codec.back _
+  have finish := Step.whole (w := w) (stage count) n codec _ rfl (Nat.le_refl _)
+    (by change (stage count).buffer = codec.encode (L.after (s.certified.drop (s.certified.length - n)))
+        simpa [n, data] using full) read
+  exact ⟨_, .more start (.through stage pieces finish), rfl, rfl, rfl, full, read, start, pieces, full, finish⟩
 
 /-- A ledger to which each batch adds a byte. -/
 def growing : Ledger := ⟨Nat, Unit, 0, fun s _ => s + 1, id, fun _ => 1⟩
@@ -638,6 +658,6 @@ theorem certified_from_the_last_down {Δ St : Type} (name : St → Δ) (before :
 
 end Certificates
 
-#assert_std_axioms tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
+#assert_std_axioms Steps.through tooth_empty_part_refused Replay.value Catches.replay catches_total whoever_jumped_comes_back certified_from_the_last_down every_message_is_short within_the_limit whoever_is_away_comes_back a_whole_state_is_enough a_part_is_of_the_state one_history_one_state
 
 end PanZk.Zkvm.BoundedMessages
