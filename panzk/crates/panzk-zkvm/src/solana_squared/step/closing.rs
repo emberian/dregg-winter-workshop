@@ -50,8 +50,12 @@ pub const ORDERS: &str = "orders";
 /// The proofs of closings, as another proof takes them in: a directory beside those.
 pub const SHAPE: &str = "closing";
 
-/// The counts that a closing's proof is padded to: what checks the proofs is as much as a fold has ([`fold_room`]), which is of two folds or closings, or of four proofs of batches, orders and
-/// markets. With it go a hundred claims, and 64 entries and as many exits of ledgers inside. The table has `2^32` bits.
+/// The lanes for ledgers inside one closing. Their proofs share the verifier with the batch's proof.
+pub const MAX_BELOW: usize = 3;
+
+/// The counts that a closing's proof is padded to. Up to four proofs share the verifier lanes
+/// inherited from [`fold_room`]. Three open proofs fit, four do not. Ledgers inside share 64 entry and 64 exit lanes.
+/// The table has `2^32` bits.
 pub fn room() -> SemTileCounts {
     let mut room = fold_room();
     let most = |x: &mut usize, n: usize| *x = n.max(*x);
@@ -60,7 +64,7 @@ pub fn room() -> SemTileCounts {
     most(&mut room.activations[7], 4_096);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
-    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, 3]);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW]);
     room
 }
 
@@ -224,6 +228,20 @@ fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<Vec<u64>, S
     Ok([&said[..], &taken(heap, &by.shape, &by.proof, &by.key.shapes)?].concat())
 }
 
+/// Every proof puts its whole main block in the arena. Skip prefixes that cannot even hold
+/// those blocks, before building their transcripts. The actual run checks records and all other limits.
+fn below_limit(room: &SemTileCounts, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)]) -> Result<usize, StepError> {
+    let words = |c: &Child| keys.get(c.key).map(Descriptor::block_words).ok_or(StepError::Shape("a proof of no key"));
+    let mut remaining = room.arena_words.saturating_sub(words(batch)?);
+    let mut count = 0;
+    for (_, _, by) in legs.iter().take(MAX_BELOW) {
+        let Some(rest) = remaining.checked_sub(words(&by.span)?) else { break };
+        remaining = rest;
+        count += 1;
+    }
+    Ok(count)
+}
+
 impl ClosingBook {
     pub fn program(&self) -> &SemVmProgram {
         &self.program
@@ -299,7 +317,34 @@ impl ClosingBook {
 
     /// The same run as a child of a fold or of another closing: a transparent proof in the room of closings. It names the claims that are left, and what the batch took in and paid.
     pub fn prove_child(&'static self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>], entropy: [u8; 32]) -> Result<Child, StepError> {
-        let proof = LastWireProof::of(&self.program, self.run(inst, keys, batch, shown)?, FOLD_OPENING, &room(), entropy)?;
+        self.prove_run(batch, shown, self.run(inst, keys, batch, shown)?, entropy)
+    }
+
+    /// Take the longest fitting prefix and return how many legs it closed. Positions are among the claims
+    /// the batch still has. Only an oversized run may be split. A refused proof fails the whole closing.
+    pub fn prove_below(&'static self, inst: &Root, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)], entropy: [u8; 32]) -> Result<(Child, usize), StepError> {
+        let room = room();
+        let count = below_limit(&room, keys, batch, legs)?;
+        let mut shown = vec![Shown::Left; batch.claims.len()];
+        for &(at, claim, by) in &legs[..count] {
+            let slot = shown.get_mut(at).ok_or(StepError::Shape("no such claim"))?;
+            if !matches!(slot, Shown::Left) {
+                return Err(StepError::Shape("the same claim twice"));
+            }
+            *slot = Shown::Below(claim, by);
+        }
+        for n in (1..=count).rev() {
+            let exec = self.run(inst, keys, batch, &shown)?;
+            if SemTileCounts::of(&exec).fits(&room) {
+                return Ok((self.prove_run(batch, &shown, exec, entropy)?, n));
+            }
+            shown[legs[n - 1].0] = Shown::Left;
+        }
+        Err(StepError::Shape("no ledger fits in this closing"))
+    }
+
+    fn prove_run(&'static self, batch: &Child, shown: &[Shown<'_>], exec: SemExecution, entropy: [u8; 32]) -> Result<Child, StepError> {
+        let proof = LastWireProof::of(&self.program, exec, FOLD_OPENING, &room(), entropy)?;
         let (mut claims, mut at) = (Vec::new(), 0);
         for s in shown {
             match s {

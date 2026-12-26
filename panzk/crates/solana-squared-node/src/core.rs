@@ -60,7 +60,7 @@ use panzk_zkvm::solana_squared::samasika::{Header as SlotHeader, SlotProof};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Hash, Offer};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle};
 use panzk_zkvm::solana_squared::step::child::ChildLeg;
-use panzk_zkvm::solana_squared::step::closing::{self, BelowLeg, Shown as Closes};
+use panzk_zkvm::solana_squared::step::closing;
 use panzk_zkvm::solana_squared::step::fold::{self, Told};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
@@ -2525,8 +2525,8 @@ pub(crate) fn folding() -> Result<(), String> {
 /// The room of a proof of a batch that is folded, or of what a ledger inside another did.
 pub(crate) const SPAN_ROOM: &str = fold::ROOMS[1];
 
-/// Prove a batch for a fold or for the ledger above. `inside` has what shows those of its claims that are legs of ledgers inside, by their places: their proofs are taken in, one after another, and what the proof leaves is
-/// the other claims.
+/// Prove a batch for a fold or for the ledger above. Take the proofs in `inside` in order, as many
+/// per closing as fit together. The other claims keep their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, inside: &[(usize, ChildLeg)], gpu: bool) -> Result<fold::Child, String> {
     let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
@@ -2535,13 +2535,25 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, inside: &[(usize, Child
     }
     let keys = tree_keys()?;
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
-    for (n, (at, leg)) in inside.iter().enumerate() {
-        let claim = tape.claims.get(*at).ok_or("no such claim")?;
-        let by: BelowLeg = leg.below(&keys, &tape.inst, claim)?;
-        by.span.holds()?;
-        let shown: Vec<Closes<'_>> = left.iter().map(|i| if i == at { Closes::Below(claim, &by) } else { Closes::Left }).collect();
-        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &shown, seed(n + 1)))?.map_err(why)?;
-        left.retain(|i| i != at);
+    let mut pending = Vec::with_capacity(closing::MAX_BELOW);
+    let mut done = 0;
+    while done < inside.len() {
+        // Keep any overflow ready for the next closing. Decode and verify each proof only once.
+        for (at, leg) in &inside[done + pending.len()..inside.len().min(done + closing::MAX_BELOW)] {
+            let claim = tape.claims.get(*at).ok_or("no such claim")?;
+            let by = leg.below(&keys, &tape.inst, claim)?;
+            by.span.holds()?;
+            pending.push((*at, claim, by));
+        }
+        let legs = pending.iter().map(|(at, claim, by)| {
+            let place = left.binary_search(at).map_err(|_| "the same claim twice")?;
+            Ok((place, *claim, by))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let (next, used) = on_device(gpu, || closing::closing_book().prove_below(&tape.inst, &keys, &span, &legs, seed(done + 1)))?.map_err(why)?;
+        span = next;
+        left.retain(|i| !pending[..used].iter().any(|(at, ..)| at == i));
+        pending.drain(..used);
+        done += used;
     }
     Ok(span)
 }
