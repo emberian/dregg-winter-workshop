@@ -300,6 +300,11 @@ pub enum Commands {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// A network over several machines, on a validator of its own, up and down by one command.
+    Rehearse {
+        #[command(subcommand)]
+        what: crate::rehearse::RehearseCmd,
+    },
     /// Accounts whose verifier can be replaced: certificates for a site, and accounts by hand.
     Agile {
         #[command(subcommand)]
@@ -777,6 +782,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::Rehearse { what } => crate::rehearse::run(what),
         Commands::Agent { what } => crate::agent::run(what),
         Commands::Credentials { what } => crate::credentials::run(what),
         Commands::Seat { what } => crate::seats::run(what),

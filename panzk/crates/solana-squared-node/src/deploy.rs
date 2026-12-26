@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `solana-squared deploy-systemd`: a network's `systemd` user units, and a script that takes them to its hosts by ssh and rsync.
+//! `solana-squared deploy-systemd`: a network's `systemd` user units, and a script that takes them to its hosts by ssh and rsync. [`crate::rehearse`] has the same script start plain
+//! processes that end by themselves ([`Start::Processes`]).
 //!
 //! Everything a rollout needs beside the binary and the keys is written to one directory, and nothing leaves this machine until
 //! somebody runs its `rollout.sh`. Each host gets the secret keys of its own nodes and of no other.
@@ -74,6 +75,77 @@ pub(crate) fn role_config(role: RoleKind, index: u32, bind_addr: String, keys: &
         gpu,
         prover_lamports: PROVER_LAMPORTS,
         ..RoleConfig::bare(role, &bind_addr, wal_dir, network_manifest)
+    }
+}
+
+/// How the hosts run what they are sent.
+#[derive(Clone, Copy, Debug)]
+pub enum Start<'a> {
+    /// `systemd` user units, which come back after a reboot.
+    Systemd,
+    /// Process groups that end by themselves, for a network that is not to stay ([`Control`]).
+    Processes(&'a Processes),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Processes {
+    /// The longest that one runs.
+    pub hours: u32,
+    /// What a process is started under on a host, by its `ssh_host`: a limit of memory. `{gb}` in it is the gigabytes that the node is given.
+    pub under: BTreeMap<String, String>,
+}
+
+impl Processes {
+    pub(crate) fn under(&self, ssh_host: &str, gb: u32) -> String {
+        self.under.get(ssh_host).map(|u| u.replace("{gb}", &gb.to_string())).unwrap_or_default()
+    }
+}
+
+/// Gigabytes that a node may take: a prover that folds takes 8.5 (docs/guide/operating.md, "What machine it takes"), and any other about one.
+pub(crate) fn gigabytes(role: RoleKind) -> u32 {
+    if role == RoleKind::Prover { 12 } else { 4 }
+}
+
+/// A process of a rehearsal on its host: everything of it is in one directory, and `run` there starts and stops it.
+pub(crate) struct Control<'a> {
+    pub dir: &'a str,
+    pub hours: u32,
+    /// As [`Processes::under`] gives it.
+    pub under: String,
+    /// `NAME=value`, in words that mean themselves in a shell.
+    pub env: Vec<String>,
+    /// The command, whose words a shell has read already.
+    pub command: String,
+}
+
+/// The process leads a group of its own, whose number is in `pid`, and nothing is stopped but the group of that number while its leader's command line is of this directory.
+const CONTROL: &str = r#"#!/usr/bin/env bash
+# Written by `solana-squared rehearse`. run start|stop|kill|pause|resume|state
+cd '@DIR@' || exit 1
+ours() { p=$(cat pid 2> /dev/null) && [ "${p:-0}" -gt 1 ] && ps -ww -o args= -p "$p" | grep -qF -- '@DIR@/'; }
+gone() { local i; for i in $(seq "$1"); do kill -0 -- "-$p" 2> /dev/null || return 0; sleep 0.1; done; return 1; }
+case "${1:-}" in
+  start)
+    ours && exit 0
+    if [ -f etc/node.env ]; then set -a; . ./etc/node.env; set +a; fi
+    @ENV@nohup setsid timeout -k 30 @HOURS@h @UNDER@@COMMAND@ >> log 2>&1 < /dev/null &
+    echo $! > pid ;;
+  stop)
+    if ours; then kill -TERM -- "-$p"; kill -CONT -- "-$p"; gone 300 || { kill -KILL -- "-$p"; gone 100; } || { echo "the group $p in @DIR@ does not end" >&2; exit 1; }; fi
+    rm -f pid ;;
+  kill) if ours; then kill -KILL -- "-$p"; gone 100 || exit 1; fi; rm -f pid ;;
+  pause) ours && kill -STOP -- "-$p" ;;
+  resume) ours && kill -CONT -- "-$p" ;;
+  state) if ours; then echo runs; else echo down; fi ;;
+  *) sed -n 2p "$0"; exit 2 ;;
+esac
+"#;
+
+impl Control<'_> {
+    pub(crate) fn script(&self) -> String {
+        let env: String = self.env.iter().map(|e| format!("{e} ")).collect();
+        let under = if self.under.is_empty() { String::new() } else { format!("{} ", self.under) };
+        CONTROL.replace("@HOURS@", &self.hours.to_string()).replace("@ENV@", &env).replace("@UNDER@", &under).replace("@COMMAND@", &self.command).replace("@DIR@", self.dir)
     }
 }
 
@@ -152,7 +224,7 @@ impl ClusterNodeSpec {
 }
 
 /// A word that means itself in a shell, a unit file and a path: letters, digits and `extra`, not beginning with a dash.
-fn plain(what: &str, s: &str, extra: &str) -> Result<(), String> {
+pub(crate) fn plain(what: &str, s: &str, extra: &str) -> Result<(), String> {
     let ok = !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
     if ok { Ok(()) } else { Err(format!("{what} {s:?}: only letters, digits and {extra:?} are allowed there")) }
 }
@@ -309,6 +381,16 @@ WantedBy=default.target
     )
 }
 
+/// The same node as a process that ends by itself.
+fn process(p: &Processes, n: &ClusterNodeSpec, r: &Remote, binary: &str, takes_subcommand: bool) -> String {
+    let dir = &r.dir;
+    let node = if takes_subcommand { " node" } else { "" };
+    let gpu = if n.gpu { " --gpu" } else { "" };
+    let env = vec![format!("{}={dir}/etc/artifacts/rooms", crate::core::ROOMS_DIR), format!("{}={dir}/{READ}/{PROVIDER_KEY}", crate::l1::PROVIDER_KEY_FILE)];
+    let command = format!("{dir}/bin/{binary}{node} --config {dir}/etc/{}.toml{gpu}", n.unit_name);
+    Control { dir, hours: p.hours, under: p.under(&n.ssh_host, gigabytes(n.role)), env, command }.script()
+}
+
 /// A relay has its key, passes streams on to `next` alone, and writes nothing.
 fn relay_unit(m: &ClusterManifest, h: &RelayHost, key: &str, binary: &str, next: &str, from: Option<&str>) -> String {
     let (dir, from) = (h.remote_dir.trim_end_matches('/'), from.map(|k| format!(" --ingress-key {k}")).unwrap_or_default());
@@ -434,6 +516,13 @@ send_key() {
   if [ -n "$KEYS_DIR" ] && [ -f "$from" ]; then rsync -e "$RSH" --checksum "$from" "$1:$2/$3"; fi
 }
 
+# What a node of the same host was sent in this run is copied there, and does not cross the network again: beside <target> <directory of a node's>
+sent_to=""
+beside() {
+  local rest="${sent_to##* $1=}"
+  case "$sent_to" in *" $1="*) echo "--copy-dest=${rest%% *}/$2" ;; esac
+}
+
 # has <target> <remote dir> <unit> <path of a key>
 has() {
   ssh "${SSH_OPTS[@]}" "$1" "test -f '$2/$4'" \
@@ -442,14 +531,15 @@ has() {
 
 # deploy <unit> <target> <remote dir> <url of /ready> <keys, comma separated> <keys that may be absent> <the seed of a first epoch>
 deploy() {
-  local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" seed="$7" unit="solana-squared-$1.service" key sent=""
+  local name="$1" target="$2" dir="$3" ready="$4" needed="$5" optional="$6" seed="$7" unit="@UNIT@" key sent=""
   wanted "$name" || return 0
   echo "== $name on $target"
-  ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/@READ@' '$dir/@OWN@' '$dir/wal' ~/.config/systemd/user"
-  rsync -e "$RSH" --checksum "$BINARY" "$target:$dir/bin/@BINARY_NAME@"
-  rsync -r -e "$RSH" --checksum "$here/network.toml" "$here/artifacts" "$target:$dir/etc/"
+  ssh "${SSH_OPTS[@]}" "$target" "umask 077 && mkdir -p '$dir/bin' '$dir/@READ@' '$dir/@OWN@' '$dir/wal'@UNITS_DIR@"
+  rsync -e "$RSH" --checksum $(beside "$target" bin) "$BINARY" "$target:$dir/bin/@BINARY_NAME@"
+  rsync -r -e "$RSH" --checksum $(beside "$target" etc) "$here/network.toml" "$here/artifacts" "$target:$dir/etc/"
   rsync -e "$RSH" --checksum "$here/configs/$name.toml" "$target:$dir/etc/"
-  if [ -d "$here/slot-keys" ]; then rsync -r -e "$RSH" --checksum "$here/slot-keys" "$target:$dir/etc/"; fi
+  if [ -d "$here/slot-keys" ]; then rsync -r -e "$RSH" --checksum $(beside "$target" etc) "$here/slot-keys" "$target:$dir/etc/"; fi
+  sent_to="$sent_to $target=$dir "
   if [ -n "${SOLANA_SQUARED_L1_RPC_URL:-}" ]; then
     printf 'SOLANA_SQUARED_L1_RPC_URL="%s"\n' "$SOLANA_SQUARED_L1_RPC_URL" | ssh "${SSH_OPTS[@]}" "$target" "umask 077 && cat > '$dir/etc/node.env'"
   fi
@@ -462,12 +552,11 @@ deploy() {
     has "$target" "$dir" "$name" "$seed" || return 1
     sent="$seed"
   fi
-  rsync -e "$RSH" --checksum "$here/units/$unit" "$target:.config/systemd/user/"
+  rsync -e "$RSH" --checksum "$here/units/$unit" "$target:@UNIT_TO@"
   # The directories are the user's alone, so nobody reads a file before this.
   ssh "${SSH_OPTS[@]}" "$target" "chmod 755 '$dir/bin/@BINARY_NAME@' && chmod 600 '$dir'/etc/*.toml && find '$dir/@READ@' '$dir/@OWN@' -type f -exec chmod 600 {} +"
-  # Without lingering a user's services stop when the user logs out.
-  ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'"
-  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 12 '$ready' >/dev/null 2>&1 && exit 0; sleep 1; done; curl -sS --max-time 12 '$ready'; echo; journalctl --user -u '$unit' -n 40 --no-pager; exit 1" \
+  @RESTART@
+  ssh "${SSH_OPTS[@]}" "$target" "for i in \$(seq 1 60); do curl -fsS --max-time 12 '$ready' >/dev/null 2>&1 && exit 0; sleep 1; done; curl -sS --max-time 12 '$ready'; echo; @LOG@; exit 1" \
     || { echo "$name is not ready: $ready" >&2; return 1; }
   echo "   $name is ready"
   if [ -n "$sent" ] && [ -n "$KEYS_DIR" ]; then
@@ -475,7 +564,10 @@ deploy() {
   fi
 }
 
-# deploy_relay <unit> <target> <remote dir> <its key>
+"#;
+
+/// The part of the script for a cluster that has relays.
+const ROLLOUT_RELAYS: &str = r#"# deploy_relay <unit> <target> <remote dir> <its key>
 deploy_relay() {
   local name="$1" target="$2" dir="$3" key="$4" unit="solana-squared-$1.service"
   wanted "$name" || return 0
@@ -505,6 +597,14 @@ fn write(path: PathBuf, text: &str, written: &mut Vec<PathBuf>) -> Result<(), St
 
 /// Check `manifest`, and write its units, configurations and `rollout.sh` into `out_dir`: the files written.
 pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    emit_deployment(manifest, out_dir, Start::Systemd)
+}
+
+/// The same, with nodes that are started as `start` says.
+pub fn emit_deployment(manifest: &ClusterManifest, out_dir: &Path, start: Start<'_>) -> Result<Vec<PathBuf>, String> {
+    if matches!(start, Start::Processes(_)) && manifest.relays.is_some() {
+        return Err("relays are deployed as units alone".into());
+    }
     let mut network = NetworkManifest::load(&manifest.network_manifest)?;
     validate(manifest, &network)?;
     // The nodes' settings are in their files beside the manifest, where `keygen` wrote them.
@@ -579,14 +679,36 @@ pub fn emit_systemd_deployment(manifest: &ClusterManifest, out_dir: &Path) -> Re
     // In a default inside double quotes, so only what a shell reads there is escaped.
     let escaped = |c: char| "\\\"$`}".contains(c).then_some('\\').into_iter().chain([c]);
     let default: String = manifest.binary_path.to_string_lossy().chars().flat_map(escaped).collect();
-    let mut rollout = ROLLOUT.replace("@BINARY_NAME@", binary).replace("@BINARY@", &default).replace("@READ@", READ).replace("@OWN@", OWN).replace("@PROVIDER_KEY@", PROVIDER_KEY);
+    let how = match start {
+        Start::Systemd => [
+            ("@UNIT@", "solana-squared-$1.service"),
+            ("@UNIT_TO@", ".config/systemd/user/"),
+            ("@UNITS_DIR@", " ~/.config/systemd/user"),
+            // Without lingering a user's services stop when the user logs out.
+            ("@RESTART@", r#"ssh "${SSH_OPTS[@]}" "$target" "loginctl enable-linger && systemctl --user daemon-reload && systemctl --user enable '$unit' && systemctl --user restart '$unit'""#),
+            ("@LOG@", "journalctl --user -u '$unit' -n 40 --no-pager"),
+        ],
+        Start::Processes(_) => [
+            ("@UNIT@", "$1.run"),
+            ("@UNIT_TO@", "$dir/run"),
+            ("@UNITS_DIR@", ""),
+            ("@RESTART@", r#"ssh "${SSH_OPTS[@]}" "$target" "chmod 700 '$dir/run' && '$dir/run' stop && '$dir/run' start""#),
+            ("@LOG@", "tail -n 40 '$dir/log'"),
+        ],
+    };
+    let whole = [ROLLOUT, if manifest.relays.is_some() { ROLLOUT_RELAYS } else { "" }].concat();
+    let script = how.into_iter().fold(whole, |s, (from, to)| s.replace(from, to));
+    let mut rollout = script.replace("@BINARY_NAME@", binary).replace("@BINARY@", &default).replace("@READ@", READ).replace("@OWN@", OWN).replace("@PROVIDER_KEY@", PROVIDER_KEY);
     let mut inventory = Vec::new();
     for (n, r) in manifest.nodes.iter().zip(&nodes) {
         let config = out_dir.join(format!("configs/{}.toml", n.unit_name));
         write(config.clone(), &toml::to_string_pretty(&r.config).map_err(|e| e.to_string())?, &mut written)?;
         for_the_owner(&config)?;
-        let unit_file = format!("solana-squared-{}.service", n.unit_name);
-        write(out_dir.join("units").join(&unit_file), &unit(manifest, n, r, binary, takes_subcommand), &mut written)?;
+        let (unit_file, text) = match start {
+            Start::Systemd => (format!("solana-squared-{}.service", n.unit_name), unit(manifest, n, r, binary, takes_subcommand)),
+            Start::Processes(p) => (format!("{}.run", n.unit_name), process(p, n, r, binary, takes_subcommand)),
+        };
+        write(out_dir.join("units").join(&unit_file), &text, &mut written)?;
         let list = |k: &BTreeSet<String>| k.iter().cloned().collect::<Vec<_>>().join(",");
         let local = local_url(n)?;
         let args = [

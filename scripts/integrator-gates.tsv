@@ -571,6 +571,7 @@ samasika-keys	solana-squared-node	lib	-	keystore::	light	-	-
 samasika-finality	dsig-solana-wire	lib	std	finality::	light	-	-
 samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
+ssq-rehearse	solana-squared-node	lib	-	rehearse::	light	-	--nocapture
 watch	solana-squared-node	lib	-	watch::tests	light	-	-
 watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1
 chain-heads	solana-squared-node	lib	-	chain_relayer:: chains:: cohort_feeds::	light	-	-

@@ -17,6 +17,7 @@
 //! * [`child`]: ledgers that settle in this one;
 //! * [`layers`]: a process on which a visitor tries what goes on between ledgers;
 //! * [`doors`]: what the ledger takes a credential for, once each: the faucet, a poll, and a gated pool; [`credentials`]: an issuer for tests;
+//! * [`rehearse`]: a network over several machines on a validator of its own, up and down by one command;
 //! * [`bootstrap`]: a vault opened on a real cluster; [`journey`]: what a user does, checked on a network that runs.
 
 pub mod again;
@@ -67,6 +68,7 @@ pub mod peers;
 pub mod prove;
 pub mod prover_market;
 pub mod purse;
+pub mod rehearse;
 pub mod seats;
 pub mod slots;
 pub mod studio_desk;

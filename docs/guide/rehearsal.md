@@ -1,0 +1,98 @@
+# A rehearsal over several machines
+
+One command makes a network over machines that you have, on a Solana validator of its own, and one takes all of it away again. Nothing goes to a public cluster and nothing costs SOL. It is for finding out how a commit behaves when its nodes are apart, before [a public network](operating.md) is made of it.
+
+It makes the network by the steps of a public one: the vault's programs are deployed, `keygen` makes the keys, `bootstrap` opens the vault, and the script of `deploy-systemd` takes each node to its machine. What differs is how a node is started: as a process that ends by itself after some hours, and not as a service that comes back.
+
+## What you need
+
+* The machine you give the command on has `ssh` and `rsync` to every machine of the plan without a password, to itself too, and `solana-squared` in a release build, in the checkout that it was built in.
+* Every machine is Linux of one kind of processor, and has `rsync`, `curl`, `ps`, `ss`, `setsid` and `timeout`.
+* The machines share a private network, such as a tailnet. Everything listens on it: the nodes' common token goes over it as it is.
+* Their clocks agree to two seconds. A node refuses what a peer signed a minute away from its own clock.
+* One of them has the Solana tools 4.5.0.
+
+## The plan
+
+```toml
+name = "two"
+hours = 4                  # no process of it lives longer, whatever happens to the command
+base_port = 26000          # this port and the 265 after it, on every machine
+
+[solana]
+machine = "one"
+tools = "/opt/agave/bin"                # solana-test-validator and solana, there
+features_off = "mainnet-lacks.txt"      # features that it is to lack, one a line
+verifier = "dsig_solana_sbf.so"
+vault = "solana_squared_sbf.so"         # without it, the program that Lean writes
+
+[[machine]]
+name = "one"
+ssh = "me@localhost"
+addr = "100.64.0.1"        # on the private network
+dir = "/srv/rehearsals"    # a directory that is there; the rehearsal makes one in it
+under = "systemd-run --user --scope --quiet -p MemoryMax={gb}G"
+threads = 4
+runs = ["sequencer", "committee-0..1", "light-client", "front", "faucet", "explorer"]
+
+[[machine]]
+name = "two"
+ssh = "me@two"
+addr = "100.64.0.2"
+dir = "/srv/rehearsals"
+runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prover-0"]
+```
+
+| Key | Default | |
+|---|---|---|
+| `kind` | `one-sequencer` | Or `samasika`, with `producers = [30, 25, 25, 20]`: their stakes. They run as `sequencer`, `producer-1` and so on, each beside its `committee-<i>` |
+| `settled_by` | `proof` | Or `committee` |
+| `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |
+| `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
+| `fault_bound` | the most that a third allows | Members that may be corrupt |
+| `gather_ms` | as `keygen` has it | Of the sequencer |
+| `purse` | 50 batches, then one in four minutes | What the sequencer [settles for nothing](operating.md#settings-of-the-sequencer): `{ burst = 100000, every_ms = 1000, settle_lamports = 1750000 }` for a network that is to be used hard. With the default people soon wait for minutes, as on a public one |
+| `page` | none | The built web app, for the front |
+| `out` | beside the plan, by its name | Where the keys are while the network is there, and the results stay |
+| `under`, `threads`, `disk_gb` of a machine | none, all, 40 | What each process is started under, where `{gb}` is 12 for a prover, 16 for the validator, 4 for other nodes and less for what is beside them; threads of each node; and the free disk below which nothing is started |
+
+Files are named from the plan's own directory.
+
+## Up and down
+
+```sh
+solana-squared rehearse up --plan rehearsal.toml
+solana-squared rehearse down --plan rehearsal.toml
+```
+
+`up` looks at every machine before it starts anything, and refuses one with too little disk, a clock that is off, a port that is taken or a rehearsal that is still there. It is done when every node is ready and every machine has reached every node by its address. It prints the manifest, which `status`, `journey`, `follow` and the other commands take, and the address of the front.
+
+`down` stops each process by the number that it was started under, keeps the logs, and removes the directories. It needs the plan alone, so it works after an `up` that failed anywhere, and a second time. A process whose number was lost is named and left, and its directory with it.
+
+All that a machine has is in `<dir>/<name>`, with a directory for each process. `run` there stops and starts that one: `run stop`, `run start`, `run kill`, `run pause`, `run resume`, `run state`.
+
+## Used, broken and ended
+
+```sh
+solana-squared rehearse run --plan rehearsal.toml --minutes 30 --people 4 --seed 7 --to-the-end
+```
+
+This makes the network, has it used, breaks it and takes it down, whatever happens on the way. It fails when anything went wrong, and says what and in which file to read of it.
+
+* **People** come by the front, each with keys and an address of their own, so that the front's limits hold for each of them as for visitors. Each goes the way of `journey`. When one has finished the next one comes.
+* **Faults** come from the seed: the same number gives the same ones, and `--calm` none. A node is killed and starts again within seconds, or when the others are some batches past it. The light client, the watchtower or a follower starts with nothing on its disk. Whoever makes the batches is away for up to a minute. Every node of a machine without Solana and the front stands still, as if it were cut off. Requests to Solana take up to 0.6 seconds longer. A member or a producer never starts without its log: it could sign twice.
+* **The checker** is [`watch`](monitoring.md), which is told who is down on purpose and nothing else. `--within` is the number of Solana's slots in which what is owed has to come, where the vault's lease is longer.
+* **`--to-the-end`** stops everything of the operator's for good. The slots of the lease and of `wind_slots` pass, by a restart of the validator in a later slot. A stranger freezes the vault, an entry that no batch took goes back, and everybody who was there leaves with what `follower-0` kept. What then left the vault has to be what they had, to the lamport.
+
+`rehearse use`, with the same options, does all of this to a network that `up` made and leaves it there. A network that was ended is of no more use.
+
+## Results
+
+`<out>/results/<time>/` stays after `down`, with a directory `use-<n>` in it for each time that the network was used:
+
+| File | |
+|---|---|
+| `result.json` | The build, the seed, batches, people, each fault and how long until the node was ready, the end, and all that went wrong |
+| `steps.jsonl` | What the machines were like before, and how long each step took |
+| `faults.json`, `watch.json`, `watch.control` | What was to be broken, what the checker found, and what it was told |
+| `logs-<machine>.tar.gz`, `rollout-<machine>.log`, `people/` | The logs, at most 20 MB of each process |

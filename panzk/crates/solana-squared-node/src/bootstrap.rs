@@ -44,6 +44,12 @@ fn fund(l1: &SolanaRpcL1Client, funder: &Keypair, to: &Pubkey, lamports: u64) ->
     Ok(lacks)
 }
 
+/// Bring `to` up to `lamports` from the key in `funder`, on the L1 of a network.
+pub(crate) fn pay(network: &Path, funder: &Path, to: &[u8; 32], lamports: u64) -> Result<u64, String> {
+    let l1 = SolanaRpcL1Client::from_manifest(&NetworkManifest::load(network)?, Some(funder), None)?;
+    fund(&l1, &load_solana_keypair(funder)?, &Pubkey::new_from_array(*to), lamports)
+}
+
 /// Make the manifest's test token, unless it is there: its supply the operator's, and nobody can make more.
 fn make_token(l1: &SolanaRpcL1Client, m: &NetworkManifest, keys: &Path, authority: &Keypair) -> Result<(), String> {
     let mint = Pubkey::new_from_array(m.dregg_mint()?);

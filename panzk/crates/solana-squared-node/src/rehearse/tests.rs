@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::*;
+use crate::config::NetworkManifest;
+
+const PLAN: &str = r#"
+name = "two"
+hours = 1
+base_port = 26000
+
+[solana]
+machine = "a"
+tools = "/opt/agave/bin"
+verifier = "verifier.so"
+
+[[machine]]
+name = "a"
+ssh = "me@a"
+addr = "100.64.0.1"
+dir = "/srv/lanes/x/"
+under = "env SWARM_MEM_MAX={gb}G swarm-build"
+threads = 4
+runs = ["sequencer", "committee-0..1", "prover-0", "front", "faucet"]
+
+[[machine]]
+name = "b"
+ssh = "you@b"
+addr = "100.64.0.2"
+dir = "/srv/lanes/x"
+runs = ["committee-2..3", "watchtower", "light-client"]
+"#;
+
+fn plan(dir: &Path, text: &str) -> Result<Plan, String> {
+    let path = dir.join("rehearsal.toml");
+    fs::write(&path, text).unwrap();
+    Plan::load(&path)
+}
+
+#[test]
+fn a_plan_says_where_everything_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = plan(dir.path(), PLAN).unwrap();
+    assert_eq!(p.machines[0].runs, ["sequencer", "committee-0", "committee-1", "prover-0", "front", "faucet"]);
+    assert_eq!((p.on("committee-3").unwrap().name.as_str(), p.of("committee-"), p.of("prover-")), ("b", 4, 1));
+    assert_eq!(p.root(&p.machines[0]), "/srv/lanes/x/two");
+    assert_eq!(p.solana_url().unwrap(), "http://100.64.0.1:26203");
+    assert_eq!(p.processes().under("a", 12), "env SWARM_MEM_MAX=12G swarm-build");
+    assert_eq!(p.processes().under("b", 12), "");
+    assert!(p.out().ends_with("two") && p.solana.verifier.is_absolute());
+    for (from, to, why) in [
+        ("committee-2..3", "committee-1..3", "committee-1 runs twice"),
+        ("committee-2..3", "committee-3..2", "a range is written"),
+        ("\"you@b\"", "\"you@b; true\"", "ssh"),
+        ("\"you@b\"", "\"-oProxyCommand=x@b\"", "ssh"),
+        ("dir = \"/srv/lanes/x\"", "dir = \"/\"", "dir"),
+        ("dir = \"/srv/lanes/x\"", "dir = \"/srv/../x\"", "absolute directory"),
+        ("name = \"two\"", "name = \"..\"", "begins with a dot"),
+        ("machine = \"a\"", "machine = \"c\"", "no machine \"c\""),
+        ("\"prover-0\", ", "", "nobody proves"),
+        ("hours = 1", "hours = 1\nproducers = [3, 2]", "of kind samasika"),
+        ("hours = 1", "hours = 0", "hours"),
+    ] {
+        assert!(PLAN.contains(from));
+        let e = plan(dir.path(), &PLAN.replacen(from, to, 1)).unwrap_err();
+        assert!(e.contains(why), "{to}: {e}");
+    }
+}
+
+/// `keygen`'s network is all on one machine. Afterwards every node is where the plan has it, others are told that address, and its host starts it as a process that ends by itself.
+#[test]
+fn a_network_is_spread_over_the_machines_of_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = plan(dir.path(), &PLAN.replace("hours = 1", "hours = 3\nsettled_by = \"committee\"\ngather_ms = 700")).unwrap();
+    let o = KeygenOptions { max_seqs: 2, first_epoch: None, max_rounds: 1, tickets: 0, ..p.keygen(&p.out().join("net"), &Programs { vault: [1; 32], verifier: [2; 32] }).unwrap() };
+    let made = generate_cluster_configs(&o).unwrap();
+    let c = cluster(&p, &made.cluster).unwrap();
+    let out = p.out().join("rollout");
+    emit_deployment(&c, &out, Start::Processes(&p.processes())).unwrap();
+    let m = NetworkManifest::load(out.join("network.toml")).unwrap();
+    assert_eq!((m.sequencer_url.as_str(), m.light_client_url.as_str(), m.l1_rpc_url.as_str()), ("http://100.64.0.1:26001", "http://100.64.0.2:26002", "http://100.64.0.1:26203"));
+    assert_eq!(m.members.iter().map(|m| m.endpoint.as_str()).collect::<Vec<_>>(), ["http://100.64.0.1:26010", "http://100.64.0.1:26011", "http://100.64.0.2:26012", "http://100.64.0.2:26013"]);
+    assert!(!toml::to_string(&m).unwrap().contains("127.0.0.1"), "somebody is told of an address that is only this machine's");
+    let s = RoleConfig::load(out.join("configs/sequencer.toml")).unwrap();
+    assert_eq!((s.bind_addr.as_str(), s.threads, s.gather_ms), ("100.64.0.1:26001", Some(4), 700));
+    assert!(s.purse.is_some(), "Solana is not this machine's own");
+    let run = fs::read_to_string(out.join("units/prover-0.run")).unwrap();
+    assert!(run.contains("timeout -k 30 3h env SWARM_MEM_MAX=12G swarm-build /srv/lanes/x/two/prover-0/bin/") && !run.contains('@'), "{run}");
+    let rollout = fs::read_to_string(out.join("rollout.sh")).unwrap();
+    assert!(!rollout.contains("systemctl") && !rollout.contains("journalctl") && rollout.contains("'you@b'"), "{rollout}");
+    for f in ["rollout.sh", "units/sequencer.run", "units/committee-3.run"] {
+        assert!(Command::new("bash").arg("-n").arg(out.join(f)).status().unwrap().success(), "{f}");
+    }
+    // A node that the plan forgot, and one that the network has not.
+    let e = cluster(&plan(dir.path(), &PLAN.replace("\"watchtower\"", "\"watchman\"")).unwrap(), &made.cluster).unwrap_err();
+    assert!(e.contains("No machine runs [watchtower]") && e.contains("no [watchman]"), "{e}");
+}
+
+/// What the file of the milliseconds says holds from the next request on, on a connection that is open too.
+#[test]
+fn a_request_to_a_solana_far_away_takes_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let ms = dir.path().join("ms");
+    let of = || TcpListener::bind("127.0.0.1:0").unwrap();
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+    let (solana, near) = (of(), of());
+    let (at, to) = (near.local_addr().unwrap(), solana.local_addr().unwrap().to_string());
+    std::thread::spawn(move || {
+        for mut s in solana.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut b = [0; 4];
+                while s.read_exact(&mut b).is_ok() {
+                    s.write_all(&b).unwrap();
+                }
+            });
+        }
+    });
+    let file = ms.clone();
+    std::thread::spawn(move || far::serve(&near, &to, &file));
+    let mut s = TcpStream::connect(at).unwrap();
+    let mut ask = || {
+        let (t, mut b) = (Instant::now(), [0; 4]);
+        s.write_all(b"ping").and_then(|()| s.read_exact(&mut b)).map(|()| t.elapsed())
+    };
+    ask().unwrap();
+    fs::write(&ms, "300\n").unwrap();
+    assert!((0..2).all(|_| ask().unwrap() >= Duration::from_millis(300)));
+    fs::write(&ms, "cut\n").unwrap();
+    assert!(ask().is_err());
+}
+
+#[cfg(target_os = "linux")]
+mod on_linux {
+    use super::*;
+
+    fn bash(script: &str) -> (bool, String) {
+        let mut c = Command::new("bash").arg("-s").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(read_whole(script).as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().into())
+    }
+
+    struct Host {
+        _dir: tempfile::TempDir,
+        p: Plan,
+        root: String,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().to_str().unwrap();
+            let p = plan(dir.path(), &PLAN.replace("dir = \"/srv/lanes/x/\"", &format!("dir = \"{at}/host\""))).unwrap();
+            let root = p.root(&p.machines[0]);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(format!("{root}/{MARK}"), "two\n").unwrap();
+            Host { _dir: dir, p, root }
+        }
+
+        /// A process with a child of its own, both of which do not mind being asked to end if `deaf`.
+        fn start(&self, name: &str, deaf: bool) -> i32 {
+            let dir = format!("{}/{name}", self.root);
+            fs::create_dir_all(&dir).unwrap();
+            let program = format!("{dir}/program");
+            fs::write(&program, format!("#!/usr/bin/env bash\n{}\nsleep 300 & while :; do sleep 0.1; done\n", if deaf { "trap '' TERM" } else { "" })).unwrap();
+            let run = format!("{dir}/run");
+            fs::write(&run, Control { dir: &dir, hours: 1, under: String::new(), env: vec!["A=b".into()], command: format!("bash {program}") }.script()).unwrap();
+            assert_eq!(bash(&format!("chmod 700 '{run}'; '{run}' start; '{run}' start")), (true, String::new()));
+            let pid = fs::read_to_string(format!("{dir}/pid")).unwrap().trim().parse().unwrap();
+            assert_eq!(self.run(name, "state"), "runs");
+            pid
+        }
+
+        fn run(&self, name: &str, what: &str) -> String {
+            let (ok, said) = bash(&format!("'{}/{name}/run' {what}", self.root));
+            assert!(ok, "{said}");
+            said
+        }
+    }
+
+    /// Whether anybody is left in the group.
+    fn there(group: i32) -> bool {
+        // SAFETY: a plain system call that sends nothing.
+        unsafe { libc::kill(-group, 0) == 0 }
+    }
+
+    #[test]
+    fn a_process_ends_with_its_children() {
+        let h = Host::new();
+        let a = h.start("a", false);
+        assert_eq!(h.run("a", "pause"), "");
+        assert_eq!(h.run("a", "stop"), "", "one that is paused too");
+        assert!(!there(a) && h.run("a", "state") == "down" && h.run("a", "stop").is_empty());
+        let b = h.start("a", false);
+        h.run("a", "kill");
+        assert!(!there(b));
+        // The number is somebody else's by now.
+        let mut other = Command::new("sleep").arg("300").spawn().unwrap();
+        fs::write(format!("{}/a/pid", h.root), other.id().to_string()).unwrap();
+        assert_eq!(h.run("a", "stop"), "");
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// What is there after an `up` that failed anywhere: a process that runs, one that ended, a directory in which nothing was started, and one that runs and whose number was lost.
+    #[test]
+    fn a_machine_has_nothing_left_or_is_said_to() {
+        let h = Host::new();
+        let m = &h.p.machines[0];
+        let ends = || bash(&(found(&h.p, m) + "bad=0; for r in \"$d\"/*/run; do [ ! -x \"$r\" ] || \"$r\" stop || bad=1; done; return $bad"));
+        let removes = || bash(&removal(&h.p, m));
+        let (a, b, lost) = (h.start("a", false), h.start("b", false), h.start("lost", false));
+        h.run("b", "kill");
+        fs::create_dir_all(format!("{}/empty", h.root)).unwrap();
+        fs::remove_file(format!("{}/lost/pid", h.root)).unwrap();
+        assert!(ends().0 && !there(a) && !there(b) && there(lost));
+        let (ok, said) = removes();
+        assert!(!ok && said.contains(&format!("{lost} ")) && said.contains("nothing was removed") && Path::new(&h.root).exists(), "{said}");
+        // SAFETY: a plain system call, of a group that this test made.
+        unsafe { libc::kill(-lost, libc::SIGKILL) };
+        until("its end", Duration::from_secs(10), || if there(lost) { Err(String::new()) } else { Ok(()) }).unwrap();
+        assert_eq!(removes(), (true, String::new()));
+        assert!(!Path::new(&h.root).exists() && ends().0 && removes().0, "and again");
+        // Another's directory of the same name.
+        fs::create_dir_all(&h.root).unwrap();
+        assert!(!ends().0 && !removes().0 && Path::new(&h.root).exists());
+    }
+}
+
+/// The same seed breaks the same things, another others, and nobody who has signed is made to forget it.
+#[test]
+fn faults_are_those_of_their_seed() {
+    use run::{Fault, faults};
+    let dir = tempfile::tempdir().unwrap();
+    let p = plan(dir.path(), &PLAN.replace("\"light-client\"]", "\"light-client\", \"follower-0\", \"outside-prover-0\"]")).unwrap();
+    let all: Vec<_> = (0..40).flat_map(|seed| faults(&p, seed, 30)).map(|f| f.1).collect();
+    assert_eq!(faults(&p, 7, 30), faults(&p, 7, 30));
+    assert_ne!(faults(&p, 7, 30), faults(&p, 8, 30));
+    let (mut kinds, mut blank) = (BTreeSet::new(), BTreeSet::new());
+    for f in &all {
+        kinds.insert(serde_json::to_value(f).unwrap().as_object().unwrap().keys().next().unwrap().clone());
+        match f {
+            Fault::Blank { node } => assert!(blank.insert(node.as_str()) || !blank.is_empty()),
+            // Solana and the front are on the other.
+            Fault::Cut { machine, .. } => assert_eq!(machine, "b"),
+            Fault::Away { node, .. } | Fault::Behind { node, .. } => assert!(node != "front" && node != "faucet" && !node.starts_with("outside")),
+            Fault::Far { ms, .. } => assert!((100..=600).contains(ms)),
+        }
+    }
+    assert_eq!((kinds.len(), blank), (5, BTreeSet::from(["follower-0", "light-client", "watchtower"])));
+}
+
+/// The front is told who asks by the door alone: what a visitor writes there itself is taken out.
+#[test]
+fn a_door_says_whose_it_is() {
+    use std::io::Read as _;
+    let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = front.local_addr().unwrap().to_string();
+    let heard = std::thread::spawn(move || {
+        let (mut s, _) = front.accept().unwrap();
+        let (mut all, mut some) = (Vec::new(), [0; 1024]);
+        while !all.ends_with(b"body") {
+            let n = s.read(&mut some).unwrap();
+            all.extend_from_slice(&some[..n]);
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        String::from_utf8(all).unwrap()
+    });
+    let door = run::door::Door::open(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), &to, std::net::Ipv4Addr::new(10, 1, 2, 3)).unwrap();
+    let said = ureq::post(&format!("http://{}/node/submit", door.at)).set("X-Forwarded-For", "8.8.8.8").send_string("body").unwrap().into_string().unwrap();
+    let heard = heard.join().unwrap();
+    assert!(said == "{}" && heard.starts_with("POST /node/submit HTTP/1.1\r\n"), "{heard}");
+    assert!(heard.contains("X-Forwarded-For: 10.1.2.3\r\n") && !heard.contains("8.8.8.8") && heard.ends_with("\r\n\r\nbody"), "{heard}");
+}
