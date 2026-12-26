@@ -1550,6 +1550,38 @@ theorem forced_registration_uncensorable_within_window :
         simp only [List.nil_append, directorySteps, hOne]
       · exact .inr ⟨r, directorySteps_preserve_refusalReceipts _ hSteps r hr, h1, h2, h3⟩
 
+#assert_std_axioms maxKey400_pos
+#assert_std_axioms NameMode.toByte_inj
+#assert_std_axioms nameTarget_inj
+#assert_std_axioms chainInBounds_bounds
+#assert_std_axioms chainInBounds_nodup
+#assert_std_axioms gapsFrom_validBounds
+#assert_std_axioms gapsFrom_pairwiseDisjoint
+#assert_std_axioms gapsFrom_lo_iff
+#assert_std_axioms gapsFrom_covers
+#assert_std_axioms gapsOfKeys_partitions
+#assert_std_axioms mem_insertSortedKey
+#assert_std_axioms insertSortedKey_chain
+#assert_std_axioms mem_removeSortedKeys
+#assert_std_axioms removeSortedKeys_chain
+#assert_std_axioms bitVec256ToLeBytes_length
+#assert_std_axioms dirStatePreimage_inj
+#assert_std_axioms directoryGenesis_inv
+#assert_std_axioms DirInv.partitionsDomain
+#assert_std_axioms findDirEntry?_some
+#assert_std_axioms findDirEntry?_none
+#assert_std_axioms map_nameKey_replaceDirEntry
+#assert_std_axioms mem_replaceDirEntry
+#assert_std_axioms mem_updateWheelEntry
+#assert_std_axioms classifyRegistrationRefusal_none
+#assert_std_axioms insertValidatedRegistration_preserves_inv
+#assert_std_axioms eq_of_nameKey
+#assert_std_axioms advanceClockWheel_preserves_non_globalHandle
+#assert_std_axioms unauthorized_updateOrRotate_refused
+#assert_std_axioms directoryStep_preserves_refusalReceipts
+#assert_std_axioms directoryStep_preserves_forceWindow
+#assert_std_axioms directoryStep_settled_or_still_queued
+#assert_std_axioms directorySteps_preserve_refusalReceipts
 #assert_std_axioms directoryStep_preserves_inv
 #assert_std_axioms forcedQueueHead_binds
 #assert_std_axioms lastProof_universal_kt_auditor_no_split_view

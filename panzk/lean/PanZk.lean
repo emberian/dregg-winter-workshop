@@ -496,6 +496,7 @@ import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.DoubleSealWatchtowerSound
 import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredPayWord
+import PanZk.Zkvm.ObliviousDirectoryAccount
 import PanZk.Bushel.PqQuorumWalletBook
 import PanZk.Bushel.PqQuorumWalletMove
 import PanZk.Bushel.SilentPreOnboarding
