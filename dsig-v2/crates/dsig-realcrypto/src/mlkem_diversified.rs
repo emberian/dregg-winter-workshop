@@ -14,10 +14,10 @@
 //! `t_hat_d || rho_d` is an ordinary ML-KEM-1024 encapsulation key. A payer runs K-PKE.Encrypt on
 //! it with coins `G(m || H(address))` and appends `d` masked by `SHAKE256(label || m)`: 1,568 + 16 =
 //! 1,584 bytes. The wallet decrypts with `s_hat` alone, whatever the address, unmasks the index,
-//! drops it unless its last eight bytes are the wallet's tag of the first eight (a foreign
-//! ciphertext fails this with probability `1 - 2^-64`, so a scan pays one decryption per foreign
-//! record), rebuilds that one address and re-encrypts (Fujisaki–Okamoto) with a full-length
-//! constant-time comparison.
+//! rebuilds that candidate address and re-encrypts (Fujisaki–Okamoto), accepting only when both the
+//! 64-bit index tag (`valid_index`) and the full-length constant-time ciphertext comparison hold
+//! (without branching on `valid_index` before FO re-encryption, so public `d` in `Address` cannot
+//! induce a chosen-ciphertext plaintext-checking timing oracle).
 //!
 //! Lean: `encaps`, `decaps`, `validIndex`, `address`; `decaps_sound` (an accepted ciphertext is
 //! the honest encapsulation to the recovered address), `decaps_rejects_foreign`, `decaps_complete`,
@@ -26,7 +26,7 @@
 #![forbid(unsafe_code)]
 
 use dsig_field::keccak::{sha3_256, sha3_512_parts, shake256_parts, turboshake256};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
 use crate::mlkem::{
@@ -157,9 +157,13 @@ impl Wallet {
         d
     }
 
+    fn valid_index_choice(&self, d: &[u8; INDEX_BYTES]) -> Choice {
+        self.tag_of(&d[..8]).ct_eq(&d[8..])
+    }
+
     /// Lean `validIndex`: the last eight bytes are the tag of the first eight.
     pub fn valid_index(&self, d: &[u8; INDEX_BYTES]) -> bool {
-        bool::from(self.tag_of(&d[..8]).ct_eq(&d[8..]))
+        bool::from(self.valid_index_choice(d))
     }
 
     /// Lean `guardOf`: the diversified guardian root `g_d`, the spend witness beside `sk`.
@@ -188,7 +192,9 @@ impl Wallet {
     }
 
     /// Lean `decaps`: `Some((d, K))` for a payment to one of this wallet's addresses, `None`
-    /// otherwise.
+    /// otherwise. Evaluates index-tag authentication and Fujisaki–Okamoto re-encryption
+    /// conjunctively without an early return on `valid_index`, eliminating pre-FO timing side
+    /// channels on public diversified indices.
     pub fn decapsulate(&self, ct: &[u8; CT_BYTES]) -> Option<([u8; INDEX_BYTES], [u8; 32])> {
         let mut m = [0u8; 32];
         kpke_decrypt::<K, DU, DV>(&self.s_hat, &ct[..KPKE_CT_BYTES], &mut m);
@@ -197,10 +203,7 @@ impl Wallet {
         for (o, (&t, &x)) in d.iter_mut().zip(ct[KPKE_CT_BYTES..].iter().zip(mask.iter())) {
             *o = t ^ x;
         }
-        if !self.valid_index(&d) {
-            m.zeroize();
-            return None;
-        }
+        let tag_ok = self.valid_index_choice(&d);
         // Lean `encaps` at the rebuilt address, reusing its expanded matrix.
         let (addr, a, t) = self.address_expanded(&d);
         let h = sha3_256(&addr.0);
@@ -211,13 +214,14 @@ impl Wallet {
             *o = di ^ x;
         }
         m.zeroize();
-        let ok = ct_eq_full(&ct2, ct);
+        let ok = tag_ok & ct_eq_full(&ct2, ct);
         let mut key = [0u8; 32];
         key.copy_from_slice(&kr[..32]);
         kr.zeroize();
         if bool::from(ok) {
             Some((d, key))
         } else {
+            d.zeroize();
             key.zeroize();
             None
         }
@@ -303,6 +307,38 @@ mod tests {
             ct[KPKE_CT_BYTES + i] = d2[i] ^ mask[i];
         }
         assert_eq!(w.decapsulate(&ct), None);
+    }
+
+    #[test]
+    fn invalid_index_and_cca_boundary_probes_execute_fo_and_reject() {
+        let w = wallet(9);
+        // 1. Even if an unauthenticated index `d_bad` is used to build a matching K-PKE
+        //    encapsulation (so FO `ct_eq_full` matches!), `valid_index_choice` rejects it.
+        let mut d_bad = w.index(&7u64.to_le_bytes());
+        d_bad[INDEX_BYTES - 1] ^= 0x01;
+        assert!(!w.valid_index(&d_bad));
+        let addr_bad = w.address(&d_bad);
+        let (_, ct_bad_tag) = encapsulate(&addr_bad, &[0x33u8; 32]).unwrap();
+        assert_eq!(w.decapsulate(&ct_bad_tag), None);
+
+        // 2. Targeted CCA probe binding a known public `d* = addr.index()` to a malformed K-PKE
+        //    body (both matching-plaintext small perturbation and non-matching perturbation) runs
+        //    the same conjunctive FO path and returns `None`.
+        let d_good = w.index(&8u64.to_le_bytes());
+        let addr_good = w.address(&d_good);
+        let m_star = [0x5Cu8; 32];
+        let (_, mut ct_probe) = encapsulate(&addr_good, &m_star).unwrap();
+        ct_probe[0] ^= 0x01;
+        assert_eq!(w.decapsulate(&ct_probe), None);
+        let mut ct_wrong_m = ct_probe;
+        for b in &mut ct_wrong_m[KPKE_CT_BYTES - 64..KPKE_CT_BYTES] {
+            *b ^= 0xFF;
+        }
+        let mask_star = mask_of(&m_star);
+        for i in 0..INDEX_BYTES {
+            ct_wrong_m[KPKE_CT_BYTES + i] = d_good[i] ^ mask_star[i];
+        }
+        assert_eq!(w.decapsulate(&ct_wrong_m), None);
     }
 
     #[test]
