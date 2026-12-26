@@ -120,6 +120,45 @@ theorem sealed_opens_iff_locked_by {shown : Nat → Nat → Prop} (hS : ReleaseR
   ⟨opened_was_locked_by hS hC lo, fun ⟨v, hv, hj⟩ =>
     honest_shares_open_by hC hi fun i m hc => duty i m v ρ j hc (learns v hv i m hc) hj⟩
 
+/-- A member answers from the batches whose certificates it accepted. Multiple
+deliveries of a certificate still give one share per seat. The members off
+the rules can answer independently for each ticket. -/
+def replies (corrupt : Nat → Bool) (other : Shares) (received : Nat → List Nat)
+    (holds : Nat → Nat → Nat → Bool) : Shares := fun ρ j i =>
+  if corrupt i then other ρ j i else (received i).any fun v => holds v ρ j
+
+theorem replies_duty (l : List Nat) (corrupt : Nat → Bool) (other : Shares) (received : Nat → List Nat)
+    (holds : Nat → Nat → Nat → Bool) :
+    ReleaseDutyOf l corrupt (fun i v => v ∈ received i) holds (replies corrupt other received holds) := by
+  intro i _ v ρ j hc seen has
+  simp only [replies, hc, Bool.false_eq_true, ↓reduceIte, List.any_eq_true]
+  exact ⟨v, seen, has⟩
+
+/-- Only the authenticity and eventual delivery of the certificates remain
+for the network to supply. The release rule and duty follow from the reply. -/
+theorem replies_open_iff (other : Shares) (received : Nat → List Nat)
+    (sound : ∀ i, corrupt i = false → ∀ v ∈ received i, locked v)
+    (learns : ∀ v, locked v → ∀ i, i ∈ l → corrupt i = false → v ∈ received i)
+    (hC : weight w l corrupt ≤ F) (lo : F < T) (hi : T + F ≤ weight w l (fun _ => true)) :
+    OpensBy w l T (replies corrupt other received holds) ρ j ↔ ∃ v, locked v ∧ holds v ρ j = true := by
+  apply sealed_opens_iff_locked_by _ (replies_duty l corrupt other received holds) learns hC lo hi
+  intro i r k hc hs
+  simp only [replies, hc, Bool.false_eq_true, ↓reduceIte, List.any_eq_true] at hs
+  obtain ⟨v, hv, has⟩ := hs
+  exact ⟨v, sound i hc v hv, has⟩
+
+/-- Repeated delivery to one of three seats does not add its weight twice.
+The second seat reaches the threshold, for the named ticket only. -/
+#tooth tooth_repeated_lock_is_one_reply :
+    let r := replies (fun i => i == 2) (fun _ _ _ => false)
+    let h := fun (v ρ j : Nat) => decide (v = 7 ∧ ρ = 3 ∧ j = 5)
+    let opens := fun seen => OpensBy (fun _ => 1) [0, 1, 2] 2 (r seen h) 3
+    ¬ opens (fun i => if i = 0 then [7, 7] else []) 5 ∧
+      opens (fun _ => [7]) 5 ∧ ¬ opens (fun _ => [7]) 6 := by
+  decide
+
+#assert_std_axioms replies_duty replies_open_iff tooth_repeated_lock_is_one_reply
+
 /-- **Silence**: when all but `D` act and `D` does not, `T` is reached exactly if the others have it. -/
 theorem reached_iff_silent_by {s D : Nat → Bool} (h : ∀ i, i ∈ l → s i = !D i) :
     T ≤ weight w l s ↔ T + weight w l D ≤ weight w l (fun _ => true) := by
