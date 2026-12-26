@@ -80,7 +80,8 @@ fn stacked_padded_words(inputs: &[State], outputs: &[State], pad: State, total: 
     use crate::layout::WORDS_PER_STATE;
     let half = WORDS_PER_STATE * total;
     let mut out = vec![0u64; 2 * half];
-    par::for_each_chunk_mut(&mut out, WORDS_PER_STATE * 256, |off, chunk| {
+    // Whole states to a task: a chunk cut inside a state would leave that state zero.
+    par::for_each_aligned_chunk_mut(&mut out, WORDS_PER_STATE, 256, |off, chunk| {
         for (k, state) in chunk.chunks_exact_mut(WORDS_PER_STATE).enumerate() {
             let i = off / WORDS_PER_STATE + k;
             let src = if i < total { inputs.get(i) } else { Some(outputs.get(i - total).unwrap_or(&pad)) };
