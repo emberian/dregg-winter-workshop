@@ -674,44 +674,10 @@ pub fn commit_prefix(
     if plan.uniform_rows != 0 {
         return Err(BinPcsError::Shape);
     }
-    let m = plan.row_word_vars();
-    let rw = plan.row_words();
-    let l = plan.active_row_count();
-    if live_words.len() != l * rw {
+    if live_words.len() != plan.live_data_words() {
         return Err(BinPcsError::Size);
     }
-    let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
-    if let Some(accel) = active_accel {
-        let (commitment, state) = accel.commit_active_rows(plan, live_words)?;
-        return Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, state)));
-    }
-    let d_row = plan.row_code_bits();
-    let subs = plan.stage1_subspaces();
-    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
-
-    let encoded: Vec<(Vec<GF2_64>, Vec<GF2_64>)> = par::map_range(l, 1, |r_idx| {
-        encode_one_row(&live_words[r_idx * rw..(r_idx + 1) * rw], d_row, &luts)
-    });
-    let mut row_coeffs = Vec::with_capacity(l);
-    let mut row_codes = Vec::with_capacity(l);
-    for (c, code) in encoded {
-        row_coeffs.push(c);
-        row_codes.push(code);
-    }
-    let (code0_fibers, tree0) = transpose_and_build_tree_simd(plan.params.merkle_hash(), 0, &row_codes, 1usize << d_row);
-    drop(row_codes);
-    let commitment = BinCommitment { root: tree0.root() };
-    Ok((
-        commitment.clone(),
-        PrefixProverState {
-            plan: plan.clone(),
-            commitment,
-            row_coeffs,
-            code0_fibers,
-            tree0: Some(tree0),
-            accel: None,
-        },
-    ))
+    commit_active_rows(plan, live_words.into())
 }
 
 /// Commit a `UniformPlan`-compatible hiding [`PrefixBinPcs`] table (`live_data_words` holds rows
@@ -726,44 +692,47 @@ pub fn commit_prefix_hiding(
     if plan.uniform_rows == 0 {
         return Err(BinPcsError::Shape);
     }
-    let m = plan.row_word_vars();
-    let rw = plan.row_words();
-    let pad_words = 1usize << plan.pad_bits;
-    if live_data_words.len() != plan.live_data_rows * rw {
+    if live_data_words.len() != plan.live_data_words() {
         return Err(BinPcsError::Size);
     }
-    let l = plan.active_row_count();
-    let mut active_words: Vec<Vec<u64>> = Vec::with_capacity(l);
-    let mut data_cursor = 0usize;
+    let rw = plan.row_words();
+    let pad_words = 1usize << plan.pad_bits;
+    let mut active_words = Vec::with_capacity(plan.active_row_count() * rw);
+    let mut data = live_data_words.chunks_exact(rw);
+    // Preserve the tape order even when uniform rows interleave with data rows.
     for &u in &plan.active_rows {
         if plan.uniform_row_indices.binary_search(&u).is_ok() {
-            active_words.push((0..rw).map(|_| uniform()).collect());
+            active_words.extend((0..rw).map(|_| uniform()));
         } else {
-            let mut row = live_data_words[data_cursor * rw..(data_cursor + 1) * rw].to_vec();
-            data_cursor += 1;
-            for slot in &mut row[..pad_words] {
-                *slot = uniform();
-            }
-            active_words.push(row);
+            let row = data.next().expect("validated data row count");
+            active_words.extend((0..pad_words).map(|_| uniform()));
+            active_words.extend_from_slice(&row[pad_words..]);
         }
     }
-    debug_assert_eq!(data_cursor, plan.live_data_rows);
+    debug_assert!(data.next().is_none());
+    commit_active_rows(plan, active_words.into())
+}
 
+// Transparent rows are borrowed. Release the owned hiding table after encoding,
+// before allocating the transposed code and tree.
+fn commit_active_rows(
+    plan: &PrefixBinPcs,
+    active_words: std::borrow::Cow<'_, [u64]>,
+) -> Result<(BinCommitment, PrefixProverState), BinPcsError> {
+    let m = plan.row_word_vars();
+    let rw = plan.row_words();
+    let l = plan.active_row_count();
     let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
     if let Some(accel) = active_accel {
-        let mut flat = Vec::with_capacity(l * rw);
-        for row in active_words {
-            flat.extend_from_slice(&row);
-        }
-        let (commitment, state) = accel.commit_active_rows(plan, &flat)?;
+        let (commitment, state) = accel.commit_active_rows(plan, &active_words)?;
         return Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, state)));
     }
-
     let d_row = plan.row_code_bits();
     let subs = plan.stage1_subspaces();
     let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+
     let encoded: Vec<(Vec<GF2_64>, Vec<GF2_64>)> = par::map_range(l, 1, |r_idx| {
-        encode_one_row(&active_words[r_idx], d_row, &luts)
+        encode_one_row(&active_words[r_idx * rw..(r_idx + 1) * rw], d_row, &luts)
     });
     drop(active_words);
     let mut row_coeffs = Vec::with_capacity(l);
