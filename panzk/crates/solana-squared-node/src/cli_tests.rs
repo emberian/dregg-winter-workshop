@@ -661,3 +661,84 @@ fn a_proof_network_has_the_vault_it_was_made_for() {
     let committee = KeygenOptions { custody: true, ..small(tmp.path().join("committee")) };
     assert!(generate_cluster_configs(&committee).is_err_and(|e| e.contains("proofs settle")));
 }
+
+/// Every TCP client sees public messages and exactly one local secret. An old dealer has no new identity.
+#[test]
+fn flow_ceremony_over_tcp_installs_one_seat_and_reshares_with_a_dealer_absent() {
+    use panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret;
+    use panzk_zkvm::solana_squared::flow_handover::ceremony::Public;
+    let tmp = tempfile::tempdir().unwrap();
+    let join = ["solana-squared", "flow-ceremony", "join", "--network", "net.toml", "--attempt", "test", "--relay", "127.0.0.1:7040"];
+    Cli::try_parse_from(join.into_iter().chain(["--identity", "id", "--out-dir", "new"])).unwrap();
+    Cli::try_parse_from(join.into_iter().chain(["--old-share", "old", "--previous", "public", "--pin", "digest", "--quorum", "0,1,3"])).unwrap();
+    assert!(Cli::try_parse_from(join.into_iter().chain(["--old-share", "old"])).is_err());
+    let invalid = KeygenOptions { committee_size: 11, ..small(tmp.path().join("invalid")) };
+    assert!(generate_with_flow(&invalid, false, true).is_err());
+    assert!(!invalid.out_dir.join("keys").exists());
+    let made = generate_with_flow(&small(tmp.path().join("net")), false, true).unwrap();
+    assert!(made.manifest.genesis_pool.as_ref().unwrap().flow_key().unwrap().is_none());
+    for i in 0..4 {
+        assert!(!made.keys_dir.join(format!("committee-{i}.flow.key")).exists());
+        assert!(RoleConfig::load(&made.committee[i]).unwrap().flow_secret_file.is_some());
+    }
+    let mut swapped = made.manifest.clone();
+    swapped.members.swap(0, 1);
+    let path = tmp.path().join("swapped.toml");
+    swapped.save(&path).unwrap();
+    let rejected = flow_ceremony::Action::Join {
+        network: path, relay: "127.0.0.1:0".parse().unwrap(), attempt: "check".into(),
+        identity: Some(made.keys_dir.join("committee-0.ed25519.key")), out_dir: Some(tmp.path().join("none")),
+        previous: None, pin: None, quorum: vec![], old_share: None,
+    };
+    assert!(rejected.run().unwrap_err().contains("roster differs"));
+    let dir = |round: usize, i: usize| tmp.path().join(format!("round-{round}-{i}"));
+    let mut previous = None;
+    for round in 0..2 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old = if round == 0 { vec![] } else { vec![0, 1, 3] };
+        let actions = (0..4).map(|i| (false, i)).chain(old.iter().copied().map(|i| (true, i))).map(|(dealer, i)| {
+            flow_ceremony::Action::Join {
+                network: made.network.clone(), relay: addr, attempt: format!("attempt-{round}"),
+                identity: (!dealer).then(|| made.keys_dir.join(format!("committee-{i}.ed25519.key"))),
+                out_dir: (!dealer).then(|| dir(round, i)),
+                previous: (round != 0).then(|| dir(0, 0).join("flow.public")),
+                pin: (round != 0).then(|| fs::read_to_string(dir(0, 0).join("flow.digest")).unwrap()),
+                quorum: old.iter().map(|&i| i as u16).collect(),
+                old_share: dealer.then(|| dir(0, i).join(format!("keys/committee-{i}.flow.key"))),
+            }
+        }).collect::<Vec<_>>();
+        std::thread::scope(|s| {
+            let server = s.spawn(move || flow_ceremony::relay_once(listener, 4, old.len()));
+            let clients = actions.into_iter().map(|action| s.spawn(move || action.run())).collect::<Vec<_>>();
+            for client in clients { client.join().unwrap().unwrap(); }
+            server.join().unwrap().unwrap();
+        });
+        let state = fs::read(dir(round, 0).join("flow.public")).unwrap();
+        let pin = fs::read_to_string(dir(round, 0).join("flow.digest")).unwrap();
+        let epoch = Public::from_bytes(crate::config::decode_hex_exact("pin", &pin).unwrap(), &state).unwrap();
+        for i in 0..4 {
+            let out = dir(round, i);
+            assert_eq!(fs::read(out.join("flow.public")).unwrap(), state);
+            assert_eq!(fs::read_dir(out.join("keys")).unwrap().count(), 1);
+            let secret = FlowSeatSecret::from_bytes(&fs::read(out.join(format!("keys/committee-{i}.flow.key"))).unwrap()).unwrap();
+            assert_eq!(secret.seat as usize, i);
+            assert!(secret.is_of(epoch.key()));
+            assert!(secret.share_prover(epoch.checks().first, epoch.checks().slots).unwrap().is_of(epoch.checks()));
+            if round == 0 {
+                let manifest = NetworkManifest::load(out.join("network.toml")).unwrap();
+                let pool = manifest.genesis_pool.unwrap();
+                assert_eq!(pool.flow_key().unwrap().as_ref(), Some(epoch.key()));
+                assert_eq!(pool.flow_share_keys_hex.unwrap(), hex::encode(epoch.checks().to_bytes()));
+            } else {
+                assert_eq!(fs::read(out.join("flow.checks")).unwrap(), epoch.checks().to_bytes());
+                assert_eq!(fs::read(out.join("flow.epoch")).unwrap(), epoch.key().to_bytes());
+            }
+        }
+        if let Some(old) = previous.as_ref().map(|p: &Public| p.key()) {
+            assert_eq!(epoch.key().b_agg, old.b_agg);
+            assert_ne!(epoch.key().seat_pubkeys, old.seat_pubkeys);
+        }
+        previous = Some(epoch);
+    }
+}

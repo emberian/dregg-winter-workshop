@@ -82,6 +82,45 @@ solana-squared check --config <dir>/sequencer.toml
 
 It reads the manifest, the keys and who can read them, the log, the port, the vault and the payer's balance, and changes nothing. `--offline` leaves Solana out.
 
+## Deal the Flow key on separate hosts
+
+For a pool with up to ten members, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.
+
+The following example uses four seats. Three can open an order sum. All four must finish setup. Use a private TCP network and agree on a fresh attempt name. One host runs a relay, which sees public proofs and encrypted shares.
+
+```sh
+solana-squared flow-ceremony relay --listen 10.0.0.1:7040 --seats 4
+```
+
+Each operator runs this command with its own identity. Here seat 2 writes to a new directory.
+
+```sh
+solana-squared flow-ceremony join --relay 10.0.0.1:7040 --attempt genesis-1 \
+  --network network.toml --identity keys/committee-2.ed25519.key --out-dir first
+```
+
+Compare the printed digest across operators through an independent channel. Only on agreement, install the resulting `first/network.toml` on every host at the configured `network_manifest`. Each operator installs just its own `first/keys/committee-2.flow.key` at its `flow_secret_file` with mode 0600. Keep `flow.public` and the agreed `flow.digest` for the next epoch. With keys already on the hosts, leave `KEYS_DIR` unset for rollout. If any step fails, keep the previous configuration and restart with a new attempt and output directory.
+
+### Reshare to the next committee
+
+Choose a quorum of old seats in increasing order. The receiving manifest must name the same vault and the agreed receiving roster. Here old seats 0, 1 and 3 each run an old dealer process. All four receiving seats run a new process. A returning operator runs both concurrently. Use the independently agreed previous digest for `PIN`.
+
+```sh
+solana-squared flow-ceremony relay --listen 10.0.0.1:7040 --seats 4 --old-dealers 3
+
+# Old dealer 1
+solana-squared flow-ceremony join --relay 10.0.0.1:7040 --attempt epoch-1-a \
+  --network next.toml --previous first/flow.public --pin "$PIN" --quorum 0,1,3 \
+  --old-share first/keys/committee-1.flow.key
+
+# Receiving seat 2
+solana-squared flow-ceremony join --relay 10.0.0.1:7040 --attempt epoch-1-a \
+  --network next.toml --previous first/flow.public --pin "$PIN" --quorum 0,1,3 \
+  --identity keys/committee-2.ed25519.key --out-dir second
+```
+
+Resharing keeps the encryption key and replaces the shares, their signing keys and the batch proof window. Compare and pin the new digest before handing `flow.epoch`, `flow.checks` and each operator's own share to the epoch installer. The command stages files only. It never changes a live vault. A legacy deal without public coefficient commitments needs a fresh ceremony.
+
 ## Several machines
 
 `keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`. If an explorer or `solana-squared layers` runs on another machine than the light client, add `explorer_url` or `layers_url` at the top: where the light client reaches it. Then:

@@ -15,8 +15,6 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
-use panzk_zkvm::solana_squared::flow_curve::FlowKeyDeal;
-use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareKeys, MOST_SLOTS};
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
@@ -37,6 +35,9 @@ use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client, associated_token_address, sealed_key_digest, vault_address};
 
+#[path = "flow_ceremony.rs"]
+mod flow_ceremony;
+
 #[derive(Debug, Parser)]
 #[command(name = "solana-squared", version = crate::BUILD, about = "Makes, runs and looks after a SolanaSquared network")]
 pub struct Cli {
@@ -46,6 +47,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Run one round of Flow epoch key generation or resharing with other operators.
+    #[command(subcommand)]
+    FlowCeremony(flow_ceremony::Action),
     /// Quote or submit a claims escrow settlement. Pass one --receipt
     /// PUBKEY_HEX:SIGNATURE_HEX per account in quote order for submission.
     PolytopeSettle {
@@ -131,6 +135,9 @@ pub enum Commands {
         /// Begin without a public pool, a shielded account and a faucet. What they hold when a vault is frozen has no holder to take it out.
         #[arg(long)]
         no_pool: bool,
+        /// Leave the pool's Flow key to independent operators running flow-ceremony before bootstrap.
+        #[arg(long, conflicts_with_all = ["no_pool", "demo_cohort"])]
+        defer_flow: bool,
         /// Lamports that the public pool begins with, and as many tokens as they are worth at its first price. Whoever starts the network deposits them.
         #[arg(long, default_value_t = POOL_LAMPORTS, value_parser = clap::value_parser!(u64).range(LEAST_POOL..=1 << 60))]
         pool_lamports: u64,
@@ -671,6 +678,7 @@ fn share(s: &str) -> Result<crate::claims::Share, String> {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::FlowCeremony(action) => action.run(),
         Commands::PolytopeSettle { at, escrow, quote, receipt, only, legacy } => {
             use crate::claims::{Act, LegacyPosition, Receipt};
             use crate::markets::{MarketAct, MarketQuote};
@@ -695,7 +703,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution), UNBOND_SLOTS, WIND_SLOTS] };
@@ -710,7 +718,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 [false, false] => false,
                 _ => return Err("SOLANA_SQUARED_BATCH_CIRCUIT and SOLANA_SQUARED_ESCAPE_CIRCUIT name the two circuits of a vault that takes a verifier's receipts: set both, or neither for a vault that checks proofs itself".into()),
             };
-            let made = generate_cluster_configs(&KeygenOptions {
+            let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,
                 fault_bound,
@@ -747,7 +755,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 demo_cohort,
                 relayer,
                 ..KeygenOptions::new(out_dir)
-            })?;
+            }, false, defer_flow)?;
             println!("vault     {}", made.manifest.vault_address_hex);
             if made.manifest.wind_slots == 0 {
                 eprintln!("warning: --wind-slots 0: nobody can ever freeze this vault. If its committee stops, what is in it stays there.");
@@ -1243,28 +1251,6 @@ pub(crate) fn fresh_secret() -> Result<[u8; 32], String> {
 
 /// The accounts of the public pool, the shielded account that trades with it, and the faucet. Their lamports are L1 deposits, so the
 /// ledger begins without any.
-/// Members whose shares of a sum need nothing dealt for each batch (`FlowKeyDeal::deal_seeded`), at the most.
-const MOST_FLOW: u32 = 10;
-
-/// Deal the key that orders of the flow curve are encrypted to among `n` members: each one's share is a file of its own among the keys, and all of it is drawn from `seed`.
-/// Whoever runs this has all the shares until the hosts have theirs, as it has the members' other keys. `None`: too many members.
-///
-/// With the key come the members' keys by which their shares are checked, for the `batches` of the first epoch, which the key is of: a member proves each share of those, and no share of
-/// a later batch could be told from numbers that a member signs.
-fn flow_key(seed: [u8; 32], n: u32, keys: &Path, batches: u64) -> Result<Option<(String, String)>, String> {
-    if n > MOST_FLOW {
-        return Ok(None);
-    }
-    let n = n as usize;
-    let deal = FlowKeyDeal::deal_seeded(seed, n, FlowKeyDeal::default_supermajority_threshold(n), 0, 0).map_err(|e| format!("the flow key: {e:?}"))?;
-    for s in &deal.seat_secrets {
-        crate::config::write_private(&keys.join(format!("committee-{}.flow.key", s.seat)), &s.to_bytes().ok_or("a share that is good for one batch")?)?;
-    }
-    let slots = u32::try_from(batches).ok().filter(|s| (1..=MOST_SLOTS).contains(s)).ok_or("a first epoch of more batches than the shares of a flow key are proved for")?;
-    let checks = FlowShareKeys::deal(&deal, 0, slots).map_err(|e| format!("the keys of the flow key's shares: {e:?}"))?;
-    Ok(Some((hex::encode(deal.epoch_key.to_bytes()), hex::encode(checks.to_bytes()))))
-}
-
 fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, faucet: [u8; 32], instance: Root) -> Result<Vec<(Root, Account)>, String> {
     let terms = Terms { fee: Rate { parts: pool.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
     let start = Pool { lamports: pool.pool_lamports, tokens: pool.pool_tokens, fees: 0, withheld: 0 };
@@ -1303,6 +1289,10 @@ pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, S
 /// Only a private rehearsal opts into founding accounts whose moves
 /// the proof vault cannot check. Its ordinary admission rules still apply.
 pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<GeneratedCluster, String> {
+    generate_with_flow(o, rich, false)
+}
+
+fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result<GeneratedCluster, String> {
     // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
     let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
@@ -1339,6 +1329,11 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
         Some(2) => return Err("two seat-vouched relays require at least 3 committee members (two seats beside the operator)".into()),
         Some(k) => return Err(format!("--relays {k}: only 0 or 2 relays are supported (blind streams route through two distinct seat-vouched relays)")),
     };
+    let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
+    if defer_flow {
+        flow_ceremony::validate(n as usize, has_pool)?;
+        flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
+    }
     let ports = Ports::new(o.base_port, n, o.provers)?;
     fs::create_dir_all(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
     let dir = fs::canonicalize(&o.out_dir).map_err(|e| format!("{}: {e}", o.out_dir.display()))?;
@@ -1437,8 +1432,11 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
     let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
-    let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
-    let flow = has_pool.then(|| flow_key(fresh("flow key")?, n, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs))).transpose()?.flatten();
+    let flow = if has_pool && !defer_flow {
+        flow_ceremony::local(vault, &members, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs), fresh)?
+    } else {
+        None
+    };
     let pool = GenesisPoolConfig {
         flow_epoch_key_hex: flow.as_ref().map(|f| f.0.clone()),
         flow_share_keys_hex: flow.map(|f| f.1),
@@ -1663,6 +1661,9 @@ pub(crate) fn generate_network(o: &KeygenOptions, rich: bool) -> Result<Generate
         let bind_addr = format!("127.0.0.1:{}", ports.of(role, index));
         let path = dir.join(format!("{name}.toml"));
         let mut config = role_config(role, index, bind_addr.clone(), &keys_dir, dir.join("wal").join(&name), network.clone(), gpu).on_l1(&manifest.l1_rpc_url);
+        if defer_flow && role == RoleKind::Committee {
+            config.flow_secret_file = Some(keys_dir.join(format!("committee-{index}.flow.key")));
+        }
         if (o.credentials || o.demo_cohort) && role == RoleKind::Sequencer && index == 0 {
             config.credentials = Some(crate::credentials::CredentialsConfig {
                 issuer_key_file: keys_dir.join("issuer.key"),
