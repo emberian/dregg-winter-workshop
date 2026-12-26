@@ -160,7 +160,7 @@ theorem reductStage_bounded (P : GroundProgram) (J : AtomSet) :
 private def countTrue (N : Nat) (I : AtomSet) : Nat :=
   ((List.range N).filter I).length
 
-private theorem filter_len_le {α : Type} (l : List α) (p q : α → Bool)
+theorem filter_len_le {α : Type} (l : List α) (p q : α → Bool)
     (h : ∀ x ∈ l, p x = true → q x = true) :
     (l.filter p).length ≤ (l.filter q).length := by
   induction l with
@@ -170,7 +170,7 @@ private theorem filter_len_le {α : Type} (l : List α) (p q : α → Bool)
     have ha := h a List.mem_cons_self
     cases hp : p a <;> cases hq : q a <;> simp_all <;> omega
 
-private theorem filter_len_lt {α : Type} (l : List α) (p q : α → Bool)
+theorem filter_len_lt {α : Type} (l : List α) (p q : α → Bool)
     (h : ∀ x ∈ l, p x = true → q x = true)
     (hStrict : ∃ x ∈ l, p x = false ∧ q x = true) :
     (l.filter p).length < (l.filter q).length := by
@@ -207,7 +207,7 @@ private theorem countTrue_disjoint_sum_le (N : Nat) (A B : AtomSet)
     have ha := hd a List.mem_cons_self
     cases hA : A a <;> cases hB : B a <;> simp_all <;> omega
 
-private theorem rising_stabilizes (N : Nat) (f : Nat → AtomSet)
+theorem rising_stabilizes (N : Nat) (f : Nat → AtomSet)
     (hStep : ∀ k, SubSet (f k) (f (k + 1)))
     (hBnd : ∀ k a, f k a = true → a < N)
     (hCongr : ∀ k, SameSet (f k) (f (k + 1)) → SameSet (f (k + 1)) (f (k + 2))) :
@@ -937,7 +937,7 @@ def canonicalSigmaNat (P : GroundProgram) (a : Nat) : Nat :=
 def canonicalEllSNat (P : GroundProgram) (a : Nat) : Nat :=
   findMinStage (fun k => reductStage P (wfsT P) k a) (P.numAtoms + 1) 0
 
-private theorem canonicalSigmaNat_spec_T {P : GroundProgram} {a : Nat} (hT : wfsT P a = true) :
+theorem canonicalSigmaNat_spec_T {P : GroundProgram} {a : Nat} (hT : wfsT P a = true) :
     let s := canonicalSigmaNat P a
     1 ≤ s ∧ s ≤ P.numAtoms ∧ (wfsIter P s).1 a = true ∧ (wfsIter P (s - 1)).1 a = false := by
   let pred := fun k => (wfsIter P k).1 a || (wfsIter P k).2 a
@@ -968,7 +968,7 @@ private theorem canonicalSigmaNat_spec_T {P : GroundProgram} {a : Nat} (hT : wfs
     exact hp.1
   exact ⟨hPos, hLeN, hInT, hPrev⟩
 
-private theorem canonicalSigmaNat_spec_F {P : GroundProgram} {a : Nat} (hF : wfsF P a = true) :
+theorem canonicalSigmaNat_spec_F {P : GroundProgram} {a : Nat} (hF : wfsF P a = true) :
     let s := canonicalSigmaNat P a
     1 ≤ s ∧ s ≤ P.numAtoms ∧ (wfsIter P s).2 a = true ∧ (wfsIter P (s - 1)).2 a = false := by
   let pred := fun k => (wfsIter P k).1 a || (wfsIter P k).2 a
@@ -999,7 +999,7 @@ private theorem canonicalSigmaNat_spec_F {P : GroundProgram} {a : Nat} (hF : wfs
     exact hp.2
   exact ⟨hPos, hLeN, hInF, hPrev⟩
 
-private theorem canonicalSigmaNat_le_of_T {P : GroundProgram} {k a : Nat}
+theorem canonicalSigmaNat_le_of_T {P : GroundProgram} {k a : Nat}
     (hk : k ≤ P.numAtoms) (h : (wfsIter P k).1 a = true) :
     canonicalSigmaNat P a ≤ k := by
   let pred := fun m => (wfsIter P m).1 a || (wfsIter P m).2 a
@@ -1010,7 +1010,7 @@ private theorem canonicalSigmaNat_le_of_T {P : GroundProgram} {k a : Nat}
   have hFalse := hSpec.2.2.2 k (by change k < canonicalSigmaNat P a; omega)
   simp [pred, h] at hFalse
 
-private theorem canonicalSigmaNat_le_of_F {P : GroundProgram} {k a : Nat}
+theorem canonicalSigmaNat_le_of_F {P : GroundProgram} {k a : Nat}
     (hk : k ≤ P.numAtoms) (h : (wfsIter P k).2 a = true) :
     canonicalSigmaNat P a ≤ k := by
   let pred := fun m => (wfsIter P m).1 a || (wfsIter P m).2 a
@@ -1021,7 +1021,7 @@ private theorem canonicalSigmaNat_le_of_F {P : GroundProgram} {k a : Nat}
   have hFalse := hSpec.2.2.2 k (by change k < canonicalSigmaNat P a; omega)
   simp [pred, h] at hFalse
 
-private theorem canonicalEllSNat_spec {P : GroundProgram} {a : Nat}
+theorem canonicalEllSNat_spec {P : GroundProgram} {a : Nat}
     (hG : gamma P (wfsT P) a = true) :
     let s := canonicalEllSNat P a
     1 ≤ s ∧ s ≤ P.numAtoms ∧ reductStage P (wfsT P) s a = true ∧
@@ -1041,7 +1041,7 @@ private theorem canonicalEllSNat_spec {P : GroundProgram} {a : Nat}
   have hEqS : canonicalEllSNat P a = findMinStage pred (P.numAtoms + 1) 0 := rfl
   exact ⟨hPos, hLeN, hSpec.2.2.1, hSpec.2.2.2 (canonicalEllSNat P a - 1) (by rw [← hEqS]; omega)⟩
 
-private theorem canonicalEllSNat_le_of_stage {P : GroundProgram} {k a : Nat}
+theorem canonicalEllSNat_le_of_stage {P : GroundProgram} {k a : Nat}
     (hk : k ≤ P.numAtoms) (h : reductStage P (wfsT P) k a = true) :
     canonicalEllSNat P a ≤ k := by
   let pred := fun m => reductStage P (wfsT P) m a

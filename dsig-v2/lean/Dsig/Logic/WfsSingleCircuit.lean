@@ -14,7 +14,7 @@ namespace Dsig.Logic.WfsSingleRank
 open Dsig.Logic.WfsDualRank Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets
 set_option autoImplicit false
 
-private def redirect (P : GroundProgram) (i : Nat) : Nat :=
+def redirect (P : GroundProgram) (i : Nat) : Nat :=
   if i < ruleArenaOff P ∧ i % ATOM_STRIDE = 3 then i - 1 else i
 
 private theorem redirect_sigma (P : GroundProgram) (a : Nat) :
@@ -27,16 +27,16 @@ private theorem redirect_ell (P : GroundProgram) (a : Nat) (ha : a < P.numAtoms)
   unfold redirect atomEllS atomSigma ruleArenaOff ATOM_STRIDE
   split <;> omega
 
-private def rewire (P : GroundProgram) (l : SlabLin) : SlabLin :=
+def rewire (P : GroundProgram) (l : SlabLin) : SlabLin :=
   {l with terms := l.terms.map fun (i, op) => (redirect P i, op)}
 
-private def rewireAnd (P : GroundProgram) (r : SlabAndRow) : SlabAndRow :=
+def rewireAnd (P : GroundProgram) (r : SlabAndRow) : SlabAndRow :=
   ⟨rewire P r.a, rewire P r.b, rewire P r.c⟩
 
-private def rewireRead (P : GroundProgram) (r : ShoutReadRow) : ShoutReadRow :=
+def rewireRead (P : GroundProgram) (r : ShoutReadRow) : ShoutReadRow :=
   ⟨r.tableId, rewire P r.addr, r.vals.map (rewire P)⟩
 
-private def boundRows (P : GroundProgram) (a : Nat) : List SlabAndRow :=
+def boundRows (P : GroundProgram) (a : Nat) : List SlabAndRow :=
   [borrow64Row (.word (atomSigma a)) (.const (.ofNat 64 P.numAtoms)) (atomEllS a),
    SlabAndRow.eqLin (.shift (atomEllS a) (.srl 63)) (.const 1#64)]
 

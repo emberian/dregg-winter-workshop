@@ -1,6 +1,8 @@
 import Dsig.Logic.WfsSingleCircuit
 import Dsig.Logic.WfsSingleCheck
 import Dsig.Logic.WfsSingleExamples
+import Dsig.Logic.WfsRounds
+import Dsig.Logic.WfsSingleSize
 
 /-!
 # Single-rank certificates for exact well-founded semantics
@@ -23,7 +25,7 @@ theorem checkSingle_exact (P : GroundProgram) (s : Array WfsVal) :
   constructor
   · rintro ⟨k, h⟩
     obtain ⟨wf, hs, _, hc⟩ := (checkSingle_iff_wf P s k).mp h
-    exact ⟨wf, hs, (wfsSingleRank_iff wf _ _).mp ⟨_, hc⟩⟩
+    exact ⟨wf, hs, (wfsSingleRank_iff wf.2.2 _ _).mp ⟨_, hc⟩⟩
   · rintro ⟨wf, hs, ht, hf⟩
     refine ⟨canonicalRanks P, (checkSingle_iff wf _ _).mpr ⟨hs, ?_⟩⟩
     rw [funext ht, funext hf]
@@ -142,7 +144,7 @@ theorem emitWfsSingleRankCircuit_rank_iff (wf : P.WF) (hm : P.rules.length < 2^3
     rw [funext ht, funext hf]
     exact changeRank wf hc he
   · intro hc
-    rw [(statusWords_eq hs).mpr ((wfsSingleRank_iff wf _ _).mp ⟨_, hc⟩)]
+    rw [(statusWords_eq hs).mpr ((wfsSingleRank_iff wf.2.2 _ _).mp ⟨_, hc⟩)]
     exact emitWfsSingleRankCircuit_complete wf hm hc
 
 #assert_std_axioms wfsSingleRank_iff wfsSingleRank_gamma_iff checkSingle_exact checkSingle_generate

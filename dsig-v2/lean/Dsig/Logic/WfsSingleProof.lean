@@ -183,17 +183,259 @@ theorem canonicalRanks_spec (wf : P.WF) :
     SingleRankCert P (wfsT P) (wfsF P) (fun a => (canonicalRanks P).getD a 0) :=
   generate_spec wf (dualRank_complete wf)
 
-/-- Exact classification for arbitrary claimed true and false sets. -/
-theorem wfsSingleRank_iff (wf : P.WF) (t f : AtomSet) :
+/-! ## Exactness
+
+The direct argument, on ranks and levels that are natural numbers. Nothing
+here is encoded in words, so the number of atoms is not bounded.
+-/
+
+/-- An unfounded set lies outside the least model of the reduct. -/
+private theorem unfounded_sub {T X : AtomSet}
+    (hX : ∀ a, X a = true → a < P.numAtoms ∧ ∀ r ∈ P.rules, r.head = a →
+      (∃ b ∈ r.pos, X b = true) ∨ (∃ c ∈ r.neg, T c = true)) :
+    SubSet X (complGamma P T) := by
+  intro a ha
+  refine complGamma_iff.mpr ⟨(hX a ha).1, ?_⟩
+  have sub : SubSet (gamma P T) (fun x => gamma P T x && !X x) := by
+    apply gamma_least
+    intro y hy
+    obtain ⟨bound, r, hr, he, hp, hn⟩ := reductTp_iff.mp hy
+    have inG : gamma P T y = true := by
+      rw [← gamma_fix P T y]
+      exact reductTp_iff.mpr ⟨bound, r, hr, he, fun b hb => ((Bool.and_eq_true _ _).mp (hp b hb)).1, hn⟩
+    cases hxy : X y with
+    | false => simp [inG, hxy]
+    | true =>
+      rcases (hX y hxy).2 r hr he with ⟨b, hb, h⟩ | ⟨c, hc, h⟩
+      · have := ((Bool.and_eq_true _ _).mp (hp b hb)).2
+        simp [h] at this
+      · exact Bool.noConfusion ((hn c hc).symm.trans h)
+  cases hg : gamma P T a with
+  | false => rfl
+  | true => simpa [ha] using sub a hg
+
+/-- True atoms of rank at most `k` and false atoms of rank at most `k` are
+true and false in the model. -/
+private theorem DecidedCert.below (h : DecidedCert P t f rank) (k : Nat) :
+    (∀ a, t a = true → rank a ≤ k → wfsT P a = true) ∧
+    (∀ a, f a = true → rank a ≤ k → wfsF P a = true) := by
+  induction k using Nat.strongRecOn with
+  | ind k ih =>
+    have hf : ∀ a, f a = true → rank a ≤ k → wfsF P a = true := by
+      have sub : SubSet (fun x => f x && decide (rank x ≤ k)) (complGamma P (wfsT P)) := by
+        apply unfounded_sub
+        intro a ha
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at ha
+        refine ⟨h.bounded_f a ha.1, ?_⟩
+        intro r hr he
+        rcases h.f_unfounded a ha.1 r hr he with ⟨b, hb, hfb, hle⟩ | ⟨c, hc, htc, hlt⟩
+        · refine Or.inl ⟨b, hb, ?_⟩
+          simp only [hfb, Bool.true_and, decide_eq_true_eq]
+          omega
+        · exact Or.inr ⟨c, hc, (ih (rank c) (by omega)).1 c htc (Nat.le_refl _)⟩
+      intro a ha hk
+      rw [← wfs_fix_F P a]
+      exact sub a (by simp [ha, hk])
+    refine ⟨?_, hf⟩
+    intro a ha hk
+    obtain ⟨r, hr, he, hp, hn⟩ := h.t_rank a ha
+    rw [← wfs_fix_T P a]
+    refine tpOp_iff.mpr ⟨h.bounded_t a ha, r, hr, he, ?_, ?_⟩
+    · intro b hb
+      obtain ⟨htb, hlt⟩ := hp b hb
+      exact (ih (rank b) (by omega)).1 b htb (Nat.le_refl _)
+    · intro c hc
+      obtain ⟨hfc, hlt⟩ := hn c hc
+      exact hf c hfc (by omega)
+
+/-- The atoms that are not false are the least model of the reduct. -/
+private theorem SingleRankCert.upper (h : SingleRankCert P t f rank) (hr : InRange P) (a : Nat) :
+    complGamma P t a = f a := by
+  have sub : SubSet f (complGamma P t) := by
+    apply unfounded_sub
+    intro a ha
+    refine ⟨h.bounded_f a ha, ?_⟩
+    intro r hr he
+    rcases h.f_unfounded a ha r hr he with ⟨b, hb, hfb, _⟩ | ⟨c, hc, htc, _⟩
+    · exact Or.inl ⟨b, hb, hfb⟩
+    · exact Or.inr ⟨c, hc, htc⟩
+  have derived (k : Nat) : ∀ a, a < P.numAtoms → f a = false → rank a = k → gamma P t a = true := by
+    induction k using Nat.strongRecOn with
+    | ind k ih =>
+      intro a ha hfa hk
+      obtain ⟨r, hmem, he, hn, hp⟩ := h.s_rank a ha hfa
+      rw [← gamma_fix P t a]
+      refine reductTp_iff.mpr ⟨ha, r, hmem, he, ?_, hn⟩
+      intro b hb
+      obtain ⟨hfb, hlt⟩ := hp b hb
+      exact ih (rank b) (by omega) b ((hr r hmem).2.1 b hb) hfb rfl
+  cases hfa : f a with
+  | true => exact sub a hfa
+  | false =>
+    cases hc : complGamma P t a with
+    | false => rfl
+    | true =>
+      obtain ⟨ha, hg⟩ := complGamma_iff.mp hc
+      exact Bool.noConfusion (hg.symm.trans (derived (rank a) a ha hfa rfl))
+
+/-- The iteration of the well-founded operator stays inside a certificate. -/
+private theorem SingleRankCert.stages (h : SingleRankCert P t f rank) (hr : InRange P) (k : Nat) :
+    SubSet (wfsIter P k).1 t ∧ SubSet (wfsIter P k).2 f := by
+  induction k with
+  | zero => exact ⟨fun _ h => Bool.noConfusion h, fun _ h => Bool.noConfusion h⟩
+  | succ k ih =>
+    constructor
+    · intro a ha
+      obtain ⟨_, r, hmem, rfl, hp, hn⟩ := tpOp_iff.mp ha
+      exact h.closed_t r hmem (fun b hb => ih.1 b (hp b hb)) (fun c hc => ih.2 c (hn c hc))
+    · intro a ha
+      obtain ⟨bound, hneg⟩ := complGamma_iff.mp ha
+      rw [← h.upper hr a]
+      refine complGamma_iff.mpr ⟨bound, ?_⟩
+      cases hg : gamma P t a with
+      | false => rfl
+      | true => exact (gamma_anti P ih.1 a hg).symm.trans hneg
+
+/-- Decided atoms by the stage at which the iteration decides them, then the
+undefined atoms by the step at which the reduct derives them. -/
+def modelKey (P : GroundProgram) (a : Nat) : Nat :=
+  if wfsT P a || wfsF P a then canonicalSigmaNat P a else P.numAtoms + 1 + canonicalEllSNat P a
+
+/-- The rank of an atom is the number of atoms with a smaller key. -/
+def modelRank (P : GroundProgram) (a : Nat) : Nat :=
+  ((List.range P.numAtoms).filter fun b => decide (modelKey P b < modelKey P a)).length
+
+private theorem modelRank_le {a b : Nat} (h : modelKey P b ≤ modelKey P a) :
+    modelRank P b ≤ modelRank P a := by
+  apply filter_len_le
+  intro x _ hx
+  simp only [decide_eq_true_eq] at hx ⊢
+  omega
+
+private theorem modelRank_lt {a b : Nat} (hb : b < P.numAtoms) (h : modelKey P b < modelKey P a) :
+    modelRank P b < modelRank P a := by
+  apply filter_len_lt
+  · intro x _ hx
+    simp only [decide_eq_true_eq] at hx ⊢
+    omega
+  · exact ⟨b, List.mem_range.mpr hb, by simp, by simpa using h⟩
+
+private theorem modelRank_bound {a : Nat} (ha : a < P.numAtoms) : modelRank P a < P.numAtoms := by
+  have := filter_len_lt (List.range P.numAtoms) (fun b => decide (modelKey P b < modelKey P a))
+    (fun _ => true) (fun _ _ _ => rfl) ⟨a, List.mem_range.mpr ha, by simp, rfl⟩
+  rwa [List.filter_eq_self.mpr (fun _ _ => rfl), List.length_range] at this
+
+private theorem key_decided {a : Nat} (h : wfsT P a = true ∨ wfsF P a = true) :
+    modelKey P a = canonicalSigmaNat P a := by
+  rcases h with h | h <;> simp [modelKey, h]
+
+/-- The well-founded model passes the three tests with `modelRank`. -/
+theorem modelRank_spec (hr : InRange P) : SingleRankCert P (wfsT P) (wfsF P) (modelRank P) := by
+  refine ⟨⟨fun _ => wfs_bounded_T P, fun _ => wfs_bounded_F P, fun a _ => wfs_disjoint P a,
+    fun _ => modelRank_bound, ?_, ?_, ?_⟩, ?_⟩
+  · intro r hmem hp hn
+    rw [← wfs_fix_T P r.head]
+    exact tpOp_iff.mpr ⟨(hr r hmem).1, r, hmem, rfl, hp, hn⟩
+  · intro a ha
+    obtain ⟨pos, le, now, _⟩ := canonicalSigmaNat_spec_T ha
+    obtain ⟨j, hj⟩ : ∃ j, canonicalSigmaNat P a = j + 1 := ⟨canonicalSigmaNat P a - 1, by omega⟩
+    rw [hj] at now le
+    obtain ⟨_, r, hmem, he, hp, hn⟩ := tpOp_iff.mp now
+    refine ⟨r, hmem, he, ?_, ?_⟩
+    · intro b hb
+      have htb : wfsT P b = true := (wfsIter_mono_le P (show j ≤ P.numAtoms by omega)).1 b (hp b hb)
+      have := canonicalSigmaNat_le_of_T (show j ≤ P.numAtoms by omega) (hp b hb)
+      refine ⟨htb, modelRank_lt (wfs_bounded_T P htb) ?_⟩
+      rw [key_decided (Or.inl htb), key_decided (Or.inl ha)]
+      omega
+    · intro c hc
+      have hfc : wfsF P c = true := (wfsIter_mono_le P (show j ≤ P.numAtoms by omega)).2 c (hn c hc)
+      have := canonicalSigmaNat_le_of_F (show j ≤ P.numAtoms by omega) (hn c hc)
+      refine ⟨hfc, modelRank_lt (wfs_bounded_F P hfc) ?_⟩
+      rw [key_decided (Or.inr hfc), key_decided (Or.inl ha)]
+      omega
+  · intro a ha r hmem he
+    obtain ⟨pos, le, now, _⟩ := canonicalSigmaNat_spec_F ha
+    obtain ⟨j, hj⟩ : ∃ j, canonicalSigmaNat P a = j + 1 := ⟨canonicalSigmaNat P a - 1, by omega⟩
+    rw [hj] at now le
+    obtain ⟨bound, hneg⟩ := complGamma_iff.mp now
+    apply Classical.byContradiction
+    intro no
+    have negFree : ∀ c ∈ r.neg, (wfsIter P j).1 c = false := by
+      intro c hc
+      cases htc : (wfsIter P j).1 c with
+      | false => rfl
+      | true =>
+        have hc' : wfsT P c = true := (wfsIter_mono_le P (show j ≤ P.numAtoms by omega)).1 c htc
+        have := canonicalSigmaNat_le_of_T (show j ≤ P.numAtoms by omega) htc
+        refine False.elim (no (Or.inr ⟨c, hc, hc', modelRank_lt (wfs_bounded_T P hc') ?_⟩))
+        rw [key_decided (Or.inl hc'), key_decided (Or.inr ha)]
+        omega
+    have posIn : ∀ b ∈ r.pos, gamma P (wfsIter P j).1 b = true := by
+      intro b hb
+      cases hg : gamma P (wfsIter P j).1 b with
+      | true => rfl
+      | false =>
+        have hb1 : (wfsIter P (j+1)).2 b = true := complGamma_iff.mpr ⟨(hr r hmem).2.1 b hb, hg⟩
+        have hb' : wfsF P b = true := (wfsIter_mono_le P le).2 b hb1
+        have := canonicalSigmaNat_le_of_F le hb1
+        refine False.elim (no (Or.inl ⟨b, hb, hb', modelRank_le ?_⟩))
+        rw [key_decided (Or.inr hb'), key_decided (Or.inr ha)]
+        omega
+    have : gamma P (wfsIter P j).1 a = true := by
+      rw [← gamma_fix P (wfsIter P j).1 a]
+      exact reductTp_iff.mpr ⟨bound, r, hmem, he, posIn, negFree⟩
+    exact Bool.noConfusion (hneg.symm.trans this)
+  · intro a ha hta hfa
+    have hg : gamma P (wfsT P) a = true := by
+      cases hg : gamma P (wfsT P) a with
+      | true => rfl
+      | false =>
+        have := complGamma_iff.mpr ⟨ha, hg⟩
+        rw [wfs_fix_F P a] at this
+        exact Bool.noConfusion (hfa.symm.trans this)
+    obtain ⟨pos, le, now, _⟩ := canonicalEllSNat_spec hg
+    obtain ⟨j, hj⟩ : ∃ j, canonicalEllSNat P a = j + 1 := ⟨canonicalEllSNat P a - 1, by omega⟩
+    rw [hj] at now le
+    obtain ⟨_, r, hmem, he, hp, hn⟩ := reductTp_iff.mp now
+    refine ⟨r, hmem, he, hn, ?_⟩
+    intro b hb
+    have hbn := (hr r hmem).2.1 b hb
+    have hfb : wfsF P b = false := by
+      cases hfb : wfsF P b with
+      | false => rfl
+      | true =>
+        rw [← wfs_fix_F P b] at hfb
+        exact Bool.noConfusion ((complGamma_iff.mp hfb).2.symm.trans
+          (reductStage_sub_gamma P (wfsT P) j b (hp b hb)))
+    refine ⟨hfb, modelRank_lt hbn ?_⟩
+    have key : modelKey P a = P.numAtoms + 1 + (j + 1) := by simp [modelKey, hta, hfa, hj]
+    rw [key]
+    cases htb : wfsT P b with
+    | true =>
+      rw [key_decided (Or.inl htb)]
+      have := (canonicalSigmaNat_spec_T htb).2.1
+      omega
+    | false =>
+      have := canonicalEllSNat_le_of_stage (show j ≤ P.numAtoms by omega) (hp b hb)
+      simp only [modelKey, htb, hfb, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+      omega
+
+/-- Exact classification for arbitrary claimed true and false sets, on any
+finite number of atoms. -/
+theorem wfsSingleRank_iff (hr : InRange P) (t f : AtomSet) :
     (∃ rank, SingleRankCert P t f rank) ↔ SameSet t (wfsT P) ∧ SameSet f (wfsF P) := by
-  rw [← wfs_dualRank_iff wf t f]
   constructor
   · rintro ⟨rank, h⟩
-    exact ⟨_, _, h.toDual wf⟩
-  · rintro ⟨sigma, ellS, h⟩
-    exact ⟨_, (generate_spec wf h).2⟩
+    have sub := h.stages hr P.numAtoms
+    exact ⟨fun a => Bool.eq_iff_iff.mpr ⟨fun ha => (h.below _).1 a ha (Nat.le_refl _), sub.1 a⟩,
+      fun a => Bool.eq_iff_iff.mpr ⟨fun ha => (h.below _).2 a ha (Nat.le_refl _), sub.2 a⟩⟩
+  · rintro ⟨ht, hf⟩
+    rw [show t = wfsT P from funext ht, show f = wfsF P from funext hf]
+    exact ⟨_, modelRank_spec hr⟩
 
-#assert_std_axioms SingleRankCert.toDual ofDual generate_spec canonicalRanks_spec wfsSingleRank_iff
+#assert_std_axioms SingleRankCert.toDual ofDual generate_spec canonicalRanks_spec modelRank_spec
+  wfsSingleRank_iff
 
 /-! ## Alternating characterization
 
@@ -226,7 +468,7 @@ private theorem wfsT_least (u : AtomSet) (hu : SubSet (gamma P (gamma P u)) u) :
           exact hpos.symm.trans hneg
   exact fun a ha => hu a ((stage P.numAtoms).1 a ha)
 
-private theorem gammaSquared_sub (wf : P.WF) :
+private theorem gammaSquared_sub (range : InRange P) :
     SubSet (gamma P (gamma P (wfsT P))) (wfsT P) := by
   apply gamma_least
   intro a ha
@@ -235,17 +477,17 @@ private theorem gammaSquared_sub (wf : P.WF) :
   refine tpOp_iff.mpr ⟨bound, r, hr, he, hp, ?_⟩
   intro c hc
   rw [← wfs_fix_F P c]
-  exact complGamma_iff.mpr ⟨(wf.2.2 r hr).2.2 c hc, hn c hc⟩
+  exact complGamma_iff.mpr ⟨(range r hr).2.2 c hc, hn c hc⟩
 
 /-- The true set is the least fixed point of Γ² and its upper partner
 Γ(t) is the complement of the false set inside the program. -/
-theorem wfsSingleRank_gamma_iff (wf : P.WF) (t f : AtomSet) :
+theorem wfsSingleRank_gamma_iff (hr : InRange P) (t f : AtomSet) :
     (∃ rank, SingleRankCert P t f rank) ↔
       SameSet t (gamma P (gamma P t)) ∧
       (∀ u, SubSet (gamma P (gamma P u)) u → SubSet t u) ∧
       SameSet f (complGamma P t) := by
-  rw [wfsSingleRank_iff wf t f]
-  have sub := gammaSquared_sub wf
+  rw [wfsSingleRank_iff hr t f]
+  have sub := gammaSquared_sub hr
   constructor
   · rintro ⟨ht, hf⟩
     rw [show t = wfsT P from funext ht, show f = wfsF P from funext hf]

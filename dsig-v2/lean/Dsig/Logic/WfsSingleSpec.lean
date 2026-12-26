@@ -8,6 +8,11 @@ namespace Dsig.Logic.WfsSingleRank
 open Dsig.Logic.WfsDualRank
 set_option autoImplicit false
 
+/-- Every atom that occurs in a rule belongs to the program. The number of
+atoms is any natural number, and `GroundProgram.WF` adds `0 < n < 2^32`. -/
+def InRange (P : GroundProgram) : Prop :=
+  ∀ r ∈ P.rules, r.head < P.numAtoms ∧ (∀ b ∈ r.pos, b < P.numAtoms) ∧ (∀ c ∈ r.neg, c < P.numAtoms)
+
 structure DecidedCert (P : GroundProgram) (t f : AtomSet) (rank : Nat → Nat) : Prop where
   bounded_t : ∀ a, t a = true → a < P.numAtoms
   bounded_f : ∀ a, f a = true → a < P.numAtoms

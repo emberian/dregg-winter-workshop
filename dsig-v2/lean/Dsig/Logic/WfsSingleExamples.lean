@@ -35,7 +35,7 @@ def selfLoop : GroundProgram := ⟨1, [⟨0, [0], []⟩]⟩
     · constructor <;> simp [circularAdminProgram]
     · simp [circularAdminProgram]
   · intro t f rank h
-    obtain ⟨ht, hf⟩ := (wfsSingleRank_iff circularAdminProgram_wf t f).mp ⟨_, h⟩
+    obtain ⟨ht, hf⟩ := (wfsSingleRank_iff circularAdminProgram_wf.2.2 t f).mp ⟨_, h⟩
     have f0 : f 0 = true := (hf 0).trans (by decide)
     have f1 : f 1 = true := (hf 1).trans (by decide)
     refine ⟨(ht 0).trans (by decide), f0, (ht 1).trans (by decide), f1, ?_⟩
@@ -57,7 +57,7 @@ winner would require incompatible strict inequalities. -/
       change a < 2 at ha
       rcases show a = 0 ∨ a = 1 by omega with rfl | rfl <;> simp [evenNegCycleProgram]
   · intro t f rank h
-    obtain ⟨ht, hf⟩ := (wfsSingleRank_iff evenNegCycleProgram_wf t f).mp ⟨_, h⟩
+    obtain ⟨ht, hf⟩ := (wfsSingleRank_iff evenNegCycleProgram_wf.2.2 t f).mp ⟨_, h⟩
     exact ⟨(ht 0).trans (by decide), (hf 0).trans (by decide),
       (ht 1).trans (by decide), (hf 1).trans (by decide)⟩
 
@@ -65,8 +65,7 @@ winner would require incompatible strict inequalities. -/
 def factChain (n : Nat) : GroundProgram :=
   ⟨n, ⟨0, [], []⟩ :: (List.range (n-1)).map (fun i => ⟨i+1, [i], []⟩)⟩
 
-theorem factChain_wf {n : Nat} (hn : 0 < n) (bound : n < 2^32) : (factChain n).WF := by
-  refine ⟨hn, bound, ?_⟩
+theorem factChain_range {n : Nat} (hn : 0 < n) : InRange (factChain n) := by
   intro r hr
   simp only [factChain, List.mem_cons, List.mem_map, List.mem_range] at hr
   rcases hr with rfl | ⟨i, hi, rfl⟩
@@ -75,10 +74,10 @@ theorem factChain_wf {n : Nat} (hn : 0 < n) (bound : n < 2^32) : (factChain n).W
 
 /-- Every one of the n levels is necessary in this certificate format.
 On the chain the only admissible rank at position i is i itself. -/
-theorem factChain_tight {n : Nat} (hn : 0 < n) (bound : n < 2^32) :
+theorem factChain_tight {n : Nat} (hn : 0 < n) :
     (∃ t f rank, SingleRankCert (factChain n) t f rank) ∧
     ∀ t f rank, SingleRankCert (factChain n) t f rank → ∀ i, i < n → t i = true ∧ rank i = i := by
-  refine ⟨⟨_, _, _, (canonicalRanks_spec (factChain_wf hn bound)).2⟩, ?_⟩
+  refine ⟨⟨_, _, _, modelRank_spec (factChain_range hn)⟩, ?_⟩
   intro t f rank h
   have allTrue (i : Nat) (hi : i < n) : t i = true := by
     induction i with
