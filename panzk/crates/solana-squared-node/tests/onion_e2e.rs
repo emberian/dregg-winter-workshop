@@ -103,7 +103,7 @@ fn through(c: &OnionClient, target: &str, body: Option<&Value>) -> Result<(u16, 
 
 fn shielded_swap() -> Value {
     let record = json!({ "commitment": "11".repeat(32), "leafIndex": "0", "ciphertext": "22".repeat(64), "body": "33".repeat(64) });
-    json!({ "venueId": "44".repeat(32), "until": "9", "spend": "77".repeat(100), "flowCiphertext": "55".repeat(64), "payout": record })
+    json!({ "venueId": "44".repeat(32), "until": "9", "spend": "77".repeat(100), "flowCiphertext": "55".repeat(64), "flowAdmit": "66".repeat(64), "payout": record })
 }
 
 #[tokio::test(flavor = "multi_thread")]
