@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Settlement of an order that the Solana vault filled. The gate's anchor
+//! publisher, the solver and the owner of the note have separate keys.
+
+pub mod admission;
+
+type Word = [u8; 32];
