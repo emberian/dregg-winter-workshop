@@ -418,6 +418,7 @@ import PanZk.Zkvm.BlindSequencing
 import PanZk.Zkvm.SlotEncryption
 import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
+import PanZk.Zkvm.MemberVotes
 import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse
@@ -498,6 +499,8 @@ import PanZk.Zkvm.Samasika.Theorem2
 import PanZk.Zkvm.Samasika.Rules
 import PanZk.Zkvm.Samasika.CertifiedGrowth
 import PanZk.Zkvm.Samasika.CertifiedRule
+import PanZk.Zkvm.Samasika.HeldChains
+import PanZk.Zkvm.Samasika.StakerProgram
 import PanZk.Zkvm.Samasika.EpochTables
 import PanZk.Zkvm.NodeLog
 import PanZk.Zkvm.NodeLogSigns

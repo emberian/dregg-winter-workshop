@@ -198,6 +198,23 @@ fn a_late_quorum_of_prevotes_locks_nothing() {
     assert!(f.precommit(&[1, 2, 3], &polka).is_ok());
 }
 
+/// A member precommits one batch in round 0 and another in round 2, and is asked for its prevote of round 2 only then: it gives none in that round, nor in the one before, and goes on in the next.
+#[test]
+fn a_round_up_to_the_lock_is_over() {
+    let mut f = fix(0);
+    let u = key(10);
+    let (l0, l1, l2) = (f.com.lane(7, 0), f.com.lane(7, 1), f.com.lane(7, 2));
+    let (b0, _) = f.batch(l0, vec![f.order(l0, 0, &u, &payload(1).to_bytes())]);
+    let (other, _) = f.batch(l2, vec![f.order(l2, 0, &u, &payload(2).to_bytes())]);
+    let first = f.prevote(&[0, 1, 2], 0, &b0, None).unwrap();
+    assert!(f.members[0].precommit(&f.com, &first).is_some());
+    let polka = f.prevote(&[1, 2, 3], 2, &other, None).unwrap();
+    assert!(f.members[0].precommit(&f.com, &polka).is_some());
+    assert!(f.members[0].prevote(&f.com, l2, &other, None).is_none(), "it is locked in this round");
+    assert!(f.members[0].prevote(&f.com, l1, &b0, Some(&first)).is_none(), "and this one is before");
+    assert!(f.members[0].prevote_from(&f.com, f.com.round(7, 3), other.root(), 2, Some(&polka)).is_some());
+}
+
 /// The votes of a number are for a batch at any height from there on, and a lock is of all the batches up to it: the member gives the keys of the first, which alone has orders.
 #[test]
 fn a_lock_is_of_all_batches_up_to_the_one_voted_on() {

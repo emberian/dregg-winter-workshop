@@ -1271,6 +1271,50 @@ fn calls_for_blocks_that_nobody_knows_take_no_votes_from_others() {
     s.until("more batches", 90_000, |s| s.settled() >= n + 3 && s.agree());
 }
 
+/// A quorum prevotes a block, and the producers tell nobody, so nobody precommits it. One of them makes the next block on it. A member is shown those prevotes and asked for both blocks, for the next one without any prevotes for that: it
+/// votes for the first, in the later round, and not for the other, which goes on from what it holds for the sake of who may be locked (Lean `StakerProgram`, `Staker.call`). When the producers are heard again the number is locked.
+#[test]
+fn a_member_that_knows_a_quorums_prevotes_votes_for_no_block_on_top() {
+    let mut s = Sim::new();
+    s.until("batches", 60_000, |s| s.settled() >= 1);
+    let n = std::cell::Cell::new(0);
+    let prevoted = |s: &Sim| {
+        s.cast.iter().any(|(number, all)| {
+            let of = |b: &String| all.iter().filter(|v| !v.3 && v.4 == *b).map(|v| STAKES[v.1 as usize]).sum::<u64>();
+            n.set(*number);
+            !s.locks.contains_key(number) && all.iter().all(|v| !v.3) && all.iter().any(|v| 3 * of(&v.4) > 2 * STAKES.iter().sum::<u64>())
+        })
+    };
+    s.until("a quorum's prevotes", 60_000, prevoted);
+    let n = n.get();
+    s.silent = (0..5).map(PeerId::Producer).collect();
+    // The producer that gathered them, and the block it makes next.
+    let next = |s: &Sim| {
+        (0..5).find_map(|i| {
+            let k = s.producer(i).chain().unwrap();
+            let (p, b) = k.polka().filter(|p| p.0.ballot.lane.seq == n)?;
+            let on = k.blocks().iter().find(|x| x.seq == b.seq + 1 && x.slot() > b.slot() + 1)?;
+            Some((i, p.clone(), k.whole(&b.header.root())?.clone(), k.whole(&on.header.root())?.clone()))
+        })
+    };
+    s.until("a block on it", 400_000, |s| next(s).is_some());
+    let (from, polka, first, on) = next(&s).unwrap();
+    assert!(!s.locks.contains_key(&n) && s.votes(n).iter().all(|v| !v.3), "nobody precommitted");
+    let ask = |round, b: &Block, p: Option<String>| WireMsg::ProposeBlock { number: n, round, block_hex: hex::encode(b.to_bytes()), body: None, polka_hex: p };
+    let shown = hex::encode(solana_squared_node::wire::encode_blind_cert(&polka).unwrap());
+    let member = PeerId::Committee(1);
+    for m in [ask(on.slot() - 1, &first, Some(shown)), ask(on.slot(), &on, None)] {
+        s.feed(member, NodeIn::Net { from: PeerId::Producer(from), msg: m });
+    }
+    s.run(3_000);
+    let of = |b: &Block, round| s.votes(n).iter().any(|v| (v.1, v.2, v.3) == (1, round, false) && v.4 == hex::encode(&b.batch[..4]));
+    assert!(of(&first, on.slot() - 1), "it votes for what was prevoted: {:?}", s.votes(n));
+    assert!(!of(&on, on.slot()), "and for nothing on top: {:?}", s.votes(n));
+    s.silent.clear();
+    s.until("a lock", 120_000, |s| s.locks.contains_key(&n));
+    s.until("it on L1", 120_000, |s| s.settled() > n + 1 && s.agree());
+}
+
 /// Nobody knows the state after a block that is not locked, so nothing with orders or actions stands on one. Whoever has the chain sees that, without the batch.
 #[test]
 fn a_block_with_orders_stands_on_a_locked_one() {

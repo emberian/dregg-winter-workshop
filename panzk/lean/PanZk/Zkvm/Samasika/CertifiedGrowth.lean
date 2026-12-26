@@ -260,7 +260,8 @@ theorem LockedTo.head_suffix {h q : Statement α} (l : LockedTo N V h q) : h.hea
 /-! ### What a staker can check
 
 `SignsAhead` and `LockedTo` speak of all the locks there are. A staker sees one lock at a time. These are the rules it
-can follow with what it is shown, and the two above follow from them. -/
+can follow with what it is shown, and the two above follow from them. `StakerProgram` has the program that keeps them, and those
+of the votes for the chain it holds. -/
 
 /-- The statement ends the span of a lock, or is the genesis block's. -/
 def EndsLock (N : Net ι α) (V : Statement α → Votes ι (List α)) (h : Statement α) : Prop :=
@@ -796,11 +797,12 @@ variable {ι β : Type} {slot : β → Nat} {W : Wins} {delay upto : Nat}
 
 /-- **What a staker on the rules prevotes**: a block of the chain it holds at some slot from `since` on, or a block
 that a quorum prevoted in an earlier round (so a staker that precommitted a block may vote for it again when the
-lottery's chain has moved on). `holds i n` is the chain of staker `i` at slot `n`, above the last lock. -/
-def PrevotesHeld (holds : ι → Nat → List β) (Tb : Table ι) (off : ι → Bool) (V : Votes ι (List β)) (since upto : Nat) :
+lottery's chain has moved on). `holds i n l` says that staker `i` held the chain `l`, above the last lock, at slot `n`: it may change its
+chain within a slot. -/
+def PrevotesHeld (holds : ι → Nat → List β → Prop) (Tb : Table ι) (off : ι → Bool) (V : Votes ι (List β)) (since upto : Nat) :
     Prop :=
   ∀ i r v, off i = false → V.prevote r i v = true →
-    (∃ n, since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n) ∨ ∃ r', r' < r ∧ Polka Tb V r' v
+    (∃ n l, since ≤ n ∧ n ≤ upto ∧ holds i n l ∧ v <:+ l) ∨ ∃ r', r' < r ∧ Polka Tb V r' v
 
 /-- **A staker on the rules votes on a longest chain of all it was shown.** `shown i n` is what reached staker `i` by slot
 `n`, and it holds what the rule takes of that (`tipHaving`, above the last lock `cert`). A block it prevotes that no
@@ -810,39 +812,39 @@ theorem prevote_is_on_a_longest_chain [DecidableEq β] {Tb : Table ι} {off : ι
     {since upto : Nat} {better : Nat → List β → List β → Bool} {S : List β → Prop} (hb : ByLength better S)
     {cert : List β} (hc : S cert) {shown : ι → Nat → List (Nat × List β)}
     (hs : ∀ i n e, e ∈ shown i n → cert <:+ e.2 → S e.2)
-    (held : PrevotesHeld (fun i n => tipHaving better cert (shown i n)) Tb off V since upto) {r : Nat} {i : ι}
+    (held : PrevotesHeld (fun i n l => l = tipHaving better cert (shown i n)) Tb off V since upto) {r : Nat} {i : ι}
     {v : List β} (hi : off i = false) (hv : V.prevote r i v = true) (first : ∀ r', r' < r → ¬ Polka Tb V r' v) :
     ∃ n, since ≤ n ∧ n ≤ upto ∧ v <:+ tipHaving better cert (shown i n) ∧
       ∀ e, e ∈ shown i n → cert <:+ e.2 → e.2.length ≤ (tipHaving better cert (shown i n)).length := by
-  rcases held i r v hi hv with ⟨n, h1, h2, h3⟩ | ⟨r', h1, h2⟩
+  rcases held i r v hi hv with ⟨n, _, h1, h2, rfl, h3⟩ | ⟨r', h1, h2⟩
   · exact ⟨n, h1, h2, h3, tipHaving_longest hb hc (hs i n)⟩
   · exact absurd h2 (first r' h1)
 
 /-- What the stakers on the rules hold from slot `since` on are chains that parties on the rules hold in the tree `T`
 of the chains above the last lock (`CertifiedRun.after`, `CertRun.tree`). -/
-def HoldsViable (T : Tree slot W delay upto) (off : ι → Bool) (holds : ι → Nat → List β) (since : Nat) : Prop :=
-  ∀ i n, off i = false → since ≤ n → n ≤ upto → T.Viable n (holds i n)
+def HoldsViable (T : Tree slot W delay upto) (off : ι → Bool) (holds : ι → Nat → List β → Prop) (since : Nat) : Prop :=
+  ∀ i n l, off i = false → since ≤ n → n ≤ upto → holds i n l → T.Viable n l
 
 variable {Tb : Table ι} {off : ι → Bool} {V : Votes ι (List β)} {T : Tree slot W delay upto} {since : Nat}
-  {holds : ι → Nat → List β}
+  {holds : ι → Nat → List β → Prop}
 
 /-- A block that a quorum prevoted is on the chain that some staker on the rules held, while at most two thirds of the
 stake are off the rules: the first quorum for it has a staker that voted for what it held. -/
 theorem polka_is_held (two : Tb.TwoThirds off) (hp : PrevotesHeld holds Tb off V since upto) : ∀ (r : Nat) {v : List β},
-    Polka Tb V r v → ∃ i n, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n := by
+    Polka Tb V r v → ∃ i n l, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ holds i n l ∧ v <:+ l := by
   intro r
   induction r using Nat.strongRecOn with
   | ind r ih =>
     intro v pk
     obtain ⟨i, _, pi, oi⟩ := Tb.quorum_has two pk
-    rcases hp i r v oi pi with ⟨n, a, b, c⟩ | ⟨r', lt, pk'⟩
-    · exact ⟨i, n, oi, a, b, c⟩
+    rcases hp i r v oi pi with ⟨n, l, a, b, c⟩ | ⟨r', lt, pk'⟩
+    · exact ⟨i, n, l, oi, a, b, c⟩
     · exact ih r' lt pk'
 
 /-- **A locked block is on the chain that a staker on the rules held**, while at most a third of the stake is off the
 rules. -/
 theorem locked_is_held (hV : Follows Tb off V) (ho : Tb.Third off) (hp : PrevotesHeld holds Tb off V since upto)
-    {r : Nat} {v : List β} (l : Locked Tb V r v) : ∃ i n, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ v <:+ holds i n :=
+    {r : Nat} {v : List β} (l : Locked Tb V r v) : ∃ i n c, off i = false ∧ since ≤ n ∧ n ≤ upto ∧ holds i n c ∧ v <:+ c :=
   polka_is_held ho.twoThirds hp r (lock_has_polka hV ho l)
 
 /-- **The quorum that returns certifies the chain that grew.** Let the votes be cast from slot `since` on, and take any
@@ -854,8 +856,8 @@ theorem lock_keeps_what_settled (hV : Follows Tb off V) (ho : Tb.Third off) (hh 
     (hp : PrevotesHeld holds Tb off V since upto) {r : Nat} {v : List β} (l : Locked Tb V r v) {s : Nat}
     (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β} (v₂ : T.Viable n₂ t₂) (h₂ : s + delay ≤ n₂)
     (u₂ : n₂ ≤ upto) : ∃ P, T.ruled P = true ∧ label slot P = s ∧ P <:+ t₂ ∧ (P <:+ v ∨ v <:+ P) := by
-  obtain ⟨i, n, oi, sn, un, vs⟩ := locked_is_held hV ho hp l
-  have vt := hh i n oi sn un
+  obtain ⟨i, n, c, oi, sn, un, hc, vs⟩ := locked_is_held hV ho hp l
+  have vt := hh i n c oi sn un hc
   have hd := T.delay_pos
   have su : s < upto := by omega
   obtain ⟨P, hP, eP⟩ := T.pivot_block p su
@@ -875,8 +877,8 @@ theorem lock_keeps_what_grew {gone : ι → Bool} (hV : Follows Tb off V) (ho : 
     {s : Nat} (p : Pivot W delay s) (hs : s + delay ≤ since) {n₂ : Nat} {t₂ : List β} (v₂ : T.Viable n₂ t₂)
     (h₂ : s + delay ≤ n₂) (u₂ : n₂ ≤ upto) :
     ∃ P, T.ruled P = true ∧ label slot P = s ∧ P <:+ t₂ ∧ (P <:+ v ∨ v <:+ P) := by
-  obtain ⟨i, n, oi, sn, un, vs⟩ := polka_is_held few hp r (lock_has_polka hV ho l)
-  have vt := hh i n oi sn un
+  obtain ⟨i, n, c, oi, sn, un, hc, vs⟩ := polka_is_held few hp r (lock_has_polka hV ho l)
+  have vt := hh i n c oi sn un hc
   have hd := T.delay_pos
   have su : s < upto := by omega
   obtain ⟨P, hP, eP⟩ := T.pivot_block p su
@@ -886,12 +888,12 @@ theorem lock_keeps_what_grew {gone : ι → Bool} (hV : Follows Tb off V) (ho : 
 
 /-- **The rules let a quorum that is back lock what grew, in one round.** Take any votes so far in which no quorum
 prevoted anything (the quorum was away), and a round `r` nobody has voted in. The block of a pivot `delay` slots old is
-on the chain of every staker on the rules, so each of them may prevote it; when those awake have more than two thirds
+on every chain that a staker on the rules holds by then, and each of those awake holds one (`some_`), so each of them may prevote it; when those awake have more than two thirds
 of the stake, the votes so far and theirs in round `r` are votes on the rules that lock it. (That they are cast and
 arrive is not said: there is no clock for the votes here.) -/
 theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s since₀ : Nat} (p : Pivot W delay s)
     (hs : s + delay ≤ since) (hu : since ≤ upto) (le : since₀ ≤ since) (q : Tb.Quorum (fun i => awake i && !off i))
-    (hh : HoldsViable T off holds since) {V₀ : Votes ι (List β)} {r : Nat} (hV₀ : Follows Tb off V₀)
+    (some_ : ∀ i, awake i = true → off i = false → ∃ l, holds i since l) (hh : HoldsViable T off holds since) {V₀ : Votes ι (List β)} {r : Nat} (hV₀ : Follows Tb off V₀)
     (hp₀ : PrevotesHeld holds Tb off V₀ since₀ upto)
     (fresh : ∀ r' i v, r ≤ r' → V₀.prevote r' i v = false ∧ V₀.precommit r' i v = false)
     (away : ∀ r' v, ¬ Polka Tb V₀ r' v) :
@@ -952,8 +954,9 @@ theorem a_returning_quorum_locks [DecidableEq β] {awake : ι → Bool} {s since
     · rcases hp₀ i r' v oi pv with h | ⟨r'', _, pk⟩
       · exact .inl h
       · exact absurd pk (away r'' v)
-    · obtain ⟨⟨_, rfl⟩, _⟩ := (vote_iff r' i v).mp pv
-      exact .inl ⟨since, le, hu, T.viable_through_pivot p su hP eP (hh i since oi (Nat.le_refl _) hu) hs hu⟩
+    · obtain ⟨⟨_, rfl⟩, up, _⟩ := (vote_iff r' i v).mp pv
+      obtain ⟨l, hl⟩ := some_ i up oi
+      exact .inl ⟨since, l, le, hu, hl, T.viable_through_pivot p su hP eP (hh i since l oi (Nat.le_refl _) hu hl) hs hu⟩
 
 /-- The votes for chains, as votes for the blocks above the block `c`. -/
 def _root_.PanZk.Zkvm.Samasika.Finality.Votes.above (V : Votes ι (List β)) (c : List β) : Votes ι (List β) :=
@@ -970,10 +973,10 @@ that a staker on the rules held when the votes were cast. -/
 theorem next_statements_are_held {N : Net ι β} {Vs : Statement β → Votes ι (List β)} {h p : Statement β}
     (hV : Follows (N.table h) off (Vs h)) (ho : (N.table h).Third off)
     (hp : PrevotesHeld holds (N.table h) off ((Vs h).above (h.headD [])) since upto) (n : Next N Vs h p) :
-    ∃ w i m, p = spanOn h (h.headD []) w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ w <:+ holds i m := by
+    ∃ w i m c, p = spanOn h (h.headD []) w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ holds i m c ∧ w <:+ c := by
   obtain ⟨w, r, _, l, rfl⟩ := n
-  obtain ⟨i, m, a, b, c, d⟩ := locked_is_held (hV.above (h.headD [])) ho hp (r := r) (v := w) l
-  exact ⟨w, i, m, rfl, a, b, c, d⟩
+  obtain ⟨i, m, x, a, b, c, d, e⟩ := locked_is_held (hV.above (h.headD [])) ho hp (r := r) (v := w) l
+  exact ⟨w, i, m, x, rfl, a, b, c, d, e⟩
 
 /-- **In a run whose producers keep the last locked block**, the statements that the next lock makes are of blocks of
 a chain of the run that has that block: the two halves of this file in one statement. -/
@@ -983,11 +986,11 @@ theorem CertifiedRun.next_is_of_what_grew [DecidableEq β] {better : Nat → Lis
     (hV : Follows (N.table h) off (Vs h)) (ho : (N.table h).Third off)
     (hh : HoldsViable (R.after.tree rule) off holds since)
     (hp : PrevotesHeld holds (N.table h) off ((Vs h).above R.cert) since upto) (n : Next N Vs h p) :
-    ∃ w i m, p = spanOn h R.cert w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ w <:+ holds i m ∧
-      R.chain (holds i m ++ R.cert) := by
+    ∃ w i m c, p = spanOn h R.cert w ∧ off i = false ∧ since ≤ m ∧ m ≤ upto ∧ holds i m c ∧ w <:+ c ∧
+      R.chain (c ++ R.cert) := by
   rw [← hc] at hp
-  obtain ⟨w, i, m, e, oi, a, b, c⟩ := next_statements_are_held hV ho hp n
-  exact ⟨w, i, m, hc ▸ e, oi, a, b, c, (hh i m oi a b).1⟩
+  obtain ⟨w, i, m, x, e, oi, a, b, c, d⟩ := next_statements_are_held hV ho hp n
+  exact ⟨w, i, m, x, hc ▸ e, oi, a, b, c, d, (hh i m x oi a b c).1⟩
 
 end Return
 

@@ -538,6 +538,20 @@ impl Seat {
         if self.voted.is_some_and(|(n, at)| n == number && c.now_ms < at + c.round_ms / 2) {
             return Ok(vec![]);
         }
+        // Once a quorum prevoted a block it votes in later rounds, for that block or for one that the call shows such prevotes for. The chain it holds has that block then for the sake of who may be
+        // locked on it, and what goes on from there is on no chain that the lottery chose (Lean `StakerProgram`, `Staker.call`). Whoever asks for that has not heard of those prevotes.
+        let mut unheard = false;
+        if let Some((p, _)) = k.polka() {
+            let (r, v) = (p.ballot.lane.round, p.ballot.batch);
+            self.calls.retain(|x| {
+                let good = x.batch == v || x.polka.is_some();
+                unheard |= x.round > r && !good;
+                x.round > r && good
+            });
+        }
+        if unheard {
+            return self.show_polka(c);
+        }
         // This is what makes a lock a lock of the chain that grew: more than a third of the stake, on the rules, held it (Lean `CertifiedGrowth.PrevotesHeld`, `PrevotesAbove`).
         let old = |x: &Call| x.polka.is_none() && is_old(k, c.l1_slot, x.round);
         let above = |x: &Call| {

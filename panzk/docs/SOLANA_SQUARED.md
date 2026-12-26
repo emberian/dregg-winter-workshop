@@ -545,7 +545,9 @@ tenth of a second to make), and a signature.
 * **The lock** is a vote of the stake. The producers are the committee, each with one key for its blocks, its votes and its registration, and a vote weighs what stands behind its staker in the
   table by which the block is certified (`Common::weigh`, Lean `Finality.one_lock`). So the quorum turns over with the table, and a member that has left, or was convicted, has a vote of no
   weight. A staker whom the manifest does not name has registered no keys for votes: its stake is in the total and votes for nothing. The votes of the first number without a lock are for a block of that number or any above it, and a lock at a block is
-  of all the blocks up to it. A member prevotes only a block on the chain it holds. It goes on to the next number by a lock and never by a certificate, which may be of a block in the middle of what one
+  of all the blocks up to it. A member prevotes only a block on the chain it holds; once it
+  knows that a quorum prevoted one, only that block or one it is shown a quorum's prevotes for, and in later rounds. In a round up to the one it is locked in it prevotes nothing. Lean `Samasika/StakerProgram` is this program, and has the rules that
+  `Finality` asks of a staker as theorems about it. It goes on to the next number by a lock and never by a certificate, which may be of a block in the middle of what one
   lock has (`VotesAtLocks`).
 * **A round of votes** is the slot of the block voted on, so there are always more, and nobody uses them up. The maker of the last block asks for the votes, and every other producer does when nothing came of that in four rounds' time. A
   block that a quorum prevoted is proposed again in the round of a later slot. The rounds that orders are sealed to are others: the number of blocks known for the batch's number.

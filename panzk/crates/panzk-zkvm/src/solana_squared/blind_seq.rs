@@ -855,7 +855,9 @@ impl Member {
         if s.prevoted.is_some_and(|r| r >= lane.round) || s.released {
             return None;
         }
-        if s.locked.is_some_and(|(r, v)| v != root && !later(r)) {
+        // A round up to the one it is locked in is over for it. The block it is locked on may be another than one it precommitted before, and a vote for it there would need a quorum's prevotes from before
+        // that round, which nobody has shown (Lean `MemberVotes.tooth_a_round_before_the_lock`).
+        if s.locked.is_some_and(|(r, v)| lane.round <= r || v != root && !later(r)) {
             return None;
         }
         s.prevoted = Some(lane.round);

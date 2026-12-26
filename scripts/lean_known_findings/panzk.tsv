@@ -271,12 +271,7 @@ premise never established	PanZk.Zkvm.Samasika.Certify.Takes	run
 premise never established	PanZk.Zkvm.Samasika.EpochTables.InOrder	run
 premise never established	PanZk.Zkvm.Samasika.Extends	run
 premise never established	PanZk.Zkvm.Samasika.Finality.ByLength	run
-premise never established	PanZk.Zkvm.Samasika.Finality.HoldsViable	trust: an honest member keeps this rule
 premise never established	PanZk.Zkvm.Samasika.Finality.OneABlock	run
-premise never established	PanZk.Zkvm.Samasika.Finality.PrevotesHeld	trust: an honest member keeps this rule
-premise never established	PanZk.Zkvm.Samasika.Finality.SignsAhead	trust: an honest member keeps this rule
-premise never established	PanZk.Zkvm.Samasika.Finality.SignsLocked	trust: an honest member keeps this rule
-premise never established	PanZk.Zkvm.Samasika.Finality.VotesAtLocks	trust: an honest member keeps this rule
 premise never established	PanZk.Zkvm.Samasika.Floor	trust: the count of slots that the lottery gives (a probability, not computed here)
 premise never established	PanZk.Zkvm.Samasika.ForkFloor	trust: the count of slots that the lottery gives (a probability, not computed here)
 premise never established	PanZk.Zkvm.Samasika.Keys.Label.Small	run
