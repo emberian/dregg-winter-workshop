@@ -2,6 +2,7 @@
 import Dreggference.Evm.StateHolds
 import Dreggference.Evm.TxPlain
 import Dreggference.Evm.StateInvBody
+import Dsig.Tooth
 
 /-!
 # A block's access log: every operation of a block body between two states, as words
@@ -19,8 +20,8 @@ view are held by the same tries, unless two of their codes have one Keccak-256 d
 
 **What an operation's statement exposes** (`OpStmt`): its reads and writes as `(key, word)` lists,
 and a predicate on the block output before and after it (gas counters and the other non-state
-parts of Jaune's `Body.Prefix`), and what it hashes on each prefix (`seen`: the codes its proof
-compares with code hashes). Its one field `run`: for every prefix whose state has the read
+parts of Jaune's `Body.Prefix`), and the requests for its code checker. The checker hashes each
+input and tests the recorded replies. `OpStmt.run` proves that for every prefix whose state has the read
 words at the read keys, whose block output meets `pre`, and among whose `seen` no two byte strings
 have one Keccak-256 digest, `Body.step` succeeds, the output meets
 `post`, and the view after is the view before updated by the writes (`upd`). This is a frame
@@ -265,21 +266,63 @@ theorem holds_congr {st st' : State} (h : view st = view st') (nb : ¬ Clash (co
 
 /-! ## What an operation's statement exposes -/
 
-/-- **An operation's statement**, as the block needs it: the words it reads and writes, what it
-needs of the block output before it (`pre`) and gives after it (`post`), and what its proof hashes
-on a prefix (`seen`). `run`: for every prefix whose state has the read words at the read keys,
-whose block output meets `pre`, and among whose `seen` no two byte strings have one Keccak-256
-digest, `Body.step` succeeds, the output after meets `post`, and the view after is the view before
-updated by the writes. -/
+/-- The operation proof's code check. Every request records both the code and the
+digest computed for it. These are proof-side queries, independent of EVM SHA3 opcodes. -/
+def codeQueries (xs : List Raw) : List (Raw × Raw) :=
+  xs.map fun x => (x, kec x)
+
+/-- A digest may be reused only for the same code. Compare the replies that were logged. -/
+def consistent (log : List (Raw × Raw)) : Bool :=
+  log.all fun a => log.all fun b => decide (a.2 = b.2 → a.1 = b.1)
+
+theorem consistent_queries (xs : List Raw) :
+    consistent (codeQueries xs) = true ↔ ¬ Clash xs := by
+  simp only [consistent, codeQueries, List.all_eq_true, List.mem_map, decide_eq_true_eq]
+  constructor
+  · rintro h ⟨x, hx, y, hy, ne, eq⟩
+    exact ne (h _ ⟨x, hx, rfl⟩ _ ⟨y, hy, rfl⟩ eq)
+  · rintro h _ ⟨x, hx, rfl⟩ _ ⟨y, hy, rfl⟩ eq
+    exact Classical.byContradiction fun ne => h ⟨x, hx, y, hy, ne, eq⟩
+
+/-- The checker permits repeated code and rejects a changed input with a copied reply. -/
+#tooth rejects_copied_digest : ∀ x y : Raw, x ≠ y →
+    consistent (codeQueries [x, x]) = true ∧ consistent [(x, kec x), (y, kec x)] = false := by
+  intro x y ne
+  simp [consistent, codeQueries, ne, Ne.symm ne]
+
+/-- The proof of an operation specifies the code requests to issue at the incoming prefix.
+The execution obligation consumes a successful check of their computed replies. -/
 structure OpStmt (X : Address → Prop) (block : BlockContext) (op : BodyOperation) where
   reads : List (Key × Val)
   writes : List (Key × Val)
   pre : BlockOutput → Prop
   post : BlockOutput → Prop
-  seen : Body.Prefix → List Raw
-  run : ∀ p : Body.Prefix, StateOk X p.state → (∀ e ∈ reads, view p.state e.1 = e.2) →
-    pre p.toBlockOutput → ¬ Clash (seen p) →
+  requests : Body.Prefix → List Raw
+  checked : ∀ p : Body.Prefix, StateOk X p.state → (∀ e ∈ reads, view p.state e.1 = e.2) →
+    pre p.toBlockOutput → consistent (codeQueries (requests p)) = true →
     ∃ p', Body.step block p op = .ok p' ∧ post p'.toBlockOutput ∧ view p'.state = upd (view p.state) writes
+
+namespace OpStmt
+
+variable {block : BlockContext} {op : BodyOperation} (s : OpStmt X block op)
+
+/-- The transcript at exactly the prefix where the operation is attempted. -/
+def transcript (p : Body.Prefix) := codeQueries (s.requests p)
+
+/-- Callers see only inputs of the computed transcript. -/
+def seen (p : Body.Prefix) := (s.transcript p).map Prod.fst
+
+theorem seen_eq (p : Body.Prefix) : s.seen p = s.requests p := by
+  simp [seen, transcript, codeQueries, List.map_map, Function.comp_def]
+
+theorem run (p : Body.Prefix) (ok : StateOk X p.state) (hr : ∀ e ∈ s.reads, view p.state e.1 = e.2)
+    (hp : s.pre p.toBlockOutput) (hc : ¬ Clash (s.seen p)) :
+    ∃ p', Body.step block p op = .ok p' ∧ s.post p'.toBlockOutput ∧
+      view p'.state = upd (view p.state) s.writes := by
+  rw [s.seen_eq] at hc
+  exact s.checked p ok hr hp ((consistent_queries _).mpr hc)
+
+end OpStmt
 
 /-- **A transaction's statement**: as `OpStmt`, on Jaune's `Transaction.run`. This is what a
 per-transaction circuit's theorem must give the block: the words it reads (its read set), the
@@ -304,8 +347,9 @@ def TxStmt.op {block : BlockContext} {tx : Jaune.Transaction} {index : Nat} (s :
   writes := s.writes
   pre := s.pre
   post := s.post
-  seen := fun p => s.seen p.state p.toBlockOutput
-  run := fun p hI hr hp hc => by
+  requests := fun p => s.seen p.state p.toBlockOutput
+  checked := fun p hI hr hp hc => by
+    have hc := (consistent_queries _).mp hc
     obtain ⟨r, out', hrun, hpost, hv⟩ := s.run p.state p.toBlockOutput hI hr hp hc
     refine ⟨Body.Prefix.ofBlockOutput r.state out', ?_, hpost, hv⟩
     simp only [Body.step, Body.stepWith, hrun, bind, Except.bind, pure, Except.pure]
@@ -329,6 +373,38 @@ def Stmts.seenAlong {block : BlockContext} : {ops : List BodyOperation} → Stmt
     match Body.step block p op with
     | .ok p' => ss.seenAlong p'
     | .error _ => []
+
+/-- Issue the checks at successive prefixes, stopping at the first failed step. -/
+def Stmts.transcriptAlong {block : BlockContext} :
+    {ops : List BodyOperation} → Stmts X block ops → Body.Prefix → List (Raw × Raw)
+  | _, .nil, _ => []
+  | _, @Stmts.cons _ _ op _ s ss, p => s.transcript p ++
+    match Body.step block p op with
+    | .ok p' => ss.transcriptAlong p'
+    | .error _ => []
+
+theorem Stmts.transcript_eq {block : BlockContext} {ops : List BodyOperation}
+    (ss : Stmts X block ops) (p : Body.Prefix) :
+    ss.transcriptAlong p = codeQueries (ss.seenAlong p) := by
+  induction ss generalizing p with
+  | nil => rfl
+  | @cons op _ s ss ih =>
+    simp only [transcriptAlong, seenAlong, OpStmt.seen_eq, OpStmt.transcript, codeQueries, List.map_append]
+    cases Body.step block p op with
+    | error _ => rfl
+    | ok p' => simp only [ih, codeQueries]
+
+/-- A reported collision requires two distinct inputs and a common reply in the
+transcript of the reached operations. -/
+theorem Stmts.clash_queries {block : BlockContext} {ops : List BodyOperation}
+    (ss : Stmts X block ops) (p : Body.Prefix) (h : Clash (ss.seenAlong p)) :
+    ∃ x y d, x ≠ y ∧ (x, d) ∈ ss.transcriptAlong p ∧ (y, d) ∈ ss.transcriptAlong p := by
+  obtain ⟨x, hx, y, hy, ne, eq⟩ := h
+  rw [ss.transcript_eq]
+  refine ⟨x, y, kec x, ne, List.mem_map.mpr ⟨x, hx, rfl⟩, List.mem_map.mpr ⟨y, hy, ?_⟩⟩
+  simp [eq]
+
+#assert_std_axioms consistent_queries rejects_copied_digest OpStmt.run Stmts.transcript_eq Stmts.clash_queries
 
 /-- **The log fits the statements**: from the entries `cur` (the `before` entries, then the
 writes so far) and a block output meeting `P`, each statement's `pre` holds, its reads are the
@@ -639,8 +715,8 @@ def withdrawalsStmt (block : BlockContext) (ws : List Withdrawal) (index : Nat) 
   writes := wdWrites cur ws
   pre := Q
   post := Q
-  seen := fun _ => []
-  run := fun p hI hr hQp _ => by
+  requests := fun _ => []
+  checked := fun p hI hr hQp _ => by
     refine ⟨_, rfl, hQ _ _ _ hQp, ?_⟩
     refine view_processWithdrawals ws cur p.state hI hok fun w hw => ?_
     have := hr _ (List.mem_map_of_mem (f := fun w => (Key.acct w.address, Val.acct (cur w.address))) hw)

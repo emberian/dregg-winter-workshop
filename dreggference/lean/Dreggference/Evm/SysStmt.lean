@@ -228,8 +228,9 @@ def sysStmt {block : BlockContext} (target : Address) (dataE : Except Transition
   writes := writes
   pre := Q
   post := Q
-  seen := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
-  run := fun p _ hr hQp hc => by
+  requests := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  checked := fun p _ hr hQp hc => by
+    have hc := (consistent_queries _).mp hc
     obtain ⟨hcode, g1, hho, hv⟩ := sys_view hc hTc hR hnet hr
     subst hdata
     cases o with
@@ -286,8 +287,9 @@ def requestStmt {block : BlockContext} (type : UInt8) (target : Address) (index 
   writes := writes
   pre := m.Holds
   post := { m with reqs := reqAfter m.reqs type out }.Holds
-  seen := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
-  run := fun p _ hr hp hc => by
+  requests := fun p => (p.state.get target).code.data.toList :: code.data.toList :: seen p.state
+  checked := fun p _ hr hp hc => by
+    have hc := (consistent_queries _).mp hc
     obtain ⟨hcode, g1, ⟨e, hrun, hve, hrf⟩, hv⟩ := sys_view hc hTc hR hnet hr
     obtain ⟨res, hres, hst, herr, hout⟩ := sys_finished (data := []) hsg hdel hpre hrun hrf
     rw [← hcode] at hres
@@ -459,8 +461,8 @@ def depositStmt (block : BlockContext) (m : OutW) : OpStmt X block .depositReque
   writes := []
   pre := m.Holds
   post := { m with reqs := depAfter m.reqs m.deps }.Holds
-  seen := fun _ => []
-  run := fun p _ _ hp _ => by
+  requests := fun _ => []
+  checked := fun p _ _ hp _ => by
     let p' : Body.Prefix := { p with
       requests := if m.deps.length > 0 then p.requests ++ [depositRequestType ++ m.deps] else p.requests }
     refine ⟨p', ?_, ⟨hp.gas, hp.blob, hp.keys, (parseDepositRequests_congr rfl).trans hp.deps, ?_⟩, rfl⟩
@@ -477,8 +479,8 @@ def buildStmt (block : BlockContext) (Q : BlockOutput → Prop)
   writes := []
   pre := Q
   post := Q
-  seen := fun _ => []
-  run := fun p _ _ hp _ =>
+  requests := fun _ => []
+  checked := fun p _ _ hp _ =>
     ⟨{ p with blockAccessList := match block.rules.blockAccessListRules with
         | none => []
         | some _ => p.blockAccessListBuilder.build }, rfl, hQ p.toBlockOutput _ hp, rfl⟩
@@ -490,8 +492,8 @@ def limitStmt (block : BlockContext) (Q : BlockOutput → Prop) : OpStmt X block
   writes := []
   pre := fun o => Q o ∧ checkBlockAccessListGasLimit block.rules block.gasLimit o.blockAccessList = .ok ()
   post := Q
-  seen := fun _ => []
-  run := fun p _ _ hp _ => by
+  requests := fun _ => []
+  checked := fun p _ _ hp _ => by
     have h2 : checkBlockAccessListGasLimit block.rules block.gasLimit p.blockAccessList = .ok () := hp.2
     refine ⟨p, ?_, hp.1, rfl⟩
     simp only [Body.step, Body.stepWith, h2, bind, Except.bind, pure, Except.pure]
