@@ -1,23 +1,338 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Open an account, send or request SOL, and follow the batch that settles each payment.
-import { For, type JSX, Match, Show, Switch, createEffect, createResource, createSignal } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Entry } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
 import { type Home, live } from "../explorer";
-import { about, ago, base58, count, decimal, lasts, plainly, said, short, sol, some, units } from "../format";
-import type { Session } from "../session";
-import { Code2D, Copy, CopyButton, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
-import { did, took } from "./explorer/batches";
-import { RecoveryCode, SignOut, Unsaved } from "./keys";
+import { TOKEN, about, ago, base58, count, decimal, lasts, money, plainly, said, short, sol, some, token, units } from "../format";
+import type { Me, Session } from "../session";
+import { Code2D, Copy, CopyButton, type Fact, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
+import { took } from "./explorer/batches";
+import { Keys, Unsaved } from "./keys";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
-import { People, To, Waits, Who, YourName, addressed } from "./names";
+import { People, To, Waits, Who, addressed } from "./names";
+import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
+import { TradeCash } from "./trade_cash";
+import { Crossing } from "./crossing";
+import { priceOf } from "./ranges";
 import { ByPasskey, Locked } from "./passkey";
 import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 
-type Way = "send" | "add" | "withdraw" | "request" | "name";
-const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"], ["name", "Your name"]];
+type Personal = { chain: Chain; session: Session };
+const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["keys", "Keys"]] as const;
+
+export function You(p: Personal & { at: string }) {
+  const { chain, session } = p;
+  let tabs!: HTMLElement;
+  createEffect(() => {
+    const page = p.at;
+    queueMicrotask(() => {
+      if (!tabs.isConnected || page !== p.at) return;
+      const selected = tabs.querySelector<HTMLElement>("[aria-current]");
+      if (selected) tabs.scrollLeft = selected.offsetLeft - tabs.offsetLeft - 80;
+    });
+  });
+  return <>
+    <nav ref={tabs} class="tabs" aria-label="You">
+      <For each={SECTIONS}>{([path, label]) =>
+        <a href={path ? "#/you/" + path : "#/you"} aria-current={path === p.at ? "page" : undefined}>{label}</a>}
+      </For>
+    </nav>
+    <Switch fallback={<><h1>Page unavailable</h1><a href="#/you">View your accounts</a></>}>
+      <Match when={p.at === ""}><Accounts chain={chain} session={session} /></Match>
+      <Match when={p.at === "pay"}><Wallet chain={chain} session={session} /></Match>
+      <Match when={p.at === "notes"}><TradeCash chain={chain} session={session} kind="balance" address="" /></Match>
+      <Match when={p.at === "crossing"}><Crossing chain={chain} session={session} /></Match>
+      <Match when={p.at === "keys"}><Keys chain={chain} session={session} /></Match>
+    </Switch>
+  </>;
+}
+
+function Accounts(p: Personal) {
+  const { chain, session } = p, [step, setStep] = createSignal("");
+  const opens = doing(() => opened(chain, session, setStep));
+  return <>
+    <h1>Your accounts</h1>
+    <Show when={opens.state().is === "busy"}><p class="empty" role="status">{step()}</p></Show>
+    <Outcome of={opens} />
+    <Switch fallback={<p class="empty" role="status">Reading your wallet…</p>}>
+      <Match when={session.elsewhere()}><p class="banner">Your wallet is on {session.elsewhere()}. <a href="#/network/node">Check the network</a>.</p></Match>
+      <Match when={session.me() && session.waits()}><Locked session={session} /></Match>
+      <Match when={!session.me() && chain.network() && !session.opening()}>
+        <div class="narrow">
+          <Panel title={session.waits() ? "Reopen your account" : "Open an account"}>
+            <div class="form"><Begin chain={chain} session={session} then={() => opens.start()} /></div>
+          </Panel>
+          <p class="fine">Test SOL has no monetary value. <a href="#/docs/user-manual">Using Solana²</a></p>
+        </div>
+      </Match>
+      <Match when={session.me() && chain.network()}>
+        <Show when={session.trouble()}>{reason => <p class="banner" role="alert">
+          Wallet data may be out of date. {reason()} <button class="text" type="button" onClick={() => void session.refresh()}>Retry</button>
+        </p>}</Show>
+        <Show when={session.view() && session.me()} keyed
+          fallback={<Show when={!session.trouble()}><p class="empty" role="status">Reading balances…</p></Show>}>
+          {me => <Holdings chain={chain} session={session} me={me} />}
+        </Show>
+      </Match>
+    </Switch>
+  </>;
+}
+
+function Holdings(p: Personal & { me: Me }) {
+  const { chain, session, me } = p, objects = directory(chain);
+  const [key, { refetch }] = createResource(() => session.accountKey());
+  const account = () => good(session.view()?.account);
+  const here = () => account()?.plain ? me.publicKey : key.error ? undefined : key();
+  const show = doing(() => session.show());
+  const notes = createMemo(() => {
+    const totals = new Map<string, bigint>();
+    if (session.showing()) for (const note of session.view()?.notes ?? [])
+      if (!note.spent) totals.set(note.asset, (totals.get(note.asset) ?? 0n) + BigInt(note.amount));
+    return [...totals].map(([asset, amount]) => money(asset, amount, session.asset()));
+  });
+  return <div class="columns">
+    <div class="stack wide">
+      <Panel title={chain.network()?.name ?? "Balances"} side={<a href="#/you/pay">Send or request SOL</a>}>
+        <Switch fallback={<p class="empty">No public account yet. <a href="#/you/pay">Open an account</a></p>}>
+          <Match when={bad(session.view()?.account)}>{e => <p class="outcome" role="alert" data-is="failed">
+            Couldn’t read your public balance. {e()} <button type="button" class="text" onClick={() => void session.refresh()}>Retry</button>
+          </p>}</Match>
+          <Match when={account()}>{a => <Show when={a().mine || a().plain} fallback={<p class="banner" role="alert">This wallet cannot spend from the account at this address. Do not deposit to it.</p>}>
+            <p class="balance">{sol(a().lamports)}</p>
+            <Facts of={[
+              ...(a().tokens !== "0" ? [["Tokens", money(a().asset, a().tokens, session.asset())] as Fact] : []),
+              [a().plain ? "Program account" : "Public account", <Show when={!key.error || a().plain} fallback={<button type="button" class="text" onClick={() => void refetch()}>Retry address</button>}>
+                <Show when={session.addressReady().done && here()} fallback={key.loading ? "Reading address…" : <NotYet session={session} />}>
+                  {k => <span class="actions"><Copy text={base58(k())} what="your Solana² address" /><a href={"#/network/account/" + base58(k())}>History</a></span>}
+                </Show>
+              </Show>],
+              ["As of", <a href={"#/network/batch/" + a().seq}>Batch {a().seq}</a>],
+            ]} />
+            <Show when={!a().plain} fallback={<p class="fine">Use <a href="#/you/crossing">Move SOL</a> for this account.</p>}>
+              <p class="fine">Use a payment request to receive SOL. A normal Solana transfer to your Solana² account can lose your funds.</p>
+            </Show>
+          </Show>}</Match>
+        </Switch>
+        <Facts of={[
+          ["Solana address", <Copy text={me.address} what="your Solana address" />],
+          ["Solana balance", <Show when={good(session.view()?.solana)} fallback={bad(session.view()?.solana) ?? "Reading…"}>{s => sol(s().balance)}</Show>],
+        ]} />
+        <Show when={chain.runs().notes && chain.state()?.of}>
+          <h3>Private notes</h3>
+          <Show when={!bad(session.view()?.batch)} fallback={<p role="alert" class="outcome" data-is="failed">Couldn’t verify notes. {bad(session.view()?.batch)}</p>}>
+          <Show when={session.showing() && show.state().is !== "busy"} fallback={
+            <Go of={show} name="Show private balance" busy="Reading notes…" quiet />
+          }>
+            <Show when={chain.state()?.of?.recordsWhole === false}><p class="notice">This node has a partial payment history. Some notes may be missing.</p></Show>
+            <Show when={notes().length} fallback={<p class="empty">No unspent notes found.</p>}>
+              <p class="amount">{notes().join(" + ")}</p>
+            </Show>
+            <a href="#/you/notes">Manage notes</a>
+          </Show></Show>
+        </Show>
+      </Panel>
+      <Positions chain={chain} session={session} objects={objects} here={here()} />
+    </div>
+    <div class="stack">
+      <Unsaved session={session} holds={(!!account()?.mine && (account()?.lamports !== "0" || account()?.tokens !== "0")) || notes().length > 0} />
+      <Waiting chain={chain} session={session} />
+      <Show when={session.view()?.activity.length} fallback={<Panel title="Activity"><p class="empty">No activity in this browser yet.</p></Panel>}>
+        <Activity chain={chain} session={session} />
+      </Show>
+      <Show when={chain.runs().names}>
+        <Panel title="Names" side={<a href="#/apps/names">Manage names</a>}>
+          <Show when={session.view()?.names.length} fallback={<p class="empty">No names registered in this browser.</p>}>
+            <ul class="rows"><For each={session.view()?.names}>{name => <li>
+              <strong>@{name}</strong><a href="#/apps/names">Registered name</a>
+            </li>}</For></ul>
+          </Show>
+          <Contacts session={session} />
+        </Panel>
+      </Show>
+    </div>
+  </div>;
+}
+
+function Contacts(p: { session: Session }) {
+  const [contacts] = createResource(() => p.session.people());
+  const list = () => contacts.error ? undefined : contacts();
+  return <Show when={!contacts.error} fallback={<p class="empty">Contacts unavailable.</p>}>
+    <Show when={list()?.length}><h3>Saved contacts</h3>
+      <ul class="rows"><For each={list()}>{c => <li><strong>{c.petname}</strong><div>{c.name ? "@" + c.name : "No name"}</div></li>}</For></ul>
+    </Show>
+  </Show>;
+}
+
+
+type Position = { href: string; name: string; holding: string; status: string };
+
+// The maker of a book is a ledger address, but ranges and basket orders use the signing key.
+function openPositions(things: readonly Thing[], key: string, here: string | undefined, deals: string | undefined) {
+  const rows: Position[] = [];
+  for (const t of things) {
+    const href = objectHref(t), name = nameOf(t);
+    const add = (holding: string, status: string) => rows.push({ href, name, holding, status });
+    switch (t.kind) {
+      case "clmm":
+        for (const r of t.of.ranges) if (r.owner === key) {
+          const active = BigInt(r.lower) <= BigInt(t.of.sqrtPrice) && BigInt(t.of.sqrtPrice) < BigInt(r.upper);
+          const range = decimal(priceOf(r.lower), 9) + " to " + decimal(priceOf(r.upper), 9) + " SOL/" + TOKEN;
+          if (r.liquidity !== "0") add(range, active ? "In range" : "Out of range");
+          if (r.due.lamports !== "0" || r.due.tokens !== "0") add(sol(r.due.lamports) + " + " + token(r.due.tokens), "Fees and unused funds");
+        }
+        break;
+      case "book":
+        for (const s of t.of.slots) if (here && s.maker && t.of.makers[s.maker - 1] === here) {
+          if (s.qty !== "0") add((s.ask ? "Sell " : "Buy ") + token(s.qty), sol(s.price) + " per " + TOKEN);
+          if (s.owed !== "0") add(s.ask ? sol(s.owed) : token(s.owed), "To collect");
+        }
+        break;
+      case "hall":
+      case "claims": {
+        const hall = t.kind === "hall" ? t.of : t.of.hall;
+        if (!hall) break;
+        const names = t.kind === "hall" ? t.of.market.goods.map(g => g.name) : t.of.of.legs;
+        for (const order of hall.waiting) if (order.owner === key) {
+          const [first, last] = order.basket;
+          add((order.sell ? "Sell " : "Buy ") + order.lots + " × " + names.slice(first, last + 1).join(" + "), "Batch " + order.batch + " pending");
+        }
+        for (const order of hall.ended) if (order.owner === key) {
+          const parts = "takes" in order
+            ? order.takes.map(x => x.asset === "0" ? sol(x.amount) : x.amount + " " + (t.kind === "hall" ? t.of.market.goods.find(g => g.asset === x.asset)?.name ?? x.asset : x.asset))
+            : [sol(order.lamports), ...order.legs.map(x => x.amount + " " + names[x.leg])];
+          add(parts.join(", ") || "Batch " + order.batch, "Collect");
+        }
+        break;
+      }
+      case "agent":
+        for (const d of t.of.dues) {
+          if (d.way === "here" && d.to === deals) add(sol(d.lamports), "Collect");
+          if (d.way === "above" && d.to === key) add(sol(d.lamports), "To Solana");
+        }
+        for (const d of t.of.asset_dues ?? []) if (d.to === deals)
+          add(d.deltas.map(x => money(x.asset, x.amount)).join(", "), "Owed");
+        for (const [letters, status] of [[t.of.inbox, "In inbox"], [t.of.cut?.letters, "In current episode"], [t.of.last?.letters, "Last episode"]] as const) {
+          const n = letters?.filter(l => l.from === deals).length;
+          if (n) add(some(n, "letter"), status);
+        }
+        break;
+      case "contract":
+        if (t.of.owner === deals || t.of.owner === here) add(sol(t.of.bounty) + " bounty", "Owner");
+        break;
+      case "identity":
+        if (t.of.stewards.includes(key)) add("Verifier", "Steward");
+        break;
+      case "child":
+        if (t.holder === here) add("Child accounts", "Holder");
+        break;
+    }
+  }
+  return rows;
+}
+
+function Positions(p: Personal & { objects: Directory; here: string | undefined }) {
+  const { chain, session, objects } = p, me = session.me()!;
+  const [deals, setDeals] = createSignal<string>();
+  const [found, setFound] = createSignal<Position[]>([]);
+  const [errors, setErrors] = createSignal<string[]>([]);
+  const [checked, setChecked] = createSignal<string>();
+  const rows = createMemo(() => {
+    const result = openPositions(objects.all(), me.publicKey, p.here, chain.network()?.oneTime ? p.here : deals());
+    const notes = objects.all().find(t => t.kind === "notes");
+    for (const w of session.view()?.waiting ?? []) {
+      const give = w.sell ? token(w.amount) : sol(w.amount), get = w.sell ? sol(w.least) : token(w.least);
+      result.push({ href: notes ? objectHref(notes) : "#/you/notes", name: "Private offer", holding: give + " for at least " + get, status: "Until slot " + w.until });
+    }
+    return result.concat(found());
+  });
+
+  // A deliberate check, scoped to the current wallet. Some requests can prompt the
+  // extension or tell the node which asset accounts to look up. Don't poll them.
+  let active = true;
+  onCleanup(() => { active = false; });
+  const scan = doing(async () => {
+    const ledger = session.ledger(), things = objects.all(), batches = chain.state()?.batches;
+    setFound([]); setErrors([]); setChecked(undefined); setDeals(undefined);
+    async function read(section: string, run: () => Promise<Position[]>) {
+      if (!active) return;
+      try {
+        const entries = await run();
+        if (active) setFound(old => old.concat(entries));
+      } catch (error) {
+        if (active) setErrors(old => [...old, section + " unavailable. " + said(error)]);
+      }
+    }
+    if (!chain.network()?.oneTime) await read("Payments and apps", async () => {
+      const address = await session.dealsAt();
+      if (!active) return [];
+      setDeals(address);
+      const balance = await ledger.dealt();
+      return balance === undefined ? [] : [{ name: "Payments and apps", href: "#/network/account/" + base58(address), holding: sol(balance), status: "Separate balance" }];
+    });
+    const hall = things.find(t => t.kind === "hall");
+    if (hall) await read("Bundle assets", async () =>
+      (await ledger.goods()).filter(g => g.amount !== "0").map(g => ({
+        name: g.name, href: objectHref(things.find(t => t.kind === "store" && t.good.asset === g.asset) ?? hall),
+        holding: count(BigInt(g.amount)), status: "Available",
+      })));
+    for (const t of things) if (t.kind === "claims" && t.of.notes) {
+      if (session.hasExtension() && !session.showing()) break;
+      await read(t.of.name, async () => {
+        const held = await ledger.claimsIn(t.address);
+        return t.of.of.legs.flatMap((name, i) => {
+          const n = held.reduce((total, c) => c.leg === i ? total + BigInt(c.amount) : total, 0n);
+          return n ? [{ name: t.of.name, href: objectHref(t), holding: count(n) + " " + name, status: t.of.outcome ? "Settled" : "Open" }] : [];
+        });
+      });
+    }
+    if (chain.runs().studio) await read("Studio", async () => {
+      const { studio } = await import("../studio");
+      if (!active) return [];
+      return (await session.pieces(studio)).filter(x => x.mine).map(x => ({
+        name: "Piece " + x.number, href: "#/" + RECORDS.piece[1] + "/" + x.number, holding: "Studio", status: x.shown ? "Public picture" : "Private picture",
+      }));
+    });
+    if (chain.runs().credentials) await read("Credentials", async () =>
+      (await session.credentials.list()).map(c => ({
+        name: RECORDS.credential[0], href: "#/" + RECORDS.credential[1], holding: "Issuer " + short(c.issuer),
+        status: c.standing ? "Listed in era " + c.standing.era : "Not currently listed",
+      })));
+    if (active) setChecked(batches);
+  });
+  return <Panel title="Positions and holdings" side={<a href="#/markets">Markets</a>}>
+    <Show when={objects.read()} fallback={<p class="empty" role="status">Reading positions…</p>}>
+      <Show when={objects.silent().length}><p class="outcome" data-is="failed" role="alert">
+        Couldn’t load {objects.silent().join(", ")}. <button type="button" class="text" onClick={objects.retry}>Retry</button>
+      </p></Show>
+      <Show when={rows().length} fallback={<p class="empty">{objects.silent().length ? "No positions in the available data." : "No positions found in the public listings."}</p>}>
+        <table class="stacks">
+          <thead><tr><th scope="col">Object</th><th scope="col">Position</th><th scope="col">Status</th></tr></thead>
+          <tbody><For each={rows()}>{row => <tr>
+            <td data-name="Object"><a href={row.href}>{row.name}</a></td>
+            <td data-name="Position">{row.holding}</td><td data-name="Status">{row.status}</td>
+          </tr>}</For></tbody>
+        </table>
+      </Show>
+      <Show when={!chain.network()?.oneTime || chain.runs().markets || chain.runs().studio || chain.runs().credentials}>
+        <p class="fine">Check this wallet for additional balances, claims, pieces and credentials. The node sees which asset accounts you check.</p>
+        <Show when={session.hasExtension() && !session.showing() && chain.runs().markets}>
+          <p class="fine">To include claims, show your private balance first.</p>
+        </Show>
+        <Go of={scan} name={checked() ? "Check again" : "Check wallet holdings"} busy="Checking your wallet…" quiet />
+        <Show when={checked()}><p class="fine" role="status">
+          {checked() !== chain.state()?.batches ? "New batches since your last wallet check." : errors().length ? "Some holdings couldn’t be checked." : found().length ? "Wallet holdings updated." : "No additional balances found."}
+        </p></Show>
+        <For each={errors()}>{error => <p class="outcome" data-is="failed" role="alert">{error}</p>}</For>
+      </Show>
+    </Show>
+  </Panel>;
+}
+
+type Way = "send" | "add" | "withdraw" | "request";
+const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"]];
 
 export function Wallet(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [way, setWay] = createSignal<Way>("send"), [asks, setAsks] = createSignal(false), [step, setStep] = createSignal("");
@@ -48,7 +363,6 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       case "add": return "Add SOL";
       case "withdraw": return "Withdraw to Solana";
       case "request": return "Request SOL";
-      case "name": return "Your name";
     }
   };
   return <div class="stage">
@@ -67,21 +381,22 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       <Outcome of={opens} />
     </div>
     <Show when={!session.elsewhere() && !other()}><section class="card" aria-label="Pay and be paid">
-      <Tabs name="What to do" of={WAYS.filter(([v]) => v !== "name" || (chain.runs().names && account()))} value={way()} set={setWay} />
+      <Tabs name="What to do" of={WAYS} value={way()} set={setWay} />
       <Switch>
         <Match when={way() === "send"}><Send chain={chain} session={session} gate={gate} /></Match>
         <Match when={way() === "add"}><Add chain={chain} session={session} gate={gate} /></Match>
         <Match when={way() === "withdraw"}><Withdraw chain={chain} session={session} gate={gate} /></Match>
         <Match when={way() === "request"}><Request chain={chain} session={session} gate={gate} /></Match>
-        <Match when={way() === "name"}><YourName chain={chain} session={session} /></Match>
       </Switch>
     </section></Show>
     <div class="stage-side">
       <Unsaved session={session} holds={BigInt(account()?.lamports ?? 0) > 0n} />
       <Waiting chain={chain} session={session} />
-      <Show when={session.view()?.activity.length} fallback={<Latest chain={chain} home={home} />}><Activity chain={chain} session={session} /></Show>
-      <Show when={session.me() && !session.elsewhere()}><Settings chain={chain} session={session} /></Show>
-      <p class="notice">Test SOL has no monetary value. <Show when={chain.status()?.settled_by === "committee"}>The vault accepts committee signatures to settle batches. </Show><Show when={chain.status()?.settled_by === "proof"}>Solana checks a proof of each batch. </Show><a href="#/about">How settlement works</a></p>
+      <Activity chain={chain} session={session} />
+      <Show when={session.me() && !session.elsewhere()}>
+        <p class="actions"><a href="#/you">View accounts</a><Show when={chain.runs().names}><a href="#/apps/names">Manage names</a></Show><a href="#/you/keys">Keys and recovery</a></p>
+      </Show>
+      <p class="notice">Test SOL has no monetary value. <Show when={chain.status()?.settled_by === "committee"}>The vault accepts committee signatures to settle batches. </Show><Show when={chain.status()?.settled_by === "proof"}>Solana checks a proof of each batch. </Show><a href="#/docs/about">How settlement works</a></p>
     </div>
     <Sheet title={session.waits() ? "Open your account" : "Open an account"} open={asks()} close={() => setAsks(false)}><Begin chain={chain} session={session} then={() => opens.start()} /></Sheet>
   </div>;
@@ -90,26 +405,6 @@ export function Wallet(p: { chain: Chain; session: Session }) {
 /** What stands between a visitor and an action: until there is an account, the action's button opens one. What was typed stays. */
 type Gate = { settles: () => string | undefined; empty: () => boolean; add: () => void; ready: () => boolean; busy: () => string | undefined; name: () => string; go: () => void };
 const Do = (p: { gate: Gate; pays?: boolean; children: JSX.Element }) => <Show when={!p.pays || !p.gate.empty()} fallback={<div class="go"><button type="button" class="primary" onClick={() => p.gate.add()}>Add SOL first</button></div>}><Show when={p.gate.ready()} fallback={<div class="go"><button type="button" class="primary" disabled={p.gate.busy() !== undefined} onClick={() => p.gate.go()}>{p.gate.busy() ?? p.gate.name()}</button></div>}>{p.children}</Show></Show>;
-
-/** The newest batches, for whoever has done nothing yet: what this network does all the time. */
-function Latest(p: { chain: Chain; home: ReturnType<typeof live<Home>> }) {
-  const { chain, home } = p;
-  return <Panel title="Latest batches" side={<a href="#/ledger">Explorer</a>}>
-    <Switch fallback={<p class="empty" role="status">Loading batches…</p>}>
-      <Match when={home.error()}>{err => <p class="outcome" data-is="failed" role="alert">Couldn’t load batches. {err()} <a href="#/node">Check node</a></p>}</Match>
-      <Match when={home.value()}>{h => <Show when={h().newest.length} fallback={<p class="empty">No batches yet.</p>}>
-        <ul class="rows latest"><For each={h().newest.slice(0, 5)}>{r => {
-          const ms = () => took(r, h().slot_ms);
-          return <li>
-            <a href={"#/ledger/" + r.seq}>#{count(r.seq)}</a>
-            <div>{did(r, chain.network()?.oneTime !== false)}</div>
-            <small>{ms() !== undefined ? "Settled in " + lasts(ms()!) : r.settled || chain.settles(r.seq).done ? "Settled" : "Pending"}</small>
-          </li>;
-        }}</For></ul>
-      </Show>}</Match>
-    </Switch>
-  </Panel>;
-}
 
 /** Open the account, if there is none, and have the faucet pay it. */
 async function opened(chain: Chain, session: Session, tell: (what: string) => void): Promise<void> {
@@ -129,8 +424,12 @@ function Begin(p: { chain: Chain; session: Session; then: () => Promise<void> })
   const byPasskey = async (from: "passkey" | "my passkey") => { await session.start(from); void p.then(); };
   // First is what works for this visitor at once: the passkey that opened their account here, the Solana wallet in this browser, the passkeys of this device, or a key in this browser.
   const passkeys = () => session.passkeys() !== "no", first = () => session.waits() ? "passkey" : has() ? "solana" : session.passkeys() === "yes" ? "passkey" : "here";
-  const bySolana = () => <div class="option"><PickWallet session={session} quiet={first() !== "solana"} name={w => "Continue with " + w} then={async () => { await session.start("solana"); void p.then(); }} />
-    <Show when={has()}><p class="fine">You sign a message once. The account is then there wherever you use that wallet.</p></Show></div>;
+  const pick = () => <PickWallet session={session} quiet={first() !== "solana"} name={w => "Continue with " + w} then={async () => { await session.start("solana"); void p.then(); }} />;
+  const bySolana = () => <div class="option">
+    <Show when={has()} fallback={<details><summary>Use a Solana wallet</summary>{pick()}</details>}>
+      {pick()}<p class="fine">Sign a message once. Use the same wallet to reopen this account elsewhere.</p>
+    </Show>
+  </div>;
   const here = () => <div class="option"><Go of={fresh} name="Open an account here" busy="Making your keys…" quiet={first() !== "here"} />
     <p class="fine">This browser stores your key. Save your recovery code to use the wallet elsewhere.</p></div>;
   const key = () => <Show when={passkeys()}><div class="option"><ByPasskey session={session} name={session.waits() ? "Open my account" : "Open an account with a passkey"} busy="Waiting for your passkey…" quiet={first() !== "passkey"} then={byPasskey} />
@@ -192,7 +491,7 @@ function Send(p: { chain: Chain; session: Session; gate: Gate }) {
       <Show when={p.chain.network()?.oneTime === false && p.gate.ready()}>
         <p class="fine">Link payments use a separate wallet account. Funding it from your public balance costs an additional {sol(FEE)}.</p>
       </Show>
-      <Lines of={[["Payment fee", sol(FEE)], p.gate.settles() !== undefined && ["Median settlement", p.gate.settles()]]} />
+      <Lines of={[["Payment fee", sol(FEE)], p.gate.settles() !== undefined && ["Recent settlement median", p.gate.settles()]]} />
       <Do gate={p.gate} pays><Switch>
         <Match when={!to().trim()}><Go of={go} name="Make the link" busy="Creating link…" /></Match>
         <Match when={!found()}><Go of={find} name="Look it up" busy="Checking it against the ledger…" /></Match>
@@ -278,7 +577,7 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
       <Amount name="You withdraw" value={amount()} set={setAmount} most={spendable(session)} />
       <To session={session} of={{ ...who, text: () => typed() ? who.text() : own(), write: v => { setTyped(true); who.write(v); } }} name="Solana address" placeholder={(onDevnet(chain) ? "Devnet address" : "Solana address") + (chain.runs().names ? " or @name" : "")} />
       <Show when={session.me() && !session.solana.outside() && session.solana.found().length}><PickWallet session={session} quiet name={w => `Use my ${w} address`} /></Show>
-      <Lines of={[["Withdrawal fee", sol(FEE)], p.gate.settles() !== undefined && ["Median settlement", p.gate.settles()]]} />
+      <Lines of={[["Withdrawal fee", sol(FEE)], p.gate.settles() !== undefined && ["Recent settlement median", p.gate.settles()]]} />
       <p class="fine">The recipient can claim the SOL once the batch settles. Solana shows the address and amount.</p>
       <Do gate={p.gate} pays><Go of={go} name="Withdraw" busy="Sending…" /></Do>
     </form>;
@@ -306,7 +605,7 @@ function Waiting(p: { chain: Chain; session: Session }) {
     <Rows each={exits()} by={x => x.id}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
-        <Show when={x.settled || at().done} fallback={<small>Waiting for Solana to settle <a href={"#/ledger/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
+        <Show when={x.settled || at().done} fallback={<small>Waiting for Solana to settle <a href={"#/network/batch/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
           <small>Batch settled. Awaiting payout.</small></Show></div>
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</Rows>
@@ -321,6 +620,7 @@ function Waiting(p: { chain: Chain; session: Session }) {
 function Activity(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false), list = () => p.session.view()?.activity ?? [];
   const state = (e: Entry) => {
+    if (e.status === "unconfirmed") return "Unconfirmed";
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
     if (e.exit?.claimed) return "Arrived on Solana";
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";
@@ -329,23 +629,8 @@ function Activity(p: { chain: Chain; session: Session }) {
   };
   return <Show when={list().length}><Panel title="Activity"><ul class="rows activity">
     <For each={all() ? list() : list().slice(0, 8)}>{e => <li data-is={e.status}><div><span>{e.title}</span>
-      <small>{state(e)}, <Show when={e.seq !== undefined}><a href={"#/ledger/" + e.seq}>batch {e.seq}</a>, </Show>{ago(e.at)}<Show when={e.signature}>{s => <>, <Seen chain={p.chain} of={s()} is="tx">Solana transaction</Seen></>}</Show></small>
-      <Show when={e.detail}><small>{plainly(e.detail, null)}</small></Show></div>
+      <small>{state(e)}, <Show when={e.seq !== undefined}><a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>, </Show>{ago(e.at)}<Show when={e.signature}>{s => <>, <Seen chain={p.chain} of={s()} is="tx">Solana transaction</Seen></>}</Show></small>
+      <Show when={e.detail}><small>{plainly(e.detail, p.session.asset())}</small></Show></div>
       <Show when={e.moved}>{n => <strong>{n().startsWith("-") ? "" : "+"}{sol(n())}</strong>}</Show></li>}</For>
   </ul><Show when={list().length > 8 && !all()}><p class="fine"><button type="button" class="text" onClick={() => setAll(true)}>Show all {some(list().length, "entry", "entries")}</button></p></Show></Panel></Show>;
-}
-
-function Settings(p: { chain: Chain; session: Session }) {
-  const { session } = p, [key] = createResource(() => session.me()?.address, () => session.accountKey().catch(() => undefined));
-  const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
-  return <details class="settings"><summary>Wallet settings</summary>
-    <Facts of={[["Solana² account", !key() ? "–" : session.addressReady().done ? <Copy text={base58(key()!)} what="your account's address" head={12} tail={8} /> : <NotYet session={session} />], ["Solana address", <Copy text={session.me()!.address} what="this wallet's Solana address" head={12} tail={8} />]]} />
-    <p class="fine">Use Request to receive SOL in your Solana² account. An ordinary transfer on Solana to that account can lose your funds.</p>
-    <Show when={!session.hasExtension() && passkey() !== undefined} fallback={<Show when={session.hasExtension()}><p class="fine">Cipherclerk manages your keys and recovery code.</p></Show>}>
-      <Show when={!passkey()} fallback={<><h3>Passkey</h3><p class="fine">Use the same passkey to reopen this wallet. There is no recovery code. Keep the passkey as long as you hold a balance.</p></>}>
-        <RecoveryCode session={session} /></Show>
-    </Show>
-    <p class="fine"><a href="#/keys">Keys and account recovery</a></p>
-    <SignOut chain={p.chain} session={session} />
-  </details>;
 }

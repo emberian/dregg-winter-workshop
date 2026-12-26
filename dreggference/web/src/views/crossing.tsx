@@ -23,7 +23,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
       <div class="bridge">
         <Panel title="On Solana">
           <p class="amount">{solana() ? sol(solana()!.balance) : "–"}</p>
-          <Facts of={[["Address", <Copy text={session.me()!.address} what="your address" />], ["Vault", vault() ? <a href="#/ledger/vault">{count(vault()!.seq)} batches settled</a> : "–", "quiet"]]} />
+          <Facts of={[["Address", <Copy text={session.me()!.address} what="your address" />], ["Vault", vault() ? <a href="#/network/vault">{count(vault()!.seq)} batches settled</a> : "–", "quiet"]]} />
           <Show when={bad(session.view()?.solana)}>{e => <p class="outcome" data-is="failed">{e()}</p>}</Show>
         </Panel>
         <div class="moves">
@@ -39,7 +39,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
               <Facts of={[
                 ...(a().tokens === "0" ? [] : [["Tokens", money(a().asset, a().tokens, asset())] as Fact]),
                 ["Kind", a().plain ? "Solana account, used by messages" : a().held ? "Solana account of a program" : a().mine ? "public account under your key" : "under somebody else's key: pay nothing into it", a().plain || a().held || a().mine ? "quiet" : "bad"],
-                ["Shown by", <a href={"#/ledger/" + a().seq}>batch {a().seq}</a>, "quiet"]]} />
+                ["Shown by", <a href={"#/network/batch/" + a().seq}>batch {a().seq}</a>, "quiet"]]} />
             </>}</Match>
             <Match when={none()}>
               <p class="amount">No account yet</p>
@@ -52,13 +52,13 @@ export function Crossing(p: { chain: Chain; session: Session }) {
       <Show when={session.view()?.exits.length}><Panel title="Withdrawals to Solana">
         <ul class="exits"><Rows each={session.view()!.exits} by={x => x.id}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
           <strong>{sol(x.lamports)}</strong>
-          <span class="quiet">{x.claimed ? "Paid out on Solana" : x.settled ? "Settled, and ready to be paid out" : <>Solana has not settled <a href={"#/ledger/" + x.seq}>batch {x.seq}</a> yet</>}</span>
+          <span class="quiet">{x.claimed ? "Paid out on Solana" : x.settled ? "Settled, and ready to be paid out" : <>Solana has not settled <a href={"#/network/batch/" + x.seq}>batch {x.seq}</a> yet</>}</span>
           <Show when={x.settled && !x.claimed}><Show when={x.ofNote}><small>This came from a private note. Claiming it publicly links your address with the recipient’s address on Solana. The recipient or anyone else can claim it instead.</small></Show><Go of={claim} name={x.ofNote ? "Claim with my address visible" : "Pay it out"} quiet={x.ofNote} /></Show></li>; }}</Rows></ul>
       </Panel></Show>
     </Show>
     <div class="columns">
       <Show when={!connected()}>
-        <Panel title="Deposit or withdraw" side={<a href="#/ledger/moves">Recent transfers</a>}>
+        <Panel title="Deposit or withdraw" side={<a href="#/network/moves">Recent transfers</a>}>
           <p class="note">Move test SOL between your Solana and Solana² accounts on {p.chain.network()?.name}. Check both balances before choosing a direction.</p>
           <Show when={!session.me() && !session.opening()} fallback={<p class="empty" role="status">{session.elsewhere() ? "Your wallet is on another network." : "Opening wallet…"}</p>}>
             <Go of={wallet} name="Open a wallet" busy="Making your keys…" />
@@ -84,7 +84,7 @@ function Lookup(p: { session: Session }) {
   const facts = (w: Where): Fact[] => [
     ["Solana", w.solana ? <>{sol(w.solana.lamports)}, {size(w.solana.bytes)}, program <Copy text={base58(w.solana.owner)} what="the program" /></> : "No account", w.solana ? undefined : "quiet"],
     ["Solana shell", w.shell ? <>{w.shell.phase}, departure {w.shell.number}, program <Copy text={base58(w.shell.owner)} what="the program" /></> : "No crossing recorded", w.shell ? undefined : "quiet"],
-    ["Solana²", w.ledger ? <>{sol(w.ledger.lamports)}{w.ledger.held ? `, ${size(w.ledger.held.data.length / 2)} of data, departure ${w.ledger.held.number}` : w.ledger.nonce !== null ? " in a public account under a key" : ""}, by <a href={"#/ledger/" + w.ledger.seq}>batch {w.ledger.seq}</a></> : "No account", w.ledger ? undefined : "quiet"]] as Fact[];
+    ["Solana²", w.ledger ? <>{sol(w.ledger.lamports)}{w.ledger.held ? `, ${size(w.ledger.held.data.length / 2)} of data, departure ${w.ledger.held.number}` : w.ledger.nonce !== null ? " in a public account under a key" : ""}, by <a href={"#/network/batch/" + w.ledger.seq}>batch {w.ledger.seq}</a></> : "No account", w.ledger ? undefined : "quiet"]] as Fact[];
   return <Panel title="Look up an account" note="Compare balances for the same address on both networks. No wallet required.">
     <form class="form" onSubmit={e => { e.preventDefault(); void look.start(); }}>
       <Field name="Address" value={address()} set={v => { setAddress(v); setFound(undefined); look.clear(); }} placeholder="Solana address" />
@@ -93,7 +93,7 @@ function Lookup(p: { session: Session }) {
     <Show when={found()}>{w => <div class="found" aria-live="polite">
       <p class="where">{w().where}</p>
       <Facts of={facts(w())} />
-      <Show when={w().ledger}><a href={"#/ledger/account/" + address().trim()}>View account in Explorer</a></Show>
+      <Show when={w().ledger}><a href={"#/network/account/" + address().trim()}>View account history</a></Show>
       <Show when={w().shell}><p class="fine">When a program account crosses to Solana², its shell on Solana records the move.</p></Show>
     </div>}</Show>
   </Panel>;

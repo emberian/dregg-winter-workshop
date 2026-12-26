@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names: looking somebody up, paying them by theirs, taking one, and what the user calls people. Who a name is of is looked up in this page against the certified ledger.
-import { For, type JSX, Match, Show, Switch, createResource, createSignal } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createResource, createSignal, onMount } from "solid-js";
 import type { Letter } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, said, size } from "../format";
+import { directory, objectHref } from "../objects";
 import type { Session } from "../session";
 import { Copy, type Doing, type Fact, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+
+// Refresh the contact list when a name is saved, even if the wallet address is unchanged.
+const [contactRevision, bumpContacts] = createSignal(0);
 
 /** What the user sees of whoever has a name, before anything is paid. */
 export type Somebody = NonNullable<Awaited<ReturnType<Session["find"]>>>;
 export function Who(p: { session: Session; of: Somebody; changed: () => void; destination?: "solana" | "payment" | "directory" }) {
   const [petname, setPetname] = createSignal("");
-  const save = doing(async () => { await p.session.save(petname().trim() || p.of.name); p.changed(); });
-  const sure = doing(async () => { const was = p.of.savedAs; if (was) await p.session.save(was, true); p.changed(); });
+  const save = doing(async () => { await p.session.save(petname().trim() || p.of.name); bumpContacts(n => n + 1); p.changed(); });
+  const sure = doing(async () => { const was = p.of.savedAs; if (was) { await p.session.save(was, true); bumpContacts(n => n + 1); } p.changed(); });
   const addresses = (): Fact[] => {
     const facts: Fact[] = [], { account, solana } = p.of;
     if (p.destination !== "solana") facts.push(["Solana²", account ? <Copy text={base58(account)} what="the Solana² account" /> : "No account"]);
@@ -24,7 +28,10 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
     <p><strong>@{p.of.name}</strong> <Show when={p.of.petname} fallback={<Show when={!p.of.warning}><span class="quiet">not saved</span></Show>}>{n => <span class="saved">Saved as {n()}</span>}</Show></p>
     <Facts of={addresses()} />
     <Show when={p.destination === "directory" && !p.of.warning && p.of.account}>
-      {a => <p class="fine"><a href={"#/ledger/account/" + base58(a())}>View account in Explorer</a> (shares the account address with the node)</p>}
+      {a => <p class="fine"><a href={"#/network/account/" + base58(a())}>View account history</a> (shares the account address with the node)</p>}
+    </Show>
+    <Show when={p.destination === "directory" && p.of.payment && !p.of.warning}>
+      <p class="fine">Use <Copy text={"@" + p.of.name} what="the name" head={64} tail={0} /> in <a href="#/you/pay">Payments</a>.</p>
     </Show>
     <Switch>
       <Match when={p.of.warning}>{w => <><p class="banner" role="alert">{w()}</p>
@@ -54,7 +61,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
 /** The people the user saved. */
 export function People(p: { session: Session; pick: (name: string) => void; pay?: string }) {
   const [people, { mutate, refetch }] = createResource(
-    () => p.session.view() ? p.session.me()?.address : undefined,
+    () => p.session.view() && p.session.me() ? `${p.session.me()!.address}/${contactRevision()}` : undefined,
     () => p.session.people().catch(error => ({ error: said(error) })),
   );
   const list = () => good(people());
@@ -115,7 +122,22 @@ function Seen(p: { of: ReturnType<Session["looked"]> }) {
 }
 
 /** Names on a page of their own. */
-export function Names(p: { chain: Chain; session: Session }) {
+export function Names(p: { chain: Chain; session: Session; at?: string }) {
+  const objects = directory(p.chain);
+  const account = () => objects.all().find(t => t.kind === "directory" && !!t.names);
+  return <>
+    <p class="crumbs"><a href="#/apps">Apps</a><Show when={account()}>{t => <a href={objectHref(t())}>Directory account</a>}</Show></p>
+    <h1>Names</h1>
+    <Show when={p.chain.runs().names} fallback={<p class="empty" role="status">Names are unavailable on {p.chain.network()?.name}. <a href="#/network/node">Choose another node</a></p>}>
+      <Show when={JSON.stringify([p.at, p.chain.network()?.vault, p.session.me()?.address])} keyed>
+        {_identity => <NameDirectory chain={p.chain} session={p.session} initial={p.at ?? ""} />}
+      </Show>
+    </Show>
+  </>;
+}
+
+// A public @name search can arrive by URL. Local lookups and saved contacts never write it.
+function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
   const { session } = p, [text, setText] = createSignal(""), [found, setFound] = createSignal<{ of: Somebody | null | undefined; name: string; how: ReturnType<Session["looked"]> }>();
   const go: Doing = doing(async () => {
     const query = text(), name = query.trim().replace(/^@/, "").toLowerCase();
@@ -124,8 +146,8 @@ export function Names(p: { chain: Chain; session: Session }) {
     if (text() === query) setFound({ of, name, how: session.looked() });
   });
   const pick = (name: string) => { setText("@" + name); void go.start(); };
-  return <><h1>Names</h1>
-    <div class="columns">
+  onMount(() => { if (p.initial) pick(p.initial); });
+  return <div class="columns">
       <Panel title="Look somebody up" note="Find a Solana² account or Solana address. The node sees when you search. Your browser hides the name.">
         <form class="form" onSubmit={e => { e.preventDefault(); void go.start(); }}><Field name="Name" value={text()} set={v => { setText(v); setFound(undefined); go.clear(); }} placeholder="@alice" /><Go of={go} name="Look it up" busy="Checking it against the ledger…" /></form>
         <Show when={found()}>{f => <><div class="found" aria-live="polite"><Switch>
@@ -133,6 +155,12 @@ export function Names(p: { chain: Chain; session: Session }) {
           <Match when={f().of === null}><p>Nobody has <strong>@{f().name}</strong> on this network.</p></Match>
           <Match when={true}><p>The node reports no registered names on this network.</p></Match></Switch></div><Seen of={f().how} /></>}</Show>
       </Panel>
-      <div class="stack"><Show when={good(session.view()?.account)} fallback={<Panel title="Take a name"><p class="empty">Register a name for your account so people can pay you by name. Anyone who guesses it can find your Solana² account and Solana address.</p><a href="#/wallet">Open your account</a></Panel>}><YourName chain={p.chain} session={session} /></Show>
-        <Show when={session.me()}><Panel title="People you saved" note="This browser stores your contacts and warns you if a name changes hands."><People session={session} pick={pick} pay="Look up" /></Panel></Show></div></div></>;
+      <div class="stack">
+        <Show when={session.view()?.letters.length}><Panel title="Payments to your names">
+          <ul class="rows"><For each={session.view()?.letters}>{letter => <Waits session={session} of={letter} />}</For></ul>
+        </Panel></Show>
+        <Show when={good(session.view()?.account)} fallback={<Panel title="Take a name"><p class="empty">Register a name for your account so people can pay you by name. Anyone who guesses it can find your Solana² account and Solana address.</p><a href="#/you">Open your account</a></Panel>}><YourName chain={p.chain} session={session} /></Show>
+        <Show when={session.me()}><Panel title="People you saved" note="This browser stores your contacts and warns you if a name changes hands."><People session={session} pick={pick} pay="Look up" /></Panel></Show>
+      </div>
+    </div>;
 }

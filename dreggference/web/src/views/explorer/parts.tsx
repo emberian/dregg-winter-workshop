@@ -6,11 +6,11 @@ import type { Chain } from "../../chain";
 import { type Act, clock } from "../../explorer";
 import { ago, base58, count, decimal, money, short, sol } from "../../format";
 import { called } from "../../objects";
-import { Copy } from "../../ui";
+import { Copy, CopyButton } from "../../ui";
 import { Seen } from "../links";
 
 /** An account of the ledger, by its 32 bytes in hex: by what it is called, where it is a pool, a book, a market or another thing of the network. */
-export const Who = (p: { of: string; whole?: boolean }) => <a classList={{ who: !called(p.of) }} href={"#/ledger/account/" + base58(p.of)} title={base58(p.of)}>{called(p.of) ?? (p.whole ? base58(p.of) : short(base58(p.of), 5, 4))}</a>;
+export const Who = (p: { of: string; whole?: boolean }) => <a classList={{ who: !called(p.of) }} href={"#/network/account/" + base58(p.of)} title={base58(p.of)}>{called(p.of) ?? (p.whole ? base58(p.of) : short(base58(p.of), 5, 4))}</a>;
 /** An address on Solana, as Solana writes it. */
 export const Above = (p: { chain: Chain; of: string }) => <Seen chain={p.chain} of={p.of} is="address"><span class="who" title={p.of}>{short(p.of, 5, 4)}</span></Seen>;
 /** A transaction on Solana, by what it is called here. */
@@ -101,4 +101,22 @@ export function acted(a: Act): string | undefined {
     case "reclaimed": return "Deposit returned by the frozen vault";
     case "escaped": return "Account paid out by the frozen vault";
   }
+}
+
+/** Requests listed in docs/guide/http-api.md. A copied URL goes to the current node. */
+export function Reference(p: { chain: Chain; paths: string[]; children?: JSX.Element }) {
+  return <>
+    <Show when={p.children}>{content => <details class="settings">
+      <summary>What is proved</summary>
+      {content()}
+    </details>}</Show>
+    <details class="settings">
+      <summary>Read via API</summary>
+      <For each={p.paths}>{path => <p class="actions">
+        <code>GET {path}</code>
+        <CopyButton text={p.chain.url() + path} name="Copy URL" />
+      </p>}</For>
+      <a href="#/docs/http-api">Node API reference</a>
+    </details>
+  </>;
 }

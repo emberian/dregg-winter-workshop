@@ -7,7 +7,7 @@ import { about, count, lasts, round, some, sol } from "../../format";
 import { Facts, Go, bad, doing } from "../../ui";
 import { onDevnet } from "../links";
 import { Glance } from "./pace";
-import { Sent, When } from "./parts";
+import { Reference, Sent, When } from "./parts";
 
 /** What a batch did, in a line. A network with more than accounts that pay (`pays`) has other transactions too. */
 export const did = ({ did: d }: Row, pays: boolean) => [
@@ -27,14 +27,14 @@ export function Batches(p: { chain: Chain }) {
   /** How many Solana has settled the vault itself says. The index adds what they cost. */
   const settled = (h: Home) => Math.min(h.batches, chain.status()?.vault?.seq ?? h.settled);
   return <Show when={home.value()} fallback={<p class={home.error() ? "banner" : "empty wait"} role="status">{home.error() ? "Could not load batches. " + home.error() : "Reading the batches…"}</p>}>{h => <>
-    <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/node">Check node</a></p>}</Show>
+    <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/network/node">Check node</a></p>}</Show>
     <Show when={h().batches} fallback={<p class="lead">No batches yet.</p>}>
       <Glance chain={chain} of={h()} settled={settled(h())} />
       <details class="settings">
         <summary>Finality and Solana fees</summary>
         <Facts of={[
           ["Latest certified batch", chain.status()?.certified_seq == null ? "Unavailable" : count(chain.status()!.certified_seq!)],
-          ["Latest settled batch", settled(h()) > 0 ? <a href={"#/ledger/" + (settled(h()) - 1)}>{count(settled(h()) - 1)}</a> : "None yet"],
+          ["Latest settled batch", settled(h()) > 0 ? <a href={"#/network/batch/" + (settled(h()) - 1)}>{count(settled(h()) - 1)}</a> : "None yet"],
           ["Ledger slot", chain.state()?.slot ? count(BigInt(chain.state()!.slot)) : "Unavailable"],
           ["Settlement", chain.status()?.settled_by === "proof" ? "Proof" : chain.status()?.settled_by === "committee" ? "Committee signatures" : "Unavailable"],
         ]} />
@@ -46,11 +46,12 @@ export function Batches(p: { chain: Chain }) {
     <Show when={rows().length}><section class="panel" aria-label="Batches">
       <table class="stacks batches"><thead><tr><th scope="col">Batch</th><th scope="col">Made</th><th scope="col">Activity</th><th scope="col">Solana usage</th><th scope="col">Settlement</th></tr></thead>
         <tbody><For each={rows()}>{r => <tr>
-          <td data-name="Batch"><a href={"#/ledger/" + r.seq}>{count(r.seq)}</a></td><td data-name="Made"><When at={r.made_at} /></td><td data-name="Activity">{did(r, chain.network()?.oneTime !== false)}</td>
+          <td data-name="Batch"><a href={"#/network/batch/" + r.seq}>{count(r.seq)}</a></td><td data-name="Made"><When at={r.made_at} /></td><td data-name="Activity">{did(r, chain.network()?.oneTime !== false)}</td>
           <td data-name="Solana usage"><Show when={r.settled} fallback="–">{s => <>{some(s().transactions, "transaction")}, {round(s().units)} units</>}</Show></td>
           <td data-name="Settlement"><Show when={r.settled} fallback={chain.settles(r.seq).done ? "Settled" : <span class="waits">{waits(r)}</span>}>{s => <Sent chain={chain} of={s().signature}>{took(r, h().slot_ms) === undefined ? "Settled" : "Settled in " + lasts(took(r, h().slot_ms)!)}</Sent>}</Show></td></tr>}</For></tbody></table>
       <Show when={rows().at(-1)!.seq > 0}><div class="more"><Go of={more} name="Show older batches" busy="Reading…" quiet /></div></Show>
     </section></Show>
     <Show when={h().behind}><p class="fine">The index could not read Solana. Recent batch times and settlement costs may be missing.</p></Show>
+    <Reference chain={chain} paths={["/explore", ...(rows().at(-1)?.seq ? ["/explore/batches/" + rows().at(-1)!.seq] : [])]} />
   </>}</Show>;
 }

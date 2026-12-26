@@ -4,8 +4,8 @@ import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Move, type Vault, apart, explore, live } from "../../explorer";
 import { count, some, sol } from "../../format";
-import { Go, Panel, doing } from "../../ui";
-import { Above, Sent, When, Who, seconds } from "./parts";
+import { Go, Panel, TheoremChip, doing } from "../../ui";
+import { Above, Reference, Sent, When, Who, seconds } from "./parts";
 
 function Queue(p: { chain: Chain; of: Vault & { read: true } }) {
   const v = () => p.of, slot = () => p.chain.status()?.l1_slot ?? v().slot;
@@ -26,7 +26,7 @@ export function Moves(p: { chain: Chain }) {
   const open = () => { const v = vault.value(); return v?.read && v.waiting.length ? v : undefined; };
   const what = (m: Move) => m.is === "in" ? <><Above chain={chain} of={m.from!} /> paid in{m.account ? <> for <Who of={m.account} /></> : ` a ${m.what}`}</> : m.is === "out" ? <>Paid out to <Above chain={chain} of={m.to!} /></> : m.is === "back" ? <>Returned to <Above chain={chain} of={m.to!} /></> : <>Left the frozen vault for <Above chain={chain} of={m.to!} /></>;
   return <Show when={newest.value()} fallback={<p class={newest.error() ? "banner" : "empty wait"} role="status">{newest.error() ?? "Loading vault transfers…"}</p>}>
-    <h2>Deposits and withdrawals</h2>
+    <div class="actions"><a href="#/you/pay">Deposit or withdraw SOL</a><a href="#/network/vault">View vault</a></div>
     <Show when={open()} fallback={<p class="fine" role="status">
       {vault.error() ? "Vault queue unavailable. " + vault.error() : !vault.value() ? "Loading vault queue…" : vault.value()?.read ? "No pending entries in the vault queue." : "Vault queue unavailable."}
     </p>}>{v => <Queue chain={chain} of={v()} />}</Show>
@@ -35,7 +35,11 @@ export function Moves(p: { chain: Chain }) {
       : `The vault has taken in ${some(paidIn()!, "deposit")}. The index has not read from Solana which they are, nor what was paid out.`}</p>}><section class="panel" aria-label="Deposits and withdrawals">
       <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">Transfer</th><th scope="col" class="n">Amount</th><th scope="col">Batch</th><th scope="col">On Solana</th></tr></thead>
         <tbody><For each={all()}>{m => <tr><td data-name="When"><When at={seconds(m.at)} /></td><td data-name="Transfer">{what(m)}</td><td class="n" data-name="Amount"><Show when={m.lamports} fallback="–">{l => <span data-tone={m.is === "in" ? "good" : undefined}>{m.is === "in" ? "+" : "−"}{sol(l())}</span>}</Show></td>
-          <td class="n" data-name="Batch">{m.batch == null ? m.is === "in" ? <span class="waits">waiting</span> : "–" : <a href={"#/ledger/" + m.batch}>{count(m.batch)}</a>}</td><td data-name="On Solana"><Sent chain={chain} of={m.signature} /></td></tr>}</For></tbody></table>
+          <td class="n" data-name="Batch">{m.batch == null ? m.is === "in" ? <span class="waits">waiting</span> : "–" : <a href={"#/network/batch/" + m.batch}>{count(m.batch)}</a>}</td><td data-name="On Solana"><Sent chain={chain} of={m.signature} /></td></tr>}</For></tbody></table>
       <div class="more"><Show when={!ended()} fallback={<p class="fine">These are all {some(all().length, "movement")}.</p>}><Go of={more} name="Show older transfers" busy="Reading…" quiet /></Show></div></section></Show>
+    <Reference chain={chain} paths={["/explore/moves", "/explore/vault"]}>
+      <p>The vault model sets a deadline for a deposit to enter a batch or become recoverable. <a href="#/docs/architecture/what-is-proved">Scope of the proof</a></p>
+      <TheoremChip name="taken_or_returned" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/Boundary.lean" />
+    </Reference>
   </Show>;
 }

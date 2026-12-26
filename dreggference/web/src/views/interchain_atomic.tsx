@@ -10,10 +10,10 @@ import {
   addressOf, assetName, assetPlaces, batchStatement, compose, fieldAt, fillRecord, flowRows, follow, keccak, net, partsOf, quoteCollar, recordLeaf, recordTree, settle, settleCollar, startState, stateDigest, trustOf, verify,
 } from "../interchain_atomic";
 import { count, decimal } from "../format";
-import { lens, recordQuoteMs } from "../lens";
 import type { Session } from "../session";
-import { AgentIntentHook, Badge, Copy, Facts, Panel, TheoremChip } from "../ui";
+import { AgentIntentHook, Badge, Copy, type Fact, Facts, Panel, TheoremChip } from "../ui";
 import { EvmOnboardingCard } from "./evm_onboarding_card";
+import { Orders } from "./layers";
 import "./interchain_atomic.css";
 
 const CAPTURE = captured as unknown as Capture;
@@ -56,35 +56,72 @@ function Verdicts(p: { of: Verdict; before: Bytes }) {
   </Show>;
 }
 
+const CHAINS = ["base", "robinhood"] as const;
+const blockTime = (block: Followed) => new Date(Number(block.timestamp) * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+const priceFor = (block: Followed) => usd(block.price.usdE8 / 10n ** 6n);
+function readChain(id: ChainName) {
+  const trust = trustOf(CAPTURE, id), proof = partsOf(CAPTURE, id);
+  return { trust, proof, block: follow(proof, trust) };
+}
+
+function ChainRow(p: { id: ChainName }) {
+  const { trust, block } = readChain(p.id);
+  return <tr>
+    <td><a href={"#/markets/interchain/" + p.id}>{trust.name}</a></td>
+    <td data-name="Asset">{trust.token.symbol}</td>
+    <td data-name="Price" class="n">{priceFor(block)}</td>
+    <td data-name="Block" class="n">{count(block.blockNumber)}</td>
+    <td data-name="Block time">{blockTime(block)}</td>
+    <td data-name="Simulation">{p.id === "base" ? "Private swap" : "Price collar"}</td>
+  </tr>;
+}
+
 export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined; session?: Session | undefined }) {
-  const chain = (): ChainName => p.at === "robinhood" ? "robinhood" : "base";
+  const selected = () => CHAINS.find(id => id === p.at);
   const [escrow, setEscrow] = createSignal(false);
   return <div class="stack ia">
-    <div class="lens-head">
+    <p class="crumbs"><a href="#/markets">Markets</a>
+      <Show when={p.at}> / <a href="#/markets/interchain">Interchain</a></Show>
+    </p>
+    <Show when={selected()} keyed fallback={<>
       <h1>Interchain</h1>
-      <nav class="ia-chains" aria-label="Chain">
-        <For each={[["base", "Base"], ["robinhood", "Robinhood Chain"]] as const}>
-          {([id, name]) => <a aria-current={chain() === id ? "page" : undefined} href={"#/interchain/" + id}>{name}</a>}
-        </For>
-      </nav>
-    </div>
-    <Show when={chain()} keyed>{id => <ErrorBoundary fallback={<p role="alert" class="banner">Could not verify the recorded block. Choose another chain.</p>}>
-      <Snapshot id={id} />
-    </ErrorBoundary>}</Show>
-    <details class="settings" onToggle={e => { if (e.currentTarget.open) setEscrow(true); }}>
-      <summary>Ethereum escrow preview</summary>
-      <p class="note">No Solana² escrow is deployed on Ethereum or Base. A wallet can still send ETH to a custom address. <a href="#/docs/ethereum-orders">How orders work</a></p>
-      <Show when={escrow()}><EvmOnboardingCard chain={p.chain} session={p.session} /></Show>
-    </details>
+      <Show when={p.at}><p class="banner" role="alert">Unknown chain. Select a recorded block below.</p></Show>
+      <Panel title="Recorded prices" note="Choose a chain to inspect the evidence or simulate a transaction. These are historical observations.">
+        <table class="stacks">
+          <thead><tr><th>Chain</th><th>Asset</th><th class="n">Price</th><th class="n">Block</th><th>Block time</th><th>Simulation</th></tr></thead>
+          <tbody><For each={CHAINS}>{id =>
+            <ErrorBoundary fallback={<tr><td colspan={6}>Could not verify the recorded block for {CAPTURE.chains[id].name}.</td></tr>}>
+              <ChainRow id={id} />
+            </ErrorBoundary>
+          }</For></tbody>
+        </table>
+      </Panel>
+      <Show when={p.chain?.runs().layers && p.chain}>{chain => <Orders chain={chain()} />}</Show>
+      <details class="settings" onToggle={e => { if (e.currentTarget.open) setEscrow(true); }}>
+        <summary>Ethereum escrow preview</summary>
+        <p class="note">No Solana² escrow is deployed on Ethereum or Base. A wallet can still send ETH to a custom address. <a href="#/docs/ethereum-orders">How orders work</a></p>
+        <Show when={escrow()}><EvmOnboardingCard chain={p.chain} session={p.session} /></Show>
+      </details>
+    </>}>{id => <>
+      <div class="ia-toolbar">
+        <h1>{CAPTURE.chains[id].name}</h1>
+        <nav class="ia-chains" aria-label="Chain">
+          <For each={CHAINS}>{name => <a aria-current={name === id ? "page" : undefined} href={"#/markets/interchain/" + name}>{CAPTURE.chains[name].name}</a>}</For>
+        </nav>
+      </div>
+      <ErrorBoundary fallback={<p role="alert" class="banner">Could not verify the recorded block. Choose another chain.</p>}>
+        <Snapshot id={id} />
+      </ErrorBoundary>
+    </>}</Show>
   </div>;
 }
 
 type RecordView = { trust: Trust; proof: Parts; block: Followed };
 function Snapshot(p: { id: ChainName }) {
   const [running, setRunning] = createSignal(false);
-  const trust = trustOf(CAPTURE, p.id), proof = partsOf(CAPTURE, p.id), block = follow(proof, trust);
-  const base = p.id === "base", price = usd(block.price.usdE8 / 10n ** 6n);
-  const time = new Date(Number(block.timestamp) * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+  const { trust, proof, block } = readChain(p.id);
+  const base = p.id === "base", price = priceFor(block);
+  const time = blockTime(block);
   const metric = base ? "ETH on Uniswap" : "NVDA on Chainlink";
   const status = block.confirmed ? "Confirmed" : "Pending challenge";
   return <Show when={running()} fallback={<div class="ia-snapshot">
@@ -105,7 +142,7 @@ function Snapshot(p: { id: ChainName }) {
     </div>
     <Evidence block={block} trust={trust} />
   </div>}>
-    <div class="lens-head ia-sim">
+    <div class="ia-toolbar ia-sim">
       <p class="note">Local simulation with sample accounts. {metric} at {time} was {price}.</p>
       <button type="button" onClick={() => setRunning(false)}>Close simulation</button>
     </div>
@@ -133,10 +170,15 @@ function Evidence(p: { block: Followed; trust: Trust; verdict?: Verdict }) {
     <ol class="ia-hops" data-testid="ia-hops">
       <For each={hops()}>{h => <li data-is={h.is}>
         <strong title={h.title}>{STEP_LABELS[h.title] ?? h.title}</strong>
-        <small>{h.says}<Show when={lens() !== "trade"}><br />{h.rule}</Show></small>
+        <small>{h.says}</small>
         <Copy text={x(h.hash)} head={8} tail={6} what={h.title} />
       </li>}</For>
     </ol>
+    <details class="settings">
+      <summary>Proof rules for this block</summary>
+      <Facts of={hops().map((h): Fact => [h.title, <code>{h.rule}</code>])} />
+      <div class="theorem-chips"><TheoremChip name="mptLookup_unique" path={MARKET} /><TheoremChip name="evmAncestry_unique" path={MARKET} /><TheoremChip name="evmWord_unique" path={MARKET} /></div>
+    </details>
   </Panel>;
 }
 
@@ -173,7 +215,7 @@ function Simulation(p: RecordView) {
   const verdict = createMemo(() => verify(start(), parts(), asked()));
   const rows = createMemo(() => { try { return flowRows(start(), parts(), trust()); } catch { return []; } });
   const flow = () => rows().flatMap(r => r.deltas), assets = () => [...new Set(flow().map(e => e[0]))];
-  const collar = createMemo(() => { const w = wish(); if (w.kind !== "collar") return undefined; const q = quoteCollar(w.units, w.floor, w.cap, followed().price.usdE8); recordQuoteMs(q.quoteMs); return { ...q, ...w }; });
+  const collar = createMemo(() => { const w = wish(); if (w.kind !== "collar") return undefined; const q = quoteCollar(w.units, w.floor, w.cap, followed().price.usdE8); return { ...q, ...w }; });
   const moved = (row: string, a: bigint) => net(rows().find(r => r.part === row)?.deltas ?? [], a);
 
   // What was changed by hand is of the transaction that it was changed in.
@@ -245,7 +287,7 @@ function Simulation(p: RecordView) {
       }}</For></tbody>
       <tfoot><tr><td>Sum</td><For each={assets()}>{a => <td class="n" data-name={assetName(a)} data-tone={net(flow(), a) === 0n ? "good" : "bad"}>{net(flow(), a) === 0n ? "0" : amount(a, net(flow(), a))}</td>}</For></tr></tfoot>
     </table></div>
-    <Show when={lens() === "trade"}><Verdicts of={verdict()} before={before()} /></Show>
+    <Verdicts of={verdict()} before={before()} />
   </Panel>;
 
   const Swap = () => { const get = () => moved("pool", SOL), give = () => -moved("evm", ASSET.WETH); return <Panel title="WETH to private SOL" class="wide" side={<Badge kind="local">Sample liquidity</Badge>}>
@@ -290,26 +332,30 @@ function Simulation(p: RecordView) {
       <Show when={base()} fallback={<Collar />}><Swap /></Show>
       <div class="stack"><Flow />
         <Show when={!base()}><Panel title="Credential's port" side={<Badge kind={clean().vc ? "ok" : "bad"}>{clean().vc ? "Bound to the note" : "Missing"}</Badge>}>
-          <Facts of={[["Scope", "32 zero bytes: no tag that joins two visits"], ["Port", clean().vc ? <Copy text={x(clean().vc!.subarray(184))} head={8} tail={5} what="the port" /> : "none"], ["Credential", <a href="#/credentials">Sample mobile document</a>]]} />
+          <Facts of={[["Scope", "32 zero bytes: no tag that joins two visits"], ["Port", clean().vc ? <Copy text={x(clean().vc!.subarray(184))} head={8} tail={5} what="the port" /> : "none"], ["Credential", <a href="#/docs/credentials">Sample mobile document</a>]]} />
           <p class="fine">This simulation uses a sample credential.</p></Panel></Show>
       </div>
     </div>
-    <Show when={lens() !== "trade"} fallback={<><Chain /><details class="settings"><summary>Test a changed transaction</summary><Lab /></details></>}><Lab /><Chain /></Show>
+    <Chain />
+    <details class="settings"><summary>Test a changed transaction</summary><Lab /></details>
     <Show when={back()}>{b => <Panel title="Settlement back on Base" side={<Badge kind="wait">Not deployed</Badge>}>
       <Facts of={[["Record", <Copy text={x(b().leaf)} head={8} tail={5} what="the record's leaf" />], ["Batch root", <><Copy text={x(b().root)} head={8} tail={5} what="the root" /> over {(1 << RECORD_LEVELS).toLocaleString("en-US")} places</>],
         ["Gate's statement", <Copy text={x(b().statement)} head={8} tail={5} what="the statement" />],
         ["Escrow would", b().paid ? `pay ${decimal(b().paid!.wei / 10n ** 9n, 9)} ETH to the solver` : <span data-tone="bad">refuse: {b().refused!.message}</span>]]} />
       <div class="actions ia-gap"><button type="button" aria-pressed={torn()} onClick={() => setTorn(!torn())}>{torn() ? "Mend the path" : "Flip a bit of the path"}</button></div>
       <p class="fine">This example checks a sample record locally. The escrow and its gate are undeployed.</p></Panel>}</Show>
-    <Show when={lens() === "verify"}><Panel title="What this simulation checks">
-      <div class="theorem-chips"><TheoremChip name="mptLookup_unique" path={MARKET} /><TheoremChip name="evmAncestry_unique" path={MARKET} /><TheoremChip name="evmWord_unique" path={MARKET} /><TheoremChip name="apply_conserves" path={L2} /><TheoremChip name="batch_state" path={WETH9} /><Show when={base()}><TheoremChip name="settled_grounded" path={GATE} /></Show></div>
+    <details class="settings">
+      <summary>Proofs and limits of the simulation</summary>
+      <div class="theorem-chips"><TheoremChip name="apply_conserves" path={L2} /><TheoremChip name="batch_state" path={WETH9} /><Show when={base()}><TheoremChip name="settled_grounded" path={GATE} /></Show></div>
       <div class="ia-gap" /><Facts of={[["The chains", "Captured from public nodes. The check trusts one Ethereum beacon block root."], ["The ledger", "Sample accounts and liquidity in this browser."], ["The legs", "Computed locally without generating proofs."],
-        ["zkEVM leg", <>17 public words as <code>batch_state</code> has them. Its circuit is for mainnet's WETH9; {trust().token.symbol} here has other code, <span class="mono">{x(trust().token.codeHash).slice(0, 12)}</span></>],
-        ["The transfer", `two real balances of ${trust().token.symbol}, and the state root if one paid the other. Nothing is sent`]]} /></Panel></Show>
-    <Show when={lens() === "wire"}>
-      <div class="shutter-grid ia-gap" role="region" aria-label="What you know and what goes out"><div class="shutter-pane" data-side="yours"><div class="lens-head"><strong>In this browser</strong></div>
+        ["EVM code", <>The <code>batch_state</code> circuit applies to mainnet WETH9. This {trust().token.symbol} contract has different code, <span class="mono">{x(trust().token.codeHash).slice(0, 12)}</span></>],
+        ["The transfer", `two real balances of ${trust().token.symbol}, and the state root if one paid the other. Nothing is sent`]]} />
+    </details>
+    <details class="settings">
+      <summary>Transaction data and local API</summary>
+      <div class="shutter-grid ia-gap" role="region" aria-label="Local simulation inputs and outputs"><div class="shutter-pane" data-side="yours"><div><strong>In this browser</strong></div>
         <Facts of={[["Who signs", <span class="mono">{x(MAKER)}</span>], ["The note opens to", rows().find(r => r.part === "pool")?.deltas.map(([a, n]) => `${amount(a, n)} ${assetName(a)}`).join(", ") ?? ""]]} /></div>
-        <div class="shutter-pane" data-side="wire"><div class="lens-head"><strong>In the transaction</strong></div>
+        <div class="shutter-pane" data-side="wire"><div><strong>In the transaction</strong></div>
           <Facts of={[["Parts", `${Object.keys(parts()).length}, ${Object.values(parts()).reduce((n, b) => n + b.length, 0).toLocaleString("en-US")} bytes`], ["Who sees what", "What the four legs move is public. Who holds the note is not."]]} />
           <pre>{hex(clean().pool!).slice(0, 256)}</pre></div></div>
       <AgentIntentHook intent={base() ? "solana2.interchain.base_swap" : "solana2.interchain.robinhood_collar"}
@@ -317,6 +363,6 @@ function Simulation(p: RecordView) {
           : { units: { type: "string", description: "NVDA, times 10^9", default: String(collar()!.units) }, floor: { type: "string", description: "cents", default: String(collar()!.floor) }, cap: { type: "string", description: "cents", default: String(collar()!.cap) } }) } }}
         cli={`node scripts/interchain-atomic-check.mjs --chain ${chain()} ${base() ? `--lots ${lots()}` : `--units ${collar()!.units} --floor ${collar()!.floor} --cap ${collar()!.cap}`}`}
         sdk={`const t = trustOf(capture, "${chain()}"), proof = partsOf(capture, "${chain()}"), f = follow(proof, t);\nconst s = startState("${chain()}", t, f, addressOf(secret));\nverify(s, compose(s, proof, t, f, ${base() ? `{ kind: "swap", lots: ${lots()}n }` : `{ kind: "collar", units: ${collar()!.units}n, floor: ${collar()!.floor}n, cap: ${collar()!.cap}n }`}, secret), t);`} />
-    </Show>
+    </details>
   </>;
 }

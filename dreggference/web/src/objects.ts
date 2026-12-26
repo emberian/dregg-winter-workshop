@@ -31,21 +31,47 @@ export type Thing =
 export type Kind = Thing["kind"];
 
 /** A kind by its names, what it is in a sentence, and the page where somebody acts on it. */
-export const KINDS: Record<Kind, { one: string; many: string; is: string; at: string; act: string }> = {
-  notes: { one: "Shielded account", many: "Shielded account", is: "This account records commitments to private notes. It does not identify their owners.", at: "cash", act: "Swap privately" },
-  pool: { one: "Public pool", many: "Public pool", is: "The ratio of these reserves gives the current price.", at: "cash", act: "Swap" },
-  proved: { one: "Pool for one-time keys", many: "Pool for one-time keys", is: "The batch proof includes the proof of orders in this pool.", at: "docs/trading", act: "Order requirements" },
-  clmm: { one: "Concentrated pool", many: "Concentrated pool", is: "Each range supplies liquidity between its lower and upper prices.", at: "markets/pool", act: "Trade or add a range" },
-  book: { one: "Order book", many: "Order books", is: "Orders fill against offers in this book.", at: "markets/book", act: "Open order book" },
-  hall: { one: "Hall of baskets", many: "Hall of baskets", is: "Each batch clears orders for bundles at a single price per good.", at: "markets", act: "Order a bundle" },
-  store: { one: "Store of the hall", many: "Stores of the hall", is: "Where the hall keeps one of its goods.", at: "markets", act: "Order a bundle" },
-  claims: { one: "Market of claims", many: "Markets of claims", is: "The outcome determines how the cost of a set is divided among its claims.", at: "claims", act: "Open market" },
-  contract: { one: "Contract with a bounty", many: "Contracts with a bounty", is: "The bounty pays for a cheaper circuit that does the same work.", at: "optimize", act: "Offer an improvement" },
-  identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", at: "optimize", act: "Offer a verifier" },
-  agent: { one: "Agent", many: "Agents", is: "The terms of this account govern how the agent can spend.", at: "agents", act: "Write to it" },
-  directory: { one: "Directory", many: "Directory", is: "Registered names and pieces minted in the studio.", at: "names", act: "Take a name" },
-  child: { one: "Ledger inside this one", many: "Ledgers inside this one", is: "A child ledger settles here with its own proof.", at: "layers", act: "Open child ledger" },
+export const KINDS: Record<Kind, { one: string; many: string; is: string; place: "markets" | "apps"; guide: string }> = {
+  notes: { one: "Shielded account", many: "Shielded account", is: "This account records commitments to private notes. It does not identify their owners.", place: "markets", guide: "trading" },
+  pool: { one: "Public pool", many: "Public pool", is: "The ratio of these reserves gives the current price.", place: "markets", guide: "trading" },
+  proved: { one: "Pool for one-time keys", many: "Pool for one-time keys", is: "The batch proof includes the proof of orders in this pool.", place: "markets", guide: "trading" },
+  clmm: { one: "Concentrated pool", many: "Concentrated pool", is: "Each range supplies liquidity between its lower and upper prices.", place: "markets", guide: "trading" },
+  book: { one: "Order book", many: "Order books", is: "Orders fill against offers in this book.", place: "markets", guide: "trading" },
+  hall: { one: "Bundle hall", many: "Bundle hall", is: "Each batch clears orders for bundles at a single price per good.", place: "markets", guide: "trading" },
+  store: { one: "Bundle asset", many: "Bundle assets", is: "Where the hall keeps one of its goods.", place: "markets", guide: "trading" },
+  claims: { one: "Claim market", many: "Claim markets", is: "The outcome determines how the cost of a set is divided among its claims.", place: "markets", guide: "trading" },
+  contract: { one: "Bounty contract", many: "Bounty contracts", is: "The bounty pays for a cheaper circuit that does the same work.", place: "apps", guide: "replaceable-verifiers" },
+  identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", place: "apps", guide: "replaceable-verifiers" },
+  agent: { one: "Agent", many: "Agents", is: "The terms of this account govern how the agent can spend.", place: "apps", guide: "http-api/agents" },
+  directory: { one: "Directory", many: "Directory", is: "Registered names and pieces minted in the studio.", place: "apps", guide: "user-manual" },
+  child: { one: "Ledger inside this one", many: "Ledgers inside this one", is: "A child ledger settles here with its own proof.", place: "apps", guide: "ledgers" },
 };
+
+/** The canonical address belongs to the object, regardless of which list or search found it. */
+export function objectHref(t: Thing): string {
+  return "#/" + KINDS[t.kind].place + "/" + t.kind + "/" + base58(t.address);
+}
+
+export const PLACES = { "": "Overview", you: "You", markets: "Markets", apps: "Apps", network: "Network", docs: "Docs" } as const;
+export type Place = keyof typeof PLACES;
+export const families = Object.keys(PLACES) as Place[];
+export const kinds = Object.keys(KINDS) as Kind[];
+
+/** Records with no independent ledger account. Route to the owner that publishes the record.
+ * Private holdings never enter the public address map. */
+export const RECORDS = {
+  account: ["Account", "network/accounts"], batch: ["Batch", "network/batches"], transaction: ["Transaction", "network/batches"],
+  deposit: ["Deposit", "network/moves"], withdrawal: ["Withdrawal", "network/moves"], vault: ["Solana vault", "network/vault"],
+  proof: ["Batch proof", "network/provers"], prover: ["Prover", "network/provers"], producer: ["Producer", "network/participants"],
+  committee: ["Committee", "network/participants"], staker: ["Staker", "network/participants"], sealed: ["Sealed order", "network/sealed"],
+  chain: ["Followed chain", "network/chains"], node: ["Node", "network/node"],
+  wallet: ["Wallet", "you"], note: ["Private note", "you/notes"], link: ["Payment link", "you/pay"],
+  range: ["Liquidity range", "markets/clmm"], offer: ["Offer", "markets/book"], order: ["Bundle order", "markets/hall"],
+  claim: ["Claim", "markets/claims"], interchain: ["Interchain", "network/chains"],
+  name: ["Names", "apps/names"], piece: ["Studio", "apps/studio"], issuer: ["Issuer", "apps/credentials"],
+  credential: ["Credentials", "apps/credentials"], poll: ["Poll", "apps/credentials"], gate: ["Withdrawal policy", "apps/gate"],
+  letter: ["Letter", "apps/agent"], episode: ["Episode", "apps/agent"],
+} as const;
 
 /** What a thing is called in a list that has its address beside it. */
 export function label(t: Thing): string {
@@ -53,7 +79,7 @@ export function label(t: Thing): string {
     case "book": return t.of.house ? "House order book" : "Maker order book";
     case "store": return t.good.name + " store";
     case "claims": return t.of.name;
-    case "contract": return "Contract";
+    case "contract": return "Bounty contract";
     case "identity": return "Replaceable verifier";
     case "agent": return "Agent";
     case "child": return "Child ledger " + t.of.number;

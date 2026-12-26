@@ -34,9 +34,9 @@
 @media (max-width: 760px) {
   .ia-snapshot { grid-template-columns: minmax(0, 1fr); }
 }
-.ia > .lens-head { margin-bottom: 12px; }
+.ia-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
+.ia-toolbar h1 { margin: 0; }
 .ia-snapshot > .panel { margin-top: 0; }
-.ia .ia-sim { margin-bottom: 16px; }
 .ia-sim .note { margin: 0; }
 .ia .with { margin-top: 12px; }
 .ia-strikes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }

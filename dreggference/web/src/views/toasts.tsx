@@ -37,7 +37,7 @@ export function Toasts(p: { chain: Chain; session: Session }) {
     };
     return <section class="toast" data-is={e().status === "failed" ? "failed" : over(e()) ? "done" : "working"}>
       <header><strong>{e().title}</strong><Show when={e().moved}>{n => <span class="n">{n().startsWith("-") ? "" : "+"}{sol(n())}</span>}</Show><button type="button" class="close" aria-label="Dismiss" onClick={() => drop(id)}>×</button></header>
-      <p>{says()}<Show when={step() >= 2}>{" "}<a href={"#/ledger/" + e().seq}>View batch {e().seq}</a></Show></p>
+      <p>{says()}<Show when={step() >= 2}>{" "}<a href={"#/network/batch/" + e().seq}>View batch {e().seq}</a></Show></p>
       <Show when={step() > 0}><div class="stages-of" aria-hidden="true"><i data-on={step() >= 1 || undefined} /><i data-on={step() >= 2 || undefined} /><i data-on={step() >= 3 || undefined} /></div></Show>
     </section>;
   }}</Show>}</For></div>;

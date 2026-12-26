@@ -30,7 +30,7 @@ export function Glance(p: { chain: Chain; of: Home; settled: number }) {
       <div class="plot" onPointerLeave={() => setAt(undefined)}>
         <div class="axis" aria-hidden="true"><For each={axis()}>{t => <span style={{ bottom: `${t / top() * 100}%` }}>{count(t)}</span>}</For></div>
         <div class="bars"><For each={axis()}>{t => <i style={{ bottom: `${t / top() * 100}%` }} />}</For>
-          <For each={bars()}>{(b, i) => <a href={"#/ledger/" + b.r.seq} aria-label={`Batch ${b.r.seq} settled after ${lasts(b.ms)}`} data-at={at() === i() || undefined} onPointerEnter={() => setAt(i())} onFocus={() => setAt(i())} onBlur={() => setAt(undefined)}><b style={{ height: `${b.ms / 1000 / top() * 100}%` }} /></a>}</For></div>
+          <For each={bars()}>{(b, i) => <a href={"#/network/batch/" + b.r.seq} aria-label={`Batch ${b.r.seq} settled after ${lasts(b.ms)}`} data-at={at() === i() || undefined} onPointerEnter={() => setAt(i())} onFocus={() => setAt(i())} onBlur={() => setAt(undefined)}><b style={{ height: `${b.ms / 1000 / top() * 100}%` }} /></a>}</For></div>
       </div>
       <div class="ends" aria-hidden="true"><span>batch {count(bars()[0]!.r.seq)}</span><span>batch {count(bars().at(-1)!.r.seq)}</span></div>
     </section></Show>

@@ -4,7 +4,6 @@ import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import { type Agent, type AgentAct, type AgentLetter, U64 } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
-import { lens } from "../lens";
 import type { Session } from "../session";
 import { AgentIntentHook, Copy, Facts, Field, Go, Panel, TheoremChip, doing } from "../ui";
 import { Locked } from "./passkey";
@@ -56,7 +55,7 @@ function Letters(p: { of: readonly AgentLetter[]; me: string | undefined; became
     <tbody><For each={p.of}>{(l, i) => {
       const r = readLetter(l);
       return <tr>
-        <td data-name="From">{l.from === p.me ? "You" : <a class="who" href={"#/ledger/account/" + base58(l.from)}>{short(base58(l.from))}</a>}</td>
+        <td data-name="From">{l.from === p.me ? "You" : <a class="who" href={"#/network/account/" + base58(l.from)}>{short(base58(l.from))}</a>}</td>
         <td data-name="Requested" class="n">{r ? sol(r.asks) : "–"}</td>
         <td data-name="Letter">{r ? r.text || "No text" : l.words.join(" ")}</td>
         <Show when={p.became}>{b => <td data-name="Result" data-tone={b()[i()] === "paid" ? "good" : undefined}>{BECAME[b()[i()]!]}</td>}</Show>
@@ -66,41 +65,16 @@ function Letters(p: { of: readonly AgentLetter[]; me: string | undefined; became
 }
 
 export function Agents(p: { chain: Chain; session: Session; at: string; embedded?: boolean }) {
-  const { chain, session } = p, all = () => chain.state()?.agents ?? [];
-  const here = createMemo(() => p.at ? all().find(a => a.address === p.at || base58(a.address) === p.at)
-    : all().find(a => a.mind.is === "brain" && a.mind.name === "letters") ?? all()[0]);
+  const { chain, session } = p;
+  const here = createMemo(() => chain.state()?.agents?.find(a => a.address === p.at));
   return <>
     <Show when={!p.embedded}><h1>Agents</h1></Show>
     <Show when={chain.state()} fallback={
-      <p class="empty" role="status">{chain.link().is === "down" ? "The node is offline." : "Looking for agents…"} <a href="#/node">Check the node</a></p>
+      <p class="empty" role="status">{chain.link().is === "down" ? "The node is offline." : "Looking for agents…"} <a href="#/network/node">Check the node</a></p>
     }>
       <Show when={here()?.address} keyed fallback={
-        <p class="empty" role="status">{p.at ? "This network has no agent at that address." : "No agents on this network."} <a href="#/docs/http-api/agents">How agents work</a></p>
-      }>{address => <>
-        <div class="actions">
-          <Show when={all().length > 1}>
-            <label>Agent <select aria-label="Agent" onChange={e => { location.hash = "#/agents/" + e.currentTarget.value; }}>
-              <For each={all()}>{a => <option value={a.address} selected={a.address === address}>{short(base58(a.address))} ({a.mind.is === "reflex" ? "Rules" : "Model"})</option>}</For>
-            </select></label>
-          </Show>
-          <a href={"#/ledger/account/" + base58(address)}>View account</a>
-          <a href="#/docs/http-api/agents">How agents work</a>
-        </div>
-        <One chain={chain} session={session} a={here()!} />
-      </>}</Show>
-      <Show when={all().some(a => a.address !== here()?.address)}>
-        <Panel title={here() ? "Other agents" : "Available agents"}>
-          <div class="scroll"><table class="stacks">
-            <thead><tr><th scope="col">Agent</th><th scope="col">Decision method</th><th scope="col" class="n">Treasury</th><th scope="col" class="n">Episodes</th></tr></thead>
-            <tbody><For each={all().filter(x => x.address !== here()?.address)}>{x => <tr>
-              <td data-name="Agent"><a class="who" href={"#/agents/" + x.address}>{short(base58(x.address))}</a></td>
-              <td data-name="Method">{x.mind.is === "brain" ? "Model" : some(x.mind.rules.length, "rule")}</td>
-              <td data-name="Treasury" class="n">{sol(x.treasury)}</td>
-              <td data-name="Episodes" class="n">{count(BigInt(x.episodes))}</td>
-            </tr>}</For></tbody>
-          </table></div>
-        </Panel>
-      </Show>
+        <p class="empty" role="status">No agent at this address. <a href="#/apps">View apps</a></p>
+      }>{address => <One chain={chain} session={session} a={here()!} address={address} />}</Show>
     </Show>
   </>;
 }
@@ -173,8 +147,8 @@ function CheckPrompt(p: { a: Agent }) {
   </details>;
 }
 
-function One(p: { chain: Chain; session: Session; a: Agent }) {
-  const { chain, session } = p, a = () => p.a, address = a().address;
+function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
+  const { chain, session, address } = p, a = () => p.a;
   const capacity = () => Math.min(TEXT, Math.max(0, a().words - 2) * 8);
   const [asks, setAsks] = createSignal("0.001"), [text, setText] = createSignal(EXAMPLES[0]![2].slice(0, capacity()));
   const bytes = () => new TextEncoder().encode(text()).length;
@@ -247,7 +221,7 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
   return <>
     <Locked session={session} />
     <div class="columns">
-      <Panel title="Write to it" note="Request SOL in a public letter. Everyone can see your address and request. You pay the letter fee even if the agent declines.">
+      <Panel title="Write a letter" note="Request SOL in a public letter. Everyone can see your address and request. You pay the letter fee even if the agent declines.">
         <form class="form" onInput={send.clear} onSubmit={e => { e.preventDefault(); void send.start(); }}>
           <Field name="Ask for" unit="SOL" numeric value={asks()} set={setAsks} />
           <Show when={capacity() > 0}>
@@ -273,33 +247,18 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
         </form>
       </Panel>
       <div class="stack">
-        <Panel title="The agent" side={<Copy text={base58(address)} what="the agent’s address" />}>
+        <Panel title="Next episode">{now()}</Panel>
+        <Panel title="Spending limits">
           <Facts of={[
             ["Treasury", sol(a().treasury)],
-            ["Protected reserve", sol(a().reserve)],
             ["Epoch length", count(BigInt(a().epoch_slots)) + " blocks"],
-            ["Epoch spending", `${sol(b().spent)} of ${sol(a().epoch_cap)}`],
             ["Current limit", sol(b().limit)],
-            ["Episodes", count(BigInt(a().episodes))],
           ]} />
-          <p class="fine">Nobody holds this account’s key. Its rules protect the reserve and limit spending each epoch. Funds left here are lost if the vault freezes.</p>
+          <p class="fine">The reserve and remaining epoch budget limit what the agent can pay. Funds left here are lost if the vault freezes.</p>
           <CheckPrompt a={a()} />
         </Panel>
-        <Panel title="Its mind">{(() => { const m = a().mind; return m.is === "brain" ? <>
-          <p class="note">{m.name === "letters" ? "A model reads each letter. The block producer runs it and proves its answer." : "A producer proves the program’s answer. If a prompt allows several answers, the producer may choose among them within the spending limits."}</p>
-          <Facts of={[
-            ["Verification key", <Copy text={m.key} what="the verification key" />],
-            ...(m.name === "letters" && a().memory.length >= 2 ? [["Letters read", a().memory[0]!], ["Accepted by model", a().memory[1]!]] as [string, string][] : []),
-            ...(last()?.proof_bytes ? [["Last proof", size(last()!.proof_bytes)] as [string, string]] : []),
-          ]} />
-        </> : <><p class="note">Every node runs these rules. A grant request starts with 1.</p>
-          <ul class="rows-plain"><For each={m.rules}>{r => <li>{r.tag === null ? "On waking" : `First word ${r.tag}`} ({Math.round(r.odds / 2.56)}%) {r.does.join(", ")}.</li>}</For></ul></>; })()}</Panel>
       </div>
     </div>
-    <Show when={lens() === "wire" && !invalid()}>
-      <WireLetter agent={a()} ask={ask()!} text={text()} />
-    </Show>
-    <Panel title="Its next episode">{now()}</Panel>
     <Show when={last()}>{e => <Panel title={`Episode ${e().episode}`} side={<small>Keeper reward {sol(e().reward)}</small>}>
       <Show when={e().letters.length} fallback={<p class="empty">No letters in this episode.</p>}>
         <Letters of={e().letters} me={mine()} became={answers(e().letters, e().done, e().refused, e().proof_bytes ? e().places : undefined)} />
@@ -315,7 +274,7 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
           <td data-name="Blocks left" class="n">{count(BigInt(d.last_slot) > slot() ? BigInt(d.last_slot) - slot() : 0n)}</td>
         </tr>}</For></tbody>
       </table></div>
-      <Show when={session.me() && !session.elsewhere()} fallback={<a href="#/wallet">Open your wallet to check for payments</a>}>
+      <Show when={session.me() && !session.elsewhere()} fallback={<a href="#/you">Open your wallet to check for payments</a>}>
         <Show when={mine()} fallback={<Go of={check} name="Find my payments" quiet />}>
           <Show when={owed().length} fallback={<p class="fine">No payments for this account.</p>}>
             <Go of={collect} name={`Collect ${sol(owed()[0]!.lamports)}`} busy="Sending…" />
@@ -349,8 +308,18 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
         </tr>}</For></tbody>
       </table></div>
     </Panel></Show>
-    <Show when={lens() === "verify"}>
-      <Panel title="What an episode proves">
+    <details class="chapter">
+      <summary>How this agent decides and what an episode proves</summary>
+      <div class="text">{(() => { const m = a().mind; return m.is === "brain" ? <>
+          <p class="note">{m.name === "letters" ? "A model reads each letter. The block producer runs it and proves its answer." : "A producer proves the program’s answer. If a prompt allows several answers, the producer may choose among them within the spending limits."}</p>
+          <Facts of={[
+            ["Verification key", <Copy text={m.key} what="the verification key" />],
+            ...(m.name === "letters" && a().memory.length >= 2 ? [["Letters read", a().memory[0]!], ["Accepted by model", a().memory[1]!]] as [string, string][] : []),
+            ...(last()?.proof_bytes ? [["Last proof", size(last()!.proof_bytes)] as [string, string]] : []),
+          ]} />
+        </> : <><p class="note">Every node runs these rules. A grant request starts with 1.</p>
+          <ul class="rows-plain"><For each={m.rules}>{r => <li>{r.tag === null ? "On waking" : `First word ${r.tag}`} ({Math.round(r.odds / 2.56)}%) {r.does.join(", ")}.</li>}</For></ul></>; })()}</div>
+      <div class="text">
         <p>For a mind with one answer per prompt, the same letters and block draw give the same outcome. The supplied model has this property if its proof system is sound. A custom model may allow several answers.</p>
         <div class="theorem-chips">
           <TheoremChip name="reserve_never_touched" path="panzk/lean/PanZk/Zkvm/SovereignAgent.lean" />
@@ -359,7 +328,14 @@ function One(p: { chain: Chain; session: Session; a: Agent }) {
           <TheoremChip name="net_thinks" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
         </div>
         <p class="fine">Producers and committee members check the network’s batches. Solana accepts the committee certificate. <a href="#/docs/http-api/agents">Agent rules and limits</a></p>
-      </Panel>
-    </Show>
+      </div>
+    </details>
+    <details class="chapter">
+      <summary>Send this letter from a terminal or program</summary>
+      <Show when={!invalid()} fallback={<p class="empty">Correct the letter above to generate the command.</p>}>
+        <WireLetter agent={a()} ask={ask()!} text={text()} />
+      </Show>
+      <p class="fine">The mail command pays the letter fee. To run waiting episodes or collect a payment, use the <a href="#/docs/http-api/agents">agent commands</a>.</p>
+    </details>
   </>;
 }

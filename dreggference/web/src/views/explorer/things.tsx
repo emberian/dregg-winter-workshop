@@ -4,16 +4,15 @@
 import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
-import { KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing } from "../../objects";
+import { objectHref, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing } from "../../objects";
 import { Copy, type Fact, Facts, Panel } from "../../ui";
 import { priceOf } from "../ranges";
 import { Key, Who } from "./parts";
 
-const at = (address: string) => "#/ledger/account/" + base58(address);
 /** A thing by its name, at its account. */
-export const Named = (p: { of: Thing }) => <a href={at(p.of.address)} title={base58(p.of.address)}>{nameOf(p.of)}</a>;
+export const Named = (p: { of: Thing }) => <a href={objectHref(p.of)} title={base58(p.of.address)}>{nameOf(p.of)}</a>;
 const both = (h: { lamports: string; tokens: string }) => `${sol(h.lamports)} and ${token(h.tokens)}`;
-const Batch = (p: { seq: string }) => <a href={"#/ledger/" + p.seq}>{count(BigInt(p.seq))}</a>;
+const Batch = (p: { seq: string }) => <a href={"#/network/batch/" + p.seq}>{count(BigInt(p.seq))}</a>;
 /** A table that a narrow screen shows row by row, each cell with its column's name. A column with `"n"` is of numbers. */
 function Table(p: { head: readonly (string | readonly [string, "n"])[]; rows: readonly (readonly JSX.Element[])[] }) {
   const name = (i: number) => { const h = p.head[i]!; return typeof h === "string" ? h : h[0]; }, n = (i: number) => typeof p.head[i] === "string" ? undefined : "n";
@@ -41,21 +40,21 @@ function State(p: { chain: Chain; of: Thing }) {
     case "clmm": return <>
       <Facts of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
       <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
-        rows={t.of.ranges.map(r => [r.id, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
+        rows={t.of.ranges.map(r => [<a href={objectHref(t) + "/range/" + r.id}>{r.id}</a>, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
     case "book": {
       const offers = () => t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").sort((a, b) => Number(b.ask) - Number(a.ask) || Number(BigInt(a.price) - BigInt(b.price)));
       return <>
         <Facts of={[["Makers", <For each={t.of.makers}>{m => <><Who of={m} /> </>}</For>], ["Offers", count(offers().length)]]} />
         <Show when={offers().length} fallback={<p class="empty">No open offers.</p>}><Table head={["Side", ["Price of 1 " + TOKEN, "n"], ["Amount", "n"], "Maker"]}
-          rows={offers().map(s => [s.ask ? "Sells" : "Buys", sol(s.price), token(s.qty), t.of.makers[s.maker - 1] ? <Who of={t.of.makers[s.maker - 1]!} /> : "–"])} /></Show></>;
+          rows={offers().map(s => [s.ask ? "Sells" : "Buys", <a href={objectHref(t) + "/offer/" + t.of.slots.indexOf(s) + "/" + s.seq}>{sol(s.price)}</a>, token(s.qty), t.of.makers[s.maker - 1] ? <Who of={t.of.makers[s.maker - 1]!} /> : "–"])} /></Show></>;
     }
     case "hall": {
       const goods = t.of.market.goods, things = directory(p.chain);
       return <>
-        <Facts of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={at(s().address)}>{g.name}</a>}</Show></>}</For>],
+        <Facts of={[["Goods", <For each={goods}>{(g, i) => <>{i() > 0 && ", "}<Show when={things.all().find(x => x.kind === "store" && x.good.asset === g.asset)} fallback={g.name}>{s => <a href={objectHref(s())}>{g.name}</a>}</Show></>}</For>],
           ["Hall batch", count(BigInt(t.of.batch))], ["Closing slot", count(BigInt(t.of.closes))], ["Pending orders", count(t.of.waiting.length)], ["Ready to collect", count(t.of.ended.length)]]} />
         <Show when={t.of.resolved.length}><Table head={["Hall batch", ["Ledger batch", "n"], ...goods.map(g => [g.name, "n"] as const), ["Orders", "n"]]}
-          rows={t.of.resolved.map(r => ["Batch " + count(BigInt(r.batch)), <Batch seq={r.seq} />, ...goods.map((_, i) => r.prices[i] === undefined ? "–" : sol(r.prices[i]!)), count(r.orders.length)])} /></Show></>;
+          rows={t.of.resolved.map(r => [<a href={objectHref(t) + "/batch/" + r.batch}>Batch {count(BigInt(r.batch))}</a>, <Batch seq={r.seq} />, ...goods.map((_, i) => r.prices[i] === undefined ? "–" : sol(r.prices[i]!)), count(r.orders.length)])} /></Show></>;
     }
     case "store": return <Facts of={[["Good", `${t.good.name} (asset ${t.good.asset})`], ["Its hall", <Who of={t.hall} />]]} />;
     case "claims": {
@@ -66,7 +65,7 @@ function State(p: { chain: Chain; of: Thing }) {
           ...(out ? [["Outcome", out.number === null ? "Deadline missed. Each claim pays an equal share." : count(BigInt(out.number))]] as Fact[] : [["Deadline", "slot " + count(BigInt(m.of.deadline))]] as Fact[]),
           ...(m.hall ? [["Pending orders", count(m.hall.waiting.length)], ["Ready to collect", count(m.hall.ended.length)]] as Fact[] : [])]} />
         <Table head={["Claim", ...(out ? [["Paid", "n"] as const] : []), ...(m.hall?.last ? [["Last price", "n"] as const] : [])]}
-          rows={m.of.legs.map((leg, i) => [leg, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
+          rows={m.of.legs.map((leg, i) => [<a href={objectHref(t) + "/leg/" + i}>{leg}</a>, ...(out ? [out.pays[i] === undefined ? "–" : sol(out.pays[i]!)] : []), ...(m.hall?.last ? [m.hall.last.prices[i] === undefined ? "–" : sol(m.hall.last.prices[i]!)] : [])])} />
         <Show when={m.hall?.last}>{l => <p class="fine">Its claims last traded in batch <Batch seq={l().seq} />, {some(l().orders, "order")}.</p>}</Show></>;
     }
     case "contract": return <Facts of={[["Owner", <Who of={t.of.owner} />], ["Bounty left", sol(t.of.bounty)], ["Reward per row saved", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
@@ -87,30 +86,27 @@ function State(p: { chain: Chain; of: Thing }) {
   }
 }
 
-/** Open the object itself when the destination has a route for its address. */
-function destination(t: Thing): string {
-  const byAddress = ["book", "claims", "contract", "identity", "agent"].includes(t.kind);
-  return "#/" + KINDS[t.kind].at + (byAddress ? "/" + t.address : "");
+/** Readings from the node, separate from the verified balance. Rebuild only these rows on refresh. */
+export function What(p: { chain: Chain; of: Thing }) {
+  return <details class="chapter state-detail">
+    <summary><span>{standing(p.of)}</span> <span>Details</span></summary>
+    <p class="note">{KINDS[p.of.kind].is} The node reports these readings.</p>
+    <Show when={p.of} keyed>{t => <State chain={p.chain} of={t} />}</Show>
+  </details>;
 }
 
-/** The node's object data is separate from the balance that the browser verifies. */
-export function What(p: { chain: Chain; address: string }) {
-  const thing = () => directory(p.chain).at(p.address);
-  return <Show when={thing()} keyed>{t => {
+export function References(p: { of: Thing }) {
+  const links = createMemo(() => {
     const links = new Map<string, Set<string>>();
-    for (const ref of refs(t)) {
+    for (const ref of refs(p.of)) {
       if (!links.has(ref.address)) links.set(ref.address, new Set());
       links.get(ref.address)!.add(ref.as);
     }
-    return <Panel title={label(t)} note={KINDS[t.kind].is} side={<a href={destination(t)}>{KINDS[t.kind].act}</a>}>
-      <State chain={p.chain} of={t} />
-      <Show when={links.size}><details class="settings">
-        <summary>{some(links.size, "linked account")}</summary>
-        <Table head={["Account", "Role"]} rows={[...links].map(([address, roles]) => [<Who of={address} />, [...roles].join(", ")])} />
-      </details></Show>
-      <p class="fine">Reported by the node. <a href={"#/ledger/objects/" + t.kind}>{KINDS[t.kind].many} in Explorer</a></p>
-    </Panel>;
-  }}</Show>;
+    return [...links];
+  });
+  return <Show when={links().length}><Panel title="Referenced accounts">
+    <Table head={["Account", "Role"]} rows={links().map(([address, roles]) => [<Who of={address} />, [...roles].join(", ")])} />
+  </Panel></Show>;
 }
 
 /** What an account has in the things of the network. */
@@ -140,45 +136,58 @@ export function Incomplete(p: { chain: Chain }) {
   </Show>;
 }
 
+function price(t: Thing) {
+  if ((t.kind === "pool" || t.kind === "proved") && t.holds && BigInt(t.holds.lamports))
+    return token(BigInt(t.holds.tokens) * 1_000_000_000n / BigInt(t.holds.lamports)) + " / SOL";
+  if (t.kind === "clmm") return sol(priceOf(t.of.sqrtPrice)) + " / " + TOKEN;
+  if (t.kind === "claims") return sol(t.of.of.q) + " / set";
+  if (t.kind === "book") {
+    const asks = t.of.slots.filter(s => s.ask && s.maker && BigInt(s.qty)).map(s => BigInt(s.price));
+    if (asks.length) return "Ask " + sol(asks.reduce((a,b) => a < b ? a : b)) + " / " + TOKEN;
+  }
+  return <span class="wide-only">–</span>;
+}
+
 /** A kind is a route so Back returns to the same list after opening an account. */
-export function Things(p: { chain: Chain; kind: string }) {
+export function Things(p: { chain: Chain; kind: string; place?: "markets" | "apps" }) {
   const things = directory(p.chain);
+  const items = () => things.all().filter(t => !p.place || KINDS[t.kind].place === p.place);
   const totals = createMemo(() => {
     const counts = new Map<Kind, number>();
-    for (const t of things.all()) counts.set(t.kind, (counts.get(t.kind) ?? 0) + 1);
+    for (const t of items()) counts.set(t.kind, (counts.get(t.kind) ?? 0) + 1);
     return counts;
   });
   const kinds = () => [...totals().keys()];
-  const shown = () => p.kind ? things.all().filter(t => t.kind === p.kind) : things.all();
-  const all = "#/ledger/objects";
+  const shown = () => p.kind ? items().filter(t => t.kind === p.kind) : items();
+  const all = "#/" + (p.place ?? "network/accounts");
   return <Show when={things.read()} fallback={<p class="empty" role="status">Loading objects…</p>}>
     <Incomplete chain={p.chain} />
-    <Show when={things.all().length} fallback={<Show when={!things.silent().length}>
-      <p class="empty">No objects listed on {p.chain.network()?.name}. Search for an account by address or <a href="#/ledger">browse batches</a>.</p>
+    <Show when={items().length} fallback={<Show when={!things.silent().length}>
+      <p class="empty">No matching accounts on {p.chain.network()?.name}. Search for an account by address or <a href="#/network/batches">browse batches</a>.</p>
     </Show>}>
       <div class="object-directory">
         <nav aria-label="Object types">
-          <a href={all} aria-current={!p.kind ? "page" : undefined}>All objects <span>{count(things.all().length)}</span></a>
+          <a href={all} aria-current={!p.kind ? "page" : undefined}>{p.place === "markets" ? "All venues" : p.place === "apps" ? "App accounts" : "All types"} <span>{count(items().length)}</span></a>
           <For each={kinds()}>{k =>
             <a href={all + "/" + k} aria-current={p.kind === k ? "page" : undefined}>{KINDS[k].many} <span>{count(totals().get(k)!)}</span></a>
           }</For>
         </nav>
         <label class="object-picker">Type
           <select onChange={e => { location.hash = e.currentTarget.value; }}>
-            <option value={all} selected={!p.kind}>All objects ({count(things.all().length)})</option>
+            <option value={all} selected={!p.kind}>{p.place === "markets" ? "All venues" : p.place === "apps" ? "App accounts" : "All types"} ({count(items().length)})</option>
             <For each={kinds()}>{k => <option value={all + "/" + k} selected={p.kind === k}>{KINDS[k].many} ({count(totals().get(k)!)})</option>}</For>
           </select>
         </label>
         <Show when={shown().length} fallback={<p class="empty">No objects of this type. <a href={all}>Show all objects</a></p>}>
           <table class="object-list" aria-label="Objects reported by the node">
-            <thead><tr><th scope="col">Object</th><th scope="col">Address</th><th scope="col">State</th><th scope="col" class="n">Linked accounts</th></tr></thead>
+            <thead><tr><th scope="col">{p.place === "markets" ? "Venue" : "Object"}</th><th scope="col">Address</th><th scope="col">State</th><th scope="col" class="n">{p.place === "markets" ? "Price" : "Linked accounts"}</th></tr></thead>
             <tbody><For each={shown()}>{t => {
               const linked = new Set(refs(t).map(r => r.address)).size;
               return <tr data-kind={KINDS[t.kind].many}>
-                <td><a href={at(t.address)}>{label(t)}</a><Show when={t.kind === "claims"}><small class="under">{KINDS[t.kind].one}</small></Show></td>
+                <td><a href={objectHref(t)}>{label(t)}</a><Show when={t.kind === "claims"}><small class="under">{KINDS[t.kind].one}</small></Show></td>
                 <td><Copy text={base58(t.address)} what="the account address" head={5} tail={4} /></td>
                 <td>{standing(t)}</td>
-                <td class="n"><span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span></td>
+                <td class="n"><Show when={p.place === "markets"} fallback={<span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span>}>{price(t)}</Show></td>
               </tr>;
             }}</For></tbody>
           </table>

@@ -31,8 +31,8 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
-      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "This payment went to your wallet’s separate account for links. See Activity for the batch."}</p><p><a class="button primary" href="#/wallet">Open your account</a></p>
-        <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Wallet settings before clearing this browser’s data."}</p></Show></>}</Match>
+      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">{chain.network()?.oneTime ? "You can send it on or withdraw it to Solana." : "This payment went to your wallet’s separate account for links. See Activity for the batch."}</p><p><a class="button primary" href="#/you">Open your account</a></p>
+        <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Keys and recovery before clearing this browser’s data."}</p></Show></>}</Match>
       <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
         <p class="lead">{session.me() || session.waits() ? `Claim this payment on ${chain.network()?.name}.` : "You can claim this payment without a wallet. Choose how to open your account."}</p>
         <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />
@@ -41,10 +41,10 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
         <Show when={byPasskey() && !first()}><p class="or">Or use a passkey to reopen your account later.</p><ByPasskey session={session} name={`Take ${sol(n())} with a passkey`} busy="Claiming payment…" quiet then={take} /></Show>
         <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or sign in with your Solana wallet.</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
-      <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No payment found on {chain.network()?.name}. New payments appear automatically. <Show when={elsewhere()} fallback="Old links expire when a test network restarts.">{to => <button type="button" class="text" onClick={() => chain.go(to().url)}>Check {to().name}</button>}</Show></p><p><a class="button" href="#/wallet">Open your account</a></p></Match>
-      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/wallet">Open your account</a></p></Match>
+      <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No payment found on {chain.network()?.name}. New payments appear automatically. <Show when={elsewhere()} fallback="Old links expire when a test network restarts.">{to => <button type="button" class="text" onClick={() => chain.go(to().url)}>Check {to().name}</button>}</Show></p><p><a class="button" href="#/you">Open your account</a></p></Match>
+      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/you">Open your account</a></p></Match>
     </Switch>
-    <p class="notice">Test SOL has no monetary value. <a href="#/about">How it works</a></p>
+    <p class="notice">Test SOL has no monetary value. <a href="#/docs/user-manual">How it works</a></p>
   </div>;
 }
 
@@ -97,6 +97,6 @@ export function Ask(p: { chain: Chain; session: Session; at: string }) {
             <Go of={go} name={lamports() ? `Pay ${sol(lamports()!)}` : "Pay"} busy="Waiting for your wallet and Solana…" /></form></Show>
       </Match>
     </Switch>
-    <p class="notice">Test SOL has no monetary value. <a href="#/about">How it works</a></p>
+    <p class="notice">Test SOL has no monetary value. <a href="#/docs/user-manual">How it works</a></p>
   </div>;
 }

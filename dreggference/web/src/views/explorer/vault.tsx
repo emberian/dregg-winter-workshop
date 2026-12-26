@@ -4,8 +4,9 @@ import { For, Show } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Vault as At, apart, between, live } from "../../explorer";
 import { base58, count, decimal, some, sol } from "../../format";
-import { Copy, type Fact, Facts, Panel } from "../../ui";
-import { Above, Key, Sent, When, acted, day, seconds } from "./parts";
+import { Copy, type Fact, Facts, Panel, TheoremChip } from "../../ui";
+import { Finality, ProducersPanel } from "../producers";
+import { Above, Key, Reference, Sent, When, acted, day, seconds } from "./parts";
 
 /** $DREGG has six decimals. */
 const stake = (n: string) => decimal(BigInt(n), 6) + " DREGG";
@@ -41,23 +42,51 @@ export function Vault(p: { chain: Chain }) {
   return <Show when={v()} fallback={<p class={at.error() ? "banner" : "empty wait"} role="status">{at.error() ?? (at.value() ? "This node could not read the vault on Solana." : "Reading the vault from Solana…")}</p>}>{v => <>
     <Show when={v().frozen}><p class="banner" role="alert">The vault is permanently frozen.</p></Show>
     <div class="columns"><div class="stack wide">
-      <Panel title="Vault on Solana" side={<a href="#/ledger/moves">View transfers</a>}>
+      <Panel title="Vault on Solana" side={<a href="#/network/moves">View transfers</a>}>
         <Facts of={[
           ["Held", <strong>{sol(v().held_lamports)}</strong>],
           ["Owed to accounts", s()?.owed_lamports == null ? "Unavailable" : sol(s()!.owed_lamports!), s()?.solvent === false ? "bad" : undefined],
           ["Vault", <Above chain={chain} of={v().vault} />], ["Program", <Above chain={chain} of={v().program} />], ["State", <Key of={v().state} what="the state's root" />], ["Batches settled", count(v().next_batch)],
         ["Last settlement", v().next_batch === 0 ? "none yet" : last() === undefined ? apart(v().last_settled_slot, now(), null) + " ago" : <When at={Date.now() - last()!} />], ["Deposits", `${count(v().deposits)}, ${v().waiting.length ? count(v().waiting.length) : "none"} waiting`],
         ["Settlement method", how(v())], ...(v().room ? [["Batch limits", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
-      <Show when={v().committee}>{c => <Panel title={chain.producers() ? "Producers" : "Committee"} note={<>{c().quorum} of {c().size} members must sign each batch.</>}>
-        <table class="stacks"><thead><tr><th scope="col">Member</th><th scope="col">Key</th><th scope="col" class="n">Signed in last {count(c().counted)}</th></tr></thead>
-          <tbody><For each={c().members}>{(m, i) => <tr><td data-name="Member">{i() + 1}</td><td data-name="Key"><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n" data-name={"Signed in last " + count(c().counted)}>{count(m.signed)}</td></tr>}</For></tbody></table>
-        <p class="fine">Epoch {count(c().epoch)}. Only the first {c().quorum} signatures count toward each batch. Members rotate keys at each handover.</p></Panel>}</Show>
+      <p class="fine"><a href="#/network/participants">Committee and stake</a> <a href="#/network/batches">Settled batches</a></p>
       <Show when={events().length}><Panel title="Vault events">
         <table class="stacks"><thead><tr><th scope="col">When</th><th scope="col">Event</th><th scope="col">Transaction</th></tr></thead><tbody><For each={events()}>{x => <tr><td data-name="When"><When at={seconds(x.e.at)} /></td><td data-name="Event">{x.text}</td><td data-name="Transaction"><Sent chain={chain} of={x.e.signature} /></td></tr>}</For></tbody></table></Panel></Show>
     </div><div class="stack">
       <Alone chain={chain} v={v()} />
+    </div></div>
+    <Reference chain={chain} paths={["/explore/vault"]}>
+      <p>In the vault model, a frozen vault has enough lamports to pay its holders. <a href="#/docs/architecture/what-is-proved">What the proof covers</a></p>
+      <TheoremChip name="windout_solvent" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/WindOut.lean" />
+    </Reference>
+  </>}</Show>;
+}
+
+/** The node reports producers and votes. Membership and stake come from the vault. */
+export function Participants(p: { chain: Chain }) {
+  const { chain } = p, at = live<At>(chain, () => "/vault");
+  const vault = () => { const v = at.value(); return v?.read ? v : undefined; };
+  return <>
+    <Show when={chain.producers()}>{of => <div class="columns">
+      <div class="stack wide"><ProducersPanel of={of()} /></div>
+      <Finality of={of()} />
+    </div>}</Show>
+    <Show when={vault()} fallback={<p class="empty" role="status">
+      {at.error() ?? (at.value() ? "Committee and stake data unavailable." : "Loading committee and stake…")}
+    </p>}>{v => <div class="columns">
+      <div class="stack wide">
+      <Show when={v().committee} fallback={<p class="empty">No committee listed by the vault.</p>}>{c => <Panel title="Committee" note={<>{c().quorum} of {c().size} members must sign each batch.</>}>
+        <table class="stacks"><thead><tr><th scope="col">Member</th><th scope="col">Key</th><th scope="col" class="n">Signed in last {count(c().counted)}</th></tr></thead>
+          <tbody><For each={c().members}>{(m, i) => <tr><td data-name="Member">{i() + 1}</td><td data-name="Key"><Copy text={base58(m.key)} what="the member's key" head={8} tail={6} /></td><td class="n" data-name={"Signed in last " + count(c().counted)}>{count(m.signed)}</td></tr>}</For></tbody></table>
+        <p class="fine">Epoch {count(c().epoch)}. Only the first {c().quorum} signatures count toward each batch. Members rotate keys at each handover.</p></Panel>}</Show>
+      </div>
       <Panel title="Stake" note="The operator's stake is lost if it signs two different batches for one place."><Facts of={[["Staked", stake(v().staked)], ["Minimum", stake(v().min_bond)]]} />
         <For each={v().stakers}>{x => <Facts of={[["Staker", <Above chain={chain} of={x.key} />], ["Bonded", stake(x.bonded) + (x.convicted ? ", convicted" : "")], ...(x.unbonding !== "0" ? [["Leaving", stake(x.unbonding)]] : [])] as Fact[]} />}</For></Panel>
-    </div></div>
-  </>}</Show>;
+    </div>}</Show>
+    <p class="fine"><a href="#/network/vault">View vault on Solana</a></p>
+    <Reference chain={chain} paths={["/status", "/explore/vault"]}>
+      <p>The chain selection theorem assumes bounds on how often honest producers win slots. <a href="#/docs/consensus">Assumptions and limits</a></p>
+      <TheoremChip name="Run.theorem2_ssq" path="panzk/lean/PanZk/Zkvm/Samasika/Theorem2.lean" />
+    </Reference>
+  </>;
 }

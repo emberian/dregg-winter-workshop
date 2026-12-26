@@ -5,15 +5,18 @@ import { For, type JSX, Match, Show, Switch, batch, createEffect, createMemo, cr
 import { type Claim, type Held, KINDS, type Palette, type Proved, type Secret, traitsOf } from "../../wallet-ext/src/pieces";
 import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
-import { count, ms, said, size } from "../format";
+import { count, ms, said, short, size, some } from "../format";
 import type { Session } from "../session";
 import { studio } from "../studio";
+import { directory, objectHref, RECORDS } from "../objects";
 import { Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Tabs, doing } from "../ui";
 import { linkOf } from "./links";
 import { To, addressed } from "./names";
 import "./studio.css";
 
 const SIDE = 128;
+const collection = "#/" + RECORDS.piece[1];
+const pieceHref = (number: number) => collection + "/" + number;
 /** What each program does, and what its detail changes. */
 const ABOUT = [
   ["Fold a landscape into contour lines.", "Lines", "few", "many"],
@@ -144,7 +147,7 @@ function Make(p: { chain: Chain; session: Session; all: () => readonly Held[]; r
         <Show when={open()}><Field name="Secret seed" value={draft()?.seed ?? ""} set={seed => change({ seed })} area help={short() ? "Use a longer secret. The public digest lets people check their guesses." : "Enter text or 64 lowercase hexadecimal digits. The seed stays in this browser."} /></Show>
       </fieldset>}>{x => <div class="minted"><h2>{titleOf(x())} is yours</h2>
         <p>{shown() ? "Everybody can see it now." : "Only you can see it."} The network was sent the picture{shown() ? "" : ", encrypted,"} and a proof of {size(made()!.ok.proofBytes)}, made here in {took(made()!.ms)}{made()!.gpu ? ` with your GPU (${made()!.gpu})` : ""}. It was not sent the seed.</p>
-        <div class="actions"><a class="button primary" href={"#/studio/" + x().number}>See its page</a><Share chain={p.chain} of={x()} /><button type="button" onClick={() => void next()}>Make another</button></div>
+        <div class="actions"><a class="button primary" href={pieceHref(x().number)}>See its page</a><Share chain={p.chain} of={x()} /><button type="button" onClick={() => void next()}>Make another</button></div>
         <p class="fine">To draw it again without this wallet you need its seed and settings. <CopyButton text={JSON.stringify(draft())} name="Copy them" /></p></div>}</Show>
     </div></div></>;
 }
@@ -183,6 +186,9 @@ function Programs() {
 export function Studio(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p, [which, setWhich] = createSignal<"all" | "shown" | "mine">("all");
   const [room, setRoom] = createSignal<number>();
+  const [query, setQuery] = createSignal(""), [limit, setLimit] = createSignal(12);
+  const objects = directory(chain);
+  const account = () => objects.all().find(t => t.kind === "directory" && t.studio);
   const [all, { refetch }] = createResource(() => chain.state() && !session.opening() ? { batches: chain.state()!.batches, me: session.me()?.address } : undefined, async (_, { value }: { value: Held[] | undefined }) => {
     // A batch that leaves a piece as it was leaves it as it is on the page, with what the user is typing beside it.
     const now = await session.pieces(studio);
@@ -195,7 +201,12 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
         old.process === x.process && old.art === x.art && old.shown === x.shown ? old : x;
     });
   });
-  const every = () => all.error ? [] : all.latest ?? [], list = () => every().filter(x => which() === "all" || (which() === "shown" ? x.shown : x.mine)).slice().reverse();
+  const every = () => all.error ? [] : all.latest ?? [];
+  const list = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return every().filter(x => (which() === "all" || (which() === "shown" ? x.shown : x.mine)) &&
+      (!q || titleOf(x).toLowerCase().includes(q) || x.process.startsWith(q) || x.shown && x.art.startsWith(q))).reverse();
+  });
   /** Which piece the address names: by its number, or by how the digest of its seed and settings begins, or of its picture where that is shown. A beginning that two pieces share names neither. */
   const head = () => p.at.split("/")[0] ?? "", number = () => /^\d{1,7}$/.test(head()) ? head() : undefined, digest = () => number() === undefined && /^[0-9a-f]{16,100}$/.test(head()) ? head() : undefined;
   const one = createMemo(() => {
@@ -204,27 +215,56 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
     const named = d === undefined ? [] : every().filter(x => x.process.startsWith(d) || (x.shown && x.art.startsWith(d)));
     return named.length === 1 ? named[0] : undefined;
   });
-  let gallery!: HTMLElement;
+  let editor!: HTMLElement;
   const retry = () => <p class="banner" role="alert">Could not read the collection. {all.error && said(all.error)} <button type="button" onClick={() => void refetch()}>Retry</button></p>;
   return <Switch>
-    <Match when={number() ?? digest()}><p class="crumbs"><a href="#/studio">Studio</a></p>
+    <Match when={head()}><p class="crumbs"><a href="#/apps">Apps</a> / <a href={collection}>Studio</a></p>
       <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
     <Match when={true}>
-      <div class="lens-head">
+      <p class="crumbs"><a href="#/apps">Apps</a></p>
+      <div class="section-head">
         <h1>Studio</h1>
-        <button class="text" type="button" onClick={() => { gallery.focus(); gallery.scrollIntoView({ block: "start" }); }}>View gallery</button>
+        <button class="primary" type="button" onClick={() => { editor.focus(); editor.scrollIntoView({ block: "start" }); }}>Draw a piece</button>
       </div>
-      <p class="lead">Mint a picture with a public proof of how it was drawn. Your secret seed stays in this browser.</p>
-      <Make chain={chain} session={session} all={every} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
-      <section class="gallery" aria-label="Gallery" ref={gallery} tabindex="-1">
-        <header><h2>Gallery</h2><Tabs name="Which pieces" of={[["all", "All"], ["shown", "Public"], ["mine", "Yours"]]} value={which()} set={setWhich} /></header>
+      <p class="lead">Browse minted pieces and check their proofs, including pieces whose picture is private.</p>
+      <section aria-label="Gallery">
+        <div class="search">
+          <Field name="Find a piece" placeholder="Pattern, number or digest" value={query()} set={q => { setQuery(q); setLimit(12); }} />
+          <Tabs<"all" | "shown" | "mine"> name="Which pieces" of={[["all", "All"], ["shown", "Public"], ["mine", "Yours"]]}
+            value={which()} set={filter => { setWhich(filter); setLimit(12); }} />
+        </div>
         <Show when={!all.error} fallback={retry()}>
-        <Show when={list().length} fallback={<p class="empty" role="status">{!all.latest ? "Checking the collection against the ledger…" : which() === "mine"
-          ? session.me() ? "You have no pieces yet." : <a href="#/wallet">Open your wallet to see your pieces</a>
-          : which() === "shown" ? "No public pieces yet." : "No pieces minted yet."}</p>}>
-          <ul class="wall"><For each={list()}>{x => <li><a href={"#/studio/" + x.number}><Of piece={x} /><span><strong>{titleOf(x)}</strong><Show when={x.mine}> <small>yours</small></Show></span></a></li>}</For></ul></Show>
+          <Show when={list().length} fallback={<p class="empty" role="status">{!all.latest ? "Checking the collection against the ledger…" : which() === "mine" && !session.me()
+            ? <a href="#/you">Open your wallet to see your pieces</a> : query().trim()
+            ? <>No matching pieces. <button type="button" class="text" onClick={() => setQuery("")}>Clear search</button></>
+            : which() === "mine" ? "You have no pieces yet." : which() === "shown" ? "No public pieces yet." : "No pieces minted yet."}</p>}>
+            <ul class="wall"><For each={list().slice(0, limit())}>{x =>
+              <li><a href={pieceHref(x.number)}>
+                <Of piece={x} />
+                <span><strong>{titleOf(x)}</strong><Show when={x.mine}> <small>Yours</small></Show></span>
+                <small class="mono" title={x.process}>{short(x.process, 8, 6)}</small>
+              </a></li>
+            }</For></ul>
+            <Show when={list().length > limit()}><p class="actions">
+              <button type="button" onClick={() => setLimit(n => n + 12)}>Show more</button>
+              <small>{count(limit())} of {some(list().length, "piece")}</small>
+            </p></Show>
+          </Show>
         </Show>
-      </section><Programs /></Match>
+        <Show when={account()}>{a => <p class="fine"><a href={objectHref(a())}>Directory account and history</a></p>}</Show>
+      </section>
+      <section class="gallery" ref={editor} tabindex="-1" aria-label="Draw a piece">
+        <h2>Draw a piece</h2>
+        <p class="lead">Mint a picture with a public proof of how it was drawn. Your secret seed stays in this browser.</p>
+        <Make chain={chain} session={session} all={every} room={() => all.error ? undefined : room()} minted={() => void refetch()} />
+      </section>
+      <Programs />
+      <details class="settings">
+        <summary>Collection API</summary>
+        <pre>{"GET /studio\nGET /studio/whole"}</pre>
+        <a href="#/docs/http-api">HTTP reference</a>
+      </details>
+    </Match>
   </Switch>;
 }
 
@@ -235,21 +275,34 @@ function One(p: { chain: Chain; session: Session; of: Held; last: number; change
   const [checked, setChecked] = createSignal<{ proofBytes: number; ms: number }>();
   const check = doing(async () => { setChecked(await studio.provenance(of, chain.node(), await at())); });
   const download = doing(() => save(of));
+  const objects = directory(chain);
+  const account = () => objects.all().find(t => t.kind === "directory" && t.studio);
   return <div class="piece"><div class="piece-picture"><Of piece={of} />
       <div class="actions"><Share chain={chain} of={of} /><Show when={sees}><Go of={download} name="Save PNG" busy="Saving…" quiet /></Show>
-        <span class="turns"><Show when={of.number > 0}><a href={`#/studio/${of.number - 1}`} aria-label="The piece before">‹ {of.number - 1}</a></Show><Show when={of.number < p.last}><a href={`#/studio/${of.number + 1}`} aria-label="The piece after">{of.number + 1} ›</a></Show></span></div></div>
+        <span class="turns"><Show when={of.number > 0}><a href={pieceHref(of.number - 1)} aria-label="The piece before">‹ {of.number - 1}</a></Show><Show when={of.number < p.last}><a href={pieceHref(of.number + 1)} aria-label="The piece after">{of.number + 1} ›</a></Show></span></div></div>
     <div class="piece-side"><h1>{titleOf(of)}</h1>
       <p class="lead">{of.mine ? "Yours. " : ""}{of.shown ? "Public picture. The seed stays private." : of.mine ? "Only you see the picture." : "Private picture. You can still check its mint proof."}</p>
+      <Facts of={[
+        ["Picture digest", <Copy text={of.art} what="the picture digest" />],
+        ["Process digest", <Copy text={of.process} what="the process digest" />],
+        ["Transfers", count(of.moves)],
+      ]} />
       <Show when={of.mine}>{m => <p class="traits"><For each={traitWords(traitsOf(m().traitWord))}>{t => <span>{t}</span>}</For></p>}</Show>
       <section class="proof" data-is={checked() ? "done" : undefined}>
         <Show when={checked()} fallback={<><Go of={check} name="Check the proof" busy="Checking it in this browser…" /><p class="fine">Your browser fetches the proof, about half a megabyte, and checks it itself.</p></>}>{c => <>
           <h2>The proof holds</h2><p>Your browser checked {size(c().proofBytes)} in {took(c().ms)}.</p></>}</Show>
-        <h3>What the proof covers</h3>
+        <details class="settings"><summary>What the proof covers</summary>
         <p>The {name} program drew {of.shown ? "this picture" : "the holder’s picture"} from a private seed and settings. The proof reveals neither the artist nor the holder.</p>
-        <p class="fine">The artist chooses the seed. The network checks that the same seed and settings have not already been minted with this program.</p></section>
+        <p class="fine">The artist chooses the seed. The network checks that the same seed and settings have not already been minted with this program. <a href="#/docs/private-programs/an-example-that-uses-it">How minting works</a></p></details></section>
       <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Give session={session} of={of} changed={p.changed} /></Show>
-      <details class="settings"><summary>Digests and moves</summary><Facts of={[["Picture", <Copy text={of.art} what="the picture's digest" head={12} tail={8} />], ["Seed and settings", <Copy text={of.process} what="the digest of the seed and settings" head={12} tail={8} />], ["Changed hands", of.moves === 1 ? "once" : `${count(of.moves)} times`], ["Holder", of.mine ? "You" : "Not shown to anybody"]]} />
-        <Show when={of.mine && of.shown}><Told of={of} at={at} /></Show></details>
+      <Show when={of.mine && of.shown}><details class="settings"><summary>Check a trait file</summary><Told of={of} at={at} /></details></Show>
+      <Show when={account()}>{a => <p class="fine"><a href={objectHref(a())}>Directory account and history</a></p>}</Show>
+      <details class="settings">
+        <summary>Mint proof API</summary>
+        <p class="note">A node can return the proof if it handled this mint.</p>
+        <pre>{`GET /studio/proof/${of.process}`}</pre>
+        <a href="#/docs/http-api">HTTP reference</a>
+      </details>
     </div></div>;
 }
 

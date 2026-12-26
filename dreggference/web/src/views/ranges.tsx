@@ -2,11 +2,11 @@
 // Liquidity between two prices of the concentrated pool: put some in, see what it is and what it earned, take it out.
 import { Show, createMemo, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, decimal, sol, token, units } from "../format";
+import { TOKEN, base58, decimal, sol, token, units } from "../format";
 import { quoteClmmRangeLocal } from "../quoting";
 import type { Session } from "../session";
 import type { Markets, PoolRange } from "../../wallet-ext/src/node";
-import { Field, Go, Panel, Rows, doing } from "../ui";
+import { Copy, Facts, Field, Go, Panel, Rows, doing } from "../ui";
 
 /** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
 export const priceOf = (root: string): bigint => { const r = BigInt(root); return r * r * 1_000_000n >> 128n; };
@@ -20,7 +20,7 @@ export function rootOf(price: bigint): bigint {
 type Two = { lamports: string; tokens: string };
 const both = (a: Two) => [a.lamports !== "0" && sol(a.lamports), a.tokens !== "0" && token(a.tokens)].filter(Boolean).join(" and ") || "nothing";
 
-export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: boolean }) {
+export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: boolean; at: string }) {
   const now = () => priceOf(p.of.clmm.sqrtPrice), near = (percent: bigint) => decimal(now() * (100n + percent) / 100n, 9);
   const [low, setLow] = createSignal(near(-5n)), [high, setHigh] = createSignal(near(5n)), [coins, setCoins] = createSignal("0.5"), [tokens, setTokens] = createSignal("100");
   const ask = () => {
@@ -39,8 +39,26 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
     if (!got || got.liquidity <= 0n) throw new Error("Amount is below minimum range liquidity.");
     return p.session.act(x => x.addRange(q, got.liquidity * 99n / 100n));
   });
-  const mine = () => p.of.clmm.ranges.filter(r => r.owner === p.session.me()?.publicKey);
+  const url = () => "#/markets/clmm/" + base58(p.of.clmm.address);
+  const selected = () => p.of.clmm.ranges.find(r => r.id === p.at.replace(/^range\//, ""));
+  const here = (r: PoolRange) => BigInt(r.lower) <= BigInt(p.of.clmm.sqrtPrice) && BigInt(p.of.clmm.sqrtPrice) < BigInt(r.upper);
+  const mine = () => p.of.clmm.ranges.filter(r => r.owner === p.session.me()?.publicKey && (!p.at || selected()?.id === r.id));
   return <>
+    <Show when={p.at}>
+      <Show when={selected()} fallback={<p class="empty">This range is unavailable. <a href={url()}>View the pool</a></p>}>
+        {r => <Panel title={"Range " + r().id} side={<a href={url()}>All ranges</a>}>
+          <Facts of={[
+            ["Owner key", <Copy text={base58(r().owner)} what="the owner key" />],
+            ["Lower price", sol(priceOf(r().lower))],
+            ["Upper price", sol(priceOf(r().upper))],
+            ["Liquidity", r().liquidity],
+            ["Current position", both(r().is)],
+            ["Fees and unused funds", both(r().due)],
+          ]} />
+        </Panel>}
+      </Show>
+    </Show>
+    <Show when={!p.at}>
     <Panel title="Add liquidity" note="Earn a share of trading fees while the price is in your range.">
       <div class="form" onInput={add.clear}>
         <p class="fine">Current price <b>{decimal(now(), 9)} SOL per {TOKEN}</b></p>
@@ -57,15 +75,17 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
         <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={add} name="Add liquidity" busy="Waiting for the batch…" disabled={!quote()?.liquidity} /></Show>
       </div>
     </Panel>
-    <Show when={mine().length}><Panel title="Your ranges"><ul class="log"><Rows each={mine()} by={r => r.id}>{r => <Mine session={p.session} of={r} in={BigInt(r.lower) <= BigInt(p.of.clmm.sqrtPrice) && BigInt(p.of.clmm.sqrtPrice) < BigInt(r.upper)} />}</Rows></ul></Panel></Show>
+    </Show>
+    <Show when={mine().length}><Panel title={p.at ? "Manage this range" : "Your ranges"}><ul class="log"><Rows each={mine()} by={r => r.id}>
+      {r => <Mine session={p.session} of={r} in={here(r)} href={url() + "/range/" + r.id} selected={!!p.at} />}</Rows></ul></Panel></Show>
   </>;
 }
 
-function Mine(p: { session: Session; of: PoolRange; in: boolean }) {
+function Mine(p: { session: Session; of: PoolRange; in: boolean; href: string; selected: boolean }) {
   const out = doing(() => p.session.act(x => x.takeRange(p.of.id, true))), fees = doing(() => p.session.act(x => x.takeRange(p.of.id, false)));
   const there = () => p.of.liquidity !== "0";
-  return <li><strong>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)} SOL/{TOKEN}</strong><span>{!there() ? "Withdrawn" : p.in ? "Earning fees" : "Out of range"}</span>
-    <Show when={there()}><p>Current position {both(p.of.is)}</p></Show>
-    <p>Fees and unused funds {both(p.of.due)}</p>
-    <Go of={out} name={there() ? "Withdraw all" : "Collect remaining funds"} quiet /><Show when={there() && p.of.due.lamports !== "0"}><Go of={fees} name="Collect fees" quiet /></Show></li>;
+  return <li><Show when={!p.selected}><strong><a href={p.href}>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)} SOL/{TOKEN}</a></strong></Show><span>{!there() ? "Withdrawn" : p.in ? "Earning fees" : "Out of range"}</span>
+    <Show when={!p.selected}><Show when={there()}><p>Current position {both(p.of.is)}</p></Show>
+    <p>Fees and unused funds {both(p.of.due)}</p></Show>
+    <Go of={out} name={there() ? "Withdraw all" : "Collect remaining funds"} quiet /><Show when={there() && (p.of.due.lamports !== "0" || p.of.owed.tokens !== "0")}><Go of={fees} name="Collect fees" quiet /></Show></li>;
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Route to an actionable trade first. Advanced tools reuse the same pool and venue data.
-import { For, type JSX, Match, Show, Switch, createMemo, createSignal } from "solid-js";
+// Actions for one resolved object. A changed identity always starts a new draft.
+import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
-import { TOKEN, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
+import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
 import { flowLimit, lotSize, split } from "../flow-order";
-import { lens, recordQuoteMs } from "../lens";
+import { recordQuoteMs } from "../lens";
 import {
   type DarkLadderBin,
   EXP2_NEG_TABLE_Q62,
@@ -30,57 +30,65 @@ import {
   doing,
 } from "../ui";
 import { Cash } from "./cash";
-import { Crossing } from "./crossing";
 import { Markets } from "./markets";
-import { Offline } from "./node";
-import { Wallet } from "./wallet";
 
 type Desk = { chain: Chain; session: Session };
 
 // Mount on first use and keep a draft and any pending receipts on collapse.
 function Tool(p: { title: string; children: JSX.Element }) {
   const [used, setUsed] = createSignal(false);
-  return <details class="chapter" open={lens() !== "trade"} onToggle={e => { if (e.currentTarget.open) setUsed(true); }}>
+  return <details class="chapter" onToggle={e => { if (e.currentTarget.open) setUsed(true); }}>
     <summary>{p.title}</summary>
-    <Show when={used() || lens() !== "trade"}><div class="stack">{p.children}</div></Show>
+    <Show when={used()}><div class="stack">{p.children}</div></Show>
   </details>;
 }
 
-export function TradeCash(p: Desk & { subView?: string; at?: string }) {
-  const { chain, session } = p;
-  const reserves = createMemo(() => {
-    const pool = chain.state()?.pool;
-    if (!pool || BigInt(pool.lamports) <= 0n || BigInt(pool.tokens) <= 0n) return;
-    return { lamports: BigInt(pool.lamports), tokens: BigInt(pool.tokens) };
-  });
-  const payments = () => !p.subView && chain.network()?.oneTime && (!chain.runs().notes || !chain.state()?.pool);
-  return <Switch>
-    <Match when={!chain.state()}><Offline chain={chain} /></Match>
-    <Match when={p.subView === "wallet" || payments()}><Wallet chain={chain} session={session} /></Match>
-    <Match when={p.subView === "crossing"}><Crossing chain={chain} session={session} /></Match>
-    <Match when={p.subView === "markets" || p.subView === "claims"}>
-      <Markets chain={chain} session={session} at={p.at ?? ""} venue={p.subView === "claims" ? "claims" : "hall"}
-        tools={(venue, data) => {
-          switch (venue) {
-            case "book": return <Tool title="Model a trade across order books"><DarkLadderInstrument chain={chain} markets={data()} /></Tool>;
-            case "claims": return <Tool title="Model forecast and loan payouts"><BSplineDealerInstrument chain={chain} markets={data()} /></Tool>;
-          }
-        }} />
-    </Match>
-    <Match when={chain.runs().notes}>
-      <Cash chain={chain} session={session} />
-      <Show when={reserves()}>{pool =>
+type ObjectActions = Desk & { kind: string; address: string; at?: string | undefined };
+
+export function TradeCash(p: ObjectActions) {
+  // A batch refresh should preserve a form. A new route or network must not reuse it.
+  const identity = () => JSON.stringify([p.chain.url(), p.chain.network()?.vault, p.kind, p.address, p.at]);
+  return <Show when={identity()} keyed>{_key =>
+    <Actions chain={p.chain} session={p.session} kind={p.kind} address={p.address} at={p.at} />
+  }</Show>;
+}
+
+function Actions(p: ObjectActions) {
+  const { chain, session, kind, address, at } = p;
+  if (kind === "proved") return <p class="notice">
+    This wallet cannot submit an order to the one-time-key pool. <a href="#/docs/trading">Order requirements</a>
+  </p>;
+  if (kind === "pool" || kind === "notes" || kind === "balance") {
+    const current = () => {
+      const of = chain.state()?.of;
+      return of && (kind === "balance" || address === (kind === "notes" ? of.account : of.pool.slice(0, 64)));
+    };
+    const reserves = createMemo(() => {
+      const pool = chain.state()?.pool;
+      if (!pool || BigInt(pool.lamports) <= 0n || BigInt(pool.tokens) <= 0n) return;
+      return { lamports: BigInt(pool.lamports), tokens: BigInt(pool.tokens) };
+    });
+    return <>
+      <Show when={kind === "balance"}><h1>Private notes</h1></Show>
+      <Show when={current()} fallback={<p class="empty" role="status">
+      {kind === "balance" ? "Private notes are unavailable on this network." : "This venue is unavailable."} <a href="#/markets">View markets</a>
+    </p>}>
+      <Cash chain={chain} session={session} kind={kind} at={at ?? ""} />
+      <Show when={kind === "notes" && chain.network()?.flow && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
           <FlowCurveInstrument chain={chain} session={session} pool={pool()} />
         </Tool>
       }</Show>
-    </Match>
-    <Match when={true}>
-      <h1>Swap</h1>
-      <p class="empty" role="status">{chain.network()?.name} has no private pool.
-        {" "}<a href="#/wallet">Send or receive SOL</a> or <a href="#/node">choose another node</a>.</p>
-    </Match>
-  </Switch>;
+      </Show>
+    </>;
+  }
+  return <Markets chain={chain} session={session} kind={kind} address={address} at={at ?? ""}
+    tools={data => {
+      switch (kind) {
+        case "book": return <Tool title="Compare sell offers across books"><DarkLadderInstrument chain={chain} markets={data()} /></Tool>;
+        case "new": return <Tool title="Model forecast and loan payouts"><BSplineDealerInstrument chain={chain} markets={data()} /></Tool>;
+      }
+    }} />;
 }
 
 // Set limits relative to the pool price. Only the network can say what clears.
@@ -340,17 +348,17 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
             <Show when={flowTranches().length} fallback={<p class="empty" role="status">
               {amountError() ?? "No executable split. Check the selected percentages, amount and price limits."}
             </p>}>
-              <div class="scroll"><table>
-                <thead><tr><th>You give</th><th class="n">Minimum return</th><th class="n">Limit tick · SOL per lot</th></tr></thead>
+              <div class="scroll"><table class="stacks">
+                <thead><tr><th>You give</th><th class="n">Minimum return</th><th class="n">Limit tick (SOL per lot)</th></tr></thead>
                 <tbody><For each={flowTranches()}>{t => <tr>
-                  <td>{sellTokens() ? token(t.amountAtoms) : sol(t.amountAtoms)}</td>
-                  <td class="n">{sellTokens() ? sol(t.leastAtoms) : token(t.leastAtoms)}</td>
-                  <td class="n">{t.tick} · {sol(t.unit)}</td>
+                  <td data-name="You give">{sellTokens() ? token(t.amountAtoms) : sol(t.amountAtoms)}</td>
+                  <td class="n" data-name="Minimum return">{sellTokens() ? sol(t.leastAtoms) : token(t.leastAtoms)}</td>
+                  <td class="n" data-name="Limit tick">{t.tick} ({sol(t.unit)})</td>
                 </tr>}</For></tbody>
               </table></div>
               <p class="note">Total to send <strong>{sellTokens() ? token(total()) : sol(total())}</strong></p>
             </Show>
-            <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/node">Choose another node</a></p>}>
+            <Show when={hasLiveFlow()} fallback={<p class="notice">This node cannot take private orders. <a href="#/network/node">Choose another node</a></p>}>
               <p class="fine">The sequencer sees the side, size and limit. Each order goes separately and may fill independently.</p>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
                 busy="Sending orders…" disabled={!flowTranches().length || paused()} />
@@ -362,8 +370,8 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               }}>Start a new order</button></Show>
             </Show>
           </Panel>
-          <Show when={lens() === "verify"}>
-            <Panel title="Private order proof" side={<Badge kind="browser">Verify / Math</Badge>}>
+          <Tool title="Proof details">
+            <Panel title="Private order proof">
               <div class="theorem-chips">
                 <TheoremChip name="exits_pay_no_more_than_the_notes" path="panzk/lean/PanZk/Zkvm/ShieldedFrozenExit.lean" />
               </div>
@@ -376,17 +384,15 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
                 ]}
               />
             </Panel>
-          </Show>
+          </Tool>
         </div>
       </div>
 
-      <Show when={lens() === "verify"}>
-        <Panel title="Inspect a sample proof">
-          <ByteFlipperVerifier initialKind="mosaic_gbf2" compact />
-        </Panel>
-      </Show>
+      <Tool title="Inspect a sample proof">
+        <ByteFlipperVerifier initialKind="mosaic_gbf2" compact />
+      </Tool>
 
-      <Show when={lens() === "wire"}>
+      <Tool title="Private order API">
         <PrivacyShutter
           yourTitle="Your order" wireTitle="What leaves your wallet"
           yourFacts={[
@@ -430,7 +436,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
           cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" --data-binary @flow-order.json`}
           sdk={`const ledger = session.ledger();\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  if (ledger !== session.ledger()) throw new Error("Wallet changed.");\n  const entry = await session.actEntry(l => l.swap(${sellTokens()}, amount, least));\n  console.log(entry.detail);\n  if (entry.status === "unconfirmed") break;\n}`}
         /></Show>
-      </Show>
+      </Tool>
     </>
   );
 }
@@ -451,7 +457,7 @@ function DarkLadderInstrument(p: MarketTool) {
         const lots = Number(BigInt(s.qty) / 1_000_000n);
         if (lots <= 0) continue;
         total += lots;
-        inputs.push({ owner, binIndex: inputs.length, ownerLabel: short(book.address), lots, priceLamports: BigInt(s.price) });
+        inputs.push({ owner, binIndex: inputs.length, ownerLabel: short(base58(book.address)), lots, priceLamports: BigInt(s.price) });
       }
     });
     return Number.isSafeInteger(total) ? inputs : [];
@@ -486,14 +492,14 @@ function DarkLadderInstrument(p: MarketTool) {
         note={<>Compare whole {TOKEN} at current asking prices, before fees. Choose an offer to include it and all cheaper offers. Each book takes orders separately.</>}>
         <div class="form">
           <div class="scroll">
-            <table>
+            <table class="stacks">
               <thead><tr><th>Book</th><th class="n">Per {TOKEN}</th><th class="n">For sale</th><th>Cumulative</th></tr></thead>
               <tbody><For each={offered()} fallback={<tr><td colspan="4">Include a book to see offers.</td></tr>}>
                 {b => <tr>
-                  <td class="mono">{b.ownerLabel}</td>
-                  <td class="n">{sol(b.priceLamports)}</td>
-                  <td class="n">{count(b.lots)} {TOKEN}<Bar of={b.lots / max()} tone="bad" /></td>
-                  <td><button type="button" aria-pressed={quote().cursorAfter === b.end}
+                  <td data-name="Book" class="mono"><a href={"#/markets/book/" + base58(p.markets.books[b.owner]!.address)}>{b.ownerLabel}</a></td>
+                  <td class="n" data-name="Each">{sol(b.priceLamports)}</td>
+                  <td class="n" data-name="For sale">{count(b.lots)} {TOKEN}<Bar of={b.lots / max()} tone="bad" /></td>
+                  <td data-name="Cumulative"><button type="button" aria-pressed={quote().cursorAfter === b.end}
                     onClick={() => setDeltaLots(b.end - quote().cursorBefore)}>{count(b.end)} {TOKEN}</button></td>
                 </tr>}
               </For></tbody>
@@ -524,27 +530,27 @@ function DarkLadderInstrument(p: MarketTool) {
           <div class="actions">
             <For each={owners()}>{owner =>
               <button type="button" aria-pressed={!tappedOut().has(owner)}
-                title={owner} onClick={() => toggleOwnerTapOut(owner)}>{tappedOut().has(owner) ? "Include" : "Exclude"} {short(owner)}</button>
+                title={base58(owner)} onClick={() => toggleOwnerTapOut(owner)}>{tappedOut().has(owner) ? "Include" : "Exclude"} {short(base58(owner))}</button>
             }</For>
           </div>
           <div class="scroll more">
-            <table>
+            <table class="stacks">
               <thead><tr><th>Book</th><th class="n">Remaining</th><th class="n">Proceeds</th></tr></thead>
               <tbody><For each={quote().ownerPayouts}>{o => <tr>
-                <td class="mono">{o.ownerLabel}</td>
-                <td class="n">{count(o.baseLots)} {TOKEN}</td>
-                <td class="n">{sol(o.quoteLamports)}</td>
+                <td class="mono" data-name="Book">{o.ownerLabel}</td>
+                <td class="n" data-name="Remaining">{count(o.baseLots)} {TOKEN}</td>
+                <td class="n" data-name="Proceeds">{sol(o.quoteLamports)}</td>
               </tr>}</For></tbody>
             </table>
           </div>
         </Panel>
-        <Show when={lens() === "verify"}>
+        <Tool title="Check the calculation">
           <Facts of={[
             ["Optimal prefix", quote().prefixOptimalHolds ? "Verified" : "Failed"],
             ["Discount at the boundary", sol(quote().dualDiscountLamports)],
             ["Total proceeds", sol(quote().vaultQuoteLamports)],
           ]} />
-            <Panel title="DarkLadder Mechanized Theorems" side={<Badge kind="browser">Verify / Math</Badge>}>
+            <Panel title="Order book proofs">
               <div class="theorem-chips">
                 <TheoremChip name="DarkLadder.prefix_optimal" path="docs/notes/DarkLadder.lean" />
                 <TheoremChip name="DarkLadder.tap_conserves" path="docs/notes/DarkLadder.lean" />
@@ -553,11 +559,11 @@ function DarkLadderInstrument(p: MarketTool) {
                 <TheoremChip name="DarkLadder.adjacent_exits" path="docs/notes/DarkLadder.lean" />
               </div>
             </Panel>
-          </Show>
+          </Tool>
         </div>
       </div>
 
-      <Show when={lens() === "wire"}>
+      <Tool title="Order book API">
         <AgentIntentHook
           intent="solana2.markets.order_or_ladder_quote"
           schema={{
@@ -572,7 +578,7 @@ function DarkLadderInstrument(p: MarketTool) {
           cli={`curl -sS "${p.chain.url()}/markets"`}
           sdk={`// Whole-token asks, by book index, without fees.\nconst q = quoteDarkLadderLocal(bins, ${quote().cursorBefore}, ${delta()}, new Set([${[...excluded()].join(", ")}]));`}
         />
-      </Show>
+      </Tool>
     </Show>;
 }
 
@@ -810,7 +816,7 @@ function BSplineDealerInstrument(p: MarketTool) {
             note="Compare how the lender and borrower would split 1 SOL at the prices on the chart.">
             <Field name="Amount owed to the lender" unit={TOKEN} value={loanDebtUsd()} set={setLoanDebtUsd} numeric />
             <div class="scroll more">
-              <table>
+              <table class="stacks">
                 <thead>
                   <tr>
                     <th>Final price</th>
@@ -822,11 +828,11 @@ function BSplineDealerInstrument(p: MarketTool) {
                   <For each={loanPreview()} fallback={<tr><td colspan="3">Enter a positive debt amount.</td></tr>}>
                     {row => (
                       <tr>
-                        <td>
+                        <td data-name="Final price">
                           {token(row.spot)}
                         </td>
-                        <td class="n">{sol(row.lenderAtoms)}</td>
-                        <td class="n">{sol(row.borrowerAtoms)}</td>
+                        <td class="n" data-name="Lender">{sol(row.lenderAtoms)}</td>
+                        <td class="n" data-name="Borrower">{sol(row.borrowerAtoms)}</td>
                       </tr>
                     )}
                   </For>
@@ -835,8 +841,8 @@ function BSplineDealerInstrument(p: MarketTool) {
             </div>
           </Panel>
 
-          <Show when={lens() === "verify"}>
-            <Panel title="Carathéodory Hull & Q62 Verification" side={<Badge kind="browser">Verify / Math</Badge>}>
+          <Tool title="Check the model">
+            <Panel title="Payout curve proofs">
               <div class="theorem-chips">
                 <TheoremChip name="hoard_is_claims" path="panzk/lean/PanZk/Zkvm/PartitionMarket.lean" />
                 <TheoremChip name="payout_is_of_state" path="panzk/lean/PanZk/Zkvm/PartitionMarket.lean" />
@@ -857,11 +863,11 @@ function BSplineDealerInstrument(p: MarketTool) {
                 ]}
               />
             </Panel>
-          </Show>
+          </Tool>
         </div>
       </div>
 
-      <Show when={lens() === "wire"}>
+      <Tool title="Forecast model code">
         <AgentIntentHook
           intent="solana2.claims.order_or_split"
           schema={{
@@ -877,7 +883,7 @@ function BSplineDealerInstrument(p: MarketTool) {
           cli={`curl -sS "${p.chain.url()}/markets"`}
           sdk={`const knots = [${knots().map(x => x + "n").join(", ")}];\nconst q = quoteScoringDealerSpline({ knots, degree: ${degree()}, bAtoms: ${liquidity()}n, deltaLegsAtoms: [${deltaVector().map(x => x + "n").join(", ")}], setUnitAtoms: ${SET_UNIT}n });`}
         />
-      </Show>
+      </Tool>
     </>
   );
 }

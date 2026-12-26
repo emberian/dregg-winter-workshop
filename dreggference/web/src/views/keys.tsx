@@ -72,11 +72,11 @@ export function Keys(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, [code, setCode] = createSignal(""), again = doing(async () => { await session.start({ code: code() }); setCode(""); });
   const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   return <div class="narrow">
-    <h1>Your wallet</h1>
+    <h1>Keys and recovery</h1>
     <Show when={session.me()} fallback={
       <Show when={!session.opening()} fallback={<p class="lead" role="status">Reading your wallet…</p>}>
-        <p class="lead">No wallet is open in this browser. <a href="#/wallet">Go to Wallet</a> to open an account.</p>
-        <Show when={!session.hasExtension()} fallback={<p class="fine">Connect the Cipherclerk extension from Wallet to access your keys.</p>}>
+        <p class="lead">No wallet is open in this browser. <a href="#/you">Open an account</a>.</p>
+        <Show when={!session.hasExtension()} fallback={<p class="fine">Connect Cipherclerk to access your keys.</p>}>
           <Panel title="Restore a wallet" note="Enter all 12 groups of six letters and digits. Never share this code.">
             <form class="form" onInput={again.clear} onSubmit={e => { e.preventDefault(); void again.start(); }}>
               <Field name="Recovery code" value={code()} set={setCode} area />
@@ -86,7 +86,7 @@ export function Keys(p: { chain: Chain; session: Session }) {
         </Show>
       </Show>
     }>{me => <>
-      <Panel title="Keys" side={<a href="#/wallet">View balance</a>}>
+      <Panel title="Your wallet" side={<a href="#/you">View balance</a>}>
         <Facts of={[["Address on Solana", <Copy text={me().address} what="this wallet's Solana address" head={12} tail={8} />]]} />
         <Show when={!session.hasExtension()} fallback={<p class="fine">Cipherclerk manages your keys and recovery code.</p>}>
           <Show when={passkey() !== undefined}>

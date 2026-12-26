@@ -1,8 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The documentation: the files of `docs/guide`, which GitHub shows too. There is no second copy of any of it here, so change it there.
 // `#/docs/<page>/<heading>` is a place in it. It needs no node.
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import type { Chain } from "../chain";
 import { type Block, Markdown, parse, plain } from "../markdown";
+import type { Session } from "../session";
+import { About } from "./about";
+import { Build } from "./build";
+
+// Include the two interactive pages in the same search as the written guide.
+const TOOLS = [
+  { name: "about", title: "How it works", text: "See how this network settles payments, how recursive proofs work and what you still trust." },
+  { name: "build", title: "Build", text: "Simulate a balance read, copy a Rust call to the vault, inspect HTTP responses or start a local network." },
+] as const;
+
+export function DocsHome(p: { chain: Chain; session: Session; at: string }) {
+  const section = () => TOOLS.find(t => t.name === p.at);
+  createEffect(() => {
+    const active = section();
+    if (active) document.title = active.title + " - Solana²";
+  });
+  return <>
+    <nav class="tabs" aria-label="Documentation sections">
+      <a href="#/docs" aria-current={!section() ? (p.at ? "location" : "page") : undefined}>Guide</a>
+      <For each={TOOLS}>{t => <a href={at(t.name)} aria-current={section() === t ? "page" : undefined}>{t.title}</a>}</For>
+    </nav>
+    <Switch fallback={<Guide at={p.at} />}>
+      <Match when={p.at === "about"}><About chain={p.chain} /></Match>
+      <Match when={p.at === "build"}><Build chain={p.chain} session={p.session} /></Match>
+    </Switch>
+  </>;
+}
 
 const FILES = import.meta.glob<string>("../../../../docs/guide/*.md", { query: "?raw", import: "default", eager: true });
 const REPOSITORY = "https://github.com/emberian/dregg-winter-workshop/blob/main/";
@@ -11,13 +39,13 @@ const PARTS = [
   ["Get started", ["README", "user-manual"]],
   ["Protocol", ["architecture", "privacy"]],
   ["Run a network", ["localnet", "operating", "consensus", "provers", "ledgers", "following", "monitoring"]],
-  ["Build", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
+  ["Developer reference", ["solana-programs", "ethereum-orders", "replaceable-verifiers", "private-programs", "credentials", "trading", "markets", "http-api"]],
 ] as const;
 
 type Page = { name: string; title: string; blocks: Block[] };
 const page = (name: string): Page => {
   const blocks = parse(FILES[`../../../../docs/guide/${name}.md`] ?? ""), h = blocks[0];
-  return { name, title: name === "README" ? "Overview" : h?.is === "heading" ? plain(h.text) : name, blocks };
+  return { name, title: name === "README" ? "Guide index" : h?.is === "heading" ? plain(h.text) : name, blocks };
 };
 const PAGES = PARTS.flatMap(([, names]) => names.map(page)), at = (name: string, id = "") => "#/docs" + (name === "README" && !id ? "" : "/" + name) + (id ? "/" + id : "");
 
@@ -30,13 +58,13 @@ const from = (here: string) => (to: string) => {
 };
 
 /** A stretch of a page under one heading, for the search. */
-type Part = { page: Page; id: string; title: string; text: string };
+type Part = { page: Pick<Page, "name" | "title">; id: string; title: string; text: string };
 const words = (b: Block): string => b.is === "list" ? b.items.map(plain).join("  ") : b.is === "table" ? [b.head, ...b.rows].map(r => r.map(plain).filter(Boolean).join("  ")).join("  ") : b.is === "code" ? b.text : plain(b.text);
-const STRETCHES: Part[] = PAGES.flatMap(p => {
+const STRETCHES: Part[] = [...TOOLS.map(t => ({ page: t, id: "", title: t.title, text: t.text })), ...PAGES.flatMap(p => {
   const out: Part[] = [];
   for (const b of p.blocks) if (b.is === "heading") out.push({ page: p, id: b.level === 1 ? "" : b.id, title: plain(b.text), text: "" }); else out[out.length - 1]!.text += " " + words(b);
   return out;
-});
+})];
 function find(asked: string) {
   const all = asked.toLowerCase().split(/\s+/).filter(Boolean);
   if (all.join("").length < 2) return undefined;
@@ -49,7 +77,7 @@ function find(asked: string) {
   }).sort((a, b) => b.score - a.score);
 }
 
-export default function Docs(p: { at: string }) {
+function Guide(p: { at: string }) {
   const where = createMemo(() => { const [name = "", id = ""] = p.at.split("/"); return { page: PAGES.find(x => x.name === (name || "README")), id }; });
   const [asked, setAsked] = createSignal(""), found = createMemo(() => find(asked()));
   const beside = () => { const i = PAGES.indexOf(where().page!); return { before: PAGES[i - 1], after: PAGES[i + 1] }; };
@@ -138,14 +166,16 @@ export default function Docs(p: { at: string }) {
       </>}</Show>}>
         {f => <>
           <h1>Search results</h1>
-          <p role="status">{f().length ? `${f().length > 20 ? "First 20 of " : ""}${f().length} matching section${f().length === 1 ? "" : "s"}` : "No section contains all those words. Try a shorter query."}</p>
+          <div class="actions">
+            <p role="status">{f().length ? `${f().length > 20 ? "First 20 of " : ""}${f().length} matching section${f().length === 1 ? "" : "s"}` : "No section contains all those words. Try a shorter query."}</p>
+            <button type="button" class="text" onClick={() => reveal(where().id)}>Clear search</button>
+          </div>
           <Show when={f().length}>
             <ul class="found"><For each={f().slice(0, 20)}>{r => <li>
               <a href={at(r.page.name, r.id)}>{r.page.title}{r.id ? " / " + r.title : ""}</a>
               <p>{r.near}</p>
             </li>}</For></ul>
           </Show>
-          <button type="button" onClick={() => reveal(where().id)}>Back to {where().page?.title ?? "guide"}</button>
         </>}
       </Show>
     </article>

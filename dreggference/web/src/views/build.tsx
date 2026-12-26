@@ -2,7 +2,7 @@
 // For somebody who writes Solana programs or wants to run a part of a network: what Solana can read of this one, how to pay into it, and the commands.
 import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { base58, count, sol } from "../format";
+import { base58, count, short, sol } from "../format";
 import caller from "../../../../dsig-v2/crates/solana-squared-caller-sbf/src/lib.rs?raw";
 import { type Said, ask } from "../reading";
 import type { Session } from "../session";
@@ -71,7 +71,7 @@ function ReadBalance(p: { chain: Chain; session: Session }) {
         if (i.is === "created" && i.account) return fill(base58(i.account));
       }
     }
-    throw new Error("No account opened in the last eight settled batches. Paste an address from the explorer.");
+    throw new Error("No account opened in the last eight settled batches. Paste an address from the account list.");
   });
   const own = doing(async () => fill(base58(await p.session.accountKey())));
   const busy = () => [read, recent, own].some(task => task.state().is === "busy");
@@ -87,19 +87,20 @@ function ReadBalance(p: { chain: Chain; session: Session }) {
       </fieldset>
     </form>
     <Show when={read.state().is === "failed" || recent.state().is === "failed"}>
-      <p class="fine"><a href="#/ledger">Find an address in the explorer</a></p>
+      <p class="fine"><a href="#/network/accounts">Browse accounts</a></p>
     </Show>
     <Show when={found()}>{f => <div class="answer" role="status"><Facts of={[
+      ["Account", <a class="who" href={"#/network/account/" + address()}>{short(address())}</a>],
       ["Balance", sol(f().lamports)],
       ...(f().signed == null ? [] : [["Updates signed", count(f().signed!)] as [string, string]]),
-      ["Settled at", f().batches > 0n ? <a href={"#/ledger/" + (f().batches - 1n)}>Batch {count(f().batches - 1n)}</a> : "Genesis"],
+      ["Settled at", f().batches > 0n ? <a href={"#/network/batch/" + (f().batches - 1n)}>Batch {count(f().batches - 1n)}</a> : "Genesis"],
       ["Compute units", count(f().units)], ["Instruction data", count(f().path) + " bytes"],
     ]} /></div>}</Show>
   </Panel>;
 }
 
 export function Build(p: { chain: Chain; session: Session }) {
-  const { chain } = p, network = () => chain.network()!;
+  const { chain } = p, provers = () => chain.network() && chain.runs().provers;
   const endpoints = [
     ["/network", "Vault, committee and supported features"],
     ["/status", "Node status and settlement progress"],
@@ -111,22 +112,26 @@ export function Build(p: { chain: Chain; session: Session }) {
     <h1>Build with Solana²</h1>
     <div class="columns">
       <div class="stack wide">
-        <ReadBalance chain={chain} session={p.session} />
-        <Panel title="Call the vault from Rust" side={<a href="#/docs/solana-programs">Program guide</a>}>
-          <details class="chapter">
-            <summary>Read an account</summary>
-            <p class="note">Fetch a fresh Merkle path before sending. The path expires as soon as the next batch settles.</p>
-            <Code text={calls(base58(network().vault), base58(network().bridge), chain.url())} what="the call" />
-            <p class="fine"><a href="#/docs/solana-programs/read-an-account">Read the return data by account type</a></p>
-          </details>
-          <details class="chapter">
-            <summary>Deposit SOL into an account</summary>
-            <p><strong>Check that the account already exists.</strong> Nobody has the key to an account created by a deposit. If two deposits use the same index, one fails. Read the index again before retrying.</p>
-            <p class="note">The instruction costs about 11,000 compute units. The payer gets about 0.0009 SOL of rent back after settlement.</p>
-            <Code text={pays(base58(network().vault), base58(network().bridge))} what="the instruction" />
-          </details>
-          <p class="fine">Before transferring anything other than SOL, <a href="#/docs/solana-programs/before-you-send-anything-but-sol">check whether the account can return</a>.</p>
-        </Panel>
+        <Show when={chain.network()} fallback={<p class="empty" role="status">
+          <a href="#/network/node">Connect to a node</a> to simulate a balance read and generate Rust calls for its vault.
+        </p>} keyed>{network => <>
+          <ReadBalance chain={chain} session={p.session} />
+          <Panel title="Call the vault from Rust" side={<a href="#/docs/solana-programs">Program guide</a>}>
+            <details class="chapter">
+              <summary>Read an account</summary>
+              <p class="note">Fetch a fresh Merkle path before sending. The path expires as soon as the next batch settles.</p>
+              <Code text={calls(base58(network.vault), base58(network.bridge), chain.url())} what="the call" />
+              <p class="fine"><a href="#/docs/solana-programs/read-an-account">Read the return data by account type</a></p>
+            </details>
+            <details class="chapter">
+              <summary>Deposit SOL into an account</summary>
+              <p><strong>Check that the account already exists.</strong> Nobody has the key to an account created by a deposit. If two deposits use the same index, one fails. Read the index again before retrying.</p>
+              <p class="note">The instruction costs about 11,000 compute units. The payer gets about 0.0009 SOL of rent back after settlement.</p>
+              <Code text={pays(base58(network.vault), base58(network.bridge))} what="the instruction" />
+            </details>
+            <p class="fine">Before transferring anything other than SOL, <a href="#/docs/solana-programs/before-you-send-anything-but-sol">check whether the account can return</a>.</p>
+          </Panel>
+        </>}</Show>
         <Panel title="Run a node or prover">
           <details class="chapter">
             <summary>Build and start a local network</summary>
@@ -140,8 +145,8 @@ export function Build(p: { chain: Chain; session: Session }) {
           </details>
           <details class="chapter">
             <summary>Prove batches</summary>
-            <p>{chain.runs().provers ? "This network accepts proofs from outside provers." : "Choose a network that accepts outside provers. This one doesn’t."} Match the node’s build and <a href="#/docs/provers">prepare a prover</a>.</p>
-            <Code text={PROVE + (chain.runs().provers ? "'" + chain.url().replaceAll("'", "'\\''") + "'" : '"${SEQUENCER_URL:?Set the sequencer URL first}"')} what="the prover command" />
+            <p>{provers() ? "This network accepts proofs from outside provers." : "Choose a network that accepts outside provers and set SEQUENCER_URL to its address."} Match the node’s build and <a href="#/docs/provers">prepare a prover</a>.</p>
+            <Code text={PROVE + (provers() ? "'" + chain.url().replaceAll("'", "'\\''") + "'" : '"${SEQUENCER_URL:?Set the sequencer URL first}"')} what="the prover command" />
           </details>
           <details class="chapter">
             <summary>Start multiple producers</summary>
@@ -153,13 +158,14 @@ export function Build(p: { chain: Chain; session: Session }) {
         </Panel>
       </div>
       <aside class="stack">
-        <Panel title={network().name} side={<a href="#/node">Node settings</a>}>
+        <Show when={chain.network()}>{network => <Panel title={network().name} side={<a href="#/network/node">Node settings</a>}>
           <Facts of={[
             ["Node URL", <Copy text={chain.url()} what="node URL" head={32} tail={8} />],
             ["Vault", <Copy text={base58(network().vault)} what="vault address" />],
             ["Program", <Copy text={base58(network().bridge)} what="program address" />],
           ]} />
-        </Panel>
+          <p class="fine"><a href="#/network/vault">Inspect the vault</a></p>
+        </Panel>}</Show>
         <Panel title="HTTP requests" side={<a href="#/docs/http-api">API reference</a>} note="Open a GET request to inspect the node’s JSON response.">
           <dl class="api-requests">
             <For each={endpoints}>{([at, what]) => <>
@@ -171,7 +177,7 @@ export function Build(p: { chain: Chain; session: Session }) {
             <a href="#/docs/http-api/an-account">Read an account with its proof</a>
             <a href="#/docs/user-manual/what-a-private-order-is">Submit a private order</a>
             <a href="#/docs/user-manual/d-seal-an-action-until-its-place-is-fixed">Seal an action with a single-use ticket</a>
-            <Show when={chain.state()?.contracts?.length}><a href="#/optimize">Browse bounties</a></Show>
+            <Show when={chain.state()?.contracts?.length}><a href="#/apps">Find contracts in Apps</a></Show>
           </nav>
         </Panel>
       </aside>

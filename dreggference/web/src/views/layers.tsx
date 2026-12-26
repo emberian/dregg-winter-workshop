@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What goes on between ledgers, on accounts that the network's own demonstration holds (`solana-squared layers`): a program's account that goes into a ledger settled on this one and comes
 // home, with and without that ledger's operator, one swap in two networks, and an order from an Ethereum chain. Every value here is what the network, the ledger below or Solana answers.
-import { For, type JSX, Match, Show, Switch, createResource, createSignal } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
-import { base58, count, decimal, ms, size, sol, some, units } from "../format";
-import { Choice, Copy, type Fact, Facts, Field, Go, Panel, doing } from "../ui";
+import { base58, count, decimal, ms, short, size, sol, some, units } from "../format";
+import { Choice, Copy, type Fact, Facts, Field, Go, Panel, TheoremChip, doing } from "../ui";
+import { directory } from "../objects";
 import "./layers.css";
 
 type Note = { what: string; ms: string; seq?: string; by?: number; count?: string; refused?: string; lost?: number; messages?: number; proved_ms?: string; proof_bytes?: string; units?: string };
@@ -14,7 +15,6 @@ type Trip = {
   solana: { bridge: boolean } | null; here: Held | null; below: Held | null;
   shell: { number: string; child: string; program: string; left_as: string } | null;
 };
-type Overview = { child: { address: string; batches: string; lamports: string; waiting: number }; holder: string };
 type Order = {
   id: string; intent: string; lamports: string; wei: string; to: string; payee: string; maker: string; expiry: string; now: string; record_at: string; arrived: string | null;
   record: { kind: "filled" | "expired"; at: string; payer: string; payee: string; bytes: string } | null; fund_call: string; settle_call: string | null; log: Note[];
@@ -30,17 +30,60 @@ async function ask<T>(chain: Chain, path: string, body?: unknown): Promise<T> {
 }
 
 export function Layers(p: { chain: Chain }) {
-  // A network without the demonstration answers that there is none.
-  const [there] = createResource(() => p.chain.network() && p.chain.url(), () => ask<Overview>(p.chain, "").catch(() => null));
-  return <Show when={!there.loading}><Show when={there()} fallback={<Missing />}>
-    {o => <><Below chain={p.chain} of={o()} /><Swaps chain={p.chain} /><Orders chain={p.chain} /></>}
-  </Show></Show>;
+  const objects = directory(p.chain);
+  const child = () => objects.all().find(t => t.kind === "child");
+  return <Show when={child()} fallback={<p class="empty" role="status">
+    {objects.loading() ? "Reading the child ledger…" : "Child ledger unavailable."} <a href="#/network/node">Check node</a>
+  </p>}>{t => <>
+    <Facts of={[["State commitment", <Copy text={t().of.commitment} what="the child state commitment" />],
+      ["Chain digest", <Copy text={t().of.chain} what="the chain digest" />]]} />
+    <Below chain={p.chain} />
+    <Swaps chain={p.chain} />
+    <p class="fine"><a href="#/markets/interchain">Try an order from Ethereum</a></p>
+    <details class="settings">
+      <summary>Account placement proof</summary>
+      <p>A program account can move between ledgers while keeping its address. Only one ledger holds it at a time. <a href="#/docs/solana-programs">How program accounts move</a></p>
+      <TheoremChip name="AccountHomes.one_place" path="panzk/lean/PanZk/Zkvm/AccountHomes.lean" />
+    </details>
+    <details class="settings">
+      <summary>Child ledger API</summary>
+      <pre>{`GET /child/${t().of.number}
+GET /layers
+POST /layers/trips
+GET /layers/trips/<id>
+POST /layers/trips/<id>/<down|count|touch|vanish|home>
+POST /layers/swaps
+GET /layers/swaps/<id>
+POST /layers/swaps/<id>/next`}</pre>
+      <a href="#/docs/http-api">HTTP reference</a>
+    </details>
+  </>}</Show>;
 }
 
-const Missing = () => <Panel title="Accounts that go further down" note="A network can settle on Solana² the way Solana² settles on Solana, and an account can go down into it and come home. This network does not run that demonstration.">
-  <p class="fine">Run a network that does on your own machine, then enter http://127.0.0.1:18902 on the <a href="#/node">Node</a> page:</p>
-  <pre>solana-squared localnet up --dir my-network --program solana_squared_sbf.so --layers crossing_counter.so</pre>
-</Panel>;
+// Demo IDs identify a mutable run. Keep them out of shared URLs and public navigation.
+function Resume<T extends { id: string }>(p: { chain: Chain; kind: "trip" | "swap" | "order"; restore: (value: T) => void }) {
+  const [id, setId] = createSignal("");
+  const read = doing(async () => {
+    const key = id().trim().toLowerCase();
+    if (!/^[a-f0-9]{16}$/.test(key)) throw new Error("Enter the 16 hexadecimal digits from your demonstration.");
+    const value = await ask<T>(p.chain, `/${p.kind}s/${key}`);
+    if (value.id !== key) throw new Error("The node returned a different demonstration.");
+    p.restore(value);
+  });
+  return <details class="settings">
+    <summary>Resume {p.kind === "order" ? "an order" : "a " + p.kind}</summary>
+    <div class="form">
+      <Field name="Demonstration ID" value={id()} set={setId} />
+      <Go of={read} name={`Open ${p.kind}`} busy="Looking up…" quiet />
+    </div>
+  </details>;
+}
+
+const Receipt = (p: { id: string }) => <p class="fine">
+  Resume this demonstration with ID <Copy text={p.id} what="the demonstration ID" head={16} tail={0} />. Anyone with it can advance the demonstration.
+</p>;
+
+const Account = (p: { of: string }) => <a class="mono" href={"#/network/account/" + base58(p.of)} title={base58(p.of)}>{short(base58(p.of))}</a>;
 
 const Log = <N extends { ms: string }>(p: { of: readonly N[]; say: (n: N) => [JSX.Element, JSX.Element?] }) => <Show when={p.of.length}><ol class="log"><For each={[...p.of].reverse()}>{n => {
   const [text, more] = p.say(n);
@@ -49,7 +92,7 @@ const Log = <N extends { ms: string }>(p: { of: readonly N[]; say: (n: N) => [JS
 
 // --- An account in a ledger below ---
 
-const batch = (n: Note) => <>{n.seq && <a href={"#/ledger/" + n.seq}>Batch {n.seq}</a>}{n.proof_bytes && <>, with a proof of {size(Number(n.proof_bytes))} made in {ms(Number(n.proved_ms))}</>}</>;
+const batch = (n: Note) => <>{n.seq && <a href={"#/network/batch/" + n.seq}>Batch {n.seq}</a>}{n.proof_bytes && <>, with a proof of {size(Number(n.proof_bytes))} made in {ms(Number(n.proved_ms))}</>}</>;
 const told = (n: Note): [JSX.Element, JSX.Element?] => {
   switch (n.what) {
     case "arrive": return ["Made on Solana, counted to 3 there, and sent to Solana²"];
@@ -63,7 +106,7 @@ const told = (n: Note): [JSX.Element, JSX.Element?] => {
   }
 };
 
-function Below(p: { chain: Chain; of: Overview }) {
+function Below(p: { chain: Chain }) {
   const [trip, setTrip] = createSignal<Trip>();
   const step = (what: string, body: unknown = {}) => doing(async () => { setTrip(await ask<Trip>(p.chain, `/trips/${trip()!.id}/${what}`, body)); });
   const begin = doing(async () => { setTrip(await ask<Trip>(p.chain, "/trips", {})); });
@@ -71,10 +114,11 @@ function Below(p: { chain: Chain; of: Overview }) {
   // One thing at a time: each depends on where the last one left the account.
   const busy = () => [begin, down, act, touch, home, vanish].some(d => d.state().is === "busy");
   return <>
-    <h2 class="section">Into a network below</h2>
-    <p class="lead">A network can settle on Solana² the way Solana² settles on Solana. An account goes down into it with one signature, keeps its address, and leaves a shell behind. While the shell is there, nobody can use the address or put another account at it.</p>
-    <Panel title="A counter that travels" note="The account belongs to a small Solana program that counts, and the same program runs on all three layers. This demonstration's server holds the counter's key, so your wallet is not used.">
-      <Show when={trip()} fallback={<Go of={begin} name="Send a counter from Solana" busy="Sending it to Solana²…" />}>{t => <>
+    <Panel title="A counter that travels" note="Move a program account from Solana to Solana², then to this child ledger and back. The demonstration server holds its key. You do not need a wallet.">
+      <Show when={trip()} fallback={<>
+        <Go of={begin} name="Send a counter from Solana" busy="Sending it to Solana²…" />
+        <Resume<Trip> chain={p.chain} kind="trip" restore={setTrip} />
+      </>}>{t => <>
         <ul class="layers" aria-label="Where the counter is">
           <li data-is={t().solana?.bridge ? "shell" : ""}><h3>Solana</h3><p>{t().solana?.bridge ? "Held by the vault. The counter is further down." : "Nothing at the address."}</p></li>
           <li data-is={t().here ? "account" : t().shell ? "shell" : ""}><h3>Solana²</h3>
@@ -98,12 +142,12 @@ function Below(p: { chain: Chain; of: Overview }) {
           </Switch>
         </div>
         <Show when={t().alone && t().below}><p class="note">From here on nothing is asked of the child's operator. What it had run and not settled has not happened. Every node of Solana² keeps the child network's whole state, because each settlement carries the child's messages. So the holder signs the way home, and anybody can make the batch that does it.</p></Show>
-        <Facts of={[["Address, the same on every layer", <Copy text={base58(t().address)} what="the counter's address" />],
+        <Facts of={[["Counter address", <Account of={t().address} />],
           ...(t().shell ? [["The shell remembers", <>program <Copy text={base58(t().shell!.program)} what="the program" />, contents <Copy text={t().shell!.left_as} what="the digest that it left with" /></>] as Fact] : [])]} />
+        <Receipt id={t().id} />
         <Log of={t().log} say={told} />
       </>}</Show>
     </Panel>
-    <p class="fine">The child network has settled {count(BigInt(p.of.child.batches))} batches here so far and holds {sol(p.of.child.lamports)}. It can never pay out more than that, whatever it proves. If Solana²'s own operator were gone, the vault on Solana has an instruction by which anybody brings an account out of the last settled state, and it follows accounts further down. That an account is always in exactly one place is <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/AccountHomes.lean" target="_blank" rel="noopener">proved in Lean</a>.</p>
   </>;
 }
 
@@ -137,24 +181,24 @@ function Swaps(p: { chain: Chain }) {
   const begin = doing(async () => { setSwap(await ask<Swap>(p.chain, "/swaps", { how: how() })); });
   const next = doing(async () => { setSwap(await ask<Swap>(p.chain, `/swaps/${swap()!.id}/next`, {})); });
   return <>
-    <h2 class="section">One swap in two networks</h2>
-    <p class="lead">Alice has a ticket in one network, and Bo has coins in another. The two networks have no parent in common, no bridge between them and no shared operator. Either both sides of the swap happen or neither does.</p>
-    <Panel title="Alice's ticket for Bo's coins" note="Each visitor gets two small networks of their own, with four stakers each. They run inside this demonstration's server and settle nowhere, but every batch, signature and check in them is the one that a real network makes. A swap between two real networks needs networks whose stakers certify what they settle, and none runs yet.">
+    <Panel title="Alice's ticket for Bo's coins" note="Run a swap across two separate test networks on the demonstration server. Neither network settles real assets.">
       <Show when={swap()} fallback={<div class="form">
         <Choice<How> name="What happens" value={how()} set={setHow} of={[["both", "Both keep their word"], ["walks_away", "Bo walks away"], ["lies", "One network lies"]]} />
         <p class="fine">{how() === "both" ? "Both lock, and both are paid." : how() === "walks_away" ? "Alice locks her ticket and Bo never locks his coins. After the deadline anybody can have the swap called off, and Alice has her ticket back." : "All stakers of the ticket network sign that they are for the swap, and also that they let its deadline pass."}</p>
-        <Go of={begin} name="Start" busy="Making two networks…" /></div>}>{s => <>
+        <Go of={begin} name="Start" busy="Making two networks…" />
+        <Resume<Swap> chain={p.chain} kind="swap" restore={setSwap} />
+      </div>}>{s => <>
         <ul class="layers two" aria-label="Who has what"><For each={s().networks}>{(n, i) => <li data-is={n.locked && n.locked !== "0" ? "account" : "shell"}><h3>{NETWORK[i()]}</h3>
           <p>Alice: {some(Number(n.holds[0]), THING[i()]!)}</p><p>Bo: {some(Number(n.holds[1]), THING[i()]!)}</p>
           <p>{n.locked && n.locked !== "0" ? `Locked in the swap: ${some(Number(n.locked), THING[i()]!)}` : "Nothing locked"}</p></li>}</For></ul>
         <div class="steps">
           <Show when={s().next !== "done"}><Go of={next} name={NEXT[s().next]} /></Show>
-          <Go of={doing(async () => { setSwap(undefined); })} name="Start another" quiet />
+          <Go of={doing(async () => { setSwap(undefined); })} name="Start another" disabled={next.state().is === "busy"} quiet />
         </div>
+        <Receipt id={s().id} />
         <Log of={s().log} say={said_} />
       </>}</Show>
     </Panel>
-    <p class="fine">Each network writes what it is for, and then that it accepts what both are for. An account pays only when both accepted the same. So it is enough that one of them is honest: no two accounts can be paid by different outcomes. A network that says two things has signed the proof against itself, and more than a third of its stake can be punished. The price is that both networks have to answer, unless one was caught. With four networks of which three decide, one may be gone, and then three have to be honest. This is <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/CrossInstanceAtomicCommit.lean" target="_blank" rel="noopener">proved in Lean</a>.</p>
   </>;
 }
 
@@ -166,48 +210,53 @@ const did = (n: Note): [JSX.Element, JSX.Element?] => {
   return n.refused ? [`${asked}: refused by the vault program`, <>Solana says <code>{n.refused.replace(/^sendTransaction: | \(-?\d+\)$/g, "")}</code></>] : [`${asked}: recorded on Solana`, `${count(Number(n.units))} compute units`];
 };
 
-function Orders(p: { chain: Chain }) {
-  const [order, setOrder] = createSignal<Order>(), [amount, setAmount] = createSignal("0.05"), [seconds, setSeconds] = createSignal("600");
+export function Orders(p: { chain: Chain }) {
+  const [order, setOrder] = createSignal<Order>(), [amount, setAmount] = createSignal(""), [seconds, setSeconds] = createSignal("600");
   const make = doing(async () => {
     const n = units(amount(), 9), s = Number(seconds());
     if (!n || n < 1_000_000n || n > 100_000_000n) throw new Error("Enter an amount from 0.001 to 0.1 SOL.");
     if (!Number.isInteger(s) || s < 3 || s > 86_400) throw new Error("Enter a time from 3 seconds to a day.");
     setOrder(await ask<Order>(p.chain, "/orders", { lamports: Number(n), seconds: s }));
   });
+  let active = true;
+  onCleanup(() => { active = false; });
   /** The deposit is in one of the next batches. */
   const arrives = async () => {
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; active && i < 20; i++) {
       const o = order();
       if (o?.record?.kind !== "filled" || o.arrived) return;
       await new Promise(r => setTimeout(r, 1500));
+      if (!active || order()?.id !== o.id) return;
       const now = await ask<Order>(p.chain, "/orders/" + o.id).catch(() => undefined);
       if (now && order()?.id === now.id) setOrder(now);
     }
   };
   const close = (what: string) => doing(async () => { setOrder(await ask<Order>(p.chain, `/orders/${order()!.id}/${what}`, {})); void arrives(); });
   const fill = close("fill"), expire = close("expire"), look = doing(async () => { setOrder(await ask<Order>(p.chain, "/orders/" + order()!.id)); });
+  const busy = () => [fill, expire, look].some(d => d.state().is === "busy");
   const facts = (o: Order): Fact[] => [
-    ["Asks for", <>{sol(o.lamports)} in <Copy text={base58(o.to)} what="the account" /> on Solana²</>],
-    ["Pays", <>{decimal(BigInt(o.wei), 18)} ETH to whoever fills it, here 0x<Copy text={o.payee} what="the payee" /></>],
-    ["Paid back to", <>0x<Copy text={o.maker} what="the maker" />, the maker's made-up address, if nobody fills it</>],
+    ["Destination", <>{sol(o.lamports)} in <Account of={o.to} /></>],
+    ["Simulated payment", <>{decimal(BigInt(o.wei), 18)} ETH to <Copy text={"0x" + o.payee} what="the payee" /></>],
+    ["Simulated refund", <Copy text={"0x" + o.maker} what="the maker" />],
     ["Can be filled until", <>{time(o.expiry)} by Solana's clock, which said {time(o.now)}</>],
     ["Record", o.record ? <>{o.record.kind} at {time(o.record.at)}, by <Copy text={base58(o.record.payer)} what="who wrote it" /></> : "none yet", o.record ? "good" : "quiet"],
     ["The record's address", <Copy text={base58(o.record_at)} what="the record's address" />, "quiet"],
     ["Arrived on Solana²", o.arrived ? sol(o.arrived) : "nothing yet", o.arrived ? "good" : "quiet"]];
   return <>
-    <h2 class="section">Orders from Ethereum</h2>
-    <p class="lead">Somebody locks ETH in an escrow on Ethereum and asks for SOL on Solana². Whoever makes that deposit fills the order, and the vault program writes one permanent record of it. The escrow pays by the record alone: to the filler if it says filled, back to the maker if it says expired.</p>
-    <Panel title="An order" note="The deposit and the record are real on this network's Solana. No Ethereum chain is attached, so nothing is locked or paid there. You see the exact calls that the escrow contract would get. The demonstration pays for the deposit and takes it back about half a minute later.">
+    <Panel title="Order from Ethereum" note="This demonstration makes a deposit on the network’s Solana. The server supplies and reclaims the SOL. No ETH moves.">
       <Show when={order()} fallback={<div class="form">
-        <div class="pair"><Field name="Amount asked for" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="Time to fill it" unit="seconds" value={seconds()} set={setSeconds} numeric help="Take a few seconds to see one expire." /></div>
-        <Go of={make} name="Make an order" /></div>}>{o => <>
+        <div class="pair"><Field name="Deposit" help="0.001 to 0.1 SOL" unit="SOL" value={amount()} set={setAmount} numeric /><Field name="Time to fill it" unit="seconds" value={seconds()} set={setSeconds} numeric help="Take a few seconds to see one expire." /></div>
+        <Go of={make} name="Make an order" />
+        <Resume<Order> chain={p.chain} kind="order" restore={value => { setOrder(value); void arrives(); }} />
+      </div>}>{o => <>
         <Facts of={facts(o())} />
         <div class="steps">
-          <Go of={fill} name={o().record ? "Try to fill it again" : "Fill it"} quiet={o().record !== null} />
-          <Go of={expire} name={o().record ? "Try to expire it" : "Record that it expired"} quiet />
-          <Go of={look} name="Look again" quiet />
-          <Go of={doing(async () => { setOrder(undefined); })} name="Make another" quiet />
+          <Go of={fill} disabled={busy()} name={o().record ? "Try to fill it again" : "Fill it"} quiet={o().record !== null} />
+          <Go of={expire} disabled={busy()} name={o().record ? "Try to expire it" : "Record that it expired"} quiet />
+          <Go of={look} disabled={busy()} name="Look again" quiet />
+          <Go of={doing(async () => { setOrder(undefined); })} name="Make another" disabled={busy()} quiet />
         </div>
+        <Receipt id={o().id} />
         <Log of={o().log} say={did} />
         <details><summary>The calls to the escrow on Ethereum</summary>
           <h3>fund(), by the maker with {decimal(BigInt(o().wei), 18)} ETH</h3><pre>0x{o().fund_call}</pre>
@@ -216,6 +265,12 @@ function Orders(p: { chain: Chain }) {
         </details>
       </>}</Show>
     </Panel>
-    <p class="fine">The escrow never refunds by Ethereum's clock, so a refund and a fill cannot race. The price of that: the ETH stays locked until the record is known on Ethereum. No escrow is deployed. As it is written, whoever deploys one lists signers who vouch for records, and if enough of them lie or disappear, the ETH goes astray or stays locked. <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/dreggference/lean/Dreggference/Evm/OrderEscrow.lean" target="_blank" rel="noopener">The escrow's bytecode</a> is proved in Lean to pay once, and only by such a record. <a href="https://github.com/emberian/dregg-winter-workshop/blob/main/panzk/lean/PanZk/Zkvm/SolanaSquaredBook/OrderFill.lean" target="_blank" rel="noopener">The rules of the record</a> are proved there too, and the vault program is tested against them.</p>
+    <details class="settings"><summary>Order proof and API</summary>
+      <p>The vault records a fill or an expiry. An escrow would pay against that record. <a href="#/docs/ethereum-orders">Order rules and deployment status</a></p>
+      <TheoremChip name="OrderFill.records_agree" path="panzk/lean/PanZk/Zkvm/SolanaSquaredBook/OrderFill.lean" />
+      <pre>{`POST /layers/orders
+GET /layers/orders/<id>
+POST /layers/orders/<id>/<fill|expire>`}</pre>
+    </details>
   </>;
 }

@@ -4,10 +4,10 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal } fr
 import type { Contract, Evolving, Judged } from "../../wallet-ext/src/node";
 import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
-import { base58, count, said, short, size, sol } from "../format";
-import { lens } from "../lens";
+import { base58, count, said, size, sol, units } from "../format";
 import type { Session } from "../session";
-import { AgentIntentHook, Badge, ByteFlipperVerifier, Copy, Facts, Field, Go, Outcome, Panel, TheoremChip, doing } from "../ui";
+import { AgentIntentHook, Badge, ByteFlipperVerifier, Copy, Facts, Field, Go, Outcome, Panel, TheoremChip, doing, good } from "../ui";
+import { Locked } from "./passkey";
 
 type Page = { chain: Chain; session: Session };
 type Circuit = { circuit: string; cost: string };
@@ -115,20 +115,17 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
     setVerdict({ ...v, of, ms: performance.now() - from, bytes: cert.length / 2 });
   });
   const claim = doing(async () => {
-    const cert = await bytes(), won = prize();
-    if (!said_()?.taken || !won) throw new Error("The contract changed. Check the offer again.");
+    const address = p.contract.address, cert = await bytes();
+    if (!said_()?.taken || !prize()) throw new Error("The contract changed. Check the offer again.");
     if (!session.me()) await session.start("new");
     if (chain.network()!.oneTime && !session.view()?.account) await session.act(l => l.open());
-    await session.act(l => l.improve(p.contract.address, { circuit: p.offer.circuit, cost: BigInt(p.offer.cost), certificate: cert }));
-    return `Circuit installed. You received ${sol(won)}.`;
+    if (p.contract.address !== address || !said_()?.taken || !prize()) throw new Error("The contract changed. Check the offer again.");
+    const entry = await session.actEntry(l => l.improve(address, { circuit: p.offer.circuit, cost: BigInt(p.offer.cost), certificate: cert }), true);
+    return entry.moved ? `Circuit installed. You received ${sol(entry.moved)}.` : "Circuit installed.";
   });
   return (
     <li class="step">
       <h3>{p.offer.name}</h3>
-      <Show when={lens() === "wire" && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(p.offer.name) && /^[0-9a-f]+$/.test(p.contract.address)}>
-        <p class="fine">To install this offer, put its offers.json and certificates in contracts/ and use your network manifest and account key.</p>
-        <pre>{`solana-squared bounty improve --network net/network.toml --contract ${p.contract.address} --key me.seed --offers contracts --name ${p.offer.name}`}</pre>
-      </Show>
       <p class="note">{count(BigInt(p.offer.cost))} constraint rows. {saved() > 0n
         ? `${count(saved())} fewer than the current circuit. Up to ${sol(prize())} if accepted.`
         : "This does not reduce the cost."}</p>
@@ -141,6 +138,12 @@ function OfferRow(p: { chain: Chain; session: Session; contract: Contract; offer
       <Show when={!said_()?.taken || !prize()}><Outcome of={claim} /></Show>
       <Show when={said_()}>
         {v => <Answer v={v()} taken="The node accepts this improvement." not="The node refused this offer." asks={ASKS} who="The circuit has to" />}
+      </Show>
+      <Show when={/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(p.offer.name) && /^[0-9a-f]+$/.test(p.contract.address)}>
+        <details class="settings"><summary>Install this offer from a terminal</summary>
+          <p class="fine">To install this offer, put its offers.json and certificates in contracts/ and use your network manifest and account key.</p>
+          <pre>{`solana-squared bounty improve --network net/network.toml --contract ${p.contract.address} --key me.seed --offers contracts --name ${p.offer.name}`}</pre>
+        </details>
       </Show>
     </li>
   );
@@ -198,11 +201,12 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
   const put = doing(async () => {
     const w = way(), c = p.cell;
     if (!w || !c) throw new Error("No direct improvement path from the active verifier.");
-    const [cert, same] = await Promise.all([certificate(p.of.certificate), certificate(w.certificate)]), won = prize();
+    const [cert, same] = await Promise.all([certificate(p.of.certificate), certificate(w.certificate)]);
     if (!session.me()) await session.start("new");
     if (!session.view()?.account) await session.act(l => l.open());
-    await session.act(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), programs: w.by, certificate: cert, same }));
-    return `In force. ${sol(won)} paid to your account.`;
+    if (p.cell?.address !== c.address || !said_()?.taken || !prize()) throw new Error("The verifier changed. Check the offer again.");
+    const entry = await session.actEntry(l => l.evolve(c.address, { bytes: p.of.bytes, steps: BigInt(p.of.steps), programs: w.by, certificate: cert, same }), true);
+    return entry.moved ? `Verifier installed. You received ${sol(entry.moved)}.` : "Verifier installed.";
   });
   const [title, layout, how] = p.door
     ? [DOORS[p.of.name]?.[0] ?? p.of.name, "", DOORS[p.of.name]?.[1] ?? ""]
@@ -224,6 +228,7 @@ function VerifierRow(p: { chain: Chain; session: Session; cell: Evolving | undef
           <Go of={put} name={`Install for ${sol(prize())}`} busy="Sending…" />
         </Show>
       </div>
+      <Show when={!said_()?.taken || !prize()}><Outcome of={put} /></Show>
       <Show when={said_()}>
         {v => <Answer v={v()} taken="The account would take it." not="The account refuses it." asks={OWES} who="The verifier has to show that it" />}
       </Show>
@@ -266,29 +271,111 @@ function Offers(p: Page & { contract: Contract }) {
   </Panel>;
 }
 
+// Ledger.fund charges this fee. On networks with a second account, Ledger.#dealer may
+// first top that account up from the public one in a separate, fee-paying transaction.
+const FUND_FEE = 5_000n;
+const MAX_AMOUNT = (1n << 63n) - 1n;
+type Funding = { principal: bigint; bounty: bigint; key: string };
+
+function Fund(p: Page & { contract: Contract }) {
+  const [principal, setPrincipal] = createSignal("0"), [bounty, setBounty] = createSignal("0");
+  const [review, setReview] = createSignal<Funding>(), [batch, setBatch] = createSignal<string>();
+  const [checking, setChecking] = createSignal(false);
+  const c = () => p.contract;
+  const room = () => {
+    const n = BigInt(c().cost) * BigInt(c().reward) - BigInt(c().bounty);
+    return n > 0n ? n : 0n;
+  };
+  const amounts = createMemo((): Funding | string => {
+    const paid = units(principal(), 9), prize = units(bounty(), 9);
+    if (paid === undefined || prize === undefined) return "Use up to nine decimal places. Enter 0 for either part you want to skip.";
+    if (paid + prize === 0n) return "Enter a principal amount or a bounty above zero.";
+    if (paid + prize + FUND_FEE > MAX_AMOUNT) return "The combined amount is too large.";
+    if (prize > room()) return `You can add at most ${sol(room())} to this bounty.`;
+    const key = JSON.stringify([p.chain.url(), p.chain.network()?.vault, p.session.me()?.address,
+      c().address, c().owner, c().circuit, c().principal, c().bounty, c().released, c().reward]);
+    return { principal: paid, bounty: prize, key };
+  });
+  const changed = () => {
+    const a = amounts(), r = review();
+    return typeof a === "string" || !r || r.key !== a.key || r.principal !== a.principal || r.bounty !== a.bounty;
+  };
+  const canPay = () => p.session.me() && !p.session.elsewhere() && good(p.session.view()?.account);
+  const go = doing(async () => {
+    const r = review();
+    if (!r || changed()) throw new Error("The contract or wallet changed. Review the amounts again.");
+    if (!canPay()) throw new Error("Open an account on this network first.");
+    const address = c().address;
+    const entry = await p.session.actEntry(l => l.fund(address, r.principal, r.bounty), true);
+    setBatch(entry.seq);
+    setPrincipal("0");
+    setBounty("0");
+    setReview(undefined);
+    setChecking(false);
+    return `Sent ${sol(r.principal + r.bounty)} to the contract.`;
+  });
+  const clear = () => { setReview(undefined); setBatch(undefined); go.clear(); };
+  const check = () => {
+    clear();
+    setChecking(true);
+    const a = amounts();
+    if (typeof a !== "string") setReview(a);
+  };
+  return <Panel title="Fund the contract" note="The owner can pay out the principal under the circuit’s rules. Only an improvement can earn the bounty.">
+    <div class="form">
+      <Show when={review()} fallback={<>
+        <div class="pair">
+          <Field name="Principal" unit="SOL" numeric value={principal()} set={v => { clear(); setPrincipal(v); }} />
+          <Field name="Bounty" unit="SOL" numeric value={bounty()} set={v => { clear(); setBounty(v); }} />
+        </div>
+        <p class="fine">You can add up to {sol(room())} to the bounty. The node checks that the circuit can pay out all the principal.</p>
+        <Show when={checking() && typeof amounts() === "string"}>
+          <p role="alert" class="outcome" data-is="failed">{String(amounts())}</p>
+        </Show>
+        <div class="actions"><button type="button" onClick={check}>Review funding</button></div>
+      </>}>{r => <>
+        <Facts of={[
+          ["Contract", <Copy text={base58(c().address)} what="the contract address" />],
+          ["Owner", <Copy text={base58(c().owner)} what="the owner’s address" />],
+          ["Principal", sol(r().principal)],
+          ["Bounty", sol(r().bounty)],
+          ["Funding fee", sol(FUND_FEE)],
+          ["Debit with fee", <strong>{sol(r().principal + r().bounty + FUND_FEE)}</strong>],
+        ]} />
+        <Show when={!p.chain.network()?.oneTime}>
+          <p class="fine">Your contracts account pays. If it needs funds, the wallet first transfers the larger of the shortfall or a quarter of your public balance into it. That transfer costs another {sol(FUND_FEE)}.</p>
+        </Show>
+        <Show when={r().bounty > 0n}><p class="before">Nobody can reclaim the bounty. If nobody improves the circuit, the funds stay here.</p></Show>
+        <p class="fine">Funds in contracts cannot be withdrawn from a frozen vault. <a href="#/docs/replaceable-verifiers/paid-improvement">Funding rules</a></p>
+        <Show when={go.state().is !== "busy" && changed()}><p role="alert" class="outcome" data-is="failed">The contract or wallet changed. Review the amounts again.</p></Show>
+        <div class="actions">
+          <button type="button" disabled={go.state().is === "busy"} onClick={clear}>Edit amounts</button>
+          <Show when={canPay()} fallback={<a href="#/you">Open an account to fund this contract</a>}>
+            <button type="button" class="primary" disabled={changed() || go.state().is === "busy" || p.chain.link().is === "down" || !!p.chain.status()?.vault?.frozen}
+              onClick={() => void go.start()}>{go.state().is === "busy" ? "Sending…" : `Fund with ${sol(r().principal + r().bounty)}`}</button>
+          </Show>
+        </div>
+      </>}</Show>
+      <Outcome of={go} />
+      <Show when={batch()}>{seq => <a href={"#/network/batch/" + seq()}>View batch {seq()}</a>}</Show>
+    </div>
+    <details class="more"><summary>Fund from a terminal</summary>
+      <p class="fine">Use your network manifest and payer key. The command takes lamports.</p>
+      <pre>{(() => {
+        const f = amounts();
+        return typeof f === "string" ? f : `solana-squared bounty fund --network net/network.toml --contract ${c().address} --key payer.seed --principal ${f.principal} --bounty ${f.bounty}`;
+      })()}</pre>
+    </details>
+  </Panel>;
+}
+
 function ContractView(p: Page & { contract: Contract }) {
   const c = () => p.contract, [input, setInput] = createSignal("");
+  const [inspect, setInspect] = createSignal(false);
   const cost = () => BigInt(c().cost);
   const saved = () => /^\d{1,40}$/.test(input().trim()) ? BigInt(input()) : undefined;
   return <>
     <div class="columns">
-      <Panel title="Contract" side={<Copy text={base58(c().address)} what="the contract address" />}>
-        <Facts of={[
-          ["Bounty left", <strong>{sol(c().bounty)}</strong>],
-          ["Per row saved", sol(c().reward)],
-          ["Constraint rows", count(cost())],
-          ["Principal", sol(c().principal)],
-          ["Paid out", sol(c().released)],
-          ["Payment limit", sol(BigInt(c().unit) * BigInt(c().count))],
-          ["Owner", <Copy text={base58(c().owner)} what="the owner’s key" />],
-        ]} />
-        <details class="settings">
-          <summary>Current circuit</summary>
-          <p class="fine">{count(BigInt(c().steps))} gates read {count(BigInt(c().reads))} private wires. The circuit repeats these operations {count(BigInt(c().rows))} times.</p>
-          <pre>{gates(c().circuit).join("\n")}</pre>
-        </details>
-        <p class="fine"><a href={"#/ledger/account/" + base58(c().address)}>View in Explorer</a></p>
-      </Panel>
       <div class="stack">
         <Offers {...p} />
         <Panel title="Estimate a reward" note="The bounty caps the reward. Only an accepted improvement pays.">
@@ -298,35 +385,46 @@ function ContractView(p: Page & { contract: Contract }) {
           </p></Show>
         </Panel>
       </div>
+      <Fund {...p} />
     </div>
-    <Show when={lens() === "verify"}>
-      <Panel title="What the certificate proves" note="Every payment stays possible, no new payment is allowed, and the new circuit uses fewer constraint rows without more gates or private wires.">
-        <div class="theorem-chips"><TheoremChip name="Ratchets" path="panzk/lean/PanZk/ZkLean/ParetoRatchetFloor.lean" />
-          <TheoremChip name="keeps_floor" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" /></div>
-        <details class="settings"><summary>Inspect sample certificate bytes</summary>
+    <details class="chapter">
+      <summary>Current circuit and payment limit</summary>
+      <div class="text">
+        <p>Each payment can release up to {sol(BigInt(c().unit) * BigInt(c().count))}. The circuit has {count(BigInt(c().steps))} gates and reads {count(BigInt(c().reads))} private wires. It repeats these operations {count(BigInt(c().rows))} times.</p>
+        <pre>{gates(c().circuit).join("\n")}</pre>
+      </div>
+    </details>
+    <details class="chapter">
+      <summary>What an improvement certificate proves</summary>
+      <div class="text">
+        <p>The new circuit allows exactly the same payments. It needs fewer constraint rows, with no additional gates or private wires. Prizes cannot use the principal.</p>
+        <div class="theorem-chips">
+          <TheoremChip name="Ratchets" path="panzk/lean/PanZk/ZkLean/ParetoRatchetFloor.lean" />
+          <TheoremChip name="keeps_floor" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
+          <TheoremChip name="surplus_stays" path="panzk/lean/PanZk/ZkLean/ParetoBountyAccount.lean" />
+        </div>
+        <details class="settings" onToggle={e => { if (e.currentTarget.open) setInspect(true); }}><summary>Inspect sample certificate bytes</summary>
           <p class="fine">This example compares bytes locally. Use Check certificate above to ask the node about a real offer.</p>
-          <ByteFlipperVerifier initialKind="zolean_ratchet" compact /></details>
-      </Panel>
-    </Show>
-    <Show when={lens() === "wire"}>
+          <Show when={inspect()}><ByteFlipperVerifier initialKind="zolean_ratchet" compact /></Show></details>
+      </div>
+    </details>
+    <details class="chapter">
+      <summary>Check an offer from a terminal or program</summary>
       <p class="fine">Set <code>NODE</code> to <Copy text={p.chain.url()} what="the node URL" /> and supply the address, circuit and certificate as hex strings in <code>offer.json</code>.</p>
       <AgentIntentHook intent="solana2.bounty.check"
         schema={{ type: "object", required: ["address", "circuit", "certificate"], properties: { address: { const: c().address }, circuit: { type: "string" }, certificate: { type: "string" } } }}
         cli={`curl -H 'content-type: application/json' --data-binary @offer.json "$NODE/improve/check"`}
         sdk={`await chain.node().judge("${c().address}", circuit, certificate);`} />
-    </Show>
+    </details>
   </>;
 }
 
 function Verifiers(p: Page & { cell: Evolving }) {
   const [progs, { refetch }] = createResource(programs);
-  return <div class="stack">
-    <Panel title="Replaceable verifier" side={<Copy text={base58(p.cell.address)} what="the account address" />}>
-      <Facts of={[["Bounty left", sol(p.cell.bounty)], ["Per step saved", sol(p.cell.reward)],
-        ["Current verifier", p.cell.by.name ?? <Copy text={p.cell.by.digest} what="the verifier digest" />],
-        ["Steps", count(BigInt(p.cell.by.steps))], ["State", p.cell.store]]} />
-      <p class="fine"><a href={"#/ledger/account/" + base58(p.cell.address)}>View in Explorer</a></p>
-    </Panel>
+  return <>
+    <Show when={!p.cell.state}>
+      <p class="note">This account has a committed state. The browser can check offers but needs an open state to install one. <a href="#/docs/replaceable-verifiers/who-may-replace-a-verifier">How to improve a committed account</a></p>
+    </Show>
     <Show when={!progs.error && progs()} fallback={progs.error
       ? <p role="alert" class="banner">{said(progs.error)} <button type="button" onClick={() => void refetch()}>Retry</button></p>
       : <p role="status" class="empty">Loading verifier offers…</p>}>
@@ -335,39 +433,43 @@ function Verifiers(p: Page & { cell: Evolving }) {
         <Panel title="Check rejected cases"><ul class="rows-plain"><For each={o().backdoors}>{x => <VerifierRow {...p} of={x} all={o()} door />}</For></ul></Panel>
       </div>}
     </Show>
-  </div>;
+    <details class="chapter">
+      <summary>What a replacement must preserve</summary>
+      <div class="text">
+        <p>Every replacement must preserve the account’s rules for assets and withdrawals and use only permitted assumptions. An improvement also publishes programs to translate proofs both ways.</p>
+        <div class="theorem-chips">
+          <TheoremChip name="AdmitsVerifier" path="panzk/lean/PanZk/ZkLean/AgileVerifier.lean" />
+          <TheoremChip name="ParetoEquiv" path="panzk/lean/PanZk/ZkLean/AgileVerifier.lean" />
+        </div>
+        <p><a href="#/docs/replaceable-verifiers">Verifier requirements</a></p>
+      </div>
+    </details>
+    <details class="chapter">
+      <summary>Check a verifier from a terminal or program</summary>
+      <p class="fine">Set <code>NODE</code> to <Copy text={p.chain.url()} what="the node URL" />. Put this identity’s address, the verifier and its certificate in <code>verifier.json</code>.</p>
+      <AgentIntentHook intent="solana2.verifier.check"
+        schema={{ type: "object", required: ["address", "verifier", "certificate"], properties: { address: { const: p.cell.address }, verifier: { type: "string" }, certificate: { type: "string" } } }}
+        cli={`curl -H 'content-type: application/json' --data-binary @verifier.json "$NODE/verifier/check"`}
+        sdk={`await chain.node().judgeVerifier("${p.cell.address}", verifier, certificate);`} />
+    </details>
+  </>;
 }
 
-export function Optimize(p: Page & { at: string }) {
-  const contracts = () => p.chain.state()?.contracts ?? [], cells = () => p.chain.state()?.cells ?? [];
-  const accounts = createMemo(() => [...contracts(), ...cells()]);
-  // Keep the selected address across batches even after a successful claim changes the highest bounty.
-  const selected = createMemo<string | undefined>(was => p.at || accounts().find(c => c.address === was)?.address ||
-    accounts().reduce<Contract | Evolving | undefined>((best, c) => best && BigInt(best.bounty) >= BigInt(c.bounty) ? best : c, undefined)?.address);
-  const contract = () => contracts().find(c => c.address === selected());
-  const cell = () => cells().find(c => c.address === selected());
-  return <div class="stack">
-    <div class="lens-head">
-      <h1>Bounties</h1>
-      <Show when={accounts().length > 1}>
-        <label class="field"><span>Account</span><select onChange={e => { location.hash = "#/optimize/" + e.currentTarget.value; }}>
-          <For each={accounts()}>{c => <option value={c.address} selected={c.address === selected()}>{short(base58(c.address))} ({sol(c.bounty)})</option>}</For>
-        </select></label>
+export function Optimize(p: Page & { at: string; embedded?: boolean }) {
+  return <>
+    <Show when={!p.embedded}><h1>Bounties</h1></Show>
+    <Locked session={p.session} />
+    <Show when={p.chain.state()} fallback={
+      <p class="empty" role="status">{p.chain.link().is === "down" ? "Could not load bounties." : "Looking up bounties…"} <a href="#/network/node">Check node</a></p>
+    }>
+      <Show when={p.at} keyed fallback={<a href="#/apps">View apps</a>}>
+        {address => <Switch fallback={<p class="empty" role="status">No bounty account at this address. <a href="#/apps">View apps</a></p>}>
+          <Match when={p.chain.state()?.contracts?.find(c => c.address === address)}>{c =>
+            <ContractView chain={p.chain} session={p.session} contract={c()} />}</Match>
+          <Match when={p.chain.state()?.cells?.find(c => c.address === address)}>{c =>
+            <Verifiers chain={p.chain} session={p.session} cell={c()} />}</Match>
+        </Switch>}
       </Show>
-    </div>
-    <Switch>
-      <Match when={!p.chain.state()}>
-        <p class="empty" role="status">{p.chain.link().is === "down" ? "Could not load bounties." : "Looking up bounties…"} <a href="#/node">Check node</a></p>
-      </Match>
-      <Match when={!accounts().length}><p class="empty" role="status">This network has no bounty accounts.</p></Match>
-      <Match when={!cell() && !contract()}><p class="empty" role="status">No bounty account at this address. <a href="#/optimize">View bounties</a></p></Match>
-      <Match when={selected()} keyed>{_address => <>
-        <Show when={contract()}>{c => <>
-          <p class="lead">Earn SOL by proving that a cheaper circuit makes exactly the same payments.</p>
-          <ContractView contract={c()} chain={p.chain} session={p.session} />
-        </>}</Show>
-        <Show when={cell()}>{c => <Verifiers cell={c()} chain={p.chain} session={p.session} />}</Show>
-      </>}</Match>
-    </Switch>
-  </div>;
+    </Show>
+  </>;
 }
