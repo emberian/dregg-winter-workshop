@@ -20,7 +20,7 @@ books have no record at the place up to some point and one record from there on.
 * `one_safe_panel_agrees`, `atomic`: with `2 (m - l) + 1` safe arbiters among `m` no two accounts pay by different outcomes,
   whatever all the other instances do, and also where a conviction stands for an arbiter's word (`Answers`). `one_safe_arbiter_agrees` is the case `l = m`: one is enough.
 * `commit_was_locked`: an account that pays on a commit was shown everybody's.
-* `ends`: each unpaid account history can be extended to payment once `l` arbiters decide. A fail needs nothing of the others. That they always can decide is `ArbiterPanel.panel_never_deadlocks`.
+* `ends`: every maximal account history ends in payment once `l` arbiters decide. There are at most two moves after locking. A fail needs nothing of the others. That they always can decide is `ArbiterPanel.panel_never_deadlocks`.
 
 **Nine ways to break one's word** (`Evidence`). `evidence_is_a_third`: each convicts more than a third of a table.
 `evidence_never_frames`: and nobody on the rules. `every_break_is_a_case`: two states that arbiters' stakers certified,
@@ -538,8 +538,44 @@ theorem AccountRun.belongs {id s l} (r : AccountRun P h all id s l) :
     · exact ih x m
     · rw [List.mem_singleton.mp m]
 
+/-- No path can take a third move, including paths that confirm before refunding. -/
+theorem AccountRun.short {id s l} (r : AccountRun P h all id s l) :
+    s.length ≤ (match l with | .locked => 1 | .confirmed => 2 | .paid _ => 3) := by
+  induction r with
+  | start => exact Nat.le_refl 1
+  | @step s l l' _ m ih =>
+    simp only [List.length_append, List.length_cons, List.length_nil]
+    cases m with
+    | confirm => exact Nat.succ_le_succ ih
+    | commit => exact Nat.succ_le_succ ih
+    | back n _ =>
+      cases l with
+      | locked => exact Nat.le_trans (Nat.succ_le_succ ih) (show 2 ≤ 3 by decide)
+      | confirmed => exact Nat.succ_le_succ ih
+      | paid o => exact absurd rfl (n o)
+
+/-- With a decision, every nonpaying state has a move. A maximal history therefore ends
+in an actual payment justified by the hearing, whichever moves it took. -/
+theorem AccountRun.maximal {id s l} (r : AccountRun P h all id s l)
+    {o : Outcome} (d : Decided P h o) (there : o = .commit → all) :
+    s.length ≤ 3 ∧ ((∀ m, ¬ LaneMove P h all l m) → ∃ q, l = .paid q ∧ Decided P h q) := by
+  constructor
+  · have bound := r.short
+    cases l <;> simp only at bound <;> omega
+  intro stopped
+  cases l with
+  | paid q => exact ⟨q, rfl, (r.forget.answered.1 q rfl).1⟩
+  | locked =>
+    cases o with
+    | commit => exact absurd (.confirm (there rfl)) (stopped .confirmed)
+    | fail => exact absurd (.back (fun _ e => Lane.noConfusion e) d) (stopped (.paid .fail))
+  | confirmed =>
+    cases o with
+    | commit => exact absurd (.commit d) (stopped (.paid .commit))
+    | fail => exact absurd (.back (fun _ e => Lane.noConfusion e) d) (stopped (.paid .fail))
+
 /-- An unpaid prefix can reach the decision in at most two moves. Commit first confirms a still-locked account. -/
-theorem ends {id s l} (n : ∀ o, l ≠ .paid o) (r : AccountRun P h all id s l)
+theorem AccountRun.extend {id s l} (n : ∀ o, l ≠ .paid o) (r : AccountRun P h all id s l)
     {o : Outcome} (d : Decided P h o) (there : o = .commit → all) :
     ∃ run, s <+: run ∧ s.length < run.length ∧ run.length ≤ s.length + 2 ∧ AccountRun P h all id run (.paid o) := by
   cases o with
@@ -554,16 +590,31 @@ theorem ends {id s l} (n : ∀ o, l ≠ .paid o) (r : AccountRun P h all id s l)
     | confirmed => exact ⟨_, ⟨_, rfl⟩, by simp, by simp <;> omega, .step r (.commit d)⟩
     | paid o => exact absurd rfl (n o)
 
-/-- One panel continuation supplies a common reachable payment for every pending account.
-The accounts keep their histories from before the panel resumed. -/
+/-- The given prefix has a payment extension. Every extension is bounded, and every
+maximal extension pays. Agreement between decisions needs panel safety. -/
+theorem ends {id s l} (n : ∀ o, l ≠ .paid o) (r : AccountRun P h all id s l)
+    {o : Outcome} (d : Decided P h o) (there : o = .commit → all) :
+    (∃ run, s <+: run ∧ s.length < run.length ∧ run.length ≤ s.length + 2 ∧ AccountRun P h all id run (.paid o)) ∧
+    ∀ run m, s <+: run → AccountRun P h all id run m →
+      run.length ≤ 3 ∧ ((∀ u, ¬ LaneMove P h all m u) → ∃ q, m = .paid q ∧ Decided P h q) :=
+  ⟨AccountRun.extend n r d there, fun _ _ _ next => next.maximal d there⟩
+
+/-- The panel can reach a hearing where every maximal account history pays by
+the very same decision. Every earlier unpaid prefix extends to such a payment. -/
 theorem every_account_ends {off conv live : Nat → Bool} (cv : ∀ i, conv i = true → off i = true) (few : count P.m off ≤ P.m - P.s) (L : Answering P off conv live)
     {now : Nat → Nat} {s : State} (r : Run P all off conv (fun _ => true) (State.begin now) s) :
     ∃ t o, Run P all off conv live s t ∧ Decided P (t.heard conv) o ∧
-      ∀ id history l, (∀ o, l ≠ .paid o) → AccountRun P (s.heard conv) all id history l →
+      (∀ id history l, (∀ o, l ≠ .paid o) → AccountRun P (s.heard conv) all id history l →
         ∃ run, history <+: run ∧ history.length < run.length ∧ run.length ≤ history.length + 2 ∧
-          AccountRun P (t.heard conv) all id run (.paid o) := by
-  obtain ⟨t, o, x, d, c, _⟩ := forked_arbiter_never_deadlocks_panel cv few L r
-  exact ⟨t, o, x, d, fun _ _ _ n y => ends n (y.mono (heard_run x)) d c⟩
+          AccountRun P (t.heard conv) all id run (.paid o)) ∧
+      ∀ id run m, AccountRun P (t.heard conv) all id run m →
+        run.length ≤ 3 ∧ ((∀ u, ¬ LaneMove P (t.heard conv) all m u) → m = .paid o) := by
+  obtain ⟨t, o, x, d, c, unique⟩ := forked_arbiter_never_deadlocks_panel cv few L r
+  refine ⟨t, o, x, d, fun _ _ _ n y => (ends n (y.mono (heard_run x)) d c).1, fun _ _ _ y => ?_⟩
+  obtain ⟨bound, paid⟩ := y.maximal d c
+  refine ⟨bound, fun stop => ?_⟩
+  obtain ⟨q, eq, dq⟩ := paid stop
+  exact eq.trans (congrArg Lane.paid (unique q dq))
 
 end Lanes
 
@@ -640,7 +691,7 @@ theorem a_step_is_done : LaneRun one (says (fun _ => arb) False) True (.paid .co
       · exact .inr (by simp [arb, h, written, Book.set])
   have d : Decided one (says (fun _ => arb) False) .commit :=
     ⟨0, fun _ => true, by decide, fun _ _ _ => .inl ⟨_, _, word, rfl⟩⟩
-  obtain ⟨_, _, _, _, paid⟩ := ends (id := 0) (all := True) (fun _ e => Lane.noConfusion e) .start d (fun _ => trivial)
+  obtain ⟨_, _, _, _, paid⟩ := (ends (id := 0) (all := True) (fun _ e => Lane.noConfusion e) .start d (fun _ => trivial)).1
   exact paid.forget
 
 /-- The same decision pays account zero, but cannot finish a history in which its lock was replaced by account one's. -/
@@ -651,9 +702,28 @@ theorem a_step_is_done : LaneRun one (says (fun _ => arb) False) True (.paid .co
   obtain ⟨history, r⟩ := a_step_is_done.record 0
   exact ⟨history, r, fun other => Nat.one_ne_zero (other.belongs _ List.mem_cons_self)⟩
 
+/-- Without a decision the confirmed state really can be terminal and unpaid. -/
+#tooth tooth_stuck_without_decision :
+    let quiet : Heard := fun _ _ _ => False
+    AccountRun one quiet True 0 [(0, .locked), (0, .confirmed)] .confirmed ∧
+      (∀ m, ¬ LaneMove one quiet True .confirmed m) ∧ (∀ o, Lane.confirmed ≠ .paid o) := by
+  intro quiet
+  have silent : ∀ o, ¬ Decided one quiet o := by
+    rintro _ ⟨_, a, enough, said⟩
+    have ha : a 0 = true := by
+      cases e : a 0 with
+      | true => rfl
+      | false => simp [one, count, weight, show List.range 1 = [0] by decide, e] at enough
+    exact said 0 (by decide) ha
+  refine ⟨.step .start (.confirm trivial), fun _ move => ?_, fun _ h => Lane.noConfusion h⟩
+  cases move with
+  | commit d => exact silent _ d
+  | back _ d => exact silent _ d
+
 end Toy
 
 #assert_std_axioms Dict.one_value lines_part disagreement_convicts forks_convict word_goes_on evidence_is_a_third evidence_never_frames Arbiter.Safe.sound sound_never_convicted every_break_is_a_case
+  AccountRun.short AccountRun.maximal AccountRun.extend Toy.tooth_stuck_without_decision
   safe_is_honest one_safe_panel_agrees one_safe_arbiter_agrees atomic commit_was_locked AccountRun.forget LaneRun.record AccountRun.mono AccountRun.belongs ends every_account_ends Toy.safe Toy.enlisted Toy.a_step_is_done Toy.tooth_account_swap
 
 end PanZk.Zkvm.CrossInstanceAtomicCommit

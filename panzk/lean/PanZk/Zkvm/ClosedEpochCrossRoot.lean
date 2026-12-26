@@ -263,6 +263,9 @@ theorem wrongHeight_anti_framing {σ : Type} {deadline : σ → Nat} {wrote : σ
 open PanZk.Zkvm.SolanaSquared (Config Backend L2State Action Asset supply net applyAll solanaSquared_zero_inflation
   Key Leg Exec Evidence VkAccount ofDeltas get get_put legCfg_some legAllCfg exec exec_clears clear_some
   writeAll flow amounts balanced_net net_append net_adjust)
+/-- A step is the 32-byte root of its agreement. Each ledger separately names its
+local transaction with a 50-byte digest. -/
+abbrev StepId := BitVec 256
 abbrev TxId := PanZk.Zkvm.SolanaSquared.Digest
 
 /-- The account a party locks and where its asset must go under either outcome.
@@ -285,7 +288,7 @@ theorem Terms.distinct (t : Terms) (o : Outcome) : t.escrow ≠ t.toKey o := by
   · exact t.separate.2
   · exact t.separate.1
 
-/-- The batch on a ledger, and its decoder for the transaction, party number and
+/-- The batch on a ledger, and its decoder for the step, party number and
 decision in a Take proof. No outcome label is attached to the ledger. -/
 structure Cell where
   Proof : Type
@@ -296,27 +299,58 @@ structure Cell where
   did : List (Action Proof)
   ran : applyAll cfg verifiers before did = some after
   party : Nat
-  readTake : Proof → Option (TxId × Nat × Outcome)
+  readTake : Proof → Option (StepId × Nat × Outcome)
 
 /-- A direct transfer between two verifier accounts, as in the swap's Take.
 The surrounding batch may contain arbitrary other actions. -/
 def transfer {B : Type} (tx : TxId) (ev : Evidence B) (d r : Leg B) : Exec B :=
   ⟨tx, [], ev, [d, r], [], 0⟩
 
-/-- What is checked against the proposed legs. The credit amount and both
-post-balances are deliberately absent. They follow from execution. -/
-def Cell.Receipt (c : Cell) (tx : TxId) (t : Terms) (o : Outcome) : Prop :=
-  ∃ ev d r, Action.exec (transfer tx ev d r) ∈ c.did ∧
-    c.readTake d.proof = some (tx, c.party, o) ∧ d.key = t.escrow ∧ r.key = t.toKey o ∧
-    ∀ a, net (ofDeltas d.deltas) a = -(if a = t.asset then (t.amount : Int) else 0)
+/-- The proof names the common step and this party. Each ledger has its own transaction.
+A commit debits the agreed amount. A refund may return less, including zero. -/
+def Cell.Receipt (c : Cell) (step : StepId) (t : Terms) (o : Outcome) : Prop :=
+  ∃ tx ev d r, Action.exec (transfer tx ev d r) ∈ c.did ∧
+    c.readTake d.proof = some (step, c.party, o) ∧ d.key = t.escrow ∧ r.key = t.toKey o ∧
+    (∀ z ∈ d.deltas, z.asset ≠ t.asset → z.delta.toInt = 0) ∧
+    net (ofDeltas d.deltas) t.asset ≤ 0 ∧
+    (o = .commit → net (ofDeltas d.deltas) t.asset = -(t.amount : Int))
 
-/-- Soundness required of the lane verifier. Only a proof it actually accepts
-for the escrow leg under this transaction can supply a panel decision. -/
-def Cell.Honors (c : Cell) (tx : TxId) (t : Terms) (P : Panel) (h : Heard) (all : Prop) : Prop :=
-  ∀ (v : VkAccount) slot (d : Leg c.Proof) o, d.key = t.escrow →
-    c.readTake d.proof = some (tx, c.party, o) →
+/-- The verifier checks the escrow leg against the local transaction, with the
+agreement and party read from that leg's proof. -/
+def Cell.Honors (c : Cell) (step : StepId) (t : Terms) (P : Panel) (h : Heard) (all : Prop) : Prop :=
+  ∀ (v : VkAccount) tx slot (d : Leg c.Proof) o, d.key = t.escrow →
+    c.readTake d.proof = some (step, c.party, o) →
     c.verifiers.leg v.vk (v.states tx slot d) d.proof = true →
     Decided P h o ∧ (o = .commit → all)
+
+/-- Verifying enough distinct signed accept votes in a single view suffices.
+Panel safety establishes the lock condition on commit. -/
+theorem Cell.honors_of_words {c : Cell} {step : StepId} {t : Terms} {P : Panel}
+    {all passes : Prop} {arb : Nat → Arbiter ι α} {off : Nat → Bool}
+    (E : Enlisted P all passes arb off)
+    (votes : ∀ (v : VkAccount) tx slot (d : Leg c.Proof) o, d.key = t.escrow →
+      c.readTake d.proof = some (step, c.party, o) →
+      c.verifiers.leg v.vk (v.states tx slot d) d.proof = true →
+      ∃ view signers, P.l ≤ count P.m signers ∧ ∀ j, j < P.m → signers j = true →
+        ∃ s r, (arb j).Word s (.accept view) r ∧ r.entry = .vote o) :
+    c.Honors step t P (says arb passes) all := by
+  intro v tx slot d o key read ok
+  obtain ⟨view, signers, enough, words⟩ := votes v tx slot d o key read ok
+  have quorum : Enough P.l P.m fun j => says arb passes j (.accept view) (.vote o) :=
+    ⟨signers, enough, fun j hj sj => .inl (words j hj sj)⟩
+  exact ⟨⟨view, quorum⟩, fun e => commit_is_shown E.panel (e ▸ quorum)⟩
+
+private theorem other_assets_zero {asset a : Asset} (ne : a ≠ asset) :
+    ∀ ds : PanZk.Bushel.DeltaVec, (∀ z ∈ ds, z.asset ≠ asset → z.delta.toInt = 0) →
+      net (ofDeltas ds) a = 0
+  | [], _ => rfl
+  | z :: ds, only => by
+    have ih := other_assets_zero ne ds fun x hx => only x (List.mem_cons_of_mem _ hx)
+    change (if z.asset = a then z.delta.toInt else 0) + net (ofDeltas ds) a = 0
+    rw [ih, Int.add_zero]
+    split
+    · next h => exact only z List.mem_cons_self (h ▸ ne)
+    · rfl
 
 /-- Execution at the precise position of a transaction in a batch. -/
 theorem exec_in_run {B : Type} {cfg : Config} {be : Backend B} {e : Exec B} :
@@ -336,23 +370,27 @@ theorem exec_in_run {B : Type} {cfg : Config} {be : Backend B} {e : Exec B} :
 
 /-- The precise debited and credited account states inside the run, including both
 verified statements on the same transaction and slot, and the change of every asset. -/
-def Cell.Landed (c : Cell) (tx : TxId) (t : Terms) (o : Outcome) : Prop :=
-  ∃ pre post u v ev, ∃ (d r : Leg c.Proof) (x y : VkAccount),
+def Cell.Landed (c : Cell) (step : StepId) (t : Terms) (o : Outcome) : Prop :=
+  ∃ tx pre post u v ev, ∃ paid : Nat, ∃ (d r : Leg c.Proof) (x y : VkAccount),
     c.did = pre ++ .exec (transfer tx ev d r) :: post ∧
     applyAll c.cfg c.verifiers c.before pre = some u ∧ exec c.cfg c.verifiers u (transfer tx ev d r) = some v ∧
-    applyAll c.cfg c.verifiers v post = some c.after ∧ c.readTake d.proof = some (tx, c.party, o) ∧
+    applyAll c.cfg c.verifiers v post = some c.after ∧ c.readTake d.proof = some (step, c.party, o) ∧
     d.key = t.escrow ∧ r.key = t.toKey o ∧
     c.verifiers.leg x.vk (x.states tx u.slot d) d.proof = true ∧
     c.verifiers.leg y.vk (y.states tx u.slot r) r.proof = true ∧
     get t.escrow u.accounts = some (.vk x) ∧ get t.escrow v.accounts = some (.vk (x.after d)) ∧
     get (t.toKey o) u.accounts = some (.vk y) ∧ get (t.toKey o) v.accounts = some (.vk (y.after r)) ∧
-    ∀ a, let n := if a = t.asset then (t.amount : Int) else 0
+    net (ofDeltas d.deltas) t.asset = -(paid : Int) ∧ (o = .commit → paid = t.amount) ∧
+    ∀ a, let n := if a = t.asset then (paid : Int) else 0
          net (x.after d).port a = net x.port a - n ∧ net (y.after r).port a = net y.port a + n
 
-theorem Cell.Receipt.lands {c : Cell} {tx : TxId} {t : Terms} {o : Outcome}
-    {P : Panel} {h : Heard} {all : Prop} (receipt : c.Receipt tx t o) (law : c.Honors tx t P h all) :
-    c.Landed tx t o ∧ Decided P h o ∧ (o = .commit → all) := by
-  obtain ⟨ev, d, r, mem, read, kd, kr, debit⟩ := receipt
+theorem Cell.Receipt.lands {c : Cell} {step : StepId} {t : Terms} {o : Outcome}
+    {P : Panel} {h : Heard} {all : Prop} (receipt : c.Receipt step t o) (law : c.Honors step t P h all) :
+    c.Landed step t o ∧ Decided P h o ∧ (o = .commit → all) := by
+  obtain ⟨tx, ev, d, r, mem, read, kd, kr, only, outflow, commit⟩ := receipt
+  let paid := (-net (ofDeltas d.deltas) t.asset).toNat
+  have debit : net (ofDeltas d.deltas) t.asset = -(paid : Int) := by unfold paid; omega
+  have full : o = .commit → paid = t.amount := fun h => by have := commit h; omega
   obtain ⟨pre, post, u, v, inRun, before, took, after⟩ := exec_in_run c.ran mem
   obtain ⟨_, _, l, written, l', writes, legs, bal, _, out⟩ := clear_some (exec_clears took).2
   simp only [transfer, writeAll, Option.some.injEq, Prod.mk.injEq] at writes
@@ -368,8 +406,8 @@ theorem Cell.Receipt.lands {c : Cell} {tx : TxId} {t : Terms} {o : Outcome}
   obtain ⟨y, gy, hy, _, rfl⟩ := legCfg_some legR
   have ne : d.key ≠ r.key := by rw [kd, kr]; exact t.distinct o
   rw [get_put, ite_eq_right ne] at gy
-  refine ⟨⟨pre, post, u, v, ev, d, r, x, y, inRun, before, took, after, read, kd, kr,
-    hx, hy, kd ▸ gx, ?_, kr ▸ gy, ?_, ?_⟩, law x u.slot d o kd read hx⟩
+  refine ⟨⟨tx, pre, post, u, v, ev, paid, d, r, x, y, inRun, before, took, after, read, kd, kr,
+    hx, hy, kd ▸ gx, ?_, kr ▸ gy, ?_, debit, full, ?_⟩, law x tx u.slot d o kd read hx⟩
   · rw [out, ← kd]
     simp only [← Option.some.inj legs, get_put, ite_eq_right (Ne.symm ne), ite_true]
   · rw [out, ← kr]
@@ -378,7 +416,10 @@ theorem Cell.Receipt.lands {c : Cell} {tx : TxId} {t : Terms} {o : Outcome}
     have eq := balanced_net bal a
     simp only [flow, transfer, List.nil_append, List.flatMap_cons, List.flatMap_nil, amounts,
       List.map_nil, List.append_nil, net_append, net] at eq
-    have hd := debit a
+    have hd : net (ofDeltas d.deltas) a = -(if a = t.asset then (paid : Int) else 0) := by
+      by_cases same : a = t.asset
+      · subst a; rw [ite_eq_left rfl]; exact debit
+      · rw [ite_eq_right same, other_assets_zero same d.deltas only]; rfl
     simp only [VkAccount.after, net_adjust]
     split at eq <;> omega
 
@@ -396,16 +437,15 @@ theorem cells_conserve (a : Asset) : ∀ cs : List Cell, total Cell.after a cs -
     simp only [total, vaults, List.map_cons, List.sum_cons] at *
     omega
 
-/-- At every participating ledger the same transaction has executed the transfer for
-the same decision. It debits the escrow and credits the payee on commit, the payer
-on fail. The enclosing batches conserve supply up to their vault changes. -/
+/-- Every ledger executes its own transaction under one shared step and decision. It debits the escrow and credits the payee on commit, the payer
+on fail for the actual refund. The enclosing batches conserve supply up to their vault changes. -/
 theorem stitch_conservation_across_privateL3_and_venue {P : Panel} {all passes : Prop}
     {arb : Nat → Arbiter ι α} {off : Nat → Bool} (E : Enlisted P all passes arb off)
-    (tx : TxId) (terms : Nat → Terms) {cells : List Cell} (ne : cells ≠ [])
-    (laws : ∀ c ∈ cells, c.Honors tx (terms c.party) P (says arb passes) all)
-    (takes : ∀ c ∈ cells, ∃ o, c.Receipt tx (terms c.party) o) :
+    (step : StepId) (terms : Nat → Terms) {cells : List Cell} (ne : cells ≠ [])
+    (laws : ∀ c ∈ cells, c.Honors step (terms c.party) P (says arb passes) all)
+    (takes : ∀ c ∈ cells, ∃ o, c.Receipt step (terms c.party) o) :
     (∃ o, Decided P (says arb passes) o ∧ (o = .commit → all) ∧
-      ∀ c ∈ cells, c.Landed tx (terms c.party) o) ∧
+      ∀ c ∈ cells, c.Landed step (terms c.party) o) ∧
     ∀ a, total Cell.after a cells - total Cell.before a cells =
       vaults Cell.after a cells - vaults Cell.before a cells := by
   refine ⟨?_, fun a => cells_conserve a cells⟩
@@ -424,66 +464,115 @@ open PanZk.Zkvm.SolanaSquared (native)
 open PanZk.Zkvm.CrossInstanceAtomicCommit.Toy (one a_step_is_done)
 set_option exponentiation.threshold 512
 
-abbrev Ticket := TxId × Nat × Outcome
+abbrev Ticket := TxId × StepId × Nat × Outcome
 
-def be : Backend Ticket where
+def agreement : StepId := 17#256
+
+def be (o : Outcome) : Backend Ticket where
   builtin _ _ := false
   bytecode _ _ := false
-  leg _ st p := decide (p.1 = st.tx ∧ p.2.2 = .commit)
+  leg _ st p := decide (p.1 = st.tx ∧ p.2.2.2 = o)
   handover _ _ _ _ _ _ := false
   floor _ _ _ := false
 
-def tx : TxId := 3#400
-def terms : Terms := ⟨pool, payer, cell, native, 30, by decide, by decide⟩
-def debit : Leg Ticket := ⟨pool, 1#400, [⟨native, -30#64⟩], (tx, 0, .commit), 0⟩
-def credit : Leg Ticket := ⟨cell, 95#400, [⟨native, 30#64⟩], (tx, 0, .commit), 0⟩
-def batch : List (Action Ticket) := [.exec (transfer tx (.builtin debit.proof) debit credit)]
+def terms : Outcome → Terms
+  | .commit => ⟨pool, payer, cell, native, 30, by decide, by decide⟩
+  | .fail => ⟨pool, cell, payer, native, 400, by decide, by decide⟩
 
-def ledger : Cell where
+def debit (ticket : Ticket) : Leg Ticket := ⟨pool, 1#400, [⟨native, -30#64⟩], ticket, 0⟩
+def credit (ticket : Ticket) : Leg Ticket := ⟨cell, 95#400, [⟨native, 30#64⟩], ticket, 0⟩
+def batch (tx : TxId) (i : Nat) (o : Outcome) : List (Action Ticket) :=
+  let ticket := (tx, agreement, i, o)
+  [.exec (transfer tx (.builtin ticket) (debit ticket) (credit ticket))]
+
+def ledger (tx : TxId) (i : Nat) (o : Outcome)
+    (ok : (applyAll cfg (be o) start (batch tx i o)).isSome) : Cell where
   Proof := Ticket
   cfg := cfg
-  verifiers := be
+  verifiers := be o
   before := start
-  after := (applyAll cfg be start batch).get (by kernel_decide)
-  did := batch
-  ran := by kernel_decide
-  party := 0
-  readTake := some
+  after := (applyAll cfg (be o) start (batch tx i o)).get ok
+  did := batch tx i o
+  ran := (Option.some_get ok).symm
+  party := i
+  readTake p := some p.2
 
-/-- A balanced transfer runs. Reinterpreting that same debit and credit as
-a refund fails, and substituting another transaction id also fails. -/
+theorem receipt (tx : TxId) (i : Nat) (o : Outcome) (ok) :
+    (ledger tx i o ok).Receipt agreement (terms o) o := by
+  let ticket := (tx, agreement, i, o)
+  refine ⟨tx, .builtin ticket, debit ticket, credit ticket, List.mem_cons_self, rfl, ?_, ?_, ?_, ?_, ?_⟩
+  · cases o <;> rfl
+  · cases o <;> rfl
+  · intro z hz ne
+    obtain rfl := List.mem_singleton.mp hz
+    exact absurd (by cases o <;> rfl) ne
+  · cases o <;> change (-30#64 : BitVec 64).toInt + 0 ≤ 0 <;> decide
+  · intro eq; subst o; change (-30#64 : BitVec 64).toInt + 0 = -(30 : Int); decide
+
+theorem honors {P : Panel} {h : Heard} {all : Prop} (tx : TxId) (i : Nat) (o : Outcome) (ok)
+    (decision : Decided P h o) (locked : o = .commit → all) :
+    (ledger tx i o ok).Honors agreement (terms o) P h all := by
+  intro v localTx slot d q _ read acc
+  change some d.proof.2 = some (agreement, i, q) at read
+  change decide (d.proof.1 = localTx ∧ d.proof.2.2.2 = o) = true at acc
+  rw [Option.some.inj read] at acc
+  have eq : q = o := (of_decide_eq_true acc).2
+  subst q
+  exact ⟨decision, locked⟩
+
+def left := ledger (3#400) 0 .commit (by kernel_decide)
+def right := ledger (4#400) 1 .commit (by kernel_decide)
+def refund := ledger (3#400) 0 .fail (by kernel_decide)
+
+/-- Neither a refund label nor a different agreement can be attached to a successful Take. -/
 #tooth tooth_no_relabel :
-    ledger.Landed tx terms .commit ∧ ¬ ledger.Receipt tx terms .fail ∧
-    ¬ ledger.Receipt (4#400) terms .commit := by
-  have receipt : ledger.Receipt tx terms .commit := by
-    refine ⟨.builtin debit.proof, debit, credit, List.mem_cons_self, rfl, rfl, rfl, fun a => ?_⟩
-    change (if native = a then (-30#64 : BitVec 64).toInt else (0 : Int)) + 0 =
-      -(if a = native then (30 : Int) else 0)
-    by_cases h : a = native
-    · subst a; decide
-    · rw [ite_eq_right (Ne.symm h), ite_eq_right h]; decide
-  have law : ledger.Honors tx terms one (says (fun _ => CrossInstanceAtomicCommit.Toy.arb) False) True := by
-    intro v slot d o _ read ok
-    change some d.proof = some (tx, 0, o) at read
-    change decide (d.proof.1 = tx ∧ d.proof.2.2 = .commit) = true at ok
-    rw [Option.some.inj read] at ok
-    have ec : o = .commit := (of_decide_eq_true ok).2
-    subst o
-    exact a_step_is_done.answered.1 _ rfl
-  refine ⟨(receipt.lands law).1, ?_, ?_⟩
-  · rintro ⟨ev, d, r, mem, _, _, key, _⟩
+    left.Landed agreement (terms .commit) .commit ∧ ¬ left.Receipt agreement (terms .commit) .fail ∧
+    ¬ left.Receipt (18#256) (terms .commit) .commit := by
+  have taken := receipt (3#400) 0 .commit (by kernel_decide)
+  have law := honors (3#400) 0 .commit (by kernel_decide) (all := True)
+    (a_step_is_done.answered.1 _ rfl).1 (fun _ => trivial)
+  refine ⟨(taken.lands law).1, ?_, ?_⟩
+  · rintro ⟨tx, ev, d, r, mem, _, _, key, _⟩
     have e := congrArg Exec.legs (Action.exec.inj (List.mem_singleton.mp mem))
-    have er : r = credit := (List.cons.inj (List.cons.inj e).2).1
+    have er : r = credit (3#400, agreement, 0, .commit) := (List.cons.inj (List.cons.inj e).2).1
     rw [er] at key
     exact absurd key (by decide)
-  · rintro ⟨ev, d, r, mem, _⟩
-    have e := congrArg Exec.tx (Action.exec.inj (List.mem_singleton.mp mem))
-    change (4#400 : TxId) = tx at e
-    exact absurd e (by decide)
+  · rintro ⟨tx, ev, d, r, mem, read, _⟩
+    have e := congrArg Exec.legs (Action.exec.inj (List.mem_singleton.mp mem))
+    have ed : d = debit (3#400, agreement, 0, .commit) := (List.cons.inj e).1
+    rw [ed] at read
+    exact absurd read (by decide)
+
+/-- A common step is payable on ledgers where the transaction digests differ. -/
+#tooth tooth_two_transactions :
+    left.after.done = [3#400] ∧ right.after.done = [4#400] ∧
+    ∀ c ∈ [left, right], c.Landed agreement (terms .commit) .commit := by
+  refine ⟨by kernel_decide, by kernel_decide, ?_⟩
+  have votes := (a_step_is_done.answered.1 _ rfl).1
+  have landed : ∀ (tx : TxId) (i : Nat) (ok), (ledger tx i .commit ok).Landed agreement (terms .commit) .commit :=
+    fun tx i ok => ((receipt tx i .commit ok).lands
+      (honors tx i .commit ok (all := True) votes (fun _ => trivial))).1
+  intro c hc
+  rcases List.mem_cons.mp hc with rfl | hc
+  · exact landed _ _ _
+  · obtain rfl := List.mem_singleton.mp hc
+    exact landed _ _ _
+
+/-- The escrow has 300 against 400 agreed. A fail can return 30 to the payer. -/
+#tooth tooth_refund_shortfall :
+    refund.Landed agreement (terms .fail) .fail ∧
+    (get pool refund.before.accounts).map (fun v => net v.holds native) = some 300 ∧
+    (get cell refund.after.accounts).map (fun v => net v.holds native) = some 30 ∧
+    (terms .fail).amount = 400 := by
+  have fail : Decided one (fun _ p e => p = .accept 0 ∧ e = .vote .fail) .fail :=
+    ⟨0, fun _ => true, by decide, fun _ _ _ => ⟨rfl, rfl⟩⟩
+  have law := honors (3#400) 0 .fail (by kernel_decide) (all := False) fail (fun h => Outcome.noConfusion h)
+  exact ⟨((receipt _ _ _ _).lands law).1, by kernel_decide, by kernel_decide, rfl⟩
 
 end TransferExample
 
 #assert_std_axioms handover_requires_dedicated_position_and_erasure a_retired_table_cannot_fork closed_epochs_are_sound Toy.sound wrongHeight_anti_framing cells_conserve
-  Terms.distinct exec_in_run Cell.Receipt.lands stitch_conservation_across_privateL3_and_venue TransferExample.tooth_no_relabel
+  Terms.distinct Cell.honors_of_words other_assets_zero exec_in_run Cell.Receipt.lands stitch_conservation_across_privateL3_and_venue TransferExample.receipt TransferExample.honors
+  TransferExample.tooth_no_relabel TransferExample.tooth_two_transactions TransferExample.tooth_refund_shortfall
 
 end PanZk.Zkvm.ClosedEpochCrossRoot
