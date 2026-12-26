@@ -113,16 +113,31 @@ solana-squared bounty show    --network net/network.toml
 
 `--artifacts` is where `scripts/emit-all panzk/zklean-vaultfloor` wrote the statements: `panzk/crates/panzk-zkvm/artifacts`.
 
-### Word64 supercompilation bounties (`SkewRatchetBounty`)
+### Word64 kernel bounties
 
-For general 64-bit word circuits (`SLBC` with deterministic witness run order `SLRN`), Lean mechanizes a stronger bounty model that lifts both limitations of the earlier `VaultFloor` bounties above (no witness-ransom lockouts and no unclaimed surplus lock-in):
+A kernel bounty pays for a cheaper implementation of the same public relation. The node calls this account a `KernelContract`. Its Lean model is `PanZk.ZkLean.SkewRatchetBounty`. Run the hunter with the network manifest and your **32-byte L1 payout address in hex**. The address is public. Keep the signing key private.
 
-* **Bit-exact Word64 supercompilation (`Dsig.Compiler.SlabSupercompile`).** Proved passes — power-of-two shift splitting, carry-chain addition fusion, common-factor product hoisting, substitution, deduplication, and dead-row pruning — preserve `SlabCall.Circuit` satisfaction and deterministic witness runnability.
-* **Representation-changing ratchets (`PanZk.ZkLean.SkewRatchetBounty`).** `SkewParetoRatchet` and syntactically WCET/AST-bounded `ReifiedSkewRatchetCert` admit circuits with different wire layouts and counts whenever they satisfy `Kernel.direct` (`owner_runs`: the holder computes the unique witness in one pass from the given public inputs; `lockedPay_never_direct`: trial-division witness-ransom circuits are refused).
-* **Sponsor surplus refunds.** Sponsors can reclaim bounty funds no prize can reach without altering future payouts (`refund_leaves_prizes`).
-* **Front-running (`PanZk.ZkLean.SealedBounty`).** A certificate names its finder, and that does not protect an improvement that others can read: they write the same passes under their own name, and if they are ahead they have the prize (`open_offer_is_front_run`). So send an improvement sealed under a committee ticket, as `solana-squared hunt-bounties` does. The batch that opens the envelope runs it, and its inputs are locked before any seat gives its key. A front-runner with fewer than the threshold of seats is then paid no more often than ahead of a decoy, and after the batch a copy earns nothing (`sealed_offer_is_paid`). That the envelope hides its content is a premise there. An improvement sent in the clear is anybody's.
+```sh
+solana-squared hunt-bounties --network net/network.toml --finder "$FINDER_HEX" --least 100000 --every 30
+```
 
-**Status:** proved in Lean (`Dsig.Compiler.SlabSupercompile`, `PanZk.ZkLean.SkewRatchetBounty`, `PanZk.ZkLean.SealedBounty`); `solana-squared bounty` still runs the `VaultFloor` / `ParetoBountyAccount` flow documented above.
+Omit `--every` for one scan. The hunter looks for funded Word64 programs on `/bounties` and falls back to `/state` on older nodes. It prices each candidate with the listing's weights. The prize in lamports is `min(bounty, reward * (old_weight - new_weight))`. A sponsor can reclaim funds beyond the remaining possible prizes (`refund_leaves_prizes`). The principal stays separate.
+
+A finder earns the prize through an L1 exit. `Offered` means the node confirmed opening the submitted ticket. Check the settled exit for payment. A missing ticket or an unconfirmed opening produces `Failed`. A single scan exits unsuccessfully on a failed handoff. Monitoring mode tries again on the next scan.
+
+The certificate binds both programs and the finder. Someone who sees the new program early could reissue the passes under another name. The hunter therefore sends only a sealed envelope. Protection depends on the committee keeping the contents hidden until the batch is fixed (`PanZk.ZkLean.SealedBounty`).
+
+#### Try a circuit locally
+
+```sh
+scripts/emit-all dsig/structured-kernels
+base=dsig-v2/crates/dsig-slab/descriptors/structured_priced_lengths
+solana-squared hunt-bounties --slbc "$base.slbc" --slrn "$base.slrn" --out cheaper
+```
+
+This program decodes two variable-length integers and multiplies both by a common unit price. The hunter can add the quantities before multiplying, saving one product modulo `2^64`. That factorization requires both high halves to be unused. File mode uses the default weights and sends nothing. When it finds a saving it writes `cheaper.slbc`, `cheaper.slrn`, and `cheaper.passes`.
+
+The hunter supplies a finder-bound `SLPASS01` replay certificate. The raw passes in file mode are one input to `Dsig.Compiler.SlabSupercompileCodec.checkUpgradeFrom`. Each pass preserves the public statement (`Dsig.Compiler.SlabSupercompile.replay_same`). A separate check requires the submitted order to compute every word from the given public prefix. A live replacement must fit `maxSteps` and `maxNodes` and use at most as many definitions as the previous order. For policies compiled with checked slotted rewrites and loop driving, `SlabSupercompilePolicy.upgrade_iff` connects the submitted schedule to the original source outputs.
 
 ## Write a certificate
 
