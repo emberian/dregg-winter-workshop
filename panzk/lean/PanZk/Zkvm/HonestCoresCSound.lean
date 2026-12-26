@@ -9,19 +9,21 @@ import Dsig.Tactics.StdAxioms
 /-! # Soundness of Compiled Honest Voter, Committee WAL and Wallet Cores (`HonestCoresC`)
 
 `PanZk.Zkvm.HonestCoresC` is the prelude-only scalar C module linked into `solana-squared-node` via
-`lean-c-link`. Here `instModel` interprets `Ops` over an arbitrary input list `L : List Nat` and an
-append-only output list `Out L := List UInt64`, proving every C export equal to its Lean
-specification:
+`lean-c-link`. The list proofs use `instModel` on bounded encoded inputs. Section 5
+transports their results to each exported function and to any output sink with the same
+reader. `Emits.buffer` checks the complete output, order flag and final token under the
+two external operations' contracts. The Rust implementation of those operations and the
+compiler remain outside the proof.
 
-* `decideSignsOnce_eq_model` & `modelSignsOnce_iff_write`:
+* `signsOnceDecideC_eq_model` & `modelSignsOnce_iff_write`:
   `hc_signs_once_decide` implements `PanZk.Zkvm.SignsOnce.write` at place `(run, height, round)`
   with monotonic compaction `floor` (`0 = Refuse`, `1 = Replay`, `2 = WriteThenSign`).
-* `decideVoter_eq_model` & `voterTrace_no_conflict`:
+* `voterDecideC_eq_model` & `voterTrace_no_conflict`:
   `hc_voter_decide` implements the monotone-height finality `Voter` WAL guard, ensuring no two
-  conflicting statements at the same number ever leave across arbitrary requests and restarts.
-* `decideHolderRecord_eq_model` & `modelHolderRecord_iff_write`:
+  conflicting statements at the same number leave from genesis when restarts restore the last vote.
+* `holderRecordDecideC_eq_model` & `modelHolderRecord_iff_write`:
   `hc_holder_record_decide` implements `PanZk.Zkvm.SignsOnce.write Signed.place` (`HolderRecord`).
-* `runHolderPlan_eq_planned`:
+* `holderPlanC_eq_planned`:
   `hc_holder_plan` implements `PanZk.Zkvm.SolanaSquared.Book.planned` (`Holder.lean`) across all
   64-bit nonces, choices, draws, and nonce journals (refusing `UInt64` next-generation overflow
   identically to `keys.rs::plan`).
@@ -320,7 +322,7 @@ private theorem flatMap_encWalEntry_len :
         flatMap_encWalEntry_len tl, List.length_cons]
     omega
 
-/-- **Compiled `hc_signs_once_decide` Soundness (`decideSignsOnce_eq_model`).** -/
+/-- List model of `hc_signs_once_decide`. The exported call is covered by `signsOnceDecideC_eq_model`. -/
 theorem decideSignsOnce_eq_model (floor : Nat) (cand : WalEntry) (recs : List WalEntry)
     (hFloor : floor < 2 ^ 64)
     (hcRun : cand.run < 2 ^ 64) (hcH : cand.height < 2 ^ 64) (hcRnd : cand.round < 2 ^ 64)
@@ -382,8 +384,8 @@ def recordOnce (K : NodeLogSigns.Kind σ β μ) (run round : σ → Nat) (dg : �
     | none => .refuse
   else .refuse
 
-/-- **The guard is `NodeLogSigns.answer`**, whatever the words `run`, `round` and `dg` leave out: places or bodies that share
-them make it refuse, and never sign. -/
+/-- The guard looks up the exact place and checks the full body on replay, so
+it agrees with `NodeLogSigns.answer` even when the word encodings are lossy. -/
 theorem recordOnce_is_answer (K : NodeLogSigns.Kind σ β μ) (run round : σ → Nat) (dg : β → Dg) {s : NodeLogSigns.Memory σ μ}
     (g : NodeLogSigns.Good K s) (m : μ) : recordOnce K run round dg s m = NodeLogSigns.answer K s m := by
   unfold recordOnce NodeLogSigns.answer modelSignsOnce
@@ -419,7 +421,7 @@ def modelVoter (last : Option (Nat × Dg)) (cand : Nat × Dg) : UInt64 :=
     else if cand.1 = ln then (if ld = cand.2 then 1 else 0)
     else 2
 
-/-- **Compiled `hc_voter_decide` Soundness (`decideVoter_eq_model`).** -/
+/-- List model of `hc_voter_decide`. The exported call is covered by `voterDecideC_eq_model`. -/
 theorem decideVoter_eq_model (last : Option (Nat × Dg)) (cand : Nat × Dg)
     (hLast : ∀ p, last = some p → p.1 < 2 ^ 64) (hCand : cand.1 < 2 ^ 64) :
     decideVoter (Out (encVoter last cand)) = modelVoter last cand := by
@@ -692,7 +694,7 @@ private theorem flatMap_encSigned_len :
         flatMap_encSigned_len tl, List.length_cons]
     omega
 
-/-- **Compiled `hc_holder_record_decide` Soundness (`decideHolderRecord_eq_model`).** -/
+/-- List model of `hc_holder_record_decide`. The exported call is covered by `holderRecordDecideC_eq_model`. -/
 theorem decideHolderRecord_eq_model (cand : Signed) (recs : List Signed)
     (hcN : cand.nonce < 2 ^ 64) (hRecs : ∀ x ∈ recs, x.nonce < 2 ^ 64)
     (hLen : 10 + 9 * recs.length < 2 ^ 64) :
@@ -930,10 +932,10 @@ def expectedHolderPlanWords (now : Nat) (signed : Option (List Nat)) (choice dra
   | none =>
     [0, 0, 0, 0]
 
-/-- **Compiled `hc_holder_plan` Soundness (`runHolderPlan_eq_planned`).**
+/-- List model of `hc_holder_plan`. The exported call is covered by `holderPlanC_eq_planned`.
 For all 64-bit `now`, `choice`, `draw`, and nonce list `signed`, `runHolderPlan` pushes the exact
 4-word encoding of `PanZk.Zkvm.SolanaSquared.Book.planned now signed choice draw` (returning
-`[0, 0, 0, 0]` iff `planned = none` or `(now / 1024 + 1) * 1024 ≥ 2^64`). -/
+`[0, 0, 0, 0]` iff `planned = none` or the plan rotates keys and `(now / 1024 + 1) * 1024 ≥ 2^64`). -/
 theorem runHolderPlan_eq_planned (now : Nat) (signed : Option (List Nat)) (choice draw : Nat)
     (t : Out (encHolderPlan now signed choice draw))
     (hNow : now < 2 ^ 64) (hChoice : choice < 2 ^ 64) (hDraw : draw < 2 ^ 64)
@@ -1204,7 +1206,219 @@ theorem runHolderPlan_eq_planned (now : Nat) (signed : Option (List Nat)) (choic
         rw [ite_eq_right hNotG]
       · rw [ite_eq_right hPlan2]
 
-/-! ## 5. Non-Vacuity & Negative Refusal `#tooth` Probes -/
+/-! ## 5. The exported calls
+
+A token alone cannot distinguish two different words pushed at the same position. Prove
+the exact sequence of pushes for **every** sink with the indicated reader. This includes
+the actual token sink, the list model and a sink that records the arguments to `hc_push`
+while threading its return values and checking `in_order` as in `honest_cores.rs`.
+The two external operations remain the Rust interface. -/
+
+abbrev Core := (T : Type) → [Ops T] → T → T
+
+def signsCore : Core := fun T _ t => push (T := T) t (decideSignsOnce T)
+def voterCore : Core := fun T _ t => push (T := T) t (decideVoter T)
+def recordCore : Core := fun T _ t => push (T := T) t (decideHolderRecord T)
+def planCore : Core := fun T _ t => runHolderPlan (T := T) t
+
+/-- Agreement with the input slice, including zero for out-of-range reads. -/
+def Reads (T : Type) [Ops T] (L : List Nat) : Prop := ∀ i, rd T i = rd (Out L) i
+
+/-- Specialization to the exported symbol and its complete effect on *any* output sink. -/
+structure Emits (core : Core) (symbol : UInt64 → UInt64 → UInt64)
+    (L : List Nat) (words : List UInt64) : Prop where
+  exported : ∀ cx t, symbol cx t = core (Tk cx) t
+  pushes : ∀ (T : Type) [Ops T], Reads T L → ∀ t, core T t = words.foldl (push (T := T)) t
+
+section scans
+variable {T : Type} [Ops T] {L : List Nat}
+
+/-- Every recursive read has the same value for both sinks, including in the
+second generation scan where the accumulator depends on earlier input words. -/
+private theorem sameScans (read : Reads T L) (n : UInt64) :
+    scanSignsOnce T n = scanSignsOnce (Out L) n ∧
+    scanHolderRecord T n = scanHolderRecord (Out L) n ∧
+    scanAfterLeg T n = scanAfterLeg (Out L) n ∧
+    scanAnyGe T n = scanAnyGe (Out L) n ∧
+    scanNoChanging T n = scanNoChanging (Out L) n := by
+  by_cases h : n = 0
+  · subst n
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · funext p r j k a b c d
+      rw [scanSignsOnce.eq_1 (T := T), scanSignsOnce.eq_1 (T := Out L), dite_eq_left rfl, dite_eq_left rfl]
+    · funext p i j k l m a b c d
+      rw [scanHolderRecord.eq_1 (T := T), scanHolderRecord.eq_1 (T := Out L), dite_eq_left rfl, dite_eq_left rfl]
+    · funext p g a
+      rw [scanAfterLeg.eq_1 (T := T), scanAfterLeg.eq_1 (T := Out L), dite_eq_left rfl, dite_eq_left rfl]
+    · funext p t
+      rw [scanAnyGe.eq_1 (T := T), scanAnyGe.eq_1 (T := Out L), dite_eq_left rfl, dite_eq_left rfl]
+    · funext p w g
+      rw [scanNoChanging.eq_1 (T := T), scanNoChanging.eq_1 (T := Out L), dite_eq_left rfl, dite_eq_left rfl]
+  obtain ⟨hs, hr, hl, ha, hn⟩ := sameScans read (n - 1)
+  unfold Reads at read
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · funext p r j k a b c d
+    rw [scanSignsOnce.eq_1 (T := T), scanSignsOnce.eq_1 (T := Out L)]
+    simp only [dite_eq_right h, eq4At, read, hs] <;> rfl
+  · funext p i j k l m a b c d
+    rw [scanHolderRecord.eq_1 (T := T), scanHolderRecord.eq_1 (T := Out L)]
+    simp only [dite_eq_right h, eq4At, read, hr] <;> rfl
+  · funext p g a
+    rw [scanAfterLeg.eq_1 (T := T), scanAfterLeg.eq_1 (T := Out L)]
+    simp only [dite_eq_right h, read, hl]
+  · funext p t
+    rw [scanAnyGe.eq_1 (T := T), scanAnyGe.eq_1 (T := Out L)]
+    simp only [dite_eq_right h, read, ha]
+  · funext p w g
+    rw [scanNoChanging.eq_1 (T := T), scanNoChanging.eq_1 (T := Out L)]
+    simp only [dite_eq_right h, read, hn]
+termination_by n.toNat
+decreasing_by exact sub_one_lt h
+
+end scans
+
+/-- The compiled committee call emits the WAL decision as its one and only word. -/
+theorem signsOnceDecideC_eq_model (floor : Nat) (cand : WalEntry) (recs : List WalEntry)
+    (hFloor : floor < 2 ^ 64)
+    (hcRun : cand.run < 2 ^ 64) (hcH : cand.height < 2 ^ 64) (hcRnd : cand.round < 2 ^ 64)
+    (hRecs : ∀ e ∈ recs, e.run < 2 ^ 64 ∧ e.height < 2 ^ 64 ∧ e.round < 2 ^ 64)
+    (hLen : 9 + 7 * recs.length < 2 ^ 64) :
+    Emits signsCore signsOnceDecideC (encSignsOnce floor cand recs) [modelSignsOnce floor cand recs] := by
+  refine ⟨fun _ _ => rfl, ?_⟩
+  intro T ops read t
+  rw [← decideSignsOnce_eq_model floor cand recs hFloor hcRun hcH hcRnd hRecs hLen]
+  have hs := fun n => (sameScans read n).1
+  unfold Reads at read
+  simp only [signsCore, decideSignsOnce, read, hs, List.foldl_cons, List.foldl_nil]
+
+/-- The compiled voter call emits the decision for this candidate and durable vote. -/
+theorem voterDecideC_eq_model (last : Option (Nat × Dg)) (cand : Nat × Dg)
+    (hLast : ∀ p, last = some p → p.1 < 2 ^ 64) (hCand : cand.1 < 2 ^ 64) :
+    Emits voterCore voterDecideC (encVoter last cand) [modelVoter last cand] := by
+  refine ⟨fun _ _ => rfl, ?_⟩
+  intro T ops read t
+  rw [← decideVoter_eq_model last cand hLast hCand]
+  unfold Reads at read
+  simp only [voterCore, decideVoter, eq4At, read, List.foldl_cons, List.foldl_nil] <;> rfl
+
+/-- The compiled one-time-key guard emits precisely the journal decision. -/
+theorem holderRecordDecideC_eq_model (cand : Signed) (recs : List Signed)
+    (hcN : cand.nonce < 2 ^ 64) (hRecs : ∀ x ∈ recs, x.nonce < 2 ^ 64)
+    (hLen : 10 + 9 * recs.length < 2 ^ 64) :
+    Emits recordCore holderRecordDecideC (encHolderRecord cand recs) [modelHolderRecord cand recs] := by
+  refine ⟨fun _ _ => rfl, ?_⟩
+  intro T ops read t
+  rw [← decideHolderRecord_eq_model cand recs hcN hRecs hLen]
+  have hr := fun n => (sameScans read n).2.1
+  unfold Reads at read
+  simp only [recordCore, decideHolderRecord, read, hr, List.foldl_cons, List.foldl_nil]
+
+/-- The compiled planner emits the four words of the plan in order, including
+the all-zero refusal on overflow of a required key rotation. -/
+theorem holderPlanC_eq_planned (now : Nat) (signed : Option (List Nat)) (choice draw : Nat)
+    (hNow : now < 2 ^ 64) (hChoice : choice < 2 ^ 64) (hDraw : draw < 2 ^ 64)
+    (hSigned : ∀ s ∈ signed.getD [], s < 2 ^ 64)
+    (hLen : 5 + (signed.getD []).length < 2 ^ 64) :
+    Emits planCore holderPlanC (encHolderPlan now signed choice draw)
+      (expectedHolderPlanWords now signed choice draw) := by
+  refine ⟨fun _ _ => rfl, ?_⟩
+  intro T ops read t
+  have h := runHolderPlan_eq_planned now signed choice draw [] hNow hChoice hDraw hSigned hLen
+  rw [List.nil_append] at h
+  rw [← h]
+  have hl := fun n => (sameScans read n).2.2.1
+  have ha := fun n => (sameScans read n).2.2.2.1
+  have hn := fun n => (sameScans read n).2.2.2.2
+  unfold Reads at read
+  simp only [planCore, runHolderPlan, read, hl, ha, hn]
+  repeat' first | rfl | split
+
+/-- The output, token and order flag at the Rust boundary. A push records the actual
+word argument and passes the external return value to the next push. -/
+structure Buffer where
+  words : List UInt64
+  token : UInt64
+  inOrder : Bool
+  deriving DecidableEq
+
+def Buffer.send (put : UInt64 → UInt64 → UInt64) (b : Buffer) (w : UInt64) : Buffer :=
+  ⟨b.words ++ [w], put b.token w, b.inOrder && (b.token.toNat == b.words.length)⟩
+
+def observedOps (cx : UInt64) : Ops Buffer := ⟨cWord cx, Buffer.send (cPush cx)⟩
+
+/-- The length returned by one in-order external append when its successor fits. -/
+def Advances (put : UInt64 → UInt64 → UInt64) : Prop :=
+  ∀ t w, t.toNat + 1 < 2 ^ 64 → (put t w).toNat = t.toNat + 1
+
+private theorem Buffer.send_all {put : UInt64 → UInt64 → UInt64} (step : Advances put)
+    (ws : List UInt64) (b : Buffer) (order : b.inOrder = true)
+    (start : b.token.toNat = b.words.length) (room : b.words.length + ws.length < 2 ^ 64) :
+    ws.foldl (Buffer.send put) b = ⟨b.words ++ ws, ws.foldl put b.token, true⟩ ∧
+    (ws.foldl put b.token).toNat = b.words.length + ws.length := by
+  induction ws generalizing b with
+  | nil =>
+    cases b
+    simp_all
+  | cons w ws ih =>
+    simp only [List.length_cons] at room
+    have ok : (b.send put w).inOrder = true := by simp [send, order, start]
+    have len : (b.send put w).token.toNat = (b.send put w).words.length := by
+      simp [send, step b.token w (by omega), start]
+    have cap : (b.send put w).words.length + ws.length < 2 ^ 64 := by
+      simp [send]; omega
+    simpa only [send, List.foldl_cons, List.append_assoc, List.singleton_append,
+      List.length_append, List.length_cons, List.length_nil, Nat.add_assoc, Nat.add_comm 1]
+      using ih (b.send put w) ok len cap
+
+/-- The exported token is the fold of the opaque pushes even before assuming their
+length behavior. This identity ties the instrumented execution to the exported call. -/
+theorem Emits.token {core : Core} {symbol : UInt64 → UInt64 → UInt64}
+    {L : List Nat} {ws : List UInt64} (h : Emits core symbol L ws)
+    (cx t : UInt64) (read : ∀ i, cWord cx i = UInt64.ofNat (L.getD i.toNat 0)) :
+    symbol cx t = ws.foldl (cPush cx) t :=
+  (h.exported cx t).trans (h.pushes (Tk cx) read t)
+
+/-- Starting with any well-sized output prefix, the observed call keeps the prefix,
+appends exactly the specified words, passes each token in order, and returns the new
+length. In particular, Rust's empty-buffer invocation starts at token zero. -/
+theorem Emits.buffer {core : Core} {symbol : UInt64 → UInt64 → UInt64}
+    {L : List Nat} {ws : List UInt64} (h : Emits core symbol L ws)
+    (cx t : UInt64) (before : List UInt64) (start : t.toNat = before.length)
+    (room : before.length + ws.length < 2 ^ 64)
+    (read : ∀ i, cWord cx i = UInt64.ofNat (L.getD i.toNat 0)) (step : Advances (cPush cx)) :
+    @core Buffer (observedOps cx) ⟨before, t, true⟩ =
+      ⟨before ++ ws, symbol cx t, true⟩ ∧
+    (symbol cx t).toNat = before.length + ws.length := by
+  rw [@h.pushes Buffer (observedOps cx) read, h.token cx t read]
+  exact Buffer.send_all step ws ⟨before, t, true⟩ rfl start room
+
+/-- Even a permutation that would preserve the final token fails the planner's
+output specification. A stale initial token also fails the Rust order check. -/
+#tooth tooth_buffer_detects_wrong_word_and_stale_token :
+    let L := encHolderPlan 0 none 0 42
+    let ops : Ops Buffer := ⟨rd (Out L), Buffer.send (fun t _ => t + 1)⟩
+    @planCore Buffer ops ⟨[17], 1, true⟩ = ⟨[17, 1, 1, 1022, 1066], 5, true⟩ ∧
+    ¬ Emits planCore holderPlanC L [1, 1, 1066, 1022] ∧
+    (@planCore Buffer ops ⟨[17], 0, true⟩).inOrder = false := by
+  let L := encHolderPlan 0 none 0 42
+  let ops : Ops Buffer := ⟨rd (Out L), Buffer.send (fun t _ => t + 1)⟩
+  have read : @Reads Buffer ops L := fun _ => rfl
+  have h := holderPlanC_eq_planned 0 none 0 42 (by decide) (by decide) (by decide)
+    (by simp) (by decide)
+  have good : @planCore Buffer ops ⟨[17], 1, true⟩ = ⟨[17, 1, 1, 1022, 1066], 5, true⟩ := by
+    rw [@h.pushes Buffer ops read]
+    decide
+  refine ⟨good, ?_, ?_⟩
+  · intro bad
+    have mixed := @bad.pushes Buffer ops read ⟨[17], 1, true⟩
+    rw [good] at mixed
+    revert mixed
+    decide
+  · change (@planCore Buffer ops ⟨[17], 0, true⟩).inOrder = false
+    rw [@h.pushes Buffer ops read]
+    decide
+
+/-! ## 6. Non-Vacuity & Negative Refusal `#tooth` Probes -/
 
 /-- **Refusal `#tooth` (`tooth_signsOnce_refuses_equivocation_and_below_floor`).**
 1. A fresh `(run = 0, height = 7, round = 0)` request above `floor = 3` returns `2` (`WriteThenSign`);
@@ -1266,3 +1480,10 @@ end PanZk.Zkvm.HonestCoresCSound
   PanZk.Zkvm.HonestCoresCSound.tooth_signsOnce_refuses_equivocation_and_below_floor
   PanZk.Zkvm.HonestCoresCSound.tooth_voter_refuses_lower_and_conflicting_number
   PanZk.Zkvm.HonestCoresCSound.tooth_holderPlan_missing_list_forces_key_rotation
+  PanZk.Zkvm.HonestCoresCSound.signsOnceDecideC_eq_model
+  PanZk.Zkvm.HonestCoresCSound.voterDecideC_eq_model
+  PanZk.Zkvm.HonestCoresCSound.holderRecordDecideC_eq_model
+  PanZk.Zkvm.HonestCoresCSound.holderPlanC_eq_planned
+  PanZk.Zkvm.HonestCoresCSound.Emits.token
+  PanZk.Zkvm.HonestCoresCSound.Emits.buffer
+  PanZk.Zkvm.HonestCoresCSound.tooth_buffer_detects_wrong_word_and_stale_token
