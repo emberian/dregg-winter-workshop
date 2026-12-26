@@ -1340,8 +1340,6 @@ mod tests {
         for &v_idx in &[0u8, 1, 7, 15, 63, 127] {
             let exp = galois_exp_pow5(v_idx);
             let perm = galois_ntt_perm_table(exp).unwrap();
-            let base_again = expand_flow_matrix_ntt(&matrix_seed);
-            assert!(Arc::ptr_eq(&base_a, &base_again));
             let expanded = expand_venue_matrix_ntt(&matrix_seed, exp).unwrap();
 
             for i in 0..FLOW_RANK {
@@ -1350,7 +1348,7 @@ mod tests {
                 for j in 0..FLOW_RANK {
                     crt_ntt_pointwise_mul_acc_permuted(
                         &mut fast_acc,
-                        &base_again[i][j],
+                        &base_a[i][j],
                         &perm,
                         &r_hat[j],
                     );

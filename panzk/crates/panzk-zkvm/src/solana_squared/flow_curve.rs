@@ -600,6 +600,8 @@ pub(super) fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
     s.finalize_into(0x1F, out);
 }
 
+type CachedMatrix = ([u8; 32], std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>>);
+
 /// Expand the rank-25 public matrix `\hat{A} \in (\hat{R}_q)^{25 x 25}` directly in NTT form from `matrix_seed`.
 ///
 /// Heap-allocated (`2.5 MiB` at `FLOW_RANK = 25`) and cached behind an `Arc` so callers on
@@ -607,9 +609,15 @@ pub(super) fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
 pub fn expand_flow_matrix_ntt(
     matrix_seed: &[u8; 32],
 ) -> std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>> {
-    type CachedMatrix = ([u8; 32], std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>>);
     static CACHE: std::sync::Mutex<Option<CachedMatrix>> = std::sync::Mutex::new(None);
-    if let Ok(guard) = CACHE.lock()
+    cached_flow_matrix_ntt(&CACHE, matrix_seed)
+}
+
+fn cached_flow_matrix_ntt(
+    cache: &std::sync::Mutex<Option<CachedMatrix>>,
+    matrix_seed: &[u8; 32],
+) -> std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>> {
+    if let Ok(guard) = cache.lock()
         && let Some((cached_seed, mat)) = guard.as_ref()
         && cached_seed == matrix_seed
     {
@@ -644,10 +652,23 @@ pub fn expand_flow_matrix_ntt(
         }
     }
     let mat = std::sync::Arc::new(mat);
-    if let Ok(mut guard) = CACHE.lock() {
+    if let Ok(mut guard) = cache.lock() {
         *guard = Some((*matrix_seed, std::sync::Arc::clone(&mat)));
     }
     mat
+}
+
+#[test]
+fn flow_matrix_reuses_the_resident_seed() {
+    // Parallel callers may evict the process-wide entry between any two lookups.
+    let cache = std::sync::Mutex::new(None);
+    let first = cached_flow_matrix_ntt(&cache, &[0x42; 32]);
+    let hit = cached_flow_matrix_ntt(&cache, &[0x42; 32]);
+    assert!(std::sync::Arc::ptr_eq(&first, &hit));
+    let other = cached_flow_matrix_ntt(&cache, &[0x43; 32]);
+    assert_ne!(first[0][0], other[0][0]);
+    let reloaded = cached_flow_matrix_ntt(&cache, &[0x42; 32]);
+    assert!(first == reloaded);
 }
 
 /// Sample a short centered-binomial polynomial in `[-4, 4]^{256}` from `(domain, seed, idx)`.
