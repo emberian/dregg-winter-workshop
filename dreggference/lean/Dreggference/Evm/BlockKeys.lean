@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.CallTree
+import Dreggference.Evm.SlabSolve
 import Dreggference.Evm.TmplBlock
 import Dsig.Compiler.SlabKey
 
@@ -234,6 +235,100 @@ theorem proved_of_verified {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val :
     Proved cls :=
   (block_members hR sound hlen hval hcheck).resolve_left good
 
+/-! ## Replay of the witnesses used by the path and segment emitters -/
+
+open Dsig.Emit.MlDsa (laneBit laneBit_ofBits ofBits ofBits_laneBit ofBits_congr)
+open SlabKeccak (stateBits)
+open PanZk.Keccak.Keccak256Slab (keccakFArray_bridge)
+
+private def packWords (xs : List (BitVec 64)) : Array UInt64 :=
+  (xs.map fun x => x.toNat.toUInt64).toArray
+
+private theorem packWords_eq {xs : List (BitVec 64)} (h : xs.length = 25) :
+    packWords xs = ofBits (stateBits fun j => xs.getD j 0) := by
+  refine (ofBits_laneBit _ (by simp [packWords, h])).symm.trans (ofBits_congr _ _ ?_)
+  intro n hn
+  have k : n / 64 < xs.length := by omega
+  simp [laneBit, packWords, Array.getD, stateBits, List.getD_eq_getElem?_getD, k,
+    BitVec.getLsbD]
+
+/-- A table for replay. Only the named, parameterless permutation is available.
+Its output is compared with the reference implementation on machine words. -/
+def replayRels : SlabKey.Rels := fun tag params i o =>
+  tag = "keccak-f1600" ∧ params = [] ∧ i.length = 25 ∧ o.length = 25 ∧
+    packWords o = Dsig.Emit.MlDsa.keccakF (packWords i)
+
+theorem replay_keccak : KeccakRel replayRels := by
+  intro i o
+  constructor
+  · rintro ⟨_, _, hi, ho, eq⟩
+    rw [packWords_eq hi, packWords_eq ho, keccakFArray_bridge] at eq
+    refine ⟨hi, ho, fun k hk => ?_⟩
+    apply BitVec.eq_of_getLsbD_eq
+    intro j hj
+    have hn : 64 * k + j < 1600 := by omega
+    have bit := congrArg (fun a => laneBit a (64 * k + j)) eq
+    simp only [laneBit_ofBits _ _ hn, stateBits, show (64 * k + j) / 64 = k by omega,
+      show (64 * k + j) % 64 = j by omega] at bit
+    exact bit
+  · rintro ⟨hi, ho, eq⟩
+    refine ⟨rfl, rfl, hi, ho, ?_⟩
+    rw [packWords_eq hi, packWords_eq ho, keccakFArray_bridge]
+    apply ofBits_congr
+    intro n hn
+    simp only [stateBits, eq (n / 64) (by omega)]
+
+/-- Check the flat rows and public words, then all call instances as in
+`TxKeys` and `TxSegs`. Check their arities before running the permutation. -/
+def checkCircuit (c : SlabCall.Circuit) (pub : List (BitVec 64)) (w : Nat → BitVec 64) : Bool :=
+  SlabSolve.checkB c.base pub w &&
+    (c.calls.all fun b => b.families.all fun f => f.ins.length == 25 && f.outs.length == 25) &&
+    callsOkB c w
+
+theorem checkCircuit_sat {c : SlabCall.Circuit} {pub : List (BitVec 64)} {w : Nat → BitVec 64}
+    (co : ∀ b ∈ c.calls, b.co = SlabCall.keccakFCo) (ok : checkCircuit c pub w = true) :
+    c.Sat pub w := by
+  simp only [checkCircuit, callsOkB, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨base, widths⟩, calls⟩ := ok
+  refine ⟨SlabSolve.checkB_sat _ _ _ base, fun b hb f hf r hr => ?_⟩
+  rw [co b hb]
+  apply (replay_keccak _ _).mp
+  obtain ⟨hi, ho⟩ := widths b hb f hf
+  refine ⟨rfl, rfl, by simp [SlabCall.Family.inWords, hi],
+    by simp [SlabCall.Family.outWords, ho], ?_⟩
+  simpa only [packWords, List.map_map, Function.comp_def, Array.toArray_toList] using
+    congrArg List.toArray (calls b hb f hf r (List.mem_range.mpr hr))
+
+/-- Recompute the template once per member. Witnesses are indexed by member and lane.
+This checks supplied witnesses directly, independently of any succinct proof. -/
+def tmplCircuit : Tmpl → SlabCall.Circuit
+  | .inl c => pathKey c.feats c.code c.shape
+  | .inr c => Seg.segKey c.feats c.code c.start c.ext c.shape
+
+abbrev Replay := ((Tmpl × Nat) × List (BitVec 64)) → Nat → Nat → BitVec 64
+
+def checkMembers (cls : Members) (w : Replay) : Bool :=
+  cls.all fun cl =>
+    let c := tmplCircuit cl.1.1
+    let k := SlabKey.Circuit.key c
+    cl.2.length == cl.1.2 * c.base.pubIoWords.length &&
+    (List.range cl.1.2).all fun r => checkCircuit c (lanePub k r cl.2) (w cl r)
+
+theorem proved_of_checkMembers {cls : Members} {w : Replay} (ok : checkMembers cls w = true) :
+    Proved cls := by
+  have sat : ∀ t pub, Lane cls t pub → ∃ v, (tmplCircuit t).Sat pub v := by
+    rintro t pub ⟨cl, hcl, rfl, r, hr, rfl⟩
+    have run := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok cl hcl)).2
+    have key : SlabKey.Circuit.key (tmplCircuit cl.1.1) = tmplKeyOf cl.1.1 := by
+      cases cl.1.1 <;> rfl
+    have co : ∀ b ∈ (tmplCircuit cl.1.1).calls, b.co = SlabCall.keccakFCo := by
+      cases cl.1.1
+      · exact pathKey_co
+      · exact segKey_co
+    rw [← key]
+    exact ⟨_, checkCircuit_sat co (List.all_eq_true.mp run r (List.mem_range.mpr hr))⟩
+  exact ⟨fun c => sat (.inl c), fun c => sat (.inr c)⟩
+
 /-! ## Frames and call trees -/
 
 /-- A frame's circuits are lanes of the block's members: its path's public words, or each
@@ -316,6 +411,20 @@ theorem block_trees_sound {R : SlabKey.Rels} (hR : KeccakRel R) {Proof Pt Val : 
     (∃ items, SlabKey.KeysOf (blockCanon R hR) items cls ∧ Bad items π) ∨ ∀ T : KeyTree, TreeIn cls T → T.toCall.Sound :=
   (block_trees hR sound hlen hval hcheck).imp (fun b => b) fun h T hT => KeyTree.sound T (h T hT)
 
+/-- From checked emitter witnesses to the Jaune run of every covered tree. -/
+theorem replay_trees_sound {cls : Members} {w : Replay} (ok : checkMembers cls w = true)
+    (T : KeyTree) (covered : TreeIn cls T) : T.toCall.Sound :=
+  KeyTree.sound T (tree_accepted (proved_of_checkMembers ok) T covered)
+
+/-- The STOP path needs no public words. A second lane is checked too.
+Appending even one public word to that member is refused. -/
+theorem replay_stop :
+    let t : Tmpl := .inl ⟨[], ⟨#[0]⟩, ⟨1, [], [], []⟩⟩
+    let w : Replay := fun _ _ _ => 0
+    checkMembers [((t, 2), [])] w = true ∧
+    checkMembers [((t, 2), [1])] w = false := by decide +kernel
+
+#assert_std_axioms replay_stop replay_keccak checkCircuit_sat proved_of_checkMembers replay_trees_sound
 #assert_std_axioms laneKey_proves
 #assert_std_axioms block_members proved_of_verified
 #assert_std_axioms block_trees

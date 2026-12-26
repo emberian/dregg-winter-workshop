@@ -148,6 +148,35 @@ fn words(blind: &[u8; 24]) -> [u64; 3] {
     std::array::from_fn(|i| u64::from_le_bytes(blind[8 * i..8 * i + 8].try_into().expect("8 bytes")))
 }
 
+impl Tree {
+    fn build(&self) -> Result<(QuadMerkleTree, usize), String> {
+        let mut made = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
+        let mut among = 0;
+        for (i, leaf) in self.leaves.iter().enumerate().filter(|l| l.1.0 != [0; 32]) {
+            made.set_leaf(i, leaf.0).map_err(|_| "a list with more credentials than an issuer has")?;
+            among += 1;
+        }
+        if self.era != self.attestation.issuer_epoch || made.root() != self.attestation.cred_root.0 {
+            return Err(UNSIGNED.into());
+        }
+        Ok((made, among))
+    }
+
+    /// One public list. Check its signature once per distinct issuer, and the path
+    /// and leaf separately for each credential, including repeated slots.
+    pub fn standings(&self, credentials: &[Credential]) -> Vec<Option<Standing>> {
+        let Ok((made, among)) = self.build() else { return vec![None; credentials.len()] };
+        let mut issuers = std::collections::HashMap::new();
+        credentials.iter().map(|c| {
+            let attestation = issuers.entry(&c.issuer.0).or_insert_with(|| c.attested(self).ok());
+            c.listed(self, &made, attestation.as_ref()?.clone()).ok()?;
+            Some(Standing { era: self.era, among })
+        }).collect()
+    }
+}
+
+const UNSIGNED: &str = "the node's list of credentials is not one that the issuer signed";
+
 impl Credential {
     fn key(&self) -> Result<PqVerifierKey, String> {
         PqVerifierKey::mldsa44(self.issuer.0.clone()).map_err(|_| "the issuer's key is not one of ML-DSA-44".into())
@@ -155,16 +184,20 @@ impl Credential {
 
     /// The credential with its path in the issuer's list, and how many are in that list.
     fn at(&self, tree: &Tree) -> Result<(engine::Credential, usize), String> {
+        let (made, among) = tree.build()?;
+        Ok((self.listed(tree, &made, self.attested(tree)?)?, among))
+    }
+
+    fn attested(&self, tree: &Tree) -> Result<IssuerRootAttestation, String> {
         let (issuer_vk, a) = (self.key()?, &tree.attestation);
         let attestation = IssuerRootAttestation {
             issuer_vk: issuer_vk.clone(), issuer_epoch: a.issuer_epoch.0, cred_root: a.cred_root.0, signature: PqSignature::MlDsa44(a.signature.0.clone()),
         };
-        let mut made = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
-        let taken = tree.leaves.iter().enumerate().filter(|l| l.1.0 != [0; 32]);
-        taken.clone().try_for_each(|(i, l)| made.set_leaf(i, l.0)).map_err(|_| "a list with more credentials than an issuer has")?;
-        if tree.era != a.issuer_epoch || made.root() != a.cred_root.0 || attestation.verify(&issuer_vk).is_err() {
-            return Err("the node's list of credentials is not one that the issuer signed".into());
-        }
+        attestation.verify(&issuer_vk).map_err(|_| UNSIGNED)?;
+        Ok(attestation)
+    }
+
+    fn listed(&self, tree: &Tree, made: &QuadMerkleTree, attestation: IssuerRootAttestation) -> Result<engine::Credential, String> {
         let c = engine::Credential {
             schema_id: self.schema.0,
             attrs: self.attrs.map(|n| n.0),
@@ -176,7 +209,7 @@ impl Credential {
         if tree.leaves.get(self.slot.0 as usize).is_none_or(|l| l.0 != c.leaf()) {
             return Err(format!("the issuer's list of era {} does not have this credential: it was revoked, or its era is over", tree.era.0));
         }
-        Ok((c, taken.count()))
+        Ok(c)
     }
 
     /// What an issuer is given of the blinding factor `blind`.
@@ -235,10 +268,10 @@ impl Policy {
         }
         let first = c.attrs[0].0;
         if first < self.range[0].0 || first > self.range[1].0 {
-            return Err(format!("the venue asks for {} from {} to {}, and this credential has another", self.name(0).to_lowercase(), self.range[0].0, self.range[1].0));
+            return Err(format!("the venue asks for {} from {} to {}, and this credential has another", self.name(0).to_ascii_lowercase(), self.range[0].0, self.range[1].0));
         }
         match (0..UNIFORM_VC_ATTRS).find(|&i| self.asks(i) && self.shown[i] != c.attrs[i]) {
-            Some(i) => Err(format!("the venue asks for {} {}, and this credential has another", self.name(i).to_lowercase(), self.says(i, self.shown[i].0))),
+            Some(i) => Err(format!("the venue asks for {} {}, and this credential has another", self.name(i).to_ascii_lowercase(), self.says(i, self.shown[i].0))),
             None => Ok(()),
         }
     }

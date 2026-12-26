@@ -18,6 +18,10 @@ text \<open>
   next one); openings that the code posts in one round are listed one after another; a corrupted
   owner is given the polynomial of each of its order's rows, where the code gives it a packed
   combination of them.
+
+  The fills here are those of the code before 23 December 2026, whose owners clamped an opened
+  residual. The clearing with the fills clamped under the sharing, against validators that deviate,
+  is in \<open>Function_Release_Rounds\<close> and \<open>Function_Release_Malicious\<close>.
 \<close>
 
 section \<open>Views from the distribution of the opened values\<close>

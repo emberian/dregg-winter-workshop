@@ -320,10 +320,11 @@ begin
 
 definition cnt :: "nat list \<Rightarrow> nat" where "cnt ss = (\<Sum>s\<leftarrow>ss. 2 ^ s - 1)"
 
-text \<open>\<open>Config::comparisons\<close> and \<open>Config::triples\<close>.\<close>
+text \<open>\<open>Config::comparisons\<close> and \<open>Config::triples\<close>: the search, the clamp of the 2 B residuals, two
+  products for each table lookup, one for each order's side, and the certificate's.\<close>
 
-definition comps :: "nat \<Rightarrow> nat" where "comps B = (\<Sum>w\<leftarrow>wz. cnt (stp w)) + (if bit then B else 0)"
-definition trips :: "nat \<Rightarrow> nat" where "trips B = 2 * comps B + (if bit then 2 * B else B)"
+definition comps :: "nat \<Rightarrow> nat" where "comps B = (\<Sum>w\<leftarrow>wz. cnt (stp w)) + ccmp (2 * B)"
+definition trips :: "nat \<Rightarrow> nat" where "trips B = 2 * comps B + (B + cmul (2 * B)) + (if bit then B else 0)"
 
 lemma need_steps:
   "cnt ss \<le> t \<Longrightarrow> 2 * cnt ss \<le> q \<Longrightarrow> (\<And>d. need (k d) (t - cnt ss) (q - 2 * cnt ss) c) \<Longrightarrow> need (rsteps b ex ss lo k) t q c"
@@ -372,6 +373,51 @@ next
   then show ?case by (simp add: rreach_def)
 qed
 
+lemma need_clamp:
+  assumes "ccmp (2 * B) \<le> t" "2 * ccmp (2 * B) + (B + cmul (2 * B)) \<le> q"
+    and k: "\<And>x. need (k x) (t - ccmp (2 * B)) (q - (2 * ccmp (2 * B) + (B + cmul (2 * B)))) c"
+  shows "need (rclamp B sel aa st su k) t q c"
+proof -
+  let ?s = "csz (2 * B)" and ?c = "cct (2 * B)"
+  have s: "0 < ?s" by (rule csz_pos)
+  have a: "ccmp (2 * B) = ?c + (?s - 1)" using s by (simp add: ccmp_def)
+  have b: "cmul (2 * B) = 2 * B + length (clst (2 * B))" by (simp add: cmul_def clst_len)
+  have t: "t - ?c - (?s - 1) = t - ccmp (2 * B)" unfolding a by simp
+  have q: "q - B - 2 * ?c - 2 * B - 2 * (?s - 1) - length (clst (2 * B)) = q - (2 * ccmp (2 * B) + (B + cmul (2 * B)))"
+    unfolding a b by simp
+  have q1: "2 * ?c + 2 * (?s - 1) + B + 2 * B + length (clst (2 * B)) \<le> q" using assms(2) unfolding a b by simp
+  have t1: "?c + (?s - 1) \<le> t" using assms(1) unfolding a .
+  show ?thesis unfolding rclamp_def
+  proof (rule need_prods, unfold length_map length_upt diff_zero)
+    show "B \<le> q" using assms(2) by linarith
+    show "need (gts (bd B) (map (\<lambda>j. rrow B aa st su sl (j * ?s)) [0..<?c]) (\<lambda>us.
+        prods (map (\<lambda>i. (erow (2 * B) us (i div ?s), rrow B aa st su sl i)) [0..<2 * B]) [] (\<lambda>pk _.
+        gts (bd B) (map (brow (2 * B) pk) [1..<?s]) (\<lambda>vs.
+        prods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _. k (frow B st pk ts)))))) t (q - B) c" for sl
+    proof (rule need_gts, unfold length_map length_upt diff_zero)
+      show "?c \<le> t" "2 * ?c \<le> q - B" using q1 t1 by linarith+
+      show "need (prods (map (\<lambda>i. (erow (2 * B) us (i div ?s), rrow B aa st su sl i)) [0..<2 * B]) [] (\<lambda>pk _.
+          gts (bd B) (map (brow (2 * B) pk) [1..<?s]) (\<lambda>vs.
+          prods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _. k (frow B st pk ts))))) (t - ?c) (q - B - 2 * ?c) c" for us
+      proof (rule need_prods, unfold length_map length_upt diff_zero)
+        show "2 * B \<le> q - B - 2 * ?c" using q1 by linarith
+        show "need (gts (bd B) (map (brow (2 * B) pk) [1..<?s]) (\<lambda>vs.
+            prods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _. k (frow B st pk ts)))) (t - ?c) (q - B - 2 * ?c - 2 * B) c" for pk
+        proof (rule need_gts, unfold length_map length_upt)
+          show "?s - 1 \<le> t - ?c" "2 * (?s - 1) \<le> q - B - 2 * ?c - 2 * B" using q1 t1 by linarith+
+          show "need (prods (map (cfac (2 * B) (rrow B aa st su sl) us pk vs) (clst (2 * B))) [] (\<lambda>ts _. k (frow B st pk ts)))
+              (t - ?c - (?s - 1)) (q - B - 2 * ?c - 2 * B - 2 * (?s - 1)) c" for vs
+          proof (rule need_prods, unfold length_map)
+            show "length (clst (2 * B)) \<le> q - B - 2 * ?c - 2 * B - 2 * (?s - 1)" using q1 by linarith
+            show "need (k (frow B st pk ts)) (t - ?c - (?s - 1)) (q - B - 2 * ?c - 2 * B - 2 * (?s - 1) - length (clst (2 * B))) c" for ts
+              unfolding t q by (rule k)
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
 theorem stock_suffices:
   assumes B: "B \<le> Tn"
   shows "need (rclr B pl) (comps Tn) (trips Tn) nc"
@@ -379,20 +425,51 @@ theorem stock_suffices:
 proof (rule need_srch)
   let ?S = "\<Sum>w\<leftarrow>wz. cnt (stp w)"
   have fin: "need (rfin B pl p v) t q c" for p v t q c by (simp add: rfin_def)
+  have m: "ccmp (2 * B) \<le> ccmp (2 * Tn)" "cmul (2 * B) \<le> cmul (2 * Tn)" using B by (simp_all add: ccmp_mono cmul_mono)
   show "?S \<le> comps Tn" by (simp add: comps_def)
   show "2 * ?S \<le> trips Tn" by (simp add: trips_def comps_def)
+  have t: "comps Tn - ?S = ccmp (2 * Tn)"
+    "trips Tn - 2 * ?S = 2 * ccmp (2 * Tn) + (Tn + cmul (2 * Tn)) + (if bit then Tn else 0)"
+    unfolding trips_def comps_def by simp_all
   show "need (rfill B pl p aa st su) (comps Tn - ?S) (trips Tn - 2 * ?S) nc" for p aa st su
-  proof (cases bit)
-    case False
-    have t: "comps Tn - ?S = 0" "trips Tn - 2 * ?S = Tn" unfolding comps_def trips_def using False by simp_all
-    show ?thesis unfolding rfill_def if_P[OF False] t by (rule need_prods) (use B fin in simp_all)
-  next
-    case True
-    then have nn: "\<not> \<not> bit" by blast
-    have t: "comps Tn - ?S = Tn" "trips Tn - 2 * ?S = 4 * Tn" unfolding comps_def trips_def using True by simp_all
-    have b: "\<exists>rest. need (if ce = [0] then rfin B pl p v else Fail) t q c" for ce v t q c by (simp add: fin)
-    show ?thesis unfolding rfill_def if_not_P[OF nn] t
-      by (intro need_gts need_coins need_prods) (use B fin in \<open>simp_all add: arg_def\<close>)
+    unfolding rfill_def t
+  proof (rule need_clamp)
+    show "ccmp (2 * B) \<le> ccmp (2 * Tn)" by (rule m)
+    show "2 * ccmp (2 * B) + (B + cmul (2 * B)) \<le> 2 * ccmp (2 * Tn) + (Tn + cmul (2 * Tn)) + (if bit then Tn else 0)"
+      using m B by linarith
+    fix x
+    let ?t = "ccmp (2 * Tn) - ccmp (2 * B)"
+    let ?q = "2 * ccmp (2 * Tn) + (Tn + cmul (2 * Tn)) + (if bit then Tn else 0) - (2 * ccmp (2 * B) + (B + cmul (2 * B)))"
+    show "need (if \<not> bit then rfin B pl p x else coins nc (\<lambda>co. prods (arg B st aa x) co (\<lambda>tm cv.
+        Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl]) (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p x else Fail)))) ?t ?q nc"
+    proof (cases bit)
+      case False
+      then show ?thesis by (simp add: fin)
+    next
+      case True
+      then have nn: "\<not> \<not> bit" by blast
+      have b: "B \<le> ?q" using True m B by simp
+      show ?thesis unfolding if_not_P[OF nn]
+      proof (rule need_coins)
+        show "need (prods (arg B st aa x) co (\<lambda>tm cv. Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl])
+            (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p x else Fail))) ?t ?q (nc - nc)" for co
+        proof (rule need_prods)
+          show "length (arg B st aa x) \<le> ?q" using b by (simp only: arg_def length_map length_upt diff_zero)
+          show "need (Opn (map (\<lambda>l. acc B (wts cv l) x su tm) [0..<nl]) (\<lambda>ce. if \<forall>y\<in>set ce. y = 0 then rfin B pl p x else Fail)) t q c" for tm cv t q c
+            unfolding need.simps
+          proof
+            show "need (if \<forall>y\<in>set vs. y = 0 then rfin B pl p x else Fail) t q c" for vs :: "'f list"
+            proof (cases "\<forall>y\<in>set vs. y = 0")
+              case True
+              show ?thesis unfolding if_P[OF True] by (rule fin)
+            next
+              case False
+              show ?thesis unfolding if_not_P[OF False] by simp
+            qed
+          qed
+        qed
+      qed simp
+    qed
   qed
 qed
 

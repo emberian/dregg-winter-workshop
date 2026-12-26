@@ -40,7 +40,7 @@
 //! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them
 //!   ([`trace_reset`] starts over).
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", any(not(target_arch = "wasm32"), feature = "wasm-threads")))]
 mod imp {
     use std::any::Any;
     use std::collections::HashMap;
@@ -833,7 +833,7 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(all(feature = "std", any(not(target_arch = "wasm32"), feature = "wasm-threads"))))]
 mod imp {
     /// Sequential fallback: one worker, the calling thread.
     pub fn threads() -> usize {
@@ -843,6 +843,14 @@ mod imp {
     /// There is no pool to ask for.
     pub fn configure(_threads: Option<usize>, _pin: bool) -> bool {
         false
+    }
+
+    #[cfg(feature = "std")]
+    pub fn trace_reset() {}
+
+    #[cfg(feature = "std")]
+    pub fn trace_summary() -> Option<alloc::string::String> {
+        None
     }
 
     /// Sequential fallback for `join`: run `a` then `b` on the calling thread.

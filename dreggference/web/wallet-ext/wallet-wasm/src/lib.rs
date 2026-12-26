@@ -209,6 +209,8 @@ choice! {
         BucketCursor { anchor: Hex<{ light::ANCHOR_BYTES }>, address: Hex<32> },
         SyncBuckets { batch: spend::BucketBatch, holdings: Vec<spend::Holding>, scope: Hex<32> },
         NoteScope { of: spend::Shielded, pins: intent::Pins },
+        /// Offsets into leaves, spent and records, and the last returned prefix digest.
+        SyncRecords { of: spend::Shielded, pins: intent::Pins, from: [usize; 3], prefix: Option<Hex<32>> },
         HoldingsWithScope { of: spend::Shielded, pins: intent::Pins },
         Holdings { of: spend::Shielded, pins: intent::Pins },
         /// A note for the holder of `address`.
@@ -223,6 +225,8 @@ choice! {
         Hold { blind: Hex<24> },
         /// How a credential stands in its issuer's list.
         Standing { credential: credentials::Credential, tree: credentials::Tree },
+        /// In input order, null for each credential that does not verify.
+        Standings { credentials: Vec<credentials::Credential>, tree: credentials::Tree },
         /// What a passkey of the site `rp` is asked with ([`open_prf`]). It takes no wallet.
         PrfSalt { rp: String },
         CheckPrfContext { rp: String, salt: Hex<32>, extension_origin: Option<String> },
@@ -307,6 +311,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::BucketCursor { anchor, address } => out(spend::bucket_cursor(&anchor, &address)),
         Call::SyncBuckets { batch, holdings, scope } => with_keys(|k| out(batch.checked_holdings(blob, holdings, &scope, k.notes())?)),
         Call::NoteScope { of, pins } => out(Hex(of.scope(&pins)?)),
+        Call::SyncRecords { of, pins, from, prefix } => with_keys(|k| out(of.sync_records(&pins, k.notes(), from, prefix)?)),
         Call::HoldingsWithScope { of, pins } => with_keys(|k| out(of.holdings_with_scope(&pins, k.notes())?)),
         Call::Holdings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
         Call::Pay { address, note, random } => out(notes::pay(&address.0, &note, &random.0)?),
@@ -315,6 +320,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Pieces { pieces } => with_keys(|k| out(pieces::held(k.notes(), &pieces))),
         Call::Hold { blind } => out(Hex(credentials::Credential::hold(&blind.0))),
         Call::Standing { credential, tree } => out(credential.standing(&tree)?),
+        Call::Standings { credentials, tree } => out(tree.standings(&credentials)),
         Call::CheckPrfContext { rp, salt, extension_origin } => {
             if salt.0 != keys::prf_salt(&rp)? { return Err("Unexpected PRF master salt.".into()); }
             use panzk_passkey::prf_custody::{check_extension_rp_id_hash, check_rp_id_hash};

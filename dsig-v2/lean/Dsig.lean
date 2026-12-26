@@ -195,6 +195,8 @@ import Dsig.Emit.MlDsa65ResidueSound
 import Dsig.Emit.MacLink
 import Dsig.Emit.MlDsa65Linked
 import Dsig.Emit.MlDsa65DovetailArith
+import Dsig.Emit.MlDsaDovetailBlind
+import Dsig.Emit.MlDsaDovetailZk
 import Dsig.Emit.MlDsaByteBridge
 import Dsig.Emit.MlDsa65ResidueBytes
 import Dsig.Emit.MlDsa.Kat

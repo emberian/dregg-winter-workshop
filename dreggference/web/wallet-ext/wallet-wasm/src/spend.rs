@@ -13,13 +13,13 @@
 //! Salts and addresses are drawn from the spend key and the request, so one request has one reading, and only this wallet can link
 //! them. What comes back is paid to new addresses of the wallet by records it can find again by scanning.
 
-use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
+use dreggference_wire::pool5::SparsePool5Tree;
 use dsig_binfield::BinZkProfile;
 use crate::engine::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
 use crate::engine::flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap};
 use dsig_field::keccak::digest50_framed as digest50;
 use zeroize::Zeroizing;
-use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use crate::engine::shielded_note::{
     CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
@@ -585,23 +585,16 @@ impl Shielded {
     }
 
     pub fn mine(&self, keys: &NoteKeys, scope: &[u8; 32]) -> Vec<Mine> {
-        let mut positions: HashMap<[u8; 32], usize> = HashMap::with_capacity(self.leaves.len());
-        for (i, l) in self.leaves.iter().enumerate() {
-            positions.entry(l.0).or_insert(i);
-        }
-        let spent: HashSet<[u8; 32]> = self.spent.iter().map(|s| s.0).collect();
-        // What a spend of a whole note leaves is a note of nothing.
-        let own = |owned: Owned| {
-            if owned.note.amount == 0 {
-                return None;
-            }
-            // Where the tree has it, whatever the record says.
-            let cm = owned.note.commitment();
-            let at = *positions.get(&cm)?;
-            let nullifier = keys.nullifier(&cm, at as u64, scope);
-            Some(Mine { owned, at: at as u32, nullifier, spent: spent.contains(&nullifier) })
-        };
-        keys.discovered(&self.records, self.asset.0).into_iter().filter_map(own).collect()
+        keys.discover(scope, Some(self.asset.0), &self.leaves, &self.spent, &self.records, [0; 3], None).expect("full history").1
+    }
+
+    /// Null requests a complete snapshot, e.g. after locking and reopening.
+    pub fn sync_records(&self, pins: &Pins, keys: &NoteKeys, from: [usize; 3], prefix: Option<Hex<32>>)
+        -> Result<Option<(Hex<32>, (Vec<Holding>, Hex<32>))>, String>
+    {
+        let scope = self.scope(pins)?;
+        Ok(keys.discover(&scope, Some(self.asset.0), &self.leaves, &self.spent, &self.records, from, prefix)
+            .map(|(digest, mine)| (digest, (self.show(mine), Hex(scope)))))
     }
 
     pub fn holdings(&self, pins: &Pins, keys: &NoteKeys) -> Result<Vec<Holding>, String> {
@@ -610,11 +603,14 @@ impl Shielded {
 
     pub fn holdings_with_scope(&self, pins: &Pins, keys: &NoteKeys) -> Result<(Vec<Holding>, Hex<32>), String> {
         let scope = self.scope(pins)?;
+        Ok((self.show(self.mine(keys, &scope)), Hex(scope)))
+    }
+
+    fn show(&self, mine: Vec<Mine>) -> Vec<Holding> {
         let of = |id: &[u8; 32]| [0, self.asset.0].into_iter().find(|a| note_asset(*a) == *id);
-        let mine = self.mine(keys, &scope).into_iter();
-        Ok((mine.filter_map(|m| Some(Holding {
+        mine.into_iter().filter_map(|m| Some(Holding {
             commitment: Hex(m.owned.note.commitment()), leaf_index: Num(m.at.into()), asset: Num(of(&m.owned.note.asset_id)?), amount: Num(m.owned.note.amount), spent: m.spent,
-        })).collect(), Hex(scope)))
+        })).collect()
     }
 
     /// The least single note of this wallet that has `amount` of `asset` and that `sets` take;
@@ -686,21 +682,7 @@ impl Shielded {
     }
 
     pub fn tree(&self) -> Option<Rc<SparsePool5Tree>> {
-        // A reorg, a shorter history, or another account with a different prefix starts a new tree.
-        thread_local! {
-            static PREFIX: RefCell<Option<(Vec<Hex<32>>, Rc<SparsePool5Tree>)>> = const { RefCell::new(None) };
-        }
-        PREFIX.with_borrow_mut(|cache| {
-            if !cache.as_ref().is_some_and(|(leaves, _)| self.leaves.starts_with(leaves)) {
-                *cache = Some((Vec::new(), Rc::new(SparsePool5Tree::new(POOL5_QUAD_DEPTH)?)));
-            }
-            let (leaves, tree) = cache.as_mut()?;
-            for leaf in &self.leaves[leaves.len()..] {
-                Rc::make_mut(tree).insert(leaf.0)?;
-                leaves.push(*leaf);
-            }
-            Some(Rc::clone(tree))
-        })
+        crate::notes::prefix_tree(&self.leaves, false)
     }
 
     fn about(&self, me: &[u8; 32]) -> [Effect; 2] {

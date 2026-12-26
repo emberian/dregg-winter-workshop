@@ -8,6 +8,7 @@ import { type Attempt, type Kind, type Method, type Permissions, allowed, readPe
 import type { Mine } from "./pieces.ts";
 import { type AuthorityRegistration, type SignedAssertion, checkAssertion } from "./passkey.ts";
 import type { Prove } from "./prover.ts";
+import type { Resume } from "./record-history.ts";
 import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
 import { SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
@@ -85,7 +86,8 @@ export type PageRequest =
   | { method: "holdsKey"; key: string; nonce: string }
   | { method: "madeOneTime" }
   | { method: "receive"; nonce: string }
-  | { method: "notes" | "syncedNotes"; of: ShieldedAccount }
+  | { method: "notes"; of: ShieldedAccount }
+  | { method: "syncedNotes"; of: ShieldedAccount; sync?: Resume }
   | { method: "claims"; of: Record<string, unknown> }
   | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
   | { method: "pieces"; pieces: readonly SeenPiece[] }
@@ -374,7 +376,7 @@ export class Wallet {
       case "syncedNotes":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
-        return r.method === "syncedNotes" ? this.holdings(r.of) : this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
+        return r.method === "syncedNotes" ? this.#synced(r.of, r.sync) : this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
       case "claims":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
@@ -655,23 +657,29 @@ export class Wallet {
   /** What it has of a market whose claims add up, among the notes that the market has. */
   async claims(of: Record<string, unknown>): Promise<Claim[]> { return this.core.call({ claimHoldings: { of, pins: await this.pins() } }); }
   #sync: Promise<unknown> = Promise.resolve();
-  holdings(of: ShieldedAccount): Promise<Holding[]> {
+  holdings(of: ShieldedAccount): Promise<Holding[]> { return this.#synced(of); }
+  #synced(of: ShieldedAccount): Promise<Holding[]>;
+  #synced(of: ShieldedAccount, sync: Resume | undefined): Promise<Holding[] | [string, Holding[]] | null>;
+  #synced(of: ShieldedAccount, sync?: Resume): Promise<Holding[] | [string, Holding[]] | null> {
     const run = this.#sync.then(async () => {
       const n = await this.network();
       if (!n) throw new Error("No network is pinned.");
       const pins = await this.pins();
-      const [holdings, scope] = this.core.call<[Holding[], string]>({ holdingsWithScope: { of, pins } });
+      const result = sync && this.core.call<[string, [Holding[], string]] | null>({ syncRecords: { of, pins, from: sync.from, prefix: sync.prefix } });
+      if (result === null) return null;
+      const [holdings, scope] = result?.[1] ?? this.core.call<[Holding[], string]>({ holdingsWithScope: { of, pins } });
+      const answer = (checked: Holding[]): Holding[] | [string, Holding[]] => result ? [result[0], checked] : checked;
       const address = of.account, anchor = n.anchor;
       const pool = anchor + "/" + address;
       const resume = await resumeBuckets(pool, this.core.call<string>({ bucketCursor: { anchor, address } }));
       const b = await new Node(n.sequencer).buckets(resume.from);
-      if (!b.account && !resume.hasHead && resume.memory === 0n && !holdings.length && !b.buckets.some(bucket => bucket.length)) return [];
+      if (!b.account && !resume.hasHead && resume.memory === 0n && !holdings.length && !b.buckets.some(bucket => bucket.length)) return answer([]);
       const opening = b.account?.escape.self;
       if (!opening || !b.account) throw new Error("The node did not open the shielded account.");
       const batch = { anchor, account: { address, opening, held: null }, first: b.first_epoch, ...verificationBuckets(resume, b), epoch: b.epoch, notes: b.notes_hex };
       const checked = this.core.call<Holding[]>({ syncBuckets: { batch, holdings, scope } }, unhex(b.account.package_hex));
       await rememberBuckets(pool, b);
-      return checked;
+      return answer(checked);
     });
     this.#sync = run.catch(() => {});
     return run;
@@ -702,8 +710,16 @@ export class Wallet {
     const all = await this.credentials();
     if (!all.length) return [];
     const tree = treeOf(await (await this.#node()).issuerList());
-    const standing = (credential: Credential) => { try { return this.core.call<Standing>({ standing: { credential, tree } }); } catch { return null; } };
-    return all.map(c => ({ issuer: c.issuer, schema: c.schema, standing: standing(c) }));
+    let standings: (Standing | null)[];
+    try {
+      standings = this.core.call({ standings: { credentials: all, tree } });
+    } catch {
+      // An older module, or one unreadable credential. Preserve the other entries.
+      standings = all.map(credential => {
+        try { return this.core.call<Standing>({ standing: { credential, tree } }); } catch { return null; }
+      });
+    }
+    return all.map((c, i) => ({ issuer: c.issuer, schema: c.schema, standing: standings[i] ?? null }));
   }
 
   /** Have the pinned network's demonstration issuer enroll `attrs`, under a blinding factor that is made here, and keep the credential. The issuer is told the attributes: it
