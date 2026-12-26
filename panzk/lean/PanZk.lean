@@ -579,3 +579,4 @@ import PanZk.Zkvm.ScoringDealer
 import PanZk.Zkvm.CanonicalMarkets
 import PanZk.Zkvm.FinancialNonGriefdomCapstone
 import PanZk.Zkvm.VenueFlowCrossing
+import PanZk.Zkvm.SolanaSquaredSystemExcellence
