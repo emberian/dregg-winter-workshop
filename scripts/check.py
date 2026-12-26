@@ -631,7 +631,7 @@ def wait_turn(v, req, lock):
                 room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if POOL else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
                 full = sum(1 for _, r in every.values() if r.get("began")) >= (MOST["critical"] if req["critical"] else MOST[kind])
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
-                if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 8:
+                if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 25:
                     why = "line"
                 if not why and req["left"]:
                     why = "nobody listens"
@@ -2098,6 +2098,7 @@ def trial():
     global CODE
     CODE = Path(__file__).resolve().parent
     os.environ["CHECK_TRIAL"] = "1"
+    serve_repo("")                                            # the trial's own views
     def ask_it(lane, files=(), **q):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as t:
@@ -2119,7 +2120,10 @@ def trial():
           ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", once)], filters=["merkle"], **test),
           ask_it("trial-c", [(d + "dcbor.rs", once + b"pub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test),
           ask_it("trial-d", [(d + "duplex.rs", once)], filters=["no_test_has_this_name"], **test)]
-    time.sleep(4)                                             # they are held in line for 8 s, and resumed in between
+    late = time.time() + 20                                   # each is held in line for 25 s, and resumed in between; at a load of 80 some were not there after four
+    while sum(1 for _, q in running() if "born" in q) < len(ps) and time.time() < late:
+        time.sleep(0.5)
+    time.sleep(2)
     os.utime(CODE / "check.py")
     with cf.ThreadPoolExecutor(len(ps)) as ex:
         outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
