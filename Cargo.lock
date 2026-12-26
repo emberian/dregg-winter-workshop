@@ -8451,6 +8451,7 @@ dependencies = [
  "toml",
  "ureq",
  "wallet-authority",
+ "zeroize",
 ]
 
 [[package]]

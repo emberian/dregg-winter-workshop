@@ -86,6 +86,8 @@ litesvm = { version = "0.18.3", optional = true }
 lean-c-link = { path = "../../../dsig-v2/crates/lean-c-link" }
 
 [dev-dependencies]
+# multi_node/names.rs includes the browser reader by path.
+zeroize = { workspace = true }
 dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof" }
 # A corrupt member's leaks (`blind_seq::Member::leak`).
 panzk-zkvm = { workspace = true, features = ["deterministic-testing"] }
