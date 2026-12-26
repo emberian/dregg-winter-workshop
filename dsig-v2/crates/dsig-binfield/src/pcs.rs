@@ -2128,11 +2128,18 @@ fn commit_by_parts(params: &BinPcsParams, mut table: Buf<GF2_64>, keep: bool) ->
     BinProverState { params: params.clone(), commitment, coeffs: table, code0: Buf::empty(), code_parts, tree0: Some(tree0), accel: None }
 }
 
+// At 29 variables a chain proof would keep 4 GiB of encoded parts through every
+// coprocessor. Keep its tree and coefficients and evaluate just the queried fibers.
+fn keep_cpu_code(params: &BinPcsParams) -> bool {
+    let bits = params.word_vars + params.log_inv_rate;
+    bits <= KEPT_CODE_BITS && !(params.uses_keccak_merkle() && bits == 29)
+}
+
 /// Whether a prover state of `params` keeps the coefficients and the code from the commitment to the opening
 /// ([`BinProverState::set_aside`]); where it does not, tables of the committed size do not fit beside each
 /// other in the memory the proof is meant to take.
 pub fn keeps_code(params: &BinPcsParams) -> bool {
-    params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS || ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some())
+    keep_cpu_code(params) || ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some())
 }
 
 /// [`commit`] of a table that is not needed after: where the code is made by parts, its buffer
@@ -2142,7 +2149,7 @@ pub fn commit_owned(params: &BinPcsParams, mut table: Buf<GF2_64>) -> (BinCommit
     let on_device = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_some());
     let code_vars = params.word_vars + params.log_inv_rate;
     if code_vars > WHOLE_CODE_BITS && !on_device {
-        let state = commit_by_parts(params, table, code_vars <= KEPT_CODE_BITS);
+        let state = commit_by_parts(params, table, keep_cpu_code(params));
         return (state.commitment.clone(), state);
     }
     let out = commit(params, crate::gf64::as_words(&table));
@@ -4684,6 +4691,9 @@ mod tests {
     /// opening is the kept code's, in both encodings. Other words restored are refused.
     #[test]
     fn a_code_made_by_parts_commits_and_opens_as_the_kept_one() {
+        let root = BinPcsParams::new_with_schedule(31, 4, vec![5, 4, 4, 3, 3], 6, BinTarget::Everyday80, 20).unwrap();
+        assert!(keeps_code(&root));
+        assert!(!keeps_code(&root.with_keccak_merkle()));
         let mut rng = SplitMix64::new(0xC05E7);
         for (bit_vars, rate, folds) in [(25usize, 1usize, vec![5usize, 3]), (24, 2, vec![4, 3])] {
             let m = bit_vars - 6;
@@ -4725,6 +4735,29 @@ mod tests {
                 assert!(verify(&params, &commitment, &claims, &forged, &mut BinTranscript::new(b"by-parts")).is_err());
             }
         }
+    }
+
+    #[test]
+    fn chain_fibers_match_kept_parts_byte_for_byte() {
+        let params = BinPcsParams::new_with_schedule(23, 4, vec![5, 3, 3], 6, BinTarget::Everyday80, 0).unwrap().with_keccak_merkle();
+        let mut rng = SplitMix64::new(1921);
+        let words: Vec<_> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
+        let point: Vec<BinExt192> = (0..params.bit_vars).map(|_| rand_e(&mut rng)).collect();
+        let claims = [(point.clone(), mle_eval_bits(&words, &point))];
+        let run = |keep| {
+            let table = arena::map(words.len(), 1 << 14, |i| GF2_64(words[i]));
+            let state = commit_by_parts(&params, table, keep);
+            assert_eq!(state.code_parts.len(), if keep { 2 } else { 0 });
+            let mut t = BinTranscript::new_evm(b"chain-parts");
+            let proof = open(&params, &state, &claims, &mut t).unwrap();
+            let mut v = BinTranscript::new_evm(b"chain-parts");
+            verify(&params, state.commitment(), &claims, &proof, &mut v).unwrap();
+            let draws = |t: &mut BinTranscript| [(); 4].map(|_| t.draw_word());
+            let next = draws(&mut t);
+            assert_eq!(draws(&mut v), next);
+            (state.commitment().root, proof.to_bytes(), next)
+        };
+        assert_eq!(run(false), run(true));
     }
 
     /// The last pass of a transform shows its hook whole units however the pass is split: here into
