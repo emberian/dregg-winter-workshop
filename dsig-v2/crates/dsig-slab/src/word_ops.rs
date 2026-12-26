@@ -5146,10 +5146,23 @@ impl<'a, E: MulField> WordAndCo<'a, E> {
 
     /// Fill `self.seg` inside `table_words` with `witness` words (zero-padded to `2^word_vars`).
     pub fn fill(&self, layout: &Layout, witness: &[u64], table_words: &mut [u64]) {
-        assert_eq!(witness.len(), self.system.word_count);
-        let seg_words = &mut table_words[layout.word_range(self.seg)];
-        seg_words[..witness.len()].copy_from_slice(witness);
-        seg_words[witness.len()..].fill(0);
+        self.fill_projected(layout, witness, &[], table_words);
+    }
+
+    /// Append the circuit's linear projections directly in the destination segment.
+    pub(crate) fn fill_projected(&self, layout: &Layout, witness: &[u64], projections: &[WordLin], table_words: &mut [u64]) {
+        let used = self.system.word_count;
+        assert_eq!(witness.len() + projections.len(), used);
+        let seg = &mut table_words[layout.word_range(self.seg)];
+        seg[..witness.len()].copy_from_slice(witness);
+        if !projections.is_empty() {
+            par::for_each_chunk_mut(&mut seg[witness.len()..used], 1 << 10, |off, out| {
+                for (dst, lin) in out.iter_mut().zip(&projections[off..]) {
+                    *dst = lin.eval(witness);
+                }
+            });
+        }
+        seg[used..].fill(0);
     }
 
     /// Global bit position in the spine table of bit `bit_idx in 0..64` of witness word `word_idx`.

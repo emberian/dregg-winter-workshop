@@ -814,46 +814,57 @@ impl SlabArxBlock {
         }
     }
 
-    /// The output port words' contents for the program's output values: each value whole in its
-    /// word (zero above `w` bits), or packed two a word.
-    fn output_words(&self, values: &[u64]) -> Vec<u64> {
-        if self.packed { values.chunks(2).map(|p| p[0] | (p[1] << 32)).collect() } else { values.to_vec() }
+    /// Read a port word directly from the program outputs, packing pairs for arx2.
+    fn output_word(&self, port: usize, value: impl Fn(usize) -> u64) -> u64 {
+        if self.packed { value(2 * port) | (value(2 * port + 1) << 32) } else { value(port) }
     }
 
-    /// Whether `instance`'s output port words carry the outputs its slot holds: the slot of
-    /// instance `at` of `co` in `table`, written by [`ArxCo::fill`] from its input words.
+    /// Whether the output ports carry the values written into the slot by `ArxCo::fill`.
     fn slot_holds(&self, words: &[u64], co: &ArxCo<'_>, layout: &Layout, table: &[u64], at: usize, instance: usize) -> bool {
-        let values: Vec<u64> = (0..self.program.outputs.len())
-            .map(|q| {
-                let bit = co.word_position(layout, at, co.output_word(q), 0);
-                (table[bit / 64] >> (bit % 64)) & self.mask()
-            })
-            .collect();
+        let value = |q| {
+            let bit = co.word_position(layout, at, co.output_word(q), 0);
+            (table[bit / 64] >> (bit % 64)) & self.mask()
+        };
         let mask = if self.packed { u64::MAX } else { self.mask() };
-        self.instances[instance].1.iter().zip(self.output_words(&values)).all(|(&o, v)| words[o] & mask == v)
+        self.instances[instance].1.iter().enumerate().all(|(port, &o)| words[o] & mask == self.output_word(port, value))
     }
 
-    /// Run `calls` on their input words and write their output words. No call reads or writes a
-    /// word another writes, so they run eight in lockstep, the eights across the pool.
+    /// Run `calls` on their input words. Keep one output vector per group and complete
+    /// all reads before writing any port, including when the last group is short.
     fn run_all(&self, words: &mut [u64], calls: &[usize]) {
         const LANES: usize = 8;
         let input: &[u64] = words;
-        let outs: Vec<Vec<Vec<u64>>> = par::map_range(calls.len().div_ceil(LANES), 4, |g| {
+        let ports = self.program.outputs.len() >> usize::from(self.packed);
+        let outs: Vec<Vec<u64>> = par::map_range(calls.len().div_ceil(LANES), 4, |g| {
             let part = &calls[g * LANES..((g + 1) * LANES).min(calls.len())];
+            let mut out = Vec::with_capacity(part.len() * ports);
             if part.len() < LANES / 2 {
-                return part.iter().map(|&i| self.output_words(&self.program.outputs_of(&self.inputs_of(input, i)))).collect();
+                for &i in part {
+                    let regs = self.program.eval(&self.inputs_of(input, i));
+                    out.extend((0..ports).map(|p| self.output_word(p, |q| regs[self.program.outputs[q]])));
+                }
+                return out;
             }
             let mut lanes = vec![[0u64; LANES]; self.program.inputs];
             for (l, &i) in part.iter().enumerate() {
-                lanes.iter_mut().zip(self.inputs_of(input, i)).for_each(|(x, v)| x[l] = v);
+                for (p, &word) in self.instances[i].0.iter().enumerate() {
+                    if self.packed {
+                        lanes[2 * p][l] = input[word] & 0xffff_ffff;
+                        lanes[2 * p + 1][l] = input[word] >> 32;
+                    } else {
+                        lanes[p][l] = input[word] & self.mask();
+                    }
+                }
             }
             let values = self.program.outputs_of_lanes(&lanes);
-            (0..part.len()).map(|l| self.output_words(&values.iter().map(|v| v[l]).collect::<Vec<_>>())).collect()
-        });
-        for (&i, outs) in calls.iter().zip(outs.iter().flatten()) {
-            for (&o, &v) in self.instances[i].1.iter().zip(outs) {
-                words[o] = v;
+            for l in 0..part.len() {
+                out.extend((0..ports).map(|p| self.output_word(p, |q| values[q][l])));
             }
+            out
+        });
+        let destinations = calls.iter().flat_map(|&i| &self.instances[i].1);
+        for (&o, &v) in destinations.zip(outs.iter().flatten()) {
+            words[o] = v;
         }
     }
 }
@@ -2081,6 +2092,7 @@ impl LoadedSlabCircuit {
         pure.then(|| self.system.unrolled())
     }
 
+    #[cfg(test)]
     fn extend(&self, witness: &[u64]) -> Vec<u64> {
         let mut ext = witness.to_vec();
         ext.extend(par::map_range(self.projections.len(), 1 << 10, |i| self.projections[i].eval(witness)));
@@ -2626,13 +2638,6 @@ impl LoadedSlabCircuit {
         Ok((data, None))
     }
 
-    /// The arena entries of `batch`'s table, row-major (`2^addr_bits * tuple_words` words).
-    fn shout_entries(&self, batch: &ShoutTableBatch, witness: &[u64]) -> Vec<u64> {
-        let table = &self.tables[batch.table];
-        let tw = table.tuple_words;
-        (0..(1usize << table.addr_bits) * tw).map(|i| table.entry(witness, i / tw, i % tw)).collect()
-    }
-
     /// Populate the segments of one instance other than its arx slots ([`fill_arx_slots`]) inside
     /// `data` (zero blinding halves) from a validated `num_words`-word witness; the multipliers'
     /// mask segments are drawn from `rng`.
@@ -2647,18 +2652,18 @@ impl LoadedSlabCircuit {
         rng: &mut XofRng,
         data: &mut [u64],
     ) {
-        let ext = self.extend(witness);
-        word_co.fill(layout, &ext, data);
+        word_co.fill_projected(layout, witness, &self.projections, data);
         for mul in mul_cos {
             mul.fill_mask(layout, data, rng);
         }
         for (batch, co) in self.shout_batches.iter().zip(shout_cos) {
             let table = &self.tables[batch.table];
             let seg = co.target.parts[0].seg;
-            let tw = table.tuple_words;
-            for (i, v) in self.shout_entries(batch, witness).into_iter().enumerate() {
-                let at = table.arena_bit(layout, seg, i / tw, i % tw) >> 6;
-                data[at] = v;
+            for row in 0..1usize << table.addr_bits {
+                for col in 0..table.tuple_words {
+                    let at = table.arena_bit(layout, seg, row, col) >> 6;
+                    data[at] = table.entry(witness, row, col);
+                }
             }
             co.fill_pointers(layout, data);
         }
