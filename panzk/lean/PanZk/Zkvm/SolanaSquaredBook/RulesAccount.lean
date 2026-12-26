@@ -27,7 +27,7 @@ theorem left_of {x c d : Word} (h : ((decide (x = 1#64) && decide (c = 0#64) && 
     (x = 1#64 ∧ c = 0#64 ∧ d = 0#64) ∨ ((x = 2#64 ∨ x = 3#64) ∧ c ≠ 0#64) := by
   simpa [and_assoc] using h
 
-variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+variable {budget : Option Nat} {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
   {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
 
 theorem solM_bwp {t one two three : W .u64} {e : W .mask} {b : Bool} (ht : t.id < n) (h1 : one.id < n) (h2 : two.id < n) (h3 : three.id < n)
@@ -90,7 +90,7 @@ theorem tokenM_bwp {m : DW} {zero three : W .u64} (hm : m.Lt n) (h0 : zero.id < 
 
 theorem mintedM_bwp {mint : W .mask} {rsib a : W .u64} {e r : DW} {b : Bool} (hm : mint.id < n) (hs : rsib.id < n) (ha : a.id < n) (he : e.Lt n)
     (hr : r.Lt n) (vm : V mint.id = maskOf b) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g true n es (mintedM mint rsib a e r) (fun _ n' _ => n ≤ n' ∧
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (mintedM mint rsib a e r) (fun _ n' _ => n ≤ n' ∧
       (b = true → V a.id = (e.v V).a ∧ ∃ r', Put H Q (slotOf (e.v V)) (e.v V) (e.v V) (r.v V) r')) := by
   have ka := he.a
   unfold mintedM
@@ -136,7 +136,7 @@ def Credited (H : Comp) (Q : Asked) (c : Cx) (k : DW) (n : Word) (acc' : Dg) (va
 set_option maxHeartbeats 1000000 in
 theorem creditM_bwp (hs : IsComp H Q sponge) {c : CW} {p zero one : W .u64} (hc : c.Lt n) (hp : p.id < n) (h0 : zero.id < n) (h1 : one.id < n)
     (v0 : V zero.id = 0#64) (v1 : V one.id = 1#64) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g true n es (creditM c p zero one) (fun o n' _ => n ≤ n' ∧
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (creditM c p zero one) (fun o n' _ => n ≤ n' ∧
       (o.1.Lt n' ∧ o.2.1.id < n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.id < n') ∧
       Credited H Q (c.cx V) o.1 (V o.2.1.id) (o.2.2.1.v V) (V o.2.2.2.id) V) := by
   have := hc.op

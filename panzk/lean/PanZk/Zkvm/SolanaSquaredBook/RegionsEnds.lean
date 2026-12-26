@@ -15,8 +15,8 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem halt_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) haltSrc := by
+theorem halt_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget haltSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold haltProg
   dsimp only [W.fromConsPtr, W.fromHashPtr]
@@ -51,20 +51,27 @@ theorem halt_region (hs : IsComp H Q sponge) :
       e10, e11, e12, Ac.after, w64_zero]
     rfl
 
-theorem entry_of {mem : Heap} {V : Nat → Word} {k : Nat} {c : CW} {pre inst : Dg} {ret : Word}
-    (next : Item H Q k mem (c.cx V) (c.ac V) ret) (op : V c.op.id = 0#64) (ac : c.ac V = ⟨Dg.zero, Dg.zero, Dg.zero, 0#64⟩)
+theorem entry_of {budget : Option Nat} {mem : Heap} {V : Nat → Word} {k : Nat} {c : CW} {pre inst : Dg} {ret : Word}
+    (next : ItemAt H Q budget k mem (c.cx V) (c.ac V) ret) (op : V c.op.id = 0#64) (ac : c.ac V = ⟨Dg.zero, Dg.zero, Dg.zero, 0#64⟩)
     (hi : c.inst.v V = inst) (h₁ : ChainIn H Q Dg.zero (accBlocks (c.cx V))) (h₂ : ChainIn H Q Dg.zero (topBlocks H (c.cx V)))
-    (e : chain H (topBlocks H (c.cx V)) = pre) : Entry H Q mem pre inst ret :=
-  ⟨k, c.cx V, op, hi, h₁, h₂, e, ac ▸ next⟩
+    (e : chain H (topBlocks H (c.cx V)) = pre) : EntryAt H Q (budget.map Nat.succ) mem pre inst ret :=
+  by
+    refine ⟨k, c.cx V, op, hi, h₁, h₂, e, ?_⟩
+    rw [ac] at next
+    cases budget with
+    | none => exact next
+    | some n =>
+      obtain ⟨x, r, ⟨rows, le, tape⟩, rest⟩ := next
+      exact ⟨x, r, ⟨rows, Nat.le_succ_of_le le, tape⟩, rest⟩
 
-theorem entry_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) entrySrc := by
-  apply regionSatisfiesContract_of_bwp
+theorem entry_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget entrySrc := by
+  apply regionAdvances_of_bwp
   intro mem a0 a1 cs hcs V es₁ _ _ hvc
   have hp : DW.v V (dwAt 2) = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
   have hi : DW.v V (dwAt 6) = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
   clear hvc hcs
-  show SemBWP mem sponge _ V _ true _ es₁ entryProg (fun r _ _ => Entry H Q mem (dgAt cs 0) (dgAt cs 4) (V r.id))
+  show SemBWP mem sponge _ V _ true _ es₁ entryProg (fun r _ _ => EntryAt H Q (budget.map Nat.succ) mem (dgAt cs 0) (dgAt cs 4) (V r.id))
   rw [← hp, ← hi]
   unfold entryProg
   dsimp only
@@ -90,6 +97,12 @@ theorem entry_region (hs : IsComp H Q sponge) :
   refine entry_of next h0 ?_ rfl h12.2 h13.2 (h13.1.symm.trans (h14 rfl))
   show (⟨DW.v V _, DW.v V _, DW.v V _, V zero.id⟩ : Ac) = _
   rw [dw0 h0, h0]
+
+theorem halt_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) haltSrc := halt_paid hs none
+
+theorem entry_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) entrySrc := entry_paid hs none
 
 #assert_std_axioms halt_region entry_region
 

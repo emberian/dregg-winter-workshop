@@ -413,13 +413,44 @@ structure Ac.In (a : Ac) (x : Left) : Prop where
 
 def Ac.words (a : Ac) : List Word := a.acts :: (a.claims.words ++ (a.deposits.words ++ a.exits.words))
 
+/-- Count the non-halt rows of the step tape, independently of the output accumulator.
+The row id of a `Run` is not a size bound. -/
+inductive Tape (H : Comp) (Q : Asked) : Nat → Nat → Cx → Left → Dg → Prop where
+  | halt (c : Cx) (idle : c.op = 0#64) (h₁ : ChainIn H Q Dg.zero (accBlocks c)) (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) :
+      Tape H Q 0 3 c {} (chain H (topBlocks H c))
+  | more {rows k k' : Nat} {c c' : Cx} {x y : Left} {r : Dg} (step : Step H Q k c x c') (rest : Tape H Q rows k' c' y r) :
+      Tape H Q (rows + 1) k c (x.add y) r
+
+/-- With a fuel budget, retain the counted tape. Without one, recover the original relational contract. -/
+def RunAt (budget : Option Nat) (k : Nat) (c : Cx) (x : Left) (r : Dg) : Prop :=
+  match budget with
+  | none => Run H Q k c x r
+  | some n => ∃ rows ≤ n, Tape H Q rows k c x r
+
+theorem RunAt.halt {H : Comp} {Q : Asked} {budget : Option Nat} (c : Cx) (idle : c.op = 0#64) (h₁ : ChainIn H Q Dg.zero (accBlocks c))
+    (h₂ : ChainIn H Q Dg.zero (topBlocks H c)) : RunAt H Q budget 3 c {} (chain H (topBlocks H c)) := by
+  cases budget with
+  | none => exact Run.halt c idle h₁ h₂
+  | some n => exact ⟨0, Nat.zero_le _, .halt c idle h₁ h₂⟩
+
+theorem RunAt.more {H : Comp} {Q : Asked} {budget : Option Nat} {k k' : Nat} {c c' : Cx} {x y : Left} {r : Dg}
+    (step : Step H Q k c x c') (rest : RunAt H Q budget k' c' y r) :
+    RunAt H Q (budget.map Nat.succ) k c (x.add y) r := by
+  cases budget with
+  | none => exact Run.more step rest
+  | some n =>
+    obtain ⟨rows, bound, tape⟩ := rest
+    exact ⟨rows + 1, Nat.succ_le_succ bound, .more step tape⟩
+
 /-- The contract of an item's region. -/
-def Item (k : Nat) (mem : Heap) (c : Cx) (a : Ac) (ret : Word) : Prop :=
-  ∃ (x : Left) (r : Dg), Run H Q k c x r ∧ a.In H Q x ∧ recAt mem (mem ret).1 = r ∧
+def ItemAt (budget : Option Nat) (k : Nat) (mem : Heap) (c : Cx) (a : Ac) (ret : Word) : Prop :=
+  ∃ (x : Left) (r : Dg), RunAt H Q budget k c x r ∧ a.In H Q x ∧ recAt mem (mem ret).1 = r ∧
     (List.range 13).map (spineWord mem (mem ret).2) = (a.after H x).words
 
-theorem Item.next {k k' : Nat} {mem : Heap} {c c' : Cx} {a a' : Ac} {x : Left} {ret : Word} (step : Step H Q k c x c')
-    (ha : a.In H Q x) (e : a' = a.after H x) (h : Item H Q k' mem c' a' ret) : Item H Q k mem c a ret := by
+abbrev Item := ItemAt H Q none
+
+theorem ItemAt.next {budget : Option Nat} {k k' : Nat} {mem : Heap} {c c' : Cx} {a a' : Ac} {x : Left} {ret : Word} (step : Step H Q k c x c')
+    (ha : a.In H Q x) (e : a' = a.after H x) (h : ItemAt H Q budget k' mem c' a' ret) : ItemAt H Q (budget.map Nat.succ) k mem c a ret := by
   obtain ⟨y, r, run, hin, hr, hw⟩ := h
   subst e
   refine ⟨x.add y, r, .more step run, ⟨ChainIn.append.2 ⟨ha.claims, hin.claims⟩, ?_, ?_⟩, hr, ?_⟩
@@ -1455,15 +1486,21 @@ def solanaSquaredStepBook : SemBook where
 def stepAbi : StateAbi := ⟨4, 13⟩
 
 /-- What the entry proves: a header opens `pre`, and a run from it ends in the returned root and digests. -/
-def Entry (mem : Heap) (pre inst : Dg) (ret : Word) : Prop :=
+def EntryAt (budget : Option Nat) (mem : Heap) (pre inst : Dg) (ret : Word) : Prop :=
   ∃ (k : Nat) (c : Cx), c.op = 0#64 ∧ c.inst = inst ∧ ChainIn H Q Dg.zero (accBlocks c) ∧ ChainIn H Q Dg.zero (topBlocks H c) ∧
-    chain H (topBlocks H c) = pre ∧ Item H Q k mem c ⟨Dg.zero, Dg.zero, Dg.zero, 0#64⟩ ret
+    chain H (topBlocks H c) = pre ∧ ItemAt H Q budget k mem c ⟨Dg.zero, Dg.zero, Dg.zero, 0#64⟩ ret
 
-def stepContracts : BookContracts solanaSquaredStepBook
-  | 0, mem, _, _, cs, ret => Entry H Q mem (dgAt cs 0) (dgAt cs 4) ret
+abbrev Entry := EntryAt H Q none
+
+def stepContractsAt (budget : Option Nat) : BookContracts solanaSquaredStepBook
+  | 0, mem, _, _, cs, ret => EntryAt H Q budget mem (dgAt cs 0) (dgAt cs 4) ret
   | 1, mem, _, n, cs, ret =>
       Climbs H Q (cs.getD 0 0#64).toNat n.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (mem ret).1) (recAt mem (mem ret).2)
   | 2, mem, _, n, cs, ret => SigLeft H Q n.toNat (dgAt cs 0) (dgAt cs 4) (cs.getD 8 0#64) (recAt mem ret)
-  | k + 3, mem, _, _, cs, ret => Item H Q (k + 3) mem (Cx.of cs) (Ac.of cs) ret
+  | k + 3, mem, _, _, cs, ret => ItemAt H Q budget (k + 3) mem (Cx.of cs) (Ac.of cs) ret
+
+abbrev stepContracts := stepContractsAt H Q none
+
+#assert_std_axioms RunAt.halt RunAt.more ItemAt.next
 
 end PanZk.Zkvm.SolanaSquared.Book

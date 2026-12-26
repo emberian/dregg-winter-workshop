@@ -15,8 +15,8 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem credit_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) creditSrc := by
+theorem credit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget creditSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold creditProg
   (try dsimp only)
@@ -39,8 +39,8 @@ theorem credit_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h34, ev]
   · simp only [CW.ac, h35, h36]; rfl
 
-theorem call_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) callSrc := by
+theorem call_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget callSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold callProg
   (try dsimp only)
@@ -78,8 +78,8 @@ theorem call_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h34, ev, h0, h1, h15, h12.1, h14.1]; rfl
   · simp only [CW.ac, h35, h36]; rfl
 
-theorem refund_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) refundSrc := by
+theorem refund_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget refundSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold refundProg
   (try dsimp only)
@@ -128,8 +128,8 @@ theorem refund_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h34]
   · simp only [CW.ac, h35, h36, h38]; rfl
 
-theorem bounce_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) bounceSrc := by
+theorem bounce_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget bounceSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold bounceProg
   (try dsimp only)
@@ -170,8 +170,8 @@ theorem bounce_region (hs : IsComp H Q sponge) :
   · simp only [CW.ac, h35, h36, h38, h45.1]; rfl
 
 set_option maxHeartbeats 1000000 in
-theorem arrive_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := by
+theorem arrive_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget arriveSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold arriveProg
   (try dsimp only)
@@ -225,6 +225,21 @@ theorem arrive_region (hs : IsComp H Q sponge) :
     (fun t => by rw [h10, t, h0]; rfl) h16 h27 h22.2 h24.2 h25 h21.2) ?_ ?_ ⟨trivial, h37, trivial⟩
   · simp only [CW.cx, h34, h26]
   · simp only [CW.ac, h35, h36]; rfl
+
+theorem credit_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) creditSrc := credit_paid hs none
+
+theorem call_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) callSrc := call_paid hs none
+
+theorem refund_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) refundSrc := refund_paid hs none
+
+theorem bounce_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) bounceSrc := bounce_paid hs none
+
+theorem arrive_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := arrive_paid hs none
 
 #assert_std_axioms credit_region call_region refund_region bounce_region arrive_region
 

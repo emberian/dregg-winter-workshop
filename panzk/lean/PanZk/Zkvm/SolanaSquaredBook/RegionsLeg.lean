@@ -16,8 +16,8 @@ set_option autoImplicit false
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
 set_option maxHeartbeats 1000000 in
-theorem leg_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) legSrc := by
+theorem leg_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget legSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold legProg
   dsimp only
@@ -67,7 +67,7 @@ theorem leg_region (hs : IsComp H Q sponge) :
   bfrag hashD_bwp hs (by dlt) (by dlt) with nm h31
   bstep signed h32
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
-  refine (signedM_bwp rfl rfl hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)).weaken ?_
+  refine (signedM_bwp (C := stepContractsAt H Q budget) rfl rfl hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) h0 (by decide)).weaken ?_
   intro _ _ _ _ ⟨_, says⟩
   bstep not h35
   refine bwp_withGuard_bind (by wlt) fun g₂ _ _ _ _ => ?_
@@ -111,6 +111,9 @@ theorem leg_region (hs : IsComp H Q sponge) :
   · by_cases w : (V y.2.id).getLsbD 0 = true
     · simp only [w, ite_true]; trivial
     · simp only [w, Bool.false_eq_true, ite_false]; exact ⟨(h36 (by simpa using w)).2, trivial⟩
+
+theorem leg_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) legSrc := leg_paid hs none
 
 #assert_std_axioms leg_region
 

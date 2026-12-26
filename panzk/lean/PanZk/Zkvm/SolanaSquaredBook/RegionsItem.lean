@@ -15,7 +15,8 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem tick_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tickSrc := by
+theorem tick_paid (budget : Option Nat) :
+    PaysRow H Q sponge budget tickSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold tickProg
   dsimp only
@@ -35,8 +36,8 @@ theorem tick_region : RegionSatisfiesContract solanaSquaredStepBook sponge (step
   · simp only [CW.cx, h3, h1]
   · simp only [CW.ac, h6, h1]; rfl
 
-theorem begin_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) beginSrc := by
+theorem begin_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget beginSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold beginProg
   dsimp only
@@ -61,8 +62,8 @@ theorem begin_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h0, h1, h6.1, h7.1]; rfl
   · simp only [CW.ac, Ac.after, w64_zero]; rfl
 
-theorem exit_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) exitSrc := by
+theorem exit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget exitSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold exitProg
   dsimp only
@@ -122,8 +123,8 @@ theorem exit_region (hs : IsComp H Q sponge) :
   · simp only [CW.cx, h9, h11, h14.1]
   · simp only [CW.ac, Ac.after, w64_zero, h16.1]; rfl
 
-theorem finish_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) finishSrc := by
+theorem finish_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget finishSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold finishProg
   dsimp only
@@ -194,8 +195,8 @@ theorem finish_region (hs : IsComp H Q sponge) :
       exact ⟨t, trivial⟩
     · simp only [show ¬ (cw.cx V).wr = 1#64 from w, ite_false]; trivial
 
-theorem deposit_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) depositSrc := by
+theorem deposit_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget depositSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold depositProg
   dsimp only
@@ -245,6 +246,20 @@ theorem deposit_region (hs : IsComp H Q sponge) :
     (by rw [e₁, e₂]; exact h11)) ?_ ?_ ⟨trivial, h18, trivial⟩
   · simp only [CW.cx, h14, h15]
   · simp only [CW.ac, h17, h19]; rfl
+
+theorem tick_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) tickSrc := tick_paid none
+
+theorem begin_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) beginSrc := begin_paid hs none
+
+theorem exit_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) exitSrc := exit_paid hs none
+
+theorem finish_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) finishSrc := finish_paid hs none
+
+theorem deposit_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) depositSrc := deposit_paid hs none
 
 #assert_std_axioms tick_region begin_region exit_region finish_region deposit_region
 

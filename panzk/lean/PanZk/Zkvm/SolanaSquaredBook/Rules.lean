@@ -285,15 +285,59 @@ theorem ac_of (V : Nat → Word) (c : CW) : Ac.of (c.wires.map fun w => V w.id) 
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
   {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
 
-theorem item_of_call {k : Nat} (h : 3 ≤ k) {a0 a1 : Word} {cs : List Word} {ret : Word} (c : stepContracts H Q k mem a0 a1 cs ret) :
-    Item H Q k mem (Cx.of cs) (Ac.of cs) ret := by
+/-- Child calls meet the input contract. A successful return meets the output contract,
+which can account for the row executed by this activation. -/
+def RegionAdvances (book : SemBook) (sponge : SpongeRel)
+    (Contracts Returns : BookContracts book) (src : SemSrc) : Prop :=
+  ∀ (mem : Heap) (a0 a1 fuelIn : BitVec 64) (cs : List (BitVec 64)) (rs : List Reply),
+    cs.length = src.ncarry →
+    (evalSrc src a0 a1 fuelIn cs rs).status = 0#64 →
+    (∀ qr ∈ (evalSrc src a0 a1 fuelIn cs rs).log, EnvLogOk mem sponge (ContractCallOk Contracts mem) qr) →
+    Returns src.regionId mem a0 a1 cs (evalSrc src a0 a1 fuelIn cs rs).ret
+
+/-- Discharge `RegionAdvances` for a `SemDsl` (`SemM.regionC`) region via `SemBWP` + `sem_bvcgen`! -/
+theorem regionAdvances_of_bwp {α : SemTy}
+    (book : SemBook) (sponge : SpongeRel) (Contracts Returns : BookContracts book)
+    (regionId : Nat) (name : String) (cost ncarry : Nat) (prog : SemM (W α))
+    (hbwp : ∀ (mem : Heap) (a0 a1 : BitVec 64) (cs : List (BitVec 64)),
+      cs.length = ncarry →
+      ∀ (V : Nat → BitVec 64) (es₁ : ESt),
+        V 0 = a0 →
+        V 1 = a1 →
+        (∀ i < ncarry, V (2 + i) = cs.getD i 0#64) →
+        SemBWP mem sponge (ContractCallOk Contracts mem) V ⟨2 + ncarry⟩ true (3 + ncarry) es₁
+          prog (fun retW _ _ => Returns regionId mem a0 a1 cs (V retW.id))) :
+    RegionAdvances book sponge Contracts Returns (SemM.regionC regionId name cost ncarry prog) := by
+  intro mem a0 a1 fuelIn cs rs hcs hstatus hlog
+  obtain ⟨hsrc, hnof, _, _⟩ := semRegionC_no_slots regionId name cost ncarry prog
+  let src := SemM.regionC regionId name cost ncarry prog
+  have hrid : src.regionId = regionId := by show (SemM.regionC ..).regionId = regionId; rw [hsrc]
+  have hnc : src.ncarry = ncarry := by show (SemM.regionC ..).ncarry = ncarry; rw [hsrc]
+  rw [hnc] at hcs
+  rw [hrid]
+  refine (SemM.evalSrcC_wp regionId name cost ncarry prog a0 a1 fuelIn cs hcs rs
+    (fun ret log =>
+      (∀ qr ∈ log, EnvLogOk mem sponge (ContractCallOk Contracts mem) qr) →
+      Returns regionId mem a0 a1 cs ret)
+    (fun V es₁ h0 h1 hvc _ => ⟨fun hlen₁ hgLt hgBit hAgF hStF hLogF =>
+      (hbwp mem a0 a1 cs hcs V es₁ h0 h1 hvc).hold hlen₁ hgLt hgBit hAgF hStF hLogF⟩)
+    hstatus).2 hlog
+
+abbrev PaysRow (H : Comp) (Q : Asked) (sponge : SpongeRel) (budget : Option Nat) :=
+  RegionAdvances solanaSquaredStepBook sponge (stepContractsAt H Q budget)
+    (stepContractsAt H Q (budget.map Nat.succ))
+
+variable {budget : Option Nat}
+
+theorem item_of_call {k : Nat} (h : 3 ≤ k) {a0 a1 : Word} {cs : List Word} {ret : Word} (c : stepContractsAt H Q budget k mem a0 a1 cs ret) :
+    ItemAt H Q budget k mem (Cx.of cs) (Ac.of cs) ret := by
   obtain ⟨j, rfl⟩ : ∃ j, k = j + 3 := ⟨k - 3, by omega⟩
   exact c
 
 /-- The call of the next item, whichever it is. -/
 theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g true n es (jumpM p c) (fun o _ _ =>
-      ∃ k, Item H Q k mem (c.cx V) (c.ac V) (V o.id)) := by
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (jumpM p c) (fun o _ _ =>
+      ∃ k, ItemAt H Q budget k mem (c.cx V) (c.ac V) (V o.id)) := by
   unfold jumpM
   bstep t h1
   bstep two h2
@@ -310,10 +354,10 @@ theorem jumpM_bwp {p : W .u64} {c : CW} (hp : p.id < n) (hc : c.Lt n) :
 /-- **An item's region meets its contract** when its program does on the wires `cw`. -/
 theorem item_region {k : Nat} (name : String) (prog : SemM (W .u64)) (three : 3 ≤ k)
     (h : ∀ (mem : Heap) (V : Nat → Word) (es : ESt),
-      SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V ⟨57⟩ true 58 es prog
-        (fun o _ _ => Item H Q k mem (cw.cx V) (cw.ac V) (V o.id))) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) (SemM.regionC k name 1 ncarry prog) := by
-  apply regionSatisfiesContract_of_bwp
+      SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V ⟨57⟩ true 58 es prog
+        (fun o _ _ => ItemAt H Q (budget.map Nat.succ) k mem (cw.cx V) (cw.ac V) (V o.id))) :
+    PaysRow H Q sponge budget (SemM.regionC k name 1 ncarry prog) := by
+  apply regionAdvances_of_bwp
   intro mem a0 a1 cs hcs V es₁ _ _ hvc
   refine (h mem V es₁).weaken fun o _ _ _ hi => ?_
   have e : cs = cw.wires.map fun w => V w.id := by
@@ -345,7 +389,7 @@ macro "bjump" k:ident h:ident : tactic => `(tactic| (
 
 theorem climbM_bwp {gVal : Bool} {sib idx : W .u64} {levels : Word} {v w : DW} (hs : sib.id < n) (hi : idx.id < n)
     (hv : v.Lt n) (hw : w.Lt n) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g gVal n es (climbM sib idx levels v w) (fun o n' _ => n ≤ n' ∧
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (climbM sib idx levels v w) (fun o n' _ => n ≤ n' ∧
       (o.1.Lt n' ∧ o.2.Lt n') ∧
       (gVal = true → Climbs H Q (V idx.id).toNat levels.toNat (v.v V) (w.v V) (o.1.v V) (o.2.v V))) := by
   obtain ⟨_, _, _, _⟩ := hv
@@ -376,7 +420,7 @@ theorem slot_shift (x : Word) : (x <<< 32 >>> 32).toNat = x.toNat % 2 ^ 32 := by
   omega
 
 theorem putM_bwp {sib : W .u64} {key v w r : DW} (hs : sib.id < n) (hk : key.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g true n es (putM sib key v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (putM sib key v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
       Put H Q (slotOf (key.v V)) (v.v V) (w.v V) (r.v V) (o.v V)) := by
   have ka := hk.a
   unfold putM
@@ -394,7 +438,7 @@ theorem putM_bwp {sib : W .u64} {key v w r : DW} (hs : sib.id < n) (hk : key.Lt 
   exact ⟨sibs, hl, by rw [e]; exact p₁, by rw [e]; exact p₂⟩
 
 theorem memberM_bwp {gVal : Bool} {sib : W .u64} {e r : DW} (hs : sib.id < n) (he : e.Lt n) (hr : r.Lt n) :
-    SemBWP mem sponge (ContractCallOk (stepContracts H Q) mem) V g gVal n es (memberM sib e r) (fun _ n' _ => n ≤ n' ∧
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (memberM sib e r) (fun _ n' _ => n ≤ n' ∧
       (gVal = true → ∃ r', Put H Q (slotOf (e.v V)) (e.v V) (e.v V) (r.v V) r')) := by
   have ka := he.a
   unfold memberM
@@ -411,10 +455,10 @@ theorem memberM_bwp {gVal : Bool} {sib : W .u64} {e r : DW} (hs : sib.id < n) (h
   have e' : slotOf (e.v V) = (V e.a.id <<< 32 >>> 32).toNat := (slot_shift _).symm
   exact ⟨_, sibs, hl, by rw [e']; exact p₁, by rw [e']; exact p₂⟩
 
-/-- `Item.next`, with the wires' values rewritten apart. -/
-theorem Item.next' {k k' : Nat} {c c' c₁ : Cx} {a a₁ : Ac} {x : Left} {ret : Word} (h : Item H Q k' mem c₁ a₁ ret)
-    (step : Step H Q k c x c') (ec : c₁ = c') (ea : a₁ = a.after H x) (ha : a.In H Q x) : Item H Q k mem c a ret := by
-  subst ec; exact Item.next H Q step ha ea h
+/-- `ItemAt.next`, with the wires' values rewritten apart. -/
+theorem ItemAt.next' {k k' : Nat} {c c' c₁ : Cx} {a a₁ : Ac} {x : Left} {ret : Word} (h : ItemAt H Q budget k' mem c₁ a₁ ret)
+    (step : Step H Q k c x c') (ec : c₁ = c') (ea : a₁ = a.after H x) (ha : a.In H Q x) : ItemAt H Q (budget.map Nat.succ) k mem c a ret := by
+  subst ec; exact ItemAt.next H Q step ha ea h
 
 theorem dw0 {zero : W .u64} (z : V zero.id = 0#64) : DW.v V ⟨zero, zero, zero, zero⟩ = Dg.zero := by simp only [DW.v, z]; rfl
 
@@ -428,6 +472,6 @@ theorem ne_of_mask {x : Word} {o : W .mask} (e : V o.id = maskOf (decide (x ≠ 
 theorem w64_one : w64 1 = 1#64 := rfl
 theorem w64_zero (x : Word) : x + w64 0 = x := BitVec.add_zero x
 
-#assert_std_axioms portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp putM_bwp memberM_bwp
+#assert_std_axioms regionAdvances_of_bwp ItemAt.next' portM_bwp flowM_bwp tagM_bwp readVk_bwp jumpM_bwp item_region climbM_bwp putM_bwp memberM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book

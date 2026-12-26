@@ -16,8 +16,8 @@ set_option autoImplicit false
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
 set_option maxHeartbeats 1000000 in
-theorem write_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) writeSrc := by
+theorem write_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget writeSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold writeProg
   (try dsimp only)
@@ -107,6 +107,9 @@ theorem write_region (hs : IsComp H Q sponge) :
     h51.2 h53.2 h54 h55.2 h59.2 h58.2 (fun t => h60 (by simp [t])) h57.2) ?_ ?_ ⟨trivial, trivial, trivial⟩
   · simp only [CW.cx, h1, h58.1, h57.1]; rfl
   · simp only [CW.ac, Ac.after, w64_zero]; rfl
+
+theorem write_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) writeSrc := write_paid hs none
 
 #assert_std_axioms write_region
 

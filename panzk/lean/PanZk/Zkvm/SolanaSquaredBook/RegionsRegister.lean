@@ -15,7 +15,8 @@ set_option autoImplicit false
 
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
-theorem register_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) registerSrc := by
+theorem register_paid (budget : Option Nat) :
+    PaysRow H Q sponge budget registerSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold registerProg
   dsimp only
@@ -39,6 +40,8 @@ theorem register_region : RegionSatisfiesContract solanaSquaredStepBook sponge (
   refine next.next' (.register (cw.cx V) (vk.v V) (reg.v V) h2 (ne_of_mask h6 h7) h8) ?_ ?_ ⟨trivial, trivial, trivial⟩
   · simp only [CW.cx]
   · simp only [CW.ac, h9, h1]; rfl
+
+theorem register_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) registerSrc := register_paid none
 
 #assert_std_axioms register_region
 

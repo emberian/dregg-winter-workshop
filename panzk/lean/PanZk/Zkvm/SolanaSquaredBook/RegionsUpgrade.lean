@@ -18,8 +18,8 @@ variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 -- To see that the statement is a proposition Lean would run the whole program first.
 attribute [local irreducible] upgradeProg in
 set_option maxHeartbeats 1000000 in
-theorem upgrade_region (hs : IsComp H Q sponge) :
-    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) upgradeSrc := by
+theorem upgrade_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
+    PaysRow H Q sponge budget upgradeSrc := by
   refine item_region _ _ (by decide) fun mem V es => ?_
   unfold upgradeProg
   (try dsimp only)
@@ -56,7 +56,7 @@ theorem upgrade_region (hs : IsComp H Q sponge) :
   bfrag putM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) with done h27
   bfrag chainM_bwp hs _ (by dlt) (by dall) with hd h28
   bfrag chainM_bwp hs _ (by dlt) (by dall) with fd h29
-  refine SemBWP.step (agreeM_bwp rfl rfl hs (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (dw0 h0) h0) ?_
+  refine SemBWP.step (agreeM_bwp (C := stepContractsAt H Q budget) rfl rfl hs (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (dw0 h0) h0) ?_
   intro c1 _ _ _ ⟨_, _, says, c1_⟩
   (try dsimp only)
   refine bwp_withGuard_bind (by wlt) fun g₁ _ _ _ _ => ?_
@@ -95,6 +95,10 @@ theorem upgrade_region (hs : IsComp H Q sponge) :
     by_cases w : V m.a.id = tagFloor
     · rw [show (m.v V).a = tagFloor from w, ite_eq_left rfl]; exact ⟨(h31 (by simp [w])).2, trivial⟩
     · rw [ite_eq_right (show ¬ (m.v V).a = tagFloor from w)]; trivial
+
+attribute [local irreducible] upgradeProg in
+theorem upgrade_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) upgradeSrc := upgrade_paid hs none
 
 #assert_std_axioms upgrade_region
 
