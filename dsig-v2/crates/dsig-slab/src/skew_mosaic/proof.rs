@@ -19,7 +19,7 @@
 //! * a live lane of step `i` has entry clock `first + i` and exit clock
 //!   `first + i + 1`, where `first` is the statement's entry clock, and
 //!   `order[i]` is that lane. So no two live lanes share a step, and the
-//!   clock cannot return to an earlier value;
+//!   clock cannot return to an earlier value or wrap;
 //! * the statement's entry tuple is the entry tuple of a live lane, and the
 //!   exit tuple of a live lane that continues is the entry tuple of a live
 //!   lane of the same or a later tier;
@@ -182,7 +182,7 @@ impl<'a> Plan<'a> {
             total += n;
         }
         let slots = total.max(2).next_power_of_two();
-        if total == 0 || steps > total as u64 || first.checked_add(slots as u64).is_none() {
+        if total == 0 || steps > total as u64 {
             return Err(Error::Capacity);
         }
         let width = (arity + 1).next_power_of_two();
@@ -191,11 +191,16 @@ impl<'a> Plan<'a> {
         let end = Table::new(&mut tables, 1, width);
         let stamps = Table::new(&mut tables, slots, stamp_width);
         let order = Table::new(&mut tables, slots, 1);
+        // Row `i` is the two clocks of step `i`. A step whose exit clock would
+        // wrap is no step: its row is zero, and a live lane's begins with 1.
         let seq = fixed(
             &mut tables,
             &mut public,
             3,
-            (0..slots as u64).map(|i| vec![1, first + i, first + i + 1]),
+            (0..slots as u64).map(|i| match first.checked_add(i + 1) {
+                Some(next) => vec![1, next - 1, next],
+                None => vec![0; 3],
+            }),
         );
         let control = fixed(
             &mut tables,
@@ -730,7 +735,6 @@ mod tests {
         assert_eq!(plan(&called, &shape, PLAIN), Some(Error::Tape));
         assert_eq!(plan(&statement([7, 40, 1], [9, 40, 3]), &shape, PLAIN), Some(Error::Clock));
         assert_eq!(plan(&statement([7, 40, 1], [9, 44, 3]), &shape, PLAIN), Some(Error::Capacity));
-        assert_eq!(plan(&statement([7, u64::MAX - 2, 1], [9, u64::MAX, 3]), &shape, PLAIN), Some(Error::Capacity));
         let absent = SkewShape { lanes: vec![1, 0, 2] };
         assert!(plan(&s, &absent, PLAIN).is_none());
         assert_eq!(plan(&s, &absent, SkewMode::Hiding(BinZkProfile::Everyday80)), Some(Error::Capacity));
@@ -786,6 +790,39 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_skips_is_refused() {
+        // The tuples chain and the clock only grows, which is a run for
+        // `prepare`. The last step's exit clock is two past its entry clock.
+        let (_, mut lanes) = run();
+        lanes[2].1[6] = 44;
+        let late = statement([7, 40, 1], [9, 44, 3]);
+        assert!(!accepts(&late, &[1, 2, 1], &lanes, |_, _| {}));
+    }
+
+    #[test]
+    fn the_last_clock_is_a_step_and_the_wrapped_one_is_not() {
+        let top = u64::MAX;
+        let s = statement([7, top - 2, 1], [9, top, 3]);
+        let lanes = [
+            (0, lane(true, [7, top - 2, 1], [8, top - 1, 2], 1)),
+            (2, lane(false, [8, top - 1, 2], [9, top, 3], 0)),
+        ];
+        assert!(accepts(&s, &[1, 1, 1], &lanes, |_, _| {}));
+        // One more step would end on clock zero. No statement has that as
+        // its exit, and a lane that takes the step has no row of the step
+        // table (nor the statement's exit tuple).
+        let wrapped = statement([7, top - 2, 1], [9, 0, 3]);
+        let room = SkewShape { lanes: vec![1, 1, 1] };
+        assert_eq!(Plan::new(&book(), &wrapped, &room, PLAIN).err(), Some(Error::Clock));
+        let more = [
+            lanes[0],
+            (1, lane(true, [8, top - 1, 2], [9, top, 3], 0)),
+            (2, lane(false, [9, top, 3], [9, 0, 3], 0)),
+        ];
+        assert!(!accepts(&s, &[1, 1, 1], &more, |_, _| {}));
+    }
+
+    #[test]
     fn two_live_lanes_of_one_step_are_refused() {
         // A lane of step 1 that nothing reaches and that continues into the
         // chain's last lane.
@@ -820,6 +857,14 @@ mod tests {
         let (s, mut lanes) = run();
         lanes[1].1[0] = 3;
         assert!(!accepts(&s, &[1, 1, 1], &lanes, |_, _| {}));
+        // An even word switches every lookup of its lane off, the stamp's
+        // too. It is still neither zero nor one beside an honest chain.
+        let (s, lanes) = run();
+        let mut tables = lanes.to_vec();
+        tables.push((1, [0; 16]));
+        assert!(accepts(&s, &[1, 2, 1], &tables, |_, _| {}));
+        tables[3].1[0] = 2;
+        assert!(!accepts(&s, &[1, 2, 1], &tables, |_, _| {}));
     }
 
     #[test]
