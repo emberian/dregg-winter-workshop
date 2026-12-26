@@ -125,7 +125,7 @@ function Guide(p: { at: string }) {
       <details open={open()} onToggle={e => setOpen(e.currentTarget.open)}>
         <summary>All guides</summary>
         <nav aria-label="Documentation">
-          <For each={PARTS}>{([part, names]) => <section><h2>{part}</h2>
+          <For each={PARTS}>{([part, names]) => <section><strong class="guide-group">{part}</strong>
             <ul><For each={names}>{name => <li>
               <a href={at(name)} aria-current={where().page?.name === name ? "page" : undefined}>{PAGES.find(x => x.name === name)!.title}</a>
               <Show when={where().page?.name === name && name !== "README"}>

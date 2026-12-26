@@ -9,7 +9,7 @@ import { type Home, type Settled, live } from "../explorer";
 import { Reference, Sent, When, seconds } from "./explorer/parts";
 
 /** Parts of the stake, in percent with one decimal. */
-const percent = (part: string, total: string) => BigInt(total) === 0n ? "Unavailable" : decimal(BigInt(part) * 1000n / BigInt(total), 1) + "%";
+export const percent = (part: string, total: string) => BigInt(total) === 0n ? "Unavailable" : decimal(BigInt(part) * 1000n / BigInt(total), 1) + "%";
 /** The network's tables have no names of producers, only their places in its list. */
 export const producer = (i: number | null) => i === null ? "a producer that this network does not list" : "Producer " + (i + 1);
 const listed = (of: readonly number[]) => of.map(i => i + 1).sort((a, b) => a - b).join(", ");

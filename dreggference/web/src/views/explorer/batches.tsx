@@ -6,6 +6,7 @@ import { type Home, type Row, between, explore, live } from "../../explorer";
 import { about, count, lasts, round, some, sol } from "../../format";
 import { Facts, Go, bad, doing } from "../../ui";
 import { onDevnet } from "../links";
+import { percent } from "../producers";
 import { Glance } from "./pace";
 import { Reference, Sent, When } from "./parts";
 
@@ -38,7 +39,7 @@ export function Batches(p: { chain: Chain }) {
           ["Ledger slot", chain.state()?.slot ? count(BigInt(chain.state()!.slot)) : "Unavailable"],
           ["Settlement", chain.status()?.settled_by === "proof" ? "Proof" : chain.status()?.settled_by === "committee" ? "Committee signatures" : "Unavailable"],
         ]} />
-        <Show when={chain.producers()?.final}>{f => <p>Batch {count(f().seq)} is final{f().signed && f().total ? ` with ${f().signed} of ${f().total} stake` : ""}.</p>}</Show>
+        <Show when={chain.producers()?.final}>{f => <p>Batch {count(f().seq)} is final{f().signed && f().total && BigInt(f().total!) > 0n ? ` with ${percent(f().signed!, f().total!)} of stake` : ""}.</p>}</Show>
         <Show when={h().settled}><p>Each settled batch averaged {sol(BigInt(h().totals.l1_fees) / BigInt(h().settled))} and {round(BigInt(h().totals.l1_units) / BigInt(h().settled))} compute units.</p></Show>
         <Show when={each(h())}>{e => <p>Each ledger transaction averaged {some(e().on, "Solana transaction")} and {sol(e().fees)} in fees.{onDevnet(chain) && " Totals include test payments."}</p>}</Show>
       </details>

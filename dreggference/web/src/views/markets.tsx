@@ -47,7 +47,6 @@ export function Markets(p: {
       case "book": return a.books.some(b => b.address === address);
       case "claims": return a.claims.some(c => c.of.address === address);
       case "hall": return a.hall.address === address;
-      case "store": return a.hall.market.goods.some((_, i) => a.hall.stores[i] === address);
       default: return false;
     }
   };
@@ -55,7 +54,7 @@ export function Markets(p: {
   const wallet = () => session.me()?.address;
   const [key] = createResource(wallet, async owner => ({ owner, address: await session.accountKey().catch(() => undefined) }));
   const here = () => key.latest?.owner === wallet() ? key.latest?.address : undefined;
-  const [goods] = createResource(() => (kind === "hall" || kind === "store") && ready() && m() && wallet() ? { owner: wallet(), batch: chain.state()?.batches } : undefined,
+  const [goods] = createResource(() => (kind === "hall") && ready() && m() && wallet() ? { owner: wallet(), batch: chain.state()?.batches } : undefined,
     async ({ owner }) => ({ owner, list: await session.ledger().goods().catch(() => undefined) }));
   const holdings = () => goods.latest?.owner === wallet() ? goods.latest?.list ?? [] : [];
   const funded = () => { const owner = here(); return !!owner && m()?.gives.to.includes(owner); };
@@ -85,9 +84,8 @@ export function Markets(p: {
           <Show when={!funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
         </section></Show>
         <Switch>
-          <Match when={kind === "hall" || kind === "store"}>
-            <HallView chain={chain} session={session} of={x()} ready={!!ready()} at={at}
-              store={kind === "store" ? x().hall.stores.indexOf(address) : undefined} />
+          <Match when={kind === "hall"}>
+            <HallView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "clmm"}>
             <PoolView chain={chain} session={session} of={x()} ready={!!ready()} at={at} />
@@ -109,12 +107,12 @@ export function Markets(p: {
 
 // --- The hall ---
 
-function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; store: number | undefined; at: string }) {
+function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; at: string }) {
   const hall = () => p.of.hall, goods = () => hall().market.goods, level = () => BigInt(hall().market.level);
-  const initial = p.store === undefined ? `0-${goods().length - 1}` : `${p.store}-${p.store}`;
+  const initial = `0-${goods().length - 1}`;
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal(initial), [lots, setLots] = createSignal("2"), [limit, setLimit] = createSignal("0.075");
   // A bundle is of neighbours in the list: with those, one price a good always exists.
-  const runs = () => p.store !== undefined ? [[p.store, p.store] as const] : goods().flatMap((_, a) => goods().slice(a).map((_, i) => [a, a + i] as const)).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
+  const runs = () => goods().flatMap((_, a) => goods().slice(a).map((_, i) => [a, a + i] as const)).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
   const basket = createMemo<[number, number]>(() => { const [a, b] = what().split("-").map(Number); return [a!, b!]; });
   const many = () => { const n = units(lots(), 0); return n && n <= BigInt(hall().market.most) ? n : undefined; };
   /** The limit as the hall takes it: a number of its levels. */
@@ -150,9 +148,8 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
     if (!l) throw new Error(`Prices go in steps of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`);
     return p.session.act(x => closed() ? x.sealedBasket(sell(), basket(), l, n) : x.basket(sell(), basket(), l, n, pays()));
   });
-  const includes = (o: HallOrder) => p.store === undefined || (o.basket[0] <= p.store && p.store <= o.basket[1]);
-  const matching = () => (hall().waiting.length ? hall().waiting : hall().quotes.map(q => ({ ...q, house: true }))).filter(includes);
-  const mine = () => hall().ended.filter(d => d.owner === p.session.me()?.publicKey), waits = () => hall().waiting.filter(d => includes(d) && d.owner === p.session.me()?.publicKey);
+  const matching = () => (hall().waiting.length ? hall().waiting : hall().quotes.map(q => ({ ...q, house: true })));
+  const mine = () => hall().ended.filter(d => d.owner === p.session.me()?.publicKey), waits = () => hall().waiting.filter(d => d.owner === p.session.me()?.publicKey);
   const take = doing(() => p.session.act(x => x.collect()));
   const left = () => Math.max(0, Number(hall().closes) - Number(p.of.slot));
   const say = () => {
@@ -176,14 +173,10 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
         </Show>
       </Panel>
     </Show>
-    <Panel title={p.store === undefined ? "Place an order" : "Trade " + goods()[p.store]!.name}
-      note={p.store === undefined ? "Buy or sell goods together. Each good clears at one price across all bundles in the batch."
-        : <>Order this good individually or <a href={"#/markets/hall/" + base58(hall().address)}>trade bundles in the hall</a>.</>}>
+    <Panel title="Place an order" note="Buy or sell goods together. Each good clears at one price across all bundles in the batch.">
       <div class="form">
         <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
-        <Show when={p.store === undefined}>
-          <Choice name="Goods to trade" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
-        </Show>
+        <Choice name="Goods to trade" of={runs().map(r => [r.join("-"), bundle(hall(), r)] as const)} value={what()} set={setWhat} />
         <div class="pair"><Field name={basket()[0] === basket()[1] ? "How many" : "How many bundles"} value={lots()} set={setLots} numeric />
           <Field name={sell() ? "Minimum price each" : "Maximum price each"} unit="SOL" value={limit()} set={setLimit} numeric /></div>
         <Show when={canSeal() || shut()}><Choice name="Who can read it" of={[["shut", "Slot-encrypted until close"], ["open", "Public"]]} value={shut() ? "shut" : "open"} set={v => setShut(v === "shut")} /></Show>
@@ -193,7 +186,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
         <Show when={!shut()}><p class="fine">Your order and account are public. <Show when={pays()}>Others cannot see which <a href="#/you/notes">private note</a> paid.</Show></p></Show>
         <p class="quote" role="status">{say()}</p>
         <Show when={localHallQuote()}>{q => <>
-          <Show when={p.store === undefined}><details class="chapter">
+          <details class="chapter">
             <summary>Compare bundle prices</summary>
             <p class="fine">Estimates use the current orders and your selection. Choose a bundle to recalculate.</p>
             <div class="scroll">
@@ -208,7 +201,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
                 </For></tbody>
               </table>
             </div>
-          </details></Show>
+          </details>
           <details>
             <summary>Check the estimated prices</summary>
               <Facts of={[
@@ -254,7 +247,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
       </div>
     </Panel>
     <div class="stack">
-      <Show when={p.store === undefined && mine().length}><Panel title="Collect from this hall">
+      <Show when={mine().length}><Panel title="Collect from this hall">
         <ul class="log"><For each={mine()}>{d => <li><strong>{d.takes.map(t => t.asset === "0" ? sol(t.amount) : `${t.amount} ${goods().find(g => g.asset === t.asset)?.name ?? t.asset}`).join(", ") || "Nothing"}</strong><span>batch {d.batch}</span></li>}</For></ul>
         <Go of={take} name="Collect all" />
       </Panel></Show>
@@ -265,12 +258,18 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
           <Orders hall={hall()} of={matching()} me={p.session.me()?.publicKey} />
         </Show>
       </Panel>
+      <Panel title="Store accounts">
+        <Facts of={goods().map((g, i) => {
+          const address = hall().stores[i];
+          return [g.name, address ? <a class="who" href={"#/network/account/" + base58(address)}>{short(base58(address))}</a> : "Unavailable"];
+        })} />
+      </Panel>
     </div>
-    <Show when={p.store === undefined}><Panel title="Clearing results" class="full">
+    <Panel title="Clearing results" class="full">
       <Show when={hall().resolved.length} fallback={<p class="empty">No batch of the hall has been cleared yet. Place the first order.</p>}>
         <For each={hall().resolved}>{(r, i) => <Outcome hall={hall()} of={r} open={p.at ? p.at === "batch/" + r.batch || p.at === r.batch : i() === 0} me={p.session.me()?.publicKey} />}</For>
       </Show>
-    </Panel></Show>
+    </Panel>
   </div>;
 }
 

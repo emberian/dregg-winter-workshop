@@ -3,7 +3,7 @@ import { For, Match, Show, Switch, createEffect, createSignal, lazy, on } from "
 import { render } from "solid-js/web";
 import { address32 } from "../wallet-ext/src/wire";
 import { type Chain, PLACE, createChain } from "./chain";
-import { count, short, sol } from "./format";
+import { base58, count, short, sol } from "./format";
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
@@ -100,7 +100,7 @@ function Overview(p: Context) {
           <Show when={dir.read()} fallback={<p class="empty">Loading…</p>}>
             <ul class="index-list">
               <For each={rows()}>{r => <li>
-                <a href={"#/" + place + "/" + r.kind}>{KINDS[r.kind].many}</a>
+                <a href={r.entries.length === 1 ? objectHref(r.entries[0]!) : "#/" + place + "/" + r.kind}>{KINDS[r.kind].many}</a>
                 <span>{count(r.entries.length)}</span>
               </li>}</For>
               <Show when={place === "apps"}><AppLinks chain={chain} /></Show>
@@ -139,7 +139,8 @@ function Actions(p: Context & { item: Thing; at: string }) {
   switch (item.kind) {
     case "agent": return <Agents chain={chain} session={session} at={item.address} embedded />;
     case "contract": case "identity": return <Optimize chain={chain} session={session} at={item.address} embedded />;
-    case "directory": return <ul class="index-list"><AppLinks chain={chain} /></ul>;
+    case "directory": return <nav class="actions"><Show when={chain.runs().names}><a href="#/apps/names">Look up or take a name</a></Show><Show when={chain.runs().studio}><a href="#/apps/studio">Browse or mint pieces</a></Show></nav>;
+    case "store": return <a href={"#/markets/hall/" + base58(item.hall)}>View orders in the bundle hall</a>;
     case "child": return <Layers chain={chain} />;
     default: return <TradeCash chain={chain} session={session} kind={item.kind} address={item.address} at={p.at} />;
   }
@@ -162,7 +163,7 @@ function App() {
   // Resolve generic account references to the same URL as the venue list.
   createEffect(() => {
     const t = lookup();
-    if (t && account()) {
+    if (t && account() && KINDS[t.kind].place !== "network") {
       history.replaceState(null, "", objectHref(t));
       setRoute(read());
     }

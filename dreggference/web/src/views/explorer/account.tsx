@@ -44,7 +44,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
     <nav class="crumbs" aria-label="Back to list">
       <Show when={item()} fallback={<a href="#/network/accounts">Accounts</a>}>{t => <>
         <a href={"#/" + KINDS[t().kind].place}>{PLACES[KINDS[t().kind].place]}</a>
-        <Show when={KINDS[t().kind].many !== label(t())}><a href={"#/" + KINDS[t().kind].place + "/" + t().kind}>{KINDS[t().kind].many}</a></Show>
+        <Show when={KINDS[t().kind].many !== label(t())}><a href={KINDS[t().kind].place === "network" ? "#/network/accounts/" + t().kind : "#/" + KINDS[t().kind].place + "/" + t().kind}>{KINDS[t().kind].many}</a></Show>
       </>}</Show>
     </nav>
     <h1>{item() ? label(item()!) : "Account"}</h1>
