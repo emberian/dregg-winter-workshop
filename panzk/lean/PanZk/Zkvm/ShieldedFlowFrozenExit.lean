@@ -5,6 +5,7 @@ import PanZk.Pool.FlowKeeperSettle
 /-!
 # Orders of a flow curve, and a vault that is frozen
 
+Here every order is paid in the batch that clears it. The account has no deferred escrows.
 An order of a flow curve is a spend its owner proved: of a note of the account into an *escrow note*, whose tag names the order, and change. The leg
 that clears a batch (`Op::Flow`) spends the source notes and pays each escrow by two notes without a tag, in one step. The escrow's commitment is a
 word of that leg, and no note of the tree (`FlowPub.made`). So when a vault is frozen an order is in one of two states, and none is between them:
@@ -97,6 +98,93 @@ structure FlowShown (d : Nat) (token : Asset) (venue scope : List Word) (bind : 
   settle : ∀ r ∈ f.runs, ∃ key kept w, settleKey r.size = some (key, kept) ∧
     key.Sat (FlowKeeperSettle.publics (marketOf venue token) f.clear ⟨r.into, r.out⟩ r.slots) w
   pool : AtPrice f.clear f.into f.out f.lam f.tok
+
+/-- The net leg for a batch paid in full. As in `flow_ask` and `FlowPaid::moves`, an
+even batch has no pool payment. Otherwise the pool must pay at least the quote. -/
+def poolMoves (c : Clear) (into out : Nat) (paid : Option Nat) : Option (Int × Int) :=
+  match paid with
+  | none => if into = out then some (0, 0) else none
+  | some n =>
+    if out < into ∧ (into - out) * c.size.toNat ≤ n then
+      some (-((into - out) * c.price.toNat : Nat), n)
+    else if into < out ∧ (out - into) * c.price.toNat ≤ n then
+      some (n, -((out - into) * c.size.toNat : Nat))
+    else none
+
+theorem atPrice_of_moves {c : Clear} {into out : Nat} {paid : Option Nat} {lam tok : Int}
+    (h : poolMoves c into out paid = some (lam, tok)) : AtPrice c into out lam tok := by
+  cases paid with
+  | none =>
+    simp only [poolMoves] at h
+    split at h
+    · rename_i he
+      cases h
+      exact .inl ⟨he, rfl, rfl⟩
+    · contradiction
+  | some n =>
+    simp only [poolMoves] at h
+    split at h
+    · rename_i he
+      cases h
+      refine .inr (.inl ⟨he.1, ?_, ?_⟩)
+      · have e := Nat.add_mul (into - out) out c.price.toNat
+        rw [Nat.sub_add_cancel (Nat.le_of_lt he.1)] at e
+        omega
+      · have e := Nat.add_mul (into - out) out c.size.toNat
+        rw [Nat.sub_add_cancel (Nat.le_of_lt he.1)] at e
+        omega
+    · split at h
+      · rename_i he
+        cases h
+        refine .inr (.inr ⟨he.1, ?_, ?_⟩)
+        · have e := Nat.add_mul (out - into) into c.size.toNat
+          rw [Nat.sub_add_cancel (Nat.le_of_lt he.1)] at e
+          omega
+        · have e := Nat.add_mul (out - into) into c.price.toNat
+          rw [Nat.sub_add_cancel (Nat.le_of_lt he.1)] at e
+          omega
+      · contradiction
+
+#tooth tooth_pool_underpays : ∀ (c : Clear) (into out n : Nat),
+    out < into → n < (into - out) * c.size.toNat → poolMoves c into out (some n) = none := by
+  intro c into out n hi low
+  simp [poolMoves, Nat.not_le_of_lt low, Nat.not_lt_of_ge (Nat.le_of_lt hi)]
+
+/-- Check the two lists separately before zipping them. A short list of payouts
+would otherwise silently drop the last escrow from the settlement statement. -/
+def FlowRun.checkLayout (r : FlowRun) : Bool :=
+  decide (r.notes.length = r.spends.length ∧ r.spends.length ≤ r.size) &&
+  r.spends.all (fun x => decide (x.anchor.length = 4 ∧ x.nf₀.length = 4 ∧ x.nf₁.length = 4 ∧
+    x.intent.length = 4 ∧ x.keep₀.length = 4 ∧ x.keep₁.length = 4)) &&
+  r.notes.all (fun y => decide (y.1.length = 4 ∧ y.2.length = 4))
+
+/-- Turn full spend and settlement traces into the receiver's statement. The
+settlement circuit runs before linear elimination. Its projection onto the
+emitted key uses the compiler's kept indices for this run's exact capacity. -/
+theorem flowShown_of_traces {token : Asset} (venue account : Vector Word 4) (bind : SpendPub → Vector Word 4)
+    {f : FlowPub} {paid : Option Nat} (moves : poolMoves f.clear f.into f.out paid = some (f.lam, f.tok))
+    (layout : f.runs.all FlowRun.checkLayout = true)
+    (emitted : ∀ r ∈ f.runs, (settleKey r.size).isSome = true)
+    (spends : SpendPub → Nat → Word) (settles : FlowRun → Nat → Word)
+    (hs : ∀ x ∈ f.spends, (pool5SpendCircuit d).Sat (x.words account.toList (bind x).toList) (spends x))
+    (ht : ∀ r ∈ f.runs, (FlowKeeperSettle.settleCircuit r.size).Sat
+      (FlowKeeperSettle.publics (marketOf venue.toList token) f.clear ⟨r.into, r.out⟩ r.slots) (settles r)) :
+    FlowShown d token venue.toList account.toList (fun x => (bind x).toList) f := by
+  simp only [List.all_eq_true, FlowRun.checkLayout, Bool.and_eq_true, decide_eq_true_eq] at layout
+  refine ⟨⟨by simp, by simp, by intro x; simp⟩, fun r hr => (layout r hr).1.1,
+    fun r hr => ⟨?_, (layout r hr).2⟩, ?_, ?_, atPrice_of_moves moves⟩
+  · intro x hx
+    obtain ⟨a, b, c, e, g, h⟩ := (layout r hr).1.2 x hx
+    exact ⟨a, b, c, e, g, h⟩
+  · intro r hr x hx
+    exact ⟨spends x, hs x (List.mem_flatMap.mpr ⟨r, hr, hx⟩)⟩
+  · intro r hr
+    obtain ⟨⟨k, kept⟩, hk⟩ := Option.isSome_iff_exists.mp (emitted r hr)
+    exact ⟨k, kept, _, hk, FlowKeeperSettle.settleKey_complete hk (ht r hr)⟩
+
+#tooth tooth_missing_payout : ∀ (r : FlowRun), r.notes.length < r.spends.length → r.checkLayout = false := by
+  intro r h
+  simp [FlowRun.checkLayout, Nat.ne_of_lt h]
 
 /-! ## Orders as notes -/
 
@@ -224,6 +312,64 @@ def RunOpened (m : Market) (c : Clear) (r : FlowRun) (z : List (SpendOpen d scop
 /-- What those traces hashed. -/
 def RunHashed (Q : Asked) (m : Market) (c : Clear) (z : List (SpendOpen d scope) × List (Option Order)) : Prop :=
   (∀ o ∈ z.1, o.Hashed Q) ∧ SettleHashed Q m c z.2
+
+/-! ## A finite record of the hash queries used below -/
+
+open PanZk.Pool.PoolSpend (SpongeQuery)
+open PanZk.Pool.Pool5Spend (pk5Tag own5Tag pkPrf5)
+
+def spendQueries (o : SpendOpen d scope) : List SpongeQuery :=
+  [(pk5Tag, o.in₀.opened.skSpend), (own5Tag, pkPrf5 o.in₀.opened.skSpend ++ o.in₀.opened.guardRoot),
+   (note5Tag, o.in₀.note.block), (pk5Tag, o.in₁.opened.skSpend),
+   (own5Tag, pkPrf5 o.in₁.opened.skSpend ++ o.in₁.opened.guardRoot), (note5Tag, o.in₁.note.block),
+   (note5Tag, o.intent.block), (note5Tag, o.keep₀.block), (note5Tag, o.keep₁.block)]
+
+/-- Include each live order's escrow and both payouts, computed directly
+from the clearing rule. A padding slot has no order. -/
+def settlementQueries (m : Market) (c : Clear) (l : List (Option Order)) : List SpongeQuery :=
+  l.flatMap fun
+    | none => []
+    | some o =>
+      [(note5Tag, (escrowNote m o).block),
+       (note5Tag, (moneyNote m o (BitVec.ofNat 64 (o.mint c).1)).block),
+       (note5Tag, (goodsNote m o (BitVec.ofNat 64 (o.mint c).2)).block)]
+
+def runQueries (m : Market) (c : Clear) (z : List (SpendOpen d scope) × List (Option Order)) : List SpongeQuery :=
+  z.1.flatMap spendQueries ++ settlementQueries m c z.2
+
+theorem settleHashed_of_queries {Q : Asked} {m : Market} {c : Clear} {l : List (Option Order)}
+    (h : ∀ q ∈ settlementQueries m c l, Q q.1 q.2) : SettleHashed Q m c l := by
+  intro o ho
+  refine ⟨h (_, _) (List.mem_flatMap.mpr ⟨some o, ho, List.mem_cons_self⟩), ?_⟩
+  intro p hp ok n hn
+  subst o
+  have a : p.money = BitVec.ofNat 64 (p.order.mint c).1 := by
+    rw [← ok.money, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have b : p.goods = BitVec.ofNat 64 (p.order.mint c).2 := by
+    rw [← ok.goods, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  simp only [Paid.notes, List.mem_cons, List.not_mem_nil, or_false] at hn
+  refine h (note5Tag, n.block) (List.mem_flatMap.mpr ⟨some p.order, ho, ?_⟩)
+  rcases hn with rfl | rfl
+  · rw [a]
+    exact List.mem_cons_of_mem _ List.mem_cons_self
+  · rw [b]
+    exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)
+
+theorem runHashed_of_queries {Q : Asked} {m : Market} {c : Clear}
+    {z : List (SpendOpen d scope) × List (Option Order)}
+    (h : ∀ q ∈ runQueries m c z, Q q.1 q.2) : RunHashed Q m c z := by
+  refine ⟨?_, settleHashed_of_queries (fun q hq => h q (List.mem_append_right _ hq))⟩
+  intro o ho
+  have seen : ∀ q ∈ spendQueries o, Q q.1 q.2 :=
+    fun q hq => h q (List.mem_append_left _ (List.mem_flatMap.mpr ⟨o, ho, hq⟩))
+  simp only [spendQueries, List.forall_mem_cons] at seen
+  obtain ⟨a, b, c, e, f, g, i, j, k, _⟩ := seen
+  exact ⟨⟨a, b, c⟩, ⟨e, f, g⟩, i, j, k⟩
+
+#tooth tooth_unrecorded_escrow : ∀ {Q : Asked} {m : Market} {c : Clear} {o : Order} {l : List (Option Order)},
+    some o ∈ l → ¬ Q note5Tag (escrowNote m o).block → ¬ SettleHashed Q m c l := by
+  intro Q m c o l ho absent covered
+  exact absent (covered o ho).1
 
 /-- The notes that some runs pay, with the grains they were given, are their escrows and the grains that were taken of them. -/
 theorem runs_add_up {Q : Asked} {m : Market} (hm : m.Shaped) {c : Clear} : ∀ {rs : List FlowRun} {zs : List (List (SpendOpen d scope) × List (Option Order))},
@@ -410,6 +556,19 @@ theorem flow_is_an_act (hd : 2 * d < 64) {token : Asset} (ne : token ≠ native)
       · exact ⟨so.1, (hqo o mo).keep₀⟩
       · exact ⟨so.2, (hqo o mo).keep₁⟩
 
+/-- The cleared batch supplies its own finite hash record. Any collision
+alternative is confined to the opened spends, escrows and payouts. -/
+theorem flow_is_an_act_on_record (hd : 2 * d < 64) {token : Asset} (ne : token ≠ native)
+    {venue : List Word} {bind : SpendPub → List Word} {f : FlowPub}
+    (h : FlowShown d token venue scope bind f) : ∃ zs : List (List (SpendOpen d scope) × List (Option Order)),
+      Each (RunOpened (marketOf venue token) f.clear) f.runs zs ∧
+      let Q : Asked := fun tag block => (tag, block) ∈ zs.flatMap (runQueries (marketOf venue token) f.clear)
+      (∃ t : Act d scope, IsFlow (marketOf venue token) (pairOf token) f (zs.flatMap (·.1)) t ∧ t.Hashed Q) ∨ Collide Q := by
+  obtain ⟨zs, hz, act⟩ := flow_is_an_act hd ne h
+  refine ⟨zs, hz, act _ ?_⟩
+  intro z hmem
+  exact runHashed_of_queries (fun q hq => List.mem_flatMap.mpr ⟨z, hmem, hq⟩)
+
 /-- **What the port covered before a cleared batch it covers after it**, in every asset. So whenever the vault is frozen, the notes that orders were
 paid by are covered as all others are, and `frozen_notes_stay_covered` and `the_port_refuses_no_exit` are of them too. -/
 theorem a_flow_leg_keeps_the_notes_covered {Q : Asked} {m : Market} {p : Pair} {f : FlowPub} {os : List (SpendOpen d scope)} {t : Act d scope}
@@ -474,7 +633,8 @@ up, for the same movement of the port. -/
   have : n.amount.toNat ≠ 0 := fun h => pos (BitVec.eq_of_toNat_eq h)
   omega
 
-#assert_std_axioms escrows_total pays_total empty_slots escrows_match runs_add_up FlowShown.opens flow_is_an_act a_flow_leg_keeps_the_notes_covered
+#assert_std_axioms atPrice_of_moves tooth_pool_underpays flowShown_of_traces tooth_missing_payout settleHashed_of_queries runHashed_of_queries
+  tooth_unrecorded_escrow flow_is_an_act_on_record escrows_total pays_total empty_slots escrows_match runs_add_up FlowShown.opens flow_is_an_act a_flow_leg_keeps_the_notes_covered
   an_uncleared_order_leaves_whole a_cleared_order_does_not_leave_again tooth_escrow_kept_in_the_tree
 
 end PanZk.Zkvm.ShieldedFlowFrozenExit
