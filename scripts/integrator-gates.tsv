@@ -1026,3 +1026,4 @@ focil	solana-squared-node	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_or_the_batch_has_no_seal	light	-	--nocapture
 keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests	light	-	--nocapture
 studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
+agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
