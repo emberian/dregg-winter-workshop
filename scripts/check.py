@@ -1587,7 +1587,11 @@ def choose(req):
         a, b = ex.map(one, ("hbox", "second"))
     if req.get("moving"):
         return "second" if b and b["wait"] == 0 else "hbox"
-    if not b or b["wait"] > 1e8 or a and a["mine"]:
+    if not b or b["wait"] > 1e8:
+        return "hbox"
+    if "here" in THERE and b["wait"] == 0:                    # at once there, whatever place it has here
+        return "second"
+    if a and a["mine"]:
         return "hbox"
     if "here" in THERE:                                       # it has the cores to itself: first there, until its line is the longer
         return "second" if not a or b["mine"] or b["wait"] <= a["wait"] + 60 else "hbox"
@@ -1962,6 +1966,10 @@ def ask(argv):
     return send(req | {"found": found, "asked": time.time()}, more.getvalue()) or say()
 
 
+# What a red says when the machine lacks something, not the code: a toolchain, a program, a library, a file outside the tree.
+BARE = re.compile(rb"is not installed|command not found|no such command|No such file or directory \(os error 2\)|linker `[^`]*` not found|unable to find library|cannot find -l")
+
+
 def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
     host = req.get("host") or choose(req)
@@ -1970,7 +1978,7 @@ def send(req, data):
         print(f"check: asked on {host}, where the line is shorter", flush=True)
     req |= {"host": host, "marks": host == "hbox"}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    lost, waits, moved, gone, ended = None, threading.Event(), threading.Event(), threading.Event(), lane_ended(sys.argv[1:])
+    lost, bare, waits, moved, gone, ended = None, False, threading.Event(), threading.Event(), threading.Event(), lane_ended(sys.argv[1:])
 
     def nobody_reads():
         while p.poll() is None:
@@ -2003,6 +2011,7 @@ def send(req, data):
             elif l == b"\x1ebegins\n":
                 waits.clear()
             else:
+                bare = bare or bool(BARE.search(l))
                 sys.stdout.buffer.write(l)
                 sys.stdout.buffer.flush()
         p.wait()
@@ -2016,6 +2025,9 @@ def send(req, data):
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
             return send(req | {"tries": req.get("tries", 0) + 1, "host": None}, data)      # the machine may be gone: chosen again
+        if host == "second" and p.returncode and bare and not lost:
+            print("check: that may be the second machine's, which may lack a program or a file that hbox has: asked there, and its answer is the one that counts", flush=True)
+            return send(req | {"host": "hbox"}, data)
         return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
