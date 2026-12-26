@@ -4,7 +4,8 @@ This appendix reproduces the Lean~4 declarations behind Section~\ref{sec:proved}
 not typed by hand. The program \texttt{ExtractTheorems.lean} imports the compiled modules, checks for each declaration that it is defined in the module
 named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}, and prints
 it with Lean's own printer; the text between two rules is that output. A theorem is printed as its statement,
-with named hypotheses and without its proof. A definition is printed with its body, except the three constructions
+with named hypotheses and without its proof, and $\cdots$ in a statement stands for a proof term that Lean's
+printer omits. A definition is printed with its body, except the three constructions
 of targets and the rule \lean{tenLaw}, whose bodies contain proofs and which are printed as their types. An
 inductive type or a structure is printed with its constructors or fields. Table~\ref{tab:sources} gives the Git
 blob identifier (SHA-1) of each source file at commit \texttt{a7f1028b2} of the development repository. The
@@ -13,13 +14,13 @@ this paper, with a program, \texttt{check.py}, that rebuilds them and compares t
 tables of Appendix~\ref{app:lp} with the copies used here.
 
 \begin{table}[ht]
-\caption{Source files of the statements, with their Git blob identifiers and the number of printed declarations
+\caption{Source files of the statements, with their Git blob identifiers and the number of statement boxes
 taken from each. Module \texttt{M} is \texttt{proofs/Coordination/M.lean} in the archive and
 \texttt{Coordination.M} in Lean.}\label{tab:sources}
 \centering\fontsize{6.3}{7.8}\selectfont\setlength{\tabcolsep}{2.5pt}
 \begin{tabular}{@{}llr@{}}
 \toprule
-Module & Git blob identifier (SHA-1) & \\
+Module & Git blob identifier (SHA-1) & Boxes \\
 \midrule
 \tabinput{sources}
 \bottomrule
@@ -34,21 +35,24 @@ Section~\ref{sec:model}.
   \lean{Counts.count j l}: the number of parts given to recipient \lean{j}, summed over a list \lean{l} of
   assignments.
 \item \lean{Law ds r N}: an allocation rule, as $N$ equally likely assignments \lean{choices x} for every demand
-  vector. \lean{Budget p }$\delta$: $\eps(\rho) \le \delta/N$.
+  vector. The structure admits $N = 0$; the statements that divide by $N$ assume $N > 0$.
+  \lean{Budget p }$\delta$: $\eps(\rho) \le \delta/N$.
 \item \lean{gap a b}: $|a - b|$. \lean{Coupling xs ys n z}: the list \lean{z} of pairs is a coupling of the lists
   \lean{xs} and \lean{ys}, each taken \lean{n} times, and \lean{cost z} is the sum of its distances.
   \lean{Within xs ys t}: some coupling has cost at most \lean{t} for each copy. \lean{OptimalCost xs ys t}: the
   least cost for each copy is \lean{t}. For lists of $D$ counts this is $D\,W_1 = t$.
   \lean{TransportBudget p w}: $\eps_W(\rho) \le w/D$ for a rule with $D$ outcomes.
 \item \lean{Exact B r d w D}: $\eps^*(B, r, d) = \eps^*_W(B, r, d) = w/D$.
-\item \lean{universal n ds}: the list \lean{ds} is generating for $n + 1$ recipients. \lean{check n ds} is the
+\item \lean{universal n ds}: the list \lean{ds} is generating for \lean{n + 1} recipients; this \lean{n} is the
+  number $r - 1$ of payments and not the $n$ of Section~\ref{sec:model}. \lean{check n ds} is the
   test~\eqref{eq:criterion} on the sorted list, and \lean{covers} an equivalent condition on the parts of size at
   most $t$, for every $t$. \lean{capacity n m} is the largest budget that $m$ parts can generate.
 \item \lean{Targets B r d D w}: targets as numerators over $D$. \lean{fill x} is $D\,y(x)$; \lean{total} is
   \ref{t:sum}; \lean{cap} is \ref{t:cap}; \lean{width} says that the targets of a recipient at two demand vectors
   with the same amount differ by at most $w/D$. \lean{linearTargets}, \lean{parityTargets} and \lean{nineTargets}
   are the targets of Sections~\ref{sec:upper} and~\ref{sec:beyond}, and \lean{nineScore} gives the ends of the
-  intervals for $r = 5$, $B = 9$ in units of $d/14$. \lean{endpoint g D d t v} is $d\,\min(D, g(v) - t)$, an end
+  intervals for $r = 5$, $B = 9$ in units of $d/14$. \lean{endpoint g D d t v} is $d\,\min(D, \max(0, g(v) - t))$,
+  an end
   of an interval as a numerator over $D$, and \lean{greedy L U s x} fills the intervals in the order of the
   indices; \lean{intervalSums} and \lean{greedy\_spec} are the two halves of Step~1.
 \item \lean{parts B d}: $d$ twos followed by $B - 2d$ ones. \lean{roundVec D v ys}: the numbers $Z_i$
@@ -95,7 +99,8 @@ Section~\ref{sec:model}.
 \begin{minipage}[t]{0.39\textwidth}
 \caption{The optimum $\eps^*(B, r, d)$ for every $d \ge 1$ that admits a generating multiset; $n$ is
 $\ce{(B-r)/(r-2)}$. Entries in bold equal the lower bound $d/(2n)$ of Result~\ref{res:lower}. Proved are the
-entries covered by Results~\ref{res:first} to~\ref{res:three}; the others are computed.}\label{tab:lp}
+entries covered by Results~\ref{res:first} to~\ref{res:three} and the entry for $r = 5$, $B = 6$; the others are
+computed.}\label{tab:lp}
 \centering\footnotesize\setlength{\tabcolsep}{3.6pt}
 \begin{tabular}{@{}rrr*{7}{c}@{}}
 \toprule
@@ -138,8 +143,8 @@ in the variables $q_x$, $\ell_{i,v}$ and $\eps$, and $\eps^*(B, r, d)$ is the le
 finitely many generating partitions of $B$ into $B - d$ parts.
 
 \para{Two computations.} The first program solves this linear program as written, for every partition of $B$, in
-floating-point arithmetic. The second, \texttt{alloc\_lp.py}, uses exact rational arithmetic on a smaller
-program. Averaging a rule over the permutations of the recipients, applied to demand vector and assignment
+floating-point arithmetic; it is \tl{alloc\_lp\_float.py} in the cross-check archive deposited with this paper.
+The second, \texttt{alloc\_lp.py} in the source archive, uses exact rational arithmetic on a smaller program. Averaging a rule over the permutations of the recipients, applied to demand vector and assignment
 together, does not increase its variation, because each difference of expected counts of the averaged rule is an
 average of such differences of the original rule. So one demand vector for each multiset of amounts suffices,
 $\ell$ depends on $v$ alone, and of an assignment only the average count over the recipients with equal amounts
@@ -155,7 +160,8 @@ part of size three. For $r = 3$ the entries that are not bold all equal $1/2$.
 
 \para{The rule for $\{3, 2, 2, 1, 1, 1\}$.} Table~\ref{tab:ten} gives the rule of Result~\ref{res:three}(b):
 seven assignments for each demand vector, of which one is drawn uniformly. Each saving has the expectation given
-in Section~\ref{sec:beyond} and takes the two integers nearest to it, so that two demand vectors with the same
+in Section~\ref{sec:beyond} and is supported on the floor and the ceiling of that expectation, so that two
+demand vectors with the same
 amount give laws of the count at 1-Wasserstein distance at most $2/7$, as in~\ref{r:w1}. The table is generated
 from the Lean definition of \lean{tenLaw}.
 

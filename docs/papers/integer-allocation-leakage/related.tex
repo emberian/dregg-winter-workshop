@@ -1,13 +1,14 @@
 \para{Multisets that pay every demand.} Patt-Shamir, Tsiounis and Frankel~\cite{pattshamir2000exact} introduced
 the $k$-payment problem: to represent a budget of $N$ units by coins so that any $k$ exact payments of total at
-most $N$ can be made from disjoint sets of the coins. They characterize the solutions, show that the least number
-of coins is about $k \ln(N/k)$, and give an algorithm that finds a smallest solution, from which the payments can
-be made one at a time as they arrive. Our generating multisets are
+most $N$ can be made from disjoint sets of the coins. They characterize the solutions, show that every solution
+has at least $k H_{\lfloor N/k \rfloor}$ coins, where $H_j$ is the $j$th harmonic number, with equality for
+infinitely many $N$ and $k$, and give an algorithm that finds a smallest solution, from which the payments can be
+made one at a time as they arrive. Our generating multisets are
 their solutions for $k = r - 1$, and \eqref{eq:criterion} is their condition written for sorted parts. Jones and
 Carlsson~\cite{jones2019generating} pose the same question as that of a smallest partition that generates all
-partitions with at most $k$ parts, and solve it by a greedy construction. For two recipients these are the
-complete partitions of Brown and Park~\cite{brown1961complete,park1998complete}, in which every amount up to the
-total is a sum of parts; the perfect partitions of MacMahon~\cite{macmahon1886perfect} ask in addition that the
+partitions with at most $r$ parts, and solve it by a greedy construction. For two recipients these are the
+complete partitions of Park~\cite{park1998complete}, in which every amount up to the total is a sum of parts and
+which are the finite form of the complete sequences of Brown~\cite{brown1961complete}; the perfect partitions of MacMahon~\cite{macmahon1886perfect} ask in addition that the
 sum be unique. The complete partitions of $n$ are counted by sequence A126796 of the OEIS~\cite{oeis}, and for
 three recipients the largest budget that $m$ parts generate grows with $m$ by the terms of sequence A005428. In all of these works the
 question is whether an assignment exists. The assignment is deterministic, and nothing is asked about what a
@@ -29,12 +30,12 @@ Step~1.
 divisible coins were introduced so that a wallet need not hold many of them~\cite{okamoto1992universal}. In transaction mixing, Maurer, Neudecker and Florian~\cite{maurer2017coinjoin}
 split outputs so that several mappings between inputs and outputs are consistent with the public amounts, and Ni,
 Cheng and Chen~\cite{ni2022mixing} minimize the number of parts of such a decomposition under an anonymity
-condition, which they show to be NP-hard. WabiSabi~\cite{ficsor2021wabisabi} replaces fixed denominations by
+condition and show that this minimization is NP-hard. WabiSabi~\cite{ficsor2021wabisabi} replaces fixed denominations by
 credentials over committed amounts and leaves the choice of output amounts open. CashFusion~\cite{cashfusion}
-abandons equal amounts, gives every participant several outputs of arbitrary amounts, and pads each participant's
-submission to a fixed number of components, which hides from the other participants how many inputs and outputs
-it has. In these works the amounts are
-known when the parts are cut, and the observer is an outsider who sees the sizes of all parts. Here the parts are
+abandons equal amounts, lets a participant have outputs of arbitrary amounts in any number, and pads each
+participant's submission with blank components to a fixed number, which hides from the other participants how many
+inputs and outputs it has. In the mixing protocols the amounts are known when the parts are cut, and the observer
+sees parts of all participants and asks which of them belong together. Here the parts are
 cut before the demand is known, and the observer is a recipient who sees its own amount and its own count.
 
 \para{What is new.} We found no earlier statement of the question of Section~\ref{sec:model} or of a bound on
