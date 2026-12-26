@@ -669,6 +669,33 @@ fn tiled_binpcs_and_uniform_plan_have_the_cpu_bytes() {
 }
 
 #[test]
+fn tiled_opening_past_one_descriptor_pool_has_the_cpu_bytes() {
+    let Some(accel) = tiled("tiled_opening") else { return };
+    // 2^17 words in 16 tiles, 65 claims. BANKS alone takes 1,040 sets.
+    let params = BinPcsParams::new_with_schedule(23, 2, vec![3, 4, 4], 6, BinTarget::Everyday80, 8).unwrap();
+    let mut rng = SplitMix64::new(0x711E_0005);
+    let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
+    let claims: Vec<_> = (0..65).map(|_| {
+        let z: Vec<_> = (0..params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+        let value = mle_eval_bits(&words, &z);
+        (z, value)
+    }).collect();
+    let run = || {
+        let (root, state) = pcs::commit(&params, &words);
+        let mut t = BinTranscript::new(b"tiled-banks");
+        let proof = pcs::open(&params, &state, &claims, &mut t).unwrap();
+        (root, proof.to_bytes(), *t.state())
+    };
+    let cpu = run();
+    let gpu = with_binpcs_accelerator(accel.clone(), run);
+    assert_eq!(accel.stats().tiled_commits, 1);
+    assert_eq!(accel.stats().opens, 1);
+    assert_eq!(gpu.0, cpu.0);
+    assert!(gpu.1 == cpu.1, "proof bytes");
+    assert_eq!(gpu.2, cpu.2);
+}
+
+#[test]
 fn tiled_prefix_binpcs_has_the_cpu_bytes() {
     let Some(accel) = tiled("tiled_prefix") else { return };
     prefix_binpcs_matches_cpu(&accel);

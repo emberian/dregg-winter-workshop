@@ -946,6 +946,14 @@ impl GpuBinProverState {
         self.stats.set(s);
     }
 
+    /// A tile per dispatch (sometimes per claim) can exceed one descriptor pool.
+    /// Keep uploads and clears before the first use and reads after the last job.
+    fn run_opening<'a, R>(&self, steps: Vec<Step<'a>>, reads: Vec<Step<'a>>, decode: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
+        let (out, ms) = run_in_jobs(&self.dev, steps, reads, decode)?;
+        self.add_kernel_ms(ms);
+        Ok(out)
+    }
+
     /// The first stage's block lanes of the words in VRAM under each of `his`
     /// ([`StageCoeffs::banks_many`]): one BANKS pass (`binpcs_first_stage` mode 0) for all of them,
     /// downloading `his.len() x 2^k x 64` lanes.
@@ -958,12 +966,9 @@ impl GpuBinProverState {
         let bw = BanksWeights::new(&self.dev, his, h_len)?;
         let out_bytes = (his.len() * kk * 64 * E::BYTES) as u64;
         let out_buf = self.dev.buffer(out_bytes)?;
-        let mut steps = vec![Step::Zero(&out_buf, out_bytes), Step::TimerStart];
+        let mut steps = vec![Step::Zero(&out_buf, out_bytes)];
         bw.dispatches_on_tiles(&self.dev, &self.coeffs, &out_buf, kk, &mut steps)?;
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&out_buf, 0, out_bytes));
-        let lanes = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
-        self.record_kernel_ms();
+        let lanes = self.run_opening(steps, vec![Step::Download(&out_buf, 0, out_bytes)], |slices| unpack_exts_bytes(slices[0]))?;
         Ok(lanes.chunks_exact(kk * 64).map(|c| c.chunks_exact(64).map(|l| l.try_into().expect("64 lanes")).collect()).collect())
     }
 
@@ -980,13 +985,9 @@ impl GpuBinProverState {
         let tab_buf = self.dev.buffer((tab.len() * 4) as u64)?;
         let out_buf = self.dev.buffer(out_bytes)?;
         let dummy = self.dev.buffer(16)?;
-        let mut steps = vec![Step::Upload(&tab_buf, u32s_as_bytes(&tab)), Step::TimerStart];
+        let mut steps = vec![Step::Upload(&tab_buf, u32s_as_bytes(&tab))];
         self.block_dot_steps::<E>(&tab_buf, None, &dummy, &out_buf, k, from, &mut steps)?;
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&out_buf, 0, out_bytes));
-        let out = self.dev.run_with(&steps, |slices| unpack_exts_bytes(slices[0]))?;
-        self.record_kernel_ms();
-        Ok(out)
+        self.run_opening(steps, vec![Step::Download(&out_buf, 0, out_bytes)], |slices| unpack_exts_bytes(slices[0]))
     }
 
     /// The blocks `h <= mask_hi` of the words in VRAM ([`StageCoeffs::gather_blocks`]), gathered
@@ -1010,15 +1011,11 @@ impl GpuBinProverState {
             reads.push((idx, words, self.dev.buffer((idx.len() * 4) as u64)?, self.dev.buffer((idx.len() * len * 4) as u64)?));
         }
         let mut steps: Vec<Step<'_>> = reads.iter().map(|(idx, _, idx_buf, _)| Step::Upload(idx_buf, u32s_as_bytes(idx))).collect();
-        steps.push(Step::TimerStart);
         for (idx, words, idx_buf, out) in &reads {
             steps.push(gather_dispatch::<E>(words, &dummy, idx_buf, out, idx.len(), len, true, &self.dev)?);
         }
-        steps.push(Step::TimerStop);
-        steps.extend(reads.iter().map(|(_, _, _, out)| Step::Download(out, 0, out.size())));
-        let words = self.dev.run_with(&steps, |slices| slices.iter().flat_map(|s| copy_bytes_to_words(s)).map(GF2_64).collect())?;
-        self.record_kernel_ms();
-        Ok(words)
+        let downloads = reads.iter().map(|(_, _, _, out)| Step::Download(out, 0, out.size())).collect();
+        self.run_opening(steps, downloads, |slices| slices.iter().flat_map(|s| copy_bytes_to_words(s)).map(GF2_64).collect())
     }
 
     /// The code of the stage that starts at fold step `step` and its 48-byte addressed
@@ -1843,7 +1840,6 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
             steps.push(Step::Upload(&e_buf, u32s_as_bytes(&e_words)));
             steps.push(Step::Zero(&lanes, lanes_bytes));
         }
-        steps.push(Step::TimerStart);
         if beta.is_some() {
             steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
@@ -1861,21 +1857,19 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
         if let (Some(out), Some(idx)) = (&at_out, at_idx) {
             steps.push(gather_dispatch::<E>(&dummy, &self.tau, idx, out, at.len(), 2 * E::WORDS, false, dev)?);
         }
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&self.l, ((self.h_len - 1) * E::BYTES) as u64, E::BYTES as u64));
-        steps.push(Step::Download(&limbs_out, 0, (his.len() * E::WORDS * kk * E::BYTES) as u64));
+        let mut reads = Vec::new();
+        reads.push(Step::Download(&self.l, ((self.h_len - 1) * E::BYTES) as u64, E::BYTES as u64));
+        reads.push(Step::Download(&limbs_out, 0, (his.len() * E::WORDS * kk * E::BYTES) as u64));
         if let Some(out) = &at_out {
-            steps.push(Step::Download(out, 0, out.size()));
+            reads.push(Step::Download(out, 0, out.size()));
         }
         let claims = his.len();
-        let col = dev.run_with(&steps, |slices| {
+        self.st.run_opening(steps, reads, |slices| {
             let last = unpack_exts_bytes(slices[0])[0];
             let limbs = unpack_exts_bytes(slices[1]).chunks_exact(E::WORDS * kk).take(claims).map(<[E]>::to_vec).collect();
             let at = if at_out.is_none() { Vec::new() } else { unpack_exts_bytes(slices[2]) };
             Column { last, limbs, at }
-        })?;
-        self.st.record_kernel_ms();
-        Ok(col)
+        })
     }
 
     /// `contract(lanes[a], es[b])` of each `(lanes, es)` item (one claim's lanes and scalars), all
@@ -1969,7 +1963,6 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
             steps.push(Step::Zero(&w, bytes));
         }
         steps.push(Step::Zero(&out_msg, (4 * E::BYTES) as u64));
-        steps.push(Step::TimerStart);
         if beta.is_some() {
             steps.push(Step::Dispatch8(Wide::BinPcsFirstStage.at::<E>(), vec![&dummy, &self.tau, &beta_buf, &self.delta], [MODE_FS_DELTA, h, 0, 0, 0, 0, 0, 0], groups));
         }
@@ -2001,13 +1994,12 @@ impl<'a, E: ChallengeField> GpuColumns<'a, E> {
                 atomic_groups(dev, pairs, 128)?,
             ));
         }
-        steps.push(Step::TimerStop);
-        steps.push(Step::Download(&out_msg, 0, (4 * E::BYTES) as u64));
-        steps.push(Step::Download(&p, bytes - E::BYTES as u64, E::BYTES as u64));
-        let (msg, top) = dev.run_with(&steps, |slices| (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0]))?;
-        self.st.record_kernel_ms();
+        let reads = vec![
+            Step::Download(&out_msg, 0, (4 * E::BYTES) as u64),
+            Step::Download(&p, bytes - E::BYTES as u64, E::BYTES as u64),
+        ];
+        let (msg, top) = self.st.run_opening(steps, reads, |slices| (decode_sc_msg(slices[0]), unpack_exts_bytes(slices[1])[0]))?;
         let msg = if with_msg { msg } else { ([E::ZERO; 2], [E::ZERO; 2]) };
-        drop(steps);
         Ok((msg, (p, w, top)))
     }
 }
@@ -2554,8 +2546,8 @@ fn gather_prefix_fibers_gpu(dev: &Device, codes: &Tiled, num_rows: usize, querie
             groups_capped(dev, (at.len() * num_rows).div_ceil(256))?,
         ));
     }
-    steps.extend(reads.iter().map(|(_, _, _, _, out)| Step::Download(out, 0, out.size())));
-    dev.run_with(&steps, |slices| {
+    let downloads = reads.iter().map(|(_, _, _, _, out)| Step::Download(out, 0, out.size())).collect();
+    let (fibers, _) = run_in_jobs(dev, steps, downloads, |slices| {
         let mut fibers = vec![GF2_64::ZERO; queries.len() * num_rows];
         for (slice, (_, places, _, _, _)) in slices.iter().zip(&reads) {
             for (words, &i) in copy_bytes_to_words(slice).chunks_exact(num_rows).zip(places.iter()) {
@@ -2565,7 +2557,8 @@ fn gather_prefix_fibers_gpu(dev: &Device, codes: &Tiled, num_rows: usize, querie
             }
         }
         fibers
-    })
+    })?;
+    Ok(fibers)
 }
 
 #[allow(clippy::too_many_arguments)]
