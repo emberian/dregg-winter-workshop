@@ -1658,6 +1658,8 @@ fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[usize], layo
         par::for_each_aligned_chunk_mut(pointers, slots, 256usize.div_ceil(h.ports.len()), |from, part| {
             for (i, out) in part.chunks_exact_mut(slots).enumerate() {
                 let lane = &table[(from / slots + i) * lane_words..][..lane_words];
+                // Padding has no port. Its chunks are raw zeros, unlike pointer 0.
+                out[h.ports.len()..].fill(0);
                 for (port, out) in h.ports.iter().zip(out) {
                     let sigma = if lane[port.en_word] & 1 == 0 {
                         0

@@ -535,7 +535,10 @@ mod records {
         let mut rng = XofRng::from_seed([77; 32]);
         // About as many different records as there are entries, half of them few.
         let mut words: Vec<u64> = (0..layout.words()).map(|_| if rng.next_u64() & 1 == 0 { rng.next_u64() % 3 } else { rng.next_u64() % 200 }).collect();
+        // Reuse a dirty segment. Even the fourth, unused port must be overwritten.
+        words[layout.word_range(id("pa"))].fill(u64::MAX);
         let mut expected = words.clone();
+        expected[layout.word_range(id("pa"))].fill(0);
         let (w, first) = co.target.placement();
         assert!(first[0] > first[1], "the larger part is placed first");
         let mut entries = std::collections::HashMap::new();
