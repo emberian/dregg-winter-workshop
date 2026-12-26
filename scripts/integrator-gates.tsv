@@ -581,7 +581,7 @@ zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_upgrade_gate_trace	
 zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_floor_gates_bushel_upgrades	heavy	-	--nocapture
 agile-machine	panzk-zkvm	lib	-	agile_verifier::	light	-	-
 agile-account	panzk-zkvm	lib	-	solana_squared::agile::	light	-	-
-#cannot-run	agile-account	solana-squared-node	test:multi_node_e2e	agile::an_account_outlives_its_verifiers	its eight certificates passed 22.7 GB of memory without one run finishing: the admission of the chain's verifier has 262,144 rows of facts, that of the two-round protocol 524,288
+agile-account	solana-squared-node	test:multi_node_e2e	-	agile::an_account_outlives_its_verifiers	heavy	GATE_GB=100	--nocapture --test-threads=1
 structured	dsig-slab	test:structured_kernels	-	-	light	-	-
 surface	dsig-slab	test:surface_programs	-	-	light	-	-
 structured	dsig-catena	test:slab_kernels	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	--nocapture
