@@ -660,25 +660,49 @@ def collectTyVarsTyList (ts : List HolType) (acc : HashSet String) : HashSet Str
 termination_by sizeOf ts
 end
 
-def collectTyVarsTm.go (t : Term) (seen : HashSet Nat) (acc : HashSet String) :
-    HashSet Nat × HashSet String :=
+/-- Completed type ids and the variables collected so far. Type ids and term ids
+are separate namespaces. Only completed types go in the cache. -/
+abbrev TyVarCache := HashSet Nat × HashSet String
+
+mutual
+def collectTyVarsTyMemo (t : HolType) (acc : TyVarCache) : TyVarCache :=
+  if acc.1.contains t.id then acc
+  else
+    let out := match t with
+      | .mk _ (.var n) => (acc.1, acc.2.insert n)
+      | .mk _ (.op _ _ args) => collectTyVarsTyListMemo args acc
+    (out.1.insert t.id, out.2)
+termination_by sizeOf t
+
+def collectTyVarsTyListMemo (ts : List HolType) (acc : TyVarCache) : TyVarCache :=
+  match ts with
+  | [] => acc
+  | t :: ts => collectTyVarsTyListMemo ts (collectTyVarsTyMemo t acc)
+termination_by sizeOf ts
+end
+
+/-- One term traversal for both the tree specification and the interned type visitor. -/
+def collectTyVarsTm.walk {α : Type} (visit : HolType → α → α)
+    (t : Term) (seen : HashSet Nat) (acc : α) : HashSet Nat × α :=
   if seen.contains t.id then
     (seen, acc)
   else
     let seen := seen.insert t.id
     match t with
-    | .mk _ (.const _ _ ty) => (seen, collectTyVarsTy ty acc)
-    | .mk _ (.fvar _ ty) => (seen, collectTyVarsTy ty acc)
-    | .mk _ (.bvar _ ty) => (seen, collectTyVarsTy ty acc)
+    | .mk _ (.const _ _ ty) => (seen, visit ty acc)
+    | .mk _ (.fvar _ ty) => (seen, visit ty acc)
+    | .mk _ (.bvar _ ty) => (seen, visit ty acc)
     | .mk _ (.app f a _) =>
-      let (seen, acc) := collectTyVarsTm.go f seen acc
-      collectTyVarsTm.go a seen acc
+      let (seen, acc) := collectTyVarsTm.walk visit f seen acc
+      collectTyVarsTm.walk visit a seen acc
     | .mk _ (.abs bty body _) =>
-      collectTyVarsTm.go body seen (collectTyVarsTy bty acc)
+      collectTyVarsTm.walk visit body seen (visit bty acc)
 termination_by sizeOf t
 
+abbrev collectTyVarsTm.go := collectTyVarsTm.walk collectTyVarsTy
+
 def collectTyVarsTm (t : Term) : HashSet String :=
-  (collectTyVarsTm.go t ∅ ∅).2
+  (collectTyVarsTm.walk collectTyVarsTyMemo t ∅ (∅, ∅)).2.2
 
 def insertHyp (x : Term) : List Term → List Term
   | [] => [x]
@@ -867,7 +891,7 @@ def ruleDefineConst (name : OTName) (rhs : Term) : M (CProv × Thm × DefTag) :=
   if !(collectFree rhs).isEmpty then throw "defineConst: term is not closed"
   let ty := rhs.typeOf
   let extra := collectTyVarsTm rhs
-  let allowed := collectTyVarsTy ty ∅
+  let allowed := (collectTyVarsTyMemo ty (∅, ∅)).2
   if !extra.all allowed.contains then
     throw "defineConst: extra type variables in the term"
   let prov : CProv := .def rhs

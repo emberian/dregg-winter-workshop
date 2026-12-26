@@ -1,4 +1,5 @@
 import PanZk.HolMeta.Close
+import Dsig.Tactics.StdAxioms
 
 /-!
 The type variables `defineConst` checks.
@@ -102,6 +103,109 @@ theorem collectTyVarsTyList_sound {n : String} :
     | inr h' => exact Or.inr fun hc => h' hc.2
 end
 
+/-! ## Type DAG traversal
+
+The two accumulators need only agree on membership. Completed ids denote types
+whose variables are already in the accumulator, even across different leaves of a term. -/
+
+private def TyCacheAgrees (s : Store) (a : TyVarCache) (b : HashSet String) : Prop :=
+  (∀ x, a.2.contains x = b.contains x) ∧
+    ∀ u, tyImage s u → a.1.contains u.id = true → tyVarsAll (fun n => b.contains n = true) u
+
+private theorem emptyTyCache (s : Store) (b : HashSet String) : TyCacheAgrees s (∅, b) b :=
+  ⟨fun _ => rfl, fun _ _ h => by simp at h⟩
+
+private theorem TyCacheAgrees.record {s : Store} (hs : StoreOk s) {t : HolType}
+    (ht : tyImage s t) {a : TyVarCache} {b : HashSet String} (h : TyCacheAgrees s a b)
+    (hall : tyVarsAll (fun n => b.contains n = true) t) :
+    TyCacheAgrees s (a.1.insert t.id, a.2) b := by
+  refine ⟨h.1, fun u hu hmem => ?_⟩
+  simp only [HashSet.contains_insert, Bool.or_eq_true, beq_iff_eq] at hmem
+  rcases hmem with he | he
+  · exact (hs.inv.tyUniq t u ht hu he) ▸ hall
+  · exact h.2 u hu he
+
+mutual
+private theorem collectTyVarsTyMemo_spec {s : Store} (hs : StoreOk s) (t : HolType)
+    (ht : tyImage s t) (a : TyVarCache) (b : HashSet String) (h : TyCacheAgrees s a b) :
+    TyCacheAgrees s (collectTyVarsTyMemo t a) (collectTyVarsTy t b) := by
+  unfold collectTyVarsTyMemo
+  split
+  · rename_i hit
+    refine ⟨fun x => (h.1 x).trans ?_, fun u hu hu' =>
+      tyVarsAll_mono (fun _ hx => collectTyVarsTy_mono t b hx) u (h.2 u hu hu')⟩
+    rw [Bool.eq_iff_iff]
+    refine ⟨collectTyVarsTy_mono t b, fun hx => ?_⟩
+    rcases collectTyVarsTy_sound t b hx with hx | hx
+    · exact hx
+    · exact tyVarsAll_occ (h.2 t ht hit) hx
+  · have hn := hs.tyOk t ht
+    have hall := collectTyVarsTy_complete t b
+    cases t with
+    | mk i k =>
+      cases k with
+      | var n =>
+        refine TyCacheAgrees.record hs ht (a := (a.1, a.2.insert n)) ?_ hall
+        rw [collectTyVarsTy]
+        refine ⟨fun x => ?_, fun u hu hu' => ?_⟩
+        · simp only [HashSet.contains_insert, h.1]
+        · exact tyVarsAll_mono (fun _ hx => by simp [HashSet.contains_insert, hx]) u (h.2 u hu hu')
+      | op name prov args =>
+        refine TyCacheAgrees.record hs ht (a := collectTyVarsTyListMemo args a) ?_ hall
+        rw [collectTyVarsTy]
+        exact collectTyVarsTyListMemo_spec hs args hn.2 a b h
+termination_by sizeOf t
+decreasing_by all_goals subst_vars; simp <;> omega
+
+private theorem collectTyVarsTyListMemo_spec {s : Store} (hs : StoreOk s) (ts : List HolType)
+    (ht : ∀ t, t ∈ ts → tyImage s t) (a : TyVarCache) (b : HashSet String) (h : TyCacheAgrees s a b) :
+    TyCacheAgrees s (collectTyVarsTyListMemo ts a) (collectTyVarsTyList ts b) := by
+  cases ts with
+  | nil => simpa only [collectTyVarsTyListMemo, collectTyVarsTyList] using h
+  | cons t ts =>
+    rw [collectTyVarsTyListMemo, collectTyVarsTyList]
+    exact collectTyVarsTyListMemo_spec hs ts (fun u hu => ht u (List.mem_cons_of_mem _ hu)) _ _
+      (collectTyVarsTyMemo_spec hs t (ht t List.mem_cons_self) a b h)
+termination_by sizeOf ts
+end
+
+/-- The memoized walk collects exactly the same set, for any starting set. -/
+theorem collectTyVarsTyMemo_eq {s : Store} (hs : StoreOk s) {t : HolType} (ht : tyImage s t)
+    (acc : HashSet String) :
+    (collectTyVarsTyMemo t (∅, acc)).2.contains = (collectTyVarsTy t acc).contains :=
+  funext (collectTyVarsTyMemo_spec hs t ht _ _ (emptyTyCache s acc)).1
+
+private theorem collectTyVarsWalk_agrees {s : Store} (hs : StoreOk s) (t : Term) (ht : tmImage s t)
+    (seen : HashSet Nat) (a : TyVarCache) (b : HashSet String) (h : TyCacheAgrees s a b) :
+    (collectTyVarsTm.walk collectTyVarsTyMemo t seen a).1 = (collectTyVarsTm.go t seen b).1 ∧
+      TyCacheAgrees s (collectTyVarsTm.walk collectTyVarsTyMemo t seen a).2
+        (collectTyVarsTm.go t seen b).2 := by
+  unfold collectTyVarsTm.go
+  unfold collectTyVarsTm.walk
+  by_cases hit : seen.contains t.id = true
+  · rw [ite_eq_left hit, ite_eq_left hit]; exact ⟨rfl, h⟩
+  simp only [ite_eq_right hit]
+  have hn := hs.tmOk t ht
+  cases t with
+  | mk i k =>
+    cases k with
+    | const _ _ ty => exact ⟨rfl, collectTyVarsTyMemo_spec hs ty hn.2.1 _ _ h⟩
+    | fvar _ ty | bvar _ ty => exact ⟨rfl, collectTyVarsTyMemo_spec hs ty hn _ _ h⟩
+    | app f arg ty =>
+      dsimp only [Term.id]
+      have hf := collectTyVarsWalk_agrees hs f hn.1 (seen.insert i) a b h
+      rw [hf.1]
+      exact collectTyVarsWalk_agrees hs arg hn.2.1 _ _ _ hf.2
+    | abs ty body _ =>
+      exact collectTyVarsWalk_agrees hs body hn.2.1 (seen.insert i) _ _
+        (collectTyVarsTyMemo_spec hs ty hn.1 a b h)
+termination_by sizeOf t
+decreasing_by all_goals subst_vars; simp <;> omega
+
+theorem collectTyVarsTm_memo_eq {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
+    (collectTyVarsTm t).contains = (collectTyVarsTm.go t ∅ ∅).2.contains :=
+  funext (collectTyVarsWalk_agrees hs t ht ∅ _ _ (emptyTyCache s ∅)).2.1
+
 /-- A visited identifier belongs to a term that is still being traversed, or
 to one whose type variables are all collected. -/
 def TvInv (s : Store) (seen : HashSet Nat) (acc : HashSet String) (pend : List Term) : Prop :=
@@ -126,13 +230,14 @@ theorem collectTyVarsTm_go {s : Store} (hs : StoreOk s) : ∀ (N : Nat) (t : Ter
   | succ N ih =>
     intro t hsz seen acc pend ht hp hinv
     unfold collectTyVarsTm.go
+    unfold collectTyVarsTm.walk
     by_cases hc : seen.contains t.id = true
-    · rw [if_pos hc]
+    · rw [ite_eq_left hc]
       refine ⟨hinv, ?_, fun _ h => h⟩
       cases hinv t ht hc with
       | inl h => exact absurd (hp t h) (Nat.lt_irrefl _)
       | inr h => exact h
-    · rw [if_neg hc]
+    · rw [ite_eq_right hc]
       have hn := hs.tmOk t ht
       have hseen : ∀ u, tmImage s u → (seen.insert t.id).contains u.id = true →
           u = t ∨ seen.contains u.id = true := by
@@ -232,9 +337,11 @@ theorem collectTyVarsTm_go {s : Store} (hs : StoreOk s) : ∀ (N : Nat) (t : Ter
 whose identifier its traversal visited. -/
 theorem collectTyVarsTm_visited {s : Store} (hs : StoreOk s) {t : Term} (ht : tmImage s t) :
     TvInv s (collectTyVarsTm.go t ∅ ∅).1 (collectTyVarsTm t) [] ∧
-      TyIn (fun n => (collectTyVarsTm t).contains n = true) t :=
+      TyIn (fun n => (collectTyVarsTm t).contains n = true) t := by
   have h := collectTyVarsTm_go hs (sizeOf t) t (Nat.le_refl _) ∅ ∅ [] ht (fun _ h => by cases h) (tvInv_empty s)
-  ⟨h.1, h.2.1⟩
+  unfold TvInv
+  simp only [collectTyVarsTm_memo_eq hs ht]
+  exact ⟨h.1, h.2.1⟩
 
 /-- `collectTyVarsTm` returns every type variable of the types of an interned
 term's constants, free variables and binders. -/
@@ -307,5 +414,18 @@ theorem cdefWF_of_checks {s : Store} (hs : StoreOk s) {rhs : Term} (ht : TmIn s 
   cases collectTyVarsTy_sound _ ∅ hin with
   | inl h => simp at h
   | inr h => exact tyVarsAll_occ hP' h
+
+-- Each arrow points at its predecessor twice. The two leaves of the application
+-- share the same 49 type ids, including ids also used by the term traversal.
+#guard
+  let ty := (List.range 48).foldl (fun t i => HolType.mk (i + 1) (.op arrowName .undef [t, t]))
+    (HolType.mk 0 (.var "A"))
+  let tm := Term.mk 2 (.app (.mk 0 (.bvar 0 ty)) (.mk 1 (.bvar 1 ty)) ty)
+  let (terms, types, vars) := collectTyVarsTm.walk collectTyVarsTyMemo tm ∅ (∅, ∅)
+  terms.size == 3 && types.size == 49 && vars.size == 1 && vars.contains "A"
+
+#assert_std_axioms collectTyVarsTyMemo_eq
+#assert_std_axioms collectTyVarsTm_memo_eq
+#assert_std_axioms collectTyVarsTm_complete
 
 end PanZk.HolMeta

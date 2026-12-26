@@ -130,6 +130,7 @@ theorem ruleDefineConst_rel {s s' : Store} {name : OTName} {rhs : Term}
     exact (throw_ok hthrow).elim
   · rw [if_neg hc₁] at h
     dsimp only at h
+    rw [collectTyVarsTyMemo_eq hs (typeOf_image hs ht.1) ∅] at h
     by_cases hc₂ : (!(collectTyVarsTm rhs).all (collectTyVarsTy rhs.typeOf ∅).contains) = true
     · rw [if_pos hc₂] at h
       obtain ⟨_, _, hthrow, _⟩ := bind_ok h
