@@ -21,7 +21,7 @@ theorem parts_positive (B d : Nat) : Counts.positive (parts B d) := by
   omega
 
 /-- Expand multiplicities into recipient indices, starting at index k. -/
-private def labels (k : Nat) : List Nat → List Nat
+def labels (k : Nat) : List Nat → List Nat
   | [] => []
   | n :: ns => List.replicate n k ++ labels (k+1) ns
 
@@ -32,7 +32,7 @@ private def remaining (q : Nat) (x z : List Nat) : List Nat :=
 def assign (x z : List Nat) : List Nat :=
   labels 0 z ++ labels 0 (remaining 2 x z)
 
-private theorem labels_count (z : List Nat) (k j : Nat) :
+theorem labels_count (z : List Nat) (k j : Nat) :
     (labels k z).count j = if k ≤ j then z[j-k]?.getD 0 else 0 := by
   induction z generalizing k with
   | nil => simp [labels]
@@ -86,7 +86,7 @@ private theorem give_class (q : Nat) (a x z : List Nat) {ds i : List Nat}
         ← List.append_assoc] at block
       simpa only [List.sum_cons, labels] using block
 
-private theorem units_route (x : List Nat) :
+theorem units_route (x : List Nat) :
     Route (List.replicate x.sum 1) x (labels 0 x) := by
   have empty : (remaining 1 x x).sum = 0 := by
     induction x with

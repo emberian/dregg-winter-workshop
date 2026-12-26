@@ -7,14 +7,26 @@ srcDir = "../.."
 roots = ["Coordination"]
 globs = [
   "Coordination.Denominations",
+  "Coordination.DenominationsCertificates",
+  "Coordination.DenominationsDuality",
+  "Coordination.DenominationsEnumeration",
+  "Coordination.DenominationsField",
+  "Coordination.DenominationsGeneral",
   "Coordination.DenominationsLower",
   "Coordination.DenominationsMinimax",
   "Coordination.DenominationsMinimaxAudit",
   "Coordination.DenominationsModel",
   "Coordination.DenominationsOffset",
+  "Coordination.DenominationsOptima",
   "Coordination.DenominationsRoutes",
+  "Coordination.DenominationsRule",
+  "Coordination.DenominationsSymmetry",
+  "Coordination.DenominationsTable",
+  "Coordination.DenominationsTableMore",
+  "Coordination.DenominationsTableThree",
   "Coordination.DenominationsTargets",
   "Coordination.DenominationsTen",
+  "Coordination.DenominationsTickets",
   "Coordination.DenominationsTransport"
 ]
 

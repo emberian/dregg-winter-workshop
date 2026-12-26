@@ -94,7 +94,7 @@ private theorem small_le (t : Nat) (ds : List Nat) : small t ds ≤ ds.sum := by
   | nil => simp [small]
   | cons d ds ih => rw [small_cons, List.sum_cons]; split <;> omega
 
-private theorem small_eq (t : Nat) (ds : List Nat) (h : ∀ d ∈ ds, d ≤ t) :
+theorem small_eq (t : Nat) (ds : List Nat) (h : ∀ d ∈ ds, d ≤ t) :
     small t ds = ds.sum := by
   induction ds with
   | nil => rfl
@@ -110,7 +110,7 @@ theorem Route.small_bound {ds r i : List Nat} (h : Route ds r i) (t : Nat) :
     simp only [small, List.map_append, List.map_cons, List.sum_append, List.sum_cons] at *
     split at ih <;> split <;> split <;> omega
 
-private theorem sum_perm {xs ys : List Nat} (h : xs.Perm ys) : xs.sum = ys.sum := by
+theorem sum_perm {xs ys : List Nat} (h : xs.Perm ys) : xs.sum = ys.sum := by
   induction h with
   | nil => rfl
   | cons _ _ ih => simp [ih]
@@ -342,7 +342,7 @@ theorem build (n m b : Nat) (h : b ≤ capacity n m) :
         have hd : b - capacity n m - 1 ≤ capacity n m / n := by omega
         exact Nat.le_trans (Nat.mul_le_mul_left n hd) (Nat.mul_div_le ..)
 
-private theorem monotone (n m l : Nat) (h : m ≤ l) : capacity n m ≤ capacity n l := by
+theorem capacity_mono (n m l : Nat) (h : m ≤ l) : capacity n m ≤ capacity n l := by
   induction l with
   | zero =>
     have : m = 0 := by omega
@@ -360,7 +360,7 @@ theorem sharp {n : Nat} (hn : 0 < n) (m b : Nat) :
       (∀ d ∈ ds, 0 < d) ∧ universal n ds) ↔ b ≤ capacity n m := by
   constructor
   · rintro ⟨ds,hl,rfl,_,h⟩
-    exact Nat.le_trans (upper hn ds h) (monotone n _ _ hl)
+    exact Nat.le_trans (upper hn ds h) (capacity_mono n _ _ hl)
   · intro h
     obtain ⟨hl,hs,hp,hc⟩ := build n m b h
     exact ⟨_,hl,hs,hp,(criterion ..).mpr hc⟩
@@ -374,7 +374,7 @@ theorem minimal {n : Nat} (hn : 0 < n) (m b : Nat) (ok : b ≤ capacity n m)
   | zero => simp [coins]
   | succ m ih =>
     by_cases bigger : other.length ≤ m
-    · have fit := Nat.le_trans lim (monotone _ _ _ bigger)
+    · have fit := Nat.le_trans lim (capacity_mono _ _ _ bigger)
       simpa [coins,fit] using ih fit
     · have bound := (build n (m+1) b ok).1
       omega
@@ -576,7 +576,7 @@ theorem no_compression (nonempty : 0 < N) (pos : positive ds)
   simp only [Nat.add_zero,Nat.mul_zero] at le
   exact Nat.le_of_mul_le_mul_left le nonempty
 
-private theorem units_min (h : positive ds) : ds.length ≤ ds.sum := by
+theorem units_min (h : positive ds) : ds.length ≤ ds.sum := by
   induction ds with
   | nil => simp
   | cons d ds ih =>
@@ -585,7 +585,7 @@ private theorem units_min (h : positive ds) : ds.length ≤ ds.sum := by
     rw [List.length_cons,List.sum_cons]
     omega
 
-private theorem units_of_small (h : positive ds) (le : ds.sum ≤ ds.length) :
+theorem units_of_small (h : positive ds) (le : ds.sum ≤ ds.length) :
     ∀ d ∈ ds, d = 1 := by
   induction ds with
   | nil => simp
@@ -596,7 +596,7 @@ private theorem units_of_small (h : positive ds) (le : ds.sum ≤ ds.length) :
     rw [List.length_cons,List.sum_cons] at le
     exact List.forall_mem_cons.mpr ⟨by omega,ih hh (by omega)⟩
 
-private theorem all_ones {r i : List Nat} (h : Route ds r i)
+theorem all_ones {r i : List Nat} (h : Route ds r i)
     (units : ∀ d ∈ ds, d = 1) (j : Nat) : i.count j = r[j]?.getD 0 := by
   rw [← amount_eq j h]
   induction h with

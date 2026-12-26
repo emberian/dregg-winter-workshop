@@ -17,7 +17,7 @@
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
   pdftitle={Randomized Integer Allocations and Minimax Part-Count Variation},
   pdfauthor={Ember Arlynx},
-  pdfsubject={Draft (2026-12-26)}]{hyperref}
+  pdfsubject={Version 0.2.0 (2026-12-26)}]{hyperref}
 \input{figures/preamble}
 
 \titleformat{\section}{\Large\bfseries\raggedright}{\thesection}{0.8em}{}
@@ -62,7 +62,10 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small 26 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+{\small Version 0.2.0, 26 December 2026 (version 0.1.0:
+ \href{https://doi.org/10.5281/zenodo.25666321}{doi:10.5281/zenodo.25666321})\par}
+\vspace{0.2ex}
+{\small \emph{IACR AI Policy: Predominantly AI-generated work}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
@@ -115,11 +118,11 @@ have, and answer as follows.
 \end{itemize}
 For three recipients the first family is every $B \ge 4$, and the optimum is $d/(2(B-3))$ whenever
 $2d \le B - 3$: with a budget of seven, saving one part costs a variation of $1/8$ and saving two costs $1/4$.
-Section~\ref{sec:proved} states these results as Results~\ref{res:lower} to~\ref{res:three}, with their
-assumptions and scope. Lean~4~\cite{demoura2021lean4} checks them for allocation rules with rational
-probabilities, and Sections~\ref{sec:lower} to~\ref{sec:beyond} prove the lower bounds for arbitrary probability
-laws. Appendix~\ref{app:lp} gives the optimum of the variation in mean for every admissible $d$, computed by exact
-linear programming, for three recipients up to $B = 13$ and for four to six recipients in smaller ranges.
+Appendix~\ref{app:lp} gives the optimum of the variation in mean for every admissible $d$, for three recipients up to
+$B = 13$ and for four to six recipients in smaller ranges: 75 values, each with an allocation rule that attains it and
+a dual certificate for every multiset. Section~\ref{sec:proved} states these results as Results~\ref{res:lower}
+to~\ref{res:table}, with their assumptions and scope. Lean~4~\cite{demoura2021lean4} checks all of them, for allocation
+rules with arbitrary probabilities.
 
 \section{Model and minimax objective}\label{sec:model}
 
@@ -257,8 +260,7 @@ twos differs between the two vectors exactly when a grid point falls in the hatc
 $1/4$. (c)~The optimum $\eps^*(B, 3, d)$ for $4 \le B \le 13$ and every $d \ge 1$ for which a generating multiset
 exists. White: twos and ones attain $d/(2(B-3))$ (Results~\ref{res:first} and~\ref{res:three}). Light grey:
 $d/(2(B-3))$ is attained, and only by multisets with a part of size three (Section~\ref{sec:beyond}). Dark grey:
-the optimum is $1/2$, above $d/(2(B-3))$. The values of the grey cells other than $(B, d) = (10, 4)$ are computed
-(Appendix~\ref{app:lp}).}\label{fig:rounding}
+the optimum is $1/2$, above $d/(2(B-3))$ (Result~\ref{res:table}).}\label{fig:rounding}
 \end{figure*}
 
 \para{The example.} For $r = 3$ every step has $s = 1$, and for $B = 7$ the chain is
@@ -391,56 +393,55 @@ for the capacity~\ref{t:cap}. This section removes each hypothesis in turn and f
 free.
 
 \begin{table*}[t]
-\caption{Formal results, their status, their Lean~4 declarations, and the form of the Lean statement. MC:
-machine-checked in Lean~4 for allocation rules with rational probabilities and couplings with rational weights.
-Paper: proved in Sections~\ref{sec:lower} to~\ref{sec:beyond}, for arbitrary probability laws. Computed: by exact
-rational linear programming. Axioms: P \texttt{propext}; C \texttt{Classical.choice}; Q \texttt{Quot.sound}.
-Declarations are in the namespace \texttt{Coordination.Denominations.Minimax}, except those of the last MC row,
-which are in \texttt{Coordination.Denominations}.}\label{tab:status}
+\caption{Formal results, their Lean~4 declarations, and the form of the Lean statement. Every row is machine-checked,
+for allocation rules and couplings with weights in an arbitrary ordered field \lean{F}. Axioms: P \texttt{propext};
+C \texttt{Classical.choice}; Q \texttt{Quot.sound}. Declarations are in the namespace
+\texttt{Coordination.Denominations.Minimax}, except \lean{criterion}, \lean{check\_iff} and \lean{sharp}, which are in
+\texttt{Coordination.Denominations}.}\label{tab:status}
 \footnotesize\setlength{\tabcolsep}{4pt}
-\begin{tabularx}{\textwidth}{@{}r>{\RR}p{3.2cm}>{\RR}p{1.45cm}>{\RR}p{4.4cm}l>{\RR}X@{}}
+\begin{tabularx}{\textwidth}{@{}r>{\RR}p{3.4cm}>{\RR}p{5.0cm}l>{\RR}X@{}}
 \toprule
- & Result & Status & Declarations & Axioms & The Lean statement \\
+ & Result & Declarations & Axioms & The Lean statement \\
 \midrule
-\ref{res:lower} & Lower bound for every multiset and rule & MC, paper &
-  \tl{lower\_short}, \tl{lower\_divisible}, \tl{lower\_succ}, \tl{zero\_iff} & \AxLower &
-  For a rule with $N > 0$ equally likely assignments per demand vector and variation at most $\delta/N$:
-  $N d \le 2 n \delta$, with $n$ written in natural-number division \\
+\ref{res:lower} & Lower bound for every multiset and rule &
+  \tl{Rule\.lower\_short}, \tl{Rule\.lower\_divisible}, \tl{Rule\.lower\_succ}, \tl{Rule\.zero\_iff} & \AxLower &
+  For every \tl{p : Rule F ds r} with \tl{p\.Variation }$\eps$: $d/(2n) \le \eps$, with $n$ written in
+  natural-number division \\
 \addlinespace[2pt]
-\ref{res:round} & Cyclic-offset rounding; two-point laws and their $W_1$ & MC, paper &
-  \tl{sample\_spec}, \tl{cyclic\_grid}, \tl{cyclic\_mean}, \tl{GridLaw\.distance}, \tl{cyclic\_upper} & \AxRound &
-  Targets are numerators over $D > 0$; the offset is $v/D$ for an integer $v$ from $0$ to $D - 1$; $W_1$ is a
-  least cost over couplings with rational weights \\
+\ref{res:round} & Cyclic-offset rounding; two-point laws and their $W_1$ &
+  \tl{sample\_spec}, \tl{cyclic\_mean}, \tl{cyclic\_wasserstein}, \tl{cyclic\_rule}, \tl{Rule\.coupling\_lower} &
+  \AxRound &
+  Targets are numerators over $D > 0$; the offset is $v/D$ for an integer $v$ from $0$ to $D - 1$; $W_1$ is the least
+  cost over all couplings with weights in \tl{F} \\
 \addlinespace[2pt]
-\ref{res:first} & First family: optimum $d(r-2)/(2(B-r))$ & MC, paper &
-  \tl{linearTargets}, \tl{linear\_upper}, \tl{exact\_divisible} & \AxFirst &
-  \tl{Exact B r d w D}: both optima equal $w/D$. Divisibility is stated as $r - 2 \mid B - 2$, which is the same
+\ref{res:first} & First family: optimum $d(r-2)/(2(B-r))$ &
+  \tl{linearTargets}, \tl{linear\_rule}, \tl{optimum\_divisible} & \AxFirst &
+  \tl{Optimum F B r d v}: both optima equal $v$. Divisibility is stated as $r - 2 \mid B - 2$, which is the same
   condition because $(B - 2) - (B - r) = r - 2$ \\
 \addlinespace[2pt]
-\ref{res:second} & Second family: optimum $d(r-2)/(2(B-r+1))$ & MC, paper &
-  \tl{parityTargets}, \tl{parity\_upper}, \tl{exact\_even}, \tl{four\_recipients} & \AxSecond &
+\ref{res:second} & Second family: optimum $d(r-2)/(2(B-r+1))$ &
+  \tl{parityTargets}, \tl{parity\_rule}, \tl{optimum\_even}, \tl{optimum\_four\_recipients} & \AxSecond &
   As for Result~\ref{res:first}; parity of $B$ follows from the divisibility \\
 \addlinespace[2pt]
-\ref{res:nine} & $r = 5$, $B = 9$: optimum $2d/7$ & MC, paper &
-  \tl{lower\_nine}, \tl{nineTargets}, \tl{exact\_nine} & \AxNine &
-  \tl{Exact 9 5 d (4*d) 14} for $d \le 2$ \\
+\ref{res:nine} & $r = 5$: optimum $2d/7$ for $B = 9$ and $2/3$ for $B = 6$ &
+  \tl{Rule\.lower\_nine}, \tl{optimum\_nine}, \tl{Rule\.lower\_six}, \tl{optimum\_six} & \AxNine &
+  \tl{Optimum F 9 5 d (4d/14)} for $d \le 2$; \tl{Optimum F 6 5 1 (2/3)} \\
 \addlinespace[2pt]
-\ref{res:three} & Twos and ones at their limit; size three at $B = 10$; $B = 4$ & (a)--(c) MC, paper;
-  (d)~paper &
-  \tl{twos\_boundary}, \tl{twos\_lower}, \tl{tenLaw}, \tl{ten\_transport}, \tl{exact\_ten}, \tl{separation},
-  \tl{four\_units} & \AxThree &
-  (a)~$N \le 2\delta$ for every rule on \tl{parts B d} with $r \ge 3$, $B > r$ and $2d = B - r + 1$;
-  (b)~\tl{Exact 10 3 4 2 7} and \tl{twos\_lower}; (c)~\tl{Exact 4 3 1 1 2}; (d)~has no Lean statement \\
+\ref{res:three} & Twos and ones at their limit; size three; $B = 4$ &
+  \tl{Rule\.twos\_boundary}, \tl{optimum\_ten}, \tl{optimum\_four\_units}, \tl{Rule\.three\_needed},
+  \tl{ten\_unique} & \AxThree &
+  (a)~$1/2 \le \eps$ for every rule on \tl{parts B d} with $2d = B - r + 1$; (b)~\tl{Optimum F 10 3 4 (2/7)};
+  (c)~\tl{Optimum F 4 3 1 (1/2)}; (d)~a list of six parts has a rule of variation $2/7$ if and only if it is a
+  permutation of \tl{[3,2,2,1,1,1]} \\
 \addlinespace[2pt]
- & $r = 5$, $B = 6$: optimum $2/3$ (Section~\ref{sec:beyond}) & paper & & & No Lean statement \\
+\ref{res:table} & The 75 optima of Table~\ref{tab:lp} &
+  \tl{table\_optimum}, \tl{table\_size}, \tl{table\_end}, \tl{three\_needed\_four} & \AxTable &
+  \tl{MeanOptimum F B r d v} for every entry, from a certificate that the kernel evaluates; no multiset is
+  generating past the end of a row \\
 \addlinespace[2pt]
- & Generating multisets, \eqref{eq:criterion} (known~\cite{pattshamir2000exact}) & MC &
-  \tl{criterion}, \tl{check\_iff}, \tl{sharp} & \AxKnown &
+ & Generating multisets, \eqref{eq:criterion} (known~\cite{pattshamir2000exact}) &
+  \tl{criterion}, \tl{check\_iff}, \tl{sharp}, \tl{units\_needed}, \tl{twos\_universal} & \AxKnown &
   Stated for \tl{n} payments, which is $r - 1$ here; the multiset is a list, sorted by the checker \\
-\addlinespace[2pt]
- & Mean optima of Table~\ref{tab:lp} outside the results & computed &
-  \texttt{alloc\_lp.py} & & Exact rational linear programs with checked dual certificates
-  (Appendix~\ref{app:lp}) \\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -537,27 +538,21 @@ exactly $1/2$. We do not have a closed form that covers these cases.
 
 \section{Formal results}\label{sec:proved}
 
-Table~\ref{tab:status} lists the results with their status, which is one of three. \emph{Machine-checked.}
-Lean~4 checks Results~\ref{res:lower} to~\ref{res:three}, except part~(d) of the last, for allocation rules with
-rational probabilities and for couplings with rational weights, without Mathlib and without \texttt{sorry}, in the
-modules \texttt{Coordination.Denominations*}; the axioms of each result are named in the table and are among the
-three of Lean's standard library (\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}).
-\emph{Proved on paper.} For arbitrary probability laws and arbitrary couplings the results rest on
-Sections~\ref{sec:lower} to~\ref{sec:beyond}: the lower bounds proved there do not assume rational probabilities,
-the rules that attain them are rational, and no coupling costs less than the difference of the means. Proved on
-paper only are also Result~\ref{res:three}(d) and the optimum $2/3$ for $r = 5$, $B = 6$. \emph{Computed.} The 75
-optima of Appendix~\ref{app:lp} are optima of the variation in mean, computed by exact rational linear programming
-with checked dual certificates; 55 of them are the values of Results~\ref{res:first} to~\ref{res:three}.
-Appendix~\ref{app:statements} reproduces the Lean statements, printed from the compiled modules. The last column
-of the table and the list at the end of this section state how the Lean statements differ from those given here.
+Table~\ref{tab:status} lists the results. Lean~4 checks all of them, without Mathlib and without \texttt{sorry}, in
+the modules \texttt{Coordination.Denominations*}; the axioms of each are named in the table and are among the three of
+Lean's standard library (\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}). The probabilities of
+allocation rules and the weights of couplings lie in an arbitrary ordered field, so the results hold for all real
+probability laws and couplings, and no less for rational ones. The rules that attain the optima have rational
+probabilities in every case. Appendix~\ref{app:statements} reproduces the Lean statements, printed from the compiled
+modules. The last column of the table and the list at the end of this section state how they differ in form from those
+given here.
 
 \begin{res}[lower bound]\label{res:lower}
 Let $r \ge 3$ and $B > r$, let $P$ be a multiset of $m$ positive integers with sum $B$, and let $\rho$ be an
 allocation rule for $P$. Then \mbox{$\eps(\rho) \ge (B - m) / (2\ce{(B-r)/(r-2)})$}, and $\eps_W(\rho)$ satisfies
 the same bound. In particular $\eps(\rho) = 0$ if and only if every part is one.
-\rpart{Assumes.} Nothing beyond the model of Section~\ref{sec:model}. The proof of Section~\ref{sec:lower} is for
-arbitrary laws $\rho_x$.
-\rpart{Does not cover.} Whether the bound is attained, which is Results~\ref{res:first} to~\ref{res:three}. A
+\rpart{Assumes.} Nothing beyond the model of Section~\ref{sec:model}. The laws $\rho_x$ are arbitrary.
+\rpart{Does not cover.} Whether the bound is attained, which is Results~\ref{res:first} to~\ref{res:table}. A
 payer that may leave some demand vector unpaid, or pay it inexactly.
 \end{res}
 
@@ -592,12 +587,12 @@ dividing neither $B - r$ nor $B - r + 1$; there the upper bounds of Result~\ref{
 stand and may not be sharp.
 \end{res}
 
-\begin{res}[a case above the chain bound]\label{res:nine}
+\begin{res}[two cases above the chain bound]\label{res:nine}
 For $r = 5$, $B = 9$ and $d \in \{1, 2\}$: $\eps^*(9, 5, d) = \eps^*_W(9, 5, d) = 2d/7$, while
-Result~\ref{res:lower} gives $d/4$.
+Result~\ref{res:lower} gives $d/4$. For $r = 5$, $B = 6$ and $d = 1$: $\eps^*(6, 5, 1) = \eps^*_W(6, 5, 1) = 2/3$,
+while Result~\ref{res:lower} gives $1/2$.
 \rpart{Assumes.} Nothing further.
-\rpart{Does not cover.} Any other pair $(r, B)$. For $r = 5$, $B = 6$ the optimum $2/3$ is proved in
-Section~\ref{sec:beyond} and is not machine-checked.
+\rpart{Does not cover.} Any other pair $(r, B)$.
 \end{res}
 
 \begin{res}[twos and ones at their limit; a part of size three]\label{res:three}
@@ -608,11 +603,18 @@ for $\{2, 2, 2, 2, 1, 1\}$ has $\eps(\rho) \ge 1/2$. (c)~For $r = 3$ and $B = 4$
 \eps^*_W(4, 3, 1) = 1/2$. (d)~For $r = 3$, $B = 10$ and $d = 4$, no multiset of six parts other than
 $\{3, 2, 2, 1, 1, 1\}$ has an allocation rule with $\eps(\rho) = 2/7$. For $r = 3$, $B \ge 5$ and $2d > B - 3$,
 every multiset that has a rule with $\eps(\rho) = d/(2(B-3))$ has a part of size three.
-\rpart{Assumes.} Nothing further. Parts (a) to~(c) are machine-checked; part~(d) is proved in
-Section~\ref{sec:beyond} and is not machine-checked.
-\rpart{Does not cover.} The values of the grey cells of Figure~\ref{fig:rounding}(c) other than
-$(B, d) = (10, 4)$, which are computed. Whether twos and ones attain $1/2$ in~(a): they do in~(c), and for
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} Whether twos and ones attain $1/2$ in~(a): they do in~(c), and for
 $r = 5$, $B = 6$ they have variation $2/3$.
+\end{res}
+
+\begin{res}[the table of optima]\label{res:table}
+Every entry of Table~\ref{tab:lp} is the value $\eps^*(B, r, d)$ for its $B$, $r$ and $d$, and at every compression past
+the end of a row no multiset is generating. For $r = 4$ and $(B, d) = (10, 4)$ or $(12, 5)$ every generating multiset has
+a part of size three.
+\rpart{Assumes.} Nothing further.
+\rpart{Does not cover.} $\eps^*_W$ for the entries outside Results~\ref{res:first} to~\ref{res:three}: the rules behind
+those entries attain the optimum in mean, and their variation in 1-Wasserstein distance is not bounded here.
 \end{res}
 
 \para{What binds the Lean statements to these.}
@@ -621,25 +623,28 @@ $r = 5$, $B = 6$ they have variation $2/3$.
   recipients of the parts, in the same order; \lean{Route ds x i} says that the assignment \lean{i} of the parts
   \lean{ds} pays \lean{x}. The lower bounds are for every list, hence for every order of the parts; the
   constructions fix one order.
-\item \emph{Rules.} A rule is a list of $N$ assignments for every demand vector, each drawn with probability
-  $1/N$, repetitions allowed, with one $N$ for all demand vectors (\lean{Law ds r N}). Every rule with rational
-  probabilities has this form. The machine-checked lower bounds are for such rules, and the proofs of
-  Sections~\ref{sec:lower} and~\ref{sec:beyond} are for all rules.
-\item \emph{Variation in mean.} \lean{Budget p }$\delta$ states $N\,\E_x C_i \le N\,\E_{x'} C_i + \delta$ for all
-  $x \sim_i x'$, that is $\eps(\rho) \le \delta/N$.
-\item \emph{1-Wasserstein distance.} A coupling of two lists of $D$ counts is a list of pairs whose two
-  projections are, up to order, each list repeated $k$ times, for some $k \ge 1$; \lean{OptimalCost} says that
-  one coupling with $k = 1$ has the stated cost and that none, for any $k$, has less. Couplings with irrational
-  weights are not quantified over in Lean. They cannot have less either: the cost of every coupling is at least
-  the absolute difference of the means, and the coupling of~\ref{r:w1} attains exactly that difference. That
-  coupling applies one offset to the two marginal laws $\tau(y_i(x))$ and $\tau(y_i(x'))$. It is not the pair of
+\item \emph{Probabilities.} For fixed parts and $r$ the assignments form a finite set, so a probability law on them is a
+  non-negative weight function with sum one. The weights lie in a type \lean{F} with the axioms of a totally ordered
+  field (\lean{OrderedField F}); the instance for the rational numbers is proved. The real numbers satisfy the same
+  axioms. Lean's core library does not contain them, and that instance is not constructed.
+\item \emph{Rules.} \lean{Rule F ds r} gives for every demand vector a weight for every assignment, with sum one,
+  non-negative, and zero for an assignment that does not pay. The rules that the constructions produce are lists of $D$
+  equally likely assignments, repetitions allowed (\lean{Law ds r D}), and \lean{Law.rule} turns such a list into a
+  \lean{Rule F ds r} for every \lean{F}.
+\item \emph{Variation in mean.} \lean{p.Variation }$\eps$ states $\E_x C_i \le \E_{x'} C_i + \eps$ for all
+  $x \sim_i x'$, that is $\eps(\rho) \le \eps$.
+\item \emph{1-Wasserstein distance.} A part count is at most the number $m$ of parts. A coupling of two laws on
+  $\{0, \dots, m\}$ is a non-negative function on pairs with these marginals (\lean{Joint}), and
+  \lean{Wasserstein m }$\mu$~$\nu$~\lean{t} says that one coupling has expected distance \lean{t} and none, whatever its
+  weights in \lean{F}, has less. The coupling of~\ref{r:w1} applies one offset to the two marginal laws $\tau(y_i(x))$ and $\tau(y_i(x'))$. It is not the pair of
   counts that the rule produces from one draw of $V$ at $x$ and at $x'$: there the offset reaches recipient $i$
   shifted by the earlier targets, which differ between the two demand vectors, and the two counts can differ
   although their laws are equal. Lean reorders the $D$ outcomes of each marginal before it couples them
-  (\lean{roundVec\_perm}, \lean{GridLaw.distance}).
-\item \emph{Optimum.} \lean{Exact B r d w D} says that every rule of the above form with $N > 0$ and
-  \lean{Budget p }$\delta$, for every list of $B - d$ positive parts with sum $B$, has $N w \le D \delta$, and that
-  one rule with $D > 0$ outcomes for one such list has variation at most $w/D$ in 1-Wasserstein distance.
+  (\lean{roundVec\_perm}, \lean{cyclic\_wasserstein}).
+\item \emph{Optimum.} \lean{Optimum F B r d v} says that every rule for every list of $B - d$ positive parts with sum
+  $B$ has variation in mean at least \lean{v}, and that one rule for one such list has variation at most \lean{v} in
+  1-Wasserstein distance. \lean{MeanOptimum} has the variation in mean in both places. Lists that are not generating
+  have no rule and need no exclusion.
 \end{itemize}
 
 \section{Related work}\label{sec:related}

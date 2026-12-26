@@ -11,7 +11,7 @@ these two amounts fixed.
 
 namespace Coordination.Denominations.Minimax
 
-private theorem endpoints {ds x i : List Nat} (path : Route ds x i)
+theorem endpoints {ds x i : List Nat} (path : Route ds x i)
     (pos : Counts.positive ds) (a b c : Nat) (zs : List Nat)
     (shape : x = a :: b :: c :: zs) (tiny : ∀ z ∈ zs, z ≤ 1) :
     i.count 0 + i.count 1 + i.count 2 + zs.sum = ds.length ∧
@@ -105,7 +105,7 @@ private theorem expected (pos : Counts.positive ds) (hr : 3 ≤ r) (a b : Nat) (
 
 /-- At a vertex s = 0. On the way to the next vertex the first
 recipient gets s of the singletons while the second amount stays fixed. -/
-private def request (B r t s : Nat) : List Nat :=
+def request (B r t s : Nat) : List Nat :=
   (1+t+s) :: (1+(B-r-t)) :: (List.replicate (r-2-s) 1 ++ List.replicate s 0)
 
 private theorem onChain (pos : Counts.positive ds) (hr : 3 ≤ r) (hB : r < ds.sum)
@@ -248,7 +248,7 @@ theorem lower_nine (p : Law ds 5 N) (pos : Counts.positive ds) (hB : ds.sum = 9)
   omega
 
 
-private theorem count_min {x i : List Nat} (route : Route ds x i)
+theorem count_min {x i : List Nat} (route : Route ds x i)
     (small : ∀ a ∈ ds, a ≤ 2) (j : Nat) : x[j]?.getD 0 ≤ 2 * i.count j := by
   rw [← Counts.amount_eq j route]
   induction route with

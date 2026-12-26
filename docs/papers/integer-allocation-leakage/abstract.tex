@@ -8,6 +8,6 @@ present a rule, systematic sampling with one uniform offset over $d$ twos and $B
 bound when $r - 2$ divides $B - r$ and $2d \le B - r$, and when $r$ is even, $r - 2$ divides $B - r + 1$ and
 $2d \le B - r + 1$; the same value is optimal in 1-Wasserstein distance between laws of the part count. Outside
 these families the bound can be unattainable ($r = 5$, $B = 9$, $d \in \{1, 2\}$) and a part of size three
-necessary ($r = 3$, $B = 10$, $d = 4$). Lean~4 checks the results for rational allocation rules and
-couplings; the lower bounds are proved here for arbitrary probability laws. Exact rational linear programming
-gives 75 mean optima for $r \le 6$, $B \le 13$.
+necessary ($r = 3$, $B = 10$, $d = 4$). We also determine 75 optima in mean for $r \le 6$, $B \le 13$ by linear
+programming with exact primal and dual certificates. All results, certificates included, are machine-checked in Lean~4
+for probability laws and couplings with weights in an arbitrary ordered field.

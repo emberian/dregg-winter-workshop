@@ -14,7 +14,8 @@ inductive Kind where
   | thm    -- theorem: signature
   | defn   -- definition: signature and body
   | sig    -- definition: signature only
-  | group  -- a type with its constructors or fields: signatures
+  | group  -- a type with its constructors: signatures
+  | struct -- a structure or class with the types of its fields
   deriving BEq
 
 structure Target where
@@ -31,32 +32,45 @@ def targets : Array Target := #[
   -- the model
   ⟨"Route", .group, M "Denominations", [D "Route", D "Route.done", D "Route.give"]⟩,
   ⟨"Positive", .defn, M "Denominations", [D "Counts.positive"]⟩,
-  ⟨"Count", .defn, M "Denominations", [D "Counts.count"]⟩,
-  ⟨"Law", .group, M "DenominationsModel", [X "Law", X "Law.choices", X "Law.size", X "Law.valid"]⟩,
-  ⟨"Budget", .defn, M "DenominationsModel", [X "Budget"]⟩,
+  ⟨"OrderedField", .struct, M "DenominationsField", [X "OrderedField", X "OrderedField.zero", X "OrderedField.one", X "OrderedField.add_assoc", X "OrderedField.add_comm", X "OrderedField.add_zero", X "OrderedField.add_neg", X "OrderedField.mul_assoc", X "OrderedField.mul_comm", X "OrderedField.mul_one", X "OrderedField.mul_add", X "OrderedField.zero_ne_one", X "OrderedField.mul_inv", X "OrderedField.inv_zero", X "OrderedField.le_trans", X "OrderedField.le_antisymm", X "OrderedField.le_total", X "OrderedField.add_le_add", X "OrderedField.mul_nonneg"]⟩,
+  ⟨"RatField", .sig, M "DenominationsField", [X "instOrderedFieldRat"]⟩,
+  ⟨"Sum", .thm, M "DenominationsField", [X "sum.eq_foldr"]⟩,
+  ⟨"Words", .sig, M "DenominationsRule", [X "words"]⟩,
+  ⟨"MemWords", .thm, M "DenominationsRule", [X "mem_words"]⟩,
+  ⟨"Rule", .struct, M "DenominationsRule", [X "Rule", X "Rule.weight", X "Rule.nonneg", X "Rule.total", X "Rule.support"]⟩,
+  ⟨"Expect", .defn, M "DenominationsRule", [X "Rule.expect"]⟩,
+  ⟨"Mean", .defn, M "DenominationsRule", [X "Rule.mean"]⟩,
+  ⟨"Variation", .defn, M "DenominationsRule", [X "Rule.Variation"]⟩,
+  ⟨"LawOfCount", .defn, M "DenominationsRule", [X "Rule.law"]⟩,
   ⟨"Gap", .defn, M "DenominationsTransport", [X "gap"]⟩,
-  ⟨"Cost", .defn, M "DenominationsTransport", [X "cost"]⟩,
-  ⟨"Copies", .defn, M "DenominationsTransport", [X "copies"]⟩,
-  ⟨"Coupling", .defn, M "DenominationsTransport", [X "Coupling"]⟩,
-  ⟨"Within", .defn, M "DenominationsTransport", [X "Within"]⟩,
-  ⟨"OptimalCost", .defn, M "DenominationsTransport", [X "OptimalCost"]⟩,
-  ⟨"TransportBudget", .defn, M "DenominationsTransport", [X "TransportBudget"]⟩,
-  ⟨"Exact", .defn, M "DenominationsMinimax", [X "Exact"]⟩,
-  -- known: generating multisets
+  ⟨"Joint", .defn, M "DenominationsRule", [X "Joint"]⟩,
+  ⟨"Expense", .defn, M "DenominationsRule", [X "expense"]⟩,
+  ⟨"Wasserstein", .defn, M "DenominationsRule", [X "Wasserstein"]⟩,
+  ⟨"Transport", .defn, M "DenominationsRule", [X "Rule.Transport"]⟩,
+  ⟨"MeanOptimum", .defn, M "DenominationsOptima", [X "MeanOptimum"]⟩,
+  ⟨"Optimum", .defn, M "DenominationsOptima", [X "Optimum"]⟩,
+  -- generating multisets
   ⟨"Universal", .defn, M "Denominations", [D "universal"]⟩,
-  ⟨"Covers", .defn, M "Denominations", [D "covers"]⟩,
   ⟨"Small", .defn, M "Denominations", [D "small"]⟩,
+  ⟨"Covers", .defn, M "Denominations", [D "covers"]⟩,
   ⟨"Criterion", .thm, M "Denominations", [D "criterion"]⟩,
   ⟨"CheckIff", .thm, M "Denominations", [D "check_iff"]⟩,
   ⟨"Sharp", .thm, M "Denominations", [D "sharp"]⟩,
+  ⟨"UnitsNeeded", .thm, M "DenominationsTable", [X "units_needed"]⟩,
+  ⟨"TwosUniversal", .thm, M "DenominationsTable", [X "twos_universal"]⟩,
   -- Result 1
-  ⟨"ZeroIff", .thm, M "DenominationsMinimax", [X "zero_iff"]⟩,
-  ⟨"LowerShort", .thm, M "DenominationsLower", [X "lower_short"]⟩,
-  ⟨"LowerDivisible", .thm, M "DenominationsLower", [X "lower_divisible"]⟩,
-  ⟨"LowerSucc", .thm, M "DenominationsLower", [X "lower_succ"]⟩,
+  ⟨"LowerShort", .thm, M "DenominationsGeneral", [X "Rule.lower_short"]⟩,
+  ⟨"LowerDivisible", .thm, M "DenominationsGeneral", [X "Rule.lower_divisible"]⟩,
+  ⟨"LowerSucc", .thm, M "DenominationsGeneral", [X "Rule.lower_succ"]⟩,
+  ⟨"ZeroIff", .thm, M "DenominationsGeneral", [X "Rule.zero_iff"]⟩,
   -- Result 2
-  ⟨"Targets", .group, M "DenominationsModel",
-    [X "Targets", X "Targets.fill", X "Targets.length", X "Targets.total", X "Targets.cap", X "Targets.width"]⟩,
+  ⟨"CouplingLower", .thm, M "DenominationsRule", [X "Rule.coupling_lower"]⟩,
+  ⟨"Differ", .thm, M "DenominationsRule", [X "Joint.differ"]⟩,
+  ⟨"TransportMean", .thm, M "DenominationsRule", [X "Rule.Transport.variation"]⟩,
+  ⟨"Law", .struct, M "DenominationsModel", [X "Law", X "Law.choices", X "Law.size", X "Law.valid"]⟩,
+  ⟨"LawRule", .sig, M "DenominationsRule", [X "Law.rule"]⟩,
+  ⟨"LawRuleLaw", .thm, M "DenominationsRule", [X "Law.rule_law"]⟩,
+  ⟨"Targets", .struct, M "DenominationsModel", [X "Targets", X "Targets.fill", X "Targets.length", X "Targets.total", X "Targets.cap", X "Targets.width"]⟩,
   ⟨"Parts", .defn, M "DenominationsRoutes", [X "parts"]⟩,
   ⟨"RoundGet", .thm, M "DenominationsOffset", [X "roundVec_get"]⟩,
   ⟨"RoundMean", .thm, M "DenominationsOffset", [X "roundVec_mean"]⟩,
@@ -66,41 +80,47 @@ def targets : Array Target := #[
   ⟨"AssignSpec", .thm, M "DenominationsRoutes", [X "assign_spec"]⟩,
   ⟨"SampleSpec", .thm, M "DenominationsTransport", [X "sample_spec"]⟩,
   ⟨"Cyclic", .defn, M "DenominationsTransport", [X "cyclic"]⟩,
-  ⟨"CountGrid", .defn, M "DenominationsTransport", [X "countGrid"]⟩,
-  ⟨"GridLaw", .defn, M "DenominationsTransport", [X "GridLaw"]⟩,
-  ⟨"CyclicGrid", .thm, M "DenominationsTransport", [X "cyclic_grid"]⟩,
+  ⟨"Count", .defn, M "Denominations", [D "Counts.count"]⟩,
   ⟨"CyclicMean", .thm, M "DenominationsTransport", [X "cyclic_mean"]⟩,
-  ⟨"Distance", .thm, M "DenominationsTransport", [X "GridLaw.distance"]⟩,
-  ⟨"CouplingLower", .thm, M "DenominationsTransport", [X "coupling_lower"]⟩,
-  ⟨"CyclicUpper", .thm, M "DenominationsTransport", [X "cyclic_upper"]⟩,
-  ⟨"TransportMean", .thm, M "DenominationsTransport", [X "TransportBudget.mean"]⟩,
+  ⟨"CyclicWasserstein", .thm, M "DenominationsOptima", [X "cyclic_wasserstein"]⟩,
+  ⟨"CyclicRule", .thm, M "DenominationsOptima", [X "cyclic_rule"]⟩,
   -- Result 3
   ⟨"IntervalSums", .thm, M "DenominationsTargets", [X "intervalSums"]⟩,
   ⟨"GreedySpec", .thm, M "DenominationsTargets", [X "greedy_spec"]⟩,
   ⟨"LinearTargets", .sig, M "DenominationsTargets", [X "linearTargets"]⟩,
-  ⟨"LinearUpper", .thm, M "DenominationsMinimax", [X "linear_upper"]⟩,
-  ⟨"ExactDivisible", .thm, M "DenominationsMinimax", [X "exact_divisible"]⟩,
+  ⟨"LinearRule", .thm, M "DenominationsOptima", [X "linear_rule"]⟩,
+  ⟨"OptimumDivisible", .thm, M "DenominationsOptima", [X "optimum_divisible"]⟩,
   -- Result 4
   ⟨"ParityTargets", .sig, M "DenominationsTargets", [X "parityTargets"]⟩,
-  ⟨"ParityUpper", .thm, M "DenominationsMinimax", [X "parity_upper"]⟩,
-  ⟨"ExactEven", .thm, M "DenominationsMinimax", [X "exact_even"]⟩,
-  ⟨"FourRecipients", .thm, M "DenominationsMinimax", [X "four_recipients"]⟩,
+  ⟨"ParityRule", .thm, M "DenominationsOptima", [X "parity_rule"]⟩,
+  ⟨"OptimumEven", .thm, M "DenominationsOptima", [X "optimum_even"]⟩,
+  ⟨"FourRecipients", .thm, M "DenominationsOptima", [X "optimum_four_recipients"]⟩,
   -- Result 5
-  ⟨"LowerNine", .thm, M "DenominationsLower", [X "lower_nine"]⟩,
+  ⟨"LowerNine", .thm, M "DenominationsGeneral", [X "Rule.lower_nine"]⟩,
   ⟨"NineScore", .defn, M "DenominationsTargets", [X "nineScore"]⟩,
   ⟨"NineTargets", .sig, M "DenominationsTargets", [X "nineTargets"]⟩,
-  ⟨"ExactNine", .thm, M "DenominationsMinimax", [X "exact_nine"]⟩,
+  ⟨"OptimumNine", .thm, M "DenominationsOptima", [X "optimum_nine"]⟩,
+  ⟨"LowerSix", .thm, M "DenominationsGeneral", [X "Rule.lower_six"]⟩,
+  ⟨"SixTargets", .sig, M "DenominationsOptima", [X "sixTargets"]⟩,
+  ⟨"OptimumSix", .thm, M "DenominationsOptima", [X "optimum_six"]⟩,
   -- Result 6
-  ⟨"TwosBoundary", .thm, M "DenominationsTen", [X "twos_boundary"]⟩,
-  ⟨"TwosLower", .thm, M "DenominationsTen", [X "twos_lower"]⟩,
+  ⟨"TwosBoundary", .thm, M "DenominationsOptima", [X "Rule.twos_boundary"]⟩,
   ⟨"TenMean", .defn, M "DenominationsTen", [X "tenMean"]⟩,
   ⟨"TenLaw", .sig, M "DenominationsTen", [X "tenLaw"]⟩,
   ⟨"TenMarginal", .thm, M "DenominationsTen", [X "ten_marginal"]⟩,
-  ⟨"TenUpper", .thm, M "DenominationsTen", [X "ten_upper"]⟩,
-  ⟨"TenTransport", .thm, M "DenominationsMinimax", [X "ten_transport"]⟩,
-  ⟨"ExactTen", .thm, M "DenominationsMinimax", [X "exact_ten"]⟩,
-  ⟨"Separation", .thm, M "DenominationsMinimax", [X "separation"]⟩,
-  ⟨"FourUnits", .thm, M "DenominationsMinimax", [X "four_units"]⟩
+  ⟨"OptimumTen", .thm, M "DenominationsOptima", [X "optimum_ten"]⟩,
+  ⟨"FourUnits", .thm, M "DenominationsOptima", [X "optimum_four_units"]⟩,
+  ⟨"ThreeNeeded", .thm, M "DenominationsGeneral", [X "Rule.three_needed"]⟩,
+  ⟨"TenUnique", .thm, M "DenominationsOptima", [X "ten_unique"]⟩,
+  -- Result 7
+  ⟨"Average", .defn, M "DenominationsSymmetry", [X "Rule.average"]⟩,
+  ⟨"AverageClose", .thm, M "DenominationsSymmetry", [X "Rule.average_close"]⟩,
+  ⟨"AverageBound", .thm, M "DenominationsSymmetry", [X "Rule.average_bound"]⟩,
+  ⟨"Row", .struct, M "DenominationsCertificates", [X "Row", X "Row.r", X "Row.B", X "Row.values"]⟩,
+  ⟨"TableSize", .thm, M "DenominationsTable", [X "table_size"]⟩,
+  ⟨"TableOptimum", .thm, M "DenominationsTable", [X "table_optimum"]⟩,
+  ⟨"TableEnd", .thm, M "DenominationsTable", [X "table_end"]⟩,
+  ⟨"ThreeNeededFour", .thm, M "DenominationsTable", [X "three_needed_four"]⟩
 ]
 
 /-- Escape TeX. Identifiers can break after dots and underscores. -/
@@ -114,7 +134,9 @@ def texChar : Char → String
   | '↦' => "\\ensuremath{\\mapsto}" | '↔' => "\\ensuremath{\\leftrightarrow}" | '¬' => "\\ensuremath{\\neg}"
   | '∧' => "\\ensuremath{\\land}" | '∨' => "\\ensuremath{\\lor}" | '≠' => "\\ensuremath{\\ne}"
   | '≤' => "\\ensuremath{\\le}" | '≥' => "\\ensuremath{\\ge}" | '∈' => "\\ensuremath{\\in}"
-  | '∉' => "\\ensuremath{\\notin}" | '×' => "\\ensuremath{\\times}" | '∘' => "\\ensuremath{\\circ}"
+  | '∉' => "\\ensuremath{\\notin}" | 'ε' => "\\ensuremath{\\varepsilon}" | 'μ' => "\\ensuremath{\\mu}" | 'ν' => "\\ensuremath{\\nu}"
+  | 'π' => "\\ensuremath{\\pi}" | '⁻' => "\\ensuremath{{}^{-}}" | '¹' => "\\ensuremath{{}^{1}}"
+  | '×' => "\\ensuremath{\\times}" | '∘' => "\\ensuremath{\\circ}"
   | '·' => "\\ensuremath{\\cdot}" | '⟨' => "\\ensuremath{\\langle}" | '⟩' => "\\ensuremath{\\rangle}"
   | '∣' => "\\ensuremath{\\mid}" | '⋯' => "\\ensuremath{\\cdots}" | 'α' => "\\ensuremath{\\alpha}"
   | 'δ' => "\\ensuremath{\\delta}" | 'λ' => "\\ensuremath{\\lambda}"
@@ -127,7 +149,7 @@ def keyword (env : Environment) (decl : Name) : String :=
   if (env.getProjectionFnInfo? decl).isSome then "field" else
   match env.find? decl with
   | some (.thmInfo _) => "theorem"
-  | some (.inductInfo _) => if isStructure env decl then "structure" else "inductive"
+  | some (.inductInfo _) => if isClass env decl then "class" else if isStructure env decl then "structure" else "inductive"
   | some (.ctorInfo _) => "constructor"
   | some (.defnInfo _) => "def"
   | _ => "constant"
@@ -154,12 +176,18 @@ def render (env : Environment) (t : Target) : IO (String × List Name) := do
       | .defn, .defnInfo _ => pure ()
       | .sig, .defnInfo _ => pure ()
       | .group, _ => pure ()
+      | .struct, _ => pure ()
       | _, _ => throwError "{decl} is not a definition"
       for ax in (← collectAxioms decl).toList do
         unless allowed.contains ax do throwError "{decl} depends on {ax}"
         unless axs.contains ax do axs := ax :: axs
       let sig ← (PrettyPrinter.ppSignature decl).run' {} {}
       let mut one := keyword env decl ++ " " ++ sig.fmt.pretty 62
+      -- A field is printed with the parameters of its structure left out.
+      if let some proj := env.getProjectionFnInfo? decl then
+        let type ← (forallBoundedTelescope info.type (some (proj.numParams + 1)) fun _ t => do
+          return (← ppExpr t)).run' {} {}
+        one := "  " ++ (Format.group (Format.nest 4 (format decl.getString! ++ " :" ++ Format.line ++ type))).pretty 62
       if t.kind == .defn then
         let body ← (lambdaTelescope info.value! fun _ b => do
           return (← ppExpr b)).run' {} {}
@@ -199,3 +227,8 @@ run_cmd do
       let paths := Coordination.Denominations.Minimax.tenLaw.choices x
       rows := rows.push (x,paths)
   IO.FS.writeFile "tickets.json" (toJson rows).pretty
+
+/- Export the rows whose entries table_optimum proves. -/
+run_cmd do
+  let rows := Coordination.Denominations.Minimax.table.map fun w => (w.r, w.B, w.values)
+  IO.FS.writeFile "table.json" (toJson rows).pretty

@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from fractions import Fraction
 from itertools import product
 import hashlib
 import json
@@ -46,11 +47,13 @@ def source_table(work, decls):
     """Git object names for the specific files in this build, without invoking Git."""
     counts = Counter(mod.split(".")[-1] for _, mod in decls)
     out = []
-    for suffix in ("", "Model", "Lower", "Targets", "Offset", "Routes", "Transport", "Ten", "Minimax"):
+    for suffix in ("", "Model", "Lower", "Targets", "Offset", "Routes", "Transport", "Ten", "Minimax",
+                   "Field", "Rule", "General", "Symmetry", "Optima", "Enumeration", "Duality",
+                   "Tickets", "Certificates", "TableThree", "TableMore", "Table", "MinimaxAudit"):
         name = "Denominations" + suffix
         data = (work / "proofs" / "Coordination" / (name + ".lean")).read_bytes()
         blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False)
-        out.append(r"\texttt{%s} & \texttt{%s} & %d \\" % (name, blob.hexdigest(), counts.pop(name)))
+        out.append(r"\texttt{%s} & \texttt{%s} & %d \\" % (name, blob.hexdigest(), counts.pop(name, 0)))
     if counts:
         raise ValueError(f"unlisted source modules: {counts}")
     return "\n".join(out) + "\n"
@@ -72,12 +75,13 @@ def signatures(work):
         raise ValueError("missing or duplicate statement")
     groups = {
         "Lower": "LowerShort LowerDivisible LowerSucc ZeroIff",
-        "Round": "SampleSpec CyclicGrid CyclicMean Distance CyclicUpper",
-        "First": "LinearTargets LinearUpper ExactDivisible",
-        "Second": "ParityTargets ParityUpper ExactEven FourRecipients",
-        "Nine": "LowerNine NineTargets ExactNine",
-        "Three": "TwosBoundary TwosLower TenLaw TenTransport ExactTen Separation FourUnits",
-        "Known": "Criterion CheckIff Sharp",
+        "Round": "SampleSpec CyclicMean CouplingLower CyclicWasserstein CyclicRule",
+        "First": "LinearTargets LinearRule OptimumDivisible",
+        "Second": "ParityTargets ParityRule OptimumEven FourRecipients",
+        "Nine": "LowerNine OptimumNine LowerSix OptimumSix",
+        "Three": "TwosBoundary OptimumTen FourUnits ThreeNeeded TenUnique",
+        "Table": "TableSize TableOptimum TableEnd ThreeNeededFour",
+        "Known": "Criterion CheckIff Sharp UnitsNeeded TwosUniversal",
     }
     symbols = {"propext": "P", "Classical.choice": "C", "Quot.sound": "Q"}
     macros = []
@@ -118,6 +122,32 @@ def tickets(work):
 
 
 
+def certificates(work):
+    """The two certificate modules are the program's output, and Lean proved the printed table."""
+    subprocess.run([sys.executable, "-B", "alloc_lp.py", "--lean", "."], cwd=work, check=True)
+    for name in ("DenominationsTableThree.lean", "DenominationsTableMore.lean"):
+        if (work / name).read_bytes() != (work / "proofs" / "Coordination" / name).read_bytes():
+            raise ValueError(f"{name} differs from the output of alloc_lp.py --lean")
+        (work / name).unlink()
+    table = subprocess.check_output([sys.executable, "-B", "alloc_lp.py"], cwd=work, text=True)
+    printed = {}
+    for line in table.splitlines()[1:]:
+        key, values = line.split("|")
+        if values.split():
+            printed[tuple(map(int, key.split()))] = [Fraction(v) for v in values.split()]
+    proved = {(r, B): [Fraction(*v) for v in values]
+              for r, B, values in rows_of(json.loads((work / "table.json").read_text()))}
+    if proved != printed or sum(map(len, proved.values())) != 75:
+        raise ValueError("the table proved in Lean is not the printed table")
+    print("Lean proves the 75 printed optima from the generated certificates.", flush=True)
+
+
+def rows_of(rows):
+    """Lean prints a nested pair as a flat list or as nested pairs."""
+    for row in rows:
+        yield row if len(row) == 3 else (row[0], *row[1])
+
+
 def verify(work, refresh):
     env = os.environ.copy()
     for key in ("LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "ELAN_TOOLCHAIN"):
@@ -126,6 +156,7 @@ def verify(work, refresh):
     subprocess.run(["lake", "build", "+ExtractTheorems"], cwd=work, env=env, check=True)
     result, axioms, sources = signatures(work)
     print("Checking the exact LP frontier ...", flush=True)
+    certificates(work)
     table = subprocess.check_output([sys.executable, "-B", "alloc_lp.py", "--tex"],
                                     cwd=work, text=True)
     for name, content in zip(INCLUDES, [result, axioms, sources, tickets(work), table]):
