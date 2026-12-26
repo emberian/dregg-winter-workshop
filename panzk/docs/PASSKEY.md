@@ -42,8 +42,8 @@ one-time-padded MACs:
    it by Zero-Knowledge Quad-GKR over `C(F_{p_256})` (`v_2(p_256 + 1) = 96`, twin-coset DIF
    Circle-FFT) with a multiplicative sign-encoded (`sigma(x) = 1 - 2x`) 3-rep `GF(2^128)` `MacLink`
    with zero Phase-2 commitment, and opens with one-round interleaved hiding Circle-BaseFold. The
-   linked proof of one signature is 83,319 B at `Everyday80` and 160,217 B at `Standard128`
-   (17b6a1a33). The earlier `F_p` constructions (the `Fp61` linked descriptor `p256_ecdsa_a_linked`
+   linked proof of one signature is 80,983 B at `Everyday80` and 156,121 B at `Standard128`
+   (one seed; the paths of another differ by some hundred bytes). The earlier `F_p` constructions (the `Fp61` linked descriptor `p256_ecdsa_a_linked`
    with its WHIR and `Ring71`-tail openings, and the hand-written circle circuit) are deleted.
 2. **Binary half (Unified `GF(2^64)` Binary Spine, `ZkSpinePasskeyProof`, magic `ZKP2`):** commits
    the wire-deduplicated Pancake glue, the SHA-256 compressions, and the `clientDataJSON` DFA on
@@ -75,15 +75,15 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Legacy `Fp61` WHIR+`Ring71` (`17c840e`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
 | Unified Binary Spine + hand-written circle P-256 | `Everyday80` (opt-in) | 114,846 | 81,677 | 196,580 (`192.0 KiB`) | 513.6 ms | 129.5 ms | 264 |
 | Unified Binary Spine + hand-written circle P-256 | `Standard128` (`QROM-128`) | 175,622–177,022 | 157,153–158,753 | 334,232–335,382 (`326.4–327.5 KiB`) | 599.0 ms | 191.7–197.7 ms | 307 |
-| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Everyday80` (opt-in)** | **89,292** | **83,383** | **172,732** (`168.7 KiB`) | — | — | — |
-| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Standard128` (`QROM-128`)** | **109,116** | **160,667** | **269,840** (`263.5 KiB`) | — | — | — |
+| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Everyday80` (opt-in)** | **75,388** | **81,239** | **156,684** (`153.0 KiB`) | — | — | — |
+| **Binary Spine + sidecar linked P-256 (Lean-emitted circuit)** | **`Standard128` (`QROM-128`)** | **106,428** | **156,221** | **262,706** (`256.5 KiB`) | — | — | — |
 
 The two bold rows are the current construction: the P-256 half is the Lean-emitted circuit in the
 sidecar's linked mode (2329569fb, 17b6a1a33). Sizes only, from `panzk-passkey`'s `proof_budget` test on
-persvati after 17b6a1a33 (`persvati:/home/ember/mdpool/sidecar-lane/logs/run-t3-proof_budget.log`;
+2026-12-26 (`docs/notes/proof-size-accounting.md` has where the bytes go;
 `valid` vector, `clientDataJSON` 132 B; each total is the two halves, 48 B of MACs and 9 B of framing). At `Standard128` the
-`valid_uv_required` vector is 268,766 B and `valid_chrome_member` (`clientDataJSON` 241 B) is
-296,728 B. The rows above them are the hand-written circle circuit. The two hand-written unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
+`valid_uv_required` vector is 265,092 B and `valid_chrome_member` (`clientDataJSON` 241 B) is
+292,666 B. The rows above them are the hand-written circle circuit. The two hand-written unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
 `Everyday80`), after the ZK-Ligero leaf salts and query counts, the ZK-Ligero opening's committing
 only the rows that hold payload, and the linked `Standard128` circle opening's move to rate `1/256`
 (64 queries, `m = 24`). Their prove, verify and RSS columns are the earlier EPYC measurements, and
@@ -93,8 +93,8 @@ profile at `opt-level = 3`) the rate-`1/256` circle opening raised one `Standard
 domain tables and codeword are four times the rate-`1/64` ones.
 
 **Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). Every vector of the current
-construction is inside it: 269,840 B for `valid` and 296,728 B for `valid_chrome_member` at
-`Standard128`, 172,732 B for `valid` at `Everyday80`. The hand-written construction's `Standard128` row
+construction is inside it: 262,706 B for `valid` and 292,666 B for `valid_chrome_member` at
+`Standard128`, 156,684 B for `valid` at `Everyday80`. The hand-written construction's `Standard128` row
 was over it by `27,032–28,182 B`. `tests/proof_budget.rs` asserts a
 `338,000 B` ceiling that may only be lowered (`scripts/fast_gate.sh` runs it), and carries the 300 KiB assertion as an ignored test
 (`cargo test --release -p panzk-passkey --test proof_budget -- --ignored`).
@@ -102,10 +102,10 @@ was over it by `27,032–28,182 B`. `tests/proof_budget.rs` asserts a
 Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
 embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
 
-Standalone `dsig-sidecar` P-256 ECDSA (one signature, without `MacLink`), measured on persvati at load
-43-64 (17b6a1a33; bytes exact, times indicative): `Everyday80` `70,890 B`, prove `22-23 ms`, verify
-`15 ms`; `Standard128` (`QROM-128`) `133,390 B`, prove `52 ms`, verify `31 ms`. Linked: `83,319 B` /
-`160,217 B`, prove `36-37 ms` / `216-219 ms`, verify `17 ms` / `35-37 ms`.
+Standalone `dsig-sidecar` P-256 ECDSA (one signature, without `MacLink`), the bytes of 2026-12-26 and the
+times, which are indicative, of persvati at load 43-64 at 17b6a1a33: `Everyday80` `68,554 B`, prove `22-23 ms`, verify
+`15 ms`; `Standard128` (`QROM-128`) `126,734 B`, prove `52 ms`, verify `31 ms`. Linked: `80,983 B` /
+`156,121 B`, prove `36-37 ms` / `216-219 ms`, verify `17 ms` / `35-37 ms`.
 
 ## In the browser (`wasm32`, `+simd128`)
 

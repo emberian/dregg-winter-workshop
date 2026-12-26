@@ -3026,7 +3026,7 @@ fn hypercube_monomial_transform<E: ChallengeField>(v: &mut [E]) {
 /// the verifier computes itself, by folding the fibers `known` (sorted) it checked in stage `i`: an opened
 /// fiber of stage `i + 1` is sent without them. Calls `f(fiber_index, offset, Some(rank in known))` for an
 /// elided symbol and `f(fiber_index, offset, None)` for a sent one, in wire order.
-fn for_each_inner_symbol(fibers: &[usize], k: usize, known: &[usize], mut f: impl FnMut(usize, usize, Option<usize>)) {
+pub(crate) fn for_each_inner_symbol(fibers: &[usize], k: usize, known: &[usize], mut f: impl FnMut(usize, usize, Option<usize>)) {
     let width = 1usize << k;
     let mut at = 0usize;
     for (idx, &q) in fibers.iter().enumerate() {

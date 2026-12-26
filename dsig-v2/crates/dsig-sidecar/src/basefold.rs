@@ -13,8 +13,9 @@
 //!   `2^steps`-point fibers as leaves, until `2^final_log` coefficients remain; those are sent in
 //!   the clear. Every query index `i` of the first tree is position `i` of the first later
 //!   codeword; its fiber there is leaf `i >> steps`, and the fold of that fiber is position
-//!   `i >> steps` of the next codeword. Each opened fiber must hold the previous round's folded
-//!   value at the query's slot; the last fold must match the clear coefficients. Proof size and
+//!   `i >> steps` of the next codeword. From the second later round on the proof leaves out of each
+//!   opened fiber the symbols the queries reach: the previous round's folds are those symbols, and
+//!   the fiber's path checks them. The last fold must match the clear coefficients. Proof size and
 //!   the query checks grow as `O(queries * log^2 N)`; folding the weight vector is still linear.
 //!   The later trees carry no salts: everything they commit is a function of `g`, which the
 //!   one-round mode reveals in full, so the multi-round mode reveals no more than it does.
@@ -25,6 +26,11 @@
 //!   2. the single scalar symbol `R[i]` of the independent folded mask polynomial (`32 B` for
 //!      `Everyday80`, `64 B` for `Standard128`), and
 //!   3. a per-leaf random salt (`16 B` for `Everyday80`, `32 B` for `Standard128`).
+//!
+//!   The proof carries 1 and 3 of each queried leaf. `R[i]` is the one value the fold equation
+//!   `g[i] = Fold_r(f_0[i]) + beta R[i]` leaves for it (`beta != 0`), with `g[i]` read from the clear
+//!   coefficients or from the next round's opened fiber; the verifier solves for it and hashes it
+//!   into the leaf, so the Merkle path checks the fold.
 //! * **Two security profiles (default: `Everyday80`):**
 //!   - [`CircleP256Profile::Everyday80`]: `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and
 //!     `>= 128`-bit classical ROM, `32 B` TurboSHAKE256 digests, base-field `Fp256` challenges,
@@ -65,7 +71,7 @@ const LEAF_PREFIX: u8 = 0x00;
 const NODE_PREFIX: u8 = 0x01;
 /// Leaf prefix of the later rounds' trees (a fiber of folded-codeword scalars).
 const FOLD_LEAF_PREFIX: u8 = 0x02;
-const WIRE_MAGIC: &[u8; 4] = b"CBF1";
+const WIRE_MAGIC: &[u8; 4] = b"CBF2";
 
 /// Security profile for native `Circle-P256`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -491,6 +497,22 @@ fn write_fold_leaf<S: Scalar>(fiber: &[S], buf: &mut [u8]) {
     }
 }
 
+/// For each symbol of the fibers `leaves` (`2^steps` positions each) in order, which of the sorted
+/// unique positions `pos` it is at, if one of them.
+fn reached<'a>(pos: &'a [usize], leaves: &'a [usize], steps: usize) -> impl Iterator<Item = Option<usize>> + 'a {
+    let mut next = 0;
+    leaves.iter().flat_map(move |&l| (l << steps)..(l + 1) << steps).map(move |p| {
+        let here = pos.get(next) == Some(&p);
+        next += usize::from(here);
+        here.then(|| next - 1)
+    })
+}
+
+/// `fibers`, those of `leaves` in full, without the symbols at the positions `pos`.
+fn unreached<S: Scalar>(fibers: &[S], pos: &[usize], leaves: &[usize], steps: usize) -> Vec<S> {
+    fibers.iter().zip(reached(pos, leaves, steps)).filter(|(_, at)| at.is_none()).map(|(&v, _)| v).collect()
+}
+
 /// The sorted unique leaves `p >> steps` of the sorted positions `pos`.
 fn shifted_unique(pos: &[usize], steps: usize) -> Vec<usize> {
     let mut out: Vec<usize> = pos.iter().map(|&p| p >> steps).collect();
@@ -866,7 +888,7 @@ impl Salts {
 
 /// A committed codeword and its tree: in host memory, or resident on the attached device.
 enum Codeword<S: Scalar> {
-    Host { code0: Buf<S::Base>, code_r: Buf<S>, tree: VarMerkleTree },
+    Host { code0: Buf<S::Base>, tree: VarMerkleTree },
     Device { root: Vec<u8>, resident: Box<dyn DeviceCodeword> },
 }
 
@@ -977,7 +999,8 @@ pub struct CircleFoldRound<S: Scalar> {
     pub root: Vec<u8>,
     /// The round's `steps` degree-2 sumcheck round polynomials `(p(0), p(2))`.
     pub sumcheck: Vec<[S; 2]>,
-    /// The fibers at the round's queried leaves (ascending, unique), `2^steps` scalars each.
+    /// The fibers at the round's queried leaves (ascending, unique), `2^steps` scalars each; after
+    /// the first later round without the symbols at the queried positions ([`unreached`]).
     pub opened: Vec<S>,
     /// Octopus-deduplicated Merkle sibling digests (packed flat).
     pub merkle_siblings: Vec<u8>,
@@ -999,8 +1022,6 @@ pub struct CircleBaseFoldProof<S: Scalar> {
     pub pow_nonce: u64,
     /// Opened base-field fibers (`queries * 2^fold0` `Fp256` elements).
     pub opened_fibers: Vec<S::Base>,
-    /// Opened folded mask symbols `R[idx]` (`queries` elements of `S`).
-    pub opened_r: Vec<S>,
     /// Opened per-leaf salts (`queries * salt_bytes` bytes).
     pub opened_salts: Vec<u8>,
     /// Octopus-deduplicated Merkle sibling digests (packed flat).
@@ -1008,9 +1029,9 @@ pub struct CircleBaseFoldProof<S: Scalar> {
 }
 
 impl<S: Scalar> CircleBaseFoldProof<S> {
-    /// Wire form. One-round proofs keep the `CBF1` layout; multi-round proofs add the two schedule
-    /// bytes after the header, each round's root and sumcheck after the mask claim, and each
-    /// round's openings (counted) after the first tree's.
+    /// Wire form (`CBF2`). Multi-round proofs add the two schedule bytes after the header, each
+    /// round's root and sumcheck after the mask claim, and each round's openings (counted) after
+    /// the first tree's.
     pub fn to_bytes(&self, params: &CircleBaseFoldParams) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len(params));
         out.extend_from_slice(WIRE_MAGIC);
@@ -1043,14 +1064,11 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
             out.resize(at + <S::Base as PrimeField>::BYTES, 0);
             f.write_le(&mut out[at..]);
         }
-        for r in &self.opened_r {
-            r.append_bytes(&mut out);
-        }
         out.extend_from_slice(&self.opened_salts);
         out.extend_from_slice(&(self.merkle_siblings.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.merkle_siblings);
-        for (round, &steps) in self.rounds.iter().zip(&params.round_steps()) {
-            out.extend_from_slice(&((round.opened.len() >> steps) as u32).to_le_bytes());
+        for round in &self.rounds {
+            out.extend_from_slice(&(round.opened.len() as u32).to_le_bytes());
             for v in &round.opened {
                 v.append_bytes(&mut out);
             }
@@ -1137,10 +1155,6 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
             opened_fibers.push(<S::Base as PrimeField>::read_le(&rest[..fb])?);
             rest = &rest[fb..];
         }
-        let mut opened_r = Vec::with_capacity(expected.queries);
-        for _ in 0..expected.queries {
-            opened_r.push(S::read_bytes(&mut rest)?);
-        }
         let opened_salts = take(&mut rest, expected.queries * expected.salt_bytes)?;
         let sib_len = read_u32(&mut rest)?;
         if !sib_len.is_multiple_of(d) {
@@ -1149,11 +1163,10 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
         let merkle_siblings = take(&mut rest, sib_len)?;
 
         for (round, &s) in rounds.iter_mut().zip(&steps) {
-            let count = read_u32(&mut rest)?;
-            if count == 0 || count > expected.queries {
+            let n = read_u32(&mut rest)?;
+            if n > expected.queries << s || n > rest.len() / S::BYTES {
                 return None;
             }
-            let n = count << s;
             round.opened.reserve_exact(n);
             for _ in 0..n {
                 round.opened.push(S::read_bytes(&mut rest)?);
@@ -1173,7 +1186,6 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
             final_poly,
             pow_nonce,
             opened_fibers,
-            opened_r,
             opened_salts,
             merkle_siblings,
         })
@@ -1194,7 +1206,6 @@ impl<S: Scalar> CircleBaseFoldProof<S> {
             + self.final_poly.len() * S::BYTES
             + 8
             + self.opened_fibers.len() * <S::Base as PrimeField>::BYTES
-            + self.opened_r.len() * S::BYTES
             + self.opened_salts.len()
             + 4
             + self.merkle_siblings.len()
@@ -1246,7 +1257,7 @@ pub fn commit<S: Scalar>(
     });
     phase.mark("merkle");
     phase.print_as(|| format!("sidecar commit log_deg={} log_domain={} leaves={num_leaves}", params.log_deg, params.log_domain()));
-    let codeword = Codeword::Host { code0, code_r, tree };
+    let codeword = Codeword::Host { code0, tree };
     let state = CircleProverState { params: *params, coeffs, mask_r, salts: Salts::Bytes(salts), codeword };
     Ok((state.commitment(), state))
 }
@@ -1446,7 +1457,8 @@ enum Weights<'a, S: Scalar> {
 }
 
 /// [`open`], adding one to every entry of later round `shifted_round`'s codeword before it is
-/// committed when given (the tests' codeword that is not the fold of its predecessor).
+/// committed when given (the tests' codeword that is not the fold of its predecessor); the round
+/// after the last is the clear coefficients, which it changes to others of the same claim.
 fn open_with<S: Scalar>(
     state: &CircleProverState<S>,
     weights: Weights<'_, S>,
@@ -1571,6 +1583,10 @@ fn open_with<S: Scalar>(
     };
     S::absorb_slice(t, b"cbf/mask_claim", &[mask_claim]);
     let beta = S::sample_transcript(t);
+    // CBF2 recovers the mask by division. Never emit a proof the reader must reject.
+    if beta.is_zero() {
+        return Err(BaseFoldError::FoldConsistency);
+    }
 
     // Masked folded polynomial `g = Fold_r(f_0) + beta * R`.
     match &mut tables {
@@ -1674,7 +1690,13 @@ fn open_with<S: Scalar>(
         layer += s;
     }
     let final_poly = match tables {
-        Folded::Host(g, _) => g,
+        Folded::Host(mut g, w) => {
+            if shifted_round == Some(steps.len()) && g.len() >= 2 {
+                g[0] += w[1];
+                g[1] -= w[0];
+            }
+            g
+        }
         Folded::Device(mut pair) => scalars_of_words::<S>(&pair.tables().map_err(BaseFoldError::Accelerator)?.0)?,
     };
     S::absorb_slice(t, b"cbf/final_g", &final_poly);
@@ -1696,15 +1718,13 @@ fn open_with<S: Scalar>(
     for (k, &idx) in indices.iter().enumerate() {
         state.salts.read(idx * s_bytes, &mut opened_salts[k * s_bytes..(k + 1) * s_bytes]);
     }
-    let (opened_fibers, opened_r, merkle_siblings) = match &state.codeword {
-        Codeword::Host { code0, code_r, tree } => {
+    let (opened_fibers, merkle_siblings) = match &state.codeword {
+        Codeword::Host { code0, tree } => {
             let mut opened_fibers = Vec::with_capacity(indices.len() * fiber_len);
-            let mut opened_r = Vec::with_capacity(indices.len());
             for &idx in &indices {
                 opened_fibers.extend_from_slice(&code0[idx * fiber_len..(idx + 1) * fiber_len]);
-                opened_r.push(code_r[idx]);
             }
-            (opened_fibers, opened_r, tree.open_octopus(&indices))
+            (opened_fibers, tree.open_octopus(&indices))
         }
         Codeword::Device { resident, .. } => {
             let o = resident.open(&indices).map_err(BaseFoldError::Accelerator)?;
@@ -1713,12 +1733,12 @@ fn open_with<S: Scalar>(
             if fibers.len() != indices.len() * fiber_len {
                 return Err(BaseFoldError::Accelerator("the device opened fibers of another length".into()));
             }
-            (fibers, scalars_of_words::<S>(&o.mask)?, o.siblings)
+            (fibers, o.siblings)
         }
     };
 
     let mut pos = indices;
-    for ((round, committed), &s) in rounds.iter_mut().zip(&round_trees).zip(&steps) {
+    for (j, ((round, committed), &s)) in rounds.iter_mut().zip(&round_trees).zip(&steps).enumerate() {
         let leaves = shifted_unique(&pos, s);
         match committed {
             RoundCodeword::Host(tree, code) => {
@@ -1737,6 +1757,9 @@ fn open_with<S: Scalar>(
                 round.merkle_siblings = o.siblings;
             }
         }
+        if j > 0 {
+            round.opened = unreached(&round.opened, &pos, &leaves, s);
+        }
         pos = leaves;
     }
     phase.mark("openings");
@@ -1749,7 +1772,6 @@ fn open_with<S: Scalar>(
         final_poly,
         pow_nonce,
         opened_fibers,
-        opened_r,
         opened_salts,
         merkle_siblings,
     })
@@ -1820,7 +1842,6 @@ pub fn verify<S: Scalar>(
         || proof.fold_sumcheck.len() != params.fold0
         || proof.final_poly.len() != params.final_len()
         || proof.opened_fibers.len() != params.queries * params.fiber_len()
-        || proof.opened_r.len() != params.queries
         || proof.opened_salts.len() != params.queries * params.salt_bytes
         || proof.rounds.len() != steps.len()
         || proof.rounds.iter().zip(&steps).any(|(r, &s)| r.root.len() != d || r.sumcheck.len() != s)
@@ -1890,6 +1911,43 @@ pub fn verify<S: Scalar>(
     let fiber_len = params.fiber_len();
     let s_bytes = params.salt_bytes;
 
+    // The twiddles on the query paths only (never the whole domain): the fiber's pairs at layers
+    // `0 .. fold0`, each later round's fiber pairs, and the final evaluation's pairs.
+    let purpose = enter(P::Twiddles);
+    let domain = <S::Base as PrimeField>::path_twiddles(params.log_domain(), &query_pairs(params, &indices));
+    drop(purpose);
+    let purpose = enter(P::QueryFold);
+
+    // `g`'s codeword at every query, as what follows it says: the clear coefficients, or the first
+    // later round's opened fiber at the query's slot.
+    let mut vals: Vec<S> = match proof.rounds.first() {
+        None => domain.eval_folded_batch(&proof.final_poly, params.fold0, &indices),
+        Some(round) => {
+            let leaves = shifted_unique(&indices, steps[0]);
+            if round.opened.len() != leaves.len() << steps[0] {
+                return Err(BaseFoldError::Shape);
+            }
+            let slot = |idx: usize| {
+                let u = leaves.binary_search(&(idx >> steps[0])).expect("the leaf of a query");
+                (u << steps[0]) + (idx & ((1 << steps[0]) - 1))
+            };
+            indices.iter().map(|&idx| round.opened[slot(idx)]).collect()
+        }
+    };
+    // The mask symbol of each queried leaf: `R[idx] = (g[idx] - Fold_r(fiber)) / beta`. It is not
+    // sent; the leaf's path checks it (Lean `Sidecar.DerivedSymbols.masks_iff`).
+    if beta.is_zero() {
+        return Err(BaseFoldError::FoldConsistency);
+    }
+    let beta_inv = beta.inverse();
+    let masks: Vec<S> = indices
+        .iter()
+        .zip(proof.opened_fibers.chunks_exact(fiber_len))
+        .zip(&vals)
+        .map(|((&idx, fib), &g)| (g - domain.fold_fiber(idx, fib, &challenges)) * beta_inv)
+        .collect();
+    drop(purpose);
+
     // Hash all opened interleaved leaves in 8-way SIMD lockstep batches.
     let leaf_len = leaf_message_len::<S>(fiber_len, s_bytes);
     let mut leaf_digests_flat = vec![0u8; indices.len() * d];
@@ -1898,7 +1956,7 @@ pub fn verify<S: Scalar>(
     hash_many_seq(d, leaf_len, &mut leaf_digests_flat, &mut leaf_msgs, |k, buf| {
         let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
         let salt = &proof.opened_salts[k * s_bytes..(k + 1) * s_bytes];
-        write_leaf_message(fib, proof.opened_r[k], salt, buf);
+        write_leaf_message(fib, masks[k], salt, buf);
     });
     drop(purpose);
     let purpose = enter(P::MerklePath);
@@ -1913,40 +1971,36 @@ pub fn verify<S: Scalar>(
         return Err(BaseFoldError::Merkle);
     }
     drop(purpose);
-
-    // The twiddles on the query paths only (never the whole domain): the fiber's pairs at layers
-    // `0 .. fold0`, each later round's fiber pairs, and the final evaluation's pairs.
-    let purpose = enter(P::Twiddles);
-    let domain = <S::Base as PrimeField>::path_twiddles(params.log_domain(), &query_pairs(params, &indices));
-    drop(purpose);
+    if proof.rounds.is_empty() {
+        return Ok(());
+    }
     let purpose = enter(P::QueryFold);
 
-    // `g`'s codeword at every query: `Fold_r(fiber) + beta * R[idx]`.
-    let mut vals: Vec<S> = indices
-        .iter()
-        .enumerate()
-        .map(|(k, &idx)| {
-            let fib = &proof.opened_fibers[k * fiber_len..(k + 1) * fiber_len];
-            domain.fold_fiber(idx, fib, &challenges) + beta * proof.opened_r[k]
-        })
-        .collect();
-
-    // Later rounds: each opened fiber holds the previous value at the query's slot; its fold is
-    // the next round's value.
+    // Later rounds: the first one's fibers are whole and gave the mask symbols above; in each after
+    // it the previous folds take their places among the symbols sent (Lean
+    // `Sidecar.DerivedSymbols.fibers_iff`). A round's folds are the next round's values.
     let mut pos = indices;
     let mut layer = params.fold0;
-    for ((round, ch), &s) in proof.rounds.iter().zip(&round_challenges).zip(&steps) {
+    for (j, ((round, ch), &s)) in proof.rounds.iter().zip(&round_challenges).zip(&steps).enumerate() {
         let fiber_len = 1usize << s;
         let leaves = shifted_unique(&pos, s);
-        if round.opened.len() != leaves.len() << s {
+        let known = if j == 0 { 0 } else { pos.len() };
+        if round.opened.len() + known != leaves.len() << s {
             return Err(BaseFoldError::Shape);
         }
+        let fibers: std::borrow::Cow<'_, [S]> = if j == 0 {
+            round.opened.as_slice().into()
+        } else {
+            let mut sent = round.opened.iter();
+            let at = |k: Option<usize>| k.map_or_else(|| *sent.next().expect("as many symbols as places"), |k| vals[k]);
+            reached(&pos, &leaves, s).map(at).collect::<Vec<S>>().into()
+        };
         let leaf_len = fold_leaf_len::<S>(fiber_len);
         let mut digests = vec![0u8; leaves.len() * d];
         let mut msgs = vec![0u8; HASH_LANES * leaf_len];
         let inner = enter(P::MerkleLeaf);
         hash_many_seq(d, leaf_len, &mut digests, &mut msgs, |u, buf| {
-            write_fold_leaf(&round.opened[u * fiber_len..(u + 1) * fiber_len], buf);
+            write_fold_leaf(&fibers[u * fiber_len..(u + 1) * fiber_len], buf);
         });
         drop(inner);
         let inner = enter(P::MerklePath);
@@ -1955,37 +2009,18 @@ pub fn verify<S: Scalar>(
             return Err(BaseFoldError::Merkle);
         }
         drop(inner);
-        let folded: Vec<S> = leaves
+        vals = leaves
             .iter()
-            .enumerate()
-            .map(|(u, &l)| domain.fold_fiber_at(layer, l, &round.opened[u * fiber_len..(u + 1) * fiber_len], ch))
+            .zip(fibers.chunks_exact(fiber_len))
+            .map(|(&l, fiber)| domain.fold_fiber_at(layer, l, fiber, ch))
             .collect();
-        let mut u = 0;
-        for (p, v) in pos.iter_mut().zip(vals.iter_mut()) {
-            let leaf = *p >> s;
-            while leaves[u] != leaf {
-                u += 1;
-            }
-            if round.opened[u * fiber_len + (*p & (fiber_len - 1))] != *v {
-                return Err(BaseFoldError::FoldConsistency);
-            }
-            *p = leaf;
-            *v = folded[u];
-        }
+        pos = leaves;
         layer += s;
     }
 
     // The last values against the clear coefficients, through a pruned DIF tree.
-    let uniq = shifted_unique(&pos, 0);
-    let evals = domain.eval_folded_batch(&proof.final_poly, layer, &uniq);
-    let mut u = 0;
-    for (&p, &v) in pos.iter().zip(&vals) {
-        while uniq[u] != p {
-            u += 1;
-        }
-        if v != evals[u] {
-            return Err(BaseFoldError::FoldConsistency);
-        }
+    if domain.eval_folded_batch(&proof.final_poly, layer, &pos) != vals {
+        return Err(BaseFoldError::FoldConsistency);
     }
     drop(purpose);
 
@@ -2014,6 +2049,22 @@ mod tests {
                 assert_eq!(out[i * d..(i + 1) * d], hash_bytes(d, &buf)[..], "d {d}, len {msg_len}, msg {i}");
             }
         }
+    }
+
+    /// Fibers without the symbols at some positions, and those symbols in their places again.
+    #[test]
+    fn a_fiber_without_its_reached_symbols_is_put_together_again() {
+        let mut rng = XofRng::from_seed([0x44; 32]);
+        let (pos, steps) = ([1usize, 4, 5, 6, 7, 21], 2);
+        let leaves = shifted_unique(&pos, steps);
+        assert_eq!(leaves, [0, 1, 5]);
+        let fibers: Vec<Fp256> = (0..12).map(|_| Fp256::sample_rng(&mut rng)).collect();
+        let sent = unreached(&fibers, &pos, &leaves, steps);
+        assert_eq!(sent, [0, 2, 3, 8, 10, 11].map(|i| fibers[i]));
+        let vals = [1, 4, 5, 6, 7, 9].map(|i| fibers[i]);
+        let mut rest = sent.iter();
+        let again: Vec<Fp256> = reached(&pos, &leaves, steps).map(|at| at.map_or_else(|| *rest.next().unwrap(), |k| vals[k])).collect();
+        assert_eq!(again, fibers);
     }
 
     #[test]
@@ -2065,7 +2116,7 @@ mod tests {
             Err(BaseFoldError::ClaimCheck)
         );
 
-        // A changed fiber value no longer matches the first tree's root.
+        // A changed fiber value gives another mask symbol, and the leaf no longer matches the first tree's root.
         let mut changed = decoded.clone();
         changed.opened_fibers[0] += <S::Base as PrimeField>::ONE;
         let mut tv_bad = Transcript::new(b"test-cbf");
@@ -2081,21 +2132,26 @@ mod tests {
         ));
 
         if params.multi_round() {
-            // A changed value in the last round's tree no longer matches that round's root.
+            // A changed value in a later round's tree no longer matches that round's root: the last
+            // round that sends one (where the queries reach every place of a small tree, it sends none).
             let mut changed = decoded.clone();
-            changed.rounds.last_mut().unwrap().opened[0] += S::ONE;
+            changed.rounds.iter_mut().rev().find(|r| !r.opened.is_empty()).unwrap().opened[0] += S::ONE;
             let mut tv_bad = Transcript::new(b"test-cbf");
             assert_eq!(verify(&params, &com, &form, claim, &changed, &mut tv_bad), Err(BaseFoldError::Merkle));
 
             // A committed codeword that is not the fold of its predecessor (every entry off by
-            // one, so every query sees it) fails the fold check at that round.
-            for j in 0..params.round_steps().len() {
+            // one, so every query sees it): the symbols the verifier derives, of the first tree's
+            // masks or of that round's fibers, are not what was committed. Clear coefficients that
+            // are not the last codeword's, though they meet the claim, fail the last check.
+            let later = params.round_steps().len();
+            // The claim-preserving change to the final polynomial needs two coefficients.
+            for j in 0..later + usize::from(params.final_len() >= 2) {
                 let mut tp = Transcript::new(b"test-cbf");
                 let shifted = open_with(&state, Weights::Dense(&weights), claim, &mut tp, Some(j)).unwrap();
                 let mut tv_bad = Transcript::new(b"test-cbf");
                 assert_eq!(
                     verify(&params, &com, &form, claim, &shifted, &mut tv_bad),
-                    Err(BaseFoldError::FoldConsistency),
+                    Err(if j < later { BaseFoldError::Merkle } else { BaseFoldError::FoldConsistency }),
                     "shifted round {j}"
                 );
             }
@@ -2141,7 +2197,6 @@ mod tests {
                 final_poly: Vec::new(),
                 pow_nonce: 0,
                 opened_fibers: Vec::new(),
-                opened_r: Vec::new(),
                 opened_salts: Vec::new(),
                 merkle_siblings: Vec::new(),
             };

@@ -62,7 +62,7 @@ use dsig_field::par;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::merkle::{BinMerkleTree, bin_hash_leaves, bin_root_from_opening, hash_leaf_ext, hash_leaves_ext_batch};
-use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
+use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, for_each_inner_symbol, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
 
@@ -310,6 +310,8 @@ pub struct ZkStage0Opening {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkInnerOpening {
+    /// The opened fibers without the symbols that the folds of the stage before are
+    /// ([`for_each_inner_symbol`]): the verifier has those, and the fibers' paths check them.
     pub fibers: Vec<BinExt>,
     pub siblings: Vec<BinDigest>,
 }
@@ -673,9 +675,12 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
     for (codew, tree_inner, k) in &inner_codes {
         let mut next: Vec<usize> = cur_q.iter().map(|&q| q >> k).collect();
         next.dedup();
-        let w = 1usize << k;
-        let mut fibers = Vec::with_capacity(next.len() * w);
-        next.iter().for_each(|&q| fibers.extend_from_slice(&codew[q * w..(q + 1) * w]));
+        let mut fibers = Vec::with_capacity((next.len() << k) - cur_q.len());
+        for_each_inner_symbol(&next, *k, &cur_q, |i, off, known| {
+            if known.is_none() {
+                fibers.push(codew[(next[i] << k) | off]);
+            }
+        });
         inner.push(ZkInnerOpening { fibers, siblings: tree_inner.open(&next) });
         cur_q = next;
     }
@@ -784,18 +789,21 @@ pub fn verify_structured(params: &ZkPcsParams, commitment: &ZkCommitment, querie
         let w = 1usize << k;
         let mut next: Vec<usize> = targets.iter().map(|&(q, _)| q >> k).collect();
         next.dedup();
-        if inner.fibers.len() != next.len() * w {
+        if inner.fibers.len() + targets.len() != next.len() * w {
             return Err(BinPcsError::Shape);
         }
+        // The folds of the stage before are symbols of these fibers and take their places (Lean
+        // `Sidecar.DerivedSymbols.fibers_iff`); a fold that is not what was committed fails the paths.
+        let known: Vec<usize> = targets.iter().map(|&(q, _)| q).collect();
+        let mut sent = inner.fibers.iter();
+        let mut fibers = Vec::with_capacity(next.len() * w);
+        for_each_inner_symbol(&next, k, &known, |_, _, at| {
+            fibers.push(at.map_or_else(|| *sent.next().expect("as many symbols as places"), |at| targets[at].1));
+        });
         let mut leaves = Vec::with_capacity(next.len());
         let mut new_targets = Vec::with_capacity(next.len());
         for (i, &q) in next.iter().enumerate() {
-            let fiber = &inner.fibers[i * w..(i + 1) * w];
-            for &(tq, val) in targets.iter().filter(|&&(tq, _)| tq >> k == q) {
-                if fiber[tq & (w - 1)] != val {
-                    return Err(BinPcsError::FoldConsistency { tree: stage + 1 });
-                }
-            }
+            let fiber = &fibers[i * w..(i + 1) * w];
             leaves.push((q, hash_leaf_ext((stage + 1) as u64, q as u64, fiber)));
             new_targets.push((q, fold_fiber(fiber.to_vec(), q, step0, &challenges, &dom)));
         }
@@ -898,7 +906,10 @@ mod tests {
         assert_eq!(check(&params, &c, &qs, &b), Err(BinPcsError::Merkle { tree: 0 }));
         let mut b = p.clone();
         b.inner[0].fibers[1] ^= BinExt::ONE;
-        assert!(check(&params, &c, &qs, &b).is_err(), "inner fiber");
+        assert_eq!(check(&params, &c, &qs, &b), Err(BinPcsError::Merkle { tree: 1 }), "inner fiber");
+        let mut b = p.clone();
+        b.inner[0].fibers.push(BinExt::ZERO);
+        assert_eq!(check(&params, &c, &qs, &b), Err(BinPcsError::Shape), "a symbol the folds give is sent too");
         let mut b = p.clone();
         b.final_coeffs[5] ^= BinExt::ONE;
         assert!(check(&params, &c, &qs, &b).is_err(), "final coefficients");

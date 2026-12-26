@@ -218,13 +218,12 @@ fn print_elements<S: dsig_sidecar::Scalar>(label: &str, n: usize, proof: &dsig_s
     let rounds_open: usize = bf.rounds.iter().map(|r| r.opened.len()).sum();
     let digests: usize = bf.merkle_siblings.len() + bf.rounds.iter().map(|r| r.merkle_siblings.len()).sum::<usize>();
     println!(
-        "split {label} n={n} | proof elements | gkr {gkr} ({} layers) | fold sumcheck {} | mask claim 1 | round sumchecks {rounds_sc} | final poly {} | opened fibers {} | opened r {} | round fibers {rounds_open} | total {} | digest bytes {digests} | salt bytes {}",
+        "split {label} n={n} | proof elements | gkr {gkr} ({} layers) | fold sumcheck {} | mask claim 1 | round sumchecks {rounds_sc} | final poly {} | opened fibers {} | round fibers {rounds_open} | total {} | digest bytes {digests} | salt bytes {}",
         proof.gkr.layers.len(),
         2 * bf.fold_sumcheck.len(),
         bf.final_poly.len(),
         bf.opened_fibers.len(),
-        bf.opened_r.len(),
-        gkr + 2 * bf.fold_sumcheck.len() + 1 + rounds_sc + bf.final_poly.len() + bf.opened_fibers.len() + bf.opened_r.len() + rounds_open,
+        gkr + 2 * bf.fold_sumcheck.len() + 1 + rounds_sc + bf.final_poly.len() + bf.opened_fibers.len() + rounds_open,
         bf.opened_salts.len(),
     );
     // The shape `Dsig.Sidecar.VerifierArith.circuit` is emitted for: rounds a phase and whether the

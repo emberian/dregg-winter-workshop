@@ -114,8 +114,8 @@ macro_rules! proof_codec {
         }
     };
 }
-proof_codec!(ZkPcsProof, b"ZKP1");
-proof_codec!(ZkBitProof, b"ZKB1");
+proof_codec!(ZkPcsProof, b"ZKP2");
+proof_codec!(ZkBitProof, b"ZKB2");
 proof_codec!(ZkSumcheckProof, b"ZKS1");
 
 #[cfg(test)]
@@ -185,13 +185,13 @@ mod tests {
     fn oom_length_headers_rejected_before_allocation() {
         for huge in [u64::MAX, 1u64 << 50, (usize::MAX as u64 / 40) + 1, 1_000_000] {
             // ZkPcsProof: tag (4B) + mask_claim (40B) + huge fold_sumcheck count (8B).
-            let mut bad_pcs = b"ZKP1".to_vec();
+            let mut bad_pcs = b"ZKP2".to_vec();
             bad_pcs.extend_from_slice(&[0u8; BIN_EXT_BYTES]);
             bad_pcs.extend_from_slice(&huge.to_le_bytes());
             assert_eq!(ZkPcsProof::from_bytes(&bad_pcs), None);
 
             // ZkBitProof: tag (4B) + 64 lanes (2560B) + mask_claim (40B) + huge fold_sumcheck count (8B).
-            let mut bad_bit = b"ZKB1".to_vec();
+            let mut bad_bit = b"ZKB2".to_vec();
             bad_bit.extend_from_slice(&[0u8; 65 * BIN_EXT_BYTES]);
             bad_bit.extend_from_slice(&huge.to_le_bytes());
             assert_eq!(ZkBitProof::from_bytes(&bad_bit), None);
