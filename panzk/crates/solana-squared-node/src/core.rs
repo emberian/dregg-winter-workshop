@@ -1862,9 +1862,17 @@ impl Common {
         Ok(v)
     }
 
-    fn letters(&self, from: u64) -> Value {
-        let l = self.state().names.letters().filter(|l| l.number >= from).map(|l| json!({ "number": l.number.to_string(), "envelope_hex": hex::encode(&l.envelope) }));
-        Value::Array(l.collect())
+    fn letters(&self, from: u64) -> Result<Value, String> {
+        let state = self.state();
+        let shelf = self.shelf.as_ref().ok_or("ask a light client or member for archived letters")?;
+        let page = shelf.mail.borrow_mut().page(state.seq, state.names.mail().1, from, |seq| {
+            let batch = shelf.get(seq).ok_or_else(|| format!("no archived batch {seq} here"))?;
+            self.check_strip(&batch)?;
+            Ok(crate::book::names_of(&batch.data).ok_or("unreadable directory data")?.letters)
+        })?;
+        Ok(Value::Array(page.into_iter().map(|l| json!({
+            "number": l.number.to_string(), "envelope_hex": hex::encode(l.envelope)
+        })).collect()))
     }
 
     /// The nullifiers of the shielded account by epoch, from epoch `from` to `to` or to the account's own where that comes first. All that is asked
@@ -2372,7 +2380,7 @@ impl NodeCore {
             RpcRequest::GetLedger { path } => c.ledger(&path),
             RpcRequest::GetBatch { seq } => c.batch(seq),
             RpcRequest::GetNames { whole } => c.names(whole),
-            RpcRequest::GetLetters { from } => Ok(c.letters(from)),
+            RpcRequest::GetLetters { from } => c.letters(from),
             RpcRequest::GetStudio { whole } => c.studio(whole),
             RpcRequest::GetDoors { what } => c.doors(&what),
             RpcRequest::GetCertifiedAccount { number, account_key } => c.certified_account(number, &account_key),

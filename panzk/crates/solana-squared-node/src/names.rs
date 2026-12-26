@@ -16,7 +16,7 @@
 //! **What is public.** Each registration's key, owner root and sealed record. The key is a function of the name: a guess can be tested.
 //!
 //! **Letters.** On this ledger the payee signs too, so a payer pays an account that a fresh seed opens, and leaves the seed, sealed to the payment address in the payee's
-//! record ([`oblivious_naming::mail`]). The last [`KEPT`] are kept. One that is gone before it was read is not money lost: the payer has the seed too.
+//! record ([`oblivious_naming::mail`]). Envelopes live in certified batch data. Snapshots carry just the count and chain.
 
 use std::collections::VecDeque;
 pub mod v2;
@@ -44,8 +44,6 @@ use crate::wire::{BinReader, BinWriter};
 const WINDOW: u64 = 16;
 /// Bytes of a piece without its proof, at most.
 const MOST_PIECE: usize = 1 << 13;
-/// Letters that are kept.
-pub const KEPT: usize = 256;
 /// Names, claims and votes of one batch together, each of which is a proof to check for every member. And letters of one batch: they cost their sender nothing, so they take
 /// no room from the others.
 pub const MOST: usize = 16;
@@ -148,12 +146,11 @@ fn accepted(profile: BinZkProfile) -> &'static [ZeroRevealProofBackend] {
     }
 }
 
-/// The directory and the letters between two batches.
+/// The directory and the authenticated mail cursor between batches.
 #[derive(Clone)]
 pub struct Names {
     pub(crate) v2: Arc<v2::State>,
     pub dir: Arc<ObliviousDirectory>,
-    letters: VecDeque<Letter>,
     sent: u64,
     /// The chain of all letters so far.
     mail: [u8; 32],
@@ -166,16 +163,12 @@ impl Names {
 
     pub fn new(inst: &Root) -> Result<Self, String> {
         let dir = ObliviousDirectory::new(Self::scope(inst), DEPTH, WINDOW).map_err(|e| format!("{e:?}"))?;
-        Ok(Names { v2: Arc::default(), dir: Arc::new(dir), letters: VecDeque::new(), sent: 0, mail: [0; 32] })
+        Ok(Names { v2: Arc::default(), dir: Arc::new(dir), sent: 0, mail: [0; 32] })
     }
 
     /// The names' part of the account's state: of the directory's root digest, the letters' chain and their number.
     pub fn digest(&self) -> [u8; 32] {
         ledger::names(&self.dir.directory_root(), &self.mail().0, self.sent)
-    }
-
-    pub fn letters(&self) -> impl Iterator<Item = &Letter> {
-        self.letters.iter()
     }
 
     /// The letters' chain and number, which open [`Self::commitment`] beside the root.
@@ -187,15 +180,12 @@ impl Names {
         self.v2.metadata(&self.dir.directory_scope(), &self.mail, whole)
     }
 
-    fn post(&mut self, envelope: &[u8]) -> Letter {
+    fn post(&mut self, envelope: &[u8]) -> Result<Letter, String> {
+        let next = self.sent.checked_add(1).ok_or("letter counter exhausted")?;
         let letter = Letter { number: self.sent, envelope: envelope.to_vec() };
         self.mail = ledger::letter_after(&self.mail, envelope);
-        self.sent += 1;
-        self.letters.push_back(letter.clone());
-        if self.letters.len() > KEPT {
-            self.letters.pop_front();
-        }
-        letter
+        self.sent = next;
+        Ok(letter)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -203,8 +193,7 @@ impl Names {
         w.bytes(&self.dir.to_bytes().expect("a directory of handles alone"));
         w.u64(self.sent);
         w.fixed(&self.mail);
-        w.u32(self.letters.len() as u32);
-        self.letters.iter().for_each(|l| w.fixed::<ENVELOPE_BYTES>(l.envelope[..].try_into().expect("an envelope")));
+        w.u32(0); // Empty legacy envelope suffix. The next bytes belong to v2.
         self.v2.write(&mut w);
         w.finish()
     }
@@ -213,14 +202,69 @@ impl Names {
         let mut r = BinReader::new(b);
         let dir = ObliviousDirectory::from_bytes(r.slice(b.len())?).filter(|d| d.directory_scope() == Self::scope(inst) && d.depth() == DEPTH)?;
         let (sent, mail, n) = (r.u64()?, r.fixed()?, u64::from(r.u32()?));
-        if n > KEPT as u64 || n > sent {
-            return None;
-        }
-        let letters = (sent - n..sent).map(|number| Some(Letter { number, envelope: r.fixed::<ENVELOPE_BYTES>()?.to_vec() })).collect::<Option<_>>()?;
+        // Old snapshots may have a suffix of at most 256 envelopes. It
+        // was never part of the opening. Consume it without retaining it.
+        if n > 256 || n > sent { return None; }
+        for _ in 0..n { r.fixed::<ENVELOPE_BYTES>()?; }
         let v2 = Arc::new(v2::State::read(&Self::scope(inst), &mut r)?);
-        r.is_empty().then_some(Names { v2, dir: Arc::new(dir), letters, sent, mail })
+        r.is_empty().then_some(Names { v2, dir: Arc::new(dir), sent, mail })
     }
 
+}
+
+/// A sparse, rebuildable index into the certified batch archive. Only the
+/// reader owns this. Neither drafts nor snapshots copy envelopes or offsets.
+#[derive(Default)]
+pub(crate) struct LetterIndex {
+    // Half-open range of batches indexed, with their first and next letter.
+    range: Option<((u64, u64), (u64, u64))>,
+    batches: std::collections::BTreeMap<u64, u64>,
+}
+
+impl LetterIndex {
+    pub(crate) fn page(&mut self, seq: u64, sent: u64, from: u64,
+        mut read: impl FnMut(u64) -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<Letter>, String> {
+        if from >= sent { return Ok(vec![]); }
+        // Walk back only to the requested cursor. A reader starting from
+        // a checkpoint can serve recent mail without the genesis archive.
+        let tip = (seq, sent);
+        let (mut low, high) = self.range.unwrap_or((tip, tip));
+        let gap = "letter history disagrees with the certified cursor";
+        if seq < high.0 || sent < high.1 || from >= high.1 {
+            self.batches.clear();
+            self.range = None;
+            low = tip;
+        } else if sent > high.1 {
+            let mut next = tip;
+            while next.1 > high.1 {
+                let at = next.0.checked_sub(1).filter(|&i| i >= high.0).ok_or(gap)?;
+                let first = next.1.checked_sub(read(at)?.len() as u64).filter(|&n| n >= high.1).ok_or(gap)?;
+                if first < next.1 { self.batches.insert(first, at); }
+                next = (at, first);
+            }
+        }
+        while low.1 > from {
+            let at = low.0.checked_sub(1).ok_or(gap)?;
+            let first = low.1.checked_sub(read(at)?.len() as u64).ok_or(gap)?;
+            if first < low.1 { self.batches.insert(first, at); }
+            low = (at, first);
+        }
+        self.range = Some((low, tip));
+        let start = *self.batches.range(..=from).next_back().ok_or(gap)?.0;
+        let end = sent.min(from.saturating_add(64));
+        let mut page = Vec::new();
+        for (&first, &at) in self.batches.range(start..end) {
+            for (i, envelope) in read(at)?.into_iter().enumerate() {
+                let number = first.checked_add(i as u64).ok_or(gap)?;
+                if (from..end).contains(&number) {
+                    if number != from + page.len() as u64 { return Err(gap.into()); }
+                    page.push(Letter { number, envelope });
+                }
+            }
+        }
+        if page.len() as u64 != end - from { return Err(gap.into()); }
+        Ok(page)
+    }
 }
 
 /// The studio of a ledger where nobody has minted.
@@ -339,7 +383,7 @@ impl Book {
         if envelope.len() != ENVELOPE_BYTES {
             return Err("not a sealed link".into());
         }
-        let l = Arc::make_mut(names).post(envelope);
+        let l = Arc::make_mut(names).post(envelope)?;
         self.letters.push(l);
         Ok(self.letters.last().expect("it was pushed").number)
     }
@@ -691,6 +735,46 @@ mod tests {
         assert_eq!(told.entries.len(), 1);
         assert_eq!(told.ordered, [(first, Outcome::Done), (again, Outcome::Taken), (bad, Outcome::Proof), (never, Outcome::Unfinished)]);
         assert!(Outcome::ALL.iter().enumerate().all(|(i, o)| *o as usize == i));
+    }
+
+    #[test]
+    fn archived_letters_survive_the_old_window_and_restore_without_envelopes() {
+        let inst = [1, 2, 3, 4];
+        let mut names = Arc::new(Names::new(&inst).unwrap());
+        let size = names.to_bytes().len();
+        let mut index = LetterIndex::default();
+        let mut batches = vec![];
+        for i in 0..17 {
+            let mut book = Book::default();
+            for j in 0..MOST {
+                let n = i * MOST + j;
+                book.letter(&mut names, &[n as u8; ENVELOPE_BYTES]).unwrap();
+            }
+            let bytes: Vec<_> = book.published().iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+            batches.push(published_in(&bytes, 0).unwrap().letters);
+        }
+        let mut b = names.to_bytes();
+        assert_eq!(b.len(), size);
+        b.truncate(size - 4);
+        b.extend(1u32.to_le_bytes());
+        b.extend([42; ENVELOPE_BYTES]);
+        let restored = Names::from_bytes(&inst, &b).unwrap();
+        assert_eq!(restored.to_bytes(), names.to_bytes());
+        let read = |i: u64| Ok(batches[i as usize].clone());
+        let sent = restored.mail().1;
+        let tail = index.page(17, sent, 269, read).unwrap();
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[2].number, 271);
+        let first = index.page(17, sent, 0, read).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(first[0].envelope, [0; ENVELOPE_BYTES]);
+        assert_eq!(index.page(17, sent, 63, read).unwrap()[1].number, 64);
+        assert!(index.page(17, sent, sent, read).unwrap().is_empty());
+        assert!(index.page(17, sent, 0, |_| Err("missing batch".into())).is_err());
+        // A missing batch cannot turn an incomplete cache into a valid page.
+        assert!(index.page(18, sent + 1, sent, |_| Err("missing batch".into())).is_err());
+        let next = |i| if i == 17 { Ok(vec![vec![7; ENVELOPE_BYTES]]) } else { read(i) };
+        assert_eq!(index.page(18, sent + 1, sent - 1, next).unwrap()[1].number, sent);
     }
 
     /// Letters are free, and a batch full of them still takes a name.

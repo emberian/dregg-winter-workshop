@@ -36,7 +36,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
-| `GET /names/letters/<from>` | yes | The sealed payment links from that number on, all of them for everybody |
+| `GET /names/letters/<from>` | yes | Up to 64 sealed payment links in order from the given number, inclusive. Ask a member or light client that archives the batches. Continue one past the last returned number until the page is empty |
 | `POST /names/key`, `/names/ask` | yes | A reader's key for private look-ups, and one encrypted query |
 | `GET /studio`, `/studio/whole` | yes | The studio's generative pieces: their commitment, with the account whose state has it; and all of them |
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
