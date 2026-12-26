@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use dsig_field::keccak::{cmp_digest50, turboshake256};
 use dsig_sheetpan::sorted_gap_nft::{
-    BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapRun, KEY_MAX, KEY_MIN, SlotUpdateWitness, SortedGapTree, merkle_root_from_path,
+    BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapRun, SlotUpdateWitness, SortedGapTree, merkle_root_from_path,
 };
 
 use super::tree::{Trie, value_hash};
@@ -639,27 +639,13 @@ impl RoutedArchive {
         Some(SpendTx { nk: *nk, born, horizon: h, openings, roots })
     }
 
-    fn gaps_contain(&self, value: impl Fn(Block) -> Digest50) -> bool {
-        let active = Block { level: 0, run: self.cur };
-        cover_blocks(self.params.levels, self.start, self.cur).chain([active]).all(|b| {
-            let x = value(b);
-            match self.trees.get(&b) {
-                Some(t) => t.find_containing_gap(&x).is_some(),
-                // An unmaterialized block has just the genesis gap.
-                None => x != KEY_MIN && x != KEY_MAX,
-            }
-        })
-    }
-
-    /// Does the same raw digest lie in a gap of every covered block and the active block?
-    /// For a note, whose digest changes with the block, use [`Self::has_history_for_key`].
-    pub fn has_history(&self, nf: &Digest50) -> bool {
-        self.gaps_contain(|_| *nf)
-    }
-
     /// Check a note from the archive's first epoch through the active epoch without opening paths.
     pub fn has_history_for_key(&self, nk: &[u8; 32]) -> bool {
-        self.gaps_contain(|b| routed_nullifier(nk, b.level, b.run))
+        let active = Block { level: 0, run: self.cur };
+        cover_blocks(self.params.levels, self.start, self.cur).chain([active]).all(|b| {
+            // An absent tree has only the genesis gap, which contains every routed value.
+            self.trees.get(&b).is_none_or(|t| t.find_containing_gap(&routed_nullifier(nk, b.level, b.run)).is_some())
+        })
     }
 
     /// Bytes of the full trees (100 per live leaf).
@@ -732,11 +718,6 @@ impl ObliviousSync {
         }
         self.now = now;
         Ok(())
-    }
-
-    /// Test one raw digest across the covered blocks and the active block.
-    pub fn has_history(&self, nf: &Digest50) -> bool {
-        self.now.1.has_history(nf)
     }
 
     /// Equivalent to `history(nk).is_some()` without allocating openings or sibling paths.
@@ -985,11 +966,32 @@ mod tests {
     }
 
     #[test]
+    fn archive_write_detaches_only_the_open_runs() {
+        let mut archive = RoutedArchive::new(RoutedParams { levels: 8, depth: 8 });
+        for epoch in 0..64 {
+            archive.advance_to(epoch);
+            let tx = archive.spend(&nk(epoch), 0, epoch).unwrap();
+            archive.insert(&tx).unwrap();
+        }
+        let key = nk(64);
+        let opening = archive.open_now(&key).unwrap();
+        let mut next = archive.clone();
+        let tx = next.spend(&key, 0, next.epoch()).unwrap();
+        next.insert(&tx).unwrap();
+        assert_eq!(archive.open_now(&key), Some(opening));
+        assert!(next.open_now(&key).is_none());
+        for (b, old) in &archive.trees {
+            let new = &next.trees[b];
+            assert_eq!(Arc::ptr_eq(old, new), b.stop() <= archive.epoch(), "{b:?}");
+            assert_eq!(old.root() == new.root(), b.stop() <= archive.epoch(), "{b:?}");
+        }
+    }
+
+    #[test]
     fn history_queries_and_shared_snapshots_follow_epoch_refreshes() {
         let params = RoutedParams { levels: 4, depth: 7 };
         let mut sync = ObliviousSync::starting(params, 3);
         let mut ledger = Ledger { v: RoutedVerifier::starting(params, 3), a: RoutedArchive::starting(params, 3) };
-        assert!(!sync.has_history(&KEY_MIN) && !sync.has_history(&KEY_MAX));
         assert!(sync.has_history_for_key(&nk(3)) && sync.now.1.trees.is_empty());
         let first = Block { level: 0, run: 3 };
         for epoch in 3..43 {
@@ -1003,7 +1005,7 @@ mod tests {
             sync.absorb(std::slice::from_ref(&bucket), &root).unwrap();
             if epoch > 3 {
                 assert!(Arc::ptr_eq(&sync.closed.1.trees[&first], &sync.now.1.trees[&first]));
-                assert!(!sync.has_history(&routed_nullifier(&nk(3), 0, 3)));
+                assert!(!sync.has_history_for_key(&nk(3)));
             }
             for key in [nk(3), nk(epoch), nk(epoch + 1), nk(epoch / 2)] {
                 assert_eq!(sync.has_history_for_key(&key), sync.history(&key).is_some());
