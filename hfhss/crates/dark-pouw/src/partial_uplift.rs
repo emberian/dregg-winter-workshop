@@ -1280,7 +1280,7 @@ impl<'r> PartialUpliftServer<'r> {
             })
             .collect();
         let raw = CkksChannelCt::with_meta(RVecCt { k, b, a, seed_a: None }, raw_meta);
-        let mut res = self.eng.rescale(&raw);
+        let mut res = self.eng.rescale_limbs_owned(raw, 1);
         if beta != 0.0 {
             let bias = vec![beta; k];
             res = self.eng.add_bias_plain(&res, &bias);
@@ -1410,7 +1410,7 @@ impl<'r> PartialUpliftServer<'r> {
             RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
             self.lin_comb_raw_meta(&terms, k, min_lvl, x.seq_len, ref_scale * q_top, msg_sum, x.s_can_bound),
         );
-        let mut out = self.eng.rescale(&raw);
+        let mut out = self.eng.rescale_limbs_owned(raw, 1);
         if coeffs[0].abs() > 1e-15 {
             let bias = vec![coeffs[0]; k];
             out = self.eng.add_bias_plain(&out, &bias);
@@ -1742,7 +1742,7 @@ impl<'r> PartialUpliftServer<'r> {
         let a_cts = ring.mod_down(u1, sh, 1, &lay.specials);
         let first_key = keys.values().next().copied().expect("a CoeffToSlot_W plan has at least one rotation");
         let cts_raw = CkksChannelCt::with_meta(RVecCt { k, b: b_cts, a: a_cts, seed_a: None }, raw_meta(&cur.meta(), plan, first_key));
-        Ok(self.eng.rescale(&cts_raw))
+        Ok(self.eng.rescale_limbs_owned(cts_raw, 1))
     }
 
     /// **Full Server-Side Gap-Rich Protocol Uplift**:
@@ -1911,7 +1911,7 @@ impl<'r> PartialUpliftServer<'r> {
                         RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
                         self.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.seq_len, ref_scale * q_comb, 1.05, s_can),
                     );
-                    let mut out = self.eng.rescale(&comb_raw);
+                    let mut out = self.eng.rescale_limbs_owned(comb_raw, 1);
                     out = self.eng.add_bias_plain(&out, &vec![cheb_even_coeffs[0]; k]);
                     out.slot_msg_bound = 1.02;
                     out
@@ -2030,7 +2030,10 @@ impl<'r> PartialUpliftServer<'r> {
     /// encoding scale `target_1limb_scale` (below `q_0 / 2` with ample headroom) and drops all upper
     /// RNS primes via `ModDown`, landing at level `1` (`q_0` only — `10x-18x` smaller download!).
     pub fn mod_switch_egress_to_1limb(&self, ct: &CkksChannelCt) -> Result<CkksChannelCt, String> {
-        let mut cur = ct.clone();
+        self.mod_switch_egress_owned(ct.clone())
+    }
+
+    fn mod_switch_egress_owned(&self, mut cur: CkksChannelCt) -> Result<CkksChannelCt, String> {
         if cur.level() == 1 {
             return Ok(cur);
         }
@@ -2038,20 +2041,16 @@ impl<'r> PartialUpliftServer<'r> {
 
         // First drop unneeded upper limbs while keeping `cur` safely inside `Q_lvl / 2` (at least level 2).
         while cur.level() > 2 {
-            let candidate = CkksChannelCt {
-                ct: RVecCt {
-                    k: cur.ct.k,
-                    b: cur.ct.b[..cur.level() - 1].to_vec(),
-                    a: cur.ct.a[..cur.level() - 1].to_vec(),
-                    seed_a: None,
-                },
-                ..cur.clone()
-            };
-            if self.eng.check_modulus_budget(&candidate).is_ok() {
-                cur = candidate;
+            // A plain drop changes only the level. Test the smaller budget before discarding residues.
+            let next = cur.level() - 1;
+            if self.eng.check_meta_budget(&CtMeta { level: next, ..cur.meta() }).is_ok() {
+                assert!(cur.ct.a.len() >= next);
+                cur.ct.b.truncate(next);
+                cur.ct.a.truncate(next);
+                cur.ct.seed_a = None;
             } else {
                 // Rescale instead of dropping if coefficient magnitude needs `q_top` divided out.
-                cur = self.eng.rescale(&cur);
+                cur = self.eng.rescale_limbs_owned(cur, 1);
             }
         }
         // Now at `cur.level() == 2` (`Q_2 / 2 ~ 2^59`): graft scale to `target_scale * q_1` and `ModDown(q_1)` -> level `1`!
@@ -2076,9 +2075,9 @@ impl<'r> PartialUpliftServer<'r> {
         if self.eng.check_modulus_budget(&raw).is_err() {
             // If worst-case tracked `err_bound` at level 2 is very large while empirical error is small,
             // return `cur` at level 2 cleanly? No — scale `raw` down via `rescale` at `s_int = 1` first!
-            return Ok(self.eng.rescale(&cur));
+            return Ok(self.eng.rescale_limbs_owned(cur, 1));
         }
-        Ok(self.eng.rescale(&raw))
+        Ok(self.eng.rescale_limbs_owned(raw, 1))
     }
 
     // ========================================================================
@@ -2104,7 +2103,7 @@ impl<'r> PartialUpliftServer<'r> {
         let s = self.extract_sum_squares_1scalar(u);
         let a2 = alpha * alpha;
         let scaled = self.mul_const_rescale(&s, a2 / (u.ct.k as f64), a2 * eps);
-        self.mod_switch_egress_to_1limb(&scaled)
+        self.mod_switch_egress_owned(scaled)
     }
 
     /// Applies a **1-scalar** `inv_rms` ciphertext (`1` channel, optionally unblinding by `alpha`)
@@ -2482,7 +2481,7 @@ pub fn run_uplift_gdn_rmsnorm_block(
             want_cur = rmsnorm_clear_channels(&want_cur, d_model, sc, &gammas[idx], eps);
         }
     }
-    let ct_egress = server.mod_switch_egress_to_1limb(&cur)?;
+    let ct_egress = server.mod_switch_egress_owned(cur)?;
     let gdn_and_rmsnorm_ms = t1.elapsed().as_secs_f64() * 1e3;
     let egress_1limb_bytes = ct_egress.ct.wire_bytes(&ring);
 
