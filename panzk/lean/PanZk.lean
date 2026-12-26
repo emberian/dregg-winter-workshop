@@ -495,6 +495,7 @@ import PanZk.Zkvm.HonestCoresC
 import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.DoubleSealWatchtowerSound
 import PanZk.Zkvm.SolanaSquaredIdeal
+import PanZk.Zkvm.SolanaSquaredSecurityCapstone
 import PanZk.Zkvm.SolanaSquaredPayWord
 import PanZk.Zkvm.ObliviousDirectoryAccount
 import PanZk.Zkvm.ObliviousDirectoryLookup
@@ -502,6 +503,16 @@ import PanZk.Bushel.PqQuorumWalletBook
 import PanZk.Bushel.PqQuorumWalletMove
 import PanZk.Bushel.SilentPreOnboarding
 import PanZk.Bushel.AnonymousGuardianRecovery
+import PanZk.Zkvm.MlDsaBook.Program
+import PanZk.Zkvm.MlDsaBook.Rules
+import PanZk.Zkvm.MlDsaBook.Sponge
+import PanZk.Zkvm.MlDsaBook.ShakeBridge
+import PanZk.Zkvm.MlDsaBook.Ntt
+import PanZk.Zkvm.MlDsaBook.Unpack
+import PanZk.Zkvm.MlDsaBook.Ball
+import PanZk.Zkvm.MlDsaBook.Row
+import PanZk.Zkvm.MlDsaBook.Sig
+import PanZk.Zkvm.MlDsaBook.Sound
 import PanZk.Zkvm.UpgradeBridge
 import PanZk.Bushel.ConstructionS
 import PanZk.Bushel.SuccinctOpening
