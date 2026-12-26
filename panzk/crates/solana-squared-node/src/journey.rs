@@ -599,10 +599,14 @@ impl Journey {
         self.certified()?;
         is("bob after GGM sealed payment", self.holds(bob)?, bob_before + GGM_PAY)?;
         // Verify single-use GGM puncture: re-submitting the exact same ticket envelope must be refused.
-        match self.ask("/submit", Some(&envelope_body)) {
-            Ok(v) => return Err(format!("used GGM ticket {ticket} was accepted a second time: {v}")),
-            Err(e) if e.contains("was used") || e.contains("which is over") => {}
-            Err(e) => return Err(format!("unexpected error on reused GGM ticket {ticket}: {e}")),
+        // Who was not heard, or was turned away at the door, has not been refused: that is asked again.
+        let taken = self.until("the used ticket to be refused", || match self.ask("/submit", Some(&envelope_body)) {
+            Ok(v) => Ok(Some(Some(v))),
+            Err(e) if e.contains("was used") || e.contains("which is over") => Ok(Some(None)),
+            Err(e) => Err(e),
+        })?;
+        if let Some(v) = taken {
+            return Err(format!("used GGM ticket {ticket} was accepted a second time: {v}"));
         }
         Ok(ticket)
     }
