@@ -542,7 +542,7 @@ fn accumulate_w_compressed(acc: &mut [u128; FLOW_DEGREE], bytes: &[u8]) {
 // 3. Domain-Separated XOF Matrix & Noise Samplers (`no_std` / WASM Pure)
 // ============================================================================
 
-fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
+pub(super) fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
     let mut s = Sponge::new(24);
     for p in parts {
         s.absorb(p);
@@ -630,7 +630,7 @@ fn sample_hint_flood_poly(
 }
 
 #[inline]
-fn signed_poly_to_crt(p: &[i64; FLOW_DEGREE]) -> CrtPoly {
+pub(super) fn signed_poly_to_crt(p: &[i64; FLOW_DEGREE]) -> CrtPoly {
     let mut out = [[0u64; 2]; FLOW_DEGREE];
     for i in 0..FLOW_DEGREE {
         out[i] = i128_to_crt(p[i] as i128);
@@ -1561,9 +1561,9 @@ impl FlowV3sShortnessCert {
 /// Replicated PRSS term `(seed_A, z_A(alpha_seat))` for non-interactive degree-`2f` Hint-MLWE
 /// flood generation (`Z_A(0) = 1`, `Z_A(alpha_a) = 0` for all `a \in A`).
 #[derive(Clone)]
-struct PrssTerm {
-    seed: [u8; 32],
-    z_at_seat: [u64; 2],
+pub(super) struct PrssTerm {
+    pub(super) seed: [u8; 32],
+    pub(super) z_at_seat: [u64; 2],
 }
 
 impl Drop for PrssTerm {
@@ -1593,25 +1593,25 @@ impl Drop for FlowHintSlabShare {
 /// Per-validator secret key share from 1-round linear V3S dealing + degree-`2f` backup shares.
 #[derive(Clone)]
 pub struct FlowSeatSecret {
-    releases: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<([u8; 32], u64), [u8; 32]>>>,
+    pub(super) releases: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<([u8; 32], u64), [u8; 32]>>>,
     pub seat: u16,
     pub num_seats: u16,
     pub threshold: u16,
     /// Degree-`2f` Shamir evaluation `\hat{S}(\alpha_{seat})` in NTT form (`S(0) = s`).
-    s_shamir_ntt: [CrtPoly; FLOW_RANK],
+    pub(super) s_shamir_ntt: [CrtPoly; FLOW_RANK],
     /// Seat's own additive short secret `\hat{s}_{seat}^{add}` in NTT form (`\sum_i s_i^{add} = s`).
-    s_additive_ntt: [CrtPoly; FLOW_RANK],
+    pub(super) s_additive_ntt: [CrtPoly; FLOW_RANK],
     /// Degree-`2f` backup shares `\hat{P}_k(\alpha_{seat})` received from every dealer `k < N`
     /// (`P_k(0) = s_k^{add}`), enabling `> 2/3` quorum dropout recovery with integer weight `1`.
-    backup_from_dealer_ntt: Vec<[CrtPoly; FLOW_RANK]>,
+    pub(super) backup_from_dealer_ntt: Vec<[CrtPoly; FLOW_RANK]>,
     /// Local flood seed for quorum-folded additive partial decryption (`N` up to `2,048+`).
-    local_flood_seed: [u8; 32],
+    pub(super) local_flood_seed: [u8; 32],
     /// Non-interactive CDI05 PRSS terms when `\binom{N}{t-1} <= 252` (`N <= 10`, unlimited `log_seq`).
-    prss_terms: Vec<PrssTerm>,
+    pub(super) prss_terms: Vec<PrssTerm>,
     /// Rolling pre-dealt degree-`2f` hint slab shares for non-interactive `partial_decrypt` at large `N`.
-    hint_slab: Option<FlowHintSlabShare>,
+    pub(super) hint_slab: Option<FlowHintSlabShare>,
     /// Validator signing secret (`Ed25519` seed under `feature = "full"`, domain MAC key otherwise).
-    signing_secret: [u8; 32],
+    pub(super) signing_secret: [u8; 32],
 }
 
 impl Drop for FlowSeatSecret {
@@ -1666,7 +1666,7 @@ pub fn flow_share_signing_message(
     out
 }
 
-fn derive_seat_pubkey_and_sign(signing_secret: &[u8; 32], msg: Option<&[u8; 32]>) -> ([u8; 32], [u8; 64]) {
+pub(super) fn derive_seat_pubkey_and_sign(signing_secret: &[u8; 32], msg: Option<&[u8; 32]>) -> ([u8; 32], [u8; 64]) {
     #[cfg(feature = "full")]
     {
         use ed25519_dalek::{Signer as _, SigningKey};
@@ -1714,7 +1714,7 @@ fn verify_seat_signature(pubkey: &[u8; 32], msg: &[u8; 32], signature: &[u8; 64]
 
 /// Evaluate a degree-`<= deg` CRT polynomial `coeffs[0..=deg]` at `x = alpha` (`alpha >= 1`).
 #[inline]
-fn eval_shamir_crt(coeffs: &[[u64; 2]], alpha: u64) -> [u64; 2] {
+pub(super) fn eval_shamir_crt(coeffs: &[[u64; 2]], alpha: u64) -> [u64; 2] {
     let mut acc0 = 0u64;
     let mut acc1 = 0u64;
     for c in coeffs.iter().rev() {
@@ -1781,7 +1781,7 @@ fn lagrange_at_point_crt(seats: &[u16], target_seat: u16) -> Vec<[u64; 2]> {
         .collect()
 }
 
-fn enumerate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
+pub(super) fn enumerate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     let mut result = Vec::new();
     if k > n {
         return result;
@@ -1808,7 +1808,7 @@ fn enumerate_combinations(n: usize, k: usize) -> Vec<Vec<usize>> {
     result
 }
 
-fn binom_bounded(n: usize, k: usize, cap: usize) -> Option<usize> {
+pub(super) fn binom_bounded(n: usize, k: usize, cap: usize) -> Option<usize> {
     if k > n {
         return Some(0);
     }

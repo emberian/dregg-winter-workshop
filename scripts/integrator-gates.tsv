@@ -930,6 +930,7 @@ night-web-docs	solana-squared-node	lib	-	markets::tests::the_guide_ the_server_s
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_check_pays_who_carried_it a_hand_off_signs_every_field deposit_batch_settle_withdraw nothing_is_done_twice mempool::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_hand_off_signs_every_field	light	-	--nocapture
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
+flow-handover	panzk-zkvm	lib	-	solana_squared::flow_handover::	light	-	--nocapture
 identity	dregg-id	test:verify_cursor	-	-	light	-	-
 condenser	dragons-breath-condenser	lib	-	condenser_net:: net_pool:: wire::	light	-	-
 condenser	dragons-breath-condenser	lib	-	dead_drop:: dead_drop_net::	light	-	-
