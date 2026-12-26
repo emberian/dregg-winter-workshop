@@ -2,6 +2,7 @@ import Dsig.Compiler.Rvsdg
 import Dsig.Emit.Pass
 import Dsig.Emit.Dcbor
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-! # Checked rewrites, specialization and hoisting of regions
 
@@ -702,6 +703,168 @@ termination_by n => (sizeOf n, 0)
 decreasing_by
   all_goals simp_wf; omega
 end
+
+/- The executable checker accumulates a region's templates in node order. An operand
+can name any earlier result. Index those results directly, and index both arms and
+their common arguments once for each conditional. -/
+section SlottedArrays
+
+variable {R : Type} [CommRingOps R]
+
+private def substSlottedArray (args : Array (SlottedTemplate R)) :
+    SlottedTemplate R → SlottedTemplate R
+  | .slot idx => args[idx]?.getD (.const zero)
+  | .const v => .const v
+  | .add a b => .add (substSlottedArray args a) (substSlottedArray args b)
+  | .sub a b => .sub (substSlottedArray args a) (substSlottedArray args b)
+  | .mul a b => .mul (substSlottedArray args a) (substSlottedArray args b)
+  | .scale c a => .scale c (substSlottedArray args a)
+  | .gammaMux s f t => .gammaMux (substSlottedArray args s) (substSlottedArray args f)
+      (substSlottedArray args t)
+  | .lutQuery tid i => .lutQuery tid (substSlottedArray args i)
+  | .prim1 id a => .prim1 id (substSlottedArray args a)
+  | .prim2 id a b => .prim2 id (substSlottedArray args a) (substSlottedArray args b)
+
+private theorem substSlottedArray_eq (args : Array (SlottedTemplate R)) (t : SlottedTemplate R) :
+    substSlottedArray args t = substSlottedTemplate args.toList t := by
+  induction t <;> simp [substSlottedArray, substSlottedTemplate, *]
+
+private def portToSlottedArray (acc : Array (SlottedTemplate R)) :
+    PortRef R → Option (SlottedTemplate R)
+  | .input idx => some (.slot idx)
+  | .node idx => acc[idx]?
+  | .const v => some (.const v)
+  | .erased => some (.const zero)
+
+private theorem portToSlottedArray_eq (acc : Array (SlottedTemplate R)) :
+    portToSlottedArray acc = portToSlotted acc.toList := by
+  funext p
+  cases p <;> simp [portToSlottedArray, portToSlotted]
+
+private def opToSlottedArray (acc : Array (SlottedTemplate R)) :
+    RvsdgOp R → Option (SlottedTemplate R)
+  | .const v => some (.const v)
+  | .add a b => do return .add (← portToSlottedArray acc a) (← portToSlottedArray acc b)
+  | .sub a b => do return .sub (← portToSlottedArray acc a) (← portToSlottedArray acc b)
+  | .mul a b => do return .mul (← portToSlottedArray acc a) (← portToSlottedArray acc b)
+  | .scale c a => do return .scale c (← portToSlottedArray acc a)
+  | .lutQuery tid i => do return .lutQuery tid (← portToSlottedArray acc i)
+  | .coprocCall id [a] => do return .prim1 id (← portToSlottedArray acc a)
+  | .coprocCall id [a, b] => do return .prim2 id (← portToSlottedArray acc a) (← portToSlottedArray acc b)
+  | _ => none
+
+private theorem opToSlottedArray_eq (acc : Array (SlottedTemplate R)) (op : RvsdgOp R) :
+    opToSlottedArray acc op = opToSlotted acc.toList op := by
+  cases op with
+  | coprocCall _ args =>
+    rcases args with _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩ <;>
+      simp only [opToSlottedArray, opToSlotted, portToSlottedArray_eq]
+  | _ => simp only [opToSlottedArray, opToSlotted, portToSlottedArray_eq]
+
+private def muxOutputArray (sel : SlottedTemplate R) (args fOuts tOuts : Array (SlottedTemplate R))
+    (j : Nat) : Option (SlottedTemplate R) :=
+  match fOuts[j]?, tOuts[j]? with
+  | some f, some t => some (.gammaMux sel (substSlottedArray args f) (substSlottedArray args t))
+  | _, _ => none
+
+private theorem muxOutputArray_eq (sel : SlottedTemplate R) (args f t : List (SlottedTemplate R)) :
+    muxOutputArray sel args.toArray f.toArray t.toArray = muxOutput sel args f t := by
+  funext j
+  simp [muxOutputArray, muxOutput, substSlottedArray_eq]
+
+mutual
+/-- The node table stays an array from the first definition through the final outputs. -/
+def regionToSlottedArray : RvsdgRegion R → Option (List (SlottedTemplate R))
+  | .mk _ (some _) _ _ _ => none
+  | .mk _ _ _ _ (some _) => none
+  | .mk _ none ns outs none => do
+    let nodeTs ← nodesToSlottedArray ns #[]
+    outs.mapM (portToSlottedArray nodeTs)
+termination_by r => (sizeOf r, 0)
+decreasing_by simp_wf; omega
+
+private def nodesToSlottedArray :
+    List (RvsdgNode R) → Array (SlottedTemplate R) → Option (Array (SlottedTemplate R))
+  | [], acc => some acc
+  | n :: ns, acc => do
+    let ts ← nodeToSlottedArray acc n
+    nodesToSlottedArray ns (acc ++ ts)
+termination_by ns => (sizeOf ns, 0)
+decreasing_by all_goals simp_wf; omega
+
+private def nodeToSlottedArray (acc : Array (SlottedTemplate R)) :
+    RvsdgNode R → Option (List (SlottedTemplate R))
+  | .simple op none => do return [← opToSlottedArray acc op]
+  | .gamma pred inputs none [armF, armT] outIdxs none => do
+    let sp ← portToSlottedArray acc pred
+    let inTs ← inputs.mapM (portToSlottedArray acc)
+    let fOuts ← regionToSlottedArray armF
+    let tOuts ← regionToSlottedArray armT
+    outIdxs.mapM (muxOutputArray sp inTs.toArray fOuts.toArray tOuts.toArray)
+  | _ => none
+termination_by n => (sizeOf n, 0)
+decreasing_by all_goals simp_wf; omega
+end
+
+mutual
+private theorem regionToSlottedArray_eq :
+    ∀ r : RvsdgRegion R, regionToSlottedArray r = regionToSlotted r
+  | .mk _ (some _) _ _ _ => by simp [regionToSlottedArray, regionToSlotted]
+  | .mk _ none _ _ (some _) => by simp [regionToSlottedArray, regionToSlotted]
+  | .mk _ none ns outs none => by
+    have hn := nodesToSlottedArray_eq ns #[]
+    rw [Array.toList_empty] at hn
+    rw [regionToSlottedArray, regionToSlotted, ← hn]
+    cases nodesToSlottedArray ns #[] <;> simp [portToSlottedArray_eq]
+termination_by r => (sizeOf r, 0)
+decreasing_by simp_wf; omega
+
+private theorem nodesToSlottedArray_eq :
+    ∀ (ns : List (RvsdgNode R)) (acc : Array (SlottedTemplate R)),
+      (nodesToSlottedArray ns acc).map Array.toList = nodesToSlotted ns acc.toList
+  | [], acc => by simp [nodesToSlottedArray, nodesToSlotted]
+  | n :: ns, acc => by
+    rw [nodesToSlottedArray, nodesToSlotted, ← nodeToSlottedArray_eq acc n]
+    cases nodeToSlottedArray acc n with
+    | none => rfl
+    | some ts => simpa using nodesToSlottedArray_eq ns (acc ++ ts)
+termination_by ns => (sizeOf ns, 0)
+decreasing_by all_goals simp_wf; omega
+
+private theorem nodeToSlottedArray_eq (acc : Array (SlottedTemplate R)) (n : RvsdgNode R) :
+    nodeToSlottedArray acc n = nodeToSlotted acc.toList n := by
+  cases n with
+  | simple op st =>
+    cases st <;> simp only [nodeToSlottedArray, nodeToSlotted, opToSlottedArray_eq]
+  | theta => simp only [nodeToSlottedArray, nodeToSlotted]
+  | gamma pred inputs si arms outIdxs so =>
+    rcases arms with _ | ⟨f, _ | ⟨t, _ | ⟨_, _⟩⟩⟩ <;> cases si <;> cases so <;>
+      simp only [nodeToSlottedArray, nodeToSlotted]
+    simp only [portToSlottedArray_eq, regionToSlottedArray_eq f, regionToSlottedArray_eq t,
+      muxOutputArray_eq]
+termination_by (sizeOf n, 0)
+decreasing_by all_goals simp_wf; omega
+end
+
+end SlottedArrays
+
+/-- Array extraction returns exactly the same templates or rejection, including on
+malformed references, unsupported operations and conditionals with bad arms. -/
+@[csimp] theorem regionToSlotted_eq_array : @regionToSlotted = @regionToSlottedArray := by
+  funext R inst r
+  exact (regionToSlottedArray_eq r).symm
+
+/-- The first node is available to the second. An index naming the second
+node itself or any later result must fail, even when the constant is zero. -/
+#tooth regionToSlottedArray_reference_bound :
+    ∀ {R : Type} [CommRingOps R] (v : R) (i : Nat),
+      regionToSlottedArray (.mk 1 none [.simple (.const v), .simple (.add (.node i) (.input 0))]
+        [.node 1] none) = if i = 0 then some [.add (.const v) (.slot 0)] else none := by
+  intro R inst v i
+  cases i <;> simp [← regionToSlotted_eq_array, regionToSlotted, nodesToSlotted,
+    nodeToSlotted, opToSlotted, portToSlotted]
+
+#assert_std_axioms regionToSlotted_eq_array regionToSlottedArray_reference_bound
 
 /-- If `f` succeeds on every element, and each result measures as its source does, so do the lists. -/
 private theorem mapM_some_map {α β γ : Type} {f : α → Option β} {g : β → γ} {h : α → γ}

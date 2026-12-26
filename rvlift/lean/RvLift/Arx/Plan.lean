@@ -1,5 +1,6 @@
 import RvLift.Arx.Port
 import Dsig.Compiler.SlabPlan
+import Dsig.Tooth
 
 /-!
 # A whole run as a sequence of lifted instances
@@ -357,6 +358,109 @@ def expandReps (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted) :
         (expandReps e g cfg L r (k + 1) A').map fun res => (res.1, ⟨(L.prog, g.nport), ls, AState.pins L⟩ :: res.2)
       | _, _ => none
     else none
+
+/- In a repeated region only the *emptiness* of the access history affects the next
+checks. Keep the two incoming lists untouched and accumulate just this segment's
+suffixes. The one-element view below also covers the transition from no accesses
+to a first access, when the rules for image bytes and fetched code change. -/
+
+private def finishHistory {α : Type} (xs : List α) (ys : Array α) : List α :=
+  if ys.isEmpty then xs else xs ++ ys.toList
+
+private theorem finishHistory_eq {α : Type} (xs : List α) (ys : Array α) :
+    finishHistory xs ys = xs ++ ys.toList := by
+  unfold finishHistory
+  split
+  · rename_i h
+    rw [Array.isEmpty_iff.mp h]
+    simp
+  · rfl
+
+private def AState.finishReps (A : AState) (out : Array AVal) (acc : Array AAcc) : AState :=
+  { A with out := finishHistory A.out out, acc := finishHistory A.acc acc }
+
+private def AState.checkView (A : AState) (acc : Array AAcc) : AState :=
+  { A with acc := acc[0]?.toList ++ A.acc }
+
+private theorem checkView_empty (xs : List AAcc) (ys : Array AAcc) :
+    (ys[0]?.toList ++ xs).isEmpty = (xs ++ ys.toList).isEmpty := by
+  cases ys with | mk ys => cases xs <;> cases ys <;> rfl
+
+private theorem checkView_check (e : Elf) (cfg : Cfg) (L : Lifted) (pc : Word)
+    (A : AState) (out : Array AVal) (acc : Array AAcc) :
+    (A.checkView acc).check e cfg L pc = (A.finishReps out acc).check e cfg L pc := by
+  simp only [AState.check, AState.byteC, AState.imageC, AState.reg, AState.checkView,
+    AState.finishReps, finishHistory_eq, checkView_empty]
+
+private theorem checkView_links (e : Elf) (srcs : List Src) (A : AState) (out : Array AVal)
+    (acc : Array AAcc) :
+    (A.checkView acc).links e srcs = (A.finishReps out acc).links e srcs := by
+  have hs : (A.checkView acc).srcOf e = (A.finishReps out acc).srcOf e := by
+    funext s
+    cases s <;> simp only [AState.srcOf, AState.byteC, AState.imageC, AState.reg,
+      AState.checkView, AState.finishReps, finishHistory_eq, checkView_empty]
+  simp only [AState.links, hs]
+
+/-- Starting with empty histories gives exactly the new entries from this instance. -/
+private theorem finishReps_next (L : Lifted) (k : Nat) (A : AState)
+    (out : Array AVal) (acc : Array AAcc) :
+    (A.finishReps out acc).next L k =
+      ({ A with out := [], acc := [] }.next L k).map fun (B : AState) =>
+        AState.finishReps { B with out := A.out, acc := A.acc } (out ++ B.out) (acc ++ B.acc) := by
+  have hs : symA L k (A.finishReps out acc) = symA L k { A with out := [], acc := [] } := by
+    funext s
+    cases s <;> rfl
+  simp only [AState.next, hs]
+  split <;> simp [AState.finishReps, finishHistory_eq, List.append_assoc]
+
+private def expandRepsLoop (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted) :
+    Nat → Nat → AState → Array AVal → Array AAcc → Array (Inst (Prog 64 × Nat)) →
+      Option (AState × List (Inst (Prog 64 × Nat)))
+  | 0, _, A, out, acc, done => some (A.finishReps out acc, done.toList)
+  | r + 1, k, A, out, acc, done =>
+    let view := A.checkView acc
+    if view.check e cfg L g.pc then
+      match view.links e g.srcs, { A with out := [], acc := [] }.next L k with
+      | some ls, some B =>
+        expandRepsLoop e g cfg L r (k + 1) { B with out := A.out, acc := A.acc }
+          (out ++ B.out) (acc ++ B.acc) (done.push ⟨(L.prog, g.nport), ls, AState.pins L⟩)
+      | _, _ => none
+    else none
+
+private theorem expandRepsLoop_eq (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted)
+    (r k : Nat) (A : AState) (out : Array AVal) (acc : Array AAcc)
+    (done : Array (Inst (Prog 64 × Nat))) :
+    expandRepsLoop e g cfg L r k A out acc done =
+      (expandReps e g cfg L r k (A.finishReps out acc)).map fun res =>
+        (res.1, done.toList ++ res.2) := by
+  induction r generalizing k A out acc done with
+  | zero => simp [expandRepsLoop, expandReps]
+  | succ r ih =>
+    simp only [expandRepsLoop, expandReps, ← checkView_check, ← checkView_links, finishReps_next]
+    split
+    · cases (A.checkView acc).links e g.srcs <;>
+        cases ({ A with out := [], acc := [] } : AState).next L k <;>
+        simp [ih, List.append_assoc, Function.comp_def]
+    · rfl
+
+/-- Expand tail-recursively, materializing the output, accesses and instances once. -/
+def expandRepsArray (e : Elf) (g : Seg) (cfg : Cfg) (L : Lifted) (r k : Nat) (A : AState) :=
+  expandRepsLoop e g cfg L r k A #[] #[] #[]
+
+@[csimp] theorem expandReps_eq_array : @expandReps = @expandRepsArray := by
+  funext e g cfg L r k A
+  simp [expandRepsArray, expandRepsLoop_eq, AState.finishReps, finishHistory_eq]
+
+/-- Discarding the first new port access would let the next instance read a
+non-ROM byte as a constant from the initial image. -/
+#tooth first_access_changes_image :
+    ∀ (e : Elf) (x : Word) (a : AAcc),
+      (AState.init e).imageC e x = some (e.imageByte x) ∧
+      (((AState.init e).checkView #[a]).imageC e x = none ↔ e.romByte x = none) := by
+  intro e x a
+  cases h : e.romByte x <;> simp [AState.checkView, AState.init, AState.imageC, h]
+
+#assert_std_axioms expandReps_eq_array first_access_changes_image
 
 instance : Inhabited (Inst (Prog 64 × Nat)) := ⟨⟨(⟨0, [], []⟩, 0), [], []⟩⟩
 
