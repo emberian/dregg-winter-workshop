@@ -6,8 +6,8 @@
 //! that a settlement is signed with ([`nonce_of`]), and a member's secret with what it signed ([`SeatKeys`]).
 //!
 //! **The number is the batch's.** All that sign one settlement sign with the same number, so no member can choose its own next one, as the holder of an account does
-//! ([`crate::holder`]). A generation of keys is one epoch of the vault. Its first three quarters are dealt to the epoch's batches in equal shares, one number for each attempt at a batch:
-//! whoever proposes a settlement names the attempt, and can use up nothing of another batch's.
+//! ([`crate::holder`]). A generation of keys is one epoch of the vault. Its first three quarters are dealt to the epoch's batches in equal shares, and each batch has the first of its own: what
+//! it settles as follows from the batch and the vault ([`settlement`]), so a member signs it with the batch's header, unasked.
 //!
 //! **A one-time key signs one message.** `<file>.signed` has a line for each number with the instance before it and the message after it, durable before the signature is given to anybody. A
 //! second message for a number is refused by the compiled `hc_holder_record_decide`, and the same one is signed again. The file is made with the secret. A member whose record is gone does
@@ -18,13 +18,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
+use dsig_field::keccak::digest50_framed;
+use dsig_solana_wire::bridge_vault::SettleStatementV3;
 use dsig_solana_wire::claim_run::{bytes, dg};
+use panzk_zkvm::solana_squared::step::approval::{Approval, settlement_word};
+use ed25519_dalek::{Signer as _, SigningKey};
+use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::closed::key_of_several;
 use panzk_zkvm::solana_squared::step::{CHANGE_FROM, Keys, Root, Signature};
 
-use crate::config::{load_secret_32, write_private, write_secret_0600};
+use crate::book::{Assembled, PublicPart};
+use crate::config::{NetworkManifest, load_secret_32, write_private, write_secret_0600};
 use crate::holder::seed_of;
 use crate::honest_cores::{HonestDecision, holder_record_decide};
+use crate::l1::{L1VaultSnapshot, clean};
 use crate::terms::Shares;
 
 /// One-time keys of a generation (`ledger_run::GENERATION`).
@@ -99,7 +106,7 @@ impl Quorum {
     }
 
     /// What the program reads of the members' signatures `by`, each good for the word: as many places as have to sign and no more, since each costs the proof a signature. `None`: too few.
-    pub fn approval(&self, by: &BTreeMap<u32, Signature>, nonce: u64) -> Option<panzk_zkvm::solana_squared::step::approval::Approval> {
+    pub fn approval(&self, by: &BTreeMap<u32, Signature>, nonce: u64) -> Option<Approval> {
         let mut left = self.threshold;
         let members = self
             .places()
@@ -109,8 +116,117 @@ impl Quorum {
                 (k, s)
             })
             .collect();
-        (left == 0).then_some(panzk_zkvm::solana_squared::step::approval::Approval { threshold: self.threshold, members, nonce })
+        (left == 0).then_some(Approval { threshold: self.threshold, members, nonce })
     }
+}
+
+/// A member's word of its key of the next generation, by the Ed25519 key of its seat there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextKey {
+    pub epoch: u64,
+    pub member: u32,
+    pub key: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl NextKey {
+    const BYTES: usize = 8 + 4 + 32 + 64;
+
+    fn message(vault: &[u8; 32], epoch: u64, member: u32, key: &[u8; 32]) -> [u8; 50] {
+        digest50_framed(b"solana-squared.step-key/v1", &[vault, &epoch.to_le_bytes(), &member.to_le_bytes(), key])
+    }
+
+    pub fn sign(by: &SigningKey, vault: &[u8; 32], epoch: u64, member: u32, key: &Root) -> Self {
+        let key = *bytes(key);
+        NextKey { epoch, member, key, signature: by.sign(&Self::message(vault, epoch, member, &key)).to_bytes() }
+    }
+
+    pub fn is_of(&self, vault: &[u8; 32], holder: &[u8; 32]) -> bool {
+        signed_by(holder, &Self::message(vault, self.epoch, self.member, &self.key), &self.signature)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&self.epoch.to_le_bytes()[..], &self.member.to_le_bytes(), &self.key, &self.signature].concat()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let b: &[u8; Self::BYTES] = b.try_into().ok()?;
+        Some(NextKey {
+            epoch: u64::from_le_bytes(b[..8].try_into().ok()?),
+            member: u32::from_le_bytes(b[8..12].try_into().ok()?),
+            key: b[12..44].try_into().ok()?,
+            signature: b[44..].try_into().ok()?,
+        })
+    }
+}
+
+/// The committee of a vault that goes by its members' one-time keys, as every node of the network knows it from the start.
+#[derive(Clone, Debug)]
+pub struct Seated {
+    /// Of the first epoch.
+    pub first: Quorum,
+    /// Which batches each epoch of the vault has.
+    pub shares: Shares,
+    /// What the vault has of the key that envelopes of an epoch are sealed to. The vault takes one with every successor.
+    pub epoch_key_hash: [u8; 32],
+}
+
+impl Seated {
+    /// `None` where the vault goes by another committee: a roster's root, or a stake pool's.
+    pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
+        let (Some(p), Some(first)) = (&m.custody, m.step_quorum()?) else { return Ok(None) };
+        Ok((m.roster_or_qax_root()? == first.root()).then(|| Seated { first, shares: m.vault_shares(), epoch_key_hash: p.epoch_key_hash }))
+    }
+
+    pub fn closes(&self, seq: u64) -> bool {
+        self.shares.epoch_of(seq) != self.shares.epoch_of(seq + 1)
+    }
+}
+
+/// The settlement of a batch as its members sign it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settlement {
+    pub statement: SettleStatementV3,
+    /// The number of the one-time keys, and what each signs.
+    pub nonce: u64,
+    pub word: Root,
+}
+
+/// The settlement of the batch `a` that the committee `quorum` signs, as every node that has the batch and sees the vault makes it: nobody proposes it. `None`: L1 has settled that number.
+///
+/// The slot of L1 that it is of is the least that the vault takes and all agree on: where the batch's slot begins, or a later one where an entry that is taken in by then was posted, or that the
+/// settlement before was of. It does not have to be a late one: the vault asks that it does not go back, and that no entry left behind has waited for too long by then.
+pub fn settlement(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, l1: &L1VaultSnapshot) -> Result<Option<Settlement>, String> {
+    let h = &a.header;
+    if l1.seq > h.seq {
+        return Ok(None);
+    }
+    let public = PublicPart::from_bytes(&a.script.public)?;
+    if public.rotation.is_some() != (shares.epoch_of(h.seq) != shares.epoch_of(h.seq + 1)) {
+        return Err(format!("batch {} is not signed for the vault: the last batch of an epoch hands it over to the next keys, and no other does", h.seq));
+    }
+    let taken = || l1.pending_deposits.iter().filter(|d| d.index < h.inbox);
+    let consumed_inbox_chain = match h.inbox.checked_sub(1).filter(|_| h.inbox > a.inbox) {
+        None => [0; 32],
+        Some(last) => taken().find(|d| d.index == last).map(|d| d.chain).filter(|c| *c != [0; 32]).ok_or_else(|| format!("this node does not see entry {last} of the inbox"))?,
+    };
+    let exits = clean::leaves(&a.exits)?;
+    let first = |s: &[u8]| s.first_chunk::<32>().copied().ok_or("a state");
+    let statement = SettleStatementV3 {
+        instance_id: h.instance,
+        pre_root: first(&h.prev_state)?,
+        post_root: first(&h.post_state)?,
+        next_committee_or_enc_update: public.rotation.map_or([0; 32], |r| r.commitment()),
+        exits_merkle_root: clean::root(&h.instance, &exits)?,
+        exits_count: exits.len() as u32,
+        exits_sol_total: exits.iter().filter(|e| e.mint == [0; 32]).try_fold(0u64, |s, e| s.checked_add(e.amount)).ok_or("more lamports than there are")?,
+        proved_committee_root: quorum.root(),
+        consumed_inbox_chain,
+        consumed_to: h.inbox,
+        l1_ref_slot: l1.genesis.saturating_add(public.slot.saturating_mul(l1.slot_len)).max(l1.last_ref).max(taken().map(|d| d.since).max().unwrap_or(0)),
+    };
+    let nonce = nonce_of(shares, h.seq, 0).ok_or("an epoch with more batches than its keys sign")?;
+    Ok(Some(Settlement { statement, nonce, word: settlement_word(&statement, nonce, inst) }))
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -138,6 +254,13 @@ pub struct SeatKeys {
     /// A write failed. What the disk has is known when it is opened again.
     unsure: bool,
     keys: BTreeMap<u64, Keys>,
+}
+
+impl Drop for SeatKeys {
+    fn drop(&mut self) {
+        self.seed.fill(0);
+        std::hint::black_box(&self.seed);
+    }
 }
 
 impl SeatKeys {
@@ -190,6 +313,12 @@ impl SeatKeys {
     /// Forget the trees of the epochs before `generation`.
     pub fn forget(&mut self, generation: u64) {
         self.keys = self.keys.split_off(&generation);
+    }
+
+    /// What the one-time key number `nonce` signed, signed again.
+    pub fn again(&mut self, nonce: u64) -> Option<Signature> {
+        let word = self.said.iter().find(|s| (s.0, s.1) == (self.inst, nonce))?.2;
+        self.of(nonce / GENERATION).sign(nonce, &word)
     }
 
     /// Sign `word` with the one-time key number `nonce`: once it is durable that this one signed it, and never another word.

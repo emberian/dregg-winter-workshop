@@ -35,6 +35,8 @@ mod observer;
 mod producers;
 pub(crate) mod roots;
 mod sequencer;
+#[cfg(all(test, feature = "litesvm-backend"))]
+mod settlement_tests;
 mod shelf;
 mod standing;
 mod states;
@@ -89,6 +91,7 @@ use crate::inputs::{Shows, check_opened};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::prover_market::Event;
+use crate::quorum_seat::NextKey;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
@@ -575,6 +578,8 @@ struct Common {
     gifts: BTreeMap<(u64, u32), Gift>,
     /// Members' words of their keys of the next slabs of tickets, by slab and place, as far as a batch may bring them.
     told_slabs: BTreeMap<(u32, u32), SlabKeys>,
+    /// The same of their one-time keys for the vault's next epoch, by epoch and place.
+    told_steps: BTreeMap<(u64, u32), NextKey>,
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
@@ -826,6 +831,19 @@ impl Common {
         if self.told_slabs.get(&(k.slab, k.member)) != Some(&k) && self.seats.1.takes_slab(&self.env, self.seats.0, &k) {
             self.told_slabs.insert((k.slab, k.member), k);
         }
+        Ok(())
+    }
+
+    /// Hear a member's word of its one-time key for the vault's next epoch.
+    fn hear_step(&mut self, word: &str) -> Result<(), String> {
+        let k = NextKey::from_bytes(&unhex("a one-time key", word)?).ok_or("not a member's one-time key")?;
+        self.knows_newest();
+        // The batches that are made now are some after the newest state here.
+        if self.seats.1.takes_step(&self.env, self.seats.0, &k) {
+            self.told_steps.entry((k.epoch, k.member)).or_insert(k);
+        }
+        let now = self.env.seated.as_ref().map_or(0, |s| s.shares.epoch_of(self.seats.0));
+        self.told_steps.retain(|at, _| at.0 > now);
         Ok(())
     }
 
@@ -1194,6 +1212,48 @@ impl Common {
         body.blind.check(&self.com, &prev, pair, &[], &body.availability).map_err(why)?;
         self.has_tables(&said)?;
         self.queued(b.seq, said.inbox, &said)
+    }
+
+    /// Whose word a proof of batch `seq` carries to the vault. `None`: no committee's in this network.
+    fn quorum_at(&self, seq: u64) -> Result<Option<crate::quorum_seat::Quorum>, String> {
+        let Some(s) = &self.env.seated else { return Ok(None) };
+        let epoch = s.shares.epoch_of(seq);
+        // The state before the last batch of the epoch before says it.
+        if self.newest().seq.max(self.seats.0) + 1 < s.shares.start(epoch) {
+            return Err(format!("this node does not know the vault's committee of epoch {epoch} yet"));
+        }
+        Ok(self.seats_now().quorum(&self.env, epoch))
+    }
+
+    /// The seats by the last state that is here.
+    fn seats_now(&self) -> &Seats {
+        let newest = self.newest();
+        if newest.seq > self.seats.0 { &newest.seats } else { &self.seats.1 }
+    }
+
+    /// A custody vault says how many batches it settled and in which epoch it is, and neither which batches nor whose roster: it goes to the next epoch by the settlement of the last batch of one. The
+    /// ledger's committees go by the members' entries ([`Terms`]), and one of those is due when L1 has settled that batch. So the vault is seen here as it stands to them: with the trail of the batches
+    /// that this node knows, where the vault's state is that of the last, and in the last epoch whose entry is here until the next one's is.
+    fn stands(&self, l1: &mut L1VaultSnapshot) -> Result<(), String> {
+        let (Some(_), Some(t)) = (&self.env.seated, &self.terms) else { return Ok(()) };
+        let (last, on_l1) = (*t.last(), l1.roster.to_handoff()?);
+        let header = l1.seq.checked_sub(1).and_then(|s| self.header_at(s)).filter(|h| h.post_state[..] == l1.state[..]);
+        if let Some(h) = &header {
+            l1.trail = h.leaves(&HostKeccak256);
+        }
+        // The client gives the vault's committee as it is there, but for the first one, which it knows. One that the state does not say is another network's, and who sees that goes by it.
+        let (e, seated) = (on_l1.epoch, self.env.seated.as_ref().is_some_and(|s| on_l1.epoch > 0 && self.newest().seq.max(self.seats.0) + 1 >= s.shares.start(on_l1.epoch)));
+        if e > last.epoch && seated && self.seats_now().quorum(&self.env, e).is_some_and(|q| q.root() != on_l1.members_root) {
+            return Ok(());
+        }
+        let entry = match e {
+            e if e == last.epoch => last,
+            // Its members sign the next entry now. A node that lacks the batch asks for that entry.
+            e if e == last.epoch + 1 && header.is_some() => last,
+            e => t.entry(e).copied().unwrap_or_else(|| Handoff { epoch: e, members_root: self.roster_of(e).map_or(last.members_root, |r| r.0.members_root), ..last }),
+        };
+        l1.roster = crate::l1::BridgeHandoffWire::from_handoff(&entry);
+        Ok(())
     }
 
     /// What a batch takes from L1's queue is there, as this node sees L1 itself: a message of the queue has no signatures here. L1 settles no
@@ -1888,6 +1948,7 @@ impl NodeCore {
             seats: (0, Seats::default()),
             gifts: BTreeMap::new(),
             told_slabs: BTreeMap::new(),
+            told_steps: BTreeMap::new(),
             sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },
             dir: cfg.wal_dir.clone(),
             manifest: manifest.clone(),
@@ -2051,9 +2112,10 @@ impl NodeCore {
                 out.extend(c.sits());
                 Ok(out)
             }
-            NodeIn::L1Observed(l1) => {
+            NodeIn::L1Observed(mut l1) => {
                 // No header is signed before L1 was seen, so none is for a vault that is another ledger's.
                 crate::l1::is_opened_for(&c.execution, &l1)?;
+                c.stands(&mut l1)?;
                 c.l1_slot = c.l1_slot.max(l1.slot);
                 // An observation that another one overtook says nothing new.
                 if c.l1.as_ref().is_some_and(|old| (l1.slot, l1.seq) < (old.slot, old.seq)) {
@@ -2113,6 +2175,7 @@ impl NodeCore {
             },
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SlabKeys { registration_hex }, .. } => c.hear_slab(&registration_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::StepKey { word_hex }, .. } => c.hear_step(&word_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SeatGiven { gift_hex }, .. } => c.hear_gift(&gift_hex).map(|()| vec![]),
             NodeIn::Net { from, msg: WireMsg::HandoffSignature { epoch, member, signature_hex } } => {
                 // Whether it is good is seen when L1 has what it is of. Until then one that somebody else sent would stand in the place of the member's own.

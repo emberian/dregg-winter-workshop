@@ -433,7 +433,7 @@ fn exercise_decider(scenario: Scenario) {
         custody: true,
         execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
         max_rounds: 1,
-        max_seqs: 1,
+        max_seqs: 2,
         ticket_bits: 0,
         tickets: 0,
         relays: Some(0),

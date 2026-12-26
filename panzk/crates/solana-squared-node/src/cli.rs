@@ -1637,6 +1637,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         if o.max_seqs.max(o.first_epoch.unwrap_or(0)) > most {
             return Err(format!("an epoch of a custody network has at most {most} batches: its members sign each settlement with a one-time key of the epoch"));
         }
+        if o.max_seqs < 2 || o.first_epoch.is_some_and(|n| n < 2) {
+            return Err("an epoch of a custody network has at least two batches: one brings the members' next keys, and the last hands the vault to them".into());
+        }
         for i in 0..n {
             let name = format!("committee-{i}.step.key");
             let mut keys = crate::quorum_seat::SeatKeys::create(&keys_dir.join(&name), &fresh(&name)?, &chain.instance())?;

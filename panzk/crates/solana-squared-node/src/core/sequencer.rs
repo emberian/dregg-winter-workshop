@@ -65,6 +65,9 @@ use crate::wal::RecordedPreconf;
 use crate::below::PROOF_FEE;
 use crate::prove::is_stranger;
 use crate::prover_market;
+use crate::quorum_seat::{self, Quorum, Settlement};
+use panzk_zkvm::solana_squared::step::approval::Approval;
+use panzk_zkvm::solana_squared::step::{Signature, sig_ok};
 use crate::purse::Purse;
 use crate::wire::{
     self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
@@ -525,12 +528,22 @@ struct Sequenced {
     refused: Option<(u64, String)>,
     /// The members' signatures of its header, and of the state after it.
     signatures: BTreeMap<u32, [[u8; 64]; 2]>,
+    /// What it settles as on a custody vault, once a member has signed that, and their one-time signatures.
+    settles: Option<Settlement>,
+    words: BTreeMap<u32, Signature>,
     /// Since when a quorum has signed.
     reached_ms: Option<u64>,
     cert: Option<Certificate>,
     sent_ms: u64,
     /// The proof by which L1 settles it alone, where the vault takes proofs.
     l1_proof: Option<Vec<u64>>,
+}
+
+impl Sequenced {
+    /// Whether enough of the committee `w` signed what this settles as.
+    fn approved(&self, w: &Quorum) -> bool {
+        self.settles.is_some_and(|s| w.approval(&self.words, s.nonce).is_some())
+    }
 }
 
 fn resting_orders(
@@ -657,6 +670,8 @@ pub(super) struct Sequencer {
     purse: Option<Purse>,
     /// Since when the last batch of an epoch waits for members' keys of the next, and when L1 was last shown a hand-over.
     heirs_ms: Option<u64>,
+    /// The same for the members' next one-time keys.
+    steps_ms: Option<u64>,
     handed_ms: Option<u64>,
     stuck: Option<Stuck>,
     /// How many drafts could not be proved since the start, and what still keeps something out of the next one.
@@ -976,6 +991,7 @@ impl Sequencer {
             begun: Some(begun),
             purse: cfg.purse.map(Purse::full).transpose()?,
             heirs_ms: None,
+            steps_ms: None,
             handed_ms: None,
             stuck: None,
             unprovable: 0,
@@ -1068,6 +1084,7 @@ impl Sequencer {
             "inputs": json!({ "sealed": self.seals.0, "last_ms": self.seals.1, "most_ms": self.seal_ms, "opening": self.sealing.as_ref().is_some_and(|s| s.seal.is_some()) }),
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
+            "settlements_signed": self.behind.iter().filter(|(_, q)| q.settles.is_some()).map(|(seq, q)| json!({ "seq": seq, "members": q.words.len(), "enough": self.approval(c, *seq).is_some() })).collect::<Vec<_>>(),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
             "slot_orders": c.slots.as_ref().filter(|_| self.open_round(c)).map(|s| json!({
@@ -2298,6 +2315,18 @@ impl Sequencer {
     /// Whether this would be the last batch of its epoch, and members whose keys of the next one are not here may still send them. For a quorum it waits, for nobody could go on; for the others for a
     /// while: who is not among them has no part in the next epoch's first tickets, which are made of the others ([`crate::book::Seats::take_slabs`]).
     fn lacks_heirs(&mut self, c: &Common) -> bool {
+        // The last batch of an epoch hands the vault to the keys that the state has before it, so those are in the one before.
+        if let Some(s) = c.env.seated.as_ref().filter(|s| s.closes(self.head.seq + 1) || s.closes(self.head.seq)) {
+            let next = s.shares.epoch_of(self.head.seq) + 1;
+            let told = |i: u32| s.closes(self.head.seq + 1) && c.told_steps.contains_key(&(next, i));
+            let (there, all) = (self.head.seats.stands(&c.env, next, told), s.first.members.iter().map(|m| m.1).sum::<u64>());
+            let since = *self.steps_ms.get_or_insert(c.now_ms);
+            if there < s.first.threshold || s.closes(self.head.seq + 1) && there < all && c.now_ms < since + HEIRS_ROUNDS * c.round_ms {
+                return true;
+            }
+        } else {
+            self.steps_ms = None;
+        }
         let next = c.com.roster.epoch + 1;
         if c.terms.is_none() || self.head.seq + 1 != c.env.shares.start(next) {
             self.heirs_ms = None;
@@ -2340,6 +2369,8 @@ impl Sequencer {
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
             keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
             seats: c.gifts_for(&self.head).map(|g| hex::encode(g.to_bytes())).collect(),
+            step_keys: c.told_steps.values().filter(|k| self.head.seats.takes_step(&c.env, self.head.seq, k)).map(|k| hex::encode(k.to_bytes())).collect(),
+            rotation: self.head.seats.rotation(&c.env, self.head.seq)?,
             slabs: c.slabs_for(&self.head).map(|k| hex::encode(k.to_bytes())).collect(),
             tickets_given: c.tickets.as_ref().and_then(|t| self.stock.given(t, c.env.shares.epoch_of(self.head.seq))).filter(|g| g.1 > self.head.seats.given_of(g.0)),
             ..PublicPart::default()
@@ -3249,6 +3280,8 @@ impl Sequencer {
             settled: None,
             refused: None,
             signatures: BTreeMap::new(),
+            settles: None,
+            words: BTreeMap::new(),
             reached_ms: None,
             cert: None,
             sent_ms: c.now_ms,
@@ -3518,7 +3551,9 @@ impl Sequencer {
     /// Ask the members that have not signed for their signatures, when the batch is proved and the one before is certified.
     fn certify(&mut self, seq: u64, c: &Common) -> Result<Effects, String> {
         let ready = seq.checked_sub(1).and_then(|s| self.behind.get(&s)).is_none_or(|b| b.cert.is_some());
-        let Some(q) = self.behind.get_mut(&seq).filter(|q| ready && q.cert.is_none()) else { return Ok(vec![]) };
+        let words = c.quorum_at(seq).ok().flatten();
+        let lacks_words = |q: &Sequenced| words.as_ref().is_some_and(|w| !q.approved(w));
+        let Some(q) = self.behind.get_mut(&seq).filter(|q| ready && (q.cert.is_none() || lacks_words(q))) else { return Ok(vec![]) };
         let Some(settled) = q.settled.as_ref().filter(|_| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(vec![]) };
         q.sent_ms = c.now_ms;
         let msg = WireMsg::CertifySettledBatch {
@@ -3531,8 +3566,35 @@ impl Sequencer {
             settled_wire_hex: settled.clone(),
             sequencing: q.how.clone(),
         };
-        let missing = (0..c.roster.len() as u32).filter(|i| !q.signatures.contains_key(i));
+        let words = lacks_words(q);
+        let missing = (0..c.roster.len() as u32).filter(|i| q.cert.is_none() && !q.signatures.contains_key(i) || words && !q.words.contains_key(i));
         Ok(missing.map(|i| send(PeerId::Committee(i), msg.clone())).collect())
+    }
+
+    /// The settlement of batch `seq` on a custody vault, and the committee's word for it, once enough of its members' places have signed: what a proof of the batch is made with.
+    pub(super) fn approval(&self, c: &Common, seq: u64) -> Option<(Settlement, Approval)> {
+        let q = self.behind.get(&seq)?;
+        let s = q.settles?;
+        Some((s, c.quorum_at(seq).ok()??.approval(&q.words, s.nonce)?))
+    }
+
+    /// A member's one-time signature of what batch `seq` settles as. It may come after the header is certified, and the settlement waits for it.
+    fn on_word(&mut self, c: &Common, member: u32, seq: u64, signature: &str) -> Result<(), String> {
+        let (Some(q), Some(quorum)) = (self.behind.get_mut(&seq), c.quorum_at(seq)?) else { return Ok(()) };
+        if q.words.contains_key(&member) {
+            return Ok(());
+        }
+        if q.settles.is_none() {
+            q.settles = quorum_seat::settlement(&quorum, &c.manifest.vault_shares(), &c.env.inst, &q.a, c.l1.as_ref().ok_or("this node has not seen L1 yet")?)?;
+        }
+        let Some(s) = q.settles else { return Ok(()) };
+        let by = Signature::from_bytes(&unhex("a signature", signature)?).ok_or("not a one-time signature")?;
+        let (key, _) = quorum.members.get(member as usize).ok_or("no such member")?;
+        if !sig_ok(key, s.nonce, &s.word, &by) {
+            return Err(format!("not member {member}'s signature of what batch {seq} settles as here"));
+        }
+        q.words.insert(member, by);
+        Ok(())
     }
 
     fn on_signature(&mut self, c: &mut Common, from: PeerId, member: u32, seq: u64, signatures: [&str; 2]) -> Result<Effects, String> {
@@ -3621,6 +3683,11 @@ impl Sequencer {
             for i in missing {
                 out.extend(before.iter().cloned().chain([q.clone()]).map(|m| send(PeerId::Committee(i), m)));
             }
+            out.extend(self.certify(seq, c)?);
+        }
+        // The settlement that L1 waits for lacks a member's word, though its header is certified.
+        let next = c.l1.as_ref().map(|l| l.seq).filter(|s| self.behind.get(s).is_some_and(|q| q.cert.is_some() && c.now_ms.saturating_sub(q.sent_ms) >= 4 * c.round_ms));
+        if let Some(seq) = next.filter(|s| c.quorum_at(*s).is_ok_and(|w| w.is_some())) {
             out.extend(self.certify(seq, c)?);
         }
         if let Some(seq) = self.behind.iter().find(|(_, q)| q.cert.is_none()).filter(|(_, q)| q.reached_ms.is_some()).map(|q| *q.0) {
@@ -3855,7 +3922,12 @@ impl Sequencer {
                 self.on_release(c, wal, from, seq, slots::Given { member, release: bytes("a release", release_wire_hex)?, slot_keys: bytes("keys", slot_key_hex)?, opens, signature })
             }
             WireMsg::TicketKeyReply { member, key_wire_hex } => self.on_key(c, wal, from, member, &key_wire_hex),
-            WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, .. } => self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex]),
+            WireMsg::HeaderSignatureReply { member, seq, signature_hex, after_signature_hex, settlement_signature_hex, .. } => {
+                let word = settlement_signature_hex.filter(|_| from == PeerId::Committee(member)).map_or(Ok(()), |s| self.on_word(c, member, seq, &s));
+                let mut out = self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex])?;
+                out.extend(word.err().map(|e| alert("settlement_signature", e)));
+                Ok(out)
+            }
             WireMsg::PollProverJob { prover_id, within } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, within),
             WireMsg::AtProverJob { prover_id } if from == PeerId::Prover(prover_id) => {
                 self.still_at(c, prover_id);

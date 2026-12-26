@@ -60,7 +60,7 @@ fn certificate_of(roster: &AnchorRoster, seal: &finality::AnchorSeal, votes: &[A
 // Test registration for the three successive inbox prefixes. The QAx proof
 // is checked by the node. The external circuit checks the handover schedule
 // and all four words of the rotation, not the full ledger transition.
-pub(super) fn handover_circuit(update: Address) -> Circuit {
+pub(crate) fn handover_circuit(update: Address) -> Circuit {
     let mut m = [[Ext3::ZERO; 256]; 4];
     let public = |i: usize| 4 * (2 * i + 1);
     // w is a bit. In characteristic two (to + 1)(to + 3) = 3w forces

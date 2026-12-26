@@ -97,6 +97,9 @@ pub struct L1VaultSnapshot {
     /// Slot from which permissionless inbox advancement is timed.
     #[serde(default)]
     pub last_inbox_progress_slot: u64,
+    /// The slot of L1 that a custody vault's last settlement was of. The next is of no earlier one.
+    #[serde(default)]
+    pub last_ref: u64,
     pub frozen: bool,
     pub reclaimed: u64,
     pub escaped: u64,
@@ -142,6 +145,9 @@ pub struct L1DepositWire {
     pub mint: [u8; 32],
     #[serde(default)]
     pub decimals: u8,
+    /// The inbox's chain up to this entry, in a custody vault; zero in the others.
+    #[serde(default)]
+    pub chain: [u8; 32],
 }
 
 impl L1DepositWire {
@@ -1401,6 +1407,7 @@ impl<R: L1Rpc> VaultClient<R> {
                     since: u64_at(&r, vault::D_SLOT)?,
                     mint: [0; 32],
                     decimals: 0,
+                    chain: [0; 32],
                 });
             }
         }
@@ -2050,6 +2057,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             window: word(vault::V_WINDOW)?,
             last_settled_slot: word(vault::V_SETTLED)?,
             last_inbox_progress_slot: word(vault::V_SETTLED)?,
+            last_ref: 0,
             frozen,
             reclaimed: word(vault::V_RECLAIMED)?,
             escaped: word(vault::V_ESCAPED)?,

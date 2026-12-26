@@ -3002,6 +3002,10 @@ pub enum WireMsg {
         registration_hex: String,
     },
     /// A member's word of its keys of a slab of tickets: [`crate::tickets::SlabKeys`].
+    StepKey {
+        /// A member's word of its one-time key for the vault's next epoch ([`crate::quorum_seat::NextKey`]).
+        word_hex: String,
+    },
     SlabKeys {
         registration_hex: String,
     },
@@ -3182,6 +3186,9 @@ pub enum WireMsg {
         signature_hex: String,
         /// Of what `Sequencing::after_hex` says of the state after the batch.
         after_signature_hex: String,
+        /// The member's one-time signature of the batch's settlement, where a proof carries the committee's word to the vault ([`crate::quorum_seat::settlement`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settlement_signature_hex: Option<String>,
     },
     /// Sequencer publishes a certified batch header + ZODA DA strip + operator signature to Committee, Light Clients, and Watchtowers.
     PublishDaStrip {

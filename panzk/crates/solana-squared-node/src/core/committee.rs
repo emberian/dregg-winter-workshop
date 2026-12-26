@@ -36,6 +36,7 @@ use crate::handover::{self, Above, Closed};
 use crate::inclusion::{Given, Heard, Lists};
 use crate::inputs::{Inputs, Shows, check_opened, won_for};
 use crate::l1_shown::Shown;
+use crate::quorum_seat::{self, SeatKeys};
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
@@ -100,6 +101,10 @@ pub(super) struct Seat {
     flow_file: Option<PathBuf>,
     /// Optional epoch `QAx` one-time hash signer used automatically whenever the active roster exceeds 27 seats.
     qax: Option<SeatQAxSigner>,
+    /// Its one-time keys for the settlements of a custody vault, or why it has none.
+    step: Option<Result<SeatKeys, String>>,
+    /// When it last said its next one.
+    step_ms: u64,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
     calls: Vec<Call>,
     /// The number and the time of its last prevote there.
@@ -198,7 +203,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), sealed: BTreeMap::new(), unlocked: BTreeMap::new(), lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -223,6 +228,13 @@ impl Seat {
             if let Some(t) = c.tickets.as_ref().filter(|_| seat.first_secret.exists() && first) {
                 seat.tickets = Some(Keys::open(&t.first(), &c.env.roster, index, &load_secret_32(&seat.first_secret)?, &seat.said.ggm_used)?.with_owners(&seat.said.ggm_owners));
             }
+        }
+        // Without them it is a member as before, and says that it signs no settlement.
+        if c.env.seated.is_some() && first {
+            seat.step = Some(cfg.step_key_file.as_ref().ok_or("no step_key_file".to_string()).and_then(|f| SeatKeys::open(f, &c.env.inst)).and_then(|mut k| {
+                let named = c.manifest.members[index as usize].step_key_hex == hex::encode(dsig_solana_wire::claim_run::bytes(&k.vk(0)));
+                named.then_some(k).ok_or_else(|| "step_key_file has another key than the manifest names".into())
+            }));
         }
         if seat.first_secret.exists() && first {
             if let Some(q) = &c.qax {
@@ -357,6 +369,23 @@ impl Seat {
         Ok(out)
     }
 
+    /// Say its one-time key for the vault's next epoch, until a batch has brought it.
+    fn say_step(&mut self, c: &mut Common) -> Effects {
+        let (Some(s), Some(Ok(keys))) = (&c.env.seated, &mut self.step) else { return vec![] };
+        if c.now_ms < self.step_ms + 2 * c.retry_ms() {
+            return vec![];
+        }
+        self.step_ms = c.now_ms;
+        let now = s.shares.epoch_of(c.newest().seq);
+        keys.forget(now.saturating_sub(1));
+        if c.newest().seats.has_step(now + 1, self.index) || c.newest().seats.members(&c.env, now + 1).get(self.index as usize) != Some(&self.key.verifying_key().to_bytes()) {
+            return vec![];
+        }
+        let word = quorum_seat::NextKey::sign(&self.key, &c.env.instance, now + 1, self.index, &keys.vk(now + 1));
+        let m = WireMsg::StepKey { word_hex: hex::encode(word.to_bytes()) };
+        vec![if c.chain.is_some() { super::to_all(super::BroadcastTarget::AllProducers, m) } else { send(PeerId::Sequencer, m) }]
+    }
+
     /// Have the secrets that its keys of tickets are made of: this epoch's, and the next one's once that is made.
     fn has_secrets(&mut self, c: &mut Common) -> Result<(), String> {
         c.knows_newest();
@@ -466,6 +495,7 @@ impl Seat {
             return Ok(out);
         }
         out.extend(self.keep_terms(c)?);
+        out.extend(self.say_step(c));
         // What is wrong with its tickets keeps it from no vote.
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
         self.cut(c, wal)?;
@@ -972,9 +1002,24 @@ impl Seat {
         Ok(true)
     }
 
-    fn header_msg(&self, seq: u64) -> Option<WireMsg> {
+    /// Sign what the batch `made` settles as on a custody vault, once its header is this member's to sign. The signature goes out with the header's ([`Self::header_msg`]).
+    fn sign_settlement(&mut self, c: &Common, made: &crate::book::Assembled) -> Result<(), String> {
+        let Some(keys) = &mut self.step else { return Ok(()) };
+        let keys = keys.as_mut().map_err(|e| e.clone())?;
+        let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
+        let quorum = c.quorum_at(made.header.seq)?.ok_or("no committee")?;
+        match quorum_seat::settlement(&quorum, &c.manifest.vault_shares(), &c.env.inst, made, l1)? {
+            Some(s) => keys.sign(s.nonce, &s.word).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    fn header_msg(&mut self, c: &Common, seq: u64) -> Option<WireMsg> {
+        let nonce = quorum_seat::nonce_of(&c.manifest.vault_shares(), seq, 0);
+        let settlement = self.step.as_mut().and_then(|k| k.as_mut().ok()?.again(nonce?));
+        let settlement_signature_hex = settlement.map(|s| hex::encode(s.to_bytes()));
         let (h, s, after) = self.said.committee_header_sigs.get(&seq)?;
-        Some(WireMsg::HeaderSignatureReply { member: self.index, seq, header_bytes_hex: hex::encode(h), signature_hex: hex::encode(s), after_signature_hex: hex::encode(after) })
+        Some(WireMsg::HeaderSignatureReply { member: self.index, seq, header_bytes_hex: hex::encode(h), signature_hex: hex::encode(s), after_signature_hex: hex::encode(after), settlement_signature_hex })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -991,7 +1036,7 @@ impl Seat {
             if *was != header {
                 return Err("another header has this member's signature".into());
             }
-            return Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect());
+            return Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().collect());
         }
         if !self.sits(c, c.com.roster.epoch) {
             return Err(format!("this member has no seat in epoch {}", c.com.roster.epoch));
@@ -1078,6 +1123,8 @@ impl Seat {
         if let Some(s) = c.shown(&settled.batch.claims, &settled.claims.proofs)? {
             super::keep(&mut self.shows, seq, s);
         }
+        // What keeps it from this keeps nobody from the batch: L1 waits for as many as have to sign.
+        let lacks = self.sign_settlement(c, &made).err().map(|e| super::alert("settlement_not_signed", format!("batch {seq}: {e}")));
         let signature = self.key.sign(&cert_message(&digest_of(&settled.header))).to_bytes();
         let after_signature = self.key.sign(&after.message(&settled.header)).to_bytes();
         let r = WalRecord::CommitteeHeaderSig { seq, header_bytes: header, signature, after_signature };
@@ -1088,7 +1135,7 @@ impl Seat {
         self.given.has(&public.items);
         // The state after the one header it signs at this number: no other can follow. After a restart it makes it again, when it sees the batch certified.
         c.before.insert(seq + 1, std::sync::Arc::new(made.after));
-        Ok(self.header_msg(seq).map(|m| send(from, m)).into_iter().collect())
+        Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().chain(lacks).collect())
     }
 
     /// Everything this member said of the numbers from its floor on, as the log has it.

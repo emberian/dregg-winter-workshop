@@ -6,8 +6,8 @@ use super::qax_tests::{handover_circuit, refused};
 use super::*;
 use crate::book::{DeskState, Env, PublicPart, assemble};
 use crate::cli::{KeygenOptions, bootstrap_l1_with_verifier, generate_cluster_configs};
-use crate::config::RoleConfig;
-use crate::quorum_seat::{Quorum, SeatKeys, nonce_of};
+use crate::config::{RoleConfig, load_ed25519_signing_key};
+use crate::quorum_seat::{NextKey, Quorum, SeatKeys, nonce_of, settlement};
 use crate::vault_program;
 use dsig_solana_wire::field::Ext3;
 use panzk_zkvm::solana_squared::step::approval::settlement_word;
@@ -35,6 +35,8 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let m = &mut made.manifest;
     let (shares, quorum) = (m.vault_shares(), u64::from(m.handoff().unwrap().quorum));
     let files: Vec<_> = made.committee.iter().map(|c| RoleConfig::load(c).unwrap().step_key_file.unwrap()).collect();
+    // The vault takes the key of envelopes with every successor, and this one again.
+    m.custody.as_mut().unwrap().epoch_key_hash = [0x5e; 32];
     let mut env = Env::new(m, None, &made.keys_dir).unwrap();
     let inst: Root = env.inst;
     // Every use of the seats is one more start of all of them.
@@ -42,11 +44,16 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let of = |generation| Quorum::each(seats().iter_mut().map(|s| s.vk(generation)).collect(), quorum).unwrap();
     let committees = [of(0), of(1)];
     let [root, next] = committees.each_ref().map(Quorum::root);
-    let rotation = Rotation { committee: next, epoch_key_hash: [0x5f; 32] };
+    let rotation = Rotation { committee: next, epoch_key_hash: [0x5e; 32] };
+    let words: Vec<_> = (0..)
+        .zip(&made.committee)
+        .map(|(i, c)| NextKey::sign(&load_ed25519_signing_key(RoleConfig::load(c).unwrap().secret_key_file.unwrap()).unwrap(), &env.instance, 1, i, &committees[1].members[i as usize].0))
+        .collect();
+    let hexed = |k: &NextKey| hex::encode(k.to_bytes());
 
     let circuit = handover_circuit(rotation.commitment());
     let p = m.custody.as_mut().unwrap();
-    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = (circuit.key_id(|b| Sha256::digest(b).into()), [0x63; 32], [0x5e; 32]);
+    (p.batch_circuit, p.escape_circuit) = (circuit.key_id(|b| Sha256::digest(b).into()), [0x63; 32]);
     let verifier = vault_program::decider_of(None).unwrap().expect("emit solift/decider");
     let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let mut state = DeskState::genesis(&env, m).unwrap();
@@ -56,15 +63,37 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         assert_eq!((before.batch, before.epoch, before.committee), (seq, epoch as u64, [root, next][epoch]));
         l.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
         let entry = l.inbox_record(seq).unwrap().wire().to_entry().unwrap();
-        let public = PublicPart { slot: seq + 1, inbox: seq, deposits: vec![hex::encode(entry.to_bytes())], prices: [1, 1, 1000], rotation: (seq == 1).then_some(rotation), ..PublicPart::default() };
+        let public = PublicPart { slot: seq + 1, inbox: seq, deposits: vec![hex::encode(entry.to_bytes())], prices: [1, 1, 1000], rotation: (seq == 1).then_some(rotation), step_keys: if seq == 0 { words.iter().map(hexed).collect() } else { vec![] }, ..PublicPart::default() };
+        // Whom it hands over to is what the state says, and a batch that names somebody else, or nobody, is none.
+        assert_eq!(state.seats.rotation(&env, seq).unwrap(), public.rotation);
+        for other in [None, Some(Rotation { committee: root, ..rotation }), Some(Rotation { epoch_key_hash: [1; 32], ..rotation })] {
+            if other != public.rotation {
+                assert!(assemble(&mut env, &state, &PublicPart { rotation: other, ..public.clone() }, &[], false).is_err());
+            }
+        }
+        if seq == 0 {
+            // Without the members' words there is nobody to hand over to; one that another signed, or of another epoch, is passed over.
+            let mut forged = words.clone();
+            forged[0].signature = words[1].signature;
+            forged[1].epoch = 2;
+            let lacks = assemble(&mut env, &state, &PublicPart { step_keys: forged.iter().map(hexed).collect(), ..public.clone() }, &[], false).unwrap().after;
+            assert_eq!([0, 1, 2, 3].map(|i| lacks.seats.has_step(1, i)), [false, false, true, true]);
+            assert!(lacks.seats.rotation(&env, 1).unwrap_err().contains("too few members"));
+        }
         let batch = assemble(&mut env, &state, &public, &[], false).unwrap();
-        let frame = batch.settlement_to_sign(&l).unwrap();
+        // Every node makes the settlement of the batch and what it sees of L1, and it is the one that the vault's own state gives, of an earlier slot that the vault takes too.
+        let mut frame = batch.settlement_to_sign(&l).unwrap();
+        let made = settlement(&committees[epoch], &shares, &inst, &batch, &l.observe_vault().unwrap()).unwrap().unwrap();
+        assert!(made.statement.l1_ref_slot <= frame.statement.l1_ref_slot && made.statement.l1_ref_slot >= before.last_ref);
+        frame.statement.l1_ref_slot = made.statement.l1_ref_slot;
+        assert_eq!(made.statement, frame.statement);
         assert_eq!((frame.statement.proved_committee_root, frame.rotation), (before.committee, public.rotation));
 
         // The numbers are of the epoch's generation, and each attempt has another.
         let nonce = nonce_of(&shares, seq, 0).unwrap();
         assert_eq!(nonce / GENERATION, before.epoch);
         let word = settlement_word(&frame.statement, nonce, &inst);
+        assert_eq!((made.nonce, made.word), (nonce, word));
         let mut by = BTreeMap::new();
         for (i, s) in seats().iter_mut().enumerate().take(quorum as usize) {
             by.insert(i as u32, s.sign(nonce, &word).unwrap());
@@ -95,9 +124,11 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
             assert_eq!(ix.data, [3]);
         }
         l.settle_receipt(at, &frame).unwrap();
+        // Of a number that L1 has settled nobody signs anything more.
+        assert!(settlement(&committees[epoch], &shares, &inst, &batch, &l.observe_vault().unwrap()).unwrap().is_none());
         l.close_receipt(at).unwrap();
         let after = l.head().unwrap();
-        assert_eq!((after.epoch, after.committee, after.epoch_key_hash), if seq == 0 { (0, root, [0x5e; 32]) } else { (1, next, [0x5f; 32]) });
+        assert_eq!((after.epoch, after.committee, after.epoch_key_hash), if seq == 0 { (0, root, [0x5e; 32]) } else { (1, next, [0x5e; 32]) });
         state = batch.after;
     }
 }

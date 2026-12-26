@@ -100,6 +100,7 @@ impl Record {
             since: self.posted_slot,
             mint: self.mint,
             decimals: self.decimals,
+            chain: self.chain,
         }
     }
 
@@ -158,7 +159,7 @@ fn validate_exits(exits: &[ExitLeaf]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn root(vault: &Address, exits: &[ExitLeaf]) -> Result<Address, String> {
+pub(crate) fn root(vault: &Address, exits: &[ExitLeaf]) -> Result<Address, String> {
     validate_exits(exits)?;
     Ok(vault::exit_v3_root(&HostKeccak256, vault, exits))
 }
@@ -1208,6 +1209,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 window: h.lag,
                 last_settled_slot: h.last_settle,
                 last_inbox_progress_slot: h.last_inbox_progress_slot,
+                last_ref: h.last_ref,
                 frozen: h.frozen,
                 reclaimed: 0,
                 escaped: 0,
@@ -1594,7 +1596,7 @@ mod token_entries;
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_qax_tests.rs"]
-mod qax_tests;
+pub(crate) mod qax_tests;
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_clean_quorum_tests.rs"]

@@ -108,6 +108,7 @@ use crate::names::{self, Names, is_names};
 use oblivious_naming::forced::is_forced;
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv, NotePays};
+use crate::quorum_seat::{NextKey, Quorum, Seated};
 use crate::seats::{Gift, Holder, MOST_ENDPOINT};
 use crate::tickets::{self, Later, SlabKeys};
 use crate::slots::slot_fees;
@@ -260,6 +261,8 @@ pub struct Env {
     /// How many tickets that are used once a slab has ([`crate::tickets`]): zero where the network has none.
     pub slab_tickets: u32,
     pub shares: Shares,
+    /// The committee of the vault, where a proof carries its word ([`crate::quorum_seat`]).
+    pub seated: Option<Seated>,
     /// Whether the members vote for stake.
     pub(crate) stakers: bool,
     pub world: World,
@@ -385,6 +388,7 @@ impl Env {
             ticket_bits: m.ticket_bits,
             slab_tickets: m.ticket_slab.as_ref().map_or(0, |s| s.tickets),
             shares: m.shares(),
+            seated: Seated::of(m)?,
             stakers: m.producers.is_some(),
             world,
             drawn: None,
@@ -943,6 +947,8 @@ pub struct Seats {
     made: u32,
     /// The slabs that makers of batches said they give tickets of, each with how far they had come when they last said so.
     given: BTreeMap<u32, u32>,
+    /// The members' one-time keys for the settlements of a custody vault ([`NextKey`]), by the vault's epoch and the member's place. Those of the first epoch are in the manifest.
+    steps: BTreeMap<(u64, u32), [u8; 32]>,
 }
 
 /// A slab of tickets after the manifest's, as the state has it.
@@ -1025,6 +1031,65 @@ impl Seats {
         self.keys.retain(|k, _| k.0 >= kept);
         let from = self.held.range(..=kept).next_back().map(|h| *h.0);
         self.held.retain(|e, _| from.is_none_or(|f| *e >= f));
+    }
+
+    // --- The keys of the vault's committee ---
+
+    pub fn has_step(&self, epoch: u64, member: u32) -> bool {
+        self.steps.contains_key(&(epoch, member))
+    }
+
+    /// The committee of the vault's epoch `epoch`, by the last key that each member has said for it or before: one that said none for this epoch keeps its place, and its old key signs nothing here.
+    pub fn quorum(&self, env: &Env, epoch: u64) -> Option<Quorum> {
+        let mut q = env.seated.as_ref()?.first.clone();
+        for (i, m) in (0..).zip(&mut q.members) {
+            if let Some((_, k)) = self.steps.iter().filter(|(at, _)| at.1 == i && at.0 <= epoch).next_back() {
+                m.0 = dsig_solana_wire::claim_run::dg(k);
+            }
+        }
+        Some(q)
+    }
+
+    /// How many places of the committee of `epoch` have a key of that epoch, with those members that `more` says will.
+    pub fn stands(&self, env: &Env, epoch: u64, more: impl Fn(u32) -> bool) -> u64 {
+        let of = |q: &Quorum| (0..).zip(&q.members).filter(|(i, _)| epoch == 0 || self.has_step(epoch, *i) || more(*i)).map(|(_, m)| m.1).sum();
+        env.seated.as_ref().map_or(0, |s| of(&s.first))
+    }
+
+    /// Whom the batch `seq` after this state hands the vault to (Lean `SettleV3`, `rotation`): the next epoch's committee, where it is the last of an epoch. Everybody makes it of the state, so nobody
+    /// proposes it. A committee that could not sign is none.
+    pub fn rotation(&self, env: &Env, seq: u64) -> Result<Option<crate::l1::clean::Rotation>, String> {
+        let Some(s) = env.seated.as_ref().filter(|s| s.closes(seq)) else { return Ok(None) };
+        let next = s.shares.epoch_of(seq + 1);
+        if self.stands(env, next, |_| false) < s.first.threshold {
+            return Err(format!("the vault cannot go over to its epoch {next}: too few members have said their keys of it"));
+        }
+        let committee = self.quorum(env, next).ok_or("no committee")?.root();
+        Ok(Some(crate::l1::clean::Rotation { committee, epoch_key_hash: s.epoch_key_hash }))
+    }
+
+    /// Whether the batch `seq` takes the word `k`: of the next epoch, from who has the seat, once, and a key that no member has or had. The last batch of an epoch takes none, for whom it hands over to is
+    /// said by the state before it.
+    pub fn takes_step(&self, env: &Env, seq: u64, k: &NextKey) -> bool {
+        let Some(s) = env.seated.as_ref().filter(|s| !s.closes(seq)) else { return false };
+        k.epoch == s.shares.epoch_of(seq) + 1
+            && !self.has_step(k.epoch, k.member)
+            && self.steps.values().all(|x| *x != k.key)
+            && s.first.members.iter().all(|m| *dsig_solana_wire::claim_run::bytes(&m.0) != k.key)
+            && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&env.instance, holder))
+    }
+
+    pub(crate) fn take_steps(&mut self, env: &Env, seq: u64, words: &[String]) {
+        let Some(s) = &env.seated else { return };
+        for k in words.iter().take(env.members.len()).filter_map(|w| NextKey::from_bytes(&hex::decode(w).ok()?)) {
+            if self.takes_step(env, seq, &k) {
+                self.steps.insert((k.epoch, k.member), k.key);
+            }
+        }
+        // The committees of this epoch and the one before are still asked for. Of each member the last key before those stays.
+        let kept = s.shares.epoch_of(seq + 1).saturating_sub(1);
+        let last: BTreeMap<u32, u64> = self.steps.keys().filter(|k| k.0 <= kept).map(|k| (k.1, k.0)).collect();
+        self.steps.retain(|k, _| last.get(&k.1).is_none_or(|e| k.0 >= *e));
     }
 
     // --- The slabs of tickets that are used once ---
@@ -1580,6 +1645,12 @@ impl DeskState {
             w.u32(*slab);
             w.u32(*n);
         }
+        w.u32(self.seats.steps.len() as u32);
+        for ((epoch, member), key) in &self.seats.steps {
+            w.u64(*epoch);
+            w.u32(*member);
+            w.fixed(key);
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -1663,7 +1734,8 @@ impl DeskState {
             };
             let slabs = (0..r.u32()?).map(|_| slab(&mut r)).collect::<Option<_>>()?;
             let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
-            let seats = Seats { keys, held, slabs, made: made_slabs, given };
+            let steps = (0..r.u32()?).map(|_| Some(((r.u64()?, r.u32()?), r.fixed()?))).collect::<Option<_>>()?;
+            let seats = Seats { keys, held, slabs, made: made_slabs, given, steps };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -1816,6 +1888,9 @@ pub struct PublicPart {
     /// Members' words of their keys of the slabs of tickets that are to be next ([`SlabKeys`] in hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slabs: Vec<String>,
+    /// Members' words of their one-time keys for the vault's next epoch ([`NextKey`] in hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_keys: Vec<String>,
     /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets_given: Option<(u32, u32)>,
@@ -1843,7 +1918,8 @@ pub struct PublicPart {
 
 impl PublicPart {
     /// A successor is named only in the last batch of an epoch. Asked before a seat seals inputs, when a batch is made of them and when its script runs again.
-    pub(crate) fn check_rotation(&self, shares: &Shares, seq: u64) -> Result<(), String> {
+    pub(crate) fn check_rotation(&self, env: &Env, seq: u64) -> Result<(), String> {
+        let shares = env.seated.as_ref().map_or(&env.shares, |s| &s.shares);
         if let Some(next) = self.rotation {
             let following = seq.checked_add(1).ok_or("batch number exhausted")?;
             if next.committee == [0; 32] || shares.epoch_of(seq) == shares.epoch_of(following) {
@@ -1889,6 +1965,8 @@ impl PublicPart {
             seats: &'a Vec<String>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             slabs: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            step_keys: &'a Vec<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             tickets_given: Option<(u32, u32)>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1899,10 +1977,10 @@ impl PublicPart {
             open_tickets: &'a Vec<u64>,
         }
         let &Self {
-            slot, inbox, ref deposits, ref items, prices, rotation, ref keys, ref seats, ref slabs, tickets_given, ref tables, ref flow_items, ref open_tickets,
+            slot, inbox, ref deposits, ref items, prices, rotation, ref keys, ref seats, ref slabs, ref step_keys, tickets_given, ref tables, ref flow_items, ref open_tickets,
             flow_shares_hex: _, flow_paid_hex: _, opened_ggm_hex: _,
         } = self;
-        serde_json::to_vec(&Sealed { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, tickets_given, tables, flow_items, open_tickets })
+        serde_json::to_vec(&Sealed { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tables, flow_items, open_tickets })
             .expect("a batch's inputs are JSON")
     }
 
@@ -5012,6 +5090,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     (state.seq, state.inbox_chain, state.tip, state.trail) = (pre.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256));
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
+    state.seats.take_steps(env, pre.seq, &public.step_keys);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given);
     state.made = script.follows(&pre.made, h);
     state
@@ -5040,7 +5119,10 @@ impl Run {
 }
 
 fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>) -> Result<Run, String> {
-    public.check_rotation(&env.shares, pre.seq)?;
+    public.check_rotation(env, pre.seq)?;
+    if env.seated.is_some() && public.rotation != pre.seats.rotation(env, pre.seq)? {
+        return Err("a batch that hands the vault to somebody else than its members' next keys, or does not hand it over when its epoch ends".into());
+    }
     if replay.is_none() {
         env.check_custody_openings(pre.seq, public)?;
     }
