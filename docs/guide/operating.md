@@ -172,13 +172,13 @@ all_sockets = 500
 * `node`, `faucet`, `explorer` and `sequencer` need an IP address and a port. A confined process can look up no name.
 * **Several networks on one site.** Each `[[also]]` has `at = "/<a word>"`, a `node`, and if it likes a `faucet`, a `solana`, a `web_root` and `[also.limits]` of its own. Its page is at `/<a word>/` and its node at `/<a word>/node`, and `GET /networks` lists them all, so the page lets a visitor choose. A wallet signs what the nodes of its own commit take: a network whose nodes are of another commit than the first one's has the web app of that commit in its `web_root`. `solana` names the process that makes wallets' calls of Solana's RPC where it is not the faucet: a network with a pool has a faucet in its node.
 * The web app is read once, at the start. A new build is a new directory and a restart.
-* **The proxy before it** ends TLS, passes WebSockets and says who asks. Its limit on a body has to be above the front's largest, 8 MiB, or an improvement of a contract stops there with an answer that the page cannot read. With Caddy:
+* **The proxy before it** ends TLS, passes WebSockets and says who asks. Allow more than 16 MiB for request bodies so that an Agile verifier change can carry both certificates through `/improve`. For Caddy, use a limit of 18 MB.
 
   ```caddy
   <host> {
       encode zstd gzip
       request_body {
-          max_size 9MB
+          max_size 18MB
       }
       reverse_proxy <address of the front>:47931 {
           transport http {

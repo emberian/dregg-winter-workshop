@@ -178,8 +178,11 @@ const NOT_HERE: [(&str, &str); 27] = [
 const MOST: usize = 2 << 20;
 /// A reader's key for private look-ups of names, which the node works on for seconds.
 const KEY: &str = "/names/key";
-/// The largest improvement of a contract or replacement of a verifier: two certificates of 1.2 MB in hex. The sequencer checks one in some seconds.
-const MOST_IMPROVEMENT: usize = 8 << 20;
+/// An Agile move submits both the admission and its equivalence or migration proof in hex.
+const MOST_IMPROVEMENT: usize = crate::net::MAX_BODY;
+/// The limit for concurrent bodies from one address and for a standalone certificate check.
+/// A larger improvement must be the only request body from that address.
+const BODY_SHARE: usize = 8 << 20;
 /// The largest proof of a prover outside: that for the committee has the proofs of the batch's claims beside it.
 const MOST_PROOF: usize = 8 << 20;
 /// Improvements at once, of everybody.
@@ -421,7 +424,7 @@ impl Known {
     /// Set `bytes` aside for a body that `who` is about to send.
     fn open(&mut self, who: IpAddr, bytes: usize) -> Result<(), &'static str> {
         let of = [Some(((who, false), 1)), network_of(who).map(|n| ((n, true), NETWORK as usize))];
-        let full = |(k, times): &((IpAddr, bool), usize)| self.bodies.get(k).is_some_and(|(n, b)| n + 1 > times * BODIES || b + bytes > times * MOST_IMPROVEMENT);
+        let full = |(k, times): &((IpAddr, bool), usize)| self.bodies.get(k).is_some_and(|(n, b)| n + 1 > times * BODIES || b + bytes > times * BODY_SHARE);
         if of.iter().flatten().any(full) {
             return Err("you are sending too much at once: wait until some of it is here");
         }
@@ -806,7 +809,8 @@ impl Front {
             Method::POST if shows(path) || takes(path) => {
                 let improves = path.starts_with("/improve") || path == "/verifier/check";
                 let most = match path {
-                    _ if improves => MOST_IMPROVEMENT,
+                    "/improve" => MOST_IMPROVEMENT,
+                    _ if improves => BODY_SHARE,
                     KEY => crate::names_desk::MOST_KEY,
                     "/names/ask" => crate::names_desk::MOST_ASK,
                     _ => MOST,
@@ -1400,6 +1404,10 @@ mod tests {
         while front.known().bytes < IMPROVEMENTS * MOST_IMPROVEMENT {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // A single large certificate pair fits. No second body fits beside it.
+        assert_eq!(status(send("3.3.3.0", "/quote", 2, "{}").await).await, "429");
+        assert_eq!(status(send("4.4.4.4", "/improve", MOST_IMPROVEMENT + 1, "{").await).await, "413");
+        assert_eq!(status(send("4.4.4.4", "/improve/check", BODY_SHARE + 1, "{").await).await, "413");
         let bounty = r#"{"kind":"bounty_improve"}"#;
         assert_eq!(status(send("4.4.4.4", "/improve", bounty.len(), bounty).await).await, "502");
         assert_eq!(status(send("5.5.5.5", "/quote", MOST + 1, "{").await).await, "413");

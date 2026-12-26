@@ -107,7 +107,7 @@ One JSON object a message, by its `event`:
 | `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer has both notes that it was paid, `{money, goods, clearing_tick, price, size}`. `{waits: false, met: false}`: the sum was opened and no price served both sides. No order is in two sums, so offer it anew; its note is not spent. An error with `in a sum that was opened` says the same of an order whose sum was sealed and not opened in time, and the order that waited beside it has `shut` in the `window` of `/state`. With many producers, whoever takes the order passes it to all the others, with what pays it (`keeperCap`), for any of them may make the next batch: so every producer can read it |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
-| `POST /improve` | yes | A `bounty_improve` action, with its certificate of about a megabyte |
+| `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
 | `POST /market`, `/markets/quote` | yes | [An act on the markets](trading.md), and what an order would come to now |
@@ -189,6 +189,6 @@ In Lean (`PanZk.Zkvm.SovereignAgent`, `SovereignSpend`, `PanZk.Bushel.Soonvar`),
 | | |
 |---|---|
 | Body of a request to a node | 16 MiB |
-| Body of a request through the front | 2 MiB, 8 MiB for a proof and at `/names/ask`, `/improve` and `/verifier/check` |
+| Body of a request through the front | 2 MiB by default, 8 MiB for a proof and at `/names/ask`, `/improve/check` and `/verifier/check`, 16 MiB at `/improve` |
 | Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
 | A look that many want at once | asked of the node once a second |
