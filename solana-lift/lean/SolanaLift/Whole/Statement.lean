@@ -296,13 +296,25 @@ private theorem entry_amount {Q : Asked} {d : Deposit} {x : PanZk.Zkvm.SolanaSqu
   grind
 
 /-- Every consumed index has a checked crossing, a ledger deposit and a
-matching vault entry. The witness includes the batch and offset. -/
+matching vault entry. One run takes the very ports of the check. Its
+pre-state supplies both the whole receipt and this indexed record. -/
 def Setup.Consumed (v : Vault) : Prop :=
-  ∀ i, i < v.inbox → ∃ c ∈ s.checks, ∃ (u u' : Vault) (j : Nat) (hj : j < c.ins.length) (d : Deposit) (back salt : Dg),
-    Shown turbo s.asked s.cfg s.be s.instance_ s.room c u u' ∧ i = u.inbox + j ∧
+  ∀ i, i < v.inbox → ∃ c ∈ s.checks, ∃ (u u' : Port) (j : Nat) (hj : j < c.ins.length) (d : Deposit) (back salt : Dg),
+    Shown turbo s.asked s.cfg s.be s.instance_ s.room c u.v u'.v ∧ i = u.v.inbox + j ∧
     s.queue[i]? = some d ∧ PanZk.Zkvm.SolanaSquared.Book.EntryIs turbo s.asked d c.ins[j] ∧
     d.amount = c.ins[j].n.toNat ∧ v.deposits[i]? = some (back, d.amount) ∧
-    ∃ r ∈ s.runs, s.ReadEntry r.before i c.ins[j] back salt
+    ∃ r ∈ s.runs, s.Took r u u' ∧ Moved u.v u'.v ∧ u.v.inbox ≤ u.v.deposits.length ∧
+      s.Receipt r.before u.v.inbox (dgIn c.stmt atIns) ∧ s.ReadEntry r.before i c.ins[j] back salt
+
+/-- Even a valid proof and a matching record in another run do not suffice
+if the history has no movement across this index. -/
+#tooth tooth_no_settlement : ∀ {v : Vault} {i : Nat}, i < v.inbox →
+    (∀ r ∈ s.runs, ∀ u u', s.Took r u u' → u.v.inbox ≤ i → u'.v.inbox ≤ i) → ¬ s.Consumed v := by
+  intro v i lt none consumed
+  obtain ⟨c, _, u, u', j, hj, _, _, _, sh, idx, _, _, _, _, r, hr, took, _⟩ := consumed i lt
+  have hi := none r hr u u' took (by omega)
+  have := sh.inbox
+  omega
 
 #tooth tooth_missing_deposit : ∀ {v : Vault} {i : Nat},
     i < v.inbox → v.deposits[i]? = none → ¬ s.Consumed v := by
@@ -485,9 +497,13 @@ theorem story_carried (a : Supposed s) (ok : ¬ Broke s) : Carries s.Story s.day
       have idx : n = P.v.inbox + j := by unfold j; omega
       have hj : j < c.ins.length := by have := sh.inbox; omega
       obtain ⟨d, queued, entry⟩ := sh.next j hj
-      obtain ⟨back, salt, found, record⟩ := s.receipt_matches nb b sh (a.indexed r hr P P' took moved c hc sh) j hj
+      have receipt := a.indexed r hr P P' took moved c hc sh
+      obtain ⟨back, salt, found, record⟩ := s.receipt_matches nb b sh receipt j hj
       have am : d.amount = c.ins[j].n.toNat := entry_amount entry
-      refine ⟨c, hc, P.v, P'.v, j, hj, d, back, salt, sh, idx, ?_, entry, am, ?_, r, hr, ?_⟩
+      have prior : P.v.inbox ≤ P.v.deposits.length :=
+        (PanZk.Zkvm.SolanaSquared.Book.reached_kept reached).inbox
+      refine ⟨c, hc, P, P', j, hj, d, back, salt, sh, idx, ?_, entry, am, ?_, r, hr, took,
+        moved, prior, receipt, ?_⟩
       · rw [idx]; exact queued
       · rw [idx, am, ext, List.getElem?_append_left (List.getElem?_eq_some_iff.1 found).1, found]
       · rw [idx]; exact record
@@ -565,7 +581,7 @@ theorem holds_of_life (a : Supposed s) : Broke s ∨ Holds s := by
 
 end
 
-#assert_std_axioms Setup.receipt_matches tooth_unrelated_producer tooth_unaccepted_check tooth_missing_deposit
+#assert_std_axioms Setup.receipt_matches tooth_unrelated_producer tooth_unaccepted_check tooth_missing_deposit tooth_no_settlement
 end SolanaLift.SolanaSquared.Whole
 
 #assert_std_axioms SolanaLift.SolanaSquared.Whole.story_carried SolanaLift.SolanaSquared.Whole.holds_of_life
