@@ -366,12 +366,17 @@ impl Net {
         loop {
             let (s, l1) = (self.status(), self.see());
             let next = num(&s["next_seq"]);
-            let seen = num(&ask("GET", &format!("{}/state", self.gateway), None).unwrap()["batches"]);
-            if l1.seq == next && l1.inbox == l1.deposits_total_count && seen == next {
+            // L1 can settle before the gateway applies the newly certified batch.
+            let seen = match ask("GET", &format!("{}/state", self.gateway), None) {
+                Ok(v) => Some(num(&v["batches"])),
+                Err(e) if e == "it does not have the state of this ledger yet: ask again" => None,
+                Err(e) => panic!("gateway state: {e}"),
+            };
+            if l1.seq == next && l1.inbox == l1.deposits_total_count && seen == Some(next) {
                 return (next, num(&s["next_slot"]));
             }
             // What it waits for is said by the sequencer, and what each proof took is in the provers' logs.
-            let waits = || format!("batch {next} is next, L1 has {} and the gateway {seen}; {} of {} entries are taken in; it waits for {}, proves {} and joins {}", l1.seq, l1.inbox, l1.deposits_total_count, s["standing"], s["proving"], s["together"]);
+            let waits = || format!("batch {next} is next, L1 has {} and the gateway {seen:?}; {} of {} entries are taken in; it waits for {}, proves {} and joins {}", l1.seq, l1.inbox, l1.deposits_total_count, s["standing"], s["proving"], s["together"]);
             assert!(begun.elapsed() < PATIENCE, "the network to come to rest: not in {PATIENCE:?}: {}", waits());
             std::thread::sleep(Duration::from_millis(40));
         }
