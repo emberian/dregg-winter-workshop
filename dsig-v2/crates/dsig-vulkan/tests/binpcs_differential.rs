@@ -26,6 +26,7 @@ use dsig_binfield::{BinExt, BinExt192, BinTranscript, ChallengeField, Destinatio
 use dsig_field::rng::SplitMix64;
 use dsig_vulkan::Device;
 use dsig_vulkan::binpcs::GpuBinPcsAccelerator;
+use dsig_vulkan::service::{GpuService, with_service};
 use dsig_vulkan::tiles::{MIN_CHUNK_BYTES, chunk_bytes};
 
 fn gpu(test: &str) -> Option<Rc<Device>> {
@@ -298,10 +299,11 @@ fn binpcs_and_uniform_plan_match_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
 #[test]
 fn prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity() {
     let Some(dev) = gpu("prefix_binpcs_parity") else { return };
-    prefix_binpcs_matches_cpu(&Rc::new(GpuBinPcsAccelerator::new(dev).unwrap()));
+    let service = GpuService::start().unwrap();
+    prefix_binpcs_matches_cpu(&Rc::new(GpuBinPcsAccelerator::new(dev).unwrap()), Some(&service));
 }
 
-fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
+fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>, service: Option<&GpuService>) {
     let mut rng = SplitMix64::new(0x5052_4546_9999);
 
     // 1. Transparent `PrefixBinPcs` across `L = 36`, `L = 45`, `L = 64` (`f0 = 6`, `total_rows = 64`,
@@ -354,6 +356,23 @@ fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
             assert_eq!(t_gpu_state, *t_cpu.state());
             verify_prefix_with_words(&plan, &gpu_com, &claims, Some(&wc), &gpu_pf, &mut BinTranscript::new(b"diff-prefix"))
                 .expect("CPU verify_prefix accepts GPU proof");
+            if let Some(service) = service.filter(|_| bv == 24 && live_rows == 36) {
+                let client = service.client();
+                let ((root, state), stats) = with_service(&client, || {
+                    commit_prefix(&plan, &live_words).unwrap()
+                }).unwrap();
+                assert_eq!(stats.prefix_commits, 1);
+                assert_eq!(root, cpu_com);
+                let held = client.available_bytes();
+                for _ in 0..2 {
+                    let mut t = BinTranscript::new(b"diff-prefix");
+                    let (proof, _) = open_prefix_with_words(&state, &claims, Some(&wc), &mut t).unwrap();
+                    assert_eq!(proof, cpu_pf);
+                    assert_eq!(t.state(), t_cpu.state());
+                }
+                drop(state);
+                assert!(client.available_bytes() > held);
+            }
         }
     }
 
@@ -421,6 +440,24 @@ fn prefix_binpcs_matches_cpu(accel: &Rc<GpuBinPcsAccelerator>) {
             assert_eq!(*t_gpu.state(), *t_cpu.state());
             verify_prefix(&plan, &gpu_com, &claims, &gpu_pf, &mut BinTranscript::new(b"diff-prefix-hide"))
                 .expect("CPU verify_prefix accepts GPU hiding proof");
+            if let Some(service) = service.filter(|_| bv == 24 && total_active == 36) {
+                let client = service.client();
+                let ((root, state), stats) = with_service(&client, || {
+                    let mut replay = drawn.iter().copied();
+                    commit_prefix_hiding(&plan, &data_words, || replay.next().unwrap()).unwrap()
+                }).unwrap();
+                assert_eq!(stats.prefix_commits, 1);
+                assert_eq!(root, cpu_com);
+                let held = client.available_bytes();
+                for _ in 0..2 {
+                    let mut t = BinTranscript::new(b"diff-prefix-hide");
+                    let (proof, _) = open_prefix_hiding(&state, &claims, None, &mut t).unwrap();
+                    assert_eq!(proof, cpu_pf);
+                    assert_eq!(t.state(), t_cpu.state());
+                }
+                drop(state);
+                assert!(client.available_bytes() > held);
+            }
         }
     }
 
@@ -698,7 +735,7 @@ fn tiled_opening_past_one_descriptor_pool_has_the_cpu_bytes() {
 #[test]
 fn tiled_prefix_binpcs_has_the_cpu_bytes() {
     let Some(accel) = tiled("tiled_prefix") else { return };
-    prefix_binpcs_matches_cpu(&accel);
+    prefix_binpcs_matches_cpu(&accel, None);
     let stats = accel.stats();
     assert!(stats.tiled_commits > 0 && stats.tiled_commits == stats.prefix_commits, "every code in tiles: {stats:?}");
 }

@@ -121,7 +121,8 @@ pub struct Server {
     next_id: u64,
     scopes: HashMap<u64, GpuBinPcsAccelerator>,
     bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
-    prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
+    // A committed prefix may outlive the with_service scope that made it.
+    prefix: HashMap<u64, (GpuBinPcsAccelerator, Box<dyn AcceleratedPrefixProverState>)>,
     /// Dense sessions, each a `GpuDenseSumcheck<Rc<Device>, E>` at its field `E`.
     dense: HashMap<u64, Box<dyn Any>>,
     wiring: HashMap<u64, WiringBlocks<Rc<Device>>>,
@@ -269,10 +270,9 @@ impl Server {
         self.admit();
     }
 
-    /// Run `f` with scope `scope`'s accelerator attached on this thread, as the prover thread
-    /// had it attached.
-    fn in_scope<R>(&self, scope: u64, f: impl FnOnce() -> R) -> R {
-        let a = Rc::new(self.scope(scope));
+    /// Attach the original accelerator on the service thread for a prefix opening.
+    fn with_accelerator<R>(accel: &GpuBinPcsAccelerator, f: impl FnOnce() -> R) -> R {
+        let a = Rc::new(accel.clone());
         dsig_field::duplex::with_pow_accelerator(a.clone(), || {
             dsig_binfield::pcs::with_binpcs_accelerator(a.clone(), || dsig_binfield::pcs::prefix::with_prefix_accelerator(a, f))
         })
@@ -856,9 +856,10 @@ impl PrefixBinPcsAccelerator for ServiceAccelerator {
         let (commitment, id) = self.client.call(false, move |s| -> Result<(BinCommitment, u64), BinPcsError> {
             // SAFETY: the lender blocks in `call` until this job has finished.
             let words = unsafe { words.get() };
-            let (commitment, state) = s.scope(scope).commit_active_rows(&plan, words)?;
+            let accel = s.scope(scope);
+            let (commitment, state) = accel.commit_active_rows(&plan, words)?;
             let id = s.id();
-            s.prefix.insert(id, (scope, state));
+            s.prefix.insert(id, (accel, state));
             Ok((commitment, id))
         })?;
         Ok((commitment, Box::new(ServicePrefixState { client: self.client.clone(), id })))
@@ -1062,10 +1063,8 @@ impl AcceleratedPrefixProverState for ServicePrefixState {
             unreachable!("a prefix opening grinds through the attached accelerator")
         };
         run_opening(&self.client, t, &mut no_pow, move |s, t, _| {
-            let (scope, state) = s.prefix.remove(&id).expect("PrefixBinPcs state live");
-            let out = s.in_scope(scope, || state.open_after_bind(&plan, &claims, words.as_ref(), t));
-            s.prefix.insert(id, (scope, state));
-            out
+            let (accel, state) = s.prefix.get(&id).expect("PrefixBinPcs state live");
+            Server::with_accelerator(accel, || state.open_after_bind(&plan, &claims, words.as_ref(), t))
         })
     }
 
@@ -1081,10 +1080,8 @@ impl AcceleratedPrefixProverState for ServicePrefixState {
             unreachable!("a prefix opening grinds through the attached accelerator")
         };
         run_opening(&self.client, t, &mut no_pow, move |s, t, _| {
-            let (scope, state) = s.prefix.remove(&id).expect("PrefixBinPcs state live");
-            let out = s.in_scope(scope, || state.open_hiding_after_bind(&plan, &claims, words.as_ref(), t));
-            s.prefix.insert(id, (scope, state));
-            out
+            let (accel, state) = s.prefix.get(&id).expect("PrefixBinPcs state live");
+            Server::with_accelerator(accel, || state.open_hiding_after_bind(&plan, &claims, words.as_ref(), t))
         })
     }
 }
