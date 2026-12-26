@@ -338,6 +338,31 @@ def constSpec (data : Bytes) (eB lB n a k N C : Nat) (γ γ2 scale t0 : F) (r rI
     ν 177 = rep (add t0 (mul scale (add (constSum data C (eqN rI n) r 0 N) (add (mul γ (constSum data C (eqN rI n) r 1 N)) (mul γ2 (constSum data C (eqN rI n) r 2 N)))))) ∧
     Same (constD eB lB (n - a) a) μ ν
 
+/-- Read the actual postcondition of the nibble call at `fConst`'s source
+table. Between that call and a constant-side read, only the 256 table
+cells must stay fixed. -/
+theorem const_nibbles {before after now : Mem} {t : Nat → F}
+    (ptr : before 154 = 32 * 512) (src : Arr before 512 64 t)
+    (made : nibblesSpec.post before after)
+    (kept : ∀ j, 768 ≤ j → j < 1024 → now j = after j) : Nibbles now t := by
+  intro n hn e he
+  rw [kept _ (by omega) (by omega)]
+  exact (made 512 t ptr src).1 n hn e he
+
+/-- A memory image with the specified table exists for every source, including
+the six-variable equality table. Changing the empty subset's sum invalidates it. -/
+theorem nibble_table_witness (t : Nat → F) :
+    ∃ μ : Mem, Nibbles μ t ∧ ¬ Nibbles (put μ 768 1) t := by
+  refine ⟨fun i => rep (bitSum (fun k => t (4 * ((i - 768) / 16) + k)) ((i - 768) % 16) 4), ?_, ?_⟩
+  · intro n hn e he
+    dsimp only
+    rw [show (768 + 16 * n + e - 768) / 16 = n by omega,
+        show (768 + 16 * n + e - 768) % 16 = e by omega]
+  · intro bad
+    have cell := bad 0 (by decide) 0 (by decide)
+    rw [bitSum_zero, rep_zero] at cell
+    exact (by decide : (1 : Nat) ≠ 0) cell
+
 /-- One side's constant, added to its sum. -/
 theorem constSide_wp {ν : Mem} {Q : Mem → Prop} {C i σ : Nat} {e a : F} {t : Nat → F} (h1 : Γ 1 = some mulSpec) (hm : Γ fnMleU64 = some mleSpec) (hσ : σ < 3) (hi : i < 2 ^ 14) (hC : C < 2 ^ 63) (c58 : ν 186 = C)
     (i53 : ν 181 = i) (e2 : ν 658 = rep e) (acc : ν (660 + σ) = rep a) (nb : Nibbles ν t)
@@ -412,7 +437,7 @@ theorem const_wp {eB lB n a k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F
   have a26 : ν2 154 = 32 * 512 := put_same _ _ _
   have tr2 : Arr ν2 512 64 (eqN r 6) := fun i hi => (put_ne _ _ (by omega)).trans ((k1 _ (by simp only [D, constD]; omega)).trans (h.tr i hi))
   refine ⟨by decide, trivial, nibblesSpec, hn, ⟨512, eqN r 6, a26, by decide, by decide, tr2⟩, fun ν3 _ h3 => ?_⟩
-  obtain ⟨nb, g3⟩ := h3 512 (eqN r 6) a26 tr2
+  have g3 := (h3 512 (eqN r 6) a26 tr2).2
   let ν4 := put (put (put (put ν3 660 0) 661 0) 662 0) 181 0
   have k4 : ∀ j, ¬ (660 ≤ j ∧ j ≤ 662) → j ≠ 181 → ν4 j = ν3 j := fun j a b => (put_ne _ _ b).trans ((put_ne _ _ (by omega)).trans ((put_ne _ _ (by omega)).trans (put_ne _ _ (by omega))))
   have k3 : ∀ j, ¬ D j → ν4 j = μ j := fun j hj => by
@@ -475,7 +500,9 @@ theorem const_wp {eB lB n a k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F
       show _ = rep (eqN rI (a + b) i)
       rw [sp, LawfulCommRing.mul_comm])
     have e0 : Same E ν4 ξ0 := e.step g0 fun j hj => by simp only [E, Fr] at *; omega
-    have nb' : ∀ ξ, Same E ν4 ξ → Nibbles ξ (eqN r 6) := fun ξ s n hn x hx => by rw [s _ (by simp only [E]; omega), k4 _ (by omega) (by omega)]; exact nb n hn x hx
+    have nb' : ∀ ξ, Same E ν4 ξ → Nibbles ξ (eqN r 6) := fun ξ s =>
+      const_nibbles a26 tr2 h3 fun j lo hi =>
+        (s j (by simp only [E]; omega)).trans (k4 j (by omega) (by omega))
     have c' : ∀ ξ, Same E ν4 ξ → ξ 186 = C := fun ξ s => (s 186 (by simp only [E]; omega)).trans ((k3 186 (by simp only [D, constD]; omega)).trans h.consts)
     have sub : ∀ {σ : Nat} {j : Nat}, σ < 3 → (128 ≤ j ∧ j ≤ 137) ∨ (153 ≤ j ∧ j ≤ 155) ∨ j = 660 + σ ∨ j = 668 ∨ j = 705 → E j := fun hσ h => by simp only [E]; omega
     have hi14 : i < 2 ^ 14 := by omega
@@ -522,6 +549,6 @@ theorem const_wp {eB lB n a k N C : Nat} {γ γ2 scale t0 : F} {r rI : Nat → F
       rw [put_ne _ _ (by simp only [R]; omega), g7 _ (by simp only [Fr]; omega), g6 _ (by simp only [Fr]; omega), g5 _ (by simp only [Fr]; omega)]; exact kν j fun h => hj h.1
 end
 
-#assert_std_axioms fold_wp constAt_zero eqFill_call const_wp
+#assert_std_axioms fold_wp constAt_zero eqFill_call const_nibbles nibble_table_witness const_wp
 
 end Dreggference.Evm.KeccakSlab.Run

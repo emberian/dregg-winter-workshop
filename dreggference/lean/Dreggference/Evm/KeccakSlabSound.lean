@@ -38,8 +38,9 @@ Closes the end-to-end Jaune execution soundness chain from the compiled EVM byte
   registered on-chain by `p.anchorAuthority` (`setAnchor`); or one of the calls has a Keccak-256 collision
   in its envelope, or a second opening of an authorized anchor digest; or it is a `FalseProof`.
 * `whirOrderGate_j128_settled_anchored`: without the last case, when the proof system is sound on the calls that were sent (`ExtractsOn`).
+* `settled_of_checked_log`: for a receiver with the bank hashes, replay the traces and check the registered digests against its own batch list.
 
-**The proof system's soundness remains a separate assumption.** `Opened` retains the gate's
+**Without that replay the proof system's soundness remains a separate assumption.** `Opened` retains the gate's
 static call, its verifier child and the PCS child spawned on the bytes assembled by that verifier.
 No theorem goes from that answer to a trace: `accepts_bound` and the evaluation of the constraints are about what the bytes compute,
 and the distance of the committed word, the sumcheck and the Fiat-Shamir challenges are not joined to them. And a pinned batch is whatever the
@@ -1760,6 +1761,98 @@ theorem extractsOn_of_checkRecordsLog {cfg : RecordsConfig} {p : Params} {log : 
     ⟨hx, Bool.and_eq_true_iff.mpr ⟨beq_iff_eq.mpr opened.key, beq_iff_eq.mpr opened.block⟩⟩)
   exact backed_of_traceCheck run
 
+/-- Check the registrations in the same log as the admissions. The receiver
+supplies the batches it follows. Compute their digests once, under this key. -/
+def checkRegistrations (cfg : RecordsConfig) (p : Params)
+    (batches : List AnchoredBatch) (log : List Sent) : Bool :=
+  let anchors := batches.map fun b =>
+    SolanaRecordsWprg.batchAnchorDigest cfg.program cfg.genesis b.seq b.root b.bankHash
+  log.all fun x =>
+    let a := OrderEscrow.at_ x.1 4
+    if WhirOrderGate.selOf x.1 = WhirOrderGate.Sel.setAnchor ∧
+        x.1.caller.toU256.toNat = p.anchorAuthority ∧ a ≠ 0 then
+      anchors.contains a
+    else true
+
+theorem registrations_iff {cfg : RecordsConfig} {p : Params}
+    {batches : List AnchoredBatch} {log : List Sent} :
+    checkRegistrations cfg p batches log = true ↔ AnchorsBackedBy cfg (AnchorRegistered p log) batches := by
+  unfold checkRegistrations
+  rw [List.all_eq_true]
+  constructor
+  · rintro ok a ⟨nz, x, hx, sel, caller, rfl⟩
+    have hit := ok x hx
+    rw [ite_eq_left ⟨sel, caller, nz⟩, List.contains_iff_mem, List.mem_map] at hit
+    obtain ⟨b, hb, e⟩ := hit
+    exact ⟨b, hb, e.symm⟩
+  · intro anchored x hx
+    dsimp only
+    split
+    · next h =>
+      obtain ⟨b, hb, e⟩ := anchored _ ⟨h.2.2, x, hx, h.1, h.2.1, rfl⟩
+      exact List.contains_iff_mem.mpr (List.mem_map.mpr ⟨b, hb, e.symm⟩)
+    · rfl
+
+/-- A real registration in a one-call log passes for its batch and fails
+with that batch omitted. -/
+theorem registration_required {cfg : RecordsConfig} {p : Params} {x : Sent}
+    (b : AnchoredBatch) (sel : WhirOrderGate.selOf x.1 = WhirOrderGate.Sel.setAnchor)
+    (caller : x.1.caller.toU256.toNat = p.anchorAuthority) (nz : OrderEscrow.at_ x.1 4 ≠ 0)
+    (digest : OrderEscrow.at_ x.1 4 =
+      SolanaRecordsWprg.batchAnchorDigest cfg.program cfg.genesis b.seq b.root b.bankHash) :
+    checkRegistrations cfg p [b] [x] = true ∧ checkRegistrations cfg p [] [x] = false := by
+  simp [checkRegistrations, sel, caller, nz, ← digest]
+
+/-- With both checks on the gate's own history, a settled leaf has a
+path to a followed batch unless the envelope or anchor gives the named
+hash exception. This route needs the bank hashes to replay the traces. -/
+theorem settled_of_checked_log {cfg : RecordsConfig} {p : Params}
+    {batches : List AnchoredBatch}
+    {pe : OrderEscrow.Params} {ctx cG : CallContext} {w0 w w' : World} {log : List Sent} (pin : Pinned cfg p)
+    (reg : checkRegistrations cfg p batches log = true)
+    (hNew : ∀ k, slot cG w0 k = 0)
+    (hReach : ReachedOver p cG w0 log w)
+    (o : OrderEscrow.Outcome pe ctx w w')
+    (was : slot ctx w (OrderEscrow.orderId ctx) = 1)
+    (d : Deployed p ctx w pe.gate)
+    (hG : cG.recipient = (Nat.toU256 pe.gate).toAddress)
+    {bankHash : Nat → Nat → Nat → Nat} (traces : checkRecordsLog cfg bankHash log = true) :
+    ∃ x ∈ log, let seq := OrderEscrow.at_ x.1 36; let root := OrderEscrow.at_ x.1 4; let anc := OrderEscrow.at_ x.1 68
+      AnchorRegistered p log anc ∧
+      (∃ index sibs, List.length sibs = depth ∧ index < 2 ^ depth ∧ climbs (OrderEscrow.leaf ctx) index sibs = root) ∧
+      ((∃ b ∈ batches, b.seq = seq ∧ b.root = root) ∨
+       Collision (WhirOrderGate.proofOf x.1) (recordsVkPayload cfg) (blockBytes (recordsPublicPairs cfg seq root anc 1#64)) ∨
+       ∃ bankHash, bankHash < 2 ^ 256 ∧ SecondOpening cfg batches seq root bankHash) :=
+  whirOrderGate_j128_settled_anchored pin (registrations_iff.mp reg) hNew hReach o was d hG
+    (extractsOn_of_checkRecordsLog traces)
+
+open SolanaRecordsWprg in
+/-- Exercise both log checks on the records circuit's sample. The admission
+contains the key and public block read by the filter. A different bank
+hash must therefore fail the trace check. This tests replay, not a PCS run. -/
+private def logExample : Bool :=
+  let cfg := sampleConfig
+  let b : AnchoredBatch := ⟨1, sampleHonestRoot, sampleHonestBank, by decide⟩
+  let a := sampleAnchor b.seq b.root b.bankHash
+  let p : Params := ⟨1, vkDigest sampleConfig, 0x3333, 0x4444, 2,
+    by exact ⟨by decide, vkDigest_lt _, by decide, by decide, by decide⟩⟩
+  let key := recordsVkPayload cfg
+  let block := blockBytes (recordsPublicPairs cfg b.seq b.root a 1#64)
+  let packet := (word key.length).drop 28 ++ key ++ List.replicate 10 0 ++
+    [block.length.toUInt8, (block.length / 256).toUInt8] ++ List.replicate 32 0 ++ block
+  let sent : Nat → Bytes → Sent := fun caller data =>
+    ({ (default : CallContext) with caller := caller.toU256.toAddress, calldata := data },
+      { state := ∅, transientStorage := ∅ })
+  let register := sent 2 ((word WhirOrderGate.Sel.setAnchor).drop 28 ++ abi [a])
+  let admit := sent 3 ((word WhirOrderGate.Sel.admitBatch).drop 28 ++
+    abi [b.root, b.seq, a, 128, packet.length] ++ packet)
+  let log := [admit, register]
+  checkRegistrations cfg p [b] log && !checkRegistrations cfg p [] log &&
+    checkRecordsLog cfg (fun _ _ _ => b.bankHash) log &&
+    !checkRecordsLog cfg (fun _ _ _ => b.bankHash ^^^ 1) log
+
+#guard logExample
+
 #assert_std_axioms
   noFinish_sound frontRun_stack keccakSlabPcs_world frontRun_line
   visit_seq visit_if located_branch verify_child
@@ -1772,7 +1865,7 @@ theorem extractsOn_of_checkRecordsLog {cfg : RecordsConfig} {p : Params} {log : 
   whirOrderGate_j128_grounded_reached whirOrderGate_j128_settled_grounded
   VerifiedCall.ran Opened.accepted tooth_opened_wrong_key tooth_opened_uninitialized
   ShownBy.opened whirOrderGate_j128_settled_anchored_or_false whirOrderGate_j128_settled_anchored backed_of_traceCheck
-  extractsOn_of_checkRecordsLog
+  extractsOn_of_checkRecordsLog registrations_iff registration_required settled_of_checked_log
 
 /-! ## The two-transaction deployment
 

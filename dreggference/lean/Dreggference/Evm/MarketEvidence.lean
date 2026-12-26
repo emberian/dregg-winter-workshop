@@ -111,6 +111,89 @@ theorem empty_state_word (account slot : Nat) : storageWord emptyRoot account sl
   have small : (Trie.hash (be 20 account)).length ≤ 32 := by simp [Trie.hash, Trie.word]
   simp [storageWord, empty_absent small]
 
+/-! ## Agreement from a finite pair of submissions -/
+
+/-- Hash each supplied node once. Equal digests must name the same bytes.
+Repeated occurrences of the same trie node are allowed. -/
+def checkApart (nodes : List Raw) : Bool :=
+  let table := nodes.map fun n => (Osaka.keccak n, n)
+  table.all fun a => table.all fun b => a.1 != b.1 || a.2 == b.2
+
+theorem checkApart_iff (nodes : List Raw) :
+    checkApart nodes = true ↔ Apart (· ∈ nodes) := by
+  simp only [checkApart, List.all_eq_true, List.forall_mem_map, Bool.or_eq_true,
+    bne_iff_ne, beq_iff_eq, Apart]
+  constructor
+  · intro ok a b ha hb e
+    exact (ok a ha b hb).resolve_left (fun ne => ne e)
+  · intro apart a ha b hb
+    by_cases e : Osaka.keccak a = Osaka.keccak b
+    · exact .inr (apart a b ha hb e)
+    · exact .inl e
+
+/-- One claimed reading and the two trie paths offered for it. -/
+structure Opening where
+  chain : Nat
+  account : Nat
+  slot : Nat
+  height : Nat
+  value : Nat
+  ap : List Raw
+  sp : List Raw
+
+def Opening.nodes (o : Opening) := o.ap ++ o.sp
+
+def Opening.sample (o : Opening) : (Feed × Nat) × Nat :=
+  ((.evm o.chain o.account o.slot, o.height), o.value)
+
+/-- Use the receiver's root at this chain and height, including for a zero claim. -/
+def Opening.check (S : Nat → Nat → Option Nat) (o : Opening) : Bool :=
+  ((S o.chain o.height).bind fun root => storageWord root o.account o.slot o.ap o.sp) == some o.value
+
+theorem Opening.evidence {S : Nat → Nat → Option Nat} {o : Opening}
+    (ok : o.check S = true) {N : Raw → Prop} (seen : ∀ n ∈ o.nodes, N n) :
+    Evidence N S (.evm o.chain o.account o.slot) o.height o.value := by
+  obtain ⟨root, hr, hw⟩ := Option.bind_eq_some_iff.mp (beq_iff_eq.mp ok)
+  exact ⟨root, o.ap, o.sp, hr, fun n h => seen n (List.mem_append_left _ h),
+    fun n h => seen n (List.mem_append_right _ h), hw⟩
+
+/-- With the two actual bundles available, check their joint node set and
+each opening. Neither agreement on a global node set nor evidence for a
+caller-chosen list of numbers is an input. -/
+theorem checked_words_agree {S : Nat → Nat → Option Nat} {a b : List Opening}
+    (checked : (a ++ b).all (Opening.check S) = true)
+    (distinct : checkApart ((a ++ b).flatMap Opening.nodes) = true)
+    {r : Rule} {v w : Nat}
+    (left : r.eval (Shown.view (a.map Opening.sample)) = some v)
+    (right : r.eval (Shown.view (b.map Opening.sample)) = some w) : v = w := by
+  have ev : ∀ e ∈ (a ++ b).map Opening.sample,
+      Evidence (· ∈ (a ++ b).flatMap Opening.nodes) S e.1.1 e.1.2 e.2 := by
+    intro e he
+    obtain ⟨o, ho, rfl⟩ := List.mem_map.mp he
+    exact Opening.evidence (List.all_eq_true.mp checked o ho) fun n hn =>
+      List.mem_flatMap.mpr ⟨o, ho, hn⟩
+  rw [List.map_append] at ev
+  exact shown_agree (evidence_unique ((checkApart_iff _).mp distinct))
+    (fun e h => ev e (List.mem_append_left _ h)) (fun e h => ev e (List.mem_append_right _ h)) left right
+
+/-- Two actual zero readings at an empty state share the same node. Changing
+the claim to one fails the path check, as does dropping the followed root. -/
+theorem checked_empty_state :
+    let o : Opening := ⟨1, 7, 4, 12, 0, [[0x80]], []⟩
+    let S := fun (_ _ : Nat) => some emptyRoot
+    let rule := Rule.path ⟨.evm 1 7 4, .whole ⟨0, 64⟩, ⟨12, 1, 1⟩, .last⟩
+    ([o] ++ [o]).all (Opening.check S) = true ∧
+    checkApart (([o] ++ [o]).flatMap Opening.nodes) = true ∧
+    rule.eval (Shown.view [o.sample]) = some 0 ∧
+    Opening.check S { o with value := 1 } = false ∧ o.check (fun _ _ => none) = false := by
+  intro o S rule
+  refine ⟨?_, ?_, by decide +revert, ?_, rfl⟩
+  · simp [o, S, Opening.check, empty_state_word]
+  · simp [o, Opening.nodes, checkApart]
+  · simp [o, S, Opening.check, empty_state_word]
+
+#assert_std_axioms checkApart_iff Opening.evidence checked_words_agree checked_empty_state
+
 #assert_std_axioms word_unique evidence_unique words_agree be_example empty_state_word
 
 end Dreggference.Evm.MarketEvidence
