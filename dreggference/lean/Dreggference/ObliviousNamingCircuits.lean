@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.ObliviousNaming
 import Dsig.Compiler.SlabRunArray
+import PanZk.Bushel.AnonymousGuardianRecovery
 import PanZk.Keccak.Keccak256Slab
 import PanZk.Keccak.TurboShake50Slab
 import PanZk.Pool.Pool5ConsolidateSlabEmit
@@ -41,8 +42,7 @@ def full (xs : List WWord) : List Part := xs.map fun x => (x, 8)
 def digest (v : WVec 7) : List Part :=
   full (v.words.take 6) ++ [(v.words.getD 6 ⟨0⟩, 2)]
 
-def digestBytes (xs : Words) : List UInt8 :=
-  (xs.take 6).flatMap le8 ++ (le8 (xs.getD 6 0#64)).take 2
+abbrev digestBytes := PanZk.Bushel.AnonymousGuardianRecovery.digestBytes
 
 def bytes (w : Trace) (xs : List Part) : List UInt8 :=
   xs.flatMap fun x => (le8 (x.1.val w)).take x.2.val
@@ -360,30 +360,9 @@ theorem preonboardClaimCircuit_sound {pub : Words} {w : Trace}
 
 /-! ## Eight-slot monotone gates -/
 
-namespace Guardian
-
-def activeBit (mask : Word) (i : Nat) : Bool := mask.getLsbD i
-
-def activeCount (mask : Word) (n : Nat) : Nat :=
-  ((List.range n).map fun i => (activeBit mask i).toNat).sum
-
-def clause (spec : Word) (t : Nat) : Word := (spec >>> (8 * (t+1))) &&& 0xff#64
-
-def covers (spec mask : Word) (t : Nat) : Bool :=
-  let c := clause spec t
-  decide (c ≠ 0#64) && decide (c &&& ~~~mask = 0#64)
-
-end Guardian
-
-open Guardian
-
-/-- Byte 0 is the minimum number of releases. Each higher nonzero byte is a conjunction
-of required slots. If any clauses are given, at least one must hold as well. Thus 3 means
-3-of-8 and 0x0c0300 means (0 AND 1) OR (2 AND 3). An empty policy fails closed. -/
-def evalGateMask (gateSpec activeBits : Word) : Bool :=
-  decide (gateSpec ≠ 0#64) &&
-  decide ((gateSpec &&& 0xff#64).toNat ≤ activeCount activeBits 8) &&
-  (decide (gateSpec >>> 8 = 0#64) || (List.range 7).any (covers gateSpec activeBits))
+open PanZk.Bushel.AnonymousGuardianRecovery
+  (activeBit activeCount clause covers evalGateMask leafTag nodeTag policyTag scopeTag charterTag addressTag
+   leafHash nodeHash treeRoot computeGuardianPolicyRoot scheduleScope walletLane)
 
 namespace Guardian
 
@@ -416,7 +395,7 @@ theorem bitW_sound (w : Trace) (x : WWord) (i : Nat) (hi : i < 64) :
     change _ = 0
     omega
 
-/-- Turn a bit of the public bitmap into a private all-ones/zero selector. -/
+/-- Turn a bit of the private bitmap into a private all-ones/zero selector. -/
 def maskW (x : WWord) (i : Nat) : SlabM WWord := do
   let b ← bitW x i
   isNonZeroMaskW b
@@ -539,50 +518,35 @@ theorem gate_examples :
   checkGateW_pub checkGateW_sound gate_examples
 
 
-/-! ## Public recovery statement and replay checks -/
+/-! ## Anonymous recovery -/
 
 structure Public where
   guardianPolicyRoot : WVec 7
-  gateSpec : WWord
-  charterDigest : WVec 4
+  charterDigest : WVec 7
   claimLane : WWord
-  activeMask : WWord
-  nullifiers : WVec 32
 
 def Public.words (p : Public) (w : Trace) : Words :=
-  p.guardianPolicyRoot.vals w ++ [p.gateSpec.val w] ++ p.charterDigest.vals w ++
-    [p.claimLane.val w, p.activeMask.val w] ++ p.nullifiers.vals w
+  p.guardianPolicyRoot.vals w ++ p.charterDigest.vals w ++ [p.claimLane.val w]
 
-/-- Eight successive H32 digests. Only indices 0 through 7 are used. -/
-def Public.nf (p : Public) (i : Nat) : WVec 4 :=
-  ⟨(p.nullifiers.words.drop (4 * (i % 8))).take 4, by
-    rw [List.length_take, List.length_drop, p.nullifiers.len_eq, Nat.min_eq_left (by omega)]⟩
+structure Private where
+  gateSpec : WWord
+  activeMask : WWord
+  scope : WVec 7
+  lane : WWord
 
-def Public.active (p : Public) (w : Trace) (i : Nat) := activeBit (p.activeMask.val w) i
+def Private.active (p : Private) (w : Trace) (i : Nat) := activeBit (p.activeMask.val w) i
 
-/-! ## Opening a guardian slot -/
+def scopeWord (v : WVec 7) (i : Nat) := v.words.getD i ⟨0⟩
+
+theorem scopeWord_val (v : WVec 7) (w : Trace) (i : Nat) (hi : i < 7) :
+    (scopeWord v i).val w = (v.vals w).getD i 0#64 := by
+  have h : i < v.words.length := by rw [v.len_eq]; exact hi
+  simp [scopeWord, WVec.vals, List.getD, List.getElem?_eq_getElem h]
 
 def seedTag := "PQTR/SCHED/LEAF/v1".toUTF8.data.toList
-def leafTag := "WA/GLEAF/v1".toUTF8.data.toList
-def nodeTag := "WA/GNODE/v1".toUTF8.data.toList
-def policyTag := "WA/GPROOT/v1".toUTF8.data.toList
-def nfTag := "WA/GNF/v1".toUTF8.data.toList
 
 def seedOpening (lane : Word) (seed : Words) : Words :=
   turboShake1Block32 seedTag (lane :: seed) namingDomain
-
-def leafHash (salt : Words) (i : Nat) (commitment : List UInt8) : Words :=
-  turboShake256Block50 (leafTag ++ (salt.flatMap le8 ++
-    (le8 (BitVec.ofNat 64 i)).take 4 ++ commitment)) namingDomain
-
-def guardianNf (charter : Words) (lane : Word) (root : Words) : Words :=
-  turboShake1Block32 nfTag (charter ++ (lane :: root)) namingDomain
-
-def nodeHash (l r : Words) : Words :=
-  turboShake256Block50 (nodeTag ++ (digestBytes l ++ digestBytes r)) namingDomain
-
-def policyHash (salt : Words) (gate : Word) (tree : Words) : Words :=
-  turboShake256Block50 (policyTag ++ ((salt ++ [gate]).flatMap le8 ++ digestBytes tree)) namingDomain
 
 /-- The schedule computes a candidate root privately. Only active slots have to match it.
 Metadata, when present, precedes the root in the committed leaf. -/
@@ -620,64 +584,51 @@ structure Slot (α : Type) where
 
 variable {α : Type}
 
-def slotW (sch : Schedule α) (p : Public) (i : Nat) : SlabM (Slot α) := do
+def slotW (sch : Schedule α) (p : Private) (i : Nat) : SlabM (Slot α) := do
   let active ← maskW p.activeMask i
   let salt ← allocPrivVec 4
   let root ← allocPrivVec 4
-  let o ← sch.prepare p.claimLane
+  let o ← sch.prepare p.lane
   assertGatedEqVec active root o.candidate
   let idx ← constW (BitVec.ofNat 64 i)
   let leaf ← hash50W leafTag (full salt.words ++ [(idx, 4)] ++ (o.metadata ++ full root.words))
-  let nf ← turboShake1BlockW nfTag
-    (p.charterDigest.append (WVec.cons p.claimLane root)) namingDomain
-  assertGatedEqVec active (p.nf i) nf
-  assertZeroWhenMaskZeroVec active (p.nf i)
   return ⟨active, salt, root, o, leaf⟩
 
-structure Slot.Valid (sch : Schedule α) (p : Public) (w : Trace) (i : Nat) (s : Slot α) : Prop where
+structure Slot.Valid (sch : Schedule α) (p : Private) (w : Trace) (i : Nat) (s : Slot α) : Prop where
   mask : s.active.val w = if p.active w i then BitVec.allOnes 64 else 0#64
-  opening : sch.valid w (p.claimLane.val w) s.opening
+  opening : sch.valid w (p.lane.val w) s.opening
   leaf : s.leaf.vals w = leafHash (s.leafSalt.vals w) i
     (bytes w s.opening.metadata ++ (s.guardianRoot.vals w).flatMap le8)
   release : p.active w i = true → s.guardianRoot.vals w = s.opening.candidate.vals w
-  nullifier : p.active w i = true → (p.nf i).vals w =
-    guardianNf (p.charterDigest.vals w) (p.claimLane.val w) (s.guardianRoot.vals w)
-  inactive : p.active w i = false → (p.nf i).vals w = List.replicate 4 0#64
 
-theorem slotW_sound (w : Trace) (sch : Schedule α) (p : Public) (i : Nat) (hi : i < 8) :
+theorem slotW_sound (w : Trace) (sch : Schedule α) (p : Private) (i : Nat) (hi : i < 8) :
     SlabSound w (slotW sch p i) (Slot.Valid sch p w i) := by
   unfold slotW
   apply (maskW_sound w _ i (by omega)).step; intro active ha
   apply (allocPrivVec_sound w 4).step; intro salt _
   apply (allocPrivVec_sound w 4).step; intro root _
-  apply (sch.sound w p.claimLane).step; intro o ho
+  apply (sch.sound w p.lane).step; intro o ho
   apply (assertGatedEqVec_sound w active root o.candidate).step; intro _ hr
   apply (constW_sound w _).step; intro idx he
   apply (hash50W_sound w _ _).step; intro leaf hl
-  apply (turboShake1BlockW_sound w _ _ namingDomain).step; intro nf hn
-  apply (assertGatedEqVec_sound w active _ nf).step; intro _ hnf
-  apply (assertZeroWhenMaskZeroVec_sound w active _).step; intro _ hz
   apply SlabSound.pure
   change active.val w = (if p.active w i then BitVec.allOnes 64 else 0#64) at ha
-  refine ⟨ha, ho, ?_, fun h => hr (by rw [ha, h]; rfl), ?_, fun h => hz (by rw [ha, h]; rfl)⟩
+  refine ⟨ha, ho, ?_, fun h => hr (by rw [ha, h]; rfl)⟩
   · have hb : bytes w [(idx, 4)] = (le8 (BitVec.ofNat 64 i)).take 4 := by
       change (le8 (idx.val w)).take 4 ++ [] = _
       rw [he, List.append_nil]
     rw [bytes_append, bytes_append, bytes_vec, hb, bytes_append, bytes_vec] at hl
     exact hl
-  · intro h
-    rw [WVec.vals_append, WVec.vals_cons] at hn
-    exact (hnf (by rw [ha, h]; rfl)).trans hn
 
-@[simp] theorem slotW_pub (sch : Schedule α) (p : Public) (i : Nat) (s : SlabSt) :
+@[simp] theorem slotW_pub (sch : Schedule α) (p : Private) (i : Nat) (s : SlabSt) :
     ((slotW sch p i).run s).2.pubIoRev = s.pubIoRev := by
   simp only [slotW, SlabM.run_bind, SlabM.run_pure,
-    assertZeroWhenMaskZeroVec_pubIoRev, assertGatedEqVec_pubIoRev, turboShake1BlockW_pubIoRev,
+    assertGatedEqVec_pubIoRev,
     hash50W_pub, sch.privateIO, constW, assertEqConstW_pubIoRev, allocPrivWord_pubIoRev,
     allocPrivVec_pubIoRev]
   rfl
 
-#assert_std_axioms slotW_sound slotW_pub
+#assert_std_axioms scopeWord_val slotW_sound slotW_pub
 
 
 /-! ## The guardian policy tree -/
@@ -722,10 +673,6 @@ theorem tabulateW_pub {β : Type} (f : Nat → SlabM β) (last : Nat)
   | zero => simp only [tabulateW, SlabM.run_bind, SlabM.run_pure, h]
   | succ k ih => simp only [tabulateW, SlabM.run_bind, SlabM.run_pure, h, ih]
 
-def treeRoot (leaf : Nat → Words) : Nat → Nat → Words
-  | 0, start => leaf start
-  | d+1, start => nodeHash (treeRoot leaf d start) (treeRoot leaf d (start + 2^d))
-
 def treeW (leaf : Nat → WVec 7) : Nat → Nat → SlabM (WVec 7)
   | 0, start => pure (leaf start)
   | d+1, start => do
@@ -754,6 +701,9 @@ theorem treeW_sound (w : Trace) (leaf : Nat → WVec 7) (depth start : Nat) :
 
 structure Handles (α : Type) where
   statement : Public
+  secret : Private
+  home : WVec 7
+  address : WVec 4
   charterSalt : WVec 4
   slots : Nat → Slot α
 
@@ -761,91 +711,119 @@ open PanZk.Pool.Pool5Consolidate
   (assertPairwiseActiveNeq assertPairwiseActiveNeq_sound assertPairwiseActiveNeq_pubIoRev
    PairwiseActiveNeq)
 
-def recoveryBody (sch : Schedule α) : SlabM (Handles α) := do
+abbrev Family (β : Type) := WWord → WWord → Schedule β
+
+def Private.schedule (p : Private) (sch : Family α) :=
+  sch (scopeWord p.scope 0) (scopeWord p.scope 1)
+
+def recoveryBody (sch : Family α) : SlabM (Handles α) := do
   let policy ← allocPubVec 7
-  let gate ← allocPubWord
-  let charter ← allocPubVec 4
+  let charter ← allocPubVec 7
   let lane ← allocPubWord
-  let mask ← allocPubWord
-  let nfs ← allocPubVec 32
-  let p : Public := ⟨policy, gate, charter, lane, mask, nfs⟩
+  let gate ← allocPrivWord
+  let mask ← allocPrivWord
+  let home ← allocPrivVec 7
+  let address ← allocPrivVec 4
   let salt ← allocPrivVec 4
   checkGateW gate mask
-  let slots ← tabulateW (slotW sch p) 7
-  assertPairwiseActiveNeq ((List.range 8).map fun i => ((slots i).active, p.nf i))
+  let assigned ← hash50W addressTag (full address.words ++ digest policy)
+  let finalDigest ← hash50W charterTag (digest home ++ digest assigned)
+  assertEqVec charter finalDigest
+  let scope ← hash50W scopeTag (digest home ++ full (salt.append (WVec.ofSingle gate)).words)
+  let round ← andLinW ((scopeWord scope 2).lin.xor lane.lin) (SlabLin.const (BitVec.allOnes 64))
+  let p : Private := ⟨gate, mask, scope, round⟩
+  let slots ← tabulateW (slotW (p.schedule sch) p) 7
+  let ones ← constW (BitVec.allOnes 64)
+  assertPairwiseActiveNeq ((List.range 8).map fun i => (ones, (slots i).guardianRoot))
   let tree ← treeW (fun i => (slots i).leaf) 3 0
-  let computed ← hash50W policyTag (full (salt.append (WVec.ofSingle gate)).words ++ digest tree)
+  let width ← constW 8#64
+  let computed ← hash50W policyTag
+    (full (salt.append (WVec.cons width (WVec.ofSingle gate))).words ++ digest tree)
   assertEqVec policy computed
-  return ⟨p, salt, slots⟩
+  return ⟨⟨policy, charter, lane⟩, p, home, address, salt, slots⟩
 
-structure Handles.Valid (sch : Schedule α) (h : Handles α) (w : Trace) : Prop where
-  bitmap : (h.statement.activeMask.val w).toNat < 256
-  gate : evalGateMask (h.statement.gateSpec.val w) (h.statement.activeMask.val w) = true
-  slots : ∀ i < 8, Slot.Valid sch h.statement w i (h.slots i)
-  distinct : PairwiseActiveNeq ((List.range 8).map fun i =>
-    (h.statement.active w i, (h.statement.nf i).vals w))
+structure Handles.Valid (sch : Family α) (h : Handles α) (w : Trace) : Prop where
+  bitmap : (h.secret.activeMask.val w).toNat < 256
+  gate : evalGateMask (h.secret.gateSpec.val w) (h.secret.activeMask.val w) = true
+  charter : h.statement.charterDigest.vals w =
+    PanZk.Bushel.AnonymousGuardianRecovery.charterDigest (h.home.vals w) (h.address.vals w)
+      (h.statement.guardianPolicyRoot.vals w)
+  scope : h.secret.scope.vals w =
+    scheduleScope (h.home.vals w) (h.charterSalt.vals w) (h.secret.gateSpec.val w)
+  round : h.secret.lane.val w = walletLane (h.secret.scope.vals w) (h.statement.claimLane.val w)
+  slots : ∀ i < 8, Slot.Valid (h.secret.schedule sch) h.secret w i (h.slots i)
+  distinct : PairwiseActiveNeq ((List.range 8).map fun i => (true, (h.slots i).guardianRoot.vals w))
   policy : h.statement.guardianPolicyRoot.vals w =
-    policyHash (h.charterSalt.vals w) (h.statement.gateSpec.val w)
+    computeGuardianPolicyRoot (h.charterSalt.vals w) 8 (h.secret.gateSpec.val w)
       (treeRoot (fun i => (h.slots i).leaf.vals w) 3 0)
 
-theorem recoveryBody_sound (w : Trace) (sch : Schedule α) :
+theorem recoveryBody_sound (w : Trace) (sch : Family α) :
     SlabSoundPub w (recoveryBody sch) (fun h => h.statement.words w) (fun h => h.Valid sch w) := by
   constructor
   · intro s
     unfold recoveryBody
     simp only [SlabM.run_bind, SlabM.run_pure, checkGateW_pub, hash50W_pub, treeW_pub,
-      assertPairwiseActiveNeq_pubIoRev, tabulateW_pub _ _ (slotW_pub sch _), assertEqVec_pubIoRev, allocPrivVec_pubIoRev,
-      allocPubVec, allocPubWord, Public.words, List.reverse_append, List.reverse_cons,
-      List.reverse_reverse, List.map_append, List.map_cons, List.map_nil, WVec.map_indices,
-      List.append_assoc]
+      assertPairwiseActiveNeq_pubIoRev, tabulateW_pub _ _ (slotW_pub _ _), assertEqVec_pubIoRev,
+      allocPrivVec_pubIoRev, andLinW_pubIoRev, constW, assertEqConstW_pubIoRev,
+      allocPrivWord_pubIoRev, allocPubVec, allocPubWord, Public.words, List.reverse_append,
+      List.reverse_cons, List.reverse_reverse, List.map_append, List.map_cons, List.map_nil,
+      WVec.map_indices, List.append_assoc]
     rfl
   unfold recoveryBody
   apply (allocPubVec_sound w 7).step; intro policy _
-  apply (allocPubWord_sound w).step; intro gate _
-  apply (allocPubVec_sound w 4).step; intro charter _
+  apply (allocPubVec_sound w 7).step; intro charter _
   apply (allocPubWord_sound w).step; intro lane _
-  apply (allocPubWord_sound w).step; intro mask _
-  apply (allocPubVec_sound w 32).step; intro nfs _
-  let p : Public := ⟨policy, gate, charter, lane, mask, nfs⟩
+  apply (allocPrivWord_sound w).step; intro gate _
+  apply (allocPrivWord_sound w).step; intro mask _
+  apply (allocPrivVec_sound w 7).step; intro home _
+  apply (allocPrivVec_sound w 4).step; intro address _
   apply (allocPrivVec_sound w 4).step; intro salt _
   apply (checkGateW_sound w gate mask).step; intro _ hg
-  apply (tabulateW_sound w (slotW sch p) 7 (Slot.Valid sch p w)
-    (fun i hi => slotW_sound w sch p i (by omega))).step; intro slots hs
+  apply (hash50W_sound w _ _).step; intro assigned ha
+  apply (hash50W_sound w _ _).step; intro finalDigest hf
+  apply (assertEqVec_sound w charter finalDigest).step; intro _ he
+  apply (hash50W_sound w _ _).step; intro scope hscope
+  apply (andLinW_sound w _ _).step; intro round hr
+  let p : Private := ⟨gate, mask, scope, round⟩
+  apply (tabulateW_sound w (slotW (p.schedule sch) p) 7 (Slot.Valid (p.schedule sch) p w)
+    (fun i hi => slotW_sound w _ p i (by omega))).step; intro slots hs
+  apply (constW_sound w _).step; intro ones ho
   apply (assertPairwiseActiveNeq_sound w _).step; intro _ hd
   apply (treeW_sound w _ 3 0).step; intro tree ht
+  apply (constW_sound w _).step; intro width hw
   apply (hash50W_sound w _ _).step; intro computed hc
   apply (assertEqVec_sound w policy computed).step; intro _ hp
   apply SlabSound.pure
-  rw [bytes_append, bytes_vec, WVec.vals_append, WVec.vals_ofSingle, bytes_digest, ht] at hc
-  refine ⟨hg.1, hg.2, fun i hi => hs i (by omega), ?_, hp.trans hc⟩
-  rw [List.map_map] at hd
-  refine Eq.mp (congrArg PairwiseActiveNeq (List.map_congr_left ?_)) hd
-  intro i hi
-  have hm := (hs i (by have := List.mem_range.mp hi; omega)).mask
-  change (decide ((slots i).active.val w = BitVec.allOnes 64), (p.nf i).vals w) =
-    (p.active w i, (p.nf i).vals w)
-  rw [hm]
-  cases p.active w i <;> rfl
+  rw [bytes_append, bytes_vec, bytes_digest] at ha
+  rw [bytes_append, bytes_digest, bytes_digest, ha] at hf
+  rw [bytes_append, bytes_digest, bytes_vec, WVec.vals_append, WVec.vals_ofSingle] at hscope
+  rw [eval_xor, WWord.eval_lin, WWord.eval_lin, eval_const, BitVec.and_allOnes,
+    scopeWord_val _ _ 2 (by decide)] at hr
+  rw [bytes_append, bytes_vec, WVec.vals_append, WVec.vals_cons, WVec.vals_ofSingle,
+    hw, bytes_digest, ht] at hc
+  refine ⟨hg.1, hg.2, he.trans hf, hscope, hr, fun i hi => hs i (by omega), ?_, hp.trans hc⟩
+  simpa only [List.map_map, Function.comp_def, ho, decide_true] using hd
 
 #assert_std_axioms tabulateW_sound tabulateW_pub treeW_sound treeW_pub recoveryBody_sound
 
 end Guardian
 
-def anonGuardianRecoveryBody := recoveryBody direct
+open Guardian
+
+def directFamily : Family (WVec 4) := fun _ _ => direct
+def anonGuardianRecoveryBody := recoveryBody directFamily
 def anonGuardianRecoveryCircuit : SlabCircuit := (SlabM.buildWith anonGuardianRecoveryBody).2
 def anonGuardianRecoverySlbc : ByteArray := encodeSlabCircuitSlbc anonGuardianRecoveryCircuit
 
-/-- The policy, gate, charter, lane, bitmap and eight full H32 nullifiers occupy 46 public
-words. All eight salted leaves are bound by the policy. Each active slot opens its own
-four-word root on the public lane and contributes a distinct, request-scoped nullifier. -/
+/-- A separate direct-seed descriptor used for circuit tests only. -/
 theorem anonGuardianRecoveryCircuit_sound {pub : Words} {w : Trace}
     (hsat : anonGuardianRecoveryCircuit.Sat pub w) :
     let h := (SlabM.buildWith anonGuardianRecoveryBody).1
-    pub = h.statement.words w ∧ h.Valid direct w ∧
-      ∀ i < 8, h.statement.active w i = true →
+    pub = h.statement.words w ∧ h.Valid directFamily w ∧
+      ∀ i < 8, h.secret.active w i = true →
         (h.slots i).guardianRoot.vals w =
-          seedOpening (h.statement.claimLane.val w) ((h.slots i).opening.witness.vals w) := by
-  obtain ⟨hpub, hv⟩ := SlabM.run_sound (recoveryBody_sound w direct) hsat
+          seedOpening (h.secret.lane.val w) ((h.slots i).opening.witness.vals w) := by
+  obtain ⟨hpub, hv⟩ := SlabM.run_sound (recoveryBody_sound w directFamily) hsat
   refine ⟨hpub, hv, ?_⟩
   intro i hi ha
   have hs := hv.slots i hi
@@ -861,26 +839,28 @@ theorem namingCircuit_block_sizes :
     claimFactTag.length + 8 * (4 + 1 + 8 + 4 + 4) = 183 ∧
     seedTag.length + 8 + 32 ≤ 135 ∧
     leafTag.length + 32 + 4 + 32 ≤ 135 ∧
-    nfTag.length + 32 + 8 + 32 ≤ 135 ∧
+    addressTag.length + 32 + 50 ≤ 135 ∧
+    scopeTag.length + 50 + 32 + 8 ≤ 135 ∧
+    charterTag.length + 50 + 50 ≤ 135 ∧
     nodeTag.length + 50 + 50 ≤ 135 ∧
-    policyTag.length + 32 + 8 + 50 ≤ 135 := by decide
+    policyTag.length + 32 + 8 + 8 + 50 ≤ 135 := by decide
 
 theorem claim_public_length (h : ClaimHandles) (w : Trace) : (h.publicWords w).length = 27 := by
   simp [ClaimHandles.publicWords]
 
-theorem recovery_public_length (p : Guardian.Public) (w : Trace) : (p.words w).length = 46 := by
+theorem recovery_public_length (p : Guardian.Public) (w : Trace) : (p.words w).length = 15 := by
   simp [Guardian.Public.words]
 
 #assert_std_axioms namingCircuit_block_sizes claim_public_length recovery_public_length
 
 #guard preonboardClaimCircuit.pubIoWords == List.range 27
-#guard anonGuardianRecoveryCircuit.pubIoWords == List.range 46
+#guard anonGuardianRecoveryCircuit.pubIoWords == List.range 15
 
 
 /-! ## pqtr-sched with 16 positions per commitment
 
 This variant uses Keccak-256 (domain 0x01, 24 rounds) inside the schedule. The public
-policy, tree and nullifier hashes still use TurboSHAKE256. A full schedule commitment is
+policy, charter and tree hashes still use TurboSHAKE256. A full schedule commitment is
 member:u32, chain:u64, epoch:u64, count:u32, root:32B. Path indices, unlike lanes, are
 positions in the sorted schedule. A complete 16-leaf tree always has four siblings.
 -/
@@ -890,8 +870,8 @@ namespace Guardian.Pqtr16
 open PanZk.Keccak.Keccak256Slab
 open PanZk.Pool.CoReceiptFill (selectMaskVec selectMaskVec_sound selectMaskVec_pubIoRev)
 
-def slotTag := "pqtr/v2/slot-leaf".toUTF8.data.toList
-def pathTag := "pqtr/v1/node".toUTF8.data.toList
+open PanZk.Bushel.AnonymousGuardianRecovery
+  (slotTag pathTag eventPrefix le4 slotLeaf pathNode pathRoot)
 
 /-- One Keccak-256 block containing short input words. Capacity limbs start at zero. -/
 def kRow (base : Nat) (tag : List UInt8) (xs : List Part) (j : Nat) : SlabAndRow :=
@@ -940,17 +920,8 @@ theorem kBlockW_sound (w : Trace) (tag : List UInt8) (xs : List Part)
   rw [hout 0 (by decide), hout 1 (by decide), hout 2 (by decide), hout 3 (by decide)]
   rfl
 
-def le4 (v : Word) : List UInt8 := (le8 v).take 4
-
-/-- Kind::OwnChain, followed by the domain tag of pqtr_core::Slot::encode. -/
-def eventPrefix : List UInt8 := 0 :: "pqtr/v1/slot".toUTF8.data.toList
-
 theorem eventPrefix_encoding :
     le8 0x31762f7274717000#64 ++ (le8 0x746f6c732f#64).take 5 = eventPrefix := by decide
-
-def slotLeaf (member chain epoch lane : Word) (seedHash keyHash : Words) : Words :=
-  keccak256Words (slotTag ++ (le4 member ++ eventPrefix ++
-    [chain, epoch, lane].flatMap le8 ++ le4 0#64 ++ (seedHash ++ keyHash).flatMap le8))
 
 def slotLeafW (member chain epoch lane : WWord) (seedHash keyHash : WVec 4) : SlabM (WVec 4) := do
   let lo ← constW 0x31762f7274717000#64
@@ -987,15 +958,6 @@ theorem slotLeafW_sound (w : Trace) (member chain epoch lane : WWord) (seedHash 
 
 #assert_std_axioms kBlockW_sound eventPrefix_encoding slotLeafW_sound
 
-
-def pathNode (l r : Words) : Words :=
-  keccak256Words (pathTag ++ (l ++ r).flatMap le8)
-
-def pathRoot (index : Word) (siblings : Nat → Words) (leaf : Words) : Nat → Words
-  | 0 => leaf
-  | i+1 =>
-    let prev := pathRoot index siblings leaf i
-    if activeBit index i then pathNode (siblings i) prev else pathNode prev (siblings i)
 
 def pathStepW (index : WWord) (siblings : Nat → WVec 4) (i : Nat) (prev : WVec 4) :
     SlabM (WVec 4) := do
@@ -1042,10 +1004,8 @@ def Release.root (r : Release) (w : Trace) (lane : Word) : Words :=
   let leaf := slotLeaf (r.member.val w) (r.chain.val w) (r.epoch.val w) lane seedHash (r.keyHash.vals w)
   pathRoot (r.index.val w) (fun i => (r.siblings i).vals w) leaf 4
 
-def prepareW (lane : WWord) : SlabM (Opening Release) := do
+def prepareW (chain epoch lane : WWord) : SlabM (Opening Release) := do
   let member ← allocPrivWord
-  let chain ← allocPrivWord
-  let epoch ← allocPrivWord
   let count ← constW 16#64
   let seed ← allocPrivVec 8
   let keyHash ← allocPrivVec 4
@@ -1059,18 +1019,18 @@ def prepareW (lane : WWord) : SlabM (Opening Release) := do
   return ⟨⟨member, chain, epoch, seed, keyHash, index, siblings⟩,
     [(member, 4)] ++ full [chain, epoch] ++ [(count, 4)], candidate⟩
 
-structure Valid (w : Trace) (lane : Word) (o : Opening Release) : Prop where
+structure Valid (w : Trace) (chain epoch lane : Word) (o : Opening Release) : Prop where
+  chainEq : o.witness.chain.val w = chain
+  epochEq : o.witness.epoch.val w = epoch
   member : (o.witness.member.val w).toNat < 2^32
   index : (o.witness.index.val w).toNat < 16
   header : bytes w o.metadata = o.witness.header w
   root : o.candidate.vals w = o.witness.root w lane
 
-theorem prepareW_sound (w : Trace) (lane : WWord) :
-    SlabSound w (prepareW lane) (Valid w (lane.val w)) := by
+theorem prepareW_sound (w : Trace) (chain epoch lane : WWord) :
+    SlabSound w (prepareW chain epoch lane) (Valid w (chain.val w) (epoch.val w) (lane.val w)) := by
   unfold prepareW
   apply (allocPrivWord_sound w).step; intro member _
-  apply (allocPrivWord_sound w).step; intro chain _
-  apply (allocPrivWord_sound w).step; intro epoch _
   apply (constW_sound w _).step; intro count hc
   apply (allocPrivVec_sound w 8).step; intro seed _
   apply (allocPrivVec_sound w 4).step; intro keyHash _
@@ -1083,7 +1043,7 @@ theorem prepareW_sound (w : Trace) (lane : WWord) :
   apply (slotLeafW_sound w _ _ _ _ _ _).step; intro leaf hl
   apply (path_sound w index siblings leaf).step; intro candidate hp
   apply SlabSound.pure
-  refine ⟨hm, hi, ?_, ?_⟩
+  refine ⟨rfl, rfl, hm, hi, ?_, ?_⟩
   · have short : ∀ x : WWord, bytes w [(x, 4)] = le4 (x.val w) := by
       intro x
       change (le8 (x.val w)).take 4 ++ [] = _
@@ -1094,8 +1054,8 @@ theorem prepareW_sound (w : Trace) (lane : WWord) :
   · rw [hl, hs, List.nil_append] at hp
     exact hp
 
-theorem prepareW_pub (lane : WWord) (s : SlabSt) :
-    ((prepareW lane).run s).2.pubIoRev = s.pubIoRev := by
+theorem prepareW_pub (chain epoch lane : WWord) (s : SlabSt) :
+    ((prepareW chain epoch lane).run s).2.pubIoRev = s.pubIoRev := by
   have step : ∀ index siblings i prev s,
       ((pathStepW index siblings i prev).run s).2.pubIoRev = s.pubIoRev := by
     intro index siblings i prev st
@@ -1109,7 +1069,9 @@ theorem prepareW_pub (lane : WWord) (s : SlabSt) :
     allocPrivWord_pubIoRev, allocPrivVec_pubIoRev]
   rfl
 
-def schedule : Schedule Release := ⟨prepareW, Valid, prepareW_sound, prepareW_pub⟩
+def schedule : Family Release := fun chain epoch =>
+  ⟨prepareW chain epoch, fun w => Valid w (chain.val w) (epoch.val w),
+    fun w => prepareW_sound w chain epoch, prepareW_pub chain epoch⟩
 
 theorem block_sizes : slotTag.length + 4 + eventPrefix.length + 24 + 4 + 32 + 32 = 126 ∧
     pathTag.length + 64 = 76 ∧ leafTag.length + 32 + 4 + 56 ≤ 135 := by decide
@@ -1122,24 +1084,96 @@ def pqtr16GuardianRecoveryBody := recoveryBody Guardian.Pqtr16.schedule
 def pqtr16GuardianRecoveryCircuit : SlabCircuit := (SlabM.buildWith pqtr16GuardianRecoveryBody).2
 def pqtr16GuardianRecoverySlbc : ByteArray := encodeSlabCircuitSlbc pqtr16GuardianRecoveryCircuit
 
-/-- For this verification key each active guardian has a 64-byte seed and four-step
-authentication path to the schedule root in its salted 56-byte commitment. -/
+namespace Guardian.Pqtr16
+
+open PanZk.Bushel.AnonymousGuardianRecovery (Response Witness Statement Policy)
+
+def response (r : Release) (w : Trace) : Response :=
+  ⟨r.member.val w, r.seed.vals w, r.keyHash.vals w, r.index.val w, fun j => (r.siblings j).vals w⟩
+
+def statement (h : Handles Release) (w : Trace) : Statement :=
+  ⟨h.statement.guardianPolicyRoot.vals w, h.statement.charterDigest.vals w, h.statement.claimLane.val w⟩
+
+def witness (h : Handles Release) (w : Trace) : Witness where
+  home := h.home.vals w
+  address := h.address.vals w
+  salt := h.charterSalt.vals w
+  gate := h.secret.gateSpec.val w
+  leafSalt i := (h.slots i).leafSalt.vals w
+  member i := (h.slots i).opening.witness.member.val w
+  root i := (h.slots i).guardianRoot.vals w
+  mask := h.secret.activeMask.val w
+  responses i := response (h.slots i).opening.witness w
+
+theorem tree_congr {a b : Nat → Words} (d k : Nat) (h : ∀ i, k ≤ i → i < k + 2^d → a i = b i) :
+    treeRoot a d k = treeRoot b d k := by
+  induction d generalizing k with
+  | zero => exact h k (by omega) (by simp)
+  | succ d ih =>
+    rw [treeRoot, treeRoot]
+    have ht := Nat.pow_succ 2 d
+    rw [ih k (fun i _ _ => h i (by omega) (by omega)),
+      ih (k + 2^d) (fun i _ _ => h i (by omega) (by omega))]
+
+theorem refines (h : Handles Release) (w : Trace) (hv : h.Valid schedule w) :
+    PanZk.Bushel.AnonymousGuardianRecovery.Valid (statement h w) (witness h w) := by
+  let p := (witness h w).toPolicy
+  have hs : h.secret.scope.vals w = p.scope := hv.scope
+  have hr : h.secret.lane.val w = walletLane p.scope (h.statement.claimLane.val w) :=
+    hv.round.trans (by rw [hs])
+  have ho : ∀ i < 8, Valid w (p.scope.getD 0 0#64) (p.scope.getD 1 0#64)
+      (h.secret.lane.val w) (h.slots i).opening := by
+    intro i hi
+    rw [← hs, ← scopeWord_val _ _ 0 (by decide), ← scopeWord_val _ _ 1 (by decide)]
+    exact (hv.slots i hi).opening
+  refine ⟨WVec.vals_length _ _, WVec.vals_length _ _, WVec.vals_length _ _, hv.bitmap, hv.gate, hv.distinct,
+    hv.policy.trans ?_, hv.charter, ?_⟩
+  · refine congrArg (computeGuardianPolicyRoot _ 8 _) (tree_congr 3 0 ?_)
+    intro i _ hi
+    have hslot := hv.slots i hi
+    have o := ho i hi
+    rw [hslot.leaf, o.header, Release.header, o.chainEq, o.epochEq]
+    rfl
+  · intro i hi
+    have o := ho i hi
+    refine ⟨WVec.vals_length _ _, WVec.vals_length _ _, o.member, rfl, WVec.vals_length _ _,
+      WVec.vals_length _ _, o.index, fun _ _ => WVec.vals_length _ _, ?_⟩
+    intro ha
+    refine ((hv.slots i hi).release ha).trans (o.root.trans ?_)
+    rw [Release.root, o.chainEq, o.epochEq, hr]
+    rfl
+
+#assert_std_axioms tree_congr refines
+
+end Guardian.Pqtr16
+
+/-- The public words of the actual emitted key, with a private witness for
+the same policy, gate, schedule and response relation used by Bushel. -/
 theorem pqtr16GuardianRecoveryCircuit_sound {pub : Words} {w : Trace}
     (hsat : pqtr16GuardianRecoveryCircuit.Sat pub w) :
-    let h := (SlabM.buildWith pqtr16GuardianRecoveryBody).1
-    pub = h.statement.words w ∧ h.Valid Guardian.Pqtr16.schedule w ∧
-      ∀ i < 8, h.statement.active w i = true →
-        (h.slots i).guardianRoot.vals w =
-          (h.slots i).opening.witness.root w (h.statement.claimLane.val w) := by
+    ∃ s v, pub = PanZk.Bushel.AnonymousGuardianRecovery.Statement.words s ∧
+      PanZk.Bushel.AnonymousGuardianRecovery.Valid s v := by
   obtain ⟨hpub, hv⟩ := SlabM.run_sound (recoveryBody_sound w Guardian.Pqtr16.schedule) hsat
-  refine ⟨hpub, hv, ?_⟩
-  intro i hi ha
-  have hs := hv.slots i hi
-  have ho : Guardian.Pqtr16.Valid w _ _ := hs.opening
-  exact (hs.release ha).trans ho.root
+  let h := (SlabM.buildWith pqtr16GuardianRecoveryBody).1
+  exact ⟨Guardian.Pqtr16.statement h w, Guardian.Pqtr16.witness h w, hpub, Guardian.Pqtr16.refines h w hv⟩
 
 #assert_std_axioms pqtr16GuardianRecoveryCircuit_sound
-#guard pqtr16GuardianRecoveryCircuit.pubIoWords == List.range 46
+
+open PanZk.Bushel.AnonymousGuardianRecovery (Statement Witness statement_inj)
+
+/-- For a statement supplied by the receiver, the private relation holds
+at that exact statement. Neither the digest split nor the lane is existential. -/
+theorem pqtr16_refines_statement (s : Statement) (hlen : s.policy.length = 7) {w : Trace}
+    (h : pqtr16GuardianRecoveryCircuit.Sat s.words w) :
+    ∃ v : Witness, PanZk.Bushel.AnonymousGuardianRecovery.Valid s v := by
+  obtain ⟨t, v, he, hv⟩ := pqtr16GuardianRecoveryCircuit_sound h
+  have ht : t.policy.length = 7 := by rw [hv.policy]; rfl
+  rw [statement_inj hlen ht he]
+  exact ⟨v, hv⟩
+
+#assert_std_axioms pqtr16_refines_statement
+
+#guard pqtr16GuardianRecoveryCircuit.pubIoWords == List.range 15
 
 
 /-! ## Concrete traces
@@ -1194,65 +1228,60 @@ def claimExample (bad : Bool) : Option Nat :=
     put h.canonHandleWords handle ++ put h.senderSalt salt ++ put h.notaryFactDigest fact ++
     (List.range 8).map fun i => (act + i, if i = 0 then 0x010101 else 0))
 
-def recoveryExample {α : Type} (body : SlabM (Handles α)) (policy : Words)
-    (outputs : Nat → Words × Words) (privateInputs : Nat → α → Inputs) : Option Nat :=
+/-- PyCryptodome vectors for distinct and repeated roots. The second
+case recomputes the entire tree and both public digests. -/
+def recoveryExample {α : Type} (body : SlabM (Handles α)) (duplicate : Bool)
+    (outputs : Words × Words) (root : Nat → Words) (advice : Nat → α → Inputs) : Option Nat :=
   let (h, c) := SlabM.buildWith body
-  let p := h.statement
-  failures c (put p.guardianPolicyRoot policy ++ [(p.gateSpec.idx, 3#64)] ++
-    put p.charterDigest [10,20,30,40] ++ [(p.claimLane.idx, 701#64), (p.activeMask.idx, 0x85#64)] ++
-    put h.charterSalt [30,31,32,33] ++ (List.range 8).flatMap fun i =>
-      let slot := h.slots i
-      let (root, nf) := outputs i
-      put (p.nf i) nf ++ put slot.guardianRoot root ++
-        put slot.leafSalt [BitVec.ofNat 64 (20+i),21,22,23] ++ privateInputs i slot.opening.witness)
-
-def directOutput : Nat → Words × Words
-  | 0 => ([0x1f0cecfacfbe5cf2,0x33504395d8b8c9b5,0x34d9f7d8c9cc3369,0x54a2e7d6ed0052b1],
-          [0x3ffe996facd08747,0x9751588e87742065,0xbd8f095ede211214,0xa16d9503d1fdb394])
-  | 2 => ([0xd4dbe39052b18985,0x4ae1487ae59df501,0x51fdecb4c2229a88,0x33623c551c944d9c],
-          [0x328e0092fcff401b,0x98d098b51771968e,0x034527d58d1389c0,0x6169cb374e740b38])
-  | 7 => ([0xfe05736b75bf668c,0x298513fe64f67d72,0x9bc47a21bd372b08,0x96e8e348050e2dc5],
-          [0xa10b0fc2d9c4ed09,0x3a54a4a5144b9ea6,0x92d2d9c394dbf6c4,0x09fa401c988ee0a4])
-  | _ => ([0,0,0,0], [0,0,0,0])
-
-/-- The duplicate uses slot 0's release, root and nullifier at slot 2 as well. -/
-def directExample (duplicate : Bool) : Option Nat :=
-  let policy : Words := if duplicate then
-    [0xc8aee9d4a7912849,0x412250825d77fc09,0xc34701f36278c40d,0x9a0cea7beed83e62,
-     0x12620bb5c81ea309,0x9125ee61ac633a7a,0x8229] else
-    [0xf90ca351c3fef4df,0xec4daa6213d0d4ea,0x68e4a8bbe81833e8,0x3ce2b4218155a8e5,
-     0x99285f78bc0310b7,0xd4143eea311b0bed,0xebb0]
   let source := fun i : Nat => if duplicate && i == 2 then 0 else i
-  recoveryExample anonGuardianRecoveryBody policy (fun i => directOutput (source i))
-    (fun i seed => put seed [BitVec.ofNat 64 (1 + source i),2,3,4])
+  failures c (put h.statement.guardianPolicyRoot outputs.1 ++ put h.statement.charterDigest outputs.2 ++
+    [(h.statement.claimLane.idx, 701), (h.secret.gateSpec.idx, 3), (h.secret.activeMask.idx, 0x85)] ++
+    put h.charterSalt [30,31,32,33] ++ put h.home [10,20,30,40,50,60,0x1234] ++
+    put h.address [5,6,7,8] ++ (List.range 8).flatMap fun i =>
+      let slot := h.slots i
+      put slot.guardianRoot (root (source i)) ++ put slot.leafSalt [BitVec.ofNat 64 (20+i),21,22,23] ++
+        advice (source i) slot.opening.witness)
 
-def pqtrOutput : Nat → Words × Words
-  | 0 => ([0x83d4903e4f803421,0x1c64fc5d9cbc0e25,0x16d08f7d099a8b76,0x23429d4a052bfd15],
-          [0x804534659f026ef4,0xe17e7d1dacf7cb78,0x6e68d8d72c6f5c65,0x07e6fa58c0bc0f69])
-  | 2 => ([0xbf4693b93e726ed3,0x80fd7b1b5208a0ba,0xda3f5c6afdad3757,0x61b16423ceef9ef2],
-          [0x19f5ade0994391b5,0x4998b257abf40b8e,0x7cdfa8f867f9fc5e,0x2d8adb906a5f79cf])
-  | 7 => ([0x4a3d91476bc53220,0xd6b1d6adc69c4cdc,0x4ca0b0bd6b9fbde4,0xbaa69264465ffd4a],
-          [0xdd0272145220b32e,0xb1979dfb6e6d268f,0x9020e73d5e797f02,0x5655dd9644fc25e5])
-  | _ => ([0,0,0,0], [0,0,0,0])
+def directRoot : Nat → Words
+  | 0 => [0x6f7f84df30642594,0x25cc010478e36f60,0x7fe69d4097321359,0x44eaf30aee56003d]
+  | 2 => [0x8afe403b4f326c15,0x2a8de969cfd69418,0x5a25378585d2431f,0x4fb26bc26f6ce3be]
+  | 7 => [0x246ca166f6915b91,0x9c1c321bd7c26c1f,0x9c44f91ccd34057d,0x32a07cb4f5cb33f3]
+  | i => [BitVec.ofNat 64 (1+i),0,0,0]
 
-/-- Vary one active path's index while keeping its actual siblings and claimed root.
-Lane 701 is independent of the sorted schedule index 13. -/
-def pqtrExample (wrongIndex : Bool) : Option Nat :=
-  recoveryExample pqtr16GuardianRecoveryBody
-    [0x3cd214853e8817fc,0xa9802fb47acaaee5,0xedc8704a1a5180c7,0xed5bd6b33bf8ba0b,
-     0xd7e36a31f7f166e6,0x5ea3143a48f8e1f0,0xb67f] pqtrOutput fun i r =>
-      [(r.member.idx, BitVec.ofNat 64 (100+i)), (r.chain.idx, 33), (r.epoch.idx, 44),
-       (r.index.idx, if wrongIndex && i == 0 then 12 else 13)] ++
+def directExample (duplicate : Bool) : Option Nat :=
+  let outputs : Words × Words := if duplicate then
+    ([0x5343afd820b71530,0xa54bb064e4e0bc57,0xc9cab48898d5083,0xe675c2fc278b01fd,0x1271a6092d0b4feb,0xa9a99b9e9fbbe9bb,0x828c],
+     [0x698168fff12f69a8,0x9ba715c4df11023a,0xbb7367c21a55c897,0x5aae71292ee55cba,0x35bf35b33e1b341b,0xde92ea7f017d26ff,0xcec1]) else
+    ([0xfec6ff32a524ceed,0xf4fd34c2ca448083,0xae0b4245dd9283bd,0x50a978da02c30aec,0x126634a4884b9564,0x462906d81efe89a2,0x1210],
+     [0x1790b00d2ae0f040,0xce951d4a37774f8,0xee0c3ecab9d6530b,0x9ac971cf8197a900,0x6a3af2c923c54d93,0x16157ae70fec473b,0xced3])
+  recoveryExample anonGuardianRecoveryBody duplicate outputs directRoot
+    (fun i v => put v [BitVec.ofNat 64 (1+i),2,3,4])
+
+def pqtrRoot : Nat → Words
+  | 0 => [0x6da3d57ee93a9368,0x5f3dfed7d654c5af,0xa96a11d5b0fbee74,0xb97e04e6a2a681cc]
+  | 2 => [0x9a1da11e9d921d94,0xa4479f4e026058bb,0xbdc7853d4732fbca,0xf170e51e8f2f4ab0]
+  | 7 => [0xa553d20c35b85e26,0xc66237c567ad6f87,0xb7d7b5e15b384901,0x83fb48131091bd1a]
+  | i => [BitVec.ofNat 64 (1+i),0,0,0]
+
+def pqtrExample (duplicate wrongIndex : Bool) : Option Nat :=
+  let outputs : Words × Words := if duplicate then
+    ([0xaf03760a8a7897b5,0x21aa38341b83d786,0x7d100f071f9182f1,0xc154ca44fe6fe8c1,0x6ae41a723a9d31da,0x6450707e0ee609bc,0x6c12],
+     [0xa575292e185b2891,0xc3f8de8ce3b1b55f,0x323aa28da2f0578f,0x4cbd5dc7222022a7,0x33e104a0ab7b14e8,0xaffedff9cb1ebbee,0xa09b]) else
+    ([0xb46838e7dc63e4d1,0x6f10d69e3d0cb7d5,0x14a5b2ed54650967,0x7ac0ce81bd898099,0xb2967ed9069a0622,0x80800843ffcdd799,0x9fd6],
+     [0xf46c67bb287e1c14,0x929fd98fc78db752,0x471f22c920bb1466,0x79c3374bfd2f893d,0x1331116fb9ff94df,0xc4a211f9bc90d937,0x75cc])
+  recoveryExample pqtr16GuardianRecoveryBody duplicate outputs pqtrRoot fun i r =>
+    [(r.member.idx, BitVec.ofNat 64 (100+i)), (r.index.idx, if wrongIndex && i == 0 then 12 else 13)] ++
       put r.seed [BitVec.ofNat 64 (1+i),2,3,4,5,6,7,8] ++ put r.keyHash [9,10,11,12] ++
       (List.range 4).flatMap fun j => put (r.siblings j) [BitVec.ofNat 64 (j+40),41,42,43]
 
-#guard claimExample false == some 0
-#guard claimExample true == some 1
 #guard directExample false == some 0
 #guard directExample true == some 1
-#guard pqtrExample false == some 0
-#guard (pqtrExample true).any (· > 0)
+#guard pqtrExample false false == some 0
+#guard pqtrExample true false == some 1
+#guard (pqtrExample false true).any (· > 0)
 
+#guard claimExample false == some 0
+#guard claimExample true == some 1
 end NamingExamples
 
 end Dreggference.ObliviousNaming

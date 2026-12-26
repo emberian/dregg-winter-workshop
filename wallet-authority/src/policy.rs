@@ -38,9 +38,8 @@ pub struct Charter {
     pub tick: u64,
     /// The guardians' schedules, who posts requests, the formula, and the timelock (`delay`).
     pub recovery: Recovery,
-    /// When set, the public guardian list must be empty and this gate decides recovery.
-    /// Posters and delay still come from `recovery`. Its unused public formula remains
-    /// part of the charter identity, so changing it also changes the nullifier scope.
+    /// Anonymous recovery publishes only a policy root. Posters and delay remain
+    /// public. Use the canonical empty formula so no policy shape is disclosed.
     pub anonymous_guardians: Option<AnonymousGuardianCharter>,
     /// Where an exit pays, one or more on each chain the wallet is on.
     pub haven: Vec<Party>,
@@ -72,6 +71,10 @@ impl Charter {
             if !r.guardians.is_empty() {
                 return Err(Refusal::Charter("anonymous recovery requires an empty public guardian list"));
             }
+            use panzk_zkvm::solana_squared::guarded_wallet::Formula;
+            if !matches!(&r.recovery, Formula::Threshold(1, terms) if terms.is_empty()) {
+                return Err(Refusal::Charter("anonymous recovery requires the empty public formula"));
+            }
             return policy.validate();
         }
         let checks = [
@@ -84,12 +87,25 @@ impl Charter {
 
     /// What the wallet goes by: all of the charter. Its signers sign this, so what they sign is for one account.
     pub fn digest(&self) -> Digest {
+        if let Some(policy) = &self.anonymous_guardians {
+            return policy.bind(&self.guardian_home(), &self.solana.unwrap_or_default());
+        }
         let mut w = Wire::default();
         w.raw(&self.ledger_key());
         w.option(self.solana.as_ref(), |w, a| {
             w.raw(a);
         });
         w.digest(b"wallet-authority.charter/v1")
+    }
+
+    /// Freeze the named wallet before requesting schedules. Solana assigns
+    /// the address from the ledger key and genesis commitment *after* enrollment.
+    /// Bind its presence here and its bytes in the final charter digest.
+    pub(crate) fn guardian_home(&self) -> Digest {
+        let mut home = self.clone();
+        home.anonymous_guardians = None;
+        home.solana = home.solana.map(|_| [0; 32]);
+        home.digest()
     }
 
     /// The key of the wallet's account on a ledger that checks its turns: all of the charter but the address there, which
@@ -108,8 +124,8 @@ impl Charter {
         w.u8(self.need_clocks).u64(self.tick).raw(&self.recovery.digest());
         w.list(&self.haven, |w, p| p.write(w));
         if let Some(policy) = &self.anonymous_guardians {
-            w.raw(&policy.digest());
-            return w.digest(b"wallet-authority.ledger-key-anonymous/v1");
+            w.raw(&policy.guardian_policy_root);
+            return w.digest(b"wallet-authority.ledger-key-anonymous/v2");
         }
         w.digest(b"wallet-authority.ledger-key/v1")
     }

@@ -2,8 +2,6 @@
 //! The state of a wallet, and the floor under what it holds: of each asset, what left in the last window and every
 //! allowance still live are together within a cap.
 
-use std::collections::BTreeSet;
-
 use crate::effect::{Asset, Party, SemanticEffect};
 use crate::policy::{AssetLimit, Charter, Keys, Limits};
 use crate::recovery::Seat;
@@ -109,8 +107,6 @@ pub struct State {
     pub log: Vec<Outflow>,
     pub grants: Vec<Grant>,
     pub seats: Vec<Seat>,
-    /// Anonymous guardian nullifiers, ordered by recovery request and then by tag.
-    pub spent_recovery_nullifiers: BTreeSet<(u64, [u8; 32])>,
     /// Vetoes used in this key epoch, by device.
     pub vetoed: Vec<u8>,
     pub exit: Option<QueuedExit>,
@@ -140,7 +136,6 @@ impl State {
             log: Vec::new(),
             grants: Vec::new(),
             seats: vec![Seat::default(); charter.recovery.posters.len()],
-            spent_recovery_nullifiers: BTreeSet::new(),
             exit: None,
             high_water: 0,
             turns: 0,
@@ -171,14 +166,6 @@ impl State {
             w.raw(&e.payloads).u64(e.ready);
         });
         w.u128(self.high_water).u64(self.turns).raw(&self.history);
-        // Retain the original commitment until the first anonymous opening.
-        if !self.spent_recovery_nullifiers.is_empty() {
-            w.u64(self.spent_recovery_nullifiers.len() as u64);
-            for (lane, tag) in &self.spent_recovery_nullifiers {
-                w.u64(*lane).raw(tag);
-            }
-            return w.digest(b"wallet-authority.state-anonymous/v1");
-        }
         w.digest(b"wallet-authority.state/v1")
     }
 

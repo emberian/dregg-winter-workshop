@@ -35,7 +35,8 @@ def main (args : List String) : IO Unit := do
   let seats := (List.range 8).flatMap fun i =>
     let s := g.slots i
     let r := s.opening.witness
-    s.leafSalt.indices ++ s.guardianRoot.indices ++ [r.member.idx, r.chain.idx, r.epoch.idx] ++
+    s.leafSalt.indices ++ s.guardianRoot.indices ++ [r.member.idx] ++
       r.seed.indices ++ r.keyHash.indices ++ [r.index.idx] ++
       (List.range 4).flatMap fun j => (r.siblings j).indices
-  emit out "pqtr16_guardian_recovery_v1" pqtr (some (g.charterSalt.indices ++ seats))
+  emit out "pqtr16_guardian_recovery_v1" pqtr (some ([g.secret.gateSpec.idx, g.secret.activeMask.idx] ++
+    g.home.indices ++ g.address.indices ++ g.charterSalt.indices ++ seats))

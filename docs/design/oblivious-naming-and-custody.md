@@ -143,28 +143,37 @@ pub enum RoutedCapSlot {
     ExternalChainVoucher { chain_id: u64, scheme_tag: u8, external_addr: [u8; 32], vk_digest: [u8; 32] },
     /// `/agent`: SovereignAgent Soonvar interfaced port + required Authmesh GrantScope / opsMask.
     AgentSoonPort { agent_home: [u8; 32], constraint_book_vk: [u8; 50], ops_mask: u64 },
-    /// `/guard`: 56-byte pqtr_sched::Commitment allowing friends to name this principal as an anonymous guardian!
+    /// `/guard`: published schedule for discovery. Anonymous enrollment uses a wallet-specific schedule.
     AnonymousGuardianSchedule { commitment_bytes: [u8; 56] },
     /// `/sub/<seg>`: SDSI mount delegating child namespace `@owner/sub/*` to an attenuated child root!
     SubDirectoryMount { segment: String, child_owner_root: [u8; 32], attenuated_ops_mask: u64 },
 }
 ```
 
-#### 2. Social-Graph-Free ZK Guardian Recovery in `wallet-authority` (`AnonymousGuardianRecovery`)
-*Intuition before formalism.* Storing `guardians: Vec<pqtr_sched::Commitment>` in a public smart-wallet charter exposes the owner's real-world trust circle on-chain, creating a permanent coercion map and correlating all wallets guarded by the same friends. Because a `pqtr_sched::Release` is just a `64 B` GGM seed authenticated by a `SHAKE256` Merkle path to a `56 B` `Commitment`, verifying $t$-of-$k$ (or any monotone `quorum::Gate` formula) guardian releases is a **pure hash + boolean-formula relation** (~12k SlabCircuit gates!). Hiding the `Commitment`s behind one salted 50-byte `guardian_policy_root` inside `Charter` keeps the guardian set **information-theoretically hidden before, during, and after recovery**.
+#### 2. Anonymous guardian recovery in `wallet-authority`
 
-- **Charter Representation**:
-  - `guardian_policy_root = H50("WA/GPROOT/v1" ‖ charter_salt ‖ encode_formula(recovery_gate) ‖ merkle_root(salted_guardian_leaves))`
-  - Each leaf $i$: `leaf_i = H50("WA/GLEAF/v1" ‖ leaf_salt_i ‖ u32_le(i) ‖ guardian_i_commitment_56B)`.
-- **Private Recovery Opening (`Turn::OpenAnonymousRecovery`)**:
-  1. Recovering owner resolves friends' `/guard` slots via `vPIR`, requests `242 B` `pqtr_sched::Release`s for `event(g_i, claim.lane)` out-of-band (or via `ScopedSecret` dead-drops), and proves in `SlabCircuit` (`Standard128` hiding mode):
-     - Membership of the responding leaves in `guardian_policy_root`;
-     - Valid `pqtr_sched::Release::verify(g_i, event(g_i, claim.lane))` for each responding bit `b_i = 1`;
-     - `recovery_gate.eval(b, elapsed) == true`;
-     - Request-scoped per-guardian nullifiers `nf_i = H32("WA/GNF/v1" ‖ charter_digest ‖ u64_le(claim.lane) ‖ g_i.root)` (preventing duplicate leaf replay while remaining 100% unlinkable across wallets and across recovery attempts!).
-  2. Preserves all proved `WalletAuthority.lean` safety & liveness invariants (`wallet_vault_safe`, `wallet_vault_live`, surviving-device bounded `vetoes` per `key_epoch`, and `pqtr_sched` `clock_event` timelock maturation!).
-- **Native `solana_squared` Execution**:
-  - `wallet-authority`'s `AuthorityBackend` is wired directly into `panzk_zkvm::solana_squared::evidence::Verifier` (`VkDesc::WalletAuthority` + compiled circuit key) so every named principal gets multi-device hot/standard/cold drawdown-capped custody on Solana² and external Solana/EVM chains out of the box!
+A recovery turn carries the poster seat and one PQTR16 proof. The receiver reads the charter and pending request from its own state. The verification key has exactly 15 public words, in order – the policy root (7), the final charter digest (7) and the claim lane (1). Each 50-byte digest uses six little-endian words and a final zero-extended two-byte word. The seat is also bound in the proof transcript.
+
+**Enrollment.** Start a fresh `Enrollment` for each named wallet. The charter has no public guardians and uses the constant closed formula `Threshold(1, [])`. Posters, delay and the presence of a Solana address are fixed before enrollment. Let `home` be the 50-byte digest of this charter with the anonymous policy absent and any Solana address set to zero. The actual address is assigned from the ledger key and genesis state after enrollment.
+
+The owner privately gives each guardian a schedule invitation. A general-purpose commitment published in `/guard` cannot stand in for a schedule issued for this wallet. The schedule is fixed before the policy root exists, so hashing the final charter digest into its own schedule would require a fixed point. The circuit instead checks both stages of the charter commitment.
+
+Use TurboSHAKE256 with domain byte `0x1f` and 50 output bytes for `H50`. All integers below are little-endian.
+
+```text
+scope  = H50("WA/GSCOPE/v2" || home || charter_salt32 || u64(gateSpec))
+leaf_i = H50("WA/GLEAF/v1" || leaf_salt_i32 || u32(i) || commitment_i56)
+node   = H50("WA/GNODE/v1" || left50 || right50)
+policy = H50("WA/GPROOT/v2" || charter_salt32 || u64(8) || u64(gateSpec) || tree_root50)
+assigned = H50("WA/GADDR/v2" || solana_address_or_zero32 || policy)
+charter_digest = H50("WA/GCHART/v2" || home || assigned)
+```
+
+For `pqtr_sched::Tag::round`, the first three words of `scope` give the chain, epoch and round mask. The round is the mask XOR the claim lane, with outcome zero. `GuardianSchedule::tags` provisions lanes 0 through 15. The sorted Merkle position can differ from the lane. Each guardian returns a 56-byte commitment containing the member (4), chain (8), epoch (8), count (4) and root (32). The prover needs the full private tree, including inactive slots. Keep this material available for recovery. The charter salt and eight leaf salts are independent OS-random draws.
+
+**Opening.** The low gate byte is the minimum number of responding slots. Each nonzero higher byte names a conjunction of required slots. If any are present, at least one must hold. The all-zero gate fails closed. The packer rejects formulas it cannot represent. One private bit per slot selects a response. The circuit checks eight pairwise distinct schedule roots, computes the full three-level policy tree and checks the private gate on that same mask. Each selected seed and key hash must open the committed PQTR leaf through a four-sibling Keccak-256 path. The extra PQTR seed-to-key fraud check runs at the prover.
+
+No per-guardian value is published. Hiding relies on the salted commitments and the zero-knowledge proof. Raw responses must stay private. The response domain identifies the enrollment, while the proof binds the final address and policy too. Never reuse a private enrollment for another account. The fixed schedule needs a provisioned lane for each request. A veto consumes a request, and a later post gets a fresh lane. Only an unopened pending claim can start its timelock.
 
 ---
 
