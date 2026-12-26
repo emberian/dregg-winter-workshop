@@ -266,6 +266,7 @@ fn what_has_ended_starts_again_beside_what_runs() {
     ended.iter().for_each(|p| n.of.kill(p).unwrap());
     let on_cluster = |dir: &Path| localnet_up(&LocalnetOptions { on_cluster: true, binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir) });
     on_cluster(&n.of.dir).unwrap();
+    ended.iter().for_each(|p| n.of.is("up", p));
     for (name, pid) in pids() {
         assert_eq!(pid != before[&name], ended.contains(&name.as_str()), "{name}: {:?}, then {pid:?}", before[&name]);
     }
@@ -494,6 +495,7 @@ fn what_is_bent_is_refused_and_only_who_signed_it_pays() {
         let m = json!({ "instance_hex": hex::encode(p.instance), "slot": p.slot, "seq": p.seq, "digest_hex": hex::encode(digest), "signature_hex": hex::encode(operator.sign(&p.to_bytes()).to_bytes()) });
         ask("POST", &format!("{}/watchtower/preconf", n.tower), Some(&m)).unwrap()
     };
+    n.of.say(Word::Conviction);
     promise([1; 32]);
     promise([2; 32]);
     until("the operator to be slashed", || (n.see().bonded == 0).then_some(()));

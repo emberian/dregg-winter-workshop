@@ -55,6 +55,7 @@ use solana_squared_node::book::{
 use solana_squared_node::cli::{GeneratedCluster, KeygenOptions, LocalnetHandle, LocalnetOptions, generate_cluster_configs, localnet_up};
 use solana_squared_node::config::{L1ExecutionKind, NetworkManifest, ProgramEntry, RoleConfig, load_ed25519_signing_key, load_secret_32};
 use solana_squared_node::l1::{L1Action, L1Adapter as _, L1Rpc as _, L1VaultSnapshot, SolanaRpcL1Client};
+use solana_squared_node::watch::{Watcher, Word};
 use solana_squared_node::wire::{
     BinReader, BinWriter, MempoolAction, PeerId, Sequencing, WireMsg, WsEvent, decode_availability, decode_ticket_key, decode_vote, encode_availability,
     encode_blind_batch, encode_blind_cert, encode_settled_step_batch, read_op_cert, write_claim_proof, write_sealed_order,
@@ -95,6 +96,8 @@ mod studio;
 mod seats;
 #[path = "multi_node/terms.rs"]
 mod terms;
+#[path = "multi_node/watched.rs"]
+mod watched;
 #[path = "multi_node/ledgers.rs"]
 mod ledgers;
 #[path = "multi_node/one_network.rs"]
@@ -184,9 +187,58 @@ fn ask(method: &str, url: &str, body: Option<&Value>) -> Result<Value, String> {
 
 // --- The network ---
 
-/// Its processes stop when this is dropped, by the numbers in their pid files.
-struct Net {
+/// The processes of a network, and who watches it from its start to its end ([`solana_squared_node::watch`]). It is told what a test does to a node.
+struct Held {
     of: LocalnetHandle,
+    watcher: Option<Watcher>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = LocalnetHandle;
+
+    fn deref(&self) -> &LocalnetHandle {
+        &self.of
+    }
+}
+
+impl Held {
+    fn new(of: LocalnetHandle) -> Held {
+        let nodes: Vec<_> = of.processes.iter().filter(|p| p.args[0] == "node").map(|p| (p.name.clone(), p.url.clone())).collect();
+        let watcher = Watcher::start(&of.manifest, &nodes, Duration::from_millis(200), None).unwrap();
+        Held { of, watcher: Some(watcher) }
+    }
+
+    fn say(&self, w: Word) {
+        self.watcher.iter().for_each(|x| x.say(&w));
+    }
+
+    /// What is no node of the ledger is not watched: a relay, the explorer, a faucet.
+    fn is(&self, word: &str, name: &str) {
+        if let Ok(w) = format!("{word} {name}").parse() {
+            self.say(w);
+        }
+    }
+
+    fn kill(&self, name: &str) -> Result<(), String> {
+        self.is("down", name);
+        self.of.kill(name)
+    }
+
+    fn stop(&self, name: &str) -> Result<(), String> {
+        self.is("down", name);
+        self.of.stop(name)
+    }
+
+    fn start(&self, name: &str) -> Result<(), String> {
+        self.of.start(name)?;
+        self.is("up", name);
+        Ok(())
+    }
+}
+
+/// Its processes stop when this is dropped, by the numbers in their pid files. A test fails then when something was not as it has to be at every moment, whatever it asked itself.
+struct Net {
+    of: Held,
     l1: SolanaRpcL1Client,
     gateway: String,
     sequencer: String,
@@ -202,7 +254,11 @@ struct Net {
 
 impl Drop for Net {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        let broken = self.of.watcher.take().map(Watcher::end).and_then(|r| {
+            println!("  watched: {}", r.seen);
+            r.result().err()
+        });
+        if std::thread::panicking() || broken.is_some() {
             for p in &self.of.processes {
                 let log = std::fs::read(self.of.dir.join("logs").join(format!("{}.log", p.name))).unwrap_or_default();
                 let log = String::from_utf8_lossy(&log);
@@ -212,6 +268,11 @@ impl Drop for Net {
         }
         if let Err(e) = self.of.down() {
             eprintln!("the network did not stop: {e}");
+        }
+        match broken {
+            Some(b) if std::thread::panicking() => eprintln!("and while the network ran:\n{b}"),
+            Some(b) => panic!("while the network ran:\n{b}"),
+            None => {}
         }
     }
 }
@@ -244,6 +305,8 @@ impl Net {
         let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
         let mut options = KeygenOptions { base_port: free_ports(), explorer: true, ..KeygenOptions::new(dir.path()) };
         change(&mut options);
+        // As `keygen` has it: the vault's window is no longer than its lease, and a proof takes a while.
+        options.lease_slots = options.lease_slots.max(solana_squared_node::cli::own_lease(&options.execution));
         let made = generate_cluster_configs(&options).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
             let c = RoleConfig::load(path).unwrap();
@@ -262,7 +325,7 @@ impl Net {
         let url = |s: &str| s.trim_end_matches('/').to_string();
         let (gateway, sequencer, tower) = (url(&m.light_client_url), url(&m.sequencer_url), url(&m.watchtower_urls[0]));
         let bearer = format!("Bearer {}", RoleConfig::load(of.dir.join("sequencer.toml")).unwrap().auth_token.expect("the nodes have a token"));
-        Net { gateway, sequencer, tower, l1, inst: chain.instance(), chain, bearer, salts: Cell::new(0), of, _dir: dir }
+        Net { gateway, sequencer, tower, l1, inst: chain.instance(), chain, bearer, salts: Cell::new(0), of: Held::new(of), _dir: dir }
     }
 
     fn m(&self) -> &NetworkManifest {
@@ -1110,6 +1173,7 @@ fn two_promises_cost_the_bond(n: &Net) {
     let _ = tell(said([2; 32], &user(200)));
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!((n.see().bonded, n.see().dregg_supply), (before.bonded, before.dregg_supply));
+    n.of.say(Word::Conviction);
     tell(said([2; 32], &operator)).unwrap();
     let after = until("the operator to be slashed", || Some(n.see()).filter(|s| s.bonded == 0));
     let (all, finders) = (before.bonded + before.unbonding, before.bonded.div_euclid(10));

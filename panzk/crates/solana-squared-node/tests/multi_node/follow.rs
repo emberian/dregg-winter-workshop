@@ -12,7 +12,9 @@ use super::*;
 
 /// What the front does with the batch of a number.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Lie {
+pub(super) enum Lie {
+    /// Another header, by one digit.
+    Header,
     /// The data has a digit changed.
     Data,
     /// It is another batch, with that one's own signatures.
@@ -22,13 +24,13 @@ enum Lie {
 }
 
 /// A front that passes questions on, but for a batch about which it lies.
-struct Front {
-    url: String,
+pub(super) struct Front {
+    pub(super) url: String,
     about: Arc<Mutex<Option<(u64, Lie)>>>,
 }
 
 impl Front {
-    fn of(gateway: &str) -> Front {
+    pub(super) fn of(gateway: &str) -> Front {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let f = Front { url: format!("http://{}", listener.local_addr().unwrap()), about: Arc::default() };
         let (gateway, about) = (gateway.to_string(), f.about.clone());
@@ -59,10 +61,11 @@ impl Front {
         };
         let mut status = status;
         match lie {
-            Some((_, Lie::Data)) => {
-                let data = v["ok"]["data_hex"].as_str().unwrap();
+            Some((_, l @ (Lie::Data | Lie::Header))) => {
+                let of = if l == Lie::Data { "data_hex" } else { "header_hex" };
+                let data = v["ok"][of].as_str().unwrap();
                 let (at, was) = (data.len() / 2, data.as_bytes()[data.len() / 2]);
-                v["ok"]["data_hex"] = json!(format!("{}{}{}", &data[..at], if was == b'0' { '1' } else { '0' }, &data[at + 1..]));
+                v["ok"][of] = json!(format!("{}{}{}", &data[..at], if was == b'0' { '1' } else { '0' }, &data[at + 1..]));
             }
             Some((_, Lie::None)) => (status, v) = (400, json!({ "error": "no such batch here" })),
             _ => {}
@@ -71,7 +74,7 @@ impl Front {
         write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
 
-    fn lies(&self, about: Option<(u64, Lie)>) {
+    pub(super) fn lies(&self, about: Option<(u64, Lie)>) {
         *self.about.lock().unwrap() = about;
     }
 }
