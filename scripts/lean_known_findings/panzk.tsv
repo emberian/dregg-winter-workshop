@@ -195,9 +195,6 @@ premise never established	PanZk.ZkLean.SemVmBookSound.RowZetaLet	run: the let ze
 premise never established	PanZk.ZkLean.SemVmBookSound.StepEntryCert	run: R_7's certification of step entry k
 premise never established	PanZk.ZkLean.SemVmBookSound.TypesLeft	run: decidable relation of two fact records
 premise never established	PanZk.ZkLean.SubstRow.Denotes	run: the substitution row's three outputs decode and instantiate
-premise never established	PanZk.Zkvm.AccountHomes.Comes	meant: the layers' birth rule: a moving program's account below the first layer came down
-premise never established	PanZk.Zkvm.AccountHomes.Example.Init	meant: a fixture program that makes one thing once
-premise never established	PanZk.Zkvm.AccountHomes.Moves	run: a world step that is no run or birth: an account on its way or a death
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
 premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear
 premise never established	PanZk.Zkvm.BoundedMessages.Clash	run
