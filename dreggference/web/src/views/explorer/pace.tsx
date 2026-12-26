@@ -12,15 +12,25 @@ export function ticks(most: number): number[] {
   return Array.from({ length: Math.ceil(most / by) + 1 }, (_, i) => i * by);
 }
 
+/** Use the same timed, settled batches on the overview and on the full plot. */
+export function settlementSeries(h: Home | undefined, limit = 50) {
+  return (h?.newest ?? []).map(r => ({ r, ms: took(r, h!.slot_ms) }))
+    .filter((x): x is { r: Row; ms: number } => x.ms !== undefined).slice(0, limit).reverse();
+}
+
+export function medianMs(bars: readonly { ms: number }[]) {
+  const l = bars.map(b => b.ms).sort((a, b) => a - b), i = Math.floor(l.length / 2);
+  return l.length % 2 ? l[i] : l.length ? (l[i - 1]! + l[i]!) / 2 : undefined;
+}
+
 export function Glance(p: { chain: Chain; of: Home; settled: number }) {
-  const h = () => p.of, bars = createMemo(() => h().newest.map(r => ({ r, ms: took(r, h().slot_ms) })).filter((x): x is { r: Row; ms: number } => x.ms !== undefined).slice(0, matchMedia("(max-width: 760px)").matches ? 30 : 50).reverse());
-  const middle = () => { const l = bars().map(b => b.ms).sort((a, b) => a - b); const i = Math.floor(l.length / 2); return l.length % 2 ? l[i] : l.length ? (l[i - 1]! + l[i]!) / 2 : undefined; };
+  const h = () => p.of, bars = createMemo(() => settlementSeries(h(), matchMedia("(max-width: 760px)").matches ? 30 : 50));
   const axis = () => ticks(Math.max(1, ...bars().map(b => b.ms / 1000))), top = () => axis().at(-1)!;
   const [at, setAt] = createSignal<number>();
   const caption = createMemo(() => {
     const index = at(), selected = index === undefined ? undefined : bars()[index];
     if (selected) return `Batch ${count(selected.r.seq)} took ${lasts(selected.ms)}. ${did(selected.r, p.chain.network()?.oneTime !== false)}`;
-    const ms = middle();
+    const ms = medianMs(bars());
     return ms === undefined ? "" : `Median ${lasts(ms)} across ${bars().length} batches`;
   });
   const tick = (el: HTMLElement, t: number) => createEffect(() => { el.style.bottom = `${t / top() * 100}%`; });

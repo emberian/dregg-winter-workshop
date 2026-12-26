@@ -543,3 +543,63 @@ export function Code2D(p: { text: string; what: string }) {
     </svg>
   );
 }
+
+/** Related readings share a surface. Each child owns its link and updates in place. */
+export function MetricStrip(p: { label: string; children: JSX.Element }) {
+  return <dl class="metric-strip" aria-label={p.label}>{p.children}</dl>;
+}
+
+export function Metric(p: { label: string; value: JSX.Element; note?: JSX.Element }) {
+  return <div><dt>{p.label}</dt><dd>{p.value}</dd>
+    <Show when={p.note != null}><dd class="metric-note">{p.note}</dd></Show>
+  </div>;
+}
+
+/** Compare quantities in the same units. A missing or zero limit has no proportion. */
+export function DepthBar(p: { label: string; value: bigint; limit: bigint; reading: string }) {
+  const fill = () => p.limit > 0n ? Number(p.value * 10000n / p.limit) / 10000 : 0;
+  return <div class="depth-bar">
+    <Show when={p.limit > 0n} fallback={<span>{p.label} {p.reading}</span>}>
+      <Meter label={p.label} reading={p.reading} fill={fill()} tone={p.value > p.limit ? "bad" : "ok"} />
+    </Show>
+  </div>;
+}
+
+/** Equally spaced samples, oldest first. Keep zero on the scale for duration series. */
+export function SparklineSvg(p: { label: string; values: readonly number[] }) {
+  const points = createMemo(() => {
+    const values = p.values;
+    if (values.length < 2 || !values.every(n => Number.isFinite(n) && n >= 0)) return;
+    const max = Math.max(...values) || 1;
+    return values.map((v, i) => (i * 120 / (values.length - 1)) + "," + (26 - v * 24 / max)).join(" ");
+  });
+  return <Show when={points()}>{line =>
+    <svg class="sparkline" viewBox="0 0 120 28" preserveAspectRatio="none" role="img" aria-label={p.label}>
+      <title>{p.label}</title>
+      <polygon points={"0,28 " + line() + " 120,28"} fill="currentColor" fill-opacity=".12" />
+      <polyline points={line()} stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke" fill="none" />
+    </svg>
+  }</Show>;
+}
+
+export function StageStepper(p: { label: string; stages: readonly { name: string; done: boolean; detail: JSX.Element }[] }) {
+  return <ol class="stage-stepper" aria-label={p.label}>
+    <For each={p.stages}>{step => <li data-done={step.done}>
+      <strong><span aria-hidden="true">{step.done ? "✓" : "○"}</span> {step.name}</strong>
+      <small>{step.detail}</small>
+    </li>}</For>
+  </ol>;
+}
+
+/** Read-only reproduction is always available separately from any signed action. */
+export function ProvenanceFooter(p: { paths: readonly string[]; children: JSX.Element; action?: JSX.Element }) {
+  const read = () => p.paths.map(path => 'curl -fsS "$NODE' + path + '"').join("\n");
+  return <section class="provenance" aria-label="Evidence and commands">
+    <details class="chapter"><summary>What is proved</summary>{p.children}</details>
+    <details class="chapter"><summary>Read via API</summary>
+      <p class="note">Set <code>NODE</code> to your node URL. <a href="#/docs/http-api">Node API reference</a></p>
+      <div class="snippet"><pre>{read()}</pre><CopyButton text={read()} name="Copy read commands" /></div>
+    </details>
+    {p.action}
+  </section>;
+}
