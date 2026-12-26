@@ -1,4 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Bushel.Soonvar
+import Dsig.Compiler.FutamuraWordMembrane
 import PanZk.ToolCall.Episode
 import PanZk.Zkvm.SolanaSquaredShown
 import PanZk.Zkvm.SovereignSpend
@@ -46,6 +48,27 @@ namespace PanZk.Zkvm.SolanaSquared.Sovereign
 
 set_option autoImplicit false
 
+/-- Per-asset reserve floor and epoch cap for non-native `DeltaVec` sub-assets (`asset ≠ native`). -/
+structure AssetCap where
+  asset : Asset
+  reserve : Nat
+  epochCap : Nat
+  deriving DecidableEq, Repr
+
+/-- Per-asset free treasury balance and current-epoch spend for non-native `DeltaVec` sub-assets. -/
+structure AssetVault where
+  asset : Asset
+  treasury : Nat
+  spent : Nat
+  deriving DecidableEq, Repr
+
+/-- A non-native multi-asset `DeltaVec` payment waiting to be collected or lapsed. -/
+structure AssetDue where
+  to : Key
+  deltas : List (Asset × Nat)
+  last : Nat
+  deriving DecidableEq, Repr
+
 /-- What an agent is for good: the account's key is the digest of this. -/
 structure Terms where
   /-- The least fee of a letter. -/
@@ -65,7 +88,105 @@ structure Terms where
   lapse : Nat
   /-- Slots from an episode's cut until the mind that it chose can be put in. -/
   delay : Nat
+  /-- Non-native `DeltaVec` sub-asset reserve floors and epoch caps (`asset ≠ native`). -/
+  assetCaps : List AssetCap := []
+  /-- Admitted `1st Futamura` residual `SLBC` membrane VKs (`SoonPortHeader.constraintBookVk`). -/
+  soonVks : List Digest := []
   deriving DecidableEq, Repr
+
+/-- Look up `(epochCap, reserve)` for asset `a` (`(0, 0)` when `a ≠ native` is unconfigured, refusing spends). -/
+def Terms.boundsAt (T : Terms) (a : Asset) : Nat × Nat :=
+  if a = native then (T.epochCap, T.reserve)
+  else match T.assetCaps.find? (·.asset == a) with
+    | some c => (c.epochCap, c.reserve)
+    | none => (0, 0)
+
+def Terms.epochCapAt (T : Terms) (a : Asset) : Nat := (T.boundsAt a).1
+def Terms.reserveAt (T : Terms) (a : Asset) : Nat := (T.boundsAt a).2
+
+private def le8Bytes (n : Nat) : List UInt8 :=
+  (List.range 8).map fun i => UInt8.ofNat ((n / 256 ^ i) % 256)
+
+private def numBytes : List UInt8 → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 256 * numBytes bs
+
+private def frameBytes (b : List UInt8) : List UInt8 :=
+  le8Bytes b.length ++ b
+
+/-- Canonical Mosaic VK digest (`TurboSHAKE256("SSQMOSVK1" || mosaicSubcubeDesc || gbfStructureRoot)`),
+matching `digest50 "SSQMOSVK1" [mosaicSubcubeDesc, gbfStructureRoot]`. -/
+def mosaicVkDigest (mosaicSubcubeDesc gbfStructureRoot : List UInt8) : Digest :=
+  let pre := frameBytes "SSQMOSVK1".toUTF8.data.toList ++
+    frameBytes mosaicSubcubeDesc ++ frameBytes gbfStructureRoot
+  BitVec.ofNat 400 (numBytes (Dsig.Emit.turboShake256List pre 0x1f 50))
+
+private def encodeMembraneExprBytes : Dsig.Compiler.FutamuraWordMembrane.MembraneExpr → List UInt8
+  | .pubStatic i => le8Bytes 0 ++ le8Bytes i
+  | .hiddenState i => le8Bytes 1 ++ le8Bytes i
+  | .hole i => le8Bytes 2 ++ le8Bytes i
+  | .const64 v => le8Bytes 3 ++ le8Bytes v.toNat
+  | .binOp op a b =>
+    let tag := match op with
+      | .add64 => 10 | .sub64 => 11 | .mul64 => 12 | .and64 => 13
+      | .or64 => 14 | .xor64 => 15 | .ltu64 => 16 | .eq64 => 17
+    le8Bytes tag ++ encodeMembraneExprBytes a ++ encodeMembraneExprBytes b
+  | .shiftOp op a k =>
+    let tag := match op with | .shl64 => 20 | .lsr64 => 21
+    le8Bytes tag ++ le8Bytes k ++ encodeMembraneExprBytes a
+  | .gamma c t f =>
+    le8Bytes 30 ++ encodeMembraneExprBytes c ++ encodeMembraneExprBytes t ++ encodeMembraneExprBytes f
+  | .lutLookup tid i =>
+    le8Bytes 40 ++ le8Bytes tid ++ encodeMembraneExprBytes i
+
+private def tablesBytes (tables : List (List Dsig.Compiler.WRegion.Word64)) : List UInt8 :=
+  le8Bytes tables.length ++ tables.flatMap fun t => le8Bytes t.length ++ t.flatMap fun w => le8Bytes w.toNat
+
+/-- Canonical `"SSQMOSVK1"` VK digest of a `1st Futamura` specialized `ResidualCircuitVk` and the lookup tables it was
+specialized against. The tables are in the structure root: the outputs of a key read them (`lutLookup`), so the same
+outputs over other tables are another key. -/
+def residualMosaicVkDigest (tables : List (List Dsig.Compiler.WRegion.Word64))
+    (vk : Dsig.Compiler.FutamuraWordMembrane.ResidualCircuitVk) : Digest :=
+  let subcubeDesc := [vk.numHiddenState, vk.numHoles, vk.gateCount, vk.lutCount].flatMap le8Bytes
+  let gbfRoot := tablesBytes tables ++ le8Bytes vk.residualOutputs.length ++
+    vk.residualOutputs.flatMap encodeMembraneExprBytes
+  mosaicVkDigest subcubeDesc gbfRoot
+
+/-- Gate a `SoonPortHeader` against a list of `1st Futamura` residual `SLBC` membrane VKs under `"SSQMOSVK1"`: its
+constraint book is the digest of one of them. An agent whose `Terms.soonVks` are these digests admits a `soon` act
+exactly when this holds (`admits_soon_eq_gate`). -/
+def futamuraSoonGate (tables : List (List Dsig.Compiler.WRegion.Word64))
+    (vks : List Dsig.Compiler.FutamuraWordMembrane.ResidualCircuitVk)
+    (hdr : PanZk.Bushel.Soonvar.SoonPortHeader) : Bool :=
+  (vks.map (residualMosaicVkDigest tables)).contains hdr.constraintBookVk
+
+/-- By `FutamuraWordMembrane.residualVk_two_owners`, pinning one owner's residual `SLBC` VK in
+`Terms.soonVks` (or `futamuraSoonGate`) admits `SoonPortHeader` promises for any second owner's
+private state under the same public policy specialization without leaking hidden owner words, while
+evaluating to that second owner's true policy outputs. -/
+theorem futamuraSoonGate_two_owners
+    (H : List UInt8 → Dsig.Digest50)
+    (tables : List (List Dsig.Compiler.WRegion.Word64))
+    (spec : Dsig.Compiler.FutamuraWordMembrane.BushelMembraneSpec)
+    (pub owner₁ owner₂ holes : List Dsig.Compiler.WRegion.Word64)
+    (salt₁ salt₂ : Vector Dsig.Compiler.WRegion.Word64 4)
+    (vks : List Dsig.Compiler.FutamuraWordMembrane.ResidualCircuitVk)
+    (hdr : PanZk.Bushel.Soonvar.SoonPortHeader)
+    (hMem : (Dsig.Compiler.FutamuraWordMembrane.captureBushelMembrane H tables spec pub owner₁ salt₁).vkResidual ∈ vks)
+    (hHdr : hdr.constraintBookVk =
+      residualMosaicVkDigest tables (Dsig.Compiler.FutamuraWordMembrane.captureBushelMembrane H tables spec pub owner₂ salt₂).vkResidual) :
+    futamuraSoonGate tables vks hdr = true ∧
+    Dsig.Compiler.FutamuraWordMembrane.evalMembraneOutputs tables [] owner₂ holes
+      (Dsig.Compiler.FutamuraWordMembrane.captureBushelMembrane H tables spec pub owner₁ salt₁).vkResidual.residualOutputs =
+      Dsig.Compiler.FutamuraWordMembrane.evalMembraneOutputs tables pub owner₂ holes spec.outputs := by
+  have hVkEq :
+      (Dsig.Compiler.FutamuraWordMembrane.captureBushelMembrane H tables spec pub owner₁ salt₁).vkResidual =
+      (Dsig.Compiler.FutamuraWordMembrane.captureBushelMembrane H tables spec pub owner₂ salt₂).vkResidual := rfl
+  have hTwo := (Dsig.Compiler.FutamuraWordMembrane.residualVk_two_owners tables spec pub owner₁ owner₂ holes).1.2
+  refine ⟨?_, hTwo⟩
+  unfold futamuraSoonGate
+  rw [List.contains_iff_mem]
+  exact List.mem_map.2 ⟨_, hMem, by rw [hVkEq, hHdr]⟩
 
 /-- A mind: one that every receiver runs, or the key of a brain, whose thoughts are shown with a proof. -/
 inductive Mind (R : Type) where
@@ -90,10 +211,12 @@ inductive Act where
   | wake (after : Nat)
   /-- Take the mind with this digest. -/
   | become (mind : Digest)
-  /-- A call of the tool plan's intent of this number (`PanZk.ToolCall.ToolPlan`). -/
-  | tool (intent : Nat)
+  /-- A `Soonvar` promise header gated by `Terms.soonVks` (`FutamuraWordMembrane` residual `SLBC` VK). -/
+  | soon (hdr : PanZk.Bushel.Soonvar.SoonPortHeader)
   /-- Lamports for whoever shows a receipt of the call `request`. -/
   | ask (request : Digest) (n : Nat)
+  /-- Multi-asset `DeltaVec` payment of non-native sub-assets (`asset ≠ native`). -/
+  | payVec (to : Key) (deltas : List (Asset × Nat))
   deriving DecidableEq, Repr
 
 /-- What comes of thinking: the memory after, and the acts. -/
@@ -150,6 +273,10 @@ structure Cut where
   reward : Nat
   budget : Nat
   places : Nat
+  /-- Frozen non-native asset spend meters, budgets, and remaining `AssetDue` places at the cut. -/
+  assetSpent : List (Asset × Nat) := []
+  assetBudgets : List (Asset × Nat) := []
+  assetPlaces : Nat := 0
   deriving DecidableEq, Repr
 
 variable {M : Type}
@@ -169,7 +296,58 @@ structure Agent (M : Type) where
   dues : List Due := []
   /-- The mind it chose, and from which slot on it can be put in. -/
   next : Option (Digest × Nat) := none
+  /-- Non-native `DeltaVec` sub-asset vaults and pending `AssetDue`s. -/
+  assetVaults : List AssetVault := []
+  assetDues : List AssetDue := []
   deriving DecidableEq, Repr
+
+/-- Non-native sub-asset helpers on association lists and `Agent`. -/
+def assocGet (xs : List (Asset × Nat)) (a : Asset) : Nat :=
+  match xs.find? (·.1 == a) with
+  | some (_, v) => v
+  | none => 0
+
+def assocSet (xs : List (Asset × Nat)) (a : Asset) (v : Nat) : List (Asset × Nat) :=
+  match xs with
+  | [] => [(a, v)]
+  | (k, old) :: rest => if k == a then (a, v) :: rest else (k, old) :: assocSet rest a v
+
+def vaultGet (vs : List AssetVault) (a : Asset) : Nat × Nat :=
+  match vs.find? (·.asset == a) with
+  | some v => (v.treasury, v.spent)
+  | none => (0, 0)
+
+def vaultSet (vs : List AssetVault) (a : Asset) (tr sp : Nat) : List AssetVault :=
+  match vs with
+  | [] => [⟨a, tr, sp⟩]
+  | v :: rest => if v.asset == a then ⟨a, tr, sp⟩ :: rest else v :: vaultSet rest a tr sp
+
+def deltaSumAt (deltas : List (Asset × Nat)) (a : Asset) : Nat :=
+  ((deltas.filter (·.1 == a)).map (·.2)).sum
+
+def assetOwedAt (dues : List AssetDue) (a : Asset) : Nat :=
+  (dues.map fun d => deltaSumAt d.deltas a).sum
+
+def Agent.treasuryAt (s : Agent M) (a : Asset) : Nat :=
+  if a = native then s.treasury else (vaultGet s.assetVaults a).1
+
+def Agent.spentAt (s : Agent M) (a : Asset) : Nat :=
+  if a = native then s.spent else (vaultGet s.assetVaults a).2
+
+def resetVaultEpoch (sameEpoch : Bool) (vs : List AssetVault) : List AssetVault :=
+  if sameEpoch then vs else vs.map fun v => { v with spent := 0 }
+
+def fundVaults : List AssetVault → List (Asset × Nat) → List AssetVault
+  | vs, [] => vs
+  | vs, (a, n) :: rest =>
+    let (tr, sp) := vaultGet vs a
+    fundVaults (vaultSet vs a (tr + n) sp) rest
+
+def debitVaults : List AssetVault → List (Asset × Nat) → List AssetVault
+  | vs, [] => vs
+  | vs, (a, n) :: rest =>
+    let (tr, sp) := vaultGet vs a
+    debitVaults (vaultSet vs a (tr - n) (sp + n)) rest
 
 /-- What an episode is asked: its seed is of all of this. -/
 structure Prompt (M : Type) where
@@ -215,42 +393,87 @@ inductive Move (M : Type) where
   | fulfil (keeper : Key) (receipt : List UInt8)
   | lapse (i : Nat)
   | adopt (m : Mind M)
+  /-- Fund non-native multi-asset `DeltaVec` balances (`a ≠ native`), of assets that the terms name: no other is ever spent, and an agent has a vault for each of those
+  and no more. -/
+  | fundVec (deltas : List (Asset × Nat))
+  /-- Collect or lapse a non-native multi-asset `AssetDue`. -/
+  | collectAsset (i : Nat)
+  | lapseAsset (i : Nat)
 
 /-! ## The meter -/
+
+/-- Transactional per-asset `SpendOk` fold over a multi-asset `DeltaVec` outflow `deltas`. -/
+def trySpendAssetDeltas (T : Terms) :
+    List (Asset × Nat) → List (Asset × Nat) → List (Asset × Nat) →
+      Option (List (Asset × Nat) × List (Asset × Nat))
+  | sp, bg, [] => some (sp, bg)
+  | sp, bg, (a, n) :: rest =>
+    let (cap, res) := T.boundsAt a
+    let sA := assocGet sp a
+    let bA := assocGet bg a
+    if a != native && decide (0 < n ∧ SpendOk sA n cap bA res) then
+      trySpendAssetDeltas T (assocSet sp a (sA + n)) (assocSet bg a (bA - n)) rest
+    else none
 
 /-- What is left of an episode's means. -/
 structure Purse where
   spent : Nat
   budget : Nat
   places : Nat
+  assetSpent : List (Asset × Nat) := []
+  assetBudget : List (Asset × Nat) := []
+  assetPlaces : Nat := 0
 
 def Act.cost : Act → Option Nat
   | .pay _ n | .send _ n | .write _ _ n | .ask _ n => some n
-  | .wake _ | .become _ | .tool _ => none
+  | .wake _ | .become _ | .soon _ | .payVec _ _ => none
 
 def Purse.admits (T : Terms) (p : Purse) (a : Act) : Bool :=
-  match a.cost with
-  | none => true
-  | some n => decide (0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places)
+  match a with
+  | .soon hdr => T.soonVks.contains hdr.constraintBookVk
+  | .payVec _ deltas =>
+    !deltas.isEmpty && decide (0 < p.assetPlaces) &&
+      (trySpendAssetDeltas T p.assetSpent p.assetBudget deltas).isSome
+  | _ =>
+    match a.cost with
+    | none => true
+    | some n => decide (0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places)
 
-def Purse.after (p : Purse) (a : Act) : Purse :=
-  match a.cost with
-  | none => p
-  | some n => ⟨p.spent + n, p.budget - n, p.places - 1⟩
+def Purse.after (T : Terms) (p : Purse) (a : Act) : Purse :=
+  match a with
+  | .payVec _ deltas =>
+    match trySpendAssetDeltas T p.assetSpent p.assetBudget deltas with
+    | some (sp', bg') =>
+      { p with assetSpent := sp', assetBudget := bg', assetPlaces := p.assetPlaces - 1 }
+    | none => p
+  | _ =>
+    match a.cost with
+    | none => p
+    | some n => { p with spent := p.spent + n, budget := p.budget - n, places := p.places - 1 }
 
 /-- The acts that are done, in order. One that is not admitted spends nothing, and the next sees the same purse. -/
 def admitted (T : Terms) : Purse → List Act → List Act
   | _, [] => []
-  | p, a :: as => if p.admits T a then a :: admitted T (p.after a) as else admitted T p as
+  | p, a :: as => if p.admits T a then a :: admitted T (p.after T a) as else admitted T p as
 
 def paid (as : List Act) : Nat := (as.map fun a => a.cost.getD 0).sum
+
+def paidAssets (as : List Act) : List (Asset × Nat) :=
+  as.flatMap fun
+    | .payVec _ ds => ds
+    | _ => []
+
+def assetDuesOf (last : Nat) (as : List Act) : List AssetDue :=
+  as.filterMap fun
+    | .payVec to ds => some ⟨to, ds, last⟩
+    | _ => none
 
 def dueOf (last : Nat) (ask : Ask) : Act → Option Due
   | .pay to n => some ⟨to, n, .here, last⟩
   | .send to n => some ⟨to, n, .above, last⟩
   | .write to ws n => some ⟨to, n, .letter ws, last⟩
   | .ask request n => some ⟨request, n, .call ask, last⟩
-  | .wake _ | .become _ | .tool _ => none
+  | .wake _ | .become _ | .soon _ | .payVec _ _ => none
 
 /-- The payments of an episode's acts, the first of which has the place `k`. -/
 def duesOf (last episode : Nat) : Nat → List Act → List Due
@@ -287,8 +510,11 @@ structure Outcome where
   memory : List Nat
   acts : List Act
 
+def Purse.ofPrompt (p : Prompt M) : Purse :=
+  ⟨p.spent, p.cut.budget, p.cut.places, p.cut.assetSpent, p.cut.assetBudgets, p.cut.assetPlaces⟩
+
 def outcome (T : Terms) (p : Prompt M) (t : Thought) : Outcome :=
-  ⟨t.memory.take T.words, admitted T ⟨p.spent, p.cut.budget, p.cut.places⟩ t.acts⟩
+  ⟨t.memory.take T.words, admitted T (Purse.ofPrompt p) t.acts⟩
 
 def Outcome.wakes (o : Outcome) (c : Cut) : Option Nat :=
   (o.acts.filterMap fun | .wake k => some (c.slot + min k horizon) | _ => none).getLast?
@@ -296,13 +522,19 @@ def Outcome.wakes (o : Outcome) (c : Cut) : Option Nat :=
 def Outcome.becomes (o : Outcome) : Option Digest :=
   (o.acts.filterMap fun | .become d => some d | _ => none).getLast?
 
+/-- Admitted `SoonPortHeader` promises emitted by an episode. -/
+def Outcome.soons (o : Outcome) : List PanZk.Bushel.Soonvar.SoonPortHeader :=
+  o.acts.filterMap fun | .soon hdr => some hdr | _ => none
+
 /-- The agent after the episode of the cut `c` with this outcome. -/
 def Agent.finish (T : Terms) (s : Agent M) (c : Cut) (o : Outcome) : Agent M :=
   { s with
     memory := o.memory, episode := s.episode + 1, cut := none, treasury := s.treasury - paid o.acts, spent := s.spent + paid o.acts
     wakeAt := (o.wakes c).orElse fun _ => if c.woke then none else s.wakeAt
     dues := s.dues ++ duesOf (c.slot + T.lapse) s.episode 0 o.acts
-    next := (o.becomes.map (·, c.slot + T.delay)).orElse fun _ => s.next }
+    next := (o.becomes.map (·, c.slot + T.delay)).orElse fun _ => s.next
+    assetVaults := debitVaults s.assetVaults (paidAssets o.acts)
+    assetDues := s.assetDues ++ assetDuesOf (c.slot + T.lapse) o.acts }
 
 def Agent.due (s : Agent M) (slot : Nat) : Bool := (s.wakeAt.map fun w => decide (w ≤ slot)).getD false
 
@@ -311,12 +543,17 @@ def Agent.used (T : Terms) (s : Agent M) (slot : Nat) : Nat := if slot / T.epoch
 
 def Agent.cutOff (T : Terms) (s : Agent M) (slot : Nat) : Option (Agent M) :=
   let places := T.room - s.dues.length
+  let aPlaces := T.room - s.assetDues.length
+  let vaults := resetVaultEpoch (slot / T.epochSlots == s.epoch) s.assetVaults
+  let aSpent := vaults.map fun v => (v.asset, v.spent)
+  let aBudgets := vaults.map fun v => (v.asset, v.treasury)
   if s.cut.isSome then none
   else if s.inbox ≠ [] then
-    some { s with inbox := [], epoch := slot / T.epochSlots, spent := s.used T slot, cut := some ⟨slot, s.inbox, s.due slot, fees s.inbox, s.treasury, places⟩ }
+    some { s with inbox := [], epoch := slot / T.epochSlots, spent := s.used T slot, assetVaults := vaults,
+                  cut := some ⟨slot, s.inbox, s.due slot, fees s.inbox, s.treasury, places, aSpent, aBudgets, aPlaces⟩ }
   else if s.due slot = true ∧ 0 < T.bounty ∧ SpendOk (s.used T slot) T.bounty T.epochCap s.treasury T.reserve then
-    some { s with treasury := s.treasury - T.bounty, epoch := slot / T.epochSlots, spent := s.used T slot + T.bounty,
-                  cut := some ⟨slot, [], true, T.bounty, s.treasury - T.bounty, places⟩ }
+    some { s with treasury := s.treasury - T.bounty, epoch := slot / T.epochSlots, spent := s.used T slot + T.bounty, assetVaults := vaults,
+                  cut := some ⟨slot, [], true, T.bounty, s.treasury - T.bounty, places, aSpent, aBudgets, aPlaces⟩ }
   else none
 
 /-- Whether an episode of the cut `c` can still be made: one that needs a proof, for `Terms.lapse` slots. -/
@@ -358,8 +595,19 @@ def step (H : Host M) (T : Terms) (slot : Nat) (s : Agent M) : Move M → Option
     match s.next, s.cut with
     | some (d, from_), none => if H.digest m = d ∧ from_ ≤ slot then some { s with mind := m, next := none } else none
     | _, _ => none
+  | .fundVec deltas =>
+    if !deltas.isEmpty && deltas.all (fun (a, n) => a != native && decide (0 < n) && T.assetCaps.any (·.asset == a)) then
+      some { s with assetVaults := fundVaults s.assetVaults deltas }
+    else none
+  | .collectAsset i =>
+    (s.assetDues[i]?).map fun _ => { s with assetDues := s.assetDues.eraseIdx i }
+  | .lapseAsset i =>
+    (s.assetDues[i]?).bind fun d =>
+      if d.last < slot then
+        some { s with assetDues := s.assetDues.eraseIdx i, assetVaults := fundVaults s.assetVaults d.deltas }
+      else none
 
-/-- What the account gains by a move. -/
+/-- What the account gains in native lamports by a move. -/
 def Move.gain (H : Host M) (T : Terms) (s : Agent M) : Move M → Int
   | .mail l => l.fee
   | .fund n => n
@@ -367,6 +615,14 @@ def Move.gain (H : Host M) (T : Terms) (s : Agent M) : Move M → Int
   | .collect i => -((s.dues[i]?.map (·.lamports)).getD 0 : Nat)
   | .fulfil _ r => -((((H.answers r).bind s.owes).map fun d => d.lamports - T.reply d.lamports).getD 0 : Nat)
   | _ => 0
+
+/-- Multi-asset `DeltaVec` net gain at asset `a` for a move. -/
+def Move.gainAt (H : Host M) (T : Terms) (s : Agent M) (m : Move M) (a : Asset) : Int :=
+  if a = native then m.gain H T s
+  else match m with
+    | .fundVec deltas => (deltaSumAt deltas a : Int)
+    | .collectAsset i => -(((s.assetDues[i]?.map fun d => deltaSumAt d.deltas a).getD 0 : Nat) : Int)
+    | _ => 0
 
 /-- What is true of an agent from its first state on (`Good.genesis`). -/
 structure Good (T : Terms) (s : Agent M) : Prop where
@@ -394,6 +650,19 @@ theorem owed_duesOf (last e : Nat) : ∀ (as : List Act) (k : Nat), owed (duesOf
     rw [duesOf, owed_append, ih]
     cases a <;> simp [owed, paid, dueOf, Act.cost]
 
+theorem Purse.after_none_fields (T : Terms) (p : Purse) (a : Act) (h : a.cost = none) :
+    (p.after T a).spent = p.spent ∧ (p.after T a).budget = p.budget ∧ (p.after T a).places = p.places := by
+  cases a with
+  | payVec to ds =>
+    simp only [Purse.after]
+    cases trySpendAssetDeltas T p.assetSpent p.assetBudget ds <;> simp
+  | _ => simp [Purse.after, h]
+
+theorem Purse.admits_of_cost_some (T : Terms) (p : Purse) (a : Act) (n : Nat) (h : a.cost = some n) :
+    p.admits T a = decide (0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places) ∧
+      p.after T a = { p with spent := p.spent + n, budget := p.budget - n, places := p.places - 1 } := by
+  cases a <;> simp [Act.cost] at h <;> subst h <;> simp [Purse.admits, Purse.after, Act.cost]
+
 /-- Of a purse and any acts: what those that are done cost was there, above the reserve and within the epoch's cap, and there are places for all of their payments. -/
 theorem admitted_fits (T : Terms) (last e : Nat) : ∀ (as : List Act) (p : Purse) (k : Nat),
     paid (admitted T p as) ≤ p.budget ∧ min p.budget T.reserve ≤ p.budget - paid (admitted T p as) ∧
@@ -405,21 +674,29 @@ theorem admitted_fits (T : Terms) (last e : Nat) : ∀ (as : List Act) (p : Purs
     · rename_i ok
       cases h : a.cost with
       | none =>
-        have ih := admitted_fits T last e as p (k + 1)
+        have ih := admitted_fits T last e as (p.after T a) (k + 1)
+        obtain ⟨hs, hb, hp⟩ := Purse.after_none_fields T p a h
+        rw [hs, hb, hp] at ih
         have d : dueOf last ⟨e, k⟩ a = none := by cases a <;> simp_all [Act.cost, dueOf]
-        simpa [Purse.after, h, paid, d, duesOf] using ih
+        simpa [paid, h, d, duesOf] using ih
       | some n =>
-        have ih := admitted_fits T last e as ⟨p.spent + n, p.budget - n, p.places - 1⟩ (k + 1)
-        have ok : 0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places := by simpa [Purse.admits, h] using ok
+        obtain ⟨hadm, haft⟩ := Purse.admits_of_cost_some T p a n h
+        rw [hadm] at ok
+        have ok : 0 < n ∧ SpendOk p.spent n T.epochCap p.budget T.reserve ∧ 0 < p.places := of_decide_eq_true ok
         unfold SpendOk at ok
         have d : ∃ x, dueOf last ⟨e, k⟩ a = some x := by cases a <;> simp_all [Act.cost, dueOf]
         obtain ⟨x, d⟩ := d
-        simp only [Purse.after, h]
-        have c : paid (a :: admitted T ⟨p.spent + n, p.budget - n, p.places - 1⟩ as) = n + paid (admitted T ⟨p.spent + n, p.budget - n, p.places - 1⟩ as) := by
+        obtain ⟨p', hp'⟩ : ∃ p', p' = p.after T a := ⟨_, rfl⟩
+        have hs : p'.spent = p.spent + n := by rw [hp', haft]
+        have hb : p'.budget = p.budget - n := by rw [hp', haft]
+        have hpl : p'.places = p.places - 1 := by rw [hp', haft]
+        rw [← hp']
+        have ih := admitted_fits T last e as p' (k + 1)
+        have c : paid (a :: admitted T p' as) = n + paid (admitted T p' as) := by
           simp [paid, h]
         rw [c]
         simp only [duesOf, d, Option.toList_some, List.singleton_append, List.length_cons]
-        dsimp only at ih
+        rw [hs, hb, hpl] at ih
         omega
     · exact admitted_fits T last e as p k
 
@@ -505,14 +782,14 @@ theorem fulfil_some {H : Host M} {T : Terms} {slot : Nat} {k : Key} {r : List UI
 
 theorem Agent.finish_good {T : Terms} {s : Agent M} {c : Cut} (g : Good T s) (e : s.cut = some c) (t : Thought) :
     Good T (s.finish T c (outcome T (s.asks c) t)) := by
-  obtain ⟨_, _, u, l⟩ := admitted_fits T (c.slot + T.lapse) s.episode t.acts ⟨s.spent, c.budget, c.places⟩ 0
+  obtain ⟨_, _, u, l⟩ := admitted_fits T (c.slot + T.lapse) s.episode t.acts (Purse.ofPrompt (s.asks c)) 0
   have := g.cap
   obtain ⟨_, room⟩ := g.cut c e
   obtain ⟨m, n⟩ := calls_duesOf (c.slot + T.lapse) s.episode (outcome T (s.asks c) t).acts 0
   have calls : (s.finish T c (outcome T (s.asks c) t)).calls = s.calls ++ (duesOf (c.slot + T.lapse) s.episode 0 (outcome T (s.asks c) t).acts).filterMap Due.ask := List.filterMap_append ..
   refine ⟨?_, ?_, g.inbox, fun _ h => (nomatch h), ?_, ?_⟩
-  · simp only [Agent.finish, outcome, Agent.asks] at u ⊢; omega
-  · simp only [Agent.finish, outcome, Agent.asks, List.length_append] at l ⊢; omega
+  · simp only [Agent.finish, outcome, Purse.ofPrompt, Agent.asks] at u ⊢; omega
+  · simp only [Agent.finish, outcome, Purse.ofPrompt, Agent.asks, List.length_append] at l ⊢; omega
   · intro a h
     rw [calls] at h
     show a.episode < s.episode + 1
@@ -591,6 +868,21 @@ theorem step_good {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mov
         exact ⟨g.cap, g.dues, g.inbox, g.cut, g.made, g.apart⟩
       · cases h
     · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h
+      exact ⟨g.cap, g.dues, g.inbox, g.cut, g.made, g.apart⟩
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact ⟨g.cap, g.dues, g.inbox, g.cut, g.made, g.apart⟩
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h
+      exact ⟨g.cap, g.dues, g.inbox, g.cut, g.made, g.apart⟩
+    · cases h
 
 /-- What a move does to the calls that wait: those that are there after it were there, or are the present episode's; and no episode comes twice. -/
 theorem step_calls {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) :
@@ -635,6 +927,19 @@ theorem step_calls {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mo
       · obtain rfl := Option.some.inj h; exact ⟨Nat.le_refl _, fewer (List.Sublist.refl _)⟩
       · cases h
     · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨Nat.le_refl _, fewer (List.Sublist.refl _)⟩
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact ⟨Nat.le_refl _, fewer (List.Sublist.refl _)⟩
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨Nat.le_refl _, fewer (List.Sublist.refl _)⟩
+    · cases h
 
 /-- **Lamports are neither made nor lost**: what the agent must hold changes by what the leg moves. -/
 theorem step_held {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (g : Good T s) (h : step H T slot s m = some t) :
@@ -666,9 +971,9 @@ theorem step_held {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mov
     · cases h
   | crank x =>
     obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
-    have le := (admitted_fits T 0 0 th.acts ⟨s.spent, c.budget, c.places⟩ 0).1
+    have le := (admitted_fits T 0 0 th.acts (Purse.ofPrompt (s.asks c)) 0).1
     have := (g.cut c e).1
-    simp only [Agent.held, Agent.finish, outcome, Agent.asks, owed_append, owed_duesOf, Move.gain, e, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none] at le ⊢
+    simp only [Agent.held, Agent.finish, outcome, Purse.ofPrompt, Agent.asks, owed_append, owed_duesOf, Move.gain, e, Option.map_some, Option.map_none, Option.getD_some, Option.getD_none] at le ⊢
     omega
   | pass =>
     obtain ⟨c, e, _, rfl⟩ := pass_some h
@@ -696,6 +1001,19 @@ theorem step_held {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mov
     · split at h
       · obtain rfl := Option.some.inj h; simp only [Agent.held, Move.gain]; omega
       · cases h
+    · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; simp only [Agent.held, Move.gain]; omega
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    simp only [Agent.held, Move.gain]; omega
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; simp only [Agent.held, Move.gain]; omega
     · cases h
 
 /-- **A letter is paid for by whoever sends it.** It adds its fee and leaves the treasury as it was; and whoever makes the episode of a cut with letters gets the letters' fees. -/
@@ -748,9 +1066,9 @@ theorem step_reserve {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : 
     · cases h
   | crank x =>
     obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
-    have fits := admitted_fits T 0 0 th.acts ⟨s.spent, c.budget, c.places⟩ 0
+    have fits := admitted_fits T 0 0 th.acts (Purse.ofPrompt (s.asks c)) 0
     have := (g.cut c e).1
-    simp only [Agent.finish, outcome, Agent.asks] at fits ⊢
+    simp only [Agent.finish, outcome, Purse.ofPrompt, Agent.asks] at fits ⊢
     omega
   | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; simp only [Agent.passed]; omega
   | fulfil k r => obtain ⟨a, d, _, _, _, _, rfl⟩ := fulfil_some h; dsimp only; omega
@@ -766,6 +1084,19 @@ theorem step_reserve {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : 
     · split at h
       · obtain rfl := Option.some.inj h; dsimp only; omega
       · cases h
+    · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; dsimp only; omega
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    dsimp only; omega
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; dsimp only; omega
     · cases h
 
 /-- **The reserve is kept**, over any moves of anybody and whatever the mind is or becomes, a brain that nobody but its keeper has seen included: a treasury that has it does not fall below it, and one that has less does not fall. -/
@@ -794,10 +1125,10 @@ theorem epoch_cap {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mov
     · cases h
   | crank x =>
     obtain ⟨c, b, th, e, _, _, _, _, rfl⟩ := crank_some h
-    have fits := (admitted_fits T 0 0 th.acts ⟨s.spent, c.budget, c.places⟩ 0).1
+    have fits := (admitted_fits T 0 0 th.acts (Purse.ofPrompt (s.asks c)) 0).1
     have := (g.cut c e).1
     refine .inl ⟨⟨x, rfl⟩, rfl, ?_⟩
-    simp only [Agent.finish, outcome, Agent.asks] at fits ⊢
+    simp only [Agent.finish, outcome, Purse.ofPrompt, Agent.asks] at fits ⊢
     omega
   | pass => obtain ⟨c, _, _, rfl⟩ := pass_some h; simp only [Agent.passed] at fell; omega
   | fulfil k r => obtain ⟨a, d, _, _, _, _, rfl⟩ := fulfil_some h; exact absurd fell (Nat.lt_irrefl _)
@@ -813,6 +1144,19 @@ theorem epoch_cap {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Mov
     · split at h
       · obtain rfl := Option.some.inj h; exact absurd fell (Nat.lt_irrefl _)
       · cases h
+    · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact absurd fell (Nat.lt_irrefl _)
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact absurd fell (Nat.lt_irrefl _)
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact absurd fell (Nat.lt_irrefl _)
     · cases h
 
 /-! ## One cut, one outcome -/
@@ -847,6 +1191,19 @@ theorem Meanwhile.keeps {H : Host M} {T : Terms} {s t : Agent M} (r : Meanwhile 
         · obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
         · cases one
       | adopt m => simp [step, e] at one
+      | fundVec deltas =>
+        simp only [step] at one
+        split at one
+        · obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+        · cases one
+      | collectAsset i =>
+        obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 one
+        exact ⟨e, rfl, rfl, rfl, rfl⟩
+      | lapseAsset i =>
+        obtain ⟨_, _, one⟩ := Option.bind_eq_some_iff.1 one
+        split at one
+        · obtain rfl := Option.some.inj one; exact ⟨e, rfl, rfl, rfl, rfl⟩
+        · cases one
     obtain ⟨a, b, w, n, p⟩ := ih same.1
     exact ⟨a, b.trans same.2.1, w.trans same.2.2.1, n.trans same.2.2.2.1, p.trans same.2.2.2.2⟩
 
@@ -994,6 +1351,19 @@ theorem a_mind_is_its_own_choice {H : Host M} {T : Terms} {slot : Nat} {s t : Ag
       · rename_i ok; obtain rfl := Option.some.inj h; exact ⟨.inr ⟨from_, by rw [hn, ok.1], ok.2⟩, .inr (.inl rfl)⟩
       · cases h
     · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact ⟨.inl rfl, .inl rfl⟩
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact ⟨.inl rfl, .inl rfl⟩
+    · cases h
 
 /-! ## What it asks of the world outside -/
 
@@ -1062,6 +1432,19 @@ theorem a_call_is_paid_on_a_receipt {H : Host M} {T : Terms} {slot : Nat} {s t :
     · split at h
       · obtain rfl := Option.some.inj h; exact .inl at_
       · cases h
+    · cases h
+  | fundVec deltas =>
+    simp only [step] at h
+    split at h
+    · obtain rfl := Option.some.inj h; exact .inl at_
+    · cases h
+  | collectAsset i =>
+    obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact .inl at_
+  | lapseAsset i =>
+    obtain ⟨_, _, h⟩ := Option.bind_eq_some_iff.1 h
+    split at h
+    · obtain rfl := Option.some.inj h; exact .inl at_
     · cases h
 
 /-- **When a receipt is taken**: while a payment waits for the call and the number that it is of, its keeper shows it, and there is room for the letter. Nothing else matters: not which other calls were answered, nor when
@@ -1153,30 +1536,55 @@ theorem receipt_pays_once {H : Host M} {T : Terms} {s t u : Agent M} {i j : Nat}
   obtain ⟨a, _, ha, _⟩ := fulfil_some first
   exact a_call_is_paid_once g ha ha rfl first run
 
-/-! ## Its tool calls -/
+/-! ## Its `Soonvar` promises & sealed episodes -/
+
+/-- Every admitted `SoonPortHeader` in an episode carries a residual `SLBC` VK whitelisted in `Terms.soonVks`. -/
+theorem admitted_soons_whitelisted (T : Terms) : ∀ (p : Purse) (as : List Act) (hdr : PanZk.Bushel.Soonvar.SoonPortHeader),
+    .soon hdr ∈ admitted T p as → hdr.constraintBookVk ∈ T.soonVks
+  | _, [], _, h => by simp [admitted] at h
+  | p, a :: as, hdr, h => by
+    unfold admitted at h
+    split at h
+    · rename_i ok
+      rcases List.mem_cons.1 h with rfl | hrest
+      · simp only [Purse.admits, List.contains_iff_mem] at ok
+        exact ok
+      · exact admitted_soons_whitelisted T (p.after T a) as hdr hrest
+    · exact admitted_soons_whitelisted T p as hdr h
+
+/-- **The terms' keys are the gate.** With the digests of `vks` over `tables` as `Terms.soonVks`, a `soon` act is admitted
+exactly when `futamuraSoonGate` takes its header, whatever the purse. -/
+theorem admits_soon_eq_gate (T : Terms) (p : Purse) (tables : List (List Dsig.Compiler.WRegion.Word64))
+    (vks : List Dsig.Compiler.FutamuraWordMembrane.ResidualCircuitVk) (hdr : PanZk.Bushel.Soonvar.SoonPortHeader)
+    (h : T.soonVks = vks.map (residualMosaicVkDigest tables)) :
+    p.admits T (.soon hdr) = futamuraSoonGate tables vks hdr := by
+  show T.soonVks.contains hdr.constraintBookVk = _
+  rw [h]
+  rfl
 
 open PanZk.ToolCall PanZk.WitnessedCall in
-/-- The episode as `PanZk.ToolCall` has it: the thought is the intents that its acts call, and the mail is the cut's. `canonical` and `bytes` are the prompt's digest and the seed as bytes. -/
-def toolEpisode (H : Host M) (T : Terms) (who : PanZk.Bushel.PrincipalId) (canonical : Prompt M → Bytes) (bytes : Digest → Bytes) (meter : UInt64) (p : Prompt M) (beacon : Digest) (t : Thought) :
+/-- The episode as `PanZk.ToolCall` has it: the thought's intents are the `soonId`s of its admitted
+`SoonPortHeader` promises, and the mail is the cut's. -/
+def soonEpisode (H : Host M) (T : Terms) (who : PanZk.Bushel.PrincipalId) (canonical : Prompt M → Bytes) (bytes : Digest → Bytes) (meter : UInt64) (p : Prompt M) (beacon : Digest) (t : Thought) :
     PanZk.ToolCall.Episode where
   agent := who
   canonical := canonical p
   seed := bytes (H.seed p beacon)
-  thought := (outcome T p t).acts.filterMap fun | .tool k => some k | _ => none
+  thought := (outcome T p t).acts.filterMap fun | .soon hdr => some hdr.soonId.toNat | _ => none
   mail := p.cut.letters.map (·.words)
   epoch := BitVec.ofNat 64 (p.cut.slot / T.epochSlots)
   start := meter
   era := BitVec.ofNat 64 (p.cut.slot / T.epochSlots)
 
 open PanZk.ToolCall PanZk.WitnessedCall in
-/-- **Whoever carries an agent's calls out of the ledger chooses none of them.** Two carriers, who made or saw the episode of one cut on different runs, and each have a sealed run of its calls, have the same calls with the
+/-- **Whoever carries an agent's `Soonvar` calls out of the ledger chooses none of them.** Two carriers, who made or saw the episode of one cut on different runs, and each have a sealed run of its calls, have the same calls with the
 same authorizations, and the same ones refused for the same reasons. -/
 theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : Cut} {b : Digest} {q q' : Option Shown} {t t' : Thought} {f : Prompt M → Digest → Option (List (BitVec 64))}
     (one : H.OneThought f (s.asks c) (H.seed (s.asks c) b) [q, q']) (cut : s.cut = some c) (x : Meanwhile H T s u) (y : Meanwhile H T s v)
     (ht : H.thought (u.asks c) (H.seed (u.asks c) b) q = some t) (ht' : H.thought (v.asks c) (H.seed (v.asks c) b) q' = some t')
     {who : PanZk.Bushel.PrincipalId} {canonical : Prompt M → Bytes} {bytes : Digest → Bytes} {meter : UInt64} {plan : ToolPlan} {P P' : PanZk.WitnessedCall.Primitives} {j j' : List CallRecord}
-    {k k' : List PanZk.WitnessedCall.Run.Carry} (h : SealedEpisode P plan (toolEpisode H T who canonical bytes meter (u.asks c) b t) j k)
-    (h' : SealedEpisode P' plan (toolEpisode H T who canonical bytes meter (v.asks c) b t') j' k') :
+    {k k' : List PanZk.WitnessedCall.Run.Carry} (h : SealedEpisode P plan (soonEpisode H T who canonical bytes meter (u.asks c) b t) j k)
+    (h' : SealedEpisode P' plan (soonEpisode H T who canonical bytes meter (v.asks c) b t') j' k') :
     j.map CallRecord.auth = j'.map CallRecord.auth ∧
       ∀ (n : Nat) (r r' : CallRecord), j[n]? = some r → j'[n]? = some r' → r.spends = r'.spends ∧ ∀ w, r.outcome = .refused w ↔ r'.outcome = .refused w := by
   rw [(x.keeps cut).2.1] at h ht
@@ -1188,9 +1596,10 @@ theorem carriers_choose_nothing {H : Host M} {T : Terms} {s u v : Agent M} {c : 
 
 variable {P : Type}
 
-/-- What a leg under these terms is allowed to be, `read` giving the agent that a commitment is of: a move, and what it moves in lamports and in nothing else. -/
+/-- What a leg under these terms is allowed to be, `read` giving the agent that a commitment is of: a move, and what it moves across every asset `a` in `DeltaVec`. -/
 def agentFloor (H : Host M) (T : Terms) (read : Digest → Agent M) (st : LegStatement) : Prop :=
-  ∃ m, step H T st.slot (read st.before) m = some (read st.after) ∧ ∀ a, net (ofDeltas st.deltas) a = if a = native then m.gain H T (read st.before) else 0
+  ∃ m, step H T st.slot (read st.before) m = some (read st.after) ∧
+    ∀ a, net (ofDeltas st.deltas) a = m.gainAt H T (read st.before) a
 
 /-- What the account holds beyond what the agent must have. -/
 def surplus (read : Digest → Agent M) (v : VkAccount) : Int := net v.port native - (read v.commitment).held
@@ -1208,7 +1617,7 @@ theorem AllAllowed.run {allows : Floors} {f : Digest} {H : Host M} {T : Terms} {
     have moved := moved native
     obtain ⟨run, same⟩ := ih (step_good g one)
     refine ⟨.cons one run, same.trans ?_⟩
-    simp only [ite_true] at moved
+    simp only [Move.gainAt, ite_true] at moved
     show net (adjust _ (ofDeltas l.deltas)) native - ((read l.commitment).held : Int) = _
     rw [net_adjust, moved, kept]
     unfold surplus; omega
@@ -1277,7 +1686,7 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
       · exact e
     exact keyless none_ acts h gu same
 
-#assert_std_axioms admitted_fits Good.genesis step_good step_calls Run.good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
+#assert_std_axioms futamuraSoonGate_two_owners admitted_soons_whitelisted admits_soon_eq_gate admitted_fits Good.genesis step_good step_calls Run.good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
   crank_never_waits_for_anybody brain_never_blocks pass_is_after_every_crank a_call_is_paid_on_a_receipt fulfil_iff
   fulfil_commutes_out_of_order a_call_is_paid_once receipt_pays_once letters_can_be_sealed a_mind_is_its_own_choice carriers_choose_nothing agent_over_batch agent_keeps keyless
 

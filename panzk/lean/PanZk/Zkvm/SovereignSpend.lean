@@ -134,4 +134,133 @@ theorem epoch_run (m r : UInt64) (ps : List UInt64) (s : UInt64 × UInt64)
     simp only [List.foldl_cons]
     omega
 
+/-! ## Multi-Asset `DeltaVec` Spend Meters -/
+
+/-- Per-asset epoch cap and reserve floor `(maxEpochSpend, floorReserve)`. -/
+abbrev AssetBounds := Nat → UInt64 × UInt64
+
+/-- Per-asset running `(epochSpent, vaultFree)` state. -/
+abbrev AssetMeters := Nat → UInt64 × UInt64
+
+/-- Update asset `a`'s meter to `v`, leaving every other asset untouched. -/
+def setAssetMeter (ms : AssetMeters) (a : Nat) (v : UInt64 × UInt64) : AssetMeters :=
+  fun b => if b = a then v else ms b
+
+/-- Attempt one `(asset, proposed)` outflow leg against `bounds` and `ms` using `spend64`. -/
+def spendAssetLeg64 (bounds : AssetBounds) (ms : AssetMeters) (leg : Nat × UInt64) : Option AssetMeters :=
+  let (a, p) := leg
+  let (cap, floor) := bounds a
+  let (spent, free) := ms a
+  if spend64 spent p cap free floor = 0 then
+    some (setAssetMeter ms a (spentAfter64 spent p, freeAfter64 free p))
+  else none
+
+/-- Transactional all-or-nothing multi-asset `DeltaVec` outflow check: sequentially applies
+`spendAssetLeg64` across every `(asset, amount)` leg so duplicate asset entries in one `DeltaVec`
+accumulate against the same epoch cap and reserve floor. -/
+def spendVecTry64 (bounds : AssetBounds) : AssetMeters → List (Nat × UInt64) → Option AssetMeters
+  | ms, [] => some ms
+  | ms, leg :: rest =>
+    match spendAssetLeg64 bounds ms leg with
+    | none => none
+    | some ms' => spendVecTry64 bounds ms' rest
+
+/-- One multi-asset `DeltaVec` spend step: commits all legs when every leg satisfies `spend64`,
+otherwise leaves every asset meter unchanged. -/
+def spendVecStep64 (bounds : AssetBounds) (ms : AssetMeters) (deltas : List (Nat × UInt64)) : AssetMeters :=
+  match spendVecTry64 bounds ms deltas with
+  | some ms' => ms'
+  | none => ms
+
+/-- Invariant across all assets `a`: epoch spend within cap, vault free balance at or above reserve. -/
+def MetersWithin (bounds : AssetBounds) (ms : AssetMeters) : Prop :=
+  ∀ a, (ms a).1.toNat ≤ (bounds a).1.toNat ∧ (bounds a).2.toNat ≤ (ms a).2.toNat
+
+theorem spendAssetLeg64_keeps (bounds : AssetBounds) (ms ms' : AssetMeters) (leg : Nat × UInt64)
+    (inv : MetersWithin bounds ms) (hok : spendAssetLeg64 bounds ms leg = some ms') :
+    MetersWithin bounds ms' ∧
+      ∀ a, (ms' a).1.toNat + (ms' a).2.toNat = (ms a).1.toNat + (ms a).2.toNat ∧
+           (ms a).1.toNat ≤ (ms' a).1.toNat := by
+  unfold spendAssetLeg64 at hok
+  cases leg with
+  | mk a₀ p =>
+    dsimp only at hok
+    split at hok
+    · rename_i ok
+      injection hok with hms
+      subst hms
+      have after := spend64_after ok
+      have hsp := (spend64_iff _ _ _ _ _).mp ok
+      unfold SpendOk at hsp
+      have hp : p.toNat ≤ (ms a₀).2.toNat := hsp.2.1
+      refine ⟨fun a => ?_, fun a => ?_⟩
+      · by_cases ha : a = a₀
+        · subst ha
+          simp [setAssetMeter, after.1, after.2]
+          omega
+        · simp [setAssetMeter, ha]
+          exact inv a
+      · by_cases ha : a = a₀
+        · subst ha
+          simp [setAssetMeter, after.1, after.2]
+          omega
+        · simp [setAssetMeter, ha]
+    · contradiction
+
+theorem spendVecTry64_keeps (bounds : AssetBounds) :
+    ∀ (deltas : List (Nat × UInt64)) (ms ms' : AssetMeters),
+      MetersWithin bounds ms →
+      spendVecTry64 bounds ms deltas = some ms' →
+      MetersWithin bounds ms' ∧
+        ∀ a, (ms' a).1.toNat + (ms' a).2.toNat = (ms a).1.toNat + (ms a).2.toNat ∧
+             (ms a).1.toNat ≤ (ms' a).1.toNat
+  | [], ms, ms', inv, h => by
+    simp only [spendVecTry64] at h
+    injection h with hms
+    subst hms
+    exact ⟨inv, fun _ => ⟨rfl, Nat.le_refl _⟩⟩
+  | leg :: rest, ms, ms', inv, h => by
+    simp only [spendVecTry64] at h
+    split at h
+    · contradiction
+    · rename_i mid hleg
+      obtain ⟨invMid, hMid⟩ := spendAssetLeg64_keeps bounds ms mid leg inv hleg
+      obtain ⟨invOut, hOut⟩ := spendVecTry64_keeps bounds rest mid ms' invMid h
+      refine ⟨invOut, fun a => ?_⟩
+      have m1 := hMid a
+      have m2 := hOut a
+      omega
+
+theorem spendVecStep64_keeps (bounds : AssetBounds) (ms : AssetMeters) (deltas : List (Nat × UInt64))
+    (inv : MetersWithin bounds ms) :
+    MetersWithin bounds (spendVecStep64 bounds ms deltas) ∧
+      ∀ a, (spendVecStep64 bounds ms deltas a).1.toNat + (spendVecStep64 bounds ms deltas a).2.toNat
+            = (ms a).1.toNat + (ms a).2.toNat ∧
+           (ms a).1.toNat ≤ (spendVecStep64 bounds ms deltas a).1.toNat := by
+  unfold spendVecStep64
+  cases htry : spendVecTry64 bounds ms deltas with
+  | none => exact ⟨inv, fun _ => ⟨rfl, Nat.le_refl _⟩⟩
+  | some ms' => exact spendVecTry64_keeps bounds deltas ms ms' inv htry
+
+/-- Multi-asset `DeltaVec` epoch conservation and floor theorem: across any sequence of multi-asset
+`DeltaVec` spend proposals in an epoch, every asset stays within its epoch cap, at or above its
+reserve floor, and conserves `epochSpent + vaultFree`. -/
+theorem epoch_vec_run (bounds : AssetBounds) (proposals : List (List (Nat × UInt64))) (ms : AssetMeters)
+    (inv : MetersWithin bounds ms) :
+    MetersWithin bounds (proposals.foldl (spendVecStep64 bounds) ms) ∧
+      ∀ a, (proposals.foldl (spendVecStep64 bounds) ms a).1.toNat +
+             (proposals.foldl (spendVecStep64 bounds) ms a).2.toNat
+            = (ms a).1.toNat + (ms a).2.toNat ∧
+           (ms a).1.toNat ≤ (proposals.foldl (spendVecStep64 bounds) ms a).1.toNat := by
+  induction proposals generalizing ms with
+  | nil => exact ⟨inv, fun _ => ⟨rfl, Nat.le_refl _⟩⟩
+  | cons deltas rest ih =>
+    obtain ⟨inv1, h1⟩ := spendVecStep64_keeps bounds ms deltas inv
+    obtain ⟨inv2, h2⟩ := ih (spendVecStep64 bounds ms deltas) inv1
+    simp only [List.foldl_cons]
+    refine ⟨inv2, fun a => ?_⟩
+    have a1 := h1 a
+    have a2 := h2 a
+    omega
+
 end PanZk.Zkvm.SolanaSquared.Sovereign

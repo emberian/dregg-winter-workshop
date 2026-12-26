@@ -1,4 +1,5 @@
 import Dsig.Digest50
+import Dsig.Emit.TurboShake
 import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.Spec
@@ -14,9 +15,9 @@ holds them.
 * **The header.** `SoonPortHeader` commits the identifier, the mode, the constraint book, the full membrane root,
   the open and expiry eras, and the digests of a stapled value and of the lattice bound, in one
   `DRGLINK/BUS/v1` port. Two ports with one commitment have equal payloads and salts, or give a collision
-  (`soonPortHeader_binding_or_collision`). The payload here folds 64-bit words through `Sponge64`; `soonvar.rs`
-  hashes a length-framed byte string (`ts256_32`, `DRGLINK/SOON/HEADER/v1`). The two commit the same fields and give
-  different payloads.
+  (`soonPortHeader_binding_or_collision`). Both Lean (`SoonPortHeader.payload`) and Rust
+  (`panzk_zkvm::soonvar::SoonPortHeader::payload_words`) fold the exact same 24 canonical 64-bit words through
+  the 12-round `TurboSHAKE256` one-block sponge `ts12` (`Soonvar.Kat`).
 * **Pipelining (`PipelineMode`).** An unresolved `Soonvar` may be an argument of a call or its target; membranes and
   causal dependencies carry over.
 * **Constraints.** The kinds are (i) a predicate given by a `SemVmBook`; (ii) a provenance pin; (iii) a causal cone and a window
@@ -82,8 +83,12 @@ structure SoonPortHeader where
 private def d50Words (d : Digest50) : List (BitVec 64) :=
   (List.range 7).map fun k => BitVec.ofNat 64 (d.toNat / (2 ^ (64 * k)))
 
-/-- Sponge-absorb a finite list of 64-bit words 4 words at a time. -/
-def spongeFoldWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash256
+/-- Sponge-absorb a finite list of 64-bit words 4 words at a time. A tail of one, two or three words is padded with
+zeros and its count; a list whose length is a multiple of four gets no closing block. The fold by itself does not
+separate lengths: `[w]` and `[w, 0, 0, 1]` give one digest from one accumulator (`Kat`, the unframed guard). It is
+private for that reason, and each caller here fixes the length: `SoonPortHeader.payload` always folds 24 words
+(`SoonPortHeader.canonicalWords_length`), and `membraneStackRoot` puts the length in the first accumulator. -/
+private def spongeFoldWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash256
   | [] => acc
   | [w0] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, 0#64, 0#64, 1#64)
   | [w0, w1] => H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, 0#64, 2#64)
@@ -91,7 +96,9 @@ def spongeFoldWords (H : Sponge64) (acc : Hash256) : List (BitVec 64) → Hash25
   | w0 :: w1 :: w2 :: w3 :: rest =>
     spongeFoldWords H (H (acc.1, acc.2.1, acc.2.2.1, acc.2.2.2, w0, w1, w2, w3)) rest
 
-/-- Full 256-bit canonical commitment over a transitive `List MembraneId` (zero 64-bit truncation). -/
+/-- Full 256-bit canonical commitment over a transitive `List MembraneId` (zero 64-bit truncation). The length of
+the stack is the second word of the first accumulator, so stacks of different lengths start from different
+accumulators. The root of the empty stack is that accumulator itself, `(domSoonMembraneRoot, 0, 0, 0)`. -/
 def membraneStackRoot (H : Sponge64) (ms : List MembraneId) : Hash256 :=
   spongeFoldWords H (domSoonMembraneRoot, BitVec.ofNat 64 ms.length, 0#64, 0#64)
     (ms.map fun m => BitVec.ofNat 64 m)
@@ -104,8 +111,12 @@ def SoonPortHeader.canonicalWords (hdr : SoonPortHeader) : List (BitVec 64) :=
   , hdr.latticeBoundDigest.1, hdr.latticeBoundDigest.2.1, hdr.latticeBoundDigest.2.2.1, hdr.latticeBoundDigest.2.2.2 ]
   ++ d50Words hdr.constraintBookVk
 
-/-- 256-bit payload of a `SoonPortHeader`: its words folded through the one-block sponge `H`. The Rust host
-hashes the same fields as framed bytes, so the two payloads differ. -/
+/-- Every header has 24 canonical words, so `SoonPortHeader.payload` folds exactly six full blocks. -/
+theorem SoonPortHeader.canonicalWords_length (hdr : SoonPortHeader) : hdr.canonicalWords.length = 24 := by
+  simp [SoonPortHeader.canonicalWords, d50Words]
+
+/-- 256-bit payload of a `SoonPortHeader`: its 24 canonical 64-bit words folded through the one-block sponge `H`,
+matching Rust `panzk_zkvm::soonvar::SoonPortHeader::payload_words` word-for-word on `ts12`. -/
 def SoonPortHeader.payload (H : Sponge64) (hdr : SoonPortHeader) : Hash256 :=
   spongeFoldWords H (domSoonHeader, schemaSoonvarPortV1, 0#64, 0#64) hdr.canonicalWords
 
@@ -733,6 +744,7 @@ as broken, blocking resolution of `p2`. -/
     (afterOpt >>= fun t => t.resolve reg 2#64 p2.header 25#64 99 dummyC48 true) = none := by
   decide
 
+set_option exponentiation.threshold 512 in
 /-- `p2` depends on `p1`. While `p1` is open `p2` cannot resolve; after `p1` resolves it can. -/
 #tooth tooth_unresolved_dependency_blocks_resolution :
     let reg := MembraneRegistry.empty
@@ -751,6 +763,7 @@ as broken, blocking resolution of `p2`. -/
     (after >>= fun t => t.resolve reg 2#64 p2.header 10#64 7 dummyC48 true).isSome = true := by
   decide
 
+set_option exponentiation.threshold 512 in
 /-- Revoking membrane `55`, which `p` carries, refuses its resolution. -/
 #tooth tooth_revoked_membrane_blocks_soonvar_resolution :
     let reg0 := MembraneRegistry.empty
@@ -795,10 +808,70 @@ as broken, blocking resolution of `p2`. -/
   · simp [ev1, ReactiveTrigger.fireOnEvent]
   · simp [ev2, ReactiveTrigger.fireOnEvent]
 
+/-! ## 5. Cross-Checked `TurboSHAKE256` (`ts12`) Known-Answer Test (`Soonvar.Kat`) -/
+
+namespace Kat
+
+/-- One-block 12-round `TurboSHAKE256` (`0x1F` domain byte) matching `panzk_zkvm::ts12`. -/
+def ts12 : Sponge64 := fun (a, b, c, d, e, f, g, h) =>
+  let st := Dsig.Emit.keccakP12
+    { a00 := ⟨a⟩, a01 := ⟨b⟩, a02 := ⟨c⟩, a03 := ⟨d⟩, a04 := ⟨e⟩, a05 := ⟨f⟩, a06 := ⟨g⟩, a07 := ⟨h⟩
+      a08 := 0x1F, a16 := 0x8000000000000000 }
+  (st.a00.toBitVec, st.a01.toBitVec, st.a02.toBitVec, st.a03.toBitVec)
+
+/-- 50-byte digest whose byte `i` is `i` (`0..49`), in little-endian integer encoding. -/
+def vkSeq50 : Digest50 :=
+  BitVec.ofNat 400 ((List.range 50).foldl (fun acc i => acc + i * (2 ^ (8 * i))) 0)
+
+def memRoot3 : Hash256 := membraneStackRoot ts12 [11, 22, 33]
+
+def sampleHeader : SoonPortHeader :=
+  { soonId := 42#64
+  , mode := .calleeTarget
+  , constraintBookVk := vkSeq50
+  , fullMembraneRoot := memRoot3
+  , openEra := 100#64
+  , expiryEra := 500#64
+  , stapledValueDigest := (0x101#64, 0x102#64, 0x103#64, 0x104#64)
+  , latticeBoundDigest := (0x201#64, 0x202#64, 0x203#64, 0x204#64) }
+
+#guard memRoot3 ==
+  (0xe3d7fff509d00e8d#64, 0xa54aca9e39ac7f64#64, 0xb60066a91b9abcc8#64, 0xc9cc700fdd5f38ef#64)
+
+#guard sampleHeader.canonicalWords.length == 24
+
+/-! Membrane stacks of lengths `0` to `4`, the same vectors as `soonvar.rs`
+(`membrane_stack_roots_of_lengths_zero_to_four_match_lean_kat`): the empty stack, each of the three padded tails,
+and one full block. -/
+
+#guard membraneStackRoot ts12 [] == (domSoonMembraneRoot, 0#64, 0#64, 0#64)
+
+#guard membraneStackRoot ts12 [11] ==
+  (0xf7a1f9747aa27269#64, 0x77b7c84e0806aab6#64, 0x8b81163d84d5496c#64, 0xe83d53e4c7fd505d#64)
+
+#guard membraneStackRoot ts12 [11, 22] ==
+  (0xb85a251f36c38670#64, 0x16b08796c728afce#64, 0x0f4db52d8c31fcc3#64, 0xf086bcd7dbbd58ae#64)
+
+#guard membraneStackRoot ts12 [11, 22, 33, 44] ==
+  (0x4c0f06ee58c2b893#64, 0x78d4af3d51ded812#64, 0xd2c0cb07e36d5fcb#64, 0x6bdd85cc7915912c#64)
+
+-- The fold without a length in the accumulator takes `[7]` and `[7, 0, 0, 1]` to one digest.
+#guard spongeFoldWords ts12 (domSoonMembraneRoot, 0#64, 0#64, 0#64) [7#64] ==
+  spongeFoldWords ts12 (domSoonMembraneRoot, 0#64, 0#64, 0#64) [7#64, 0#64, 0#64, 1#64]
+
+-- With the length in the accumulator the same two stacks have different roots.
+#guard membraneStackRoot ts12 [7] != membraneStackRoot ts12 [7, 0, 0, 1]
+
+#guard sampleHeader.payload ts12 ==
+  (0x0f09a46408d4d0cb#64, 0xa71a7ecca27aa232#64, 0x3c0b3294e2555c1f#64, 0xa106e1ec3cc07a6d#64)
+
+end Kat
+
 end PanZk.Bushel.Soonvar
 
 #assert_std_axioms
   PanZk.Bushel.Soonvar.soonPortHeader_binding_or_collision
+  PanZk.Bushel.Soonvar.SoonPortHeader.canonicalWords_length
   PanZk.Bushel.Soonvar.IntervalBound.join_comm
   PanZk.Bushel.Soonvar.IntervalBound.join_idem
   PanZk.Bushel.Soonvar.IntervalBound.join_assoc

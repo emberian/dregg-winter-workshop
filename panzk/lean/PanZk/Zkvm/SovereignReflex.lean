@@ -12,8 +12,9 @@ in the memory, and by so many chances of 256, which it draws from the episode's 
 The receivers' `spend64`, which is linked from Lean, is `SpendOk` (`admits_eq_spend64`), and what it admits is a charge on Authmesh's meter on the agent's own grant (`spend_debits_epoch_grant`).
 
 `host` is what is around such an agent in a ledger: digests of the bytes of a prompt and of a mind. `Agent.bytes` is what a commitment is of. `panzk_zkvm::solana_squared::agent` has the same functions, and the
-`#guard`s at the end are in its tests too: a run of two letters, an episode with a payment, a letter and a change of mind in it, and then a brain's episodes, one of them a call that is answered and one that nobody
-proves, and then calls that are answered in another order than they were asked, digest by digest.
+`#guard`s at the end are in its tests too: a run of two letters, an episode with a payment, a letter, a promise and a change of mind in it, and then a brain's episodes, one of them a call that is answered and one
+that nobody proves, and then calls that are answered in another order than they were asked, digest by digest; then payments of another asset under its own cap and reserve, and a brain's thought whose acts take
+more than one place.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign
@@ -40,8 +41,8 @@ theorem admits_eq_spend64 (T : Terms) (p : Purse) (a : Act) (spent n cap budget 
     p.admits T a = (decide (0 < n.toNat) && spend64 spent n cap budget reserve == 0 && decide (0 < p.places)) := by
   have iff : spend64 spent n cap budget reserve = 0 ↔ SpendOk spent.toNat n.toNat cap.toNat budget.toNat reserve.toNat :=
     spend64_iff spent n cap budget reserve
-  rw [Bool.eq_iff_iff]
-  simp only [Purse.admits, cost, hs, hb, hc, hr, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq, iff, and_assoc]
+  rw [(Purse.admits_of_cost_some T p a n.toNat cost).1, Bool.eq_iff_iff]
+  simp only [hs, hb, hc, hr, decide_eq_true_eq, Bool.and_eq_true, beq_iff_eq, iff, and_assoc]
 
 /-! ## Reflexes -/
 
@@ -63,8 +64,9 @@ inductive Does where
   | write (to : Whom) (words : List Nat) (fee : Amount)
   | wake (after : Nat)
   | become (mind : Digest)
-  | tool (intent : Nat)
+  | soon (hdr : PanZk.Bushel.Soonvar.SoonPortHeader)
   | ask (request : Digest) (n : Amount)
+  | payVec (to : Whom) (deltas : List (Asset × Amount))
   deriving DecidableEq, Repr
 
 structure Rule where
@@ -93,8 +95,9 @@ def Does.act (l : Option Letter) : Does → Option Act
   | .write to ws n => (to.of l).map (.write · ws (n.of l))
   | .wake k => some (.wake k)
   | .become d => some (.become d)
-  | .tool k => some (.tool k)
+  | .soon hdr => some (.soon hdr)
   | .ask d n => some (.ask d (n.of l))
+  | .payVec to ds => (to.of l).map fun k => .payVec k (ds.map fun (a, amt) => (a, amt.of l))
 
 /-- The draw for the thing at place `i`: a byte of the seed. An agent with room for more than 49 letters draws the same for two of them. -/
 def draw (seed : Digest) (i : Nat) : Nat := seed.toNat / 256 ^ (i % 50) % 256
@@ -137,8 +140,15 @@ def maybe {α : Type} (f : α → Bytes) : Option α → Bytes
   | none => w 0
   | some a => w 1 ++ f a
 
+/-- Amounts of assets: the asset and the amount of each. -/
+def amounts (l : List (Asset × Nat)) : Bytes := listed (fun (a, n) => w a.toNat ++ w n) l
+
+def AssetCap.bytes (c : AssetCap) : Bytes := w c.asset.toNat ++ w c.reserve ++ w c.epochCap
+def AssetVault.bytes (v : AssetVault) : Bytes := w v.asset.toNat ++ w v.treasury ++ w v.spent
+def AssetDue.bytes (d : AssetDue) : Bytes := key d.to ++ amounts d.deltas ++ w d.last
+
 def Terms.bytes (T : Terms) : Bytes :=
-  [T.least, T.reserve, T.epochCap, T.epochSlots, T.bounty, T.room, T.words, T.lapse, T.delay].flatMap w
+  [T.least, T.reserve, T.epochCap, T.epochSlots, T.bounty, T.room, T.words, T.lapse, T.delay].flatMap w ++ listed AssetCap.bytes T.assetCaps ++ listed key T.soonVks
 
 def Letter.bytes (l : Letter) : Bytes := key l.sender ++ listed w l.words ++ w l.fee
 
@@ -150,7 +160,16 @@ def Way.bytes : Way → Bytes
 
 def Due.bytes (d : Due) : Bytes := key d.to ++ w d.lamports ++ d.way.bytes ++ w d.last
 
-def Cut.bytes (c : Cut) : Bytes := w c.slot ++ listed Letter.bytes c.letters ++ w c.woke.toNat ++ w c.reward ++ w c.budget ++ w c.places
+def Cut.bytes (c : Cut) : Bytes :=
+  w c.slot ++ listed Letter.bytes c.letters ++ w c.woke.toNat ++ w c.reward ++ w c.budget ++ w c.places ++ amounts c.assetSpent ++ amounts c.assetBudgets ++ w c.assetPlaces
+
+/-- The four words of a 256-bit digest. -/
+def words4 (h : PanZk.Bushel.Hash256) : Bytes := [h.1, h.2.1, h.2.2.1, h.2.2.2].flatMap fun x => w x.toNat
+
+/-- A promise's header, field by field. -/
+def promiseBytes (h : PanZk.Bushel.Soonvar.SoonPortHeader) : Bytes :=
+  w h.soonId.toNat ++ w h.mode.tag.toNat ++ key h.constraintBookVk ++ words4 h.fullMembraneRoot ++ w h.openEra.toNat ++ w h.expiryEra.toNat ++ words4 h.stapledValueDigest ++
+    words4 h.latticeBoundDigest
 
 def Amount.bytes : Amount → Bytes
   | .lit n => w 0 ++ w n
@@ -166,8 +185,9 @@ def Does.bytes : Does → Bytes
   | .write to ws n => w 2 ++ to.bytes ++ listed w ws ++ n.bytes
   | .wake k => w 3 ++ w k
   | .become d => w 4 ++ key d
-  | .tool k => w 5 ++ w k
+  | .soon hdr => w 5 ++ promiseBytes hdr
   | .ask d n => w 6 ++ key d ++ n.bytes
+  | .payVec to ds => w 7 ++ to.bytes ++ listed (fun (a, n) => w a.toNat ++ n.bytes) ds
 
 def Rule.bytes (r : Rule) : Bytes := maybe w r.tag ++ w r.odds ++ w r.times ++ listed Does.bytes r.does
 def Reflex.bytes (r : Reflex) : Bytes := listed Rule.bytes r
@@ -178,7 +198,7 @@ def Mind.bytes : Mind Reflex → Bytes
 
 def Agent.bytes (s : Agent Reflex) : Bytes :=
   s.mind.bytes ++ listed w s.memory ++ w s.episode ++ listed Letter.bytes s.inbox ++ maybe Cut.bytes s.cut ++ w s.treasury ++ w s.epoch ++ w s.spent ++ maybe w s.wakeAt ++
-    listed Due.bytes s.dues ++ maybe (fun (d, n) => key d ++ w n) s.next
+    listed Due.bytes s.dues ++ maybe (fun (d, n) => key d ++ w n) s.next ++ listed AssetVault.bytes s.assetVaults ++ listed AssetDue.bytes s.assetDues
 
 def Prompt.bytes (p : Prompt Reflex) : Bytes := w p.episode ++ p.mind.bytes ++ listed w p.memory ++ w p.spent ++ p.cut.bytes
 
@@ -204,15 +224,31 @@ def host (T : Terms) (me : Key) (beacon : Nat → Option Digest) (verify : Diges
 
 namespace Kat
 
-def terms : Terms := { least := 5000, reserve := 1_000_000, epochCap := 500_000, epochSlots := 100, bounty := 10_000, room := 8, words := 8, lapse := 50, delay := 20 }
+/-- A policy specialized to its public words: the owner's first hidden word and five, and a look in the table at the first hole. -/
+def policyTables : List (List Dsig.Compiler.WRegion.Word64) := [[3#64, 9#64]]
+def policyVk : Dsig.Compiler.FutamuraWordMembrane.ResidualCircuitVk :=
+  { numHiddenState := 1, numHoles := 1, residualOutputs := [.binOp .add64 (.hiddenState 0) (.const64 5#64), .lutLookup 0 (.hole 0)], gateCount := 1, lutCount := 1 }
+/-- The key that the terms admit promises under. -/
+def gateVk : Digest := residualMosaicVkDigest policyTables policyVk
+/-- Asset 7 has a reserve of 120 and a cap of 1,000 an epoch; no other asset but lamports is spent. -/
+def terms : Terms :=
+  { least := 5000, reserve := 1_000_000, epochCap := 500_000, epochSlots := 100, bounty := 10_000, room := 8, words := 8, lapse := 50, delay := 20
+    assetCaps := [⟨7#64, 120, 1000⟩], soonVks := [gateVk] }
 def alice : Key := 0xa11ce#400
 def bob : Key := 0xb0b#400
 def me : Key := 0xa9e47#400
 def later : Mind Reflex := .reflex [⟨some 1, 256, 1000, [.pay .sender (.lit 7)]⟩]
-/-- Pays back what a letter asks for, up to 9 times, half of the time; writes to Bob; wakes itself, and then takes another mind. -/
+/-- A promise under the key in the terms, and one under a key that is not there (`Soonvar.Kat.sampleHeader`). -/
+def stranger : PanZk.Bushel.Soonvar.SoonPortHeader := PanZk.Bushel.Soonvar.Kat.sampleHeader
+def promise : PanZk.Bushel.Soonvar.SoonPortHeader := { stranger with constraintBookVk := gateVk }
+/-- Pays back what a letter asks for, up to 9 times, half of the time; writes to Bob; promises; wakes itself, and then takes another mind. The last rule pays out asset 7:
+600 to the sender, 600 more to Bob, one of asset 8, and what the letter's second word says with 100 more. -/
 def mind : Mind Reflex := .reflex
-  [⟨some 1, 128, 9, [.pay .sender (.word 1), .wake 3]⟩, ⟨some 1, 256, 9, [.write (.lit bob) [4, 5] (.lit 6000)]⟩, ⟨some 2, 256, 1, [.send (.lit bob) (.lit 400_000), .tool 3]⟩,
-    ⟨none, 256, 1, [.become later.digest, .pay (.lit alice) (.lit 300_000)]⟩]
+  [⟨some 1, 128, 9, [.pay .sender (.word 1), .wake 3]⟩, ⟨some 1, 256, 9, [.write (.lit bob) [4, 5] (.lit 6000)]⟩,
+    ⟨some 2, 256, 1, [.send (.lit bob) (.lit 400_000), .soon promise, .soon stranger]⟩,
+    ⟨none, 256, 1, [.become later.digest, .pay (.lit alice) (.lit 300_000)]⟩,
+    ⟨some 3, 256, 9, [.payVec .sender [(7#64, .lit 600)], .payVec (.lit bob) [(7#64, .lit 600)], .payVec (.lit bob) [(8#64, .lit 1)],
+      .payVec (.lit bob) [(7#64, .word 1), (7#64, .lit 100)]]⟩]
 def beacons (t : Nat) : Option Digest := if t < 200 then some (BitVec.ofNat 400 (12000 + t)) else none
 
 def moves : List (Nat × Move Reflex) :=
@@ -234,10 +270,19 @@ def states : List (Agent Reflex) := runs (host terms me beacons) { mind } moves
 /-- The first eight bytes of each state's commitment. -/
 def firsts (l : List (Agent Reflex)) : List Nat := l.map fun s => num ((key s.commitment).take 8)
 def commitments : List Nat :=
-  [16396153603218355443, 6799395943573074752, 6931547397279700490, 6275323601912086659, 7587339844786233062, 14775079288908807464, 3887583093055030267,
-    17791055554211019715, 18033706243383723441, 5285540538609995755, 1790738292210931420, 14136691155130307578, 822908164699631816]
+  [8710041778485480405, 2014366778518855054, 15420458139529685799, 16000400510432404634, 3411680579036992577, 5710364244368431309, 11045401854353982516,
+    14669834958267897874, 8760930509934669470, 1698526884150728137, 9011742768995408440, 7698001577813242839, 3633587634641947753]
 #guard firsts states == commitments
-#guard num ((key terms.digest).take 8) == 18365844037825924349
+#guard num ((key terms.digest).take 8) == 4951105666062341421
+#guard num ((key gateVk).take 8) == 2088683463576640530
+#guard (futamuraSoonGate policyTables [policyVk] promise, futamuraSoonGate policyTables [policyVk] stranger, futamuraSoonGate [] [policyVk] promise) == (true, false, false)
+
+/-- What the episode that is under way comes to for a reflex. -/
+def episodeOf (H : Host Reflex) (s : Agent Reflex) : Option Outcome :=
+  s.cut.bind fun c => (H.beacon (c.slot + 1)).bind fun b => (H.thought (s.asks c) (H.seed (s.asks c) b) none).map (outcome terms (s.asks c))
+
+-- The first episode makes the promise under the key in the terms, and not the stranger's.
+#guard (states[6]?.bind (episodeOf (host terms me beacons))).map (fun o => o.soons.map (·.soonId)) == some [42#64]
 
 /-! A brain's. What it gives is written here, and the receiver takes the proof `[1]` for it and the receipt `[2]`. -/
 
@@ -260,10 +305,10 @@ def brainStates : List (Agent Reflex) := runs proved { mind := .vk brain } brain
 #guard brainStates.length == 9
 -- The payment over the cap is not made. The call's money is the keeper's but for the answer's fee, which goes to the treasury when nobody proves the episode that would read it.
 #guard brainStates.getLast?.map (fun s => (s.held, s.treasury, s.memory, s.spent, s.episode, s.dues)) == some (2555000, 2555000, [11, 12], 450000, 2, [])
-#guard (inWords (({ mind := .vk brain, memory := [5] } : Agent Reflex).asks ⟨3, [⟨alice, [1, 2], 5000⟩], false, 5000, 7, 8⟩) bob).map (fun l => (l.length, l.foldl (fun h x => (h * 31 + x.toNat) % 2 ^ 64) 0)) == some (224, 10782233073417586279)
+#guard (inWords (({ mind := .vk brain, memory := [5] } : Agent Reflex).asks ⟨3, [⟨alice, [1, 2], 5000⟩], false, 5000, 7, 8, [], [], 0⟩) bob).map (fun l => (l.length, l.foldl (fun h x => (h * 31 + x.toNat) % 2 ^ 64) 0)) == some (224, 10782233073417586279)
 def brainCommitments : List Nat :=
-  [10828486864380985231, 6794194400976429140, 1232618190506739126, 4769647853594337965, 11824066874847510646, 13751237668029580127, 9293858582828508883,
-    8114962024285626003, 15632033206011791837]
+  [14728500411291221409, 3963342862860318955, 14039740066321070013, 14927620741963608020, 945027380999116532, 12497554850727073292, 2090489074261511490,
+    6397604434025079592, 17730166211583432079]
 #guard firsts brainStates == brainCommitments
 
 /-! And one that asks for the same call twice in each of two episodes. The receipt `[n]` is of the call number `n`, two to an episode. -/
@@ -289,9 +334,60 @@ def callStates : List (Agent Reflex) := runs answered { mind := .vk brain } call
 #guard callStates[8]?.map (fun s => (s.dues.map (·.way), (step answered terms 10 s (.fulfil keeper [2])).isSome, (step answered terms 10 s (.fulfil bob [2])).isSome)) ==
   some ([.call ⟨1, 0⟩, .call ⟨1, 1⟩], true, false)
 def callCommitments : List Nat :=
-  [10828486864380985231, 6794194400976429140, 110782865361703044, 1849261634376250886, 2570948704958461858, 18122505788161277898, 13811982155306458581,
-    16800241881076697748, 9617837499750783677, 9923670086960097995, 6769926017606140858]
+  [14728500411291221409, 3963342862860318955, 17676001034057764111, 7133646485373621135, 7211085783543912033, 766624625659712097, 11987680421520726510,
+    17030232049009223438, 574058101572139794, 5071031566408431984, 1807981841818854734]
 #guard firsts callStates == callCommitments
+
+/-! Another asset. Two letters ask for asset 7 in one epoch, whose cap is 1,000. -/
+
+def assetMoves : List (Nat × Move Reflex) :=
+  [(1, .fund 3_000_000), (1, .fundVec [(7#64, 5000)]), (2, .mail ⟨alice, [3, 250], 5000⟩), (3, .cut), (5, .crank none), (6, .collectAsset 0), (7, .mail ⟨alice, [3, 50], 5000⟩), (8, .cut),
+    (10, .crank none), (70, .lapseAsset 0)]
+def assetStates : List (Agent Reflex) := runs (host terms me beacons) { mind } assetMoves
+
+#guard assetStates.length == 11
+-- The first letter: 600 for Alice; 600 more would be over the cap; asset 8 has no cap; 250 and 100 are within it.
+#guard assetStates[5]?.map (fun s => (s.assetVaults.map fun v => (v.asset, v.treasury, v.spent), s.assetDues.map (·.deltas))) ==
+  some ([(7#64, 4050, 950)], [[(7#64, 600)], [(7#64, 250), (7#64, 100)]])
+-- The second letter: 50 would be within the cap and the 100 after it not, so neither is paid. What Bob did not collect goes back, and lamports are not touched.
+#guard assetStates.getLast?.map (fun s => (s.assetVaults.map fun v => (v.asset, v.treasury, v.spent), s.assetDues.length, s.memory, s.treasury, s.spent)) ==
+  some ([(7#64, 4400, 950)], 0, [0, 0, 0, 0, 2], 3_000_000, 0)
+-- Lamports are no other asset, an asset is funded with something, and one that the terms do not name is not taken.
+#guard [[(0#64, 5)], [(7#64, 0)], [(8#64, 5)], []].all fun ds => (step (host terms me beacons) terms 1 { mind } (.fundVec ds)).isNone
+def assetCommitments : List Nat :=
+  [8710041778485480405, 2014366778518855054, 5763291993002807244, 14220466950444252316, 5885123109903274890, 5424298593505912775, 7848398710656295395,
+    7797673691888881576, 8358309721353179371, 2770674086614321664, 5799005780292784607]
+#guard firsts assetStates == assetCommitments
+
+/-! A brain's thought whose acts take more than one place: a letter of three words, a promise, and a payment of asset 7 in two parts. -/
+
+def brainPromise : PanZk.Bushel.Soonvar.SoonPortHeader := { promise with soonId := 77#64, mode := .arg }
+def gives3 : List (BitVec 64) :=
+  let place := fun (n : Nat) (k : Key) (a b : Nat) => BitVec.ofNat 64 n :: Brain.ofKey k ++ [BitVec.ofNat 64 a, BitVec.ofNat 64 b]
+  let more := fun (ws : List (BitVec 64)) => (8#64 :: ws ++ List.replicate 9 0#64).take 10
+  let h := brainPromise
+  List.replicate 9 0#64 ++ place 3 bob 6000 3 ++ more [41#64, 42#64, 43#64] ++ place 6 gateVk 77 0 ++
+    more [h.openEra, h.expiryEra, h.fullMembraneRoot.1, h.fullMembraneRoot.2.1, h.fullMembraneRoot.2.2.1, h.fullMembraneRoot.2.2.2, h.stapledValueDigest.1, h.stapledValueDigest.2.1,
+      h.stapledValueDigest.2.2.1] ++
+    more [h.stapledValueDigest.2.2.2, h.latticeBoundDigest.1, h.latticeBoundDigest.2.1, h.latticeBoundDigest.2.2.1, h.latticeBoundDigest.2.2.2] ++
+    place 9 alice 2 0 ++ more [7#64, 300#64, 7#64, 200#64] ++ List.replicate 10 0#64
+
+#guard gives3.length == 89
+#guard (readThought gives3).acts == [.write bob [41, 42, 43] 6000, .soon brainPromise, .payVec alice [(7#64, 300), (7#64, 200)]]
+-- A place that goes on from nothing is no act, and a promise without both of its further places is none.
+#guard (readThought (gives3.drop 10 ++ List.replicate 10 0#64)).acts == [.soon brainPromise, .payVec alice [(7#64, 300), (7#64, 200)]]
+#guard (readThought (gives3.take 49 ++ List.replicate 40 0#64)).acts == [.write bob [41, 42, 43] 6000]
+
+def brain3Moves : List (Nat × Move Reflex) :=
+  [(1, .fund 3_000_000), (1, .fundVec [(7#64, 5000)]), (2, .mail ⟨alice, [1], 5000⟩), (3, .cut), (5, .crank (some ⟨gives3, [1]⟩))]
+def brain3States : List (Agent Reflex) := runs proved { mind := .vk brain } brain3Moves
+
+#guard brain3States.length == 6
+#guard brain3States.getLast?.map (fun s => (s.dues, s.assetDues, s.assetVaults.map fun v => (v.asset, v.treasury, v.spent), s.treasury, s.spent)) ==
+  some ([⟨bob, 6000, .letter [41, 42, 43], 53⟩], [⟨alice, [(7#64, 300), (7#64, 200)], 53⟩], [(7#64, 4500, 500)], 2_994_000, 6000)
+def brain3Commitments : List Nat :=
+  [14728500411291221409, 3963342862860318955, 15191162383234649067, 11438123305852807159, 14261909600366135310, 6944566939852053091]
+#guard firsts brain3States == brain3Commitments
 
 end Kat
 

@@ -1,8 +1,9 @@
 //! Unified Constrained, Lattice-Narrowing (`LVar`), Remotely-Pipelinable `Soonvar<T>`
 //! & Standing Multi-Fire Reactivity (`EventStream` + `ReactiveTrigger`).
 //!
-//! Written by hand after Lean `PanZk.Bushel.Soonvar`. The theorems there are of the Lean definitions, and nothing compares
-//! this file with them. It consolidates the legacy split
+//! Written after Lean `PanZk.Bushel.Soonvar`, matching its `SoonPortHeader` 24-word canonical
+//! `TurboSHAKE256` (`ts12`) sponge payload and `membraneStackRoot` word-for-word (`Soonvar.Kat`).
+//! It consolidates the legacy split
 //! between `captp_vat::ZkPromise` and `IdealVatWorld::PendingHole` into ONE canonical type:
 //!
 //! 1. **Canonical `48 B` `DRGLINK/BUS/v1` [`SoonPortHeader`]:**
@@ -34,11 +35,19 @@ use crate::bushel_host::{BushelId, Digest50, PrincipalId, Target, words_bytes};
 use crate::captp_vat::{MembraneId, MembraneRegistry, SwissCap, VatId, VatOp, merge_membrane_stacks};
 use crate::prefix_umem::{PrefixRadixUmem, RegionScope, UmemDiffEntry};
 use crate::zolean::{BusPortDir, ZoleanBusPort};
-use crate::{bus_commit256_to_digest48, bus_port_commit_256, drglink_bus_commit48};
+use crate::{bus_commit256_to_digest48, bus_port_commit_256, drglink_bus_commit48, ts12};
 
 /// Canonical `DRGLINK/BUS/v1` schema ID for `Soonvar` ports (`"SOONVR01"` LE),
 /// matching `PanZk.Bushel.Soonvar.schemaSoonvarPortV1`.
 pub const SCHEMA_SOONVAR_PORT_V1: u64 = 0x3130_5256_4E4F_4F53;
+
+/// Domain separator for `SoonPortHeader` payload hashing (`"SOONHDR1"` LE),
+/// matching `PanZk.Bushel.Soonvar.domSoonHeader`.
+pub const DOM_SOON_HEADER: u64 = 0x3152_4448_4E4F_4F53;
+
+/// Domain separator for full 256-bit membrane-stack root (`"SOONMEM1"` LE),
+/// matching `PanZk.Bushel.Soonvar.domSoonMembraneRoot`.
+pub const DOM_SOON_MEMBRANE_ROOT: u64 = 0x314D_454D_4E4F_4F53;
 
 /// Default `ClockWheel` bucket stride (eras per bucket) for O(1) expiry bucket indexing.
 pub const DEFAULT_SOON_BUCKET_STRIDE: u64 = 64;
@@ -92,11 +101,58 @@ fn bytes32_to_words4(b: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-/// Canonical full 256-bit digest over a transitive membrane stack (zero 64-bit truncation!).
+fn words4_to_bytes32(w: [u64; 4]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, word) in w.into_iter().enumerate() {
+        out[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Split a 50-byte `Digest50` into 7 little-endian 64-bit words, matching `PanZk.Bushel.Soonvar.d50Words`.
+pub fn d50_words(d: &Digest50) -> [u64; 7] {
+    core::array::from_fn(|k| {
+        let start = 8 * k;
+        let end = (start + 8).min(50);
+        let mut buf = [0u8; 8];
+        buf[..end - start].copy_from_slice(&d[start..end]);
+        u64::from_le_bytes(buf)
+    })
+}
+
+/// Sponge-absorb a finite slice of 64-bit words 4 words at a time through `ts12`,
+/// matching `PanZk.Bushel.Soonvar.spongeFoldWords` word-for-word.
+///
+/// A tail of one, two or three words is padded with zeros and its count; a slice whose length is a multiple of
+/// four gets no closing block. The fold by itself does not separate lengths: `[w]` and `[w, 0, 0, 1]` give one
+/// digest from one accumulator. It is private for that reason, and each caller fixes the length:
+/// [`SoonPortHeader::payload_words`] folds a `[u64; 24]`, and [`full_membrane_stack_root`] puts the length in the
+/// first accumulator.
+fn sponge_fold_words(mut acc: [u64; 4], words: &[u64]) -> [u64; 4] {
+    let mut chunks = words.chunks_exact(4);
+    for c in &mut chunks {
+        acc = ts12([acc[0], acc[1], acc[2], acc[3], c[0], c[1], c[2], c[3]]);
+    }
+    match chunks.remainder() {
+        [] => acc,
+        &[w0] => ts12([acc[0], acc[1], acc[2], acc[3], w0, 0, 0, 1]),
+        &[w0, w1] => ts12([acc[0], acc[1], acc[2], acc[3], w0, w1, 0, 2]),
+        &[w0, w1, w2] => ts12([acc[0], acc[1], acc[2], acc[3], w0, w1, w2, 3]),
+        _ => unreachable!(),
+    }
+}
+
+/// Canonical full 256-bit digest over a transitive membrane stack (zero 64-bit truncation!),
+/// matching `PanZk.Bushel.Soonvar.membraneStackRoot`.
+///
+/// The length of the stack is the second word of the first accumulator, so stacks of different lengths start from
+/// different accumulators. The root of the empty stack is that accumulator itself,
+/// `(DOM_SOON_MEMBRANE_ROOT, 0, 0, 0)`.
 pub fn full_membrane_stack_root(membranes: &[MembraneId]) -> [u8; 32] {
-    let len_le = (membranes.len() as u64).to_le_bytes();
-    let body = words_bytes(membranes);
-    ts256_32(b"DRGLINK/SOON/MEMBRANE-ROOT/v1", &[&len_le, &body])
+    words4_to_bytes32(sponge_fold_words(
+        [DOM_SOON_MEMBRANE_ROOT, membranes.len() as u64, 0, 0],
+        membranes,
+    ))
 }
 
 /// Whether a pipelined call passes a `Soonvar` as an argument or invokes an operation *on* an
@@ -134,23 +190,47 @@ pub struct SoonPortHeader {
 }
 
 impl SoonPortHeader {
-    /// Canonical 256-bit (`4 x u64`) payload words binding EVERY field of this header.
+    /// The 24 canonical 64-bit words of this header, matching `PanZk.Bushel.Soonvar.SoonPortHeader.canonicalWords`.
+    pub fn canonical_words(&self) -> [u64; 24] {
+        let mem = bytes32_to_words4(&self.full_membrane_root);
+        let stp = bytes32_to_words4(&self.stapled_value_digest);
+        let lat = bytes32_to_words4(&self.lattice_bound_digest);
+        let vk = d50_words(&self.constraint_book_vk);
+        [
+            DOM_SOON_HEADER,
+            self.soon_id,
+            self.mode.tag(),
+            self.open_era,
+            self.expiry_era,
+            mem[0],
+            mem[1],
+            mem[2],
+            mem[3],
+            stp[0],
+            stp[1],
+            stp[2],
+            stp[3],
+            lat[0],
+            lat[1],
+            lat[2],
+            lat[3],
+            vk[0],
+            vk[1],
+            vk[2],
+            vk[3],
+            vk[4],
+            vk[5],
+            vk[6],
+        ]
+    }
+
+    /// Canonical 256-bit (`4 x u64`) payload words binding EVERY field of this header,
+    /// matching `PanZk.Bushel.Soonvar.SoonPortHeader.payload` word-for-word on `ts12`.
     pub fn payload_words(&self) -> [u64; 4] {
-        let mode_le = self.mode.tag().to_le_bytes();
-        let digest = ts256_32(
-            b"DRGLINK/SOON/HEADER/v1",
-            &[
-                &self.soon_id.to_le_bytes(),
-                &mode_le,
-                &self.constraint_book_vk,
-                &self.full_membrane_root,
-                &self.open_era.to_le_bytes(),
-                &self.expiry_era.to_le_bytes(),
-                &self.stapled_value_digest,
-                &self.lattice_bound_digest,
-            ],
-        );
-        bytes32_to_words4(&digest)
+        sponge_fold_words(
+            [DOM_SOON_HEADER, SCHEMA_SOONVAR_PORT_V1, 0, 0],
+            &self.canonical_words(),
+        )
     }
 
     /// Compute the canonical salted `48 B` `DRGLINK/BUS/v1` port (`ZoleanBusPort`), `256`-bit
@@ -1665,5 +1745,91 @@ mod tests {
         assert!(visited <= 4);
         assert!(trig.fire_on_event(&evs[0], |_, _| true, |_, ev| Ok(ev.seq)).unwrap().is_some());
         assert_eq!(trig.fire_count, 4);
+    }
+
+    /// The vectors of `PanZk.Bushel.Soonvar.Kat`: the empty stack, each of the three padded tails, one full block.
+    #[test]
+    fn membrane_stack_roots_of_lengths_zero_to_four_match_lean_kat() {
+        let root = |ms: &[MembraneId]| bytes32_to_words4(&full_membrane_stack_root(ms));
+        assert_eq!(root(&[]), [DOM_SOON_MEMBRANE_ROOT, 0, 0, 0]);
+        assert_eq!(
+            root(&[11]),
+            [
+                0xf7a1_f974_7aa2_7269,
+                0x77b7_c84e_0806_aab6,
+                0x8b81_163d_84d5_496c,
+                0xe83d_53e4_c7fd_505d,
+            ]
+        );
+        assert_eq!(
+            root(&[11, 22]),
+            [
+                0xb85a_251f_36c3_8670,
+                0x16b0_8796_c728_afce,
+                0x0f4d_b52d_8c31_fcc3,
+                0xf086_bcd7_dbbd_58ae,
+            ]
+        );
+        assert_eq!(
+            root(&[11, 22, 33]),
+            [
+                0xe3d7_fff5_09d0_0e8d,
+                0xa54a_ca9e_39ac_7f64,
+                0xb600_66a9_1b9a_bcc8,
+                0xc9cc_700f_dd5f_38ef,
+            ]
+        );
+        assert_eq!(
+            root(&[11, 22, 33, 44]),
+            [
+                0x4c0f_06ee_58c2_b893,
+                0x78d4_af3d_51de_d812,
+                0xd2c0_cb07_e36d_5fcb,
+                0x6bdd_85cc_7915_912c,
+            ]
+        );
+    }
+
+    /// The fold without a length in the accumulator takes `[7]` and `[7, 0, 0, 1]` to one digest; the stack root,
+    /// which has the length in it, separates them.
+    #[test]
+    fn membrane_stack_root_separates_what_the_bare_fold_does_not() {
+        let acc = [DOM_SOON_MEMBRANE_ROOT, 0, 0, 0];
+        assert_eq!(sponge_fold_words(acc, &[7]), sponge_fold_words(acc, &[7, 0, 0, 1]));
+        assert_ne!(full_membrane_stack_root(&[7]), full_membrane_stack_root(&[7, 0, 0, 1]));
+    }
+
+    #[test]
+    fn soon_port_header_and_membrane_root_match_lean_kat() {
+        let mem_root = full_membrane_stack_root(&[11, 22, 33]);
+        assert_eq!(
+            bytes32_to_words4(&mem_root),
+            [
+                0xe3d7_fff5_09d0_0e8d,
+                0xa54a_ca9e_39ac_7f64,
+                0xb600_66a9_1b9a_bcc8,
+                0xc9cc_700f_dd5f_38ef,
+            ]
+        );
+        let vk_seq: Digest50 = core::array::from_fn(|i| i as u8);
+        let hdr = SoonPortHeader {
+            soon_id: 42,
+            mode: PipelineMode::CalleeTarget,
+            constraint_book_vk: vk_seq,
+            full_membrane_root: mem_root,
+            open_era: 100,
+            expiry_era: 500,
+            stapled_value_digest: words4_to_bytes32([0x101, 0x102, 0x103, 0x104]),
+            lattice_bound_digest: words4_to_bytes32([0x201, 0x202, 0x203, 0x204]),
+        };
+        assert_eq!(
+            hdr.payload_words(),
+            [
+                0x0f09_a464_08d4_d0cb,
+                0xa71a_7ecc_a27a_a232,
+                0x3c0b_3294_e255_5c1f,
+                0xa106_e1ec_3cc0_7a6d,
+            ]
+        );
     }
 }

@@ -56,25 +56,73 @@ def inWords {M : Type} (p : Prompt M) (seed : Digest) : Option (List Word64) :=
 /-- How many words that are. -/
 def inCount : Nat := 24 + 8 * 25
 
-/-- An act: its number, a key, an amount and one more word. -/
-def readAct (ws : List Word64) : Option Act :=
-  let at_ := fun i => ws.getD i 0#64
-  let key := Brain.toKey ((ws.drop 1).take 7)
+/-- Collect 9 payload words (`1..9`) per consecutive continuation slot (`tag == 8`) starting at `slotIdx`. -/
+def collectContWords (actWords : List Word64) : Nat → Nat → List Word64
+  | _, 0 => []
+  | slotIdx, fuel + 1 =>
+    let slot := (actWords.drop (10 * slotIdx)).take 10
+    if slot.getD 0 0#64 == 8#64 then
+      ((slot.drop 1).take 9) ++ collectContWords actWords (slotIdx + 1) fuel
+    else []
+
+/-- Decode act slot `i` from the 80 act words (`8` slots of `10` words). Continuation slots (`tag == 8`)
+extend `Act.write` to multi-word payloads, `Act.soon` to full 24-word `SoonPortHeader`s, and `Act.payVec`
+to multi-asset `DeltaVec` legs while keeping `GIVES = 89` words fixed. -/
+def readActAt (actWords : List Word64) (i : Nat) : Option Act :=
+  let slot := (actWords.drop (10 * i)).take 10
+  let at_ := fun j => slot.getD j 0#64
+  let key := Brain.toKey ((slot.drop 1).take 7)
+  let cont := collectContWords actWords (i + 1) (Brain.acts - (i + 1))
   match (at_ 0).toNat with
   | 1 => some (.pay key (at_ 8).toNat)
   | 2 => some (.send key (at_ 8).toNat)
-  | 3 => some (.write key [(at_ 9).toNat] (at_ 8).toNat)
+  | 3 =>
+    let nextTag := (actWords.drop (10 * (i + 1))).getD 0 0#64
+    if i + 1 < Brain.acts && nextTag == 8#64 then
+      let n := min (Brain.words * 4) (at_ 9).toNat
+      some (.write key ((cont.take n).map (·.toNat)) (at_ 8).toNat)
+    else
+      some (.write key [(at_ 9).toNat] (at_ 8).toNat)
   | 4 => some (.wake (at_ 9).toNat)
   | 5 => some (.become key)
-  | 6 => some (.tool (at_ 9).toNat)
+  | 6 =>
+    let s1 := (actWords.drop (10 * (i + 1))).take 10
+    let s2 := (actWords.drop (10 * (i + 2))).take 10
+    if i + 2 < Brain.acts && s1.getD 0 0#64 == 8#64 && s2.getD 0 0#64 == 8#64 then
+      let mode? : Option PanZk.Bushel.Soonvar.PipelineMode :=
+        match (at_ 9).toNat with
+        | 0 => some .arg
+        | 1 => some .calleeTarget
+        | _ => none
+      mode?.map fun mode => .soon
+        { soonId := at_ 8
+        , mode := mode
+        , constraintBookVk := key
+        , openEra := s1.getD 1 0#64
+        , expiryEra := s1.getD 2 0#64
+        , fullMembraneRoot := (s1.getD 3 0#64, s1.getD 4 0#64, s1.getD 5 0#64, s1.getD 6 0#64)
+        , stapledValueDigest := (s1.getD 7 0#64, s1.getD 8 0#64, s1.getD 9 0#64, s2.getD 1 0#64)
+        , latticeBoundDigest := (s2.getD 2 0#64, s2.getD 3 0#64, s2.getD 4 0#64, s2.getD 5 0#64) }
+    else none
   | 7 => some (.ask key (at_ 8).toNat)
+  | 9 =>
+    let count := min 4 (at_ 8).toNat
+    if 0 < count && 2 * count ≤ cont.length then
+      let pairs := (List.range count).map fun k => (cont.getD (2 * k) 0#64, (cont.getD (2 * k + 1) 0#64).toNat)
+      some (.payVec key pairs)
+    else none
   | _ => none
+
+/-- Single-slot wrapper used when inspecting a standalone 10-word act slice. -/
+def readAct (ws : List Word64) : Option Act :=
+  readActAt ws 0
 
 /-- What a brain gives: how many words of memory, eight places for them, and eight acts of ten words. -/
 def readThought (ws : List Word64) : Thought where
   memory := (((ws.drop 1).take Brain.memory).map (·.toNat)).take (ws.getD 0 0#64).toNat
-  acts := (List.range Brain.acts).filterMap fun i => readAct ((ws.drop (9 + 10 * i)).take 10)
+  acts := (List.range Brain.acts).filterMap fun i => readActAt (ws.drop 9) i
 
+set_option exponentiation.threshold 512 in
 theorem Brain.ofLetters_length : ∀ (n : Nat) (ls : List Letter), (Brain.ofLetters n ls).length = n * 25
   | 0, _ => by simp [Brain.ofLetters]
   | n + 1, [] => by simp [Brain.ofLetters, Brain.ofLetter, Brain.ofKey, Brain.padded, Brain.words, Brain.ofLetters_length n []]; omega
