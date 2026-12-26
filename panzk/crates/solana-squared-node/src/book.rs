@@ -2507,11 +2507,12 @@ impl Work {
     /// The leg by which the `(SLBC, SLRN)` kernel bounty contract at `address` makes `action`, its proof, and lamports gained.
     fn kernel_contract(&mut self, address: &str, action: KernelMove, salt: Root, payout: KernelPayout, signature: Option<[u8; 64]>) -> Result<(StepLeg, Proof, i64), String> {
         let key = key_of(&decode_hex_exact("address_hex", address)?);
-        let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
-        let (after, gain, _) = before.after(&terms, &action)?;
+        let (terms, current) = self.state.kernel_contracts.get_mut(&key).ok_or("no kernel contract there")?;
+        let terms = *terms;
+        let (after, gain, _, commitment) = current.after_with_commitment(&terms, &action)?;
         let gain = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-        let leg = leg(key, short(&after.commitment(&terms)?), gain, (NATIVE, 0), Auth::Claimed);
-        self.state.kernel_contracts.insert(key, (terms, after));
+        let leg = leg(key, short(&commitment), gain, (NATIVE, 0), Auth::Claimed);
+        let before = std::mem::replace(current, after);
         Ok((leg, Proof::KernelBounty(Box::new(KernelLeg { terms, before, action, salt, payout, signature })), gain))
     }
 
