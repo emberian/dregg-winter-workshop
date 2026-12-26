@@ -24,7 +24,7 @@ fn paid(order: Option<u8>, lamports: &str, nonce: u64) -> Value {
         shield["order"] = json!(hex(&[o; 32]));
     }
     let signed: Vec<String> = (0..nonce).map(|n| n.to_string()).collect();
-    let request = json!({ "update": { "nonce": nonce.to_string(), "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": lamports, "fee": "5000", "what": { "shield": shield }, "slot": "4", "salt": hex(&[1; 32]), "signed": signed } });
+    let request = json!({ "update": { "nonce": nonce.to_string(), "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": lamports, "fee": "5000", "what": { "shield": shield }, "until": "4", "salt": hex(&[1; 32]), "signed": signed } });
     let shown = ask("review", json!({ "request": request, "pins": pins })).unwrap();
     assert_eq!(shown["refused"], Value::Null);
     ask("authorize", json!({ "request": request, "pins": pins, "shown": shown["shown"], "random": hex(&[1; 32]) })).unwrap()["paid"].clone()

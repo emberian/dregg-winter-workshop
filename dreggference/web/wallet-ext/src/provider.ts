@@ -88,7 +88,7 @@ export type ShieldedFeature = { readonly [Shielded]: {
   readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint; gate?: Policy }) => Promise<ProvedSpend>;
 } };
 /** Signed by one-time keys: of the account that pays, and of the one that is paid if it is in the ledger (`wallet-wasm/src/update.rs` `Signed`). */
-export type SignedUpdate = { auth: readonly Uint8Array[]; from: string; to: string | null; slot: string; /** The transaction's digest: a batch that has the update has it. */ tx: string; readonly paid: Record<string, unknown> | null;
+export type SignedUpdate = { auth: readonly Uint8Array[]; from: string; to: string | null; /** The last slot it is good in: send it again as it is until then. */ until: string; /** The transaction's digest: a batch that has the update has it. */ tx: string; readonly paid: Record<string, unknown> | null;
   /** The next tree of keys, where this one is nearly used up: the update puts the account under it. */
   readonly change: Record<string, unknown> | null };
 export type OneTimeFeature = { readonly [OneTime]: {
@@ -202,8 +202,8 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
         key: async account => { own(account); return unhex(await transport.request({ method: "oneTimeKey" }) as string); },
         made: async account => { own(account); await transport.request({ method: "madeOneTime" }); },
         sign: async ({ account, update }) => {
-          const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; slot: string; tx: string; paid?: Record<string, unknown> | null; change?: Record<string, unknown> | null };
-          return { auth: r.auth.map(unhex), from: r.from, to: r.to, slot: r.slot, tx: r.tx, paid: r.paid ?? null, change: r.change ?? null };
+          const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; until: string; tx: string; paid?: Record<string, unknown> | null; change?: Record<string, unknown> | null };
+          return { auth: r.auth.map(unhex), from: r.from, to: r.to, until: r.until, tx: r.tx, paid: r.paid ?? null, change: r.change ?? null };
         } },
       [Naming]: { version: "1.0.0" as const,
         take: async ({ account, name, address, replaces }) =>

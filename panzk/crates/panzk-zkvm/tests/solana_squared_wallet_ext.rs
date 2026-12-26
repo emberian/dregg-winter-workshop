@@ -96,7 +96,7 @@ fn link_seed() -> [u8; 32] {
     out
 }
 
-/// An account of one-time keys pays out to L1, into a link, and is paid out of one that somebody tried to take from before.
+/// Each signature is good up to the slot 4, which it carries. An account of one-time keys pays out to L1, into a link, and is paid out of one that somebody tried to take from before.
 #[test]
 fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
     let v = vectors();
@@ -121,7 +121,7 @@ fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
             if key == link {
                 let s = keys.sign(nonce, &digest).unwrap();
                 assert!(vk == keys.vk() && sig_ok(&vk, nonce, &digest, &s));
-                assert_eq!(digest50_framed(b"signature", &[&s.to_bytes()])[..], signed[2][..], "{name}");
+                assert_eq!(digest50_framed(b"signature", &[&s.to_bytes_until(4)])[..], signed[2][..], "{name}");
             }
         }
     }

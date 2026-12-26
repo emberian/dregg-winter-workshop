@@ -5,6 +5,9 @@ import type { NodeDesk, NodeSets, NodeTree } from "./credentials.ts";
 import type { Published } from "./tape.ts";
 import { encode } from "./wire.ts";
 
+/** For how many slots after the next one a one-time key signs. A batch is a slot. Whichever batch up to the last of them takes the action, one key signed it once: so what waited at the
+ *  door, or missed its batch, is sent again as it is (`GOOD_FOR` in the node's journey.rs). */
+export const SIGNED_FOR = 64n;
 /** How long a node may take: an action is answered when its batch is certified. */
 const LOOK = 20_000, ACT = 300_000;
 

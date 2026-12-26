@@ -191,11 +191,11 @@ function network1(vault = h(32)) {
       throw new Error("not played: " + JSON.stringify(r).slice(0, 200));
     } };
     const party = { core, account: { address: base58, publicKey: ME }, network: async () => n, pins: async () => ({}), lists: () => ({ get: async k => structuredClone(store.get(k)), set: async (k, v) => { store.set(k, structuredClone(v)); } }),
-      // A transaction is of what it moves and of its salt, whichever slot it is signed for.
+      // A transaction is of what it moves and of its salt, whichever slot it is good up to.
       approve: async ({ update: u }) => { const [kind, x] = Object.entries(u.what)[0], from = kind === "take" ? LINK(x.link.seed) : at, to = kind === "take" ? at : x.link ? LINK(x.link.seed) : null;
         const tx = Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(name + kind + u.salt))).toString("hex");
-        net.signed = { tx, from, to, nonce: BigInt(u.nonce) };
-        return { auth: ["aa"], change: null, from, to, tx, slot: String(net.batches.length + 1), paid: null }; },
+        net.signed = { tx, from, to, nonce: BigInt(u.nonce) }; net.signings = (net.signings ?? 0) + 1;
+        return { auth: ["aa" + net.signings], change: null, from, to, tx, until: String(net.batches.length + 1 + (net.lasts ?? 64)), paid: null }; },
       holdings: async () => [], claims: async () => [], oneTimeKey: async () => h(32), madeOneTime: async () => { made = true; }, readsLetters: () => false, letters: async () => [] };
     // The played module says of a batch what the node said it was.
     const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); })), fetched = globalThis.fetch;
@@ -248,6 +248,56 @@ test("a payment whose answer was lost is found by its transaction, and in the ba
   net.takes = () => { make(["98".repeat(32)]); done(net.signed, 1000); return { dies: true }; };
   const e = await ana.ledger.give(1000n);
   assert.deepEqual([e.seq, net.sent.length], ["2", 1]);
+});
+
+test("a payment that batches go without is sent again as it is, and signed once", async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  // Three batches are made without it, others' come meanwhile, and one answer is that the door is busy.
+  net.takes = (_, times) => { if (times < 4) { make([]); return { seq: make(["96".repeat(32)]) }; } if (times === 4) { make([]); return { refuses: "no room left in this batch" }; } return { seq: done(net.signed, 1000) }; };
+  const e = await ana.ledger.give(1000n);
+  assert.deepEqual([net.signings, net.sent.length, e.seq], [1, 5, String(net.batches.length - 1)]);
+  assert.equal(new Set(net.sent.map(a => JSON.stringify(a))).size, 1, "the same action each time");
+});
+
+test("the account goes on elsewhere while a first copy may still be taken, and both copies are one payment", async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA), txs = [];
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  net.takes = (_, times) => {
+    txs.push(net.signed.tx);
+    if (times === 1) { net.accounts.set(ANA, { nonce: 4, lamports: 1e9 }); return { seq: make([]) }; }
+    if (times === 2) return { refuses: "Refused: a nonce that the account has gone past" };
+    return { seq: done(net.signed, 1000) };
+  };
+  const e = await ana.ledger.give(1000n);
+  // The ledger does a transaction once, so the second may be signed while the first is about.
+  assert.deepEqual([net.signings, txs.length, new Set(txs).size, net.signed.nonce, e.status], [2, 3, 1, 4n, "done"]);
+});
+
+test("whoever gives up while a copy may still be taken does not say that nothing was done", async () => {
+  const { net, wallet, make } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  // One batch goes without it, and from then on the node wants none of it.
+  const real = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...x) => real(f, Math.min(ms, 5), ...x);
+  try {
+    net.takes = (_, times) => times === 1 ? { seq: make([]) } : { refuses: "more than the account has" };
+    await assert.rejects(ana.ledger.give(1000n), /^Error: Submission unconfirmed\./);
+  } finally { globalThis.setTimeout = real; }
+  assert.equal(net.signings, 1);
+  assert.equal(ana.store.get("activity")[0].status, "unconfirmed");
+});
+
+test("a payment is signed once more when its last slot is over, and no third time", async () => {
+  const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 }); net.lasts = 3;
+  net.takes = () => ({ seq: make([]) });
+  await assert.rejects(ana.ledger.give(1000n), /before its last slot, so nothing was done/);
+  assert.equal(net.signings, 2);
+  assert.equal(new Set(net.sent.map(a => a.auth_hex)).size, 2);
+  // The second one arrives.
+  net.takes = a => ({ seq: a.auth_hex === "aa4" ? done(net.signed, 1000) : make([]) });
+  await ana.ledger.give(1000n);
+  assert.equal(net.accounts.get(ANA).lamports, 1e9 - 1000);
 });
 
 test("that the wallet did something else elsewhere is no sign that this was done", async () => {

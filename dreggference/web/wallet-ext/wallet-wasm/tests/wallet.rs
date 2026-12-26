@@ -639,7 +639,7 @@ fn a_header_is_taken_with_its_committee_and_its_data() {
 /// A vault that a node shows has settled what the committee certified, all batches up to there, or it is not taken.
 #[test]
 fn a_vault_from_a_node_is_taken_with_the_header_of_its_last_batch() {
-    use dsig_solana_wire::bridge_vault::{V_DEPOSITS, V_LAST_BATCH, V_SEQ, V_STATE, VAULT_SEED, VAULT_SPACE};
+    use dsig_solana_wire::bridge_vault::{V_DEPOSITS, V_INBOX, V_INBOX_CHAIN, V_LAST_BATCH, V_SEQ, V_STATE, V_TAKEN, VAULT_SEED, VAULT_SPACE};
     let (anchor, p) = package(8);
     let (a, bytes) = (anchor.to_bytes(), p.to_bytes());
     let mut vault = vec![0; VAULT_SPACE];
@@ -650,9 +650,11 @@ fn a_vault_from_a_node_is_taken_with_the_header_of_its_last_batch() {
     vault[V_STATE..V_LAST_BATCH].copy_from_slice(&p.header.post_state);
     vault[V_LAST_BATCH..V_SEQ].copy_from_slice(&p.header.leaves(&H));
     vault[V_SEQ..V_SEQ + 8].copy_from_slice(&(p.header.seq + 1).to_le_bytes());
+    vault[V_INBOX..V_INBOX_CHAIN].copy_from_slice(&p.header.inbox.to_le_bytes());
+    vault[V_INBOX_CHAIN..V_TAKEN].copy_from_slice(&p.header.inbox_chain);
     assert_eq!(settled(&a, &bytes, &vault).unwrap().settled.0, p.header.seq + 1);
-    // Another state, other batches before it, another number, no header, and one that no quorum signed.
-    for at in [V_STATE, V_STATE + 49, V_LAST_BATCH, V_SEQ - 1, V_SEQ] {
+    // Another state, other batches before it, another number, other entries of the inbox taken in, no header, and one that no quorum signed.
+    for at in [V_STATE, V_STATE + 49, V_LAST_BATCH, V_SEQ - 1, V_SEQ, V_INBOX, V_INBOX_CHAIN, V_TAKEN - 1] {
         let mut v = vault.clone();
         v[at] ^= 1;
         assert!(settled(&a, &bytes, &v).unwrap_err().contains("did not certify"), "{at}");
@@ -1183,7 +1185,15 @@ fn an_exit_says_what_everybody_sees() {
 
 /// An update of the wallet's account under its one-time keys: a payment by a link, or out to L1. The wallet signed for all the nonces before.
 fn update(what: Value) -> Value {
-    json!({ "update": { "nonce": "3", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": what, "slot": "4", "salt": hex(&[1; 32]), "signed": ["0", "1", "2"] } })
+    json!({ "update": { "nonce": "3", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": what, "until": "4", "salt": hex(&[1; 32]), "signed": ["0", "1", "2"] } })
+}
+
+/// A leg's signature as an action carries it, and the last slot that it is good in. The signature of a change of key has no slot after it.
+fn until_of(a: &Value) -> (solana2_wallet::engine::step::Signature, u64) {
+    use solana2_wallet::engine::step::Signature;
+    let b = un(a);
+    let (s, last) = b.split_at(Signature::BYTES);
+    (Signature::from_bytes(s).unwrap(), last.try_into().map_or(0, u64::from_le_bytes))
 }
 
 fn link(nonce: &str) -> Value {
@@ -1193,7 +1203,7 @@ fn link(nonce: &str) -> Value {
 
 #[test]
 fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
-    use solana2_wallet::engine::step::{Signature, sig_ok, tx_of, wide};
+    use solana2_wallet::engine::step::{sig_ok, tx_of, wide};
     let me = me();
     let mine = un(&one_time());
     let opens = opens(6);
@@ -1218,17 +1228,18 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
         assert_eq!(uses.len(), s["auth"].as_array().unwrap().len());
         for (u, a) in uses.iter().zip(s["auth"].as_array().unwrap()) {
             let of = if u["account"] == here { mine.clone() } else { assert_eq!(u["account"], opens["address"]); un(&opens["key"]) };
-            let sig = Signature::from_bytes(&un(a)).unwrap();
-            assert_eq!(sig.to_bytes(), un(a));
+            // It carries the last slot that it is good in, which is the one that was asked for.
+            let (sig, until) = until_of(a);
+            assert_eq!((until, sig.to_bytes_until(4)), (4, un(a)));
             assert!(sig_ok(&word(&of), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &sig));
         }
         // The transaction goes by what a batch says of it: its salt, what leaves for Solana, and its accounts, the one that pays first.
         let accounts: Vec<_> = [Some(&s["from"]), Some(&s["to"])].into_iter().flatten().filter(|a| !a.is_null()).map(|a| word(&un(a))).collect();
         let leaves: Vec<_> = if accounts.len() == 1 { vec![(word(&[5; 32]), 5_000)] } else { vec![] };
         assert_eq!(un(&s["tx"]), wide(&tx_of(&word(&un(&u["update"]["salt"])), &leaves, &accounts))[..32]);
-        // The batch may move on while the user reads, and it is the same transaction. Nothing else may.
+        // The batches move on while the user reads, and with another last slot it is the same transaction. Nothing else may.
         let with = |at: &str, v: Value| { let mut o = u.clone(); *o.pointer_mut(at).unwrap() = v; o };
-        let later = sign(&with("/update/slot", json!("5")), &r["shown"]).unwrap();
+        let later = sign(&with("/update/until", json!("5")), &r["shown"]).unwrap();
         assert!(later["uses"][0]["digest"] != uses[0]["digest"] && later["tx"] == s["tx"]);
         for (at, v) in [("/update/nonce", json!("4")), ("/update/lamports", json!("5001")), ("/update/fee", json!("8")), ("/update/commitment", json!(hex(&[2; 50])))] {
             assert!(sign(&with(at, v), &r["shown"]).unwrap_err().contains("not the one that was shown"), "{at}");
@@ -1240,7 +1251,7 @@ fn one_time_keys_sign_what_was_shown_and_say_which_key_did() {
 /// address, the wallet knows it for its own, and signs with it; and so on. The last one-time key signs neither.
 #[test]
 fn the_account_goes_on_to_its_next_key_by_itself() {
-    use solana2_wallet::engine::step::{Signature, change_of, sig_ok, wide};
+    use solana2_wallet::engine::step::{change_of, sig_ok, wide};
     me();
     let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
     let mine = un(&one_time());
@@ -1253,7 +1264,7 @@ fn the_account_goes_on_to_its_next_key_by_itself() {
         u
     };
     let done = |u: &Value| sign(u, &review(u)["shown"]).unwrap();
-    let good = |vk: &[u8], u: &Value, a: &Value| sig_ok(&word(vk), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &Signature::from_bytes(&un(a)).unwrap());
+    let good = |vk: &[u8], u: &Value, a: &Value| sig_ok(&word(vk), u["nonce"].as_str().unwrap().parse().unwrap(), &word(&un(&u["digest"])), &until_of(a).0);
     let before = done(&at(767, None));
     assert!(before["change"].is_null() && before["uses"].as_array().unwrap().len() == 1);
     let (mut key, mut nonce) = (mine.clone(), 768);
@@ -1302,7 +1313,7 @@ fn a_one_time_key_signs_one_message() {
     let shown = review(&u)["shown"].clone();
     let mut seen = std::collections::BTreeMap::new();
     for slot in 4..12 {
-        u["update"]["slot"] = json!(slot.to_string());
+        u["update"]["until"] = json!(slot.to_string());
         let s = sign(&u, &shown).unwrap();
         for x in s["uses"].as_array().unwrap() {
             assert!(seen.insert((x["account"].to_string(), x["nonce"].to_string()), x["digest"].to_string()).is_none());

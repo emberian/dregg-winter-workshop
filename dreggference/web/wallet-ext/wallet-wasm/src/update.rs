@@ -2,8 +2,9 @@
 //! What the wallet does with its account in a ledger whose proof checks the signatures: pay out to Solana, and pay by a link.
 //!
 //! **One-time keys.** Such a ledger's program reads one kind of key, a tree of one-time keys ([`Keys`]), of which each update of the account uses the
-//! next or, of those that signed nothing, a later one. **Each signs one message, in one network** ([`step::plan`]): what the wallet is told it signed ([`Update::signed`]) says where the next is, so a
-//! payment that missed its batch is signed again with a key that signed nothing. An answer says which key it used on what ([`Use`]), and the wallet's `wallet.ts` keeps that before it gives the answer to
+//! next or, of those that signed nothing, a later one. **Each signs one message, in one network** ([`step::plan`]): what the wallet is told it signed ([`Update::signed`]) says where the next is, so what is
+//! signed anew has a key that signed nothing. **A signature names the last slot that it is good in** ([`Signature::to_bytes_until`]), and every batch up to that takes it: a payment that missed one is sent
+//! again as it is, with no other key. An answer says which key it used on what ([`Use`]), and the wallet's `wallet.ts` keeps that before it gives the answer to
 //! anybody. When the account has gone on by something that was not signed here, the same wallet is open somewhere else, and the account changes its key first.
 //!
 //! **They do not run out.** When three quarters of a key's have signed, the wallet signs the account over to its next key in the same answer ([`Change`]), and the update with that: the ledger does
@@ -87,17 +88,17 @@ record! {
         commitment: Hex<50>,
         /// The key that the ledger has the account under. Without it, the first.
         key: Option<H32>,
-        /// The nonces of the account that the wallet signed for, in this network, whatever became of it; none where it does not know of all, since it did not make the account. As the slot is, it is no
+        /// The nonces of the account that the wallet signed for, in this network, whatever became of it; none where it does not know of all, since it did not make the account. As `until` is, it is no
         /// part of what is shown.
         signed: Option<Vec<Num>>,
-        /// Which of the account's next keys it goes over to when that is due: another where the ledger has no place for the first. As the slot is, it is no part of what is shown.
+        /// Which of the account's next keys it goes over to when that is due: another where the ledger has no place for the first. As `until` is, it is no part of what is shown.
         choice: Option<Num>,
         lamports: Num,
         /// Of whoever pays.
         fee: Num,
         what: What,
-        /// The slot of the batch it goes into, which may move on while the user reads: it is no part of what is shown.
-        slot: Num,
+        /// The last slot that its signatures are good in. The batches move on while the user reads: it is no part of what is shown.
+        until: Num,
         salt: H32,
     }
 }
@@ -144,8 +145,8 @@ record! {
         pub change: Option<Change>,
         pub from: H32,
         pub to: Option<H32>,
-        /// The slot it is for, and for no other.
-        pub slot: Num,
+        /// The last slot that it is good in: every batch up to that takes it, once.
+        pub until: Num,
         pub paid: Option<Paid>,
     }
 }
@@ -243,7 +244,7 @@ impl Update {
         }
     }
 
-    /// What an approval is of: everything but the slot and the salt.
+    /// What an approval is of: everything but the last slot and the salt.
     pub fn shown(&self) -> Digest {
         let (kind, other) = match &self.what {
             What::Leave { to } => (0u8, to.0.to_vec()),
@@ -400,14 +401,14 @@ impl Update {
         }
         let tx = step::tx_of(&salt, &exits, &keys);
         for g in &legs {
-            let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.slot.0, 0]]);
+            let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
             let s = g.keys.sign(g.nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
             if !step::sig_ok(&g.keys.vk(), g.nonce, &digest, &s) {
                 return Err("The signature does not verify. Nothing was signed.".into());
             }
-            auth.push(Bytes(s.to_bytes()));
+            auth.push(Bytes(s.to_bytes_until(self.until.0)));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), slot: self.slot, paid })
+        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), until: self.until, paid })
     }
 }

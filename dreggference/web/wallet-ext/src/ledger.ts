@@ -4,7 +4,7 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
-import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type HallResult, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, behindRelays, words } from "./node.ts";
 import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -30,8 +30,8 @@ const TAKEN = /another has the place of this key/;
 const CHOICES = 16;
 /** What becomes of a link that two open at once: one has what was in it. */
 const LOST = "Somebody else was faster and has taken what was in this link.";
-/** For how many batches a payment is signed, one after another, before the user is told that it did not go. */
-const SLOTS = 6;
+/** How often a payment is signed again because the account went on by something else. */
+const AGAIN = 6;
 /** `action`, and before it in the same batch the change of key that it was signed with. */
 const changed = (change: Change | null, action: Record<string, unknown>) => change === null ? action : { kind: "change_key", account: words(change.account), next: words(change.next), auth_hex: change.auth, then: action };
 /** Slots a private offer waits for its price. */
@@ -124,8 +124,8 @@ export async function inItsBatch<T>(next: () => Promise<string>, after: (slot: s
     }
   }
 }
-/** Batches after an action was handed in that may have it. */
-const LOOKS = 64n;
+/** Batches after an action was handed in that may have it: a payment is signed once, and once more when its last slot is over, and each time some batches after it was begun. */
+const LOOKS = 2n * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
  *  nobody opened, deposits in the hall, and an offer that a batch may still fill. */
 export const kept = (l: Entry[]): Entry[] =>
@@ -609,16 +609,24 @@ export class Ledger {
       a = await this.#appears(() => this.#account(at)) ?? null;
     }
     if (a && !earns && (made || BigInt(a.lamports) < needs)) {
+      type Paid = { auth: string[]; change: Change | null; until: string };
+      // What the new account signed, once: it is good in every batch up to its last slot. The public account's Ed25519 key signs for one slot, as often as it takes.
+      let given: { paid: Paid; nonce: string | null; lamports: bigint; salt: string } | undefined;
       for (let tries = 1; ; tries++) {
-        const from = await this.#mine(), s = await node.state(), some = BigInt(from.lamports) / 4n, short: bigint = needs - BigInt(a.lamports), lamports = some > short ? some : short;
+        const from = await this.#mine(), s = await node.state();
         this.#checked(n, s);
-        if (!lamports || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
-        const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
-        // Both accounts sign: the new one that it is paid, and the public one that it pays.
-        const paid = await this.wallet.approve({ update: { nonce: a.nonce ?? "0", commitment: a.commitment ?? PLAIN_STATE, key: a.under ?? null, lamports, fee: 0n, what: { earn: { contract: here } }, slot: 0n, salt } }) as { auth: string[]; change: Change | null; slot: string };
-        const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: paid.slot, state: { same: from.commitment },
-          deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
+        if (tries > 1) a = await this.#account(at) ?? a;
         const { slot } = await node.next();
+        if (!given || given.nonce !== a.nonce || BigInt(given.paid.until) < BigInt(slot)) {
+          const some = BigInt(from.lamports) / 4n, short: bigint = needs - BigInt(a.lamports), lamports = some > short ? some : short;
+          if (lamports <= 0n || lamports + FEE > BigInt(from.lamports)) throw new Error("Your public account has not enough SOL for this.");
+          const salt = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
+          // Both accounts sign: the new one that it is paid, and the public one that it pays.
+          given = { nonce: a.nonce, lamports, salt, paid: await this.wallet.approve({ update: { nonce: a.nonce ?? "0", commitment: a.commitment ?? PLAIN_STATE, key: a.under ?? null, lamports, fee: 0n, what: { earn: { contract: here } }, until: 0n, salt } }) as Paid };
+        }
+        const { paid, lamports, salt } = given, now = (await node.next()).slot;
+        const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: from.nonce, slot: now, state: { same: from.commitment },
+          deltas: [{ asset: "0", delta: -(lamports + FEE) }], tx: { step: { salt, exits: [], keys: [here, at] } } } });
         try {
           const { seq } = await node.submit(changed(paid.change, { kind: "transfer_or_exit", salt: words(salt), from: words(here), from_new_commitment: words(from.commitment.slice(0, 64)), to: words(at), to_new_commitment: words(PLAIN),
           to_new_vk: null, exit_recipient_hex: null, lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(FEE), auth_hex: [signed.signature, ...paid.auth].join(","), signer_pubkey_hex: me }));
@@ -627,10 +635,9 @@ export class Ledger {
             detail: "It is in a second account of your wallet, which contracts and agents are dealt with from. Your accounts shows it, and sends what is left to Solana." });
           break;
         } catch (e) {
-          // What was signed is for one batch, and for the public account as it was.
           // One that nobody knows the end of is not signed again: it would be paid twice.
           if (e instanceof Unanswered || tries === 4 || !/signature|Refused|slot/.test((e as Error).message)) throw e;
-          await this.#after(node, slot);
+          await this.#after(node, now);
         }
       }
       a = await this.#appears(() => this.#account(at)) ?? null;
@@ -704,12 +711,14 @@ export class Ledger {
 
   /** Have the wallet sign an update of its account, whose state is `at`, and hand it in: the batch that has it. `under` is the key of a payee's account that is made with it.
    *  It is done when a batch of the committee's has the transaction, and by no other sign: that an account went on may be somebody else's doing, who has the same link, or the same wallet elsewhere.
-   *  A signature is for one batch. When that went without it, it is signed again for the next one, each time with a one-time key that signed nothing: the ledger takes any later than the last it saw, and
-   *  those between are void. The salt is of the payment and of the account as it was, so all the tries at that are one transaction, and it is done once. */
+   *  It is signed once, with one one-time key, and good in every batch up to its last slot: until then it is sent again as it is, whether the door was busy or a batch went without it. It is signed
+   *  anew when that slot is over, or when the account went on by something else, which makes the signature void: then with a one-time key that signed nothing. The ledger takes any later than the last
+   *  it saw, and those between are void. The salt is of the payment and of the account as it was at the start, so all the tries are one transaction, and it is done once. */
   async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }): Promise<bigint> {
-    const { node, n } = await this.#pinned(), salted = async (nonce: string) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, nonce, String(lamports), String(fee), what])))));
-    let choice = 0, now = at, salt = await salted(at.nonce);
-    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, what, slot: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; slot: string; tx: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
+    const { node, n } = await this.#pinned();
+    const salt = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
+    let choice = 0, now = at;
+    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } } | null };
     let signed = await sign();
     const leave = what.leave as { to: string } | undefined, stays = words(PLAIN);
     // Of an agent's move the network makes the agent's part itself, and this account's is the other.
@@ -731,39 +740,62 @@ export class Ledger {
     };
     // The link's account when it is no longer as it was signed for. Its holder's are the only signatures that move it, and this wallet's did not.
     const link = (what.take as { link: { nonce: string } } | undefined)?.link, taken = async () => { const a = await this.#account(signed.from); return !a || a.nonce === null || BigInt(a.nonce) > BigInt(link!.nonce) ? true : undefined; };
-    const late = async () => { const next = await failing(node.next()); return "slot" in next && next.slot !== signed.slot ? BigInt(next.seq) : undefined; };
-    // `asked`: a node may have what is signed for this slot, though it did not say so.
-    for (let tries = 1, slots = 1, asked = false; ; tries++) {
+    /** The wallet's account, when it is not as it was signed for. The node shows it as it was up to a second ago. */
+    const moved = async () => {
+      await wait(1_200);
+      const a = await this.#account(link ? signed.to! : signed.from);
+      return a?.mine && a.nonce !== null && a.commitment !== null && (a.nonce !== now.nonce || a.commitment !== now.commitment || a.under !== now.under) ? a as Shown & { nonce: string; commitment: string } : undefined;
+    };
+    /** The link's account went on. That may be by a copy of ours that was taken a moment ago: the batches are looked through once more before somebody else is said to have it. */
+    const lost = async () => { const at = await look(); if (at !== undefined) return at; throw new Error(LOST); };
+    // `asked`: a node may have it, though it did not say so, or a batch went without it. While its slots last a copy may still be taken, so whoever gives up then does not say that nothing was done.
+    for (let tries = 1, again = 0, over = false, asked = false; ; tries++) {
+      let slot: string | undefined;
       try {
+        slot = (await node.next()).slot;
         const { seq } = await node.submit(changed(signed.change, action(signed)));
         asked = true;
         await this.#until(node, n, BigInt(seq));
         const at = await look();
         if (at !== undefined) return at;
+        tries = 0;
         throw new Error("The batch went without it.");
       } catch (e) {
-        const resign = async () => { signed = await sign(); txs.add(signed.tx); tries = 0; };
-        if (TAKEN.test((e as Error).message) && ++choice < CHOICES) { await resign(); continue; }
+        const text = said(e), resign = async () => { signed = await sign(); txs.add(signed.tx); tries = 0; };
+        if (TAKEN.test(text) && ++choice < CHOICES) { await resign(); continue; }
         if (e instanceof Unanswered) asked = true;
-        if (full(e)) await this.#after(node, signed.slot);
-        if (asked) await wait(4_000);
-        const over = await late();
-        if (over !== undefined) {
-          // Its slot is over, so it is in one of the batches that were made by now, or in none ever.
-          await this.#until(node, n, over - 1n);
+        if (full(e) && slot !== undefined) await this.#after(node, slot).catch(late => { throw asked ? new Unconfirmed(said(late)) : late; });
+        // A batch that was made meanwhile may have it, and then nobody takes it again.
+        if (asked && tries) await wait(4_000);
+        const next = await failing(node.next());
+        if ("slot" in next && BigInt(next.slot) > BigInt(signed.until)) {
+          // Its last slot is over, so it is in one of the batches that were made by now, or in none ever.
+          await this.#until(node, n, BigInt(next.seq) - 1n);
           const at = await look();
           if (at !== undefined) return at;
-          if (link && await taken()) throw new Error(LOST);
-          if (++slots > SLOTS) throw e;
-          // What is signed for the next one is of the account as it is by now: the same wallet may have done something else, here or elsewhere.
-          const mine = link ? null : await this.#account(signed.from);
-          if (mine?.mine && mine.nonce !== null && mine.commitment !== null && mine.nonce !== now.nonce) { now = { nonce: mine.nonce, commitment: mine.commitment, under: mine.under }; salt = await salted(mine.nonce); }
-          asked = false;
+          if (link && await taken()) return await lost();
+          if (over) throw new Error("No batch took this before its last slot, so nothing was done. Try again in a moment.");
+          over = true; asked = false;
+          now = await moved() ?? now;
           await resign();
           continue;
         }
-        if (!asked && link && await this.#appears(taken)) throw new Error(LOST);
-        if (!asked || tries > 15) throw e;
+        if (asked) { const at = await look(); if (at !== undefined) return at; }
+        if (!(e instanceof Unanswered) && /signature|nonce|Refused/.test(text)) {
+          if (link && await this.#appears(taken)) return await lost();
+          const a = await moved();
+          if (a) {
+            // By this transaction, or by another. All the batches up to that state are looked through before it is signed again.
+            await this.#until(node, n, BigInt(a.seq));
+            const at = await look();
+            if (at !== undefined) return at;
+            if (++again > AGAIN) throw asked ? new Unconfirmed(text) : e;
+            now = a;
+            await resign();
+            continue;
+          }
+        }
+        if (!asked && !full(e) || tries > 15) throw asked && !(e instanceof Unanswered) ? new Unconfirmed(text) : e;
       }
     }
   }

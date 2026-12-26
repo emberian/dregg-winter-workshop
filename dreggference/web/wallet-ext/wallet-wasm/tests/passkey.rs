@@ -95,7 +95,7 @@ fn its_one_time_keys_are_a_vaults_own() {
     let (a, b) = (one_time(8), one_time(9));
     assert_ne!(a, b);
     assert_eq!(one_time(8), a);
-    let update = json!({ "update": { "nonce": "0", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": { "leave": { "to": hex(&[5; 32]) } }, "slot": "4", "salt": hex(&[1; 32]), "signed": [] } });
+    let update = json!({ "update": { "nonce": "0", "commitment": hex(&[&[1][..], &[0; 49]].concat()), "lamports": "5000", "fee": "7", "what": { "leave": { "to": hex(&[5; 32]) } }, "until": "4", "salt": hex(&[1; 32]), "signed": [] } });
     let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
     for (vault, key, not) in [(8, &a, &b), (9, &b, &a)] {
         let pins = json!({ "bridge": hex(&[97; 32]), "vault": hex(&[vault; 32]), "chain": hex(&[11; 50]), "instance": hex(&[10; 32]) });
@@ -105,7 +105,7 @@ fn its_one_time_keys_are_a_vaults_own() {
         };
         let s = sign(&update);
         assert_eq!(s["from"], ask(json!({ "accountAt": { "key": key } })).unwrap());
-        let ok = |k: &Value| sig_ok(&word(&un(k)), 0, &word(&un(&s["uses"][0]["digest"])), &Signature::from_bytes(&un(&s["auth"][0])).unwrap());
+        let ok = |k: &Value| sig_ok(&word(&un(k)), 0, &word(&un(&s["uses"][0]["digest"])), &Signature::from_bytes(&un(&s["auth"][0])[..Signature::BYTES]).unwrap());
         assert!(ok(key) && !ok(not) && s["change"].is_null());
         // The passkey opened it on another device, which has no list: a payment may have been signed that no batch took, so the first key signs a change of key and nothing else.
         let mut elsewhere = update.clone();

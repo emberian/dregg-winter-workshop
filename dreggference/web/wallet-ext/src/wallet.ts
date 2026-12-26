@@ -9,7 +9,7 @@ import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
 import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
 import { type Closed, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
-import { Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
+import { SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
 import { base58, encode, framed, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
@@ -493,8 +493,8 @@ export class Wallet {
       if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
       const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
-      // Where it goes now. The batch may have moved on while the user read.
-      if (update) update.slot = await this.#slot();
+      // Its last slot is counted from now. The batches moved on while the user read.
+      if (update) update.until = String(BigInt(await this.#slot()) + SIGNED_FOR);
       const signed = update ? await this.#write(() => alone(async () => {
         const all = await this.#knows(update), signed = authorize();
         await this.#keepUses(all, signed.uses as Use[]);
@@ -564,7 +564,7 @@ export class Wallet {
   }
 
   /** Tell `update` for which nonces the wallet signed in its account, and in a link's. The module takes one that nothing was signed for (`step/keys.rs` `plan`): a one-time key signs one message, and what
-   *  no batch took is signed again with the next. Of an account that this wallet did not make it knows nothing until it has signed: the account gets its next key first. */
+   *  no batch took up to its last slot is signed again with the next. Of an account that this wallet did not make it knows nothing until it has signed: the account gets its next key first. */
   async #knows(update: Record<string, unknown>): Promise<SignedFor> {
     const vault = (await this.network())?.vault, all = (await this.store.get("signed") ?? {}) as SignedFor;
     if (!vault) throw new Error("No network is pinned.");

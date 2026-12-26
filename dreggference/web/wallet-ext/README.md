@@ -31,7 +31,8 @@ approves, the custody worker proves the spend with the engine's prover (`panzk_z
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
 An account on a network whose proof checks signatures is under one-time keys. Those of any wallet are of the vault, and so are those that a payment link's seed opens: none signs in two networks. Each signs
-one message. A payment that missed its batch is signed again with the next one, and the ledger takes any later than the last it saw. The wallet writes down which have signed before it gives a signature away
+one message, which names the last slot that it is good in: 64 after the next. So a payment that missed its batch is sent again as it is, and is signed with the next key only when that slot is over or the
+account went on by something else. The ledger takes any key later than the last it saw. The wallet writes down which have signed before it gives a signature away
 (`wallet.ts`). Where that list is missing, or the account went on by something that was signed on another device, the account changes its key with the next payment.
 
 A name and a move of a studio's piece are proved the same way, by `names.wasm` and `art.wasm`. The page finds which pieces are the wallet's by asking it, and gets the key of a
