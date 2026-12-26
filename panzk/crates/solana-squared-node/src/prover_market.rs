@@ -13,7 +13,7 @@
 //! has settled them, each node to who made it: all of it and no more (`split_range_pay_exact_conservation`). A node's pay does not depend on whose the others are, so one prover under many keys earns what it does
 //! under one (`sybil_split_neutrality`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use panzk_zkvm::solana_squared::evidence::Address;
 
@@ -91,6 +91,8 @@ pub fn draw(n: usize, seed: u64) -> Option<usize> {
 pub enum Event<W> {
     /// The proof of `task` that `by` brought is the first good one.
     Proved { by: W, task: Task },
+    /// The proof chosen for submission at the current L1 frontier.
+    Selected { task: Task },
     /// L1 does not take the root over these batches: they settle in another way.
     GivenUp { first: u64, last: u64 },
     /// L1 has settled the batches before this one.
@@ -101,6 +103,7 @@ impl<W> Event<W> {
     pub fn map<V>(self, f: impl FnOnce(W) -> V) -> Event<V> {
         match self {
             Event::Proved { by, task } => Event::Proved { by: f(by), task },
+            Event::Selected { task } => Event::Selected { task },
             Event::GivenUp { first, last } => Event::GivenUp { first, last },
             Event::Settled { next } => Event::Settled { next },
         }
@@ -110,54 +113,130 @@ impl<W> Event<W> {
 /// Who made the proofs of the batches that L1 has not settled. `None` is a prover of the network's own, whose share the operator keeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attribution {
-    /// With the place of each in the order in which they came.
-    of: BTreeMap<Task, (u64, Option<Address>)>,
+    of: BTreeMap<Task, Option<Address>>,
+    next: u64,
+    selected: Option<Task>,
 }
 
-/// The bytes of one entry.
-const ENTRY: usize = 1 + 4 * 8 + 1 + 32;
+// Old snapshots start with a task kind (0..=4) and carry an arrival ordinal.
+// New ones start with this tag and the frontier, and record the chosen proof.
+const FRONTIER: u8 = 5;
+const ENTRY: usize = 1 + 3 * 8 + 1 + 1 + 32;
+const LEGACY_ENTRY: usize = ENTRY + 7;
 
 impl Attribution {
-    /// A proof that was made again, because the sequencer lost the first, is of who made it last: that is the one there is.
+    /// A proof reconstructed after a restart still belongs to its first prover.
     pub fn proved(&mut self, task: Task, by: Option<Address>) {
-        let at = self.of.values().map(|x| x.0 + 1).max().unwrap_or(0);
-        self.of.insert(task, (at, by));
+        if task.first() >= self.next {
+            self.of.entry(task).or_insert(by);
+        }
+    }
+
+    fn has(&self, task: Task) -> bool {
+        task.first() < self.next || self.of.contains_key(&task)
+    }
+
+    pub fn selected(&mut self, task: Task) {
+        if task.first() == self.next && matches!(task, Task::Root { .. } | Task::Alone(_)) && self.of.contains_key(&task) {
+            self.selected = Some(task);
+        }
     }
 
     pub fn given_up(&mut self, first: u64, last: u64) {
-        self.of.remove(&Task::Root { first, last });
+        let root = Task::Root { first, last };
+        self.of.remove(&root);
+        if self.selected == Some(root) {
+            self.selected = None;
+        }
     }
 
-    /// L1 has settled what is before `next`: how much work of whose settled it. Each batch settled in one way, by itself or under one root, and that is the last for which there was a proof.
+    /// Only whole settlements inside the newly settled interval can earn. A
+    /// local choice survives a restart. Where only a frontier is known, walk
+    /// from the left, taking the widest complete span at each start (root
+    /// before standalone on a tie). Several settlements may arrive at once.
     pub fn settled(&mut self, next: u64) -> Vec<(Address, u64)> {
-        let mut ways: Vec<(u64, Task)> = self.of.iter().filter(|(t, _)| t.last() < next && matches!(t, Task::Alone(_) | Task::Root { .. })).map(|(t, x)| (x.0, *t)).collect();
-        ways.sort_unstable_by(|a, b| b.cmp(a));
-        let (mut there, mut used) = (BTreeSet::new(), vec![]);
-        for (_, t) in ways {
-            if (t.first()..=t.last()).any(|n| there.contains(&n)) {
-                continue;
-            }
-            there.extend(t.first()..=t.last());
-            used.push(t);
-            if let Task::Root { first, last } = t {
-                used.extend((first..=last).map(Task::Child).chain(folds(first, last)));
+        if next <= self.next {
+            return vec![];
+        }
+        let mut ways = BTreeMap::new();
+        for &t in self.of.keys() {
+            if t.last() < next && matches!(t, Task::Alone(_) | Task::Root { .. }) {
+                let rank = |x: Task| (self.selected == Some(x), x.last(), matches!(x, Task::Root { .. }));
+                let best = ways.entry(t.first()).or_insert(t);
+                if rank(t) > rank(*best) {
+                    *best = t;
+                }
             }
         }
-        used.extend(self.of.keys().filter(|t| t.last() < next && matches!(t, Task::Committee(_))));
+        let mut from = self.next;
+        ways.retain(|&first, t| {
+            if first < from {
+                return false;
+            }
+            from = t.last() + 1;
+            true
+        });
         let mut due = BTreeMap::new();
-        for t in used {
-            if let Some((_, Some(who))) = self.of.get(&t) {
-                *due.entry(*who).or_insert(0) += worth(&t);
+        self.of.retain(|&t, by| {
+            if t.first() >= next {
+                return true;
             }
-        }
-        self.of.retain(|t, _| t.last() >= next);
+            // Discard crossing tasks too. Their independently recorded suffix
+            // children remain available for a later tree.
+            if let Some(who) = *by && t.last() < next {
+                let way = ways.range(..=t.first()).next_back().map(|(_, &w)| w);
+                let used = match t {
+                    Task::Committee(_) => true,
+                    Task::Alone(_) | Task::Root { .. } => way == Some(t),
+                    Task::Child(_) | Task::Fold { .. } => {
+                        matches!(way, Some(Task::Root { first, last }) if is_node(first, last + 1, t.first(), t.last() + 1))
+                            && !matches!(t, Task::Fold { first, mid, last } if first >= last || mid != split_inclusive(first, last))
+                    }
+                };
+                if used {
+                    *due.entry(who).or_insert(0) += worth(&t);
+                }
+            }
+            false
+        });
+        self.next = next;
+        self.selected = None;
         due.into_iter().collect()
     }
 
+    /// None means the journal already records this event.
+    pub(crate) fn apply(&mut self, event: Event<Option<Address>>) -> Option<Vec<(Address, u64)>> {
+        match event {
+            Event::Proved { task, by } if !self.has(task) => self.proved(task, by),
+            Event::Selected { task } => {
+                let was = self.selected;
+                self.selected(task);
+                if self.selected == was {
+                    return None;
+                }
+            }
+            Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) => self.given_up(first, last),
+            Event::Settled { next } if next > self.next => return Some(self.settled(next)),
+            _ => return None,
+        }
+        Some(vec![])
+    }
+
+    pub(crate) fn encoded_len(&self) -> usize {
+        9 + self.of.len() * ENTRY
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(self.of.len() * ENTRY);
-        for (t, (at, by)) in &self.of {
-            let (kind, mid) = match *t {
+        let mut b = Vec::with_capacity(self.encoded_len());
+        self.write_bytes(&mut b);
+        b
+    }
+
+    pub(crate) fn write_bytes(&self, b: &mut Vec<u8>) {
+        b.push(FRONTIER);
+        b.extend(self.next.to_le_bytes());
+        for (&t, by) in &self.of {
+            let (kind, mid) = match t {
                 Task::Committee(_) => (0, 0),
                 Task::Alone(_) => (1, 0),
                 Task::Child(_) => (2, 0),
@@ -165,30 +244,57 @@ impl Attribution {
                 Task::Root { .. } => (4, 0),
             };
             b.push(kind);
-            [t.first(), mid, t.last(), *at].iter().for_each(|n| b.extend(n.to_le_bytes()));
+            for n in [t.first(), mid, t.last()] {
+                b.extend(n.to_le_bytes());
+            }
+            b.push(u8::from(self.selected == Some(t)));
             b.push(u8::from(by.is_some()));
             b.extend(by.unwrap_or_default());
         }
-        b
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let (all, []) = b.as_chunks::<ENTRY>() else { return None };
-        let one = |b: &[u8; ENTRY]| {
+        let mut made = Self::default();
+        let (size, entries) = if let Some(rest) = b.strip_prefix(&[FRONTIER]) {
+            let (next, entries) = rest.split_first_chunk::<8>()?;
+            made.next = u64::from_le_bytes(*next);
+            (ENTRY, entries)
+        } else {
+            (LEGACY_ENTRY, b)
+        };
+        let chunks = entries.chunks_exact(size);
+        if !chunks.remainder().is_empty() {
+            return None;
+        }
+        for b in chunks {
             let n = |i: usize| u64::from_le_bytes(b[1 + 8 * i..9 + 8 * i].try_into().expect("8 bytes"));
-            let (first, mid, last, at) = (n(0), n(1), n(2), n(3));
+            let (first, mid, last) = (n(0), n(1), n(2));
             let task = match b[0] {
                 0 => Task::Committee(first),
                 1 => Task::Alone(first),
                 2 => Task::Child(first),
-                3 => Task::Fold { first, mid, last },
-                4 => Task::Root { first, last },
+                3 if first < mid && mid <= last => Task::Fold { first, mid, last },
+                4 if first <= last => Task::Root { first, last },
                 _ => return None,
             };
-            let by = (b[33] == 1).then(|| b[34..].try_into().expect("32 bytes"));
-            Some((task, (at, by)))
-        };
-        Some(Attribution { of: all.iter().map(one).collect::<Option<_>>()? })
+            let by = match b[size - 33] {
+                0 => None,
+                1 => Some(b[size - 32..].try_into().ok()?),
+                _ => return None,
+            };
+            if made.has(task) {
+                return None;
+            }
+            made.proved(task, by);
+            if size == ENTRY && b[25] != 0 {
+                if b[25] != 1 || made.selected.is_some() {
+                    return None;
+                }
+                made.selected(task);
+                made.selected?;
+            }
+        }
+        Some(made)
     }
 }
 
@@ -253,7 +359,7 @@ mod tests {
                 prove(&mut a, first, last, |i| who(i % keys));
                 let paid = a.settled(last + 1);
                 assert_eq!(paid.iter().map(|p| p.1).sum::<u64>(), pool(last - first + 1), "[{first}, {last}] by {keys}");
-                assert_eq!(a, Attribution::default());
+                assert!(a.of.is_empty());
             }
             // Half of it is the network's own work.
             let mut a = Attribution::default();
@@ -275,7 +381,9 @@ mod tests {
         // A root that goes too short is made part of a longer one.
         prove(&mut a, 2, 3, |_| who(0));
         prove(&mut a, 2, 5, |_| who(1));
-        assert_eq!(a.settled(6), [(who(1).unwrap(), pool(4))]);
+        // The first two leaves and their fold retain their first owner.
+        let part = 2 * worth(&Task::Child(2)) + worth(&folds(2, 3)[0]);
+        assert_eq!(a.settled(6), [(who(0).unwrap(), part), (who(1).unwrap(), pool(4) - part)]);
         // The sequencer lost a proof with its memory, and somebody made it again.
         a.proved(Task::Committee(6), who(3));
         a.proved(Task::Committee(6), who(4));
@@ -284,8 +392,79 @@ mod tests {
         let b = a.to_bytes();
         assert_eq!(Attribution::from_bytes(&b).as_ref(), Some(&a));
         assert!(Attribution::from_bytes(&b[1..]).is_none());
-        assert_eq!(a.settled(7), [(who(4).unwrap(), 2)]);
+        assert_eq!(a.settled(7), [(who(3).unwrap(), 2)]);
         assert_eq!(a.settled(8), [(who(5).unwrap(), 1)]);
+    }
+
+    #[test]
+    fn the_first_prover_keeps_the_entire_range_after_reconstruction() {
+        let mut a = Attribution::default();
+        prove(&mut a, 3, 6, |_| who(1));
+        let before = a.to_bytes();
+        let mut a = Attribution::from_bytes(&before).unwrap();
+        prove(&mut a, 3, 6, |_| who(2));
+        prove(&mut a, 3, 6, |_| None);
+        assert_eq!(a.to_bytes(), before);
+        assert_eq!(a.settled(7), [(who(1).unwrap(), pool(4))]);
+    }
+
+    #[test]
+    fn the_settled_tree_is_independent_of_arrival_order() {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut a = Attribution::default();
+            prove(&mut a, 2, 3, |_| who(2));
+            for i in order {
+                match i {
+                    0 => prove(&mut a, 0, 1, |_| who(0)),
+                    n => a.proved(Task::Alone(n - 1), who(1)),
+                }
+            }
+            assert_eq!(a.settled(2), [(who(0).unwrap(), pool(2))]);
+            assert_eq!(a.settled(4), [(who(2).unwrap(), pool(2))]);
+        }
+    }
+
+    #[test]
+    fn only_the_chosen_proof_of_one_batch_is_paid() {
+        let root = Task::Root { first: 0, last: 0 };
+        for choice in [root, Task::Alone(0)] {
+            let mut a = Attribution::default();
+            prove(&mut a, 0, 0, |_| who(0));
+            a.proved(Task::Alone(0), who(1));
+            a.selected(choice);
+            let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
+            let want = if choice == root { (who(0).unwrap(), pool(1)) } else { (who(1).unwrap(), 1) };
+            assert_eq!(a.settled(1), [want]);
+        }
+    }
+
+    #[test]
+    fn a_split_tree_is_retired_even_across_restart() {
+        let mut a = Attribution::default();
+        prove(&mut a, 0, 1, |_| who(0));
+        a.selected(Task::Root { first: 0, last: 1 });
+        a.proved(Task::Alone(0), who(1));
+        assert_eq!(a.settled(1), [(who(1).unwrap(), 1)]);
+        let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
+        a.proved(Task::Alone(0), who(2));
+        a.proved(Task::Root { first: 0, last: 1 }, who(2));
+        assert!(a.settled(0).is_empty());
+        assert_eq!(a.of, BTreeMap::from([(Task::Child(1), who(0))]));
+        a.proved(Task::Alone(1), who(3));
+        assert_eq!(a.settled(2), [(who(3).unwrap(), 1)]);
+        assert!(a.of.is_empty());
+    }
+
+    #[test]
+    fn legacy_arrival_numbers_do_not_select_the_settlement() {
+        let mut b = vec![0; LEGACY_ENTRY];
+        b[0] = 1;
+        b[25..33].copy_from_slice(&u64::MAX.to_le_bytes());
+        b[33] = 1;
+        b[34..].fill(7);
+        let mut a = Attribution::from_bytes(&b).unwrap();
+        a.proved(Task::Alone(0), who(2));
+        assert_eq!(a.settled(1), [([7; 32], 1)]);
     }
 
     /// Every task is drawn, and the most urgent at least once in as many times as there are magnitudes.

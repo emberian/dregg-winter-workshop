@@ -2,7 +2,7 @@
 //! HTTP/JSON-RPC and WebSocket transport that drives a [`NodeCore`].
 //!
 //! The state machine runs on a thread of its own and takes events from one bounded queue, so no lock is held while a batch is
-//! checked. What it emits is carried out elsewhere and never blocks it: messages by one ordered queue a peer, L1 transactions and
+//! checked. Prover attribution is committed on this thread. Messages go by one ordered queue a peer, L1 transactions and
 //! observations by one L1 thread (so a snapshot is never older than the one before it), proofs by one prover thread. Proofs that others sent are
 //! checked by threads of their own ([`panzk_zkvm::checked`]), each once: what they are in waits for that, and votes and ticks do not. How much one address
 //! may have in line is the front's to say ([`crate::front`]).
@@ -98,16 +98,21 @@ const CATCH_UP: Duration = Duration::from_secs(20);
 // --- The state machine's thread ---
 
 /// Who waits for what the state machine answers a peer.
-type PeerReply = oneshot::Sender<Result<Vec<WireMsg>, String>>;
+struct PeerReply {
+    tx: oneshot::Sender<Result<Vec<WireMsg>, String>>,
+    /// Present only for a signed proof submission. Travels with the reply
+    /// through each round of deferred checks.
+    prover: Option<Asker>,
+}
 
 enum CoreCmd {
     Event(NodeIn),
-    Peer { from: PeerId, msg: WireMsg, reply: oneshot::Sender<Result<Vec<WireMsg>, String>> },
+    Peer { from: PeerId, msg: WireMsg, reply: PeerReply },
     Rpc { req: RpcRequest, reply: oneshot::Sender<RpcResponse> },
     Stop,
 }
 
-/// What [`NodeEffect`]s are carried out with. No call here blocks.
+/// What [`NodeEffect`]s are carried out with. Proofs wait for local storage.
 struct Effects {
     role: RoleKind,
     me: PeerId,
@@ -124,9 +129,7 @@ struct Effects {
     /// A member's keys of an epoch, and those of a slab of tickets.
     keys: [std_mpsc::Sender<Box<KeyJob>>; 2],
     checks: std_mpsc::Sender<(u64, Checks)>,
-    /// The provers outside, what one is paid for the smallest proof, and where that is kept until it is paid.
-    outsiders: prove::Outsiders,
-    till: std_mpsc::Sender<Event<Option<[u8; 32]>>>,
+    till: Option<crate::till::Recorder>,
     /// Peers that wait for the answer to a message whose proofs are being checked, by the number of the checks.
     unchecked: HashMap<u64, (PeerId, PeerReply)>,
     pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
@@ -190,7 +193,7 @@ impl Effects {
     }
 
     /// Carry out `effects`. What is for `asker` is returned.
-    fn run(&mut self, effects: Vec<NodeEffect>, asker: Option<PeerId>) -> Vec<WireMsg> {
+    fn run(&mut self, effects: Vec<NodeEffect>, asker: Option<PeerId>, prover: Option<Asker>) -> Vec<WireMsg> {
         let mut answers = Vec::new();
         for e in effects {
             match e {
@@ -238,8 +241,13 @@ impl Effects {
                 NodeEffect::SubmitL1(action) => {
                     let _ = self.l1.send(action);
                 }
-                // Where nobody is paid, nobody listens.
-                NodeEffect::Proofs(e) => drop(self.till.send(e.map(|by| self.outsiders.key_of(by)))),
+                NodeEffect::Proofs(e) => {
+                    if let Some(till) = &self.till {
+                        // A failed commit ends the core before either the following
+                        // L1 submission or the peer's success response can leave.
+                        till.record(e, prover).expect("cannot persist prover attribution");
+                    }
+                }
             }
         }
         answers
@@ -251,19 +259,28 @@ fn peer(core: &mut NodeCore, fx: &mut Effects, input: NodeIn, from: PeerId, repl
     match core.handle(input) {
         Ok(effects) => {
             let waits = effects.iter().find_map(|e| if let NodeEffect::Check { id, .. } = e { Some(*id) } else { None });
-            let answers = fx.run(effects, Some(from));
+            if let Some(p) = reply.prover
+                && waits.is_none()
+                && !effects.iter().any(|e| matches!(e, NodeEffect::Proofs(Event::Proved { by, .. }) if *by == p.id))
+            {
+                // A duplicate of an in-flight check or an obsolete job can
+                // produce no effects. It has earned no acknowledgement.
+                let _ = reply.tx.send(Err("proof already pending or no longer needed".into()));
+                return;
+            }
+            let answers = fx.run(effects, Some(from), reply.prover);
             if let Some(id) = waits.filter(|_| answers.is_empty()) {
                 fx.unchecked.insert(id, (from, reply));
                 return;
             }
             // The connection is gone: what has an address still gets it.
-            if let Err(Ok(unsent)) = reply.send(Ok(answers)) {
+            if let Err(Ok(unsent)) = reply.tx.send(Ok(answers)) {
                 unsent.into_iter().for_each(|m| fx.send(from, m));
             }
         }
         Err(e) => {
             eprintln!("[{}] a message of {from:?}: {e}", fx.role.as_str());
-            let _ = reply.send(Err(e));
+            let _ = reply.tx.send(Err(e));
         }
     }
 }
@@ -292,7 +309,7 @@ fn core_loop(
             }
             CoreCmd::Event(input) => {
                 match core.handle(input) {
-                    Ok(effects) => drop(fx.run(effects, None)),
+                    Ok(effects) => drop(fx.run(effects, None, None)),
                     Err(e) => failed(fx.role, &e),
                 }
                 publish_studio(core);
@@ -306,7 +323,7 @@ fn core_loop(
                 fx.pending.retain(|_, r| !r.is_closed());
                 fx.pending.insert(next_id, reply);
                 match core.handle(NodeIn::ClientRpc { req_id: next_id, req }) {
-                    Ok(effects) => drop(fx.run(effects, None)),
+                    Ok(effects) => drop(fx.run(effects, None, None)),
                     Err(e) => {
                         if let Some(reply) = fx.pending.remove(&next_id) {
                             let _ = reply.send(RpcResponse::Err(e));
@@ -1088,7 +1105,7 @@ impl Server {
             Speaker::Nobody => return no("this node is told such things by the members and the sequencer, who sign them"),
         };
         let (tx, got) = oneshot::channel();
-        if self.core.send(CoreCmd::Peer { from, msg, reply: tx }).await.is_err() {
+        if self.core.send(CoreCmd::Peer { from, msg, reply: PeerReply { tx, prover: None } }).await.is_err() {
             return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false);
         }
         match got.await {
@@ -1105,7 +1122,8 @@ impl Server {
     async fn of_prover(&self, by: Asker, msg: WireMsg) -> Result<Vec<WireMsg>, Reply> {
         let gone = || refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping");
         let (tx, got) = oneshot::channel();
-        self.core.send(CoreCmd::Peer { from: by.peer(), msg, reply: tx }).await.map_err(|_| gone())?;
+        let prover = matches!(msg, WireMsg::SubmitProverOutput { .. }).then_some(by);
+        self.core.send(CoreCmd::Peer { from: by.peer(), msg, reply: PeerReply { tx, prover } }).await.map_err(|_| gone())?;
         got.await.map_err(|_| gone())?.map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, &e))
     }
 
@@ -1132,7 +1150,10 @@ impl Server {
                 Err(r) => return r,
             };
             if job.is_some() || Instant::now() >= end {
-                return match serde_json::to_vec(&json!({ "ok": Lease { prover_id: by.id, profile: self.profile.clone(), job } })) {
+                #[derive(Serialize)]
+                struct Leased { ok: Lease }
+                let ok = Lease { prover_id: by.id, profile: self.profile.clone(), job };
+                return match serde_json::to_vec(&Leased { ok }) {
                     Ok(b) => reply(StatusCode::OK, b, false),
                     Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
                 };
@@ -1906,8 +1927,13 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
-    let (till_tx, till_rx) = std_mpsc::channel();
-    let (outsiders, pays) = (provers.clone(), cfg.prover_lamports);
+    let (recorder, payments) = if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
+        let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
+        let (writer, wake) = till.recorder(cfg.prover_lamports);
+        (Some(writer), Some((till, wake)))
+    } else {
+        (None, None)
+    };
     let slot = Arc::new(watch::Sender::new(0u64));
     let every = Duration::from_millis(cfg.poll_interval_ms.max(10));
 
@@ -1964,8 +1990,7 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
             slots: slots_tx,
             keys: [keys_tx, slabs_tx],
             checks: checks_tx,
-            outsiders,
-            till: till_tx,
+            till: recorder,
             unchecked: HashMap::new(),
             pending: HashMap::new(),
         };
@@ -2026,12 +2051,11 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
     })?;
 
     // What provers outside have earned, and their pay.
-    if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
-        let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
+    if let Some((till, wake)) = payments {
         let (payer, m) = (cfg.payer_key_file.clone(), manifest.clone());
         thread("ssq-till", &ended_tx, move || {
             let mut client = None;
-            till.run(&till_rx, pays, role.as_str(), |till| match &client {
+            till.payments(&wake, role.as_str(), |till| match &client {
                 Some(l1) => till.pay(l1),
                 None => SolanaRpcL1Client::from_manifest(&m, payer.as_deref(), None).map(|l1| {
                     client = Some(l1);
@@ -2039,9 +2063,6 @@ pub async fn spawn_daemon_with_shutdown(cfg: RoleConfig, manifest: NetworkManife
                 }),
             });
         })?;
-    } else {
-        // So that nothing waits there for ever.
-        drop(till_rx);
     }
 
     // A member's keys of the epoch that comes, and its keys of tickets, which wait for no epoch's: a member that has just started again opens nothing without them.

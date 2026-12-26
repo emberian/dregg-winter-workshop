@@ -3359,16 +3359,19 @@ impl Sequencer {
             out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
             return Ok(out);
         }
-        let Some((action, last)) = self.next_settlement(c, first)? else { return Ok(out) };
+        let Some((action, last, proof)) = self.next_settlement(c, first)? else { return Ok(out) };
         let now = c.now_ms;
         self.sent = Some(again.filter(|s| s.last == last).map_or(Sent { first, last, since_ms: now, at_ms: now, refused: 0 }, |s| Sent { at_ms: now, ..s }));
+        if let Some(task) = proof {
+            out.push(NodeEffect::Proofs(prover_market::Event::Selected { task }));
+        }
         out.push(NodeEffect::SubmitL1(action));
         Ok(out)
     }
 
-    /// What settles the batch `first`, or it and those after it, and the number of the last. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
+    /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
     /// producers when that takes too long.
-    fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64)>, String> {
+    fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64, Option<Task>)>, String> {
         let Some(q) = self.behind.get(&first).filter(|q| q.until_ms.is_none_or(|t| t <= c.now_ms)) else { return Ok(None) };
         let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
         if let Some(r) = self.roots.as_ref().and_then(|r| r.ready(first)) {
@@ -3387,7 +3390,7 @@ impl Sequencer {
                 shown: self.shown(c, first, r.last)?,
                 keep: true,
             };
-            return Ok(Some((action, r.last)));
+            return Ok(Some((action, r.last, Some(Task::Root { first, last: r.last }))));
         }
         // L1 would not take this one by itself, or it has no such proof.
         if self.roots.as_ref().is_some_and(|r| !r.is_alone(first)) {
@@ -3407,7 +3410,8 @@ impl Sequencer {
                 L1Action::SettleTrustlessProof { header, cert, between: vec![], vk_words, book_words, proof_words, deposits, exits, shown: self.shown(c, first, first)?, keep: true }
             }
         };
-        Ok(Some((action, first)))
+        let proof = matches!(action, L1Action::SettleTrustlessProof { .. }).then_some(Task::Alone(first));
+        Ok(Some((action, first, proof)))
     }
 
     // --- L1 ---
@@ -3431,6 +3435,8 @@ impl Sequencer {
         let mut out = self.settled(c, wal)?;
         if self.paid_to != Some(next) {
             self.paid_to = Some(next);
+            self.lent.retain(|t, _| t.first() >= next);
+            self.wanted.retain(|t| t.first() >= next);
             out.push(NodeEffect::Proofs(prover_market::Event::Settled { next }));
         }
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));

@@ -13,7 +13,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use solana_transaction::versioned::VersionedTransaction;
@@ -22,6 +23,7 @@ use panzk_zkvm::solana_squared::evidence::Address;
 
 use crate::durable::Records;
 use crate::l1::{Fate, L1Rpc, Unlanded, VaultClient, decode_transaction, encode_transaction, landed_before};
+use crate::prove::Asker;
 use crate::prover_market::{Attribution, Event};
 
 /// Nobody is paid less at once. Solana opens an address with 890,880 lamports or more.
@@ -56,8 +58,8 @@ struct Sent {
 
 impl Sent {
     fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut b = (self.of.len() as u32).to_le_bytes().to_vec();
-        self.of.iter().for_each(|(k, n)| b.extend([&k[..], &n.to_le_bytes()].concat()));
+        let mut b = Vec::with_capacity(4 + 40 * self.of.len());
+        write_accounts(&mut b, &self.of);
         b.extend(encode_transaction(&self.tx)?);
         Ok(b)
     }
@@ -71,18 +73,52 @@ impl Sent {
 
 /// See the module's documentation.
 pub struct Till {
-    records: Records,
-    of: BTreeMap<Address, Account>,
-    made: Attribution,
+    journal: Arc<Mutex<Journal>>,
     sent: Option<Sent>,
     looked: Option<Instant>,
 }
 
+/// Shared only while reading or committing local state. Payment RPCs never
+/// hold this lock, so a slow submission cannot delay the next proof.
+struct Journal {
+    records: Records,
+    of: BTreeMap<Address, Account>,
+    made: Attribution,
+    failed: bool,
+}
+
+/// The sequencer writes through this handle before replying to the prover.
+pub(crate) struct Recorder {
+    journal: Arc<Mutex<Journal>>,
+    price: u64,
+    wake: SyncSender<()>,
+}
+
+impl Recorder {
+    pub(crate) fn record(&self, e: Event<u32>, prover: Option<Asker>) -> Result<(), String> {
+        let e = e.map(|by| prover.filter(|p| p.id == by).map(|p| p.key));
+        self.journal.lock().expect("prover journal").hears(e, self.price)?;
+        if matches!(e, Event::Settled { .. }) {
+            // Only the prompt to look for payments can be coalesced.
+            let _ = self.wake.try_send(());
+        }
+        Ok(())
+    }
+}
+
+fn write_accounts(b: &mut Vec<u8>, accounts: &[(Address, u64)]) {
+    b.extend((accounts.len() as u32).to_le_bytes());
+    for (k, n) in accounts {
+        b.extend_from_slice(k);
+        b.extend(n.to_le_bytes());
+    }
+}
+
 /// [`MADE`], with what each has earned since the beginning whom the last settlement paid.
 fn made_bytes(made: &Attribution, earned: &[(Address, u64)]) -> Vec<u8> {
-    let mut b = (earned.len() as u32).to_le_bytes().to_vec();
-    earned.iter().for_each(|(k, n)| b.extend([&k[..], &n.to_le_bytes()].concat()));
-    b.extend(made.to_bytes());
+    let mut b = Vec::with_capacity(4 + 40 * earned.len() + made.encoded_len());
+    write_accounts(&mut b, earned);
+    made.write_bytes(&mut b);
     b
 }
 
@@ -123,12 +159,19 @@ impl Till {
             of.insert(who, a);
         }
         let (made, earned) = made.unwrap_or_default();
-        let mut t = Till { records, of, made, sent, looked: None };
+        let mut journal = Journal { records, of, made, failed: false };
         // A stop may have come between that record and the accounts.
-        t.credit(&earned)?;
-        Ok(t)
+        journal.credit(&earned)?;
+        Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None })
     }
 
+    pub(crate) fn recorder(&self, price: u64) -> (Recorder, Receiver<()>) {
+        let (wake, events) = mpsc::sync_channel(1);
+        (Recorder { journal: self.journal.clone(), price, wake }, events)
+    }
+}
+
+impl Journal {
     fn has(&mut self, who: Address, a: Account) -> Result<(), String> {
         self.records.put(&hex::encode(who), &[a.earned.to_le_bytes(), a.paid.to_le_bytes()].concat()).map_err(disk)?;
         self.of.insert(who, a);
@@ -150,27 +193,37 @@ impl Till {
         Ok(())
     }
 
-    /// Something became of a proof, where one that settles a batch alone earns `price` lamports.
-    pub fn hears(&mut self, e: Event<Option<Address>>, price: u64) -> Result<(), String> {
-        let was = self.made.clone();
-        let due = match e {
-            Event::Proved { by, task } => {
-                self.made.proved(task, by);
-                vec![]
-            }
-            Event::GivenUp { first, last } => {
-                self.made.given_up(first, last);
-                vec![]
-            }
-            Event::Settled { next } => self.made.settled(next),
-        };
-        if self.made == was {
-            return Ok(());
+    fn hears(&mut self, e: Event<Option<Address>>, price: u64) -> Result<(), String> {
+        if self.failed {
+            return Err("prover journal must be reopened after a failed write".into());
         }
-        let earned: Vec<(Address, u64)> = due.into_iter().map(|(who, work)| (who, self.account(&who).earned.saturating_add(work.saturating_mul(price)))).collect();
-        // One record has both, that these proofs are paid for and what that makes, so whenever the machine stops they are paid for once.
+        let Some(due) = self.made.apply(e) else { return Ok(()) };
+        // A failed publication can leave either snapshot on disk. Never
+        // acknowledge a retry from memory until recovery has resolved it.
+        self.failed = true;
+        let mut earned = Vec::with_capacity(due.len());
+        for (who, work) in due {
+            let amount = work.checked_mul(price).and_then(|n| self.account(&who).earned.checked_add(n))
+                .ok_or("prover earnings exceed the account limit")?;
+            earned.push((who, amount));
+        }
+        // Records::put writes the entire file, syncs it, renames it and syncs
+        // the directory. MADE includes the cumulative credits for recovery.
         self.records.put(MADE, &made_bytes(&self.made, &earned)).map_err(disk)?;
-        self.credit(&earned)
+        self.credit(&earned)?;
+        self.failed = false;
+        Ok(())
+    }
+}
+
+impl Till {
+    /// Return only after the proof or settlement is durable.
+    pub fn hears(&mut self, e: Event<Option<Address>>, price: u64) -> Result<(), String> {
+        self.journal.lock().expect("prover journal").hears(e, price)
+    }
+
+    fn account(&self, who: &Address) -> Account {
+        self.journal.lock().expect("prover journal").account(who)
     }
 
     /// What is owed to `who`, a payment on its way included.
@@ -180,12 +233,21 @@ impl Till {
 
     /// Write down what comes of `events`, and see to the payments, until nobody can earn any more or the disk does not take it. `pay` is [`Self::pay`] with a client of L1. It is asked after each event too: on
     /// a network where one follows another there is no quiet moment to wait for.
-    pub fn run(mut self, events: &Receiver<Event<Option<Address>>>, price: u64, name: &str, mut pay: impl FnMut(&mut Self) -> Result<u64, String>) {
+    pub fn run(self, events: &Receiver<Event<Option<Address>>>, price: u64, name: &str, pay: impl FnMut(&mut Self) -> Result<u64, String>) {
+        self.listen(events, name, |t, e| t.hears(e, price), pay);
+    }
+
+    /// The sequencer has already committed the events. Only payments run here.
+    pub(crate) fn payments(self, wake: &Receiver<()>, name: &str, pay: impl FnMut(&mut Self) -> Result<u64, String>) {
+        self.listen(wake, name, |_, ()| Ok(()), pay);
+    }
+
+    fn listen<E>(mut self, events: &Receiver<E>, name: &str, hear: impl Fn(&mut Self, E) -> Result<(), String>, mut pay: impl FnMut(&mut Self) -> Result<u64, String>) {
         loop {
             match events.recv_timeout(Duration::from_secs(5)) {
                 Ok(e) => {
                     // A disk that does not take what somebody has earned ends the node, as it does with the log.
-                    if let Err(e) = self.hears(e, price) {
+                    if let Err(e) = hear(&mut self, e) {
                         eprintln!("[{name}] {e}");
                         return;
                     }
@@ -203,15 +265,19 @@ impl Till {
 
     /// Pay whoever is due, if it is time to look: the lamports that are paid now. An error leaves everything owed.
     pub fn pay<R: L1Rpc>(&mut self, l1: &VaultClient<R>) -> Result<u64, String> {
-        if self.sent.is_none() && (self.looked.is_some_and(|t| t.elapsed() < EVERY) || !self.of.values().any(|a| a.owed() >= LEAST)) {
-            return Ok(0);
-        }
-        self.looked = Some(Instant::now());
         if self.sent.is_none() {
-            let due: Vec<(Address, Account)> = self.of.iter().filter(|x| x.1.owed() >= LEAST).take(AT_ONCE).map(|(k, a)| (*k, *a)).collect();
+            if self.looked.is_some_and(|t| t.elapsed() < EVERY) {
+                return Ok(0);
+            }
+            let due: Vec<(Address, Account)> = self.journal.lock().expect("prover journal").of.iter()
+                .filter(|x| x.1.owed() >= LEAST).take(AT_ONCE).map(|(k, a)| (*k, *a)).collect();
+            if due.is_empty() {
+                return Ok(0);
+            }
+            self.looked = Some(Instant::now());
             let tx = l1.payment(&due.iter().map(|(k, a)| (*k, a.owed())).collect::<Vec<_>>())?;
             let sent = Sent { tx, of: due.into_iter().map(|(k, a)| (k, a.earned)).collect() };
-            self.records.put(SENT, &sent.to_bytes()?).map_err(disk)?;
+            self.journal.lock().expect("prover journal").records.put(SENT, &sent.to_bytes()?).map_err(disk)?;
             self.sent = Some(sent);
         }
         let Some(sent) = &self.sent else { return Ok(0) };
@@ -234,9 +300,10 @@ impl Till {
                 let mut now = 0;
                 // Written twice it says the same, so a stop in between does no harm.
                 for (who, paid) in of {
-                    let a = self.account(&who);
+                    let mut journal = self.journal.lock().expect("prover journal");
+                    let a = journal.account(&who);
                     now += paid.saturating_sub(a.paid);
-                    self.has(who, Account { paid, ..a })?;
+                    journal.has(who, Account { paid, ..a })?;
                 }
                 self.over()?;
                 Ok(now)
@@ -249,7 +316,7 @@ impl Till {
     }
 
     fn over(&mut self) -> Result<(), String> {
-        self.records.remove(SENT).map_err(disk)?;
+        self.journal.lock().expect("prover journal").records.remove(SENT).map_err(disk)?;
         self.sent = None;
         Ok(())
     }
@@ -267,6 +334,59 @@ mod tests {
     fn earns(t: &mut Till, n: u64, who: Address, price: u64) {
         t.hears(Event::Proved { by: Some(who), task: Task::Alone(n) }, price).unwrap();
         t.hears(Event::Settled { next: n + 1 }, price).unwrap();
+    }
+
+    #[test]
+    fn acceptance_is_readable_on_disk_before_any_payment_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let who = Asker { id: crate::prove::STRANGE, key: [7; 32], body: [0; 32] };
+        let t = Till::open(dir.path()).unwrap();
+        let (writer, _wake) = t.recorder(17);
+        let task = Task::Alone(0);
+        writer.record(Event::Proved { task, by: who.id }, Some(who)).unwrap();
+        // No worker is running. Read the published file through the framing
+        // check, independently of the in-memory attribution.
+        let bytes = t.journal.lock().unwrap().records.get(MADE).unwrap().unwrap();
+        let (mut made, earned) = read_made(&bytes).unwrap();
+        assert!(earned.is_empty());
+        assert_eq!(made.settled(1), [(who.key, 1)]);
+        writer.record(Event::Settled { next: 1 }, None).unwrap();
+        drop((writer, t));
+        assert_eq!(Till::open(dir.path()).unwrap().owes(&who.key), 17);
+    }
+
+    #[test]
+    fn an_interrupted_write_never_acknowledges_a_retry_from_memory() {
+        for step in crate::durable::Step::ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let t = Till::open(dir.path()).unwrap();
+            let (writer, _wake) = t.recorder(1);
+            let who = Asker { id: crate::prove::OUTSIDE, key: [8; 32], body: [0; 32] };
+            let event = |n| Event::Proved { task: Task::Alone(n), by: who.id };
+            writer.record(event(0), Some(who)).unwrap();
+            t.journal.lock().unwrap().records.stop_after(step);
+            assert!(writer.record(event(1), Some(who)).is_err(), "{step:?}");
+            assert!(writer.record(event(1), Some(who)).is_err(), "{step:?}");
+            drop((writer, t));
+            let t = Till::open(dir.path()).unwrap();
+            let (writer, _wake) = t.recorder(1);
+            writer.record(event(1), Some(who)).unwrap();
+            writer.record(Event::Settled { next: 2 }, None).unwrap();
+            assert_eq!(t.owes(&who.key), 2);
+        }
+    }
+
+    #[test]
+    fn overflow_leaves_the_proof_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        let who = [7; 32];
+        t.hears(Event::Proved { task: Task::Committee(0), by: Some(who) }, u64::MAX).unwrap();
+        assert!(t.hears(Event::Settled { next: 1 }, u64::MAX).is_err());
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(Event::Settled { next: 1 }, 5).unwrap();
+        assert_eq!(t.owes(&who), 10);
     }
 
     /// Proofs come one after another without a pause, and whoever makes them is paid meanwhile.
@@ -317,7 +437,7 @@ mod tests {
             earns(&mut t, 3 + u64::from(sent), ann, 2 * LEAST);
             let a = t.account(&ann);
             let p = Sent { tx: l.payment(&[(ann, a.owed())]).unwrap(), of: vec![(ann, a.earned)] };
-            t.records.put(SENT, &p.to_bytes().unwrap()).unwrap();
+            t.journal.lock().unwrap().records.put(SENT, &p.to_bytes().unwrap()).unwrap();
             if sent {
                 l.rpc.submit(&p.tx).unwrap();
             }
@@ -348,7 +468,7 @@ mod tests {
         let owed = [ann, ben].map(|k| t.owes(&k));
         assert_eq!(owed.iter().sum::<u64>(), price * prover_market::pool(7));
         // The record is there and one of the accounts is not.
-        t.has(ben, Account::default()).unwrap();
+        t.journal.lock().unwrap().has(ben, Account::default()).unwrap();
         drop(t);
         let mut t = Till::open(dir.path()).unwrap();
         assert_eq!([ann, ben].map(|k| t.owes(&k)), owed);

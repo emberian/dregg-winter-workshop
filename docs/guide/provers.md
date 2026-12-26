@@ -97,6 +97,12 @@ Both are signed by the prover's key for one vault, method, target, body and time
 
 ## Getting paid
 
-The operator pays every prover outside in SOL, one it named and a stranger alike, at the address that the prover's key is: `prover_lamports` in `sequencer.toml` for the proof by which a batch settles alone, and as many times that for another as the table above says (a proof for the committee is 2). `keygen` writes 10,000. A proof earns when the sequencer accepts it, whatever becomes of its batch, and of two provers with one job the first to bring it, so a stranger whose batch one of the network's own took too may have worked for nothing. From 0.001 SOL on it is paid within half a minute. What is owed is on the sequencer's disk before that, and a payment that an outage interrupts is neither lost nor made twice.
+The operator pays outside provers in SOL at the address of the key that signed the submission. In `sequencer.toml`, `prover_lamports` sets the price for a batch proved alone. `keygen` sets it to 10,000 lamports. A committee proof earns twice that price. The table above gives the rates for children, folds and roots.
+
+**The first good proof of a job keeps its share.** When payments are enabled, the sequencer records the prover on disk before it replies `accepted`. If the sequencer restarts and another prover reconstructs the same proof, the first prover keeps the credit.
+
+The sequencer credits the work when Solana settles the batches. A batch earns either the standalone rate or its share of the root tree. For example, a two-batch root pays for two children, one fold and one root, even if a standalone proof arrived later. Committee proofs count separately. The operator keeps the share of its own provers.
+
+Once you are owed at least 0.001 SOL, the sequencer checks for payment every half minute. It records the transaction before sending it so it can resume an interrupted payment without paying twice.
 
 An exit addressed to the 32 bytes `SSQ exit to whoever settled this` goes to the key that carried the check of the batch on Solana, whoever signs the settlement (`SettlerPay.settler_is_who_carried`). Anybody can pay for a batch that way. No node makes that exit by itself.

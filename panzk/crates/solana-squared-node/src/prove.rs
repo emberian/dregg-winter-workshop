@@ -36,7 +36,6 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::l1::ROOMS;
 use panzk_zkvm::solana_squared::step::{ProvingTape, step_book};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::config::{decode_hex_exact, load_ed25519_signing_key, profile_named};
 use crate::core::{execute_prover_job, l1_opening, prove_batch};
@@ -191,6 +190,9 @@ impl Strangers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Asker {
     pub id: u32,
+    /// The authenticated payee, kept through asynchronous proof checks even
+    /// when the bounded table has since forgotten the prover number.
+    pub key: [u8; 32],
     pub body: [u8; 32],
 }
 
@@ -215,7 +217,7 @@ impl Outsiders {
         Ok(Outsiders { vault, keys: keys.iter().map(one).collect::<Result<_, _>>()?, any, strangers: Arc::default(), seen: Arc::default() })
     }
 
-    /// The key of the prover `id`, if it is one outside: its pay goes there.
+    /// A currently known key. Use the signed request for payment, since this table can evict a key.
     pub fn key_of(&self, id: u32) -> Option<[u8; 32]> {
         if is_stranger(id) {
             return self.strangers.lock().unwrap_or_else(|e| e.into_inner()).of.iter().find(|s| *s.1 == id).map(|s| *s.0);
@@ -229,8 +231,10 @@ impl Outsiders {
     }
 
     fn asker_at(&self, authorization: Option<&str>, method: &str, target: &str, now: u64) -> Result<Asker, String> {
-        let parts: Vec<&str> = authorization.and_then(|a| a.strip_prefix(SCHEME)).ok_or("a prover signs its requests")?.split(':').collect();
-        let [key, at, body, sig] = parts[..] else { return Err("not a prover's signature".into()) };
+        let mut parts = authorization.and_then(|a| a.strip_prefix(SCHEME)).ok_or("a prover signs its requests")?.split(':');
+        let [Some(key), Some(at), Some(body), Some(sig), None] = std::array::from_fn(|_| parts.next()) else {
+            return Err("not a prover's signature".into());
+        };
         let key: [u8; 32] = decode_hex_exact("the key", key)?;
         let named = self.keys.iter().position(|k| *k == key);
         if named.is_none() && !self.any {
@@ -253,7 +257,7 @@ impl Outsiders {
         h.update(&sig);
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).take(key, at, *h.finalize().as_bytes(), now)?;
         let id = named.map_or_else(|| self.strangers.lock().unwrap_or_else(|e| e.into_inner()).number(key), |i| OUTSIDE + i as u32);
-        Ok(Asker { id, body })
+        Ok(Asker { id, key, body })
     }
 }
 
@@ -300,7 +304,7 @@ impl Outside {
         bs58::encode(self.key.verifying_key().to_bytes()).into_string()
     }
 
-    fn ask(&self, method: &str, target: &str, body: &[u8]) -> Result<Value, String> {
+    fn ask<T: serde::de::DeserializeOwned>(&self, method: &str, target: &str, body: &[u8]) -> Result<T, String> {
         use std::io::Read as _;
         let req = self.agent.request(method, &format!("{}{target}", self.url)).set("Authorization", &sign_request(&self.key, &self.vault, method, target, body));
         let sent = if method == "GET" { req.call() } else { req.set("Content-Type", "application/json").send_bytes(body) };
@@ -314,8 +318,13 @@ impl Outside {
         if status == 404 {
             return Err("takes no proofs from outside: it is not a network's address (https://<host>/node) or its sequencer's, or its front does not name the sequencer, or its nodes are of a version from before 24 December 2026".into());
         }
-        let v: Value = serde_json::from_slice(&b).map_err(|_| format!("HTTP {status}, and no JSON"))?;
-        v.get("ok").cloned().ok_or_else(|| v["error"].as_str().map_or_else(|| format!("HTTP {status}"), str::to_owned))
+        #[derive(Deserialize)]
+        struct Response<T> {
+            ok: Option<T>,
+            error: Option<String>,
+        }
+        let response: Response<T> = serde_json::from_slice(&b).map_err(|e| format!("HTTP {status}: {e}"))?;
+        response.ok.ok_or_else(|| response.error.unwrap_or_else(|| format!("HTTP {status}")))
     }
 
     /// Ask for a job. An error is of the connection or of who this is.
@@ -326,7 +335,7 @@ impl Outside {
     /// Ask for the job of just these batches, or for one inside them.
     pub fn lease_in(&self, span: Option<Range<u64>>, wait: Duration) -> Result<Lease, String> {
         let span = span.map_or_else(String::new, |s| format!("&start_seq={}&end_seq={}", s.start, s.end));
-        serde_json::from_value(self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}{span}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])?).map_err(|e| e.to_string())
+        self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}{span}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])
     }
 
     pub fn submit(&self, output: &ProverOutput) -> Result<(), String> {
@@ -334,7 +343,7 @@ impl Outside {
         // The proof is worth more than one connection. It is the same proof, however often it comes.
         let mut tried = 0;
         loop {
-            match self.ask("POST", SUBMIT_PATH, &body) {
+            match self.ask::<String>("POST", SUBMIT_PATH, &body) {
                 Err(e) if tried < 3 && e.contains("Network Error") => {
                     tried += 1;
                     std::thread::sleep(Duration::from_secs(1 << tried));
@@ -483,6 +492,44 @@ mod tests {
         assert_eq!([who.id, stranger.id, next.id].map(|n| if n == who.id { all.key_of(n) } else { open.key_of(n) }), [Some(key.verifying_key().to_bytes()), Some(key.verifying_key().to_bytes()), Some(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes())]);
         assert_eq!([0, OUTSIDE + 2, STRANGE + 2].map(|n| open.key_of(n)), [None; 3]);
         assert!(no(&open, Some(&a_next), "GET", SUBMIT_PATH, now + 1).contains("signature"));
+    }
+
+    /// Reconstruct the same L1 proof under a second signed request after
+    /// losing the sequencer's in-memory proofs. Both submissions use the real
+    /// prover, whose conversion to L1 words runs the native verifier.
+    #[test]
+    fn only_the_first_signed_submission_earns_the_range() {
+        use crate::core::Task;
+        use crate::prover_market::Event;
+        use crate::till::Till;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = [3; 32];
+        let open = Outsiders::of(vault, &[], true).unwrap();
+        let keys = [7, 8].map(|n| SigningKey::from_bytes(&[n; 32]));
+        let tape = ROOMS.iter().find(|r| r.0 == "small").unwrap().1.full().unwrap().proving_tape();
+        let job = ProverJob::L1TransparentSpan {
+            job_id: 1, first_seq: 0, last_seq: 0, room_name: "small".into(),
+            tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&tape)),
+        };
+        for key in &keys {
+            let id = open.strangers.lock().unwrap().number(key.verifying_key().to_bytes());
+            let output = execute_prover_job(&job, BinZkProfile::Everyday80, id, false).unwrap();
+            let body = serde_json::to_vec(&output).unwrap();
+            let sig = sign_at(key, &vault, "POST", SUBMIT_PATH, &body, 100);
+            let asker = open.asker_at(Some(&sig), "POST", SUBMIT_PATH, 100).unwrap();
+            assert!(asker.sent(&body));
+            let ProverOutput::L1TransparentSpan { first_seq, last_seq, prover_id, .. } = output else { unreachable!() };
+            assert_eq!((first_seq, last_seq, prover_id), (0, 0, asker.id));
+            // Eviction during verification must not lose the authenticated key.
+            open.strangers.lock().unwrap().of.clear();
+            let till = Till::open(dir.path()).unwrap();
+            let (writer, _wake) = till.recorder(37);
+            writer.record(Event::Proved { by: asker.id, task: Task::Alone(first_seq) }, Some(asker)).unwrap();
+        }
+        let mut till = Till::open(dir.path()).unwrap();
+        till.hears(Event::Settled { next: 1 }, 37).unwrap();
+        assert_eq!(keys.map(|k| till.owes(&k.verifying_key().to_bytes())), [37, 0]);
     }
 
     #[test]
