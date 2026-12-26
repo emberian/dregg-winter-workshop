@@ -678,6 +678,7 @@ census	share-fountain	all	-	-	light	-	-
 census	bonsai-lora	all	-	-	light	-	-
 census	hfhss-wire	all	-	-	light	-	-
 census	dregg-tab	all	-	-	light	-	-
+tab-checkpoints	dregg-tab	lib	alloc	merkle::tests::jumping_into_a_chain_keeps_only_reachable_checkpoints	light	-	-
 census	dragons-breath-core	all	-	-	light	-	-
 census	panzk-voleith	all	-	-	light	-	-
 census	panzk-xorand	all	-	-	light	-	-
