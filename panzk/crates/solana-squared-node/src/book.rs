@@ -7595,11 +7595,8 @@ mod tests {
         assert!(again(&mut member, &state, &script, &a.header).is_err());
     }
 
-    /// Deterministic total `TurnSys` execution order:
-    /// (1) Unified-log L1 entries -> (2) Public actions -> (3) Opened single-use GGM / blind orders -> (4) FlowCurve + venue clearing,
-    /// and running `inputs_chain` binds straight into [`RootPublicFrame`].
     #[test]
-    fn turn_sys_runs_opened_ggm_orders_before_venue_clearing_and_binds_inputs_chain() {
+    fn turn_sys_runs_a_blind_order_after_its_fee_and_before_clearing() {
         let dir = tempfile::tempdir().unwrap();
         let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
         let m = &made.manifest;
@@ -7626,8 +7623,7 @@ mod tests {
             &[],
         );
 
-        // Alice seals a `FissionOrder` inside a blind/GGM envelope: because Phase (3) executes BEFORE
-        // Phase (4) `d.net`, her sealed order pays its blind fee at nonce 0 and clears against the pool at nonce 1!
+        // The blind fee takes nonce zero, then the order uses nonce one.
         let slot = t.state.ledger.slot + 1;
         let order = Order {
             pool: wide(&pool.pool),
@@ -7669,7 +7665,7 @@ mod tests {
         };
         let pool_before = t.state.pool.unwrap();
         let assembled = t.batch(&[], vec![], &[unsealed]);
-        assert_eq!(assembled.ran, [true], "opened GGM/blind order must enter Phase (4) pool clearing");
+        assert_eq!(assembled.ran, [true], "the blind order must enter pool clearing");
         assert!(t.state.pool.unwrap().lamports > pool_before.lamports);
         let frame = assembled.legacy_root_public_frame(&[0x77; 32]).unwrap();
         assert_ne!(frame.inputs_chain, [0; 4]);

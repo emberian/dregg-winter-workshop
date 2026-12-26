@@ -105,3 +105,43 @@ fn sealed_trades_do_not_outgrow_the_proof() {
     assert!(SemTileCounts::of(&a.tape.run().unwrap()).fits(s.t.member.room.as_ref().unwrap()));
     assert_eq!(a.after.pool, s.t.state.pool);
 }
+
+/// A public ticket opens before the pool clears. A refused public item has
+/// a receipt but no slot in the draft, so the two positions differ here.
+#[test]
+fn turn_sys_runs_a_public_ticket_trade_before_clearing() {
+    use panzk_zkvm::solana_squared::slot_encrypt::{
+        GgmTicketMaster, Setup, TicketLease, open_single_use_ticket, seal_single_use_ticket, verify_all_ticket_columns,
+    };
+    let mut s = Sealed::new(None, 1);
+    let message = serde_json::to_vec(&s.buys(s.account(1))).unwrap();
+    let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 2, 8).unwrap()).collect();
+    let roots: Vec<_> = trees.iter().map(|tr| tr.root()).collect();
+    let columns: Vec<_> = trees.iter().map(|tr| tr.open_column(5).unwrap()).collect();
+    let keys = verify_all_ticket_columns(&setup, 1, 2, 5, 8, &roots, &columns).unwrap();
+    let (bare, _) = seal_single_use_ticket(&setup, 1, 2, 5, 3, &keys, None, &message, &[0x77; 32]).unwrap();
+    let (owner, vault) = (s.pk(), s.t.member.instance);
+    let word = bare.name(vault).lease_word(&owner);
+    let signatures = (0..3).map(|i| (i, SigningKey::from_bytes(&[i as u8 + 1; 32]).sign(&word).to_bytes())).collect();
+    let envelope = bare.owned_by(vault, TicketLease { owner, signatures }, |w| s.key.sign(w).to_bytes());
+    let releases: Vec<_> = masters.iter_mut().take(3).map(|m| m.release_and_puncture(&setup, 2, 5).unwrap().into_release()).collect();
+    let (_, opened) = open_single_use_ticket(&setup, 3, &keys, &envelope, &releases).unwrap();
+    assert_eq!(opened, message);
+
+    let duplicate = MempoolAction::CreateAccount {
+        vk: vk_of(&VkDesc::Signer(owner)), commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner)),
+    };
+    let item = MempoolAction::SealedGgEnvelope {
+        envelope_wire_hex: hex::encode(envelope.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+    };
+    let mut public = s.public(vec![duplicate, item]);
+    public.open_tickets.push(tickets::number((2, 5)));
+    public.opened_ggm_hex.push(hex::encode(opened));
+    let public = PublicPart::from_bytes(&public.to_bytes()).unwrap();
+    let a = s.locked(&public, &[]);
+    let [Err(_), Ok(receipt)] = a.results.as_slice() else { panic!("{:?}", a.results) };
+    assert_eq!(receipt, &json!({ "opened": true, "ticket_j": 5 }));
+    assert!(a.after.pool.unwrap().lamports > s.t.state.pool.unwrap().lamports);
+}
