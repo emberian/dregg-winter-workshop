@@ -1,6 +1,7 @@
 import PanZk.Zkvm.CycleUnified
 import PanZk.Zkvm.ForestIndex
 import Dsig.Spine.Batch
+import Dsig.Tooth
 
 /-! # `Residual.resolve2`: the shared opening's split
 
@@ -176,7 +177,8 @@ def Closes (P : Pool A ι H O Pf) : Prop :=
     registration has and held-accepted under it, with an accepted pool
     opening of them all, either trigger `e.openBad` or are each a shell of `e`
     on its own tape. `pool_extraction` derives it from `Extraction` and `Closes`
-    (established by `forest_pool_extraction`). -/
+    for the generic residual. `forest_pool_extraction` keeps the forest
+    exception local to a single proof and extracts the children's application logs. -/
 def PoolExtraction (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι) : Prop :=
   ∀ a (ps : List (Pending ι)) (ms : List (Member H)) pf,
     Paired (fun p m => ∃ κ, k.Has κ ∧ p.key = k.digest κ ∧ m.1 = p.key ∧
@@ -199,6 +201,33 @@ theorem paired_imp_mem {α β : Type} {R S : α → β → Prop} :
   | _, _, .cons hr rest, h =>
     .cons (h _ List.mem_cons_self _ hr) (paired_imp_mem rest fun x hx => h x (List.mem_cons_of_mem _ hx))
 
+/-- At a fixed opening, the forest exception names precisely the submitted transcript and
+the ordered member list. The closed verifier has its own extraction assumption, applied
+only after reconstructing each child's individual opening. -/
+theorem pool_extraction_at (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment A ι)
+    (ext : Extraction k P.parts.verifier e) (closes : Closes P) (clean : ¬ e.openBad)
+    (a : A) (ps : List (Pending ι)) (ms : List (Member H)) (pf : Pf)
+    (paired : Paired (fun p m => ∃ κ, k.Has κ ∧ p.key = k.digest κ ∧ m.1 = p.key ∧
+      P.recorded p.tape p.key a p.frame p.count p.carry m.2.1 ∧ P.heldAccepts p.key m.2.1 m.2.2) ps ms)
+    (accepted : P.pool pf (opened ms)) :
+    P.poolBad pf (opened ms) ∨ ∀ p ∈ ps, (∃ κ, k.Has κ ∧ p.key = k.digest κ) ∧
+      e.shell p.tape p.key a p.frame p.count p.carry := by
+  rcases closes pf _ accepted with hbad | hopen
+  · exact .inl hbad
+  refine .inr fun p hp => ?_
+  obtain ⟨m, hm, κ, has, hkey, hd, rec, acc⟩ := paired_mem paired p hp
+  obtain ⟨o, hop⟩ := hopen _ (List.mem_map_of_mem hm)
+  obtain ⟨sh, key, out, hk, hdyn, hheld, hcl⟩ := acc
+  have hcl' : m.2.2 = (out.rho, out.tableVal) := hcl
+  have hop' : P.opens (k.digest κ) m.2.1.rest o (out.rho, out.tableVal) := by
+    rw [← hkey, ← hd, ← hcl']; exact hop
+  have hheld' : P.held (k.digest κ) m.2.1.rest m.2.1.priors := by rw [← hkey]; exact hheld
+  refine ⟨⟨κ, has, hkey⟩, ?_⟩
+  rw [hkey] at rec hk ⊢
+  exact (ext κ has p.tape a p.frame p.count p.carry
+    ⟨m.2.1.priors, m.2.1.pins, m.2.1.pf, m.2.1.ch, (m.2.1.rest, o)⟩
+    rec ⟨sh, key, out, hk, hdyn, hheld', hop'⟩).resolve_left clean
+
 /-- **Pool extraction from the child's extraction and the pool's part.**
     For every experiment `e`: `Extraction` of the closed child verifier
     `P.parts` (knowledge soundness of the Slab proof under the child's key
@@ -209,22 +238,11 @@ theorem pool_extraction (k : KeyList ι) (P : Pool A ι H O Pf) (e : Experiment 
     (ext : Extraction k P.parts.verifier e) (closes : Closes P)
     (hPoolBad : ∀ pf ms, P.pool pf ms → P.poolBad pf ms → e.openBad) : PoolExtraction k P e := by
   intro a ps ms pf hF hpool
-  rcases closes pf _ hpool with hbad | hopen
-  · exact Or.inl (hPoolBad _ _ hpool hbad)
-  · by_cases hob : e.openBad
-    · exact Or.inl hob
-    · refine Or.inr fun p hp => ?_
-      obtain ⟨m, hm, κ, has, hkey, hd, rec, acc⟩ := paired_mem hF p hp
-      obtain ⟨o, hop⟩ := hopen _ (List.mem_map_of_mem hm)
-      obtain ⟨sh, key, out, hk, hdyn, hheld, hcl⟩ := acc
-      have hcl' : m.2.2 = (out.rho, out.tableVal) := hcl
-      have hop' : P.opens (k.digest κ) m.2.1.rest o (out.rho, out.tableVal) := by
-        rw [← hkey, ← hd, ← hcl']; exact hop
-      have hheld' : P.held (k.digest κ) m.2.1.rest m.2.1.priors := by rw [← hkey]; exact hheld
-      rw [hkey] at rec hk ⊢
-      exact (ext κ has p.tape a p.frame p.count p.carry
-        ⟨m.2.1.priors, m.2.1.pins, m.2.1.pf, m.2.1.ch, (m.2.1.rest, o)⟩
-        rec ⟨sh, key, out, hk, hdyn, hheld', hop'⟩).resolve_left hob
+  by_cases hob : e.openBad
+  · exact .inl hob
+  rcases pool_extraction_at k P e ext closes hob a ps ms pf hF hpool with hbad | shells
+  · exact .inl (hPoolBad _ _ hpool hbad)
+  · exact .inr fun p hp => (shells p hp).2
 
 /-- **`Residual.resolve2` from the split.** For every experiment whose
     pooled equations are `P.pooled`: when every child is of a kind the
@@ -482,31 +500,64 @@ theorem forest_pool_bad_count_le (S : List E) (nd : S.Nodup) (k : Nat) (idx : Li
     rw [Nat.mul_comm S.length (2 * k), ← Nat.add_mul, Nat.mul_assoc]
   exact hrhs ▸ hTwo
 
-/-- Concrete `PoolExtraction` witness built directly from `forest_pool_closes` via `pool_extraction`,
-over the experiment whose shells are accepted closed proofs and whose `openBad` tracks `poolBad`. -/
+/-- One forest proof yields the registered application history of every child, unless
+that very proof and list hit an exceptional forest coin. The child's own extraction and
+residual laws are hypotheses, as in `induction_at`. Its last carry must hold and its fold
+tape must be clean. No global existential over unrelated forest openings is used. -/
 theorem forest_pool_extraction (A : Type) (k : Nat) (idx : List ι)
     (kl : KeyList ι)
     (keyFn : Digest → Option (Shape × Key))
     (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
     (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
-    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo) :
+    (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo)
+    {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop}
+    {L : Leaf} {C : Compress} {G : Combine} {deg : Nat} {play : Play ι deg}
+    (e : Experiment A ι) (laws : Residual R J L C G kl play e) (clean : ¬ e.openBad)
+    (a : A) (ps : List (Pending ι)) (ms : List (Member (ForestHeld ι))) (pf : ForestProof)
+    (last : ∀ p ∈ ps, p.carry.Holds kl.blended)
+    (folds : ∀ p ∈ ps, ¬ Leak (budget deg) play kl.blended p.tape) :
     let P := forestPool A k idx keyFn heldFn recFn consts node inv emb g
-    let e : Experiment A ι := {
-      start := fun _ _ => False
-      shell := fun tape d a f n y =>
-        ∃ π, P.parts.verifier.recorded tape d a f n y π ∧ P.parts.verifier.accepts d π
-      pending := P.parts.verifier.pending
-      pooled := P.pooled
-      openBad := ∃ pf ms, P.pool pf ms ∧ P.poolBad pf ms
-    }
-    PoolExtraction kl P e := by
-  intro P e
-  exact pool_extraction kl P e
-    (fun κ _ tape a f n y π rec acc => Or.inr ⟨π, rec, acc⟩)
-    (forest_pool_closes A k idx keyFn heldFn recFn consts node inv emb g)
-    (fun pf ms hpool hbad => ⟨pf, ms, hpool, hbad⟩)
+    Extraction kl P.parts.verifier e →
+    Paired (fun p m => ∃ κ, kl.Has κ ∧ p.key = kl.digest κ ∧ m.1 = p.key ∧
+      P.recorded p.tape p.key a p.frame p.count p.carry m.2.1 ∧ P.heldAccepts p.key m.2.1 m.2.2) ps ms →
+    P.pool pf (opened ms) →
+    P.poolBad pf (opened ms) ∨ ∀ p ∈ ps,
+      e.shell p.tape p.key a p.frame p.count p.carry ∧
+      History R J L C G kl e a p.tape p.count p.frame p.carry ∧
+      ∃ log : Log, log.size = value p.count ∧ Run R J (e.start a) log p.frame.state ∧
+        log.digest L C G = p.frame.digest := by
+  intro P ext paired accepted
+  have closes := forest_pool_closes A k idx keyFn heldFn recFn consts node inv emb g
+  rcases pool_extraction_at kl P e ext closes clean a ps ms pf paired accepted with bad | shells
+  · exact .inl bad
+  refine .inr fun p hp => ?_
+  obtain ⟨⟨κ, has, key⟩, shell⟩ := shells p hp
+  refine ⟨shell, ?_⟩
+  rw [key] at shell
+  have history := induction_at laws clean a p.tape κ p.count p.frame p.carry has shell
+    (last p hp) (folds p hp)
+  exact ⟨history, history.reaches.2⟩
 
-#assert_std_axioms paired_mem paired_imp_mem pool_extraction resolve2_field tree_residual
-  forest_pool_closes forest_pool_bad_count_le forest_pool_extraction
+/-- A single table needs no index rounds. Its actual claim passes and changing just
+the claimed value is rejected, for every choice of the transcript. -/
+#tooth tooth_forest_changed_claim :
+    ∀ (idx : List ι) (keyFn : Digest → Option (Shape × Key))
+      (heldFn : Digest → ForestHeld ι → List (List E × E) → Prop)
+      (recFn : List E → Digest → A → Frame → Counter → Carry ι → ChildProof (ForestHeld ι) → Prop)
+      (consts : Consts E) (node : Nat → E) (inv : E → E) (emb : GF2_64 → E) (g : Geo)
+      (pf : ForestProof) (d : Digest) (h : ForestHeld ι) (point : List E) (v : E),
+    let P := forestPool A 0 idx keyFn heldFn recFn consts node inv emb g
+    let actual := ForestRound.pair h.table h.weight idx
+    P.pool pf [(d, h, point, actual)] ∧
+      (v ≠ actual → ¬ P.pool pf [(d, h, point, v)]) := by
+  intro idx keyFn heldFn recFn consts node inv emb g pf d h point v P actual
+  have hz : ∀ x : E, 0 + x = x := by intro x; grind
+  simp [P, actual, forestPool, ForestIndex.claims, Dsig.Sheetpan.ForestSound.sumTo,
+    ForestIndex.coef, Dsig.Sheetpan.ForestSound.prodTo, forestClaimAt, forestTableAt, forestWeightAt,
+    Lean.Grind.Semiring.pow_zero, Lean.Grind.Semiring.one_mul, hz]
+
+#assert_std_axioms paired_mem paired_imp_mem pool_extraction_at pool_extraction resolve2_field tree_residual
+  forest_pool_closes forest_pool_bad_count_le forest_pool_extraction tooth_forest_changed_claim
 
 end PanZk.Zkvm.CyclePool

@@ -24,8 +24,8 @@ have left have nothing at stake, so somebody may have all their keys one day and
 whichever root. All that pay do it by one outcome, a commit only when everybody's was there, and in each ledger every asset is what it was but for what its vault gained. Nothing goes
 from one root to another: what changes hands in a ledger was in that ledger.
 
-Not covered: that a staker's program does lose its keys (`Voters.erases` is a rule of it); and that the leg by which a ledger's account of the step ended is of its `outcome`, to the payee on a
-commit and to the payer on a fail, which whoever checks the leg compares (Rust `LaneLeg::check`).
+The ledger result checks paired Take transfers and relies on the lane verifier's soundness (`Cell.Honors`).
+Key erasure by the staker's program remains a hypothesis (`Voters.erases`).
 -/
 
 namespace PanZk.Zkvm.ClosedEpochCrossRoot
@@ -260,9 +260,33 @@ theorem wrongHeight_anti_framing {σ : Type} {deadline : σ → Nat} {wrote : σ
 
 /-! ## Ledgers under several roots -/
 
-open PanZk.Zkvm.SolanaSquared (Config Backend L2State Action Asset supply net applyAll solanaSquared_zero_inflation)
+open PanZk.Zkvm.SolanaSquared (Config Backend L2State Action Asset supply net applyAll solanaSquared_zero_inflation
+  Key Leg Exec Evidence VkAccount ofDeltas get get_put legCfg_some legAllCfg exec exec_clears clear_some
+  writeAll flow amounts balanced_net net_append net_adjust)
+abbrev TxId := PanZk.Zkvm.SolanaSquared.Digest
 
-/-- A ledger with an account of the step: what its kernel did from before the step to after it, and how the account ended. What was confirmed there, `all`, is what that account was shown. -/
+/-- The account a party locks and where its asset must go under either outcome.
+The terms are supplied independently of the ledger's trace. -/
+structure Terms where
+  escrow : Key
+  payer : Key
+  payee : Key
+  asset : Asset
+  amount : Nat
+  positive : 0 < amount
+  separate : escrow ≠ payer ∧ escrow ≠ payee
+
+def Terms.toKey (t : Terms) : Outcome → Key
+  | .commit => t.payee
+  | .fail => t.payer
+
+theorem Terms.distinct (t : Terms) (o : Outcome) : t.escrow ≠ t.toKey o := by
+  cases o
+  · exact t.separate.2
+  · exact t.separate.1
+
+/-- The batch on a ledger, and its decoder for the transaction, party number and
+decision in a Take proof. No outcome label is attached to the ledger. -/
 structure Cell where
   Proof : Type
   cfg : Config
@@ -271,7 +295,92 @@ structure Cell where
   after : L2State
   did : List (Action Proof)
   ran : applyAll cfg verifiers before did = some after
-  outcome : Outcome
+  party : Nat
+  readTake : Proof → Option (TxId × Nat × Outcome)
+
+/-- A direct transfer between two verifier accounts, as in the swap's Take.
+The surrounding batch may contain arbitrary other actions. -/
+def transfer {B : Type} (tx : TxId) (ev : Evidence B) (d r : Leg B) : Exec B :=
+  ⟨tx, [], ev, [d, r], [], 0⟩
+
+/-- What is checked against the proposed legs. The credit amount and both
+post-balances are deliberately absent. They follow from execution. -/
+def Cell.Receipt (c : Cell) (tx : TxId) (t : Terms) (o : Outcome) : Prop :=
+  ∃ ev d r, Action.exec (transfer tx ev d r) ∈ c.did ∧
+    c.readTake d.proof = some (tx, c.party, o) ∧ d.key = t.escrow ∧ r.key = t.toKey o ∧
+    ∀ a, net (ofDeltas d.deltas) a = -(if a = t.asset then (t.amount : Int) else 0)
+
+/-- Soundness required of the lane verifier. Only a proof it actually accepts
+for the escrow leg under this transaction can supply a panel decision. -/
+def Cell.Honors (c : Cell) (tx : TxId) (t : Terms) (P : Panel) (h : Heard) (all : Prop) : Prop :=
+  ∀ (v : VkAccount) slot (d : Leg c.Proof) o, d.key = t.escrow →
+    c.readTake d.proof = some (tx, c.party, o) →
+    c.verifiers.leg v.vk (v.states tx slot d) d.proof = true →
+    Decided P h o ∧ (o = .commit → all)
+
+/-- Execution at the precise position of a transaction in a batch. -/
+theorem exec_in_run {B : Type} {cfg : Config} {be : Backend B} {e : Exec B} :
+    ∀ {acts : List (Action B)} {s z : L2State}, applyAll cfg be s acts = some z → Action.exec e ∈ acts →
+      ∃ pre post u v, acts = pre ++ .exec e :: post ∧ applyAll cfg be s pre = some u ∧
+        exec cfg be u e = some v ∧ applyAll cfg be v post = some z
+  | [], _, _, _, m => by cases m
+  | x :: xs, s, z, ran, m => by
+    simp only [applyAll] at ran
+    split at ran
+    · cases ran
+    rename_i u hx
+    rcases List.mem_cons.mp m with rfl | tail
+    · exact ⟨[], xs, s, u, rfl, rfl, hx, ran⟩
+    obtain ⟨pre, post, v, w, eq, before, took, after⟩ := exec_in_run ran tail
+    exact ⟨x :: pre, post, v, w, by rw [eq]; rfl, by simp only [applyAll, hx, before], took, after⟩
+
+/-- The precise debited and credited account states inside the run, including both
+verified statements on the same transaction and slot, and the change of every asset. -/
+def Cell.Landed (c : Cell) (tx : TxId) (t : Terms) (o : Outcome) : Prop :=
+  ∃ pre post u v ev, ∃ (d r : Leg c.Proof) (x y : VkAccount),
+    c.did = pre ++ .exec (transfer tx ev d r) :: post ∧
+    applyAll c.cfg c.verifiers c.before pre = some u ∧ exec c.cfg c.verifiers u (transfer tx ev d r) = some v ∧
+    applyAll c.cfg c.verifiers v post = some c.after ∧ c.readTake d.proof = some (tx, c.party, o) ∧
+    d.key = t.escrow ∧ r.key = t.toKey o ∧
+    c.verifiers.leg x.vk (x.states tx u.slot d) d.proof = true ∧
+    c.verifiers.leg y.vk (y.states tx u.slot r) r.proof = true ∧
+    get t.escrow u.accounts = some (.vk x) ∧ get t.escrow v.accounts = some (.vk (x.after d)) ∧
+    get (t.toKey o) u.accounts = some (.vk y) ∧ get (t.toKey o) v.accounts = some (.vk (y.after r)) ∧
+    ∀ a, let n := if a = t.asset then (t.amount : Int) else 0
+         net (x.after d).port a = net x.port a - n ∧ net (y.after r).port a = net y.port a + n
+
+theorem Cell.Receipt.lands {c : Cell} {tx : TxId} {t : Terms} {o : Outcome}
+    {P : Panel} {h : Heard} {all : Prop} (receipt : c.Receipt tx t o) (law : c.Honors tx t P h all) :
+    c.Landed tx t o ∧ Decided P h o ∧ (o = .commit → all) := by
+  obtain ⟨ev, d, r, mem, read, kd, kr, debit⟩ := receipt
+  obtain ⟨pre, post, u, v, inRun, before, took, after⟩ := exec_in_run c.ran mem
+  obtain ⟨_, _, l, written, l', writes, legs, bal, _, out⟩ := clear_some (exec_clears took).2
+  simp only [transfer, writeAll, Option.some.injEq, Prod.mk.injEq] at writes
+  obtain ⟨rfl, rfl⟩ := writes
+  simp only [transfer, legAllCfg] at legs
+  split at legs
+  · cases legs
+  rename_i mid legD
+  split at legs
+  · cases legs
+  rename_i last legR
+  obtain ⟨x, gx, hx, _, rfl⟩ := legCfg_some legD
+  obtain ⟨y, gy, hy, _, rfl⟩ := legCfg_some legR
+  have ne : d.key ≠ r.key := by rw [kd, kr]; exact t.distinct o
+  rw [get_put, ite_eq_right ne] at gy
+  refine ⟨⟨pre, post, u, v, ev, d, r, x, y, inRun, before, took, after, read, kd, kr,
+    hx, hy, kd ▸ gx, ?_, kr ▸ gy, ?_, ?_⟩, law x u.slot d o kd read hx⟩
+  · rw [out, ← kd]
+    simp only [← Option.some.inj legs, get_put, ite_eq_right (Ne.symm ne), ite_true]
+  · rw [out, ← kr]
+    simp only [← Option.some.inj legs, get_put, ite_true]
+  · intro a
+    have eq := balanced_net bal a
+    simp only [flow, transfer, List.nil_append, List.flatMap_cons, List.flatMap_nil, amounts,
+      List.map_nil, List.append_nil, net_append, net] at eq
+    have hd := debit a
+    simp only [VkAccount.after, net_adjust]
+    split at eq <;> omega
 
 /-- What the ledgers have of `a` between them. -/
 def total (f : Cell → L2State) (a : Asset) (cs : List Cell) : Int := (cs.map fun c => supply (f c) a).sum
@@ -287,21 +396,94 @@ theorem cells_conserve (a : Asset) : ∀ cs : List Cell, total Cell.after a cs -
     simp only [total, vaults, List.map_cons, List.sum_cons] at *
     omega
 
-/-- **A step across roots makes nothing and is done everywhere or nowhere.** `cells`: ledgers with an account of the step, each under any root, with any verifiers: a private child's
-beside a venue's. Every account paid, by what `l` arbiters of the panel say. Then there is one outcome that all of them paid by; if it is a commit everybody's was there; and of each
-asset the ledgers have what they had, but for what their vaults gained. -/
-theorem stitch_conservation_across_privateL3_and_venue {P : Panel} {all passes : Prop} {arb : Nat → Arbiter ι α} {off : Nat → Bool} (E : Enlisted P all passes arb off)
-    {cells : List Cell} (ne : cells ≠ []) (paid : ∀ c ∈ cells, LaneRun P (says arb passes) all (.paid c.outcome)) :
-    (∃ o, (∀ c ∈ cells, c.outcome = o) ∧ (o = .commit → all)) ∧
-      ∀ a, total Cell.after a cells - total Cell.before a cells = vaults Cell.after a cells - vaults Cell.before a cells := by
+/-- At every participating ledger the same transaction has executed the transfer for
+the same decision. It debits the escrow and credits the payee on commit, the payer
+on fail. The enclosing batches conserve supply up to their vault changes. -/
+theorem stitch_conservation_across_privateL3_and_venue {P : Panel} {all passes : Prop}
+    {arb : Nat → Arbiter ι α} {off : Nat → Bool} (E : Enlisted P all passes arb off)
+    (tx : TxId) (terms : Nat → Terms) {cells : List Cell} (ne : cells ≠ [])
+    (laws : ∀ c ∈ cells, c.Honors tx (terms c.party) P (says arb passes) all)
+    (takes : ∀ c ∈ cells, ∃ o, c.Receipt tx (terms c.party) o) :
+    (∃ o, Decided P (says arb passes) o ∧ (o = .commit → all) ∧
+      ∀ c ∈ cells, c.Landed tx (terms c.party) o) ∧
+    ∀ a, total Cell.after a cells - total Cell.before a cells =
+      vaults Cell.after a cells - vaults Cell.before a cells := by
   refine ⟨?_, fun a => cells_conserve a cells⟩
-  cases cells with
-  | nil => exact absurd rfl ne
-  | cons c cs =>
-    have mine := paid c List.mem_cons_self
-    exact ⟨c.outcome, fun d hd => atomic E (paid d hd) mine, fun e => commit_was_locked (e ▸ mine)⟩
+  obtain ⟨c, hc⟩ := List.exists_mem_of_ne_nil cells ne
+  obtain ⟨o, r⟩ := takes c hc
+  obtain ⟨_, d, lock⟩ := r.lands (laws c hc)
+  refine ⟨o, d, lock, fun b hb => ?_⟩
+  obtain ⟨o', r'⟩ := takes b hb
+  obtain ⟨landed, d', _⟩ := r'.lands (laws b hb)
+  exact one_safe_panel_agrees E d' d ▸ landed
+
+namespace TransferExample
+
+open PanZk.Zkvm.SolanaSquared.Example (cfg start pool cell payer)
+open PanZk.Zkvm.SolanaSquared (native)
+open PanZk.Zkvm.CrossInstanceAtomicCommit.Toy (one a_step_is_done)
+set_option exponentiation.threshold 512
+
+abbrev Ticket := TxId × Nat × Outcome
+
+def be : Backend Ticket where
+  builtin _ _ := false
+  bytecode _ _ := false
+  leg _ st p := decide (p.1 = st.tx ∧ p.2.2 = .commit)
+  handover _ _ _ _ _ _ := false
+  floor _ _ _ := false
+
+def tx : TxId := 3#400
+def terms : Terms := ⟨pool, payer, cell, native, 30, by decide, by decide⟩
+def debit : Leg Ticket := ⟨pool, 1#400, [⟨native, -30#64⟩], (tx, 0, .commit), 0⟩
+def credit : Leg Ticket := ⟨cell, 95#400, [⟨native, 30#64⟩], (tx, 0, .commit), 0⟩
+def batch : List (Action Ticket) := [.exec (transfer tx (.builtin debit.proof) debit credit)]
+
+def ledger : Cell where
+  Proof := Ticket
+  cfg := cfg
+  verifiers := be
+  before := start
+  after := (applyAll cfg be start batch).get (by kernel_decide)
+  did := batch
+  ran := by kernel_decide
+  party := 0
+  readTake := some
+
+/-- A balanced transfer runs. Reinterpreting that same debit and credit as
+a refund fails, and substituting another transaction id also fails. -/
+#tooth tooth_no_relabel :
+    ledger.Landed tx terms .commit ∧ ¬ ledger.Receipt tx terms .fail ∧
+    ¬ ledger.Receipt (4#400) terms .commit := by
+  have receipt : ledger.Receipt tx terms .commit := by
+    refine ⟨.builtin debit.proof, debit, credit, List.mem_cons_self, rfl, rfl, rfl, fun a => ?_⟩
+    change (if native = a then (-30#64 : BitVec 64).toInt else (0 : Int)) + 0 =
+      -(if a = native then (30 : Int) else 0)
+    by_cases h : a = native
+    · subst a; decide
+    · rw [ite_eq_right (Ne.symm h), ite_eq_right h]; decide
+  have law : ledger.Honors tx terms one (says (fun _ => CrossInstanceAtomicCommit.Toy.arb) False) True := by
+    intro v slot d o _ read ok
+    change some d.proof = some (tx, 0, o) at read
+    change decide (d.proof.1 = tx ∧ d.proof.2.2 = .commit) = true at ok
+    rw [Option.some.inj read] at ok
+    have ec : o = .commit := (of_decide_eq_true ok).2
+    subst o
+    exact a_step_is_done.answered.1 _ rfl
+  refine ⟨(receipt.lands law).1, ?_, ?_⟩
+  · rintro ⟨ev, d, r, mem, _, _, key, _⟩
+    have e := congrArg Exec.legs (Action.exec.inj (List.mem_singleton.mp mem))
+    have er : r = credit := (List.cons.inj (List.cons.inj e).2).1
+    rw [er] at key
+    exact absurd key (by decide)
+  · rintro ⟨ev, d, r, mem, _⟩
+    have e := congrArg Exec.tx (Action.exec.inj (List.mem_singleton.mp mem))
+    change (4#400 : TxId) = tx at e
+    exact absurd e (by decide)
+
+end TransferExample
 
 #assert_std_axioms handover_requires_dedicated_position_and_erasure a_retired_table_cannot_fork closed_epochs_are_sound Toy.sound wrongHeight_anti_framing cells_conserve
-  stitch_conservation_across_privateL3_and_venue
+  Terms.distinct exec_in_run Cell.Receipt.lands stitch_conservation_across_privateL3_and_venue TransferExample.tooth_no_relabel
 
 end PanZk.Zkvm.ClosedEpochCrossRoot

@@ -475,9 +475,62 @@ theorem Fine.enough (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) {s�
       dsimp only
       rw [all]; exact c
 
-/-- **Everybody below gets out.** The vault is frozen, after whatever instructions. `s` is a ledger inside ledgers, at any depth (`Fine`), and `(k, a)` an account of it. By what its kind asks, for as much as its record has and it
-was not paid (`n`), whoever holds it is paid, now: no matter who was paid before, out of which of the ledgers, and how much. -/
-theorem everybody_below_gets_out (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) (f : d.v.frozen = true) {s₀ : L2State} (u : Under H Q d.v s₀) {p : List Dg} {nm st : Dg} {s : L2State}
+/-- Evidence for the whole outstanding balance. A key consents to the destination.
+A program with a floor also runs from the recorded cell. A treasury must authorize
+the *final* count, including any earlier withdrawals. An address paid as itself
+has no partial withdrawal instruction. -/
+inductive FullAuthority (H : Comp) (Q : Asked) (N : Native M) (nm : Dg) : List Dg → Nat → Dg → Prop
+  | address (k m a b c : Dg) (sol : m.a = 1#64) :
+      FullAuthority H Q N nm [k, emptyData, m, a, b, c] 0 k
+  | key (k x m fl cm pt to : Dg) (paid : Nat) (tag : Keyed m)
+      (sig : KeySigns H Q N x (consentFor H nm k to)) :
+      FullAuthority H Q N nm [k, x, m, fl, cm, pt] paid to
+  | program (k m fl cm pt to prog : Dg) (paid : Nat) (circuit owner : Digest)
+      (made : N.made (.program prog circuit owner) = true)
+      (run : m.a = tagPlain ∨ (m.a = tagFloor ∧ ∃ i o, cm = N.cell i ∧ N.runs prog i = some o))
+      (sig : N.signs owner (wide (consentFor H nm k to)) = true) :
+      FullAuthority H Q N nm [k, N.vk (.program prog circuit owner), m, fl, cm, pt] paid to
+  | treasury (k m fl pt to floor : Dg) (paid c : Nat) (circuit owner : Digest)
+      (ws : List (List Nat × Nat)) (tag : Keyed m) (made : N.made (.vault floor circuit owner) = true)
+      (sat : N.satisfied circuit (c + paid) (c + pt.b.toNat) ws = true)
+      (sig : N.signs owner (wide (releaseTo H nm k to (c + paid) (c + pt.b.toNat))) = true)
+      (nativePort : pt.a ≠ 0#64) :
+      FullAuthority H Q N nm [k, N.vk (.vault floor circuit owner), m, fl, N.cell c, pt] paid to
+  | unmade (k x fl cm to : Dg) (floored : Bool) (number l : Word) (paid : Nat)
+      (plain : floored = false → fl = Dg.zero) (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number))
+      (at_ : k = chain H (homeOf floored x fl cm number))
+      (auth : FullAuthority H Q N nm [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩,
+        fl, cm, ⟨1#64, l, 0#64, 0#64⟩] paid to) :
+      FullAuthority H Q N nm [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] paid to
+
+theorem FullAuthority.takes {nm to : Dg} {R : List Dg} {paid : Nat}
+    (auth : FullAuthority H Q N nm R paid to) (fits : paid ≤ lamportsOf R) :
+    ∃ e, Takes H Q N nm R paid e to (lamportsOf R - paid) := by
+  induction auth with
+  | address k m a b c sol => exact ⟨_, .itself k _ m a b c 0 (.inl sol)⟩
+  | key k x m fl cm pt to paid tag sig =>
+    rcases sig with ⟨pk, rfl, made, signed⟩ | ⟨ps, path, last⟩
+    · exact ⟨_, .signer k m fl cm pt to paid pk tag made signed⟩
+    · exact ⟨_, .oneTime k x m fl cm pt to paid ps path tag last⟩
+  | program k m fl cm pt to prog paid circuit owner made run sig =>
+    rcases run with plain | ⟨tag, i, o, rfl, ran⟩
+    · exact ⟨_, .owner k m fl cm pt to paid prog circuit owner 0 0 plain made sig⟩
+    · exact ⟨_, .runs k m fl pt to paid prog circuit owner i o tag made ran sig⟩
+  | treasury k m fl pt to floor paid c circuit owner ws tag made sat sig nativePort =>
+    have amount : lamportsOf [k, N.vk (.vault floor circuit owner), m, fl, N.cell c, pt] = pt.b.toNat := by
+      rcases tag with t | t <;> simp [lamportsOf, t, tagPlain, tagFloor, nativePort]
+    rw [amount] at fits ⊢
+    have endCount : c + paid + (pt.b.toNat - paid) = c + pt.b.toNat := by omega
+    exact ⟨_, .treasury k m fl pt to paid floor circuit owner c _ ws tag made (by rw [endCount]; exact sat) (by rw [endCount]; exact sig)⟩
+  | unmade k x fl cm to floored number l paid plain hashed at_ _ ih =>
+    have amount : lamportsOf [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩,
+        fl, cm, ⟨1#64, l, 0#64, 0#64⟩] = l.toNat := by cases floored <;> rfl
+    obtain ⟨e, t⟩ := ih (by rw [amount]; exact fits)
+    rw [amount] at t
+    exact ⟨e, .unmade k x fl cm to floored number l paid _ e plain hashed at_ t⟩
+
+/-- A payment of an authorized amount, including a partial treasury withdrawal. -/
+theorem payment_below (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d) (f : d.v.frozen = true) {s₀ : L2State} (u : Under H Q d.v s₀) {p : List Dg} {nm st : Dg} {s : L2State}
     (fine : Fine H Q N vault d.v s₀ p nm st s) {k : Key} {a : Account} (here : (k, a) ∈ s.accounts) {now n : Nat} {to : Dg} {e : Option (Seen M)}
     (takes : Takes H Q N nm (enc k a) (paidAt d.under (p ++ [nar k])) e to n) (pos : 0 < n) (left : paidAt d.under (p ++ [nar k]) + n ≤ lam a) :
     ∃ d', Goes H Q N vault now d [(to, n)] d' ∧ paidAt d'.under (p ++ [nar k]) = paidAt d.under (p ++ [nar k]) + n ∧ Under H Q d'.v s₀ := by
@@ -486,6 +539,46 @@ theorem everybody_below_gets_out (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N 
   obtain ⟨fits, held⟩ := enough _ here n left
   exact whoever_is_below_can_leave nb h f u top nested (holds.opens here) (enc_head k a) (plain _ here) takes pos (by rw [lamportsOf_enc (holds.good.accounts _ here)]; exact left) held fits
 
-#assert_std_axioms paid_through paid_through_top Own.shut Own.shutTop Fine.enough everybody_below_gets_out
+/-- **Everybody below gets out.** At any depth, the account's credentials suffice
+to pay its entire remainder. The path is charged up to the original balance,
+regardless of who withdrew first at any level. -/
+theorem everybody_below_gets_out (nb : ¬ Broken H Q) {d : Deep} (h : Led H Q N vault d)
+    (f : d.v.frozen = true) {s₀ : L2State} (u : Under H Q d.v s₀) {p : List Dg} {nm st : Dg} {s : L2State}
+    (fine : Fine H Q N vault d.v s₀ p nm st s) {k : Key} {a : Account} (here : (k, a) ∈ s.accounts)
+    {now : Nat} {to : Dg} (auth : FullAuthority H Q N nm (enc k a) (paidAt d.under (p ++ [nar k])) to)
+    (owed : paidAt d.under (p ++ [nar k]) < lam a) :
+    let n := lam a - paidAt d.under (p ++ [nar k])
+    (∃ e, Takes H Q N nm (enc k a) (paidAt d.under (p ++ [nar k])) e to n) ∧
+    ∃ d', Goes H Q N vault now d [(to, n)] d' ∧ paidAt d'.under (p ++ [nar k]) = lam a ∧ Under H Q d'.v s₀ := by
+  have amount : lamportsOf (enc k a) = lam a := lamportsOf_enc (fine.holds.1.good.accounts _ here)
+  obtain ⟨e, t⟩ := auth.takes (by rw [amount]; exact Nat.le_of_lt owed)
+  rw [amount] at t
+  obtain ⟨d', g, count, keep⟩ := payment_below (now := now) nb h f u fine here t (by omega) (by omega)
+  exact ⟨⟨e, t⟩, d', g, count.trans (Nat.add_sub_of_le (Nat.le_of_lt owed)), keep⟩
+
+/-- No unsigned partial withdrawal at an account's own address. -/
+theorem unsigned_full {r : List Dg} {n paid : Nat} {k : Dg}
+    (h : Takes H Q N vault r paid none k n) : n = lamportsOf r := by
+  generalize he : (none : Option (Seen M)) = e at h
+  induction h with
+  | itself => rfl
+  | unmade _ _ _ _ _ floored _ _ _ _ _ _ _ _ _ ih =>
+    have eq := ih he
+    cases floored <;> exact eq
+  | _ => cases he
+
+/-- An ordinary address needs no signature, and the witness charges the entire
+balance. It cannot be used for a partial transfer under that instruction. -/
+#tooth tooth_address_full :
+    ∀ k : Dg, let R := [k, emptyData, ⟨1#64, 7#64, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero]
+    FullAuthority H Q N vault R 0 k ∧ Takes H Q N vault R 0 none k 7 ∧
+    ¬ Takes H Q N vault R 0 none k 6 := by
+  intro k R
+  refine ⟨.address k _ _ _ _ rfl, .itself k _ _ _ _ _ 0 (.inl rfl), ?_⟩
+  intro t
+  have six : (6 : Nat) = 7 := unsigned_full t
+  exact absurd six (by decide)
+
+#assert_std_axioms paid_through paid_through_top Own.shut Own.shutTop Fine.enough FullAuthority.takes payment_below everybody_below_gets_out unsigned_full tooth_address_full
 
 end PanZk.Zkvm.SolanaSquared.Book.LedgersOut

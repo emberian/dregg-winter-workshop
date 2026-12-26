@@ -667,16 +667,123 @@ theorem ups_are_paid (nb : ¬ Broken H Q) {pre inst post : Dg} {x : Left} (h : B
   obtain ⟨xs, p, s⟩ := (run_leg_pays nb run).1 op (g.tx H b) _ m ⟨_, _, _, _, _, _, _, _, _, _, rfl, hl⟩
   rwa [names_one nb p ⟨_, _, rfl, ht, hs, ho⟩] at s
 
-/-- **An exit that lands is paid**: a transaction of two accounts that writes nothing and has no exits moves into the one what it moves out of the other, less the fee. -/
-theorem landing_is_paid {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s') (writes : e.writes = []) (exits : e.exits = []) {a b : Leg P} (legs : e.legs = [a, b]) :
-    net (ofDeltas b.deltas) native = -net (ofDeltas a.deltas) native - e.fee := by
-  obtain ⟨_, _, l, written, l', ew, _, bal, _, _⟩ := clear_some (exec_clears h).2
+/-- An execution with two legs, no writes, and a transaction naming a second
+distinct key really has that key on the second leg, in either execution order. -/
+theorem other_leg_named {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s')
+    (writes : e.writes = []) {a b : Leg P} (legs : e.legs = [a, b] ∨ e.legs = [b, a])
+    {ks : List Key} (names : cfg.names e.tx = some ks) {to : Key} (named : to ∈ ks)
+    (other : to ≠ a.key) : b.key = to := by
+  have does := (exec_clears h).1
+  unfold Exec.does at does
+  rw [Bool.and_eq_true, names] at does
+  have mem := List.contains_iff_mem.1 (List.all_eq_true.1 does.2 to named)
+  rcases legs with eq | eq <;> simp [Exec.touches, writes, eq, other] at mem <;> exact mem.symm
+
+/-- The credit of the other leg in the post-state. Conservation charges exits and
+the native fee once, regardless of the order in which the two legs ran. -/
+theorem two_leg_credit {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s')
+    (writes : e.writes = []) {a b : Leg P} (legs : e.legs = [a, b] ∨ e.legs = [b, a])
+    (ne : a.key ≠ b.key) :
+    ∃ v w, get b.key s.accounts = some (.vk v) ∧ get b.key s'.accounts = some (.vk w) ∧
+      ∀ asset, net w.port asset + net (ofDeltas a.deltas) asset + net (amounts e.exits) asset +
+        (if native = asset then (e.fee : Int) else 0) = net v.port asset := by
+  obtain ⟨_, _, l, written, l', ew, ran, bal, _, rfl⟩ := clear_some (exec_clears h).2
   rw [writes] at ew
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj ew)
-  have := balanced_net bal native
-  simp only [flow, legs, exits, amounts, List.flatMap_cons, List.flatMap_nil, List.map_nil, net_append, net, ite_true] at this
+  have mem : b ∈ e.legs := by rcases legs with eq | eq <;> simp [eq]
+  obtain ⟨v, _, hv, _, _⟩ := legAllCfg_each _ ran b mem
+  obtain ⟨w, hw, _⟩ := legAllCfg_vk _ ran hv
+  refine ⟨v, w, hv, hw, fun asset => ?_⟩
+  have port := legAllCfg_port _ ran hv hw asset
+  have total := balanced_net bal asset
+  rcases legs with eq | eq <;>
+    simp only [legFlow, eq, List.filter_cons, beq_iff_eq, ite_eq_right ne, ite_true,
+      List.filter_nil, List.flatMap_cons, List.flatMap_nil, net_append, net, flow] at port total <;> omega
+
+theorem total_split (es : List Crossing) :
+    total' es = total' (es.filter Crossing.lands) + total' (es.filter fun x => !x.lands) := by
+  induction es with
+  | nil => rfl
+  | cons x xs ih =>
+    cases e : x.lands <;> simp [total', e] at ih ⊢ <;> omega
+
+/-- With two distinct accounts the source leg is checked against the source
+account in the initial ledger, even when the recipient leg runs first. -/
+theorem two_leg_checked {s s' : L2State} {e : Exec P} (h : exec cfg be s e = some s')
+    (writes : e.writes = []) {a b : Leg P} (legs : e.legs = [a, b] ∨ e.legs = [b, a])
+    (ne : a.key ≠ b.key) {v : VkAccount} (src : get a.key s.accounts = some (.vk v)) :
+    be.leg v.vk (v.states e.tx s.slot a) a.proof = true := by
+  obtain ⟨_, _, _, _, _, ew, ran, _⟩ := clear_some (exec_clears h).2
+  rw [writes] at ew
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj ew)
+  rcases legs with eq | eq <;> simp only [eq, legAllCfg] at ran
+  · split at ran
+    · cases ran
+    rename_i _ ea
+    obtain ⟨u, gu, ok, _⟩ := legCfg_some ea
+    obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans src))
+    exact ok
+  · split at ran
+    · cases ran
+    rename_i _ eb
+    obtain ⟨_, _, _, _, rfl⟩ := legCfg_some eb
+    split at ran
+    · cases ran
+    rename_i _ ea
+    obtain ⟨u, gu, ok, _⟩ := legCfg_some ea
+    rw [get_put, ite_eq_right (Ne.symm ne)] at gu
+    obtain rfl := Account.vk.inj (Option.some.inj (gu.symm.trans src))
+    exact ok
+
+/-- **Landing exits credit their named account.** The executed child statement
+identifies the batch and its transaction. The latter names the recipient in the
+book. All landings in the batch go there, so the increase in the recipient's port,
+plus what the recipient put into the child and the transaction fee, equals their
+total. Exits continuing upward are charged separately. -/
+theorem landing_is_paid (bc : BookCfg H Q cfg) {s s' : L2State} {e : Exec P}
+    (h : exec cfg be s e = some s') (writes : e.writes = []) {a b : Leg P}
+    (legs : e.legs = [a, b] ∨ e.legs = [b, a]) {g : ChildLeg} {batch : Said}
+    (fit : LegFits H Nm inst g batch) {v : VkAccount}
+    (src : get a.key s.accounts = some (.vk v)) (statement : v.states e.tx s.slot a = g.states H batch)
+    (asked : ChainIn H Q Dg.zero (H (settleSalt H batch.ds batch.es g.number)
+      (owed H (batch.es.filter fun x => !x.lands)) :: g.touched))
+    (exits : e.exits = (batch.es.filter fun x => !x.lands).map fun x => (native, x.n.toNat))
+    {x : Crossing} (land : x ∈ batch.es.filter Crossing.lands) :
+    be.leg v.vk (g.states H batch) a.proof = true ∧
+    a.key = wide g.key ∧ b.key = wide x.to ∧ x.kind = kValue ∧
+    (∀ y ∈ batch.es.filter Crossing.lands, y.to = x.to) ∧
+    ∃ before after, get (wide x.to) s.accounts = some (.vk before) ∧
+      get (wide x.to) s'.accounts = some (.vk after) ∧
+      net after.port native + total' batch.ds + e.fee =
+        net before.port native + total' (batch.es.filter Crossing.lands) := by
+  have st := statement
+  simp only [VkAccount.states, ChildLeg.states, legSt, LegStatement.mk.injEq] at statement
+  obtain ⟨tx, key, _, _, _, _, delta⟩ := statement
+  obtain ⟨to, ne, touched, all⟩ := fit.lands.resolve_left (fun eq => by rw [eq] at land; cases land)
+  obtain rfl : x.to = to := all x land
+  have names : cfg.names e.tx = some (g.touched.map wide) := by rw [tx]; exact bc.names _ _ asked
+  have named : wide x.to ∈ g.touched.map wide := by rcases touched with eq | eq <;> simp [eq]
+  have other : wide x.to ≠ a.key := by rw [key]; exact fun eq => ne (wide_inj eq)
+  have dest := other_leg_named h writes legs names named other
+  have diff : a.key ≠ b.key := by rw [dest]; exact Ne.symm other
+  obtain ⟨before, after, hv, hw, bal⟩ := two_leg_credit h writes legs diff
+  rw [dest] at hv hw
+  have ok := two_leg_checked h writes legs diff src
+  rw [st] at ok
+  refine ⟨ok, key, dest, fit.value _ (List.mem_append_right _ (List.mem_filter.1 land).1), all, before, after, hv, hw, ?_⟩
+  have out := bal native
+  have amount : net (ofDeltas a.deltas) native = g.gain.toInt := by rw [delta]; simp [deltasOf, ofDeltas, net]
+  rw [amount, fit.gain, exits, net_exits, ite_eq_left rfl, total_split batch.es] at out
   omega
 
-#assert_std_axioms every_ledger_runs child_goes_by_its_batches vault_moves no_more_out_than_in covered_stays no_ledger_below_has_more landing_is_paid ups_are_paid
+/-- A different recipient cannot replace the named one in a two-leg execution. -/
+#tooth tooth_landing_not_redirected : ∀ {s s' : L2State} {e : Exec P} {a b : Leg P} {ks : List Key} {to : Key},
+    exec cfg be s e = some s' → e.writes = [] → (e.legs = [a, b] ∨ e.legs = [b, a]) →
+    cfg.names e.tx = some ks → to ∈ ks → to ≠ a.key → ¬ b.key ≠ to := by
+  intro s s' e a b ks to run writes legs names named ne wrong
+  exact wrong (other_leg_named run writes legs names named ne)
+
+#assert_std_axioms every_ledger_runs child_goes_by_its_batches vault_moves no_more_out_than_in covered_stays no_ledger_below_has_more
+  other_leg_named two_leg_credit total_split two_leg_checked landing_is_paid tooth_landing_not_redirected ups_are_paid
 
 end PanZk.Zkvm.SolanaSquared.Book
