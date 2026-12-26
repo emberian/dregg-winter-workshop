@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import Dsig.Tactics.KernelDecide
 import Dsig.Compiler.SlabDsl
@@ -41,9 +42,9 @@ Keyless, zero-float, bounded-loss market scoring rule dealer for SolanaSquared:
      `dispersionFee_complete_set_zero`, and keyless transition soundness
      (`keyless_dealer_solvency_and_bounded_loss`) eliminating any privileged house signer key.
 5. **Clearing Verifier `(SLBC, SLRN)` Circuit & Canonical `"SSQMOSVK1"` Mosaic VK**:
-   - `scoringDealerCircuit`, `scoringDealerDefs`, `scoringDealerCircuit_runOkFast`,
-     `scoringDealerCircuit_sat_sound`, and `scoringDealerMosaicVk`
-     (`TurboSHAKE256("SSQMOSVK1" || mosaicSubcubeDesc || gbfStructureRoot)`).
+   - `scoringDealerCircuit` and `scoringDealerMosaicVk` for the 15-word accounting statement.
+   - `marketScoringDealerCircuit` and `marketScoringDealerMosaicVk` also expose the basis rows.
+     `scoringDealerCircuit_sat_sound` pairs that statement with `DealerMarket.check` on public words.
 -/
 
 namespace PanZk.Zkvm.ScoringDealer
@@ -2100,8 +2101,7 @@ theorem dispersionFee_complete_set_zero (kappa kappaPrime bpsDenom K : Nat) (c :
 /-! ### Keyless `ScoringDealer` Transition Coupled with `κG + κ'R` Fee & `DRGRIGHT/v1` Sub-Assets -/
 
 /-- A keyless dealer fill carrying its `κG + κ'R` fee (`fee ≥ dispersionFee`).
-Because `FillWithFee.admissible` checks only the deterministic potential, fee, and hull invariants,
-zero privileged `"house"` bot key exists or can censor/manipulate quotes. -/
+The dealer rule below checks these terms directly on each proposed ledger leg. -/
 structure FillWithFee where
   fill : Fill
   fee : Nat
@@ -2127,7 +2127,7 @@ theorem FillWithFee.effective_admissible {P : Potential} {kappa kappaPrime bpsDe
   simp only [FillWithFee.effectiveFill, Fill.nextInventory] at *
   omega
 
-theorem keyless_dealer_solvency_and_bounded_loss
+theorem effective_fill_coverage
     (P : Potential) (kappa kappaPrime bpsDenom : Nat)
     (s : DealerState) (f : FillWithFee)
     (adm : f.admissible P kappa kappaPrime bpsDenom s)
@@ -2157,6 +2157,226 @@ theorem dealerLegSubAsset_msg_inj {h₁ h₂ : Key} {l₁ l₂ : Nat}
   refine ⟨eh, ?_⟩
   have hnat := congrArg BitVec.toNat ek
   simpa [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hl₁, Nat.mod_eq_of_lt hl₂] using hnat
+
+section DealerLedger
+
+open PanZk.Zkvm.SolanaSquared (LegStatement VkAccount Backend Config L2State Action Leg Ledger Account
+  put get_put legCfg_some legAllCfg writeAll_vk exec_clears clear_some
+  applyAll vkAccount_needs_its_key get net ofDeltas net_adjust net_bump adjust bump)
+
+/-- The dealer's fixed pricing and fee rules and the interpretation of its state commitments. -/
+structure DealerRule where
+  potential : Potential
+  kappa : Nat
+  kappaPrime : Nat
+  denominator : Nat
+  read : Digest → DealerState
+
+/-- The proposed fill itself is all the dealer leg shows. Check the two decoded states, the
+price and fee tests, the cash transfer and every leg of the inventory transfer. -/
+def DealerRule.check (T : DealerRule) (st : LegStatement) (f : FillWithFee) : Bool :=
+  let s := T.read st.before
+  let t := f.effectiveFill.next s
+  let is := List.range s.inventory.length
+  let ds := ofDeltas st.deltas
+  decide (0 < T.denominator ∧ s.inventory.length ≤ 2^64 ∧
+    dispersionFee T.kappa T.kappaPrime T.denominator f.netDeltaLegs ≤ f.fee ∧
+    f.fill.receive.length = s.inventory.length ∧ f.fill.deliver.length = s.inventory.length ∧
+    f.fill.debit ≤ T.potential.value t.inventory - T.potential.value s.inventory ∧
+    T.read st.after = t ∧ net ds native = -f.effectiveFill.debit) &&
+  (is.all fun i => decide (valueAt f.fill.deliver i ≤ valueAt s.inventory i + valueAt f.fill.receive i)) &&
+  (t.inventory.any fun n => n == 0) &&
+  (is.all fun i => decide (net ds (dealerLegSubAsset st.key i) =
+    (valueAt f.fill.receive i : Int) - valueAt f.fill.deliver i)) &&
+  st.deltas.all fun d => d.asset == native || is.any fun i => d.asset == dealerLegSubAsset st.key i
+
+/-- Install this rule at one verifier key. Other keys retain their own handlers. The dealer
+has no authorization branch for a house signature or replacement key. -/
+def DealerRule.install (T : DealerRule) (vk : Digest) (be : Backend FillWithFee) : Backend FillWithFee :=
+  { be with
+    leg := fun k => if k = vk then T.check else be.leg k
+    handover := fun k => if k = vk then fun _ _ _ _ _ => false else be.handover k }
+
+theorem DealerRule.check_sound {T : DealerRule} {st : LegStatement} {f : FillWithFee}
+    (h : T.check st f = true) :
+    f.admissible T.potential T.kappa T.kappaPrime T.denominator (T.read st.before) ∧
+    T.read st.after = f.effectiveFill.next (T.read st.before) ∧
+    net (ofDeltas st.deltas) native = -f.effectiveFill.debit ∧
+    ∀ i < (T.read st.before).inventory.length, net (ofDeltas st.deltas) (dealerLegSubAsset st.key i) =
+      (valueAt f.fill.receive i : Int) - valueAt f.fill.deliver i := by
+  simp only [DealerRule.check, Bool.and_eq_true, decide_eq_true_eq,
+    List.all_eq_true, List.any_eq_true, List.mem_range, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨_, _, fee, hr, hd, cost, after, money⟩, stock⟩, n, mem, rfl⟩, legs⟩, _⟩ := h
+  obtain ⟨j, hj, eq⟩ := List.getElem_of_mem mem
+  refine ⟨⟨fee, hr, hd, stock, ⟨j, hj, ?_⟩, cost⟩, after, money, legs⟩
+  change valueAt (f.effectiveFill.next (T.read st.before)).inventory j = 0
+  simp [valueAt, List.getElem?_eq_getElem hj, eq]
+
+/-- A debit concealed by an equal fee would pass net cash accounting. The unadjusted
+debit still has to pass the price test. -/
+#tooth tooth_dealer_fee_cannot_hide_debit :
+    let T : DealerRule := ⟨⟨fun _ => 0, fun _ _ _ => by omega⟩, 1, 1, 10000, fun _ => founded 10 1⟩
+    let st : LegStatement := ⟨0#400, 0#400, 0, 0, 0#400, 0#400, []⟩
+    T.check st ⟨⟨[0], [0], 0⟩, 0⟩ = true ∧ T.check st ⟨⟨[0], [0], 1⟩, 1⟩ = false := by
+  kernel_decide
+
+private def DealerRule.spare (T : DealerRule) (v : VkAccount) : Int :=
+  net v.port native - (T.read v.commitment).cash
+
+/-- Take the dealer's own legs in ledger order, including repeated fills. -/
+def dealerLegFills (k : Key) : List (Leg FillWithFee) → List Fill
+  | [] => []
+  | g :: gs => if g.key = k then g.proof.effectiveFill :: dealerLegFills k gs else dealerLegFills k gs
+
+def dealerActionFills (k : Key) : Action FillWithFee → List Fill
+  | .exec e => dealerLegFills k e.legs
+  | _ => []
+
+private theorem DealerRule.legs (T : DealerRule) (vk : Digest) (be : Backend FillWithFee)
+    {cfg : Config} {tx : Digest} {slot : Nat} {k : Key} :
+    ∀ (gs : List (Leg FillWithFee)) {l l' : Ledger} {v : VkAccount},
+      legAllCfg cfg (T.install vk be) tx slot l gs = some l' →
+      get k l = some (.vk v) → v.vk = vk →
+      ∃ w, get k l' = some (.vk w) ∧ w.vk = vk ∧
+        admissiblePath T.potential (T.read v.commitment) (dealerLegFills k gs) ∧
+        run (T.read v.commitment) (dealerLegFills k gs) = T.read w.commitment ∧ T.spare v = T.spare w
+  | [], l, l', v, h, g, key => by
+    obtain rfl := (Option.some.inj h).symm
+    exact ⟨v, g, key, trivial, rfl, rfl⟩
+  | x :: gs, l, l', v, h, g, key => by
+    simp only [legAllCfg] at h
+    split at h
+    · cases h
+    rename_i mid e
+    obtain ⟨u, gu, ok, _, rfl⟩ := legCfg_some e
+    by_cases q : x.key = k
+    · subst k
+      have eqv := Account.vk.inj (Option.some.inj (gu.symm.trans g))
+      subst u
+      simp only [DealerRule.install, key, ite_true] at ok
+      obtain ⟨adm, after, money, _⟩ := DealerRule.check_sound ok
+      simp only [VkAccount.states] at after money adm
+      have next : get x.key (put x.key (.vk (v.after x)) l) = some (.vk (v.after x)) := by
+        rw [get_put, ite_eq_left rfl]
+      obtain ⟨w, gw, kw, path, result, same⟩ := T.legs vk be gs h next key
+      simp only [VkAccount.after, after] at path result
+      rw [dealerLegFills, ite_eq_left rfl]
+      refine ⟨w, gw, kw, ⟨FillWithFee.effective_admissible adm, path⟩, result, Eq.trans ?_ same⟩
+      simp only [DealerRule.spare, VkAccount.after, net_adjust, money, after, Fill.next]
+      omega
+    · rw [dealerLegFills, ite_eq_right q]
+      exact T.legs vk be gs h (by rw [get_put, ite_eq_right q]; exact g) key
+
+private theorem path_append (P : Potential) (s u t : DealerState) (fs gs : List Fill)
+    (before : admissiblePath P s fs) (eq : run s fs = u)
+    (later : admissiblePath P u gs) (last : run u gs = t) :
+    admissiblePath P s (fs ++ gs) ∧ run s (fs ++ gs) = t := by
+  induction fs generalizing s with
+  | nil => change s = u at eq; subst u; exact ⟨later, last⟩
+  | cons f fs ih =>
+    obtain ⟨a,b⟩ := ih (f.next s) before.2 eq
+    exact ⟨⟨before.1, a⟩, b⟩
+
+private theorem DealerRule.batch (T : DealerRule) (vk : Digest) (be : Backend FillWithFee)
+    {cfg : Config} {k : Key} :
+    ∀ (acts : List (Action FillWithFee)) {s s' : L2State},
+      applyAll cfg (T.install vk be) s acts = some s' →
+      ∀ {v : VkAccount}, get k s.accounts = some (.vk v) → v.vk = vk →
+      ∃ w, get k s'.accounts = some (.vk w) ∧ w.vk = vk ∧
+        admissiblePath T.potential (T.read v.commitment) (acts.flatMap (dealerActionFills k)) ∧
+        run (T.read v.commitment) (acts.flatMap (dealerActionFills k)) = T.read w.commitment ∧
+        T.spare v ≤ T.spare w
+  | [], s, s', h, v, g, key => by
+    obtain rfl := (Option.some.inj h).symm
+    exact ⟨v, g, key, trivial, rfl, Int.le_refl _⟩
+  | a :: acts, s, s', h, v, g, key => by
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    rename_i mid e
+    obtain ⟨u, gu, _, how⟩ := vkAccount_needs_its_key e g
+    have first : u.vk = vk ∧
+        admissiblePath T.potential (T.read v.commitment) (dealerActionFills k a) ∧
+        run (T.read v.commitment) (dealerActionFills k a) = T.read u.commitment ∧
+        T.spare v ≤ T.spare u := by
+      by_cases isExec : ∃ x, a = .exec x
+      · obtain ⟨x, rfl⟩ := isExec
+        obtain ⟨_, _, _, _, _, ew, el, _, _, rfl⟩ := clear_some (exec_clears e).2
+        obtain ⟨w, gw, kw, path, result, same⟩ := T.legs vk be _ el (writeAll_vk _ ew g) key
+        obtain rfl := Account.vk.inj (Option.some.inj (gw.symm.trans gu))
+        exact ⟨kw, path, result, Int.le_of_eq same⟩
+      have no : dealerActionFills k a = [] := by
+        cases a <;> first | rfl | exact (isExec ⟨_, rfl⟩).elim
+      rw [no]
+      rcases how with rfl | ⟨x, hx, _⟩ | ⟨_, _, _, _, _, up⟩ | ⟨d, _, _, rfl⟩
+      · exact ⟨key, trivial, rfl, Int.le_refl _⟩
+      · exact (isExec ⟨x, hx⟩).elim
+      · have bad := up.handover
+        simp [DealerRule.install, key] at bad
+      · refine ⟨key, trivial, rfl, ?_⟩
+        simp only [DealerRule.spare, net_bump]
+        split <;> omega
+    obtain ⟨ku, before, eq, le⟩ := first
+    obtain ⟨w, gw, kw, later, last, more⟩ := T.batch vk be acts h gu ku
+    obtain ⟨path, result⟩ := path_append _ _ _ _ _ _ before eq later last
+    rw [List.flatMap_cons]
+    exact ⟨w, gw, kw, path, result, Int.le_trans le more⟩
+
+private theorem admissiblePath_length (P : Potential) (s : DealerState) (fs : List Fill)
+    (h : admissiblePath P s fs) : (run s fs).inventory.length = s.inventory.length := by
+  induction fs generalizing s with
+  | nil => rfl
+  | cons f fs ih =>
+    rw [run, ih _ h.2]
+    simp [Fill.next, Fill.nextInventory, h.1.1, h.1.2.1]
+
+private theorem admissiblePath_normalized (P : Potential) (s : DealerState) (fs : List Fill)
+    (h : admissiblePath P s fs) (initial : normalized s.inventory) :
+    normalized (run s fs).inventory := by
+  induction fs generalizing s with
+  | nil => exact initial
+  | cons f fs ih => exact ih (f.next s) h.2 h.1.2.2.2.1
+
+/-- Over any accepted batch from a funded dealer, its rule stays installed and its cash stays
+backed by the native port. The extracted effective fills preserve the potential, and at every
+original coordinate the sponsor loses at most the founding subsidy. -/
+theorem keyless_dealer_solvency_and_bounded_loss (T : DealerRule) (vk : Digest)
+    (be : Backend FillWithFee) {cfg : Config} {k : Key} {acts : List (Action FillWithFee)}
+    {s s' : L2State} {v : VkAccount} {deposit : Int} {count : Nat}
+    (ran : applyAll cfg (T.install vk be) s acts = some s')
+    (at_ : get k s.accounts = some (.vk v)) (key : v.vk = vk)
+    (positive : 0 < count) (start : T.read v.commitment = founded deposit count)
+    (funded : T.potential.subsidy count ≤ deposit) (backed : deposit ≤ net v.port native) :
+    let fs := acts.flatMap (dealerActionFills k)
+    ∃ w, get k s'.accounts = some (.vk w) ∧ w.vk = vk ∧
+      admissiblePath T.potential (founded deposit count) fs ∧
+      run (founded deposit count) fs = T.read w.commitment ∧
+      0 ≤ (T.read w.commitment).potential T.potential ∧
+      0 ≤ (T.read w.commitment).cash ∧ (T.read w.commitment).cash ≤ net w.port native ∧
+      ∀ i < count, deposit - (T.read w.commitment).wealth i ≤ T.potential.subsidy count := by
+  obtain ⟨w, gw, kw, path, last, spare⟩ := T.batch vk be acts ran at_ key
+  unfold DealerRule.spare at spare
+  rw [start] at path last spare
+  have mono := potential_life _ _ _ path
+  rw [last] at mono
+  have sz := admissiblePath_length _ _ _ path
+  rw [show (founded deposit count).inventory.length = count by simp [founded]] at sz
+  have solv : 0 ≤ (T.read w.commitment).potential T.potential := by
+    simp only [DealerState.potential, founded, Potential.subsidy] at mono funded ⊢
+    omega
+  refine ⟨w, gw, kw, path, last, solv, ?_, ?_, fun i hi => ?_⟩
+  · have norm := admissiblePath_normalized _ _ _ path (founded_normalized _ _ positive)
+    rw [last] at norm
+    obtain ⟨j, hj, empty⟩ := norm
+    have wealth := wealth_ge_potential T.potential _ j hj
+    simp only [DealerState.wealth, empty] at wealth
+    omega
+  · simp only [founded] at spare
+    omega
+  · rw [← last]
+    exact bounded_loss _ _ _ _ path i (by rw [sz]; exact hi)
+
+end DealerLedger
 
 /-! ## 6. Padé `[1,1]` `exp2Neg` Secant Bound, `(SLBC, SLRN)` Clearing Circuit & `"SSQMOSVK1"` Mosaic VK -/
 
@@ -3448,7 +3668,7 @@ multiplications, two inline `TurboSHAKE256("DRGDEALER1" || ...)` state commitmen
 2. Enforces `1 ≤ b ≤ Q62_ONE`, `1 ≤ bpsDenom`, solvency, potential non-decrease, cash conservation,
    fee coverage, and normalized post-trade inventory (`min invAfter = 0`).
 3. Enforces exact 128-bit Carathéodory convex-hull equality `mass * p_j = ∑ w_a * pay_{a,j}`
-   (`w_a ≥ 1`, `∑ p_j = Q62_ONE`, `∑ pay_{a,j} = Q62_ONE`), eliminating degree `≥ 2` Dutch-books.
+   (`w_a ≥ 1`, `∑ p_j = Q62_ONE`, `∑ pay_{a,j} = Q62_ONE`), certifying the supplied rows. The market version binds them to named outcomes.
 4. Enforces the 128-bit hull-priced supporting-hyperplane no-drain bound.
 5. Enforces the wash-invariant `κG + κ'R` `dispersionFee ≤ fee` floor on `invAfter - invBefore`.
 6. Enforces the in-circuit Padé `[1,1]` `exp2Neg` `costAfter` lower bound
@@ -3755,20 +3975,117 @@ theorem scoringDealerCircuit_runOkFast :
   runOkFast_of_runOkBits scoringDealerCircuit (fun _ => none) scoringDealerInputs scoringDealerDefs
     (by kernel_decide)
 
+/-- A three-leg NURBS market, and the outcomes proposed for the three support atoms. -/
+structure DealerMarket where
+  spec : NurbsSpec
+  x0 : Int
+  x1 : Int
+  x2 : Int
+
+/-- The public rows are compared in natural numbers, with no truncation to a machine word. -/
+def DealerMarket.entries (M : DealerMarket) : List Nat :=
+  let p := fun x => valueAt (nurbsBasisQ62 M.spec x)
+  [p M.x0 0, p M.x0 1, p M.x0 2, p M.x1 0, p M.x1 1, p M.x1 2, p M.x2 0, p M.x2 1, p M.x2 2]
+
+def DealerMarket.check (M : DealerMarket) (rows : List (BitVec 64)) : Bool :=
+  M.spec.valid && decide (M.spec.numLegs = 3) && decide (rows.map BitVec.toNat = M.entries)
+
+/-- Each index is the actual input wire of both the hull and the exponential check. -/
+def dealerPayoffWords : List Nat :=
+  let a := (scoringDealerClearM.run SlabSt.empty).1
+  [a.pay00.idx, a.pay01.idx, a.pay02.idx, a.pay10.idx, a.pay11.idx, a.pay12.idx,
+   a.pay20.idx, a.pay21.idx, a.pay22.idx]
+
+private def exposeWords (c : Circuit) (extra : List Nat) : Circuit :=
+  { c with base := { c.base with pubIoWords := c.base.pubIoWords ++ extra } }
+
+private theorem exposeWords_sat_iff (c : Circuit) (extra : List Nat)
+    {pubIo rows : List (BitVec 64)} {w : Nat → BitVec 64}
+    (len : pubIo.length = c.base.pubIoWords.length) :
+    (exposeWords c extra).Sat (pubIo ++ rows) w ↔
+      c.Sat pubIo w ∧ rows = extra.map w := by
+  unfold Circuit.Sat
+  rw [sat_iff_pubIo, sat_iff_pubIo]
+  constructor
+  · rintro ⟨⟨io, rest⟩, calls⟩
+    change pubIo ++ rows = (c.base.pubIoWords ++ extra).map w at io
+    rw [List.map_append] at io
+    obtain ⟨a, b⟩ := List.append_inj io (by rw [List.length_map, len])
+    exact ⟨⟨⟨a, rest⟩, calls⟩, b⟩
+  · rintro ⟨⟨⟨io, rest⟩, calls⟩, rfl⟩
+    refine ⟨⟨?_, rest⟩, calls⟩
+    change pubIo ++ _ = (c.base.pubIoWords ++ extra).map w
+    rw [List.map_append, io]
+
+/-- Use this public layout for a market guarantee. The 15-word accounting key alone does
+not disclose the support. This version also binds the nine entries without changing the
+wire assignment or any row of the clearing circuit. -/
+def marketScoringDealerCircuit : Dsig.Compiler.SlabCall.Circuit :=
+  exposeWords scoringDealerCircuit dealerPayoffWords
+
+/-- Public indices and dimensions shared with the receiver's market descriptor. -/
+theorem marketScoringDealerCircuit_layout :
+    scoringDealerCircuit.base.pubIoWords.length = 15 ∧
+    marketScoringDealerCircuit.base.pubIoWords = List.range 15 ++ [31,32,33,34,35,36,37,38,39] ∧
+    marketScoringDealerCircuit.base.numWords = 1109 ∧
+    marketScoringDealerCircuit.base.andRows.length = 1131 ∧
+    marketScoringDealerCircuit.base.mulRows.length = 44 ∧
+    marketScoringDealerCircuit.base.shoutReads.length = 0 ∧
+    scoringDealerDefs.length = 980 := by kernel_decide
+
+theorem marketScoringDealerCircuit_runOkFast :
+    marketScoringDealerCircuit.runOkFast (fun _ => none) scoringDealerInputs scoringDealerDefs = true :=
+  runOkFast_of_runOkBits marketScoringDealerCircuit (fun _ => none) scoringDealerInputs scoringDealerDefs
+    (by kernel_decide)
+
+/-- The public suffix is exactly the matrix in the same clearing witness. -/
+theorem marketScoringDealerCircuit_sat_iff {pubIo rows : List (BitVec 64)} {w : Nat → BitVec 64}
+    (len : pubIo.length = scoringDealerCircuit.base.pubIoWords.length) :
+    marketScoringDealerCircuit.Sat (pubIo ++ rows) w ↔
+      scoringDealerCircuit.Sat pubIo w ∧ rows = dealerPayoffWords.map w :=
+  exposeWords_sat_iff scoringDealerCircuit dealerPayoffWords len
+
+/-- The columns of the market certificate use the same three weights and prices as the
+circuit certificate. At each support atom the row is the specified market's evaluation. -/
+private theorem DealerMarket.transport (M : DealerMarket)
+    {a b c d e f g h i : Nat} {p0 p1 p2 : Int} {w0 w1 w2 : Nat}
+    (rows : [a,b,c,d,e,f,g,h,i] = M.entries)
+    (cert : checkHullPriceCert (hullMatrixPayoff a b c d e f g h i)
+      [p0,p1,p2] 3 [⟨0,w0⟩, ⟨1,w1⟩, ⟨2,w2⟩] = true) :
+    checkHullPriceCert (fun x j => (valueAt (nurbsBasisQ62 M.spec x) j : Int))
+      [p0,p1,p2] 3 [⟨M.x0,w0⟩, ⟨M.x1,w1⟩, ⟨M.x2,w2⟩] = true := by
+  simp only [DealerMarket.entries, List.cons.injEq] at rows
+  obtain ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,_⟩ := rows
+  simpa only [checkHullPriceCert, List.all_cons, List.all_nil, List.length_cons, List.length_nil,
+    List.range_succ, List.range_zero, List.cons_append, List.nil_append, totalInt,
+    List.map_cons, List.map_nil, hullMatrixPayoff] using cert
+
+/-- Swapping the first two payoff rows leaves each row normalized. It invalidates the
+association with the named outcomes of this market. -/
+#tooth tooth_dealer_swapped_payoffs :
+    let M : DealerMarket := ⟨⟨1, [0,0,1,2,2], [1,1,1]⟩, 0, 1, 2⟩
+    let q := BitVec.ofNat 64 one
+    M.check [q,0,0, 0,q,0, 0,0,q] = true ∧
+    M.check [0,q,0, q,0,0, 0,0,q] = false := by
+  kernel_decide
+
 /-- **Full End-to-End Soundness of `scoringDealerCircuit`**:
-Every satisfying witness authenticates both before/after states against their `TurboSHAKE256`
+With the payoff rows checked at the three named outcomes, every satisfying witness
+authenticates both before/after states against their `TurboSHAKE256`
 public commitments and simultaneously enforces over `Nat`/`Int` (zero wraparound):
 1. `1 ≤ b ≤ one`, `1 ≤ bpsDenom`, solvency before & after, potential non-decrease, cash
    conservation, fee coverage, and normalized post-trade inventory (`listMin invAfter = 0`).
-2. Exact Carathéodory convex-hull certification `checkHullPriceCert = true` (composing directly
-   with `hull_no_dutch_book` to exclude every degree `≥ 2` Dutch-book portfolio).
+2. An exact Carathéodory certificate over the named NURBS basis and nonnegative price
+   for every portfolio safe at every outcome of this basis.
 3. Supporting-hyperplane no-drain bound at the certified hull prices.
 4. Wash-invariant `κG + κ'R` `dispersionFee ≤ fee` on the actual committed inventory delta
    `invAfter - invBefore`.
 5. In-circuit Padé `[1,1]` `exp2Neg` `costAfter` lower bound
    `∑_{a<3} exp2Neg b (stateInventory pay_a invAfter + costAfter) ≤ one + one / 64`. -/
-theorem scoringDealerCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
-    (hsat : scoringDealerCircuit.Sat pubIo w) :
+theorem scoringDealerCircuit_sat_sound {pubIo publicRows : List (BitVec 64)} {w : Nat → BitVec 64}
+    (M : DealerMarket) (len : pubIo.length = 15)
+    (marketSat : marketScoringDealerCircuit.Sat (pubIo ++ publicRows) w)
+    (checked : M.check publicRows = true) :
     ∃ (commitB commitA : List (BitVec 64))
       (b kappa kappaPrime bpsDenom debitOut cashIn fee : BitVec 64)
       (cashB costB invB0 invB1 invB2 cashA costA invA0 invA1 invA2 : BitVec 64)
@@ -3777,6 +4094,16 @@ theorem scoringDealerCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → B
         pay00.toNat pay01.toNat pay02.toNat
         pay10.toNat pay11.toNat pay12.toNat
         pay20.toNat pay21.toNat pay22.toNat
+      let prices := [(p0.toNat : Int), (p1.toNat : Int), (p2.toNat : Int)]
+      let basis := fun x j => (valueAt (nurbsBasisQ62 M.spec x) j : Int)
+      M.spec.valid = true ∧ M.spec.numLegs = 3 ∧
+      publicRows = [pay00, pay01, pay02, pay10, pay11, pay12, pay20, pay21, pay22] ∧
+      [pay00.toNat, pay01.toNat, pay02.toNat, pay10.toNat, pay11.toNat, pay12.toNat,
+        pay20.toNat, pay21.toNat, pay22.toNat] = M.entries ∧
+      checkHullPriceCert basis prices 3 [⟨M.x0, w0.toNat⟩, ⟨M.x1, w1.toNat⟩, ⟨M.x2, w2.toNat⟩] = true ∧
+      (∀ position : Nat → Int,
+        (∀ x, 0 ≤ totalInt (List.range 3) (fun j => position j * basis x j)) →
+        0 ≤ totalInt (List.range 3) (fun j => position j * intAt prices j)) ∧
       pubIo = commitB ++ commitA ++ [b, kappa, kappaPrime, bpsDenom, debitOut, cashIn, fee] ∧
       commitB = turboShake1Block32 scoringDealerCommitTag [cashB, costB, invB0, invB1, invB2] ∧
       commitA = turboShake1Block32 scoringDealerCommitTag [cashA, costA, invA0, invA1, invA2] ∧
@@ -3804,6 +4131,9 @@ theorem scoringDealerCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → B
           [invA0.toNat, invA1.toNat, invA2.toNat] + costA.toNat) +
        exp2Neg b.toNat (stateInventory [pay20.toNat, pay21.toNat, pay22.toNat]
           [invA0.toNat, invA1.toNat, invA2.toNat] + costA.toNat) ≤ one + one / 64) := by
+  obtain ⟨hsat, rowsEq⟩ := (marketScoringDealerCircuit_sat_iff
+    (len.trans marketScoringDealerCircuit_layout.1.symm)).mp marketSat
+  rw [rowsEq] at checked
   have hspec : SlabSoundPub w scoringDealerClearM (fun x => x.pub.vals w)
       (fun x =>
         let b := vecAt x.pub 8 (by decide)
@@ -3985,6 +4315,12 @@ theorem scoringDealerCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → B
        (vecAt a.pub 12 (by decide)).val w, (vecAt a.pub 13 (by decide)).val w,
        (vecAt a.pub 14 (by decide)).val w] := by
     simpa [vecAt_val] using hListSplit (a.pub.vals w) (a.pub.vals_length w)
+  simp only [DealerMarket.check, Bool.and_eq_true, decide_eq_true_eq] at checked
+  obtain ⟨⟨valid, legs⟩, rows⟩ := checked
+  change [(a.pay00.val w).toNat, (a.pay01.val w).toNat, (a.pay02.val w).toNat,
+    (a.pay10.val w).toNat, (a.pay11.val w).toNat, (a.pay12.val w).toNat,
+    (a.pay20.val w).toNat, (a.pay21.val w).toNat, (a.pay22.val w).toNat] = M.entries at rows
+  have cert := M.transport rows hp.2.2.2.2.1.2
   exact ⟨(a.pub.vals w).take 4, ((a.pub.vals w).drop 4).take 4,
     (vecAt a.pub 8 (by decide)).val w, (vecAt a.pub 9 (by decide)).val w,
     (vecAt a.pub 10 (by decide)).val w, (vecAt a.pub 11 (by decide)).val w,
@@ -3996,7 +4332,7 @@ theorem scoringDealerCircuit_sat_sound {pubIo : List (BitVec 64)} {w : Nat → B
     a.pay00.val w, a.pay01.val w, a.pay02.val w,
     a.pay10.val w, a.pay11.val w, a.pay12.val w,
     a.pay20.val w, a.pay21.val w, a.pay22.val w,
-    hpub.trans hSplit, hp⟩
+    valid, legs, rowsEq, rows, cert, nurbs_hull_no_dutch_book M.spec cert, hpub.trans hSplit, hp⟩
 
 /-- Canonical `SLBC` binary encoding of `scoringDealerCircuit`. -/
 def scoringDealerSlbcBytes : ByteArray :=
@@ -4026,6 +4362,32 @@ def scoringDealerGbfRoot : List UInt8 :=
 /-- Canonical `"SSQMOSVK1"` Mosaic VK digest for `scoringDealerCircuit`. -/
 def scoringDealerMosaicVk : Digest :=
   mosaicVkDigest scoringDealerSubcubeDesc scoringDealerGbfRoot
+
+/-- Market proof artifacts expose the nine support entries to the receiver. The original
+15-word key remains specific to the accounting statement. -/
+def marketScoringDealerSlbcBytes : ByteArray :=
+  encodeSlabCircuitSlbc marketScoringDealerCircuit.base
+
+def marketScoringDealerSlrnBytes : ByteArray :=
+  Dsig.Compiler.SlabCall.encodeRun marketScoringDealerCircuit
+    (scoringDealerInputs.map fun i => (i, i)) scoringDealerDefs
+
+def marketScoringDealerSubcubeDesc : List UInt8 :=
+  "scoring_dealer_market_v1".toUTF8.data.toList ++
+  [marketScoringDealerCircuit.base.numWords,
+   marketScoringDealerCircuit.base.pubIoWords.length,
+   marketScoringDealerCircuit.base.andRows.length,
+   marketScoringDealerCircuit.base.mulRows.length,
+   marketScoringDealerCircuit.base.shoutReads.length,
+   scoringDealerDefs.length].flatMap le8Bytes
+
+def marketScoringDealerGbfRoot : List UInt8 :=
+  Dsig.Emit.turboShake256List
+    (frameBytes marketScoringDealerSlbcBytes.data.toList ++ frameBytes marketScoringDealerSlrnBytes.data.toList)
+    0x1f 32
+
+def marketScoringDealerMosaicVk : Digest :=
+  mosaicVkDigest marketScoringDealerSubcubeDesc marketScoringDealerGbfRoot
 
 /-! ## 7. Reference Corpus Vectors & Axiom Audit -/
 
@@ -4089,9 +4451,16 @@ end PanZk.Zkvm.ScoringDealer
   PanZk.Zkvm.ScoringDealer.strandResidualSpan_wash_invariant
   PanZk.Zkvm.ScoringDealer.dispersionFee_wash_invariant
   PanZk.Zkvm.ScoringDealer.dispersionFee_complete_set_zero
+  PanZk.Zkvm.ScoringDealer.effective_fill_coverage
+  PanZk.Zkvm.ScoringDealer.DealerRule.check_sound
+  PanZk.Zkvm.ScoringDealer.tooth_dealer_fee_cannot_hide_debit
   PanZk.Zkvm.ScoringDealer.keyless_dealer_solvency_and_bounded_loss
   PanZk.Zkvm.ScoringDealer.dealerLegSubAsset_ne_native
   PanZk.Zkvm.ScoringDealer.dealerLegSubAsset_msg_inj
   PanZk.Zkvm.ScoringDealer.scoringDealerCircuit_runOkFast
+  PanZk.Zkvm.ScoringDealer.marketScoringDealerCircuit_layout
+  PanZk.Zkvm.ScoringDealer.marketScoringDealerCircuit_runOkFast
+  PanZk.Zkvm.ScoringDealer.marketScoringDealerCircuit_sat_iff
+  PanZk.Zkvm.ScoringDealer.tooth_dealer_swapped_payoffs
   PanZk.Zkvm.ScoringDealer.scoringDealerCircuit_sat_sound
   PanZk.Zkvm.ScoringDealer.scoring_corpus_vectors
