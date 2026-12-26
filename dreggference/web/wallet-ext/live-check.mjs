@@ -204,8 +204,8 @@ try {
   assert.match(await fact("Last batch"), /checked here: \d of the committee signed it/);
   await form("Swap a shielded note").locator("input[name=amount]").fill("2");
   const before = await ask("/state");
-  const [swap] = await act("Swap a shielded note", "Swap", /Proved on this device in \d+ bytes, and paid \d+ units/, ["Swap a shielded note", "Approve"]);
-  assert.match(swap, /Gives\s+2 SOL, of a shielded note/); assert.match(swap, /a note of 5 SOL; 3 SOL comes back/);
+  const [swap] = await act("Swap a shielded note", "Swap", /Proved on this device in \d+ bytes, and paid \d+ units/, ["Submit a shielded flow order", "Approve"]);
+  assert.match(swap, /Gives at most\s+2 SOL, of a shielded note/); assert.match(swap, /a note of 5 SOL; 3 SOL comes back/);
   const after = await ask("/state");
   assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && BigInt(after.pool.tokens) < BigInt(before.pool.tokens) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
   assert(!(await noted("3 SOL")).includes("5 SOL"), "the note that was given is gone");
@@ -255,10 +255,10 @@ try {
   const { batches } = await ask("/state");
   sent = (path, b) => { if (path !== "/swap") return b; const v = JSON.parse(b), at = v.spend.length - 40; v.spend = v.spend.slice(0, at) + (v.spend[at] === "0" ? "1" : "0") + v.spend.slice(at + 1); return JSON.stringify(v); };
   await form("Swap a shielded note").locator("input[name=amount]").fill("1");
-  await act("Swap a shielded note", "Swap", /The node: /, ["Swap a shielded note", "Approve"]);
+  await act("Swap a shielded note", "Swap", /The node: /, ["Submit a shielded flow order", "Approve"]);
   assert.equal((await ask("/state")).batches, batches, "no batch was made of a proof with a changed byte");
   sent = undefined;
-  await act("Swap a shielded note", "Swap", /Proved on this device/, ["Swap a shielded note", "Approve"]);
+  await act("Swap a shielded note", "Swap", /Proved on this device/, ["Submit a shielded flow order", "Approve"]);
   assert.match(await wallet.locator(".activity").innerText(), /Private swap not done/);
   step("a changed state, a changed account and a changed proof are refused, and the wallet goes on");
   await shot("end");

@@ -11,6 +11,8 @@ export type Compiled = { module: WebAssembly.Module; shared: boolean };
 
 /** Options controlling WebGPU dispatch and warm instance reuse. */
 export type RunOptions = {
+  /** Stable failure channel monitored outside the blocking worker for its whole lifetime. */
+  stopped?: string;
   /** `"auto"` (default): open WebGPU only when `threads <= 2` (on `>= 4` threads CPU SIMD beats WebGPU round-trips by ~20 ms); `true`: force WebGPU; `false`: CPU only. */
   gpu?: "auto" | boolean;
   /** Reuse a persistent warm WASM instance and worker pool across proofs (default `true` when `proves` is `true`). */
@@ -114,7 +116,7 @@ class ManagedSession implements WarmProverSession {
     let release!: () => void;
     this.#tail = new Promise<void>(r => { release = r; });
     return prev.then(() => {
-      if (this.dead) throw new Error("The warm prover session is closed.");
+      if (this.dead) { release(); throw new Error("The warm prover session is closed."); }
       this.busy = true;
       this.#callerStopped = stopped;
       try {
@@ -149,10 +151,15 @@ function poolBucket<V>(map: Map<WebAssembly.Module, Map<string, V>>, m: WebAssem
   return b;
 }
 
-async function makeSession(c: Compiled, useGpu: boolean, externalStopped?: string): Promise<ManagedSession> {
+async function makeSession(c: Compiled, useGpu: boolean, externalStopped?: string, requireGpu = false): Promise<ManagedSession> {
   const { module, shared } = c;
   const threads = shared ? cores() : 1;
-  const opening = useGpu ? openGpu(device).catch(() => undefined) : Promise.resolve(undefined);
+  const available = globalThis.crossOriginIsolated && "gpu" in navigator;
+  const opening = useGpu && (available || requireGpu) ? openGpu(device).catch(e => {
+    if (requireGpu) throw e;
+    console.warn("WebGPU could not start. Using the CPU for this session.", e);
+    return undefined;
+  }) : Promise.resolve(undefined);
   const internalName = externalStopped === undefined ? `dregg-warm-${crypto.randomUUID()}` : externalStopped;
   const internalChannel = externalStopped === undefined && shared && threads > 1 ? new BroadcastChannel(internalName) : undefined;
   let gpu: Gpu | undefined;
@@ -160,24 +167,28 @@ async function makeSession(c: Compiled, useGpu: boolean, externalStopped?: strin
     const of = (name: keyof Calls) => (...a: never[]) => (gpu?.imports(memory) ?? NO_GPU)[name](...a);
     return { code_and_tree: of("code_and_tree"), multiply: of("multiply"), factor: of("factor"), grind: of("grind") };
   };
+  const [instance, adapter] = await Promise.allSettled([
+    shared ? withThreads(module, threads, calls, internalName) : single(module, calls).then(exports => ({ exports, close: () => {} })),
+    opening,
+  ]);
   try {
-    const [{ exports, close }, there] = await Promise.all([
-      shared ? withThreads(module, threads, calls, internalName) : single(module, calls).then(exports => ({ exports, close: () => {} })),
-      opening,
-    ]);
-    gpu = there;
+    if (adapter.status === "rejected") throw adapter.reason;
+    gpu = adapter.value;
+    if (instance.status === "rejected") throw instance.reason;
+    const { exports, close } = instance.value;
     (exports["ssq_prewarm"] as (() => void) | undefined)?.();
-    return new ManagedSession(c, threads, there, exports, close, internalChannel);
+    return new ManagedSession(c, threads, gpu, exports, close, internalChannel);
   } catch (e) {
     internalChannel?.close();
-    (await opening)?.close();
+    if (instance.status === "fulfilled") instance.value.close();
+    gpu?.close();
     throw e;
   }
 }
 
-async function acquireWarm(c: Compiled, useGpu: boolean): Promise<ManagedSession> {
+async function acquireWarm(c: Compiled, useGpu: boolean, stopped?: string, requireGpu = false): Promise<ManagedSession> {
   const threads = c.shared ? cores() : 1;
-  const key = `${threads}:${useGpu ? 1 : 0}`;
+  const key = `${threads}:${requireGpu ? "required" : useGpu ? "auto" : "cpu"}:${stopped ?? ""}`;
   const bucket = poolBucket(warmSessions, c.module);
   const list = bucket.get(key) ?? [];
   const live = list.filter(s => !s.dead);
@@ -192,7 +203,7 @@ async function acquireWarm(c: Compiled, useGpu: boolean): Promise<ManagedSession
     if (!s.dead && !s.busy) return s;
   }
 
-  const creating = makeSession(c, useGpu).then(s => {
+  const creating = makeSession(c, useGpu, stopped, requireGpu).then(s => {
     const cur = (bucket.get(key) ?? []).filter(x => !x.dead);
     cur.push(s);
     bucket.set(key, cur);
@@ -210,11 +221,11 @@ async function acquireWarm(c: Compiled, useGpu: boolean): Promise<ManagedSession
 export async function prewarm(source: Built | Compiled, options?: RunOptions): Promise<WarmProverSession> {
   const c = isBuilt(source) ? await compiled(source) : source;
   const threads = c.shared ? cores() : 1;
-  return acquireWarm(c, wantsGpuFor(threads, options?.gpu));
+  return acquireWarm(c, wantsGpuFor(threads, options?.gpu), options?.stopped, options?.gpu === true);
 }
 
 /** Call `f` with a warm prover session (or a single-use instance when `proves` is `false` or `options.warm === false`).
- *  Where the GPU fails, `f` is called again without the GPU. */
+ *  A device failure aborts the job. The caller decides whether to start another. */
 export async function run<T>(
   c: Compiled,
   stopped: string,
@@ -227,30 +238,13 @@ export async function run<T>(
   const useWarm = proves && (options?.warm ?? true);
 
   if (useWarm) {
-    const tryWarm = async (gpuFlag: boolean): Promise<T> => {
-      const session = await acquireWarm(c, gpuFlag);
-      return session.run(stopped, f);
-    };
-    try {
-      return await tryWarm(useGpu);
-    } catch (e) {
-      if (!(e instanceof GpuError) || !useGpu) throw e;
-      return await tryWarm(false);
-    }
+    const session = await acquireWarm(c, useGpu, options?.stopped, options?.gpu === true);
+    return session.run(stopped, f);
   }
-
-  const once = async (gpuFlag: boolean): Promise<T> => {
-    const session = await makeSession(c, gpuFlag, stopped);
-    try {
-      return await session.run(stopped, f);
-    } finally {
-      session.close();
-    }
-  };
+  const session = await makeSession(c, useGpu, stopped, options?.gpu === true);
   try {
-    return await once(useGpu);
-  } catch (e) {
-    if (!(e instanceof GpuError) || !useGpu) throw e;
-    return await once(false);
+    return await session.run(stopped, f);
+  } finally {
+    session.close();
   }
 }

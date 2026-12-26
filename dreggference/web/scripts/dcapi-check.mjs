@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// What `src/dcapi.ts` promises, checked: `node scripts/dcapi-check.mjs` (Node 23.6 or later reads the TypeScript as it is).
+// `node scripts/dcapi-check.mjs --write` writes the bytes that the Rust test `dc_api_vectors` is held to.
+import { readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { p256 } from "@noble/curves/nist.js";
+import { expand, extract } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import * as d from "../src/dcapi.ts";
+import { concat, hex, unhex } from "../wallet-ext/src/wire.ts";
+
+const of = (n, b) => new Uint8Array(n).fill(b), text = s => new TextEncoder().encode(s), PAGE = "https://solsqrd.example", MDL = "org.iso.18013.5.1.mDL", NS = "org.iso.18013.5.1";
+
+// The example of OpenID4VP 1.0, B.2.6.2.
+const example = { nonce: d.unbase64url("exc7gBkxjx1rdc9udRrveKvSsJIq80avlXeLHhGwqtA"), origin: "https://example.com" };
+assert.equal(hex(d.sessionTranscript(example, { by: "openid4vp", thumbprint: unhex("4283ec927ae0f208daaa2d026a814f2b22dca52cf85ffa8f3f8626c6bd669047") })),
+  "83f6f682764f70656e4944345650444341504948616e646f7665725820fbece366f4212f9762c74cfdbf83b8c69e371d5d68cea09cb4c48ca6daab761a");
+// RFC 9180, A.3.1.
+assert.equal(new TextDecoder().decode(await d.hpkeOpen(unhex("f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2"),
+  unhex("04a92719c6195d5085104f469a8b9814d5838ff72b60501e2c4466e5e67b325ac98536d7b61a1af4b78e5b7f951c0900be863c403ce65c9bfcb9382657222d18c4"), unhex("4f6465206f6e2061204772656369616e2055726e"),
+  unhex("436f756e742d30"), unhex("5ad590bb8baa577f8619db35a36311226a896e7342a6d836d8b7bcd2f20b6c7f9076ac232e3ab2523f39513434"))), "Beauty is truth, truth beauty");
+
+// The bytes that Rust is held to.
+const fixed = { nonce: of(32, 7), origin: PAGE, reader: { x: of(32, 1), y: of(32, 2), secret: of(32, 3) } }, vectors = {};
+for (const [name, h] of [["openid4vp", { by: "openid4vp", thumbprint: null }], ["encrypted", { by: "openid4vp", thumbprint: of(32, 9) }], ["iso", { by: "iso" }]]) {
+  const t = d.sessionTranscript(fixed, h);
+  vectors[name + "Transcript"] = hex(t); vectors[name + "Digest"] = hex(sha256(d.deviceSigned(t, MDL))); vectors[name + "Holder"] = hex(d.mdocHolder(fixed, h, MDL));
+}
+const AT = new URL("../../../panzk/crates/panzk-zkvm/tests/data/dcapi.json", import.meta.url), written = JSON.stringify(vectors, null, 1) + "\n";
+if (process.argv.includes("--write")) writeFileSync(AT, written);
+assert.equal(readFileSync(AT, "utf8"), written, "the bytes that Rust is held to");
+
+// A phone's wallet, as the standards have it.
+const s = d.session(of(32, 7), PAGE), device = p256.utils.randomSecretKey(), issuer = p256.utils.randomSecretKey(), pub = p256.getPublicKey(device, false), { cbor, embedded, Tagged } = d;
+const sign = (key, m) => p256.sign(m, key, { lowS: false }), ES = unhex("a10126"), map = o => new Map(Object.entries(o)), KEY = new Map([[1, 2], [-1, 1], [-2, pub.slice(1, 33)], [-3, pub.slice(33)]]);
+const item = (id, name, value) => embedded(map({ digestID: id, random: of(32, id), elementIdentifier: name, elementValue: value }));
+const mso = map({ version: "1.0", docType: MDL, deviceKeyInfo: map({ deviceKey: KEY }) }), msoBytes = cbor(embedded(mso));
+const answer = (h, { over = s, status = 0, auth, more = new Map(), type = MDL } = {}) => {
+  const issuerAuth = [ES, new Map([[33, of(9, 1)]]), msoBytes, sign(issuer, cbor(["Signature1", ES, of(0, 0), msoBytes]))];
+  const deviceAuth = auth ?? map({ deviceSignature: [ES, new Map(), null, sign(device, d.deviceSigned(d.sessionTranscript(over, h), type))] });
+  return cbor(map({ version: "1.0", documents: [map({ docType: type, issuerSigned: map({ nameSpaces: map({ [NS]: [item(0, "birth_date", new Tagged(1004, "1990-05-17")), item(1, "family_name", "Ng")] }), issuerAuth }),
+    deviceSigned: map({ nameSpaces: embedded(more), deviceAuth }) })], status }));
+};
+const wanted = { mdoc: { docType: MDL, namespace: NS, elements: ["birth_date", "family_name"] } }, vp = { by: "openid4vp", thumbprint: null }, iso = { by: "iso" };
+const given = b => ({ protocol: "openid4vp-v1-unsigned", data: { vp_token: { mdoc: [d.base64url(b)] } } });
+
+const got = await d.open(given(answer(vp)), s, wanted);
+assert.deepEqual([hex(got.doc), [...got.disclosures.keys()]], [hex(cbor(mso)), ["birth_date", "family_name"]]);
+assert.equal(hex(got.disclosures.get("family_name")), hex(cbor(item(1, "family_name", "Ng"))));
+for (const [why, bad] of Object.entries({
+  "another page": answer(vp, { over: { ...s, origin: "https://other.example" } }), "another question": answer(vp, { over: { ...s, nonce: of(32, 8) } }), "another protocol": answer(iso),
+  "a status": answer(vp, { status: 10 }), "a MAC": answer(vp, { auth: map({ deviceMac: [ES, new Map(), null, of(32, 1)] }) }), "elements of the device's": answer(vp, { more: map({ x: 1 }) }), "another kind": answer(vp, { type: "org.example" }),
+  "more after it": concat([answer(vp), of(1, 0)]),
+})) await assert.rejects(d.open(given(bad), s, wanted), undefined, why);
+await assert.rejects(d.open({ protocol: "openid4vp-v1-unsigned", data: { error: "invalid_request" } }, s, wanted), /invalid_request/);
+
+// By ISO's protocol the answer is encrypted to the question's key.
+const seal = async (plain, to = s) => {
+  const e = p256.utils.randomSecretKey(), enc = p256.getPublicKey(e, false), r = concat([Uint8Array.of(4), to.reader.x, to.reader.y]), two = n => Uint8Array.of(n >> 8, n & 255), none = of(0, 0);
+  const L = suite => ({ x: (salt, l, ikm) => extract(sha256, concat([text("HPKE-v1"), suite, text(l), ikm]), salt), e: (prk, l, i, n) => expand(sha256, prk, concat([two(n), text("HPKE-v1"), suite, text(l), i]), n) });
+  const kem = L(concat([text("KEM"), two(16)])), all = L(concat([text("HPKE"), two(16), two(1), two(1)])), shared = kem.e(kem.x(none, "eae_prk", p256.getSharedSecret(e, r, true).slice(1)), "shared_secret", concat([enc, r]), 32);
+  const c = concat([Uint8Array.of(0), all.x(none, "psk_id_hash", none), all.x(none, "info_hash", d.sessionTranscript(to, iso))]), k = all.x(shared, "secret", none), key = await crypto.subtle.importKey("raw", all.e(k, "key", c, 16), "AES-GCM", false, ["encrypt"]);
+  return { protocol: "org-iso-mdoc", data: { response: d.base64url(cbor(["dcapi", map({ enc, cipherText: new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: all.e(k, "base_nonce", c, 12) }, key, plain)) })])) } };
+};
+const sealed = await d.open(await seal(answer(iso)), s, wanted);
+assert.equal(hex(sealed.doc), hex(got.doc));
+assert.equal(sealed.holder[0], 3);
+await assert.rejects(d.open(await seal(answer(iso), d.session(of(32, 7), PAGE)), s, wanted), /not encrypted/);
+await assert.rejects(d.open(await seal(answer(vp)), s, wanted), /another page/);
+
+// What the page asks by each protocol is what its transcript is of.
+const asked = d.requests(s, { ...wanted, sdJwt: { vct: "urn:eudi:pid:1", claims: ["birthdate"] } }, ["org-iso-mdoc", "openid4vp-v1-unsigned"]), info = d.unbase64url(asked[0].data.encryptionInfo);
+assert.equal(hex(d.sessionTranscript(s, iso)), hex(cbor([null, null, ["dcapi", sha256(cbor([d.base64url(info), PAGE]))]])));
+assert.equal(asked[1].data.nonce, d.base64url(s.nonce));
+assert.equal("client_id" in asked[1].data, false);
+assert(d.inspect(d.unbase64url(asked[0].data.deviceRequest)).some(l => l.says === "birth_date: false"));
+
+// An SD-JWT, whose key binding is for this page, this question and these claims.
+const part = o => d.base64url(text(JSON.stringify(o))), disclosure = part(["salt", "birthdate", "1990-05-17"]), jwt = `${part({ alg: "ES256" })}.${part({ cnf: { jwk: { kty: "EC", crv: "P-256", x: d.base64url(pub.slice(1, 33)), y: d.base64url(pub.slice(33)) } } })}.${d.base64url(of(64, 1))}`;
+const bound = (o = {}) => { const shown = `${jwt}~${disclosure}~`, m = `${part({ alg: "ES256", typ: "kb+jwt" })}.${part({ iat: 1, aud: "origin:" + PAGE, nonce: d.base64url(s.nonce), sd_hash: d.base64url(sha256(text(shown))), ...o })}`; return `${shown}${m}.${d.base64url(sign(device, text(m)))}`; };
+const claims = d.openSdJwt(bound(), s);
+assert.deepEqual([...claims.disclosures.keys()], ["birthdate"]);
+for (const o of [{ aud: PAGE }, { aud: "origin:https://other.example" }, { nonce: "x" }, { sd_hash: "x" }]) assert.throws(() => d.openSdJwt(bound(o), s), undefined, JSON.stringify(o));
+
+// The prover's job: the device signed before, and its signature is what answers the challenge. No SD-JWT goes into a private trade.
+const venue = { profile: of(5, 1), request: of(6, 2), tier: 1, claims: ["birth_date", "family_name"] }, job = d.tradeJob(got, venue);
+assert.equal(hex(await job.signHolder(of(32, 0))), hex(concat([got.holder, got.deviceSignature])));
+assert.equal(hex(job.body.subarray(0, 12)), hex(concat([venue.profile, venue.request, Uint8Array.of(1)])));
+assert.throws(() => d.tradeJob(claims, venue), /names its credential/);
+assert.equal((await d.scopedJob(claims, { ...venue, claims: ["birthdate", "birthdate"] }).signHolder(of(32, 0)))[0], 4);
+assert.throws(() => d.tradeJob(got, { ...venue, claims: ["birth_date", "portrait"] }), /portrait/);
+
+// A browser without the API says so, and is asked nothing.
+assert.deepEqual(d.support({ isSecureContext: true }).offered, false);
+assert.deepEqual(d.support({ isSecureContext: true, DigitalCredential: { userAgentAllowsProtocol: p => p === "org-iso-mdoc" } }), { offered: true, protocols: ["org-iso-mdoc"] });
+assert.equal(d.support({ isSecureContext: true, DigitalCredential: { userAgentAllowsProtocol: () => false } }).offered, false);
+// CBOR that is written longer than it has to be, cut short or with a member twice is not read.
+for (const bad of ["1801", "190001", "82f6", "a2f601f602", "ff", "5bffffffffffffffff", "61ff"]) assert.throws(() => d.readCbor(unhex(bad)), undefined, bad);
+
+// Worker-isolated HPKE boundary: PublicSession carries no secret, open() works in worker only, and wipePresented() zeroes every field.
+const pubOnly = d.publicSession(s);
+assert.equal("secret" in pubOnly.reader, false);
+assert.equal(hex(d.sessionTranscript(pubOnly, iso)), hex(d.sessionTranscript(s, iso)));
+const copy = await d.open(await seal(answer(iso)), s, wanted);
+assert(copy.doc.some(b => b !== 0));
+d.wipePresented(copy);
+assert(copy.doc.every(b => b === 0));
+assert(copy.issuerSignature.every(b => b === 0));
+assert(copy.holder.every(b => b === 0));
+assert(copy.deviceSignature.every(b => b === 0));
+assert.equal(copy.disclosures.size, 0);
+
+// End-to-end worker-isolated present(): Window sees only PublicSession and encrypted Answer; worker decrypts and proves.
+{
+  const workerSessions = new Map();
+  let provedJob = null;
+  const venueReal = { profile: of(5, 1), request: of(6, 2), tier: 1, claims: ["birth_date", "family_name"] };
+  const fakeProvers = {
+    presentTrade: async () => { throw new Error("unexpected direct presentTrade"); },
+    presentScoped: async () => { throw new Error("unexpected direct presentScoped"); },
+    dcapiBegin: async (nonce, origin) => {
+      const ws = d.session(nonce, origin);
+      const id = "s1";
+      workerSessions.set(id, ws);
+      return { id, session: d.publicSession(ws) };
+    },
+    dcapiCancel: async id => {
+      const ws = workerSessions.get(id);
+      if (ws) { d.wipe(ws); workerSessions.delete(id); }
+    },
+    dcapiPresent: async req => {
+      const ws = workerSessions.get(req.id);
+      workerSessions.delete(req.id);
+      assert(ws, "worker session missing");
+      try {
+        const opened = await d.open(req.answer, ws, req.wanted);
+        try {
+          const j = req.kind === "trade" ? d.tradeJob(opened, req.asked) : d.scopedJob(opened, req.asked);
+          provedJob = { body: j.body.slice(), signed: (await j.signHolder(ws.nonce)).slice() };
+          return Uint8Array.of(0x53, 0x51, 0x41, 0x44, 0x32);
+        } finally { d.wipePresented(opened); }
+      } finally { d.wipe(ws); }
+    },
+  };
+  const savedNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const saved = { DigitalCredential: globalThis.DigitalCredential, isSecureContext: globalThis.isSecureContext, location: globalThis.location };
+  try {
+    globalThis.DigitalCredential = { userAgentAllowsProtocol: p => p === "org-iso-mdoc" };
+    globalThis.isSecureContext = true;
+    globalThis.location = { origin: PAGE };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        credentials: {
+          get: async opts => {
+            const req = opts.digital.requests[0];
+            assert.equal(req.protocol, "org-iso-mdoc");
+            // Window only has public reader key inside encryptionInfo, never the secret!
+            const ws = workerSessions.get("s1");
+            return seal(answer(iso, { over: ws }), ws);
+          },
+        },
+      },
+    });
+    const out = await d.present("trade", venueReal, wanted, fakeProvers);
+    assert.equal(hex(out), "5351414432");
+    assert(provedJob && provedJob.signed[0] === 3);
+    assert.equal(workerSessions.size, 0);
+  } finally {
+    Object.assign(globalThis, saved);
+    if (savedNav) Object.defineProperty(globalThis, "navigator", savedNav);
+  }
+}
+
+console.log("ok: credentials from the system's wallet");

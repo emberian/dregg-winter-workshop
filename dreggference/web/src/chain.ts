@@ -3,7 +3,7 @@
 // any keys: it checks each header against the committee's entry that was pinned when the node was first seen.
 import { createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
-import { Node, type NodeState, baseUrl } from "../wallet-ext/src/node";
+import { Node, type NodeState, baseUrl, behindRelays } from "../wallet-ext/src/node";
 import { fetched } from "../wallet-ext/src/prover";
 import { type Network, readNetwork } from "../wallet-ext/src/wallet";
 import { unhex } from "../wallet-ext/src/wire";
@@ -13,11 +13,12 @@ import walletModule from "./wasm/wallet.wasm?url";
 
 /** Where `solana-squared localnet up` serves wallets. */
 export const LOCAL = "http://127.0.0.1:18902";
-/** Where on its server this page is: `solana-squared front` has a page for each network, `/` for the first and `/play/` for one at `/play`, and each is of its own network's commit. */
-const PLACE = new URL(".", location.href).href;
+/** Where on its server this page is: `solana-squared front` sets `<meta name="solana2-place">` on nested SSR routes such as `/studio/<id>`. */
+const SSR_PLACE = typeof document !== "undefined" ? document.querySelector('meta[name="solana2-place"]')?.getAttribute("content") : null;
+export const PLACE = new URL(SSR_PLACE || ".", location.href).href;
 /** Where this page's own node is: a path is one beside the page. */
 export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefined ?? LOCAL, PLACE).href.replace(/\/$/, "");
-/** The page of the network at `node`, if that is one of this site's. A page signs what the nodes of its commit take, so it serves no other network of the site. */
+/** The page of the network at `node`, if that is one of this site's. */
 const pageOf = (node: string): string | undefined => node.startsWith(location.origin + "/") && HOME.startsWith(location.origin + "/") ? node.replace(/node\/?$/, "") : undefined;
 
 /** Of one batch: who made it in which slot, by whose stake it is final, and what became of its sealed orders. `null` where the node does not know. */
@@ -79,11 +80,11 @@ export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).c
 const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted/";
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
-/** The node that this page begins with. An address with a place in it is of that place's network. The site's front door leads to the network of the last visit. */
+/** The node that this page begins with on one unified proof-settled network. */
 function begin(): string {
   const last = localStorage.getItem(NODE) ?? HOME, page = pageOf(last);
   if (page === undefined || page === PLACE) return last;
-  if (PLACE === location.origin + "/") location.replace(page + location.hash); else localStorage.setItem(NODE, HOME);
+  localStorage.setItem(NODE, HOME);
   return HOME;
 }
 
@@ -194,7 +195,9 @@ export function createChain() {
         if (mine === run) setLink({ is: "up" });
       } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
       if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced()) { location.reload(); return; }
-      await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? 1500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
+      // By relays each look sends and brings half a megabyte, whatever it is.
+      const hidden = await behindRelays(node.url).catch(() => true);
+      await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? hidden ? 6_000 : 1_500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
     }
     socket?.close();
   }

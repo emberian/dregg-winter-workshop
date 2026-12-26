@@ -20,7 +20,7 @@ import { Connected, DevnetFirst, FEE, PickWallet, payable, rentAt, solanaBalance
 type Way = "send" | "add" | "withdraw" | "request" | "name";
 const WAYS: readonly (readonly [Way, string])[] = [["send", "Send"], ["add", "Add SOL"], ["withdraw", "Withdraw"], ["request", "Request"], ["name", "Your name"]];
 
-export function Wallet(p: { chain: Chain; session: Session }) {
+export function Wallet(p: { chain: Chain; session: Session; embedded?: boolean }) {
   const { chain, session } = p, [way, setWay] = createSignal<Way>("send"), [asks, setAsks] = createSignal(false), [step, setStep] = createSignal("");
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, other = () => account() && !account()!.mine;
   /** From the keys to an account with test SOL in it. It goes on when the sheet that began it has closed. */
@@ -33,17 +33,19 @@ export function Wallet(p: { chain: Chain; session: Session }) {
     const behind = Number(chain.state()?.batches ?? 0) - (chain.status()?.vault?.seq ?? 0); return all.length && behind < 2 ? about(all[all.length >> 1]! / 1000) : about(chain.settles(Number(chain.state()?.batches ?? 0)).seconds); };
   const gate: Gate = { settles, empty: () => account()?.mine === true && spendable(session) === 0n && opens.state().is !== "busy", add: () => setWay("add"),  ready: () => account()?.mine === true, busy: () => opens.state().is === "busy" ? step() : session.opening() || (session.me() && !session.view()) ? "Reading your account…" : undefined,
     name: () => none() ? "Open it and get test SOL" : session.waits() ? "Open your account" : "Open an account", go: () => { if (session.me()) void opens.start(); else setAsks(true); } };
+  const Title = (t: { class?: string; children: JSX.Element }) =>
+    <Show when={p.embedded} fallback={<h1 class={t.class}>{t.children}</h1>}><h2 class={t.class}>{t.children}</h2></Show>;
   return <div class="stage">
     <div class="stage-head">
-      <Switch fallback={<><h1 class="balance-of">Balance</h1><p class="balance"><span class="skeleton" aria-label="Reading your account" /></p></>}>
-        <Match when={session.elsewhere()}><h1>Your account</h1><p class="lead">Your wallet is on another network, so its account here is not shown.</p></Match>
-        <Match when={!session.me() && !session.opening()}><h1>{session.waits() ? "Welcome back" : "Send SOL with a link"}</h1>
+      <Switch fallback={<><Title class="balance-of">Balance</Title><p class="balance"><span class="skeleton" aria-label="Reading your account" /></p></>}>
+        <Match when={session.elsewhere()}><Title>Your account</Title><p class="lead">Your wallet is on another network, so its account here is not shown.</p></Match>
+        <Match when={!session.me() && !session.opening()}><Title>{session.waits() ? "Welcome back" : "Send SOL with a link"}</Title>
           <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">Whoever opens the link has the SOL in seconds. Payments run on Solana², and Solana checks a proof of every batch.</p></Match>
-        <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Opening it is free. The faucet then sends you test SOL, which takes about ten seconds.</p></Match>
-        <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
-        <Match when={account()}>{a => <><h1 class="balance-of">Balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
-        <Match when={session.trouble() ?? bad(session.view()?.account)}>{e => <><h1>Your account</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></>}</Match>
+        <Match when={none()}><Title>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</Title><p class="lead">Opening it is free. The faucet then sends you test SOL, which takes about ten seconds.</p></Match>
+        <Match when={other()}><Title>Your account</Title><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
+        <Match when={account()}>{a => <><Title class="balance-of">Balance</Title><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
+        <Match when={session.trouble() ?? bad(session.view()?.account)}>{e => <><Title>Your account</Title><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void session.refresh()}>Try again</button></p></>}</Match>
       </Switch>
       <Restarted chain={chain} />
       <Show when={account() && session.trouble()}><p class="outcome" data-is="failed" role="alert">Not up to date: {session.trouble()}</p></Show>

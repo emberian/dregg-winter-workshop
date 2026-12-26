@@ -15,15 +15,19 @@ export class GpuError extends Error {
 export async function openGpu(url, { timeout = 30_000 } = {}) {
   if (!globalThis.crossOriginIsolated) throw new GpuError("The page is not cross-origin isolated.");
   const worker = new Worker(url, { type: "module" });
-  const ready = await new Promise((resolve, reject) => {
-    worker.onmessage = ({ data }) => resolve(data);
-    worker.onerror = (event) => reject(new GpuError(event.message || "The GPU's worker did not start."));
-  });
-  if (!ready.ready) {
+  let timer;
+  try {
+    const ready = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new GpuError("The GPU did not start in time.")), timeout);
+      worker.onmessage = ({ data }) => resolve(data);
+      worker.onerror = (event) => reject(new GpuError(event.message || "The GPU's worker did not start."));
+    });
+    if (!ready.ready) throw new GpuError(ready.message);
+    return new Gpu(worker, ready.adapter, timeout);
+  } catch (e) {
     worker.terminate();
-    throw new GpuError(ready.message);
-  }
-  return new Gpu(worker, ready.adapter, timeout);
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 
 class Gpu {

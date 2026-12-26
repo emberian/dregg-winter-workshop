@@ -7,8 +7,9 @@ import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Mine } from "./pieces.ts";
 import type { Prove } from "./prover.ts";
+import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
 import { type Closed, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealHere, sealText, sealedIn, seedOf, storeKey } from "./vault.ts";
-import { Node, Solana, baseUrl, clusterOf } from "./node.ts";
+import { Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
 import { base58, encode, framed, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
@@ -35,8 +36,10 @@ export type Network = {
   sealers: string | null;
   /** Whom envelopes are sealed to under tickets that are used once, by the digest of their slab (`slot_encrypt::TicketSlab`); `null` where the network opens none. */
   tickets: string | null;
+  /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
+  flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -49,7 +52,20 @@ export function readNetwork(v: unknown): Network {
   if (sealers !== null && !of(sealers, 32)) throw new Error("sealers is not 32 bytes in hex.");
   if (tickets !== null && !of(tickets, 32)) throw new Error("tickets is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
-  return { name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer: baseUrl(n.sequencer, "sequencer"), ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  const sequencer = baseUrl(n.sequencer, "sequencer");
+  let flow: Network["flow"];
+  if (n.flow != null) {
+    const f = n.flow as Record<string, unknown>;
+    const quantity = (k: string) => {
+      const v = f[k];
+      if (typeof v !== "string" || !/^[1-9][0-9]{0,19}$/.test(v) || BigInt(v) > 0xffffffffffffffffn) throw new Error("Invalid flow ladder " + k + ".");
+      return v;
+    };
+    if (typeof f.epochKey !== "string" || f.epochKey.length > 2 * (1 << 20) || !/^464c4f574b455931(?:[0-9a-f]{2})+$/.test(f.epochKey)) throw new Error("Invalid flow epoch key.");
+    if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
+    flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
+  }
+  return { ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -62,7 +78,7 @@ export type PageRequest =
   | { method: "oneTimeKey" }
   | { method: "madeOneTime" }
   | { method: "receive"; nonce: string }
-  | { method: "notes"; of: ShieldedAccount }
+  | { method: "notes" | "syncedNotes"; of: ShieldedAccount }
   | { method: "claims"; of: Record<string, unknown> }
   | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
   | { method: "pieces"; pieces: readonly SeenPiece[] }
@@ -98,11 +114,13 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", shieldedSwap: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", submitFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
+
+type SubmittedFlow = { keeper: string; until: string; spend: string; nullifier: string; body: Record<string, unknown> };
 
 export class Wallet {
   readonly core: Core;
@@ -152,12 +170,13 @@ export class Wallet {
 
   /** The wallet that a passkey alone opens, from what it answered to `prfSalt`. What is stored says which passkey to ask. In a page of ours it takes the place of
    *  any wallet that was here. */
-  keepPasskey(p: Passkey, replace = false): Promise<void> {
+  keepPasskey(p: Passkey & { auth: Uint8Array }, replace = false): Promise<void> {
     return this.#write(async () => {
       try {
         if (!replace && await this.exists()) throw new Error("There is a vault already.");
+        this.core.call({ checkPrfContext: { rp: location.hostname, extensionOrigin: location.protocol === "chrome-extension:" ? location.origin : undefined, salt: p.salt } }, p.auth);
         this.#opened(() => this.core.openPrf(p.prf, p.id));
-        await this.store.set("vault", ofPasskey(p));
+        try { await this.store.set("vault", ofPasskey(p)); } catch (e) { this.lock(); throw e; }
       } finally { p.prf.fill(0); }
     });
   }
@@ -172,6 +191,7 @@ export class Wallet {
   /** In a page of ours: keep `seed` under this browser's own key, in place of any wallet that was here. */
   keep(seed: Uint8Array): Promise<void> {
     return this.#write(async () => {
+      if (seed.length !== 32) throw new Error("A seed is 32 bytes.");
       await this.store.set("vault", await sealHere(seed));
       this.#take(seed);
     });
@@ -196,14 +216,16 @@ export class Wallet {
     return { passkey: v && "passkey" in v ? v.passkey ?? null : null, alone: v?.v === 3 };
   }
 
-  async unlock(passphrase: string, prf?: string): Promise<void> {
+  async unlock(passphrase: string, prf?: string | Uint8Array, auth?: string | Uint8Array): Promise<void> {
     const sealed = await this.#stored();
     if (!sealed || sealed.v === 2) throw new Error("Set the wallet up first: open it from the toolbar.");
     if (sealed.v === 3) {
       if (prf === undefined) throw new Error("This wallet opens with its passkey.");
-      return this.#opened(() => this.core.openPrf(unhex(prf), idOf(sealed)));
+      if (!auth) throw new Error("Missing authenticator data.");
+      this.core.call({ checkPrfContext: { rp: location.hostname, extensionOrigin: location.protocol === "chrome-extension:" ? location.origin : undefined, salt: Uint8Array.from(atob(sealed.passkey.salt), c => c.charCodeAt(0)) } }, typeof auth === "string" ? unhex(auth) : auth);
+      return this.#opened(() => this.core.openPrf(typeof prf === "string" ? unhex(prf) : prf, idOf(sealed)));
     }
-    this.#take(await open(sealed, passphrase, prf === undefined ? undefined : unhex(prf)));
+    this.#take(await open(sealed, passphrase, typeof prf === "string" ? unhex(prf) : prf));
   }
 
   /** Wipe the keys. */
@@ -230,8 +252,8 @@ export class Wallet {
     const next = readNetwork(v), now = await this.network();
     const anchor = this.core.call<{ instance: string }>({ anchor: { anchor: next.anchor } });
     if (anchor.instance !== next.vault) throw new Error("The committee's entry is of another vault.");
-    const said = (n: Network | undefined, k: keyof Network) => { const v = n?.[k]; return v === undefined ? null : Array.isArray(v) ? v.join("\n") || "none" : v ?? "none"; };
-    const diff = (Object.keys(next) as (keyof Network)[]).map(k => ({ field: k, from: said(now, k), to: said(next, k)! })).filter(d => d.from !== d.to && !(d.from === null && d.to === "none"));
+    const said = (n: Network | undefined, k: keyof Network) => { const v = n?.[k]; return v === undefined ? null : Array.isArray(v) ? v.join("\n") || "none" : typeof v === "object" && v !== null ? JSON.stringify(v) : v ?? "none"; };
+    const diff = ([...new Set([...Object.keys(now ?? {}), ...Object.keys(next)])] as (keyof Network)[]).map(k => ({ field: k, from: said(now, k), to: said(next, k) ?? "none" })).filter(d => d.from !== d.to && !(d.from === null && d.to === "none"));
     if (!diff.length) return true;
     if (await this.ask<boolean>("network", { diff, anchor }) !== true) return false;
     await this.#write(async () => { await this.store.set("permissions", {}); await this.store.set("network", next); });
@@ -262,8 +284,8 @@ export class Wallet {
     if (!this.#account) {
       if (!await this.exists()) throw new Error("Set the wallet up first: open it from the toolbar.");
       const attempt: Attempt = async x => {
-        const { passphrase, prf } = x as { passphrase?: string; prf?: string };
-        await this.unlock(String(passphrase ?? ""), prf);
+        const { passphrase, prf, auth } = x as { passphrase?: string; prf?: string | Uint8Array; auth?: string | Uint8Array };
+        await this.unlock(String(passphrase ?? ""), prf, auth);
       };
       await this.ask("unlock", { origin, ...await this.passkey() }, attempt);
     }
@@ -300,9 +322,10 @@ export class Wallet {
         await this.#unlocked(origin);
         return this.core.call({ address: { nonce: r.nonce } });
       case "notes":
+      case "syncedNotes":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
-        return this.holdings(r.of);
+        return r.method === "syncedNotes" ? this.holdings(r.of) : this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
       case "claims":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
@@ -355,6 +378,50 @@ export class Wallet {
   }
 
   async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
+    if (request.submitFlowOrder) {
+      const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
+      if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
+      const terms = [origin, account.address, network.vault, network.anchor, network.flow, flow.sell, flow.amount, flow.least, flow.to ?? null, (flow.gate as { policy?: unknown } | undefined)?.policy ?? null];
+      const key = "pending-flow/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(terms)))));
+      const store = this.lists();
+      const submit = async () => {
+        const held = await store.get(key) as SubmittedFlow | null | undefined;
+        if (held) return this.#submitFlow(store, key, held, true);
+        return this.#authorize(origin, request, chain, { store, key });
+      };
+      return navigator.locks.request(key, submit);
+    }
+    return this.#authorize(origin, request, chain);
+  }
+
+  async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean): Promise<Record<string, unknown>> {
+    const current = (await this.network())?.flow;
+    if (!current || current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) throw new Error("The pinned flow keeper or epoch key changed.");
+    const node = new Node(order.keeper);
+    const receipt = (settled: unknown) => ({ spend: order.spend, nullifier: order.nullifier, until: order.until, settled });
+    if (recovering) {
+      const state = await node.state();
+      if (state.window.some(w => w.intent === order.spend.slice(192, 256))) {
+        await store.set(key, null);
+        return receipt({ waits: true });
+      }
+      if (state.of?.spent.includes(order.nullifier) || BigInt(state.slot) > BigInt(order.until)) {
+        await store.set(key, null);
+        return receipt({ closed: true });
+      }
+    } else { await store.set(key, order); }
+    try {
+      const settled = await node.desk("/swap", order.body);
+      await store.set(key, null);
+      return receipt(settled);
+    } catch (e) {
+      // Keep the exact packet on a lost response. An explicit retry never signs a replacement.
+      if (e instanceof Unanswered) return receipt({ unanswered: true });
+      throw e;
+    }
+  }
+
+  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string }): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     const update = request.update as Record<string, unknown> | undefined;
     if (update) await this.#knows(update);
@@ -366,7 +433,7 @@ export class Wallet {
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
     try {
-      const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents }, undefined, proves ? work : undefined);
+      const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents, submitsFlow: kind === "submitFlowOrder" }, undefined, proves ? work : undefined);
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
       if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
@@ -378,8 +445,21 @@ export class Wallet {
         await this.#keepUses(all, signed.uses as Use[]);
         return signed;
       })) : authorize(), job = this.core.takeJob();
+      if (!job && kind === "submitFlowOrder") throw new Error("No flow spend was prepared.");
       if (!job) return signed;
       const proved = await this.prove(job);
+      if (kind === "submitFlowOrder") {
+        const flow = pins.flow as Network["flow"];
+        if (!flow || typeof signed.keeperCap !== "string" || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no settlement keeper or ciphertext.");
+        const parts = gated ? framed(proved) : [proved];
+        if (parts.length !== (gated ? 2 : 1)) throw new Error("Incomplete flow proof.");
+        const spend = hex(parts[0]!);
+        if (!journal) throw new Error("No flow submission journal.");
+        const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
+          until: signed.until, spend, epochKey: flow.epochKey, keeperCap: signed.keeperCap, payout: signed.payout, change: signed.change,
+          ...(gated ? { admission: hex(parts[1]!) } : {}) };
+        return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, until: String(signed.until), spend, nullifier: String(signed.nullifier), body }, false);
+      }
       if (presents) return { ...signed, admission: hex(proved) };
       if (kind.startsWith("claims")) return { ...signed, proofs: framed(proved).map(hex) };
       if (!gated) return { ...signed, spend: hex(proved) };
@@ -452,7 +532,29 @@ export class Wallet {
 
   /** What it has of a market whose claims add up, among the notes that the market has. */
   async claims(of: Record<string, unknown>): Promise<Claim[]> { return this.core.call({ claimHoldings: { of, pins: await this.pins() } }); }
-  async holdings(of: ShieldedAccount): Promise<Holding[]> { return this.core.call({ holdings: { of, pins: await this.pins() } }); }
+  #sync: Promise<unknown> = Promise.resolve();
+  holdings(of: ShieldedAccount): Promise<Holding[]> {
+    const run = this.#sync.then(async () => {
+      const n = await this.network();
+      if (!n) throw new Error("No network is pinned.");
+      const pins = await this.pins();
+      const holdings = this.core.call<Holding[]>({ holdings: { of, pins } });
+      const address = of.account, anchor = n.anchor;
+      const pool = anchor + "/" + address;
+      const resume = await resumeBuckets(pool, this.core.call<string>({ bucketCursor: { anchor, address } }));
+      const b = await new Node(n.sequencer).buckets(resume.from);
+      if (!b.account && !resume.hasHead && resume.memory === 0n && !holdings.length && !b.buckets.some(bucket => bucket.length)) return [];
+      const opening = b.account?.escape.self;
+      if (!opening || !b.account) throw new Error("The node did not open the shielded account.");
+      const batch = { anchor, account: { address, opening, held: null }, first: b.first_epoch, ...verificationBuckets(resume, b), epoch: b.epoch, notes: b.notes_hex };
+      const scope = this.core.call<string>({ noteScope: { of, pins } });
+      const checked = this.core.call<Holding[]>({ syncBuckets: { batch, holdings, scope } }, unhex(b.account.package_hex));
+      await rememberBuckets(pool, b);
+      return checked;
+    });
+    this.#sync = run.catch(() => {});
+    return run;
+  }
   async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }
 
   // --- Credentials ---
@@ -532,7 +634,7 @@ export class Wallet {
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null } : { programs: [] };
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, ...(n.flow ? { flow: n.flow } : {}) } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {

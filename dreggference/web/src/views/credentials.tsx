@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Credentials: what an issuer says of somebody, kept by the wallet and shown a part at a time. A venue gets a proof, the attributes it asks to see, and a tag that
-// is the same for one credential in one place and one time. What was handed in is taken apart here, byte for byte.
+// Credentials: a licence from this device's own wallet (`./device_credential.tsx`), and the test issuer's credential with the doors that ask for one.
 import { For, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
 import type { Chain } from "../chain";
 import { base58, count, said, short, size, sol, some, units } from "../format";
+import { lens } from "../lens";
 import type { Session } from "../session";
-import { Choice, Copy, type Fact, Facts, Field, Go, Panel, bad, doing, good } from "../ui";
+import {
+  Choice,
+  Copy,
+  type Fact,
+  Facts,
+  Field,
+  Go,
+  Panel,
+  bad,
+  doing,
+  good,
+} from "../ui";
+import { DeviceCredential } from "./device_credential";
 
 const NAMES = ["Age", "Region", "Person", "Accredited", "Day of issue", "Serial number"];
 const reads = (i: number, v: string) => i === 1 ? `${v} (ISO 3166-1)` : i === 2 || i === 3 ? (v === "1" ? "yes" : "no") : i === 4 ? new Date(Number(v) * 86_400_000).toLocaleDateString() : v;
@@ -17,16 +29,39 @@ const DOORS: Record<Door, string> = { faucet: "The faucet", poll: "The poll", po
 
 export function Credentials(p: { chain: Chain; session: Session }) {
   const { chain, session } = p;
-  const [desk, { refetch }] = createResource(() => [chain.url(), chain.state()?.batches] as const, () => chain.node().credentials().catch(e => ({ error: said(e) })));
+
+  const [desk, { refetch }] = createResource(
+    () => (chain.state() && chain.runs().credentials ? ([chain.url(), chain.state()!.batches] as const) : undefined),
+    () => chain.node().credentials().catch(e => ({ error: said(e) })),
+  );
   const now = () => good(desk.latest);
-  const [held, { refetch: again }] = createResource(() => session.me()?.address, () => session.credentials.list().then(async l => ({ all: l, whole: await session.credentials.whole() })).catch(e => ({ error: said(e) })));
+  const [held, { refetch: again }] = createResource(
+    () => (chain.state() && chain.runs().credentials ? session.me()?.address : undefined),
+    () => session.credentials.list().then(async l => ({ all: l, whole: await session.credentials.whole() })).catch(e => ({ error: said(e) })),
+  );
   const mine = () => good(held.latest);
   const changed = async () => { await Promise.all([refetch(), again()]); };
-  return <>
-    <h1>Credentials</h1>
-    <p class="lead">An issuer says something about you once, and your wallet keeps it. A venue then gets a proof of what it asks, and not the credential.</p>
+
+  return <div class="bn">
+    <div class="lens-head">
+      <div>
+        <h1>Credentials &amp; Zero-PII Doors</h1>
+        <Show when={lens() !== "trade"}>
+          <p class="lead">Show a door or venue that you may pass, and nothing else of who you are.</p>
+        </Show>
+      </div>
+    </div>
+
+    <DeviceCredential session={session} />
     <Show when={bad(desk.latest)}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
-    <Show when={now()}>{d => <div class="columns">
+    <Show
+      when={now()}
+      fallback={
+        <Show when={!chain.state()}>
+          <p class="empty">Connect a node with credentials enabled to enroll test credentials and present at live doors.</p>
+        </Show>
+      }
+    >{d => <div class="columns">
       <div class="stack">
         <Panel title="Your credential">
           <Switch>
@@ -48,7 +83,7 @@ export function Credentials(p: { chain: Chain; session: Session }) {
         </Show>
       </div>
     </div>}</Show>
-  </>;
+  </div>;
 }
 
 function Held(p: { whole: { attrs: string[]; slot: string; issuer: string }[] | undefined; era: string; standing: { era: string; among: number } | null }) {
@@ -146,7 +181,7 @@ function Pool(p: { session: Session; chain: Chain; asks: NodePolicy }) {
   return <Panel title="The gated pool" note={`For people of region ${p.asks.shown[1]} who are ${p.asks.range[0]} or older, and for notes that are not in the bad set.`}>
     <div class="form"><Field name="Give" unit="SOL" value={amount()} set={setAmount} numeric />
       <Go of={go} name="Trade a private note" busy="Proving on this device…" />
-      <p class="fine">Your wallet proves the spend, your credential, and that the note is yours and clean. Everybody who makes or checks the batch checks all of it. All that you trade here in one day comes with the same tag, so the node can see that it is one person's. Get test notes under <a href="#/cash">Private balance</a>.</p></div>
+      <p class="fine">Your wallet proves the spend, your credential, and that the note is yours and clean. Everybody who makes or checks the batch checks all of it. The credential tag for a pool trade is zero. The venue sees the disclosed attributes and the proof tied to this spend. Get test notes under <a href="#/cash">Private balance</a>.</p></div>
   </Panel>;
 }
 

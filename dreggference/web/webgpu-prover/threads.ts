@@ -91,12 +91,19 @@ export async function serveThreads(s: ThreadStart): Promise<void> {
 
 /** An instance of `module` that has `threads` threads, the caller's one of them. `gpu` answers its calls of the GPU, `stopped` names the channel that is told when a thread
  *  of it stops, and `more` are variables beside the number of threads. `close` ends the others. */
-export async function withThreads(module: WebAssembly.Module, threads: number, gpu: (memory: () => WebAssembly.Memory) => Record<string, unknown>, stopped: string, more: string[] = []) {
+export async function withThreads(
+  module: WebAssembly.Module,
+  threads: number,
+  gpu: (memory: () => WebAssembly.Memory) => Record<string, unknown>,
+  stopped: string,
+  more: string[] = [],
+  workerUrl?: string | URL,
+) {
   const env = [`DSIG_THREADS=${threads}`, "RUST_MIN_STACK=1048576", ...more], memory = sharedMemory(), control = new Int32Array(new SharedArrayBuffer(4 * (SLOTS + 2 * (threads - 1)))), workers: Worker[] = [];
   const close = () => { for (const w of workers) w.terminate(); };
   try {
     const started = Array.from({ length: threads - 1 }, (_, slot) => new Promise<void>((resolve, reject) => {
-      const w = new Worker(new URL("./thread.worker.ts", import.meta.url), { type: "module" });
+      const w = new Worker(workerUrl ?? new URL("./thread.worker.ts", import.meta.url), { type: "module" });
       workers.push(w);
       w.onmessage = () => resolve();
       w.onerror = () => reject(new Error("A thread of the prover did not start."));

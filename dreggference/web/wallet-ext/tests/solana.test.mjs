@@ -8,7 +8,11 @@ import { Solana } from "../src/node.ts";
 const FULL = { error: { code: 429, message: "Connection rate limits exceeded" } };
 /** A server that answers each call by `says(method, path)`: a status and a body. */
 async function serving(t, says) {
-  const s = createServer(async (q, r) => { const [status, v] = says(JSON.parse(Buffer.concat(await Array.fromAsync(q))).method, q.url); r.writeHead(status).end(JSON.stringify(v)); });
+  const s = createServer(async (q, r) => {
+    // None of them is the gateway of relays.
+    if (q.url.endsWith("/relays")) return void r.writeHead(404).end('{"error":"no such thing here"}');
+    const [status, v] = says(JSON.parse(Buffer.concat(await Array.fromAsync(q))).method, q.url); r.writeHead(status).end(JSON.stringify(v));
+  });
   await new Promise(r => s.listen(0, "127.0.0.1", r));
   t.after(() => { s.close(); s.closeAllConnections(); });
   return "http://127.0.0.1:" + s.address().port;

@@ -2,6 +2,7 @@
 // The toolbar's page: set up, unlock, what the wallet holds on the pinned network and what it can do there, sites, the network and
 // guardian recovery. A browser closes this page when a question's window opens. The work goes on in the background, and the list of
 // what was done says how it ended.
+import { authorityPanel } from "./extension-authority.ts";
 import type { Account } from "./core.ts";
 import { type Credential, DEMO_SCHEMA } from "./credentials.ts";
 import type { Permissions } from "./gate.ts";
@@ -182,8 +183,10 @@ async function overview(): Promise<void> {
   const s = await send({ do: "state" }) as State;
   // The toolbar's popup closes when the user turns to write the recovery code down, and would show another the next time.
   if (!s.exists && chrome.extension.getViews({ type: "popup" }).includes(window)) { await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") }); return window.close(); }
-  if (!s.exists) return setup(root, async v => { await send({ do: "create", ...v }); await overview(); },
+  if (!s.exists) { await setup(root, async v => { await send({ do: "create", ...v }); await overview(); },
     { salt: async () => unhex(await send({ do: "prfSalt", rp: location.hostname }) as string), create: async p => { await send({ do: "createOfPasskey", ...encode(p) as object }); await overview(); } });
+    root.append(authorityPanel()); return;
+  }
   if (!s.account) return draw(root, "unlock", { passkey: s.passkey, alone: s.alone }, { attempt: x => send({ do: "unlock", ...x as object }), decide: async a => { if (a) await overview(); else window.close(); } });
   const held = await credentials(), sites = Object.entries(s.permissions), l = s.network ? ledger(s.account, s.network) : undefined;
   root.replaceChildren(el("h1", "", "Solana² Cipherclerk"), el("p", "quiet", "Solana Devnet and local networks. The keys leave memory after ten minutes, or when the browser stops the wallet."),
@@ -201,7 +204,7 @@ async function overview(): Promise<void> {
         const why = r.refused.flatMap((x, i) => x === null ? [] : [` Release ${i + 1} does not count: ${x}.`]).join("");
         return (r.why === null ? `Anyone may finish this recovery. ${r.devices.need} of ${r.devices.keys.length} new devices then spend: ${r.devices.keys.map(k => k === s.account!.pqDevice ? "this wallet" : k.slice(0, 16)).join(", ")}.` : `The recovery at lane ${r.lane} cannot finish: ${r.why}.`) + why;
       }),
-    remove(s.alone, overview),
+    authorityPanel(), remove(s.alone, overview),
     el("div", "row", button("Open in a tab", "", () => chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") })), button("Lock", "primary", async () => { await send({ do: "lock" }); await overview(); })));
   await l?.refresh();
 }

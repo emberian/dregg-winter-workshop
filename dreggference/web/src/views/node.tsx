@@ -28,10 +28,10 @@ const Start = () => <Panel title="Run a network here" note="It starts Solana wit
 /** The page's shape while the first answers come. */
 const Outline = () => <div class="stage outline" role="status" aria-label="Asking the network"><div class="stage-head"><span class="skeleton" /><span class="skeleton" /></div><div class="card"><span class="skeleton" /><span class="skeleton" /><span class="skeleton" /></div><div class="stage-side"><span class="skeleton" /></div></div>;
 
-export function Offline(p: { chain: Chain }) {
+export function Offline(p: { chain: Chain; embedded?: boolean }) {
   const why = () => { const l = p.chain.link(); return l.is === "down" ? l.why : undefined; };
   return <Show when={why()} fallback={<Outline />}>
-    <h1>The network does not answer</h1>
+    <Show when={p.embedded} fallback={<h1>The network does not answer</h1>}><h2 class="part">The network does not answer</h2></Show>
     <p class="banner" role="alert">{why()} <span class="mono">{p.chain.url()}</span></p>
     <Show when={p.chain.stranger()}><p><button type="button" onClick={() => p.chain.accept()}>Use the network that is there now</button></p></Show>
     <div class="columns"><Panel title="Another node" class="wide" note="This page tries again by itself."><Address chain={p.chain} /></Panel><Show when={HOME === LOCAL} fallback={<Panel title="What you can do"><p class="empty">The network behind this page is a test network. It may come back by itself. Until it does, nothing here can be sent or withdrawn. Your keys stay in this browser.</p></Panel>}><Start /></Show></div>

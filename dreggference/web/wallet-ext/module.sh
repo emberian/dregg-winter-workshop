@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
-# Build one of the provers' modules from its directory's sources and Cargo.lock: `prover-wasm`, `names-wasm` or `art-wasm`.
-#   nice wallet-ext/module.sh CRATE OUT_DIR [threads]
-# writes OUT_DIR/CRATE.wasm, for one thread, which the extension has; and with `threads` OUT_DIR/CRATE.threads.wasm as well, for shared memory, which a page fetches in its
+# Build one of the provers' modules from its directory's sources and Cargo.lock: `prover` (spends), `credentials` (standard_vc), `names` or `art`.
+#   nice wallet-ext/module.sh MODULE OUT_DIR [threads]
+# writes OUT_DIR/<name>.wasm, for one thread, which the extension has; and with `threads` OUT_DIR/<name>.threads.wasm as well, for shared memory, which a page fetches in its
 # place where the browser gives it threads (`webgpu-prover/run.ts`).
 set -euo pipefail
-CRATE="$1"; mkdir -p "$2"; OUT="$(cd "$2" && pwd)"; THREADS="${3:-}"
+MOD="$1"; mkdir -p "$2"; OUT="$(cd "$2" && pwd)"; THREADS="${3:-}"
+# The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
+BASE_FEATURES=""
+case "$MOD" in
+  prover)
+    CRATE="prover"; STEM="prover"; BASE_FEATURES="--no-default-features --features spends"
+    INTERFACE="ssq_alloc ssq_free ssq_prove ssq_check ssq_gpu ssq_prewarm" ;;
+  credentials)
+    CRATE="prover"; STEM="prover.credentials"; BASE_FEATURES="--no-default-features --features credentials"
+    INTERFACE="ssq_alloc ssq_free ssq_prove ssq_check ssq_gpu ssq_prewarm" ;;
+  names | art)
+    CRATE="$MOD"; STEM="$MOD"
+    INTERFACE="ssq_alloc ssq_free ssq_prove ssq_call ssq_gpu" ;;
+  *) echo "no such module: $MOD" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/$CRATE-wasm"
 ROOT="$(cd ../../../.. && pwd)"
-# The linker exports every `no_mangle` function of the crates it links. The module's interface is these.
-case "$CRATE" in
-  prover) INTERFACE="ssq_alloc ssq_free ssq_prove ssq_check ssq_gpu ssq_prewarm" ;;
-  names | art) INTERFACE="ssq_alloc ssq_free ssq_prove ssq_call ssq_gpu" ;;
-  *) echo "no such module: $CRATE" >&2; exit 2 ;;
-esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/wallet-wasm}"
 REGISTRY="${CARGO_HOME:-$HOME/.cargo}"
 WORK="$(mktemp -d)"
@@ -35,7 +43,7 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   echo "$OUT/$1 $size bytes, $packed under Brotli"
 }
 
-module "$CRATE.wasm" wasm32-unknown-unknown "--zero-filled-memory --memory-packing" "" "" ""
+module "$STEM.wasm" wasm32-unknown-unknown "--zero-filled-memory --memory-packing" "" "$BASE_FEATURES" ""
 # `webgpu-prover/threads.ts` makes the memory, of these sizes.
-[ -z "$THREADS" ] || module "$CRATE.threads.wasm" wasm32-wasip1-threads "--enable-threads" \
-  "-C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=1073741824" "--features threads" "_initialize wasi_thread_start"
+[ -z "$THREADS" ] || module "$STEM.threads.wasm" wasm32-wasip1-threads "--enable-threads" \
+  "-C link-arg=--initial-memory=33554432 -C link-arg=--max-memory=1073741824" "$BASE_FEATURES --features threads" "_initialize wasi_thread_start"

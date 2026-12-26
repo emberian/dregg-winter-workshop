@@ -6,24 +6,24 @@ import { createSignal } from "solid-js";
 import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
-import { type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
+import { type CredentialProver, type Keeper, extension, installEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
-import { Desk } from "../wallet-ext/src/module";
+import { ClerkRpc } from "../wallet-ext/src/clerk-rpc";
+import type { Answer } from "../wallet-ext/src/module";
 import { type Found, type Look, Names } from "../wallet-ext/src/names";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
-import { inWorker } from "../wallet-ext/src/prover";
 import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
 import type { Network, Store } from "../wallet-ext/src/wallet";
 import { hex } from "../wallet-ext/src/wire";
+import { heard } from "./lens";
 import { type Chain, HOME, checker, walletBytes } from "./chain";
 import { plainly, said } from "./format";
 import { solanaWallets } from "./solana";
 import { bad, good } from "./ui";
-import { ahead, provers } from "./provers";
-import { alone, compiled } from "../webgpu-prover/run";
+import { ahead } from "./provers";
 
 /** Whether an account's address is given out only once Solana has settled a batch that has the account. Until then, SOL sent to the address is out of reach if the
  *  vault is frozen for good first (`docs/notes/solana-squared-closed-world.md`). `false` gives it out at once. */
@@ -43,7 +43,19 @@ const KEPT = "This browser has a wallet that did not open. Its key is still here
 export type Me = { address: string; publicKey: string };
 
 /** One for the page: it keeps the directory it read, and the book of whoever's wallet is open. */
-const names = new Names(async () => Desk.of(await alone(await compiled(provers.names))));
+let directory: ClerkRpc | undefined;
+const names = new Names(async () => ({ async call<T>(request: string | Record<string, unknown>, blob?: Uint8Array) {
+  if (!directory) {
+    const worker = new Worker(new URL("./cipherclerk.worker.ts", import.meta.url), { type: "module" });
+    const { port1, port2 } = new MessageChannel();
+    const rpc = new ClerkRpc(port1, async () => { throw new Error("Unknown directory callback."); });
+    worker.onerror = worker.onmessageerror = () => { rpc.close(); worker.terminate(); if (directory === rpc) directory = undefined; };
+    worker.postMessage({ directory: port2 }, [port2]);
+    directory = rpc;
+  }
+  const bytes = blob?.slice();
+  return directory.call<Answer<T>>("directory", [request, bytes], bytes ? [bytes.buffer] : []);
+} }));
 
 /** What the wallet's account is under where the ledger takes one-time keys. The wallet takes a moment to make them. */
 async function oneTimeKeyOf(wallet: SolanaSquaredWallet): Promise<string> {
@@ -83,7 +95,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
       return answer;
     },
     // A site sees no notes until the user says so in the wallet.
-    holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].notes(of)] : [],
+    holdings: async of => shows() ? [...await wallet.features["solanasquared:shielded"].syncedNotes(of)] : [],
     claims: async of => { if (!ours && !shows()) throw new Error("Show your notes on the page Swap first. Your claims are among them."); return [...await wallet.features["solanasquared:shielded"].claims(of)]; },
     oneTimeKey: () => key ??= oneTimeKeyOf(wallet).catch(e => { key = undefined; throw e; }),
     madeOneTime: async () => { const account = wallet.accounts[0]; if (account) await wallet.features["solanasquared:oneTime"].made(account); },
@@ -106,6 +118,7 @@ export function createSession(chain: Chain) {
   const solana = solanaWallets();
   /** The lists of whoever is here, on the network of a vault. */
   let listsOf: ((vault: string) => Store) | undefined;
+  let credentialProver: CredentialProver | undefined;
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
   /** Since when each exit could be paid out. */
   const payable = new Map<string, number>();
@@ -121,8 +134,8 @@ export function createSession(chain: Chain) {
 
   function installed(): SolanaSquaredWallet {
     if (!wallet) {
-      ({ wallet, keeper } = installEmbedded({ wasm: walletBytes, style: walletStyle, network: chain.network,
-        prover: inWorker(() => new Worker(new URL("./prover.worker.ts", import.meta.url), { type: "module" })) }));
+      ({ wallet, keeper, credentials: credentialProver } = installEmbedded({ wasm: walletBytes, style: walletStyle, network: chain.network,
+        worker: () => heard(new Worker(new URL("./cipherclerk.worker.ts", import.meta.url), { type: "module" })) }));
       wallet.features["standard:events"].on("change", ({ accounts }) => { if (!accounts?.length) left(); });
     }
     return wallet;
@@ -141,14 +154,19 @@ export function createSession(chain: Chain) {
     const pinned = w.features["solanasquared:verifyZodaLight"].network(), of = { address: account.address, publicKey: hex(new Uint8Array(account.publicKey)) };
     setElsewhere(pinned?.vault === network.vault ? undefined : pinned?.name ?? "no network");
     // The wallet in this page has a key for them. An extension keeps its own list of what it did, and this page's are apart from it, under a key of this browser.
-    const key = await (keeper ? keeper.storeKey() : browserKey()), still = () => me()?.address === of.address;
-    const lists = listsOf = (vault: string) => listsAt(placeOf(vault, of.address) + (keeper ? "" : "beside/"), key, still);
+    const local = keeper, key = local ? undefined : await browserKey(), still = () => me()?.address === of.address;
+    const lists = listsOf = (vault: string) => local ? local.pageLists(placeOf(vault, of.address), still) : listsAt(placeOf(vault, of.address) + "beside/", key!, still);
     ledger = elsewhere() ? undefined : new Ledger(party(w, await checker(), network, of, showing, keeper !== undefined, setHanded, lists(network.vault)), names);
     setMe(of);
     // Whoever is here on a network with private notes may soon wait for a proof about one.
-    if (keeper && network.notes) ahead("spends");
+    if (keeper && network.notes) ahead(keeper.warmSpend);
     // Reading them seals what an older page left in the clear, on every network of this site.
-    if (keeper) for (const k of Object.keys(localStorage)) { const m = LISTS.exec(k); if (m?.[2] === of.address && !k.slice(m[0].length).includes("/")) await listsAt(m[0], key, still).get(k.slice(m[0].length)); }
+    if (local) for (const k of Object.keys(localStorage)) {
+      const m = LISTS.exec(k);
+      if (m?.[2] !== of.address) continue;
+      const name = k.slice(m[0].length);
+      if (["activity", "letters", "link", "names", "people", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
+    }
     // The names that this user saved are read before anybody is looked up.
     if (ledger && network.oneTime) void ledger.people().catch(e => setTrouble(said(e)));
     await refresh();
@@ -173,7 +191,7 @@ export function createSession(chain: Chain) {
     if (typeof from === "string" && !waits() && await keeper.exists() && (from === "new" || trouble())) {
       try { if (await connect()) return; } catch (e) { throw new Error(KEPT + said(e)); }
     }
-    if (from === "solana") await keeper.keep(await solana.seed(chain.network()!.vault));
+    if (from === "solana") await keeper.fromSolana(await solana.openingSignature(chain.network()!.vault));
     else if (from === "passkey") await keeper.passkey(await keeper.ofPasskey() ? "here" : "new");
     else if (from === "my passkey") await keeper.passkey("mine");
     else if (from === "new") await keeper.keep();
@@ -290,7 +308,20 @@ export function createSession(chain: Chain) {
   // --- Credentials ---
 
   const feature = () => { const w = wallet, account = w?.accounts[0]; if (!w || !account || !ledger) throw new Error("Open a wallet first."); return { account, f: w.features["solanasquared:credentials"] }; };
+  const localKeeper = (): Keeper => {
+    if (!keeper) throw new Error("Open the embedded wallet to use its custody worker.");
+    return keeper;
+  };
   const credentials = {
+    presentScoped: (...args: Parameters<Keeper["presentScoped"]>) => { installed(); return credentialProver!.presentScoped(...args); },
+    presentTrade: (...args: Parameters<Keeper["presentTrade"]>) => { installed(); return credentialProver!.presentTrade(...args); },
+    dcapiBegin: (...args: Parameters<Keeper["dcapiBegin"]>) => { installed(); return credentialProver!.dcapiBegin(...args); },
+    dcapiPresent: (...args: Parameters<Keeper["dcapiPresent"]>) => { installed(); return credentialProver!.dcapiPresent(...args); },
+    dcapiCancel: (...args: Parameters<Keeper["dcapiCancel"]>) => { installed(); return credentialProver!.dcapiCancel(...args); },
+    dcapiInspect: (...args: Parameters<Keeper["dcapiInspect"]>) => { installed(); return credentialProver!.dcapiInspect(...args); },
+    enrollAuthority: () => localKeeper().enrollAuthority(),
+    approveTurn: (...args: Parameters<Keeper["approveTurn"]>) => localKeeper().approveTurn(...args),
+    delegate: (...args: Parameters<Keeper["delegate"]>) => localKeeper().delegate(...args),
     /** Those that the wallet has, without what is in them. */
     list: async (): Promise<readonly CredentialSummary[]> => { const { account, f } = feature(); return f.list(account); },
     /** What is in them, where this page is the wallet. The extension shows it in its own window alone. */

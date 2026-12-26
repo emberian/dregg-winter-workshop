@@ -48,7 +48,7 @@ const dapp = `import { getWallets } from "@wallet-standard/core";
       case "disclose": return await f["solanasquared:disclose"].disclose(x);
     } } catch (e) { return { error: e.message }; }
   };`;
-const files = { "/dapp.js": [await bundle(dapp), "text/javascript"], "/style.css": [await readFile(here + "style.css"), "text/css"], "/wallet.wasm": [await readFile(extension + "/wallet.wasm"), "application/wasm"], "/prover.wasm": [await readFile(extension + "/prover.wasm"), "application/wasm"],
+const files = { "/cipherclerk.js": [await readFile(extension + "/cipherclerk.js"), "text/javascript"], "/dapp.js": [await bundle(dapp), "text/javascript"], "/style.css": [await readFile(here + "style.css"), "text/css"], "/wallet.wasm": [await readFile(extension + "/wallet.wasm"), "application/wasm"], "/prover.wasm": [await readFile(extension + "/prover.wasm"), "application/wasm"],
   "/embedded.js": [await bundle(`import { installEmbedded } from "./src/embedded.ts";
     window.ready = fetch("/style.css").then(r => r.text()).then(style => { window.keeper = installEmbedded({ wasm: "/wallet.wasm", prover: "/prover.wasm", style }).keeper; }); ` + dapp), "text/javascript"] };
 const server = createServer((q, s) => {
@@ -72,7 +72,18 @@ const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG", RECENT = base58(f
   s.setHeader("content-type", "application/json").end(JSON.stringify(result === undefined ? { error: { code: -32601, message: "not played" } } : { jsonrpc: "2.0", id: 1, result }));
 });
 await new Promise(r => rpc.listen(0, "127.0.0.1", r));
-const network = { name: "Test instance", rpc: "http://127.0.0.1:" + rpc.address().port, sequencer: "http://127.0.0.1:9000", bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
+/** The network's node, as far as an order needs it: it keeps what it is handed, and answers that the order waits. */
+const handed = [], keeper = createServer(async (q, s) => {
+  s.setHeader("access-control-allow-origin", "*").setHeader("access-control-allow-headers", "content-type");
+  if (q.method === "OPTIONS") return s.end();
+  let body = ""; for await (const x of q) body += x;
+  if (q.url !== "/swap") { s.statusCode = 404; return s.end(JSON.stringify({ error: "not played" })); }
+  handed.push(JSON.parse(body));
+  s.setHeader("content-type", "application/json").end(JSON.stringify({ waits: true, until: "99", met: false }));
+});
+await new Promise(r => keeper.listen(0, "127.0.0.1", r));
+const flow = { ...JSON.parse(await readFile(here + "fixtures/flow.json", "utf8")), keeper: "sequencer" };
+const network = { name: "Test instance", flow, rpc: "http://127.0.0.1:" + rpc.address().port, sequencer: "http://127.0.0.1:" + keeper.address().port, bridge: fill(32, 97), vault, chain: fill(50, 11), instance: fill(32, 10), anchor: light.anchor };
 /** One instruction, from a wallet that pays for it: `accounts` index [payer, 7…, vault, program]. */
 function transaction(payer, program, data, accounts) {
   const n = data.length / 2, len = n < 128 ? [n] : [n & 127 | 128, n >> 7];
@@ -168,7 +179,7 @@ try {
   assert.match(said.at(-1), /3 of 4 sign, in epoch 0/);
   await answering(() => setNetwork({ ...network, sequencer: "https://evil.example/" }), press("Keep the old one"));
   await toolbar.getByText("Not changed.").waitFor();
-  assert(said.at(-1).includes("http://127.0.0.1:9000") && said.at(-1).includes("https://evil.example") && !said.at(-1).includes(network.rpc), "old and new, of what changes");
+  assert(said.at(-1).includes(network.sequencer) && said.at(-1).includes("https://evil.example") && !said.at(-1).includes(network.rpc), "old and new, of what changes");
   await setNetwork({ ...network, vault: fill(32, 1) });
   await toolbar.getByText("of another vault").waitFor();
 
@@ -355,13 +366,15 @@ try {
   let approved;
   const proved = await answering(() => ask(other, "swap", swap), press("Allow"), async w => { await press("Approve")(w); approved = performance.now(); });
   const swapTook = performance.now() - approved;
-  for (const says of [/Gives\s+2\.5 SOL/, /For at least\s+400 base units of asset 7/, /Paid to\s+a new address of this wallet/, /a note of 3 SOL; 0\.5 SOL comes back/, /until slot 99/]) assert.match(said.at(-1), says);
-  // The statement in the proof's head is of the approved terms: the tree's root, the note's nullifier, and the intent note, made here again.
+  for (const says of [/Gives at most\s+2\.5 SOL/, /For at least\s+400 base units of asset 7/, /Paid to\s+a new address of this wallet/, /a note of 3 SOL; 0\.5 SOL comes back/, /until slot 99/]) assert.match(said.at(-1), says);
+  // The keeper that the wallet has pinned gets the order, and the page only the proof of its spend and which nullifier it has.
   assert.equal(proved.error, undefined);
-  const part = i => proved.spend.slice(64 * i, 64 * i + 64), o = proved.offer, padded = n => le(n) + fill(24, 0);
-  const tag = one("DRGSWAP/1", o.owner, le(o.least), o.saltOut, padded(7));
-  assert.equal(part(3), hex(one("DRGPN5\x01", padded(0), le(o.amount), o.owner, hex(tag), o.saltIn)), "the intent note has the terms that were shown");
-  assert.deepEqual([o.sell, o.amount, o.least, part(0), part(1), part(4)], [false, "2500000000", "400", proved.root, proved.nullifier, proved.change.commitment]);
+  const part = i => proved.spend.slice(64 * i, 64 * i + 64), order = handed.at(-1);
+  assert.deepEqual([handed.length, order.spend, order.until, order.venueId, proved.settled], [1, proved.spend, "99", of.pool.slice(0, 64), { waits: true, until: "99", met: false }]);
+  // The spend makes the escrow that the ciphertext and the payout's record name, and the change.
+  assert.deepEqual([part(1), part(3), part(4)], [proved.nullifier, order.payout.commitment, order.change.commitment]);
+  assert(order.flowCiphertext.includes(part(3)) && order.keeperCap.length > 0);
+  for (const kept of [order.keeperCap, order.flowCiphertext, order.payout.ciphertext]) assert(!JSON.stringify(proved).includes(kept), "the page is not told the order");
   assert(!JSON.stringify(proved).includes(mineNotes[1].commitment), "which note it was, the page is not told");
   assert.match((await answering(() => ask(other, "swap", swap), press("Decline"))).error, /declined/);
   // What the wallet cannot make sense of is refused with no way to approve, and nothing is proved.
@@ -384,7 +397,7 @@ try {
     const { address } = call({ address: { nonce: "1" } }), record = call({ pay: { address, note: { asset: "0", amount: "3000000000" }, random: "08".repeat(32) } });
     const started = performance.now(), module = await WebAssembly.compile(await bytes("prover.wasm")), compiled = performance.now() - started, out = {};
     for (const profile of ["everyday80", "standard128"]) {
-      const times = [], request = { shieldedSwap: { of: { ...of, profile, leaves: [record.commitment], records: [record] }, sell: false, amount: "1", least: "1", until: "9" } }, pins = { instance };
+      const times = [], request = { shieldedExit: { of: { ...of, profile, leaves: [record.commitment], records: [record] }, to: "05".repeat(32), lamports: "1", fee: "0" } }, pins = { instance };
       let size = 0;
       for (let i = 0; i < 6; i++) {
         const { shown } = call({ review: { request, pins } });

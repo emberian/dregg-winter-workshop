@@ -3,8 +3,8 @@
 // text: no string from a page or from storage is ever markup.
 import type { Review } from "./core.ts";
 import type { Kind, Method } from "./gate.ts";
-import { askPasskey, findPasskey, makePasskey, support } from "./passkey.ts";
-import { MIN_PASSPHRASE, type Passkey, type Sealed, backupOf } from "./vault.ts";
+import { askPasskey, findPasskey, makePasskey, support, type CheckedPasskey } from "./passkey.ts";
+import { MIN_PASSPHRASE, type Sealed, backupOf } from "./vault.ts";
 import type { Choice, Disclosable } from "./wallet.ts";
 import { hex } from "./wire.ts";
 
@@ -31,7 +31,7 @@ const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** How a window talks to the wallet behind it. */
-export type Line = { attempt(x: unknown): Promise<unknown>; decide(answer: unknown): Promise<void> };
+export type Line = { binary?: boolean; attempt(x: unknown): Promise<unknown>; decide(answer: unknown): Promise<void> };
 
 const effects = (r: Review) => r.effects.length === 0 ? "" : el("dl", "effects", ...r.effects.flatMap(e => [el("dt", e.level, e.label), el("dd", e.level, e.text)]));
 const site = (origin: string) => el("p", "site", origin);
@@ -70,8 +70,11 @@ function permission(root: HTMLElement, d: { origin: string; method: Method }, li
     el("div", "row", button("Decline", "", () => line.decide(false)), button("Allow", "primary", () => line.decide(true))));
 }
 
-export async function prfOf(passkey: Sealed["passkey"] | null | undefined): Promise<string | undefined> {
-  return passkey ? hex(await askPasskey(passkey)) : undefined;
+export async function prfOf(passkey: Sealed["passkey"] | null | undefined, binary = false): Promise<{ prf?: string | Uint8Array; auth?: string | Uint8Array }> {
+  if (!passkey) return {};
+  const p = await askPasskey(passkey);
+  if (binary) return { prf: p.prf, auth: p.auth };
+  try { return { prf: hex(p.prf), auth: hex(p.auth) }; } finally { p.prf.fill(0); }
 }
 
 function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passkey"] | null; alone?: boolean }, line: Line) {
@@ -81,14 +84,14 @@ function unlock(root: HTMLElement, d: { origin?: string; passkey?: Sealed["passk
     root.replaceChildren(el("h1", "", "Open the wallet"), ...(d.origin ? [site(d.origin)] : []), el("p", "", "Your passkey makes its keys again. They leave memory when the wallet locks."), problem,
       el("div", "row", button("Not now", "", () => line.decide(null)), button("Use your passkey", "primary", async () => {
         problem.textContent = "";
-        try { await line.attempt({ prf: await prfOf(d.passkey) }); await line.decide(true); } catch (e) { problem.textContent = said(e); }
+        try { await line.attempt({ ...await prfOf(d.passkey, line.binary) }); await line.decide(true); } catch (e) { problem.textContent = said(e); }
       })));
     return;
   }
   const [label, passphrase] = field("Passphrase", "password", "passphrase"), problem = el("p", "danger");
   const go = async () => {
     problem.textContent = "";
-    try { await line.attempt({ passphrase: passphrase.value, prf: await prfOf(d.passkey) }); await line.decide(true); }
+    try { await line.attempt({ passphrase: passphrase.value, ...await prfOf(d.passkey, line.binary) }); await line.decide(true); }
     catch (e) { problem.textContent = said(e); passphrase.select(); }
   };
   passphrase.addEventListener("keydown", e => { if (e.isTrusted && e.key === "Enter") void go(); });
@@ -168,7 +171,7 @@ export function draw(root: HTMLElement, kind: Kind, details: unknown, line: Line
 
 export type NewVault = { backup: string; passphrase: string; passkey?: { id: number[]; salt: number[]; prf: number[] } };
 /** A wallet that a passkey alone opens, for a first run without a code and a passphrase. `salt` is what this page's passkeys are asked with. */
-export type ByPasskey = { salt(): Promise<Uint8Array>; create(p: Passkey): Promise<unknown> };
+export type ByPasskey = { salt(): Promise<Uint8Array>; create(p: CheckedPasskey): Promise<unknown> };
 /** The first run: a recovery code, written down and typed back in part, and a passphrase. Or a code from before. Or a passkey, and none of these. */
 export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<unknown>, by: ByPasskey): Promise<void> {
   const seed = crypto.getRandomValues(new Uint8Array(32)), made = await backupOf(seed);
@@ -194,7 +197,7 @@ export async function setup(root: HTMLElement, create: (v: NewVault) => Promise<
     other.textContent = restoring ? "Make a new wallet" : "I have a recovery code";
     code.value = "";
   });
-  const trouble = el("p", "danger"), passkey = (how: (salt: Uint8Array) => Promise<Passkey>) => async () => {
+  const trouble = el("p", "danger"), passkey = (how: (salt: Uint8Array) => Promise<CheckedPasskey>) => async () => {
     trouble.textContent = "";
     try { await by.create(await how(await by.salt())); } catch (e) { trouble.textContent = said(e); }
   };

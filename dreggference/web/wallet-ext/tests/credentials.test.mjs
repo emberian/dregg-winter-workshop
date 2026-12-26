@@ -24,7 +24,7 @@ function played({ own = false, refused = null } = {}) {
     if (r.hold) return "held by " + r.hold.blind.length / 2;
     if (r.standing) return { era: "40", among: 1 };
     if (r.review) return { title: "", effects: [], shown: "digest", refused };
-    if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
+    if (r.authorize) { job = new Uint8Array([1]); return r.authorize.request.submitFlowOrder ? { venueId: VENUE, flowCiphertext: "feed", keeperCap: "private-opening", until: "99", nullifier: "n" } : r.authorize.request.present ? { tag: "t", scope: "s", subject: "u" } : { nullifier: "n" }; }
     throw new Error("not played: " + JSON.stringify(r));
   } };
   const ask = async (kind, details) => { seen.asks.push([kind, details]); return kind === "permission" ? true : details.review.refused === null ? "digest" : undefined; };
@@ -93,12 +93,12 @@ test("a site has a credential kept and shown, and never reads it", async () => {
   // A site gives no credential of its own, and cannot reach a presentation around its own permission.
   await assert.rejects(wallet.serve(site, { method: "sign", account: "me", request: { present: { policy: policyOf(ISSUER, asked), act } } }), /Not a request/);
   await assert.rejects(wallet.serve(site, { method: "present", policy: { ...policyOf(ISSUER, asked), issuer: "cd".repeat(1312) }, act }), /no credential of the issuer/);
-  // A swap at a venue: the site names the policy, and the wallet adds the credential and the sets it asked the node for.
-  const swap = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedSwap: { gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
-  assert.deepEqual([swap.spend, swap.admission], ["0909", "07"]);
-  const { gate } = seen.calls.findLast(c => c.authorize).authorize.request.shieldedSwap;
+  // A note taken back at a venue: the site names the policy, and the wallet adds the credential and the sets it asked the node for.
+  const taken = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedRenew: { gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
+  assert.deepEqual([taken.spend, taken.admission], ["0909", "07"]);
+  const { gate } = seen.calls.findLast(c => c.authorize).authorize.request.shieldedRenew;
   assert.deepEqual([gate.credential.attrs, gate.sets], [attrs, { depth: 6, clean: [["1", "02"]], bad: ["3"] }]);
-  const plain = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedSwap: {} } });
+  const plain = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedRenew: {} } });
   assert.deepEqual([plain.spend.length, "admission" in plain], [22, false]);
 });
 
@@ -124,4 +124,30 @@ test("a reader takes a disclosure for its own question alone, with every proof c
   await assert.rejects(verifyDisclosure(core, prove, d, { ...expected, cleanRoot: "00" }, 99_000), /cleanRoot/);
   await assert.rejects(verifyDisclosure(core, prove, d, expected, 101_000), /no longer good/);
   await assert.rejects(verifyDisclosure(core, async () => { throw new Error("does not verify"); }, d, expected, 99_000), /does not verify/);
+});
+
+test("a lost flow receipt retries only the approved packet at the pinned keeper", async () => {
+  const { wallet, kept, seen } = played();
+  const keeper = network.sequencer;
+  kept.set("network", { ...network, flow: { epochKey: "464c4f574b45593100", keeper, base: "1", step: "1", size: "1" } });
+  await wallet.create(await backupOf(new Uint8Array(32)), "correct horse battery");
+  const submissions = [];
+  globalThis.fetch = async (url, options) => {
+    assert.equal(new URL(url).origin, keeper);
+    if (new URL(url).pathname === "/state") return Response.json({ ok: { of: null, window: [], slot: "1" } });
+    submissions.push(options.body);
+    if (submissions.length === 1) throw new Error("lost acknowledgement");
+    return Response.json({ ok: { waits: true } });
+  };
+  const request = { submitFlowOrder: { sell: false, amount: "9", least: "1", until: "99" } };
+  const first = await wallet.approve(request);
+  assert.equal(first.settled.unanswered, true);
+  assert(!JSON.stringify(first).includes("private-opening"));
+  const entry = [...kept].find(([k]) => k.startsWith("pending-flow/"));
+  assert(entry && !JSON.stringify(entry[1]).includes("private-opening"));
+  const second = await wallet.approve({ submitFlowOrder: { ...request.submitFlowOrder, until: "101" } });
+  assert.equal(second.settled.waits, true);
+  assert.equal(seen.jobs, 1);
+  assert.equal(submissions.length, 2);
+  assert.equal(submissions[1], submissions[0]);
 });

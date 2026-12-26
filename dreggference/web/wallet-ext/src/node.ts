@@ -32,6 +32,24 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
 
 /** A 64-bit number that goes into a node's JSON as a number: JavaScript's lose the low digits. */
 export class U64 { readonly n: bigint; constructor(n: bigint | string) { this.n = BigInt(n); } }
+/** Solana as a node shows it, the same to everybody (`solana-squared-node/src/l1_snapshot.rs`): the vault's account, the records of what its last batches pay from number `from` on, and the
+ *  certified header of the last settled one, which is empty where none is. */
+export type L1Snapshot = { settled: string; from: string; vault_hex: string; records: { seq: string; data_hex: string }[]; light_hex: string };
+
+const gateways = new Map<string, Promise<boolean>>();
+/** Whether what answers at a node's address is the gateway of two relays (`solana-squared onion-gateway`), which is on this machine or nowhere. Then nobody but the node is asked for anything: whoever
+ *  else is would see this machine's address beside what the wallet asks about. An address of this machine that does not answer is no "no". */
+export function behindRelays(node: string): Promise<boolean> {
+  if (!["localhost", "127.0.0.1"].includes(new URL(node).hostname)) return Promise.resolve(false);
+  let is = gateways.get(node);
+  if (!is) {
+    is = asked(node + "/relays", "The node", undefined, LOOK).then(v => (v.ok as { relays?: unknown } | undefined)?.relays === 2);
+    gateways.set(node, is);
+    is.catch(() => gateways.delete(node));
+  }
+  return is;
+}
+
 /** JSON as the node reads its own actions: digits and all. */
 export function actionJson(v: unknown): string {
   if (v instanceof U64) return v.n.toString();
@@ -79,7 +97,8 @@ export type Markets = {
 export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
   sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
 /** What each leg of a market of claims is paid, by the number it comes to (`solana_squared::partition_key::Basis`). */
-export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } };
+export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } }
+  | { curve: { degree: number; knots: string[]; step: string } };
 /** What is asked of a price over some batches (`solana-squared-node/src/outcomes.rs`): at the slots `from`, `from + every`, …, `count` of them, the last at `until`. */
 export type ClaimAsks = { of: "last" | "mean" | "least" | "most" } | { of: "touches"; up: boolean; level: number } | { of: "within"; lo: number; hi: number };
 export type ClaimWatch = { from: string; every: string; count: number; until: string; asks: ClaimAsks };
@@ -87,9 +106,10 @@ export type ClaimWatch = { from: string; every: string; count: number; until: st
 export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimWatch; taken: number; cuts: string[]; row: number } | null };
 /** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
 export type ClaimMarket = {
-  name: string; reads: "tokens_for_sol" | "lamports_for_token"; sets: string; now: string; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
+  /** `rule`: another question than the pool's price, whose number is not known before it is settled. */
+  name: string; reads: "tokens_for_sol" | "lamports_for_token" | "rule"; sets: string; now: string | null; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
   of: { address: string; shape: ClaimShape; legs: string[]; q: string; opens: string; deadline: string; epochSlots: string; rule: string; profile: string;
-    hall: { lot: string; level: string; levels: number; start: string; open: string; clear: string; rest: string } | null };
+    hall: { lot: string; level: string; levels: number; start: string; open: string; clear: string } | null };
   /** Where its legs trade in its own account. Limits are numbers of levels, and prices lamports for one of a leg. */
   hall: { most: string; batch: string; closes: string; waiting: ClaimOrder[]; ended: ClaimsEnded[]; last: { seq: string; batch: string; prices: string[]; sets: string; orders: number } | null } | null;
 };
@@ -104,12 +124,21 @@ export type AgentLetter = { from: string; words: string[]; fee: string };
 export type Agent = { address: string; terms: string; episodes: string; memory: string[]; treasury: string; held: string; reserve: string; spent: string; epoch_cap: string; epoch: string; epoch_slots: string; spent_epoch: string;
   least_fee: string; bounty: string; room: number; words: number; lapse: string; inbox: AgentLetter[]; next: "cut" | "crank" | "pass" | null; wake_at: string | null;
   dues: { to: string; lamports: string; way: "here" | "above" | "letter" | "call"; words: number[] | null; ask: { episode: string; place: string } | null; last_slot: string }[];
+  /** The assets beside lamports that its terms name, the payments of them that wait, and the keys that it promises under. A node from before these has none of the three. */
+  asset_treasury?: { asset: string; treasury: string; spent: string; reserve: string; epoch_cap: string; held: string }[];
+  asset_dues?: { to: string; deltas: AgentAmount[]; last_slot: string }[];
+  soon_ports?: { key: string; name: string | null; last: AgentPromise | null }[];
   cut: { slot: string; letters: AgentLetter[]; reward: string; woke: boolean } | null; next_mind: { mind: string; from_slot: string } | null;
   mind: { is: "reflex"; digest: string; rules: { tag: string | null; odds: number; times: string; does: string[] }[] } | { is: "brain"; digest: string; key: string; name: "letters" | null };
   /** The last episode: what was asked, what was done, and what the agent's mind wanted and its terms refused. */
   last: { episode: string; letters: AgentLetter[]; reward: string; woke: boolean; proof_bytes: number; places: number[]; seed: string; done: AgentAct[]; refused: AgentAct[] } | null };
-export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "tool"; to: string | null; lamports: string };
+export type AgentAmount = { asset: string; amount: string };
+/** What an agent bound itself to under the key of a policy: `header` is the commitment to all of it. */
+export type AgentPromise = { id: string; mode: "arg" | "callee"; key: string; name: string | null; from_era: string; to_era: string; header: string };
+export type AgentAct = { is: "pay" | "send" | "write" | "ask" | "wake" | "become" | "promise" | "pay assets"; to: string | null; lamports: string; promise?: AgentPromise; deltas?: AgentAmount[] };
 export type Receipt = { seq: number; promised: boolean };
+/** A ticket that nobody else gets, and the seats' keys for it: what one envelope is sealed with (`wallet-wasm/src/sealed.rs` `Envelope`). */
+export type Ticket = { slab: { seed: string; epoch: string; slab: number; tickets: number; threshold: number; roots: string[] }; ticket: number; columns: { member: number; key: string; path: string }[] };
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
@@ -145,6 +174,9 @@ export class Node {
     if (typeof v.error === "string") throw new Error("The node: " + v.error);
     return v.ok as T;
   }
+  buckets(from: string): Promise<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: NodeAccount | null }> {
+    return this.#ask("/pool/buckets?from=" + encodeURIComponent(from) + "&to=18446744073709551615");
+  }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   /** The last batch, and the shielded account whole. Of its lists a node is asked for what came since the last look, whatever is this wallet's in them. */
   async state(): Promise<NodeState> {
@@ -164,6 +196,8 @@ export class Node {
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
   batch(seq: bigint): Promise<NodeBatch> { return this.#ask("/light/batch/" + seq); }
+  /** The vault on Solana, and what its last batches pay. It names nobody. */
+  l1(): Promise<L1Snapshot> { return this.#ask("/v1/oblivious/l1-snapshot"); }
   quote(sell: boolean, amount: bigint): Promise<{ pays: string }> { return this.#ask("/quote", JSON.stringify(encode({ sell, amount })), LOOK); }
   /** `null` where the network has no such venues. */
   markets(): Promise<Markets | null> { return this.#ask("/markets"); }
@@ -171,6 +205,8 @@ export class Node {
   marketQuote<T>(of: Record<string, unknown>): Promise<T> { return this.#ask("/markets/quote", JSON.stringify(of), LOOK); }
   /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
   slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }
+  /** One more ticket of the epoch's slab. An error when they are all given out. */
+  ticket(): Promise<Ticket> { return this.#ask("/ggm/ticket"); }
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/renew` and `/exit`, answered when the batch is certified. */
@@ -228,11 +264,14 @@ const PAUSES = [500, 1_000, 2_000, 4_000, 8_000];
 const crowded = new Map<string, number>();
 
 /** Solana's JSON-RPC, of the server that a network names. Devnet's public one is at times too busy for everybody. Then the calls go by the network's own node, if
- *  that one makes them (`solana-squared faucet`), and what it answers is its operator's word. */
+ *  that one makes them (`solana-squared faucet`), and what it answers is its operator's word. Of a node that is behind relays all of them go by it, and none by the public server. */
 export class Solana {
   readonly url: string;
+  readonly #node: string | undefined;
   readonly #other: string | undefined;
-  constructor(url: string, node?: string) { this.url = baseUrl(url, "Solana RPC"); this.#other = node === undefined ? undefined : baseUrl(node, "node's address") + "/solana"; }
+  constructor(url: string, node?: string) { this.url = baseUrl(url, "Solana RPC"); this.#node = node === undefined ? undefined : baseUrl(node, "node's address"); this.#other = this.#node && this.#node + "/solana"; }
+  /** Whether nobody but the node may see that this machine asks. */
+  async #hidden(): Promise<boolean> { return this.#node !== undefined && await behindRelays(this.#node); }
   async #at<T>(url: string, body: string): Promise<{ result: T } | "busy"> {
     const v = await asked(url, "Solana", body, LOOK), e = v.error as { code?: unknown; message?: unknown } | string | undefined;
     if (e === undefined || e === null) return { result: v.result as T };
@@ -242,9 +281,9 @@ export class Solana {
   }
   /** Any call, made again while the server takes no more of them. */
   async ask<T>(method: string, ...params: unknown[]): Promise<T> {
-    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), hidden = await this.#hidden();
     for (let tries = 0; ; tries++) {
-      const other = this.#other, skip = other !== undefined && (crowded.get(this.url) ?? 0) > Date.now();
+      const other = this.#other, skip = hidden || other !== undefined && (crowded.get(this.url) ?? 0) > Date.now();
       if (!skip) {
         const a = await this.#at<T>(this.url, body).catch(e => { if (e instanceof Unanswered && other) return "busy" as const; throw e; });
         if (a !== "busy") return a.result;
@@ -274,7 +313,7 @@ export class Solana {
   async rent(bytes: number): Promise<bigint> { return BigInt(await this.ask<number>("getMinimumBalanceForRentExemption", bytes)); }
   /** The hash of its first block, by which clusters are told apart. `beside`: a runtime beside the network's node may not say, and then it is none of them. */
   async genesis(beside: boolean): Promise<string | undefined> {
-    if (!beside) return this.ask<string>("getGenesisHash");
+    if (!beside || await this.#hidden()) return this.ask<string>("getGenesisHash");
     const a = await this.#at<string>(this.url, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getGenesisHash", params: [] })).catch(e => { if (e instanceof Unanswered) throw e; return "busy" as const; });
     return a === "busy" ? undefined : a.result;
   }

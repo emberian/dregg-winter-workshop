@@ -18,12 +18,16 @@ that others write to are the ones of `panzk_passkey::prf_custody`; the ledger's 
   Ed25519 key, as Solana has them, and pays fees there.
 * The one-time keys are of the vault as well. A passkey opens the same wallet where nobody has kept count of what was signed, and a new vault begins at the first key again.
 * The salt is of the site's name, so a wallet that the extension made and one that a site made are two, also with one passkey manager.
-* An authenticator without `prf` is refused, and its new passkey is reported to the browser as unknown so that it is not offered again.
+* Seed derivation requires PRF support. An ES256 authenticator can separately enroll as a step-up or recovery authority through `Keeper.enrollAuthority()`. The returned commitment identifies the enrolled key. `approveTurn` accepts the commitment and a WalletAuthority turn digest. `delegate` accepts the commitment and public channel terms and returns a verified DRGDEL02 bundle.
+* The embedded wallet accepts a standard credential trade through `Keeper.presentTrade(body, signHolder)`. The worker creates the holder challenge and returns admission bytes after verification. For zero scope the credential pseudonym stays in the witness. A policy that requires checking a list of revoked pseudonyms refuses these private presentations. Recipients of scoped Dovetail showings can recognize the same issuer signature across scopes.
+
+* `Keeper.presentScoped` accepts credentials for a nonzero scope, including Dovetail ML-DSA-65. The current SVP2 wire contains part of the issuer signature that repeats when the same credential is shown. The anonymous trade API refuses that format.
+
+A flow order requires a network with an explicitly configured public `flow_epoch_key_hex`. The wallet shows the funded lots, expiry, payout owner and settlement keeper before submission. Only that keeper receives the escrow opening. The batch carries the ciphertext, and the recipient opens the cleared amounts from its published payment records.
 
 A shielded note is spent by a proof, and the wallet makes it on the device. The page shows it the whole shielded account; `spend.rs` finds
 the wallet's notes, takes the least that is enough, and says what is given, the limit, who is paid and what comes back. When the user
-approves, `prover.wasm` is loaded, proves the spend with the engine's own prover (`panzk_zkvm::solana_squared::shielded_spend`), checks it
-as a receiver does, and is dropped with its memory. The page gets the proof and the offer's terms. No key, salt or
+approves, the custody worker proves the spend with the engine's prover (`panzk_zkvm::solana_squared::shielded_spend`) and checks it as a receiver does. The app can reuse that worker and its proving session until lock. The page gets the proof and the offer's terms. No key, salt or
 amount of the spent note is in them; a site that the user lets see the wallet's notes sees which one becomes spent.
 
 An account on a network whose proof checks signatures is under one-time keys. Those of any wallet are of the vault, and so are those that a payment link's seed opens: none signs in two networks. Each signs
@@ -54,6 +58,10 @@ withdrawals, claims on Solana, and where an account that crosses is. Each of the
 A node is not believed. The module checks the last header by the pinned committee and a sample of its data, opens accounts under that
 header, and takes a batch's exits only under the header's root. The list of notes is the node's word: a note it makes up cannot be spent,
 and one it keeps back is missing.
+
+The wallet requests complete nullifier epochs for the pool. It retains certified closed buckets in IndexedDB, indexed by network anchor and pool account. After a worker restart it downloads from the last open epoch and checks the saved prefix and the new suffix together against the certified account before showing which notes have been spent.
+
+The flow worker checks the order's five-NTT encryption relation locally. The Pool5Spend proof binds the funded escrow, venue, ciphertext and expiry. The keeper receives the settlement opening after wallet approval.
 
 To hide from the node who asks, and from relays what is asked, run `solana-squared onion-gateway --route route.toml` and give the wallet the gateway's
 address. The wallet's calls to Solana's RPC do not go that way.
@@ -127,5 +135,4 @@ from `pqtr-sched`.
 * The issuer knows every attribute it enrolled, and gets a hash of the blinding factor. Neither it nor a venue can tell which credential a tag is of.
 * The wallet shows the newest credential it has of the issuer that a venue names. It does not choose between two.
 * `verifyZodaLight` shows who signed a header, and that whoever made the batch had data under it. The places it looks at follow from the header, so it does not show that anybody else can get the data. That the batch was right is the committee's word.
-* A page that embeds the wallet shares memory with the open keys. So the wallet there has no dialogs of its own: what the user pressed in the page is the
-  answer. It has no passphrase either. The browser keeps its seed, and whoever uses the browser's profile uses the wallet.
+* In the embedded wallet, a dedicated worker holds the open wallet. The page hosts the dialogs, asks the authenticator for assertions and can request an explicit backup. The browser encrypts a seed under a non-extractable IndexedDB key. The embedding origin controls both the UI and access to that keystore.

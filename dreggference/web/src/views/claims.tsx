@@ -3,6 +3,8 @@
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
 import { TOKEN, TOKEN_PLACES, count, decimal, sol, some, token, units } from "../format";
+import { recordQuoteMs } from "../lens";
+import { quoteCombinatorialHallLocal } from "../quoting";
 import type { Session } from "../session";
 import type { ClaimsToOpen } from "../../wallet-ext/src/ledger";
 import type { Claim } from "../../wallet-ext/src/wallet";
@@ -10,7 +12,7 @@ import { type ClaimMarket, type ClaimOrder, type ClaimWatch, type ClaimsEnded, t
 import { Choice, Facts, Field, Go, Panel, Rows, bad, doing, good } from "../ui";
 import { Activity } from "./cash";
 
-const number = (m: ClaimMarket, n: string | bigint) => m.reads === "tokens_for_sol" ? `${token(n)} for one SOL` : `${sol(n)} for one ${TOKEN}`;
+const number = (m: ClaimMarket, n: string | bigint) => m.reads === "rule" ? count(BigInt(n)) : m.reads === "tokens_for_sol" ? `${token(n)} for one SOL` : `${sol(n)} for one ${TOKEN}`;
 /** What kind of market it is, in a sentence. */
 const about = (m: ClaimMarket) => {
   const s = m.of.shape;
@@ -23,7 +25,7 @@ const about = (m: ClaimMarket) => {
 const points = (m: ClaimMarket) => {
   if (m.watch.given) return m.of.legs.map((_, i) => BigInt(i));
   if (m.watch.asks.of === "touches") return [0n, 1n];
-  const s = m.of.shape, now = BigInt(m.now), own = "loan" in s ? [] : "tranches" in s ? s.tranches.attach.map(BigInt) : "ranges" in s ? s.ranges.cuts.map(BigInt) : [];
+  const s = m.of.shape, now = BigInt(m.now ?? 0), own = "curve" in s ? [...new Set(s.curve.knots)].map(BigInt) : "loan" in s ? [] : "tranches" in s ? s.tranches.attach.map(BigInt) : "ranges" in s ? s.ranges.cuts.map(BigInt) : [];
   const all = own.length ? [...own.map(c => c * 99n / 100n), own.at(-1)! * 101n / 100n, now] : [40n, 60n, 80n, 100n, 125n, 160n].map(p => now * p / 100n);
   return [...new Set(all.map(String))].map(BigInt).sort((a, b) => a < b ? -1 : 1);
 };
@@ -35,6 +37,7 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
   const when = w.count === 1 ? `after slot ${w.from}` : `over ${w.count} batches, ${w.every === "1" ? "one after another" : `every ${w.every} slots`}, from slot ${w.from} to ${w.until}`, a = w.asks;
   return a.of === "touches" ? `whether the price is ever at ${number(m, BigInt(a.level))} or ${a.up ? "over" : "under"} it, ${when}`
     : a.of === "within" ? `how often the price is from ${number(m, BigInt(a.lo))} to ${number(m, BigInt(a.hi))}, ${when}`
+    : m.reads === "rule" ? `what its rule reads, ${when}`
     : `${{ last: "the price", mean: "the mean price", least: "the lowest price", most: "the highest price" }[a.of]} ${when}`;
 }
 
@@ -141,8 +144,8 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
     <div class="wide">
       <Panel title={m().name} note={about(m())}>
         <Facts of={[
-          ["The number", m().reads === "tokens_for_sol" ? `${TOKEN} for one SOL in the concentrated pool` : `SOL for one ${TOKEN} in the concentrated pool`],
-          ["Now", number(m(), m().now)],
+          ["The number", m().reads === "rule" ? "what the market's rule reads in the ledger's own state" : m().reads === "tokens_for_sol" ? `${TOKEN} for one SOL in the concentrated pool` : `SOL for one ${TOKEN} in the concentrated pool`],
+          ["Now", m().now === null ? "not known before it is settled" : number(m(), m().now!)],
           ["It is", asks(m(), m().watch)],
           ...(m().watch.given ? [["If", `${asks(m(), m().watch.given!.watch)}. When not, the last leg is paid all`] as [string, string]] : []),
           ["Batches looked at", over() ? "all that it needed" : `${m().watch.taken} of ${m().watch.count}${m().watch.given ? `, and ${m().watch.given!.taken} of ${m().watch.given!.watch.count} for the condition` : ""}. This is slot ${p.slot}`],
@@ -196,9 +199,24 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal("0-0"), [lots, setLots] = createSignal("1"), [limit, setLimit] = createSignal("50"), [note, setNote] = createSignal(false);
   const basket = () => { const [a, b] = what().split("-").map(Number); return [a!, b!] as [number, number]; }, noted = () => note() && !sell();
   const many = () => { const x = units(lots(), 0); return x && x <= BigInt(hall().most) ? x : undefined; }, at = () => { const x = units(limit(), 0); return x && x < BigInt(terms().levels) ? x : undefined; };
-  // The node reads what is asked here. It is what everybody sees of the order when it is placed, and says nothing of whose it is or which note would pay.
-  const [quote] = createResource(() => { const n = many(), l = at(); return n && l && !p.over && p.chain.network() ? { address: p.of.of.address, basket: basket(), sell: sell(), limit: Number(l), lots: Number(n), when: hall().batch + "/" + hall().waiting.length } : undefined; },
-    ({ when: _, ...q }) => p.chain.node().marketQuote<{ prices: string[]; filled: string }>({ venue: "claim_hall", ...q }).catch(e => ({ error: (e as Error).message })));
+  const localClaimQuote = createMemo(() => {
+    const n = many(), l = at();
+    if (!n || !l || p.over) return undefined;
+    const resting = hall().waiting.map(w => ({
+      sell: w.sell,
+      basket: w.basket,
+      limitLamports: BigInt(w.limit) * level(),
+      lots: BigInt(w.lots),
+    }));
+    // A complete set is minted for `q`, so buyers of legs that make a set together can meet at prices that sum to `q`. This quote merges none.
+    const res = quoteCombinatorialHallLocal(
+      legs().length,
+      [...resting, { sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }],
+      { setPriceLamports: BigInt(p.of.of.q), maxSets: BigInt(hall().most), preSets: 0n },
+    );
+    recordQuoteMs(res.quoteMs);
+    return res;
+  });
   const place = doing(async () => {
     const n = many(), l = at();
     if (!n) throw new Error(`Enter a whole number from 1 to ${hall().most}.`);
@@ -209,12 +227,11 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
   const order = (o: ClaimOrder) => `${o.sell ? "Sell" : "Buy"} ${o.lots} of ${named(o.basket)}, ${o.sell ? "from" : "up to"} ${sol(BigInt(o.limit) * level())} each`;
   const mine = () => hall().ended.filter(d => d.owner === me());
   const say = () => {
-    const q = quote.latest, e = bad(q), got = good(q);
-    if (e) return e;
-    if (!got) return "Asking the hall…";
-    const [a, b] = basket(), each = got.prices.slice(a, b + 1).reduce((s, x) => s + BigInt(x), 0n);
-    return got.filled === "0" ? "With what is in the hall now, this order would get nothing."
-      : <>With what is in the hall now, {got.filled === String(many()) ? "all" : `${got.filled} of ${many()}`} would {sell() ? "sell" : "be filled"} at <b>{sol(each)}</b> each.</>;
+    const got = localClaimQuote();
+    if (!got) return "Enter how many, and your limit.";
+    const each = got.candidateBundlePriceLamports;
+    return got.candidateFilledLots === 0n ? "With what is in the hall now, this order would get nothing."
+      : <>With what is in the hall now, {got.candidateFilledLots === many() ? "all" : `${got.candidateFilledLots} of ${many()}`} would {sell() ? "sell" : "be filled"} at <b>{sol(each)}</b> each ({got.quoteMs.toFixed(3)} ms local).</>;
   };
   return <Panel title="Buy and sell legs" side={<Show when={!p.over}><small>batch {hall().batch}, closes at slot {hall().closes}</small></Show>}
     note={`All orders of a batch meet at one price a leg, and the legs' prices add up to ${sol(p.of.of.q)}. What buyers of different legs pay together makes new sets, so a leg can be bought when nobody sells it.`}>

@@ -8,6 +8,8 @@ import type { Cleared } from "../../wallet-ext/src/node";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
+import { recordQuoteMs } from "../lens";
+import { quoteConstantProductLocal } from "../quoting";
 import { Choice, Copy, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
 
 /** Lamports the network takes for a payment into notes. */
@@ -18,7 +20,7 @@ const WAYS: readonly (readonly [Way, string])[] = [["swap", "Swap"], ["limit", "
 /** Where Solana checks the proofs a public account pays into notes, and the pool takes the orders of notes alone. */
 const PROVED: typeof WAYS = [["swap", "Swap"], ["limit", "Limit"], ["add", "Add"], ["send", "Send"], ["receive", "Receive"]];
 
-export function Cash(p: { chain: Chain; session: Session }) {
+export function Cash(p: { chain: Chain; session: Session; embedded?: boolean }) {
   const { chain, session } = p, proved = () => chain.network()?.oneTime === true, [way, setWay] = createSignal<Way>("swap"), [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
@@ -32,9 +34,9 @@ export function Cash(p: { chain: Chain; session: Session }) {
   const hand: Hand = { held: native => shown() ? held(native) : undefined, show, test, add: () => proved() ? () => setWay("add") : undefined };
   return <div class="stage">
     <div class="stage-head">
-      <Show when={shown() && live().length} fallback={<><h1>Swap in private</h1>
+      <Show when={shown() && live().length} fallback={<><Show when={p.embedded} fallback={<h1>Swap in private</h1>}><h2>Swap in private</h2></Show>
         <p class="lead">Swap SOL and test dollars out of notes that only your wallet can read. It proves each swap on this device, and everybody else sees the batch's totals.</p></>}>
-        <h1 class="balance-of">Private balance</h1><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
+        <Show when={p.embedded} fallback={<h1 class="balance-of">Private balance</h1>}><h2 class="balance-of">Private balance</h2></Show><p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p></Show>
       <Locked session={session} />
       <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">This page does not accept the node's last state: {e()}</p>}</Show>
     </div>
@@ -137,30 +139,23 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const open = p.is === "order";
   const to = addressed(p.session, "payment"), gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
-  const [quote, setQuote] = createSignal<{ give: bigint; pays: bigint } | { error: string }>();
-  let asked = 0;
-  createEffect(on([give, sell, () => p.chain.state()?.batches], async () => {
-    const mine = ++asked, n = give();
-    if (!n) { setQuote(undefined); return; }
-    try { const pays = BigInt((await p.chain.node().quote(sell(), n)).pays); if (mine === asked) setQuote({ give: n, pays }); }
-    catch (e) { if (mine === asked) setQuote({ error: (e as Error).message }); }
-  }));
+  const localQuote = createMemo(() => {
+    const l = p.chain.state()?.pool, n = give();
+    if (!l || !n) return undefined;
+    const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, 30n);
+    recordQuoteMs(res.quoteMs);
+    return res.paysAtoms > 0n ? { give: n, pays: res.paysAtoms, impact: res.impactPct } : { error: "Amount is too small for one atom of output." };
+  });
   const named = () => units(limit(), sell() ? 9 : 6);
-  const pays = () => good(quote())?.pays, least = () => p.is === "limit" ? named() || undefined : pays() !== undefined && below() !== undefined ? pays()! * (10_000n - below()!) / 10_000n : undefined;
+  const pays = () => good(localQuote())?.pays, least = () => p.is === "limit" ? named() || undefined : pays() !== undefined && below() !== undefined ? pays()! * (10_000n - below()!) / 10_000n : undefined;
   const out = (n: bigint) => sell() ? sol(n) : token(n);
-  /** How much worse than the pool's price the trade is, in percent. */
-  const impact = () => {
-    const l = p.chain.state()?.pool, n = give(), got = pays();
-    if (!l || !n || !got) return;
-    const [a, b] = sell() ? [Number(l.tokens), Number(l.lamports)] : [Number(l.lamports), Number(l.tokens)];
-    return (1 - Number(got) / (Number(n) * b / a)) * 100;
-  };
+  const impact = () => good(localQuote())?.impact;
   const account = () => good(p.session.view()?.account);
   const go = doing(async () => {
     const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
     if (!n) throw new Error("Enter an amount above zero.");
     if (!l && p.is === "limit") throw new Error("Say how much you want at least.");
-    if (!l) throw new Error(bad(quote()) ?? (pays() === undefined ? "The price has not come yet. Try again in a moment." : "The limit is zero. Give more."));
+    if (!l) throw new Error(bad(localQuote()) ?? "The limit is zero. Give more.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
     return p.session.act(x => open ? x.order(sell(), n, l) : x.swap(sell(), n, l, other || undefined));
@@ -171,13 +166,12 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   /** For one SOL, by this very amount. */
   const rate = () => { const n = give(), got = pays(); if (!n || !got) return; const [sol_, usd] = sell() ? [Number(got) / 1e9, Number(n) / 1e6] : [Number(n) / 1e9, Number(got) / 1e6]; return usd / sol_; };
   const turn = () => { const got = pays(); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
-  const asking = () => give() !== undefined && (quote() === undefined || (good(quote())?.give !== undefined && good(quote())!.give !== give()));
   return <><div class="form" onInput={go.clear}>
     <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
       <Turn turn={turn} />
-      <Show when={p.is === "limit"} fallback={<Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} coming={asking()} />}>
+      <Show when={p.is === "limit"} fallback={<Sum name="You get" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `The pool pays ${out(pays()!)} now`} /></Show></div>
-    <Show when={bad(quote())}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
+    <Show when={bad(localQuote())}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
       rate() !== undefined && p.is !== "limit" && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
       impact() !== undefined && p.is !== "limit" && ["Off the pool's price, with fees", `${impact()!.toFixed(2)}%`, impact()! > 5 ? "bad" : "quiet"],

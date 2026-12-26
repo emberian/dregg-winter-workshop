@@ -101,7 +101,8 @@ try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await context.addInitScript(node => { localStorage.setItem("solana2/node", localStorage.getItem("solana2/node") ?? node); }, who === "ana" ? PROXY : NODE);
     const u = { ...await user(who, context, () => async () => ""), asks: false };
-    await u.go("", "Swap in private");
+    await u.go("", "Trade & Cash");
+    await u.page.getByRole("heading", { level: 2, name: "Swap in private" }).waitFor();
     await u.press("Open wallet");
     await u.page.getByRole("link", { name: /^Your wallet/ }).waitFor();
     return u;
@@ -132,7 +133,8 @@ try {
     await own.getByRole("button", { name: "Connect" }).click();
     await inWindow("Pin this network", "Pin it");
     const u = { ...await user(who, context, () => inWindow), asks: true };
-    await u.go("", "Swap in private");
+    await u.go("", "Trade & Cash");
+    await u.page.getByRole("heading", { level: 2, name: "Swap in private" }).waitFor();
     await u.press("Open wallet");
     await u.wallet("Connect", "Allow");
     assert.equal(await u.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "the wallet in the page steps aside");
@@ -148,7 +150,7 @@ try {
     const before = await ask("/state"), t = Date.now();
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
-    await shows(u, "Swap a shielded note", "Approve", new RegExp(`Gives\\s+${give} SOL, of a shielded note`));
+    await shows(u, "Submit a shielded flow order", "Approve", new RegExp(`Gives at most\\s+${give} SOL, of a shielded note`));
     await u.said("Swap", pay ? /The holder of the other address is paid [\d.,]+ tUSD/ : /You got [\d.,]+ tUSD as a private note\./);
     const after = await ask("/state");
     assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
@@ -161,7 +163,7 @@ try {
     await u.page.getByLabel("You want at least").fill(want);
     const before = await ask("/state");
     await u.press("Leave the offer");
-    await shows(u, "Swap a shielded note", "Approve", /If the price does not reach the limit/);
+    await shows(u, "Submit a shielded flow order", "Approve", /If the price does not reach the limit/);
     await u.said("Leave the offer", /nothing is spent\. The offer waits for it/);
     const there = await ask("/state");
     assert(there.window.length === before.window.length + 1 && there.of.spent.length === before.of.spent.length, "the offer is in the window, and no nullifier is spent");
@@ -200,7 +202,8 @@ try {
     await ana.press("Send to Solana");
     await shows(ana, "Take a shielded note out", "Approve", new RegExp(`0\\.5 SOL to ${other}`));
     await ana.page.getByRole("region", { name: "Activity" }).getByText("Shielded exit").waitFor();
-    await ana.go("crossing", "Move SOL between Solana and here");
+    await ana.go("crossing", "Trade & Cash");
+    await ana.page.getByRole("heading", { level: 2, name: "Move SOL between Solana and here" }).waitFor();
     await ana.press("Open a public account");
     const here = ana.panel("On Solana²");
     await here.getByText("public account under your key").waitFor();
@@ -217,7 +220,8 @@ try {
     await ana.wallet("Allow a site to ask", "Allow");
     await shows(ana, "Swap with a public pool", "Approve", /Gives\s+0\.25 SOL/);
     await ana.said("Place the order", /^Filled: [\d.]+ tUSD/);
-    await ana.go("crossing", "Move SOL between Solana and here");
+    await ana.go("crossing", "Trade & Cash");
+    await ana.page.getByRole("heading", { level: 2, name: "Move SOL between Solana and here" }).waitFor();
     await ana.page.getByLabel("Amount").fill("0.75");
     await ana.press("Take to Solana");
     await ana.wallet("Approve an update of an account", "Approve");

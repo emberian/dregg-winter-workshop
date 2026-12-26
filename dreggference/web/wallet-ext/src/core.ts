@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The WebAssembly module (`wallet-wasm`), which holds the keys while the wallet is open. It imports nothing.
-import { type Reply, encode } from "./wire.ts";
+import { type Reply, concat, encode } from "./wire.ts";
 
 type Exports = {
   memory: WebAssembly.Memory;
@@ -41,7 +41,10 @@ export class Core {
 
   /** Take what the passkey `id` answered in place of a seed, and wipe the caller's copy. */
   openPrf(prf: Uint8Array, id: Uint8Array): void {
-    try { if (prf.length !== 32 || !this.#x.ssq_open_prf(this.#put(new Uint8Array([...prf, ...id])), 32 + id.length)) throw new Error("The passkey gave no secret to open a wallet with."); } finally { prf.fill(0); }
+    const bytes = concat([prf, id]);
+    try {
+      if (prf.length !== 32 || !this.#x.ssq_open_prf(this.#put(bytes), bytes.length)) throw new Error("The passkey gave no secret to open a wallet with.");
+    } finally { prf.fill(0); bytes.fill(0); }
   }
 
   lock(): void { this.#x.ssq_lock(); }

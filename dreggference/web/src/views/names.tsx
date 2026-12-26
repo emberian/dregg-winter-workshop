@@ -96,11 +96,11 @@ function Seen(p: { of: ReturnType<Session["looked"]> }) {
 }
 
 /** Names on a page of their own. */
-export function Names(p: { chain: Chain; session: Session }) {
+export function Names(p: { chain: Chain; session: Session; embedded?: boolean }) {
   const { session } = p, [text, setText] = createSignal(""), [found, setFound] = createSignal<{ of: Somebody | null | undefined; name: string; how: ReturnType<Session["looked"]> }>();
   const go: Doing = doing(async () => { const name = text().trim().replace(/^@/, "").toLowerCase(); setFound(undefined); const of = await session.find(text()); setFound({ of, name, how: session.looked() }); });
   const pick = (name: string) => { setText("@" + name); void go.start(); };
-  return <><h1>Names</h1>
+  return <><Show when={p.embedded} fallback={<h1>Names</h1>}><h2 class="part">Names</h2></Show>
     <p class="lead">A name stands for somebody's account here, their Solana address and their private payment address. You can look one up without telling the network which.</p>
     <div class="columns"><div class="stack">
       <Panel title="Look somebody up">

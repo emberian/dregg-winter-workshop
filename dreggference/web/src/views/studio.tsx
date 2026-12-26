@@ -166,10 +166,17 @@ export function Studio(p: { chain: Chain; session: Session; at: string }) {
     return now.map(x => value?.find(y => same(x, y)) ?? x);
   });
   const every = () => all.error ? [] : all.latest ?? [], list = () => every().filter(x => which() === "all" || (which() === "shown" ? x.shown : x.mine)).slice().reverse();
-  const number = () => /^(\d+)(?:\/|$)/.exec(p.at)?.[1], one = createMemo(() => number() === undefined ? undefined : every().find(x => x.number === Number(number())));
+  /** Which piece the address names: by its number, or by how the digest of its seed and settings begins, or of its picture where that is shown. A beginning that two pieces share names neither. */
+  const head = () => p.at.split("/")[0] ?? "", number = () => /^\d{1,7}$/.test(head()) ? head() : undefined, digest = () => number() === undefined && /^[0-9a-f]{16,100}$/.test(head()) ? head() : undefined;
+  const one = createMemo(() => {
+    const n = number(), d = digest();
+    if (n !== undefined) return every().find(x => x.number === Number(n));
+    const named = d === undefined ? [] : every().filter(x => x.process.startsWith(d) || (x.shown && x.art.startsWith(d)));
+    return named.length === 1 ? named[0] : undefined;
+  });
   return <Switch>
-    <Match when={number()}><p class="crumbs"><a href="#/studio">Studio</a></p>
-      <Show when={one()} fallback={<><h1>Piece {number()}</h1><p class="empty" role="status">{all.error ? said(all.error) : all.loading || !all.latest ? "Looking it up…" : "There is no piece of that number on this network."}</p></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
+    <Match when={number() ?? digest()}><p class="crumbs"><a href="#/studio">Studio</a></p>
+      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><p class="empty" role="status">{all.error ? said(all.error) : all.loading || !all.latest ? "Looking it up…" : number() === undefined ? "No one piece that this page can show has that digest." : "There is no piece of that number on this network."}</p></>} keyed>{x => <One chain={chain} session={session} of={x} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
     <Match when={true}><Make chain={chain} session={session} all={every} room={room} minted={() => void refetch()} />
       <section class="gallery" aria-label="Gallery"><header><h2>Gallery</h2><Tabs name="Which pieces" of={[["all", "All"], ["shown", "Shown"], ["mine", "Yours"]]} value={which()} set={setWhich} /></header>
         <Show when={all.error}><p class="banner" role="alert">{said(all.error)}</p></Show>

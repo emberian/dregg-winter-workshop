@@ -6,6 +6,7 @@ import { Decisions, type FromWindow, METHODS, Rate, type Sender, type Windows, i
 import { Ledger } from "./ledger.ts";
 import { Desk } from "./module.ts";
 import { Names } from "./names.ts";
+import { offscreenProver } from "./offscreen-client.ts";
 import { fetched, prover } from "./prover.ts";
 import { LOCK_MINUTES, type PageRequest, type Store, Wallet } from "./wallet.ts";
 import { CHANNEL, type Reply, encode, unhex } from "./wire.ts";
@@ -33,9 +34,15 @@ const store: Store = {
 };
 const LOCK = "lock";
 const wallet = (async () => new Wallet(await Core.load(await fetched(chrome.runtime.getURL("wallet.wasm"))), store,
-  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), prover(() => fetched(chrome.runtime.getURL("prover.wasm")), () => fetched(chrome.runtime.getURL("names.wasm")), () => fetched(chrome.runtime.getURL("art.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
+  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), typeof document === "undefined" ? offscreenProver() : prover(() => fetched(chrome.runtime.getURL("prover.wasm")), () => fetched(chrome.runtime.getURL("names.wasm")), () => fetched(chrome.runtime.getURL("art.wasm")), false, () => fetched(chrome.runtime.getURL("prover.credentials.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
 const ledger = wallet.then(w => new Ledger(w, new Names(async () => Desk.load(await fetched(chrome.runtime.getURL("names.wasm"))))));
-async function lock() { (await wallet).lock(); decisions.dismiss(); await chrome.alarms.clear(LOCK); }
+async function lock() {
+  (await wallet).lock(); decisions.dismiss();
+  await chrome.alarms.clear(LOCK);
+  if (typeof document === "undefined" && (await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT], documentUrls: [chrome.runtime.getURL("offscreen.html")] })).length) {
+    await chrome.offscreen.closeDocument();
+  }
+}
 chrome.alarms.onAlarm.addListener(a => { if (a.name === LOCK) void lock(); });
 
 const pages = new Rate(30, 60_000);
@@ -59,8 +66,8 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
       return w.create(String(m.backup), String(m.passphrase), k && { id: Uint8Array.from(k.id), salt: Uint8Array.from(k.salt), prf: Uint8Array.from(k.prf) });
     }
     case "prfSalt": return w.prfSalt(String(m.rp));
-    case "createOfPasskey": return w.keepPasskey({ id: unhex(String(m.id)), salt: unhex(String(m.salt)), prf: unhex(String(m.prf)) });
-    case "unlock": return w.unlock(String(m.passphrase ?? ""), m.prf as string | undefined);
+    case "createOfPasskey": return w.keepPasskey({ auth: unhex(String(m.auth)), id: unhex(String(m.id)), salt: unhex(String(m.salt)), prf: unhex(String(m.prf)) });
+    case "unlock": return w.unlock(String(m.passphrase ?? ""), m.prf as string | undefined, m.auth as string | undefined);
     case "lock": return lock();
     case "remove": {
       const sites = Object.keys(await w.permissions());

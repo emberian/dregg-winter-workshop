@@ -6,7 +6,7 @@ import { approved, createWallet } from "../src/provider.ts";
 import { encode } from "../src/wire.ts";
 
 const h = n => "11".repeat(n), record = { commitment: h(32), ciphertext: h(64), body: h(48) }, leg = { scheme: "ed25519", signedDigest: h(50), signature: h(64), publicKey: h(32) };
-const spend = { spend: h(9), offer: null, until: null, payout: null, change: { ...record, leafIndex: "0", sealed: null }, nullifier: h(32), root: h(32) };
+const spend = { spend: h(9), until: null, payout: null, change: { ...record, leafIndex: "0", sealed: null }, nullifier: h(32), root: h(32) };
 const PROOFS = { records: [record, record], nonce: "7", signatures: [h(64)], change: null, proofs: [h(5), h(6)] };
 /** The answers have the fields of `wallet-wasm`: `update::Signed`, `claims`, `market`, `sealed`, `spend::Public`. */
 const ANSWERS = {
@@ -14,7 +14,8 @@ const ANSWERS = {
   collect: { signatures: [h(64), h(64)] },
   claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS, claimsOrder: PROOFS, claimsTake: PROOFS,
   sealedBasket: { lane: h(50), order: h(200), deposit: h(32) },
-  shieldedSwap: { ...spend, offer: { sell: true, amount: "1", least: "1", owner: h(32), saltIn: h(32), saltOut: h(32) } }, shieldedRenew: spend, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
+  submitSealedEnvelope: { envelope: h(90) },
+  submitFlowOrder: { spend: h(9), nullifier: h(32), settled: { waits: true, until: "9", met: false } }, shieldedRenew: spend, shieldedExit: { ...spend, admission: h(4) }, shieldedBasket: spend,
   update: { auth: [h(70), h(71)], from: h(32), to: null, slot: "9", tx: h(32), paid: { amount: "1", owner: h(32), salt: h(32), record }, change: { root: h(32) } },
   name: { spend: h(3) }, piece: { spend: h(3) },
 };

@@ -8,7 +8,6 @@ import { createSignal } from "solid-js";
 import type { Payer } from "../wallet-ext/src/ledger";
 import { WALLET_NAME } from "../wallet-ext/src/provider";
 import { hex, unhex } from "../wallet-ext/src/wire";
-import { concat } from "./format";
 
 const LAST = "solana2/solana-wallet", CHAIN = "solana:devnet";
 type Connect = { "standard:connect": { connect(input?: { silent?: boolean }): Promise<{ accounts: readonly WalletAccount[] }> } };
@@ -51,15 +50,17 @@ export function solanaWallets() {
   return {
     found, outside, connect: (w: Wallet) => connect(w),
     leave() { localStorage.removeItem(LAST); use(wallet!, undefined); },
-    /** The seed of the wallet here that goes with the connected Solana wallet, on the network whose vault is `vault`. */
-    async seed(vault: string): Promise<Uint8Array> {
+    /** The signature the custody worker uses to open the wallet on this network. */
+    async openingSignature(vault: string): Promise<Uint8Array<ArrayBuffer>> {
       const by = wallet && of(wallet)["solana:signMessage"];
       if (!wallet || !account) throw new Error("Connect a Solana wallet first.");
       if (!by) throw new Error(wallet.name + " does not sign texts, so it cannot open an account here. Start without a wallet, and use it to add and withdraw SOL.");
       const text = new TextEncoder().encode(OPENS(vault)), [done] = await by.signMessage({ account, message: text });
       // A wallet may put something before the text. Then the same text would not give the same keys in another.
       if (hex(done!.signedMessage) !== hex(text) || done!.signature.length !== 64) throw new Error(wallet.name + " signed another text than this page asked for.");
-      return new Uint8Array(await crypto.subtle.digest("SHA-256", concat([new TextEncoder().encode("solana2-wallet.seed-of-signature/v1"), done!.signature])));
+      const bytes = new Uint8Array(done!.signature);
+      done!.signature.fill(0);
+      return bytes;
     },
   };
 }

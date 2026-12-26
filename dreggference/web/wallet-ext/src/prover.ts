@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The provers: of spends of shielded notes, of what a credential shows and of notes that are held (`prover-wasm`), of names (`names-wasm`) and of moves of the studio's pieces
-// (`art-wasm`). Each is a module apart, loaded when the user has approved something to prove and never before. A job has the spend key or a credential. The modules import four calls
-// of a GPU, which take numbers and give numbers, and those built for threads the clock and the randomness of Rust's standard library. So none can send a job anywhere, and each job
-// gets an instance of its own, which goes with all its memory when the proof is made.
-//
-// Here is the prover that runs on the one thread where it is called and has no GPU: the extension's. A page's has the browser's cores and GPU (`webgpu-prover/run.ts`).
+// Approved jobs contain private witnesses. A dedicated worker can keep its WASM instance warm across jobs.
+// The loader consumes the job buffer and returns a copy of the proof bytes.
 
 export type Exports = {
   memory: WebAssembly.Memory;
@@ -26,13 +22,19 @@ const CHECK = "SSQCHCK1";
 const NAME = "DRGNJOB1";
 /** And that of a move of a piece (`collection::MoveJob`). */
 const PIECE = "DRGAJOB1";
+/** Standard VC trade (`SSQVCJ01`) and scoped (`SSQVCJ02`) jobs. */
+const VC_TRADE = "SSQVCJ01";
+const VC_SCOPED = "SSQVCJ02";
 const none = () => { throw new Error("There is no GPU here."); };
 const NO_GPU = { dregg_gpu: { code_and_tree: none, multiply: none, factor: none, grind: none } };
 
 /** Which module proves a job. */
-export const moduleOf = <T>(job: Uint8Array, of: { spends: T; names: T; pieces: T }): T => {
+export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; names: T; pieces: T }): T => {
   const kind = new TextDecoder().decode(job.subarray(0, NAME.length));
-  return kind === NAME ? of.names : kind === PIECE ? of.pieces : of.spends;
+  if (kind === NAME) return of.names;
+  if (kind === PIECE) return of.pieces;
+  if ((kind === VC_TRADE || kind === VC_SCOPED) && of.credentials !== undefined) return of.credentials;
+  return of.spends;
 };
 
 /** The answer of an instance to `job`, which the caller wipes. */
@@ -50,16 +52,36 @@ export function answered(x: Exports, job: Uint8Array): Uint8Array {
 
 export const STOPPED = "The prover stopped. Nothing was proved.";
 
-/** A prover that runs where it is called and holds the thread until it is done. Each of the three gets a module, once. */
-export function prover(spends: () => Promise<BufferSource>, names: () => Promise<BufferSource>, pieces: () => Promise<BufferSource>): Prove {
+/** A prover that runs where it is called and holds the thread until it is done. Each module is compiled once. */
+export function prover(
+  spends: () => Promise<BufferSource>,
+  names: () => Promise<BufferSource>,
+  pieces: () => Promise<BufferSource>,
+  warm = false,
+  credentials?: () => Promise<BufferSource>,
+): Prove {
   const modules = new Map<typeof spends, Promise<WebAssembly.Module>>();
+  const instances = new Map<typeof spends, Promise<Exports>>();
   return async job => {
     try {
-      const load = moduleOf(job, { spends, names, pieces });
+      const load = moduleOf(job, { spends, credentials: credentials ?? spends, names, pieces });
       const module = modules.get(load) ?? load().then(b => WebAssembly.compile(b));
       modules.set(load, module);
-      const x = (await WebAssembly.instantiate(await module.catch(e => { modules.delete(load); throw e; }), NO_GPU)).exports as unknown as Exports;
-      try { return answered(x, job); } catch (e) { throw e instanceof WebAssembly.RuntimeError ? new Error(STOPPED) : e; }
+      let instance = instances.get(load);
+      if (!instance) {
+        instance = module.then(m => WebAssembly.instantiate(m, NO_GPU)).then(i => {
+          const exports = i.exports as unknown as Exports;
+          if (warm) exports.ssq_prewarm?.();
+          return exports;
+        }).catch(e => { modules.delete(load); instances.delete(load); throw e; });
+        if (warm) instances.set(load, instance);
+      }
+      const x = await instance;
+      try { return answered(x, job); }
+      catch (e) {
+        if (e instanceof WebAssembly.RuntimeError) { instances.delete(load); throw new Error(STOPPED); }
+        throw e;
+      }
     } finally { job.fill(0); }
   };
 }

@@ -26,8 +26,7 @@ left takes 2.5 ms for a table of 2^18 words. Each round would wait for the GPU o
 standard library a clock, randomness and two variables. The engine's own pool (`dsig_field::par`) does the rest. Shared memory needs a page that is
 cross-origin isolated, as `solana-squared front` serves it. In any other a page fetches the module for one thread, which the extension has as well.
 
-`run.ts` puts the two together for a worker of the page: each proof has an instance, its threads and its memory for itself, and they go when the proof is
-made. When the GPU fails the proof is made again without it. A thread that stops says so on a channel, since whoever waits for it can say nothing, and
+`run.ts` keeps a pool of initialized prover instances and threads. The wallet starts a session when idle and can reuse it for later proofs. If a device fails during a proof, the worker reports the error and discards the session. When automatic device selection cannot open an adapter, it reports the startup error and uses the CPU. A thread that stops says so on a channel, since whoever waits for it can say nothing, and
 the page then ends all of them.
 
 ## What the GPU sees
@@ -35,7 +34,7 @@ the page then ends all of them.
 A GPU's driver sees what it is given. The coefficients of a committed table hold the witness. So a wallet's proofs give the GPU only jobs on numbers that
 the proof's verifier has as well (`device::WebGpu::PUBLIC`): the product and the rank of the check of an opening's coins, whose matrices are functions of the
 transcript's challenges (`UniformPlan::general_position` reads nothing of the table), and the grinding, whose state is the transcript's. That is most of
-what the GPU saves on a proof of this size. The studio's pieces have their codes made there too (`WebGpu::ALL`).
+what the GPU saves on a proof of this size. Public mints can use `WebGpu::ALL`. Private mints and trait proofs use `WebGpu::PUBLIC`.
 
 ## What is checked
 
@@ -71,6 +70,24 @@ node bench.mjs --only=commit --rounds=9
 node bench.mjs --tamper
 node ../scripts/provers-check.mjs --rounds=5    # the page's workers, with all modules in ../src/wasm
 ```
+
+The custody fixtures include the flow encryption check and the receiver's verification of each completed proof. Generate the signed jobs with the prover crate's `prover` and `trade` tests, setting `SSQ_WASM_BENCH_DIR` to the fixture directory. To time the final showing after the holder has signed, use the same fixtures for CPU and GPU.
+
+```sh
+node custody-bench.mjs ../src/wasm/prover.wasm --threads=../src/wasm/prover.threads.wasm --gpu=cpu "$FIXTURES"/{flow,sdjwt,mdl,pq}.job
+node ../scripts/art-gpu-policy.mjs
+```
+
+On December 25, 2026, Chrome on an M2 Max returned these warm medians in milliseconds over three measured runs at the Everyday80 tier. The GPU column forces WebGPU using `--gpu=required`. Both runs used eight threads and returned identical proof bytes per fixture. The credential times exclude authenticator and network latency.
+
+| Completed and verified proof | CPU | CPU with Metal |
+|---|---:|---:|
+| Flow spend | 175 | 166 |
+| Zero-scope SD-JWT | 1,474 | 1,445 |
+| Zero-scope mDL | 910 | 877 |
+| Scoped ML-DSA-65 | 1,538 | 1,462 |
+
+In a separate built-page run, the median of five approvals took 178 ms for the proof and 213 ms from approval through the test node's answer. In both art modules, Chromium verified the private and public mint. The GPU received zero witness-table uploads for the private mint and two for the public mint.
 
 December 24, 2026, Chrome 162 headless on an Apple M2 Max (12 cores, adapter `apple`, `metal-3`), the machine otherwise at a load of 4 to 20.
 
