@@ -492,24 +492,20 @@ fn gamma_message<E: ChallengeField>(gm: &[E], d: usize) -> [E; 2] {
     c
 }
 
-/// Fold both indices of `gm` (`d x d`) at `r`, as `fold_slice` folds a table: entry `x` of the
-/// folded table is `(1 + r) t[2x] + r t[2x + 1]`.
-fn gamma_fold<E: ChallengeField>(gm: &[E], d: usize, r: E) -> Vec<E> {
+/// Fold both indices of `gm` at the same `r`. In characteristic two the four
+/// weights are `1 + r², r + r², r + r², r²`. Compact in row order: the output
+/// at `x*h + y` never passes the first input `2*x*d + 2*y` of its block.
+fn gamma_fold<E: ChallengeField>(gm: &mut [E], d: usize, r: E) {
     let h = d / 2;
-    let w = [E::ONE ^ r, r];
-    let mut out = vec![E::ZERO; h * h];
     for x in 0..h {
         for y in 0..h {
-            let mut acc = E::ZERO;
-            for (a, wa) in w.iter().enumerate() {
-                for (c, wc) in w.iter().enumerate() {
-                    acc ^= *wa * *wc * gm[(2 * x + a) * d + 2 * y + c];
-                }
-            }
-            out[x * h + y] = acc;
+            let i = 2 * (x * d + y);
+            let ee = gm[i];
+            let cross = gm[i + 1] ^ gm[i + d];
+            let all = ee ^ cross ^ gm[i + d + 1];
+            gm[x * h + y] = ee ^ (r * (cross ^ (r * all)));
         }
     }
-    out
 }
 
 /// `M_k(h) = m~(rho, r_k, h)` for every block `h` of `2^k` words: the words read once, through
@@ -993,11 +989,17 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
                 return gm;
             }
             let lo = dsig_binfield::poly::eq_table(&terms[t].point[..k]);
-            let beta: Vec<E> = banks[t].iter().map(|bank| dot(bank, &eq6)).collect();
+            // k is capped at twice STAGE_VARS. Keep the per-term projection local.
+            let mut beta = [E::ZERO; 1 << (2 * STAGE_VARS)];
+            let beta = &mut beta[..d];
+            debug_assert_eq!(banks[t].len(), d);
+            for (b, bank) in beta.iter_mut().zip(banks[t].iter()) {
+                *b = dot(bank, &eq6);
+            }
             for (&l, row) in lo.iter().zip(gm.chunks_exact_mut(d)) {
                 let sl = scales[t] * l;
                 if sl != E::ZERO {
-                    mul_add_slice(sl, &beta, row);
+                    mul_add_slice(sl, beta, row);
                 }
             }
             gm
@@ -1054,7 +1056,10 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
         let (sent, r) = ch.step([g0 ^ region_msg[0], g2 ^ region_msg[1]]);
         rounds.push(sent);
         point.push(r);
-        gm = gamma_fold(&gm, dd, r);
+        // Only another Gamma message needs a smaller matrix.
+        if dd > 2 {
+            gamma_fold(&mut gm, dd, r);
+        }
         dd /= 2;
         region_msg = [E::ZERO; 2];
         for (_, kv, mv) in &mut regions {
@@ -1063,6 +1068,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized, E: ChallengeField>(
             region_msg = [region_msg[0] ^ y0, region_msg[1] ^ y2];
         }
     }
+    drop(gm);
     lap("claim batch: first word rounds");
     let rk = &point[LANE_VARS..LANE_VARS + k];
     let ek = dsig_binfield::poly::eq_table(rk);
