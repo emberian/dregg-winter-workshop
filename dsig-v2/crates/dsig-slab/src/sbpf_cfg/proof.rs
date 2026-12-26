@@ -187,6 +187,7 @@ impl Plan<'_> {
         // Early diagnostics only. Verification rebuilds the same public
         // links and Twist instance without acquiring a witness or a path.
         let mut expected = vk.initial(&w.public);
+        let mut spans = vec![];
         let (mut mem, mut calls) = (0usize, 0usize);
         for (j, row) in path.into_iter().enumerate() {
             let (i, start) = row.ok_or(SbpfCfgError::Transition)?;
@@ -249,6 +250,7 @@ impl Plan<'_> {
                 {
                     return Err(SbpfCfgError::Io);
                 }
+                spans.push((calls, i, start));
                 calls += 1;
             }
             for &[en, a, n, wr] in &r.accesses {
@@ -267,6 +269,10 @@ impl Plan<'_> {
         }
         if mem != w.ops.len() / 24 || calls != w.public.calls.len() {
             return Err(SbpfCfgError::Io);
+        }
+        for (idx, i, start) in spans {
+            self.spans
+                .fill(&b.layout, &mut data, idx, &vk.regions[i], start)?;
         }
         for link in &b.links {
             link.fill_pointers(&b.layout, &mut data);

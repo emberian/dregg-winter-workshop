@@ -13,6 +13,7 @@
 
 mod plan;
 mod proof;
+mod span;
 
 use crate::LoadedSlabCircuit;
 use crate::cfg_slab::Result;

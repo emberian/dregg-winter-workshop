@@ -21,6 +21,7 @@ pub(super) struct Plan<'a> {
     pub stamps: SegId,
     pub order: SegId,
     pub end: SegId,
+    pub spans: span::Spans,
 }
 
 fn columns(t: Table, indices: &[usize]) -> TargetPart {
@@ -319,6 +320,8 @@ impl<'a> Plan<'a> {
                 .zip(hosts)
                 .filter(|(_, hs)| !hs.is_empty()),
         );
+        let mut spans = span::Spans::new(s, cap)?;
+        specs.extend(spans.links(&groups, vk, &mut tables)?);
         let (layout, desc) = tables.layout()?;
         let links = specs
             .into_iter()
@@ -329,6 +332,7 @@ impl<'a> Plan<'a> {
             })
             .collect::<Result<_>>()?;
         let mut wiring = Wiring::default();
+        spans.wire(&layout, &mut wiring);
         let bit = |t: Table| layout.segment(t.id).offset;
         for (t, values) in fixed.0 {
             wiring.fix_word_slice(bit(t), 1, values);
@@ -469,6 +473,7 @@ impl<'a> Plan<'a> {
             stamps: stamps.id,
             order: order.id,
             end: end.id,
+            spans,
         })
     }
 }
