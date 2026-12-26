@@ -374,7 +374,7 @@ struct Sim {
     wrong: BTreeMap<PeerId, scenario::Wrong>,
     hands: BTreeMap<PeerId, scenario::Hands>,
     /// The batch that such a sequencer proposed last, and its public part.
-    shows: Option<(String, Option<String>)>,
+    shows: Option<(String, Option<solana_squared_node::wire::PayloadBytes>)>,
     /// Lamports a million bits, where the sequencer shares fees among outside provers.
     shares_fees: Option<u64>,
     /// What nodes said of proofs, as their tills would write it down.
