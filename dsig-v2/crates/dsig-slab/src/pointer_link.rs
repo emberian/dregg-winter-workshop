@@ -123,6 +123,8 @@ use dsig_field::rng::XofRng;
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
+pub(crate) use crate::twist::one_hot::mirror_pi;
+use crate::twist::one_hot::{mirror_product, mirror_tables};
 use dsig_binfield::wire::{Reader, Writer};
 
 pub(crate) const BIT_VARS: usize = 6;
@@ -683,11 +685,6 @@ fn packed_pointer_hits_match_cartesian_product() {
         }
         assert_eq!(actual, expected);
     }
-}
-
-/// `pi_w(x) = prod_h x_h (1 + x_h)`.
-pub(crate) fn mirror_pi<E: ChallengeField>(x: &[E]) -> E {
-    x.iter().fold(E::ONE, |acc, &v| acc * v * (E::ONE ^ v))
 }
 
 /// Coefficients drawn before the index side.
@@ -2193,9 +2190,7 @@ impl<E: ChallengeField> PointerLinkCo<E> {
         for c in &chunk[1..] {
             prod = a.mul(prod, c.clone());
         }
-        let oh = (0..d).fold(A::V::from(E::ZERO), |acc, i| {
-            acc + a.mul(chunk[i].clone(), mirror[i].clone()) * coins.alpha[k][i]
-        });
+        let oh = mirror_product(a, &coins.alpha[k], chunk, mirror);
         a.mul(v[0].clone(), prod + val.clone() * coins.lambda2) * coins.mu[k] + oh * coins.lambda
     }
 
@@ -2509,13 +2504,7 @@ impl<E: ChallengeField> Coprocessor<E> for PointerLinkCo<E> {
         lap("link/target-batches");
 
         let chunk_eqs: Vec<(Vec<E>, Vec<E>)> = (0..d)
-            .map(|i| {
-                let ri = &r[self.chunk_shift(i)..self.chunk_shift(i) + self.widths[i]];
-                let eq = eq_table(ri);
-                // Complementing every coordinate reverses the Boolean index.
-                let mirror = eq.iter().rev().copied().collect();
-                (eq, mirror)
-            })
+            .map(|i| mirror_tables(&r[self.chunk_shift(i)..self.chunk_shift(i) + self.widths[i]]))
             .collect();
         // Every host's shares, absorbed before `lambda` and `lambda2` are drawn (see
         // `draw_row_coins`). The access share is `sum_row eq(tau_k, row) mu_k en prod_i chunk_i`, read

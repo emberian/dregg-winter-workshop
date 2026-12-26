@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One-hotness of bit rows from two evaluations a field ([`FrobeniusOneHotCo`]).
+//! One-hotness of bit rows from two evaluations per field.
+//!
+//! [`MirrorOneHotCo`] requires exactly one bit per field. It checks all fields in one cubic
+//! sum-check over lanes (Hotwire §4, `Dsig.Piop.MirrorOneHot`). The prover and verifier of
+//! [`crate::pointer_link`] include these same mirror terms in their lookup rounds at the
+//! lookup point. [`FrobeniusOneHotCo`] allows empty fields, as required by inactive selectors.
 //!
 //! A one-hot field is `2^m` bits of a lane, at most one of them set. Over a field of characteristic
 //! two "the bits sum to one" only says that their number is odd, so a protocol checks the collision
@@ -16,9 +21,8 @@
 //! one sum-check of degree 4 over the lanes and two claims on the committed table. The two roots of
 //! `1 + x + x^2` (both challenge fields contain `GF(4)`) are drawn again.
 //!
-//! The one-address Twist does not use this: its reduction already reads the whole row of a cycle at
-//! one point, where Hotwire's mirror test costs no claim ([`dsig_twist::shared`]). It serves a field
-//! whose row is not otherwise opened.
+//! One-address Twist reads the whole row at one point, where the mirror test costs no claim
+//! ([`dsig_twist::verify_shared`]).
 //!
 //! Lean: `Dsig.Piop.Twist.FrobOneHot` (`deltaStar_zero_iff_atMostOne`, `frobenius_onehot_sound`).
 
@@ -27,9 +31,9 @@ use dsig_binfield::{BinExt, BinTranscript, ChallengeField};
 use dsig_field::par;
 use dsig_field::poly::eq_table;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::prove_multivariate_with;
+use dsig_field::sumcheck::{bind, prove_multivariate_with};
 
-use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx, verify_rounds};
+use crate::hidden::{Algebra, Coprocessor, FieldPayload, HiddenShape, Plain, PublicHeader, Tx, verify_rounds};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 
@@ -131,7 +135,7 @@ pub struct OneHotField {
 pub enum OneHotError {
     /// The host is not a segment of that shape, or a field is not a subcube of its lane.
     Shape,
-    /// The sum-check does not end at its summand of the sent values: a field with two bits set.
+    /// The sum-check does not end at the summand computed from the sent values.
     Final,
 }
 
@@ -172,7 +176,7 @@ impl<E: ChallengeField> FrobeniusOneHotProof<E> {
 
 /// The verifier's coins before the rounds.
 struct Coins<E> {
-    /// Per field: `r`, `C(r)`, `r'`.
+    /// Per field: the direct point, the scalar (`C(r)` or `pi(r)`), the second point.
     points: Vec<(Vec<E>, E, Vec<E>)>,
     rho: Vec<E>,
     gamma: Vec<E>,
@@ -313,6 +317,213 @@ impl<E: ChallengeField> CoVerifier<E> for FrobeniusOneHotCo<E> {
 
     fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, OneHotError> {
         self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// The mirror target `pi_w(x) = prod_h x_h (1 + x_h)`.
+pub(crate) fn mirror_pi<E: ChallengeField>(x: &[E]) -> E {
+    x.iter().fold(E::ONE, |acc, &v| acc * v * (E::ONE ^ v))
+}
+
+/// Complementing every coordinate reverses the Boolean index, including leading zeroes.
+pub(crate) fn mirror_tables<E: ChallengeField>(r: &[E]) -> (Vec<E>, Vec<E>) {
+    let direct = eq_table(r);
+    let reflected = direct.iter().rev().copied().collect();
+    (direct, reflected)
+}
+
+/// The quadratic part at the final row point. Each chunk contributes one product in
+/// either the transparent or the hiding verifier.
+pub(crate) fn mirror_product<E: ChallengeField, A: Algebra<E>>(
+    a: &mut A, alpha: &[E], direct: &[A::V], reflected: &[A::V],
+) -> A::V {
+    assert_eq!(direct.len(), alpha.len());
+    assert_eq!(reflected.len(), alpha.len());
+    alpha.iter().zip(direct).zip(reflected).fold(A::V::from(E::ZERO), |acc, ((&w, x), y)| {
+        acc + a.mul(x.clone(), y.clone()) * w
+    })
+}
+
+const MIRROR: &[u8] = b"dsig-spine/mirror-one-hot";
+const MIRROR_DEGREE: usize = 3;
+
+/// Exactly one bit in each designated field, in every lane. With independent chunk
+/// challenges `r_i`, weights `alpha_i` and lane point `rho`, the sole sum-check proves
+///
+/// ```text
+/// sum_j eq(rho,j) sum_i alpha_i A_i(r_i,j) A_i(1+r_i,j) = sum_i alpha_i pi(r_i).
+/// ```
+///
+/// There are no Hamming-weight or bit checks. A zero field fails the same identity as
+/// a field of weight two. The table commitment precedes all challenges. For true
+/// openings and uniform interactive challenges, `Dsig.Piop.MirrorOneHot.batch_sound`
+/// bounds acceptance with a malformed width-`w` field by `(2w + 4 lane_vars + 1) / |E|`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorOneHotCo<E: ChallengeField = BinExt> {
+    host: LaneHost,
+    fields: Vec<OneHotField>,
+    field: core::marker::PhantomData<E>,
+}
+
+/// The public shape fixes the wire order. Each lane round sends three values, followed
+/// after all rounds by the direct evaluations and then the reflected evaluations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorOneHotProof<E: ChallengeField = BinExt>(pub Vec<E>);
+
+impl<E: ChallengeField> MirrorOneHotProof<E> {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.exts(&self.0);
+        w.finish()
+    }
+}
+
+impl MirrorOneHotCo {
+    pub fn new(layout: &Layout, host: LaneHost, fields: Vec<OneHotField>) -> Result<Self, OneHotError> {
+        if !host.fits(layout) || fields.is_empty() || fields.iter().any(|f| !host.has_field(f.at, f.vars)) {
+            return Err(OneHotError::Shape);
+        }
+        Ok(Self { host, fields, field: core::marker::PhantomData })
+    }
+}
+
+impl<E: ChallengeField> MirrorOneHotCo<E> {
+    pub fn over<F: ChallengeField>(self) -> MirrorOneHotCo<F> {
+        MirrorOneHotCo { host: self.host, fields: self.fields, field: core::marker::PhantomData }
+    }
+
+    fn sends(&self) -> usize {
+        MIRROR_DEGREE * self.host.lane_vars + 2 * self.fields.len()
+    }
+
+    pub fn decode(&self, bytes: &[u8]) -> Option<MirrorOneHotProof<E>> {
+        let mut reader = Reader::new(bytes);
+        let values = reader.fields(self.sends())?;
+        reader.finish()?;
+        Some(MirrorOneHotProof(values))
+    }
+
+    fn bind(&self, h: &mut PublicHeader<'_>) -> Coins<E> {
+        // The binary transcript absorbs words, ignoring labels. Bind the protocol explicitly.
+        h.absorb_word(MIRROR, u64::from_le_bytes(*b"MIRROR01"));
+        h.absorb_words(MIRROR, &self.host.describe());
+        h.absorb_count(MIRROR, self.fields.len());
+        for f in &self.fields {
+            h.absorb_words(MIRROR, &[f.at as u64, f.vars as u64]);
+        }
+        let points = self.fields.iter().map(|f| {
+            let r: Vec<E> = h.draw_fields(f.vars);
+            let reflected = r.iter().map(|&x| E::ONE + x).collect();
+            let pi = mirror_pi(&r);
+            (r, pi, reflected)
+        }).collect();
+        Coins { points, rho: h.draw_fields(self.host.lane_vars), gamma: h.draw_fields(self.fields.len()) }
+    }
+
+    fn claims<V: Clone>(&self, layout: &Layout, coins: &Coins<E>, z: &[E], evals: &[V]) -> Vec<(Vec<E>, V)> {
+        let mut claims = Vec::with_capacity(evals.len());
+        for (side, values) in evals.chunks_exact(self.fields.len()).enumerate() {
+            for ((f, (r, _, reflected)), value) in self.fields.iter().zip(&coins.points).zip(values) {
+                let low = if side == 0 { r } else { reflected };
+                claims.push((self.host.lift(layout, f.at, low, z), value.clone()));
+            }
+        }
+        claims
+    }
+
+    fn prove_batch(&self, table: &Bits<'_>, tx: &mut Tx<'_, E>) -> Result<(Vec<E>, Vec<Claim<E>>), OneHotError> {
+        if !self.host.fits(table.layout) || table.words.len() != table.layout.words() {
+            return Err(OneHotError::Shape);
+        }
+        let coins = tx.bind_public_header(|h| self.bind(h));
+        let words = table.segment(self.host.seg);
+        let d = self.fields.len();
+        let mut tables = vec![eq_table(&coins.rho)];
+        let mut mirrors = Vec::with_capacity(d);
+        for (f, (r, _, _)) in self.fields.iter().zip(&coins.points) {
+            let (direct, reflected) = mirror_tables(r);
+            tables.push(self.host.field_values(words, f.at, &direct));
+            mirrors.push(self.host.field_values(words, f.at, &reflected));
+        }
+        tables.extend(mirrors);
+        let mut sent = Vec::with_capacity(self.sends());
+        let mut z = Vec::with_capacity(self.host.lane_vars);
+        for _ in 0..self.host.lane_vars {
+            let mut msg = [E::ZERO; MIRROR_DEGREE];
+            for (i, &w) in coins.gamma.iter().enumerate() {
+                let term = E::product3_evals(&tables[0], &tables[1 + i], &tables[1 + d + i]);
+                for (sum, x) in msg.iter_mut().zip(term) {
+                    *sum += w * x;
+                }
+            }
+            sent.extend(tx.send(MIRROR, &msg));
+            let r = tx.draw_challenge();
+            bind(&mut tables, r);
+            z.push(r);
+        }
+        let evals: Vec<E> = tables[1..].iter().map(|col| col[0]).collect();
+        sent.extend(tx.send(MIRROR, &evals));
+        Ok((sent, self.claims(table.layout, &coins, &z, &evals)))
+    }
+
+    fn verify_batch<A: Algebra<E>>(
+        &self, layout: &Layout, proof: &[E], a: &mut A, t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<E>, A::V)>, OneHotError> {
+        if !self.host.fits(layout) || proof.len() != self.sends() {
+            return Err(OneHotError::Shape);
+        }
+        let coins = self.bind(&mut PublicHeader::new(t));
+        let target = coins.gamma.iter().zip(&coins.points).fold(E::ZERO, |acc, (&w, (_, pi, _))| acc + w * *pi);
+        let (rounds, sent) = proof.split_at(MIRROR_DEGREE * self.host.lane_vars);
+        let rounds: Vec<_> = rounds.chunks_exact(MIRROR_DEGREE).map(<[E]>::to_vec).collect();
+        let (z, last) = verify_rounds(a, t, MIRROR, A::V::from(target), &rounds, self.host.lane_vars, MIRROR_DEGREE)
+            .ok_or(OneHotError::Shape)?;
+        let evals = a.recv(t, MIRROR, sent);
+        let (direct, reflected) = evals.split_at(self.fields.len());
+        let sum = mirror_product(a, &coins.gamma, direct, reflected);
+        if !a.zero(last + sum * eq_points(&coins.rho, &z)) {
+            return Err(OneHotError::Final);
+        }
+        Ok(self.claims(layout, &coins, &z, &evals))
+    }
+}
+
+impl<E: ChallengeField> CoProver<E> for MirrorOneHotCo<E> {
+    type Proof = MirrorOneHotProof<E>;
+    type Error = OneHotError;
+
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(Self::Proof, Vec<Claim<E>>), OneHotError> {
+        let (sent, claims) = self.prove_batch(table, &mut Tx::plain(t))?;
+        Ok((MirrorOneHotProof(sent), claims))
+    }
+}
+
+impl<E: ChallengeField> CoVerifier<E> for MirrorOneHotCo<E> {
+    type Proof = MirrorOneHotProof<E>;
+    type Error = OneHotError;
+
+    fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, OneHotError> {
+        self.verify_batch(layout, &proof.0, &mut Plain, t)
+    }
+}
+
+impl Coprocessor for MirrorOneHotCo {
+    type Proof = FieldPayload;
+    type Error = OneHotError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape { sends: self.sends(), products: self.fields.len() }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(FieldPayload, Vec<Claim>), OneHotError> {
+        let (sent, claims) = self.prove_batch(table, tx)?;
+        Ok((FieldPayload::new(sent), claims))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self, layout: &Layout, proof: &FieldPayload, a: &mut A, t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, OneHotError> {
+        self.verify_batch(layout, proof.as_slice(), a, t)
     }
 }
 
