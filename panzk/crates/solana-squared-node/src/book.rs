@@ -436,7 +436,7 @@ impl Env {
         if matches!(*self.checks.borrow(), Checks::Noted(_)) { Ok(()) } else { checked::none_waits() }
     }
 
-    fn is_told(&self) -> bool {
+    pub(crate) fn is_told(&self) -> bool {
         matches!(*self.checks.borrow(), Checks::Told(_))
     }
 

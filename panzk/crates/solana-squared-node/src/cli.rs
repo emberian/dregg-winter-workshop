@@ -45,6 +45,21 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Quote or submit a claims escrow settlement. Pass one --receipt
+    /// PUBKEY_HEX:SIGNATURE_HEX per account in quote order for submission.
+    PolytopeSettle {
+        #[command(flatten)]
+        at: crate::bounty::At,
+        #[arg(long)]
+        escrow: String,
+        #[arg(long)]
+        quote: bool,
+        #[arg(long)]
+        receipt: Vec<String>,
+        /// JSON with the original salt, coef and prompt for a legacy account cover.
+        #[arg(long)]
+        legacy: Option<PathBuf>,
+    },
     /// Agents that nobody has the key of: make one, write to it, and run its episodes.
     Agent {
         #[command(subcommand)]
@@ -631,6 +646,30 @@ pub struct NodeDaemonArgs {
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::PolytopeSettle { at, escrow, quote, receipt, legacy } => {
+            use crate::claims::{Act, LegacyPosition, Receipt};
+            use crate::markets::{MarketAct, MarketQuote};
+            crate::config::decode_hex_exact::<32>("escrow", &escrow)?;
+            let desk = crate::bounty::Desk::new(&at)?;
+            let legacy = legacy.map(|p| {
+                serde_json::from_slice::<LegacyPosition>(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+            }).transpose()?;
+            let result = if quote {
+                let q = MarketQuote::PolytopeSettle { escrow_hex: escrow, legacy };
+                desk.ask("/markets/quote", Some(&serde_json::json!(q)))?
+            } else {
+                let receipts = receipt.iter().map(|s| {
+                    let (pk, sig) = s.split_once(':').ok_or("expected PUBKEY_HEX:SIGNATURE_HEX")?;
+                    crate::config::decode_hex_exact::<32>("signer", pk)?;
+                    crate::config::decode_hex_exact::<64>("signature", sig)?;
+                    Ok::<_, String>(Receipt { signer_pubkey_hex: pk.into(), signature_hex: sig.into() })
+                }).collect::<Result<_, _>>()?;
+                let act = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: escrow, receipts, legacy } };
+                desk.ask("/market", Some(&serde_json::json!(act)))?
+            };
+            println!("{result}");
+            Ok(())
+        }
         Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, wind_slots, no_pool, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();

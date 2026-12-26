@@ -53,6 +53,7 @@ use panzk_zkvm::solana_squared::shielded_amm::{
 };
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
+use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Position};
 use panzk_zkvm::solana_squared::step::claims::{Claim, ClaimBundle, EvItem};
 use panzk_zkvm::solana_squared::step::fold::Told;
 use panzk_zkvm::solana_squared::step::{
@@ -86,6 +87,64 @@ pub enum PeerId {
 // ============================================================================
 
 pub struct BinWriter(pub Vec<u8>);
+
+// The cover preimage and its opening are shared by settlement proofs and
+// snapshots. Bound both dimensions before allocating untrusted signed rows.
+pub(crate) fn read_cover(r: &mut BinReader<'_>) -> Option<Cover> {
+    let owner = r.root()?;
+    let count = r.u32()? as usize;
+    if !(1..=panzk_zkvm::solana_squared::portfolio::MOST_MARKETS).contains(&count) {
+        return None;
+    }
+    Some(Cover {
+        owner, markets: (0..count).map(|_| r.root()).collect::<Option<_>>()?,
+        posted: r.u64()?, separable_collateral: r.u64()?, bands_sets: r.opt(BinReader::u64)?,
+        cert_digest: r.fixed()?, position: r.root()?,
+    })
+}
+
+pub(crate) fn write_position(w: &mut BinWriter, p: &Position) {
+    w.root(&p.salt);
+    w.bool(p.prompt);
+    for row in &p.coef {
+        w.u32(row.len() as u32);
+        row.iter().for_each(|n| w.i64(*n));
+    }
+    w.opt(p.destinations.as_ref(), |w, to| {
+        for d in to {
+            w.root(&d.key());
+            match d {
+                Destination::Account(_) => w.u8(0),
+                Destination::Note { address, .. } => {
+                    w.u8(1);
+                    w.fixed(address.as_ref());
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn read_position(r: &mut BinReader<'_>, c: &Cover) -> Option<Position> {
+    let (salt, prompt) = (r.root()?, r.bool()?);
+    let coef = c.markets.iter().map(|_| {
+        let n = r.u32()? as usize;
+        if !(2..=panzk_zkvm::solana_squared::partition_key::MAX_LEGS).contains(&n) {
+            return None;
+        }
+        (0..n).map(|_| r.i64()).collect::<Option<_>>()
+    }).collect::<Option<_>>()?;
+    let one = |r: &mut BinReader<'_>| {
+        let k = r.root()?;
+        match r.u8()? {
+            0 => Some(Destination::Account(k)),
+            1 => Some(Destination::Note { pool: k, address: Box::new(r.fixed()?) }),
+            _ => None,
+        }
+    };
+    let destinations = r.opt(|r| Some([one(r)?, one(r)?]))?;
+    let p = Position { salt, prompt, coef, destinations };
+    (p.digest() == c.position).then_some(p)
+}
 
 impl BinWriter {
     pub fn new() -> Self {

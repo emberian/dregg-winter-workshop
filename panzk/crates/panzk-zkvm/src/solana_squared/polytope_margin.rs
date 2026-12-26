@@ -19,6 +19,46 @@ use crate::reflective_tactics::{PreparedReflectiveRun, ReflectiveProblem, build_
 use crate::sem_vm::{SemVmStatement, SemVmZkProof};
 use dsig_binfield::BinZkProfile;
 
+pub mod settlement;
+
+/// Exact cash flows at the joint outcome, in lamports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settlement {
+    pub liability_owed: u64,
+    pub excess_collateral_refund: u64,
+}
+
+/// Evaluate Lean `rowAt` for every market before taking the net shortfall.
+/// Prompt changes the collateral bound, never the final value. Failure is a
+/// resolved outcome with its own integer row, while an absent outcome blocks.
+pub fn settle(posted: u64, coef: &[Vec<i64>], markets: &[(&MarketKey, Option<Outcome>)]) -> Result<Settlement, Why> {
+    if markets.is_empty() || coef.len() != markets.len() || markets.len() > super::portfolio::MOST_MARKETS {
+        return Err("portfolio market count mismatch");
+    }
+    let mut net = 0i128;
+    for (row, (key, outcome)) in coef.iter().zip(markets) {
+        let outcome = outcome.ok_or("unresolved polytope market")?;
+        let pays = key.pays(&outcome).ok_or("invalid polytope payout row")?;
+        if row.len() != pays.len() || pays.is_empty() {
+            return Err("portfolio leg count mismatch");
+        }
+        for (&c, pay) in row.iter().zip(pays) {
+            let term = i128::from(c).checked_mul(i128::from(pay)).ok_or(TOO_LARGE)?;
+            net = net.checked_add(term).ok_or(TOO_LARGE)?;
+        }
+    }
+    let owed = net.min(0).checked_neg().ok_or(TOO_LARGE)?;
+    let locked = i128::from(posted);
+    let refund = locked.checked_sub(owed).ok_or(TOO_LARGE)?;
+    if !(0..=locked).contains(&owed) || owed.checked_add(refund) != Some(locked) {
+        return Err("polytope liability exceeds collateral");
+    }
+    Ok(Settlement {
+        liability_owed: u64::try_from(owed).map_err(|_| TOO_LARGE)?,
+        excess_collateral_refund: u64::try_from(refund).map_err(|_| TOO_LARGE)?,
+    })
+}
+
 /// Cells of a group that a receiver goes through.
 pub const MOST_CELLS: usize = 1 << 16;
 /// Thresholds of a certificate, and pairs of them.
@@ -899,6 +939,27 @@ mod tests {
             }
         }
         assert!(some > 5, "{some}");
+    }
+
+    #[test]
+    fn settlement_uses_the_whole_signed_book_and_exact_failure_rows() {
+        let k = MarketKey { basis: Basis::Ranges { cuts: vec![10, 20] }, q: 101, rule: seen(eth(), Stat::Last), opens: 0, deadline: 9, epoch_slots: 1, hall: None };
+        let row = vec![vec![-2, -1, 1], vec![0, 1, 0]];
+        let resolve = |a, b| settle(202, &row, &[(&k, a), (&k, b)]);
+        let at = |x| Some(Outcome::Valid(x));
+        assert!(resolve(at(0), None).is_err());
+        assert_eq!(resolve(at(0), at(0)), Ok(Settlement { liability_owed: 202, excess_collateral_refund: 0 }));
+        assert_eq!(resolve(at(0), at(10)), Ok(Settlement { liability_owed: 101, excess_collateral_refund: 101 }));
+        assert_eq!(resolve(at(20), at(0)), Ok(Settlement { liability_owed: 0, excess_collateral_refund: 202 }));
+        // The thirds are 33, 34, 34. The failed long offsets 34.
+        assert_eq!(resolve(at(10), Some(Outcome::Failure)), Ok(Settlement { liability_owed: 67, excess_collateral_refund: 135 }));
+        assert_eq!(resolve(Some(Outcome::Failure), at(0)), Ok(Settlement { liability_owed: 66, excess_collateral_refund: 136 }));
+        assert!(settle(201, &row, &[(&k, at(0)), (&k, at(0))]).is_err());
+        assert!(settle(202, &row, &[(&k, at(0))]).is_err());
+        assert!(settle(202, &[vec![-1]], &[(&k, at(0))]).is_err());
+        let huge = MarketKey { q: u64::MAX, ..k };
+        assert!(settle(0, &[], &[]).is_err());
+        assert_eq!(settle(0, &vec![vec![i64::MAX; 3]; 2], &[(&huge, at(0)); 2]), Err(TOO_LARGE));
     }
 
     /// Terms from a market of the ledger, whose failure is even; and what is not a book.

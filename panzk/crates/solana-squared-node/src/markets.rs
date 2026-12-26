@@ -593,8 +593,10 @@ impl Markets {
             w.u64(res.cert.cost);
             w.u64(res.cert.discount);
         });
-        w.u32(self.polytope_covers.len() as u32);
-        self.polytope_covers.iter().for_each(|c| c.write(w));
+        // Old snapshots have no openings. Keep their bytes until the first new cover.
+        let extended = self.polytope_covers.iter().any(|c| c.position.is_some());
+        w.u32(self.polytope_covers.len() as u32 | (u32::from(extended) << 31));
+        self.polytope_covers.iter().for_each(|c| c.write(w, extended));
         // Markets are the final field in DeskState. Preserve the prior encoding until the first order.
         if self.root_orders.is_empty() && self.root_last.is_none() {
             return;
@@ -651,7 +653,12 @@ impl Markets {
             let cert = PrefixOptimalCert { cursor: r.u64()? as usize, boundary_price: r.u64()?, cost: r.u64()?, discount: r.u64()? };
             Some((seq, LadderFlowClearResult { cursor_before, cursor_after, net_quote_into_vault, net_base_out, cert }))
         })?;
-        let polytope_covers = (0..r.u32()?).map(|_| claims::PolytopeCoverRecord::read(r)).collect::<Option<_>>()?;
+        let header = r.u32()?;
+        let count = header & 0x7fff_ffff;
+        if count > claims::MOST_COVERS as u32 {
+            return None;
+        }
+        let polytope_covers = (0..count).map(|_| claims::PolytopeCoverRecord::read(r, header >> 31 != 0)).collect::<Option<_>>()?;
         let has_orders = !r.is_empty();
         let count = if has_orders { r.u32()? } else { 0 };
         let (mut used, mut total) = (BTreeSet::new(), 0);
@@ -989,6 +996,11 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.u8(9);
             b.bytes(&l.to_bytes());
         }
+        Proof::PolytopeSettle(release) => {
+            b.u8(12);
+            b.raw(&release.cover.bytes());
+            crate::wire::write_position(&mut b, &release.position);
+        }
         Proof::PolytopeCover(escrow) => {
             b.u8(11);
             b.root(&escrow.cover);
@@ -1057,6 +1069,11 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
+        12 => {
+            let cover = crate::wire::read_cover(r)?;
+            let position = crate::wire::read_position(r, &cover)?;
+            Proof::PolytopeSettle(Box::new(panzk_zkvm::solana_squared::polytope_margin::settlement::Release { cover, position }))
+        }
         11 => Proof::PolytopeCover(panzk_zkvm::solana_squared::evidence::PolytopeEscrow { cover: r.root()?, posted: r.u64()? }),
         10 => Proof::AutopoieticVenue(Box::new(panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg::from_bytes(r.slice(MOST)?)?)),
         _ => return None,
@@ -2144,6 +2161,14 @@ pub enum MarketQuote {
         salt: Root,
         #[serde(default)]
         prove_bands: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destinations: Option<claims::Destinations>,
+    },
+    /// Exact credits and transaction to sign once the portfolio has resolved.
+    PolytopeSettle {
+        escrow_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy: Option<claims::LegacyPosition>,
     },
 }
 
@@ -2212,8 +2237,11 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
                 "queuedOrders": m.root_orders.len(),
             }))
         }
-        MarketQuote::PortfolioMargin { markets, coef, prompt, salt, prove_bands } => {
-            claims::quote_portfolio_margin(env, m, markets, coef, *prompt, *salt, *prove_bands)
+        MarketQuote::PortfolioMargin { markets, coef, prompt, salt, prove_bands, destinations } => {
+            claims::quote_portfolio_margin(env, m, markets, coef, *prompt, *salt, *prove_bands, destinations.as_ref())
+        }
+        MarketQuote::PolytopeSettle { escrow_hex, legacy } => {
+            claims::quote_settlement(env, m, &state.ledger, escrow_hex, legacy.as_ref())
         }
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));

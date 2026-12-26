@@ -32,7 +32,8 @@ use panzk_zkvm::solana_squared::market_evidence::Shown;
 use panzk_zkvm::solana_squared::market_rule::Feed;
 use panzk_zkvm::solana_squared::partition_hall::{self, take_salt};
 use panzk_zkvm::solana_squared::partition_market::{Basis, HallTerms, Market, MarketKey, Move, Outcome, Payout, Redeemed, To, spend_salt, split_salt};
-use panzk_zkvm::solana_squared::polytope_margin::{self, PolytopeMarginCert};
+use panzk_zkvm::solana_squared::polytope_margin::{self, PolytopeMarginCert, Settlement};
+use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Plan, Position, Release};
 use panzk_zkvm::solana_squared::portfolio::{self, BandsCoverProof, CoverProof, Part};
 use panzk_zkvm::solana_squared::scoring_dealer::{
     DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment,
@@ -450,88 +451,204 @@ impl ScoringDealerVault {
     }
 }
 
-/// Verified cross-market polytope margin cover accepted in place of separable `cover[m]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PolytopeCoverRecord {
-    pub owner: Root,
-    pub markets: Vec<Root>,
-    pub posted: u64,
-    pub separable_collateral: u64,
-    pub bands_sets: Option<u64>,
-    pub cert_digest: [u8; 32],
-    pub salt: Root,
+/// The payer chooses both endpoints before signing the deposit. A shielded
+/// refund address is essential because all note payers share one pool key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Receiver {
+    Account { signer_pubkey_hex: String },
+    Note { payment_address_hex: String },
 }
 
-/// The posted position includes the prompt convention and the shape of each signed row.
-fn position(salt: Root, coef: &[Vec<i64>], prompt: bool) -> Root {
-    let mut w = BinWriter::new();
-    w.root(&salt);
-    w.u8(u8::from(prompt));
-    for row in coef {
-        w.u64(row.len() as u64);
-        for &n in row {
-            w.fixed(&n.to_le_bytes());
+impl Receiver {
+    fn destination(&self, env: &Env) -> Result<Destination, String> {
+        match self {
+            Self::Account { signer_pubkey_hex } => Ok(Destination::Account(crate::markets::holding(&decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?, 0))),
+            Self::Note { payment_address_hex } => {
+                let pool = env.pool.as_ref().ok_or("no shielded account")?.notes;
+                let address = Box::new(decode_hex_exact("payment_address_hex", payment_address_hex)?);
+                // Reject a malformed payment address before it can lock funds.
+                panzk_zkvm::solana_squared::shielded_note::pay_to(&dsig_realcrypto::mlkem_diversified::Address(*address), NATIVE, 1, &[0; 32])?;
+                Ok(Destination::Note { pool, address })
+            }
         }
     }
-    key_of(&blake3::derive_key("solana-squared polytope position v1", &w.finish()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destinations {
+    pub claimant: Receiver,
+    pub refund: Receiver,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+}
+
+/// An account cover saved before snapshots retained the position can be
+/// opened by reproducing its exact input. No new beneficiary can be added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyPosition {
+    pub salt: Root,
+    pub coef: Vec<Vec<i64>>,
+    pub prompt: bool,
+}
+
+fn position(env: &Env, salt: Root, coef: &[Vec<i64>], prompt: bool, destinations: Option<&Destinations>) -> Result<Position, String> {
+    let destinations = match destinations {
+        Some(d) => Some([d.claimant.destination(env)?, d.refund.destination(env)?]),
+        None => None,
+    };
+    Ok(Position { salt, coef: coef.to_vec(), prompt, destinations })
+}
+
+pub(crate) const MOST_COVERS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolytopeCoverRecord {
+    pub cover: Cover,
+    pub position: Option<Position>,
+    pub settled: Option<Settlement>,
+    /// Unsolicited L1 credits returned separately from the posted collateral.
+    pub extra: u64,
+}
+
+/// A live deposit must remain discoverable. Only a previously certified
+/// v1 script can reproduce the old rolling window at capacity. A refused
+/// new deposit has a failed check in its script and never reaches here.
+fn cover_slot(covers: &[PolytopeCoverRecord], replay_v1: bool) -> Result<Option<usize>, String> {
+    if covers.len() < MOST_COVERS {
+        return Ok(None);
+    }
+    if let Some(i) = covers.iter().position(|c| c.settled.is_some()) {
+        return Ok(Some(i));
+    }
+    if replay_v1 && covers.iter().all(|c| c.position.is_none()) {
+        return Ok(Some(0));
+    }
+    Err("all polytope escrows are live".into())
 }
 
 impl PolytopeCoverRecord {
-    /// Anyone signing the payment can reconstruct its destination from the quote and the payer.
     pub fn escrow(&self) -> PolytopeEscrow {
-        let mut w = BinWriter::new();
-        self.write(&mut w);
-        let cover = key_of(&blake3::derive_key("solana-squared polytope cover v1", &w.finish()));
-        PolytopeEscrow { cover, posted: self.posted }
+        self.cover.escrow()
     }
 
     pub fn backed(&self, ledger: &Ledger) -> bool {
         let escrow = self.escrow();
+        let (nonce, commitment, balance) = match self.settled {
+            Some(s) if s.liability_owed.checked_add(s.excess_collateral_refund) == Some(escrow.posted) => (2, escrow.closed(s, self.extra), 0),
+            Some(_) => return false,
+            None => (1, escrow.commitment(), escrow.posted),
+        };
         ledger.get(&escrow.address()).and_then(Account::as_vk).is_some_and(|v| {
-            v.vk == wide(&escrow.vk()) && v.commitment == wide(&escrow.commitment())
-                && v.nonce == 1 && net(&v.port, NATIVE) >= i128::from(self.posted)
+            v.vk == wide(&escrow.vk()) && v.commitment == wide(&commitment)
+                // Direct inbound credits are possible even after close.
+                && v.nonce == nonce && net(&v.port, NATIVE) >= i128::from(balance)
         })
     }
 
-    pub fn write(&self, w: &mut BinWriter) {
-        w.root(&self.owner);
-        w.u32(self.markets.len() as u32);
-        self.markets.iter().for_each(|m| w.root(m));
-        w.u64(self.posted);
-        w.u64(self.separable_collateral);
-        w.opt(self.bands_sets.as_ref(), |w, s| w.u64(*s));
-        w.fixed(&self.cert_digest);
-        w.root(&self.salt);
+    pub fn write(&self, w: &mut BinWriter, extended: bool) {
+        w.raw(&self.cover.bytes());
+        if extended {
+            w.opt(self.position.as_ref(), crate::wire::write_position);
+            w.opt(self.settled.as_ref(), |w, s| {
+                w.u64(s.liability_owed);
+                w.u64(s.excess_collateral_refund);
+                w.u64(self.extra);
+            });
+        }
     }
 
-    pub fn read(r: &mut BinReader<'_>) -> Option<Self> {
-        let owner = r.root()?;
-        let nm = r.u32()? as usize;
-        if nm == 0 || nm > portfolio::MOST_MARKETS {
-            return None;
-        }
-        let markets = (0..nm).map(|_| r.root()).collect::<Option<Vec<_>>>()?;
-        let posted = r.u64()?;
-        let separable_collateral = r.u64()?;
-        let bands_sets = r.opt(BinReader::u64)?;
-        let cert_digest = r.fixed()?;
-        let salt = r.root()?;
-        Some(Self { owner, markets, posted, separable_collateral, bands_sets, cert_digest, salt })
+    pub fn read(r: &mut BinReader<'_>, extended: bool) -> Option<Self> {
+        let cover = crate::wire::read_cover(r)?;
+        let (position, settled) = if extended {
+            let p = r.opt(|r| crate::wire::read_position(r, &cover))?;
+            let s = r.opt(|r| Some(Settlement { liability_owed: r.u64()?, excess_collateral_refund: r.u64()? }))?;
+            if p.is_none() && s.is_some() {
+                return None;
+            }
+            (p, s)
+        } else {
+            (None, None)
+        };
+        let extra = if settled.is_some() { r.u64()? } else { 0 };
+        Some(Self { cover, position, settled, extra })
     }
 
     pub fn view(&self) -> Value {
+        let c = &self.cover;
         json!({
-            "owner": hex::encode(address_of(&self.owner)),
+            "owner": hex::encode(address_of(&c.owner)),
             "escrow": hex::encode(address_of(&self.escrow().address())),
-            "markets": self.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
-            "posted": dec(self.posted),
-            "separableCollateral": dec(self.separable_collateral),
-            "savings": dec(self.separable_collateral.saturating_sub(self.posted)),
-            "bandsSets": self.bands_sets.map(dec),
-            "bands4Proven": self.bands_sets.is_some(),
-            "certDigest": hex::encode(self.cert_digest),
+            "markets": c.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
+            "posted": dec(c.posted),
+            "lockedLamports": dec(if self.settled.is_some() { 0 } else { c.posted }),
+            "settled": self.settled.is_some(),
+            "needsOpening": self.position.is_none(),
+            "extraLamportsReturned": dec(self.extra),
+            "liabilityOwed": self.settled.map(|s| dec(s.liability_owed)),
+            "excessCollateralRefund": self.settled.map(|s| dec(s.excess_collateral_refund)),
+            "positionHex": hex::encode(address_of(&c.position)),
+            "separableCollateral": dec(c.separable_collateral),
+            "savings": dec(c.separable_collateral.saturating_sub(c.posted)),
+            "bandsSets": c.bands_sets.map(dec),
+            "bands4Proven": c.bands_sets.is_some(),
+            "certDigest": hex::encode(c.cert_digest),
         })
     }
+}
+
+/// No amount or outcome comes from the caller. The observed legs of the
+/// release prove these same market states to a receiver of the batch.
+fn settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>) -> Result<(usize, Release, Plan), String> {
+    let at = key_of(&decode_hex_exact("escrow_hex", escrow_hex)?);
+    let i = m.polytope_covers.iter().position(|c| c.escrow().address() == at).ok_or("no such polytope escrow")?;
+    let record = &m.polytope_covers[i];
+    if record.settled.is_some() {
+        return Err("polytope escrow already settled".into());
+    }
+    if !record.backed(ledger) {
+        return Err("polytope escrow does not hold the posted amount".into());
+    }
+    let position = match (&record.position, legacy) {
+        (Some(p), None) => p.clone(),
+        (None, Some(p)) => position(env, p.salt, &p.coef, p.prompt, None)?,
+        _ => return Err("supply the original position only for a legacy cover".into()),
+    };
+    if position.destinations.is_none() && env.pool.as_ref().is_some_and(|p| p.notes == record.cover.owner) {
+        return Err("legacy note cover has no authenticated refund address".into());
+    }
+    let release = Release { cover: record.cover.clone(), position };
+    let markets = record.cover.markets.iter().map(|k| {
+        let h = m.claims.get(k).ok_or("missing polytope market")?;
+        Ok::<_, String>((&h.market.key, h.market.state.outcome))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let balance = u64::try_from(net(&vk_account(ledger, &at)?.port, NATIVE)).map_err(|_| "polytope escrow balance")?;
+    let plan = release.plan(&env.inst, balance, &markets)?;
+    Ok((i, release, plan))
+}
+
+pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>) -> Result<Value, String> {
+    use panzk_zkvm::solana_squared::step::{Moves, claims::Claim};
+    let (_, _, plan) = settlement(env, m, ledger, escrow_hex, legacy)?;
+    let slot = ledger.slot.checked_add(1).ok_or("slot overflow")?;
+    let tx = plan.tx();
+    let accounts = plan.accounts.iter().map(|&(key, amount)| {
+        let account = vk_account(ledger, &key)?;
+        let before = narrow(&account.commitment).ok_or("an account commitment")?;
+        let vk = narrow(&account.vk).ok_or("an account key")?;
+        let claim = Claim::Leg { tx, key, commitment: before, moves: Moves::lamports(signed(amount)?), before, vk, nonce: account.nonce, slot };
+        Ok::<_, String>(json!({ "address": hex::encode(address_of(&key)), "lamports": dec(amount),
+            "nonce": dec(account.nonce), "messageHex": hex::encode(wide(&claim.digest(&env.inst).ok_or("a receipt")?)) }))
+    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "escrow": escrow_hex, "slot": dec(slot), "txHex": hex::encode(address_of(&tx)),
+        "liabilityOwed": dec(plan.paid.liability_owed), "excessCollateralRefund": dec(plan.paid.excess_collateral_refund),
+        "extraLamportsReturned": dec(plan.extra), "accounts": accounts, "notes": plan.records.iter().map(|r| hex::encode(r.cm)).collect::<Vec<_>>(),
+    }))
 }
 
 /// A market as the last batch has it.
@@ -774,9 +891,21 @@ pub enum Act {
         bands_proof_hex: Option<String>,
         #[serde(default)]
         bands_sets: Option<u64>,
+        /// Omit only for a self-held account cover.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destinations: Option<Destinations>,
         salt: Root,
         payer: Payer,
         fee: u64,
+    },
+    /// Pay the beneficiaries fixed at posting. Receipts follow the account
+    /// order from the settlement quote. Notes need no receipt signature.
+    PolytopeSettle {
+        escrow_hex: String,
+        #[serde(default)]
+        receipts: Vec<Receipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy: Option<LegacyPosition>,
     },
 }
 
@@ -805,6 +934,11 @@ impl Taker {
 /// Every account of its owner that an act moves.
 pub fn touches(a: &Act) -> Vec<Root> {
     let signer = match a {
+        Act::PolytopeSettle { escrow_hex, receipts, .. } => {
+            return decode_hex_exact("", escrow_hex).map(|k| key_of(&k)).into_iter().chain(
+                receipts.iter().filter_map(|r| decode_hex_exact("", &r.signer_pubkey_hex).ok().map(|pk| crate::markets::holding(&pk, 0)))
+            ).collect();
+        }
         Act::Split { payer: Payer::Account { signer_pubkey_hex: s, .. }, .. }
         | Act::Merge { to: Taker::Account { signer_pubkey_hex: s, .. }, .. }
         | Act::Redeem { to: Taker::Account { signer_pubkey_hex: s, .. }, .. }
@@ -913,7 +1047,11 @@ impl Work {
             Act::Open { of } => {
                 // One that is over and whose account has only what was burned gives its place to a new one.
                 if m.claims.len() >= MOST_MARKETS {
-                    let over = m.claims.iter().find(|(k, h)| h.market.state.outcome.is_some() && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == i128::from(h.burned()))).map(|(k, _)| *k);
+                    let over = m.claims.iter().find(|(k, h)| {
+                        h.market.state.outcome.is_some()
+                            && !m.polytope_covers.iter().any(|c| c.settled.is_none() && c.cover.markets.contains(k))
+                            && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == i128::from(h.burned()))
+                    }).map(|(k, _)| *k);
                     m.claims.remove(&over.ok_or("this network has all the markets it takes at once: try again when one is over")?);
                 }
                 if of.asks().0 <= self.slot() {
@@ -949,9 +1087,10 @@ impl Work {
             Act::DealerTrade { market, receive, deliver, max_cost, min_payout, salt, payer, fee } => {
                 return self.dealer_trade(env, m, *market, receive, deliver, *max_cost, *min_payout, *salt, payer, *fee);
             }
-            Act::PolytopeCover { markets, coef, prompt, posted, cert_hex, bands_proof_hex, bands_sets, salt, payer, fee } => {
-                return self.polytope_cover(env, m, markets, coef, *prompt, *posted, cert_hex, bands_proof_hex.as_deref(), *bands_sets, *salt, payer, *fee);
+            Act::PolytopeCover { markets, coef, prompt, posted, cert_hex, bands_proof_hex, bands_sets, destinations, salt, payer, fee } => {
+                return self.polytope_cover(env, m, markets, coef, *prompt, *posted, cert_hex, bands_proof_hex.as_deref(), *bands_sets, destinations.as_ref(), *salt, payer, *fee);
             }
+            Act::PolytopeSettle { escrow_hex, receipts, legacy } => return self.polytope_settle(env, m, escrow_hex, receipts, legacy.as_ref()),
             Act::Split { of, payer, fee } => return self.split_all(env, m, of, payer, *fee),
             Act::Redeem { of, to, fee } => return self.redeem_all(m, of, to, *fee),
             Act::Merge { market, .. } | Act::Pay { market, .. } | Act::Bid { market, .. } | Act::Offer { market, .. } | Act::Take { market, .. } => *market,
@@ -964,6 +1103,7 @@ impl Work {
             | Act::SeedDealer { .. }
             | Act::DealerTrade { .. }
             | Act::PolytopeCover { .. }
+            | Act::PolytopeSettle { .. }
             | Act::Split { .. }
             | Act::Redeem { .. } => unreachable!("done above"),
             Act::Merge { sets, spends_hex, records: told, to, fee, .. } => {
@@ -1161,12 +1301,33 @@ impl Work {
         cert_hex: &str,
         bands_proof_hex: Option<&str>,
         bands_sets: Option<u64>,
+        destinations: Option<&Destinations>,
         salt: Root,
         payer: &Payer,
         fee: u64,
     ) -> Result<Value, String> {
         if markets.is_empty() || markets.len() > portfolio::MOST_MARKETS || markets.len() != coef.len() {
             return Err("portfolio market count mismatch".into());
+        }
+        let replace = cover_slot(&m.polytope_covers, destinations.is_none() && env.is_told())?;
+        let from = payer.account(env)?;
+        let position = position(env, salt, coef, prompt, destinations)?;
+        match (&position.destinations, payer) {
+            (None, Payer::Account { .. }) => {}
+            // A certified historical script may contain a spend that did
+            // not name a refund wallet. Never admit another such deposit.
+            (None, Payer::Note(_)) if env.is_told() => {}
+            (Some([_, Destination::Account(k)]), Payer::Account { .. }) if *k == from => {}
+            (Some([_, Destination::Note { pool, .. }]), Payer::Note(_)) if *pool == from => {}
+            _ => return Err("polytope refund must be to the funding account or its authorized note address".into()),
+        }
+        if let Some(Destinations { claimant: Receiver::Account { signer_pubkey_hex }, .. }) = destinations {
+            let pk = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
+            let at = crate::markets::holding(&pk, 0);
+            let account = vk_account(self.batch.ledger(), &at).map_err(|_| "missing polytope claimant account")?;
+            if account.vk != wide(&vk_of(&VkDesc::Signer(pk))) {
+                return Err("polytope claimant does not sign for the account".into());
+            }
         }
         let mut terms = Vec::with_capacity(markets.len());
         let mut separable_collateral = 0u64;
@@ -1193,17 +1354,20 @@ impl Work {
         };
         let cover = CoverProof::Polytope { posted, cert, bands_proof };
         let verified_posted = portfolio::verify_coef_cover(&terms, coef, prompt, &cover, env.profile())?;
-        let from = payer.account(env)?;
         let total = verified_posted.checked_add(fee).filter(|n| *n < LIMIT).ok_or("polytope collateral plus fee exceeds the ledger limit")?;
-        let record = PolytopeCoverRecord {
+        let cover = Cover {
             owner: from,
             markets: markets.to_vec(),
             posted: verified_posted,
             separable_collateral,
             bands_sets,
             cert_digest: *blake3::hash(&cert_bytes).as_bytes(),
-            salt: position(salt, coef, prompt),
+            position: position.digest(),
         };
+        // Replaying a v1 deposit and restoring its original snapshot must
+        // give exactly the same state and require the same opening.
+        let position = position.destinations.is_some().then_some(position);
+        let record = PolytopeCoverRecord { cover, position, settled: None, extra: 0 };
         // A fresh keyless account per cover. Both payer paths authorize its address and
         // the full debit. Only the fee leaves the two accounts.
         let escrow = record.escrow();
@@ -1222,11 +1386,65 @@ impl Work {
         ];
         self.run(&Transaction { salt, legs, fee, ..Transaction::default() }, vec![paid, Proof::PolytopeCover(escrow)])?;
         let out = record.view();
-        m.polytope_covers.push(record);
-        if m.polytope_covers.len() > 64 {
-            m.polytope_covers.remove(0);
+        if let Some(i) = replace {
+            m.polytope_covers.remove(i);
         }
+        m.polytope_covers.push(record);
         Ok(out)
+    }
+
+    /// The escrow, the resolved markets, signed account credits and at
+    /// most one shield operation form one transaction with no closing fee.
+    fn polytope_settle(&mut self, env: &Env, m: &mut Markets, escrow_hex: &str, receipts: &[Receipt], legacy: Option<&LegacyPosition>) -> Result<Value, String> {
+        let (i, release, plan) = settlement(env, m, self.batch.ledger(), escrow_hex, legacy)?;
+        if receipts.len() != plan.accounts.len() {
+            return Err("one signed receipt per polytope account credit".into());
+        }
+        let escrow = release.cover.escrow();
+        let debit = escrow.posted.checked_add(plan.extra).ok_or("polytope debit overflow")?;
+        let mut legs = vec![leg(escrow.address(), escrow.closed(plan.paid, plan.extra), -signed(debit)?, (NATIVE, 0), Auth::Claimed)];
+        let mut proofs = vec![Proof::PolytopeSettle(Box::new(release.clone()))];
+        for at in &release.cover.markets {
+            let market = &m.claims.get(at).ok_or("no such market")?.market;
+            let observed = market.leg(Move::Observe, self.slot())?;
+            legs.push(leg(*at, commitment(market), 0, (NATIVE, 0), Auth::Claimed));
+            proofs.push(Proof::Partition(Box::new(observed.leg)));
+        }
+        for (&(at, amount), receipt) in plan.accounts.iter().zip(receipts) {
+            let pk = decode_hex_exact("signer_pubkey_hex", &receipt.signer_pubkey_hex)?;
+            if crate::markets::holding(&pk, 0) != at {
+                return Err("another recipient for polytope credit".into());
+            }
+            let com = narrow(&vk_account(self.batch.ledger(), &at)?.commitment).ok_or("an account commitment")?;
+            legs.push(leg(at, com, signed(amount)?, (NATIVE, 0), Auth::Claimed));
+            proofs.push(Proof::Signed { desc: VkDesc::Signer(pk), signature: decode_hex_exact("a receipt signature", &receipt.signature_hex)? });
+        }
+        let mut shielded = None;
+        if let Some(pool) = plan.pool {
+            if env.pool.as_ref().is_none_or(|p| p.notes != pool) {
+                return Err("another pool for polytope notes".into());
+            }
+            let notes = self.state.notes.as_ref().ok_or("no shielded account")?;
+            let made = notes.shield(plan.notes, 1, Opening { exits: vec![], keys: plan.keys }, self.slot())?;
+            legs.push(leg(pool, made.after.commitment(), made.moved[0], (NATIVE, 0), Auth::Claimed));
+            proofs.push(Proof::Shielded(Box::new(made.leg)));
+            shielded = Some(made.after);
+        }
+        self.run(&Transaction { salt: plan.salt, legs, ..Transaction::default() }, proofs)?;
+        if let Some(after) = shielded {
+            let records = plan.records.iter().map(|r| ShieldedRecordWire {
+                commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None,
+            }).collect();
+            self.notes_made(env, after, plan.records.iter().map(|r| r.cm), records, true);
+        }
+        let c = &mut m.polytope_covers[i];
+        c.position = Some(release.position);
+        c.settled = Some(plan.paid);
+        c.extra = plan.extra;
+        if !c.backed(self.batch.ledger()) || net(&vk_account(self.batch.ledger(), &escrow.address())?.port, NATIVE) != 0 {
+            return Err("polytope escrow did not close".into());
+        }
+        Ok(c.view())
     }
 
     /// Notes of all of `of` for one payee, in one transaction.
@@ -1513,6 +1731,7 @@ pub fn quote_portfolio_margin(
     prompt: bool,
     salt: Root,
     prove_bands: bool,
+    destinations: Option<&Destinations>,
 ) -> Result<Value, String> {
     if markets.is_empty() || markets.len() > portfolio::MOST_MARKETS || markets.len() != coef.len() {
         return Err("portfolio market count mismatch".into());
@@ -1525,7 +1744,7 @@ pub fn quote_portfolio_margin(
         })
         .collect::<Result<_, _>>()?;
     let binding = portfolio::bands_binding(markets, &salt);
-    let position = position(salt, coef, prompt);
+    let position = position(env, salt, coef, prompt, destinations)?.digest();
     if prove_bands {
         let mut rng = XofRng::from_seed(env.seed(b"polytope-bands4", &[&binding]));
         let plan = portfolio::prove_coef_polytope_cover(&terms, coef, prompt, &binding, env.profile(), &mut rng)?;

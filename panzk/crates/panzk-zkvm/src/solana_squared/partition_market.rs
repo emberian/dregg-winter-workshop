@@ -97,6 +97,9 @@ pub enum Move {
     Take { name: Hash, notes: Vec<NoteRecord>, proof: Option<Box<SlabCircuitProof>>, to: Option<(To, u64)>, signature: [u8; 64] },
     /// What is stranded of a leg is burned.
     Burn { leg: u16 },
+    /// Read the final payout in another account's transaction. Only the
+    /// ledger nonce advances, leaving even the note anchors untouched.
+    Observe,
 }
 
 /// So much of a leg's note, for what the leg is paid.
@@ -164,7 +167,8 @@ impl Move {
                 s.sets = s.sets.saturating_sub(*sets);
                 -of_sets(*sets)?
             }
-            Move::Pay { .. } => 0,
+            Move::Observe if s.outcome.is_none() => return Err("unresolved polytope market".into()),
+            Move::Observe | Move::Pay { .. } => 0,
             Move::Resolve { .. } if slot < key.opens || slot >= key.deadline => return Err("a number outside the market's time".into()),
             Move::Resolve { number, .. } => {
                 s.outcome = Some(Outcome::Valid(*number));
@@ -270,6 +274,13 @@ impl MarketLeg {
         let scope = scope(inst, &short(&st.key));
         let mut after = before.clone();
         let moved = self.action.effect(key, &mut after, st.slot)?;
+        if matches!(self.action, Move::Observe) {
+            return if st.before == st.after && self.routed.is_empty() && st.deltas.as_slice() == [super::Delta { asset: NATIVE, delta: 0 }] {
+                Ok(())
+            } else {
+                Err("a market observation changed the account".into())
+            };
+        }
         let mut view = before.view.clone();
         view.advance(key.epoch(st.slot))?;
         match &self.action {
@@ -301,7 +312,7 @@ impl MarketLeg {
                     return Err("another number than the states shown say".into());
                 }
             }
-            Move::Unwind | Move::Clear { .. } | Move::Burn { .. } => {}
+            Move::Observe | Move::Unwind | Move::Clear { .. } | Move::Burn { .. } => {}
             Move::Redeem { notes, payout, with } => {
                 if !paid(&st.tx, &st.key, moved, payout, with) {
                     return Err("the transaction pays somebody else".into());
@@ -477,6 +488,13 @@ impl Market {
     pub fn leg(&self, action: Move, slot: u64) -> Result<Made, String> {
         let mut after = self.clone();
         let moved = action.effect(&self.key, &mut after.state, slot)?;
+        if matches!(action, Move::Observe) {
+            let mut before = self.state.clone();
+            before.view.nullifiers = before.view.nullifiers.prune(&[]);
+            before.hall = before.hall.as_ref().map(|h| h.part(None, h));
+            let leg = MarketLeg { key: self.key.clone(), before, action, routed: vec![] };
+            return Ok(Made { leg, after, moved });
+        }
         match &action {
             Move::Bid { deposit, terms, .. } | Move::Offer { deposit, terms, .. } => {
                 let m = partition_hall::market(&self.key).ok_or("a market without a hall")?;
@@ -783,6 +801,7 @@ impl Move {
                     put_payout(b, &Payout { to: *to, fee: *fee, salt: [0; 4] });
                 }
             }
+            Move::Observe => b.push(11),
             Move::Burn { leg } => {
                 b.push(10);
                 b.extend(leg.to_le_bytes());
@@ -842,6 +861,7 @@ impl Move {
                 Move::Take { name, notes, proof, to, signature }
             }
             10 => Move::Burn { leg: u16::from_le_bytes(take(b)?) },
+            11 => Move::Observe,
             _ => return None,
         })
     }

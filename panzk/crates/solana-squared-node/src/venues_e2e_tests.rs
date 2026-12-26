@@ -388,7 +388,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let quoted = quote(
         &n.member,
         &n.state,
-        &MarketQuote::PortfolioMargin { markets: mkts.clone(), coef: coef.clone(), prompt: false, salt, prove_bands: true },
+        &MarketQuote::PortfolioMargin { markets: mkts.clone(), coef: coef.clone(), prompt: false, salt, prove_bands: true, destinations: None },
     )
     .unwrap();
     let posted: u64 = quoted["posted"].as_str().unwrap().parse().unwrap();
@@ -403,9 +403,10 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
 
     let position = key_of(&decode_hex_exact("positionHex", quoted["positionHex"].as_str().unwrap()).unwrap());
     let certificate = *blake3::hash(&hex::decode(&cert_hex).unwrap()).as_bytes();
-    let escrow = |owner| crate::claims::PolytopeCoverRecord {
-        owner, markets: mkts.clone(), posted, separable_collateral: separable, bands_sets: Some(bands_sets), cert_digest: certificate, salt: position,
+    let address = |owner, position| panzk_zkvm::solana_squared::polytope_margin::settlement::Cover {
+        owner, markets: mkts.clone(), posted, separable_collateral: separable, bands_sets: Some(bands_sets), cert_digest: certificate, position,
     }.escrow().address();
+    let escrow = |owner| address(owner, position);
     let total = posted + FEE;
     let sign_cover = |n: &Net, amount: u64| {
         let tx = tx_of(&salt, &[], [alice.at(0), escrow(alice.at(0))].into_iter());
@@ -426,6 +427,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
                 cert_hex: cert_hex.clone(),
                 bands_proof_hex: Some(bands_proof_hex.clone()),
                 bands_sets: Some(bands_sets),
+                destinations: None,
                 salt,
                 payer: Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: sig_bad.clone() },
                 fee: FEE,
@@ -445,6 +447,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
                 cert_hex: cert_hex.clone(),
                 bands_proof_hex: Some(hex::encode(&bad_proof_bytes)),
                 bands_sets: Some(bands_sets),
+                destinations: None,
                 salt,
                 payer: Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: sig_bad.clone() },
                 fee: FEE,
@@ -452,13 +455,13 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
         })
         .is_empty());
 
-    let cover = |payer| MarketAct::Claims {
+    let cover = |payer, destinations| MarketAct::Claims {
         of: Act::PolytopeCover {
             markets: mkts.clone(), coef: coef.clone(), prompt: false, posted, cert_hex: cert_hex.clone(),
-            bands_proof_hex: Some(bands_proof_hex.clone()), bands_sets: Some(bands_sets), salt, payer, fee: FEE,
+            bands_proof_hex: Some(bands_proof_hex.clone()), bands_sets: Some(bands_sets), destinations, salt, payer, fee: FEE,
         },
     };
-    let account = |signature_hex| cover(Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex });
+    let account = |signature_hex| cover(Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex }, None);
     let had = n.has(&alice.at(0), NATIVE)[0];
     let at = escrow(alice.at(0));
     let fee_only = account(sign_cover(&n, FEE));
@@ -470,7 +473,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let short_at = escrow(short.at(0));
     let tx = tx_of(&salt, &[], [short.at(0), short_at].into_iter());
     let d = leg_message(&n.member.inst, &n.next(), tx, short.at(0), &short.pk(), Moves::lamports(-(total as i64))).unwrap();
-    let unfunded = cover(Payer::Account { signer_pubkey_hex: short.hex(), signature_hex: short.sign(&d) });
+    let unfunded = cover(Payer::Account { signer_pubkey_hex: short.hex(), signature_hex: short.sign(&d) }, None);
     assert!(!n.refused(unfunded).is_empty());
     assert_eq!(n.has(&short.at(0), NATIVE)[0], i128::from(total - 1));
     assert!(n.state.ledger.get(&short_at).is_none() && n.m().polytope_covers.is_empty());
@@ -519,11 +522,16 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
         kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()), body: decode_hex_exact("", &r.body_hex).unwrap(), cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
     }).collect::<Vec<_>>();
     let owned = amm::receive(&wallet, &sk, &records)[0].1;
-    let at = escrow(pool.notes);
+    let note = crate::claims::Receiver::Note { payment_address_hex: hex::encode(wallet.address(&wallet.index(&[1; 8])).0) };
+    let destinations = crate::claims::Destinations { claimant: note.clone(), refund: note };
+    let q = quote(&n.member, &n.state, &MarketQuote::PortfolioMargin {
+        markets: mkts.clone(), coef: coef.clone(), prompt: false, salt, prove_bands: false, destinations: Some(destinations.clone()),
+    }).unwrap();
+    let at = address(pool.notes, key_of(&decode_hex_exact("positionHex", q["positionHex"].as_str().unwrap()).unwrap()));
     let tx = tx_of(&salt, &[], [pool.notes, at].into_iter());
     let from_note = |n: &Net, amount| {
         let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, amount, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-        cover(Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None })))
+        cover(Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None })), Some(destinations.clone()))
     };
     let had = n.has(&pool.notes, NATIVE)[0];
     let fee_only = from_note(&n, FEE);
@@ -533,9 +541,43 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     assert_eq!(n.has(&pool.notes, NATIVE)[0], had);
     // Reuse the same input note. A failed payment must not consume its nullifier.
     let full = from_note(&n, total);
+    let mut anonymous = full.clone();
+    if let MarketAct::Claims { of: Act::PolytopeCover { destinations, .. } } = &mut anonymous {
+        *destinations = None;
+    }
+    assert!(n.refused(anonymous).contains("refund"));
     n.act(vec![full]);
     assert_eq!(n.has(&pool.notes, NATIVE)[0], had - i128::from(total));
     assert_eq!(n.has(&at, NATIVE)[0], i128::from(posted));
     assert_eq!(n.m().polytope_covers.len(), 2);
     assert!(n.m().polytope_covers.iter().all(|c| c.backed(&n.state.ledger)));
+    // The price was above every sold band. Recover the whole deposit as
+    // a spendable note at the address authorized by the original spend.
+    let close = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts: vec![], legacy: None } };
+    let res = n.act(vec![close.clone()]);
+    assert_eq!(res[0]["excessCollateralRefund"], json!(posted.to_string()));
+    assert_eq!(n.has(&at, NATIVE)[0], 0);
+    assert_eq!(n.has(&pool.notes, NATIVE)[0], had - i128::from(FEE));
+    let records = n.state.records.pool.iter().map(|r| NoteRecord {
+        kem: Box::new(decode_hex_exact("", &r.ciphertext_hex).unwrap()), body: decode_hex_exact("", &r.body_hex).unwrap(), cm: decode_hex_exact("", &r.commitment_hex).unwrap(),
+    }).collect::<Vec<_>>();
+    assert_eq!(amm::receive(&wallet, &sk, &records)[0].1.note.amount, posted);
+    assert!(n.refused(close).contains("already settled"));
+
+    // A v1 account deposit from a script and from a snapshot both require
+    // the original opening. Only the signing owner can collect the funds.
+    assert!(n.m().polytope_covers[0].position.is_none());
+    let at = escrow(alice.at(0));
+    let escrow_hex = hex::encode(address_of(&at));
+    let opening = |prompt| Some(crate::claims::LegacyPosition { salt, coef: coef.clone(), prompt });
+    let ask = |prompt| MarketQuote::PolytopeSettle { escrow_hex: escrow_hex.clone(), legacy: opening(prompt) };
+    assert!(quote(&n.member, &n.state, &ask(true)).is_err());
+    let q = quote(&n.member, &n.state, &ask(false)).unwrap();
+    let tx = key_of(&decode_hex_exact("tx", q["txHex"].as_str().unwrap()).unwrap());
+    let d = leg_message(&n.member.inst, &n.next(), tx, alice.at(0), &alice.pk(), Moves::lamports(posted as i64)).unwrap();
+    let receipt = crate::claims::Receipt { signer_pubkey_hex: alice.hex(), signature_hex: alice.sign(&d) };
+    let had = n.has(&alice.at(0), NATIVE)[0];
+    n.act(vec![MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex, receipts: vec![receipt], legacy: opening(false) } }]);
+    assert_eq!(n.has(&alice.at(0), NATIVE)[0], had + i128::from(posted));
+    assert_eq!(n.has(&at, NATIVE)[0], 0);
 }

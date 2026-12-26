@@ -461,8 +461,9 @@ pub fn home(vk: &Digest, floor: Option<&Digest>, commitment: &Digest, number: u6
 }
 
 /// A single posting of collateral. The node binds `cover` to the payer, position,
-/// markets and checked certificate. This key accepts only the initial deposit.
-/// There is no spending authority or withdrawal transition.
+/// markets and checked certificate. The initial credit and the one release
+/// have distinct commitments and nonces. Only the whole transaction can
+/// establish a release (see `step::claims::stripped`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolytopeEscrow {
     pub cover: Root,
@@ -480,6 +481,12 @@ impl PolytopeEscrow {
 
     pub fn address(&self) -> Root {
         step::home_of(&self.vk(), None, &self.commitment(), 0)
+    }
+
+    pub fn closed(&self, paid: super::polytope_margin::Settlement, extra: u64) -> Root {
+        step::short(&digest50(b"solana-squared.polytope-closed/v1", &[
+            &step::wide(&self.commitment()), &paid.liability_owed.to_le_bytes(), &paid.excess_collateral_refund.to_le_bytes(), &extra.to_le_bytes(),
+        ]))
     }
 
     fn check(&self, st: &LegStatement) -> Result<(), String> {
@@ -569,6 +576,8 @@ pub enum Proof {
     ScoringDealer(Box<ScoringDealerLeg>),
     /// The single credit of a cross-market collateral account.
     PolytopeCover(PolytopeEscrow),
+    /// No standalone leg authorizes this debit. Its market and payout legs are checked together.
+    PolytopeSettle(Box<super::polytope_margin::settlement::Release>),
     /// A keyless reversible min-plus tap-out `DarkLadder` transition.
     DarkLadder(Box<DarkLadderLeg>),
     /// A move of a venue that notes hold shares of.

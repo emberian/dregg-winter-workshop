@@ -263,6 +263,7 @@ pub fn stripped(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Proof
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
+            (_, Proof::PolytopeSettle(release)) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
             _ => check(&v, solana, c, p),
         };
         if let Err(e) = shown && !checked::pending() {

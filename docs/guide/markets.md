@@ -68,6 +68,37 @@ One transaction makes the sets in all of its markets, for one signature. One tra
 * **Joint outcomes with explicit failure rows (`JointAttainable`).** Every market may settle to its rule's value on a shared chain history *or* to `failure` (if nobody supplies evidence before deadline), so long legs hedge short legs only through their failure-row floor while mutually exclusive short legs net directly.
 * **Zero liquidation & unilateral holder exit.** Along every valid run, collateral covers every remaining joint outcome with no margin calls or liquidation steps (`polytope_vault_zero_liquidation`), every claim holder can exit alone (`polytope_holder_unilateral_exit`), and multi-strike portfolios strictly beat separable cover (`polytope_strictly_beats_separable_cover` — e.g. four bands over one price require one set instead of four when failure pays sold legs nothing).
 
+### Settle a portfolio in cash
+
+A node with claims markets can hold a single deposit against a signed portfolio. This pays one net claim when **every** market has an outcome. A market that reaches its deadline unproved contributes its actual even payout, including integer rounding. A market still waiting for evidence blocks settlement, even when its coefficients are all zero.
+
+1. Ask `POST /markets/quote` for `venue: "portfolio_margin"` with `markets` (ledger keys in order), `coef` (one signed row per key, one coefficient per leg), `prompt`, `salt` and `destinations`. Use the same inputs for `do: "polytope_cover"`, plus the quoted `posted` and `cert_hex`, the `payer` and the `fee`. The payer authorizes the escrow address and pays the fee in addition to the collateral. The address commits to both recipients through `positionHex`. The Rust client types are `polytope_margin::settlement::{Position, Cover}` in `panzk-zkvm`.
+2. Find the escrow's hex address under `polytopeCovers` on `GET /claims`. Ask `POST /markets/quote` for `{"venue":"polytope_settle","escrow_hex":"…"}`. Multiply each final leg payout by its signed coefficient and add across markets. The amount below zero is `liabilityOwed`. The owner gets `posted - liabilityOwed` as `excessCollateralRefund`. Direct L1 gifts to the escrow before settlement go to the owner separately as `extraLamportsReturned`.
+3. Check each quoted account credit and its `messageHex` against the expected transaction and next slot using `markets::leg_message`. Each receiving account signs its credit. Use one receipt per entry in `accounts`, in order. A repeated account receives one combined credit. Notes need no signatures. If the slot or nonce changes, get a fresh quote and signatures.
+4. Submit `{"act":"claims","of":{"do":"polytope_settle","escrow_hex":"…","receipts":[]}}` to `POST /market`. For account credits, put `{"signer_pubkey_hex":"…","signature_hex":"…"}` in the array for each signer. The zero-fee transaction pays all credits, empties the escrow and marks it settled. A second close fails. The node retains up to 64 covers and replaces only closed records.
+
+For an account payer and a claimant who wants a note, the funding instructions look like this.
+
+```json
+{
+  "destinations": {
+    "claimant": { "note": { "payment_address_hex": "…" } },
+    "refund": { "account": { "signer_pubkey_hex": "…" } }
+  }
+}
+```
+
+Account destinations must already exist. Each positive account credit needs a receipt for the same slot, so choose notes if the recipients cannot sign together. An account refund must identify the funding account. Omitting `destinations` makes an account cover self-held. A note payer must specify a refund payment address because its source account is the shared pool. Funding instructions and settlement amounts are public. The shielded pool publishes a record for each new note so its recipient can find and spend it.
+
+The CLI uses the same quote and submission endpoints. Omit the receipt argument for an all-note settlement.
+
+```sh
+solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --quote
+solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --receipt "$PUBKEY:$SIGNATURE"
+```
+
+For a self-held account cover without explicit destinations (including older deposits), `needsOpening` is true. To open it, pass `--legacy position.json` with the original `salt`, `coef` and `prompt` for both commands. The HTTP equivalent is the `legacy` field. Older note deposits without a committed refund address cannot identify the wallet entitled to the refund.
+
 ## From a program
 
 `GET /markets` has them under `claims`: each with its shape, its legs, what it asks and what it came to. `of` is what the account's key in the ledger is made of, so a client makes that key itself and compares (`Claims::key` in `dreggference/web/wallet-ext/wallet-wasm/src/claims.rs`).
@@ -89,9 +120,11 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `bid` | Pays for an order in the market's hall | The payer's signature on its leg, or the spend of a shielded note |
 | `offer` | Puts legs into an order to sell | A spend of a note of each leg |
 | `take` | Takes out what an order came to | The signature of the order's key on the transaction, a proof that the notes are those legs, and the signature of the account that has the lamports |
+| `polytope_cover` | Locks the verified cash margin for a portfolio | A margin certificate and the payer's signature or note spend |
+| `polytope_settle` | Pays the net liability and releases the remaining cash | The final market states and a receipt from each credited account |
 | `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
 
-The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. One that is over, and whose account has only what was burned, gives its place to the next that somebody opens. A market here looks at 64 batches at most.
+The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. A finished market can give its place to another once only burned funds remain and all covers referencing it have settled. A market here looks at 64 batches at most.
 
 ## What is seen
 

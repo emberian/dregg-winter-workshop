@@ -519,3 +519,204 @@ fn every_order_that_got_nothing_comes_back() {
     assert!(who.finds(&n, &at).is_empty());
     assert_eq!((n.has(&at, NATIVE)[0], had - n.has(&a.at(0), NATIVE)[0]), (0, i128::from(4 * FEE)), "all of it, but for the four fees");
 }
+
+/// The first market resolves on a real pool price. The second asks for
+/// a nonexistent account and must wait for the deadline's failure row.
+#[test]
+fn polytope_settlement_checks_every_market_and_pays_the_signed_destinations_once() {
+    use panzk_zkvm::solana_squared::market_rule::Rule;
+    use panzk_zkvm::solana_squared::step::claims::{Claim, stripped};
+    use crate::outcomes::Asks;
+
+    let (mut n, owner, holder) = two();
+    let from = n.slot() + 6;
+    let watch = Watch { from, every: 1, count: 1, asks: Asks::Last };
+    let mut missing = vec![];
+    let rule: Rule = outcomes::rule(Reads::TokensForSol, &watch, None, [0x777; 4]).unwrap();
+    rule.write(&mut missing);
+    let q = 1_000_000;
+    let markets: Vec<_> = n.act([None, Some(hex::encode(missing))].map(|rule_hex| MarketAct::Claims {
+        of: Act::Open { of: ClaimsConfig {
+            name: "Portfolio price".into(), reads: Reads::TokensForSol, shape: Shape::Ranges { cuts: vec![1] },
+            legs: vec!["Below".into(), "Above".into()], q, watch, given: None, rule_hex, deadline: from + 5, dealer: None,
+        } },
+    }).to_vec()).iter().map(|r| key_of(&decode_hex_exact("market", r["address_hex"].as_str().unwrap()).unwrap())).collect();
+    let receiver = |u: &User| Receiver::Account { signer_pubkey_hex: u.hex() };
+    let post = |n: &mut Net, markets: Vec<Root>, coef: Vec<Vec<i64>>, id, claimant| {
+        let salt = [id, 3, 4, 5];
+        let destinations = Some(Destinations { claimant, refund: receiver(&owner) });
+        let quote = quote(&n.member, &n.state, &MarketQuote::PortfolioMargin {
+            markets: markets.clone(), coef: coef.clone(), prompt: false, salt, prove_bands: false, destinations: destinations.clone(),
+        }).unwrap();
+        let cert_hex = quote["certHex"].as_str().unwrap().to_owned();
+        let posted = quote["posted"].as_str().unwrap().parse::<u64>().unwrap();
+        let at = Cover {
+            owner: owner.at(0), markets: markets.clone(), posted,
+            separable_collateral: quote["separableCollateral"].as_str().unwrap().parse().unwrap(),
+            cert_digest: *blake3::hash(&hex::decode(&cert_hex).unwrap()).as_bytes(), bands_sets: None,
+            position: key_of(&decode_hex_exact("position", quote["positionHex"].as_str().unwrap()).unwrap()),
+        }.escrow().address();
+        let tx = tx_of(&salt, &[], [owner.at(0), at].into_iter());
+        let d = leg_message(&n.member.inst, &n.next(), tx, owner.at(0), &owner.pk(), Moves::lamports(-signed(posted + FEE).unwrap())).unwrap();
+        let payer = Payer::Account { signer_pubkey_hex: owner.hex(), signature_hex: owner.sign(&d) };
+        let cover = Act::PolytopeCover {
+            markets, coef, prompt: false, posted, cert_hex, bands_proof_hex: None, bands_sets: None, destinations, salt, payer, fee: FEE,
+        };
+        let mut wrong = cover.clone();
+        if let Act::PolytopeCover { destinations: Some(d), .. } = &mut wrong {
+            d.refund = receiver(&holder);
+        }
+        assert!(n.refused(MarketAct::Claims { of: wrong }).contains("refund"));
+        let mut absent = cover.clone();
+        if let Act::PolytopeCover { destinations: Some(d), .. } = &mut absent {
+            d.claimant = receiver(&User(ed25519_dalek::SigningKey::from_bytes(&[0xdb; 32])));
+        }
+        assert!(n.refused(MarketAct::Claims { of: absent }).contains("missing polytope claimant account"));
+        // A real, existing replacement claimant still changes the
+        // escrow address and invalidates the funding signature.
+        let mut redirected = cover.clone();
+        if let Act::PolytopeCover { destinations: Some(d), .. } = &mut redirected {
+            d.claimant = receiver(&owner);
+        }
+        assert!(!n.refused(MarketAct::Claims { of: redirected }).is_empty());
+        let result = act(n, cover);
+        assert_eq!(result[0]["escrow"], hex::encode(address_of(&at)));
+        assert_eq!(n.has(&at, NATIVE)[0], i128::from(posted));
+        (at, posted)
+    };
+    let (worst, full) = post(&mut n, vec![markets[0]], vec![vec![0, -1]], 41, receiver(&holder));
+    let (partial, posted) = post(&mut n, markets.clone(), vec![vec![-2, -1], vec![0, -1]], 42, receiver(&holder));
+    let wallet = Holder::new(0xa7);
+    let (mixed, _) = post(&mut n, vec![markets[0]], vec![vec![-2, -1]], 43, Receiver::Note { payment_address_hex: hex::encode(wallet.address().0) });
+    assert_eq!((full, posted), (q, 3 * q));
+    let close = |at, receipts| MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts, legacy: None } };
+    assert!(n.refused(close(partial, vec![])).contains("unresolved"));
+    while n.slot() <= from + 2 {
+        n.batch(&[], vec![]);
+    }
+    assert!(matches!(n.m().claims[&markets[0]].market.state.outcome, Some(Outcome::Valid(_))));
+    assert!(n.m().claims[&markets[1]].market.state.outcome.is_none());
+    assert!(n.refused(close(partial, vec![])).contains("unresolved"));
+    assert_eq!(n.has(&partial, NATIVE)[0], i128::from(posted));
+
+    let receipts = |n: &Net, at, to: &[(&User, u64)]| {
+        let ask = MarketQuote::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), legacy: None };
+        let out = quote(&n.member, &n.state, &ask).unwrap();
+        let tx = key_of(&decode_hex_exact("tx", out["txHex"].as_str().unwrap()).unwrap());
+        assert_eq!(out["accounts"].as_array().unwrap().len(), to.len());
+        to.iter().enumerate().map(|(i, &(u, amount))| {
+            let d = leg_message(&n.member.inst, &n.next(), tx, u.at(0), &u.pk(), Moves::lamports(signed(amount).unwrap())).unwrap();
+            assert_eq!(out["accounts"][i]["messageHex"], hex::encode(d));
+            Receipt { signer_pubkey_hex: u.hex(), signature_hex: u.sign(&d) }
+        }).collect::<Vec<_>>()
+    };
+    let balances = |n: &Net| [&holder, &owner].map(|u| n.has(&u.at(0), NATIVE)[0]);
+    let [theirs, mine] = balances(&n);
+    let worst_case = close(worst, receipts(&n, worst, &[(&holder, q)]));
+    let res = n.act(vec![worst_case.clone()]);
+    assert_eq!((res[0]["liabilityOwed"].clone(), res[0]["excessCollateralRefund"].clone()), (json!(q.to_string()), json!("0")));
+    assert_eq!(balances(&n), [theirs + i128::from(q), mine]);
+    assert_eq!(n.has(&worst, NATIVE)[0], 0);
+    assert!(n.refused(worst_case).contains("already settled"));
+
+    // Inbox credits do not change the certified margin or prevent closing.
+    n.batch(&[(address_of(&mixed), 7)], vec![]);
+    let action = close(mixed, receipts(&n, mixed, &[(&owner, q + 7)]));
+    let res = n.act(vec![action]);
+    assert_eq!(res[0]["excessCollateralRefund"], q.to_string());
+    assert_eq!(res[0]["extraLamportsReturned"], "7");
+    assert_eq!(n.has(&mixed, NATIVE)[0], 0);
+    let notes = records(&n.state.records.pool).unwrap();
+    assert_eq!(amm::receive(&wallet.1, &wallet.0, &notes)[0].1.note.amount, q);
+    assert_eq!(balances(&n), [theirs + i128::from(q), mine + i128::from(q + 7)]);
+    while n.slot() <= from + 5 {
+        n.batch(&[], vec![]);
+    }
+    assert_eq!(n.m().claims[&markets[1]].market.state.outcome, Some(Outcome::Failure));
+    let owed = q + q / 2;
+    let refund = posted - owed;
+    let signed = receipts(&n, partial, &[(&holder, owed), (&owner, refund)]);
+    for receipt in &signed {
+        assert!(n.refused(close(partial, vec![receipt.clone()])).contains("one signed receipt"));
+        assert_eq!(n.has(&partial, NATIVE)[0], i128::from(posted));
+    }
+    let mut swapped = signed.clone();
+    swapped.reverse();
+    assert!(n.refused(close(partial, swapped)).contains("recipient"));
+    let action = close(partial, signed);
+    let body = serde_json::to_value(&action).unwrap();
+    assert_eq!(body["of"]["do"], "polytope_settle");
+    let [theirs, mine] = balances(&n);
+    let batch = n.batch(&[], vec![MempoolAction::Market { act: serde_json::from_value(body).unwrap() }]);
+    let result = batch.results[0].as_ref().unwrap();
+    assert_eq!(result["settled"], true);
+    assert_eq!(result["liabilityOwed"], owed.to_string());
+    assert_eq!(result["excessCollateralRefund"], refund.to_string());
+    assert_eq!(balances(&n), [theirs + i128::from(owed), mine + i128::from(refund)]);
+    assert_eq!(n.has(&partial, NATIVE)[0], 0);
+    assert!(n.refused(action).contains("already settled"));
+    assert!(n.m().polytope_covers.iter().all(|c| c.settled.is_some() && c.backed(&n.state.ledger)));
+
+    // Even a balanced but altered pair of credits is refused by the release
+    // check itself, before the signatures are considered.
+    let i = batch.proofs.iter().position(|p| matches!(p, Proof::PolytopeSettle(_))).unwrap();
+    let mut claims = batch.batch.claims().to_vec();
+    let Claim::Leg { nonce, .. } = &mut claims[i] else { unreachable!() };
+    *nonce = 2;
+    assert!(stripped(&n.member.world, &n.member.of, &claims, &batch.proofs).unwrap_err().contains("already settled"));
+    claims[i] = batch.batch.claims()[i].clone();
+    for (j, change) in [(i + 3, 1), (i + 4, -1)] {
+        let Claim::Leg { moves, .. } = &mut claims[j] else { unreachable!() };
+        moves.lamports += change;
+    }
+    assert!(stripped(&n.member.world, &n.member.of, &claims, &batch.proofs).unwrap_err().contains("polytope account receipt"));
+    let mut proofs = batch.proofs.clone();
+    let Proof::Partition(p) = &mut proofs[i + 2] else { unreachable!() };
+    p.before.outcome = Some(Outcome::Valid(0));
+    assert!(stripped(&n.member.world, &n.member.of, batch.batch.claims(), &proofs).is_err());
+}
+
+#[test]
+fn polytope_legacy_snapshot_reopens_only_the_signed_account_position() {
+    use clap::Parser;
+    let args = ["solana-squared", "polytope-settle", "--network", "network.toml", "--escrow", &"11".repeat(32), "--quote"];
+    assert!(matches!(crate::cli::Cli::try_parse_from(args).unwrap().command, crate::cli::Commands::PolytopeSettle { quote: true, .. }));
+    let mut old = BinWriter::new();
+    let (owner, market, salt) = ([1; 4], [2; 4], [3; 4]);
+    let mut rows = BinWriter::new();
+    rows.root(&salt);
+    rows.u8(0);
+    rows.u64(2);
+    rows.i64(-1);
+    rows.i64(0);
+    let digest = key_of(&blake3::derive_key("solana-squared polytope position v1", &rows.finish()));
+    old.root(&owner);
+    old.u32(1);
+    old.root(&market);
+    old.u64(100);
+    old.u64(100);
+    old.u8(0);
+    old.fixed(&[9; 32]);
+    old.root(&digest);
+    let raw = old.finish();
+    let mut r = BinReader::new(&raw);
+    let record = PolytopeCoverRecord::read(&mut r, false).unwrap();
+    assert!(r.is_empty() && record.position.is_none());
+    assert_eq!(record.escrow().cover, key_of(&blake3::derive_key("solana-squared polytope cover v1", &raw)));
+    let mut w = BinWriter::new();
+    record.write(&mut w, false);
+    assert_eq!(w.finish(), raw);
+    let mut p = Position { salt, coef: vec![vec![-1, 0]], prompt: false, destinations: None };
+    let mut full = vec![record.clone(); MOST_COVERS];
+    assert!(cover_slot(&full, false).is_err());
+    assert_eq!(cover_slot(&full, true), Ok(Some(0)));
+    full[3].position = Some(p.clone());
+    assert!(cover_slot(&full, true).is_err());
+    full[3].settled = Some(Settlement { liability_owed: 50, excess_collateral_refund: 50 });
+    assert_eq!(cover_slot(&full, false), Ok(Some(3)));
+    assert_eq!(p.digest(), digest);
+    p.prompt = true;
+    let mut w = BinWriter::new();
+    crate::wire::write_position(&mut w, &p);
+    assert!(crate::wire::read_position(&mut BinReader::new(&w.finish()), &record.cover).is_none());
+}
