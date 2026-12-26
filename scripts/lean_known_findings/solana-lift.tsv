@@ -6,14 +6,43 @@ premise never established	SolanaLift.Compile.Bushel.Chk.fits	size: comparison of
 premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	size: comparison bytes inside the input
 premise never established	SolanaLift.Consensus.Finality.Runs	run: the chain statement records what Svm computed at each bank
 premise never established	SolanaLift.Consensus.Finality.Within	run: each block's limits against its bank
+premise never established	SolanaLift.LastProof.HashSpec.Agree	meant: the invariant of run_val over a straight-line piece; hash_vals_at starts it with no room known
+premise never established	SolanaLift.LastProof.Opening.OpeningSound	cited: WHIR round-by-round soundness (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12
+premise never established	SolanaLift.LastProof.RowsSpec.Tracked	meant: the addresses the straight code follows, a heap room or the input; Shape checks it of each operand
+premise never established	SolanaLift.LastProof.Step.Does	run: what a run of the step code made of the memory; steps_exec gives the chain of them from StepOk
+premise never established	SolanaLift.LastProof.Step.Holds	run: Post where Pre held, on a run of the step code; steps_exec and chain_mem give it inside Chain
+premise never established	SolanaLift.Layout.Going	meant: the invariant of run_onward; program_follows builds it at the start, Going.step and call_onward keep it
+premise never established	SolanaLift.Layout.Meets	run: the run of the program comes to a call of which E holds (one side of run_same and run_onward)
+premise never established	SolanaLift.Layout.Roomy	meant: a field of Going, no region longer than an account may be; program_follows proves it at the start
+premise never established	SolanaLift.Layout.Sim.At	meant: the result relation of ld and st over the two layouts; Sim gives it, Step.at_ keeps it
 premise never established	SolanaLift.PartialConservation.Runs	run: each step reads the accounts and satisfies the circuit
 premise never established	SolanaLift.Path.LinksHold	run: the receiver's comparison of atom words with their links
 premise never established	SolanaLift.Path.ReqHolds	run: the request the hash and curve syscalls publish
 premise never established	SolanaLift.Path.StScoped	to prove: of every slab state the compiler builds
 premise never established	SolanaLift.Path.Table.Matches	run: the table's accesses are the path's records, in order
+premise never established	SolanaLift.Ran.Away	run: two accounts the callee writes back lie apart in the caller memory; came_back proves it under List.Pairwise
+premise never established	SolanaLift.Ran.Builtin	run: the program of the instruction is a precompile or owned by the native loader, read off the table
+premise never established	SolanaLift.Ran.Course.Careful	to prove: of the vault program invocations, from its code (keys kept, data sent, nothing executable or the sysvar written)
+premise never established	SolanaLift.Ran.Course.Comes	run: the run of the program comes to this call in this state (Meets from its start)
+premise never established	SolanaLift.Ran.Course.Hashed	run: the runtime epoch-rewards sysvar has a 32-byte parent blockhash, as every decoded one has
+premise never established	SolanaLift.Ran.Course.Steady	trust: the programs the run invokes (System, token) leave the same memory when asked the same twice
+premise never established	SolanaLift.Ran.Course.Tokens	trust: the token programs, files on the chain, change no account owner or length when the run invokes them
+premise never established	SolanaLift.Ran.Distinct	to prove: the key pointers of an invocation lead to different keys, from the vault code (Course.Careful.distinct)
+premise never established	SolanaLift.Ran.Log	run: the runs of I the executor made in an instruction; a builtin among them made none and kept our System accounts
+premise never established	SolanaLift.Ran.LogAll	run: the runs of I in each instruction of a transaction, by Log
+premise never established	SolanaLift.Ran.Native_.On	meant: KeptAt of the state, the invariant the native programs keep (Inv); resized_on is one step of it
+premise never established	SolanaLift.Ran.withinCompare	run: the memcmp result pointer is 4-aligned, as the runtime checks; compare_within proves it as Within
+premise never established	SolanaLift.Ran.withinFind	run: the runtime checks of a find-address call (seeds, out and bump apart); find_within proves it as Within
+premise never established	SolanaLift.Ran.withinKeccak	run: the runtime checks of a keccak call (at most 20000 slices, aligned, readable); hash_within proves it as Within
+premise never established	SolanaLift.Ran.withinPoint	run: a secp256r1 point call waits for its feature, as the runtime checks; point_within proves it as Within
+premise never established	SolanaLift.Ran.withinSysvar	run: a sysvar goes aligned and below the input, as the runtime checks; clock_within and rent_within prove it as Within
 premise never established	SolanaLift.Refine.AtSyscall	run: the decoded instruction at the pc is a syscall
 premise never established	SolanaLift.Refine.CallsTo	run: how Svm.exec resolves the call's target
 premise never established	SolanaLift.Refine.Lands	run: the jump target is a nonnegative pc
 premise never established	SolanaLift.SbpfZkExec.FramesRel	meant: the frame correspondence of the refinement
+premise never established	SolanaLift.SolanaSquared.Recorded	meant: the queue of the book (cfg) is chosen to begin with the deposits the vault recorded, in lamports
+premise never established	SolanaLift.SolanaSquared.Settled	run: the life of the vault: opened over an empty ledger, then batches its receiver checked (Checks) and other Moves
+premise never established	SolanaLift.SolanaSquared.Whole.Broke	trust: four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run
 premise never established	SolanaLift.Transfer.Input	run: the loader serializes state and instruction into the buffer
 proof[definitional-claim]	SolanaLift.SbpfZkExec.sext16_refines	meant: the interpreter's sign extension and signExtend unfold to one term
+shape[constant-checker]	SolanaLift.Vault.nothing	meant: the empty spec of quiet_kept, for handlers that say nothing of the accounts themselves
