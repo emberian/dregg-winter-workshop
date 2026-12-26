@@ -620,13 +620,13 @@ theorem venue_selector_one_hot {V : Nat} (hV : VenueCount V) {sel : Fin V → Na
       (extract_off_steps hV v'.isLt _ (fun i hi => hsell i v' hne hi))
   · exact (sched_ext (embed_extract_steps hV _ hbuy') (embed_extract_steps hV _ hsell')).symm
 
-/-- **The spend relation of a superposition order**: the five products of `FlowOrderNttSat` on the wide schedule, with the
+/-- **The spend relation of a superposition order**: the `flowRank + 1` (`26`) products of `FlowOrderNttSat` on the wide schedule, with the
 escrow's tag that of the selected venue and of that venue's own schedule, and the selector's constraints. -/
 structure SuperpositionOrderSat (V : Nat)
-    (aHat : Fin 4 → CrtVec4) (bAggHat : CrtVec4) (collateralPerLot : Nat)
+    (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
     (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64))
-    (escrowCm : List (BitVec 64)) (uDecomp : CrtVec4) (wDecomp : CrtPoly)
-    (rRaw : Fin 4 → Fin 256 → Int) (e1Tilde : Fin 4 → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+    (escrowCm : List (BitVec 64)) (uDecomp : CrtVecFlow) (wDecomp : CrtPoly)
+    (rRaw : Fin flowRank → Fin 256 → Int) (e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
     (sel : Fin V → Nat) (wide : FlowStepSchedule) (note : EscrowNoteOpening) : Prop where
   selector : VenueSelectorSat V sel wide
   spend : ∀ v : Fin V, sel v = 1 →
@@ -639,12 +639,12 @@ structure SuperpositionOrderSat (V : Nat)
 other venue, the escrow is the committed note with the tag of `v` and of that schedule, it covers the venue's own buy lots and
 sell lots, and `(u, w)` satisfies the decryption identity of `flowOrderNttSat_sound` for the wide schedule. -/
 theorem superpositionOrderSat_sound {V : Nat} (hV : VenueCount V)
-    (aHat : Fin 4 → CrtVec4) (sHat ePkHat : CrtVec4) (collateralPerLot : Nat)
+    (aHat : Fin flowRank → CrtVecFlow) (sHat ePkHat : CrtVecFlow) (collateralPerLot : Nat)
     (expectedAppTag : Fin V → FlowStepSchedule → List (BitVec 64))
-    (escrowCm : List (BitVec 64)) (uDecomp : CrtVec4) (wDecomp : CrtPoly)
-    (rRaw : Fin 4 → Fin 256 → Int) (e1Tilde : Fin 4 → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+    (escrowCm : List (BitVec 64)) (uDecomp : CrtVecFlow) (wDecomp : CrtPoly)
+    (rRaw : Fin flowRank → Fin 256 → Int) (e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
     (sel : Fin V → Nat) (wide : FlowStepSchedule) (note : EscrowNoteOpening)
-    (hsat : SuperpositionOrderSat V aHat (fun j => crtAdd (crtMatTransposeVec4 aHat sHat j) (ePkHat j))
+    (hsat : SuperpositionOrderSat V aHat (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
       collateralPerLot expectedAppTag escrowCm uDecomp wDecomp rRaw e1Tilde e2Tilde sel wide note) :
     ∃ v : Fin V,
       sel v = 1 ∧
@@ -655,9 +655,9 @@ theorem superpositionOrderSat_sound {V : Nat} (hV : VenueCount V)
       note.appTag = expectedAppTag v (extractVenue V v.val wide) ∧
       sumTicks (extractVenue V v.val wide).buySteps * collateralPerLot ≤ note.amount.toNat ∧
       sumTicks (extractVenue V v.val wide).sellSteps * collateralPerLot ≤ note.amount.toNat ∧
-      crtAdd wDecomp (crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (encodeIntPoly (e1Tilde k))))) =
-        crtAdd (crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (uDecomp k))))
-          (crtAdd (crtAdd (crtIntt256 (crtDot4 ePkHat (fun k => crtNtt256 (encodeIntPoly (rRaw k)))))
+      crtAdd wDecomp (crtIntt256 (crtDot sHat (fun k => crtNtt256 (encodeIntPoly (e1Tilde k))))) =
+        crtAdd (crtIntt256 (crtDot sHat (fun k => crtNtt256 (uDecomp k))))
+          (crtAdd (crtAdd (crtIntt256 (crtDot ePkHat (fun k => crtNtt256 (encodeIntPoly (rRaw k)))))
               (encodeIntPoly e2Tilde))
             (encodeScaledSchedule wide)) := by
   obtain ⟨v, hv1, hoff, hnarrow, hwide⟩ := venue_selector_one_hot hV hsat.selector
@@ -678,7 +678,7 @@ its ciphertext decrypts with. Only `u` and `w` are on the wire. -/
 structure SuperpositionOrder (V : Nat) where
   venue : Fin V
   sched : FlowStepSchedule
-  u : CrtVec4
+  u : CrtVecFlow
   w : CrtPoly
   noise : Fin 256 → Int
 
@@ -783,31 +783,31 @@ private theorem lifts_of_canonical {p : CrtPoly} (hp : p.Canonical) :
 
 /-! ### The key's mask of a ciphertext, and its sum over a batch -/
 
-def crtVecAdd (a b : CrtVec4) : CrtVec4 := fun k => crtAdd (a k) (b k)
+def crtVecAdd (a b : CrtVecFlow) : CrtVecFlow := fun k => crtAdd (a k) (b k)
 
 /-- The sum of the `u` of a batch. -/
-def crtVecSumBatch : List CrtVec4 → CrtVec4
+def crtVecSumBatch : List CrtVecFlow → CrtVecFlow
   | [] => fun _ => crtZero
   | u :: us => crtVecAdd u (crtVecSumBatch us)
 
 /-- `sᵀ u`: what a partial decryption takes off a ciphertext. -/
-def keyMask (sHat : CrtVec4) (u : CrtVec4) : CrtPoly :=
-  crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (u k)))
+def keyMask (sHat : CrtVecFlow) (u : CrtVecFlow) : CrtPoly :=
+  crtIntt256 (crtDot sHat (fun k => crtNtt256 (u k)))
 
-theorem keyMask_canonical (sHat u : CrtVec4) : (keyMask sHat u).Canonical :=
+theorem keyMask_canonical (sHat u : CrtVecFlow) : (keyMask sHat u).Canonical :=
   crtIntt256_canonical _
 
-theorem keyMask_add (sHat a b : CrtVec4) :
+theorem keyMask_add (sHat a b : CrtVecFlow) :
     keyMask sHat (crtVecAdd a b) = crtAdd (keyMask sHat a) (keyMask sHat b) := by
-  show crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (crtAdd (a k) (b k)))) =
-    crtAdd (crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (a k))))
-      (crtIntt256 (crtDot4 sHat (fun k => crtNtt256 (b k))))
+  show crtIntt256 (crtDot sHat (fun k => crtNtt256 (crtAdd (a k) (b k)))) =
+    crtAdd (crtIntt256 (crtDot sHat (fun k => crtNtt256 (a k))))
+      (crtIntt256 (crtDot sHat (fun k => crtNtt256 (b k))))
   have h : (fun k => crtNtt256 (crtAdd (a k) (b k))) =
       fun k => crtAdd (crtNtt256 (a k)) (crtNtt256 (b k)) :=
     funext fun k => crtNtt256_add (a k) (b k)
-  rw [h, crtDot4_add_right, crtIntt256_add]
+  rw [h, crtDot_add_right, crtIntt256_add]
 
-private theorem keyMask_zero (sHat : CrtVec4) : keyMask sHat (fun _ => crtZero) = crtZero := by
+private theorem keyMask_zero (sHat : CrtVecFlow) : keyMask sHat (fun _ => crtZero) = crtZero := by
   have hz : crtVecAdd (fun _ => crtZero) (fun _ => crtZero) = fun _ => crtZero := by
     funext k i; rfl
   have hadd := keyMask_add sHat (fun _ => crtZero) (fun _ => crtZero)
@@ -830,7 +830,7 @@ private theorem keyMask_zero (sHat : CrtVec4) : keyMask sHat (fun _ => crtZero) 
 
 /-- **The mask of the sum of a batch is the sum of the masks**: one partial decryption of the sum takes off what a partial
 decryption of each order would. -/
-theorem keyMask_sumBatch (sHat : CrtVec4) : ∀ us : List CrtVec4,
+theorem keyMask_sumBatch (sHat : CrtVecFlow) : ∀ us : List CrtVecFlow,
     keyMask sHat (crtVecSumBatch us) = crtSumBatch (us.map (keyMask sHat))
   | [] => keyMask_zero sHat
   | u :: us => by
@@ -839,7 +839,7 @@ theorem keyMask_sumBatch (sHat : CrtVec4) : ∀ us : List CrtVec4,
     rw [keyMask_add, keyMask_sumBatch sHat us]
 
 /-- The order's ciphertext decrypts under the key `ŝ` to its wide schedule, with its noise. -/
-def SuperpositionOrder.Decrypts {V : Nat} (sHat : CrtVec4) (o : SuperpositionOrder V) : Prop :=
+def SuperpositionOrder.Decrypts {V : Nat} (sHat : CrtVecFlow) (o : SuperpositionOrder V) : Prop :=
   o.w = crtAdd (crtAdd (keyMask sHat o.u) (encodeIntPoly o.noise)) (encodeScaledSchedule o.wide)
 
 /-- The noises of a batch, added up at each place. -/
@@ -847,12 +847,12 @@ def noiseSum {V : Nat} : List (SuperpositionOrder V) → Fin 256 → Int
   | [] => fun _ => 0
   | o :: os => fun i => o.noise i + noiseSum os i
 
-private def maskLift {V : Nat} (sHat : CrtVec4) : List (SuperpositionOrder V) → Fin 256 → Int
+private def maskLift {V : Nat} (sHat : CrtVecFlow) : List (SuperpositionOrder V) → Fin 256 → Int
   | [] => fun _ => 0
   | o :: os => fun i =>
     (crtReconstruct (keyMask sHat o.u i).1 (keyMask sHat o.u i).2 : Int) + maskLift sHat os i
 
-private theorem lifts_masks {V : Nat} (sHat : CrtVec4) : ∀ os : List (SuperpositionOrder V),
+private theorem lifts_masks {V : Nat} (sHat : CrtVecFlow) : ∀ os : List (SuperpositionOrder V),
     Lifts (crtSumBatch (os.map fun o => keyMask sHat o.u)) (maskLift sHat os)
   | [] => lifts_zero
   | o :: os => lifts_add (lifts_of_canonical (keyMask_canonical sHat o.u)) (lifts_masks sHat os)
@@ -862,7 +862,7 @@ private theorem slotOf_sum_cons (s : FlowStepSchedule) (ss : List FlowStepSchedu
   unfold slotOf
   split <;> rfl
 
-private theorem lifts_ciphertexts {V : Nat} (sHat : CrtVec4) : ∀ os : List (SuperpositionOrder V),
+private theorem lifts_ciphertexts {V : Nat} (sHat : CrtVecFlow) : ∀ os : List (SuperpositionOrder V),
     (∀ o ∈ os, o.Decrypts sHat) →
     Lifts (crtSumBatch (os.map (·.w)))
       (fun i => maskLift sHat os i + noiseSum os i +
@@ -880,7 +880,7 @@ private theorem lifts_ciphertexts {V : Nat} (sHat : CrtVec4) : ∀ os : List (Su
     simp only [maskLift, noiseSum, List.map_cons, slotOf_sum_cons, Int.natCast_add, Int.mul_add]
     omega
 
-private theorem lifts_opened {V : Nat} (sHat : CrtVec4) (os : List (SuperpositionOrder V))
+private theorem lifts_opened {V : Nat} (sHat : CrtVecFlow) (os : List (SuperpositionOrder V))
     (hdec : ∀ o ∈ os, o.Decrypts sHat) (eHint : Fin 256 → Int) :
     Lifts (crtSub (crtSumBatch (os.map (·.w)))
         (crtAdd (keyMask sHat (crtVecSumBatch (os.map (·.u)))) (encodeIntPoly eHint)))
@@ -982,7 +982,7 @@ the flood `eHint` that the seats add. Where the noises less the flood stay withi
 `2 ^ 38` lots, `W - D` rounds to the sum of the wide schedules, and for every venue `v` its block is the sum of the
 schedules of the orders for `v`: the buy demand and the sell supply at each tick are those orders' and nobody else's. -/
 theorem superposition_extracts_exact_per_venue_excess_demand
-    {V : Nat} (hV : VenueCount V) (sHat : CrtVec4)
+    {V : Nat} (hV : VenueCount V) (sHat : CrtVecFlow)
     (orders : List (SuperpositionOrder V))
     (hnarrow : ∀ o ∈ orders, Narrow V o.sched)
     (hdec : ∀ o ∈ orders, o.Decrypts sHat)
@@ -1017,12 +1017,12 @@ theorem superposition_extracts_exact_per_venue_excess_demand
 which every order of the epoch names, the ciphertext, and their own shares of the key. -/
 structure CoalitionView where
   directory : List (BitVec 64)
-  u : CrtVec4
+  u : CrtVecFlow
   w : CrtPoly
   keyShares : List Nat
 
 /-- The view of an order whose mask is `pad`, a member of all of `R_q`, in place of `⟨b, r⟩ + e₂`. -/
-def paddedOrderView (directory : List (BitVec 64)) (u : CrtVec4) (wide : FlowStepSchedule)
+def paddedOrderView (directory : List (BitVec 64)) (u : CrtVecFlow) (wide : FlowStepSchedule)
     (pad : CanonicalCrtPad) (keyShares : List Nat) : CoalitionView :=
   ⟨directory, u, crtAdd (encodeScaledSchedule wide) (padToCrtPoly pad), keyShares⟩
 
@@ -1038,7 +1038,7 @@ coalition holds of the key is what it would hold of any other, and takes no mask
 `s₂` may be the schedule that asks for nothing (`superposition_cover_has_no_venue`). -/
 theorem superposition_hides_target_venue
     {V : Nat} (v₁ v₂ : Fin V) (s₁ s₂ : FlowStepSchedule)
-    (directory : List (BitVec 64)) (u : CrtVec4)
+    (directory : List (BitVec 64)) (u : CrtVecFlow)
     {q : Nat} (hq : 1 < q) (d : Nat) (alphas invs : List Nat)
     (hlen_eq : alphas.length = invs.length) (hcorrupt_le : invs.length ≤ d)
     (hinv_pairs : ∀ p ∈ alphas.zip invs, (p.2 * p.1) % q = 1)

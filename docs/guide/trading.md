@@ -60,7 +60,7 @@ Where `/network` has `flow`, `POST /swap` takes an order that a private note pay
 | `venueId` | The shielded pool, 32 bytes in hex |
 | `until` | The last slot that the order is good in |
 | `spend` | The proof that spends your note into the escrow note (`Spend::to_bytes`) |
-| `flowCiphertext` | The order, encrypted to `flow.epochKey`: 16,968 bytes (`FlowOrderCiphertext`) |
+| `flowCiphertext` | The order, encrypted to `flow.epochKey`: 88,200 bytes (`FlowOrderCiphertext`) |
 | `payout`, `change` | The sealed records by which the wallet finds its notes |
 | `keeperCap` | What settles the order (`KeeperFillCap`): its side, its lots, its limit and who is paid. **The sequencer reads it**, and refuses an order without it |
 

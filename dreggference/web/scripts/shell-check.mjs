@@ -110,7 +110,7 @@ try {
   const yours = await page.locator('.shutter-pane[data-side="yours"]').innerText();
   const wire = await page.locator('.shutter-pane[data-side="wire"]').innerText();
   check("the shutter keeps the order's size on your side", /SOL/.test(yours) && !/2\.5 SOL/.test(wire), wire.slice(0, 160));
-  check("wire readout reports 16,968 B FlowOrderCiphertext and 4,096 B partial share", /16,968 B/.test(wire) && /4,096 B/.test(wire) && schema.properties?.wireBytesPerOrder?.const === 16968 && schema.properties?.tranches?.const?.length === 1, wire.slice(0, 200));
+  check("wire readout reports 88,200 B FlowOrderCiphertext and 4,096 B partial share", /88,200 B/.test(wire) && /4,096 B/.test(wire) && schema.properties?.wireBytesPerOrder?.const === 88200 && schema.properties?.tranches?.const?.length === 1, wire.slice(0, 200));
   if (SHOTS) await page.screenshot({ path: SHOTS + "wire-shutter.png", fullPage: true });
   await page.reload(); await page.waitForSelector("header.top nav a");
   check("the lens is kept over a reload", (await root()).lens === "wire");

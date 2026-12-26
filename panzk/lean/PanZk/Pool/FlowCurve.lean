@@ -21,12 +21,14 @@ Mechanization of the confidential flow-curve auction front-end (`panzk-zkvm`,
      two-sided invertibility (`intt256Q0_ntt256Q0`, `ntt256Q0_intt256Q0`, `crtIntt256_crtNtt256`,
      `crtNtt256_crtIntt256`), additive homomorphism (`crtNtt256_add`, `crtIntt256_add`), and
      bit-exact KAT agreement with `flow_curve.rs` (`rust_ntt_kat_agreement`).
-2. **5-NTT `Pool5Spend` Binding Soundness (`flowOrderNttSat_sound`)**:
-   - Evaluates `4` matrix-row NTT products (`Â_i · r̂_o`) and `1` inner-product NTT (`⟨b̂_agg, r̂_o⟩`)
-     tying `(buySteps, sellSteps)` in a funded `DRGPOOL5` `note5Commit` escrow note to `(u_o, w_o)`
-     with bounded `(r_o, etilde_1, etilde_2)` — proving every proof-passing order satisfies the
-     exact Module-LWE decryption equation with bounded intrinsic noise and valid funded collateral
-     (eliminating malformed-vector batch poisoning in `O(1)` constraints independent of `N`).
+2. **26-NTT `Pool5Spend` Binding Soundness (`flowOrderNttSat_sound`)**:
+   - Evaluates `25` matrix-row NTT products (`Â_i · r̂_o`) and `1` inner-product NTT (`⟨b̂_agg, r̂_o⟩`)
+     at module rank `k = flowRank = 25` (`N_lat = 6,400`, `>= 134`-bit PQ Core-SVP MLWE security
+     at `log₂ Q ≈ 121.99`) tying `(buySteps, sellSteps)` in a funded `DRGPOOL5` `note5Commit` escrow
+     note to `(u_o, w_o)` with bounded `(r_o, etilde_1, etilde_2)` — proving every proof-passing
+     order satisfies the exact Module-LWE decryption equation with bounded intrinsic noise and valid
+     funded collateral (eliminating malformed-vector batch poisoning in `O(1)` constraints
+     independent of `N`).
 3. **Homomorphic Batch Summation & Prefix-Sum Excess-Demand Exactness**:
    - `homomorphic_batch_sum_decrypt_linear`: summing `B` ciphertexts `(u_o, w_o)` and subtracting
      the committee's `4,096 B` Hint-MLWE partial decryption yields `Δ · (∑_o δ_o) + E_total (mod Q)`.
@@ -38,7 +40,7 @@ Mechanization of the confidential flow-curve auction front-end (`panzk-zkvm`,
      demand across `0..127`.
 4. **`2f`-Share Collusion View-Hiding Bijection (`flow_2f_collusion_view_hiding_bijection`)**:
    - Constructive two-sided bijection (`LeftInverse` and `RightInverse` in `Type`, zero
-     `Classical.choice`) on honest dealer degree-`2f` Shamir randomness over `R_{Q0} × R_{Q1}^4`
+     `Classical.choice`) on honest dealer degree-`2f` Shamir randomness over `R_{Q0} × R_{Q1}^{25}`
      mapping any candidate secret `s₀ ↔ s₁` while leaving all `m ≤ 2f` colluding validators' shares
      identically unchanged, plus batch-hint pad bijection hiding individual orders behind the
      batch aggregate.
@@ -915,135 +917,122 @@ theorem crtIntt256_add (a b : CrtPoly) :
   funext i
   exact Prod.ext (congrFun h0 i) (congrFun h1 i)
 
-/-! ## 3. Rank-4 Hint-MLWE Encryption, 5-NTT `Pool5Spend` Hook & Batch Summation -/
+/-! ## 3. Rank-`flowRank` Hint-MLWE Encryption, 26-NTT `Pool5Spend` Hook & Batch Summation -/
 
-/-- Rank-4 vector over `R_q` (`k = 4`). -/
-abbrev CrtVec4 := Fin 4 → CrtPoly
+/-- Module-LWE rank `k = 25` (`N_lat = 25 * 256 = 6,400`, `>= 134.2b` Chailloux-Loyer PQ /
+    `138.3b` `0.265β` PQ / `152.4b` classical Core-SVP MLWE security at `log₂ Q ≈ 121.99`). -/
+def flowRank : Nat := 25
 
-def crtDot4 (u v : CrtVec4) : CrtPoly :=
-  let p0 := crtPointwiseMul (u ⟨0, by decide⟩) (v ⟨0, by decide⟩)
-  let p1 := crtPointwiseMul (u ⟨1, by decide⟩) (v ⟨1, by decide⟩)
-  let p2 := crtPointwiseMul (u ⟨2, by decide⟩) (v ⟨2, by decide⟩)
-  let p3 := crtPointwiseMul (u ⟨3, by decide⟩) (v ⟨3, by decide⟩)
-  crtAdd (crtAdd p0 p1) (crtAdd p2 p3)
+/-- Rank-`k` vector over `R_q`. -/
+abbrev CrtVec (k : Nat) := Fin k → CrtPoly
 
-/-- Matrix-vector product `Â · r̂` in NTT domain (`4` NTT inner products). -/
-def crtMatVec4 (aHat : Fin 4 → CrtVec4) (rHat : CrtVec4) : CrtVec4 :=
-  fun i => crtDot4 (aHat i) rHat
+/-- Rank-`25` Hint-MLWE vector over `R_q` (`k = flowRank = 25`). -/
+abbrev CrtVecFlow := CrtVec flowRank
+
+/-- Modular sum of `f : Fin n → Nat` modulo `q`. -/
+def sumFinMod (q : Nat) : (n : Nat) → (Fin n → Nat) → Nat
+  | 0, _ => 0
+  | n + 1, f => (sumFinMod q n (fun i => f i.castSucc) + f ⟨n, Nat.lt_succ_self n⟩) % q
+
+private theorem sumFinMod_lt {q : Nat} (hq : 0 < q) : ∀ (n : Nat) (f : Fin n → Nat),
+    sumFinMod q n f < q
+  | 0, _ => hq
+  | _ + 1, _ => Nat.mod_lt _ hq
+
+private theorem sumFinMod_zero (q : Nat) : ∀ n : Nat, sumFinMod q n (fun _ => 0) = 0
+  | 0 => rfl
+  | n + 1 => by simp [sumFinMod, sumFinMod_zero q n]
+
+private theorem sumFinMod_mod (q : Nat) : ∀ (n : Nat) (f : Fin n → Nat),
+    sumFinMod q n (fun i => f i % q) = sumFinMod q n f
+  | 0, _ => rfl
+  | n + 1, f => by
+    simp only [sumFinMod]
+    rw [sumFinMod_mod q n (fun i => f i.castSucc), Nat.add_mod_mod]
+
+private theorem sumFinMod_congr (q : Nat) : ∀ {n : Nat} {f g : Fin n → Nat},
+    (∀ i, f i % q = g i % q) → sumFinMod q n f = sumFinMod q n g
+  | 0, _, _, _ => rfl
+  | n + 1, f, g, h => by
+    simp only [sumFinMod]
+    rw [sumFinMod_congr q (fun i => h i.castSucc), Nat.add_mod, h ⟨n, Nat.lt_succ_self n⟩, ← Nat.add_mod]
+
+private theorem sumFinMod_add (q : Nat) : ∀ (n : Nat) (f g : Fin n → Nat),
+    sumFinMod q n (fun i => f i + g i) = (sumFinMod q n f + sumFinMod q n g) % q
+  | 0, _, _ => by simp [sumFinMod]
+  | n + 1, f, g => by
+    simp only [sumFinMod]
+    rw [sumFinMod_add q n (fun i => f i.castSucc) (fun i => g i.castSucc)]
+    simp only [Nat.mod_add_mod, Nat.add_mod_mod]
+    congr 1; omega
+
+private theorem sumFinMod_mul_left (q c : Nat) : ∀ (n : Nat) (f : Fin n → Nat),
+    sumFinMod q n (fun i => c * f i) = (c * sumFinMod q n f) % q
+  | 0, _ => by simp [sumFinMod]
+  | n + 1, f => by
+    simp only [sumFinMod]
+    rw [sumFinMod_mul_left q c n (fun i => f i.castSucc)]
+    rw [mul_mod_right, Nat.mul_add, Nat.mod_add_mod]
+
+private theorem sumFinMod_mul_right (q c : Nat) (n : Nat) (f : Fin n → Nat) :
+    sumFinMod q n (fun i => f i * c) = (sumFinMod q n f * c) % q := by
+  have h1 : (fun i => f i * c) = (fun i => c * f i) := funext fun i => Nat.mul_comm _ _
+  rw [h1, sumFinMod_mul_left, Nat.mul_comm]
+
+private theorem sumFinMod_swap (q : Nat) : ∀ (m n : Nat) (F : Fin m → Fin n → Nat),
+    sumFinMod q m (fun i => sumFinMod q n (fun j => F i j)) =
+      sumFinMod q n (fun j => sumFinMod q m (fun i => F i j))
+  | 0, n, _ => (sumFinMod_zero q n).symm
+  | m + 1, n, F => by
+    simp only [sumFinMod]
+    rw [sumFinMod_swap q m n (fun i j => F i.castSucc j)]
+    rw [← sumFinMod_add q n]
+    exact (sumFinMod_mod q n _).symm
+
+/-- Modular inner product over `Fin k`. -/
+def dotMod (q k : Nat) (u v : Fin k → Nat) : Nat :=
+  sumFinMod q k (fun i => u i * v i)
+
+/-- Inner product `⟨u, v⟩` in `R_{Q0} × R_{Q1}` over arbitrary rank `k`. -/
+def crtDot {k : Nat} (u v : CrtVec k) : CrtPoly :=
+  fun idx =>
+    (dotMod q0 k (fun i => (u i idx).1) (fun i => (v i idx).1),
+     dotMod q1 k (fun i => (u i idx).2) (fun i => (v i idx).2))
+
+/-- Matrix-vector product `Â · r̂` in NTT domain (`k` NTT inner products). -/
+def crtMatVec {k : Nat} (aHat : Fin k → CrtVec k) (rHat : CrtVec k) : CrtVec k :=
+  fun i => crtDot (aHat i) rHat
 
 /-- Transpose matrix-vector product `Âᵀ · ŝ` in NTT domain. -/
-def crtMatTransposeVec4 (aHat : Fin 4 → CrtVec4) (sHat : CrtVec4) : CrtVec4 :=
-  fun j => crtDot4 (fun i => aHat i j) sHat
+def crtMatTransposeVec {k : Nat} (aHat : Fin k → CrtVec k) (sHat : CrtVec k) : CrtVec k :=
+  fun j => crtDot (fun i => aHat i j) sHat
 
-private def dot4Mod (q : Nat) (u v : Fin 4 → Nat) : Nat :=
-  let p0 := (u ⟨0, by decide⟩ * v ⟨0, by decide⟩) % q
-  let p1 := (u ⟨1, by decide⟩ * v ⟨1, by decide⟩) % q
-  let p2 := (u ⟨2, by decide⟩ * v ⟨2, by decide⟩) % q
-  let p3 := (u ⟨3, by decide⟩ * v ⟨3, by decide⟩) % q
-  (((p0 + p1) % q) + ((p2 + p3) % q)) % q
+theorem crtDot_canonical {k : Nat} (u v : CrtVec k) : (crtDot u v).Canonical := fun _ =>
+  ⟨sumFinMod_lt (by unfold q0; omega) k _, sumFinMod_lt (by unfold q1; omega) k _⟩
 
-private theorem dot4Mod_eq (q : Nat) (u v : Fin 4 → Nat) :
-    dot4Mod q u v =
-      (u ⟨0, by decide⟩ * v ⟨0, by decide⟩ + u ⟨1, by decide⟩ * v ⟨1, by decide⟩ +
-       u ⟨2, by decide⟩ * v ⟨2, by decide⟩ + u ⟨3, by decide⟩ * v ⟨3, by decide⟩) % q := by
-  unfold dot4Mod
-  dsimp only
-  simp only [Nat.add_mod_mod, Nat.mod_add_mod]
-  congr 1
-  omega
+private theorem mod_transpose (q k : Nat)
+    (A : Fin k → Fin k → Nat) (s r : Fin k → Nat) :
+    dotMod q k s (fun i => dotMod q k (A i) r) =
+      dotMod q k (fun j => dotMod q k (fun i => A i j) s) r := by
+  unfold dotMod
+  have hL : sumFinMod q k (fun i => s i * sumFinMod q k (fun j => A i j * r j)) =
+      sumFinMod q k (fun i => sumFinMod q k (fun j => s i * (A i j * r j))) :=
+    sumFinMod_congr q fun i => by rw [sumFinMod_mul_left, Nat.mod_mod]
+  have hR : sumFinMod q k (fun j => sumFinMod q k (fun i => A i j * s i) * r j) =
+      sumFinMod q k (fun j => sumFinMod q k (fun i => (A i j * s i) * r j)) :=
+    sumFinMod_congr q fun j => by rw [sumFinMod_mul_right, Nat.mod_mod]
+  rw [hL, hR, sumFinMod_swap]
+  refine sumFinMod_congr q fun j => congrArg (· % q) ?_
+  exact sumFinMod_congr q fun i => by
+    rw [← Nat.mul_assoc, Nat.mul_comm (s i) (A i j)]
 
-private theorem sum4_mul_mod_right (q a0 b0 a1 b1 a2 b2 a3 b3 : Nat) :
-    (a0 * (b0 % q) + a1 * (b1 % q) + a2 * (b2 % q) + a3 * (b3 % q)) % q =
-      (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3) % q :=
-  add_mod_congr
-    (add_mod_congr
-      (add_mod_congr (mul_mod_right a0 b0 q) (mul_mod_right a1 b1 q))
-      (mul_mod_right a2 b2 q))
-    (mul_mod_right a3 b3 q)
-
-private theorem sum4_mul_mod_left (q a0 b0 a1 b1 a2 b2 a3 b3 : Nat) :
-    ((a0 % q) * b0 + (a1 % q) * b1 + (a2 % q) * b2 + (a3 % q) * b3) % q =
-      (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3) % q :=
-  add_mod_congr
-    (add_mod_congr
-      (add_mod_congr (mul_mod_left a0 b0 q) (mul_mod_left a1 b1 q))
-      (mul_mod_left a2 b2 q))
-    (mul_mod_left a3 b3 q)
-
-private theorem mod_transpose_4x4 (q : Nat)
-    (A : Fin 4 → Fin 4 → Nat) (s r : Fin 4 → Nat) :
-    dot4Mod q s (fun i => dot4Mod q (A i) r) =
-      dot4Mod q (fun j => dot4Mod q (fun i => A i j) s) r := by
-  rw [dot4Mod_eq q s, dot4Mod_eq q (fun j => dot4Mod q (fun i => A i j) s) r]
-  rw [dot4Mod_eq q (A ⟨0, by decide⟩) r,
-      dot4Mod_eq q (A ⟨1, by decide⟩) r,
-      dot4Mod_eq q (A ⟨2, by decide⟩) r,
-      dot4Mod_eq q (A ⟨3, by decide⟩) r,
-      dot4Mod_eq q (fun i => A i ⟨0, by decide⟩) s,
-      dot4Mod_eq q (fun i => A i ⟨1, by decide⟩) s,
-      dot4Mod_eq q (fun i => A i ⟨2, by decide⟩) s,
-      dot4Mod_eq q (fun i => A i ⟨3, by decide⟩) s]
-  rw [sum4_mul_mod_right, sum4_mul_mod_left]
-  let a00 := A ⟨0, by decide⟩ ⟨0, by decide⟩
-  let a01 := A ⟨0, by decide⟩ ⟨1, by decide⟩
-  let a02 := A ⟨0, by decide⟩ ⟨2, by decide⟩
-  let a03 := A ⟨0, by decide⟩ ⟨3, by decide⟩
-  let a10 := A ⟨1, by decide⟩ ⟨0, by decide⟩
-  let a11 := A ⟨1, by decide⟩ ⟨1, by decide⟩
-  let a12 := A ⟨1, by decide⟩ ⟨2, by decide⟩
-  let a13 := A ⟨1, by decide⟩ ⟨3, by decide⟩
-  let a20 := A ⟨2, by decide⟩ ⟨0, by decide⟩
-  let a21 := A ⟨2, by decide⟩ ⟨1, by decide⟩
-  let a22 := A ⟨2, by decide⟩ ⟨2, by decide⟩
-  let a23 := A ⟨2, by decide⟩ ⟨3, by decide⟩
-  let a30 := A ⟨3, by decide⟩ ⟨0, by decide⟩
-  let a31 := A ⟨3, by decide⟩ ⟨1, by decide⟩
-  let a32 := A ⟨3, by decide⟩ ⟨2, by decide⟩
-  let a33 := A ⟨3, by decide⟩ ⟨3, by decide⟩
-  let s0 := s ⟨0, by decide⟩
-  let s1 := s ⟨1, by decide⟩
-  let s2 := s ⟨2, by decide⟩
-  let s3 := s ⟨3, by decide⟩
-  let r0 := r ⟨0, by decide⟩
-  let r1 := r ⟨1, by decide⟩
-  let r2 := r ⟨2, by decide⟩
-  let r3 := r ⟨3, by decide⟩
-  change (s0 * (a00 * r0 + a01 * r1 + a02 * r2 + a03 * r3) +
-          s1 * (a10 * r0 + a11 * r1 + a12 * r2 + a13 * r3) +
-          s2 * (a20 * r0 + a21 * r1 + a22 * r2 + a23 * r3) +
-          s3 * (a30 * r0 + a31 * r1 + a32 * r2 + a33 * r3)) % q =
-         ((a00 * s0 + a10 * s1 + a20 * s2 + a30 * s3) * r0 +
-          (a01 * s0 + a11 * s1 + a21 * s2 + a31 * s3) * r1 +
-          (a02 * s0 + a12 * s1 + a22 * s2 + a32 * s3) * r2 +
-          (a03 * s0 + a13 * s1 + a23 * s2 + a33 * s3) * r3) % q
-  congr 1
-  simp only [Nat.mul_add, Nat.add_mul]
-  have c00 : s0 * (a00 * r0) = a00 * s0 * r0 := by rw [← Nat.mul_assoc, Nat.mul_comm s0 a00]
-  have c01 : s0 * (a01 * r1) = a01 * s0 * r1 := by rw [← Nat.mul_assoc, Nat.mul_comm s0 a01]
-  have c02 : s0 * (a02 * r2) = a02 * s0 * r2 := by rw [← Nat.mul_assoc, Nat.mul_comm s0 a02]
-  have c03 : s0 * (a03 * r3) = a03 * s0 * r3 := by rw [← Nat.mul_assoc, Nat.mul_comm s0 a03]
-  have c10 : s1 * (a10 * r0) = a10 * s1 * r0 := by rw [← Nat.mul_assoc, Nat.mul_comm s1 a10]
-  have c11 : s1 * (a11 * r1) = a11 * s1 * r1 := by rw [← Nat.mul_assoc, Nat.mul_comm s1 a11]
-  have c12 : s1 * (a12 * r2) = a12 * s1 * r2 := by rw [← Nat.mul_assoc, Nat.mul_comm s1 a12]
-  have c13 : s1 * (a13 * r3) = a13 * s1 * r3 := by rw [← Nat.mul_assoc, Nat.mul_comm s1 a13]
-  have c20 : s2 * (a20 * r0) = a20 * s2 * r0 := by rw [← Nat.mul_assoc, Nat.mul_comm s2 a20]
-  have c21 : s2 * (a21 * r1) = a21 * s2 * r1 := by rw [← Nat.mul_assoc, Nat.mul_comm s2 a21]
-  have c22 : s2 * (a22 * r2) = a22 * s2 * r2 := by rw [← Nat.mul_assoc, Nat.mul_comm s2 a22]
-  have c23 : s2 * (a23 * r3) = a23 * s2 * r3 := by rw [← Nat.mul_assoc, Nat.mul_comm s2 a23]
-  have c30 : s3 * (a30 * r0) = a30 * s3 * r0 := by rw [← Nat.mul_assoc, Nat.mul_comm s3 a30]
-  have c31 : s3 * (a31 * r1) = a31 * s3 * r1 := by rw [← Nat.mul_assoc, Nat.mul_comm s3 a31]
-  have c32 : s3 * (a32 * r2) = a32 * s3 * r2 := by rw [← Nat.mul_assoc, Nat.mul_comm s3 a32]
-  have c33 : s3 * (a33 * r3) = a33 * s3 * r3 := by rw [← Nat.mul_assoc, Nat.mul_comm s3 a33]
-  rw [c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33]
-  omega
-
-/-- Exact rank-4 NTT transpose adjoint identity: `⟨ŝ, Â · r̂⟩ = ⟨Âᵀ · ŝ, r̂⟩` in `R_{Q0} × R_{Q1}`. -/
-theorem crtDot4_matVec_eq_transpose (aHat : Fin 4 → CrtVec4) (sHat rHat : CrtVec4) :
-    crtDot4 sHat (crtMatVec4 aHat rHat) = crtDot4 (crtMatTransposeVec4 aHat sHat) rHat := by
+/-- Exact rank-`k` NTT transpose adjoint identity: `⟨ŝ, Â · r̂⟩ = ⟨Âᵀ · ŝ, r̂⟩` in `R_{Q0} × R_{Q1}`. -/
+theorem crtDot_matVec_eq_transpose {k : Nat} (aHat : Fin k → CrtVec k) (sHat rHat : CrtVec k) :
+    crtDot sHat (crtMatVec aHat rHat) = crtDot (crtMatTransposeVec aHat sHat) rHat := by
   funext idx
   apply Prod.ext
-  · exact mod_transpose_4x4 q0 (fun i j => (aHat i j idx).1) (fun i => (sHat i idx).1) (fun j => (rHat j idx).1)
-  · exact mod_transpose_4x4 q1 (fun i j => (aHat i j idx).2) (fun i => (sHat i idx).2) (fun j => (rHat j idx).2)
+  · exact mod_transpose q0 k (fun i j => (aHat i j idx).1) (fun i => (sHat i idx).1) (fun j => (rHat j idx).1)
+  · exact mod_transpose q1 k (fun i j => (aHat i j idx).2) (fun i => (sHat i idx).2) (fun j => (rHat j idx).2)
 
 /-- Step-delta schedule over `128` buy ticks (`0..127`) and `128` sell ticks (`128..255`). -/
 structure FlowStepSchedule where
@@ -1076,20 +1065,20 @@ structure EscrowNoteOpening where
   appTag : List (BitVec 64)
   salt : List (BitVec 64)
 
-/-- **5-NTT `Pool5Spend` Relation (`flowOrderNttSat`)**:
-    Evaluates the `4` matrix-row NTT products `Â_i · r̂_o` and `1` inner-product NTT `⟨b̂_agg, r̂_o⟩`,
-    verifies `note5Commit` matches `escrowCm`, checks funded collateral cover for both buy and sell
-    step totals, and bounds `(r_o, etilde_1, etilde_2)`. -/
+/-- **26-NTT `Pool5Spend` Relation (`FlowOrderNttSat`)**:
+    Evaluates the `flowRank` (`25`) matrix-row NTT products `Â_i · r̂_o` and `1` inner-product NTT
+    `⟨b̂_agg, r̂_o⟩`, verifies `note5Commit` matches `escrowCm`, checks funded collateral cover for
+    both buy and sell step totals, and bounds `(r_o, etilde_1, etilde_2)`. -/
 structure FlowOrderNttSat
-    (aHat : Fin 4 → CrtVec4)
-    (bAggHat : CrtVec4)
+    (aHat : Fin flowRank → CrtVecFlow)
+    (bAggHat : CrtVecFlow)
     (collateralPerLot : Nat)
     (expectedAppTag : FlowStepSchedule → List (BitVec 64))
     (escrowCm : List (BitVec 64))
-    (uDecomp : CrtVec4)
+    (uDecomp : CrtVecFlow)
     (wDecomp : CrtPoly)
-    (rRaw : Fin 4 → Fin 256 → Int)
-    (e1Tilde : Fin 4 → Fin 256 → Int)
+    (rRaw : Fin flowRank → Fin 256 → Int)
+    (e1Tilde : Fin flowRank → Fin 256 → Int)
     (e2Tilde : Fin 256 → Int)
     (sched : FlowStepSchedule)
     (note : EscrowNoteOpening) : Prop where
@@ -1097,15 +1086,15 @@ structure FlowOrderNttSat
   app_tag_eq : note.appTag = expectedAppTag sched
   buy_funded : sumTicks sched.buySteps * collateralPerLot ≤ note.amount.toNat
   sell_funded : sumTicks sched.sellSteps * collateralPerLot ≤ note.amount.toNat
-  r_short : ∀ k : Fin 4, IntNormLe 4 (rRaw k)
-  e1_short : ∀ k : Fin 4, IntNormLe (4 + 2 ^ 15) (e1Tilde k)
+  r_short : ∀ k : Fin flowRank, IntNormLe 4 (rRaw k)
+  e1_short : ∀ k : Fin flowRank, IntNormLe (4 + 2 ^ 15) (e1Tilde k)
   e2_short : IntNormLe (4 + 2 ^ 17) e2Tilde
   u_ntt_rel :
-    let rHat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (rRaw k))
-    ∀ i : Fin 4, uDecomp i = crtAdd (crtIntt256 (crtMatVec4 aHat rHat i)) (encodeIntPoly (e1Tilde i))
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    ∀ i : Fin flowRank, uDecomp i = crtAdd (crtIntt256 (crtMatVec aHat rHat i)) (encodeIntPoly (e1Tilde i))
   w_ntt_rel :
-    let rHat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (rRaw k))
-    wDecomp = crtAdd (crtAdd (crtIntt256 (crtDot4 bAggHat rHat)) (encodeIntPoly e2Tilde))
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    wDecomp = crtAdd (crtAdd (crtIntt256 (crtDot bAggHat rHat)) (encodeIntPoly e2Tilde))
                      (encodeScaledSchedule sched)
 
 theorem intNormLe_of_range {B : Nat} {e : Fin 256 → Int} (lo : ∀ i, -(B : Int) ≤ e i) (hi : ∀ i, e i ≤ B) : IntNormLe B e :=
@@ -1113,87 +1102,88 @@ theorem intNormLe_of_range {B : Nat} {e : Fin 256 → Int} (lo : ∀ i, -(B : In
 
 /-- **Whoever has a funded note can make the order**: any short `r`, `ẽ₁`, `ẽ₂` and the ciphertext computed from them satisfy the relation, for
 the note that carries the schedule's tag and covers both sides of it. -/
-theorem flowOrderNttSat_complete (aHat : Fin 4 → CrtVec4) (bAggHat : CrtVec4) (collateralPerLot : Nat)
-    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin 4 → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
+theorem flowOrderNttSat_complete (aHat : Fin flowRank → CrtVecFlow) (bAggHat : CrtVecFlow) (collateralPerLot : Nat)
+    (expectedAppTag : FlowStepSchedule → List (BitVec 64)) (rRaw e1Tilde : Fin flowRank → Fin 256 → Int) (e2Tilde : Fin 256 → Int)
     (sched : FlowStepSchedule) (asset owner salt : List (BitVec 64)) (amount : BitVec 64)
     (buy : sumTicks sched.buySteps * collateralPerLot ≤ amount.toNat) (sell : sumTicks sched.sellSteps * collateralPerLot ≤ amount.toNat)
     (hr : ∀ k, IntNormLe 4 (rRaw k)) (h1 : ∀ k, IntNormLe (4 + 2 ^ 15) (e1Tilde k)) (h2 : IntNormLe (4 + 2 ^ 17) e2Tilde) :
-    let rHat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
     FlowOrderNttSat aHat bAggHat collateralPerLot expectedAppTag (note5Commit asset amount owner (expectedAppTag sched) salt)
-      (fun i => crtAdd (crtIntt256 (crtMatVec4 aHat rHat i)) (encodeIntPoly (e1Tilde i)))
-      (crtAdd (crtAdd (crtIntt256 (crtDot4 bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule sched))
+      (fun i => crtAdd (crtIntt256 (crtMatVec aHat rHat i)) (encodeIntPoly (e1Tilde i)))
+      (crtAdd (crtAdd (crtIntt256 (crtDot bAggHat rHat)) (encodeIntPoly e2Tilde)) (encodeScaledSchedule sched))
       rRaw e1Tilde e2Tilde sched ⟨asset, amount, owner, expectedAppTag sched, salt⟩ :=
   ⟨rfl, rfl, buy, sell, hr, h1, h2, fun _ => rfl, rfl⟩
 
-theorem crtDot4_add_right (u v1 v2 : CrtVec4) :
-    crtDot4 u (fun k => crtAdd (v1 k) (v2 k)) = crtAdd (crtDot4 u v1) (crtDot4 u v2) := by
+theorem crtDot_add_right {k : Nat} (u v1 v2 : CrtVec k) :
+    crtDot u (fun i => crtAdd (v1 i) (v2 i)) = crtAdd (crtDot u v1) (crtDot u v2) := by
   funext idx
-  unfold crtDot4 crtAdd crtPointwiseMul
-  dsimp only
+  unfold crtDot crtAdd dotMod
   apply Prod.ext
-  · simp only [Nat.mul_mod_mod, Nat.add_mod_mod, Nat.mod_add_mod, Nat.mul_add]
-    congr 1; omega
-  · simp only [Nat.mul_mod_mod, Nat.add_mod_mod, Nat.mod_add_mod, Nat.mul_add]
-    congr 1; omega
+  · dsimp only
+    rw [← sumFinMod_add]
+    exact sumFinMod_congr q0 fun i => by rw [mul_mod_right, Nat.mul_add]
+  · dsimp only
+    rw [← sumFinMod_add]
+    exact sumFinMod_congr q1 fun i => by rw [mul_mod_right, Nat.mul_add]
 
-private theorem crtDot4_add_left (u1 u2 v : CrtVec4) :
-    crtDot4 (fun k => crtAdd (u1 k) (u2 k)) v = crtAdd (crtDot4 u1 v) (crtDot4 u2 v) := by
+theorem crtDot_add_left {k : Nat} (u1 u2 v : CrtVec k) :
+    crtDot (fun i => crtAdd (u1 i) (u2 i)) v = crtAdd (crtDot u1 v) (crtDot u2 v) := by
   funext idx
-  unfold crtDot4 crtAdd crtPointwiseMul
-  dsimp only
+  unfold crtDot crtAdd dotMod
   apply Prod.ext
-  · simp only [Nat.mod_mul_mod, Nat.add_mod_mod, Nat.mod_add_mod, Nat.add_mul]
-    congr 1; omega
-  · simp only [Nat.mod_mul_mod, Nat.add_mod_mod, Nat.mod_add_mod, Nat.add_mul]
-    congr 1; omega
+  · dsimp only
+    rw [← sumFinMod_add]
+    exact sumFinMod_congr q0 fun i => by rw [mul_mod_left, Nat.add_mul]
+  · dsimp only
+    rw [← sumFinMod_add]
+    exact sumFinMod_congr q1 fun i => by rw [mul_mod_left, Nat.add_mul]
 
-/-- **5-NTT `Pool5Spend` Binding Soundness (`flowOrderNttSat_sound`)**:
-    When `b̂_agg = Âᵀ · ŝ + ê_pk`, every order satisfying `FlowOrderNttSat` is backed by a funded
-    `note5Commit` escrow note AND satisfies the exact Module-LWE cancellation law
+/-- **26-NTT `Pool5Spend` Binding Soundness (`flowOrderNttSat_sound`)**:
+    When `b̂_agg = Âᵀ · ŝ + ê_pk` at rank `k = flowRank = 25`, every order satisfying
+    `FlowOrderNttSat` is backed by a funded `note5Commit` escrow note AND satisfies the exact
+    Module-LWE cancellation law
     `w_o = sᵀ u_o + (⟨e_pk, r_o⟩ + etilde_2 - ⟨s, etilde_1⟩) + Δ · δ_o` (stated addition-positively
     as `w_o + ⟨s, etilde_1⟩ = sᵀ u_o + ⟨e_pk, r_o⟩ + etilde_2 + Δ · δ_o` in `R_{Q0} × R_{Q1}`),
     preventing malformed-vector batch poisoning in `O(1)` constraints independent of `N`. -/
 theorem flowOrderNttSat_sound
-    (aHat : Fin 4 → CrtVec4)
-    (sHat ePkHat : CrtVec4)
+    (aHat : Fin flowRank → CrtVecFlow)
+    (sHat ePkHat : CrtVecFlow)
     (collateralPerLot : Nat)
     (expectedAppTag : FlowStepSchedule → List (BitVec 64))
     (escrowCm : List (BitVec 64))
-    (uDecomp : CrtVec4)
+    (uDecomp : CrtVecFlow)
     (wDecomp : CrtPoly)
-    (rRaw : Fin 4 → Fin 256 → Int)
-    (e1Tilde : Fin 4 → Fin 256 → Int)
+    (rRaw : Fin flowRank → Fin 256 → Int)
+    (e1Tilde : Fin flowRank → Fin 256 → Int)
     (e2Tilde : Fin 256 → Int)
     (sched : FlowStepSchedule)
     (note : EscrowNoteOpening)
-    (hsat : FlowOrderNttSat aHat (fun j => crtAdd (crtMatTransposeVec4 aHat sHat j) (ePkHat j))
+    (hsat : FlowOrderNttSat aHat (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j))
       collateralPerLot expectedAppTag escrowCm uDecomp wDecomp rRaw e1Tilde e2Tilde sched note) :
-    let rHat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (rRaw k))
-    let e1Hat : CrtVec4 := fun k => crtNtt256 (encodeIntPoly (e1Tilde k))
-    let uHat : CrtVec4 := fun k => crtNtt256 (uDecomp k)
+    let rHat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (rRaw k))
+    let e1Hat : CrtVecFlow := fun k => crtNtt256 (encodeIntPoly (e1Tilde k))
+    let uHat : CrtVecFlow := fun k => crtNtt256 (uDecomp k)
     note5Commit note.asset note.amount note.owner note.appTag note.salt = escrowCm ∧
     sumTicks sched.buySteps * collateralPerLot ≤ note.amount.toNat ∧
     sumTicks sched.sellSteps * collateralPerLot ≤ note.amount.toNat ∧
-    crtAdd wDecomp (crtIntt256 (crtDot4 sHat e1Hat)) =
-      crtAdd (crtIntt256 (crtDot4 sHat uHat))
-             (crtAdd (crtAdd (crtIntt256 (crtDot4 ePkHat rHat)) (encodeIntPoly e2Tilde))
+    crtAdd wDecomp (crtIntt256 (crtDot sHat e1Hat)) =
+      crtAdd (crtIntt256 (crtDot sHat uHat))
+             (crtAdd (crtAdd (crtIntt256 (crtDot ePkHat rHat)) (encodeIntPoly e2Tilde))
                      (encodeScaledSchedule sched)) := by
   intro rHat e1Hat uHat
   refine ⟨hsat.cm_eq, hsat.buy_funded, hsat.sell_funded, ?_⟩
-  have huHat_eq : ∀ i : Fin 4, uHat i = crtAdd (crtMatVec4 aHat rHat i) (e1Hat i) := by
+  have huHat_eq : ∀ i : Fin flowRank, uHat i = crtAdd (crtMatVec aHat rHat i) (e1Hat i) := by
     intro i
     dsimp only [uHat, e1Hat]
     rw [hsat.u_ntt_rel i, crtNtt256_add, crtNtt256_crtIntt256]
-    intro idx
-    unfold crtMatVec4 crtDot4 crtAdd crtPointwiseMul
-    exact ⟨Nat.mod_lt _ (by unfold q0; omega), Nat.mod_lt _ (by unfold q1; omega)⟩
-  have hsDotU : crtDot4 sHat uHat =
-      crtAdd (crtDot4 (crtMatTransposeVec4 aHat sHat) rHat) (crtDot4 sHat e1Hat) := by
-    have hfun : uHat = fun i => crtAdd (crtMatVec4 aHat rHat i) (e1Hat i) := funext huHat_eq
-    rw [hfun, crtDot4_add_right, crtDot4_matVec_eq_transpose]
-  have hbDotR : crtDot4 (fun j => crtAdd (crtMatTransposeVec4 aHat sHat j) (ePkHat j)) rHat =
-      crtAdd (crtDot4 (crtMatTransposeVec4 aHat sHat) rHat) (crtDot4 ePkHat rHat) :=
-    crtDot4_add_left _ _ _
+    exact crtDot_canonical (aHat i) rHat
+  have hsDotU : crtDot sHat uHat =
+      crtAdd (crtDot (crtMatTransposeVec aHat sHat) rHat) (crtDot sHat e1Hat) := by
+    have hfun : uHat = fun i => crtAdd (crtMatVec aHat rHat i) (e1Hat i) := funext huHat_eq
+    rw [hfun, crtDot_add_right, crtDot_matVec_eq_transpose]
+  have hbDotR : crtDot (fun j => crtAdd (crtMatTransposeVec aHat sHat j) (ePkHat j)) rHat =
+      crtAdd (crtDot (crtMatTransposeVec aHat sHat) rHat) (crtDot ePkHat rHat) :=
+    crtDot_add_left _ _ _
   rw [hsat.w_ntt_rel, hbDotR, hsDotU, crtIntt256_add, crtIntt256_add]
   funext idx
   unfold crtAdd
@@ -1776,8 +1766,11 @@ theorem batch_hint_pad_view_hiding_bijection (su0 su1 : CrtPoly) :
   crtNtt256_crtIntt256
   crtNtt256_add
   crtIntt256_add
-  crtDot4_add_right
-  crtDot4_matVec_eq_transpose
+  crtDot_canonical
+  crtDot_add_right
+  crtDot_add_left
+  crtDot_matVec_eq_transpose
+  flowOrderNttSat_complete
   flowOrderNttSat_sound
   encodeScaledSchedule_sum_linear
   roundDelta_exact_of_noise_lt_half

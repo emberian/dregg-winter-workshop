@@ -46,7 +46,8 @@ use super::flow_curve::{
     crt_ntt_pointwise_mul_acc, crt_poly_add, crt_poly_sub, crt_reconstruct_centered,
     derive_seat_pubkey_and_sign, enumerate_combinations, eval_shamir_crt, expand_flow_matrix_ntt,
     flow_escrow_app_tag, inv_mod_prime, lagrange_at_zero_crt, mul_mod, neg_mod, pack_u_compressed,
-    pack_w_compressed, sample_short_poly, shake256_xof, signed_poly_to_crt, sub_mod,
+    pack_w_compressed, sample_short_poly, shake256_xof, signed_poly_to_crt, sub_mod, zero_crt_vec,
+    zero_i64_vec, zero_u128_vec,
 };
 use super::flow_keeper::{FlowPayee, flow_terms};
 
@@ -169,30 +170,33 @@ pub fn galois_automorphism_ntt(poly_hat: &CrtPoly, k: u16) -> Result<CrtPoly, Fl
     Ok(out)
 }
 
-fn galois_automorphism_vec4_ntt(
+fn galois_automorphism_vec_ntt(
     v: &[CrtPoly; FLOW_RANK],
     k: u16,
-) -> Result<[CrtPoly; FLOW_RANK], FlowError> {
+) -> Result<Box<[CrtPoly; FLOW_RANK]>, FlowError> {
     if (k & 1) == 0 {
         return Err(FlowError::InvalidParameters);
     }
-    let mut out = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    let mut out = zero_crt_vec();
     for r in 0..FLOW_RANK {
         out[r] = galois_automorphism_ntt(&v[r], k)?;
     }
     Ok(out)
 }
 
-/// Expand the venue-derived rank-4 public matrix `\hat{A}_v = σ_{k_v}(\hat{A})` in NTT form.
+/// Expand the venue-derived rank-25 public matrix `\hat{A}_v = σ_{k_v}(\hat{A})` in NTT form.
+///
+/// Heap-allocated so callers on `wasm32-unknown-unknown` (`1 MiB` stack limit) never place the
+/// `2.5 MiB` matrix on the stack.
 pub fn expand_venue_matrix_ntt(
     matrix_seed: &[u8; 32],
     galois_exp: u16,
-) -> Result<[[CrtPoly; FLOW_RANK]; FLOW_RANK], FlowError> {
+) -> Result<Vec<Box<[CrtPoly; FLOW_RANK]>>, FlowError> {
     if (galois_exp & 1) == 0 {
         return Err(FlowError::InvalidParameters);
     }
     let base = expand_flow_matrix_ntt(matrix_seed);
-    let mut out = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; FLOW_RANK];
+    let mut out: Vec<Box<[CrtPoly; FLOW_RANK]>> = (0..FLOW_RANK).map(|_| zero_crt_vec()).collect();
     for r in 0..FLOW_RANK {
         for c in 0..FLOW_RANK {
             out[r][c] = galois_automorphism_ntt(&base[r][c], galois_exp)?;
@@ -230,7 +234,7 @@ fn schedule_escrow_terms(
 
 impl VenueFlowKey {
     /// Venue-specialized NTT public matrix `\hat{A}_v = σ_{k_v}(\hat{A})`.
-    pub fn matrix_ntt(&self) -> Result<[[CrtPoly; FLOW_RANK]; FLOW_RANK], FlowError> {
+    pub fn matrix_ntt(&self) -> Result<Vec<Box<[CrtPoly; FLOW_RANK]>>, FlowError> {
         expand_venue_matrix_ntt(&self.epoch_key.matrix_seed, self.galois_exp)
     }
 
@@ -247,7 +251,7 @@ impl VenueFlowKey {
         self.encrypt_order(schedule, collateral_per_lot, escrow_note, Some(payee), enc_seed)
     }
 
-    /// Encrypt a multi-tick [`FlowStepSchedule`] under `(A_v, b_v)` and build its 5-NTT witness.
+    /// Encrypt a multi-tick [`FlowStepSchedule`] under `(A_v, b_v)` and build its 26-NTT witness.
     pub fn encrypt_order(
         &self,
         schedule: FlowStepSchedule,
@@ -286,17 +290,17 @@ impl VenueFlowKey {
         let escrow_note_cm = escrow_note.commitment();
 
         let a_hat = self.matrix_ntt()?;
-        let mut r_o = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-        let mut e_1 = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-        let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut r_o = zero_i64_vec();
+        let mut e_1 = zero_i64_vec();
+        let mut r_hat = zero_crt_vec();
         for i in 0..FLOW_RANK {
             r_o[i] = sample_short_poly(b"ssq/flow-curve/r_o/v1", enc_seed, i as u16);
-            e_1[i] = sample_short_poly(b"ssq/flow-curve/e_1/v1", enc_seed, (16 + i) as u16);
+            e_1[i] = sample_short_poly(b"ssq/flow-curve/e_1/v1", enc_seed, (FLOW_RANK + i) as u16);
             r_hat[i] = crt_ntt256(&signed_poly_to_crt(&r_o[i]));
         }
-        let e_2 = sample_short_poly(b"ssq/flow-curve/e_2/v1", enc_seed, 32);
+        let e_2 = sample_short_poly(b"ssq/flow-curve/e_2/v1", enc_seed, (2 * FLOW_RANK) as u16);
 
-        let mut u_comp = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+        let mut u_comp = zero_u128_vec();
         for i in 0..FLOW_RANK {
             let mut row_hat = [[0u64; 2]; FLOW_DEGREE];
             for j in 0..FLOW_RANK {
@@ -337,7 +341,7 @@ impl VenueFlowKey {
         Ok((ct, witness))
     }
 
-    /// Verify the 5-NTT `Pool5Spend` relation under this venue's derived `(A_v, b_v)`.
+    /// Verify the 26-NTT `Pool5Spend` relation under this venue's derived `(A_v, b_v)`.
     pub fn verify_order_ntt_relation(
         &self,
         ct: &FlowOrderCiphertext,
@@ -378,14 +382,14 @@ impl VenueFlowKey {
                 need,
             });
         }
-        for row in &witness.r_o {
+        for row in witness.r_o.iter() {
             if row.iter().any(|&v| v.unsigned_abs() > FLOW_SHORT_BOUND as u64) {
                 return Err(FlowError::WitnessNormExceeded);
             }
         }
 
         let a_hat = self.matrix_ntt()?;
-        let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut r_hat = zero_crt_vec();
         for j in 0..FLOW_RANK {
             r_hat[j] = crt_ntt256(&signed_poly_to_crt(&witness.r_o[j]));
         }
@@ -441,7 +445,7 @@ impl FlowEpochKey {
         galois_exp: u16,
     ) -> Result<VenueFlowKey, FlowError> {
         let mut derived = self.clone();
-        derived.b_agg = galois_automorphism_vec4_ntt(&self.b_agg, galois_exp)?;
+        derived.b_agg = galois_automorphism_vec_ntt(&self.b_agg, galois_exp)?;
         Ok(VenueFlowKey {
             venue_id,
             galois_exp,
@@ -461,11 +465,11 @@ impl FlowSeatSecret {
 
     /// Locally derive this seat's secret share at an explicit odd cyclotomic exponent `galois_exp`.
     pub fn derive_venue_secret_with_exp(&self, galois_exp: u16) -> Result<FlowSeatSecret, FlowError> {
-        let s_shamir_ntt = galois_automorphism_vec4_ntt(&self.s_shamir_ntt, galois_exp)?;
-        let s_additive_ntt = galois_automorphism_vec4_ntt(&self.s_additive_ntt, galois_exp)?;
+        let s_shamir_ntt = *galois_automorphism_vec_ntt(&self.s_shamir_ntt, galois_exp)?;
+        let s_additive_ntt = *galois_automorphism_vec_ntt(&self.s_additive_ntt, galois_exp)?;
         let mut backup_from_dealer_ntt = Vec::with_capacity(self.backup_from_dealer_ntt.len());
         for dealer_share in &self.backup_from_dealer_ntt {
-            backup_from_dealer_ntt.push(galois_automorphism_vec4_ntt(dealer_share, galois_exp)?);
+            backup_from_dealer_ntt.push(*galois_automorphism_vec_ntt(dealer_share, galois_exp)?);
         }
         Ok(FlowSeatSecret {
             releases: Arc::clone(&self.releases),
@@ -646,20 +650,23 @@ impl SeatDeltaAnnouncement {
             return Err(FlowError::InvalidParameters);
         }
         let a_hat = expand_flow_matrix_ntt(matrix_seed);
-        let mut s_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-        let mut s_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
-        let mut e_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-        let mut e_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut s_raw = zero_i64_vec();
+        let mut s_ntt = zero_crt_vec();
+        let mut e_raw = zero_i64_vec();
+        let mut e_ntt = zero_crt_vec();
         for r in 0..FLOW_RANK {
             s_raw[r] = sample_short_poly(b"ssq/flow-handover/enter-s/v1", &dealer_seed, r as u16);
-            e_raw[r] =
-                sample_short_poly(b"ssq/flow-handover/enter-e/v1", &dealer_seed, (8 + r) as u16);
+            e_raw[r] = sample_short_poly(
+                b"ssq/flow-handover/enter-e/v1",
+                &dealer_seed,
+                (FLOW_RANK + r) as u16,
+            );
             s_ntt[r] = crt_ntt256(&signed_poly_to_crt(&s_raw[r]));
             e_ntt[r] = crt_ntt256(&signed_poly_to_crt(&e_raw[r]));
         }
 
         // Public V3S contribution b_j = A^T s_j + e_j
-        let mut b_dealer_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut b_dealer_ntt = zero_crt_vec();
         for i in 0..FLOW_RANK {
             let mut acc = [[0u64; 2]; FLOW_DEGREE];
             for j in 0..FLOW_RANK {
@@ -669,7 +676,7 @@ impl SeatDeltaAnnouncement {
         }
 
         // V3S random ternary projection v_0 = R (s_j || e_j) + y
-        let mut proj_buf = [0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
+        let mut proj_buf = vec![0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
         shake256_xof(
             &[
                 b"ssq/flow-curve/v3s-R/v1",
@@ -684,7 +691,7 @@ impl SeatDeltaAnnouncement {
         let mut bit_cursor = 0usize;
         for (row_idx, out_v) in projection_v0.iter_mut().enumerate() {
             let mut sum = (blind_buf[row_idx] as i8) as i64;
-            for src in [&s_raw, &e_raw] {
+            for src in [&*s_raw, &*e_raw] {
                 for poly in src {
                     for &val in poly {
                         let byte = proj_buf[bit_cursor / 4];
@@ -702,7 +709,7 @@ impl SeatDeltaAnnouncement {
         }
         let v3s_cert = FlowV3sShortnessCert {
             dealer_seat: new_seat,
-            b_dealer_ntt,
+            b_dealer_ntt: *b_dealer_ntt,
             projection_v0,
         };
 
@@ -741,7 +748,7 @@ impl SeatDeltaAnnouncement {
                 v3s_cert,
                 backup_evals_ntt,
             },
-            s_additive_ntt: s_ntt,
+            s_additive_ntt: *s_ntt,
             local_flood_seed,
             signing_secret,
         })
@@ -1061,7 +1068,7 @@ pub fn apply_epoch_handover(
     }
 
     // 1. Delta public-key update: b_{e+1} = b_e + sum_{j in Enter} b_j - sum_{k in Exit} b_k
-    let mut new_b_agg = prev_key.b_agg;
+    let mut new_b_agg = prev_key.b_agg.clone();
     for deal in entering_deals {
         for r in 0..FLOW_RANK {
             new_b_agg[r] = crt_poly_add(&new_b_agg[r], &deal.announcement.v3s_cert.b_dealer_ntt[r]);
@@ -1574,7 +1581,7 @@ mod tests {
                 direct_b1[r] = crt_poly_add(&direct_b1[r], &prev_dealer_b[usize::from(c_old)][r]);
             }
         }
-        assert_eq!(outcome.new_epoch_key.b_agg, direct_b1);
+        assert_eq!(*outcome.new_epoch_key.b_agg, direct_b1);
         assert_eq!(outcome.new_epoch_key.num_seats(), 9);
         assert_eq!(outcome.new_epoch_key.threshold_weight, 7);
         assert!(outcome.new_seat_secrets[0].is_none());

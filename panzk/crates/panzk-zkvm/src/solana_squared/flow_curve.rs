@@ -8,9 +8,10 @@
 //!   - `Q0 = 0x1fc0_0000_0000_0001` (`Hfhss.Riesel61.p61`, `≡ 1 (mod 512)`).
 //!   - `Q1 = 0x1fff_ffff_fffd_e001` (`2^61 - 139263`, `≡ 1 (mod 8192)`).
 //!   - `Q = Q0 * Q1` (`~2^121.99`): `38`-bit aggregate volume headroom (`1,024 * 2^28` lots) plus
-//!     `64`-bit Hint-MLWE Gaussian flood (`2^30` batches) at rank `k = 4` (`N_lat = 1024`).
-//! - **5-NTT `Pool5Spend` Binding Hook** ([`verify_flow_order_ntt_relation`]):
-//!   Evaluates `4` matrix-row NTT products (`A_hat * r_hat`) and `1` inner-product NTT
+//!     `64`-bit Hint-MLWE Gaussian flood (`2^30` batches) at rank `k = 25` (`N_lat = 6,400`,
+//!     `>= 134.2b` Chailloux-Loyer PQ / `138.3b` `0.265β` PQ / `152.4b` classical Core-SVP MLWE).
+//! - **26-NTT `Pool5Spend` Binding Hook** ([`verify_flow_order_ntt_relation`]):
+//!   Evaluates `25` matrix-row NTT products (`A_hat * r_hat`) and `1` inner-product NTT
 //!   (`<b_agg_hat, r_hat>`) tying `(side, lot_qty, limit_tick)` (or multi-tick step schedule) in
 //!   `escrow_note_cm` (`DRGPOOL5` 135-byte note commitment) to `(u_o, w_o)` with short
 //!   `(r_o, e_1, e_2)` — preventing malformed-vector batch poisoning in `O(1)` constraints
@@ -56,14 +57,15 @@ pub const FLOW_MODULUS_Q: u128 = (Q0 as u128) * (Q1 as u128);
 pub const FLOW_DEGREE: usize = 256;
 /// Number of price ticks per side (`0..127` buy step-deltas, `128..255` sell step-deltas).
 pub const FLOW_TICKS: usize = 128;
-/// Module-LWE rank `k = 4` (`N_lat = 4 * 256 = 1024`).
-pub const FLOW_RANK: usize = 4;
+/// Module-LWE rank `k = 25` (`N_lat = 25 * 256 = 6,400`, `>= 134.2b` Chailloux-Loyer PQ /
+/// `138.3b` `0.265β` PQ / `152.4b` classical Core-SVP MLWE security at `log2(Q) = 121.99`).
+pub const FLOW_RANK: usize = 25;
 
 /// Low bits dropped when compressing `u_o` in `Z_Q` (`122 - 16 = 106` bits retained per coeff).
 pub const FLOW_NU_U: u32 = 16;
 /// Bits retained per coefficient of compressed `u_o` (`106` bits; `4 * 106 = 424` bits = `53 B`).
 pub const FLOW_U_COMP_BITS: u32 = 122 - FLOW_NU_U;
-/// Exact byte length of compressed `u_o` (`4 * 256 * 106 / 8 = 13,568 B`).
+/// Exact byte length of compressed `u_o` (`25 * 256 * 106 / 8 = 84,800 B`).
 pub const FLOW_U_COMPRESSED_BYTES: usize = (FLOW_RANK * FLOW_DEGREE * FLOW_U_COMP_BITS as usize) / 8;
 
 /// Low bits dropped when compressing `w_o` in `Z_Q` (`122 - 18 = 104` bits = `13 B` per coeff).
@@ -101,6 +103,44 @@ pub const FLOW_ESCROW_APP_TAG_DOMAIN: &[u8; 11] = b"DRGFLOW5/v1";
 
 /// Polynomial over `R_q` in CRT representation (`[r_q0, r_q1]` per coefficient/slot).
 pub type CrtPoly = [[u64; 2]; FLOW_DEGREE];
+
+/// Heap-allocated rank-`FLOW_RANK` vector of CRT polynomials (`100 KiB` at `FLOW_RANK = 25`),
+/// constructed via `Vec` to avoid placing `[CrtPoly; FLOW_RANK]` on the `wasm32` `1 MiB` stack.
+#[inline]
+pub(super) fn zero_crt_vec() -> Box<[CrtPoly; FLOW_RANK]> {
+    let v = vec![[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK];
+    v.into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("FLOW_RANK length")
+}
+
+#[inline]
+pub(super) fn zero_i64_vec() -> Box<[[i64; FLOW_DEGREE]; FLOW_RANK]> {
+    let v = vec![[0i64; FLOW_DEGREE]; FLOW_RANK];
+    v.into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("FLOW_RANK length")
+}
+
+#[inline]
+pub(super) fn zero_u128_vec() -> Box<[[u128; FLOW_DEGREE]; FLOW_RANK]> {
+    let v = vec![[0u128; FLOW_DEGREE]; FLOW_RANK];
+    v.into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("FLOW_RANK length")
+}
+
+const _: () = {
+    assert!(FLOW_RANK == 25);
+    assert!(FLOW_U_COMPRESSED_BYTES == 84_800);
+    assert!(FLOW_W_COMPRESSED_BYTES == 3_328);
+    assert!(FlowOrderCiphertext::WIRE_BYTES == 88_200);
+    assert!(FLOW_BATCH_SHARE_PAYLOAD_BYTES == 4_096);
+    assert!(FLOW_MAX_DECRYPT_NOISE < (FLOW_DELTA as i128) / 2);
+};
 
 // ============================================================================
 // 1. Constant-Time 61-Bit Modular Arithmetic & Precomputed Shoup NTT Tables
@@ -197,10 +237,18 @@ const fn build_zeta_tables(q: u64, psi: u64) -> ([ShoupFactor; FLOW_DEGREE], [Sh
     (zetas, zetas_inv)
 }
 
-const TABLES_Q0: ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) =
-    build_zeta_tables(Q0, PSI0);
-const TABLES_Q1: ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) =
-    build_zeta_tables(Q1, PSI1);
+fn tables_q0() -> &'static ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) {
+    static TABLES: std::sync::OnceLock<([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE])> =
+        std::sync::OnceLock::new();
+    TABLES.get_or_init(|| build_zeta_tables(Q0, PSI0))
+}
+
+fn tables_q1() -> &'static ([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE]) {
+    static TABLES: std::sync::OnceLock<([ShoupFactor; FLOW_DEGREE], [ShoupFactor; FLOW_DEGREE])> =
+        std::sync::OnceLock::new();
+    TABLES.get_or_init(|| build_zeta_tables(Q1, PSI1))
+}
+
 const FACTOR_INV256_Q0: ShoupFactor = make_factor(INV256_Q0, Q0);
 const FACTOR_INV256_Q1: ShoupFactor = make_factor(INV256_Q1, Q1);
 const FACTOR_Q0_INV_Q1: ShoupFactor = make_factor(Q0_INV_MOD_Q1, Q1);
@@ -213,7 +261,7 @@ const _: () = {
     assert!(mul_mod(Q0 % Q1, Q0_INV_MOD_Q1, Q1) == 1);
 };
 
-#[inline]
+#[inline(never)]
 fn ntt256_in_place(a: &mut [u64; FLOW_DEGREE], zetas: &[ShoupFactor; FLOW_DEGREE], q: u64) {
     let two_q = 2 * q;
     let mut k = 1usize;
@@ -240,7 +288,7 @@ fn ntt256_in_place(a: &mut [u64; FLOW_DEGREE], zetas: &[ShoupFactor; FLOW_DEGREE
     }
 }
 
-#[inline]
+#[inline(never)]
 fn intt256_in_place(
     a: &mut [u64; FLOW_DEGREE],
     zetas_inv: &[ShoupFactor; FLOW_DEGREE],
@@ -274,25 +322,25 @@ fn intt256_in_place(
 
 /// Forward 256-point radix-2 negacyclic NTT over [`Q0`].
 pub fn ntt256_q0(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
-    ntt256_in_place(&mut a, &TABLES_Q0.0, Q0);
+    ntt256_in_place(&mut a, &tables_q0().0, Q0);
     a
 }
 
 /// Inverse 256-point radix-2 negacyclic NTT over [`Q0`].
 pub fn intt256_q0(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
-    intt256_in_place(&mut a, &TABLES_Q0.1, FACTOR_INV256_Q0, Q0);
+    intt256_in_place(&mut a, &tables_q0().1, FACTOR_INV256_Q0, Q0);
     a
 }
 
 /// Forward 256-point radix-2 negacyclic NTT over [`Q1`].
 pub fn ntt256_q1(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
-    ntt256_in_place(&mut a, &TABLES_Q1.0, Q1);
+    ntt256_in_place(&mut a, &tables_q1().0, Q1);
     a
 }
 
 /// Inverse 256-point radix-2 negacyclic NTT over [`Q1`].
 pub fn intt256_q1(mut a: [u64; FLOW_DEGREE]) -> [u64; FLOW_DEGREE] {
-    intt256_in_place(&mut a, &TABLES_Q1.1, FACTOR_INV256_Q1, Q1);
+    intt256_in_place(&mut a, &tables_q1().1, FACTOR_INV256_Q1, Q1);
     a
 }
 
@@ -304,8 +352,8 @@ pub fn crt_ntt256(p: &CrtPoly) -> CrtPoly {
         limb0[i] = p[i][0];
         limb1[i] = p[i][1];
     }
-    ntt256_in_place(&mut limb0, &TABLES_Q0.0, Q0);
-    ntt256_in_place(&mut limb1, &TABLES_Q1.0, Q1);
+    ntt256_in_place(&mut limb0, &tables_q0().0, Q0);
+    ntt256_in_place(&mut limb1, &tables_q1().0, Q1);
     let mut out = [[0u64; 2]; FLOW_DEGREE];
     for i in 0..FLOW_DEGREE {
         out[i] = [limb0[i], limb1[i]];
@@ -321,8 +369,8 @@ pub fn crt_intt256(p: &CrtPoly) -> CrtPoly {
         limb0[i] = p[i][0];
         limb1[i] = p[i][1];
     }
-    intt256_in_place(&mut limb0, &TABLES_Q0.1, FACTOR_INV256_Q0, Q0);
-    intt256_in_place(&mut limb1, &TABLES_Q1.1, FACTOR_INV256_Q1, Q1);
+    intt256_in_place(&mut limb0, &tables_q0().1, FACTOR_INV256_Q0, Q0);
+    intt256_in_place(&mut limb1, &tables_q1().1, FACTOR_INV256_Q1, Q1);
     let mut out = [[0u64; 2]; FLOW_DEGREE];
     for i in 0..FLOW_DEGREE {
         out[i] = [limb0[i], limb1[i]];
@@ -420,7 +468,7 @@ pub const fn decompress_crt_u128(comp: u128, nu: u32) -> u128 {
     (comp << nu) % FLOW_MODULUS_Q
 }
 
-/// Pack `4 * 256 = 1,024` `106`-bit integers (`nu_u = 16`) into `13,568 B` (`53 B` per 4 coeffs).
+/// Pack `FLOW_RANK * 256 = 6,400` `106`-bit integers (`nu_u = 16`) into `84,800 B` (`53 B` per 4 coeffs).
 pub fn pack_u_compressed(u_comp: &[[u128; FLOW_DEGREE]; FLOW_RANK]) -> Vec<u8> {
     let mut out = vec![0u8; FLOW_U_COMPRESSED_BYTES];
     let mask106 = (1u128 << 106) - 1;
@@ -449,15 +497,17 @@ pub fn pack_u_compressed(u_comp: &[[u128; FLOW_DEGREE]; FLOW_RANK]) -> Vec<u8> {
     out
 }
 
-/// Unpack `13,568 B` into `[[u128; 256]; 4]` (`106`-bit integers).
-pub fn unpack_u_compressed(bytes: &[u8]) -> Result<[[u128; FLOW_DEGREE]; FLOW_RANK], FlowError> {
+/// Unpack `84,800 B` into heap-allocated `Box<[[u128; 256]; 25]>` (`106`-bit integers).
+pub fn unpack_u_compressed(
+    bytes: &[u8],
+) -> Result<Box<[[u128; FLOW_DEGREE]; FLOW_RANK]>, FlowError> {
     if bytes.len() != FLOW_U_COMPRESSED_BYTES {
         return Err(FlowError::MalformedCiphertext);
     }
     let mask106 = (1u128 << 106) - 1;
-    let mut out = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+    let mut out = zero_u128_vec();
     let mut chunk_idx = 0usize;
-    for row in &mut out {
+    for row in out.iter_mut() {
         for quad in row.chunks_exact_mut(4) {
             let base = chunk_idx * 53;
             let w0 = u128::from_le_bytes(bytes[base..base + 16].try_into().unwrap());
@@ -477,7 +527,7 @@ pub fn unpack_u_compressed(bytes: &[u8]) -> Result<[[u128; FLOW_DEGREE]; FLOW_RA
     Ok(out)
 }
 
-/// Accumulate `13,568 B` of packed `u_o` directly into `[[u128; 256]; 4]` without intermediate copies.
+/// Accumulate `84,800 B` of packed `u_o` directly into `[[u128; 256]; 25]` without intermediate copies.
 #[inline]
 fn accumulate_u_compressed(acc: &mut [[u128; FLOW_DEGREE]; FLOW_RANK], bytes: &[u8]) {
     let mask106 = (1u128 << 106) - 1;
@@ -550,9 +600,22 @@ pub(super) fn shake256_xof(parts: &[&[u8]], out: &mut [u8]) {
     s.finalize_into(0x1F, out);
 }
 
-/// Expand the rank-4 public matrix `\hat{A} \in (\hat{R}_q)^{4 x 4}` directly in NTT form from `matrix_seed`.
-pub fn expand_flow_matrix_ntt(matrix_seed: &[u8; 32]) -> [[CrtPoly; FLOW_RANK]; FLOW_RANK] {
-    let mut mat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; FLOW_RANK];
+/// Expand the rank-25 public matrix `\hat{A} \in (\hat{R}_q)^{25 x 25}` directly in NTT form from `matrix_seed`.
+///
+/// Heap-allocated (`2.5 MiB` at `FLOW_RANK = 25`) and cached behind an `Arc` so callers on
+/// `wasm32-unknown-unknown` (`1 MiB` stack limit) never place the matrix on the stack.
+pub fn expand_flow_matrix_ntt(
+    matrix_seed: &[u8; 32],
+) -> std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>> {
+    type CachedMatrix = ([u8; 32], std::sync::Arc<Vec<Box<[CrtPoly; FLOW_RANK]>>>);
+    static CACHE: std::sync::Mutex<Option<CachedMatrix>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_seed, mat)) = guard.as_ref()
+        && cached_seed == matrix_seed
+    {
+        return std::sync::Arc::clone(mat);
+    }
+    let mut mat: Vec<Box<[CrtPoly; FLOW_RANK]>> = (0..FLOW_RANK).map(|_| zero_crt_vec()).collect();
     let mask61 = (1u64 << 61) - 1;
     for (r, row) in mat.iter_mut().enumerate() {
         for (c, poly) in row.iter_mut().enumerate() {
@@ -580,6 +643,10 @@ pub fn expand_flow_matrix_ntt(matrix_seed: &[u8; 32]) -> [[CrtPoly; FLOW_RANK]; 
             }
         }
     }
+    let mat = std::sync::Arc::new(mat);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((*matrix_seed, std::sync::Arc::clone(&mat)));
+    }
     mat
 }
 
@@ -598,7 +665,7 @@ pub fn sample_short_poly(domain: &[u8], seed: &[u8; 32], idx: u16) -> [i64; FLOW
 }
 
 /// Sample a 64-bit Hint-MLWE flood polynomial `e_hint` (`|e_hint[j]| < 2^65`) from `(seed, venue, log_seq, tag)`.
-fn sample_hint_flood_poly(
+pub(super) fn sample_hint_flood_poly(
     seed: &[u8; 32],
     venue_id: &[u8; 32],
     log_seq: u64,
@@ -639,7 +706,7 @@ pub(super) fn signed_poly_to_crt(p: &[i64; FLOW_DEGREE]) -> CrtPoly {
 }
 
 // ============================================================================
-// 4. Types: Orders, Epoch Key, Ciphertext, 5-NTT Witness, Share & Demand Curve
+// 4. Types: Orders, Epoch Key, Ciphertext, 26-NTT Witness, Share & Demand Curve
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -810,10 +877,10 @@ pub fn flow_escrow_app_tag(
 /// Public epoch key for Hint-MLWE flow-curve encryption (`> 2/3` threshold collusion resistance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEpochKey {
-    /// Seed expanding `\hat{A} \in (\hat{R}_q)^{4 x 4}` in NTT form.
+    /// Seed expanding `\hat{A} \in (\hat{R}_q)^{25 x 25}` in NTT form.
     pub matrix_seed: [u8; 32],
-    /// Aggregated public key `\hat{b}_{agg} = \hat{A}^T \hat{s} + \hat{e}_{pk}` in NTT form.
-    pub b_agg: [CrtPoly; FLOW_RANK],
+    /// Aggregated public key `\hat{b}_{agg} = \hat{A}^T \hat{s} + \hat{e}_{pk}` in NTT form (`100 KiB`, boxed for `wasm32` stack safety).
+    pub b_agg: Box<[CrtPoly; FLOW_RANK]>,
     /// Minimum quorum stake/seat weight (`> 2/3`, i.e., `2f + 1` of `3f + 1`) required to reconstruct.
     pub threshold_weight: u64,
     /// Per-seat weights (`len == num_seats`).
@@ -831,6 +898,7 @@ impl FlowEpochKey {
         let n = self.num_seats();
         if n == 0 || n > 2048 || self.threshold_weight == 0 || self.threshold_weight > n as u64
             || self.seat_weights.contains(&0) || self.seat_pubkeys.len() != n
+            || self.seat_pubkeys.contains(&[0u8; 32])
             || self.seat_pubkeys.iter().collect::<std::collections::BTreeSet<_>>().len() != n {
             return Err(FlowError::InvalidParameters);
         }
@@ -847,10 +915,10 @@ impl FlowEpochKey {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let n = self.seat_weights.len();
-        let mut out = Vec::with_capacity(32 + FLOW_RANK * FLOW_DEGREE * 16 + 8 + 4 + n * 40);
+        let mut out = Vec::with_capacity(8 + 32 + FLOW_RANK * FLOW_DEGREE * 16 + 8 + 4 + n * 40);
         out.extend_from_slice(b"FLOWKEY1");
         out.extend_from_slice(&self.matrix_seed);
-        for poly in &self.b_agg {
+        for poly in self.b_agg.iter() {
             for coeff in poly {
                 out.extend_from_slice(&coeff[0].to_le_bytes());
                 out.extend_from_slice(&coeff[1].to_le_bytes());
@@ -872,8 +940,8 @@ impl FlowEpochKey {
         }
         let matrix_seed: [u8; 32] = bytes[8..40].try_into().unwrap();
         let mut at = 40usize;
-        let mut b_agg = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
-        for poly in &mut b_agg {
+        let mut b_agg = zero_crt_vec();
+        for poly in b_agg.iter_mut() {
             for coeff in poly.iter_mut() {
                 let c0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
                 let c1 = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
@@ -917,7 +985,7 @@ impl FlowEpochKey {
 pub struct FlowOrderCiphertext {
     pub escrow_note_cm: [u8; 32],
     pub venue_id: [u8; 32],
-    /// Rank-4 compressed `u_o` (`nu_u = 16` dropped low bits -> `13,568 B`).
+    /// Rank-25 compressed `u_o` (`nu_u = 16` dropped low bits -> `84,800 B`).
     pub u_compressed: Vec<u8>,
     /// Compressed `w_o` (`nu_w = 18` dropped low bits -> `3,328 B`).
     pub w_compressed: Vec<u8>,
@@ -926,9 +994,9 @@ pub struct FlowOrderCiphertext {
 impl FlowOrderCiphertext {
     pub const WIRE_BYTES: usize = 8 + 32 + 32 + FLOW_U_COMPRESSED_BYTES + FLOW_W_COMPRESSED_BYTES;
 
-    pub fn decompress_u(&self) -> Result<[CrtPoly; FLOW_RANK], FlowError> {
+    pub fn decompress_u(&self) -> Result<Box<[CrtPoly; FLOW_RANK]>, FlowError> {
         let comp = unpack_u_compressed(&self.u_compressed)?;
-        let mut out = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut out = zero_crt_vec();
         for r in 0..FLOW_RANK {
             for i in 0..FLOW_DEGREE {
                 out[r][i] = u128_to_crt(decompress_crt_u128(comp[r][i], FLOW_NU_U));
@@ -974,13 +1042,13 @@ impl FlowOrderCiphertext {
     }
 }
 
-/// Witness for the 5-NTT `Pool5Spend` flow-order relation ([`verify_flow_order_ntt_relation`]).
+/// Witness for the 26-NTT `Pool5Spend` flow-order relation ([`verify_flow_order_ntt_relation`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowOrderWitness {
-    /// Short Module-LWE encryption randomness `r_o` (`||r_o||_inf <= 4`).
-    pub r_o: [[i64; FLOW_DEGREE]; FLOW_RANK],
-    /// Sampled pre-compression noise `e_1` (`||e_1||_inf <= 4`).
-    pub e_1: [[i64; FLOW_DEGREE]; FLOW_RANK],
+    /// Short Module-LWE encryption randomness `r_o` (`||r_o||_inf <= 4`, boxed for `wasm32` stack safety).
+    pub r_o: Box<[[i64; FLOW_DEGREE]; FLOW_RANK]>,
+    /// Sampled pre-compression noise `e_1` (`||e_1||_inf <= 4`, boxed for `wasm32` stack safety).
+    pub e_1: Box<[[i64; FLOW_DEGREE]; FLOW_RANK]>,
     /// Sampled pre-compression noise `e_2` (`||e_2||_inf <= 4`).
     pub e_2: [i64; FLOW_DEGREE],
     /// Step-delta schedule encoded in `w_o`.
@@ -995,24 +1063,24 @@ pub struct FlowOrderWitness {
 }
 
 /// What the escrow's tag is of beside the venue and the collateral: a limit order and who is paid, or a schedule.
-fn escrow_terms(schedule: &FlowStepSchedule, payee: Option<&FlowPayee>) -> Result<[u8; 32], FlowError> {
+pub(super) fn escrow_terms(schedule: &FlowStepSchedule, payee: Option<&FlowPayee>) -> Result<[u8; 32], FlowError> {
     let Some(to) = payee else { return Ok(schedule.digest()) };
     Ok(flow_terms(&schedule.as_limit_order().ok_or(FlowError::EscrowCommitmentMismatch)?, to))
 }
 
 impl Drop for FlowOrderWitness {
     fn drop(&mut self) {
-        for row in &mut self.r_o {
+        for row in self.r_o.iter_mut() {
             row.zeroize();
         }
-        for row in &mut self.e_1 {
+        for row in self.e_1.iter_mut() {
             row.zeroize();
         }
         self.e_2.zeroize();
     }
 }
 
-/// Encrypt a single-limit [`FlowOrderSpec`] and build its 5-NTT `Pool5Spend` witness.
+/// Encrypt a single-limit [`FlowOrderSpec`] and build its 26-NTT `Pool5Spend` witness.
 pub fn encrypt_flow_limit_order(
     epoch_key: &FlowEpochKey,
     venue_id: [u8; 32],
@@ -1069,19 +1137,46 @@ pub fn encrypt_flow_order(
     }
     let escrow_note_cm = escrow_note.commitment();
 
+    let (ct, r_o, e_1, e_2) = seal_flow_schedule(epoch_key, venue_id, escrow_note_cm, &schedule, enc_seed);
+    let witness = FlowOrderWitness {
+        r_o,
+        e_1,
+        e_2,
+        schedule,
+        collateral_per_lot,
+        escrow_note,
+        payee,
+    };
+    Ok((ct, witness))
+}
+
+/// The ciphertext of a schedule under `epoch_key`, and the short `(r_o, e_1, e_2)` that made it: `u_o = A r_o + e_1` and
+/// `w_o = <b_agg, r_o> + e_2 + Delta * delta_o`, both compressed. What the escrow has to be is the caller's to check.
+pub(super) fn seal_flow_schedule(
+    epoch_key: &FlowEpochKey,
+    venue_id: [u8; 32],
+    escrow_note_cm: [u8; 32],
+    schedule: &FlowStepSchedule,
+    enc_seed: &[u8; 32],
+) -> (
+    FlowOrderCiphertext,
+    Box<[[i64; FLOW_DEGREE]; FLOW_RANK]>,
+    Box<[[i64; FLOW_DEGREE]; FLOW_RANK]>,
+    [i64; FLOW_DEGREE],
+) {
     let a_hat = expand_flow_matrix_ntt(&epoch_key.matrix_seed);
-    let mut r_o = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-    let mut e_1 = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-    let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    let mut r_o = zero_i64_vec();
+    let mut e_1 = zero_i64_vec();
+    let mut r_hat = zero_crt_vec();
     for i in 0..FLOW_RANK {
         r_o[i] = sample_short_poly(b"ssq/flow-curve/r_o/v1", enc_seed, i as u16);
-        e_1[i] = sample_short_poly(b"ssq/flow-curve/e_1/v1", enc_seed, (16 + i) as u16);
+        e_1[i] = sample_short_poly(b"ssq/flow-curve/e_1/v1", enc_seed, (FLOW_RANK + i) as u16);
         r_hat[i] = crt_ntt256(&signed_poly_to_crt(&r_o[i]));
     }
-    let e_2 = sample_short_poly(b"ssq/flow-curve/e_2/v1", enc_seed, 32);
+    let e_2 = sample_short_poly(b"ssq/flow-curve/e_2/v1", enc_seed, (2 * FLOW_RANK) as u16);
 
-    // 4 matrix-vector NTT products: u_o = INTT(A_hat * r_hat) + e_1
-    let mut u_comp = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+    // 25 matrix-vector NTT products: u_o = INTT(A_hat * r_hat) + e_1
+    let mut u_comp = zero_u128_vec();
     for i in 0..FLOW_RANK {
         let mut row_hat = [[0u64; 2]; FLOW_DEGREE];
         for j in 0..FLOW_RANK {
@@ -1093,7 +1188,7 @@ pub fn encrypt_flow_order(
         }
     }
 
-    // 5th NTT product: w_o = INTT(<b_agg_hat, r_hat>) + e_2 + Delta * delta_o
+    // 26th NTT product: w_o = INTT(<b_agg_hat, r_hat>) + e_2 + Delta * delta_o
     let mut b_dot_r_hat = [[0u64; 2]; FLOW_DEGREE];
     for j in 0..FLOW_RANK {
         crt_ntt_pointwise_mul_acc(&mut b_dot_r_hat, &epoch_key.b_agg[j], &r_hat[j]);
@@ -1111,21 +1206,12 @@ pub fn encrypt_flow_order(
         u_compressed: pack_u_compressed(&u_comp),
         w_compressed: pack_w_compressed(&w_comp),
     };
-    let witness = FlowOrderWitness {
-        r_o,
-        e_1,
-        e_2,
-        schedule,
-        collateral_per_lot,
-        escrow_note,
-        payee,
-    };
-    Ok((ct, witness))
+    (ct, r_o, e_1, e_2)
 }
 
-/// **5-NTT `Pool5Spend` Witness/Check Helper** (`PanZk.Pool.FlowCurve.flowOrderNttSat`).
+/// **26-NTT `Pool5Spend` Witness/Check Helper** (`PanZk.Pool.FlowCurve.FlowOrderNttSat`).
 ///
-/// Evaluates in NTT domain the **5 NTT products** (`4` matrix-row NTT products `\hat{A}_i \cdot \hat{r}_o`
+/// Evaluates in NTT domain the **26 NTT products** (`25` matrix-row NTT products `\hat{A}_i \cdot \hat{r}_o`
 /// + `1` inner-product NTT `\langle \hat{b}_{agg}, \hat{r}_o \rangle`) tying the funded `DRGPOOL5`
 /// escrow note `ct.escrow_note_cm` to `(u_o, w_o)` with short `(r_o, \tilde{e}_1, \tilde{e}_2)`.
 pub fn verify_flow_order_ntt_relation(
@@ -1167,20 +1253,31 @@ pub fn verify_flow_order_ntt_relation(
         });
     }
 
-    // 2. Check witness infinity norms ||r_o||_inf <= 4.
-    for row in &witness.r_o {
+    check_flow_ntt_products(epoch_key, ct, &witness.r_o, &witness.schedule)
+}
+
+/// The `FLOW_RANK + 1` (`26`) products alone: that `(u_o, w_o)` is the ciphertext of `schedule` under `epoch_key` with the short `r_o`, within
+/// the bounds that compression leaves. What the escrow has to be is the caller's to check.
+pub(super) fn check_flow_ntt_products(
+    epoch_key: &FlowEpochKey,
+    ct: &FlowOrderCiphertext,
+    r_o: &[[i64; FLOW_DEGREE]; FLOW_RANK],
+    schedule: &FlowStepSchedule,
+) -> Result<(), FlowError> {
+    // The infinity norm ||r_o||_inf <= 4.
+    for row in r_o {
         if row.iter().any(|&v| v.unsigned_abs() > FLOW_SHORT_BOUND as u64) {
             return Err(FlowError::WitnessNormExceeded);
         }
     }
 
-    // 3. Transform r_o into NTT domain and evaluate the 5 NTT products:
-    //    - Products 0..4: y_hat[i] = sum_j A_hat[i][j] * r_hat[j]
-    //    - Product 4:     z_hat    = sum_j b_agg[j] * r_hat[j]
+    // r_o in the NTT domain, and the 26 NTT products:
+    //    - Products 0..25: y_hat[i] = sum_j A_hat[i][j] * r_hat[j]
+    //    - Product 25:     z_hat    = sum_j b_agg[j] * r_hat[j]
     let a_hat = expand_flow_matrix_ntt(&epoch_key.matrix_seed);
-    let mut r_hat = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    let mut r_hat = zero_crt_vec();
     for j in 0..FLOW_RANK {
-        r_hat[j] = crt_ntt256(&signed_poly_to_crt(&witness.r_o[j]));
+        r_hat[j] = crt_ntt256(&signed_poly_to_crt(&r_o[j]));
     }
 
     let u_decomp = ct.decompress_u()?;
@@ -1206,7 +1303,7 @@ pub fn verify_flow_order_ntt_relation(
     }
     let b_dot_r = crt_intt256(&prod_w_hat);
     let w_minus_br = crt_poly_sub(&w_decomp, &b_dot_r);
-    let tilde_e2 = crt_poly_sub(&w_minus_br, &witness.schedule.scaled_crt_poly());
+    let tilde_e2 = crt_poly_sub(&w_minus_br, &schedule.scaled_crt_poly());
     for c in 0..FLOW_DEGREE {
         if crt_reconstruct_centered(tilde_e2[c]).abs() > FLOW_EFF_W_ERR_BOUND {
             return Err(FlowError::NttRelationFailed);
@@ -1322,7 +1419,7 @@ pub fn try_sum_flow_batch(
         }
     }
 
-    let mut u_sum = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+    let mut u_sum = zero_crt_vec();
     let mut w_sum = [[0u64; 2]; FLOW_DEGREE];
     let shift_u_q0 = (1u128 << FLOW_NU_U) % (Q0 as u128);
     let shift_u_q1 = (1u128 << FLOW_NU_U) % (Q1 as u128);
@@ -1331,7 +1428,7 @@ pub fn try_sum_flow_batch(
 
     // 65,536 * 2^106 = 2^122 < 2^128: zero overflow inside each chunk!
     for chunk in orders.chunks(65_536) {
-        let mut u_acc = [[0u128; FLOW_DEGREE]; FLOW_RANK];
+        let mut u_acc = zero_u128_vec();
         let mut w_acc = [0u128; FLOW_DEGREE];
         for ord in chunk {
             accumulate_u_compressed(&mut u_acc, &ord.u_compressed);
@@ -1356,7 +1453,7 @@ pub fn try_sum_flow_batch(
     Ok(FlowBatchAggregate {
         venue_id,
         order_count: orders.len() as u32,
-        u_sum,
+        u_sum: *u_sum,
         w_sum,
     })
 }
@@ -1505,10 +1602,32 @@ pub struct FlowV3sShortnessCert {
     pub projection_v0: [i64; 64],
 }
 
+/// Heap-allocated zeroizing wrapper for a dealer's short secret opening `(s^{(m)} || e^{(m)})`.
+pub(super) struct DealerOpening(Box<[[i64; FLOW_DEGREE]; 2 * FLOW_RANK]>);
+
+impl core::ops::Deref for DealerOpening {
+    type Target = [[i64; FLOW_DEGREE]; 2 * FLOW_RANK];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for DealerOpening {
+    fn drop(&mut self) {
+        for row in self.0.iter_mut() {
+            row.zeroize();
+        }
+    }
+}
+
 impl FlowV3sShortnessCert {
-    /// Max Euclidean norm squared for `64` ternary projections of `8 * 256 = 2,048` CBD_4 coords
-    /// blinded by `y` (`||y||_inf <= 256`): `64 * (4096 + 256)^2` upper ceiling.
-    pub const MAX_PROJ_NORM_SQ: u128 = 64 * 8_192 * 8_192;
+    /// Max Euclidean norm squared for `64` ternary projections of `2 * FLOW_RANK * 256` CBD_4
+    /// coords blinded by `y` (`||y||_inf <= 256`).
+    pub const MAX_PROJ_NORM_SQ: u128 = {
+        let max_row =
+            2 * (FLOW_RANK as u128) * (FLOW_DEGREE as u128) * (FLOW_SHORT_BOUND as u128) + 256;
+        64 * max_row * max_row
+    };
 
     pub(super) fn projection_matrix(&self, seed: &[u8; 32]) -> Vec<u8> {
         let mut r = vec![0; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
@@ -1526,10 +1645,15 @@ impl FlowV3sShortnessCert {
 
     /// Check and retain the small opening only on the prover.
     pub(super) fn opening(&self, matrix_seed: &[u8; 32], expected_b: &[CrtPoly; FLOW_RANK], dealer: &FlowSeatSecret)
-        -> Option<zeroize::Zeroizing<[[i64; FLOW_DEGREE]; 2 * FLOW_RANK]>> {
+        -> Option<DealerOpening> {
         if self.dealer_seat != dealer.seat || !self.valid_public(expected_b) { return None; }
         let a = expand_flow_matrix_ntt(matrix_seed);
-        let mut coordinates = zeroize::Zeroizing::new([[0i64; FLOW_DEGREE]; 2 * FLOW_RANK]);
+        let boxed: Box<[[i64; FLOW_DEGREE]; 2 * FLOW_RANK]> = vec![[0i64; FLOW_DEGREE]; 2 * FLOW_RANK]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("2 * FLOW_RANK length");
+        let mut coordinates = DealerOpening(boxed);
         for i in 0..FLOW_RANK {
             let mut az = [[0; 2]; FLOW_DEGREE];
             for (row, z) in a.iter().zip(&dealer.s_additive_ntt) {
@@ -1537,7 +1661,7 @@ impl FlowV3sShortnessCert {
             }
             let error = crt_poly_sub(&expected_b[i], &az);
             for (idx, poly) in [(i, &dealer.s_additive_ntt[i]), (FLOW_RANK + i, &error)] {
-                for (dst, x) in coordinates[idx].iter_mut().zip(crt_intt256(poly)) {
+                for (dst, x) in coordinates.0[idx].iter_mut().zip(crt_intt256(poly)) {
                     let n = crt_reconstruct_centered(x);
                     if n.unsigned_abs() > FLOW_SHORT_BOUND as u128 { return None; }
                     *dst = n as i64;
@@ -1546,7 +1670,7 @@ impl FlowV3sShortnessCert {
         }
         let r = self.projection_matrix(matrix_seed);
         self.projection_v0.iter().zip(r.chunks_exact(FLOW_RANK * 2 * FLOW_DEGREE / 4)).all(|(&v, row)| {
-            let projected = coordinates.iter().flatten().enumerate().map(|(i, &z)| {
+            let projected = coordinates.0.iter().flatten().enumerate().map(|(i, &z)| {
                 match row[i / 4] >> (2 * (i % 4)) & 3 { 1 => z, 2 => -z, _ => 0 }
             }).sum::<i64>();
             i8::try_from(v - projected).is_ok()
@@ -1691,9 +1815,9 @@ pub(super) fn derive_seat_pubkey_and_sign(signing_secret: &[u8; 32], msg: Option
     }
 }
 
-fn verify_seat_signature(pubkey: &[u8; 32], msg: &[u8; 32], signature: &[u8; 64]) -> bool {
+pub(super) fn verify_seat_signature(pubkey: &[u8; 32], msg: &[u8; 32], signature: &[u8; 64]) -> bool {
     if *pubkey == [0u8; 32] {
-        return true;
+        return false;
     }
     #[cfg(feature = "full")]
     {
@@ -1853,7 +1977,7 @@ impl FlowKeyDeal {
         shake256_xof(&[b"ssq/flow-curve/matrix-seed/v1", &master_seed], &mut matrix_seed);
         let a_hat = expand_flow_matrix_ntt(&matrix_seed);
 
-        let mut b_agg = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+        let mut b_agg = zero_crt_vec();
         let mut s_shamir_per_seat =
             vec![[[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0]; num_seats];
         let mut s_additive_per_seat =
@@ -1874,20 +1998,21 @@ impl FlowKeyDeal {
                 &mut dealer_seed,
             );
 
-            let mut s_m_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-            let mut s_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
-            let mut e_m_raw = [[0i64; FLOW_DEGREE]; FLOW_RANK];
-            let mut e_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+            let mut s_m_raw = zero_i64_vec();
+            let mut s_m_ntt = zero_crt_vec();
+            let mut e_m_raw = zero_i64_vec();
+            let mut e_m_ntt = zero_crt_vec();
             for r in 0..FLOW_RANK {
                 s_m_raw[r] = sample_short_poly(b"ssq/flow-curve/deal-s/v1", &dealer_seed, r as u16);
-                e_m_raw[r] = sample_short_poly(b"ssq/flow-curve/deal-e/v1", &dealer_seed, (8 + r) as u16);
+                e_m_raw[r] =
+                    sample_short_poly(b"ssq/flow-curve/deal-e/v1", &dealer_seed, (FLOW_RANK + r) as u16);
                 s_m_ntt[r] = crt_ntt256(&signed_poly_to_crt(&s_m_raw[r]));
                 e_m_ntt[r] = crt_ntt256(&signed_poly_to_crt(&e_m_raw[r]));
             }
-            s_additive_per_seat[m] = s_m_ntt;
+            s_additive_per_seat[m] = *s_m_ntt;
 
             // Public contribution \hat{b}^{(m)} = \hat{A}^T \hat{s}^{(m)} + \hat{e}_{pk}^{(m)}
-            let mut b_m_ntt = [[[[0u64; 2]; FLOW_DEGREE]; FLOW_RANK]; 1][0];
+            let mut b_m_ntt = zero_crt_vec();
             for i in 0..FLOW_RANK {
                 let mut acc = [[0u64; 2]; FLOW_DEGREE];
                 for j in 0..FLOW_RANK {
@@ -1899,7 +2024,7 @@ impl FlowKeyDeal {
             }
 
             // V3S random ternary projection v_0 = R (s^{(m)} || e^{(m)}) + y
-            let mut proj_buf = [0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
+            let mut proj_buf = vec![0u8; 64 * FLOW_RANK * 2 * FLOW_DEGREE / 4];
             shake256_xof(
                 &[
                     b"ssq/flow-curve/v3s-R/v1",
@@ -1914,7 +2039,7 @@ impl FlowKeyDeal {
             let mut bit_cursor = 0usize;
             for (row_idx, out_v) in projection_v0.iter_mut().enumerate() {
                 let mut sum = (blind_buf[row_idx] as i8) as i64;
-                for src in [&s_m_raw, &e_m_raw] {
+                for src in [&*s_m_raw, &*e_m_raw] {
                     for poly in src {
                         for &val in poly {
                             let byte = proj_buf[bit_cursor / 4];
@@ -1932,7 +2057,7 @@ impl FlowKeyDeal {
             }
             v3s_certs.push(FlowV3sShortnessCert {
                 dealer_seat: m as u16,
-                b_dealer_ntt: b_m_ntt,
+                b_dealer_ntt: *b_m_ntt,
                 projection_v0,
             });
 
@@ -2201,7 +2326,7 @@ impl FlowSeatSecret {
     }
 
     // Clones share the reservation. A retry deterministically reproduces the same signed share.
-    fn reserve(&self, agg: &FlowBatchAggregate, seq: u64, quorum: &[u16], slab: bool) -> Result<[u8; 32], FlowError> {
+    pub(super) fn reserve(&self, agg: &FlowBatchAggregate, seq: u64, quorum: &[u16], slab: bool) -> Result<[u8; 32], FlowError> {
         if agg.order_count == 0 || agg.u_sum.iter().flatten().chain(&agg.w_sum).any(|c| c[0] >= Q0 || c[1] >= Q1) {
             return Err(FlowError::MalformedCiphertext);
         }
@@ -2389,6 +2514,16 @@ fn decode_steps_to_excess_demand(
         }
     }
 
+    excess_demand_of_steps(venue_id, log_seq, &FlowStepSchedule { buy_steps, sell_steps })
+}
+
+/// The demand and the supply at each tick that a schedule of steps comes to.
+pub(super) fn excess_demand_of_steps(
+    venue_id: [u8; 32],
+    log_seq: u64,
+    steps: &FlowStepSchedule,
+) -> Result<AggregateExcessDemand, FlowError> {
+    let (buy_steps, sell_steps) = (&steps.buy_steps, &steps.sell_steps);
     // Buy demand at tick `t` = suffix sum `sum_{j = t..128} buy_steps[j]` (monotonically non-increasing).
     let mut buy_demand_by_tick = [0u64; FLOW_TICKS];
     let mut running_buy = 0u64;
@@ -2732,7 +2867,7 @@ mod tests {
             Err(FlowError::InsufficientEscrowCollateral { .. })
         ));
 
-        // Poisoning `w_compressed` to inject $0.0001 malformed volume is caught by 5-NTT relation!
+        // Poisoning `w_compressed` to inject $0.0001 malformed volume is caught by 26-NTT relation!
         let mut poisoned = ct.clone();
         poisoned.w_compressed[64 * 13 + 12] ^= 0x40;
         assert_eq!(
@@ -2959,5 +3094,34 @@ mod tests {
         for bad in [0, FLOW_MAX_AGGREGATE_LOTS / FLOW_TICKS as u64 + 1] {
             assert_eq!(ambient_cover(&[7; 32], &[1; 32], 0, bad), Err(FlowError::InvalidParameters));
         }
+    }
+
+    #[test]
+    fn zero_pubkey_seat_and_share_are_rejected() {
+        let deal = FlowKeyDeal::deal_seeded([0x55; 32], 4, 3, 0, 0).unwrap();
+        let venue = [0x22; 32];
+        let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 50, limit_tick: 32 };
+        let sched = FlowStepSchedule::from_limit_order(spec).unwrap();
+        let note = make_escrow_note(venue, &sched, 10, 500, 1);
+        let (ct, _) = encrypt_flow_limit_order(&deal.epoch_key, venue, spec, 10, note, PAYEE, &[0x44; 32]).unwrap();
+        let agg = sum_flow_batch(&[ct]);
+        let mut shares: Vec<FlowBatchShare> = deal.seat_secrets.iter().take(3).map(|s| s.partial_decrypt(&agg, 7).unwrap()).collect();
+
+        // Direct signature check must reject an all-zero pubkey regardless of signature bytes.
+        let msg = flow_share_signing_message(&shares[0].venue_id, shares[0].log_seq, shares[0].seat, &shares[0].d_share);
+        assert!(!verify_seat_signature(&[0u8; 32], &msg, &[0u8; 64]));
+        assert!(!verify_seat_signature(&[0u8; 32], &msg, &shares[0].signature));
+
+        // An epoch key with a zero seat pubkey must fail shape check, deserialization, and reconstruction.
+        let mut zero_key = deal.epoch_key.clone();
+        zero_key.seat_pubkeys[0] = [0u8; 32];
+        assert_eq!(zero_key.check_shape(), Err(FlowError::InvalidParameters));
+        assert_eq!(FlowEpochKey::from_bytes(&zero_key.to_bytes()), Err(FlowError::InvalidParameters));
+        shares[0].signature = [0u8; 64];
+        assert_eq!(reconstruct_excess_demand(&zero_key, &agg, 7, &shares), Err(FlowError::InvalidParameters));
+        assert_eq!(reconstruct_excess_demand_quorum_folded(&zero_key, &agg, 7, &shares), Err(FlowError::InvalidParameters));
+
+        // Even under a valid real Ed25519 epoch key, a zeroed/forged share signature is rejected.
+        assert_eq!(reconstruct_excess_demand(&deal.epoch_key, &agg, 7, &shares), Err(FlowError::InvalidShareSignature(0)));
     }
 }

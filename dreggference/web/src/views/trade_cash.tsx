@@ -227,8 +227,8 @@ const FLOW_TICK_NUM = [15n, 16n, 17n, 18n, 19n, 20n, 21n, 22n] as const;
 const FLOW_TICK_DEN = 18n;
 const FLOW_SINGLE_PRESET: readonly number[] = [100, 100, 100, 100, 0, 0, 0, 0];
 const FLOW_LADDER_PRESET: readonly number[] = [100, 100, 88, 72, 50, 26, 8, 0];
-/** `panzk_zkvm::solana_squared::flow_curve::FlowOrderCiphertext::WIRE_BYTES` (`8 + 32 + 32 + 13,568 + 3,328`). */
-const FLOW_ORDER_WIRE_BYTES = 16_968;
+/** `panzk_zkvm::solana_squared::flow_curve::FlowOrderCiphertext::WIRE_BYTES` (`8 + 32 + 32 + 84,800 + 3,328`). */
+const FLOW_ORDER_WIRE_BYTES = 88_200;
 /** `panzk_zkvm::solana_squared::flow_curve::FLOW_BATCH_SHARE_PAYLOAD_BYTES` (`256 * 2 * 8`). */
 const FLOW_PARTIAL_SHARE_BYTES = 4_096;
 
@@ -579,8 +579,8 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
               </div>
               <Facts
                 of={[
-                  ["Pool5Spend NTT muls", "5 over R_q = Z_q[X]/(X^256 + 1) (122-bit 2-prime CRT)"],
-                  ["FlowOrderCiphertext", `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B (FLOWORD1: 8 B magic + 64 B cm/venue + 13,568 B u + 3,328 B w)`],
+                  ["Pool5Spend NTT muls", "26 over R_q = Z_q[X]/(X^256 + 1) (rank 25, 122-bit 2-prime CRT)"],
+                  ["FlowOrderCiphertext", `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B (FLOWORD1: 8 B magic + 64 B cm/venue + 84,800 B u + 3,328 B w)`],
                   ["(SLBC, SLRN) rows", "mulRows: 4,864 · andRows: 2,048 · shoutLookups: 1,024"],
                   ["Threshold privacy", `> 2/3 validator stake required; ${FLOW_PARTIAL_SHARE_BYTES.toLocaleString("en-US")} B FlowBatchShare::d_share partial dec/validator`],
                 ]}
@@ -607,14 +607,14 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
             ["Individual order decrypted?", "NEVER (0 individual decryptions)"],
             [
               "FlowOrderCiphertext",
-              `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B each (FLOWORD1: 13,568 B u + 3,328 B w + 72 B hdr) × ${flowTranches().length} tranche${flowTranches().length === 1 ? "" : "s"} + Pool5Spend proof`,
+              `${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B each (FLOWORD1: 84,800 B u + 3,328 B w + 72 B hdr) × ${flowTranches().length} tranche${flowTranches().length === 1 ? "" : "s"} + Pool5Spend proof`,
             ],
             [
               "Validator partial share",
               `${FLOW_PARTIAL_SHARE_BYTES.toLocaleString("en-US")} B FlowBatchShare::d_share per validator; AggregateExcessDemand(X) = ∑_u c_u(X) opened at batch lock`,
             ],
           ]}
-          wireHexPreview={`FLOWORD1 (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B) | escrow_note_cm (32 B) | venue_id (32 B) | u_comp (13,568 B) | w_comp (3,328 B) + Pool5Spend`}
+          wireHexPreview={`FLOWORD1 (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B) | escrow_note_cm (32 B) | venue_id (32 B) | u_comp (84,800 B) | w_comp (3,328 B) + Pool5Spend`}
         />
         <AgentIntentHook
           intent="solana2.dark_swap.submit_flow_order"
@@ -636,10 +636,10 @@ function FlowCurveInstrument(p: { chain: Chain; session: Session }) {
               sealedEnvelopeEndpoint: { type: "string", const: "POST /submit (kind: sealed_gg_envelope)" },
             },
           }}
-          cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" -d '{"venueId":"<pool>","flowCiphertext":"<16968-byte FLOWORD1 hex>","until":"<slot>","spend":"<hex>","epochKey":"<hex>","keeperCap":"<hex>"}'`}
+          cli={`curl -sS -X POST "${p.chain.url()}/swap" -H "content-type: application/json" -d '{"venueId":"<pool>","flowCiphertext":"<88200-byte FLOWORD1 hex>","until":"<slot>","spend":"<hex>","epochKey":"<hex>","keeperCap":"<hex>"}'`}
           sdk={
             flowTranches().length <= 1
-              ? `// Wallet request: submitFlowOrder (16,968 B FlowOrderCiphertext; 4,096 B validator partial share)\nawait session.act(l => l.swap(${sellTokens()}, ${flowTranches()[0]?.amountAtoms ?? giveAtoms()}n, ${flowTranches()[0]?.leastAtoms ?? 1n}n));`
+              ? `// Wallet request: submitFlowOrder (88,200 B FlowOrderCiphertext; 4,096 B validator partial share)\nawait session.act(l => l.swap(${sellTokens()}, ${flowTranches()[0]?.amountAtoms ?? giveAtoms()}n, ${flowTranches()[0]?.leastAtoms ?? 1n}n));`
               : `// Submits ${flowTranches().length} encrypted FlowCurveOrder tranches (${FLOW_ORDER_WIRE_BYTES.toLocaleString("en-US")} B FlowOrderCiphertext each)\nfor (const [amount, least] of [${flowTranches().map(t => `[${t.amountAtoms}n, ${t.leastAtoms}n]`).join(", ")}]) {\n  await session.act(l => l.swap(${sellTokens()}, amount, least));\n}`
           }
         />
