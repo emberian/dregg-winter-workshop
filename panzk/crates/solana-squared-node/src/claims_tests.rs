@@ -588,8 +588,10 @@ fn polytope_settlement_checks_every_market_and_pays_the_signed_destinations_once
     let (partial, posted) = post(&mut n, markets.clone(), vec![vec![-2, -1], vec![0, -1]], 42, receiver(&holder));
     let wallet = Holder::new(0xa7);
     let (mixed, _) = post(&mut n, vec![markets[0]], vec![vec![-2, -1]], 43, Receiver::Note { payment_address_hex: hex::encode(wallet.address().0) });
+    let [(claim_first, _), (refund_first, _)] = [44, 45].map(|id| post(&mut n, vec![markets[0]], vec![vec![-2, -1]], id, receiver(&holder)));
     assert_eq!((full, posted), (q, 3 * q));
-    let close = |at, receipts| MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts, legacy: None } };
+    let take = |at, only, receipts| MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts, legacy: None, only } };
+    let close = |at, receipts| take(at, None, receipts);
     assert!(n.refused(close(partial, vec![])).contains("unresolved"));
     while n.slot() <= from + 2 {
         n.batch(&[], vec![]);
@@ -599,9 +601,10 @@ fn polytope_settlement_checks_every_market_and_pays_the_signed_destinations_once
     assert!(n.refused(close(partial, vec![])).contains("unresolved"));
     assert_eq!(n.has(&partial, NATIVE)[0], i128::from(posted));
 
-    let receipts = |n: &Net, at, to: &[(&User, u64)]| {
-        let ask = MarketQuote::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), legacy: None };
+    let receipts_of = |n: &Net, at, only: Option<Share>, to: &[(&User, u64)]| {
+        let ask = MarketQuote::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), legacy: None, only };
         let out = quote(&n.member, &n.state, &ask).unwrap();
+        assert_eq!(out["closes"], n.m().polytope_covers.iter().any(|c| c.escrow().address() == at && c.half.is_some()) || only.is_none());
         let tx = key_of(&decode_hex_exact("tx", out["txHex"].as_str().unwrap()).unwrap());
         assert_eq!(out["accounts"].as_array().unwrap().len(), to.len());
         to.iter().enumerate().map(|(i, &(u, amount))| {
@@ -610,6 +613,7 @@ fn polytope_settlement_checks_every_market_and_pays_the_signed_destinations_once
             Receipt { signer_pubkey_hex: u.hex(), signature_hex: u.sign(&d) }
         }).collect::<Vec<_>>()
     };
+    let receipts = |n: &Net, at, to: &[(&User, u64)]| receipts_of(n, at, None, to);
     let balances = |n: &Net| [&holder, &owner].map(|u| n.has(&u.at(0), NATIVE)[0]);
     let [theirs, mine] = balances(&n);
     let worst_case = close(worst, receipts(&n, worst, &[(&holder, q)]));
@@ -629,6 +633,49 @@ fn polytope_settlement_checks_every_market_and_pays_the_signed_destinations_once
     let notes = records(&n.state.records.pool).unwrap();
     assert_eq!(amm::receive(&wallet.1, &wallet.0, &notes)[0].1.note.amount, q);
     assert_eq!(balances(&n), [theirs + i128::from(q), mine + i128::from(q + 7)]);
+
+    // Each of them signs for its own account alone. One that keeps its receipt back holds its own share and no more:
+    // the other takes what is its own, and the escrow keeps the rest for whoever it is owed to.
+    let cover = |n: &Net, at| n.m().polytope_covers.iter().find(|c| c.escrow().address() == at).unwrap().clone();
+    let kept = |n: &Net| crate::book::DeskState::from_bytes(&n.member, &n.state.to_bytes()).is_ok_and(|s| s.markets == n.state.markets);
+    let [theirs, mine] = balances(&n);
+    let one = receipts(&n, claim_first, &[(&holder, q), (&owner, q)]);
+    assert!(n.refused(close(claim_first, one[..1].to_vec())).contains("one signed receipt"));
+    let claim = take(claim_first, Some(Share::Claim), receipts_of(&n, claim_first, Some(Share::Claim), &[(&holder, q)]));
+    let res = n.act(vec![claim.clone()]);
+    assert_eq!((res[0]["settled"].clone(), res[0]["paidAlone"].clone(), res[0]["lockedLamports"].clone()), (json!(false), json!("claim"), json!(q.to_string())));
+    assert_eq!((balances(&n), n.has(&claim_first, NATIVE)[0]), ([theirs + i128::from(q), mine], i128::from(q)));
+    assert!(cover(&n, claim_first).backed(&n.state.ledger) && kept(&n));
+    assert!(n.refused(claim).contains("paid already"));
+    // What comes to the escrow from above leaves with the refund, when no claim is left behind it.
+    n.batch(&[(address_of(&claim_first), 5)], vec![]);
+    assert!(n.refused(close(claim_first, vec![])).contains("one signed receipt"));
+    let res = n.act(vec![close(claim_first, receipts(&n, claim_first, &[(&owner, q + 5)]))]);
+    assert_eq!((res[0]["settled"].clone(), res[0]["extraLamportsReturned"].clone()), (json!(true), json!("5")));
+    assert_eq!((balances(&n), n.has(&claim_first, NATIVE)[0]), ([theirs + i128::from(q), mine + i128::from(q + 5)], 0));
+    assert!(cover(&n, claim_first).backed(&n.state.ledger) && kept(&n));
+
+    // A refund that goes first is the refund and nothing beside it: a leg does not say what its account holds,
+    // so one that took what came from above could take the claim with it.
+    n.batch(&[(address_of(&refund_first), 5)], vec![]);
+    let refund = take(refund_first, Some(Share::Refund), receipts_of(&n, refund_first, Some(Share::Refund), &[(&owner, q)]));
+    let batch = n.batch(&[], vec![MempoolAction::Market { act: refund.clone() }]);
+    assert_eq!(batch.results[0].as_ref().unwrap()["paidAlone"], "refund");
+    assert_eq!((balances(&n), n.has(&refund_first, NATIVE)[0]), ([theirs + i128::from(q), mine + i128::from(2 * q + 5)], i128::from(q + 5)));
+    assert!(cover(&n, refund_first).backed(&n.state.ledger) && kept(&n));
+    let i = batch.proofs.iter().position(|p| matches!(p, Proof::PolytopeSettle(_))).unwrap();
+    let mut claims = batch.batch.claims().to_vec();
+    for (j, change) in [(i, -1), (i + 2, 1)] {
+        let Claim::Leg { moves, .. } = &mut claims[j] else { unreachable!() };
+        moves.lamports += change;
+    }
+    assert!(stripped(&n.member.world, &n.member.of, &claims, &batch.proofs).unwrap_err().contains("not a share"));
+    assert!(n.refused(refund).contains("paid already"));
+    let res = n.act(vec![close(refund_first, receipts(&n, refund_first, &[(&holder, q)]))]);
+    assert_eq!((res[0]["settled"].clone(), res[0]["extraLamportsReturned"].clone()), (json!(true), json!("0")));
+    assert_eq!((balances(&n), n.has(&refund_first, NATIVE)[0]), ([theirs + i128::from(2 * q), mine + i128::from(2 * q + 5)], 5));
+    assert!(cover(&n, refund_first).backed(&n.state.ledger) && kept(&n));
+    assert!(n.refused(close(refund_first, vec![])).contains("already settled"));
     while n.slot() <= from + 5 {
         n.batch(&[], vec![]);
     }

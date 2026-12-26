@@ -593,10 +593,14 @@ impl Markets {
             w.u64(res.cert.cost);
             w.u64(res.cert.discount);
         });
-        // Old snapshots have no openings. Keep their bytes until the first new cover.
+        // Old snapshots have no openings. Keep their bytes until the first new cover, and until a share is paid by itself.
         let extended = self.polytope_covers.iter().any(|c| c.position.is_some());
-        w.u32(self.polytope_covers.len() as u32 | (u32::from(extended) << 31));
+        let halves = self.polytope_covers.iter().any(|c| c.half.is_some());
+        w.u32(self.polytope_covers.len() as u32 | (u32::from(extended) << 31) | (u32::from(halves) << 30));
         self.polytope_covers.iter().for_each(|c| c.write(w, extended));
+        if halves {
+            self.polytope_covers.iter().for_each(|c| c.write_half(w));
+        }
         // Markets are the final field in DeskState. Preserve the prior encoding until the first order.
         if self.root_orders.is_empty() && self.root_last.is_none() {
             return;
@@ -654,11 +658,18 @@ impl Markets {
             Some((seq, LadderFlowClearResult { cursor_before, cursor_after, net_quote_into_vault, net_base_out, cert }))
         })?;
         let header = r.u32()?;
-        let count = header & 0x7fff_ffff;
+        let (count, halves) = (header & 0x3fff_ffff, header >> 30 & 1 != 0);
         if count > claims::MOST_COVERS as u32 {
             return None;
         }
-        let polytope_covers = (0..count).map(|_| claims::PolytopeCoverRecord::read(r, header >> 31 != 0)).collect::<Option<_>>()?;
+        let mut polytope_covers: Vec<_> = (0..count).map(|_| claims::PolytopeCoverRecord::read(r, header >> 31 != 0)).collect::<Option<_>>()?;
+        if halves {
+            polytope_covers.iter_mut().try_for_each(|c| c.read_half(r))?;
+            // One encoding of each state: the flag is there for a share that was paid by itself.
+            if polytope_covers.iter().all(|c| c.half.is_none()) {
+                return None;
+            }
+        }
         let has_orders = !r.is_empty();
         let count = if has_orders { r.u32()? } else { 0 };
         let (mut used, mut total) = (BTreeSet::new(), 0);
@@ -997,7 +1008,19 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             b.bytes(&l.to_bytes());
         }
         Proof::PolytopeSettle(release) => {
-            b.u8(12);
+            use panzk_zkvm::solana_squared::polytope_margin::settlement::Pays;
+            // A release of both shares is written as it was before one could be paid by itself.
+            match release.pays {
+                Pays::Both => b.u8(12),
+                Pays::First(side) => {
+                    b.u8(13);
+                    b.u8(side as u8);
+                }
+                Pays::Last { first } => {
+                    b.u8(13);
+                    b.u8(2 + first as u8);
+                }
+            }
             b.raw(&release.cover.bytes());
             crate::wire::write_position(&mut b, &release.position);
         }
@@ -1075,10 +1098,20 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
         7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
-        12 => {
+        tag @ (12 | 13) => {
+            use panzk_zkvm::solana_squared::polytope_margin::settlement::{Pays, Release, Side};
+            let pays = if tag == 12 { Pays::Both } else {
+                let n = r.u8()?;
+                let side = if n & 1 == 0 { Side::Claim } else { Side::Refund };
+                match n >> 1 {
+                    0 => Pays::First(side),
+                    1 => Pays::Last { first: side },
+                    _ => return None,
+                }
+            };
             let cover = crate::wire::read_cover(r)?;
             let position = crate::wire::read_position(r, &cover)?;
-            Proof::PolytopeSettle(Box::new(panzk_zkvm::solana_squared::polytope_margin::settlement::Release { cover, position }))
+            Proof::PolytopeSettle(Box::new(Release { cover, position, pays }))
         }
         11 => Proof::PolytopeCover(panzk_zkvm::solana_squared::evidence::PolytopeEscrow { cover: r.root()?, posted: r.u64()? }),
         13 => Proof::OwingPort(Box::new(panzk_zkvm::solana_squared::step::OwingPort {
@@ -2175,11 +2208,13 @@ pub enum MarketQuote {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destinations: Option<claims::Destinations>,
     },
-    /// Exact credits and transaction to sign once the portfolio has resolved.
+    /// Exact credits and transaction to sign once the portfolio has resolved: of both shares, or of `only` one.
     PolytopeSettle {
         escrow_hex: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy: Option<claims::LegacyPosition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<claims::Share>,
     },
 }
 
@@ -2252,8 +2287,8 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::PortfolioMargin { markets, coef, prompt, salt, prove_bands, destinations } => {
             claims::quote_portfolio_margin(env, m, markets, coef, *prompt, *salt, *prove_bands, destinations.as_ref())
         }
-        MarketQuote::PolytopeSettle { escrow_hex, legacy } => {
-            claims::quote_settlement(env, m, &state.ledger, escrow_hex, legacy.as_ref())
+        MarketQuote::PolytopeSettle { escrow_hex, legacy, only } => {
+            claims::quote_settlement(env, m, &state.ledger, escrow_hex, legacy.as_ref(), *only)
         }
         MarketQuote::Hall { basket, sell, limit, lots } => {
             let (market, batch) = (e.market(), e.batch(state.ledger.slot + 1));

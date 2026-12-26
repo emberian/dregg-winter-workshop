@@ -552,7 +552,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     assert!(n.m().polytope_covers.iter().all(|c| c.backed(&n.state.ledger)));
     // The price was above every sold band. Recover the whole deposit as
     // a spendable note at the address authorized by the original spend.
-    let close = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts: vec![], legacy: None } };
+    let close = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: hex::encode(address_of(&at)), receipts: vec![], legacy: None, only: None } };
     let res = n.act(vec![close.clone()]);
     assert_eq!(res[0]["excessCollateralRefund"], json!(posted.to_string()));
     assert_eq!(n.has(&at, NATIVE)[0], 0);
@@ -569,14 +569,14 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let at = escrow(alice.at(0));
     let escrow_hex = hex::encode(address_of(&at));
     let opening = |prompt| Some(crate::claims::LegacyPosition { salt, coef: coef.clone(), prompt });
-    let ask = |prompt| MarketQuote::PolytopeSettle { escrow_hex: escrow_hex.clone(), legacy: opening(prompt) };
+    let ask = |prompt| MarketQuote::PolytopeSettle { escrow_hex: escrow_hex.clone(), legacy: opening(prompt), only: None };
     assert!(quote(&n.member, &n.state, &ask(true)).is_err());
     let q = quote(&n.member, &n.state, &ask(false)).unwrap();
     let tx = key_of(&decode_hex_exact("tx", q["txHex"].as_str().unwrap()).unwrap());
     let d = leg_message(&n.member.inst, &n.next(), tx, alice.at(0), &alice.pk(), Moves::lamports(posted as i64)).unwrap();
     let receipt = crate::claims::Receipt { signer_pubkey_hex: alice.hex(), signature_hex: alice.sign(&d) };
     let had = n.has(&alice.at(0), NATIVE)[0];
-    n.act(vec![MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex, receipts: vec![receipt], legacy: opening(false) } }]);
+    n.act(vec![MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex, receipts: vec![receipt], legacy: opening(false), only: None } }]);
     assert_eq!(n.has(&alice.at(0), NATIVE)[0], had + i128::from(posted));
     assert_eq!(n.has(&at, NATIVE)[0], 0);
 }

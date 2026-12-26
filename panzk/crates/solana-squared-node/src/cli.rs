@@ -56,6 +56,9 @@ pub enum Commands {
         quote: bool,
         #[arg(long)]
         receipt: Vec<String>,
+        /// Take one share by itself, `claim` or `refund`, and leave the other in the escrow.
+        #[arg(long, value_parser = share)]
+        only: Option<crate::claims::Share>,
         /// JSON with the original salt, coef and prompt for a legacy account cover.
         #[arg(long)]
         legacy: Option<PathBuf>,
@@ -644,9 +647,17 @@ pub struct NodeDaemonArgs {
     pub gpu: bool,
 }
 
+fn share(s: &str) -> Result<crate::claims::Share, String> {
+    match s {
+        "claim" => Ok(crate::claims::Share::Claim),
+        "refund" => Ok(crate::claims::Share::Refund),
+        _ => Err("claim or refund".into()),
+    }
+}
+
 pub fn run_cli(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Commands::PolytopeSettle { at, escrow, quote, receipt, legacy } => {
+        Commands::PolytopeSettle { at, escrow, quote, receipt, only, legacy } => {
             use crate::claims::{Act, LegacyPosition, Receipt};
             use crate::markets::{MarketAct, MarketQuote};
             crate::config::decode_hex_exact::<32>("escrow", &escrow)?;
@@ -655,7 +666,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 serde_json::from_slice::<LegacyPosition>(&fs::read(p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
             }).transpose()?;
             let result = if quote {
-                let q = MarketQuote::PolytopeSettle { escrow_hex: escrow, legacy };
+                let q = MarketQuote::PolytopeSettle { escrow_hex: escrow, legacy, only };
                 desk.ask("/markets/quote", Some(&serde_json::json!(q)))?
             } else {
                 let receipts = receipt.iter().map(|s| {
@@ -664,7 +675,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                     crate::config::decode_hex_exact::<64>("signature", sig)?;
                     Ok::<_, String>(Receipt { signer_pubkey_hex: pk.into(), signature_hex: sig.into() })
                 }).collect::<Result<_, _>>()?;
-                let act = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: escrow, receipts, legacy } };
+                let act = MarketAct::Claims { of: Act::PolytopeSettle { escrow_hex: escrow, receipts, legacy, only } };
                 desk.ask("/market", Some(&serde_json::json!(act)))?
             };
             println!("{result}");

@@ -77,6 +77,8 @@ A node with claims markets can hold a single deposit against a signed portfolio.
 3. Check each quoted account credit and its `messageHex` against the expected transaction and next slot using `markets::leg_message`. Each receiving account signs its credit. Use one receipt per entry in `accounts`, in order. A repeated account receives one combined credit. Notes need no signatures. If the slot or nonce changes, get a fresh quote and signatures.
 4. Submit `{"act":"claims","of":{"do":"polytope_settle","escrow_hex":"…","receipts":[]}}` to `POST /market`. For account credits, put `{"signer_pubkey_hex":"…","signature_hex":"…"}` in the array for each signer. The zero-fee transaction pays all credits, empties the escrow and marks it settled. A second close fails. The node retains up to 64 covers and replaces only closed records.
 
+**Each side can take its own share.** A credit to an account is signed by that account, so a settlement of both shares needs both signers in one slot. Neither has to wait for the other: add `"only": "claim"` or `"only": "refund"` to the quote and to the act, and the transaction pays that share alone, with the one receipt of its account. The escrow keeps the other share (`lockedLamports`, `paidAlone` under `polytopeCovers`), and the same share is not paid twice. Whoever is owed the rest settles without `only`, with its own receipt, and that closes the escrow; when nothing is left to pay, anybody closes it with no receipt. Lamports that came to the escrow from L1 leave with a refund that leaves no claim behind it, in a settlement of both shares or of the refund after the claim. A refund that goes first is the refund exactly, and such lamports then stay in the closed escrow.
+
 For an account payer and a claimant who wants a note, the funding instructions look like this.
 
 ```json
@@ -95,6 +97,7 @@ The CLI uses the same quote and submission endpoints. Omit the receipt argument 
 ```sh
 solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --quote
 solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --receipt "$PUBKEY:$SIGNATURE"
+solana-squared polytope-settle --network network.toml --escrow "$ESCROW" --only claim --receipt "$PUBKEY:$SIGNATURE"
 ```
 
 For a self-held account cover without explicit destinations (including older deposits), `needsOpening` is true. To open it, pass `--legacy position.json` with the original `salt`, `coef` and `prompt` for both commands. The HTTP equivalent is the `legacy` field. Older note deposits without a committed refund address cannot identify the wallet entitled to the refund.
@@ -121,7 +124,7 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `offer` | Puts legs into an order to sell | A spend of a note of each leg |
 | `take` | Takes out what an order came to | The signature of the order's key on the transaction, a proof that the notes are those legs, and the signature of the account that has the lamports |
 | `polytope_cover` | Locks the verified cash margin for a portfolio | A margin certificate and the payer's signature or note spend |
-| `polytope_settle` | Pays the net liability and releases the remaining cash | The final market states and a receipt from each credited account |
+| `polytope_settle` | Pays the net liability and releases the remaining cash, both or `only` one of them | The final market states and a receipt from each account credited in it |
 | `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
 
 The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-node/src/claims.rs`. A network has 64 markets at once. A finished market can give its place to another once only burned funds remain and all covers referencing it have settled. A market here looks at 64 batches at most.

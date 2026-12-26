@@ -1040,3 +1040,4 @@ focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batc
 keyless-bounties	solana-squared-node	lib	-	bounty_hunter_service::tests	light	-	--nocapture
 studio	solana-squared-node	lib	-	studio_desk::tests	light	-	--nocapture
 agile-packed	panzk-zkvm	lib	-	solana_squared::agile::tests::certified_packed_escrow_upgrade	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
+fable-q3-peer	panzk-zkvm	lib	-	solana_squared::polytope_margin::settlement:: solana_squared::polytope_margin::tests::settlement_uses	light	-	-

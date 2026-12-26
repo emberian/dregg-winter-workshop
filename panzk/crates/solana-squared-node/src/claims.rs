@@ -35,7 +35,7 @@ use panzk_zkvm::solana_squared::market_rule::Feed;
 use panzk_zkvm::solana_squared::partition_hall::{self, take_salt};
 use panzk_zkvm::solana_squared::partition_market::{Basis, HallTerms, Market, MarketKey, Move, Outcome, Payout, Redeemed, To, spend_salt, split_salt};
 use panzk_zkvm::solana_squared::polytope_margin::{self, PolytopeMarginCert, Settlement};
-use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Plan, Position, Release};
+use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination, Pays, Plan, Position, Release, Side, half};
 use panzk_zkvm::solana_squared::portfolio::{self, BandsCoverProof, CoverProof, Part};
 use panzk_zkvm::solana_squared::scoring_dealer::{
     DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment, quote_bearer_fill,
@@ -489,6 +489,24 @@ pub struct Receipt {
     pub signature_hex: String,
 }
 
+/// One beneficiary's share of a settlement. Whoever is credited in an account signs for that
+/// account alone, so each can take its share when the other does not sign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Share {
+    Claim,
+    Refund,
+}
+
+impl Share {
+    fn side(self) -> Side {
+        match self {
+            Share::Claim => Side::Claim,
+            Share::Refund => Side::Refund,
+        }
+    }
+}
+
 /// An account cover saved before snapshots retained the position can be
 /// opened by reproducing its exact input. No new beneficiary can be added.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +533,8 @@ pub struct PolytopeCoverRecord {
     pub settled: Option<Settlement>,
     /// Unsolicited L1 credits returned separately from the posted collateral.
     pub extra: u64,
+    /// The share that a release paid by itself, and what the markets pay. It stays when the other is paid too.
+    pub half: Option<(Settlement, Side)>,
 }
 
 /// A live deposit must remain discoverable. Only a previously certified
@@ -540,10 +560,16 @@ impl PolytopeCoverRecord {
 
     pub fn backed(&self, ledger: &Ledger) -> bool {
         let escrow = self.escrow();
-        let (nonce, commitment, balance) = match self.settled {
-            Some(s) if s.liability_owed.checked_add(s.excess_collateral_refund) == Some(escrow.posted) => (2, escrow.closed(s, self.extra), 0),
-            Some(_) => return false,
-            None => (1, escrow.commitment(), escrow.posted),
+        let whole = |s: &Settlement| s.liability_owed.checked_add(s.excess_collateral_refund) == Some(escrow.posted);
+        let (nonce, commitment, balance) = match (self.settled, self.half) {
+            (Some(s), by) if whole(&s) && by.is_none_or(|(paid, _)| paid == s) => (2 + u64::from(by.is_some()), escrow.closed(s, self.extra), 0),
+            (Some(_), _) => return false,
+            // The other share is still there.
+            (None, Some((paid, first))) if whole(&paid) && self.position.is_some() => {
+                (2, half(&escrow, paid, first), if first == Side::Claim { paid.excess_collateral_refund } else { paid.liability_owed })
+            }
+            (None, Some(_)) => return false,
+            (None, None) => (1, escrow.commitment(), escrow.posted),
         };
         ledger.get(&escrow.address()).and_then(Account::as_vk).is_some_and(|v| {
             v.vk == wide(&escrow.vk()) && v.commitment == wide(&commitment)
@@ -577,7 +603,40 @@ impl PolytopeCoverRecord {
             (None, None)
         };
         let extra = if settled.is_some() { r.u64()? } else { 0 };
-        Some(Self { cover, position, settled, extra })
+        Some(Self { cover, position, settled, extra, half: None })
+    }
+
+    /// The share paid by itself, which a snapshot has after all the covers, when one of them has it.
+    pub fn write_half(&self, w: &mut BinWriter) {
+        w.opt(self.half.as_ref(), |w, (paid, first)| {
+            w.u64(paid.liability_owed);
+            w.u64(paid.excess_collateral_refund);
+            w.u8(*first as u8);
+        });
+    }
+
+    pub fn read_half(&mut self, r: &mut BinReader<'_>) -> Option<()> {
+        self.half = r.opt(|r| {
+            let paid = Settlement { liability_owed: r.u64()?, excess_collateral_refund: r.u64()? };
+            let first = match r.u8()? {
+                0 => Side::Claim,
+                1 => Side::Refund,
+                _ => return None,
+            };
+            Some((paid, first))
+        })?;
+        // Only an opened position is released, and a closed one is closed at the amounts of its first share.
+        (self.half.is_none() || self.position.is_some() && self.settled.is_none_or(|s| Some(s) == self.half.map(|h| h.0))).then_some(())
+    }
+
+    /// What the escrow still holds for its beneficiaries, direct credits aside.
+    fn locked(&self) -> u64 {
+        match (self.settled, self.half) {
+            (Some(_), _) => 0,
+            (None, Some((paid, Side::Claim))) => paid.excess_collateral_refund,
+            (None, Some((paid, Side::Refund))) => paid.liability_owed,
+            (None, None) => self.cover.posted,
+        }
     }
 
     pub fn view(&self) -> Value {
@@ -587,12 +646,13 @@ impl PolytopeCoverRecord {
             "escrow": hex::encode(address_of(&self.escrow().address())),
             "markets": c.markets.iter().map(|m| hex::encode(address_of(m))).collect::<Vec<_>>(),
             "posted": dec(c.posted),
-            "lockedLamports": dec(if self.settled.is_some() { 0 } else { c.posted }),
+            "lockedLamports": dec(self.locked()),
             "settled": self.settled.is_some(),
+            "paidAlone": self.half.map(|(_, first)| if first == Side::Claim { "claim" } else { "refund" }),
             "needsOpening": self.position.is_none(),
             "extraLamportsReturned": dec(self.extra),
-            "liabilityOwed": self.settled.map(|s| dec(s.liability_owed)),
-            "excessCollateralRefund": self.settled.map(|s| dec(s.excess_collateral_refund)),
+            "liabilityOwed": self.settled.or(self.half.map(|h| h.0)).map(|s| dec(s.liability_owed)),
+            "excessCollateralRefund": self.settled.or(self.half.map(|h| h.0)).map(|s| dec(s.excess_collateral_refund)),
             "positionHex": hex::encode(address_of(&c.position)),
             "separableCollateral": dec(c.separable_collateral),
             "savings": dec(c.separable_collateral.saturating_sub(c.posted)),
@@ -605,7 +665,8 @@ impl PolytopeCoverRecord {
 
 /// No amount or outcome comes from the caller. The observed legs of the
 /// release prove these same market states to a receiver of the batch.
-fn settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>) -> Result<(usize, Release, Plan), String> {
+/// `only`: one share by itself. Without it, all that the escrow still owes.
+fn settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>, only: Option<Share>) -> Result<(usize, Release, Plan), String> {
     let at = key_of(&decode_hex_exact("escrow_hex", escrow_hex)?);
     let i = m.polytope_covers.iter().position(|c| c.escrow().address() == at).ok_or("no such polytope escrow")?;
     let record = &m.polytope_covers[i];
@@ -623,18 +684,25 @@ fn settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy:
     if position.destinations.is_none() && env.pool.as_ref().is_some_and(|p| p.notes == record.cover.owner) {
         return Err("legacy note cover has no authenticated refund address".into());
     }
-    let release = Release { cover: record.cover.clone(), position };
+    let pays = match (record.half, only.map(Share::side)) {
+        (None, None) => Pays::Both,
+        (None, Some(side)) => Pays::First(side),
+        (Some((_, first)), Some(side)) if side == first => return Err("that share of the polytope escrow is paid already".into()),
+        (Some((_, first)), _) => Pays::Last { first },
+    };
+    let release = Release { cover: record.cover.clone(), position, pays };
     let markets = record.cover.markets.iter().map(|k| {
         let h = m.claims.get(k).ok_or("missing polytope market")?;
         Ok::<_, String>((&h.market.key, h.market.state.outcome))
     }).collect::<Result<Vec<_>, _>>()?;
     let balance = u64::try_from(net(&vk_account(ledger, &at)?.port, NATIVE)).map_err(|_| "polytope escrow balance")?;
-    let plan = release.plan(&env.inst, balance, &markets)?;
+    let paid = polytope_margin::settle(release.cover.posted, &release.position.coef, &markets)?;
+    let plan = release.plan(&env.inst, release.debit(paid, balance), &markets)?;
     Ok((i, release, plan))
 }
 
-pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>) -> Result<Value, String> {
-    let (_, _, plan) = settlement(env, m, ledger, escrow_hex, legacy)?;
+pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &str, legacy: Option<&LegacyPosition>, only: Option<Share>) -> Result<Value, String> {
+    let (_, release, plan) = settlement(env, m, ledger, escrow_hex, legacy, only)?;
     let slot = ledger.slot.checked_add(1).ok_or("slot overflow")?;
     let tx = plan.tx();
     let accounts = plan.accounts.iter().map(|&(key, amount)| {
@@ -649,6 +717,7 @@ pub fn quote_settlement(env: &Env, m: &Markets, ledger: &Ledger, escrow_hex: &st
         "escrow": escrow_hex, "slot": dec(slot), "txHex": hex::encode(address_of(&tx)),
         "liabilityOwed": dec(plan.paid.liability_owed), "excessCollateralRefund": dec(plan.paid.excess_collateral_refund),
         "extraLamportsReturned": dec(plan.extra), "accounts": accounts, "notes": plan.records.iter().map(|r| hex::encode(r.cm)).collect::<Vec<_>>(),
+        "closes": !matches!(release.pays, Pays::First(_)),
     }))
 }
 
@@ -1084,12 +1153,15 @@ pub enum Act {
     },
     /// Pay the beneficiaries fixed at posting. Receipts follow the account
     /// order from the settlement quote. Notes need no receipt signature.
+    /// `only` pays one share and leaves the other in the escrow for its beneficiary to take.
     PolytopeSettle {
         escrow_hex: String,
         #[serde(default)]
         receipts: Vec<Receipt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy: Option<LegacyPosition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Share>,
     },
 }
 
@@ -1306,7 +1378,7 @@ impl Work {
             Act::PolytopeCover { markets, coef, prompt, posted, cert_hex, bands_proof_hex, bands_sets, destinations, salt, payer, fee } => {
                 return self.polytope_cover(env, m, markets, coef, *prompt, *posted, cert_hex, bands_proof_hex.as_deref(), *bands_sets, destinations.as_ref(), *salt, payer, *fee);
             }
-            Act::PolytopeSettle { escrow_hex, receipts, legacy } => return self.polytope_settle(env, m, escrow_hex, receipts, legacy.as_ref()),
+            Act::PolytopeSettle { escrow_hex, receipts, legacy, only } => return self.polytope_settle(env, m, escrow_hex, receipts, legacy.as_ref(), *only),
             Act::Split { of, payer, fee } => return self.split_all(env, m, of, payer, *fee),
             Act::Redeem { of, to, fee } => return self.redeem_all(m, of, to, *fee),
             Act::Merge { market, .. } | Act::Pay { market, .. } | Act::Bid { market, .. } | Act::Offer { market, .. } | Act::Take { market, .. } => *market,
@@ -1574,7 +1646,7 @@ impl Work {
         // Replaying a v1 deposit and restoring its original snapshot must
         // give exactly the same state and require the same opening.
         let position = position.destinations.is_some().then_some(position);
-        let record = PolytopeCoverRecord { cover, position, settled: None, extra: 0 };
+        let record = PolytopeCoverRecord { cover, position, settled: None, extra: 0, half: None };
         // A fresh keyless account per cover. Both payer paths authorize its address and
         // the full debit. Only the fee leaves the two accounts.
         let escrow = record.escrow();
@@ -1602,14 +1674,14 @@ impl Work {
 
     /// The escrow, the resolved markets, signed account credits and at
     /// most one shield operation form one transaction with no closing fee.
-    fn polytope_settle(&mut self, env: &Env, m: &mut Markets, escrow_hex: &str, receipts: &[Receipt], legacy: Option<&LegacyPosition>) -> Result<Value, String> {
-        let (i, release, plan) = settlement(env, m, self.batch.ledger(), escrow_hex, legacy)?;
+    fn polytope_settle(&mut self, env: &Env, m: &mut Markets, escrow_hex: &str, receipts: &[Receipt], legacy: Option<&LegacyPosition>, only: Option<Share>) -> Result<Value, String> {
+        let (i, release, plan) = settlement(env, m, self.batch.ledger(), escrow_hex, legacy, only)?;
         if receipts.len() != plan.accounts.len() {
             return Err("one signed receipt per polytope account credit".into());
         }
         let escrow = release.cover.escrow();
-        let debit = escrow.posted.checked_add(plan.extra).ok_or("polytope debit overflow")?;
-        let mut legs = vec![leg(escrow.address(), escrow.closed(plan.paid, plan.extra), -signed(debit)?, (NATIVE, 0), Auth::Claimed)];
+        let debit = plan.accounts.iter().map(|a| a.1).chain(plan.notes.iter().map(|n| n.amount)).try_fold(0u64, |s, n| s.checked_add(n)).ok_or("polytope debit overflow")?;
+        let mut legs = vec![leg(escrow.address(), plan.after, -signed(debit)?, (NATIVE, 0), Auth::Claimed)];
         let mut proofs = vec![Proof::PolytopeSettle(Box::new(release.clone()))];
         for at in &release.cover.markets {
             let market = &m.claims.get(at).ok_or("no such market")?.market;
@@ -1646,9 +1718,14 @@ impl Work {
         }
         let c = &mut m.polytope_covers[i];
         c.position = Some(release.position);
-        c.settled = Some(plan.paid);
-        c.extra = plan.extra;
-        if !c.backed(self.batch.ledger()) || net(&vk_account(self.batch.ledger(), &escrow.address())?.port, NATIVE) != 0 {
+        match release.pays {
+            Pays::First(side) => c.half = Some((plan.paid, side)),
+            Pays::Both | Pays::Last { .. } => (c.settled, c.extra) = (Some(plan.paid), plan.extra),
+        }
+        let left = net(&vk_account(self.batch.ledger(), &escrow.address())?.port, NATIVE);
+        // A share that went first leaves the other and whatever came beside it. A claim that goes last leaves direct credits behind.
+        let emptied = left == 0 || matches!(release.pays, Pays::First(_) | Pays::Last { first: Side::Refund });
+        if !c.backed(self.batch.ledger()) || !emptied {
             return Err("polytope escrow did not close".into());
         }
         Ok(c.view())
