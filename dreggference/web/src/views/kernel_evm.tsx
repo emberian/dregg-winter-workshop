@@ -3,12 +3,13 @@ import { For, Match, Show, Switch, createSignal } from "solid-js";
 import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, said, size, sol } from "../format";
-import { accountKey, decodeAccount, mptLookup } from "../interchain_atomic";
+import { accountKey, decodeAccount, mptLookup, type Executed, type Trust, type State } from "../interchain_atomic";
 import { type EvmAccount, type KernelAct, evmCreate, evmStep, evmTerms, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
 import { type KernelContract, directory } from "../objects";
 import { Choice, Copy, Facts, Panel, type Fact } from "../ui";
 import { KernelDesk, KernelPreview } from "./optimize";
 import { Dispatch, Input, SaltFee } from "./dispatch";
+import "./interchain_atomic.css";
 
 const key = (s: string) => <Copy text={s} what="hex value" />;
 const address = (s: string) => <Copy text={base58(s)} what="address" />;
@@ -140,13 +141,34 @@ function TokenProof(p: { account: EvmAccount }) {
   </details>;
 }
 
+/** The same account fields as the connected desk, with a local shape key.
+ * The browser replay computes public words, never a node-ready circuit proof. */
+export function LiftedTransition(p: { before: State; result: Executed; trust: Trust }) {
+  const from = () => p.before.evm, to = () => p.result.state.evm;
+  return <details class="settings" data-testid="ia-transition">
+    <summary>Lifted EVM state change</summary>
+    <Facts of={[
+      ["Token", <>{p.trust.token.symbol} {key(hex(p.trust.token.address))}</>],
+      ["State root", <>{key(hex(from().commitment))} → {key(hex(to().commitment))}</>],
+      ["Account sequence", `${from().nonce} → ${to().nonce}`],
+      ["SSQMOSVK1 shape key", key(hex(from().vk))],
+      ["Transfer digest", key(hex(p.result.publicWords.slice(96, 128)))],
+      ["Public words", String(p.result.publicWords.length / 8)],
+    ]} />
+    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A connected account needs a trie witness or an admitted WETH9 circuit proof.</p>
+    <a href="#/apps/evm/new">Open EVM accounts</a>
+  </details>;
+}
+
 function Step(p: { chain: Chain; account: EvmAccount }) {
   const a = () => p.account;
   const [payer, setPayer] = createSignal(false), [pool, setPool] = createSignal(false), [change, setChange] = createSignal(false);
   return <div class="columns">
-    <Panel title="Account state">
+    <Panel title="Lifted EVM account" class="ia-account" side={<small>Connected node</small>}>
       <Facts of={[["State root", key(a().root)], ["Step sequence", a().seq], ["Chain ID", a().chain],
-        ["Token", key(a().token)], ["Gas used", "Not published by this node"]]} />
+        ["Token", key(a().token)], ["Reserve", key(a().reserve)], ["Units per asset", a().unit],
+        ["SSQMOSVK1 key", key(a().vk)], ["Witness", a().verifiedWeth9 ? "Trie or verified WETH9 circuit" : "Token storage trie"],
+        ["Gas used", "Not published by this node"]]} />
       <For each={a().port}>{v => <p>{v.amount} units of asset {v.asset}</p>}</For>
       <TokenProof account={a()} />
       <details class="chapter"><summary>Circuits admitted by this node</summary>
@@ -157,7 +179,7 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
       <Dispatch chain={p.chain} name="step" scope={[a().address, a().root, a().seq].join("/")} prepare={f => {
         const request = evmStep(a(), f);
         return { request, facts: [["Account", address(a().address)], ["Next step", String(BigInt(a().seq) + 1n)],
-          ["Proposed root", key(request.after_root_hex)], ["Signed movement", String(request.moved.n)],
+          ["Current root", key(a().root)], ["Proposed root", key(request.after_root_hex)], ["Signed movement", String(request.moved.n)],
           ["Fee", sol(request.fee.n)], ["Proof", request.evm_proof_hex.startsWith("01") ? "WETH9 circuit" : "Trie witness"]] };
       }}>
         <Input name="moved" label="Signed movement in asset units" />
@@ -197,6 +219,9 @@ export function KernelEvm(p: { chain: Chain; kind: string; address?: string; flo
   return <>
     <Show when={!p.address}><nav class="crumbs"><a href="#/apps">Apps</a></nav>
       <h1>{evm() ? "Create EVM account" : "Create kernel bounty"}</h1></Show>
+    <Show when={evm()}>
+      <p class="note">Model a four-leg transaction with captured block proofs in the atomic composer. <a href="#/markets/interchain/base">Base swap</a> or <a href="#/markets/interchain/robinhood">Robinhood collar</a></p>
+    </Show>
     <Show when={!evm() && !p.address}><KernelPreview /></Show>
     <Show when={!evm()}><p class="note">Kernel actions require a direct node. The public front refuses them. Use external signatures in hex and keep private keys out of these fields. <a href="#/network/node">Check node</a></p></Show>
     <Switch>

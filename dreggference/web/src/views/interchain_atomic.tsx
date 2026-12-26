@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Base and Robinhood Chain, read from Ethereum, and one transaction with them that is taken whole or not at all (`interchain_atomic.ts`).
 // The chains' states are proofs taken from their public nodes. The ledger that the transaction runs on is this page's, in this browser.
-import { ErrorBoundary, For, Show, createMemo, createSignal } from "solid-js";
+import { ErrorBoundary, For, Show, createMemo, createSignal, lazy } from "solid-js";
 import { hex } from "../../wallet-ext/src/wire";
 import type { Chain as LiveChain } from "../chain";
 import captured from "../interchain_capture.json";
@@ -16,6 +16,7 @@ import { EvmOnboardingCard } from "./evm_onboarding_card";
 import { Orders } from "./layers";
 import "./interchain_atomic.css";
 
+const LiftedTransition = lazy(() => import("./kernel_evm").then(m => ({ default: m.LiftedTransition })));
 const CAPTURE = captured as unknown as Capture;
 const x = (b: Bytes) => "0x" + hex(b), usd = (cents: bigint) => "$" + (Number(cents) / 100).toFixed(2);
 const amount = (a: bigint, n: bigint) => `${n < 0n ? "−" : n > 0n ? "+" : ""}${decimal(n < 0n ? -n : n, assetPlaces(a))}`;
@@ -38,8 +39,8 @@ function Verdicts(p: { of: Verdict; before: Bytes }) {
       <Show when={rule()}>{t => <div class="theorem-chips"><TheoremChip name={t()[0]} path={t()[1]} /></div>}</Show></>; })()}
   </div>}>
     {v => <div class="bn-accept" role="status" data-testid="ia-verdict" data-code="ok">
-      <strong>Each asset balances across all four transfers.</strong>
-      <small>Local ledger <span class="mono">{x(p.before).slice(0, 18)}</span> → <span class="mono" data-testid="ia-state">{x(stateDigest(v().executed.state)).slice(0, 18)}</span>, checked in {v().ms.toFixed(1)} ms.</small>
+      <strong>All four legs verified in {v().ms.toFixed(1)} ms</strong>
+      <small>Local ledger <span class="mono">{x(p.before).slice(0, 18)}</span> → <span class="mono" data-testid="ia-state">{x(stateDigest(v().executed.state)).slice(0, 18)}</span></small>
     </div>}
   </Show>;
 }
@@ -60,7 +61,7 @@ function ChainRow(p: { id: ChainName }) {
     <td data-name="Price" class="n">{priceFor(block)}</td>
     <td data-name="Block" class="n">{count(block.blockNumber)}</td>
     <td data-name="Block time">{blockTime(block)}</td>
-    <td data-name="Simulation">{p.id === "base" ? "Private swap" : "Price collar"}</td>
+    <td data-name="Simulation"><a href={"#/markets/interchain/" + p.id}>{p.id === "base" ? "Private swap" : "Price collar"}</a></td>
   </tr>;
 }
 
@@ -74,7 +75,7 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
     <Show when={selected()} keyed fallback={<>
       <h1>Interchain</h1>
       <Show when={p.at}><p class="banner" role="alert">Unknown chain. Select a recorded block below.</p></Show>
-      <Panel title="Recorded prices" note="Choose a chain to inspect the evidence or simulate a transaction. These are historical observations.">
+      <Panel title="Recorded prices" side={<small>Atomic composer</small>} note="Choose a block to check its proof and compose a four-leg transaction. Prices are historical.">
         <table class="stacks">
           <thead><tr><th>Chain</th><th>Asset</th><th class="n">Price</th><th class="n">Block</th><th>Block time</th><th>Simulation</th></tr></thead>
           <tbody><For each={CHAINS}>{id =>
@@ -131,7 +132,7 @@ function Snapshot(p: { id: ChainName }) {
     <Evidence block={block} trust={trust} />
   </div>}>
     <div class="ia-toolbar ia-sim">
-      <p class="note">Local simulation with sample accounts. {metric} at {time} was {price}.</p>
+      <div><h2>Atomic composer</h2><p class="note">Local simulation with sample accounts. {metric} at {time} was {price}.</p></div>
       <button type="button" onClick={() => setRunning(false)}>Close simulation</button>
     </div>
     <ErrorBoundary fallback={<p class="banner" role="alert">Could not run this simulation. Close it to review the recorded block.</p>}>
@@ -154,7 +155,7 @@ function Evidence(p: { block: Followed; trust: Trust; verdict?: Verdict }) {
     return all.map((s, i) => ({ ...s, is: i < bad ? "holds" : i === bad ? "refused" : "unread" }));
   });
   return <Panel title={`Ethereum → ${p.trust.name}`} side={<small>Recorded {CAPTURE.taken.slice(0, 10)}</small>}
-    note="Your browser checks the recorded price against a saved Ethereum beacon block root. Select a hash to copy it.">
+    note={<>Your browser checks Merkle Patricia trie paths from {p.trust.chain === "base" ? "AnchorStateRegistry" : "RollupCore"} to the recorded token and price. Trust starts at a saved Ethereum beacon root.</>}>
     <ol class="ia-hops" data-testid="ia-hops">
       <For each={hops()}>{h => <li data-is={h.is}>
         <strong title={h.title}>{STEP_LABELS[h.title] ?? h.title}</strong>
@@ -203,26 +204,32 @@ function Simulation(p: RecordView) {
     <Show when={!base()}><label class="with"><input type="checkbox" checked={confirmedOnly()} onChange={e => setConfirmedOnly(e.currentTarget.checked)} />Require a confirmed assertion</label></Show>
   </>;
 
-  const Flow = () => <Panel title="Simulated transfers" side={<Badge kind={verdict().ok ? "ok" : "bad"}>{verdict().ok ? "Balanced" : "Refused"}</Badge>}>
+  const legs = { svm: "Solana", evm: "Lifted EVM", pool: "DRGPOOL5", venue: base() ? "Swap ladder" : "Collar dealer", fee: "Network fee", vc: "Credential" };
+  const Flow = () => <Panel title="Conservation by asset" side={<Badge kind={verdict().ok ? "ok" : "bad"}>{verdict().ok ? "Balanced" : "Refused"}</Badge>}>
+    <p class="note">Four legs settle together. Credits and debits must sum to zero after the fee.</p>
     <div class="scroll ia-deltas"><table class="ia-flow" data-testid="ia-flow">
       <thead><tr><th>Leg</th><For each={assets()}>{a => <th class="n">{assetName(a)}</th>}</For></tr></thead>
       <tbody><For each={rows()}>{r => {
         const v = verdict();
         return <tr data-refused={!v.ok && v.refusal.part.split(".")[0] === r.part || undefined}>
-          <td>{r.name}</td><For each={assets()}>{a => {
+          <td title={r.name}>{legs[r.part]}</td><For each={assets()}>{a => {
             const delta = net(r.deltas, a);
-            return <td class="n" data-name={assetName(a)} data-zero={delta === 0n || undefined}>{amount(a, delta)}</td>;
+            return <td class="n" data-name={assetName(a)} data-zero={delta === 0n || undefined} data-flow={delta > 0n ? "in" : delta < 0n ? "out" : undefined}>{amount(a, delta)}</td>;
           }}</For>
         </tr>;
       }}</For></tbody>
       <tfoot><tr><td>Sum</td><For each={assets()}>{a => <td class="n" data-name={assetName(a)} data-tone={net(flow(), a) === 0n ? "good" : "bad"}>{net(flow(), a) === 0n ? "0" : amount(a, net(flow(), a))}</td>}</For></tr></tfoot>
     </table></div>
     <Verdicts of={verdict()} before={before()} />
+    <Show when={verdict()}>{v => {
+      const executed = () => { const result = v(); return result.ok ? result.executed : undefined; };
+      return <Show when={executed()}>{e => <LiftedTransition before={start()} result={e()} trust={trust()} />}</Show>;
+    }}</Show>
   </Panel>;
 
   const Swap = () => { const get = () => moved("pool", SOL), give = () => -moved("evm", ASSET.WETH); return <Panel title="WETH to private SOL" class="wide" side={<Badge kind="local">Sample liquidity</Badge>}>
     <div class="form">
-      <label class="field"><span>Lots of 0.01 SOL: {lots()}</span><input type="range" aria-label="Lots" min="1" max={LADDER.reduce((n, b) => n + b.lots, 0) - LADDER_CURSOR} value={lots()} onInput={e => setLots(Number(e.currentTarget.value))} /></label>
+      <label class="field"><span>{lots()} lots of 0.01 SOL</span><input type="range" aria-label="Lots" min="1" max={LADDER.reduce((n, b) => n + b.lots, 0) - LADDER_CURSOR} value={lots()} onInput={e => setLots(Number(e.currentTarget.value))} /></label>
       <Facts of={[
         ["Pay", `${decimal(give(), 9)} WETH`],
         ["Value at recorded price", `$${(Number(give()) / 1e9 * Number(followed().price.usdE8) / 1e8).toFixed(2)}`],
@@ -244,21 +251,21 @@ function Simulation(p: RecordView) {
           <path d={line(c => q().units * c * 10n ** 4n / 10n ** 9n)} class="viz-curve-before" /><path d={line(c => worth(c).holder)} class="viz-curve-after" />
           <text x={X(q().floor) - 4} y="149" text-anchor="end" class="viz-label">floor {usd(q().floor).replace(".00", "")}</text><text x={X(q().cap) + 4} y="149" text-anchor="start" class="viz-label">cap {usd(q().cap).replace(".00", "")}</text><text x={X(spot())} y="13" text-anchor="middle" class="viz-label">Recorded {usd(spot())}</text></svg></div>
         <div class="ia-strikes">
-          <label class="field"><span>NVDA: {(units() / 100).toFixed(2)}</span><input type="range" aria-label="NVDA" min="10" max="1000" step="10" value={units()} onInput={e => setUnits(Number(e.currentTarget.value))} /></label>
-          <label class="field"><span>Floor: {usd(q().floor)}</span><input type="range" aria-label="Floor" min="60" max="97" value={floorAt()} onInput={e => setFloor(Number(e.currentTarget.value))} /></label>
-          <label class="field"><span>Cap: {usd(q().cap)}</span><input type="range" aria-label="Cap" min="103" max="140" value={capAt()} onInput={e => setCap(Number(e.currentTarget.value))} /></label>
+          <label class="field"><span>NVDA {(units() / 100).toFixed(2)}</span><input type="range" aria-label="NVDA" min="10" max="1000" step="10" value={units()} onInput={e => setUnits(Number(e.currentTarget.value))} /></label>
+          <label class="field"><span>Floor {usd(q().floor)}</span><input type="range" aria-label="Floor" min="60" max="97" value={floorAt()} onInput={e => setFloor(Number(e.currentTarget.value))} /></label>
+          <label class="field"><span>Cap {usd(q().cap)}</span><input type="range" aria-label="Cap" min="103" max="140" value={capAt()} onInput={e => setCap(Number(e.currentTarget.value))} /></label>
         </div>
         <Facts of={[
           [q().totalOutlayAtoms < 0n ? "Receive" : "Pay", `$${decimal(q().totalOutlayAtoms < 0n ? -q().totalOutlayAtoms : q().totalOutlayAtoms, 6)}`],
           ["Minimum payout", `$${decimal(worth(0n).holder, 6)} before cost`],
           ["Price within payout bounds", q().certAfter.valid ? "Yes" : "No"],
         ]} />
-        <div class="scroll"><table class="stacks"><thead><tr><th>Final price</th><th class="n">You</th><th class="n">Dealer</th><th class="n">Backing</th></tr></thead><tbody>
-          <For each={[0n, q().floor / 2n, q().floor, spot(), q().cap, spot() * 2n]}>{c => <tr><td data-name="Final price">{usd(c)}</td><td class="n" data-name="You">${decimal(worth(c).holder, 6)}</td><td class="n" data-name="Dealer">${decimal(worth(c).dealer, 6)}</td><td class="n" data-name="Backing">${decimal(worth(c).backing, 6)}</td></tr>}</For></tbody></table></div>
+        <details class="settings"><summary>Compare settlement prices</summary><div class="scroll"><table class="stacks"><thead><tr><th>Final price</th><th class="n">You</th><th class="n">Dealer</th><th class="n">Backing</th></tr></thead><tbody>
+          <For each={[0n, q().floor / 2n, q().floor, spot(), q().cap, spot() * 2n]}>{c => <tr><td data-name="Final price">{usd(c)}</td><td class="n" data-name="You">${decimal(worth(c).holder, 6)}</td><td class="n" data-name="Dealer">${decimal(worth(c).dealer, 6)}</td><td class="n" data-name="Backing">${decimal(worth(c).backing, 6)}</td></tr>}</For></tbody></table></div></details>
       </div></Panel>; }}</Show>;
 
   return <>
-    <div class="columns">
+    <div class="columns ia-composer">
       <Show when={base()} fallback={<Collar />}><Swap /></Show>
       <div class="stack"><Flow />
         <Show when={!base()}><Panel title="Credential's port" side={<Badge kind={parts().vc ? "ok" : "bad"}>{parts().vc ? "Bound to the note" : "Missing"}</Badge>}>

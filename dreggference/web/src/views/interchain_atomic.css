@@ -53,3 +53,16 @@
   .ia-strikes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ia-strikes label:first-child { grid-column: 1 / -1; }
 }
+.ia, .ia-account, .ia input, .ia button, .ia .mono, .ia .box, .ia .n { font-variant-numeric: tabular-nums; }
+.ia .ia-composer.columns { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+.ia-composer .field input[type=range] { accent-color: var(--blue); min-height: 32px; margin: 0; }
+.ia-composer :is(.bn-accept, .bn-refusal) { display: grid; gap: 4px; padding: 12px; margin-top: 12px; overflow-wrap: anywhere; }
+.ia-composer .bn-accept strong, .ia-flow [data-flow=in] { color: var(--positive); }
+.ia-flow [data-zero] { color: var(--muted); }
+.ia-composer .settings { margin-top: 12px; }
+.ia-composer .ia-flow { width: 100%; font-size: 14px; }
+.ia-flow :is(th, td) { padding-inline: 6px; }
+.ia .ia-toolbar h2 { margin: 0 0 4px; }
+@media (max-width: 900px) {
+  .ia .ia-composer.columns { grid-template-columns: minmax(0, 1fr); }
+}

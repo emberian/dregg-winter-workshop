@@ -2,7 +2,7 @@
 // Construct only the selected wire.rs action. Use the wallet's lossless integer
 // serializer even for signed deltas and roots above Number.MAX_SAFE_INTEGER.
 import { U64, words, actionJson, Unanswered, type Node } from "../../wallet-ext/src/node";
-import { Reader } from "../../wallet-ext/src/wire";
+import { Reader, hex } from "../../wallet-ext/src/wire";
 import type { KernelContract } from "../objects";
 
 export type EvmAccount = {
@@ -116,7 +116,10 @@ export function evmStep(a: EvmAccount, f: FormData) {
   if (r.hex(32) !== a.root) throw new Error("The proof starts at another state root.");
   if (mode) {
     if (r.hex(32) !== after_root_hex) throw new Error("The proof ends at another state root.");
-    r.take(72);
+    // Weth9ZkProof.pub_io[8..12] uses little-endian limbs of the padded address.
+    if (!a.verifiedWeth9 || hex(r.take(32).reverse()) !== a.token.padStart(64, "0"))
+      throw new Error("This circuit proof requires the account’s verified WETH9 token.");
+    r.take(40);
   }
   if (r.u64().toString() !== a.seq) throw new Error("The proof is for another step.");
   const payer = f.has("payer") ? {
