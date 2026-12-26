@@ -287,6 +287,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-sidecar"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "sha2",
+]
+
+[[package]]
 name = "dsig-slab"
 version = "0.1.0"
 dependencies = [
@@ -403,6 +412,15 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "panzk-unimodular-clearing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dreggference-wire",
+ "dsig-field",
+]
 
 [[package]]
 name = "pinocchio"
@@ -576,9 +594,11 @@ dependencies = [
  "dsig-field",
  "dsig-mldsa",
  "dsig-realcrypto",
+ "dsig-sidecar",
  "dsig-slab",
  "dsig-solana-wire",
  "getrandom",
+ "panzk-unimodular-clearing",
  "zeroize",
 ]
 
