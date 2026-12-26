@@ -215,7 +215,24 @@ if [ $BUILD = 1 ]; then
     echo "emit-all: lake build ${exes[*]} in $p"; began=$SECONDS
     blog="$LOGS/build-$(tr '/' '_' <<<"$p").log"
     # A fresh clone's build goes on for an hour and more: every five minutes it says how far it is.
-    while sleep 300 > /dev/null 2>&1; do echo "emit-all: $(((SECONDS - began) / 60)) min in $p, $(grep -o '\[[0-9]*/[0-9]*\]' "$blog" | tail -1) modules"; done & beat=$!
+    # Terminate and reap the timer too. An orphaned sleep can keep a caller's
+    # workspace lock open for five minutes after a successful build.
+    (
+      timer=
+      trap '
+        if [ -n "$timer" ]; then
+          kill "$timer" 2>/dev/null || true
+          wait "$timer" 2>/dev/null || true
+        fi
+        exit 0
+      ' TERM
+      while :; do
+        sleep 300 >/dev/null 2>&1 & timer=$!
+        wait "$timer" || break
+        timer=
+        echo "emit-all: $(((SECONDS - began) / 60)) min in $p, $(grep -o '\[[0-9]*/[0-9]*\]' "$blog" | tail -1) modules"
+      done
+    ) & beat=$!
     built=0; (cd "$REPO/$p" && lake build --log-level=error "${exes[@]}") > "$blog" 2>&1 || built=$?
     kill "$beat" 2>/dev/null || true; wait "$beat" 2>/dev/null || true
     if [ $built != 0 ]; then
