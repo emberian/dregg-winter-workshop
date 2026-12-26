@@ -93,8 +93,9 @@ export function Ledger(p: { chain: Chain; session: Session; at: string }) {
       <Match when={p.at === "node"}><NodePage chain={chain} /></Match>
       <Match when={!chain.state()}><Offline chain={chain} /></Match>
       <Match when={!p.at}><NetworkList chain={chain} /></Match>
-      <Match when={batch()}>{n => <Batch chain={chain} seq={Number(n())} />}</Match>
-      <Match when={tx()}>{digest => <Transaction chain={chain} digest={digest().toLowerCase()} />}</Match>
+      {/* Another batch or transaction is another page: nothing read or refused for the last one stays on it. */}
+      <Match when={batch()} keyed>{n => <Batch chain={chain} seq={Number(n)} />}</Match>
+      <Match when={tx()} keyed>{digest => <Transaction chain={chain} digest={digest.toLowerCase()} />}</Match>
       <Match when={title()}>{name => <>
         <h1>{name()}</h1>
         <Switch>

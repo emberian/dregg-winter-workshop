@@ -18,6 +18,8 @@ export function rootOf(price: bigint): bigint {
   return x;
 }
 type Two = { lamports: string; tokens: string };
+/** Parts of 10,000 that the pool's square root may move before the batch, and the amounts still pay for the range. */
+const SLACK = 50n;
 const both = (a: Two) => [a.lamports !== "0" && sol(a.lamports), a.tokens !== "0" && token(a.tokens)].filter(Boolean).join(" and ") || "nothing";
 
 export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: boolean; at: string }) {
@@ -30,14 +32,14 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
   const quote = createMemo(() => {
     const q = ask();
     if (!q) return undefined;
-    const res = quoteClmmRangeLocal(BigInt(p.of.clmm.sqrtPrice), BigInt(q.lower), BigInt(q.upper), BigInt(q.lamports), BigInt(q.tokens));
+    const res = quoteClmmRangeLocal(BigInt(p.of.clmm.sqrtPrice), BigInt(q.lower), BigInt(q.upper), BigInt(q.lamports), BigInt(q.tokens), SLACK);
     return { liquidity: res.liquidity, takes: { lamports: String(res.takesLamports), tokens: String(res.takesTokens) }, in: res.inRange };
   });
   const add = doing(async () => {
     const q = ask(), got = quote();
     if (!q) throw new Error("Enter two prices, the lower one first, and an amount above zero.");
     if (!got || got.liquidity <= 0n) throw new Error("Amount is below minimum range liquidity.");
-    return p.session.act(x => x.addRange(q, got.liquidity * 99n / 100n));
+    return p.session.act(x => x.addRange(q, got.liquidity));
   });
   const url = () => "#/markets/clmm/" + base58(p.of.clmm.address);
   const selected = () => p.of.clmm.ranges.find(r => r.id === p.at.replace(/^range\//, ""));
@@ -87,5 +89,5 @@ function Mine(p: { session: Session; of: PoolRange; in: boolean; href: string; s
   return <li><Show when={!p.selected}><strong><a href={p.href}>{decimal(priceOf(p.of.lower), 9)} to {decimal(priceOf(p.of.upper), 9)} SOL/{TOKEN}</a></strong></Show><span>{!there() ? "Withdrawn" : p.in ? "Earning fees" : "Out of range"}</span>
     <Show when={!p.selected}><Show when={there()}><p>Current position {both(p.of.is)}</p></Show>
     <p>Fees and unused funds {both(p.of.due)}</p></Show>
-    <Go of={out} name={there() ? "Withdraw all" : "Collect remaining funds"} quiet /><Show when={there() && (p.of.due.lamports !== "0" || p.of.owed.tokens !== "0")}><Go of={fees} name="Collect fees" quiet /></Show></li>;
+    <Go of={out} name={there() ? "Withdraw all" : "Collect remaining funds"} quiet /><Show when={there() && (p.of.due.lamports !== "0" || p.of.due.tokens !== "0")}><Go of={fees} name="Collect fees" quiet /></Show></li>;
 }

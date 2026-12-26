@@ -53,10 +53,15 @@ export function Markets(p: {
   };
   const ready = () => { const a = good(session.view()?.account); return a?.mine && !a.plain ? a : undefined; };
   const wallet = () => session.me()?.address;
-  const [key] = createResource(wallet, async owner => ({ owner, address: await session.accountKey().catch(() => undefined) }));
+  // A wallet that is set to another network has an address here and no ledger, which throws before there is a promise to catch.
+  const [key] = createResource(wallet, async owner => {
+    try { return { owner, address: await session.accountKey() }; } catch { return { owner, address: undefined }; }
+  });
   const here = () => key.latest?.owner === wallet() ? key.latest?.address : undefined;
   const [goods] = createResource(() => (kind === "hall") && ready() && m() && wallet() ? { owner: wallet(), batch: chain.state()?.batches } : undefined,
-    async ({ owner }) => ({ owner, list: await session.ledger().goods().catch(() => undefined) }));
+    async ({ owner }) => {
+      try { return { owner, list: await session.ledger().goods() }; } catch { return { owner, list: undefined }; }
+    });
   const holdings = () => goods.latest?.owner === wallet() ? goods.latest?.list ?? [] : [];
   const funded = () => { const owner = here(); return !!owner && m()?.gives.to.includes(owner); };
   const gift = doing(async () => { if (!session.me()) await session.start("new"); const said = await session.act(l => l.gift()); void refetch(); return said; });
@@ -121,7 +126,10 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
   const basket = createMemo<[number, number]>(() => { const [a, b] = what().split("-").map(Number); return [a!, b!]; });
   const many = () => { const n = units(lots(), 0); return n && n <= BigInt(hall().market.most) ? n : undefined; };
   /** The limit as the hall takes it: a number of its levels. */
-  const levels = () => { const n = units(limit(), 9); return n && n % level() === 0n && n / level() < BigInt(hall().market.levels) ? n / level() : undefined; };
+  const levels = () => {
+    const n = units(limit(), 9), step = level();
+    return n && step > 0n && n % step === 0n && n / step < BigInt(hall().market.levels) ? n / step : undefined;
+  };
   // Whether orders are sealed here is the network's to say, before there is a wallet. They are paid from the open account: whoever checks notes at the door of the pool could
   // not look at a sealed payment.
   const canSeal = () => p.chain.network()?.sealers != null;
@@ -130,10 +138,15 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
   const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(canSeal());
   const closed = () => shut() && canSeal(), unavailable = () => shut() && !canSeal();
   const pays = () => private_() && !sell() && !shut();
+  /** What an order of this batch meets: those that wait for it, and the house's offers until the house has placed them. */
+  const matching = createMemo(() => {
+    const there = hall().waiting.filter(o => o.batch === hall().batch);
+    return there.some(o => o.house) ? there : [...there, ...hall().quotes.map(q => ({ ...q, house: true }))];
+  });
   const localHallQuote = createMemo(() => {
     const n = many(), l = levels();
     if (!n || !l) return undefined;
-    const resting = (hall().waiting.length ? hall().waiting : hall().quotes).map(o => ({
+    const resting = matching().map(o => ({
       sell: o.sell,
       basket: o.basket,
       limitLamports: BigInt(o.limit),
@@ -141,25 +154,35 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
     }));
     const res = quoteCombinatorialHallLocal(
       goods().length,
-      [...resting, { sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }],
+      [{ sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }, ...resting],
     );
     recordQuoteMs(res.quoteMs);
     return res;
   });
+  const pricePrefix = createMemo(() => {
+    const prefix = [0n];
+    for (const price of localHallQuote()?.pricesLamports ?? []) prefix.push(prefix[prefix.length - 1]! + price);
+    return prefix;
+  });
+  const estimate = ([a, b]: readonly [number, number]) => {
+    const prefix = pricePrefix();
+    return b + 1 < prefix.length ? sol(prefix[b + 1]! - prefix[a]!) : "–";
+  };
   const place = doing(async () => {
     const n = many(), l = levels();
     if (unavailable()) throw new Error("This network cannot seal orders. Choose Public to continue.");
     if (!n) throw new Error(`Enter a whole number from 1 to ${hall().market.most}.`);
+    if (level() <= 0n) throw new Error("The hall has no positive price step.");
     if (!l) throw new Error(`Prices go in steps of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`);
     return p.session.act(x => closed() ? x.sealedBasket(sell(), basket(), l, n) : x.basket(sell(), basket(), l, n, pays()));
   });
-  const matching = () => (hall().waiting.length ? hall().waiting : hall().quotes.map(q => ({ ...q, house: true })));
   const mine = () => hall().ended.filter(d => d.owner === p.session.me()?.publicKey), waits = () => hall().waiting.filter(d => d.owner === p.session.me()?.publicKey);
   const take = doing(() => p.session.act(x => x.collect()));
   const left = () => Math.max(0, Number(hall().closes) - Number(p.of.slot));
   const say = () => {
     const got = localHallQuote(), n = many(), l = levels();
     if (!n) return `Enter a whole number from 1 to ${hall().market.most}.`;
+    if (level() <= 0n) return "The hall has no positive price step.";
     if (!l) return `Enter a multiple of ${sol(level())}, up to ${sol(level() * BigInt(hall().market.levels - 1))}.`;
     if (!got) return "Quote unavailable.";
     const each_ = got.candidateBundlePriceLamports, some_ = got.candidateFilledLots;
@@ -201,7 +224,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; ready: boolean; 
                   <tr>
                     <td><button type="button" aria-pressed={what() === r.join("-")}
                       onClick={() => setWhat(r.join("-"))}>{bundle(hall(), r)}</button></td>
-                    <td class="n">{sol(cost(q().pricesLamports, r))}</td>
+                    <td class="n">{estimate(r)}</td>
                   </tr>}
                 </For></tbody>
               </table>

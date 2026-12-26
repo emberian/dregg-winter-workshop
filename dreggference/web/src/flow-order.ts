@@ -21,12 +21,17 @@ export function flowLimit(flow: Ladder, sell: boolean, amount: bigint, least: bi
   }
 }
 
-/** Split whole units (lots on a sell, lamports on a buy). Give rounding dust to the largest step. */
+/** Split whole units (lots on a sell, lamports on a buy), breaking equal remainders in tick order. */
 export function split(total: bigint, percentages: readonly number[]): bigint[] {
-  const amounts = percentages.map(p => total * BigInt(p) / 100n);
-  if (!amounts.length) return amounts;
-  const target = total * BigInt(percentages.reduce((a, b) => a + b, 0)) / 100n;
-  const largest = percentages.indexOf(Math.max(...percentages));
-  amounts[largest] = amounts[largest]! + target - amounts.reduce((a, b) => a + b, 0n);
+  const numerators = percentages.map(p => total * BigInt(p));
+  const amounts = numerators.map(n => n / 100n);
+  const priority = numerators.map((n, i) => ({ i, remainder: n % 100n }));
+  let left = priority.reduce((sum, p) => sum + p.remainder, 0n) / 100n;
+  priority.sort((a, b) => Number(b.remainder - a.remainder) || a.i - b.i);
+  for (const { i } of priority) {
+    if (!left) break;
+    amounts[i] = amounts[i]! + 1n;
+    left--;
+  }
   return amounts;
 }

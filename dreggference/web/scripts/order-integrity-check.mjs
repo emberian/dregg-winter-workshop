@@ -143,6 +143,43 @@ try {
     }
     dispose();
 
+    // The house has placed nothing yet, and another visitor's order waits: the house's offers still meet the next one, as `MarketQuote::Hall` has it.
+    advance(5);
+    hall.quotes = [{ sell: true, basket: [0, 1], limit: "40000000", lots: "9" }];
+    hall.waiting = [{ sell: false, basket: [0, 1], limit: "1000000", lots: "1", batch: "1", deposit: "d1", owner: "ee", house: false },
+      { sell: true, basket: [0, 1], limit: "2000000", lots: "9", batch: "0", deposit: "d0", owner: "ee", house: false }];
+    dispose = render(() => Markets({ chain, session, kind: "hall", address: hall.address, at: "", tools: () => null }), root); await tick();
+    check("quote the house beside a waiting order, and none of the last batch", form().querySelector(".quote").innerText.includes("2 of 2 at 0.04 SOL"));
+    dispose();
+    hall.quotes = []; hall.waiting = [];
+
+    // An extension that is set to another network has an address, and no ledger for this one: each of these throws before it makes a promise.
+    const claims = { name: "Two legs", notes: "n", sets: "0", outcome: null, now: "5", reads: "rule", hall: null,
+      watch: { asks: { of: "last" }, count: 1, from: "9", until: "9", every: "1", taken: 0, given: null },
+      of: { address: "cd", legs: ["No", "Yes"], q: "1000", shape: { ranges: { cuts: ["1"] } }, deadline: "9", hall: null } };
+    const markets = { hall, slot: "1", claims: [claims], books: [], clmm: { address: "ef", ticks: [], ranges: [] }, gives: { to: ["here"], lamports: "3", tokens: "4" } };
+    chain.node = () => ({ markets: async () => markets, marketQuote: async ({ at }) => ({ pays: at.map(() => ["1", "2"]) }) });
+    const apart = () => { throw Error("The wallet is pinned to another network."); };
+    for (const [kind, address, shows] of [["hall", hall.address, "Place an order"], ["claims", "cd", "Your claims"]]) {
+      dispose = render(() => Markets({ chain, session: { ...session, elsewhere: () => "Other", view: () => undefined, accountKey: apart, ledger: apart }, kind, address, at: "", tools: () => null }), root);
+      await tick(); await tick();
+      check("a wallet on another network leaves the page of the " + kind, !!el(`[aria-label="${shows}"]`) && !root.innerText.includes("Get test money\n"));
+      dispose();
+    }
+    // Claims are of the wallet that was asked. The next one never sees them, also while its own are read.
+    const [who, become] = createSignal("a1");
+    let answer;
+    ledger = { ...ledger, claimsIn: () => who() === "a1" ? Promise.resolve([{ leg: 1, amount: "7" }]) : new Promise(resolve => { answer = resolve; }) };
+    dispose = render(() => Markets({ chain, session: { ...session, me: () => ({ address: who(), publicKey: who() }) }, kind: "claims", address: "cd", at: "", tools: () => null }), root);
+    await tick(); await tick();
+    const own = () => el('[aria-label="Your claims"]').innerText;
+    check("claims of the open wallet", own().includes("7 of Yes"));
+    become("b2");
+    check("no claims of the last wallet", !own().includes("7 of Yes") && own().includes("Looking through the notes"));
+    answer([{ leg: 0, amount: "2" }]); await tick();
+    check("claims of the next wallet", own().includes("2 of No"));
+    dispose();
+
     // Start with no indexed home so the test needs no external service.
     const { NetworkList } = await import("/src/views/ledger.tsx");
     const [status, setStatus] = createSignal();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Actions for one resolved object. A changed identity always starts a new draft.
-import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
+import { For, type JSX, Show, batch, createMemo, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
@@ -138,12 +138,19 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
   const flowPrices = createMemo(() => FLOW_TICK_NUM.map(num =>
     (Number(p.pool.tokens * num * 1000n) / Number(p.pool.lamports * FLOW_TICK_DEN)).toLocaleString("en-US", { maximumSignificantDigits: 5, useGrouping: false })
   ));
-  const giveAtoms = createMemo(() => units(amount(), sellTokens() ? 6 : 9) ?? 0n);
+  const giveAtoms = createMemo(() => {
+    const n = units(amount(), sellTokens() ? 6 : 9);
+    return n !== undefined && n > 0n && n < (1n << 62n) ? n : 0n;
+  });
 
   const amountError = () => {
     const market = flow();
     if (!giveAtoms()) return "Enter a positive amount to split.";
-    if (sellTokens() && market && giveAtoms() % lotSize(market) !== 0n) return `Sell in whole lots of ${token(lotSize(market))}.`;
+    if (sellTokens() && market) {
+      const lot = lotSize(market);
+      if (lot <= 0n) return "The network has no valid lot size.";
+      if (giveAtoms() % lot !== 0n) return `Sell in whole lots of ${token(lot)}.`;
+    }
   };
 
   // Decompose the drawn monotone step curve into exact non-zero `FlowCurveOrder` tranches (`Δpct_i * giveAtoms`).
@@ -476,11 +483,28 @@ function DarkLadderInstrument(p: MarketTool) {
   });
 
   const toggleOwnerTapOut = (owner: string) => {
-    setTappedOut(prev => {
-      const next = new Set(prev);
-      if (next.has(owner)) next.delete(owner);
-      else next.add(owner);
-      return next;
+    const old = tappedOut(), next = new Set(old), q = quote();
+    if (old.has(owner)) next.delete(owner);
+    else next.add(owner);
+    // Match the quoter's price and bin order, including books that may rejoin.
+    const ordered = [...bins()].sort((a, b) => Number(a.priceLamports - b.priceLamports) || a.binIndex - b.binIndex);
+    const remap = (cursor: number) => {
+      let before = 0, after = 0;
+      for (const b of ordered) {
+        if (before >= cursor) break;
+        const book = p.markets.books[b.owner]!.address;
+        const filled = old.has(book) ? 0 : Math.min(b.lots, cursor - before);
+        // A restored bin is filled only if the surviving prefix passed its position.
+        if (!next.has(book)) after += old.has(book) ? b.lots : filled;
+        before += filled;
+      }
+      return after;
+    };
+    const opening = remap(q.cursorBefore), closing = remap(q.cursorAfter);
+    batch(() => {
+      setTappedOut(next);
+      setCursorBefore(opening);
+      setDeltaLots(closing - opening);
     });
   };
 

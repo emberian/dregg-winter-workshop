@@ -257,7 +257,7 @@ try {
     await receives(ben); await ben.press("New address");
     const address = await until("ben's address", async () => { await ben.page.locator(".address .copy").click(); const t = await ben.page.evaluate(() => window.copied); return /^[0-9a-f]{1000,}$/.test(t) && t; });
     step("the extension: notes, and an address to be paid at");
-    await ben.go("apps/gate", "Withdrawals that a model approves");
+    await ben.go("apps/gate", "Withdrawal policy demo");
     await ben.press("Judge and prove");
     await until("the rulings", async () => (await ben.page.locator("td[data-ruling]").allInnerTexts()).join() === "Pay now,Pay now,Hold for review,Hold for review");
     await ben.press("Check the receipt again"); await ben.said("Check the receipt again", /^Accepted/);

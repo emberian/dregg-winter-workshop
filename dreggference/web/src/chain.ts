@@ -172,8 +172,11 @@ export function createChain() {
     return { seq, raw, header: h, digest: c.digest, steps: steps(raw.data_hex, key => core.call<string>({ accountAt: { key } })), signers: c.signers, ms: took };
   }
 
+  let stopListening: (() => void) | undefined;
   async function follow(at: string) {
     const mine = ++run;
+    stopListening?.();
+    stopListening = undefined;
     let node: Node, n: Network | undefined, socket: WebSocket | undefined, wake: (() => void) | undefined;
     // Never publish a new URL alongside the previous node's network or settlement evidence.
     lastSettled = undefined;
@@ -191,17 +194,40 @@ export function createChain() {
     const ours = node.url === new Node(HOME).url || new URL(node.url).origin === location.origin;
     /** Another network came to this page's own server while the page was open. The page of now goes with it. */
     const replaced = async () => ours && n !== undefined && await node.network().then(v => (v as Partial<Network>).anchor !== undefined && (v as Partial<Network>).anchor !== n!.anchor, () => false);
+    // Rarer each time, for a node may have no socket at all. The poll below goes on without one.
+    let reconnect: ReturnType<typeof setTimeout> | undefined, pause = 5_000;
+    const retry = () => {
+      if (mine !== run || reconnect !== undefined) return;
+      reconnect = setTimeout(() => { reconnect = undefined; listen(); }, pause);
+      pause = Math.min(2 * pause, 300_000);
+    };
     const listen = () => {
-      const ws = socket = new WebSocket(node.url.replace(/^http/, "ws") + "/ws");
+      if (mine !== run || socket || reconnect !== undefined) return;
+      let ws: WebSocket;
+      try { ws = new WebSocket(node.url.replace(/^http/, "ws") + "/ws"); }
+      catch { retry(); return; }
+      socket = ws;
+      ws.onopen = () => { pause = 5_000; };
       ws.onmessage = ({ data }) => {
-        if (mine !== run) return;
-        const e = JSON.parse(String(data)) as { event: string; seq?: number; kind?: string; detail?: string };
+        if (mine !== run || socket !== ws) return;
+        let e: { event: string; seq?: number; detail?: string } | null;
+        try { e = JSON.parse(String(data)); } catch { return; }
+        if (!e?.event) return;
         if (e.event === "batch_certified") note(`The ${status()?.producers ? "producers" : "committee"} certified batch ${e.seq}`, e.seq);
         else if (e.event === "watchtower_alert") note(`Watchtower: ${e.detail}`);
         wake?.();
       };
-      // The poll below goes on without it. A node behind an onion gateway has none.
-      ws.onerror = ws.onclose = () => { if (socket === ws) socket = undefined; };
+      ws.onerror = () => ws.close();
+      ws.onclose = () => {
+        if (socket !== ws) return;
+        socket = undefined;
+        retry();
+      };
+    };
+    stopListening = () => {
+      clearTimeout(reconnect);
+      socket?.close();
+      wake?.();
     };
     while (mine === run) {
       try {
@@ -215,7 +241,6 @@ export function createChain() {
           setRuns(runsOf(raw));
           setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
           setNetwork(n = got);
-          listen();
         }
         const begins = first; first = undefined;
         await look(node, mine, n, begins);
@@ -225,9 +250,10 @@ export function createChain() {
       if (mine !== run) break;
       // By relays each look sends and brings half a megabyte, whatever it is.
       const hidden = await behindRelays(node.url).catch(() => true);
+      if (mine !== run) break;
+      if (n && !hidden) listen();
       await new Promise<void>(r => { const t = setTimeout(r, document.visibilityState === "visible" ? hidden ? 6_000 : 1_500 : 10_000); wake = () => { clearTimeout(t); r(); }; });
     }
-    socket?.close();
   }
 
   void follow(url());

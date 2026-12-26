@@ -2,7 +2,7 @@
 // Markets whose claims add up: a loan nobody can be liquidated of, a price in tranches, ranges, and a forecast.
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
 import type { Chain } from "../chain";
-import { TOKEN, TOKEN_PLACES, base58, count, decimal, sol, some, token, units } from "../format";
+import { TOKEN, TOKEN_PLACES, base58, count, decimal, said, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { quoteCombinatorialHallLocal } from "../quoting";
 import type { Session } from "../session";
@@ -132,8 +132,12 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   /** Batches until the last one that it looks at. One is made when somebody sends something, and not by the clock. */
   const left = () => { const last = [m().watch, ...(m().watch.given ? [m().watch.given!.watch] : [])].reduce((a, w) => BigInt(w.until) > a ? BigInt(w.until) : a, 0n) - p.slot; return last > 0n ? last : 0n; };
   const early = () => m().watch.asks.of === "touches" && !m().watch.given;
-  const [mine, { refetch }] = createResource(() => p.session.me() ? [address(), m().notes, m().sets, p.session.me()!.publicKey] as const : undefined, ([a]) => p.session.ledger().claimsIn(a).catch(e => ({ error: (e as Error).message })));
-  const legs = createMemo(() => { const l = good(mine.latest) ?? []; return m().of.legs.map((name, leg) => ({ name, leg, notes: l.filter((c: Claim) => c.leg === leg).map((c: Claim) => BigInt(c.amount)) })); });
+  const [mine, { refetch }] = createResource(() => p.session.me() ? [address(), m().notes, m().sets, p.session.me()!.publicKey] as const : undefined, async ([market, , , owner]) => {
+    try { return { market, owner, claims: await p.session.ledger().claimsIn(market) }; } catch (e) { return { market, owner, error: said(e) }; }
+  });
+  /** Of this wallet in this market: the answer for another one is nobody's here. */
+  const held = () => { const l = mine.latest; return l && l.owner === p.session.me()?.publicKey && l.market === address() ? l : undefined; };
+  const legs = createMemo(() => { const l = good(held())?.claims ?? []; return m().of.legs.map((name, leg) => ({ name, leg, notes: l.filter((c: Claim) => c.leg === leg).map((c: Claim) => BigInt(c.amount)) })); });
   const most = (l: readonly bigint[]) => l.reduce((a, b) => b > a ? b : a, 0n), sum = (l: readonly bigint[]) => l.reduce((a, b) => a + b, 0n);
   // A whole set comes of one note of each leg.
   const whole = () => legs().reduce<bigint | undefined>((a, l) => { const n = most(l.notes); return a === undefined || n < a ? n : a; }, undefined) ?? 0n;
@@ -210,7 +214,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
       </Panel></Show>
       <Panel title="Your claims" note="Only this wallet can read whose they are, until you redeem one.">
         <Show when={p.session.me()} fallback={<p class="empty"><a href="#/you">Open your wallet</a> to see your claims.</p>}>
-          <Show when={!bad(mine.latest)} fallback={<p class="outcome" data-is="failed" role="alert">{bad(mine.latest)} <button type="button" class="text" disabled={mine.loading} onClick={() => void refetch()}>Try again</button></p>}>
+          <Show when={!bad(held())} fallback={<p class="outcome" data-is="failed" role="alert">{bad(held())} <button type="button" class="text" disabled={mine.loading} onClick={() => void refetch()}>Try again</button></p>}>
             <Show when={legs().some(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "No matching claims in this wallet."}</p>}>
               <ul class="log"><Rows each={legs().filter(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} by={l => String(l.leg)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
               <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
@@ -223,6 +227,8 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   </div>;
 }
 
+/** `partition_hall::MOST_SETS`. */
+const MOST_SETS = 1n << 20n;
 /** Orders for the legs, and for legs that are next to each other, at one price a leg. */
 function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; over: boolean; leg: number | undefined; done: () => void }) {
   const terms = () => p.of.of.hall!, hall = () => p.of.hall!, legs = () => p.of.of.legs, me = () => p.session.me()?.publicKey, level = () => BigInt(terms().level);
@@ -235,17 +241,20 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
   const localClaimQuote = createMemo(() => {
     const n = many(), l = at();
     if (!n || !l || p.over) return undefined;
-    const resting = hall().waiting.map(w => ({
+    const h = hall(), lotSize = BigInt(terms().lot);
+    if (lotSize <= 0n) return undefined;
+    const resting = h.waiting.filter(w => w.batch === h.batch).map(w => ({
       sell: w.sell,
       basket: w.basket,
       limitLamports: BigInt(w.limit) * level(),
       lots: BigInt(w.lots),
     }));
-    // A complete set is minted for `q`, so buyers of legs that make a set together can meet at prices that sum to `q`. This quote merges none.
+    // Each lot of the venue makes or takes back `lotSize` sets, and it does up to as many of either as `partition_hall::market` says. A bound of the sets
+    // there are would never be met by claims that exist, and where it was it would move the prices off a set's.
     const res = quoteCombinatorialHallLocal(
       legs().length,
-      [...resting, { sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }],
-      { setPriceLamports: BigInt(p.of.of.q), maxSets: BigInt(hall().most), preSets: 0n },
+      [{ sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }, ...resting],
+      { setPriceLamports: BigInt(p.of.of.q) * lotSize, maxSets: MOST_SETS, preSets: MOST_SETS },
     );
     recordQuoteMs(res.quoteMs);
     return res;

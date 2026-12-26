@@ -54,3 +54,33 @@ test("Flow sells split whole lots and use the pinned ladder", () => {
   check("buy last matching tick with rounded lots", flowLimit(flow, false, 24n * 256n, lot + 1n)?.tick === 1);
   check("no matching tick", !flowLimit(flow, false, 10n * 256n - 1n, 1n) && !flowLimit(flow, true, lot, 264n * 256n + 1n));
 });
+
+test("A hall clears at the least prices, against orders of its own batch", () => {
+  const order = (sell, a, b, limit, isCandidate) => ({ sell, basket: [a, b], limitLamports: limit, lots: 1n, ...(isCandidate && { isCandidate }) });
+  // Any price from 10 to 20 clears one seller and one buyer. `solve_unimodular_equilibrium` takes 10, so 15 would promise the seller five too many.
+  const one = q.quoteCombinatorialHallLocal(1, [order(true, 0, 0, 10n, true), order(false, 0, 0, 20n)]);
+  assert.deepEqual([one.candidateFilledLots, one.pricesLamports, one.optimal], [1n, [10n], true]);
+  // One leg each from two sellers is a set, which its venue takes back for 100. The first prefix is least, 30, and what is left of the set is 70.
+  const legs = [order(true, 0, 0, 30n, true), order(true, 1, 1, 40n)];
+  const merged = q.quoteCombinatorialHallLocal(2, legs, { setPriceLamports: 100n, maxSets: 1n << 20n, preSets: 1n << 20n }), none = q.quoteCombinatorialHallLocal(2, legs);
+  assert.deepEqual([merged.fills, merged.venueSets, merged.pricesLamports], [[1n, 1n], -1n, [30n, 70n]]);
+  assert.deepEqual([none.fills, none.venueSets], [[0n, 0n], 0n]);
+});
+
+test("A range is still paid for when the price has moved by its slack", () => {
+  const unit = 1n << 64n, most = 1_000_000_000n, plenty = 1n << 61n;
+  // From 1 to 4 at 2, a unit of liquidity takes a lamport. At 2.01 it takes 1.01, and 10^9 / 1.01 is 990,099,009.9.
+  const range = (slack, root = 2n * unit) => q.quoteClmmRangeLocal(root, unit, 4n * unit, most, plenty, slack);
+  assert.equal(range(0n).liquidity, most);
+  assert.deepEqual([range(50n).liquidity, range(50n).takesLamports], [990_099_009n, 990_099_009n]);
+  // Below its lower price a range takes tokens alone, and one atom pays for one unit from 1 to 4 (3/4 of an atom, rounded up).
+  const least = q.quoteClmmRangeLocal(unit, unit, 4n * unit, 0n, 1n);
+  assert.deepEqual([least.liquidity, least.takesLamports, least.takesTokens], [1n, 0n, 1n]);
+});
+
+test("A split gives every unit to a step, and none to a step of nothing", () => {
+  // 2.6, 3.7 and 3.7: the two that are left over go to the two that miss the most.
+  assert.deepEqual(split(10n, [26, 37, 37]), [2n, 4n, 4n]);
+  assert.deepEqual(split(1n, [50, 0, 50]), [1n, 0n, 0n]);
+  assert.deepEqual(split(7n, []), []);
+});

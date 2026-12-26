@@ -56,12 +56,18 @@ export function fracProductNegQ62(fq: bigint): bigint {
   return acc;
 }
 
+function dealerDepth(b: bigint): bigint {
+  if (b <= 0n || b > Q62) throw new RangeError("Dealer depth must be in 1..2^62.");
+  return b;
+}
+
 /**
  * `ScoringRuleV1.exp2Neg`: `Ê(d) = max(1, floor(2^62 * 2^(-d / b)))` for `d >= 0, b > 0`.
  * Fraction `(r * 2^62 + b - 1) / b` rounds UP so `2^(-d/b)` rounds DOWN at every step and never drops below `1`.
  */
 export function exp2NegQ62(bAtoms: bigint, distanceAtoms: bigint): bigint {
-  const b = bAtoms > 0n ? bAtoms : 1n;
+  if (bAtoms === 0n) return Q62;
+  const b = dealerDepth(bAtoms);
   const d = distanceAtoms > 0n ? distanceAtoms : 0n;
   const n = d / b;
   const r = d % b;
@@ -156,7 +162,8 @@ export function lmsrExponentialsQ62(bAtoms: bigint, dealerInventoryAtoms: readon
 
 /** `ScoringRuleV1.liquidityCost`: `ceil(b * L̂(sum_i Ê(inv_i - m)) / 2^62)` in claim atoms. */
 export function lmsrLiquidityCost(bAtoms: bigint, dealerInventoryAtoms: readonly bigint[]): bigint {
-  if (dealerInventoryAtoms.length === 0 || bAtoms <= 0n) return 0n;
+  dealerDepth(bAtoms);
+  if (!dealerInventoryAtoms.length) throw new RangeError("Empty dealer inventory.");
   const exps = lmsrExponentialsQ62(bAtoms, dealerInventoryAtoms);
   let sumExp = 0n;
   for (const e of exps) sumExp += e;
@@ -204,7 +211,7 @@ export function ceilLog2(k: number): bigint {
 
 /** `ScoringDealer.subsidyOf`: what a dealer over `count` states or legs is founded with, `-Ŵ(0, ..., 0) = ceil(b * L̂(count * 2^62) / 2^62)`, and the most it can lose. */
 export function boundedDealerLoss(bAtoms: bigint, legs: number): bigint {
-  if (legs <= 0 || bAtoms <= 0n) return 0n;
+  if (legs <= 0) return 0n;
   return lmsrLiquidityCost(bAtoms, new Array<bigint>(legs).fill(0n));
 }
 
@@ -237,6 +244,14 @@ function normalizeToSum(weights: readonly bigint[], targetSum: bigint, remainder
   const index = remainderIndex ?? bestIdx;
   out[index] = out[index]! + (targetSum - acc);
   return out;
+}
+
+/** Reserve one unit per leg, then give the rounding remainder to the first minimum inventory. */
+function simplexPricesQ62(b: bigint, inventory: readonly bigint[]): bigint[] {
+  if (!inventory.length) return [];
+  const weights = lmsrExponentialsQ62(b, inventory);
+  const first = inventory.indexOf(listMinBigInt(inventory));
+  return normalizeToSum(weights, Q62 - BigInt(weights.length), first).map(w => w + 1n);
 }
 
 // --- Non-uniform B-spline basis (degrees 0..3) ---
@@ -747,11 +762,11 @@ export function checkHullPriceCert(
   candidatePricesQ62?: readonly bigint[],
   maxStates = DEFAULT_MAX_STATES,
 ): HullPriceCert {
+  const bSafe = dealerDepth(bAtoms);
   const st = statesOf(knots, degree, maxStates);
-  const bSafe = bAtoms > 0n ? bAtoms : 1n;
   const inventory = Array.from({ length: st.legs }, (_, i) => dealerInventoryAtoms[i] ?? 0n);
   const side = sideOf(st, inventory, bSafe);
-  const raw = normalizeToSum(lmsrExponentialsQ62(bSafe, inventory), Q62);
+  const raw = simplexPricesQ62(bSafe, inventory);
   return certOf(st, knots, side, raw, candidatePricesQ62 ?? side.pricesQ62);
 }
 
@@ -868,9 +883,9 @@ export function quoteScoringDealerSpline(params: {
   maxStates?: number;
 }): SplineDealerQuote {
   const t0 = performance.now();
+  const bSafe = dealerDepth(params.bAtoms);
   const st = statesOf(params.knots, params.degree, params.maxStates ?? DEFAULT_MAX_STATES);
   const { legs, degree } = st;
-  const bSafe = params.bAtoms > 0n ? params.bAtoms : 1n;
   const given = params.dealerInventoryAtoms ?? (params.netDemandAtoms ? dealerInventoryFromNetDemand(params.netDemandAtoms) : []);
   const { normalizedInventoryAtoms: invBefore } = normalizeDealerInventory(Array.from({ length: legs }, (_, i) => given[i] ?? 0n));
   const delta = Array.from({ length: legs }, (_, i) => params.deltaLegsAtoms[i] ?? 0n);
@@ -881,11 +896,11 @@ export function quoteScoringDealerSpline(params: {
   if (!beforeKept || beforeKept.states !== st || beforeKey !== key) {
     const side = sideOf(st, invBefore, bSafe);
     beforeKey = key;
-    beforeKept = { states: st, side, cert: certOf(st, params.knots, side, normalizeToSum(lmsrExponentialsQ62(bSafe, invBefore), Q62), side.pricesQ62) };
+    beforeKept = { states: st, side, cert: certOf(st, params.knots, side, simplexPricesQ62(bSafe, invBefore), side.pricesQ62) };
   }
   const before = beforeKept.side;
   const after = sideOf(st, invAfter, bSafe);
-  const certAfter = certOf(st, params.knots, after, normalizeToSum(lmsrExponentialsQ62(bSafe, invAfter), Q62), after.pricesQ62);
+  const certAfter = certOf(st, params.knots, after, simplexPricesQ62(bSafe, invAfter), after.pricesQ62);
 
   const principalCostAtoms = completeSetsMintedAtoms + before.potentialAtoms - after.potentialAtoms;
   const costBeforeAtoms = -before.potentialAtoms;
@@ -1276,6 +1291,7 @@ export function quoteClmmRangeLocal(
   upperSqrtQ64: bigint,
   maxLamports: bigint,
   maxTokens: bigint,
+  slackParts = 0n,
 ): { liquidity: bigint; takesLamports: bigint; takesTokens: bigint; inRange: boolean } {
   const CAP = (1n << 54n) - 1n;
   const lo = lowerSqrtQ64, hi = upperSqrtQ64;
@@ -1283,10 +1299,15 @@ export function quoteClmmRangeLocal(
       maxLamports < 0n || maxTokens < 0n || maxLamports >= AMOUNT_LIMIT || maxTokens >= AMOUNT_LIMIT) {
     return { liquidity: 0n, takesLamports: 0n, takesTokens: 0n, inRange: false };
   }
-  const at = sqrtPriceQ64 < lo ? lo : sqrtPriceQ64 > hi ? hi : sqrtPriceQ64;
-  const byMoney = at === lo ? CAP : maxLamports * Q64 / (at - lo);
-  const byTokens = at === hi ? CAP : maxTokens * at * hi / ((hi - at) * Q64);
-  const liquidity = [CAP, byMoney, byTokens].reduce((a, b) => a < b ? a : b);
+  const within = (root: bigint) => root < lo ? lo : root > hi ? hi : root;
+  // A higher price takes more lamports and a lower one more tokens, so the two ends of the slack say it for all between (`ranges::quote`).
+  const move = sqrtPriceQ64 / 10_000n * slackParts;
+  const liquidity = [within(sqrtPriceQ64 - move), within(sqrtPriceQ64 + move)].reduce((least, root) => {
+    const byMoney = root === lo ? CAP : maxLamports * Q64 / (root - lo);
+    const byTokens = root === hi ? CAP : maxTokens * root * hi / ((hi - root) * Q64);
+    return [byMoney, byTokens].reduce((a, b) => a < b ? a : b, least);
+  }, CAP);
+  const at = within(sqrtPriceQ64);
   return {
     liquidity,
     takesLamports: ceilDiv(liquidity * (at - lo), Q64),
@@ -1305,6 +1326,8 @@ export function quoteOrderbookLocal(params: {
   sellTokens: boolean;
   giveAtoms: bigint;
   limitPriceLamports?: bigint;
+  /** Only for simulating depth. Executable orders must consume the full input. */
+  allowPartial?: boolean;
 }): { paysAtoms: bigint; crosses: number; quoteMs: number } {
   const t0 = performance.now();
   const { slots, sellTokens, giveAtoms, feePartsBps, limitPriceLamports } = params;
@@ -1339,7 +1362,7 @@ export function quoteOrderbookLocal(params: {
     crosses++;
   }
   const paysAtoms = gross - (sellTokens ? poolFee(gross, feePartsBps) : 0n);
-  if (remIn !== 0n || paysAtoms <= 0n) return empty();
+  if ((!params.allowPartial && remIn !== 0n) || paysAtoms <= 0n) return empty();
   return { paysAtoms, crosses, quoteMs: performance.now() - t0 };
 }
 
@@ -1431,8 +1454,8 @@ export function quoteCombinatorialHallLocal(
   const price = (r: number) => (r & 1 ? -arcs[r >> 1]!.cost : arcs[r >> 1]!.cost);
   const room = (r: number) => (r & 1 ? arcs[r >> 1]!.flow : arcs[r >> 1]!.cap - arcs[r >> 1]!.flow);
 
-  /** Bellman and Ford from distances `start`, over the residual arcs and `more`. The node that still moved in the last pass, if one did, is on or behind a cycle of negative cost. */
-  const relax = (start: readonly (bigint | undefined)[], reversed: boolean, more: readonly { from: number; to: number; cost: bigint }[] = []) => {
+  /** A node that still moved on the last Bellman–Ford pass is on or behind a negative cycle. */
+  const relax = (start: readonly (bigint | undefined)[], reversed: boolean) => {
     const dist = [...start];
     const by = new Array<number>(nodes).fill(-1);
     let moved = -1;
@@ -1453,7 +1476,6 @@ export function quoteCombinatorialHallLocal(
         if (reversed) step(head(r), tail(r), price(r), r);
         else step(tail(r), head(r), price(r), r);
       }
-      more.forEach((m, j) => step(m.from, m.to, m.cost, -2 - j));
       if (moved < 0) break;
     }
     return { dist, by, moved };
@@ -1483,19 +1505,10 @@ export function quoteCombinatorialHallLocal(
     for (const r of cycle) arcs[r >> 1]!.flow += r & 1 ? -push : push;
   }
 
-  // Potentials with node 0 at zero. The lowest that support the fills are minus the distances to node 0, which every node reaches by the
-  // arcs of what nobody takes. The highest are the distances from node 0, where no good is priced above the highest limit of an order of it.
+  // Least prefix potentials are minus the distances to node 0, reachable via disposal arcs.
   const fromZero = new Array<bigint | undefined>(nodes).fill(undefined);
   fromZero[0] = 0n;
   const lowest = relax(fromZero, true).dist.map(d => -(d ?? 0n));
-  const ceilings: { from: number; to: number; cost: bigint }[] = [];
-  for (let k = 0; k < n; k++) {
-    let most = venue ? setPrice : 0n;
-    for (const o of orders) if (o.lots > 0n && o.basket[0] <= k && k <= o.basket[1] && o.limitLamports > most) most = o.limitLamports;
-    ceilings.push({ from: k, to: k + 1, cost: most });
-  }
-  const upper = relax(fromZero, false, ceilings);
-  const highest = upper.moved < 0 && upper.dist.every(d => d !== undefined) ? (upper.dist as bigint[]) : lowest;
 
   const fills = orders.map((_, i) => (arcOfOrder[i]! < 0 ? 0n : arcs[arcOfOrder[i]!]!.flow));
   const venueSets = arcs[mintArc]!.flow - arcs[mergeArc]!.flow;
@@ -1520,14 +1533,9 @@ export function quoteCombinatorialHallLocal(
     const over = bundlePrice(p, [0, n - 1]) - setPrice;
     return dual + (over > 0n ? mintCap * over : mergeCap * -over);
   };
-  // The middle of the two, rounded down, supports the fills as both do. Should it ever not close the gap, the lowest do.
-  const pricesOf = (potential: readonly bigint[]) => Array.from({ length: n }, (_, k) => potential[k + 1]! - potential[k]!);
-  let pricesLamports = pricesOf(lowest.map((d, v) => (d + highest[v]!) >> 1n));
-  let dualUpperBoundLamports = dualOf(pricesLamports);
-  if (dualUpperBoundLamports !== primalSurplusLamports && optimal) {
-    pricesLamports = pricesOf(lowest);
-    dualUpperBoundLamports = dualOf(pricesLamports);
-  }
+  const pricesLamports = Array.from({ length: n }, (_, k) => lowest[k + 1]! - lowest[k]!);
+  const dualUpperBoundLamports = dualOf(pricesLamports);
+  optimal = optimal && pricesLamports.every(p => p >= 0n) && dualUpperBoundLamports === primalSurplusLamports;
 
   const candidate = orders.findIndex(o => o.isCandidate);
   return {
