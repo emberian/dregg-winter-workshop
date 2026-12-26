@@ -1,8 +1,11 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Cpi.Child
 import SolanaLift.Cpi.Callee
+import SolanaLift.Cpi.MappedFee
 
 /-!
+`solana-cpi-join mapped-fee TOKEN_2022.so` checks two TransferChecked calls around a fee schedule change.
+
 `solana-cpi-join CASES`: `SolanaLift.Cpi.join` on the call records a prover made (the cases
 `panzk-zkvm/tests/sbpf_cpi_join.rs` writes), each with its caller's accounts and what came of the callee.
 It prints one line per case and fails when the join's decision, or the accounts it leaves, are not the
@@ -124,7 +127,14 @@ def case : P (String × Bool × Bool) := do
   | none => return (name, want, false)
 
 def main (args : List String) : IO UInt32 := do
-  let [file] := args | IO.eprintln "usage: solana-cpi-join CASES"; return 2
+  if let ["mapped-fee", file] := args then
+    let elf ← IO.FS.readBinFile file
+    for (epoch, held, immutable) in [(41, 23, false), (42, 0, true)] do
+      match MappedFee.Example.replay elf epoch held immutable with
+      | .error e => IO.eprintln s!"mapped-fee failed: {e}"; return 1
+      | .ok msg => IO.println msg
+    return 0
+  let [file] := args | IO.eprintln "usage: solana-cpi-join CASES | mapped-fee TOKEN_2022.so"; return 2
   let mut bad := 0
   for line in ← IO.FS.lines file do
     match case.run ((line.splitOn " ").filter (· ≠ "")) with

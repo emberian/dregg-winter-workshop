@@ -5,14 +5,12 @@ import Trjitt.Decompile.Fee
 /-!
 # What a satisfied conservation step needs to answer for a Token-2022 transfer
 
-A step of kind 1 with its Token-2022 flag states a transfer with the mint's fee withheld at the destination. This tree
-holds no certificate of the deployed Token-2022 bytecode, so the callee is stated over what such a certificate gives:
+A step of kind 1 with its Token-2022 flag states a transfer with the mint's fee withheld at the destination.
+`MappedFee.certify_sound` supplies the per-invocation certificate from a direct-mapped replay.
 
 * `FeeRun`: on this instruction the program's run is `Svm.bpfExecute` with the accounts written back from a buffer in
   which the source is debited, the destination credited the rest and the fee added to its withheld amount, the fee being
-  the mint's schedule's (`Token2022.Schedule.charge`). **It is a hypothesis about the program.** For the copied input
-  layout its content is what trjitt proves of the mainnet program in revisions later than the one pinned here
-  (`Token2022FullSpec.withFee`, by `Token2022Cert`); on mainnet's mapped layout it is not proved anywhere yet.
+  the mint's schedule's (`Token2022.Schedule.charge`).
 * `MintRate`: the step's rate words are the mint's, for the epoch: what the receiver reads of a held image of the mint.
 * `stepFee_is_charge`: the step's fee is then the program's, the rate's part of the amount rounded up, at most the
   mint's maximum.
@@ -27,7 +25,7 @@ set_option autoImplicit false
 
 local notation "read64" => Trjitt.Sbpf.readU64LE
 
-/-- The step's rate is the mint's for the epoch, and the mint runs no transfer hook. -/
+/-- The step's two rate words match the selected schedule. -/
 structure MintRate (w : Nat → BitVec 64) (m : Token2022.Schedule) : Prop where
   rate : (w bpsW).toNat = m.basisPoints
   maximum : (w maxFeeW).toNat = m.maximum.toNat
