@@ -3139,7 +3139,9 @@ impl Sequencer {
     fn at_l1(&self, c: &Common) -> roots::L1 {
         let next = c.l1.as_ref().map_or(0, |l| l.seq);
         let settles = self.roots.as_ref().map_or(0, |r| r.pace.settles);
-        match self.sent.filter(|s| s.first == next) {
+        // A refusal leaves the first batch on L1's frontier. Deposits may now be overdue,
+        // so reach must be able to join it to the batches that finish taking them in.
+        match self.sent.filter(|s| s.first == next && s.refused == 0) {
             Some(s) => roots::L1 { next: s.last + 1, busy_ms: settles.saturating_sub(c.now_ms.saturating_sub(s.since_ms)) },
             None => roots::L1 { next, busy_ms: 0 },
         }
@@ -4124,6 +4126,26 @@ mod tests {
         assert_eq!(c.newest().seq, 1);
         assert!(std::ptr::eq(c.state(), c.newest()));
         assert_eq!(c.genesis.seq, 0);
+    }
+
+    #[test]
+    fn a_refused_settlement_is_planned_again_from_its_first_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let (c, Role::Sequencer(s)) = (&node.common, &mut node.of) else { unreachable!() };
+        s.roots = Some(Roots::new(64, lease_ms(c)));
+        for last in [0, 1] {
+            s.sent = Some(Sent { first: 0, last, since_ms: c.now_ms, at_ms: c.now_ms, refused: 0 });
+            assert_eq!(s.at_l1(c).next, last + 1);
+            s.on_refused(0, 1 - last);
+            assert_eq!(s.at_l1(c).next, last + 1, "a refusal of a different span");
+            s.on_refused(0, last);
+            let at = s.at_l1(c);
+            assert_eq!((at.next, at.busy_ms), (0, 0));
+            assert_eq!(s.sent.unwrap().refused, 1, "keep the count for root fallback");
+        }
     }
 
     /// A stranger that brings each good proof just before its lease is over makes no lease longer, nor what a root that nobody makes is waited for.

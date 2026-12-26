@@ -296,7 +296,11 @@ impl Roots {
     /// by which a batch settles alone; `busy`: what provers have in hand; `takes`: the least batch that a settlement which L1 has in so many milliseconds goes up to, if L1 is to take it.
     pub fn plan(&mut self, now_ms: u64, l1: L1, provers: u64, ahead_ms: u64, busy: &[Task], alone: impl Fn(u64) -> bool, takes: impl Fn(u64) -> u64) -> Vec<Task> {
         let making = self.making().map(|r| Missed { first: r.part.first, last: r.part.last, lost_ms: now_ms.saturating_sub(r.since_ms) });
-        if let Some(m) = making.filter(|m| m.lost_ms > self.patience(&Task::Root { first: m.first, last: m.last })) {
+        // Falling back to single batches would throw away the folds that L1 still
+        // requires. If even this root is too short, reach reuses them in a longer one.
+        if let Some(m) = making.filter(|m| m.lost_ms > self.patience(&Task::Root { first: m.first, last: m.last }))
+            && (m.first != l1.next || takes(l1.busy_ms + self.pace.settles) <= m.first)
+        {
             self.miss(now_ms, m);
         }
         let far = if self.most > 1 { self.reach(l1, alone(l1.next), takes) } else { l1.next };
@@ -374,6 +378,11 @@ impl Roots {
         }
         // What is folded across the end, or was folded for a span that began or ended elsewhere, is taken apart until the rest of the tree is made of it.
         if let Some(e) = self.goal {
+            // L1 can refuse the preceding settlement after we have begun a later root.
+            // Put its part back if the new settlement has to fold those batches in too.
+            for r in self.roots.extract_if(.., |r| next < r.part.first && r.part.first < e) {
+                self.parts.insert(r.part.first, r.part);
+            }
             while let Some(p) = self.parts.range(next..e).map(|p| p.1).find(|p| p.of.is_some() && !is_node(next, e, p.first, p.last + 1)) {
                 let (at, of) = (p.first, p.of.clone());
                 self.parts.remove(&at);

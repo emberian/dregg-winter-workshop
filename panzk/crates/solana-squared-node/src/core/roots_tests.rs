@@ -221,6 +221,25 @@ fn a_root_is_not_given_up_while_the_next_prover_is_at_it() {
     }
 }
 
+/// Once a deposit is overdue, there is no single-batch fallback. The root is still
+/// wanted when a slow prover brings it after the usual deadline.
+#[test]
+fn an_overdue_deposit_still_needs_the_root_when_it_is_late() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    (0..2).for_each(|n| r.add(n, 0, told(n, 0), false));
+    let plan = |r: &mut Roots, now| r.plan(now, L1 { next: 0, busy_ms: 0 }, 2, 0, &[], |_| false, |_| 1);
+    assert_eq!(plan(&mut r, 0), [Task::Child(0), Task::Child(1)]);
+    (0..2).for_each(|n| r.take(&Task::Child(n), child()));
+    r.take(&Task::Fold { first: 0, mid: 1, last: 1 }, child());
+    let root = Task::Root { first: 0, last: 1 };
+    assert_eq!(plan(&mut r, 0), [root]);
+    let late = r.patience(&root) + 1;
+    assert_eq!(plan(&mut r, late), [root]);
+    assert!(r.missed.is_none());
+    r.take_root(&root, vec![7]);
+    assert_eq!(r.ready(0).unwrap().last, 1);
+}
+
 /// Half of the provers take jobs and never do them. Everything settles, later.
 #[test]
 fn provers_that_do_nothing_stop_nobody() {
@@ -351,6 +370,33 @@ fn whatever_the_order_the_tree_is_the_same() {
             assert_eq!(r.parts.values().map(|p| (p.first, p.last)).collect::<Vec<_>>(), [(first, end - 1)]);
         }
     }
+}
+
+/// L1 refuses batch zero after a root for its successors was made. Now it needs all
+/// three at once. Keep the children of the later root for the new tree.
+#[test]
+fn a_refused_batch_can_join_the_root_planned_after_it() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    (0..3).for_each(|n| r.add(n, 0, told(n, 0), false));
+    let plan = |r: &mut Roots, next| r.plan(0, L1 { next, busy_ms: 0 }, 2, 0, &[], |n| n == 0, |_| 2);
+    // While batch zero is on its way, fold and prove the two that follow.
+    assert_eq!(plan(&mut r, 1), [Task::Child(1), Task::Child(2)]);
+    (1..3).for_each(|n| r.take(&Task::Child(n), child()));
+    let fold = Task::Fold { first: 1, mid: 2, last: 2 };
+    assert_eq!(plan(&mut r, 1), [fold]);
+    r.take(&fold, child());
+    let later = Task::Root { first: 1, last: 2 };
+    assert_eq!(plan(&mut r, 1), [later]);
+    r.take_root(&later, vec![1]);
+
+    assert_eq!(plan(&mut r, 0), [Task::Child(0)]);
+    r.take(&Task::Child(0), child());
+    for last in 1..=2 {
+        let fold = Task::Fold { first: 0, mid: last, last };
+        assert_eq!(plan(&mut r, 0), [fold]);
+        r.take(&fold, child());
+    }
+    assert_eq!(plan(&mut r, 0), [Task::Root { first: 0, last: 2 }]);
 }
 
 /// A settlement has to end inside what is folded already. That is taken apart, and no more of it than has to be.
