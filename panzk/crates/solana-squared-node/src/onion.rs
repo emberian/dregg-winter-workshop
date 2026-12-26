@@ -42,13 +42,12 @@ use dregg_onion::hornet::{
     encapsulate_worker_session_key, open_worker_payload, seal_worker_payload,
 };
 use http_body_util::{BodyExt as _, Limited};
-use dsig_solana_wire::bridge_vault::members_root;
-use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use panzk_zkvm::solana_squared::operator::roster_root;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -293,7 +292,7 @@ impl OnionRoute {
     pub fn of(m: &NetworkManifest) -> Result<Self, String> {
         let p = m.relays.as_ref().ok_or("this network names no relays")?;
         let (vault, seats, operator) = (m.vault_address()?, m.member_pubkeys()?, m.operator_pubkey()?);
-        if members_root(&HostKeccak256, seats.as_flattened()) != m.handoff()?.members_root {
+        if roster_root(&seats, &m.stakes()) != m.handoff()?.members_root {
             return Err("the manifest's members are not the committee that its entry names".into());
         }
         let seat = |r: &Relay| seats.get(r.seat as usize).ok_or_else(|| format!("no seat {}", r.seat));

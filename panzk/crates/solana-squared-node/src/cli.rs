@@ -15,6 +15,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
+use panzk_zkvm::solana_squared::operator::{heads_are_a_third, roster_root};
 use panzk_zkvm::solana_squared::shielded_amm::{Shielded, ShieldedKey};
 use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Ledger, Root, wide};
@@ -1341,8 +1342,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         Some(k) => return Err(format!("--relays {k}: only 0 or 2 relays are supported (blind streams route through two distinct seat-vouched relays)")),
     };
     let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
+    // An entry names what each member's vote weighs, so a wallet that pins it counts stake as consensus and L1 do.
+    let stakes = o.producers.iter().map(|s| s.checked_mul(MIN_BOND)).collect::<Option<Vec<_>>>().ok_or("a stake that is too large")?;
     if defer_flow {
-        flow_ceremony::validate(n as usize, has_pool)?;
+        flow_ceremony::validate(n as usize, &stakes, has_pool)?;
         flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
@@ -1395,7 +1398,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         epoch: 0,
         prev_entry: [0; 32],
         prev_closing_batch: [0; 32],
-        members_root: members_root(&HostKeccak256, addresses.as_flattened()),
+        members_root: roster_root(&addresses, &stakes),
         committee_size: n,
         fault_bound: f,
         quorum,
@@ -1416,7 +1419,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         work.into_iter().map(|w| w.join().map_err(|_| "a member's keys".to_string())?).collect::<Result<Vec<_>, String>>()
     })?;
     // What every node does with them when it starts.
-    Committee::new(roster, &addresses, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
+    Committee::staked(roster, &addresses, &stakes, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
 
     let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
     let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun;
@@ -1427,7 +1430,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         })?,
     };
     // Quorum input sealing (`AnchorSeal`) binds batch inputs under > 2/3 stake before any GGM ticket or FlowCurve batch share opens, on both single-sequencer and multi-seat networks.
-    let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
+    // Tickets and the flow key are dealt in equal parts, one a member. Where the members vote for stake, both are for a network where so many of them as could lease a ticket twice, or open a
+    // batch's orders, have more than a third of it.
+    let equal = |k: u32| stakes.is_empty() || heads_are_a_third(&stakes, k as usize);
+    let ticket_slab = (o.tickets != 0 && equal(n.saturating_sub(2 * f)) && crate::tickets::takes(&roster)).then(|| crate::tickets::keygen(&roster, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
     let slot_keys = takes.then(|| crate::slots::keygen(&roster, &seating, &secrets, fresh("slot keys")?, &dir.join("slot-keys"))).transpose()?;
 
     let url = |port: u16| format!("http://127.0.0.1:{port}");
@@ -1436,14 +1442,14 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         Ok::<_, String>(ProducerEntry {
             ed25519_pubkey_hex: hex::encode(key.verifying_key().to_bytes()),
             vrf_pubkey_hex: vrf_pubkey_hex(&vrf_secret(key)),
-            stake: stake.checked_mul(MIN_BOND).ok_or("a stake that is too large")?,
+            stake: *stake,
             endpoint: url(ports.of(RoleKind::Sequencer, i)),
         })
     };
-    let list = (0..).zip(&o.producers).map(entry).collect::<Result<Vec<_>, _>>()?;
+    let list = (0..).zip(&stakes).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
     let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
-    let flow = if has_pool && !defer_flow {
+    let flow = if has_pool && !defer_flow && flow_ceremony::spread(&stakes) {
         flow_ceremony::local(vault, &members, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs), fresh)?
     } else {
         None
@@ -1475,7 +1481,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         program_id_hex: hex::encode(program_id),
         trampoline_program_id_hex: hex::encode(trampoline_program_id),
         custody: None,
-        qax_roster_root_hex: hex::encode(roster.members_root),
+        qax_roster_root_hex: hex::encode(members_root(&HostKeccak256, addresses.as_flattened())),
         vault_address_hex: hex::encode(vault),
         authority_pubkey_hex: hex::encode(authority),
         namespace_hex: hex::encode(namespace),

@@ -73,6 +73,7 @@ impl Net {
     fn sign(&self, message: &[u8], who: &[usize]) -> Certificate {
         Certificate {
             members: self.committee.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+            stakes: vec![],
             signatures: who.iter().map(|&i| (i as u32, self.committee[i].sign(message).to_bytes())).collect(),
         }
     }

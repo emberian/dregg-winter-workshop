@@ -514,7 +514,7 @@ pub fn check(config: &Path, offline: bool) -> Vec<(Found, String)> {
 /// The manifest is of one network: its committee, its ledger's name and its genesis are each other's.
 fn network(m: &NetworkManifest) -> Result<String, String> {
     let h = m.handoff()?;
-    Committee::new(h, &m.member_pubkeys()?, m.ticket_bits, &m.member_registrations()?).map_err(|e| format!("the committee: {e:?}"))?;
+    Committee::staked(h, &m.member_pubkeys()?, &m.stakes(), m.ticket_bits, &m.member_registrations()?).map_err(|e| format!("the committee: {e:?}"))?;
     m.step_chain()?;
     m.has_our_studio()?;
     if h.instance != m.vault_address()? {

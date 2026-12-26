@@ -56,7 +56,7 @@ fn roster() -> Handoff {
 
 fn signed_by_members(message: &Digest, who: &[u32]) -> Certificate {
     let signatures = who.iter().map(|i| (*i, key(200 + *i as u8).sign(message).to_bytes())).collect();
-    Certificate { members: (200..204).map(addr).collect(), signatures }
+    Certificate { members: (200..204).map(addr).collect(), stakes: vec![], signatures }
 }
 
 fn market(goods: &[Asset], facility: Option<VenueSetFacility>) -> MarketKey {

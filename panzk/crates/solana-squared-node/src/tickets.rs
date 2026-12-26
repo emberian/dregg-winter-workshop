@@ -33,10 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dsig_field::keccak::digest50_framed;
-use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::bridge_vault::Handoff;
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::operator::{Step, follow, signed_by};
+use panzk_zkvm::solana_squared::operator::{Step, follow, roster_root, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::{
     GgmEnvelopeError, GgmTicketMaster, Hash, NO_TICKET_KEYS, PreFetchedTicket, Release, Setup, SingleUseTicketColumn, SingleUseTicketEnvelope, TicketLease, TicketName, TicketSlab,
     TicketSlabTree, Vector, open_single_use_ticket, quorum_of, seal_single_use_ticket, single_use_envelope_seats, verify_all_ticket_columns, verify_single_use_column,
@@ -233,6 +233,8 @@ pub struct Tickets {
     /// The network's instance, and who has the seats of the manifest's slab, in the roster's order: what a ticket's lease is read by ([`Self::leased`]).
     vault: Hash,
     members: Arc<[[u8; 32]]>,
+    /// The stakes that the first entry names beside them, where they vote for stake. Empty: it names none.
+    stakes: Arc<[u64]>,
     /// The slabs after the manifest's that the state has made, of every member or of as many as registered in time. Tickets are given from them in their order.
     later: BTreeMap<u32, Later>,
     /// The seats that the further tickets of the manifest's slab are without ([`Later::without`]).
@@ -242,13 +244,18 @@ pub struct Tickets {
 impl Tickets {
     pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
         let Some(c) = &m.ticket_slab else { return Ok(None) };
-        Self::new(c, &m.handoff()?, m.member_pubkeys()?).map(Some)
+        Self::staked(c, &m.handoff()?, m.member_pubkeys()?, &m.stakes()).map(Some)
     }
 
     /// The tickets of the committee `r`, whose seats `members` have, as `c` names them.
     pub fn new(c: &SlabConfig, r: &Handoff, members: Vec<[u8; 32]>) -> Result<Self, String> {
+        Self::staked(c, r, members, &[])
+    }
+
+    /// The same of a committee whose entry names the stake of each member ([`roster_root`]).
+    pub fn staked(c: &SlabConfig, r: &Handoff, members: Vec<[u8; 32]>, stakes: &[u64]) -> Result<Self, String> {
         let slab = c.slab()?;
-        if members.len() != r.committee_size as usize || members_root(&HostKeccak256, members.as_flattened()) != r.members_root {
+        if members.len() != r.committee_size as usize || !(stakes.is_empty() || stakes.len() == members.len()) || roster_root(&members, stakes) != r.members_root {
             return Err("ticket_slab: not of this committee's members".into());
         }
         // As many sign a lease as open an envelope, so that a ticket that is leased can be opened and one that is opened had one owner.
@@ -260,11 +267,11 @@ impl Tickets {
             return Err("ticket_slab: not of this committee".into());
         }
         let setup = Arc::new(Setup::new_single_use(slab.seed, slab.roots.len()).map_err(|e| format!("tickets: {e:?}"))?);
-        Ok(Tickets { setup, slab, vault: r.instance, members: members.into(), later: BTreeMap::new(), first_without: BTreeSet::new() })
+        Ok(Tickets { setup, slab, vault: r.instance, members: members.into(), stakes: stakes.into(), later: BTreeMap::new(), first_without: BTreeSet::new() })
     }
 
     fn same(&self) -> Self {
-        Tickets { setup: self.setup.clone(), slab: self.slab.clone(), vault: self.vault, members: self.members.clone(), later: self.later.clone(), first_without: self.first_without.clone() }
+        Tickets { setup: self.setup.clone(), slab: self.slab.clone(), vault: self.vault, members: self.members.clone(), stakes: self.stakes.clone(), later: self.later.clone(), first_without: self.first_without.clone() }
     }
 
     /// The same with the manifest's slab alone.
@@ -302,6 +309,14 @@ impl Tickets {
     /// Who has the seats of the slab `slab`, in the roster's order.
     pub fn members_of(&self, slab: u32) -> Option<&[[u8; 32]]> {
         if slab == SLAB { Some(&self.members) } else { self.later.get(&slab).map(|l| &l.members[..]) }
+    }
+
+    /// `v`, which names the seats of the slab `s`, with what else the entry of its epoch names them by: the stakes, where that is the first entry and they vote for stake.
+    fn with_stakes(&self, s: &TicketSlab, mut v: Value) -> Value {
+        if s.epoch == self.slab.epoch && !self.stakes.is_empty() {
+            v["stakes"] = self.stakes.iter().map(u64::to_string).collect();
+        }
+        v
     }
 
     /// The ticket `at` of this network, as its lease names it. `None`: the network has no such ticket.
@@ -393,11 +408,11 @@ impl Tickets {
             "columns": columns.iter().map(|c| json!({ "member": c.member, "key": hex::encode(&c.u_bytes), "path": hex::encode(c.path.as_flattened()) })).collect::<Vec<_>>(),
         });
         if let Some(l) = self.later.get(&ticket.0) {
-            v["by"] = json!({
+            v["by"] = self.with_stakes(&l.slab, json!({
                 "first": shown(&self.slab), "handoffs": hex::encode(packed_walk(walk)?), "members": hexes(&l.members),
                 // A seat without keys has signed nothing: its root says so, and its place here is empty.
                 "signatures": l.words.iter().map(|w| hex::encode(SlabKeys::from_bytes(w).map_or([0; 64], |k| k.signature))).collect::<Vec<_>>(),
-            });
+            }));
         }
         Ok(v)
     }
@@ -406,13 +421,13 @@ impl Tickets {
     /// slab's epoch and its members' keys, also for the manifest's slab, which has no `by`.
     pub fn told_to(&self, ticket: Ticket, columns: &[SingleUseTicketColumn], walk: &[Step], lease: &TicketLease) -> Result<Value, String> {
         let mut v = self.told(ticket, columns, walk)?;
-        let members = self.members_of(ticket.0).ok_or("no such slab of tickets in this network")?;
-        v["lease"] = json!({
+        let (slab, members) = self.slab_of(ticket.0).zip(self.members_of(ticket.0)).ok_or("no such slab of tickets in this network")?;
+        v["lease"] = self.with_stakes(slab, json!({
             "owner": hex::encode(lease.owner),
             "handoffs": hex::encode(packed_walk(walk)?),
             "members": members.iter().map(hex::encode).collect::<Vec<_>>(),
             "signatures": lease.signatures.iter().map(|(member, s)| json!({ "member": member, "signature": hex::encode(s) })).collect::<Vec<_>>(),
-        });
+        }));
         Ok(v)
     }
 
@@ -473,7 +488,7 @@ fn told_roster(first: &TicketSlab, anchor: &Handoff, told: &Value) -> Result<(Ti
     let steps = by["handoffs"].as_str().and_then(|w| unpacked_walk(&hex::decode(w).ok()?)).ok_or("a later slab without the entries that lead to its committee")?;
     let entry = follow(anchor, &steps).filter(|e| e.epoch == epoch).ok_or("entries that do not lead from this network's committee to the slab's")?;
     let members = hashes(&by["members"], "members")?;
-    if members.len() != entry.committee_size as usize || members_root(&HostKeccak256, members.as_flattened()) != entry.members_root {
+    if members.len() != entry.committee_size as usize || roster_root(&members, &stakes_in(by, members.len())?) != entry.members_root {
         return Err("a later slab of others than the committee of its epoch".into());
     }
     if slab.roots.len() != members.len() || slab != slab_after(first, &entry, slab.slab_id, slab.roots.clone()) {
@@ -506,6 +521,13 @@ pub struct Given {
     pub lease: TicketLease,
 }
 
+/// The stakes that `v` names beside its `n` members ([`Tickets::with_stakes`]). None where it names no stakes.
+fn stakes_in(v: &Value, n: usize) -> Result<Vec<u64>, String> {
+    let Some(l) = v.get("stakes").and_then(Value::as_array) else { return Ok(vec![]) };
+    let all = l.iter().map(|s| s.as_str()?.parse().ok()).collect::<Option<Vec<u64>>>();
+    all.filter(|s| s.len() == n).ok_or_else(|| "members with other than a stake each".into())
+}
+
 /// What an answer of [`Tickets::told_to`] gives whoever asked under the key `owner`, and has the manifest ([`told_slab`]). Without the members' word that the ticket is this key's nothing
 /// is sealed under it: whoever gave it may have given it to another too, or have its keys already, and would read what is sealed.
 pub fn given(first: &TicketSlab, anchor: &Handoff, told: &Value, owner: &[u8; 32]) -> Result<Given, String> {
@@ -528,7 +550,7 @@ pub fn given(first: &TicketSlab, anchor: &Handoff, told: &Value, owner: &[u8; 32
     // The lease is of the committee of the slab's epoch: the one that the entries lead to, which `told_roster` has checked for a later slab and which is the manifest's for the first.
     let of = &told["lease"];
     let members = list(&of["members"], "members")?.iter().map(|m| decode_hex_exact("a member", m.as_str().unwrap_or_default())).collect::<Result<Vec<[u8; 32]>, String>>()?;
-    if members.len() != entry.committee_size as usize || members_root(&HostKeccak256, members.as_flattened()) != entry.members_root {
+    if members.len() != entry.committee_size as usize || roster_root(&members, &stakes_in(of, members.len())?) != entry.members_root {
         return Err("a ticket of others than the committee of its epoch".into());
     }
     let signature = |g: &Value| Ok::<_, String>((number(&g["member"], "lease")?, decode_hex_exact("a signature", g["signature"].as_str().unwrap_or_default())?));
@@ -905,6 +927,7 @@ impl Stock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_solana_wire::bridge_vault::members_root;
     use panzk_zkvm::solana_squared::operator::Certificate;
 
     const SECRETS: [[u8; 32]; 4] = [[1; 32], [2; 32], [3; 32], [4; 32]];
@@ -974,6 +997,36 @@ mod tests {
         let mut again = keys_of(&t, &r, &SECRETS, &BTreeSet::from([(SLAB, 3)]));
         assert!(again[0].give(&t, &[(SLAB, 3)]).is_err() && again[0].give(&t, &[(SLAB, 5)]).is_ok());
         assert_eq!(again[1].column((SLAB, 3)).unwrap(), by.columns[1]);
+    }
+
+    /// Where the members vote for stake the first entry names the stakes with them. A ticket of such a network is taken by whoever has the entry, of the manifest's slab and of one after it, and none is
+    /// from a node that leaves the stakes out or says others.
+    #[test]
+    fn a_ticket_of_members_who_vote_for_stake_names_the_stakes() {
+        let (seats, stakes, owner) = (seats(1), [30, 25, 25, 20], SigningKey::from_bytes(&[0xa1; 32]).verifying_key().to_bytes());
+        let r = Handoff { members_root: roster_root(&names(&seats), &stakes), ..entry(0, &seats) };
+        let c = keygen(&r, &SECRETS, [9; 32], 8).unwrap();
+        assert!(Tickets::new(&c, &r, names(&seats)).is_err() && Tickets::staked(&c, &r, names(&seats), &[1; 4]).is_err() && Tickets::staked(&c, &r, names(&seats), &stakes[..3]).is_err());
+        let t0 = Tickets::staked(&c, &r, names(&seats), &stakes).unwrap();
+        let mut keys = keys_of(&t0, &r, &SECRETS, &BTreeSet::new());
+        let second = later(&t0, &r, &seats, &SECRETS, 1, &mut keys);
+        let t = t0.with(vec![second]).unwrap().unwrap();
+        for at in [(SLAB, 3), (1, 3)] {
+            let signatures = (0..3).map(|i| (i as u32, keys[i].give_to(&t, &seats[i], at, owner, || Ok(())).unwrap())).collect();
+            let told = t.told_to(at, &columns(&t, &keys, at), &[], &TicketLease { owner, signatures }).unwrap();
+            let takes = |v: &Value| given(&t.slab, &r, v, &owner).is_ok();
+            assert!(takes(&told), "{at:?}");
+            for place in ["lease", "by"].into_iter().filter(|p| told.get(*p).is_some()) {
+                for x in [json!([]), json!(["25", "25", "25", "25"]), json!(["30", "25", "25"]), json!([30, 25, 25, 20])] {
+                    let mut bent = told.clone();
+                    bent[place]["stakes"] = x;
+                    assert!(!takes(&bent), "{at:?} {place}");
+                }
+                let mut bent = told.clone();
+                bent[place].as_object_mut().unwrap().remove("stakes");
+                assert!(!takes(&bent), "{at:?} {place}");
+            }
+        }
     }
 
     /// A front that lies gives Alice a ticket, seals a dummy of its own under the same one, and has the dummy opened: the members' keys of a ticket open every envelope under it, so it
@@ -1332,7 +1385,7 @@ mod tests {
         assert!((0..3).all(|e| again.wants(&t, e).is_err()) && again.given(&t, 1) == Some((2, 8)) && again.is_low(&t, 1));
 
         // Whoever seals has the manifest, and goes by the entries to the committee that signed the slab.
-        let cert = Certificate { members: names(&seats0), signatures: (0..3).map(|i| (i, seats0[i as usize].sign(&r1.to_bytes()).to_bytes())).collect() };
+        let cert = Certificate { members: names(&seats0), stakes: vec![], signatures: (0..3).map(|i| (i, seats0[i as usize].sign(&r1.to_bytes()).to_bytes())).collect() };
         let walk = [Step { next: r1, closing: [3; 32], cert }];
         let told = t.told((2, 1), &columns(&t, &keys, (2, 1)), &walk).unwrap();
         assert_eq!(told_slab(&t.slab, &r0, &told).as_ref(), Ok(&third.slab));

@@ -82,7 +82,7 @@ pub fn message(anchor: &v::Handoff, minute: u64, data: &[u8], inbox: &Records, o
     Ok(msg)
 }
 
-/// Wire: minute, roster length, signer count, public keys and ordered (index, signature) pairs.
+/// Wire: minute, roster length, signer count, public keys, whether the members vote for stake and then eight bytes of it each, and ordered (index, signature) pairs.
 pub fn verify(anchor: &v::Handoff, now: u64, data: &[u8], inbox: &Records, outbox: &Records, proof: &[u8]) -> Result<Window, String> {
     let prefix = proof.first_chunk::<10>().ok_or("missing L1 read certificate")?;
     let minute = u64::from_le_bytes(prefix[..8].try_into().unwrap());
@@ -90,14 +90,21 @@ pub fn verify(anchor: &v::Handoff, now: u64, data: &[u8], inbox: &Records, outbo
         return Err("stale L1 read certificate".into());
     }
     let (n, k) = (prefix[8] as usize, prefix[9] as usize);
-    if n > v::MAX_MEMBERS || k > n || proof.len() != 10 + 32 * n + 65 * k {
+    let staked = match proof.get(10 + 32 * n) {
+        Some(0) => 0,
+        Some(1) => n,
+        _ => return Err("invalid L1 read certificate roster".into()),
+    };
+    if n > v::MAX_MEMBERS || k > n || proof.len() != 11 + 32 * n + 8 * staked + 65 * k {
         return Err("invalid L1 read certificate length".into());
     }
-    let (keys, sigs) = proof[10..].split_at(n * 32);
+    let (keys, rest) = proof[10..].split_at(n * 32);
+    let (stakes, sigs) = rest[1..].split_at(8 * staked);
+    let stakes = stakes.chunks_exact(8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).collect();
     let members = keys.chunks_exact(32).map(|k| k.try_into().unwrap()).collect();
     let signatures: Vec<_> = sigs.chunks_exact(65).map(|s| (u32::from(s[0]), s[1..].try_into().unwrap())).collect();
     let msg = message(anchor, minute, data, inbox, outbox)?;
-    if signatures.windows(2).any(|p| p[0].0 >= p[1].0) || !certified(anchor, &msg, &Certificate { members, signatures }) {
+    if signatures.windows(2).any(|p| p[0].0 >= p[1].0) || !certified(anchor, &msg, &Certificate { members, stakes, signatures }) {
         return Err("no pinned quorum for the L1 snapshot".into());
     }
     window(data)

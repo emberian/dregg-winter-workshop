@@ -90,7 +90,7 @@ pub fn next_entry_of(now: &Handoff, closing: [u8; 32], members: &[[u8; 32]], fau
 pub fn step_of(now: &Handoff, next: &Handoff, leaving: &[[u8; 32]], signed: impl IntoIterator<Item = (u32, [u8; 64])>) -> Result<Step, String> {
     let bytes = next.to_bytes();
     let good: BTreeMap<u32, [u8; 64]> = signed.into_iter().filter(|(i, s)| leaving.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s))).collect();
-    let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: leaving.to_vec(), signatures: good.into_iter().take(now.quorum as usize).collect() } };
+    let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: leaving.to_vec(), stakes: vec![], signatures: good.into_iter().take(now.quorum as usize).collect() } };
     follow(now, std::slice::from_ref(&step)).map(|_| step).ok_or_else(|| "not the entry after this one, or fewer than a quorum of the members that leave signed it".into())
 }
 
@@ -200,7 +200,7 @@ impl Terms {
             return Ok(false);
         }
         let signatures = self.signed.iter().take(quorum).map(|(i, s)| (*i, *s)).collect();
-        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: members.to_vec(), signatures } };
+        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: members.to_vec(), stakes: vec![], signatures } };
         self.learn(&[step])
     }
 }

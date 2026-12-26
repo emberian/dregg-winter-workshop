@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Every refusal stands beside the control that is accepted.
 
+use dsig_solana_wire::bridge_vault::members_root;
 use dsig_solana_wire::bridge_vault::two_thirds_rule;
 use ed25519_dalek::{Signer as _, SigningKey as Ed};
 

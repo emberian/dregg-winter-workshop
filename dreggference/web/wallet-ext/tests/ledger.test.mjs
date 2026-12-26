@@ -174,7 +174,7 @@ function network1(vault = h(32)) {
     if (pathname === "/next") return say({ seq: String(net.batches.length), slot: String(net.batches.length + 1) });
     if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
     if (pathname.startsWith("/light/account/")) { const a = net.accounts.get(pathname.split("/").pop()); return say(a ? { package_hex: "00", owner_hex: null, data_hex: null, number: null, escape: { one_time: "00" } } : null); }
-    if (pathname.startsWith("/light/batch/")) { const seq = Number(pathname.split("/").pop()); return say({ seq: String(seq), handoffs_hex: "", header_hex: "", cert_hex: "00".repeat(8), availability_hex: "00".repeat(55), exits: net.exits?.[seq] ?? [], data_hex: tape(net.batches[seq]) }); }
+    if (pathname.startsWith("/light/batch/")) { const seq = Number(pathname.split("/").pop()); return say({ seq: String(seq), handoffs_hex: "", header_hex: "", cert_hex: "00".repeat(12), availability_hex: "00".repeat(55), exits: net.exits?.[seq] ?? [], data_hex: tape(net.batches[seq]) }); }
     if (pathname === "/submit") { const a = JSON.parse(init.body); net.sent.push(a); const r = net.takes(a, net.sent.length); if (r.dies) throw new TypeError("fetch failed"); return r.refuses ? say(r.refuses, 400) : say({ seq: Number(r.seq) }); }
     return say("no such thing here", 404);
   };

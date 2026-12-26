@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A batch header, checked as a light client of SolanaSquared checks one (`solana_squared::batch::light_header`): the hand-offs lead
-//! from the pinned committee to the header's, a quorum of that committee signed the header, and a sample of the batch's data opens
+//! from the pinned committee to the header's, a quorum of that committee signed the header (by its stake, where the pinned entry names stakes), and a sample of the batch's data opens
 //! under the header's 144 bytes. What the batch did is the committee's word.
 
 use dsig_binfield::zoda::verify_zoda_mle;
@@ -144,8 +144,13 @@ impl<'a> Reader<'a> {
             return None;
         }
         let members = (0..n).map(|_| self.take::<32>().copied()).collect::<Option<_>>()?;
+        let stakes = match self.u8()? {
+            0 => vec![],
+            1 => (0..n).map(|_| self.take::<8>().map(|b| u64::from_le_bytes(*b))).collect::<Option<_>>()?,
+            _ => return None,
+        };
         let signatures = (0..k).map(|_| Some((self.u8()? as u32, *self.take::<64>()?))).collect::<Option<_>>()?;
-        Some(Certificate { members, signatures })
+        Some(Certificate { members, stakes, signatures })
     }
 
     fn walk(&mut self) -> Option<Vec<Step>> {
@@ -166,6 +171,8 @@ pub fn leads_to(anchor: &[u8; ANCHOR_BYTES], handoffs: &[u8]) -> Result<Handoff,
 fn write_cert(out: &mut Vec<u8>, c: &Certificate) {
     out.extend([c.members.len() as u8, c.signatures.len() as u8]);
     out.extend(c.members.as_flattened());
+    out.push(!c.stakes.is_empty() as u8);
+    c.stakes.iter().for_each(|s| out.extend(s.to_le_bytes()));
     c.signatures.iter().for_each(|(i, s)| {
         out.push(*i as u8);
         out.extend(s);
@@ -178,7 +185,7 @@ fn plan_of(word_vars: u8) -> Option<TensorZodaPlan> {
 
 impl Package {
     /// `count ‖ (next entry ‖ closing batch ‖ certificate)* ‖ header ‖ certificate ‖ word_vars ‖ published ‖ sample`, a certificate being
-    /// `members ‖ signers ‖ keys ‖ (place ‖ signature)*` with its two counts in a byte each.
+    /// `members ‖ signers ‖ keys ‖ staked ‖ stakes ‖ (place ‖ signature)*` with its two counts in a byte each. `staked` is one where the members vote for stake, and then each has eight bytes of it.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![self.walk.len() as u8];
         for s in &self.walk {

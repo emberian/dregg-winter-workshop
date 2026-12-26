@@ -3406,20 +3406,24 @@ impl Sequencer {
         self.signed(c, seq)
     }
 
-    /// Publish batch `seq` when a quorum has signed its header. Where the members vote for stake, wallets still count them by the roster, so the signatures of that many are
+    /// Publish batch `seq` when a quorum has signed its header. Where the members vote for stake, wallets go by the stakes that the manifest's entry names and not by today's, so a quorum of those is
     /// waited for a while.
     fn signed(&mut self, c: &mut Common, seq: u64) -> Result<Effects, String> {
         let Some(q) = self.behind.get_mut(&seq).filter(|q| q.cert.is_none()) else { return Ok(vec![]) };
-        let quorum = c.com.roster.quorum as usize;
+        let (quorum, stakes) = (c.com.roster.quorum as usize, c.manifest.stakes());
         if !c.com.reached(seq, &q.signatures.keys().copied().collect()) {
             return Ok(vec![]);
         }
         let since = *q.reached_ms.get_or_insert(c.now_ms);
-        if q.signatures.len() < quorum && c.now_ms < since + 2 * c.round_ms {
+        fn sum<'a>(mut of: impl Iterator<Item = &'a u64>) -> Option<u64> {
+            of.try_fold(0u64, |n, s| n.checked_add(*s))
+        }
+        let enough = sum(q.signatures.keys().filter_map(|i| stakes.get(*i as usize))).zip(sum(stakes.iter())).is_some_and(|(s, t)| dsig_solana_wire::finality::quorum(s, t));
+        if !stakes.is_empty() && !enough && c.now_ms < since + 2 * c.round_ms {
             return Ok(vec![]);
         }
         let most = if c.com.weights.is_some() { usize::MAX } else { quorum };
-        let [cert, after_cert] = [0, 1].map(|n| Certificate { members: c.roster.clone(), signatures: q.signatures.iter().take(most).map(|(i, s)| (*i, s[n])).collect() });
+        let [cert, after_cert] = [0, 1].map(|n| Certificate { members: c.roster.clone(), stakes: stakes.clone(), signatures: q.signatures.iter().take(most).map(|(i, s)| (*i, s[n])).collect() });
         // Publish it.
         let operator_sig = self.key.sign(&strip_message(&q.a.header, &q.a.data, &q.a.availability)).to_bytes();
         let strip = Strip {

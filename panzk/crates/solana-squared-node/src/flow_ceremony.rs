@@ -12,6 +12,7 @@ use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::{
     flow_curve::{FlowKeyDeal, FlowSeatSecret},
     flow_handover::ceremony::{Fault, MAX_FRAME, MAX_SEATS, Member, Operator, Plan, Public},
+    operator::{heads_are_a_third, roster_root},
 };
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
@@ -22,7 +23,15 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 fn fault(e: Fault) -> String { format!("flow ceremony {e:?}") }
 fn io(e: std::io::Error) -> String { format!("flow ceremony I/O {e}") }
 
-pub(super) fn validate(n: usize, pool: bool) -> Result<(), String> {
+/// A seat is one of equal parts. Where the members vote for stake, a key is for a network where as many of them as open a sum have more than a third of it.
+pub(super) fn spread(stakes: &[u64]) -> bool {
+    stakes.is_empty() || heads_are_a_third(stakes, FlowKeyDeal::default_supermajority_threshold(stakes.len()))
+}
+
+pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), String> {
+    if !spread(stakes) {
+        return Err("producers with a third of the stake or less would open the sums of private orders: spread the stake".into());
+    }
     if !pool || !(1..=MAX_SEATS).contains(&n) {
         return Err(format!("flow requires a public pool and 1 to {MAX_SEATS} members"));
     }
@@ -128,11 +137,11 @@ impl Action {
             Self::Join { network, relay, attempt, identity, out_dir, previous, pin, quorum, old_share } => {
                 let mut manifest = NetworkManifest::load(network)?;
                 let ids = manifest.member_pubkeys()?;
-                validate(ids.len(), manifest.genesis_pool.is_some())?;
+                validate(ids.len(), &manifest.stakes(), manifest.genesis_pool.is_some())?;
                 manifest.step_chain()?;
                 let handoff = manifest.handoff()?;
                 if handoff.instance != manifest.vault_address()? || handoff.committee_size as usize != ids.len()
-                    || handoff.members_root != super::members_root(&super::HostKeccak256, ids.as_flattened())
+                    || handoff.members_root != roster_root(&ids, &manifest.stakes())
                     || manifest.members.iter().enumerate().any(|(i, m)| m.index as usize != i) {
                     return Err("flow roster differs from the manifest handoff".into());
                 }
@@ -280,7 +289,8 @@ fn broadcast(peers: &mut [TcpStream], messages: &[Vec<u8>]) -> Result<(), String
 /// The two routing bytes only select a socket. Every client checks the actual signer against
 /// its own roster, and the previous Flow signing keys identify the old dealers.
 pub(super) fn relay_once(listener: TcpListener, n: usize, old_dealers: usize) -> Result<(), String> {
-    validate(n, true)?;
+    // It has no manifest, and carries public and encrypted messages alone. Each operator that joins looks at the stakes itself.
+    validate(n, &[], true)?;
     if old_dealers > MAX_SEATS { return Err("invalid old quorum size".into()); }
     listener.set_nonblocking(true).map_err(io)?;
     let deadline = Instant::now() + TIMEOUT;

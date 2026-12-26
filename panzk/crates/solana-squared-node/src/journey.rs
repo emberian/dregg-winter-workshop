@@ -19,7 +19,7 @@ use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::Exit;
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowLadder, FlowPayee, KeeperFillCap};
-use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
+use panzk_zkvm::solana_squared::operator::{Step, certified, follow};
 use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Owned, Spending};
 use panzk_zkvm::solana_squared::shielded_note::flow_order_binding;
@@ -420,12 +420,7 @@ fn wallet_record_json(r: &NoteRecord) -> Value {
 fn verify_light_package(handoff: &Handoff, package: &[u8]) -> Result<Header, String> {
     let mut r = BinReader::new(package);
     let steps = r.u8().ok_or("light package: truncated walk")?;
-    let read_cert = |r: &mut BinReader<'_>| -> Option<Certificate> {
-        let (m, s) = (r.u8()? as usize, r.u8()? as usize);
-        let members = (0..m).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
-        let signatures = (0..s).map(|_| Some((u32::from(r.u8()?), r.fixed::<64>()?))).collect::<Option<Vec<_>>>()?;
-        Some(Certificate { members, signatures })
-    };
+    let read_cert = crate::core::unpacked;
     let mut walk = Vec::with_capacity(steps as usize);
     for _ in 0..steps {
         let next = crate::handover::entry(&r.fixed::<HANDOFF_BYTES>().ok_or("light package: step handoff")?)
@@ -962,6 +957,7 @@ mod tests {
     use dsig_solana_wire::bridge_vault::{BATCH_LEN, BATCH_SEED, VAULT_SEED, VAULT_SPACE, members_root};
     use dsig_solana_wire::samasika::{TIP_BYTES, Tip};
     use panzk_zkvm::solana_squared::batch::publish;
+    use panzk_zkvm::solana_squared::operator::Certificate;
     use panzk_zkvm::solana_squared::step::Ledger;
 
     #[test]
@@ -999,12 +995,14 @@ mod tests {
         let msg = cert_message(&header.digest(&HostKeccak256));
         let cert = Certificate {
             members: pubkeys.clone(),
+            stakes: vec![],
             signatures: (0..3u32).map(|i| (i, keys[i as usize].sign(&msg).to_bytes())).collect(),
         };
         let mut package = vec![0u8]; // 0 walk steps
         package.extend(header.to_bytes());
         package.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
         package.extend(cert.members.as_flattened());
+        package.push(0); // a vote each
         for (i, s) in &cert.signatures {
             package.push(*i as u8);
             package.extend(s);
@@ -1026,6 +1024,7 @@ mod tests {
         let mut witness = minute.to_le_bytes().to_vec();
         witness.extend([4, 3]);
         witness.extend(pubkeys.as_flattened());
+        witness.push(0); // a vote each
         for (i, key) in keys.iter().take(3).enumerate() {
             witness.push(i as u8);
             witness.extend(key.sign(&msg).to_bytes());

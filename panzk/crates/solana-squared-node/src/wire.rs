@@ -596,6 +596,8 @@ pub fn write_op_cert(w: &mut BinWriter, c: &operator::Certificate) {
     for m in &c.members {
         w.fixed(m);
     }
+    w.u32(c.stakes.len() as u32);
+    c.stakes.iter().for_each(|s| w.u64(*s));
     w.u32(c.signatures.len() as u32);
     for (idx, sig) in &c.signatures {
         w.u32(*idx);
@@ -609,12 +611,17 @@ pub fn read_op_cert(r: &mut BinReader<'_>) -> Option<operator::Certificate> {
         return None;
     }
     let members = (0..n_m).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
+    let staked = r.u32()? as usize;
+    if staked != 0 && staked != n_m {
+        return None;
+    }
+    let stakes = (0..staked).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
     let n_s = r.u32()? as usize;
     if n_s > n_m {
         return None;
     }
     let signatures = (0..n_s).map(|_| Some((r.u32()?, r.fixed::<64>()?))).collect::<Option<Vec<_>>>()?;
-    Some(operator::Certificate { members, signatures })
+    Some(operator::Certificate { members, stakes, signatures })
 }
 
 pub fn write_handoff_step(w: &mut BinWriter, s: &operator::Step) {

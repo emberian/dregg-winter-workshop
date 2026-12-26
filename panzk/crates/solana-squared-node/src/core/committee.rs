@@ -1512,6 +1512,7 @@ mod tests {
         let after = After::of(&a.after, every).0;
         let quorum = |m: &[u8]| Certificate {
             members: made.manifest.member_pubkeys().unwrap(),
+            stakes: vec![],
             signatures: members.iter().enumerate().take(node.common.com.roster.quorum as usize).map(|(i, k)| (i as u32, k.sign(m).to_bytes())).collect(),
         };
         let good = Strip {

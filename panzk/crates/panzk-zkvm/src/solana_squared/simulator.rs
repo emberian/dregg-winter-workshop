@@ -497,7 +497,7 @@ impl Seats {
     }
 
     fn certificate(&self, m: &[u8], who: impl Iterator<Item = usize>) -> Certificate {
-        Certificate { members: self.keys.iter().map(addr).collect(), signatures: who.map(|i| (i as u32, self.keys[i].sign(m).to_bytes())).collect() }
+        Certificate { members: self.keys.iter().map(addr).collect(), stakes: vec![], signatures: who.map(|i| (i as u32, self.keys[i].sign(m).to_bytes())).collect() }
     }
 
     fn published(&self, lane: &Lane, ticket: u32) -> Result<Vec<PublishedTicketKey>, BlindError> {
@@ -1333,6 +1333,7 @@ impl<'a> Sim<'a> {
         let mut others = step(next, quorum);
         others.cert = Certificate {
             members: keys.iter().map(addr).collect(),
+            stakes: vec![],
             signatures: (0..quorum).map(|i| (i as u32, keys[i].sign(&next.to_bytes()).to_bytes())).collect(),
         };
         attacks.push(others);

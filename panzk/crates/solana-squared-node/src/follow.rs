@@ -4,7 +4,8 @@
 //! It holds no key and no secret, and no node knows of it. From a server ([`Options::url`]: the network's front, or another follower) it takes the batches one after another
 //! (`GET /light/batch/<n>`), and believes it in nothing:
 //!
-//! * a header is one that the committee's quorum signed, by the hand-overs from the manifest's entry;
+//! * a header is one that the committee's quorum signed, by the hand-overs from the manifest's entry. The hand-overs are believed when they lead to the entry that Solana has: those of the epochs before
+//!   it are shown to do so before any batch is taken by them. Where many producers vote for stake it is more than two thirds of the stake that the manifest names, or Solana has settled that very header;
 //! * the data is what the header commits to, and has the deposits, the exits and the accounts that the header names;
 //! * the ledger that the data makes of the last one ([`Ledger::replay`](panzk_zkvm::solana_squared::step::Ledger::replay)) has the root that the header has;
 //! * and what Solana settled is Solana's to say: the ledger before the vault's next batch has the vault's state, and each of the last batches the digest that the vault keeps.
@@ -186,6 +187,8 @@ struct Source {
     trouble: Option<String>,
     /// How often it gave something that is not the network's: the one that did so least is asked first.
     lied: u64,
+    /// Whether it gave a batch since the ledger here was last seen to be Solana's.
+    gave: bool,
 }
 
 /// What a follower has.
@@ -194,6 +197,8 @@ struct Follower {
     anchor: Handoff,
     /// The hand-overs since the manifest's entry.
     steps: Vec<Step>,
+    /// So many of them lead to an entry that Solana has had. One after those may be another than Solana will take, if members signed two.
+    sure: usize,
     batches: Records,
     marks: Records,
     at: At,
@@ -207,6 +212,8 @@ struct Follower {
     l1: Option<(L1VaultSnapshot, Instant)>,
     l1_trouble: Option<String>,
     sources: Vec<Source>,
+    /// Who is asked first, whatever it gave wrong, since two servers gave batches of two signed histories ([`Self::take`]): each of them in turn, until the ledger here is Solana's.
+    lead: Option<usize>,
     /// What cannot be put right by waiting.
     wrong: Option<String>,
 }
@@ -228,12 +235,12 @@ impl Follower {
         let (batches, marks) = (Records::open(&dir.join("batches")).map_err(disk)?, Records::open(&dir.join("state")).map_err(disk)?);
         let steps = marks.get(STEPS).ok().flatten().and_then(|b| crate::terms::read_steps(&b)).filter(|s| follow(&anchor, s).is_some()).unwrap_or_default();
         let at = At { next: 0, inbox_chain: [0; 32], trail: [0; 32], ledger: m.genesis_ledger()?, held: BTreeMap::new() };
-        let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, lied: 0 }).collect();
+        let sources = urls.iter().map(|u| Source { url: u.trim_end_matches('/').into(), trouble: None, lied: 0, gave: false }).collect();
         // It goes by no step book, so the name of the ledger is the manifest's.
         let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
         let pool = PoolEnv::of(&m)?.map(|p| (p, dsig_solana_wire::claim_run::dg(&named)));
         let notes = marks.get(NOTES).ok().flatten().and_then(|b| Kept::from_bytes(&b)).unwrap_or_default();
-        let mut f = Follower { m, anchor, steps, batches, marks, at, notes, pool, agreed: 0, marked: 0, l1: None, l1_trouble: None, sources, wrong: None };
+        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, agreed: 0, marked: 0, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
         f.reload(u64::MAX)?;
         Ok(f)
     }
@@ -242,6 +249,76 @@ impl Follower {
     fn walk(&self, epoch: u64) -> &[Step] {
         let n = usize::try_from(epoch.saturating_sub(self.anchor.epoch)).unwrap_or(usize::MAX);
         &self.steps[..n.min(self.steps.len())]
+    }
+
+    /// Solana's entry, where the vault has entries: one that settles by proofs may keep the name of a committee alone, and no entry before it.
+    fn entry_there(&self) -> Option<Handoff> {
+        let t = self.l1.as_ref()?.0.roster.to_handoff().ok()?;
+        (self.by_committee() && t.instance == self.anchor.instance && (t == self.anchor || t.epoch > self.anchor.epoch && t.prev_entry != [0; 32])).then_some(t)
+    }
+
+    /// How many of `steps` lead to an entry that Solana has or that its entry names as the one before. An error when they lead elsewhere.
+    fn led(&self, steps: &[Step]) -> Result<usize, String> {
+        let Some(t) = self.entry_there() else { return Ok(0) };
+        let entry = |n: usize| n.checked_sub(1).map_or(Some(&self.anchor), |i| steps.get(i).map(|s| &s.next));
+        let n = usize::try_from(t.epoch - self.anchor.epoch).map_err(|_| "an epoch out of reach")?;
+        let same = match (entry(n), n.checked_sub(1)) {
+            (Some(e), _) => (*e == t).then_some(n),
+            (None, Some(before)) if entry(before).is_some() => entry(before).filter(|e| e.digest(&HostKeccak256) == t.prev_entry).map(|_| before),
+            _ => return Ok(0),
+        };
+        same.ok_or_else(|| format!("hand-overs to another committee than Solana's of epoch {}", t.epoch))
+    }
+
+    /// Hold the hand-overs here against Solana's entry. Those that lead elsewhere are thrown away with every batch that was taken by them: a quorum of the committee before signed two.
+    fn settle_steps(&mut self) -> Result<(), String> {
+        let e = match self.led(&self.steps) {
+            Ok(n) => {
+                self.sure = self.sure.max(n);
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        let from = self.m.shares().start(self.anchor.epoch + self.sure as u64 + 1);
+        self.steps.truncate(self.sure);
+        self.marks.put(STEPS, &crate::terms::write_steps(&self.steps)).map_err(disk)?;
+        self.throw_away(from)?;
+        Err(format!("{e}: they are thrown away, and the batches from {from} on that were given with them"))
+    }
+
+    /// Whether the hand-overs here reach the entry before Solana's, by which every batch of an epoch before is judged.
+    fn lacks_steps(&self) -> bool {
+        self.entry_there().is_some_and(|t| (self.anchor.epoch + self.sure as u64).saturating_add(1) < t.epoch)
+    }
+
+    /// Take the hand-overs `walk`, which a server gave with a late batch, if they lead to Solana's entry.
+    fn learn(&mut self, walk: Vec<Step>) -> Result<Result<(), String>, String> {
+        if follow(&self.anchor, &walk).is_none() {
+            return Ok(Err("hand-overs that no quorum of the committee before signed".into()));
+        }
+        match self.led(&walk) {
+            Ok(n) if n > self.sure => {
+                // Batches that were taken by others of the same epochs go with those.
+                let same = self.steps.iter().zip(&walk).take_while(|(a, b)| a.next == b.next).count();
+                if same < self.steps.len() {
+                    self.throw_away(self.m.shares().start(self.anchor.epoch + same as u64 + 1))?;
+                }
+                self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
+                (self.steps, self.sure) = (walk, n);
+                Ok(Ok(()))
+            }
+            Ok(_) => Ok(Err("hand-overs that do not reach Solana's committee".into())),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// Let go of the batches from `from` on.
+    fn throw_away(&mut self, from: u64) -> Result<(), String> {
+        for seq in from..self.at.next {
+            self.batches.remove(&seq.to_string()).map_err(disk)?;
+        }
+        (self.agreed, self.marked) = (self.agreed.min(from), self.marked.min(from));
+        self.reload(from)
     }
 
     fn kept(&self, seq: u64) -> Option<Batch> {
@@ -273,13 +350,13 @@ impl Follower {
         Ok(())
     }
 
-    /// Whether the vault has other batches than the committee's word goes for: where many producers make them, the stake certifies them on Solana, and only what Solana settled is taken.
+    /// Whether a committee's quorum vouches for the batches, one committee after another. Where many producers make them the stake does, and only what Solana settled is taken.
     fn by_committee(&self) -> bool {
         self.m.producers.is_none()
     }
 
-    /// Whether `b`, which a server gave with the hand-overs `walk`, is the network's next batch.
-    fn check(&self, b: &Batch, walk: &[Step]) -> Result<(), String> {
+    /// Whether `b`, which a server gave with the hand-overs `walk`, is the network's next batch. The hand-overs by which it is: those here, or `walk` where that goes on from them.
+    fn check<'a>(&'a self, b: &Batch, walk: &'a [Step]) -> Result<&'a [Step], String> {
         let h = &b.header;
         if h.instance != self.anchor.instance || h.seq != self.at.next {
             return Err("a batch of another number, or of another vault".into());
@@ -287,50 +364,68 @@ impl Follower {
         if h.epoch != self.m.shares().epoch_of(h.seq) {
             return Err("a batch of another committee's numbers".into());
         }
+        let there = self.l1.as_ref().filter(|(l, _)| l.kept().contains(&h.seq)).map(|(l, _)| l.settled[(h.seq - l.kept().start) as usize]);
+        let mut by = &self.steps[..];
         if self.by_committee() {
-            // Those that are here, or more of them where it brings more.
-            let walk = if walk.len() > self.steps.len() { walk } else { self.walk(h.epoch) };
-            let entry = follow(&self.anchor, walk).ok_or("hand-overs that no quorum of the committee before signed")?;
-            if entry.epoch != h.epoch {
-                return Err("no hand-over to the committee of its number".into());
+            let need = usize::try_from(h.epoch.saturating_sub(self.anchor.epoch)).map_err(|_| "an epoch out of reach")?;
+            if need > self.steps.len() {
+                // Of two that members signed for one epoch the one that is here stays, until Solana has taken one.
+                if walk.len() < need || !self.steps.iter().zip(walk).all(|(a, b)| a.next == b.next) {
+                    return Err("no hand-over to the committee of its number".into());
+                }
+                by = walk;
             }
-            // Members who signed two hand-overs of one epoch are told apart by the one that the vault took.
-            let there = self.l1.as_ref().and_then(|(l, _)| l.roster.to_handoff().ok()).filter(|t| t.epoch == entry.epoch);
-            if there.is_some_and(|t| t != entry) {
-                return Err("Solana has another committee for its number".into());
+            let entry = follow(&self.anchor, &by[..need]).filter(|e| e.epoch == h.epoch).ok_or("hand-overs that no quorum of the committee before signed")?;
+            // Members who signed two hand-overs of one epoch are told apart by the one that the vault took. Of an epoch that is over there nobody goes by hand-overs that do not lead to it.
+            if self.led(by)?.max(self.sure) < need && self.entry_there().is_some_and(|t| h.epoch <= t.epoch) {
+                return Err("hand-overs that do not reach Solana's committee".into());
             }
             if !certified(&entry, &cert_message(&b.digest()), &b.cert) {
                 return Err("no quorum of the committee signed it".into());
             }
+        } else if there != Some(b.digest()) && !certified(&self.anchor, &cert_message(&b.digest()), &b.cert) {
+            return Err("signers with more than two thirds of the stake that the manifest names did not sign it, and Solana does not show that it settled it".into());
         }
         if !b.availability.binds(h, &b.data) {
             return Err("other data than its header commits to".into());
         }
-        if let Some((l1, _)) = self.l1.as_ref().filter(|(l, _)| l.kept().contains(&h.seq))
-            && l1.settled[(h.seq - l1.kept().start) as usize] != b.digest()
-        {
+        if there.is_some_and(|d| d != b.digest()) {
             return Err("Solana settled another batch of this number".into());
         }
-        Ok(())
+        Ok(by)
     }
 
     /// Take a batch that a server gave: what is wrong with it, if anything, and then everything is as it was. An error is this follower's own.
-    fn take(&mut self, b: &Batch, walk: Vec<Step>) -> Result<Result<(), String>, String> {
-        if let Err(e) = self.check(b, &walk) {
-            return Ok(Err(e));
-        }
-        // They are good, or `check` had said so.
-        if self.by_committee() && walk.len() > self.steps.len() {
-            self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
-            self.steps = walk;
-        }
-        let name = b.header.seq.to_string();
+    /// `from`: which server it is.
+    fn take(&mut self, from: usize, b: &Batch, walk: Vec<Step>) -> Result<Result<(), String>, String> {
+        let new = match self.check(b, &walk) {
+            Ok(by) => by.len() > self.steps.len(),
+            Err(e) => return Ok(Err(e)),
+        };
+        let (name, was) = (b.header.seq.to_string(), (self.at.next, self.at.trail, self.at.ledger.commitment()));
         // On the disk first: what is shown here is here after a restart.
         self.batches.put(&name, &b.to_bytes()).map_err(disk)?;
         if let Err(e) = self.at.go_on(b) {
             self.batches.remove(&name).map_err(disk)?;
             self.reload(b.header.seq)?;
+            // Its signers are good, and it goes on from another batch than the last one here. One of the two histories is not Solana's, and whoever gave this one can give the other batches of its own.
+            if (b.header.trail, b.header.prev_state) != (was.1, was.2) && self.agreed < was.0 {
+                let since = self.agreed;
+                self.throw_away(since)?;
+                self.sources.iter_mut().enumerate().filter(|(i, s)| *i != from && s.gave).for_each(|(_, s)| s.lied += 1);
+                self.sources.iter_mut().for_each(|s| s.gave = false);
+                // Which of the two is Solana's nobody knows yet. One server after another is asked first for all of them, so whoever has the true ones gives them all when it is its turn.
+                self.lead = Some(self.lead.map_or(from, |l| (l + 1) % self.sources.len()));
+                return Ok(Err(format!("it goes on from another batch than the one before it here, and both are signed: those from {since} on are asked for again")));
+            }
             return Ok(Err(e));
+        }
+        self.sources[from].gave = true;
+        // Hand-overs are kept with the first batch that is good by them, and not before.
+        if new {
+            self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
+            self.steps = walk;
+            self.sure = self.led(&self.steps)?.max(self.sure);
         }
         Ok(Ok(()))
     }
@@ -344,7 +439,8 @@ impl Follower {
         }
         let here = if n == self.at.next { Some(self.at.ledger.commitment()) } else { self.kept(n).map(|b| b.header.prev_state) };
         if here.is_some_and(|h| h[..] == state[..]) {
-            (self.agreed, self.wrong) = (n, None);
+            (self.agreed, self.wrong, self.lead) = (n, None, None);
+            self.sources.iter_mut().for_each(|s| s.gave = false);
             // A vault that is frozen ends in that state, whatever was certified after it.
             if frozen && self.at.next > n {
                 self.reload(n)?;
@@ -362,10 +458,7 @@ impl Follower {
             return Err(e);
         }
         let from = self.agreed;
-        for seq in from..self.at.next {
-            self.batches.remove(&seq.to_string()).map_err(disk)?;
-        }
-        self.reload(from)?;
+        self.throw_away(from)?;
         Err(format!("the batches from {from} on that were given here do not lead to the state that Solana settled before batch {n}, though the committee signed them: they are thrown away"))
     }
 
@@ -477,12 +570,12 @@ impl Shared {
         }
     }
 
-    /// The servers, those first that gave nothing wrong.
+    /// The servers, those first that gave nothing wrong; before all the one whose turn it is ([`Follower::lead`]).
     fn order(&self) -> Vec<(usize, String)> {
         let f = self.lock();
-        let mut all: Vec<_> = f.sources.iter().enumerate().map(|(i, s)| (s.lied, i, s.url.clone())).collect();
+        let mut all: Vec<_> = f.sources.iter().enumerate().map(|(i, s)| (f.lead != Some(i), s.lied, i, s.url.clone())).collect();
         all.sort();
-        all.into_iter().map(|(_, i, u)| (i, u)).collect()
+        all.into_iter().map(|(_, _, i, u)| (i, u)).collect()
     }
 
     /// Ask for batch `seq` and take it, or `had`, what the server of that place said already: whether it was had. `settled`: Solana has it, so a server that has none lacks something.
@@ -492,7 +585,7 @@ impl Shared {
             let trouble = match said {
                 Ok(Said::Got(v)) => {
                     let taken = match Batch::of_json(&v) {
-                        Ok((b, walk)) => self.lock().take(&b, walk),
+                        Ok((b, walk)) => self.lock().take(i, &b, walk),
                         Err(e) => Ok(Err(e)),
                     };
                     match taken {
@@ -506,7 +599,13 @@ impl Shared {
                             return false;
                         }
                         Ok(Err(e)) => {
-                            self.lock().sources[i].lied += 1;
+                            let mut f = self.lock();
+                            // It begins again from an earlier one, and has not seen yet who gave what is wrong.
+                            if f.at.next != seq {
+                                eprintln!("{url}, batch {seq}: {e}");
+                                return false;
+                            }
+                            f.sources[i].lied += 1;
                             Some(format!("what it gave for batch {seq} is not the network's: {e}"))
                         }
                     }
@@ -519,8 +618,47 @@ impl Shared {
         false
     }
 
+    /// Have the hand-overs that lead to Solana's entry, from the first server that gives them with the last settled batch. `false`: nobody does, and until then no batch of an epoch that is over there is taken.
+    fn steps(&self) -> Result<bool, String> {
+        let last = {
+            let mut f = self.lock();
+            f.settle_steps()?;
+            match f.l1.as_ref().and_then(|(l, _)| l.seq.checked_sub(1)).filter(|_| f.lacks_steps()) {
+                Some(n) => n,
+                None => return Ok(true),
+            }
+        };
+        for (i, url) in self.order() {
+            let trouble = match get(&self.agent, &format!("{url}/light/batch/{last}")) {
+                Ok(Said::Got(v)) => match Batch::of_json(&v).map(|(_, walk)| walk) {
+                    Ok(walk) => {
+                        let mut f = self.lock();
+                        match f.learn(walk)? {
+                            Ok(()) => return Ok(true),
+                            Err(e) => {
+                                f.sources[i].lied += 1;
+                                format!("what it gave for batch {last} is not the network's: {e}")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.lock().sources[i].lied += 1;
+                        format!("what it gave for batch {last} is not the network's: {e}")
+                    }
+                },
+                Ok(Said::None(why)) => format!("it does not give batch {last}, which Solana has settled: {why}"),
+                Err(e) => e,
+            };
+            self.note(i, Some(trouble));
+        }
+        Ok(false)
+    }
+
     /// Go on for as long as there is something new.
     fn catch_up(&self) -> Result<(), String> {
+        if !self.steps()? {
+            return Ok(());
+        }
         let mut told = Instant::now();
         loop {
             let (next, end, head) = {
@@ -711,3 +849,6 @@ pub fn run(o: &Options) -> Result<(), String> {
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests;

@@ -107,14 +107,13 @@ impl Snapshot {
                 Some((i, sig))
             });
         }
-        let mut cert = Certificate { members, signatures: vec![] };
-        let mut counted = std::collections::BTreeSet::new();
+        let mut cert = Certificate { members, stakes: m.stakes(), signatures: vec![] };
         while let Some(answer) = pending.next().await {
             let Some((i, sig)) = answer else { continue };
             let key = cert.members[i];
-            if signed_by(&key, &self.message, &sig) && counted.insert(key) {
+            if signed_by(&key, &self.message, &sig) {
                 cert.signatures.push((i as u32, sig));
-                if counted.len() >= anchor.quorum as usize { break }
+                if certified(&anchor, &self.message, &cert) { break }
             }
         }
         cert.signatures.sort_by_key(|s| s.0);
@@ -124,6 +123,8 @@ impl Snapshot {
         let mut bytes = self.minute.to_le_bytes().to_vec();
         bytes.extend([cert.members.len() as u8, cert.signatures.len() as u8]);
         bytes.extend(cert.members.as_flattened());
+        bytes.push(!cert.stakes.is_empty() as u8);
+        cert.stakes.iter().for_each(|s| bytes.extend(s.to_le_bytes()));
         for (i, sig) in cert.signatures {
             bytes.push(i as u8);
             bytes.extend(sig);

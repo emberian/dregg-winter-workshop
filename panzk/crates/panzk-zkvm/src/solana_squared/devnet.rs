@@ -329,6 +329,7 @@ impl Devnet {
         let m = cert_message(&h.digest(&H));
         Certificate {
             members: self.committee.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+            stakes: vec![],
             signatures: who.iter().map(|&i| (i as u32, self.committee[i].sign(&m).to_bytes())).collect(),
         }
     }

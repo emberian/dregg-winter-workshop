@@ -59,7 +59,7 @@ Stop it at any time. Started again with the same `--dir`, it goes on where it wa
 
 The servers it reads from, in nothing. Each batch has to be
 
-* signed by a quorum of the committee, by the hand-overs from the manifest's committee on;
+* signed by a quorum of the committee, by the hand-overs from the manifest's committee on. Where many producers vote by stake Solana's word for a settled batch stands in its place ([Certificates](consensus.md#certificates));
 * the data that its header commits to, with the deposits, exits and accounts that the header names;
 * a step from the last ledger to the one whose root the header has. The follower makes that ledger itself, account by account;
 * what Solana settled. The vault keeps the state it is in and the digests of its last batches, and the follower compares them.

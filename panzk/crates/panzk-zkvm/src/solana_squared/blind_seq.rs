@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use dsig_realcrypto::mldsa65::{self, CTILDE_BYTES, Signature};
 use dsig_realcrypto::mldsa65_dovetail::KeyData;
-use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::bridge_vault::Handoff;
 use dsig_solana_wire::finality::quorum;
 use dsig_solana_wire::keccak::HostKeccak256;
 use pqtr_core::merkle::{Path, Tree};
@@ -49,7 +49,7 @@ use pqtr_sched::{Access, Commitment, Epoch, ExcludedTicket, Master, PublishedTic
 use super::batch::{Availability, publish};
 use super::evidence::Address;
 use super::flow_curve::LockedContext;
-use super::operator::signed_by;
+use super::operator::{roster_root, signed_by};
 use super::pq_wallet::{Aggregate, record};
 use super::{Digest, digest50};
 
@@ -228,7 +228,12 @@ impl VoteCount {
 impl Committee {
     /// Take the members' registrations, in the roster's order.
     pub fn new(roster: Handoff, members: &[Address], bits: u8, registrations: &[Registration]) -> Result<Self, BlindError> {
-        let mut c = Self::without_keys(roster, members, bits)?;
+        Self::staked(roster, members, &[], bits, registrations)
+    }
+
+    /// The same of a roster whose entry names the stake of each member ([`roster_root`]). What their votes weigh for a number is still for [`Self::weigh`] to say.
+    pub fn staked(roster: Handoff, members: &[Address], stakes: &[u64], bits: u8, registrations: &[Registration]) -> Result<Self, BlindError> {
+        let mut c = Self::bare(roster, members, stakes, bits)?;
         if registrations.len() != members.len() {
             return Err(BlindError::Committee("the roster's numbers"));
         }
@@ -238,15 +243,19 @@ impl Committee {
 
     /// A roster none of whose members has registered.
     pub fn without_keys(roster: Handoff, members: &[Address], bits: u8) -> Result<Self, BlindError> {
+        Self::bare(roster, members, &[], bits)
+    }
+
+    fn bare(roster: Handoff, members: &[Address], stakes: &[u64], bits: u8) -> Result<Self, BlindError> {
         let no = |why| Err(BlindError::Committee(why));
         let (n, f, q) = (roster.committee_size as usize, roster.fault_bound as usize, roster.quorum as usize);
-        if !roster.numbers_sound() || members.len() != n {
+        if !roster.numbers_sound() || members.len() != n || !(stakes.is_empty() || stakes.len() == n) {
             return no("the roster's numbers");
         }
         if members.iter().collect::<BTreeSet<_>>().len() != n {
             return no("a key named twice");
         }
-        if members_root(&HostKeccak256, members.as_flattened()) != roster.members_root {
+        if roster_root(members, stakes) != roster.members_root {
             return no("the members are not the roster's");
         }
         let threshold = q.saturating_sub(f);

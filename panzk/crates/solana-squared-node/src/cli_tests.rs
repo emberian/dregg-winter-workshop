@@ -742,3 +742,11 @@ fn flow_ceremony_over_tcp_installs_one_seat_and_reshares_with_a_dealer_absent() 
         previous = Some(epoch);
     }
 }
+
+/// Seats of the flow key are equal parts. Five of seven producers open a sum, so no key is made, by keygen or by the ceremony, where five of them have a quarter of the stake.
+#[test]
+fn small_producers_get_no_flow_key_that_they_alone_could_open() {
+    for (stakes, spread) in [(&[70, 5, 5, 5, 5, 5, 5][..], false), (&[40, 25, 20, 10, 5], true), (&[30, 25, 25, 20], true), (&[], true)] {
+        assert_eq!((flow_ceremony::spread(stakes), flow_ceremony::validate(stakes.len().max(4), stakes, true).is_ok()), (spread, spread), "{stakes:?}");
+    }
+}

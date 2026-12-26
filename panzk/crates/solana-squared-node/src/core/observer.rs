@@ -747,7 +747,7 @@ mod tests {
         use panzk_zkvm::solana_squared::operator::Certificate;
         use crate::again::After;
         let data = b"what a batch did".to_vec();
-        let cert = Certificate { members: vec![[1; 32], [2; 32]], signatures: vec![(1, [3; 64])] };
+        let cert = Certificate { members: vec![[1; 32], [2; 32]], stakes: vec![], signatures: vec![(1, [3; 64])] };
         let strip = Strip {
             header: Header { seq: 12, ..Header::from_bytes(&[0; HEADER_BYTES]) },
             availability: Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap(),

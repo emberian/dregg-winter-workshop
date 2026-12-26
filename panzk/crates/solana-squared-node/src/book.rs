@@ -991,7 +991,9 @@ impl Seats {
 
     /// The roster of `epoch`, without what comes of the epochs before: what its members register under.
     pub fn roster(&self, env: &Env, epoch: u64) -> Handoff {
-        Handoff { epoch, members_root: members_root(&HostKeccak256, self.members(env, epoch).as_flattened()), ..env.roster }
+        // The first entry's members are as `keygen` made them, and where they vote for stake its root names that beside them.
+        let members_root = if epoch == env.roster.epoch { env.roster.members_root } else { members_root(&HostKeccak256, self.members(env, epoch).as_flattened()) };
+        Handoff { epoch, members_root, ..env.roster }
     }
 
     /// Whether a batch of the epoch `now` takes the gift `g` (Lean `CommitteeSeats.gives`): for the epoch after next, from who has the seat in the one before that, once, and to a key that has no other.

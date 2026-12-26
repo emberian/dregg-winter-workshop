@@ -9,8 +9,10 @@ export type Published = { handoffs_hex: string; header_hex: string; cert_hex: st
 /** What the wallet's module checks: the hand-overs from the committee it pins to the batch's, the header, its certificate and its sample in the light client's form (`light::Package`), and then the published bytes. */
 export function evidence(b: Published): { package: Uint8Array; data: Uint8Array } {
   const cert = new Reader(b.cert_hex), av = new Reader(b.availability_hex), out: Uint8Array[] = [unhex(b.handoffs_hex), unhex(b.header_hex)];
-  const members = cert.u32(), keys = cert.take(32 * members), signers = cert.u32();
-  out.push(Uint8Array.of(members, signers), keys);
+  const members = cert.u32(), keys = cert.take(32 * members), staked = cert.u32(), stakes = cert.take(8 * staked), signers = cert.u32();
+  // A roster that names stakes names one for each member.
+  if (staked && staked !== members) throw new Error("The node's certificate names stakes of others than its members.");
+  out.push(Uint8Array.of(members, signers), keys, Uint8Array.of(staked ? 1 : 0), stakes);
   for (let i = 0; i < signers; i++) out.push(Uint8Array.of(cert.u32()), cert.take(64));
   out.push(av.take(51));
   out.push(av.take(av.u32()));

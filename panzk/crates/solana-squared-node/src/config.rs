@@ -450,7 +450,7 @@ impl NetworkManifest {
 
     pub fn roster_or_qax_root(&self) -> Result<[u8; 32], String> {
         if self.qax_roster_root_hex.trim().is_empty() {
-            Ok(self.handoff()?.members_root)
+            Ok(dsig_solana_wire::bridge_vault::members_root(&dsig_solana_wire::keccak::HostKeccak256, self.member_pubkeys()?.as_flattened()))
         } else {
             decode_hex_exact("qax_roster_root_hex", &self.qax_roster_root_hex)
         }
@@ -543,6 +543,11 @@ impl NetworkManifest {
 
     pub fn bin_profile(&self) -> BinZkProfile {
         profile_named(&self.profile).expect("a manifest with another name does not read")
+    }
+
+    /// The stakes that the first entry names beside its members, where they vote for stake ([`panzk_zkvm::solana_squared::operator::roster_root`]). Empty: a vote each.
+    pub fn stakes(&self) -> Vec<u64> {
+        self.producers.iter().flat_map(|p| &p.list).map(|p| p.stake).collect()
     }
 
     pub fn handoff(&self) -> Result<Handoff, String> {

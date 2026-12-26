@@ -398,7 +398,7 @@ fn roster(keys: &[SigningKey], epoch: u64, prev_entry: [u8; 32], prev_closing_ba
 }
 
 fn certificate(keys: &[SigningKey], m: &[u8], who: &[usize]) -> Certificate {
-    Certificate { members: keys.iter().map(|k| k.verifying_key().to_bytes()).collect(), signatures: who.iter().map(|&i| (i as u32, keys[i].sign(m).to_bytes())).collect() }
+    Certificate { members: keys.iter().map(|k| k.verifying_key().to_bytes()).collect(), stakes: vec![], signatures: who.iter().map(|&i| (i as u32, keys[i].sign(m).to_bytes())).collect() }
 }
 
 /// `p` with its header's sample and certificate made again by `keys`.
@@ -634,6 +634,24 @@ fn a_header_is_taken_with_its_committee_and_its_data() {
     }
     assert!(verify(&a, &[&bytes[..], &[0]].concat()).is_err());
     assert!(err(&|q| q.word_vars = 24).contains("Not a header"));
+}
+
+/// Where the pinned entry names stakes a header is certified by more than two thirds of them. Three of the four members are a quorum by their number, and with 15 of 100 none here.
+#[test]
+fn a_header_is_not_taken_from_many_members_with_little_stake() {
+    let (mut anchor, mut p) = package(8);
+    let (keys, stakes) = (committee(30), vec![85, 5, 5, 5]);
+    p.walk.clear();
+    let members: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+    (anchor.epoch, anchor.members_root) = (2, solana2_wallet::engine::operator::roster_root(&members, &stakes));
+    let by = |stakes: &[u64], who: &[usize]| {
+        let cert = Certificate { stakes: stakes.to_vec(), ..certificate(&keys, &cert_message(&p.header.digest(&H)), who) };
+        verify(&anchor.to_bytes(), &Package { cert, ..p.clone() }.to_bytes())
+    };
+    assert_eq!(by(&stakes, &[0]).unwrap().signers, 1);
+    for (stakes, who) in [(&stakes[..], &[1, 2, 3][..]), (&stakes, &[1, 1, 1]), (&[], &[1, 2, 3]), (&[1; 4], &[1, 2, 3])] {
+        assert!(by(stakes, who).unwrap_err().contains("No quorum"));
+    }
 }
 
 /// A vault that a node shows has settled what the committee certified, all batches up to there, or it is not taken.
@@ -1732,6 +1750,26 @@ fn slab(ticket: u32) -> (Setup, TicketSlab, Vec<GgmTicketMaster>, Value, Value) 
     told["lease"] = lease(&seats, &TicketName { vault: entry.instance, epoch: 3, slab_id: 9, ticket_j: ticket }, &[0], &[0, 1, 2]);
     told["nonce"] = json!(hex(&NONCE));
     (setup, slab, masters, told, pins)
+}
+
+/// Where the seats vote for stake the pinned entry names their stakes. The wallet takes a ticket from a node that says the same ones, and from no other.
+#[test]
+fn a_ticket_of_seats_with_stakes_is_taken_with_their_stakes() {
+    me();
+    let (_, _, _, told, mut pins) = slab(5);
+    let members: Vec<[u8; 32]> = committee(30).iter().map(|k| k.verifying_key().to_bytes()).collect();
+    let entry = Handoff { members_root: solana2_wallet::engine::operator::roster_root(&members, &[30, 25, 25, 20]), ..roster(&committee(30), 3, [0; 32], [0; 32]) };
+    pins["anchor"] = json!(hex(&entry.to_bytes()));
+    let refused = |stakes: Option<Value>| {
+        let mut v = told.clone();
+        (v["holds"], v["token"]) = (json!({ "name": { "transaction": hex(&[0xaa; 70]) } }), Value::Null);
+        stakes.into_iter().for_each(|s| v["lease"]["stakes"] = s);
+        ask1("review", json!({ "request": { "submitSealedEnvelope": v }, "pins": pins })).unwrap()["refused"].clone()
+    };
+    assert_eq!(refused(Some(json!(["30", "25", "25", "20"]))), Value::Null);
+    for other in [None, Some(json!([])), Some(json!(["25", "25", "25", "25"])), Some(json!(["30", "25", "25"]))] {
+        assert!(refused(other.clone()).as_str().is_some_and(|w| w.contains("given to this wallet alone")), "{other:?}");
+    }
 }
 
 /// What a wallet puts in an envelope is read by the seats together, once they give out their keys for its ticket, and is what the ledger's own reader makes of the bytes.

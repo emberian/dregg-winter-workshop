@@ -9,12 +9,12 @@
 //! It is good in the last slot of its batch's window alone. In an earlier one the ledger would open it and not run it.
 
 use dsig_field::keccak::digest50_framed as digest50;
-use dsig_solana_wire::bridge_vault::{Handoff, members_root};
+use dsig_solana_wire::bridge_vault::Handoff;
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_unimodular_clearing::ticket;
 
-use crate::engine::operator::signed_by;
+use crate::engine::operator::{roster_root, signed_by};
 use crate::engine::price::{Prices, sealed_fees};
 use crate::engine::sealed_order::{Lane, Payload, SealedOrder, slot_ticket};
 use crate::engine::slot_encrypt::dirfree::SilentColumn;
@@ -229,6 +229,8 @@ record! {
         pub first: Slab,
         pub handoffs: Bytes,
         pub members: Vec<H32>,
+        /// The stake of each, where the entry of that epoch names them ([`roster_root`]).
+        pub stakes: Option<Vec<Num>>,
         pub signatures: Vec<Hex<64>>,
     }
 }
@@ -277,6 +279,8 @@ record! {
         pub owner: H32,
         pub handoffs: Bytes,
         pub members: Vec<H32>,
+        /// As in [`By::stakes`].
+        pub stakes: Option<Vec<Num>>,
         pub signatures: Vec<Gift>,
     }
 }
@@ -386,6 +390,12 @@ impl Holds {
     }
 }
 
+/// Whether `roster` names `members`, with `stakes` where it names those too.
+fn is_roster(members: &[[u8; 32]], stakes: &Option<Vec<Num>>, roster: &Handoff) -> bool {
+    let stakes: Vec<u64> = stakes.iter().flatten().map(|s| s.0).collect();
+    (stakes.is_empty() || stakes.len() == members.len()) && roster_root(members, &stakes) == roster.members_root
+}
+
 /// What a member signs of its keys of a slab after the first, for the roster of the slab's epoch (`solana-squared-node`, `tickets::SlabKeys`). What closed the epoch before is not known when the keys are made.
 pub fn slab_word(roster: &Handoff, slab: u32, member: u32, tickets: u32, root: &[u8; 32]) -> Digest {
     let named = Handoff { prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*roster };
@@ -408,7 +418,7 @@ impl By {
         slab.slab_id != first.slab_id
             && (slab.seed, slab.tickets, slab.epoch, slab.threshold) == (first.seed, first.tickets, roster.epoch, opens)
             && [slab.roots.len(), members.len(), self.signatures.len()] == [n; 3]
-            && members_root(&HostKeccak256, members.as_flattened()) == roster.members_root
+            && is_roster(&members, &self.stakes, &roster)
             && slab.seats().count() >= opens as usize
             && (0..).zip(&members).zip(&slab.roots).zip(&self.signatures).all(|(((i, m), root), s)| *root == NO_TICKET_KEYS || signed_by(m, &slab_word(&roster, slab.slab_id, i, slab.tickets, root), &s.0))
     }
@@ -440,7 +450,7 @@ impl Envelope {
         let quorum = quorum_of(roster.committee_size as usize, roster.fault_bound as usize).filter(|q| *q == slab.threshold as usize);
         let lease = TicketLease { owner: l.owner.0, signatures: l.signatures.iter().map(|g| (g.member, g.signature.0)).collect() };
         let name = TicketName { vault: roster.instance, epoch: slab.epoch, slab_id: slab.slab_id, ticket_j: self.ticket };
-        let of_the_slab = roster.epoch == slab.epoch && members.len() == roster.committee_size as usize && members_root(&HostKeccak256, members.as_flattened()) == roster.members_root;
+        let of_the_slab = roster.epoch == slab.epoch && members.len() == roster.committee_size as usize && is_roster(&members, &l.stakes, &roster);
         match quorum {
             Some(q) if of_the_slab && lease.holds(&name, &members, q, &signed_by) => Ok((roster.instance, lease)),
             _ => Err(untold.into()),

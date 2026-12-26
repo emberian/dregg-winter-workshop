@@ -437,6 +437,7 @@ fn roster_of(vault: &Pubkey, epoch: u64, members: &[SigningKey], f: u32) -> Hand
 fn sign_all(members: &[SigningKey], who: &[usize], m: &[u8]) -> Certificate {
     Certificate {
         members: members.iter().map(addr).collect(),
+        stakes: vec![],
         signatures: who.iter().map(|&i| (i as u32, members[i].sign(m).to_bytes())).collect(),
     }
 }

@@ -31,6 +31,17 @@ use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
 
+/// The wallet's own light client reads what the light client hands to wallets.
+mod engine {
+    pub use panzk_zkvm::solana_squared::operator;
+}
+#[macro_use]
+#[allow(dead_code, unused_macros)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/json.rs"]
+mod json;
+#[allow(dead_code)]
+#[path = "../../../../dreggference/web/wallet-ext/wallet-wasm/src/light.rs"]
+mod light;
 #[path = "samasika/agent.rs"]
 mod agent;
 #[path = "samasika/private.rs"]
@@ -763,6 +774,10 @@ fn five_producers_make_one_chain() {
     let slots = s.blocks().last().unwrap().slot();
     assert!((won as u64) < slots, "some slots have no winner");
     step(&format!("{won} of {slots} slots were won, by {} producers", makers(&s.blocks()[..blocks])), &s);
+    // What the light client shows passes the wallet's own check, which goes by the stakes that the manifest's entry names.
+    let id = s.ask(PeerId::LightClient(0), RpcRequest::GetDeskState);
+    let package = hex::decode(s.replies[&id].as_ref().unwrap()["light"].as_str().unwrap()).unwrap();
+    light::verify(&s.manifest.handoff().unwrap().to_bytes(), &package).unwrap();
 
     // An order sealed to the round and one that was spoiled, of payers who asked for nothing before, in one batch.
     orders_under_slot_encryption(&mut s, &u);

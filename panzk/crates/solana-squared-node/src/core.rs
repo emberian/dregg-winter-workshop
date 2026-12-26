@@ -417,10 +417,25 @@ pub struct View {
 fn packed(out: &mut Vec<u8>, c: &Certificate) {
     out.extend([c.members.len() as u8, c.signatures.len() as u8]);
     out.extend(c.members.as_flattened());
+    out.push(!c.stakes.is_empty() as u8);
+    c.stakes.iter().for_each(|s| out.extend(s.to_le_bytes()));
     for (i, s) in &c.signatures {
         out.push(*i as u8);
         out.extend(s);
     }
+}
+
+/// Read [`packed`].
+pub(crate) fn unpacked(r: &mut BinReader<'_>) -> Option<Certificate> {
+    let (n, k) = (r.u8()?, r.u8()?);
+    let members = (0..n).map(|_| r.fixed()).collect::<Option<_>>()?;
+    let stakes = match r.u8()? {
+        0 => vec![],
+        1 => (0..n).map(|_| r.u64()).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let signatures = (0..k).map(|_| Some((u32::from(r.u8()?), r.fixed()?))).collect::<Option<_>>()?;
+    Some(Certificate { members, stakes, signatures })
 }
 
 /// The hand-offs as the wallet's light client reads them, at the beginning of its package.
@@ -440,10 +455,7 @@ pub(crate) fn unpacked_walk(b: &[u8]) -> Option<Vec<Step>> {
     let n = r.u8()?;
     let mut step = || {
         let next = crate::handover::entry(&r.fixed::<HANDOFF_BYTES>()?)?;
-        let (closing, members, signatures) = (r.fixed()?, r.u8()?, r.u8()?);
-        let members = (0..members).map(|_| r.fixed()).collect::<Option<_>>()?;
-        let signatures = (0..signatures).map(|_| Some((u32::from(r.u8()?), r.fixed()?))).collect::<Option<_>>()?;
-        Some(Step { next, closing, cert: Certificate { members, signatures } })
+        Some(Step { next, closing: r.fixed()?, cert: unpacked(&mut r)? })
     };
     let steps = (0..n).map(|_| step()).collect::<Option<_>>()?;
     r.is_empty().then_some(steps)
@@ -765,7 +777,7 @@ impl Common {
     fn committee(&self, epoch: u64, state: &DeskState) -> Result<Committee, String> {
         let entry = *self.terms.as_ref().and_then(|t| t.entry(epoch)).ok_or("an epoch whose entry this node lacks")?;
         if epoch == 0 {
-            return Committee::new(entry, &self.env.members, self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
+            return Committee::staked(entry, &self.env.members, &self.manifest.stakes(), self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
         }
         // An entry with another roster than the ledger has for its epoch is not this network's, whoever signed it.
         let mut com = Committee::without_keys(entry, &state.seats.members(&self.env, epoch), self.manifest.ticket_bits).map_err(why)?;
@@ -1359,9 +1371,10 @@ impl Common {
         (h.instance, h.epoch) == (self.env.instance, self.env.shares.epoch_of(h.seq))
     }
 
-    /// Whether a quorum of the committee has signed `message`, which is about the batch with the header `h`. Where the members vote for stake, a node that comes late does not know whose
-    /// stake was how much then: with `heads` as many members as make a quorum by the roster are enough, as wallets count them.
-    fn signed(&self, h: &Header, message: &[u8], cert: &Certificate, heads: bool) -> bool {
+    /// Whether a quorum of the committee has signed `message`, which is about the batch with the header `h`. Where the members vote for stake it is more than two thirds of that, by the table of
+    /// the block before. A node that comes late does not have that block: with `late` it goes by the table that the statement before `h` leaves, and where it has neither the statement
+    /// nor its table by the stakes that the manifest's entry names, as wallets do.
+    fn signed(&self, h: &Header, message: &[u8], cert: &Certificate, late: bool) -> bool {
         if !self.of_vault(h) {
             return false;
         }
@@ -1370,9 +1383,22 @@ impl Common {
             return entry.is_some_and(|e| certified(e, message, cert));
         }
         let who: BTreeSet<u32> = cert.signatures.iter().map(|s| s.0).collect();
+        // The stakes are the entry's, also where this node goes by a table of its own: they are no part of what is signed, and a certificate that says others verifies for no wallet.
         cert.members == self.roster
-            && (self.com.reached(h.seq, &who) || heads && who.len() >= self.com.roster.quorum as usize)
+            && cert.stakes == self.manifest.stakes()
+            && match self.weighed_then(h.seq) {
+                Some(w) => w.was_reached(&who),
+                None => self.com.reached(h.seq, &who) || late && certified(&self.com.roster, message, cert),
+            }
             && cert.signatures.iter().all(|(i, s)| self.roster.get(*i as usize).is_some_and(|k| signed_by(k, message, s)))
+    }
+
+    /// What the members' votes for number `seq` weigh, by the block before it or by the statement that certifies that. `None`: this node has neither, or does not know the table.
+    fn weighed_then(&self, seq: u64) -> Option<Weights> {
+        let k = self.chain.as_ref()?;
+        let block = k.header_before(seq).ok().map(|h| drawn_with(epoch_of(h.summary.global_slot)));
+        let table = block.or_else(|| self.finals.as_ref()?.statement(seq).map(|s| certified_with(&s)))?;
+        k.votes_of(table, &self.roster)
     }
 
     /// The batch is certified, its data opens under its header, the operator served it, and the members have signed the state after it.
@@ -1930,7 +1956,7 @@ impl NodeCore {
         let key = || load_ed25519_signing_key(cfg.secret_key_file.as_ref().ok_or("this role needs secret_key_file")?);
         let roster = manifest.member_pubkeys()?;
         let handoff = manifest.handoff()?;
-        let mut com = Committee::new(handoff, &roster, manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
+        let mut com = Committee::staked(handoff, &roster, &manifest.stakes(), manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
         let slots = slots::load(manifest, &cfg.network_manifest.with_file_name("slot-keys"))?;
         if manifest.producers.is_some() {
             // Nobody is a quorum before L1 has said whose stake it is.
@@ -2971,5 +2997,75 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 exits: exits.clone(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod stake_tests {
+    use super::*;
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use ed25519_dalek::Signer as _;
+    use panzk_zkvm::solana_squared::batch::publish;
+
+    /// Of seven producers one has 70 of 100 and the others 5 each. Five of those are as many signers as the roster's quorum, with a quarter of the stake. No wallet and no node that comes late
+    /// takes their word for a batch or for the state after it.
+    #[test]
+    fn five_small_producers_show_a_wallet_nothing_and_a_late_node_no_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let o = KeygenOptions { producers: vec![70, 5, 5, 5, 5, 5, 5], seats: 20, max_seqs: 2, ..KeygenOptions::new(tmp.path().join("net")) };
+        let made = generate_cluster_configs(&o).unwrap();
+        let m = &made.manifest;
+        let (entry, ledger) = (m.handoff().unwrap(), m.genesis_ledger().unwrap());
+        assert_eq!((entry.committee_size, entry.quorum), (7, 5));
+        // What is dealt a part each is not for such stakes: five of the seven would open it.
+        assert!(m.ticket_slab.is_none() && m.genesis_pool.as_ref().unwrap().flow_epoch_key_hex.is_none());
+
+        let keys: Vec<_> = (0..7).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let sign = |message: &[u8], who: &[u32]| Certificate {
+            members: m.member_pubkeys().unwrap(), stakes: m.stakes(), signatures: who.iter().map(|i| (*i, keys[*i as usize].sign(message).to_bytes())).collect(),
+        };
+        let data = b"a batch that nobody made";
+        let (zoda, coded) = publish(data).unwrap();
+        let header = Header { instance: entry.instance, seq: 40, post_state: ledger.commitment(), zoda, ..Header::from_bytes(&[0; HEADER_BYTES]) };
+        let availability = Availability::open(&header, data, &coded).unwrap();
+        let shown = |who: &[u32]| {
+            let cert = sign(&cert_message(&digest_of(&header)), who);
+            Headed { walk: &[], header: &header, cert: &cert, availability: &availability }.account(&entry, &ledger, None, &panzk_zkvm::solana_squared::step::claims::key_of(&[0xb0; 32])).map(|_| ())
+        };
+        let (small, large) = ([2, 3, 4, 5, 6], [0]);
+        assert!(shown(&small).is_err());
+        shown(&large).unwrap();
+
+        let n = NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), m).unwrap();
+        let after = After { made: [1; 50], records: [2; 50], whole: None };
+        let said = |who: &[u32], late: bool| n.common.signed(&header, &after.message(&header), &sign(&after.message(&header), who), late);
+        assert!(!said(&small, true) && !said(&[1, 1, 1, 1, 1], true) && said(&large, true));
+        // Without a table a node takes nobody's word for a batch of now.
+        assert!(!said(&large, false));
+        // With one it does, but keeps no certificate whose stakes somebody changed on the way: the signatures are good and no wallet would take it.
+        let mut knows = NodeCore::open(&RoleConfig { wal_dir: tmp.path().join("knows"), ..RoleConfig::load(&made.light_client).unwrap() }, m).unwrap();
+        knows.common.com.weigh(0, Weights { total: 100, of: vec![70, 5, 5, 5, 5, 5, 5], before: vec![] });
+        let message = cert_message(&digest_of(&header));
+        let good = sign(&message, &large);
+        assert!(knows.common.signed(&header, &message, &good, false));
+        for stakes in [vec![], vec![1; 7], good.stakes.iter().map(|s| s + 1).collect()] {
+            assert!(!knows.common.signed(&header, &message, &Certificate { stakes, ..good.clone() }, false));
+        }
+
+        // Nor is what they say of L1's accounts shown to a wallet: the certificate of a read is counted the same way.
+        use crate::l1_snapshot::{now, proof};
+        use dsig_solana_wire::bridge_vault::{VAULT_SEED, VAULT_SPACE};
+        let mut vault = vec![0; VAULT_SPACE];
+        vault[..VAULT_SEED.len()].copy_from_slice(VAULT_SEED);
+        let minute = now() / 60;
+        let message = proof::message(&entry, minute, &vault, &vec![], &vec![]).unwrap();
+        let read = |who: &[u32], stakes: &[u64]| {
+            let mut b = [&minute.to_le_bytes()[..], &[7, who.len() as u8], m.member_pubkeys().unwrap().as_flattened(), &[!stakes.is_empty() as u8]].concat();
+            stakes.iter().for_each(|s| b.extend(s.to_le_bytes()));
+            who.iter().for_each(|i| b.extend([&[*i as u8][..], &keys[*i as usize].sign(&message).to_bytes()].concat()));
+            proof::verify(&entry, minute * 60, &vault, &vec![], &vec![], &b).map(|w| w.settled)
+        };
+        assert_eq!(read(&large, &m.stakes()), Ok(0));
+        assert!(read(&small, &m.stakes()).is_err() && read(&small, &[]).is_err());
     }
 }
