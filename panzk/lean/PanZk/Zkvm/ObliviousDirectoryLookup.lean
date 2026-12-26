@@ -21,6 +21,9 @@ The Rust prototypes are `oblivious_naming::{toprf::v4, vpir, living}`; nothing h
      that is clear of both rounding boundaries rounds alike for every view within the radius.
    - `Request.noise_bound`, `Request.honest_rounding`: honest subshares and smudges stay within `Request.radius`,
      so the bit the runtime guard accepts is the bit of the value with the noise taken off.
+   - `Request.unblind_identity`, `Request.lookup_correct`: products modulo `X^256 + 1` commute and associate, so
+     the reader's unblinded value is `⟨H x, k⟩` plus that noise, and a coefficient the guard accepts is the bit of
+     the noiseless function `Request.prf`.
    - `Request.lift_probe_mass_le`: the request proof's one projection lifted to `2^192` passes for at most one
      challenge in `2^128` when a committed coordinate is nonzero modulo `2^64`.
    - `Request.OneMoreGame`, `Request.directoryGame`: the one-more game of the metered service, as definitions.
@@ -497,16 +500,698 @@ theorem concrete_radius :
     2 ^ 43 ≤ 256 * 4 * radius 252 10 ∧ 256 * 4 * radius 252 10 < 2 ^ 44 ∧
     2 ^ 41 ≤ 256 * 4 * radius 3 2 ∧ 256 * 4 * radius 3 2 < 2 ^ 42 := by decide
 
+/-! #### The unblinding identity and the lookup end to end
+
+Products modulo `X^256 + 1` are commutative and associative, so `⟨A r, k⟩ = ⟨r, Aᵀ k⟩`, and what the
+reader holds after taking `⟨r, pk⟩` off the seats' sum is `⟨H x, k⟩` plus the noise bounded above.
+The two laws are proved on the extension of a polynomial to all exponents, where `X^256 = −1`, as
+sums over one period. -/
+
+theorem sumQuorum_zero {α : Type} (l : List α) : sumQuorum l (fun _ => 0) = 0 := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    show (0 : Int) + sumQuorum xs (fun _ => 0) = 0
+    omega
+
+theorem sumQuorum_append {α : Type} (l₁ l₂ : List α) (f : α → Int) :
+    sumQuorum (l₁ ++ l₂) f = sumQuorum l₁ f + sumQuorum l₂ f := by
+  induction l₁ with
+  | nil =>
+    show sumQuorum l₂ f = 0 + sumQuorum l₂ f
+    omega
+  | cons x xs ih =>
+    show f x + sumQuorum (xs ++ l₂) f = f x + sumQuorum xs f + sumQuorum l₂ f
+    omega
+
+theorem sumQuorum_map {α β : Type} (g : α → β) (l : List α) (f : β → Int) :
+    sumQuorum (l.map g) f = sumQuorum l (fun a => f (g a)) := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    show f (g x) + sumQuorum (xs.map g) f = f (g x) + sumQuorum xs (fun a => f (g a))
+    omega
+
+theorem sumQuorum_congr {α : Type} (l : List α) (f g : α → Int) (h : ∀ a ∈ l, f a = g a) :
+    sumQuorum l f = sumQuorum l g := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    have hx := h x List.mem_cons_self
+    have hxs := ih (fun a ha => h a (List.mem_cons_of_mem _ ha))
+    show f x + sumQuorum xs f = g x + sumQuorum xs g
+    omega
+
+theorem sumQuorum_add {α : Type} (l : List α) (f g : α → Int) :
+    sumQuorum l (fun a => f a + g a) = sumQuorum l f + sumQuorum l g := by
+  induction l with
+  | nil =>
+    show (0 : Int) = 0 + 0
+    omega
+  | cons x xs ih =>
+    show f x + g x + sumQuorum xs (fun a => f a + g a) =
+      f x + sumQuorum xs f + (g x + sumQuorum xs g)
+    omega
+
+theorem sumQuorum_neg {α : Type} (l : List α) (f : α → Int) :
+    sumQuorum l (fun a => -f a) = -sumQuorum l f := by
+  induction l with
+  | nil =>
+    show (0 : Int) = -0
+    omega
+  | cons x xs ih =>
+    show -f x + sumQuorum xs (fun a => -f a) = -(f x + sumQuorum xs f)
+    omega
+
+theorem sumQuorum_mul_right {α : Type} (c : Int) (l : List α) (f : α → Int) :
+    sumQuorum l (fun a => f a * c) = sumQuorum l f * c := by
+  induction l with
+  | nil =>
+    show (0 : Int) = 0 * c
+    rw [Int.zero_mul]
+  | cons x xs ih =>
+    show f x * c + sumQuorum xs (fun a => f a * c) = (f x + sumQuorum xs f) * c
+    rw [ih, Int.add_mul]
+
+theorem sumQuorum_swap {α β : Type} (l₁ : List α) (l₂ : List β) (f : α → β → Int) :
+    sumQuorum l₁ (fun a => sumQuorum l₂ (fun b => f a b)) =
+      sumQuorum l₂ (fun b => sumQuorum l₁ (fun a => f a b)) := by
+  induction l₁ with
+  | nil =>
+    show (0 : Int) = sumQuorum l₂ (fun _ => 0)
+    rw [sumQuorum_zero]
+  | cons x xs ih =>
+    show sumQuorum l₂ (fun b => f x b) + sumQuorum xs (fun a => sumQuorum l₂ (fun b => f a b)) =
+      sumQuorum l₂ (fun b => f x b + sumQuorum xs (fun a => f a b))
+    rw [sumQuorum_add l₂ (fun b => f x b) (fun b => sumQuorum xs (fun a => f a b)), ih]
+
+theorem sumQuorum_emod_congr {α : Type} (m : Int) (l : List α) (f g : α → Int)
+    (h : ∀ a ∈ l, f a % m = g a % m) : sumQuorum l f % m = sumQuorum l g % m := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    have hx := h x List.mem_cons_self
+    have hxs := ih (fun a ha => h a (List.mem_cons_of_mem _ ha))
+    show (f x + sumQuorum xs f) % m = (g x + sumQuorum xs g) % m
+    rw [Int.add_emod, hx, hxs, ← Int.add_emod]
+
+/-- `Σ_{j < n} f j`. -/
+def rsum : Nat → (Nat → Int) → Int
+  | 0, _ => 0
+  | n + 1, f => rsum n f + f n
+
+theorem rsum_zero (n : Nat) : rsum n (fun _ => 0) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    show rsum n (fun _ => 0) + 0 = 0
+    omega
+
+theorem rsum_congr (n : Nat) (f g : Nat → Int) (h : ∀ j, j < n → f j = g j) :
+    rsum n f = rsum n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    have hn := h n (Nat.lt_succ_self n)
+    have hlt := ih (fun j hj => h j (Nat.lt_succ_of_lt hj))
+    show rsum n f + f n = rsum n g + g n
+    omega
+
+theorem rsum_add (n : Nat) (f g : Nat → Int) :
+    rsum n (fun j => f j + g j) = rsum n f + rsum n g := by
+  induction n with
+  | zero =>
+    show (0 : Int) = 0 + 0
+    omega
+  | succ n ih =>
+    show rsum n (fun j => f j + g j) + (f n + g n) = rsum n f + f n + (rsum n g + g n)
+    omega
+
+theorem rsum_mul_left (c : Int) (n : Nat) (f : Nat → Int) :
+    rsum n (fun j => c * f j) = c * rsum n f := by
+  induction n with
+  | zero =>
+    show (0 : Int) = c * 0
+    rw [Int.mul_zero]
+  | succ n ih =>
+    show rsum n (fun j => c * f j) + c * f n = c * (rsum n f + f n)
+    rw [ih, Int.mul_add]
+
+theorem rsum_mul_right (c : Int) (n : Nat) (f : Nat → Int) :
+    rsum n (fun j => f j * c) = rsum n f * c := by
+  induction n with
+  | zero =>
+    show (0 : Int) = 0 * c
+    rw [Int.zero_mul]
+  | succ n ih =>
+    show rsum n (fun j => f j * c) + f n * c = (rsum n f + f n) * c
+    rw [ih, Int.add_mul]
+
+theorem rsum_swap (n m : Nat) (f : Nat → Nat → Int) :
+    rsum n (fun i => rsum m (fun j => f i j)) = rsum m (fun j => rsum n (fun i => f i j)) := by
+  induction n with
+  | zero =>
+    show (0 : Int) = rsum m (fun _ => 0)
+    rw [rsum_zero]
+  | succ n ih =>
+    show rsum n (fun i => rsum m (fun j => f i j)) + rsum m (fun j => f n j) =
+      rsum m (fun j => rsum n (fun i => f i j) + f n j)
+    rw [rsum_add m (fun j => rsum n (fun i => f i j)) (fun j => f n j), ih]
+
+/-- Moving the window of a sum by one. -/
+theorem rsum_shift_one (n : Nat) (h : Nat → Int) :
+    rsum n (fun j => h (j + 1)) + h 0 = rsum n h + h n := by
+  induction n with
+  | zero =>
+    show (0 : Int) + h 0 = 0 + h 0
+    omega
+  | succ n ih =>
+    show rsum n (fun j => h (j + 1)) + h (n + 1) + h 0 = rsum n h + h n + h (n + 1)
+    omega
+
+/-- A sum over one period does not depend on where the period starts. -/
+theorem rsum_shift (n : Nat) (h : Nat → Int) :
+    ∀ (l : Nat), (∀ t, t < l → h (t + n) = h t) → rsum n (fun j => h (j + l)) = rsum n h
+  | 0, _ => rfl
+  | l + 1, per => by
+    have ih : rsum n (fun j => h (j + l)) = rsum n h :=
+      rsum_shift n h l (fun t ht => per t (Nat.lt_succ_of_lt ht))
+    have moved : rsum n (fun j => h (j + 1 + l)) + h (0 + l) =
+        rsum n (fun j => h (j + l)) + h (n + l) := rsum_shift_one n (fun j => h (j + l))
+    have e0 : h (0 + l) = h l := congrArg h (Nat.zero_add l)
+    have en : h (n + l) = h l := (congrArg h (Nat.add_comm n l)).trans (per l (Nat.lt_succ_self l))
+    have cg : rsum n (fun j => h (j + (l + 1))) = rsum n (fun j => h (j + 1 + l)) :=
+      rsum_congr n _ _ (fun j _ => congrArg h (by omega : j + (l + 1) = j + 1 + l))
+    omega
+
+/-- A sum read backwards. -/
+theorem rsum_reflect : ∀ (n : Nat) (h : Nat → Int), rsum n (fun j => h (n - 1 - j)) = rsum n h
+  | 0, _ => rfl
+  | n + 1, h => by
+    have ih : rsum n (fun j => h (n - 1 - j + 1)) = rsum n (fun j => h (j + 1)) :=
+      rsum_reflect n (fun j => h (j + 1))
+    have moved := rsum_shift_one n h
+    have cg : rsum n (fun j => h (n + 1 - 1 - j)) = rsum n (fun j => h (n - 1 - j + 1)) :=
+      rsum_congr n _ _ (fun j hj => congrArg h (by omega : n + 1 - 1 - j = n - 1 - j + 1))
+    have e0 : h (n + 1 - 1 - n) = h 0 := congrArg h (by omega : n + 1 - 1 - n = 0)
+    show rsum n (fun j => h (n + 1 - 1 - j)) + h (n + 1 - 1 - n) = rsum n h + h n
+    omega
+
+/-- A sum over `Fin n` as a sum over the naturals below `n`. -/
+theorem sumQuorum_finRange : ∀ (n : Nat) (F : Fin n → Int) (G : Nat → Int),
+    (∀ i : Fin n, G i.val = F i) → sumQuorum (List.finRange n) F = rsum n G
+  | 0, _, _, _ => by simp [sumQuorum, rsum]
+  | n + 1, F, G, h => by
+    have ih := sumQuorum_finRange n (fun i => F i.castSucc) G (fun i => h i.castSucc)
+    have hl : G n = F (Fin.last n) := h (Fin.last n)
+    rw [List.finRange_succ_last, sumQuorum_append, sumQuorum_map, ih]
+    show rsum n G + (F (Fin.last n) + 0) = rsum n G + G n
+    omega
+
+/-- The coefficient of `X^n` for any exponent `n`, with `X^256 = −1`. -/
+def wrap (p : Poly) (n : Nat) : Int :=
+  if n / 256 % 2 = 0 then p ⟨n % 256, Nat.mod_lt n (by decide)⟩
+  else -p ⟨n % 256, Nat.mod_lt n (by decide)⟩
+
+theorem wrap_val (p : Poly) (j : Coeff) : wrap p j.val = p j := by
+  have hj := j.isLt
+  have e : (⟨j.val % 256, Nat.mod_lt j.val (by decide)⟩ : Coeff) = j :=
+    Fin.ext (Nat.mod_eq_of_lt hj)
+  unfold wrap
+  rw [e]
+  split <;> omega
+
+theorem wrap_anti (p : Poly) (n : Nat) : wrap p (n + 256) = -wrap p n := by
+  have e : (⟨(n + 256) % 256, Nat.mod_lt (n + 256) (by decide)⟩ : Coeff) =
+      ⟨n % 256, Nat.mod_lt n (by decide)⟩ :=
+    Fin.ext (by show (n + 256) % 256 = n % 256; omega)
+  unfold wrap
+  rw [e]
+  split <;> split <;> omega
+
+theorem twist_eq_wrap (b : Poly) (j i : Coeff) : twist b j i = wrap b (i.val + 512 - j.val) := by
+  have hj := j.isLt
+  have hi := i.isLt
+  have hv : (i - j).val = (256 - j.val + i.val) % 256 := Fin.val_sub i j
+  have e : (⟨(i.val + 512 - j.val) % 256,
+      Nat.mod_lt (i.val + 512 - j.val) (by decide)⟩ : Coeff) = i - j :=
+    Fin.ext (by show (i.val + 512 - j.val) % 256 = (i - j).val; omega)
+  unfold twist wrap
+  dsimp only
+  rw [e]
+  split <;> split <;> omega
+
+/-- One period of the product of two sequences. Exponents are offset by `512` so that no
+subtraction is cut off at zero. -/
+def convolve (f g : Nat → Int) (n : Nat) : Int := rsum 256 fun j => f j * g (n + 512 - j)
+
+theorem product_eq_convolve (a b : Poly) (i : Coeff) :
+    product a b i = convolve (wrap a) (wrap b) i.val :=
+  sumQuorum_finRange 256 (fun j => a j * twist b j i)
+    (fun j => wrap a j * wrap b (i.val + 512 - j)) (fun j => by
+      show wrap a j.val * wrap b (i.val + 512 - j.val) = a j * twist b j i
+      rw [wrap_val, twist_eq_wrap])
+
+/-- Two sequences with `X^256 = −1` that agree on one period agree everywhere. -/
+theorem anti_determined {F G : Nat → Int} (hF : ∀ n, F (n + 256) = -F n)
+    (hG : ∀ n, G (n + 256) = -G n) (h : ∀ n, n < 256 → F n = G n) :
+    ∀ (k n : Nat), n < 256 * (k + 1) → F n = G n
+  | 0, n, hn => h n (by omega)
+  | k + 1, n, hn => by
+    by_cases hlt : n < 256
+    · exact h n hlt
+    · have ih := anti_determined hF hG h k (n - 256) (by omega)
+      have e : n = n - 256 + 256 := by omega
+      have f1 : F n = -F (n - 256) := (congrArg F e).trans (hF (n - 256))
+      have g1 : G n = -G (n - 256) := (congrArg G e).trans (hG (n - 256))
+      omega
+
+theorem convolve_anti (f : Nat → Int) {g : Nat → Int} (hg : ∀ n, g (n + 256) = -g n)
+    (n : Nat) : convolve f g (n + 256) = -convolve f g n := by
+  have cg : rsum 256 (fun j => f j * g (n + 256 + 512 - j)) =
+      rsum 256 (fun j => -(f j * g (n + 512 - j))) := by
+    apply rsum_congr
+    intro j hj
+    show f j * g (n + 256 + 512 - j) = -(f j * g (n + 512 - j))
+    have e : n + 256 + 512 - j = n + 512 - j + 256 := by omega
+    have g1 : g (n + 256 + 512 - j) = -g (n + 512 - j) :=
+      (congrArg g e).trans (hg (n + 512 - j))
+    rw [g1, Int.mul_neg]
+  have ng : rsum 256 (fun j => -(f j * g (n + 512 - j))) =
+      -rsum 256 (fun j => f j * g (n + 512 - j)) := by
+    have m := rsum_mul_left (-1) 256 (fun j => f j * g (n + 512 - j))
+    have cg2 : rsum 256 (fun j => -(f j * g (n + 512 - j))) =
+        rsum 256 (fun j => -1 * (f j * g (n + 512 - j))) :=
+      rsum_congr 256 _ _ (fun j _ => (Int.neg_one_mul _).symm)
+    rw [cg2, m, Int.neg_one_mul]
+  exact cg.trans ng
+
+theorem wrap_product (a b : Poly) (n : Nat) :
+    wrap (product a b) n = convolve (wrap a) (wrap b) n :=
+  anti_determined (F := wrap (product a b)) (G := convolve (wrap a) (wrap b))
+    (wrap_anti (product a b)) (convolve_anti (wrap a) (g := wrap b) (wrap_anti b))
+    (fun m hm => (wrap_val (product a b) ⟨m, hm⟩).trans (product_eq_convolve a b ⟨m, hm⟩))
+    n n (by omega)
+
+/-- A sequence with `X^256 = −1` has period `512`. -/
+theorem anti_period {g : Nat → Int} (hg : ∀ n, g (n + 256) = -g n) (n : Nat) :
+    g (n + 512) = g n := by
+  have h1 := hg (n + 256)
+  have h2 := hg n
+  have e : g (n + 512) = g (n + 256 + 256) := congrArg g (by omega : n + 512 = n + 256 + 256)
+  omega
+
+theorem convolve_comm {f g : Nat → Int} (hf : ∀ n, f (n + 256) = -f n)
+    (hg : ∀ n, g (n + 256) = -g n) (n : Nat) : convolve f g n = convolve g f n := by
+  -- The summand `f t * g (n + 1024 - t)` has period 256 in `t` while `t ≤ n + 768`.
+  have per : ∀ t, t < n + 257 →
+      f (t + 256) * g (n + 1024 - (t + 256)) = f t * g (n + 1024 - t) := by
+    intro t ht
+    have e : n + 1024 - t = n + 1024 - (t + 256) + 256 := by omega
+    have g1 : g (n + 1024 - t) = -g (n + 1024 - (t + 256)) :=
+      (congrArg g e).trans (hg (n + 1024 - (t + 256)))
+    rw [hf t, g1, Int.neg_mul, Int.mul_neg]
+  have s1 : convolve f g n = rsum 256 (fun t => f t * g (n + 1024 - t)) := by
+    show rsum 256 (fun j => f j * g (n + 512 - j)) = rsum 256 (fun t => f t * g (n + 1024 - t))
+    apply rsum_congr
+    intro j hj
+    show f j * g (n + 512 - j) = f j * g (n + 1024 - j)
+    have e : n + 1024 - j = n + 512 - j + 512 := by omega
+    have g1 : g (n + 1024 - j) = g (n + 512 - j) :=
+      (congrArg g e).trans (anti_period hg (n + 512 - j))
+    rw [g1]
+  have s2 : rsum 256 (fun j => f (j + (n + 257)) * g (n + 1024 - (j + (n + 257)))) =
+      rsum 256 (fun t => f t * g (n + 1024 - t)) :=
+    rsum_shift 256 (fun t => f t * g (n + 1024 - t)) (n + 257) per
+  have s3 : rsum 256 (fun j => g (256 - 1 - j) * f (n + 512 - (256 - 1 - j))) =
+      rsum 256 (fun j => f (j + (n + 257)) * g (n + 1024 - (j + (n + 257)))) := by
+    apply rsum_congr
+    intro j hj
+    show g (256 - 1 - j) * f (n + 512 - (256 - 1 - j)) =
+      f (j + (n + 257)) * g (n + 1024 - (j + (n + 257)))
+    have e1 : n + 512 - (256 - 1 - j) = j + (n + 257) := by omega
+    have e2 : n + 1024 - (j + (n + 257)) = 256 - 1 - j + 512 := by omega
+    have f1 : f (n + 512 - (256 - 1 - j)) = f (j + (n + 257)) := congrArg f e1
+    have g1 : g (n + 1024 - (j + (n + 257))) = g (256 - 1 - j) :=
+      (congrArg g e2).trans (anti_period hg (256 - 1 - j))
+    rw [f1, g1, Int.mul_comm]
+  have s4 : rsum 256 (fun j => g (256 - 1 - j) * f (n + 512 - (256 - 1 - j))) =
+      convolve g f n := rsum_reflect 256 (fun t => g t * f (n + 512 - t))
+  exact s1.trans (s2.symm.trans (s3.symm.trans s4))
+
+theorem convolve_assoc (f : Nat → Int) {g h : Nat → Int} (hg : ∀ n, g (n + 256) = -g n)
+    (hh : ∀ n, h (n + 256) = -h n) (n : Nat) :
+    convolve (convolve f g) h n = convolve f (convolve g h) n := by
+  have window : ∀ l, l < 256 →
+      rsum 256 (fun j => g (j + 512 - l) * h (n + 512 - j)) = convolve g h (n + 512 - l) := by
+    intro l hl
+    have per : ∀ t, t < 512 - l →
+        g (t + 256) * h (n + 1024 - l - (t + 256)) = g t * h (n + 1024 - l - t) := by
+      intro t ht
+      have e : n + 1024 - l - t = n + 1024 - l - (t + 256) + 256 := by omega
+      have h1 : h (n + 1024 - l - t) = -h (n + 1024 - l - (t + 256)) :=
+        (congrArg h e).trans (hh (n + 1024 - l - (t + 256)))
+      rw [hg t, h1, Int.neg_mul, Int.mul_neg]
+    have sh : rsum 256 (fun j => g (j + (512 - l)) * h (n + 1024 - l - (j + (512 - l)))) =
+        rsum 256 (fun t => g t * h (n + 1024 - l - t)) :=
+      rsum_shift 256 (fun t => g t * h (n + 1024 - l - t)) (512 - l) per
+    have lhs : rsum 256 (fun j => g (j + 512 - l) * h (n + 512 - j)) =
+        rsum 256 (fun j => g (j + (512 - l)) * h (n + 1024 - l - (j + (512 - l)))) := by
+      apply rsum_congr
+      intro j hj
+      show g (j + 512 - l) * h (n + 512 - j) =
+        g (j + (512 - l)) * h (n + 1024 - l - (j + (512 - l)))
+      have e1 : j + 512 - l = j + (512 - l) := by omega
+      have e2 : n + 512 - j = n + 1024 - l - (j + (512 - l)) := by omega
+      rw [e1, e2]
+    have rhs : convolve g h (n + 512 - l) = rsum 256 (fun t => g t * h (n + 1024 - l - t)) := by
+      show rsum 256 (fun j => g j * h (n + 512 - l + 512 - j)) =
+        rsum 256 (fun t => g t * h (n + 1024 - l - t))
+      apply rsum_congr
+      intro j hj
+      show g j * h (n + 512 - l + 512 - j) = g j * h (n + 1024 - l - j)
+      have e : n + 512 - l + 512 - j = n + 1024 - l - j := by omega
+      rw [e]
+    exact lhs.trans (sh.trans rhs.symm)
+  have step1 :
+      rsum 256 (fun j => rsum 256 (fun l => f l * g (j + 512 - l)) * h (n + 512 - j)) =
+      rsum 256 (fun j => rsum 256 (fun l => f l * (g (j + 512 - l) * h (n + 512 - j)))) := by
+    apply rsum_congr
+    intro j _
+    show rsum 256 (fun l => f l * g (j + 512 - l)) * h (n + 512 - j) =
+      rsum 256 (fun l => f l * (g (j + 512 - l) * h (n + 512 - j)))
+    have m := rsum_mul_right (h (n + 512 - j)) 256 (fun l => f l * g (j + 512 - l))
+    have cg : rsum 256 (fun l => f l * g (j + 512 - l) * h (n + 512 - j)) =
+        rsum 256 (fun l => f l * (g (j + 512 - l) * h (n + 512 - j))) :=
+      rsum_congr 256 _ _ (fun l _ => Int.mul_assoc _ _ _)
+    exact m.symm.trans cg
+  have step2 :
+      rsum 256 (fun l => rsum 256 (fun j => f l * (g (j + 512 - l) * h (n + 512 - j)))) =
+      rsum 256 (fun l => f l * convolve g h (n + 512 - l)) := by
+    apply rsum_congr
+    intro l hl
+    show rsum 256 (fun j => f l * (g (j + 512 - l) * h (n + 512 - j))) =
+      f l * convolve g h (n + 512 - l)
+    rw [rsum_mul_left (f l) 256 (fun j => g (j + 512 - l) * h (n + 512 - j)), window l hl]
+  show rsum 256 (fun j => rsum 256 (fun l => f l * g (j + 512 - l)) * h (n + 512 - j)) =
+    rsum 256 (fun l => f l * convolve g h (n + 512 - l))
+  exact step1.trans
+    ((rsum_swap 256 256 (fun j l => f l * (g (j + 512 - l) * h (n + 512 - j)))).trans step2)
+
+theorem product_comm (a b : Poly) (i : Coeff) : product a b i = product b a i :=
+  (product_eq_convolve a b i).trans
+    ((convolve_comm (f := wrap a) (g := wrap b) (wrap_anti a) (wrap_anti b) i.val).trans
+      (product_eq_convolve b a i).symm)
+
+theorem product_assoc (a b c : Poly) (i : Coeff) :
+    product (product a b) c i = product a (product b c) i := by
+  have e1 : wrap (product a b) = convolve (wrap a) (wrap b) := funext (wrap_product a b)
+  have e2 : wrap (product b c) = convolve (wrap b) (wrap c) := funext (wrap_product b c)
+  have s1 := product_eq_convolve (product a b) c i
+  have s2 := product_eq_convolve a (product b c) i
+  rw [e1] at s1
+  rw [e2] at s2
+  exact s1.trans
+    ((convolve_assoc (wrap a) (g := wrap b) (h := wrap c) (wrap_anti b) (wrap_anti c) i.val).trans
+      s2.symm)
+
+/-- `(a r) k = r (a k)`: the step from `⟨A r, k⟩` to `⟨r, Aᵀ k⟩`. -/
+theorem product_rotate (a r k : Poly) (i : Coeff) :
+    product (product a r) k i = product r (product a k) i := by
+  have e : product a r = product r a := funext (product_comm a r)
+  rw [e]
+  exact product_assoc r a k i
+
+theorem product_add_left (a a' b : Poly) (i : Coeff) :
+    product (fun j => a j + a' j) b i = product a b i + product a' b i := by
+  show sumQuorum (List.finRange 256) (fun j => (a j + a' j) * twist b j i) =
+    sumQuorum (List.finRange 256) (fun j => a j * twist b j i) +
+      sumQuorum (List.finRange 256) (fun j => a' j * twist b j i)
+  rw [← sumQuorum_add]
+  exact sumQuorum_congr _ _ _ (fun j _ => Int.add_mul _ _ _)
+
+theorem product_add_right (a b b' : Poly) (i : Coeff) :
+    product a (fun j => b j + b' j) i = product a b i + product a b' i := by
+  have h1 := product_comm a (fun j => b j + b' j) i
+  have h2 := product_add_left b b' a i
+  have h3 := product_comm b a i
+  have h4 := product_comm b' a i
+  omega
+
+/-- A sum of polynomials as the left factor. -/
+theorem product_sum_left {α : Type} (T : List α) (g : α → Poly) (b : Poly) (i : Coeff) :
+    product (fun c => sumQuorum T (fun t => g t c)) b i =
+      sumQuorum T (fun t => product (g t) b i) := by
+  show sumQuorum (List.finRange 256) (fun j => sumQuorum T (fun t => g t j) * twist b j i) =
+    sumQuorum T (fun t => sumQuorum (List.finRange 256) (fun j => g t j * twist b j i))
+  rw [sumQuorum_swap T (List.finRange 256) (fun t j => g t j * twist b j i)]
+  exact sumQuorum_congr _ _ _
+    (fun j _ => (sumQuorum_mul_right (twist b j i) T (fun t => g t j)).symm)
+
+/-- A sum of polynomials as the right factor. -/
+theorem product_sum_right {α : Type} (T : List α) (a : Poly) (g : α → Poly) (i : Coeff) :
+    product a (fun c => sumQuorum T (fun t => g t c)) i =
+      sumQuorum T (fun t => product a (g t) i) := by
+  have h1 := product_comm a (fun c => sumQuorum T (fun t => g t c)) i
+  have h2 := product_sum_left T g a i
+  have h3 : sumQuorum T (fun t => product (g t) a i) = sumQuorum T (fun t => product a (g t) i) :=
+    sumQuorum_congr _ _ _ (fun t _ => product_comm (g t) a i)
+  omega
+
+/-- Reducing the left factor modulo `m` does not change the product modulo `m`. -/
+theorem product_emod_left (m : Int) (a a' b : Poly) (h : ∀ j, a j % m = a' j % m) (i : Coeff) :
+    product a b i % m = product a' b i % m := by
+  show sumQuorum (List.finRange 256) (fun j => a j * twist b j i) % m =
+    sumQuorum (List.finRange 256) (fun j => a' j * twist b j i) % m
+  apply sumQuorum_emod_congr
+  intro j _
+  show a j * twist b j i % m = a' j * twist b j i % m
+  rw [Int.mul_emod, h j, ← Int.mul_emod]
+
+theorem product_emod_right (m : Int) (a b b' : Poly) (h : ∀ j, b j % m = b' j % m) (i : Coeff) :
+    product a b i % m = product a b' i % m := by
+  rw [product_comm a b i, product_comm a b' i]
+  exact product_emod_left m b b' a h i
+
+/-- `⟨A r, k⟩ = ⟨r, Aᵀ k⟩`. -/
+theorem inner_apply (A : Mat) (r k : Vec) (c : Coeff) :
+    inner (apply A r) k c =
+      inner r (fun j c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c := by
+  have lhs : ∀ i, product
+      (fun c' => sumQuorum (List.finRange 12) fun j => product (A i j) (r j) c') (k i) c =
+      sumQuorum (List.finRange 12) (fun j => product (r j) (product (A i j) (k i)) c) := by
+    intro i
+    rw [product_sum_left (List.finRange 12) (fun j => product (A i j) (r j)) (k i) c]
+    exact sumQuorum_congr _ _ _ (fun j _ => product_rotate (A i j) (r j) (k i) c)
+  have rhs : ∀ j, product (r j)
+      (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c =
+      sumQuorum (List.finRange 12) (fun i => product (r j) (product (A i j) (k i)) c) := by
+    intro j
+    exact product_sum_right (List.finRange 12) (r j) (fun i => product (A i j) (k i)) c
+  have e1 : sumQuorum (List.finRange 12) (fun i => product
+      (fun c' => sumQuorum (List.finRange 12) fun j => product (A i j) (r j) c') (k i) c) =
+      sumQuorum (List.finRange 12) (fun i =>
+        sumQuorum (List.finRange 12) (fun j => product (r j) (product (A i j) (k i)) c)) :=
+    sumQuorum_congr _ _ _ (fun i _ => lhs i)
+  have e2 : sumQuorum (List.finRange 12) (fun j => product (r j)
+      (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c) =
+      sumQuorum (List.finRange 12) (fun j =>
+        sumQuorum (List.finRange 12) (fun i => product (r j) (product (A i j) (k i)) c)) :=
+    sumQuorum_congr _ _ _ (fun j _ => rhs j)
+  show sumQuorum (List.finRange 12) (fun i => product
+      (fun c' => sumQuorum (List.finRange 12) fun j => product (A i j) (r j) c') (k i) c) =
+    sumQuorum (List.finRange 12) (fun j => product (r j)
+      (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c)
+  exact e1.trans
+    ((sumQuorum_swap (List.finRange 12) (List.finRange 12)
+      (fun i j => product (r j) (product (A i j) (k i)) c)).trans e2.symm)
+
+/-- A sum of vectors as the right factor of an inner product. -/
+theorem inner_sum_right {α : Type} (T : List α) (u : Vec) (g : α → Vec) (c : Coeff) :
+    inner u (fun i c' => sumQuorum T (fun t => g t i c')) c =
+      sumQuorum T (fun t => inner u (g t) c) := by
+  have each : ∀ i, product (u i) (fun c' => sumQuorum T (fun t => g t i c')) c =
+      sumQuorum T (fun t => product (u i) (g t i) c) := by
+    intro i
+    exact product_sum_right T (u i) (fun t => g t i) c
+  have e1 : sumQuorum (List.finRange 12)
+      (fun i => product (u i) (fun c' => sumQuorum T (fun t => g t i c')) c) =
+      sumQuorum (List.finRange 12) (fun i => sumQuorum T (fun t => product (u i) (g t i) c)) :=
+    sumQuorum_congr _ _ _ (fun i _ => each i)
+  show sumQuorum (List.finRange 12)
+      (fun i => product (u i) (fun c' => sumQuorum T (fun t => g t i c')) c) =
+    sumQuorum T (fun t => sumQuorum (List.finRange 12) (fun i => product (u i) (g t i) c))
+  exact e1.trans (sumQuorum_swap (List.finRange 12) T (fun i t => product (u i) (g t i) c))
+
+/-- What the reader computes. For a request that satisfies the request relation and a public key
+that is `Aᵀ k + ek` modulo `2^64`, the seats' noiseless sum `⟨B, k⟩` with `⟨r, pk⟩` taken off is
+`⟨H x, k⟩ + ⟨e, k⟩ − ⟨r, ek⟩` modulo `2^64`. -/
+theorem unblind_identity {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (hw : equations A H B w) (k ek pk : Vec)
+    (hpk : ∀ j c, pk j c % (q : Int) =
+      ((sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c) + ek j c) % (q : Int))
+    (c : Coeff) :
+    (inner B k c - inner w.r pk c) % (q : Int) =
+      (inner (H w.x) k c + inner w.e k c - inner w.r ek c) % (q : Int) := by
+  -- The request and the public key before reduction.
+  have hRequest : inner B k c % (q : Int) =
+      inner (fun i c' => apply A w.r i c' + w.e i c' + H w.x i c') k c % (q : Int) := by
+    show sumQuorum (List.finRange 12) (fun i => product (B i) (k i) c) % (q : Int) =
+      sumQuorum (List.finRange 12) (fun i =>
+        product (fun c' => apply A w.r i c' + w.e i c' + H w.x i c') (k i) c) % (q : Int)
+    apply sumQuorum_emod_congr
+    intro i _
+    show product (B i) (k i) c % (q : Int) =
+      product (fun c' => apply A w.r i c' + w.e i c' + H w.x i c') (k i) c % (q : Int)
+    apply product_emod_left
+    intro j
+    show B i j % (q : Int) = (apply A w.r i j + w.e i j + H w.x i j) % (q : Int)
+    rw [hw i j, Int.emod_emod]
+  have hKey : inner w.r pk c % (q : Int) =
+      inner w.r (fun j c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c %
+        (q : Int) := by
+    show sumQuorum (List.finRange 12) (fun j => product (w.r j) (pk j) c) % (q : Int) =
+      sumQuorum (List.finRange 12) (fun j => product (w.r j) (fun c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c) % (q : Int)
+    apply sumQuorum_emod_congr
+    intro j _
+    show product (w.r j) (pk j) c % (q : Int) = product (w.r j) (fun c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c % (q : Int)
+    exact product_emod_right (q : Int) (w.r j) (pk j) _ (fun c' => hpk j c') c
+  have hSplit : inner (fun i c' => apply A w.r i c' + w.e i c' + H w.x i c') k c =
+      inner (apply A w.r) k c + inner w.e k c + inner (H w.x) k c := by
+    have a1 : sumQuorum (List.finRange 12)
+        (fun i => product (apply A w.r i) (k i) c + product (w.e i) (k i) c) =
+        sumQuorum (List.finRange 12) (fun i => product (apply A w.r i) (k i) c) +
+          sumQuorum (List.finRange 12) (fun i => product (w.e i) (k i) c) :=
+      sumQuorum_add _ _ _
+    have a2 : sumQuorum (List.finRange 12) (fun i =>
+        product (apply A w.r i) (k i) c + product (w.e i) (k i) c + product (H w.x i) (k i) c) =
+        sumQuorum (List.finRange 12)
+          (fun i => product (apply A w.r i) (k i) c + product (w.e i) (k i) c) +
+          sumQuorum (List.finRange 12) (fun i => product (H w.x i) (k i) c) :=
+      sumQuorum_add (List.finRange 12)
+        (fun i => product (apply A w.r i) (k i) c + product (w.e i) (k i) c)
+        (fun i => product (H w.x i) (k i) c)
+    have cg : sumQuorum (List.finRange 12) (fun i =>
+        product (fun c' => apply A w.r i c' + w.e i c' + H w.x i c') (k i) c) =
+        sumQuorum (List.finRange 12) (fun i =>
+          product (apply A w.r i) (k i) c + product (w.e i) (k i) c + product (H w.x i) (k i) c) :=
+      sumQuorum_congr _ _ _ (fun i _ => by
+        show product (fun c' => apply A w.r i c' + w.e i c' + H w.x i c') (k i) c =
+          product (apply A w.r i) (k i) c + product (w.e i) (k i) c + product (H w.x i) (k i) c
+        rw [product_add_left (fun c' => apply A w.r i c' + w.e i c') (H w.x i) (k i) c,
+          product_add_left (apply A w.r i) (w.e i) (k i) c])
+    show sumQuorum (List.finRange 12) (fun i =>
+        product (fun c' => apply A w.r i c' + w.e i c' + H w.x i c') (k i) c) =
+      sumQuorum (List.finRange 12) (fun i => product (apply A w.r i) (k i) c) +
+        sumQuorum (List.finRange 12) (fun i => product (w.e i) (k i) c) +
+        sumQuorum (List.finRange 12) (fun i => product (H w.x i) (k i) c)
+    omega
+  have hPk : inner w.r (fun j c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c =
+      inner w.r (fun j c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c +
+        inner w.r ek c := by
+    have a1 : sumQuorum (List.finRange 12) (fun j =>
+        product (w.r j)
+          (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c +
+          product (w.r j) (ek j) c) =
+        sumQuorum (List.finRange 12) (fun j => product (w.r j)
+          (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c) +
+          sumQuorum (List.finRange 12) (fun j => product (w.r j) (ek j) c) :=
+      sumQuorum_add (List.finRange 12)
+        (fun j => product (w.r j)
+          (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c)
+        (fun j => product (w.r j) (ek j) c)
+    have cg : sumQuorum (List.finRange 12) (fun j => product (w.r j) (fun c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c) =
+        sumQuorum (List.finRange 12) (fun j =>
+          product (w.r j)
+            (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c +
+            product (w.r j) (ek j) c) :=
+      sumQuorum_congr _ _ _ (fun j _ => product_add_right (w.r j)
+        (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') (ek j) c)
+    show sumQuorum (List.finRange 12) (fun j => product (w.r j) (fun c' =>
+        (sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') + ek j c') c) =
+      sumQuorum (List.finRange 12) (fun j => product (w.r j)
+        (fun c' => sumQuorum (List.finRange 12) fun i => product (A i j) (k i) c') c) +
+        sumQuorum (List.finRange 12) (fun j => product (w.r j) (ek j) c)
+    omega
+  have hMove := inner_apply A w.r k c
+  have hq : (q : Int) = ((2 ^ 64 : Nat) : Int) := rfl
+  rw [hq] at hRequest hKey ⊢
+  omega
+
+/-- The sum of the subset keys, and of the errors of their public keys. -/
+def keySum (ss : List Subshare) : Vec := fun i c => sumQuorum ss (fun s => s.key i c)
+
+def errSum (ss : List Subshare) : Vec := fun j c => sumQuorum ss (fun s => s.err j c)
+
+/-- The noise of the subsets is the noise of their sums. -/
+theorem noise_eq {X : Type} (w : Opening X) (ss : List Subshare) (smudges : List Poly)
+    (c : Coeff) :
+    noise w ss smudges c =
+      inner w.e (keySum ss) c - inner w.r (errSum ss) c + (sumQuorum smudges fun p => p c) := by
+  have ke : inner w.e (keySum ss) c = sumQuorum ss (fun s => inner w.e s.key c) :=
+    inner_sum_right ss w.e (fun s => s.key) c
+  have er : inner w.r (errSum ss) c = sumQuorum ss (fun s => inner w.r s.err c) :=
+    inner_sum_right ss w.r (fun s => s.err) c
+  have ng : sumQuorum ss (fun s => -inner w.r s.err c) =
+      -sumQuorum ss (fun s => inner w.r s.err c) :=
+    sumQuorum_neg ss (fun s => inner w.r s.err c)
+  have ad : sumQuorum ss (fun s => inner w.e s.key c + -inner w.r s.err c) =
+      sumQuorum ss (fun s => inner w.e s.key c) + sumQuorum ss (fun s => -inner w.r s.err c) :=
+    sumQuorum_add ss (fun s => inner w.e s.key c) (fun s => -inner w.r s.err c)
+  have cg : sumQuorum ss (fun s => subsetNoise w s c) =
+      sumQuorum ss (fun s => inner w.e s.key c + -inner w.r s.err c) :=
+    sumQuorum_congr _ _ _ (fun s _ =>
+      show inner w.e s.key c - inner w.r s.err c = inner w.e s.key c + -inner w.r s.err c from
+        Int.sub_eq_add_neg)
+  show sumQuorum ss (fun s => subsetNoise w s c) + sumQuorum smudges (fun p => p c) =
+    inner w.e (keySum ss) c - inner w.r (errSum ss) c + sumQuorum smudges (fun p => p c)
+  omega
+
+/-- The noiseless function of key `k`: bit `c` rounds coefficient `c` of `⟨H x, k⟩` modulo `2^64`. -/
+def prf {X : Type} (H : X → Vec) (k : Vec) (x : X) (c : Coeff) : Bool :=
+  roundBit ((inner (H x) k c % (q : Int)).toNat)
+
+/-- The lookup end to end. The reader holds a valid request. The public key is `Aᵀ k + ek` modulo
+`2^64` for the sum `k` of the subset keys and the sum `ek` of their errors. The seats' shares sum
+to `⟨B, k⟩` plus their smudges, and `u` is that sum with `⟨r, pk⟩` taken off, modulo `2^64`. Then
+a coefficient that the runtime guard accepts rounds to the bit of the noiseless function. -/
+theorem lookup_correct {X : Type} {A : Mat} {H : X → Vec} {B : Vec} {w : Opening X}
+    (hw : valid A H B w) (ss : List Subshare) (smudges : List Poly)
+    (hs : ∀ p ∈ smudges, short p (2 ^ 30)) (pk : Vec)
+    (hpk : ∀ j c, pk j c % (q : Int) =
+      ((sumQuorum (List.finRange 12) fun i => product (A i j) (keySum ss i) c) +
+        errSum ss j c) % (q : Int))
+    (c : Coeff) (u : Nat)
+    (hu : (u : Int) =
+      (inner B (keySum ss) c + (sumQuorum smudges fun p => p c) - inner w.r pk c) % (q : Int))
+    (hc : clear u (radius ss.length smudges.length)) :
+    roundBit u = prf H (keySum ss) w.x c := by
+  have ident := unblind_identity hw.2.2 (keySum ss) (errSum ss) pk hpk c
+  have nz := noise_eq w ss smudges c
+  have hr := honest_rounding hw ss smudges hs c u hc
+  have cast := addSignedModQ_q u (-(noise w ss smudges c))
+  have hq : (q : Int) = ((2 ^ 64 : Nat) : Int) := rfl
+  have nn : (0 : Int) ≤ inner (H w.x) (keySum ss) c % ((2 ^ 64 : Nat) : Int) :=
+    Int.emod_nonneg _ (by decide)
+  have tn := Int.toNat_of_nonneg nn
+  have same : addSignedModQ q u (-(noise w ss smudges c)) =
+      (inner (H w.x) (keySum ss) c % (q : Int)).toNat := by
+    rw [hq] at ident hu ⊢
+    omega
+  show roundBit u = roundBit ((inner (H w.x) (keySum ss) c % (q : Int)).toNat)
+  rw [← hr, same]
+
 /-! #### The metered service and the one-more game
 
 Definitions only: no security statement about them is proved in Lean. A lookup hands the reader
 the seats' unrounded shares, not the rounded output, so the reader's view of one lookup is its own
 request together with `⟨B, K⟩ + E` for each seat of the quorum, `K` that seat's part of the key.
 -/
-
-/-- The noiseless function of key `k`: bit `c` rounds coefficient `c` of `⟨H x, k⟩` modulo `2^64`. -/
-def prf {X : Type} (H : X → Vec) (k : Vec) (x : X) (c : Coeff) : Bool :=
-  roundBit ((inner (H x) k c % (q : Int)).toNat)
 
 /-- What one metered lookup hands the reader: its own request and the shares of the quorum's
 seats, unrounded. -/
@@ -1325,11 +2010,11 @@ private theorem vpirProbeMass_qsum (q n : Nat) : ∀ (m : Nat) (g : Fin m → Li
   | 0, _ => vpirProbeMass_zero q n
   | m + 1, g => by
     have ih := vpirProbeMass_qsum q n m (fun x => g x.castSucc)
-    have split := vpirProbeMass_add q n (fun l => qsum m (fun x => g x.castSucc l))
+    have parts := vpirProbeMass_add q n (fun l => qsum m (fun x => g x.castSucc l))
       (g (Fin.last m))
     show vpirProbeMass q n (fun l => qsum m (fun x => g x.castSucc l) + g (Fin.last m) l) =
       qsum m (fun x => vpirProbeMass q n (g x.castSucc)) + vpirProbeMass q n (g (Fin.last m))
-    rw [split, ih]
+    rw [parts, ih]
 
 /-- One if the challenge `l` satisfies the projection equation with `shift` added, else zero. -/
 private def liftHit (M : Nat) (v : List Nat) (shift target : Nat) (l : List Nat) : Nat :=
@@ -1677,3 +2362,46 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.liftHit_zero
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.probe_mass_shift_le
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.lift_probe_mass_le
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_zero
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_append
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_map
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_congr
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_add
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_neg
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_mul_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_swap
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_emod_congr
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_zero
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_congr
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_add
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_mul_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_mul_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_swap
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_shift_one
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_shift
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.rsum_reflect
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.sumQuorum_finRange
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.wrap_val
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.wrap_anti
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.twist_eq_wrap
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_eq_convolve
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.anti_determined
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.convolve_anti
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.wrap_product
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.anti_period
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.convolve_comm
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.convolve_assoc
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_comm
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_assoc
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_rotate
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_add_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_add_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_sum_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_sum_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_emod_left
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.product_emod_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.inner_apply
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.inner_sum_right
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.unblind_identity
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.noise_eq
+  PanZk.Zkvm.ObliviousDirectoryLookup.Request.lookup_correct

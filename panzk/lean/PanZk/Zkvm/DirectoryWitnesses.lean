@@ -137,6 +137,29 @@ theorem openingVerifier_admits :
     @decide_eq_true _ (Classical.propDecidable _) rfl
   simp [admit, h]
 
+/-- The premises of `lookup_correct` are met together. For a committee without subshares and
+without smudges the radius is zero and every coefficient is clear, and the public key and the
+unblinded coefficient are the ones their formulas give. -/
+theorem lookup_premises_met (c : Coeff) :
+    ∃ (pk : Vec) (u : Nat),
+      (∀ j c', pk j c' % (q : Int) =
+        ((sumQuorum (List.finRange 12) fun i => product (A i j) (keySum [] i) c') +
+          errSum [] j c') % (q : Int)) ∧
+      (u : Int) = (inner (sampledRequest A H x r e) (keySum []) c +
+        (sumQuorum ([] : List Poly) fun p => p c) -
+          inner (sampledOpening x r e).r pk c) % (q : Int) ∧
+      clear u (radius ([] : List Subshare).length ([] : List Poly).length) := by
+  have nn : ∀ v : Int, 0 ≤ v % (q : Int) := fun v => Int.emod_nonneg v (by decide)
+  have r0 : radius ([] : List Subshare).length ([] : List Poly).length = 0 := rfl
+  refine ⟨fun j c' => (sumQuorum (List.finRange 12) fun i => product (A i j) (keySum [] i) c') +
+    errSum [] j c', Int.toNat ((inner (sampledRequest A H x r e) (keySum []) c +
+      (sumQuorum ([] : List Poly) fun p => p c) - inner (sampledOpening x r e).r
+        (fun j c' => (sumQuorum (List.finRange 12) fun i => product (A i j) (keySum [] i) c') +
+          errSum [] j c') c) % (q : Int)), fun _ _ => rfl, Int.toNat_of_nonneg (nn _), ?_⟩
+  apply (clear_def _ _).mpr
+  rw [r0]
+  omega
+
 /-- The centres of the two rounding buckets are clear at the radius of the largest committee. -/
 theorem centres_clear : clear 0 (radius 252 10) ∧ clear (2 ^ 63) (radius 252 10) :=
   ⟨(clear_def _ _).mpr (by decide), (clear_def _ _).mpr (by decide)⟩
@@ -159,6 +182,7 @@ one unit of noise there changes the bit. -/
 #assert_std_axioms ternarySample_checked ternarySample_short
 #assert_std_axioms sampledRequest_checked sampledRequest_valid sampledRequest_unique
 #assert_std_axioms openingVerifier_extracts openingVerifier_admits
+#assert_std_axioms lookup_premises_met
 #assert_std_axioms centres_clear centres_decode directory_boundary_refused
 
 end PanZk.Zkvm.ObliviousDirectoryLookup.Request
