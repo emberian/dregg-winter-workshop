@@ -52,9 +52,15 @@ def Visit.rows (book : CfgBook) : Visit → Option (List TextRow)
     | none => return b.body
     | some d => return b.body ++ (if taken then d.right else d.left)
 
-def expand (book : CfgBook) : List Visit → Option (List TextRow)
-  | [] => some []
-  | v :: vs => do return (← v.rows book) ++ (← expand book vs)
+/-- Use the tail-recursive traversal even for long guest loops. -/
+def expand (book : CfgBook) (vs : List Visit) : Option (List TextRow) :=
+  (vs.mapM (Visit.rows book)).map List.flatten
+
+theorem expand_cons (book : CfgBook) (v : Visit) (vs : List Visit) :
+    expand book (v :: vs) = (do return (← v.rows book) ++ (← expand book vs)) := by
+  unfold expand
+  rw [List.mapM_cons]
+  cases v.rows book <;> cases vs.mapM (Visit.rows book) <;> rfl
 
 def checksFetch (t : TextRow) (s : IState) : Bool :=
   s.status == .running && alignedU s.pc && t.pc == s.pc.toBitVec &&

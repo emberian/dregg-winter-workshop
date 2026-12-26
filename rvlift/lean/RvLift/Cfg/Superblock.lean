@@ -162,11 +162,14 @@ def block (b : Superblock) : Build Unit := do
   match b.fork with
   | none => finish s.pc s.xs zero zero zero zero zero
   | some f =>
-    act fun f => {f with taken := f.atW s.taken == 1}
-    let l ← stretch (← inv s.taken) s f.left
-    let r ← stretch s.taken s f.right
+    -- A disabled lane need not have zero input registers. Gate the
+    -- predicate before complementing it relative to the lane enable.
+    let takeRight ← band en s.taken
+    act fun f => {f with taken := f.atW takeRight == 1}
+    let l ← stretch (← inv takeRight) s f.left
+    let r ← stretch takeRight s f.right
     let mut xs := regs
-    for i in [1:32] do xs := xs.set! i (← mux s.taken r.xs[i]! l.xs[i]!)
+    for i in [1:32] do xs := xs.set! i (← mux takeRight r.xs[i]! l.xs[i]!)
     finish (← lit f.joinPc) xs zero zero zero zero zero
 
 end Gate
