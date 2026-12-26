@@ -32,13 +32,17 @@ const _: () = {
 /// scratch tail ([`WprgView::needs_scratch_tail`]).
 pub const FIXED_SCRATCH_VARS: usize = 9;
 /// Weight buckets of a circuit with a scratch tail: one per `(side, shift tag, shift amount)`
-/// (`3 * 8 * 64`).
+/// (`3 * 8 * 64`). Fields ([`LeanShiftOp::Field`]) have none.
 pub const WEIGHT_BUCKETS: usize = 3 * 8 * 64;
 pub const MAX_SHOUT_READS: usize = 64;
 pub const MAX_SHOUT_LOG_T: usize = 8;
 
-/// Canonical shift amount (`< 64`) of the validated term `(tag, arg)`, or `None` when the op maps
-/// every word to zero. `(tag, bucket_amount(tag, arg))` decodes to an op acting identically.
+/// First tag of the fields: the low `n + 1` bits of a word shifted right by `s` are `(0x40 + n, s)`
+/// (Lean `ShiftOp.field`, `ShiftOp.encodeTag`).
+pub const FIELD_TAG: u8 = 0x40;
+
+/// Canonical shift amount (`< 64`) of the validated term `(tag, arg)` with `tag < 8`, or `None` when the
+/// op maps every word to zero. `(tag, bucket_amount(tag, arg))` decodes to an op acting identically.
 #[inline(always)]
 pub const fn bucket_amount(tag: u8, arg: u8) -> Option<u8> {
     match tag {
@@ -51,7 +55,7 @@ pub const fn bucket_amount(tag: u8, arg: u8) -> Option<u8> {
     }
 }
 
-/// Shift operation matching `PanZk.Zkvm.WordCompile.ShiftOp` tags `0..=7`.
+/// Shift operation matching `PanZk.Zkvm.WordCompile.ShiftOp` tags `0..=7` and `0x40..=0x7F`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeanShiftOp {
     Id,
@@ -62,6 +66,8 @@ pub enum LeanShiftOp {
     Rotr64(u8),
     Sll32(u8),
     Srl32(u8),
+    /// `Field(s, n)`, `s, n < 64`: the low `n + 1` bits of the word shifted right arithmetically by `s`.
+    Field(u8, u8),
 }
 
 impl LeanShiftOp {
@@ -76,6 +82,7 @@ impl LeanShiftOp {
             5 => Some(Self::Rotr64(arg)),
             6 => Some(Self::Sll32(arg)),
             7 => Some(Self::Srl32(arg)),
+            FIELD_TAG..=0x7F if arg < 64 => Some(Self::Field(arg, tag - FIELD_TAG)),
             _ => None,
         }
     }
@@ -91,6 +98,7 @@ impl LeanShiftOp {
             Self::Rotr64(s) => (5, s),
             Self::Sll32(s) => (6, s),
             Self::Srl32(s) => (7, s),
+            Self::Field(s, n) => (FIELD_TAG + n, s),
         }
     }
 
@@ -99,6 +107,9 @@ impl LeanShiftOp {
     #[inline]
     pub const fn bucket(self) -> Option<(u8, u8)> {
         let (tag, arg) = self.encode();
+        if let Self::Field(..) = self {
+            return Some((tag, arg));
+        }
         match bucket_amount(tag, arg) {
             Some(amt) => Some((tag, amt)),
             None => None,
@@ -141,6 +152,7 @@ impl LeanShiftOp {
                 let hi = (((x >> 32) as u32) >> s) as u64;
                 lo | (hi << 32)
             }
+            Self::Field(s, n) => ((x as i64) >> s) as u64 & (u64::MAX >> (63 - n)),
         }
     }
 
@@ -175,6 +187,10 @@ impl LeanShiftOp {
                 let s = s as usize;
                 let b = dst_bit & 31;
                 if b + s < 32 { Some((dst_bit & 32) + b + s) } else { None }
+            }
+            Self::Field(s, n) => {
+                let at = dst_bit + s as usize;
+                if dst_bit > n as usize { None } else if at > 63 { Some(63) } else { Some(at) }
             }
         }
     }

@@ -34,7 +34,7 @@ use crate::slbc::{
 };
 use crate::transcript::{KeccakTranscript, KeccakTranscript48, SlabTranscript};
 use crate::wire::*;
-use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
+use crate::wprg::{FIELD_TAG, LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
 
 pub const PROOF_MAGIC: &[u8; 4] = b"SLAB";
 /// Format `3`: the outer zero-check carries a committed mask (its hypercube sum before the
@@ -1110,7 +1110,38 @@ fn shift_bilinear_scratch<L: TierLayout>(
         }
         LeanShiftOp::Sll32(s) => halves(shift_add(&r_j[..5], &rho_j[..5], s).0),
         LeanShiftOp::Srl32(s) => halves(shift_add(&rho_j[..5], &r_j[..5], s).0),
+        LeanShiftOp::Field(s, n) => {
+            // Bit `d <= n` reads bit `d + s` below `reach`, and bit 63 from there on.
+            let (s, n) = (s as usize, n as usize);
+            let reach = 64 - s;
+            let (kept, whole) = field_split(s, n);
+            let eq_r = |d: usize| L::F::read_le(scratch, L::SCR_EQ_R_J + d * L::F::BYTES);
+            let (mut sum, bits) = if whole {
+                (shift_add(rho_j, r_j, s as u8).0, kept..reach)
+            } else {
+                (L::F::ZERO, 0..kept)
+            };
+            for d in bits {
+                sum ^= eq_r(d) * L::F::read_le(scratch, L::SCR_EQ_RHO_J + (d + s) * L::F::BYTES);
+            }
+            if n >= reach {
+                let mut top = L::F::ZERO;
+                for d in reach..=n {
+                    top ^= eq_r(d);
+                }
+                sum ^= top * last();
+            }
+            sum
+        }
     }
+}
+
+/// How the bits of the field `(s, n)` that a shift right by `s` does not fill are summed: how many
+/// there are, and whether as the whole shift less the bits past them (else one by one).
+fn field_split(s: usize, n: usize) -> (usize, bool) {
+    let reach = 64 - s;
+    let kept = (n + 1).min(reach);
+    (kept, reach - kept + 22 < kept)
 }
 
 /// The field products of [`shift_bilinear_scratch`] at most.
@@ -1119,6 +1150,10 @@ fn shift_products(op: LeanShiftOp) -> u64 {
         LeanShiftOp::Id
         | LeanShiftOp::Sll(0 | 64..) | LeanShiftOp::Srl(0 | 63..) | LeanShiftOp::Sar(0 | 63..) | LeanShiftOp::Rotr64(0)
         | LeanShiftOp::Rotr32(0) | LeanShiftOp::Sll32(0 | 32..) | LeanShiftOp::Srl32(0 | 32..) => 5,
+        LeanShiftOp::Field(s, n) => {
+            let (kept, whole) = field_split(s as usize, n as usize);
+            1 + if whole { 64 - s as u64 - kept as u64 + 22 } else { kept as u64 }
+        }
         _ => 22,
     }
 }
@@ -1155,6 +1190,28 @@ impl<F: SlabExt> SmallShiftCache<F> {
             self.len += 1;
         }
         v
+    }
+}
+
+/// The part of the flat weights that the fields ([`LeanShiftOp::Field`]) of a crank's rows make. A field
+/// has no weight bucket: its products go into `ST_W_DATA_ACC`, which [`crank_weight_fold`] adds the folded
+/// buckets to and scales.
+struct FieldWeights<F: SlabExt> {
+    cache: SmallShiftCache<F>,
+    acc: F,
+}
+
+impl<F: SlabExt> FieldWeights<F> {
+    fn new() -> Self {
+        Self { cache: SmallShiftCache::new(), acc: F::ZERO }
+    }
+
+    /// Adds `weight` times the bilinear form of the field `(tag, arg)`.
+    #[inline(never)]
+    fn add<L: TierLayout<F = F>>(&mut self, (tag, arg): (u8, u8), weight: F, state_buf: &[u8], scratch: &[u8]) {
+        let point = |at: usize| core::array::from_fn(|k| F::read_le(state_buf, at + k * F::BYTES));
+        let op = LeanShiftOp::Field(arg, tag - FIELD_TAG);
+        self.acc ^= weight * self.cache.get::<L>(op, &point(L::ST_R_J), &point(L::ST_RHO_J), scratch);
     }
 }
 
@@ -1532,7 +1589,13 @@ fn row_price<L: TierLayout>(vk: &VkView<'_>, i: usize, sparse: bool) -> u64 {
         })
         .sum();
     let term = L::METER.weight_term + if sparse { L::METER.weight_sparse_term } else { 0 };
-    L::METER.weight_row + term * terms as u64
+    // A field pays for its own form and for the side, row and form products of its term.
+    let fields: u64 = (0..3)
+        .flat_map(|side| vk.wprg.side_terms(i, side).chunks_exact(6))
+        .filter(|t| t[4] >= FIELD_TAG)
+        .map(|t| L::METER.fold_product * (3 + shift_products(LeanShiftOp::Field(t[5], t[4] - FIELD_TAG))))
+        .sum();
+    L::METER.weight_row + term * terms as u64 + fields
 }
 
 /// The meter's price of an equality sub-step's start and first unit: a tiled table's first
@@ -2604,6 +2667,10 @@ fn chi_cycle(vk: &VkView<'_>, base: usize) -> bool {
         if a.len() != 66 || a != vk.wprg.side_terms(base + (j + 4) % 5, 1) {
             return false;
         }
+        // A field has no bucket and pays for its own form.
+        if a.chunks_exact(6).any(|t| t[4] >= FIELD_TAG) {
+            return false;
+        }
         let c = vk.wprg.side_terms(base + (j + 1) % 5, 2);
         if c.len() != 72 || c[4] != 0 || &c[6..] != a {
             return false;
@@ -2686,6 +2753,8 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     let mut row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
 
     let tiles = if tiled::<L>(vk) { &small[..] } else { &[][..] };
+    let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
+    let mut fields = FieldWeights::<L::F>::new();
     let counted = units.counted();
     let mut i = row_cursor;
     while i < row_end {
@@ -2712,7 +2781,6 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
             }
         }
         if chi {
-            let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
             if !run {
                 add_chi_cycle(vk, tbl, i, gamma, &[]);
                 i += 5;
@@ -2741,15 +2809,24 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
         for side in 0..3 {
             for t in vk.wprg.side_terms(i, side).chunks_exact(6) {
                 let w = u32::from_le_bytes([t[0], t[1], t[2], t[3]]) as usize;
-                let Some(amt) = bucket_amount(t[4], t[5]) else {
-                    continue;
+                let field = t[4] >= FIELD_TAG;
+                let amt = if field { 0 } else {
+                    let Some(amt) = bucket_amount(t[4], t[5]) else {
+                        continue;
+                    };
+                    amt
                 };
-                let slot = (side * 512 + (t[4] as usize) * 64 + amt as usize) as u16;
                 let eq_w = if sparse {
                     cached_word::<L::F>(small, tbl, rho_w_off, w)
                 } else {
                     L::F::read_le(tbl, rho_w_off + w * L::F::BYTES)
                 };
+                if field {
+                    let weight = (0..side).fold(ei * eq_w, |x, _| x * gamma);
+                    fields.add::<L>((t[4], t[5]), weight, state_buf, small);
+                    continue;
+                }
+                let slot = (side * 512 + (t[4] as usize) * 64 + amt as usize) as u16;
                 let mut k = 0usize;
                 while k < n && keys[k] != slot {
                     k += 1;
@@ -2782,6 +2859,9 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
             }
         }
         i += 1;
+    }
+    if !fields.acc.is_zero() {
+        (L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ fields.acc).write_le(state_buf, L::ST_W_DATA_ACC);
     }
 
     if row_end >= vk.wprg.num_and_rows {
@@ -2913,7 +2993,8 @@ fn crank_wprg_weights<L: TierLayout>(
     let side_coeffs = [L::F::ONE, gamma_word, g2];
     let mut chunk_acc = L::F::ZERO;
 
-    let mut b_keys = [0u16; 12];
+    // A key is the side above the operation's two bytes.
+    let mut b_keys = [0u32; 12];
     let mut b_vals = [L::F::ZERO; 12];
     let mut b_len = 0usize;
 
@@ -2925,7 +3006,7 @@ fn crank_wprg_weights<L: TierLayout>(
             break;
         }
         let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
-        let mut r_keys = [0u16; 12];
+        let mut r_keys = [0u32; 12];
         let mut r_xors = [L::F::ZERO; 12];
         let mut r_len = 0usize;
         for side in 0..3 {
@@ -2936,7 +3017,7 @@ fn crank_wprg_weights<L: TierLayout>(
             for idx in lo..hi {
                 let (w, op) = vk.wprg.term(idx);
                 let eq_w = L::F::read_le(tbl, rho_w_off + w * L::F::BYTES);
-                let bucket_key = ((side as u16) << 4) | op.pack_u16();
+                let bucket_key = ((side as u32) << 16) | op.pack_u16() as u32;
                 let mut found = false;
                 for k in 0..r_len {
                     if r_keys[k] == bucket_key {
@@ -2975,8 +3056,8 @@ fn crank_wprg_weights<L: TierLayout>(
                     b_vals[b_len] = prod;
                     b_len += 1;
                 } else {
-                    let side = ((bucket_key >> 4) & 3) as usize;
-                    let op = LeanShiftOp::decode((bucket_key & 0x0F) as u8, (bucket_key >> 8) as u8).unwrap();
+                    let side = (bucket_key >> 16) as usize;
+                    let op = LeanShiftOp::decode(bucket_key as u8, (bucket_key >> 8) as u8).unwrap();
                     let sc = if side == 0 { prod } else { side_coeffs[side] * prod };
                     chunk_acc ^= sc * cache.get::<L>(op, &r_j, &rho_j, small);
                 }
@@ -2985,8 +3066,8 @@ fn crank_wprg_weights<L: TierLayout>(
     }
     for b in 0..b_len {
         let bk = b_keys[b];
-        let side = ((bk >> 4) & 3) as usize;
-        let op = LeanShiftOp::decode((bk & 0x0F) as u8, (bk >> 8) as u8).unwrap();
+        let side = (bk >> 16) as usize;
+        let op = LeanShiftOp::decode(bk as u8, (bk >> 8) as u8).unwrap();
         let sc = if side == 0 { b_vals[b] } else { side_coeffs[side] * b_vals[b] };
         chunk_acc ^= sc * cache.get::<L>(op, &r_j, &rho_j, small);
     }
@@ -5264,7 +5345,7 @@ fn shift_forms_are_the_sums_over_the_bits() {
         fill_eq_in_scratch(&mut scratch, L::SCR_EQ_R_J, &r);
         fill_eq_in_scratch(&mut scratch, L::SCR_EQ_RHO_J, &rho);
         let mut shifts = 0;
-        for (tag, arg) in (0..=7u8).flat_map(|t| (0..=255u8).map(move |a| (t, a))) {
+        for (tag, arg) in (0..=255u8).flat_map(|t| (0..=255u8).map(move |a| (t, a))) {
             let Some(op) = LeanShiftOp::decode(tag, arg) else { continue };
             let mut want = L::F::ZERO;
             for dst in 0..64 {
@@ -5275,7 +5356,7 @@ fn shift_forms_are_the_sums_over_the_bits() {
             assert_eq!(shift_bilinear_scratch::<L>(op, &r, &rho, &scratch), want, "{op:?}");
             shifts += 1;
         }
-        assert_eq!(shifts, 1 + 7 * 256);
+        assert_eq!(shifts, 1 + 7 * 256 + 64 * 64);
     }
     let word = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1234_5678;
     check::<TierE80>(|i| Ext3(core::array::from_fn(|l| word(8 * i + l as u64))));

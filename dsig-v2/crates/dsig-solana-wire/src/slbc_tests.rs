@@ -109,7 +109,7 @@ mod host {
     use crate::keccak::HostKeccak256;
     use crate::prover::{
         SlbcProveError, encode_slbc_vk_payload, extend_slbc_witness, host_rows, host_rows_hold,
-        prove_slbc_for_sbf, prove_solana_slab_batch,
+        LeanWprgBuilder, prove_slbc_for_sbf, prove_solana_slab_batch,
     };
     use crate::slab::{Crank, DEFAULT_ROW_CHUNK, verify_crank, verify_crank_step};
     use crate::wire::*;
@@ -340,6 +340,78 @@ mod host {
                 let counted = host_verify_counted(&out.vk_payload, &bad, crate::meter::METER.budget);
                 assert!(counted.is_err(), "flip at {at} must be rejected");
             }
+        }
+    }
+
+    /// A flat circuit whose rows read fields of earlier words on every side: row `r` of `rows` makes word
+    /// `8 + r` as `(A & B) ^ C`, where `A` is a field and a rotation, `B` two fields, one of which may read
+    /// past bit 63, and `C` a field and a shift. Every fifth row on, five rows form a chi cycle of eleven
+    /// terms a side, one of them a field, so that the cycle's shared path meets them too.
+    fn field_circuit(rows: usize, seed: u64) -> (Vec<u8>, Vec<u64>) {
+        use LeanShiftOp::*;
+        let mut x = Xs(seed | 1);
+        let mut b = LeanWprgBuilder::new(8);
+        let mut wv: Vec<u64> = (0..8).map(|_| x.u64()).collect();
+        let eval = |wv: &[u64], ts: &[(usize, LeanShiftOp)]| ts.iter().fold(0, |s, &(w, op)| s ^ op.apply(wv[w]));
+        while wv.len() < 8 + rows {
+            let at = wv.len();
+            let field = |x: &mut Xs| {
+                let v = x.u64();
+                (v as usize % at, Field((v >> 20) as u8 & 63, (v >> 40) as u8 & 63))
+            };
+            if at % 10 == 3 && at + 5 <= 8 + rows {
+                let sides: Vec<Vec<(usize, LeanShiftOp)>> = (0..5)
+                    .map(|_| {
+                        let mut ts = vec![field(&mut x)];
+                        ts.extend((0..10).map(|k| (x.u64() as usize % at, Rotr64(if k < 5 { 7 } else { 41 }))));
+                        ts
+                    })
+                    .collect();
+                for j in 0..5 {
+                    let out = b.alloc_word();
+                    let (p, q, r) = (&sides[j], &sides[(j + 1) % 5], &sides[(j + 4) % 5]);
+                    wv.push((!eval(&wv, p) & eval(&wv, q)) ^ eval(&wv, r));
+                    let mut c = vec![(out, Id)];
+                    c.extend_from_slice(r);
+                    b.push_row(u64::MAX, p.clone(), 0, q.clone(), 0, c);
+                }
+            } else {
+                let out = b.alloc_word();
+                let p = vec![field(&mut x), (at - 1, Rotr64(9))];
+                let q = vec![field(&mut x), (at - 1, Field(40, 63))];
+                let mut c = vec![field(&mut x), (at - 2, Srl(3))];
+                wv.push((eval(&wv, &p) & eval(&wv, &q)) ^ eval(&wv, &c));
+                c.push((out, Id));
+                b.push_row(0, p, 0, q, 0, c);
+            }
+        }
+        (b.encode(), wv)
+    }
+
+    /// Fields through both flat paths: in fixed scratch, where shifts are summed by key, and with a
+    /// scratch tail, where the other shifts have buckets and fields none. A proof verifies through fixed and
+    /// counted cranks, and not under a key in which one field is a bit longer.
+    #[test]
+    fn fields_verify_in_fixed_scratch_and_beside_the_buckets() {
+        for (rows, tailed) in [(60usize, false), (600, true), (1100, true)] {
+            let (wprg, wv) = field_circuit(rows, 0xF1E1D + rows as u64);
+            let (payload, _) = crate::prover::encode_vk_payload(&wprg, &[], &[]);
+            let vk = VkView::parse(&payload).expect("parses");
+            assert_eq!(vk.wprg.needs_scratch_tail(), tailed);
+            assert!(vk.wprg.eval_check(&wv));
+            let proved = crate::prover::prove_solana_slab(&payload, &wv, &[(0, wv[0])], &[5; 32]);
+            host_verify(&payload, &proved).expect("fixed cranks verify");
+            for budget in [0, crate::meter::METER.budget, u64::MAX] {
+                host_verify_counted(&payload, &proved, budget).expect("counted cranks verify");
+            }
+            // The last field shorter than a word is one bit longer in the key. The transcript is the proof's
+            // own, so that nothing but the weights can tell.
+            let mut other = wprg.clone();
+            let terms = vk.wprg.terms_base();
+            let at = (0..vk.wprg.total_terms).rev().map(|t| terms + 6 * t + 4).find(|&at| (0x40..0x7F).contains(&other[at]));
+            other[at.expect("a field")] += 1;
+            let (payload, _) = crate::prover::encode_vk_payload(&other, &[], &[]);
+            assert!(host_verify(&payload, &proved).is_err(), "{rows} rows");
         }
     }
 
@@ -833,7 +905,7 @@ mod host {
         assert_eq!(enc(&|c| c.and_rows[0][0] = word(NW)).err(), Some(SlbcError::Malformed));
         // The first AND row's first term (`w2`, `Id`): its tag and amount bytes.
         let tag_at = SlbcHeader::parse(&good).unwrap().and_off + 12 + 4;
-        for (tag, amt) in [(0u8, 1u8), (8, 0), (1, 64), (4, 32), (0xFF, 0)] {
+        for (tag, amt) in [(0u8, 1u8), (8, 0), (1, 64), (4, 32), (0x3F, 0), (0x4F, 63), (0x4F, 64), (0x80, 0), (0xFF, 0)] {
             let mut bad = good.clone();
             bad[tag_at] = tag;
             bad[tag_at + 1] = amt;

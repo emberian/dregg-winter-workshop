@@ -26,7 +26,7 @@
 #[cfg(test)]
 use crate::field::EXT3_BYTES;
 use crate::field::{Ext3, SlabExt};
-use crate::wprg::{LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, WprgView};
+use crate::wprg::{FIELD_TAG, LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, WprgView};
 
 pub const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 pub const SLIR_MAGIC: &[u8; 4] = b"SLIR";
@@ -68,6 +68,8 @@ pub const SLIR_ROW_WORK: usize = 16;
 pub const SLIR_INDEX_TERM_WORK: usize = 64;
 /// Per affine term in the weight phase: a shift bilinear (cached) and one multiplication.
 pub const SLIR_AFFINE_TERM_WORK: usize = 8;
+/// The same of a field ([`LeanShiftOp::Field`]), whose bilinear form takes up to twice the products of a shift.
+pub const SLIR_FIELD_TERM_WORK: usize = 2 * SLIR_AFFINE_TERM_WORK;
 /// Words of one `IntMul` Horner record: `y, pp, c, lo, d, hi` and two unused words, so the
 /// record stride is a power of two and the block's carry automaton has a single state.
 pub const MUL_RECORD_WORDS: usize = 8;
@@ -883,13 +885,15 @@ impl<'a> BlockView<'a> {
             for term in self.side_terms(t, side).chunks_exact(6) {
                 let code = u32::from_le_bytes([term[0], term[1], term[2], term[3]]) as usize;
                 if code < self.n_refs && self.reference(code) == BlockRef::Index {
-                    idx += 1;
+                    idx += SLIR_INDEX_TERM_WORK;
+                } else if term[4] >= FIELD_TAG {
+                    aff += SLIR_FIELD_TERM_WORK;
                 } else {
-                    aff += 1;
+                    aff += SLIR_AFFINE_TERM_WORK;
                 }
             }
         }
-        (SLIR_ROW_WORK + SLIR_INDEX_TERM_WORK * idx, SLIR_ROW_WORK + SLIR_AFFINE_TERM_WORK * aff)
+        (SLIR_ROW_WORK + idx, SLIR_ROW_WORK + aff)
     }
 
     /// The template-row run a crank sub-step starting at `t_cur` takes in `phase` (`0` constants,

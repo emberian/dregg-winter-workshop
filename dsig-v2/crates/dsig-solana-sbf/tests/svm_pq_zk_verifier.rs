@@ -2072,8 +2072,8 @@ fn litesvm_sbfv3_standard128_roundtrip_and_downgrade_rejection() {
 }
 
 /// Single-source Lean 4 **universally quantified (`∀ x : UInt64`)** symbolic 64-bit wire-partition
-/// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 87 words,
-/// 84 `WordAnd` rows, 0 `IntMul` rows; no word is a concrete `x`: it states `∀ x : UInt64` across
+/// `WPRG` v1 circuit (`PanZk.ZkLean.U64RoundtripFutamura.u64ForallSymbolicWordCircuit`, 41 words,
+/// 38 `WordAnd` rows, 0 `IntMul` rows, its byte lanes read as fields (`ShiftOp.field`); no word is a concrete `x`: it states `∀ x : UInt64` across
 /// all `2^64` inputs via Lean 4 `u64ForallSymbolic_implies_u64_roundtrip`).
 const U64_ROUNDTRIP_FORALL_WPROG: &[u8] =
     include_bytes!("../../../../panzk/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog");
@@ -2168,7 +2168,7 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
     let wprg = WprgView::parse(U64_ROUNDTRIP_FORALL_WPROG).expect("Lean WPRG v1 parses");
     assert_eq!(
         (wprg.num_words, wprg.input_words, wprg.output_offset, wprg.output_words, wprg.num_and_rows),
-        (87, 4, 86, 1, 84)
+        (41, 4, 40, 1, 38)
     );
 
     // Solve causal witness for the universally quantified `∀ x : UInt64` symbolic 8-lane partition
@@ -2283,7 +2283,7 @@ fn litesvm_sbfv3_u64_roundtrip_forall_symbolic_standard128() {
         );
 
         println!(
-            "\n=== Solana SBPFv3 ({label}) u64_roundtrip_forall_symbolic.wprog (∀x:UInt64, 84 WordAnd rows, 0 IntMul) ==="
+            "\n=== Solana SBPFv3 ({label}) u64_roundtrip_forall_symbolic.wprog (∀x:UInt64, 38 WordAnd rows, 0 IntMul) ==="
         );
         println!(
             "  prove={prove_ms:.2} ms | proof={} B ({:.2} KiB) | freeze={} CU | cranks={cranks} txs | total_crank_cu={total_crank_cu} CU (max/tx={max_crank_cu} CU) | finalize={} CU",

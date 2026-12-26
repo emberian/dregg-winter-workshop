@@ -119,6 +119,7 @@ impl Times {
     }
 
     /// The factor becomes the sum of the two.
+    #[cfg(any(all(target_arch = "wasm32", target_feature = "simd128"), all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64"))]
     #[inline(always)]
     fn add(&mut self, other: &Self) {
         let of = |t: &mut Self| -> *mut u64 { (&raw mut t.0).cast() };

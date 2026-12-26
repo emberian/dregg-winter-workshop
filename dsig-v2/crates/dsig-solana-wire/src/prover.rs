@@ -1764,8 +1764,8 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
     fill_eq_table_f(r_b, &mut eq_r_b);
     let g2 = gamma_word * gamma_word;
 
-    // Discover occurring shift ops (`<= 512`, typically `<= 30` in Keccak/WPRG circuits).
-    let mut op_slot_map = [u16::MAX; 512];
+    // Discover occurring shift ops by their two-byte tag (typically `<= 30` in Keccak/WPRG circuits).
+    let mut op_slot_map = vec![u16::MAX; 128 * 64];
     let mut ops_list: Vec<LeanShiftOp> = Vec::new();
     // Always reserve slot 0 for `LeanShiftOp::Id` so we accumulate Id words into one dense vector.
     let id_bucket = LeanShiftOp::Id.bucket().unwrap();
@@ -1787,6 +1787,7 @@ fn run_masked_inner_sumcheck_low_ram<P: ProverTier>(
         }
     }
     let num_ops = ops_list.len();
+    let op_slot_map = &op_slot_map[..];
 
     // Build `(F_list, G_list)` pairs of 64-element vectors for rounds `0..6`.
     // Indices `0..num_ops`: WPRG shift ops (index 0 = Id).
