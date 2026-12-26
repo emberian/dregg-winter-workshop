@@ -1756,6 +1756,8 @@ pub(crate) struct Work {
     pub(crate) state: DeskState,
     /// The accounts that went home, as they left.
     gone: Vec<([u8; 32], Held)>,
+    /// Previous images of Solana accounts touched by the current trial, in write order.
+    svm_undo: Vec<([u8; 32], Option<Held>)>,
     /// Names registered, letters left, and pieces minted and moved.
     book: names::Book,
     /// The first signature that was not of what it came with, for whoever is told that the ledger refuses it.
@@ -1838,8 +1840,8 @@ enum Step {
     Trade(Trade),
     /// An order of a hall, with the accounts that it moves.
     Venue(markets::Trade, Vec<Root>),
-    /// The ledger after it, what its sender is told, and which intent it takes back.
-    Moves { w: Box<Work>, told: Value, back: Option<usize> },
+    /// Already committed to the draft after the last check. What its sender is told, and which intent it takes back.
+    Moves { told: Value, back: Option<usize> },
 }
 
 struct Trade {
@@ -1907,6 +1909,71 @@ pub(crate) fn dec(n: u64) -> Value {
 }
 
 impl Work {
+    /// A Solana message can replace, create or remove an image, even several times in one trial.
+    fn update_svm(&mut self, key: [u8; 32], image: Option<Held>) {
+        let old = match image {
+            Some(h) => self.state.svm.insert(key, h),
+            None => self.state.svm.remove(&key),
+        };
+        self.svm_undo.push((key, old));
+    }
+
+    /// Keep the side effects of a successful append. Account images have a write log and
+    /// the note records, proofs and departures only grow at their ends. Keep a snapshot
+    /// of the remaining desk state, which also shares the persistent ledger and note roots.
+    fn with_state<R, E>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, E>) -> Result<R, E> {
+        let (svm, records) = (std::mem::take(&mut self.state.svm), std::mem::take(&mut self.state.records));
+        let mut state = self.state.clone();
+        let (pool, markets) = (records.pool.len(), records.markets.len());
+        (self.state.svm, self.state.records) = (svm, records);
+        let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
+        let (proofs, gone) = (self.proofs.len(), self.gone.len());
+        let result = f(self);
+        if result.is_err() {
+            for (key, old) in self.svm_undo.drain(..).rev() {
+                match old {
+                    Some(h) => { self.state.svm.insert(key, h); }
+                    None => { self.state.svm.remove(&key); }
+                }
+            }
+            self.state.records.pool.truncate(pool);
+            self.state.records.markets.truncate(markets);
+            (state.svm, state.records) = (std::mem::take(&mut self.state.svm), std::mem::take(&mut self.state.records));
+            (self.state, self.history, self.book, self.unsigned) = (state, history, book, unsigned);
+            self.proofs.truncate(proofs);
+            self.gone.truncate(gone);
+        } else {
+            self.svm_undo.clear();
+        }
+        result
+    }
+
+    /// Append in place under the batch's checkpoint. Swap the batch back into Work
+    /// while the action runs so even a partial write is covered by the checkpoint.
+    fn try_append<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, String>) -> Result<R, String> {
+        let mut batch = Batch::new(*self.batch.instance(), self.batch.ledger());
+        std::mem::swap(&mut self.batch, &mut batch);
+        let mut output = None;
+        let result = batch.try_append(|prefix| {
+            std::mem::swap(prefix, &mut self.batch);
+            let result = self.with_state(f);
+            std::mem::swap(prefix, &mut self.batch);
+            result.map(|value| output = Some(value))
+        });
+        self.batch = batch;
+        result.map(|()| output.expect("a successful append returned a value"))
+    }
+
+    /// Run an action on its own tape. Even success discards the changes to the desk.
+    fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
+        let batch = std::mem::replace(&mut self.batch, alone);
+        let (proofs, gone, unsigned) = (std::mem::take(&mut self.proofs), std::mem::take(&mut self.gone), self.unsigned.take());
+        let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
+        (self.batch, self.proofs, self.gone, self.unsigned) = (batch, proofs, gone, unsigned);
+        result
+    }
+
     pub(crate) fn slot(&self) -> u64 {
         self.batch.ledger().slot
     }
@@ -1970,8 +2037,8 @@ impl Work {
         self.proofs.push(proof);
         for a in did.after {
             match did.marks.get(&a.pubkey) {
-                Some(mark) => drop(self.state.svm.insert(a.pubkey, Held { owner: a.owner, data: a.data, mark: *mark })),
-                None if a.owner == SYSTEM_PROGRAM_ID && a.data.is_empty() => drop(self.state.svm.remove(&a.pubkey)),
+                Some(mark) => self.update_svm(a.pubkey, Some(Held { owner: a.owner, data: a.data, mark: *mark })),
+                None if a.owner == SYSTEM_PROGRAM_ID && a.data.is_empty() => self.update_svm(a.pubkey, None),
                 None => return Err("an account with data that did not come down".into()),
             }
         }
@@ -2005,13 +2072,10 @@ impl Work {
                 }
                 let paid = Some((address_of(&to), d.amount));
                 let run = |env: &Env, w: &mut Work| w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, t));
-                match tried(env, self, run) {
-                    Ok((next, ())) => *self = next,
-                    Err(e) => {
-                        let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
-                        self.batch.bounce(to, d.amount, back, d.what).map_err(why)?;
-                        self.proofs.push(Proof::Stuck(Box::new(p)));
-                    }
+                if let Err(e) = tried(env, self, run) {
+                    let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
+                    self.batch.bounce(to, d.amount, back, d.what).map_err(why)?;
+                    self.proofs.push(Proof::Stuck(Box::new(p)));
                 }
             }
             ACCOUNT => {
@@ -2665,18 +2729,19 @@ impl Work {
     }
 
     /// Whether one proof takes this batch, with what it leaves of its names at its end.
-    fn fits(&self, env: &Env) -> Result<(), String> {
+    fn fits(&mut self, env: &Env) -> Result<(), String> {
         env.checked(|| {
             if self.book.is_empty() {
                 return env.has_room(&self.batch, vec![]);
             }
-            let mut batch = self.batch.clone();
             let doors = self.state.doors_digest(env);
-            self.book.preview_seal(&self.state.names, &self.state.studio, &doors, &mut batch, self.state.seq)?;
-            if env.room.is_none() {
-                return Ok(());
-            }
-            env.has_room(&batch, self.book.published())
+            // A preview always rolls back, including when the sealed batch fits.
+            self.batch.try_append(|batch| {
+                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, &doors, batch, self.state.seq);
+                Err(sealed.and_then(|()| {
+                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published()) }
+                }))
+            }).unwrap_err()
         })
     }
 
@@ -3186,7 +3251,7 @@ impl Draft {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
         let inbox = state.ledger.inbox;
-        let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), unsigned: None };
+        let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, slot);
         for (index, e) in (inbox..).zip(entries) {
@@ -3195,11 +3260,8 @@ impl Draft {
         // What the venues do by themselves is tried as an action is. One that cannot be shown stops no batch of the ledger: the deposits of the hall go back when its batch is dead.
         let mut goes_on = false;
         if env.markets.is_some() && !env.claimless {
-            let mut then = w.clone();
-            if then.resolve(env).is_ok_and(|n| n != 0)
-                && let Ok((next, _)) = tried(env, &w, |env, w| w.resolve(env))
-            {
-                (w, goes_on) = (next, true);
+            if w.isolated(|then| then.resolve(env)).is_ok_and(|n| n != 0) {
+                goes_on = tried(env, &mut w, |env, w| w.resolve(env)).is_ok();
             }
             goes_on |= env.markets.as_ref().zip(w.state.markets.as_ref()).is_some_and(|(e, m)| m.waits(e, w.slot()));
         }
@@ -3325,8 +3387,10 @@ impl Draft {
             return Err(format!("{NO_ROOM} for its bytes: send it for the next"));
         }
         let step = self.read(env, &item)?;
-        // All that a draft takes passes here, so nothing is in one whose proof waits for its check, whatever kind of action it is.
-        env.takes()?;
+        // Moves already passed this check inside the rollback boundary.
+        if !matches!(step, Step::Moves { .. }) {
+            env.takes()?;
+        }
         if let Some((cm, cap, until)) = cap {
             let slot = self.w.slot();
             env.flow_caps.retain(|_, c| c.1 >= slot);
@@ -3337,7 +3401,7 @@ impl Draft {
         Ok(())
     }
 
-    /// What an action would do here.
+    /// Check an action, committing any immediate moves only once every check passes.
     fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
         if !records_of(&item.action).iter().all(|r| r.sized()) {
             return Err("a note's record of another size than one has".into());
@@ -3369,10 +3433,13 @@ impl Draft {
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.items.len())).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
             a @ (MempoolAction::Name { .. } | MempoolAction::NameLetter { .. } | MempoolAction::Piece { .. } | MempoolAction::Door { .. }) => {
-                let mut w = self.w.clone();
-                let told = w.act(env, a, Beside::default())?;
-                w.fits(env)?;
-                Ok(Step::Moves { w: Box::new(w), told, back: None })
+                let told = self.w.try_append(|w| {
+                    let told = w.act(env, a, Beside::default())?;
+                    w.fits(env)?;
+                    env.takes()?;
+                    Ok(told)
+                })?;
+                Ok(Step::Moves { told, back: None })
             }
             MempoolAction::Market { act: act @ (MarketAct::Order { .. } | MarketAct::Quote { .. }) } => {
                 let at = match act {
@@ -3408,8 +3475,8 @@ impl Draft {
                     }
                     _ => None,
                 };
-                let (w, told) = tried(env, &self.w, |env, w| w.act(env, a, beside))?;
-                Ok(Step::Moves { w: Box::new(w), told, back })
+                let told = tried_with(env, &mut self.w, |env, w| w.act(env, a, beside), Env::takes)?;
+                Ok(Step::Moves { told, back })
             }
         }
     }
@@ -3439,11 +3506,10 @@ impl Draft {
                 self.venues.push(t);
                 Ok(Value::Null)
             }
-            Step::Moves { w, told, back } => {
+            Step::Moves { told, back } => {
                 if let Some(at) = back {
                     self.drop_swap(at, "its owner took the note back");
                 }
-                self.w = *w;
                 Ok(told)
             }
         };
@@ -3894,10 +3960,8 @@ impl Draft {
         let mut by: BTreeMap<Root, Vec<markets::Trade>> = BTreeMap::new();
         std::mem::take(&mut self.venues).into_iter().for_each(|t| by.entry(t.venue()).or_default().push(t));
         for (venue, trades) in by {
-            let mut w = self.w.clone();
-            match markets::trade(env, &mut w, venue, &trades, prove) {
+            match self.w.try_append(|w| markets::trade(env, w, venue, &trades, prove)) {
                 Ok(told) => {
-                    self.w = w;
                     for (i, v) in told {
                         if let Some(slot) = self.results.get_mut(i) {
                             *slot = Ok(v);
@@ -3939,7 +4003,7 @@ impl Draft {
             let proof = Proof::Signed { desc: VkDesc::Signer(o.payer), signature };
             w.run(&Transaction { salt: SealedOrder::fee_salt(&o.ciphertext), legs, fee: lamports, ..Transaction::default() }, vec![proof])
         };
-        self.w = tried(env, &self.w, pay)?.0;
+        tried(env, &mut self.w, pay)?;
         Ok(lamports)
     }
 
@@ -3978,7 +4042,7 @@ impl Draft {
                         auth_hex: None,
                         signer_pubkey_hex: None,
                     };
-                    self.w = tried(env, &self.w, |env, w| w.act(env, &act, Beside::default()))?.0;
+                    tried(env, &mut self.w, |env, w| w.act(env, &act, Beside::default()))?;
                     Ok(())
                 }
                 SealedPayload::SovereignAgentTurn {
@@ -4001,16 +4065,15 @@ impl Draft {
                         number: episode_nonce,
                         with: None,
                     };
-                    self.w = tried(env, &self.w, |env, w| w.act(env, &act, Beside::default()))?.0;
+                    tried(env, &mut self.w, |env, w| w.act(env, &act, Beside::default()))?;
                     Ok(())
                 }
                 SealedPayload::ObliviousHandleClaim { claim_witness, .. } => {
                     let act = MempoolAction::Name { tx_hex: hex::encode(claim_witness) };
-                    let mut w = self.w.clone();
-                    w.act(env, &act, Beside::default())?;
-                    w.fits(env)?;
-                    self.w = w;
-                    Ok(())
+                    self.w.try_append(|w| {
+                        w.act(env, &act, Beside::default())?;
+                        w.fits(env)
+                    })
                 }
             };
         }
@@ -4056,7 +4119,7 @@ impl Draft {
                 Ok(())
             }
             _ => {
-                self.w = tried(env, &self.w, |env, w| w.act(env, &a, Beside::default()))?.0;
+                tried(env, &mut self.w, |env, w| w.act(env, &a, Beside::default()))?;
                 Ok(())
             }
         }
@@ -4068,20 +4131,17 @@ impl Draft {
     }
 }
 
-/// Run `f` on a batch of its own from where `w` is, check it by the ledger's program and its claims by their proofs, and then run it on a
-/// copy of `w`. So a batch has no action that its proof or a member of the committee would refuse.
-fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<(Work, R), String> {
-    let alone = |env: &mut Env| {
-        let mut alone = Work {
-            history: w.history.clone(),
-            batch: Batch::new(env.inst, w.batch.ledger()),
-            proofs: vec![],
-            state: w.state.clone(),
-            gone: vec![],
-            book: w.book.clone(),
-            unsigned: None,
-        };
-        f(env, &mut alone)?;
+/// Check the action alone, then append it under a checkpoint of the accepted prefix.
+fn tried<R>(env: &mut Env, w: &mut Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>) -> Result<R, String> {
+    tried_with(env, w, f, |_| Ok(()))
+}
+
+/// Public actions have one more check after the room check, still inside the trial.
+fn tried_with<R>(
+    env: &mut Env, w: &mut Work, f: impl Fn(&Env, &mut Work) -> Result<R, String>, finish: impl FnOnce(&Env) -> Result<(), String>,
+) -> Result<R, String> {
+    let alone = |env: &mut Env| w.isolated(|alone| {
+        f(env, alone)?;
         // The vault program pays no exit to the vault itself (`bridge::claim`), so whoever sent lamports there would have lost them, and the batch's settler the rent of its record. That is so whatever
         // kind of action it is that they leave by.
         if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
@@ -4093,17 +4153,19 @@ fn tried<R>(env: &mut Env, w: &Work, f: impl Fn(&Env, &mut Work) -> Result<R, St
         }
         alone.batch.proving_tape().run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
         all_shown(env, alone.batch.claims(), &alone.proofs)
-    };
+    });
     let good = if env.is_told() { Ok(()) } else { env.unnoted(alone) };
     env.checked(|| good)?;
     env.takes()?;
-    let mut next = w.clone();
-    let r = f(env, &mut next)?;
-    for (k, c) in &next.state.evm_circuits {
-        env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
-    }
-    next.fits(env)?;
-    Ok((next, r))
+    w.try_append(|next| {
+        let r = f(env, next)?;
+        for (k, c) in &next.state.evm_circuits {
+            env.world.evm_circuits.entry(*k).or_insert_with(|| c.clone());
+        }
+        next.fits(env)?;
+        finish(env)?;
+        Ok(r)
+    })
 }
 
 /// Whether `proofs` show the claims, as whoever receives the proved batch asks it: from the bytes that go to the others.
@@ -4517,6 +4579,7 @@ mod tests {
     mod across_tests;
     mod child_tests;
     mod doors_tests;
+    mod work_parity;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;
     use dreggference_wire::pool5::pool5_pk_prf;
@@ -4604,13 +4667,12 @@ mod tests {
             assert!(Arc::ptr_eq(&w.state.spent, &pre.spent));
             assert!(w.history.prefix.get().is_none());
         };
-        let (next, ()) = tried(&mut env, &d.w, |_, w| {
+        tried(&mut env, &mut d.w, |_, w| {
             shared(w);
             w.batch.tick();
             Ok(())
         }).unwrap();
-        shared(&next);
-        d.w = next;
+        shared(&d.w);
         assert_eq!(d.w.state.window.len(), 1);
         d.net(&mut env, &PublicPart::default(), false).unwrap();
         assert!(d.w.state.window.is_empty());
