@@ -170,7 +170,8 @@ def bump (xs : List (String × Nat)) (k : String) : List (String × Nat) :=
   if xs.any (·.1 == k) then xs.map fun (a, n) => if a == k then (a, n + 1) else (a, n)
   else xs ++ [(k, 1)]
 
-/-- **Shared-subterm measurement** of a list of expressions (a path's conditions and outputs). -/
+/-- Shared-subterm estimate for a list of expressions. Storage reads here charge the
+whole chain of writes. Use `pathCost` for actual rows after exact-key forwarding. -/
 def sharedCost (roots : List Expr) : SharedCost := Id.run do
   let (order, keys) := postOrderK .empty roots
   let idx : Std.HashMap UInt64 Nat := order.foldl (fun m (_, k) => m.insert k m.size) {}
@@ -329,8 +330,8 @@ def opTable : List (String × Cost) :=
 `toyShared` has five operation nodes and fifteen occurrences of them in its tree. `compileE`
 lowers each node once: its rows over fresh atom limbs are exactly `sharedCost`'s `shared`. As a
 path (`toyPath`: the expression as a condition and `b`, `c` as outputs), the execution rows are
-that plus the path's own checks: the condition's zero test and direction row, and four equality
-rows per output; `b` and `c` are found in the memo. -/
+that plus one direction row for the comparison flag and four equality rows per output.
+The memo already holds `b` and `c`. -/
 
 def toyShared : Expr :=
   let a := Expr.op2 .add (.arg (.lit 0) 4) (.arg (.lit 0) 36)
@@ -359,12 +360,23 @@ def toyPath : PathSpec :=
   let d := Expr.op2 .and c b
   { plan := { base := [.arg (.lit 0) 4, .arg (.lit 0) 36] }, defs := [], conds := [(.op2 .lt d c, true)], outs := [b, c] }
 
-/-- A condition's own check: the zero test of its limbs and the direction row. -/
+/-- Conservative cost when the condition's expression is unknown to the census. -/
 def condCheckCost : Cost :=
   (opCost1 fun x => do let f ← isZeroW x; return [f]).add { ands := 1 }
 
+#guard condCheckCost = { words := 8, ands := 9 }
 #guard (pathCost toyPath .stop).exec =
-  ((sharedCost (toyPath.conds.map Prod.fst ++ toyPath.outs)).shared.add condCheckCost).add
-    { ands := 4 * toyPath.outs.length }
+  (sharedCost (toyPath.conds.map Prod.fst ++ toyPath.outs)).shared.add
+    { ands := 1 + 4 * toyPath.outs.length }
+
+-- Both directions of a flag use wiring. A word with only a high limb set needs the full test.
+#guard Cost.of (checkConds {} { ins := [] } [(.lit 0, false), (.lit 1, true)]) = { ands := 2 }
+#guard Cost.of (checkConds {} { ins := [] } [(.lit (2 ^ 192), true)]) = condCheckCost
+
+-- Forwarding a write preserves all three record fields and the outputs of every SSTORE.
+#guard Cost.of (lowerPath (specOf [] (.sstore (.lit 7) (.lit 23) .stop))) =
+  { words := 20, ands := 16, pubs := 20 }
+#guard Cost.of (lowerPath (specOf [] (.sstore (.lit 7) (.lit 23) (.sstore (.lit 7) (.lit 24) .stop)))) =
+  { words := 28, ands := 24, pubs := 28 }
 
 end Dreggference.Evm.Sym

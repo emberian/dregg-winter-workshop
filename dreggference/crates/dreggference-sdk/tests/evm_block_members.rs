@@ -1,8 +1,8 @@
 //! Every template instance of recorded mainnet block 26651203 whose witness satisfies its
 //! template's key, proved as batch members: one member per template, its instances side by side
-//! (Lean `Dreggference.Evm.SegStack.stack`: the template's AND rows one uniform row block, its
-//! multiplication rows shifted per instance, its public words in instance order; `stack_sat`: a
-//! witness of the stack is a witness of every instance on its own public words), at most
+//! (Lean `Dreggference.Evm.SegStack.stack` after `trimTemplate`). The stack shares one AND
+//! row block and shifts multiplication rows per instance. By `stack_trim_sat` the original
+//! template has a witness for each instance's public words. Each batch holds at most
 //! `SlabBatchProof::MAX_WIRE_MEMBERS` members per batch.
 //!
 //! `emit-evm-tx --segs consensus/ethcap/mainnet/26651203 all --out <dir>`
@@ -13,7 +13,7 @@
 //! public words against its template's key, checks the hand-offs and the composed run against
 //! Jaune's, and writes `m<id>.slbc` (the stacked path circuit, Keccak-f as AND rows: a batch member
 //! runs no call blocks), `m<id>.pub`, `m<id>.wit` per template and `templates.tsv` (per template:
-//! rows, words, instances, satisfied, member). The links between instances (handed-in words, jump
+//! original and emitted rows, words, instances, satisfied, member). The links between instances (handed-in words, jump
 //! targets) and the memory table are the receiver's and the table's, outside these members.
 //!
 //! The test checks every member's witness, then proves and verifies the members in batches,
@@ -67,6 +67,8 @@ fn members() -> Vec<Member> {
     let column = |name: &str| head.iter().position(|c| *c == name).unwrap_or_else(|| panic!("no column {name} in templates.tsv {hint}"));
     let (id_at, satisfied, member) = (column("id"), column("satisfied"), column("member"));
     let (all, and_rows, mul_rows) = (column("instances"), column("AND rows"), column("mul rows"));
+    let (kept_and, kept_mul) = (column("emitted AND rows"), column("emitted mul rows"));
+    let (words, public) = (column("words"), column("public words"));
     let (mut out, mut total, mut unproved) = (Vec::new(), 0, 0);
     for cols in lines {
         assert_eq!(cols.len(), head.len(), "a row of templates.tsv");
@@ -85,6 +87,13 @@ fn members() -> Vec<Member> {
         }
         let base = format!("{dir}/{}", cols[member]);
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&read(format!("{base}.slbc"))).expect("Lean-emitted SLBC loads");
+        // Count coverage above on the original circuit, even if trimming removes every row.
+        // These are Lean row counts, before Rust adds projection words for multiplications.
+        assert!(number(kept_and) <= number(and_rows) && number(kept_mul) <= number(mul_rows));
+        assert_eq!(circuit.mosaic_cost_counts(), (
+            instances * number(words), instances * number(kept_and), instances * number(kept_mul), 0, 0,
+        ), "template {id}");
+        assert_eq!(circuit.pub_io_len(), instances * number(public), "template {id}");
         out.push(Member {
             id,
             instances,

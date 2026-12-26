@@ -182,10 +182,13 @@ def Con.step (p : Part) : Con → Part × List Nat
       (p2, n1 ++ n2)
     else (p, [])
 
-/-- **The witness from the input words.** Every word of `c` from `inputs`, the rows and the
-division hints; an error names a word nothing determines. -/
-def solve (c : SlabCircuit) (hints : List DivHint) (inputs : List (Nat × BitVec 64)) :
-    Except String (Array (BitVec 64)) := Id.run do
+/-- The dependencies of one template, shared by every instance. The watcher array
+has one entry per witness word, including words with no consumers. -/
+structure Prepared where
+  cons : Array Con
+  watch : Array (Array Nat)
+
+def prepare (c : SlabCircuit) (hints : List DivHint) : Prepared := Id.run do
   let n := c.numWords
   let cons : Array Con :=
     (c.andRows.map Con.and ++ c.mulRows.map Con.mul ++ hints.map Con.div).toArray
@@ -193,10 +196,17 @@ def solve (c : SlabCircuit) (hints : List DivHint) (inputs : List (Nat × BitVec
   for k in [0:cons.size] do
     for i in (cons[k]!).words.eraseDups do
       if i < n then watch := watch.modify i (·.push k)
+  return ⟨cons, watch⟩
+
+/-- All assignments and the queue belong to this instance. -/
+def Prepared.solve (plan : Prepared) (inputs : List (Nat × BitVec 64)) :
+    Except String (Array (BitVec 64)) := Id.run do
+  let ⟨cons, watch⟩ := plan
+  let n := watch.size
   let mut p : Part := ⟨Array.replicate n 0#64, Array.replicate n false⟩
   for (i, v) in inputs do
     if i < n then p := p.set i v
-  let mut queue : Array Nat := (List.range cons.size).toArray
+  let mut queue : Array Nat := Array.range cons.size
   let mut qi := 0
   let mut fuel := 64 * (cons.size + n) + 64
   while qi < queue.size && fuel > 0 do
@@ -213,6 +223,11 @@ def solve (c : SlabCircuit) (hints : List DivHint) (inputs : List (Nat × BitVec
     let missing := ((List.range n).filter (!p.has ·)).length
     return .error s!"no row determines word {i} ({missing} of {n} words unknown)"
   | none => return .ok p.val
+
+/-- Solve a single circuit from its inputs. An error names a word nothing determines. -/
+def solve (c : SlabCircuit) (hints : List DivHint) (inputs : List (Nat × BitVec 64)) :
+    Except String (Array (BitVec 64)) :=
+  (prepare c hints).solve inputs
 
 /-! ## A check on a small circuit -/
 

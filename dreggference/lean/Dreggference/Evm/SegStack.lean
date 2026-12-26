@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.SlabGadgets
 import Dsig.Compiler.SlabCall
+import Dsig.Compiler.SlabSlim
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -114,6 +115,62 @@ theorem sat_stack {c : SlabCircuit} (hc : Plain c) {n : Nat} {w : Nat → BitVec
     obtain ⟨-, -, -, hm, -⟩ := (sat_iff_blocks _ _ _).1 (h r (List.mem_range.1 hr))
     exact (shiftMul_sat _ _ _).2 (hm row0 h0)
 
-#assert_std_axioms stack_sat sat_stack
+/-! ## Dropping unused definitions before stacking
+
+Keep the original word numbers so the prover can still concatenate the witnesses it solved.
+A receiver may need to reconstruct unused words of an individual lane. -/
+
+open Dsig.Compiler
+
+private def templateRows (c : SlabCircuit) : SlabSlim.Rows :=
+  ⟨c.numWords, c.pubIoWords, c.andRows, c.mulRows⟩
+
+/-- Trim once per template. Preserve the layout and leave blocks and lookups alone. -/
+def trimTemplate (c : SlabCircuit) : SlabCircuit :=
+  let rows := if c.blocks = [] ∧ c.shoutReads = [] then SlabSlim.trim (templateRows c) else templateRows c
+  { c with andRows := rows.ands, mulRows := rows.muls }
+
+private theorem trim_rows {c : SlabCircuit} (hc : Plain c) :
+    templateRows (trimTemplate c) = SlabSlim.trim (templateRows c) := by
+  simp [trimTemplate, templateRows, hc.1, hc.2.1, SlabSlim.trim]
+
+private theorem trim_plain {c : SlabCircuit} (hc : Plain c) : Plain (trimTemplate c) := by
+  refine ⟨hc.1, hc.2.1, fun r hr => hc.2.2 r ?_⟩
+  apply (SlabSlim.trim_mem (templateRows c)).1 r
+  rw [← trim_rows hc]
+  exact hr
+
+private theorem template_sat {c : SlabCircuit} (hc : Plain c) (pub : List (BitVec 64)) (w : Nat → BitVec 64) :
+    c.Sat pub w ↔ (templateRows c).Sat pub w := by
+  rw [sat_iff_pubIo]
+  simp [SlabCircuit.allAndRows, SlabCircuit.allShoutReads, hc.1, hc.2.1, SlabSlim.Rows.Sat, templateRows]
+
+/-- A proof of the trimmed stack supplies a witness of the original path on every lane's
+public words. Only the words whose definitions were dropped may need new values. -/
+theorem stack_trim_sat {c : SlabCircuit} (hc : Plain c) {n : Nat} {pub : List (BitVec 64)}
+    {w : Nat → BitVec 64} (h : (stack (trimTemplate c) n).Sat pub w) :
+    pub = (List.range n).flatMap (fun r => c.pubIoWords.map (inst w c.numWords r)) ∧
+      ∀ r, r < n → ∃ w', c.Sat (c.pubIoWords.map (inst w c.numWords r)) w' := by
+  obtain ⟨hp, hs⟩ := stack_sat (trim_plain hc) h
+  refine ⟨hp, fun r hr => ?_⟩
+  have ht := (template_sat (trim_plain hc) _ _).1 (hs r hr)
+  rw [trim_rows hc] at ht
+  obtain ⟨w', hw'⟩ := (SlabSlim.trim_same (templateRows c) _).2 ⟨_, ht⟩
+  exact ⟨w', (template_sat hc _ _).2 hw'⟩
+
+/-- The original solved witnesses, in the same order and without any changes, satisfy
+the trimmed stack. -/
+theorem sat_stack_trim {c : SlabCircuit} (hc : Plain c) {n : Nat} {w : Nat → BitVec 64}
+    (h : ∀ r, r < n → c.Sat (c.pubIoWords.map (inst w c.numWords r)) (inst w c.numWords r)) :
+    (stack (trimTemplate c) n).Sat ((List.range n).flatMap fun r => c.pubIoWords.map (inst w c.numWords r)) w := by
+  refine sat_stack (trim_plain hc) (w := w) ?_
+  intro r hr
+  apply (template_sat (trim_plain hc) _ _).2
+  rw [trim_rows hc]
+  obtain ⟨hp, ha, hm⟩ := (template_sat hc _ _).1 (h r hr)
+  obtain ⟨sa, sm⟩ := SlabSlim.trim_mem (templateRows c)
+  exact ⟨hp, fun a h' => ha a (sa a h'), fun m h' => hm m (sm m h')⟩
+
+#assert_std_axioms stack_sat sat_stack stack_trim_sat sat_stack_trim
 
 end Dreggference.Evm.SegStack

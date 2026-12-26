@@ -19,10 +19,11 @@ the multiplicative operations through the multiplier (`LowerArith`: `MUL`, `DIV`
 `SMOD`, `ADDMOD`, `MULMOD`, `EXP` by a literal), the bit operations (`LowerBits`: `SHL`, `SHR`,
 `SAR`, `BYTE`, `SIGNEXTEND` as wiring when the amount or index is a literal, through its bits
 otherwise; `SLT`, `SGT`, `CLZ`), a storage read at entry as its published word with its key
-checked against the published key, a storage read after writes as a select on key equality, and
-Keccak-256 of any byte string through `keccakLayW` (`LowerKeccak`: literal bytes are constants of
-the layout, every other piece is placed as message words at its byte offset, call data and return
-data 32 bytes at a time from the atom words that hold them).
+checked against the published key, a storage read through a write as its value when the two keys
+are the same expression and as a select on key equality otherwise, and Keccak-256 of any byte
+string through `keccakLayW` (`LowerKeccak`: literal bytes are constants of the layout, every other
+piece is placed as message words at its byte offset, call data and return data 32 bytes at a time
+from the atom words that hold them).
 
 `ins` is also the memo. `compileE` returns the limbs and `ins` extended by every node it
 computed, newest first, so a subterm that occurs again (the lifter's expressions share subterms:
@@ -651,13 +652,19 @@ def compileE (L : Loads) (m : Memo) (e : Expr) : SlabM (List SlabLin × Memo) :=
         assertLins rk.1 kc
         return (vc, rk.2.add (.load .init k) vc [])
       | none => do failW; pure (litLins 0, m)
-    | .load (.write h k v) x => do
-      let rx ← compileE L m x
-      let rk ← compileE L rx.2 k
-      let rv ← compileE L rk.2 v
-      let ro ← compileE L rv.2 (.load h x)
-      let r ← readThroughW rx.1 rk.1 rv.1 ro.1
-      return (r, ro.2.add (.load (.write h k v) x) r [])
+    | .load (.write h k v) x =>
+      -- The newest write at this exact key shadows the store beneath it.
+      -- Different expressions can still evaluate to the same key.
+      if x.beqP k then do
+        let rv ← compileE L m v
+        return (rv.1, rv.2.add (.load (.write h k v) x) rv.1 [])
+      else do
+        let rx ← compileE L m x
+        let rk ← compileE L rx.2 k
+        let rv ← compileE L rk.2 v
+        let ro ← compileE L rv.2 (.load h x)
+        let r ← readThroughW rx.1 rk.1 rv.1 ro.1
+        return (r, ro.2.add (.load (.write h k v) x) r [])
     | .keccak d => do
       let rd ← compileData L m 0 d
       let dg ← TrieKeccak.keccakLayW d.size ⟨d.cbytes, rd.1⟩
@@ -1401,6 +1408,13 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Loa
       rw [← hst, ← heq, hrk.holds.2, toU256_toNat]
   | .load (.write h k v) x =>
     rw [compileE.eq_def, hf]
+    dsimp only
+    split
+    · next he =>
+      simp only [Expr.beqP_eq, decide_eq_true_eq] at he
+      apply (compileE_sound w env L hL m hm v).step; intro rv hrv
+      refine SlabSound.pure w _ (Compiled.node [] hrv.memo hrv.keys ?_)
+      simpa [Expr.eval, Store.eval, he] using hrv.holds
     apply (compileE_sound w env L hL m hm x).step; intro rx hrx
     apply (compileE_sound w env L hL rx.2 hrx.memo k).step; intro rk hrk
     have k2 := hrx.keys.trans hrk.keys
@@ -2119,11 +2133,13 @@ theorem compileE_noPub (L : Loads) (m : Memo) (e : Expr) : NoPub (compileE L m e
       · exact NoPub.bind (compileE_noPub L m _) fun _ =>
           NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => NoPub.pure _
       · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
-    · exact NoPub.bind (compileE_noPub L m _) fun rx =>
-        NoPub.bind (compileE_noPub L rx.2 _) fun rk =>
-        NoPub.bind (compileE_noPub L rk.2 _) fun rv =>
-        NoPub.bind (compileE_noPub L rv.2 _) fun _ =>
-        NoPub.bind (readThroughW_noPub _ _ _ _) fun _ => NoPub.pure _
+    · split
+      · exact NoPub.bind (compileE_noPub L m _) fun _ => NoPub.pure _
+      · exact NoPub.bind (compileE_noPub L m _) fun rx =>
+          NoPub.bind (compileE_noPub L rx.2 _) fun rk =>
+          NoPub.bind (compileE_noPub L rk.2 _) fun rv =>
+          NoPub.bind (compileE_noPub L rv.2 _) fun _ =>
+          NoPub.bind (readThroughW_noPub _ _ _ _) fun _ => NoPub.pure _
     · exact NoPub.bind (compileData_noPub L m _ _) fun _ =>
         NoPub.bind (NoPub.of (TrieKeccak.keccakLayW_pubIoRev _ _)) fun _ =>
         NoPub.bind (digestW_noPub _) fun _ => NoPub.pure _

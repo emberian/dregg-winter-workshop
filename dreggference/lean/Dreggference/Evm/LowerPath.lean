@@ -287,13 +287,14 @@ def checkBases (L : Loads) (m : Memo) : List Expr → SlabM Memo
     checkBaseW r.1 (L.shape.off c)
     checkBases L r.2 rest
 
-/-- Check each branch condition's direction, through the memo; returns the memo. -/
+/-- Check each branch direction. The ordinary ISZERO lowering flips just the low bit
+of a known flag and tests all four limbs of an arbitrary word. -/
 def checkConds (L : Loads) (m : Memo) : List (Expr × Bool) → SlabM Memo
   | [] => pure m
   | (c, d) :: rest => do
     let r ← compileE L m c
-    let f ← isZeroW r.1
-    emitRow (SlabAndRow.eqLin f (SlabLin.const (if d then 0#64 else 1#64)))
+    let z ← op1L .iszero c r.1
+    emitRow (SlabAndRow.eqLin (z.headD SlabLin.zero) (SlabLin.const (if d then 0#64 else 1#64)))
     checkConds L r.2 rest
 
 /-! ## The path circuit -/
@@ -560,7 +561,9 @@ theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : L
   | m, hm, (c, d) :: rest => by
     unfold checkConds
     apply (compileE_sound w env L hL m hm c).step; intro r hr
-    apply (isZeroW_sound w r.1).step; intro f ⟨_, hfv⟩
+    apply (op1L_sound w env .iszero c hr.holds).step; intro z hz
+    obtain ⟨f, _, _, _, rfl, _, _, _, hfv⟩ :=
+      hz.flag (Expr.isFlag_eval (e := .op1 .iszero c) rfl env)
     apply (emitRow_sound w _).step; intro _ hrow
     refine (checkConds_sound w env L hL r.2 hr.memo rest).weaken
       fun m' ⟨hr', hm', hk'⟩ => ⟨?_, hm', hr.keys.trans hk'⟩
@@ -568,21 +571,12 @@ theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : L
     rcases List.mem_cons.mp h with h | h
     · subst h
       rw [eqLin_sat_iff, eval_const] at hrow
+      change f.eval w = if d then 0#64 else 1#64 at hrow
+      change f.eval w = if U256.eqCheck (c.eval env) 0 = 0 then 0#64 else 1#64 at hfv
       rw [hrow] at hfv
-      have hv : linsVal w r.1 = (c.eval env).toNat := hr.holds.2
       show decide (c.eval env ≠ 0) = d
-      by_cases h0 : c.eval env = 0
-      · have h1 : linsVal w r.1 = 0 := by rw [hv, h0]; rfl
-        rw [if_pos h1] at hfv
-        cases d
-        · simp [h0]
-        · simp at hfv
-      · have h1 : linsVal w r.1 ≠ 0 := by
-          rw [hv]; intro h; exact h0 ((toNat_eq_zero_iff _).mp h)
-        rw [if_neg h1] at hfv
-        cases d
-        · simp at hfv
-        · simp [h0]
+      have h10 : (1 : U256) ≠ 0 := by decide
+      by_cases h0 : c.eval env = 0 <;> cases d <;> simp [U256.eqCheck, h0, h10] at hfv ⊢
     · exact hr' c' h
 
 /-! ## The path circuit's statement -/
@@ -922,7 +916,7 @@ theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool))
   | m, (c, d) :: rest => by
     unfold checkConds
     exact NoPub.bind (compileE_noPub L m c) fun r =>
-      NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ =>
+      NoPub.bind (op1L_noPub .iszero c _) fun _ =>
       NoPub.bind (NoPub.of (emitRow_pubIoRev _)) fun _ => checkConds_noPub L r.2 rest
 
 theorem stagePass_noPub (P : PathSpec) (pub : List WWord) : ∀ (m : Memo) (ss : List Nat),

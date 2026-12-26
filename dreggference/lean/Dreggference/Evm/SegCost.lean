@@ -210,9 +210,10 @@ def Open.new (h : Nat) (pc : Nat) : Open :=
   { start := pc, pcs := mixHash (hash h) (hash pc), e := { key := 0 } }
 
 /-- Close a segment: its key, ports, links; and the frame's producer map (bottom first) after
-it. `id` numbers the segment execution within the frame. -/
-def Open.close (o : Open) (rule : Rule) (h : Nat) (prod : Array Nat) (id : Nat) (keys : Array UInt64) :
+it. The earlier executions give the keys of just those producers this segment reads. -/
+def Open.close (o : Open) (rule : Rule) (h : Nat) (prod : Array Nat) (prev : Array Exec) :
     Exec × Array Nat :=
+  let id := prev.size
   let key := match rule with
     | .bb => mixHash (hash h) (hash o.start)
     | _ => mixHash (mixHash (hash h) (hash o.start)) o.pcs
@@ -221,7 +222,7 @@ def Open.close (o : Open) (rule : Rule) (h : Nat) (prod : Array Nat) (id : Nat) 
   let ps := o.reads.fold (fun (s : Std.HashSet Nat) j =>
     match producer j with | some p => s.insert p | none => s) {}
   let links := ps.size
-  let linkKeys := ps.fold (fun (a : Array UInt64) p => match keys[p]? with | some k => a.push k | none => a) #[]
+  let linkKeys := ps.fold (fun (a : Array UInt64) p => match prev[p]? with | some e => a.push e.key | none => a) #[]
   let outData := (o.stk.filter (· == .data)).length
   let outConst := (o.stk.filter (· == .const)).length
   let base := prod.extract 0 (n - min n o.below)
@@ -313,7 +314,7 @@ def frameSegs (rule : Rule) (h : Nat) (fr : FrameRec) (iw : Array Nat) : Array E
         | .frame => false
     if cut then
       if let some o := cur then
-        let (e, p) := o.close rule h prod out.size (out.map (·.key))
+        let (e, p) := o.close rule h prod out
         out := out.push e
         prod := p
       cur := some (Open.new h r.pc)
@@ -323,7 +324,7 @@ def frameSegs (rule : Rule) (h : Nat) (fr : FrameRec) (iw : Array Nat) : Array E
     prevJump := b == 0x56 || b == 0x57
     prevCall := isCall b
   if let some o := cur then
-    out := out.push (o.close rule h prod out.size (out.map (·.key))).1
+    out := out.push (o.close rule h prod out).1
   return out
 
 /-! ## Lanes: committed stride, links and members -/

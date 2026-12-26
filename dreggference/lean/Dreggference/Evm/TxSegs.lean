@@ -45,17 +45,17 @@ deriving instance Inhabited for Seg.Handoff
 deriving instance Inhabited for Seg.Stage
 
 /-- A template's circuit as a prover holds it: the path circuit of its spec (`lowerPathH`), the
-division hints its witness needs, and the key (`keyOfWith`: the circuit with its Keccak-f calls
+prepared witness dependencies, and the key (`keyOfWith`: the circuit with its Keccak-f calls
 lifted), or why there is none. -/
 structure Lowered where
   circ : SlabCircuit
-  hints : List SlabSolve.DivHint
+  solver : SlabSolve.Prepared
   key : Option (Dsig.Compiler.SlabCall.Circuit × (Nat → Nat))
 
 def lowerSpec (P : PathSpec) : Lowered :=
   let r := (lowerPathH P).run SlabSt.empty
   let cc := r.2.toCircuit
-  { circ := cc, hints := r.1.2, key := keyOfWith cc }
+  { circ := cc, solver := SlabSolve.prepare cc r.1.2, key := keyOfWith cc }
 
 /-- The witness solved from the public words, and whether it satisfies the key (`keyOf` of the
 path circuit), with the first failure. -/
@@ -64,7 +64,7 @@ def solveKey (L : Lowered) (pubV : List (BitVec 64)) : Bool × String × Array (
   match L.key with
   | none => (false, "keyOf: the Keccak-f lift refused", #[])
   | some (kc, kmap) =>
-    match SlabSolve.solve cc L.hints (cc.pubIoWords.zip pubV) with
+    match L.solver.solve (cc.pubIoWords.zip pubV) with
     | .error e => (false, s!"solve: {e}", #[])
     | .ok wit =>
       let wf := fun i => wit.getD i 0#64
@@ -112,7 +112,11 @@ def solveAll (inst : Array (Nat × TKey × SegPlan × List (BitVec 64))) (circ :
   let mut low : Std.HashMap TKey Lowered := {}
   let mut tmpl : Array (TKey × TStat × Option SlabCircuit) := #[]
   let mut out : Array InstOut := #[]
-  for (stage, key, p, pubV) in inst do
+  -- Keep the circuit and its dependency lists only until their last use in this frame.
+  let mut last : Std.HashMap TKey Nat := {}
+  for (_, key, _, _) in inst, i in [0:inst.size] do
+    last := last.insert key i
+  for (stage, key, p, pubV) in inst, i in [0:inst.size] do
     let L ← match low[key]? with
       | some L => pure L
       | none =>
@@ -125,7 +129,7 @@ def solveAll (inst : Array (Nat × TKey × SegPlan × List (BitVec 64))) (circ :
             words := L.circ.numWords, pub := L.circ.pubIoWords.length, kec }
         tmpl := tmpl.push (key, st, if circ key then some L.circ else none)
         pure L
-    low := low.insert key L
+    low := if last[key]? == some i then low.erase key else low.insert key L
     let (ok, why, wit) := solveKey L pubV
     -- a template whose lowering emitted `failRow` has no witness: say what it did not lower
     let why := if !ok && L.circ.andRows.contains failRow then
@@ -154,8 +158,8 @@ def instWords (cfg : Cfg) (c : Code) (runs : Array Frame.Running) (w : Words) (b
   let some r := runs[i]? | return (w, some "no run")
   let st := r.state.machine.stack
   let mut w := w
-  for k in [0:st.length] do
-    w := { w with obs := w.obs.insert (b + k) (st.getD k 0) }
+  for word in st, k in [0:st.length] do
+    w := { w with obs := w.obs.insert (b + k) word }
   w := { w with mem := w.mem.insert b r.state.machine.memory,
                 rd := w.rd.insert b r.state.machine.returnData }
   let mut σ := segEntryAt b r.pc st.length
@@ -285,10 +289,19 @@ def FrameSegs.note (f : FrameSegs) (k : String) : FrameSegs :=
 run is Jaune's. -/
 def FrameSegs.chains (f : FrameSegs) : Bool := f.first.isEmpty && f.composed == f.real
 
-/-- The words at the cut of stage `s` (plan `p`, cut `st`), through the route map and the
-instance's published words: `Link.hand`'s and `Link.words`' right-hand sides. -/
-def routeWord (env : Env) (s : Stage) (p : SegPlan) (st : Stuck) (j : Nat) : U256 :=
-  (routeAt 0 p.depth st.state j).eval env s.base (cutPub p s.pubIo)
+/-- Index a cut once for both the hand-off checks and the link counts. The tail
+below the lifted stack still routes directly to the deeper entry words. -/
+def cutRoutes (depth : Nat) (σ : SymState) : Nat → Route :=
+  let pubs := pubWords 0 depth σ.stack
+  let routes := (σ.stack.map (routeOf 0 depth pubs)).toArray
+  fun j => match routes[j]? with
+    | some r => r
+    | none => .slot (depth + (j - routes.size))
+
+theorem cutRoutes_eq (depth : Nat) (σ : SymState) (j : Nat) :
+    cutRoutes depth σ j = routeAt 0 depth σ j := by
+  simp only [cutRoutes, routeAt, List.getElem?_toArray, List.getElem?_map, List.size_toArray, List.length_map]
+  cases σ.stack[j]? <;> rfl
 
 def handWordsB (w : Nat → U256) (next : Nat) : Handoff → Bool
   | .fall => true
@@ -519,7 +532,8 @@ def frameSegs (feats : List Feature) (L : Option Limits) (fr : FrameRec) (solve 
     match p.cut with
     | none => f := f.note "a block that ends the frame is followed by another"
     | some st =>
-      let rw := routeWord env s p st
+      let (routes, tRoutes) ← timed fun _ => cutRoutes p.depth st.state
+      let rw := fun j => (routes j).eval env s.base (cutPub p s.pubIo)
       let codeOk := s.hand.codeOk c.getOp c.jumpOk st.state.pc s'.start
       let lenOk := st.state.stack.length + (s.depth - p.depth) == s.hand.drop + s'.depth
       let (handOk, tHand) ← timed fun _ => handWordsB rw s'.start s.hand
@@ -557,10 +571,10 @@ def frameSegs (feats : List Feature) (L : Option Limits) (fr : FrameRec) (solve 
         for e in p'.spec.plan.base do
           if let .obs j := e then
             if j < p'.depth then
-              let i := match routeAt 0 p.depth st.state (s.hand.drop + j) with
+              let i := match routes (s.hand.drop + j) with
                 | .lit _ => 0 | .slot _ => 1 | .pub _ => 2
               f := { f with lk := f.lk.modify i (· + 1) }
-      slow s!"hand-off {k}" [("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
+      slow s!"hand-off {k}" [("routes", tRoutes), ("jump words", tHand), ("handed-in words", tWords), ("memory", tMem)]
   say "hand-offs checked"
   -- the frame's read/write table over the instances' records
   if !unread && plans.all (·.isSome) then
@@ -709,24 +723,33 @@ def run (dir : System.FilePath) (tx : Option Nat) (solve : Bool) (only : Option 
     -- one batch member per template: its satisfied instances side by side (`SegStack.stack`)
     let mut nm := 0
     let mut ni := 0
-    let mut written : Std.HashSet Nat := {}
+    -- Keep the raw counts for the coverage check, and measure only emitted instances here.
+    let mut savedAnd := 0
+    let mut savedMul := 0
+    let mut written : Std.HashMap Nat (Nat × Nat) := {}
     for (id, cc) in a.circ.toArray do
       let ms := a.mems.getD id #[]
       if ms.isEmpty || cc.numWords == 0 || !decide (SegStack.Plain cc) then continue
-      IO.FS.writeBinFile s!"{o}/m{id}.slbc" (encodeSlabCircuitSlbc (SegStack.stack cc ms.size))
+      let tc := SegStack.trimTemplate cc
+      let na := tc.andRows.length
+      let nmul := tc.mulRows.length
+      savedAnd := savedAnd + ms.size * (cc.andRows.length - na)
+      savedMul := savedMul + ms.size * (cc.mulRows.length - nmul)
+      IO.FS.writeBinFile s!"{o}/m{id}.slbc" (encodeSlabCircuitSlbc (SegStack.stack tc ms.size))
       IO.FS.writeBinFile s!"{o}/m{id}.pub" (ms.foldl (fun b m => m.1.foldl le64 b) .empty)
       IO.FS.writeBinFile s!"{o}/m{id}.wit" (ms.foldl (fun b m => m.2.foldl le64 b) .empty)
       nm := nm + 1
       ni := ni + ms.size
-      written := written.insert id
+      written := written.insert id (na, nmul)
     let lines := (ts.qsort (fun x y => x.2.1 < y.2.1)).toList.map fun ((h, ⟨start, ex, sh⟩), (id, st, n, nok)) =>
+      let (na, nmul) := written.getD id (0, 0)
       s!"{id}\t{h}\t{start}\t{ex.depth}:{ex.span.brief}\t{",".intercalate (sh.map toString)}\t{st.ands}\t{st.muls}\t{st.words}\t{st.pub}\t{st.kec}\t{n}\t{nok}\t\
-        {if written.contains id then "m" ++ toString id else "-"}"
+        {if written.contains id then "m" ++ toString id else "-"}\t{na}\t{nmul}"
     IO.FS.writeFile s!"{o}/templates.tsv"
-      ("id\tcode hash\tstart pc\textent\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\n" ++
+      ("id\tcode hash\tstart pc\textent\tshape offsets\tAND rows\tmul rows\twords\tpublic words\tKeccak-f calls\tinstances\tsatisfied\tmember\temitted AND rows\temitted mul rows\n" ++
         String.intercalate "\n" lines ++ "\n")
     IO.println s!"wrote {o}: {nm} batch members (m<id>.slbc, .pub, .wit), each a template's satisfied \
-      instances side by side, {ni} instances"
+      instances side by side, {ni} instances, trimmed {savedAnd} AND and {savedMul} multiplication rows"
   IO.println "frames that do not chain, by their first reason:"
   for (k, v) in a.frameWhy.toArray.qsort (fun a b => a.2 > b.2) do
     IO.println s!"   {k}\t{v}"
