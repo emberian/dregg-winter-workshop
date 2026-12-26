@@ -295,10 +295,19 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
     let mut v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
     v.weth9 = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
+    let mut fill_end = 0;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
             (_, Proof::PolytopeSettle(release)) if !rights.contains_key(&i) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
+            (_, Proof::RootFill(fill)) => {
+                if rights.contains_key(&i) { return Err("a root fill cannot move bearer rights".into()); }
+                if i >= fill_end {
+                    fill_end = i.checked_add(usize::from(fill.count)).filter(|&n| n <= claims.len()).ok_or("truncated root fill")?;
+                    super::super::blind_combinatorial::funded::verify_group(&of.instance(), &claims[i..fill_end], &proofs[i..fill_end])?;
+                }
+                Ok(())
+            }
             (_, Proof::OwingPort(_)) => Ok(()),
             _ => check(&v, solana, c, p, rights.get(&i)),
         };

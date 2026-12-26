@@ -22,6 +22,7 @@ use super::flow_curve::{
 };
 
 mod admission;
+pub mod funded;
 pub use admission::RootAdmissionKey;
 
 pub type Hash = [u8; 32];
@@ -297,7 +298,7 @@ impl RootSystemFlowBook {
             .zip(good_escrows)
             .zip(need_goods)
         {
-            if note.asset_id != *asset || note.app_tag != *expected_tag {
+            if note.asset_id != *asset || note.app_tag != *expected_tag || note.owner_root != cash_escrow.owner_root {
                 return Err(FlowError::EscrowCommitmentMismatch);
             }
             if note.amount < need {
@@ -535,7 +536,8 @@ impl RootSystemFlowBook {
                 need_cash,
                 &need_goods,
             )?;
-            if opening.cash_escrow.commitment() != *cash_cm
+            if opening.owner != opening.cash_escrow.owner_root
+                || opening.cash_escrow.commitment() != *cash_cm
                 || opening
                     .good_escrows
                     .iter()
@@ -549,6 +551,16 @@ impl RootSystemFlowBook {
                     .checked_add(q)
                     .ok_or(FlowError::AggregateVolumeOverflow)?;
             }
+        }
+        if fills.iter().zip(slot_totals).any(|(&fill, offered)| fill > offered) {
+            return Err(FlowError::InvalidParameters);
+        }
+        let mut net = vec![0i128; self.goods()];
+        for (i, &fill) in fills.iter().enumerate() {
+            self.channels[i / self.tiers].add_flow(&mut net, fill);
+        }
+        if net.iter().any(|&n| n != 0) {
+            return Err(FlowError::InvalidParameters);
         }
         let mut outputs = Vec::with_capacity(openings.len());
         let mut remaining_fills = fills.to_vec();

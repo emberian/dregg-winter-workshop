@@ -512,6 +512,8 @@ impl PolytopeEscrow {
 pub enum Proof {
     /// A signed bearer cell, checked together with its owner's leg in step::claims.
     OwingPort(Box<step::OwingPort>),
+    /// The signer accepts all accounts in one contiguous root-book settlement.
+    RootFill(Box<super::blind_combinatorial::funded::RootFill>),
     Solana(Box<SolanaProof>),
     /// The authority of `desc` signs: a leg of a signature key, or a handover.
     Signed { desc: VkDesc, signature: [u8; 64] },
