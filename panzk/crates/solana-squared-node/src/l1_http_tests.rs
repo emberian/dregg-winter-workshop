@@ -7,6 +7,104 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
+fn request(stream: &std::net::TcpStream) -> Value {
+    let mut r = BufReader::new(stream.try_clone().unwrap());
+    let (mut line, mut len) = (String::new(), 0);
+    while r.read_line(&mut line).unwrap() > 2 {
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = n.trim().parse().unwrap();
+        }
+        line.clear();
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn epoch_hints_only_follow_finalized_inbox_records() {
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochPublicKey, seal_l1_epoch_envelope};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc = Arc::new(HttpRpc::new(format!("http://{}", listener.local_addr().unwrap())));
+    let dir = tempfile::tempdir().unwrap();
+    let m = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
+        execution: L1ExecutionKind::in_room("open"),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap().manifest;
+    let client = VaultClient::new(rpc, &m, None, None).unwrap();
+    let (key, mut seats) = L1EpochPublicKey::deal(0, 2, &[1, 1], &[12; 32]).unwrap();
+    let seal = |seed| seal_l1_epoch_envelope(&key, &client.vault_address, b"order", &[seed; 32]).unwrap();
+    let (fork, final_env) = (seal(1), seal(2));
+    let account = |data: &[u8]| json!({
+        "owner": client.program().to_string(), "lamports": 1, "executable": false,
+        "data": [BASE64.encode(data), "base64"]
+    });
+    let mut vault_data = [0u8; vault::VAULT_V3_LEN];
+    vault_data[..8].copy_from_slice(vault::VAULT_SEED);
+    vault_data[8..40].copy_from_slice(&client.authority);
+    vault_data[40..72].copy_from_slice(&m.namespace().unwrap());
+    vault_data[232..264].copy_from_slice(&key.key_hash());
+    vault_data[312..320].copy_from_slice(&1u64.to_le_bytes());
+    let bank = account(&vault_data);
+    vault_data[232] ^= 1;
+    let wrong_key = account(&vault_data);
+    let record = |kind, payload: Vec<u8>| {
+        let hash = vault::inbox_payload_hash_v3(&HostKeccak256, &payload);
+        let r = vault::InboxRecordV3 {
+            seq: 0, posted_slot: 1, mint: [0; 32], amount: 0, refund_to: [1; 32], l2_recipient: hash,
+            kind, decimals: 0, payload_hash: hash, chain: [2; 32],
+        };
+        account(&[r.header_to_bytes().as_slice(), &payload].concat())
+    };
+    let kind = vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE;
+    let provisional = record(kind, fork.to_bytes());
+    let other = record(vault::INBOX_KIND_FORCED_PUBLIC_TX, final_env.to_bytes());
+    let rooted = record(kind, final_env.to_bytes());
+    let pda = client.record(vault::INBOX_V3_SEED, 0).to_string();
+    let vault = client.vault().to_string();
+    let server = std::thread::spawn(move || {
+        let mut seen = vec![];
+        for value in [
+            json!([provisional]),
+            json!([bank, null]),
+            json!([bank, other]),
+            json!([wrong_key, rooted]),
+            json!([bank, rooted]),
+            json!([bank, rooted]),
+            json!([bank, rooted]),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let q = request(&stream);
+            let text = json!({"jsonrpc":"2.0", "id":q["id"], "result":{"value":value}}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len()).unwrap();
+            seen.push(q);
+        }
+        seen
+    });
+    let seat = &mut seats[0];
+    let hints = seat.remaining_hints();
+    assert_eq!(client.inbox_record(0).unwrap().payload, fork.to_bytes());
+    assert!(client.record_finalized_epoch(0, seat).is_err()); // absent from the rooted bank
+    assert!(client.record_finalized_epoch(0, seat).is_err()); // same bytes, wrong kind
+    assert!(client.record_finalized_epoch(0, seat).is_err()); // wrong finalized key
+    assert_eq!(seat.remaining_hints(), hints);
+    let (_, mut other_seats) = L1EpochPublicKey::deal(0, 2, &[1, 1], &[13; 32]).unwrap();
+    assert!(client.record_finalized_epoch(0, &mut other_seats[0]).is_err());
+    assert_eq!(other_seats[0].remaining_hints(), hints);
+    for _ in 0..2 {
+        assert_eq!(client.record_finalized_epoch(0, seat).unwrap(), final_env);
+        assert_eq!(seat.remaining_hints(), hints - 1);
+    }
+    for (i, q) in server.join().unwrap().into_iter().enumerate() {
+        assert_eq!(q["method"], "getMultipleAccounts");
+        assert_eq!(q["params"][0], if i == 0 { json!([pda]) } else { json!([vault, pda]) });
+        assert_eq!(q["params"][1]["commitment"], if i == 0 { "confirmed" } else { "finalized" });
+    }
+}
+
 /// A cluster that puts a transaction in a block only when it was sent `lands_at` times: its URL, and how often it was sent one. What it says of one that is in a block is
 /// `status`, or that it failed if it moves `BAD` lamports. One of `NEVER` it always drops, and one of `ONCE` the first time.
 fn cluster_of(lands_at: usize, status: &'static str) -> (String, Arc<AtomicUsize>) {
@@ -18,17 +116,7 @@ fn cluster_of(lands_at: usize, status: &'static str) -> (String, Arc<AtomicUsize
         let mut held: BTreeMap<String, (isize, bool)> = BTreeMap::new();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let mut r = BufReader::new(stream.try_clone().unwrap());
-            let (mut line, mut len) = (String::new(), 0);
-            while r.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = n.trim().parse().unwrap();
-                }
-                line.clear();
-            }
-            let mut body = vec![0; len];
-            r.read_exact(&mut body).unwrap();
-            let q: Value = serde_json::from_slice(&body).unwrap();
+            let q = request(&stream);
             let result = match q["method"].as_str().unwrap() {
                 "sendTransaction" => {
                     count.fetch_add(1, Ordering::SeqCst);

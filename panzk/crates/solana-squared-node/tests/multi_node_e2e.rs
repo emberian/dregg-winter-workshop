@@ -117,6 +117,11 @@ fn artifacts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts")
 }
 
+/// Proof networks use the same seven-instruction image as the embedded client.
+fn custody_program() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so")
+}
+
 fn vault_program() -> PathBuf {
     let built = "../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so";
     let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(built), PathBuf::from);
@@ -315,7 +320,8 @@ impl Net {
             RoleConfig { poll_interval_ms: 50, ..c }.save(path).unwrap();
         }
         after(&made);
-        let options = LocalnetOptions { program: Some(vault_program()), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
+        let program = if made.manifest.custody.is_some() { custody_program() } else { vault_program() };
+        let options = LocalnetOptions { program: Some(program), binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()), ..LocalnetOptions::new(dir.path()) };
         Self::of(localnet_up(&options).unwrap(), dir)
     }
 

@@ -3,6 +3,7 @@
 //! The two boundary accounts are selected later, immediately before submission.
 
 use super::*;
+use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochEnvelope, L1EpochSeatShare};
 
 pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
 use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
@@ -379,6 +380,33 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(head)
     }
 
+    /// Read the epoch key and kind-3 PDA from one finalized bank. The caller
+    /// supplies only a sequence number, never a digest from a confirmed fork.
+    /// Visit kind-3 records in order, replaying from epoch start on restart.
+    pub fn record_finalized_epoch(&self, seq: u64, seat: &mut L1EpochSeatShare) -> Result<L1EpochEnvelope, String> {
+        let keys = [self.vault(), self.record(INBOX, seq)];
+        let mut read = self.rpc.finalized_accounts(&keys)?.into_iter();
+        let data = self.of_vault(read.next().flatten())?;
+        let v = vault::VaultV3::from_bytes(&data).ok_or("invalid finalized vault")?;
+        if v.authority != self.authority || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
+            || seq >= v.inbox_seq
+        {
+            return Err("entry is outside the finalized vault inbox".into());
+        }
+        let a = read.next().flatten().filter(|a| a.owner == self.program_id).ok_or("missing finalized inbox record")?;
+        let r = Record::read(seq, &a.data)?;
+        if r.kind != Kind::EpochEnvelope {
+            return Err("expected a finalized epoch envelope".into());
+        }
+        let env = L1EpochEnvelope::from_bytes(&r.payload).map_err(|e| format!("invalid epoch envelope: {e:?}"))?;
+        if env.epoch != v.epoch || env.key_hash != v.epoch_enc_key_hash || !seat.matches_epoch(&env) {
+            return Err("epoch envelope, vault and seat disagree".into());
+        }
+        seat.record_finalized(&self.vault_address, seq, &env.envelope_hash()).map_err(|e| format!("record finalized envelope: {e:?}"))?;
+        Ok(env)
+    }
+
+    /// Ordinary observations and settlement boundaries carry no authority to spend a seat hint.
     pub fn inbox_record(&self, seq: u64) -> Result<Record, String> {
         let a = self
             .account(&self.record(INBOX, seq))?

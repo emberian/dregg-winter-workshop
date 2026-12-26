@@ -921,8 +921,9 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     let shares: Vec<_> = seats
         .iter_mut()
         .map(|s| {
-            s.record_finalized(&vault, r.seq, &hash).unwrap();
-            partial_decrypt_l1_inbox_entry(s, &vault, r.seq, &env).unwrap()
+            let finalized = l.record_finalized_epoch(r.seq, s).unwrap();
+            assert_eq!(finalized, env);
+            partial_decrypt_l1_inbox_entry(s, &vault, r.seq, &finalized).unwrap()
         })
         .collect();
     assert_eq!(

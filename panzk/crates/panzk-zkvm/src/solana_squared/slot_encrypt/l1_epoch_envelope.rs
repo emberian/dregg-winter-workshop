@@ -300,6 +300,11 @@ pub struct L1EpochSeatShare {
 }
 
 impl L1EpochSeatShare {
+    /// Check the public epoch binding before assigning an opening hint.
+    pub fn matches_epoch(&self, envelope: &L1EpochEnvelope) -> bool {
+        self.epoch == envelope.epoch && self.key_hash == envelope.key_hash
+    }
+
     /// Each reader advances in the same finalized kind-3 record order.
     /// Skips in the vault sequence consume no masks. Re-reading the same
     /// record is idempotent. Persist this cursor or replay from epoch start.
@@ -642,10 +647,7 @@ pub fn partial_decrypt_l1_inbox_entry(
     if sk_share.secret.is_empty() {
         return Err(L1EnvelopeError::Erased);
     }
-    if sk_share.epoch != env.epoch
-        || sk_share.key_hash != env.key_hash
-        || env.ciphertext.len() > L1EpochEnvelope::MAX_PLAINTEXT
-    {
+    if !sk_share.matches_epoch(env) || env.ciphertext.len() > L1EpochEnvelope::MAX_PLAINTEXT {
         return Err(Void);
     }
     let binding = binding(vault, finalized_inbox_seq, &env.envelope_hash());

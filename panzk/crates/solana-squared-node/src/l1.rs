@@ -797,6 +797,10 @@ impl From<Unlanded> for String {
 pub trait L1Rpc: Send + Sync {
     /// Accounts as they are in one slot.
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String>;
+    /// One rooted bank. Never downgrade to `accounts` on transports without finality.
+    fn finalized_accounts(&self, _keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        Err("this L1 transport does not support finalized reads".into())
+    }
     /// The same with the first `len` bytes of their data. For addresses that a stranger chose: an account may have ten megabytes.
     fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String>;
     /// The first `len` bytes of an account's data.
@@ -2512,6 +2516,10 @@ impl HttpRpc {
 impl L1Rpc for HttpRpc {
     fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
         self.accounts_by(keys, json!({ "encoding": "base64", "commitment": "confirmed" }))
+    }
+
+    fn finalized_accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.accounts_by(keys, json!({ "encoding": "base64", "commitment": "finalized" }))
     }
 
     fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {

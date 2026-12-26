@@ -333,6 +333,11 @@ impl L1Rpc for LiteSvmRpc {
         Ok(keys.iter().map(|k| l.account(k)).collect())
     }
 
+    // This single-bank simulator has no forks. Each committed transaction is final.
+    fn finalized_accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+        self.accounts(keys)
+    }
+
     fn receipts(&self, program: &Pubkey, vault: &Address) -> Result<Vec<(Pubkey, L1Account)>, String> {
         Ok(self.lock()?.receipts(program, vault))
     }
