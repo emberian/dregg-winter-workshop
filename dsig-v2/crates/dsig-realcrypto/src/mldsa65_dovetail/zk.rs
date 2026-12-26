@@ -1068,12 +1068,10 @@ mod tests {
                 &gate,
                 &bits,
             );
-            match asked {
-                Err(_) => {}
-                Ok(form) => {
-                    assert_eq!(form, acc, "both sides compute one form");
-                    assert_ne!(form.eval(&p.tape), form.rhs, "a wrong {name} cell ({cell}) satisfies the statement");
-                }
+            // The prover's own form differs here: a false sum-check claim makes its first round
+            // inconsistent, and the verifier's form follows the messages, not the table.
+            if let Ok(form) = asked {
+                assert_ne!(form.eval(&p.tape), form.rhs, "a wrong {name} cell ({cell}) satisfies the statement");
             }
         }
 
@@ -1125,11 +1123,20 @@ mod tests {
         times.sort();
         println!("MLDZ1 ten showings: proving time min {:?}, median {:?}, max {:?}", times[0], times[5], times[9]);
         let wires: Vec<Vec<u8>> = shows.iter().map(|s| s.0.to_bytes()).collect();
+        let fixed = |p: &DovetailZkProof| {
+            let b = p.bytes();
+            [b.gkr, b.bank_root, b.lift, b.module, b.gate_rounds, b.gate_values, b.bit_rounds, b.bit_values]
+        };
         for (s, wire) in shows.iter().zip(&wires) {
             assert_eq!(verify(&c, &s.1, &s.0).unwrap(), s.2);
-            // The wire has one length, whatever the showing.
-            assert_eq!(wire.len(), wires[0].len());
+            // Every part but two has one length. The bank's opening shares Merkle siblings between
+            // its queries and the tape's proof ends in a Golomb-Rice code: both lengths follow the
+            // showing's coins and masked opening, not the credential.
+            assert_eq!(fixed(&s.0), fixed(&shows[0].0));
+            assert_eq!(wire.len(), s.0.bytes().total());
         }
+        let (short, long) = (wires.iter().map(Vec::len).min().unwrap(), wires.iter().map(Vec::len).max().unwrap());
+        println!("MLDZ1 ten showings: {short} to {long} B; {:?}", shows[0].0.bytes());
 
         // No field element, masked integer or commitment of one showing is in another.
         for i in 0..10 {
