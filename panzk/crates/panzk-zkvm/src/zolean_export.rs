@@ -1132,6 +1132,7 @@ pub struct DagArena {
     pub levels: Vec<ArenaLevel>,
     pub exprs: Vec<ArenaExpr>,
     lvl_map: HashMap<LvlKey, LvlId>,
+    numeral_lvls: Vec<LvlId>,
     expr_map: HashMap<ExprKey, ExprId>,
     hash48_map: HashMap<BinDigest, ExprId>,
     opaque_by_hash256: HashMap<[u64; 4], (usize, Option<ExprId>)>,
@@ -1148,6 +1149,7 @@ impl DagArena {
             levels: Vec::new(),
             exprs: Vec::new(),
             lvl_map: HashMap::new(),
+            numeral_lvls: Vec::new(),
             expr_map: HashMap::new(),
             hash48_map: HashMap::new(),
             opaque_by_hash256: HashMap::new(),
@@ -1160,6 +1162,7 @@ impl DagArena {
         let nil = arena.intern_lvl(ZoleanLevelKind::ListNil);
         let prop = arena.intern_expr(ZoleanExprKind::Sort(z));
         arena.zero_lvl = z;
+        arena.numeral_lvls.push(z);
         arena.nil_ulst = nil;
         arena.prop_expr = prop;
         arena
@@ -1217,11 +1220,13 @@ impl DagArena {
     }
 
     pub fn intern_lvl_nat(&mut self, n: u64) -> LvlId {
-        let mut cur = self.zero_lvl;
-        for _ in 0..n {
-            cur = self.intern_lvl(ZoleanLevelKind::Succ(cur));
+        let n = usize::try_from(n).expect("level fits the arena");
+        while self.numeral_lvls.len() <= n {
+            let prev = *self.numeral_lvls.last().expect("zero level");
+            let next = self.intern_lvl(ZoleanLevelKind::Succ(prev));
+            self.numeral_lvls.push(next);
         }
-        cur
+        self.numeral_lvls[n]
     }
 
     pub fn intern_ulst(&mut self, us: &[LvlId]) -> LvlId {
@@ -1242,19 +1247,27 @@ impl DagArena {
     }
 
     pub fn inst_lvl(&mut self, lvl: LvlId, subst: &[LvlId]) -> LvlId {
+        self.inst_lvl_memo(lvl, subst, &mut HashMap::new())
+    }
+
+    // The cache belongs to a single substitution, including all levels of one expression.
+    fn inst_lvl_memo(&mut self, lvl: LvlId, subst: &[LvlId], memo: &mut HashMap<LvlId, LvlId>) -> LvlId {
         if !self.levels[lvl as usize].has_param || subst.is_empty() {
             return lvl;
         }
-        match self.levels[lvl as usize].kind {
+        if let Some(&result) = memo.get(&lvl) {
+            return result;
+        }
+        let result = match self.levels[lvl as usize].kind {
             ZoleanLevelKind::Zero => lvl,
             ZoleanLevelKind::Param(p) => subst.get(p as usize).copied().unwrap_or(lvl),
             ZoleanLevelKind::Succ(u) => {
-                let u2 = self.inst_lvl(u, subst);
+                let u2 = self.inst_lvl_memo(u, subst, memo);
                 self.intern_lvl(ZoleanLevelKind::Succ(u2))
             }
             ZoleanLevelKind::Max(a, b) => {
-                let a2 = self.inst_lvl(a, subst);
-                let b2 = self.inst_lvl(b, subst);
+                let a2 = self.inst_lvl_memo(a, subst, memo);
+                let b2 = self.inst_lvl_memo(b, subst, memo);
                 let la = self.levels[a2 as usize];
                 let lb = self.levels[b2 as usize];
                 if !la.has_param && !lb.has_param {
@@ -1264,8 +1277,8 @@ impl DagArena {
                 }
             }
             ZoleanLevelKind::Imax(a, b) => {
-                let a2 = self.inst_lvl(a, subst);
-                let b2 = self.inst_lvl(b, subst);
+                let a2 = self.inst_lvl_memo(a, subst, memo);
+                let b2 = self.inst_lvl_memo(b, subst, memo);
                 let la = self.levels[a2 as usize];
                 let lb = self.levels[b2 as usize];
                 if !lb.has_param && lb.lval == 0 {
@@ -1278,11 +1291,13 @@ impl DagArena {
             }
             ZoleanLevelKind::ListNil => lvl,
             ZoleanLevelKind::ListCons(hd, tl) => {
-                let h2 = self.inst_lvl(hd, subst);
-                let t2 = self.inst_lvl(tl, subst);
+                let h2 = self.inst_lvl_memo(hd, subst, memo);
+                let t2 = self.inst_lvl_memo(tl, subst, memo);
                 self.intern_lvl(ZoleanLevelKind::ListCons(h2, t2))
             }
-        }
+        };
+        memo.insert(lvl, result);
+        result
     }
 
     /// Normalize a closed level to its canonical numeric value (`None` if parametric).
@@ -1585,7 +1600,7 @@ impl DagArena {
 
     pub fn inst_levels_expr(&mut self, e: ExprId, subst: &[LvlId]) -> ExprId {
         let mut memo = HashMap::new();
-        self.inst_levels_expr_memo(e, subst, &mut memo)
+        self.inst_levels_expr_memo(e, subst, &mut memo, &mut HashMap::new())
     }
 
     fn inst_levels_expr_memo(
@@ -1593,6 +1608,7 @@ impl DagArena {
         e: ExprId,
         subst: &[LvlId],
         memo: &mut HashMap<ExprId, ExprId>,
+        levels: &mut HashMap<LvlId, LvlId>,
     ) -> ExprId {
         if !self.exprs[e as usize].has_lparam || subst.is_empty() {
             return e;
@@ -1606,11 +1622,11 @@ impl DagArena {
             | ZoleanExprKind::LitNat(_)
             | ZoleanExprKind::OpaqueSubterm { .. } => e,
             ZoleanExprKind::Sort(u) => {
-                let u2 = self.inst_lvl(u, subst);
+                let u2 = self.inst_lvl_memo(u, subst, levels);
                 self.intern_expr(ZoleanExprKind::Sort(u2))
             }
             ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, ctor_env_idx } => {
-                let u2 = self.inst_lvl(ulst, subst);
+                let u2 = self.inst_lvl_memo(ulst, subst, levels);
                 self.intern_expr(ZoleanExprKind::Const {
                     const_id,
                     ulst: u2,
@@ -1619,28 +1635,28 @@ impl DagArena {
                 })
             }
             ZoleanExprKind::App(f, a) => {
-                let f2 = self.inst_levels_expr_memo(f, subst, memo);
-                let a2 = self.inst_levels_expr_memo(a, subst, memo);
+                let f2 = self.inst_levels_expr_memo(f, subst, memo, levels);
+                let a2 = self.inst_levels_expr_memo(a, subst, memo, levels);
                 self.intern_expr(ZoleanExprKind::App(f2, a2))
             }
             ZoleanExprKind::Lam(t, b) => {
-                let t2 = self.inst_levels_expr_memo(t, subst, memo);
-                let b2 = self.inst_levels_expr_memo(b, subst, memo);
+                let t2 = self.inst_levels_expr_memo(t, subst, memo, levels);
+                let b2 = self.inst_levels_expr_memo(b, subst, memo, levels);
                 self.intern_expr(ZoleanExprKind::Lam(t2, b2))
             }
             ZoleanExprKind::ForallE(t, b) => {
-                let t2 = self.inst_levels_expr_memo(t, subst, memo);
-                let b2 = self.inst_levels_expr_memo(b, subst, memo);
+                let t2 = self.inst_levels_expr_memo(t, subst, memo, levels);
+                let b2 = self.inst_levels_expr_memo(b, subst, memo, levels);
                 self.intern_expr(ZoleanExprKind::ForallE(t2, b2))
             }
             ZoleanExprKind::LetE(t, v, b) => {
-                let t2 = self.inst_levels_expr_memo(t, subst, memo);
-                let v2 = self.inst_levels_expr_memo(v, subst, memo);
-                let b2 = self.inst_levels_expr_memo(b, subst, memo);
+                let t2 = self.inst_levels_expr_memo(t, subst, memo, levels);
+                let v2 = self.inst_levels_expr_memo(v, subst, memo, levels);
+                let b2 = self.inst_levels_expr_memo(b, subst, memo, levels);
                 self.intern_expr(ZoleanExprKind::LetE(t2, v2, b2))
             }
             ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
-                let e2 = self.inst_levels_expr_memo(expr, subst, memo);
+                let e2 = self.inst_levels_expr_memo(expr, subst, memo, levels);
                 self.intern_expr(ZoleanExprKind::Proj { struct_id, field_idx, expr: e2 })
             }
         };
@@ -2559,7 +2575,7 @@ impl HolographicExportEnv {
                 _ => continue,
             };
             if expr_contains_proj(&arena, val) {
-                let desugared = desugar_projs_in_expr(&mut arena, &decls, val, &[])?;
+                let desugared = desugar_projs_in_expr(&mut arena, &decls, val)?;
                 if let Some(d) = decls.get_mut(&def_cid) {
                     if let CompiledDeclKind::Def { ref mut val, .. } = d.kind {
                         *val = desugared;
@@ -2613,11 +2629,12 @@ impl HolographicExportEnv {
             }
         }
         // Scan all `#EC` nodes in `file` for closed universe instantiations.
+        let mut closed_levels = HashMap::new();
         for ex in file.exprs.values() {
             if let ExportExpr::Const(nid, lvls) = ex {
                 if let Ok(sname) = file.name_str(*nid) {
                     if let Some(&cid) = name_to_const_id.get(sname) {
-                        if let Some(vals) = eval_export_lvls_closed(file, lvls) {
+                        if let Some(vals) = eval_export_lvls_closed(file, lvls, &mut closed_levels) {
                             if vals.len() == decls[&cid].num_lparams as usize {
                                 inst_sets.entry(cid).or_default().insert(vals);
                             }
@@ -2657,7 +2674,7 @@ impl HolographicExportEnv {
                 let raw = lower_export_expr(file, id, lparams, &name_to_const_id, &mut arena)?;
                 let inst_e = arena.inst_levels_expr(raw, &subst);
                 let clean = if expr_contains_proj(&arena, inst_e) {
-                    desugar_projs_in_expr(&mut arena, &decls, inst_e, &[])?
+                    desugar_projs_in_expr(&mut arena, &decls, inst_e)?
                 } else {
                     inst_e
                 };
@@ -3460,36 +3477,42 @@ fn lower_str_lit(
 fn eval_export_lvl_closed_guarded(
     file: &LeanExportFile,
     lid: ExportLvlId,
-    visiting: &mut HashSet<ExportLvlId>,
+    memo: &mut HashMap<ExportLvlId, Option<u64>>,
 ) -> Option<u64> {
-    if !visiting.insert(lid) {
-        return None;
+    if let Some(&result) = memo.get(&lid) {
+        return result;
     }
+    // A back-edge sees None. A missing node, parameter or overflow also
+    // stays None on early return. IMax still evaluates its right operand first.
+    memo.insert(lid, None);
     let res = match *file.levels.get(&lid)? {
         ExportLevel::Zero => Some(0),
-        ExportLevel::Succ(u) => eval_export_lvl_closed_guarded(file, u, visiting)?.checked_add(1),
+        ExportLevel::Succ(u) => eval_export_lvl_closed_guarded(file, u, memo)?.checked_add(1),
         ExportLevel::Max(a, b) => Some(
-            eval_export_lvl_closed_guarded(file, a, visiting)?
-                .max(eval_export_lvl_closed_guarded(file, b, visiting)?),
+            eval_export_lvl_closed_guarded(file, a, memo)?
+                .max(eval_export_lvl_closed_guarded(file, b, memo)?),
         ),
         ExportLevel::IMax(a, b) => {
-            let vb = eval_export_lvl_closed_guarded(file, b, visiting)?;
+            let vb = eval_export_lvl_closed_guarded(file, b, memo)?;
             if vb == 0 {
                 Some(0)
             } else {
-                Some(eval_export_lvl_closed_guarded(file, a, visiting)?.max(vb))
+                Some(eval_export_lvl_closed_guarded(file, a, memo)?.max(vb))
             }
         }
         ExportLevel::Param(_) => None,
     };
-    visiting.remove(&lid);
+    memo.insert(lid, res);
     res
 }
 
-fn eval_export_lvls_closed(file: &LeanExportFile, lvls: &[ExportLvlId]) -> Option<Vec<u64>> {
-    let mut visiting = HashSet::new();
+fn eval_export_lvls_closed(
+    file: &LeanExportFile,
+    lvls: &[ExportLvlId],
+    memo: &mut HashMap<ExportLvlId, Option<u64>>,
+) -> Option<Vec<u64>> {
     lvls.iter()
-        .map(|&l| eval_export_lvl_closed_guarded(file, l, &mut visiting))
+        .map(|&l| eval_export_lvl_closed_guarded(file, l, memo))
         .collect()
 }
 
@@ -3575,13 +3598,36 @@ fn expr_has_proj_cached(
     res
 }
 
-/// Pure off-circuit type inference + `#EJ` -> `S.rec` desugaring for structure projections inside
-/// `#DEF` bodies and private `#THM` proofs (preserving exact Lean 4 kernel semantics in O(|DAG|)!).
+/// One stack for projection desugaring and its type inference. Opening two
+/// sibling binders gives distinct temporary names even after the first is popped.
+#[derive(Default)]
+struct ProjectionCtx {
+    decls: Vec<(u32, ExprId, Option<ExprId>)>,
+    next_fvar: u32,
+}
+
+impl ProjectionCtx {
+    fn scoped<T>(
+        &mut self,
+        ty: ExprId,
+        val: Option<ExprId>,
+        visit: impl FnOnce(&mut Self, u32) -> Result<T, ZoleanError>,
+    ) -> Result<T, ZoleanError> {
+        let x = self.next_fvar;
+        self.next_fvar = x.checked_add(1)
+            .ok_or_else(|| ZoleanError::InvalidWitness("projection variable overflow".into()))?;
+        self.decls.push((x, ty, val));
+        let result = visit(self, x);
+        self.decls.pop();
+        result
+    }
+}
+
+/// Desugar structure projections, sharing results within each binder context.
 fn desugar_projs_in_expr(
     arena: &mut DagArena,
     decls: &HashMap<u64, CompiledDecl>,
     e: ExprId,
-    ctx: &[(u32, ExprId, Option<ExprId>)],
 ) -> Result<ExprId, ZoleanError> {
     let mut has_proj_cache: HashMap<ExprId, bool> = HashMap::new();
     let mut memo: HashMap<(u64, ExprId), ExprId> = HashMap::new();
@@ -3590,7 +3636,7 @@ fn desugar_projs_in_expr(
         arena,
         decls,
         e,
-        ctx,
+        &mut ProjectionCtx::default(),
         0,
         &mut next_ctx_id,
         &mut has_proj_cache,
@@ -3603,7 +3649,7 @@ fn desugar_projs_memo(
     arena: &mut DagArena,
     decls: &HashMap<u64, CompiledDecl>,
     e: ExprId,
-    ctx: &[(u32, ExprId, Option<ExprId>)],
+    ctx: &mut ProjectionCtx,
     ctx_id: u64,
     next_ctx_id: &mut u64,
     has_proj_cache: &mut HashMap<ExprId, bool>,
@@ -3627,60 +3673,31 @@ fn desugar_projs_memo(
             let a2 = desugar_projs_memo(arena, decls, a, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?;
             Ok(arena.mk_app(f2, a2))
         }
-        ZoleanExprKind::Lam(ty, body) => {
+        kind @ (ZoleanExprKind::Lam(ty, body) | ZoleanExprKind::ForallE(ty, body)
+            | ZoleanExprKind::LetE(ty, _, body)) => {
             let ty2 = desugar_projs_memo(arena, decls, ty, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?;
+            let val2 = if let ZoleanExprKind::LetE(_, val, _) = kind {
+                Some(desugar_projs_memo(arena, decls, val, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?)
+            } else {
+                None
+            };
             let b2 = if expr_has_proj_cached(arena, body, has_proj_cache) {
-                let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-                let open_b = arena.inst_at_pure(0, fv, body);
-                let mut ctx2 = ctx.to_vec();
-                ctx2.push((x, ty2, None));
-                let cid2 = *next_ctx_id;
-                *next_ctx_id += 1;
-                let b2_open =
-                    desugar_projs_memo(arena, decls, open_b, &ctx2, cid2, next_ctx_id, has_proj_cache, memo)?;
-                arena.abstract_at_pure(x, 0, b2_open)
+                ctx.scoped(ty2, val2, |ctx, x| {
+                    let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                    let open_b = arena.inst_at_pure(0, fv, body);
+                    let cid = *next_ctx_id;
+                    *next_ctx_id += 1;
+                    let opened = desugar_projs_memo(arena, decls, open_b, ctx, cid, next_ctx_id, has_proj_cache, memo)?;
+                    Ok(arena.abstract_at_pure(x, 0, opened))
+                })?
             } else {
                 body
             };
-            Ok(arena.intern_expr(ZoleanExprKind::Lam(ty2, b2)))
-        }
-        ZoleanExprKind::ForallE(ty, body) => {
-            let ty2 = desugar_projs_memo(arena, decls, ty, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?;
-            let b2 = if expr_has_proj_cached(arena, body, has_proj_cache) {
-                let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-                let open_b = arena.inst_at_pure(0, fv, body);
-                let mut ctx2 = ctx.to_vec();
-                ctx2.push((x, ty2, None));
-                let cid2 = *next_ctx_id;
-                *next_ctx_id += 1;
-                let b2_open =
-                    desugar_projs_memo(arena, decls, open_b, &ctx2, cid2, next_ctx_id, has_proj_cache, memo)?;
-                arena.abstract_at_pure(x, 0, b2_open)
-            } else {
-                body
-            };
-            Ok(arena.intern_expr(ZoleanExprKind::ForallE(ty2, b2)))
-        }
-        ZoleanExprKind::LetE(ty, val, body) => {
-            let ty2 = desugar_projs_memo(arena, decls, ty, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?;
-            let val2 = desugar_projs_memo(arena, decls, val, ctx, ctx_id, next_ctx_id, has_proj_cache, memo)?;
-            let b2 = if expr_has_proj_cached(arena, body, has_proj_cache) {
-                let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-                let open_b = arena.inst_at_pure(0, fv, body);
-                let mut ctx2 = ctx.to_vec();
-                ctx2.push((x, ty2, Some(val2)));
-                let cid2 = *next_ctx_id;
-                *next_ctx_id += 1;
-                let b2_open =
-                    desugar_projs_memo(arena, decls, open_b, &ctx2, cid2, next_ctx_id, has_proj_cache, memo)?;
-                arena.abstract_at_pure(x, 0, b2_open)
-            } else {
-                body
-            };
-            Ok(arena.intern_expr(ZoleanExprKind::LetE(ty2, val2, b2)))
+            Ok(arena.intern_expr(match val2 {
+                Some(v) => ZoleanExprKind::LetE(ty2, v, b2),
+                None if matches!(kind, ZoleanExprKind::Lam(..)) => ZoleanExprKind::Lam(ty2, b2),
+                None => ZoleanExprKind::ForallE(ty2, b2),
+            }))
         }
         ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
             let target =
@@ -3712,7 +3729,7 @@ fn desugar_projs_memo(
 
             // Infer target's type and extract `(ind_us, params)`.
             let target_ty = pure_infer_type(arena, decls, ctx, target)?;
-            let target_ty_whnf = pure_whnf(arena, decls, ctx, target_ty);
+            let target_ty_whnf = pure_whnf(arena, decls, &ctx.decls, target_ty);
             let (head, args) = arena.get_app_fn_args(target_ty_whnf);
             let ZoleanExprKind::Const { const_id: head_cid, ulst: ind_ulst, .. } =
                 arena.exprs[head as usize].kind
@@ -3739,7 +3756,7 @@ fn desugar_projs_memo(
             // Instantiate ctor type with `ind_us` and peel `nparams` leading Pis with `params`.
             let mut cur_ty = arena.inst_levels_expr(ctor_decl.ty, &ind_us);
             for &p in &args {
-                let cur_w = pure_whnf(arena, decls, ctx, cur_ty);
+                let cur_w = pure_whnf(arena, decls, &ctx.decls, cur_ty);
                 let ZoleanExprKind::ForallE(_, body) = arena.exprs[cur_w as usize].kind else {
                     return Err(ZoleanError::InvalidWitness("ctor type too short for params".into()));
                 };
@@ -3760,36 +3777,32 @@ fn desugar_projs_memo(
             // Build motive body (type of field `fidx` under `self : target_ty_whnf`).
             // For non-dependent fields `field_tys[fidx]` has `bvar_range == 0`; for dependent fields,
             // substitute earlier fields with recursive projections of `self` (`Bvar(0)`).
-            let mut motive_body = field_tys[fidx];
-            if arena.exprs[motive_body as usize].bvar_range > 0 {
-                // Open with a fresh fvar `self_x`, substitute earlier fields `0..fidx`, then abstract.
-                let self_x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
+            let (motive_body, mb_ty_w) = ctx.scoped(target_ty_whnf, None, |ctx, self_x| {
                 let self_fv = arena.intern_expr(ZoleanExprKind::Fvar(self_x as u64));
-                let mut ctx_m = ctx.to_vec();
-                ctx_m.push((self_x, target_ty_whnf, None));
-                let mut earlier_projs = Vec::with_capacity(fidx);
-                for j in 0..fidx {
-                    let pj = arena.intern_expr(ZoleanExprKind::Proj {
-                        struct_id,
-                        field_idx: j as u64,
-                        expr: self_fv,
-                    });
-                    earlier_projs.push(desugar_projs_in_expr(arena, decls, pj, &ctx_m)?);
+                let mut motive_body = field_tys[fidx];
+                if arena.exprs[motive_body as usize].bvar_range > 0 {
+                    let cid = *next_ctx_id;
+                    *next_ctx_id += 1;
+                    let mut earlier_projs = Vec::with_capacity(fidx);
+                    for j in 0..fidx {
+                        let pj = arena.intern_expr(ZoleanExprKind::Proj {
+                            struct_id,
+                            field_idx: j as u64,
+                            expr: self_fv,
+                        });
+                        earlier_projs.push(desugar_projs_memo(
+                            arena, decls, pj, ctx, cid, next_ctx_id, has_proj_cache, memo,
+                        )?);
+                    }
+                    for &ep in earlier_projs.iter().rev() {
+                        motive_body = arena.inst_at_pure(0, ep, motive_body);
+                    }
+                    motive_body = arena.abstract_at_pure(self_x, 0, motive_body);
                 }
-                for &ep in earlier_projs.iter().rev() {
-                    motive_body = arena.inst_at_pure(0, ep, motive_body);
-                }
-                motive_body = arena.abstract_at_pure(self_x, 0, motive_body);
-            }
-
-            // Determine motive sort universe `motive_u`.
-            let self_x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-            let self_fv = arena.intern_expr(ZoleanExprKind::Fvar(self_x as u64));
-            let mb_open = arena.inst_at_pure(0, self_fv, motive_body);
-            let mut ctx_m = ctx.to_vec();
-            ctx_m.push((self_x, target_ty_whnf, None));
-            let mb_ty = pure_infer_type(arena, decls, &ctx_m, mb_open)?;
-            let mb_ty_w = pure_whnf(arena, decls, &ctx_m, mb_ty);
+                let mb_open = arena.inst_at_pure(0, self_fv, motive_body);
+                let mb_ty = pure_infer_type(arena, decls, ctx, mb_open)?;
+                Ok((motive_body, pure_whnf(arena, decls, &ctx.decls, mb_ty)))
+            })?;
             let ZoleanExprKind::Sort(raw_motive_u) = arena.exprs[mb_ty_w as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("projection field type is not a Sort".into()));
             };
@@ -3922,11 +3935,11 @@ fn pure_whnf(
 fn pure_infer_type(
     arena: &mut DagArena,
     decls: &HashMap<u64, CompiledDecl>,
-    ctx: &[(u32, ExprId, Option<ExprId>)],
+    ctx: &mut ProjectionCtx,
     e: ExprId,
 ) -> Result<ExprId, ZoleanError> {
     match arena.exprs[e as usize].kind {
-        ZoleanExprKind::Fvar(x) => ctx
+        ZoleanExprKind::Fvar(x) => ctx.decls
             .iter()
             .rev()
             .find(|&&(id, _, _)| id as u64 == x)
@@ -3945,35 +3958,34 @@ fn pure_infer_type(
         }
         ZoleanExprKind::App(f, a) => {
             let f_ty = pure_infer_type(arena, decls, ctx, f)?;
-            let pi = pure_whnf(arena, decls, ctx, f_ty);
+            let pi = pure_whnf(arena, decls, &ctx.decls, f_ty);
             let ZoleanExprKind::ForallE(_, body) = arena.exprs[pi as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("pure_infer: expected ForallE".into()));
             };
             Ok(arena.inst_at_pure(0, a, body))
         }
         ZoleanExprKind::Lam(ty, body) => {
-            let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-            let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-            let open_b = arena.inst_at_pure(0, fv, body);
-            let mut ctx2 = ctx.to_vec();
-            ctx2.push((x, ty, None));
-            let b_ty = pure_infer_type(arena, decls, &ctx2, open_b)?;
+            let (x, b_ty) = ctx.scoped(ty, None, |ctx, x| {
+                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                let open_b = arena.inst_at_pure(0, fv, body);
+                let b_ty = pure_infer_type(arena, decls, ctx, open_b)?;
+                Ok((x, b_ty))
+            })?;
             let b_ty_abs = arena.abstract_at_pure(x, 0, b_ty);
             Ok(arena.intern_expr(ZoleanExprKind::ForallE(ty, b_ty_abs)))
         }
         ZoleanExprKind::ForallE(ty, body) => {
             let t_ty = pure_infer_type(arena, decls, ctx, ty)?;
-            let t_s = pure_whnf(arena, decls, ctx, t_ty);
+            let t_s = pure_whnf(arena, decls, &ctx.decls, t_ty);
             let ZoleanExprKind::Sort(u) = arena.exprs[t_s as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("pure_infer: Pi domain not a Sort".into()));
             };
-            let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-            let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-            let open_b = arena.inst_at_pure(0, fv, body);
-            let mut ctx2 = ctx.to_vec();
-            ctx2.push((x, ty, None));
-            let b_ty = pure_infer_type(arena, decls, &ctx2, open_b)?;
-            let b_s = pure_whnf(arena, decls, &ctx2, b_ty);
+            let b_s = ctx.scoped(ty, None, |ctx, x| {
+                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                let open_b = arena.inst_at_pure(0, fv, body);
+                let b_ty = pure_infer_type(arena, decls, ctx, open_b)?;
+                Ok(pure_whnf(arena, decls, &ctx.decls, b_ty))
+            })?;
             let ZoleanExprKind::Sort(v) = arena.exprs[b_s as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("pure_infer: Pi body not a Sort".into()));
             };
@@ -3981,12 +3993,12 @@ fn pure_infer_type(
             Ok(arena.intern_expr(ZoleanExprKind::Sort(im)))
         }
         ZoleanExprKind::LetE(ty, val, body) => {
-            let x = ctx.iter().map(|&(id, _, _)| id + 1).max().unwrap_or(0);
-            let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
-            let open_b = arena.inst_at_pure(0, fv, body);
-            let mut ctx2 = ctx.to_vec();
-            ctx2.push((x, ty, Some(val)));
-            let b_ty = pure_infer_type(arena, decls, &ctx2, open_b)?;
+            let (x, b_ty) = ctx.scoped(ty, Some(val), |ctx, x| {
+                let fv = arena.intern_expr(ZoleanExprKind::Fvar(x as u64));
+                let open_b = arena.inst_at_pure(0, fv, body);
+                let b_ty = pure_infer_type(arena, decls, ctx, open_b)?;
+                Ok((x, b_ty))
+            })?;
             let b_ty_abs = arena.abstract_at_pure(x, 0, b_ty);
             Ok(arena.inst_at_pure(0, val, b_ty_abs))
         }
@@ -4011,7 +4023,7 @@ fn pure_infer_type(
             })?;
             let ctor_decl = &decls[&ctor_id];
             let target_ty = pure_infer_type(arena, decls, ctx, expr)?;
-            let target_ty_whnf = pure_whnf(arena, decls, ctx, target_ty);
+            let target_ty_whnf = pure_whnf(arena, decls, &ctx.decls, target_ty);
             let (head, args) = arena.get_app_fn_args(target_ty_whnf);
             let ZoleanExprKind::Const { ulst: ind_ulst, .. } = arena.exprs[head as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("pure_infer: proj target ty not const".into()));
@@ -4019,14 +4031,14 @@ fn pure_infer_type(
             let ind_us = arena.ulst_to_vec(ind_ulst);
             let mut cur_ty = arena.inst_levels_expr(ctor_decl.ty, &ind_us);
             for &p in args.iter().take(ind_info.num_params as usize) {
-                let cur_w = pure_whnf(arena, decls, ctx, cur_ty);
+                let cur_w = pure_whnf(arena, decls, &ctx.decls, cur_ty);
                 let ZoleanExprKind::ForallE(_, body) = arena.exprs[cur_w as usize].kind else {
                     return Err(ZoleanError::InvalidWitness("pure_infer: proj ctor ty short".into()));
                 };
                 cur_ty = arena.inst_at_pure(0, p, body);
             }
             for j in 0..field_idx {
-                let cur_w = pure_whnf(arena, decls, ctx, cur_ty);
+                let cur_w = pure_whnf(arena, decls, &ctx.decls, cur_ty);
                 let ZoleanExprKind::ForallE(_, body) = arena.exprs[cur_w as usize].kind else {
                     return Err(ZoleanError::InvalidWitness("pure_infer: proj field ty short".into()));
                 };
@@ -4037,7 +4049,7 @@ fn pure_infer_type(
                 });
                 cur_ty = arena.inst_at_pure(0, pj, body);
             }
-            let cur_w = pure_whnf(arena, decls, ctx, cur_ty);
+            let cur_w = pure_whnf(arena, decls, &ctx.decls, cur_ty);
             let ZoleanExprKind::ForallE(dom, _) = arena.exprs[cur_w as usize].kind else {
                 return Err(ZoleanError::InvalidWitness("pure_infer: proj target field short".into()));
             };
@@ -4310,7 +4322,7 @@ impl<'a> ZoleanDerivationCompiler<'a> {
         let inst_ty = staging.inst_levels_expr(raw_ty, &subst);
         let inst_val = staging.inst_levels_expr(raw_val, &subst);
         let clean_val = if expr_contains_proj(&staging, inst_val) {
-            desugar_projs_in_expr(&mut staging, &env.decls, inst_val, &[])?
+            desugar_projs_in_expr(&mut staging, &env.decls, inst_val)?
         } else {
             inst_val
         };
@@ -8490,12 +8502,20 @@ impl<'a> PureM1Optimizer<'a> {
         self.shrink_verified(ctx0, pf, goal_ty)
     }
 
-    fn expr_dag_size(&self, root: ExprId) -> usize {
+    fn expr_dag_size_at_most(&self, root: ExprId, limit: usize) -> bool {
+        self.expr_dag_size_capped(root, limit) <= limit
+    }
+
+    /// Stop on the first distinct node over budget. usize::MAX requests the exact size.
+    fn expr_dag_size_capped(&self, root: ExprId, limit: usize) -> usize {
         let mut seen = HashSet::new();
         let mut stack = vec![root];
         while let Some(e) = stack.pop() {
             if !seen.insert(e) {
                 continue;
+            }
+            if seen.len() > limit {
+                break;
             }
             match self.arena.exprs[e as usize].kind {
                 ZoleanExprKind::App(f, a)
@@ -8618,11 +8638,12 @@ impl<'a> PureM1Optimizer<'a> {
                                 let w = self.pick_minimal_refl_witness(ctx, alpha, lhs, rhs);
                                 let refl_c = self.arena.mk_const(eq_refl_id, ulst);
                                 let cand = self.arena.mk_apps(refl_c, &[alpha, w]);
-                                let cand_sz = self.expr_dag_size(cand);
-                                let pf_sz = self.expr_dag_size(pf);
-                                let worth_it = cand != pf
-                                    && (cand_sz < pf_sz
-                                        || (!self.is_eq_refl_app(pf) && cand_sz <= pf_sz));
+                                // A tie wins only against a non-refl proof. The candidate has at least one node.
+                                let worth_it = cand != pf && {
+                                    let size = self.expr_dag_size_capped(cand, usize::MAX);
+                                    let threshold = if self.is_eq_refl_app(pf) { size } else { size - 1 };
+                                    !self.expr_dag_size_at_most(pf, threshold)
+                                };
                                 if worth_it {
                                     if let Some(cand_ty) = self.pure_infer_checked(ctx, cand) {
                                         if self.pure_is_def_eq(ctx, cand_ty, exp_w) {
@@ -9359,6 +9380,54 @@ mod tests {
             ),
             "ZoleanCert must use the uniform hiding opening"
         );
+    }
+
+    #[test]
+    fn shared_levels_visit_each_node_once_per_substitution() {
+        let mut arena = DagArena::new();
+        let mut u = arena.intern_lvl(ZoleanLevelKind::Param(0));
+        let mut file = LeanExportFile::parse("0.1.4").unwrap();
+        file.levels.insert(1, ExportLevel::Succ(0));
+        for i in 2..=65 {
+            u = arena.intern_lvl(ZoleanLevelKind::Max(u, u));
+            file.levels.insert(i, ExportLevel::Max(i - 1, i - 1));
+        }
+        let mut memo = HashMap::new();
+        let one = arena.intern_lvl_nat(1);
+        assert_eq!(arena.inst_lvl_memo(u, &[one], &mut memo), one);
+        assert_eq!(memo.len(), 65);
+        let zero = arena.zero_lvl;
+        assert_eq!(arena.inst_lvl(u, &[zero]), zero);
+        let mut closed = HashMap::new();
+        assert_eq!(eval_export_lvls_closed(&file, &[65, 64], &mut closed), Some(vec![1, 1]));
+        assert_eq!(closed.len(), 66);
+        file.levels.insert(66, ExportLevel::Succ(66));
+        file.levels.insert(67, ExportLevel::IMax(66, 0));
+        assert_eq!(eval_export_lvl_closed_guarded(&file, 66, &mut closed), None);
+        assert_eq!(eval_export_lvl_closed_guarded(&file, 67, &mut closed), Some(0));
+    }
+
+    #[test]
+    fn projection_stack_unwinds_and_dag_size_stops_at_seven() {
+        let mut ctx = ProjectionCtx::default();
+        let mut arena = DagArena::new();
+        let prop = arena.prop_expr;
+        let mut bad = arena.intern_expr(ZoleanExprKind::Proj { struct_id: 1, field_idx: 0, expr: prop });
+        for _ in 0..64 {
+            bad = arena.intern_expr(ZoleanExprKind::Lam(prop, bad));
+        }
+        let mut next = 1;
+        assert!(desugar_projs_memo(&mut arena, &HashMap::new(), bad, &mut ctx, 0, &mut next,
+            &mut HashMap::new(), &mut HashMap::new()).is_err());
+        assert!(ctx.decls.is_empty());
+        assert_eq!(ctx.next_fvar, 64);
+        let file = LeanExportFile::parse(REAL_LEAN4_CORPUS).unwrap();
+        let env = HolographicExportEnv::from_trusted_lean_export_prefix(&file, Some("ZoleanCorpus.lemma1")).unwrap();
+        let opt = PureM1Optimizer::new(&env, &mut arena, prop);
+        assert_eq!(opt.expr_dag_size_capped(bad, 6), 7);
+        assert!(!opt.expr_dag_size_at_most(bad, 6));
+        assert!(opt.expr_dag_size_at_most(bad, 66));
+        assert!(!opt.expr_dag_size_at_most(bad, 65));
     }
 
     #[test]

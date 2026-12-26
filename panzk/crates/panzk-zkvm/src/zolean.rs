@@ -14,7 +14,7 @@ pub mod hol_to_lean;
 pub mod kept;
 pub mod search;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use dsig_binfield::wire::{Reader, Writer};
@@ -921,15 +921,46 @@ impl HolographicEnv {
     }
 }
 
+/// Kahn's algorithm on internal references. Only the existence of an order is
+/// observable: neither translator emits declarations in worklist order.
+fn definitions_acyclic<K: Copy + Eq + std::hash::Hash>(uses: HashMap<K, HashSet<K>>) -> bool {
+    let mut remaining = HashMap::with_capacity(uses.len());
+    let mut users: HashMap<K, Vec<K>> = HashMap::new();
+    let mut ready = Vec::new();
+    for (name, deps) in uses {
+        if deps.is_empty() {
+            ready.push(name);
+        }
+        remaining.insert(name, deps.len());
+        for dep in deps {
+            users.entry(dep).or_default().push(name);
+        }
+    }
+    let mut settled = 0;
+    while let Some(name) = ready.pop() {
+        settled += 1;
+        if let Some(next) = users.get(&name) {
+            for user in next {
+                let count = remaining.get_mut(user).expect("user is a definition");
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(*user);
+                }
+            }
+        }
+    }
+    settled == remaining.len()
+}
+
 /// Whether every chain of definitions ends, for the definitions `(constant, value)` over `exprs`: what Lean
 /// `PanZk.ZkLean.EnvGrounded.Grounded` says of an environment. With `c` defined as `c + 1` the kernel's own rule would equate a number
 /// with its successor (`loop_joins`).
 fn unfoldings_end(exprs: &[ZoleanExprKind], defs: &[(u64, u32)]) -> bool {
-    let defined: BTreeSet<u64> = defs.iter().map(|d| d.0).collect();
+    let defined: HashSet<u64> = defs.iter().map(|d| d.0).collect();
     // The definitions each definition mentions.
-    let mut open: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut open: HashMap<u64, HashSet<u64>> = HashMap::new();
     for &(c, value) in defs {
-        let (mut todo, mut seen) = (vec![value], BTreeSet::new());
+        let (mut todo, mut seen) = (vec![value], HashSet::new());
         let mentions = open.entry(c).or_default();
         while let Some(e) = todo.pop() {
             if !seen.insert(e) {
@@ -944,20 +975,7 @@ fn unfoldings_end(exprs: &[ZoleanExprKind], defs: &[(u64, u32)]) -> bool {
             }
         }
     }
-    // Settle those that mention only settled ones, until none is left or none can be.
-    while !open.is_empty() {
-        let settled: Vec<u64> = open.iter().filter(|(_, m)| m.is_empty()).map(|(c, _)| *c).collect();
-        if settled.is_empty() {
-            return false;
-        }
-        for c in &settled {
-            open.remove(c);
-        }
-        for m in open.values_mut() {
-            m.retain(|d| !settled.contains(d));
-        }
-    }
-    true
+    definitions_acyclic(open)
 }
 
 // ------------------------------------------------------------------------------------------------

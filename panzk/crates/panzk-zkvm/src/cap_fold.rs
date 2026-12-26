@@ -31,7 +31,7 @@
 //! ([`CapRegistry::root`]), not the registry. A presentation is bound to its holder by a PQ
 //! signature of the leaf holder over the verifier's context ([`CapPresentation`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use dsig_binfield::BinZkProfile;
@@ -186,7 +186,7 @@ fn node_hash(l: &RegDigest, r: &RegDigest) -> RegDigest {
 pub type PathStep = (bool, RegDigest);
 
 /// A capability record (Lean: the 14 words of a record).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CapRecord {
     /// The parent's id (first 4 words of its digest); a root names whatever its authority chose.
     pub parent: [u64; 4],
@@ -273,7 +273,9 @@ struct RegistryEntry {
 /// an empty subtree of its height.
 #[derive(Clone, Debug)]
 pub struct CapRegistry {
-    roots: Vec<CapRecord>,
+    roots: HashSet<CapRecord>,
+    /// Revocation changes the leaf flag but never frees its id.
+    slots: HashMap<[u64; 4], usize>,
     entries: Vec<RegistryEntry>,
     /// Node `(level, index)` of every non-empty subtree; level `0` is the leaves.
     nodes: BTreeMap<(usize, usize), RegDigest>,
@@ -293,14 +295,12 @@ impl CapRegistry {
         for k in 0..CAP_REGISTRY_DEPTH {
             empty[k + 1] = node_hash(&empty[k], &empty[k]);
         }
-        Self { roots: Vec::new(), entries: Vec::new(), nodes: BTreeMap::new(), empty }
+        Self { roots: HashSet::new(), slots: HashMap::new(), entries: Vec::new(), nodes: BTreeMap::new(), empty }
     }
 
     /// Trust `root` as a parent for admissions (its digest is what verifiers pin).
     pub fn add_root(&mut self, root: CapRecord) {
-        if !self.roots.contains(&root) {
-            self.roots.push(root);
-        }
+        self.roots.insert(root);
     }
 
     fn node(&self, level: usize, index: usize) -> RegDigest {
@@ -332,8 +332,11 @@ impl CapRegistry {
         })
     }
 
-    fn known_parent(&self, parent: &CapRecord) -> bool {
-        self.roots.contains(parent) || self.entries.iter().any(|e| e.record == *parent && !e.revoked)
+    fn known_parent(&self, parent: &CapRecord, id: &[u64; 4]) -> bool {
+        self.roots.contains(parent) || self.slots.get(id).is_some_and(|&i| {
+            let entry = &self.entries[i];
+            entry.record == *parent && !entry.revoked
+        })
     }
 
     /// The digest the parent holder signs to admit `child`.
@@ -354,24 +357,25 @@ impl CapRegistry {
         parent_vk: &PqVerifierKey,
         signature: &PqSignature,
     ) -> Result<usize, CapFoldError> {
-        if !self.known_parent(parent) {
+        let parent_id = parent.cap_id();
+        if !self.known_parent(parent, &parent_id) {
             return Err(CapFoldError::UnknownParent);
         }
         let grantor = parent_vk.party_id();
         if party_words(&grantor) != parent.holder {
             return Err(CapFoldError::HolderMismatch);
         }
-        if child.parent != parent.cap_id() {
+        if child.parent != parent_id {
             return Err(CapFoldError::BrokenLink(0));
         }
         if !child.attenuates(parent) {
             return Err(CapFoldError::NotAttenuation(0));
         }
-        if !parent_vk.verify(DOM_CAP_GRANT, &Self::grant_digest(child), signature) {
+        let id = child.cap_id();
+        if !parent_vk.verify(DOM_CAP_GRANT, &words_bytes32(&id), signature) {
             return Err(CapFoldError::BadSignature);
         }
-        let id = child.cap_id();
-        if self.entries.iter().any(|e| e.record.cap_id() == id) {
+        if self.slots.contains_key(&id) {
             return Err(CapFoldError::DuplicateGrant);
         }
         if self.entries.len() == CAP_REGISTRY_SLOTS {
@@ -379,6 +383,7 @@ impl CapRegistry {
         }
         let slot = self.entries.len();
         self.entries.push(RegistryEntry { record: *child, grantor, revoked: false });
+        self.slots.insert(id, slot);
         self.set_leaf(slot, leaf_hash(slot, &id, 0));
         Ok(slot)
     }
@@ -415,7 +420,7 @@ impl CapRegistry {
 
     /// The slot holding `record`, if admitted.
     pub fn slot_of(&self, record: &CapRecord) -> Option<usize> {
-        self.entries.iter().position(|e| e.record == *record)
+        self.slots.get(&record.cap_id()).copied().filter(|&i| self.entries[i].record == *record)
     }
 }
 
@@ -829,6 +834,18 @@ mod tests {
     #[test]
     fn descriptor_loads_with_layout_shape() {
         CapFoldCircuit::load().unwrap();
+    }
+
+    #[test]
+    fn revoked_grant_keeps_its_slot_and_id() {
+        let mut wd = world(1);
+        let vk = wd.signers[0].verifier_key();
+        let sig = wd.registry.sign_revoke(&mut wd.signers[0], 0).unwrap();
+        wd.registry.revoke(0, &vk, &sig).unwrap();
+        let child = &wd.chain[0];
+        assert_eq!(wd.registry.slot_of(child), Some(0));
+        let grant = CapRegistry::sign_grant(&mut wd.signers[0], child).unwrap();
+        assert_eq!(wd.registry.admit(&wd.root, child, &vk, &grant), Err(CapFoldError::DuplicateGrant));
     }
 
     #[test]

@@ -447,15 +447,11 @@ impl<'a> Tr<'a> {
                 (c, of.collect())
             })
             .collect();
-        let mut made = HashSet::new();
-        while made.len() < uses.len() {
-            let next: Vec<u32> = uses.iter().filter(|(c, of)| !made.contains(*c) && of.is_subset(&made)).map(|(&c, _)| c).collect();
-            if next.is_empty() {
-                return Err(refused("a definition speaks of itself"));
-            }
-            made.extend(next);
+        if super::definitions_acyclic(uses) {
+            Ok(())
+        } else {
+            Err(refused("a definition speaks of itself"))
         }
-        Ok(())
     }
 
     fn push(&mut self, k: ZoleanExprKind) -> u32 {
@@ -825,6 +821,18 @@ mod tests {
         let (bo, q) = (b.bool_ty(), b.name(&["nobody"]));
         let (q, none) = (b.konst(q, bo), b.hlist(&[]));
         assert!(translate(&b.peek(), &defs, none, q, &names).is_err());
+    }
+
+    #[test]
+    fn definition_chain_and_diamond() {
+        let mut graph = HashMap::from([(0, HashSet::new()), (1, HashSet::from([0])),
+            (2, HashSet::from([0])), (3, HashSet::from([1, 2]))]);
+        for i in 4..1024 {
+            graph.insert(i, HashSet::from([i - 1]));
+        }
+        assert!(super::super::definitions_acyclic(graph.clone()));
+        graph.get_mut(&0).unwrap().insert(1023);
+        assert!(!super::super::definitions_acyclic(graph));
     }
 
     /// What HOL's kernel would not define is no definition here.

@@ -25,7 +25,7 @@
 //! program, or admitted nowhere, is refused before any proof is looked at. Several circuits may be
 //! admitted for one program ([`AdmittedVkRegistry::keys_for`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use dsig_realcrypto::sha256::sha256;
@@ -210,12 +210,21 @@ pub struct AdmittedVkRegistry {
     /// Whether an admission proof must be smooth-bucket padded.
     padded: bool,
     admitted: Vec<AdmittedVk>,
+    by_pair: HashMap<(Digest50, Digest50), usize>,
+    by_program: HashMap<Digest50, Vec<usize>>,
 }
 
 impl AdmittedVkRegistry {
     /// A registry that checks every proof at [`FLOOR_PROFILE`].
     pub fn new(iface: VkInterface) -> Self {
-        AdmittedVkRegistry { iface, profile: FLOOR_PROFILE, padded: true, admitted: Vec::new() }
+        Self {
+            iface,
+            profile: FLOOR_PROFILE,
+            padded: true,
+            admitted: Vec::new(),
+            by_pair: HashMap::new(),
+            by_program: HashMap::new(),
+        }
     }
 
     /// An explicitly reduced-profile registry for tests that need small, fast proofs.
@@ -226,7 +235,7 @@ impl AdmittedVkRegistry {
     #[doc(hidden)]
     pub fn with_profile_for_testing(iface: VkInterface, profile: BinZkProfile) -> Self {
         assert_eq!(profile, BinZkProfile::Everyday80, "the testing registry is deliberately reduced-profile");
-        AdmittedVkRegistry { iface, profile, padded: true, admitted: Vec::new() }
+        Self { profile, ..Self::new(iface) }
     }
 
     /// Take hiding proofs without smooth-bucket padding too. Such a proof shows how often each
@@ -264,23 +273,25 @@ impl AdmittedVkRegistry {
             return Err(VkAdmitError::Checked(crate::checked::WAITS.into()));
         }
         let (prog_digest, vk_digest) = (prog.digest(), vk.digest());
-        if let Some(i) = self.admitted.iter().position(|a| a.prog_digest == prog_digest && a.vk_digest == vk_digest) {
+        if let Some(&i) = self.by_pair.get(&(prog_digest, vk_digest)) {
             return Ok(&self.admitted[i]);
         }
         let key = compile_vk(&prog, &vk).map_err(VkAdmitError::Claim)?;
+        let i = self.admitted.len();
+        self.by_pair.insert((prog_digest, vk_digest), i);
+        self.by_program.entry(prog_digest).or_default().push(i);
         self.admitted.push(AdmittedVk { cost: vk.cost(), prog, vk, prog_digest, vk_digest, goal_hash, key });
         Ok(self.admitted.last().expect("just pushed"))
     }
 
     /// Every circuit admitted for the program with digest `prog`.
     pub fn keys_for<'a>(&'a self, prog: &Digest50) -> impl Iterator<Item = &'a AdmittedVk> + use<'a> {
-        let prog = *prog;
-        self.admitted.iter().filter(move |a| a.prog_digest == prog)
+        self.by_program.get(prog).into_iter().flatten().map(|&i| &self.admitted[i])
     }
 
     /// The admitted circuit with digest `vk` for the program with digest `prog`.
     pub fn key(&self, prog: &Digest50, vk: &Digest50) -> Option<&AdmittedVk> {
-        self.admitted.iter().find(|a| &a.prog_digest == prog && &a.vk_digest == vk)
+        self.by_pair.get(&(*prog, *vk)).map(|&i| &self.admitted[i])
     }
 
     /// The circuit admitted for `prog` with the fewest constraints. That is not the cheapest to

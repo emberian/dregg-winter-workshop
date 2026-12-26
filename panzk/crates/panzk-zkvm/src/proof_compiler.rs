@@ -19,7 +19,7 @@
 //!   `(FastCheckOk -> Goal)` linked via [`ZoleanCert::prove_modus_ponens_link`] over
 //!   `DRGLINK/BUS/v1` (`ZKU1`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
@@ -67,6 +67,7 @@ pub struct ProofCompileStats {
     pub facts_before: usize,
     pub facts_after: usize,
     pub scaffolding_elims: usize,
+    /// Premise and root redirects, rule rewrites and newly emitted replacements.
     pub prop_dag_merges: usize,
     pub cert_cuts_applied: usize,
 }
@@ -140,7 +141,7 @@ impl ProofCompiler {
         self
     }
 
-    /// Compile a known [`ZoleanWitness`] into an equivalent minimal-cost [`ZoleanWitness`] under
+    /// Share and prune a [`ZoleanWitness`] using premise citation costs under
     /// the identical universal `zklean_semvm.sembook` `book_digest`.
     pub fn compile(
         &self,
@@ -159,7 +160,7 @@ impl ProofCompiler {
         // ----------------------------------------------------------------------------------------
         // Step 1: Structural hash-consing of `levels` and `exprs`
         // ----------------------------------------------------------------------------------------
-        hash_cons_levels_and_exprs(&mut work);
+        let mut expr_ids = hash_cons_levels_and_exprs(&mut work);
 
         // ----------------------------------------------------------------------------------------
         // Step 2 (Pass 4): `CertCut` computational reflection (`R_14: NatArith` + `CertCutRule`s)
@@ -168,7 +169,7 @@ impl ProofCompiler {
         // only append nodes until pruning, so hash each node at most once.
         let mut meta = CompilerMeta::default();
         extend_meta(&mut meta, &work.levels, &work.exprs)?;
-        cert_cuts_applied += self.apply_cert_cuts(env, &mut work, &meta.exprs)?;
+        cert_cuts_applied += self.apply_cert_cuts(env, &mut work, &meta.exprs, &mut expr_ids)?;
 
         // ----------------------------------------------------------------------------------------
         // Step 3 (Pass 1): Eliminate reflexive `TyConv`, `Trans`, `Symm(Symm)`, `CongApp(Refl, Refl)`
@@ -181,17 +182,18 @@ impl ProofCompiler {
         // ----------------------------------------------------------------------------------------
         for _ in 0..4 {
             extend_meta(&mut meta, &work.levels, &work.exprs)?;
-            let merged = quotient_prop_and_duplicate_facts(&mut work, &meta.exprs)?;
-            if merged == 0 {
+            let progress = quotient_prop_and_duplicate_facts(&mut work, &meta.exprs, &mut expr_ids);
+            if !progress.changed() {
                 break;
             }
-            prop_dag_merges += merged;
+            prop_dag_merges += progress.total();
             scaffolding_elims += eliminate_fact_scaffolding(&mut work);
         }
 
         // ----------------------------------------------------------------------------------------
         // Step 5: Backward reachability pruning across `facts`, `exprs`, and `levels`
         // ----------------------------------------------------------------------------------------
+        drop(expr_ids);
         drop(meta);
         prune_unreachable_dag(&mut work)?;
 
@@ -214,6 +216,7 @@ impl ProofCompiler {
         env: &HolographicEnv,
         wit: &mut ZoleanWitness,
         expr_meta: &[MiniExprMeta],
+        expr_ids: &mut ExprIds,
     ) -> Result<usize, ZoleanError> {
         let mut cuts = 0usize;
 
@@ -289,6 +292,7 @@ impl ProofCompiler {
                     }
                     let c_expr = intern_expr(
                         &mut wit.exprs,
+                        expr_ids,
                         ZoleanExprKind::Const {
                             const_id,
                             ulst: nil_ulst,
@@ -347,6 +351,7 @@ impl ProofCompiler {
                     }
                     let h_expr = intern_expr(
                         &mut wit.exprs,
+                        expr_ids,
                         ZoleanExprKind::Fvar(u64::from(IMPORT_FVAR_BASE) + port_idx as u64),
                     );
                     let use_idx = wit.facts.len();
@@ -387,14 +392,22 @@ fn intern_level(levels: &mut Vec<ZoleanLevelKind>, k: ZoleanLevelKind) -> u32 {
     }
 }
 
-fn intern_expr(exprs: &mut Vec<ZoleanExprKind>, k: ZoleanExprKind) -> u32 {
-    if let Some(pos) = exprs.iter().position(|x| *x == k) {
-        pos as u32
-    } else {
+type ExprIds = HashMap<ZoleanExprKind, u32>;
+
+fn index_exprs(exprs: &[ZoleanExprKind]) -> ExprIds {
+    let mut ids = ExprIds::with_capacity(exprs.len());
+    for (i, &k) in exprs.iter().enumerate() {
+        ids.entry(k).or_insert(i as u32);
+    }
+    ids
+}
+
+fn intern_expr(exprs: &mut Vec<ZoleanExprKind>, ids: &mut ExprIds, k: ZoleanExprKind) -> u32 {
+    *ids.entry(k).or_insert_with(|| {
         let id = exprs.len() as u32;
         exprs.push(k);
         id
-    }
+    })
 }
 
 fn level_key(k: ZoleanLevelKind) -> (u8, u64, u64) {
@@ -409,47 +422,8 @@ fn level_key(k: ZoleanLevelKind) -> (u8, u64, u64) {
     }
 }
 
-fn expr_key(k: ZoleanExprKind) -> (u8, u64, u64, u64, [u64; 4]) {
-    match k {
-        ZoleanExprKind::Bvar(i) => (0, i, 0, 0, [0; 4]),
-        ZoleanExprKind::Fvar(x) => (1, x, 0, 0, [0; 4]),
-        ZoleanExprKind::Sort(u) => (2, u as u64, 0, 0, [0; 4]),
-        ZoleanExprKind::Const { const_id, ulst, is_ctor_nf, ctor_env_idx } => (
-            3,
-            const_id,
-            (ulst as u64) | (u64::from(is_ctor_nf) << 32),
-            ctor_env_idx.unwrap_or(usize::MAX) as u64,
-            [0; 4],
-        ),
-        ZoleanExprKind::App(f, a) => (4, f as u64, a as u64, 0, [0; 4]),
-        ZoleanExprKind::Lam(d, b) => (5, d as u64, b as u64, 0, [0; 4]),
-        ZoleanExprKind::ForallE(d, b) => (6, d as u64, b as u64, 0, [0; 4]),
-        ZoleanExprKind::LetE(t, v, b) => (7, t as u64, v as u64, b as u64, [0; 4]),
-        ZoleanExprKind::LitNat(n) => (8, n, 0, 0, [0; 4]),
-        ZoleanExprKind::Proj { struct_id, field_idx, expr } => {
-            (9, struct_id, field_idx, expr as u64, [0; 4])
-        }
-        ZoleanExprKind::OpaqueSubterm {
-            has_fvar,
-            has_lparam,
-            is_ctor_nf,
-            bvar_range,
-            fvb,
-            expr_hash,
-            env_idx,
-        } => {
-            let flags = u64::from(has_fvar)
-                | (u64::from(has_lparam) << 1)
-                | (u64::from(is_ctor_nf) << 2)
-                | ((bvar_range as u64) << 16)
-                | ((fvb as u64) << 32);
-            (10, flags, env_idx as u64, 0, expr_hash)
-        }
-    }
-}
-
 /// Bottom-up structural hash-consing of `wit.levels` and `wit.exprs`, remapping all handles.
-fn hash_cons_levels_and_exprs(wit: &mut ZoleanWitness) {
+fn hash_cons_levels_and_exprs(wit: &mut ZoleanWitness) -> ExprIds {
     let mut new_levels: Vec<ZoleanLevelKind> = Vec::with_capacity(wit.levels.len());
     let mut lvl_memo: BTreeMap<(u8, u64, u64), u32> = BTreeMap::new();
     let mut l_map: Vec<u32> = vec![0; wit.levels.len()];
@@ -480,7 +454,7 @@ fn hash_cons_levels_and_exprs(wit: &mut ZoleanWitness) {
     wit.levels = new_levels;
 
     let mut new_exprs: Vec<ZoleanExprKind> = Vec::with_capacity(wit.exprs.len());
-    let mut expr_memo: BTreeMap<(u8, u64, u64, u64, [u64; 4]), u32> = BTreeMap::new();
+    let mut expr_memo = ExprIds::with_capacity(wit.exprs.len());
     let mut e_map: Vec<u32> = vec![0; wit.exprs.len()];
     for (i, &ek) in wit.exprs.iter().enumerate() {
         let mapped = match ek {
@@ -531,16 +505,11 @@ fn hash_cons_levels_and_exprs(wit: &mut ZoleanWitness) {
                 env_idx,
             },
         };
-        let key = expr_key(mapped);
-        let id = *expr_memo.entry(key).or_insert_with(|| {
-            let id = new_exprs.len() as u32;
-            new_exprs.push(mapped);
-            id
-        });
-        e_map[i] = id;
+        e_map[i] = intern_expr(&mut new_exprs, &mut expr_memo, mapped);
     }
     wit.exprs = new_exprs;
     remap_witness_expr_and_lvl_handles(wit, &l_map, &e_map);
+    expr_memo
 }
 
 /// Whether a fact's `c_field` is an expression handle (its type in class 0). In class 4 the argument
@@ -938,7 +907,7 @@ impl Typings {
 }
 
 /// Replace the context and every premise of `f` by its image.
-pub(crate) fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> usize) {
+pub(crate) fn remap_fact_premise_refs(f: &mut ZoleanFactStep, mut resolve: impl FnMut(usize) -> usize) {
     if f.g_ctx != EMPTY_CTX_SENTINEL {
         f.g_ctx = resolve(f.g_ctx as usize) as u32;
     }
@@ -1121,6 +1090,23 @@ fn compute_fact_subdag_costs(facts: &[ZoleanFactStep]) -> Vec<usize> {
     memo.into_iter().map(|c| c.unwrap_or(1)).collect()
 }
 
+#[derive(Default)]
+struct QuotientProgress {
+    redirects: usize,
+    rewrites: usize,
+    emitted: usize,
+}
+
+impl QuotientProgress {
+    fn total(&self) -> usize {
+        self.redirects + self.rewrites + self.emitted
+    }
+
+    fn changed(&self) -> bool {
+        self.total() != 0
+    }
+}
+
 /// Pass 2:
 /// 1. Deduplicate identical fact tuples `(cls, n3_or_cut, op_tag, g_ctx, c_field, a_expr, b_expr, f3_lo, f3_hi)`
 ///    (excluding `cls == 2` `CTX` declaration identity nodes only when distinct, though identical `CTX`
@@ -1132,73 +1118,40 @@ fn compute_fact_subdag_costs(facts: &[ZoleanFactStep]) -> Vec<usize> {
 fn quotient_prop_and_duplicate_facts(
     wit: &mut ZoleanWitness,
     expr_meta: &[MiniExprMeta],
-) -> Result<usize, ZoleanError> {
+    expr_ids: &mut ExprIds,
+) -> QuotientProgress {
     let nf = wit.facts.len();
+    let mut progress = QuotientProgress::default();
     if nf == 0 {
-        return Ok(0);
+        return progress;
     }
     let costs = compute_fact_subdag_costs(&wit.facts);
-    let mut merges = 0usize;
+    let old_goal = wit.goal_fact_idx;
 
-    // 2A. Exact fact-tuple deduplication (same `(cls, n3, op, g_ctx, c, a, b, lo, hi)` -> min-cost rep,
-    // keeping `cls == 2` `CTX` scope identity rows distinct):
-    type ExactKey = (u8, u16, u8, u32, u32, u32, u32, u32, u32);
-    let mut exact_best: BTreeMap<ExactKey, (usize, usize)> = BTreeMap::new();
+    // 2A. Keep context identity and the first cheapest derivation of each exact statement.
+    let exact_key = |f: &ZoleanFactStep, term: u32| {
+        (f.cls, f.n3_or_cut, f.op_tag, f.g_ctx, f.c_field, term, f.b_expr, f.f3_lo, f.f3_hi)
+    };
+    let mut exact_best = HashMap::with_capacity(nf);
     for (i, f) in wit.facts.iter().enumerate() {
-        if f.cls == 2 {
-            continue;
-        }
-        let key = (
-            f.cls,
-            f.n3_or_cut,
-            f.op_tag,
-            f.g_ctx,
-            f.c_field,
-            f.a_expr,
-            f.b_expr,
-            f.f3_lo,
-            f.f3_hi,
-        );
-        let c = costs[i];
-        match exact_best.get(&key) {
-            None => {
-                exact_best.insert(key, (i, c));
+        if f.cls != 2 {
+            let best = exact_best.entry(exact_key(f, f.a_expr)).or_insert(i);
+            if costs[i] < costs[*best] {
+                *best = i;
             }
-            Some(&(_, best_c)) if c < best_c => {
-                exact_best.insert(key, (i, c));
-            }
-            _ => {}
         }
     }
-
-    let mut exact_rep: Vec<usize> = (0..nf).collect();
-    for (i, f) in wit.facts.iter().enumerate() {
-        if f.cls == 2 {
-            continue;
-        }
-        let key = (
-            f.cls,
-            f.n3_or_cut,
-            f.op_tag,
-            f.g_ctx,
-            f.c_field,
-            f.a_expr,
-            f.b_expr,
-            f.f3_lo,
-            f.f3_hi,
-        );
-        let rep = exact_best[&key].0;
-        if rep != i {
-            exact_rep[i] = rep;
-            merges += 1;
-        }
+    let exact_rep: Vec<_> = wit.facts.iter().enumerate().map(|(i, f)| {
+        if f.cls == 2 { i } else { exact_best[&exact_key(f, f.a_expr)] }
+    }).collect();
+    // Duplicates stay in the table until pruning. Only a changed reference is progress.
+    for fact in &mut wit.facts {
+        remap_fact_premise_refs(fact, |p| {
+            progress.redirects += usize::from(exact_rep[p] != p);
+            exact_rep[p]
+        });
     }
-    if merges > 0 {
-        for i in 0..nf {
-            remap_fact_premise_refs(&mut wit.facts[i], |p| exact_rep[p]);
-        }
-        wit.goal_fact_idx = exact_rep[wit.goal_fact_idx];
-    }
+    wit.goal_fact_idx = exact_rep[old_goal];
 
     // 2B. Identify certified `Prop` expressions (`HasType g_ctx Q (.sort .zero)` — NEVER `Sort(0)` itself!):
     let prop_sorts: BTreeSet<u32> = wit
@@ -1241,7 +1194,7 @@ fn quotient_prop_and_duplicate_facts(
     };
 
     // Select minimum-cost `cls == 1` representative `p_min : Q` for every certified `(g_ctx, Q : Prop)`:
-    let mut costs = if merges == 0 {
+    let mut costs = if progress.redirects == 0 {
         costs
     } else {
         compute_fact_subdag_costs(&wit.facts)
@@ -1265,14 +1218,13 @@ fn quotient_prop_and_duplicate_facts(
 
     // Copy-on-write bottom-up `Prop` quotienting: never mutate an existing fact's `a_expr` in-place
     // (preserving concrete subterms for any `TyLam` / `TyLet` / dependent `TyApp` / `Op*` consumer);
-    // instead append a quotiented fact node whenever `new_a_expr != old_a_expr` and propagate it
-    // through `nondep_rep` + `prop_best`, letting `prune_unreachable_dag` drop 100% of dead branches!
+    // reuse or append the changed statement and propagate it through non-dependent uses.
     let mut nondep_rep: Vec<usize> = (0..nf).collect();
     let map_nondep = |rep_tbl: &[usize], idx: usize| -> usize {
         rep_tbl.get(idx).copied().unwrap_or(idx)
     };
     for i in 0..nf {
-        match wit.facts[i].rule.clone() {
+        let (term, rule) = match wit.facts[i].rule.clone() {
             ZoleanFactRule::CongSubstApp {
                 sub: 6,
                 lift_on_inst_eq,
@@ -1315,7 +1267,7 @@ fn quotient_prop_and_duplicate_facts(
                 let fn_term = wit.facts[new_p1].a_expr;
                 let arg_term = wit.facts[new_p2].a_expr;
                 let new_app_idx =
-                    intern_expr(&mut wit.exprs, ZoleanExprKind::App(fn_term, arg_term));
+                    intern_expr(&mut wit.exprs, expr_ids, ZoleanExprKind::App(fn_term, arg_term));
                 let new_rule = ZoleanFactRule::CongSubstApp {
                     sub: 6,
                     lift_on_inst_eq,
@@ -1328,34 +1280,7 @@ fn quotient_prop_and_duplicate_facts(
                     l1,
                     l2,
                 };
-                let new_cost = 1usize
-                    .saturating_add(costs[new_p1])
-                    .saturating_add(if new_p2 == new_p1 { 0 } else { costs[new_p2] });
-                let target_idx = if new_app_idx == wit.facts[i].a_expr {
-                    wit.facts[i].rule = new_rule;
-                    costs[i] = costs[i].min(new_cost);
-                    i
-                } else {
-                    let mut cloned = wit.facts[i].clone();
-                    cloned.a_expr = new_app_idx;
-                    cloned.rule = new_rule;
-                    let idx = wit.facts.len();
-                    wit.facts.push(cloned);
-                    costs.push(new_cost);
-                    if wit.goal_fact_idx == i && wit.reflect.is_none() {
-                        wit.goal_fact_idx = idx;
-                    }
-                    idx
-                };
-                nondep_rep[i] = target_idx;
-                let g_ctx = wit.facts[target_idx].g_ctx;
-                if is_cert_prop(g_ctx, body_e) {
-                    let key = (g_ctx, body_e);
-                    if prop_best.get(&key).is_none_or(|&(_, bc)| new_cost < bc) {
-                        prop_best.insert(key, (target_idx, new_cost));
-                    }
-                }
-                merges += 1;
+                (new_app_idx, new_rule)
             }
             ZoleanFactRule::EqStruct { sub: 4, p1: Some(p1), p2 } => {
                 let p1_cand = map_nondep(&nondep_rep, p1);
@@ -1368,43 +1293,40 @@ fn quotient_prop_and_duplicate_facts(
                     continue;
                 }
                 let p1_term = wit.facts[new_p1].a_expr;
-                let new_cost = 1usize.saturating_add(costs[new_p1]);
-                let target_idx = if p1_term == wit.facts[i].a_expr {
-                    wit.facts[i].rule = ZoleanFactRule::EqStruct {
-                        sub: 4,
-                        p1: Some(new_p1),
-                        p2,
-                    };
-                    costs[i] = costs[i].min(new_cost);
-                    i
-                } else {
-                    let mut cloned = wit.facts[i].clone();
-                    cloned.a_expr = p1_term;
-                    cloned.rule = ZoleanFactRule::EqStruct {
-                        sub: 4,
-                        p1: Some(new_p1),
-                        p2,
-                    };
-                    let idx = wit.facts.len();
-                    wit.facts.push(cloned);
-                    costs.push(new_cost);
-                    if wit.goal_fact_idx == i && wit.reflect.is_none() {
-                        wit.goal_fact_idx = idx;
-                    }
-                    idx
-                };
-                nondep_rep[i] = target_idx;
-                let g_ctx = wit.facts[target_idx].g_ctx;
-                let b_e = wit.facts[target_idx].b_expr;
-                if is_cert_prop(g_ctx, b_e) {
-                    let key = (g_ctx, b_e);
-                    if prop_best.get(&key).is_none_or(|&(_, bc)| new_cost < bc) {
-                        prop_best.insert(key, (target_idx, new_cost));
-                    }
-                }
-                merges += 1;
+                (p1_term, ZoleanFactRule::EqStruct { sub: 4, p1: Some(new_p1), p2 })
             }
-            _ => {}
+            _ => continue,
+        };
+        // Charge the same citations as the next round, including a conversion's
+        // second premise and the context. Otherwise a copy can look cheaper every round.
+        let candidate = ZoleanFactStep { a_expr: term, rule, ..wit.facts[i].clone() };
+        let new_cost = fact_premises(&candidate).fold(1usize, |sum, p| sum.saturating_add(costs[p]));
+        let key = exact_key(&candidate, term);
+        let target = if term == wit.facts[i].a_expr {
+            // Both match arms skip unchanged premises above.
+            wit.facts[i].rule = candidate.rule;
+            costs[i] = new_cost;
+            progress.rewrites += 1;
+            i
+        } else if let Some(&idx) = exact_best.get(&key).filter(|&&idx| costs[idx] <= new_cost) {
+            // Reuse even across rounds: the original may still feed a dependent use.
+            idx
+        } else {
+            let idx = wit.facts.len();
+            wit.facts.push(candidate);
+            costs.push(new_cost);
+            exact_best.insert(key, idx);
+            progress.emitted += 1;
+            idx
+        };
+        if wit.goal_fact_idx == i && wit.reflect.is_none() {
+            wit.goal_fact_idx = target;
+        }
+        nondep_rep[i] = target;
+        let f = &wit.facts[target];
+        let key = (f.g_ctx, f.b_expr);
+        if is_cert_prop(f.g_ctx, f.b_expr) && prop_best.get(&key).is_none_or(|&(_, bc)| costs[target] < bc) {
+            prop_best.insert(key, (target, costs[target]));
         }
     }
 
@@ -1415,14 +1337,12 @@ fn quotient_prop_and_duplicate_facts(
         && wit.facts[gf].g_ctx == EMPTY_CTX_SENTINEL
     {
         if let Some(&(rep, _)) = prop_best.get(&(EMPTY_CTX_SENTINEL, wit.goal_expr_idx)) {
-            if rep != gf {
-                wit.goal_fact_idx = rep;
-                merges += 1;
-            }
+            wit.goal_fact_idx = rep;
         }
     }
 
-    Ok(merges)
+    progress.redirects += usize::from(wit.goal_fact_idx != old_goal);
+    progress
 }
 
 /// Post-order reachable compaction across `facts`, `exprs`, and `levels`:
@@ -1857,18 +1777,19 @@ impl OneTimeFutamuraBridge {
             });
         }
 
-        let build_code_ast = |exprs: &mut Vec<ZoleanExprKind>, c: UpgradeCode| -> (u32, u32, u32, u32) {
+        let mut ids = index_exprs(&exprs);
+        let mut build_code_ast = |exprs: &mut Vec<ZoleanExprKind>, c: UpgradeCode| -> (u32, u32, u32, u32) {
             let s = act_exprs[c.on_spend as usize];
             let e = act_exprs[c.on_expire as usize];
             let n = act_exprs[c.on_spend_n as usize];
             let x = act_exprs[c.on_expired as usize];
-            let a1 = intern_expr(exprs, ZoleanExprKind::App(1, s));
-            let a2 = intern_expr(exprs, ZoleanExprKind::App(a1, e));
-            let a3 = intern_expr(exprs, ZoleanExprKind::App(a2, n));
-            let code_e = intern_expr(exprs, ZoleanExprKind::App(a3, x));
-            let fast_e = intern_expr(exprs, ZoleanExprKind::App(3, code_e));
-            let goal_e = intern_expr(exprs, ZoleanExprKind::App(2, code_e));
-            let imp_e = intern_expr(exprs, ZoleanExprKind::ForallE(fast_e, goal_e));
+            let a1 = intern_expr(exprs, &mut ids, ZoleanExprKind::App(1, s));
+            let a2 = intern_expr(exprs, &mut ids, ZoleanExprKind::App(a1, e));
+            let a3 = intern_expr(exprs, &mut ids, ZoleanExprKind::App(a2, n));
+            let code_e = intern_expr(exprs, &mut ids, ZoleanExprKind::App(a3, x));
+            let fast_e = intern_expr(exprs, &mut ids, ZoleanExprKind::App(3, code_e));
+            let goal_e = intern_expr(exprs, &mut ids, ZoleanExprKind::App(2, code_e));
+            let imp_e = intern_expr(exprs, &mut ids, ZoleanExprKind::ForallE(fast_e, goal_e));
             (code_e, fast_e, goal_e, imp_e)
         };
 
@@ -1932,8 +1853,10 @@ impl OneTimeFutamuraBridge {
                               seed_tag: u8|
          -> Result<ZoleanCert, ZoleanError> {
             let mut e_loc = exprs.clone();
+            let mut local_ids = index_exprs(&e_loc);
             let ax_e = intern_expr(
                 &mut e_loc,
+                &mut local_ids,
                 ZoleanExprKind::Const {
                     const_id: ax_id,
                     ulst: 1,
@@ -2067,8 +1990,10 @@ impl OneTimeFutamuraBridge {
             .ok_or(ZoleanError::UpgradeRefused("missing FastCheckOk env entry"))?;
 
         let mut hyp_exprs = self.shared_exprs.clone();
+        let mut local_ids = index_exprs(&hyp_exprs);
         let ax_e = intern_expr(
             &mut hyp_exprs,
+            &mut local_ids,
             ZoleanExprKind::Const {
                 const_id: fast_ax_id,
                 ulst: 1,
@@ -3070,10 +2995,11 @@ mod tests {
         }
 
         // Assemble left pair `And.intro_q branch0 branch1 : And Q Q` and right pair `And.intro_q branch2 branch3 : And Q Q`:
-        let app_iq_1 = intern_expr(&mut exprs, ZoleanExprKind::App(29, 13));
-        let app_iq_2 = intern_expr(&mut exprs, ZoleanExprKind::App(app_iq_1, 13));
-        let app_ip_1 = intern_expr(&mut exprs, ZoleanExprKind::App(30, app_iq_2));
-        let app_ip_2 = intern_expr(&mut exprs, ZoleanExprKind::App(app_ip_1, app_iq_2));
+        let mut ids = index_exprs(&exprs);
+        let app_iq_1 = intern_expr(&mut exprs, &mut ids, ZoleanExprKind::App(29, 13));
+        let app_iq_2 = intern_expr(&mut exprs, &mut ids, ZoleanExprKind::App(app_iq_1, 13));
+        let app_ip_1 = intern_expr(&mut exprs, &mut ids, ZoleanExprKind::App(30, app_iq_2));
+        let app_ip_2 = intern_expr(&mut exprs, &mut ids, ZoleanExprKind::App(app_ip_1, app_iq_2));
 
         let build_pair = |facts: &mut Vec<ZoleanFactStep>, b_left: usize, b_right: usize| -> usize {
             let fc = push(
@@ -3285,6 +3211,27 @@ mod tests {
             reflect: None,
         };
         (env, wit, 10)
+    }
+
+    #[test]
+    fn proof_compiler_duplicate_goal_stops_at_fixed_point() {
+        let (_, mut wit, _) = build_multibranch_unoptimized_witness();
+        wit.facts.truncate(1);
+        wit.facts.push(wit.facts[0].clone());
+        wit.goal_expr_idx = wit.facts[0].b_expr;
+        wit.goal_fact_idx = 1;
+        let mut ids = hash_cons_levels_and_exprs(&mut wit);
+        let meta = compute_expr_meta(&wit.levels, &wit.exprs).unwrap();
+        assert_eq!(quotient_prop_and_duplicate_facts(&mut wit, &meta, &mut ids).total(), 1);
+        assert_eq!(wit.goal_fact_idx, 0);
+        assert!(!quotient_prop_and_duplicate_facts(&mut wit, &meta, &mut ids).changed());
+        assert_eq!(wit.facts.len(), 2);
+        let before = wit.exprs.len();
+        for i in 0..before {
+            let expr = wit.exprs[i];
+            assert_eq!(intern_expr(&mut wit.exprs, &mut ids, expr) as usize, i);
+        }
+        assert_eq!(wit.exprs.len(), before);
     }
 
     #[test]

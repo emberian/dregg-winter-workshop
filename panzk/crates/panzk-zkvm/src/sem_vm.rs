@@ -70,7 +70,7 @@ mod fp_shape_trial;
 #[path = "fp_weight.rs"]
 mod fp_weight;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use dsig_binfield::pcs::uniform::{MIN_UNIFORM_ROWS_128, UniformPlan};
@@ -1335,8 +1335,7 @@ impl SemRegion {
     fn field_value(&self, row: usize, words: &[u64]) -> Result<Vec<u64>, SemVmError> {
         let fb = self.field.as_ref().ok_or(SemVmError::Codec)?;
         let blk = &words[fb.slot_base..fb.slot_base + fb.block_words()];
-        let slots: Vec<BinExt> = (0..fb.system.num_slots()).map(|s| BinExtSystem::read_slot(blk, s)).collect();
-        let [a, b, c] = fb.system.eval_row_slots(row, &slots);
+        let [a, b, c] = fb.system.eval_row_with(row, |s| BinExtSystem::read_slot::<BinExt>(blk, s));
         Ok(((a * b) ^ c).0.iter().map(|l| l.0).collect())
     }
 
@@ -2339,7 +2338,7 @@ impl ExecState {
                 "the entry region {k} ran again inside the root's run at rows a static read fixed; the root's chain cannot go first"
             )));
         }
-        self.region_lane_inputs[k].splice(0..0, lanes.iter().map(|l| l.inputs.clone()));
+        self.region_lane_inputs[k].splice(0..0, lanes.iter_mut().map(|l| std::mem::take(&mut l.inputs)));
         self.region_records[k].splice(0..0, lanes.into_iter().map(|l| l.record));
         Ok(())
     }
@@ -3899,13 +3898,13 @@ impl SemVmProgram {
             let status = words[region.status_word];
             let outcome =
                 SemOutcome::from_u64(status).ok_or_else(|| SemVmError::Execution(format!("invalid status {status}")))?;
+            let inputs = region.lane_inputs(words);
             if outcome != SemOutcome::Ok && exec_trace_on() {
-                let inputs = region.lane_inputs(words);
                 eprintln!("semvm lane ended {outcome:?}: region {} ({}) row {} arg0={} arg1={}",
                     done.region_id, region.name, done.row, inputs[1], inputs[2]);
             }
             let lane = EndedLane {
-                inputs: region.lane_inputs(words),
+                inputs,
                 record: region.record.iter().map(|&w| words[w]).collect(),
                 next: done.adj_child,
                 read_at: done.read.then_some(done.row),
@@ -4672,6 +4671,8 @@ impl SemVmProgram {
                 continue;
             }
             let mut groups: Vec<(usize, StaticTarget, Vec<LinkPort>)> = Vec::new();
+            // Only the vector determines emission order. Row(n) and Shift(n) are distinct.
+            let mut group_index = HashMap::new();
             for e in &r.effects {
                 let (src, target, lp) = match e {
                     SemEffect::Look(p) => (p.src, p.target, p.link_port()),
@@ -4680,10 +4681,15 @@ impl SemVmProgram {
                     }
                     _ => continue,
                 };
-                match groups.iter_mut().find(|g| g.0 == src && g.1 == target) {
-                    Some(g) => g.2.push(lp),
-                    None => groups.push((src, target, vec![lp])),
-                }
+                let key = match target {
+                    StaticTarget::Row(n) => (src, false, n),
+                    StaticTarget::Shift(n) => (src, true, n),
+                };
+                let idx = *group_index.entry(key).or_insert_with(|| {
+                    groups.push((src, target, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[idx].2.push(lp);
             }
             if !skip_check("table") {
                 for e in &r.effects {
@@ -8640,6 +8646,32 @@ mod twist_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn butterfly_rows_decode_only_their_terms() {
+        let program = SemVmProgram::embedded_fc_butterfly_rows().unwrap();
+        let mut rows = 0;
+        for region in program.regions() {
+            let Some(fb) = &region.field else { continue };
+            let words: Vec<_> = (0..fb.slot_base + fb.block_words()).map(|i| i as u64 + 1).collect();
+            let blk = &words[fb.slot_base..];
+            let slots: Vec<BinExt> = (0..fb.system.num_slots()).map(|s| BinExtSystem::read_slot(blk, s)).collect();
+            for row in 0..fb.system.num_rows() {
+                let reads = std::cell::Cell::new(0usize);
+                let sparse = fb.system.eval_row_with(row, |s| {
+                    reads.set(reads.get() + 1);
+                    BinExtSystem::read_slot::<BinExt>(blk, s)
+                });
+                let dense = fb.system.eval_row_slots(row, &slots);
+                assert_eq!(sparse, dense);
+                assert_eq!(reads.get(), (0..3).map(|i| fb.system.row_terms(row, i).len()).sum::<usize>());
+                let [a, b, c] = dense;
+                assert_eq!(region.field_value(row, &words).unwrap(), ((a * b) ^ c).0.map(|l| l.0));
+                rows += 1;
+            }
+        }
+        assert!(rows > 0);
+    }
 
     /// The cuts of a live range: each commits more than the one before in fewer blocks, a cut
     /// that commits no more than a finer one replaces it, and none passes the range's bound.

@@ -507,6 +507,12 @@ impl BinExtSystem {
     /// Evaluate `(A_i(slots), B_i(slots), C_i(slots))` for row `i` given slot values `slots`.
     #[inline]
     pub fn eval_row_slots<E: ChallengeField>(&self, row: usize, slots: &[E]) -> [E; 3] {
+        self.eval_row_with(row, |s| slots[s])
+    }
+
+    /// Evaluate one row, reading only slots named by its packed terms.
+    #[inline]
+    pub fn eval_row_with<E: ChallengeField>(&self, row: usize, read: impl Fn(usize) -> E) -> [E; 3] {
         let mut acc: [E; 3] = self.consts[row].map(|c| limbs_in(&c.0));
         let base = row.wrapping_mul(3);
         for side in 0..3 {
@@ -514,7 +520,7 @@ impl BinExtSystem {
             let hi = self.row_offs[base.wrapping_add(side).wrapping_add(1)] as usize;
             let mut v = acc[side];
             for &term in &self.terms[lo..hi] {
-                v ^= term.scale(apply_frob(slots[term.slot as usize], term.frob));
+                v ^= term.scale(apply_frob(read(term.slot as usize), term.frob));
             }
             acc[side] = v;
         }
