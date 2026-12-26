@@ -2019,14 +2019,21 @@ impl Work {
             }
             MempoolAction::LandNote { note, fee, record, memo, salt } => {
                 let (b, n) = note_box(env, note, *fee, *memo)?;
-                if let Some(r) = record {
-                    if !r.sized() || decode_hex_exact::<32>("commitment_hex", &r.commitment_hex)? != b.note
-                        || !b.matches_memo(&unhex("ciphertext_hex", &r.ciphertext_hex)?, &decode_hex_exact("body_hex", &r.body_hex)?)
-                    {
+                let discovery = if let Some(r) = record {
+                    // Swap metadata switches the wallet to a different opener and is outside memo_digest.
+                    if !r.sized() || (b.memo != [0; 32] && r.sealed_hex.is_some()) {
                         return Err("record does not match the invoice".into());
                     }
-                } else if b.memo != [0; 32] {
-                    return Err("the invoice requires a memo".into());
+                    Some(amm::NoteRecord {
+                        cm: decode_hex_exact("commitment_hex", &r.commitment_hex)?,
+                        kem: Box::new(decode_hex_exact("ciphertext_hex", &r.ciphertext_hex)?),
+                        body: decode_hex_exact("body_hex", &r.body_hex)?,
+                    })
+                } else {
+                    None
+                };
+                if !b.accepts_record(discovery.as_ref()) {
+                    return Err("missing or incorrect invoice memo".into());
                 }
                 let (at, takes) = (b.address(), b.takes().filter(|n| (*n as u64) < LIMIT).ok_or("an amount")?);
                 let there = self.batch.ledger().get(&at);
@@ -4595,6 +4602,44 @@ mod tests {
         assert!(finds(&t).is_some());
         assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), 0);
         assert!(t.batch(&[], vec![land(fee)], &[]).results[0].is_err());
+    }
+
+    #[test]
+    fn land_note_preserves_recipient_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let mut recipient = Trader::new(7);
+        let (note, r) = amm::pay_to(&recipient.payee(), NATIVE, SOL, &[0x43; 32]).unwrap();
+        let memo = panzk_zkvm::solana_squared::evm_onboarding::memo_digest(&r.kem[..], &r.body);
+        let b = NoteBox { notes: t.member.pool.as_ref().unwrap().notes, note: note.commitment(), lamports: SOL, fee: 5_000, memo };
+        let mut deposits: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+        deposits.push((address_of(&b.address()), SOL + b.fee));
+        t.batch(&deposits, vec![], &[]);
+        let land = |memo, record| MempoolAction::LandNote {
+            salt: amm::shield_salt(&[note], 0), memo, fee: b.fee, record,
+            note: PaidNote { asset: NATIVE, amount: SOL, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) },
+        };
+        let mut changed = r.clone();
+        changed.kem[0] ^= 1;
+        let mut wrong_body = r.clone();
+        wrong_body.body[0] ^= 1;
+        let swap = ShieldedRecordWire { sealed_hex: Some("00".repeat(16)), ..wired(&r) };
+        let bad = t.batch(&[], vec![
+            land(memo, None), land(memo, Some(wired(&changed))), land(memo, Some(wired(&wrong_body))),
+            land(memo, Some(a_record(&[9; 32]))), land(memo, Some(swap)), land([0; 32], None),
+        ], &[]);
+        assert!(bad.results.iter().all(Result::is_err), "{:?}", bad.results);
+        assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), i128::from(SOL + b.fee));
+        assert!(t.state.notes.as_ref().unwrap().find(&b.note).is_none() && t.records.is_empty());
+        let good = t.batch(&[], vec![land(memo, Some(wired(&r)))], &[]);
+        assert!(good.results[0].is_ok(), "{:?}", good.results);
+        assert_eq!(t.records.len(), 1);
+        assert_eq!(t.records[0].leaf_index, t.state.notes.as_ref().unwrap().find(&b.note).unwrap() as u64);
+        assert_eq!(recipient.notes(&t, NATIVE)[0].note, note);
     }
 
     /// A change of key and the payment that the next key signs are one action, on a vault whose batches Solana checks by proof: both are in the batch, without a claim, or neither. Afterwards the
