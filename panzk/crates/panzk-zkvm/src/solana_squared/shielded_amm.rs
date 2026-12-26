@@ -3174,7 +3174,8 @@ mod tests {
         use dsig_solana_wire::claim_run::Reader;
         use dsig_solana_wire::ledger_name::{Parts, namespace};
         use dsig_solana_wire::semvm::settle;
-        let mut both = Vaults::new(("LEAN_NODE_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"));
+        // The note-out image extends the full handlers with Shown.Notes.Leaving (90–93).
+        let mut both = Vaults::new(("LEAN_NOTE_OUT_VAULT_SO", "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_note_out.so"));
         let mut rng = XofRng::bound([5; 32], b"note-out", &[], &[]);
         let long = |n: usize| [&(n as u32).to_le_bytes()[..], &vec![n as u8; n]].concat();
         let programs = [&[1][..], &long(70), &long(0), &long(150), &[0x3A; 32], &[0x3B; 17]].concat();
