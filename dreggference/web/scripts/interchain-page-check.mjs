@@ -114,6 +114,9 @@ async function chain(id, symbol) {
 try {
   await Promise.all([chain("base", "WETH"), chain("robinhood", "NVDA")]);
   const page = await browser.newPage(); await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: '{"error":"no node"}' }));
+  const asked = [];
+  await page.exposeFunction("asked", method => { asked.push(method); });
+  await page.addInitScript(() => { window.ethereum = { request: async ({ method }) => { window.asked(method); return /ccounts$/.test(method) ? ["0x" + "11".repeat(20)] : method === "eth_chainId" ? "0x2105" : null; } }; });
   await page.goto(origin + "/#/markets/interchain");
   const prices = page.getByRole("region", { name: "Recorded prices" });
   await prices.waitFor();
@@ -130,6 +133,16 @@ try {
   await page.locator("summary", { hasText: "Ethereum escrow preview" }).click();
   await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
   check("Escrow preview opens only on request", await prices.isVisible());
+  // Its note and its vault are placeholders, so whatever address is entered and whatever wallet is there, nothing can be signed or paid.
+  const card = page.locator('[data-testid="evm-onboarding-card"]');
+  await card.getByRole("button", { name: /^Connect/ }).click();
+  await card.getByText(/Connected Ethereum maker/).waitFor();
+  await card.getByLabel(/escrow/i).fill("0x" + "ab".repeat(20));
+  const acts = card.locator(".go button").filter({ hasText: /sign|fund|draft/i }), before = asked.length;
+  check("The escrow preview never signs or pays", await acts.count() > 0 && (await acts.evaluateAll(l => l.every(b => b.disabled))) && !asked.some(m => /send|sign/i.test(m)) && asked.length === before);
+  await page.setViewportSize({ width: 390, height: 820 });
+  await page.evaluate(() => document.querySelectorAll("main details").forEach(d => { d.open = true; }));
+  check("Opened to the last detail it fits a phone", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 } finally { await browser.close(); server.close(); }
 check("no error in the console", errors.length === 0, errors.slice(0, 5).join(" | "));
 console.log(failed ? `${failed} of ${checks} failed` : `all ${checks} hold`);

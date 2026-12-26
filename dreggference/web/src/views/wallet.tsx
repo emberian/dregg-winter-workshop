@@ -284,7 +284,7 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined 
         const held = await ledger.claimsIn(t.address);
         return t.of.of.legs.flatMap((name, i) => {
           const n = held.reduce((total, c) => c.leg === i ? total + BigInt(c.amount) : total, 0n);
-          return n ? [{ name: t.of.name, href: objectHref(t), holding: count(n) + " " + name, status: t.of.outcome ? "Settled" : "Open" }] : [];
+          return n ? [{ name: t.of.name, href: objectHref(t), holding: count(n) + " " + name, status: t.of.outcome ? "Ended" : "Open" }] : [];
         });
       });
     }

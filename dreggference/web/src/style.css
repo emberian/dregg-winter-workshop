@@ -415,7 +415,7 @@ button.text, .copy { padding: 0; border: 0; background: none; min-height: 0; col
 .answer { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .code { margin: 0 0 8px; padding: 11px; background: var(--well); border-radius: 6px; font: 13px/1.55 var(--mono); overflow-wrap: anywhere; }
 .settings { margin-top: 16px; }
-.settings summary { width: max-content; cursor: pointer; font-weight: 590; font-size: 14px; }
+.settings summary { width: max-content; max-width: 100%; cursor: pointer; font-weight: 590; font-size: 14px; }
 .settings[open] summary { margin-bottom: 10px; }
 .settings .go, .settings .fine { margin: 0 0 8px; }
 
@@ -593,7 +593,7 @@ h2.part { margin: 28px 0 8px; font-size: 19px; }
   .columns, .columns:has(> .wide), .bridge, .options, .shutter-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
-  .docs { display: block; } .docs aside { position: static; max-height: none; padding: 12px 0 0; }
+  .docs { display: block; } .docs aside { position: static; max-height: none; padding: 12px 0 16px; }
   .docs aside summary { display: list-item; padding: 8px 0 0; cursor: pointer; font-weight: 600; }
   .docs aside nav { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; } .docs aside .inside { display: none; }
   main { padding-block: 20px 32px; }

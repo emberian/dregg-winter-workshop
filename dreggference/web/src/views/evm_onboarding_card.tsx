@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Interactive Zero-SOL Ethereum / Base OrderEscrow Onboarding card mounting `../evm_onboarding.ts`:
 // real EIP-1193 `window.ethereum` detection (`maker`, `offer`, `fund`) + exact 376 B terms / 130 B invoice / 394 B `fund()` calldata / ERC-7683 EIP-712 digest,
-// with clearly labelled preview mode when no EIP-1193 wallet or deployed OrderEscrow contract is active.
+// Preview only until worker-backed orderNote, deployment origin, genesis and settlement are wired.
 import { Show, createMemo, createSignal } from "solid-js";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
@@ -67,7 +67,9 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
   const [txHash, setTxHash] = createSignal<string>();
   const [signedOfferHex, setSignedOfferHex] = createSignal<string>();
 
-  const isPreviewEscrow = () => escrowHex().trim().toLowerCase() === PREVIEW_ESCROW_HEX;
+  // A live order needs the escrow's origin and genesis, a note that the wallet's own module makes, and a reader of the record that settles it.
+  const liveOnboarding = false;
+  const isPreviewEscrow = () => !liveOnboarding || escrowHex().trim().toLowerCase() === PREVIEW_ESCROW_HEX;
 
   const escrow = createMemo<Escrow | { error: string }>(() => {
     const addr = parseEvmAddress(escrowHex());
@@ -133,6 +135,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
   });
 
   const draftWithSolana2 = doing(async () => {
+    if (isPreviewEscrow()) throw new Error("Wallet drafting is unavailable in preview mode.");
     if (!p.session?.me() || !p.chain?.network()?.oneTime) {
       throw new Error("Open a Solana² wallet on a connected proof-settled network to derive a real orderNote.");
     }
@@ -153,6 +156,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
   });
 
   const signOfferAction = doing(async () => {
+    if (isPreviewEscrow()) throw new Error("Signing is unavailable in preview mode.");
     const eth = eip1193Provider();
     if (!eth) throw new Error("No EIP-1193 wallet detected in this browser.");
     const b = built();
@@ -167,7 +171,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
     const eth = eip1193Provider();
     if (!eth) throw new Error("No EIP-1193 wallet detected in this browser.");
     if (isPreviewEscrow()) {
-      throw new Error("Enter a deployed OrderEscrow contract address before sending ETH — the preview placeholder 0xe5…e5 is not deployed.");
+      throw new Error("Funding is unavailable in preview mode.");
     }
     const b = built();
     if ("error" in b) throw new Error(b.error);
@@ -186,7 +190,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
     <Panel
       title="Zero-SOL Ethereum / Base OrderEscrow Onboarding"
       side={<Badge kind={badge().kind}>{badge().text}</Badge>}
-      note="1-signature ETH/Base funding into a shielded SOL note via ERC-7683 OrderEscrow (no SOL gas required to start). In preview mode, exact wire bytes and EIP-712 digests are computed locally without sending a transaction."
+      note="Preview mode. Inspect the order, invoice, funding calldata and EIP-712 digest locally. Wallet drafting, signing, funding and settlement are unavailable here."
     >
       <div class="form" data-testid="evm-onboarding-card">
         <Choice
@@ -231,7 +235,7 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
             setEscrowHex(v);
             setLivePlan(null);
           }}
-          help={isPreviewEscrow() ? "Preview placeholder address (not deployed) — replace with a deployed OrderEscrow to fund on-chain." : "Custom OrderEscrow target address."}
+          help="Preview only. Enter an address to inspect how the order would be encoded."
         />
 
         <Show when={"error" in built() ? built().error : undefined}>
@@ -278,14 +282,14 @@ export function EvmOnboardingCard(p: { chain?: Chain | undefined; session?: Sess
                     disabled={!hasProvider()}
                     quiet={!hasProvider() || connectedMaker() !== null}
                   />
-                  <Show when={p.session?.me() && p.chain?.network()?.oneTime}>
+                  <Show when={liveOnboarding && p.session?.me() && p.chain?.network()?.oneTime}>
                     <Go of={draftWithSolana2} name="Draft with my Solana² wallet" busy="Deriving orderNote…" quiet />
                   </Show>
                   <Go
                     of={signOfferAction}
                     name="Sign ERC-7683 offer (0 ETH)"
                     busy="Waiting for EIP-712 signature…"
-                    disabled={!hasProvider() || !connectedMaker()}
+                    disabled={isPreviewEscrow() || !hasProvider() || !connectedMaker()}
                     quiet
                   />
                   <Go
