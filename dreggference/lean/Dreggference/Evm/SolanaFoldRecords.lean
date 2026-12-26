@@ -150,9 +150,10 @@ theorem verify_sound (proof : e.cut.Proved) (ok : verify p s seq root anchor e =
   rw [← slot]
   exact AlpenglowBlock.run_finalizes _ List.mem_cons_self recv
 
-theorem replay_sound {l r : Trace} {words : Array (BitVec 64)}
+/-- A replay gives both halves of the check: the cut is proved, and the evidence holds for it. -/
+theorem replay_checks {l r : Trace} {words : Array (BitVec 64)}
     (ok : replay p s seq root anchor e l r words = true) :
-    Authenticated p s seq root anchor e := by
+    e.cut.Proved ∧ verify p s seq root anchor e = true := by
   unfold replay at ok
   split at ok
   · contradiction
@@ -165,7 +166,12 @@ theorem replay_sound {l r : Trace} {words : Array (BitVec 64)}
       rw [h] at lft rgt out
       simp only [Cut.mk.injEq]
       exact ⟨lft, rgt, out⟩
-    exact verify_sound (same ▸ SolanaFoldReceipt.replay_sound eq) checked
+    exact ⟨same ▸ SolanaFoldReceipt.replay_sound eq, checked⟩
+
+theorem replay_sound {l r : Trace} {words : Array (BitVec 64)}
+    (ok : replay p s seq root anchor e l r words = true) :
+    Authenticated p s seq root anchor e :=
+  verify_sound (replay_checks ok).1 (replay_checks ok).2
 
 theorem Authenticated.inBank (h : Authenticated p s seq root anchor e)
     {a : SlotRecord} (mem : a ∈ e.rows) (sig : UInt64) (last : List UInt8) :
