@@ -31,9 +31,9 @@ use sha3::{Digest, Keccak256};
 use super::{
     FullRelease, Hash, Release, Setup, Vector, adaptive,
     ggm_envelope::{
-        CheckedTicketRelease, GGM_AEAD_TAG_BYTES, GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, GgmWrapProfile, NO_TICKET_KEYS,
-        SingleUseTicketColumn, SingleUseTicketEnvelope, check_ticket_release, ggm_aad, ggm_aead_key, ggm_ticket_domain, sealing_tape, seals_to,
-        single_use_envelope_seats, single_use_ticket_id, ticket_u_leaf, ticket_verdict, verify_single_use_column, verify_ticket_merkle,
+        CheckedTicketRelease, GGM_AEAD_TAG_BYTES, GGM_TAPE_BYTES, GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, NO_TICKET_KEYS, TicketContext,
+        SingleUseTicketColumn, SingleUseTicketEnvelope, check_ticket_release, ggm_aad, ggm_aead_key, sealing_tape, seals_to,
+        single_use_envelope_seats, ticket_u_leaf, ticket_verdict, verify_single_use_column, verify_ticket_merkle,
     },
     read, vectors,
     wire::{pack, unpack},
@@ -419,13 +419,11 @@ impl L1WindowTicket<'_> {
         if !seals_to(setup, t, &self.u_keys) {
             return Err(GgmEnvelopeError::Parameters);
         }
-        let profile = GgmWrapProfile::for_threshold(t);
-        let id = single_use_ticket_id(setup, keys.epoch, self.slab_id, self.ticket_j);
-        let domain = ggm_ticket_domain(setup, keys.epoch, self.slab_id, self.ticket_j, t, profile, &self.u_keys);
+        let ctx = TicketContext::new(setup, keys.epoch, self.slab_id, self.ticket_j, t, &self.u_keys);
         let aad = l1_window_aad(vault, keys.epoch, self.window, entry_header);
-        let (tape, header) = sealing_tape(setup, keys.epoch, self.slab_id, self.ticket_j, t, &self.u_keys, raw_seed, radius).ok_or(GgmEnvelopeError::Parameters)?;
-        let body = ChaCha20Poly1305::new((&ggm_aead_key(&domain, &id, &tape)).into())
-            .encrypt(&Nonce::default(), Payload { msg: plaintext, aad: &ggm_aad(&domain, &id, &header, &aad) })
+        let (tape, header) = sealing_tape(&ctx, raw_seed, radius).ok_or(GgmEnvelopeError::Parameters)?;
+        let body = ChaCha20Poly1305::new((&ggm_aead_key(&ctx.domain, &ctx.id, &tape)).into())
+            .encrypt(&Nonce::default(), Payload { msg: plaintext, aad: &ggm_aad(&ctx.domain, &ctx.id, &header, &aad) })
             .map_err(|_| GgmEnvelopeError::Ciphertext)?;
         let mut payload = Vec::with_capacity(L1_WINDOW_PREFIX_BYTES + header.len() + body.len());
         payload.extend_from_slice(&self.window.to_le_bytes());
@@ -556,7 +554,7 @@ pub fn l1_window_send(slot: u64, window_log2: u8, held_ages: &[u64]) -> L1Window
 
 #[cfg(test)]
 mod tests {
-    use super::super::ggm_envelope::{HeaderReach, canonical_ggm_tape, ggm_header};
+    use super::super::ggm_envelope::{GgmWrapProfile, HeaderReach, canonical_ggm_tape, ggm_header, ggm_ticket_domain, single_use_ticket_id};
     use super::*;
 
     const VAULT: Hash = [0xa7; 32];

@@ -75,11 +75,19 @@ pub(crate) fn block_domain(
     h.update(&(t as u32).to_be_bytes());
     h.update(&[mode.tag()]);
     h.update(id);
-    for u in u_keys {
-        let packed = pack(u.iter().flatten().copied(), setup.bits);
-        h.update(&packed);
-    }
+    absorb_keys(&mut h, setup, u_keys);
     read(&mut h.finalize_xof())
+}
+
+/// Each key packs to a whole number of bytes. Both roster transcripts
+/// concatenate the keys in seat order, with no per-key framing.
+pub(super) fn absorb_keys(h: &mut Shake256, setup: &Setup, u_keys: &[Vector]) {
+    let mut column = Vec::with_capacity(setup.k * D * setup.bits / 8);
+    for key in u_keys {
+        column.clear();
+        wire::append_packed(key.as_flattened().iter().copied(), setup.bits, &mut column);
+        h.update(&column);
+    }
 }
 
 fn rom_wrap_mask(domain: &Hash, id: &Hash, member: usize, r_seed: &[u8; 16]) -> [u8; 16] {
