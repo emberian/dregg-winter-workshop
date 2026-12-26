@@ -117,6 +117,8 @@ impl FlowLimit {
 const MOST_CHECKING: usize = 64;
 /// Batches sequenced and not settled, at most.
 const MOST_UNSETTLED: usize = 2 * KEPT;
+/// The last certified batches that are in memory as the messages they were published in.
+const STRIPS: usize = 2;
 /// Milliseconds that a slot of L1 takes, at the least: what waits there is not thought younger than it is.
 const LEAST_L1_SLOT_MS: u64 = 200;
 /// The longest that batches waiting for L1 keep the next one open.
@@ -1114,8 +1116,9 @@ impl Sequencer {
     fn sealed_round(&self, c: &Common) -> Value {
         let seq = self.head.seq;
         let made = self.turn.as_ref().and_then(|t| t.making.as_ref()?.body.as_ref()).filter(|b| b.blind.lane.seq == seq).map(|b| &b.blind);
-        let held = || c.bodies.as_ref()?.get(&c.chain.as_ref()?.block(seq)?.batch).map(|b| &b.blind);
-        let proposed = self.flight.as_ref().map(|f| &f.p.blind).or_else(held).or(made);
+        let held = || c.bodies.as_ref()?.get(&c.chain.as_ref()?.block(seq)?.batch);
+        let held = self.flight.is_none().then(held).flatten();
+        let proposed = self.flight.as_ref().map(|f| &f.p.blind).or(held.as_deref().map(|b| &b.blind)).or(made);
         json!({
             "seq": seq, "round": proposed.map_or(self.round(c), |b| b.lane.round), "takes": self.open_round(c),
             "waiting": self.blind.values().filter(|o| o.slotted()).count(), "proposed": proposed.map(|b| b.slotted().count()),
@@ -2424,7 +2427,7 @@ impl Sequencer {
 
     fn call_msg(c: &Common, number: u64, round: u64, block: &Root, polka: Option<&BlindCert>) -> Result<WireMsg, String> {
         let b = c.chain.as_ref().and_then(|k| k.whole(block)).ok_or("a block that is not here")?;
-        let body = c.bodies.as_ref().and_then(|x| x.get(&b.batch)).map(Body::to_wire);
+        let body = c.bodies.as_ref().and_then(|x| x.get(&b.batch)).map(|b| b.to_wire());
         Ok(WireMsg::ProposeBlock { number, round, block_hex: hex::encode(b.to_bytes()), body, polka_hex: polka.map(encode_blind_cert).transpose()?.map(hex::encode) })
     }
 
@@ -2744,7 +2747,7 @@ impl Sequencer {
         c.weigh();
         t.asked = None;
         // Only the first of the span has a body.
-        let body = c.chain.as_ref().and_then(|k| k.block(number)).and_then(|f| c.bodies.as_ref()?.get(&f.batch)).filter(|_| b.seq == number).map(Body::to_wire);
+        let body = c.chain.as_ref().and_then(|k| k.block(number)).and_then(|f| c.bodies.as_ref()?.get(&f.batch)).filter(|_| b.seq == number).map(|b| b.to_wire());
         let msg = WireMsg::LockedBlock { lock_cert_hex: cert_hex, block_hex: hex::encode(b.to_bytes()), body };
         out.extend([BroadcastTarget::AllProducers, BroadcastTarget::AllCommittee, BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers].map(|t| to_all(t, msg.clone())));
         out.push(NodeEffect::WsBroadcast(WsEvent::BlindBatchLocked { seq: b.seq, round: 0, blind_root_hex: hex::encode(b.batch), tickets: vec![] }));
@@ -3456,13 +3459,17 @@ impl Sequencer {
             post_state_hex: hex::encode(q.a.header.post_state),
             zoda_hex: hex::encode(q.a.header.zoda),
         }));
-        keep(&mut self.strips, seq, msg);
+        // The others are asked for from the disk ([`Self::strip`]): as a message a batch has up to 32 MB.
+        self.strips.insert(seq, msg);
+        while self.strips.len() > STRIPS {
+            self.strips.pop_first();
+        }
         out.extend(self.certify(seq + 1, c)?);
         out.extend(self.push(c)?);
         Ok(out)
     }
 
-    /// Batch `seq` as this node published it, also before it last started.
+    /// The certified batch `seq` as it was published, also before this node last started.
     fn strip(&self, seq: u64) -> Option<WireMsg> {
         self.strips.get(&seq).cloned().or_else(|| Some(self.published.get(seq)?.to_msg()))
     }
@@ -3774,11 +3781,18 @@ impl Sequencer {
                     }
                     return Ok(out);
                 }
-                if self.behind.get(&seq).is_none_or(|q| q.cert.is_some() || q.a.header != s.header) {
+                let waits = self.behind.get(&seq).is_some_and(|q| q.cert.is_none() && q.a.header == s.header);
+                // It may come before this node has opened that batch, and it comes once: it is kept for whoever asks this node, also after a restart.
+                let lacks = !self.published.has(seq) && c.last_settled().is_none_or(|n| seq + KEPT as u64 > n);
+                if !waits && !lacks {
                     return Ok(vec![]);
                 }
-                c.check_strip(&s)?;
-                self.on_cert(c, seq, s.cert, msg)
+                match c.check_strip(&s) {
+                    Err(e) if waits => return Err(e),
+                    Err(_) => return Ok(vec![]),
+                    Ok(()) => self.published.put(&s, true)?,
+                }
+                if waits { self.on_cert(c, seq, s.cert, msg) } else { Ok(vec![]) }
             }
             WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { .. } => Ok(vec![]),
             _ => Err("not a message for the sequencer".into()),

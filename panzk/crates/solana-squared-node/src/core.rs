@@ -1188,7 +1188,7 @@ impl Common {
                 }
                 // What this node cannot say yet, since it is behind L1, it says when it looks again.
                 Some(body) => {
-                    if let (Ok(()), Some(k)) = (self.may_vote(&b, body), &mut self.chain) {
+                    if let (Ok(()), Some(k)) = (self.may_vote(&b, &body), &mut self.chain) {
                         k.vouch(&b.header.root());
                     }
                 }
@@ -1308,7 +1308,7 @@ impl Common {
             let availability = opening_of(&blind).ok()?;
             return Some(std::borrow::Cow::Owned(Body { blind, availability, public, shows: Shows::default() }));
         }
-        self.bodies.as_ref()?.get(&k.block(seq)?.batch).map(std::borrow::Cow::Borrowed)
+        self.bodies.as_ref()?.get(&k.block(seq)?.batch)
     }
 
     fn block_of(hex: &str) -> Result<Block, String> {
@@ -2225,7 +2225,7 @@ impl NodeCore {
             }
             NodeIn::Net { from, msg: WireMsg::FetchBody { batch_root_hex } } => {
                 let root = decode_hex_exact("a root", &batch_root_hex)?;
-                let of = c.bodies.as_ref().and_then(|b| b.get(&root)).map(Body::to_wire);
+                let of = c.bodies.as_ref().and_then(|b| b.get(&root)).map(|b| b.to_wire());
                 Ok(of.map(|body| send(from, WireMsg::BatchBody { body })).into_iter().collect())
             }
             NodeIn::Net { from, msg: WireMsg::BatchBody { body } } => {
@@ -2464,7 +2464,7 @@ impl NodeCore {
     }
 
     /// The batch with the root `root`, where this node has it and it is not empty.
-    pub fn body(&self, root: &Digest) -> Option<&Body> {
+    pub fn body(&self, root: &Digest) -> Option<std::borrow::Cow<'_, Body>> {
         self.common.bodies.as_ref()?.get(root)
     }
 

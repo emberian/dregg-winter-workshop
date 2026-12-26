@@ -551,7 +551,7 @@ impl Sim {
 
     fn body(&self, seq: u64) -> solana_squared_node::core::Body {
         let root = self.blocks()[seq as usize].batch;
-        self.live().find_map(|(_, n)| n.body(&root)).expect("somebody has the batch").clone()
+        self.live().find_map(|(_, n)| n.body(&root)).expect("somebody has the batch").into_owned()
     }
 
     fn settled(&self) -> u64 {
@@ -1793,6 +1793,26 @@ fn whoever_was_away_for_long_comes_back() {
     }
     s.until("one chain", 60_000, Sim::agree);
     println!("{} batches away, and back at {n}; {} on L1", 70, s.settled());
+}
+
+/// Whoever was away asks one producer for the batches that it lacks. Whichever that is has them, whoever made them, and after it started again too.
+#[test]
+fn every_producer_has_the_batches_of_the_others() {
+    let mut s = Sim::of(1_024);
+    let makers = |s: &Sim| s.blocks().iter().take(s.settled() as usize).map(|b| b.producer).collect::<BTreeSet<_>>().len();
+    s.until("batches of three producers on L1", 400_000, |s| makers(s) >= 3 && s.agree());
+    let n = s.settled();
+    for p in (0..STAKES.len() as u32).map(PeerId::Producer) {
+        s.nodes.insert(p, None);
+        s.up(p);
+        let node = s.nodes.get_mut(&p).unwrap().as_mut().unwrap();
+        let has = |seq: &u64| {
+            let got = node.handle(NodeIn::Net { from: PeerId::Committee(0), msg: WireMsg::SampleDa { seq: *seq, include_full_data: true } }).unwrap();
+            got.iter().any(|e| matches!(e, NodeEffect::Send { to: PeerId::Committee(0), msg: WireMsg::PublishDaStrip { seq: of, script_hex: Some(_), .. } } if of == seq))
+        };
+        let all: Vec<u64> = (0..n).filter(has).collect();
+        assert_eq!(all, (0..n).collect::<Vec<_>>(), "{p:?} has not all of the {n} batches");
+    }
 }
 
 /// A producer that signs two blocks for a slot it won loses its stake by its two signatures. The network goes on, with one chain,

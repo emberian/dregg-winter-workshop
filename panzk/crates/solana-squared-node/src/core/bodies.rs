@@ -2,7 +2,9 @@
 //! The batches of blocks, for the nodes that vote on them or follow them. An empty block's is a function of the chain ([`super::producers::empty`]), so only the others are kept and sent.
 //!
 //! A batch is on the disk before its block is on the chain that a node holds. Blocks may stand on it for days before a quorum locks them, and without the batch nobody could go on after that.
+//! It has up to 16 MB and a node keeps [`super::KEPT`] of them, so only the last ones, which are voted on and sent, stay in memory too.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -68,44 +70,58 @@ impl Body {
     }
 }
 
-/// The bodies in a directory, one a file, by their batches' roots.
+/// The numbers, back from the highest, whose bodies stay in memory.
+const NEAR: u64 = 4;
+
+/// The bodies in a directory, one a file, by their batches' roots: their numbers, and those of the last numbers themselves.
 pub struct Bodies {
     dir: PathBuf,
-    of: BTreeMap<Digest, Body>,
+    of: BTreeMap<Digest, (u64, Option<Body>)>,
 }
 
 impl Bodies {
     pub fn open(dir: PathBuf) -> Result<Self, String> {
         let bad = |e: std::io::Error| format!("{}: {e}", dir.display());
         std::fs::create_dir_all(&dir).map_err(bad)?;
-        let mut of = BTreeMap::new();
+        let mut all = Bodies { dir: dir.clone(), of: BTreeMap::new() };
         for e in std::fs::read_dir(&dir).map_err(bad)? {
             let at = e.map_err(bad)?.path();
             // One that does not read was being written when the node went down. The others have it.
             match std::fs::read(&at).ok().and_then(|b| Body::from_bytes(&b)) {
-                Some(b) => drop(of.insert(b.blind.root(), b)),
+                Some(b) => all.hold(b.blind.root(), b),
                 None => std::fs::remove_file(&at).map_err(bad)?,
             }
         }
-        Ok(Bodies { dir, of })
+        Ok(all)
+    }
+
+    /// Have `b`, which is on the disk, and let go of the memory of those that are not near the highest number any more.
+    fn hold(&mut self, root: Digest, b: Body) {
+        self.of.insert(root, (b.blind.lane.seq, Some(b)));
+        let last = self.of.values().map(|b| b.0).max().unwrap_or(0);
+        self.of.values_mut().filter(|b| b.0 + NEAR <= last).for_each(|b| b.1 = None);
     }
 
     fn file(&self, root: &Digest) -> PathBuf {
         self.dir.join(hex::encode(root))
     }
 
-    pub fn get(&self, root: &Digest) -> Option<&Body> {
-        self.of.get(root)
+    /// One whose file went bad is as one that is missing.
+    pub fn get(&self, root: &Digest) -> Option<Cow<'_, Body>> {
+        match &self.of.get(root)?.1 {
+            Some(b) => Some(Cow::Borrowed(b)),
+            None => Body::from_bytes(&std::fs::read(self.file(root)).ok()?).filter(|b| b.blind.root() == *root).map(Cow::Owned),
+        }
     }
 
     pub fn put(&mut self, b: Body) -> Result<(), String> {
         let root = b.blind.root();
-        if self.of.contains_key(&root) {
+        if self.get(&root).is_some() {
             return Ok(());
         }
         let (new, to) = (self.dir.join("new"), self.file(&root));
         replace(&to, &new, &b.to_bytes()).map_err(|e| format!("{}: {e}", to.display()))?;
-        self.of.insert(root, b);
+        self.hold(root, b);
         Ok(())
     }
 
@@ -113,7 +129,7 @@ impl Bodies {
     pub fn retain(&mut self, keep: impl Fn(u64, &Digest) -> bool) {
         let dir = &self.dir;
         self.of.retain(|root, b| {
-            let keep = keep(b.blind.lane.seq, root);
+            let keep = keep(b.0, root);
             if !keep {
                 // One that stays is a file more.
                 let _ = std::fs::remove_file(dir.join(hex::encode(root)));
@@ -127,6 +143,45 @@ impl Bodies {
 mod tests {
     use super::*;
     use panzk_zkvm::solana_squared::blind_seq::Lane;
+
+    /// Only the last bodies are in memory, also after a restart, and each is read as it was put. One whose file went bad is missing, and is taken again from whoever has it.
+    #[test]
+    fn old_bodies_are_on_the_disk_alone() {
+        let body = |seq: u64| {
+            let (blind, _) = super::super::producers::empty(Lane { instance: [1; 32], epoch: 0, seq, round: 0 }, [0; 50], 0, &[3; 32], 11);
+            let availability = super::super::opening_of(&blind).unwrap();
+            Body { blind, availability, public: vec![seq as u8; 1024], shows: Shows::default() }
+        };
+        let near = |b: &Bodies| {
+            let mut n: Vec<u64> = b.of.values().filter(|b| b.1.is_some()).map(|b| b.0).collect();
+            n.sort();
+            n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Bodies::open(dir.path().to_owned()).unwrap();
+        (0..10).for_each(|seq| store.put(body(seq)).unwrap());
+        assert_eq!(near(&store), [6, 7, 8, 9]);
+        // One of an old number does not come before the last ones.
+        store.retain(|seq, _| seq != 2);
+        store.put(body(2)).unwrap();
+        assert_eq!(near(&store), [6, 7, 8, 9]);
+        drop(store);
+        let mut store = Bodies::open(dir.path().to_owned()).unwrap();
+        assert_eq!(near(&store), [6, 7, 8, 9]);
+        for seq in 0..10 {
+            let b = body(seq);
+            assert_eq!(store.get(&b.blind.root()).unwrap().to_bytes(), b.to_bytes());
+        }
+        let (one, other) = (body(1), body(3));
+        std::fs::write(store.file(&one.blind.root()), [0; 9]).unwrap();
+        std::fs::write(store.file(&other.blind.root()), body(5).to_bytes()).unwrap();
+        for b in [one, other] {
+            let root = b.blind.root();
+            assert!(store.get(&root).is_none());
+            store.put(b.clone()).unwrap();
+            assert_eq!(store.get(&root).unwrap().to_bytes(), b.to_bytes());
+        }
+    }
 
     #[test]
     fn body_moves_into_storage_and_preserves_both_encodings() {
