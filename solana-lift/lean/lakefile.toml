@@ -165,3 +165,12 @@ rev = "23b1d07a9cd711a4a6f90e971d9ef19cdd4f9dd4"
 [[lean_exe]]
 name = "solana-vault-runs"
 root = "SolanaVaultRuns"
+
+# Register an ELF and emit a witness from a mapped SVMRUN02 record.
+[[lean_exe]]
+name = "solana-cfg-key"
+root = "SolanaCfgKeyMain"
+
+[[lean_exe]]
+name = "solana-cfg-wit"
+root = "SolanaCfgWitMain"
