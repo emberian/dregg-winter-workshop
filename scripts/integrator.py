@@ -3106,14 +3106,42 @@ def first_copies():
                        check=True, capture_output=True, timeout=600)
 
 
+def program_host(states):
+    """Use one complete set of Solana programs. Either the light or the heavy batch can be hours behind the other.
+    The head a machine fetched says nothing about what it built. Each batch checks every image, including the
+    ones it reused, whose individual build commits can be much older."""
+    host = commit = None
+    for h, (st, *_) in states.items():
+        if not st["batches"] or any(st["sbf"].get(v, {}).get("status") != "green" for v, *_ in SBF_IMAGES):
+            continue
+        c = st["batches"][-1]["commit"]
+        if not commit or c != commit and repo_git("merge-base", commit, c).strip() == commit:
+            host, commit = h, c
+    return host
+
+
+PROGRAM_SOURCE = None                                # (host, batch commit), set by mac after reading the machines' states
+
+
 def programs():
-    """The Solana programs that forge built last, which it does at the tip for each batch and each request, to the check desk (its feed takes them to the
-    second machine from here). The desk had hbox's, of the last heavy batch: on 2026-12-24 every settlement failed there after a change of the vault."""
+    """Relay the programs to the check desk, whose feed takes them to the other machines."""
+    source = PROGRAM_SOURCE
+    if not source:
+        return
+    host, commit = source
+    # A newer builder may go red or disappear. A late batch can finish behind one already served.
+    # Keep the desk's programs until a complete set advances them on main.
+    mark = ST / "sbf-commit"
+    last = mark.read_text().strip() if mark.exists() else None
+    if last and (last == commit or repo_git("merge-base", last, commit).strip() != last):
+        return
     keep = ST / "sbf"
     keep.mkdir(exist_ok=True)
     far = "/home/hbox/lanes/dww-check/sbf/current/"
-    for src, dst in ((f"dregg-forge:{ROOTS['dregg-forge']}/sbf/current/", f"{keep}/"), (f"{keep}/", f"hbox:{far}")):
-        subprocess.run(["rsync", "-a", "--delete", "--timeout=60", f"--rsync-path=mkdir -p {dst.split(':')[-1] if ':' in dst else '/tmp'} && rsync", src, dst], check=True, capture_output=True, timeout=300)
+    for src, dst in ((f"{host}:{ROOTS[host]}/sbf/current/", f"{keep}/"), (f"{keep}/", f"hbox:{far}")):
+        subprocess.run(["rsync", "-ac", "--delete", "--timeout=60", f"--rsync-path=mkdir -p {dst.split(':')[-1] if ':' in dst else '/tmp'} && rsync", src, dst], check=True, capture_output=True, timeout=300)
+    mark.with_suffix(".new").write_text(commit)
+    mark.with_suffix(".new").replace(mark)
 
 
 def named_by_format():
@@ -3189,6 +3217,7 @@ def known(rq):
 def mac():
     """Every 20 seconds: requests from the bus to forge, artifacts from hbox to forge, replies and one
     verdict of both machines back."""
+    global PROGRAM_SOURCE
     ST.mkdir(parents=True, exist_ok=True)
     cv_bus("join", ME, "batch integrator on dregg-forge & hbox", "--channel", "dww", "--pid", str(os.getpid()))
     threading.Thread(target=relay_loop, daemon=True).start()
@@ -3244,6 +3273,8 @@ def mac():
                 if (ST / h / "state.json").exists() and (ST / h / "now.json").exists():
                     n = json.loads((ST / h / "now.json").read_text())
                     states[h] = (json.loads((ST / h / "state.json").read_text()), n["now"], n["load"], n["free"])
+            host = program_host(states)
+            PROGRAM_SOURCE = (host, states[host][0]["batches"][-1]["commit"]) if host else None
             if "dregg-forge" in states:                     # gates that needed more memory than forge has
                 for h in set(ROOTS) - {"dregg-forge"}:
                     ssh(h, f"cat > {ROOTS[h]}/loop/extra.json", json.dumps(states["dregg-forge"][0]["elsewhere"]))

@@ -379,6 +379,19 @@ def answer_of(tid):
         return json.loads((BASE / f"answers/{tid}.json").read_text())
 
 
+def test_inputs():
+    """A new Rust snapshot can have the same commit and a newly emitted step book. The SBF
+    programs live outside the snapshot and are replaced by rename, even during a long build."""
+    generation = max((p.name for p in GENS.glob("rust-*.json")), default="")
+    programs = []
+    for _, _, so, as_, _ in I.SBF_IMAGES:
+        path = BASE / "sbf/current" / (as_ or so)
+        with contextlib.suppress(FileNotFoundError):
+            st = path.stat()
+            programs.append((path.name, st.st_ino, st.st_size, st.st_mtime_ns))
+    return generation, programs
+
+
 def recent(req):
     """The answer this lane had to exactly this question, files and all, in the last twenty minutes; None for a script,
     which may read what has changed since."""
@@ -474,6 +487,8 @@ def serve():
             left -= len(b)
     # What is asked, without the content of the files; and with it, by which two callers' questions are the same.
     names, h = [], hashlib.sha256(json.dumps([req[k] for k in ("do", "files", "crate", "target", "args", "filters", "after", "at", "gone", "dirs", "patches", "cmd")]).encode())
+    if req["do"] == "test":
+        h.update(json.dumps(test_inputs()).encode())
     with tarfile.open(new / "files.tar") as t:
         for m in sorted((m for m in t if not m.isdir()), key=lambda m: m.name):
             names.append(m.name)
