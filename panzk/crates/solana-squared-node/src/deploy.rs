@@ -434,22 +434,38 @@ fn local_url(n: &ClusterNodeSpec) -> Result<String, String> {
 /// The key of a provider of Solana's RPC, as a host has it.
 const PROVIDER_KEY: &str = "provider.key";
 
+/// What this program reads at run time out of the checkout it was built in, and where that goes in a directory of its own: the statements, and the verifier of `room`, with what roots are made with.
+fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
+    let rooms = crate::core::rooms_dir();
+    let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
+    files.extend(room.into_iter().flat_map(of));
+    if roots {
+        files.extend(of(fold::ROOT));
+        files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
+        // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
+        let beside = rooms.parent().ok_or("no directory of the programs")?;
+        files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
+    }
+    Ok(files)
+}
+
+/// The files with which this program makes networks and runs their nodes where its checkout is not: `solana-squared` there, with [`crate::core::ROOMS_DIR`] naming `rooms` in `out`, reads nothing else.
+pub fn write_artifacts(room: &str, out: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut written = vec![];
+    for (from, to) in read_at_run_time(Some(room), true)? {
+        copy(&from, out.join(to), &mut written)?;
+    }
+    Ok(written)
+}
+
 /// Copy into `out` what a node reads at run time out of the checkout it was built in: the statements about floors, verifiers and contracts, and the verifier of the
 /// vault's room where L1 checks proofs.
 fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
-    if let L1ExecutionKind::L1ZkProof { room, root, .. } = &network.execution {
-        let rooms = crate::core::rooms_dir();
-        let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
-        files.extend(of(crate::l1::room_name(room)));
-        if root.is_some() {
-            files.extend(of(fold::ROOT));
-            files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
-            // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
-            let beside = rooms.parent().ok_or("no directory of the programs")?;
-            files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
-        }
-    }
+    let mut files = match &network.execution {
+        L1ExecutionKind::L1ZkProof { room, root, .. } => read_at_run_time(Some(crate::l1::room_name(room)), root.is_some())?,
+        _ => read_at_run_time(None, false)?,
+    };
     if network.custody.is_some() {
         use crate::vault_program::{crossing_id, crossing_of, last_proof_of, of, stake_of, trampoline_of};
         let mut programs = vec![
@@ -837,6 +853,20 @@ mod tests {
         }
         (r.door_bind_addr, r.door_addr) = ("0.0.0.0:7103".into(), "node.example:7103".into());
         m
+    }
+
+    /// What is written for a machine without a checkout is all that networks and nodes are made with there.
+    #[test]
+    fn a_machine_without_the_checkout_has_what_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_artifacts("open", dir.path()).unwrap();
+        let rooms = dir.path().join("rooms");
+        panzk_zkvm::solana_squared::self_upgrade::interface(dir.path()).unwrap();
+        for name in ["open", fold::ROOT] {
+            Programs::read(&rooms, name).unwrap();
+        }
+        assert!(rooms.join(fold::ROOT).join(fold::KEY_FILE).exists() && fold::files().iter().all(|f| dir.path().join(f).exists()));
+        assert!(write_artifacts("no-such-room", dir.path()).is_err());
     }
 
     #[test]

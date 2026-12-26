@@ -342,6 +342,14 @@ pub enum Commands {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Write the files that this program reads at run time out of the checkout it was built in, so that it makes networks and runs nodes on a machine without one: there `SSQ_L1_DIR` names `rooms` in this directory.
+    Artifacts {
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// The room of the networks, as `keygen` has it.
+        #[arg(long, default_value = "open")]
+        room: String,
+    },
     /// A network over several machines, on a validator of its own, up and down by one command.
     Rehearse {
         #[command(subcommand)]
@@ -911,6 +919,11 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {
                 println!("{}", p.display());
             }
+            Ok(())
+        }
+        Commands::Artifacts { out_dir, room } => {
+            let written = crate::deploy::write_artifacts(&room, &out_dir)?;
+            println!("{} files. On the other machine: SSQ_L1_DIR=<this directory there>/rooms", written.len());
             Ok(())
         }
         Commands::Rehearse { what } => crate::rehearse::run(what),

@@ -279,9 +279,10 @@ pub(crate) const STATEMENTS: [&str; 8] = [
     "zklean_ratchet.zlnames",
 ];
 
-/// Where they are in the checkout this program was built in.
+/// Where they are: beside the rooms where the environment names those and they are there ([`crate::deploy::write_artifacts`]), and otherwise in the checkout this program was built in.
 pub(crate) fn statements_dir() -> PathBuf {
-    concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into()
+    let beside = std::env::var_os(crate::core::ROOMS_DIR).and_then(|d| Some(PathBuf::from(d).parent()?.to_path_buf())).filter(|d| d.join(STATEMENTS[0]).exists());
+    beside.unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts").into())
 }
 
 impl Env {
