@@ -92,6 +92,7 @@ use crate::inputs::{LEAST_ORDERS, admitted_flow};
 #[cfg(test)]
 use crate::inputs::sum_of;
 use crate::names::{self, Names, is_names};
+use oblivious_naming::forced::is_forced;
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv, NotePays};
 use crate::seats::{Gift, Holder, MOST_ENDPOINT};
@@ -2017,6 +2018,10 @@ impl Work {
                 e.epoch_digest().ok_or("another payload than the inbox record commits")?;
                 // Even a zero-value forced message consumes one inbox position.
                 self.batch.deposit_back(to, d.amount, back).map_err(why)?;
+                if is_forced(brings) {
+                    let slot = self.slot();
+                    self.book.ordered(&mut self.state.names, brings, slot, env.of.profile);
+                }
             }
             _ if !brings.is_empty() => return Err("lamports that bring something".into()),
             _ => self.batch.deposit_back(to, d.amount, back).map_err(why)?,
@@ -3169,7 +3174,8 @@ impl Draft {
         }
         let inbox = state.ledger.inbox;
         let mut w = Work { history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], book: names::Book::default(), unsigned: None };
-        w.book.forced(&mut w.state.names, env.of.profile);
+        let slot = w.slot();
+        w.book.unfinished(&mut w.state.names, slot);
         for (index, e) in (inbox..).zip(entries) {
             w.take_in(env, index, e)?;
         }
@@ -4281,8 +4287,12 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     for (index, entry) in (public.inbox..).zip(next.iter().take(d.deposits())).filter(|(_, e)| e.of.kind == KIND_SEAL) {
         let hash = entry.epoch_digest().ok_or("uncommitted inbox payload")?;
         let outcome = if let Some(recorded) = replay {
-            recorded.get(epoch_openings.len()).ok_or("missing epoch opening in script")?.clone()
-        } else if L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
+            let there = recorded.get(epoch_openings.len()).ok_or("missing epoch opening in script")?.clone();
+            if is_forced(&entry.brings) && there.is_some() {
+                return Err("an opening of an entry that is not sealed".into());
+            }
+            there
+        } else if is_forced(&entry.brings) || L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
             None
         } else {
             env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()
@@ -5046,6 +5056,62 @@ mod tests {
         let mut other = t.state.clone();
         other.names = before;
         assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
+    }
+
+    /// A name that no sequencer takes in goes by L1's queue. It is there before any action of the batch that takes in its last part, so nobody who sees it come has the name first, and a member
+    /// that has the state between the two batches goes on from it.
+    #[test]
+    fn a_name_by_l1s_queue_comes_before_the_batchs_own() {
+        use oblivious_naming::forced::upload;
+        use oblivious_naming::job::Job;
+        use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
+        let dir = tempfile::tempdir().unwrap();
+        let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
+        let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, execution, ..KeygenOptions::new(dir.path().join("net")) };
+        let m = generate_cluster_configs(&options).unwrap().manifest;
+        let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, &m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let scope = t.state.names.dir.directory_scope();
+        let tx = |n: u8| {
+            let job = Job { secret: [n; 32], random: [n ^ 0x40; 32], scope, guardians: [0; 32], replaces: None, account: [n; 32], solana: [n; 32], payment: payment(n), name: "alice".into() };
+            ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).unwrap()
+        };
+        let (alice, eve) = (tx(1), tx(2));
+        let (id, parts) = upload(&alice.to_bytes()).unwrap();
+        let entries: Vec<Entry> = parts.into_iter().map(|brings| {
+            let what = dsig_solana_wire::claim_run::dg(&HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]));
+            Entry { of: Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what }, brings }
+        }).collect();
+        let (last, before) = entries.split_last().unwrap();
+        let first = t.state.ledger.inbox;
+        // As many at once as a sequencer finds room for in a batch's proof.
+        let (mut rest, mut batches) = (before, 0);
+        while !rest.is_empty() {
+            let mut n = rest.len();
+            while let Err(e) = Draft::new(&mut t.sequencer, &t.state, &rest[..n]) {
+                println!("{n} entries: {e}");
+                n = n.checked_sub(1).filter(|n| *n > 0).expect("a batch takes in one");
+            }
+            let at = t.state.ledger.inbox;
+            let a = t.take(rest[..n].to_vec(), vec![], &[]);
+            assert_eq!(t.state.ledger.inbox, at + n as u64);
+            assert!(names_of(&a.data).unwrap().ordered.is_empty());
+            println!("a batch took {n}");
+            (rest, batches) = (&rest[n..], batches + 1);
+            t.state = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+        }
+        assert!(32 * batches < oblivious_naming::forced::UPLOAD_SLOTS, "{batches} batches: others' entries can keep an upload from its end");
+        let theirs = MempoolAction::Name { tx_hex: hex::encode(eve.to_bytes()) };
+        let a = t.take(vec![last.clone()], vec![theirs], &[]);
+        assert!(a.results[0].as_ref().unwrap_err().contains("NameAlreadyRegistered"), "{:?}", a.results);
+        let told = names_of(&a.data).unwrap();
+        assert_eq!(told.ordered, [(id, names::Outcome::Done)]);
+        assert_eq!(told.entries.iter().map(|e| e.owner_auth_root).collect::<Vec<_>>(), [alice.statement.new_owner_auth_root]);
+        assert_eq!(t.state.ledger.inbox, first + entries.len() as u64);
+        assert!(a.script.epoch_openings.iter().all(Option::is_none));
+        assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &doors::NONE)));
     }
 
     /// Pieces of the studio on a vault whose batches Solana checks by proof: they leave no claim, a batch's proof has room for as many as one takes, with a name beside

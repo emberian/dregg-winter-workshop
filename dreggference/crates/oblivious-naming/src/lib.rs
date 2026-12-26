@@ -2230,6 +2230,8 @@ pub struct ObliviousDirectory {
     /// One-shot Authmesh discharges consumed by scoped-name operations.
     name_discharges: ConsumedDischarges,
     forced_box: VecDeque<ForcedInclusionItem>,
+    /// What L1 ordered and is not whole yet, by its manifests' order.
+    uploads: Vec<forced::Upload>,
     force_inclusion_window: u64,
     current_slot: u64,
     epoch: u64,
@@ -2256,6 +2258,7 @@ impl ObliviousDirectory {
             spent_fee_nullifiers: BTreeSet::new(),
             name_discharges: ConsumedDischarges::default(),
             forced_box: VecDeque::new(),
+            uploads: Vec::new(),
             force_inclusion_window: force_inclusion_window.max(1),
             current_slot: 0,
             epoch: 0,
@@ -2322,7 +2325,7 @@ impl ObliviousDirectory {
                 &item.deadline_slot.to_le_bytes(),
             ]);
         }
-        acc
+        self.uploads.iter().fold(acc, |acc, u| u.link(&acc))
     }
 
     /// Compute the current authenticated [`DirectoryRoot`].
@@ -2704,6 +2707,14 @@ impl ObliviousDirectory {
     /// Post a self-verifying [`ZeroRevealTx`] directly into the bounded L1 forced-inclusion box
     /// (`MAX_FORCED_BOX_LEN`, & `H5`).
     pub fn enqueue_forced(&mut self, tx: ZeroRevealTx) -> Result<u64, NamingError> {
+        self.enqueue_forced_at(tx, self.current_slot)
+    }
+
+    /// The same in a slot of the ledger's. The directory's own is that of its last change, and an entry that waited from there could be overdue as it comes.
+    pub fn enqueue_forced_at(&mut self, tx: ZeroRevealTx, slot: u64) -> Result<u64, NamingError> {
+        if slot < self.current_slot {
+            return Err(NamingError::SlotRegression { current_slot: self.current_slot, attempted_slot: slot });
+        }
         if self.forced_box.len() >= MAX_FORCED_BOX_LEN {
             return Err(NamingError::ForcedBoxFull);
         }
@@ -2712,10 +2723,10 @@ impl ObliviousDirectory {
                 "sealed_record ciphertext length must equal RECORD_PLAINTEXT_BYTES",
             ));
         }
-        let deadline_slot = self.current_slot.saturating_add(self.force_inclusion_window);
+        let deadline_slot = slot.saturating_add(self.force_inclusion_window);
         self.forced_box.push_back(ForcedInclusionItem {
             tx,
-            enqueued_slot: self.current_slot,
+            enqueued_slot: slot,
             deadline_slot,
         });
         self.advance_generation();
@@ -3781,6 +3792,7 @@ pub fn petname_confusable_skeleton(raw: &str) -> Result<String, PetnameError> {
 mod attested;
 #[cfg(feature = "attested")]
 pub use attested::*;
+pub mod forced;
 pub mod job;
 pub mod kept;
 pub mod ledger;

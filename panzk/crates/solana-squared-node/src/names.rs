@@ -29,7 +29,8 @@ use dsig_solana_wire::ledger_run::{GENERATION, next_first};
 use oblivious_naming::kept;
 use oblivious_naming::ledger::{self, DEPTH};
 use oblivious_naming::mail::ENVELOPE_BYTES;
-use oblivious_naming::{MAX_TX_BYTES, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealProofBackend, ZeroRevealTx};
+use oblivious_naming::forced::Taken;
+use oblivious_naming::{ForcedDrainOutcome, MAX_TX_BYTES, NamingError, ObliviousDirectory, SEALED_ENTRY_WIRE_BYTES, SealedDirectoryEntry, ZeroRevealProofBackend, ZeroRevealTx};
 use panzk_zkvm::solana_squared::collection::{Book as Studio, CollectionKey, Given, STUDIO as NAME};
 use panzk_zkvm::solana_squared::{Account, VkAccount};
 use panzk_zkvm::solana_squared::step::{self, Auth, Batch, CHOICES, Keys, Ledger, Moves, Root, StepLeg, Transaction, due, narrow, tx_of, wide};
@@ -38,7 +39,7 @@ use panzk_zkvm::solana_squared::step::claims::key_of;
 use crate::doors::{DoorAct, Doors, DoorsEnv};
 use crate::wire::{BinReader, BinWriter};
 
-/// Slots of the ledger that an entry of the forced queue may wait. Nothing on this ledger puts one there yet: no action does, and no entry of L1's queue carries a registration.
+/// Slots of the ledger that an entry of the forced queue may wait. What L1's queue brings for the directory ([`Book::ordered`]) is done in the batch that takes in its last part.
 const WINDOW: u64 = 16;
 /// Bytes of a piece without its proof, at most.
 const MOST_PIECE: usize = 1 << 13;
@@ -54,7 +55,7 @@ pub const STUDIO: u64 = 1 << panzk_zkvm::solana_squared::collection::DEPTH;
 const FRESH: Root = [u64::from_le_bytes(*b"ssqnames"), 0, 0, 0];
 const SALT: u64 = u64::from_le_bytes(*b"ssq-name");
 /// The last words but one of a batch's data that has names.
-const MARK: u64 = u64::from_le_bytes(*b"ssq-dir1");
+const MARK: u64 = u64::from_le_bytes(*b"ssq-dir2");
 
 /// What makes the account's keys. Everybody has it.
 fn seed() -> [u8; 32] {
@@ -239,9 +240,52 @@ pub fn held_by(names: &Names, of: &Studio, doors: &[u8; 32], closed: &[u8; 32], 
     at.unwrap_or_else(|| Names::new(inst).map_or([0; 50], |n| wide(&commitment(&n, &studio(), closed)))) == wide(&commitment(names, of, doors))
 }
 
+/// What came of something that L1 ordered for the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Outcome {
+    /// The name is registered or changed.
+    Done = 0,
+    /// It did not become whole in its time.
+    Unfinished = 1,
+    /// It is no transaction of a name.
+    Malformed = 2,
+    /// Its proof is no good, or is of a tier that this network does not take.
+    Proof = 3,
+    Taken = 4,
+    /// Who asks for the change is not the owner, or there is no such name.
+    NotTheOwners = 5,
+    /// It replaces another record than the name has.
+    Stale = 6,
+    FeeSpent = 7,
+    /// Anything else that the directory refuses.
+    Refused = 8,
+}
+
+impl Outcome {
+    const ALL: [Outcome; 9] = {
+        use Outcome::*;
+        [Done, Unfinished, Malformed, Proof, Taken, NotTheOwners, Stale, FeeSpent, Refused]
+    };
+
+    fn of(e: &NamingError) -> Self {
+        use NamingError::*;
+        match e {
+            NameAlreadyRegistered => Outcome::Taken,
+            OwnerAuthMismatch | NameNotRegistered => Outcome::NotTheOwners,
+            ExpectedRecordSeqMismatch { .. } => Outcome::Stale,
+            FeeNullifierAlreadySpent => Outcome::FeeSpent,
+            ProofVerificationFailed(_) | CircuitWitness(_) | MicroVoleith(_) => Outcome::Proof,
+            _ => Outcome::Refused,
+        }
+    }
+}
+
 /// What a batch does to what is kept.
 #[derive(Clone, Default)]
 pub struct Book {
+    /// What came of what L1 ordered, by what each upload goes by ([`oblivious_naming::forced::upload`]).
+    ordered: Vec<([u8; 32], Outcome)>,
     entries: Vec<SealedDirectoryEntry>,
     letters: Vec<Letter>,
     /// The directory is another than before, if only by what waited and was refused.
@@ -326,17 +370,36 @@ impl Book {
         Ok(number)
     }
 
-    /// What waits in the directory's forced queue goes before anything else of a batch.
-    pub fn forced(&mut self, names: &mut Arc<Names>, profile: BinZkProfile) {
-        if names.dir.forced_box_len() == 0 {
-            return;
+    /// Take in an entry of L1's queue that is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of the batch: whoever
+    /// makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
+    pub fn ordered(&mut self, names: &mut Arc<Names>, payload: &[u8], slot: u64, profile: BinZkProfile) {
+        let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
+        match dir.take_forced(payload, slot) {
+            Taken::Nothing => return,
+            Taken::Kept => {}
+            Taken::Bad(id) => self.ordered.push((id, Outcome::Malformed)),
+            Taken::Queued(id) => {
+                for o in dir.drain_all_forced(accepted(profile)) {
+                    let what = match o {
+                        ForcedDrainOutcome::Included { slot_idx, .. } => {
+                            self.entries.extend(dir.entry_at_slot(slot_idx).cloned());
+                            Outcome::Done
+                        }
+                        ForcedDrainOutcome::Rejected { reason, .. } => Outcome::of(&reason),
+                    };
+                    self.ordered.push((id, what));
+                }
+            }
         }
         self.moved = true;
-        let dir = Arc::make_mut(&mut Arc::make_mut(names).dir);
-        for o in dir.drain_all_forced(accepted(profile)) {
-            if let oblivious_naming::ForcedDrainOutcome::Included { slot_idx, .. } = o {
-                self.entries.extend(dir.entry_at_slot(slot_idx).cloned());
-            }
+    }
+
+    /// Drop the uploads that did not become whole in their time.
+    pub fn unfinished(&mut self, names: &mut Arc<Names>, slot: u64) {
+        if names.dir.uploads_over(slot) {
+            let over = Arc::make_mut(&mut Arc::make_mut(names).dir).drop_uploads(slot);
+            self.ordered.extend(over.into_iter().map(|id| (id, Outcome::Unfinished)));
+            self.moved = true;
         }
     }
 
@@ -402,6 +465,11 @@ impl Book {
         self.pieces.iter().for_each(|p| w.bytes(p));
         w.u32(self.doors.len() as u32);
         self.doors.iter().for_each(|e| w.bytes(&e.to_bytes()));
+        w.u32(self.ordered.len() as u32);
+        for (id, what) in &self.ordered {
+            w.fixed(id);
+            w.u8(*what as u8);
+        }
         let mut b = w.finish();
         b.resize((b.len() + 16).next_multiple_of(32) - 16, 0);
         let words = b.len() as u64 / 8;
@@ -435,6 +503,8 @@ pub struct Published {
     pub pieces: Vec<Vec<u8>>,
     /// What changed at the doors, in order.
     pub doors: Vec<crate::doors::Entry>,
+    /// What came of what L1 ordered, by what each upload goes by.
+    pub ordered: Vec<([u8; 32], Outcome)>,
 }
 
 /// It, from the data after a batch's tape, where `accounts` words of accounts follow it. `None` where there is some that does not read.
@@ -451,7 +521,8 @@ pub fn published_in(data: &[u8], accounts: usize) -> Option<Published> {
     let letters = (0..r.u32()?).map(|_| Some(r.fixed::<ENVELOPE_BYTES>()?.to_vec())).collect::<Option<_>>()?;
     let pieces = (0..r.u32()?).map(|_| r.vec(MOST_PIECE)).collect::<Option<_>>()?;
     let doors = (0..r.u32()?).map(|_| crate::doors::Entry::from_bytes(r.slice(crate::doors::MOST_ENTRY)?)).collect::<Option<_>>()?;
-    Some(Published { entries, letters, pieces, doors })
+    let ordered = (0..r.u32()?).map(|_| Some((r.fixed()?, *Outcome::ALL.get(usize::from(r.u8()?))?))).collect::<Option<_>>()?;
+    Some(Published { entries, letters, pieces, doors, ordered })
 }
 
 #[cfg(test)]
@@ -542,6 +613,49 @@ mod tests {
         assert_eq!(original.mail().1, 0);
         assert_eq!(names.mail().1, MOST as u64);
         assert_eq!(Names::from_bytes(&inst, &names.to_bytes()).unwrap().digest(), names.digest());
+    }
+
+    /// What L1 ordered is registered in a batch that has all the names it can, and what came of it is in the batch's data whether it is good or not.
+    #[test]
+    fn a_name_that_l1_ordered_needs_no_room_and_is_answered_for() {
+        use dsig_realcrypto::mlkem_diversified::Wallet;
+        use oblivious_naming::forced::{UPLOAD_SLOTS, upload};
+        use oblivious_naming::job::Job;
+
+        let inst = [7; 4];
+        let wallet = Wallet::from_seed(&[1; 32], &[1; 32]);
+        let tx = |secret: u8, name: &str| {
+            let job = Job {
+                secret: [secret; 32], random: [secret ^ 64; 32], scope: Names::scope(&inst), guardians: [0; 32],
+                replaces: None, account: [1; 32], solana: [1; 32], payment: wallet.address(&wallet.index(&[0; 8])).0, name: name.into(),
+            };
+            ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128)).unwrap()
+        };
+        let mut names = Arc::new(Names::new(&inst).unwrap());
+        let mut book = Book { acts: MOST, ..Book::default() };
+        let take = |book: &mut Book, names: &mut Arc<Names>, entries: &[Vec<u8>]| entries.iter().for_each(|e| book.ordered(names, e, 5, BinZkProfile::Standard128));
+        let alice = tx(1, "alice");
+        assert!(book.name(&mut names, &alice.to_bytes(), BinZkProfile::Standard128).unwrap_err().contains("all the names"));
+        let (first, entries) = upload(&alice.to_bytes()).unwrap();
+        take(&mut book, &mut names, &entries);
+        let (again, entries) = upload(&tx(2, "alice").to_bytes()).unwrap();
+        take(&mut book, &mut names, &entries);
+        let mut bad = tx(3, "bob");
+        bad.statement.name_key[1] ^= 1;
+        let (bad, entries) = upload(&bad.to_bytes()).unwrap();
+        take(&mut book, &mut names, &entries);
+        let (never, entries) = upload(&tx(4, "carol").to_bytes()).unwrap();
+        take(&mut book, &mut names, &entries[..2]);
+        assert_eq!((names.dir.registered_count(), names.dir.forced_box_len(), names.dir.uploads()), (1, 0, 1));
+        book.unfinished(&mut names, 5 + UPLOAD_SLOTS);
+        assert_eq!(names.dir.uploads(), 1);
+        book.unfinished(&mut names, 6 + UPLOAD_SLOTS);
+        assert_eq!(names.dir.uploads(), 0);
+        let data: Vec<u8> = book.published().iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        let told = published_in(&data, 0).unwrap();
+        assert_eq!(told.entries.len(), 1);
+        assert_eq!(told.ordered, [(first, Outcome::Done), (again, Outcome::Taken), (bad, Outcome::Proof), (never, Outcome::Unfinished)]);
+        assert!(Outcome::ALL.iter().enumerate().all(|(i, o)| *o as usize == i));
     }
 
     /// Letters are free, and a batch full of them still takes a name.
