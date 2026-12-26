@@ -1890,6 +1890,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             producers: o.producers.clone(),
             slot_orders: o.slot_orders,
             seats: o.seats,
+            lease_slots: own_lease(&o.execution),
             slot_len: o.slot_len,
             max_seqs: o.max_seqs,
             pool: o.pool,

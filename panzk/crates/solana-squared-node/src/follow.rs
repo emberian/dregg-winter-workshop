@@ -426,7 +426,7 @@ impl Follower {
             "role": "follower", "certified_seq": self.at.next.checked_sub(1), "l1_seq": l1.map(|l| l.seq), "l1_slot": l1.map(|l| l.slot), "agreed_seq": self.agreed,
             "notes_seq": self.notes.seq(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
             "vault": l1.map(|l| vault_json(l, l.slot, settled)),
-            "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "error": self.l1_trouble },
+            "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "patience_ms": SILENT.as_millis() as u64, "error": self.l1_trouble },
             "sources": self.sources.iter().map(|s| json!({ "url": s.url, "trouble": s.trouble, "gave_wrong": s.lied })).collect::<Vec<_>>(),
         })
     }

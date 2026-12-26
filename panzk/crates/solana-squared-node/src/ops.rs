@@ -54,6 +54,9 @@ pub enum Ops {
         #[arg(long)]
         json: bool,
     },
+    /// Stand over a network while it runs, and fail when something is not as it has to be at every moment: one history, batches that go on, promises that are kept, a vault that holds what it
+    /// owes, nodes that are ready when they say so.
+    Watch(crate::watch::Options),
     /// What is in a node's write-ahead log. It is only read, so the node may be running.
     Wal {
         #[arg(long)]
@@ -268,7 +271,7 @@ fn ask(url: &str, body: Option<&[u8]>, within: Duration) -> Result<Value, String
 }
 
 /// A look at a node: longer than a state machine that checks a batch may take to answer.
-const LOOK: Duration = Duration::from_secs(12);
+pub(crate) const LOOK: Duration = Duration::from_secs(12);
 
 fn base(url: &str) -> &str {
     url.trim_end_matches('/')
@@ -285,6 +288,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
             }
         }
         Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
+        Ops::Watch(o) => crate::watch::run(&o),
         Ops::Wal { dir, records } => {
             let (all, torn) = Wal::read(&dir).map_err(|e| e.to_string())?;
             wal_lines(&all, records).iter().for_each(|l| println!("{l}"));

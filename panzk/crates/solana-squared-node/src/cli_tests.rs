@@ -269,8 +269,8 @@ fn multi_seat_keygen_enables_tickets_flow_keys_and_two_relays() {
 
     let m = NetworkManifest::load(out.join("network.toml")).unwrap();
     assert_eq!(m.trampoline_program_id().unwrap(), Some([0x7a; 32]));
-    assert_eq!(m.manifest_json().unwrap()["trampoline"], serde_json::json!(hex::encode([0x7a; 32])));
-    assert_eq!(m.manifest_json().unwrap()["rosterOrQaxRoot"], serde_json::json!(hex::encode(m.roster_or_qax_root().unwrap())));
+    assert_eq!(m.cipherclerk_network_json().unwrap()["trampoline"], serde_json::json!(hex::encode([0x7a; 32])));
+    assert_eq!(m.cipherclerk_network_json().unwrap()["rosterOrQaxRoot"], serde_json::json!(hex::encode(m.roster_or_qax_root().unwrap())));
     // CommitteeFastPath multi-producer vaults keep all-zero iBody for legacy sbf OPEN,
     // while L1ZkProof multi-seat vaults pack trampoline_program_id at [8..40] and roster_or_qax_root at [40..72].
     assert_eq!(m.vault_committee().unwrap(), [0u8; dsig_solana_wire::bridge_vault::HANDOFF_BODY]);

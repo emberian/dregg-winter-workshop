@@ -75,6 +75,36 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 
 Watch `epoch_ends` in `/status`: around that batch the committee hands over, and a quorum of it has to be up.
 
+## Stand over a network
+
+`status` says how a network is now. `watch` runs beside it and fails when something is not as it has to be at every moment:
+
+```sh
+solana-squared watch --manifest network.toml \
+  --node prover-0=http://10.0.0.4:18920 --node follower-0=http://10.0.0.9:18820 \
+  --control told.txt --report watched.json
+```
+
+| It holds the network to | Broken when |
+|---|---|
+| One history | Two answers about one batch differ, from whomever and whenever: headers, states, the digest in a receipt, what Solana settled |
+| It goes on | Something is owed, enough of the network is up, and Solana settles nothing and takes nothing in for the vault's lease |
+| Every promise is kept | An entry of Solana's queue waits past the vault's window. A batch with a receipt is not settled after a lease for each batch up to it. A node that says it is ready lacks what Solana settled a lease ago |
+| Nobody honest pays | The vault holds less than it owes. The operator's stake shrinks, tokens are burnt or the vault is frozen, and nobody said so before |
+| A node that says it is ready is | It does not answer for 12 seconds. Or it lacks what Solana had settled when it last had to have heard from Solana |
+
+It asks the nodes over HTTP and WebSocket, and Solana, and believes none of them over another. It takes the sequencer, the producers, the members, the watchtower and the light client from the manifest. Name provers and followers with `--node`, since no manifest does. It cannot know what you do on purpose, so write that to the file of `--control`, a line each:
+
+| Line | When |
+|---|---|
+| `down committee-1` | before the node is stopped or cut off |
+| `up committee-1` | once it answers again |
+| `expect conviction`, `expect unstake`, `expect freeze` | before it happens |
+| `ended` | the network is over, and owes no progress any more |
+| `stop` | to end the watch, as SIGINT and SIGTERM do |
+
+With too few nodes up to make a batch, by what it was told, nothing is owed, and there is a fresh lease when they are back. It ends at the first thing that is broken, or with `--go-on` when it is stopped, and then fails. It also fails when it never saw a node that was up. A lease is some 14 hours on a cluster: `--within <slots>` holds the network to less, which is your bound and not the vault's. A sequencer whose purse is empty leaves an entry waiting for half of the lease, and that is as it should be.
+
 ## What it costs
 
 Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.

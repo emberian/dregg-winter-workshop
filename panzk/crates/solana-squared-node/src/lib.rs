@@ -11,6 +11,7 @@
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand;
 //! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
+//! * [`watch`]: what is true of a network for as long as it runs, held against what it shows;
 //! * [`follow`]: a light client for somebody outside, of whatever serves the network's batches;
 //! * [`explorer`]: an index of a network's batches and of all that L1 has of them, for the web app's explorer;
 //! * [`child`]: ledgers that settle in this one;
@@ -74,6 +75,7 @@ pub mod tickets;
 pub mod till;
 pub mod vault_program;
 pub mod wal;
+pub mod watch;
 pub mod wire;
 
 /// Of which commit this program is, as whoever built it said (`SSQ_COMMIT`).

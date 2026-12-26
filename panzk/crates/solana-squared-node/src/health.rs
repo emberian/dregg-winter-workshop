@@ -30,6 +30,9 @@ const PAYER_EVERY: Duration = Duration::from_secs(30);
 /// A batch settles in seconds, and one that waits longer than this in milliseconds, with none before it settled meanwhile, stands.
 const STANDS_MS: u64 = 180_000;
 
+/// How long L1 may be silent, at the least, before a node says that it cannot go by it.
+pub(crate) const LEAST_PATIENCE: Duration = Duration::from_secs(10);
+
 /// What the L1 thread of a node is at.
 pub struct L1Watch {
     begun: Instant,
@@ -40,7 +43,7 @@ pub struct L1Watch {
 
 impl L1Watch {
     pub fn new(poll: Duration) -> Self {
-        L1Watch { begun: Instant::now(), patience: (20 * poll).max(Duration::from_secs(10)), seen: Mutex::default() }
+        L1Watch { begun: Instant::now(), patience: (20 * poll).max(LEAST_PATIENCE), seen: Mutex::default() }
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
@@ -99,7 +102,7 @@ impl L1Watch {
     pub fn to_json(&self) -> Value {
         let s = self.seen();
         json!({
-            "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
+            "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "patience_ms": self.patience.as_millis() as u64, "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
             "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
         })
     }
