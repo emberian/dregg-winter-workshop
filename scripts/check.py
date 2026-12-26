@@ -56,7 +56,7 @@ From a checkout of trjitt the same command (by its path here) checks that reposi
 `run '<command>'` in its tree.
 
   scripts/check.py rules                give the desk this file, after a trial of it; tickets in line take it up
-  scripts/check.py deploy | stop [trjitt | second]       install this on hbox and (re)start the follower; stop it by its PID file
+  scripts/check.py deploy | stop [trjitt | <machine>]      install this on hbox and (re)start the follower; stop it by its PID file
 """
 import base64
 import concurrent.futures as cf
@@ -82,11 +82,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import integrator as I
 
-# Two machines serve. hbox has root, snapshots, both trees. The second is one of two kinds, and no key of ours is on either:
+# hbox serves, with root, snapshots and both trees, and up to a few others beside it, each of one of two kinds, and no key of ours is on either:
 # * somebody's desktop (POOL): everything stays in one directory of a user without root, there is a Rust tree alone, and it is fed from the Mac.
-# * a server of our own, laid out as hbox is, at the same paths, with both trees. HERE, the file here.json that `deploy second` writes there, says so,
+# * a server of our own, laid out as hbox is, at the same paths, with both trees. HERE, the file here.json that `deploy <name>` writes there, says so,
 #   and how much of it the desk may use; hbox feeds it (push).
-# Which it is, how to reach it and its sizes are in SECOND_AT, which is not in this repository, and no question goes there without that.
+# Which they are, how to reach it and its sizes are in SECOND_AT, which is not in this repository, and no question goes there without that.
 POOL = next((p for p in Path(__file__).resolve().parents if p.name == "ember-pool"), None)
 BASE = POOL / "check" if POOL else Path("/home/hbox/lanes/dww-check")
 HERE = json.loads((BASE / "here.json").read_text()) if not POOL and (BASE / "here.json").exists() else {}
@@ -462,7 +462,7 @@ def serve():
         return 75
     VIEWS.mkdir(parents=True, exist_ok=True)
     (BASE / "answers").mkdir(exist_ok=True)
-    tid = f"{"L" * SECOND}{time.strftime('%H%M%S')}-{os.getpid()}"
+    tid = f"{HERE.get('letter', 'L') if SECOND else ''}{time.strftime('%H%M%S')}-{os.getpid()}"
     v, new = VIEWS / f"dwwcheck-{tid}", VIEWS / f".dwwcheck-{tid}"
     new.mkdir()
     alive = open(new / "alive", "w")
@@ -1352,19 +1352,16 @@ LEAN_GB = HERE.get("lean_gb", 48)                            # of one project's 
 
 
 def heard_of():
-    """The desk's second machine is a server of ours that has both trees, and hbox has had its state in the last ten minutes (push)."""
-    with contextlib.suppress(OSError):
-        return not SECOND and not REPO and time.time() - (BASE / "second-state.json").stat().st_mtime < 600
-    return False
+    """The states that hbox has had in the last ten minutes of the other machines that are servers of ours and have both trees (push)."""
+    return [] if SECOND or REPO else [f for f in BASE.glob("*-state.json") if time.time() - f.stat().st_mtime < 600]
 
 
 def built_there():
     """The Lean projects that the desk's second machine has built, while questions wait here: hbox does not build those beside them (one takes up to
     48 GB, for which the questions stand in line). None when nothing waits, or when that machine has not been heard of for ten minutes (push)."""
-    f = BASE / "second-state.json"
     with contextlib.suppress(OSError, ValueError, KeyError):
-        if heard_of() and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
-            return set(json.loads(f.read_text())["lean"])
+        if (known := heard_of()) and any("born" in r and not r.get("began") and not r.get("leader") for w in VIEWS.parent.iterdir() for _, r in running(w)):
+            return {p for f in known for p in json.loads(f.read_text())["lean"]}
     return set()
 
 
@@ -1457,7 +1454,7 @@ def follow():
         if d.suffix != ".json" and not POOL and not d.with_name(d.name + ".json").exists():
             subprocess.run(["sudo", "-n", "btrfs", "-q", "subvolume", "delete", str(d)], stdout=subprocess.DEVNULL)
     log("the follower starts")
-    for f, a in [(layer_loop, ())] if POOL else [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ()), (lean_loop, ())]:
+    for f, a in [(layer_loop, ())] if POOL else [(one_project_loop, (OTHERS[REPO][2],))] if REPO else [(rust_loop, ())] + [(lean_loop, ())] * HERE.get("lean", True):      # without a Lean tree it bids on no question that needs one (quote)
         threading.Thread(target=f, args=a, daemon=True).start()
     last, swept = None, 0
     while True:
@@ -1545,14 +1542,22 @@ BUS = Path.home() / ".dww-xbus"
 
 
 HOSTS = {"hbox": [*SSH, f"python3 -I {BASE}/code/check.py"]}
-# {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}. Without the file hbox is alone.
+# {"ssh": the login there, "in": what enters the system with the trees, "at": their directory}, or a list of such, each with its "name" (one without is
+# `second`) and, in "here", the "letter" its tickets begin with. Without the file hbox is alone.
 # Of a server of our own also "here": its sizes (HERE), "mem", "limit", "jobs": the most a question may ask there, and the build jobs it has; and
 # "from_hbox": {"ssh": the login as hbox reaches it, "key": the file on hbox that opens it}, for hbox to feed it.
 SECOND_AT = Path(os.environ.get("CHECK_SECOND") or Path.home() / "swarm/check-second.json")
-THERE = {}
+THERE = {}                                                    # name -> what the file says of it
 if sys.platform == "darwin" and SECOND_AT.exists():     # who asks is on the Mac
-    THERE = json.loads(SECOND_AT.read_text())
-    HOSTS["second"] = ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", THERE["ssh"], f"{THERE['in']} python3 -I {THERE['at']}/code/check.py"]
+    said_ = json.loads(SECOND_AT.read_text())
+    for m_ in said_ if isinstance(said_, list) else [said_]:
+        THERE[m_.get("name", "second")] = m_
+        HOSTS[m_.get("name", "second")] = ["ssh", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR", m_["ssh"], f"{m_['in']} python3 -I {m_['at']}/code/check.py"]
+
+
+def ours(host):
+    """A machine beside hbox that is a server of our own, with both trees."""
+    return "here" in THERE.get(host, {})
 
 
 def on(host, *args, **kw):
@@ -1585,16 +1590,16 @@ def quote(line):
         asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" \
             else {p for p in known["projects"] if re.search(rf"\b{re.escape(p)}(?![\w/-])", req["cmd"])} or set(known["projects"]) or {None}
         n = n if all(p in known["lean"] for p in asked) else 0
-    print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs)}))
+    print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs), "busy": len(rs)}))
 
 
-def can_move(req):
-    """What the second machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
+def can_move(req, host):
+    """What another machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
     there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake,
     because another may read what is on hbox alone, as may one that names a toolchain."""
-    if req["repo"] or req["at"] or req["mem"] > THERE.get("mem", 16):
+    if req["repo"] or req["at"] or req["mem"] > THERE[host].get("mem", 16):
         return False
-    if "here" not in THERE:
+    if not ours(host):
         return req["do"] in ("cargo", "test")
     if "vulkan" in " ".join([*req["args"], *req["crate"], req["cmd"]]).lower():
         return False
@@ -1604,37 +1609,35 @@ def can_move(req):
 
 def choose(req):
     """The machine for a question: hbox unless the other answers clearly sooner. A line it already has for the same topic decides first."""
-    if not can_move(req):
+    can = [h for h in THERE if can_move(req, h)]
+    if not can:
         return "hbox"
     q = base64.b64encode(json.dumps({k: req[k] for k in ("do", "kind", "crate", "target", "args", "filters", "files", "cmd", "limit", "lane", "after")}).encode()).decode()
-    with cf.ThreadPoolExecutor(2) as ex:
+    with cf.ThreadPoolExecutor(1 + len(can)) as ex:
         def one(h):
-            if h not in HOSTS:
-                return None
             try:
                 return json.loads(on(h, "_quote", q, capture_output=True, text=True, timeout=12).stdout)
             except (subprocess.TimeoutExpired, ValueError):
                 return None
-        a, b = ex.map(one, ("hbox", "second"))
-    if req.get("moving"):
-        return "second" if b and b["wait"] == 0 else "hbox"
-    if not b or b["wait"] > 1e8:
+        a, *bs = ex.map(one, ["hbox", *can])
+    # Of those that have room now or will soonest, one where this lane has asked the same before, and then the one with the fewest questions.
+    said = sorted((b["wait"], not b["mine"], b.get("busy", 0), h) for h, b in zip(can, bs, strict=True) if b and b["wait"] < 1e8)
+    if not said:
         return "hbox"
-    if "here" in THERE and b["wait"] == 0:                    # at once there, whatever place it has here
-        return "second"
-    if a and a["mine"]:
+    wait, others, _, h = said[0]
+    if wait == 0 and (ours(h) or req.get("moving")):          # at once there, whatever place it has here
+        return h
+    if req.get("moving") or a and a["mine"]:
         return "hbox"
-    if "here" in THERE:                                       # it has the cores to itself: first there, until its line is the longer
-        return "second" if not a or b["mine"] or b["wait"] <= a["wait"] + 60 else "hbox"
-    return "second" if not a or b["mine"] or a["wait"] > b["wait"] + 45 else "hbox"
+    return h if not a or not others or (wait <= a["wait"] + 60 if ours(h) else a["wait"] > wait + 45) else "hbox"
 
 
-def push():
-    """hbox's part of a second machine that is a server of ours (feeds.json says where): main as soon as it has moved, the artifacts of each
+def push(name="second"):
+    """hbox's part of another machine that is a server of ours (feeds-<name>.json says where): main as soon as it has moved, the artifacts of each
     emission, the Solana programs; and back from there each answer with its log, and what its follower built, so that nothing is there alone."""
-    to = json.loads((BASE / "feeds.json").read_text())
+    to = json.loads((BASE / f"feeds-{name}.json").read_text())
     far, sh, sent, emitted = f"{to['ssh']}:{to['at']}", f"ssh -i {to['key']} -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4", None, None
-    lock = open(BASE / "push.lock", "w")
+    lock = open(BASE / f"push-{name}.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def copy(*a):
@@ -1660,10 +1663,10 @@ def push():
                     copy(I.LOOP / "emitted.json", f"{far}/loop/")
                 emitted = now
                 print(time.strftime("%m-%d %H:%M:%S"), f"fed {tip[:9]}, artifacts of {json.loads(now).get('commit', '')[:9]}", flush=True)
-            copy("--include=L*", "--exclude=*", f"{far}/answers/", f"{BASE}/answers/")
-            copy(f"{far}/state.json", f"{BASE}/second-state.json")
-            os.utime(BASE / "second-state.json")              # when it was heard of (built_there)
-            copy("--exclude=follow.*", f"{far}/logs/", f"{BASE}/logs/second/")
+            copy(f"--include={to.get('letter', 'L')}*", "--exclude=*", f"{far}/answers/", f"{BASE}/answers/")
+            copy(f"{far}/state.json", f"{BASE}/{name}-state.json")
+            os.utime(BASE / f"{name}-state.json")              # when it was heard of (built_there)
+            copy("--exclude=follow.*", f"{far}/logs/", f"{BASE}/logs/{name}/")
         except Exception as e:
             print(time.strftime("%m-%d %H:%M:%S"), repr(e)[:400], flush=True)
             time.sleep(30)
@@ -2006,11 +2009,12 @@ def send(req, data):
     """One check: its exit code, or the artifacts the tree lacks. stdin stays open: the check ends when this command does."""
     host = req.get("host") or choose(req)
     if host != "hbox":
-        req |= {"limit": min(req["limit"], THERE.get("limit", 30)), "mem": min(req["mem"], THERE.get("mem", 14)), "jobs": max(req["jobs"], THERE.get("jobs", 0))}
+        there = THERE[host]
+        req |= {"limit": min(req["limit"], there.get("limit", 30)), "mem": min(req["mem"], there.get("mem", 14)), "jobs": max(req["jobs"], there.get("jobs", 0))}
         print(f"check: asked on {host}, where the line is shorter", flush=True)
     req |= {"host": host, "marks": host == "hbox"}
     p = subprocess.Popen([*HOSTS[host][:-1], f"{HOSTS[host][-1]} _serve {req['repo']}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    lost, bare, waits, moved, gone, ended = None, False, threading.Event(), threading.Event(), threading.Event(), lane_ended(sys.argv[1:])
+    lost, bare, waits, moved, gone, ended = None, False, threading.Event(), [], threading.Event(), lane_ended(sys.argv[1:])
 
     def nobody_reads():
         while p.poll() is None:
@@ -2026,11 +2030,11 @@ def send(req, data):
             time.sleep(random.uniform(35, 65))
             if p.poll() is not None:
                 return
-            if waits.is_set() and choose(req | {"moving": True}) == "second" and waits.is_set():
-                moved.set()
+            if waits.is_set() and (to := choose(req | {"moving": True})) != "hbox" and waits.is_set():
+                moved.append(to)
                 p.terminate()
                 return
-    if req["marks"] and can_move(req):
+    if req["marks"] and any(can_move(req, h) for h in THERE):
         threading.Thread(target=look_elsewhere, daemon=True).start()
     try:
         p.stdin.write(json.dumps(req | {"tar": len(data)}).encode() + b"\n" + data)
@@ -2050,15 +2054,15 @@ def send(req, data):
         if gone.is_set():
             print("check: the lane that asked has ended: this is taken back", flush=True)
             return 1
-        if moved.is_set():
-            print("check: the second machine is free, so this goes there", flush=True)
-            return send(req | {"host": "second"}, data)
+        if moved:
+            print(f"check: {moved[0]} is free, so this goes there", flush=True)
+            return send(req | {"host": moved[0]}, data)
         if p.returncode == 255 and req.get("tries", 0) < 20:    # the connection, not the check
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
             return send(req | {"tries": req.get("tries", 0) + 1, "host": None}, data)      # the machine may be gone: chosen again
-        if host == "second" and p.returncode and bare and not lost:
-            print("check: that may be the second machine's, which may lack a program or a file that hbox has: asked there, and its answer is the one that counts", flush=True)
+        if host != "hbox" and p.returncode and bare and not lost:
+            print("check: that may be that machine's, which may lack a program or a file that hbox has: asked there, and its answer is the one that counts", flush=True)
             return send(req | {"host": "hbox"}, data)
         return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
@@ -2157,40 +2161,41 @@ def start():
     print(subprocess.run([*SYSTEMCTL, "is-active", u], capture_output=True, text=True).stdout.strip())
 
 
-def start_push():
-    """(Re)start on hbox what feeds a second machine of our own; it returns when main is there."""
-    subprocess.run([*SSH, f"cat > {BASE}/feeds.json"], input=json.dumps(THERE["from_hbox"] | {"at": THERE["at"]}).encode(), check=True)
-    stop_push()
-    subprocess.run([*SSH, f"cd {BASE} && {{ nohup setsid timeout 72h python3 -I {CODE}/check.py _push > {BASE}/logs/push.log 2>&1 < /dev/null & echo $! > push.pid; }}"], check=True)
+def start_push(name):
+    """(Re)start on hbox what feeds another machine of our own; it returns when main is there."""
+    there = THERE[name]
+    subprocess.run([*SSH, f"cat > {BASE}/feeds-{name}.json"], input=json.dumps(there["from_hbox"] | {"at": there["at"], "letter": there["here"].get("letter", "L")}).encode(), check=True)
+    stop_push(name)
+    subprocess.run([*SSH, f"cd {BASE} && {{ nohup setsid timeout 72h python3 -I {CODE}/check.py _push {name} > {BASE}/logs/push-{name}.log 2>&1 < /dev/null & echo $! > push-{name}.pid; }}"], check=True)
     for _ in range(120):
-        if on("second", "_head", capture_output=True, text=True).stdout.strip() not in ("", "none") \
-                and not subprocess.run([*HOSTS["second"][:-1], f"test -s {THERE['at']}/loop/emitted.json"]).returncode:
+        if on(name, "_head", capture_output=True, text=True).stdout.strip() not in ("", "none") \
+                and not subprocess.run([*HOSTS[name][:-1], f"test -s {there['at']}/loop/emitted.json"]).returncode:
             return
         time.sleep(5)
-    sys.exit(f"check: nothing has come there: hbox:{BASE}/logs/push.log")
+    sys.exit(f"check: nothing has come there: hbox:{BASE}/logs/push-{name}.log")
 
 
-def stop_push():
-    r = subprocess.run([*SSH, f"p=$(cat {BASE}/push.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _push' && kill -- -$p && echo stopped $p; true"], capture_output=True, text=True)
+def stop_push(name):
+    r = subprocess.run([*SSH, f"p=$(cat {BASE}/push-{name}.pid 2>/dev/null) && ps -o args= -p $p | grep -q 'check.py _push' && kill -- -$p && echo stopped $p; true"], capture_output=True, text=True)
     print(r.stdout + r.stderr, end="")
 
 
 def deploy(repo=""):
     here, w = Path(__file__).resolve().parent, BASE / repo
-    if repo == "second":
+    if repo and repo not in OTHERS:
         subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
         tar = subprocess.run(["tar", "-C", str(here), "-cf", "-", "check.py", "integrator.py"], capture_output=True, check=True, env=dict(os.environ, COPYFILE_DISABLE="1")).stdout
-        if repo not in HOSTS:
-            sys.exit(f"check: {SECOND_AT} would say where the second machine is")
-        cmd = HOSTS["second"][:-1]
-        subprocess.run([*cmd, f"{THERE['in']} mkdir -p {THERE['at']}/code"], check=True)
-        subprocess.run([*cmd, f"{THERE['in']} tar -xmf - -C {THERE['at']}/code"], input=tar, check=True)
-        if "here" in THERE:
-            subprocess.run([*cmd, f"cat > {THERE['at']}/here.json; test -d {THERE['at']}/repo.git || git init -q --bare {THERE['at']}/repo.git"], input=json.dumps(THERE["here"]).encode(), check=True)
-            start_push()
+        if repo not in THERE:
+            sys.exit(f"check: {SECOND_AT} would say where {repo} is")
+        cmd, there = HOSTS[repo][:-1], THERE[repo]
+        subprocess.run([*cmd, f"{there['in']} mkdir -p {there['at']}/code"], check=True)
+        subprocess.run([*cmd, f"{there['in']} tar -xmf - -C {there['at']}/code"], input=tar, check=True)
+        if ours(repo):
+            subprocess.run([*cmd, f"cat > {there['at']}/here.json; test -d {there['at']}/repo.git || git init -q --bare {there['at']}/repo.git"], input=json.dumps(there["here"]).encode(), check=True)
+            start_push(repo)
         else:
             print(feed_once() or "it has the newest")
-        on("second", "_start", check=True)
+        on(repo, "_start", check=True)
         return
     subprocess.run([*SSH, f"mkdir -p {CODE} {BASE}/code.next {BASE}/bin {BASE}/.cargo {w}/logs/lean {w}/cache {w}/extra {w}/gens"], check=True)
     rules()
@@ -2225,18 +2230,21 @@ def setup():
 if __name__ == "__main__":
     cmd, more = sys.argv[1] if len(sys.argv) > 1 else "--help", sys.argv[2:]
     if cmd in ("show", "log", "critical"):
-        rc = on("hbox", f"_{cmd}", *more).returncode if cmd != "show" or not more or not more[0].startswith("L") or "second" not in HOSTS else on("second", "_show", *more, stderr=subprocess.DEVNULL).returncode and on("hbox", "_show", *more).returncode
-        if cmd == "log" and "here" in THERE:
-            print("== second", flush=True)
-            on("second", "_log", *more)
-        if cmd == "critical" and "here" in THERE and more:
-            on("second", "_critical", *more, stdout=subprocess.DEVNULL)
+        at_ = next((h for h, t in THERE.items() if cmd == "show" and more and more[0].startswith(t.get("here", {}).get("letter", "L"))), None)
+        rc = on(at_, "_show", *more, stderr=subprocess.DEVNULL).returncode if at_ else 1
+        rc = rc and on("hbox", f"_{cmd}", *more).returncode       # hbox has a copy of the others' logs
+        for h_ in filter(ours, THERE):
+            if cmd == "log":
+                print(f"== {h_}", flush=True)
+                on(h_, "_log", *more)
+            if cmd == "critical" and more:
+                on(h_, "_critical", *more, stdout=subprocess.DEVNULL)
         sys.exit(rc)
     if "--later" in more:
         later([cmd, *(x for x in more if x != "--later")])
         sys.exit(0)
     if cmd == "status":
-        for h, r in (("hbox", ""), *(("hbox", o) for o in OTHERS), *(("second", "") for _ in range("second" in HOSTS))):
+        for h, r in (("hbox", ""), *(("hbox", o) for o in OTHERS), *((h, "") for h in THERE)):
             print(f"== {h} {r}", flush=True)
             on(h, "_status", r)
         sys.exit(0)
