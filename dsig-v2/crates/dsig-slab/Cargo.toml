@@ -38,6 +38,13 @@ lean-c-link = { path = "../lean-c-link" }
 
 [dev-dependencies]
 dsig-realcrypto = { path = "../dsig-realcrypto" }
+sha2 = "0.10"
+
+# Here and not in dsig-vulkan: a dependency of that crate on this one with `vulkan` turns the feature on for every
+# test of this crate that is built beside it, on machines without a GPU too.
+[[example]]
+name = "cross_vendor_roofline"
+required-features = ["vulkan"]
 
 [lints]
 workspace = true

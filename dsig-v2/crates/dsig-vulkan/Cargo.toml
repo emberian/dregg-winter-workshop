@@ -17,9 +17,6 @@ dsig-sidecar = { path = "../dsig-sidecar" }
 blst = "0.3.17"
 dsig-lattice-pcs = { path = "../dsig-lattice-pcs" }
 dsig-whir = { path = "../dsig-whir" }
-dsig-slab = { path = "../dsig-slab", features = ["vulkan"] }
-dsig-twist = { path = "../dsig-twist" }
-sha2 = "0.10"
 
 [lints]
 workspace = true

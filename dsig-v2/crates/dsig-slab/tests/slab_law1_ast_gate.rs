@@ -532,11 +532,11 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/terminal.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/opening.rs", 1),
     ("dsig-v2/crates/dsig-slab/examples/binary_router.rs", 1),
+    ("dsig-v2/crates/dsig-slab/examples/cross_vendor_roofline.rs", 1),
     ("dsig-v2/crates/dsig-slab/examples/link_cost.rs", 2),
     ("dsig-v2/crates/dsig-slab/src/cfg_slab.rs", 1),
     ("dsig-v2/crates/dsig-slab/src/deferred.rs", 2),
     ("dsig-v2/crates/dsig-slab/src/slab_circuit.rs", 2),
-    ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", 1),
     ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
     ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
@@ -598,11 +598,11 @@ fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
                 let mut t = BinTranscript::new(self.tag);
                 let mut p = SlabProver::commit(
         "),
-        ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", r"
+        ("dsig-v2/crates/dsig-slab/examples/cross_vendor_roofline.rs", r"
             let mut rng = dsig_field::rng::SplitMix64::new(0x5100_0017);
             let arena: Vec<_> = (0..1usize << log_k).map(|_| rng.next_u64()).collect();
         "),
-        ("dsig-v2/crates/dsig-vulkan/examples/cross_vendor_roofline.rs", r#"
+        ("dsig-v2/crates/dsig-slab/examples/cross_vendor_roofline.rs", r#"
             let (layout, co, words) = indexed_reads(16, 14);
             let (target, dest) = (BinTarget::Classical128, Destination::Offchain);
             let tx = || BinTranscript::new(b"cross-vendor/shout/v1");
