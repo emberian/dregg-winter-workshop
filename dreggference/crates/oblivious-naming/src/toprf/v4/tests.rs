@@ -26,7 +26,7 @@ fn lookup(
     seed: &[u8; 32],
     quorum: &[u16],
     blind_seed: u8,
-) -> (BlindState, Vec<(u16, Poly)>) {
+) -> (BlindState, Vec<Share>) {
     let (b, state) = blind(p, seed, &[blind_seed; 32]);
     let w = RequestWitness::of(p, &state).unwrap();
     let req = VerifiedRequest::from_opening(p, &b, &w.commitment(), &w).unwrap();
@@ -35,7 +35,7 @@ fn lookup(
         .iter()
         .map(|&id| {
             let entropy = [blind_seed ^ id as u8 ^ 0x5a; 32];
-            (id, seats[usize::from(id)].share(p, mask, &req, &entropy).unwrap())
+            seats[usize::from(id)].share(p, mask, &req, &entropy).unwrap()
         })
         .collect();
     (state, shares)
@@ -52,8 +52,8 @@ fn every_quorum_rounds_to_the_noiseless_value() {
         let (state, shares) = lookup(&p, &seats, &seed, quorum, n as u8);
         // What the reader unblinds is within the stated radius of the noiseless value.
         let mut u = [0u64; DEGREE];
-        for (_, y) in &shares {
-            add_assign(&mut u, y);
+        for share in &shares {
+            add_assign(&mut u, &share.y);
         }
         sub_assign(&mut u, &inner(&lift_all(&state.r), &p.master_pk[..]));
         let bound = radius(p.subsets(), shares.len());
@@ -74,9 +74,78 @@ fn every_quorum_rounds_to_the_noiseless_value() {
     let (state, mut shares) = lookup(&p, &seats, &seed, &[1, 2], 11);
     assert!(unblind(&p, &state, &[1], &shares[..1]).is_err());
     assert!(unblind(&p, &state, &[1, 2], &shares[..1]).is_err());
-    shares[1].0 = 1;
+    shares[1].seat_id = 1;
     assert!(unblind(&p, &state, &[1, 2], &shares).is_err());
     assert!(seats[0].share(&p, 0b110, &lookup_request(&p, &seed), &[0; 32]).is_err());
+}
+
+#[test]
+fn a_share_is_accepted_from_its_seat_for_its_request_only() {
+    let (p, seats) = committee(2, 3);
+    let seed = input_seed(b"GLOBAL", b"erin").unwrap();
+    let (state, shares) = lookup(&p, &seats, &seed, &[0, 2], 3);
+    let expected = unblind(&p, &state, &[0, 2], &shares).unwrap();
+    for share in &shares {
+        check_share(&p, &state, 0b101, share).unwrap();
+        assert_eq!(share.proof.challenge.iter().filter(|&&c| c != 0).count(), share::WEIGHT);
+        assert_eq!(ShareProof::from_bytes(&share.proof.to_bytes()).as_ref(), Some(&share.proof));
+        // A share is made for one quorum: in another the seat answers for other subsets.
+        assert!(check_share(&p, &state, 0b111, share).is_err());
+    }
+    let refused = |seat_id: u16, edit: &dyn Fn(&mut Share)| {
+        let mut bad = shares.clone();
+        edit(&mut bad[usize::from(seat_id != 0)]);
+        assert_eq!(
+            unblind(&p, &state, &[0, 2], &bad).map_err(|e| matches!(e, ToprfError::CorruptSeatShare { seat_id: s, .. } if s == seat_id)),
+            Err(true)
+        );
+    };
+    // A share moved by one, by more than the noise, a response out of range,
+    // a response moved inside its range, another challenge.
+    refused(0, &|s| s.y[0] = s.y[0].wrapping_add(1));
+    refused(2, &|s| s.y[255] = s.y[255].wrapping_add(1 << 40));
+    refused(2, &|s| s.proof.responses[24][3] = i64::MIN);
+    refused(0, &|s| s.proof.responses[0][0] += 1);
+    refused(0, &|s| s.proof.challenge = [0; DEGREE]);
+    // The share of another request, and of the same request made by a seat
+    // that holds other keys.
+    let (other, others) = lookup(&p, &seats, &seed, &[0, 2], 4);
+    assert!(check_share(&p, &state, 0b101, &others[0]).is_err());
+    check_share(&p, &other, 0b101, &others[0]).unwrap();
+    let (q, strangers) = deal(7, 2, 3, &[43; 32]).unwrap();
+    assert_ne!(q.key_commit(), p.key_commit());
+    let w = RequestWitness::of(&p, &state).unwrap();
+    let req = VerifiedRequest::from_opening(&p, &state.b, &w.commitment(), &w).unwrap();
+    assert!(strangers[0].share(&p, 0b101, &req, &[1; 32]).is_err());
+
+    // A seat read back from its private bytes answers with the same keys.
+    let bytes = seats[2].export_private();
+    assert_eq!(bytes.len(), 60 + 2 * (2 + 2 * DIM));
+    let again = Seat::from_private(&p, &bytes).unwrap();
+    let mut both = shares.clone();
+    both[1] = again.share(&p, 0b101, &req, &[9; 32]).unwrap();
+    assert_ne!(both[1], shares[1]);
+    assert_eq!(unblind(&p, &state, &[0, 2], &both).unwrap(), expected);
+    assert!(Seat::from_private(&q, &bytes).is_none());
+    assert!(Seat::from_private(&p, &bytes[..bytes.len() - 1]).is_none());
+    // One key coefficient changed: the subset's verification key no longer matches.
+    let mut wrong = bytes.to_vec();
+    wrong[62] = (wrong[62] + 1) % 3;
+    assert!(Seat::from_private(&p, &wrong).is_none());
+
+    // Every threshold of ten seats: the masks cover a seat that answers for
+    // all its subsets with the largest keys and noise.
+    for t in [1u16, 5, 10] {
+        let (p, seats) = deal(9, t, 10, &[3; 32]).unwrap();
+        let n = seats[0].subshares.len() as i64;
+        let mut w = vec![[n; DEGREE]; 2 * RANK];
+        w.push([SMUDGE_BOUND as i64; DEGREE]);
+        let b = p.master_pk.clone();
+        let first = share::prove(&p, &b[..], &[9; 32], &w, &[t as u8; 32]).unwrap();
+        assert_ne!(first, share::prove(&p, &b[..], &[9; 32], &w, &[10 + t as u8; 32]).unwrap());
+        w[0][0] = n + 1;
+        assert!(share::prove(&p, &b[..], &[9; 32], &w, &[t as u8; 32]).is_err());
+    }
 }
 
 fn lookup_request(p: &PublicParams, seed: &[u8; 32]) -> VerifiedRequest {
@@ -191,4 +260,98 @@ fn rounding_refuses_what_the_noise_could_move() {
     for value in [-1i8, 0, 1] {
         assert!(short.contains(&value));
     }
+}
+
+#[test]
+fn the_circuit_accepts_what_the_relation_does() {
+    assert_eq!(request::artifact().map(|a| a.0), Some((169_100, 129_160, 4 * DIM, 0, 0)));
+    let (p, _) = committee(1, 1);
+    let seed = input_seed(b"GLOBAL", b"dave").unwrap();
+    let (b, state) = blind(&p, &seed, &[6; 32]);
+    let w = RequestWitness::of(&p, &state).unwrap();
+    let public = RequestPublic::derive(&p, &b, &w.commitment());
+    assert!(public.holds(&w));
+    assert!(request::circuit_accepts(&public.words(), &w));
+
+    // The public words alone: another sum, another commitment.
+    let mut words = public.words();
+    words[5] ^= 1;
+    assert!(!request::circuit_accepts(&words, &w));
+    let mut words = public.words();
+    words[2] ^= 1 << 40;
+    assert!(!request::circuit_accepts(&words, &w));
+
+    // An opening changed in one place, under its own commitment and the
+    // challenge drawn from it: only the check on that place can refuse it.
+    let refused = |edit: &dyn Fn(&mut RequestWitness)| {
+        let mut bad = RequestWitness {
+            seed: w.seed.clone(),
+            xi: w.xi.clone(),
+            tb: w.tb.clone(),
+        };
+        edit(&mut bad);
+        let public = RequestPublic::derive(&p, &b, &bad.commitment());
+        assert!(!public.holds(&bad));
+        assert!(!request::circuit_accepts(&public.words(), &bad));
+    };
+    let at = |want: u64| w.xi.iter().position(|&x| x & 3 == want).unwrap();
+    // A coordinate of r: zero to one, one to zero, a sign.
+    refused(&|o| o.xi[at(0)] |= 1);
+    refused(&|o| o.xi[at(1)] &= !1);
+    refused(&|o| o.xi[at(1)] |= 2);
+    // A coordinate of e (zero or not), a carry, the seed.
+    refused(&|o| o.xi[DIM - 1] ^= if o.xi[DIM - 1] & 4 == 0 { 4 } else { o.xi[DIM - 1] & 12 });
+    refused(&|o| o.tb[77] ^= 1);
+    refused(&|o| o.seed[31] ^= 0x80);
+    // Codes and carries outside their alphabets: a negative zero of r and of e,
+    // a fifth bit, a top bit, a carry of nine bits.
+    refused(&|o| o.xi[at(0)] |= 2);
+    refused(&|o| o.xi[at(0)] = o.xi[at(0)] & 3 | 8);
+    refused(&|o| o.xi[2000] |= 16);
+    refused(&|o| o.xi[2000] |= 1 << 63);
+    refused(&|o| o.tb[3000] += 256);
+}
+
+#[test]
+fn a_request_proof_is_accepted_for_its_request_only() {
+    let (p, seats) = committee(2, 3);
+    let seed = input_seed(b"GLOBAL", b"carol").unwrap();
+    let (_, state) = blind(&p, &seed, &[21; 32]);
+    let begun = std::time::Instant::now();
+    let proven = prove(&p, &state, &[9; 32]).unwrap();
+    let proving = begun.elapsed();
+    let begun = std::time::Instant::now();
+    let req = VerifiedRequest::from_proof(&p, &proven).unwrap();
+    let (_, circuit, run) = request::artifact().unwrap();
+    println!(
+        "toprf v4 request proof: {} bytes, proved in {} ms, verified in {} ms; circuit {circuit} bytes, run {run} bytes",
+        proven.proof.len(),
+        proving.as_millis(),
+        begun.elapsed().as_millis()
+    );
+
+    // Two seats answer the proved request and the reader unblinds the directory's value.
+    let mask = p.quorum(&[0, 2]).unwrap();
+    let shares: Vec<Share> = [0u16, 2]
+        .iter()
+        .map(|&id| seats[usize::from(id)].share(&p, mask, &req, &[id as u8; 32]).unwrap())
+        .collect();
+    assert_eq!(
+        unblind(&p, &state, &[0, 2], &shares).unwrap(),
+        round(&noiseless(&seats, &seed), 0).unwrap()
+    );
+
+    // Another request, another commitment, a shortened proof, another committee.
+    let mut other = proven.clone();
+    other.b[5][200] = other.b[5][200].wrapping_add(1);
+    assert!(VerifiedRequest::from_proof(&p, &other).is_err());
+    let mut other = proven.clone();
+    other.c[31] ^= 0x80;
+    assert!(VerifiedRequest::from_proof(&p, &other).is_err());
+    let mut other = proven.clone();
+    other.proof.truncate(proven.proof.len() - 1);
+    assert!(VerifiedRequest::from_proof(&p, &other).is_err());
+    let (q, _) = deal(8, 2, 3, &[42; 32]).unwrap();
+    assert!(VerifiedRequest::from_proof(&q, &proven).is_err());
+    assert!(prove(&q, &state, &[9; 32]).is_err());
 }

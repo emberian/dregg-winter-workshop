@@ -1499,10 +1499,12 @@ impl VpirActiveClient {
             let (name_key, k) = match (locator.requires_toprf(), committee) {
                 (false, None) => locator.derive_zero_committee_keys()?,
                 (true, Some(c)) => {
-                    let params = ToprfPublicParams::from_pinned_bytes(&c.params.to_bytes(), &s.context.toprf_key_commit)
-                        .ok_or(BAD)?;
+                    // Parameters are checked when they are built: here only that they are the pinned ones.
+                    if *c.params.key_commit() != s.context.toprf_key_commit {
+                        return Err(BAD);
+                    }
                     let seed = Zeroizing::new(SeedSource::OsEntropy.draw(b"DRGVPIR/blind"));
-                    locator.derive_keys_with_toprf(&params, c.seats, c.admission, c.token, &seed)
+                    locator.derive_keys_with_toprf(c.params, c.seats, c.admission, c.token, &seed)
                         .map_err(|_| NamingError::InvalidScopeMode("TOPRF evaluation failed"))?
                 }
                 _ => return Err(NamingError::InvalidScopeMode("wrong locator credentials")),
@@ -2093,7 +2095,7 @@ pub(crate) mod tests {
         }
         let ctx = EpochContext {
             queue_head: KEY_MIN,
-            toprf_key_commit: setup.public.toprf_key_commit,
+            toprf_key_commit: *setup.public.key_commit(),
             batch_seq: 0,
         };
         // Provisioning epoch 7 is committed by the committee, independently of the account clock.

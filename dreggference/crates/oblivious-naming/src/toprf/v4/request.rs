@@ -12,11 +12,72 @@
 //! A commitment whose values miss the request modulo 2^64 in some
 //! coordinate satisfies it for at most one value of that coordinate's
 //! challenge.
+//!
+//! The proof of the relation is one circuit,
+//! `Dreggference.ToprfRequest.toprfRequestCircuit`, whose public words are
+//! [`RequestPublic::words`] and whose soundness theorem
+//! (`toprfRequestCircuit_sound`) states the relation that
+//! [`RequestPublic::holds`] evaluates.
 use super::*;
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_realcrypto::sha256::sha256;
+use dsig_slab::slab_circuit::{prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitProof};
+use std::sync::OnceLock;
 
 const CODE_BITS: usize = 4;
 const CARRY_OFFSET: i128 = 128;
-const CHUNK_WORDS: usize = 11;
+/// Sixteen bytes, so that the data that follows starts on a word.
+const COMMIT_TAG: &[u8; 16] = b"DRGTOPRF/CMT/v4\0";
+
+const CIRCUIT: &[u8] = include_bytes!("../../../artifacts/toprf_request_v4.slbc");
+const RUN: &[u8] = include_bytes!("../../../artifacts/toprf_request_v4.slrn");
+const CIRCUIT_SHA: [u8; 32] = [
+    0x23, 0x0d, 0x81, 0x5a, 0x07, 0x29, 0xc2, 0xf8, 0x66, 0x55, 0x91, 0x5a, 0x2b, 0xa3, 0xf9, 0x2e, 0xa0,
+    0x42, 0x26, 0xd4, 0x24, 0x26, 0xd1, 0x14, 0x59, 0xf2, 0xc1, 0xbd, 0x18, 0xe4, 0xc5, 0x3b,
+];
+const RUN_SHA: [u8; 32] = [
+    0x54, 0x12, 0x98, 0x16, 0x5a, 0x13, 0x88, 0x84, 0xd9, 0x9e, 0x06, 0x3c, 0x48, 0xa1, 0xec, 0xb7, 0x88,
+    0x3a, 0xf0, 0x31, 0xd3, 0xcf, 0x2d, 0x2f, 0xe8, 0x95, 0x70, 0xd6, 0x65, 0xd7, 0x91, 0xc6,
+];
+/// Words, AND rows (1,467 of their own and 127,693 in blocks), multiplication rows of the circuit.
+const CIRCUIT_COUNTS: (usize, usize, usize, usize, usize) = (169_100, 129_160, 4 * DIM, 0, 0);
+const BAD_PROOF: ToprfError = ToprfError::InvalidBlindRequest("request proof rejected");
+
+fn circuit() -> Result<&'static LoadedSlabCircuit, ToprfError> {
+    static LOADED: OnceLock<Option<LoadedSlabCircuit>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            if sha256(CIRCUIT) != CIRCUIT_SHA || sha256(RUN) != RUN_SHA {
+                return None;
+            }
+            let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
+            (c.mosaic_cost_counts() == CIRCUIT_COUNTS && c.pub_io_words().iter().copied().eq(0..7 + 5 * DIM))
+                .then_some(c)
+        })
+        .as_ref()
+        .ok_or(ToprfError::InvalidCommitteeParams("request circuit artifact mismatch"))
+}
+
+/// What the artifact itself counts, and the two files' lengths.
+#[cfg(test)]
+pub(super) fn artifact() -> Option<((usize, usize, usize, usize, usize), usize, usize)> {
+    let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
+    Some((c.mosaic_cost_counts(), CIRCUIT.len(), RUN.len()))
+}
+
+/// Whether the circuit's rows hold for an opening on these public words:
+/// the relation as the proof checks it.
+#[cfg(test)]
+pub(super) fn circuit_accepts(public: &[u64], w: &RequestWitness) -> bool {
+    let Ok(circuit) = circuit() else {
+        return false;
+    };
+    let mut values = Zeroizing::new(public.to_vec());
+    values.extend_from_slice(&w.words());
+    circuit
+        .run(RUN, &values)
+        .is_ok_and(|witness| circuit.check_witness(public, &witness).is_ok())
+}
 
 /// An integer modulo 2^192, little-endian limbs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,8 +113,8 @@ impl U192 {
 }
 
 /// What the reader commits to. `xi[i]` codes coordinate `i` of `r` in bits
-/// 0 and 1 (nonzero, negative) and of `e` in bits 2 and 3 (plus, minus);
-/// `tb[i]` is the carry of coordinate `i` plus 128.
+/// 0 and 1 (nonzero, negative) and of `e` in bits 2 and 3 (nonzero,
+/// negative); `tb[i]` is the carry of coordinate `i` plus 128.
 pub struct RequestWitness {
     pub(super) seed: Zeroizing<[u8; 32]>,
     pub(super) xi: Zeroizing<Vec<u64>>,
@@ -94,7 +155,7 @@ impl RequestWitness {
                 return Err(ToprfError::RejectionSamplingExhausted);
             }
             let r = state.r[poly][at];
-            xi[i] = u64::from(r != 0) | u64::from(r < 0) << 1 | u64::from(e > 0) << 2 | u64::from(e < 0) << 3;
+            xi[i] = u64::from(r != 0) | u64::from(r < 0) << 1 | u64::from(e != 0) << 2 | u64::from(e < 0) << 3;
             tb[i] = carry as u64;
         }
         Ok(Self {
@@ -104,26 +165,30 @@ impl RequestWitness {
         })
     }
 
-    /// A chain of one-block hashes over the seed, the codes packed sixteen
-    /// to a word and the carries packed eight to a word.
+    /// TurboSHAKE256 of the tag, the seed, the codes packed sixteen to a
+    /// word and the carries packed eight to a word.
     pub fn commitment(&self) -> [u8; 32] {
-        let mut data = Zeroizing::new(Vec::with_capacity(4 + DIM / 16 + DIM / 8));
-        data.extend(self.seed.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
+        let mut data = Zeroizing::new(Vec::with_capacity(32 + DIM / 2 + DIM));
+        data.extend_from_slice(&self.seed[..]);
         for codes in self.xi.chunks_exact(64 / CODE_BITS) {
-            data.push(codes.iter().enumerate().fold(0, |w, (t, &x)| w | x << (CODE_BITS * t)));
+            let word = codes.iter().enumerate().fold(0u64, |w, (t, &x)| w ^ x << (CODE_BITS * t));
+            data.extend(word.to_le_bytes());
         }
         for carries in self.tb.chunks_exact(8) {
-            data.push(carries.iter().enumerate().fold(0, |w, (t, &x)| w | x << (8 * t)));
+            let word = carries.iter().enumerate().fold(0u64, |w, (t, &x)| w ^ x << (8 * t));
+            data.extend(word.to_le_bytes());
         }
-        let mut h = [0u8; 32];
-        for chunk in data.chunks(CHUNK_WORDS) {
-            let mut bytes = Zeroizing::new([0u8; 8 * CHUNK_WORDS]);
-            for (dst, word) in bytes.chunks_exact_mut(8).zip(chunk) {
-                dst.copy_from_slice(&word.to_le_bytes());
-            }
-            h = tshake32(&[b"DRGTOPRF/CMT/v4", &h, &bytes[..]]);
-        }
-        h
+        tshake32(&[COMMIT_TAG, &data])
+    }
+
+    /// The circuit's private inputs after the public words: the seed as
+    /// four words, the codes, the carries.
+    fn words(&self) -> Zeroizing<Vec<u64>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(4 + 2 * DIM));
+        out.extend(self.seed.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
+        out.extend_from_slice(&self.xi);
+        out.extend_from_slice(&self.tb);
+        out
     }
 }
 
@@ -181,8 +246,8 @@ impl RequestPublic {
                 break;
             }
             let (x, t) = (w.xi[i], w.tb[i]);
-            ok &= x < 16 && (x & 2 == 0 || x & 1 == 1) && x & 12 != 12 && t < 256;
-            let e = (x >> 2 & 1).wrapping_sub(x >> 3 & 1);
+            ok &= x < 16 && (x & 2 == 0 || x & 1 == 1) && (x & 8 == 0 || x & 4 == 4) && t < 256;
+            let e = if x & 8 == 8 { u64::MAX } else { x >> 2 & 1 };
             let w0 = h[i / DEGREE][i % DEGREE].wrapping_add(e);
             let l = self.lam[i];
             sum = sum.add(U192::product(l, w0)).add(U192::product(l, t).shl64());
@@ -191,5 +256,74 @@ impl RequestPublic {
             }
         }
         ok && sum == self.rho
+    }
+}
+
+/// What binds a proof to its request: the committee, the request and the commitment.
+fn context(statement: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    tshake32(&[b"DRGTOPRF/PROOF/v4", statement, c])
+}
+
+/// A request, the commitment to its opening and the proof that the opening
+/// satisfies the request relation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenRequest {
+    pub b: Vector,
+    pub c: [u8; 32],
+    pub proof: Vec<u8>,
+}
+
+/// Prove the request made by [`blind`]. `entropy` must be fresh and private:
+/// the proof's masks are drawn from it.
+pub fn prove(p: &PublicParams, state: &BlindState, entropy: &[u8; 32]) -> Result<ProvenRequest, ToprfError> {
+    if state.pin != p.key_commit {
+        return Err(BAD_PARAMS);
+    }
+    let w = RequestWitness::of(p, state)?;
+    let c = w.commitment();
+    let public = RequestPublic::derive(p, &state.b, &c).words();
+    let mut values = Zeroizing::new(public.clone());
+    values.extend_from_slice(&w.words());
+    let circuit = circuit()?;
+    let witness = Zeroizing::new(circuit.run(RUN, &values).map_err(|_| BAD_PROOF)?);
+    let statement = p.statement(&state.b[..]);
+    let mut rng = XofRng::from_seed(tshake32(&[b"DRGTOPRF/PROVE/v4", entropy, &statement, &c]));
+    let proof = prove_slab_circuit(
+        circuit,
+        &public,
+        &witness,
+        &context(&statement, &c),
+        BinZkProfile::Standard128,
+        Destination::Offchain,
+        &mut rng,
+    )
+    .map_err(|_| BAD_PROOF)?
+    .to_wire_bytes();
+    Ok(ProvenRequest {
+        b: state.b.clone(),
+        c,
+        proof,
+    })
+}
+
+impl VerifiedRequest {
+    /// Check the proof of a request against this committee. A seat calls
+    /// this after it has spent the request's ticket.
+    pub fn from_proof(p: &PublicParams, req: &ProvenRequest) -> Result<Self, ToprfError> {
+        let statement = p.statement(&req.b[..]);
+        let proof = SlabCircuitProof::from_wire_bytes(&req.proof).map_err(|_| BAD_PROOF)?;
+        verify_slab_circuit(
+            circuit()?,
+            &RequestPublic::derive(p, &req.b, &req.c).words(),
+            &context(&statement, &req.c),
+            BinZkProfile::Standard128,
+            Destination::Offchain,
+            &proof,
+        )
+        .map_err(|_| BAD_PROOF)?;
+        Ok(Self {
+            b: req.b.clone(),
+            statement,
+        })
     }
 }

@@ -55,7 +55,7 @@ fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Sch
     let notary = SigningKey::from_bytes(&[83; 32]);
     let setup = Setup {
         authority: pk(&auth), notary: pk(&notary), fact_notary: hex::encode(signing_key(84).verifying_key().encode()), threshold: schedules.len(), schedules,
-        toprf_key_commit: hex::encode(committee.map_or([0; 50], |p| p.toprf_key_commit)),
+        toprf_key_commit: hex::encode(committee.map_or([0; 50], |p| *p.key_commit())),
         params: committee.map_or_else(String::new, |p| hex::encode(p.to_bytes())),
     };
     let signature = sig(&auth, &setup.message(&scope));
@@ -294,9 +294,9 @@ fn metered_toprf_survives_a_seat_restart() {
     let meta = t.state.names.v2_metadata(true).unwrap();
     let mint = RateIssuer::new([52u8; 32]);
     let issuer = mint.issuer_pin();
-    let token = mint.issue(params.epoch, &[0], [18; 32]).unwrap();
+    let token = mint.issue(params.epoch(), &[0], [18; 32]).unwrap();
     let (req, client) = ToprfClient::blind_deterministic(params, &scope, b"alice", token, &[15; 32]).unwrap();
-    let path = format!("toprf/{}", hex::encode(params.toprf_key_commit));
+    let path = format!("toprf/{}", hex::encode(params.key_commit()));
     std::fs::write(dir.path().join("seat.bin"), committee.seats[0].export_private().as_slice()).unwrap();
     std::fs::write(dir.path().join("rate.json"), json!({"issuer":issuer,"quorum":[0]}).to_string()).unwrap();
     std::fs::write(dir.path().join("spent.bin"), []).unwrap();

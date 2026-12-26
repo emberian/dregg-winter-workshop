@@ -16,8 +16,10 @@
 //! `ToprfPublicParams::to_bytes()` in `params.bin` and its 50-byte
 //! commitment in `committee.pin`. Never reset
 //! the ticket log under an existing issuer. Do not retain master seeds.
-//! Use fresh v3 credentials. Store the public issuer pin in rate.json.
-//! Each spent record is a u32 little-endian length and a bound v3 token.
+//! The seat and committee files are those of the rank-twelve function
+//! (`DRGSEC04`, `DRGVK004`); tickets keep their format (`RT03`). Store the
+//! public issuer pin in rate.json. Each spent record is a u32 little-endian
+//! length and a bound token.
 //!
 //! # Wire protocol
 //!
@@ -120,9 +122,9 @@ impl BlindSeat {
         let seat = ToprfSeat::from_private(&params, &private);
         private.fill(0);
         let seat = seat.ok_or("seat does not match the committed key")?;
-        params.canonical_quorum_weights(&cfg.quorum).map_err(err)?;
+        params.quorum(&cfg.quorum).map_err(err)?;
         if !cfg.quorum.contains(&seat.seat_id()) { return Err("seat outside configured quorum".into()); }
-        let mut meter = RateTokenAdmission::new(params.epoch, cfg.issuer);
+        let mut meter = RateTokenAdmission::new(params.epoch(), cfg.issuer);
         let mut ids = std::collections::BTreeSet::new();
         for (id, tip, n) in cfg.paywords {
             if n == 0 || !ids.insert(id) { return Err("invalid PayWord enrollment".into()); }
@@ -139,7 +141,7 @@ impl BlindSeat {
             spent.read_exact(&mut b).map_err(err)?;
             let token = BoundRateToken::from_bytes(&b).ok_or("invalid ticket log")?;
             let seats = token.seats();
-            if seats.len() < usize::from(params.threshold) || seats.iter().any(|s| !cfg.quorum.contains(s)) {
+            if seats.len() < usize::from(params.threshold()) || seats.iter().any(|s| !cfg.quorum.contains(s)) {
                 return Err("ticket log has another seat set".into());
             }
             meter.restore(&token, seat.seat_id(), &seats).map_err(err)?;
@@ -218,7 +220,7 @@ impl Local {
             .map_err(|_| "wrong committee pin length")?;
         let params = ToprfPublicParams::from_pinned_bytes(&fs::read(dir.join("params.bin")).map_err(err)?, &pin)
             .ok_or("invalid provisioned committee")?;
-        if params.threshold < 2 { return Err("a provisioned directory needs multiple seats".into()); }
+        if params.threshold() < 2 { return Err("a provisioned directory needs multiple seats".into()); }
         let blind = BlindSeat::open(dir, params)?;
         let mut local = Self::new(dir, seat);
         local.provision = Some((scope, pin));
@@ -311,7 +313,7 @@ impl Local {
             } else if path == "toprf" {
                 let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
                 let params = setup.committee()?.ok_or("no committee")?;
-                if params.toprf_key_commit != committee { return Err("uncommitted committee".into()); }
+                if *params.key_commit() != committee { return Err("uncommitted committee".into()); }
                 return Ok(params.to_bytes());
             }
             let pin = path.strip_prefix("toprf/").ok_or("missing commitment")?;
@@ -325,11 +327,11 @@ impl Local {
             if blind.is_none() {
                 let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
                 let params = setup.committee()?.ok_or("no committee")?;
-                if params.toprf_key_commit != committee { return Err("uncommitted committee".into()); }
+                if *params.key_commit() != committee { return Err("uncommitted committee".into()); }
                 *blind = Some(BlindSeat::open(&self.dir, params)?);
             }
             let seat = blind.as_mut().ok_or("missing seat")?;
-            if seat.params.toprf_key_commit != committee { return Err("another TOPRF epoch".into()); }
+            if *seat.params.key_commit() != committee { return Err("another TOPRF epoch".into()); }
             return seat.evaluate(body);
         }
         let mut guard = lock(&self.mirror);

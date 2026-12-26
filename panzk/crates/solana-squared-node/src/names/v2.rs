@@ -469,7 +469,7 @@ impl State {
                 if !setup.schedules.is_empty() {
                     NotaryFactVerifier::new(hex::decode(&setup.fact_notary).map_err(err)?).map_err(err)?;
                 }
-                let epoch = setup.committee()?.map_or(0, |p| p.epoch);
+                let epoch = setup.committee()?.map_or(0, |p| p.epoch());
                 if setup.schedules.len() > 128 || setup.threshold > setup.schedules.len()
                     || (setup.threshold == 0) != setup.schedules.is_empty() { return Err("invalid release quorum".into()); }
                 let mut members = std::collections::BTreeSet::new();

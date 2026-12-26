@@ -167,7 +167,7 @@ impl Reader {
                 let shares = ToprfSeatShare::read_shares(blob).ok_or(BAD)?;
                 let quorum: Vec<_> = shares.iter().map(|s| s.seat_id).collect();
                 let mut keys = ToprfClient::unblind(&params, &blind, &quorum, &shares).map_err(|_| BAD)?;
-                keys.rounded_z4_packed.zeroize();
+                keys.rounded.zeroize();
                 self.step = Some(Box::new(Step::Ready(Ready { target, name_key: keys.name_key, key: keys.k_enc })));
                 Ok(status("ready", vec![]))
             }

@@ -38,7 +38,7 @@ fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
         write_secret_0600(tmp.path().join("rate.key"), &rate)?;
         let config = json!({"issuer":RateIssuer::new(rate).issuer_pin(), "quorum":[0,1,2]}).to_string();
         let params = committee.public.to_bytes();
-        let pin = committee.public.toprf_key_commit;
+        let pin = *committee.public.key_commit();
         for (i, seat) in committee.seats.iter().enumerate() {
             let at = tmp.path().join(i.to_string()).join("names-v2");
             write_private(&at.join("seat.bin"), seat.export_private().as_slice())?;
@@ -68,7 +68,7 @@ fn setup(keys: &Path, authority: [u8; 32]) -> Result<Setup, String> {
         secret.fill(0);
         let rate: Value = serde_json::from_slice(&fs::read(at.join("rate.json")).map_err(error)?).map_err(error)?;
         if seat.is_none_or(|seat| seat.seat_id() != i) || rate["issuer"] != json!(issuer) || rate["quorum"] != json!([0,1,2])
-            || fs::read(at.join("committee.pin")).map_err(error)? != params.toprf_key_commit
+            || fs::read(at.join("committee.pin")).map_err(error)? != *params.key_commit()
             || fs::read(at.join("params.bin")).map_err(error)? != params.to_bytes()
             || !at.join("spent.bin").is_file() {
             return Err(format!("incomplete directory responder {i}"));

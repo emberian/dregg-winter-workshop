@@ -2,7 +2,8 @@
 //! A private ticket delegates one lookup to a fresh ML-DSA-44 key. Only the
 //! delegation, public keys and signatures cross the wire. A PayWord chain
 //! instead enrolls a digest of the holder key as its id. Seats keep spent
-//! state independently, including when recovering it from a durable log.
+//! state independently, including when recovering it from a durable log,
+//! and each counts the evaluations it has served under the key.
 use super::*;
 use crate::wire::Reader;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, Seed};
@@ -14,6 +15,7 @@ const SIG: usize = 2420;
 const ISSUE: &[u8] = b"DRGTOPRF/ISSUE/v3";
 const SPEND: &[u8] = b"DRGTOPRF/SPEND/v3";
 const INVALID: ToprfError = ToprfError::RateLimitRejected("invalid or spent credential");
+const EXHAUSTED: ToprfError = ToprfError::RateLimitRejected("the seat has served every evaluation of this key");
 
 fn key(seed: &Hash) -> Key {
     Key::from_seed(&Seed::from(*seed))
@@ -197,6 +199,10 @@ pub struct RateTokenAdmission {
     issuer_pin: Hash,
     chains: BTreeMap<(u16, Hash), (Hash, u64, u64)>,
     spent: BTreeSet<(u16, Hash)>,
+    /// Credentials consumed at each seat, those restored from its log included.
+    served: BTreeMap<u16, u64>,
+    /// How many a seat may consume under one key ([`v4::MAX_EVALUATIONS`]).
+    pub(super) limit: u64,
 }
 
 impl RateTokenAdmission {
@@ -206,7 +212,14 @@ impl RateTokenAdmission {
             issuer_pin,
             chains: BTreeMap::new(),
             spent: BTreeSet::new(),
+            served: BTreeMap::new(),
+            limit: v4::MAX_EVALUATIONS,
         }
+    }
+
+    /// Credentials consumed at `seat` under this key.
+    pub fn served(&self, seat: u16) -> u64 {
+        self.served.get(&seat).copied().unwrap_or(0)
     }
 
     pub fn enroll_payword_chain(&mut self, id: Hash, tip: Hash, max: u64) {
@@ -217,7 +230,7 @@ impl RateTokenAdmission {
 
     /// Restore an already consumed credential from the seat's log.
     pub fn restore(&mut self, token: &BoundRateToken, seat: u16, quorum: &[u16]) -> Result<(), ToprfError> {
-        self.consume(token, seat, mask(quorum)?, None).ok_or(INVALID)
+        self.count(token, seat, mask(quorum)?, None)
     }
 
     pub(super) fn spend(
@@ -227,7 +240,17 @@ impl RateTokenAdmission {
         quorum: u16,
         digest: Hash,
     ) -> Result<(), ToprfError> {
-        self.consume(token, seat, quorum, Some(digest)).ok_or(INVALID)
+        self.count(token, seat, quorum, Some(digest))
+    }
+
+    /// Consume a credential at a seat that has evaluations left, and count it.
+    fn count(&mut self, token: &BoundRateToken, seat: u16, quorum: u16, want: Option<Hash>) -> Result<(), ToprfError> {
+        if self.served(seat) >= self.limit {
+            return Err(EXHAUSTED);
+        }
+        self.consume(token, seat, quorum, want).ok_or(INVALID)?;
+        *self.served.entry(seat).or_default() += 1;
+        Ok(())
     }
 
     fn consume(&mut self, token: &BoundRateToken, seat: u16, quorum: u16, want: Option<Hash>) -> Option<()> {

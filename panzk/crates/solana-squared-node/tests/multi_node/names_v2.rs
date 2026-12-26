@@ -115,7 +115,7 @@ impl Seats<'_> {
         let scope = solana_squared_node::names::Names::scope(&self.n.inst);
         assert_eq!(root.directory_scope, scope);
         let pins = Pins::read(meta, &scope, &chain).unwrap();
-        assert_eq!(pins.committee, self.params.toprf_key_commit);
+        assert_eq!(pins.committee, *self.params.key_commit());
         let mut wrong = meta.clone();
         wrong["dirStateCommit"] = json!(hex::encode([0; 50]));
         assert!(Pins::read(&wrong, &scope, &chain).is_err());
@@ -125,7 +125,7 @@ impl Seats<'_> {
         let (domain, input) = locator.toprf_scope_and_input().unwrap();
         // Registration and lookup must agree across overlapping quorums.
         let quorum = if id % 2 == 1 { [0, 2] } else { [1, 2] };
-        let ticket = self.mint.issue(self.params.epoch, &quorum, [id; 32]).unwrap();
+        let ticket = self.mint.issue(self.params.epoch(), &quorum, [id; 32]).unwrap();
         let (req, client) =
             ToprfClient::blind_deterministic(&self.params, &domain, &input, ticket, &[id + 40; 32]).unwrap();
         let wire = req.to_bytes();
@@ -225,7 +225,7 @@ fn multi_seat_directory_graduation_and_recovery() {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("params.bin"), committee.public.to_bytes()).unwrap();
         fs::write(dir.join("seat.bin"), committee.seats[i].export_private().as_slice()).unwrap();
-        fs::write(dir.join("committee.pin"), committee.public.toprf_key_commit).unwrap();
+        fs::write(dir.join("committee.pin"), committee.public.key_commit()).unwrap();
         let quorum = [0, 1, 2];
         fs::write(
             dir.join("rate.json"),
@@ -268,7 +268,7 @@ fn multi_seat_directory_graduation_and_recovery() {
         fact_notary: hex::encode(signing_key(84).verifying_key().encode()),
         threshold: 2,
         schedules,
-        toprf_key_commit: hex::encode(params.toprf_key_commit),
+        toprf_key_commit: hex::encode(params.key_commit()),
         params: hex::encode(params.to_bytes()),
     };
     let s = Seats {
@@ -300,7 +300,7 @@ fn multi_seat_directory_graduation_and_recovery() {
         ),
         attestation: Some(sig(
             &notary,
-            &directory::locator_message(&scope, &s.params.toprf_key_commit, &raw).unwrap(),
+            &directory::locator_message(&scope, s.params.key_commit(), &raw).unwrap(),
         )),
     };
     s.submit(op);

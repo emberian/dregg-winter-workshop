@@ -29,12 +29,12 @@ impl RecordServer {
         params: Option<&ToprfPublicParams>,
         records: &[Vec<u8>],
     ) -> Result<Self, NamingError> {
-        if records.len() > MOST_ROWS || params.is_some_and(|p| p.epoch != epoch) {
+        if records.len() > MOST_ROWS || params.is_some_and(|p| p.epoch() != epoch) {
             return Err(BAD);
         }
         let context = EpochContext {
             queue_head: [0; 50],
-            toprf_key_commit: params.map_or([0; 50], |p| p.toprf_key_commit),
+            toprf_key_commit: params.map_or([0; 50], |p| *p.key_commit()),
             batch_seq: 0,
         };
         let snapshot = VpirSnapshot::living(scope, epoch, context, records.to_vec())?;

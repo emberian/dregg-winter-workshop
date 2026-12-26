@@ -181,7 +181,7 @@ transaction, the account, what moves, the account's nonce, and a slot.
 
 ### Testing the v2 directory and custody
 
-**Use disposable keys on an isolated local network.** The experimental TOPRF has an unresolved key confidentiality issue. Keep the role token private. A ticket limits use but does not protect the committee key.
+**Use disposable keys on an isolated local network.** The experimental TOPRF rests on lattice estimates of its parameters: it has no reduction for one-more unpredictability or for the proof a seat gives of its share. Keep the role token private. Each seat counts the tickets it has spent under a key and stops at 2^40.
 
 Start the local network first. Leave `SSQ_NAMES_V2` unset on ordinary nodes. Give each additional responder a distinct WAL and set `SSQ_NAMES_V2=enabled` for that process only. Use a direct loopback address, a nonempty role token and `outside = false`. Under that role's WAL, provision a private `names-v2/` directory with the following files. The listener checks the committee and its private share at startup. Only the host can supply the scheduled release seat, through `spawn_daemon_with_release_seat`.
 

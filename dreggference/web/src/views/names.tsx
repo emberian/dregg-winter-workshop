@@ -702,11 +702,11 @@ export function DirectoryProofs(p: { chain: Chain; upload?: string | undefined }
   const filtered = () => result()?.receipts.filter(r => !id().trim() || r.id === id().trim().toLowerCase());
   return <Panel title="Registration receipts">
     <Lenses verify={<p class="fine">Each secret sketch checks four field projections before decryption. Any failure consumes all three sketches.</p>}
-      wire={<Facts of={[["Snapshot", "DRGACT04"], ["Blind request", "DRGBLD03 with ticket signature"], ["Reply order", "Gap → header → blob"]]} />}>
+      wire={<Facts of={[["Snapshot", "DRGACT04"], ["Blind request", "DRGBLD04 with request proof and ticket signature"], ["Reply order", "Gap → header → blob"]]} />}>
       <p>Check the batch that processed the last part of your upload. The ID filter runs here on your device.</p>
       <details><summary>Directory protocol</summary>
         <Facts of={[
-          ["Committee", "Rank-3 TOPRF with a bounded proof of knowledge"],
+          ["Committee", "Rank-12 TOPRF with a request circuit proof"],
           ["Private lookup", "3-table vPIR with 4 secret probes each"],
           ["Web gifts", "Mode E allows one claim per authenticated slot"],
         ]} />

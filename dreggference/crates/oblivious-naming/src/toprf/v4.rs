@@ -14,21 +14,23 @@
 //! after 2^40 lookups (error of deviation 64, below the seats' noise
 //! averaged over that many lookups). Dimension 2048 gives 73 bits.
 //!
-//! This module holds the function and the reader's half of the request
-//! relation. No seat evaluates a request here unless its opening has been
-//! checked ([`VerifiedRequest`]). The request circuit and the proof of a
-//! seat's share are not in this module, and nothing here is reachable from
-//! the node.
+//! This module holds the function, the request relation and the proof of it
+//! ([`prove`], [`VerifiedRequest::from_proof`]), and the proof a seat gives
+//! of its share ([`ShareProof`]). No seat evaluates a request here unless
+//! its proof or its opening has been checked ([`VerifiedRequest`]). Tickets,
+//! metering and the wire are the parent module's.
 use super::ToprfError;
 use crate::{tshake32, tshake50, tshake_into, Digest50};
 use dsig_field::rng::XofRng;
 use zeroize::Zeroizing;
 
 mod request;
+mod share;
 #[cfg(test)]
 mod tests;
 
-pub use request::{RequestPublic, RequestWitness, U192};
+pub use request::{prove, ProvenRequest, RequestPublic, RequestWitness, U192};
+pub use share::{ShareProof, Signed};
 
 pub const DEGREE: usize = 256;
 pub const RANK: usize = 12;
@@ -39,8 +41,7 @@ pub const SMUDGE_DRAW: i64 = 1 << 28;
 pub const SMUDGE_BOUND: u64 = 4 << 28;
 /// How many evaluations one seat may serve under one key: a reader who
 /// spends that many on one input knows its value to the seats' deviation
-/// over 2^20. The ticket meter that will enforce it is not wired to this
-/// module.
+/// over 2^20. The seat's ticket meter counts them.
 pub const MAX_EVALUATIONS: u64 = 1 << 40;
 pub const OUTPUT_BYTES: usize = DEGREE / 8;
 
@@ -152,13 +153,18 @@ pub fn hash_to_ring(seed: &[u8; 32]) -> Vector {
     out
 }
 
+/// A scope at a fixed width.
+pub fn scope_tag(scope: &[u8]) -> [u8; 32] {
+    tshake32(&[b"DRGTOPRF/SCOPE/v4", scope])
+}
+
 /// The seed of a handle in a scope. The scope is hashed to a fixed width and
 /// the handle carries its length, so no two (scope, handle) pairs collide.
 pub fn input_seed(scope: &[u8], input: &[u8]) -> Result<[u8; 32], ToprfError> {
     if scope.is_empty() || !(1..=127).contains(&input.len()) {
         return Err(ToprfError::InvalidBlindRequest("empty scope or invalid handle length"));
     }
-    let scope = tshake32(&[b"DRGTOPRF/SCOPE/v4", scope]);
+    let scope = scope_tag(scope);
     let mut x = Zeroizing::new([0u8; 160]);
     x[..32].copy_from_slice(&scope);
     x[32..32 + input.len()].copy_from_slice(input);
@@ -336,7 +342,18 @@ impl PublicParams {
         Ok(mask)
     }
 
-    fn statement(&self, b: &[Poly]) -> [u8; 32] {
+    /// The sum of the keys of the subsets that `seat` answers for in `quorum`.
+    pub fn effective_seat_vk(&self, quorum: u16, seat: u16) -> Vector {
+        let mut sum = zero();
+        for (_, vk) in self.subshare_vks.iter().filter(|(mask, _)| owner(*mask, quorum) == seat) {
+            for (s, v) in sum.iter_mut().zip(vk.iter()) {
+                add_assign(s, v);
+            }
+        }
+        sum
+    }
+
+    pub(super) fn statement(&self, b: &[Poly]) -> [u8; 32] {
         let mut bytes = Vec::with_capacity(VECTOR_BYTES);
         put_vector(&mut bytes, b);
         tshake32(&[
@@ -348,17 +365,33 @@ impl PublicParams {
     }
 }
 
+#[derive(Clone)]
 struct Subshare {
     subset: u16,
     key: ShortVector,
+    /// The error of the subset's verification key: the seat's share proof opens it.
+    err: ShortVector,
+}
+
+impl Subshare {
+    fn vk(&self, crs: &[Poly]) -> Vector {
+        let mut vk = apply_transposed(crs, &lift_all(&self.key));
+        for (v, e) in vk.iter_mut().zip(self.err.iter()) {
+            add_assign(v, &lift(e));
+        }
+        vk
+    }
 }
 
 /// One seat's subshares. Provision it to that seat only.
+#[derive(Clone)]
 pub struct Seat {
-    id: u16,
-    pin: Digest50,
+    pub(super) id: u16,
+    pub(super) pin: Digest50,
     subshares: Vec<Subshare>,
 }
+
+const SEAT_MAGIC: &[u8; 8] = b"DRGSEC04";
 
 /// Deal a committee from one seed. Every subset of `N - t + 1` seats gets a
 /// ternary key that each of its members holds.
@@ -390,19 +423,14 @@ pub fn deal(
         let mut rng = XofRng::from_seed(tshake32(&[b"DRGTOPRF/SUB/v4", &root[..], &subset.to_le_bytes()]));
         let key = ternary_vector(&mut rng);
         let err = ternary_vector(&mut rng);
-        let mut vk = apply_transposed(&crs, &lift_all(&key));
-        for (v, e) in vk.iter_mut().zip(err.iter()) {
-            add_assign(v, &lift(e));
-        }
+        let sub = Subshare { subset, key, err };
+        let vk = sub.vk(&crs);
         for (s, v) in master_pk.iter_mut().zip(vk.iter()) {
             add_assign(s, v);
         }
         subshare_vks.push((subset, vk));
         for seat in seats.iter_mut().filter(|s| subset & (1 << s.id) != 0) {
-            seat.subshares.push(Subshare {
-                subset,
-                key: key.clone(),
-            });
+            seat.subshares.push(sub.clone());
         }
     }
     let mut p = PublicParams {
@@ -428,6 +456,7 @@ pub struct BlindState {
     e: ShortVector,
     b: Vector,
     pin: Digest50,
+    pub(super) statement: [u8; 32],
 }
 
 /// `B = A r + e + H(seed)` for fresh ternary `r` and `e`. Supply an
@@ -448,6 +477,7 @@ pub fn blind(p: &PublicParams, seed: &[u8; 32], blind_seed: &[u8; 32]) -> (Vecto
         e,
         b: b.clone(),
         pin: p.key_commit,
+        statement: p.statement(&b[..]),
     };
     (b, state)
 }
@@ -470,27 +500,56 @@ impl VerifiedRequest {
     }
 }
 
+/// One seat's answer: its share and the proof of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    pub seat_id: u16,
+    pub y: Poly,
+    pub proof: ShareProof,
+}
+
+/// What a share proof is bound to: the request, the quorum, the seat and the share.
+fn share_statement(request: &[u8; 32], quorum: u16, id: u16, y: &Poly) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(8 * DEGREE);
+    put_vector(&mut bytes, std::slice::from_ref(y));
+    tshake32(&[
+        b"DRGTOPRF/EVAL/v4",
+        request,
+        &quorum.to_le_bytes(),
+        &id.to_le_bytes(),
+        &bytes,
+    ])
+}
+
 impl Seat {
     pub fn seat_id(&self) -> u16 {
         self.id
     }
 
+    /// Whether this seat holds keys of committee `p` and sits in `quorum`.
+    pub fn serves(&self, p: &PublicParams, quorum: u16) -> bool {
+        self.pin == p.key_commit && quorum & (1 << self.id) != 0 && quorum.count_ones() >= u32::from(p.threshold)
+    }
+
     /// `y = <B, K> + E` for the sum `K` of the subset keys this seat answers
-    /// for in the quorum, with fresh noise `E`.
+    /// for in the quorum, with fresh noise `E`, and the proof of it.
     pub fn share(
         &self,
         p: &PublicParams,
         quorum: u16,
         req: &VerifiedRequest,
         entropy: &[u8; 32],
-    ) -> Result<Poly, ToprfError> {
-        if self.pin != p.key_commit || quorum & (1 << self.id) == 0 || quorum.count_ones() < u32::from(p.threshold) {
+    ) -> Result<Share, ToprfError> {
+        if !self.serves(p, quorum) {
             return Err(ToprfError::InvalidQuorum("unprovisioned committee or seat"));
         }
-        let mut key = Zeroizing::new(vec![[0u64; DEGREE]; RANK]);
+        // The witness of the proof: the sums of keys and of key errors, then the noise.
+        let mut w = Zeroizing::new(vec![[0i64; DEGREE]; 2 * RANK + 1]);
         for s in self.subshares.iter().filter(|s| owner(s.subset, quorum) == self.id) {
-            for (k, part) in key.iter_mut().zip(s.key.iter()) {
-                add_assign(k, &lift(part));
+            for (acc, part) in w.iter_mut().zip(s.key.iter().chain(s.err.iter())) {
+                for (a, &v) in acc.iter_mut().zip(part) {
+                    *a += i64::from(v);
+                }
             }
         }
         let mut rng = XofRng::from_seed(tshake32(&[
@@ -500,10 +559,95 @@ impl Seat {
             &self.id.to_le_bytes(),
             &quorum.to_le_bytes(),
         ]));
+        let noise = Zeroizing::new(smudge(&mut rng));
+        w[2 * RANK] = (*noise).map(|v| v as i64);
+        let key = Zeroizing::new(w[..RANK].iter().map(|k| k.map(|v| v as u64)).collect::<Vec<Poly>>());
         let mut y = inner(&req.b[..], &key);
-        add_assign(&mut y, &smudge(&mut rng));
-        Ok(y)
+        add_assign(&mut y, &noise);
+        let statement = share_statement(&req.statement, quorum, self.id, &y);
+        let proof = share::prove(p, &req.b[..], &statement, &w, entropy)?;
+        Ok(Share {
+            seat_id: self.id,
+            y,
+            proof,
+        })
     }
+
+    /// Provision only this seat. The export contains secrets.
+    pub fn export_private(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(SEAT_MAGIC.to_vec());
+        out.extend(self.pin);
+        out.extend(self.id.to_le_bytes());
+        for s in &self.subshares {
+            out.extend(s.subset.to_le_bytes());
+            out.extend(s.key.iter().chain(s.err.iter()).flatten().map(|&v| (v + 1) as u8));
+        }
+        out
+    }
+
+    /// A seat's keys, each checked against the subset's verification key in `p`.
+    pub fn from_private(p: &PublicParams, b: &[u8]) -> Option<Self> {
+        let head = b.get(..60)?;
+        if &head[..8] != SEAT_MAGIC || head[8..58] != p.key_commit {
+            return None;
+        }
+        let id = u16::from_le_bytes([head[58], head[59]]);
+        if id >= p.total_seats {
+            return None;
+        }
+        let mut rest = &b[60..];
+        let mut subshares = Vec::new();
+        for (subset, vk) in p.subshare_vks.iter().filter(|(mask, _)| mask & (1 << id) != 0) {
+            let entry = rest.get(..2 + 2 * DIM)?;
+            rest = &rest[2 + 2 * DIM..];
+            if u16::from_le_bytes([entry[0], entry[1]]) != *subset || entry[2..].iter().any(|&v| v > 2) {
+                return None;
+            }
+            let short = |bytes: &[u8]| -> ShortVector {
+                Zeroizing::new(
+                    bytes
+                        .chunks_exact(DEGREE)
+                        .map(|c| std::array::from_fn(|i| c[i] as i8 - 1))
+                        .collect(),
+                )
+            };
+            let sub = Subshare {
+                subset: *subset,
+                key: short(&entry[2..2 + DIM]),
+                err: short(&entry[2 + DIM..]),
+            };
+            if sub.vk(&p.crs) != *vk {
+                return None;
+            }
+            subshares.push(sub);
+        }
+        rest.is_empty().then_some(Self {
+            id,
+            pin: p.key_commit,
+            subshares,
+        })
+    }
+}
+
+/// Check one seat's share of the request behind `state` in `quorum`.
+pub fn check_share(p: &PublicParams, state: &BlindState, quorum: u16, share: &Share) -> Result<(), ToprfError> {
+    let id = share.seat_id;
+    let bad = |reason| ToprfError::CorruptSeatShare { seat_id: id, reason };
+    if state.pin != p.key_commit
+        || id >= p.total_seats
+        || quorum >> p.total_seats != 0
+        || quorum & (1 << id) == 0
+        || quorum.count_ones() < u32::from(p.threshold)
+    {
+        return Err(bad("invalid share or context"));
+    }
+    let statement = share_statement(&state.statement, quorum, id, &share.y);
+    let mut target = p.effective_seat_vk(quorum, id).to_vec();
+    target.push(share.y);
+    if !share::verify(p, &state.b[..], &statement, &target, &share.proof) {
+        return Err(bad("invalid evaluation proof"));
+    }
+    Ok(())
 }
 
 /// The largest distance between what a reader unblinds and the noiseless
@@ -531,12 +675,12 @@ fn round(u: &Poly, radius: u64) -> Result<[u8; OUTPUT_BYTES], ToprfError> {
     }
 }
 
-/// Sum the quorum's shares, take off `<r, pk>` and round.
+/// Check the quorum's shares, sum them, take off `<r, pk>` and round.
 pub fn unblind(
     p: &PublicParams,
     state: &BlindState,
     seats: &[u16],
-    shares: &[(u16, Poly)],
+    shares: &[Share],
 ) -> Result<[u8; OUTPUT_BYTES], ToprfError> {
     let quorum = p.quorum(seats)?;
     if state.pin != p.key_commit {
@@ -544,12 +688,14 @@ pub fn unblind(
     }
     let mut pending = quorum;
     let mut sum = [0u64; DEGREE];
-    for (id, y) in shares {
-        if *id >= p.total_seats || pending & (1 << id) == 0 {
+    for share in shares {
+        let id = share.seat_id;
+        if id >= p.total_seats || pending & (1 << id) == 0 {
             return Err(ToprfError::InvalidQuorum("unexpected or duplicate response"));
         }
         pending &= !(1 << id);
-        add_assign(&mut sum, y);
+        check_share(p, state, quorum, share)?;
+        add_assign(&mut sum, &share.y);
     }
     if pending != 0 {
         return Err(ToprfError::InvalidQuorum("missing shares"));

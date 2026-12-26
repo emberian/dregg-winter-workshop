@@ -82,7 +82,7 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
             let admission = RateTokenAdmission::new(7, issuer.issuer_pin());
             let token = issuer.issue(7, &[0, 1], [n; 32]).unwrap();
             let op = json!({"begin":{"instance":"00".repeat(32), "locator":locator,
-                "random":hex::encode([n; 32]),"committee":hex::encode(setup.public.toprf_key_commit),
+                "random":hex::encode([n; 32]),"committee":hex::encode(setup.public.key_commit()),
                 "token":hex::encode(&token.to_bytes()[..])}});
             let server = if n == 4 {
                 Some(RecordServer::new(ledger::scope(&[0; 32]), 7, Some(&setup.public), &[sealed.clone()]).unwrap())

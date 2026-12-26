@@ -171,6 +171,37 @@ fn lookup(names: usize) {
     say("lookup.reply", reply, "bytes");
 }
 
+/// One evaluation of the directory function by two of three seats, three times: every object that crosses a wire.
+#[test]
+#[ignore = "prints the paper's costs"]
+fn directory_function_lookup() {
+    use oblivious_naming::toprf::*;
+    build();
+    let setup = timed("toprf.deal_2_of_3", || ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[0x31; 32]).unwrap());
+    let p = &setup.public;
+    say("toprf.params", p.to_bytes().len(), "bytes");
+    let issuer = RateIssuer::new([0x32; 32]);
+    let mut meter = RateTokenAdmission::new(7, issuer.issuer_pin());
+    let quorum = [0u16, 1];
+    for n in 0..3u8 {
+        let ticket = issuer.issue(7, &quorum, [0x40 + n; 32]).unwrap();
+        let (req, state) = timed("toprf.blind_and_prove", || {
+            ToprfClient::blind_deterministic(p, b"GLOBAL", b"alice", ticket, &[0x50 + n; 32]).unwrap()
+        });
+        say("toprf.request_proof", req.request.proof.len(), "bytes");
+        let wire = req.to_bytes();
+        say("toprf.request", wire.len(), "bytes");
+        let req = ToprfBlindRequest::from_bytes(&wire).unwrap();
+        let shares: Vec<_> = setup.seats[..2]
+            .iter()
+            .map(|seat| timed("toprf.seat_evaluate", || seat.evaluate_blind(p, &req, &quorum, &mut meter).unwrap()))
+            .collect();
+        say("toprf.share", shares[0].to_bytes().len(), "bytes");
+        let keys = timed("toprf.unblind", || ToprfClient::unblind(p, &state, &quorum, &shares).unwrap());
+        say("toprf.name_key", keys.name_key.len(), "bytes");
+    }
+}
+
 #[test]
 #[ignore = "prints the paper's costs"]
 fn lookup_among_1000() {

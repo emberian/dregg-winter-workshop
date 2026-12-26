@@ -170,7 +170,7 @@ test("render the account panels under Use, with the other lenses and private con
   const { js } = await components(true);
   const html = (await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"))).default;
   for (const name of ["Proof-Authenticated Optimizing DAO", "Fixed floorDigest", "Matches verified opening", "SlabRun", "Mode E", "PQTR16",
-    "0 per-guardian nullifiers", "Rank-3 TOPRF", "registration status"]) assert.ok(html.includes(name), name);
+    "0 per-guardian nullifiers", "Rank-12 TOPRF", "registration status"]) assert.ok(html.includes(name), name);
   assert.equal(html.split("Verify / Math").length, 5);
   assert.equal(html.split("Wire / Agent").length, 5);
   for (const closed of ["SkewRatchetBounty · limb example", "SSQPLD01 · variant 2", "DRGACT04", "Save private sealer input"])
