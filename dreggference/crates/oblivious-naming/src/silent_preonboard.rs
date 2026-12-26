@@ -553,7 +553,7 @@ struct BoardEscrowEntry {
 /// On-ledger pre-onboarding board enforcing **`Rule 1` approve-time incarnation advance**:
 /// `next_incarnation[gate_key]` advances to `incarnation + 1` and `slot_tag` enters `consumed_slots`
 /// **immediately upon claim approval**, before any committee seat seals its `pqtr_sched::Release`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PreOnboardIncarnationBoard {
     next_incarnations: BTreeMap<[u8; 32], u64>,
     consumed_slots: BTreeSet<Tag>,
