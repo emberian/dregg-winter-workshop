@@ -855,15 +855,14 @@ impl Batch {
         if t.writes.is_empty() {
             return Err(StepError::Shape("a call that writes nothing"));
         }
-        let mut next = self.clone();
-        next.credited(to, lamports)?;
-        let data = carried(&back, &t.salt);
-        next.tape.extend([back, t.salt].concat());
-        next.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data });
-        next.acts += 1;
-        next.perform(t, true)?;
-        *self = next;
-        Ok(())
+        self.try_append(|next| {
+            next.credited(to, lamports)?;
+            let data = carried(&back, &t.salt);
+            next.tape.extend([back, t.salt].concat());
+            next.deposits.push(Crossing { to, n: lamports, kind: wire::CALL, data });
+            next.acts += 1;
+            next.perform(t, true)
+        })
     }
 
     /// The part of a call that is a deposit to a Solana account.
@@ -1502,6 +1501,36 @@ pub fn verify_batch_zk(
     }
     let statement = b.statement(inst, pre, deposits, exits).ok_or(SemVmError::InvalidStatement("a claim the program does not make".into()))?;
     crate::checked::vm(step_book(), &statement, &b.proof, profile, None)
+}
+
+#[test]
+fn calls_reuse_the_prefix_and_restore_it_on_late_refusal() {
+    let payer = [7; 4];
+    let mut b = Batch::new([1; 4], &Ledger::default());
+    b.deposit(payer, 20).unwrap();
+    let call = |b: &mut Batch, salt, lamports| {
+        let account = Account::Svm { lamports, token: None, data: wide(&EMPTY_DATA) };
+        b.call(payer, 10, payer, &Transaction {
+            salt, writes: vec![(payer, account)], exits: vec![Crossing::value([2; 4], 3)], ..Transaction::default()
+        })
+    };
+
+    // With room to append, a successful call must keep both allocations.
+    b.tape.reserve(256);
+    b.far.reserve(256);
+    let buffers = (b.tape.as_ptr(), b.far.as_ptr());
+    call(&mut b, [3; 4], 27).unwrap();
+    assert_eq!((b.tape.as_ptr(), b.far.as_ptr()), buffers);
+
+    // A repeated transaction fails only after the credit, write and exit.
+    let mut control = b.clone();
+    assert_eq!(call(&mut b, [3; 4], 34), Err(StepError::Place));
+    assert_eq!(b.proving_tape(), control.proving_tape());
+    assert_eq!(b.ways, control.ways);
+    call(&mut b, [4; 4], 34).unwrap();
+    call(&mut control, [4; 4], 34).unwrap();
+    assert_eq!(b.proving_tape(), control.proving_tape());
+    assert_eq!(b.ways, control.ways);
 }
 
 #[test]

@@ -531,6 +531,7 @@ bounded-state	panzk-zkvm	lib	-	checked::tests	light	-	-
 bounded-state	panzk-zkvm	lib	-	solana_squared::atomic::book::atomic_trie_matches_partitioned_book	light	-	--exact
 bounded-state	panzk-zkvm	lib	-	checked::tests::deferred_jobs_run_once_in_first_seen_order	light	-	--exact
 bounded-state	panzk-zkvm	lib	-	solana_squared::step::exit_suffixes_match_the_original_digest_and_proving_tape	light	-	--exact
+bounded-state	panzk-zkvm	lib	-	solana_squared::step::calls_reuse_the_prefix_and_restore_it_on_late_refusal	light	-	--exact
 ssq-node-on-lean	solana-squared-node	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture
 settle-clean-restart	solana-squared-node	lib	last-proof	l1::external::decider::ssqbdec1_noncurrent_header_recovers_both_accounts	light	-	--exact --nocapture
 ssq-node-on-lean	solana-squared-node	test:unified_log_multi_seat	-	multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth direct_l1_unified_log_and_240_deposit_anti_dos_flood confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit	light	-	--nocapture
