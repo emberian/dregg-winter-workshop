@@ -1595,7 +1595,7 @@ def quote(line):
         built = built or json.loads((W / "state.json").read_text()).get("tests")
     if SECOND and req["do"] == "test" and not (built or js and json.loads(js[-1].read_text()).get("tests")):
         n = 0                                                 # its test build is not there yet: a test would compile everything
-    if HERE and js and (req["kind"] == "lean" or "lake" in req["cmd"]):
+    if HERE and js and (req["kind"] == "lean" or re.search(r"\blake\b|emit-all|scripts/|\b(ba)?sh ", req["cmd"])):
         at = sorted(GENS.glob("lean-*.json"))                 # nor does it bid on a Lean project that it has not built once
         known = json.loads(at[-1].read_text()) if at else {"projects": [], "lean": {}}
         asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" \
@@ -1607,14 +1607,18 @@ def quote(line):
 
 def can_move(req, host):
     """What another machine can answer. A desktop: a question of cargo's with a modest cap (a limit given out of caution is cut to half an hour
-    there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake,
-    because another may read what is on hbox alone, as may one that names a toolchain."""
+    there). A server of our own: every question on this repository but one for a GPU, and of the scripts those that only call cargo and Lake. One
+    that has hbox's programs at hbox's paths ("tools") takes every script that names, itself or in a script of ours that it calls, nothing of the GPU or /tank."""
     if req["repo"] or req["at"] and not ours(host) or req["mem"] > THERE[host].get("mem", 16):
         return False
     if not ours(host):
         return req["do"] in ("cargo", "test")
     if "vulkan" in " ".join([*req["args"], *req["crate"], req["cmd"]]).lower():
         return False
+    if req["do"] == "run" and THERE[host].get("tools"):
+        here = Path(__file__).resolve().parent.parent
+        text = req["cmd"] + "".join(f.read_text(errors="replace") for x in set(re.findall(r"[\w./-]+\.(?:sh|py|mjs)\b", req["cmd"])) if (f := here / x).is_file())
+        return not re.search(r"/tank|/srv/|\b(sudo|ssh|rsync)\b|vulkan|\bGPU\b|/home/(?!hbox/(lanes/dww-|\.cargo|\.local|\.elan|\.rustup|\.foundry))", text, re.I)
     return req["do"] != "run" or not re.search(r"/tank|/home/|/srv/|~|\$[({H]|`|\b(cargo|lake) \+|\b(sudo|ssh|git|curl)\b", req["cmd"]) \
         and all(re.match(r"(cd|cargo|lake|echo|set|grep|tail|head)\b", x.strip()) for x in re.split(r"&&|\|\||[;|\n]", req["cmd"]) if x.strip())
 
@@ -1924,6 +1928,8 @@ def ask(argv):
     req = {"do": argv[0], "files": [], "dirs": [], "gone": [], "patches": [], "at": "", "kind": "rust", "args": [], "after": after, "found": [], "filters": [], "crate": [], "target": [],
            "lane": lane_here(), "force": False, "cmd": "", "jobs": 6, "mem": 12 if argv[0] in ("test", "run") else 8, "limit": 20 if argv[0] in ("test", "run") else 10,
            "asked": time.time(), "what": shlex.join(argv), "repo": repo}
+    if repo and THERE:
+        raise SystemExit(f"check: {repo} is checked on the 48-core boxes, not here (hbox is for what it alone can do): lb check --lane <you> <file.lean>..., or lb run --lane <you> -- '<command>' (~/swarm/bin/lb)")
     if repo:
         req |= {"kind": "lean", "mem": OTHERS[repo][1], "limit": 30}
         if req["do"] not in ("lean", "run"):
