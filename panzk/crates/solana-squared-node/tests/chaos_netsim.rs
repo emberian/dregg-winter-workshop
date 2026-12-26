@@ -59,8 +59,6 @@ mod json;
 mod light;
 #[path = "netsim/sealed.rs"]
 mod sealed;
-#[path = "netsim/proved_flow.rs"]
-mod proved_flow;
 
 const TICK: u64 = 50;
 /// Milliseconds of a slot, and between two observations of L1.
