@@ -194,7 +194,7 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "spends")]
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         #[cfg(feature = "spends")]
-        Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        Some(HeldNotes::TAG | HeldNotes::LEGACY_TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
         #[cfg(feature = "spends")]
         Some(ConsolidateJob::TAG) => {
             let mut job = ConsolidateJob::from_bytes(job).ok_or("Not a consolidation to prove.")?;
@@ -448,20 +448,33 @@ fn prove_claims(mut j: ClaimJob) -> Result<Vec<u8>, String> {
 #[cfg(feature = "spends")]
 fn prove_held(mut h: HeldNotes) -> Result<Vec<u8>, String> {
     let answer = (|| {
-        let (clean, bad) = trees(&h.sets)?;
-        let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-        let one = |n: &Job| {
+        let prove_one = |n: &Job, clean: &pool5_joinsplit_poi::CleanAssociationTree, bad: &pool5_joinsplit_poi::BadDepositGapTree| {
             let s = &n.spending;
-            let i = Innocence::prove(s, n.seed, &clean, &bad, &h.memo, n.profile, n.seed)?;
-            {
-                let name = i.check_held(clean.depth(), &roots, &s.scope, &s.root, &h.memo, n.profile).map_err(|e| e.to_string())?;
-                if name != s.nullifier() { return Err("The proof is of another note.".to_string()); }
-            }
+            let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+            let i = Innocence::prove(s, n.seed, clean, bad, &h.memo, n.profile, n.seed)?;
+            let name = i.check_held(clean.depth(), &roots, &s.scope, &s.root, &h.memo, n.profile).map_err(|e| e.to_string())?;
+            if name != s.nullifier() { return Err("The proof is of another note.".to_string()); }
             Ok::<Vec<u8>, String>(i.to_bytes())
         };
-        Ok(framed(&h.notes.iter().map(one).collect::<Result<Vec<_>, _>>()?))
+        let mut out = Vec::with_capacity(h.notes.len() + h.opened.len());
+        if !h.notes.is_empty() || h.opened.is_empty() {
+            let (clean, bad) = trees(&h.sets)?;
+            for n in &h.notes {
+                out.push(prove_one(n, &clean, &bad)?);
+            }
+        }
+        for n in &h.opened {
+            let single = credentials::SetLists {
+                depth: 2,
+                clean: vec![(u64::from(n.spending.at), n.spending.owned.note.commitment())],
+                bad: vec![],
+            };
+            let (clean, bad) = trees(&single)?;
+            out.push(prove_one(n, &clean, &bad)?);
+        }
+        Ok(framed(&out))
     })();
-    h.notes.iter_mut().for_each(wipe);
+    h.notes.iter_mut().chain(&mut h.opened).for_each(wipe);
     answer
 }
 

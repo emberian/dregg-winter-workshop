@@ -5,7 +5,7 @@ import type { Core } from "./core.ts";
 import type { Prove } from "./prover.ts";
 import { unhex } from "./wire.ts";
 
-export type Opening = { commitment: string; leafIndex: string; asset: string; amount: string; ownerRoot: string; salt: string };
+export type Opening = { commitment: string; leafIndex: string; asset: string; amount: string; ownerRoot: string; salt: string; name: string };
 export type Statement = { audience: string; challenge: string; expires: string; anchor: string; depth: number; cleanRoot: string; badGapRoot: string; profile: string;
   /** Of each note that is shown innocent, its name for this reader and this challenge. */
   names: string[]; openings: Opening[] };

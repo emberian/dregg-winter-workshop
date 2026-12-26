@@ -147,6 +147,8 @@ pub struct HeldNotes {
     pub memo: Hash,
     pub sets: SetLists,
     pub notes: Vec<Job>,
+    /// Whole-note openings proved against their singleton `(leaf_index, commitment)` depth-2 association tree.
+    pub opened: Vec<Job>,
 }
 
 /// What a reader who has an innocence of a held note has its proofs checked by (`Innocence::check_held`). Nothing in it is secret.
@@ -322,24 +324,36 @@ impl GatedSpend {
 }
 
 impl HeldNotes {
-    pub const TAG: &'static [u8; 8] = b"SSQHELD1";
+    pub const TAG: &'static [u8; 8] = b"SSQHELD2";
+    pub const LEGACY_TAG: &'static [u8; 8] = b"SSQHELD1";
     /// The most notes of one job.
     pub const MOST: usize = 64;
 
     pub fn to_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
-        let mut w = writer(Self::TAG, ROOM + self.sets.room() + (4 + (4 << 10)) * self.notes.len());
+        let total = self.notes.len() + self.opened.len();
+        let mut w = writer(Self::TAG, ROOM + self.sets.room() + (4 + (4 << 10)) * total + 4);
         w.raw(&self.memo);
         put_sets(&mut w, &self.sets);
         w.u32(self.notes.len() as u32);
         self.notes.iter().try_for_each(|n| put_job(&mut w, n))?;
+        w.u32(self.opened.len() as u32);
+        self.opened.iter().try_for_each(|n| put_job(&mut w, n))?;
         Some(Zeroizing::new(w.finish()))
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
+        if b.starts_with(Self::LEGACY_TAG) {
+            let mut r = reader(Self::LEGACY_TAG, b)?;
+            let (memo, sets) = (r.arr()?, get_sets(&mut r)?);
+            let notes: Vec<Job> = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
+            return r.end().map(|()| HeldNotes { memo, sets, notes, opened: Vec::new() });
+        }
         let mut r = reader(Self::TAG, b)?;
         let (memo, sets) = (r.arr()?, get_sets(&mut r)?);
-        let notes = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
-        r.end().map(|()| HeldNotes { memo, sets, notes })
+        let notes: Vec<Job> = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
+        let left = Self::MOST.saturating_sub(notes.len());
+        let opened: Vec<Job> = (0..r.count(1 << 10, left)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
+        r.end().map(|()| HeldNotes { memo, sets, notes, opened })
     }
 }
 

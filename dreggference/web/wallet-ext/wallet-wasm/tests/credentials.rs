@@ -396,9 +396,32 @@ fn a_reader_learns_that_a_note_is_innocent_and_not_which() {
     let mut unsigned = o;
     (unsigned["publicKey"], unsigned["signature"]) = (Value::Null, Value::Null);
     assert!(verify(&unsigned).is_err());
-    // Nobody else's note, and none twice.
+    // Nobody else's note, and none twice (enforced on BOTH wallet Request::read AND verifier Disclosure::verify!).
     assert!(read(&request("https://desk.example", 1, vec![(2, true)])).unwrap_err().contains("not an unspent note"));
     assert!(read(&request("https://desk.example", 1, vec![(7, false), (7, true)])).is_err());
+
+    // Verifier Tooth A: forged phantom Opening not in `s.anchor` (with recomputed commitment & valid attacker signature) MUST fail `verify`.
+    {
+        use dreggference_wire::pool5::DrgPool5Note;
+        let phantom_note = DrgPool5Note::standard([0; 32], u64::MAX, [0xAA; 32], [0xBB; 24]);
+        let mut phantom = made(&request("https://desk.example", 1, vec![(9, true)]));
+        phantom["statement"]["openings"][0]["commitment"] = json!(hex(&phantom_note.commitment()));
+        phantom["statement"]["openings"][0]["amount"] = json!(u64::MAX.to_string());
+        phantom["statement"]["openings"][0]["ownerRoot"] = json!(hex(&[0xAA; 32]));
+        phantom["statement"]["openings"][0]["salt"] = json!(hex(&[0xBB; 24]));
+        assert!(verify(&phantom).is_err(), "phantom note opening outside anchor must fail verification");
+    }
+
+    // Verifier Tooth B & C: counting the same note (leaf 7) once as `innocent` (`names[0]`) and once as `opened` (`openings[0]`) MUST fail `verify`!
+    {
+        let d_inno = made(&request("https://desk.example", 1, vec![(7, false)]));
+        let d_open = made(&request("https://desk.example", 1, vec![(7, true)]));
+        assert_eq!(d_inno["statement"]["names"][0], d_open["statement"]["openings"][0]["name"], "reader_scope name must match across modes");
+        let mut double_count = d_open.clone();
+        double_count["statement"]["names"] = d_inno["statement"]["names"].clone();
+        double_count["proofs"] = json!([d_inno["proofs"][0], d_open["proofs"][0]]);
+        assert!(verify(&double_count).is_err(), "same note cannot be counted as both innocent and opened");
+    }
 }
 
 #[test]

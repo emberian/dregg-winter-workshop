@@ -14,7 +14,9 @@
 //! This module has no verifier of proofs. [`Disclosure::verify`] checks all the rest and answers what `prover-wasm`'s `check` is to be
 //! asked: the disclosure holds when that does too.
 
-use dreggference_wire::pool5::DrgPool5Note;
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH};
+use dreggference_wire::pool5_joinsplit::{pool5_assoc_clean_leaf, pool5_assoc_gap_leaf};
+use dreggference_wire::pool_spend::quad_node_hash;
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_realcrypto::mldsa65;
 use zeroize::Zeroizing;
@@ -73,6 +75,22 @@ record! {
     }
 }
 
+/// Depth of the singleton association tree binding a whole-note [`Opening`] to its exact `(leaf_index, commitment)`.
+const OPENED_POI_DEPTH: usize = 2;
+
+fn singleton_roots(leaf_index: u64, commitment: &[u8; 32]) -> Roots {
+    let z0 = [0u8; 32];
+    let z1 = quad_node_hash(&[z0; 4]);
+    let root_of_slot0 = |leaf0: [u8; 32]| {
+        let l1 = quad_node_hash(&[leaf0, z0, z0, z0]);
+        quad_node_hash(&[l1, z1, z1, z1])
+    };
+    Roots {
+        clean_root: root_of_slot0(pool5_assoc_clean_leaf(leaf_index, commitment)),
+        bad_gap_root: root_of_slot0(pool5_assoc_gap_leaf(0, u64::MAX)),
+    }
+}
+
 record! {
     #[derive(Clone, Debug)]
     pub struct Opening {
@@ -82,6 +100,8 @@ record! {
         amount: Num,
         owner_root: Hex<32>,
         salt: Hex<24>,
+        /// Scoped note identifier under `reader_scope(audience, challenge)`, proved in ZK to match `(commitment, leaf_index, owner_root)`.
+        name: Hex<32>,
     }
 }
 
@@ -138,7 +158,10 @@ fn distinct<T: PartialEq>(l: &[T]) -> bool {
 
 impl Opening {
     fn holds(&self) -> bool {
-        DrgPool5Note::standard(self.asset.0, self.amount.0, self.owner_root.0, self.salt.0).commitment() == self.commitment.0
+        self.commitment.0 != [0; 32]
+            && self.name.0 != [0; 32]
+            && self.leaf_index.0 < (1u64 << (2 * POOL5_QUAD_DEPTH))
+            && DrgPool5Note::standard(self.asset.0, self.amount.0, self.owner_root.0, self.salt.0).commitment() == self.commitment.0
     }
 }
 
@@ -147,7 +170,7 @@ impl Statement {
         let numbers = [self.expires.0, self.depth as u64, self.profile as u64, self.names.len() as u64, self.openings.len() as u64].map(u64::to_le_bytes);
         let roots = [self.challenge.0, self.anchor.0, self.clean_root.0, self.bad_gap_root.0];
         let names: Vec<u8> = self.names.iter().flat_map(|n| n.0).collect();
-        let one = |o: &Opening| [&o.commitment.0[..], &o.leaf_index.0.to_le_bytes(), &o.asset.0, &o.amount.0.to_le_bytes(), &o.owner_root.0, &o.salt.0].concat();
+        let one = |o: &Opening| [&o.commitment.0[..], &o.leaf_index.0.to_le_bytes(), &o.asset.0, &o.amount.0.to_le_bytes(), &o.owner_root.0, &o.salt.0, &o.name.0].concat();
         let openings: Vec<u8> = self.openings.iter().flat_map(one).collect();
         digest50(b"solana2-wallet.disclosure/v2", &[self.audience.as_bytes(), numbers.as_flattened(), roots.as_flattened(), &names, &openings])
     }
@@ -165,6 +188,8 @@ pub struct Reading {
     sets: Sets,
     /// The innocent notes, each as a spend under the reader's scope that is never made.
     held: Vec<Spending>,
+    /// Whole-note openings, each also proved owned and anchored in `statement.anchor` under the reader's scope.
+    opened: Vec<Spending>,
 }
 
 /// The unspent notes of the wallet in `of`, and which of them `sets` take.
@@ -183,30 +208,31 @@ impl Request {
         if commitments.is_empty() || commitments.len() > NOTES || !distinct(&commitments) {
             return Err(format!("Choose between one note and {NOTES}."));
         }
-        if self.choices.iter().filter(|c| !c.opening).count() > PROVED {
-            return Err(format!("At most {PROVED} notes can be shown innocent at once."));
+        if self.choices.len() > PROVED {
+            return Err(format!("At most {PROVED} notes can be shown at once."));
         }
         let (mine, scope) = (self.of.mine(keys, &self.of.scope(pins)?), reader_scope(&self.audience, &self.challenge.0));
         let tree = self.of.tree().ok_or("The account's notes are no tree.")?;
         let mut effects = vec![info("Reader", self.audience.clone()), info("Good until", format!("{} (Unix time)", self.expires.0))];
-        let (mut held, mut names, mut openings) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut held, mut opened, mut names, mut openings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for c in &self.choices {
             let m = mine.iter().find(|m| !m.spent && m.owned.note.commitment() == c.commitment.0).ok_or("One of these notes is not an unspent note of this wallet.")?;
             let (n, at) = (&m.owned.note, m.at);
             let has = if n.asset_id == note_asset(0) { of_asset(0, n.amount) } else { format!("{} of asset {}", n.amount, hex(&n.asset_id[..8])) };
+            let nothing = [DrgPool5Note::standard(n.asset_id, 0, [0; 32], [0; 24]); 3];
+            let s = Spending::new(scope, [0; 32], &m.owned, at, &tree, nothing, 0).ok_or("The note is not in the account's tree.")?;
             if c.opening {
-                let o = Opening { commitment: c.commitment, leaf_index: Num(at.into()), asset: Hex(n.asset_id), amount: Num(n.amount), owner_root: Hex(n.owner_root), salt: Hex(n.salt) };
+                let o = Opening { commitment: c.commitment, leaf_index: Num(at.into()), asset: Hex(n.asset_id), amount: Num(n.amount), owner_root: Hex(n.owner_root), salt: Hex(n.salt), name: Hex(s.nullifier()) };
                 if !o.holds() {
                     return Err("The note is of a kind that this wallet does not open.".into());
                 }
                 effects.push(warn("Learns the whole of", format!("your note of {has}: that it is note {} at place {}, its amount, its asset and its owner root", hex(&c.commitment.0[..8]), at)));
+                opened.push(s);
                 openings.push(o);
             } else {
                 if !self.sets.takes(at, &c.commitment.0) {
                     return Err("The note is not in the clean set, or it is in the bad set.".into());
                 }
-                let nothing = [DrgPool5Note::standard(n.asset_id, 0, [0; 32], [0; 24]); 3];
-                let s = Spending::new(scope, [0; 32], &m.owned, at, &tree, nothing, 0).ok_or("The note is not in the account's tree.")?;
                 names.push(Hex(s.nullifier()));
                 held.push(s);
                 effects.push(info("Learns", format!("that you hold a note of the clean set which is not in the bad set. It is your note of {has}, and the reader is told neither that, nor its place, nor its owner")));
@@ -227,8 +253,8 @@ impl Request {
             profile: self.of.profile, names, openings,
         };
         let memo = statement.memo();
-        held.iter_mut().for_each(|s| s.binding = memo);
-        Ok(Reading { statement, effects, sets: self.sets.clone(), held })
+        held.iter_mut().chain(&mut opened).for_each(|s| s.binding = memo);
+        Ok(Reading { statement, effects, sets: self.sets.clone(), held, opened })
     }
 
     /// What the reader learns.
@@ -239,13 +265,23 @@ impl Request {
 }
 
 impl Reading {
-    /// The prover's job, of the notes in the names' order, each with the randomness `seed` gives. `None` when nothing is to be proved.
+    /// The prover's job, of the innocent notes and whole-note openings in order, each with the randomness `seed` gives. `None` when nothing is to be proved.
     pub fn job(&self, seed: impl Fn(u8) -> [u8; 32]) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        if self.held.is_empty() {
+        if self.held.is_empty() && self.opened.is_empty() {
             return Ok(None);
         }
-        let one = |(i, s): (usize, &Spending)| Job { profile: self.statement.profile.of(), seed: seed(i as u8), circuit: CIRCUITS[0], spending: s.clone() };
-        let job = HeldNotes { memo: self.statement.memo(), sets: self.sets.lists(), notes: self.held.iter().enumerate().map(one).collect() };
+        let base = self.held.len();
+        let seed = &seed;
+        let make = |offset: usize| {
+            let profile = self.statement.profile.of();
+            move |(i, s): (usize, &Spending)| Job { profile, seed: seed((offset + i) as u8), circuit: CIRCUITS[0], spending: s.clone() }
+        };
+        let job = HeldNotes {
+            memo: self.statement.memo(),
+            sets: self.sets.lists(),
+            notes: self.held.iter().enumerate().map(make(0)).collect(),
+            opened: self.opened.iter().enumerate().map(make(base)).collect(),
+        };
         job.to_bytes().map(Some).ok_or_else(|| "The ledger's proofs have parameters this wallet does not know.".into())
     }
 }
@@ -255,10 +291,13 @@ impl Disclosure {
     pub fn verify(&self) -> Result<Verified, String> {
         let s = &self.statement;
         let opened: Vec<_> = s.openings.iter().map(|o| o.commitment).collect();
-        if s.names.len() + opened.len() == 0 || s.names.len() + opened.len() > NOTES || s.names.len() > PROVED {
+        let opened_indices: Vec<_> = s.openings.iter().map(|o| o.leaf_index).collect();
+        let all_names: Vec<_> = s.names.iter().copied().chain(s.openings.iter().map(|o| o.name)).collect();
+        let total = all_names.len();
+        if total == 0 || total > NOTES || total > PROVED {
             return Err("The disclosure is of no notes, or of too many.".into());
         }
-        if s.names.len() != self.proofs.len() || !distinct(&s.names) || !distinct(&opened) {
+        if total != self.proofs.len() || !distinct(&all_names) || !distinct(&opened) || !distinct(&opened_indices) {
             return Err("The disclosure does not have one proof for each note.".into());
         }
         if !s.openings.iter().all(Opening::holds) {
@@ -273,9 +312,13 @@ impl Disclosure {
             return Err("The signature is not of this disclosure.".into());
         }
         let (memo, scope, sets) = (s.memo(), reader_scope(&s.audience, &s.challenge.0), Roots { clean_root: s.clean_root.0, bad_gap_root: s.bad_gap_root.0 });
-        let one = |(name, proof): (&Hex<32>, &Bytes)| {
+        let innocent_checks = s.names.iter().zip(&self.proofs[..s.names.len()]).map(|(name, proof)| {
             Bytes(HeldCheck { profile: s.profile.of(), depth: s.depth, sets, scope, anchor: s.anchor.0, memo, name: name.0, innocence: proof.0.clone() }.to_bytes())
-        };
-        Ok(Verified { innocent: s.names.len(), opened: opened.len(), checks: s.names.iter().zip(&self.proofs).map(one).collect() })
+        });
+        let opened_checks = s.openings.iter().zip(&self.proofs[s.names.len()..]).map(|(o, proof)| {
+            let single_sets = singleton_roots(o.leaf_index.0, &o.commitment.0);
+            Bytes(HeldCheck { profile: s.profile.of(), depth: OPENED_POI_DEPTH, sets: single_sets, scope, anchor: s.anchor.0, memo, name: o.name.0, innocence: proof.0.clone() }.to_bytes())
+        });
+        Ok(Verified { innocent: s.names.len(), opened: opened.len(), checks: innocent_checks.chain(opened_checks).collect() })
     }
 }
