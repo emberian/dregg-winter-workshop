@@ -121,7 +121,6 @@ premise never established	Dreggference.Evm.Sym.Tree.GasRest	run: SSTORE original
 premise never established	Dreggference.Evm.Sym.Tree.Linked	run: guards, observations and calls along the linked run, left to other checks
 premise never established	Dreggference.Evm.Sym.Tree.Observed	run: observations and child results are the environment's words along the run
 premise never established	Dreggference.Evm.SysStmt.SysEnd.OfEnd	run: a check on published ending words
-premise never established	Dreggference.Evm.SysStmt.SysEnd.Rest	to prove: that the system frame's output is the published one, not yet given by the statements
 premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
 premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
 premise never established	Dreggference.Evm.TrieCircuit.Digest	trust: the Keccak coprocessor's proof, at the proof shown
@@ -135,7 +134,6 @@ premise never established	Dreggference.Evm.TxPlainCircuit.InsStep	run: an insert
 premise never established	Dreggference.Evm.TxPlainCircuit.Step	run: an account piece's opened paths and roots
 premise never established	Dreggference.Evm.TxSig.RecoverAgrees	to prove: proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	run: a check on published ending words
-premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest	to prove: that the root's logs are the published ones, not yet given by the statements
 premise never established	Dreggference.Evm.Weth9Block.AcctAt	run: the account update piece's opened path
 premise never established	Dreggference.Evm.Weth9Block.StepsRun	run
 premise never established	Dreggference.Evm.Weth9Block.WriteAt	run: the opened storage path of a slot, with the root its write gives
