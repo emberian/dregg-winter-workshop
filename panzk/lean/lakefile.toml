@@ -206,6 +206,12 @@ root = "ZkLeanVkRefineEmit"
 name = "zklean-vaultfloor-emit"
 root = "ZkLeanVaultFloorEmit"
 
+# The statement about circuits of 64-bit words, PanZk.ZkLean.WordRatchetFloor (crates/panzk-zkvm/artifacts):
+# `lake exe zklean-word-ratchet-emit OUTDIR`.
+[[lean_exe]]
+name = "zklean-word-ratchet-emit"
+root = "ZkLeanWordRatchetEmit"
+
 # The environment roots and goal hashes that receivers of .zolean proofs pin (PanZk.ZkLean.HolographicEnv), and the environments
 # themselves for other kernels: `scripts/zolean-genesis.sh OUTDIR` runs it and con-ron and nanoda on what it writes.
 [[lean_exe]]

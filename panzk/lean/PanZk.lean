@@ -189,6 +189,7 @@ import PanZk.Zkvm.SovereignAgent
 import PanZk.Zkvm.SovereignCall
 import PanZk.Zkvm.SovereignMind
 import PanZk.Zkvm.SovereignMindWeights
+import PanZk.Zkvm.SovereignQuote
 import PanZk.Zkvm.SovereignReflex
 import PanZk.Zkvm.SovereignSpend
 import PanZk.Zkvm.SemVmHiddenSettlement
@@ -300,6 +301,9 @@ import PanZk.ZkLean.VaultFloor
 import PanZk.ZkLean.ParetoRatchet
 import PanZk.ZkLean.EnvGrounded
 import PanZk.ZkLean.ParetoRatchetFloor
+import PanZk.ZkLean.WordRatchetFloor
+import PanZk.ZkLean.WordRatchet
+import PanZk.ZkLean.NamedGoal
 import PanZk.ZkLean.DirectCircuit
 import PanZk.ZkLean.ParetoBountyAccount
 import PanZk.ZkLean.KernelReps

@@ -148,40 +148,6 @@ def goalOf (e : Lean.Expr) : Option PanZk.ZkLean.Expr := match headOf e with
       (← tmsOf view') (← fmOf inv') (← tmsOf to) (← tmsOf nxt) (← tmsOf wit) (← tmsOf back) (← tmsOf nxt') (← tmsOf wit')
   | _ => none
 
-/-- An interface file without the line that names the head. -/
-def headless (face : String) : List String := (face.splitOn "\n").filter (!·.startsWith "head ")
-
-/-- Reuse the kernel exporter with the declarations already written. A private name becomes
-a reference to an earlier declaration in the prover's file. The sealed interface prevents
-the exporter from silently adding any other constant. -/
-def lowerClosed (lenv : Lean.Environment) (st : LeanExport.St)
-    (lps : List Lean.Name) (e : Lean.Expr) : Except String ZExpr :=
-  ((trExpr (LParams.ofNames lps) [] 0 e).run (lenv, { priv := [] })).run' st
-
-/-- Build only the public prefix tables (`L`, `E`, `F`, `pubIo`) matching `flattenRows` byte-for-byte,
-without running `proveFlat`. -/
-def emitPubPrefix (env : PanZk.ZkLean.Env) (goal : ZExpr) (pubSpecs : Array PubSpec) :
-    Except String Flat := do
-  let pre : PanZk.ZkLean.SlabEmit.Prover.M (Nat × Nat × Nat) := do
-    let _ ← lvlRow .zero
-    for spec in pubSpecs do let _ ← pubRow spec env
-    let s ← get
-    let g ← exprRow goal
-    modify fun s => { s with sealed := true }
-    return (s.L.size, s.E.size, g)
-  let ((ifaceL, ifaceE, goalH), st) ← pre.run {}
-  let pubL := st.L.size
-  let pubE := st.E.size
-  let pubF := st.pubRows.size
-  let bitsL := max 1 (ceilLog2 pubL)
-  let bitsE := max 1 (ceilLog2 (pubE + 1))
-  let bitsF := max 1 (ceilLog2 (pubF + 1))
-  let sh : PanZk.ZkLean.SlabEmit.ZkLeanShape := ⟨bitsL, bitsE, bitsF, pubL, pubE, pubF⟩
-  let pubRows := st.pubRows.map (·.map (resolve pubF))
-  let pubIo := (st.L.extract 0 pubL).flatten ++ (st.E.extract 0 pubE).flatten ++
-    (pubRows.extract 0 pubF).flatten ++ #[goalH]
-  return ⟨sh, st.L, st.E, pubRows, #[], #[], #[], pubIo, ifaceL, ifaceE, pubF⟩
-
 def run (args : List String) : IO UInt32 := do
   let check := args.contains "--check"
   let only := (args.dropWhile (· != "--only")).drop 1 |>.head?
@@ -221,9 +187,7 @@ def run (args : List String) : IO UInt32 := do
   let base ← ok "export agile interface" (exportTerm lenv iface priv (.const ``True []) (.const ``True.intro []) fuel)
   unless base.env == AgileVerifierEnv.env do throw (IO.userError "agile interface is not AgileVerifierEnv.env")
   unless EnvGrounded.ordered base.env.consts do throw (IO.userError "a constant of the interface comes before one it is defined by")
-  let mut ids : Std.HashMap Lean.Name Nat := {}
-  for (n, i) in base.order do ids := ids.insert n i
-  let closed : LeanExport.St := { ids, order := base.order, sealed := true }
+  let closed := closedSt base
   let (tree, _) ← instanceOf lenv ns "tree_admitted" #[noneE]
   let allStmts := statements (tree.getAppArgs.extract 7 10).toList
   let todo := allStmts.filter fun (name, _) => only.all (· == name)
@@ -254,42 +218,9 @@ def run (args : List String) : IO UInt32 := do
   -- Emit `zklean_agile_proofs.export` (`lean4export` 0.1.4) holding `AgileVerifierEnv.env` plus the
   -- topological closure of private `Proofs.*` declarations and all instantiated agile statements.
   if only.isNone then
-    let mut privOrdered : Array Lean.Name := #[]
-    let mut privSeen : Std.HashSet Lean.Name := {}
-    for (_, _, pf) in stmtGoals do
-      let cl ← ok "privClosure" (privClosure lenv priv pf)
-      for n in cl do
-        unless privSeen.contains n do
-          privSeen := privSeen.insert n
-          privOrdered := privOrdered.push n
-    let mut nextId : Nat := base.order.foldl (fun m (_, i) => max m i) 0 + 1
-    let mut fullConsts := base.env.consts
-    let mut extended := closed
-    for n in privOrdered do
-      let (lps, ty, val, isThm) ← match lenv.find? n with
-        | some (.defnInfo dv) => pure (dv.levelParams, dv.type, dv.value, false)
-        | some (.thmInfo tv) => pure (tv.levelParams, tv.type, tv.value, true)
-        | _ => throw (IO.userError s!"private {n} is not a def or thm")
-      let zty ← ok s!"lower ty {n}" (lowerClosed lenv extended lps ty)
-      let zv ← ok s!"lower val {n}" (lowerClosed lenv extended lps val)
-      let cid := nextId
-      nextId := nextId + 1
-      extended := { extended with ids := extended.ids.insert n cid, order := extended.order.push (n, cid) }
-      let lpIds := List.range lps.length
-      let kind := if isThm then PanZk.ZkLean.ConstKind.thm zv else PanZk.ZkLean.ConstKind.defn zv
-      fullConsts := ⟨cid, lpIds, zty, kind⟩ :: fullConsts
-    for (name, goal, pf) in stmtGoals do
-      let expName := ns ++ `Export ++ name.toName
-      let zgoal ← ok s!"lower stmt goal {name}" (lowerClosed lenv closed [] goal)
-      let zpf ← ok s!"lower stmt proof {name}" (lowerClosed lenv extended [] pf)
-      let cid := nextId
-      nextId := nextId + 1
-      extended := { extended with ids := extended.ids.insert expName cid, order := extended.order.push (expName, cid) }
-      fullConsts := ⟨cid, [], zgoal, PanZk.ZkLean.ConstKind.thm zpf⟩ :: fullConsts
-    let fullEnv : PanZk.ZkLean.Env := { base.env with consts := fullConsts }
-    let (expText, _) ← ok "export agile proofs" (PanZk.ZkLean.EnvExport.exportEnv fullEnv extended.order.toList)
+    let expText ← proofsExport lenv base priv (ns ++ `Export) stmtGoals
     put check s!"{out}/zklean_agile_proofs.export" expText.toUTF8
-    IO.println s!"zklean_agile_proofs.export: {base.order.size} public + {privOrdered.size} private + {stmtGoals.size} statements ({expText.utf8ByteSize} bytes)"
+    IO.println s!"zklean_agile_proofs.export: {base.order.size} public constants and {stmtGoals.size} statements ({expText.utf8ByteSize} bytes)"
   return 0
 
 end AgileVerifierEmit

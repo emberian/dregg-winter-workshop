@@ -20,6 +20,11 @@ the agent posted. The treasury stays at or above the lesser of its initial balan
 stays within each epoch's cap. The brain in force and the one the agent thinks with both answer as the first did.
 `settles` shows that even an unending sequence of turns changes the brain only finitely often.
 
+**An agent that is its own bounty** (`Upgrades`, `Life`). A brain cannot know its bounty's address: the address has the first brain in it. So an agent can take offers itself, by one rule of its
+account and out of its treasury. Whoever offers a brain that the claim holds of has it put in force, and is paid at once what the epoch's cap and the reserve leave (`fee`). There is nothing to
+choose, since the brain thinks what the one before it would have (`same_thought`), so no `Become`, no delay and no other account is needed, and `Turn.act`'s condition on the mind falls away:
+`self_paid_ratchet` has it from the rule. This is what `solana_squared::agent::Move::Improve` does in the ledger.
+
 **What a brain must have beside the right answers.** `Same` says that a witness exists. It is there too for a circuit that asks for the factors
 of a number, and only its author would have it. `Brain.runs` closes that: the order of the circuit reaches every word from words of the prompt
 (`Circuit.runOkFast`), so whoever has the prompt has the witness (`anybody_runs_it`). The inputs are among the first `given` public words: a brain
@@ -536,6 +541,118 @@ theorem settles (f : Nat → World M) (h : ∀ n, Turn S (f n) (f (n + 1))) : �
         have : (f (m + d)).taken ≠ (f m).taken := fun e => ne (t.still e)
         exact ih (m + d) (by omega)
   exact key _ 0 (Nat.le_refl _)
+
+/-! ## An agent that is its own bounty -/
+
+/-- What an improvement can be paid in `slot`: what the epoch's cap leaves, and what is over the reserve. -/
+def spare (T : Terms) (s : Agent M) (slot : Nat) : Nat := min (T.epochCap - s.used T slot) (s.treasury - T.reserve)
+
+/-- What `next` earns in place of `old`. -/
+def fee (S : Setting M P) (slot : Nat) (s : Agent M) (old next : Brain) : Nat :=
+  min (S.asks.reward * (old.weight S.asks.weights - next.weight S.asks.weights)) (spare S.terms s slot)
+
+/-- The agent after it: the epoch is that of `slot`, as at a cut. -/
+def improved (S : Setting M P) (slot : Nat) (s : Agent M) (old next : Brain) : Agent M :=
+  { s with
+    mind := .vk (S.key next), treasury := s.treasury - fee S slot s old next, epoch := slot / S.terms.epochSlots
+    spent := s.used S.terms slot + fee S slot s old next, assetVaults := resetVaultEpoch (slot / S.terms.epochSlots == s.epoch) s.assetVaults }
+
+/-- The account takes the offer `x` in `slot`, where `old` is the brain that the receiver holds under the agent's key. No episode is under way: its seed is of the mind that it was cut for. -/
+structure Upgrades (S : Setting M P) (slot : Nat) (s : Agent M) (old : Brain) (x : Offer P) : Prop where
+  idle : s.cut = none
+  mind : s.mind = .vk (S.key old)
+  of : x.claim.old = old
+  owner : x.owner = x.claim.finder
+  proved : S.checker.accepts x.claim x.proof = true
+
+theorem Upgrades.holds {S : Setting M P} {slot : Nat} {s : Agent M} {old : Brain} {x : Offer P} (h : Upgrades S slot s old x) :
+    Claim.Holds S.asks ⟨old, x.claim.new, x.claim.finder⟩ := by
+  have := S.checker.sound _ _ h.proved
+  rwa [show x.claim = ⟨old, x.claim.new, x.claim.finder⟩ by rw [← h.of]] at this
+
+/-- A fee is a spending that the agent's terms admit. -/
+theorem fee_is_admitted {S : Setting M P} {s : Agent M} (good : Good S.terms s) (slot : Nat) (old next : Brain) (some_ : 0 < fee S slot s old next) :
+    SpendOk (s.used S.terms slot) (fee S slot s old next) S.terms.epochCap s.treasury S.terms.reserve := by
+  have := good.used slot
+  unfold SpendOk fee spare at *
+  omega
+
+/-- The agent is as good as it was, and what is over the reserve is all that it paid with. -/
+theorem improved_good {S : Setting M P} {s : Agent M} (good : Good S.terms s) (slot : Nat) (old next : Brain) (idle : s.cut = none) :
+    Good S.terms (improved S slot s old next) ∧ min s.treasury S.terms.reserve ≤ (improved S slot s old next).treasury := by
+  have := good.used slot
+  refine ⟨{ cap := ?_, dues := good.dues, inbox := good.inbox, cut := fun c h => ?_, made := good.made, apart := good.apart }, ?_⟩
+  · show s.used S.terms slot + fee S slot s old next ≤ _
+    unfold fee spare; omega
+  · rw [show (improved S slot s old next).cut = s.cut from rfl, idle] at h; cases h
+  · show _ ≤ s.treasury - fee S slot s old next
+    unfold fee spare; omega
+
+/-- The other assets are as they were, and the epoch's counts of them begin anew with the epoch. -/
+theorem improved_assets {S : Setting M P} {s : Agent M} (safe : AssetsSafe S.terms s) (slot : Nat) (old next : Brain) (idle : s.cut = none) :
+    AssetsSafe S.terms (improved S slot s old next) ∧ ∀ a, (improved S slot s old next).treasuryAt a = if a = native then (improved S slot s old next).treasury else s.treasuryAt a := by
+  constructor
+  · intro a ne
+    refine ⟨?_, fun c h => ?_⟩
+    · show (vaultGet (resetVaultEpoch _ s.assetVaults) a).2 ≤ _
+      rw [vaultGet_reset]
+      have := (safe a ne).1
+      split <;> simp_all
+    · rw [show (improved S slot s old next).cut = s.cut from rfl, idle] at h; cases h
+  · intro a
+    unfold Agent.treasuryAt
+    split
+    · rfl
+    · show (vaultGet (resetVaultEpoch _ s.assetVaults) a).1 = _
+      rw [vaultGet_reset]
+
+/-- **The new brain thinks what the old one would have**: on one prompt the two accept one answer. -/
+theorem same_thought {S : Setting M P} {slot : Nat} {s : Agent M} {old : Brain} {x : Offer P} (h : Upgrades S slot s old x) {p q : List Word}
+    (hp : old.Accepts p) (hq : x.claim.new.Accepts q) (prompt : ∀ k, k < S.asks.given → p.getD k 0#64 = q.getD k 0#64) : p = q :=
+  one_thought h.holds.runs ((h.holds.same p).1 hp) hq prompt
+
+/-- Moves of the account by anybody, and improvements; `n` of them, which paid `paid`. The minds that it chooses itself are left out: they are no improvements, and `Life` is what
+happens from one such choice to the next. -/
+inductive Life (S : Setting M P) : Agent M → Brain → Nat → Nat → Agent M → Brain → Prop where
+  | nil (s : Agent M) (b : Brain) : Life S s b 0 0 s b
+  | act {s t u : Agent M} {b c : Brain} {n paid slot : Nat} {m : Move M} (one : step S.host S.terms slot s m = some t) (keeps : t.mind = s.mind)
+      (rest : Life S t b n paid u c) : Life S s b n paid u c
+  | improve {s u : Agent M} {b c : Brain} {n paid slot : Nat} (x : Offer P) (up : Upgrades S slot s b x)
+      (rest : Life S (improved S slot s b x.claim.new) x.claim.new n paid u c) : Life S s b (n + 1) (fee S slot s b x.claim.new + paid) u c
+
+/-- **An agent that nobody has the key of pays for cheaper brains and thinks with them.** However many offers are taken, by whomever and between whatever moves of its account:
+
+* its mind is the key of the brain in force, which accepts what the first one did and runs from a prompt alone;
+* each offer made the brain a unit lighter at least, so there are no more of them than the first brain weighs, and all of them together were paid `reward` for each unit saved at most;
+* the treasury is above the reserve, or where it was, and what is spent in an epoch is within the cap. -/
+theorem self_paid_ratchet {S : Setting M P} {s t : Agent M} {a b : Brain} {n paid : Nat} (h : Life S s a n paid t b) (good : Good S.terms s)
+    (mind : s.mind = .vk (S.key a)) (runs : a.runs S.asks.given = true) :
+    (t.mind = .vk (S.key b) ∧ (∀ pub, b.Accepts pub ↔ a.Accepts pub) ∧ b.runs S.asks.given = true) ∧
+      (b.weight S.asks.weights + n ≤ a.weight S.asks.weights ∧ paid + S.asks.reward * b.weight S.asks.weights ≤ S.asks.reward * a.weight S.asks.weights) ∧
+      min s.treasury S.terms.reserve ≤ t.treasury ∧ t.spent ≤ S.terms.epochCap ∧ Good S.terms t := by
+  induction h with
+  | nil => exact ⟨⟨mind, fun _ => .rfl, runs⟩, ⟨by omega, by omega⟩, by omega, good.cap, good⟩
+  | act one keeps _ ih =>
+    obtain ⟨x, y, z, w⟩ := ih (step_good good one) (keeps.trans mind) runs
+    exact ⟨x, y, by have := step_reserve good one; omega, w⟩
+  | @improve s _ b _ _ _ slot x up _ ih =>
+    have holds := up.holds
+    have light : x.claim.new.weight S.asks.weights < b.weight S.asks.weights := holds.lighter
+    obtain ⟨g, r⟩ := improved_good good slot b x.claim.new up.idle
+    obtain ⟨⟨m, same, run⟩, ⟨less, prizes⟩, z, w⟩ := ih g rfl holds.runs
+    refine ⟨⟨m, fun pub => (same pub).trans (holds.same pub).symm, run⟩, ⟨by omega, ?_⟩, by omega, w⟩
+    have le : fee S slot s b x.claim.new ≤ S.asks.reward * (b.weight S.asks.weights - x.claim.new.weight S.asks.weights) := Nat.min_le_left _ _
+    rw [Nat.mul_sub] at le
+    have := Nat.mul_le_mul_left S.asks.reward (Nat.le_of_lt light)
+    omega
+
+/-- The proof of an offer that was taken is no offer of anybody else's, at this agent or another. -/
+theorem upgrade_names_one_finder {S : Setting M P} {slot slot' : Nat} {s s' : Agent M} {old old' : Brain} {x y : Offer P} (h : Upgrades S slot s old x)
+    (copy : y.proof = x.proof) (h' : Upgrades S slot' s' old' y) : y.owner = x.owner ∧ y.claim = x.claim := by
+  have e : y.claim = x.claim := (S.checker.checked_goal h'.proved).symm.trans (copy ▸ S.checker.checked_goal h.proved)
+  exact ⟨h'.owner.trans ((congrArg Claim.finder e).trans h.owner.symm), e⟩
+
+#assert_std_axioms Upgrades.holds fee_is_admitted improved_good improved_assets same_thought self_paid_ratchet upgrade_names_one_finder
 
 /-! ## Who is paid -/
 
