@@ -106,7 +106,7 @@ struct GgmPrefixNode {
 /// Puncturable GGM master secret for one validator seat across rolling `(slab_id, ticket_j)` slabs.
 ///
 /// Puncturing a ticket replaces the unique covering subtree root with sibling roots off the path
-/// and `zeroize`s every ancestor node before dropping it, making re-derivation of the punctured
+/// and wipes every ancestor node where it lies, making re-derivation of the punctured
 /// ticket impossible even under subsequent host compromise.
 pub struct GgmTicketMaster {
     member: usize,
@@ -164,6 +164,37 @@ fn ggm_descend(start: &[u8; 32], path: u64, from_bits: u8, to_bits: u8) -> Zeroi
         cur = if path_bit(path, d) == 0 { l } else { r };
     }
     cur
+}
+
+/// The nodes that cover what `nodes` cover without the first `target_bits` bits of `path`, and whether `nodes` covered it.
+///
+/// Every value of `nodes` is wiped where it lies. A node moved out of a vector would leave its bytes in the vector's allocation, so
+/// what stays is copied, into a vector that has room for all of it and never moves.
+fn split_off(nodes: &mut [GgmPrefixNode], path: u64, target_bits: u8) -> (Vec<GgmPrefixNode>, bool) {
+    // The nodes are disjoint, so one at most is split, into a sibling a level.
+    let room = nodes.len() + usize::from(target_bits);
+    let mut retained = Vec::with_capacity(room);
+    let mut hit = false;
+    for node in nodes {
+        if !prefix_agrees(node.prefix, path, node.bits.min(target_bits)) {
+            retained.push(GgmPrefixNode { bits: node.bits, prefix: node.prefix, value: Zeroizing::new(*node.value) });
+        } else {
+            hit = true;
+            // Of a covering ancestor the siblings off the path stay. A node inside the punctured subtree has none.
+            let mut cur = Zeroizing::new(*node.value);
+            for d in node.bits..target_bits {
+                let b = path_bit(path, d);
+                let [left, right] = ggm_children(&cur);
+                let (on_path, sibling) = if b == 0 { (left, right) } else { (right, left) };
+                let prefix = (path & prefix_mask(d)) | (u64::from(b ^ 1) << (63 - d));
+                retained.push(GgmPrefixNode { bits: d + 1, prefix, value: sibling });
+                cur = on_path;
+            }
+        }
+        node.value.zeroize();
+    }
+    debug_assert!(retained.len() <= room);
+    (retained, hit)
 }
 
 fn sample_single_use_short_pair(
@@ -254,41 +285,7 @@ impl GgmTicketMaster {
 
     /// Puncture a prefix of length `target_bits` (`64` for one ticket, `32` for an entire retired slab).
     fn puncture_prefix(&mut self, path: u64, target_bits: u8) -> bool {
-        let mut retained = Vec::with_capacity(self.nodes.len() + (64 - target_bits as usize));
-        let mut hit = false;
-        for node in self.nodes.drain(..) {
-            if node.bits >= target_bits {
-                // Node is inside the punctured subtree iff it agrees on `target_bits`.
-                if prefix_agrees(node.prefix, path, target_bits) {
-                    hit = true;
-                    // `node.value` is `Zeroizing<[u8; 32]>`: wiped in place on drop!
-                } else {
-                    retained.push(node);
-                }
-            } else if prefix_agrees(node.prefix, path, node.bits) {
-                // Covering ancestor: split down to `target_bits`, keeping only off-path siblings.
-                hit = true;
-                let mut cur = Zeroizing::new(*node.value);
-                for d in node.bits..target_bits {
-                    let b = path_bit(path, d);
-                    let [left, right] = ggm_children(&cur);
-                    let (on_path, sibling, sib_bit) = if b == 0 {
-                        (left, right, 1u64)
-                    } else {
-                        (right, left, 0u64)
-                    };
-                    let sib_prefix = (path & prefix_mask(d)) | (sib_bit << (63 - d));
-                    retained.push(GgmPrefixNode {
-                        bits: d + 1,
-                        prefix: sib_prefix,
-                        value: sibling,
-                    });
-                    cur = on_path;
-                }
-            } else {
-                retained.push(node);
-            }
-        }
+        let (retained, hit) = split_off(&mut self.nodes, path, target_bits);
         self.nodes = retained;
         hit
     }
@@ -2264,6 +2261,34 @@ impl SealedPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_puncture_wipes_the_nodes_it_was_given() {
+        let mut nodes = GgmTicketMaster::from_seed(0, 1, [7; 32]).nodes;
+        // A ticket out of the root, one beside it, one under another subtree, a slab with tickets gone from it, and one that is gone.
+        for (path, bits, hit) in [
+            (ticket_path(3, 5), 64, true),
+            (ticket_path(3, 4), 64, true),
+            (ticket_path(9, 0), 64, true),
+            (ticket_path(3, 0), 32, true),
+            (ticket_path(3, 5), 64, false),
+        ] {
+            let room = nodes.len() + usize::from(bits);
+            let before: Vec<_> = nodes.iter().map(|n| (n.bits, n.prefix, *n.value)).collect();
+            let (kept, was) = split_off(&mut nodes, path, bits);
+            assert_eq!(was, hit);
+            assert!(nodes.iter().all(|n| *n.value == [0; 32]), "a value stays in the old allocation");
+            // It never moved: what a growing vector leaves behind is not wiped either.
+            assert!(kept.len() <= room && kept.capacity() >= room);
+            assert!(kept.iter().all(|n| !prefix_agrees(n.prefix, path, n.bits.min(bits))));
+            // Each that stays is one that was there, or comes of one that was.
+            for n in &kept {
+                let (from, _, value) = before.iter().find(|b| b.0 <= n.bits && prefix_agrees(b.1, n.prefix, b.0)).unwrap();
+                assert_eq!(*n.value, *ggm_descend(value, n.prefix, *from, n.bits));
+            }
+            nodes = kept;
+        }
+    }
 
     #[test]
     fn streamed_slab_roots_match_opening_trees() {
