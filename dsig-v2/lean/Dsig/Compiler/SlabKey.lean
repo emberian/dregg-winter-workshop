@@ -2,6 +2,7 @@ import Dsig.Compiler.SlabCall
 import Dsig.Digest50
 import Dsig.Prelude.CollisionIn
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # `Dsig.Compiler.SlabKey` — which keys a node accepts for a statement
@@ -448,6 +449,127 @@ theorem admits_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → 
       simp only [hk, Bool.and_eq_true, beq_iff_eq] at h
       exact ⟨k', rfl, h.1, (simCheck_sound R k' k s h.2).trans (C.sound c k hk)⟩
 
+/-! ## Strided routing
+
+An incidence matrix needs one occurrence per addressed pair. A weighted sum can
+instead intentionally count repetitions. Only the former requires this check.
+It is local to a progression, so disjointness between runs is a separate question. -/
+
+/-- The two coordinates can have different widths, as in a stream and a word table. -/
+structure Progression where
+  rowBits : Nat
+  colBits : Nat
+  off : Nat
+  base : Nat
+  count : Nat
+  s1 : Nat
+  s2 : Nat
+
+namespace Progression
+
+def cell (p : Progression) (t : Nat) : Nat × Nat :=
+  ((p.off + t * p.s1) % 2 ^ p.rowBits, (p.base + t * p.s2) % 2 ^ p.colBits)
+
+private def period (k s : Nat) : Nat := 2 ^ k / Nat.gcd (2 ^ k) s
+
+/-- The first simultaneous return, including a constant coordinate (period one). -/
+def pairPeriod (p : Progression) : Nat :=
+  Nat.lcm (period p.rowBits p.s1) (period p.colBits p.s2)
+
+/-- No enumeration of lanes. A run of exactly one period still fits. -/
+def check (p : Progression) : Bool := decide (p.count ≤ p.pairPeriod)
+
+private theorem coord_eq (k a s i d : Nat) :
+    (a + i * s) % 2 ^ k = (a + (i + d) * s) % 2 ^ k ↔ period k s ∣ d := by
+  rw [period, Nat.div_dvd_iff_dvd_mul (Nat.gcd_dvd_left _ _)
+    (Nat.gcd_pos_of_pos_left _ (Nat.two_pow_pos k)), Nat.dvd_gcd_mul_iff_dvd_mul,
+    Nat.mul_comm s d, Nat.add_mul, ← Nat.add_assoc]
+  constructor
+  · intro h
+    obtain ⟨u, v, e⟩ := Nat.mod_eq_mod_iff.mp h
+    rw [Nat.add_assoc _ (d * s), Nat.add_left_cancel_iff] at e
+    apply (Nat.dvd_add_left (Nat.dvd_mul_left (2 ^ k) v)).mp
+    rw [← e]
+    exact Nat.dvd_mul_left _ _
+  · rintro ⟨u, hu⟩
+    rw [hu, Nat.add_mul_mod_self_left]
+
+theorem cell_eq_iff (p : Progression) (i d : Nat) :
+    p.cell i = p.cell (i + d) ↔ p.pairPeriod ∣ d := by
+  rw [cell, cell, Prod.mk.injEq, coord_eq, coord_eq, pairPeriod, Nat.lcm_dvd_iff]
+
+/-- Exact admission, even when one coordinate wraps many times or has width zero. -/
+theorem check_iff (p : Progression) :
+    p.check = true ↔ ∀ i < p.count, ∀ j < p.count, p.cell i = p.cell j → i = j := by
+  rw [check, decide_eq_true_eq]
+  constructor
+  · intro bound i hi j hj eq
+    have ordered (a b : Nat) (lt : a < b) (hb : b < p.count) (e : p.cell a = p.cell b) :
+        False := by
+      have dvd := (p.cell_eq_iff a (b - a)).mp (by rwa [Nat.add_sub_of_le (Nat.le_of_lt lt)])
+      have := Nat.le_of_dvd (by omega : 0 < b - a) dvd
+      omega
+    rcases Nat.lt_trichotomy i j with lt | same | gt
+    · exact (ordered i j lt hj eq).elim
+    · exact same
+    · exact (ordered j i gt hi eq.symm).elim
+  · intro inj
+    have pos : 0 < p.pairPeriod := Nat.lcm_pos
+      (Nat.div_gcd_pos_of_pos_left _ (Nat.two_pow_pos _))
+      (Nat.div_gcd_pos_of_pos_left _ (Nat.two_pow_pos _))
+    apply Nat.le_of_not_gt
+    intro h
+    have eq := (p.cell_eq_iff 0 p.pairPeriod).mpr (Nat.dvd_refl _)
+    rw [Nat.zero_add] at eq
+    exact (Nat.ne_of_lt pos) (inj 0 (by omega) _ h eq)
+
+private theorem mod_eq_of_bits {x y k : Nat}
+    (h : (fun i : Fin k => x.testBit i.val) = (fun i : Fin k => y.testBit i.val)) :
+    x % 2 ^ k = y % 2 ^ k := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases hi : i < k
+  · simpa [Nat.testBit_mod_two_pow, hi] using congrFun h ⟨i, hi⟩
+  · simp [Nat.testBit_mod_two_pow, hi]
+
+/-- The low-bit premise of Virtual Spartan's equality-mode progression matrix.
+In monomial mode these are distinct basis indices, not necessarily disjoint supports. -/
+theorem distinct_bits (p : Progression) (h : p.check = true) (i j : Fin p.count)
+    (e : ((fun b : Fin p.rowBits => (p.off + i.val * p.s1).testBit b.val),
+          (fun b : Fin p.colBits => (p.base + i.val * p.s2).testBit b.val)) =
+         ((fun b : Fin p.rowBits => (p.off + j.val * p.s1).testBit b.val),
+          (fun b : Fin p.colBits => (p.base + j.val * p.s2).testBit b.val))) : i = j := by
+  rw [Prod.mk.injEq] at e
+  exact Fin.ext ((p.check_iff.mp h) _ i.isLt _ j.isLt
+    (Prod.ext (mod_eq_of_bits e.1) (mod_eq_of_bits e.2)))
+
+/-- Aurora's two-bit root fixture wraps the offsets and still gives three distinct pairs. -/
+theorem root_example : (Progression.mk 2 2 7 2 3 3 5).check = true := by decide
+
+/-- Both strides are nonzero and the count fits the cube. The fifth edge repeats the first. -/
+#tooth joint_wrap :
+    let p := Progression.mk 3 3 53 31 5 2 4
+    p.cell 0 = p.cell 4 ∧ p.check = false ∧ { p with count := 4 }.check = true := by decide
+
+end Progression
+
+/-- The receiver derives the runs from the actual key under consideration, including
+when a simulation supplies a different key. Ordinary key admission is unchanged. -/
+def admitsStrided {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (runs : Key → List Progression) (c : Code) (id : Digest50) (ev : Evidence) : Bool :=
+  admits C Hk c id ev && (ev.key C c).any fun k => (runs k).all Progression.check
+
+theorem admitsStrided_stands {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {runs : Key → List Progression} {c : Code} {id : Digest50} {ev : Evidence}
+    (h : admitsStrided C Hk runs c id ev = true) :
+    ∃ k, ev.key C c = some k ∧ Stands R Hk (C.spec c) id k ∧
+      ∀ p ∈ runs k, ∀ i < p.count, ∀ j < p.count, p.cell i = p.cell j → i = j := by
+  rw [admitsStrided, Bool.and_eq_true] at h
+  obtain ⟨admitted, checked⟩ := h
+  obtain ⟨k, hk, hs⟩ := admits_stands admitted
+  rw [hk, Option.any_some, List.all_eq_true] at checked
+  exact ⟨k, hk, hs, fun p hp => p.check_iff.mp (checked p hp)⟩
+
 /-- A code and the digest of a key accepted for it. -/
 structure Entry (Code : Type) where
   code : Code
@@ -465,6 +587,26 @@ def Registry.Sound {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Dig
 def Registry.admit {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
     (reg : Registry Code) (c : Code) (id : Digest50) (ev : Evidence) : Option (Registry Code) :=
   if admits C Hk c id ev then some (⟨c, id⟩ :: reg) else none
+
+/-- For a routing registry the receiver must supply the same run schedule it
+evaluates. Only runs in this schedule are checked, each separately. -/
+def Registry.admitStrided {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50)
+    (runs : Key → List Progression) (reg : Registry Code) (c : Code) (id : Digest50)
+    (ev : Evidence) : Option (Registry Code) :=
+  if admitsStrided C Hk runs c id ev then some (⟨c, id⟩ :: reg) else none
+
+theorem admitStrided_iff {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
+    {runs : Key → List Progression} {reg reg' : Registry Code} {c : Code}
+    {id : Digest50} {ev : Evidence} :
+    Registry.admitStrided C Hk runs reg c id ev = some reg' ↔
+      Registry.admit C Hk reg c id ev = some reg' ∧
+      ∀ k, ev.key C c = some k → ∀ p ∈ runs k, ∀ i < p.count, ∀ j < p.count,
+        p.cell i = p.cell j → i = j := by
+  by_cases ha : admits C Hk c id ev = true
+  · obtain ⟨k, hk, _⟩ := admits_stands ha
+    simp [Registry.admitStrided, Registry.admit, admitsStrided, ha, hk,
+      List.all_eq_true, Progression.check_iff, and_comm]
+  · simp [Registry.admitStrided, Registry.admit, admitsStrided, ha]
 
 theorem admit_sound {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50}
     {reg reg' : Registry Code} {keys : List Key} {c : Code} {id : Digest50} {ev : Evidence}
@@ -1119,9 +1261,31 @@ example : simCheck once twice merge = true := by decide
 example : simCheck once twice ⟨#[0, 1, 2, 0], #[0, 0, 1], #[], #[]⟩ = false := by decide
 example : once.weight < twice.weight := by decide
 
+private def smallCanon : Canon (fun _ _ _ _ => True) Unit where
+  spec := fun _ => twice.proves (fun _ _ _ _ => True)
+  key := fun _ => some twice
+  sound := by intro _ k h; cases h; exact Refines.rfl _
+
+set_option exponentiation.threshold 512 in
+/-- The certified three-word key has an odd row stride. The recomputed four-word
+key returns to the same pair after two lanes. Both pass the ordinary check. -/
+#tooth strided_evidence_key :
+    let runs := fun k : Key => [Progression.mk 2 2 7 2 3 k.base.numWords 2]
+    let two := fun k : Key => [Progression.mk 2 2 7 2 3 3 5,
+      Progression.mk 2 2 7 2 3 (k.base.numWords - 1) 2]
+    let digest := fun k : Key => BitVec.ofNat 400 k.base.numWords
+    admits smallCanon digest () (digest twice) .recomputed = true ∧
+    admitsStrided smallCanon digest runs () (digest twice) .recomputed = false ∧
+    admitsStrided smallCanon digest runs () (digest once) (.certified once merge) = true ∧
+    (Registry.admitStrided smallCanon digest two [] () (digest twice) .recomputed).isSome = true ∧
+    (Registry.admitStrided smallCanon digest two [] () (digest once)
+      (.certified once merge)).isSome = false := by decide
+
 end Small
 
 #assert_std_axioms key_sat equivalent_iff refines_of_circuit Canon.capped_bounded calls_sat_iff
+  Progression.check_iff Progression.distinct_bits Progression.joint_wrap Progression.root_example
+  admitsStrided_stands admitStrided_iff Small.strided_evidence_key
   simCheck_sound stands_of_key Stands.weaken Stands.refines_or_collision recomputed_stands
   admits_recomputed_iff admits_stands admit_sound admit_keeps accepts_means upgrade_stands
   call_linked admits_admitted admit_admits committed_child committed_accepts planned_child
