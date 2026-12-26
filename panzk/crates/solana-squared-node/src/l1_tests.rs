@@ -1545,7 +1545,7 @@ fn a_batch_of_each_room_by_either_program() {
     }
 }
 
-/// Batches settled by a last proof. They need `solana_squared_sbf.so` built with its feature `last-proof` (`SOLANA_SQUARED_LAST_PROOF_SO`, or the program
+/// Batches settled by a last proof. They need `solana_squared_sbf.so` built with its feature `last-proof` (`SOLANA_SQUARED_SBF_LAST_PROOF_SO`, or the program
 /// crate's `target/last-proof`) and the artifacts of `scripts/emit-all solift/last-proof`.
 #[cfg(feature = "last-proof")]
 mod by_last_proof {
@@ -1561,7 +1561,7 @@ mod by_last_proof {
     const CHECKER: Address = [0xA5; 32];
 
     fn settler() -> Vec<u8> {
-        let so = std::env::var_os("SOLANA_SQUARED_LAST_PROOF_SO").map_or_else(|| workshop().join("dsig-v2/crates/solana-squared-sbf/target/last-proof/solana_squared_sbf.so"), Into::into);
+        let so = std::env::var_os("SOLANA_SQUARED_SBF_LAST_PROOF_SO").map_or_else(|| workshop().join("dsig-v2/crates/solana-squared-sbf/target/last-proof/solana_squared_sbf.so"), Into::into);
         std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
     }
 

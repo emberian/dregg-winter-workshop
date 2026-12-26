@@ -111,7 +111,9 @@ SBF_IMAGES = [  # variable, manifest directory, file cargo writes, file in sbf/c
     ("DREGG_PROGRAM_SO", "dreggference/crates/dreggference-program", "dreggference_program.so", None, ""),
     ("DSIG_SOLANA_SBF_SO", "dsig-v2/crates/dsig-solana-sbf", "dsig_solana_sbf.so", None, "--arch v3 -- --locked"),
     ("SOLANA_SQUARED_SBF_SO", "dsig-v2/crates/solana-squared-sbf", "solana_squared_sbf.so", None, "--arch v3 -- --locked"),
-    ("SOLANA_SQUARED_LAST_PROOF_SO", "dsig-v2/crates/solana-squared-sbf", "solana_squared_sbf.so",
+    # The vault in Rust that checks last proofs itself. SOLANA_SQUARED_LAST_PROOF_SO is another program: the verifier beside the vault that Lean
+    # writes (solana-squared-node's vault_program), and a network that found this one under that name would put a vault at its verifier's address.
+    ("SOLANA_SQUARED_SBF_LAST_PROOF_SO", "dsig-v2/crates/solana-squared-sbf", "solana_squared_sbf.so",
      "solana_squared_sbf_last_proof.so", "--arch v3 --features last-proof -- --locked"),
     ("SOLANA_SQUARED_CALLER_SO", "dsig-v2/crates/solana-squared-caller-sbf", "solana_squared_caller_sbf.so", None, "--arch v3 -- --locked"),
     ("DREGG_COL_DISPUTE_SO", "dreggference/crates/dreggference-col-dispute", "dreggference_col_dispute.so", None, ""),
@@ -1417,6 +1419,8 @@ def sbf_env(at):
 
 def sbf_build(src, commit, d):
     (SBF / "current").mkdir(parents=True, exist_ok=True)
+    for gone in set(S["sbf"]) - {v for v, *_ in SBF_IMAGES}:        # a variable that was renamed: its last answer is of no program any more
+        S["sbf"].pop(gone)
     for var, md, so, as_, extra in SBF_IMAGES:
         old = S["sbf"].get(var, {})
         out = SBF / "current" / (as_ or so)
