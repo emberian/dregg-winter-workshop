@@ -2215,7 +2215,22 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let laid = lays.values.iter().map(|at| exports.get(at).copied().ok_or("a laid value that nothing exports".to_string())).collect::<Made<Vec<Id>>>()?;
     // Smaller, the values the two operations of their own read among the roots, and the laid ones.
     let roots: Vec<Id> = checks.zero.iter().copied().chain([places.alpha]).chain(places.z.iter().copied()).chain(places.r.iter().copied()).chain(laid).collect();
-    let (g, roots) = shrink(Graph { nodes: checks.g.nodes.clone(), ..Graph::default() }, roots);
+    // Body offsets refer to the first call in the original graph, before shrink
+    // reorders nodes and drops unused values. Parts numbers the bodies densely.
+    let mut first_call = vec![None; parts.bodies.len()];
+    if !first_call.is_empty() {
+        for node in &checks.g.nodes {
+            if let Node::Loop(l) = node {
+                if let Kind::Body { body, .. } = l.kind {
+                    first_call[body as usize].get_or_insert(l.at);
+                }
+            }
+        }
+    }
+    // Only the nodes are read from here on. Rebuilding interns the new graph afresh.
+    raw.g.ids.clear();
+    checks.g.ids.clear();
+    let (g, roots) = shrink(checks.g, roots);
     let (zero, rest) = roots.split_at(checks.zero.len());
     let n = places.z.len();
     let (rest, laid) = rest.split_at(1 + n + places.r.len());
@@ -2231,8 +2246,7 @@ pub fn make(form: &Form<'_>) -> Made<Vec<u64>> {
     let turn = |(taken, drawn): (u32, u32)| ends.iter().position(|e| e.0 >= taken && e.1 >= drawn).unwrap_or(ends.len());
     let mut shared = Shared::default();
     // The bodies first: those that call them have to know what they check, and in what order.
-    for (i, b) in parts.bodies.iter().enumerate() {
-        let at = checks.g.nodes.iter().find_map(|x| if let Node::Loop(l) = x { matches!(l.kind, Kind::Body { body, .. } if body as usize == i).then_some(l.at) } else { None });
+    for (b, at) in parts.bodies.iter().zip(first_call) {
         let made = body(b, &parts, &mut shared, &turn, at.unwrap_or_default())?;
         shared.bodies.push(made);
     }
