@@ -59,8 +59,10 @@ use crate::transcript::BinTranscript;
 use crate::zk_sumcheck::{self, Char2Mask, MaskedProver, ZkSumcheckProof};
 use crate::zoda::{
     TREE_ZODA_X, TREE_ZODA_Y, TREE_ZODA_Z, TensorZodaPlan, ZodaCommitment, ZodaError,
-    ZodaSampleProof, commit_zoda, lch_encode_ext, lch_encode_gf64,
+    TensorEncoder, ZodaSampleProof,
 };
+#[cfg(test)]
+use crate::zoda::{commit_zoda, lch_encode_gf64};
 
 const CO_PREFIX_DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"coprf/01");
 const CO_ZODA_DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"cozod/01");
@@ -474,6 +476,11 @@ impl PairwiseMacNetwork {
 }
 
 impl AuthBinExt {
+    // Same order as AuthVec::planes, including the zero diagonal entries.
+    fn cells_mut(&mut self) -> impl Iterator<Item = &mut BinExt> {
+        self.shares.iter_mut().chain(self.tags.iter_mut().flatten()).chain(self.keys.iter_mut().flatten())
+    }
+
     fn add(&self, rhs: &Self) -> Self {
         let n = self.shares.len();
         let shares = (0..n).map(|i| self.shares[i] ^ rhs.shares[i]).collect();
@@ -525,16 +532,26 @@ struct AuthVec {
 }
 
 impl AuthVec {
+    // Shares, sender-major tags, verifier-major keys. Empty diagonal planes
+    // keep the same positions as their zero entries in AuthBinExt.
+    fn planes(&self) -> impl Iterator<Item = &Vec<BinExt>> {
+        self.shares.iter().chain(self.tags.iter().flatten()).chain(self.keys.iter().flatten())
+    }
+
+    fn planes_mut(&mut self) -> impl Iterator<Item = &mut Vec<BinExt>> {
+        self.shares.iter_mut().chain(self.tags.iter_mut().flatten()).chain(self.keys.iter_mut().flatten())
+    }
+
     fn authenticate_gf64_rows(
         net: &PairwiseMacNetwork,
-        seat_words: &[Vec<GF2_64>],
+        seat_words: &[impl AsRef<[GF2_64]>],
         rngs: &mut [SeatRng],
     ) -> Self {
         let n = net.n;
-        let len = seat_words[0].len();
+        let len = seat_words[0].as_ref().len();
         let shares: Vec<Vec<BinExt>> = seat_words
             .iter()
-            .map(|w| w.iter().map(|&g| BinExt::from_gf64(g)).collect())
+            .map(|w| w.as_ref().iter().map(|&g| BinExt::from_gf64(g)).collect())
             .collect();
         let mut tags = vec![vec![Vec::new(); n]; n];
         let mut keys = vec![vec![Vec::new(); n]; n];
@@ -546,7 +563,7 @@ impl AuthVec {
                 let mk = net.mac_keys[verifier][sender];
                 let mut k_vec = Vec::with_capacity(len);
                 let mut t_vec = Vec::with_capacity(len);
-                for &w in &seat_words[sender] {
+                for &w in seat_words[sender].as_ref() {
                     let k = rngs[verifier].next_ext();
                     let t = k ^ mk.mul_gf64(w);
                     k_vec.push(k);
@@ -660,92 +677,38 @@ impl AuthVec {
 
     /// Linearly combine two `AuthVec`s: `(1 - r) * a ^ r * b` (in char 2: `a ^ r * (a ^ b)`).
     fn fold_pair(a: Option<&Self>, b: Option<&Self>, r: BinExt, n: usize, len: usize) -> Option<Self> {
-        let one_r = BinExt::ONE ^ r;
-        let scale_vec = |s: BinExt, v: &[BinExt]| -> Vec<BinExt> {
-            let mut out = vec![BinExt::ZERO; v.len()];
-            scale_slice(s, v, &mut out);
-            out
-        };
-        let lerp_vec = |u: &[BinExt], v: &[BinExt]| -> Vec<BinExt> {
-            let mut out = u.to_vec();
-            let diff: Vec<BinExt> = u.iter().zip(v).map(|(&x, &y)| x ^ y).collect();
-            mul_add_slice(r, &diff, &mut out);
-            out
+        let mut out = match (a, b) {
+            (None, None) => return None,
+            _ => Self::zero(n, len),
         };
         match (a, b) {
-            (None, None) => None,
-            (Some(va), None) => {
-                let shares = (0..n).map(|i| scale_vec(one_r, &va.shares[i])).collect();
-                let mut tags = vec![vec![Vec::new(); n]; n];
-                let mut keys = vec![vec![Vec::new(); n]; n];
-                for i in 0..n {
-                    for j in 0..n {
-                        if i != j {
-                            tags[i][j] = scale_vec(one_r, &va.tags[i][j]);
-                            keys[i][j] = scale_vec(one_r, &va.keys[i][j]);
-                        }
+            (Some(x), Some(y)) => {
+                for ((u, v), dst) in x.planes().zip(y.planes()).zip(out.planes_mut()) {
+                    if !dst.is_empty() {
+                        crate::ext::fold_pair_slice(u, v, r, dst);
                     }
                 }
-                Some(Self { n, len, shares, tags, keys })
             }
-            (None, Some(vb)) => {
-                let shares = (0..n).map(|i| scale_vec(r, &vb.shares[i])).collect();
-                let mut tags = vec![vec![Vec::new(); n]; n];
-                let mut keys = vec![vec![Vec::new(); n]; n];
-                for i in 0..n {
-                    for j in 0..n {
-                        if i != j {
-                            tags[i][j] = scale_vec(r, &vb.tags[i][j]);
-                            keys[i][j] = scale_vec(r, &vb.keys[i][j]);
-                        }
+            (Some(x), None) | (None, Some(x)) => {
+                let scale = if a.is_some() { BinExt::ONE ^ r } else { r };
+                for (src, dst) in x.planes().zip(out.planes_mut()) {
+                    if !dst.is_empty() {
+                        scale_slice(scale, src, dst);
                     }
                 }
-                Some(Self { n, len, shares, tags, keys })
             }
-            (Some(va), Some(vb)) => {
-                let shares = (0..n).map(|i| lerp_vec(&va.shares[i], &vb.shares[i])).collect();
-                let mut tags = vec![vec![Vec::new(); n]; n];
-                let mut keys = vec![vec![Vec::new(); n]; n];
-                for i in 0..n {
-                    for j in 0..n {
-                        if i != j {
-                            tags[i][j] = lerp_vec(&va.tags[i][j], &vb.tags[i][j]);
-                            keys[i][j] = lerp_vec(&va.keys[i][j], &vb.keys[i][j]);
-                        }
-                    }
-                }
-                Some(Self { n, len, shares, tags, keys })
-            }
+            _ => unreachable!(),
         }
-    }
-
-    fn xor_vecs(a: &Self, b: &Self) -> Self {
-        let n = a.n;
-        let len = a.len;
-        let shares = (0..n)
-            .map(|i| a.shares[i].iter().zip(&b.shares[i]).map(|(&x, &y)| x ^ y).collect())
-            .collect();
-        let mut tags = vec![vec![Vec::new(); n]; n];
-        let mut keys = vec![vec![Vec::new(); n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i != j {
-                    tags[i][j] = a.tags[i][j].iter().zip(&b.tags[i][j]).map(|(&x, &y)| x ^ y).collect();
-                    keys[i][j] = a.keys[i][j].iter().zip(&b.keys[i][j]).map(|(&x, &y)| x ^ y).collect();
-                }
-            }
-        }
-        Self { n, len, shares, tags, keys }
+        Some(out)
     }
 
     fn authenticate_ext_rows(
         net: &PairwiseMacNetwork,
-        seat_exts: &[Vec<BinExt>],
+        shares: Vec<Vec<BinExt>>,
         rngs: &mut [SeatRng],
     ) -> Self {
         let n = net.n;
-        let len = seat_exts[0].len();
-        let shares = seat_exts.to_vec();
+        let len = shares[0].len();
         let mut tags = vec![vec![Vec::new(); n]; n];
         let mut keys = vec![vec![Vec::new(); n]; n];
         for verifier in 0..n {
@@ -756,7 +719,7 @@ impl AuthVec {
                 let mk = net.mac_keys[verifier][sender];
                 let mut k_vec = Vec::with_capacity(len);
                 let mut t_vec = Vec::with_capacity(len);
-                for &w in &seat_exts[sender] {
+                for &w in &shares[sender] {
                     let k = rngs[verifier].next_ext();
                     let t = k ^ (mk * w);
                     k_vec.push(k);
@@ -769,44 +732,33 @@ impl AuthVec {
         Self { n, len, shares, tags, keys }
     }
 
-    fn scale_ext(&self, c: BinExt) -> Self {
-        let n = self.n;
-        let len = self.len;
-        let scale_v = |v: &[BinExt]| -> Vec<BinExt> {
-            let mut out = vec![BinExt::ZERO; v.len()];
-            scale_slice(c, v, &mut out);
-            out
-        };
-        let shares = (0..n).map(|i| scale_v(&self.shares[i])).collect();
-        let mut tags = vec![vec![Vec::new(); n]; n];
-        let mut keys = vec![vec![Vec::new(); n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i != j {
-                    tags[i][j] = scale_v(&self.tags[i][j]);
-                    keys[i][j] = scale_v(&self.keys[i][j]);
-                }
+    /// Overwrite the spent mask with data + rho * mask. Phase 3 still needs
+    /// the original data planes. Only a cache-sized strip is copied at a time.
+    fn into_masked(mut self, data: &Self, rho: BinExt) -> Self {
+        assert_eq!((self.n, self.len), (data.n, data.len));
+        const BLOCK: usize = 256;
+        let mut tmp = [BinExt::ZERO; BLOCK];
+        for (mask, source) in self.planes_mut().zip(data.planes()) {
+            for (part, values) in mask.chunks_mut(BLOCK).zip(source.chunks(BLOCK)) {
+                let buf = &mut tmp[..part.len()];
+                buf.copy_from_slice(values);
+                mul_add_slice(rho, part, buf);
+                part.copy_from_slice(buf);
             }
         }
-        Self { n, len, shares, tags, keys }
+        self
     }
 
-    /// Compute degree-2 multilinear inner-product sumcheck round evaluations `(c0, c2)` for
-    /// `sum_{j=0}^{len/2 - 1} (m_pub[2j] + X (m_pub[2j] ^ m_pub[2j+1])) * (self[2j] + X (self[2j] ^ self[2j+1]))`.
-    fn sumcheck_round_c0_c2(&self, m_pub: &[BinExt]) -> (AuthBinExt, AuthBinExt) {
-        assert_eq!(self.len, m_pub.len());
-        let pairs = self.len / 2;
-        let mut w_c0 = vec![BinExt::ZERO; self.len];
-        for j in 0..pairs {
-            w_c0[2 * j] = m_pub[2 * j];
+    /// Two products per adjacent pair on each populated share, tag and key plane.
+    fn sumcheck_round_c0_c2(&self, net: &PairwiseMacNetwork, m_pub: &[BinExt]) -> (AuthBinExt, AuthBinExt) {
+        assert_eq!((self.n, self.len), (net.n, m_pub.len()));
+        let (mut c0, mut c2) = (net.zero(), net.zero());
+        for (plane, (lo, hi)) in self.planes().zip(c0.cells_mut().zip(c2.cells_mut())) {
+            if !plane.is_empty() {
+                [*lo, *hi] = crate::ext::pair_products_c02(plane, m_pub);
+            }
         }
-        let mut w_c2 = vec![BinExt::ZERO; self.len];
-        for j in 0..pairs {
-            let md = m_pub[2 * j] ^ m_pub[2 * j + 1];
-            w_c2[2 * j] = md;
-            w_c2[2 * j + 1] = md;
-        }
-        (self.dot_public(&w_c0), self.dot_public(&w_c2))
+        (c0, c2)
     }
 }
 
@@ -1673,8 +1625,7 @@ fn prove_co_prefix_binpcs_inner(
     let mut p_auth_rows: Vec<Option<AuthVec>> = (0..total_rows)
         .map(|u| {
             row_slot[u].map(|r_idx| {
-                let per_seat: Vec<Vec<GF2_64>> =
-                    (0..n).map(|i| seat_states[i].row_coeffs()[r_idx].clone()).collect();
+                let per_seat: Vec<_> = seat_states.iter().map(|st| st.row_coeffs()[r_idx].as_slice()).collect();
                 AuthVec::authenticate_gf64_rows(&net, &per_seat, rngs)
             })
         })
@@ -1692,20 +1643,24 @@ fn prove_co_prefix_binpcs_inner(
         for u in 0..pairs {
             let w0 = &w_rows[2 * u];
             let w1 = &w_rows[2 * u + 1];
-            let wd: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
             match (&p_auth_rows[2 * u], &p_auth_rows[2 * u + 1]) {
                 (None, None) => {}
-                (Some(p0), None) => {
-                    c0_auth.add_assign(&p0.dot_public(w0));
-                    c2_auth.add_assign(&p0.dot_public(&wd));
-                }
-                (None, Some(p1)) => {
-                    c2_auth.add_assign(&p1.dot_public(&wd));
-                }
                 (Some(p0), Some(p1)) => {
-                    c0_auth.add_assign(&p0.dot_public(w0));
-                    let pd = AuthVec::xor_vecs(p0, p1);
-                    c2_auth.add_assign(&pd.dot_public(&wd));
+                    let dst = c0_auth.cells_mut().zip(c2_auth.cells_mut());
+                    for ((a, b), (lo, hi)) in p0.planes().zip(p1.planes()).zip(dst) {
+                        if !a.is_empty() {
+                            let [x, y] = crate::ext::pair_dot_diff(a, b, w0, w1);
+                            *lo ^= x;
+                            *hi ^= y;
+                        }
+                    }
+                }
+                (Some(p), None) | (None, Some(p)) => {
+                    if p_auth_rows[2 * u].is_some() {
+                        c0_auth.add_assign(&p.dot_public(w0));
+                    }
+                    let wd: Vec<_> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
+                    c2_auth.add_assign(&p.dot_public(&wd));
                 }
             }
         }
@@ -1747,9 +1702,8 @@ fn prove_co_prefix_binpcs_inner(
             ));
             let w0 = &w_rows[2 * u];
             let w1 = &w_rows[2 * u + 1];
-            let mut out_w = w0.clone();
-            let diff: Vec<BinExt> = w0.iter().zip(w1).map(|(&a, &b)| a ^ b).collect();
-            mul_add_slice(r, &diff, &mut out_w);
+            let mut out_w = vec![BinExt::ZERO; rw];
+            crate::ext::fold_pair_slice(w0, w1, r, &mut out_w);
             next_w.push(out_w);
         }
         p_auth_rows = next_p;
@@ -2356,37 +2310,33 @@ fn prove_co_zoda_inner(
     // --------------------------------------------------------------------------------------------
     let mut seat_commitments = Vec::with_capacity(n);
     let mut seat_states = Vec::with_capacity(n);
-    for mat in &seat_mats {
-        let (com_i, st_i) = commit_zoda(plan, mat)?;
+    let encoder = TensorEncoder::new(plan)?;
+    for mat in seat_mats {
+        let (com_i, st_i) = encoder.commit(mat.into())?;
         seat_commitments.push(com_i);
         seat_states.push(st_i);
     }
 
-    let mut seat_mask_mats: Option<Vec<[Vec<GF2_64>; 5]>> = None;
     let mut seat_mask_states: Option<Vec<[crate::zoda::ZodaProverState; 5]>> = None;
     let hiding_mask_commitments = if hiding_shape.is_some() {
         let mut all_coms = Vec::with_capacity(n);
-        let mut all_mats = Vec::with_capacity(n);
         let mut all_states = Vec::with_capacity(n);
         for i in 0..n {
-            let mats: [Vec<GF2_64>; 5] =
-                core::array::from_fn(|_| (0..total_words).map(|_| rngs[i].next_gf64()).collect());
             let mut com_arr = Vec::with_capacity(5);
             let mut st_arr = Vec::with_capacity(5);
-            for d in 0..5 {
-                let (c_d, s_d) = commit_zoda(plan, &mats[d])?;
+            for _ in 0..5 {
+                let mat: Vec<_> = (0..total_words).map(|_| rngs[i].next_gf64()).collect();
+                let (c_d, s_d) = encoder.commit(mat.into())?;
                 com_arr.push(c_d);
                 st_arr.push(s_d);
             }
             all_coms.push(com_arr.try_into().expect("5 ZodaCommitments"));
-            all_mats.push(mats);
             all_states.push(
                 st_arr
                     .try_into()
                     .map_err(|_| CoSnarkError::Shape)?,
             );
         }
-        seat_mask_mats = Some(all_mats);
         seat_mask_states = Some(all_states);
         Some(all_coms)
     } else {
@@ -2419,27 +2369,16 @@ fn prove_co_zoda_inner(
         g_pow *= gamma;
     }
 
-    let (mut work_auth, hiding_mask_sum, mut running_claim) = if let Some(ref mask_mats) = seat_mask_mats {
-        let seat_r_ext: Vec<Vec<BinExt>> = (0..n)
-            .map(|i| {
-                (0..total_words)
-                    .map(|idx| {
-                        BinExt([
-                            mask_mats[i][0][idx],
-                            mask_mats[i][1][idx],
-                            mask_mats[i][2][idx],
-                            mask_mats[i][3][idx],
-                            mask_mats[i][4][idx],
-                        ])
-                    })
-                    .collect()
-            })
-            .collect();
-        let r_auth = AuthVec::authenticate_ext_rows(&net, &seat_r_ext, rngs);
+    let (mut work_auth, hiding_mask_sum, mut running_claim) = if let Some(ref masks) = seat_mask_states {
+        let seat_r_ext = masks.iter().map(|seat| {
+            let limbs = seat.each_ref().map(|st| st.data());
+            (0..total_words).map(|idx| BinExt(limbs.map(|limb| limb[idx]))).collect()
+        }).collect();
+        let r_auth = AuthVec::authenticate_ext_rows(&net, seat_r_ext, rngs);
         let m_sum = net.open_and_verify(&r_auth.dot_public(&m_pub), None, None)?;
         t.absorb_ext(b"cozod/mask_sum", &[m_sum]);
         let rho = t.challenge_ext();
-        let masked_work = AuthVec::xor_vecs(&mat_auth, &r_auth.scale_ext(rho));
+        let masked_work = r_auth.into_masked(&mat_auth, rho);
         (std::borrow::Cow::Owned(masked_work), Some(m_sum), t_pub ^ (rho * m_sum))
     } else {
         // Phase 3 still needs the original MACs. Borrow through round zero
@@ -2451,7 +2390,7 @@ fn prove_co_zoda_inner(
     let mut relation_sumcheck_rounds = Vec::with_capacity(total_vars);
     let mut z_star = Vec::with_capacity(total_vars);
     for _round in 0..total_vars {
-        let (c0_auth, c2_auth) = work_auth.sumcheck_round_c0_c2(&m_pub);
+        let (c0_auth, c2_auth) = work_auth.sumcheck_round_c0_c2(&net, &m_pub);
         let c0 = net.open_and_verify(&c0_auth, None, None)?;
         let c2 = net.open_and_verify(&c2_auth, None, None)?;
         let msg = [c0, c2];
@@ -2504,10 +2443,10 @@ fn prove_co_zoda_inner(
     t.absorb_ext(b"cozod/w_r_prime", &w_r_prime);
 
     let mask_partials: Option<[(Vec<BinExt>, Vec<BinExt>); 5]> =
-        if let Some(ref mask_mats) = seat_mask_mats {
+        if let Some(ref masks) = seat_mask_states {
             let mut limbs = Vec::with_capacity(5);
             for d in 0..5 {
-                let per_seat_d: Vec<Vec<GF2_64>> = (0..n).map(|i| mask_mats[i][d].clone()).collect();
+                let per_seat_d: Vec<_> = masks.iter().map(|seat| seat[d].data()).collect();
                 let md_auth = AuthVec::authenticate_gf64_rows(&net, &per_seat_d, rngs);
                 let (my_auth, mw_auth) = md_auth.tensor_partials(&g_z_row, &g_z_col);
                 let mut my = Vec::with_capacity(nr);
@@ -2560,6 +2499,7 @@ fn prove_co_zoda_inner(
         seat_siblings_z.push(sz);
     }
 
+    drop(seat_states);
     let hiding_mask_openings = match (seat_mask_states, mask_partials) {
         (Some(m_states), Some(m_parts)) => {
             let mut arr = Vec::with_capacity(5);
@@ -2661,7 +2601,7 @@ fn open_zoda_seat_siblings(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_split_zoda_tensor_opening(
-    plan: &TensorZodaPlan,
+    encoder: &TensorEncoder<'_>,
     n_parties: usize,
     seat_commitments: &[ZodaCommitment],
     g_z_row: &[BinExt],
@@ -2676,6 +2616,7 @@ fn verify_split_zoda_tensor_opening(
     seat_siblings_y: &[Vec<BinDigest>],
     seat_siblings_z: &[Vec<BinDigest>],
 ) -> Result<BinExt, CoSnarkError> {
+    let plan = encoder.plan;
     let nr = plan.rows();
     let nc = plan.cols();
     let hr = plan.row_vars + plan.log_inv_rate_r;
@@ -2711,7 +2652,7 @@ fn verify_split_zoda_tensor_opening(
         let mut z_rows_at_cols = Vec::with_capacity(row_indices.len());
         for (ri, (&r_idx, x_row)) in row_indices.iter().zip(sx_rows).enumerate() {
             x_leaves.push((r_idx, hash_leaf_gf64(TREE_ZODA_X, r_idx as u64, x_row)));
-            let z_row = lch_encode_gf64(x_row, plan.log_inv_rate_c);
+            let z_row = encoder.cols.encode(x_row);
             z_leaves.push((r_idx, hash_leaf_gf64(TREE_ZODA_Z, r_idx as u64, &z_row)));
             z_rows_at_cols.push(col_indices.iter().map(|&c_idx| z_row[c_idx]).collect::<Vec<_>>());
             for (dst, &src) in combined_x_rows[ri].iter_mut().zip(x_row) {
@@ -2731,7 +2672,7 @@ fn verify_split_zoda_tensor_opening(
         let mut y_leaves = Vec::with_capacity(col_indices.len());
         for (ci, (&c_idx, y_col)) in col_indices.iter().zip(sy_cols).enumerate() {
             y_leaves.push((c_idx, hash_leaf_gf64(TREE_ZODA_Y, c_idx as u64, y_col)));
-            let z_col = lch_encode_gf64(y_col, plan.log_inv_rate_r);
+            let z_col = encoder.rows.encode(y_col);
             for (ri, &r_idx) in row_indices.iter().enumerate() {
                 if z_col[r_idx] != z_rows_at_cols[ri][ci] {
                     return Err(ZodaError::IntersectionMismatch.into());
@@ -2748,13 +2689,13 @@ fn verify_split_zoda_tensor_opening(
         }
     }
 
-    let g_y_r = lch_encode_ext(y_r, plan.log_inv_rate_r);
+    let g_y_r = encoder.rows.encode_ext(y_r);
     for (&r_idx, x_row) in row_indices.iter().zip(&combined_x_rows) {
         if dot_gf64(g_z_col, x_row) != g_y_r[r_idx] {
             return Err(ZodaError::ColumnCodeConsistency.into());
         }
     }
-    let g_w_rp = lch_encode_ext(w_r_prime, plan.log_inv_rate_c);
+    let g_w_rp = encoder.cols.encode_ext(w_r_prime);
     for (&c_idx, y_col) in col_indices.iter().zip(&combined_y_cols) {
         if dot_gf64(g_z_row, y_col) != g_w_rp[c_idx] {
             return Err(ZodaError::RowCodeConsistency.into());
@@ -2855,8 +2796,9 @@ pub fn verify_co_zoda(
     let g_z_col = eq_table(z_col);
     let g_z_row = eq_table(z_row);
 
+    let encoder = TensorEncoder::new(plan)?;
     let x_at_z = verify_split_zoda_tensor_opening(
-        plan,
+        &encoder,
         n_parties,
         &com.seat_commitments,
         &g_z_row,
@@ -2887,7 +2829,7 @@ pub fn verify_co_zoda(
                     (0..n_parties).map(|s| mask_coms[s][d].clone()).collect();
                 let op = &mask_ops[d];
                 let rd_at_z = verify_split_zoda_tensor_opening(
-                    plan,
+                    &encoder,
                     n_parties,
                     &seat_coms_d,
                     &g_z_row,
@@ -3314,6 +3256,51 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_pairs_match_expanded_weights_on_every_plane() {
+        let mut rngs: Vec<_> = (1..=3).map(|i| SeatRng::from_fixed_seed_for_testing([i; 32])).collect();
+        let net = PairwiseMacNetwork::new(3, &mut rngs, vec![0, 1, 2]);
+        let mut rng = SeatRng::from_fixed_seed_for_testing([73; 32]);
+        let check = |a: AuthBinExt, b: AuthBinExt| {
+            assert_eq!(a.shares, b.shares);
+            assert_eq!(a.tags, b.tags);
+            assert_eq!(a.keys, b.keys);
+        };
+        let len = 1 << 16;
+        let shares = (0..3).map(|_| (0..len).map(|_| rng.next_ext()).collect()).collect();
+        let mut auth = AuthVec::authenticate_ext_rows(&net, shares, &mut rngs);
+        let mut w: Vec<_> = (0..len).map(|_| rng.next_ext()).collect();
+        while auth.len >= 2 {
+            let (c0, c2) = auth.sumcheck_round_c0_c2(&net, &w);
+            let mut lo = w.clone();
+            let mut diff = w.clone();
+            for (a, b) in lo.chunks_exact_mut(2).zip(diff.chunks_exact_mut(2)) {
+                a[1] = BinExt::ZERO;
+                let delta = b[0] ^ b[1];
+                b.fill(delta);
+            }
+            check(c0, auth.dot_public(&lo));
+            check(c2, auth.dot_public(&diff));
+            let r = rng.next_ext();
+            w = fold(&w, r);
+            auth = auth.fold_var0(r);
+        }
+
+        // Cross the mask scratch boundary and exercise the short final strip.
+        let shares = (0..3).map(|_| (0..513).map(|_| rng.next_ext()).collect()).collect();
+        let mask = AuthVec::authenticate_ext_rows(&net, shares, &mut rngs);
+        let words: Vec<Vec<_>> = (0..3).map(|_| (0..513).map(|_| rng.next_gf64()).collect()).collect();
+        let data = AuthVec::authenticate_gf64_rows(&net, &words, &mut rngs);
+        let rho = rng.next_ext();
+        let expected: Vec<_> = (0..513).map(|i| data.get(i).add(&mask.get(i).scale(rho))).collect();
+        let storage = mask.shares[0].as_ptr();
+        let masked = mask.into_masked(&data, rho);
+        assert_eq!(storage, masked.shares[0].as_ptr());
+        for (i, want) in expected.into_iter().enumerate() {
+            check(masked.get(i), want);
+        }
+    }
+
+    #[test]
     fn co_zoda_qrom128_2_3_5_party_invalid_abort_and_identifiable_abort() {
         // Test Qrom128 collaborative Tensor ZODA across 2-party, 3-party, and (4, 5) dishonest majority!
         let plan = TensorZodaPlan::new(4, 4, 2, 2, ZodaSecurityTarget::Qrom128).unwrap();
@@ -3566,7 +3553,7 @@ mod tests {
         let mut relation_sumcheck_rounds = Vec::with_capacity(total_vars);
         let mut z_star = Vec::with_capacity(total_vars);
         for _ in 0..total_vars {
-            let (c0_a, c2_a) = work_auth.sumcheck_round_c0_c2(&m_pub);
+            let (c0_a, c2_a) = work_auth.sumcheck_round_c0_c2(&net, &m_pub);
             let c0 = net.open_and_verify(&c0_a, None, None).unwrap();
             let c2 = net.open_and_verify(&c2_a, None, None).unwrap();
             let msg = [c0, c2];

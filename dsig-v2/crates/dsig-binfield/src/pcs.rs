@@ -863,7 +863,7 @@ impl Subspaces {
 
     /// Four 256-entry byte lookup tables for `twiddle(step, j)` (`j < 2^32`); the step's offset
     /// is in every entry of the first.
-    fn byte_luts(&self, step: usize) -> [[GF2_64; 256]; 4] {
+    pub(crate) fn byte_luts(&self, step: usize) -> [[GF2_64; 256]; 4] {
         let tw = &self.twiddle_basis[step];
         let mut lut = [[GF2_64::ZERO; 256]; 4];
         lut[0][0] = self.offsets[step];
@@ -948,7 +948,7 @@ pub(crate) fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) ->
 /// [`additive_fft`] with the layers' byte lookup tables given (`luts[s]` for the layer with half
 /// `2^(d - s - 1)`): the encoder of any domain whose layers' twiddles are affine in the index.
 /// Only the layers `s >= stop` run: with `stop > 0` the result is the transform before its last `stop` layers.
-fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]], stop: usize) -> Vec<GF2_64> {
+pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]], stop: usize) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
     assert_eq!(coeffs_rev.len(), 1 << m);
     assert!(d >= m && luts.len() >= m);

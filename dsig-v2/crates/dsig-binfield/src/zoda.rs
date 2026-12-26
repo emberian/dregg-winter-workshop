@@ -56,7 +56,7 @@ use crate::merkle::{
     BIN_DIGEST_BYTES, BinDigest, BinMerkleTree, bin_root_from_opening, hash_leaf_gf64,
     tree_of_gf64_fibers,
 };
-use crate::pcs::{Subspaces, additive_fft, bit_reversed};
+use crate::pcs::{Subspaces, additive_fft_luts, bit_reversed};
 use crate::poly::{eq_table, mobius_gf64};
 use crate::transcript::BinTranscript;
 
@@ -614,40 +614,52 @@ pub fn lch_encode_gf64(msg: &[GF2_64], log_inv_rate: usize) -> Vec<GF2_64> {
     let d = k + log_inv_rate;
     let mut coeffs = msg.to_vec();
     mobius_gf64(&mut coeffs);
-    let coeffs_rev = bit_reversed(&coeffs);
-    let subs = Subspaces::coset(d, k);
-    additive_fft(&coeffs_rev, d, &subs)
+    crate::pcs::additive_fft(&bit_reversed(&coeffs), d, &Subspaces::coset(d, k))
 }
 
-/// Encode `msg` using precomputed `Subspaces::coset(k + log_inv_rate, k)` (avoids rebuilding
-/// subspace tables across many rows/columns).
-fn lch_encode_gf64_with_subs(msg: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
-    let mut coeffs = msg.to_vec();
-    mobius_gf64(&mut coeffs);
-    let coeffs_rev = bit_reversed(&coeffs);
-    additive_fft(&coeffs_rev, d, subs)
-}
-
-/// Exact `GF(2^64)`-linear extension of [`lch_encode_gf64`] to `BinExt = GF(2^64)[Y]/(Y^5 + Y^2 + 1)`
-/// (encoded limb-by-limb across the 5 `GF2_64` coordinates).
+/// Exact linear extension of [`lch_encode_gf64`] across the five base-field limbs.
 pub fn lch_encode_ext(msg: &[BinExt], log_inv_rate: usize) -> Vec<BinExt> {
-    assert!(msg.len().is_power_of_two() && !msg.is_empty(), "message length must be a power of two");
-    let k = msg.len().trailing_zeros() as usize;
-    let d = k + log_inv_rate;
-    let m = 1usize << d;
-    let subs = Subspaces::coset(d, k);
-    let mut out = vec![BinExt::ZERO; m];
-    let mut limb_in = vec![GF2_64::ZERO; msg.len()];
-    for limb in 0..5 {
-        for (dst, src) in limb_in.iter_mut().zip(msg) {
-            *dst = src.0[limb];
-        }
-        let code = lch_encode_gf64_with_subs(&limb_in, d, &subs);
-        for (dst, &val) in out.iter_mut().zip(&code) {
-            dst.0[limb] = val;
-        }
+    assert!(msg.len().is_power_of_two(), "message length must be a power of two");
+    AxisEncoder::new(msg.len().trailing_zeros() as usize, log_inv_rate).encode_ext(msg)
+}
+
+/// Every line along an axis uses the same coset and the same byte tables.
+pub(crate) struct AxisEncoder {
+    d: usize,
+    luts: Vec<[[GF2_64; 256]; 4]>,
+}
+
+impl AxisEncoder {
+    fn new(k: usize, log_inv_rate: usize) -> Self {
+        let d = k + log_inv_rate;
+        let subs = Subspaces::coset(d, k);
+        Self { d, luts: (0..k).map(|s| subs.byte_luts(s)).collect() }
     }
-    out
+
+    fn transform(&self, coeffs: &mut [GF2_64]) -> Vec<GF2_64> {
+        assert_eq!(coeffs.len(), 1usize << self.luts.len());
+        mobius_gf64(coeffs);
+        additive_fft_luts(&bit_reversed(coeffs), self.d, &self.luts, 0)
+    }
+
+    pub(crate) fn encode(&self, msg: &[GF2_64]) -> Vec<GF2_64> {
+        self.transform(&mut msg.to_vec())
+    }
+
+    pub(crate) fn encode_ext(&self, msg: &[BinExt]) -> Vec<BinExt> {
+        let mut out = vec![BinExt::ZERO; 1usize << self.d];
+        let mut limb_in = vec![GF2_64::ZERO; msg.len()];
+        for limb in 0..5 {
+            for (dst, src) in limb_in.iter_mut().zip(msg) {
+                *dst = src.0[limb];
+            }
+            let code = self.transform(&mut limb_in);
+            for (dst, &val) in out.iter_mut().zip(&code) {
+                dst.0[limb] = val;
+            }
+        }
+        out
+    }
 }
 
 /// Exact `O(n log n)` inverse Lin–Chung–Han transform from the first `n = 2^k` evaluations on the
@@ -747,58 +759,75 @@ pub fn commit_zoda(
     plan: &TensorZodaPlan,
     data: &[GF2_64],
 ) -> Result<(ZodaCommitment, ZodaProverState), ZodaError> {
-    if *plan != plan.canonical()? {
-        return Err(ZodaError::Params);
-    }
-    let nr = plan.rows();
-    let nc = plan.cols();
-    if data.len() != nr * nc {
-        return Err(ZodaError::DataLength);
-    }
-    let mr = plan.encoded_rows();
-    let mc = plan.encoded_cols();
-    let dr = plan.row_vars + plan.log_inv_rate_r;
-    let dc = plan.col_vars + plan.log_inv_rate_c;
-    let subs_r = Subspaces::coset(dr, plan.row_vars);
-    let subs_c = Subspaces::coset(dc, plan.col_vars);
+    TensorEncoder::new(plan)?.commit(data.into())
+}
 
-    // 1. Column-encode `X_enc = G * X~` (`m_r x n_c`, row-major).
-    let encoded_cols: Vec<Vec<GF2_64>> = par::map_range(nc, 1, |c| {
-        let col: Vec<GF2_64> = (0..nr).map(|r| data[r * nc + c]).collect();
-        lch_encode_gf64_with_subs(&col, dr, &subs_r)
-    });
-    let mut x_enc = vec![GF2_64::ZERO; mr * nc];
-    for (c, col) in encoded_cols.iter().enumerate() {
-        for r in 0..mr {
-            x_enc[r * nc + c] = col[r];
+/// Transpose encoded lines into disjoint strips of complete destination rows.
+/// In each 64-row strip a source line contributes up to 64 contiguous words.
+fn transpose_lines(lines: Vec<Vec<GF2_64>>, height: usize) -> Vec<GF2_64> {
+    let width = lines.len();
+    par::fill_vec_aligned(height * width, GF2_64::ZERO, width, 16, |off, dst| {
+        for (tile, rows) in dst.chunks_mut(64 * width).enumerate() {
+            let first = off / width + tile * 64;
+            for (c, line) in lines.iter().enumerate() {
+                for (row, &x) in rows.chunks_exact_mut(width).zip(&line[first..]) {
+                    row[c] = x;
+                }
+            }
         }
-    }
-    drop(encoded_cols);
-    let tree_x = tree_of_gf64_fibers(TREE_ZODA_X, &x_enc, nc);
+    })
+}
 
-    // 2. Row-encode `Y_enc = X~ * G'^T` (`n_r x m_c`, stored column-major `m_c x n_r`).
-    let encoded_rows: Vec<Vec<GF2_64>> = par::map_range(nr, 1, |r| {
-        lch_encode_gf64_with_subs(&data[r * nc..(r + 1) * nc], dc, &subs_c)
-    });
-    let mut y_enc_cols = vec![GF2_64::ZERO; mc * nr];
-    for (r, row) in encoded_rows.iter().enumerate() {
-        for c in 0..mc {
-            y_enc_cols[c * nr + r] = row[c];
+pub(crate) struct TensorEncoder<'a> {
+    pub(crate) plan: &'a TensorZodaPlan,
+    pub(crate) rows: AxisEncoder,
+    pub(crate) cols: AxisEncoder,
+}
+
+impl<'a> TensorEncoder<'a> {
+    pub(crate) fn new(plan: &'a TensorZodaPlan) -> Result<Self, ZodaError> {
+        if *plan != plan.canonical()? {
+            return Err(ZodaError::Params);
         }
+        Ok(Self {
+            plan,
+            rows: AxisEncoder::new(plan.row_vars, plan.log_inv_rate_r),
+            cols: AxisEncoder::new(plan.col_vars, plan.log_inv_rate_c),
+        })
     }
-    drop(encoded_rows);
-    let tree_y = tree_of_gf64_fibers(TREE_ZODA_Y, &y_enc_cols, nr);
 
-    // 3. Full 2D tensor codeword `Z = X_enc * G'^T = G * X~ * G'^T` (`m_r x m_c`, row-major).
-    //    Compute leaf digests of `tree_z` row-by-row in parallel without retaining all `m_r * m_c`
-    //    symbols in RAM after building `tree_z`!
-    let z_leaves: Vec<BinDigest> = par::map_range(mr, 1, |r| {
-        let z_row = lch_encode_gf64_with_subs(&x_enc[r * nc..(r + 1) * nc], dc, &subs_c);
-        hash_leaf_gf64(TREE_ZODA_Z, r as u64, &z_row)
-    });
-    let tree_z = BinMerkleTree::new(TREE_ZODA_Z, z_leaves);
+    pub(crate) fn commit(
+        &self,
+        data: std::borrow::Cow<'_, [GF2_64]>,
+    ) -> Result<(ZodaCommitment, ZodaProverState), ZodaError> {
+        let plan = self.plan;
+        let (nr, nc) = (plan.rows(), plan.cols());
+        if data.len() != nr * nc {
+            return Err(ZodaError::DataLength);
+        }
+        let (mr, mc) = (plan.encoded_rows(), plan.encoded_cols());
 
-    ZodaProverState::from_parts(plan, data.to_vec(), x_enc, y_enc_cols, tree_x, tree_y, tree_z)
+        // X = G * data, committed by row.
+        let columns = par::map_range(nc, 1, |c| {
+            let mut col: Vec<_> = data.chunks_exact(nc).map(|row| row[c]).collect();
+            self.rows.transform(&mut col)
+        });
+        let x_enc = transpose_lines(columns, mr);
+        let tree_x = tree_of_gf64_fibers(TREE_ZODA_X, &x_enc, nc);
+
+        // Y = data * G'^T, committed by column.
+        let rows = par::map_range(nr, 1, |r| self.cols.encode(&data[r * nc..(r + 1) * nc]));
+        let y_enc_cols = transpose_lines(rows, mc);
+        let tree_y = tree_of_gf64_fibers(TREE_ZODA_Y, &y_enc_cols, nr);
+
+        // Z = X * G'^T. Hash each row immediately without retaining the tensor.
+        let leaves = par::map_range(mr, 1, |r| {
+            let z_row = self.cols.encode(&x_enc[r * nc..(r + 1) * nc]);
+            hash_leaf_gf64(TREE_ZODA_Z, r as u64, &z_row)
+        });
+        let tree_z = BinMerkleTree::new(TREE_ZODA_Z, leaves);
+        ZodaProverState::from_parts(plan, data.into_owned(), x_enc, y_enc_cols, tree_x, tree_y, tree_z)
+    }
 }
 
 fn absorb_zoda_header(plan: &TensorZodaPlan, com: &ZodaCommitment, t: &mut BinTranscript) {
@@ -905,12 +934,13 @@ fn prove_zoda_at_point_inner(
     let y_r: Vec<BinExt> = par::map_range(nr, 16, |r| {
         dot_gf64(&g_r, &state.data[r * nc..(r + 1) * nc])
     });
-    let w_r_prime: Vec<BinExt> = par::map_range(nc, 16, |c| {
-        let mut acc = BinExt::ZERO;
-        for r in 0..nr {
-            acc ^= g_r_prime[r].mul_gf64(state.data[r * nc + c]);
+    let w_r_prime = par::fill_vec(nc, BinExt::ZERO, 32, |off, cols| {
+        for (tile, strip) in cols.chunks_mut(256).enumerate() {
+            let start = off + tile * 256;
+            for (row, &weight) in state.data.chunks_exact(nc).zip(&g_r_prime) {
+                crate::ext::mul_gf64_add_slice(weight, &row[start..start + strip.len()], strip);
+            }
         }
-        acc
     });
     let mle_eval = dot(&g_r_prime, &y_r);
     debug_assert_eq!(mle_eval, dot(&w_r_prime, &g_r), "Accidental Computer bilinear identity");
@@ -1014,14 +1044,13 @@ fn verify_zoda_at_point_inner(
 
     // 1. Check Merkle openings of `X_{enc, S}` against `rt_x`, re-encode each row via `G'`, and
     //    check Merkle openings of `Z_S = X_{enc, S} * G'^T` against `rt_z`.
-    let subs_c = Subspaces::coset(hc, plan.col_vars);
-    let subs_r = Subspaces::coset(hr, plan.row_vars);
+    let encoder = TensorEncoder::new(plan)?;
     let mut x_leaves = Vec::with_capacity(row_indices.len());
     let mut z_leaves = Vec::with_capacity(row_indices.len());
     let mut z_rows_at_cols = Vec::with_capacity(row_indices.len());
     for (&r_idx, x_row) in row_indices.iter().zip(&proof.x_rows) {
         x_leaves.push((r_idx, hash_leaf_gf64(TREE_ZODA_X, r_idx as u64, x_row)));
-        let z_row = lch_encode_gf64_with_subs(x_row, hc, &subs_c);
+        let z_row = encoder.cols.encode(x_row);
         z_leaves.push((r_idx, hash_leaf_gf64(TREE_ZODA_Z, r_idx as u64, &z_row)));
         let sub: Vec<GF2_64> = col_indices.iter().map(|&c_idx| z_row[c_idx]).collect();
         z_rows_at_cols.push(sub);
@@ -1038,7 +1067,7 @@ fn verify_zoda_at_point_inner(
     let mut y_leaves = Vec::with_capacity(col_indices.len());
     for (ci, (&c_idx, y_col)) in col_indices.iter().zip(&proof.y_cols).enumerate() {
         y_leaves.push((c_idx, hash_leaf_gf64(TREE_ZODA_Y, c_idx as u64, y_col)));
-        let z_col = lch_encode_gf64_with_subs(y_col, hr, &subs_r);
+        let z_col = encoder.rows.encode(y_col);
         for (ri, &r_idx) in row_indices.iter().enumerate() {
             if z_col[r_idx] != z_rows_at_cols[ri][ci] {
                 return Err(ZodaError::IntersectionMismatch);
@@ -1051,7 +1080,7 @@ fn verify_zoda_at_point_inner(
 
     // 3. Column-code consistency: `X_{enc, S} * g_r == (G * y_r)_S`.
     let g_r = eq_table(r_col);
-    let g_y_r = lch_encode_ext(&proof.y_r, plan.log_inv_rate_r);
+    let g_y_r = encoder.rows.encode_ext(&proof.y_r);
     for (&r_idx, x_row) in row_indices.iter().zip(&proof.x_rows) {
         if dot_gf64(&g_r, x_row) != g_y_r[r_idx] {
             return Err(ZodaError::ColumnCodeConsistency);
@@ -1060,7 +1089,7 @@ fn verify_zoda_at_point_inner(
 
     // 4. Row-code consistency: `(Y_{enc, S'})^T * g'_{r'} == (G' * w_{r'})_{S'}`.
     let g_r_prime = eq_table(r_row);
-    let g_w_rp = lch_encode_ext(&proof.w_r_prime, plan.log_inv_rate_c);
+    let g_w_rp = encoder.cols.encode_ext(&proof.w_r_prime);
     for (&c_idx, y_col) in col_indices.iter().zip(&proof.y_cols) {
         if dot_gf64(&g_r_prime, y_col) != g_w_rp[c_idx] {
             return Err(ZodaError::RowCodeConsistency);
@@ -1157,6 +1186,46 @@ mod tests {
             // Non-contiguous stride/suffix erasure subset.
             let odd_shares: Vec<(usize, GF2_64)> = (0..n).map(|i| (3 * i + 1, code[3 * i + 1])).collect();
             assert_eq!(lch_erasure_decode(msg_log, r, &odd_shares).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn tiled_rectangles_match_independent_line_encodings() {
+        let mut rng = SplitMix64::new(0x20DA_0A11);
+        for (r, c) in [(4, 7), (7, 4)] {
+            let plan = TensorZodaPlan::new(r, c, 1, 2, ZodaSecurityTarget::Das80).unwrap();
+            let (nr, nc) = (plan.rows(), plan.cols());
+            let data: Vec<_> = (0..nr * nc).map(|_| GF2_64(rng.next_u64())).collect();
+            let (com, st) = commit_zoda(&plan, &data).unwrap();
+            let mut x = vec![GF2_64::ZERO; plan.encoded_rows() * nc];
+            let mut y = vec![GF2_64::ZERO; plan.encoded_cols() * nr];
+            for j in 0..nc {
+                let col: Vec<_> = data.chunks_exact(nc).map(|row| row[j]).collect();
+                for (i, v) in lch_encode_gf64(&col, 1).into_iter().enumerate() {
+                    x[i * nc + j] = v;
+                }
+            }
+            for (i, row) in data.chunks_exact(nc).enumerate() {
+                for (j, v) in lch_encode_gf64(row, 2).into_iter().enumerate() {
+                    y[j * nr + i] = v;
+                }
+            }
+            let leaves = x.chunks_exact(nc).enumerate().map(|(i, row)| {
+                hash_leaf_gf64(TREE_ZODA_Z, i as u64, &lch_encode_gf64(row, 2))
+            }).collect();
+            assert_eq!(st.x_enc, x);
+            assert_eq!(st.y_enc_cols, y);
+            assert_eq!(com.rt_x, tree_of_gf64_fibers(TREE_ZODA_X, &x, nc).root());
+            assert_eq!(com.rt_y, tree_of_gf64_fibers(TREE_ZODA_Y, &y, nr).root());
+            assert_eq!(com.rt_z, BinMerkleTree::new(TREE_ZODA_Z, leaves).root());
+            let row: Vec<_> = (0..r).map(|_| rand_ext(&mut rng)).collect();
+            let col: Vec<_> = (0..c).map(|_| rand_ext(&mut rng)).collect();
+            let (proof, _) = open_zoda_mle(&st, &row, &col, &mut BinTranscript::new(b"rectangle")).unwrap();
+            let weights = eq_table(&row);
+            for j in 0..nc {
+                let column: Vec<_> = data.chunks_exact(nc).map(|line| line[j]).collect();
+                assert_eq!(proof.w_r_prime[j], dot_gf64(&weights, &column));
+            }
         }
     }
 
