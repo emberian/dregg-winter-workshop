@@ -37,6 +37,7 @@ structure NamedInvoice where
   nameKey : Digest50
   principalPin : Bytes32
   minRecordSeq : Nat
+  addressDigest : Bytes32
   srcChainId : Nat
   token : Bytes20
   amount : Nat -- wei
@@ -64,16 +65,43 @@ structure Reviewed (verify : Bytes32 → NamedInvoice → Bytes → Prop)
   signature : ∃ sig, verify x.principalPin x sig
   required : x.memoDigest ≠ Vector.replicate 32 0
 
-/-- Fields consumed by discovery. The node assigns the leaf index itself. -/
-structure Record where
-  cm : Bytes32
-  kem : Vector UInt8 1584
-  body : Vector UInt8 40
-  sealed : Option Bytes
+/-- The authenticated checkpoint supplies the directory payment endpoint.
+The billing signer is pinned separately, even for a global handle. -/
+structure DirectoryEntry where
+  recordSeq : Nat
+  addressDigest : Bytes32
+  owner : Bytes32
+  leaseEra : Nat
 
-/-- The exact preimage of evm_onboarding::memo_digest for a diversified payment. -/
-def Record.preimage (r : Record) : Bytes :=
-  "DRGXC/MEMO/v1".toUTF8.data.toList ++ (be 4 1584 ++ (r.kem.toList ++ r.body.toList))
+structure DirectoryReview (verify : Bytes32 → NamedInvoice → Bytes → Prop)
+    (checkpoint : Digest50 → Option DirectoryEntry) (key : Digest50)
+    (pin owner : Bytes32) (floor era : Nat) (id : Bytes32)
+    (x : NamedInvoice) (entry : DirectoryEntry) : Prop where
+  reviewed : Reviewed verify key pin floor id x
+  found : checkpoint key = some entry
+  owns : entry.owner = owner
+  live : era < entry.leaseEra
+  fresh : x.minRecordSeq ≤ entry.recordSeq
+  recipient : entry.addressDigest = x.addressDigest
+
+section
+variable {verify : Bytes32 → NamedInvoice → Bytes → Prop} {checkpoint : Digest50 → Option DirectoryEntry}
+  {key : Digest50} {pin owner id : Bytes32} {floor era : Nat} {x : NamedInvoice} {entry : DirectoryEntry}
+
+theorem directory_payment_current
+    (ok : DirectoryReview verify checkpoint key pin owner floor era id x entry) :
+    checkpoint x.nameKey = some entry ∧ floor ≤ entry.recordSeq ∧ x.addressDigest = entry.addressDigest :=
+  ⟨ok.reviewed.name.symm ▸ ok.found, Nat.le_trans ok.reviewed.current ok.fresh, ok.recipient.symm⟩
+
+/-- Once the payer advances the floor at rotation, even an authentic older
+bill cannot authorize a payment using the pre-rotation directory entry. -/
+theorem pre_rotation_record_refused (old : entry.recordSeq < floor) :
+    ¬ DirectoryReview verify checkpoint key pin owner floor era id x entry :=
+  fun ok => Nat.not_le_of_gt old (directory_payment_current ok).2.1
+end
+
+/-- The same discovery record that the ledger stores. -/
+abbrev Record := DiscoveryRecord
 
 /-- The initial state committed by the box address, including the memo. -/
 structure BoxState where
@@ -87,7 +115,7 @@ def NamedInvoice.state (x : NamedInvoice) : BoxState :=
   ⟨x.notes, x.noteCm, x.lamports, x.fee, x.memoDigest⟩
 
 def NamedInvoice.box (x : NamedInvoice) : ShieldedIntentOnboarding.Box :=
-  ⟨x.noteCm.toList, x.lamports, x.fee⟩
+  ⟨x.noteCm.toList, x.lamports, x.fee, x.memoDigest⟩
 
 def Matches (b : BoxState) (r : Record) : Prop :=
   r.cm = b.note ∧ r.sealed = none ∧ keccakNat r.preimage = Bytes.toNat b.memo.toList
@@ -113,7 +141,7 @@ theorem same_record {b : BoxState} {r s : Record} (hr : Matches b r) (hs : Match
     r = s ∨ Clash [r.preimage] [s.preimage] := by
   refine (same_or List.mem_cons_self List.mem_cons_self (hr.2.2.trans hs.2.2.symm)).imp_left ?_
   intro h
-  unfold Record.preimage at h
+  unfold DiscoveryRecord.preimage at h
   obtain ⟨-, h⟩ := List.append_inj h rfl
   obtain ⟨-, h⟩ := List.append_inj h rfl
   obtain ⟨k, m⟩ := List.append_inj h (by simp)
@@ -125,27 +153,40 @@ theorem same_record {b : BoxState} {r s : Record} (hr : Matches b r) (hs : Match
   simp only at kc mc cm se
   rw [kc, mc, cm, se]
 
+/-- Every successful landing from a named box publishes the matching
+frame at the index of the new note. This includes unsolicited relays. -/
+theorem landing_publishes_record
+    {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {x : NamedInvoice}
+    {S T : Boxed} {wanted : Record} (required : x.memoDigest ≠ Vector.replicate 32 0)
+    (original : Matches x.state wanted) (step : Lands Q d scope x.box 0 1 S T) :
+    ∃ r, T.published = S.published ++ [(S.notes.made.length, r)] ∧ Matches x.state r ∧
+      (r = wanted ∨ Clash [r.preimage] [wanted.preimage]) := by
+  cases step with
+  | land _ _ _ _ _ _ _ _ _ _ sent publication =>
+    rcases publication with z | ⟨r, rfl, cm, ordinary, digest⟩
+    · exact absurd z.1 required
+    have matchesRecord : Matches x.state r :=
+      ⟨Dreggference.Tactics.vector_eq_of_toList_eq cm, ordinary, digest⟩
+    exact ⟨r, rfl, matchesRecord, same_record matchesRecord original⟩
+
 /-- A replacement presented for this payment must itself have been issued for the
 pinned principal and payment id. Even an unsigned relayer spending the funded address
 must publish the exact regular record, up to a box address or memo hash collision. -/
 theorem named_invoice_prevents_recipient_and_memo_substitution
     {verify : Bytes32 → NamedInvoice → Bytes → Prop} {issued : Bytes32 → NamedInvoice → Prop}
-    {key : Digest50} {pin id : Bytes32} {floor : Nat} {bill shown : NamedInvoice}
+    {key : Digest50} {pin id : Bytes32} {floor : Nat} {shown : NamedInvoice}
     (review : Reviewed verify key pin floor id shown)
     (authentic : ∀ sig, verify pin shown sig → issued pin shown)
-    (unique : ∀ x, issued pin x → x.nameKey = key → x.nullifier = id → x = bill)
     {home : BoxState → Book.Dg} {b : BoxState} (funded : home b = home shown.state)
     {cm : Bytes32} {wanted : Record} {sent : Option Record}
-    (original : Matches bill.state wanted) (land : LandNote b cm sent) :
-    shown = bill ∧ ((cm = bill.noteCm ∧ sent = some wanted) ∨
-      (b ≠ bill.state ∧ home b = home bill.state) ∨
+    (original : Matches shown.state wanted) (land : LandNote b cm sent) :
+    issued pin shown ∧ ((cm = shown.noteCm ∧ sent = some wanted) ∨
+      (b ≠ shown.state ∧ home b = home shown.state) ∨
       ∃ r, sent = some r ∧ Clash [r.preimage] [wanted.preimage]) := by
   obtain ⟨sig, ok⟩ := review.signature
   rw [review.signer] at ok
-  have eq := unique shown (authentic sig ok) review.name review.payment
-  subst shown
-  refine ⟨rfl, ?_⟩
-  by_cases e : b = bill.state
+  refine ⟨authentic sig ok, ?_⟩
+  by_cases e : b = shown.state
   · subst b
     rcases land.2 with z | ⟨r, hr, valid⟩
     · exact absurd z.1 review.required
@@ -233,7 +274,7 @@ theorem named_crosschain_fill_atomic_or_refund
           (j, x.deposit home) ∈ v.made ∧ v.v.deposits[j]? = some (x.back, x.lamports + x.fee) ∧
           LandNote x.state x.noteCm (some r) ∧ ¬ LandNote x.state x.noteCm none ∧
           ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → x.lamports + x.fee ≤ S.has →
-            ∃ L, Lands Q d scope x.box 0 1 S ⟨S.has - (x.lamports + x.fee), L⟩ ∧
+            ∃ L, Lands Q d scope x.box 0 1 S ⟨S.has - (x.lamports + x.fee), L, S.publish (some r)⟩ ∧
               L.made[S.notes.made.length]? = some n ∧ cmBytes n = x.noteCm.toList ∧
               S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors) ∨
         ∃ t, Ran ctx false w1 w' (Bytes.toNat x.payer.toList) x.amount [] [] ∧ (k, .expired t) ∈ v.records ∧
@@ -243,6 +284,7 @@ theorem named_crosschain_fill_atomic_or_refund
     simp only [NamedInvoice.deposit, BitVec.toNat_ofNat, Nat.mod_eq_of_lt plan.fits]
   have h := keyless_box_onboarding (b := x.box) (d := d) (scope := scope)
     o was dep hG new hist means tm op desk plan.invoice hashed plan.note takes shaped asked native named worth
+    (sent := some r) (.inr ⟨r, rfl, congrArg Vector.toList record.1, record.2⟩)
   rw [takes, plan.wei, plan.from_, ← plan.note] at h
   refine h.imp_right (Or.imp_right ?_)
   rintro ⟨w1, k, closed, order, ⟨p, t, j, paid, py, mem, made, dp, lands⟩ | back⟩
@@ -251,6 +293,7 @@ theorem named_crosschain_fill_atomic_or_refund
       (tooth_unbound_landnote_record_strips_recipient_discovery x.state review.required).2, lands⟩⟩
   · exact ⟨w1, k, closed, order, .inr back⟩
 
+#assert_std_axioms directory_payment_current pre_rotation_record_refused landing_publishes_record
 #assert_std_axioms tooth_unbound_landnote_record_strips_recipient_discovery same_record compiled_order_binds_box
   named_invoice_prevents_recipient_and_memo_substitution named_crosschain_fill_atomic_or_refund
 

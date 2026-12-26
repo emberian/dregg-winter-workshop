@@ -730,25 +730,50 @@ theorem one_step_direct_note_onboarding_atomic {pg : WhirOrderGate.Params} {pe :
 
 /-! ## By a box: anybody lands the note -/
 
+/-- Fields consumed by discovery. The node assigns the leaf index itself. -/
+structure DiscoveryRecord where
+  cm : Vector UInt8 32
+  kem : Vector UInt8 1584
+  body : Vector UInt8 40
+  sealed : Option Bytes
+
+/-- The exact preimage of evm_onboarding::memo_digest for a diversified payment. -/
+def DiscoveryRecord.preimage (r : DiscoveryRecord) : Bytes :=
+  "DRGXC/MEMO/v1".toUTF8.data.toList ++ (be 4 1584 ++ (r.kem.toList ++ r.body.toList))
+
 /-- An account without a key: the commitment of its note, the note's lamports, and the fee of landing it (`NoteBox`). -/
 structure Box where
   note : Bytes
   lamports : Nat
   fee : Nat
+  memoDigest : Vector UInt8 32
+
+/-- Zero keeps the old optional memo convention. A bound memo requires the
+regular discovery frame, including its commitment and exact digest. -/
+def Box.accepts (b : Box) (sent : Option DiscoveryRecord) : Prop :=
+  (b.memoDigest = Vector.replicate 32 0 ∧ ∀ a, sent = some a → a.cm.toList = b.note) ∨
+    ∃ r, sent = some r ∧ r.cm.toList = b.note ∧ r.sealed = none ∧
+      keccakNat r.preimage = Bytes.toNat b.memoDigest.toList
 
 /-- What the box has, and the notes of the ledger. -/
 structure Boxed where
   has : Nat
   notes : Notes
+  published : List (Nat × DiscoveryRecord)
+
+/-- Assign the new leaf's index at the same step that makes the note. -/
+def Boxed.publish (S : Boxed) (sent : Option DiscoveryRecord) : List (Nat × DiscoveryRecord) :=
+  S.published ++ sent.toList.map (fun r => (S.notes.made.length, r))
 
 /-- One instruction, with the lamports that come into the box by it and whether it lands a note. The box pays for its own note or not at all, and nobody is asked. -/
 inductive Lands (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
-  | comes (S : Boxed) (n : Nat) : Lands Q d scope b n 0 S ⟨S.has + n, S.notes⟩
+  | comes (S : Boxed) (n : Nat) : Lands Q d scope b n 0 S ⟨S.has + n, S.notes, S.published⟩
   | land (S : Boxed) (n : Note) (L : Notes) (shaped : n.Shaped) (hashed : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64)
-      (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) (made : S.notes.act (shieldOf d scope n) = some L) :
-      Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L⟩
+      (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) (made : S.notes.act (shieldOf d scope n) = some L)
+      (sent : Option DiscoveryRecord) (publication : b.accepts sent) :
+      Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩
   /-- Everything else that is done with notes. -/
-  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : S.notes.act t = some L) : Lands Q d scope b 0 0 S ⟨S.has, L⟩
+  | rest (S : Boxed) (t : Act d scope) (L : Notes) (did : S.notes.act t = some L) : Lands Q d scope b 0 0 S ⟨S.has, L, S.published⟩
 
 /-- Instructions, with all that came and how often a note was landed. -/
 inductive Landed (Q : Asked) (d : Nat) (scope : List PanZk.Pool.NoteLedger.Word) (b : Box) : Nat → Nat → Boxed → Boxed → Prop where
@@ -775,7 +800,7 @@ theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k
     cases m with
     | comes _ x => exact ⟨by simp only [Nat.add_zero]; omega, places, len, apart, there⟩
     | rest _ t L did => exact ⟨by simpa using sum, places, len, apart, stays (act_made did).1⟩
-    | land _ m L _ _ native named worth enough made =>
+    | land _ m L _ _ native named worth enough made _ _ =>
       have e : L.made = B.notes.made ++ [m] := (act_made made).1
       refine ⟨by simp only [Nat.add_mul, Nat.one_mul, Nat.add_zero]; omega, B.notes.made.length :: places, by simp [len],
         List.nodup_cons.2 ⟨fun hj => ?_, apart⟩, fun j hj => ?_⟩
@@ -787,11 +812,12 @@ theorem box_only_into_note {n k : Nat} {A S : Boxed} (h : Landed Q d scope b n k
 
 /-- **Whoever has the opening lands the note** once the box has what it takes: it is in the tree, unspent, under a root that is kept. -/
 theorem box_lands {S : Boxed} (g : PanZk.Pool.NoteLedger.Good Q d scope S.notes) {n : Note} (shaped : n.Shaped) (hashed : Q note5Tag n.block)
-    (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has) :
-    ∃ L, Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L⟩ ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧ L.made[S.notes.made.length]? = some n ∧
+    (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note) (worth : n.amount.toNat = b.lamports) (enough : b.lamports + b.fee ≤ S.has)
+    {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
+    ∃ L, Lands Q d scope b 0 1 S ⟨S.has - (b.lamports + b.fee), L, S.publish sent⟩ ∧ PanZk.Pool.NoteLedger.Good Q d scope L ∧ L.made[S.notes.made.length]? = some n ∧
       S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors :=
   let ⟨_, L, did, good, there, unspent, root, _⟩ := note_lands g shaped hashed
-  ⟨L, .land S n L shaped hashed native named worth enough did, good, there, unspent, root⟩
+  ⟨L, .land S n L shaped hashed native named worth enough did sent publication, good, there, unspent, root⟩
 end
 
 /-- **The ether is paid once, and either for a deposit that can only become the maker's note, or back to the maker.** As
@@ -807,12 +833,12 @@ theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Par
     (names : Book.Names H (asks (cdRange ctx 18 376)) i) (hashed : Book.ChainIn H q Book.Dg.zero i.blocks)
     {Q : Asked} {d : Nat} {scope : List PanZk.Pool.NoteLedger.Word} {b : Box} (mine : b.note = noteOf ctx) (takes : i.amount.toNat = b.lamports + b.fee)
     {n : Note} (shaped : n.Shaped) (asked : Q note5Tag n.block) (native : n.asset = List.replicate 4 0#64) (named : cmBytes n = b.note)
-    (worth : n.amount.toNat = b.lamports) :
+    (worth : n.amount.toNat = b.lamports) {sent : Option DiscoveryRecord} (publication : b.accepts sent) :
     Broke pe bank said log ctx ∨ Book.Broken H q ∨ ∃ (w1 : World) (k : Book.Dg), slot ctx w1 (orderId ctx) = 2 ∧ Bytes.toNat (raw k) = orderId ctx ∧
       ((∃ p t j, Ran ctx false w1 w' (payee ctx) (amount ctx) [] [] ∧ payee ctx = Bytes.toNat ((raw p).take 20) ∧ (k, .filled p t j) ∈ v.records ∧
           (j, i) ∈ v.made ∧ v.v.deposits[j]? = some (i.back, i.amount.toNat) ∧
           ∀ S : Boxed, PanZk.Pool.NoteLedger.Good Q d scope S.notes → i.amount.toNat ≤ S.has →
-            ∃ L, Lands Q d scope b 0 1 S ⟨S.has - i.amount.toNat, L⟩ ∧ L.made[S.notes.made.length]? = some n ∧ cmBytes n = noteOf ctx ∧
+            ∃ L, Lands Q d scope b 0 1 S ⟨S.has - i.amount.toNat, L, S.publish sent⟩ ∧ L.made[S.notes.made.length]? = some n ∧ cmBytes n = noteOf ctx ∧
               S.notes.made.length ∉ L.used ∧ PanZk.Pool.Pool5Spend.pool5Root d (leavesOf L.made) ∈ L.anchors) ∨
         ∃ t, Ran ctx false w1 w' (maker ctx) (amount ctx) [] [] ∧ (k, .expired t) ∈ v.records ∧
           ∀ v', Book.Then H q N vault here (fun k => asks (said k)) (Book.program H) v v' → ∀ p t' j, (k, .filled p t' j) ∉ v'.records) := by
@@ -820,7 +846,7 @@ theorem keyless_box_onboarding {pg : WhirOrderGate.Params} {pe : OrderEscrow.Par
   rintro ⟨w1, k, closed, id, ⟨p, t, j, paid, py, mem, made, dp⟩ | back⟩
   · refine ⟨w1, k, closed, id, .inl ⟨p, t, j, paid, py, mem, made, dp, fun S g enough => ?_⟩⟩
     rw [takes] at enough ⊢
-    obtain ⟨L, did, _, there, unspent, root⟩ := box_lands g shaped asked native named worth enough
+    obtain ⟨L, did, _, there, unspent, root⟩ := box_lands g shaped asked native named worth enough publication
     exact ⟨L, did, there, named.trans mine, unspent, root⟩
   · exact ⟨w1, k, closed, id, .inr back⟩
 end
