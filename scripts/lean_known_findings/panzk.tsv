@@ -157,7 +157,6 @@ premise never established	PanZk.ZkLean.ReflectiveTacticBooks.ReceiptFor	run: the
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.TacticProblem.WF	size: decidable bounds the encoding represents exactly
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.monLaneValid	size: each 16-bit exponent lane below 2^15
 premise never established	PanZk.ZkLean.SemVmBook.CollisionAmong	trust: located collision among the blocks the run queried
-premise never established	PanZk.ZkLean.SemVmBook.RankedTableOk	to prove: per rule, from each rule's local soundness; rank order is checked
 premise never established	PanZk.ZkLean.SemVmBook.SpongeInjOn	trust: the sponge is injective on the run's finite query set
 premise never established	PanZk.ZkLean.SemVmBook.StrictlySorted128	run: strict 128-bit sortedness, checked by the book
 premise never established	PanZk.ZkLean.SemVmBookSound.CiteCommon	run: what the citation rows read through R_2/R_12 calls
@@ -165,7 +164,6 @@ premise never established	PanZk.ZkLean.SemVmBookSound.ENode	run: the expression 
 premise never established	PanZk.ZkLean.SemVmBookSound.EnvBody.Fits	size: arity below 256 and committed numbers fit words
 premise never established	PanZk.ZkLean.SemVmBookSound.EnvLeaf	run: R_2 opened the environment root at the leaf's hash
 premise never established	PanZk.ZkLean.SemVmBookSound.EnvTableSorted	run: env table sorted with sentinels and certified entries, as the book checks
-premise never established	PanZk.ZkLean.SemVmBookSound.FactInv	to prove: holds of every derived record by the rank induction (ZkLeanFacts.lean:423)
 premise never established	PanZk.ZkLean.SemVmBookSound.InstCodomain	run: the codomain instantiation the row's premise fact gives
 premise never established	PanZk.ZkLean.SemVmBookSound.IsOp	run: decidable class, op and cutoff of a fact record
 premise never established	PanZk.ZkLean.SemVmBookSound.LvlsHashed	run: the level list's hash, its blocks queried, levels bounded
