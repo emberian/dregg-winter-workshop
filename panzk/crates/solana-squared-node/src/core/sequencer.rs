@@ -2255,8 +2255,11 @@ impl Sequencer {
         let block = m.making.block(&c.env.instance, &self.key, proof);
         let (root, taken) = (block.header.root(), k.consider(&block, c.l1_slot));
         if !k.has(&root) {
-            // The chain went on from another block that was locked meanwhile. What waits for this one goes into the next.
-            self.turn.as_mut().expect("a turn").mine = m.body.map(|b| (seq, b.blind.root(), m.waiting));
+            // The chain went on from another block that was locked meanwhile. What waits for this one goes into the next. An empty one has nobody, and those who wait for the block before it, which may be
+            // locked and not open yet, wait on.
+            if let Some(b) = m.body {
+                self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), m.waiting));
+            }
             let late = c.chain.as_ref().is_some_and(|k| seq < k.floor());
             let mut out = self.follow(c, wal)?;
             out.extend(taken.err().filter(|_| !late).map(|e| alert("producer", format!("its own block is not taken: {e}"))));
