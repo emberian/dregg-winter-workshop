@@ -125,6 +125,52 @@ structure Whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (
     | some a => S 3 a
     | none => 0#64
 
+/-- A program of constants accepts a stream that has them. -/
+theorem word_accepts (S : Streams) (header : Nat) (l : List (Nat × Nat)) (b : VSt bin192)
+    (h : ((l.map fun p => (.word 0 (header + p.1) (BitVec.ofNat 64 p.2) : VOp bin192)).foldl (vstep S) b).ok = true) :
+    b.ok = true ∧ ∀ p ∈ l, S 0 (header + p.1) = BitVec.ofNat 64 p.2 := by
+  induction l generalizing b with
+  | nil => exact ⟨h, fun p hp => by cases hp⟩
+  | cons q l ih =>
+    obtain ⟨h1, h2⟩ := ih _ h
+    have h3 : b.ok = true ∧ S 0 (header + q.1) = BitVec.ofNat 64 q.2 := by simpa [vstep] using h1
+    exact ⟨h3.1, fun p hp => by
+      rcases List.mem_cons.1 hp with rfl | hp
+      · exact h3.2
+      · exact h2 p hp⟩
+
+/-- **What a last proof of chosen public words says of the binary proof's statement**: the words that are shown are the public ones, each at its
+place, and those that are held are their constants. -/
+theorem Whole.shown {progs : List (List (VOp bin192))} {C : Circuit} {H : Hashing} {stmt : List Nat} {S : Streams} (sh : Shown)
+    (h : Whole progs C H stmt S) (hp : sh.prog C.header ∈ progs) (hC : C.stmt = sh.order.map (C.header + ·)) :
+    (∀ j, j < sh.order.length → S 0 (C.header + sh.order.getD j 0) = BitVec.ofNat 64 (stmt.getD j 0)) ∧
+      ∀ p ∈ sh.fixed, S 0 (C.header + p.1) = BitVec.ofNat 64 p.2 := by
+  refine ⟨fun j hj => ?_, (word_accepts S C.header sh.fixed _ (h.accepts _ hp)).2⟩
+  have h1 := h.statement j (by rw [hC, List.length_map]; exact hj)
+  rw [hC] at h1
+  simpa [List.getD_eq_getElem?_getD, hj] using h1
+
+/-- **What the receipt of a custody vault's circuit says**: of the statement of a batch of the custody book, words 0 to 3 of the receipt are the run's argument,
+4 to 7 the root before, 8 to 11 the root after and 12 to 31 the twenty outputs in their order, of a run from the book's entry that ended well. -/
+theorem Whole.custody {progs : List (List (VOp bin192))} {C : Circuit} {H : Hashing} {stmt : List Nat} {S : Streams}
+    (h : Whole progs C H stmt S) (hp : Shown.custody.prog C.header ∈ progs) (hC : C.stmt = Shown.custody.order.map (C.header + ·)) :
+    (∀ i, i < 4 → S 0 (C.header + (15 + i)) = BitVec.ofNat 64 (stmt.getD i 0)) ∧
+    (∀ i, i < 4 → S 0 (C.header + (4 + i)) = BitVec.ofNat 64 (stmt.getD (4 + i) 0)) ∧
+    (∀ i, i < 4 → S 0 (C.header + (11 + i)) = BitVec.ofNat 64 (stmt.getD (8 + i) 0)) ∧
+    (∀ i, i < 20 → S 0 (C.header + (19 + i)) = BitVec.ofNat 64 (stmt.getD (12 + i) 0)) ∧
+    S 0 C.header = 0#64 ∧ S 0 (C.header + 1) = 0#64 ∧ S 0 (C.header + 2) = 0#64 ∧ S 0 (C.header + 3) = 4294967296#64 ∧
+    S 0 (C.header + 10) = 0#64 := by
+  obtain ⟨a, b⟩ := h.shown _ hp hC
+  have w : ∀ j i, j < 32 → Shown.custody.order.getD j 0 = i → S 0 (C.header + i) = BitVec.ofNat 64 (stmt.getD j 0) := fun j i hj e => by
+    rw [← e]; exact a j hj
+  refine ⟨fun i hi => w i _ (by omega) ?_, fun i hi => w (4 + i) _ (by omega) ?_, fun i hi => w (8 + i) _ (by omega) ?_,
+    fun i hi => w (12 + i) _ (by omega) ?_, b (0, 0) (by decide), b (1, 0) (by decide), b (2, 0) (by decide), b (3, 2 ^ 32) (by decide),
+    b (10, 0) (by decide)⟩
+  · exact (by decide : ∀ i, i < 4 → Shown.custody.order.getD i 0 = 15 + i) i hi
+  · exact (by decide : ∀ i, i < 4 → Shown.custody.order.getD (4 + i) 0 = 4 + i) i hi
+  · exact (by decide : ∀ i, i < 4 → Shown.custody.order.getD (8 + i) 0 = 11 + i) i hi
+  · exact (by decide : ∀ i, i < 20 → Shown.custody.order.getD (12 + i) 0 = 19 + i) i hi
+
 /-- **A table whose rows hold and whose cells are hashed holds a binary proof that its verifier accepts.** `p` is any number above 81
 below which the numbers are distinct in the field. -/
 theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (hc : C.check progs = true)
@@ -239,6 +285,6 @@ theorem accepted_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
 
 end Accepted
 
-#assert_std_axioms gateAt_ok whole_of_table accepted_whole
+#assert_std_axioms gateAt_ok Whole.shown Whole.custody whole_of_table accepted_whole
 
 end PanZk.Zkvm.LastProofSteps

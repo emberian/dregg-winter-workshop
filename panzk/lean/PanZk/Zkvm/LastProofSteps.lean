@@ -1316,11 +1316,42 @@ def streamWords (progs : List (List (VOp bin192))) (absorbed : List Nat) : Array
     | .word s off _ => t.modify s (max · (off + 1))
     | _ => t) t) #[absorbed.foldl (fun m a => max m (a + 1)) 0, 0, 0, 0, 0, 0]
 
-/-- The rows of the programs, of a statement of `words` words at `header` in stream 0, and of the words the wiring run has again, for streams
+/-! ## Which words are public -/
+
+/-- What a last proof shows of a binary proof's statement. Its public words are what a receiver on L1 reads, in that receiver's order, and a
+binary proof's statement has its own. -/
+structure Shown where
+  /-- Public word `j` is statement word `order[j]`. -/
+  order : List Nat
+  /-- Statement words that are not shown and are held to a constant. -/
+  fixed : List (Nat × Nat) := []
+
+/-- All of a statement of `words` words, as it is. -/
+def Shown.all (words : Nat) : Shown := ⟨List.range words, []⟩
+
+/-- The program that holds the fixed words of a statement at `header` in stream 0 to their constants. -/
+def Shown.prog (s : Shown) (header : Nat) : List (VOp bin192) :=
+  s.fixed.map fun p => .word 0 (header + p.1) (BitVec.ofNat 64 p.2)
+
+/-- **What a custody vault reads** (`SettleStatementV3`: `SolanaLift.Vault.Clean.settle`, words 17 to 48 of a receipt) of the statement of a run
+whose argument is the vault's address and whose outputs are the other twenty words: the vault's address, the root before, the root after, and the
+outputs. The entry, the two arguments, the fuel that the run is given and its outcome are held to what they are of every batch, and the
+two words of the run that are left, its result and its fuel at the end, are the proof's own. -/
+def Shown.custody : Shown where
+  order := [15, 16, 17, 18, 4, 5, 6, 7, 11, 12, 13, 14] ++ (List.range 20).map (19 + ·)
+  fixed := [(0, 0), (1, 0), (2, 0), (3, 2 ^ 32), (10, 0)]
+
+/-- The custody vault's 32 words are of 32 places, and with the constants they are all of the statement but the run's two. -/
+theorem Shown.custody_covers : Shown.custody.order.length = 32 ∧ Shown.custody.order.Nodup ∧
+    (∀ i, i < 39 → i ∈ Shown.custody.order ∨ i ∈ Shown.custody.fixed.map (·.1) ∨ i = 8 ∨ i = 9) ∧
+    ∀ i ∈ Shown.custody.order, i < 39 ∧ i ∉ Shown.custody.fixed.map (·.1) ∧ i ≠ 8 ∧ i ≠ 9 := by
+  decide
+
+/-- The rows of the programs, of a statement of `words` words at `header` in stream 0 whose words `shown` are the public ones, and of the words the wiring run has again, for streams
 laid out as `L` says with `after` rows after the programs'; and how many words of each stream are read. The words that are read and that `L`
 does not have get rows after those, 25 words a row. `lanes` is the offset in stream 0 of the first of the opening's 64 lanes: each gets a row
 that copies it, the 64 in a row from a multiple of 64. -/
-def compile (progs : List (List (VOp bin192))) (header words : Nat) (wiring : List (Nat × Nat)) (L : Layout) (after : Nat)
+def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : List Nat) (wiring : List (Nat × Nat)) (L : Layout) (after : Nat)
     (lanes : Option Nat := none) : Circuit × Array Nat := Id.run do
   -- Every word that is read has a place.
   let need := streamWords progs ((List.range words).map (header + ·) ++ wiring.map (·.2) ++ wiring.map (header + ·.1))
@@ -1464,7 +1495,7 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (wiring : Li
           | _ => hs := hs.push hints[a.value]!
       | _ => hs := hs.push (if !a.live then { live := false } else if a.own then hints[a.value]! else {})
     out := hs.toList :: out
-  let stmt := (List.range words).map (header + ·)
+  let stmt := shown.map (header + ·)
   let stmtRow := b.rows.size
   let mut rows := b.rows
   for (a, j) in stmt.zipIdx do rows := rows.push (rowCompare 0 (streamAddr 0 a) (Circuit.stmtAddr j))
@@ -1489,6 +1520,6 @@ def Circuit.inOrder (C : Circuit) : Bool :=
     let g := C.gate r
     r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; q < r || (16 ≤ q && q < 32) || C.base ≤ q
 
-#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes compile
+#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.custody_covers compile
 
 end PanZk.Zkvm.LastProofSteps

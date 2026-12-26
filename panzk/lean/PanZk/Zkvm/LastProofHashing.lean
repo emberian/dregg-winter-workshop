@@ -396,13 +396,16 @@ def opening (sh : Shape) (rootPos rootLen g : Nat) (cur : PanZk.Zkvm.Transparent
 
 open PanZk.Zkvm.SolanaSquared (Fold.shape) in
 open PanZk.Zkvm.SolanaSquared.L1 (u8 u32 u64) in
-/-- `ssq-lastproof-emit <dir>`: the rows of the verifier of a proof over `bin192` of the shape in `dir`, to `<dir>/lastproof.rows`: the
+/-- `ssq-lastproof-emit <dir> [custody]`: the rows of the verifier of a proof over `bin192` of the shape in `dir`, to `<dir>/lastproof.rows`: the
 programs' rows; of each stream how many words are read and the address of each word; what the rows after the programs' hash, from
 which row on; the statement's places; the lanes' rows; and of each word of stream 5 the word of stream 3 it is, or `2^32 - 1` for the zero
-word. -/
-def emit (dir : String) : IO Unit := do
+word. `said` says which of the statement's words are the table's public ones, and what holds the others. -/
+def emit (dir : String) (said : Option Shown := none) : IO Unit := do
   let { verifier, places, words, .. } ← Fold.shape bin192 dir
-  unless words ≤ 39 do throw (IO.userError s!"a statement of {words} words is more than the public rows hold")
+  let shown := said.getD (.all words)
+  unless shown.order.length ≤ 39 do throw (IO.userError s!"{shown.order.length} words are more than the public rows hold")
+  unless (shown.order ++ shown.fixed.map (·.1)).all (· < words) do
+    throw (IO.userError s!"the statement has {words} words, and not those that are to be shown or fixed")
   let runs := verifier.steps.map (·.prog)
   let sh ← openingShape dir
   let start := verifier.openStart
@@ -417,9 +420,11 @@ def emit (dir : String) : IO Unit := do
   unless op.epos == start.epos do throw (IO.userError "the opening takes words of the exports stream in order")
   unless 17 * op.cur.sblocks == 17 * (start.cur.sblocks + 1 + sh.folds.sum + sh.final) + 17 * ((sh.queries + 17) / 17) do
     throw (IO.userError "the grinding word is not the first drawn after the rounds")
-  let progs := runs ++ [op.prog]
+  let progs := runs ++ [op.prog] ++ (if shown.fixed.isEmpty then [] else [shown.prog places.header])
   let H ← hashing dir sh
-  let (C, count) := compile progs places.header words places.wiring H.layout H.rows (some start.cur.apos)
+  let (C, count) := compile progs places.header words shown.order places.wiring H.layout H.rows (some start.cur.apos)
+  unless C.header == places.header && C.stmt == shown.order.map (places.header + ·) do
+    throw (IO.userError "the public words are not those that are to be shown")
   unless C.check progs do throw (IO.userError "the rows do not say what the programs check")
   unless C.lanes.map (·.1) == some start.cur.apos do throw (IO.userError "the lanes' rows are not of the opening's lanes")
   unless C.inOrder do throw (IO.userError "a row reads a later one")
@@ -457,7 +462,8 @@ def emit (dir : String) : IO Unit := do
 def main (args : List String) : IO Unit :=
   match args with
   | [dir] => emit dir
-  | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir>")
+  | [dir, "custody"] => emit dir (some .custody)
+  | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir> [custody]")
 
 #assert_std_axioms isCall_sound Hashing.chain_of_ok Hashing.rows_ok Hashing.placed_alone transcript_of_hashed trees_of_hashed main
 
