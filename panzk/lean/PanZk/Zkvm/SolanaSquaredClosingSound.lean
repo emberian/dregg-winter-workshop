@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredClosing
+import PanZk.Zkvm.SbpfChipletSound.Runs
 import PanZk.Zkvm.SolanaSquaredFoldSound
 import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
 import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
@@ -1309,26 +1310,182 @@ theorem checked_proof {mem : Heap} {dom : UInt8} {base : Word} {name : Dg}
 
 /-! ## What it means for the ledger -/
 
-/-- The statement of a batch closed over some of its claims: the book runs from `pre` to `post`; each claim the run leaves is one that `By` has or is in the digest of
-those left; and the other outputs are the run's. Which claims there were nobody need have hashed as one list: a fold of closings has hashed those that they leave. -/
-def ClosedBy (H : Comp) (Q : Asked) (By : Dg → Prop) (inst pre post : Dg) (outs : List Word) : Prop :=
-  ∃ (x : Left) (l : List (Dg × Bool)), BookStep H Q pre inst post x ∧ (ChainIn H Q Dg.zero (inBlocks x.deposits) ∧ ChainIn H Q Dg.zero (outBlocks x.exits)) ∧ l.map (·.1) = x.claims ∧ (∀ y, (y, true) ∈ l → By y) ∧
+theorem tape_of_run {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
+    ∃ rows, Tape H Q rows k c x r := by
+  induction run with
+  | halt c idle h₁ h₂ => exact ⟨_, .halt c idle h₁ h₂⟩
+  | more step _ ih =>
+    obtain ⟨_, rest⟩ := ih
+    exact ⟨_, .more step rest⟩
+
+theorem tape_sound {rows k : Nat} {c : Cx} {x : Left} {r : Dg} (t : Tape H Q rows k c x r) :
+    Run H Q k c x r ∧ x.acts ≤ rows := by
+  induction t with
+  | halt c idle h₁ h₂ => exact ⟨.halt c idle h₁ h₂, Nat.le_refl _⟩
+  | @more rows k k' c c' x y r step _ ih =>
+    have one : x.acts ≤ 1 := by cases step <;> first | exact Nat.le_refl _ | exact Nat.zero_le _
+    exact ⟨.more step ih.1, show x.acts + y.acts ≤ rows + 1 by have := ih.2; omega⟩
+
+/-- Admission of a leaf batch uses a word-sized tape. Each row can end at most one action.
+The check concerns the input tape, independently of what its first output word says. -/
+def CheckedBatch (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
+  ∃ (x : Left) (rows : Word) (k : Nat) (c : Cx), c.op = 0#64 ∧ c.inst = inst ∧ ChainIn H Q Dg.zero (accBlocks c) ∧
+    ChainIn H Q Dg.zero (topBlocks H c) ∧ chain H (topBlocks H c) = pre ∧ Tape H Q rows.toNat k c x post ∧
+    zeroAc.In H Q x ∧ (zeroAc.after H x).words = outs
+
+open PanZk.Zkvm.SbpfChipletSound (Plain CallShrinks CallGood bookSem_fuel call_mem log_calls)
+
+/-- The step book has only paid, lookup-free lanes. -/
+theorem step_plain : Plain solanaSquaredStepBook := by
+  have ok := solanaSquaredStepBook_anchors_ok
+  simp only [checkBookAnchors, Bool.and_eq_true] at ok
+  intro s m
+  obtain ⟨lo, hi⟩ := checkBookCosts_sound ok.1.1.1.1.1 s m
+  exact ⟨lo, hi, List.all_eq_true.mp book_noLook s m⟩
+
+attribute [local irreducible] upgradeProg in
+/-- A tape region adds at most one non-halt row to a child's tape. The two
+helper regions have no tape in their postconditions. -/
+theorem step_pays_row (hs : IsComp H Q sponge) {src : SemSrc} (m : src ∈ solanaSquaredStepBook.srcs)
+    (h₁ : src.regionId ≠ 1) (h₂ : src.regionId ≠ 2) (b : Option Nat) : PaysRow H Q sponge b src := by
+  simp only [solanaSquaredStepBook, List.mem_cons, List.not_mem_nil, or_false] at m
+  rcases m with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact entry_paid hs b
+  · exact False.elim (h₁ (PanZk.Zkvm.SbpfChipletSound.regionC_id 1 "ssq_climb" 9 climbProg).1)
+  · exact False.elim (h₂ (PanZk.Zkvm.SbpfChipletSound.regionC_id 2 "ssq_sig" 9 sigProg).1)
+  · exact halt_paid hs b
+  · exact tick_paid b
+  · exact deposit_paid hs b
+  · exact begin_paid hs b
+  · exact write_paid hs b
+  · exact leg_paid hs b
+  · exact exit_paid hs b
+  · exact finish_paid hs b
+  · exact upgrade_paid hs b
+  · exact credit_paid hs b
+  · exact refund_paid hs b
+  · exact create_paid hs b
+  · exact register_paid b
+  · exact call_paid hs b
+  · exact bounce_paid hs b
+  · exact arrive_paid hs b
+
+/-- The call log of a successful activation supplies a strictly smaller
+fuel budget to each of its callees, even when prior calls updated the fuel. -/
+theorem contract_by_fuel {book : SemBook} {mem : Heap} {rec : SRec}
+    (plainBook : Plain book) (ids : ∀ s ∈ book.srcs, s.regionId < 2 ^ 64)
+    (ordinary : BookContracts book) (budget : Nat → BookContracts book)
+    (ordinaryOk : ∀ s ∈ book.srcs, RegionSatisfiesContract book sponge ordinary s)
+    (helper : ∀ n k, k = 1 ∨ k = 2 → ordinary k = budget n k)
+    (row : ∀ s ∈ book.srcs, s.regionId ≠ 1 → s.regionId ≠ 2 →
+      ∀ n, RegionAdvances book sponge (budget n) (budget (n+1)) s)
+    (sem : BookSem book mem sponge rec) :
+    ∀ n, rec.fuelIn.toNat ≤ n → ContractCallOk (budget n) mem rec := by
+  induction sem with
+  | mk c calls hr hc ih =>
+    intro n hn ok
+    have unbounded := prove_sembook_all_records book ids sponge ordinary
+      ordinaryOk mem c (.mk c calls hr hc) ok
+    obtain ⟨src, m, id, len, rs, ret, _, status, filt, good⟩ := hr
+    have id' : c.region.toNat = src.regionId := by rw [← id, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (ids src m)]
+    rw [id'] at unbounded ⊢
+    by_cases one : src.regionId = 1
+    · rw [← helper n _ (.inl one)]; exact unbounded
+    by_cases two : src.regionId = 2
+    · rw [← helper n _ (.inr two)]; exact unbounded
+    have shrinks : ∀ q ∈ (evalSrc src c.arg0 c.arg1 c.fuelIn c.carry rs).log, CallShrinks q := fun q hq => by
+      match q, hq with
+      | (.call k a0 a1 f cs, r), hq => exact bookSem_fuel plainBook (hc _ (filt ▸ call_mem hq))
+      | (.read _, _), _ | (.alloc _, _), _ | (.hash _ _, _), _ | (.look .., _), _ | (.peek _, _), _ | (.table _ _, _), _
+      | (.block _ _, _), _ | (.twistRd .., _), _ | (.twistWr .., _), _ => trivial
+    obtain ⟨lo, hi, plain⟩ := plainBook src m
+    obtain ⟨_, pos, smaller⟩ := log_calls lo hi plain (status.trans ok) shrinks
+    cases n with
+    | zero => omega
+    | succ n =>
+      rw [← ret]
+      refine row src m one two n mem _ _ _ _ _ len (status.trans ok) ?_
+      intro q hq
+      refine ⟨good q hq, fun child hcall => ih child (filt ▸ List.mem_filterMap.2 ⟨q, hq, hcall⟩) n ?_⟩
+      have paid := smaller q hq
+      rcases q with ⟨query, r⟩
+      cases query <;> simp only [callRec, Option.some.injEq, reduceCtorEq] at hcall
+      all_goals try contradiction
+      all_goals try exact False.elim paid
+      subst child
+      simp only [CallGood] at paid
+      dsimp only
+      omega
+
+attribute [local irreducible] solanaSquaredStepBook in
+theorem step_fuel_contract (hs : IsComp H Q sponge) {mem : Heap} {rec : SRec}
+    (sem : BookSem solanaSquaredStepBook mem sponge rec) :
+    ∀ n, rec.fuelIn.toNat ≤ n → ContractCallOk (stepContractsAt H Q (some n)) mem rec := by
+  have wf := solanaSquaredStepBook_anchors_ok
+  simp only [checkBookAnchors, Bool.and_eq_true] at wf
+  exact contract_by_fuel step_plain (uniqueRegionIds_lt wf.1.1.1.1.2) (stepContracts H Q)
+    (fun n => stepContractsAt H Q (some n)) (solanaSquaredStepBook_regions hs)
+    (by rintro n k (rfl | rfl) <;> rfl)
+    (fun _ m one two n => step_pays_row hs m one two (some n)) sem
+
+attribute [local irreducible] solanaSquaredStepBook in
+/-- The accepted entry itself supplies a counted tape. Its public return
+words refer to that tape, whose length is bounded by the initial fuel. -/
+theorem checkedBatch_of_step_semantics (hs : IsComp H Q sponge) {mem : Heap} {rec : SRec}
+    (sem : BookSem solanaSquaredStepBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    CheckedBatch H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1)
+      ((List.range 13).map (spineWord mem (mem rec.ret).2)) := by
+  have h := step_fuel_contract hs sem _ (Nat.le_refl _) ok
+  rw [entry] at h
+  change EntryAt H Q (some rec.fuelIn.toNat) mem (dgAt rec.carry 0) (dgAt rec.carry 4) rec.ret at h
+  obtain ⟨k, c, idle, i, acc, top, pre, x, r, ⟨rows, le, tape⟩, hin, out, words⟩ := h
+  refine ⟨x, w64 rows, k, c, idle, i, acc, top, pre, ?_, hin, words.symm⟩
+  rw [out, w64_toNat (Nat.lt_of_le_of_lt le rec.fuelIn.isLt)]
+  exact tape
+
+#assert_std_axioms contract_by_fuel step_plain step_pays_row step_fuel_contract checkedBatch_of_step_semantics
+
+theorem CheckedBatch.opening {inst pre post : Dg} {outs : List Word} (child : CheckedBatch H Q inst pre post outs) :
+    ∃ x : Left, BookStep H Q pre inst post x ∧ zeroAc.In H Q x ∧ (zeroAc.after H x).words = outs ∧ x.acts < 2 ^ 64 := by
+  obtain ⟨x, rows, k, c, idle, i, acc, top, e, tape, hin, o⟩ := child
+  obtain ⟨run, bound⟩ := tape_sound tape
+  exact ⟨x, ⟨k, c, idle, i, acc, top, e, run⟩, hin, o, Nat.lt_of_le_of_lt bound rows.isLt⟩
+
+/-- A one-row tape admits a real action and a halt, including both state openings. -/
+#tooth tooth_counted_tick : ∀ c : Cx, c.op = 0#64 → c.slot + 1#64 ≠ 0#64 →
+    ChainIn H Q Dg.zero (accBlocks c) → ChainIn H Q Dg.zero (topBlocks H c) →
+    ChainIn H Q Dg.zero (topBlocks H { c with slot := c.slot + 1#64 }) →
+    CheckedBatch H Q c.inst (chain H (topBlocks H c)) (chain H (topBlocks H { c with slot := c.slot + 1#64 }))
+      (zeroAc.after H { acts := 1 }).words := by
+  intro c idle room acc top post
+  exact ⟨{ acts := 1 }, 1#64, 4, c, idle, rfl, acc, top, rfl,
+    .more (.tick c idle room) (.halt _ idle acc post), ⟨trivial, trivial, trivial⟩, rfl⟩
+
+/-- The exact sequence of batches carried by a closing. A fold concatenates its children's sequences.
+Each mark discharges one claim of this span or leaves it for the receiver. -/
+def ClosedAlong (H : Comp) (Q : Asked) (By : Dg → Prop) (inst pre post : Dg) (outs : List Word) (ps : List Part) : Prop :=
+  ∃ (x : Left) (l : List (Dg × Bool)), (ps ≠ [] ∧ Linked H Q inst pre ps ∧ lastRoot pre ps = post ∧ total ps = x ∧ x.acts < 2 ^ 64) ∧
+    (ChainIn H Q Dg.zero (inBlocks x.deposits) ∧ ChainIn H Q Dg.zero (outBlocks x.exits)) ∧ l.map (·.1) = x.claims ∧ (∀ y, (y, true) ∈ l → By y) ∧
     ChainIn H Q Dg.zero (kept l) ∧ outs = ({ zeroAc.after H x with claims := chain H (kept l) } : Ac).words
+
+/-- The closed statement retains its linked span and the capacity of its aggregate counter. -/
+def ClosedBy (H : Comp) (Q : Asked) (By : Dg → Prop) (inst pre post : Dg) (outs : List Word) : Prop :=
+  ∃ ps, ClosedAlong H Q By inst pre post outs ps
 
 /-- **A closing states a step whose claims are shown, but for those it leaves**: with the child's statement that of a run of the step book, which the soundness of the
 child's proof gives (`Fold.kid_proof` says of which shape it is). Where the child is a fold or a closing itself, see `closing_closed`. `one` and `some_` say what the proofs that show claims are taken to
 show (`ByProof.shown`, `Traded.shown`). -/
 theorem closing_is_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {pre inst keys left : Dg} {r : Word}
-    (run : ClosingRun H Q C mem pre inst keys r left) (child : IsRun H Q inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) {By : Dg → Prop}
+    (run : ClosingRun H Q C mem pre inst keys r left) (child : CheckedBatch H Q inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) {By : Dg → Prop}
     (one : ∀ y, ByOne H Q C mem inst keys y → By y)
     (some_ : ∀ x x', Traded H Q C mem inst keys x x' → ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, By y) :
     ClosedBy H Q By inst pre (recAt mem (mem r).1) ((List.range 13).map (spineWord mem (mem r).2)) := by
-  obtain ⟨x, step, xin, xo⟩ := child
+  obtain ⟨x, step, xin, xo, small⟩ := child.opening
   obtain ⟨o0, o1, o2, o3⟩ := outs_eq xo
   obtain ⟨l, by_, hc, e, hk, o⟩ := run.walked.walked one some_
   have ec : l.map (·.1) = x.claims := chain_eq nb hc xin.claims (e.trans o1.symm)
-  refine ⟨x, l, ?_, ⟨xin.deposits, xin.exits⟩, ec, by_, hk, ?_⟩
-  · rw [run.post, ← run.starts]; exact step
+  refine ⟨[⟨(kidAt mem 0).post, x⟩], x, l, ⟨by simp, ?_, run.post.symm, Left.add_zero x, small⟩, ⟨xin.deposits, xin.exits⟩, ec, by_, hk, ?_⟩
+  · rw [← run.starts]; exact ⟨step, trivial⟩
   · rw [run.outs, ← o0, ← o2, ← o3, o]
     simp [Ac.after, zeroAc, chain]
 
@@ -1348,18 +1505,14 @@ theorem shown_or_kept {l : List (Dg × Bool)} {y : Dg} (h : y ∈ l.map (·.1)) 
         · exact .inr (List.mem_cons_of_mem _ m)
         · exact .inr m
 
-/-- **A closed batch settles.** Its receiver compares the outputs with `n` actions, the claims `cl` it checked itself, the deposits `ds` it made and the exits `es`
-it is asked to pay. Some `n` actions of the kernel then take the state under `pre` to one under `post`, or the blocks are broken. -/
-theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} (bc : BookCfg H Q cfg) {By : Dg → Prop} {pre inst post : Dg} (sigs : TakesSigs H Q be inst)
+/-- The three chain comparisons and the count apply to this same span, including the claims discharged by the closing. -/
+theorem ClosedAlong.compared {E : Type} {be : Backend E} {By : Dg → Prop} {pre inst post : Dg} (nb : ¬ Book.Broken H Q)
     (takes : ∀ y, By y → Held H Q be inst y) {n : Word} {cl : List Dg} {ds es : List Crossing} (hc : ChainIn H Q Dg.zero cl) (held : ∀ y ∈ cl, Held H Q be inst y)
-    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
-    (h : ClosedBy H Q By inst pre post (n :: ((chain H cl).words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
-    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
-    Book.Broken H Q ∨ ∃ (acts : List (Action E)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
-      rootOf H s' = post ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
-  by_cases nb : Book.Broken H Q
-  · exact .inl nb
-  obtain ⟨x, l, step, hin, el, by_, hk, outs⟩ := h
+    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es)) {ps : List Part}
+    (h : ClosedAlong H Q By inst pre post (n :: ((chain H cl).words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))) ps) :
+    ps ≠ [] ∧ Linked H Q inst pre ps ∧ lastRoot pre ps = post ∧ (total ps).deposits = ds ∧ (total ps).exits = es ∧
+      (total ps).acts < 2 ^ 64 ∧ (total ps).acts = n.toNat ∧ w64 (total ps).acts = n ∧ (∀ y ∈ (total ps).claims, Held H Q be inst y) := by
+  obtain ⟨x, l, ⟨ne, lk, last, same, bound⟩, hin, el, by_, hk, outs⟩ := h
   have o := outs.symm
   simp only [Ac.words, List.cons.injEq] at o
   obtain ⟨o₀, o⟩ := o
@@ -1373,9 +1526,27 @@ theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} 
     rcases shown_or_kept (el ▸ m) with m | m
     · exact takes y (by_ y m)
     · exact held y (k0 ▸ m)
+  rw [same]
+  exact ⟨ne, lk, last, d0, e0, bound, by rw [← n0, w64_toNat bound], n0, all⟩
+
+/-- **A closed batch settles.** Its receiver compares the outputs with `n` actions, the claims `cl` it checked itself, the deposits `ds` it made and the exits `es`
+it is asked to pay. Some `n` actions of the kernel then take the state under `pre` to one under `post`, or the blocks are broken. -/
+theorem closing_settles {E : Type} [Nonempty E] {cfg : Config} {be : Backend E} (bc : BookCfg H Q cfg) {By : Dg → Prop} {pre inst post : Dg} (sigs : TakesSigs H Q be inst)
+    (takes : ∀ y, By y → Held H Q be inst y) {n : Word} {cl : List Dg} {ds es : List Crossing} (hc : ChainIn H Q Dg.zero cl) (held : ∀ y ∈ cl, Held H Q be inst y)
+    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (h : ClosedBy H Q By inst pre post (n :: ((chain H cl).words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))))
+    {s : L2State} (g : Good s) (w : StateIn H Q s) (ri : RootIn H Q s) (e : rootOf H s = pre) (nd : NextDeposits H Q cfg s.inbox ds) :
+    Book.Broken H Q ∨ ∃ (acts : List (Action E)) (s' : L2State), applyAll cfg be s acts = some s' ∧ Good s' ∧ StateIn H Q s' ∧ RootIn H Q s' ∧
+      rootOf H s' = post ∧ acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧ acts.flatMap exitsOf = es.map fun e => (native, e.n.toNat) := by
+  by_cases nb : Book.Broken H Q
+  · exact .inl nb
+  obtain ⟨ps, along⟩ := h
+  obtain ⟨ne, lk, last, d0, e0, bound, count, enc, all⟩ := along.compared nb takes hc held hd he
+  have step := span_is_one_run nb lk ne
+  rw [last] at step
   refine (step_refines bc sigs step all g w ri e (by rw [d0]; exact nd)).imp id ?_
   rintro ⟨acts, s', run, g', w', r', e', len, ex⟩
-  exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact n0, by rw [ex, e0]⟩
+  exact ⟨acts, s', run, g', w', r', e', by rw [len]; exact bound, len.trans count, by rw [len, enc], by rw [ex, e0]⟩
 
 /-! ## The verifiers that such a proof stands for
 
@@ -1500,6 +1671,6 @@ theorem provenBackend_proofs (Says : Dg → (Nat → Word) → Prop) (inst : Dg)
     ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr h⟩⟩
 
 #assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp traded_bwp done_bwp closingProg_bwp closingBook_is
-  closingBook_known closingBook_run checked_proof closing_is_closed closing_settles ByProof.shown Traded.shown Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
+  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
 
 end PanZk.Zkvm.SolanaSquared.Closing

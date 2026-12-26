@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredClosingTree
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
+import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Zkvm.ProofFission.Sound
 
 /-!
@@ -81,11 +82,40 @@ theorem provenKey_inj (nb : ¬ Book.Broken H Q) {l l' : List Dg} {terms terms' :
   exact ⟨chain_eq nb hl hl' e₂.1, e₂.2, e₁⟩
 
 /-- **A ledger's key is of one program and one list of keys**, and so its account's legs are shown by proofs of one kind of tree alone. -/
-theorem ledgerKey_inj (nb : ¬ Book.Broken H Q) {p p' k k' : Dg} (h : ChainIn H Q ledgerHead (ledgerBlocks p k)) (h' : ChainIn H Q ledgerHead (ledgerBlocks p' k'))
-    (e : ledgerKey H p k = ledgerKey H p' k') : p = p' ∧ k = k' := by
+theorem ledgerKey_inj (nb : ¬ Book.Broken H Q) {p p' : Dg} {ks ks' : List Dg}
+    (asked : ChainIn H Q Dg.zero ks) (asked' : ChainIn H Q Dg.zero ks')
+    (h : ChainIn H Q ledgerHead (ledgerBlocks p (chain H ks))) (h' : ChainIn H Q ledgerHead (ledgerBlocks p' (chain H ks')))
+    (e : ledgerKey H p (chain H ks) = ledgerKey H p' (chain H ks')) : p = p' ∧ ks = ks' := by
   obtain ⟨_, e⟩ := chainFrom_inj nb (by simp [ledgerBlocks]) h h' e
   simp only [ledgerBlocks, List.cons_append, List.nil_append, List.cons.injEq, and_true] at e
-  exact e
+  exact ⟨e.1, chain_eq nb asked asked' e.2⟩
+
+#tooth tooth_ledger_rejects_other_keys : ∀ {p p' : Dg} {ks ks' : List Dg}, ¬ Book.Broken H Q → ks ≠ ks' →
+    ChainIn H Q Dg.zero ks → ChainIn H Q Dg.zero ks' →
+    ChainIn H Q ledgerHead (ledgerBlocks p (chain H ks)) → ChainIn H Q ledgerHead (ledgerBlocks p' (chain H ks')) →
+    ledgerVk H p [chain H ks] ≠ ledgerVk H p' [chain H ks'] := by
+  intro p p' ks ks' nb ne a b h h' e
+  exact ne (ledgerKey_inj nb a b h h' e).2
+
+/-- Both key lists and both padded ledger keys can actually be queried together.
+The test compressor counts the blocks and records the key-list word at the
+second ledger block. Each queried digest decodes to its input pair. -/
+#tooth tooth_ledger_distinct_openings : ∃ (h : Comp) (q : Asked), ¬ Book.Broken h q ∧
+    ChainIn h q Dg.zero [] ∧ ChainIn h q Dg.zero [provenTail] ∧
+    ChainIn h q ledgerHead (ledgerBlocks provenTail (chain h [])) ∧
+    ChainIn h q ledgerHead (ledgerBlocks provenTail (chain h [provenTail])) ∧
+    ledgerVk h provenTail [chain h []] ≠ ledgerVk h provenTail [chain h [provenTail]] := by
+  let h : Comp := fun x y => ⟨x.a + 1, if x.a = 21 then y.a else x.b, 0, 0⟩
+  let src : Dg → Dg × Dg := fun z =>
+    if z.a = 22 then (⟨21, 0, 0, 0⟩, ⟨z.b, 0, 0, 0⟩) else (⟨z.a - 1, z.b, 0, 0⟩, provenTail)
+  let q : Asked := fun x y => h x y ≠ Dg.zero ∧ (x, y) = src (h x y)
+  refine ⟨h, q, ?_, trivial, ?_, ?_, ?_, ?_⟩
+  · rintro (⟨a, b, c, d, ab, cd, ne, same⟩ | ⟨a, b, ab, z⟩)
+    · exact ne (ab.2.trans ((congrArg src same).trans cd.2.symm))
+    · exact ab.1 z
+  all_goals
+    dsimp only [q, src, h]
+    repeat' first | exact True.intro | apply And.intro | rfl | decide
 
 /-- It is not the key of an account that a program's proofs move, whatever that key's maker put in it. -/
 theorem ledgerKey_is_no_program (nb : ¬ Book.Broken H Q) {p k names terms : Dg} {a : Word} (h : ChainIn H Q ledgerHead (ledgerBlocks p k))
@@ -148,20 +178,271 @@ theorem pool_leg (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Pro
   obtain ⟨c, o₀, o₁, s0, s1, s2, s3⟩ := outs
   exact ⟨rfl, okt, p, q, ks, ne, e.symm, e'.symm, okp, took.fills, g.lamports.symm.trans o₀, g.amount.symm.trans o₁, c, Dg.ext s0 s1 s2 s3, hin⟩
 
-/-- **An owner is paid what the pool's formula pays its order.** `all` are the orders of a transaction on a pool, whose digest the proof of the pool's leg has: then the pool took exactly
-those, in their order, and each was paid what `ProofFission.fills` pays it. With `Filled.Good.takes`: the least the owner takes or more, or nothing and only the fee is gone. -/
+/-! ## From the signed order book to the owner's balances -/
+
+variable {P : Type} {cfg : Config} {be : Backend P} {inst tx : Dg} {slot : Word}
+
+/-- The ledger executes the leg opened by the claim. The account, its old key, commitment,
+nonce and slot are the ones used by the kernel. The deltas are the signed words in that claim. -/
+def AppliedLeg (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst tx : Dg) (slot : Word) (l : Ledger) (y : Dg) (m : Ledger) : Prop :=
+  ∃ (k c b vk : Dg) (d0 a d1 n : Word) (v : VkAccount) (p : P) (skip : Nat),
+    ChainIn H Q Dg.zero (legOf tx k c d0 a d1 b vk inst n slot) ∧ chain H (legOf tx k c d0 a d1 b vk inst n slot) = y ∧
+    get (wide k) l = some (.vk v) ∧ v.vk = wide vk ∧ v.commitment = wide b ∧ v.nonce + skip = n.toNat ∧
+    legCfg cfg be (wide tx) slot.toNat l ⟨wide k, wide c, deltasOf d0 a d1, p, skip⟩ = some m
+
+/-- One transaction, in claim order, from ledger `l` to ledger `m`. -/
+def AppliedLegs (H : Comp) (Q : Asked) (cfg : Config) (be : Backend P) (inst tx : Dg) (slot : Word) : Ledger → List Dg → Ledger → Prop
+  | l, [], m => l = m
+  | l, y :: ys, m => ∃ t, AppliedLeg H Q cfg be inst tx slot l y t ∧ AppliedLegs H Q cfg be inst tx slot t ys m
+
+/-- Match the transaction's legs against queried claim preimages in order. This reads
+the account at each step and computes its proposed update. It does not call the backend. -/
+def LegOpenings (H : Comp) (Q : Asked) (inst tx : Dg) (slot : Word) : Ledger → List (Leg P) → List Dg → Prop
+  | _, [], [] => True
+  | l, g :: gs, y :: ys =>
+    ∃ (k c b vk : Dg) (d0 a d1 n : Word) (v : VkAccount) (p : P) (skip : Nat),
+      g = ⟨wide k, wide c, deltasOf d0 a d1, p, skip⟩ ∧
+      ChainIn H Q Dg.zero (legOf tx k c d0 a d1 b vk inst n slot) ∧ chain H (legOf tx k c d0 a d1 b vk inst n slot) = y ∧
+      get (wide k) l = some (.vk v) ∧ v.vk = wide vk ∧ v.commitment = wide b ∧ v.nonce + skip = n.toNat ∧
+      LegOpenings H Q inst tx slot (put g.key (.vk (v.after g)) l) gs ys
+  | _, _, _ => False
+
+/-- Decode the receiver's claim records to the legs of one transaction. The skip is
+computed from the account as it stands after the preceding legs. A stale nonce,
+wrong opening, other transaction or non-leg record rejects the entire list. -/
+def readLegs (tx : Dg) (slot : Word) : Ledger → List (Discharge P) → Option (List (Leg P))
+  | _, [] => some []
+  | l, .leg t k c d0 a d1 b vk n atSlot p :: ds =>
+    match get (wide k) l with
+    | some (.vk v) =>
+      if t = tx ∧ atSlot = slot ∧ v.vk = wide vk ∧ v.commitment = wide b ∧ v.nonce ≤ n.toNat then
+        let g : Leg P := ⟨wide k, wide c, deltasOf d0 a d1, p, n.toNat - v.nonce⟩
+        (readLegs tx slot (put g.key (.vk (v.after g)) l) ds).map (g :: ·)
+      else none
+    | _ => none
+  | _, _ => none
+
+/-- The decoded legs open precisely the chain of claims that the receiver hashes. -/
+theorem openings_of_discharges {ds : List (Discharge P)} {l : Ledger} {gs : List (Leg P)}
+    (asked : ∀ d ∈ ds, ChainIn H Q Dg.zero (d.blocks H inst)) (read : readLegs tx slot l ds = some gs) :
+    LegOpenings H Q inst tx slot l gs (ds.map (Discharge.claim H inst)) := by
+  induction ds generalizing l gs with
+  | nil => cases read; trivial
+  | cons d ds ih =>
+    have head := asked d List.mem_cons_self
+    cases d with
+    | leg t k c d0 a d1 b vk n atSlot p =>
+      simp only [readLegs] at read
+      split at read
+      · rename_i v old
+        split at read
+        · rename_i ok
+          obtain ⟨rfl, rfl, key, com, le⟩ := ok
+          obtain ⟨tail, rest, rfl⟩ := Option.map_eq_some_iff.1 read
+          exact ⟨k, c, b, vk, d0, a, d1, n, v, p, _, rfl, head, rfl, old, key, com,
+            Nat.add_sub_of_le le, ih (fun z m => asked z (List.mem_cons_of_mem _ m)) rest⟩
+        · cases read
+      · cases read
+    | _ => cases read
+
+/-- In particular the actual receiver calls supply the queried records in order. -/
+theorem openings_of_found {M : Type} {N : Native M} {cs : List (Call M)} {ds : List (Discharge (Seen M))}
+    {l : Ledger} {gs : List (Leg (Seen M))} (hashed : Hashing H Q N inst cs)
+    (foundAll : found H N inst cs = some ds) (read : readLegs tx slot l ds = some gs) :
+    LegOpenings H Q inst tx slot l gs (ds.map (Discharge.claim H inst)) :=
+  openings_of_discharges (fun d m => ((hashed ds foundAll).1 d m).claim) read
+
+/-- Two updates of one account. The first skips two nonces. The next opens the
+new commitment and consumes the next nonce. Replaying the pair fails. -/
+#tooth tooth_open_two_legs : ∀ (k b c u vk : Dg) (a : Word) (p r : P),
+    let l : Ledger := [(wide k, .vk ⟨wide vk, none, wide b, [], 3⟩)]
+    let ds : List (Discharge P) := [.leg tx k c 5 a 2 b vk 5 slot p, .leg tx k u 7 a 3 c vk 6 slot r]
+    let gs : List (Leg P) := [⟨wide k, wide c, deltasOf 5 a 2, p, 2⟩, ⟨wide k, wide u, deltasOf 7 a 3, r, 0⟩]
+    let qs := ds.flatMap fun d => chainInputs H Dg.zero (d.blocks H inst)
+    readLegs tx slot l ds = some gs ∧
+    LegOpenings H (fun x y => (x, y) ∈ qs) inst tx slot l gs (ds.map (Discharge.claim H inst)) ∧
+    readLegs tx slot l (ds ++ ds) = none := by
+  intro k b c u vk a p r l ds gs qs
+  have read : readLegs tx slot l ds = some gs := by
+    simp [l, ds, gs, readLegs, get, put, VkAccount.after]
+  refine ⟨read, openings_of_discharges (fun d m => Covers.chain ?_) read, ?_⟩
+  · exact fun x y h => List.mem_flatMap.2 ⟨d, m, h⟩
+  · simp [l, ds, readLegs, get, put, VkAccount.after]
+
+/-- Successful execution realizes every proposed update of the queried trace. -/
+theorem applied_of_legAllCfg : ∀ {gs : List (Leg P)} {ys : List Dg} {l m : Ledger},
+    legAllCfg cfg be (wide tx) slot.toNat l gs = some m → LegOpenings H Q inst tx slot l gs ys →
+    AppliedLegs H Q cfg be inst tx slot l ys m
+  | [], [], _, _, ran, _ => Option.some.inj ran
+  | [], _ :: _, _, _, _, h => False.elim h
+  | _ :: _, [], _, _, _, h => False.elim h
+  | g :: gs, y :: ys, l, m, ran, h => by
+    obtain ⟨k, c, b, vk, d0, a, d1, n, v, p, skip, rfl, asked, eq, old, key, com, turn, rest⟩ := h
+    simp only [legAllCfg] at ran
+    split at ran
+    · cases ran
+    rename_i t step
+    obtain ⟨u, at_, _, _, rfl⟩ := legCfg_some step
+    have eu := Account.vk.inj (Option.some.inj (at_.symm.trans old))
+    subst u
+    exact ⟨_, ⟨k, c, b, vk, d0, a, d1, n, v, p, skip, asked, eq, old, key, com, turn, step⟩, applied_of_legAllCfg ran rest⟩
+
+/-- The legs here are the legs of the accepted execution, after its writes and through
+the actual resulting ledger. -/
+theorem applied_of_exec {s t : L2State} {e : Exec P} {start : Ledger} {written : Balances} {ys : List Dg}
+    (ran : apply cfg be s (.exec e) = some t) (et : e.tx = wide tx) (es : s.slot = slot.toNat)
+    (writes : writeAll cfg s.accounts e.writes = some (start, written))
+    (opens : LegOpenings H Q inst tx slot start e.legs ys) : AppliedLegs H Q cfg be inst tx slot start ys t.accounts := by
+  obtain ⟨_, _, l, vals, finish, hw, legs, _, _, ef⟩ :=
+    clear_some (exec_clears (show exec cfg be s e = some t from ran)).2
+  have eq := Prod.mk.inj (Option.some.inj (hw.symm.trans writes))
+  rw [eq.1, et, es] at legs
+  rw [ef]
+  exact applied_of_legAllCfg legs opens
+
+/-- Recover the account and deltas from the queried digest of an executed leg. -/
+theorem AppliedLeg.opened (nb : ¬ Book.Broken H Q) {k c b vk : Dg} {d0 a d1 n when_ : Word} {l m : Ledger}
+    (hashed : ChainIn H Q Dg.zero (legOf tx k c d0 a d1 b vk inst n when_))
+    (step : AppliedLeg H Q cfg be inst tx slot l (chain H (legOf tx k c d0 a d1 b vk inst n when_)) m) :
+    when_ = slot ∧ ∃ (v : VkAccount) (p : P) (skip : Nat), get (wide k) l = some (.vk v) ∧ v.vk = wide vk ∧
+      v.commitment = wide b ∧ v.nonce + skip = n.toNat ∧
+      legCfg cfg be (wide tx) slot.toNat l ⟨wide k, wide c, deltasOf d0 a d1, p, skip⟩ = some m := by
+  obtain ⟨k', c', b', vk', d0', a', d1', n', v, p, skip, asked, same, old, key, com, nonce, ran⟩ := step
+  have e := chain_eq nb asked hashed same
+  simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, Dg.mk.injEq, and_true, true_and] at e
+  obtain ⟨rfl, rfl, ⟨rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl⟩ := e
+  exact ⟨rfl, v, p, skip, old, key, com, nonce, ran⟩
+
+/-- Split at an exact position, even if two numeric order slips are identical. -/
+theorem AppliedLegs.split {y : Dg} {right : List Dg} : ∀ (left : List Dg) {start finish : Ledger},
+    AppliedLegs H Q cfg be inst tx slot start (left ++ y :: right) finish →
+    ∃ l m, AppliedLegs H Q cfg be inst tx slot start left l ∧ AppliedLeg H Q cfg be inst tx slot l y m ∧
+      AppliedLegs H Q cfg be inst tx slot m right finish
+  | [], start, _, h => by
+    obtain ⟨m, step, rest⟩ := h
+    exact ⟨start, m, rfl, step, rest⟩
+  | z :: zs, _, _, h => by
+    obtain ⟨t, step, rest⟩ := h
+    obtain ⟨l, m, front, middle, back⟩ := AppliedLegs.split zs rest
+    exact ⟨l, m, ⟨t, step, front⟩, middle, back⟩
+
+/-- Gross receipts before the fee. An unfilled order delivers neither asset. -/
+def grossNative (o : Filled) : Int :=
+  if o.paid = 0#64 then 0 else if o.sell.getLsbD 0 then o.paid.toNat else -(o.amount.toNat : Int)
+
+def grossTokens (o : Filled) : Int :=
+  if o.paid = 0#64 then 0 else if o.sell.getLsbD 0 then -(o.amount.toNat : Int) else o.paid.toNat
+
+theorem signedAmounts {market : Dg} {a : Word} {o : Filled} (good : o.Good H Q inst market a) :
+    o.lamports.toInt = grossNative o - o.fee.toNat ∧ o.tokens.toInt = grossTokens o := by
+  have sub (x : Word) (hx : Small x) : (x - o.fee).toInt = x.toInt - o.fee.toNat := by
+    have e : x - o.fee = x + (0#64 - o.fee) := by simp [BitVec.sub_eq_add_neg]
+    rw [e, small_add hx (neg_word good.fee).1, (neg_word good.fee).2, Int.sub_eq_add_neg]
+  by_cases z : o.paid = 0#64
+  · simp only [Filled.lamports, Filled.tokens, grossNative, grossTokens, z, ite_true]
+    exact ⟨sub _ (by unfold Small; decide), rfl⟩
+  · by_cases e : o.sell.getLsbD 0 = true
+    · simp only [Filled.lamports, Filled.tokens, grossNative, grossTokens, ite_eq_right z, ite_eq_left e]
+      exact ⟨by rw [sub _ (small_of_lt good.paid), toInt_of_lt good.paid], (neg_word good.amount).2⟩
+    · simp only [Filled.lamports, Filled.tokens, grossNative, grossTokens, ite_eq_right z, ite_eq_right e]
+      exact ⟨by rw [sub _ (neg_word good.amount).1, (neg_word good.amount).2], toInt_of_lt good.paid⟩
+
+/-- The particular account credited or debited by a signed order, including its fee.
+The two equations are about the actual balances on the two sides of this kernel step. -/
+def PaidOwner (o : Filled) (asset : Word) (l m : Ledger) : Prop :=
+  ∃ v w : VkAccount, get (wide o.key) l = some (.vk v) ∧ get (wide o.key) m = some (.vk w) ∧
+    v.vk = wide o.vk ∧ w.vk = v.vk ∧ v.commitment = wide o.com ∧ w.commitment = v.commitment ∧ w.nonce = o.nonce.toNat + 1 ∧
+    net w.port native = net v.port native + (grossNative o - o.fee.toNat) ∧ net w.port asset = net v.port asset + grossTokens o
+
+theorem AppliedLeg.paid (nb : ¬ Book.Broken H Q) {market : Dg} {a : Word} (token : a ≠ 0#64)
+    {o : Filled} (good : o.Good H Q inst market a) (hashed : ChainIn H Q Dg.zero (o.leg tx inst a)) {l m : Ledger}
+    (step : AppliedLeg H Q cfg be inst tx slot l (chain H (o.leg tx inst a)) m) : o.slot = slot ∧ PaidOwner o a l m := by
+  obtain ⟨time, v, p, skip, old, key, com, nonce, ran⟩ := step.opened nb hashed
+  obtain ⟨u, at_, _, _, rfl⟩ := legCfg_some ran
+  have eu := Account.vk.inj (Option.some.inj (at_.symm.trans old))
+  subst u
+  obtain ⟨lam, tok⟩ := signedAmounts good
+  refine ⟨time, v, v.after (⟨wide o.key, wide o.com, deltasOf o.lamports a o.tokens, p, skip⟩ : Leg P),
+    old, by simp [get_put], key, rfl, com, com.symm, congrArg (· + 1) nonce, ?_, ?_⟩
+  all_goals simp only [VkAccount.after, net_adjust, deltasOf, ofDeltas, native, ite_eq_right token, ite_eq_right (Ne.symm token),
+    List.map_cons, List.map_nil, net, ite_true, Int.add_zero, Int.zero_add, lam, tok]
+
+/-- Changing just the owner preserves a numeric slip but changes the queried leg. -/
+#tooth tooth_cannot_redirect_fill : ∀ {o : Filled} {k : Dg} {asset : Word}, ¬ Book.Broken H Q → k ≠ o.key →
+    ChainIn H Q Dg.zero (o.leg tx inst asset) → ChainIn H Q Dg.zero (({o with key := k} : Filled).leg tx inst asset) →
+    ({o with key := k} : Filled).slip = o.slip ∧ chain H (({o with key := k} : Filled).leg tx inst asset) ≠ chain H (o.leg tx inst asset) := by
+  intro o k asset nb ne asked asked'
+  refine ⟨rfl, fun e => ne ?_⟩
+  have eq := chain_eq nb asked' asked e
+  simp only [Filled.leg, legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq] at eq
+  exact eq.2.1
+
+/-- The orders book binds owners to the stretch of executed claims following `prior`.
+Its numeric slips are joined to the pool by the digest in the pool's statement. Each signed
+order has its own kernel step in this same transaction, with its actual change of balances. -/
 theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {l : List Dg} {terms : Dg} {asset : Word} (hl : ChainIn H Q Dg.zero l)
     (hk : ChainIn H Q (provenHead asset) (provenBlocks (chain H l) terms)) (pools : ∀ name ∈ l, ∀ S, Says name S → PoolSays H Q S)
-    {S : Nat → Word} {before com : Dg} {d0 a d1 : Word} (h : ProvenBy H Q Says S (provenKey H (chain H l) terms asset) before com d0 a d1) {all : List Filled}
-    (digest : dgS S (nameWords + (outsAt + 3)) = chain H (all.map Filled.slip)) (hashed : ChainIn H Q Dg.zero (all.map Filled.slip)) :
-    ∃ p q : ProofFission.Pool, p.Ok ∧ ProofFission.fills (termsOf terms) p (all.map fun o => ⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat⟩) =
-      (q, all.map fun o => (⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat⟩, o.paid.toNat)) := by
+    {S : Nat → Word} {before com market : Dg} {d0 d1 : Word} (token : asset ≠ 0#64)
+    (h : ProvenBy H Q Says S (provenKey H (chain H l) terms asset) before com d0 asset d1)
+    {prior ys : List Dg} (hashed : ChainIn H Q Dg.zero (prior ++ ys))
+    (signed : OrdersSaid H Q inst (chain H prior) (chain H (prior ++ ys))
+      (S (nameWords + outsAt) :: (tx.words ++ (market.words ++ (asset :: (dgS S (nameWords + (outsAt + 3))).words)))))
+    {s t : L2State} {e : Exec P} {start : Ledger} {written : Balances} {nonce : Word}
+    (accepted : apply cfg be s (.exec e) = some t) (txEq : e.tx = wide tx) (timeEq : s.slot = slot.toNat)
+    (writes : writeAll cfg s.accounts e.writes = some (start, written))
+    (poolHash : ChainIn H Q Dg.zero (legOf tx market com d0 asset d1 before (provenKey H (chain H l) terms asset) inst nonce slot))
+    {ds : List (Discharge P)} (queried : ∀ d ∈ ds, ChainIn H Q Dg.zero (d.blocks H inst))
+    (decoded : readLegs tx slot start ds = some e.legs)
+    (claims : ds.map (Discharge.claim H inst) =
+      ys ++ [chain H (legOf tx market com d0 asset d1 before (provenKey H (chain H l) terms asset) inst nonce slot)]) :
+    ∃ mid : Ledger, AppliedLegs H Q cfg be inst tx slot start ys mid ∧
+    (∃ u w : VkAccount, get (wide market) mid = some (.vk u) ∧ u.vk = wide (provenKey H (chain H l) terms asset) ∧ u.commitment = wide before ∧
+      get (wide market) t.accounts = some (.vk w) ∧ w.vk = u.vk ∧ w.commitment = wide com) ∧
+    ∃ (all : List Filled) (p q : ProofFission.Pool), all ≠ [] ∧ p.Ok ∧
+      ProofFission.fills (termsOf terms) p (all.map fun o => ⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat⟩) =
+        (q, all.map fun o => (⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat⟩, o.paid.toNat)) ∧
+      ys = all.map (fun o => chain H (o.leg tx inst asset)) ∧
+      ∀ (left : List Filled) (o : Filled) (right : List Filled), all = left ++ o :: right → o.Good H Q inst market asset ∧ o.slot = slot ∧
+        ∃ u v, AppliedLegs H Q cfg be inst tx slot start (left.map fun x => chain H (x.leg tx inst asset)) u ∧
+          AppliedLeg H Q cfg be inst tx slot u (chain H (o.leg tx inst asset)) v ∧
+          AppliedLegs H Q cfg be inst tx slot v (right.map fun x => chain H (x.leg tx inst asset)) mid ∧ PaidOwner o asset u v := by
+  have opens := openings_of_discharges queried decoded
+  rw [claims] at opens
+  have execution := applied_of_exec accepted txEq timeEq writes opens
+  obtain ⟨mid, finish, ran, last, tail⟩ := AppliedLegs.split ys execution
+  have finished : finish = t.accounts := tail
+  subst finish
+  obtain ⟨_, v, pr, skip, pool, vk, prev, _, moved⟩ := last.opened nb poolHash
+  refine ⟨mid, ran, ?_, ?_⟩
+  · obtain ⟨u, at_, _, _, final⟩ := legCfg_some moved
+    have eu := Account.vk.inj (Option.some.inj (at_.symm.trans pool))
+    subst u
+    exact ⟨v, v.after (⟨wide market, wide com, deltasOf d0 asset d1, pr, skip⟩ : Leg P), pool, vk, prev, by rw [final]; simp [get_put], rfl, rfl⟩
+  obtain ⟨tx', market', a, all, ne, good, legs, c1, e1, c2, outs⟩ := signed
+  obtain ⟨-, outs⟩ := List.cons.inj outs
+  obtain ⟨t, outs⟩ := List.append_inj outs rfl
+  obtain ⟨m, outs⟩ := List.append_inj outs rfl
+  obtain ⟨ea, d⟩ := List.cons.inj outs
+  have et := dg_of_words t
+  have em := dg_of_words m
+  subst tx' market' a
+  have digest := dg_of_words d
+  have eq : ys = all.map (fun o => chain H (o.leg tx inst asset)) := by
+    apply List.append_cancel_left (as := prior)
+    apply chain_eq nb hashed (ChainIn.append.2 ⟨(ChainIn.append.1 hashed).1, c1⟩)
+    simpa only [chain, chainFrom_append] using e1
   obtain ⟨_, _, p, q, ks, _, _, _, okp, f, _, _, _, dg, hin⟩ := pool_leg nb hl hk pools h
-  obtain rfl : ks = all.map Filled.slip := chain_eq nb hin hashed (dg.symm.trans digest)
-  refine ⟨poolOf p, poolOf q, okp, ?_⟩
-  simp only [List.map_map] at f
-  exact f
+  obtain rfl : ks = all.map Filled.slip := chain_eq nb hin c2 (dg.symm.trans digest)
+  refine ⟨all, poolOf p, poolOf q, ne, okp, ?_, eq, fun left o right position => ?_⟩
+  · simp only [List.map_map] at f
+    exact f
+  · have mem : o ∈ all := by rw [position]; exact List.mem_append_right _ List.mem_cons_self
+    rw [eq, position, List.map_append, List.map_cons] at ran
+    obtain ⟨u, v, front, step, back⟩ := AppliedLegs.split _ ran
+    obtain ⟨time, paid⟩ := step.paid nb token (good o mem) (legs o mem)
+    exact ⟨good o mem, time, u, v, front, step, back, paid⟩
 
-#assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program a_ledgers_leg_is_its_own pool_leg orders_are_filled
+#assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program a_ledgers_leg_is_its_own pool_leg
+  openings_of_discharges openings_of_found applied_of_legAllCfg applied_of_exec AppliedLeg.opened AppliedLegs.split signedAmounts AppliedLeg.paid orders_are_filled
 
 end PanZk.Zkvm.SolanaSquared.Closing
