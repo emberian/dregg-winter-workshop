@@ -7,6 +7,7 @@
 //! members costs that batch its seal and no more; the next lists have the action again.
 //!
 //! Test each demand against the state before the batch. Only higher-ranked transactions can take its room or conflict with its account ([`Lists::check`]).
+//! At an equal rate two demands rank by their digests. An action that no list names holds an account against a demand only at a higher rate: it is the sequencer's to make, and so is its digest.
 //! A batch without a seal opens no order and no envelope, but it is a batch: this holds back what a sequencer earns by its private orders, and does not stop a ledger whose sequencer leaves somebody out.
 //! What is signed for one slot of the ledger is good in one batch alone, so it is signed for the batch that the member names in its answer. A network where nobody sends anything makes no batch for a
 //! list's sake before that one.
@@ -171,6 +172,10 @@ impl Lists {
         }
         let entries = p.entries()?;
         let rank = |e: &TxEntry| (Reverse(e.fee_rate), e.digest);
+        // Whoever makes an action picks its digest. Between two that members were given, the lower one is nobody's choice against the other.
+        // The sequencer adds what it likes, as often as it takes to come out lower, so what no list names needs a higher rate.
+        let demanded = |e: &TxEntry| seen.lists.lists().iter().any(|l| l.entries.contains(e));
+        let outranks = |other: &TxEntry, e: &TxEntry| if demanded(other) { rank(other) < rank(e) } else { other.fee_rate > e.fee_rate };
         let mut owed = Vec::new();
         for (_, action) in missing {
             let item = PublicItem::from(action);
@@ -204,7 +209,7 @@ impl Lists {
             let mut tried = BTreeSet::new();
             for key in crate::book::touches(env, &item.action) {
                 for (other, candidate) in conflicts.get(&key).into_iter().flatten() {
-                    if rank(other) < rank(&e) && tried.insert(other.digest) {
+                    if outranks(other, &e) && tried.insert(other.digest) {
                         let mut pair = Draft::new(env, pre, &entries)?;
                         if pair.offer(env, (*candidate).clone()).is_ok() && pair.offer(env, item.clone()).is_err() {
                             excluded = true;
@@ -388,19 +393,25 @@ mod tests {
         let e = listed(&high).unwrap();
         assert_eq!(e.fee_rate, 50_000 / e.bytes);
         let seq = n.state.seq;
-        let mut accepts = |asked: &MempoolAction, included: &[MempoolAction]| {
-            let (l, a) = list(0, seq - 1, std::slice::from_ref(asked));
+        let mut all = |asked: &[MempoolAction], included: &[MempoolAction]| {
+            let (l, a) = list(0, seq - 1, asked);
             let mut lists = Lists::default();
             lists.hear(INST, &keys(), (seq, seq), l, a).unwrap();
             let p = PublicPart { inbox: n.state.ledger.inbox, items: included.iter().cloned().map(Into::into).collect(), ..Default::default() };
             lists.check(&mut n.member, Some(&n.state), seq, &p).is_ok()
         };
+        let mut accepts = |asked: &MempoolAction, included: &[MempoolAction]| all(std::slice::from_ref(asked), included);
         assert!(!accepts(&high, &[]));
         assert!(!accepts(&high, &[low.clone(), unrelated]));
         assert!(accepts(&low, &[high]));
         let (first, second) = if listed(&low).unwrap().digest < listed(&tie).unwrap().digest { (low, tie) } else { (tie, low) };
+        // At an equal rate what no list names holds the account against neither: a digest is its maker's to choose.
         assert!(!accepts(&first, std::slice::from_ref(&second)));
-        assert!(accepts(&second, &[first]));
+        assert!(!accepts(&second, std::slice::from_ref(&first)));
+        // Of two demands for one account the lower digest is owed, and the other is excused for it.
+        let both = [first.clone(), second.clone()];
+        assert!(all(&both, &[first]));
+        assert!(!all(&both, &[second]));
     }
 
     #[test]
