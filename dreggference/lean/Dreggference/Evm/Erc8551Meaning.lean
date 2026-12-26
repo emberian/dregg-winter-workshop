@@ -35,6 +35,13 @@ structure ForPolicy (p : Params) : Prop where
   unit : ∀ i : Fin 3, p.stepUnit i = 39 + 9 * i.val
   stepVerdict : p.stepVerdict = 62
 
+/-- The deployed verifier names the screening model, policy, circuits and their word layout. -/
+structure PolicyDeployment (p : Params) : Prop extends ForPolicy p where
+  model : p.model = modelCommitment policy
+  rules : p.policy = policyCommitment
+  claim : p.claimVk = screenVk policy
+  batch : p.batchVk = batchKey policy
+
 /-- The indices the contract hashes are the circuits' public words, in order. -/
 theorem publicPairs_words {p : Params} (h : ForPolicy p) (d : Nat) (o : Opening) : (publicPairs p d o).map (·.1) = (screenCircuit policy).pubIoWords := by
   rw [policy_words.1]
@@ -93,22 +100,32 @@ theorem batch_means {p : Params} {os : Nat → Opening} (ok : ∀ k, k < 2 ^ bat
 
 /-- **What a claim settled by proof means, from the contract's bytes**: a finished `settleProof` opened its digest as a claim about a withdrawal, on a proof that
 the pinned verifier accepted there; and if that proof's circuit has a trace, the verdict is the policy's. -/
-theorem settled_claim_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (r : Runs p ctx s) (hs : selector ctx = Sel.settleProof)
+theorem settled_claim_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (pin : PolicyDeployment p)
+    (r : Runs p ctx s) (hs : selector ctx = Sel.settleProof)
     (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished out t)) :
-    slot ctx t.world (at_ (asked ctx) 1) = 1 ∧ ∃ (o : Opening) (envelope : Bytes), o.Ok ∧ asked ctx = (o.claim p.model p.policy).digest ∧
-      Accepted p ctx s.world p.claimVk (rootOf (blockBytes (publicPairs p (asked ctx) o))) envelope ∧
+    slot ctx t.world (at_ (asked ctx) 1) = 1 ∧ ∃ (o : Opening) (envelope : Bytes), o.Ok ∧
+      asked ctx = (o.claim (modelCommitment policy) policyCommitment).digest ∧
+      (publicPairs p (asked ctx) o).map (·.1) = (screenCircuit policy).pubIoWords ∧
+      Accepted p ctx s.world (screenVk policy) (rootOf (blockBytes (publicPairs p (asked ctx) o))) envelope ∧
       (Backed (screenCircuit policy) (publicPairs p (asked ctx) o) → o.verdict = verdict policy o.withdrawal) := by
   obtain ⟨h1, o, envelope, ok, hd, ha⟩ := settled_by_proof r hs h
-  exact ⟨h1, o, envelope, ok, hd, ha, screened_means ok⟩
+  rw [pin.model, pin.rules] at hd
+  rw [pin.claim] at ha
+  exact ⟨h1, o, envelope, ok, hd, publicPairs_words pin.toForPolicy _ _, ha, screened_means ok⟩
 
 /-- The same of a batch: eight openings under the settled root, on one accepted proof. -/
-theorem settled_batch_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (r : Runs p ctx s) (hs : selector ctx = Sel.settleBatch)
+theorem settled_batch_means {p : Params} {ctx : CallContext} {s t : Frame.State} {out : Bytes} (pin : PolicyDeployment p)
+    (r : Runs p ctx s) (hs : selector ctx = Sel.settleBatch)
     (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished out t)) :
     slot ctx t.world (at_ (asked ctx) 2) = 2 ∧ ∃ (os : Nat → Opening) (envelope : Bytes), (∀ k, k < 2 ^ batchLog → (os k).Ok) ∧
-      asked ctx = batchRoot (fun k => ((os k).claim p.model p.policy).digest) ∧ Accepted p ctx s.world p.batchVk (rootOf (blockBytes (batchPairs p os))) envelope ∧
+      asked ctx = batchRoot (fun k => ((os k).claim (modelCommitment policy) policyCommitment).digest) ∧
+      (batchPairs p os).map (·.1) = (batchCircuit policy batchLog).pubIoWords ∧
+      Accepted p ctx s.world (batchKey policy) (rootOf (blockBytes (batchPairs p os))) envelope ∧
       (Backed (batchCircuit policy batchLog) (batchPairs p os) → ∀ k, k < 2 ^ batchLog → (os k).verdict = verdict policy (os k).withdrawal) := by
   obtain ⟨h1, os, envelope, ok, hd, ha⟩ := batch_by_proof r hs h
-  exact ⟨h1, os, envelope, ok, hd, ha, batch_means ok⟩
+  rw [pin.model, pin.rules] at hd
+  rw [pin.batch] at ha
+  exact ⟨h1, os, envelope, ok, hd, batchPairs_words pin.toForPolicy _, ha, batch_means ok⟩
 
 /-! ## Refutations -/
 
@@ -321,6 +338,7 @@ theorem under_batch {p : Params} {d root : Nat} {os : Nat → Opening} (hd : d <
       Clash (path.blocks d) (batchBlocks fun k => ((os k).claim p.model p.policy).digest) :=
   (open_batch hd (fun _ => keccak_lt _) path hw hh (hv.trans hr)).imp_left fun ⟨k, hk, e⟩ => ⟨k, hk, e, fun hb => batch_means ok hb k hk⟩
 
+#assert_std_axioms ofNat_small verdict_lt output_lt under_path Clash.mono abi_inj Path.value_lt tree_lt node_open open_tree Path.value_mem
 #assert_std_axioms settled_claim_means settled_batch_means under_batch screened_means batch_means step_means refuted_means honest_not_refuted open_batch publicPairs_words batchPairs_words stepPairs_words
 
 end Dreggference.Evm.Erc8551.Verifier
