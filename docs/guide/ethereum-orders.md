@@ -71,6 +71,17 @@ Gas under Jaune, with the opening verifier pinned (`Johnson128`, `2^16` variable
 
 Of `admitBatch`, about 1.84 million is the verifier's own run. A verifier of a circuit runs an opening like this one and the circuit's checks before it.
 
+**Under `KeccakSlabVerifierJ128` a batch is admitted in two transactions.** That verifier's whole run on the records circuit is about 22.3 million gas, and a transaction may have `2^24` = 16,777,216 since Osaka ([EIP-7825](https://eips.ethereum.org/EIPS/eip-7825)). The deployed verifier (`KeccakSlab.stagedJ128`, `KeccakSlabVerifier.lean`) has a second entry for it. `stageFront(bytes32 key, bytes32 statementsRoot, bytes envelope)` at the verifier runs the envelope's checks up to the opening of the commitment, and marks the Keccak-256 hash of the key's digest, the statements root and the call that the opening is made with: its selector, the 64 words that the checks leave, and the proof. It returns the 64 words, so whoever sends the second transaction reads them by a call first. `admitBatch` at the gate then carries that call as its `proof`. The verifier finds the mark and runs the commitment contract on exactly those bytes, with no mark it refuses, and the gate marks the root as before. A mark says only that these checks passed for this key and statement, so anybody may send either transaction, and a mark is good for any number of admissions.
+
+| Call, on a batch of two records (key 58,320 bytes, proof 73,050 bytes) | Gas | As a transaction |
+|---|---:|---:|
+| `stageFront` | 12,155,171 | 13,781,103 |
+| `admitBatch` | 10,179,173 | 11,387,577 |
+
+`evm-order-gate run` and `evm-crosschain-deploy run` send every transaction with `2^24` gas and fail when one that should succeed does not fit or a refusal is not a revert inside it; the test `the_escrow_settles_by_the_records` proves a batch and runs the first. `Crank.admit_staged_sound` (`KeccakSlabSound.lean`) is about the bytes: a finished `admitBatch` whose proof is such a call ran the commitment contract on it with the answer 1, and either an earlier finished `stageFront` at the verifier, for the gate's key and this batch's statements root, left exactly that call, or two byte strings that the theorem names have one Keccak-256 hash.
+
+**The first transaction does not fit a node's pool as it is.** Its call data is the whole envelope, 131,524 bytes for this batch, and go-ethereum's pool takes no transaction over 131,072 bytes (`txMaxSize`). Until the envelope is divided between the two transactions, or the key is kept in the chain, it has to be given to a block builder directly.
+
 What is missing is a circuit with an EVM verifier whose key fixes the circuit and whose public input is the statement. The circuit has to say that `root` is over the record accounts of `program` in a bank that the cluster of `genesis` finalized. A gate that was retired with the Solidity contracts made those checks on the EVM itself, for about 62 million gas a bank: the certificate, the footer that names the bank, the lattice hash of the changed accounts, the program's code and the record's address ([its note](../notes/solana-bank-gate.md)). The same checks as circuits are in `panzk/lean/Solana` and `panzk/lean/PanZk/Solana`, with a receiver of one slot's four proofs (`Solana.SlotReceipt`). None is joined to a tree of records or to an EVM verifier.
 
 ## The terms

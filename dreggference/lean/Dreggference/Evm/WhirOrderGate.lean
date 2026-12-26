@@ -774,6 +774,23 @@ theorem whirOrderGate_outcome {s t : Frame.State} {o : Bytes} (r : OrderEscrow.R
   obtain ⟨l, h1, -, hz⟩ := g
   exact ⟨l, h1, hz⟩
 
+/-- A successful `admitBatch` ran the pinned verifier on precisely the bytes supplied
+by the caller. This also covers a staged receipt forwarded unchanged to the verifier. -/
+theorem admitBatch_checked {s t : Frame.State} {o : Bytes}
+    (r : OrderEscrow.Runs (gate p) ctx s) (sel : selOf ctx = Sel.admitBatch)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) :
+    isAnchor ctx s.world (at_ ctx 68) ∧ isRoot ctx t.world (at_ ctx 4) ∧
+    latest ctx t.world = max (latest ctx s.world) (at_ ctx 36) ∧
+    AcceptedBy p ctx s.world (at_ ctx 36) (at_ ctx 4) (at_ ctx 68) (proofOf ctx) := by
+  obtain ⟨_, _, out⟩ := whirOrderGate_outcome r h
+  generalize t.world = after at out ⊢
+  cases out with
+  | admitted _ _ _ anc _ high root _ _ _ sent => exact ⟨anc, root, high, sent⟩
+  | opened _ _ x | anchorSet _ x | said x | saidRoot x | saidAnchor x | saidSeq x =>
+    exact absurd (sel.symm.trans x) (by decide)
+
+#assert_std_axioms admitBatch_checked
+
 /-! ## What the marks rest on -/
 
 /-- For a set `A` of roots: every marked root is in `A`, and every marked leaf is `depth` levels under a marked root. -/

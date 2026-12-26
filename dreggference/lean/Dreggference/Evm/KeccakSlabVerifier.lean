@@ -69,9 +69,7 @@ def pcsCallData : EvmStmt :=
       (eShl (eShr (eAdd (ld rPLEN) (pushNat 31)) (pushNat 5)) (pushNat 5)))]
 
 /-- `STATICCALL` the commitment contract; bubble its revert data; require it returned `1`. -/
-def callPcs : EvmStmt := seqList [
-  needF (eSload (pushNat slotPcs)) errProofFormat,
-  pcsCallData,
+def invokePcs : EvmStmt := seqList [
   mstore (pushNat 0x0c00) (pushNat 0),
   -- STATICCALL(gas, addr, argsOff, argsSize, retOff, retSize): push in reverse
   pushNat 32, pushNat 0x0c00, ld rKt, pushNat mFrontBig, eSload (pushNat slotPcs), eGas,
@@ -81,6 +79,10 @@ def callPcs : EvmStmt := seqList [
     returndataCopy (pushNat 0) (pushNat 0) eReturndataSize,
     eReturndataSize, pushNat 0, .halt .revertOp]),
   needF (eAnd (eGe eReturndataSize (pushNat 32)) (eEq (ld 0x0c00) (pushNat 1))) errProofFormat]
+
+/-- The one-call verifier builds the opening call immediately before executing it. -/
+def callPcs : EvmStmt := seqList [
+  needF (eSload (pushNat slotPcs)) errProofFormat, pcsCallData, invokePcs]
 
 /-- The structured program of `KeccakSlabVerifier` at `tier`, with `queriesEven` or `queriesOdd`
 queries by the parity of `code_word_vars` and `pow` grinding bits. -/
@@ -114,6 +116,77 @@ def keccakSlabVerifierAt (tier : Nat) : EvmProg :=
 def keccakSlabVerifierJ128 : EvmProg := keccakSlabVerifierAt 4
 def keccakSlabVerifierU80 : EvmProg := keccakSlabVerifierAt 3
 def keccakSlabVerifierJ106 : EvmProg := keccakSlabVerifierAt 5
+
+/-! ## Two transactions, with the same commitment call as `callPcs`
+
+The gate can keep its `admitBatch` ABI and its static call. A staged receipt starts with the
+`pcsVerify` selector where an ordinary envelope would have a 3 GB key length. The separate
+deployment below takes its PCS address in creation code. Only the front writes to storage.
+A relay can read the 64 hand-off words by simulating `stageFront` with eth_call. -/
+
+def stageSig := "stageFront(bytes32,bytes32,bytes)"
+def openingSig := "pcsVerify(uint256[64],bytes)"
+
+/-- Hash exactly two fixed-width words and the entire PCS call, including its selector,
+transcript, cursor, length and proof. Zero is reserved for the immutable PCS address. -/
+def stageKey : EvmStmt :=
+  eKeccakMem (pushNat (mFrontBig - 64)) (eAdd (pushNat 64) (ld rKt))
+
+def bindPacket : EvmStmt := seqList [
+  needF (eLt (ld rKt) (pushNat (2 ^ 32))) errProofFormat,
+  sw (mFrontBig - 64) (cd (pushNat 4)), sw (mFrontBig - 32) (cd (pushNat 36)),
+  needF stageKey errProofFormat]
+
+/-- Return the state as `uint256[64]`. A marker is reusable, so a different relayer
+can complete admission, and concurrent submissions cannot evict each other. -/
+def stageFront : EvmStmt := seqList [
+  needF (eSload (pushNat slotPcs)) errProofFormat,
+  seqList [parseEnvelope, bindEnvelope, frontRun], pcsCallData, bindPacket,
+  sstore stageKey (pushNat 1),
+  pushNat (32 * stateWords), pushNat (mFrontBig + 4), .halt .returnOp]
+
+def loadPacket : EvmStmt := seqList [
+  needF (eIsZero eCallvalue) errProofFormat,
+  needF (eEq (cd (pushNat 68)) (pushNat 96)) errProofFormat,
+  sw rKt (cd (pushNat 100)),
+  needF (eLt (ld rKt) (pushNat (2 ^ 32))) errProofFormat,
+  needF (eLe (eAdd (pushNat 132) (ld rKt)) eCalldataSize) errProofFormat,
+  calldataCopy (pushNat mFrontBig) (pushNat 132) (ld rKt)]
+
+def finalizePcs : EvmStmt := seqList [
+  needF (eSload (pushNat slotPcs)) errProofFormat,
+  loadPacket, bindPacket, needF (eSload stageKey) errProofFormat,
+  invokePcs, returnWords [pushNat 1]]
+
+def hasSelector (off : Nat) (sig : String) : EvmStmt :=
+  eEq (eShr (cd (pushNat off)) (pushNat 224)) (pushU32 (abiSelector32 sig))
+
+/-- J128 deployment with a creation-time PCS address. Ordinary receipts still run both
+phases in one call. The original initializable verifier and the other tiers are unchanged. -/
+def stagedJ128 : EvmProg := {
+  fns := keccakSlabVerifierJ128.fns
+  main := ifThenElse (hasSelector 0 stageSig) stageFront
+    (ifThenElse (hasSelector 0 "verifyReceipt(bytes32,bytes32,bytes)")
+      (ifThenElse (hasSelector 132 openingSig) finalizePcs
+        (seqList [seqList [parseEnvelope, bindEnvelope, frontRun], callPcs, returnWords [pushNat 1]]))
+      (ifThenElse (hasSelector 0 "pcs()") (returnWords [eSload (pushNat slotPcs)])
+        (revertErr "InvalidTerms()")))
+}
+
+#guard (abiSelector32 openingSig).toNat == 0xb6c76503
+#guard match stagedJ128.compile with | .ok c => c.size ≤ maxCodeSize | .error _ => false
+
+/-- Stage the envelope directly at the verifier. -/
+def stageData (vk root : Nat) (env : List UInt8) : List UInt8 :=
+  sel stageSig ++ w32 vk ++ w32 root ++ w32 96 ++ w32 env.length ++ env ++
+    List.replicate ((32 - env.length % 32) % 32) 0
+
+/-- The gate's proof argument in the second transaction. Omit the key, already verified
+in transaction one. Use precisely the ABI encoding built by `pcsCallData`. -/
+def stagedReceipt (env state : List UInt8) : List UInt8 :=
+  let proof := env.drop (4 + Jaune.Bytes.toNat (env.take 4))
+  sel openingSig ++ state ++ w32 (32 * (stateWords + 1)) ++ w32 proof.length ++
+    proof ++ List.replicate ((32 - proof.length % 32) % 32) 0
 
 -- The selector's array length is the state's.
 #guard stateWords == 64

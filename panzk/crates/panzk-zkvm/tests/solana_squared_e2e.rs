@@ -2582,9 +2582,39 @@ fn the_escrow_settles_by_the_records() {
     let gate = std::env::var_os("EVM_ORDER_GATE").expect("EVM_ORDER_GATE: the executable evm-order-gate of dreggference/lean");
     let stated = std::process::Command::new(&gate).arg("statement").arg(&dir).status().unwrap();
     let dry = std::process::Command::new(&gate).arg("dry").status().unwrap();
+    // With the batch's proof, `run` admits it under the compiled verifier in two transactions, the envelope's checks up to the opening and then the
+    // opening, and settles both orders. It sends every transaction with `2^24` gas (EIP-7825) and fails when one does not fit.
+    let admitted = stated.success() && {
+        records_envelope(&dir);
+        std::process::Command::new(&gate).arg("run").arg(&dir).status().unwrap().success()
+    };
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(ran.success(), "the escrow does not settle by them");
     assert!(stated.success() && dry.success(), "the gate of proved roots: statement {stated}, dry {dry}");
+    assert!(admitted, "the gate of proved roots does not admit the batch in two transactions of 2^24 gas, or an order does not settle by it");
+}
+
+/// `records.batch.j128.env` in `dir`, as `erc8551_screen <dir> j128` writes it: the key's length, the key, and a proof of the batch that
+/// `evm-order-gate statement` stated there (`records.wprg`, `records.pub`, `records.batch.in`).
+fn records_envelope(dir: &std::path::Path) {
+    use dsig_solana_wire::pcs::SolanaSecurityTier;
+    use dsig_solana_wire::prover::{encode_vk_payload, prove_solana_slab_with_tier, solve_lean_wprg_trace, verify_solana_slab_host};
+    use dsig_solana_wire::wprg::WprgView;
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let (wprg, public) = (read("records.wprg"), read("records.pub"));
+    assert_eq!(public[0], 0, "one copy of the circuit");
+    let circuit = WprgView::parse(&wprg).expect("a WPRG circuit");
+    let inputs: Vec<u64> = read("records.batch.in").chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let trace = solve_lean_wprg_trace(&circuit, &inputs).expect("every row defines a word");
+    let publics: Vec<(u16, u64)> = public[1..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).map(|w| (w, trace[w as usize])).collect();
+    let (vk, vk_digest) = encode_vk_payload(&wprg, &[], &[]);
+    let proved = prove_solana_slab_with_tier(&vk, &trace, &publics, SolanaSecurityTier::EvmJohnson128, &[0x5a; 32]);
+    assert_eq!(proved.vk_digest, vk_digest);
+    verify_solana_slab_host(&vk, &proved).expect("the host verifier accepts");
+    let mut envelope = (vk.len() as u32).to_be_bytes().to_vec();
+    envelope.extend_from_slice(&vk);
+    envelope.extend_from_slice(&proved.proof_bytes);
+    std::fs::write(dir.join("records.batch.j128.env"), envelope).unwrap();
 }
 
 /// The orders on L1; into `out`, if there is one, the terms and the record of the filled one and of the expired one, and what the escrow is called with.

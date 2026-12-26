@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MOST_GAS, admitBatch, bytes, deploy, hex, keccak, localNode, readBundle, setAnchorData } from "./deploy-crosschain-escrow.mjs";
+import { MOST_GAS, admitBatch, bytes, deploy, hex, keccak, localNode, readBundle, setAnchorData, stageFront, stagedReceipt } from "./deploy-crosschain-escrow.mjs";
 import * as onboarding from "../web/src/evm_onboarding.ts";
 
 const DATA = fileURLToPath(new URL("../../panzk/crates/panzk-zkvm/tests/data/", import.meta.url)), CALLS = join(DATA, "evm_crosschain_calls.json");
@@ -83,7 +83,7 @@ async function run() {
     };
     // A call that reverts with the number of its reason, as the contracts write it: four bytes or a SlabReject.
     const refuses = async (name, from, to, data, value = 0n) => {
-      await assert.rejects(rpc("eth_call", { from, to: to.address, data, value: "0x" + value.toString(16), gas: "0x4000000" }, "latest"), e => /revert/i.test(e.message), `${name} was taken`);
+      await assert.rejects(rpc("eth_call", { from, to: to.address, data, value: "0x" + value.toString(16), gas: "0x" + MOST_GAS.toString(16) }, "latest"), e => /revert/i.test(e.message), `${name} was taken`);
     };
     const asks = (to, data) => rpc("eth_call", { to: to.address, data }, "latest");
 
@@ -114,15 +114,23 @@ async function run() {
 
     const opens = r => selector("proveLeaf(bytes32,bytes32,uint256,bytes32[16])") + [batch.root, r.leaf, hex(word(r.index)), ...r.siblings].map(w => w.slice(2)).join("");
     const envelope = new Uint8Array(readFileSync(join(dir, "records.batch0.j128.env")));
-    const changed = envelope.slice(); changed[changed.length - 1] ^= 1;
+    const front = stageFront(b.records.vkDigest, batch.statementsRoot, envelope);
+    const state = bytes(await rpc("eth_call", { from: anyone, to: verifier.address, data: front, gas: "0x" + MOST_GAS.toString(16) }, "latest"));
+    const packet = stagedReceipt(envelope, state), changed = Uint8Array.from(packet), moved = Uint8Array.from(packet);
+    changed[changed.length - 1] ^= 1; moved[4 + 32 * 61] ^= 1;
     await refuses("settle, before the batch", anyone, escrow, c.settle);
-    await refuses("admitBatch, before setAnchor", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, envelope));
+    await refuses("admitBatch, before setAnchor", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, packet));
     await does("setAnchor", gate.built.anchorAuthority, gate, setAnchorData(batch.anchor));
     assert.equal(BigInt(await asks(gate, selector("anchored(bytes32)") + batch.anchor.slice(2))), 1n);
-    await refuses("admitBatch, another root", anyone, gate, admitBatch(hex(of(32, 5)), batch.seq, batch.anchor, envelope));
-    await refuses("admitBatch, another number", anyone, gate, admitBatch(batch.root, batch.seq + 1, batch.anchor, envelope));
+    await refuses("admitBatch, before stageFront", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, packet));
+    await refuses("stageFront, another statement", anyone, verifier, stageFront(b.records.vkDigest, hex(of(32, 5)), envelope));
+    await does("stageFront", anyone, verifier, front);
+    assert.equal(BigInt(await asks(gate, selector("latest()"))), 0n);
+    await refuses("admitBatch, another root", anyone, gate, admitBatch(hex(of(32, 5)), batch.seq, batch.anchor, packet));
+    await refuses("admitBatch, a changed transcript", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, moved));
+    await refuses("admitBatch, another number", anyone, gate, admitBatch(batch.root, batch.seq + 1, batch.anchor, packet));
     await refuses("admitBatch, a changed proof", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, changed));
-    await does("admitBatch", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, envelope));
+    await does("admitBatch", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, packet));
     await refuses("settle, before its record is opened", anyone, escrow, c.settle);
     await does("proveLeaf", anyone, gate, opens(batch.records[0]));
     await does("settle, filled", anyone, escrow, c.settle);
@@ -135,7 +143,7 @@ async function run() {
     await refuses("settle the expired one twice", anyone, escrow, c.settleLate);
 
     writeFileSync(join(dir, "gas-node.json"), JSON.stringify(gas, null, 2) + "\n");
-    for (const [k, v] of Object.entries(gas)) console.log(`${k}: ${v} gas${v > MOST_GAS ? ", more than a transaction may have on Ethereum" : ""}`);
+    for (const [k, v] of Object.entries(gas)) { assert.ok(v < MOST_GAS, `${k} took ${v} gas`); console.log(`${k}: ${v} gas`); }
     console.log("ok: an order filled, an order expired and a forced entry");
   } finally { n.stop(); }
 }

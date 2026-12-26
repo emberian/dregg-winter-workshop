@@ -166,7 +166,7 @@ structure Linked where
 def Linked.all (l : Linked) : List Contract := [l.pcs, l.verifier, l.gate, l.escrow, l.inbox]
 
 def pcsAbi : List Abi := [⟨"pcsVerify(uint256[64],bytes)", (abiSelector32 "pcsVerify(uint256[64],bytes)").toNat, "abi", false⟩]
-def verifierAbi : List Abi := ["verifyReceipt(bytes32,bytes32,bytes)", "initialize(address)", "pcs()"].map fun s => ⟨s, (abiSelector32 s).toNat, "abi", false⟩
+def verifierAbi : List Abi := ["verifyReceipt(bytes32,bytes32,bytes)", KeccakSlab.stageSig, "pcs()"].map fun s => ⟨s, (abiSelector32 s).toNat, "abi", false⟩
 def gateAbi : List Abi := [
   ⟨"admitBatch(bytes32,uint64,bytes32,bytes)", Sel.admitBatch, "abi", false⟩,
   ⟨"proveLeaf(bytes32,bytes32,uint256,bytes32[16])", Sel.proveLeaf, "abi", false⟩,
@@ -201,7 +201,7 @@ def link (s : Setup) : Except String Linked := do
     throw "a path that does not end at its root"
   let pcsCode ← compiled "KeccakSlabPcs" KeccakSlab.Pcs.keccakSlabPcsProg.compile
   let pcs := make "KeccakSlabPcs" pcsCode (initOf [] pcsCode) [] pcsAbi
-  let verifierCode ← compiled "KeccakSlabVerifierJ128" KeccakSlab.keccakSlabVerifierJ128.compile
+  let verifierCode ← compiled "KeccakSlabVerifierJ128" KeccakSlab.stagedJ128.compile
   let verifier := make "KeccakSlabVerifierJ128" verifierCode (verifierInit pcs.address verifierCode) [("pcs", jaddr pcs.address)] verifierAbi [(0, pcs.address)]
   if small : s.program < 2 ^ 256 ∧ s.genesis < 2 ^ 256 ∧ s.minSlot < 2 ^ 63 then
     let cfg := RecordsConfig.mk s.program s.genesis s.minSlot small
@@ -291,6 +291,7 @@ def Batch.json (cfg : RecordsConfig) (b : Batch) : Json :=
   let rows := treeRows b.leaves
   .mkObj [
     ("seq", .num b.seq), ("root", jword b.root), ("bankHash", jword b.bankHash), ("anchor", jword (batchAnchor cfg b)),
+    ("statementsRoot", jword (SolanaRecordsWprg.recordsStatementsRoot cfg b.seq b.root (batchAnchor cfg b))),
     ("records", .arr (b.leaves.zipIdx.map fun (l, i) => Json.mkObj [("leaf", jword l), ("index", .num i),
       ("siblings", .arr ((pathFrom rows i).map jword).toArray)]).toArray)]
 
@@ -360,12 +361,12 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let c ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir / "calls.json")) >>= callsOf)
   let envelope := (← IO.FS.readBinFile (dir / "records.batch0.j128.env")).toList
   let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
-  -- More than a transaction may have: the verifier's run on this circuit is longer than that.
-  let admits (w : Jaune.State) (d : List UInt8) : Sent := send w c.now 0xa11 l.gate.address 0 d (2 ^ 26)
+  let admits (w : Jaune.State) (d : List UInt8) : Sent := send w c.now 0xa11 l.gate.address 0 d
   let gas ← IO.mkRef ([] : List (String × Json))
   let does (what : String) (s : Sent) : IO Jaune.State := do
     check s!"{what} was refused with {hexOf s.output}" s.ok
-    IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction{if s.tx > 2 ^ 24 then ", more than one may have" else ""}"
+    check s!"{what} took {s.tx} gas" (s.tx < 2 ^ 24)
+    IO.println s!"{what}: {s.gas} gas, {s.tx} as a transaction"
     (← IO.getStdout).flush
     gas.modify (· ++ [(what, .mkObj [("call", .num s.gas), ("transaction", .num s.tx)])])
     return s.world
@@ -402,10 +403,19 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let rows := treeRows b.leaves
   let opens (leaf i : Nat) : List UInt8 := selector Sel.proveLeaf ++ abi ([b.root, leaf, i] ++ pathFrom rows i)
   refuses "settle, before the batch" (send w c.now anyone escrowA 0 c.settle)
-  refuses "admitBatch, another root" (admits w (admit (b.root ^^^ 1) b.seq envelope))
-  refuses "admitBatch, another number" (admits w (admit b.root (b.seq + 1) envelope))
-  refuses "admitBatch, a changed proof" (admits w (admit b.root b.seq (envelope.modify (envelope.length - 1) (· ^^^ 1))))
-  w ← does "admitBatch" (admits w (admit b.root b.seq envelope))
+  let sr := SolanaRecordsWprg.recordsStatementsRoot l.cfg b.seq b.root anchor
+  let front := send w c.now anyone verifierA 0 (KeccakSlab.stageData (vkDigest l.cfg) sr envelope)
+  let staged ← does "stageFront" front
+  check "the 64 hand-off words" (front.output.length == 32 * KeccakSlab.stateWords)
+  check "staging alone cannot admit" (asks staged gateA Sel.admitted [b.root] == 0 && asks staged gateA Sel.latest [] == 0)
+  let packet := KeccakSlab.stagedReceipt envelope front.output
+  refuses "admitBatch before staging" (admits w (admit b.root b.seq packet))
+  w := staged
+  refuses "admitBatch, a changed transcript" (admits w (admit b.root b.seq (packet.modify (4 + 32 * KeccakSlab.hoWords) (· ^^^ 1))))
+  refuses "admitBatch, another root" (admits w (admit (b.root ^^^ 1) b.seq packet))
+  refuses "admitBatch, another number" (admits w (admit b.root (b.seq + 1) packet))
+  refuses "admitBatch, a changed proof" (admits w (admit b.root b.seq (packet.modify (packet.length - 1) (· ^^^ 1))))
+  w ← does "admitBatch" (admits w (admit b.root b.seq packet))
   check "the root" (asks w gateA Sel.admitted [b.root] == 1 && asks w gateA Sel.latest [] == b.seq)
   refuses "settle, before its record is opened" (send w c.now anyone escrowA 0 c.settle)
   w ← does "proveLeaf" (send w c.now anyone gateA 0 (opens leaf 0))

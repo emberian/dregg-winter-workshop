@@ -55,7 +55,10 @@ export function readBundle(dir) {
   const { anchorAuthority } = gate.built;
   need(bytes(anchorAuthority).length === 20 && BigInt(anchorAuthority) !== 0n, "The gate needs a nonzero anchor authority.");
   has(gate, gate.runtime, "anchorAuthority", anchorAuthority);
-  for (const { anchor } of b.records.batches) need(bytes(anchor).length === 32 && BigInt(anchor) !== 0n, "Invalid batch anchor.");
+  for (const { anchor, statementsRoot } of b.records.batches) {
+    need(bytes(anchor).length === 32 && BigInt(anchor) !== 0n, "Invalid batch anchor.");
+    need(bytes(statementsRoot).length === 32, "Invalid statements root.");
+  }
   has(escrow, escrow.runtime, "gate", gate.address);
   for (const k of ["origin", "target"]) has(escrow, escrow.runtime, k, b[k]);
   for (const c of [gate, escrow]) for (const k of ["program", "genesis"]) has(c, c.runtime, k, b[k]);
@@ -105,7 +108,7 @@ export async function deploy(rpc, b, send) {
 
 /** A private node on this machine, on the chain `chainId`. Anybody's address sends there. */
 export async function localNode(chainId, { timestamp } = {}) {
-  // Prague, and long blocks: a call that is too long for a chain is measured and not cut off. `MOST_GAS` is what is compared.
+  // Prague has no cap of its own on a transaction, so every one is sent with `MOST_GAS` and fails beyond it.
   const anvil = [process.env.ANVIL, join(homedir(), ".foundry/bin/anvil")].find(p => p && existsSync(p)) ?? "anvil";
   // It takes a free port and says which.
   const child = spawn(anvil, ["--host", "127.0.0.1", "--port", "0", "--hardfork", "prague", "--gas-limit", "1000000000", "--chain-id", String(chainId), ...(timestamp ? ["--timestamp", String(timestamp)] : [])], { stdio: ["ignore", "pipe", "inherit"] });
@@ -119,7 +122,7 @@ export async function localNode(chainId, { timestamp } = {}) {
   const send = async tx => {
     await rpc("anvil_impersonateAccount", tx.from);
     const { name: _, creates: __, ...call } = tx;
-    const hash = await rpc("eth_sendTransaction", { gas: "0x4000000", ...call });
+    const hash = await rpc("eth_sendTransaction", { gas: `0x${MOST_GAS.toString(16)}`, ...call });
     for (let i = 0; i < 200; i++) { const r = await rpc("eth_getTransactionReceipt", hash); if (r) return r; await new Promise(f => setTimeout(f, 25)); }
     throw new Error("a transaction was not mined");
   };
@@ -127,10 +130,24 @@ export async function localNode(chainId, { timestamp } = {}) {
 }
 
 const word = n => { const w = Buffer.alloc(32); w.write(BigInt(n).toString(16).padStart(64, "0"), "hex"); return w; };
-/** The call that admits a batch by its envelope: the key's length, the key and the proof. */
+const padded = e => Buffer.concat([e, Buffer.alloc((32 - e.length % 32) % 32)]);
+const selector = s => bytes(keccak(Buffer.from(s)).slice(0, 10));
+/** The words that the front hands to the opening, and the selector of the call that takes them. */
+const STATE_WORDS = 64, OPENING = "pcsVerify(uint256[64],bytes)";
+/** The first transaction, to the verifier: it checks the envelope (the key's length, the key and the proof) up to the opening, marks it, and returns the 64 words. */
+export const stageFront = (vk, statementsRoot, e) => hex(Buffer.concat([
+  selector("stageFront(bytes32,bytes32,bytes)"), bytes(vk), bytes(statementsRoot), word(96), word(e.length), padded(e)
+]));
+/** What the second transaction gives the gate as its proof: the opening's call, on the words that the first returned. */
+export const stagedReceipt = (e, state) => {
+  need(state.length === 32 * STATE_WORDS, "The front returned another number of words.");
+  const proof = e.subarray(4 + Buffer.from(e.buffer, e.byteOffset, 4).readUInt32BE());
+  return Buffer.concat([selector(OPENING), state, word(32 * (STATE_WORDS + 1)), word(proof.length), padded(proof)]);
+};
+/** The call that admits a batch, by a staged receipt or by a whole envelope. */
 export const admitBatch = (root, seq, anchor, e) => hex(Buffer.concat([
   bytes(keccak(Buffer.from("admitBatch(bytes32,uint64,bytes32,bytes)")).slice(0, 10)),
-  bytes(root), word(seq), bytes(anchor), word(128), word(e.length), e, Buffer.alloc((32 - e.length % 32) % 32)
+  bytes(root), word(seq), bytes(anchor), word(128), word(e.length), padded(e)
 ]));
 export const setAnchorData = anchor => keccak(Buffer.from("setAnchor(bytes32)")).slice(0, 10) + anchor.slice(2);
 
@@ -142,13 +159,17 @@ async function rehearse(b, dir) {
     for (const a of [from, anchorAuthority]) await n.rpc("anvil_setBalance", a, "0x3635c9adc5dea00000");
     const gas = await deploy(n.rpc, b, tx => n.send({ ...tx, from }));
     need(Object.keys(await deploy(n.rpc, b, () => { throw new Error("sent twice"); })).length === 0, "Running it again sends something.");
-    for (const [i, { root, seq, anchor }] of b.records.batches.entries()) {
+    for (const [i, { root, seq, anchor, statementsRoot }] of b.records.batches.entries()) {
       const at = join(dir, `records.batch${i}.j128.env`);
       if (!existsSync(at)) { console.log(`Batch ${seq} has no proof here, so what admitting it takes is not known.`); continue; }
       const registered = await n.send({ from: anchorAuthority, to: gate.address, value: "0x0", data: setAnchorData(anchor) });
       need(BigInt(registered.status) === 1n, `The gate refuses the anchor of batch ${seq}.`);
       gas[`setAnchor ${seq}`] = Number(BigInt(registered.gasUsed));
-      const r = await n.send({ from, to: gate.address, value: "0x0", data: admitBatch(root, seq, anchor, readFileSync(at)) });
+      const envelope = readFileSync(at), front = { from, to: b.contracts[1].address, value: "0x0", data: stageFront(b.records.vkDigest, statementsRoot, envelope) };
+      const state = bytes(await n.rpc("eth_call", { ...front, gas: `0x${MOST_GAS.toString(16)}` }, "latest")), staged = await n.send(front);
+      need(BigInt(staged.status) === 1n, `The verifier refuses the front of batch ${seq}.`);
+      gas[`stageFront ${seq}`] = Number(BigInt(staged.gasUsed));
+      const r = await n.send({ from, to: gate.address, value: "0x0", data: admitBatch(root, seq, anchor, stagedReceipt(envelope, state)) });
       need(BigInt(r.status) === 1n, `The gate refuses the proof of batch ${seq}.`);
       gas[`admitBatch ${seq}`] = Number(BigInt(r.gasUsed));
     }

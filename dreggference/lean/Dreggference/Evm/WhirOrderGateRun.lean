@@ -19,10 +19,14 @@ import Dreggference.Evm.SendRun
 `madeRoot` (`verdict = 0`), and writes the `V_solana_records_wprg` verifying key (`records.vk`,
 `records.wprg`, `records.vk.bin`), prover inputs (`records.pub`, `records.batch.in`), the
 `SolanaKeccakSlab` statements roots (`batch.sroot`, `made.sroot`), and the public-word blocks
-(`batch.pub.bin`, `made.pub.bin`). `run` deploys the compiled bytes of `KeccakSlabVerifierJ128`,
-`KeccakSlabPcs` (initialized once at `slotPcs = 0`), `WhirOrderGate.gate` pinned to
-`V_solana_records_wprg`, and `OrderEscrow.escrow`, registers the batch anchor, admits the batch, opens both leaves, and settles
-both orders.
+(`batch.pub.bin`, `made.pub.bin`). `run` deploys the compiled bytes of `KeccakSlab.stagedJ128` (the J128
+verifier with the two-transaction entry, its `KeccakSlabPcs` address at `slotPcs = 0` from creation),
+`KeccakSlabPcs`, `WhirOrderGate.gate` pinned to `V_solana_records_wprg`, and `OrderEscrow.escrow`, and
+registers the batch anchor. It admits the batch in two transactions: `stageFront` at the verifier runs
+the envelope's checks up to the opening and marks the opening's call, and `admitBatch` at the gate hands
+that call to the verifier, which finds the mark and runs `KeccakSlabPcs` on it. Then it opens both
+leaves and settles both orders. Every transaction is sent with `2 ^ 24` gas (EIP-7825) and `replay`
+fails when one that should succeed does not fit, or when a refusal is not a revert inside that gas.
 
 In the forgery section, `made` is a tree over a forged record that no Solana program wrote (claiming
 the expired order was filled for `strangerA`). The fixture authority registers the honest batch
@@ -200,23 +204,20 @@ def statements (dir : System.FilePath) : IO UInt32 := do
   IO.println s!"made: root {hex madeRoot}, statement {hex (statement pl.gate 1 madeRoot pl.anchor)}, sroot {hex madeSroot}"
   return 0
 
-def run (dir : System.FilePath) : IO UInt32 := do
-  let (filled, fill, late, expired, pl) ← inputs dir
-  let envelopePath := dir / "records.batch.j128.env"
-  let proofPath ← if ← envelopePath.pathExists then pure envelopePath else pure (dir / "batch.proof")
-  let proof := (← IO.FS.readBinFile proofPath).toList
+abbrev Rehearsal := StateT (Array String) (Except String)
+
+/-- Pure replay for a supplied proof. The command and the executable gas regression use
+the same transactions, including the staged bad opening and the stranger's settlement. -/
+def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UInt8)
+    (madeProofOpt : Option (List UInt8) := none) : Rehearsal Unit := do
+  let say (line : String) : Rehearsal Unit := modify (·.push line)
   let (root, madeRoot) := (rootOf pl.leaves, rootOf [leafOf pl.made])
-  let madePath := dir / "made.proof"
-  let madeProofOpt : Option (List UInt8) ← if ← madePath.pathExists then
-      pure (some (← IO.FS.readBinFile madePath).toList)
-    else
-      pure none
-  let verifier := match keccakSlabVerifierJ128.compile with | .ok b => b | .error _ => .empty
+  let verifier := match KeccakSlab.stagedJ128.compile with | .ok b => b | .error _ => .empty
   let pcs := match keccakSlabPcsProg.compile with | .ok b => b | .error _ => .empty
   let (e, g, g') := (codeOf (OrderEscrow.escrow pl.escrow), codeOf (gate pl.gate), codeOf (gate pl.other))
   if e.size = 0 ∨ g.size = 0 ∨ g'.size = 0 ∨ verifier.size = 0 ∨ pcs.size = 0 then
-    throw (.userError "a contract does not compile")
-  IO.println s!"escrow {e.size} bytes, gate {g.size} bytes, verifierJ128 {verifier.size} bytes, pcs {pcs.size} bytes, proof {proof.length} bytes"
+    throw "a contract does not compile"
+  say s!"escrow {e.size} bytes, gate {g.size} bytes, verifierJ128 {verifier.size} bytes, pcs {pcs.size} bytes, proof {proof.length} bytes"
   let maker := num ((filled.drop 224).take 32)
   let amount := num ((filled.drop 128).take 16)
   let payee := num (fill.drop 177)
@@ -230,56 +231,69 @@ def run (dir : System.FilePath) : IO UInt32 := do
   w := w.addBalance (adr maker) (Nat.toU256 (10 * amount))
   let bal (w : Jaune.State) (a : Nat) : Nat := (w.get (adr a)).balance.toNat
   let (fund, settle, admit, open_) := (fundData, settleData, admitData, openData)
-  -- Measure the entire admission even when it costs more than one transaction allows.
-  let send (state : Jaune.State) (timestamp src dst value : Nat) (data : List UInt8) : Sent :=
-    let limit := if data.take 4 == selector Sel.admitBatch then 2 ^ 26 else 2 ^ 24
-    Dreggference.Evm.Erc8551.Run.send state timestamp src dst value data limit
   let reads (w : Jaune.State) (sel k : Nat) : Nat := num (send w 2000 anyoneA gateA 0 (selector sel ++ abi [k])).output
   let last (w : Jaune.State) : Nat := num (send w 2000 anyoneA gateA 0 (selector Sel.latest)).output
-  let check (what : String) (ok : Bool) : IO Unit := unless ok do throw (.userError what)
-  let does (what : String) (s : Sent) : IO Jaune.State := do
+  let check (what : String) (ok : Bool) : Rehearsal Unit := unless ok do throw what
+  let does (what : String) (s : Sent) : Rehearsal Jaune.State := do
     check what s.ok
-    let warning := if s.tx > 2 ^ 24 then " (exceeds transaction budget)" else ""
-    IO.println s!"{what}: {s.gas} gas, {s.tx} transaction gas{warning}"
+    check s!"{what} took {s.tx} gas" (s.tx < 2 ^ 24)
+    say s!"{what}: {s.gas} gas, {s.tx} transaction gas"
     return s.world
-  let refuses (what : String) (s : Sent) : IO Unit := check s!"{what} was taken" (!s.ok)
+  let refuses (what : String) (s : Sent) : Rehearsal Unit :=
+    check s!"{what} did not revert within budget" (!s.ok && s.tx < 2 ^ 24 && s.output != [0xff] && s.output != [0xfe])
   check "the paths" (climbs leaf0 0 (pathOf pl.leaves 0) == root && climbs leaf1 1 (pathOf pl.leaves 1) == root &&
     climbs madeLeaf 0 (pathOf [madeLeaf] 0) == madeRoot)
-  -- Uninitialized verifier (`slotPcs = 0`) refuses every proof before `initialize(pcsA)`.
+  let stage (env : List UInt8) := KeccakSlab.stageData pl.gate.vk (statementsRoot pl.gate 1 root pl.anchor) env
+  -- The staged deployment only accepts the PCS address from its creation code.
   refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 (setAnchorData pl.anchor))
   refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0))
   refuses "admitBatch before setAnchor" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof))
   w ← does "setAnchor(pl.anchor)" (send w 2000 anchorAuthA gateA 0 (setAnchorData pl.anchor))
   w ← does "setAnchor(pl.anchor) on otherGate" (send w 2000 anchorAuthA otherGateA 0 (setAnchorData pl.anchor))
   check "anchor registered" (reads w Sel.anchored pl.anchor == 1 && reads w Sel.anchored 0 == 0)
-  refuses "admitBatch before initialize(pcsA)" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof))
-  w ← does "initialize(pcsA)" (send w 900 anyoneA verifierA 0 (initPcsData pcsA))
+  refuses "stageFront with no PCS" (send w 2000 anyoneA verifierA 0 (stage proof))
+  w := w.setStorageValue (adr verifierA) (Nat.toU256 KeccakSlab.slotPcs) (Nat.toU256 pcsA)
   check "verifier pcs() == pcsA" (num (send w 900 anyoneA verifierA 0 pcsQueryData).output == pcsA)
-  refuses "initialize(pcsA) twice" (send w 900 anyoneA verifierA 0 (initPcsData pcsA))
+  refuses "initialize(pcsA)" (send w 900 anyoneA verifierA 0 (initPcsData pcsA))
   w ← does "fund" (send w 900 maker escrowA amount (fund filled))
   w ← does "fund" (send w 900 maker escrowA amount (fund late))
-  let funded := w
   -- Before any root: no leaf is known, none can be opened, and nothing settles.
   check "a new gate knows nothing" (reads w OrderEscrow.Sel.known leaf0 == 0 && reads w Sel.admitted root == 0 && last w == 0)
   refuses "a question with ether" (send w 2000 maker gateA 1 (selector OrderEscrow.Sel.known ++ abi [leaf0]))
   refuses "a question cut short" (send w 2000 anyoneA gateA 0 (selector OrderEscrow.Sel.known ++ (abi [leaf0]).dropLast))
   refuses "a settlement with no root" (send w 2000 anyoneA escrowA 0 (settle filled fill))
   refuses "a leaf under a root not admitted" (send w 2000 anyoneA gateA 0 (open_ root leaf0 0 (pathOf pl.leaves 0)))
-  -- The proof is of this root, at this sequence number, under this anchor and key, whole.
-  refuses "the proof for another root" (send w 2000 anyoneA gateA 0 (admit madeRoot 1 pl.anchor proof))
-  refuses "the proof at another sequence number" (send w 2000 anyoneA gateA 0 (admit root 2 pl.anchor proof))
-  refuses "the proof at sequence number 0" (send w 2000 anyoneA gateA 0 (admit root 0 pl.anchor proof))
-  refuses "the proof under an unregistered anchor" (send w 2000 anyoneA gateA 0 (admit root 1 (pl.anchor ^^^ 1) proof))
-  refuses "the proof under another key" (send w 2000 anyoneA otherGateA 0 (admit root 1 pl.anchor proof))
-  refuses "a proof cut short" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof.dropLast))
-  for i in [0, 40, proof.length / 2, proof.length - 1] do
-    refuses s!"a changed proof, byte {i}" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor (proof.modify i (· ^^^ 1))))
-  refuses "ether with a proof" (send w 2000 maker gateA 1 (admit root 1 pl.anchor proof))
-  w ← does "admitBatch" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof))
+  -- Stage only the honest statement. The marker is not a gate mark.
+  refuses "stageFront with a changed key" (send w 2000 anyoneA verifierA 0 (stage (proof.modify 40 (· ^^^ 1))))
+  let front := send w 2000 anyoneA verifierA 0 (stage proof)
+  let staged ← does "stageFront" front
+  check "the front returned 64 words" (front.output.length == 32 * KeccakSlab.stateWords)
+  check "staging alone cannot admit" (reads staged Sel.admitted root == 0 && last staged == 0)
+  let packet := KeccakSlab.stagedReceipt proof front.output
+  refuses "no staged marker" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
+  w := staged
+  let funded := w
+  refuses "the proof for another root" (send w 2000 anyoneA gateA 0 (admit madeRoot 1 pl.anchor packet))
+  refuses "the proof at another sequence number" (send w 2000 anyoneA gateA 0 (admit root 2 pl.anchor packet))
+  refuses "the proof at sequence number 0" (send w 2000 anyoneA gateA 0 (admit root 0 pl.anchor packet))
+  refuses "the proof under an unregistered anchor" (send w 2000 anyoneA gateA 0 (admit root 1 (pl.anchor ^^^ 1) packet))
+  refuses "the proof under another key" (send w 2000 anyoneA otherGateA 0 (admit root 1 pl.anchor packet))
+  refuses "a proof cut short" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet.dropLast))
+  for i in [4, 40, 4 + 32 * KeccakSlab.hoWords, 4 + 32 * 63, packet.length / 2, packet.length - 1] do
+    refuses s!"a changed packet, byte {i}" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor (packet.modify i (· ^^^ 1))))
+  refuses "ether with a proof" (send w 2000 maker gateA 1 (admit root 1 pl.anchor packet))
+  -- A bad opening can pass every front check. Even with a genuine marker for that
+  -- packet, the gate must still ask the PCS contract before it admits the root.
+  let bad := proof.modify (proof.length - 1) (· ^^^ 1)
+  let badFront := send w 2000 strangerA verifierA 0 (stage bad)
+  w ← does "stageFront, bad opening" badFront
+  refuses "a staged bad opening" (send w 2000 strangerA gateA 0 (admit root 1 pl.anchor (KeccakSlab.stagedReceipt bad badFront.output)))
+  check "the bad opening admitted nothing" (reads w Sel.admitted root == 0 && last w == 0)
+  w ← does "admitBatch" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
   let marks (w : Jaune.State) := (reads w Sel.admitted root, last w, reads w OrderEscrow.Sel.known leaf0, reads w OrderEscrow.Sel.known root,
     reads w Sel.admitted leaf0)
   check "the root is admitted" (marks w == (1, 1, 0, 0, 0))
-  w ← does "admitBatch, again" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor proof))
+  w ← does "admitBatch, again" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
   check "the batch again changes nothing" (marks w == (1, 1, 0, 0, 0))
   -- A leaf is known once it is opened, by its own path.
   refuses "a settlement before the leaf is opened" (send w 2000 anyoneA escrowA 0 (settle filled fill))
@@ -304,7 +318,7 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let before := bal w maker
   w ← does "settle, expired" (send w 2000 anyoneA escrowA 0 (settle late expired))
   check "the maker's ether" (bal w maker == before + amount && bal w escrowA == 0)
-  IO.println "the batch's checks passed"
+  say "the batch's checks passed"
   -- Keep the registered anchor fixed while changing the root and trying two bank hashes.
   check "V_solana_records_wprg solver accepts honest batch (verdict = 1)"
     (traceCheck pl.cfg (recordsWitnessInputs pl.cfg 1 root pl.anchor pl.bankHash) 1#64)
@@ -313,13 +327,27 @@ def run (dir : System.FilePath) : IO UInt32 := do
      traceCheck pl.cfg (recordsWitnessInputs pl.cfg 1 madeRoot pl.anchor (pl.bankHash ^^^ 1)) 0#64)
   let b := funded
   refuses "strangerA setAnchor for madeRoot" (send b 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 madeRoot pl.bankHash)))
-  refuses "the batch's proof replayed for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor proof))
+  refuses "the batch's proof replayed for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor packet))
   if let some madeProof := madeProofOpt then
     refuses "admitBatch, a made.proof for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor madeProof))
   refuses "proveLeaf, the made record" (send b 2000 strangerA gateA 0 (open_ madeRoot madeLeaf 0 (pathOf [madeLeaf] 0)))
-  refuses "settle, by the made record" (send b 2000 strangerA escrowA 0 (settle late pl.made))
-  check "the stranger's ether" (bal b strangerA == 0)
-  IO.println "the made root: no trace with the bank hashes tried, its proofs refused, and the stranger received 0"
+  let forged := send b 2000 strangerA escrowA 0 (settle late pl.made)
+  refuses "settle, by the made record" forged
+  check "the stranger's ether" (bal forged.world strangerA == 0 && bal forged.world escrowA == 2 * amount)
+  say "the made root: no trace with the bank hashes tried, its proofs refused, and the stranger received 0"
+
+def run (dir : System.FilePath) : IO UInt32 := do
+  let (filled, fill, late, expired, pl) ← inputs dir
+  let envelopePath := dir / "records.batch.j128.env"
+  let proofPath ← if ← envelopePath.pathExists then pure envelopePath else pure (dir / "batch.proof")
+  let proof := (← IO.FS.readBinFile proofPath).toList
+  let madePath := dir / "made.proof"
+  let madeProofOpt : Option (List UInt8) ← if ← madePath.pathExists then
+      pure (some (← IO.FS.readBinFile madePath).toList)
+    else
+      pure none
+  let (_, log) ← IO.ofExcept ((replay filled fill late expired pl proof madeProofOpt).run #[])
+  for line in log do IO.println line
   return 0
 
 /-! ## Without a prover -/
