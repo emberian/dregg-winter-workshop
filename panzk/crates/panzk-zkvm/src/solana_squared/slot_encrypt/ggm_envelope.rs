@@ -788,17 +788,6 @@ impl<'a> TicketContext<'a> {
     }
 }
 
-fn sample_normals(rng: &mut impl XofReader, std: f64, out: &mut [i32]) {
-    let mut uniform =
-        || ((u64::from_le_bytes(read(rng)) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
-    for pair in out.as_chunks_mut::<2>().0 {
-        let radius = libm::sqrt(-2.0 * libm::log(uniform())) * std;
-        let (sin, cos) = libm::sincos(std::f64::consts::TAU * uniform());
-        pair[0] = (radius * cos).round_ties_even() as i32;
-        pair[1] = (radius * sin).round_ties_even() as i32;
-    }
-}
-
 fn small24_wrap_mask(
     domain: &Hash,
     id: &Hash,
@@ -941,7 +930,7 @@ pub(super) fn ggm_header<C: HeaderCoins>(
     let flood = adaptive::compact_flood_std(setup.n, setup.k);
     let mut sample_vec = || {
         let mut v = vec![[0i32; D]; setup.k];
-        sample_normals(&mut rng, std, v.as_flattened_mut());
+        super::cipher::normals(&mut rng, std, v.as_flattened_mut());
         v
     };
     let r = sample_vec();
@@ -965,7 +954,7 @@ pub(super) fn ggm_header<C: HeaderCoins>(
         }
         let dot = adaptive::inner_stride4(&u_keys[i], &r);
         let mut noise64 = [0i32; adaptive::COMPACT_COORDS];
-        sample_normals(&mut rng, flood, &mut noise64);
+        super::cipher::normals(&mut rng, flood, &mut noise64);
         let dither: [u8; adaptive::COMPACT_DITHER_BYTES] = read(&mut rng);
         coins.seat(i, &dot, &noise64, &dither);
         let (hint_bytes, r_seed) = adaptive::reconcile_seal_64(&dot, &noise64, &dither, q);

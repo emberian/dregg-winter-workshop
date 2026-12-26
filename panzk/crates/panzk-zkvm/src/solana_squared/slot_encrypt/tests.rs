@@ -112,6 +112,7 @@ fn round_trip(n: usize) {
 
 #[test]
 fn round_trip_16() {
+    normal_sampler_known_answers();
     round_trip(16)
 }
 #[test]
@@ -1224,6 +1225,23 @@ fn dig(parts: &[&[u8]]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Digests of the little-endian i32 samples, computed independently with
+/// SHAKE256 and the paired Box–Muller equations.
+fn normal_sampler_known_answers() {
+    let sender = 15.9 / libm::sqrt(std::f64::consts::TAU);
+    for (len, std, expected) in [
+        (64, adaptive::compact_flood_std(27, 4), "5af6399ba3c75b1403056c2cdf92d7f4"),
+        (1024, sender, "a8c2be6acb67a7b4aef74a01d4bf4bd0"),
+        (1280, sender, "a5f67d938f3456c2a43da5e0803b423a"),
+    ] {
+        let mut samples = vec![0; len];
+        cipher::normals(&mut xof(&[b"slot normal sampler"]), std, &mut samples);
+        let bytes: Vec<_> = samples.into_iter().flat_map(i32::to_le_bytes).collect();
+        assert_eq!(dig(&[&bytes]), expected);
+    }
+    assert!(std::panic::catch_unwind(|| cipher::normals(&mut xof(&[b"odd"]), sender, &mut [0; 3])).is_err());
 }
 
 /// Byte for byte what `pqtr`'s `srpw` makes (commit bd54cdf, `research/srpw`) of the same seeds, tapes and

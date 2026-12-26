@@ -15,7 +15,8 @@ const TAG: usize = 16;
 
 // Rounded continuous normals as in the models. Pin libm so opening
 // can deterministically reproduce all sender coins.
-fn normals(rng: &mut impl XofReader, std: f64, out: &mut [i32]) {
+pub(super) fn normals(rng: &mut impl XofReader, std: f64, out: &mut [i32]) {
+    assert_eq!(out.len() % 2, 0, "normal samples come in pairs");
     let mut uniform = || ((u64::from_le_bytes(read(rng)) >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
     for pair in out.as_chunks_mut::<2>().0 {
         let radius = libm::sqrt(-2.0 * libm::log(uniform())) * std;
