@@ -59,6 +59,7 @@ mod storm;
 use scenario::Weather;
 
 const TICK: u64 = 50;
+const ROUND_TIMEOUT_MS: u64 = 1_200;
 /// Milliseconds of one of L1's slots, and L1's slots in one of the producers'. One in forty is won, so there is a batch every four seconds.
 const L1_SLOT: u64 = 100;
 const SLOT: u64 = 1;
@@ -201,9 +202,14 @@ impl Sim {
 
     /// `agent_lamports`: what the agent has that the network begins with. With none it begins without one.
     fn beginning(stakes: &[u64], max_seqs: u64, behind: Option<(u64, usize)>, seats: u32, agent_lamports: u64) -> Self {
-        let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions { agent_lamports, ..options(stakes, max_seqs, seats, dir.path()) };
+        Self::configured(dir, o, behind)
+    }
+
+    fn configured(dir: tempfile::TempDir, o: KeygenOptions, behind: Option<(u64, usize)>) -> Self {
+        let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
+        let stakes = &o.producers;
         let t = Instant::now();
         let made = storm::made(&o);
         println!("keys and configurations: {:.2?}", t.elapsed());
@@ -248,7 +254,7 @@ impl Sim {
             PeerId::Watchtower(_) => &self.made.watchtower,
             _ => &self.made.light_client,
         };
-        let cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: 1_200, ..RoleConfig::load(path).unwrap() };
+        let cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
         let node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         self.nodes.insert(p, Some(node));
@@ -941,8 +947,9 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
         };
         let (good, bad) = (order(s, 0, false), order(s, 1, true));
         println!("{:>7}  orders of {} bytes for batch {}, with a plaintext of {}", s.now, good.3, good.1, blind_payload(&s.pay(&u[0], home, sent, 1)).len());
-        // The compact mode at 24 seats: 14 bits a coefficient of the one ciphertext, ten bytes a seat, the tag and the binding.
-        assert_eq!(good.3, 5 * 256 * 14 / 8 + 24 * 10 + 16 + 32 + blind_payload(&s.pay(&u[0], home, sent, 1)).len());
+        // Compact mode has one ciphertext, ten bytes per allocated seat, the tag and the binding.
+        let seats = s.manifest.slot_keys.as_ref().unwrap().seating.seats.iter().sum::<u32>() as usize;
+        assert_eq!(good.3, 5 * 256 * 14 / 8 + seats * 10 + 16 + 32 + blind_payload(&s.pay(&u[0], home, sent, 1)).len());
         s.until("an answer to both", 60_000, |s| s.replies.contains_key(&good.0) && s.replies.contains_key(&bad.0));
         if s.replies[&good.0].is_ok() && s.replies[&bad.0].is_ok() && s.tickets(good.1).len() == 2 {
             let set = status["slot_orders"]["key_set_bytes"].as_u64().unwrap();
@@ -1555,6 +1562,85 @@ fn a_long_time_without_a_quorum_uses_up_no_number() {
     assert!(s.locks[&n].0 >= tip - 1, "one lock is of all that grew");
     s.until("more batches", 200_000, |s| s.settled() >= tip + 2 && s.agree());
     check_chain(&s);
+}
+
+/// Exactly 25 seats. First split the network into two minorities across an epoch boundary.
+/// Then leave exactly a quorum online, and finally restart it from disk in the next epoch.
+#[test]
+fn twenty_five_seats_recover_across_epochs() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { drawn: Some([0x25; 32]), ..options(&[7, 6, 5, 4, 3], 96, 25, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    let seating = &s.manifest.slot_keys.as_ref().unwrap().seating;
+    assert_eq!((&seating.seats[..], seating.threshold), (&[7, 6, 5, 4, 3][..], 17));
+    let stake = s.table();
+    assert_eq!(stake.total(), 25 * BOND);
+    let caught_up = |s: &Sim| s.agree() && s.settled() == s.blocks().len() as u64;
+    // Start each partition between votes, with no uncommitted tip left to lock.
+    let quiet = |s: &Sim| caught_up(s) && (0..5).all(|i| s.producer(i).chain().unwrap().next_seq() == s.settled());
+    s.until("initial settlement", 120_000, |s| s.settled() >= 2 && quiet(s));
+    let before = s.settled();
+    let prefix: Vec<_> = s.blocks().iter().map(|b| b.header.root()).collect();
+
+    // Both sides see L1, each side can produce, neither can certify.
+    for i in [0, 2] {
+        s.split.extend([PeerId::Committee(i), PeerId::Producer(i)]);
+    }
+    s.jump(SSQ.slots_per_epoch + 3);
+    let split_at = s.now;
+    // An odd cut truncates a frame, an even cut leaves a zero-filled tail.
+    // Keep the 16-byte header in both logs and interrupt the body.
+    for (p, down, cut) in [(PeerId::Committee(1), 1_000, 17), (PeerId::Producer(2), 1_500, 18)] {
+        s.falls(p, false, down);
+        scenario::tear(s.dir.path().join(format!("{p:?}")), |n| (cut - 1) % n);
+    }
+    s.until("both partitions grew", 180_000, |s| {
+        s.now >= split_at + 1_500 && [0, 1].iter().all(|&i| s.producer(i).chain().unwrap().tip().summary.epoch == 1)
+    });
+    assert_ne!(s.producer(0).chain().unwrap().tip().root(), s.producer(1).chain().unwrap().tip().root());
+    let hold = |s: &mut Sim, from: u64| {
+        s.run(2 * ROUND_TIMEOUT_MS + 2 * L1_SLOT);
+        assert_eq!(s.settled(), from);
+        assert!((0..5).all(|i| s.producer(i).chain().unwrap().locked() == from));
+    };
+    hold(&mut s, before);
+    s.split.clear();
+    s.until("settlement after the split", 180_000, |s| s.settled() > before && quiet(s));
+    assert_eq!(s.blocks()[..prefix.len()].iter().map(|b| b.header.root()).collect::<Vec<_>>(), prefix);
+    check_chain(&s);
+
+    // First 7 + 5 + 4, then 7 + 6 + 4. Only the second group can certify.
+    let from = s.settled();
+    let isolate = |s: &mut Sim, i| {
+        s.apart = [i, 4].into_iter().flat_map(|j| [PeerId::Committee(j), PeerId::Producer(j)]).collect();
+    };
+    isolate(&mut s, 1);
+    s.jump(2 * SSQ.slots_per_epoch + 3);
+    s.until("sixteen seats grow a tip", 180_000, |s| s.producer(0).chain().unwrap().tip().summary.epoch == 2);
+    hold(&mut s, from);
+    isolate(&mut s, 2);
+    s.until("seventeen seats settle in epoch two", 180_000, |s| {
+        s.settled() >= from + 2 && s.blocks().get((s.settled() - 1) as usize).is_some_and(|b| b.header.summary.epoch == 2)
+    });
+    s.apart.clear();
+    s.until("all seats caught up", 180_000, caught_up);
+    let settled = s.settled();
+    let peers: Vec<_> = s.nodes.keys().copied().collect();
+    for p in peers {
+        s.falls(p, true, 500);
+    }
+    s.run(1_000);
+    assert!(s.nodes.values().all(Option::is_some));
+    s.until("progress after the cold restart", 180_000, |s| s.settled() > settled && caught_up(s));
+    orders_under_slot_encryption(&mut s, &[user(0), user(1)]);
+    s.until("the order and the same state on L1", 120_000, caught_up);
+    let v = s.l1.observe_vault().unwrap();
+    assert_eq!(s.producer(0).head().unwrap().ledger.commitment()[..], v.state[..]);
+    assert_eq!((v.staked, v.unbonding, v.frozen), (stake.total(), 0, false));
+    assert!(s.acts.iter().all(|a| !a.1.starts_with("Slash")));
+    assert!(s.blocks().iter().all(|b| b.header.summary.staking_root == stake.commitment()));
+    check_chain(&s);
+    println!("25 seats, three epochs, settled {before} then {from} then {settled} and {} after restart", v.seq);
 }
 
 /// The staker of 400 goes away for more than an epoch. The chain grows without it and nothing is final. When it is back one lock takes in all that grew, the stakers sign the statement of each block in turn,
