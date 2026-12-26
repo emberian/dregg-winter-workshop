@@ -851,9 +851,10 @@ impl Chain {
         self.claiming(batch).find(|r| !self.unnamed.contains(r))
     }
 
-    /// The blocks that are not final and say that `batch` is theirs, the one on the chain this node holds first.
+    /// The blocks that are not final and say that `batch` is theirs, the one on the chain this node holds first. Those before the first lock that is here are among them, as long as this node lacks
+    /// their locks: a later lock may come first, and the batch and the lock of a block before it are taken all the same.
     fn claiming<'a>(&'a self, batch: &'a Digest) -> impl Iterator<Item = Root> + 'a {
-        let from = self.locks.first_key_value().map_or(self.first, |l| l.1.from);
+        let from = self.locks.first_key_value().map_or(self.first, |l| l.1.from.min(self.lacks_from()));
         let held = self.blocks.iter().rev().take_while(move |b| b.seq >= from).filter(move |b| b.batch == *batch);
         held.chain(self.side.values().filter(move |b| b.batch == *batch)).map(|b| b.header.root())
     }
@@ -2009,6 +2010,37 @@ mod tests {
             assert_eq!((late.locked(), late.blocks()[0].header.root()), (1, honest.header.root()));
             // And the other is of no use to anybody any more.
             assert!(late.told(&other, 100).is_err());
+        }
+    }
+
+    /// The locks of a chain come in any order. A node whose first lock is that of a later block still takes the batch and the lock of the block before: without them it opens nothing from there on.
+    #[test]
+    fn a_batch_and_its_lock_are_taken_after_the_lock_of_a_later_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = [(1, 1, 80), (2, 2, 20)];
+        let mut maker = chain(&dir.path().join("maker"), &all);
+        let public = PublicPart::digest(&PublicPart { slot: 10, ..PublicPart::default() }.to_bytes());
+        let lane = Lane { instance: HERE, epoch: 0, seq: 0, round: 1 };
+        let (batch, _) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], made_by(&public, &key(1).verifying_key().to_bytes(), 10)).unwrap();
+        let full = maker.unproved(&key(1), 10, [10, 9, 9, 9], Some((batch.root(), batch.next_pair()))).unwrap();
+        maker.told(&full, 100).unwrap();
+        let empty = maker.unproved(&key(2), 12, [12, 9, 9, 9], None).unwrap();
+        for checks in [false, true] {
+            let mut late = chain(&dir.path().join(format!("late-{checks}")), &all);
+            late.checks = checks;
+            late.told(&full, 100).unwrap();
+            late.told(&empty, 100).unwrap();
+            let (later, com, roster) = lock_of(&mut late, 1, 12, empty.batch);
+            assert_eq!(late.lock_by(&later, &com, &roster), Ok(Verdict::Taken));
+            assert_eq!((late.locked(), late.lacks_from()), (2, 0));
+            // The batch of the block before, and then its lock.
+            assert_eq!(late.shown(&batch), Some(full.header.root()), "the batch of a block that this node holds");
+            let (lock, com, roster) = lock_of(&mut late, 0, 10, batch.root());
+            assert_eq!(late.lock_by(&lock, &com, &roster), Ok(Verdict::Taken));
+            assert!(late.lock_of(0).is_some());
+            assert_eq!((late.locked(), late.lacks_from()), (2, 2));
+            assert_eq!(late.lock_by(&lock, &com, &roster), Ok(Verdict::Known));
+            check_branches(&late);
         }
     }
 
