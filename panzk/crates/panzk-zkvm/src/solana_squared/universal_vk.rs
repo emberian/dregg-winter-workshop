@@ -480,6 +480,43 @@ mod tests {
     }
 
     #[test]
+    fn sbpf_loop_then_recorded_call() {
+        use crate::sbpf_zk_exec::{SYSVAR_RENT_ID, cpi::RENT, syscall_number::GET_RENT_SYSVAR, tape_digest};
+        let version = SbpfVersion::V3;
+        // Four turns of a three-slot loop, then the rent is asked for: a call
+        // the book has a record of, made after 12 + 2 units of the whole run.
+        let code = vec![
+            insn::add64_imm(2, 3), insn::add64_imm(1, -1), insn::jne_imm(1, 0, -3),
+            insn::mov64_reg(1, 3), insn::syscall(GET_RENT_SYSVAR), insn::mov64_reg(0, 2), insn::exit(),
+        ];
+        let out = crate::sbpf_zk_exec::SBPF_MM_INPUT_START + 8;
+        let mut input = SbpfShardInput {
+            shard_index: 0, version, code_slots: code, entry_pc: 0, rodata: vec![],
+            initial_regs: [0; 10], initial_ram: Default::default(), layout: SbpfLayout::for_version(version, 64),
+            sys: SbpfSysCfg { sysvars: vec![(SYSVAR_RENT_ID, RENT.to_vec())], ..Default::default() }, fuel_budget: 1_000,
+        };
+        input.initial_regs[0] = 4;
+        input.initial_regs[2] = out;
+        input.initial_regs[9] = 0x200001000;
+        let image = SparseProgramImage::new(version, &input.code_slots, input.entry_pc, &input.rodata);
+        let mut vk = UniversalHolographicVk::default();
+        let key = universal_key();
+        let (reference, _) = UniversalHolographicVk::prove_sbpf(&input, &image).unwrap();
+        let PublicIo::Sbpf(r) = &reference else { panic!() };
+        assert_eq!((r.exit_code, r.cu_used), (12, 12 + 4 + 124));
+        assert_ne!(r.calls_digest, tape_digest(&[]));
+        let (io, mut inline) = vk.prove_sbpf_gear(input.clone(), &image, Gear::U1 { slots: 3 }).unwrap();
+        assert_eq!(io, reference);
+        vk.verify(&key, &io, &inline).unwrap();
+        let acct = vk.promote(&io, &inline, u32::MAX).unwrap();
+        let (again, registered) = vk.prove_sbpf_gear(input, &image, Gear::U2 { key: acct.vk }).unwrap();
+        assert_eq!(again, reference);
+        vk.verify(&acct.vk, &again, &registered).unwrap();
+        let Proof::SbpfLoop(p) = &mut inline else { panic!() };
+        p.check_calls(&vk, r, 12);
+    }
+
+    #[test]
     fn loop_handover_and_promotion() {
         // addi a0,a0,3; addi t0,t0,-1; bne t0,zero,-8; addi a0,a0,7; ecall
         let image = image(&[0x0035_0513, 0xfff2_8293, 0xfe02_9ce3, 0x0075_0513, 0x73]);

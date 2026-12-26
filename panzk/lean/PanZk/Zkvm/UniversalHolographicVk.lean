@@ -2,6 +2,7 @@
 import PanZk.Zkvm.MosaicVkRegistry
 import PanZk.Zkvm.SbpfWordSem
 import PanZk.Zkvm.Rv64ImGptSpec
+import PanZk.Zkvm.SbpfChipletSound.Budget
 import PanZk.ZkLean.SkewRatchetBounty
 import Dsig.Tactics.StdAxioms
 
@@ -854,6 +855,330 @@ theorem stitched_sound (cfg : Cfg) (code : Word → Word) (ro : Bytes) (sys : Sy
   simpa [shift] using h
 
 #assert_std_axioms exec_shift run_shift hot_append stitched_sound
+
+/-! ### The syscalls the book serves, and its call records, across the cut
+
+`run_shift` asks for the suffix under `relative u sys`. Here that is discharged for the machine whose runs the
+sparse book proves: the served syscalls (`SbpfChipletSound.servedSys`), each a charge followed by work that
+does not read the meter, and the recorded calls (`recordSys`), whose record names the units consumed when the
+call starts. A record of the suffix is the whole run's with `u` added to that one word (`absolute`). So a run
+of the suffix under the budget that remains, with its meter at zero, is the run of the whole budget from the
+meter at `u` with every record restated: `runRec_shift`. The Rust receiver of a loop receipt restates the
+records the other way and checks the suffix proof against their digest. -/
+
+open SbpfChipletSound (servedSys isRecorded Served)
+
+/-- A record of the suffix as the whole run counts it: `u` units were consumed before the cut. -/
+def absolute (u : Word) (r : CallRecord) : CallRecord := { r with spent := u + r.spent }
+
+theorem consume_shift {cfg : Cfg} {u : Word} (le : u ≤ cfg.budget) {s s1 : St} {cost : Word}
+    (h : consume (remaining cfg u) s cost = some s1) : consume cfg (shift u s) cost = some (shift u s1) := by
+  unfold consume at h ⊢
+  have e : (remaining cfg u).budget.toNat = cfg.budget.toNat - u.toNat := BitVec.toNat_sub_of_le le
+  have hle : u.toNat ≤ cfg.budget.toNat := BitVec.le_def.mp le
+  have hb := cfg.budget.isLt
+  split at h
+  · rename_i room
+    obtain rfl := Option.some.inj h
+    have cu : (shift u s).cu.toNat = u.toNat + s.cu.toNat := by
+      show (u + s.cu).toNat = _
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    rw [if_pos (show (shift u s).cu.toNat + cost.toNat ≤ cfg.budget.toNat by omega)]
+    simp only [shift, BitVec.add_assoc]
+  · cases h
+
+/-- A charge, then work that goes through whatever the meter reads. -/
+theorem bind_shift {cfg : Cfg} {u : Word} (le : u ≤ cfg.budget) {s s' : St} {cost : Word} {g : St → Option St}
+    (hg : ∀ s1 s2, g s1 = some s2 → g (shift u s1) = some (shift u s2))
+    (h : (consume (remaining cfg u) s cost).bind g = some s') :
+    (consume cfg (shift u s) cost).bind g = some (shift u s') := by
+  obtain ⟨s1, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+  rw [consume_shift le h1]
+  exact hg s1 s' h2
+
+theorem ret0_shift (u : Word) {s s' : St} {r : Word} (h : ret0 s r = some s') :
+    ret0 (shift u s) r = some (shift u s') := by
+  obtain rfl := Option.some.inj h; rfl
+
+theorem ret0_mem_shift (u : Word) {s s' : St} {r : Word} {m : Bytes} (h : ret0 { s with mem := m } r = some s') :
+    ret0 { shift u s with mem := m } r = some (shift u s') := by
+  obtain rfl := Option.some.inj h; rfl
+
+theorem writeAll_remaining (cfg : Cfg) (u : Word) (cs : List Chunk) (m : Bytes) :
+    writeAll (remaining cfg u) m cs = writeAll cfg m cs :=
+  SbpfChipletSound.writeAll_budget cfg (cfg.budget - u) cs m
+
+/-- The syscalls the regions serve. -/
+theorem served_shift {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {u : Word} (le : u ≤ cfg.budget) {h : BitVec 32} {s s' : St}
+    (hs : servedSys (remaining cfg u) sc ro h s = some s') : servedSys cfg sc ro h (shift u s) = some (shift u s') := by
+  by_cases hv : Served h
+  case neg => simp [servedSys, hv] at hs
+  have e : ∀ c : Cfg, servedSys c sc ro h = builtinSys c sc ro h := fun c => by
+    funext t; simp only [servedSys, hv, ↓reduceIte]
+  simp only [e] at hs ⊢
+  have copy : ∀ o : Bool, sysCopy (remaining cfg u) ro o s = some s' →
+      sysCopy cfg ro o (shift u s) = some (shift u s') := fun o hs => by
+    refine bind_shift le (fun s1 s2 h => ?_) hs
+    simp only [Option.ite_none_left_eq_some, Option.bind_eq_some_iff] at h ⊢
+    obtain ⟨hc, bs, hbs, m, hm, h⟩ := h
+    exact ⟨hc, bs, hbs, m, hm, ret0_mem_shift u h⟩
+  unfold Served at hv
+  rcases hv with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · simp only [SbpfChipletSound.builtin_log64] at hs ⊢
+    exact bind_shift le (fun s1 s2 h => ret0_shift u h) hs
+  · simp only [SbpfChipletSound.builtin_logUnits] at hs ⊢
+    exact bind_shift le (fun s1 s2 h => ret0_shift u h) hs
+  · simp only [SbpfChipletSound.builtin_height] at hs ⊢
+    exact bind_shift le (fun s1 s2 h => ret0_shift u h) hs
+  · simp only [SbpfChipletSound.builtin_memcpy] at hs ⊢; exact copy _ hs
+  · simp only [SbpfChipletSound.builtin_memmove] at hs ⊢; exact copy _ hs
+  · simp only [SbpfChipletSound.builtin_memset] at hs ⊢
+    refine bind_shift le (fun s1 s2 h => ?_) hs
+    simp only [Option.bind_eq_some_iff] at h ⊢
+    obtain ⟨m, hm, h⟩ := h
+    exact ⟨m, hm, ret0_mem_shift u h⟩
+  · simp only [SbpfChipletSound.builtin_memcmp] at hs ⊢
+    refine bind_shift le (fun s1 s2 h => ?_) hs
+    simp only [Option.bind_eq_some_iff, Option.ite_none_right_eq_some] at h ⊢
+    obtain ⟨a, ha, b, hb, m, hm, al, h⟩ := h
+    exact ⟨a, ha, b, hb, m, hm, al, ret0_mem_shift u h⟩
+
+/-- A recorded call: the same record with the whole run's count of units. -/
+theorem record_shift {cfg : Cfg} {ro : Bytes} {u : Word} (le : u ≤ cfg.budget) {r : CallRecord} {s s' : St}
+    (hs : recordSys (remaining cfg u) ro r s = some s') :
+    recordSys cfg ro (absolute u r) (shift u s) = some (shift u s') := by
+  unfold recordSys at hs ⊢
+  split at hs
+  case isFalse => cases hs
+  rename_i hc
+  have hc' : argsOf (shift u s) = (absolute u r).args ∧ (shift u s).cu = (absolute u r).spent ∧
+      (absolute u r).reads.all (holds cfg (shift u s).mem ro) = true :=
+    ⟨hc.1, congrArg (u + ·) hc.2.1, hc.2.2⟩
+  rw [if_pos hc']
+  simp only [writeAll_remaining] at hs
+  refine bind_shift le (fun s1 s2 h => ?_) hs
+  simp only [Option.bind_eq_some_iff] at h ⊢
+  obtain ⟨m, hm, h⟩ := h
+  exact ⟨m, hm, ret0_mem_shift u h⟩
+
+/-- The syscalls of one step. -/
+theorem tape_shift {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {u : Word} (le : u ≤ cfg.budget) {o : Option CallRecord}
+    {h : BitVec 32} {s s' : St}
+    (hs : tapeSys (remaining cfg u) ro isRecorded (servedSys (remaining cfg u) sc ro) o h s = some s') :
+    tapeSys cfg ro isRecorded (servedSys cfg sc ro) (o.map (absolute u)) h (shift u s) = some (shift u s') := by
+  cases hi : isRecorded h with
+  | false =>
+    have e : ∀ (c : Cfg) (o : Option CallRecord), tapeSys c ro isRecorded (servedSys c sc ro) o h = servedSys c sc ro h :=
+      fun c o => by funext t; unfold tapeSys; rw [hi]; rfl
+    rw [e] at hs ⊢
+    exact served_shift le hs
+  | true =>
+    cases o with
+    | none => unfold tapeSys at hs; rw [hi] at hs; exact absurd hs (by simp)
+    | some r =>
+      have e : ∀ (c : Cfg) (r : CallRecord), tapeSys c ro isRecorded (servedSys c sc ro) (some r) h =
+          fun t => if r.hash = h then recordSys c ro r t else none := fun c r => by
+        funext t; unfold tapeSys; rw [hi]; rfl
+      rw [e] at hs
+      show tapeSys cfg ro isRecorded (servedSys cfg sc ro) (some (absolute u r)) h (shift u s) = _
+      rw [e]
+      by_cases hr : r.hash = h
+      · have hs' : recordSys (remaining cfg u) ro r s = some s' := by
+          have := hs; simp only [hr, ↓reduceIte] at this; exact this
+        show (if (absolute u r).hash = h then recordSys cfg ro (absolute u r) (shift u s) else none) = _
+        rw [if_pos (show (absolute u r).hash = h from hr)]
+        exact record_shift le hs'
+      · have := hs; simp only [hr, ↓reduceIte] at this; exact absurd this (by simp)
+
+/-- An instruction that is no syscall asks none. -/
+theorem exec_sys_irrel (cfg : Cfg) (ro : Bytes) (sys sys' : Sys) {i : Insn} (s : St) (hi : ∀ h, i ≠ .callSyscall h) :
+    SbpfWordSem.exec cfg ro sys i s = SbpfWordSem.exec cfg ro sys' i s := by
+  cases i with
+  | callSyscall k => exact absurd rfl (hi k)
+  | _ => unfold SbpfWordSem.exec; rfl
+
+/-- One step of the suffix is the step of the whole run. -/
+theorem step_shift {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word} {u : Word} (le : u ≤ cfg.budget)
+    {o : Option CallRecord} {s : St} {out : Out}
+    (h : SbpfWordSem.step (remaining cfg u) code ro
+      (tapeSys (remaining cfg u) ro isRecorded (servedSys (remaining cfg u) sc ro) o) s = some out) :
+    SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) (o.map (absolute u))) (shift u s) =
+      some (shiftOut u out) := by
+  unfold SbpfWordSem.step at h
+  split at h
+  case isFalse => cases h
+  rename_i hc
+  obtain ⟨i, hd, hx⟩ := Option.bind_eq_some_iff.1 h
+  have hd' : decode cfg.ver cfg.numSlots (shift u s).pc (code (shift u s).pc) (code ((shift u s).pc + 1#64)) = some i := hd
+  have hx' : SbpfWordSem.exec (remaining cfg u) ro
+      (tapeSys (remaining cfg u) ro isRecorded (servedSys (remaining cfg u) sc ro) o) i s = some out := hx
+  have room : (shift u s).cu < cfg.budget ∧ (shift u s).pc < cfg.numSlots := by
+    refine ⟨?_, hc.2⟩
+    have hc1 : s.cu < cfg.budget - u := hc.1
+    rw [BitVec.lt_def, BitVec.toNat_sub_of_le le] at hc1
+    have hle : u.toNat ≤ cfg.budget.toNat := BitVec.le_def.mp le
+    have hb := cfg.budget.isLt
+    show u + s.cu < cfg.budget
+    rw [BitVec.lt_def, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    omega
+  unfold SbpfWordSem.step
+  rw [if_pos room, hd']
+  show SbpfWordSem.exec cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) (o.map (absolute u))) i (shift u s) = _
+  by_cases hi : ∃ k, i = .callSyscall k
+  · obtain ⟨k, rfl⟩ := hi
+    obtain ⟨t, h2, rfl⟩ := Option.map_eq_some_iff.1 (show (tapeSys (remaining cfg u) ro isRecorded
+      (servedSys (remaining cfg u) sc ro) o k { s with cu := s.cu + 1#64, pc := s.pc + 1#64 }).map Out.cont = _ from hx')
+    have e : ({ shift u s with cu := (shift u s).cu + 1#64, pc := (shift u s).pc + 1#64 } : St) =
+        shift u { s with cu := s.cu + 1#64, pc := s.pc + 1#64 } := by
+      simp only [shift, BitVec.add_assoc]
+    have e2 := tape_shift le h2
+    rw [← e] at e2
+    exact congrArg (Option.map Out.cont) e2
+  · have hi : ∀ k, i ≠ .callSyscall k := fun k e => hi ⟨k, e⟩
+    have e1 := exec_shift cfg ro (tapeSys cfg ro isRecorded (servedSys cfg sc ro) (o.map (absolute u))) u i s
+    rw [exec_sys_irrel (remaining cfg u) ro _
+      (tapeSys (remaining cfg u) ro isRecorded (servedSys (remaining cfg u) sc ro) o) s hi, hx'] at e1
+    exact e1
+
+/-- **The suffix with its meter at zero is the rest of the whole run.** A run of the machine that the sparse
+book proves, under the budget that remains after `u` units and with records counted from the cut, is the run
+under the whole budget from the meter at `u`, with each record counted from the start. -/
+theorem runRec_shift {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word} {u : Word} (le : u ≤ cfg.budget) :
+    ∀ (fuel : Nat) (s t : St) (tape : List CallRecord),
+      runRec (remaining cfg u) code ro isRecorded (servedSys (remaining cfg u) sc ro) fuel s tape = some t →
+      runRec cfg code ro isRecorded (servedSys cfg sc ro) fuel (shift u s) (tape.map (absolute u)) =
+        some (shift u t) := by
+  intro fuel
+  induction fuel with
+  | zero => intro s t tape h; cases h
+  | succ n ih =>
+    intro s t tape h
+    have hh : (tape.map (absolute u)).head? = tape.head?.map (absolute u) := by cases tape <;> rfl
+    have ht : (tape.map (absolute u)).tail = tape.tail.map (absolute u) := by cases tape <;> rfl
+    have he : (tape.map (absolute u)).isEmpty = tape.isEmpty := by cases tape <;> rfl
+    unfold runRec at h ⊢
+    cases hst : SbpfWordSem.step (remaining cfg u) code ro
+        (tapeSys (remaining cfg u) ro isRecorded (servedSys (remaining cfg u) sc ro) tape.head?) s with
+    | none => rw [hst] at h; cases h
+    | some out =>
+      rw [hst] at h
+      rw [hh, step_shift le hst]
+      cases out with
+      | cont s' =>
+        dsimp only at h
+        show runRec cfg code ro isRecorded (servedSys cfg sc ro) n (shift u s')
+          (if atRecorded (remaining cfg u) code isRecorded s then (tape.map (absolute u)).tail
+            else tape.map (absolute u)) = some (shift u t)
+        rw [ht]
+        by_cases hrec : atRecorded (remaining cfg u) code isRecorded s = true
+        · rw [if_pos hrec] at h ⊢; exact ih s' t _ h
+        · rw [if_neg hrec] at h ⊢; exact ih s' t _ h
+      | exit s' =>
+        dsimp only at h
+        split at h
+        case isFalse => cases h
+        rename_i hempty
+        have e : s' = t := Option.some.inj h
+        show (if (tape.map (absolute u)).isEmpty then some (shift u s') else none) = some (shift u t)
+        rw [he, if_pos hempty, e]
+
+/-- Steps that are not recorded calls and do not end the run: they leave the tape as it is. -/
+def ahead (cfg : Cfg) (code : Word → Word) (ro : Bytes) (base : Sys) (next : Option CallRecord) : Nat → St → Option St
+  | 0, s => some s
+  | n + 1, s =>
+    if atRecorded cfg code isRecorded s then none
+    else match SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded base next) s with
+      | some (.cont s') => ahead cfg code ro base next n s'
+      | _ => none
+
+theorem ahead_append {cfg : Cfg} {code : Word → Word} {ro : Bytes} {base : Sys} {tape : List CallRecord} (k : Nat) :
+    ∀ (n : Nat) (s a : St), ahead cfg code ro base tape.head? n s = some a →
+      runRec cfg code ro isRecorded base (n + k) s tape = runRec cfg code ro isRecorded base k a tape := by
+  intro n
+  induction n with
+  | zero => intro s a h; obtain rfl := Option.some.inj h; rw [Nat.zero_add]
+  | succ n ih =>
+    intro s a h
+    unfold ahead at h
+    split at h
+    case isTrue => cases h
+    rename_i hrec
+    rw [show n + 1 + k = n + k + 1 by omega, runRec]
+    cases hst : SbpfWordSem.step cfg code ro (tapeSys cfg ro isRecorded base tape.head?) s with
+    | none => rw [hst] at h; cases h
+    | some out =>
+      rw [hst] at h
+      cases out with
+      | exit s' => cases h
+      | cont s' =>
+        dsimp only at h ⊢
+        rw [if_neg hrec]
+        exact ih s' a h
+
+/-- **A prefix without recorded calls, then the suffix from a meter at zero with its own records.** The prefix
+is `n` steps of the whole run that leave it at `a`. The suffix runs under what remains of the budget. Its
+records, with the prefix's units added to each, are the records of the whole run. -/
+theorem resumed_recorded_sound {cfg : Cfg} {sc : SysCfg} {ro : Bytes} {code : Word → Word} (n k : Nat) (s a t : St)
+    (tape : List CallRecord) (le : a.cu ≤ cfg.budget)
+    (pre : ahead cfg code ro (servedSys cfg sc ro) (tape.map (absolute a.cu)).head? n s = some a)
+    (rest : runRec (remaining cfg a.cu) code ro isRecorded (servedSys (remaining cfg a.cu) sc ro) k
+      { a with cu := 0#64 } tape = some t) :
+    runRec cfg code ro isRecorded (servedSys cfg sc ro) (n + k) s (tape.map (absolute a.cu)) = some (shift a.cu t) := by
+  rw [ahead_append k n s a pre]
+  have h := runRec_shift le k _ _ _ rest
+  simpa [shift] using h
+
+/-! One run meets the premises of `resumed_recorded_sound` together: an addition, then a recorded call and
+the exit. The record is the suffix's, made one unit after the cut. In the whole run it is made after two. -/
+namespace Met
+
+def cfg : Cfg :=
+  { ver := .v3, numSlots := 3#64, textVaddr := 0x100000000#64, gaps := false, roVaddr := 0#64, roLen := 0#64,
+    stackLen := 0#64, heapLen := 0#64, inputLen := 0#64, budget := 10#64 }
+
+def sc : SysCfg :=
+  { checkAligned := true, inputHostBase := 0, paramAddrRestrict := false, stackHeight := 1#64, sysvars := [],
+    sha256 := fun _ => [], onCurve := fun _ => false }
+
+def ro : Bytes := fun _ => 0#8
+
+/-- `add64 r2, 3`, a call of `sol_get_rent_sysvar`, `exit`. -/
+def code : Word → Word := fun pc =>
+  if pc = 0#64 then 0x0000000300000207#64 else if pc = 1#64 then 0xbf7188f600000085#64 else 0x95#64
+
+def start : St := { regs := fun _ => 0#64, pc := 0#64, cu := 0#64, frames := [], mem := fun _ => 0#8 }
+
+def record : CallRecord :=
+  { hash := 0xbf7188f6#32, args := [0#64, 3#64, 0#64, 0#64, 0#64], spent := 1#64, units := 5#64, reads := [],
+    writes := [], r0 := 0#64 }
+
+def mid : St := (ahead cfg code ro (servedSys cfg sc ro) ([record].map (absolute 1#64)).head? 1 start).getD start
+
+def fin : St :=
+  (runRec (remaining cfg 1#64) code ro isRecorded (servedSys (remaining cfg 1#64) sc ro) 2 { mid with cu := 0#64 }
+    [record]).getD start
+
+theorem eq_some_getD {α : Type} (o : Option α) (d : α) (h : o.isSome = true) : o = some (o.getD d) := by
+  cases o with
+  | none => cases h
+  | some x => rfl
+
+theorem whole : runRec cfg code ro isRecorded (servedSys cfg sc ro) 3 start [absolute 1#64 record] =
+    some (shift 1#64 fin) ∧ (absolute 1#64 record).spent = 2#64 ∧ (shift 1#64 fin).cu = 8#64 := by
+  have hcu : mid.cu = 1#64 := by decide +kernel
+  have pre : ahead cfg code ro (servedSys cfg sc ro) ([record].map (absolute mid.cu)).head? 1 start = some mid := by
+    rw [hcu]; exact eq_some_getD _ _ (by decide +kernel)
+  have rest : runRec (remaining cfg mid.cu) code ro isRecorded (servedSys (remaining cfg mid.cu) sc ro) 2
+      { mid with cu := 0#64 } [record] = some fin := by
+    rw [hcu]; exact eq_some_getD _ _ (by decide +kernel)
+  have h := resumed_recorded_sound 1 2 start mid fin [record] (by rw [hcu]; decide +kernel) pre rest
+  rw [hcu] at h
+  exact ⟨h, by decide +kernel, by decide +kernel⟩
+
+end Met
+
+#assert_std_axioms consume_shift served_shift record_shift tape_shift step_shift runRec_shift ahead_append
+  resumed_recorded_sound Met.whole
 
 end Resume
 end PanZk.Zkvm.UniversalHolographicVk
