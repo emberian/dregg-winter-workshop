@@ -99,6 +99,11 @@ function State(p: { chain: Chain; of: Thing }) {
     }
     case "directory": return <Facts of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
+    case "treasury": return <Facts of={[
+      ["Owner and signer", <Who of={t.of.owner} />], ["Signatures required", "1 of 1 (Ed25519)"],
+      ["Minimum policy", <Copy text={t.of.floor} what="floor digest" />], ["Admitted circuit", <Copy text={t.of.circuit} what="circuit digest" />],
+      ["Vault descriptor", <Copy text={t.of.descriptor} what="vault descriptor" />],
+    ]} />;
     case "child": return <Facts of={[["Batches", count(BigInt(t.of.batches))], ["Accounts", count(t.of.accounts)], ["Holds", sol(t.of.lamports)], ["Incoming accounts", count(t.of.waiting)], ["Parent account", <Who of={t.holder} />]]} />;
   }
 }

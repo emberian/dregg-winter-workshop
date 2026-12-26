@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { For, Index, Match, Show, Switch, createSignal } from "solid-js";
+import type { Chain } from "../chain";
+import { base58, said, size, sol } from "../format";
+import { type Action, type Draft, type Target, prepare, titles } from "../lib/protocol_actions";
+import { vaultDescriptor } from "../lib/ledger_objects";
+import { Copy, CopyButton, Field, Panel } from "../ui";
+
+const keyHelp = "Use a Solana address or 32 bytes in hex.";
+const admission = [
+  ["circuit_code_hex", "Circuit code", "hex"], ["statement_words", "Admission statement", "words"], ["zolean_cert_hex", "Admission certificate (.zolean)", "hex"],
+] as const;
+type Input = readonly [name: string, label: string, type?: "hex" | "words" | "json" | "number" | "address", hint?: string];
+const inputs: Record<Action, readonly Input[]> = {
+  agent_create: [
+    ["terms_hex", "Agent terms", "hex", "Spending limits, reserve and timing from agent::Terms."],
+    ["mind_hex", "Initial mind", "hex", "Use the encoded reflex rules or brain key from agent::Mind."],
+    ["number", "Agent number", "number", "Change this to distinguish agents with identical terms and mind."],
+    ["slbc_hex", "Brain circuit (optional)", "hex", "If the node lacks this brain, include both SLBC and SLRN."],
+    ["slrn_hex", "Brain program (optional)", "hex"],
+  ],
+  agile_create: [["first_hex", "Initial account and certificate", "hex", "Use agile::First with terms, verifier, state and admission proof."]],
+  bounty_create: [["terms_hex", "Contract terms", "hex", "214 bytes from write_bounty_terms, including the owner and reward per row."], ...admission],
+  bounty_pay: [
+    ["to_hex", "Solana recipient", "address"], ["lamports", "Principal to release (lamports)", "number"],
+    ["signature_hex", "Owner signature", "hex", "Sign the payment with the contract owner’s Ed25519 key."],
+    ["wires_hex", "Circuit wires (optional)", "hex", "Leave blank for the node to compute them."],
+  ],
+  treasury_create: [["owner_pubkey_hex", "Owner public key", "hex", "32-byte Ed25519 public key."], ["floor_hex", "Floor digest", "hex", "50 bytes identifying the minimum policy."], ...admission],
+  treasury_pay: [["vault_proof_wire_hex", "Signed vault proof", "hex", "Include the owner’s signature and circuit proof for these payments in order."],
+    ["wires", "Circuit wires", "words"]],
+  treasury_upgrade: [
+    ["next_circuit_code_hex", "Replacement circuit", "hex"], ["owner_pubkey_hex", "Next owner public key", "hex"],
+    ["consent_signature_hex", "Current owner consent", "hex", "64-byte Ed25519 signature for this change."],
+    ["statement_words", "Admission statement (optional)", "words"], ["zolean_cert_hex", "Admission certificate (optional)", "hex", "Include both admission fields when the new circuit needs admission."],
+  ],
+  across_instances: [["salt", "Transaction salt", "hex", "32 bytes."], ["fee", "Fee (lamports)", "number"]],
+  settle_child: [
+    ["child", "Child number", "number"], ["message_hex", "Parent message", "hex"],
+    ["signatures_hex", "Parent signatures", "json", "List each 64-byte signature in message order."],
+    ["arrivals", "Arriving accounts", "json", "Use [program hex, data hex] pairs in message order."],
+    ["calls", "Child messages", "json", "Each call has message_hex and signatures_hex."],
+    ["batch_hex", "Child batch proof", "hex", "Use the bytes from write_batch_zk."],
+  ],
+  settle_below: [
+    ["account", "Ledger account in the parent", "address"], ["number", "Batch number", "number"],
+    ["entries", "Deposits", "json", "Each entry has to, lamports and back."],
+    ["acts", "Actions in this batch", "json", "Use act = open, move, change_key or settle. A nested settle includes the batch fields directly."],
+    ["with", "Other parent legs", "json", "Include account, new_commitment, signed lamports, auth_hex and any signer_pubkey_hex."],
+    ["at", "Ledger leg position", "number", "Number of other legs before the ledger."], ["fee", "Proof fee (lamports)", "number"],
+    ["proof_hex", "Folded child proof", "hex"],
+  ],
+  private_l3_settle: [
+    ["child_account", "Private child account", "address"], ["private_leg_wire_hex", "Private settlement proof", "hex", "Use the complete PrivateStep leg."],
+    ["funder_account", "Deposit funder (optional)", "address"], ["funder_auth_hex", "Funder authorization (optional)", "hex"],
+    ["funder_signer_pubkey_hex", "Funder public key (optional)", "hex", "Include this key for Ed25519. Leave it blank for a one-time signature."],
+  ],
+};
+
+export function download(name: string, body: string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([body], { type: "application/json" }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
+}
+
+function Edit(p: { field: Input; draft: Draft; set: (name: string, value: string) => void }) {
+  const [key, label, type, help] = p.field;
+  const hint = type === "words" ? "Enter decimal words separated by spaces." : type === "address" ? keyHelp : undefined;
+  return <Field name={label} value={p.draft[key] ?? ""} set={v => p.set(key, v)} area={type === "hex" || type === "json" || type === "words"}
+    numeric={type === "number"} placeholder={type === "hex" ? "Hex bytes" : type === "json" ? "JSON array" : ""} help={help ?? hint} />;
+}
+
+function TransferRows(p: { cross: boolean; set: (value: string) => void }) {
+  const initial = (): Draft => p.cross ? { proof: "Panel", asset: "0", amount: "0", lamports: "0" } : {};
+  const [rows, setRows] = createSignal([initial()]);
+  function change(next: Draft[]) {
+    setRows(next);
+    p.set(JSON.stringify(next.map(r => p.cross ? {
+      account: r.account, commitment: r.commitment, lamports: r.lamports, amount: r.amount, asset: r.asset,
+      shown: r.proof === "Signed" ? { Signed: { signer_pubkey_hex: r.signer, signature_hex: r.signature } } : { [r.proof!]: r.leg },
+    } : [r.to, r.lamports])));
+  }
+  change(rows());
+  const name = p.cross ? "leg" : "recipient";
+  return <>
+    <Index each={rows()}>{(r, i) => {
+      const set = (key: string, value: string) => change(rows().map((v, j) => j === i ? { ...v, [key]: value } : v));
+      const field = (...field: Input) => <Edit field={field} draft={r()} set={set} />;
+      return <div class="form" role="group" aria-label={name + " " + (i + 1)}>
+        <div class="actions"><strong>{p.cross ? "Leg" : "Recipient"} {i + 1}</strong>
+          <Show when={rows().length > 1}><button type="button" class="text" onClick={() => change(rows().filter((_, j) => j !== i))}>Remove {name}</button></Show>
+        </div>
+        <Show when={p.cross} fallback={<>{field("to", "Solana recipient", "address")}{field("lamports", "Lamports", "number")}</>}>
+          {field("account", "Account", "address")}{field("commitment", "New commitment", "hex")}
+          {field("lamports", "Lamport change", undefined, "Use a minus sign for a debit.")}
+          <div class="pair">{field("asset", "Asset number", "number")}{field("amount", "Asset change")}</div>
+          <label class="field"><span>Proof type</span><select value={r().proof} onChange={e => set("proof", e.currentTarget.value)}>
+            <option>Panel</option><option>Lane</option><option>Book</option><option>Signed</option>
+          </select></label>
+          <Show when={r().proof === "Signed"} fallback={field("leg", "Encoded proof leg", "hex")}>
+            {field("signer", "Signer public key", "hex")}{field("signature", "Ed25519 signature", "hex")}
+          </Show>
+        </Show>
+      </div>;
+    }}</Index>
+    <div><button type="button" onClick={() => change([...rows(), initial()])}>Add {name}</button></div>
+  </>;
+}
+
+type Request = ReturnType<typeof prepare>;
+function Review(p: { chain: Chain; request: Request; draft: Draft; available: string | undefined; descriptor?: string | undefined; edit: () => void }) {
+  const { kind, path, direct, body } = p.request;
+  const payments: [string, string][] = kind === "treasury_pay" ? JSON.parse(p.draft.payouts!) :
+    kind === "bounty_pay" ? [[p.draft.to_hex!, p.draft.lamports!]] : [];
+  const funds = p.available;
+  const node = p.chain.url(), network = p.chain.network();
+  const file = kind + ".json";
+  const command = 'curl -fsS -H "Content-Type: application/json" --data-binary @' + file + ' "$NODE' + path + '"';
+  const [busy, setBusy] = createSignal(false), [receipt, setReceipt] = createSignal<number>(), [error, setError] = createSignal("");
+  const ready = () => network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
+  async function send() {
+    if (!ready() || busy() || receipt() !== undefined) return;
+    setBusy(true); setError("");
+    try {
+      // One attempt, exactly the reviewed bytes. /improve accepts the two
+      // public settlements, which Node.submit otherwise routes to /submit.
+      const r = await fetch(node + path, { method: "POST", body, headers: { "content-type": "application/json" }, redirect: "error",
+        credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(300_000) });
+      const v = await r.json().catch(() => { throw new Error("No readable node receipt (HTTP " + r.status + ")."); }) as { error?: string; ok?: { seq: number } };
+      if (v.error) throw new Error(v.error);
+      if (!r.ok || !v.ok || !Number.isSafeInteger(v.ok.seq)) throw new Error("The node did not return a receipt.");
+      setReceipt(v.ok.seq);
+    } catch (e) { setError(said(e) + " Check the account history before retrying."); }
+    finally { setBusy(false); }
+  }
+  return <section class="form" aria-label="Review request">
+    <p class="fine">POST {path} on {network?.name ?? "a node you choose"} ({size(body.length)}). The node checks proofs and signatures.</p>
+    <Show when={payments.length}>
+      <strong>Release {sol(payments.reduce((n, [, amount]) => n + BigInt(amount), 0n))} on Solana</strong>
+      <For each={payments}>{([to, amount]) => <p class="fine">{sol(amount)} to <code>{to}</code></p>}</For>
+    </Show>
+    <Show when={kind === "treasury_upgrade"}><p class="fine">Next owner <code>{p.draft.owner_pubkey_hex}</code></p></Show>
+    <Show when={direct}><p class="note">This request needs a direct node. The public gateway won’t forward it. Set NODE to your node URL to use the download.</p></Show>
+    <Show when={p.descriptor}>{d => <p class="fine">Keep the new public descriptor to open this treasury after settlement. <Copy text={d()} what="vault descriptor" /></p>}</Show>
+    <details class="chapter"><summary>Request JSON</summary><pre>{body.length > 4096 ? body.slice(0, 4096) + "… (full request in download)" : body}</pre></details>
+    <div class="actions">
+      <button type="button" onClick={() => download(file, body)}>Download JSON</button>
+      <CopyButton text={command} name="Copy curl command" />
+      <button type="button" class="text" disabled={busy()} onClick={p.edit}>Edit request</button>
+    </div>
+    <Show when={ready()} fallback={<p class="fine">Check the connection and current balance, then review again to send.</p>}>
+      <p class="fine">Destination <code>{node + path}</code></p>
+      <Show when={receipt() === undefined} fallback={<p role="status">The node queued this request for batch {receipt()}. Check the batch for inclusion.</p>}>
+        <div><button type="button" class="primary" disabled={busy() || !!error()} onClick={() => void send()}>{busy() ? "Sending…" : "Send to node"}</button></div>
+      </Show>
+    </Show>
+    <Show when={error()}><p class="banner" role="alert">{error()}</p></Show>
+  </section>;
+}
+
+export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; initial?: Draft }) {
+  const { kind } = p;
+  const defaults = Object.fromEntries(inputs[kind].map(([k, , type]) => [k, type === "json" ? "[]" : k === "number" || k === "at" ? "0" : k === "fee" ? kind === "settle_below" ? "200000" : "0" : ""]));
+  const [draft, setDraft] = createSignal<Draft>({ ...defaults, ...p.initial });
+  const [request, setRequest] = createSignal<Request>(), [error, setError] = createSignal("");
+  const set = (key: string, value: string) => { setError(""); setDraft(d => ({ ...d, [key]: value })); };
+  const waiting = () => !!p.target && p.target.available === undefined;
+  function review() {
+    if (waiting()) return;
+    try { setRequest(prepare(kind, draft(), p.target)); }
+    catch (e) { setError(said(e)); }
+  }
+  return <div class="form" data-action={kind}>
+    <Show when={p.target}>{t => <p class="fine">Account <Copy text={base58(t().address)} what="account" />
+      <Show when={t().available}>{a => <> Available {sol(a())}</>}</Show></p>}</Show>
+    <Show when={kind === "treasury_upgrade"}><p class="note">The current floor remains in force. The new owner can authorize payments and future upgrades.</p></Show>
+    <Show when={kind === "settle_below"}><p class="fine">Enter lists as JSON. Use addresses or four little-endian words for roots. Quote long decimal integers to preserve every digit.</p></Show>
+    <div class="form" hidden={!!request()} inert={!!request()}>
+      <For each={inputs[kind]}>{f => <Show when={f[0] !== "child" || !p.initial?.child} fallback={<p class="fine">Child {draft().child}</p>}>
+        <Edit field={f} draft={draft()} set={set} />
+      </Show>}</For>
+      <Show when={kind === "across_instances" || kind === "treasury_pay"}>
+        <TransferRows cross={kind === "across_instances"} set={v => set(kind === "across_instances" ? "legs" : "payouts", v)} />
+      </Show>
+      <Show when={error()}><p class="banner" role="alert">{error()}</p></Show>
+      <Show when={waiting()}><p role="status">Checking the current balance…</p></Show>
+      <div><button type="button" class="primary" disabled={waiting()} onClick={review}>Review request</button></div>
+    </div>
+    <Show when={request()} keyed>{r => <Review chain={p.chain} request={r} draft={draft()} available={p.target?.available} edit={() => setRequest(undefined)}
+      descriptor={kind === "treasury_create" || kind === "treasury_upgrade" ? vaultDescriptor(draft()) : undefined} />}</Show>
+  </div>;
+}
+
+const create = { agent: "agent_create", identity: "agile_create", contract: "bounty_create", treasury: "treasury_create", across: "across_instances" } as const;
+export function NewApp(p: { chain: Chain; kind: string }) {
+  const action = () => Object.hasOwn(create, p.kind) ? create[p.kind as keyof typeof create] : undefined;
+  const descriptions = {
+    agent_create: "Set spending limits and an initial mind.",
+    agile_create: "Choose an account’s rules and initial verifier.",
+    bounty_create: "Reward a cheaper circuit under the same rules.",
+    treasury_create: "Require owner approval and a permanent spending policy.",
+    across_instances: "",
+  };
+  return <div class="narrow">
+    <nav class="crumbs"><a href="#/apps">Apps</a>
+      <Show when={action() && p.kind !== "across"}><a href="#/apps/new">New account</a></Show>
+    </nav>
+    <h1>{action() ? titles[action()!] : "Create an app account"}</h1>
+    <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(create).filter(([k]) => k !== "across")}>{([k, a]) =>
+      <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
+    }</For></ul>}>{kind => <Panel title="Prepare request" note="Use the public bytes from your program or prover. Never paste a private key.">
+      <ActionForm chain={p.chain} kind={kind} />
+    </Panel>}</Show>
+  </div>;
+}
+
+export function ObjectActions(p: { chain: Chain; kind: string; target: Target }) {
+  const forms = (actions: Action[]) => <For each={actions}>{kind =>
+    <details class="chapter"><summary>{titles[kind]}</summary>
+      <ActionForm chain={p.chain} kind={kind} target={p.target}
+        initial={kind === "treasury_upgrade" && p.target.descriptor ? { next_floor_hex: p.target.descriptor.slice(2, 102), owner_pubkey_hex: p.target.descriptor.slice(202) } : {}} />
+    </details>
+  }</For>;
+  return <Switch>
+    <Match when={p.kind === "contract"}>{forms(["bounty_pay"])}</Match>
+    <Match when={p.kind === "treasury"}>{forms(["treasury_pay", "treasury_upgrade"])}</Match>
+  </Switch>;
+}

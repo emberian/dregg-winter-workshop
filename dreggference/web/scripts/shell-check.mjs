@@ -4,6 +4,7 @@
 //   npm run build && node scripts/shell-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
 import { keccak_256 } from "@noble/hashes/sha3.js";
+import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { extname, join } from "node:path";
@@ -313,6 +314,105 @@ try {
   await page.context().close();
 
   await clearingChecks();
+  // An unsigned draft never sends on review. Only the recording node receives
+  // these requests, including the two creation paths allowed by the front.
+  checkProtocolActions(check);
+  {
+    const calls = [], data = fixture(), hex = "11".repeat(32);
+    const capture = (path, body) => {
+      if (body && ["/submit", "/improve"].includes(path)) { calls.push([path, body]); return { seq: 17, promised: false }; }
+      if (path.startsWith("/explore/account/")) return { history: [], crossed: [] };
+      return data[path] ?? null;
+    };
+    data["/state"].contracts = [{ address: hex, owner: hex, unit: "100", count: "10", reward: "2", genesis: "ab".repeat(50),
+      circuit: "00".repeat(8), cost: "10", rows: "10", steps: "1", reads: "0", released: "0", principal: "300", bounty: "2" }];
+    const ledger = { address: hex, batches: "7", lamports: "4200000000", commitment: "77".repeat(50), state_hex: "aa", accounts: [] };
+    data["/child/0"] = ledger;
+    data["/ledger/" + hex] = { ...ledger, instance: hex, code: hex, lamports: "2000000000" };
+    const app = await open("/#/apps", "light", { width: 390, height: 820 }, capture);
+    const go = async hash => { await app.evaluate(h => { location.hash = h; }, hash); };
+    const review = async key => {
+      const form = app.locator('[data-action="' + key + '"]');
+      await form.getByRole("button", { name: "Review request" }).click();
+      return form;
+    };
+    const send = async form => {
+      await form.getByRole("button", { name: "Send to node" }).click();
+      await form.getByText(/queued this request for batch 17/).waitFor();
+    };
+    await app.getByRole("link", { name: "Create an app account" }).click();
+    await app.getByRole("link", { name: "Create an agent" }).click();
+    await app.getByLabel(/Agent terms/).fill(agentTerms);
+    if (SHOTS) await app.screenshot({ path: SHOTS + "390-agent-create.png", fullPage: true });
+    await app.getByLabel(/Initial mind/).fill("00".repeat(16));
+    await app.getByLabel(/Agent number/).fill("18446744073709551615");
+    const agent = await review("agent_create");
+    check("agent review stays local on mobile", !calls.length && await agent.getByText("Download JSON").isVisible() &&
+      await app.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await send(agent);
+    check("agent submits exact u64", calls[0][0] === "/submit" && calls[0][1].includes('"number":18446744073709551615'));
+    await go("#/apps/identity/new");
+    await app.getByLabel(/Initial account and certificate/).fill("a0".repeat(256));
+    await send(await review("agile_create"));
+    check("verifier creation takes certificate route", calls[1][0] === "/improve" && JSON.parse(calls[1][1]).kind === "agile_create");
+    await go("#/apps/contract/new");
+    await app.getByLabel(/Contract terms/).fill("00".repeat(214));
+    await app.getByLabel(/Circuit code/).fill("00".repeat(8));
+    await app.getByLabel(/Admission statement/).fill("1 2");
+    await app.getByLabel(/Admission certificate/).fill("1234");
+    const create = await review("bounty_create");
+    const [download] = await Promise.all([app.waitForEvent("download"), create.getByText("Download JSON").click()]);
+    const saved = JSON.parse(readFileSync(await download.path(), "utf8"));
+    check("bounty creation exports a direct-node request", calls.length === 2 && saved.kind === "bounty_create" &&
+      saved.statement_words.join() === "1,2" && await create.getByText(/direct node/).isVisible());
+    await go("#/apps/contract");
+    await app.getByText("Release principal", { exact: true }).click();
+    await app.getByLabel(/Solana recipient/).fill(hex);
+    await app.getByLabel(/Principal to release/).fill("301");
+    await app.getByLabel(/Owner signature/).fill("ab".repeat(64));
+    const pay = await review("bounty_pay");
+    check("principal cannot spend the reward", await pay.getByRole("alert").isVisible() && calls.length === 2);
+    await app.getByLabel(/Principal to release/).fill("10");
+    await send(await review("bounty_pay"));
+    const release = JSON.parse(calls[2][1]);
+    check("release binds selected contract and omits derived wires", calls[2][0] === "/submit" && release.kind === "bounty_pay" &&
+      release.address_hex === hex && release.lamports === 10 && release.wires_hex === null);
+    await go("#/apps/ledgers");
+    await app.getByRole("button", { name: "Read child" }).click();
+    await app.getByText("4.2 SOL", { exact: true }).waitFor();
+    await app.getByLabel(/Ledger path/).fill(hex);
+    await app.getByRole("button", { name: "Read ledger" }).click();
+    await app.getByText("2 SOL", { exact: true }).waitFor();
+    check("child and nested ledger show separate snapshots", !await app.getByText("4.2 SOL", { exact: true }).count() &&
+      await app.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (SHOTS) await app.screenshot({ path: SHOTS + "390-ledger-state.png", fullPage: true });
+    await app.getByText("Settle a child batch", { exact: true }).click();
+    await app.locator('[data-action="settle_child"]').getByLabel(/Child number/).fill("0");
+    await app.getByLabel(/Parent message/).fill("abcd");
+    await app.getByLabel(/Child batch proof/).fill("00".repeat(60) + "01000000ab");
+    await send(await review("settle_child"));
+    const batch = JSON.parse(calls[3][1]);
+    check("child proof goes to the certificate endpoint", calls[3][0] === "/improve" && batch.kind === "settle_child" &&
+      batch.child === 0 && batch.message_hex === "abcd" && !("above" in batch));
+    await go("#/apps/across/new");
+    await app.getByLabel(/Transaction salt/).fill(hex);
+    await app.getByRole("group", { name: "leg 1" }).getByLabel(/^Account/).fill(hex);
+    await app.getByLabel(/New commitment/).fill(hex);
+    await app.getByLabel(/Encoded proof leg/).fill("aa");
+    await send(await review("across_instances"));
+    check("panel proof stays externally tagged", JSON.parse(calls[4][1]).legs[0].shown.Panel === "aa");
+    await go("#/apps/treasury/new");
+    await app.getByLabel(/Owner public key/).fill(hex);
+    await app.getByLabel(/Floor digest/).fill("bb".repeat(50));
+    await app.getByLabel(/Circuit code/).fill("00".repeat(8));
+    await app.getByLabel(/Admission statement/).fill("1 2");
+    await app.getByLabel(/Admission certificate/).fill("1234");
+    const vault = await review("treasury_create");
+    check("treasury creation provides its public descriptor before sending", await vault.getByLabel(/Copy vault descriptor/).isVisible() &&
+      calls.length === 5 && await app.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await app.context().close();
+  }
+
   check("no console error and no page error", errors.length === 0, errors.slice(0, 6).join(" | "));
 } finally {
   await browser.close();
