@@ -173,14 +173,17 @@ pub struct Weights {
 impl Weights {
     /// Whether the stake behind `members`, each once, is more than two thirds of it (Lean `Finality.Table.Quorum`).
     pub fn reached(&self, members: &BTreeSet<u32>) -> bool {
-        let signed = members.iter().try_fold(0u64, |n, m| n.checked_add(*self.of.get(*m as usize)?));
-        signed.is_some_and(|n| quorum(n, self.total))
+        Self::reached_in(self.total, &self.of, members)
+    }
+
+    fn reached_in(total: u64, of: &[u64], members: &BTreeSet<u32>) -> bool {
+        let signed = members.iter().try_fold(0u64, |n, m| n.checked_add(*of.get(*m as usize)?));
+        signed.is_some_and(|n| quorum(n, total))
     }
 
     /// Whether `members` are a quorum now, or were before somebody was convicted.
     pub fn was_reached(&self, members: &BTreeSet<u32>) -> bool {
-        let by = |(total, of): &(u64, Vec<u64>)| Weights { total: *total, of: of.clone(), before: vec![] }.reached(members);
-        self.reached(members) || self.before.iter().any(by)
+        self.reached(members) || self.before.iter().any(|(total, of)| Self::reached_in(*total, of, members))
     }
 }
 
