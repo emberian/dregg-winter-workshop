@@ -216,6 +216,7 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
 | an account under a book's key | `ESCAPE`, by proofs | `proved::a_books_account` |
 | lamports at a key's address whose account was not made | `ESCAPE_UNMADE` | `lean_vault` `out::what_waits_for_a_key` |
 | a private note | `escape --notes` | `follow::a_private_note_leaves_a_dead_network`, `notes_leave_the_frozen_vault` |
+| an order of a flow curve that no settled batch cleared | nothing of it is in the settled state: its source note is a private note as before, with the same way out | `shielded_amm` `an_uncleared_order_leaves_a_frozen_vault` |
 | a program's account that came down | `crossing::ESCAPE`, `RECLAIM` | `faults::a_committee_that_shrinks`, `mempool::solana_alone`; from two ledgers further down `lean_vault` `crossing::out_of_two_instances` |
 | a token account that came down | the same, then `FETCH_TOKEN` | `lean_vault` `tokens::a_token_account_leaves_a_dead_vault` |
 | an account in a ledger inside the network | `escape --below` | `ledgers::a_ledger_in_a_ledger`; at every depth and of each kind `lean_vault` `out::an_account_below` |
@@ -243,7 +244,7 @@ name Lean's. A test of `lean_vault` lays the settled state out by hand and gives
 * **Whose signature a debit of a Solana wallet needs.** `Agreed.program` says that a run of Solana's programs was shown that wrote the account. Where L1 ran the message, and that run is one of the runtime's
   (`Whole.RunsAsSolana`, a premise), the wallet's key signed (`Whole.a_debit_is_signed`). Of a message that an entry of the queue ordered nothing is said.
 * **Accounts that stay in a frozen vault.** The model pays a shielded account's notes, each by a spend of it and once (`WindOut.Moves.note`,
-  `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`), and the accounts of ledgers below, at any depth (`Moves.below`, `Nested`); accounts that came
+  `NotesOut.a_frozen_vault_pays_every_note`, on `ShieldedFrozenExit`; that a cleared flow curve keeps the notes covered is `ShieldedFlowFrozenExit.flow_is_an_act`), and the accounts of ledgers below, at any depth (`Moves.below`, `Nested`); accounts that came
   down from Solana go home (`Moves.home`). `LedgersOut` counts what is paid out of every account below, by its key and through what lies in it together, and proves that none is paid more than it has
   (`nobody_below_has_more_than_theirs`). Both programs pay an account of a key below by what its kind asks, where its holder signs for the ledger it is in, and lamports alone that were sent below to a
   Solana address (`ESCAPE_BELOW`, `bridge.rs` `escape_below`, `OutFrozen.below`), up to three ledgers deep. That what a program's records count is what `LedgersOut` counts is tested and has no theorem. An account
