@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Cfg.Gates
 import SolanaLift.Cfg.Interest
+import SolanaLift.Cfg.Torture
 import SolanaLift.Cfg.Codec
 import SolanaLift.Path.RunDump
 
@@ -88,7 +89,9 @@ def registration (elf : ByteArray) (im : LoadedElf) (p : VerifiedProgram) :
   | .error _ =>
     match Interest.key elf im p with
     | .ok k => return (k, Interest.witness k)
-    | .error _ => throw "unsupported sBPF CFG program"
+    | .error _ =>
+      let k ← Torture.key elf im p
+      return (k, Torture.witness k)
 
 def buildKey (elf : ByteArray) : Except String ByteArray := do
   let .ok im := parseElf elf | throw "cannot relocate sBPF ELF"
