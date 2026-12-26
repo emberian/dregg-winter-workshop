@@ -171,10 +171,22 @@ private theorem readBits_lt_two_pow (bs : Array UInt8) (off : Nat) :
 private theorem pkT1_lt_1024 (pk : Bytes) (r j : Nat) : pkT1 pk r j < 1024 :=
   readBits_lt_two_pow pk.toArray _ 10
 
-private theorem zModQ_sub_q (v : Nat) (hlo : 7856326 ≤ v) (hhi : v < 8904509) :
-    zModQ ((v : Int) - (q : Int)) = v % q := by
-  unfold zModQ q at *
+/-- Subtracting q preserves the residue for every word. The encoded
+interval is exactly the strict norm test on the signed coefficient. -/
+private theorem zModQ_sub_q (v : Nat) :
+    zModQ ((v : Int) - (q : Int)) = v % q ∧
+    ((7856326 ≤ v ∧ v < 8904509) ↔
+      -((gamma1 - beta : Nat) : Int) < (v : Int) - q ∧
+      (v : Int) - q < ((gamma1 - beta : Nat) : Int)) := by
+  unfold zModQ q gamma1 beta
   omega
+
+/-- The encoded coefficients just outside either end both fail the
+verifier's strict norm check. -/
+#tooth tooth_z_strict_endpoints :
+    zNormOk (fun _ _ => (7856325 : Int) - q) = false ∧
+    zNormOk (fun _ _ => (8904509 : Int) - q) = false := by
+  decide
 
 private theorem ntt_eq_of_mod_q (a b : Poly) (h : ∀ j, j < 256 → a.getD j 0 % q = b.getD j 0 % q)
     (j : Nat) (hj : j < 256) : (ntt a).getD j 0 = (ntt b).getD j 0 := by
@@ -1056,9 +1068,7 @@ theorem sig_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
     intro j hj
     rw [List.mem_range] at hj
     rw [decide_eq_true_eq]
-    have hrg := hzRange s j hs hj
-    dsimp only [z, gamma1, beta, q] at hrg ⊢
-    omega
+    exact (zModQ_sub_q _).2.mp (hzRange s j hs hj)
   have hzHat : ∀ s j, s < 5 → j < 256 →
       (polyVal mem (a0 + w64 (aPoly + 1024) + w64 (1152 * s)) j).toNat < nttBound 8 ∧
       (polyVal mem (a0 + w64 (aPoly + 1024) + w64 (1152 * s)) j).toNat % q =
@@ -1073,8 +1083,7 @@ theorem sig_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
     refine ⟨hntt.1, hntt.2.trans ?_⟩
     apply ntt_eq_of_mod_q _ _ (fun k hk => ?_) j hj
     rw [tab_getD _ hk, tab_getD _ hk, BitVec.add_assoc, ← w64_add]
-    have hrg := hzRange s k hs hk
-    rw [zModQ_sub_q _ hrg.1 hrg.2, Nat.mod_mod]
+    rw [(zModQ_sub_q _).1, Nat.mod_mod]
   have hcHat : ∀ j, j < 256 →
       (polyVal mem (a0 + w64 (aPoly + 1024) + w64 (1152 * 5)) j).toNat < nttBound 8 ∧
       (polyVal mem (a0 + w64 (aPoly + 1024) + w64 (1152 * 5)) j).toNat % q =
@@ -1317,6 +1326,6 @@ theorem sig_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book
   refine ⟨pk, σ, rfl, rfl, hdevEq, hDec, ?_⟩
   exact opened_iff.2 ⟨pk, σ.encode, rfl, hDec.1, rfl, mldsa65_sigEncode hDec⟩
 
-#assert_std_axioms bwp_joinW sigC_opens sig_region
+#assert_std_axioms bwp_joinW zModQ_sub_q tooth_z_strict_endpoints sigC_opens sig_region
 
 end PanZk.Zkvm.MlDsaBook
