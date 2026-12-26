@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Node markets.rs and claims.rs. Only the ladder, dealer and escrow are accounts.
 // BlindCombinatorial is the implementation of the indicative RootBook.
+import type { VenueStatus } from "../../wallet-ext/src/node";
 import { hex } from "../../wallet-ext/src/wire";
 import { amount, bytes, positive, vector } from "./kernel_evm";
 
-export type RootBook = {
-  indicative: true; venue: string; cash: string; assets: string[]; channels: number; tiers: number; queuedOrders: number;
-  lastClear: { seq: string; orders: number; pricesNum: string[]; pricesDenom: string; fills: string[] } | null;
+export type RootBook = VenueStatus & {
+  indicative: boolean; queueIndicative?: boolean; venue: string; cash: string; assets: string[]; channels: number; tiers: number; queuedOrders: number;
+  lastClear: (VenueStatus & { indicative?: boolean; seq: string; orders: number; pricesNum: string[]; pricesDenom: string; fills: string[] }) | null;
 };
 
 export type EscrowQuote = { venue: string; indicative: boolean; requiredCash: string; requiredGoods: string[] };

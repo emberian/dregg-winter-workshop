@@ -6,7 +6,7 @@ import { rule } from "../../batch";
 import { type Chain, checker } from "../../chain";
 import { type AccountAt, live, revive } from "../../explorer";
 import { base58, count, money, said, short, size, sol, some } from "../../format";
-import { type Thing, KINDS, PLACES, directory, label } from "../../objects";
+import { type Thing, venueSettlement, KINDS, PLACES, directory, label } from "../../objects";
 import type { Session } from "../../session";
 import { Badge, Copy, CopyButton, type Fact, Facts, Metric, MetricStrip, Panel, ProvenanceFooter, TheoremChip } from "../../ui";
 import { Seen } from "../links";
@@ -60,6 +60,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
     </nav>
     <div class="record-title">
       <h1>{selected() ? label(selected()!) : "Account"}</h1>
+      <Show when={item() && venueSettlement(item()!)}>{mode => <Badge kind="browser">{mode()}</Badge>}</Show>
       <Show when={a() && !got.loading && latest()?.batches === chain.state()?.batches}>
         <Badge kind="ok">Balance checked</Badge>
       </Show>

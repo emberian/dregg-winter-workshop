@@ -4,7 +4,7 @@
 import { For, type JSX, Show, createMemo } from "solid-js";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
-import { objectHref, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
+import { objectHref, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
 import { Badge, Copy, DepthBar, type Fact, Panel } from "../../ui";
 import { priceOf } from "../ranges";
 import { Key, Who } from "./parts";
@@ -252,7 +252,7 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
               return <tr data-kind={KINDS[t.kind].many}>
                 <td><a href={objectHref(t)}>{label(t)}</a><Show when={t.kind === "claims"}><small class="under">{KINDS[t.kind].one}</small></Show></td>
                 <td><Copy text={base58(t.address)} what="the account address" head={5} tail={4} /></td>
-                <td>{standing(t)}</td>
+                <td>{standing(t)}<Show when={venueSettlement(t)}>{mode => <small class="under">{mode()}</small>}</Show></td>
                 <td class="n"><Show when={p.place === "markets"} fallback={<span class="object-link-count">{count(linked)}<span>{linked === 1 ? " linked account" : " linked accounts"}</span></span>}>{p.chain.link().is === "up" ? price(t) : "Offline"}</Show></td>
               </tr>;
             }}</For></tbody>

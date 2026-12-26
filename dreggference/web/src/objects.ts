@@ -4,7 +4,8 @@
 // that each one names, so that any page can say of an address what it is and what else is its. A kind of thing that the ledger gets is added here once.
 // All of it is the node's word. What an account holds is checked where it is shown.
 import { createMemo, createResource, createRoot, createSignal } from "solid-js";
-import type { DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
+export { venueSettlement } from "./lib/settlement";
+import type { VenueStatus, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
 import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
 import type { NodeDesk } from "../wallet-ext/src/credentials";
 import { Reader, base58, said, count, short, sol, some, token } from "./format";
@@ -13,7 +14,7 @@ import type { EvmAccount, EvmView } from "./lib/kernel_evm";
 
 import type { Treasury } from "./lib/ledger_objects";
 
-export type KernelContract = Pick<Contract, "address" | "owner" | "reward" | "principal" | "bounty"> & {
+export type KernelContract = Pick<Contract, "proofMode" | "address" | "owner" | "reward" | "principal" | "bounty"> & {
   slbc: string; slrn: string; given: string; number: string;
   weights: { mul: string; and: string; shifted: string; shout: string };
   kind: "kernel"; sponsor: string; weight: string | null; maxNodes: string; maxSteps: string;
@@ -23,7 +24,7 @@ export type KernelContract = Pick<Contract, "address" | "owner" | "reward" | "pr
 export type Child = { number: number; address: string; batches: string; lamports: string; commitment: string; accounts: number; chain: string; waiting: number };
 type Layers = { child: Child | null; holder: string };
 /** /state can also include the separate pool for one-time keys (guide/trading). */
-type ProvedPool = { account: string; asset: string; feeParts: string; lamports: string; tokens: string };
+type ProvedPool = VenueStatus & { account: string; asset: string; feeParts: string; lamports: string; tokens: string };
 
 export function usableReserves(pool: NodeState["pool"] | undefined) {
   if (!pool || !/^\d+$/.test(pool.lamports) || !/^\d+$/.test(pool.tokens)) return;
@@ -33,7 +34,7 @@ export function usableReserves(pool: NodeState["pool"] | undefined) {
 
 export type Thing =
   | { kind: "notes"; address: string; of: NonNullable<NodeState["of"]>; cleared: NodeState["cleared"]; waiting: number }
-  | { kind: "pool"; address: string; holds: { lamports: string; tokens: string } | null; asset: string }
+  | { kind: "pool"; address: string; holds: NodeState["pool"]; asset: string }
   | { kind: "proved"; address: string; holds: ProvedPool }
   | { kind: "clmm"; address: string; of: Markets["clmm"]; asset: string }
   | { kind: "book"; address: string; of: Markets["books"][number] }
@@ -57,7 +58,7 @@ export type Kind = Thing["kind"];
 export const KINDS: Record<Kind, { one: string; many: string; is: string; place: "markets" | "apps" | "network"; guide: string }> = {
   notes: { one: "Private swap", many: "Private swaps", is: "This account records commitments to private notes. It does not identify their owners.", place: "markets", guide: "trading" },
   pool: { one: "Public pool", many: "Public pool", is: "The ratio of these reserves gives the current price.", place: "markets", guide: "trading" },
-  proved: { one: "Pool for one-time keys", many: "Pool for one-time keys", is: "The batch proof includes the proof of orders in this pool.", place: "markets", guide: "trading" },
+  proved: { one: "Pool for one-time keys", many: "Pool for one-time keys", is: "This pool takes orders signed with one-time keys.", place: "markets", guide: "trading" },
   clmm: { one: "Concentrated pool", many: "Concentrated pool", is: "Each range supplies liquidity between its lower and upper prices.", place: "markets", guide: "trading" },
   book: { one: "Order book", many: "Order books", is: "Orders fill against offers in this book.", place: "markets", guide: "trading" },
   hall: { one: "Bundle hall", many: "Bundle hall", is: "Each batch clears orders for bundles at a single price per good.", place: "markets", guide: "trading" },

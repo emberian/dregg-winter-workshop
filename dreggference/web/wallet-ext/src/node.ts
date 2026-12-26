@@ -72,17 +72,22 @@ export function actionJson(v: unknown): string {
 export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" + hex.slice(16 * i, 16 * i + 16).match(/../g)!.reverse().join("")));
 
 export type PendingFlow = { escrowCm: string; tick: number; price: string; size: string; kBuy: string; kSell: string };
-export type NodeState = { flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: { lamports: string; tokens: string } | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
+/** Present on newer nodes. An omitted mode makes no claim about settlement. */
+export type ProofMode = "l1_proof" | "circuit_checked" | "committee_checked" | "indicative_only";
+export type VenueStatus = { proofMode?: ProofMode };
+export type VenueSettlement = VenueStatus & { venue: string; address: string };
+
+export type NodeState = { venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string }[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 /** What a flow curve's clearing took beside the orders' own trades, each where the ledger has it (the node's `FlowFees`). The orders trade with each
  * other at one price for nothing; the grains they do not have of each other cross with the pool, which keeps `poolFee`. What it pays beyond the batch's
  * price is the venue's reserve's (`reserveGain`, lamports and tokens; below zero where the reserve gave what was missing), or `unclaimed` in an
  * account that keeps no reserve. */
-export type ClearedFlow = { venue: string; seq: string; orders: number; tick: number; lots: string; fee: string; crossedIn: string; crossedOut: string; ladder: boolean;
+export type ClearedFlow = VenueStatus & { venue: string; seq: string; orders: number; tick: number; lots: string; fee: string; crossedIn: string; crossedOut: string; ladder: boolean;
   gave: string; paid: string; owed: string; poolFee: string; withheld: string; settlerFee: string; reserveGain: [string, string]; reserve: [string, string]; unclaimed: string };
-export type Cleared = { seq: string; sell: boolean; amount: string; paid: string; fee: string; rate: [string, string, string, string]; filled: number; passed: string[]; leftOut: string[]; flow?: ClearedFlow | null };
+export type Cleared = VenueStatus & { seq: string; sell: boolean; amount: string; paid: string; fee: string; rate: [string, string, string, string]; filled: number; passed: string[]; leftOut: string[]; flow?: ClearedFlow | null };
 /** A contract that pays whoever makes its circuit cheaper (`solana_squared::bounty`): what it is for good, and as the last batch has it. */
-export type Contract = { address: string; owner: string; unit: string; count: string; reward: string; genesis: string; circuit: string;
+export type Contract = VenueStatus & { address: string; owner: string; unit: string; count: string; reward: string; genesis: string; circuit: string;
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
 /** A verifier: a program of a small word machine, its rounds, and how a state is committed. `name` is of those that the node knows. */
 export type Verifier = { digest: string; name: "chain" | "tree" | "rounds" | null; steps: string; rounds: string; size: number; bytes: string; labels: string[] };
@@ -101,14 +106,16 @@ export type PoolRange = { id: string; owner: string; house: boolean; lower: stri
   is: { lamports: string; tokens: string }; due: { lamports: string; tokens: string }; owed: { lamports: string; tokens: string } };
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
+  venueProofs?: VenueSettlement[];
+  flowCurve?: VenueStatus & { cleared: ClearedFlow | null };
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
-  clmm: { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
-  books: { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] }[];
+  clmm: VenueStatus & { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
+  books: (VenueStatus & { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
   claims: ClaimMarket[];
   darkLadder?: DarkLadder;
   autopoieticVenues?: VenueSummary[];
   polytopeCovers?: PolytopeCover[];
-  hall: {
+  hall: VenueStatus & {
     address: string; stores: string[]; market: { goods: { asset: string; name: string }[]; level: string; levels: number; most: string; start: string; open: string; clear: string };
     batch: string; closes: string; quotes: HallOrder[]; waiting: (HallOrder & { deposit: string; batch: string; owner: string; house: boolean })[];
     ended: { deposit: string; batch: string; owner: string; takes: { asset: string; amount: string }[] }[]; resolved: HallResult[];
@@ -118,12 +125,12 @@ export type Markets = {
 export type SlotKeys = { lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
   sealers: { seed: string; roots: string[]; threshold: number }; prices: { byte: number; bit: number; margin: number } };
 /** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
-export type VenueSummary = {
+export type VenueSummary = VenueStatus & {
   address: string; base: string; lotSize: string; quote: string; reward: string; lockedReward: string;
   dreggAsset: string; lockedDregg: string; totalShares: string; lastSlot: string;
   feePerShareQ62: string; rewardPerShareQ62: string; reward_per_share_x64: string;
 };
-export type ScoringDealer = {
+export type ScoringDealer = VenueStatus & {
   address: string; keyless: true; b: string; cash: string; subsidy: string; potential: string; inventory: string[];
   kappaBps: string; kappaPrimeBps: string; stateCount: number; trades: string; feesCollected: string;
   pricesQ62: string[]; rawSimplexQ62: string[]; hullAtoms: { world: string; weight: string }[];
@@ -134,13 +141,13 @@ export type LadderClear = {
   cursorBefore: number; cursorAfter: number; netBaseOut: string; netQuoteIntoVault: string;
   boundaryPrice: string; cost: string; discount: string; certValid: boolean;
 };
-export type DarkLadder = {
+export type DarkLadder = VenueStatus & {
   address: string; asset: string; lotSize: string; cursor: number; totalLots: number;
   baseLots: string; quoteLamports: string; backed: boolean; boundaryPrice: string;
   bins: { price: string; filledLots: string; openLots: string; totalLots: string }[];
   lastClear: (LadderClear & { seq: string }) | null;
 };
-export type PolytopeCover = {
+export type PolytopeCover = VenueStatus & {
   owner: string; escrow: string; markets: string[]; posted: string; separableCollateral: string;
   savings: string; bandsSets: string | null; bands4Proven: boolean; certDigest: string;
   // Settlement-aware nodes retain the original posted amount after release.
@@ -159,7 +166,7 @@ export type ClaimWatch = { from: string; every: string; count: number; until: st
 /** `taken`: how many of its slots are over. `given`: the market is on condition that another question's answer is in the cell `row` of `cuts`. */
 export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimWatch; taken: number; cuts: string[]; row: number } | null };
 /** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
-export type ClaimMarket = {
+export type ClaimMarket = VenueStatus & {
   dealer?: ScoringDealer | null;
   /** `rule`: another question than the pool's price, whose number is not known before it is settled. */
   name: string; reads: "tokens_for_sol" | "lamports_for_token" | "rule"; sets: string; now: string | null; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;
