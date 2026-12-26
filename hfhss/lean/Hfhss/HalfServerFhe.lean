@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Hfhss.Tactics
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 import Hfhss.PartialUplift
 import Hfhss.ZeroCustodianRlwe
 
@@ -12,11 +14,11 @@ import Hfhss.ZeroCustodianRlwe
 2. **Blinding** (`blind_unique`, `blind_uniform`, `blind_view_indep`, `blindPoly_l1`): `mu -> (x + mu) mod M` is a
    bijection of `Z_M`, so every test of `u` has the same sum over `mu` for every `x`; `||P_mu||_1` does not
    depend on `mu`, so the tracked noise bound is public.
-3. **Flooding** (`flood_advantage`): for uniform flood over `N = 2F + 1` points, any `[0,1]`-valued test
+3. **Flooding** (`flood_advantage`): for uniform flood over `N = 2F + 1` points, any integer indicator
    distinguishes the flood from the flood shifted by `delta` with advantage at most `delta / N`.
 4. **Decoding** (`wire_decode`, `gadget_covers`, `switch_in_budget`, `flood_budget`).
 5. **Canaries** (`canary_accepts_iff`, `single_canary_accepting_positions`, `constant_cheat_extract`): a batch is
-   accepted exactly when every canary slot is answered correctly; a uniformly placed canary accepts in
+   accepted exactly when all replies are well-formed and every canary opens correctly; a uniformly placed canary accepts in
    `n - #corrupted` of its `n` positions; a constant `kappa * X^0` answer extracts a value independent of `x`.
 6. **Retirement** (`retired_absorbs`, `failed_canary_retires`).
 7. **Gated product** (`quarter_square`, `quarter_square_mod`).
@@ -221,7 +223,7 @@ theorem rangeSum_unit_bounds (f : Nat → Int) (h : ∀ k, 0 ≤ f k ∧ f k ≤
     simp only [rangeSum]
     omega
 
-/-- **`flood_advantage`**: over a uniform flood on `N` consecutive points, no `[0,1]`-valued test separates the
+/-- **`flood_advantage`**: over a uniform flood on `N` consecutive points, no integer indicator separates the
 flood from its shift by `delta` by more than `delta` of the `N` outcomes. -/
 theorem flood_advantage (N delta : Nat) (g : Nat → Int) (h : ∀ k, 0 ≤ g k ∧ g k ≤ 1) :
     (rangeSum N (fun k => g (delta + k)) - rangeSum N g).natAbs ≤ delta := by
@@ -245,9 +247,78 @@ theorem wire_decode (W M phase u : Int) (hW : 0 < W) (lo : -W ≤ 2 * (phase * M
 def zBits : Nat := 11
 def ell : Nat := 6
 
-/-- Balanced digits of a residue below `qStream58` stay within `2^(zBits - 1)`, the last one too: the gadget reaches past it. One digit fewer
-does not. -/
-theorem gadget_covers : qStream58 < 2 ^ (zBits * ell) ∧ 2 ^ (zBits * (ell - 1)) < qStream58 := by decide
+/-- Center a residue as in `center_q`, before extracting any digits. -/
+def centered (c : Nat) : Int :=
+  if c > qStream58 / 2 then (c : Int) - qStream58 else c
+
+/-- The low digits of `decompose` use Euclidean remainders. The last digit
+is the remaining signed quotient, with no truncation. -/
+def digits : Nat → Int → List Int
+  | 0, v => [v]
+  | n + 1, v =>
+    let d := (v + 1024) % 2048 - 1024
+    d :: digits n ((v - d) / 2048)
+
+def expandDigits : List Int → Int
+  | [] => 0
+  | d :: ds => d + 2 ^ zBits * expandDigits ds
+
+theorem digits_spec (n : Nat) (v : Int) :
+    (digits n v).length = n + 1 ∧ expandDigits (digits n v) = v := by
+  induction n generalizing v with
+  | zero => simp [digits, expandDigits]
+  | succ n ih =>
+    let d := (v + 1024) % 2048 - 1024
+    obtain ⟨hl, he⟩ := ih ((v - d) / 2048)
+    change (d :: digits n ((v - d) / 2048)).length = _ ∧
+      d + 2048 * expandDigits (digits n ((v - d) / 2048)) = v
+    rw [List.length_cons, hl, he]
+    unfold d
+    exact ⟨rfl, by omega⟩
+
+/-- A carry of magnitude at most `b * 2048` leaves a quotient of magnitude at
+most `b`, including a tie at a negative half-step. -/
+private theorem digits_bound (n : Nat) (v : Int) (h : v.natAbs ≤ 1024 * 2048 ^ n) :
+    ∀ d ∈ digits n v, d.natAbs ≤ 1024 := by
+  induction n generalizing v with
+  | zero => simpa [digits] using h
+  | succ n ih =>
+    rw [Nat.pow_succ, ← Nat.mul_assoc] at h
+    intro d hd
+    rw [digits] at hd
+    rcases List.mem_cons.mp hd with rfl | hm
+    · omega
+    · exact ih _ (by omega) d hm
+
+/-- Every canonical residue has an exact six-digit signed expansion. The
+bound applies to each digit, including the untruncated high quotient. -/
+theorem gadget_covers :
+    qStream58 < 2 ^ (zBits * ell) ∧ 2 ^ (zBits * (ell - 1)) < qStream58 ∧
+    ∀ c < qStream58, let ds := digits (ell - 1) (centered c)
+      ds.length = ell ∧ expandDigits ds = centered c ∧
+      expandDigits ds % (qStream58 : Int) = c ∧
+      ∀ d ∈ ds, d.natAbs ≤ 2 ^ (zBits - 1) := by
+  refine ⟨by decide, by decide, ?_⟩
+  intro c hc ds
+  obtain ⟨hl, he⟩ := digits_spec (ell - 1) (centered c)
+  refine ⟨hl, he, ?_, digits_bound _ _ ?_⟩
+  · rw [he]
+    unfold centered
+    have hmod : (c : Int) % qStream58 = c := Int.emod_eq_of_lt (by omega) (by omega)
+    split
+    · rw [Int.sub_emod_right, hmod]
+    · exact hmod
+  · change (centered c).natAbs ≤ 36893488147419103232
+    unfold centered
+    unfold qStream58 at *
+    split <;> omega
+
+/-- The fifth digit would have to absorb too large a quotient. -/
+#tooth five_digits_overflow :
+    ∃ d ∈ digits (ell - 2) (centered (qStream58 / 2)), 2 ^ (zBits - 1) < d.natAbs := by
+  refine ⟨(digits (ell - 2) (centered (qStream58 / 2)))[4], ?_, ?_⟩
+  · exact List.getElem_mem _
+  · decide +kernel
 
 /-- The key switch's worst error, `n ell 2^(zBits - 1) eta`, and that of an encryption under a public key, `(2 n + 1) eta`, with `eta = 512`,
 are together below the `2^43` that the budgets below leave for them. -/
@@ -261,13 +332,78 @@ theorem flood_budget :
 
 /-! ## 5. Canaries -/
 
-/-- A batch verdict: every canary slot carries the recomputed answer. -/
+/-- The equality test on already well-formed and opened slots, used for the placement count. -/
 def accepts {α : Type} [DecidableEq α] (canary : List Nat) (expected got : Nat → α) : Bool :=
   canary.all (fun i => decide (got i = expected i))
 
-theorem canary_accepts_iff {α : Type} [DecidableEq α] (canary : List Nat) (expected got : Nat → α) :
-    accepts canary expected got = true ↔ ∀ i ∈ canary, got i = expected i := by
-  simp [accepts, List.all_eq_true]
+/-- A helper reply has two polynomials. A missing reply or seed models an error. -/
+structure Reply where
+  c0 : List Nat
+  c1 : List Nat
+  deriving DecidableEq
+
+inductive Slot where
+  | real
+  | canary (u : Nat) (opened : Option Nat)
+
+/-- Check the received limbs before inspecting any canary opening. -/
+def checkSlot (n : Nat) (encrypt : Nat → Nat → Reply) (slot : Slot) (answer : Option Reply) : Bool :=
+  match answer with
+  | none => false
+  | some a =>
+    if a.c0.length != n || a.c1.length != n || (a.c0 ++ a.c1).any (· ≥ qStream58) then false
+    else match slot with
+    | .real => true
+    | .canary u seed => seed.any fun s => decide (encrypt u s = a)
+
+/-- All answers are recorded before opening any canary. A batch with a missing
+or extra answer fails even when the matching prefix would pass. -/
+def verifyBatch (n : Nat) (encrypt : Nat → Nat → Reply) : List Slot → List (Option Reply) → Bool
+  | [], [] => true
+  | s :: ss, a :: as => checkSlot n encrypt s a && verifyBatch n encrypt ss as
+  | _, _ => false
+
+/-- The reply is present, both polynomials have canonical coefficients, and
+each canary is exactly the encryption recomputed from its opened seed. -/
+def Correct (n : Nat) (encrypt : Nat → Nat → Reply) (slot : Slot) (answer : Option Reply) : Prop :=
+  ∃ a, answer = some a ∧ a.c0.length = n ∧ a.c1.length = n ∧
+    (∀ v ∈ a.c0 ++ a.c1, v < qStream58) ∧
+    ∀ u seed, slot = .canary u seed → ∃ s, seed = some s ∧ encrypt u s = a
+
+theorem checkSlot_iff (n : Nat) (encrypt : Nat → Nat → Reply) (slot : Slot) (answer : Option Reply) :
+    checkSlot n encrypt slot answer = true ↔ Correct n encrypt slot answer := by
+  cases answer with
+  | none => simp [checkSlot, Correct]
+  | some a =>
+    cases slot with
+    | real => simp [checkSlot, Correct, or_imp, forall_and, and_assoc]
+    | canary u seed => cases seed <;> simp [checkSlot, Correct, or_imp, forall_and, and_assoc]
+
+/-- A successful batch pairs up all the submitted slots and replies, in order.
+The pointwise specification covers failed openings, malformed real answers and
+arity errors as well as incorrect encryptions. -/
+theorem canary_accepts_iff (n : Nat) (encrypt : Nat → Nat → Reply)
+    (slots : List Slot) (answers : List (Option Reply)) :
+    verifyBatch n encrypt slots answers = true ↔ slots.length = answers.length ∧
+      ∀ p ∈ slots.zip answers, Correct n encrypt p.1 p.2 := by
+  induction slots generalizing answers with
+  | nil => cases answers <;> simp [verifyBatch]
+  | cons s ss ih =>
+    cases answers with
+    | nil => simp [verifyBatch]
+    | cons a as => simp [verifyBatch, checkSlot_iff, ih, and_assoc, and_left_comm, and_comm]
+
+#tooth canary_mutations :
+    let enc := fun u s => Reply.mk [u] [s]
+    let ss := [Slot.real, .canary 3 (some 1)]
+    let verify := verifyBatch 1 enc
+    verify ss [some (enc 2 0), some (enc 3 1)] = true ∧
+    verify ss [some (enc 2 0), some (enc 3 2)] = false ∧
+    verify ss [some (enc 2 0)] = false ∧
+    verify ss [some (enc qStream58 0), some (enc 3 1)] = false ∧
+    verify [.canary 3 none] [some (enc 3 1)] = false ∧
+    verify [.real] [some ⟨[0], []⟩] = false ∧ verify [.real] [none] = false := by
+  decide +kernel
 
 /-- With one canary at a uniform position among `n` slots, the number of accepting positions is `n` minus the number
 of corrupted slots. -/
@@ -373,5 +509,7 @@ theorem quarter_square_mod (M a b : Int) :
 #audit_hfhss_theorem failed_canary_retires
 #audit_hfhss_theorem quarter_square
 #audit_hfhss_theorem quarter_square_mod
+
+#assert_std_axioms digits_spec gadget_covers five_digits_overflow checkSlot_iff canary_accepts_iff canary_mutations
 
 end Hfhss.HalfServerFhe
