@@ -217,7 +217,7 @@ fn leg(before: &Agent, action: Move, slot: u64) -> (AgentLeg, LegStatement) {
     let st = LegStatement {
         tx, key: key(ME), nonce: 4, slot, before: before.commitment(), after: after.commitment(), deltas: vec![Delta { asset: NATIVE, delta: gain as i64 }],
     };
-    (AgentLeg { terms: terms(), before: before.clone(), action, number: 4 }, st)
+    (AgentLeg { receiver: None, terms: terms(), before: before.clone(), action, number: 4 }, st)
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn an_agent_with_a_brain_does_what_lean_says() {
         let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
         assert_eq!(n.held() as i128, s.held() as i128 + gain);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { receiver: None, terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }
@@ -362,7 +362,7 @@ fn calls_are_answered_in_any_order_and_a_receipt_pays_once() {
         let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
         assert_eq!(n.held() as i128, s.held() as i128 + gain);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { receiver: None, terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }
@@ -401,6 +401,87 @@ fn calls_are_answered_in_any_order_and_a_receipt_pays_once() {
     assert!(after.step(&t, &me, 6, &out, &fulfil(KEEPER, 1)).is_ok());
 }
 
+#[test]
+fn pay_vec_reserves_all_places_and_collects_each_asset_once() {
+    let t = Terms {
+        room: 3,
+        asset_caps: [7, 8, 9].map(|asset| AssetCap { asset, reserve: 5, epoch_cap: 100 }).to_vec(),
+        ..terms()
+    };
+    let deltas = vec![(9, Amount::Lit(10)), (7, Amount::Lit(20)), (9, Amount::Lit(3)), (8, Amount::Lit(5))];
+    let mind = Mind::Reflex(vec![Rule { tag: Some(4), odds: 256, times: 1, does: vec![Does::PayVec { to: Whom::Sender, deltas }] }]);
+    let (me, out) = (key(ME), draws());
+    let run = |t: &Terms| {
+        let mut s = Agent::new(mind.clone());
+        for (slot, m) in [
+            (1, Move::FundVec { from: key(ALICE), deltas: vec![(7, 100), (8, 100), (9, 100)] }),
+            (2, mail(ALICE, &[4], 5000)), (3, Move::Cut), (5, CRANK),
+        ] {
+            s = s.step(t, &me, slot, &out, &m).unwrap().0;
+        }
+        s
+    };
+    let short = run(&Terms { room: 2, ..t.clone() });
+    assert!(short.asset_dues.is_empty());
+    assert!(short.asset_vaults.iter().all(|v| (v.treasury, v.spent) == (100, 0)));
+    let mut s = run(&t);
+    assert_eq!(s.asset_dues, [(9, 13), (7, 20), (8, 5)].map(|d| AssetDue { to: key(ALICE), deltas: vec![d], last: 53 }));
+    for (place, a, n) in [(1, 7, 20), (1, 8, 5), (0, 9, 13)] {
+        let m = Move::CollectAsset { place };
+        assert_eq!(m.gains(&s), [(a, -n)]);
+        assert_eq!(s.held_of(a), 100);
+        let next = s.step(&t, &me, 6, &out, &m).unwrap().0;
+        assert_eq!(next.held_of(a), 100 - n as u128);
+        assert_eq!(Agent::from_bytes(&next.to_bytes()), Some(next.clone()));
+        s = next;
+    }
+    assert!(s.asset_dues.is_empty());
+    assert!(s.step(&t, &me, 7, &out, &Move::CollectAsset { place: 0 }).is_err());
+    assert_eq!(asset_totals(&[(7, LIMIT - 1), (8, 1), (7, 1)]), None);
+    assert_eq!(asset_dues_of(me, &[(1, 1), (2, 2), (3, 3), (4, 4)], 10).unwrap().len(), 4);
+}
+
+#[test]
+fn step_collection_binds_the_beneficiary_receiver_and_exact_store_debit() {
+    let me = key(ME);
+    let terms = Terms { asset_caps: [7, 8].map(|asset| AssetCap { asset, reserve: 0, epoch_cap: 100 }).to_vec(), ..terms() };
+    let before = Agent {
+        asset_vaults: [7, 8].map(|asset| AssetVault { asset, treasury: 10, spent: 0 }).to_vec(),
+        asset_dues: vec![AssetDue { to: key(ALICE), deltas: vec![(8, 13)], last: 53 }],
+        ..Agent::new(later())
+    };
+    let action = Move::CollectAsset { place: 0 };
+    let receiver = Some(key(BOB));
+    let asks = action.step_asks(&me, &before, 4, receiver).unwrap();
+    let store = Store { market: me, asset: 8 };
+    assert_eq!(asks.touched, [me, key(ALICE), wide(&store_key(&store)), key(BOB)]);
+    let (after, _) = before.step(&terms, &me, 6, &draws(), &action).unwrap();
+    let st = LegStatement { tx: wide(&asks.tx()), key: me, nonce: 4, slot: 6, before: before.commitment(), after: after.commitment(), deltas: vec![] };
+    let leg = AgentLeg { receiver, terms, before, action, number: 4 };
+    let leg = AgentLeg::from_bytes(&leg.to_bytes()).unwrap();
+    let rest = leg.check_step(&|d| *d, &draws(), &st).unwrap();
+    assert_eq!(rest, [Delta { asset: 8, delta: -13 }]);
+    let changed = AgentLeg { receiver: Some(key(55)), ..leg.clone() };
+    assert!(changed.check_step(&|d| *d, &draws(), &st).is_err());
+    let double = LegStatement { deltas: rest.clone(), ..st.clone() };
+    assert!(leg.check_step(&|d| *d, &draws(), &double).is_err());
+    let mut missing = asks.clone();
+    missing.touched.remove(1);
+    assert!(leg.check_step(&|d| *d, &draws(), &LegStatement { tx: wide(&missing.tx()), ..st.clone() }).is_err());
+    for debit in [None, Some(-12), Some(-13)] {
+        let orders = super::super::fission::Book::default();
+        orders.stores_owe(&st, &rest);
+        if let Some(delta) = debit {
+            let paid = LegStatement {
+                key: wide(&store_key(&store)), before: [0; 50], after: [0; 50],
+                deltas: vec![Delta { asset: 8, delta }], ..st.clone()
+            };
+            orders.store(&paid, &store).unwrap();
+        }
+        assert_eq!(orders.settle().is_ok(), debit == Some(-13));
+    }
+}
+
 /// Lean `Kat.assetStates`: two letters ask for asset 7 in one epoch. The first is paid 600, and 250 with 100; 600 more would be over the cap, and asset 8 has none.
 /// The second would be paid 50 within the cap and 100 over it, so it is paid neither. What nobody collects goes back, and lamports are not touched.
 #[test]
@@ -427,7 +508,7 @@ fn an_agent_pays_another_asset_within_its_cap_and_reserve() {
         let gained: i128 = m.gains(s).iter().filter(|g| g.0 == 7).map(|g| g.1).sum();
         assert_eq!(n.held_of(7) as i128, s.held_of(7) as i128 + gained);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { receiver: None, terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }
@@ -453,7 +534,7 @@ fn an_agent_pays_another_asset_within_its_cap_and_reserve() {
     let (before, action) = (&all[1], &moves[1].1);
     let (after, tx) = (&all[2], wide(&action.asks(&me, before, 4).unwrap().tx()));
     let st = |deltas| LegStatement { tx, key: me, nonce: 4, slot: 1, before: before.commitment(), after: after.commitment(), deltas };
-    let l = AgentLeg { terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 };
+    let l = AgentLeg { receiver: None, terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 };
     l.check(&|d| *d, &out, &st(vec![Delta { asset: 7, delta: 5000 }])).unwrap();
     for deltas in [vec![], vec![Delta { asset: 7, delta: 4999 }], vec![Delta { asset: 7, delta: 5000 }, Delta { asset: NATIVE, delta: 1 }]] {
         assert!(l.check(&|d| *d, &out, &st(deltas)).unwrap_err().contains("does not move"));
@@ -461,7 +542,7 @@ fn an_agent_pays_another_asset_within_its_cap_and_reserve() {
     let (before, action) = (&all[5], &moves[5].1);
     let (after, tx) = (&all[6], wide(&action.asks(&me, before, 4).unwrap().tx()));
     let st = LegStatement { tx, key: me, nonce: 4, slot: 6, before: before.commitment(), after: after.commitment(), deltas: vec![Delta { asset: 7, delta: -600 }] };
-    AgentLeg { terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 }.check(&|d| *d, &out, &st).unwrap();
+    AgentLeg { receiver: None, terms: t.clone(), before: before.clone(), action: action.clone(), number: 4 }.check(&|d| *d, &out, &st).unwrap();
 }
 
 /// Lean `Kat.gives3`: a letter of three words, a promise, and a payment of asset 7 in two parts, in seven places.
@@ -527,7 +608,7 @@ fn a_brains_acts_take_more_than_one_place() {
         let (n, gain) = s.step(&t, &me, *slot, &out, m).unwrap();
         assert_eq!(n.held() as i128, s.held() as i128 + gain);
         assert_eq!(Agent::from_bytes(&n.to_bytes()).as_ref(), Some(&n));
-        let l = AgentLeg { terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
+        let l = AgentLeg { receiver: None, terms: t.clone(), before: s.clone(), action: m.clone(), number: 1 };
         assert_eq!(AgentLeg::from_bytes(&l.to_bytes()), Some(l));
         all.push(n);
     }

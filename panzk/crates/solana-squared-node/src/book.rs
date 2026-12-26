@@ -2873,16 +2873,26 @@ impl Work {
             AgentAct::Lapse { place } => Move::Lapse { place: *place },
             AgentAct::Adopt { mind_hex, .. } => Move::Adopt(Mind::from_bytes(&unhex("a mind", mind_hex)?).ok_or("not a mind")?),
             AgentAct::FundVec { deltas } => Move::FundVec { from: party()?, deltas: deltas.clone() },
-            AgentAct::CollectAsset { place } => Move::CollectAsset { place: *place },
+            AgentAct::CollectAsset { place } | AgentAct::CollectAssetInto { place, .. } => Move::CollectAsset { place: *place },
             AgentAct::LapseAsset { place } => Move::LapseAsset { place: *place },
         };
         if let (Move::Adopt(mind), AgentAct::Adopt { brain, .. }) = (&action, what) {
             self.keep_brain(brain.as_ref(), mind)?;
             self.has_brain(env, mind)?;
         }
-        let asks = action.asks(&wide(&me), &before, number)?;
-        let (mine, proof) = self.agent_leg(env, me, action.clone(), number)?;
+        let receiver = match what {
+            AgentAct::CollectAssetInto { receiver, .. } => Some(receiver),
+            _ => None,
+        };
+        let into = receiver.map(|r| wide(&r.account));
+        let asks = action.step_asks(&wide(&me), &before, number, into)?;
+        let store = action.step_store(&wide(&me), &before)?;
+        let (mut mine, proof) = self.agent_leg(env, me, action.clone(), number, into)?;
         let gain = mine.moves;
+        if store.is_some() {
+            mine.moves = Moves::lamports(gain.lamports);
+        }
+        let credit = Moves { lamports: -gain.lamports, asset: gain.asset, amount: -gain.amount };
         let (mut mine, mut with) = (Some((mine, proof)), with);
         let (mut legs, mut proofs) = (Vec::new(), Vec::new());
         for k in asks.touched.iter().map(short) {
@@ -2890,13 +2900,22 @@ impl Work {
                 let (l, p) = mine.take().ok_or("an agent has nothing to do with itself")?;
                 legs.push(l);
                 proofs.push(p);
-            } else if let Some(w) = with.take_if(|w| w.account == k) {
+            } else if let Some((store, _)) = store.filter(|(s, _)| agent::store_key(s) == k) {
+                if self.batch.ledger().get(&k).is_none() {
+                    let vk = short(&store.digest());
+                    self.register(vk);
+                    self.batch.create(vk, None, [0; 4], 0).map_err(why)?;
+                }
+                legs.push(StepLeg { key: k, commitment: [0; 4], moves: gain, auth: Auth::Claimed });
+                proofs.push(Proof::BasketStore(store));
+            } else if let Some(w) = with.take_if(|w| w.account == k).or_else(|| receiver.filter(|r| r.account == k)) {
                 let (auth, shown) = authority(&w.auth_hex, w.signer_pubkey_hex.as_deref())?;
-                legs.push(StepLeg { key: k, commitment: w.new_commitment, moves: Moves { lamports: -gain.lamports, asset: gain.asset, amount: -gain.amount }, auth });
+                let moves = if receiver.is_some_and(|r| r.account != k) { Moves::default() } else { credit };
+                legs.push(StepLeg { key: k, commitment: w.new_commitment, moves, auth });
                 proofs.extend(shown);
             } else if let (Move::Collect { place }, true) = (&action, self.state.agents.contains_key(&k)) {
                 let Way::Letter(words) = &before.dues[*place as usize].way else { return Err("a payment to an agent that is no letter".into()) };
-                let (l, p) = self.agent_leg(env, k, Move::Mail(Letter { sender: wide(&me), words: words.clone(), fee: gain.lamports.unsigned_abs() }), number)?;
+                let (l, p) = self.agent_leg(env, k, Move::Mail(Letter { sender: wide(&me), words: words.clone(), fee: gain.lamports.unsigned_abs() }), number, None)?;
                 legs.push(l);
                 proofs.push(p);
             } else {
@@ -2915,7 +2934,7 @@ impl Work {
     }
 
     /// The leg by which the agent at `key` makes the move `action`, with what the agent gains, and its proof.
-    fn agent_leg(&mut self, env: &Env, key: Root, action: Move, number: u64) -> Result<(StepLeg, Proof), String> {
+    fn agent_leg(&mut self, env: &Env, key: Root, action: Move, number: u64, receiver: Option<[u8; 50]>) -> Result<(StepLeg, Proof), String> {
         let slot = self.slot();
         let kept = self.state.agents.get_mut(&key).ok_or("no agent there")?;
         let (after, gain, made) = kept.agent.step_told(&kept.terms, &wide(&key), slot, &env.world.agents, &action)?;
@@ -2924,7 +2943,7 @@ impl Work {
         kept.draw = kept.draw.filter(|_| after.cut.is_some());
         kept.last = made.or(kept.last.take());
         let before = std::mem::replace(&mut kept.agent, after);
-        Ok((leg, Proof::Agent(Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number }))))
+        Ok((leg, Proof::Agent(Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number, receiver }))))
     }
 
     /// Register a key that may be there already. An account under one that is not is refused when it is made.
@@ -3221,7 +3240,15 @@ pub(crate) fn fresh_consolidate(
 pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
     let address = |s: &str| decode_hex_exact::<32>("", s).ok().map(|k| key_of(&k));
     match a {
-        MempoolAction::AgentMove { address_hex, with, .. } => address(address_hex).into_iter().chain(with.iter().map(|w| w.account)).collect(),
+        MempoolAction::AgentMove { address_hex, what, with, .. } => {
+            // The agent serializes its own stores. A separate receiver has an
+            // independent nonce and must also be reserved by the sequencer.
+            let into = match what {
+                AgentAct::CollectAssetInto { receiver, .. } => Some(receiver.account),
+                _ => None,
+            };
+            address(address_hex).into_iter().chain(with.iter().map(|w| w.account)).chain(into).collect()
+        }
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
         MempoolAction::ChangeKey { account, then, .. } => std::iter::once(*account).chain(then.iter().flat_map(|a| touches(env, a))).collect(),

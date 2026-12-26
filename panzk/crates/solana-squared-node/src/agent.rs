@@ -263,8 +263,8 @@ impl GenesisAgentConfig {
     }
 }
 
-/// The moves of a leg by which an account gains `lamports`, and of other assets `others`. A leg has room for one of those, so nobody can fund an agent with two at once, and a payment of two
-/// ([`Act::PayVec`]) leaves in no leg: it goes back to the agent when its time is over ([`Move::LapseAsset`]).
+/// Each Step leg carries lamports and at most one other asset. A multi-asset
+/// [`Act::PayVec`] reserves one [`Move::CollectAsset`] per distinct asset at the crank.
 pub(crate) fn moves_of(lamports: i64, others: &[(Asset, i128)]) -> Result<Moves, String> {
     let mut sums = BTreeMap::<Asset, i128>::new();
     others.iter().for_each(|(a, n)| *sums.entry(*a).or_default() += n);
@@ -374,6 +374,10 @@ pub enum AgentCmd {
         place: u64,
         #[arg(long)]
         key: PathBuf,
+        /// Credit this separate account when the beneficiary already holds another token.
+        /// Both accounts authorize the transaction.
+        #[arg(long)]
+        into_key: Option<PathBuf>,
     },
     /// Have a payment that nobody collected in time go back to the agent.
     Lapse {
@@ -546,7 +550,13 @@ pub fn word(
 pub fn word_moving(
     inst: &Root, me: &Root, before: &Agent, action: &Move, number: u64, account: &Root, moves: Moves, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
 ) -> Result<Root, String> {
-    let tx = action.asks(&wide(me), before, number)?.tx();
+    let tx = action.step_asks(&wide(me), before, number, None)?.tx();
+    word_for_tx(inst, tx, account, moves, (commitment, nonce, slot), vk)
+}
+
+pub(crate) fn word_for_tx(
+    inst: &Root, tx: Root, account: &Root, moves: Moves, (commitment, nonce, slot): (Root, u64, u64), vk: Root,
+) -> Result<Root, String> {
     let leg = Claim::Leg { tx, key: *account, commitment, moves, before: commitment, vk, nonce, slot };
     leg.digest(inst).ok_or_else(|| "a leg".into())
 }
@@ -595,21 +605,49 @@ impl Desk {
     }
 
     fn step_moving(&self, agent: &str, before: &Agent, what: AgentAct, of: impl Fn([u8; 50]) -> Move, who: &Holder, moves: Moves) -> Result<Value, String> {
-        let me = key_of(&decode_hex_exact("an agent's address", agent)?);
-        let account = who.account;
-        let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&account))), None)?;
+        self.step_receiving(agent, before, what, &of(wide(&who.account)), who, moves, None)
+    }
+
+    fn holding(&self, account: &Root) -> Result<VkAccount, String> {
+        let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(account))), None)?;
         let bytes = unhex("an account", text(&v, "account_hex").map_err(|_| "no account under this key")?)?;
         let a = Account::read(&mut &bytes[..]).ok_or("not an account")?;
-        let k = a.as_vk().ok_or("not an account of a key")?;
-        let (commitment, slot, number) = (narrow(&k.commitment).ok_or("a commitment")?, num(&self.ask("/next", None)?, "slot")?, number()?);
-        if [(NATIVE, moves.lamports), (moves.asset, moves.amount)].iter().any(|(asset, n)| net(&a.holds(), *asset) + i128::from(*n) < 0) {
+        a.as_vk().cloned().ok_or_else(|| "not an account of a key".into())
+    }
+
+    fn step_receiving(&self, agent: &str, before: &Agent, what: AgentAct, action: &Move, who: &Holder, moves: Moves, into: Option<&Holder>) -> Result<Value, String> {
+        let me = key_of(&decode_hex_exact("an agent's address", agent)?);
+        let account = who.account;
+        let k = self.holding(&account)?;
+        let receiving = into.map(|r| self.holding(&r.account)).transpose()?;
+        let target = receiving.as_ref().unwrap_or(&k);
+        if moves.amount != 0 && target.port.iter().any(|(a, _)| *a != NATIVE && *a != moves.asset) {
+            return Err("this account holds another token. Collect into a separate account with --into-key".into());
+        }
+        if [(NATIVE, moves.lamports), (moves.asset, moves.amount)].iter().any(|(asset, n)| net(&target.port, *asset) + i128::from(*n) < 0) {
             return Err("more than the account has".into());
         }
+        let (slot, number) = (num(&self.ask("/next", None)?, "slot")?, number()?);
+        let asks = action.step_asks(&wide(&me), before, number, into.map(|r| wide(&r.account)))?;
+        if !asks.touched.contains(&wide(&account)) {
+            return Err("this payment is for another account".into());
+        }
         let done = who.send(|choice| {
-            let turn = who.turn(k, choice)?;
-            let auth_hex = turn.sign(&word_moving(&self.inst, &me, before, &of(wide(&account)), number, &account, moves, (commitment, turn.nonce, slot), turn.vk())?)?;
-            let with = Some(AgentParty { account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None });
-            self.submit(&turn.then(MempoolAction::AgentMove { address_hex: agent.into(), what: what.clone(), number, with }))
+            let sign = |holder: &Holder, v: &VkAccount, gain| {
+                let commitment = narrow(&v.commitment).ok_or("a commitment")?;
+                let turn = holder.turn(v, choice)?;
+                let auth_hex = turn.sign(&word_for_tx(&self.inst, asks.tx(), &holder.account, gain, (commitment, turn.nonce, slot), turn.vk())?)?;
+                Ok::<_, String>((turn, AgentParty { account: holder.account, new_commitment: commitment, auth_hex, signer_pubkey_hex: None }))
+            };
+            let (turn, party) = sign(who, &k, if into.is_some() { Moves::default() } else { moves })?;
+            let make = |what| MempoolAction::AgentMove { address_hex: agent.into(), what, number, with: Some(party) };
+            let send = if let (Some(holder), AgentAct::CollectAsset { place }) = (into, &what) {
+                let (other, receiver) = sign(holder, target, moves)?;
+                other.then(make(AgentAct::CollectAssetInto { place: *place, receiver }))
+            } else {
+                make(what.clone())
+            };
+            self.submit(&turn.then(send))
         })?;
         // The key has signed. Until the light client has the batch with it, the account looks as if it had not, and the next message would use it again.
         for _ in 0..120 {
@@ -688,7 +726,7 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             };
             println!("{done}");
         }
-        AgentCmd::CollectAsset { at, agent, place, key } => {
+        AgentCmd::CollectAsset { at, agent, place, key, into_key } => {
             let d = Desk::new(&at)?;
             let before = d.agent(&agent)?;
             let paid = Move::CollectAsset { place }.gains(&before);
@@ -696,7 +734,9 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
                 return Err("no payment at this place".into());
             }
             let gains = moves_of(0, &paid.iter().map(|(a, n)| (*a, -n)).collect::<Vec<_>>())?;
-            println!("{}", d.step_moving(&agent, &before, AgentAct::CollectAsset { place }, |_| Move::CollectAsset { place }, &Holder::load(&key, &d.inst)?, gains)?);
+            let who = Holder::load(&key, &d.inst)?;
+            let into = into_key.map(|p| Holder::load(&p, &d.inst)).transpose()?;
+            println!("{}", d.step_receiving(&agent, &before, AgentAct::CollectAsset { place }, &Move::CollectAsset { place }, &who, gains, into.as_ref())?);
         }
         AgentCmd::Lapse { at, agent, place, asset } => {
             println!("{}", Desk::new(&at)?.step(&agent, if asset { AgentAct::LapseAsset { place } } else { AgentAct::Lapse { place } })?);

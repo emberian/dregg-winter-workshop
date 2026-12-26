@@ -2783,6 +2783,8 @@ pub enum AgentAct {
     FundVec { deltas: Vec<(u64, u64)> },
     /// Have the payment of other assets at this place leave, for the other account.
     CollectAsset { place: u64 },
+    /// The named beneficiary authorizes a credit to a separate token account.
+    CollectAssetInto { place: u64, receiver: AgentParty },
     LapseAsset { place: u64 },
 }
 

@@ -150,6 +150,75 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     assert!(first.is_disjoint(&second));
 }
 
+/// Exercise real Step account records. Each holds only one token even across
+/// transactions, so both the treasury and the recipient need separate accounts.
+#[test]
+fn three_asset_pay_vec_settles_in_three_step_transactions() {
+    use panzk_zkvm::solana_squared::agent::{Amount, AssetCap, Does, Mind, Rule, Whom, store_key};
+    use panzk_zkvm::solana_squared::basket_market::Store;
+    use crate::agent::{home, word_for_tx};
+
+    let (mut n, genesis) = desk();
+    let house = User(n.sequencer.house.as_ref().unwrap().clone());
+    let alice = User(SigningKey::from_bytes(&[0x74; 32]));
+    let assets: [u64; 3] = std::array::from_fn(|i| n.e().goods[i].asset);
+    let [a, b, c] = assets;
+    let mut terms = n.state.agents[&genesis].terms.clone();
+    terms.asset_caps = assets.map(|asset| AssetCap { asset, epoch_cap: 20, reserve: 1 }).to_vec();
+    let pay = Does::PayVec { to: Whom::Sender, deltas: vec![(a, Amount::Lit(1)), (b, Amount::Lit(5)), (a, Amount::Lit(2)), (c, Amount::Lit(7))] };
+    let mind = Mind::Reflex(vec![Rule { tag: Some(4), odds: 256, times: 1, does: vec![pay] }]);
+    let key = home(&terms, &mind, 42);
+    let address_hex = hex::encode(address_of(&key));
+    let create = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 42, brain: None };
+    let account = |number| MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(alice.pk())), commitment: PLAIN, number, signer_pubkey_hex: Some(alice.hex()) };
+    n.done(&key, vec![create, alice.create(), account(b), account(c)]);
+    n.batch(&[(address_of(&alice.at(0)), FEE)], vec![]);
+
+    let party = |n: &Net, u: &User, at, tx, moves| {
+        let account = u.at(at);
+        let msg = word_for_tx(&n.member.inst, tx, &account, moves, (PLAIN, n.nonce(&account), n.slot()), vk_of(&VkDesc::Signer(u.pk()))).unwrap();
+        AgentParty { account, new_commitment: PLAIN, auth_hex: u.sign(&wide(&msg)), signer_pubkey_hex: Some(u.hex()) }
+    };
+    let treasury = |asset| if asset == a { key } else { store_key(&Store { market: wide(&key), asset }) };
+    for (number, asset) in (1..).zip(assets) {
+        let deltas = vec![(asset, 10)];
+        let fund = Move::FundVec { from: wide(&house.at(asset)), deltas: deltas.clone() };
+        let tx = fund.step_asks(&wide(&key), n.agent(&key), number, None).unwrap().tx();
+        let with = Some(party(&n, &house, asset, tx, Moves { lamports: 0, asset, amount: -10 }));
+        n.done(&key, vec![MempoolAction::AgentMove { address_hex: address_hex.clone(), what: AgentAct::FundVec { deltas }, number, with }]);
+        assert_eq!(n.has(&treasury(asset), asset)[1], 10);
+    }
+    let letter = n.mail(&key, &alice, &[4], 4);
+    n.done(&key, vec![letter]);
+    n.done(&key, vec![MempoolAction::AgentMove { address_hex: address_hex.clone(), what: AgentAct::Cut, number: 5, with: None }]);
+    n.done(&key, vec![]);
+    let crank = n.agent_move(&key, &alice, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, Moves::lamports(FEE as i64), 6);
+    n.done(&key, vec![crank]);
+    assert_eq!(n.agent(&key).asset_dues.len(), 3);
+    for (number, (asset, amount)) in (7..).zip([(a, 3), (b, 5), (c, 7)]) {
+        let collect = Move::CollectAsset { place: 0 };
+        let receiver = (asset != a).then(|| wide(&alice.at(asset)));
+        let tx = collect.step_asks(&wide(&key), n.agent(&key), number, receiver).unwrap().tx();
+        let credit = Moves { lamports: 0, asset, amount };
+        let (what, moves, at) = if receiver.is_some() {
+            let receiver = party(&n, &alice, asset, tx, credit);
+            (AgentAct::CollectAssetInto { place: 0, receiver }, Moves::default(), asset)
+        } else {
+            (AgentAct::CollectAsset { place: 0 }, credit, 0)
+        };
+        let with = Some(party(&n, &alice, 0, tx, moves));
+        let action = MempoolAction::AgentMove { address_hex: address_hex.clone(), what, number, with };
+        let touched = crate::book::touches(&n.sequencer, &action);
+        assert!(touched.contains(&key) && touched.contains(&alice.at(0)) && touched.contains(&alice.at(at)));
+        let result = n.done(&key, vec![action]);
+        assert_eq!(result[0]["amount"], amount.to_string());
+        assert_eq!(n.has(&alice.at(at), asset)[1], i128::from(amount));
+        assert_eq!(n.has(&treasury(asset), asset)[1], 10 - i128::from(amount));
+        assert_eq!(n.agent(&key).held_of(asset), 10 - amount as u128);
+    }
+    assert!(n.agent(&key).asset_dues.is_empty());
+}
+
 #[test]
 fn a_leg_moves_one_asset_beside_lamports_and_a_brain_is_read_by_its_key() {
     assert_eq!(moves_of(-3, &[(7, 5), (7, 6), (9, 0)]).unwrap(), Moves { lamports: -3, asset: 7, amount: 11 });

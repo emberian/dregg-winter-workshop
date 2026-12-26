@@ -32,8 +32,9 @@ use std::sync::Arc;
 
 use dsig_solana_wire::ledger_run::Crossing;
 
-use super::step::{LIMIT, Root, short, tx_of, wide};
-use super::{Asset, Digest, Key, LegStatement, NATIVE};
+use super::basket_market::Store;
+use super::step::{LIMIT, Root, home_of, narrow, short, tx_of, wide};
+use super::{Asset, Delta, Digest, Key, LegStatement, NATIVE};
 use crate::bushel_host::digest50;
 use crate::residual_membrane::{MembraneExpr, ResidualCircuitVk, WordLcnfBinOp, WordLcnfShiftOp};
 use crate::soonvar::{PipelineMode, SoonPortHeader};
@@ -81,7 +82,7 @@ pub struct AssetVault {
     pub spent: u64,
 }
 
-/// A payment of assets other than lamports that waits to be collected (Lean `AssetDue`).
+/// A payment of one non-native asset. Repeated entries of that asset add up (Lean `AssetDue`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetDue {
     pub to: Key,
@@ -736,6 +737,27 @@ fn fund_vaults(vs: &mut Vec<AssetVault>, deltas: &[(Asset, u64)]) -> Result<(), 
     Ok(())
 }
 
+/// One Step amount per distinct asset, in order of first appearance. Count places
+/// and form the actual payments from the same totals, including the Step amount bound.
+fn asset_totals(deltas: &[(Asset, u64)]) -> Option<Vec<(Asset, u64)>> {
+    let mut totals = Vec::new();
+    for &(asset, n) in deltas {
+        let total = amount_of(&totals, asset).checked_add(n).filter(|n| *n < LIMIT)?;
+        set_amount(&mut totals, asset, total);
+    }
+    Some(totals)
+}
+
+/// Split one admitted act. Preserve the committed bytes of existing single-asset
+/// payments, including those that name the same asset several times.
+fn asset_dues_of(to: Key, deltas: &[(Asset, u64)], last: u64) -> Result<Vec<AssetDue>, String> {
+    let totals = asset_totals(deltas).ok_or("an asset payment exceeds the Step amount limit")?;
+    if totals.len() == 1 {
+        return Ok(vec![AssetDue { to, deltas: deltas.to_vec(), last }]);
+    }
+    Ok(totals.into_iter().map(|delta| AssetDue { to, deltas: vec![delta], last }).collect())
+}
+
 /// What is left of an episode's means (Lean `Purse`).
 struct Purse {
     spent: u64,
@@ -756,7 +778,9 @@ impl Purse {
                     return false;
                 }
                 let Some((spent, budget)) = t.spends(&self.asset_spent, &self.asset_budget, deltas) else { return false };
-                (self.asset_spent, self.asset_budget, self.asset_places) = (spent, budget, self.asset_places - 1);
+                let Some(totals) = asset_totals(deltas) else { return false };
+                let Some(left) = self.asset_places.checked_sub(totals.len() as u64) else { return false };
+                (self.asset_spent, self.asset_budget, self.asset_places) = (spent, budget, left);
                 true
             }
             _ => match a.cost() {
@@ -1068,7 +1092,7 @@ impl Agent {
                                 let (treasury, spent) = (treasury.checked_sub(n).ok_or("more than the agent has of an asset")?, spent.checked_add(n).ok_or("more of an asset than a word holds")?);
                                 set_vault(&mut s.asset_vaults, asset, treasury, spent);
                             }
-                            s.asset_dues.push(AssetDue { to: *to, deltas: deltas.clone(), last: c.slot + t.lapse });
+                            s.asset_dues.extend(asset_dues_of(*to, deltas, c.slot + t.lapse)?);
                         }
                         _ => {}
                     }
@@ -1239,6 +1263,47 @@ impl Move {
     }
 }
 
+/// The agent account holds its first token. Each further token has one Step
+/// store, using the same transaction-wide balance check as basket markets.
+pub fn store_key(store: &Store) -> Root {
+    home_of(&short(&store.digest()), None, &[0; 4], 0)
+}
+
+impl Move {
+    /// A Step transaction can fund or collect exactly one token at a time.
+    /// The primary vault is permanent, even when its balance falls to zero.
+    pub fn step_store(&self, me: &Key, before: &Agent) -> Result<Option<(Store, Delta)>, String> {
+        let gains = self.gains(before);
+        let Some(&(asset, _)) = gains.first() else { return Ok(None) };
+        if gains.iter().any(|(a, _)| *a != asset) {
+            return Err("a Step leg moves one non-native asset".into());
+        }
+        if before.asset_vaults.first().is_none_or(|v| v.asset == asset) {
+            return Ok(None);
+        }
+        let amount = gains.iter().map(|d| d.1).sum::<i128>();
+        let delta = i64::try_from(amount).ok().filter(|d| d.unsigned_abs() < LIMIT).ok_or("an amount")?;
+        Ok(Some((Store { market: *me, asset }, Delta { asset, delta })))
+    }
+
+    /// The beneficiary always has a leg. To receive another token in a different
+    /// account, the beneficiary signs a zero-movement leg naming that account
+    /// in the same transaction, and the receiving account signs for the credit.
+    pub fn step_asks(&self, me: &Key, before: &Agent, number: u64, receiver: Option<Key>) -> Result<Asks, String> {
+        let mut asks = self.asks(me, before, number)?;
+        if let Some((store, _)) = self.step_store(me, before)? {
+            asks.touched.push(wide(&store_key(&store)));
+        }
+        if let Some(key) = receiver {
+            if !matches!(self, Move::CollectAsset { .. }) || narrow(&key).is_none() || asks.touched.iter().any(|k| short(k) == short(&key)) {
+                return Err("a separate receiving account is only for token collection".into());
+            }
+            asks.touched.push(key);
+        }
+        Ok(asks)
+    }
+}
+
 /// A leg of such an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentLeg {
@@ -1246,13 +1311,50 @@ pub struct AgentLeg {
     pub before: Agent,
     pub action: Move,
     pub number: u64,
+    /// Additional receiving account authorized by the beneficiary in this transaction.
+    pub receiver: Option<Key>,
 }
-bytes!(struct AgentLeg { terms, before, action, number });
+
+// Keep the original encoding for legs that need no separate receiving account.
+impl Bytes for AgentLeg {
+    fn put(&self, b: &mut Vec<u8>) {
+        self.terms.put(b);
+        self.before.put(b);
+        self.action.put(b);
+        self.number.put(b);
+        if let Some(receiver) = self.receiver {
+            receiver.put(b);
+        }
+    }
+
+    fn take(b: &mut &[u8]) -> Option<Self> {
+        Some(Self {
+            terms: Bytes::take(b)?, before: Bytes::take(b)?, action: Bytes::take(b)?, number: Bytes::take(b)?,
+            receiver: if b.is_empty() { None } else { Some(Bytes::take(b)?) },
+        })
+    }
+}
 wire!(AgentLeg);
 
 impl AgentLeg {
     /// Whether the leg `st` of an account with these terms is this move; `name` is how the ledger names a digest.
     pub fn check(&self, name: &dyn Fn(&Digest) -> Digest, out: &dyn Outside, st: &LegStatement) -> Result<(), String> {
+        if self.receiver.is_some() {
+            return Err("a receiving account requires a Step transaction".into());
+        }
+        self.check_move(name, out, st, &self.action.asks(&st.key, &self.before, self.number)?, &[])
+    }
+
+    /// Check the logical movement across the agent and its store. The caller
+    /// must settle the returned delta against the store leg in this transaction.
+    pub(super) fn check_step(&self, name: &dyn Fn(&Digest) -> Digest, out: &dyn Outside, st: &LegStatement) -> Result<Vec<Delta>, String> {
+        let asks = self.action.step_asks(&st.key, &self.before, self.number, self.receiver)?;
+        let rest: Vec<_> = self.action.step_store(&st.key, &self.before)?.into_iter().map(|(_, d)| d).collect();
+        self.check_move(name, out, st, &asks, &rest)?;
+        Ok(rest)
+    }
+
+    fn check_move(&self, name: &dyn Fn(&Digest) -> Digest, out: &dyn Outside, st: &LegStatement, asks: &Asks, rest: &[Delta]) -> Result<(), String> {
         // A floor claim names the terms. Check the mind in the actual committed state too.
         if !self.terms.fits() || !self.terms.suits(&self.before.mind) {
             return Err("the agent's mind does not fit these terms".into());
@@ -1266,14 +1368,14 @@ impl AgentLeg {
         }
         // Of every asset the leg moves what the move does (Lean `agentFloor`).
         let (mut moved, mut gains) = (BTreeMap::<Asset, i128>::new(), BTreeMap::from([(NATIVE, gain)]));
-        st.deltas.iter().for_each(|d| *moved.entry(d.asset).or_default() += i128::from(d.delta));
+        st.deltas.iter().chain(rest).for_each(|d| *moved.entry(d.asset).or_default() += i128::from(d.delta));
         self.action.gains(&self.before).into_iter().for_each(|(a, n)| *gains.entry(a).or_default() += n);
         moved.retain(|_, n| *n != 0);
         gains.retain(|_, n| *n != 0);
         if moved != gains {
             return Err("the leg does not move what the agent does".into());
         }
-        if wide(&self.action.asks(&st.key, &self.before, self.number)?.tx()) != st.tx {
+        if wide(&asks.tx()) != st.tx {
             return Err("a move of another transaction".into());
         }
         Ok(())
