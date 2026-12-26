@@ -273,6 +273,8 @@ impl View {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        // The two high bits of the roots' count say what follows the roots.
+        const _: () = assert!(ANCHORS < 0x4000);
         let (next, left) = self.notes.shape();
         let has_pending = !self.pending.is_empty();
         let has_reserve = self.reserve != [0; 2];
@@ -1005,10 +1007,10 @@ pub fn flow_ask(clear: &FlowClear, into: u128, out: u128) -> Result<Option<Ask>,
 /// Of [`fission::PARTS`] parts of what a crossing owes the orders, those that the venue's reserve adds at most (Lean `FlowReserve.reserveParts`).
 pub const FLOW_RESERVE_PARTS: u64 = 100;
 
-/// What a reserve that has `has` adds at most to a crossing that owes the orders `owed` (Lean `FlowReserve.cover`): a hundredth of it, rounded up, no
+/// What a reserve that has `has` adds at most to a crossing that owes the orders `owed` (Lean `FlowReserve.cover`): a hundredth of it, rounded down, no
 /// more than it has, and not all of it, so that the venue is asked for something.
 pub fn flow_cover(owed: u64, has: u64) -> u64 {
-    let part = (u128::from(owed) * u128::from(FLOW_RESERVE_PARTS)).div_ceil(u128::from(fission::PARTS)) as u64;
+    let part = (u128::from(owed) * u128::from(FLOW_RESERVE_PARTS) / u128::from(fission::PARTS)) as u64;
     part.min(has).min(owed.saturating_sub(1))
 }
 
@@ -1052,7 +1054,8 @@ impl FlowCrossing {
         }
         let at = Self::paid_in(&self.ask);
         let mut after = reserve;
-        after[at] = reserve[at].checked_add(paid)?.checked_sub(self.owed)?;
+        // What is beyond `owed` comes in, or what is missing goes out: no sum on the way that the result does not need.
+        after[at] = if paid >= self.owed { reserve[at].checked_add(paid - self.owed)? } else { reserve[at].checked_sub(self.owed - paid)? };
         Some(after)
     }
 }
@@ -2544,17 +2547,21 @@ mod tests {
     /// The numbers of Lean `FlowReserve`'s examples: what a reserve adds, and what a crossing leaves of it.
     #[test]
     fn the_reserve_adds_a_hundredth_and_never_more_than_it_has() {
-        assert_eq!([flow_cover(4096, 1000), flow_cover(4096, 7), flow_cover(1, 1000), flow_cover(0, 1000)], [41, 7, 0, 0]);
+        assert_eq!([flow_cover(4096, 1000), flow_cover(4096, 7), flow_cover(1, 1000), flow_cover(0, 1000)], [40, 7, 0, 0]);
+        assert_eq!([flow_cover(99, 1000), flow_cover(100, 1000), flow_cover(u64::MAX, u64::MAX)], [0, 1, u64::MAX / 100]);
         // One grain bought: 1000 lamports for 4096 tokens at the batch's price.
         let clear = FlowClear { tick: 63, price: 1000, size: 4096, k_buy: 256, k_sell: 256 };
         let of = |tokens: u64| FlowCrossing::new(&clear, 1, 0, [0, tokens]).unwrap().unwrap();
         let x = of(1000);
-        assert_eq!((x.ask, x.owed, x.cover()), (Ask { sell: false, amount: 1000, least: 4055 }, 4096, 41));
+        assert_eq!((x.ask, x.owed, x.cover()), (Ask { sell: false, amount: 1000, least: 4056 }, 4096, 40));
         assert_eq!(x.settle([9, 1000], 4084), Some([9, 988]));
-        assert_eq!(x.settle([9, 1000], 4054), None, "more than a hundredth is missing");
+        assert_eq!(x.settle([9, 1000], 4055), None, "more than a hundredth is missing");
         assert_eq!(of(0).settle([9, 0], 4084), None, "an empty reserve gives nothing");
         assert_eq!(of(0).settle([9, 0], 4200), Some([9, 104]), "what is paid beyond the batch's price is the reserve's");
-        assert_eq!(x.settle([9, 40], 4055), None, "a reserve that is not the one the order was made for");
+        assert_eq!(x.settle([9, 30], 4056), None, "a reserve that is not the one the order was made for");
+        // A reserve near the top of its range takes what fits, and no more.
+        assert_eq!(of(0).settle([9, u64::MAX - 150], 4200), Some([9, u64::MAX - 46]));
+        assert_eq!(of(0).settle([9, u64::MAX - 50], 4200), None);
         // One grain sold: 4096 tokens for 1000 lamports, and the reserve of lamports answers.
         let y = FlowCrossing::new(&clear, 0, 1, [500, 0]).unwrap().unwrap();
         assert_eq!((y.ask, y.owed), (Ask { sell: true, amount: 4096, least: 990 }, 1000));
@@ -2628,7 +2635,7 @@ mod tests {
             (x >> 33) % n
         };
         let mut reserve = [0u64; 2];
-        let (mut full, mut helped, mut exact) = (0, 0, 0);
+        let (mut full, mut helped, mut exact, mut unpaid) = (0, 0, 0, 0);
         for round in 0..600 {
             let caps: Vec<KeeperFillCap> = (0..2 + draw(6))
                 .map(|i| {
@@ -2661,7 +2668,9 @@ mod tests {
             let old = clears.iter().copied().find(|c| flow_ask(c, c.bought(&agg), c.sold(&agg)).unwrap().is_none_or(|a| venue(&a).is_some()));
             assert_eq!(flow_route(&clears, &agg, [0; 2], venue).map(|r| r.0), old, "round {round}");
             let Some((c, crossing)) = flow_route(&clears, &agg, reserve, venue) else {
-                assert!(clears.is_empty(), "round {round}: with what the reserve has by then, a clearing of these is paid");
+                // Nobody is paid: before there was a reserve nobody was, either.
+                assert!(old.is_none(), "round {round}");
+                unpaid += usize::from(!clears.is_empty());
                 continue;
             };
             assert!(old.is_none_or(|o| o == c), "round {round}");
@@ -2701,7 +2710,7 @@ mod tests {
             }
             (reserve, pool) = (after, pool_after);
         }
-        assert!(full > 200 && helped > 30 && exact > 30, "{full} {helped} {exact}");
+        assert!(full > 200 && helped > 30 && exact > 30 && unpaid < helped, "{full} {helped} {exact} {unpaid}");
         assert!(reserve.iter().all(|r| *r != 0), "{reserve:?}");
     }
 

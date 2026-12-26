@@ -1386,13 +1386,17 @@ impl DeskState {
                 w.fixed(nf);
                 w.u64(*epoch);
             }
-            w.u32(n.pending().len() as u32);
+            // A reserve is written where there is one, and the count's high bit says so: a state without one has the bytes it had before there was such a thing.
+            let reserve = n.reserve();
+            w.u32(n.pending().len() as u32 | if reserve == [0; 2] { 0 } else { 1 << 31 });
             for (cm, clear) in n.pending() {
                 w.fixed(cm);
                 w.fixed(&clear.to_bytes());
                 w.u8(u8::from(*self.pending_flow_clean.get(cm).unwrap_or(&true)));
             }
-            n.reserve().into_iter().for_each(|v| w.u64(v));
+            if reserve != [0; 2] {
+                reserve.into_iter().for_each(|v| w.u64(v));
+            }
         });
         w.bytes(&serde_json::to_vec(&self.records).expect("records are JSON"));
         w.u32(self.admitted.len() as u32);
@@ -1505,7 +1509,8 @@ impl DeskState {
             let notes = r.opt(|r| {
                 let (epoch, anchors, leaves) = (r.u64()?, hashes(r.slice(MOST)?), hashes(r.slice(MOST)?));
                 let spent = (0..r.u32()?).map(|_| Some((r.fixed::<32>()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
-                let pending = (0..r.u32()?)
+                let count = r.u32()?;
+                let pending = (0..count & 0x7fff_ffff)
                     .map(|_| {
                         let cm = r.fixed::<32>()?;
                         let clear = FlowClear::from_bytes(&r.fixed::<33>()?)?;
@@ -1513,7 +1518,7 @@ impl DeskState {
                         Some((cm, clear, clean))
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let reserve = [r.u64()?, r.u64()?];
+                let reserve = if count >> 31 == 0 { [0; 2] } else { Some([r.u64()?, r.u64()?]).filter(|x| *x != [0; 2])? };
                 Some((epoch, anchors, leaves, spent, pending, reserve))
             })?;
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
@@ -4072,7 +4077,7 @@ impl Draft {
         }
         fees.settler_fee = tx_fee;
         fees.reserve = m.after.reserve();
-        fees.reserve_gain = [0, 1].map(|i| fees.reserve[i] as i64 - reserve[i] as i64);
+        fees.reserve_gain = [0, 1].map(|i| (i128::from(fees.reserve[i]) - i128::from(reserve[i])).clamp(i64::MIN.into(), i64::MAX.into()) as i64);
         fees.unclaimed = fees.paid.saturating_sub(fees.owed).saturating_sub(fees.reserve_gain.iter().map(|g| (*g).max(0) as u64).sum());
         // An owner finds both of its notes by one record: they have one salt.
         let (mut records, mut clean) = (Vec::new(), true);
@@ -5967,6 +5972,8 @@ mod tests {
         assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["waits"] == json!(false))), "{:?}", a.results);
         assert!(t.state.cleared.is_none() && t.state.pool == before.pool && held(&t.state) == held(&before));
         assert_eq!(t.state.notes.as_ref().unwrap().reserve(), [0, 0]);
+        let plain = t.state.to_bytes();
+        assert_eq!(DeskState::from_bytes(&t.member, &plain).unwrap().notes.as_ref().unwrap().reserve(), [0, 0]);
 
         // 2. A batch a quarter above the pool's price buys 80 grains of the pool, which pays 412,827 tokens where the orders are owed 327,680.
         let until = t.state.tip.slot + 3;

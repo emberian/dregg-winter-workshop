@@ -14,7 +14,7 @@ are one counter, the venue's **reserve**: it has what a crossing was paid beyond
 up to a hundredth of what they are owed and never more than it has.
 
 * `settle_conserves`: the reserve and what the venue paid are what the orders are owed and the reserve after, to the unit.
-* `settle_gives_le`, `cover_bound`: the reserve loses at most `cover`, which is a hundredth of what is owed, rounded up.
+* `settle_gives_le`, `cover_bound`: the reserve loses at most `cover`, which is no more than a hundredth of what is owed.
 * `settle_empty`: with an empty reserve the rule is the one before it: the venue pays the batch's price, or nobody is paid.
 * `asked_pos`: the venue is always asked for something.
 * `bought_crossing_conserves`, `sold_crossing_conserves`: a batch of funded orders with its crossing makes no money and no goods. The
@@ -41,9 +41,9 @@ def parts : Nat := 10000
 /-- Of `parts` parts of what a crossing owes the orders, those that the reserve adds at most. -/
 def reserveParts : Nat := 100
 
-/-- What a reserve that has `has` adds at most to a crossing that owes the orders `owed`: a hundredth of it, rounded up, no more than it has,
-and not all of it. -/
-def cover (owed has : Nat) : Nat := min (min ((owed * reserveParts + (parts - 1)) / parts) has) (owed - 1)
+/-- What a reserve that has `has` adds at most to a crossing that owes the orders `owed`: a hundredth of it, rounded down, no more than it
+has, and not all of it. -/
+def cover (owed has : Nat) : Nat := min (min (owed * reserveParts / parts) has) (owed - 1)
 
 theorem cover_le_has (owed has : Nat) : cover owed has ≤ has := by
   unfold cover; omega
@@ -51,10 +51,10 @@ theorem cover_le_has (owed has : Nat) : cover owed has ≤ has := by
 theorem cover_lt_owed {owed : Nat} (has : Nat) (h : 0 < owed) : cover owed has < owed := by
   unfold cover; omega
 
-/-- A hundredth, rounded up. -/
-theorem cover_bound (owed has : Nat) : cover owed has * parts ≤ owed * reserveParts + (parts - 1) := by
-  have h : cover owed has ≤ (owed * reserveParts + (parts - 1)) / parts := by unfold cover; omega
-  have d := Nat.div_mul_le_self (owed * reserveParts + (parts - 1)) parts
+/-- No more than a hundredth. -/
+theorem cover_bound (owed has : Nat) : cover owed has * parts ≤ owed * reserveParts := by
+  have h : cover owed has ≤ owed * reserveParts / parts := by unfold cover; omega
+  have d := Nat.div_mul_le_self (owed * reserveParts) parts
   have m := Nat.mul_le_mul_right parts h
   omega
 
@@ -216,7 +216,9 @@ theorem best_first {A : Type} {x : Nat × A} {l : List (Nat × A)} (h : ∀ y �
 
 /-! ## The numbers of the rule, as the node has them -/
 
-example : cover 4096 1000 = 41 := by decide
+example : cover 4096 1000 = 40 := by decide
+example : cover 100 1000 = 1 := by decide
+example : cover 99 1000 = 0 := by decide
 example : cover 4096 7 = 7 := by decide
 example : cover 1 1000 = 0 := by decide
 example : cover 0 1000 = 0 := by decide
@@ -224,7 +226,7 @@ example : cover 0 1000 = 0 := by decide
 example : settle 4096 1000 4084 = some 988 := by decide
 -- The same without a reserve, and with one that is asked for more than a hundredth: nobody is paid.
 example : settle 4096 0 4084 = none := by decide
-example : settle 4096 1000 4054 = none := by decide
+example : settle 4096 1000 4055 = none := by decide
 -- A venue that pays above the batch's price: the reserve has the difference.
 example : settle 4096 0 4200 = some 104 := by decide
 
