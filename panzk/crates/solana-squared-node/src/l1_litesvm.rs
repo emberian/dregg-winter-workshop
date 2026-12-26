@@ -204,7 +204,7 @@ impl LiteSvmRpc {
             rpc.add_program(&crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?, &p.elf()?)?;
         }
         if let Some(p) = &m.custody {
-            use crate::vault_program::{last_proof_of, stake_of, trampoline_of};
+            use crate::vault_program::{custody_verifier, stake_of, trampoline_of};
             let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
             rpc.add_program(&tramp, &trampoline_of(None)?.ok_or("emit solift/vault-trampoline or set SOLANA_SQUARED_TRAMPOLINE_SO")?)?;
             rpc.add_program(&p.stake, &stake_of(None)?.ok_or("emit solift/stake or set SOLANA_SQUARED_STAKE_SO")?)?;
@@ -212,7 +212,7 @@ impl LiteSvmRpc {
             let verifier = match verifier {
                 Some(so) => so,
                 None => {
-                    bytes = last_proof_of(None)?.ok_or("set SOLANA_SQUARED_LAST_PROOF_SO to the circuit-bound verifier")?;
+                    bytes = custody_verifier()?.1;
                     &bytes
                 }
             };
@@ -267,6 +267,12 @@ impl LiteSvmRpc {
             Spent { units: t.units, fee: t.fee, bytes: t.tx.len(), ops }
         };
         l.order.iter().map(|s| &l.landed[s]).filter(|t| t.err.is_none() && !t.tx.is_empty()).map(of).collect()
+    }
+
+    /// Include fees for instructions the runtime executed and rejected.
+    #[cfg(test)]
+    pub(super) fn fees_paid(&self, payer: &Pubkey) -> u64 {
+        self.lock().unwrap().landed.values().filter(|t| t.named.first() == Some(payer)).map(|t| t.fee).sum()
     }
 
     /// Move the clock on by `slots`: the slot it is at then.

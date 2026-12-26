@@ -120,7 +120,7 @@ pub fn bootstrap(dir: &Path, funder: &Path, payer_lamports: u64, faucet_lamports
     }
     if let Some(p) = &m.custody {
         let tramp = m.trampoline_program_id()?.ok_or("missing trampoline program ID")?;
-        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "last_proof.so")] {
+        for (id, name) in [(tramp, "trampoline.so"), (p.stake, "stake.so"), (p.decider, "the configured verifier (last_proof.so or decider.so)")] {
             let key = Pubkey::new_from_array(id);
             if !l1.account(&key)?.is_some_and(|a| a.executable) {
                 return Err(format!("deploy {name} at {key} before opening the vault"));

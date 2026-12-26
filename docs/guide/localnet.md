@@ -121,7 +121,14 @@ The modules took half an hour to build on the same machine, the first time.
 
 ## A network that stays
 
-A local Solana validator keeps its ledger on disk across restarts. For a proof network, first obtain the verifier for your batch and escape circuits. Set `SOLANA_SQUARED_LAST_PROOF_SO` to its path. Export the two 32-byte circuit names in hex as `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
+A local Solana validator keeps its ledger on disk across restarts. For a proof network, first obtain the verifier for your batch and escape circuits. Choose exactly one verifier path.
+
+* For LastProof, set `SOLANA_SQUARED_LAST_PROOF_SO` to the circuit-bound program.
+* For SSQBDEC1, run `scripts/emit-all solift/decider` and set `SOLANA_SQUARED_DECIDER_SO` to `dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so`.
+
+Export the two distinct 32-byte circuit names in hex as `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For SSQBDEC1, use each registered circuit’s `Circuit::key_id` with SHA-256. This covers the Mosaic descriptor and the encoded matrix root. The arithmetic circuits used in transport tests cannot establish the validity of a ledger batch.
+
+A Rust client can build a payload with `VaultClient::prove_decider_settlement` or `prove_decider_escape`, passing the registered circuit and its witness. Use `verify_and_settle` with state size 448 for settlement. For escape, pass the payload to `verify_external` with size 448 and `escape = true`, then call `escape_frozen` and `close_receipt`. To resume an interrupted upload or crank, use the same payer and payload. To abandon it and recover rent, call `cancel_decider` with that payload.
 
 For encrypted inbox entries, also export the first epoch public key digest in hex as `SOLANA_SQUARED_EPOCH_KEY_HASH`. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
 
@@ -142,7 +149,7 @@ deploy_program() {
 deploy_program vault "$A/vault_node.so"
 deploy_program stake "$A/stake.so"
 deploy_program trampoline "$A/trampoline.so"
-deploy_program verifier "$SOLANA_SQUARED_LAST_PROOF_SO"
+deploy_program verifier "${SOLANA_SQUARED_DECIDER_SO:-$SOLANA_SQUARED_LAST_PROOF_SO}"
 
 export SOLANA_SQUARED_STAKE_PROGRAM_ID=$(solana-keygen pubkey stake.json)
 export SOLANA_SQUARED_DECIDER_PROGRAM_ID=$(solana-keygen pubkey verifier.json)

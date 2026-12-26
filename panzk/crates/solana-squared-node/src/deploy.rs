@@ -451,12 +451,13 @@ fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) 
         }
     }
     if network.custody.is_some() {
-        use crate::vault_program::{of, stake_of, trampoline_of, last_proof_of};
+        use crate::vault_program::{custody_verifier, of, stake_of, trampoline_of};
+        let (verifier, bytes) = custody_verifier()?;
         let programs = [
             ("vault_node.so", Some(of(network, None)?.into_owned())),
             ("stake.so", stake_of(None)?),
             ("trampoline.so", trampoline_of(None)?),
-            ("last_proof.so", last_proof_of(None)?),
+            (verifier, Some(bytes)),
         ];
         let dir = out.join("artifacts");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;

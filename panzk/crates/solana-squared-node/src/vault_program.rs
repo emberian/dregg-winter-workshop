@@ -15,6 +15,7 @@ static OPCODES: &str = include_str!("../../../../dsig-v2/crates/crossing-counter
 
 pub const STAKE_SO_ENV: &str = "SOLANA_SQUARED_STAKE_SO";
 pub const TRAMPOLINE_SO_ENV: &str = "SOLANA_SQUARED_TRAMPOLINE_SO";
+pub const DECIDER_SO_ENV: &str = "SOLANA_SQUARED_DECIDER_SO";
 pub const LAST_PROOF_SO_ENV: &str = "SOLANA_SQUARED_LAST_PROOF_SO";
 pub const VAULT_OPS: [u8; 7] = v::VAULT_NODE_OPCODES;
 pub const STAKE_OPS: [u8; 4] = v::STAKE_OPCODES;
@@ -42,6 +43,26 @@ pub fn trampoline_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
 
 pub fn stake_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
     load(named, STAKE_SO_ENV, artifact("stake.so"))
+}
+
+/// Load the four-crank verifier emitted by `scripts/emit-all solift/decider`.
+pub fn decider_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
+    load(named, DECIDER_SO_ENV, artifact("decider.so"))
+}
+
+/// Use the same verifier for embedded clusters and deployment bundles.
+/// An installed decider alone must not change an existing LastProof network.
+pub(crate) fn custody_verifier() -> Result<(&'static str, Vec<u8>), String> {
+    let configured = |var| std::env::var_os(var).is_some_and(|path| !path.is_empty());
+    if configured(DECIDER_SO_ENV) {
+        if configured(LAST_PROOF_SO_ENV) {
+            return Err(format!("set only one of {DECIDER_SO_ENV} and {LAST_PROOF_SO_ENV}"));
+        }
+        Ok(("decider.so", decider_of(None)?.ok_or("missing decider.so")?))
+    } else {
+        let so = last_proof_of(None)?.ok_or_else(|| format!("set {LAST_PROOF_SO_ENV} or {DECIDER_SO_ENV} to the network verifier"))?;
+        Ok(("last_proof.so", so))
+    }
 }
 
 /// Only a verifier for this network's circuit can be used here.

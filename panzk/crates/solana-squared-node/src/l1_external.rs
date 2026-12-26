@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! External LastProof.inCalls transport. Only the verifier writes the receipt.
+//! External LastProof.inCalls and SSQBDEC1 transport. Only the verifier writes the receipt.
 //! The proof starts at offset 64 of an upgradeable-loader buffer, after the
 //! loader's 37-byte Buffer header. Neither account belongs to the vault.
 
 use super::*;
 use dsig_solana_wire::semvm::last_proof::{CHECKED, P_STATEMENT, S_WORK};
+use dsig_solana_wire::{field::Ext3, ssqbdec1};
 use sha2::{Digest as _, Sha256};
 use solana_system_interface::instruction::{allocate_with_seed, assign_with_seed, transfer};
 
@@ -14,16 +15,99 @@ const BUFFER: usize = 37;
 // when the transaction carrying them is a larger v1 packet.
 const WRITE_SIZE: usize = 900;
 
+const DECIDER_STATE: usize = vault::VERIFIED_RECEIPT_V3_MIN_LEN;
+const _: () = assert!(ssqbdec1::PROOF_PREFIX == P_STATEMENT);
+
+fn sha256(bytes: &[u8]) -> Address {
+    Sha256::digest(bytes).into()
+}
+
+fn proof_accounts(
+    payer: &Pubkey,
+    verifier: &Pubkey,
+    digest: &Address,
+) -> Result<(String, Pubkey, Pubkey), String> {
+    let seed = hex::encode(&digest[..16]);
+    let at = |owner| {
+        Pubkey::create_with_seed(payer, &seed, owner).map_err(|e| format!("proof account: {e:?}"))
+    };
+    let (buffer, state) = (at(&LOADER)?, at(verifier)?);
+    Ok((seed, buffer, state))
+}
+
+fn close_buffer(buffer: Pubkey, payer: &Keypair) -> Instruction {
+    Instruction {
+        program_id: LOADER,
+        accounts: vec![rw(buffer), rw(payer.pubkey()), signer(payer)],
+        data: 5u32.to_le_bytes().to_vec(),
+    }
+}
+
 impl<R: L1Rpc> VaultClient<R> {
+    /// Prove the exact 32 public words selected before staging. The caller
+    /// supplies the registered matrices and a satisfying private assignment.
+    pub fn prove_decider_settlement(
+        &self,
+        frame: &clean::Frame,
+        circuit: &ssqbdec1::Circuit,
+        witness: &[Ext3; 32],
+    ) -> Result<Vec<u8>, String> {
+        if frame.statement.instance_id != self.vault_address {
+            return Err("settlement is for another vault".into());
+        }
+        let pin = self.settings()?.programs.batch_circuit;
+        circuit
+            .prove(sha256, pin, &frame.bytes(), witness)
+            .map_err(|e| format!("SSQBDEC1 settlement: {e:?}"))
+    }
+
+    /// Escape has its own circuit pin and a zero-padded public frame.
+    pub fn prove_decider_escape(
+        &self,
+        statement: &vault::EscapeStatementV3,
+        circuit: &ssqbdec1::Circuit,
+        witness: &[Ext3; 32],
+    ) -> Result<Vec<u8>, String> {
+        if statement.instance_id != self.vault_address {
+            return Err("escape is for another vault".into());
+        }
+        let pin = self.settings()?.programs.escape_circuit;
+        circuit
+            .prove(sha256, pin, &statement.to_bytes(), witness)
+            .map_err(|e| format!("SSQBDEC1 escape: {e:?}"))
+    }
+
+    /// Upload missing bytes and run at most one SSQBDEC1 crank. Only a true
+    /// result denotes a receipt. Resume with the same proof or close the
+    /// in-flight state and its buffer with `cancel_decider`.
+    pub fn crank_decider(&self, bytes: &[u8], escape: bool) -> Result<(Address, bool), String> {
+        if bytes.len() != ssqbdec1::PAYLOAD {
+            return Err("wrong SSQBDEC1 proof length".into());
+        }
+        self.drive_external(bytes, DECIDER_STATE, escape, true)
+    }
+
     /// Verify a statement and its proof. The program and circuit are taken from
-    /// the manifest, the required state size from the verifier plan. The buffer
-    /// is reusable after interruption. The receipt stays open until consumed.
+    /// the manifest. Pass 448 for SSQBDEC1 or the state size from the LastProof
+    /// plan. A retry resumes from the authenticated on-chain phase. The checked
+    /// receipt stays open until the caller consumes and closes it.
     pub fn verify_external(
         &self,
         bytes: &[u8],
         state_size: usize,
         escape: bool,
     ) -> Result<Address, String> {
+        self.drive_external(bytes, state_size, escape, false)
+            .map(|(receipt, _)| receipt)
+    }
+
+    fn drive_external(
+        &self,
+        bytes: &[u8],
+        state_size: usize,
+        escape: bool,
+        one_crank: bool,
+    ) -> Result<(Address, bool), String> {
         let p = &self.settings()?.programs;
         let circuit = if escape {
             p.escape_circuit
@@ -33,21 +117,24 @@ impl<R: L1Rpc> VaultClient<R> {
         let verifier = Pubkey::new_from_array(p.decider);
         let payer = self.payer()?;
         let me = payer.pubkey();
-        let digest = Sha256::digest(bytes);
+        let decider = state_size == DECIDER_STATE && bytes.len() == ssqbdec1::PAYLOAD;
         if bytes.len() <= S_WORK - 136
             || bytes[..32] != self.vault_address
-            || bytes[256..312] != [0; 56]
+            || (!decider && bytes[256..312] != [0; 56])
             || !(S_WORK..=10 << 20).contains(&state_size)
             || bytes.len() > (10 << 20) - P_STATEMENT
         {
             return Err("invalid statement, proof or verifier size".into());
         }
-        let seed = hex::encode(&digest[..16]);
-        let at = |owner: &Pubkey| {
-            Pubkey::create_with_seed(&me, &seed, owner).map_err(|e| format!("proof account: {e:?}"))
+        // Keep staging addresses specific to every byte, including a damaged
+        // opening. The decider itself commits to the four batches via the header.
+        let full = sha256(bytes);
+        let digest = if decider {
+            sha256(&bytes[..ssqbdec1::HEADER])
+        } else {
+            full
         };
-        let buffer = at(&LOADER)?;
-        let state = at(&verifier)?;
+        let (seed, buffer, state) = proof_accounts(&me, &verifier, &full)?;
         let make = |key: &Pubkey, owner: &Pubkey, len: usize| -> Result<Vec<Instruction>, String> {
             let missing = self
                 .rpc
@@ -64,11 +151,7 @@ impl<R: L1Rpc> VaultClient<R> {
             accounts: vec![rw(buffer), signer(payer)],
             data,
         };
-        let close = Instruction {
-            program_id: LOADER,
-            accounts: vec![rw(buffer), rw(me), signer(payer)],
-            data: 5u32.to_le_bytes().to_vec(),
-        };
+        let close = close_buffer(buffer, payer);
         let step = |first| -> Result<u8, String> {
             let Some(s) = self.account(&state)?.filter(|a| a.owner == p.decider) else {
                 return if first {
@@ -87,8 +170,14 @@ impl<R: L1Rpc> VaultClient<R> {
                 return Err("verifier state belongs to another proof or circuit".into());
             }
             let next = u64_at(&d, 0)?;
-            if next == CHECKED && d[136..448] != bytes[..312] {
+            if (decider || next == CHECKED) && d[136..392] != bytes[..256] {
                 return Err("verifier returned another statement".into());
+            }
+            if next == CHECKED && d[392..448] != [0; 56] {
+                return Err("verifier returned a nonzero receipt guard".into());
+            }
+            if decider && !matches!(next, CHECKED | 3..=5) {
+                return Err("invalid SSQBDEC1 phase".into());
             }
             u8::try_from(next).map_err(|_| "invalid verifier phase".into())
         };
@@ -100,7 +189,7 @@ impl<R: L1Rpc> VaultClient<R> {
             if held.is_some() {
                 self.send(&[close], &[payer], CALL_UNITS)?;
             }
-            return Ok(state.to_bytes());
+            return Ok((state.to_bytes(), true));
         }
         if let Some(b) = &held {
             if b.data.len() != P_STATEMENT + bytes.len() || b.data[5..37] != me.to_bytes() {
@@ -111,7 +200,7 @@ impl<R: L1Rpc> VaultClient<R> {
             init.push(upload(0u32.to_le_bytes().to_vec()));
             self.send(&init, &[payer], HEAVY_UNITS)?;
         }
-        let mut verify = || -> Result<(), String> {
+        let mut verify = || -> Result<bool, String> {
             for (i, piece) in bytes.chunks(WRITE_SIZE).enumerate() {
                 let offset = P_STATEMENT + i * WRITE_SIZE;
                 if held
@@ -132,16 +221,36 @@ impl<R: L1Rpc> VaultClient<R> {
                     all = make(&state, &verifier, state_size)?;
                     accounts.push(AccountMeta::new_readonly(me, true));
                 }
+                // LastProof stores the next instruction byte. SSQBDEC1 uses
+                // one continuation opcode for all three remaining batches.
+                let call = match (decider, next) {
+                    (true, 0) => 1,
+                    (true, _) => 3,
+                    (false, n) => n,
+                };
                 all.push(Instruction {
                     program_id: verifier,
                     accounts,
-                    data: vec![next],
+                    data: vec![call],
                 });
-                self.send(&all, &[payer], HEAVY_UNITS)
+                // Continuations can share a recent blockhash. Give them
+                // distinct signed messages even though their opcode is 3.
+                let units = if decider {
+                    HEAVY_UNITS - u32::from(next)
+                } else {
+                    HEAVY_UNITS
+                };
+                self.send(&all, &[payer], units)
                     .map_err(|e| format!("verifier phase {next}: {e}"))?;
                 let phase = step(false)?;
+                if decider && !matches!((next, phase), (0, 3) | (3, 4) | (4, 5) | (5, 2)) {
+                    return Err(format!("unexpected SSQBDEC1 transition {next} -> {phase}"));
+                }
                 if u64::from(phase) == CHECKED {
-                    return Ok(());
+                    return Ok(true);
+                }
+                if one_crank {
+                    return Ok(false);
                 }
                 if phase <= next {
                     return Err("verifier did not advance".into());
@@ -151,31 +260,72 @@ impl<R: L1Rpc> VaultClient<R> {
             Err("too many verifier calls".into())
         };
         let result = verify();
+        if matches!(result, Ok(false)) {
+            return Ok((state.to_bytes(), false));
+        }
         let cleanup = self.send(&[close], &[payer], CALL_UNITS);
-        if let Err(e) = result {
+        if let Err(mut e) = result {
+            if let Err(err) = cleanup {
+                e.push_str(&format!(", closing buffer {buffer}: {err}"));
+            }
             if self.account(&state)?.is_some_and(|a| a.owner == p.decider) {
                 self.close_receipt(state.to_bytes())
-                    .map_err(|err| format!("{e}, closing verifier state: {err}"))?;
+                    .map_err(|err| format!("{e}, closing verifier state {state}: {err}"))?;
             }
             return Err(e);
         }
-        cleanup?;
-        Ok(state.to_bytes())
+        cleanup.map_err(|e| format!("closing buffer {buffer} for receipt {state}: {e}"))?;
+        Ok((state.to_bytes(), true))
     }
 
-    pub fn close_receipt(&self, receipt: Address) -> Result<u64, String> {
+    /// Refund both temporary accounts in one transaction after an interrupted
+    /// crank. Derive both addresses from the original proof and this payer.
+    pub fn cancel_decider(&self, bytes: &[u8]) -> Result<u64, String> {
+        let payer = self.payer()?;
+        if bytes.len() != ssqbdec1::PAYLOAD || bytes[..32] != self.vault_address {
+            return Err("invalid SSQBDEC1 payload for this vault".into());
+        }
+        let verifier = self.settings()?.programs.decider.into();
+        let (_, buffer, state) = proof_accounts(&payer.pubkey(), &verifier, &sha256(bytes))?;
+        let mut instructions = vec![];
+        if self
+            .account(&buffer)?
+            .is_some_and(|a| a.owner == LOADER.to_bytes())
+        {
+            instructions.push(close_buffer(buffer, payer));
+        }
+        if self
+            .account(&state)?
+            .is_some_and(|a| a.owner == verifier.to_bytes())
+        {
+            instructions.push(self.close_receipt_ix(state.to_bytes())?);
+        }
+        if instructions.is_empty() {
+            return Ok(0);
+        }
+        self.send(&instructions, &[payer], HEAVY_UNITS)
+    }
+
+    fn close_receipt_ix(&self, receipt: Address) -> Result<Instruction, String> {
         let payer = self.payer()?;
         let accounts = vec![
             AccountMeta::new_readonly(payer.pubkey(), true),
             rw(receipt.into()),
             rw(payer.pubkey()),
         ];
-        let ix = Instruction {
+        Ok(Instruction {
             program_id: self.settings()?.programs.decider.into(),
             accounts,
             data: vec![2],
-        };
-        self.send(&[ix], &[payer], HEAVY_UNITS)
+        })
+    }
+
+    pub fn close_receipt(&self, receipt: Address) -> Result<u64, String> {
+        self.send(
+            &[self.close_receipt_ix(receipt)?],
+            &[self.payer()?],
+            HEAVY_UNITS,
+        )
     }
 
     pub fn verify_and_settle(
@@ -198,6 +348,10 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(units)
     }
 }
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_external_decider.rs"]
+mod decider;
 
 #[cfg(all(test, feature = "litesvm-backend"))]
 mod tests {

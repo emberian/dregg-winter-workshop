@@ -9,7 +9,7 @@ publish.workspace = true
 # The jobs of scripts/artifacts.tsv that write what the program reads when it runs, where a network settles by proofs: the rooms' verifiers and keys.
 # `scripts/emit-all --run solana-squared-node` does these and those that it is compiled from.
 [package.metadata.artifacts]
-run = ["panzk/solana-squared-l1", "panzk/solana-squared-root-key", "solift/stake", "solift/vault-trampoline", "solift/last-proof"]
+run = ["panzk/solana-squared-l1", "panzk/solana-squared-root-key", "solift/stake", "solift/vault-trampoline", "solift/last-proof", "solift/decider"]
 
 [lib]
 name = "solana_squared_node"
