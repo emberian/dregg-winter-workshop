@@ -12,7 +12,7 @@ clock starts. Every method rejects a changed truth value of the first atom befor
 
 \para{Programs.} Three families are measured (Table~\ref{tab:time}). A \emph{chain} is the fact $a_0$ with the
 $n - 1$ rules $a_i \leftarrow \neg a_{i-1}$ for $0 < i < n$. Its atoms are alternately true and false and need $n$
-different ranks and $\lceil n/2 \rceil + 1$ rounds of the alternating fixpoint. A \emph{cycle} is
+different ranks and $\lceil n/2 \rceil + 1$ rounds of the alternating fixpoint (Result~\ref{res:rounds}). A \emph{cycle} is
 $a_i \leftarrow a_{(i+1) \bmod n}$, one
 unfounded set of $n$ atoms that are all false at rank $0$. A \emph{mixed} program on $n = 4k$ atoms has four groups
 of $k$ atoms: a chain of negations, a ring of positive rules whose atoms are false, a ring of negations whose atoms

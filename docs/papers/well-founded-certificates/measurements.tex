@@ -1,8 +1,8 @@
 \section{Measurement inputs, conversion times and circuit counts}\label{app:measure}
 
 This appendix gives the rules of the mixed programs of Section~\ref{sec:cost}, the measured times of rank
-generation, and the count behind the size formulas of Section~\ref{sec:circuit}. The first is a definition, the
-second a measurement and the third a count from the definition of the emitter. None of them is machine-checked.
+generation, and the contribution of each part of a program to the size formulas of Section~\ref{sec:circuit}. The
+first is a definition, the second a measurement, and the third explains Result~\ref{res:size}.
 
 \para{Mixed programs (definition).} The mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
 $w_i$ and $u_i$ with $0 \le i < k$. Write $j = (i + 1) \bmod k$. Its rules are the fact $c_0$, the $k - 1$ rules
@@ -45,13 +45,11 @@ Atoms & Chain & Cycle & Mixed \\
 \noindent Divided by the one-rank check of the same program in Table~\ref{tab:time}, the twelve entries range from 53
 (cycle, 256 atoms) to 424 (mixed, 1,024 atoms). At 4,096 atoms the ratios are 100, 108 and 307.
 
-\para{Circuit sizes (counted).} The formulas of Section~\ref{sec:circuit} follow from the definition of the
-emitter. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
+\para{Circuit sizes (Result~\ref{res:size}).} The formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
 range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them
 bits, one packs the table entry, and three state closure, blocking and the closure of $S$ under $P^T$. A positive
 literal occurrence has three borrow words and a blocking bit, and a negative one has one borrow word and a blocking
 bit. Each occurrence also adds one word and one AND constraint to each of the three conjunctions of its rule. That
 gives seven words and eleven AND constraints for a positive occurrence, of which eight define and use its
 comparisons, and five words and eight AND constraints for a negative one. The table has $M$ words, and one AND
-constraint sets each of its $M - m$ padded entries to zero. The formulas count the emitted system and say nothing
-about the time that emission takes.
+constraint sets each of its $M - m$ padded entries to zero.

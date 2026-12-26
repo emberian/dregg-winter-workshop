@@ -87,7 +87,7 @@ holds exactly if the other does not, and $z$ is undefined with $x$. A solver obt
 fixpoint~\cite{vangelder1993alternating}: in each round it runs two least-model computations, which take linear
 time~\cite{dowling1984linear}, until the set of true atoms stops growing. Program~\eqref{eq:example} needs three
 rounds. A program with $n$ atoms needs at most $n + 1$, and a fact followed by $n - 1$ rules that each negate the
-atom before needs $\lceil n/2 \rceil + 1$, counting the round that confirms.
+atom before needs $\lceil n/2 \rceil + 1$, counting the round that confirms (Result~\ref{res:rounds}).
 
 A party that receives the model, such as the client of a deductive database, a second tool in a pipeline or a proof
 assistant, can confirm it by computing it again, at the solver's cost. One part of the claim has a cheaper test.
@@ -130,8 +130,8 @@ passes with any other truth values. The contributions are the following.
 \item The tests compile to a constraint system over 64-bit words that is satisfiable exactly for the truth values
   of the well-founded model, and that accepts the same ranks as the checker (Section~\ref{sec:circuit},
   Result~\ref{res:circuit}).
-\item These statements are machine-checked in Lean~4~\cite{demoura2021lean4} for programs with fewer than $2^{32}$
-  atoms (Section~\ref{sec:proved}), and Section~\ref{sec:single} proves the first without that bound.
+\item These statements are machine-checked in Lean~4~\cite{demoura2021lean4} (Section~\ref{sec:proved}), the first
+  for every finite program and the others for programs with fewer than $2^{32}$ atoms.
   Section~\ref{sec:cost} measures the checker against two certificates with more columns and against direct
   evaluation by the alternating fixpoint.
 \end{itemize}
@@ -167,7 +167,7 @@ from the other rules~\cite{gelfond1988stable}. It has a least model $\G(J)$. A l
 $\G$ is antimonotone and $\G^2$ is monotone. The \emph{well-founded model} $(\Ts, \Fs)$ of $P$ consists of the least
 fixpoint $\Ts$ of $\G^2$ and of $\Fs = \At \setminus \G(\Ts)$~\cite{vangelder1993alternating}. It is reached from
 $A_0 = \emptyset$ by $A_{i+1} = \G^2(A_i)$ after at most $n$ strict steps and one that confirms; these steps are the
-\emph{rounds} of the alternating fixpoint. In the original
+\emph{rounds} of the alternating fixpoint (Result~\ref{res:rounds}). In the original
 definition~\cite{vangelder1991wfs}, a set $X$ is \emph{unfounded} with respect to $(T, F)$ if every rule for an
 atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. No atom of an unfounded set can be derived
 in $P^T$ when $F$ is disjoint from $\G(T)$, and $\At \setminus \G(T)$ is then the greatest unfounded set. That
@@ -252,9 +252,8 @@ Let $P$ be a ground normal program and $(T, F)$ an interpretation. A rank $r$ fo
 single-rank certificate exists if and only if $(T, F)$ is the well-founded model of $P$.
 \end{thm}
 
-Result~\ref{res:exact} is the machine-checked form of this theorem, for programs with fewer than $2^{32}$ atoms. Its
-Lean proof converts between single-rank and dual certificates and uses the characterization by two level
-mappings. The following direct argument has no bound on $n$, and shows the role of each comparison.
+Result~\ref{res:exact} is the machine-checked form of this theorem. Its Lean proof follows the argument below, on
+ranks and levels that are natural numbers, and the argument shows the role of each comparison.
 
 \emph{A certificate implies the model.} We show $T \subseteq \Ts$ and $F \subseteq \Fs$ by strong induction on $k$:
 every
@@ -304,8 +303,8 @@ passes with $p$ undefined. Without the ranks, the tests say that an atom is true
 of its rules are, which makes the interpretation a fixpoint of Fitting's three-valued
 operator~\cite{fitting1985kripke}. Program~\eqref{eq:example} has nine of those: $p$ and $q$ both true, both false
 or both undefined, combined with $(x, y, z)$ true, false, true, or false, true, false, or all undefined. With the
-ranks, one of the nine remains. Result~\ref{res:strict} states the refusals that are
-machine-checked.
+ranks, one of the nine remains (Result~\ref{res:example}). Result~\ref{res:strict} states the refusals for each cycle
+alone.
 
 \para{Tightness of the range.} A fixed-width encoding of the ranks needs $\lceil \log_2 n \rceil$ bits per atom,
 and no smaller range of
@@ -403,8 +402,8 @@ at least $\max(m, 2)$, the emitted system has
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
 & 11n + 6m + 11L^{+} + 8L^{-} + (M - m) \ \text{AND constraints}
 \end{align*}
-and $2n$ lookups into one table of $M$ entries, with $2n$ words of public input. These formulas are counted from
-the definition of the emitter (Appendix~\ref{app:measure}) and agree with the emitted systems of Section~\ref{sec:cost}. For
+and $2n$ lookups into one table of $M$ entries, with $2n$ words of public input (Result~\ref{res:size}).
+Appendix~\ref{app:measure} attributes them to the parts of the system. For
 program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, they give 159 words, 223 AND constraints and 16
 lookups.
 

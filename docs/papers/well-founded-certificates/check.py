@@ -129,8 +129,8 @@ def proof_files():
                  "Certs/RankedReasonsZk", "Certs/RankedReasonsSlabEmit"]:
         yield LEAN / "Dsig" / (name + ".lean")
     for name in ["Complete", "CompleteBlock", "CompleteDefs", "CompleteRules", "Compress",
-                 "DualRank", "SingleCheck", "SingleCircuit", "SingleExamples", "SingleProof",
-                 "SingleRank", "SingleSpec", "Worked"]:
+                 "DualRank", "Rounds", "SingleCheck", "SingleCircuit", "SingleExamples", "SingleProof",
+                 "SingleRank", "SingleSize", "SingleSpec", "Worked"]:
         yield LEAN / "Dsig" / "Logic" / ("Wfs" + name + ".lean")
 
 
@@ -194,7 +194,7 @@ def appendix(record):
     if provenance.is_file():
         require(record["sha256"] in provenance.read_text(encoding="utf-8"), "article digest mismatch")
     rows = record["theorems"]
-    require(len({r["name"] for r in rows}) == len(rows) == 37, "wrong theorem inventory")
+    require(len({r["name"] for r in rows}) == len(rows) == 46, "wrong theorem inventory")
     chunks = [r"% Extracted from the compiled Lean environment",
               r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     last = None

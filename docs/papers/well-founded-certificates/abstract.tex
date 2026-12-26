@@ -6,7 +6,7 @@ $\{0, \dots, n-1\}$ per atom, and three local tests on the rules. An interpretat
 passes the tests for some rank if and only if it is the well-founded model, and a chain of $n$ atoms needs all $n$
 ranks. A checker decides the tests in one scan of exactly $2n + m + L$ loop iterations, an order-preserving
 compression computes a rank from two level mappings supplied by a solver, and the tests compile to a constraint
-system over 64-bit words that is satisfiable exactly for the truth values of the model. These results are
-machine-checked in Lean~4 for programs with fewer than $2^{32}$ atoms; exactness is also proved on paper for every
-finite ground program. On an alternating chain of 4,096 atoms, the check takes a median of 0.33\,ms and
+system over 64-bit words that is satisfiable exactly for the truth values of the model. All of these results are
+machine-checked in Lean~4: exactness and tightness for every finite ground program, and the checker, the compression
+and the constraint system for programs with fewer than $2^{32}$ atoms. On an alternating chain of 4,096 atoms, the check takes a median of 0.33\,ms and
 alternating-fixpoint evaluation 486\,ms.

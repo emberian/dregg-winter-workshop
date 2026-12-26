@@ -71,13 +71,15 @@ All module names in this table have prefix `Dsig.Logic.`.
 | Module | What to inspect |
 | --- | --- |
 | WfsSingleSpec | `DecidedCert` holds the first two tests and the bounds. `SingleRankCert` adds undefined support. |
-| WfsSingleProof | `wfsSingleRank_iff` and `wfsSingleRank_gamma_iff` connect to the model and the least fixed point of the squared reduct operator. |
+| WfsSingleProof | For every finite program, `wfsSingleRank_iff` and `wfsSingleRank_gamma_iff` connect to the model and the least fixed point of the squared reduct operator. |
 | WfsCompress | `compress_getD`, `compress_spec` and `compress_cost` give the rank, its order and 130 radix decisions per atom. |
 | WfsSingleCheck | `checkSingle_iff_wf` rejects malformed inputs. `checkSingle_eq_fast` registers the compiled scan. `checkSingleProfile_eq` gives its answer and count. |
 | WfsDualRank, WfsComplete | The two-column semantics and emitter, decoding and a witness extension preserving both orders. The proof concerns existence of an assignment. |
 | WfsSingleCircuit | One rank input per atom. Its range check takes the former second word. |
 | WfsSingleRank | `checkSingle_exact`, `checkSingle_generateFromArrays`, `emitWfsSingleRankCircuit_sat_iff` and `emitWfsSingleRankCircuit_rank_iff`. The last theorem fixes the individual rank vector. |
-| WfsSingleExamples, WfsWorked | Three planted counterexamples, a tight chain bound and the paper's eight-atom program. |
+| WfsRounds | `rounds_le`, `negChain_rounds`: how many rounds the alternating fixpoint takes, at most and on a chain of negations. |
+| WfsSingleSize | `emitWfsSingleRankCircuit_size`: the numbers of words, constraints and lookups. |
+| WfsSingleExamples, WfsWorked | Three planted counterexamples, a tight chain bound and the paper's eight-atom program with its nine Fitting fixpoints and two stable models. |
 
 The native time argument assumes word-sized inputs and counters, constant-time
 array access and exclusive updates of the mark array. The checker charges

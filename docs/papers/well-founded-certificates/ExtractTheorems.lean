@@ -15,7 +15,7 @@ namespace WfsPaper
 
 def groups : List (Name × List Name) := [
   (`Dsig.Logic.WfsSingleProof,
-    [``wfsSingleRank_iff, ``wfsSingleRank_gamma_iff, ``SingleRankCert.toDual,
+    [``wfsSingleRank_iff, ``wfsSingleRank_gamma_iff, ``modelRank_spec, ``SingleRankCert.toDual,
      ``ofDual, ``generate_spec, ``canonicalRanks_spec]),
   (`Dsig.Logic.WfsCompress, [``compress_getD, ``compress_spec, ``compress_cost]),
   (`Dsig.Logic.WfsSingleCheck, [``checkSingle_iff_wf, ``checkSingle_eq_fast,
@@ -28,9 +28,12 @@ def groups : List (Name × List Name) := [
   (`Dsig.Logic.WfsSingleCircuit, [``emitWfsSingleRankCircuit_wf, ``emitWfsSingleRankCircuit_decode,
      ``emitWfsSingleRankCircuit_complete]),
   (`Dsig.Logic.WfsSingleRank, [``emitWfsSingleRankCircuit_sat_iff, ``emitWfsSingleRankCircuit_rank_iff]),
+  (`Dsig.Logic.WfsSingleSize, [``emitWfsSingleRankCircuit_size, ``ruleArenaLen_least]),
+  (`Dsig.Logic.WfsRounds, [``rounds_le, ``rounds_model, ``negChain_rounds, ``negChain_tight]),
   (`Dsig.Logic.WfsSingleExamples, [``selfLoop_needs_u_rank, ``positiveCycle_forces_false,
      ``negativeCycle_forces_undefined, ``factChain_tight]),
-  (`Dsig.Logic.WfsWorked, [``Worked.accepts, ``Worked.canonical, ``Worked.rejects])]
+  (`Dsig.Logic.WfsWorked, [``Worked.accepts, ``Worked.canonical, ``Worked.rejects,
+     ``Worked.fixpoints, ``Worked.stable])]
 
 def entry (mod decl : Name) : CoreM Json := do
   let env ← getEnv

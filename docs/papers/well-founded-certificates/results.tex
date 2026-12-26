@@ -1,13 +1,12 @@
-Table~\ref{tab:status} lists the six results. All are machine-checked in Lean~4 against Lean's core library alone,
+Table~\ref{tab:status} lists the eight results. All are machine-checked in Lean~4 against Lean's core library alone,
 without \texttt{sorry}, and each depends on no axiom beyond the three of that library (\texttt{propext},
 \texttt{Classical.choice}, \texttt{Quot.sound}). Throughout, a
 program is \emph{well formed} if $0 < n < 2^{32}$ and every atom that occurs in a rule is below $n$, and sets of
-atoms are compared on all natural numbers, where every set of a certificate is empty outside $\At$.
-Theorem~\ref{thm:exact} is stated for every finite ground program. Result~\ref{res:exact} is its machine-checked
-form for well-formed programs, and for a program with $2^{32}$ atoms or more the theorem rests on the argument
-printed in Section~\ref{sec:single}. The time and space bounds of Section~\ref{sec:single} are arguments from the
-proved iteration counts on a word RAM, and the size formulas of Section~\ref{sec:circuit} are counted from the
-definition of the emitter. Appendix~\ref{app:statements} reproduces the Lean statements as printed from the
+atoms are compared on all natural numbers, where every set of a certificate is empty outside $\At$. The bound
+$2^{32}$ belongs to the checker, which tests it, and to the constraint system, which packs an atom into 32 bits.
+Theorem~\ref{thm:exact} does not need it, and Result~\ref{res:exact} is that theorem for every finite ground program.
+The time and space bounds of Section~\ref{sec:single} follow from the proved iteration counts once each iteration is
+charged constant time on a word RAM. Appendix~\ref{app:statements} reproduces the Lean statements as printed from the
 compiled modules.
 
 \begin{table*}[t]
@@ -15,20 +14,24 @@ compiled modules.
 \texttt{Dsig.Logic.WfsSingleRank}, except those of module \texttt{WfsComplete}, which are in
 \texttt{Dsig.Logic.WfsDualRank}. Modules are under \texttt{Dsig.Logic}. Every declaration is machine-checked with axioms
 among \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}. The last column states what the result
-leaves to a proof on paper, to argument or to measurement.}\label{tab:status}
+leaves to a cost model, to trust or to measurement.}\label{tab:status}
 \footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.9cm}>{\RR}p{6.0cm}>{\RR}p{2.5cm}>{\RR}X@{}}
 \toprule
- & Result & Machine-checked declarations & Modules & On paper, argued or measured \\
+ & Result & Machine-checked declarations & Modules & Left open \\
 \midrule
 \ref{res:exact} & Exactness of single-rank certificates &
-  \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{SingleRankCert\.toDual}, \tl{ofDual} &
-  \tl{WfsSingleProof} & Theorem~\ref{thm:exact} for $n \ge 2^{32}$ (proved on paper in Section~\ref{sec:single}) \\
+  \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{modelRank\_spec}, \tl{SingleRankCert\.toDual}, \tl{ofDual} &
+  \tl{WfsSingleProof} & Nothing within its statement \\
 \addlinespace[2pt]
 \ref{res:strict} & Refusals and tightness of the range &
   \tl{selfLoop\_needs\_u\_rank}, \tl{positiveCycle\_forces\_false}, \tl{negativeCycle\_forces\_undefined},
   \tl{factChain\_tight} &
   \tl{WfsSingleExamples} & No comparison with other forms of certificate \\
+\addlinespace[2pt]
+\ref{res:rounds} & Rounds of the alternating fixpoint &
+  \tl{rounds\_le}, \tl{rounds\_model}, \tl{negChain\_rounds}, \tl{negChain\_tight} &
+  \tl{WfsRounds} & Time per round (measured in Section~\ref{sec:cost}) \\
 \addlinespace[2pt]
 \ref{res:checker} & The checker and its iteration count &
   \tl{checkSingle\_iff\_wf}, \tl{checkSingle\_exact}, \tl{checkSingle\_eq\_fast}, \tl{checkSingleProfile\_eq},
@@ -45,26 +48,30 @@ leaves to a proof on paper, to argument or to measurement.}\label{tab:status}
 \ref{res:circuit} & Soundness and completeness of the circuit &
   \tl{emitWfsSingleRankCircuit\_wf}, \tl{\_decode}, \tl{\_complete}, \tl{\_sat\_iff}, \tl{\_rank\_iff};
   \tl{emitWfsDualRankCircuit\_complete}, \tl{\_sat\_iff} &
-  \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsComplete} & The size formulas of Section~\ref{sec:circuit}
-  (counted, and compared with emitted systems). No proof system is involved \\
+  \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsComplete} & No proof system is involved \\
+\addlinespace[2pt]
+\ref{res:size} & Size of the circuit &
+  \tl{emitWfsSingleRankCircuit\_size}, \tl{ruleArenaLen\_least} &
+  \tl{WfsSingleSize} & The time that emission takes \\
 \addlinespace[2pt]
 \ref{res:example} & Program~\eqref{eq:example} &
-  \tl{Worked\.accepts}, \tl{Worked\.canonical}, \tl{Worked\.rejects} &
-  \tl{WfsWorked} & The count of nine fixpoints in Section~\ref{sec:single} \\
+  \tl{Worked\.accepts}, \tl{Worked\.canonical}, \tl{Worked\.rejects}, \tl{Worked\.fixpoints}, \tl{Worked\.stable} &
+  \tl{WfsWorked} & Nothing within its statement \\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \begin{res}[exactness]\label{res:exact}
-For every well-formed program $P$ and all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ pass the
+For every finite ground program $P$ and all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ pass the
 three tests of Definition~\ref{def:cert} exists if and only if $T = \Ts$ and $F = \Fs$, where $(\Ts, \Fs)$ is the
 limit of the iteration of $W_P$ from $(\emptyset, \emptyset)$. Equivalently, it exists if and only if
-$T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and $F = \At \setminus \G(T)$. A
+$T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and $F = \At \setminus \G(T)$. If $P$ is
+well formed, a
 single-rank certificate, with its rank used for both level mappings, is a dual certificate, and a dual certificate
 whose two level mappings are equal and below $n$ is a single-rank certificate.
-\rpart{Assumes.} $P$ is well formed.
-\rpart{Does not cover.} Programs with $2^{32}$ atoms or more, for which Theorem~\ref{thm:exact} is proved on paper
-only. Programs with variables, which have to be grounded first, and infinite programs. A model can have several
+\rpart{Assumes.} The atoms of every rule are among the $n$ atoms of $P$, for any natural number $n$. Dual certificates
+have levels that are 64-bit words, which is why the last sentence asks for a well-formed program.
+\rpart{Does not cover.} Programs with variables, which have to be grounded first, and infinite programs. A model can have several
 ranks (Result~\ref{res:example} gives two for program~\eqref{eq:example}), and nothing is stated about a least or
 canonical one.
 \end{res}
@@ -74,14 +81,24 @@ canonical one.
 rank $0$ and fails test~(3) for every rank, and the interpretation in which $p$ is false is a certificate. (b) For
 $p \leftarrow q$, $q \leftarrow p$, both atoms false with equal ranks is a certificate, and every certificate has
 both atoms false and $r(p) = r(q)$. (c) For $x \leftarrow \neg y$, $y \leftarrow \neg x$, both atoms undefined is a
-certificate, and every certificate has both atoms undefined. (d) For every $n$ with $0 < n < 2^{32}$, the program
+certificate, and every certificate has both atoms undefined. (d) For every $n > 0$, the program
 on $n$ atoms with the fact $a_0$ and the $n - 1$ rules $a_{i+1} \leftarrow a_i$ has a certificate, and every
 certificate of it has all atoms true and
 $r(a_i) = i$.
-\rpart{Assumes.} Nothing beyond the bound on $n$ in (d).
+\rpart{Assumes.} Nothing.
 \rpart{Does not cover.} A lower bound for certificates of another form. Part~(d) shows that $n$ distinct ranks are
 needed by the tests of Definition~\ref{def:cert}, and says nothing about, for example, a certificate that names
 rules.
+\end{res}
+
+\begin{res}[rounds]\label{res:rounds}
+On every program with $n$ atoms the alternating fixpoint stops after at most $n + 1$ rounds, counting the round that
+returns its argument, and it then holds the true atoms $\Ts$ of the well-founded model. On the program with the fact
+$a_0$ and the $n - 1$ rules $a_{i+1} \leftarrow \neg a_i$ it takes exactly $\lceil n/2 \rceil + 1$ rounds. For $n > 0$
+this program has a certificate, and in every certificate of it the atoms $a_i$ with $i$ even are true, the others are
+false, and $r(a_i) = i$.
+\rpart{Assumes.} For the statement about $\Ts$, that the atoms of every rule are among the $n$ atoms.
+\rpart{Does not cover.} Other procedures for computing the model, and the time that a round takes.
 \end{res}
 
 \begin{res}[the checker]\label{res:checker}
@@ -127,12 +144,22 @@ input is the whole status vector, and it hides nothing and compresses nothing. T
 to exist, and no verified program that computes it is part of the result.
 \end{res}
 
+\begin{res}[size of the circuit]\label{res:size}
+For every program, the emitted system has the numbers of words and of AND constraints given in
+Section~\ref{sec:circuit}, $2n$ lookups, $2n$ words of public input, and no constraint of another kind. If
+$m < 2^{32}$, the length $M$ of its table is the least power of two that is at least $\max(m, 2)$.
+\rpart{Assumes.} Nothing beyond the bound on $m$ in the last sentence.
+\rpart{Does not cover.} The sizes of the two systems with more columns, which Table~\ref{tab:size} reports as emitted.
+\end{res}
+
 \begin{res}[the example]\label{res:example}
 For program~\eqref{eq:example} with atoms numbered $a, b, c, p, q, x, y, z$, the checker accepts the truth values
 of Section~\ref{sec:intro} with the ranks $0, 3, 4, 0, 0, 5, 5, 7$ and with the ranks $0, 1, 2, 0, 0, 3, 3, 4$, in
 $33$ iterations. Rank generation from the level mappings of Section~\ref{sec:wfs} returns the first of these
 arrays. With any array of ranks, the checker rejects $p$ and $q$ undefined, $p$ and $q$ true, and $x$ and $z$
-true with $y$ false, the other atoms being as in the model.
+true with $y$ false, the other atoms being as in the model. Exactly nine interpretations of the program are fixpoints
+of Fitting's operator, and with the first array of ranks the checker accepts one of them, the model. The program has
+two stable models, $\{a, c, y\}$ and $\{a, c, x, z\}$.
 \rpart{Assumes.} Nothing.
 \rpart{Does not cover.} The other wrong interpretations individually. They are refused by Result~\ref{res:checker}.
 \end{res}
