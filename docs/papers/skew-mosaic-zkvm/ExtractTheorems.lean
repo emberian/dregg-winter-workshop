@@ -112,8 +112,11 @@ def printPaperTheorems (env : Environment) : IO Unit := do
   IO.print (body ++ "% end of compiled signatures\n")
 
 /-- Run the registered quotation module in the ordinary Lean frontend. Re-elaborate
-its command even if Lake has cached the module. No proof library needs native code. -/
+its command even if Lake has cached the module. Lake supplies the module map
+because RvMachine and PaperRv provide different parts of the RvLift namespace.
+A plain Lean invocation only searches the first RvLift directory it finds. -/
 def main : IO Unit := do
-  let r ← IO.Process.output { cmd := "lean", args := #["PaperImports.lean"] }
+  let r ← IO.Process.output {
+    cmd := "lake", args := #["--log-level=error", "lean", "PaperImports.lean"] }
   unless r.exitCode == 0 do throw <| IO.userError (r.stdout ++ r.stderr)
   IO.print r.stdout
