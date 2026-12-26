@@ -209,7 +209,6 @@ premise never established	PanZk.Zkvm.AccountHomes.Moves	run: a world step that i
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
 premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: of the envelope that runs (blind_seq, ML-KEM wraps); Packed.envelope_recombines gives it for Shamir shares in the clear
 premise never established	PanZk.Zkvm.BoundedMessages.Clash	run
-premise never established	PanZk.Zkvm.CommitteeSeats.SignsTheRoster	trust: an honest member keeps this rule
 premise never established	PanZk.Zkvm.CredentialGate.Door.Admits	run
 premise never established	PanZk.Zkvm.CredentialGate.Door.Proved	run
 premise never established	PanZk.Zkvm.CrossInstanceAtomicCommit.Arbiter.Line	run
@@ -224,7 +223,6 @@ premise never established	PanZk.Zkvm.CycleStep.carries	run: the statement words 
 premise never established	PanZk.Zkvm.CycleUnified.Registered	meant: the registration's key list is its keys' static maps at their taps
 premise never established	PanZk.Zkvm.FixedPointSemVmVerifier.FixedPointTree.TreeVerified	run
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Certified	run
-premise never established	PanZk.Zkvm.FractalSolanaSquared.HonestOnce	trust: an honest member signs one hand-off, of the signatures shown (9dca43b6a)
 premise never established	PanZk.Zkvm.FractalSolanaSquared.Opens	run: count of members that handed out a share for the tag
 premise never established	PanZk.Zkvm.FractalSolanaSquared.ZodaHeader.WellFormed	size: the three roots have the ZODA root length
 premise never established	PanZk.Zkvm.GigacircuitSparseRam.RamPcdTree.TreeVerified	run: leaves refine RAM and merges match boundary slots

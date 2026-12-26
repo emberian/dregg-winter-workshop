@@ -765,12 +765,13 @@ def Follows (H : List Nat → Nat) (e e' : HandoffEntry) : Prop :=
   e'.instanceId = e.instanceId ∧ e'.epoch = e.epoch + 1 ∧ e'.prevEntryDigest = H e.signedBytes ∧
     e'.NumbersSound
 
-/-- An honest member of a roster signs one hand-off, of the signatures `shown`: no two of them
-verify as one honest member of a roster signing two different hand-offs. Of every signature that
-would verify it would be false. -/
-def HonestOnce {Sig : Type} (verify : SigCheck Sig) (corrupt : CorruptView) (shown : List Sig) : Prop :=
+/-- An honest member of a roster signs one successor of its entry, of the signatures `shown`: no two of
+them verify as one honest member of a roster signing two different entries that follow it. Of every
+signature that would verify it would be false, and so it would be of all entries: a key that has a seat in
+two epochs signs the entry after each (`CommitteeHandoverProgram.tooth_a_key_of_two_epochs`). -/
+def HonestOnce {Sig : Type} (H : List Nat → Nat) (verify : SigCheck Sig) (corrupt : CorruptView) (shown : List Sig) : Prop :=
   ∀ e i e₁ e₂ σ₁ σ₂, σ₁ ∈ shown → σ₂ ∈ shown → i < e.committeeSize → corrupt e i = false →
-    verify e i e₁ σ₁ = true → verify e i e₂ σ₂ = true → e₁ = e₂
+    Follows H e e₁ → Follows H e e₂ → verify e i e₁ σ₁ = true → verify e i e₂ σ₂ = true → e₁ = e₂
 
 /-- The roster of `e` has at most its stated number of corrupt members. -/
 abbrev RosterOk (corrupt : CorruptView) (e : HandoffEntry) : Prop :=
@@ -789,7 +790,7 @@ their fault bounds, and no honest member is shown signing two hand-offs of one r
 signatures, the walks are one a prefix of the other. -/
 theorem handoff_chain_from_anchor_unique {Sig : Type} (H : List Nat → Nat) (verify : SigCheck Sig)
     (corrupt : CorruptView) (shown₁ shown₂ : List Sig)
-    (hhon : HonestOnce verify corrupt (shown₁ ++ shown₂)) :
+    (hhon : HonestOnce H verify corrupt (shown₁ ++ shown₂)) :
     ∀ (w₁ w₂ : List HandoffEntry) (a : HandoffEntry), a.NumbersSound → RosterOk corrupt a →
       (∀ e ∈ w₁, RosterOk corrupt e) → Walk H (shownBy verify shown₁) a w₁ →
       Walk H (shownBy verify shown₂) a w₂ → w₁ <+: w₂ ∨ w₂ <+: w₁
@@ -809,7 +810,7 @@ theorem handoff_chain_from_anchor_unique {Sig : Type} (H : List Nat → Nat) (ve
         obtain ⟨σ₁, m₁, v₁⟩ := List.any_eq_true.mp hs₁'
         obtain ⟨σ₂, m₂, v₂⟩ := List.any_eq_true.mp hs₂'
         have heq : e₁ = e₂ := hhon a i e₁ e₂ σ₁ σ₂ (List.mem_append_left _ m₁)
-          (List.mem_append_right _ m₂) hi hci v₁ v₂
+          (List.mem_append_right _ m₂) hi hci hf₁ hf₂ v₁ v₂
         subst heq
         have ih := handoff_chain_from_anchor_unique H verify corrupt shown₁ shown₂ hhon r₁ r₂ e₁
           hf₁.2.2.2

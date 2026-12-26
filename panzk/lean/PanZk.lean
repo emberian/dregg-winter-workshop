@@ -428,6 +428,7 @@ import PanZk.Zkvm.SettlingPurse
 import PanZk.Zkvm.SplitRangeProverMarket
 import PanZk.Zkvm.CommitteeHandover
 import PanZk.Zkvm.CommitteeSeats
+import PanZk.Zkvm.CommitteeHandoverProgram
 import PanZk.Zkvm.CommitteeFloor
 import PanZk.Zkvm.BoundedMessages
 import PanZk.Zkvm.InferenceActionGate
