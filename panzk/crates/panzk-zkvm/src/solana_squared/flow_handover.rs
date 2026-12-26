@@ -42,7 +42,7 @@ use super::flow_curve::{
     CrtPoly, FLOW_DEGREE, FLOW_EFF_U_ERR_BOUND, FLOW_EFF_W_ERR_BOUND, FLOW_NU_U, FLOW_NU_W,
     FLOW_RANK, FLOW_SHORT_BOUND, FlowEpochKey, FlowError, FlowOrderCiphertext, FlowOrderSpec,
     FlowOrderWitness, FlowSeatSecret, FlowStepSchedule, FlowV3sShortnessCert, PrssTerm, Q0, Q1,
-    binom_bounded, bitrev8, compress_crt_coeff, crt_intt256, crt_ntt256,
+    add_mod, binom_bounded, bitrev8, compress_crt_coeff, crt_intt256, crt_ntt256,
     crt_ntt_pointwise_mul_acc, crt_poly_add, crt_poly_sub, crt_reconstruct_centered,
     derive_seat_pubkey_and_sign, enumerate_combinations, eval_shamir_crt, expand_flow_matrix_ntt,
     flow_escrow_app_tag, inv_mod_prime, lagrange_at_zero_crt, mul_mod, neg_mod, pack_u_compressed,
@@ -184,6 +184,36 @@ fn galois_automorphism_vec_ntt(
     Ok(out)
 }
 
+/// Build the 256-byte NTT slot permutation table `perm[j] = galois_ntt_slot(j, k)` on the stack.
+#[inline]
+fn galois_ntt_perm_table(k: u16) -> Result<[u8; FLOW_DEGREE], FlowError> {
+    if (k & 1) == 0 {
+        return Err(FlowError::InvalidParameters);
+    }
+    let mut perm = [0u8; FLOW_DEGREE];
+    for (j, slot) in perm.iter_mut().enumerate() {
+        *slot = galois_ntt_slot(j, k) as u8;
+    }
+    Ok(perm)
+}
+
+/// Accumulate `acc += σ_k(base_a_hat) ⊙ rhs_hat` directly from the shared `Arc` base matrix
+/// using a 256-byte stack permutation table (`0 B` heap allocation per venue order).
+#[inline]
+fn crt_ntt_pointwise_mul_acc_permuted(
+    acc: &mut CrtPoly,
+    base_a_hat: &CrtPoly,
+    perm: &[u8; FLOW_DEGREE],
+    rhs_hat: &CrtPoly,
+) {
+    for i in 0..FLOW_DEGREE {
+        let a = base_a_hat[usize::from(perm[i])];
+        let b = rhs_hat[i];
+        acc[i][0] = add_mod(acc[i][0], mul_mod(a[0], b[0], Q0), Q0);
+        acc[i][1] = add_mod(acc[i][1], mul_mod(a[1], b[1], Q1), Q1);
+    }
+}
+
 /// Expand the venue-derived rank-25 public matrix `\hat{A}_v = σ_{k_v}(\hat{A})` in NTT form.
 ///
 /// Heap-allocated so callers on `wasm32-unknown-unknown` (`1 MiB` stack limit) never place the
@@ -192,14 +222,16 @@ pub fn expand_venue_matrix_ntt(
     matrix_seed: &[u8; 32],
     galois_exp: u16,
 ) -> Result<Vec<Box<[CrtPoly; FLOW_RANK]>>, FlowError> {
-    if (galois_exp & 1) == 0 {
-        return Err(FlowError::InvalidParameters);
-    }
+    let perm = galois_ntt_perm_table(galois_exp)?;
     let base = expand_flow_matrix_ntt(matrix_seed);
     let mut out: Vec<Box<[CrtPoly; FLOW_RANK]>> = (0..FLOW_RANK).map(|_| zero_crt_vec()).collect();
     for r in 0..FLOW_RANK {
         for c in 0..FLOW_RANK {
-            out[r][c] = galois_automorphism_ntt(&base[r][c], galois_exp)?;
+            let src = &base[r][c];
+            let dst = &mut out[r][c];
+            for j in 0..FLOW_DEGREE {
+                dst[j] = src[usize::from(perm[j])];
+            }
         }
     }
     Ok(out)
@@ -289,7 +321,8 @@ impl VenueFlowKey {
         }
         let escrow_note_cm = escrow_note.commitment();
 
-        let a_hat = self.matrix_ntt()?;
+        let perm = galois_ntt_perm_table(self.galois_exp)?;
+        let a_base = expand_flow_matrix_ntt(&self.epoch_key.matrix_seed);
         let mut r_o = zero_i64_vec();
         let mut e_1 = zero_i64_vec();
         let mut r_hat = zero_crt_vec();
@@ -304,7 +337,7 @@ impl VenueFlowKey {
         for i in 0..FLOW_RANK {
             let mut row_hat = [[0u64; 2]; FLOW_DEGREE];
             for j in 0..FLOW_RANK {
-                crt_ntt_pointwise_mul_acc(&mut row_hat, &a_hat[i][j], &r_hat[j]);
+                crt_ntt_pointwise_mul_acc_permuted(&mut row_hat, &a_base[i][j], &perm, &r_hat[j]);
             }
             let u_full = crt_poly_add(&crt_intt256(&row_hat), &signed_poly_to_crt(&e_1[i]));
             for c in 0..FLOW_DEGREE {
@@ -388,7 +421,8 @@ impl VenueFlowKey {
             }
         }
 
-        let a_hat = self.matrix_ntt()?;
+        let perm = galois_ntt_perm_table(self.galois_exp)?;
+        let a_base = expand_flow_matrix_ntt(&self.epoch_key.matrix_seed);
         let mut r_hat = zero_crt_vec();
         for j in 0..FLOW_RANK {
             r_hat[j] = crt_ntt256(&signed_poly_to_crt(&witness.r_o[j]));
@@ -400,7 +434,12 @@ impl VenueFlowKey {
         for i in 0..FLOW_RANK {
             let mut prod_u_hat = [[0u64; 2]; FLOW_DEGREE];
             for j in 0..FLOW_RANK {
-                crt_ntt_pointwise_mul_acc(&mut prod_u_hat, &a_hat[i][j], &r_hat[j]);
+                crt_ntt_pointwise_mul_acc_permuted(
+                    &mut prod_u_hat,
+                    &a_base[i][j],
+                    &perm,
+                    &r_hat[j],
+                );
             }
             let a_mul_r = crt_intt256(&prod_u_hat);
             let tilde_e1 = crt_poly_sub(&u_decomp[i], &a_mul_r);
@@ -1283,9 +1322,44 @@ impl AsyncFlowHandover {
 mod tests {
     use super::*;
     use crate::solana_squared::flow_curve::{
-        FlowKeyDeal, FlowSide, add_mod, reconstruct_excess_demand,
+        FlowKeyDeal, FlowSide, reconstruct_excess_demand,
         reconstruct_excess_demand_quorum_folded, sum_flow_batch,
     };
+
+    #[test]
+    fn zero_alloc_permuted_dot_matches_expanded_venue_matrix() {
+        assert_eq!(galois_ntt_perm_table(2), Err(FlowError::InvalidParameters));
+        let matrix_seed = [0x42; 32];
+        let base_a = expand_flow_matrix_ntt(&matrix_seed);
+        let mut r_hat = zero_crt_vec();
+        for j in 0..FLOW_RANK {
+            let r_raw = sample_short_poly(b"ssq/flow-curve/r_o/v1", &[0x99; 32], j as u16);
+            r_hat[j] = crt_ntt256(&signed_poly_to_crt(&r_raw));
+        }
+
+        for &v_idx in &[0u8, 1, 7, 15, 63, 127] {
+            let exp = galois_exp_pow5(v_idx);
+            let perm = galois_ntt_perm_table(exp).unwrap();
+            let base_again = expand_flow_matrix_ntt(&matrix_seed);
+            assert!(Arc::ptr_eq(&base_a, &base_again));
+            let expanded = expand_venue_matrix_ntt(&matrix_seed, exp).unwrap();
+
+            for i in 0..FLOW_RANK {
+                let mut fast_acc = [[0u64; 2]; FLOW_DEGREE];
+                let mut ref_acc = [[0u64; 2]; FLOW_DEGREE];
+                for j in 0..FLOW_RANK {
+                    crt_ntt_pointwise_mul_acc_permuted(
+                        &mut fast_acc,
+                        &base_again[i][j],
+                        &perm,
+                        &r_hat[j],
+                    );
+                    crt_ntt_pointwise_mul_acc(&mut ref_acc, &expanded[i][j], &r_hat[j]);
+                }
+                assert_eq!(fast_acc, ref_acc);
+            }
+        }
+    }
 
     const PAYEE: FlowPayee = FlowPayee {
         money_owner: [0x71; 32],
