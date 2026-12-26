@@ -27,17 +27,19 @@ if "--offline" not in sys.argv:
     mods = re.findall(r"`(PanZk\.ZkLean\.\w+), `", (HERE / "ExtractTheorems.lean").read_text())
     subprocess.run(["lake", "build", *dict.fromkeys(mods)], cwd=HERE / "../../../panzk/lean", check=True)
     subprocess.run(["lake", "build", "extract-theorems"], cwd=HERE, check=True)
-    new = subprocess.run(["lake", "exe", "extract-theorems"], cwd=HERE, check=True, capture_output=True, text=True).stdout
+    new = subprocess.check_output(["lake", "exe", "extract-theorems"], cwd=HERE).decode("utf-8")
     if "--write" in sys.argv:
         (HERE / "generated_theorems.tex").write_text(new)
         boxes = new
     need(new == boxes, "generated_theorems.tex differs from the compiled modules; --write replaces it")
 listed = re.findall(r"^% theorem (\w+) (\S+) (\S+) \[(.*)\]$", boxes, re.M)
 need(len(listed) == 24, f"{len(listed)} statements, not 24")
+need(len({label for label, *_ in listed}) == len({name for _, _, name, _ in listed}) == len(listed),
+     "duplicate theorem or box label")
 for _, _, name, axioms in listed:
     need(set(axioms.split(",")) <= {"", "propext", "Classical.choice", "Quot.sound"}, f"{name} uses {axioms}")
 appendix, main = (HERE / "appendix.tex").read_text(), (HERE / "main.tex").read_text()
-need([l for l, *_ in listed] == re.findall(r"^\\Lean(\w+)$", appendix, re.M), "the appendix does not print every statement once, in order")
+need([l for l, *_ in listed] == re.findall(r"\\Lean(\w+)", re.sub(r"%.*", "", appendix)), "the appendix does not print every statement once, in order")
 last = {n.split(".")[-1] for _, _, n, _ in listed}
 table = main[main.index("\\label{tab:results}"):main.index("\\end{table*}", main.index("\\label{tab:results}"))]
 for n in re.findall(r"\\lean\{([^}]*)\}", table):
