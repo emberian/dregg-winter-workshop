@@ -268,6 +268,17 @@ end
 #assert_std_axioms run'_run run'_admits deferred_chain_sound defer_any_root deferred_way_out pending_migration_step_sound
   deferred_then_settled
 
+/-- A verifier testing b+1 consecutive challenges can supply the distinct
+challenges required by round soundness, at any starting challenge. -/
+theorem consecutive_challenges (start b : Nat) : Distinct (fun i => start + i) b := by
+  intro i d r hb eq
+  have step : VkRefinement.add i (Nat.succ d) = i + d + 1 := by
+    clear hb eq
+    induction d with
+    | zero => rfl
+    | succ d ih => exact congrArg Nat.succ ih
+  change start + i = start + VkRefinement.add i (Nat.succ d) at eq
+  omega
 
 namespace PendingMigration
 
@@ -276,6 +287,16 @@ variable (I : Interp) (blind : Nat → Nat → Nat)
 /-- The statement proved inside a hidden step, with a separate guard signature on its public digest. -/
 def Accepted (p : PendingMigration) : Prop :=
   (∃ w, p.Opens I.H blind wallet.ports w) ∧ Signed I.sg p.guard p.signedDigest
+
+/-- The public guard check supplies the signature used by the implementation.
+The signature is on the randomized digest of this particular opening. -/
+theorem guard_signed {p : PendingMigration} {w : Opening}
+    (opened : p.Opens I.H blind wallet.ports w) (r s : Nat)
+    (checked : I.sg p.guard p.signedDigest r s = 1) :
+    Signed I.sg p.guard (dig I.H wallet.ports (I.H w.fresh p.ctx) (I.H (I.H w.a w.b) p.guard)
+      (I.H (I.H w.a' w.b') p.guard) p.inn p.out) := by
+  rw [← opened.2.2.1]
+  exact ⟨r, s, checked⟩
 
 /-- Refinement of the hidden relation to the two original machine predicates. Only one public step
 is needed. Its holder can reconstruct both messages directly, even for an exit. -/
@@ -306,20 +327,24 @@ theorem one_move_sound {p : PendingMigration} (accepted : Accepted I blind p) :
 
 /-- An explicit opening for taking both balances out. No migration witness has to be supplied
 by the party who offered the upgrade. -/
-theorem exit_available (a b k ctx fresh : Nat) (prior : Option Nat) :
+theorem exit_opens (a b k ctx fresh : Nat) (prior : Option Nat) :
     let d := dig I.H wallet.ports (I.H fresh ctx) (I.H (I.H a b) k) (I.H (I.H 0 0) k) zeros (pair a b)
-    Signed I.sg k d →
-    Accepted I blind ⟨wrap blind prior (I.H a (I.H b (I.H k 0))), blind fresh (I.H (I.H 0 0) k),
-      k, ctx, zeros, pair a b, d⟩ := by
+    Opens I.H blind wallet.ports ⟨wrap blind prior (I.H a (I.H b (I.H k 0))), blind fresh (I.H (I.H 0 0) k),
+      k, ctx, zeros, pair a b, d⟩ ⟨a,b,0,0,prior,fresh⟩ := by
   have plus : ∀ n, n = VkRefinement.add 0 n := by
     intro n
     induction n with
     | zero => rfl
     | succ n ih => exact congrArg Nat.succ ih
+  exact ⟨rfl, rfl, rfl, plus a, plus b⟩
+
+theorem exit_available (a b k ctx fresh : Nat) (prior : Option Nat) :
+    let d := dig I.H wallet.ports (I.H fresh ctx) (I.H (I.H a b) k) (I.H (I.H 0 0) k) zeros (pair a b)
+    Signed I.sg k d →
+    Accepted I blind ⟨wrap blind prior (I.H a (I.H b (I.H k 0))), blind fresh (I.H (I.H 0 0) k),
+      k, ctx, zeros, pair a b, d⟩ := by
   intro d signed
-  refine ⟨⟨⟨a, b, 0, 0, prior, fresh⟩, rfl, rfl, rfl, ?_, ?_⟩, signed⟩
-  · exact plus a
-  · exact plus b
+  exact ⟨⟨_, exit_opens I blind a b k ctx fresh prior⟩, signed⟩
 
 open Dsig.Crypto.PadCouplingZk
 
@@ -337,7 +362,7 @@ theorem private_view (G : Char2Group (BitVec 64)) (w v : Opening) (pads : PadStr
     shiftStream G x y (shiftStream G x y pads) = pads :=
   ⟨maskStream_shift G w.tape v.tape rfl pads, shiftStream_involutive G w.tape v.tape pads⟩
 
-#assert_std_axioms one_move_sound exit_available private_view
+#assert_std_axioms consecutive_challenges guard_signed one_move_sound exit_opens exit_available private_view
 
 end PendingMigration
 
