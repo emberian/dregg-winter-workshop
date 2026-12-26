@@ -863,13 +863,16 @@ theorem tooth_evm_joinsplit_pub_out_over_u128_unsat (d : Nat) (hd : 2 * d < 64)
 
 /-! ## 6. Emission -/
 
+private def encodeJoinSplitEvmWprg (c : SlabCircuit) : ByteArray :=
+  encodeSlabCircuitWprg c 44 0 44
+
 /-- Canonical `WPRG` v1 bytes of `pool5JoinSplitEvmCircuit d` (`44` public words at offset `0`). -/
 def pool5JoinSplitEvmWprg (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5JoinSplitEvmCircuit d) 44 0 44
+  encodeJoinSplitEvmWprg (pool5JoinSplitEvmCircuit d)
 
 def emitPool5JoinSplitEvmWprg (d : Nat) (outPath : String) : IO Unit := do
   let c := pool5JoinSplitEvmCircuit d
-  let bytes := pool5JoinSplitEvmWprg d
+  let bytes := encodeJoinSplitEvmWprg c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit-evm d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 

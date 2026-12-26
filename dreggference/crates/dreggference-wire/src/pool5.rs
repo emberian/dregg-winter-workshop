@@ -1763,7 +1763,7 @@ pub fn synthesize_pool5_consolidate_witness(
 }
 
 /// Single-source Lean-emitted depth-2 `8-to-1` `DRGPOOL5` dust consolidation `WPRG` v1 circuit
-/// (`12,225` words, `12,361` AND rows, `48` public words), gzip-compressed.
+/// (`14,857` words, `14,961` AND rows, `48` public words), gzip-compressed.
 #[cfg(feature = "std")]
 pub static POOL5_CONSOLIDATE_D2_WPRG_GZ: &[u8] =
     include_bytes!("../artifacts/pool5_consolidate_d2.wprg.gz");
@@ -2112,66 +2112,17 @@ mod tests {
         assert!(refund.is_standard());
     }
 
+    /// Number of satisfied rows if the banked spend key accepts the entire witness.
     #[cfg(feature = "std")]
-    fn eval_wprg_shift(val: u64, tag: u8, arg: u8) -> u64 {
-        match tag {
-            0 => val,
-            1 => if arg >= 64 { 0 } else { val << arg },
-            2 => if arg >= 64 { 0 } else { val >> arg },
-            3 => ((val as i64) >> arg.min(63)) as u64,
-            5 => val.rotate_right(u32::from(arg % 64)),
-            _ => panic!("unexpected WPRG shift op ({tag}, {arg})"),
-        }
-    }
-
-    #[cfg(feature = "std")]
-    fn check_wprg_v1_all_rows_sat(wprg: &[u8], trace: &[u64]) -> usize {
-        assert_eq!(&wprg[0..4], b"WPRG");
-        let rd32 = |off: usize| u32::from_le_bytes(wprg[off..off + 4].try_into().unwrap()) as usize;
-        assert_eq!(rd32(4), 1);
-        let num_words = rd32(8);
-        let rows = rd32(24);
-        assert_eq!(num_words, trace.len());
-        let lins = 3 * rows;
-        let const_off = 36;
-        let offsets_off = const_off + 8 * lins;
-        let terms_off = offsets_off + 4 * (lins + 1);
-        let eval_lin = |l: usize| -> u64 {
-            let mut acc = u64::from_le_bytes(
-                wprg[const_off + 8 * l..const_off + 8 * (l + 1)]
-                    .try_into()
-                    .unwrap(),
-            );
-            let start = rd32(offsets_off + 4 * l);
-            let end = rd32(offsets_off + 4 * (l + 1));
-            for t in start..end {
-                let toff = terms_off + 6 * t;
-                let idx = rd32(toff);
-                let tag = wprg[toff + 4];
-                let arg = wprg[toff + 5];
-                acc ^= eval_wprg_shift(trace[idx], tag, arg);
-            }
-            acc
-        };
-        for r in 0..rows {
-            let a = eval_lin(3 * r);
-            let b = eval_lin(3 * r + 1);
-            let c = eval_lin(3 * r + 2);
-            assert_eq!(
-                (a & b) ^ c,
-                0,
-                "WPRG row {r} failed: a={a:#018x}, b={b:#018x}, c={c:#018x}"
-            );
+    fn check_spend_rows(depth: usize, trace: &[u64]) -> Option<usize> {
+        // Each negative case reuses the key of a successful check at this depth.
+        // A malformed witness must not count as a rejected row.
+        use crate::pool5_banked::{banked_rows_hold, banked_witness, BankedCircuit::Spend};
+        let rows = banked_rows_hold(Spend, depth, trace);
+        if rows.is_none() {
+            banked_witness(Spend, depth, trace).expect("forged spend trace still fits the key");
         }
         rows
-    }
-
-    /// Rows of the banked spend key at `depth` hold on the banked witness of `trace`; panics
-    /// otherwise.
-    #[cfg(feature = "std")]
-    fn check_spend_rows(depth: usize, trace: &[u64]) -> usize {
-        crate::pool5_banked::banked_rows_hold(crate::pool5_banked::BankedCircuit::Spend, depth, trace)
-            .expect("banked spend rows hold")
     }
 
     #[cfg(feature = "std")]
@@ -2231,7 +2182,7 @@ mod tests {
         };
         let (stmt1, trace1) = wit_private.build_statement_and_trace().unwrap();
         assert_eq!(stmt1.pub_asset, [0u8; 32]);
-        let rows1 = check_spend_rows(POOL5_QUAD_DEPTH, &trace1);
+        let rows1 = check_spend_rows(POOL5_QUAD_DEPTH, &trace1).expect("banked spend rows hold");
 
         // Case 2: 1 real + 1 dummy input (distinct asset, zero amount: a dummy carries no value), pub_out = 400.
         let dummy_path = alloc::vec![
@@ -2271,7 +2222,7 @@ mod tests {
         };
         let (stmt2, trace2) = wit_dummy_pub.build_statement_and_trace().unwrap();
         assert_eq!(stmt2.pub_asset, asset);
-        let rows2 = check_spend_rows(POOL5_QUAD_DEPTH, &trace2);
+        let rows2 = check_spend_rows(POOL5_QUAD_DEPTH, &trace2).expect("banked spend rows hold");
         assert_eq!(rows1, rows2);
 
         // Negative tooth: mutating `nf1 = nf0` in depth-12 trace MUST violate Lean WPRG rows!
@@ -2280,7 +2231,7 @@ mod tests {
             forged_d12[12 + k] = forged_d12[8 + k];
         }
         assert!(
-            std::panic::catch_unwind(|| check_spend_rows(POOL5_QUAD_DEPTH, &forged_d12)).is_err(),
+            check_spend_rows(POOL5_QUAD_DEPTH, &forged_d12).is_none(),
             "depth-12 banked Pool5Spend rows must reject nf0 == nf1"
         );
 
@@ -2296,11 +2247,18 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn pool5_consolidate_d2_lean_wprg_parity_and_negative_teeth() {
-        use std::io::Read;
-        let mut dec = flate2::read::GzDecoder::new(POOL5_CONSOLIDATE_D2_WPRG_GZ);
-        let mut wprg = Vec::new();
-        dec.read_to_end(&mut wprg)
-            .expect("decompress pool5_consolidate_d2.wprg.gz");
+        let vk = dsig_solana_wire::wprg::VkView::parse(&pool5_consolidate_d2_vk().0)
+            .expect("valid Lean consolidation key");
+        assert!(vk.slbc.is_none());
+        let wprg = &vk.wprg;
+        assert_eq!(wprg.num_and_rows, 14_961);
+        let first_failure = |words: &[u64]| {
+            assert_eq!(words.len(), wprg.num_words);
+            (0..wprg.num_and_rows).find_map(|r| {
+                let [a, b, c] = wprg.eval_row(r, words);
+                ((a & b) != c).then_some((r, [a, b, c]))
+            })
+        };
 
         let sk = [0x17u8; 32];
         let pk_prf = pool5_pk_prf(&sk);
@@ -2368,10 +2326,9 @@ mod tests {
         for k in 5..8 {
             assert_eq!(stmt.nfs[k], [0u8; 32]);
         }
-        let rows = check_wprg_v1_all_rows_sat(&wprg, &trace);
-        assert_eq!(rows, 14_961);
+        assert_eq!(first_failure(&trace), None);
 
-        // Negative tooth C2: duplicate active note in slots 0 & 1 rejected by builder AND Lean WPRG!
+        // The builder rejects a duplicate active note in slots 0 and 1.
         let mut dup_inputs = inputs.clone();
         dup_inputs[1] = dup_inputs[0].clone();
         let dup_cons_wit = Pool5ConsolidateWitness {
@@ -2386,10 +2343,9 @@ mod tests {
         for k in 0..4 {
             dup_nf_trace[12 + k] = dup_nf_trace[8 + k];
         }
-        assert!(
-            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &dup_nf_trace)).is_err(),
-            "Lean Pool5Consolidate WPRG must reject active duplicate nullifiers"
-        );
+        // Changing only the public nf1 first breaks slot 1's gated equality to its
+        // computed nullifier, before the pairwise distinctness rows.
+        assert_eq!(first_failure(&dup_nf_trace), Some((3010, [u64::MAX, trace[8] ^ trace[12], 0])));
 
         // Negative tooth 0: typed note (`app_tag != [0; 32]`) rejected by 8-to-1 consolidation!
         let mut typed_inputs = inputs.clone();
@@ -2406,10 +2362,7 @@ mod tests {
         let mut forged_app_trace = trace.clone();
         // Offset of slot 0 appTag: 48 pub + 8 (sk,asset) + 325 (pk sponge) + 10 (en,guard,asset,amt) = 391
         forged_app_trace[391] ^= 1;
-        assert!(
-            std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &forged_app_trace)).is_err(),
-            "Lean Pool5Consolidate WPRG must reject active input with non-zero app_tag"
-        );
+        assert_eq!(first_failure(&forged_app_trace), Some((331, [u64::MAX, 1, 0])));
 
         // Negative tooth 1: cross-asset consolidation rejected!
         let mut cross_inputs = inputs.clone();
@@ -2467,7 +2420,7 @@ mod tests {
         // Negative tooth 3: mutating public cm_out in trace violates Lean WPRG rows!
         let mut bad_trace = trace;
         bad_trace[40] ^= 1;
-        assert!(std::panic::catch_unwind(|| check_wprg_v1_all_rows_sat(&wprg, &bad_trace)).is_err());
+        assert_eq!(first_failure(&bad_trace), Some((14_593, [0, 0, 1])));
 
         // Real Standard128 prove + self-verify roundtrip of 8-to-1 consolidation!
         let (p_stmt, p_note, proved) = prove_pool5_consolidate(
@@ -2481,29 +2434,21 @@ mod tests {
         assert_eq!(proved.security_tier, ZK_RECEIPT_TIER_STANDARD128);
 
         // Negative tooth C1: Pool5Spend rejects duplicate input nullifiers (`nf0 == nf1`)!
+        // Keep each diversified note with its own guardian root and Merkle opening.
+        let spend_input = |i: usize| Pool5InputWitness {
+            note: inputs[i].note,
+            is_dummy: !inputs[i].active,
+            leaf_idx: inputs[i].leaf_idx,
+            sk_spend: sk,
+            guardian_policy_root: inputs[i].guardian_policy_root,
+            path: inputs[i].path.clone(),
+        };
         let mut spend_dup = Pool5SpendWitness {
             depth: 2,
             pool_root: root,
             pool_scope: scope,
             tx_asset_id: asset_a,
-            in_notes: [
-                Pool5InputWitness {
-                    note: notes[0],
-                    is_dummy: false,
-                    leaf_idx: u64::from(idxs[0]),
-                    sk_spend: sk,
-                    guardian_policy_root: guard,
-                    path: inputs[0].path.clone(),
-                },
-                Pool5InputWitness {
-                    note: notes[0],
-                    is_dummy: false,
-                    leaf_idx: u64::from(idxs[0]),
-                    sk_spend: sk,
-                    guardian_policy_root: guard,
-                    path: inputs[0].path.clone(),
-                },
-            ],
+            in_notes: [spend_input(0), spend_input(0)],
             out_notes: [
                 DrgPool5Note::standard(asset_a, 200, owner, [0xE1; 24]),
                 DrgPool5Note::standard(asset_a, 0, owner, [0xE2; 24]),
@@ -2515,23 +2460,16 @@ mod tests {
         assert_eq!(spend_dup.build_statement_and_trace(), Err(Pool5Error::DuplicateNullifier));
         // Honest distinct inputs satisfy the banked depth-2 spend rows, while mutating nf1 = nf0 in
         // the trace violates them.
-        spend_dup.in_notes[1] = Pool5InputWitness {
-            note: notes[1],
-            is_dummy: false,
-            leaf_idx: u64::from(idxs[1]),
-            sk_spend: sk,
-            guardian_policy_root: guard,
-            path: inputs[1].path.clone(),
-        };
+        spend_dup.in_notes[1] = spend_input(1);
         spend_dup.out_notes[0].amount = 350;
         let (_, spend_trace) = spend_dup.build_statement_and_trace().unwrap();
-        let _ = check_spend_rows(2, &spend_trace);
+        check_spend_rows(2, &spend_trace).expect("banked spend rows hold");
         let mut forged_spend_trace = spend_trace.clone();
         for k in 0..4 {
             forged_spend_trace[12 + k] = forged_spend_trace[8 + k];
         }
         assert!(
-            std::panic::catch_unwind(|| check_spend_rows(2, &forged_spend_trace)).is_err(),
+            check_spend_rows(2, &forged_spend_trace).is_none(),
             "banked Pool5Spend rows must reject nf0 == nf1"
         );
     }
@@ -2581,7 +2519,7 @@ mod tests {
             binding: [0x0B; 32],
         };
         let (stmt, trace) = wit.build_statement_and_trace().unwrap();
-        check_spend_rows(2, &trace);
+        check_spend_rows(2, &trace).expect("banked spend rows hold");
         let live_nf = pool5_nullifier(&sk, &empty.commitment(), u64::from(i1), &scope);
         assert_eq!(stmt.nf1, live_nf);
 
@@ -2591,7 +2529,7 @@ mod tests {
         let mut as_dummy = trace.clone();
         as_dummy[b1] = u64::MAX;
         assert!(
-            std::panic::catch_unwind(|| check_spend_rows(2, &as_dummy)).is_err(),
+            check_spend_rows(2, &as_dummy).is_none(),
             "a dummy input at a tree index must violate the leaf-index row"
         );
 
@@ -2600,7 +2538,7 @@ mod tests {
         let mut dummy_wit = wit.clone();
         dummy_wit.in_notes[1] = input(empty, true, i1, p1);
         let (dummy_stmt, dummy_trace) = dummy_wit.build_statement_and_trace().unwrap();
-        check_spend_rows(2, &dummy_trace);
+        check_spend_rows(2, &dummy_trace).expect("banked spend rows hold");
         assert_eq!(dummy_trace[b1 + 21], u64::from(i1) | POOL5_DUMMY_INDEX_BIT);
         assert_ne!(dummy_stmt.nf1, live_nf);
 

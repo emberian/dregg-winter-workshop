@@ -11,9 +11,9 @@ and compresses them):
 * `pool5_joinsplit_d{2,12,16}.wprg` and `pool5_joinsplit_banked_d{2,12,16}.slbc`
   (`Pool5JoinSplitAndPoi.pool5JoinSplitWprg`, `pool5JoinSplitBankedSlbc`),
 * `pool5_joinsplit_evm_keccak256_d{2,6}.wprg` (`Pool5JoinSplitEvm.pool5JoinSplitEvmWprg`),
-* the spend, Fill, PayWord and association keys a Solana pool registers, the banked forms of
+* the spend, consolidation, Fill, PayWord and association keys a Solana pool registers, the banked forms of
   their flat circuits, `SLBC` v2 with their bank maps (`PoolBanked.emitPoolBanked`):
-  `pool5_spend_banked_d{2,12}`, `coreceipt_fill_banked_d{2,12}`,
+  `pool5_spend_banked_d{2,12}`, `pool5_consolidate_banked_d{2,12}`, `coreceipt_fill_banked_d{2,12}`,
   `pool5_payword_banked_d{2,12}_s16`, `pool5_association_banked_d{2,6}` (`.slbc`, `.bmap`),
 
 and, uncompressed as `dreggference-wire` ships it, `pool_spend_q10.wprg`
@@ -29,13 +29,12 @@ open PanZk.Pool
 
 def main (args : List String) : IO UInt32 := do
   let out := args.headD "."
-  Pool5Consolidate.emitPool5ConsolidateWprg 2 s!"{out}/pool5_consolidate_d2.wprg"
   for d in [2, 12, 16] do
     Pool5JoinSplitAndPoi.emitPool5JoinSplitWprg d s!"{out}/pool5_joinsplit_d{d}.wprg"
     Pool5JoinSplitAndPoi.emitPool5JoinSplitBankedSlbc d s!"{out}/pool5_joinsplit_banked_d{d}.slbc"
   for d in [2, 6] do
     Pool5JoinSplitEvm.emitPool5JoinSplitEvmWprg d
       s!"{out}/pool5_joinsplit_evm_keccak256_d{d}.wprg"
-  PoolBanked.emitPoolBanked out
+  PoolBanked.emitPoolBanked out (includeConsolidateWprg := true)
   IO.FS.writeBinFile s!"{out}/pool_spend_q10.wprg" PoolSpend.poolSpendWprg
   return 0

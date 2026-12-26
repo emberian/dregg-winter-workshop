@@ -1454,17 +1454,19 @@ def adviceWords (P : Params) : List Nat :=
 /-- The words a run starts from: the public words, then the prover's. -/
 def runInputs (P : Params) : List Nat := List.range (pubWords P) ++ adviceWords P
 
-/-- `SLRN` bytes: the order in which the rest of the witness is computed from `runInputs P`, value
-`k` of the prover's vector going to word `(runInputs P)[k]`. `none` unless the order reaches every
-word of the circuit (`Circuit.runOkFast`). -/
-def routedSpendRun (P : Params) : Option ByteArray :=
-  let C : Dsig.Compiler.SlabCall.Circuit := ⟨routedSpendCircuit P, []⟩
-  let ins := runInputs P
+private def encodeRoutedSpendRun (c : SlabCircuit) (ins : List Nat) : Option ByteArray :=
+  let C : Dsig.Compiler.SlabCall.Circuit := ⟨c, []⟩
   let order := C.schedule ins
   if C.runOkFast (fun _ => none) ins order then
     some (Dsig.Compiler.SlabCall.encodeRun C ((List.range ins.length).zip ins |>.map
       fun p => (p.2, p.1)) order)
   else none
+
+/-- `SLRN` bytes: the order in which the rest of the witness is computed from `runInputs P`, value
+`k` of the prover's vector going to word `(runInputs P)[k]`. `none` unless the order reaches every
+word of the circuit (`Circuit.runOkFast`). -/
+def routedSpendRun (P : Params) : Option ByteArray :=
+  encodeRoutedSpendRun (routedSpendCircuit P) (runInputs P)
 
 /-- Write `<stem>.slbc` and `<stem>.slrn`. Refuses parameters outside `Params.WF`, a table too
 small for the ladder's blocks, and a circuit whose run order does not reach every word. -/
@@ -1476,12 +1478,13 @@ def emitRoutedSpend (P : Params) (stem : String) : IO Unit := do
   let c := routedSpendCircuit P
   unless c.numWords = bodyBase P + 36 + 2 * inputWords P do
     throw (IO.userError s!"routed-spend: {c.numWords} words, the layout says otherwise")
-  let some run := routedSpendRun P
+  let ins := runInputs P
+  let some run := encodeRoutedSpendRun c ins
     | throw (IO.userError "routed-spend: a word no row defines")
-  let bytes := routedSpendSlbc P
+  let bytes := encodeSlabCircuitSlbc c
   IO.FS.writeBinFile (stem ++ ".slbc") bytes
   IO.FS.writeBinFile (stem ++ ".slrn") run
-  IO.println s!"routed-spend L={P.L} K={P.K} R={P.R} d={P.d} g={P.g} dc={P.dc}: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} bank={totalSlots P} inputs={(runInputs P).length} slbc={bytes.size} slrn={run.size}"
+  IO.println s!"routed-spend L={P.L} K={P.K} R={P.R} d={P.d} g={P.g} dc={P.dc}: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} bank={totalSlots P} inputs={ins.length} slbc={bytes.size} slrn={run.size}"
 
 end PanZk.Pool.RoutedNullifiersSlab
 

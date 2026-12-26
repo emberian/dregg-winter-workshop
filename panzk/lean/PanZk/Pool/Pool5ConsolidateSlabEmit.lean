@@ -973,19 +973,27 @@ theorem tooth_consolidate_typed_note_pool_collision {d : Nat} {leaves : Pool}
 
 /-! ## 5. Fast-Test (`d = 2`) `WPRG` v1 Emission -/
 
+private def encodeConsolidateWprg (c : SlabCircuit) : ByteArray :=
+  encodeSlabCircuitWprg c 48 0 48
+
 /-- Canonical `WPRG` v1 bytes of `pool5ConsolidateCircuit d` (`48` public words at offset `0`). -/
 def pool5ConsolidateWprg (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5ConsolidateCircuit d) 48 0 48
+  encodeConsolidateWprg (pool5ConsolidateCircuit d)
 
-/-- Emit `pool5ConsolidateWprg d` to `outPath`. A depth outside the bound `2 * d < 64` of
-`pool5ConsolidateCircuit_sound` is refused before the file is opened. -/
-def emitPool5ConsolidateWprg (d : Nat) (outPath : String) : IO Unit := do
+/-- Write the WPRG and return its flat circuit for the banked emitter. Check the depth bound of
+`pool5ConsolidateCircuit_sound` before building the circuit or opening the file. -/
+def emitConsolidateFlat (d : Nat) (outPath : String) : IO SlabCircuit := do
   unless 2 * d < 64 do
     throw (IO.userError s!"Pool5 depth {d} exceeds the supported maximum of 31")
   let c := pool5ConsolidateCircuit d
-  let bytes := pool5ConsolidateWprg d
+  let bytes := encodeConsolidateWprg c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-consolidate d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
+  return c
+
+/-- Emit `pool5ConsolidateWprg d` to `outPath`. -/
+def emitPool5ConsolidateWprg (d : Nat) (outPath : String) : IO Unit :=
+  discard (emitConsolidateFlat d outPath)
 
 end PanZk.Pool.Pool5Consolidate
 

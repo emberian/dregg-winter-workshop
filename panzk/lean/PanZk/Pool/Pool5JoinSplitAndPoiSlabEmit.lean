@@ -2083,9 +2083,12 @@ theorem tooth_viewing_key_cannot_derive_nullifier
 
 /-! ## 6. `WPRG` v1 & Compact `SLBC` v2 Emission -/
 
+private def encodeJoinSplitWprg (c : SlabCircuit) : ByteArray :=
+  encodeSlabCircuitWprg c 42 0 42
+
 /-- Canonical `WPRG` v1 bytes of `pool5JoinSplitCircuit d` (`42` public words at offset `0`). -/
 def pool5JoinSplitWprg (d : Nat) : ByteArray :=
-  encodeSlabCircuitWprg (pool5JoinSplitCircuit d) 42 0 42
+  encodeJoinSplitWprg (pool5JoinSplitCircuit d)
 
 /-- Canonical `SLBC` bytes of `pool5JoinSplitCircuit d`. -/
 def pool5JoinSplitSlbc (d : Nat) : ByteArray :=
@@ -2109,7 +2112,7 @@ private def requireEmitterDepth (d : Nat) : IO Unit := do
 def emitPool5JoinSplitWprg (d : Nat) (outPath : String) : IO Unit := do
   requireEmitterDepth d
   let c := pool5JoinSplitCircuit d
-  let bytes := pool5JoinSplitWprg d
+  let bytes := encodeJoinSplitWprg c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
@@ -2117,7 +2120,7 @@ def emitPool5JoinSplitWprg (d : Nat) (outPath : String) : IO Unit := do
 def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
   requireEmitterDepth d
   let c := pool5JoinSplitCircuit d
-  let bytes := pool5JoinSplitSlbc d
+  let bytes := encodeSlabCircuitSlbc c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit d={d} slbc: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} bytes={bytes.size}"
 
@@ -2125,7 +2128,7 @@ def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
 def emitPool5JoinSplitBankedSlbc (d : Nat) (outPath : String) : IO Unit := do
   requireEmitterDepth d
   let c := pool5JoinSplitBankedStd d
-  let bytes := pool5JoinSplitBankedSlbc d
+  let bytes := encodeSlabCircuitSlbc c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit-banked d={d} slbc v2: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} blocks={c.blocks.length} templateRows={(c.blocks.map (·.templateAndRows.length)).sum} bytes={bytes.size}"
 
@@ -2133,7 +2136,7 @@ def emitPool5JoinSplitBankedSlbc (d : Nat) (outPath : String) : IO Unit := do
 def emitPool5AssociationProofSlbc (d : Nat) (outPath : String) : IO Unit := do
   requireEmitterDepth d
   let c := pool5AssociationProofCircuit d
-  let bytes := pool5AssociationProofSlbc d
+  let bytes := encodeSlabCircuitSlbc c
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-poi d={d} slbc v2: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} blocks={c.blocks.length} totalAndRows={c.allAndRows.length} bytes={bytes.size}"
 
