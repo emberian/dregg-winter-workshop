@@ -918,3 +918,60 @@ fn a_proof_made_elsewhere() {
         println!("{units} units; between marks {:?}", between(&Chain::new(&file("marked.so")).marks(&statement, &proof)));
     }
 }
+
+/// The same statement and circuit key on both devices. Execute the bytes
+/// from the GPU with the actual emitted program, including the cut check.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_proofs_are_identical_and_accepted() {
+    let device = dsig_vulkan::Device::open().expect("a Vulkan device for the GPU gate");
+    let dir = artifacts();
+    for (k, used) in [(6, 64), (8, 256), (10, 800)] {
+        let (circuit, streams) = if k == 10 { sample_hashed(k, used) } else { sample(k, used) };
+        let plan = std::fs::read_to_string(dir.join(format!("wired-{k}.plan"))).unwrap();
+        let key = Key::new(Plan::read(&plan).unwrap(), circuit).unwrap();
+        let (table, statement) = key.circuit.fill(&streams).unwrap();
+        let cpu = prove(&key, &table, &statement);
+        let start = std::time::Instant::now();
+        let gpu = dsig_lastproof::wired::prove_gpu(&device, &key, &table, &statement).unwrap();
+        let elapsed = start.elapsed();
+        assert!(dsig_lastproof::wired::prove_gpu(&device, &key, &table[1..], &statement).is_err());
+        println!("k={k} GPU {:?}, {} bytes, peak {} B", elapsed, gpu.len(), device.meter().vram_peak);
+        assert_eq!(cpu.len(), gpu.len());
+        assert_eq!(cpu.iter().zip(&gpu).position(|(x, y)| x != y), None, "first differing byte at k={k}");
+        let program = if k == 10 { "hashed" } else { "wired" };
+        let so = std::fs::read(dir.join(format!("{program}-{k}.so"))).unwrap();
+        let said = statement_bytes(&statement);
+        if let Some(mut check) = Two::new(&so, &plan, LIMIT) {
+            check.hold(&said, &gpu);
+            check.all().expect("all cuts accepted");
+        } else {
+            Chain::with_limit(&so, LIMIT).check(&said, &gpu).expect("accepted");
+        }
+    }
+}
+
+/// A recorded custody-room run (the four streams of its native proof).
+/// The CPU reference may be made on a separate build machine with
+/// `last-proof-wired prove wired-18.plan DIR` and the same emitted rows.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires LAST_PROOF_CUSTODY with streams.bin and a CPU reference, and a hardware GPU"]
+fn vulkan_custody_proof_matches_the_recording() {
+    let dir = std::path::PathBuf::from(std::env::var_os("LAST_PROOF_CUSTODY").expect("custody recording"));
+    let files = artifacts();
+    let circuit = Circuit::read(&std::fs::read(files.join("last_proof.rows")).unwrap()).unwrap();
+    let plan = std::fs::read_to_string(files.join(format!("wired-{}.plan", circuit.k))).unwrap();
+    let key = Key::new(Plan::read(&plan).unwrap(), circuit).unwrap();
+    let streams = dsig_lastproof::circuit::read_streams(&std::fs::read(dir.join("streams.bin")).unwrap()).unwrap();
+    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    let device = dsig_vulkan::Device::open_lastproof().unwrap();
+    let start = std::time::Instant::now();
+    let proof = dsig_lastproof::wired::prove_gpu(&device, &key, &table, &statement).unwrap();
+    println!("k={} {:?}, peak {} B, {:?}", key.plan.k, start.elapsed(), device.meter().vram_peak, device.transfer_stats());
+    assert!(device.meter().vram_peak < 4u64 << 30);
+    assert!(proof == std::fs::read(dir.join("lastproof.proof")).unwrap(), "CPU and GPU differ");
+    let mut check = Two::new(&std::fs::read(files.join("last_proof.so")).unwrap(), &plan, LIMIT).unwrap();
+    check.hold(&statement_bytes(&statement), &proof);
+    println!("accepted in {:?} units", check.all().unwrap());
+}

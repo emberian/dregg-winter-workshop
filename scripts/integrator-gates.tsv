@@ -591,6 +591,8 @@ slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	
 ssq-crossing	dsig-solana-wire	lib	std	crossing::	light	-	-
 fission-venues	panzk-zkvm	lib	-	solana_squared::fission_clmm:: solana_squared::fission_lob::	light	-	-
 fission-venues	panzk-zkvm	test:solana_squared_venues	-	shielded_notes_trade a_quote_is_of	light	-	-
+last-proof-gpu	dsig-vulkan	lib	-	lastproof::tests::tiled_openings_match_the_full_heap	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
+last-proof-gpu	path:dsig-v2/crates/dsig-lastproof	test:on_solana	vulkan	vulkan_proofs_are_identical_and_accepted	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
 last-proof	path:dsig-v2/crates/dsig-lastproof	test:on_solana	-	a_circuit_ tables_that rows_that rows_not_opened a_check_in a_statement_or a_changed_proof a_state_that a_state_account	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_are a_changed_cell	light	-	--nocapture
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	light	-	--nocapture

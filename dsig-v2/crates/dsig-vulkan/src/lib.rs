@@ -7,6 +7,7 @@
 //! * [`keccak_gkr`]: the Keccak GKR prover's passes over its whole trace (the skip grid's product
 //!   and mixed sums as one GF(2) bit-matrix product, and the layer table) on a VRAM-resident
 //!   trace, attached to `dsig_keccak_gkr` as its `KeccakGkrAccelerator`;
+//! * [`lastproof`]: interleaved prime-field codes, SHA-256 caps and openings, and cells reductions.
 //! * [`merkle`]: `TurboSHAKE256` 400-bit and 256-bit tree-salted/index-tweaked Merkle trees,
 //!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
@@ -38,6 +39,7 @@ mod ffi;
 pub mod gf64_elim;
 pub mod keccak;
 pub mod keccak_gkr;
+pub mod lastproof;
 pub mod m61_gemm;
 pub mod merkle;
 pub mod pointer_link;
@@ -267,6 +269,10 @@ pub(crate) enum Kernel {
     KeccakGkrTail192 = 101,
     KeccakGkrFold192 = 102,
     BinPcsTilePair = 103,
+    LastTransform = 104,
+    LastHash = 105,
+    LastSum = 106,
+    LastCells = 107,
 }
 
 /// A kernel written for both challenge fields (its source includes `shaders/include/bx_width.glsl`
@@ -354,7 +360,7 @@ macro_rules! spirv {
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `build.rs`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 108] = [
     (spirv!("keccak_trace"), 3, None, false, false),
     (spirv!("merkle_leaf"), 2, None, false, false),
     (spirv!("merkle_node"), 1, None, false, false),
@@ -460,6 +466,10 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 104] = [
     (spirv!("keccak_gkr_tail_192"), 4, Some(32), true, false),
     (spirv!("keccak_gkr_fold_192"), 3, None, false, false),
     (spirv!("binpcs_tile_pair"), 2, None, false, false),
+    (spirv!("last_transform"), 4, None, false, false),
+    (spirv!("last_hash"), 3, None, false, false),
+    (spirv!("last_sum"), 3, None, false, false),
+    (spirv!("last_cells"), 3, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -564,7 +574,7 @@ extern "C" fn print_jobs() {
     }
 }
 
-/// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
+/// An open GPU with its selected kernel pipelines and a persistent VRAM buffer pool.
 /// Single-threaded: jobs are synchronous. [`service::GpuService`] owns one on its own thread and
 /// serves provers on other threads.
 pub struct Device {
@@ -641,18 +651,31 @@ pub(crate) enum Step<'a> {
 impl Device {
     /// Load the Vulkan loader and open the best hardware GPU with `shaderInt64`.
     pub fn open() -> Result<Self, VulkanError> {
-        Self::open_inner(None, true)
+        Self::open_inner(None, true, false)
+    }
+
+    /// Open just the last-proof pipelines, with their own small persistent
+    /// cache. Other dispatches return an unavailable-pipeline error.
+    pub fn open_lastproof() -> Result<Self, VulkanError> {
+        Self::open_inner(None, true, true)
     }
 
     #[cfg(test)]
     fn open_with_cache_dir(cache_dir: Option<&std::path::Path>) -> Result<Self, VulkanError> {
-        Self::open_inner(cache_dir, false)
+        Self::open_inner(cache_dir, false, false)
     }
 
-    fn open_inner(cache_dir: Option<&std::path::Path>, use_default_dir: bool) -> Result<Self, VulkanError> {
+    fn open_inner(cache_dir: Option<&std::path::Path>, use_default_dir: bool, last_only: bool) -> Result<Self, VulkanError> {
         let words: Vec<(Vec<u32>, usize, Option<u32>, bool, bool)> = KERNELS
             .iter()
-            .map(|&(b, n, sg, rsg, cm)| (spirv_words(b), n, sg, rsg, cm))
+            .enumerate()
+            .map(|(i, &(b, n, sg, rsg, cm))| {
+                if last_only && !(Kernel::LastTransform as usize..=Kernel::LastCells as usize).contains(&i) {
+                    (vec![], 0, None, false, false)
+                } else {
+                    (spirv_words(b), n, sg, rsg, cm)
+                }
+            })
             .collect();
         let refs: Vec<KernelSpec<'_>> = words
             .iter()
@@ -768,7 +791,7 @@ impl Device {
 
     #[track_caller]
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
-        let raw = self.eng.acquire_buffer(bytes, core::panic::Location::caller())?;
+        let raw = self.eng.acquire_buffer(bytes, core::panic::Location::caller(), false)?;
         Ok(Buffer { eng: self.eng.clone(), raw })
     }
 

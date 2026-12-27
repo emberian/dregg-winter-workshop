@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=64) in;
+#include "include/dispatch.glsl"
+
+// A row is little-endian words. Tree levels keep the digest bytes in SHA order.
+// For a parent, left and right may be two tile buffers or views of the same heap.
+layout(binding=0, std430) readonly buffer Left  { uint l[]; };
+layout(binding=1, std430) readonly buffer Right { uint r[]; };
+layout(binding=2, std430) writeonly buffer Output { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint count, width, left, right, stepIn, base, stride, reverseBits;
+    uint groups;
+} pc;
+const uint K[64]=uint[64](
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu,
+    0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau,
+    0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u,
+    0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+    0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+);
+uint rr(uint x, uint n) { return (x>>n)|(x<<(32u-n)); }
+uint swap32(uint x) {
+    return ((x&255u)<<24)|((x&0xff00u)<<8)|((x>>8)&0xff00u)|(x>>24);
+}
+void main() {
+    if (dsigGroupID()>=pc.groups) return;
+    uint i=dsigGlobalX();
+    if (i>=pc.count) return;
+    uint h[8]=uint[8](0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                      0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u);
+    uint words=pc.width==0u ? 16u : pc.width;
+    uint end=(words+18u)&~15u;
+    for (uint b=0u;b<end;b+=16u) {
+        uint w[16];
+        [[unroll]] for (uint j=0u;j<16u;++j) {
+            uint p=b+j;
+            if (p>=words) w[j]=p==words ? 0x80000000u : p==end-1u ? words*32u : 0u;
+            else if (pc.width!=0u) w[j]=swap32(l[i*words+p]);
+            else if (j<8u) w[j]=swap32(l[(pc.left+i*pc.stepIn)*8u+j]);
+            else w[j]=swap32(r[(pc.right+i*pc.stepIn)*8u+j-8u]);
+        }
+        uint a=h[0], v=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], t=h[7];
+        [[unroll]] for (uint j=0u;j<64u;++j) {
+            if (j>=16u) {
+                uint x=w[(j+1u)%16u], y=w[(j+14u)%16u];
+                w[j%16u]+=(rr(x,7u)^rr(x,18u)^(x>>3))+w[(j+9u)%16u]+(rr(y,17u)^rr(y,19u)^(y>>10));
+            }
+            uint t1=t+(rr(e,6u)^rr(e,11u)^rr(e,25u))+(g^(e&(f^g)))+K[j]+w[j%16u];
+            uint t2=(rr(a,2u)^rr(a,13u)^rr(a,22u))+((a&v)|(c&(a|v)));
+            t=g; g=f; f=e; e=d+t1; d=c; c=v; v=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=v; h[2]+=c; h[3]+=d;
+        h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=t;
+    }
+    uint at=pc.reverseBits==0u ? i : bitfieldReverse(i)>>(32u-pc.reverseBits);
+    [[unroll]] for (uint j=0u;j<8u;++j) dst[8u*(pc.base+at*pc.stride+(pc.reverseBits==0u ? 0u : i>>pc.reverseBits))+j]=swap32(h[j]);
+}

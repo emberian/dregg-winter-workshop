@@ -367,31 +367,61 @@ impl Committed {
             self.which.iter().zip(made).for_each(|(w, x)| row[*w] = x);
         }
     }
-    /// The siblings of the first `own` levels of the path of row `i`.
-    fn path(&self, i: usize, own: usize, out: &mut Vec<u8>) {
-        for (l, level) in self.tree[..own].iter().enumerate() {
-            out.extend(level[self.place(l, (i >> l) ^ 1)]);
-        }
+}
+
+/// The two implementations share the transcript, query order, and the
+/// multiproof frontier. A device failure aborts the proof at its source.
+pub(crate) trait Tree: Sized {
+    type Error;
+    fn root(&self) -> Vec<u8>;
+    fn next(&self, table: &[E], vars: usize, r: &Round) -> Result<Self, Self::Error>;
+    fn report(&self, clock: &mut Clock);
+    fn along(&self, table: &[u8], by: &[E]) -> Result<Vec<E>, Self::Error>;
+    fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Self::Error>;
+    fn cell_table(&self, table: &[u8], values: &[E], tau: &[E], first: &[E], bind: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error>;
+    fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error>;
+}
+
+impl Tree for Committed {
+    type Error = std::convert::Infallible;
+    fn root(&self) -> Vec<u8> { self.root() }
+    fn next(&self, table: &[E], vars: usize, r: &Round) -> Result<Self, Self::Error> {
+        Ok(Committed::new(table, vars, r))
     }
-    /// The siblings read when the nodes `own` levels above the rows at `places` climb together to the commitment:
-    /// `Dsig.LastProof.Multiproof.readAll`. A node at an even place followed by the node at the next place needs none.
-    fn together(&self, places: &[usize], own: usize, pool: &mut Vec<u8>) {
-        let mut nodes: Vec<usize> = places.iter().map(|i| i >> own).collect();
-        for (l, level) in self.tree.iter().enumerate().take(self.tree.len() - 1).skip(own) {
-            let mut above = vec![];
-            let mut rest = &nodes[..];
-            while let [i, after @ ..] = rest {
-                rest = after;
-                if i % 2 == 0 && rest.first() == Some(&(i + 1)) {
-                    rest = &rest[1..];
-                } else {
-                    pool.extend(level[self.place(l, i ^ 1)]);
-                }
-                above.push(i / 2);
+    fn report(&self, clock: &mut Clock) { clock.within(self); }
+    fn along(&self, table: &[u8], by: &[E]) -> Result<Vec<E>, Self::Error> { Ok(crate::wired::along_rows(table, by)) }
+    fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Self::Error> { Ok(crate::wired::blocks_at(table, betas)) }
+    fn cell_table(&self, table: &[u8], values: &[E], _: &[E], _: &[E], _: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error> {
+        Ok(table.par_chunks_exact(8).with_min_len(LANE).map(|cells| values[class(cells.try_into().unwrap())]).collect())
+    }
+    fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error> {
+        self.rows(read, rows);
+        Ok(siblings.iter().map(|&(q, l)| self.tree[l][self.place(l, (read[q] >> l) ^ 1)]).collect())
+    }
+}
+
+/// First the individual paths in row order, then Dsig.LastProof.Multiproof.readAll.
+/// Keep a representative draw for each ancestor. Repeated nodes must remain
+/// repeated, only an even node followed by its sibling is merged without a read.
+fn siblings(read: &[usize], own: usize, together: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<_> = (0..read.len()).flat_map(|q| (0..own).map(move |l| (q, l))).collect();
+    let mut nodes: Vec<_> = (0..read.len()).collect();
+    for l in own..own + together {
+        let mut above = vec![];
+        let mut rest = &nodes[..];
+        while let [q, after @ ..] = rest {
+            rest = after;
+            let i = read[*q] >> l;
+            if i % 2 == 0 && rest.first().is_some_and(|&next| read[next] >> l == i + 1) {
+                rest = &rest[1..];
+            } else {
+                out.push((*q, l));
             }
-            nodes = above;
+            above.push(*q);
         }
+        nodes = above;
     }
+    out
 }
 
 /// `t (t - 1) (t - 2) (t - 3) (t - 4)`.
@@ -440,7 +470,7 @@ fn class(cells: &[u8; 8]) -> usize {
 
 /// The cells' check: `Σ_x eq(tau, x) Z(T(x)) = 0`. Returns its point and the table's value there. The first `sorted` rounds are made by
 /// classes, which a table of digits allows; a table with a cell that is no digit is given `sorted = 0`.
-pub(crate) fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> (Vec<E>, E) {
+pub(crate) fn cells<T: Tree>(tree: &T, table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> Result<(Vec<E>, E), T::Error> {
     let n = tau.len();
     let mut z: Vec<E> = vec![];
     // `eq` of the coordinates bound so far.
@@ -490,8 +520,14 @@ pub(crate) fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> 
             next.par_chunks_mut(values.len()).zip(&values).for_each(|(o, v)| lanes::between(&values, *v, z[j], o));
             values = next;
         }
-        table.par_chunks_exact(8).with_min_len(LANE).map(|cells| values[class(cells.try_into().unwrap())]).collect()
+        let first = z.clone();
+        tree.cell_table(table, &values, tau, &first, |above| {
+            let j = z.len();
+            round(above, None, j, &mut z, wire);
+            z[j]
+        })?
     };
+    let sorted = z.len();
     // The rest on the table itself, whose elements are factors. `e` is `eq` of the coordinates after the round's.
     let mut e = eq_table(&tau[sorted + 1..]);
     for j in sorted..n {
@@ -504,7 +540,7 @@ pub(crate) fn cells(table: &[u8], tau: &[E], sorted: usize, wire: &mut Wire) -> 
     }
     t[0] = lanes::plain(t[0]);
     wire.send_elements(&[t[0]]);
-    (z, t[0])
+    Ok((z, t[0]))
 }
 
 pub(crate) struct Clock<'a> {
@@ -540,21 +576,21 @@ pub(crate) type Order<'a> = &'a dyn Fn(&mut Vec<(usize, usize)>);
 /// function of its first variables that goes with it, over the first `rounds[0].k` variables or a few more. `weight` makes the function over
 /// the rest from the second halves with those variables bound.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn opening(
+pub(crate) fn opening<T: Tree>(
     plan: &Plan,
     table: &[u8],
-    (mut tree, fixed): (Committed, &Committed),
+    (mut tree, fixed): (T, &Committed),
     mut terms: Vec<[Vec<E>; 2]>,
     weights: impl Fn(&[Vec<E>]) -> Vec<E>,
     mut wire: Wire,
     clock: &mut Clock,
     order: Order,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, T::Error> {
     let (n, k0) = (ROW + plan.k, plan.rounds[0].k);
     let (mut f, mut weight): (Vec<E>, Vec<E>) = (vec![], vec![]);
     let mut vars = n;
     // The siblings the rows of a round read together, which end the proof.
-    let mut pool = vec![];
+    let mut pool: Vec<u8> = vec![];
     for (i, rd) in plan.rounds.iter().enumerate() {
         let mut alpha = vec![];
         for _ in 0..rd.k {
@@ -583,7 +619,7 @@ pub(crate) fn opening(
             weight = weights(&terms.drain(..).map(|[_, low]| low).collect::<Vec<_>>());
             clock.part("the first folds");
         }
-        let next = plan.rounds.get(i + 1).map(|s| Committed::new(&f, vars, s));
+        let next = plan.rounds.get(i + 1).map(|s| tree.next(&f, vars, s)).transpose()?;
         let mut zeta = E::ZERO;
         match &next {
             Some(c) => {
@@ -602,7 +638,7 @@ pub(crate) fn opening(
             }
         }
         if i == 0 {
-            next.iter().for_each(|c| clock.within(c));
+            next.iter().for_each(|c| c.report(clock));
             clock.part("the second code and tree");
         }
         let start = wire.state;
@@ -632,19 +668,21 @@ pub(crate) fn opening(
         assert_eq!(wire.out.len(), plan.rows_at(i));
         wire.out.extend(drawn.iter().map(|(_, q)| *q as u8));
         let read: Vec<usize> = drawn.iter().map(|(index, _)| *index).collect();
-        assert_eq!(tree.tree.len() - 1, rd.d - rd.cap);
         let (own, own_fixed) = plan.own(i);
-        let fixed = (i == 0).then_some(fixed);
-        let mut rows = vec![vec![0u32; tree.which.len() + fixed.map_or(0, |f| f.which.len())]; read.len()];
-        tree.rows(&read, &mut rows);
-        fixed.iter().for_each(|f| f.rows(&read, &mut rows));
-        for (index, row) in read.iter().zip(&rows) {
+        let mut rows = vec![vec![0u32; plan.row(i).0 / 4]; read.len()];
+        let path = tree.reveal(&read, &mut rows, &siblings(&read, own, rd.m))?;
+        let fixed_path = if i == 0 {
+            fixed.reveal(&read, &mut rows, &siblings(&read, own_fixed, plan.fixed.1)).unwrap()
+        } else {
+            vec![]
+        };
+        for (q, row) in rows.iter().enumerate() {
             wire.out.extend(bytes_of(row));
-            tree.path(*index, own, &mut wire.out);
-            fixed.iter().for_each(|f| f.path(*index, own_fixed, &mut wire.out));
+            wire.out.extend(path[q * own..(q + 1) * own].as_flattened());
+            wire.out.extend(fixed_path[q * own_fixed..(q + 1) * own_fixed].as_flattened());
         }
-        tree.together(&read, own, &mut pool);
-        fixed.iter().for_each(|f| f.together(&read, own_fixed, &mut pool));
+        pool.extend(path[read.len() * own..].as_flattened());
+        pool.extend(fixed_path[read.len() * own_fixed..].as_flattened());
         if let Some(c) = next {
             let g = wire.draw();
             // γ at the random point, γ^(q + 2) at row `q`: `eq` of the powers of the row's point, which is a word.
@@ -667,5 +705,5 @@ pub(crate) fn opening(
     clock.part("the other rounds");
     assert_eq!(wire.out.len(), plan.bytes, "the proof's length and the plan's");
     wire.out.extend(pool);
-    wire.out
+    Ok(wire.out)
 }

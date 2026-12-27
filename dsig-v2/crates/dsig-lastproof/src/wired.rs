@@ -10,7 +10,7 @@ use crate::hashed::{self, READS};
 use crate::hashing::RAW;
 use crate::lanes;
 use crate::field::{E, P, Sum6, inverse, mul, sub, wide};
-use crate::prover::{Clock, Committed, Order, Plan, Wire, cells, eq_table, fold, opening, powers, round2};
+use crate::prover::{Clock, Committed, Order, Plan, Round, Tree, Wire, cells, eq_table, fold, opening, powers, round2};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
@@ -55,7 +55,7 @@ impl Key {
 }
 
 /// `Σ_r by[r] T(·, r)`, by cell of a row. `by` may be shorter than the table has rows.
-fn along_rows(table: &[u8], by: &[E]) -> Vec<E> {
+pub(crate) fn along_rows(table: &[u8], by: &[E]) -> Vec<E> {
     const CELLS: usize = 1 << ROW;
     // A cell is a byte: the sums of `2^19` rows stay below `2^58`.
     let sums = table
@@ -84,7 +84,7 @@ fn along_rows(table: &[u8], by: &[E]) -> Vec<E> {
 }
 
 /// Every block of the table at `β`: `Σ_u β^u T(b, u, r)` at `b + 32 r`.
-fn blocks_at(table: &[u8], betas: &[E]) -> Vec<E> {
+pub(crate) fn blocks_at(table: &[u8], betas: &[E]) -> Vec<E> {
     let mut out = vec![E::ZERO; table.len() >> 6];
     out.par_chunks_exact_mut(1 << BLOCKS).zip(table.par_chunks_exact(1 << ROW)).with_min_len(1 << 6).for_each(|(out, cells)| {
         let mut sums = [[0u64; 32]; 6];
@@ -201,6 +201,19 @@ pub fn statement_bytes(statement: &[u64; WORDS]) -> Vec<u8> {
 /// As `prove`. `told` is given each part as it ends, and the seconds it took; a part whose name starts with a space is within the part told
 /// after it. The rows of each round are sent in the order `order` leaves them in; the program takes that of `sort`.
 pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dyn FnMut(&str, f64), order: Order) -> Vec<u8> {
+    prove_with(key, table, statement, told, order, |which, log, r| {
+        let row = |j: usize, out: &mut [u32]| {
+            let cells = &table[j << r.k..][..CODE_WORDS];
+            out.iter_mut().zip(&which).for_each(|(o, w)| *o = cells[*w] as u32);
+        };
+        Ok(Committed::of(which.clone(), row, log, r.d, r.cap))
+    }).unwrap()
+}
+
+fn prove_with<T: Tree>(
+    key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dyn FnMut(&str, f64), order: Order,
+    commit: impl FnOnce(Vec<usize>, usize, &Round) -> Result<T, T::Error>,
+) -> Result<Vec<u8>, T::Error> {
     let mut clock = Clock { told, last: std::time::Instant::now() };
     let (plan, nch) = (&key.plan, key.circuit.nch);
     let (k, n) = (plan.k, ROW + plan.k);
@@ -213,18 +226,14 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
 
     wire.take(&statement_bytes(statement));
     let which: Vec<usize> = (0..CODE_WORDS).filter(|w| w % 32 < FIXED).collect();
-    let row = |j: usize, out: &mut [u32]| {
-        let cells = &table[j << k0..][..CODE_WORDS];
-        out.iter_mut().zip(&which).for_each(|(o, w)| *o = cells[*w] as u32);
-    };
-    let tree = Committed::of(which.clone(), row, n - k0, plan.rounds[0].d, plan.rounds[0].cap);
+    let tree = commit(which, n - k0, &plan.rounds[0])?;
     wire.send(&tree.root());
-    clock.within(&tree);
+    tree.report(&mut clock);
     clock.part("the table's code and tree");
     // `Σ_r eq(ζ, r) T(·, r)`, which the opening sums again.
     let zeta = powers(wire.challenge(), n);
     let (zeta_cells, zeta_rows) = (eq_table(&zeta[..ROW]), eq_table(&zeta[ROW..]));
-    let zeta_sums = along_rows(table, &zeta_rows);
+    let zeta_sums = tree.along(table, &zeta_rows)?;
     wire.send_elements(&[zeta_sums.iter().zip(&zeta_cells).map(|(a, b)| *a * *b).sum()]);
     let beta = wire.challenge();
     clock.part("its value at a random point");
@@ -232,7 +241,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     // The cells.
     let tau: Vec<E> = (0..n).map(|_| wire.draw()).collect();
     let sorted = if table.par_iter().all(|d| (*d as u32) < BASE) { 3 } else { 0 };
-    let (z, _) = cells(table, &tau, sorted, &mut wire);
+    let (z, _) = cells(&tree, table, &tau, sorted, &mut wire)?;
     clock.part("the cells' check");
 
     // The rows, at `β`.
@@ -244,7 +253,7 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     let b128 = b64 * b64;
     let at_beta = AtBeta { b128, b256: b128 * b128, modulus: b64 + betas[4] + betas[3] + betas[1] + E::ONE };
     let comb = |x: [E; 3]| at_beta.comb(x[0], x[1], x[2]);
-    let words = blocks_at(table, &betas[..64]);
+    let words = tree.blocks(table, &betas[..64])?;
     clock.part(" the words at beta");
     // Twice the carries: the weight of each of a row's blocks 6 to 25.
     let mut carry = [E::ZERO; 32];
@@ -464,7 +473,10 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
             sums.push(Some(summed));
         }
     }
-    let terms = by_rows.iter().zip(cells).zip(sums).map(|((by, cells), sums)| [sums.unwrap_or_else(|| along_rows(table, by)), cells]).collect();
+    let mut terms = Vec::with_capacity(by_rows.len());
+    for ((by, cells), sum) in by_rows.iter().zip(cells).zip(sums) {
+        terms.push([match sum { Some(s) => s, None => tree.along(table, by)? }, cells]);
+    }
     // With the first variables bound, a term's cells are the other places of each row.
     let weight = |cells: &[Vec<E>]| {
         let mut weight = vec![E::ZERO; 1 << (n - k0)];
@@ -478,3 +490,9 @@ pub fn prove_in(key: &Key, table: &[u8], statement: &[u64; WORDS], told: &mut dy
     clock.part("the weights");
     opening(plan, table, (tree, &key.fixed), terms, weight, wire, &mut clock, order)
 }
+
+
+#[cfg(feature = "vulkan")]
+mod gpu;
+#[cfg(feature = "vulkan")]
+pub use gpu::{prove_gpu, prove_gpu_in};

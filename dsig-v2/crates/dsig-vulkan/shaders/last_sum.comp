@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=128) in;
+#include "include/dispatch.glsl"
+layout(binding=0, std430) readonly buffer Input { uint a[]; };
+layout(binding=1, std430) readonly buffer Weights { uint w[]; };
+layout(binding=2, std430) writeonly buffer Output { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint op, count, width, rows, terms, queries;
+    layout(offset=32) uint groups;
+} pc;
+const uint P=2013265921u;
+uint digit(uint i) { return (a[i/4u]>>(8u*(i%4u)))&255u; }
+uint times(uint x,uint y) {
+    uint h,l,q,r;
+    umulExtended(x,y,h,l);
+    umulExtended(l*0x88000001u,P,q,r);
+    uint d=h-q;
+    return min(d,d+P);
+}
+
+void main() {
+    if (dsigGroupID()>=pc.groups) return;
+    uint i=dsigGlobalX();
+    if (i>=pc.count) return;
+    uint col=i%pc.width, block=i/pc.width;
+    if (pc.op==0u) {
+        // One entry of the next reduction. Each point has rows x width entries.
+        uint start=block*pc.terms*pc.width+col;
+        uint64_t s=0;
+        for(uint j=0u;j<pc.terms;++j) s+=a[start+j*pc.width];
+        dst[i]=uint(s%P);
+    } else if (pc.op==1u || pc.op==2u) {
+        // Values on the cube dotted with eq(powers(x)). Its low and high
+        // factors fit in cache. Reuse each table load for four queries.
+        uint row=block%pc.rows, q=(block/pc.rows)*4u;
+        uint pitch=pc.terms+pc.rows;
+        uint64_t s0=0,s1=0,s2=0,s3=0;
+        for(uint j=0u;j<pc.terms;++j) {
+            uint pos=row*pc.terms+j;
+            uint k=q*pitch+j;
+            if (pc.op==1u) {
+                uint v=digit(pos*64u+col+(col>=27u ? 5u : 0u));
+                s0+=uint64_t(v)*w[k]; s1+=uint64_t(v)*w[k+pitch];
+                s2+=uint64_t(v)*w[k+2u*pitch]; s3+=uint64_t(v)*w[k+3u*pitch];
+            } else {
+                uint v=a[pos*pc.width+col];
+                s0+=times(v,w[k]); s1+=times(v,w[k+pitch]);
+                s2+=times(v,w[k+2u*pitch]); s3+=times(v,w[k+3u*pitch]);
+            }
+        }
+        uint64_t sums[4]=uint64_t[4](s0,s1,s2,s3);
+        for(uint j=0u;j<4u && q+j<pc.queries;++j)
+            dst[((q+j)*pc.rows+row)*pc.width+col]=times(uint(sums[j]%P),w[(q+j)*pitch+pc.terms+row]);
+    } else if (pc.op==3u) {
+        // Sum digits along table rows, one partial per 256 rows.
+        uint64_t s=0;
+        uint start=(block%pc.rows)*pc.terms;
+        uint limb=block/pc.rows;
+        for(uint j=start;j<start+pc.terms;++j)
+            s+=uint64_t(digit(j*pc.width+col))*w[j*6u+limb];
+        dst[i]=uint(s%P);
+    } else {
+        // Every block at beta. The output has six consecutive coordinates.
+        uint64_t sums[6];
+        for (uint k=0u;k<6u;++k) sums[k]=0;
+        for (uint j=0u;j<64u;++j) {
+            uint64_t v=digit(32u*j+i%32u+2048u*(i/32u));
+            for (uint k=0u;k<6u;++k) sums[k]+=v*w[j*6u+k];
+        }
+        for (uint k=0u;k<6u;++k) dst[6u*i+k]=uint(sums[k]%P);
+    }
+}

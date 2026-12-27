@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+#include "include/dispatch.glsl"
+
+// Two halves so that even 54 words x 2^23 entries need no binding over 864 MiB.
+layout(binding=0, std430) buffer Low  { uint lo[]; };
+layout(binding=1, std430) buffer High { uint hi[]; };
+layout(binding=2, std430) buffer Work { uint a[]; };
+layout(binding=3, std430) buffer Factors { uint f[]; };
+layout(push_constant) uniform Params {
+    uint op, count, words, split, x, y, z, extra;
+    uint groups;
+} pc;
+
+const uint P = 2013265921u;
+uint addp(uint x, uint y) { uint d=x+y; return min(d,d-P); }
+uint subp(uint x, uint y) { uint d=x-y; return min(d,d+P); }
+
+// Twiddles carry a factor 2^32. Subtract the multiple of P with
+// identical low word, leaving the exact signed quotient in (-P,P).
+uint times(uint a, uint w) {
+    uint h,l,q,r;
+    umulExtended(a,w,h,l);
+    umulExtended(l*0x88000001u,P,q,r);
+    return subp(h,q);
+}
+uint coeff(uint i) { if (i<pc.split) return lo[i]; return hi[i-pc.split]; }
+void put(uint i, uint v) { if (i<pc.split) lo[i]=v; else hi[i-pc.split]=v; }
+
+void main() {
+    if (dsigGroupID()>=pc.groups) return;
+    uint i=dsigGlobalX();
+    if (i>=pc.count) return;
+    if (pc.op==0u) {
+        // Two runs of 27 variable columns among the 64 digits.
+        uint j=i/54u*64u+(i%54u)+(i%54u>=27u ? 5u : 0u);
+        put(i,(a[j/4u]>>(8u*(j%4u)))&255u);
+    } else if (pc.op==1u) {
+        // Boolean differences, in groups of up to eight coefficients.
+        uint stride=pc.x, n=pc.y;
+        uint base=(i/stride)*stride*n+i%stride;
+        uint v[8];
+        [[unroll]] for (uint j=0u;j<8u;++j) if (j<n) v[j]=coeff(base+j*stride);
+        [[unroll]] for (uint bit=1u;bit<8u;bit*=2u)
+            [[unroll]] for (uint j=1u;j<8u;++j)
+                if (j<n && (j&bit)!=0u) v[j]=subp(v[j],v[j^bit]);
+        [[unroll]] for (uint j=1u;j<8u;++j) if (j<n) put(base+j*stride,v[j]);
+    } else if (pc.op==2u) {
+        // Reduce modulo X^tile - shift^tile to choose this tile.
+        uint v=coeff((i%pc.z)+(pc.x-1u)*pc.z);
+        for (uint j=pc.x-1u;j>0u;--j) v=addp(coeff((i%pc.z)+(j-1u)*pc.z),times(v,pc.y));
+        a[i]=v;
+    } else if (pc.op==3u) {
+        // Factor at depth d, block b, is shift^(tile/2^(d+1)) times
+        // the bit-reversed root of b. f starts with the reversed roots.
+        uint batch=i/(pc.z-1u), k=i%(pc.z-1u)+1u, d=uint(findMSB(k));
+        f[pc.x+batch*pc.z+k]=times(f[k-(1u<<d)],f[pc.y+batch*pc.extra+d]);
+    } else {
+        uint stride=pc.x, block=i/stride, base=i%stride+block*stride*pc.y;
+        uint node=block%pc.z+pc.z;
+        uint factors=pc.extra+(block/pc.z)*(pc.z*pc.y*stride/pc.words);
+        uint v[8];
+        // Constant indices keep all eight values in registers, including
+        // the two- or four-lane remainder of a transform.
+        [[unroll]] for (uint j=0u;j<8u;++j) if (j<pc.y) v[j]=a[base+j*stride];
+        [[unroll]] for (uint h=4u;h>0u;h/=2u) {
+            if (2u*h<=pc.y) {
+                [[unroll]] for (uint j=0u;j<8u;j+=2u*h) {
+                    if (j<pc.y) {
+                        uint w=f[factors+node+j/(2u*h)];
+                        [[unroll]] for (uint s=j;s<j+h;++s) {
+                            uint u=v[s], t=times(v[s+h],w);
+                            v[s]=addp(u,t);
+                            v[s+h]=subp(u,t);
+                        }
+                    }
+                }
+                node*=2u;
+            }
+        }
+        [[unroll]] for (uint j=0u;j<8u;++j) if (j<pc.y) a[base+j*stride]=v[j];
+    }
+}

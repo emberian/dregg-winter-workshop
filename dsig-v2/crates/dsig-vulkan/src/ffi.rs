@@ -123,6 +123,7 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: u32 = 1_000_168_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
@@ -347,6 +348,19 @@ struct VkPhysicalDeviceProperties2 {
     properties: VkPhysicalDeviceProperties,
 }
 const _: () = assert!(size_of::<VkPhysicalDeviceProperties2>() == 840);
+
+#[repr(C)]
+struct VkPhysicalDeviceIDProperties {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    device_uuid: [u8; 16],
+    driver_uuid: [u8; 16],
+    device_luid: [u8; 8],
+    device_node_mask: u32,
+    device_luid_valid: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceIDProperties>() == 64);
 
 #[repr(C)]
 struct VkPhysicalDeviceMaintenance3Properties {
@@ -1378,8 +1392,8 @@ fn loader_candidates() -> Result<(Vec<std::ffi::OsString>, bool), VulkanError> {
 /// Dispatches a job times one by one under `DSIG_VK_PROF` (two timestamps each; [`PROFILE`]).
 const PROF_DISPATCHES: u32 = 1024;
 
-const PIPELINE_CACHE_MAGIC: [u8; 8] = *b"DSIGVKC1";
-const PIPELINE_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 32 + 8 + 32;
+const PIPELINE_CACHE_MAGIC: [u8; 8] = *b"DSIGVKC2";
+const PIPELINE_CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 16 + 16 + 32 + 8 + 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PipelineCacheKey {
@@ -1387,11 +1401,12 @@ struct PipelineCacheKey {
     device_id: u32,
     driver_version: u32,
     uuid: [u8; 16],
+    driver_uuid: [u8; 16],
     spirv_hash: [u8; 32],
 }
 
 impl PipelineCacheKey {
-    fn from_device(info: &DeviceInfo, spirv: &[KernelSpec<'_>]) -> Self {
+    fn from_device(info: &DeviceInfo, driver_uuid: [u8; 16], spirv: &[KernelSpec<'_>]) -> Self {
         let mut raw = Vec::new();
         raw.push(u8::from(info.has_subgroup_size_control_32));
         raw.push(u8::from(info.has_coopmat_int8));
@@ -1412,13 +1427,14 @@ impl PipelineCacheKey {
             device_id: info.device_id,
             driver_version: info.driver_version,
             uuid: info.pipeline_cache_uuid,
+            driver_uuid,
             spirv_hash: dsig_field::keccak::keccak256(&raw),
         }
     }
 
     fn file_name(&self) -> String {
-        let mut uuid_hex = String::with_capacity(32);
-        for b in self.uuid {
+        let mut uuid_hex = String::with_capacity(64);
+        for b in self.uuid.into_iter().chain(self.driver_uuid) {
             use core::fmt::Write as _;
             let _ = write!(&mut uuid_hex, "{b:02x}");
         }
@@ -1428,7 +1444,7 @@ impl PipelineCacheKey {
             let _ = write!(&mut spv_hex, "{b:02x}");
         }
         format!(
-            "pipelines-v1-{:04x}-{:04x}-{:08x}-{uuid_hex}-{spv_hex}.vkcache",
+            "pipelines-v2-{:04x}-{:04x}-{:08x}-{uuid_hex}-{spv_hex}.vkcache",
             self.vendor_id, self.device_id, self.driver_version
         )
     }
@@ -1467,6 +1483,7 @@ fn encode_pipeline_cache_file(key: &PipelineCacheKey, payload: &[u8]) -> Vec<u8>
     out.extend_from_slice(&key.device_id.to_le_bytes());
     out.extend_from_slice(&key.driver_version.to_le_bytes());
     out.extend_from_slice(&key.uuid);
+    out.extend_from_slice(&key.driver_uuid);
     out.extend_from_slice(&key.spirv_hash);
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&payload_hash);
@@ -1485,16 +1502,17 @@ fn decode_pipeline_cache_file<'a>(key: &PipelineCacheKey, raw: &'a [u8]) -> Opti
         || device_id != key.device_id
         || driver_version != key.driver_version
         || raw[20..36] != key.uuid
-        || raw[36..68] != key.spirv_hash
+        || raw[36..52] != key.driver_uuid
+        || raw[52..84] != key.spirv_hash
     {
         return None;
     }
-    let payload_len = u64::from_le_bytes(raw[68..76].try_into().ok()?);
+    let payload_len = u64::from_le_bytes(raw[84..92].try_into().ok()?);
     let payload = &raw[PIPELINE_CACHE_HEADER_LEN..];
     if payload.len() as u64 != payload_len {
         return None;
     }
-    if dsig_field::keccak::keccak256(payload) != raw[76..108] {
+    if dsig_field::keccak::keccak256(payload) != raw[92..124] {
         return None;
     }
     Some(payload)
@@ -1728,6 +1746,8 @@ impl Engine {
         let mut seen = Vec::new();
         let mut required = KernelLimits::default();
         for (i, spec) in spirv.iter().enumerate() {
+            // An omitted pipeline has a reserved index but no device requirements.
+            if spec.words.is_empty() && spec.bindings == 0 { continue; }
             if required.include(spec).is_none() {
                 return Err(VulkanError::NoSuitableDevice(format!("invalid workgroup or subgroup size in kernel {i}")));
             }
@@ -2040,11 +2060,23 @@ impl Engine {
         };
         // Core since Vulkan 1.1; the specification has every device allow 2^30 bytes.
         let mut max_allocation = 1 << 30;
-        if let Some(gp2) = get_props2.filter(|_| props.api_version >= VK_API_VERSION_1_2) {
+        // Core VkPhysicalDeviceIDProperties since 1.1. Keep the driver identity
+        // private to pipeline creation, independent of the public device limits.
+        let mut id = VkPhysicalDeviceIDProperties {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+            _pad0: 0,
+            p_next: null_mut(),
+            device_uuid: [0; 16],
+            driver_uuid: [0; 16],
+            device_luid: [0; 8],
+            device_node_mask: 0,
+            device_luid_valid: 0,
+        };
+        if let Some(gp2) = get_props2 {
             let mut m3 = VkPhysicalDeviceMaintenance3Properties {
                 s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
                 _pad0: 0,
-                p_next: null_mut(),
+                p_next: (&mut id as *mut VkPhysicalDeviceIDProperties).cast(),
                 max_per_set_descriptors: 0,
                 _pad1: 0,
                 max_memory_allocation_size: 0,
@@ -2118,12 +2150,12 @@ impl Engine {
             info,
         };
         // On error `Drop` releases the device objects; the caller still owns instance and library.
-        unsafe { eng.init_objects(qfi, spirv, cache_dir) }?;
+        unsafe { eng.init_objects(qfi, spirv, id.driver_uuid, cache_dir.filter(|_| get_props2.is_some())) }?;
         eng.owns_instance = true;
         Ok(eng)
     }
 
-    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>], cache_dir: Option<&std::path::Path>) -> Result<(), VulkanError> {
+    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>], driver_uuid: [u8; 16], cache_dir: Option<&std::path::Path>) -> Result<(), VulkanError> {
         self.qfi = qfi;
         let d = self.device;
         let fns = &self.fns;
@@ -2148,7 +2180,7 @@ impl Engine {
             check("vkCreateDescriptorSetLayout", unsafe { (fns.create_descriptor_set_layout)(d, &ci, null(), &mut self.dsl[n]) })?;
         }
 
-        let cache_key = PipelineCacheKey::from_device(&self.info, spirv);
+        let cache_key = PipelineCacheKey::from_device(&self.info, driver_uuid, spirv);
         let cache_path = cache_dir.map(|dir| dir.join(cache_key.file_name()));
         let initial_blob = cache_path.as_deref().and_then(|p| read_pipeline_cache_file(p, &cache_key));
 
@@ -2198,8 +2230,7 @@ impl Engine {
         let mut req_sg_infos: Vec<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> = Vec::with_capacity(spirv.len());
         for (idx, spec) in spirv.iter().enumerate() {
             let bindings = spec.bindings;
-            assert!((1..=MAX_BINDINGS).contains(&bindings));
-            if (spec.requires_coopmat_int8 && !self.info.has_coopmat_int8)
+            if bindings == 0 || (spec.requires_coopmat_int8 && !self.info.has_coopmat_int8)
                 || (spec.requires_subgroup_size_32 && !self.info.has_subgroup_size_control_32)
             {
                 self.pipelines.push(Pipeline { module: 0, layout: 0, pipeline: 0, bindings });
@@ -2571,7 +2602,7 @@ impl Engine {
     /// every account it may not take the device past what the open accounts leave. Caches give
     /// back memory first when the device would pass its capacity; a device that still refuses is
     /// [`VulkanError::DeviceFull`].
-    pub(crate) fn acquire_buffer(&self, need: u64, site: &'static core::panic::Location<'static>) -> Result<RawBuffer, VulkanError> {
+    pub(crate) fn acquire_buffer(&self, need: u64, site: &'static core::panic::Location<'static>, exact: bool) -> Result<RawBuffer, VulkanError> {
         let limit = self.info.max_storage_buffer_range as u64;
         if need > limit {
             return Err(VulkanError::TooLarge { bytes: need, limit });
@@ -2595,7 +2626,7 @@ impl Engine {
         };
         // Inside an account only a buffer of exactly the bucket's size is reused, so what the
         // phase is charged follows from its sizes alone, not from what the pool holds.
-        let widest = if account.is_some() { bucket } else { bucket.saturating_mul(2) };
+        let widest = if exact || account.is_some() { bucket } else { bucket.saturating_mul(2) };
         let mut pool = self.pool.borrow_mut();
         let mut best_idx: Option<usize> = None;
         for (i, b) in pool.free.iter().enumerate() {
@@ -2666,7 +2697,7 @@ impl Engine {
     }
 
     /// Zero and free idle pool buffers, oldest first, until `bytes` are freed or the pool is empty.
-    fn evict_pool(&self, bytes: u64) {
+    pub(crate) fn evict_pool(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -3508,6 +3539,7 @@ mod tests {
             vendor_id: 0x1002,
             device_id: 0x73df,
             driver_version: 0x0600_0001,
+            driver_uuid: [0x33; 16],
             uuid: [0x11; 16],
             spirv_hash: [0x22; 32],
         };
@@ -3516,7 +3548,7 @@ mod tests {
         assert_eq!(decode_pipeline_cache_file(&key, &encoded), Some(payload.as_slice()));
 
         // Every byte in the header or payload is authenticated.
-        for pos in [0usize, 8, 12, 16, 20, 36, 68, 76, encoded.len() - 1] {
+        for pos in [0usize, 8, 12, 16, 20, 36, 52, 84, 92, encoded.len() - 1] {
             let mut bad = encoded.clone();
             bad[pos] ^= 1;
             assert!(decode_pipeline_cache_file(&key, &bad).is_none(), "flipped byte {pos} must be rejected");
@@ -3529,6 +3561,10 @@ mod tests {
 
         // A changed device/driver/SPIR-V key rejects the old file.
         let mut other = key.clone();
+        other.driver_uuid[0] ^= 1;
+        assert_ne!(key.file_name(), other.file_name());
+        assert!(decode_pipeline_cache_file(&other, &encoded).is_none());
+        let mut other = key.clone();
         other.spirv_hash[0] ^= 1;
         assert!(decode_pipeline_cache_file(&other, &encoded).is_none());
     }
@@ -3539,6 +3575,7 @@ mod tests {
             vendor_id: 0x1002,
             device_id: 0x73df,
             driver_version: 1,
+            driver_uuid: [0x33; 16],
             uuid: [0xab; 16],
             spirv_hash: [0xcd; 32],
         };

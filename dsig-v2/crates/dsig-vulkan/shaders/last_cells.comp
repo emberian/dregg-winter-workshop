@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+#include "include/dispatch.glsl"
+
+// The digits have already been bound at three challenges. The first pass
+// reads their eight weights instead of storing a 1.5 GiB expanded table.
+layout(binding=0, std430) readonly buffer Values { uint t[]; };
+layout(binding=1, std430) readonly buffer Weights { uint w[]; };
+layout(binding=2, std430) writeonly buffer Output { uint outWords[]; };
+layout(push_constant) uniform Params {
+    uint fold, packedInput, pairs, threads, low;
+    layout(offset=32) uint groups;
+} pc;
+
+const uint P=2013265921u;
+const uint R=268435454u;
+struct E { uint x[6]; };
+
+uint addp(uint a,uint b) { uint v=a+b; return min(v,v-P); }
+uint subp(uint a,uint b) { uint v=a-b; return min(v,v+P); }
+uint reduceProduct(uint64_t s) {
+    uint hi,lo;
+    umulExtended(uint(s)*0x88000001u,P,hi,lo);
+    return subp(uint(s>>32),hi);
+}
+E add(E a,E b) {
+    [[unroll]] for(int i=0;i<6;i++) a.x[i]=addp(a.x[i],b.x[i]);
+    return a;
+}
+E sub(E a,E b) {
+    [[unroll]] for(int i=0;i<6;i++) a.x[i]=subp(a.x[i],b.x[i]);
+    return a;
+}
+E minusBase(E a,uint b) { a.x[0]=subp(a.x[0],b); return a; }
+E five(E a) { E b=add(a,a); return add(add(b,b),a); }
+
+// E = Fp[X]/(X^6-31). Add two products before Montgomery reduction:
+// 2(P-1)^2 < P*2^32. Exactly one operand carries R for plain output.
+E times(E a,E b) {
+    uint v[11];
+    [[unroll]] for(int j=0;j<6;j++) v[5+j]=b.x[j];
+    [[unroll]] for(int j=1;j<6;j++) v[j-1]=reduceProduct(uint64_t(b.x[j])*268435390u);
+    E c;
+    [[unroll]] for(int i=0;i<6;i++) {
+        uint s=0u;
+        [[unroll]] for(int j=0;j<6;j+=2)
+            s=addp(s,reduceProduct(uint64_t(a.x[j])*v[5+i-j]+uint64_t(a.x[j+1])*v[4+i-j]));
+        c.x[i]=s;
+    }
+    return c;
+}
+E weight(uint at) {
+    E v;
+    [[unroll]] for(uint c=0u;c<6u;c++) v.x[c]=w[6u*at+c];
+    return v;
+}
+E value(uint at) {
+    E v;
+    if (pc.packedInput==0u) {
+        [[unroll]] for(uint c=0u;c<6u;c++) v.x[c]=t[6u*at+c];
+    } else {
+        uint a=t[at*2u],b=t[at*2u+1u];
+        [[unroll]] for(uint c=0u;c<6u;c++) {
+            uint64_t s=0;
+            [[unroll]] for(uint j=0u;j<8u;j++)
+                s+=uint64_t(((j<4u?a:b)>>(8u*(j%4u)))&255u)*w[6u*j+c];
+            v.x[c]=uint(s%P);
+        }
+    }
+    return v;
+}
+void storeE(uint at,E v) {
+    [[unroll]] for(uint j=0u;j<6u;j++) outWords[6u*at+j]=v.x[j];
+}
+
+void main() {
+    if (dsigGroupID()>=pc.groups) return;
+    uint i=dsigGlobalX();
+    if (i>=pc.threads) return;
+    if (pc.fold!=0u) {
+        E u=value(2u*i), v=value(2u*i+1u);
+        storeE(i,add(u,times(sub(v,u),weight(8u))));
+        return;
+    }
+    E s[5];
+    [[unroll]] for(int k=0;k<5;k++)
+        [[unroll]] for(int j=0;j<6;j++) s[k].x[j]=0u;
+    for(uint at=i;at<pc.pairs;at+=pc.threads) {
+        E u=value(2u*at), v=value(2u*at+1u), diff=sub(v,u);
+        E y=minusBase(u,2u*R), y2=times(y,y), twice=add(y2,y2);
+        E a=five(sub(times(y2,y2),add(twice,y2)));
+        a.x[0]=addp(a.x[0],4u*R);
+        E e=times(weight(8u+at%pc.low),weight(8u+pc.low+at/pc.low));
+        // The five nonconstant coefficients of e*Z(u+X*(v-u)), as in lanes::lines.
+        e=times(e,diff); s[0]=add(s[0],times(e,a));
+        e=times(e,diff); s[1]=add(s[1],times(times(e,y),minusBase(twice,3u*R)));
+        e=times(e,diff); s[2]=add(s[2],times(e,minusBase(twice,R)));
+        e=times(e,diff); s[3]=add(s[3],times(e,y));
+        e=times(e,diff); s[4]=add(s[4],e);
+    }
+    [[unroll]] for(uint j=0u;j<5u;j++) storeE(i*5u+j,j>0u && j<4u ? five(s[j]) : s[j]);
+}

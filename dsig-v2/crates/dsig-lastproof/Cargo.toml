@@ -8,7 +8,11 @@ description = "The prover of the last proof before Solana: circuits of GF(2^192)
 [workspace]
 resolver = "2"
 
+[features]
+vulkan = ["dep:dsig-vulkan"]
+
 [dependencies]
+dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 dsig-field = { path = "../dsig-field" }
 rayon = "1"
 sha2 = "0.10"

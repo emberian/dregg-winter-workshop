@@ -3,6 +3,7 @@
 //!
 //! * `last-proof-wired prove PLAN DIR`: from `DIR/lastproof.rows` and `DIR/streams.bin`, the statement and the proof, to `DIR/lastproof.statement`
 //!   and `DIR/lastproof.proof`; says how long each part took.
+//! * `last-proof-wired prove-gpu PLAN DIR` (feature `vulkan`): the same proof, with device time and traffic reported separately.
 //! * `last-proof-wired fill DIR`: only the circuit's run on the streams, or what is wrong with it; and how many cells of the table it fills
 //!   do not satisfy the hashing's equations, and how many of the lanes' columns are not the lanes' bits.
 //! * `last-proof-wired sample K USED DIR [hashed | lanes]`: the circuit the tests and timings prove, with `USED` gates of `2^K` rows, as those two files; `hashed`, the one
@@ -59,9 +60,18 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         return if wrong == 0 && columns.unwrap_or(0) == 0 { Ok(()) } else { Err("the table is not the hashing's".into()) };
     }
-    let ["prove", plan, dir] = args else {
-        return Err("usage: last-proof-wired prove PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
+    let [mode @ ("prove" | "prove-gpu"), plan, dir] = args else {
+        return Err("usage: last-proof-wired prove|prove-gpu PLAN DIR | fill DIR | sample K USED DIR [hashed | lanes]".into());
     };
+    #[cfg(feature = "vulkan")]
+    let device = if *mode == "prove-gpu" {
+        let t = Instant::now();
+        let dev = dsig_vulkan::Device::open_lastproof().map_err(|e| e.to_string())?;
+        println!("{} open {:.3} ms", dev.info().name, t.elapsed().as_secs_f64() * 1000.0);
+        Some(dev)
+    } else { None };
+    #[cfg(not(feature = "vulkan"))]
+    if *mode == "prove-gpu" { return Err("prove-gpu needs the vulkan feature".into()); }
     let dir = Path::new(dir);
     let plan = String::from_utf8(read(Path::new(plan))?).ok().and_then(|t| Plan::read(&t)).ok_or("not a plan")?;
     let start = Instant::now();
@@ -72,7 +82,20 @@ fn run(args: &[&str]) -> Result<(), String> {
     let start = Instant::now();
     let (table, statement) = key.circuit.fill(&streams)?;
     part("the rows' values and the table", start.elapsed().as_secs_f64());
-    let proof = prove_in(&key, &table, &statement, &mut |name, seconds| part(name, seconds), &|drawn| drawn.sort());
+    let cpu = || prove_in(&key, &table, &statement, &mut |name, seconds| part(name, seconds), &|drawn| drawn.sort());
+    #[cfg(not(feature = "vulkan"))]
+    let proof = cpu();
+    #[cfg(feature = "vulkan")]
+    let proof = if let Some(dev) = &device {
+        let t = Instant::now();
+        let proof = dsig_lastproof::wired::prove_gpu_in(dev, &key, &table, &statement, &mut |name, seconds| part(name, seconds))
+            .map_err(|e| e.to_string())?;
+        let elapsed = t.elapsed();
+        let stats = dev.transfer_stats();
+        println!("prove_gpu {elapsed:.6?}, peak {} B device buffers, upload {} B, download {} B in {} jobs",
+            dev.meter().vram_peak, stats.upload_bytes, stats.download_bytes, stats.jobs);
+        proof
+    } else { cpu() };
     println!(
         "{:8.3} s  in all, {} threads; {} B of proof for {} gates and {} rows that hash of 2^{}",
         start.elapsed().as_secs_f64(),

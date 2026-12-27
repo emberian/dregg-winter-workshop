@@ -22,10 +22,11 @@ use super::*;
 const FIRST: u8 = 0;
 const CLOSE: u8 = 2;
 
-/// Who makes last proofs of one circuit, and the program on L1 that checks them. It takes as much memory as the circuit's table times its code: 33 GB for `2^17` rows.
+/// Who makes last proofs of one circuit, and the program on L1 that checks them. The circuit key is shared by the CPU and Vulkan paths.
 pub struct LastProver {
     key: wired::Key,
     program: Address,
+    gpu: bool,
     /// Bytes of that program's state account.
     state: usize,
 }
@@ -43,10 +44,22 @@ pub struct LastProof {
 impl LastProver {
     /// Of the plan and the rows in the files Lean writes them to (`wired-<k>.plan`, `lastproof.rows`), for the program at `program`.
     pub fn new(plan: &str, rows: &[u8], program: Address) -> Result<Self, String> {
+        Self::with_gpu(plan, rows, program, false)
+    }
+
+    /// Use the prover role's configured device selection, including the CLI override.
+    pub fn for_role(plan: &str, rows: &[u8], program: Address, role: &crate::config::RoleConfig) -> Result<Self, String> {
+        Self::with_gpu(plan, rows, program, role.gpu)
+    }
+
+    pub fn with_gpu(plan: &str, rows: &[u8], program: Address, gpu: bool) -> Result<Self, String> {
+        if gpu && !cfg!(feature = "vulkan") {
+            return Err("GPU last proofs need the vulkan feature".into());
+        }
         let circuit = Circuit::read(rows)?;
         // The third line says in how many calls the check is made, and what its state takes.
         let state = plan.lines().nth(2).and_then(|l| l.split(' ').nth(3)?.parse().ok()).ok_or("a plan whose check is in one call and not in several")?;
-        Ok(LastProver { key: wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?, program, state })
+        Ok(LastProver { key: wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?, program, state, gpu })
     }
 
     /// The commitment to the circuit, which the program is written for.
@@ -57,7 +70,27 @@ impl LastProver {
     /// Prove that the circuit's rows hold on `streams`, which has a batch's statement.
     pub fn prove(&self, streams: &[Vec<u64>]) -> Result<LastProof, String> {
         let (table, statement) = self.key.circuit.fill(streams)?;
-        let bytes = [wired::statement_bytes(&statement), wired::prove(&self.key, &table, &statement)].concat();
+        let proof = if self.gpu {
+            #[cfg(feature = "vulkan")]
+            {
+                // A Vulkan device belongs to one thread. Keep the reusable key
+                // independent of it, just as for the other prover workers.
+                use dsig_slab::gpu::Device;
+                thread_local!(static DEVICE: std::cell::OnceCell<Device> = const { std::cell::OnceCell::new() });
+                DEVICE.with(|cell| {
+                    if cell.get().is_none() {
+                        let dev = Device::open_lastproof().map_err(|e| format!("opening last-proof GPU: {e}"))?;
+                        cell.set(dev).map_err(|_| "last-proof GPU already initialized".to_string())?;
+                    }
+                    wired::prove_gpu(cell.get().unwrap(), &self.key, &table, &statement).map_err(|e| format!("GPU last proof: {e}"))
+                })?
+            }
+            #[cfg(not(feature = "vulkan"))]
+            return Err("GPU last proofs need the vulkan feature".into());
+        } else {
+            wired::prove(&self.key, &table, &statement)
+        };
+        let bytes = [wired::statement_bytes(&statement), proof].concat();
         Ok(LastProof { program: self.program, circuit: self.key.name, state: self.state, bytes })
     }
 }
