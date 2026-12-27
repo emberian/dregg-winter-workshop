@@ -121,7 +121,7 @@ impl SbpfCfgVerifyingKey {
 
 // Consume the planner's validated image once, before the hiding prover
 // can replay fill. Every replay reads the same immutable witness tape.
-fn check_memory(ops: &[u8], cells: &BTreeSet<u64>, mut image: Image) -> Result<()> {
+pub(super) fn check_memory(ops: &[u8], cells: &BTreeSet<u64>, mut image: Image) -> Result<()> {
     for op in ops.chunks_exact(24) {
         let [addr, old, new] =
             std::array::from_fn(|i| u64::from_le_bytes(op[8 * i..8 * i + 8].try_into().unwrap()));

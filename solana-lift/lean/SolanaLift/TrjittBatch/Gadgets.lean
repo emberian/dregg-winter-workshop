@@ -19,6 +19,12 @@ def ones : UInt64 := 0xffffffffffffffff
 
 structure Builder where
   ws : Array UInt64
+  -- Templates emit constraints even when dummy operands would trap.
+  template : Bool := false
+  roPorts : Ports := #[]
+  stackPorts : Ports := #[]
+  heapPorts : Ports := #[]
+  cursor : Nat := 2
   rows : List SlabAndRow := []
   muls : List SlabMul64Row := []
   constants : Std.HashMap UInt64 Nat := Std.HashMap.ofList [(0,20),(1,0)]
@@ -196,7 +202,7 @@ def shmul64 (a b : Nat) : M Nat := do
 def div64 (n d : Nat) : M Pair := do
   let a ← val n
   let b ← val d
-  if b == 0 then throw "division by zero"
+  if b == 0 && !(← get).template then throw "division by zero"
   let q ← wire (a / b)
   let r ← wire (a % b)
   let (lo, hi) ← mul64 q d
@@ -210,9 +216,9 @@ sign-extended in `n, d` when `small`), trapping on `d = 0` or `INT_MIN / -1`. -/
 def sdiv64 (small : Bool) (n d : Nat) : M Pair := do
   let a ← val n
   let b ← val d
-  if b == 0 then throw "signed division by zero"
+  if b == 0 && !(← get).template then throw "signed division by zero"
   let minVal : UInt64 := if small then 0xffffffff80000000 else 0x8000000000000000
-  if a == minVal && b == ones then throw "signed division overflow"
+  if a == minVal && b == ones && !(← get).template then throw "signed division overflow"
   let mx ← linear (.shift n (.sar 63))
   let my ← linear (.shift d (.sar 63))
   let ax ← sub (← linear ((SlabLin.word n).xor (.word mx))) mx

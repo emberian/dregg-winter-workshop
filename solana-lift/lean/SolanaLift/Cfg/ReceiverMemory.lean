@@ -82,7 +82,9 @@ window, even if another part of that word is writable. -/
 def cellOK (accounts : Array Codec.Account) (op : UInt64 × UInt64 × UInt64) : Prop :=
   let k := op.1.toNat
   k % 8 = 0 ∧
-    ((0x200000000 ≤ k ∧ k < 0x200000000 + Svm.stackMax) ∨
+    ((0x200000000 ≤ k ∧ -- Private saved frames follow the guest stack. Byte permissions still stop
+      -- at stackMax. Only the compiler's call/return ports address this area.
+      k < 0x200000000 + Svm.stackMax + 64 * 64) ∨
      (0x300000000 ≤ k ∧ k < 0x300000000 + Svm.heapMax) ∨
      (k ∈ imageKeys accounts ∧
        ∀ j < 8, u64ByteLE op.2.1 j ≠ u64ByteLE op.2.2 j →

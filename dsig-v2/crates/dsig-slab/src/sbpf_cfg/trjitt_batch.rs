@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One slab commitment and one chronological Twist memory for any mixture
-//! of registered public path specializations. The registration is supplied
-//! independently to verification. Never take a registration from a proof.
-//! Each specialized circuit spans an entire invocation. Its only receive
-//! is its indexed public root and its only send is the terminal port.
-//! A syscall is conditional on the published tape. Its handler, transaction
-//! context and the account join must be checked by the receiving runtime.
+//! SIMD by (deployed program, region), one Twist tape for the batch.
+//! The public route is advice. It chooses which *deployed* constraints to
+//! instantiate. Every edge, permission and enabled effect is wired below.
+//! Handlers must still be checked against the caller's own transaction.
 mod input;
+pub use super::execwit::{
+    AccountChange, AccountState, ExecwitBlock, ExecwitTx, PostedInstruction, capture_checksum,
+};
 use super::*;
 use crate::cfg_slab::{Book, Table, Tables, backend};
 use crate::twist::mem_port::{MemAccess, MemPortCo, PageMap, digits_vars};
 use crate::{Bits, IntMulCo, MulShape, RaggedRegionSpec, RaggedSimdWordAndCo, Wiring};
 use dsig_binfield::{BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
-pub use input::ExecwitTx;
+pub use input::Post;
 use std::sync::Arc;
 
 /// Default hiding batch mode (Everyday80 zero-knowledge slab profile).
@@ -23,32 +23,32 @@ pub const MODE_BATCH_TRANSPARENT: SbpfCfgMode = SbpfCfgMode::Transparent(BinTarg
 
 const MODE_BATCH: SbpfCfgMode = MODE_BATCH_HIDING;
 
-/// Exact public path specialization produced by solana-trjitt-batch.
-/// The caller authenticates this separately from the batch.
+/// Only constructed by running the local compiler on the deployment.
 #[derive(Clone)]
-pub struct Registration(Arc<Registered>);
-
-struct Registered {
-    vk: SbpfCfgVerifyingKey,
-    id: [u8; 32],
-    addresses: Vec<u64>,
-    ranges: Vec<[u64; 4]>,
-    windows: Vec<std::ops::Range<usize>>,
-    slots: Vec<u64>,
-    calls: Vec<CallRecord>,
-}
+pub struct Registration(Arc<SbpfCfgVerifyingKey>);
 
 #[derive(Clone)]
 pub struct InvocationWitness {
     key: Registration,
     public: SbpfStatement,
-    lane: Vec<u64>,
+    lanes: Vec<Vec<u64>>,
+    route: Vec<Visit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub region: usize,
+    // None means disabled. A live memory port publishes (timestamp, address).
+    pub ram: Vec<Option<[u64; 2]>>,
+    pub ro: Vec<Option<u64>>,
+    pub accesses: Vec<Option<[u64; 3]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchStatement {
     pub registrations: Vec<[u8; 32]>,
     pub invocations: Vec<SbpfStatement>,
+    pub routes: Vec<Vec<Visit>>,
 }
 
 #[derive(Debug)]
@@ -61,151 +61,110 @@ fn diagnostic(e: SbpfCfgError) -> String {
     format!("trjitt batch: {e:?}")
 }
 
-// The standard W1 codec expresses a guard as consecutive 1/2/4/8-byte
-// pieces. Try a single translation for the whole run. Two independently
-// legal guards can abut different mappings, so retain their original
-// pieces for a miss. No individual access can be split across mappings.
-fn windows(rows: &[[u64; 4]]) -> Result<Vec<std::ops::Range<usize>>> {
-    let mut groups = Vec::new();
-    let mut start = 0;
-    let mut end = 0;
-    for (i, &[on, addr, n, wr]) in rows.iter().enumerate() {
-        if on != 1 || wr > 1 || !matches!(n, 1 | 2 | 4 | 8) {
-            return Err(SbpfCfgError::Memory);
-        }
-        if i > 0 && (end != addr || wr != rows[start][3]) {
-            groups.push(start..i);
-            start = i;
-        }
-        end = addr.checked_add(n).ok_or(SbpfCfgError::Memory)?;
-    }
-    if start < rows.len() {
-        groups.push(start..rows.len());
-    }
-    Ok(groups)
-}
-
-fn allowed(io: &SbpfStatement, rows: &[[u64; 4]]) -> bool {
-    let [_, va, _, wr] = rows[0];
-    let [_, last, n, _] = rows[rows.len() - 1];
-    io.allows(va, last + n - va, wr == 1)
-        || (rows.len() > 1
-            && rows
-                .iter()
-                .all(|&[_, a, len, _]| io.allows(a, len, wr == 1)))
-}
-
 impl Registration {
     pub fn digest(&self) -> [u8; 32] {
-        self.0.id
+        self.0.vk_digest()
     }
 
-    /// Read a trusted compiler output once. Only public projections are
-    /// retained here, never intermediate register or RAM payloads.
-    pub fn from_compiler(bytes: &[u8]) -> std::result::Result<Self, String> {
-        Self::register(bytes).map_err(diagnostic)
-    }
-
-    fn register(bytes: &[u8]) -> Result<Self> {
-        let mut c = Cursor(bytes);
-        if c.take(8) != Some(b"SBPCFGW1".as_slice()) {
-            return Err(SbpfCfgError::Witness);
-        }
-        let vk = SbpfCfgVerifyingKey::register(c.blob().ok_or(SbpfCfgError::Key)?)?;
-        let w = Witness::decode(&vk, bytes).ok_or(SbpfCfgError::Witness)?;
-        let [r] = vk.regions.as_slice() else {
-            return Err(SbpfCfgError::Key);
-        };
-        if w.steps != 1
-            || r.pc != vk.entry
-            || r.kind != 0
-            || r.text.is_empty()
-            || !r.ro.is_empty()
-            || !r.ram[0].is_empty()
-            || !r.ram[1].is_empty()
-            || !r.ram[3].is_empty()
-            || r.ram[2].len() != w.ops.len() / 24
-            || r.calls.len() != w.public.calls.len()
-        {
-            return Err(SbpfCfgError::Key);
-        }
-        let lane = words(w.groups[0]).collect::<Vec<_>>();
-        let addresses = words(w.ops).step_by(3).collect::<Vec<_>>();
-        let slots = r.text.iter().map(|p| lane[p[1]]).collect::<Vec<_>>();
-        let ranges = r
-            .accesses
-            .iter()
-            .map(|p| p.map(|j| lane[j]))
-            .collect::<Vec<_>>();
-        let mut binding = b"TRJPATH1".to_vec();
-        binding.extend(vk.vk_digest());
-        for xs in [&addresses, &slots] {
-            number(&mut binding, xs.len());
-            binding.extend(xs.iter().flat_map(|v| v.to_le_bytes()));
-        }
-        number(&mut binding, ranges.len());
-        binding.extend(ranges.iter().flatten().flat_map(|v| v.to_le_bytes()));
-        binding.extend(w.public.tape_digest());
-        Ok(Self(Arc::new(Registered {
-            vk,
-            id: digest(&binding),
-            addresses,
-            windows: windows(&ranges)?,
-            ranges,
-            slots,
-            calls: w.public.calls,
-        })))
+    pub fn region_count(&self) -> usize {
+        self.0.region_count()
     }
 
     pub fn witness(&self, bytes: &[u8]) -> std::result::Result<InvocationWitness, String> {
-        let w = Witness::decode(&self.0.vk, bytes).ok_or("invalid registered witness")?;
-        let r = &self.0.vk.regions[0];
-        if w.steps != 1 || w.ops.len() / 24 != self.0.addresses.len() {
-            return Err("expected one complete lane".into());
-        }
-        let lane = words(w.groups[0]).collect::<Vec<_>>();
-        if !r.circuit.word_system().eval_check(&lane)
-            || !r
-                .circuit
-                .word_and_mul_rows()
-                .unwrap()
-                .iter()
-                .all(|&[a, b, l, h]| {
-                    u128::from(lane[a]) * u128::from(lane[b])
-                        == u128::from(lane[l]) | (u128::from(lane[h]) << 64)
-                })
-        {
-            return Err("unsatisfied registered equations".into());
-        }
-        let mut cells = w.public.image().map_err(diagnostic)?;
-        for ((p, op), &addr) in r.ram[2]
-            .iter()
-            .zip(w.ops.chunks_exact(24))
-            .zip(&self.0.addresses)
-        {
-            let pair = cells.get_mut(&addr).ok_or("unmapped aligned cell")?;
-            if words(op).ne([addr, lane[p[3]], lane[p[4]]]) || pair[0] != lane[p[3]] {
-                return Err("RAM tape mismatch".into());
+        let w = Witness::decode(&self.0, bytes).ok_or("witness does not match deployment")?;
+        let mut ordered = vec![None; w.steps];
+        for (id, (r, group)) in self.0.regions.iter().zip(w.groups).enumerate() {
+            for row in group.chunks_exact(8 * r.circuit.num_words()) {
+                let lane = words(row).collect::<Vec<_>>();
+                let step = usize::try_from(lane[r.entry[STEP]]).map_err(|_| "step overflow")?;
+                let slot = ordered.get_mut(step).ok_or("invalid visit")?;
+                if slot.is_some()
+                    || !r.circuit.word_system().eval_check(&lane)
+                    || !r
+                        .circuit
+                        .word_and_mul_rows()
+                        .unwrap()
+                        .iter()
+                        .all(|&[a, b, l, h]| {
+                            u128::from(lane[a]) * u128::from(lane[b])
+                                == u128::from(lane[l]) | (u128::from(lane[h]) << 64)
+                        })
+                {
+                    return Err("duplicate visit or unsatisfied deployed region".into());
+                }
+                let visit = Visit {
+                    region: id,
+                    ram: r
+                        .ram
+                        .iter()
+                        .flatten()
+                        .map(|p| (lane[p[0]] != 0).then(|| [lane[p[1]], lane[p[2]]]))
+                        .collect(),
+                    ro: r
+                        .ro
+                        .iter()
+                        .map(|p| (lane[p[0]] != 0).then(|| lane[p[1]]))
+                        .collect(),
+                    accesses: r
+                        .accesses
+                        .iter()
+                        .map(|p| (lane[p[0]] != 0).then(|| [lane[p[1]], lane[p[2]], lane[p[3]]]))
+                        .collect(),
+                };
+                *slot = Some((visit, lane));
             }
-            pair[0] = lane[p[4]];
         }
-        if cells.values().any(|v| v[0] != v[1]) {
-            return Err("wrong final memory".into());
+        let (route, lanes): (Vec<_>, Vec<_>) = ordered
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or("missing step")?
+            .into_iter()
+            .unzip();
+        let mut mem = w.ops.chunks_exact(24);
+        let mut state = self.0.initial(&w.public);
+        for (visit, lane) in route.iter().zip(&lanes) {
+            let r = &self.0.regions[visit.region];
+            if r.entry.map(|j| lane[j]) != state {
+                return Err("broken continuation".into());
+            }
+            state = r.next.map(|j| lane[j]);
+            let mut ports = r
+                .ram
+                .iter()
+                .flatten()
+                .filter(|p| lane[p[0]] != 0)
+                .collect::<Vec<_>>();
+            ports.sort_by_key(|p| lane[p[1]]);
+            for p in ports {
+                if words(mem.next().ok_or("short tape")?).ne([lane[p[2]], lane[p[3]], lane[p[4]]]) {
+                    return Err("memory tape mismatch".into());
+                }
+            }
         }
+        if mem.next().is_some() {
+            return Err("trailing memory tape".into());
+        }
+        super::proof::check_memory(
+            w.ops,
+            &words(w.ops).step_by(3).collect(),
+            w.public.image().map_err(diagnostic)?,
+        )
+        .map_err(diagnostic)?;
         Ok(InvocationWitness {
             key: self.clone(),
             public: w.public,
-            lane,
+            lanes,
+            route,
         })
     }
 }
 
 impl InvocationWitness {
-    pub fn registration(&self) -> Registration {
-        self.key.clone()
-    }
     pub fn statement(&self) -> &SbpfStatement {
         &self.public
+    }
+    fn registration(&self) -> Registration {
+        self.key.clone()
     }
 }
 
@@ -213,10 +172,18 @@ struct Plan<'a> {
     book: Book<'a>,
     #[cfg(feature = "test-tamper")]
     digit: Option<usize>,
-    starts: Vec<usize>,
-    // Logical copy constraints from live lane payloads to the Twist host.
+    starts: Vec<Vec<usize>>,
     copies: Vec<(usize, usize)>,
     constants: Vec<(usize, u64)>,
+}
+
+// Repeated indices (constant wires, the enable and unchanged registers)
+// must agree. Emit each fixed word once.
+fn pin(fixed: &mut BTreeMap<usize, u64>, at: usize, value: u64) -> Result<()> {
+    if fixed.insert(at, value).is_some_and(|v| v != value) {
+        return Err(SbpfCfgError::Transition);
+    }
+    Ok(())
 }
 
 impl<'a> Plan<'a> {
@@ -224,7 +191,8 @@ impl<'a> Plan<'a> {
         let n = keys.len();
         if n == 0
             || n > MAX / 32
-            || n != s.invocations.len()
+            || s.invocations.len() != n
+            || s.routes.len() != n
             || keys
                 .iter()
                 .map(Registration::digest)
@@ -233,74 +201,191 @@ impl<'a> Plan<'a> {
             return Err(SbpfCfgError::Key);
         }
         let mut tables = Tables::default();
-        let mut by_key = BTreeMap::<[u8; 32], Vec<usize>>::new();
-        let mut count = 0usize;
-        for (i, k) in keys.iter().enumerate() {
-            by_key.entry(k.digest()).or_default().push(i);
-            count = count
-                .checked_add(k.0.addresses.len())
-                .filter(|&x| x <= MAX / 8)
-                .ok_or(SbpfCfgError::Capacity)?;
+        let mut groups = BTreeMap::new();
+        let mut total = 0usize;
+        for (i, (k, route)) in keys.iter().zip(&s.routes).enumerate() {
+            if route.is_empty() {
+                return Err(SbpfCfgError::Transition);
+            }
+            for (j, v) in route.iter().enumerate() {
+                let r = k.0.regions.get(v.region).ok_or(SbpfCfgError::Key)?;
+                let width = r.circuit.num_words().next_power_of_two();
+                total = total
+                    .checked_add(width)
+                    .filter(|&m| m <= MAX)
+                    .ok_or(SbpfCfgError::Capacity)?;
+                groups
+                    .entry((k.digest(), v.region))
+                    .or_insert_with(Vec::new)
+                    .push((i, j));
+            }
         }
         let mut regions = Vec::new();
-        let mut groups = Vec::new();
-        let mut total = 0usize;
-        for indices in by_key.values() {
-            let c = &keys[indices[0]].0.vk.regions[0].circuit;
+        let mut packs = Vec::new();
+        for ((_, id), indices) in groups {
+            let c = &keys[indices[0].0].0.regions[id].circuit;
             let lanes = indices.len().next_power_of_two();
             let stride = c.num_words().next_power_of_two();
-            total = total
-                .checked_add(lanes.checked_mul(stride).ok_or(SbpfCfgError::Capacity)?)
-                .filter(|&x| x <= MAX)
-                .ok_or(SbpfCfgError::Capacity)?;
             let t = Table::new(&mut tables, lanes, stride);
             let mask = (!c.word_and_mul_rows().unwrap().is_empty())
                 .then(|| tables.add(MulShape::WORD.mask_segment_vars()));
             regions.push(RaggedRegionSpec::new(t.id, t.lanes, c.word_system()));
-            groups.push((indices, t, stride, mask));
+            packs.push((indices, t, stride, mask, c));
         }
-        // At most one final probe per actual access. Unaddressed bytes are
-        // compared directly by the receiver. Compress (ordinal, VA) into a
-        // dense index in receiver order, so stack gaps never cost pages.
         let mut init = Vec::new();
         let mut cycles = Vec::new();
         let mut probes = Vec::new();
-        let mut statement = b"TRJSTMT1".to_vec();
+        let mut fixed = Vec::new();
+        let mut statement = b"TRJSTMT2".to_vec();
         number(&mut statement, n);
-        for (i, (k, io)) in keys.iter().zip(&s.invocations).enumerate() {
-            let k = &k.0;
+        for (i, (key, io)) in keys.iter().zip(&s.invocations).enumerate() {
+            let vk = &key.0;
             if io.accounts.is_empty()
                 || io.accounts.len() > 130
-                || io.calls != k.calls
                 || io.heap_size > 262144
+                || io
+                    .calls
+                    .iter()
+                    .any(|c| !c.reads.is_empty() || !c.writes.is_empty())
             {
                 return Err(SbpfCfgError::Io);
             }
             let image = io.image()?;
-            for window in &k.windows {
-                if !allowed(io, &k.ranges[window.clone()]) {
-                    return Err(SbpfCfgError::Memory);
-                }
-            }
             let mut dense = BTreeMap::new();
-            for (j, &a) in k.addresses.iter().enumerate() {
-                let &[before, after] = image.get(&a).ok_or(SbpfCfgError::Memory)?;
-                let slot = *dense.entry(a).or_insert_with(|| {
-                    let word = (init.len() as u64) * 8;
-                    init.push(before);
-                    probes.push((word, after));
-                    word
-                });
-                cycles.push((slot, i, j));
+            let (mut mem, mut call) = (0usize, 0usize);
+            let route = &s.routes[i];
+            number(&mut statement, route.len());
+            for (j, v) in route.iter().enumerate() {
+                let r = &vk.regions[v.region];
+                if r.kind == 2
+                    || r.text.is_empty()
+                    || v.ram.len() != r.ram.iter().map(Vec::len).sum::<usize>()
+                    || v.ro.len() != r.ro.len()
+                    || v.accesses.len() != r.accesses.len()
+                {
+                    return Err(SbpfCfgError::Key);
+                }
+                let mut f = BTreeMap::new();
+                if j == 0 {
+                    for (at, value) in r.entry.into_iter().zip(vk.initial(io)) {
+                        pin(&mut f, at, value)?;
+                    }
+                }
+                let last = j + 1 == route.len();
+                for (at, value) in [
+                    (r.entry[0], 1),
+                    (r.entry[STEP], j as u64),
+                    (r.entry[PC], r.pc),
+                    (r.entry[MODE], 1),
+                    (r.entry[MEM], mem as u64),
+                    (r.entry[CALL], call as u64),
+                    (r.halt, last as u64),
+                    (r.next[0], (!last) as u64),
+                    (r.next[STEP], (j + 1) as u64),
+                ] {
+                    pin(&mut f, at, value)?;
+                }
+                for (off, p) in r.text.iter().enumerate() {
+                    let pc = r.pc as usize + off;
+                    let word = *vk.code.get(pc).ok_or(SbpfCfgError::Key)?;
+                    for (at, value) in p.iter().zip([1, pc as u64, word]) {
+                        pin(&mut f, *at, value)?;
+                    }
+                }
+                for (p, addr) in r.ro.iter().zip(&v.ro) {
+                    pin(&mut f, p[0], addr.is_some() as u64)?;
+                    if let Some(a) = addr {
+                        let off = a
+                            .checked_sub(vk.ro_addr)
+                            .filter(|d| d % 8 == 0)
+                            .ok_or(SbpfCfgError::Memory)?;
+                        let x = *vk.ro.get((off / 8) as usize).ok_or(SbpfCfgError::Memory)?;
+                        pin(&mut f, p[1], *a)?;
+                        pin(&mut f, p[2], x)?;
+                    }
+                }
+                for (p, range) in r.accesses.iter().zip(&v.accesses) {
+                    pin(&mut f, p[0], range.is_some() as u64)?;
+                    if let Some([a, n, wr]) = *range {
+                        if !matches!(n, 1 | 2 | 4 | 8) || wr > 1 || !io.allows(a, n, wr == 1) {
+                            return Err(SbpfCfgError::Memory);
+                        }
+                        for (at, value) in p[1..].iter().zip([a, n, wr]) {
+                            pin(&mut f, *at, value)?;
+                        }
+                    }
+                }
+                let mut active = Vec::new();
+                for (p, op) in r.ram.iter().flatten().zip(&v.ram) {
+                    pin(&mut f, p[0], op.is_some() as u64)?;
+                    if let Some([idx, a]) = *op {
+                        pin(&mut f, p[1], idx)?;
+                        pin(&mut f, p[2], a)?;
+                        active.push((idx, a, p));
+                    }
+                }
+                active.sort_by_key(|o| o.0);
+                for (idx, a, p) in active {
+                    if idx != mem as u64 || a % 8 != 0 {
+                        return Err(SbpfCfgError::Memory);
+                    }
+                    let local = (STACK..STACK + STACK_SIZE + 4096).contains(&a)
+                        || (HEAP..HEAP + io.heap_size).contains(&a);
+                    let [before, after] = if local {
+                        [0, 0]
+                    } else {
+                        *image.get(&a).ok_or(SbpfCfgError::Memory)?
+                    };
+                    let slot = *dense.entry(a).or_insert_with(|| {
+                        let slot = init.len() as u64 * 8;
+                        init.push(before);
+                        if !local {
+                            probes.push((slot, after));
+                        }
+                        slot
+                    });
+                    cycles.push((slot, i, j, p[3], p[4]));
+                    mem += 1;
+                }
+                for p in &r.calls {
+                    let c = io.calls.get(call).ok_or(SbpfCfgError::Io)?;
+                    for (at, value) in p.iter().zip([1, call as u64].into_iter().chain(c.header()))
+                    {
+                        pin(&mut f, *at, value)?;
+                    }
+                    call += 1;
+                }
+                pin(&mut f, r.next[MEM], mem as u64)?;
+                pin(&mut f, r.next[CALL], call as u64)?;
+                if last {
+                    let cu_left = io.budget.checked_sub(io.cu_used).ok_or(SbpfCfgError::Io)?;
+                    for (at, value) in [
+                        (r.exit, io.exit_code),
+                        (r.next[CU], cu_left),
+                        (r.next[DEPTH], 0),
+                    ] {
+                        pin(&mut f, at, value)?;
+                    }
+                }
+                number(&mut statement, v.region);
+                number(&mut statement, f.len());
+                for (&at, &value) in &f {
+                    number(&mut statement, at);
+                    statement.extend(value.to_le_bytes());
+                }
+                fixed.push((i, j, f));
             }
-            if image
-                .iter()
-                .any(|(a, v)| v[0] != v[1] && !dense.contains_key(a))
+            if call != io.calls.len()
+                || image
+                    .iter()
+                    .any(|(a, v)| v[0] != v[1] && !dense.contains_key(a))
             {
-                return Err(SbpfCfgError::Memory);
+                return Err(SbpfCfgError::Io);
             }
-            statement.extend(k.id);
-            number(&mut statement, i);
+        }
+        let count = cycles.len();
+        if count + probes.len() > MAX / 4 {
+            return Err(SbpfCfgError::Capacity);
         }
         let m = cycles.len() + probes.len();
         let ram_seg = (m > 0).then(|| {
@@ -311,12 +396,16 @@ impl<'a> Plan<'a> {
         });
         let (layout, desc) = tables.layout()?;
         let mut wiring = Wiring::default();
-        let mut starts = vec![0; n];
+        let mut starts = s
+            .routes
+            .iter()
+            .map(|r| vec![0; r.len()])
+            .collect::<Vec<_>>();
         let mut mul = Vec::new();
-        for (indices, t, stride, mask) in groups {
+        for (indices, t, stride, mask, c) in packs {
             let start = layout.word_range(t.id).start;
-            for (lane, &i) in indices.iter().enumerate() {
-                starts[i] = start + lane * stride;
+            for (lane, &(i, j)) in indices.iter().enumerate() {
+                starts[i][j] = start + lane * stride;
             }
             let lanes = 1usize << t.lanes;
             if lanes > indices.len() {
@@ -328,7 +417,6 @@ impl<'a> Plan<'a> {
                 );
             }
             if let Some(mask) = mask {
-                let c = &keys[indices[0]].0.vk.regions[0].circuit;
                 let template = c
                     .word_and_mul_rows()
                     .unwrap()
@@ -351,79 +439,37 @@ impl<'a> Plan<'a> {
                 );
             }
         }
+
+        for (i, j, f) in fixed {
+            let start = starts[i][j];
+            for (at, v) in f {
+                wiring.fix_word((start + at) * 64, v, 64);
+            }
+            if j > 0 {
+                let to = &keys[i].0.regions[s.routes[i][j].region];
+                let from = &keys[i].0.regions[s.routes[i][j - 1].region];
+                for (x, y) in from.next.into_iter().zip(to.entry) {
+                    wiring.equal_word_slice(64 * (starts[i][j - 1] + x), 64 * (start + y), 1);
+                }
+            }
+        }
         for (i, (k, io)) in keys.iter().zip(&s.invocations).enumerate() {
-            let reg = &k.0;
-            let vk = &reg.vk;
-            let r = &vk.regions[0];
             let shape = SbpfCfgShape {
-                lanes: vec![1],
-                memory: reg.addresses.len(),
-                cells: BTreeSet::new(),
+                lanes: vec![s.routes[i].len()],
+                memory: 0,
                 accesses: BTreeSet::new(),
+                cells: BTreeSet::new(),
             };
-            part(&mut statement, &io.statement(vk, &shape, mode, &desc));
-            let mut fixed = vec![None; r.circuit.num_words()];
-            let mut conflict = false;
-            let mut pin = |j: usize, x: u64| {
-                if let Some(first) = fixed[j] {
-                    conflict |= x != first;
-                } else {
-                    fixed[j] = Some(x);
-                    wiring.fix_word(64 * (starts[i] + j), x, 64);
-                }
-            };
-            for (j, x) in r.entry.into_iter().zip(vk.initial(io)) {
-                pin(j, x);
-            }
-            for (j, x) in [
-                (r.halt, 1),
-                (r.exit, io.exit_code),
-                (r.next[0], 0),
-                (r.next[STEP], 1),
-                (r.next[MEM], reg.addresses.len() as u64),
-                (r.next[CALL], io.calls.len() as u64),
-                (r.next[CU], io.budget - io.cu_used),
-                (r.next[DEPTH], 0),
-            ] {
-                pin(j, x);
-            }
-            for (p, &pc) in r.text.iter().zip(&reg.slots) {
-                let word = *vk
-                    .code
-                    .get(usize::try_from(pc).map_err(backend)?)
-                    .ok_or(SbpfCfgError::Key)?;
-                for (j, x) in p.iter().copied().zip([1, pc, word]) {
-                    pin(j, x);
-                }
-            }
-            for (p, range) in r.accesses.iter().zip(&reg.ranges) {
-                for (&j, &x) in p.iter().zip(range) {
-                    pin(j, x);
-                }
-            }
-            for (idx, (p, c)) in r.calls.iter().zip(&io.calls).enumerate() {
-                for (&j, x) in p.iter().zip([1, idx as u64].into_iter().chain(c.header())) {
-                    pin(j, x);
-                }
-            }
-            for (idx, (p, &a)) in r.ram[2].iter().zip(&reg.addresses).enumerate() {
-                pin(p[0], 1);
-                pin(p[1], idx as u64);
-                pin(p[2], a);
-            }
-            if conflict {
-                return Err(SbpfCfgError::Transition);
-            }
+            part(&mut statement, &io.statement(&k.0, &shape, mode, &desc));
         }
         let mut constants = Vec::new();
         let mut copies = Vec::new();
         let ram = if let Some((host, digits)) = ram_seg {
             let start = layout.word_range(host).start;
-            for (t, (slot, i, j)) in cycles.into_iter().enumerate() {
-                let p = keys[i].0.vk.regions[0].ram[2][j];
+            for (t, (slot, i, j, rd, wr)) in cycles.into_iter().enumerate() {
                 constants.push((start + t * 4, slot));
-                copies.push((starts[i] + p[3], start + t * 4 + 1));
-                copies.push((starts[i] + p[4], start + t * 4 + 2));
+                copies.push((starts[i][j] + rd, start + t * 4 + 1));
+                copies.push((starts[i][j] + wr, start + t * 4 + 2));
             }
             for (t, (slot, value)) in probes.into_iter().enumerate() {
                 let at = start + 4 * (count + t);
@@ -463,8 +509,8 @@ impl<'a> Plan<'a> {
             #[cfg(feature = "test-tamper")]
             digit: ram_seg.map(|(_, id)| layout.word_range(id).start),
             book: Book {
-                tag: b"dsig-slab/trjitt-batch/v1",
-                magic: b"TRJSLAB1",
+                tag: b"dsig-slab/trjitt-batch/v2",
+                magic: b"TRJSLAB2",
                 layout,
                 rows,
                 mul,
@@ -482,8 +528,10 @@ impl<'a> Plan<'a> {
     fn fill(&self, runs: &[InvocationWitness], rng: &mut XofRng) -> Result<Vec<u64>> {
         let b = &self.book;
         let mut data = vec![0; b.layout.words()];
-        for (&at, w) in self.starts.iter().zip(runs) {
-            data[at..at + w.lane.len()].copy_from_slice(&w.lane);
+        for (starts, w) in self.starts.iter().zip(runs) {
+            for (&at, lane) in starts.iter().zip(&w.lanes) {
+                data[at..at + lane.len()].copy_from_slice(lane);
+            }
         }
         for &(i, v) in &self.constants {
             data[i] = v;
@@ -500,7 +548,7 @@ impl<'a> Plan<'a> {
         if let Some(ram) = &b.ram {
             ram.fill(&b.layout, &mut data).map_err(backend)?;
         }
-        rng.rebind(b"trjitt-batch/prover/v1", &[&b.statement], &[&data]);
+        rng.rebind(b"trjitt-batch/prover/v2", &[&b.statement], &[&data]);
         for m in &b.mul {
             m.fill_mask(&b.layout, &mut data, rng);
         }
@@ -517,6 +565,7 @@ pub fn prove_trjitt_batch_with_mode(
         .map(InvocationWitness::registration)
         .collect::<Vec<_>>();
     let s = BatchStatement {
+        routes: runs.iter().map(|w| w.route.clone()).collect(),
         registrations: keys.iter().map(Registration::digest).collect(),
         invocations: runs.iter().map(|w| w.public.clone()).collect(),
     };
@@ -547,9 +596,7 @@ pub fn verify_trjitt_batch_with_mode(
     if proof.committed_words != plan.book.layout.committed_words() {
         return Err("wrong slab size".into());
     }
-    plan.book
-        .verify(&proof.bytes, mode)
-        .map_err(diagnostic)
+    plan.book.verify(&proof.bytes, mode).map_err(diagnostic)
 }
 
 pub fn prove_trjitt_batch(
@@ -619,8 +666,9 @@ pub fn check_twist_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn sbpf_cfg_memory_calls_guard_cover() {
+    fn sbpf_cfg_memory_calls_static_plan_bounds_and_permissions() {
         let region = |va, writable| MappedRegion {
             va,
             writable,
@@ -637,13 +685,31 @@ mod tests {
             cu_used: 3,
             exit_code: 0,
         };
-        let ranges = [[1, INPUT, 8, 1], [1, INPUT + 8, 8, 1]];
-        assert_eq!(windows(&ranges).unwrap(), vec![0..2]);
-        assert!(allowed(&io, &ranges));
-        assert!(!allowed(&io, &[[1, INPUT + 4, 8, 1]]));
+        assert!(io.allows(INPUT, 8, true));
+        assert!(io.allows(INPUT + 8, 8, true));
+        assert!(!io.allows(INPUT + 4, 8, true));
         io.accounts[1].writable = false;
-        assert!(!allowed(&io, &ranges));
-        assert!(allowed(&io, &[[1, INPUT + 8, 8, 0]]));
-        assert!(windows(&[[1, u64::MAX, 8, 1]]).is_err());
+        assert!(!io.allows(INPUT + 8, 8, true));
+        assert!(io.allows(INPUT + 8, 8, false));
+
+        // Empty key set and mismatched statement vectors must be rejected cleanly.
+        let empty = BatchStatement {
+            registrations: vec![],
+            invocations: vec![],
+            routes: vec![],
+        };
+        assert!(matches!(
+            Plan::new(&[], &empty, MODE_BATCH_TRANSPARENT),
+            Err(SbpfCfgError::Key)
+        ));
+        let bad_io = BatchStatement {
+            registrations: vec![[0; 32]],
+            invocations: vec![io],
+            routes: vec![],
+        };
+        assert!(matches!(
+            Plan::new(&[], &bad_io, MODE_BATCH_TRANSPARENT),
+            Err(SbpfCfgError::Key)
+        ));
     }
 }
