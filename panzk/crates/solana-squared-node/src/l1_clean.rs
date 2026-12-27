@@ -3,6 +3,9 @@
 //! The two boundary accounts are selected later, immediately before submission.
 
 use super::*;
+
+#[path = "l1_bond_approval.rs"]
+mod bond_approval;
 use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochEnvelope, L1EpochSeatShare};
 
 use crate::anchor::{AnchorRoster, QAX_ANCHOR_KIND, SealWire, WitnessSeal};
@@ -1268,6 +1271,24 @@ impl<R: L1Rpc> VaultClient<R> {
         self.bond_signed(amount, vrf, voter.pubkey().as_array(), Some(voter), Some(authority))
     }
 
+    fn bond_ix(&self, owner: Pubkey, voter: &Address, amount: u64, vrf: &[u64; 4]) -> Result<Instruction, String> {
+        let s = self.settings()?;
+        let token = self.token(self.mint.as_array())?;
+        let accounts = vault::stake_bond_v3_accounts(
+            owner.to_bytes(),
+            self.vault_address,
+            self.stake_pool()?.to_bytes(),
+            self.seat(voter)?.to_bytes(),
+            token.ata(owner.as_array()).to_bytes(),
+            self.bond_account.to_bytes(),
+            self.mint.to_bytes(),
+            token.program.to_bytes(),
+            SYSTEM.to_bytes(),
+        );
+        let data = vault::encode_stake_bond_v3(amount, s.unbond, s.minimum, voter, &ledger_run::bytes(vrf), &[0; 16]);
+        self.stake_ix(accounts, data)
+    }
+
     fn bond_signed(
         &self,
         amount: u64,
@@ -1277,21 +1298,7 @@ impl<R: L1Rpc> VaultClient<R> {
         authority: Option<&Keypair>,
     ) -> Result<u64, String> {
         let key = self.operator()?;
-        let s = self.settings()?;
-        let token = self.token(self.mint.as_array())?;
-        let accounts = vault::stake_bond_v3_accounts(
-            key.pubkey().to_bytes(),
-            self.vault_address,
-            self.stake_pool()?.to_bytes(),
-            self.seat(voter)?.to_bytes(),
-            token.ata(key.pubkey().as_array()).to_bytes(),
-            self.bond_account.to_bytes(),
-            self.mint.to_bytes(),
-            token.program.to_bytes(),
-            SYSTEM.to_bytes(),
-        );
-        let data = vault::encode_stake_bond_v3(amount, s.unbond, s.minimum, voter, &ledger_run::bytes(vrf), &[0; 16]);
-        let mut ix = self.stake_ix(accounts, data)?;
+        let mut ix = self.bond_ix(key.pubkey(), voter, amount, vrf)?;
         let mut by = vec![key];
         if approval.is_none() && voter != key.pubkey().as_array() && self.clean_staker(voter)?.is_none() {
             return Err("a new voter must sign its first bond with bond_for".into());

@@ -30,7 +30,7 @@ solana-squared keys inspect --dir <dir> --json
 
 | Key | What whoever has it can do | If it is taken |
 |---|---|---|
-| `operator.key`, `producer-<i>.key` | Sign blocks and promises, and **take the whole stake out to an account of their own** | Send `unstake` at once. The thief can too, so it is a race. The network has no way to give a producer another key |
+| `operator.key`, `producer-<i>.key` | Sign blocks and promises. A self-funded voter can also withdraw its stake. A separately funded voter can lose its stake to slashing | The funder should unbond at once. For a self-funded voter the thief can also withdraw. See [separate funding](#separate-funding) |
 | `committee-<i>.ed25519.key` | Sign headers that Solana takes, seal inputs, give the seat away. In a network of producers it is the same key as the producer's, and `keys inspect` says so | One sequencer: `seat give` to a new key at once. It counts in one to two epochs |
 | `committee-<i>.master.key` | Vote and open sealed orders in the first epoch | Hand over. Erased when the epoch ends. In a network of many producers there is no hand-over yet, so it stays, and is as precious as the key above |
 | `committee-<i>.master.key.slots` | Open the first 256 batches with slot orders | Sent once with the voting seed and erased when the window ends. Older manifests without `separate_seed` use the voting seed itself, so their first window can be reconstructed until that seed is erased |
@@ -43,7 +43,48 @@ solana-squared keys inspect --dir <dir> --json
 | `relay-first.key`, `relay-second.key`, `onion.key` | One alone: nothing. Both relays': who asks what | [Relays](runbook.md#relays) |
 | `auth_token` in each node's file | Speak for any of your nodes at `POST /peer` | Set another in every file and restart. Only your own machines have it |
 
-**Custody by tiers is half there.** `stake.so` keeps apart who pays for a bond and has it back, and whose signatures it answers for, and `bond_for` in the node's library makes such a bond, with both signing. No command does yet: `keygen`, `bootstrap` and `stake` use one key for both. So the key on a producer's machine is its whole stake, and an operator with a hardware wallet cannot put it to use there.
+## Separate funding
+
+On a proof network with `stake.so`, use two machines to register a **new** voter.
+The funder needs SOL for fees and rent, and the bond in its own DREGG token
+account. Both sides should use a trusted copy of the same manifest. For a
+producer, it names the voter, draw key and stake. A voter outside that roster
+cannot join it by bonding.
+
+On the producer, use the funder's public address.
+
+```sh
+solana-squared stake-approve --manifest network.toml --funder "$FUNDER" \
+  --signer-key producer-2.key --out approval.bin
+```
+
+Transfer only `approval.bin` to the funding machine. It contains a recent
+blockhash and the voter's signature. The funder reconstructs the transaction
+locally and checks the signature before signing it. If the blockhash expires,
+make a fresh approval with a new output filename.
+
+```sh
+solana-squared stake-submit --manifest network.toml --funder-key cold.key \
+  --staker "$VOTER" --approval approval.bin
+solana-squared unstake --manifest network.toml --funder-key cold.key --staker "$VOTER"
+# After the release slot printed by unstake
+solana-squared release --manifest network.toml --funder-key cold.key --staker "$VOTER"
+```
+
+`--staker` takes the voter's **public address**. `--cold-authority-key` is
+another spelling of `--funder-key`. Only the funder can take a split bond
+out, and the stake remains slashable until release. For a partial unbond,
+pass `--amount` in the token's least units.
+
+For initial provisioning on a machine already holding both keys,
+`stake --manifest network.toml --funder-key cold.key --signer-key producer-2.key`
+makes the same registration in one command. Keep the cold key off the producer.
+These are Solana transaction keys. This operation does not change a wallet's
+one-time signing keys, or replace the committee's proof keys.
+
+`bootstrap` and `stake --staker-key` still make self-funded bonds by default.
+A separate registration must precede self-funding that voter. It cannot
+change who owns an existing bond.
 
 ## What a key must never be without
 

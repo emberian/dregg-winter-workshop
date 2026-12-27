@@ -1250,3 +1250,4 @@ certcall-records	panzk-zkvm	test:witnessed_call_records	-	agent_fulfil_needs_the
 wallet-authority	wallet-authority	test:belt_device	-	belt_device_freezes_after_checkpointed_quorum	light	-	-
 general-venues	panzk-zkvm	lib	-	venue_circuit::general::tests gauge_book_accrues_across_an_epoch_boundary	heavy	GATE_GB=22	--test-threads=1
 general-venue-grid	solana-squared-node	lib	-	forecast_and_loan_grids_cover_every_payout	light	-	-
+stake-custody	solana-squared-node	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture

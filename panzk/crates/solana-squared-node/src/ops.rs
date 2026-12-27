@@ -33,6 +33,8 @@ use crate::config::{NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, loa
 use crate::l1::{L1Action, L1Adapter as _, L1Rpc, L1VaultSnapshot, MOST_ACCOUNTS, NoteOut, PreparedPayout, SolanaRpcL1Client, VaultClient, execution_name, is_opened_for};
 use crate::wal::{Wal, WalRecord};
 
+#[path = "ops_bond.rs"]
+mod bond;
 #[path = "ops_shares.rs"]
 pub(crate) mod shares;
 #[path = "ops_leaving.rs"]
@@ -232,49 +234,85 @@ pub enum Ops {
         #[arg(long, conflicts_with_all = ["from", "below"])]
         kept: Option<PathBuf>,
     },
+    /// On the voter machine, write a short-lived approval for one stake.so bond.
+    StakeApprove {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_parser = address)]
+        funder: Pubkey,
+        #[arg(long)]
+        signer_key: PathBuf,
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// On the funding machine, verify the voter's approval and submit the bond.
+    StakeSubmit {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, visible_alias = "cold-authority-key")]
+        funder_key: PathBuf,
+        #[arg(long, value_parser = address)]
+        staker: Pubkey,
+        #[arg(long)]
+        amount: Option<u64>,
+        #[arg(long)]
+        approval: PathBuf,
+    },
     /// Put up a stake, add to one that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one. Whoever has no
     /// `$DREGG` on a test network gets a bond of it from the network's faucet, once.
     Stake {
         #[command(flatten)]
         by: StakeKey,
-        /// In the token's least units (default: the vault's least bond for a new stake). Zero changes only behind whom it stands.
+        /// Voter approving its stake.so registration on the funding machine.
+        #[arg(long, requires = "funder_key", conflicts_with = "behind", required_unless_present = "staker_key")]
+        signer_key: Option<PathBuf>,
+        /// Amount in the token's least units. A producer defaults to its outstanding manifest stake.
         #[arg(long)]
         amount: Option<u64>,
-        /// The staker it stands behind from now on (default: as it was, and a new one behind itself).
+        /// Legacy delegation target, independent of stake.so registration.
         #[arg(long, value_parser = address)]
         behind: Option<Pubkey>,
     },
-    /// Take a stake out of the table, of a frozen vault too. It stays at risk for the vault's window, and then `release` pays it back.
+    /// Start the withdrawal window. With --funder-key name the voter by public address.
     Unstake {
         #[command(flatten)]
         by: StakeKey,
-        /// In the token's least units (default: all of it). What stays is nothing, or the vault's least bond.
+        #[arg(long, value_parser = address, requires = "funder_key", required_unless_present = "staker_key")]
+        staker: Option<Pubkey>,
+        /// In the token's least units (default: all of it).
         #[arg(long)]
         amount: Option<u64>,
     },
-    /// Pay back what a staker took out of the table, once its time at risk is over. Anybody may: it goes to the token account that the staker named.
+    /// Collect an unbonded stake. On stake.so only the original funder can do this.
     Release {
-        #[command(flatten)]
-        by: Payer,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, visible_aliases = ["funder-key", "cold-authority-key"])]
+        payer_key: PathBuf,
+        /// Voter's public address.
         #[arg(long, value_parser = address)]
         staker: Pubkey,
     },
 }
 
-/// A staker, who signs for its stake and pays the fees.
 #[derive(Debug, clap::Args)]
 pub struct StakeKey {
     #[arg(long)]
     manifest: PathBuf,
-    /// The key that the stake is under, which also pays: anybody's Solana key.
-    #[arg(long)]
-    staker_key: PathBuf,
+    /// Single-key stake with the same voter and withdrawal authority.
+    #[arg(long, required_unless_present = "funder_key", conflicts_with = "funder_key")]
+    staker_key: Option<PathBuf>,
+    /// Separate stake.so withdrawal authority. Pays the fees and supplies the tokens.
+    #[arg(long, visible_alias = "cold-authority-key")]
+    funder_key: Option<PathBuf>,
 }
 
 impl StakeKey {
-    fn open(&self) -> Result<(SolanaRpcL1Client, [u8; 32]), String> {
-        let (m, key) = (NetworkManifest::load(&self.manifest)?, Some(self.staker_key.as_path()));
-        Ok((SolanaRpcL1Client::from_manifest(&m, key, key)?, load_solana_keypair(&self.staker_key)?.pubkey().to_bytes()))
+    fn open_with(&self, m: &NetworkManifest) -> Result<(SolanaRpcL1Client, [u8; 32]), String> {
+        let path = self.staker_key.as_deref().or(self.funder_key.as_deref()).ok_or("missing stake authority")?;
+        Ok((SolanaRpcL1Client::from_manifest(m, Some(path), Some(path))?, load_solana_keypair(path)?.pubkey().to_bytes()))
     }
 }
 
@@ -473,9 +511,12 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let way = below.split('/').filter(|_| !below.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
             escape(&by, at, to, leaving::By { signer_key: signer_key.as_deref(), one_time_key: one_time_key.as_deref(), recovery_code: recovery_code.as_deref(), number, program_key: program_key.as_deref(), spl_account: spl_account.as_deref(), home_below: home_below.as_deref(), treasury: treasury.as_deref(), legs: legs.as_deref(), lamports, step, leaves }, &way, below_state.as_deref(), from, kept.as_deref(), &stripe_peer)
         }
-        Ops::Stake { by, amount, behind } => {
-            let (l1, me) = by.open()?;
+        Ops::StakeApprove { manifest, funder, signer_key, amount, out } => said(bond::approve(&manifest, funder, &signer_key, amount, &out)?),
+        Ops::StakeSubmit { manifest, funder_key, staker, amount, approval } => said(bond::submit(&manifest, &funder_key, staker, amount, &approval)?),
+        Ops::Stake { by, signer_key: Some(key), amount, .. } => said(bond::register(&by, &key, amount)?),
+        Ops::Stake { by, signer_key: None, amount, behind } => {
             let m = NetworkManifest::load(&by.manifest)?;
+            let (l1, me) = by.open_with(&m)?;
             let behind = behind.map(|k| k.to_bytes());
             if l1.staker(&me)?.is_none() {
                 not_a_vote(&m)?;
@@ -488,8 +529,8 @@ pub fn run(ops: Ops) -> Result<(), String> {
             }
             said(stake(&l1, &me, amount.ok_or("--amount: how much is added, or 0")?, behind)?)
         }
-        Ops::Unstake { by, amount } => said(by.open().and_then(|(l1, me)| unstake(&l1, &me, amount))?),
-        Ops::Release { by, staker } => said(by.open().and_then(|(_, l1)| release(&l1, &staker.to_bytes()))?),
+        Ops::Unstake { by, staker, amount } => said(bond::unbond(&by, staker, amount)?),
+        Ops::Release { manifest, payer_key, staker } => said(bond::collect(&manifest, &payer_key, staker)?),
     }
 }
 
