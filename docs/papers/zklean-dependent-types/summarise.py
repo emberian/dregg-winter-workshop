@@ -123,6 +123,8 @@ def main():
 
     P = [proved[n] for n in both if n in proved]
     out["ProvedN"] = num(len(P))
+    load = [float(r["load1"]) for r in P]
+    out["CostLoadMin"], out["CostLoadMed"], out["CostLoadMax"] = (num(x, 1) for x in (min(load), st.median(load), max(load)))
     f = lambda k, s=1.0: [float(r[k]) * s for r in P]
     lines = [("Facts", f("facts"), num), ("Procedure calls", f("acts"), num), ("Committed 64-bit words ($10^6$)", f("words", 1e-6), sig),
              ("Prove (s)", f("prove_ms", 1e-3), sig), ("Verify (ms)", f("verify_ms"), sig), ("Argument (kB)", f("proof_bytes", 1e-3), num),
@@ -146,9 +148,11 @@ def main():
     one, rt = by["ZkLeanBench.one_add_one"], by["ZkLeanBench.u64_roundtrip"]
     s = lambda r: float(r["prove_ms"]) / 1e3
     out["ColdRow"] = f"three arguments for $1 + 1 = 2$ made one after the other in a fresh process take {sig(s(one[0]))}, {sig(s(one[1]))} and {sig(s(one[2]))}\\,s"
+    load = [float(r["load1"]) for r in ref]
+    out["RefLoadMin"], out["RefLoadMax"] = num(min(load), 1), num(max(load), 1)
     out["RoundFacts"] = num(int(rt[0]["facts"]))
     out["RoundDirect"] = sig(st.median(map(s, rt)))
-    out["RoundMem"] = num(max(float(r["peak_rss_kb"]) for r in rt) * 1.024e-6)
+    out["RoundMem"] = sig(max(float(r["peak_rss_kb"]) for r in rt) * 1.024e-6)
     rv = {r["name"]: r for r in rows("riscv.tsv")}
     tot = lambda n: int(rv[n]["total"])
     chk = lambda n: int(rv[n]["total"]) - int(rv[n]["parse"])

@@ -52,8 +52,8 @@
 \newcommand{\RR}{\raggedright\arraybackslash}
 \newcommand{\rpart}[1]{\par\smallskip\noindent\emph{#1}\ }
 \newenvironment{leanbox}{\par\smallskip\begingroup\hrule height .3pt
-  \vskip3pt\fontsize{6.6}{8.0}\selectfont\ttfamily\raggedright\parindent=0pt
-  \hyphenpenalty=10000\relax\noindent\ignorespaces}
+  \nobreak\vskip3pt\fontsize{6.6}{7.65}\selectfont\ttfamily\raggedright\def\\{\newline\null\ignorespaces}\parindent=0pt
+  \hyphenpenalty=10000\relax\clubpenalties 3 10000 10000 0\relax\widowpenalties 3 10000 10000 0\relax\noindent\ignorespaces}
   {\par\nobreak\vskip3pt\hrule height .3pt\endgroup\smallskip}
 \input{generated_theorems}
 \input{numbers}
@@ -76,7 +76,7 @@
 {\small\noindent\textbf{Abstract.}\quad
 A succinct argument can convince a receiver that a proposition of Lean~4 has a proof term without sending the term. What such an
 argument establishes is that constraints are satisfied. We present a checker for certificates of typed conversion, given as one fixed constraint system, and connect
-its constraints to type theory by machine-checked proofs in Lean~4. Satisfied constraints whose output is the receiver's digest of an environment and a
+its constraints to type theory by machine-checked proofs in Lean~4. Satisfied constraints whose output is the receiver's digest of a checked environment and a
 goal imply a typing derivation of the goal, a collision or a zero digest among the hashed blocks, or a link check that passes on few
 challenges. For $q$ distinct queries to a random function with 256-bit output, the hash event has probability at most
 $q(q{+}1)/2^{257}$. The typing rules are valid in set-theoretic models, which we construct for a grammar of environments with recursive inductive types,
@@ -287,7 +287,7 @@ satisfies its defining equations and the rules for projections. Such a model can
 the grammar} if it arises from the empty one by adding declarations of three kinds, with fresh, pairwise distinct names.
 \begin{itemize}
 \item \emph{Recursive types.} An inductive type in $\Ty$ without parameters or indices. Each field of a constructor is of the type itself or of an earlier type of this kind.
-The constructors without fields come first, at least one constructor has a field, and the first is not recursive; there are two constructors or a recursive field.
+The constructors without fields come first, at least one constructor has a field, and the first is not recursive; there are at least two constructors or a recursive field.
 \item \emph{Sums of products.} An inductive type in $\Ty$ without parameters or indices, with any number of constructors, none included. Each field is of an earlier
 inductive type of either kind. A finite enumeration is the case without fields, and a record is the case of one constructor.
 \item \emph{Definitions and theorems.} The type and the body are closed, use earlier constants only, contain no projection and no universe parameter, and have a derivation in the empty context over what precedes them.
@@ -370,11 +370,11 @@ whole.
 \begin{res}[receiver]\label{res:receiver}
 Let the receiver's entries pass its check against $E$, and let the output of an accepted run be the digest $\rho(E, G)$ that the receiver computed.
 Then there is a term $t$ with $E \vdash t : G$, derived with $\Prp$, $\Ty$ and $\Ty_1$ the only sorts that are typed; or a hash
-event occurs among the blocks that the run and the receiver hashed. In the absence of events on $Q$, a block in $Q$ opens under the environment root along a path hashed within $Q$ iff it is the canonical leaf block of a listed entry.
+event occurs among the blocks that the run and the receiver hashed. Let the entries' Merkle tree, of depth $d$ with at most $2^d$ entries, have all its blocks and those of the environment digest in $Q$. In the absence of events on $Q$, a block in $Q$ opens under the root of that tree along a path hashed within $Q$ iff it is the canonical leaf block of a listed entry.
 The outer block of an instantiated body is never a block of an expression node.
 \rpart{Assumes.} The entry check includes table depth below 30. In $G$, variable indices, identifiers of constants and structures, projection indices, natural literals and universe parameter identifiers are below $2^{64}$.
 The two hashes flag which constants are constructors; the statement holds whichever environments the flags are read from.
-\rpart{Does not cover.} Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by Lean: the declarations are the receiver's.
+\rpart{Does not cover.} Environment entries for numerals, by which the checker reads literals of $\cs{Nat}$ and accelerates addition and multiplication on them. The entry check refuses them, because that the two operations compute over $E$ takes a semantic proof (\lean{NatOpOk}) and not a syntactic check. The measured runs of Sections~\ref{sec:coverage} and~\ref{sec:cost} have such an entry whenever their environment declares $\cs{Nat}$ with its constructors. Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by Lean: the declarations are the receiver's.
 \end{res}
 
 \begin{res}[procedures that run]\label{res:core}
@@ -389,7 +389,7 @@ Let every row come from a checker procedure and satisfy its circuit and field co
 Let the enabled entry row, copied as prescribed, have procedure and status zero and output the receiver's $\rho(E,G)$.
 Then $G$ has a derivation over $E$ as in Result~\ref{res:receiver}, a hash event occurs among the blocks of the run and statement for the circuit's hash, or a link check passes on at most a fraction $k/|S|$ of its $|S|^k$ challenge tuples. This last alternative bounds the number of passing tuples without asserting that a particular tuple was sampled or passed.
 \rpart{Assumes.} The entry and goal checks of Result~\ref{res:receiver}. The finite, nonempty challenge set $S$ is listed without duplicates in an integral domain with decidable equality.
-\rpart{Does not cover.} The commitment, the sum-check reductions and the Fiat--Shamir transformation, which connect the bytes of $\pi$ to a satisfied
+\rpart{Does not cover.} Environment entries for numerals, as in Result~\ref{res:receiver}. The commitment, the sum-check reductions and the Fiat--Shamir transformation, which connect the bytes of $\pi$ to a satisfied
 committed table.
 \end{res}
 
@@ -501,7 +501,7 @@ Cause & Kind & Count \\
 \section{Cost}\label{sec:cost}
 
 \para{The direct route.} Table~\ref{tab:cost} gives the cost of the \ProvedN{} verified arguments. Times are for one declaration against its environment, one run for each, with eight threads on virtual machines with \Machine{} that
-other jobs were using. For the \SmallN{} certificates with at most \SmallFacts{} facts, the median proving time is \SmallProve\,s. For larger certificates, time and memory tend to follow the committed table, whose length is rounded up to powers of two within each part.
+other jobs were using; the one-minute load at the start of a run was \CostLoadMin{} to \CostLoadMax{}, with median \CostLoadMed. For the \SmallN{} certificates with at most \SmallFacts{} facts, the median proving time is \SmallProve\,s. For larger certificates, time and memory tend to follow the committed table, whose length is rounded up to powers of two within each part.
 
 \begin{table}[t]
 \caption{Cost of \ProvedN{} verified arguments, 8 threads, hiding mode, with a 128-bit target for the argument system. A fact is one judgment. Memory is the resident peak of the prover process.}\label{tab:cost}
@@ -515,7 +515,7 @@ other jobs were using. For the \SmallN{} certificates with at most \SmallFacts{}
 \end{tabular}
 \end{table}
 
-There is no trusted setup, and no setup for each theorem or size. In the separate reference run, \ColdRow. Verification takes \VerifyMed\,ms at the
+There is no trusted setup, and no setup for each theorem or size. In the separate reference run, at loads of \RefLoadMin{} to \RefLoadMax, \ColdRow. Verification takes \VerifyMed\,ms at the
 median, and an argument has \BytesMed\kB{} at the median, where zkPi's is a few group elements. For the \ZkpiTheirsAll{} rows with recorded verification times in zkPi's Lean~4 library data, counting repeated names (\ZkpiUniqueOk{} distinct successes), we obtain a median of \ZkpiProveMed\,s for proving after \ZkpiSetupMed\,s of circuit-specific setup, on eight cores, for the declaration with all its dependencies.
 
 \para{A checker in a proving machine.} The alternative is to compile an existing checker to RISC-V and prove its execution on a general machine. Its constraint system is that of an instruction set. We look at this route twice: a small
@@ -561,7 +561,7 @@ forget the intermediate terms of a reduction; the certificate names each of them
 
 \para{Comparison.} On short derivations the two routes cost about the same, on hardware that favours the projection. On long ones the projected machine is faster, by up to a factor of nineteen. The routes differ in what they rest on.
 In the direct route a satisfied committed table is proved to give a derivation in a
-declarative calculus, up to the two exceptions of Result~\ref{res:trace}; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none.
+declarative calculus, within the scope of Result~\ref{res:trace} and up to its two exceptions; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none.
 The direct arguments are made in a mode designed to hide the term, whose zero-knowledge property is assumed (Table~\ref{tab:results}); Binary Jolt's arguments are not zero-knowledge~\cite[\S12]{dao2026binaryjolt}.
 
 \section{Related work}\label{sec:related}

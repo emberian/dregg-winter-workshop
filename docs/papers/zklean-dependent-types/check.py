@@ -55,6 +55,9 @@ def sources():
         if blob.hexdigest() != expected:
             raise ValueError(f"{path} differs from the source pinned by the extractor")
         files[path] = data
+    for path, data in files.items():
+        if re.search(rb"-[x]bus|dregg-[b]urst|/[U]sers/", data):
+            raise ValueError(f"{path} names a private path")
     files["README.md"] = (f"# Succinct Checking of Lean 4 Proofs\n\n"
                           f"Run `cd {PAPER}` and follow the README there. "
                           "Use `python3 check.py` for the full check.\n").encode()
