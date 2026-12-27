@@ -494,6 +494,99 @@ width is `2^fold` in the first tree and three times that in later trees.
 The two-tree entries hold the total fold count and query count fixed.
 The extra permutations for wider leaves outweigh the removed paths.
 
+### One batch settled in two calls
+
+With `b7ac619679`, the five prover trees send one root each. The first
+round merges 12 levels, the other rounds 11 each, and the fixed tree five
+below its cap of 256 digests. The check pauses after the second round's
+rows. The 128-bit plan checks, query counts, rates and grinding are
+unchanged. The plan description is part of the circuit name. Regenerate
+the plan file, rows, name and verifier together. This changes the circuit
+that a newly configured vault must name.
+
+These are two runs of the same `a_custody_batch_settles_by_the_proof_of_its_own_run`
+binary on dregg-burst-2, pinned to CPUs 0–2 with three Rayon threads,
+on December 26–27, 2026. The node was built at `3189e613a`. One run
+read the original `6f8ea4493` circuit and the other the newly emitted
+circuit of that same room. Both settled the inbox and paid the exit once.
+The test also refused changed proof bytes, changes to the public frame
+and changes to the inner witness. The two runs create their own vaults.
+This comparison predates the later change to the token operation.
+
+| Measurement | Earlier circuit | New circuit |
+|---|---:|---:|
+| Rows used | 256,835 | 246,467 |
+| Table rows | 262,144 | 262,144 |
+| Proof including statement | 209,633 B | 205,857 B |
+| Uploads at 3,600 B apiece, by division | 59 | 58 |
+| Verifier calls, CU | 893,901 + 875,761 + 759,632 | 1,132,381 + 1,310,004 |
+| Verifier total, CU | 2,529,294 | 2,442,385 |
+| Separate settlement, CU | 9,954 | 11,454 |
+| State account | 19,920 B | 19,128 B |
+| Inner batch, proof and streams | 7.3 s | 6.9 s |
+| Last proof | 76.0 s | 90.9 s |
+| Peak RSS of the test process | 23,018,976 KiB | 23,016,752 KiB |
+
+The row savings leave the prover at the same power of two. This pair of
+shared-machine runs shows no speed or memory improvement. The upload
+counts are the payloads divided into chunks, rounded up. They do not
+measure all transactions sent by the node.
+
+On dregg-burst-7 the new circuit also settled, with 206,689 bytes and calls
+of 1,135,437 and 1,312,161 CU. The separate settlement took 3,954 CU. The
+proof length depends on the drawn positions. The last proof took 188.2 s
+on three shared cores and the process peaked at 23,016,732 KiB. The
+verifier was 319,320 bytes, used 27,824 bytes of heap and took 1,311.67 s
+to compute its fixed commitment once. That setup time is separate from
+the time to prove a batch.
+
+### What an outer proof has to check
+
+The burst-7 custody proof has 312 bytes of statement, 169,489 bytes
+at fixed offsets, a further 24 for the lane columns, and 36,864 of shared
+siblings. The latter are 1,152 digests. Counting only leaves misses most of
+the work in `Verifier.queriesF`.
+
+| SHA-256 calls in a direct replay | Count |
+|---|---:|
+| Leaves of the prover and fixed trees, then of the other four trees | 2 × 55 + 37 + 28 + 22 + 19 = 216 |
+| Levels climbed alone | 55 × (15 + 14) + 37 × 14 + 28 × 12 + 22 × 10 + 19 × 8 = 2,821 |
+| Levels with a sibling read from the pool | 1,152 |
+| Subtotal | 4,189 |
+
+The subtotal excludes hashes joining two nodes in hand and the transcript.
+Even at one row per hash, replaying those operations separately exceeds the
+4,096 rows of a `k = 12` table. The current rows check Keccak-p and binary
+field products. They do not have a one-row SHA-256 operation or a native
+product of the verifier's prime-field extension.
+
+The fixed tree alone can account for at most 55 × (27 − 8) × 32 = 33,440
+sibling bytes, even if every path were disjoint. Removing that much would
+still leave 173,249 bytes. To replace those paths a verifier would have to
+bind the ten fixed columns at the very same drawn positions to the
+installed circuit. Accepting an arbitrary new commitment from the prover
+would lose that binding.
+
+**One-call capacity measurements.** Two synthetic circuits test just the size
+and cost of an outer schedule. Both use `sample_lanes(k, 1400)`, with 1,400
+gate rows and 387 hashing rows. Neither implements recursive verification.
+The plans have no cuts, 20 grinding bits, a fixed cap of depth 8 with five
+merged levels, and three rounds with `(k, D, cap, m)` equal to
+`(6, 23, 0, 12)`, `(5, 22, 0, 11)` and `(5, 20, 0, 11)`.
+Both passed `Plan.sound` by `decide +kernel` in the experiment.
+
+| Table k | Queries by round | Final variables | Proof without 312-byte statement | Prove on three threads | One call in LiteSVM |
+|---|---|---:|---:|---:|---:|
+| 11 | 31, 20, 16 | 6 | 101,667 B | 7.121 s | 1,253,657 CU |
+| 12 | 37, 22, 17 | 7 | 115,748 B | 9.487 s | 1,428,865 CU |
+
+These are measurements of `last-proof-wired prove` and
+`on_solana::a_proof_made_elsewhere` on the same burst-7 build. That test
+allows a single call to run beyond the transaction budget to report its
+cost. The second exceeds 1,400,000 CU. Neither reaches 1,100,000 CU or
+82,000 bytes. The two experimental schedules are outside the shipped
+program list.
+
 ## What is left for the real one
 
 1. **A real batch settled by it, by anybody.** A real batch settled through the node in LiteSVM (66 transactions, above). A
