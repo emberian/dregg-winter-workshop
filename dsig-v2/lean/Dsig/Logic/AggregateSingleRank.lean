@@ -1554,10 +1554,10 @@ theorem original_eq (P : AggProgram) (s : Array WfsVal) (rank : Array Nat) :
       posTests,negTests]
   · rfl
 
-private def positiveLoop : AggProgram := ⟨1,[⟨0,[(0,7)],[],7⟩]⟩
-private def negativeLoop : AggProgram := ⟨1,[⟨0,[],[(0,2)],2⟩]⟩
-private def negPair : AggProgram := ⟨2,[⟨0,[],[(1,4)],4⟩,⟨1,[],[(0,9)],9⟩]⟩
-private def depends : AggProgram := ⟨2,[⟨0,[(1,1)],[],1⟩,⟨1,[],[(1,1)],1⟩]⟩
+def positiveLoop : AggProgram := ⟨1,[⟨0,[(0,7)],[],7⟩]⟩
+def negativeLoop : AggProgram := ⟨1,[⟨0,[],[(0,2)],2⟩]⟩
+def negPair : AggProgram := ⟨2,[⟨0,[],[(1,4)],4⟩,⟨1,[],[(0,9)],9⟩]⟩
+def depends : AggProgram := ⟨2,[⟨0,[(1,1)],[],1⟩,⟨1,[],[(1,1)],1⟩]⟩
 
 #tooth closure_required :
     let p : AggProgram := ⟨1,[⟨0,[],[],0⟩]⟩

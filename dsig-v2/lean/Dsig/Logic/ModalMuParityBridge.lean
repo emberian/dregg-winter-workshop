@@ -2614,7 +2614,7 @@ theorem modal_circuit_evalModal_exact
 On `overflowFrame2` (`numWorlds = 1`, `neighbors 0 0 = [2]`), `evalModal` evaluates
 `◇₀ (⊥ ∨ ⊤)` at world `0` to `false` (because `evalModal` checks `u < 1` at `⊤` and `⊥`),
 whereas `stepTo` computes `1 * 1 + 2 = 3` which overflows into block `3` (`⊤`), so Even wins! -/
-private def overflowFrame2 : KripkeFrame where
+def overflowFrame2 : KripkeFrame where
   numWorlds := 1
   numAgents := 1
   numProps := 0
@@ -2641,7 +2641,7 @@ The non-monotone formula `μ X. ¬ X` is rejected by `ModalFormula.WF` (because 
 inside `neg`). On a 1-world frame, `evalModal` runs `iterBot` for 1 step (`iterBot 0 = false`,
 `iterBot 1 = !false = true`), whereas `evalParityGame` creates an ODD self-loop (`priority 7`,
 Even loses), so `evalModal = true` while `¬ GameModels`! -/
-private def oneWorldFrame : KripkeFrame where
+def oneWorldFrame : KripkeFrame where
   numWorlds := 1
   numAgents := 0
   numProps := 0

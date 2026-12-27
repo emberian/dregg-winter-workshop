@@ -5,10 +5,13 @@ defaultTargets = ["ExtractTheorems"]
 [[lean_lib]]
 name = "ExtractTheorems"
 
+[[lean_lib]]
+name = "bench"
+roots = ["bench.FixCertBench"]
+
 [[lean_exe]]
 name = "fixcert-bench"
-srcDir = "bench"
-root = "FixCertBench"
+root = "bench.FixCertBench"
 
 [[require]]
 name = "dsig"
