@@ -1979,6 +1979,8 @@ fn every_producer_has_the_batches_of_the_others() {
     let makers = |s: &Sim| s.blocks().iter().take(s.settled() as usize).map(|b| b.producer).collect::<BTreeSet<_>>().len();
     s.until("batches of three producers on L1", 400_000, |s| makers(s) >= 3 && s.agree());
     let n = s.settled();
+    // L1 may show the last batch as settled while what was published of it is still on its way to the others.
+    s.run(100);
     for p in (0..STAKES.len() as u32).map(PeerId::Producer) {
         s.nodes.insert(p, None);
         s.up(p);
