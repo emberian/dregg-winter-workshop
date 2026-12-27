@@ -1949,6 +1949,16 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
             S["gates"].pop(g["id"], None)
 
 
+def browser_programs(g):
+    """A failed build may have left an older image at the same path."""
+    if not g["filters"].endswith("demo-journeys.test.mjs"):
+        return ""
+    for var in ("SOLANA_SQUARED_SBF_SO", "DSIG_SOLANA_SBF_SO"):
+        if S["sbf"].get(var, {}).get("status") != "green":
+            return f"waiting for the batch to build {var}"
+    return ""
+
+
 def browser_need():
     """Activate a worker by linking tools/browser to its tested Playwright installation.
     The browser cache can be beside the package or in the gate user's normal location."""
@@ -2271,8 +2281,8 @@ def batch_of(c, wide, asked, alone):
                 reason = "waiting for the batch of the emitted artifacts"
             elif not reason and swaps:
                 reason = "waiting for a batch without source substitutions"
-            elif not reason and g["filters"].endswith("demo-journeys.test.mjs") and S["sbf"].get("SOLANA_SQUARED_SBF_SO", {}).get("status") != "green":
-                reason = "waiting for the vault program to build"
+            if not reason:
+                reason = browser_programs(g)
             if reason:
                 with LOCK:
                     old = S["gates"].setdefault(g["id"], never(g, c, bid))
@@ -2334,6 +2344,8 @@ def batch_of(c, wide, asked, alone):
         for g in slow:
             S["gates"].setdefault(g["id"], never(g, c, bid))
             S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind)
+            if g["target"] == "browser" and S["gates"][g["id"]]["status"] == "never-run":
+                S["gates"][g["id"]]["note"] = ""
     # Only now may the slow gates go on: the build has replaced what they had queued.
     BUSY.discard("the build")
     save()
@@ -2501,6 +2513,11 @@ def queue(g, c, bid, seq, behind=None, view=None):
     to the Solana programs of the same commit, which stay as they are when the next batch replaces the
     names in the target and in sbf/current. LOCK is held."""
     old = S["gates"].get(g["id"], {}).get("queued")
+    # A cold page can span several batches. Once one browser gate has
+    # begun building it, let the waiting siblings use it too. A gate already
+    # running can queue a new revision, which settled() retains separately.
+    if g.get("target") == "browser" and old and old["own"] not in RUNNING and (TREES / old["tree"] / "browser").is_dir():
+        return old
     own = f"{g['id']}-{g['sha']}"
     if old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
         shutil.rmtree(HEAVY_BINS / old["own"], ignore_errors=True)

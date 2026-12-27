@@ -15,6 +15,23 @@ I = check.I
 
 
 class GateResults(unittest.TestCase):
+    def test_journey_needs_the_verifier_as_well_as_the_vault(self):
+        sbf = {"SOLANA_SQUARED_SBF_SO": {"status": "green"}, "DSIG_SOLANA_SBF_SO": {"status": "red"}}
+        with patch.object(I, "S", {"sbf": sbf}):
+            self.assertEqual(I.browser_programs({"filters": "scripts/shell-check.mjs"}), "")
+            journey = {"filters": "scripts/demo-journeys.test.mjs"}
+            self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs(journey))
+            sbf["DSIG_SOLANA_SBF_SO"]["status"] = "green"
+            self.assertEqual(I.browser_programs(journey), "")
+
+    def test_queued_siblings_keep_the_page_under_construction(self):
+        old = {"tree": "first", "own": "shell-first"}
+        g = {"id": "shell", "target": "browser", "sha": "second"}
+        with tempfile.TemporaryDirectory() as d, patch.object(I, "TREES", Path(d)), \
+                patch.object(I, "S", {"gates": {"shell": {"queued": old}}}):
+            (Path(d) / "first/browser").mkdir(parents=True)
+            self.assertIs(I.queue(g, "second", "batch", 2), old)
+
     def test_browser_worker_needs_the_package_and_both_launch_modes(self):
         with tempfile.TemporaryDirectory() as d, patch.object(I, "ROOT", Path(d)):
             tools = Path(d) / "tools/browser"
