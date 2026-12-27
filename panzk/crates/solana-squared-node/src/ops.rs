@@ -35,6 +35,8 @@ use crate::wal::{Wal, WalRecord};
 
 #[path = "ops_bond.rs"]
 mod bond;
+#[path = "ops_hash_tick.rs"]
+pub mod hash_tick;
 #[path = "ops_shares.rs"]
 pub(crate) mod shares;
 #[path = "ops_leaving.rs"]
