@@ -2368,10 +2368,13 @@ const RENT_FOR: Duration = Duration::from_secs(600);
 pub const MOST_CHECK: usize = 560 << 10;
 /// The same of a proof about private notes that is shown beside a batch: one has 726,356 bytes.
 const MOST_OF_NOTES: usize = 720 << 10;
-/// Bytes of accounts that whoever settles lends L1 at one time: the check of its own proof with its claims, and one proof about private notes. Each such proof has its account for as long as the claims'
-/// account has not read it, and no two of them at once unless the settler has the rent of both, so this is enough for every batch, however many proofs it has. A settler with less can be stopped by
-/// whoever swaps in private; one with more settles such a batch sooner.
-pub const MOST_LENT: usize = MOST_CHECK + MOST_OF_NOTES;
+/// The same of the claims of a batch.
+const MOST_OF_CLAIMS: usize = 20 << 10;
+/// Bytes of accounts that whoever settles lends L1 at one time: the claims, with one proof about private notes, or with the check of its own proof. Each proof about notes has its account for as long as
+/// the claims' account has not read it, no two of them are there at once unless the settler has the rent of both, and the check's account is made when all are read ([`SettlementOp::Make`]). So this is
+/// enough for every batch, however many proofs it has. A settler with less can be stopped by whoever swaps in private; one with more settles such a batch sooner.
+pub const MOST_LENT: usize = MOST_OF_NOTES + MOST_OF_CLAIMS;
+const _: () = assert!(MOST_CHECK + MOST_OF_CLAIMS <= MOST_LENT);
 /// Fees of some batches in a row: one has cost 1,750,000 lamports at most.
 const SETTLING_FEES: u64 = 20_000_000;
 

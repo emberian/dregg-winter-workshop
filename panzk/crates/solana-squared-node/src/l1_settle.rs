@@ -267,6 +267,8 @@ pub(super) struct Settling<'a, R> {
     seen: Option<(Vec<u8>, L1Account)>,
     /// The last blockhash there was, and when.
     hash: Option<(Hash, Instant)>,
+    /// This attempt has just seen that L1 was shown all the claims, before it made the account of the check.
+    claimed: bool,
     /// Why the answers that were no were.
     refused: Vec<String>,
 }
@@ -341,7 +343,7 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));
-        let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, refused: vec![] };
+        let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, claimed: false, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
         let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| {
@@ -602,7 +604,9 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Fits => {
                 if let Work::Check(c) = &self.work {
                     let Some(held) = l1.rpc.latest_head(&self.address()?, HEAD, self.slot)? else { return Ok(false) };
-                    return Ok(c.fits(&held.data, h)? || (self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))?));
+                    // An earlier batch's account can hold the rent that the next proof about private notes needs: then it is closed, and made again when all of them are read. One with this batch's check stays.
+                    let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(MOST_OF_NOTES + MOST_OF_CLAIMS)?);
+                    return Ok(c.fits(&held.data, h)? || (self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))? && room()?));
                 }
                 let Some(held) = self.account()? else { return Ok(false) };
                 match &self.work {
@@ -615,7 +619,11 @@ impl<R: L1Rpc> Settling<'_, R> {
                 let payer = l1.payer()?;
                 self.sent(&[l1.ix(vec![signer(payer), rw(self.address()?)], vec![op])], &[payer], CALL_UNITS)
             }
-            SettlementOp::Make => self.make(),
+            // The accounts of the proofs about private notes are there and gone before that of the check is, so that a settler lends the rent of the larger and not of both.
+            SettlementOp::Make => {
+                self.claimed = self.claims()?;
+                Ok(self.claimed && self.make()?)
+            }
             SettlementOp::Rush => self.rush(),
             SettlementOp::Work => match &self.work {
                 Work::Check(_) => Ok(self.claims()? && self.check()?),
@@ -707,6 +715,17 @@ impl<R: L1Rpc> Settling<'_, R> {
         let Work::Check(Check { shown: Some(shown), .. }) = self.work else { return Ok(true) };
         let (at, seed) = self.l1.claims_address()?;
         self.show(shown, &self.h.instance, at, &seed)
+    }
+
+    /// Whether there are proofs of the batch's claims that its account has not read.
+    fn claims_wait(&self) -> Result<bool, String> {
+        let Work::Check(Check { shown: Some(shown), .. }) = self.work else { return Ok(false) };
+        if shown.checks.is_empty() {
+            return Ok(false);
+        }
+        let held = self.now(&self.l1.claims_address()?.0, shown.space)?;
+        let read = held.map(|h| shown.resume(&self.by.pubkey().to_bytes(), &self.h.instance, Some(&h))).transpose()?.flatten().map_or(0, |(_, spent)| spent);
+        Ok(read < shown.checks.len())
     }
 
     /// Show L1 what `shown` has, for the ledger that `who` stands for, in the account at `at`, which `seed` gives the payer.
@@ -822,7 +841,7 @@ impl<R: L1Rpc> Settling<'_, R> {
     fn rush(&mut self) -> Result<bool, String> {
         let Work::Check(c) = self.work else { return Ok(false) };
         // A batch that is told in several transactions is told when its check is seen to be done.
-        if !self.claims()? || self.settlement(true)?.0.len() > 0 {
+        if !(std::mem::take(&mut self.claimed) || self.claims()?) || self.settlement(true)?.0.len() > 0 {
             return Ok(false);
         }
         let Some(l) = self.lacks(c, self.address()?, self.keep)? else { return Ok(true) };
