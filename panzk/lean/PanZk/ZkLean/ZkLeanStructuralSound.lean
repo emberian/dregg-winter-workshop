@@ -345,6 +345,172 @@ theorem zlCheckStructuralSrc_eval_sound
   · rw [if_pos hn92] at hn98; exact hn98
   · simp only [hn140l, hn140rl, hn140rrl, hn140rrr]
 
+section CongSubstAppRows
+variable {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {advPtr bundlePtr fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckCongSubstAppSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckCongSubstAppSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowCongApp.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    RowCongApp mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowLevels.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    RowLevels mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTySort.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    RowTySort mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyFVar.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    RowTyFVar mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyLit.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    RowTyLit mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyApp.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    RowTyApp mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowOpKeep.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    RowOpKeep mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowOpLeaf.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    RowOpLeaf mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowOpCong.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 9#64) :
+    RowOpCong mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowHashEquiv.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 10#64) :
+    RowHashEquiv mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, check⟩ :=
+    zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+local notation "rd" => readHash4 mem
+local notation "row" => rowFact mem advPtr
+local notation "Open" => OpenAt CallOk bundlePtr
+local notation "Prem" => PremAt mem CallOk advPtr bundlePtr
+
+/-- Follow the function typing through its Π entry to the exact body whose range
+selects the fast path. All four pointers come from the same execution. -/
+theorem RowTyApp.codomain (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    ∃ eL p ePi eBody, Open (factA row) eL ∧ Prem (rowSpec1 mem advPtr) p ∧
+      Open (factB (rd p)) ePi ∧ Open (entK2 (rd ePi)) eBody ∧
+      InstCodomain mem CallOk advPtr bundlePtr (rowSpec3 mem advPtr)
+        (entK2 (rd eL)) (entK2 (rd ePi)) eBody (factB row) := by
+  obtain ⟨eL, p, _, ePi, eBody, oL, q, _, oPi, oBody, _, _, _, _, _, _, _, _, _, _, cod⟩ :=
+    RowTyApp.of_eval hok hlog hsub
+  exact ⟨eL, p, ePi, eBody, oL, q, oPi, oBody, cod⟩
+
+/-- The level read for the source sort is closed and fits the kernel's three universes. -/
+theorem RowTySort.sourceLevel (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    ∃ e l, Open (factA row) e ∧ OpenLvlAt CallOk bundlePtr (entD2 (rd e)) l ∧
+      entBit8 (rd l) = 0#64 ∧ (lvlVal (rd l)).toNat < 3 := by
+  obtain ⟨e, _, l, _, oe, _, ol, _, _, _, _, _, _, _, _, closed, low⟩ :=
+    RowTySort.of_eval hok hlog hsub
+  exact ⟨e, l, oe, ol, closed, low⟩
+
+end CongSubstAppRows
+
+section EqStructRows
+variable {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {advPtr bundlePtr fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowRefl.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    RowRefl mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowSymm.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 1#64) :
+    RowSymm mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTrans.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    RowTrans mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyConv.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    RowTyConv mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowCloseEmptyCtx.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    RowCloseEmptyCtx mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowDelta.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    RowDelta mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyAxUse.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    RowTyAxUse mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowConvType.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    RowConvType mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyOfConv.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    RowTyOfConv mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, check⟩ :=
+    zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+/-- The one typing premise of reflexivity types both handles. -/
+theorem RowRefl.typing (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    ∃ p, PremAt mem CallOk advPtr bundlePtr (mem (advPtr + 2#64)).1 p ∧
+      TypesLeft (rowFact mem advPtr) (readHash4 mem p) ∧
+      factB (rowFact mem advPtr) = factA (readHash4 mem p) := by
+  obtain ⟨p, q, _, ty, hab⟩ := RowRefl.of_eval hok hlog hsub
+  exact ⟨p, q, ty, hab.symm.trans ty.2.2.1⟩
+
+end EqStructRows
+
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms

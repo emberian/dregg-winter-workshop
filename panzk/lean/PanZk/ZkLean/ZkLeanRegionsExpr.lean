@@ -123,6 +123,37 @@ def ExprCert (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop) (mem
     (EnvLeaf H Q CallOk mem b) mem (lo32 (mem itemPtr).1).toNat
     (readHash4 mem (mem ret).1) (readHash4 mem (mem ret).2)
 
+/-- The two allocations of `R_6` link the scoped hash reply and the request
+for this bundle to the very pointers used by the successful `R_2` call. -/
+theorem EnvLeaf.of_open {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → Prop}
+    {mem : Heap} {b el req idx path ret f f' u v w x : BitVec 64} {leaf : Block64}
+    (hashed : ScopedSemSponge H Q
+      ([leaf.1, leaf.2.1, leaf.2.2.1, leaf.2.2.2.1, leaf.2.2.2.2.1, leaf.2.2.2.2.2.1,
+        leaf.2.2.2.2.2.2.1, leaf.2.2.2.2.2.2.2] ++ [u, v, w, x]))
+    (data : mem el = (u, v) ∧ mem (el ^^^ 1#64) = (w, x))
+    (request : mem req = ((mem (b + 10#64)).1 &&& 0xFF#64 ||| idx <<< 16, path) ∧
+      mem (req ^^^ 1#64) = (b, 0#64))
+    (call : CallOk ⟨2#64, el, req, f, ret, f', 0#64, []⟩) :
+    EnvLeaf H Q CallOk mem b leaf :=
+  ⟨hashed.1, el, req, idx, path, ret, (readHash4_of_alloc data.1 data.2).trans hashed.2,
+    readHash4_of_alloc request.1 request.2, f, f', call⟩
+
+/-- For application and binder nodes the second sponge query takes the four
+words of the first reply. Both blocks belong to the same query scope. -/
+theorem ENode.of_pair {H : Sponge64} {Q : Block64 → Prop} {a b : Hash256}
+    {w p0 p1 p2 p3 h0 h1 h2 h3 : BitVec 64}
+    (pair : ScopedSemSponge H Q
+      ([a.1, a.2.1, a.2.2.1, a.2.2.2, b.1, b.2.1, b.2.2.1, b.2.2.2] ++ [p0, p1, p2, p3]))
+    (node : ScopedSemSponge H Q
+      ([domExprNode, w &&& 0xFFFFFFFF#64, p0, p1, p2, p3, 0#64, 0#64] ++ [h0, h1, h2, h3])) :
+    Q (hashPairBlock a b) ∧
+      ∀ x, x = hashPair H a b → ENode H Q w x.1 x.2.1 x.2.2.1 x.2.2.2 0#64 0#64 (h0, h1, h2, h3) := by
+  obtain ⟨hq, hp⟩ := pair_block (a := a) (b := b) pair
+  refine ⟨hq, ?_⟩
+  rintro x rfl
+  rw [← hp]
+  exact node
+
 /-- **`R_6` certifies a leaf row.** -/
 theorem zlCheckExprLeafSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     (mem : Heap) (CallOk : SRec → Prop) (itemPtr b fuelIn : BitVec 64) (rs : List Reply)
@@ -154,13 +185,11 @@ theorem zlCheckExprLeafSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     by_cases hz : (mem itemPtr).2 >>> 10 &&& 1#64 = 0#64
     · exact Or.inl hz
     · zl_fire [hz] at hn13 he14 he16 he18 he20
-      refine Or.inr ⟨hn13, readHash4 mem (mem (itemPtr + 3#64)).2, he14.1, v139, v142, (mem (itemPtr + 3#64)).1, (mem (itemPtr + 2#64)).2, v143, ?_, ?_, ⟨_, _, he20⟩⟩
-      · rw [readHash4_of_alloc he16.1 he16.2]; exact he14.2
-      · exact readHash4_of_alloc he18.1 he18.2
+      refine Or.inr ⟨hn13, readHash4 mem (mem (itemPtr + 3#64)).2, ?_⟩
+      exact EnvLeaf.of_open (idx := (mem (itemPtr + 3#64)).1) he14 he16 he18 he20
   · exact .lit hT ⟨hn8, hn9, hn10, hn11⟩ hnf0 he22
-  · refine .closedLeaf hT ⟨hn8, hn9, hn10, hn11⟩ hnf0 ⟨he14.1, v139, v142, (mem (itemPtr + 3#64)).1, (mem (itemPtr + 2#64)).2, v143, ?_, ?_, ⟨_, _, he20⟩⟩
-    · rw [readHash4_of_alloc he16.1 he16.2]; exact he14.2
-    · exact readHash4_of_alloc he18.1 he18.2
+  · refine .closedLeaf hT ⟨hn8, hn9, hn10, hn11⟩ hnf0 ?_
+    exact EnvLeaf.of_open (idx := (mem (itemPtr + 3#64)).1) he14 he16 he18 he20
 
 /-- **`R_7` certifies a compound row.** -/
 theorem zlCheckExprNodeSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
@@ -183,15 +212,15 @@ theorem zlCheckExprNodeSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
   generalize hT : (mem itemPtr).2 &&& 255#64 = T at *
   rcases hn1 with ((h | h | h) | h) | h <;> rw [h] at hT <;>
     zl_fire [h] at hn3 hn4 he5 he7 hn9 hn10 hn11 hn12 hn13 he14 he16 hhash165
-  · obtain ⟨hq, hp⟩ := pair_block (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14
-    refine .app v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq ?_
-    rintro x rfl; rw [← hp]; exact hhash165
-  · obtain ⟨hq, hp⟩ := pair_block (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14
-    refine .binder false v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq ?_
-    rintro x rfl; rw [← hp]; exact hhash165
-  · obtain ⟨hq, hp⟩ := pair_block (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14
-    refine .binder true v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq ?_
-    rintro x rfl; rw [← hp]; exact hhash165
+  · obtain ⟨hq, hn⟩ := ENode.of_pair (w := (mem itemPtr).2)
+      (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14 hhash165
+    exact .app v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq hn
+  · obtain ⟨hq, hn⟩ := ENode.of_pair (w := (mem itemPtr).2)
+      (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14 hhash165
+    exact .binder false v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq hn
+  · obtain ⟨hq, hn⟩ := ENode.of_pair (w := (mem itemPtr).2)
+      (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14 hhash165
+    exact .binder true v62 v63 hT hn2 hn3 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨hn9, hn11, hn10, hn12⟩ hn13 hq hn
   · obtain ⟨hq, hp⟩ := pair_block (a := readHash4 mem (v62 + 2#64)) (b := readHash4 mem (v63 + 2#64)) he14
     obtain ⟨hq', hp'⟩ := pair_block (a := (v159, v160, v161, v162)) (b := readHash4 mem (v64 + 2#64)) he16
     refine .letE v62 v63 v64 hT hn2 hn3 hn4 ⟨_, _, hcall60⟩ ⟨_, _, he5⟩ ⟨_, _, he7⟩

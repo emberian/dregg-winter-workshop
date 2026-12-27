@@ -44,6 +44,33 @@ theorem stepTablePinned_of_certs {H : Sponge64} {QRun : Block64 → Prop} {mem :
   intro k hk
   exact (hS k hk hk).1
 
+/-- At the root, `R_3` certified the counted slots and `R_10` checked the
+environment order. Transport those bounds to the extracted DAG so its traversals
+use the certificates and pins for the very same bundle. -/
+theorem ZkHolRootContract.checkedTables {H : Sponge64} {QRun : Block64 → Prop} {mem : Heap}
+    {hdrPtr modeFlag ret : BitVec 64} (root : ZkHolRootContract H QRun mem hdrPtr modeFlag ret)
+    (tbExt : Tables) :
+    let b := (readHash4 mem (hdrPtr + 2#64)).2.2.2
+    let D := extractHolDag mem b tbExt
+    EnvTableSorted mem b ∧ MemoTablePinned mem b ∧ StepTablePinned mem b ∧
+    (∀ i < D.w.ar.length, NodeSemHashStep H QRun D.w.ar (extractHolSemAt mem b) i) ∧
+    (∀ j < D.w.memo.length, MemoEntryCert mem b j) ∧
+    (∀ k < D.steps.length, StepEntryCert H QRun mem b k) := by
+  let b := (readHash4 mem (hdrPtr + 2#64)).2.2.2
+  dsimp only [ZkHolRootContract] at root
+  obtain ⟨_, _, _, _, _, _, _, _, nodes, memos, steps, sorted, _⟩ := root
+  refine ⟨sorted, memoTablePinned_of_certs memos, stepTablePinned_of_certs steps, ?_, ?_, ?_⟩
+  · intro i hi
+    have h : i < (extractHolArena mem b).length := hi
+    exact (nodes i (by rw [← extractHolArena_length]; exact h) h).2.2.1
+  · intro j hj
+    have h : j < (extractHolMemo mem b).length := hj
+    rw [extractHolMemo_length] at h
+    exact memos j h
+  · intro k hk
+    apply steps k
+    simpa only [extractHolDag, List.length_map, List.length_range] using hk
+
 /-- Canonical 256-bit closed-mode `settled_root` settled at `readHash4 mem rec.ret`. -/
 def holClosedSettledRoot (H : Sponge64) (thRoot : Digest48) (thDepth : Nat)
     (goalHash : Digest48) (modeFlag : BitVec 64) : Hash256 :=
@@ -114,14 +141,14 @@ theorem zkHolRootContract_implies_deriv
       let nStrs := (mem (bundlePtr + 12#64)).2
       let tbExt := extendHolTables tb nNames.toNat nStrs.toNat
       let D := extractHolDag mem bundlePtr tbExt
+      obtain ⟨hEnvSort, hMemoPin, hStepPin, hSemAll, hMemoCerts, hStepCerts⟩ :=
+        hRoot.checkedTables tbExt
       dsimp only [ZkHolRootContract] at hRoot
       obtain ⟨hThD30, hNAPos, hNSPos, hNEnvGe2, hTargetLt, hTHypsLt, hTConclLt,
-        hThEqs, hNodeCerts, hMemoCerts, hStepCerts, hEnvSort,
+        hThEqs, hNodeCerts, _, _, _,
         ⟨sortIdxs, hSortLen, hSortIn, hSortStrict⟩, hGoalEqs, hSettled⟩ := hRoot
       obtain ⟨pEq0, pAr1, pBo2, pNdN, pNdS, pLenN, pLenS, pAgN, pAgS⟩ :=
         extendHolTables_props hTbWf nNames.toNat nStrs.toNat
-      have hMemoPin : MemoTablePinned mem bundlePtr := memoTablePinned_of_certs hMemoCerts
-      have hStepPin : StepTablePinned mem bundlePtr := stepTablePinned_of_certs hStepCerts
       have hArLen : (extractHolArena mem bundlePtr).length =
           ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat :=
         extractHolArena_length mem bundlePtr
@@ -177,7 +204,7 @@ theorem zkHolRootContract_implies_deriv
           rw [List.getElem?_map, List.getElem?_range hjNM]
           rfl
         rw [hGetM]
-        exact (hMemoCerts j hjNM (by rw [extractHolMemo_length]; exact hjNM)).2 hMemoPin hEnvSort tbExt hTablesOk
+        exact (hMemoCerts j hjR hjR).2 hMemoPin hEnvSort tbExt hTablesOk
       have hBaseOk : baseOk D.w = true := by
         unfold baseOk
         simp [hArenaOk, hTablesOk, hEnvsOk, hMemoAllOk, hAbsCov]
@@ -200,7 +227,7 @@ theorem zkHolRootContract_implies_deriv
           rw [List.getElem?_map, List.getElem?_range hkNS]
           rfl
         rw [hGetS]
-        exact ((hStepCerts k hkNS hkNS).2 hMemoPin hStepPin tbExt).1
+        exact ((hStepCerts k hkR hkNS).2 hMemoPin hStepPin tbExt).1
       have hCheckDag : checkDag D = true := by
         unfold checkDag
         rw [Bool.and_eq_true]
@@ -221,11 +248,6 @@ theorem zkHolRootContract_implies_deriv
         refine ⟨stepAt D targetStepIdx.toNat, List.mem_of_getElem? hStepGet, ?_⟩
         simp only [Bool.and_eq_true, beq_iff_eq]
         exact ⟨hSH, hSC⟩
-      have hSemAll : ∀ k < D.w.ar.length, NodeSemHashStep H QRun D.w.ar (extractHolSemAt mem bundlePtr) k := by
-        intro k hk
-        have hkNA : k < ((mem (bundlePtr + 13#64)).2 &&& 0xFFFFF#64).toNat := by
-          simpa [D, extractHolDag, extractHolWitness, hArLen] using hk
-        exact (hNodeCerts k hkNA (by rw [hArLen]; exact hkNA)).2.2.1
       have hTreeRootEq : readHash4 mem bundlePtr = thTree.root ∧
           ((mem (bundlePtr + 13#64)).1 &&& 0xFF#64) = BitVec.ofNat 64 thDepth ∧
           ((mem (bundlePtr + 13#64)).1 &&& 0xFF#64).toNat = thDepth := by
@@ -266,7 +288,7 @@ theorem zkHolRootContract_implies_deriv
         unfold isHolAxiomStepAt at hkIsAx
         dsimp only at hkIsAx
         rw [beq_iff_eq] at hkIsAx
-        obtain ⟨_, hAxOpen⟩ := (hStepCerts k hkRange hkRange).2 hMemoPin hStepPin tbExt
+        obtain ⟨_, hAxOpen⟩ := (hStepCerts k (by rw [hStepsLen]; exact hkRange) hkRange).2 hMemoPin hStepPin tbExt
         obtain ⟨hAhLt, hAcLt, hRawLt, path, hPathLen, hqP, hqL, hqClimb, hClimb⟩ := hAxOpen hkIsAx
         rw [hTreeRootEq.1] at hClimb
         rw [hTreeRootEq.2.2] at hRawLt hPathLen
@@ -397,6 +419,18 @@ theorem zkHolSemBook_all_regions_satisfy (H : Sponge64) (QRun : Block64 → Prop
   · exact zhEnvSortSrc_satisfies H QRun
   · exact zhFoldBusSrc_satisfies H QRun
 
+/-- An accepting entry of the scoped book supplies the root contract, including
+the recursive table checks, before any statement or collision assumptions enter. -/
+theorem ZkHolRootContract.of_run {H : Sponge64} {QRun : Block64 → Prop} {mem : Heap} {rec : SRec}
+    (hsem : BookSem zkHolSemBook mem (ScopedSemSponge H QRun) rec)
+    (hentry : rec.region = 0#64) (hcarry : rec.carry = []) (hok : rec.status = 0#64) :
+    ZkHolRootContract H QRun mem rec.arg0 rec.arg1 rec.ret := by
+  have h := prove_sembook_sound zkHolSemBook 0 zkHolSemBook_anchors_ok
+    (ScopedSemSponge H QRun) (zkHolContracts H QRun)
+    (zkHolSemBook_all_regions_satisfy H QRun) mem rec hsem hentry hok
+  rw [hcarry] at h
+  exact h
+
 /-- Trace-Scoped Whole-Book Soundness of `zkHolSemBook`:
 Any execution `BookSem zkHolSemBook mem (SemSponge H) rec` of the emitted 12-region
 `PanZk.ZkLean.SemVmBook.zkHolSemBook` at entry region `0#64` (`zhRootSrc`) with `rec.carry = []`,
@@ -459,11 +493,7 @@ theorem zkHolSemBook_regions_sound
                 w5 := (readHash4 mem (rec.arg0 + 6#64)).2.1 }
               rec.arg1)) := by
   obtain ⟨traceBlocks, hQueried, hScopedSem⟩ := bookSem_extract_spongeQueries hsem
-  have hContract := prove_sembook_sound zkHolSemBook 0 zkHolSemBook_anchors_ok
-    (ScopedSemSponge H (· ∈ traceBlocks)) (zkHolContracts H (· ∈ traceBlocks))
-    (zkHolSemBook_all_regions_satisfy H (· ∈ traceBlocks))
-    mem rec hScopedSem hentry hok
-  rw [hcarry] at hContract
+  have hContract := ZkHolRootContract.of_run hScopedSem hentry hcarry hok
   exact ⟨traceBlocks, hQueried,
     zkHolRootContract_implies_deriv H (· ∈ traceBlocks) mem rec.arg0 rec.arg1 rec.ret hContract
       tb hTbWf tablesDigest thDepth hthDepth thTree theoryAxioms hTree

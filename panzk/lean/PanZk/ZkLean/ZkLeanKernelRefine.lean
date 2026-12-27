@@ -21,6 +21,8 @@ What the book's records mean over decoded tables, and the theorems that the rule
   `zlCheckBindIotaSrc_refines_kernel` (`R_11`): every run of the region that does not trap returns a
   record that denotes, on every row, given `CalleesOk`.
 
+The row soundness lemmas take the successful evaluation, its checked log and the selector.
+For `R_9` they also return the class, so the dispatcher can replace the last word by zero.
 `CalleesOk` is a hypothesis of all of them. `ZkLeanFacts` discharges it over a run of the book (the
 entries from the certified tables, the facts by induction on rank), and `ZkLeanWholeBook` reads the
 goal's typing off an accepted root.
@@ -479,9 +481,18 @@ theorem LvlEntryDenotes.equiv_zero {idx : Nat} {p : BitVec 64} (h : LvlEntryDeno
 
 /-! ## 4. `R_11`: binders, `β`, `ζ`, proof irrelevance, literals and `ι` -/
 
-theorem RowBeta.sound (hc : Callees) (h : RowBeta mem CallOk advPtr bundlePtr) : Denotes := by
+section BindIotaRows
+variable {sponge : SpongeRel} {fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowBeta.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    Denotes := by
   obtain ⟨eL, eLam, p1, p2, p3, ePi, eBody, oL, oLam, q1, q2, q3, oPi, oBody, c0, tL, tLam, i1, a1, a2, a3,
-    c2, g2, b1, tPi, dom, c3, g3, b2, b3, cod⟩ := h
+    c2, g2, b1, tPi, dom, c3, g3, b2, b3, cod⟩ :=
+    RowBeta.of_eval hok hlog hsub
   have hL := (hc.exprLo oL).app tL
   have hLam := (hc.exprLo oLam).lam tLam
   have hPi := (hc.exprHi oPi).forallE tPi
@@ -496,8 +507,10 @@ theorem RowBeta.sound (hc : Callees) (h : RowBeta mem CallOk advPtr bundlePtr) :
   rw [hL, hLam, ← h1, ← hB]
   exact .beta h2 h3
 
-theorem RowZetaLet.sound (hc : Callees) (h : RowZetaLet mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, p2, oL, q1, q2, c0, tL, i1, a1, a2, a3, ty⟩ := h
+theorem RowZetaLet.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 1#64) :
+    Denotes := by
+  obtain ⟨eL, p1, p2, oL, q1, q2, c0, tL, i1, a1, a2, a3, ty⟩ :=
+    RowZetaLet.of_eval hok hlog hsub
   have hL := (hc.exprLo oL).letE tL
   have h1 := hc.inst q1 i1
   have h2 := hc.typesLeft q2 ty
@@ -507,8 +520,10 @@ theorem RowZetaLet.sound (hc : Callees) (h : RowZetaLet mem CallOk advPtr bundle
   rw [hL, ← h1]
   exact .zetaLet h2
 
-theorem RowZetaFVar.sound (hc : Callees) (h : RowZetaFVar mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, oL, q1, c0, tL, c1, g1, x1, l1, b1, a1⟩ := h
+theorem RowZetaFVar.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    Denotes := by
+  obtain ⟨eL, p1, oL, q1, c0, tL, c1, g1, x1, l1, b1, a1⟩ :=
+    RowZetaFVar.of_eval hok hlog hsub
   have hL := (hc.exprLo oL).fvar tL
   obtain ⟨d, hd, _, hv⟩ := (hc.prem q1).mem c1
   rw [hv l1, ← g1, x1, a1, b1] at hd
@@ -516,9 +531,11 @@ theorem RowZetaFVar.sound (hc : Callees) (h : RowZetaFVar mem CallOk advPtr bund
   rw [hL]
   exact .zetaFVar hd
 
-theorem RowCongBind.sound (hc : Callees) (h : RowCongBind mem CallOk advPtr bundlePtr) : Denotes := by
+theorem RowCongBind.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    Denotes := by
   obtain ⟨eL, eR, p1, p2, p3, p4, p5, eSA, eC, oL, oR, q1, q2, q3, q4, q5, oSA, oC, c0, tLR, _,
-    c1, g1, a1, b1, tSA, c2, n2, g2, a2, c3, g3, i4, x4, a4, b4, i5, x5, a5, b5, hlam, hpi⟩ := h
+    c1, g1, a1, b1, tSA, c2, n2, g2, a2, c3, g3, i4, x4, a4, b4, i5, x5, a5, b5, hlam, hpi⟩ :=
+    RowCongBind.of_eval hok hlog hsub
   obtain ⟨u, lA, hSA⟩ := (hc.exprHi oSA).sort tSA
   have h1 := (hc.prem q1).conv c1
   obtain ⟨hfr, hG⟩ := ((hc.prem q2).ctx c2).cdecl n2
@@ -550,9 +567,11 @@ theorem RowCongBind.sound (hc : Callees) (h : RowCongBind mem CallOk advPtr bund
     rw [(hc.exprLo oL).forallE t6, (hc.exprHi oR).forallE (tLR ▸ t6), hC, ← h4, ← h5]
     exact .congForall hfr h1 h3
 
-theorem RowEtaLam.sound (hc : Callees) (h : RowEtaLam mem CallOk advPtr bundlePtr) : Denotes := by
+theorem RowEtaLam.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    Denotes := by
   obtain ⟨eL, eApp, p1, p2, ePi, eArg, oL, oApp, q1, q2, oPi, oArg, c0, tL, tApp, tArg, dArg,
-    c1, g1, a1, cB, tPi, dom, ⟨c2, op2, n2⟩, k2, a2, b2⟩ := h
+    c1, g1, a1, cB, tPi, dom, ⟨c2, op2, n2⟩, k2, a2, b2⟩ :=
+    RowEtaLam.of_eval hok hlog hsub
   have hArg := (hc.exprHi oArg).bvar tArg
   have hPi := (hc.exprHi oPi).forallE tPi
   have h1 := (hc.prem q1).typing c1
@@ -564,8 +583,10 @@ theorem RowEtaLam.sound (hc : Callees) (h : RowEtaLam mem CallOk advPtr bundlePt
   rw [(hc.exprLo oL).lam tL, (hc.exprHi oApp).app tApp, hArg, cB, hPi, dom, ← h2]
   exact .etaLam h1
 
-theorem RowProofIrrel.sound (hc : Callees) (h : RowProofIrrel mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, p3, eS, lS, q1, q2, q3, oS, olS, c0, c1, c2, c3, g1, g2, g3, a2, a3, b2, b3, hC, tS, hp, hv⟩ := h
+theorem RowProofIrrel.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    Denotes := by
+  obtain ⟨p1, p2, p3, eS, lS, q1, q2, q3, oS, olS, c0, c1, c2, c3, g1, g2, g3, a2, a3, b2, b3, hC, tS, hp, hv⟩ :=
+    RowProofIrrel.of_eval hok hlog hsub
   obtain ⟨u, lu, hS⟩ := (hc.exprHi oS).sort tS
   obtain ⟨hz, hcl⟩ := (hc.lvl olS).equiv_zero hp hv lu
   have h1 := (hc.prem q1).typing c1
@@ -581,8 +602,10 @@ theorem RowProofIrrel.sound (hc : Callees) (h : RowProofIrrel mem CallOk advPtr 
     rw [(Level.equiv_iff _ _).1 hz]; exact Nat.zero_lt_succ _
   exact .proofIrrel (h1.conv (.sortEq hz rfl (.sort low (level_paramsIn_of_closed hcl _)))) h2 h3
 
-theorem RowNatLit.sound (hc : Callees) (h : RowNatLit mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, eR, oL, q1, oR, c0, tL, ty, hids, hzero, hsucc⟩ := h
+theorem RowNatLit.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    Denotes := by
+  obtain ⟨eL, p1, eR, oL, q1, oR, c0, tL, ty, hids, hzero, hsucc⟩ :=
+    RowNatLit.of_eval hok hlog hsub
   have hL := (hc.exprLo oL).lit tL
   have h1 := hc.typesLeft q1 ty
   have hn := hc.natIds hids
@@ -610,9 +633,11 @@ theorem RowNatLit.sound (hc : Callees) (h : RowNatLit mem CallOk advPtr bundlePt
     rw [(hc.exprHi oR).app tR, hSc, dSc, (hc.exprHi oPr).lit tPr]
     exact .natLitSucc hn h1
 
-theorem RowTyLam.sound (hc : Callees) (h : RowTyLam mem CallOk advPtr bundlePtr) : Denotes := by
+theorem RowTyLam.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    Denotes := by
   obtain ⟨eL, eR, p1, p2, p3, p4, p5, eSA, oL, oR, q1, q2, q3, q4, q5, oSA, c0, tL, tR, dLR,
-    c1, g1, a1, tSA, c2, n2, g2, a2, c3, g3, i4, x4, a4, b4, i5, x5, a5, b5⟩ := h
+    c1, g1, a1, tSA, c2, n2, g2, a2, c3, g3, i4, x4, a4, b4, i5, x5, a5, b5⟩ :=
+    RowTyLam.of_eval hok hlog hsub
   obtain ⟨u, _, hSA⟩ := (hc.exprHi oSA).sort tSA
   have h1 := (hc.prem q1).typing c1
   obtain ⟨hfr, hG⟩ := ((hc.prem q2).ctx c2).cdecl n2
@@ -628,9 +653,11 @@ theorem RowTyLam.sound (hc : Callees) (h : RowTyLam mem CallOk advPtr bundlePtr)
   rw [(hc.exprLo oL).lam tL, (hc.exprHi oR).forallE tR, ← dLR, ← h4, ← h5]
   exact .lam hfr h1 h3
 
-theorem RowTyPi.sound (hc : Callees) (h : RowTyPi mem CallOk advPtr bundlePtr) : Denotes := by
+theorem RowTyPi.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    Denotes := by
   obtain ⟨eL, eR, p1, p2, p3, p4, eSA, eSB, lI, oL, oR, q1, q2, q3, q4, oSA, oSB, oI, c0, tL, tR,
-    c1, g1, a1, tSA, c2, n2, g2, a2, c3, g3, tSB, tI, k1, k2, i4, x4, a4, b4⟩ := h
+    c1, g1, a1, tSA, c2, n2, g2, a2, c3, g3, tSB, tI, k1, k2, i4, x4, a4, b4⟩ :=
+    RowTyPi.of_eval hok hlog hsub
   obtain ⟨u, lA, hSA⟩ := (hc.exprHi oSA).sort tSA
   obtain ⟨v, lB, hSB⟩ := (hc.exprHi oSB).sort tSB
   obtain ⟨w, lC, hR⟩ := (hc.exprHi oR).sort tR
@@ -651,10 +678,12 @@ theorem RowTyPi.sound (hc : Callees) (h : RowTyPi mem CallOk advPtr bundlePtr) :
   rw [(hc.exprLo oL).forallE tL, hR, ← h4]
   exact .forallE hfr h1 h3
 
-theorem RowTyLet.sound (hc : Callees) (h : RowTyLet mem CallOk advPtr bundlePtr) : Denotes := by
+theorem RowTyLet.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 9#64) :
+    Denotes := by
   obtain ⟨eL, p1, p2, p3, p4, p5, p6, p7, eSA, oL, q1, q2, q3, q4, q5, q6, q7, oSA, c0, tL,
     c1, g1, a1, tSA, c2, g2, a2, b2, c3, n3, g3, a3, b3, c4, g4, i5, x5, a5, b5, i6, x6, a6,
-    i7, v7, a7, b7⟩ := h
+    i7, v7, a7, b7⟩ :=
+    RowTyLet.of_eval hok hlog hsub
   obtain ⟨u, _, hSA⟩ := (hc.exprHi oSA).sort tSA
   have h1 := (hc.prem q1).typing c1
   have h2 := (hc.prem q2).typing c2
@@ -674,12 +703,15 @@ theorem RowTyLet.sound (hc : Callees) (h : RowTyLet mem CallOk advPtr bundlePtr)
   rw [(hc.exprLo oL).letE tL, ← h5, ← h7]
   exact .letE hfr h1 h2 h4
 
+omit hok hlog in
 theorem mkApps_snoc (f : Expr) (as : List Expr) (a : Expr) :
     Expr.mkApps f (as ++ [a]) = .app (Expr.mkApps f as) a := by
   rw [mkApps_append]; rfl
 
-theorem RowIStart.sound (hc : Callees) (h : RowIStart mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, q1, c0, c1, g1, l0, a1, b1, c1'⟩ := h
+theorem RowIStart.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 10#64) :
+    Denotes := by
+  obtain ⟨p1, q1, c0, c1, g1, l0, a1, b1, c1'⟩ :=
+    RowIStart.of_eval hok hlog hsub
   have hs := ((hc.prem q1).schema c1).1
   refine .ofWalk c0 ?_
   rw [g1, hs]
@@ -687,8 +719,10 @@ theorem RowIStart.sound (hc : Callees) (h : RowIStart mem CallOk advPtr bundlePt
   · rw [l0]; simp
   · rw [l0]; simp
 
-theorem RowIStep.sound (hc : Callees) (h : RowIStep mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, eL, eR, q1, q2, oL, oR, c0, c1, c2, g1, g2, l0, _, hpre, hpost, hkeep⟩ := h
+theorem RowIStep.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 11#64) :
+    Denotes := by
+  obtain ⟨p1, p2, eL, eR, q1, q2, oL, oR, c0, c1, c2, g1, g2, l0, _, hpre, hpost, hkeep⟩ :=
+    RowIStep.of_eval hok hlog hsub
   obtain ⟨hs, hsch⟩ := (hc.prem q1).schema c1
   have hw := (hc.prem q2).walk c2
   rw [← g2, g1, hs] at hw
@@ -740,8 +774,10 @@ theorem RowIStep.sound (hc : Callees) (h : RowIStep mem CallOk advPtr bundlePtr)
         rw [(hc.exprHi oR).app tR, r1, r2, ← k2, hB, List.drop_append_of_le_length (by omega),
           ← List.append_assoc, mkApps_snoc]
 
-theorem RowIota.sound (hc : Callees) (h : RowIota mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, p2, p3, oL, q1, q2, q3, c0, c1, c2, g12, hj, tL, k1, k2, b1, ty⟩ := h
+theorem RowIota.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 12#64) :
+    Denotes := by
+  obtain ⟨eL, p1, p2, p3, oL, q1, q2, q3, c0, c1, c2, g12, hj, tL, k1, k2, b1, ty⟩ :=
+    RowIota.of_eval hok hlog hsub
   have hy := hc.typesLeft q3 ty
   obtain ⟨hs, rn, kn, us, cus, lps, ri, rule, hrH, hkH, hri, hrule, hus, hnp, hnk, hm, hdp, hrhs⟩ :=
     (hc.prem q2).schema c2
@@ -762,11 +798,22 @@ theorem RowIota.sound (hc : Callees) (h : RowIota mem CallOk advPtr bundlePtr) :
   rw [eL', b1, hB, hrhs, hm, hdp]
   exact hiota
 
+end BindIotaRows
+
 /-! ## 5. `R_10`: application, sorts, constants' universes, operations and hashes -/
 
-theorem RowCongApp.sound (hc : Callees) (h : RowCongApp mem CallOk advPtr bundlePtr) : Denotes := by
+section CongSubstAppRows
+variable {sponge : SpongeRel} {fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckCongSubstAppSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckCongSubstAppSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowCongApp.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    Denotes := by
   obtain ⟨eL, eR, p1, p2, ePi, eBody, oL, oR, q1, q2, oPi, oBody, c0, tL, tR, c1, c2, g1, g2,
-    a1, b1, a2, b2, tPi, dom, cod⟩ := h
+    a1, b1, a2, b2, tPi, dom, cod⟩ :=
+    RowCongApp.of_eval hok hlog hsub
   have hPi := (hc.exprHi oPi).forallE tPi
   have h1 := (hc.prem q1).conv c1
   have h2 := (hc.prem q2).conv c2
@@ -777,8 +824,10 @@ theorem RowCongApp.sound (hc : Callees) (h : RowCongApp mem CallOk advPtr bundle
   rw [(hc.exprLo oL).app tL, (hc.exprHi oR).app tR, ← hB]
   exact .congApp h1 h2
 
-theorem RowLevels.sound (hc : Callees) (h : RowLevels mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, p1, oL, oR, q1, c0, ty, tLR, lp, _, hsort, hconst⟩ := h
+theorem RowLevels.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    Denotes := by
+  obtain ⟨eL, eR, p1, oL, oR, q1, c0, ty, tLR, lp, _, hsort, hconst⟩ :=
+    RowLevels.of_eval hok hlog hsub
   have h1 := hc.typesLeft q1 ty
   have hlp := (hc.exprHi oR).noLParam lp
   refine .ofConv c0 ?_
@@ -817,8 +866,10 @@ theorem RowLevels.sound (hc : Callees) (h : RowLevels mem CallOk advPtr bundlePt
     rw [hL, hR, ← d1]
     exact .constLevels huv hv h1
 
-theorem RowTySort.sound (hc : Callees) (h : RowTySort mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, lL, lR, oL, oR, olL, olR, c0, tL, lp, tR, tlR, k, _, b8, low⟩ := h
+theorem RowTySort.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    Denotes := by
+  obtain ⟨eL, eR, lL, lR, oL, oR, olL, olR, c0, tL, lp, tR, tlR, k, _, b8, low⟩ :=
+    RowTySort.of_eval hok hlog hsub
   obtain ⟨u, lu, hL⟩ := (hc.exprLo oL).sort tL
   obtain ⟨v, lv, hR⟩ := (hc.exprHi oR).sort tR
   obtain ⟨u', hu, hv⟩ := (hc.lvl olR).succ tlR
@@ -834,16 +885,20 @@ theorem RowTySort.sound (hc : Callees) (h : RowTySort mem CallOk advPtr bundlePt
   rw [hL, hR]
   exact .sort hlow (level_paramsIn_of_closed (hlp u (by simp [Expr.levels])) _)
 
-theorem RowTyFVar.sound (hc : Callees) (h : RowTyFVar mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, oL, q1, c0, tL, c1, g1, x1, b1⟩ := h
+theorem RowTyFVar.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    Denotes := by
+  obtain ⟨eL, p1, oL, q1, c0, tL, c1, g1, x1, b1⟩ :=
+    RowTyFVar.of_eval hok hlog hsub
   obtain ⟨d, hd, hty, _⟩ := (hc.prem q1).mem c1
   rw [← g1, ← x1] at hd
   refine .ofTyping c0 ?_
   rw [(hc.exprLo oL).fvar tL, b1, ← hty]
   exact .fvar hd
 
-theorem RowTyLit.sound (hc : Callees) (h : RowTyLit mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, lR, oL, oR, olR, c0, tL, tR, tlR, hids, d1, _⟩ := h
+theorem RowTyLit.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    Denotes := by
+  obtain ⟨eL, eR, lR, oL, oR, olR, c0, tL, tR, tlR, hids, d1, _⟩ :=
+    RowTyLit.of_eval hok hlog hsub
   obtain ⟨us, lus, hR⟩ := (hc.exprHi oR).const tR
   have := (hc.lvl olR).nil tlR
   rw [lus] at this; cases this
@@ -851,8 +906,10 @@ theorem RowTyLit.sound (hc : Callees) (h : RowTyLit mem CallOk advPtr bundlePtr)
   rw [(hc.exprLo oL).lit tL, hR, d1]
   exact .lit (hc.natIds hids)
 
-theorem RowTyApp.sound (hc : Callees) (h : RowTyApp mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, p1, p2, ePi, eBody, oL, q1, q2, oPi, oBody, c0, tL, c1, c2, g1, g2, a1, a2, tPi, dom, cod⟩ := h
+theorem RowTyApp.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    Denotes := by
+  obtain ⟨eL, p1, p2, ePi, eBody, oL, q1, q2, oPi, oBody, c0, tL, c1, c2, g1, g2, a1, a2, tPi, dom, cod⟩ :=
+    RowTyApp.of_eval hok hlog hsub
   have hPi := (hc.exprHi oPi).forallE tPi
   have h1 := (hc.prem q1).typing c1
   have h2 := (hc.prem q2).typing c2
@@ -863,8 +920,10 @@ theorem RowTyApp.sound (hc : Callees) (h : RowTyApp mem CallOk advPtr bundlePtr)
   rw [(hc.exprLo oL).app tL, ← hB]
   exact .app h1 h2
 
-theorem RowOpKeep.sound (hc : Callees) (h : RowOpKeep mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, oL, c0, hab, _, h01, h2, h3⟩ := h
+theorem RowOpKeep.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    Denotes := by
+  obtain ⟨eL, oL, c0, hab, _, h01, h2, h3⟩ :=
+    RowOpKeep.of_eval hok hlog hsub
   have hL := hc.exprLo oL
   refine .ofOp c0 ⟨fun hlt => ?_, fun h3' ps us => ?_⟩
   · rw [← hab]
@@ -892,8 +951,10 @@ theorem RowOpKeep.sound (hc : Callees) (h : RowOpKeep mem CallOk advPtr bundlePt
   · rw [← hab]
     exact instLevels_of_closed _ _ _ (hL.noLParam (h3 h3').1)
 
-theorem RowOpLeaf.sound (hc : Callees) (h : RowOpLeaf mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, oL, oR, c0, hlt, tags, hinst, hlift, habs⟩ := h
+theorem RowOpLeaf.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    Denotes := by
+  obtain ⟨eL, eR, oL, oR, c0, hlt, tags, hinst, hlift, habs⟩ :=
+    RowOpLeaf.of_eval hok hlog hsub
   have hL := hc.exprLo oL
   have hR := hc.exprHi oR
   -- a leaf that is not a bound variable
@@ -974,8 +1035,10 @@ theorem RowOpLeaf.sound (hc : Callees) (h : RowOpLeaf mem CallOk advPtr bundlePt
       · obtain ⟨us, _, h⟩ := hL.const t; rw [h]; rfl
       · rw [hL.lit t]; rfl
 
-theorem RowOpCong.sound (hc : Callees) (h : RowOpCong mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, p1, oL, oR, q1, c0, hlt, tLR, tags, hproj, i1, v1, k1, a1, b1, h2, h3⟩ := h
+theorem RowOpCong.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 9#64) :
+    Denotes := by
+  obtain ⟨eL, eR, p1, oL, oR, q1, c0, hlt, tLR, tags, hproj, i1, v1, k1, a1, b1, h2, h3⟩ :=
+    RowOpCong.of_eval hok hlog hsub
   have hL := hc.exprLo oL
   have hR := hc.exprHi oR
   have cutS : (factN3 row + 1#64).toNat = (factN3 row).toNat + 1 := by
@@ -1017,9 +1080,10 @@ theorem RowOpCong.sound (hc : Callees) (h : RowOpCong mem CallOk advPtr bundlePt
     · exact absurd t t9
   rw [hL.app t4, hR.app (tLR ▸ t4), opFn_app, c1, cc]
 
-theorem RowHashEquiv.sound (hH : SpongeInjOn H QExpr) (hc : Callees)
-    (h : RowHashEquiv mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨eL, eR, p1, oL, oR, q1, c0, ty, heq⟩ := h
+theorem RowHashEquiv.sound (hH : SpongeInjOn H QExpr) (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 10#64) :
+    Denotes := by
+  obtain ⟨eL, eR, p1, oL, oR, q1, c0, ty, heq⟩ :=
+    RowHashEquiv.of_eval hok hlog hsub
   have h1 := (hc.exprLo oL).hash
   have h2 := (hc.exprHi oR).hash
   rw [heq] at h1
@@ -1029,30 +1093,51 @@ theorem RowHashEquiv.sound (hH : SpongeInjOn H QExpr) (hc : Callees)
   rw [← e]
   exact .refl ht
 
+end CongSubstAppRows
+
 /-! ## 6. `R_9`: the structural rules -/
 
-theorem RowRefl.sound (hc : Callees) (h : RowRefl mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, q1, c0, ty, hab⟩ := h
+section EqStructRows
+variable {sponge : SpongeRel} {fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowRefl.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    Denotes ∧ factCls row = 0#64 := by
+  obtain ⟨p1, q1, c0, ty, hab⟩ :=
+    RowRefl.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   refine .ofConv c0 ?_
   rw [← hab]
   exact .refl (hc.typesLeft q1 ty)
 
-theorem RowSymm.sound (hc : Callees) (h : RowSymm mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, q1, c0, c1, g1, a1, b1, t1⟩ := h
+theorem RowSymm.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 1#64) :
+    Denotes ∧ factCls row = 0#64 := by
+  obtain ⟨p1, q1, c0, c1, g1, a1, b1, t1⟩ :=
+    RowSymm.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   refine .ofConv c0 ?_
   rw [g1, a1, b1, t1]
   exact .symm ((hc.prem q1).conv c1)
 
-theorem RowTrans.sound (hc : Callees) (h : RowTrans mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, q1, q2, c0, c1, c2, g1, g2, a1, m, b2, t1, t2⟩ := h
+theorem RowTrans.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    Denotes ∧ factCls row = 0#64 := by
+  obtain ⟨p1, p2, q1, q2, c0, c1, c2, g1, g2, a1, m, b2, t1, t2⟩ :=
+    RowTrans.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   have h1 := (hc.prem q1).conv c1
   have h2 := (hc.prem q2).conv c2
   rw [← g1, ← a1, m, ← t1] at h1
   rw [← g2, ← b2, ← t2] at h2
   exact .ofConv c0 (.trans h1 h2)
 
-theorem RowTyConv.sound (hc : Callees) (h : RowTyConv mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, eS, q1, q2, oS, c0, c1, c2, tS, g1, g2, a1, m, b2⟩ := h
+theorem RowTyConv.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    Denotes ∧ factCls row = 1#64 := by
+  obtain ⟨p1, p2, eS, q1, q2, oS, c0, c1, c2, tS, g1, g2, a1, m, b2⟩ :=
+    RowTyConv.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   obtain ⟨u, _, hS⟩ := (hc.exprHi oS).sort tS
   have h1 := (hc.prem q1).typing c1
   have h2 := (hc.prem q2).conv c2
@@ -1060,17 +1145,22 @@ theorem RowTyConv.sound (hc : Callees) (h : RowTyConv mem CallOk advPtr bundlePt
   rw [← g2, ← b2, hS] at h2
   exact .ofTyping c0 (.conv h1 h2)
 
-theorem RowCloseEmptyCtx.sound (hc : Callees)
-    (h : RowCloseEmptyCtx mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, q1, q2, c0, g0, c1, a1, b1, c2, n2, g12⟩ := h
+theorem RowCloseEmptyCtx.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    Denotes ∧ factCls row = 1#64 := by
+  obtain ⟨p1, p2, q1, q2, c0, g0, c1, a1, b1, c2, n2, g12⟩ :=
+    RowCloseEmptyCtx.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   have h1 := (hc.prem q1).typing c1
   rw [g12, ((hc.prem q2).ctx c2).nil n2, ← a1, ← b1] at h1
   refine .ofTyping c0 ?_
   rw [g0]
   exact h1
 
-theorem RowDelta.sound (hc : Callees) (h : RowDelta mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, q1, q2, c0, c1, a1, b1, ty⟩ := h
+theorem RowDelta.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    Denotes ∧ factCls row = 0#64 := by
+  obtain ⟨p1, p2, q1, q2, c0, c1, a1, b1, ty⟩ :=
+    RowDelta.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   obtain ⟨c, us, lps, v, hA, hv, hus, hB⟩ := (hc.prem q1).delta c1
   have h2 := hc.typesLeft q2 ty
   rw [← a1] at hA
@@ -1080,14 +1170,20 @@ theorem RowDelta.sound (hc : Callees) (h : RowDelta mem CallOk advPtr bundlePtr)
   rw [hB]
   exact .delta hv hus h2
 
-theorem RowTyAxUse.sound (hc : Callees) (h : RowTyAxUse mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, q1, c0, c1, a1, b1, _⟩ := h
+theorem RowTyAxUse.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    Denotes ∧ factCls row = 1#64 := by
+  obtain ⟨p1, q1, c0, c1, a1, b1, _⟩ :=
+    RowTyAxUse.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   refine .ofTyping c0 ?_
   rw [a1, b1]
   exact (hc.prem q1).constTy c1 _
 
-theorem RowConvType.sound (hc : Callees) (h : RowConvType mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, p2, eS, q1, q2, oS, c0, c1, c2, tS, g1, g2, a1, b1, m, t2⟩ := h
+theorem RowConvType.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    Denotes ∧ factCls row = 0#64 := by
+  obtain ⟨p1, p2, eS, q1, q2, oS, c0, c1, c2, tS, g1, g2, a1, b1, m, t2⟩ :=
+    RowConvType.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   obtain ⟨u, _, hS⟩ := (hc.exprHi oS).sort tS
   have h1 := (hc.prem q1).conv c1
   have h2 := (hc.prem q2).conv c2
@@ -1095,11 +1191,16 @@ theorem RowConvType.sound (hc : Callees) (h : RowConvType mem CallOk advPtr bund
   rw [← g2, ← t2, hS] at h2
   exact .ofConv c0 (.convType h1 h2)
 
-theorem RowTyOfConv.sound (hc : Callees) (h : RowTyOfConv mem CallOk advPtr bundlePtr) : Denotes := by
-  obtain ⟨p1, q1, c0, c1, g1, a1, b1⟩ := h
+theorem RowTyOfConv.sound (hc : Callees) (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    Denotes ∧ factCls row = 1#64 := by
+  obtain ⟨p1, q1, c0, c1, g1, a1, b1⟩ :=
+    RowTyOfConv.of_eval hok hlog hsub
+  refine ⟨?_, c0⟩
   refine .ofTyping c0 ?_
   rw [g1, a1, b1]
   exact .ofDefEq ((hc.prem q1).conv c1)
+
+end EqStructRows
 
 end RowSound
 
@@ -1121,37 +1222,37 @@ theorem zlCheckEqStructSrc_refines_kernel
     (hlog : ∀ qr ∈ (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).log,
       EnvLogOk mem sponge CallOk qr) :
     FactRecDenotes T G E S (readHash4 mem (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).ret) := by
-  obtain ⟨hle, hret, h0, h1, h2, h3, h4, h5, h6, h7, h8⟩ :=
+  obtain ⟨hle, hret, _⟩ :=
     zlCheckEqStructSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
   rw [hret]
   match hs : ((mem advPtr).1 &&& 0xFF#64).toNat with
   | 0 =>
-    have h := h0 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, c, _⟩ := h; exact d.last_word (.inl c)
+    obtain ⟨d, c⟩ := RowRefl.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inl c)
   | 1 =>
-    have h := h1 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, c, _⟩ := h; exact d.last_word (.inl c)
+    obtain ⟨d, c⟩ := RowSymm.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inl c)
   | 2 =>
-    have h := h2 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, _, _, c, _⟩ := h; exact d.last_word (.inl c)
+    obtain ⟨d, c⟩ := RowTrans.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inl c)
   | 3 =>
-    have h := h3 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, _, _, _, _, c, _⟩ := h; exact d.last_word (.inr c)
+    obtain ⟨d, c⟩ := RowTyConv.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inr c)
   | 4 =>
-    have h := h4 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, _, _, c, _⟩ := h; exact d.last_word (.inr c)
+    obtain ⟨d, c⟩ := RowCloseEmptyCtx.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inr c)
   | 5 =>
-    have h := h5 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, _, _, c, _⟩ := h; exact d.last_word (.inl c)
+    obtain ⟨d, c⟩ := RowDelta.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inl c)
   | 6 =>
-    have h := h6 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, c, _⟩ := h; exact d.last_word (.inr c)
+    obtain ⟨d, c⟩ := RowTyAxUse.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inr c)
   | 7 =>
-    have h := h7 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, _, _, _, _, c, _⟩ := h; exact d.last_word (.inl c)
+    obtain ⟨d, c⟩ := RowConvType.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inl c)
   | 8 =>
-    have h := h8 (bv_of_toNat hs); have d := h.sound hc
-    obtain ⟨_, _, c, _⟩ := h; exact d.last_word (.inr c)
+    obtain ⟨d, c⟩ := RowTyOfConv.sound hok hlog hc (bv_of_toNat hs)
+    exact d.last_word (.inr c)
   | n + 9 => rw [hs] at hle; omega
 
 /-- **`R_10` preserves the judgment.** A run of `zlCheckCongSubstAppSrc` that does not trap returns a
@@ -1165,21 +1266,21 @@ theorem zlCheckCongSubstAppSrc_refines_kernel (hH : SpongeInjOn H QExpr)
       EnvLogOk mem sponge CallOk qr) :
     FactRecDenotes T G E S
       (readHash4 mem (evalSrc zlCheckCongSubstAppSrc advPtr bundlePtr fuelIn [] rs).ret) := by
-  obtain ⟨⟨hle, hne⟩, hret, h0, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ :=
+  obtain ⟨⟨hle, hne⟩, hret, _⟩ :=
     zlCheckStructuralSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
   rw [hret]
   match hs : ((mem advPtr).1 &&& 0xFF#64).toNat with
-  | 0 => exact (h0 (bv_of_toNat hs)).sound hc
+  | 0 => exact RowCongApp.sound hok hlog hc (bv_of_toNat hs)
   | 1 => exact absurd (bv_of_toNat hs) hne
-  | 2 => exact (h2 (bv_of_toNat hs)).sound hc
-  | 3 => exact (h3 (bv_of_toNat hs)).sound hc
-  | 4 => exact (h4 (bv_of_toNat hs)).sound hc
-  | 5 => exact (h5 (bv_of_toNat hs)).sound hc
-  | 6 => exact (h6 (bv_of_toNat hs)).sound hc
-  | 7 => exact (h7 (bv_of_toNat hs)).sound hc
-  | 8 => exact (h8 (bv_of_toNat hs)).sound hc
-  | 9 => exact (h9 (bv_of_toNat hs)).sound hc
-  | 10 => exact (h10 (bv_of_toNat hs)).sound hH hc
+  | 2 => exact RowLevels.sound hok hlog hc (bv_of_toNat hs)
+  | 3 => exact RowTySort.sound hok hlog hc (bv_of_toNat hs)
+  | 4 => exact RowTyFVar.sound hok hlog hc (bv_of_toNat hs)
+  | 5 => exact RowTyLit.sound hok hlog hc (bv_of_toNat hs)
+  | 6 => exact RowTyApp.sound hok hlog hc (bv_of_toNat hs)
+  | 7 => exact RowOpKeep.sound hok hlog hc (bv_of_toNat hs)
+  | 8 => exact RowOpLeaf.sound hok hlog hc (bv_of_toNat hs)
+  | 9 => exact RowOpCong.sound hok hlog hc (bv_of_toNat hs)
+  | 10 => exact RowHashEquiv.sound hok hlog hH hc (bv_of_toNat hs)
   | n + 11 => rw [hs] at hle; omega
 
 /-- **`R_11` preserves the judgment.** A run of `zlCheckBindIotaSrc` that does not trap returns a record
@@ -1190,23 +1291,23 @@ theorem zlCheckBindIotaSrc_refines_kernel
     (hlog : ∀ qr ∈ (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).log,
       EnvLogOk mem sponge CallOk qr) :
     FactRecDenotes T G E S (readHash4 mem (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).ret) := by
-  obtain ⟨hle, hret, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12⟩ :=
+  obtain ⟨hle, hret, _⟩ :=
     zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
   rw [hret]
   match hs : ((mem advPtr).1 &&& 0xFF#64).toNat with
-  | 0 => exact (h0 (bv_of_toNat hs)).sound hc
-  | 1 => exact (h1 (bv_of_toNat hs)).sound hc
-  | 2 => exact (h2 (bv_of_toNat hs)).sound hc
-  | 3 => exact (h3 (bv_of_toNat hs)).sound hc
-  | 4 => exact (h4 (bv_of_toNat hs)).sound hc
-  | 5 => exact (h5 (bv_of_toNat hs)).sound hc
-  | 6 => exact (h6 (bv_of_toNat hs)).sound hc
-  | 7 => exact (h7 (bv_of_toNat hs)).sound hc
-  | 8 => exact (h8 (bv_of_toNat hs)).sound hc
-  | 9 => exact (h9 (bv_of_toNat hs)).sound hc
-  | 10 => exact (h10 (bv_of_toNat hs)).sound hc
-  | 11 => exact (h11 (bv_of_toNat hs)).sound hc
-  | 12 => exact (h12 (bv_of_toNat hs)).sound hc
+  | 0 => exact RowBeta.sound hok hlog hc (bv_of_toNat hs)
+  | 1 => exact RowZetaLet.sound hok hlog hc (bv_of_toNat hs)
+  | 2 => exact RowZetaFVar.sound hok hlog hc (bv_of_toNat hs)
+  | 3 => exact RowCongBind.sound hok hlog hc (bv_of_toNat hs)
+  | 4 => exact RowEtaLam.sound hok hlog hc (bv_of_toNat hs)
+  | 5 => exact RowProofIrrel.sound hok hlog hc (bv_of_toNat hs)
+  | 6 => exact RowNatLit.sound hok hlog hc (bv_of_toNat hs)
+  | 7 => exact RowTyLam.sound hok hlog hc (bv_of_toNat hs)
+  | 8 => exact RowTyPi.sound hok hlog hc (bv_of_toNat hs)
+  | 9 => exact RowTyLet.sound hok hlog hc (bv_of_toNat hs)
+  | 10 => exact RowIStart.sound hok hlog hc (bv_of_toNat hs)
+  | 11 => exact RowIStep.sound hok hlog hc (bv_of_toNat hs)
+  | 12 => exact RowIota.sound hok hlog hc (bv_of_toNat hs)
   | n + 13 => rw [hs] at hle; omega
 
 end Regions

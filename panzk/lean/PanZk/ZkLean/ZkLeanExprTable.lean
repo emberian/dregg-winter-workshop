@@ -165,6 +165,21 @@ theorem ENode.expr {H : Sponge64} {Q : Block64 → Prop} {w w2 w3 w4 w5 w6 w7 t 
     ExprNode H Q t.toNat (w &&& 0xFFFFFFFF#64) w2 w3 w4 w5 w6 w7 h :=
   ⟨⟨tag_mod ht, lo32_bound w⟩, hn.1, hn.2⟩
 
+/-- The list opened by a constant row. Its hash, parameter bit and length
+all refer to the same certified `R_5` record. -/
+theorem LvlsHashed.of_table {H : Sponge64} {Q : Block64 → Prop} {mem : Heap} {b c p : BitVec 64}
+    (hL : LvlTableOk H Q mem b) (op : c.toNat < nLvl mem b ∧ p = lvlPtr mem b c)
+    (tag : recTag mem p = 5#64 ∨ recTag mem p = 6#64) :
+    LvlsHashed H Q (lvlsAt mem b c.toNat) (readHash4 mem (p + 2#64)) ∧
+    (recHp mem p = 0#64 → ∀ l ∈ lvlsAt mem b c.toNat, Level.params l = []) ∧
+    (lvlsAt mem b c.toNat).length = (recVal mem p).toNat := by
+  have hd := (lvlTable_sound hL c.toNat op.1).2
+  simp only [lvlTag', bv64_ofNat_toNat, ← op.2] at hd
+  have ht : (recTag mem p).toNat = 5 ∨ (recTag mem p).toNat = 6 := by
+    rcases tag with h | h <;> rw [h] <;> decide
+  have hl := hd ht
+  exact ⟨⟨hl.hash, hl.blocks, hl.bounded⟩, hl.closed, hl.length⟩
+
 /-- **The certified expression table means what it says.** -/
 theorem exprTable_sound {H : Sponge64} {Q : Block64 → Prop} {env : Env} {opq : Hash256 → Expr}
     {Leaf : Block64 → Prop} {mem : Heap} {b : BitVec 64}
@@ -182,14 +197,11 @@ theorem exprTable_sound {H : Sponge64} {Q : Block64 → Prop} {env : Env} {opq :
     rw [bv64_ofNat_toNat] at h
     rw [hp.2]; exact h
   have lvl : ∀ (c p : BitVec 64), (c.toNat < nLvl mem b ∧ p = lvlPtr mem b c) →
-      ((recTag mem p).toNat < 5 → LvlDenotes H Q mem p (lvlAt mem b c.toNat)) ∧
-      ((recTag mem p = 5#64 ∨ recTag mem p = 6#64) → LvlsDenotes H Q mem p (lvlsAt mem b c.toNat)) := by
+      (recTag mem p).toNat < 5 → LvlDenotes H Q mem p (lvlAt mem b c.toNat) := by
     intro c p hp
-    have h := lvlTable_sound hL c.toNat hp.1
-    simp only [lvlTag', bv64_ofNat_toNat] at h
-    rw [hp.2]
-    refine ⟨h.1, fun ht => h.2 ?_⟩
-    rcases ht with ht | ht <;> rw [ht] <;> decide
+    have h := (lvlTable_sound hL c.toNat hp.1).1
+    simp only [lvlTag', bv64_ofNat_toNat, ← hp.2] at h
+    exact h
   have nfz : ∀ e : Expr, eNf (exprD mem b i).1 = 0#64 →
       eNf (mem (exprPtr mem b (BitVec.ofNat 64 i))).1 ≠ 0#64 → isCtorNF env e = true :=
     fun _ h h' => absurd h h'
@@ -213,7 +225,7 @@ theorem exprTable_sound {H : Sponge64} {Q : Block64 → Prop} {env : Env} {opq :
       rw [toNat_succW (by omega)]; rfl
   | sort p tag op hl sums nf node =>
     obtain ⟨s1, s2, s3, s4⟩ := sums
-    have hd := (lvl _ p op).1 hl
+    have hd := lvl _ p op hl
     rw [exprAt_sort (congrArg BitVec.toNat tag)]
     refine ⟨⟨_, _, ⟨hd.hash, hd.blocks, hd.bounded⟩, node.expr tag⟩, (congrArg BitVec.toNat s1).symm, fun _ => rfl,
       (congrArg BitVec.toNat s3).symm, fun h l hl => ?_, nfz _ nf⟩
@@ -221,17 +233,17 @@ theorem exprTable_sound {H : Sponge64} {Q : Block64 → Prop} {env : Env} {opq :
     rw [hl]; exact (hd.closed (s4.symm.trans h)).1
   | const p tag op lst sums nf node =>
     obtain ⟨s1, s2, s3, s4⟩ := sums
-    have hd := (lvl _ p op).2 lst
+    obtain ⟨hashed, closed, len⟩ := LvlsHashed.of_table hL op lst
     rw [exprAt_const (congrArg BitVec.toNat tag)]
-    refine ⟨⟨(exprD mem b i).2.1.isLt, (exprD mem b i).1 &&& 0xFFFFFFFF#64, recVal mem p, readHash4 mem (p + 2#64), ⟨hd.hash, hd.blocks, hd.bounded⟩, ?_⟩,
+    refine ⟨⟨(exprD mem b i).2.1.isLt, (exprD mem b i).1 &&& 0xFFFFFFFF#64, recVal mem p,
+      readHash4 mem (p + 2#64), hashed, ?_⟩,
       (congrArg BitVec.toNat s1).symm, fun _ => rfl,
-      (congrArg BitVec.toNat s3).symm, fun h l hl => hd.closed (s4.symm.trans h) l hl, fun h => ?_⟩
+      (congrArg BitVec.toNat s3).symm, fun h l hl => closed (s4.symm.trans h) l hl, fun h => ?_⟩
     · rw [bv64_ofNat_toNat]; exact node.expr tag
     · rcases nf with nf | ⟨hz, x, hx⟩
       · exact absurd nf h
-      · have h0 := hd.length
-        rw [hz] at h0
-        rw [List.eq_nil_of_length_eq_zero h0]
+      · rw [hz] at len
+        rw [List.eq_nil_of_length_eq_zero len]
         exact hEnv.ctor _ x hx
   | lit tag sums nf node =>
     obtain ⟨s1, s2, s3, s4⟩ := sums

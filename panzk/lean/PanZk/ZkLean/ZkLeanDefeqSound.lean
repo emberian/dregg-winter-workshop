@@ -282,6 +282,108 @@ theorem zlCheckDefeqSrc_eval_sound
     zl_fire [true_and] at *
     row_close
 
+section BindIotaRows
+variable {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {advPtr bundlePtr fuelIn : BitVec 64} {rs : List Reply}
+    (hok : (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
+    (hlog : ∀ qr ∈ (evalSrc zlCheckBindIotaSrc advPtr bundlePtr fuelIn [] rs).log,
+      EnvLogOk mem sponge CallOk qr)
+include hok hlog
+
+theorem RowBeta.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    RowBeta mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowZetaLet.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 1#64) :
+    RowZetaLet mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowZetaFVar.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 2#64) :
+    RowZetaFVar mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowCongBind.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 3#64) :
+    RowCongBind mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowEtaLam.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 4#64) :
+    RowEtaLam mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowProofIrrel.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 5#64) :
+    RowProofIrrel mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowNatLit.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 6#64) :
+    RowNatLit mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyLam.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 7#64) :
+    RowTyLam mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyPi.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 8#64) :
+    RowTyPi mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowTyLet.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 9#64) :
+    RowTyLet mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowIStart.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 10#64) :
+    RowIStart mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowIStep.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 11#64) :
+    RowIStep mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, check, _⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+theorem RowIota.of_eval (hsub : (mem advPtr).1 &&& 0xFF#64 = 12#64) :
+    RowIota mem CallOk advPtr bundlePtr := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, check⟩ :=
+    zlCheckDefeqSrc_eval_sound mem sponge CallOk advPtr bundlePtr fuelIn rs hok hlog
+  exact check hsub
+
+/-- The first premise substitutes the actual argument in the actual lambda body.
+It is mandatory even when the codomain is closed. -/
+theorem RowBeta.substitution (hsub : (mem advPtr).1 &&& 0xFF#64 = 0#64) :
+    ∃ eL eLam p, OpenAt CallOk bundlePtr (factA (rowFact mem advPtr)) eL ∧
+      OpenAt CallOk bundlePtr (entK1 (readHash4 mem eL)) eLam ∧
+      PremAt mem CallOk advPtr bundlePtr (rowSpec1 mem advPtr) p ∧
+      IsOp (readHash4 mem p) 0#64 0#64 ∧
+      factC (readHash4 mem p) = entK2 (readHash4 mem eL) ∧
+      factA (readHash4 mem p) = entK2 (readHash4 mem eLam) ∧
+      factB (readHash4 mem p) = factB (rowFact mem advPtr) := by
+  obtain ⟨eL, eLam, p, _, _, _, _, oL, oLam, q, _, _, _, _, _, _, _, op, arg, src, dst, _⟩ :=
+    RowBeta.of_eval hok hlog hsub
+  exact ⟨eL, eLam, p, oL, oLam, q, op, arg, src, dst⟩
+
+end BindIotaRows
+
 end PanZk.ZkLean.SemVmBookSound
 
 #assert_std_axioms
