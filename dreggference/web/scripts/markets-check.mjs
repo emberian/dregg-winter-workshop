@@ -208,7 +208,7 @@ const VISITS = {
   await page.locator('main a[href="#/markets/new"]').first().click();
   const opens = panel("Market terms"), asked = "Does it fall, " + Date.now().toString(36).slice(-5);
   // Far enough for the batches of its hall, also while the others make some.
-  await opens.getByLabel("Start after").fill(String(50 + Math.floor(Math.random() * 12) * 3 + (Number(arg("--width") ?? 1280) < 500 ? 1 : 0))); await opens.getByLabel(/^Observations/).fill("1"); await opens.getByLabel("Set price").fill("0.01"); await opens.getByLabel(/Market name/).fill(asked);
+  await opens.getByLabel("Start after").fill(String(20 + Math.floor(Math.random() * 12) * 3 + (Number(arg("--width") ?? 1280) < 500 ? 1 : 0))); await opens.getByLabel(/^Observations/).fill("1"); await opens.getByLabel("Set price").fill("0.01"); await opens.getByLabel(/Market name/).fill(asked);
   const claim = async () => (await ask("/markets")).claims.find(c => c.name === asked);
   await press("the market is open", opens.getByRole("button", { name: "Open market", exact: true }), claim);
   await page.getByRole("heading", { level: 1, name: asked, exact: true }).waitFor();
