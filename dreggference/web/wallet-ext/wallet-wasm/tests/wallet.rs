@@ -1442,7 +1442,7 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let av_job = take_job().expect("avoid 2-in renew job");
     let av_proved = Spend::from_bytes(&solana2_prover::prove(&av_job).unwrap()).unwrap();
     av_of["leaves"].as_array_mut().unwrap().extend(av_proved.made.iter().map(|cm| json!(hex(cm))));
-    av_of["records"].as_array_mut().unwrap().push(av_ms["change"].clone());
+    av_of["records"].as_array_mut().unwrap().push(av_ms["payout"].clone());
     av_of["spent"].as_array_mut().unwrap().extend([av_ms["nullifier"].clone(), av_ms["secondNullifier"].clone()]);
     let avoid_exit_after = json!({ "shieldedExit": { "of": av_of, "to": hex(&[0xcd; 32]), "lamports": "4499995000", "fee": "5000", "avoid": [nf_5] } });
     let after_r = review(&avoid_exit_after);

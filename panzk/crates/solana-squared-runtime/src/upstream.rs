@@ -487,13 +487,13 @@ mod tests {
         assert_eq!(had.lock().unwrap().len(), 2);
     }
 
-    /// The two kinds that a producer keeps from the others, and what a second node would read, are not sent again.
+    /// A payment that a producer makes, which it keeps from the others, and what a second node would read, are not sent again.
     #[test]
     fn what_a_second_node_would_pay_again_or_read_is_not_sent_again() {
         let a = |v: Value| serde_json::from_value::<MempoolAction>(v).unwrap();
         assert!(once(&a(json!({ "kind": "sealed_gg_envelope", "envelope_wire_hex": "" }))));
         assert!(once(&a(json!({ "kind": "create_account", "vk": [1, 2, 3, 4], "commitment": [0, 0, 0, 0], "signer_pubkey_hex": null }))));
-        for v in [json!({ "kind": "shielded_faucet", "payment_address_hex": "" }), json!({ "kind": "name_letter", "envelope_hex": "" }), json!({ "kind": "reserve_blind_ticket", "payer_hex": "", "signature_hex": "" })] {
+        for v in [json!({ "kind": "shielded_faucet", "payment_address_hex": "" }), json!({ "kind": "reserve_blind_ticket", "payer_hex": "", "signature_hex": "" })] {
             assert!(!once(&a(v.clone())), "{v}");
         }
     }

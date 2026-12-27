@@ -558,7 +558,8 @@ mod tests {
         let mut wire_sig = Vec::new();
         wire_sig.extend_from_slice(&owner_pk);
         wire_sig.extend_from_slice(&mldsa_sig);
-        wire_sig.extend_from_slice(&loc.scope_opening().unwrap().prove(&msg));
+        let stmt = crate::names::v2::locator_message(&scope, &[0; 50], &sealed).unwrap();
+        wire_sig.extend_from_slice(&loc.scope_opening().unwrap().prove(&stmt));
         let reg = serde_json::from_value::<crate::names::v2::Op>(json!({
             "op": "register",
             "record": hex::encode(&sealed),

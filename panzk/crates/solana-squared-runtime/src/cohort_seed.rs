@@ -267,15 +267,16 @@ mod tests {
     #[test]
     fn repeat_keeps_the_committee_and_its_spent_tickets() {
         let tmp = tempfile::tempdir().unwrap();
-        let keys = tmp.path();
-        let a = setup(keys, [9; 32]).unwrap();
+        let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions::new(tmp.path())).unwrap();
+        let (keys, authority) = (made.keys_dir.as_path(), made.manifest.authority_pubkey().unwrap());
+        let a = setup(keys, authority).unwrap();
         let spent = keys.join("directory/0/names-v2/spent.bin");
         fs::write(&spent, [23; 32]).unwrap();
-        let b = setup(keys, [9; 32]).unwrap();
+        let b = setup(keys, authority).unwrap();
         assert_eq!(a.message(&[7; 32]), b.message(&[7; 32]));
         assert_eq!(fs::read(spent).unwrap(), [23; 32]);
         assert!(setup(keys, [8; 32]).is_err());
         fs::remove_file(keys.join("directory/2/names-v2/seat.bin")).unwrap();
-        assert!(setup(keys, [9; 32]).is_err());
+        assert!(setup(keys, authority).is_err());
     }
 }
