@@ -320,6 +320,8 @@ import Dsig.Automata.BuchiAndAfa
 import Dsig.Automata.RmfePacking
 import Dsig.Logic.TuAndSos
 import Dsig.Logic.WfsDualRank
+import Dsig.Logic.WfsNonGround
+import Dsig.Logic.WfsAlternating
 import Dsig.Crypto.OuterLabSound
 import Dsig.Crypto.OuterLabHvzk
 import Dsig.Crypto.Ring71Crt

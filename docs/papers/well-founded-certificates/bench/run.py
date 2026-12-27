@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile the WFS benchmark with Lake and record timings, sizes and the finite census."""
+"""Measure a prebuilt Linux WFS executable on one quiet CPU."""
 
 import argparse
 import csv
@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import platform
-import shutil
 from statistics import median
 import subprocess
 import tempfile
@@ -19,16 +18,10 @@ HERE = Path(__file__).resolve().parent
 HEADERS = {
     "time": "family,n,m,L,rounds,components,local_rounds,method,sample,repetitions,elapsed_ns",
     "size": "family,n,m,L,method,words,public_words,and_rows,reads",
+    "applications": ("family,n,herbrand,groundings_per_clause,naive_idb,edb,active,joins,"
+                     "edges,components,solver_rounds,method,sample,repetitions,elapsed_ns"),
     "census": "programs,decisions,accepts",
 }
-
-
-def lean_root():
-    for parent in HERE.parents:
-        for root in [parent, parent / "dsig-v2" / "lean"]:
-            if (root / "Dsig" / "Logic" / "WfsSingleCheck.lean").is_file():
-                return root
-    return None
 
 
 def write_csv(path, header, rows):
@@ -54,24 +47,32 @@ def save_results(lines, dest):
         timings.setdefault(key, {}).setdefault(method, []).append(int(ns) / int(reps) / 1000)
     rows = []
     for case, times in timings.items():
-        values = [format(median(times[m]), ".3f") for m in ("one", "two", "three", "whole", "scc", "certify", "buckets")]
+        values = [format(median(times[m]), ".3f") for m in ("one", "whole", "scc", "certify", "buckets")]
         rows.append([*case, *values])
-    write_csv(dest / "median.csv", "family,n,m,L,rounds,components,local_rounds,one_us,two_us,three_us,whole_us,scc_us,certify_us,buckets_us", rows)
+    write_csv(dest / "median.csv", "family,n,m,L,rounds,components,local_rounds,one_us,whole_us,scc_us,certify_us,buckets_us", rows)
     write_csv(dest / "generation.csv", "family,n,sample,repetitions,elapsed_ns",
               [[r[0], r[1], *r[-3:]] for r in data["time"] if r[-4] == "buckets"])
+    apps = {}
+    for *case, method, sample, reps, ns in data["applications"]:
+        apps.setdefault((*case, method), []).append(int(ns) / int(reps) / 1000)
+    write_csv(dest / "applications-median.csv",
+              HEADERS["applications"].split(",sample")[0] + ",median_us",
+              [[*key, f"{median(values):.3f}"] for key, values in apps.items()])
+    print((dest / "applications-median.csv").read_text(encoding="utf-8"), end="")
     print((dest / "median.csv").read_text(encoding="utf-8"), end="")
 
 
-def environment(build, cpu, command, args):
+def environment(cpu, command, args):
     cpu_name = platform.processor()
     if Path("/proc/cpuinfo").is_file():
         for line in Path("/proc/cpuinfo").read_text().splitlines():
             if line.startswith("model name"):
                 cpu_name = line.split(":", 1)[1].strip()
                 break
-    lean = (args.lean_version.read_text().strip() if args.lean_version else
-            subprocess.check_output(["lean", "--version"], cwd=build, text=True).strip())
+    lean = args.lean_version.read_text(encoding="utf-8").strip()
     return {"run": datetime.now(timezone.utc).strftime("WFS-%Y%m%dT%H%M%SZ"),
+            "host": platform.node(), "affinity": sorted(os.sched_getaffinity(0)),
+            "perf": subprocess.check_output(["perf", "version"], text=True).strip() if args.perf else None,
             "os": platform.platform(), "processor": cpu_name, "cpu": cpu, "lean": lean,
             "max_load": args.max_load, "loads": {}, "benchmark_sha256": sha(command[0]),
             "driver_sha256": sha(__file__)}
@@ -90,25 +91,26 @@ def count_batches(build, binary, output, n):
         os.mkfifo(ack)
         with (output / "median.csv").open() as f:
             timings = list(csv.DictReader(f))
-        for row in timings:
-            if int(row["n"]) != n:
-                continue
-            for col, value in row.items():
-                if not col.endswith("_us"):
-                    continue
-                name = col[:-3]
-                reps = max(1, min(10000, int(50000 / float(value))))
-                cmd = ["perf", "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
-                       "-x,", "-o", str(counts), "-e", "instructions:u,cycles:u", "--",
-                       binary, "--counter", row["family"], name, str(n), str(reps), str(ctl), str(ack)]
-                ns = subprocess.check_output(cmd, cwd=build, text=True, timeout=120).strip()
-                events = {}
-                for line in csv.reader(counts.read_text().splitlines()):
-                    if len(line) > 4 and line[2] in ("instructions:u", "cycles:u"):
-                        if float(line[4]) < 99.9:
-                            raise ValueError("multiplexed counters")
-                        events[line[2]] = int(line[0])
-                rows.append([row["family"], n, name, reps, int(ns), events["instructions:u"], events["cycles:u"]])
+        batches = [(row["family"], n, col[:-3], value)
+                   for row in timings if int(row["n"]) == n
+                   for col, value in row.items() if col.endswith("_us")]
+        with (output / "applications-median.csv").open() as f:
+            for row in csv.DictReader(f):
+                if int(row["n"]) in (512, 4096):
+                    batches.append((row["family"], int(row["n"]), row["method"], row["median_us"]))
+        for family, n, name, value in batches:
+            reps = max(1, min(10000, int(50000 / float(value))))
+            cmd = ["perf", "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                   "-x,", "-o", str(counts), "-e", "instructions:u,cycles:u", "--",
+                   binary, "--counter", family, name, str(n), str(reps), str(ctl), str(ack)]
+            ns = subprocess.check_output(cmd, cwd=build, text=True, timeout=120).strip()
+            events = {}
+            for line in csv.reader(counts.read_text().splitlines()):
+                if len(line) > 4 and line[2] in ("instructions:u", "cycles:u"):
+                    if float(line[4]) < 99.9:
+                        raise ValueError("multiplexed counters")
+                    events[line[2]] = int(line[0])
+            rows.append([family, n, name, reps, int(ns), events["instructions:u"], events["cycles:u"]])
     write_csv(output / "perf.csv", "family,n,method,repetitions,elapsed_ns,instructions_u,cycles_u", rows)
 
 
@@ -116,7 +118,7 @@ def collect(build, command, args):
     output = args.output.resolve()
     if args.cpu is not None:
         os.sched_setaffinity(0, {args.cpu})
-    setup = environment(build, args.cpu, command, args)
+    setup = environment(args.cpu, command, args)
 
     def boundary(phase):
         if hasattr(os, "getloadavg"):
@@ -147,75 +149,38 @@ def collect(build, command, args):
     if args.perf:
         count_batches(build, command[0], output, 64 if args.quick else 4096)
         boundary("counters")
-    if args.slab_binary:
-        binary = args.slab_binary.resolve()
-        setup["slab_sha256"] = sha(binary)
-        if args.rust_version:
-            setup["rust"] = args.rust_version.read_text().strip()
-        setup["slab_threads"] = 1
-        with tempfile.TemporaryDirectory(prefix="wfs-export-") as temp:
-            subprocess.run([command[0], "--export", temp], cwd=build, check=True)
-            hashes = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(Path(temp).iterdir()))
-            (output / "slab.txt").write_text(hashes)
-            boundary("exports")
-            env = dict(os.environ, DSIG_THREADS="1", RAYON_NUM_THREADS="1")
-            proofs = subprocess.check_output([binary, temp], cwd=build, env=env)
-            (output / "slab.csv").write_bytes(proofs)
-            boundary("proofs")
     if args.max_load is not None:
         stop.set()
         monitor.join()
         if any(x >= args.max_load for x in setup["load_samples"]):
             raise SystemExit("One-minute load reached the cutoff during measurement")
+    boundary("finish")
     setup["files"] = {p.name: sha(p) for p in sorted(output.iterdir())}
-    (output / "environment.txt").write_text(json.dumps(setup, indent=2) + "\n")
+    (output / "environment.json").write_text(json.dumps(setup, indent=2) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lean-root", type=Path, default=lean_root(),
-                        help="directory containing lean-toolchain and Dsig/")
     parser.add_argument("--output", type=Path, default=Path("wfs-results"),
                         help="new directory for raw data and medians")
     parser.add_argument("--cpu", type=int, help="pin the executable to a logical CPU (Linux)")
     parser.add_argument("--quick", action="store_true", help="run only n=64 and the census")
     parser.add_argument("--perf", action="store_true", help="count user instructions and cycles per method at the largest size")
-    parser.add_argument("--binary", type=Path, help="reuse an already built wfs-bench")
-    parser.add_argument("--slab-binary", type=Path, help="also run the native Rust proof example on the same CPU")
-    parser.add_argument("--lean-version", type=Path, help="lean --version output from the build of --binary")
-    parser.add_argument("--rust-version", type=Path, help="rustc --version output from the Slab build")
-    parser.add_argument("--max-load", type=float, help="require lower one-minute load at phase boundaries and every two seconds")
+    parser.add_argument("--binary", type=Path, required=True, help="reuse an already built wfs-bench")
+    parser.add_argument("--lean-version", type=Path, required=True, help="lean --version output from the build of --binary")
+    parser.add_argument("--max-load", type=float, default=2.0, help="require lower one-minute load at phase boundaries and every two seconds")
     args = parser.parse_args()
-    if args.max_load is not None and (not hasattr(os, "getloadavg") or not args.max_load > 0):
-        parser.error("a positive cutoff and load averages are required for --max-load")
-    if args.slab_binary and (args.cpu is None or args.quick):
-        parser.error("the proof experiment requires --cpu and the full benchmark")
-    if args.rust_version and not args.slab_binary:
-        parser.error("--rust-version requires --slab-binary")
-    if args.lean_version and not args.binary:
-        parser.error("--lean-version requires --binary")
-    if not args.lean_root and not (args.binary and args.lean_version):
-        parser.error("supply --lean-root")
+    if args.cpu is None or not 0 < args.max_load <= 2:
+        parser.error("choose an isolated --cpu and a positive load cutoff at most 2")
+    if platform.system() != "Linux":
+        parser.error("the quiet benchmark requires Linux")
     if args.output.exists():
         parser.error("choose a fresh output directory")
     if args.cpu is not None and (not hasattr(os, "sched_getaffinity")
                                  or args.cpu not in os.sched_getaffinity(0)):
         parser.error("CPU pinning unavailable for selected CPU")
-    root = args.lean_root.resolve() if args.lean_root else HERE
-    if args.binary:
-        command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
-        return collect(root, command, args)
-    with tempfile.TemporaryDirectory(prefix="wfs-bench-") as temp:
-        build = Path(temp)
-        for source in (root / "lean-toolchain", HERE / "WfsBench.lean"):
-            shutil.copyfile(source, build / source.name)
-        shutil.copyfile(HERE / "lakefile.toml.in", build / "lakefile.toml")
-        (build / "Dsig").symlink_to(root / "Dsig", target_is_directory=True)
-        subprocess.run(["lake", "build", "wfs-bench"], cwd=build, check=True)
-        command = [str(build / ".lake" / "build" / "bin" / "wfs-bench")]
-        if args.quick:
-            command.append("--quick")
-        collect(build, command, args)
+    command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
+    collect(HERE, command, args)
 
 
 if __name__ == "__main__":

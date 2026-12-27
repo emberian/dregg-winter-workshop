@@ -2,7 +2,8 @@ import Dsig.Logic.WfsWitness
 import Dsig.Logic.WfsWorked
 import Dsig.Logic.WfsSolver
 import Dsig.Logic.WfsSccChain
-import Dsig.Certs.RankedReasonsSlabEmit
+import Dsig.Logic.WfsNonGround
+import Dsig.Logic.WfsAlternating
 
 /-! All timed certificate columns come from the SCC evaluator. The
 independent list-based Horn engine is retained as a census oracle only. -/
@@ -87,10 +88,6 @@ def matchesStatus (lo hi : Array Bool) (status : Array WfsVal) : Bool := Id.run 
     if status.getD a .undefVal != v then return false
   return true
 
-def normalForm (P : GroundProgram) : Dsig.Certs.RankedReasonsZk.NormalProgram :=
-  ⟨P.numAtoms, P.rules.map fun r =>
-    ⟨UInt32.ofNat r.head, r.pos.map UInt32.ofNat, r.neg.map UInt32.ofNat⟩⟩
-
 def reportSize (tag : String) (c : SlabCircuit) : IO Unit := do
   IO.println s!"size,{tag},{c.numWords},{c.pubIoWords.length},{c.allAndRows.length},{c.allShoutReads.length}"
 
@@ -114,9 +111,7 @@ def validated (p : FlatProgram) : IO Solver.Trace := do
   for levels in #[t.stage,t.derivStep,t.upper,k] do
     unless levels.size == p.n.toNat && levels.all (· < p.n) do
       throw (IO.userError "out-of-range solver level")
-  unless checkSingleFlat p t.vals k && checkDualFlat p t.vals t.stage t.upper &&
-      checkTripleFlat p t.vals t.stage t.derivStep t.upper do
-    throw (IO.userError s!"SCC proposal failed {repr p.toGround} {t.vals} {k} {t.stage} {t.upper}")
+  unless checkSingleFlat p t.vals k do throw (IO.userError "SCC proposal failed")
   unless solveAndCertify p == some (t.vals,k) do throw (IO.userError "certified result changed")
   return t
 
@@ -132,21 +127,162 @@ def validated (p : FlatProgram) : IO Solver.Trace := do
 @[noinline] def certifiedOnce (p : FlatProgram) (v : Values) (_ : Unit) : Bool :=
   (solveAndCertify p).any (fun answer => answer.1 == v)
 
-def methodsFor (p : FlatProgram) (t : Solver.Trace) (k : Levels) (v : Values) :
+def methodsFor (p : FlatProgram) (k : Levels) (v : Values) :
     Array (String × (Unit → Bool)) :=
     #[("one", fun (_ : Unit) => checkSingleFlat p v k),
-      ("two", fun _ => checkDualFlat p v t.stage t.upper),
-      ("three", fun _ => checkTripleFlat p v t.stage t.derivStep t.upper),
       ("whole", wholeOnce p v),
       ("scc", sccOnce p v),
       ("certify", certifiedOnce p v)]
 
-/-- Setup and the warmup happen before perf enables the counters. -/
-def countBatch (family method : String) (n reps : Nat) (ctl ack : System.FilePath) : IO Unit := do
-  let some (_,g) := (families n).find? (fun x => x.1 == family) | throw (IO.userError "family")
+
+namespace Apps
+open Dsig.Logic.WfsNonGround Dsig.Logic.WfsAlternating
+open Dsig.Datalog.Positive (Atom Term Fact)
+
+def win : Schema :=
+  ⟨[2,1],[⟨⟨1,[.var 0]⟩,[⟨0,[.var 0,.var 1]⟩],[⟨1,[.var 1]⟩]⟩]⟩
+
+/-- An acyclic spine ending at 0 and a disjoint directed cycle. -/
+def moves (n : Nat) : List Fact :=
+  (List.range (n-1)).map fun j =>
+    let i := j+1
+    (0,[i,if i == n/2 then n-1 else i-1])
+
+/-- member(U,G), policy(G,R), conflict(Q,R), active(U,R), blocked(U,R).
+There are exactly three distinct variables in each rule. -/
+def access : Schema :=
+  ⟨[2,2,2,2,2],[
+    ⟨⟨3,[.var 0,.var 2]⟩,[⟨0,[.var 0,.var 1]⟩,⟨1,[.var 1,.var 2]⟩],[⟨4,[.var 0,.var 2]⟩]⟩,
+    ⟨⟨4,[.var 0,.var 2]⟩,[⟨3,[.var 0,.var 1]⟩,⟨2,[.var 1,.var 2]⟩],[]⟩]⟩
+
+def policies (n : Nat) : List Fact :=
+  (List.range n).flatMap fun i => [(0,[i,i]),(1,[i,i]),(2,[i,i-i%2])]
+
+/-- Row 0 has no successor. Rows 1 through n-1 form one SCC with
+one exit to 0. Row 1 also points back to the last vertex. -/
+def guarded (n : Nat) : CSR :=
+  ⟨n,Array.ofFn fun i : Fin (n+1) => if i.val < 2 then 0 else i.val,
+    #[n-1] ++ Array.range (n-1)⟩
+
+abbrev Methods := Array (String × (Unit → Bool))
+structure Case where
+  tag : String
+  methods : Methods
+
+@[noinline] def solveOnce (P : Schema) (db : List Fact) (v : Values) (_ : Unit) : Bool :=
+  (solveNonGroundAndCertify P db).any fun a => a.vals == v
+
+@[noinline] def checkOnce (P : Schema) (db : List Fact) (a : Answer) (_ : Unit) :=
+  checkNonGroundSingle P db a.table a.vals a.ranks
+
+def datalog (family : String) (n : Nat) : IO Case := do
+  let (p,db,exponent) := if family == "win" then (win,moves n,2) else (access,policies n,3)
+  let some a := solveNonGroundAndCertify p db | throw (IO.userError "unsafe fixture")
+  let .packed ks := a.ranks | throw (IO.userError "unexpected reference path")
+  let g := activeProgram p db a.table.toList
+  let t ← validated (FlatProgram.ofGround g)
+  let joins := g.rules.length - db.length
+  let expected := if family == "win" then n-1 else 2*n
+  unless joins == expected && a.table.size == db.length + expected && a.vals == t.vals &&
+      ks == Solver.buckets t && checkOnce p db a () do throw (IO.userError "join result")
+  if checkNonGroundSingle p db a.table (a.vals.set! 0 2) a.ranks ||
+      checkNonGroundSingle p db a.table a.vals (.packed (ks.set! 0 a.table.size.toUInt32)) ||
+      checkNonGroundSingle p db a.table.pop a.vals.pop (.packed ks.pop) then
+    throw (IO.userError "non-ground mutation accepted")
+  let hb := capacity p n
+  let tag := s!"{family},{n},{hb},{n^exponent},{p.clauses.length*n^exponent},{db.length},{a.table.size},{joins},0,{t.components},{t.rounds}"
+  return ⟨tag,#[("solve",solveOnce p db a.vals),("buckets",bucketsOnce t),("check",checkOnce p db a)]⟩
+
+@[noinline] def arenaOnce (arg : Bool) (G : CSR) (v : Values) (k : Array Nat) (_ : Unit) :=
+  if arg then G.checkArg v k else G.checkGame v k
+
+def arena (family : String) (n : Nat) : IO Case := do
+  if n < 2 then throw (IO.userError "guarded arena needs at least two vertices")
+  let G := guarded n
+  let arg := family == "dung"
+  let g := if arg then G.dung else G.game
   let p := FlatProgram.ofGround g
   let t ← validated p
-  let methods := (methodsFor p t (Solver.buckets t) t.vals).push ("buckets",bucketsOnce t)
+  let k := (Solver.buckets t).map UInt32.toNat
+  let run := arenaOnce arg G t.vals k
+  let expected : Values := (Array.range n).map fun i =>
+    if (i % 2 == 0) == arg then 1 else 2
+  let wholeRounds := (if arg then (n+1)/2 else n/2) + 1
+  let localRounds := if arg then wholeRounds else wholeRounds+1
+  unless run () && t.components == 2 && t.rounds == localRounds &&
+      t.vals == expected && arenaOnce arg G expected (Array.range n) () &&
+      (solveWhole p).rounds == wholeRounds do throw (IO.userError s!"guarded {family} rounds {t.rounds}")
+  if arenaOnce arg G t.vals (k.set! 0 n) () ||
+      arenaOnce arg G (t.vals.set! 0 0) k () ||
+      arenaOnce arg { G with dst := G.dst.set! 0 n } t.vals k () then
+    throw (IO.userError "arena mutation accepted")
+  return ⟨s!"{family},{n},0,0,0,0,{n},0,{G.dst.size},{t.components},{t.rounds}",#[("check",run)]⟩
+
+def prepare (family : String) (n : Nat) : IO Case :=
+  if family == "win" || family == "access" then datalog family n else arena family n
+
+def runCase (c : Case) : IO Unit := do
+  for (name,method) in c.methods do
+    let warm ← measure method 1
+    let reps := max 1 (min 10000 (10000000 / max 1 warm))
+    for i in [:7] do
+      let ns ← measure method reps
+      IO.println s!"applications,{c.tag},{name},{i+1},{reps},{ns}"
+  (← IO.getStdout).flush
+
+/-- Untimed boundary fixtures. Undefined local variables in negative
+literals are unsafe. A missing negative relation is false at level 0. -/
+def fixtures : IO Unit := do
+  let h : Atom := ⟨0,[]⟩
+  let b : Atom := ⟨1,[]⟩
+  let p : Schema := ⟨[0,0],[⟨h,[],[b]⟩]⟩
+  let unsafeRule : Schema := ⟨[0,1],[⟨h,[],[⟨1,[.var 0]⟩]⟩]⟩
+  let rep : Schema := ⟨[0,2],[⟨h,[⟨1,[.var 0,.var 0]⟩],[]⟩]⟩
+  let ok := fun (P : Schema) (db : List Fact) (A : Array Fact) (v : Values) (k : Levels) =>
+    checkNonGroundSingle P db A v (.packed k)
+  unless ok ⟨[],[]⟩ [] #[] #[] #[] && ok p [] #[(0,[])] #[1] #[0] &&
+      ok p [] #[(0,[]),(1,[])] #[1,2] #[1,0] &&
+      !ok p [] #[(0,[]),(1,[])] #[1,2] #[0,0] &&
+      !ok p [] #[] #[] #[] && !ok p [] #[(0,[]),(0,[])] #[1,1] #[0,0] &&
+      !ok p [] #[(0,[])] #[3] #[0] &&
+      (solveNonGroundAndCertify unsafeRule []).isNone &&
+      (solveNonGroundAndCertify p [(0,[1])]).isNone &&
+      (envelope rep [(1,[2,3])]).length == 1 &&
+      (envelope rep [(1,[2,2])]).length == 2 do throw (IO.userError "non-ground boundary")
+  let mutualNeg : Schema := ⟨[0,0,0],[⟨h,[],[b]⟩,⟨b,[],[h]⟩]⟩
+  let blocked : Schema := ⟨[2,1,1],[⟨⟨2,[.var 0]⟩,[⟨0,[.var 0,.var 1]⟩],[⟨1,[.var 1]⟩]⟩]⟩
+  unless ok mutualNeg [] #[(0,[]),(1,[])] #[0,0] #[0,0] &&
+      ok blocked [(0,[0,1]),(1,[1])] #[(0,[0,1]),(1,[1]),(2,[0])] #[1,1,2] #[0,0,1] &&
+      !ok blocked [(0,[0,1]),(1,[1])] #[(0,[0,1]),(1,[1]),(2,[0])] #[1,1,1] #[0,0,1] do
+    throw (IO.userError "body-local blocking or draw")
+  -- A many-to-many composition with nonconsecutive variables, reversed
+  -- projection, an unmatched row and a unary negative literal.
+  let pair : Schema := ⟨[2,2,2,1],[⟨⟨2,[.var 5,.var 13]⟩,
+    [⟨0,[.var 13,.var 97]⟩,⟨1,[.var 97,.var 5]⟩],[⟨3,[.var 5]⟩]⟩]⟩
+  let data : List Fact := [(0,[4,7]),(0,[6,7]),(1,[7,2]),(1,[7,3]),(1,[8,9])]
+  let rows := (data ++ [(2,[2,4]),(2,[2,6]),(2,[3,4]),(2,[3,6]),(3,[3])]).toArray
+  let ranks : Levels := #[0,0,0,0,0,1,1,1,1,0]
+  let base := data ++ [(3,[3])]
+  unless ok pair base rows #[1,1,1,1,1,1,1,2,2,1] ranks &&
+      !ok pair base rows #[1,1,1,1,1,1,1,2,1,1] ranks &&
+      (activeProgram pair base rows.toList).rules.length == 10 do
+    throw (IO.userError "many-to-many join")
+  for n in [4,5] do
+    for name in ["game","dung"] do discard (arena name n)
+  unless CSR.exampleGraph.checkGame #[2,1,0,0] #[0,1,0,0] &&
+      CSR.exampleGraph.checkArg #[1,2,0,0] #[0,1,0,0] do throw (IO.userError "arena example")
+
+end Apps
+
+/-- Setup and the warmup happen before perf enables the counters. -/
+def countBatch (family method : String) (n reps : Nat) (ctl ack : System.FilePath) : IO Unit := do
+  let methods ← if ["win","access","game","dung"].contains family then do
+      pure (← Apps.prepare family n).methods
+    else do
+      let some (_,g) := (families n).find? (fun x => x.1 == family) | throw (IO.userError "family")
+      let p := FlatProgram.ofGround g
+      let t ← validated p
+      pure ((methodsFor p (Solver.buckets t) t.vals).push ("buckets",bucketsOnce t))
   let some (_,run) := methods.find? (fun x => x.1 == method) | throw (IO.userError "method")
   let _ ← measure run 1
   let writer ← IO.FS.Handle.mk ctl .write
@@ -177,15 +313,13 @@ def bench (family : String) (g : GroundProgram) (samples targetNs : Nat) : IO Un
       whole.rounds != n/2+1 || k != (Array.range n).map Nat.toUInt32) then
     throw (IO.userError "single-component result")
   if family == "chain" && t.components != n then throw (IO.userError "acyclic decomposition")
-  let checks := methodsFor p t k
+  let checks := methodsFor p k
   let wrong := t.vals.set! 0 (if flatT t.vals 0 then 2 else 1)
   for (name, f) in checks wrong do
     if f () then throw (IO.userError s!"{family}/{n}/{name} accepted a wrong answer")
   let tag := s!"{family},{n},{g.rules.length},{literalCount g.rules}"
   if n <= 256 then
     reportSize (tag ++ ",one") (emitWfsSingleRankCircuit g)
-    reportSize (tag ++ ",two") (emitWfsDualRankCircuit g)
-    reportSize (tag ++ ",three") (Dsig.Certs.RankedReasonsSlabEmit.emitWfsSlabCircuit (normalForm g))
   let methods := (checks t.vals).push ("buckets",bucketsOnce t)
   let mut batches := #[]
   for (_, method) in methods do
@@ -232,9 +366,7 @@ def census : IO Unit := do
           let expected := matchesStatus lo hi status
           let v := status.map encode
           let single := ranks.any (checkSingleFlat p v)
-          let dual := ranks.any (fun a => ranks.any (checkDualFlat p v a))
-          let triple := ranks.any (fun a => ranks.any (fun b => ranks.any (checkTripleFlat p v a b)))
-          if single != expected || dual != expected || triple != expected || (t.vals == v) != expected then
+          if single != expected || (t.vals == v) != expected then
             throw (IO.userError s!"disagreement on {repr P} with {repr status}")
           decisions := decisions + 1
           if single then accepts := accepts + 1
@@ -248,25 +380,7 @@ def workedExample : IO Unit := do
   IO.println s!"accept, visits = {checkSingleProfile P Worked.answer Worked.ranks}"
   let tag := s!"example,{P.numAtoms},{P.rules.length},{literalCount P.rules}"
   reportSize (tag ++ ",one") (emitWfsSingleRankCircuit P)
-  reportSize (tag ++ ",two") (emitWfsDualRankCircuit P)
-  reportSize (tag ++ ",three") (Dsig.Certs.RankedReasonsSlabEmit.emitWfsSlabCircuit (normalForm P))
 
-
-/-- Write the actual verified assignment and descriptor, with no Rust reconstruction. -/
-def exportCase (out : System.FilePath) (name : String) (g : GroundProgram) : IO Unit := do
-  let p := FlatProgram.ofGround g
-  unless p.toGround == g do throw (IO.userError "CSR export mismatch")
-  let t ← validated p
-  let assignment := prepareAssignment p t.vals (Solver.buckets t)
-  let c := emitWfsSingleRankCircuit p.toGround
-  let stem := out / s!"{name}-{g.numAtoms}"
-  let pub := (flatPublic p t.vals).foldl pushU64LE ByteArray.empty
-  let wit := c.numWords.fold (fun i _ acc => pushU64LE acc (assignment.read i)) ByteArray.empty
-  IO.FS.writeBinFile (stem.addExtension "slbc") (encodeSlabCircuitSlbc c)
-  IO.FS.writeBinFile (stem.addExtension "pub") pub
-  IO.FS.writeBinFile (stem.addExtension "wit") wit
-  IO.println s!"exported {stem}, {c.numWords} words"
-  (← IO.getStdout).flush
 
 end WfsBench
 open WfsBench Dsig.Logic.WfsSingleRank
@@ -274,15 +388,19 @@ open WfsBench Dsig.Logic.WfsSingleRank
 def main (args : List String) : IO Unit := do
   if let ["--counter", family, method, n, reps, ctl, ack] := args then
     return ← countBatch family method n.toNat! reps.toNat! ctl ack
-  if let ["--export", out] := args then
-    IO.FS.createDirAll out
-    for n in [1024,4096] do
-      exportCase out "singleSccChain" (singleSccChain (n-1))
-      exportCase out "mixed" (mixed n)
+  if args.contains "--fixtures" then
+    Apps.fixtures
+    census
     return
+  Apps.fixtures
   if args.contains "--example" then return ← workedExample
   let quick := args.contains "--quick"
   for n in (if quick then [64] else [64,256,1024,4096]) do
     for (name,g) in families n do
       bench name g (if quick then 1 else 7) (if quick then 0 else 5000000)
+  if !quick then
+    for n in [64,128,256,512] do
+      for family in ["win","access"] do Apps.runCase (← Apps.prepare family n)
+    for n in [1024,4096] do
+      for family in ["game","dung"] do Apps.runCase (← Apps.prepare family n)
   census
