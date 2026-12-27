@@ -1,0 +1,1 @@
+return-sweep-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:interchain	-	reserve_intent_checks_both_strict_deadlines sweep_terms_are_part_of_the_exit_only read_sweep_checks_both_inbox_links paired_shield_binds_and_opens_both_payments	light	-	--exact

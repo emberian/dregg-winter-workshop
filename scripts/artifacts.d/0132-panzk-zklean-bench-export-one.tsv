@@ -1,0 +1,1 @@
+panzk/zklean-bench-export-one	lean	panzk/lean	zklean-bench-export	@SRC@/panzk/benchmarks/zklean_reproducible/BenchTheorems.lean @OUT@/panzk/benchmarks/zklean_reproducible/one_add_one.export ZkLeanBench.one_add_one	panzk/benchmarks/zklean_reproducible/one_add_one.export	4	-

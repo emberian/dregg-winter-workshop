@@ -16,3 +16,9 @@
 hol4/panZkArticleScript.sml
 hol4/panZkArticle.art
 hol4/panZkArticle.thms.txt
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/benchmarks/zklean_reproducible/bench_theorems.export
+/benchmarks/zklean_reproducible/one_add_one.export
+/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.sembook
+/benchmarks/zklean_reproducible/u64_roundtrip_forall_symbolic.wprog
+/docs/panzk_passkey.wasm

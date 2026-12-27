@@ -1,0 +1,1 @@
+solcons-join	panzk-zkvm	test:solana_fold_join	-	join_closes_a_captured_bank_at_agaves_frozen_bank_hash	light	-	--nocapture

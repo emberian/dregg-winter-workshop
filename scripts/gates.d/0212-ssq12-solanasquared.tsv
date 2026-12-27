@@ -1,0 +1,2 @@
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	deposit_batch	heavy	-	--nocapture
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	an_upgrade	heavy	-	--nocapture

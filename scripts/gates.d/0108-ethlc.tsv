@@ -1,0 +1,2 @@
+ethlc	panzk-zkvm	test:eth_light_step	-	recorded_mainnet_bootstraps_and_updates_prove_one_by_one	light	DSIG_THREADS=4	--nocapture
+ethlc	panzk-zkvm	test:eth_light_cycle	-	six_mainnet_periods_fold_into_one_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture

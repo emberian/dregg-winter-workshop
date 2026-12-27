@@ -1,0 +1,1 @@
+rvlift/cfg-wit1	lean	rvlift/lean	rv-cfg-wit	@OUT@/rvlift/guests/elf/rv64/cfg_torture @OUT@/dsig-v2/crates/dsig-slab/tests/data/rvlift/cfg/key @SRC@/rvlift/guests/inputs/cfg_torture_1.bin @OUT@/dsig-v2/crates/dsig-slab/tests/data/rvlift/cfg/wit1	dsig-v2/crates/dsig-slab/tests/data/rvlift/cfg/wit1/	4	rvlift/cfg-guest,rvlift/cfg-key

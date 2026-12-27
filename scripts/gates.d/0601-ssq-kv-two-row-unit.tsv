@@ -1,0 +1,1 @@
+ssq-kv-two-row-unit	panzk-ledger	test:kv_two_row	-	two_slot_split_preserves_tokens_and_refuses_foreign_slot	light	-	--exact

@@ -1,0 +1,25 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/hashed-10.so
+/artifacts/hashed-8.so
+/artifacts/hashed-marked-10.so
+/artifacts/hashed-marked-8.so
+/artifacts/lanes-10.so
+/artifacts/lanes-marked-10.so
+/artifacts/last_proof.name
+/artifacts/last_proof.rows
+/artifacts/last_proof.so
+/artifacts/marked-6.so
+/artifacts/marked-7.so
+/artifacts/marked-8.so
+/artifacts/marked-9.so
+/artifacts/wired-10.plan
+/artifacts/wired-17.plan
+/artifacts/wired-18.plan
+/artifacts/wired-6.plan
+/artifacts/wired-6.so
+/artifacts/wired-7.plan
+/artifacts/wired-7.so
+/artifacts/wired-8.plan
+/artifacts/wired-8.so
+/artifacts/wired-9.plan
+/artifacts/wired-9.so

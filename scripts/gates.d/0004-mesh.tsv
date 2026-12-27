@@ -1,0 +1,3 @@
+mesh	dreggference-node	bin:inference-tab	-	deployment_pins_and_private_grants_are_checked	light	-	-
+mesh	dreggference-node	bin:payword-settlement	-	sponsor	light	-	-
+mesh	dreggference-node	lib	-	every_committed_description_with_a_solana_section_names_a_deployment	light	-	-

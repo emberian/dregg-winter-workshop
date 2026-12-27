@@ -1,0 +1,1 @@
+panzk/eqsat-cfg	lean	panzk/lean	panzk-zkvm-emit	eqsat-cfg-artifacts @OUT@/panzk/crates/panzk-zkvm/artifacts/eqsat_cfg	panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/branch_inline.sembook panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/branch_outlined.sembook panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/eqsat_cert.sembook panzk/crates/panzk-zkvm/artifacts/eqsat_cfg/lcrs_cfg.sembook	4	-

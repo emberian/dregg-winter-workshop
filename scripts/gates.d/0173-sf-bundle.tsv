@@ -1,0 +1,2 @@
+sf-bundle	panzk-vm	lib	lean-native	solana_slot::tests::bank_key_ a_kept_bank_step_of_an_older_format_is_named zolean::lean_ffi::	heavy	-	--nocapture
+sf-bundle	panzk-zkvm	test:solana_slot	lean-native	slot_receipt_binds_its_parts	heavy	DSIG_THREADS=1 SOLANA_BLOCK_DIR=/tank/lanes/solspan/steps/alone	--ignored --exact --nocapture

@@ -1,0 +1,5 @@
+wallet-authority	wallet-authority	test:decode	-	-	light	-	-
+wallet-authority	wallet-authority	test:e2e_custody	-	-	light	-	--nocapture
+wallet-authority	wallet-authority	test:anonymous_recovery_boundary	-	anonymous_recovery_requires_fresh_releases_and_the_full_timelock	light	-	--exact
+wallet-authority	wallet-authority	test:e2e_pq_threshold_and_prestaged	-	-	light	-	--nocapture
+wallet-authority	wallet-authority	lib	-	-	light	-	-

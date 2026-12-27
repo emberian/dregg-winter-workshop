@@ -1,0 +1,2 @@
+mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_the_local_stack	light	-	--nocapture --exact
+mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_behind_a_relay	light	-	--nocapture --exact

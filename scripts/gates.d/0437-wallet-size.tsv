@@ -1,0 +1,2 @@
+# Watch the whole tree (.) so each new batch measures the release wallet, including changes in shared Rust sources.
+wallet-size	tree:dreggference/web,.	node	-	scripts/check-build.mjs	light	WALLET_SIZE_TEST=1 WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4	-

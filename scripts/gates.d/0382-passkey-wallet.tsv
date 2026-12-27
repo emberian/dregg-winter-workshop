@@ -1,0 +1,2 @@
+passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:passkey	-	-	light	-	-
+passkey-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:order_note	-	-	light	-	-

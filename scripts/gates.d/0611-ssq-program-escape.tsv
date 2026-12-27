@@ -1,0 +1,1 @@
+ssq-program-escape	solana-squared-runtime	lib	-	l1::way_out::program::tests::escape_program_modes_sol_spl_and_crash_recovery ops::program_escape::tests::program_escape_cli_parses_modes_and_rejects_conflicts ops::program_escape::tests::validate_bridged_enforces_l1_asset_class	light	-	--exact --nocapture

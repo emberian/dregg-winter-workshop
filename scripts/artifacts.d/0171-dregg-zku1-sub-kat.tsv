@@ -1,0 +1,1 @@
+dregg/zku1-sub-kat	cmd	.	ZKU1_SUB_KAT_JSON=@OUT@/dreggference/evm/artifacts/kats/zku1_sub.json cargo test --locked -p dreggference-wire --lib	zku1_sub::tests::kat_files_are_current -- --exact	dreggference/evm/artifacts/kats/zku1_sub.json	6	-

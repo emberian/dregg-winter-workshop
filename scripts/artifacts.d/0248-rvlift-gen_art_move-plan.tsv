@@ -1,0 +1,1 @@
+rvlift/gen_art_move-plan	lean	rvlift/lean	rv-arx	whole @OUT@/rvlift/guests/elf/rv64/gen_art_move @OUT@/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/plan --input @SRC@/rvlift/guests/inputs/gen_art_move.bin --no-port	panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/plan/	4	rvlift/guests

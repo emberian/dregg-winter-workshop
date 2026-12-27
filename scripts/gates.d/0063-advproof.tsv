@@ -1,0 +1,2 @@
+advproof	dsig-binfield	lib	-	pcs::forest::tests	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+advproof	dsig-slab	test:forest_opening	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

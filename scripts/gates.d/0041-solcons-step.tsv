@@ -1,0 +1,1 @@
+solcons-step	panzk-zkvm	test:solana_lattice_term	-	bank_step_with_tree_openings_proves_agaves_frozen_bank	light	SOLANA_STEP_DIR=descriptors:/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --exact --nocapture

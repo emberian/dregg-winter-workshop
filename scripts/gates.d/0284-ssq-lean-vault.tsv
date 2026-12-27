@@ -1,0 +1,1 @@
+ssq-lean-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	life:: settle:: orders:: sealed:: crossing:: node:: out:: calls:: invoke:: stakers:: tokens:: mutants::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture --skip last_proofs_word --skip invoke::swept_call_fills_or_rolls_back

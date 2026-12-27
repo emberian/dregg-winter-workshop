@@ -1,0 +1,2 @@
+solcost	dsig-solana-wire	lib	std	affine_folds_of_a_codeword_are_the_code_of_the_folded_polynomial slbc_mixed_v2_proves_and_cranks_single_and_batched slbc_tampered_witness_and_proof_are_rejected window_twiddles_match_disjoint_domains	light	-	-
+solcost	dsig-solana-wire	test:lean_sol_open	-	every_tiers_shapes_are_the_lean_rows	light	-	-

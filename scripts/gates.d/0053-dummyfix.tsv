@@ -1,0 +1,3 @@
+dummyfix	dreggference-wire	lib	evm-proof	lean_artifacts_match_pinned_hashes_and_sizes private_transfer_with_shielded_fee_satisfies_the_lean_circuit inflating_the_fee_note_by_one_is_unsatisfiable port_trace_matches_flat_statement	light	-	-
+dummyfix	dreggference-wire	lib	std	joinsplit_2x2_gasless_atomic_coreceipt_and_dummy_indistinguishability banked_joinsplit_pins_lowers_and_proves_the_flat_statement	heavy	-	-
+dummyfix	panzk-zkvm	test:pool5_joinsplit_poi	-	joinsplit_2x2_linked_to_zero_wait_poi_bundle_e2e	heavy	-	-

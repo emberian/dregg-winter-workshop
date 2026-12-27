@@ -1,0 +1,1 @@
+panzk/zolean	lean	panzk/lean	panzk-zkvm-emit	zolean-artifacts @OUT@/panzk/crates/panzk-zkvm/artifacts/zolean	panzk/crates/panzk-zkvm/artifacts/zolean/zklean_semvm.sembook panzk/crates/panzk-zkvm/artifacts/zolean/zkhol_semvm.sembook panzk/crates/panzk-zkvm/artifacts/zolean/hol_base.txt panzk/crates/panzk-zkvm/artifacts/zolean/hol_to_lean_cases.txt	8	-

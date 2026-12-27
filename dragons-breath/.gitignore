@@ -6,3 +6,5 @@ models/
 *.gguf
 *.safetensors
 .claude/
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/docs/dragons_breath.wasm

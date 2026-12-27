@@ -1,0 +1,2 @@
+market-evidence	panzk-ledger	lib	-	solana_squared::market_evidence::	light	-	--nocapture
+market-evidence	panzk-zkvm	test:partial_slot_zk	-	markets_come_to_what_solana_and_their_ledger_say	light	-	--exact --nocapture

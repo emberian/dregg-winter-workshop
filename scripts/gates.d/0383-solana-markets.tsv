@@ -1,0 +1,2 @@
+solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:claims	-	-	light	-	--nocapture
+solana-markets	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	an_order_of_the_hall limits_and_offers a_range_of_the_pool a_cleared_batch	light	-	-

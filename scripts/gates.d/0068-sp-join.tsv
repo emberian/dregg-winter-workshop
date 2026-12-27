@@ -1,0 +1,5 @@
+sp-join	panzk-zkvm	test:cycle_merge	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-join	panzk-zkvm	test:cycle_bundle	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-join	dsig-sheetpan	lib	-	cycle_key:: uniform:: work::tests dynamic_header line_quotient	light	-	-
+sp-join	panzk-zkvm	test:cycle_shared	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-join	dsig-sheetpan	lib	-	pooled_transcript_matches_native_forest_order pooled_sumcheck_holds_on_a_consistent_opening_of_two_tables folds_of_two_tables_combine_by_the_index_weights	light	-	-

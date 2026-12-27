@@ -1,0 +1,6 @@
+mesh-market	dreggference-sdk	test:pool5_ledger_litesvm	-	retained_ticket_reserves_room_and_releases_with_its_spend	light	-	--nocapture
+mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_sbfv3_opcode102	light	-	--nocapture
+mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_sbfv3_opcode103	light	-	--nocapture
+mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	funded_ordered_joinsplit_pair	light	-	--nocapture
+mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode121_association	light	-	--nocapture
+mesh-market	dreggference-sdk	test:pool5_coreceipt_cancel_litesvm	-	coreceipt_cancel_and_reclaim_everyday80	light	-	--nocapture

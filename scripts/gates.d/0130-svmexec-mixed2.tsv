@@ -1,0 +1,1 @@
+svmexec-mixed2	panzk-zkvm	test:cpi_lanes	-	sixteen_cpi_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

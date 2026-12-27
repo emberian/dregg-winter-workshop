@@ -1,0 +1,3 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/envelope.dsig.cbor
+/artifacts/state_chain.slbc

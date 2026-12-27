@@ -1,0 +1,3 @@
+ssq-matrix	solana-squared-node	test:chaos_netsim	-	storm::sweep	heavy	CHAOS_SEEDS=0..32 CHAOS_THREADS=3 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=0..16 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=16..32 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=36	--ignored --exact --nocapture --test-threads=1

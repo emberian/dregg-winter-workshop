@@ -1,0 +1,1 @@
+ssq-resources	solana-squared-node	test:multi_node_e2e	-	resources::resource_smoke	heavy	-	--nocapture --test-threads=1

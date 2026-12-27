@@ -1,0 +1,2 @@
+vinf2	dreggference-qwen-verify	lib	-	tables_equal ledger_equals claim_digest	light	-	-
+vinf2	dreggference-qwen-verify	test:receipt	parallel	clears flags refused transfer	light	-	-

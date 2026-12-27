@@ -1,0 +1,6 @@
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::the_sequencer_gathers_two_batches_and_advances_one_vault_record	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::joint::tests::the_word_for_two_batches_is_gathered	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::custody::worker_uses_only_installed_approved_rooms_that_fit	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	book::tests::custody_refuses_a_leg_that_only_the_separate_claim_checker_takes	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::only_the_signed_batch_reaches_the_custody_book	heavy	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::the_prover_settles_one_approved_batch_by_its_checked_receipt	heavy	GATE_GB=40	--ignored --exact --nocapture

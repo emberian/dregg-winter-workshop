@@ -1,0 +1,1 @@
+flow-over10-seats	solana-squared-runtime	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture

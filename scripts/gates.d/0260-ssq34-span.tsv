@@ -1,0 +1,3 @@
+ssq34-span	panzk-ledger	lib	-	a_span_is_one_run a_span_has_no_gap	light	-	-
+ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::ten_batches_settle_by_one_proof	heavy	-	--nocapture
+ssq34-span	panzk-zkvm	test:solana_squared_e2e	-	span::l1_refuses	light	-	--nocapture

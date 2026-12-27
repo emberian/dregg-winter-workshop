@@ -1,0 +1,6 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/circuits/
+/circuits/alpenglow_keys_1117.wit
+/circuits/evm_sig_26651203.link.bits
+/circuits/evm_sig_26651203.link.pub
+/circuits/evm_sig_26651203.link.wit

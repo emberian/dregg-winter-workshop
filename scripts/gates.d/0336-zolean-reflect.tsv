@@ -1,0 +1,4 @@
+zolean-reflect	panzk-vm	lib	-	reflect_goal_ tattler1_c02_circular_import	light	-	-
+zolean-reflect	panzk-vm	lib	-	zolean_live_composition_2	heavy	-	-
+zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_upgrade_gate_trace	light	-	--nocapture
+zolean-reflect	panzk-zkvm	test:zklean_floor_upgrade	-	zklean_floor_gates_bushel_upgrades	heavy	-	--nocapture

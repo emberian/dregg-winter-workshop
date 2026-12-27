@@ -1,0 +1,3 @@
+rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_test::slot_window_recovery_and_retention_boundaries	heavy	GATE_GB=16	--nocapture --test-threads=1
+rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_test::continuous_orders_across_three_slot_window_boundaries	heavy	GATE_GB=28	--nocapture --test-threads=1
+rolling-slot-keys	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	a_sealed_basket_crosses_a_certified_partial_slot_window	light	-	--exact

@@ -1,0 +1,1 @@
+semvm-root-bound	panzk-vm	lib	-	sem_vm::tests::forged_pre_root_in_arena sem_vm::tests::a_dag_node_that_does sem_vm::tests::root_bound_book_shape	light	-	-

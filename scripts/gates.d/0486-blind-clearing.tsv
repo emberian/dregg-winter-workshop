@@ -1,0 +1,2 @@
+blind-clearing	panzk-zkvm	test:blind_combinatorial	-	batcher_admits_a_funded_order_from_its_hiding_proof	heavy	GATE_GB=24 DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
+blind-clearing	panzk-zkvm	test:blind_combinatorial	-	public_dealer_proof_binds_matrix_contribution_and_projection	heavy	GATE_GB=24 DSIG_THREADS=4 RAYON_NUM_THREADS=4	-

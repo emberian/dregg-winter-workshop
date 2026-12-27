@@ -1,0 +1,2 @@
+hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag wire::shielded_wire_rejects_retired_tags_and_keeps_shield	light	-	--exact
+hiding-shielded	panzk-ledger	lib	-	solana_squared::shielded_amm::hiding::tests::	light	-	--nocapture

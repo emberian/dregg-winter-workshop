@@ -1,0 +1,1 @@
+ssq-journeys-agent	solana-squared-node	test:all_protocol_journeys	-	keyless::two_assets_and_a_soonvar_in_one_episode keyless::proof_keygen_refuses_an_agent_without_a_verified_transition	light	-	--nocapture

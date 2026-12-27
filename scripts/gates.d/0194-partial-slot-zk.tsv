@@ -1,0 +1,2 @@
+partial-slot-zk	panzk-zkvm	test:partial_slot_zk	-	sections_and_account_proofs_are_received_and_refused_for_their_reasons	light	-	--exact --nocapture
+partial-slot-zk	panzk-vm	lib	-	solana_slot::partial_zk::	light	-	--nocapture

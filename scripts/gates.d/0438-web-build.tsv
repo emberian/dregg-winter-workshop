@@ -1,0 +1,2 @@
+# The clean build checks the shipped Brotli bytes, wallet key generation and a Standard128 WASM spend.
+web-build	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo	node	-	scripts/check-build.mjs	heavy	WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4	-

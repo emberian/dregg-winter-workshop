@@ -1,0 +1,1 @@
+panzk/recorded-320	cmd	.	sh -c 'cargo run --locked -q --profile test -p panzk-zkvm --example record_transparent320 -- "$1"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier320	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier320/shape.txt	16	panzk/verifier,panzk/uniform-blind-vc,dregg/wire-pool5

@@ -1,0 +1,3 @@
+sbpf-cfg	panzk-zkvm	test:sbpf_cfg_cost	-	-	light	-	--nocapture --test-threads=1
+sbpf-cfg	dsig-slab	test:sbpf_cfg	-	sbpf_cfg_	light	-	--nocapture --test-threads=1
+sbpf-cfg	dsig-slab	lib	-	sbpf_cfg_memory_calls	light	-	-

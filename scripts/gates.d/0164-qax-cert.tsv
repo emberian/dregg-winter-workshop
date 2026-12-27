@@ -1,0 +1,3 @@
+qax-cert	dsig-agg	test:qax_vectors	-	-	light	-	-
+qax-cert	dsig-agg	test:qax_certificate	-	-	light	-	-
+qax-cert	dsig-agg	lib	-	wiring:: qax::	light	-	-

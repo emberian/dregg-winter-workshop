@@ -1,0 +1,3 @@
+ssq-seats	solana-squared-runtime	lib	-	seats::tests peers::tests terms::tests front::tests	light	-	--nocapture
+ssq-seats	solana-squared-web	lib	-	front::tests	light	-	--nocapture
+ssq-seats	solana-squared-node	test:multi_node_e2e	-	seats::	heavy	-	--nocapture --test-threads=1

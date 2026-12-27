@@ -1,0 +1,1 @@
+ssq-kv-guard	panzk-ledger	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::kv_guest_refused_by_ordinary_emitters	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_RV_CFG_KEY=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-key	--ignored --exact --nocapture

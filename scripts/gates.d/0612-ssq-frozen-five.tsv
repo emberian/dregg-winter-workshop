@@ -1,0 +1,1 @@
+ssq-frozen-five	solana-squared-node	test:multi_node_e2e	-	frozen_five::	heavy	GATE_GB=80 DSIG_PIN=0 RAYON_NUM_THREADS=4	--nocapture --test-threads=1

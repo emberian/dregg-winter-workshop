@@ -1,0 +1,16 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/crossing.opcodes
+/artifacts/crossing.so
+/artifacts/crossing_counter.so
+/artifacts/decider.so
+/artifacts/escape_item.so
+/artifacts/stake.opcodes
+/artifacts/stake.so
+/artifacts/trampoline.so
+/artifacts/vault_crank.so
+/artifacts/vault_handlers.so
+/artifacts/vault_node.opcodes
+/artifacts/vault_node.so
+/artifacts/vault_note_out.so
+/artifacts/vault_parity.so
+/artifacts/wired_decider.so

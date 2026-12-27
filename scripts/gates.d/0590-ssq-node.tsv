@@ -1,0 +1,1 @@
+ssq-node	solana-squared-runtime	lib	-	cli::tests::keygen_refuses_a_window_the_vault_cannot_open cli::tests::a_proof_vault_can_begin_without_a_pool cli::tests::a_localnet_has_the_producers_it_is_asked_for	light	-	--exact

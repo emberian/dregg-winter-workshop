@@ -1,0 +1,2 @@
+mesh-market	dreggference-node	test:fi_journey_relay	-	funded_purchase_settles_with_every_endpoint_behind_a_relay	light	-	--nocapture
+mesh-market	dreggference-lease	bin:fi-roles	-	offer	light	-	-

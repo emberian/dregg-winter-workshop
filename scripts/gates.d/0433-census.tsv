@@ -1,0 +1,30 @@
+census	dreggference-node	lib	-	http_node::	light	-	-
+census	dreggference-node	lib	-	paid_service::	light	-	-
+census	dreggference-node	lib	-	protocol_lab::	light	-	-
+census	dreggference-node	lib	-	defense_journal:: stream_failover::	light	-	-
+census	dreggference-node	lib	-	dpw_packed_gpu:: stream_dispute::	light	-	-
+census	dreggference-node	lib	-	gguf_import:: verifiable_math:: worker_ed448::	light	-	-
+census	dreggference-node	lib	-	channel:: cli_total:: worker_discovery::	light	-	-
+census	dreggference-node	lib	-	binwire:: chain:: court_watcher:: dsketch:: mtp_conveyor:: signer_daemon::	light	-	-
+census	dreggference-node	lib	-	admissibility:: blind_relay_pay:: connections:: inference:: onion_transport:: operator_keys:: paychannel:: preflight:: receipt_pq:: row_bucket:: settlement:: sketch_pir:: slot_clock:: tab_journal:: verified_receipt::	light	-	-
+census	dreggference-node	test:agent_journey	-	fi_journey::	light	-	-
+census	dreggference-node	test:bonsai_recipes	-	documented_buyer_flags_bind_before_model_and_payment	light	-	-
+census	dreggference-node	test:fi_journey_relay	-	fi_journey::	light	-	-
+census	dreggference-node	test:full_system_litesvm_acceptance	-	client_recourse_gate_refuses_before_any_worker_frame expired_escrow_refused_at_admit_session_and_charge_tab forged_escrow_refused_at_http_tab_register full_system:: pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close	light	-	-
+census	dreggference-node	test:gguf_stream_e2e	-	stream_reinspire_serves_and_queries_widths_outside_the_court_list stream_reinspire_standard128_ring_at_k_1536	light	-	-
+census	dreggference-node	test:http_tab_e2e	-	drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3_tiers http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery large_tab_voucher_settles_in_one_checkpoint_within_its_compute_budget	light	-	-
+census	dreggference-node	test:market_pool5	-	fi_journey::	light	-	-
+census	dreggference-node	test:onion_stream_infer	-	packed_onion_signed_rejection_reaches_standalone_court packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults	light	-	-
+census	dreggference-node	test:spined_native_turn	-	checked_projections_pay_once_and_replay_on_spined	light	-	-
+census	dreggference-node	test:total_system	-	bonsai_infer_cli_matches_bonsai_reference_and_rejects_unpinned_worker single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_cheat	light	-	-
+census	dark-pouw	bin:sarvam_moe_3proc	fault-injection	tests:: weights::	light	-	-
+census	dark-pouw	lib	-	stream_reinspire::	light	-	-
+census	dark-pouw	lib	-	c127_ctct_lora::	light	-	-
+census	dark-pouw	lib	-	lpn_mask::	light	-	-
+census	dark-pouw	lib	-	threshold_decrypt:: zero_custodian_pouw::	light	-	-
+census	dark-pouw	lib	-	bonsai_ternary_pouw:: c127_bootstrap:: single_server_fhe::	light	-	-
+census	dark-pouw	lib	-	c127_coeff_gemm:: half_server_fhe:: private_finetune:: subring_ct_pt::	light	-	-
+census	dark-pouw	lib	-	celeritas_ntt:: epoch_pouw:: folded_readout:: partial_uplift:: vulkan_miner::	light	-	-
+census	dark-pouw	lib	-	c127_glu_leapfrog:: deferred_rmsnorm:: edge_head:: lpn_pouw:: pouw_receipt:: request_ceremony:: sandwich_pack::	light	-	-
+census	dark-pouw	lib	-	c127_cyclic_algebra:: coheld5:: compact_mlwe:: kv_prefix_vault:: lpn_digits:: proof_freivalds:: stream_reinspire_gpu:: threshold_service:: weight_binding:: xof::	light	-	-
+census	dark-pouw	lib	-	barrett:: c127_gpu:: keccak_x4:: limb_gemm:: vulkan_ffi::	light	-	-

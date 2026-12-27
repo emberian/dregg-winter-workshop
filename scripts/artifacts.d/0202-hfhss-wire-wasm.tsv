@@ -1,0 +1,1 @@
+hfhss/wire-wasm	cmd	.	cargo	build --locked --release --target wasm32-unknown-unknown -p hfhss-wire-wasm && cp "${CARGO_TARGET_DIR:-@SRC@/target}/wasm32-unknown-unknown/release/hfhss_wire_wasm.wasm" @OUT@/hfhss/docs/hfhss_wire.wasm	hfhss/docs/hfhss_wire.wasm	6	-

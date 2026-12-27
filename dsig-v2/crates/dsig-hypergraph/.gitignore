@@ -1,0 +1,4 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/clear_infer_nano.dsig.cbor
+/descriptors/optics.dsig.cbor
+/descriptors/test_circuits.dsig.cbor

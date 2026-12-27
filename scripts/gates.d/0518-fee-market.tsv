@@ -1,0 +1,7 @@
+fee-market	solana-squared-runtime	lib	-	book::tests::binary_blind_payload_pays_for_trace_and_only_void_pays_for_keys	light	-	--exact
+fee-market	solana-squared-runtime	lib	-	book::tests::an_account_is_made_with_the_payment_into_it	light	-	--exact
+fee-market	solana-squared-node	lib	-	till::tests::four_way_fees_and_void_refunds_mature_once_with_the_dyadic_tree	light	-	--exact
+fee-market	solana-squared-node	lib	-	till::tests::a_settlement_cannot_silently_clip_credits	light	-	--exact
+fee-market	solana-squared-runtime	lib	-	l1::tests::four_way_settlement_and_void_reserves_pay_every_lamport_once	light	-	--exact
+fee-market	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	capped_approval_binds_the_budget_and_last_slot	light	-	--exact
+fee-market	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	node::vault_v3_spl_and_token2022_auto_reserve_and_fee_on_transfer_tooth	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact

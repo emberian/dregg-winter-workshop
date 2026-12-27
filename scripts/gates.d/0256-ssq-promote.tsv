@@ -1,0 +1,4 @@
+ssq-promote	panzk-ledger	lib	-	solana_squared::payword	light	-	-
+ssq-promote	panzk-ledger	lib	-	solana_squared::clock	light	-	-
+ssq-promote	panzk-zkvm	test:solana_squared_guarded_wallet	-	guardians_replace bytes_are_leans	light	-	-
+ssq-promote	dsig-dark-coord	lib	-	pq_vdf	light	-	-

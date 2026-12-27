@@ -1,0 +1,2 @@
+memtable	dsig-twist	lib	-	shared_tests:: tests::committed tests::fast_prover tests::regression	light	-	-
+memtable	dsig-slab	lib	-	twist::tests::	light	-	-

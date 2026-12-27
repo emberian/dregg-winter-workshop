@@ -1,0 +1,2 @@
+vk-refine	panzk-vm	lib	-	vk_refine::	light	-	-
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	everyday80	heavy	-	--nocapture

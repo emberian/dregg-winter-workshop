@@ -1,0 +1,2 @@
+svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_elim_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

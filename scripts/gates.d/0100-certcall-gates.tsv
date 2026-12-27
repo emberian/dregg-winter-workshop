@@ -1,0 +1,2 @@
+certcall-gates	panzk-zktls	test:witnessed_call_receipt	-	a_receipts_fact_names_its_server_under_the_verifiers_roots	light	-	-
+certcall-gates	panzk-vm	lib	-	a_pinned_pre_root_is_one_the_book_opens a_pqtlsn_fact_discharges_a_pin_naming_its_server_under_its_roots expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts	light	-	-

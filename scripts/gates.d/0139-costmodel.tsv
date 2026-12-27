@@ -1,0 +1,1 @@
+costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_THREADS=1 CALIB_REPS=3	--ignored --nocapture

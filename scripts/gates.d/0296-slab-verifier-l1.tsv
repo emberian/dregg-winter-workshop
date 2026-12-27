@@ -1,0 +1,2 @@
+slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
+slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	-	-	light	-	--nocapture

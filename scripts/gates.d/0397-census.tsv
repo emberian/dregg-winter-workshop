@@ -1,0 +1,4 @@
+census	dsig-solana-wire	lib	std	prover::hvzk_tests slbc::tests pcs::tests sealed::tests query_tests field::tests keccak::tests claim_run::tests vault_floor::tests	light	-	-
+census	dsig-solana-wire	test:evm_field_kats	-	-	light	-	-
+census	solana-squared-node	test:samasika_consensus	-	what_a_node_holds_to calls_for_blocks_that_nobody every_producer_has_the_batches	light	-	--nocapture
+census	solana-squared-node	test:chaos_netsim	-	an_empty_purse_does_not	light	-	--nocapture

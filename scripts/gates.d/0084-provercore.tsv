@@ -1,0 +1,2 @@
+provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	-	-
+provercore	dsig-keccak-gkr	test:gkr	-	proof_bytes_of_fixed_inputs_are_pinned	light	DSIG_CLMUL=portable	-

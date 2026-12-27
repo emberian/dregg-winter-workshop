@@ -1,0 +1,1 @@
+return-sweep-node	solana-squared-runtime	lib	-	crosschain_solver::sweep::sponsor_can_only_fund_the_committed_sweep	light	-	--exact

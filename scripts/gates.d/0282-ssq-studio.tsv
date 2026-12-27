@@ -1,0 +1,2 @@
+ssq-studio	panzk-ledger	lib	-	solana_squared::collection::word_guest::tests::studio_words_match_the_registered_guests	heavy	GATE_GB=16	--exact --nocapture
+ssq-studio	panzk-ledger	lib	-	solana_squared::step::closing::studio::tests::studio_checks_both_trees_and_the_guest_request	light	-	--exact --nocapture

@@ -1,0 +1,1 @@
+stake-custody	solana-squared-runtime	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture

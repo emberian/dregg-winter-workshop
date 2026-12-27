@@ -1,0 +1,3 @@
+intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
+intmul	dsig-slab	lib	-	slab_circuit::tests::	light	-	-
+intmul	dsig-slab	lib	-	word_ops::tests::lean_wprg_word_and_mul_	light	-	-

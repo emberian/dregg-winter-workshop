@@ -1,0 +1,5 @@
+solana-markets	solana-squared-runtime	lib	-	markets:: front::tests	light	-	--nocapture
+solana-markets	solana-squared-web	lib	-	front::tests	light	-	--nocapture
+solana-markets	solana-squared-runtime	lib	-	claims::	light	-	--nocapture
+solana-markets	panzk-zkvm	test:solana_squared_basket_market	-	a_step_ledger an_open_market	light	-	-
+solana-markets	panzk-unimodular-clearing	lib	-	account::	light	-	-

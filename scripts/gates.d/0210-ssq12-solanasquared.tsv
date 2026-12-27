@@ -1,0 +1,9 @@
+ssq12-solanasquared	dsig-solana-wire	lib	std	bridge_vault:: semvm::settle::	light	-	-
+ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-programs	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-contracts	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-samasika	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-notes	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-orders	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-sequencing	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-zkvm	test:solana_squared_e2e	-	a_ nothing_is published_data	light	-	--nocapture

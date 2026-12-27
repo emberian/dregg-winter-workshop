@@ -1,0 +1,1 @@
+panzk/fold-keys	cmd	.	cargo run --locked -q --profile test -p panzk-zkvm --example record_shapes	-- @OUT@/panzk/crates/panzk-zkvm/artifacts keys	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/keys.txt	16	panzk/verifier-fold,panzk/verifier-orders,panzk/verifier-sbpf-evidence

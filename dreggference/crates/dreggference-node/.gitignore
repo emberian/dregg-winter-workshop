@@ -1,0 +1,2 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/src/market/mandate/reserve.sembook

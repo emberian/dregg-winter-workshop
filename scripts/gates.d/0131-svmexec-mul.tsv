@@ -1,0 +1,1 @@
+svmexec-mul	panzk-zkvm	test:fail_lanes	-	sixteen_fail_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

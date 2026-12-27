@@ -1,0 +1,1 @@
+watch	solana-squared-node	test:multi_node_e2e	-	watched::	heavy	-	--nocapture --test-threads=1

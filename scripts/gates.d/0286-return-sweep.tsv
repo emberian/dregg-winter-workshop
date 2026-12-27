@@ -1,0 +1,1 @@
+return-sweep	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	invoke::swept_call_fills_or_rolls_back	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture

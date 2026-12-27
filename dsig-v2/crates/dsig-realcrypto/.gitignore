@@ -1,0 +1,15 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/aes128_gcm_m2.dsig.cbor
+/descriptors/aes128_gcm_m4.dsig.cbor
+/descriptors/aes128_gcm_m7.dsig.cbor
+/descriptors/aes128_gcm_pt_m2_n1.dsig.cbor
+/descriptors/aes128_gcm_pt_m4_n1.dsig.cbor
+/descriptors/aes128_gcm_pt_m7_n4.dsig.cbor
+/descriptors/mldsa65_linked.dsig.cbor
+/descriptors/mldsa65_residue.dsig.cbor
+/descriptors/mldsa65_verify.dsig.cbor
+/descriptors/p256_ecdsa.dsig.cbor
+/descriptors/p256_ecdsa_a.dsig.cbor
+/descriptors/p256_ecdsa_a_shared.dsig.cbor
+/descriptors/p256_modmul.dsig.cbor
+/descriptors/sha256_compress.dsig.cbor

@@ -1,0 +1,1 @@
+gpu2-bit-outerlab	dsig-lattice-pcs	lib	vulkan	gpu:: dovetail_lift:: fastbool_packed_sumcheck	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1

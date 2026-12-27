@@ -1,0 +1,2 @@
+solblock	panzk-zkvm	test:solana_block	lean-native	one_slot_every_part	heavy	DSIG_THREADS=1 SOLANA_STEP_DIR=descriptors SOLANA_BLOCK_DIR=/tank/lanes/solspan/steps/alone	--ignored --exact --nocapture
+solblock	panzk-zkvm	test:solana_block	lean-native	consecutive_slots_in_parallel_keep_a_finite_lag	heavy	DSIG_THREADS=1 SOLANA_STREAM_WORKERS=2 SOLANA_STREAM_SLOTS=6 SOLANA_STEP_DIR=descriptors SOLANA_BLOCK_DIR=/tank/lanes/solspan/steps/alone	--ignored --exact --nocapture

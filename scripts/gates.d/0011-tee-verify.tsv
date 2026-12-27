@@ -1,0 +1,2 @@
+tee-verify	tee-verify-core	lib	-	tests::	light	-	-
+tee-verify	tee-verify-core	test:real_hardware_vectors	-	real_	light	-	-

@@ -1,0 +1,3 @@
+two-gear	solana-squared-node	test:multi_node_e2e	-	producers::five_producers_lock_flow_over_tcp	heavy	GATE_GB=32 DSIG_THREADS=2	--nocapture --exact --test-threads=1
+two-gear	solana-squared-runtime	lib	-	fast_candidate_needs_its_schedule_body_and_lock	light	-	-
+two-gear	solana-squared-node	test:samasika_consensus	-	fast_clock:: two_gear::	heavy	GATE_GB=30 DSIG_THREADS=2	--nocapture --test-threads=1

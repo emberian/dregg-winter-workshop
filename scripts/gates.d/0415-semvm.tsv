@@ -1,0 +1,5 @@
+semvm	panzk-zkvm	test:sem_vm_chacha	-	-	light	-	-
+semvm	panzk-zkvm	test:sem_vm_payment	-	-	light	-	-
+semvm	panzk-zkvm	test:hosted_block_solver	-	-	light	-	-
+semvm	panzk-zkvm	test:hiding_attacks	-	the_hiding_sponge the_oblivious_entry	light	-	-
+semvm	panzk-zkvm	test:cycle_tab	-	tab_escrow_cycle	light	-	-

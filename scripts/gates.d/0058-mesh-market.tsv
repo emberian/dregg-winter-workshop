@@ -1,0 +1,8 @@
+mesh-market	dreggference-sdk	test:pool5_payword102_and_relayer_litesvm	-	litesvm_opcode121_association_checked_with_its_joinsplit	light	-	--nocapture
+mesh-market	dreggference-node	test:pool5_ticket_driver	-	retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver	light	-	--ignored --nocapture
+mesh-market	dreggference-node	lib	-	chain::payword::	light	-	-
+mesh-market	dreggference-node	lib	-	inference_funding::	light	-	-
+mesh-market	dreggference-node	bin:inference-tab	-	tests::	light	-	-
+mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposit_retain_onward_and_withdraw	light	-	--ignored --nocapture --exact
+mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_pool5	light	-	--ignored --nocapture --exact
+mesh-market	dreggference-node	lib	-	market_network::	light	-	-

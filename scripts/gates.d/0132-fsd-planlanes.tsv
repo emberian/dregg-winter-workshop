@@ -1,0 +1,2 @@
+fsd-planlanes	panzk-zkvm	test:plan_lanes	-	plan_proved_instance_by_instance	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+fsd-planlanes	panzk-zkvm	test:plan_lanes	-	plan_proved_in_one_proof	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

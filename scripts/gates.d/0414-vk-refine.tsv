@@ -1,0 +1,2 @@
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	vk_refinement_costs vk_admission_witness_shapes	light	-	-
+vk-refine	panzk-zkvm	test:zklean_vk_refinement	-	vk_registry_admits_by_proof vk_admission_one	heavy	-	-

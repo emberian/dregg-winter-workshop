@@ -1,0 +1,1 @@
+scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1

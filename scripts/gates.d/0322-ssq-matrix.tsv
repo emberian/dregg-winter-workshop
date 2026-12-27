@@ -1,0 +1,1 @@
+ssq-matrix	solana-squared-node	test:samasika_consensus	-	twenty_five_seats_recover_across_epochs	heavy	GATE_GB=16	--exact --nocapture --test-threads=1

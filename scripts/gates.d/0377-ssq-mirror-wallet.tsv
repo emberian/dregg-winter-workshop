@@ -1,0 +1,1 @@
+ssq-mirror-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:mirror	-	restore_and_reject_an_omitted_bit_or_insufficient_stake	light	-	--exact

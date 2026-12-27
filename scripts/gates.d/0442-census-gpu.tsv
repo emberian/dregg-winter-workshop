@@ -1,0 +1,1 @@
+census-gpu	dsig-slab	lib	vulkan	gpu:: arx::tests::the_device_ skip::tests::the_gpu_prover_sends_the_cpu_messages	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--test-threads=1

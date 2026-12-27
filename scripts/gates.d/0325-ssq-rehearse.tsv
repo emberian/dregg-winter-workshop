@@ -1,0 +1,2 @@
+ssq-rehearse	solana-squared-rehearsal	lib	-	rehearse::	light	-	--nocapture
+ssq-rehearse	solana-squared-node	test:multi_node_e2e	-	rehearsal::a_network_is_used_broken_and_ended	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1

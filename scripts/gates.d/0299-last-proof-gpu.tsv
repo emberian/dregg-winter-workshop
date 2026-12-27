@@ -1,0 +1,2 @@
+last-proof-gpu	dsig-vulkan	lib	-	lastproof::tests::tiled_openings_match_the_full_heap	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1
+last-proof-gpu	path:dsig-v2/crates/dsig-lastproof	test:on_solana	vulkan	vulkan_proofs_are_identical_and_accepted	light	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1

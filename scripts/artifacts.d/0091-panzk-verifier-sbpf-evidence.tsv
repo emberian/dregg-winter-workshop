@@ -1,0 +1,1 @@
+panzk/verifier-sbpf-evidence	cmd	panzk/lean	sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit --descriptor "$1/sbpf-evidence"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/sbpf-evidence/verifier.desc	12	panzk/recorded-sbpf-evidence

@@ -1,0 +1,2 @@
+ssq-custody-seats	solana-squared-runtime	lib	-	quorum_seat:: core::settlement_tests::	light	-	--nocapture
+ssq-custody-seats	panzk-ledger	lib	-	solana_squared::step::approval::	light	-	-

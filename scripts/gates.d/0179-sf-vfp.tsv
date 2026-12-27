@@ -1,0 +1,2 @@
+sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_SLOT=482658308 ED25519_PROFILE=everyday80	--ignored --nocapture --test-threads=1
+sf-vfp	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=8 ED25519_PROFILE=everyday80	--ignored --nocapture --test-threads=1

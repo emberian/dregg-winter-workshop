@@ -1,0 +1,1 @@
+rights-guards	path:dsig-v2/crates/crossing-counter-sbf	test:rights_guards	-	rights_close_refuses_quote_bound_to_another_vault rights_close_refuses_quote_bound_to_another_payer	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --test-threads=2

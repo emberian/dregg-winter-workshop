@@ -1,0 +1,1 @@
+explorer	solana-squared-runtime	lib	-	explorer:: l1::tests::a_proof_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture

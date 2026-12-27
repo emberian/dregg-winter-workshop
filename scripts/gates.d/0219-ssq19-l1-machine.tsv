@@ -1,0 +1,2 @@
+ssq19-l1-machine	dsig-slab	lib	-	ragged_rows_prove_at_192_as_at_320 explicit_wiring_proves_transparently_at_192_as_at_320	light	-	-
+ssq19-l1-machine	panzk-zkvm	test:solana_squared_e2e	-	the_prices_of_a_check	light	-	--nocapture

@@ -1,0 +1,2 @@
+evmlift-data	path:consensus/ethcap	test:recording	-	committed_recordings_verify_offline	light	-	-
+evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-

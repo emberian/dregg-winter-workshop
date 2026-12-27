@@ -1,0 +1,5 @@
+costmodel	dsig-whir	test:lean_concrete_security	-	lean_shipped_and_regime_lines_match_the_calculator lean_pair_lines_match_the_calculator shipped_schedules_meet_400bit	light	-	-
+costmodel	dsig-whir	lib	-	plans::tests::rows_build plans::tests::rows_are_unique	light	-	-
+costmodel	dsig-agg	test:lean_concrete_security	-	-	light	-	-
+costmodel	dsig-binfield	test:lean_binpcs_plan	-	-	light	-	-
+costmodel	dsig-binfield	lib	-	accounting::tests::	light	-	-

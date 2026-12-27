@@ -1,0 +1,4 @@
+keyless-agent	panzk-ledger	lib	-	solana_squared::agent::	light	-	--nocapture
+keyless-agent	solana-squared-node	test:samasika_consensus	-	agent::	light	-	--nocapture
+keyless-agent	solana-squared-runtime	lib	-	front::tests	light	-	-
+keyless-agent	solana-squared-web	lib	-	front::tests	light	-	-

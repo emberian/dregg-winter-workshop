@@ -1,0 +1,1 @@
+runtime-hash	panzk-zkvm	test:cell_kit	-	an_escrow_pins_the_chain_id_its_class_computes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

@@ -1,0 +1,1 @@
+evmlift-receipt	dreggference-sdk	test:evm_plain_cycle	-	plain_run	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

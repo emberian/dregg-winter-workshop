@@ -1,0 +1,1 @@
+confidentiality-guards	solana-squared-runtime	test:confidentiality_guards	-	committee_refuses_reused_ggm_ticket_in_proposal flow_order_refuses_expired_until_slot committee_refuses_reopened_flow_order_escrow watchtower_refuses_non_convicting_two_blocks_evidence	light	-	--exact --test-threads=2

@@ -1,0 +1,8 @@
+census	dreggference-node	bin:dreggference-node	-	tests::	light	-	-
+census	dreggference-node	bin:inference-tab	-	inspect:: recovery::	light	-	-
+census	dreggference-node	bin:market-node	-	market::	light	-	-
+census	dreggference-node	bin:paid-inference	-	cold:: recovery:: tests::	light	-	-
+census	dreggference-node	bin:payword-settlement	-	tests::	light	-	-
+census	dreggference-node	example:confidential_buyer	-	conditional_request:: delivery:: tests::	light	-	-
+census	dreggference-node	example:verified_purchase	-	market::	light	-	-
+census	dreggference-node	lib	-	bonsai_engine::	light	-	-

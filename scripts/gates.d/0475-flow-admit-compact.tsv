@@ -1,0 +1,1 @@
+flow-admit-compact	panzk-notes	lib	-	solana_squared::flow_admit::tests::	light	DSIG_THREADS=1 RAYON_NUM_THREADS=1	--nocapture --test-threads=1

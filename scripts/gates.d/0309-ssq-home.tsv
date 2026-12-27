@@ -1,0 +1,3 @@
+ssq-home	panzk-zkvm	test:solana_squared_home	-	a_wallet_lets	light	-	-
+ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-	-
+ssq-home	panzk-ledger	lib	-	solana_squared::home::	light	-	-

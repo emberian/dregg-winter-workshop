@@ -1,0 +1,2 @@
+word-ratchet	panzk-ledger	lib	-	solana_squared::word_ratchet::	light	-	-
+word-ratchet	panzk-ledger	lib	-	solana_squared::word_ratchet::tests::a_bounty_pays_the_finder_that_a_kernel_certificate_names	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1

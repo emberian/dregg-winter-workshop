@@ -1,0 +1,1 @@
+dregg/weth-transfer-lean	cmd	solana-lift/lean	lake build -q trjitt/trjitt-compile && .lake/packages/trjitt/.lake/build/bin/trjitt-compile	wethTransfer @OUT@/dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so	dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_lean.so.stepbound	4	-

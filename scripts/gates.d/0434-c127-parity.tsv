@@ -1,0 +1,3 @@
+c127-parity	dark-pouw	lib	-	c127_gpu_uplift::tests::parity_rejects_unavailable_device	light	-	--exact
+c127-parity	dark-pouw	lib	-	c127_gpu_uplift::tests::parity_rejects_truncated_limb	light	-	--exact
+c127-parity	dark-pouw	lib	-	c127_gpu_uplift::tests::gpu_uplift_and_1scalar_rmsnorm_match_cpu_bit_exact	light	DSIG_VULKAN_REQUIRE_GPU=1	--exact

@@ -1,0 +1,1 @@
+panzk/passkey-glue-241-xorand	lean	panzk/lean	panzk-passkey-emit	xorand 241 131 > @OUT@/panzk/crates/panzk-passkey/artifacts/glue_241_131.xorand && gzip -9nf @OUT@/panzk/crates/panzk-passkey/artifacts/glue_241_131.xorand	panzk/crates/panzk-passkey/artifacts/glue_241_131.xorand.gz	2	-

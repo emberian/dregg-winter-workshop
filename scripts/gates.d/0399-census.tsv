@@ -1,0 +1,24 @@
+census	solana-squared-node	test:onion_e2e	-	a_gateway_listens_on_its_own_machine_only a_pinned_wallet_checks_the_whole_finalized_window_through_two_seats outside_member_checks_headers_and_streamed_bodies	light	-	--nocapture
+census	solana-squared-runtime	lib	-	onion::tests bounty::tests	light	-	--nocapture
+census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
+census	dreggference-sdk	test:svm_spine_vault	-	-	light	-	-
+census	dreggference-wire	lib	-	spine_vault::tests tab_escrow::tests anon_pool::tests ed448_slash::tests scan_slash::tests pay_channel::tests interchain::tests	light	-	-
+census	dsig-lattice-pcs	lib	-	co_outerlab71::	light	-	-
+census	dsig-certs	all	-	-	light	-	-
+census	dsig-ring-switch	all	-	-	light	-	-
+census	dsig-satkat	all	-	-	light	-	-
+census	dsig-catena	all	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
+census	dsig-hypergraph	all	-	-	light	DSIGC_BIN=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsigc	-
+census	dark-3pc-core	all	-	-	light	-	-
+census	dark-nonlin	all	-	-	light	-	-
+census	dark-ram	all	-	-	light	-	-
+census	dark-pcg-custody	lib	-	::	light	-	-
+census	dark-pcg-custody	test:pcg_custody_suite	-	-	light	-	-
+census	dark-pcg-custody	test:erasure_attestation	-	-	heavy	-	-
+census	dark-fhe-active	all	-	-	light	-	--skip first_reservation_syncs_only_the_journal_directory
+census	dark-fhe-active	lib	-	first_reservation_syncs_only_the_journal_directory	heavy	-	-
+census	dark-fhe-active	test:protocol	fault-injection	-	light	-	-
+census	share-fountain	all	-	-	light	-	-
+census	bonsai-lora	all	-	-	light	-	-
+census	hfhss-wire	all	-	-	light	-	-
+census	dregg-tab	all	-	-	light	-	-

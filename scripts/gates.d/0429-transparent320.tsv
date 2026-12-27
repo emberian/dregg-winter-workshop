@@ -1,0 +1,1 @@
+transparent320	panzk-ledger	lib	-	transparent320::tests::standard128_pool5_receiver	light	-	--nocapture --test-threads=1

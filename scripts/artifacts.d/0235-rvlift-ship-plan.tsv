@@ -1,0 +1,1 @@
+rvlift/ship-plan	lean	rvlift/lean	rv-arx	whole @OUT@/rvlift/guests/elf/rv64/gen_art_ship @OUT@/dsig-v2/crates/dsig-slab/tests/data/rvlift/ship/plan --input @SRC@/rvlift/guests/inputs/gen_art_ship.bin --no-port --forks 24	dsig-v2/crates/dsig-slab/tests/data/rvlift/ship/plan/	2	rvlift/guests

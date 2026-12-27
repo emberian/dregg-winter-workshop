@@ -1,0 +1,1 @@
+gpu-sidecar	dsig-vulkan	test:sidecar_differential	-	field_kernels_match_montfp ecfft_domain_built_on_vulkan_is_the_host_domain basefold_on_vulkan_has_the_host_proof ed25519_batch_on_vulkan_has_the_cpu_proof_bytes bls_certificate_on_vulkan_has_the_cpu_proof_bytes	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1

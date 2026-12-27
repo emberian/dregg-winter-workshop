@@ -1,0 +1,1 @@
+k1-venues-replay	solana-squared-runtime	lib	-	book::tests::venues_replay::private_orders_beside_venue_trades_are_made_again_and_settle	heavy	GATE_GB=16 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture

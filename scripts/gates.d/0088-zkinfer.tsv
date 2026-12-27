@@ -1,0 +1,2 @@
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_small_stack	heavy	-	--ignored --nocapture
+zkinfer	dsig-hypergraph	test:clear_infer	-	measure_the_tiny_stack	heavy	-	--ignored --nocapture

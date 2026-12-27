@@ -1,0 +1,1 @@
+lean-known-answers	dsig-piop	test:lean_known_answers	-	-	light	DSIG_KATS=/tank/lanes/dww-integ-loop/src/dsig-v2/lean/.lake/build/bin/dsig-kats LEAN_NUM_THREADS=6 GATE_GB=1	--ignored --nocapture

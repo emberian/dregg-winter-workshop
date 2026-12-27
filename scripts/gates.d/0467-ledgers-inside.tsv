@@ -1,0 +1,3 @@
+ledgers-inside	panzk-ledger	lib	-	solana_squared::step::closing::tests::a_ledger_inside_closes_with_its_proof	heavy	-	--nocapture
+ledgers-inside	panzk-ledger	lib	-	solana_squared::step::closing::tests::ledgers_inside_ledgers_are_one_proof	heavy	-	--nocapture
+ledgers-inside	panzk-zkvm	test:solana_squared_e2e	-	root::a_ledger_inside_settles_in_the_same_proof	heavy	-	--nocapture

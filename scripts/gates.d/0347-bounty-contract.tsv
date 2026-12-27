@@ -1,0 +1,2 @@
+bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
+bounty-contract	solana-squared-runtime	lib	-	bounty::tests	light	-	-

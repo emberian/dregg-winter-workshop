@@ -1,0 +1,2 @@
+callback-io	dsig-vulkan	lib	-	ffi::tests::tracing_survives_stderr_write_errors	light	-	-
+callback-io	dsig-slab	lib	-	slab::tests::a_trace_survives_a_full_stderr	light	-	-

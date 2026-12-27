@@ -1,0 +1,1 @@
+svmexec-lanes	panzk-zkvm	test:checked_lanes	-	sixteen_checked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

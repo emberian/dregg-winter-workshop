@@ -1,0 +1,2 @@
+leansbpf	path:dreggference/crates/weth-transfer-rs	test:lean_sbpf_weth_litesvm	-	-	light	-	--nocapture
+leansbpf	path:dreggference/crates/voice-cell-rs	test:lean_sbpf_voice_litesvm	-	-	light	-	--nocapture

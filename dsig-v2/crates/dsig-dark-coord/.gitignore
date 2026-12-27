@@ -1,0 +1,15 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/clearing_r1cs.dsig.cbor
+/descriptors/dispatch_plan_24x3_3.slbc
+/descriptors/dispatch_plan_3x2_3.slbc
+/descriptors/dispatch_plan_4x3_10.slbc
+/descriptors/dispatch_plan_4x3_3.slbc
+/descriptors/dispatch_sum_1x256.slbc
+/descriptors/dispatch_sum_1x32.slbc
+/descriptors/dispatch_sum_1x4.slbc
+/descriptors/dispatch_sum_3x256.slbc
+/descriptors/dispatch_sum_3x32.slbc
+/descriptors/dispatch_sum_3x4.slbc
+/descriptors/fba_head.dsig.cbor
+/descriptors/fba_order.dsig.cbor
+/descriptors/fba_tail.dsig.cbor

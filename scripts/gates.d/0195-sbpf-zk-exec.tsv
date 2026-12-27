@@ -1,0 +1,4 @@
+sbpf-zk-exec	panzk-zkvm	test:sbpf_zk_exec	-	-	light	-	--nocapture
+sbpf-zk-exec	panzk-zkvm	test:sbpf_syscalls	-	-	light	-	--nocapture
+sbpf-zk-exec	panzk-zkvm	test:sbpf_cpi_join	-	-	light	-	--nocapture
+sbpf-zk-exec	panzk-zkvm	test:sbpf_sparse	-	-	light	-	--nocapture

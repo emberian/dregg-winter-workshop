@@ -1,0 +1,2 @@
+fi-demo	solana-squared-runtime	lib	-	front::tests faucet::tests	light	-	-
+fi-demo	solana-squared-web	lib	-	front::tests confine::tests	light	-	-

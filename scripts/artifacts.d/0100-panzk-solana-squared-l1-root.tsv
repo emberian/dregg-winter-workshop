@@ -1,0 +1,1 @@
+panzk/solana-squared-l1-root	cmd	panzk/lean	lake build -q ssq-l1-emit && .lake/build/bin/ssq-l1-emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/root/verifier.vops	12	panzk/recorded-root

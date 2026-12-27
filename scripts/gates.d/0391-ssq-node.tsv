@@ -1,0 +1,3 @@
+ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
+ssq-node	solana-squared-node	test:samasika_consensus	-	away::	heavy	GATE_GB=8	--nocapture --test-threads=1
+ssq-node	solana-squared-node	test:samasika_consensus	-	breaks::	heavy	GATE_GB=8	--nocapture --test-threads=1

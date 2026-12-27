@@ -1,0 +1,2 @@
+ssq-ports	solana-squared-node	test:layers	-	concurrent_localnets_reserve_disjoint_ports	light	-	--nocapture
+ssq-ports	solana-squared-node	test:multi_node_e2e	-	the_ports_of_a_network	light	-	--nocapture

@@ -1,0 +1,17 @@
+web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/quoting-check.mjs	light	-	-
+# Browser tests use the light worker’s slow queue and share a production build of the retained batch.
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	scripts/order-integrity-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	scripts/shell-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	wallet-ext/passkey-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/demo-journeys.test.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/stranger-proof-trade-walk.mjs	light	GATE_GB=12 WALK_ALLOWS_UNPROVED=name	-
+web-wallet	tree:dreggference/web,panzk/crates/panzk-zkvm/tests/data	node	-	scripts/dcapi-check.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/outbound.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/proof-desk.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/demo-checks.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/kept-settlement.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/l1-fault.test.mjs	light	-	-
+web-wallet	tree:dreggference/web	node	-	scripts/way-out.test.mjs	light	-	-

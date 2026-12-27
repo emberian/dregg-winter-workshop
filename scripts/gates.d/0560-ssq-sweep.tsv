@@ -1,0 +1,1 @@
+ssq-sweep	solana-squared-runtime	lib	-	sweep::tests::	light	-	--nocapture

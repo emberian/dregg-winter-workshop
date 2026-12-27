@@ -1,0 +1,10 @@
+sidecar	dsig-sidecar	lib	-	roundtrip fft_matches low_degree eq_table mac_link parity_link gkr montgomery_fields montgomery_product value_products run_time_product domain_distinctness qcr1 rfc6979 ed25519_sidecar secp256k1_sidecar ecfft_25519 multi_round pinned_ecfft linear_form copy_factor input_layout chain_pin bls_pairing_sidecar bls_epoch_and_certificate bls_loaded_checks eth_committee_root eth_claim_reads p256_witness p256_sidecar	light	-	-
+sidecar	dsig-sidecar	lib	-	bls_receivers_check	light	-	--ignored --test-threads=1
+sidecar	dsig-sidecar	test:lean_concrete_security	-	deployed_params	light	-	-
+sidecar	dsig-sidecar	test:measure	-	measure_circle_p256	heavy	-	--ignored --nocapture --test-threads=1
+sidecar	dsig-sidecar	test:measure	op-count	measure_ed25519_batch	heavy	ED25519_N=1,64,1024 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-sidecar	test:measure	op-count	measure_secp256k1_batch	heavy	SECP256K1_N=1,64,256 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-sidecar	test:measure	-	measure_bls12381_aggregate	light	BLS_N=512,1000 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	dsig-sidecar	test:measure	-	measure_alpenglow_certificate	light	ALPENGLOW_N=644 SIDECAR_TRACE=1	--ignored --nocapture --test-threads=1
+sidecar	panzk-passkey	test:proof_budget	-	-	light	-	--nocapture
+sidecar	panzk-passkey	test:hiding	-	-	light	-	-

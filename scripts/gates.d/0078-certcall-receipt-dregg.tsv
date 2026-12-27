@@ -1,0 +1,3 @@
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	pqtlsn_fiat_refusals	light	-	-
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_onion_and_pqtlsn_fiat_e2e	-	e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt	heavy	-	-
+certcall-receipt-dregg	dreggference-sdk	test:dreggfi_interchain_e2e	-	adversarial_tamper_rejections_relayer_darkfba_pqtlsn e2e_faceid_prf_gasless_cow60_residual40	heavy	-	-

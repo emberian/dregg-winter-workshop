@@ -1,0 +1,7 @@
+semvm-experiments	panzk-vm	lib	-	captp_vat::tests::	light	-	-
+semvm-experiments	panzk-vm	lib	-	rv64im_gpt::tests::	light	-	-
+semvm-experiments	panzk-vm	lib	-	eqsat_cfg::tests::	light	-	-
+semvm-experiments	panzk-vm	lib	-	anchor_powercall::	light	-	-
+semvm-experiments	panzk-vm	lib	-	dag_pcd::tests:: gigacircuit_ram::tests:: fixed_point_recursion::	light	-	-
+semvm-experiments	panzk-vm	lib	-	proof_compiler::tests::	light	-	-
+semvm-experiments	panzk-vm	lib	-	zkml_oracle::tests:: dark_batch::tests:: spine_sheetpan::tests:: bundle::tests:: layerless_bridge::tests:: pool5_cell_port::tests::	light	-	-

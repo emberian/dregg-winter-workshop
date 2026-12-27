@@ -1,0 +1,1 @@
+ssq-execution	solana-squared-runtime	lib	-	sbpf_proved::	heavy	GATE_GB=32	--test-threads=1

@@ -1,0 +1,2 @@
+proof-contracts	solana-squared-runtime	lib	-	below::tests::a_program_proof_settles_in_the_parent	heavy	-	--ignored --exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::sealed_kernel_bounty_upgrades_and_settles_by_l1_proof	light	-	--exact --nocapture

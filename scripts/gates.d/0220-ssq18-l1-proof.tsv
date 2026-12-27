@@ -1,0 +1,2 @@
+ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-	--nocapture
+ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hundred_actions	heavy	-	--ignored --nocapture

@@ -1,0 +1,3 @@
+blind-clearing	panzk-ledger	lib	-	full_rank_dealer_and_order_tapes	light	-	-
+blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_slot_128_and_refuses_conflicting_releases half_unit_quote_pays_one_cash_unit_for_two_lots attested_quorum_opens_and_solves_the_bound_book unbacked_sell_and_zero_limit_spread_are_deterministically_rejected	light	-	-
+blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_two_rational_bundles_and_their_note_outputs	heavy	-	-

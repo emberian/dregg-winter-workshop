@@ -1,0 +1,2 @@
+census	panzk-zkvm	test:slot_receive	lean-native	mainnet_span_is_received	heavy	SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture	--ignored --nocapture
+census	panzk-zkvm	test:solana_fold	-	light_fold_into_one_receipt	heavy	-	--ignored --nocapture

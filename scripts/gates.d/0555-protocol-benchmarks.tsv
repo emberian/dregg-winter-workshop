@@ -1,0 +1,1 @@
+protocol-benchmarks	panzk-zkvm	example:protocol_benchmarks	-	sample_returns_the_last_of_the_requested_calls	light	-	--exact

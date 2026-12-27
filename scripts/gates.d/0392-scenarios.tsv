@@ -1,0 +1,2 @@
+scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_two_gear	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_lottery	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1

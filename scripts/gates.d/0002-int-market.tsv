@@ -1,0 +1,2 @@
+int-market	dreggference-node	bin:market-node	-	directory::tests capacity::tests quotes::tests mandate::anchor rpc_bids rpc_start prompt_tests resident::listener_tests	light	-	-
+int-market	dreggference-node	lib	-	market_network funding_peer paid_service::session	light	-	-

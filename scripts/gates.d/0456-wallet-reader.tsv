@@ -1,0 +1,1 @@
+wallet-reader	solana-squared-node	test:all_protocol_journeys	-	wallet_reader::	light	-	--nocapture --test-threads=1

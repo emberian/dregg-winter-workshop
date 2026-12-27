@@ -1,0 +1,4 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/weth_transfer_lean.so
+/artifacts/weth_transfer_lean.so.stepbound
+/artifacts/weth_transfer_rs.so

@@ -1,0 +1,1 @@
+ssq-fold	panzk-ledger	lib	-	solana_squared::step::fold::tests::fold_plan_reserves_each_terminal_and_checks_exit_count	light	-	--nocapture

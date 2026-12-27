@@ -1,0 +1,1 @@
+panzk/passkey-wasm	cmd	panzk	scripts/build_passkey_wasm.sh	@OUT@/panzk/docs/panzk_passkey.wasm	panzk/docs/panzk_passkey.wasm	8	dsig/sidecar,dsig/arx,dsig/binary-router

@@ -1,0 +1,6 @@
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	fill_d12_cost	light	-	--exact --nocapture
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	joinsplit_d12_cost	light	-	--exact --nocapture
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	joinsplit_d12_flat_cost	heavy	-	--exact --nocapture
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	spend_d12_cost	light	-	--exact --nocapture
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	payword_d12_cost	light	-	--exact --nocapture
+solcost-bankmeter	dreggference-sdk	test:pool_key_costs_litesvm	-	association_d6_cost	light	-	--exact --nocapture

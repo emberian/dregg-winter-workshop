@@ -1,0 +1,2 @@
+# dsig/kernel-pins is not a job: its producer (DSIGC_BIN=dsig-v2/lean/.lake/build/bin/dsigc cargo run -p dsig-catena --example pin_kernels) links dsig-hypergraph, which include_bytes! the file it writes, so a checkout without the file cannot build it; the file stays tracked.
+dregg/weth9	lean	dreggference/lean	emit-evm-weth9	@SRC@/dreggference/fixtures/evm/weth9-transfer-anvil.json @OUT@/dreggference/crates/dreggference-sdk/artifacts/evm	dreggference/crates/dreggference-sdk/artifacts/evm/	4	-

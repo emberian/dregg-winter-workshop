@@ -1,0 +1,1 @@
+panzk/solana-squared-root	cmd	panzk/lean	sh -c 'lake build -q ssq-fold-emit && .lake/build/bin/ssq-fold-emit "$1" $(cat "$1/verifier/keys.txt")' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_root.semstate panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_root.digest	8	panzk/fold-keys

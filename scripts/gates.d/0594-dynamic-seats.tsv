@@ -1,0 +1,1 @@
+dynamic-seats	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	stake_weighted_walk_grows_4_to_7_to_16_to_28_and_shrinks_7_to_5_with_passive_stake	light	-	--exact

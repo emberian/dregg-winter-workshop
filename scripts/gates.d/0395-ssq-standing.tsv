@@ -1,0 +1,2 @@
+ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1
+ssq-standing	solana-squared-runtime	lib	-	core::standing:: a_localnet_has_the_producers	light	-	-

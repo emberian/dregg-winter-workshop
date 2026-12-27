@@ -1,0 +1,1 @@
+ssq-matrix	solana-squared-runtime	lib	-	l1::clean::quorum_tests::custody_soak::exchange_conviction_handover_halt_and_wind_out	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1

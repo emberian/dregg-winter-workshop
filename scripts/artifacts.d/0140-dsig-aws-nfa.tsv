@@ -1,0 +1,1 @@
+dsig/aws-nfa	lean	dsig-v2/lean	dsig-emit	nfa @SRC@/dsig-v2/crates/dsig-certs/tests/kat/aws_access_key.nfa @OUT@/dsig-v2/crates/dsig-certs/tests/kat/aws_access_key.slbc	dsig-v2/crates/dsig-certs/tests/kat/aws_access_key.slbc	1	-

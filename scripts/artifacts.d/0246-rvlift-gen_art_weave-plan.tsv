@@ -1,0 +1,1 @@
+rvlift/gen_art_weave-plan	lean	rvlift/lean	rv-arx	whole @OUT@/rvlift/guests/elf/rv64/gen_art_weave @OUT@/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_weave/plan --input @SRC@/rvlift/guests/inputs/gen_art_piece.bin --no-port	panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_weave/plan/	4	rvlift/guests

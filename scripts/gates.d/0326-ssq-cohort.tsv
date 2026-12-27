@@ -1,0 +1,2 @@
+ssq-cohort	solana-squared-runtime	lib	-	demo_seed::cohort::	light	-	--nocapture
+ssq-cohort	solana-squared-node	test:multi_node_e2e	-	rehearsal::rich_cohort_settles_by_proof	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=10	--nocapture --test-threads=1

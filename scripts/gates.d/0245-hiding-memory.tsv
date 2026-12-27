@@ -1,0 +1,5 @@
+hiding-memory	dsig-binfield	lib	-	pcs::tests::a_code_made_by_parts_commits_and_opens_as_the_kept_one	light	-	-
+hiding-memory	dsig-binfield	lib	-	pcs::tests::chain_fibers_match_kept_parts_byte_for_byte	light	-	-
+hiding-memory	dsig-slab	lib	-	zk::tests::the_opening_makes_the_committed_words_again	light	-	-
+hiding-memory	panzk-vm	lib	-	pancake_weld::	light	-	-
+hiding-memory	panzk-vm	lib	-	proof_compiler::tests::half_a	heavy	-	-

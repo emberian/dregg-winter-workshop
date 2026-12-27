@@ -1,0 +1,5 @@
+moe-mxfp4	dsig-projection	lib	-	tests::	light	-	-
+moe-mxfp4	dreggference-moe-verify	test:receipt	-	a_ an_ one_ the_	light	-	-
+moe-mxfp4	dreggference-moe-verify	lib	-	memory::	light	-	-
+moe-mxfp4	dreggference-moe-verify	test:private	-	a_ equal_ the_	light	-	-
+moe-mxfp4	dreggference-moe-verify	test:blocks	-	a_ block_ the_	light	-	-

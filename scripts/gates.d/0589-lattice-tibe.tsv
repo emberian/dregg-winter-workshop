@@ -1,0 +1,4 @@
+lattice-tibe	panzk-zkvm	test:lattice_tibe	-	key_committing_body pure_core_math dem_roundtrip lock_before_omega full_p_r4096_n4 stake_weighted_seating	light	-	--nocapture
+lattice-tibe	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin	light	-	--exact --nocapture
+lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	continuous_1024_tibe_sealed_batches_one_seat_offline stake_weighted_seating_tibe_by_stake_zero_reg_files	light	-	--nocapture
+lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	proof_settled_multi_seat_tibe_on_l1	heavy	-	--exact --nocapture

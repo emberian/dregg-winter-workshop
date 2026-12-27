@@ -1,0 +1,1 @@
+solift/transfer-chain	lean	solana-lift/lean	solana-lift-replay	@SRC@/solana-lift/programs/spl_token.so @OUT@/solana-lift/artifacts/spl_token_transfer.chain	solana-lift/artifacts/spl_token_transfer.chain	2	-

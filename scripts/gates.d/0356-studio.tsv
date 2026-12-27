@@ -1,0 +1,2 @@
+studio	solana-squared-runtime	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
+studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1

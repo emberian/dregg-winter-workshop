@@ -1,0 +1,5 @@
+onion-authmesh	dregg-onion	lib	-	wallet::tests::dual_mac_cells_reject_nonzero_padding	light	-	--exact
+onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
+onion-authmesh	dregg-onion	lib	-	stamps::	light	-	--test-threads=1
+onion-authmesh	dregg-onion	lib	-	conveyor:: coded:: relay_pay:: descriptor::	light	-	-
+onion-authmesh	dregg-onion	lib	-	blind_stream::	light	-	--test-threads=1

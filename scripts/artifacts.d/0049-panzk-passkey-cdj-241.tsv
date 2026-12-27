@@ -1,0 +1,1 @@
+panzk/passkey-cdj-241	lean	panzk/lean	panzk-passkey-dfa-emit	cdj-xorand 241 > @OUT@/panzk/crates/panzk-passkey/artifacts/cdj_241.xorand && gzip -9nf @OUT@/panzk/crates/panzk-passkey/artifacts/cdj_241.xorand	panzk/crates/panzk-passkey/artifacts/cdj_241.xorand.gz	2	-

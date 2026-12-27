@@ -1,0 +1,3 @@
+wallet-authority	wallet-authority	test:belt_device	-	charter_payment_uses_only_its_approving_device	light	-	-
+wallet-authority	panzk-programs	lib	-	wallet_authority_account::tests::wallet_authority_port	light	-	--nocapture
+wallet-authority	panzk-programs	lib	-	wallet_authority_account::tests::wallet_authority_last_wire	heavy	-	--nocapture

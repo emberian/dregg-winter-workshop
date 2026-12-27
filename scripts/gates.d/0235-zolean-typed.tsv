@@ -1,0 +1,2 @@
+zolean-typed	panzk-zkvm	test:zklean_conversion_typing	-	-	light	-	--nocapture
+zolean-typed	panzk-vm	lib	-	zolean_export:: rule_regions_take_their_own_tier merkle_paths_of_one_tree zklean_pinned_tables zolean_book_digests	light	-	-

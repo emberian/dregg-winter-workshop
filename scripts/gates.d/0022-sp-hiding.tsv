@@ -1,0 +1,2 @@
+sp-hiding	dsig-slab	lib	-	keccak::hidden_tests	light	-	-
+sp-hiding	panzk-zkvm	test:cycle_terminal	-	tab_escrow_terminal_receipt tab_escrow_sealed_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

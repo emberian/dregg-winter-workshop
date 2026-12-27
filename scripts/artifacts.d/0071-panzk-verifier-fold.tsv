@@ -1,0 +1,1 @@
+panzk/verifier-fold	cmd	panzk/lean	sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit "$1" "$1/fold" "$1/closing"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/verifier.desc panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/closing/verifier.desc	12	panzk/recorded-fold

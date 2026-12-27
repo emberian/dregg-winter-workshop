@@ -1,0 +1,1 @@
+l1-guards	solana-squared-runtime	test:l1_guards	-	snapshot_verify_refuses_duplicate_and_out_of_order_signer_indices clean_vault_settle_receipt_refuses_exact_overdue_inbox_boundary	light	-	--exact --test-threads=2

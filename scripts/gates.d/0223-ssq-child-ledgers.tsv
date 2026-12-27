@@ -1,0 +1,2 @@
+ssq-child-ledgers	panzk-ledger	lib	-	solana_squared::step::child::	light	-	-
+ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	GATE_GB=64	--nocapture --test-threads=1

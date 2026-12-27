@@ -1,0 +1,1 @@
+panzk/passkey-vectors	cmd	.	mkdir -p @OUT@/panzk/lean/PanZk/Passkey && cargo run --locked -q -p panzk-passkey-vectors --	@OUT@/panzk/crates/panzk-passkey/vectors/assertions.json @OUT@/panzk/lean/PanZk/Passkey/Vectors.lean	panzk/crates/panzk-passkey/vectors/assertions.json	4	-

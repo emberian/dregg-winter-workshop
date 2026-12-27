@@ -1,0 +1,2 @@
+sealed-inputs	solana-squared-runtime	lib	-	anchor::tests tickets::tests honest_cores::tests turn_sys_runs liveness::tests	light	-	--nocapture
+sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture

@@ -1,0 +1,1 @@
+ssq-roots	solana-squared-node	test:multi_node_e2e	-	roots::	heavy	GATE_GB=28	--nocapture --test-threads=1

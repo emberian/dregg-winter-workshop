@@ -1,0 +1,1 @@
+integration	dreggference-node	test:full_system_litesvm_acceptance	-	registry_roster	light	DREGG_COL_DISPUTE_SO=/home/ember/mdpool/dww-integ/sbf/current/dreggference_col_dispute.so	-

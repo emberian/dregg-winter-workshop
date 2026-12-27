@@ -1,0 +1,2 @@
+k1-venues-replay	solana-squared-node	test:samasika_consensus	-	kept_storms_that_settle_by_proofs	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture
+k1-venues-replay	solana-squared-node	test:samasika_consensus	-	settles_by_proofs_on_two_gears	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=16	--nocapture

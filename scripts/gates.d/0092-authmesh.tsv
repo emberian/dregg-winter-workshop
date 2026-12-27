@@ -1,0 +1,3 @@
+authmesh	dreggference-sdk	test:mesh_release	-	a_folded_claim_releases_through_two_seats_without_showing_its_chain	light	-	-
+authmesh	panzk-vm	lib	-	cap_fold::tests::presentation_round_trip_and_context_binding	light	-	-
+authmesh	panzk-vm	lib	-	bushel_cap_fold::tests::a_folded_presentation_authorizes bushel_cap_fold::tests::a_presentation_is_bound bushel_cap_fold::tests::enrollment_names_each_key	light	-	-

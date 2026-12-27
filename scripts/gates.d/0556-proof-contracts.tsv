@@ -1,0 +1,5 @@
+proof-contracts	panzk-ledger	lib	-	program_call_wire_framing_and_bounds custody_words_and_state_framing	light	-	-
+proof-contracts	solana-squared-runtime	lib	-	programs::tests::	light	-	-
+proof-contracts	solana-squared-runtime	lib	-	program_cli::signed_bundle_yields_a_verified_bound_program_call program_cli::weth9_registered_transition_checks_the_port_and_both_roots	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=22	--ignored --nocapture --test-threads=1
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::authored_program_moves_custody_under_the_vault_proof	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=30	--ignored --exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::top_level_program_closes_by_proof	heavy	GATE_GB=30	--ignored --exact --nocapture

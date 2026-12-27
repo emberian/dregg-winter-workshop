@@ -1,0 +1,3 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/calltree_json.dsig.cbor
+/descriptors/calltree_policy.dsig.cbor

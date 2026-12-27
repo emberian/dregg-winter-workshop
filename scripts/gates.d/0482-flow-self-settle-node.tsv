@@ -1,0 +1,1 @@
+flow-self-settle-node	solana-squared-runtime	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture

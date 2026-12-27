@@ -1,0 +1,1 @@
+settle-solvency	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	solvency::settle_refuses_exits_exceeding_deposited_sum	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture

@@ -1,0 +1,12 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/detvpa_json.dsig.cbor
+/descriptors/dfa_routing.dsig.cbor
+/descriptors/eval_product.dsig.cbor
+/descriptors/keccak_calls.dsig.cbor
+/descriptors/kripke_box.dsig.cbor
+/descriptors/kripke_mu.dsig.cbor
+/descriptors/phase2_parity.dsig.cbor
+/descriptors/shared_pull_range.dsig.cbor
+/descriptors/treeaut_bool.dsig.cbor
+/descriptors/umem_rw.dsig.cbor
+/descriptors/wots_merkle_wiring.dsig.cbor

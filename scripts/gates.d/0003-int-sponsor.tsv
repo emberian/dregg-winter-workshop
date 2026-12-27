@@ -1,0 +1,3 @@
+int-sponsor	dreggference-lease	bin:supervisor	-	-	light	-	-
+int-sponsor	dreggference-lease	test:solana_recover	-	-	light	-	-
+int-sponsor	dreggference-lease	test:sponsor_desk	-	-	light	-	-

@@ -1,0 +1,1 @@
+panzk/verifier320	cmd	panzk/lean	sh -c 'set -e; ulimit -s 131072; lake build -q panzk-transparent320-emit; .lake/build/bin/panzk-transparent320-emit "$1"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier320	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier320/verifier.desc panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier320/verifier.sembook	12	panzk/recorded-320

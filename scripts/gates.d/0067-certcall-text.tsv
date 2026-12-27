@@ -1,0 +1,2 @@
+certcall-text	panzk-zkvm	test:witnessed_text	-	str_check_ req_check_ value_commit_	light	-	--nocapture
+certcall-text	panzk-vm	lib	-	witnessed_text::	light	-	-

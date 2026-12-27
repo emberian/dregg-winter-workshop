@@ -1,0 +1,3 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/compiler/receipt_activity.table
+/research/epoch/quorum/fixture.json

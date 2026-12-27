@@ -1,0 +1,5 @@
+runtime	panzk-zkvm	test:cell_tab	-	tab_cell_is_called_proved_forked_and_adopted	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime	panzk-zkvm	test:cell_kit	-	a_voice_cell_is_opened_speaks_in_order_and_is_proved a_capability_is_minted_derived_and_exercised_only_when_vouched	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime	panzk-zkvm	test:cell_kit	-	a_voice_turn_costs a_capability_turn_costs an_escrow_turn_costs	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime	panzk-zkvm	test:cell_kit	-	a_derived_capability_is_exercised_once_after_a_join_with_its_parent	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime	panzk-zkvm	test:cell_home	-	a_voice_a_capability_and_an_escrow_are_cells_of_one_home_registration	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

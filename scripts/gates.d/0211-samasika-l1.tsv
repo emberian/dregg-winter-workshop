@@ -1,0 +1,2 @@
+samasika-l1	panzk-zkvm	test:solana_squared_e2e	-	staking::	light	-	--nocapture
+samasika-l1	dsig-solana-wire	lib	std	samasika::	light	-	-

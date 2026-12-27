@@ -1,0 +1,1 @@
+ssq-idle	solana-squared-runtime	lib	-	core::sequencer::idle::tests:: bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture

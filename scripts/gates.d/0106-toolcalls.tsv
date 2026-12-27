@@ -1,0 +1,3 @@
+toolcalls	dreggference-node	test:tool_desk	-	-	heavy	-	--nocapture
+toolcalls	dreggference-node	test:open_agent_tool_episode	-	-	light	-	--nocapture
+toolcalls	dreggference-node	lib	-	toolcall_episode::	light	-	--nocapture

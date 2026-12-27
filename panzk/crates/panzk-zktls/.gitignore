@@ -1,0 +1,10 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/chacha20_enc_block.wprog
+/artifacts/chacha20_otk.wprog
+/artifacts/json_string_word.wprog
+/artifacts/poly1305_finalize.wprog
+/artifacts/poly1305_step.wprog
+/artifacts/poly1305_step0.wprog
+/artifacts/printable_word.wprog
+/artifacts/sha256_compress.wprog
+/artifacts/xor3.wprog

@@ -1,0 +1,4 @@
+ssq-roots	solana-squared-runtime	lib	-	core::roots::	light	-	--nocapture
+ssq-roots	solana-squared-prover-market	lib	-	core::roots:: prover_market::	light	-	--nocapture
+ssq-roots	solana-squared-node	lib	-	till::	light	-	--nocapture
+ssq-roots	solana-squared-node	lib	-	till::tests::competing_settlements_follow_confirmed_boundaries	light	-	--exact

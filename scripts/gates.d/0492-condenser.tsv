@@ -1,0 +1,9 @@
+condenser	dragons-breath-condenser	lib	-	condenser_net:: net_pool:: wire::	light	-	-
+condenser	dragons-breath-condenser	lib	-	dead_drop:: dead_drop_net::	light	-	-
+condenser	dragons-breath-condenser	lib	-	program:: hypergraph_bridge:: gguf:: sparse_moe:: spec_verify:: tiny_llm::	light	-	-
+condenser	dragons-breath-condenser	bin:dragon_dead_drop	-	delivery::	light	-	-
+condenser	dragons-breath-condenser	test:dead_drop_daemon	-	-	light	-	-
+condenser	dragons-breath-condenser	test:triad_e2e	-	-	light	-	-
+condenser	dragons-breath-condenser	test:net_workers	-	-	light	-	-
+condenser	dragons-breath-condenser	test:condenser_triad	insecure-synthetic-pki	-	light	-	-
+condenser	dragons-breath-condenser	test:proved_projection	-	-	light	-	--nocapture

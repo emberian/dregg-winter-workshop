@@ -1,0 +1,7 @@
+semvm-examples	panzk-zkvm	example:authority_plans	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:evidence_plans	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_diamond	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_library	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:hol_call	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:upgrade_publication	-	-	light	-	-
+semvm-examples	panzk-zkvm	example:proof_repository	-	-	light	-	-

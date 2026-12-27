@@ -1,0 +1,3 @@
+sp-leanverifier	dsig-sheetpan	lib	-	fft_layer_finals_match_native target pin_gate all_compact_gadgets_match_ground_truth_verifiers lifted_link_priors_and_ragged_finals	light	-	--nocapture
+sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
+sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-

@@ -1,0 +1,2 @@
+child-ledgers	solana-squared-runtime	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
+child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture

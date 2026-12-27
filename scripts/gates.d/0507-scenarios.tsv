@@ -1,0 +1,1 @@
+scenarios	solana-squared-node	test:chaos_netsim	-	storm:: scenario::	light	-	--nocapture

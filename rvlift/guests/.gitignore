@@ -1,0 +1,24 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/elf/rv32/ecdsa
+/elf/rv32/ed25519
+/elf/rv32/fib
+/elf/rv32/keccakchain
+/elf/rv32/sha2chain
+/elf/rv64/cfg_torture
+/elf/rv64/ecdsa
+/elf/rv64/ed25519
+/elf/rv64/fib
+/elf/rv64/fibonacci_u64
+/elf/rv64/gen_art_agate
+/elf/rv64/gen_art_bloom
+/elf/rv64/gen_art_move
+/elf/rv64/gen_art_ship
+/elf/rv64/gen_art_show
+/elf/rv64/gen_art_trait
+/elf/rv64/gen_art_weave
+/elf/rv64/keccakchain
+/elf/rv64/mul_chain
+/elf/rv64/mul_chain_88
+/elf/rv64/sha2chain
+/elf/rv64/software_sha2_chain
+/elf/rv64/software_sha3_chain

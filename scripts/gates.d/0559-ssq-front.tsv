@@ -1,0 +1,2 @@
+ssq-front	solana-squared-runtime	lib	-	upstream::tests	light	-	-
+ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2

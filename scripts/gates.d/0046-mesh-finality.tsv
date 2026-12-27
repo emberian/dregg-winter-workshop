@@ -1,0 +1,4 @@
+mesh-finality	path:consensus	bin:receipt-retention	-	history::	light	-	-
+mesh-finality	path:consensus	bin:route-compare	-	stable_receiver_identity	light	-	-
+mesh-finality	path:consensus	bin:run10-headers	-	tests::	light	-	-
+mesh-finality	dreggference-eth-decision	lib	-	tests::	light	-	-

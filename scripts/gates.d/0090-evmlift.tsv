@@ -1,0 +1,1 @@
+evmlift	dreggference-sdk	test:evm_weth9_cycle	-	weth9_transfers_fold	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

@@ -1,0 +1,1 @@
+sp-lanes	panzk-zkvm	test:cycle_tab	-	tab_escrow_batch_capacity	light	PANZK_TAB_COPIES=1,8,32 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture

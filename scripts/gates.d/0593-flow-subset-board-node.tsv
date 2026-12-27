@@ -1,0 +1,1 @@
+flow-subset-board-node	solana-squared-runtime	lib	-	cli::tests::flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_seats	light	-	--exact --nocapture

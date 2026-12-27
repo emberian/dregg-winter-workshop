@@ -1,0 +1,2 @@
+wallet-authority	panzk-zkvm	example:wallet_authority_closing	-	closes_two_device_payment	light	-	--nocapture
+wallet-authority	panzk-zkvm	example:wallet_authority_closing	-	proves_two_device_root	heavy	GATE_GB=28	--nocapture

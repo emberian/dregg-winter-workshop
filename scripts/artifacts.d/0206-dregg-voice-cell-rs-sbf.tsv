@@ -1,0 +1,1 @@
+dregg/voice-cell-rs-sbf	cmd	dreggference/crates/voice-cell-rs	cargo-build-sbf	--arch v3 -- --locked && cp "${CARGO_TARGET_DIR:-target}/deploy/voice_cell_rs.so" @OUT@/dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so	dreggference/crates/voice-cell-rs/artifacts/voice_cell_rs.so	2	-

@@ -1,0 +1,1 @@
+evm-batch	dreggference-sdk	test:evm_erc20_batch_bench	-	a_batch_of_every_kind_of_transfer_proves_and_verifies	light	-	--nocapture

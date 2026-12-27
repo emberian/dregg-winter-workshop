@@ -1,0 +1,1 @@
+census-gpu	dsig-whir	lib	vulkan	gpu::	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1

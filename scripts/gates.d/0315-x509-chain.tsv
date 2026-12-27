@@ -1,0 +1,2 @@
+x509-chain	tee-verify-core	lib	-	tests::	light	-	-
+x509-chain	tee-verify-core	test:real_hardware_vectors	-	-	light	-	-

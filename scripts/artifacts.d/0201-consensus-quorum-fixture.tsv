@@ -1,0 +1,1 @@
+consensus/quorum-fixture	cmd	.	cargo	run --locked -q --manifest-path consensus/research/votor/Cargo.toml --bin votor-epoch-quorum -- generate > @OUT@/consensus/research/epoch/quorum/fixture.json	consensus/research/epoch/quorum/fixture.json	4	-

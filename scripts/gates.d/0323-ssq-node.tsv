@@ -1,0 +1,6 @@
+ssq-node	solana-squared-runtime	lib	-	finals:: slots::	light	-	-
+ssq-node	solana-squared-runtime	lib	-	book::tests::locked_tests::turn_sys_runs_a_public_ticket_trade_before_clearing	light	-	-
+ssq-node	solana-squared-runtime	lib	-	core::sequencer::tests::a_flight_reads_the_public_part_once	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	core::sequencer::apart::ticket_columns_open_each_envelope_once	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	book::tests::compact_commitment_uses_recorded_actions_without_reparsing	light	-	--exact
+ssq-node	solana-squared-runtime	lib	-	book::tests::account_blocks_are_read_before_the_tape_is_published	light	-	-

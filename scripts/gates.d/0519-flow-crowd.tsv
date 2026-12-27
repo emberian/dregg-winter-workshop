@@ -1,0 +1,2 @@
+flow-crowd	solana-squared-runtime	lib	-	inputs::flow_crowd_enforces_three_non_public_and_excludes_public_maker	light	-	--exact
+flow-crowd	solana-squared-runtime	lib	-	book::tests::private_flow_waits_for_three_non_public_and_owner_signed_trade_now_replaces_it	light	-	--exact

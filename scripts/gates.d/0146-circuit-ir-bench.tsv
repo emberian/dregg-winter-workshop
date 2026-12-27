@@ -1,0 +1,2 @@
+circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_masked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+circuit-ir-bench	panzk-zkvm	test:class_lanes	-	sixteen_escrow_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

@@ -1,0 +1,3 @@
+ssq-closed	dsig-slab	lib	-	keccak_in_place::	light	-	-
+ssq-closed	panzk-ledger	lib	-	solana_squared::step::closed:: a_closed_batch	light	-	--nocapture
+ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture

@@ -1,0 +1,1 @@
+ssq-zoda-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	custody::replay_a_frozen_account_from_authenticated_stripes	light	-	--exact

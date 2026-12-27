@@ -1,0 +1,1 @@
+sbpf-closing-real-path	panzk-zkvm	test:sbpf_closing_real_path	-	-	heavy	GATE_GB=32	--nocapture --test-threads=1

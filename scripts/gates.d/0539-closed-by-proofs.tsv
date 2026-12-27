@@ -1,0 +1,1 @@
+closed-by-proofs	solana-squared-runtime	lib	-	book::tests::proved_tests::	heavy	GATE_GB=26	--test-threads=1 --nocapture

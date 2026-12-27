@@ -1,0 +1,2 @@
+curves	dsig-curves	test:fieldmul	-	fieldmul	light	-	--nocapture
+curves	dsig-curves	test:ed25519	-	ed25519_accepts ed25519_rejects	light	-	--nocapture

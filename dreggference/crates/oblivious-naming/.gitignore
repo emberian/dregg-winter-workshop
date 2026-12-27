@@ -1,0 +1,11 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/anon_guardian_recovery_v1.slbc
+/artifacts/oblivious_name_v1.slbc
+/artifacts/pqtr16_guardian_recovery_v1.slbc
+/artifacts/pqtr16_guardian_recovery_v1.slrn
+/artifacts/preonboard_claim_v2.slbc
+/artifacts/preonboard_claim_v2.slrn
+/artifacts/toprf_issue_v4.slbc
+/artifacts/toprf_issue_v4.slrn
+/artifacts/toprf_request_v4.slbc
+/artifacts/toprf_request_v4.slrn

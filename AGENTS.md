@@ -144,17 +144,31 @@ checks. A docs-only change gets a whitespace check. Builds and tests run remotel
 Wait once, even when the queue is long. Read the printed log path to see the output again.
 
 * **Green (0)** means the listed checks passed. With `land`, it also checked the artifact registry
-  and pushed the printed commit. Main can advance during the run. Independent rows of
-  `scripts/integrator-gates.tsv`, `scripts/artifacts.tsv` and `.gitignore` merge on retry.
+  and pushed the printed commit. Main can advance during the run. Independent files and edits to different rows of a registry merge on retry.
   A retry replans, rechecks affected targets and checks the new commit’s artifacts. The shared checkout and index stay as they were. Verify with `git show <commit>`.
 * **Red (1)** gives a diagnostic. Read the log before fixing it.
 * **No answer (2)** gives the blocker. Report it with the log on `dww`. A conflict needs a clean copy.
 
-Register narrow tests under lock in `scripts/integrator-gates.tsv` alongside the code.
+Register narrow tests alongside the code in a new `scripts/gates.d/<subject>.tsv`. Lock only
+the file for your subject. Use eight tab-separated fields with no header. The first lines
+of `python3 scripts/registries.py gates` describe the columns. Pick a descriptive filename
+without a number. The numbered files preserve the order of older registrations.
 Commit emitters and pins, leave generated files ignored. The integrator covers the full tree.
 Read `~/.dww-xbus/integrator/verdict.txt` for failures on main. Use `cv bus say all "READY <commit> <checks>"` or `cv bus say all "blocked <reason> <log>"` on `dww`.
 
+Both registries read the immediate `*.tsv` files in filename order. Keep related rows in
+one file. The migration writes an ISO 8601 UTC deadline in the first comment of each
+legacy table. For 24 hours, change land still accepts additions to those files. Existing additions keep working afterward. To move an old edit to
+its own file, run `python3 scripts/split_registries.py --base REV --added gates COPY DEST`
+(or `artifacts`). COPY is the whole edited table. DEST must be a new scratch directory.
+Use the printed paths with `--as`. Edit existing rows in their subject files directly.
+
 # Lake targets
+
+Add library modules under the project's Lake glob. For example, `PanZk.+` builds new sources
+under `PanZk/` and the statement audit generates its imports from Lake's source path. Update
+`PanZk.lean` or another public root only when adding to that public API. Programs declaring
+`main` need their own targets.
 
 Every Lean file belongs to a Lake project. Outside of every target are four, each for a reason: the readers of
 `consensus/research/epoch` (`Schedule`, `Quorum`, `Captured`) compile against a Solana client in another repository, and
@@ -166,7 +180,7 @@ oleans with `LEAN_PATH`.
 # Generated artifacts are emitted, not committed
 
 Books, circuits, descriptors, vectors and wasm packages that a program in this repository
-writes are not in Git. `scripts/artifacts.tsv` lists each one with the program that writes it;
+writes are not in Git. `scripts/artifacts.d/` lists each one with the program that writes it.
 `scripts/emit-all` builds those programs (`lake build <exe>`, cargo) and writes every artifact to
 the path its consumers read. A fresh builder runs `scripts/emit-all` before its first Cargo build.
 `scripts/emit-all <job|family>` refreshes some, and `scripts/emit-all --check` reports which
@@ -181,9 +195,20 @@ to copy this checkout's as they are on disk.
   children) is emitted too: the jobs `panzk/recorded-{shapes,children,rooms}` prove one statement of each shape in Rust and
   write it, and the emitters come after it. A change of the proof format or of a book needs no recording.
 * `scripts/check-artifacts [<rev>]` (two seconds, reads the commit alone) says whether every generated file
-  a commit reads is declared, ignored and written by something. `change land` runs this on the candidate before pushing.
-* A new artifact gets a line in `scripts/artifacts.tsv` and an exact entry in the emit-all
-  blocks of `.gitignore` (`cv bus lock file:<path> --why "new artifact"` for both).
+  a commit reads is declared, has a literal exclude path and is written by a job. `change land` runs this on the candidate before pushing.
+* Give a new job a file in `scripts/artifacts.d/<subject>.tsv` with the eight tab-separated
+  columns in `python3 scripts/registries.py artifacts`, without the header. Set `after` for
+  dependencies. For a new proof shape, follow the separate `record_venue_feeds` example
+  and give the job its own recorder.
+* List literal output paths in the job. A final slash denotes a directory. On emission
+  `scripts/emit-all` updates its block in Git's local `info/exclude`. No shared ignore edit
+  is needed. To refresh a checkout without emitting, run
+  `python3 scripts/registries.py artifacts --sync-ignores >/dev/null`.
+* A new shell job needs an input review before it can be cached. Check all files, tools
+  and settings it reads against `scripts/emit_cache.py`. Put a line immediately after the
+  row with three tab-separated fields, `# reviewed-command`, the job name and the first
+  24 lowercase hex digits of SHA-256 over the whole tab-separated job row without a newline.
+  Existing special checks and command pins still apply.
 * Captured data no program here can regenerate (chain captures, browser-made proofs, recorded
   sessions, standards vectors, measurements, external tool exports) stays tracked, as do
   generated source files.

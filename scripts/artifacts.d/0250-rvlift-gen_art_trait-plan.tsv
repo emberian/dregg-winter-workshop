@@ -1,0 +1,1 @@
+rvlift/gen_art_trait-plan	lean	rvlift/lean	rv-arx	whole @OUT@/rvlift/guests/elf/rv64/gen_art_trait @OUT@/panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/plan --input @SRC@/rvlift/guests/inputs/gen_art_trait.bin --no-port	panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_trait/plan/	4	rvlift/guests

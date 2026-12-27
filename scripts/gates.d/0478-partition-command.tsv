@@ -1,0 +1,1 @@
+partition-command	solana-squared-runtime	lib	-	ops::partition_escape::tests::	light	-	--nocapture

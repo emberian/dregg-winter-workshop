@@ -1,0 +1,2 @@
+sp-join	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests mixer_cycle_from_constant_leaf	light	-	--nocapture
+sp-join	panzk-zkvm	test:cycle_payment	-	-	light	-	-

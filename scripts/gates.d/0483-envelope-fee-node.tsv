@@ -1,0 +1,1 @@
+envelope-fee-node	solana-squared-runtime	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture

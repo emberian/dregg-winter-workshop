@@ -1,0 +1,1 @@
+sf-leaf3	dsig-sheetpan	test:cycle_verified	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture

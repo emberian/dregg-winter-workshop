@@ -1,0 +1,2 @@
+hashco	dsig-slab	test:slab_arx_circuit	-	-	light	-	-
+hashco	dsig-slab	test:deferred_arx	-	-	light	-	--nocapture

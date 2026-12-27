@@ -1,0 +1,1 @@
+dragons/studio-wasm	cmd	.	cargo	build --locked --release --target wasm32-unknown-unknown -p dragons-breath-wasm --features sim-test-seeds && cp "${CARGO_TARGET_DIR:-@SRC@/target}/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm" @OUT@/dragons-breath/docs/dragons_breath.wasm	dragons-breath/docs/dragons_breath.wasm	6	-

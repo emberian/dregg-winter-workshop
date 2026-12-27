@@ -1,0 +1,9 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/cdj_132.xorand.gz
+/artifacts/cdj_241.xorand.gz
+/artifacts/cdj_dfa.dsig.cbor
+/artifacts/glue_132_131.schedule
+/artifacts/glue_132_131.xorand.gz
+/artifacts/glue_241_131.schedule
+/artifacts/glue_241_131.xorand.gz
+/vectors/assertions.json

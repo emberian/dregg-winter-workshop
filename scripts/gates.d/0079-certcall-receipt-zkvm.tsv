@@ -1,0 +1,2 @@
+certcall-receipt-zkvm	panzk-vm	lib	-	zktls_oracle::tests::pqtlsn:: a_pqtlsn_oracle_caveat_executes_only_for_a_receipt_its_pinned_seats_signed pqtlsn_template_survives_suspension_and_evidence_delivery	light	-	-
+certcall-receipt-zkvm	panzk-vm	lib	-	everyday80_folded_delegation_and_private_api_evidence_settle_one_tab_action	light	-	--nocapture

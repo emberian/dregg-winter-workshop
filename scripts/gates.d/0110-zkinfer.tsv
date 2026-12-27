@@ -1,0 +1,1 @@
+zkinfer	panzk-zkvm	test:infer_cycle	-	a_block_of_nano_tokens_folds_into_one_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

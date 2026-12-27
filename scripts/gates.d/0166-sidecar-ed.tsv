@@ -1,0 +1,1 @@
+sidecar-ed	dsig-sidecar	test:ed25519_slot_batch	-	ed25519_slot_batch_proves_and_verifies	light	-	--exact

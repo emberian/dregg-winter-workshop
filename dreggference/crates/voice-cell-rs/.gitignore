@@ -1,0 +1,7 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/artifacts/principal_registry_lean.so
+/artifacts/principal_registry_lean.so.stepbound
+/artifacts/voice_cell.vectors
+/artifacts/voice_cell_lean.so
+/artifacts/voice_cell_lean.so.stepbound
+/artifacts/voice_cell_rs.so

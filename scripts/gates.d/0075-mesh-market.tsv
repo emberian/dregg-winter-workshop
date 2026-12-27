@@ -1,0 +1,4 @@
+mesh-market	dreggference-wire	lib	std,pq-sign	service_offer::	light	-	-
+mesh-market	dreggference-sdk	lib	-	provider_market::	light	-	-
+mesh-market	dreggference-node	lib	-	market_authority:: worker_discovery::full_pass paid_service::r1 paid_service::purchase	light	-	-
+mesh-market	dreggference-sdk	example:service_network	-	grant	light	-	-

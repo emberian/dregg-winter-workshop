@@ -1,0 +1,2 @@
+solcons-fold	panzk-zkvm	test:solana_fold	-	light_fold_of_two_captured_changes	light	-	--nocapture
+solcons-fold	panzk-zkvm	test:solana_fold	-	captured_bank_folds_into_one_receipt	heavy	SOLANA_FOLD_DIR=/tank/lanes/solcons/fold:/home/ember/mdpool/solcons/fold DSIG_THREADS=8 RAYON_NUM_THREADS=8	--ignored --nocapture

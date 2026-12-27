@@ -1,0 +1,7 @@
+fast-gate	dsig-compress	test:wrap	-	-	light	-	-
+fast-gate	dsig-sheetpan	lib	-	step_vk_build_and_genesis_witness_check keccak_gkr::tests all_compact_gadgets_match_ground_truth_verifiers measure_vm_demand	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_v2	-	-	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_fields	-	-	light	-	-
+fast-gate	panzk-zkvm	test:sem_vm_ports	-	-	light	-	-
+fast-gate	panzk-vm	lib	-	sem_vm:: perm_chain layerless_spine::tests bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent	light	-	-
+fast-gate	dsig-sidecar	test:lean_concrete_security	-	-	light	-	-

@@ -1,0 +1,4 @@
+census-gpu	dsig-slab	lib	vulkan	whole_proof::gpu::a_whole_proof_made_on whole_proof::gpu::a_changed_bit claim_batch_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1	--ignored --nocapture --test-threads=1
+census-gpu	dsig-slab	lib	vulkan	a_bank_step_proof_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1 DSIG_REQUIRE_VULKAN=1 SOLANA_STEP_DIR=/tank/lanes/solcons/step:/home/ember/mdpool/solcons/step	--ignored --nocapture --test-threads=1
+census-gpu	panzk-zkvm	test:sbpf_cpi_join	vulkan	proves_on_the_gpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--ignored --nocapture --test-threads=1
+census-gpu	panzk-zkvm	test:vulkan_semvm_parity	vulkan	sbpf_shard_zk_proof_made_on_the_gpu sem_vm_zolean_zk_uniform twist_port_books_made_on_the_gpu	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1

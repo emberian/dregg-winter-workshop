@@ -1,0 +1,1 @@
+solana-lift-checked	panzk-zkvm	test:cycle_spl_transfer_checked	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

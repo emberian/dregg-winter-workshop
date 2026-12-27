@@ -1,0 +1,3 @@
+bounty-contract	panzk-contracts	lib	-	bounty_hunter_flat_upgrade_orders	light	-	--nocapture
+bounty-contract	panzk-contracts	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction bounty_hunter_multiport bounty_hunter_respects bounty_hunter_factors bounty_hunter_leaves bounty_hunter_folds bounty_hunter_makes	light	-	--nocapture
+bounty-contract	solana-squared-node	test:all_protocol_journeys	-	hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1

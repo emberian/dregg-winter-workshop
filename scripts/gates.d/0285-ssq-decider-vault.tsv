@@ -1,0 +1,1 @@
+ssq-decider-vault	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	decider::decider_four_cranks_and_close decider::decider_refuses_invalid_inputs decider::decider_settles_batch_on_vault_node	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture

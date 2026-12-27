@@ -1,0 +1,2 @@
+binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	tiled_codes_have_the_bytes_of_one_buffer tiled_binpcs_and_uniform_plan tiled_prefix_binpcs tiled_forest_and_chain_openings tiled_opening_past_one_descriptor_pool	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+binpcs-tiles	dsig-vulkan	test:binpcs_differential	-	gpu_code_of_four_gibibytes_has_the_cpu_bytes	heavy	GATE_GB=14 DSIG_VULKAN_REQUIRE_GPU=1	--nocapture --test-threads=1

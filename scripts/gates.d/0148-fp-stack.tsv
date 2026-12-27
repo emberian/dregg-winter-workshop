@@ -1,0 +1,4 @@
+fp-stack	panzk-vm	lib	-	leaf_ordinals_without_proof adjacent_link_ordinals_match_the_recorder q22_receiver_source_registration_rows	light	-	-
+fp-stack	panzk-vm	lib	-	sequential_receipt_survives_prover_exit	light	DWW_FP_BANK=1	--nocapture
+fp-stack	panzk-vm	lib	-	registered_book_follows_leaf_source_descriptors	heavy	-	--ignored --nocapture
+fp-stack	panzk-vm	lib	-	gigacircuit_sparse_ram_qrom148_tree_cancellation	heavy	DSIG_THREADS=4	--nocapture

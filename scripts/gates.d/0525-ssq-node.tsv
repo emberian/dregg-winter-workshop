@@ -1,0 +1,2 @@
+ssq-node	solana-squared-node	test:chaos_netsim	-	disk_is_full	light	-	--nocapture
+ssq-node	solana-squared-node	test:samasika_consensus	-	a_producer_whose_disk_is_full	light	-	--nocapture

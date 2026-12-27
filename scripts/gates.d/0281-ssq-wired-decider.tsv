@@ -1,0 +1,5 @@
+ssq-wired-decider	dsig-solana-wire	lib	std	ssqbdec2::	light	-	-
+ssq-wired-decider	dsig-solana-wire	test:ssqbdec2	-	lean_	light	-	-
+ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	benchmark_wired_decider_vs_lastproof	heavy	-	--ignored --exact --nocapture
+ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	ssqbwir1_honest_settle_vault_node_and_negative_controls	light	-	--nocapture
+ssq-wired-decider	solana-squared-runtime	lib	-	vault_program::tests::four_row_demo_circuit_keys_are_refused_for_custody_vaults	light	-	-

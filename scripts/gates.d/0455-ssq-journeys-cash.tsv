@@ -1,0 +1,1 @@
+ssq-journeys-cash	solana-squared-node	test:all_protocol_journeys	-	cash::shield_split_discover_and_exit_to_native_sol cash::leased_payment_funds_a_dark_flow_crossing	heavy	GATE_GB=36	--nocapture --test-threads=1

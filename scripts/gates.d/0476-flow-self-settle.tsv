@@ -1,0 +1,1 @@
+flow-self-settle	panzk-notes	lib	-	solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture

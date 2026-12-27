@@ -1,0 +1,15 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/guardrail_genesis.slbc
+/descriptors/guardrail_turn.slbc
+/descriptors/qrom_anon_quorum_t1.slbc
+/descriptors/qrom_anon_quorum_t16.slbc
+/descriptors/qrom_anon_quorum_t2.slbc
+/descriptors/qrom_anon_quorum_t3.slbc
+/descriptors/qrom_anon_quorum_t4.slbc
+/descriptors/qrom_anon_quorum_t8.slbc
+/tests/descriptors/wots_merkle_wiring_no_block_bool.dsig.cbor
+/tests/descriptors/wots_merkle_wiring_no_digest_copy.dsig.cbor
+/tests/descriptors/wots_merkle_wiring_no_root_bit.dsig.cbor
+/tests/descriptors/wots_merkle_wiring_no_sponge_copy.dsig.cbor
+/tests/descriptors/wots_merkle_wiring_no_sponge_xor.dsig.cbor
+/tests/vectors/qax/qax.vectors

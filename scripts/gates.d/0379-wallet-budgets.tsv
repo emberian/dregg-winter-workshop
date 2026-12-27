@@ -1,0 +1,1 @@
+wallet-budgets	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	standard128_spend_budget	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --exact --nocapture --test-threads=1

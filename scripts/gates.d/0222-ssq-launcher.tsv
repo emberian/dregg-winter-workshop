@@ -1,0 +1,2 @@
+ssq-launcher	solana-squared-node	test:multi_node_e2e	-	keygen_keeps_the_network_launcher_free	light	-	--exact
+ssq-launcher	solana-squared-node	test:all_protocol_journeys	-	keygen_keeps_the_network_launcher_free	light	-	--exact

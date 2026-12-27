@@ -1,0 +1,6 @@
+provercore	dsig-binfield	lib	-	cosnark_zoda::tests::prover_kat::	light	DSIG_THREADS=3	-
+provercore	dsig-whir	lib	-	residue_matches_direct_sum_across_reductions_and_blocks	light	-	-
+provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds	light	-	-
+provercore	dsig-binfield	lib	-	ext::tests::every_backend_kernel_matches_schoolbook pcs::tests::fiber_folds_are_the_stepwise_folds verify_kat	light	DSIG_CLMUL=portable	-
+provercore	dsig-binfield	example:uniform_kat	-	uniform_openings_match_known_answers	light	DSIG_THREADS=1	--exact
+provercore	dsig-binfield	test:kernel_bench	-	-	light	DSIG_THREADS=1	--ignored --nocapture

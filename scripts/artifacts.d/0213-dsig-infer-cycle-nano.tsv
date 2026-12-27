@@ -1,0 +1,1 @@
+dsig/infer-cycle-nano	lean	dsig-v2/lean	infer-emit	--cycle nano @OUT@/panzk/crates/panzk-zkvm/descriptors	panzk/crates/panzk-zkvm/descriptors/infer_nano_step.slbc panzk/crates/panzk-zkvm/descriptors/infer_nano_step.ports	2	-

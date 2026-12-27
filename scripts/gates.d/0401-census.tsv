@@ -1,0 +1,4 @@
+census	dragons-breath-core	all	-	-	light	-	-
+census	panzk-voleith	all	-	-	light	-	-
+census	panzk-xorand	all	-	-	light	-	-
+census	panzk-passkey-wasm	all	-	-	light	DSIG_THREADS=8	-

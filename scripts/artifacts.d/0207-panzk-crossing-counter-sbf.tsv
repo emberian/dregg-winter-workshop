@@ -1,0 +1,1 @@
+panzk/crossing-counter-sbf	cmd	dsig-v2/crates/crossing-counter-sbf	cargo-build-sbf	--arch v3 -- --locked && cp "${CARGO_TARGET_DIR:-target}/deploy/crossing_counter_sbf.so" @OUT@/dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so	dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so	2	-

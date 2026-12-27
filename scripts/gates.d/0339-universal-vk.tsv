@@ -1,0 +1,5 @@
+universal-vk	panzk-programs	lib	-	solana_squared::universal_vk::tests::cold_sparse_elf	light	-	--exact
+universal-vk	panzk-programs	lib	-	solana_squared::universal_vk::tests::cold_sparse_sbpf	light	-	--exact
+universal-vk	panzk-programs	lib	-	solana_squared::universal_vk::tests::loop_handover_and_promotion	light	-	--exact --nocapture
+universal-vk	panzk-programs	lib	-	solana_squared::universal_vk::tests::sbpf_loop_handover_and_promotion	light	-	--exact --nocapture
+universal-vk	panzk-programs	lib	-	solana_squared::universal_vk::tests::sbpf_loop_then_recorded_call	light	-	--exact

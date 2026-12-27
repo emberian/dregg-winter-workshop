@@ -1,0 +1,2 @@
+pool5-consolidate-2in	dreggference-wire	lib	std	pool5::tests::pool5_consolidate_d2_lean_wprg_parity_and_negative_teeth pool5_banked::tests::consolidate_banked_map_matches_slbc	light	-	--nocapture
+pool5-consolidate-2in	solana-squared-runtime	lib	-	book::tests::shielded_consolidate_merges_fragmented_notes_in_a_batch	light	-	--nocapture

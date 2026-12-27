@@ -1,0 +1,3 @@
+fms-span	panzk-vm	lib	-	solana_slot::span::tests	light	-	--nocapture
+fms-span	dsig-slab	lib	-	wiring::block_wiring_tests::mark_progression_marks_the_blocks_its_runs_meet	light	-	--exact
+fms-span	panzk-zkvm	test:solana_span	lean-native	span_receipt_binds_its_blocks	heavy	DSIG_THREADS=4 SOLANA_SPAN_ROOT=/tank/lanes/solspan/capture SOLANA_BLOCK_DIR=/tank/lanes/solspan/steps/span	--ignored --exact --nocapture

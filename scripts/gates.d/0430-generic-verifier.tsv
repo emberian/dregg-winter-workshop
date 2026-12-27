@@ -1,0 +1,2 @@
+generic-verifier	panzk-ledger	lib	-	solana_squared::step::last_wire::tests::one_verifier_reads	light	-	--nocapture
+generic-verifier	panzk-ledger	lib	-	solana_squared::step::last_wire::tests::what_a_verified_proof_costs	heavy	-	--nocapture --ignored

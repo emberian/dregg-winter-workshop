@@ -1,0 +1,1 @@
+ssq-zoda-escape	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::frozen_note_from_surviving_zoda_stripes	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1

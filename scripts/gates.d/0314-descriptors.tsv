@@ -1,0 +1,23 @@
+descriptors	dsig-slab	test:slbc_codec_kat	-	-	light	-	-
+descriptors	dsig-piop	test:lean_kat	-	-	light	-	-
+descriptors	dsig-piop	test:piop_verifier_kat	-	-	light	-	-
+descriptors	dsig-piop	test:piop_zk_verifier_kat	-	-	light	-	-
+descriptors	dsig-piop	test:eval_check	-	-	light	-	-
+descriptors	dsig-piop	lib	-	::	light	-	-
+descriptors	dsig-piop	test:automata	-	-	light	-	-
+descriptors	dsig-piop	test:dfa_and_umem	-	-	light	-	-
+descriptors	dsig-piop	test:kripke	-	-	light	-	-
+descriptors	dsig-piop	test:protocol	-	-	light	-	-
+descriptors	dsig-piop	test:shared_pull	-	-	light	-	-
+descriptors	dsig-piop	test:wots_merkle_wiring	-	-	light	-	-
+descriptors	dsig-piop	test:zk_libra_kronecker	-	-	light	-	-
+descriptors	dsig-piop	test:zk_piop	-	-	light	-	-
+descriptors	dsig-realcrypto	test:mldsa65_circuit	-	public_columns_at_the_ends_of_their_ranges	light	-	--exact
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	public_columns_at_the_ends_of_their_ranges	light	-	--exact
+descriptors	dsig-realcrypto	test:p256_ecdsa_circuit	-	ecdsa_public_columns_at_edge_statements	light	-	--exact
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	descriptor_loads inverse_ntt honest_kats_satisfy sample_in_ball_second honest_kat_proves	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	honest_kats_prove_and_verify	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	k_coefficient k_off w_approx h_quotient	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	z_at hint_weight flipped_w1	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_residue_circuit	-	rejected_sample tampered_ctilde keyless_forgery	heavy	-	-
+descriptors	dsig-realcrypto	test:mldsa65_link	-	a_hidden_message_is_the_one_its_macs_name	heavy	-	--nocapture

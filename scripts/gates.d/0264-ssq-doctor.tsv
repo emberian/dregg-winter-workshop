@@ -1,0 +1,2 @@
+ssq-doctor	solana-squared-runtime	lib	-	ops::doctor::tests	light	-	--nocapture
+ssq-doctor	solana-squared-node	test:doctor	-	doctor_checks_the_deployment	light	-	--nocapture

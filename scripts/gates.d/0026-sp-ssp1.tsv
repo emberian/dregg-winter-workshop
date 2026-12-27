@@ -1,0 +1,13 @@
+sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	dsig-sheetpan	test:flat_sheetpan_ivc	-	-	heavy	DSIG_THREADS=8 RAYON_NUM_THREADS=8	--nocapture
+sp-ssp1	dsig-sheetpan	lib	-	batch_replay:: eq_tables_are_shared_by_point_not_by_length circuit::tests:: parent_compiler_reports_first_exhausted_resource	light	-	-
+sp-ssp1	dsig-sheetpan	test:permutation	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	dsig-sheetpan	test:transition	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	dsig-sheetpan	test:transition_capacity	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::tests spined::transition	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::calls::tests::recursive_call_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::arena::tests::hol_env_entry_receipt	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::arena::projection::tests::false_route_receipt	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::arena::projection::tests::same_observation_two_receipts	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::arena::projection::requests::tests::mixed_arity_and_policy	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+sp-ssp1	panzk-vm	lib	-	word_ivc::sem::tests lair::tests::journal::induction::registration	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture

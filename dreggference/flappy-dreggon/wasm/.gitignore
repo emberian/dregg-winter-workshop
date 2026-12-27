@@ -1,0 +1,2 @@
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/descriptors/flappy_run_v1.slbc

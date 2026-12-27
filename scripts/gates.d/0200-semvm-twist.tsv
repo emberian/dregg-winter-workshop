@@ -1,0 +1,3 @@
+semvm-twist	dsig-slab	lib	-	twist::tests::twist_lane	light	-	-
+semvm-twist	panzk-vm	lib	-	sem_vm::twist_tests sem_vm::twist_port_shape_tests	light	-	-
+semvm-twist	panzk-zkvm	test:sem_vm_twist_ports	-	-	light	-	--nocapture

@@ -1,0 +1,3 @@
+order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
+order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
+order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	heavy	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow EVM_ORDER_GATE=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-gate	--ignored --nocapture

@@ -90,3 +90,5 @@ __pycache__/
 *.swp
 *.swo
 *~
+# Outputs present before the registry split. New jobs use scripts/emit-all.
+/docs/hfhss_wire.wasm

@@ -1,0 +1,2 @@
+intmul	dsig-curves	test:unit_costs	-	measure_mul_rows measure_wide_mul_rows measure_carry_rows measure_field_multiplications	light	DSIG_SLAB_TRACE=1	--ignored --nocapture --test-threads=1
+intmul	dsig-curves	test:ed25519	-	measure_ed25519_proof	light	DSIG_SLAB_TRACE=1	--ignored --nocapture

@@ -1,0 +1,1 @@
+dregg/weth-transfer-rs-sbf	cmd	dreggference/crates/weth-transfer-rs	cargo-build-sbf	--arch v3 -- --locked && cp "${CARGO_TARGET_DIR:-target}/deploy/weth_transfer_rs.so" @OUT@/dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_rs.so	dreggference/crates/weth-transfer-rs/artifacts/weth_transfer_rs.so	2	-

@@ -1,0 +1,2 @@
+ssq33-routed-spends	panzk-ledger	lib	-	solana_squared::shielded_amm::tests	light	-	--nocapture
+ssq33-routed-spends	panzk-notes	lib	-	solana_squared::routed_nullifiers	light	-	--nocapture

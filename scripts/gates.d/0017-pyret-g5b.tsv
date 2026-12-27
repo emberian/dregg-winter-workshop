@@ -1,0 +1,3 @@
+pyret-g5b	dreggference-node	bin:buy-confidential	-	-	light	-	-
+pyret-g5b	dreggference-node	example:private_step	-	delivery::tests	light	-	-
+pyret-g5b	dreggference-sdk	example:private_purchase	-	tender::tests	light	-	-

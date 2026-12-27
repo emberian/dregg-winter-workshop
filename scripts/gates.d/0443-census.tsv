@@ -1,0 +1,15 @@
+census	dsig-slab	test:conservation_byte_identity	-	lean_conservation_k4_wprog_byte_identity_and_shape lean_conservation_k4_zk_slab_accepts_honest_and_rejects_split_and_wrap_forgeries	light	-	-
+census	dsig-slab	test:no_y_masks	-	controls:: scalar_only_replays_hidden_batch	light	-	-
+census	dsig-slab	test:slbc_codec_kat	-	loader_agrees_with_lean_on_the_codec_vectors pinned_sheetpan_receipt_descriptors_have_the_shape_lean_states	light	-	-
+census	dsig-slab	test:wfs_dual_rank	-	wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected wfs_dual_rank_lean_check_and_locate	light	-	-
+census	dsig-slab	test:zk_slab	-	a_second_run_on_one_segment_verifies_in_uniform_mode honest_proofs_verify_and_tampering_is_rejected profile_downgrade_is_rejected_by_verifier regression_commitments_swapped_after_the_challenges regression_pcs_opening_of_another_proof tiled_lanes_are_one_block_with_the_rows_of_every_slot	light	-	-
+census	dsig-slab	test:zk_twist	-	a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper	light	-	-
+census	dsig-solana-wire	lib	std	field:: ledger_name:: slab:: wire::	light	-	-
+census	dsig-twist	lib	-	kat:: protocol:: tests:: umem:: zk_tests::	light	-	-
+census	dsig-vulkan	lib	-	cpu:: ffi:: m61_gemm:: merkle:: ring:: tests::	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census	dsig-vulkan	test:binpcs_differential	-	binpcs_transparent_and_uniform_plan_bit_exact_parity forest_opening_bytes mobius_lch_fft_and_code_fold_match_cpu_on_arbitrary_cosets prefix_binpcs_l36_l45_l64_transparent_hiding_and_split_bit_exact_parity	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census	dsig-vulkan	test:differential	-	bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit dense_session_on_words_has_the_cpu_messages every_binext_product_form_has_the_cpu_products folded_slots_have_the_cpu_sums keccak_trace_matches_cpu_and_prover merkle_tree_matches_cpu_and_openings_verify outerlab_tier1_matches_commit_fp_and_rejects_bad_witness radix8_ajtai_matches_cpu_bit_for_bit ring_ntt_matches_cpu_and_rejects_non_canonical whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical zerocheck_rounds_on_the_gpu_have_the_cpu_sums	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census	dsig-vulkan	test:pow_elim_pointerlink_differential	-	gf64_panel_elim_matches_cpu_rank_and_uniform_plan_e2e pointer_link_row_sumcheck_matches_cpu_bit_for_bit	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census	dsig-vulkan	test:zoda_gpu_parity	-	zoda_gpu_commitment_and_proofs_match_cpu_across_shapes_and_rates zoda_gpu_refuses_what_the_cpu_refuses_and_bad_slices zoda_gpu_z_slices_match_cpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
+census	dsig-whir	lib	-	domain:: evm:: pair:: prover:: schedule:: verifier::	light	-	-
+census	dsig-whir	lib	-	merkle:: round0:: stack:: sumcheck::	light	-	-
