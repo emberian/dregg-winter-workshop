@@ -1,6 +1,6 @@
 {
   "run": "FIXCERT-20261227T100134Z",
-  "host": "dregg-burst-7",
+  "host": "epyc-milan-48t",
   "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
   "processor": "AMD EPYC-Milan Processor",
   "cpu": 47,

@@ -17,14 +17,14 @@ parts gives the Cartesian tree of the array~\cite{vuillemin1980unifying}. Equal 
 the maximum or to the part before it: such an edge would be a jump over a larger or an equal and later priority. The two parts therefore form a sequence. Edges
 from the maximum back into the part before it are allowed exactly if its priority is even. They form a feedback.
 
-\para{Terms.} We write these two operations as terms. Each vertex of a term is listed with its priority and its outgoing edges, which we leave out where they are clear. A term is empty, a single vertex, a sequence $s \odot t$, whose edges between the parts lead from $s$ to
-$t$, or a feedback $\nu_q(t)$, which adds a last vertex of priority $q$ to $t$, with edges from it back into $t$ or to itself. A feedback is
-\emph{guarded} if $q$ is even and no priority of $t$ exceeds $q$. A term is \emph{well typed} if all its feedbacks are guarded and every edge ends in the
-term. Even's region of the example is
+\para{Terms.} We write these two operations as terms. Each vertex of a term is listed with its priority and its outgoing edges, which we leave out where they are clear. An edge is \emph{forward} if it leads to a later vertex. A term is empty, a single vertex with forward edges only, a sequence $s \odot t$, or a feedback $\nu_q(t)$, which adds a last vertex of priority $q$ to $t$, with
+forward edges to vertices after the feedback and with any number of back edges, each into $t$ or to the new vertex itself. A feedback is
+\emph{guarded} if no priority of $t$ exceeds $q$ and, whenever it has a back edge, $q$ is even. A term is \emph{well typed} if all its feedbacks are guarded, no edge leaves a subterm to the left, and every edge ends in the
+whole term. In particular the edges between the parts of $s \odot t$ lead from $s$ to $t$. Even's region of the example is
 \[ \nu_4\bigl( \nu_2(a) \odot c \bigr), \]
-with $b$ and $d$ as the added vertices (Figure~\ref{fig:term}).
+with $b$ and $d$ as the added vertices (Figure~\ref{fig:term}). The edge $b \to c$ is a forward edge of the inner feedback.
 
-The stack of the checker computes this term. When a position is removed from the stack, its block is complete, and the block's subterm is attached to the position
+The stack of the checker computes this term. It writes a single vertex as a feedback around the empty term without back edges, which may have an odd priority. When a position is removed from the stack, its block is complete, and the block's subterm is attached to the position
 that removes it. This is a shift-reduce parser for operator precedence~\cite{floyd1963}, with priorities as precedences.
 
 \begin{thm}[coherence]\label{thm:coherence}

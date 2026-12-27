@@ -42,7 +42,7 @@ increasing ranks, and there are only $n$ of them. The argument for Odd is the sa
 \emph{Every game has a certificate.} The order comes out of Zielonka's recursive algorithm~\cite{zielonka1998infinite}. Take a vertex $x$ of largest
 priority. Let $P$ be the player who profits from it: the player of its parity or, if $x$ is a dead end, the opponent of its owner. Collect the vertices from which $P$ can force the play to $x$, and write each new one in front
 of those found before. In this list every selected edge goes to the right, and $x$, which is last, may jump back over everything because its
-priority is the largest. Solve the rest of the game recursively. If the opponent wins nothing there, put the list of the rest in front: its edges
+priority is the largest, or, if it is a dead end, has no edge to test. Solve the rest of the game recursively. If the opponent wins nothing there, put the list of the rest in front: its edges
 into the collected part go to the right, and $x$ still dominates all. Otherwise start again from the whole game and collect in the same way, in front of the opponent's list from the rest, all vertices from which the opponent can force the play into it. Remove the collected vertices and solve what remains. The list of $P$ is the one obtained there, since $P$ wins none of the removed vertices. The list of the opponent is the one obtained there followed by the collected one.
 Finally all of Even's vertices are written before all of Odd's, which is possible because no legal edge connects the two regions. \qed
 
@@ -74,7 +74,7 @@ removal from the stack.
 \end{thm}
 
 For the example it counts 43 operations. The bound does not mention priorities. A plain table of progress measures has one tuple of $d/2$ counters per vertex. On the descending
-ladder with $n = d$, in which vertex $i$ has priority $i$ and moves to $i-1$, this is $n^2/2$ entries against $2n$ numbers and $n$ bits
+ladder with $n = d$ even, Even owns all vertices, vertex $i$ has priority $i$ and moves to $i-1$ for $i > 0$, and vertex $0$ moves to itself. This is $n^2/2$ entries against $2n$ numbers and $n$ bits
 here. Encodings of progress measures with fewer bits exist~\cite{jurdzinski2017succinct}, and Section~\ref{sec:related} compares them.
 
 \subsection{Modal \texorpdfstring{$\mu$}{mu}-Calculus}

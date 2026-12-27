@@ -13,6 +13,7 @@ python3 bench/run.py --binary .lake/build/bin/fixcert-bench \
 * `raw_samples.tsv`: nine batches for each method, with repetitions and time.
 * `medians.tsv`, `sizes.tsv`: medians and the sizes of inputs and certificates.
 * `environment.json`: processor, core, load at intervals of two seconds, digests.
+  The name of the machine was replaced after the run.
 * `checks.txt`: the last line is written when all inputs passed.
 
 Columns `dim1` to `dim3` are, by family: rules, premises, rounds

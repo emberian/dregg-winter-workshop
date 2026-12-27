@@ -14,7 +14,7 @@ The tie in test~(2) makes this possible. Grant every negated premise and close $
 A \emph{table certificate} for $(P,D)$ is a strictly sorted list $A$ of facts with a truth value and a rank for each such that
 \begin{enumerate}[label=(\alph*),leftmargin=2.1em]
 \item $A$ contains $D$ and is closed: if a substitution maps all positive premises of a clause into $A$, the head is in $A$;
-\item the values and ranks are a single-rank certificate for the instances of (a), without their negated premises outside $A$.
+\item the values and ranks are a single-rank certificate for the program that consists of the facts of $D$, as rules without premises, and of the clause instances of (a), without their negated premises outside $A$.
 \end{enumerate}
 In the example the table has 13 rows, the eight moves and $\rel{win}(a)$ to $\rel{win}(e)$. There is no row for $\rel{win}(f)$, which is false. The rank is $0$ for the moves, $1$ for $\rel{win}(c)$ and $\rel{win}(e)$, and
 $2$ for the undefined $\rel{win}(a)$, $\rel{win}(b)$ and $\rel{win}(d)$.
@@ -54,7 +54,7 @@ A \emph{guarded} table certificate uses this. It names a cut $g$ in the ranks. A
 that rely on their falsity. Two conditions keep this sound: in the table, a true fact that relies on the falsity of an omitted one has rank at least $g$, and no fact that is false below $g$ has an instance with a positive premise outside the table.
 
 \begin{thm}[guarded tables]\label{thm:guarded}
-Every guarded table certificate determines the well-founded model over every domain that contains the constants, with all facts outside the table false, and every model has one. For clause~\eqref{eq:allow} and every $N \geq 1$ there is a guarded certificate with $4N-1$ rows, while every closed table has at
+Every guarded table certificate determines the well-founded model over every domain that contains the constants of $P$, $D$ and $A$, with all facts outside the table false, and every model has one. For clause~\eqref{eq:allow} and every $N \geq 1$ there is a guarded certificate with $4N-1$ rows, while every closed table has at
 least $N^2 + 3N - 1$.
 \end{thm}
 

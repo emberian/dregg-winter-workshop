@@ -201,7 +201,7 @@ def tables(env, m, s):
         "OpLow": f"{min(unit):.0f}", "OpHigh": f"{max(unit):.0f}",
         "VisitLow": f"{min(unit2):.0f}", "VisitHigh": f"{max(unit2):.0f}",
         "LoadLow": f"{min(loads):.0f}", "LoadHigh": f"{max(loads):.0f}", "Threads": str(env["ncpu_online"]),
-        "Processor": env["processor"].replace(" Processor", ""), "RunId": env["run"], "BinaryDigest": env["benchmark_sha256"]}
+        "Processor": env["processor"].replace(" Processor", "").replace("EPYC-Milan", "EPYC ``Milan''"), "RunId": env["run"], "BinaryDigest": env["benchmark_sha256"]}
     return text + "".join(macro("N" + k, v.replace(",", "{,}")) for k, v in facts.items())
 
 
@@ -289,7 +289,7 @@ def appendix(record):
     titles = re.findall(r"\\begin{res}\[([^]]+)\]\\label{([^}]+)}", results)
     require(len(titles) == RESULTS, f"{len(titles)} results in the text")
     blocks = results.split(r"\begin{res}")[1:]
-    chunks = [r"\begingroup\raggedright\setlength{\parindent}{0pt}\setlength{\lineskiplimit}{-20pt}"]
+    chunks = [r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     status = []
     for k, ((title, label), block) in enumerate(zip(titles, blocks), 1):
         mine = [r for r in items if r["result"] == k]
@@ -302,7 +302,7 @@ def appendix(record):
         chunks.append(r"\par\medskip\noindent{\bfseries Result~\ref{" + label + "}: " + title + r"}\par\nobreak\vskip 2pt\hrule height .4pt\nobreak\vskip 3pt")
         for r in mine:
             require(set(r["axioms"]) <= ALLOWED, f"unexpected axiom for {r['name']}")
-            chunks.append(r"\par\noindent\begin{minipage}{\linewidth}\raggedright{\fontsize{7.8}{9.1}\selectfont\ttfamily "
+            chunks.append(r"\par\noindent\begin{minipage}[t]{\linewidth}\raggedright{\fontsize{7.8}{9.1}\selectfont\ttfamily "
                           + tex(r["signature"]) + r"}\par{\fontsize{7}{8.2}\selectfont\itshape " + tex(r["module"]) + r". Axioms: "
                           + (", ".join(r["axioms"]) or "none") + r".}\end{minipage}\par\vskip 4pt")
     chunks.append(r"\endgroup")
@@ -327,6 +327,24 @@ def paper_sources():
         yield from (p for p in sorted(ROOT.glob(pattern)) if p.name not in GENERATED)
 
 
+def overprinted(pdf):
+    """Lines whose letters lie on those of another line. TeX does not report them."""
+    page, lines, found = 0, [], []
+    for tag, x0, y0, x1, y1, text in re.findall(
+            r'<(page|word)(?: xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*))?', run(["pdftotext", "-bbox", str(pdf), "-"])):
+        if tag == "page":
+            page, lines = page + 1, []
+        elif len(text) > 2:
+            box = tuple(map(float, (x0, y0, x1, y1)))
+            for other, seen in lines:
+                wide = min(box[2], other[2]) - max(box[0], other[0])
+                high = min(box[3], other[3]) - max(box[1], other[1])
+                if wide > 2 and high > 0.1 * min(box[3] - box[1], other[3] - other[1]):
+                    found.append(f"page {page}: {seen} / {text}")
+            lines.append((box, text))
+    return found
+
+
 def typeset(out):
     for path in paper_sources():
         dest = out / path.relative_to(ROOT)
@@ -347,6 +365,8 @@ def typeset(out):
         printed = run(["pdftotext", "-layout", "main.pdf", "-"], out)
         require(not set("«»„") & set(printed), "a typewriter ligature replaced Lean's characters")
         require("??" not in printed, "an unresolved reference")
+        clash = overprinted(out / "main.pdf")
+        require(not clash, "overprinted text:\n" + "\n".join(clash[:20]))
     print("Article built:", out / "main.pdf")
 
 

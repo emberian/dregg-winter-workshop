@@ -76,7 +76,7 @@ Every normal program over the $2t$ votes and the head that defines the same one-
 \end{res}
 
 \begin{res}[normal programs]\label{res:normal}
-Definition~\ref{def:wfs} for normal rules characterizes the well-founded model. In the chain with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$, every certificate has $r(a_i) = i$. The guarded chain is strongly connected, iterating $\G^2$ on its $n$ atoms takes exactly $\lfloor n/2 \rfloor + 1$ rounds, counting the
+Definition~\ref{def:wfs} for normal rules characterizes the well-founded model. Let $n \geq 1$. In the chain of $n$ atoms with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$, every certificate has $r(a_i) = i$. The guarded chain is strongly connected, iterating $\G^2$ on its $n$ atoms takes exactly $\lfloor n/2 \rfloor + 1$ rounds, counting the
 one that confirms the fixpoint, and its only rank is $r(a_i) = i$. The checkers on graphs accept labels with some rank if and only if they are the won, lost and drawn positions, or the grounded labeling of the argumentation framework. A certifying solver returns the model with a rank, and the checker on arrays accepts them, for every well-formed program.
 \leanpart{\lean{wfsSingleRank\_iff}, \lean{singleSccChain\_rounds}, \lean{solveAndCertify\_complete}, \lean{CSR.checkGame\_exact}, \lean{CSR.checkArg\_exact}.}
 \rpart{Scope.} Win--move games are defined by their alternating fixpoint. The lower bound on ranks is for these tests.
@@ -101,7 +101,7 @@ Theorem~\ref{thm:guarded} holds. The database of clause~\eqref{eq:allow} has $3N
 \end{res}
 
 \begin{res}[constraint systems]\label{res:circuit}
-Theorem~\ref{thm:circuit} holds. For games the system has exactly $11Q' + 46 + 213n + 89m$ words, $43 + 199n + 87m$ AND constraints and $4 + 14n + 2m$ lookups, where $Q'$ is the least power of two above $n$. For normal programs it has $2n$ lookups, and an assignment with a given rank exists exactly if the checker accepts it.
+Theorem~\ref{thm:circuit} holds. For games the system has exactly $11Q' + 46 + 213n + 89m$ words, $43 + 199n + 87m$ AND constraints and $4 + 14n + 2m$ lookups, where $Q'$ is the least power of two that is at least $2$ and strictly above $n$. For normal programs it has $2n$ lookups, and an assignment with a given rank exists exactly if the checker accepts it.
 \leanpart{\lean{circuit\_exact}, \lean{circuit\_counts}, \lean{modal\_circuit\_evalModal\_exact}, \lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_size}.}
 \rpart{Scope.} Satisfiability by 64-bit words. Threshold rules and tables have no constraint system here.
 \end{res}
