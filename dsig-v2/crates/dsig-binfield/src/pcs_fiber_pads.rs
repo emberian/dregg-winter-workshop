@@ -757,7 +757,9 @@ fn the_family_is_in_the_kernel_and_its_views_are_the_first_stage() {
         let (claims, words, coins) = random_opening(&plan, n_claims, with_words, 6, &mut rng);
         let family = plan.family(&claims, words.as_ref(), &coins).expect("general position");
         assert_eq!(family.generators.len(), masks - 5, "one generator a row beyond five");
-        let cols = family.vw[0].len();
+        // The stored vw rows omit trailing zeros. Rebuild the power-of-two table for forward_view.
+        let (_, _, col_bits) = plan.check_shape(claims.len(), coins.queries.len()).expect("family shape");
+        let cols = 1usize << col_bits;
         let subs = sh.subspaces();
         let fw = fiber_weights(&sh, &subs, Domain::Coset, &coins.queries);
         let unused = Coins::random(&sh, &mut rng);
@@ -881,10 +883,19 @@ fn uniform_round_trip(bits: usize, uniform_rows: usize) {
         } else {
             plan.open(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position")
         };
+        // Stage 0 opens the committed table's code, while the sum-check and any later stage
+        // (`encode_stage` for stage 1) run on `lie`. On a one-stage schedule the mismatch surfaces
+        // against `final_coeffs`; on a multi-stage schedule the folded stage-0 symbols spliced into
+        // stage 1's fibers fail tree 1's Merkle check first.
+        let expected_refusal = if plan.params.fold_schedule.len() > 1 {
+            BinPcsError::Merkle { tree: 1 }
+        } else {
+            BinPcsError::FinalPoly
+        };
         assert_refused_at::<BinExt>(
             do_verify(&lie_claims, Some(&lie_words), &forged),
             plan.replay_for_test(Binding::Bare, &commitment, &lie_claims, Some(&lie_words), &forged, &mut BinTranscript::new(b"uniform")),
-            BinPcsError::FinalPoly,
+            expected_refusal,
             "the committed code is not the code of the table the sum-check ran on",
         );
 
