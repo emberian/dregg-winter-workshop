@@ -98,6 +98,11 @@ def translate():
     ):
         split[str(src(Z) / "solana_squared/fission.rs")] = [str(src(O) / "solana_squared/fission.rs")]
     if have_notes:
+        split[str(src(Z) / "solana_squared/bounty_hunter_tests.rs")] = [
+            str(src(CONTRACTS) / "solana_squared/bounty_hunter_tests.rs"),
+            str(src(CONTRACTS) / "solana_squared/hunt.rs"),
+            str(src(L) / "solana_squared/bounty_hunter_tests.rs"),
+        ]
         for rel in ("shielded_amm.rs", "shielded_amm/hiding.rs"):
             split[str(src(Z) / "solana_squared" / rel)] = [
                 str(src(NOTES) / "solana_squared/note_keys.rs")
@@ -170,6 +175,8 @@ def translate():
                     key = moved[len(str(src(L) / "solana_squared")) + 1 :].split("/")[0].split(".")[0]
                     if key in (*APPLICATIONS, "forced_inbox_tests"):
                         moved = moved.replace("/" + L + "/", "/" + APPS + "/")
+                    elif key in (*CONTRACT_MODULES, "bounty_hunter_tests", "bounty_division_rows"):
+                        moved = moved.replace("/" + L + "/", "/" + CONTRACTS + "/")
                     elif key == "lattice_tibe":
                         moved = moved.replace("/" + L + "/", "/" + TIBE + "/")
                     elif key in (*NOTE_MODULES, "shielded_sync"):
@@ -182,6 +189,8 @@ def translate():
                         "samasika_keys_tests",
                     ):
                         moved = moved.replace("/" + L + "/", "/" + CONSENSUS + "/")
+                if have_notes and moved.startswith(str(src(L) / "agile_verifier")):
+                    moved = moved.replace("/" + L + "/", "/" + CONTRACTS + "/")
                 if have_notes and moved == str(src(L) / "commons_mind.rs"):
                     moved = str(src(APPS) / "commons_mind.rs")
                 return moved.encode()
@@ -1631,7 +1640,7 @@ NOTE_MODULES = "credentials flow_admit flow_settle routed_nullifiers shielded_co
 CONSENSUS_MODULES = "samasika samasika_keys".split()
 
 
-def subsystem(name, description, modules, extras, deps, imports):
+def subsystem(name, description, modules, extras, deps, imports, roots=()):
     original = inventory(L)
     header = workspace(L, name, description)
     body = "\n[dependencies]\n"
@@ -1685,6 +1694,17 @@ def subsystem(name, description, modules, extras, deps, imports):
         )
         if text != updated:
             write(f, updated)
+    for root in roots:
+        for p in sorted(src(L).iterdir()):
+            if p.stem == root:
+                p.rename(src(name) / p.name)
+        edit(src(L) / "lib.rs", "pub mod " + root + ";", f"pub use {name.replace('-', '_')}::{root};")
+        write(src(name) / "lib.rs", (src(name) / "lib.rs").read_text() + "pub mod " + root + ";\n")
+        for p in [*map(Path, LPINS), Path("README.md"), *Path("docs/guide").rglob("*.md")]:
+            if p.is_file() and L + "/src/" + root in p.read_text():
+                write(p, p.read_text().replace(L + "/src/" + root, name + "/src/" + root))
+    if name == CONTRACTS:
+        brain_test(out, main)
     gates(L, original, [L, name])
     f = Path("scripts/integrator.py")
     s = f.read_text()
@@ -1798,6 +1818,89 @@ use crate::bushel_host::digest50;
         ["samasika_span", "samasika_tests", "samasika_span_tests", "samasika_keys_tests"],
         "panzk-vm panzk-orders dsig-field dsig-binfield dsig-realcrypto dsig-slab dsig-solana-wire zeroize",
         "use panzk_orders::solana_squared::step;",
+    )
+
+
+CONTRACTS = "panzk-contracts"
+CONTRACT_MODULES = ["market_rule", "bounty_hunter"]
+
+
+def contracts():
+    out = subsystem(
+        CONTRACTS,
+        "Agile verifier, market rules and circuit offer checks",
+        CONTRACT_MODULES,
+        ["bounty_hunter_tests", "bounty_division_rows"],
+        "panzk-vm panzk-sequencing dsig-slab blake3 ed25519-dalek",
+        "pub(crate) use panzk_sequencing::solana_squared::{operator, slot_encrypt};",
+        roots=["agile_verifier"],
+    )
+    # Keep decode counting off the production path, as in the original unit
+    # tests. Cargo builds a normal dependency for panzk-ledger's test target.
+    edit(
+        manifest(L),
+        "[dev-dependencies]\n",
+        '[dev-dependencies]\npanzk-contracts = { workspace = true, features = ["decode-counts"] }\n',
+    )
+    write(manifest(CONTRACTS), manifest(CONTRACTS).read_text() + "\n[features]\ndecode-counts = []\n")
+    f = out / "bounty_hunter.rs"
+    body = f.read_text()
+    a, b = body.split("/// One move borrows its current kernel.")
+    if a.count("#[cfg(test)]") != 3:
+        raise ValueError("inspect the decode counters")
+    a = a.replace("#[cfg(test)]", '#[cfg(any(test, feature = "decode-counts"))]').replace(
+        "pub(super) static", "pub static"
+    )
+    b = b.replace("pub(super) ", "pub ")
+    write(
+        f,
+        a
+        + "// Shared with ledger bounty checks and the sealed wallet deferral.\n/// One move borrows its current kernel."
+        + b,
+    )
+
+
+def brain_test(out, main):
+    # The agent is a ledger program. Exercise its real circuit in the
+    # ledger test binary and share the exact same test helper with both.
+    p = out / "bounty_hunter_tests.rs"
+    code, helper = take(
+        p.read_text(),
+        "/// Search, then check in every way",
+        "/// `x = c * a + c * b`.",
+        'include!("hunt.rs");\n\n',
+    )
+    code, brain = take(
+        code,
+        "/// The network that reads an agent's letters.",
+        "#[test]\nfn bounty_hunter_refuses_what_a_receiver_must",
+    )
+    write(out / "hunt.rs", SPDX + helper.rstrip() + "\n")
+    write(p, code)
+    write(
+        main.with_suffix("") / "bounty_hunter_tests.rs",
+        SPDX
+        + """use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use super::*;
+
+include!("../../../panzk-contracts/src/solana_squared/hunt.rs");
+
+"""
+        + brain.rstrip()
+        + "\n",
+    )
+    edit(
+        main,
+        "pub use panzk_contracts::solana_squared::bounty_hunter;",
+        """#[cfg(not(test))]
+pub use panzk_contracts::solana_squared::bounty_hunter;
+#[cfg(test)]
+pub mod bounty_hunter {
+    pub use panzk_contracts::solana_squared::bounty_hunter::*;
+    mod tests {
+        include!("solana_squared/bounty_hunter_tests.rs");
+    }
+}""",
     )
 
 
@@ -3065,6 +3168,7 @@ if __name__ == "__main__":
         ledger()
         links("ledger")
         notes()
+        contracts()
         apps()
     else:
         sys.exit("use patch, sequencing, vm-orders, ledger or node")
