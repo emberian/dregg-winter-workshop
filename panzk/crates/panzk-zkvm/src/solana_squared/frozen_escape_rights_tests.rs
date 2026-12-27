@@ -52,22 +52,30 @@ fn begin(c: &mut Chain, req: &wire::Request, raw: &[u8]) -> Result<Address, Opti
 }
 
 fn pay(l: &Ledger, x: StepExit, due: u64, private: Option<(&Shielded, &Owned)>) {
+    pay_next(&mut chain(l), l, x, due, private, [0, 0]);
+}
+
+/// The first receipt of a particular holder. Earlier receipts of other
+/// holders have already retired some units and charged some lamports.
+fn pay_next(chain: &mut (Chain, Pins), l: &Ledger, x: StepExit, due: u64, private: Option<(&Shielded, &Owned)>, [retired, charged]: [u64; 2]) {
     let q = x.quote;
     assert_eq!(q.lamports, due);
-    let (mut c, pins) = chain(l);
+    let (c, pins) = chain;
+    let owner = x.cell.owner;
+    let balance = x.cell.balance(l).unwrap() as u64;
     let (me, vault, root, p) = (c.me(), c.vault, bytes(&l.root()), pins.to_bytes());
     let proof = private.map(|(pool, note)| x.custody_note(vault.as_array(), pool, note, BOB, 1, [82; 32]).unwrap());
     let bundle = x.custody_bundle(proof.as_ref()).unwrap();
     let (issuer, holder, proof) = CustodyNote::read_bundle(&bundle).unwrap();
     let ask = wire::Request { vault: vault.as_array(), root: &root, inbox: l.inbox, pins: &p, to: &BOB, lamports: due };
-    assert_eq!(begin(&mut c, &wire::Request { lamports: due + 1, ..ask }, issuer), Err(Some(1629)));
-    let run = begin(&mut c, &ask, issuer).unwrap();
+    assert_eq!(begin(c, &wire::Request { lamports: due + 1, ..ask }, issuer), Err(Some(1629)));
+    let run = begin(c, &ask, issuer).unwrap();
     let find = |seeds: &[&[u8]]| Address::find_program_address(seeds, &PROGRAM).0;
-    let id = proof.as_ref().map_or_else(|| wire::cell_id(&HostKeccak256, &q.vk, &NOTES), |n| n.nullifier);
+    let id = proof.as_ref().map_or_else(|| wire::cell_id(&HostKeccak256, &q.vk, &owner), |n| n.nullifier);
     let share = find(&[item::SHARE_SEED, vault.as_ref(), &root, &id]);
-    let counts = wire::counts(&HostKeccak256, &q, &NOTES).map(|k| find(&[item::COUNT_SEED, vault.as_ref(), &root, &k]));
+    let counts = wire::counts(&HostKeccak256, &q, &owner).map(|k| find(&[item::COUNT_SEED, vault.as_ref(), &root, &k]));
     let body = [holder, proof.as_ref().map_or(&[][..], |n| n.key.as_slice())].concat();
-    let (src, data) = stream(&mut c, &body);
+    let (src, data) = stream(c, &body);
     let mut accounts = vec![signer(me), rw(run), ro(Address::default()), ro(src)];
     if proof.is_none() {
         accounts.extend([signer(me), ro(vault), rw(share)]);
@@ -84,7 +92,7 @@ fn pay(l: &Ledger, x: StepExit, due: u64, private: Option<(&Shielded, &Owned)>) 
         let vk = c.seal(1, note_key());
         let stage = c.check(vk, note_key(), &n.proof);
         for block in &n.blocks {
-            let (src, data) = stream(&mut c, block);
+            let (src, data) = stream(c, block);
             c.send(PROGRAM, vec![signer(me), rw(run), ro(src)], &[&[ITEMS][..], &data].concat()).unwrap();
         }
         assert!(c.data(&share).is_empty());
@@ -92,9 +100,9 @@ fn pay(l: &Ledger, x: StepExit, due: u64, private: Option<(&Shielded, &Owned)>) 
         let mut metas = vec![signer(me), rw(run), ro(VERIFIER), rw(stage), ro(vault), ro(Address::default()), rw(share)];
         metas.extend(counts.map(rw));
         assert_eq!(c.send(PROGRAM, metas.clone(), &wire::certify(&q, q.debt + 1)), Err(Some(1638)));
-        c.send(PROGRAM, metas, &wire::certify(&q, q.debt)).unwrap();
+        c.send(PROGRAM, metas, &wire::certify(&q, balance)).unwrap();
     }
-    for (at, value) in counts.iter().zip([q.units, q.units, due]) {
+    for (at, value) in counts.iter().zip([q.units, retired + q.units, charged + due]) {
         assert_eq!(&c.data(at)[8..], &value.to_le_bytes());
     }
     let before = c.lamports(&BOB);
@@ -203,4 +211,44 @@ fn every_dealer_basis_pays_its_market_price() {
         }
         assert!(paid > 0);
     }
+}
+
+/// The four and six of FrozenVenueRights.Worked, against an escrow
+/// market which resolved in favour of the first leg.
+#[test]
+fn a_signer_and_a_note_retire_the_same_debt() {
+    use crate::solana_squared::step::Batch;
+    let k = partition(Basis::Escrow, 1 << 20);
+    let market = home_of(&short(&k.digest()), None, &ZERO, 0);
+    let state = State { view: View::new(0), sets: 10, outcome: Some(Outcome::Valid(0)), hall: None };
+    let d = ScoringDealerState { b: 1, cash: 0, inventory: vec![0, 10], states: vec![vec![0; 2]; 2], kappa_bps: 1, kappa_prime_bps: 2 };
+    let dk = DealerKey::of(market, &d, 0);
+    let (vk, cm) = (short(&dk.digest()), short(&dealer_commitment(&d)));
+    let home = home_of(&vk, None, &cm, 77);
+    let public = OwingPort { home, kind: 0, owner: [0x51, 1, 2, 3] };
+    let private = OwingPort { owner: NOTES, ..public };
+    let debt = OwingPort { owner: home, ..public };
+    let asset = private.asset();
+    let mut note = owned(2, 6);
+    note.note.asset_id = note_asset(asset);
+    let pool = Shielded::new(ShieldedKey { asset, ..key() }, INST, NOTES, 0)
+        .shield(vec![note.note], 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let word = |c: OwingPort, n: i64| (c.key(), account(&c.vk(), &[n as u64, c.owner[1], c.owner[2], c.owner[3]]));
+    let mut dealer = account(&vk, &cm);
+    let Record::Vk(rec) = &mut dealer else { unreachable!() };
+    rec.nonce = 3;
+    let genesis = Ledger::genesis(vec![
+        (market, account(&short(&k.digest()), &short(&state.commitment()))), (home, dealer),
+        (public.owner, signer_record()), (NOTES, account(&short(&pool.key.digest()), &pool.commitment())),
+        word(public, 4), word(private, 6), word(debt, -10),
+    ], &[public.vk()]).unwrap();
+    let mut batch = Batch::new(INST, &genesis);
+    batch.deposit(home, 10).unwrap();
+    let l = batch.ledger();
+    let ask = |c: OwingPort, n| c.frozen_exit(l, n, Valuation::Dealer(&dk, &d, &k, &state)).unwrap();
+    let mut net = chain(l);
+    let had = net.0.lamports(&BOB);
+    pay_next(&mut net, l, ask(public, 4), 4, None, [0, 0]);
+    pay_next(&mut net, l, ask(private, 6), 6, Some((&pool, &note)), [4, 4]);
+    assert_eq!(net.0.lamports(&BOB), had + 10);
 }
