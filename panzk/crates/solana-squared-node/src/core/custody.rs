@@ -10,16 +10,18 @@ use dsig_solana_wire::bridge_vault::SettleStatementV3;
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::step::approval::Approval;
 use panzk_zkvm::solana_squared::step::closed::custody::{Custody, custody_book};
-use panzk_zkvm::solana_squared::step::closed::{Closed, Opening, custody_room::{self, ROOM, Room}};
+use panzk_zkvm::solana_squared::step::closed::{Opening, custody_room::{self, ROOM, Room}};
 use panzk_zkvm::solana_squared::step::last_wire::{LastOpening, LastWireProof};
-use panzk_zkvm::solana_squared::step::step_book;
+use panzk_zkvm::solana_squared::step::{Batch, step_book};
+use panzk_zkvm::solana_squared::step::span::Span;
+use panzk_zkvm::solana_squared::step::closed::Closed;
 
 use super::{Common, NetworkManifest, ProverJob, ProverOutput, why};
 use crate::book::Assembled;
 use crate::l1::L1DepositWire;
 use crate::l1::clean::Frame;
 use crate::l1::last_proof::LastProver;
-use crate::quorum_seat::{Settlement, settlement};
+use crate::quorum_seat::{Part, Settlement, joined, settlement};
 
 type Address = [u8; 32];
 
@@ -100,21 +102,41 @@ pub(super) fn check_prover(m: &NetworkManifest) -> Result<(), String> {
     prover(&dir, &dir, (p.decider, p.batch_circuit)).map(drop)
 }
 
+/// Use the ledger's own tape relocation and continuity checks.
+fn whole<'a>(mut batches: impl Iterator<Item = &'a Batch>) -> Result<Batch, String> {
+    let mut span = Span::new(batches.next().ok_or("empty custody span")?.clone());
+    for batch in batches {
+        span.push(batch.clone()).map_err(why)?;
+    }
+    Ok(span.into_whole())
+}
+
+pub(super) fn fits<'a>(batches: impl Iterator<Item = &'a Batch>) -> bool {
+    let Ok(mut batch) = whole(batches) else { return false };
+    let Ok(room) = draft_room() else { return false };
+    batch.tile_counts().is_ok_and(|used| used.fits(&room))
+}
+
 pub(super) fn job(
-    c: &Common, job_id: u64, a: &Assembled, (s, approval): (Settlement, Approval), prefix: (u64, Address),
+    c: &Common, job_id: u64, batches: &[&Assembled], (s, approval): (Settlement, Approval), prefix: (u64, Address),
 ) -> Result<ProverJob, String> {
     let l = c.l1.as_ref().ok_or("no observation of the vault")?;
+    let a = *batches.first().ok_or("empty custody span")?;
     let seq = a.header.seq;
     let quorum = c.quorum_at(seq)?.ok_or("no committee of the custody vault")?;
-    // Reuse the seats' statement, including their original reference slot, data commitment and one-time number.
+    let shares = c.manifest.vault_shares();
+    let parts = batches.iter().map(|batch| {
+        let single = settlement(&quorum, &shares, &c.env.inst, batch, l)?.ok_or("already settled")?;
+        Part::of(single, batch)
+    }).collect::<Result<Vec<_>, String>>()?;
     if l.seq != seq || l.inbox != a.inbox || l.state[..] != a.header.prev_state || l.frozen
-        || settlement(&quorum, &c.manifest.vault_shares(), &c.env.inst, a, l)? != Some(s) || s.nonce != approval.nonce
+        || joined(&shares, &c.env.inst, &parts)? != s || s.nonce != approval.nonce
     {
-        return Err("the approval is not for this vault prefix and batch".into());
+        return Err("the approval is not for this vault prefix and span".into());
     }
     approval.check(&s.statement.proved_committee_root, &s.word)?;
-    let rotation = a.settlement_public()?.rotation;
-    let n = a.deposits.len();
+    let rotation = batches.last().unwrap().settlement_public()?.rotation;
+    let n = batches.iter().map(|b| b.deposits.len()).sum::<usize>();
     if n != 0 && prefix.0 != a.inbox {
         return Err("the preceding custody inbox chain is unavailable".into());
     }
@@ -122,15 +144,20 @@ pub(super) fn job(
     let records = entries.iter().map(L1DepositWire::custody_record).collect::<Result<_, _>>()?;
     let names = Opening::of(&c.env.of).ok_or("the ledger does not open as a custody instance")?;
     // Closed::new rejects every unshown claim. No caller-supplied substitute for the batch's real tape.
-    let closed = Closed::new(a.batch.clone(), names, &[])?;
+    let closed = Closed::new(whole(batches.iter().map(|b| &b.batch))?, names, &[])?;
     let custody = Custody::new(closed, a.header.instance, records, prefix.1, s.statement.l1_ref_slot)?
         .approved(s.statement.next_committee_or_enc_update, s.data, approval)?;
     if custody.statement() != s.statement {
         return Err("the custody inputs differ from the signed settlement".into());
     }
+    // The full room includes the entry and exit walks and signature
+    // checks. A fitting step prefix alone cannot guarantee this.
+    if batches.len() > 1 && !SemTileCounts::of(&custody.run().map_err(why)?).fits(counts()?) {
+        return Err("custody span exceeds the installed room".into());
+    }
     let p = c.manifest.proof_programs().ok_or("no custody verifier")?;
     Ok(ProverJob::Custody {
-        job_id, seq, circuit: p.batch_circuit, verifier: p.decider, local_verifiers: Vec::new(), rotation,
+        job_id, seq: c.custody_batch, circuit: p.batch_circuit, verifier: p.decider, local_verifiers: Vec::new(), rotation,
         statement: s.statement.to_bytes().to_vec(), arena: custody.arena(),
     })
 }
@@ -155,9 +182,9 @@ pub(super) fn current(c: &Common, frame: &Frame, verifier: Address, circuit: Add
         l.pending_deposits.iter().find(|d| d.index.checked_add(1) == Some(s.consumed_to)).ok_or("the prover lacks the signed inbox prefix")?.chain
     };
     if tip != s.consumed_inbox_chain || !c.manifest.execution.custody_room() || !p.batch_keys().any(|pair| pair == (verifier, circuit))
-        || l.frozen || frame.batch != l.seq || s.instance_id != c.env.instance || l.state.get(..32) != Some(s.pre_root.as_slice())
+        || l.frozen || frame.batch != c.custody_batch || s.instance_id != c.env.instance || l.state.get(..32) != Some(s.pre_root.as_slice())
         || !(l.last_ref..=l.slot).contains(&s.l1_ref_slot) || !(l.inbox..=l.deposits_total_count).contains(&s.consumed_to)
-        || c.quorum_at(frame.batch)?.is_none_or(|q| q.root() != s.proved_committee_root)
+        || c.quorum_at(l.seq)?.is_none_or(|q| q.root() != s.proved_committee_root)
     {
         return Err("the prover sees another custody vault, committee or batch".into());
     }

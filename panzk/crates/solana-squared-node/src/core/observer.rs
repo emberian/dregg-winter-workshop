@@ -109,8 +109,8 @@ impl Worker {
         // A custody prover can resume its own verifier upload, but the public strip alone has no committee approval.
         #[cfg(feature = "last-proof")]
         if c.manifest.execution.custody_room() {
-            self.proved.take_if(|(seq, _)| *seq < l1.seq);
-            if let Some((_, action)) = self.proved.as_ref().filter(|(seq, _)| *seq == l1.seq && !l1.frozen)
+            self.proved.take_if(|(seq, _)| *seq < c.custody_batch);
+            if let Some((_, action)) = self.proved.as_ref().filter(|(seq, _)| *seq == c.custody_batch && !l1.frozen)
                 && self.rescue.is_none_or(|(_, t)| c.now_ms.saturating_sub(t) >= 4 * c.retry_ms())
             {
                 let L1Action::SettleExternal { frame, pair: Some((program, name)), .. } = action else { return Err("expected a custody receipt".into()) };

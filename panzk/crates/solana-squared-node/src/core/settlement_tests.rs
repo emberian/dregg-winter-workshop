@@ -396,6 +396,86 @@ mod custody {
         (b, job, frame)
     }
 
+    /// No level-zero approval can be completed. Members still have both
+    /// certified bodies and sign the combined word in response to the poll.
+    #[test]
+    fn the_sequencer_gathers_two_batches_and_advances_one_vault_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let circuit = handover_circuit([0; 32]);
+        let name = circuit.key_id(|b| Sha256::digest(b).into());
+        let mut made = network(dir.path(), 8, format!("custody:{}", hex::encode(name)));
+        let p = made.manifest.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit) = (name, [0xe3; 32]);
+        let verifier = crate::vault_program::decider_of(None).unwrap().expect("emit solift/decider");
+        let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
+        let mut b = Bus {
+            made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![],
+            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None,
+        };
+        let maker = PeerId::Sequencer;
+        (0..3).map(PeerId::Committee).chain([maker, PeerId::Prover(0)]).for_each(|p| b.up(p));
+        for seq in 0..2 {
+            b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000 + seq, None, &[], None).unwrap();
+            b.until("two certified headers", |b| b.certified.contains(&seq));
+            assert!(b.approval(seq).is_none());
+            b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
+        }
+        b.until("a joint approval at the prover", |b| !b.custody.is_empty());
+        assert_eq!(b.custody.len(), 1);
+        for i in 0..3 {
+            assert!(b.spans.iter().any(|(key, _)| *key == (i, 1, 1)));
+        }
+        let job = b.custody.pop().unwrap();
+        let frame = crate::core::custody::frame(&job).unwrap();
+        let ProverJob::Custody { arena, .. } = job else { unreachable!() };
+        Custody::run_input(&frame.statement, arena).unwrap();
+        let head = b.l1.head().unwrap();
+        let s = frame.statement;
+        assert_eq!((frame.batch, s.pre_root, s.consumed_to, s.consumed_inbox_chain), (0, head.state, 2, head.tip));
+        assert_eq!(s.post_root[..], b.nodes[&maker].common.header_at(1).unwrap().post_state[..32]);
+        // Exercise the receipt path with the handover test circuit. The
+        // independent execution above checked the real signed custody book.
+        let mut witness = [Ext3::ZERO; 32];
+        witness[0] = Ext3::ONE;
+        let proof = b.l1.prove_decider_settlement(&frame, &circuit, &witness).unwrap();
+        let at = b.l1.verify_external(&proof, VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
+        b.l1.settle_receipt(at, &frame).unwrap();
+        assert_eq!(b.l1.head().unwrap().batch, 1);
+        b.until("the next header number after a span", |b| b.nodes[&maker].common.l1.as_ref().is_some_and(|l| l.seq == 2));
+        assert_eq!(b.nodes[&maker].common.custody_batch, 1);
+        // Restart both sides of the assignment. The next single header
+        // is number two, while the next outbox is number one.
+        b.loses = None;
+        for who in [maker, PeerId::Prover(0)] {
+            b.nodes.remove(&who);
+            b.up(who);
+        }
+        b.l1.enqueue(Kind::Deposit, [0x72; 32], 1_500_002, None, &[], None).unwrap();
+        b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
+        b.until("a single approval after the span", |b| !b.custody.is_empty());
+        let job = b.custody.pop().unwrap();
+        let next = crate::core::custody::frame(&job).unwrap();
+        assert_eq!((next.batch, next.statement.pre_root, next.statement.consumed_to), (1, s.post_root, 3));
+        assert_eq!(next.statement.post_root[..], b.nodes[&maker].common.header_at(2).unwrap().post_state[..32]);
+        let ProverJob::Custody { arena, .. } = job else { unreachable!() };
+        Custody::run_input(&next.statement, arena).unwrap();
+        {
+            let mut seen = b.l1.observe_vault().unwrap();
+            let c = &mut b.nodes.get_mut(&maker).unwrap().common;
+            let (shelf, previous, old) = (c.shelf.take(), c.views.remove(&1), c.l1.take());
+            c.stands(&mut seen).unwrap();
+            assert_eq!((seen.seq, seen.trail), (2, c.header_at(2).unwrap().trail));
+            (c.shelf, c.l1) = (shelf, old);
+            if let Some(v) = previous { c.views.insert(1, v); }
+        }
+        witness[0] = Ext3::ZERO; // The handover fixture takes zero on the third inbox prefix.
+        let proof = b.l1.prove_decider_settlement(&next, &circuit, &witness).unwrap();
+        let at = b.l1.verify_external(&proof, VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
+        b.l1.settle_receipt(at, &next).unwrap();
+        b.until("the next logical head", |b| b.nodes[&maker].common.l1.as_ref().is_some_and(|l| l.seq == 3));
+        assert_eq!(b.nodes[&maker].common.custody_batch, 2);
+    }
+
     #[test]
     fn only_the_signed_batch_reaches_the_custody_book() {
         let dir = tempfile::tempdir().unwrap();

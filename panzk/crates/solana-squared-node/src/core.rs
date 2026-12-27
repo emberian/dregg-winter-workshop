@@ -30,6 +30,8 @@ mod bodies;
 mod committee;
 #[cfg(feature = "last-proof")]
 mod custody;
+#[cfg(feature = "last-proof")]
+mod joint;
 pub(crate) mod rounds;
 mod finals;
 mod observer;
@@ -674,6 +676,8 @@ struct Common {
     // its weights. Roster and QAx replacement explicitly drop the entry.
     sealers: Mutex<Option<(Option<(u64, u64)>, Arc<Sealers>)>>,
     genesis: Arc<DeskState>,
+    // The v3 outbox counter advances once per settlement, even for a span.
+    custody_batch: u64,
     l1: Option<L1VaultSnapshot>,
     l1_slot: u64,
     audits: Option<crate::liveness::Audits>,
@@ -1481,9 +1485,33 @@ impl Common {
     fn stands(&self, l1: &mut L1VaultSnapshot) -> Result<(), String> {
         let (Some(_), Some(t)) = (&self.env.seated, &self.terms) else { return Ok(()) };
         let (last, on_l1) = (*t.last(), l1.roster.to_handoff()?);
-        let header = l1.seq.checked_sub(1).and_then(|s| self.header_at(s)).filter(|h| h.post_state[..] == l1.state[..]);
+        // Resolve the vault state to the last certified header. Repeated
+        // observations normally hit the previous logical cursor immediately.
+        let matches = |s| self.header_at(s).filter(|h| h.post_state[..] == l1.state[..] && h.inbox == l1.inbox);
+        let header = l1.seq.checked_sub(1).and_then(|lower| {
+            let previous = self.l1.as_ref().and_then(|l| l.seq.checked_sub(1)).filter(|s| *s >= lower);
+            previous.and_then(matches).or_else(|| matches(lower)).or_else(|| {
+                self.views.range(lower..).rev().find_map(|(&seq, _)| matches(seq))
+            }).or_else(|| {
+                self.shelf.as_ref()?.numbers().into_iter().rev().filter(|&s| s >= lower).find_map(matches)
+            })
+        });
         if let Some(h) = &header {
+            l1.seq = h.seq + 1;
             l1.trail = h.leaves(&HostKeccak256);
+        } else if l1.seq > 0 {
+            // A snapshot can retain the input to the next header after the
+            // preceding header has left both the shelf and the live views.
+            if let Some((_, before)) = self.before.range(l1.seq..).find(|(_, b)|
+                b.ledger.inbox == l1.inbox && b.ledger.commitment()[..] == l1.state[..])
+            {
+                l1.seq = before.seq;
+                l1.trail = before.trail;
+            } else if let Some(old) = self.l1.as_ref().filter(|old|
+                self.custody_batch == l1.seq && old.state == l1.state && old.inbox == l1.inbox)
+            {
+                (l1.seq, l1.trail) = (old.seq, old.trail);
+            }
         }
         // The client gives the vault's committee as it is there, but for the first one, which it knows. One that the state does not say is another network's, and who sees that goes by it.
         let (e, seated) = (on_l1.epoch, self.env.seated.as_ref().is_some_and(|s| on_l1.epoch > 0 && self.newest().seq.max(self.seats.0) + 1 >= s.shares.start(on_l1.epoch)));
@@ -2323,6 +2351,7 @@ impl NodeCore {
             round_keys: rounds::load(manifest)?,
             sealers: Mutex::default(),
             genesis: Arc::new(genesis),
+            custody_batch: 0,
             l1: None,
             l1_slot: 0,
             audits: if cfg.role == RoleKind::Sequencer { crate::liveness::Audits::of(manifest)? } else { None },
@@ -2494,6 +2523,7 @@ impl NodeCore {
             NodeIn::L1Observed(mut l1) => {
                 // No header is signed before L1 was seen, so none is for a vault that is another ledger's.
                 crate::l1::is_opened_for(&c.execution, &l1)?;
+                let custody_batch = l1.seq;
                 c.stands(&mut l1)?;
                 c.l1_slot = c.l1_slot.max(l1.slot);
                 // An observation that another one overtook says nothing new.
@@ -2509,6 +2539,7 @@ impl NodeCore {
                     && c.manifest.custody.as_ref().is_some_and(|p| l1.slot.saturating_sub(l1.last_inbox_progress_slot) > p.force_window)
                     && !l1.frozen && l1.inbox < l1.deposits_total_count
                     && c.l1.as_ref().is_none_or(|old| old.slot != l1.slot);
+                c.custody_batch = custody_batch;
                 c.l1 = Some(l1);
                 let ask = |root| [send(c.maker(c.now_ms / c.retry_ms()), WireMsg::FetchStakes { root }), to_all(BroadcastTarget::AllCommittee, WireMsg::FetchStakes { root })];
                 let mut out: Effects = lacks.into_iter().flat_map(ask).collect();

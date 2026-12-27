@@ -926,6 +926,10 @@ pub(super) struct Sequencer {
     /// The chain of the vault inbox through the last settled prefix. This differs from the ledger's deposit chain.
     #[cfg(feature = "last-proof")]
     custody_prefix: (u64, [u8; 32]),
+    #[cfg(feature = "last-proof")]
+    joint: Option<super::joint::Joint>,
+    #[cfg(feature = "last-proof")]
+    span_limit: Option<(u64, u64)>,
     idle: idle::Idle,
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
@@ -1225,6 +1229,10 @@ impl Sequencer {
             idle: idle::Idle::new(place),
             #[cfg(feature = "last-proof")]
             custody_prefix: (0, [0; 32]),
+            #[cfg(feature = "last-proof")]
+            joint: None,
+            #[cfg(feature = "last-proof")]
+            span_limit: None,
             roots: (matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }) && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
@@ -4115,6 +4123,52 @@ impl Sequencer {
         }
     }
 
+    /// Select once per vault prefix, after the previous proof lands. Keep
+    /// an assigned job stable while newer batches arrive behind it.
+    #[cfg(feature = "last-proof")]
+    fn gather(&mut self, c: &Common) -> Result<Effects, String> {
+        use super::joint::Joint;
+        let Some(l) = c.l1.as_ref().filter(|l| !l.frozen && c.manifest.execution.custody_room()) else { return Ok(vec![]) };
+        let first = l.seq;
+        self.joint.take_if(|j| j.first != first);
+        self.span_limit.take_if(|(n, _)| *n != first);
+        if self.lent.contains_key(&Task::Alone(first)) || !self.behind.contains_key(&first) {
+            return Ok(vec![]);
+        }
+        let Some(quorum) = c.quorum_at(first)? else { return Ok(vec![]) };
+        let retry = c.retry_ms().max(1);
+        if let Some(j) = self.joint.take_if(|j| j.is_late(&quorum, c.now_ms, 4 * retry)) {
+            self.span_limit = Some((first, j.level - 1));
+        }
+        if self.joint.is_none() {
+            let shares = c.manifest.vault_shares();
+            let limit = self.span_limit.map_or(quorum_seat::MOST_LEVEL, |(_, max)| max);
+            if limit == 0 { return Ok(vec![]) }
+            let mut parts = vec![];
+            for (&n, q) in self.behind.range(first..).take(1 << limit) {
+                let Some(s) = q.settles else { break };
+                if n != first + parts.len() as u64 || q.cert.is_none() || !q.a.batch.claims().is_empty()
+                    || q.until_ms.is_some_and(|at| at > c.now_ms) { break }
+                parts.push(quorum_seat::Part::of(s, &q.a)?);
+            }
+            let max = quorum_seat::longest(&shares, first, first + parts.len() as u64).unwrap_or(0);
+            for level in (1..=max).rev() {
+                let Ok(j) = Joint::new(&shares, &c.env.inst, &parts[..1 << level], c.now_ms) else { continue };
+                // Use the installed room and the exact relocated advice,
+                // including every action and both crossing lists.
+                let batches = self.behind.range(first..=j.last).map(|(_, q)| &q.a.batch);
+                if super::custody::fits(batches) {
+                    self.joint = Some(j);
+                    break;
+                }
+            }
+        }
+        let Some(j) = self.joint.as_mut() else { return Ok(vec![]) };
+        if j.approval(&quorum).is_some() { return Ok(vec![]) }
+        Ok(j.asks(quorum.members.len() as u32, c.now_ms, retry).into_iter()
+            .map(|(member, msg)| send(PeerId::Committee(member), msg)).collect())
+    }
+
     /// What is to be proved, the first of it first: the committee signs nothing before its proof, so those come before what is for L1.
     fn tasks(&mut self, c: &Common) -> Result<Vec<Task>, String> {
         let (now, at) = (c.now_ms, self.at_l1(c));
@@ -4124,9 +4178,14 @@ impl Sequencer {
         if c.manifest.execution.custody_room() {
             if let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen)
                 && self.behind.get(&l1.seq).is_some_and(|q| mine(q) && q.cert.is_some())
-                && self.approval(c, l1.seq).is_some()
             {
-                all.insert(0, Task::Alone(l1.seq));
+                if let Some(j) = &self.joint {
+                    if c.quorum_at(j.first)?.is_some_and(|q| j.approval(&q).is_some()) {
+                        all.insert(0, Task::Span { first: j.first, last: j.last });
+                    }
+                } else if self.approval(c, l1.seq).is_some() {
+                    all.insert(0, Task::Alone(l1.seq));
+                }
             }
             return Ok(all);
         }
@@ -4198,6 +4257,8 @@ impl Sequencer {
         if !is_stranger(id) {
             self.provers.insert(id, now);
         }
+        #[cfg(feature = "last-proof")]
+        let asks = self.gather(c)?;
         let tasks = self.tasks(c)?;
         let lease = self.leases(c);
         if !self.lent.is_empty() {
@@ -4219,7 +4280,7 @@ impl Sequencer {
             let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b));
             let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);
             let may: Vec<Task> = tasks.iter().filter(wanted)
-                .filter(|t| !(is_stranger(id) && c.manifest.execution.custody_room() && matches!(t, Task::Alone(_))))
+                .filter(|t| !(is_stranger(id) && c.manifest.execution.custody_room() && matches!(t, Task::Alone(_) | Task::Span { .. })))
                 .copied().collect();
             let had = may.iter().find(|t| lent(t).has(id));
             let next = || {
@@ -4238,6 +4299,8 @@ impl Sequencer {
         };
         self.wanted = tasks;
         let mut out: Effects = self.roots.as_mut().and_then(|r| r.missed.take()).map(|m| alert("root_not_made", format!("nobody made the one proof of the batches {} to {} in {} s: they settle one by one", m.first, m.last, m.lost_ms / 1_000))).into_iter().collect();
+        #[cfg(feature = "last-proof")]
+        out.extend(asks);
         let Some(t) = t else {
             out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
             return Ok(out);
@@ -4247,7 +4310,25 @@ impl Sequencer {
             Task::Alone(seq) if c.manifest.execution.custody_room() => {
                 let q = self.behind.get(&seq).ok_or("no custody batch")?;
                 let signed = self.approval(c, seq).ok_or("no committee approval")?;
-                Some(super::custody::job(c, q.job.id() ^ 1, &q.a, signed, self.custody_prefix)?)
+                Some(super::custody::job(c, q.job.id() ^ 1, &[&q.a], signed, self.custody_prefix)?)
+            }
+            #[cfg(feature = "last-proof")]
+            Task::Span { first, last } if c.manifest.execution.custody_room() => {
+                let j = self.joint.as_ref().ok_or("no custody span")?;
+                let quorum = c.quorum_at(first)?.ok_or("no custody committee")?;
+                let approval = j.approval(&quorum).ok_or("no span approval")?;
+                let batches: Vec<_> = self.behind.range(first..=last).map(|(_, q)| &q.a).collect();
+                let job_id = self.behind[&first].job.id() ^ 1;
+                match super::custody::job(c, job_id, &batches, (j.settles, approval), self.custody_prefix) {
+                    Ok(job) => Some(job),
+                    Err(e) => {
+                        self.span_limit = Some((first, j.level - 1));
+                        self.joint = None;
+                        out.push(alert("custody_span", e));
+                        out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
+                        return Ok(out);
+                    }
+                }
             }
             _ => self.job_of(c, &t),
         };
@@ -4839,6 +4920,14 @@ impl Sequencer {
                 let mut out = self.on_signature(c, from, member, seq, [&signature_hex, &after_signature_hex])?;
                 out.extend(word.err().map(|e| alert("settlement_signature", e)));
                 Ok(out)
+            }
+            #[cfg(feature = "last-proof")]
+            WireMsg::SpanSigned { member, last, level, signature_hex } if from == PeerId::Committee(member) => {
+                let Some(j) = self.joint.as_mut().filter(|j| (j.last, j.level) == (last, level)) else { return Ok(vec![]) };
+                let quorum = c.quorum_at(j.first)?.ok_or("no committee of this span")?;
+                let sig = unhex("span signature", &signature_hex)?;
+                j.hears(&quorum, member, last, level, &sig)?;
+                Ok(vec![])
             }
             WireMsg::PollProverJob { prover_id, within } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, within),
             WireMsg::AtProverJob { prover_id } if from == PeerId::Prover(prover_id) => {
