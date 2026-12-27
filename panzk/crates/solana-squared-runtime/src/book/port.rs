@@ -14,7 +14,6 @@
 //! The proof has no secret in it. Whoever has the turn and its signatures can make it ([`SignedTurn::prove`]), and what it makes
 //! cannot be for another turn than the devices signed.
 
-use panzk_zkvm::solana_squared::step::closing;
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::wallet_authority_account::{Action, Policy, SHAPE, State, Turn};
 use panzk_zkvm::verifier_machine::Descriptor;
@@ -33,8 +32,7 @@ pub(super) fn exits(debit: u64, fee: u64, payee: Option<&Root>) -> Result<Vec<Cr
 
 /// The descriptor of the port's proofs, which an account's key names.
 pub fn shape() -> Result<Descriptor, String> {
-    let rooms = crate::core::rooms_dir();
-    closing::descriptor(&rooms.parent().ok_or("no directory of the programs")?.join("verifier"), SHAPE)
+    crate::core::installed(SHAPE)
 }
 
 /// `POST /custody/port`: a turn with its proof. An address or a digest is 32 bytes in hex.

@@ -101,7 +101,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, WORD_SHAPE};
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
-        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE,
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY,
     ])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
@@ -112,6 +112,8 @@ pub fn files() -> Vec<std::path::PathBuf> {
 pub fn beside(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     super::sbpf_closing::JOINED.iter().map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).filter(|f| dir.join(f).exists()).collect()
 }
+/// `wallet_authority_account::SHAPE`, of a crate above this one.
+const WALLET_AUTHORITY: &str = "wallet-authority";
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 
 /// The directories of the first four descriptors, beside those of the rooms.

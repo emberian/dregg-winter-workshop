@@ -10,7 +10,7 @@ publish.workspace = true
 # and those statements (`book::STATEMENTS`) that it is not compiled from.
 # `scripts/emit-all --run solana-squared-node` does these and those that it is compiled from.
 [package.metadata.artifacts]
-run = ["panzk/verifier-orders", "panzk/verifier-lob-personal", "panzk/verifier-hiding", "panzk/verifier-credential-door", "panzk/solana-squared-l1", "panzk/solana-squared-venues-key", "panzk/solana-squared-root-key", "panzk/zklean-agile", "solift/stake", "solift/vault-trampoline", "solift/last-proof", "solift/last-proof-custody", "solift/decider", "solift/wired-decider"]
+run = ["panzk/verifier-orders", "panzk/verifier-lob-personal", "panzk/verifier-wallet-authority", "panzk/verifier-hiding", "panzk/verifier-credential-door", "panzk/solana-squared-l1", "panzk/solana-squared-venues-key", "panzk/solana-squared-root-key", "panzk/zklean-agile", "solift/stake", "solift/vault-trampoline", "solift/last-proof", "solift/last-proof-custody", "solift/decider", "solift/wired-decider"]
 
 [lib]
 name = "solana_squared_node"
