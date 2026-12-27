@@ -351,6 +351,8 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | Premise | What is missing |
 |---|---|
 | `Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling` | of the shipped claim coupling at the coins of an opening; shippedCoupling_of_eliminate takes the lifted kernel columns and their five pivots as premises, and the prover computes no rank of the coupling |
+| `PanZk.Zkvm.BlindSequencing.Recombines` | Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure. |
+| `PanZk.Zkvm.SlotEncryption.Recovers` | Wraps.Block.recovers requires Shipped and ShortCoins for every tape and seat. Show that the deployed sampler meets these bounds or restrict recovery to good draws and bound the probability of failure. |
 | `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
 | `SolanaLift.Ran.Course.Careful` | of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written |
 | `SolanaLift.Ran.Distinct` | from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that |
