@@ -29,6 +29,7 @@ use solana_squared_node::core::{Block, BroadcastTarget, NodeCore, NodeEffect, No
 use solana_squared_node::l1::{InMemoryLiteSvmL1, L1Action, L1Adapter, L1VaultSnapshot, table_of};
 use solana_squared_node::net::{MAX_PEER_BODY, PeerEnvelope};
 use panzk_zkvm::solana_squared::slot_encrypt::{Release, VoidProof};
+use solana_squared_node::purse::PurseToml;
 use solana_squared_node::slots::{Asks, Given, Payer, SlotSender, decode_part, encode_part, encode_slot_keys, slot_fees};
 use solana_squared_node::wire::{BinWriter, MempoolAction, PeerId, ProverOutput, RpcRequest, RpcResponse, WireMsg, WsEvent, decode_blind_batch, write_sealed_order};
 
@@ -187,6 +188,8 @@ struct Sim {
     /// Who does not follow the protocol, and how, beside the three above.
     wrong: BTreeMap<PeerId, scenario::Wrong>,
     hands: BTreeMap<PeerId, scenario::Hands>,
+    /// What every producer that comes up settles for nothing.
+    purse: Option<PurseToml>,
     /// Who signed two blocks of a slot or two statements of a number when nothing was lost, so that whoever watches has both.
     signed_two: BTreeSet<[u8; 32]>,
 }
@@ -250,7 +253,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
+            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), purse: None,
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -269,6 +272,9 @@ impl Sim {
             _ => &self.made.light_client,
         };
         let mut cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
+        if matches!(p, PeerId::Producer(_)) {
+            cfg.purse = self.purse;
+        }
         // A producer takes the keys of the faucet and of the house from beside its own, and the key files of all are made in one directory. Here as on hosts of their own, the first alone has those two.
         if let (PeerId::Producer(1..), Some(own)) = (p, &mut cfg.secret_key_file) {
             let host = self.dir.path().join(format!("{p:?}.keys"));

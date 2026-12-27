@@ -25,7 +25,7 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
 
     let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
     t.batch(&begins, vec![], &[]);
-    let mut who: Vec<Trader> = (0..8).map(Trader::new).collect();
+    let mut who: Vec<Trader> = (0..10).map(Trader::new).collect();
     let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
     assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
 
@@ -54,6 +54,17 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     // A sum of more than there is room for clears at nobody's: a maker that opened one all the same gets no other to sign it.
     allow(&mut t, KEPT_FOR_EXITS + none + 2 * each);
     assert!(again(&mut t.member, &before, &a.script, &a.header).map_or(true, |s| s.made != a.after.made));
+
+    // Renewals have filled what they may, and there is room for four orders: those that wait and two more are paid, and another renewal is not taken.
+    let ((none, _), (_, then)) = (sizes(&t), later(&t));
+    allow(&mut t, KEPT_FOR_EXITS + SPARE_CLAIMS + none + 4 * then);
+    let until = t.state.tip.slot + 3;
+    let mut acts: Vec<_> = [(false, buys, 75), (true, sells, 50)].into_iter().zip(&mut who[8..]).map(|((sell, n, tick), w)| w.offer(&t, sell, n, tick, until).0).collect();
+    let note = who[6].notes(&t, NATIVE)[0];
+    acts.push(who[6].renew(&t, &note));
+    let a = t.batch(&[], acts, &[]);
+    assert!(paid(&a.results[0]) && paid(&a.results[1]), "{:?}", a.results);
+    assert!(a.results[2].as_ref().unwrap_err().starts_with(LANE_FULL));
 
     // Others have filled what trades may take. An order and a renewal are told so and for how long, and an exit goes on.
     let (none, each) = sizes(&t);
