@@ -284,3 +284,7 @@ fn the_device_setting_reaches_the_prover_and_its_key_is_kept() {
         assert!(!prover(dir, dir, ([0x42; 32], name), false).unwrap().uses_gpu(), "and the CPU's again for a job that asks for it");
     }
 }
+
+#[cfg(test)]
+#[path = "custody_guards_tests.rs"]
+mod guards_tests;
