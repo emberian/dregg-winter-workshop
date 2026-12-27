@@ -6843,7 +6843,8 @@ mod tests {
         use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
         let dir = tempfile::tempdir().unwrap();
         let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
-        let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, custody: true, execution, ..KeygenOptions::new(dir.path().join("net")) };
+        // Keep the whole upload in the first custody epoch, even when it takes several batches.
+        let options = KeygenOptions { max_rounds: 1, ticket_bits: 0, pool: false, custody: true, execution, ..KeygenOptions::new(dir.path().join("net")) };
         let mut made = generate_cluster_configs(&options).unwrap();
         // The vault asks for two circuits with two names. No batch is settled here, so the names are of none.
         let p = made.manifest.custody.as_mut().unwrap();
