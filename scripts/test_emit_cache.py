@@ -354,6 +354,17 @@ mod tests {
         self.assertTrue(approved("panzk/verifier", "panzk/lean", target, args, "panzk/recorded-shapes"))
         self.assertFalse(approved("panzk/verifier", "panzk/lean", target.replace("small", "../other"), args, "panzk/recorded-shapes"))
 
+    def test_sbf_uses_its_own_compiler_without_changing_other_jobs(self):
+        self.write("bin/cargo-build-sbf", '#!/bin/sh\nprintf %s "$CARGO_BUILD_RUSTC" > "$1"\n').chmod(0o755)
+        self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
+        self.env["CARGO_BUILD_RUSTC"] = "/desk/host/rustc"
+        self.write("scripts/artifacts.tsv",
+                   "sample/sbf\tcmd\t.\tcargo-build-sbf\t@OUT@/sbf\tsbf\t1\t-\n"
+                   'sample/host\tcmd\t.\tprintf %s "$CARGO_BUILD_RUSTC" >\t@OUT@/host\thost\t1\t-\n')
+        self.call("sample")
+        self.assertEqual((self.root / "sbf").read_text(), "rustc")
+        self.assertEqual((self.root / "host").read_text(), "/desk/host/rustc")
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:

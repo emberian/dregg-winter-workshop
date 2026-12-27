@@ -594,6 +594,10 @@ def execute(job, out, log, deps):
     if job["kind"] == "lean":
         binary = ROOT / job["dir"] / ".lake/build/bin" / job["target"]
         cmd = f"lake env {shlex.quote(str(binary))} {job['args']}"
+    elif job["target"] == "cargo-build-sbf":
+        # The desk pins [build].rustc above the workspace. Let the Solana
+        # toolchain choose its rustc for this child, including on a cold miss.
+        cmd = "CARGO_BUILD_RUSTC=rustc " + cmd
     cmd = cmd.replace("@SRC@", str(ROOT)).replace("@OUT@", str(out))
     wrap = shlex.split(os.getenv("EMIT_WRAP", "").replace("{cap}", str(job["cap"])))
     with log.open("w") as f:
