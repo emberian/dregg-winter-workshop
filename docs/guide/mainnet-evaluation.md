@@ -2,7 +2,7 @@
 
 Whether Solana² is fit to hold value that people cannot afford to lose. **As of 26 December 2026 it is not**, and `bootstrap` refuses mainnet. This page says what is known, how it is known, and what is missing.
 
-Nobody outside has audited any of it. Every review named here was by the people and programs that build it.
+Nobody outside has audited any of it. Every review named here was by the people and programs that build it. An auditor begins with [the packet](../audit/README.md): scope, threats, what is trusted, formats, how to build it all, and where we would look first.
 
 ## The gates before value
 
@@ -58,7 +58,7 @@ Reviews inside the project on 26 December 2026. "Tested" means that a test fails
 | A quorum is dishonest | It cannot settle a false batch where proofs settle. It can stop, delay, and keep data back. [Keep the data yourself](following.md) |
 | A withdrawal of an account under a key is left out | Nothing forces it while batches settle |
 | The operator is gone | The wind-out, after days. Orders, pools, contracts and agents do not leave a frozen vault |
-| Private orders are read | By whoever settles them: the sequencer, or every producer, is given their terms. By as many shares of the flow key as open a sum, for the network's life |
+| Private orders are read | By whoever settles them: where the vault checks proofs itself, every producer is given their terms. By as many shares of the flow key as open a sum, for the network's life |
 | A producer's key is stolen | The whole stake. It counts as dishonest from the first slot on |
 | The proof system or its parameters | An audit. The proofs that settle on Devnet target 80 bits |
 | Solana stops or changes its rules | Nothing here |
