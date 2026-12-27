@@ -653,9 +653,6 @@ const PROFILE: &str = "everyday80";
 /// The ways of settling that `keygen` makes a vault for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ExecutionArg {
-    #[value(hide = true)]
-    CommitteeFastPath,
-    StepLedgerRun,
     /// L1 checks a proof of each batch.
     L1Proof,
 }
@@ -703,8 +700,6 @@ fn program_entry(s: &str) -> Result<ProgramEntry, String> {
 impl From<ExecutionArg> for L1ExecutionKind {
     fn from(a: ExecutionArg) -> Self {
         match a {
-            ExecutionArg::CommitteeFastPath => L1ExecutionKind::CommitteeFastPath,
-            ExecutionArg::StepLedgerRun => L1ExecutionKind::StepLedgerRun,
             ExecutionArg::L1Proof => L1ExecutionKind::in_room(ROOM),
         }
     }

@@ -240,7 +240,10 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
         let help = Cli::try_parse_from(std::iter::once("solana-squared").chain(args)).err().unwrap().to_string();
         assert!(help.contains("l1-proof") && !help.contains("committee-fast-path"), "{help}");
     }
-    assert_eq!(of(&["--execution", "step-ledger-run"]).execution, L1ExecutionKind::StepLedgerRun);
+    for mode in ["committee-fast-path", "step-ledger-run"] {
+        assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--execution", mode]).is_err());
+        assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--execution", mode]).is_err());
+    }
     assert_eq!((&plain.producers, plain.slot_orders, plain.pool, plain.slot_len, plain.max_seqs), (&new.producers, false, true, SLOT_LEN, MAX_SEQS));
     let named = of(&["--profile", "samasika"]);
     assert_eq!((named.producers.len(), named.slot_orders, named.pool, named.slot_len, &named.execution), (4, true, true, 1, &L1ExecutionKind::in_room(ROOM)));
@@ -1330,13 +1333,10 @@ fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
     let out = tmp.path().join("net");
     let args = [
         "solana-squared", "keygen", "--out-dir", out.to_str().unwrap(), "--producers", "30,25,25,20", "--seats", "5", "--slot-orders", "--ticket-bits", "12", "--tickets", "4096",
-        "--trampoline-program-id", &Pubkey::new_from_array([0x7a; 32]).to_string(), "--execution", "committee-fast-path", "--max-seqs", "1",
+        "--trampoline-program-id", &Pubkey::new_from_array([0x7a; 32]).to_string(), "--no-lattice-tibe", "--max-seqs", "1",
     ];
     run_cli(Cli::try_parse_from(args).unwrap()).unwrap();
-    // Sealing the keys of proofs takes minutes, and nothing here is of what they are.
-    let sealed = hex::encode([7; 32]);
-    let execution = L1ExecutionKind::L1ZkProof { room: format!("{ROOM}:{sealed}"), root: Some(sealed.clone()), tree: Some(sealed) };
-    let told = NetworkManifest { execution, ..NetworkManifest::load(out.join("network.toml")).unwrap() }.as_named().unwrap();
+    let told = NetworkManifest::load(out.join("network.toml")).unwrap().as_named().unwrap();
 
     fn alike(at: &str, kept: &Value, told: &Value) {
         let hex = |s: &str| s.len() >= 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
