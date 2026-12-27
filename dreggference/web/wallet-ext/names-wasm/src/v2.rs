@@ -63,6 +63,9 @@ pub(super) struct BeginInput {
 pub(super) enum Call {
     Begin(BeginInput),
     Unblind,
+    /// Consume an unblinded result with a DRGNV2J1 wallet job. Only
+    /// the signed record and public proofs leave the reader.
+    Register,
     Seal {
         slot: String,
         expiry: String,
@@ -84,14 +87,22 @@ struct Target {
     epoch: u64,
 }
 
+struct Evaluation {
+    global: Option<oblivious_naming::toprf::GlobalToken>,
+    web_tag: Option<[u8; 50]>,
+    top: [u8; 50],
+    handle: Zeroizing<String>,
+}
+
 struct Ready {
+    evaluation: Option<Evaluation>,
     target: Target,
     name_key: [u8; 50],
     key: Zeroizing<[u8; 32]>,
 }
 
 enum Step {
-    Blind(Target, ToprfPublicParams, ToprfBlindState),
+    Blind(Target, ToprfPublicParams, ToprfBlindState, Zeroizing<String>),
     Ready(Ready),
     Asked(Ready, Asked),
 }
@@ -153,7 +164,7 @@ impl Reader {
                     let random = Zeroizing::new(bytes("randomness", &Zeroizing::new(random))?);
                     let (request, blind) =
                         ToprfClient::blind_deterministic(&params, &domain, &input, token, &random).map_err(|_| BAD)?;
-                    self.step = Some(Box::new(Step::Blind(target, params, blind)));
+                    self.step = Some(Box::new(Step::Blind(target, params, blind, Zeroizing::new(String::from_utf8(input).map_err(|_| BAD)?))));
                     Ok(status("blind", request.to_bytes()))
                 } else {
                     if committee.is_some() || token.is_some() {
@@ -163,19 +174,24 @@ impl Reader {
                     if let NameLocator::ScopedSecret { salt256, .. } = &mut loc {
                         salt256.zeroize();
                     }
-                    self.step = Some(Box::new(Step::Ready(Ready { target, name_key, key })));
+                    self.step = Some(Box::new(Step::Ready(Ready { target, name_key, key, evaluation: None })));
                     Ok(status("ready", vec![]))
                 }
             }
             Call::Unblind => {
-                let Step::Blind(target, params, blind) = *self.step.take().ok_or(ORDER)? else {
+                let Step::Blind(target, params, blind, handle) = *self.step.take().ok_or(ORDER)? else {
                     return Err(ORDER.into());
                 };
                 let shares = ToprfSeatShare::read_shares(blob).ok_or(BAD)?;
                 let quorum: Vec<_> = shares.iter().map(|s| s.seat_id).collect();
                 let mut keys = ToprfClient::unblind(&params, &blind, &quorum, &shares).map_err(|_| BAD)?;
                 keys.rounded.zeroize();
-                self.step = Some(Box::new(Step::Ready(Ready { target, name_key: keys.name_key, key: keys.k_enc })));
+                let evaluation = Evaluation {
+                    global: keys.global, web_tag: keys.web_tag, top: *params.key_commit(), handle,
+                };
+                self.step = Some(Box::new(Step::Ready(Ready {
+                    target, name_key: keys.name_key, key: keys.k_enc, evaluation: Some(evaluation),
+                })));
                 Ok(status("ready", vec![]))
             }
             Call::Ask { random } => {
@@ -191,6 +207,12 @@ impl Reader {
                     None => Ok(status("absent", vec![])),
                     Some(row) => ready.open(&row, true),
                 }
+            }
+            Call::Register => {
+                let Step::Ready(ready) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
+                if ready.evaluation.is_none() { return Err(ORDER.into()); }
+                let body = blob.strip_prefix(REGISTER_JOB_TAG).ok_or(BAD)?;
+                Ok(status("signed", sign_record(body, Some(ready))?))
             }
             Call::Seal { slot, expiry, nonce } => {
                 let Step::Ready(ready) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
@@ -310,6 +332,10 @@ fn dir_hash(parts: &[&[u8]]) -> [u8; 50] {
 }
 
 pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
+    sign_record(body, None)
+}
+
+fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String> {
     let (len_bytes, rest) = body.split_first_chunk::<4>().ok_or("Malformed v2 directory job.")?;
     let meta_len = u32::from_le_bytes(*len_bytes) as usize;
     let (meta_bytes, job_bytes) = rest.split_at_checked(meta_len).ok_or("Malformed v2 directory job.")?;
@@ -339,6 +365,15 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
         let pin = oblivious_naming::principal_pin(&pk);
 
         let mode_str = meta.mode.as_deref().unwrap_or("scoped_public");
+        if let Some(ready) = &evaluated {
+            let evaluation = ready.evaluation.as_ref().ok_or(BAD)?;
+            let mode = if ready.target.mode == 2 { "global_handle" } else { "web_attested" };
+            if mode_str != mode || evaluation.handle.as_str() != job.name || ready.target.scope != job.scope
+                || meta.enc_key.is_some() || meta.name_key.is_some()
+                || meta.toprf_key_commit.as_deref() != Some(&hex::encode(evaluation.top)) {
+                return Err(BAD.into());
+            }
+        }
         let mut opening = None;
         let (mode_tag, name_key, enc_key): (u8, [u8; 50], Zeroizing<[u8; 32]>) = match mode_str {
             "scoped_public" => {
@@ -361,6 +396,10 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
                     salt256.zeroize();
                 }
                 (loc.mode_tag(), nk, ek)
+            }
+            "global_handle" | "web_attested" if evaluated.is_some() => {
+                let ready = evaluated.as_ref().ok_or(BAD)?;
+                (ready.target.mode, ready.name_key, ready.key.clone())
             }
             "global_handle" | "web_attested" => {
                 let mode_tag = if mode_str == "global_handle" { 2u8 } else { 3u8 };
@@ -451,7 +490,26 @@ pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
             wire_sig.extend_from_slice(&scope.prove(&msg));
         }
 
+        let evaluation = evaluated.as_ref().and_then(|r| r.evaluation.as_ref());
+        let lease = if let Some(token) = evaluation.and_then(|e| e.global.as_ref()).filter(|_| record_seq == 1) {
+            // Match the tagged struct field order of names::v2::Op.
+            #[derive(serde::Serialize)]
+            struct Register {
+                op: &'static str,
+                record: String,
+                signature: String,
+                attestation: String,
+            }
+            let op = Register { op: "register", record: hex::encode(&sealed), signature: hex::encode(&wire_sig),
+                attestation: hex::encode(token.authorize(&locator_msg.ok_or(BAD)?)) };
+            let mut raw = b"DRGNAM02".to_vec();
+            raw.extend(serde_json::to_vec(&op).map_err(|_| BAD)?);
+            let (id, parts) = oblivious_naming::forced::lease_upload(&raw).ok_or(BAD)?;
+            Some(json!({ "id": hex::encode(id), "parts": parts.iter().map(hex::encode).collect::<Vec<_>>() }))
+        } else { None };
         serde_json::to_vec(&json!({
+            "leaseUpload": lease,
+            "webTag": evaluation.and_then(|e| e.web_tag).map(hex::encode),
             "record": hex::encode(&sealed),
             "signature": hex::encode(&wire_sig),
             "principalPin": hex::encode(pin),

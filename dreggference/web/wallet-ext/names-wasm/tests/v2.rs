@@ -77,7 +77,7 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
         [json!({"kind":"GlobalHandle","handle":"alice"}), json!({"kind":"WebAttested","origin":"github.com","handle":"alice"})]
     {
         let mut sealed = vec![];
-        for n in 1..=4u8 {
+        for n in 1..=5u8 {
             let issuer = RateIssuer::new([99; 32]);
             let admission = RateTokenAdmission::new(7, issuer.issuer_pin());
             let token = issuer.issue(7, &[0, 1], [n; 32]).unwrap();
@@ -121,6 +121,39 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
                     let (result, _) = call(&mut d, json!("finish"), &answer).unwrap();
                     assert_eq!(result["pinned"], true);
                     assert_eq!(result["sequence"], u64::MAX.to_string());
+                } else if n == 5 {
+                    let global = locator["kind"] == "GlobalHandle";
+                    let meta = serde_json::to_vec(&json!({
+                        "mode": if global { "global_handle" } else { "web_attested" },
+                        "slot":"0", "expiry":"200", "toprfKeyCommit":hex::encode(setup.public.key_commit()),
+                    })).unwrap();
+                    let j = oblivious_naming::job::Job {
+                        secret:[3;32], random:[4;32], scope:ledger::scope(&[0;32]), guardians:[0;32],
+                        replaces:None, account:[5;32], solana:[6;32], payment:[7;1584], name:"alice".into(),
+                    };
+                    let mut job = b"DRGNV2J1".to_vec();
+                    job.extend((meta.len() as u32).to_le_bytes());
+                    job.extend(meta);
+                    job.extend(j.to_bytes());
+                    let (_, signed) = call(&mut d, json!("register"), &job).unwrap();
+                    let v: Value = serde_json::from_slice(&signed).unwrap();
+                    assert!(v["encKey"].is_null() && v["rounded"].is_null());
+                    if global {
+                        let parts = v["leaseUpload"]["parts"].as_array().unwrap();
+                        assert!(parts.len() > 1 && v["webTag"].is_null());
+                        let mut raw = vec![];
+                        for part in &parts[1..] {
+                            let b = hex::decode(part.as_str().unwrap()).unwrap();
+                            raw.extend_from_slice(&b[42..]);
+                        }
+                        let op: Value = serde_json::from_slice(raw.strip_prefix(b"DRGNAM02").unwrap()).unwrap();
+                        let field = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap().try_into().unwrap();
+                        assert!(oblivious_naming::toprf::GlobalToken::verify(setup.public.key_commit(), &field("nameKey"),
+                            &field("locatorMessage"), &hex::decode(op["attestation"].as_str().unwrap()).unwrap()));
+                    } else {
+                        assert!(v["leaseUpload"].is_null() && v["webTag"].is_string() && v["webChallenge"].is_string());
+                    }
+                    assert!(call(&mut d, json!("register"), &job).is_err());
                 } else if n == 1 {
                     sealed = seal(&mut d);
                 } else {
