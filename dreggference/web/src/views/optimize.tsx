@@ -708,9 +708,9 @@ function PaymentDesk(p: Page) {
   });
   const accounts = () => p.chain.state()?.provenContracts?.filter(eligible) ?? [];
   return <Show when={supported(p)} fallback={<p class="empty" role="status">Payment floors require a live proof network with proven treasuries. <a href="#/network/node">Check network</a></p>}>
-    <Panel title="Open an optimization bounty" side={<Badge kind="local">Lane 18</Badge>}>
+    <Panel title="Open an optimization bounty" side={<Badge kind="ok">Settled by proof</Badge>}>
       <p>Choose an exact payment. The circuit adds equal amounts in 2, 4 or 8 passes. Anyone who proves a cheaper way to make exactly those payments earns the bounty.</p>
-      <fieldset disabled={!!pending() || deploy.state().is === "busy"}>
+      <fieldset class="balance-lookup" disabled={!!pending() || deploy.state().is === "busy"}>
         <div class="columns">
           <div>
             <Field name="Lamports per unit" value={unit()} set={setUnit} numeric />
