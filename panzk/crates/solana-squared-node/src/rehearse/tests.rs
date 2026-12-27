@@ -436,6 +436,9 @@ fn alarms_are_read_where_nobody_makes_batches_too() {
     let alarm = "[sequencer] ALARM committee_double_vote: member 4 voted for two batches at 7, round 90\n";
     fs::write(dir.path().join("producer-2/log"), format!("{alarm}{alarm}batch 4 settled\n")).unwrap();
     assert_eq!(read(), alarm);
+    // `grep` has no 1 for a failure to read: here the script is given one that fails so.
+    let fails = run::alarms(&root).replace("grep -a", "grep -a --no-such-option");
+    assert!(!Command::new("bash").args(["-c", &read_whole(&fails)]).output().unwrap().status.success());
 }
 
 /// All threads of a process count together, and one that has ended says nothing.

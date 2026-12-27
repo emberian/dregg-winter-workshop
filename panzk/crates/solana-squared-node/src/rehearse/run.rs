@@ -450,9 +450,9 @@ impl Drop for OnTheWay<'_> {
     }
 }
 
-/// The alarms about members in the logs of those in `root` who make batches. A machine may have none of them, and a log no alarm.
+/// The alarms about members in the logs of those in `root` who make batches. A machine may have none of them, and a log no alarm; one that cannot be read is an error.
 pub(super) fn alarms(root: &str) -> String {
-    format!("cd '{root}'; for f in sequencer/log producer-*/log; do if [ -f \"$f\" ]; then grep -a 'ALARM committee_' \"$f\" | cut -c1-200 || true; fi; done | sort -u")
+    format!("cd '{root}'; for f in sequencer/log producer-*/log; do if [ -f \"$f\" ]; then {{ grep -a 'ALARM committee_' \"$f\" || [ $? = 1 ]; }} | cut -c1-200; fi; done | sort -u")
 }
 
 /// The members that these lines of logs name in an alarm of one of `kinds`.
