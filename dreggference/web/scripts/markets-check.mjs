@@ -228,7 +228,10 @@ const VISITS = {
   await venue("book");
   const take = panel("Trade with this book");
   if (isProof) {
-    assert.equal(await page.getByRole("region", { name: "Open your own book", exact: true }).count(), 0, "takersOnly book must not offer maker quotes");
+    // The house's book takes no offers. A book of one's own is offered where the node proves it, and only there. `stranger-proof-trade-walk.mjs` rests an offer in one.
+    const form = panel("Open your own book");
+    if ((await ask("/markets")).ownBookProofMode === "l1_proof") await form.waitFor();
+    else assert.equal(await form.count(), 0, "a maker's form where the node proves no maker's book");
     await take.getByLabel("Give", { exact: true }).fill("0.005");
     await take.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
     const receipt = page.waitForResponse(r => r.ok() && r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "order");

@@ -419,6 +419,12 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
   const hasGift = () => BigInt(p.all.gives.lamports) > 0n || BigInt(p.all.gives.tokens) > 0n;
   const [sell, setSell] = createSignal(p.offer ? !p.offer.ask : false);
   const [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5");
+  // Where proofs settle, an order to somebody's own book is signed with a price: the visitor's, or else the last price that the shown quote goes to.
+  const priced = () => p.book !== null && p.all.ownBookProofMode === "l1_proof" && p.all.books.find(b => b.address === p.book)?.house === false;
+  const worst = () => {
+    const slots = p.all.books.find(b => b.address === p.book)?.slots.filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === !sell()).map(s => BigInt(s.price)) ?? [];
+    return slots.sort((a, b) => a < b === !sell() ? -1 : a === b ? 0 : 1)[(q()?.crosses ?? 0) - 1];
+  };
   const [limit, setLimit] = createSignal(!takersOnly() && p.offer ? decimal(BigInt(p.offer.price), 9).replaceAll(",", "") : "");
   let mounted = true;
   onCleanup(() => { mounted = false; });
@@ -476,7 +482,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
     if (!l) throw new Error("No whole fill at this amount and limit.");
     // The snapshot omits the venue's accumulated fee balances. Check that it can still take this order.
     const ledger = p.session.ledger(), book = p.book, sale = sell(), quoted = q();
-    const bound = at === undefined ? undefined : venueLimit(at);
+    const bound = at !== undefined ? venueLimit(at) : priced() ? worst() : undefined;
     const venue = book === null ? { venue: "clmm" } : { venue: "book", address: book };
     const answer = await p.chain.node().marketQuote<{ pays: string }>({ ...venue, sell: sale, amount: String(n) });
     // What is sent is what was shown: the same quote on the page now, and the same from the node. A batch that came meanwhile and left both as they were changes nothing:
@@ -513,6 +519,8 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
 function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
   const book = () => p.book;
   const own = () => p.of.books.find(b => p.here !== undefined && b.makers[0] === p.here);
+  // The house's book is for takers alone where proofs settle. Books of the accounts' own are another circuit, and the node says whether it has it.
+  const posts = () => p.of.ownBookProofMode === "l1_proof" || !book().takersOnly;
   const side = (ask: boolean) => book().slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === ask).sort((a, b) => Number(BigInt(ask ? a.price : b.price) - BigInt(ask ? b.price : a.price)) || Number(a.seq) - Number(b.seq));
   const mid = () => { const a = side(true)[0], b = side(false)[0]; return a && b ? (BigInt(a.price) + BigInt(b.price)) / 2n : BigInt((a ?? b)?.price ?? priceOf(p.of.clmm.sqrtPrice)); };
   const offer = () => {
@@ -537,7 +545,7 @@ function Offers(p: { chain: Chain; session: Session; of: All; ready: boolean; he
       </Show>
     </Panel>
     <Switch>
-      <Match when={book().takersOnly}><Panel title="Taker-only book"><p class="empty">This proof-settled order book settles taker orders only and does not accept resting maker offers.</p></Panel></Match>
+      <Match when={!posts()}><Panel title="Taker-only book"><p class="empty">This proof-settled order book settles taker orders only and does not accept resting maker offers.</p></Panel></Match>
       <Match when={!p.session.me()}><Panel title="Post offers"><p class="empty"><a href="#/you">Open your wallet</a> to post offers in your own book.</p></Panel></Match>
       <Match when={!p.here}><p class="empty">Your order book address is unavailable.</p></Match>
       <Match when={own() && own()!.address !== book().address}>
@@ -563,7 +571,7 @@ function Rest(p: { session: Session; ready: boolean; own: All["books"][number] |
   return <div class="form">
     <Choice name="Side" of={[["ask", "Sell " + TOKEN], ["bid", "Buy " + TOKEN]]} value={ask() ? "ask" : "bid"} set={v => setAsk(v === "ask")} />
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL/${TOKEN}`} value={price()} set={setPrice} numeric /></div>
-    <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it.</p>}</Show>
+    <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it. If this network stops for good before then, nothing takes it out yet.</p>}</Show>
     <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Leave the offer" disabled={!holds()} busy="Waiting for the batch…" /></Show>
     <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i); return <li>
       <strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {sol(s.price)}</strong>
