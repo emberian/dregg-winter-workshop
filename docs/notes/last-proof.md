@@ -649,3 +649,33 @@ On the five-seat, four-signature custody book, `ssq-lastproof-emit` produced the
 All three still use the same size outer table. The VM already omits inactive regions when it builds the trace shape. With this opening and book, even the hashing rows alone put the smallest run above the `k = 15` target.
 
 The eight-pair LiteSVM test used 1,444–1,446 CU to settle an unrotated checked receipt and 1,658 CU with rotation. This covers the vault instruction alone. Altering the index, a sibling, the owner or the circuit caused rejection.
+
+#### One payment on the two-call plan, 2026-12-27
+
+Shrinking the room saved two uploads in this run. It gave no measurable proving advantage.
+The micro run activated 19 of 41 regions, used 4,712 arena words and ran 2,171 hash operations.
+Full used 29 regions, 21,888 words and 10,551 operations. The last verifier still had 1,590
+transcript permutations for runs and 1,044 opening-path nodes in micro, against 1,910 and
+1,131 in full. In particular, deleting unused region definitions would not eliminate this work.
+
+| One signed transaction | Micro | Full |
+| --- | ---: | ---: |
+| Key setup and room calibration (s) | 12.290 | 11.800 |
+| Proving (s) | 127.215 | 122.039 |
+| Peak process RSS (KiB) | 22,933,396 | 23,017,284 |
+| Proof with 312-byte statement (bytes) | 204,929 | 206,753 |
+| Serialized transactions (bytes) | 266,068 | 268,412 |
+| Transactions through receipt refund | 233 | 235 |
+| First verifier call (CU) | 1,134,465 | 1,140,041 |
+| Second verifier call (CU) | 1,308,744 | 1,312,552 |
+| Total through receipt refund (CU) | 3,024,347 | 3,038,771 |
+
+This is the loader transport before verifier-owned staging. The totals exclude vault settlement.
+Each room ran once in a separate process on shared dregg-burst-7 with
+`RAYON_NUM_THREADS=3 MALLOC_ARENA_MAX=2` and the test profile. Use `/usr/bin/time -v`
+on the compiled test executable to exclude Cargo from the memory measurement. Do not infer
+a stable timing difference from one pair of trials. The executable used the burst-1
+`deb8d4ee5` build base with the custody book re-emitted, the two-call plan from `b7ac619679`,
+the changes in `74c322d28e`, `54bee235e4` and `9f35b1a64e`, and the benchmark and verifier routing
+from the work that landed in `5297ed098e`. This test supplies each prover separately. It measures
+proof and receipt costs independently of the worker's selection and retry tests.
