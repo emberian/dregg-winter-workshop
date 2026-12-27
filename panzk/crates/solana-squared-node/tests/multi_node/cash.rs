@@ -204,6 +204,9 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     assert_eq!(n.shown(&from).lamports, fund);
     assert!(n.post("/submit", &body).unwrap_err().contains("was used"));
 
+    // The record is a real one: its size is asked of every action, also in an
+    // envelope, before the action is read.
+    let (_, rec) = amm::pay_to(&wallet(66).payee(1), NATIVE, 1, &[66; 32]).unwrap();
     // Check dispatch before any inner spend validation. The sum was
     // already fixed, so even a correctly leased envelope cannot add a
     // FlowCurve action. No witness or keeper capability is needed here.
@@ -213,8 +216,7 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     let nested = MempoolAction::FlowCurveOrder {
         venue_id_hex: hex::encode(amm::flow_venue(&env.shielded)), until: n.still().1 + 40,
         spend_wire_hex: String::new(), flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
-        payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(),
-            body_hex: String::new(), sealed_hex: None },
+        payout: wire(&rec),
         change: None, keeper_cap_hex: None, admission_hex: None,
     };
     let envelope = next.seal(None, &serde_json::to_vec(&nested).unwrap(), &[66; 32], |word| other.sign(word).to_bytes()).unwrap();
@@ -256,9 +258,11 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     // The two limit orders cross exactly. Neither pool reserve moves.
     assert_eq!(num(&summary["crossedIn"]), 0);
     assert_eq!(num(&summary["crossedOut"]), 0);
-    for asset in [NATIVE, env.amm.asset] {
-        assert_eq!(cash_after.holds(asset), cash_before.holds(asset));
-    }
+    // The buyer pays 5,000 lamports for each of its ten lots, out of the notes' account. The goods stay.
+    let fee = num(&summary["clearingFee"]);
+    assert_eq!(fee, 10 * 5_000);
+    assert_eq!(cash_after.holds(NATIVE) + i128::from(fee), cash_before.holds(NATIVE));
+    assert_eq!(cash_after.holds(env.amm.asset), cash_before.holds(env.amm.asset));
     assert_eq!([num(&summary["orders"]), num(&summary["tick"]), num(&summary["unclaimed"])], [2, 63, 0]);
     let clear = FlowClear::new(&ladder, 63, GRAINS, GRAINS).unwrap();
     for (w, cap, change, amount, asset) in [(&buyer, &bought, left, goods, env.amm.asset), (&seller, &sold, rest, give, NATIVE)] {
