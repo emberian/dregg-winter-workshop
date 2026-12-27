@@ -59,8 +59,12 @@ export type Network = {
   l1Proofs?: L1ProofsStatus;
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
+  /** Bridged SPL / Token-2022 mints registered on this network. */
+  bridgedMints?: { mint: string; decimals: number; asset: string }[];
+  /** Pinned frozen-vault escape programs and note-escape metadata. */
+  escape?: { direct?: boolean; named?: string; authority?: string; verifier: string; circuit?: string; exitVerifier?: string; exitTier?: number; notesAccount?: string; poolAsset?: string; notesKeyShown?: string; sealer?: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "relays" | "onionGateway" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "relays" | "onionGateway" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs" | "bridgedMints" | "escape">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -168,7 +172,36 @@ export function readNetwork(v: unknown): Network {
       && ("mpkHex" in (n.tibe as Record<string, unknown>) || "mpk_hex" in (n.tibe as Record<string, unknown>))
       ? n.tibe : undefined);
   const tibeMasterPk = rawTibe != null ? readTibeMasterPk(rawTibe) : undefined;
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  let bridgedMints: Network["bridgedMints"];
+  if (Array.isArray(n.bridgedMints)) {
+    bridgedMints = n.bridgedMints.flatMap(item => {
+      const m = item as Record<string, unknown> | null;
+      if (!m || typeof m !== "object" || !of(m.mint, 32) || typeof m.decimals !== "number" || typeof m.asset !== "string") return [];
+      return [{ mint: m.mint, decimals: m.decimals, asset: m.asset }];
+    });
+  }
+  let escape: Network["escape"];
+  if (n.escape && typeof n.escape === "object" && !Array.isArray(n.escape)) {
+    const e = n.escape as Record<string, unknown>;
+    const direct = e.direct === true;
+    if (direct && (e.verifier !== n.bridge || typeof e.named !== "string" || !/^(?:[0-9a-f]{2})+$/.test(e.named))) {
+      throw new Error("The direct exit must name the pinned bridge and its ledger.");
+    }
+    if (of(e.verifier, 32) && (direct || of(e.circuit, 32))) {
+      escape = {
+        verifier: e.verifier,
+        ...(direct ? { direct, named: String(e.named), ...(of(e.authority, 32) ? { authority: e.authority } : {}) }
+          : { circuit: String(e.circuit) }),
+        ...(of(e.exitVerifier, 32) ? { exitVerifier: e.exitVerifier } : {}),
+        ...(typeof e.exitTier === "number" ? { exitTier: e.exitTier } : {}),
+        ...(of(e.notesAccount, 32) ? { notesAccount: e.notesAccount } : {}),
+        ...(typeof e.poolAsset === "string" ? { poolAsset: e.poolAsset } : {}),
+        ...(typeof e.notesKeyShown === "string" && /^[0-9a-f]+$/.test(e.notesKeyShown) ? { notesKeyShown: e.notesKeyShown } : {}),
+        ...(of(e.sealer, 32) ? { sealer: e.sealer } : {}),
+      };
+    }
+  }
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), ...(bridgedMints?.length ? { bridgedMints } : {}), ...(escape ? { escape } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
@@ -191,6 +224,7 @@ export type PageRequest =
   | { method: "portDevices" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
+  | { method: "scanNotes"; records: readonly Record<string, unknown>[]; scope: string }
   | { method: "syncedNotes"; of: ShieldedAccount; sync?: Resume }
   | { method: "claims"; of: Record<string, unknown> }
   | { method: "letters"; letters: readonly { number: string; envelope: string }[] }
@@ -514,6 +548,10 @@ export class Wallet {
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
         return r.method === "syncedNotes" ? this.#synced(r.of, r.sync) : this.holdings(r.of);
+      case "scanNotes":
+        await this.#allow(origin, "viewNotes");
+        await this.#unlocked(origin);
+        return this.core.call({ scan: { records: r.records, scope: r.scope } });
       case "claims":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
@@ -841,7 +879,7 @@ export class Wallet {
     }
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
-    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
+    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece" || kind === "frozenExit";
     if ((kind === "transaction" || kind === "custody") && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
     const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
@@ -870,6 +908,84 @@ export class Wallet {
         const all = update ? await this.#knows(update) : await this.#knowsPort(port!), signed = authorize();
         await this.#keepUses(all, signed.uses as Use[]);
         return signed;
+      })) : kind === "frozenExit" ? await this.#write(() => alone(async () => {
+        // Enforce single-use on one-time keys across frozen-vault withdrawals (one-time-keys.md):
+        // key persistent records by `(vault, vk)` (never caller-supplied address!), refuse any
+        // second destination BEFORE signing, and name the previously signed address on conflict.
+        const fx = request.frozenExit as { to: string; account?: { address: string; oneTime?: boolean; vk?: string | null; nonce?: string | null } | null; links?: string[] | null };
+        const vault = String(pins.vault ?? "");
+        const prev = (await this.store.get("frozen-exit-otk") ?? {}) as Record<string, { to: string; auth: Record<string, unknown> }>;
+        const fmtDest = (h: string) => /^[0-9a-f]{64}$/i.test(h) ? base58(h) : h;
+        let cachedAcc: Record<string, unknown> | undefined;
+        let accVkKey: string | undefined;
+        let nextAccount = fx.account ?? null;
+        if (fx.account?.oneTime) {
+          const vkHex = (typeof fx.account.vk === "string" && /^[0-9a-f]{64}$/i.test(fx.account.vk))
+            ? fx.account.vk.toLowerCase()
+            : (await this.oneTimeKey()).toLowerCase();
+          accVkKey = `${vault}:vk:${vkHex}`;
+          const old = prev[accVkKey];
+          if (old && old.to !== fx.to) {
+            throw new Error(`This one-time key already signed a frozen-vault withdrawal to ${fmtDest(old.to)}. A one-time key must never sign two destinations; retry with ${fmtDest(old.to)}.`);
+          }
+          if (old) {
+            cachedAcc = old.auth;
+            nextAccount = null;
+          }
+        }
+        const cachedLinks: Record<string, unknown>[] = [];
+        let remainingLinkSeeds: string[] | null = null;
+        if (Array.isArray(fx.links) && fx.links.length) {
+          const freshSeeds: string[] = [];
+          for (const seed of fx.links) {
+            const info = this.core.call<{ address: string; key: string }>({ link: { vault, seed } });
+            const lk = `${vault}:vk:${info.key.toLowerCase()}`;
+            const old = prev[lk];
+            if (old && old.to !== fx.to) {
+              throw new Error(`This payment link already signed a frozen-vault withdrawal to ${fmtDest(old.to)}. Retry with ${fmtDest(old.to)}.`);
+            }
+            if (old) cachedLinks.push(old.auth);
+            else freshSeeds.push(seed);
+          }
+          remainingLinkSeeds = freshSeeds.length ? freshSeeds : null;
+        }
+        const changed = nextAccount !== (fx.account ?? null) || cachedLinks.length > 0;
+        const reqToRun = changed ? { frozenExit: { ...fx, account: nextAccount, links: remainingLinkSeeds } } : request;
+        const signedNow = !changed
+          ? authorize()
+          : (() => {
+              const rev2 = this.core.call<Review>({ review: { request: reqToRun, pins } });
+              if (rev2.refused !== null) throw new Error(rev2.refused);
+              return this.core.call<Record<string, unknown>>({ authorize: { request: reqToRun, pins, shown: rev2.shown, random: random() } });
+            })();
+        let dirty = false;
+        if (fx.account?.oneTime && !cachedAcc && signedNow.account && typeof signedNow.account === "object") {
+          const authObj = signedNow.account as Record<string, unknown>;
+          const realVk = String(authObj.vk_hex ?? "").toLowerCase();
+          const storeKey = `${vault}:vk:${realVk}`;
+          const old = prev[storeKey];
+          if (old && old.to !== fx.to) {
+            throw new Error(`This one-time key already signed a frozen-vault withdrawal to ${fmtDest(old.to)}. Retry with ${fmtDest(old.to)}.`);
+          }
+          prev[storeKey] = { to: fx.to, auth: authObj };
+          if (accVkKey && accVkKey !== storeKey) prev[accVkKey] = { to: fx.to, auth: authObj };
+          dirty = true;
+        }
+        const newlySignedLinks = Array.isArray(signedNow.links) ? (signedNow.links as Record<string, unknown>[]) : [];
+        for (const l of newlySignedLinks) {
+          const lk = `${vault}:vk:${String(l.vk_hex ?? "").toLowerCase()}`;
+          const old = prev[lk];
+          if (old && old.to !== fx.to) {
+            throw new Error(`This payment link already signed a frozen-vault withdrawal to ${fmtDest(old.to)}. Retry with ${fmtDest(old.to)}.`);
+          }
+          if (!old) { prev[lk] = { to: fx.to, auth: l }; dirty = true; }
+        }
+        if (dirty) await this.store.set("frozen-exit-otk", prev);
+        return {
+          ...signedNow,
+          ...(cachedAcc ? { account: cachedAcc } : {}),
+          links: [...cachedLinks, ...newlySignedLinks],
+        } as Record<string, unknown>;
       })) : authorize(), job = this.core.takeJob();
       if (detection) {
         const attach = (asset: string, paid: { record: { ciphertext: string } }) => {
@@ -900,6 +1016,9 @@ export class Wallet {
         return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
       }
       proved = await this.prove(job);
+      if (kind === "frozenExit") {
+        return { ...signed, provedNotes: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown>[] };
+      }
       if (kind === "submitFlowOrder") {
         const flow = pins.flow as Network["flow"];
         if (!flow || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no flow market or ciphertext.");
@@ -1321,7 +1440,7 @@ export class Wallet {
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, anchor: n.anchor, ...(n.flow ? { flow: n.flow } : {}) } : { programs: [] };
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, anchor: n.anchor, ...(n.flow ? { flow: n.flow } : {}), ...(n.escape ? { ...(n.escape.direct ? { direct: true } : { escape: n.escape.verifier }), ...(n.escape.exitVerifier ? { exitVerifier: n.escape.exitVerifier } : {}) } : {}) } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {

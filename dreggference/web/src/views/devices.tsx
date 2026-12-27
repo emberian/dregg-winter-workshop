@@ -63,6 +63,7 @@ function Limits(p: { of?: Kept | undefined; spent?: string | undefined }) {
     <li>It pays one address on Solana, which is fixed when it is opened, and nobody else.</li>
     <li>Its terms never change. No device is replaced and nobody recovers one. Whoever replaces a device has all three pay everything to the address, and opens another wallet with the new key.</li>
     <li>If one device is lost, the other two still pay, {left() ? <>at most {left()} more in all</> : "up to the last of the caps"}. What the wallet holds beyond that stays in it for good.</li>
+    <li>If the network stops for good and its vault on Solana is closed, nothing leaves this wallet any more, not even with all three devices. <a href="#/you/escape">Frozen exit</a> takes out your one-key account, and not this one. Keep here only what you would pay out in time.</li>
     <li>A window and a freeze are counted in batches of the ledger, one slot a batch, and not in time.</li>
     <li>A turn is signed for one batch. If that batch is made without it, the devices sign it again. Each device has {count(TURNS)} one-time keys for a wallet and uses one for each turn that it signs, also for one that missed its batch. When they are used up nothing more leaves the wallet.</li>
     <li>A device is this browser’s wallet together with its list of what it signed. A recovery code brings the wallet back and not the list, and without the list the device signs nothing.</li>

@@ -61,6 +61,7 @@ pub const BUDGET: Address = unbase58("ComputeBudget11111111111111111111111111111
 pub(crate) const TOKEN: Address = unbase58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 pub(crate) const TOKEN_2022: Address = unbase58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 pub(crate) const ASSOCIATED: Address = unbase58("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const ED25519: Address = unbase58("Ed25519SigVerify111111111111111111111111111");
 const MEMO: Address = unbase58("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
 /// How an instruction begins by which a program sends its account to the other side of a bridge, or fetches it: `solana_crossing::{TAG, LEAVE, FETCH}`.
@@ -300,8 +301,25 @@ impl Message {
                             let what = if le(&d[CLAIM_KIND..]) == BACK { "Take back a deposit" } else { "Claim an exit" };
                             out.push(info(what, format!("{} to {}: exit {place} of batch {}", sol(le(&d[12..])), named(at(2)?), le(d))));
                         }
+                        [7] if pins.direct != Some(true) => {
+                            vault(1)?;
+                            out.push(info("Withdraw from frozen vault", format!("execute certified escape receipt {} on pinned vault", named(at(2)?))));
+                        }
+                        _ if pins.direct == Some(true) => {
+                            let accounts = ix.accounts.iter().map(|&i| self.key(i)).collect::<Result<Vec<_>, _>>()?;
+                            out.push(direct_effect(pins, me, &accounts, d).ok_or_else(unread)?);
+                        }
                         _ => return Err(unread()),
                     }
+                }
+                (ED25519, _) if !inside => {
+                    out.push(info("Verify signature", "Ed25519 consent signature"));
+                }
+                (p, _) if !inside && pins.escape.is_some_and(|e| e.0 == p) => {
+                    out.push(info("Frozen escape receipt", format!("prepare or reclaim receipt on {}", named(&p))));
+                }
+                (p, _) if !inside && pins.exit_verifier.is_some_and(|e| e.0 == p) => {
+                    out.push(info("Verify note proof", format!("stage or verify frozen note proof on {}", named(&p))));
                 }
                 _ => return Err(unread()),
             }
@@ -314,6 +332,60 @@ impl Message {
         }
         Ok(out)
     }
+}
+
+/// On this bridge the vault checks the openings itself. The same opcode on a receipt-based
+/// vault can mean something else. The wallet reads only the forms it submits and shows where
+/// they pay, even when the opening travels in a separate account.
+fn direct_effect(pins: &Pins, me: &Address, accounts: &[&Address], data: &[u8]) -> Option<Effect> {
+    use dsig_solana_wire::{bridge_vault as v, crossing as x, ledger_run as l, note_out as n, wire as w};
+    let vault = &pins.vault?.0;
+    let (op, d) = data.split_first()?;
+    let len = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().expect("4 bytes")) as usize;
+    // crossing::brought reads a u32 offset including the buffer header, then a u32 byte count.
+    let buffer = |b: &[u8]| b.len() == 9 && b[0] == 1 && len(&b[1..]) == w::VK_HEADER_BYTES && (44..=x::MAX_DATA).contains(&len(&b[5..]));
+    let sends = |to: &Address| info("Withdraw SOL", format!("from the frozen vault to {}", base58(to)));
+    if *op == x::SEND_TOKEN {
+        let [key, owner, payer, _, at, _, system, mint, _, token] = accounts else { return None };
+        return (d.is_empty() && *owner == me && *payer == me && *at == vault && **system == SYSTEM && **token == TOKEN).then(|| {
+            danger("Deposit token account", format!(
+                "Send all of mint {} in {} to the pinned vault. The vault controls this account until it returns. You lend the rent.",
+                base58(*mint), base58(*key)))
+        });
+    }
+    if *op == x::FETCH_TOKEN {
+        let [key, _, payer, at, _, token] = accounts else { return None };
+        return (d.is_empty() && *payer == me && *at == vault && **token == TOKEN)
+            .then(|| info("Recover tokens", format!("return tokens to {} and reclaim rent", base58(*key))));
+    }
+    let (payer, rest) = accounts.split_first()?;
+    if *payer != me { return None; }
+    Some(match (*op, rest) {
+        (x::ESCAPE, [at, _, key, _, system, _, _]) if *at == vault && **system == SYSTEM && buffer(d) =>
+            info("Return account", format!("bring {} back from the frozen vault", base58(*key))),
+        (v::ESCAPE_CONSENT, [at, _, system]) if *at == vault && **system == SYSTEM && d.len() == 120 =>
+            info("One-time consent", format!("withdraw {} to {}", base58(&d[8..40]), base58(&d[72..104]))),
+        (v::ESCAPE, [at, _, to, system, _, _]) | (v::ESCAPE_UNMADE, [at, _, _, to, system, _, _])
+            if *at == vault && **system == SYSTEM && buffer(d) => sends(to),
+        (v::RUN_ITEMS, [run]) if match d {
+            [l::SHOWN, n @ 1..=16, b @ ..] => b.len() == usize::from(*n) * 32,
+            [l::KEY_PATH, b @ ..] => b.len() == l::KEY_DEPTH * 32,
+            _ => false,
+        } => info("Show one-time signature", base58(*run)),
+        (n::OPEN, [at, run, system, _]) if *at == vault && **system == SYSTEM && d.len() == 17 && buffer(&d[8..]) =>
+            info("Start private withdrawal", base58(*run)),
+        (n::ITEMS, [run]) if matches!(d, [0, _, ..]) => info("Show note opening", base58(*run)),
+        (n::ITEMS, [run, _]) if buffer(d) => info("Show note opening", base58(*run)),
+        (n::OUT, [at, _, _, to, _, _, system, verifier, _])
+            if *at == vault && **system == SYSTEM && **verifier == pins.exit_verifier?.0 && d.is_empty() => sends(to),
+        (w::OP_INIT_VK, [key, system]) if **system == SYSTEM && d.len() == 36 && (44..=x::MAX_DATA).contains(&len(&d[32..])) =>
+            warn("Lend buffer rent", format!("{} bytes for {}", len(&d[32..]), base58(*key))),
+        (w::OP_WRITE_VK, [key]) if (5..=4 + w::MAX_CHUNK_LEGACY).contains(&d.len()) && len(d) <= x::MAX_DATA - (d.len() - 4) =>
+            info("Write opening", format!("{} bytes to {}", d.len() - 4, base58(*key))),
+        (w::OP_CLOSE_VK | v::RUN_CLOSE | n::CLOSE, [key]) if d.is_empty() =>
+            info("Reclaim rent", base58(*key)),
+        _ => return None,
+    })
 }
 
 /// A serialized transaction: where the signatures begin, and its message.

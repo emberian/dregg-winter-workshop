@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One account, one life that moves: SOL between Solana and the ledger, what is on its way home, and where an account is now.
 import { Match, Show, Switch, createSignal } from "solid-js";
-import type { Crossing as Where } from "../../wallet-ext/src/ledger";
+import type { Crossing as Where, TokenSource } from "../../wallet-ext/src/ledger";
+import { Solana } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, size, sol, units } from "../format";
 import { PAYMENT_FEE, mostOut } from "../lib/own_account";
 import type { Session } from "../session";
-import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
+import { Copy, Facts, Field, Go, Outcome, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
 import { onDevnet } from "./links";
 import { depositFloor, payable, rentAt, solanaRent, toPayIn } from "./outside";
@@ -18,11 +19,15 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const lamports = () => { const n = units(amount(), 9); if (!n) throw new Error("Enter an amount of SOL above zero."); return n; };
   // A deposit leaves on Solana its fee, the rent of its record and what an address holds at the least. The form says how much that lets through, and not the program's number for an error.
   const rent = solanaRent(p.chain), most = () => { const s = solana(), r = rent(); return s && r ? payable(BigInt(s.balance), r) : undefined; };
+  // A transfer to this address need not produce a batch here. Check the balance on Solana at the click.
+  const refresh = doing(session.refresh);
   const deposit = doing(async () => {
-    const s = solana(), r = rent() ?? (p.chain.network() ? await rentAt(p.chain.network()!) : undefined);
-    const n = s && r ? toPayIn(lamports(), BigInt(s.balance), r, onDevnet(p.chain)) : lamports();
-    return session.act(x => x.deposit(n));
-  }), withdraw = doing(async () => {
+    const net = p.chain.network()!, wallet = session.ledger(), amount = lamports();
+    const [balance, cost] = await Promise.all([new Solana(net.rpc, net.sequencer).balance(session.me()!.address), rentAt(net)]);
+    if (wallet !== session.ledger()) throw new Error("Wallet or network changed. Check the deposit again.");
+    return session.act(x => x.deposit(toPayIn(amount, balance, cost, onDevnet(p.chain))));
+  });
+  const withdraw = doing(async () => {
     const n = lamports(), a = account();
     if (a && n > mostOut(BigInt(a.lamports))) throw new Error(`You can withdraw up to ${sol(mostOut(BigInt(a.lamports)))}. The fee is ${sol(PAYMENT_FEE)}.`);
     return session.act(x => x.withdraw(n));
@@ -30,12 +35,13 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
+  const tokens = () => p.chain.network()?.escape?.direct ? p.chain.network()?.bridgedMints ?? [] : [];
   const connected = () => session.me() && !session.elsewhere();
   return <>
-    <h1>Move SOL</h1>
+    <h1>{tokens().length ? "Move SOL and tokens" : "Move SOL"}</h1>
     <Show when={connected()}>
       <div class="bridge">
-        <Panel title="On Solana">
+        <Panel title="On Solana" side={<Go of={refresh} name="Refresh balance" busy="Reading…" quiet />}>
           <p class="amount">{solana() ? sol(solana()!.balance) : "–"}</p>
           <Facts of={[["Address", <Copy text={session.me()!.address} what="your address" />], ["Vault", vault() ? <a href="#/network/vault">{count(vault()!.seq)} batches settled</a> : "–", "quiet"]]} />
           <Show when={bad(session.view()?.solana)}>{e => <p class="outcome" data-is="failed">{e()}</p>}</Show>
@@ -72,6 +78,40 @@ export function Crossing(p: { chain: Chain; session: Session }) {
           </Switch>
         </Panel>
       </div>
+      <Show when={account()?.mine && tokens().length}>
+        <Panel title="Deposit bridged tokens" note="This moves the whole account to Solana², including tokens that arrive before the transaction runs. You pay SOL for fees and rent. The vault controls the account on Solana until it returns.">
+          <Rows each={tokens()} by={m => [p.chain.network()?.vault, session.me()?.address, m.mint, m.decimals].join("/")}>{m => {
+            const [source, setSource] = createSignal<TokenSource>();
+            const check = doing(async () => {
+              setSource(undefined); move.clear();
+              const wallet = session.ledger(), net = p.chain.network()!, owner = session.me()!.publicKey;
+              const { tokenSource } = await import("../frozen-token");
+              const from = await tokenSource(net, owner, m.mint);
+              if (wallet !== session.ledger()) throw new Error("Wallet or network changed. Check the balance again.");
+              if (!from.amount) throw new Error("Your associated token account is empty.");
+              setSource(from);
+            });
+            const move = doing(async () => {
+              const from = source();
+              if (!from) throw new Error("Check your balance first.");
+              const wallet = session.ledger(), { crossToken } = await import("../frozen-token");
+              if (wallet !== session.ledger()) throw new Error("Wallet or network changed. Check the deposit again.");
+              try {
+                await session.actEntry(x => x.depositToken(m.mint, from, crossToken), true);
+                return "Deposited " + decimal(from.amount, m.decimals) + " tokens.";
+              } finally { setSource(undefined); }
+            });
+            return <div class="form">
+              <Facts of={[["Mint", <Copy text={base58(m.mint)} what="mint address" head={10} tail={10} />]]} />
+              <Go of={check} name="Check token balance" busy="Reading Solana…" disabled={move.state().is === "busy"} quiet />
+              <Show when={source()} fallback={<Outcome of={move} />}>{from => <>
+                <Facts of={[["Token account", <Copy text={base58(from().ata)} what="token account" />]]} />
+                <Go of={move} name={"Deposit all " + decimal(from().amount, m.decimals) + " tokens"} busy="Depositing tokens…" />
+              </>}</Show>
+            </div>;
+          }}</Rows>
+        </Panel>
+      </Show>
       <Show when={session.view()?.exits.length}><Panel title="Withdrawals to Solana">
         <ul class="exits"><Rows each={session.view()!.exits} by={x => x.id}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
           <strong>{sol(x.lamports)}</strong>

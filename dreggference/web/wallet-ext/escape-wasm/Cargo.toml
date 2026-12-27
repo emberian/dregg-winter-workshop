@@ -1,0 +1,62 @@
+[package]
+name = "solana2-escape"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Lazy-loaded frozen-vault exit planner, ZODA stripe replayer, and private-note escape prover for wasm32-unknown-unknown"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# The engine's files keep their own tests in `panzk-notes`/`panzk-sequencing`. This crate's are in `tests`.
+test = false
+doctest = false
+
+[features]
+threads = ["dsig-field/wasm-threads"]
+
+[dependencies]
+blake3 = "1.8"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["std"] }
+dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
+dsig-sheetpan = { path = "../../../../dsig-v2/crates/dsig-sheetpan" }
+dsig-slab = { path = "../../../../dsig-v2/crates/dsig-slab" }
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std", "tables-at-start"] }
+ed25519-dalek = { version = "2.2", default-features = false }
+hex = "0.4"
+panzk-unimodular-clearing = { path = "../../../../panzk/crates/panzk-unimodular-clearing" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+zeroize = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("full"))'] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Where slab note proving spends its time.
+[profile.release.package.dsig-field]
+opt-level = 3
+[profile.release.package.dsig-binfield]
+opt-level = 3
+[profile.release.package.dsig-slab]
+opt-level = 2
+[profile.release.package.dsig-keccak-gkr]
+opt-level = 2
+
+[profile.test]
+opt-level = 3

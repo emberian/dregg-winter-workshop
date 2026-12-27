@@ -101,6 +101,19 @@ export function isLoopbackUrl(url: string): boolean {
   try { return LOOPBACK_HOSTS.has(new URL(url).hostname); } catch { return false; }
 }
 
+/** What each local node last said of itself, for when it no longer answers: from a frozen vault people leave by Solana alone. */
+const said = async <T>(mode: IDBTransactionMode, act: (s: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> => {
+  // In IndexedDB, which the wallet's worker has as well as the page. Where there is none, nothing is remembered.
+  if (typeof indexedDB === "undefined") return undefined;
+  const of = <R>(r: IDBRequest<R>) => new Promise<R>((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  try {
+    const open = indexedDB.open("solana2-relays", 1);
+    open.onupgradeneeded = () => { open.result.createObjectStore("said"); };
+    const db = await of(open);
+    try { return await of(act(db.transaction("said", mode).objectStore("said"))); } finally { db.close(); }
+  } catch { return undefined; }
+};
+
 const relayProbes = new Map<string, Promise<RelayProbe | null>>();
 const knownRelays = new Map<string, RelayProbe>();
 /** Clear cached relay probe results (for tests or after switching local gateways). */
@@ -118,9 +131,11 @@ export function probeRelays(node: string): Promise<RelayProbe | null> {
   const normalized = baseUrl(node, "node's address");
   let probe = relayProbes.get(normalized);
   if (!probe) {
-    probe = asked(normalized + "/relays", "The node", undefined, LOOK).then((v): RelayProbe | null => {
+    probe = asked(normalized + "/relays", "The node", undefined, LOOK).then(async (v): Promise<RelayProbe | null> => {
       const ok = v.ok as { relays?: unknown; healthy?: unknown; worker?: unknown } | undefined;
       const hops = ok?.relays;
+      // A gateway is one also while it says that it is unwell.
+      if (hops === 2 || hops === 3) await said("readwrite", s => s.put(true, normalized));
       if ((hops === 2 || hops === 3) && ok?.healthy !== false) {
         const res: RelayProbe = { relays: hops, healthy: true, ...(typeof ok?.worker === "string" && /^[0-9a-f]{64}$/.test(ok.worker) ? { worker: ok.worker } : {}) };
         knownRelays.set(normalized, res);
@@ -129,9 +144,15 @@ export function probeRelays(node: string): Promise<RelayProbe | null> {
       // A plain local node returns its normal missing-path response; an explicitly disabled mock reports 0.
       if (v.error === "no such thing here" || hops === 0) {
         knownRelays.delete(normalized);
+        await said("readwrite", s => s.put(false, normalized));
         return null;
       }
       throw new Unanswered("Cannot determine whether this node is a relay gateway.");
+    }).catch(async e => {
+      // One that last said it is no gateway is none while it is silent. One that is, or that never said, is asked again.
+      if (!(e instanceof Unanswered) || await said("readonly", s => s.get(normalized)) !== false) throw e;
+      relayProbes.delete(normalized);
+      return null;
     });
     relayProbes.set(normalized, probe);
     probe.catch(() => { relayProbes.delete(normalized); knownRelays.delete(normalized); });
@@ -391,7 +412,9 @@ export type Ticket = { slab: { seed: string; epoch: string; slab: number; ticket
   /** The seats' word that the ticket is the key's that asked for it (`sealed::Lease`): they open no other envelope under it. */
   lease: { owner: string; handoffs: string; members: string[]; stakes?: string[]; signatures: { member: number; signature: string }[] } };
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[] };
-export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
+export type NodeAccountBridged = { mint_hex: string; decimals: number; asset: string; amount: string; bridge_opening_hex?: string };
+export type NodeBridgeOpening = { mint_hex: string; decimals: number; asset: string; bridge_opening_hex: string };
+export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null>; bridged?: NodeAccountBridged; bridge_openings?: NodeBridgeOpening[] };
 
 /** Public directory v2 metadata exposed on `GET /names` and `GET /names/v2` when configured. */
 export type NodeNamesV2 = {
@@ -449,6 +472,10 @@ export class Node {
   syncBucketsVpir(epoch: string, query: Uint8Array): Promise<Uint8Array> { return this.octets("/sync/buckets/vpir/" + encodeURIComponent(epoch), query); }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   status(): Promise<NodeStatus> { return this.#ask("/status"); }
+  /** Light-client verified account opening (served by both full nodes and `solana-squared follow --serve`). */
+  lightAccount(addressHex: string): Promise<NodeAccount> { return this.#ask("/light/account/" + encodeURIComponent(addressHex)); }
+  /** Light-client shielded notes history (`Told` JSON, served by both full nodes and `solana-squared follow --serve`). */
+  lightNotes(): Promise<Record<string, unknown>> { return this.#ask("/light/notes"); }
   /** The last batch, and the shielded account whole. Behind relays, always ask uniformly so successive circuits share no cursor. */
   async state(): Promise<NodeState> {
     if (knownBehindRelays(this.url)) return this.#ask("/state");

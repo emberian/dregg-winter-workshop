@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import test from "node:test";
 import assert from "node:assert/strict";
-import { wayOut } from "../src/lib/way_out.ts";
+import { NEW_PASSKEY, wayOut } from "../src/lib/way_out.ts";
 
-test("nobody is promised a way out before the page knows how their wallet was made", () => {
+test("passkey, recovery-code, and unknown wallets all advertise frozen-vault withdrawal for SOL and bridged tokens", () => {
+  assert.doesNotMatch(NEW_PASSKEY, /no command takes the SOL out yet/);
+  assert.match(NEW_PASSKEY, /origin/);
   for (const into of ["account", "notes"]) {
-    assert.doesNotMatch(wayOut(into, "code"), /passkey/);
-    assert.match(wayOut(into, undefined), /only if you have the wallet’s recovery code.* passkey made has no code, and no way out yet/);
-    assert.match(wayOut(into, "passkey"), /no command takes SOL out .* passkey made yet, or out of its private notes/);
-    assert.doesNotMatch(wayOut(into, "passkey"), /can go back to Solana/);
+    assert.match(wayOut(into, "code"), /SOL and bridged tokens.*Frozen exit.*--recovery-code/);
+    assert.match(wayOut(into, "passkey"), /SOL and bridged tokens.*Frozen exit.*passkey.*--bundle.*origin/);
+    assert.match(wayOut(into, undefined), /SOL and bridged tokens.*Frozen exit/);
+    assert.doesNotMatch(wayOut(into, "passkey"), /no command takes SOL out|no way out yet/);
   }
 });
 
-test("a trade and a payment link say what has no way out, whatever the wallet is", () => {
+test("payment links and trades report truthful frozen-vault recovery status", () => {
   for (const keys of ["code", "passkey", undefined]) {
-    assert.match(wayOut("trade", keys), /pool, order book, hall, market, bounty or agent has no way out/);
-    assert.match(wayOut("link", keys), /nobody had claimed by the last settled batch/);
+    assert.match(wayOut("link", keys), /unclaimed payment link.*SOL and bridged tokens.*Frozen exit.*--link/);
+    assert.doesNotMatch(wayOut("link", keys), /no command takes out/);
+    assert.match(wayOut("trade", keys), /pool, order book, hall, market, bounty or agent — SOL or bridged tokens — has no general way out/);
+    assert.match(wayOut("trade", keys), /SOL and bridged tokens/);
   }
-  for (const keys of ["passkey", undefined]) assert.match(wayOut("trade", keys), /passkey made has none/);
+  assert.match(wayOut("trade", "passkey"), /passkey signs directly on this origin/);
 });

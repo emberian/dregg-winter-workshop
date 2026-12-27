@@ -246,8 +246,13 @@ class GateResults(unittest.TestCase):
             self.assertEqual(I.browser_programs({"filters": "scripts/shell-check.mjs"}), "")
             journey = {"filters": "scripts/demo-journeys.test.mjs"}
             self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs(journey))
+            self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs({"filters": "scripts/frozen-escape-journey.mjs"}))
             sbf["DSIG_SOLANA_SBF_SO"]["status"] = "green"
             self.assertEqual(I.browser_programs(journey), "")
+            frozen = {"filters": "scripts/frozen-network.mjs"}
+            self.assertEqual(I.browser_programs(frozen), "")
+            sbf["SOLANA_SQUARED_SBF_SO"]["status"] = "red"
+            self.assertIn("SOLANA_SQUARED_SBF_SO", I.browser_programs(frozen))
 
     def test_queued_siblings_keep_the_page_under_construction(self):
         old = {"tree": "first", "own": "shell-first"}

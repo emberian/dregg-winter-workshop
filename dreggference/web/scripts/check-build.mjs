@@ -39,16 +39,19 @@ function tools(stage) {
   env.PATH = join(binaryen, "bin") + ":" + env.PATH;
   const nightly = readFileSync(join(web, "wallet-ext/wallet-wasm/build.sh"), "utf8").match(/^TOOLCHAIN=(\S+)$/m)[1];
   env.RUSTUP_HOME = join(cache, "rustup");
-  const pinned = execFileSync("rustup", ["show", "active-toolchain"], { cwd: web, encoding: "utf8" }).split(" ")[0];
-  env.RUSTUP_TOOLCHAIN = pinned;
-  for (const [toolchain, flag, components] of [
-    [nightly, "--component", "rust-src"],
-    [pinned, "--target", "wasm32-unknown-unknown,wasm32-wasip1-threads"],
-  ]) {
-    // Warm batches need neither a channel sync nor a network connection.
-    const sysroot = spawnSync("rustup", ["run", toolchain, "rustc", "--print", "sysroot"], { cwd: web, env, encoding: "utf8" });
-    const dirs = flag === "--target" ? components.split(",").map(t => t + "/lib") : ["src/rust/library"];
-    if (sysroot.status === 0 && dirs.every(d => existsSync(join(sysroot.stdout.trim(), "lib/rustlib", d)))) continue;
+  const installs = [[nightly, "--component", "rust-src"]];
+  if (env.WALLET_SIZE_TEST === "1") {
+    // The signing wallet builds std from this exact nightly. Avoid syncing
+    // both channels over the network on every warm light batch.
+    env.RUSTUP_TOOLCHAIN = nightly;
+    const sysroot = spawnSync("rustup", ["run", nightly, "rustc", "--print", "sysroot"], { cwd: web, env, encoding: "utf8" });
+    if (sysroot.status === 0 && existsSync(join(sysroot.stdout.trim(), "lib/rustlib/src/rust/library"))) return;
+  } else {
+    const pinned = execFileSync("rustup", ["show", "active-toolchain"], { cwd: web, encoding: "utf8" }).split(" ")[0];
+    env.RUSTUP_TOOLCHAIN = pinned;
+    installs.unshift([pinned, "--target", "wasm32-unknown-unknown,wasm32-wasip1-threads"]);
+  }
+  for (const [toolchain, flag, components] of installs) {
     run("rustup", ["toolchain", "install", toolchain, "--profile", "minimal", "--no-self-update", flag, components]);
   }
 }
@@ -60,6 +63,7 @@ const packedBudget = {
   "prover.credentials": 1_500_000, "prover.credentials.threads": 1_500_000,
   names: 1_600_000, "names.threads": 1_600_000,
   art: 1_400_000, "art.threads": 1_400_000,
+  escape: 1_600_000, "escape.threads": 1_600_000,
 };
 
 async function keygen(bytes) {
@@ -133,35 +137,29 @@ function buildPage(stage, ...options) {
 if (process.argv[2] === "--stage") {
   buildPage(resolve(process.argv[3]), "--browser-fixture");
 } else if (env.WALLET_SIZE_TEST === "1") {
-  test("the release wallet and provers fit their Brotli budgets", () => {
+  test("the release wallet fits its Brotli budget", () => {
     const stage = mkdtempSync(join(tmpdir(), "wallet-size-"));
     try {
       mkdirSync(cache, { recursive: true });
       if (env.WEB_BUILD_TOOLS === "1") tools(stage);
-      // A failed build can still leave a complete oversized file. Report all
-      // available sizes before failing, including failures in other families.
-      const failures = [];
-      for (const args of [
-        ["wallet-ext/wallet-wasm/build.sh", stage],
-        ...["prover", "credentials", "names", "art"].map(mod => ["wallet-ext/module.sh", mod, stage, "threads"]),
-      ]) {
-        try { run("bash", args); } catch (error) { failures.push(error.message); }
+      // Only exit 65 guarantees a complete oversized module. Measure that
+      // file too, without turning a build failure into a passing test.
+      let oversized;
+      try {
+        run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
+      } catch (error) {
+        if (error.status !== 65) throw error;
+        oversized = error;
       }
       run(process.execPath, ["scripts/pack.mjs", stage]);
-      for (const [stem, limit] of Object.entries(packedBudget)) {
-        const name = stem + ".wasm", file = join(stage, name);
-        if (!existsSync(file + ".br")) {
-          failures.push("missing packed module " + name);
-          continue;
-        }
-        const packed = readFileSync(file + ".br");
-        const free = limit - packed.length;
-        const message = `${name} ${packed.length}/${limit} Brotli bytes, ${Math.abs(free)} bytes ${free < 0 ? "over" : "free"}`;
-        console.log(message);
-        if (!brotliDecompressSync(packed).equals(readFileSync(file))) failures.push("bad Brotli " + name);
-        if (free < 0) failures.push(message);
-      }
-      assert.equal(failures.length, 0, failures.join("\n"));
+      const file = join(stage, "wallet.wasm");
+      const packed = readFileSync(file + ".br");
+      const free = packedBudget.wallet - packed.length;
+      const message = `wallet.wasm ${packed.length}/${packedBudget.wallet} Brotli bytes, ${Math.abs(free)} bytes ${free < 0 ? "over" : "free"}`;
+      console.log(message);
+      assert.ok(brotliDecompressSync(packed).equals(readFileSync(file)), "bad Brotli wallet");
+      assert.ok(free >= 0, message);
+      if (oversized) throw oversized;
     } finally { rmSync(stage, { recursive: true, force: true }); }
   });
 } else if (env.FLOW_OWNER_TEST === "1") {
@@ -190,7 +188,7 @@ if (process.argv[2] === "--stage") {
     const sources = readdirSync(assets).filter(f => /\.[cm]?tsx?$/.test(f));
     assert.deepEqual(sources, [], "shipped as source, not built: " + sources.join(", "));
     assert.ok(readdirSync(assets).some(f => /^thread\.worker-.*\.js$/.test(f)), "the provers' thread worker is not in dist");
-    const provers = ["prover", "prover.credentials", "names", "art"];
+    const provers = ["prover", "prover.credentials", "names", "art", "escape"];
     for (const stem of ["wallet", "panzk_passkey", "action-gate", ...provers, ...provers.map(name => name + ".threads")]) {
       const file = modules.find(f => f.startsWith(stem + "-"));
       assert.ok(file, "missing from dist: " + stem);

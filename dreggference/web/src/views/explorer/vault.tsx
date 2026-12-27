@@ -28,8 +28,8 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
           </Show>
         </Show></dd>
       </Show>
-      <dt>Recover SOL after a freeze</dt>
-      <dd>Use <code>solana-squared escape</code> with evidence from the last settled state. For a bare Solana balance, sign with the address’s own <code>--signer-key</code>. For a wallet account or private notes, use the recovery code. There is no way out yet for an account that a passkey made, or for a payment link that nobody had claimed by the last settled batch. This page can’t submit a withdrawal.</dd>
+      <dt>Recover SOL and bridged tokens after a freeze</dt>
+      <dd>Open <a href="#/you/escape">Frozen exit</a> in the web wallet (works for passkey and recovery-code wallets alike, covering SOL, bridged tokens, private notes, and un-opened payment links using either a light client or coded ZODA stripes) — or run <code>solana-squared escape</code> with <code>--recovery-code</code>, <code>--link</code>, <code>--signer-key</code>, or a browser-exported <code>--bundle</code>.</dd>
     </dl>
   </Panel>;
 }

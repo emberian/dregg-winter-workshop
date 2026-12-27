@@ -305,4 +305,121 @@ impl NoteKeys {
         let seed = sync::epoch_seed(&self.spend, vault, epoch);
         Zeroizing::new([&vault[..], &epoch.to_le_bytes(), pin, &seed[..]].concat())
     }
+
+    /// Pack unspent notes for a receipt-based (`SSQESCN1`) or direct (`SSQESCD1`) vault into a zeroized
+    /// job for the lazy-loaded `escape.wasm` prover. Zero spend keys leave WASM.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn frozen_escape_job(
+        &self,
+        direct: bool,
+        instance: &[u8; 32],
+        vault: &[u8; 32],
+        state_root: &[u8; 32],
+        inbox: u64,
+        to: &[u8; 32],
+        exit_verifier: &[u8; 32],
+        exit_tier: u8,
+        notes_account: &[u8; 32],
+        scope: &[u8; 32],
+        leaves: &[Hex<32>],
+        spent: &[Hex<32>],
+        records: &[Record],
+        pool_asset: Option<u64>,
+        bridged: &[(u64, [u8; 32], u8, &[u8])],
+        key_shown: &[u8],
+        notes_opening: &[u8],
+        told_json: &[u8],
+        seed: &[u8; 32],
+    ) -> Result<(Option<Zeroizing<Vec<u8>>>, Vec<crate::intent::FrozenNoteOut>), String> {
+        let tree = prefix_tree(leaves, false).ok_or("could not build notes tree")?;
+        let root = tree.root();
+        // One wallet owns few of the records, so each of its notes is looked for in the lists as they are.
+        let mut picked: Vec<(Owned, u32, [u8; 32], [u8; 32], u8, &[u8], _)> = Vec::new();
+        for r in records {
+            let owned_list = match pool_asset {
+                Some(a) if a != 0 => self.own_all(r, a),
+                _ => self.own(r).into_iter().collect(),
+            };
+            for o in owned_list {
+                if o.note.amount == 0 || o.note.app_tag != [0; 32] {
+                    continue;
+                }
+                let cm = o.note.commitment();
+                let Some(at) = leaves.iter().position(|l| l.0 == cm) else { continue };
+                let nf = self.nullifier(&cm, at as u64, scope);
+                if spent.iter().any(|x| x.0 == nf) || picked.iter().any(|p| p.2 == nf) {
+                    continue;
+                }
+                let mut mint = [0u8; 32];
+                let mut decimals = 0u8;
+                let mut bridge_opening: &[u8] = &[];
+                if o.note.asset_id != [0u8; 32] {
+                    let found = bridged.iter().find(|(a, _, _, _)| {
+                        crate::engine::shielded_note::note_asset(*a) == o.note.asset_id
+                    });
+                    let Some((_, m, d, bo)) = found else {
+                        return Err("A private note holds a bridged token whose mint opening was not provided.".into());
+                    };
+                    mint = *m;
+                    decimals = *d;
+                    bridge_opening = *bo;
+                }
+                let (path, _) = tree.opening(at as u32).ok_or("could not open note in tree")?;
+                picked.push((o, at as u32, nf, mint, decimals, bridge_opening, path));
+            }
+        }
+        if picked.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        let push_frame = |buf: &mut Vec<u8>, slice: &[u8]| {
+            buf.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+            buf.extend_from_slice(slice);
+        };
+        let mut buf = Zeroizing::new(Vec::with_capacity(256 + key_shown.len() + notes_opening.len() + told_json.len() + picked.len() * 1_800));
+        buf.extend_from_slice(if direct { b"SSQESCD1" } else { b"SSQESCN1" });
+        buf.extend_from_slice(instance);
+        buf.extend_from_slice(vault);
+        buf.extend_from_slice(state_root);
+        buf.extend_from_slice(&inbox.to_le_bytes());
+        buf.extend_from_slice(to);
+        buf.extend_from_slice(exit_verifier);
+        buf.push(exit_tier);
+        buf.extend_from_slice(notes_account);
+        buf.extend_from_slice(scope);
+        buf.extend_from_slice(&root);
+        buf.extend_from_slice(seed);
+        push_frame(&mut buf, key_shown);
+        push_frame(&mut buf, notes_opening);
+        push_frame(&mut buf, told_json);
+        buf.extend_from_slice(&(picked.len() as u32).to_le_bytes());
+
+        let mut summary = Vec::with_capacity(picked.len());
+        for (o, at, nf, mint, decimals, bo, path) in picked {
+            buf.extend_from_slice(&self.spend[..]);
+            buf.extend_from_slice(&o.guard);
+            buf.extend_from_slice(&o.note.owner_root);
+            buf.extend_from_slice(&o.note.asset_id);
+            buf.extend_from_slice(&o.note.amount.to_le_bytes());
+            buf.extend_from_slice(&o.note.salt);
+            buf.extend_from_slice(&at.to_le_bytes());
+            buf.extend_from_slice(&nf);
+            buf.extend_from_slice(&mint);
+            buf.push(decimals);
+            push_frame(&mut buf, bo);
+            buf.push(path.len() as u8);
+            for s in &path {
+                buf.push(s.position);
+                for sib in &s.siblings {
+                    buf.extend_from_slice(sib);
+                }
+            }
+            summary.push(crate::intent::FrozenNoteOut {
+                nullifier: Hex(nf),
+                amount: Num(o.note.amount),
+                mint: (mint != [0u8; 32]).then_some(Hex(mint)),
+                decimals,
+            });
+        }
+        Ok((Some(buf), summary))
+    }
 }

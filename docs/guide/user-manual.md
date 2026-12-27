@@ -67,7 +67,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 | Your wallet is of | If you lose the device | If the network ends |
 |---|---|---|
 | A recovery code of 72 letters and digits | The code opens it anywhere | Keep the code and settled proof data |
-| A passkey | It is there if your passkey manager has it elsewhere. There is no code | **No command takes your account or its private notes out yet** |
+| A passkey | It is there if your passkey manager has it elsewhere. There is no code | **Frozen exit** on the same site takes out your account, its private notes and unclaimed payment links ([how](following.md#leave-from-the-web-wallet)). No command does it by itself, so if the site goes, the way out goes |
 | A passkey that can only sign | You need the recovery code, which you see when you make the wallet. This browser stores the wallet, and the passkey does not encrypt it | Keep the recovery code and settled proof data |
 | Your Solana wallet | The same Solana wallet makes it again | Keep the recovery code and settled proof data |
 
@@ -237,9 +237,10 @@ Take money out of pools, books, halls, markets, contracts and agents back into y
 
 1. `solana-squared vault --manifest network.toml` says after which slot the vault may be frozen, and which vault it is.
 2. After that slot anybody runs `solana-squared wind-out`.
-3. `reclaim` takes out a deposit that no batch took, `claim` a settled withdrawal, `escape --address … --to …` an account, `escape --notes` private notes. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone) has every kind of thing and its command.
+3. **In the web wallet**, press **Frozen exit**: it takes out your account, private notes and unclaimed payment links together, also for a passkey ([step by step](following.md#leave-from-the-web-wallet)).
+4. **By command**, `reclaim` takes out a deposit that no batch took, `claim` a settled withdrawal, `escape --address … --to …` an account, `escape --notes` private notes. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone) has every kind of thing and its command.
 
-**What does not leave**: what lies in a pool, a book, a hall, a market, a contract or an agent; a test token; and, until there is a command, an account that a passkey made and a payment link that nobody has claimed. Take those back while batches settle.
+**What does not leave**: what lies in a pool, a book, a hall, a market, a contract or an agent; a [wallet of three devices](http-api.md#a-wallet-of-three-devices); and a test token. Take those back while batches settle.
 
 A vault beside a verifier has no step 2: the first `reclaim`, or `escape` of an account, after the time freezes it. `escape --notes` and `--flow-order` need it frozen already. No public network has one.
 

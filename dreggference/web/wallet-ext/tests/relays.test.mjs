@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { Node, Solana, behindRelays, privateNodeUrl, resetRelayCache, transportStatus } from "../src/node.ts";
+import { Node, Solana, Unanswered, behindRelays, privateNodeUrl, resetRelayCache, transportStatus } from "../src/node.ts";
 
 /** A server that answers `says(path, body)` with a status and a body, and what it was asked. */
 async function serving(t, says) {
@@ -88,4 +88,34 @@ test("transportStatus honestly distinguishes 2-hop onion, remote advertised rela
   await gwNode.state();
   assert.ok(gw.asked.includes("/pool/buckets?from=0&to=18446744073709551615"), "must query uniform from=0 behind relays");
   assert.equal(gw.asked.some(p => p.includes("from=1") || p.includes("leaves=")), false, "must never leak user cursors behind relays");
+});
+
+/** As much of IndexedDB as one store of answers takes. */
+function store() {
+  const kept = new Map(), later = result => { const r = { result }; queueMicrotask(() => { r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; };
+  const names = { put: (v, k) => later(void kept.set(k, v)), get: k => later(kept.get(k)) };
+  return { open: () => later({ createObjectStore() {}, close() {}, transaction: () => ({ objectStore: () => names }) }) };
+}
+
+test("a silent node on this machine is gone around only where it said that it is no gateway", async t => {
+  const had = globalThis.indexedDB, fetches = globalThis.fetch;
+  t.after(() => { globalThis.indexedDB = had; globalThis.fetch = fetches; resetRelayCache(); });
+  globalThis.indexedDB = store();
+  let says;
+  globalThis.fetch = async () => { if (!says) throw new TypeError("fetch failed"); return new Response(JSON.stringify(says)); };
+  const [plain, gateway, unwell, stranger] = [1, 2, 3, 4].map(n => `http://127.0.0.1:1${n}000/node`);
+  says = { error: "no such thing here" };
+  assert.equal(await behindRelays(plain), false);
+  says = { ok: { relays: 2 } };
+  assert.equal(await behindRelays(gateway), true);
+  // It was a plain node once, and a gateway that is unwell answers there now.
+  says = { error: "no such thing here" };
+  assert.equal(await behindRelays(unwell), false);
+  resetRelayCache();
+  says = { ok: { relays: 2, healthy: false } };
+  await assert.rejects(behindRelays(unwell), Unanswered);
+  says = undefined;
+  resetRelayCache();
+  assert.equal(await behindRelays(plain), false, "it may be left alone");
+  for (const node of [gateway, unwell, stranger]) await assert.rejects(behindRelays(node), Unanswered, node);
 });

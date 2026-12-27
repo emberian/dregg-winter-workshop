@@ -4,7 +4,7 @@
 // `SolanaSquaredBook.Follow`, `holder_leaves_with_a_page`). None of it is secret but whose account it is. `solana-squared escape --kept` takes the account out by it.
 import type { NodeAccount } from "./node.ts";
 
-export type Page = Pick<NodeAccount, "owner_hex" | "data_hex" | "escape"> & { seq: string; lamports: string; nonce: string | null; account_hex: string; opening_hex: string };
+export type Page = Pick<NodeAccount, "owner_hex" | "data_hex" | "escape" | "bridged"> & { seq: string; lamports: string; nonce: string | null; account_hex: string; opening_hex: string };
 /** `kept`: the newest first. */
 export type WayOut = { vault: string; address: string; kept: Page[] };
 
@@ -13,10 +13,10 @@ const MOST = 8;
 
 /** `had` with what the node showed, and the module checked, of the account at `address`: nothing when that says nothing new. */
 export function withPage(had: WayOut | undefined, vault: string, address: string, a: NodeAccount): WayOut | undefined {
-  const { seq, lamports, nonce = null, account_hex, opening_hex, owner_hex, data_hex, escape } = a;
+  const { seq, lamports, nonce = null, account_hex, opening_hex, owner_hex, data_hex, escape, bridged } = a;
   if (seq === undefined || lamports === undefined || account_hex === undefined || opening_hex === undefined) return undefined;
   const old = had?.vault === vault && had.address === address ? had.kept : [];
   if (old.some(p => p.seq === seq && p.opening_hex === opening_hex)) return undefined;
-  const now: Page = { seq, lamports, nonce, account_hex, opening_hex, owner_hex, data_hex, escape };
+  const now: Page = { seq, lamports, nonce, account_hex, opening_hex, owner_hex, data_hex, escape, ...(bridged ? { bridged } : {}) };
   return { vault, address, kept: [now, ...old.filter(p => p.seq !== seq)].sort((a, b) => Number(BigInt(b.seq) - BigInt(a.seq))).slice(0, MOST) };
 }

@@ -2107,9 +2107,13 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
 
 def browser_programs(g):
     """A failed build may have left an older image at the same path."""
-    if not g["filters"].endswith(("demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs")):
+    if g["filters"].endswith(("demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs", "frozen-network.mjs")):
+        needs = ("SOLANA_SQUARED_SBF_SO", "DSIG_SOLANA_SBF_SO")
+    elif g["filters"].endswith("frozen-escape-journey.mjs"):
+        needs = ("DSIG_SOLANA_SBF_SO",)
+    else:
         return ""
-    for var in ("SOLANA_SQUARED_SBF_SO", "DSIG_SOLANA_SBF_SO"):
+    for var in needs:
         if S["sbf"].get(var, {}).get("status") != "green":
             return f"waiting for the batch to build {var}"
     return ""

@@ -27,12 +27,15 @@ pub struct NoteOut<'a> {
     pub unspent: &'a [Vec<u8>],
 }
 
-/// What the vault of `m` is shown of its ledger's name (`dsig_solana_wire::ledger_name::instance`).
-fn named(m: &NetworkManifest) -> Result<Vec<u8>, String> {
-    let keys = m.execution.keys()?;
-    let keys = [&[keys.len() as u8][..], keys.as_flattened()].concat();
-    let parts = m.step_chain()?.shown(&panzk_zkvm::solana_squared::evidence::World::default()).ok_or("a ledger of programs that are not here")?;
-    Ok([keys, parts].concat())
+impl NetworkManifest {
+    /// What the vault is shown of the ledger name (ledger_name::instance).
+    /// The browser saves these same bytes before the network goes away.
+    pub(crate) fn note_ledger_name(&self) -> Result<Vec<u8>, String> {
+        let keys = self.execution.keys()?;
+        let keys = [&[keys.len() as u8][..], keys.as_flattened()].concat();
+        let parts = self.step_chain()?.shown(&panzk_zkvm::solana_squared::evidence::World::default()).ok_or("a ledger of programs that are not here")?;
+        Ok([keys, parts].concat())
+    }
 }
 
 /// Only the public statement, proof and paths travel to the verifier and vault.
@@ -107,7 +110,7 @@ impl<R: L1Rpc> VaultClient<R> {
         if self.rpc.heads(&[run], 0)?.iter().any(Option::is_some) {
             units += close()?;
         }
-        let begun = [&[n.op][..], &salt, &named(m)?, &n.opening].concat();
+        let begun = [&[n.op][..], &salt, &m.note_ledger_name()?, &n.opening].concat();
         units += self.send(&[self.ix(vec![signer(payer), ro(self.vault()), rw(run), ro(SYSTEM)], begun)], &[payer], HEAVY_UNITS).map_err(|e| format!("the vault does not begin with this note: {e}"))?;
         for (i, item) in n.items.iter().enumerate() {
             let own = vec![signer(payer), rw(run)];

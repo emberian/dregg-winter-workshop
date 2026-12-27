@@ -5,10 +5,11 @@ import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
 import { Node, type NodeState, type TransportStatus, baseUrl, behindRelays, transportStatus } from "../wallet-ext/src/node";
 import { fetched } from "../wallet-ext/src/prover";
-import { type Network, networkOf } from "../wallet-ext/src/wallet";
+import { type Network, networkOf, readNetwork } from "../wallet-ext/src/wallet";
 import { unhex } from "../wallet-ext/src/wire";
 import { type Header, type RawBatch, type Step, evidence, header, steps } from "./batch";
 import { concat, said } from "./format";
+import { exitFile, keepExitFile } from "./lib/exit_file";
 import walletModule from "./wasm/wallet.wasm?url";
 
 /** Where `solana-squared localnet up` serves wallets. */
@@ -90,7 +91,8 @@ let keyless: Promise<Core> | undefined;
 /** The module with no keys in it. */
 export const checker = () => keyless ??= walletBytes().then(b => Core.load(b)).catch(e => { keyless = undefined; throw e; });
 
-const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted/";
+const PINS = "solana2/pins", NODE = "solana2/node", RESTARTED = "solana2/restarted/", LAST_NET = "solana2/last-network/";
+const FOLLOWER = (import.meta.env.VITE_SOLANA2_FOLLOWER as string | undefined)?.trim();
 const pins = (): Record<string, string> => JSON.parse(localStorage.getItem(PINS) ?? "{}") as Record<string, string>;
 
 /** The node that this page begins with on one unified proof-settled network. */
@@ -124,15 +126,32 @@ export function createChain() {
   const [pace, setPace] = createSignal(SETTLES);
   /** Whether the network of this page's own server is a new one since this browser was here last, and no account was opened on it from here yet. */
   const [restarted, setRestarted] = createSignal(false);
+  const [savedExit, setSavedExit] = createSignal<number>(), [exitProblem, setExitProblem] = createSignal<string>();
+  let saving = false;
   let run = 0, lastSettled: { at: number; waited: boolean } | undefined;
 
   const note = (text: string, seq?: number) => setSeen(l => [{ at: Date.now(), text, ...(seq !== undefined && { seq }) }, ...l].slice(0, 40));
 
   /** What a visit begins with, asked at once and not one after the other: whether the network is the pinned one is looked at before any of it is used. */
-  type First = { status: Promise<Status>; state: Promise<NodeState> };
+  type First = { status: Promise<{ value: Status; headers: Headers }>; state: Promise<NodeState> };
+  // Watch settlements even when no new batch was certified. The site can advertise
+  // a follower under the node URL, or name one separately for its home network.
+  async function keep(n: Network, mine: number, seq: number, beside: boolean) {
+    if (saving || !Number.isSafeInteger(seq) || seq <= (savedExit() ?? 0)) return;
+    const configured = n.sequencer === HOME && transport()?.mode === "direct" && FOLLOWER;
+    if (!beside && !configured) return;
+    saving = true;
+    try {
+      const at = beside ? n.sequencer : baseUrl(configured, "backup follower");
+      const saved = await keepExitFile(n, at, seq);
+      if (mine === run) { setSavedExit(saved); setExitProblem(undefined); }
+    } catch (e) {
+      if (mine === run) setExitProblem(said(e));
+    } finally { saving = false; }
+  }
   let windowRead = 0;
   async function look(node: Node, mine: number, n: Network, first?: First) {
-    const s = await (first?.status ?? asked<Status>(node, "/status"));
+    const { value: s, headers } = await (first?.status ?? responseOf<Status>(node, "/status"));
     if (mine !== run) return;
     const settled = status()?.vault?.seq;
     if (settled !== undefined && s.vault && s.vault.seq > settled) {
@@ -142,6 +161,7 @@ export function createChain() {
       lastSettled = { at: Date.now(), waited: (s.certified_seq ?? -1) >= s.vault.seq };
     }
     setStatus(s);
+    if (s.vault) void keep(n, mine, s.vault.seq, headers.get("X-Solana2-Exit") === "1");
     // The node asks a producer for this. When none answers, the rest is still there.
     if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
     // A failed opening changes window[].shut without advancing the certified batch.
@@ -195,9 +215,10 @@ export function createChain() {
       setUrl(at); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
       setNetwork(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
       setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
+      setSavedExit(undefined); setExitProblem(undefined);
     });
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
-    let first: First | undefined = { status: asked<Status>(node, "/status"), state: node.state() };
+    let first: First | undefined = { status: responseOf<Status>(node, "/status"), state: node.state() };
     // The module is needed for all that follows. What fails here is asked again below, and said there.
     for (const x of [first.status, first.state, checker()]) x.catch(() => undefined);
     // Whoever serves this page chooses its node too, so a pin of that one protects nobody from them: a new network there is taken, and said.
@@ -248,6 +269,7 @@ export function createChain() {
           if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED + got.vault, "1");
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
+          localStorage.setItem(LAST_NET + node.url, JSON.stringify(got));
           setRuns(runsOf(raw));
           setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
           const tx = await transportStatus(node.url, got.relays, got.onionGateway, { vault: got.vault, anchor: got.anchor });
@@ -258,7 +280,25 @@ export function createChain() {
         const begins = first; first = undefined;
         await look(node, mine, n, begins);
         if (mine === run) setLink({ is: "up" });
-      } catch (e) { if (mine === run) setLink({ is: "down", why: said(e) }); }
+      } catch (e) {
+        if (!n) {
+          // If every network node is down, restore the last pinned Network descriptor from this
+          // browser so the frozen-vault exit door (#/you/escape) can still talk directly to Solana RPC.
+          try {
+            const raw = localStorage.getItem(LAST_NET + node.url);
+            if (raw) {
+              const cached = readNetwork(JSON.parse(raw));
+              if (mine === run && pins()[node.url] === cached.anchor) {
+                setNetwork(n = cached);
+                void exitFile(cached).then(file => {
+                  if (mine === run && file && file.seq > (savedExit() ?? 0)) setSavedExit(file.seq);
+                }, () => undefined);
+              }
+            }
+          } catch {}
+        }
+        if (mine === run) setLink({ is: "down", why: said(e) });
+      }
       if (mine === run && (link().is === "down" || light()?.hasOwnProperty("error")) && await replaced() && mine === run) { location.reload(); return; }
       // A header that this page cannot read, where the server has a newer page: the one that is open is of the release before. The newer one finds nothing newer, so this happens once.
       if (mine === run && light()?.hasOwnProperty("error") && await renewed() && mine === run) { location.reload(); return; }
@@ -290,7 +330,7 @@ export function createChain() {
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
-    url, link, network, transport, status, state, light, seen, stranger, restarted, round, batch,
+    url, link, network, transport, status, state, light, seen, stranger, restarted, round, batch, savedExit, exitProblem,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),
@@ -304,9 +344,13 @@ export function createChain() {
 export type Chain = ReturnType<typeof createChain>;
 
 export async function asked<T>(node: Node, path: string): Promise<T> {
+  return (await responseOf<T>(node, path)).value;
+}
+
+async function responseOf<T>(node: Node, path: string) {
   let r: Response;
   try { r = await fetch(node.url + path, { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(20_000) }); } catch { throw new Error("The node does not answer."); }
   const v = await r.json().catch(() => undefined) as { ok?: T; error?: string } | undefined;
   if (v?.ok === undefined) throw new Error("The node: " + (v?.error ?? "HTTP " + r.status));
-  return v.ok;
+  return { value: v.ok, headers: r.headers };
 }

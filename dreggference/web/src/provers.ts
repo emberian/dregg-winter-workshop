@@ -5,16 +5,19 @@ import artModule from "./wasm/art.wasm?url";
 import artThreads from "./wasm/art.threads.wasm?url";
 import credentialsModule from "./wasm/prover.credentials.wasm?url";
 import credentialsThreads from "./wasm/prover.credentials.threads.wasm?url";
+import escapeModule from "./wasm/escape.wasm?url";
+import escapeThreads from "./wasm/escape.threads.wasm?url";
 import namesModule from "./wasm/names.wasm?url";
 import namesThreads from "./wasm/names.threads.wasm?url";
 import proverModule from "./wasm/prover.wasm?url";
 import proverThreads from "./wasm/prover.threads.wasm?url";
 
-export const provers: Record<"spends" | "credentials" | "names" | "pieces", Built> = {
+export const provers: Record<"spends" | "credentials" | "names" | "pieces" | "escape", Built> = {
   spends: { one: proverModule, threads: proverThreads },
   credentials: { one: credentialsModule, threads: credentialsThreads },
   names: { one: namesModule, threads: namesThreads },
   pieces: { one: artModule, threads: artThreads },
+  escape: { one: escapeModule, threads: escapeThreads },
 };
 
 /** Have a prover in the browser's cache before somebody waits for it, once the page has nothing else to do. Not where the user asked their browser to save data. */

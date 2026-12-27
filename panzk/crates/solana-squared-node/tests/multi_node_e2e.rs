@@ -83,6 +83,8 @@ mod faults;
 mod follow;
 #[path = "multi_node/frozen_five.rs"]
 mod frozen_five;
+#[path = "multi_node/frozen_browser.rs"]
+mod frozen_browser;
 #[path = "multi_node/front.rs"]
 mod front;
 #[path = "multi_node/maker.rs"]

@@ -12,7 +12,7 @@ export type Exports = {
   ssq_prewarm?(): void;
 };
 
-export type ProverKind = "spends" | "credentials" | "names" | "pieces";
+export type ProverKind = "spends" | "credentials" | "names" | "pieces" | "escape";
 
 /** Prove `job` and wipe it: what a receiver takes. For something to check, of which nothing is secret, no bytes when it holds. */
 export type Prove = ((job: Uint8Array) => Promise<Uint8Array>) & {
@@ -51,14 +51,17 @@ const PIECE = "DRGAJOB1";
 /** Standard VC trade (`SSQVCJ01`) and scoped (`SSQVCJ02`) jobs. */
 const VC_TRADE = "SSQVCJ01";
 const VC_SCOPED = "SSQVCJ02";
+/** Frozen-vault private-note escape jobs (`SSQESCN1`). */
+const ESCAPE_NOTE = "SSQESCN1";
 const none = () => { throw new Error("There is no GPU here."); };
 const NO_GPU = { dregg_gpu: { code_and_tree: none, multiply: none, factor: none, grind: none } };
 
 /** Which module proves a job. */
-export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; names: T; pieces: T }): T => {
+export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; names: T; pieces: T; escape?: T }): T => {
   const kind = new TextDecoder().decode(job.subarray(0, NAME.length));
   if (kind === NAME || kind === NAME_V2) return of.names;
   if (kind === PIECE) return of.pieces;
+  if ((kind === ESCAPE_NOTE || kind === "SSQESCD1") && of.escape !== undefined) return of.escape;
   if ((kind === VC_TRADE || kind === VC_SCOPED) && of.credentials !== undefined) return of.credentials;
   return of.spends;
 };
@@ -136,9 +139,10 @@ export function prover(
   pieces: () => Promise<BufferSource>,
   warm = true,
   credentials?: () => Promise<BufferSource>,
+  escape?: () => Promise<BufferSource>,
 ): WarmProve {
   type Loader = () => Promise<BufferSource>;
-  const loaders: Record<ProverKind, Loader> = { spends, credentials: credentials ?? spends, names, pieces };
+  const loaders: Record<ProverKind, Loader> = { spends, credentials: credentials ?? spends, names, pieces, escape: escape ?? (() => Promise.reject(new Error("The way out of a frozen vault is on the site, at Frozen exit."))) };
   const modules = new Map<Loader, Promise<WebAssembly.Module>>();
   const instances = new Map<Loader, Exports>();
   const queue = makeQueue();

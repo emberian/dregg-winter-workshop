@@ -463,7 +463,7 @@ function App() {
           {me => <a class="button account-link" href="#/you" title={me().address} aria-label="Your wallet">{short(me().address, 4, 4)}</a>}</Show>
       </div>
     </header>
-    <main id="main" tabindex="-1">
+    <main id="main" tabindex="-1" data-escape-saved={chain.savedExit()}>
       <Show when={place() ? search() : !chain.state()}>
         <div class="lookup" onKeyDown={e => { if (e.key === "Escape") { setSearch(false); document.querySelector<HTMLButtonElement>(".search-trigger")?.focus(); } }}>
           <Search chain={chain} at={place() + "/" + at()} />
@@ -473,9 +473,12 @@ function App() {
       <Show when={missing()}><p class="banner" role="alert">A part of this page did not load, because the server did not answer. It is asked for again. If nothing happens, reload the page.</p></Show>
       <Show when={bad(chain.light()) ? builds() : undefined}>{b => <p class="banner" role="alert">This page cannot check what {chain.network()?.name ?? "the network"} signed last, so parts of it will fail or stay empty. Its checking code is of build <span class="mono">{b().page}</span> and the node runs <span class="mono">{b().node}</span>: one may not read the other’s formats. Reload the page. If this stays, the site is of another release than the network. <a href="#/network/node">Builds and header check</a></p>}</Show>
       <Show when={chain.link().is === "down" && chain.state()}><p class="banner" role="status">The network does not answer at the moment. This page keeps trying, and shows what it read last.</p></Show>
+      <Show when={chain.link().is === "down" && chain.network() && !(place() === "you" && at() === "escape")}>
+        <p class="banner" role="status">If the vault has frozen, <a href="#/you/escape">Frozen exit</a> can recover your balances directly on Solana.</p>
+      </Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
       <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
-      <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. Only SOL can still leave, by a command. Your account and private notes need your recovery code and the last settled records. SOL at a Solana address needs that address’s own key. Settled withdrawals, and deposits that no batch took, need no key of yours. An account that a passkey made has no way out yet. <a href="#/docs/architecture">What leaves, and how</a></p></Show>
+      <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. SOL, bridged tokens, private notes and unclaimed payment links can leave directly on Solana from <a href="#/you/escape">Frozen exit</a> (for both passkey and recovery-code wallets) or by <code>solana-squared escape</code>. Settled withdrawals, and deposits that no batch took, need no key of yours. <a href="#/docs/architecture">What leaves, and how</a></p></Show>
       <Switch fallback={unavailable()}>
         <Match when={place() === "docs"}><Suspense fallback={<div role="status"><h1>Documentation</h1><p>Loading the guide…</p></div>}>
           <Docs at={at()} chain={chain} session={session} />
@@ -494,7 +497,8 @@ function App() {
             <NewApp chain={chain} kind={kind()} />
           </Show>
         </Match>
-        <Match when={!chain.state()}><Offline chain={chain} /></Match>
+        {/* The way out of a frozen vault is for when no node answers, so it is the one page of an account that does not wait for one. */}
+        <Match when={!chain.state() && !(place() === "you" && at() === "escape")}><Offline chain={chain} /></Match>
         <Match when={place() === ""}><Overview chain={chain} session={session} /></Match>
         <Match when={place() === "you"}><You chain={chain} session={session} at={at()} /></Match>
         <Match when={place() === "take" && at()}>{path => <Tagged chain={chain} tag={path().split("/")[1]}><Take chain={chain} session={session} seed={path().split("/")[0]!} /></Tagged>}</Match>

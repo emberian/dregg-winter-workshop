@@ -911,34 +911,44 @@ impl NetworkManifest {
 
     /// What a wallet needs to take its balances out of a frozen vault without a node: the programs, their circuit and the account of private notes.
     fn named_way_out(&self) -> Option<serde_json::Value> {
-        self.custody.as_ref().map(|c| {
-            // Lightweight pure derivation directly from genesis_pool (no PoolEnv::of / VK loading per /network request).
-            let notes_key_shown = self.genesis_pool.as_ref().and_then(|g| {
-                let pool_addr: [u8; 32] = decode_hex_exact("pool_address_hex", &g.pool_address_hex).ok()?;
-                let sk = panzk_zkvm::solana_squared::shielded_amm::ShieldedKey {
-                    asset: g.usd_asset,
-                    pool: panzk_zkvm::solana_squared::solana_key(&pool_addr),
-                    slack: g.shielded_slack,
-                    floor: g.shielded_floor,
-                    epoch_slots: g.epoch_slots,
-                    out: g.way_out().ok(),
-                };
-                Some(hex::encode(
-                    sk.parts(panzk_zkvm::solana_squared::shielded_note::CIRCUITS.each_ref())
-                        .concat(),
-                ))
-            });
-            serde_json::json!({
-                "verifier": hex::encode(c.escape_verifier.unwrap_or(c.decider)),
-                "circuit": hex::encode(c.escape_circuit),
-                "exitVerifier": self.genesis_pool.as_ref().map(|g| g.exit_verifier_hex.trim().to_ascii_lowercase()),
-                "exitTier": self.genesis_pool.as_ref().map(|g| g.exit_tier),
-                "notesAccount": self.genesis_pool.as_ref().map(|g| g.notes_address_hex.trim().to_ascii_lowercase()),
-                "poolAsset": self.genesis_pool.as_ref().map(|g| g.usd_asset.to_string()),
-                "notesKeyShown": notes_key_shown,
-                "sealer": (!self.sealer_pubkey_hex.is_empty()).then(|| self.sealer_pubkey_hex.trim().to_ascii_lowercase()),
-            })
-        })
+        let direct = self.custody.is_none();
+        let (verifier, circuit, named) = match &self.custody {
+            Some(c) => (c.escape_verifier.unwrap_or(c.decider), Some(hex::encode(c.escape_circuit)), None),
+            None => {
+                // The vault reads an opening itself. OPEN checks the ledger name, including
+                // the sealed batch keys. An offline wallet cannot ask a node for these later.
+                (self.program_id().ok()?, None, Some(hex::encode(self.note_ledger_name().ok()?)))
+            }
+        };
+        // Lightweight pure derivation directly from genesis_pool (no PoolEnv::of / VK loading per /network request).
+        let notes_key_shown = self.genesis_pool.as_ref().and_then(|g| {
+            let pool_addr: [u8; 32] = decode_hex_exact("pool_address_hex", &g.pool_address_hex).ok()?;
+            let sk = panzk_zkvm::solana_squared::shielded_amm::ShieldedKey {
+                asset: g.usd_asset,
+                pool: panzk_zkvm::solana_squared::solana_key(&pool_addr),
+                slack: g.shielded_slack,
+                floor: g.shielded_floor,
+                epoch_slots: g.epoch_slots,
+                out: g.way_out().ok(),
+            };
+            Some(hex::encode(
+                sk.parts(panzk_zkvm::solana_squared::shielded_note::CIRCUITS.each_ref())
+                    .concat(),
+            ))
+        });
+        Some(serde_json::json!({
+            "verifier": hex::encode(verifier),
+            "circuit": circuit,
+            "direct": direct,
+            "named": named,
+            "authority": self.authority_pubkey_hex,
+            "exitVerifier": self.genesis_pool.as_ref().map(|g| g.exit_verifier_hex.trim().to_ascii_lowercase()),
+            "exitTier": self.genesis_pool.as_ref().map(|g| g.exit_tier),
+            "notesAccount": self.genesis_pool.as_ref().map(|g| g.notes_address_hex.trim().to_ascii_lowercase()),
+            "poolAsset": self.genesis_pool.as_ref().map(|g| g.usd_asset.to_string()),
+            "notesKeyShown": notes_key_shown,
+            "sealer": (!self.sealer_pubkey_hex.is_empty()).then(|| self.sealer_pubkey_hex.trim().to_ascii_lowercase()),
+        }))
     }
 }
 

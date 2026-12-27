@@ -69,7 +69,7 @@ export type CredentialProver = Pick<Keeper, "presentTrade" | "presentScoped" | "
 export const extension = (): SolanaSquaredWallet | undefined => getWallets().get().find(w => w.name === WALLET_NAME) as SolanaSquaredWallet | undefined;
 
 /** `wasm` is the bytes of `wallet.wasm`, or where they are; `prover` is where `prover.wasm` is, for the standalone worker; `credentials` is where `prover.credentials.wasm` is; `worker` may start a worker with its own prover; `names` and `pieces`, beside the first, are where `names.wasm` and `art.wasm` are, for a page whose users take names or move pieces; `style` the text of `style.css`. */
-type Options = { wasm: BufferSource | string | URL | (() => Promise<BufferSource>); prover?: string | URL; credentials?: string | URL; worker?: () => Worker; names?: string | URL; pieces?: string | URL; style: string; network?: () => Network | undefined };
+type Options = { wasm: BufferSource | string | URL | (() => Promise<BufferSource>); prover?: string | URL; credentials?: string | URL; worker?: () => Worker; names?: string | URL; pieces?: string | URL; escape?: string | URL; style: string; network?: () => Network | undefined };
 type Installed = { wallet: SolanaSquaredWallet; keeper?: Keeper; credentials: CredentialProver };
 
 export function installEmbedded(options: Options): Installed {
@@ -168,6 +168,7 @@ export function prepareEmbedded(options: Options): () => Installed {
           ...(options.credentials ? { credentials: absolute(options.credentials) } : {}),
           ...(options.names ? { names: absolute(options.names) } : {}),
           ...(options.pieces ? { pieces: absolute(options.pieces) } : {}),
+          ...(options.escape ? { escape: absolute(options.escape) } : {}),
         } satisfies StartClerk, [channel.port2, wasm]);
         await rpc.call("ready"); return rpc;
       } catch (e) { close(); throw e; }
