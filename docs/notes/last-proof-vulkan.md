@@ -207,6 +207,27 @@ comparison.
 ### A network whose prover is set to the GPU
 
 `custody_live_batch::live_multiprocess_custody_batch_settles_with_vulkan_last_proof`
-is the gate `last-proof-custody-gpu`, which the integrator runs on hbox. Its
-numbers are not here yet: the first run of it was being built when this note
-was written.
+is the gate `last-proof-custody-gpu`, which the integrator runs on hbox.
+
+One run so far: hbox, 2026-12-27 16:43 EST, this change over main
+`22b8637989`, test profile, eight Rayon threads, load 64 falling to 24.
+
+* The prover started with a Vulkan driver that cannot be loaded ended after
+  36.3 s with `opening last-proof GPU: no suitable Vulkan GPU:
+  vkCreateInstance returned -9 (no driver)` (48.6 s and 56.0 s in two earlier
+  starts, at loads 51 and 76). Nearly all of that is the `k = 18` key, which a
+  node makes before it opens the device.
+* Nine processes. The batch (a deposit, a payment of two legs, an exit) was
+  certified at 3.75 s. The prover's log: `[last-proof] Vulkan GPU device
+  opened: AMD Radeon RX 6750 XT`, then `custody batch 0 for L1: proved in
+  25.7 s`, the key of its first batch included. The vault settled it at
+  121.96 s and paid the exit of 1,500,000 lamports at 122.07 s (7,202 units).
+* The test then failed where it lists the payer's transactions: three, where
+  it expected two. That list was out of date at that base, and main has it
+  mended since `0efacb77298e`. So the run shows a node proving on the device
+  and its batch settling; it is not a green gate. The start before it, at
+  load 76, failed earlier: the prover had not answered `/health` within the
+  120 s that `localnet_up` waits, most of which went into the key.
+
+The logs are with the lane that ran it
+(`~/claude-tmp/fable-q1-h1b-vulkan-lastproof-live-node/evidence/`).
