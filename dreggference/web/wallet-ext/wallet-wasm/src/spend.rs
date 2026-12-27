@@ -668,10 +668,15 @@ impl Shielded {
         if eligible_sum >= u128::from(amount) {
             let held = u64::try_from(eligible_sum).unwrap_or(u64::MAX);
             return Err(format!(
-                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; consolidate up to 8 notes first",
+                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; {}",
                 of_asset(asset, held),
                 eligible.len(),
                 of_asset(asset, amount),
+                if self.key().on_l1() {
+                    "send them in parts, two notes at a time"
+                } else {
+                    "consolidate up to 8 notes first"
+                },
             ));
         }
         let all_has_1_or_2 = all.iter().any(|m| m.owned.note.amount >= amount)

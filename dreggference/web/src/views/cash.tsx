@@ -38,7 +38,11 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
   const [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
-  const held = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset())).reduce((s, n) => s + BigInt(n.amount), 0n);
+  const notesOf = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset()) && BigInt(n.amount) > 0n);
+  const held = (native: boolean) => notesOf(native).reduce((s, n) => s + BigInt(n.amount), 0n);
+  const two = (native: boolean) => notesOf(native).map(n => BigInt(n.amount)).sort((a, b) => a < b ? 1 : a > b ? -1 : 0).slice(0, 2).reduce((s, n) => s + n, 0n);
+  const noteCount = (native: boolean) => notesOf(native).length;
+  const canMerge = () => !proved() && !chain.runs().proved && (chain.state()?.of as { exit?: { legs?: boolean } } | null)?.exit?.legs !== true;
   const shown = () => session.showing() && session.view() !== undefined;
   const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n && BigInt(l.tokens) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
   const show = doing(session.show);
@@ -47,6 +51,8 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
   createEffect(on(() => kind !== "pool" && session.view() !== undefined && !session.elsewhere() && !session.showing() && !session.hasExtension() && !!chain.state()?.of, yes => { if (yes) void show.start(); }));
   const hand: Hand = {
     held: native => shown() ? held(native) : undefined,
+    two: native => shown() ? two(native) : undefined,
+    count: native => shown() ? noteCount(native) : 0,
     show, test,
     add: () => proved() ? () => {
       if (kind === "balance") setWay("add");
@@ -95,7 +101,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
           <Match when={way() === "order"}><Trade chain={chain} session={session} hand={hand} is="order" /></Match>
-          <Match when={way() === "add"}><Add session={session} /></Match>
+          <Match when={way() === "add"}><Add session={session} canMerge={canMerge()} /></Match>
           <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
           <Match when={way() === "receive"}>
             <Receive session={session} asset={proved() ? null : asset()} hand={hand} />
@@ -149,7 +155,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
 }
 
 /** What the wallet has to give, and how it comes to have something. */
-type Hand = { held: (native: boolean) => bigint | undefined; show: Doing; test: Doing;
+type Hand = { held: (native: boolean) => bigint | undefined; two: (native: boolean) => bigint | undefined; count: (native: boolean) => number; show: Doing; test: Doing;
   /** To the form by which the public account pays into notes, where a wallet gets its first ones so. */
   add: () => (() => void) | undefined };
 /** The action's button, or what comes before it: a wallet, a look at its notes, or something in it. */
@@ -272,15 +278,17 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   });
   /** What there is to give: notes, or what the public account holds. */
   const has = () => { if (!open) return p.hand.held(!sell()); const a = account(); return a ? BigInt(sell() ? a.tokens : a.lamports) : undefined; };
+  const most = () => open ? has() : p.hand.two(!sell());
   const short = () => { const n = give(), h = has(); return n !== undefined && h !== undefined && n > h; };
   /** For one SOL, by this very amount. */
   const rate = () => { const n = give(), got = pays(); if (!n || !got) return; const [sol_, usd] = sell() ? [Number(got) / 1e9, Number(n) / 1e6] : [Number(n) / 1e9, Number(got) / 1e6]; return usd / sol_; };
   const turn = () => { const got = pays(); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
   return <><div class="form" onInput={go.clear}>
-    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
+    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={most()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
       <Turn turn={turn} />
       <Show when={p.is === "limit"} fallback={<Sum name="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `Current estimate ${out(pays()!)}`} /></Show></div>
+    <Show when={!open && p.hand.count(!sell()) > 2}><p class="fine" role="status">You have {p.hand.count(!sell())} notes; send them in parts, two at a time.</p></Show>
     <Show when={!open} fallback={<p class="fine">Your order and account are public. The next batch fills the order if the price meets your minimum.</p>}>
       <Show when={buyLot()}>{cost => <p class="fine">One lot at the current price costs {sol(cost())}, including fees.</p>}</Show>
       <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
@@ -322,7 +330,7 @@ const denominations = [1_000_000n, 10_000_000n, 100_000_000n, 1_000_000_000n];
 
 /** Each shield pays its own fee and has a separate receipt. A later refusal
  * cannot roll back the earlier deposits. Never retry an uncertain payment. */
-function Add(p: { session: Session }) {
+function Add(p: { session: Session; canMerge: boolean }) {
   const [amount, setAmount] = createSignal(""), [split, setSplit] = createSignal(false);
   const [completed, setCompleted] = createSignal(0);
   const account = () => good(p.session.view()?.account), open = doing(() => p.session.start("new"));
@@ -330,7 +338,7 @@ function Add(p: { session: Session }) {
   const plan = createMemo(() => {
     const total = units(amount(), 9);
     if (!total) return [];
-    if (!split()) return [total];
+    if (!p.canMerge || !split()) return [total];
     let left = total;
     const notes: bigint[] = [];
     for (const n of [...denominations].reverse()) {
@@ -377,11 +385,13 @@ function Add(p: { session: Session }) {
   return <div class="form" onInput={go.clear}>
     <fieldset class="balance-lookup" disabled={busy()}>
       <Sum name="You add" label="Amount" of="SOL" value={amount()} set={v => { setAmount(v); setSplit(false); }} most={most()} has={most() === undefined ? undefined : dial(most()!, 9) + " SOL in your public account"} />
-      <button type="button" aria-pressed={split()} disabled={!units(amount(), 9)} onClick={() => { setSplit(!split()); go.clear(); }}>
-        {split() ? "Use one exact note" : "Split into standard notes"}
-      </button>
+      <Show when={p.canMerge}>
+        <button type="button" aria-pressed={split()} disabled={!units(amount(), 9)} onClick={() => { setSplit(!split()); go.clear(); }}>
+          {split() ? "Use one exact note" : "Split into standard notes"}
+        </button>
+      </Show>
     </fieldset>
-    <Show when={split()}>
+    <Show when={p.canMerge && split()}>
       <p class="fine">Up to eight separate deposits, largest first. Each needs approval. Confirmed deposits stay paid if you stop.</p>
       <p role="status">{plan().map(sol).join(" + ") || "Enter at least 0.001 SOL."}</p>
     </Show>
@@ -402,24 +412,38 @@ function Add(p: { session: Session }) {
 
 function Send(p: { session: Session; hand: Hand }) {
   const [amount, setAmount] = createSignal(""), to = addressed(p.session, "solana");
+  const two = () => p.hand.two(true);
+  const most = () => { const n = two(); return n === undefined ? undefined : n > FEE ? n - FEE : 0n; };
+  const count = () => p.hand.count(true);
+  const sendAmount = () => units(amount(), 9);
   const go = doing(async () => {
-    const n = units(amount(), 9);
+    const n = sendAmount();
     if (!n) throw new Error("Enter an amount of SOL above zero.");
     const target = await to.solanaAddress();
-    return p.session.act(x => x.exit(target, n));
+    const entry = await p.session.act(x => x.exit(target, n));
+    setAmount("");
+    return entry || "Sent. Solana pays it out once the batch has settled.";
   });
   return <><div class="form" onInput={go.clear}>
-    <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={p.hand.held(true)} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
-    <Show when={p.hand.held(true)}>{held => <>
-      <Show when={p.session.view()?.notes.some(n => !n.spent && n.asset === "0" && BigInt(n.amount) === units(amount(), 9))}>
+    <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={most()} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
+    <Show when={count() > 2}>
+      <p class="fine" role="status">You have {count()} notes; send them in parts, two at a time.</p>
+    </Show>
+    <Lines of={[
+      ["Fee", sol(FEE), "quiet"],
+      sendAmount() ? ["Total from notes", sol(sendAmount()! + FEE)] : false,
+    ]} />
+    <Show when={most()}>{cap => <>
+      <Show when={sendAmount() && p.session.view()?.notes.some(n => !n.spent && n.asset === "0" && (BigInt(n.amount) === sendAmount() || BigInt(n.amount) === sendAmount()! + FEE))}>
         <p class="notice" role="status">This matches an entire note. A public deposit for the same amount could identify you.</p>
       </Show>
-      <div class="actions"><For each={denominations.filter(n => n <= held())}>{n =>
+      <div class="actions"><For each={denominations.filter(n => n <= cap())}>{n =>
         <button type="button" onClick={() => { setAmount(decimal(n, 9)); go.clear(); }}>{sol(n)}</button>}</For></div>
       <p class="fine">Choose a round amount to leave change in the pool. Timing and repeated transfers can still link deposits and exits.</p>
     </>}</Show>
     <To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" />
     <Do session={p.session} hand={p.hand}><Go of={go} name="Send to Solana" busy="Proving on this device…" /></Do></div>
+    <p class="fine">Only SOL can leave to Solana here. Private {TOKEN} stays in notes until you swap it to SOL.</p>
     <p class="fine">The amount and recipient are public on Solana. The payment must be collected after settlement. Collecting it yourself under <a href="#/you/crossing">Move SOL</a> also reveals your wallet address on Solana.</p></>;
 }
 

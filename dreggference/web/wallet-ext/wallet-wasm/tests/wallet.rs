@@ -1262,6 +1262,13 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let too_fragmented = json!({ "shieldedExit": { "of": of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
     assert!(review(&too_fragmented)["refused"].as_str().unwrap().contains("consolidate up to 8 notes first"));
 
+    let mut l1_of = of.clone();
+    l1_of["exit"]["legs"] = json!(true);
+    l1_of["exit"]["key"] = json!(hex(&solana2_prover::shielded_note::SPEND_KEY_SBF));
+    let l1_fragmented = json!({ "shieldedExit": { "of": l1_of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
+    let l1_refused = review(&l1_fragmented)["refused"].as_str().unwrap().to_string();
+    assert!(l1_refused.contains("send them in parts, two notes at a time") && !l1_refused.contains("consolidate"), "{l1_refused}");
+
     // Select the key after note selection. A three-note request needs the four-slot key.
     for (cap, key) in [(2, CONSOLIDATE_TWO_CIRCUIT), (3, CONSOLIDATE_FOUR_CIRCUIT)] {
         let req = json!({ "shieldedConsolidate": { "of": of, "asset": "0", "maxNotes": cap } });
