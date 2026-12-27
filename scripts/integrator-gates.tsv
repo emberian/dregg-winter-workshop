@@ -45,6 +45,7 @@ mesh-market	panzk-zkvm	lib	-	pool5_joinsplit_poi::tests::association_batch_prove
 mesh-market	dreggference-wire	lib	-	pool5_association init_rejects_zero_or_equal_vk_digests pool5_state_load_enforces_vk_distinctness_invariant market_pool_init_requires_five_keys_and_explicit_tier	light	-	-
 mesh-market	dreggference-node	lib	-	pool5_events	light	-	-
 mesh-market	dreggference-wire	lib	-	pool5_memo	light	-	-
+naming	oblivious-naming	lib	-	remote::notes::tests::altered_matrix_rejected_before_any_key_read	light	-	--exact
 naming	oblivious-naming	lib	-	tests::principals tests::naming_scoped_reader_sidecar_authentication tests::four_pki_modes_and_unified_address_resolver tests::a_name_is_looked_up_over_bytes_alone tests::one_step_zero_reveal mail::tests persistence::tests forced::tests	light	-	--nocapture
 naming	oblivious-naming	lib	-	silent_preonboard::tests::	light	-	--nocapture
 naming	oblivious-naming	lib	-	toprf::v4::tests::	light	-	-
@@ -64,6 +65,7 @@ naming	panzk-zkvm	lib	-	oblivious_directory_account::	light	-	-
 naming	panzk-zkvm	test:named_invoice_lifecycle	-	named_eth_and_base_invoices_open_only_the_recipients_notes	light	-	--exact
 naming	panzk-zkvm	lib	-	a_note_box_requires_its_committed_record	light	-	-
 naming	solana-squared-node	lib	-	land_note_preserves_recipient_discovery	light	-	-
+onion-authmesh	dregg-onion	lib	-	wallet::tests::dual_mac_cells_reject_nonzero_padding	light	-	--exact
 onion-authmesh	dregg-onion	lib	-	hornet::	light	-	--test-threads=1
 onion-authmesh	dregg-onion	lib	-	stamps::	light	-	--test-threads=1
 onion-authmesh	dregg-onion	lib	-	conveyor:: coded:: relay_pay:: descriptor::	light	-	-

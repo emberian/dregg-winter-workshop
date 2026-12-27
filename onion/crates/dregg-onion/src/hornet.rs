@@ -939,6 +939,12 @@ impl RelayNode {
     /// Generate a fresh relay with OS-random epoch `ML-KEM-768` + `Decaf448` keypairs, a signed
     /// `ROLE_ONION_RELAY` `NodeDescriptor` binding `mlkem768_ek_hash`, and rotating `SV_e, SV_{e-1}`.
     pub fn new(id: u32) -> Self {
+        Self::with_epoch_key(id, &generate_worker_keypair())
+    }
+
+    /// Use an operator-pinned hybrid key for this epoch. Each connection has
+    /// its own packet clock and preauthentication table.
+    pub fn with_epoch_key(id: u32, key: &WorkerKeypair) -> Self {
         let mut rng = OsRng;
         let signing_key = Ed448SigningKey::from_rng(&mut rng);
         let x448_pk = X448Secret::from_rng(&mut rng).public_key();
@@ -948,9 +954,9 @@ impl RelayNode {
             asn: 64512u32.wrapping_add(id),
             operator_tag,
         };
-        let kem_dk_current = Arc::new(MlKem768DecapsKey::from_rng(&mut rng));
+        let kem_dk_current = key.kem_dk.clone();
         let kem_dk_prev = Arc::new(MlKem768DecapsKey::from_rng(&mut rng));
-        let sk_current = Decaf448Scalar::random(&mut rng);
+        let sk_current = key.dh_sk.clone();
         let sk_prev = Decaf448Scalar::random(&mut rng);
         let onion_pk = RelayOnionPublicKey {
             mlkem768_ek: *kem_dk_current.encapsulation_key(),
@@ -1593,6 +1599,17 @@ impl RelayNode {
         hop_index: u8,
         cell: &[u8],
     ) -> Result<NestedSetupHopOutput, HornetError> {
+        self.nested_hop(hop_index, cell, None)
+    }
+
+    /// Spend this hop's relay-bound pass and open its separate PayWord
+    /// envelope. The operator verifies payment before releasing next_cell.
+    pub fn paid_hop(&self, hop_index: u8, cell: &[u8], verifier: &mut RelayStampVerifier) -> Result<NestedSetupHopOutput, HornetError> {
+        if verifier.relay_id() != self.id || hop_index as usize >= HOPS { return Err(HornetError::NestedSetupFormat); }
+        self.nested_hop(hop_index, cell, Some(verifier))
+    }
+
+    fn nested_hop(&self, hop_index: u8, cell: &[u8], verifier: Option<&mut RelayStampVerifier>) -> Result<NestedSetupHopOutput, HornetError> {
         if cell.len() < NESTED_SETUP_HDR_LEN + SETUP_CAPSULE_LEN
             || &cell[..8] != NESTED_SETUP_MAGIC
             || cell[8] != hop_index
@@ -1612,8 +1629,20 @@ impl RelayNode {
             &cell[NESTED_SETUP_HDR_LEN..NESTED_SETUP_HDR_LEN + SETUP_CAPSULE_LEN],
         )?;
         let enc_meta = &cell[NESTED_SETUP_HDR_LEN + SETUP_CAPSULE_LEN..base_len];
-        let (own, setup_key) = self.process_pq_setup_inner(&capsule, enc_meta, None)?;
-        let downstream = &cell[base_len..];
+        let paid = verifier.is_some();
+        let (own, setup_key) = self.process_pq_setup_inner(&capsule, enc_meta, verifier)?;
+        let mut downstream = &cell[base_len..];
+        let mut tick = Zeroizing::new(Vec::new());
+        if paid {
+            let (sealed, tail) = downstream.split_at_checked(crate::relay_pay::HOP_TICK_ENVELOPE_BYTES + NESTED_SETUP_SEAL_OVERHEAD)
+                .ok_or(HornetError::NestedSetupFormat)?;
+            let key = nested_setup_key(&setup_key, 2, self.id, hop_index, &capsule, enc_meta);
+            *tick = nested_setup_open(&key, sealed)?;
+            if !tick.starts_with(&derive_relay_pay_session(&derive_hop_fwd_key(&setup_key))) {
+                return Err(HornetError::NestedSetupFormat);
+            }
+            downstream = tail;
+        }
         let next_cell = if usize::from(hop_index) + 1 < HOPS {
             if downstream.len() <= NESTED_SETUP_SEAL_OVERHEAD {
                 return Err(HornetError::NestedSetupFormat);
@@ -1628,6 +1657,7 @@ impl RelayNode {
         };
         let reply_key = nested_setup_key(&setup_key, 1, self.id, hop_index, &capsule, enc_meta);
         Ok(NestedSetupHopOutput {
+            meta: own.meta, tick,
             own_reply: own.encrypted_reply,
             next_cell,
             reply_key,
@@ -2011,14 +2041,16 @@ pub struct PqSetupHopOutput {
 }
 
 /// Relay-local nested setup state. It is consumed as soon as the downstream setup reply is sealed.
-pub(crate) struct NestedSetupHopOutput {
+pub struct NestedSetupHopOutput {
+    pub meta: SetupMeta,
+    pub tick: Zeroizing<Vec<u8>>,
     own_reply: [u8; SETUP_REPLY_SEALED_LEN],
-    pub(crate) next_cell: Vec<u8>,
+    pub next_cell: Vec<u8>,
     reply_key: Zeroizing<[u8; 32]>,
 }
 
 impl NestedSetupHopOutput {
-    pub(crate) fn seal_reply(self, downstream_reply: &[u8]) -> Result<Vec<u8>, HornetError> {
+    pub fn seal_reply(self, downstream_reply: &[u8]) -> Result<Vec<u8>, HornetError> {
         let mut plain = Zeroizing::new(Vec::with_capacity(
             SETUP_REPLY_SEALED_LEN + downstream_reply.len(),
         ));
@@ -2918,6 +2950,18 @@ impl PendingPqSetup {
     /// Build `capsule_1 || meta_1 || Enc_k1(capsule_2 || meta_2 || Enc_k2(capsule_3 || meta_3))`.
     /// Every layer's key binds the relay id, hop index, capsule, and encrypted metadata transcript.
     pub(crate) fn build_nested_setup_cell(&self) -> Result<Vec<u8>, HornetError> {
+        self.nested_cell(None)
+    }
+
+    pub fn pay_sessions(&self) -> [[u8; 32]; HOPS] {
+        std::array::from_fn(|i| derive_relay_pay_session(&derive_hop_fwd_key(&self.keys[i])))
+    }
+
+    pub fn paid_cell(&self, ticks: &[[u8; crate::relay_pay::HOP_TICK_ENVELOPE_BYTES]; HOPS]) -> Result<Vec<u8>, HornetError> {
+        self.nested_cell(Some(ticks))
+    }
+
+    fn nested_cell(&self, ticks: Option<&[[u8; crate::relay_pay::HOP_TICK_ENVELOPE_BYTES]; HOPS]>) -> Result<Vec<u8>, HornetError> {
         let mut downstream = Zeroizing::new(Vec::new());
         for i in (0..HOPS).rev() {
             let meta_len = u32::try_from(self.enc_metas[i].len())
@@ -2934,6 +2978,10 @@ impl PendingPqSetup {
             cell.extend_from_slice(&meta_len.to_le_bytes());
             cell.extend_from_slice(&self.capsules[i].to_bytes());
             cell.extend_from_slice(&self.enc_metas[i]);
+            if let Some(ticks) = ticks {
+                let key = nested_setup_key(&self.keys[i], 2, self.relay_ids[i], i as u8, &self.capsules[i], &self.enc_metas[i]);
+                cell.extend_from_slice(&nested_setup_seal(&key, &ticks[i])?);
+            }
             if i + 1 < HOPS {
                 let key = nested_setup_key(
                     &self.keys[i],
@@ -2954,7 +3002,7 @@ impl PendingPqSetup {
     }
 
     /// Unwrap the nested setup replies and finalize the circuit without ever holding relay secrets.
-    pub(crate) fn finalize_nested_with_worker_key(
+    pub fn finalize_nested_with_worker_key(
         self,
         nested_reply: &[u8],
         worker_key: [u8; 32],

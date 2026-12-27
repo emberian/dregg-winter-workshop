@@ -971,3 +971,6 @@ impl ConsolidateJob {
         })
     }
 }
+
+#[path = "shielded_sync.rs"]
+pub mod sync;

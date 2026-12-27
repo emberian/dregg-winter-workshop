@@ -30,3 +30,4 @@ pub mod descriptor;
 pub mod hornet;
 pub mod relay_pay;
 pub mod stamps;
+pub mod wallet;
