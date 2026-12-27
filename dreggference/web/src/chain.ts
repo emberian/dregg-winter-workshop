@@ -22,7 +22,7 @@ export const HOME = new URL(import.meta.env.VITE_SOLANA2_NODE as string | undefi
 const pageOf = (node: string): string | undefined => node.startsWith(location.origin + "/") && HOME.startsWith(location.origin + "/") ? node.replace(/node\/?$/, "") : undefined;
 
 /** Of one batch: who made it in which slot, by whose stake it is final, and what became of its sealed orders. `null` where the node does not know. */
-export type Block = { seq: number; slot: number; producer: number | null; producer_hex: string; slot_proof_checked: boolean; final: boolean };
+export type Block = { seq: number; slot: number; producer: number | null; producer_hex: string; gear?: "scheduled" | "lottery"; fast_view?: number | null; slot_proof_checked: boolean; final: boolean };
 export type Final = { seq: number; signers: number[]; signed: string | null; needed: string | null; total: string | null };
 export type Orders = { locked: number; opened: number; void: number; empty: number };
 export type Made = { block: Block | null; final: Final | null; sealed: Orders | null };

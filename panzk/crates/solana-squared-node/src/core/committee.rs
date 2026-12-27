@@ -772,11 +772,31 @@ impl Seat {
         }
         // This is what makes a lock a lock of the chain that grew: more than a third of the stake, on the rules, held it (Lean `CertifiedGrowth.PrevotesHeld`, `PrevotesAbove`).
         let old = |x: &Call| x.polka.is_none() && is_old(k, c.l1_slot, x.round);
+        // A scheduled proposal is a checked sibling, never an unlocked
+        // chain. Once there is lottery growth only a polka can displace it.
+        let fast = |x: &Call| k.any(&x.block).is_some_and(|b| b.batch == x.batch && k.fast_ready(b));
         let above = |x: &Call| {
             let b = k.any(&x.block).filter(|b| b.seq >= number && k.holds(b.seq, &x.batch) && is_bare(k, number, b.seq));
-            b.is_some_and(|b| !old(x) || !goes_on(k, number, b.seq))
+            fast(x) || b.is_some_and(|b| !old(x) || !goes_on(k, number, b.seq))
         };
-        let ready = |x: &Call| c.now_ms >= if old(x) { since.max(x.at_ms) + c.round_ms } else { x.at_ms + c.round_ms / 4 };
+        let ready = |x: &Call| {
+            if let Some(view) = k.any(&x.block).and_then(|b| b.fast_view) {
+                if old(x) {
+                    // A returning member must ask what grew in its absence.
+                    return c.now_ms.saturating_sub(since.max(x.at_ms)) >= c.round_ms;
+                }
+                if view == 0 || x.polka.is_some() {
+                    return true;
+                }
+                // Demand may have reached only a producer. A voter knows
+                // when the height opened, and gives a racing primary a
+                // chance even after long idle. Never delay a known polka.
+                let Some(clock) = c.manifest.two_gear else { return false };
+                return c.now_ms.saturating_sub(since) >= clock.fast_timeout_ms.saturating_mul(view.into())
+                    && c.now_ms.saturating_sub(x.at_ms) >= (clock.fast_timeout_ms / 4).min(200);
+            }
+            c.now_ms >= if old(x) { since.max(x.at_ms) + c.round_ms } else { x.at_ms + c.round_ms / 4 }
+        };
         let held = |x: &&Call| ready(x) && above(x);
         let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else {
             // The network may lose a question or its answer.
@@ -788,7 +808,9 @@ impl Seat {
         };
         // A lock is of all the blocks from this number on, and the first of them alone has anything sealed. The chain that a member holds has no block whose batch it has not read
         // ([`Chain::vouch`], [`Chain::of_batch`]), and it has asked for that batch ([`Common::check_bodies`]). Were there one, this member would not vote for it.
-        let Some(public) = c.body_at(number).map(|b| PayloadBytes::from(match b { std::borrow::Cow::Owned(b) => b.public, std::borrow::Cow::Borrowed(b) => b.public.clone() })) else { return Ok(vec![]) };
+        let chosen = self.calls.iter().find(|x| x.round == round && ready(x) && above(x)).ok_or("a call")?;
+        let body = if fast(chosen) { c.bodies.as_ref().and_then(|all| all.get(&chosen.batch)) } else { c.body_at(number) };
+        let Some(public) = body.map(|b| PayloadBytes::from(match b { std::borrow::Cow::Owned(b) => b.public, std::borrow::Cow::Borrowed(b) => b.public.clone() })) else { return Ok(vec![]) };
         let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
         self.calls = rest;
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
@@ -1159,7 +1181,7 @@ impl Seat {
             c.com.certified(&polka).map_err(why)?;
             // It is on the disk that this member holds the block. A lock on one that it could not show would leave the others nothing to propose.
             // Late prevotes for a block that is not here, when a later quorum's are known, lock nothing.
-            let here = k.prefer(&polka)? && k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| k.holds(x.seq, &b.batch));
+            let here = k.prefer(&polka)? && k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| k.holds(x.seq, &b.batch) || k.fast_ready(x));
             if !here {
                 return Ok(c.ask_chain(None).map(|m| send(from, m)).into_iter().collect());
             }

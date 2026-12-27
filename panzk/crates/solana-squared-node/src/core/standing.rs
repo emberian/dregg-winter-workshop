@@ -79,6 +79,7 @@ impl Common {
     fn block_json(&self, k: &Chain, b: &Block) -> Value {
         json!({
             "seq": b.seq, "slot": b.slot(), "producer": self.place_of(k, &b.producer), "producer_hex": hex::encode(b.producer),
+            "gear": if b.fast_view.is_some() { "scheduled" } else { "lottery" }, "fast_view": b.fast_view,
             "slot_proof_checked": k.has_checked(b), "final": k.is_certified(b) || b.seq < k.done(),
         })
     }

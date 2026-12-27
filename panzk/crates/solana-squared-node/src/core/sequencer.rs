@@ -9,7 +9,7 @@
 //! again as it was, the members answer as they did, and it opens to the same header. So the promise that is in the log is the one it would
 //! make.
 //!
-//! **Many producers** ([`Turn`], [`super::producers`]). Then each node of this role takes actions and passes them on to the others, and makes a block in every slot that it wins, on the
+//! **Many producers** ([`Turn`], [`super::producers`]). Then each node of this role takes actions and passes them on to the others, and proposes on demand or draws for the next lottery block, on the
 //! tip it holds. It does not wait for a lock. Its block has what was sent if the one before is locked and this node has opened it ([`Sequencer::level`]), and otherwise nothing. The maker of the
 //! last block asks for the votes, and the others when nothing comes of that ([`Sequencer::call`]). A lock is of all the blocks up to the one voted on, and every producer opens them one after another
 //! and has the same state after them ([`Sequencer::follow`]). The maker of each promises it, has it proved, certified and settled. Another producer does that when the maker does not in time: they all have
@@ -40,7 +40,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, S
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
-use super::producers::{Draws, Making, made_by};
+use super::producers::{Draws, Making, proposed_by};
 use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
 
@@ -395,6 +395,10 @@ impl Tally {
 /// A producer's side of the slots.
 struct Turn {
     draws: Draws,
+    /// Height, slot and local time at the start of demand. Neither
+    /// retries nor a new proposer move the outage deadline.
+    demand: Option<(u64, u64, u64)>,
+    proposed: Option<(u64, u32)>,
     making: Option<Made>,
     /// The block this node asks for votes for.
     asked: Option<Asked>,
@@ -1028,7 +1032,7 @@ impl Sequencer {
                 i.filter(|i| k.producer_keys().get(*i as usize) == Some(&me)).ok_or("the key is not the producer's in the manifest")?;
                 let mut draws = Draws::new(&key);
                 k.signed()?.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
+                turn = Some(Turn { draws, demand: None, proposed: None, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
             }
         }
         // Which of the makers of batches this is, and of how many.
@@ -1195,6 +1199,7 @@ impl Sequencer {
     /// Whether an order that is sealed now may still be in the batch that is being made: none is with the committee, as far as this node knows.
     fn open_round(&self, c: &Common) -> bool {
         self.flight.is_none() && self.turn.as_ref().is_none_or(|t| t.making.is_none()) && self.level(c)
+            && c.chain.as_ref().is_none_or(|k| k.pending_fast().is_none())
     }
 
     /// What such an order is sealed with, for the batch that is being made. While one is with the committee nobody knows what the next follows.
@@ -1310,7 +1315,11 @@ impl Sequencer {
     fn sealed_round(&self, c: &Common) -> Value {
         let seq = self.head.seq;
         let made = self.turn.as_ref().and_then(|t| t.making.as_ref()?.body.as_ref()).filter(|b| b.blind.lane.seq == seq).map(|b| &b.blind);
-        let held = || c.bodies.as_ref()?.get(&c.chain.as_ref()?.block(seq)?.batch);
+        let held = || {
+            let k = c.chain.as_ref()?;
+            let b = k.block(seq).or_else(|| k.pending_fast().filter(|b| b.seq == seq))?;
+            c.bodies.as_ref()?.get(&b.batch)
+        };
         let held = self.flight.is_none().then(held).flatten();
         let proposed = self.flight.as_ref().map(|f| &f.p.blind).or(held.as_deref().map(|b| &b.blind)).or(made);
         json!({
@@ -1374,7 +1383,7 @@ impl Sequencer {
     /// later one that moves an account of its.
     fn take(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = vec![];
-        if self.flight.is_some() || self.turn.as_ref().is_some_and(|t| t.making.is_some()) || self.resume.contains_key(&self.head.seq) || !self.level(c) {
+        if self.flight.is_some() || self.turn.as_ref().is_some_and(|t| t.making.is_some() || t.mine.is_some()) || self.resume.contains_key(&self.head.seq) || !self.level(c) {
             return Ok(out);
         }
         // A sequencer that starts again keeps its word. The batch that names them may be made already.
@@ -1833,7 +1842,7 @@ impl Sequencer {
         }
         if self.turn.is_some() {
             out.extend(self.catch_up(c));
-            // Whatever is wrong with a batch or a draft, the slots go on, and a block that is won is made: an empty one, if there is nothing else.
+            // Opening, catch-up and settlement continue even when the proposal clock sleeps.
             let done = [self.press(c, wal), self.follow(c, wal), self.in_turn(c, wal), self.push(c)];
             let mut wrong = None;
             for d in done {
@@ -1897,7 +1906,7 @@ impl Sequencer {
             return Ok(out);
         }
         let public = self.inputs(c, None)?;
-        let Some(p) = self.close(c, None, public, &mut out)? else { return Ok(out) };
+        let Some(p) = self.close(c, None, None, public, &mut out)? else { return Ok(out) };
         let waiting = std::mem::take(&mut self.waiting);
         self.keep_orders(wal, &waiting)?;
         self.log(c, wal, &p)?;
@@ -2462,7 +2471,7 @@ impl Sequencer {
     /// is one that everybody goes on from, so one that could not be proved is not proposed: `None`, and what spoils it is left out of the next draft ([`Self::take_apart`]).
     ///
     /// It is made here with everything that it has sealed still shut, which is the batch as the members vote on it. What its lock opens is run when it is opened.
-    fn close(&mut self, c: &mut Common, by: Option<u64>, public: PublicPart, out: &mut Effects) -> Result<Option<Proposal>, String> {
+    fn close(&mut self, c: &mut Common, by: Option<u64>, view: Option<u32>, public: PublicPart, out: &mut Effects) -> Result<Option<Proposal>, String> {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let (items, entries) = (d.items().len(), d.deposits());
         let made = self.rehearse(c, &public);
@@ -2483,7 +2492,7 @@ impl Sequencer {
             }
         };
         let (round, (prev, pair)) = (self.round(c), self.before(c));
-        let named = by.map_or(digest, |slot| made_by(&digest, &self.me(), slot));
+        let named = by.map_or(digest, |slot| proposed_by(&digest, &self.me(), slot, view));
         let lane = c.com.lane(self.head.seq, round);
         let (blind, availability) =
             BlindBatch::new(lane, prev, pair, self.blind.values().cloned().collect(), self.reservations.clone(), named).map_err(why)?;
@@ -2670,17 +2679,102 @@ impl Sequencer {
         if t.making.is_some() || !c.numbered(k.next_seq()) || c.l1.is_none() || k.first() > self.head.seq {
             return Ok(vec![]);
         }
-        match k.draw(&mut t.draws, c.l1_slot) {
-            Some(win) => self.block_of(c, wal, win),
-            None => Ok(vec![]),
+        let mut out = vec![];
+        if let Some(clock) = c.manifest.two_gear {
+            let Some(slot) = k.slot(c.l1_slot) else { return Ok(out) };
+            let Some(number) = k.voting() else { return Ok(out) };
+            let growing = k.next_seq() > number;
+            let pending = k.pending_fast().map(|b| (b.slot(), b.fast_view.unwrap()));
+            // An unlocked payload is still work. Only the first block of
+            // the suffix can carry it. An orphan empty suffix alone never
+            // starts the lottery or keeps it running.
+            let outstanding = growing && (k.empty_at(number).is_none()
+                || !self.queue.is_empty() || !self.checking.is_empty()
+                || c.l1.as_ref().is_some_and(|l| l.deposits_total_count > self.head.ledger.inbox));
+            if !growing && self.draft.is_some() {
+                out.extend(self.take_listed(c)?);
+            }
+            let work = self.has_some(c);
+            let k = c.chain.as_ref().expect("producer chain");
+            let t = self.turn.as_mut().expect("producer turn");
+            if !outstanding && pending.is_none() && !work {
+                t.demand = None;
+                return Ok(out);
+            }
+            if t.demand.is_none_or(|d| d.0 != number) {
+                t.demand = Some((number, slot, c.now_ms));
+            }
+            let (_, began, since) = t.demand.unwrap();
+            let draw = self.draft.as_ref().is_some_and(|d| super::needs_draw(d.items()));
+            let fallback = began.saturating_add(if draw { 0 } else { clock.stall_slots });
+            if !growing && slot < fallback {
+                // A timeout alone must not reuse a ballot round if the
+                // confirmed Solana clock stops. View zero also needs a
+                // fresh slot after the parent.
+                let first = began.max(k.tip().summary.global_slot.saturating_add(1));
+                let elapsed = c.now_ms.saturating_sub(since) / clock.fast_timeout_ms;
+                let view = u32::try_from(elapsed.min(slot.saturating_sub(first))).unwrap_or(u32::MAX);
+                if !work || self.head.seq != number || self.flight.is_some() || self.behind.len() >= MOST_UNSETTLED
+                    || k.polka().is_some() || t.draws.past(slot) || slot <= k.tip().summary.global_slot
+                    || pending.is_some_and(|(s, v)| s >= slot || v >= view)
+                    || t.proposed.is_some_and(|(n, v)| n == number && v >= view)
+                    || k.scheduled(number, view) != Some(self.key.verifying_key().to_bytes())
+                    || t.mine.is_some()
+                    || k.of_number(number) >= usize::from(c.manifest.max_rounds)
+                {
+                    return Ok(out);
+                }
+                if let Some(p) = self.prepare_block(c, wal, slot, Some(view), &mut out)? {
+                    let body = Body { blind: p.blind, availability: p.availability, public: p.public.into_vec(), shows: p.shows };
+                    let k = c.chain.as_mut().expect("producer chain");
+                    let t = self.turn.as_mut().expect("producer turn");
+                    t.draws.after(slot);
+                    let b = k.fast_block(&self.key, slot, view, &body.blind, PublicPart::digest(&body.public));
+                    match b {
+                        Ok(block) => {
+                            t.proposed = Some((number, view));
+                            let waiting = std::mem::take(&mut self.waiting);
+                            out.extend(self.broadcast_block(c, wal, block, Some(body), waiting)?);
+                        }
+                        Err(e) => {
+                            let again = self.unmade(&mut out);
+                            self.queue.extend(again);
+                            out.push(alert("producer", e));
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            // No back-drawing into the fast rounds. Once the first VRF
+            // block is held, only VRF wins can add to the unlocked suffix.
+            if !growing {
+                t.draws.after(fallback.saturating_sub(1));
+            }
         }
+        let k = c.chain.as_ref().expect("producer chain");
+        let t = self.turn.as_mut().expect("producer turn");
+        if let Some(win) = k.draw(&mut t.draws, c.l1_slot) {
+            out.extend(self.block_of(c, wal, win)?);
+        }
+        Ok(out)
     }
 
     /// Make the block of a slot that was won, with what was sent if the block before is locked and this node has opened it. What the batch has sealed is in it shut: the lock opens it.
     fn block_of(&mut self, c: &mut Common, wal: &mut Wal, win: Win) -> Result<Effects, String> {
+        let mut out = vec![];
+        if self.level(c) && self.turn.as_ref().is_some_and(|t| t.mine.is_some()) {
+            let again = self.unmade(&mut out);
+            self.queue.extend(again);
+        }
+        let p = self.prepare_block(c, wal, win.slot, None, &mut out)?;
+        out.extend(self.forge(c, win, p)?);
+        Ok(out)
+    }
+
+    fn prepare_block(&mut self, c: &mut Common, wal: &mut Wal, slot: u64, view: Option<u32>, out: &mut Effects) -> Result<Option<Proposal>, String> {
         // More blocks for this number than rounds: its orders would have the keys of another's.
         let rounds = c.chain.as_ref().is_some_and(|k| k.of_number(self.head.seq) < usize::from(c.manifest.max_rounds));
-        let (mut out, mut p) = (vec![], None);
+        let mut p = None;
         if self.level(c) && rounds && self.flight.is_none() && self.behind.len() < MOST_UNSETTLED {
             // [`Self::follow`] has said what is wrong with a draft that cannot be made.
             out.extend(self.take(c).unwrap_or_default());
@@ -2689,8 +2783,9 @@ impl Sequencer {
             }
             let pending = self.checking.values().filter_map(|w| listed(&w.action).ok()).any(|e| self.offered.1.contains(&e.digest));
             if !pending && self.has_some(c) {
-                match self.inputs(c, Some(win.slot)) {
-                    Ok(public) => p = self.close(c, Some(win.slot), public, &mut out)?,
+                match self.inputs(c, Some(slot)) {
+                    Ok(public) if view.is_some() && super::needs_draw(&public.items) => {}
+                    Ok(public) => p = self.close(c, Some(slot), view, public, out)?,
                     // The slot is made use of all the same.
                     Err(e) => out.push(alert("producer", format!("batch {} is not made: {e}", self.head.seq))),
                 }
@@ -2703,13 +2798,16 @@ impl Sequencer {
                 kept?;
             }
         }
-        out.extend(self.forge(c, win, p)?);
-        Ok(out)
+        Ok(p)
     }
 
     /// Whether a block that is made now would have something in it.
     fn has_some(&self, c: &Common) -> bool {
         self.restocks(c) || self.draft.as_ref().is_some_and(|d| !d.is_empty() || d.deposits() > 0) || !self.blind.is_empty()
+            || !self.reservations.is_empty() || c.gifts_for(&self.head).next().is_some()
+            || c.told.keys().any(|&(e, i)| !self.head.seats.has(e, i))
+            || c.told_steps.values().any(|k| self.head.seats.takes_step(&c.env, self.head.seq, k))
+            || c.slabs_for(&self.head).next().is_some() || self.slot_plan(c).is_some()
     }
 
     /// Begin the block of the slot `win`, with the batch `p` or with nothing in it.
@@ -2763,20 +2861,27 @@ impl Sequencer {
             return Err(e);
         }
         let block = m.making.block(&c.env.instance, &self.key, proof);
+        self.broadcast_block(c, wal, block, m.body, m.waiting)
+    }
+
+    /// Identical distribution, tally and WAL for both gears.
+    fn broadcast_block(&mut self, c: &mut Common, wal: &mut Wal, block: Block, body: Option<Body>, waiting: Vec<Waiting>) -> Result<Effects, String> {
+        let (seq, slot) = (block.seq, block.slot());
+        let k = c.chain.as_mut().ok_or("no chain")?;
         let (root, taken) = (block.header.root(), k.consider(&block, c.l1_slot));
         if !k.has(&root) {
             // The chain went on from another block that was locked meanwhile. What waits for this one goes into the next. An empty one has nobody, and those who wait for the block before it, which may be
             // locked and not open yet, wait on.
-            if let Some(b) = m.body {
-                self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), m.waiting));
+            if let Some(b) = body {
+                self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), waiting));
             }
             let late = c.chain.as_ref().is_some_and(|k| seq < k.floor());
             let mut out = self.follow(c, wal)?;
             out.extend(taken.err().filter(|_| !late).map(|e| alert("producer", format!("its own block is not taken: {e}"))));
             return Ok(out);
         }
-        if let Some(b) = m.body {
-            self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), m.waiting));
+        if let Some(b) = body {
+            self.turn.as_mut().expect("a turn").mine = Some((seq, b.blind.root(), waiting));
             c.keep_body(b)?;
             // Its own batch it need not check.
             let k = c.chain.as_mut().expect("a chain");
@@ -2788,7 +2893,7 @@ impl Sequencer {
         let mut out: Effects = [BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers].map(|t| to_all(t, blocks.clone())).into();
         let k = c.chain.as_ref().expect("a chain");
         // The members vote for what goes on from a quorum's prevotes when those came to a lock.
-        let ask = k.tip().root() == root && k.polka().is_none();
+        let ask = (k.tip().root() == root || k.fast_ready(&block)) && k.polka().is_none();
         match k.voting().filter(|_| ask) {
             Some(number) => {
                 let a = Asked { number, round: slot, block: root, batch: block.batch, tally: Tally::default(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 };
@@ -2829,16 +2934,20 @@ impl Sequencer {
     /// members that vote now may be a quorum with those that did before. So the quorum that comes back after days locks the last block, and all before it.
     fn call(&mut self, c: &Common) -> Result<Effects, String> {
         let (Some(k), Some(t)) = (&c.chain, &mut self.turn) else { return Ok(vec![]) };
-        let Some(number) = k.voting().filter(|n| *n < k.next_seq()) else {
+        let pending = k.pending_fast();
+        let Some(number) = k.voting().filter(|n| *n < k.next_seq() || pending.is_some() || k.polka().is_some()) else {
             t.asked = None;
             return Ok(vec![]);
         };
-        let quiet = c.now_ms >= t.stirred_ms + (4 * c.round_ms << t.again.min(5));
-        let (polka, tip) = (k.polka(), k.blocks().last().ok_or("a tip")?);
-        let (b, round, first) = match polka {
+        let (b, round, first) = match k.polka() {
             Some((p, b)) => (b, p.ballot.lane.round, Some(p)),
-            None => (tip, tip.slot(), None),
+            None => {
+                let tip = pending.or_else(|| k.blocks().last()).ok_or("a tip")?;
+                (tip, tip.slot(), None)
+            }
         };
+        let timeout = c.manifest.two_gear.filter(|_| b.fast_view.is_some()).map_or(4 * c.round_ms, |g| g.fast_timeout_ms);
+        let quiet = c.now_ms.saturating_sub(t.stirred_ms) >= timeout.saturating_mul(1 << t.again.min(5));
         let block = b.header.root();
         let now = t.asked.as_ref().filter(|a| (a.number, a.block) == (number, block));
         if let Some(a) = now {
@@ -2877,14 +2986,16 @@ impl Sequencer {
         }
         let mut out = self.advance(c, wal)?;
         let k = c.chain.as_ref().ok_or("no chain")?;
-        let (tip, t) = (k.tip().root(), self.turn.as_mut().expect("a turn"));
+        let pending = k.pending_fast();
+        let (tip, t) = (pending.map_or_else(|| k.tip().root(), |b| b.header.root()), self.turn.as_mut().expect("a turn"));
         if t.tip != tip {
             (t.tip, t.stirred_ms, t.again) = (tip, c.now_ms, 0);
         }
-        if let Some(m) = t.mine.as_ref().filter(|m| !k.holds(m.0, &m.1)) {
+        let lost = |m: &(u64, Digest, Vec<Waiting>)| !k.holds(m.0, &m.1) && pending.is_none_or(|b| b.batch != m.1);
+        if let Some(m) = t.mine.as_ref().filter(|m| lost(m)) {
             self.flow_limit.missed(m.2.iter().filter(|w| matches!(w.action, MempoolAction::FlowCurveOrder { .. })).count());
         }
-        if t.mine.as_ref().is_some_and(|m| !k.holds(m.0, &m.1)) || !self.level(c) && self.draft.is_some() {
+        if t.mine.as_ref().is_some_and(lost) || !self.level(c) && self.draft.is_some() {
             let waiting = self.unmade(&mut out);
             self.queue.extend(waiting);
         }

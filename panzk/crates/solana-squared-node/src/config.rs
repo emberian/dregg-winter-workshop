@@ -348,9 +348,25 @@ pub struct NetworkManifest {
     /// The members' signed roots of their round seeds for the first epoch ([`crate::core::rounds`]). `None`: a precommit carries no layer, and a lock is opened by what the members answer to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_keys_hex: Option<String>,
-    /// Who may make batches, each in the slots it wins. `None`: the operator makes them all.
+    /// On-demand proposals with stake-weighted leaders. Absent on lottery-only networks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_gear: Option<TwoGear>,
+    /// Who may make batches. `None`: the operator makes them all.
     #[serde(default)]
     pub producers: Option<crate::core::ProducersConfig>,
+}
+
+/// The timers affect when an honest proposer speaks. Neither starts a new ballot domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoGear {
+    pub fast_timeout_ms: u64,
+    pub stall_slots: u64,
+}
+
+impl Default for TwoGear {
+    fn default() -> Self {
+        Self { fast_timeout_ms: 1_200, stall_slots: 12 }
+    }
 }
 
 pub fn decode_hex_exact<const N: usize>(field: &str, s: &str) -> Result<[u8; N], String> {

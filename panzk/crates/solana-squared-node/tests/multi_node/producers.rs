@@ -13,6 +13,65 @@ fn seen(n: &Net) -> Value {
     ask("GET", &format!("{}/status", n.gateway), None).unwrap()
 }
 
+/// Real TCP and wall time, separate from the deterministic timing gate.
+/// Read locks from the producers' WebSockets while the HTTP caller still
+/// waits for execution. Let each accepted trade settle by proof on L1.
+#[test]
+fn five_producers_lock_flow_over_tcp() {
+    let n = Net::with(|o| {
+        o.two_gear = true;
+        o.producers = vec![30, 25, 20, 15, 10];
+        o.slot_len = 1;
+        o.seats = 16;
+        o.provers = 1;
+        o.max_seqs = 32;
+        o.execution = L1ExecutionKind::in_room("open");
+    });
+    let events: Vec<_> = n.m().producers.as_ref().unwrap().list.iter()
+        .map(|p| Events::of(p.endpoint.trim_end_matches('/'))).collect();
+    let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+    assert_eq!(network["settledBy"], "proof");
+    let usd = PoolEnv::of(n.m()).unwrap().unwrap().amm.asset;
+    let mut samples = Vec::new();
+    for i in 0..4u8 {
+        let sk = [0x41 + i; 32];
+        let wallet = Notes { sk, wallet: Wallet::from_seed(&[0x92 + i; 32], &pool5_pk_prf(&sk)) };
+        n.post("/faucet", &json!({ "address": hex::encode(wallet.payee(1).0) })).unwrap();
+        let (seq, _) = n.still();
+        let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+        let (notes, tree) = wallet.find(&state);
+        let (side, asset, give, limit) = if i % 2 == 0 { (FlowSide::Buy, NATIVE, 1_000_000_000, 80) } else { (FlowSide::Sell, usd, 200_000_000, 50) };
+        let input = notes.iter().find(|m| m.1.note.asset_id == amm::note_asset(asset)).unwrap();
+        let (body, _, _) = order(&n, &network, &wallet, &state, input, &tree, side, give, limit, [2, 3]);
+        let url = format!("{}/swap", n.gateway);
+        let start = Instant::now();
+        let elapsed = std::thread::scope(|scope| {
+            let http = scope.spawn(move || ask("POST", &url, Some(&body)));
+            let lock = || events.iter().any(|e| e.seen.lock().unwrap().iter().any(|v| matches!(v, WsEvent::BlindBatchLocked { seq: s, .. } if *s == seq)));
+            while !lock() && !http.is_finished() && start.elapsed() < PATIENCE {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let elapsed = start.elapsed();
+            http.join().unwrap().unwrap();
+            assert!(lock(), "no WebSocket lock for trade {i} at {seq}");
+            elapsed
+        });
+        println!("TCP /swap to lock, seq {seq}: {elapsed:?}");
+        samples.push(elapsed);
+        assert_eq!(n.still().0, seq + 1);
+        assert_eq!(n.status()["producers"]["blocks"][0]["gear"], "scheduled");
+    }
+    samples.sort();
+    println!("TCP Flow lock samples {samples:?}, median {:?}", (samples[1] + samples[2]) / 2);
+    let (before, _) = n.still();
+    let (slot, length) = (n.see().slot, num(&n.status()["chain"]["length"]));
+    std::thread::sleep(Duration::from_secs(60));
+    let after = n.see();
+    assert!(after.slot > slot);
+    assert_eq!((after.seq, num(&n.status()["chain"]["length"])), (before, length));
+    println!("TCP idle 60s: {} L1 slots and no new blocks or settlements", after.slot - slot);
+}
+
 #[test]
 fn one_command_starts_four_producers() {
     let dir = tempfile::Builder::new().prefix("solana-squared-net-").tempdir().unwrap();
@@ -54,7 +113,8 @@ fn one_command_starts_four_producers() {
     let of = &v["producers"];
     assert_eq!(of["list"].as_array().unwrap().iter().map(|p| num(&p["stake"])).collect::<Vec<_>>(), stakes);
     assert!(num(&of["final"]["signed"]) >= num(&of["final"]["needed"]));
-    assert!(of["blocks"].as_array().unwrap().iter().all(|b| b["slot_proof_checked"] == true && b["producer"].as_u64() < Some(4)));
+    assert!(n.m().two_gear.is_some());
+    assert!(of["blocks"].as_array().unwrap().iter().all(|b| b["gear"] == "scheduled" && b["fast_view"].is_u64() && b["slot_proof_checked"] == false && b["producer"].as_u64() < Some(4)));
 
     // Sealed to the round that is open, with the keys that the light client passes on, each checked against the manifest.
     let sender = SlotSender::new(n.m()).unwrap();
@@ -82,7 +142,7 @@ fn one_command_starts_four_producers() {
         ask("GET", &format!("{}/light/batch/{seq}", n.gateway), None).ok().filter(|b| !b["sealed"].is_null() && !b["final"].is_null())
     });
     assert_eq!(b["sealed"], json!({ "locked": 1, "opened": 1, "void": 0, "empty": 0 }));
-    assert_eq!((&b["block"]["final"], &b["block"]["slot_proof_checked"], &b["final"]["seq"]), (&json!(true), &json!(true), &json!(seq)));
+    assert_eq!((&b["block"]["final"], &b["block"]["gear"], &b["final"]["seq"]), (&json!(true), &json!("scheduled"), &json!(seq)));
     let listed = seen(&n)["sealed"]["batches"].as_array().unwrap().iter().find(|x| x["seq"] == seq).cloned().unwrap();
     assert_eq!((&listed["locked"], &listed["opened"]), (&json!(1), &json!(1)));
     until("the batch to settle", || (n.see().seq > seq).then_some(()));

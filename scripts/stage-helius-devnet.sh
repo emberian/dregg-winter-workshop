@@ -81,9 +81,9 @@ PUBLIC_EXPLORER_ADDR="${SSQ_PUBLIC_EXPLORER_ADDR:-127.0.0.1:19892}"
 # Proof-settled multi-seat + pool + GGM tickets + HORNET relays topology
 PRODUCERS="${SSQ_PRODUCERS:-30,25,20,15,10}"
 SEATS="${SSQ_SEATS:-16}"
-# Slots of Solana in one of the ledger's, of which one in forty has a block: with 5 a visitor waits 80 s for one on average, with 2 it is 32 s. A block has to
-# reach every producer within four of the ledger's slots, and a node looks at a remote Solana every 2 s and draws two slots back: 2 is the least that misses none.
-SLOT_LEN="${SSQ_SLOT_LEN:-5}"
+# The normal proposer can speak each Solana slot. The outage lottery still needs
+# a block and its proof to reach all producers within four ledger slots.
+SLOT_LEN="${SSQ_SLOT_LEN:-1}"
 TICKET_BITS="${SSQ_TICKET_BITS:-12}"
 TICKETS="${SSQ_TICKETS:-4096}"
 RELAYS="${SSQ_RELAYS:-2}"
@@ -211,8 +211,8 @@ Options:
   --solana-bin-dir PATH       Directory containing `solana`.
   --producers CSV             Unequal producer stakes (4..7 entries; default: 30,25,20,15,10).
   --seats N                   Slot-encryption seats (default: 16).
-  --slot-len N                Slots of Solana in one of the ledger's (default: 5, a block every 80 s on
-                              average. 2 gives one every 32 s where all producers are on one machine).
+  --slot-len N                Solana slots per ledger slot (default 1). On demand, then the
+                              private lottery after a stall of 12 ledger slots.
   --ticket-bits N             Legacy width (default 12, normalized to 0 by producer keygen).
   --tickets N                 GGM single-use ticket slab size (power of 2; default: 4096).
   --relays N                  Number of seat-vouched HORNET relays (default: 2).
@@ -898,6 +898,7 @@ with open(os.path.join(net_dir, "network.toml"), "rb") as f:
 assert m.get("execution", {}).get("mode") == "l1-zk-proof", "execution.mode must be l1-zk-proof"
 assert "genesis_pool" in m and m["genesis_pool"] is not None, "genesis_pool missing (--no-pool forbidden)"
 assert m["ticket_slab"]["tickets"] == int(sys.argv[3]), "wrong GGM slab size"
+assert m.get("two_gear") == {"fast_timeout_ms": 1200, "stall_slots": 12}, "expected on-demand producer clock"
 assert m["ticket_bits"] == 0, "unexpected producer ticket policy"
 assert m["genesis_pool"]["flow_epoch_key_hex"], "Flow key missing"
 assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer count"

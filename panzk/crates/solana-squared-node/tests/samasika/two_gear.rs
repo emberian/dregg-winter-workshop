@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Deterministic planted-fault and partition tests for Two-Gear Consensus
+//! (Gear 1 on-demand SWRR fast BFT <-> Gear 2 Samasika VRF fallback).
+//!
+//! Mirrors the invariants mechanized in `PanZk.Zkvm.Samasika.TwoGearFastBft`:
+//! 1. Idle -> burst -> idle: 0 blocks, 0 slot proofs, and 0 L1 txs while idle;
+//!    fast-gear lock & settlement on demand with 0 VRF draws.
+//! 2. Quorum outage (< 2/3 stake) past `stall_slots` -> Gear 2 Samasika VRF
+//!    fallback strictly above the Gear 1 checkpoint -> quorum return locks what
+//!    grew (`CertifiedGrowth.lock_keeps_what_grew`) -> clean recovery to Gear 1.
+//! 3. Out-of-order lock arrival (`38def2f6ef`) and view failover under `< 1/3`
+//!    offline + packet loss/duplication.
+//! 4. Equivocating fast-gear proposer / double-statement staker is slashed on L1
+//!    while honest stakers keep their full bonds and safety holds across gears.
+
+use super::*;
+
+const FIVE: [u64; 5] = [30, 25, 20, 15, 10];
+
+fn two_gear_sim(seed: u8, l1_slot_ms: u64) -> Sim {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        two_gear: true,
+        lease_slots: 3_000,
+        drawn: Some([seed; 32]),
+        ..options(&FIVE, 64, 16, dir.path())
+    };
+    let mut s = Sim::configured(dir, o, None);
+    s.fixed_link_ms = Some(50);
+    s.l1_slot_ms = l1_slot_ms;
+    s
+}
+
+fn settle_initial(s: &mut Sim) {
+    s.until("initial deposits lock and settle in Gear 1", 60_000, |s| {
+        s.agree() && !s.blocks().is_empty() && s.settled() == s.blocks().len() as u64
+    });
+    assert!(s.slot_proofs.is_empty(), "initial fast-gear batch should need 0 VRF slot proofs");
+    assert!(s.blocks().iter().all(|b| b.fast_view.is_some()), "initial batch should be Gear 1");
+}
+
+fn assert_idle_window(s: &mut Sim, ms: u64) {
+    let before = (s.proposed.len(), s.locks.len(), s.settled(), s.slot_proofs.len());
+    let acts_before = s.acts.len();
+    s.run(ms);
+    assert_eq!(
+        (s.proposed.len(), s.locks.len(), s.settled(), s.slot_proofs.len()),
+        before,
+        "idle window of {ms} ms must emit 0 proposals, 0 locks, 0 settlements, 0 VRF proofs"
+    );
+    assert!(
+        !s.acts[acts_before..].iter().any(|a| a.1.starts_with("Settle")),
+        "idle window submitted L1 settlement: {:?}",
+        &s.acts[acts_before..]
+    );
+}
+
+fn submit_pay_and_settle(s: &mut Sim, to: PeerId, payer_idx: usize, amount: u64) -> u64 {
+    let u = user(payer_idx);
+    let seq = s.blocks().len() as u64;
+    let action = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &u, [0x90 + payer_idx as u8; 32], amount, 0);
+    let id = s.ask(to, RpcRequest::SubmitAction { action });
+    s.until("payment locked and settled", 60_000, |s| {
+        s.agree() && s.settled() > seq && s.replies.contains_key(&id)
+    });
+    s.replies[&id].as_ref().unwrap_or_else(|e| panic!("payment at seq {seq} failed: {e}"));
+    seq
+}
+
+/// Idle produces 0 blocks/proofs/L1 txs; a burst of payments submitted to
+/// different producers locks & settles via Gear 1 with 0 VRF draws; returning
+/// to idle again produces 0 blocks/proofs/L1 txs.
+#[test]
+fn idle_zero_blocks_then_burst_then_idle() {
+    let mut s = two_gear_sim(51, 400);
+    settle_initial(&mut s);
+
+    // 20 s = 50 ledger slots (>> stall_slots = 12): must stay completely idle.
+    assert_idle_window(&mut s, 20_000);
+
+    // Burst across multiple producers: all lock via Gear 1 with 0 VRF slot proofs.
+    let vrf_before = s.slot_proofs.len();
+    for (idx, target) in [(0, PeerId::Producer(2)), (1, PeerId::Producer(3)), (2, PeerId::Producer(4))] {
+        let amt = 1_000_000 * (idx as u64 + 1);
+        let before_bal = s.lamports(&user(idx));
+        let seq = submit_pay_and_settle(&mut s, target, idx, amt);
+        let b = &s.blocks()[seq as usize];
+        assert!(b.fast_view.is_some(), "burst batch {seq} should lock via Gear 1, got lottery");
+        assert_eq!(s.lamports(&user(idx)), before_bal - amt);
+    }
+    assert_eq!(s.slot_proofs.len(), vrf_before, "burst must use 0 VRF slot proofs");
+    check_chain(&s);
+
+    // Back to idle: 0 new blocks, 0 proofs, 0 L1 settlements.
+    assert_idle_window(&mut s, 20_000);
+}
+
+/// Quorum outage (< 2/3 stake) past `stall_slots` falls back to Gear 2 Samasika
+/// VRF strictly above the Gear 1 checkpoint, locks what grew when the quorum
+/// returns (`CertifiedGrowth.lock_keeps_what_grew`), and cleanly resumes Gear 1.
+#[test]
+fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
+    // 100 ms L1 slot keeps the VRF fallback simulation fast (~4 s mean per VRF win).
+    let mut s = two_gear_sim(52, 100);
+    settle_initial(&mut s);
+
+    let cp_seq = s.blocks().len() as u64 - 1;
+    let cp_root = s.blocks()[cp_seq as usize].header.root();
+    assert!(s.blocks()[cp_seq as usize].fast_view.is_some());
+
+    // Take away 55% of voting stake. Let the primary deliver its
+    // proposal to the rest before cutting both producers off as well.
+    s.apart.extend([PeerId::Committee(0), PeerId::Committee(1)]);
+
+    // Submit pending work to an online producer (Producer 2) during the outage.
+    let u = user(0);
+    let pay_amt = 2_000_000;
+    let before_bal = s.lamports(&u);
+    let action = s.pay_by(s.producer(2), s.producer(2).head().unwrap().ledger.slot + 1, &u, [0xA1; 32], pay_amt, 0);
+    let _req = s.ask(PeerId::Producer(2), RpcRequest::SubmitAction { action });
+
+    // Before `stall_slots` (12 slots = 1,200 ms at 100 ms/slot): no lock and no VRF fallback yet.
+    let number = cp_seq + 1;
+    s.until("member 2 prevotes the scheduled batch", 600, |s| {
+        s.votes(number).iter().any(|v| v.1 == 2 && !v.3)
+    });
+    let first_round = s.votes(number).iter().find(|v| v.1 == 2 && !v.3).unwrap().2;
+    assert!(s.proposed[&first_round].values().any(|b| b.fast_view.is_some()));
+    s.apart.extend([PeerId::Producer(0), PeerId::Producer(1)]);
+    s.falls(PeerId::Committee(2), false, 100);
+    s.run(200);
+    assert_eq!(s.producer(2).chain().unwrap().locked(), cp_seq + 1, "must not lock with 45% stake");
+    assert!(s.slot_proofs.is_empty(), "must not trigger VRF draws before stall_slots");
+
+    // Past `stall_slots`: Gear 2 VRF fallback activates and grows strictly above the Gear 1 checkpoint.
+    s.until("Gear 2 VRF fallback builds above Gear 1 checkpoint", 120_000, |s| {
+        let k = s.producer(2).chain().unwrap();
+        !s.slot_proofs.is_empty() && k.next_seq() > cp_seq + 1 && k.blocks().iter().skip(cp_seq as usize + 1).any(|b| b.fast_view.is_none())
+    });
+    {
+        let k = s.producer(2).chain().unwrap();
+        assert_eq!(k.locked(), cp_seq + 1, "outage chain must not lock while < 2/3 stake is online");
+        assert_eq!(k.blocks()[cp_seq as usize].header.root(), cp_root, "Gear 2 must keep the Gear 1 checkpoint");
+        let first_fallback = &k.blocks()[cp_seq as usize + 1];
+        assert_eq!(first_fallback.parent, cp_root, "first Gear 2 block must build directly on Gear 1 checkpoint");
+        assert!(first_fallback.fast_view.is_none(), "fallback block must be Gear 2 lottery");
+    }
+    let grew_tip = s.producer(2).chain().unwrap().next_seq();
+    // The same member has recovered its stand from the WAL. This time
+    // its prevote is for a lottery block, in a strictly later round.
+    s.until("restarted member prevotes in the lottery suffix", 30_000, |s| {
+        s.votes(number).iter().any(|v| v.1 == 2 && !v.3 && v.2 > first_round &&
+            s.proposed.get(&v.2).is_some_and(|blocks| blocks.values().any(|b| b.fast_view.is_none())))
+    });
+
+    // Heal the outage: returning quorum locks what grew and settles on L1.
+    s.apart.clear();
+    s.until("returning quorum locks and settles Gear 2 growth", 120_000, |s| {
+        s.agree() && s.settled() >= grew_tip && s.blocks().len() as u64 >= grew_tip
+    });
+    assert_eq!(s.blocks()[cp_seq as usize].header.root(), cp_root, "checkpoint preserved after quorum return");
+    assert!(
+        s.blocks()[cp_seq as usize + 1..].iter().any(|b| b.fast_view.is_none()),
+        "returning quorum should lock the Gear 2 growth"
+    );
+    assert_eq!(s.lamports(&u), before_bal - pay_amt, "payment submitted during outage must execute");
+    check_chain(&s);
+
+    // After recovery, new demand cleanly resumes Gear 1 with 0 new VRF slot proofs.
+    let vrf_after_recovery = s.slot_proofs.len();
+    let next_seq = submit_pay_and_settle(&mut s, PeerId::Producer(4), 1, 3_000_000);
+    assert!(s.blocks()[next_seq as usize].fast_view.is_some(), "post-recovery batch should resume Gear 1");
+    assert_eq!(s.slot_proofs.len(), vrf_after_recovery, "resumed Gear 1 must use 0 new VRF proofs");
+    check_chain(&s);
+
+    // And returns to 0 idle blocks once work drains.
+    assert_idle_window(&mut s, 5_000);
+}
+
+/// Out-of-order lock delivery (`38def2f6ef`) + view failover under `< 1/3`
+/// offline + lossy/duplicated delivery on a two-gear network.
+#[test]
+fn out_of_order_fast_locks_and_view_failover() {
+    let mut s = two_gear_sim(53, 400);
+    settle_initial(&mut s);
+    let base_seq = s.blocks().len() as u64;
+
+    // Isolate Producer 0 + Committee 0 (30% < 1/3): remaining 70% must keep
+    // locking Gear 1 batches via view failover without any VRF draw.
+    s.apart.insert(PeerId::Producer(0));
+    s.apart.insert(PeerId::Committee(0));
+
+    // Lock two consecutive Gear 1 batches (base_seq and base_seq + 1) while Producer 0 is apart.
+    for step in 0..2u64 {
+        let u = user(step as usize);
+        let p1 = s.producer(1);
+        let action = s.pay_by(p1, p1.head().unwrap().ledger.slot + 1, &u, [0xB0 + step as u8; 32], 1_000_000, 0);
+        let id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action });
+        let want = base_seq + step + 1;
+        s.until("70% quorum locks fast batch without Producer 0", 30_000, |s| {
+            s.producer(1).chain().unwrap().locked() >= want
+                && s.settled() >= want
+                && s.replies.contains_key(&id)
+        });
+        s.replies[&id].as_ref().unwrap();
+    }
+    assert!(s.slot_proofs.is_empty(), "view failover with 70% online must use 0 VRF slot proofs");
+    assert_eq!(s.producer(0).chain().unwrap().locked(), base_seq, "Producer 0 missed both fast locks");
+
+    // Deliver both blocks and then deliver the LATER lock (base_seq + 1) BEFORE
+    // the earlier lock (base_seq) directly to Producer 0 (`38def2f6ef` check).
+    let (b1, b2, l1, l2, body1, body2) = {
+        let k1 = s.producer(1).chain().unwrap();
+        let b1 = k1.whole(&k1.block(base_seq).unwrap().header.root()).unwrap();
+        let b2 = k1.whole(&k1.block(base_seq + 1).unwrap().header.root()).unwrap();
+        let l1 = k1.lock_of(base_seq).unwrap().0;
+        let l2 = k1.lock_of(base_seq + 1).unwrap().0;
+        let body1 = s.producer(1).body(&b1.batch).unwrap().into_owned();
+        let body2 = s.producer(1).body(&b2.batch).unwrap().into_owned();
+        (b1, b2, l1, l2, body1, body2)
+    };
+    let encode_cert = |c| hex::encode(solana_squared_node::wire::encode_blind_cert(c).unwrap());
+    // Feed b1 + b2 with ONLY l2 first (out-of-order lock).
+    s.feed(PeerId::Producer(0), NodeIn::Net {
+        from: PeerId::Producer(1),
+        msg: WireMsg::ChainBlocks {
+            blocks_hex: vec![hex::encode(b1.to_bytes()), hex::encode(b2.to_bytes())],
+            locks_hex: vec![],
+            begins: false,
+        },
+    });
+    s.feed(PeerId::Producer(0), NodeIn::Net {
+        from: PeerId::Producer(1),
+        msg: WireMsg::LockedBlock {
+            lock_cert_hex: encode_cert(&l2),
+            block_hex: hex::encode(b2.to_bytes()),
+            body: Some(body2.to_wire()),
+        },
+    });
+    // Now deliver the earlier lock l1 and its batch body1.
+    s.feed(PeerId::Producer(0), NodeIn::Net {
+        from: PeerId::Producer(1),
+        msg: WireMsg::LockedBlock {
+            lock_cert_hex: encode_cert(&l1),
+            block_hex: hex::encode(b1.to_bytes()),
+            body: Some(body1.to_wire()),
+        },
+    });
+
+    // Reconnect under mild packet loss and duplication: Producer 0 must catch up and agree.
+    s.apart.clear();
+    (s.lost, s.twice) = (8, 10);
+    s.until("Producer 0 catches up after out-of-order fast locks", 60_000, |s| {
+        s.agree() && s.producer(0).chain().unwrap().locked() >= base_seq + 2
+    });
+    (s.lost, s.twice) = (0, 0);
+
+    // Producer 0 is healthy and participates in the next Gear 1 batch.
+    let after_seq = submit_pay_and_settle(&mut s, PeerId::Producer(0), 2, 1_500_000);
+    assert!(s.blocks()[after_seq as usize].fast_view.is_some());
+    assert!(s.slot_proofs.is_empty());
+    check_chain(&s);
+}
+
+/// An equivocating fast-gear proposer (signing two blocks in one slot) is
+/// slashed on L1, honest stakers keep 100% of their bonds, no conflicting lock
+/// forms, and the remaining 75% stake continues making Gear 1 progress.
+#[test]
+fn fast_gear_equivocator_slashed_and_honest_safe() {
+    let mut s = two_gear_sim(54, 400);
+    settle_initial(&mut s);
+
+    let initial_bonds: Vec<([u8; 32], u64)> = s.l1.observe_vault().unwrap().stakers.iter().map(|x| (x.key, x.bonded)).collect();
+    let culprit_key = load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap();
+    let culprit_pk = address(&culprit_key);
+    s.doubles = Some(culprit_key);
+
+    // Pause Producer 0 briefly so Producer 1 (25% stake < 1/3) is guaranteed to propose as fast leader.
+    let seq = s.blocks().len() as u64;
+    s.falls(PeerId::Producer(0), false, 3_000);
+    let action = s.pay_by(s.producer(1), s.producer(1).head().unwrap().ledger.slot + 1, &user(0), [0xC1; 32], 1_000_000, 0);
+    let _id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action });
+
+    s.until("equivocating fast proposer is slashed on L1", 30_000, |s| {
+        let v = s.l1.observe_vault().unwrap();
+        v.stakers.iter().find(|x| x.key == culprit_pk).is_none_or(|x| x.bonded == 0)
+    });
+
+    // Clear the fault injector and let the honest 75% stake continue settling in Gear 1.
+    s.doubles = None;
+    s.until("honest quorum settles through and after slash", 60_000, |s| {
+        s.now >= 3_000 && s.agree() && s.settled() > seq
+    });
+    let follow_seq = submit_pay_and_settle(&mut s, PeerId::Producer(0), 1, 2_000_000);
+    assert!(s.blocks()[follow_seq as usize].fast_view.is_some());
+    assert!(s.slot_proofs.is_empty());
+    check_chain(&s);
+
+    // Verify culprit was slashed and every honest staker kept 100% of its bond.
+    let v = s.l1.observe_vault().unwrap();
+    for (pk, was) in &initial_bonds {
+        let now = v.stakers.iter().find(|x| x.key == *pk).map_or(0, |x| x.bonded);
+        if *pk == culprit_pk {
+            assert_eq!(now, 0, "equivocating fast proposer must lose its bond");
+        } else {
+            assert_eq!(now, *was, "honest staker lost bond: was {was}, now {now}");
+        }
+    }
+}

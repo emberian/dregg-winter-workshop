@@ -47,6 +47,12 @@ mod voter;
 
 pub use roots::Task;
 
+// An agent that cuts an episode uses this very block's draw in the next
+// batch. A public schedule marker cannot serve as that draw.
+fn needs_draw(items: &[crate::book::PublicItem]) -> bool {
+    items.iter().any(|i| matches!(i.action, crate::wire::MempoolAction::AgentMove { what: crate::wire::AgentAct::Cut, .. }))
+}
+
 use dsig_solana_wire::samasika::{Tip, drawn_with, epoch_of};
 use dsig_solana_wire::ledger_run::Crossing;
 use dsig_binfield::BinZkProfile;
@@ -1312,6 +1318,9 @@ impl Common {
     /// The same but for what L1 says, which the batch needs.
     fn reading(&self, b: &Block, body: &Body) -> Result<Needs, String> {
         let said = PublicPart::from_bytes(&body.public)?;
+        if b.fast_view.is_some() && needs_draw(&said.items) {
+            return Err("an agent cut needs the private lottery".into());
+        }
         // The slot in the public part is the one that the header on L1 will have.
         if !b.names(&body.blind) || b.public != PublicPart::digest(&body.public) || said.slot != b.slot() {
             return Err("the block of another batch".into());
@@ -2119,6 +2128,9 @@ impl NodeCore {
         // Before the log is touched: what is in it is of the network's ledger.
         manifest.step_chain()?;
         manifest.has_our_studio()?;
+        if manifest.two_gear.is_some_and(|t| t.fast_timeout_ms == 0 || t.stall_slots == 0 || manifest.producers.is_none()) {
+            return Err("the on-demand clock requires producers and positive timeouts".into());
+        }
         cfg.can_write(manifest)?;
         let (wal, records) = Wal::open(&cfg.wal_dir).map_err(|e| e.to_string())?;
         let replay = ReplayState::from_records(&records);
@@ -2169,7 +2181,7 @@ impl NodeCore {
             finals_ms: 0,
             weighed: None,
             shown: None,
-            chain: manifest.producers.as_ref().map(|p| Chain::open(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
+            chain: manifest.producers.as_ref().map(|p| Chain::open_for(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"), manifest.two_gear.is_some())).transpose()?,
             roster,
             qax,
             round_keys: rounds::load(manifest)?,

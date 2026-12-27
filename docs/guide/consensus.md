@@ -7,12 +7,26 @@ Who decides which batch is next, how orders stay sealed until then, and which ke
 | | One sequencer | Many producers |
 |---|---|---|
 | Made by | `keygen` | `keygen --producers 40,25,20,10,5` |
-| Next batch | the operator's | whoever wins the slot, by stake |
+| Next batch | the operator's | a scheduled producer, by stake |
 | Final when | a quorum of the committee signed | stakers with more than two thirds of the stake signed |
-| If the maker is gone | nothing new; provers settle what was certified | the next winner goes on |
+| If the maker is gone | nothing new; provers settle what was certified | a backup takes the next turn |
 | Status | runs on Devnet | `localnet up --profile samasika` starts one; tested in `samasika_consensus`. No public network runs it |
 
 With one sequencer the network does not choose another when it is gone.
+
+## On-demand blocks
+
+On a new producer network, `localnet up --profile samasika` and `keygen --producers` use one Solana slot per ledger slot by default. Everyone must run a version that understands the same manifest. Older manifests without `two_gear`, and networks created with `keygen --lottery-only`, keep the private lottery for every block.
+
+The next batch number chooses a primary by smooth weighted round robin, using the producer stakes that the preceding block leaves for voting. The primary can propose in the first new slot with work. Actions, sealed orders and envelopes, deposits, pending venue work and committee or ticket registrations can all wake it up. With no work the producers make no blocks. Proofs and settlements of earlier work can still finish. The vault's own clock continues even if the chain is idle.
+
+If no lock arrives, another producer can propose after `two_gear.fast_timeout_ms` (1,200 ms by default), in a later slot. A proposal stays beside the chain until a lock or a checked final statement promotes it. It adds no weight to a lottery fork. Its header records the view and leaves the lottery seed alone. An agent cutting an episode needs an actual private draw and waits for the lottery.
+
+After `two_gear.stall_slots` ledger slots of outstanding demand (12 by default), producers start drawing. Once the lottery chain grows above the last lock, scheduled proposals wait for the quorum to return. A quorum of earlier prevotes still has to be honoured. Both paths use the same voting epoch, batch number, absolute slot as initial ballot round, and log of prevotes and precommits. A timeout never resets that log. A lock lets members open the batch. The stakers sign the final statement separately.
+
+A local timeout grants no rights on Solana. On a custody vault the queue opens to permissionless settlement after the on-chain force window. The wind period governs when holders can leave and freeze the vault. A quiet network can also reach that deadline. Check those settings before leaving a vault unattended.
+
+In `/status`, each block in `producers.blocks` reports `gear` as `scheduled` or `lottery`. Only the latter can have `slot_proof_checked` set. The first scheduled view is zero.
 
 ## The slot lottery
 
@@ -29,7 +43,7 @@ What has odds is the race against one kind of fork: a chain whose blocks since i
 
 Honest producers that build on both sides of a fork are not in these numbers, so they are not the time to finality of the lottery alone. They are for slots of one second and blocks that reach every producer within four. A batch that the stakers certified, or Solana settled, does not wait for them.
 
-**The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it. A node reads the clock of a Solana that is not on its machine every two seconds, and that alone can take half of the four. A producer draws no slot more than two slots late: its block would come too late to count as honest.
+**The length of a slot.** `--slot-len` is how many of Solana's slots one of the ledger's has. A block has to reach every producer within four of the ledger's slots, its proof made and checked. Measure your own network before you shorten it. On a remote Solana, producers and voters on the on-demand clock request a confirmed slot every 300 ms, separately from the slower vault reads. A producer draws no slot more than two slots late: its block would come too late to count as honest.
 
 ## Certificates
 
@@ -40,7 +54,7 @@ A staker that holds the lock of a batch signs that its block is the next final o
 * To be away costs nothing (`Slashing.offline_or_ddosed_staker_never_slashed`).
 * A wallet counts stake too. The committee's entry that it pins names the stake of each producer as `keygen` was given it, and a header is certified for a wallet when signers with more than two thirds of that signed it, however many or few they are. If stakes move so far that those who sign have no such part of the first ones, wallets take no newer header until they pin a manifest with the new stakes. They are never shown one that a small part of the stake signed.
 * Ticket envelopes and private orders at the pool need keys that are dealt in equal parts, one a producer. It says so and makes no network with them where no number of equal parts opens for every two thirds of the stake and for no third: `70,5,5,5,5,5,5` is made with `--no-pool --tickets 0` alone, and `40,25,20,10,5` with both, which three producers open. The number is of the stakes that `keygen` was given. Stake that moves later does not change it.
-* While the quorum is away the chain grows by the lottery alone. When it is back, one lock takes in all of what grew (`CertifiedGrowth`).
+* When work stalls without a quorum, the lottery alone can grow an unlocked suffix. The returning quorum can lock the suffix under the viability, pivot and voting assumptions of `CertifiedGrowth.lock_keeps_what_grew`.
 
 **Such a network is closed to new stakers today, and nothing on Solana keeps them out.** The producers that `keygen` named are the only ones with keys to vote. Whoever has the network's token can bond a stake on Solana. At the start the producers have all of it, and the faucet gives none, so nobody else has what a producer did not give them. Whoever does can bond it, and from the epoch whose table has it that stake counts in the total and votes for nothing. If a third of the total does not vote, whether it is a stranger's or of a producer that never returns, no batch locks: nothing more is certified or settled, and there is no way on. Watch the table of stakes, and do not put value on such a network until stakers can register keys to vote.
 
@@ -52,7 +66,7 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 **At most about 24 stakers can make a certificate.** Solana takes all the signatures of one in one transaction. With 36 equal stakes a quorum is 25 signers, and nothing would settle. `keygen` makes at most seven producers.
 
-A stake that leaves is at risk until the second epoch after the present one is over, and then for the vault's `--unbond-slots`. An epoch has 1,032,192 slots of the ledger. `--slot-len` is 5 unless you say otherwise, which makes a slot 2 seconds long where Solana's takes 0.4, and an epoch 24 days: such a stake is held back for 48 to 72 days. `stake` says how long it would be before it takes anything.
+A stake that leaves is at risk until the second epoch after the present one is over, and then for the vault's `--unbond-slots`. An epoch has 1,032,192 slots of the ledger. At 0.4 seconds per Solana slot, an epoch lasts about 4.8 days with `--slot-len 1` and about 24 days with `--slot-len 5`. `stake` says how long it would be before it takes anything.
 
 ```sh
 solana-squared unstake --manifest network.toml --staker-key keys/operator.key     # all of it, or --amount; says the slot it is at risk until
@@ -102,7 +116,7 @@ On a single sequencer with round keys, precommits can carry both slot openings a
 
 An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) are in a block shut, and the block's lock opens them. Nothing of them is opened for a block that is not locked.
 
-1. A producer that wins a slot for the block after a locked one collects what was sent and makes the block with it. The batch names the orders that are summed and the envelopes that are opened, with every member's public key of each envelope's ticket, and nothing of them is open.
+1. The scheduled producer or a lottery winner making the block after a locked one collects what was sent and makes the block with it. The batch names the orders that are summed and the envelopes that are opened, with every member's public key of each envelope's ticket, and nothing of them is open.
 2. A member votes for the block only when it would open what the batch holds. Each summed order has the proof that it is the order it encrypts; there are two or more, at most 48, and none twice; none was in a sum that this member gave a share of, nor was [the note that it spends](#what-a-sum-of-orders-tells), and no envelope is under a ticket whose keys it gave; and it has its own keys of each ticket. Where the member has the state before the batch, the batch also runs on that state with every summed order left waiting.
 3. When the block is locked, whoever holds the lock shows it to the members. Each member, whether it voted for the block or not, gives its share of the orders' sum and its keys of the envelopes' tickets, and signs the batch's inputs with them: for one batch a number, by its log. It gives the same again to whoever asks again, also after it was started again.
 4. With the signatures of more than two thirds of the stake, and the shares and keys that open the sum and the envelopes, each producer opens the batch and runs it. A member signs the header of no batch that leaves something unopened which it holds.
@@ -110,7 +124,7 @@ An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) a
 A block with something to open is locked as fast as any other, and opened one answer of the members later. A member that is slow delays that, as it delays every lock.
 
 * **Nothing is opened for a block that nobody locks.** Its orders and envelopes are as they were sent, and another block may have them.
-* **A locked block opens all that it holds before anything stands on it.** No block with something in it is made on one that is not open: producers make empty blocks meanwhile, and one sequencer makes none.
+* **A locked block opens all that it holds before anything stands on it.** Only lottery winners can extend the unlocked suffix, with empty blocks.
 * **An opened sum that meets no price pays nobody.** The notes of its orders are not spent, the orders are in no other sum, and their owners send others.
 * **A member that signs the inputs of two batches of one number gave what opens both.** Where the stake is in a program of its own, that program takes its bond for the two signatures ([monitoring](monitoring.md)).
 * **Whoever locks a block opens it.** Each member has one share of a sum's key and one key of each ticket. Where the members vote for stake, `keygen` counts from the stakes how many of them open: as many as every two thirds of the stake has, and more than any third has (Lean `LockOpens.dealt_opens_iff_locked`). Of members with 30, 25, 20, 15 and 10 of a hundred these are three. With the last two away the first three lock blocks and open what is in them. For some stakes there is no such number, as 60, 10, 10, 10 and 10: `keygen` says so, and makes that network only without private orders and envelopes (`--no-pool --tickets 0`). The seats' keys of slot encryption are dealt by stake, more to whoever has more. A committee that votes by heads opens a sum with more than two thirds of its members, and an envelope with all but a third.

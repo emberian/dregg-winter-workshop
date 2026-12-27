@@ -25,10 +25,10 @@ const signed = (f: NonNullable<Producers["final"]>): JSX.Element => f.signed ===
 
 export function ProducersPanel(p: { of: Producers }) {
   const won = (i: number) => p.of.blocks.filter(b => b.producer === i).length, seats = () => p.of.list.some(x => x.seats !== null);
-  return <Panel title="Producers" note="A producer with more stake wins slots more often. The winner makes the next batch.">
-    <table class="stacks"><thead><tr><th scope="col">Producer</th><th scope="col">Key</th><th scope="col" class="n">Stake</th><Show when={seats()}><th scope="col" class="n">Seats</th></Show><th scope="col" class="n">Won of last {p.of.blocks.length}</th></tr></thead>
+  return <Panel title="Producers" note="Producers with more stake get more turns to make batches.">
+    <table class="stacks"><thead><tr><th scope="col">Producer</th><th scope="col">Key</th><th scope="col" class="n">Stake</th><Show when={seats()}><th scope="col" class="n">Seats</th></Show><th scope="col" class="n">Made of last {p.of.blocks.length}</th></tr></thead>
       <tbody><For each={p.of.list}>{(x, i) => <tr><td data-name="Producer">{i() + 1}</td><td data-name="Key"><Copy text={base58(x.key_hex)} what="the producer's key" /></td>
-        <td data-name="Stake" class="n">{x.stake === null || p.of.total === null ? "Unavailable" : percent(x.stake, p.of.total)}</td><Show when={seats()}><td data-name="Seats" class="n">{x.seats ?? "–"}</td></Show><td class="n" data-name={"Won of last " + p.of.blocks.length}>{count(won(i()))}</td></tr>}</For></tbody></table>
+        <td data-name="Stake" class="n">{x.stake === null || p.of.total === null ? "Unavailable" : percent(x.stake, p.of.total)}</td><Show when={seats()}><td data-name="Seats" class="n">{x.seats ?? "–"}</td></Show><td class="n" data-name={"Made of last " + p.of.blocks.length}>{count(won(i()))}</td></tr>}</For></tbody></table>
     <Show when={p.of.others !== null && p.of.others !== "0" && p.of.total !== null}><p class="fine">Another {percent(p.of.others!, p.of.total!)} of the stake belongs to keys that this network does not list. The slots they win stay empty.</p></Show>
     <p class="fine">Stake is for the next batch. One operator can run several producers.</p>
   </Panel>;
@@ -86,7 +86,8 @@ export function MadeBy(p: { of: Made; chain: Chain }) {
   const b = () => p.of.block, f = () => p.of.final;
   return <Show when={p.chain.producers()}><Panel title="Producer" side={<a href="#/network/participants">Participants</a>} note="Reported by the node. The browser checks the batch signatures and data separately.">
     <Facts of={b() ? [["Made by", producer(b()!.producer)], ["Key", <Copy text={base58(b()!.producer_hex)} what="the producer's key" />], ["Slot", count(b()!.slot)],
-      ["Won the slot", b()!.slot_proof_checked ? "The node checked the proof" : "The node took it from the signatures of the stake, and did not check the proof itself"],
+      ["Selection", b()!.gear === "scheduled" ? (b()!.fast_view ? `Scheduled backup (view ${b()!.fast_view})` : "Scheduled primary")
+        : b()!.slot_proof_checked ? "Lottery win verified by the node" : "Lottery block accepted from stake signatures"],
       ["Final", f() ? signed(f()!) : b()!.final ? "Yes" : "Not when this page read the batch"]] : [["Made by", "The node does not know: it began at a later batch"]]} />
   </Panel></Show>;
 }

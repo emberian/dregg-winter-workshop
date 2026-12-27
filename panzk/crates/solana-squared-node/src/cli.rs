@@ -130,9 +130,9 @@ pub enum Commands {
         /// Slots a bond waits before its operator has it back. [default: 50, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         unbond_slots: Option<u64>,
-        /// Slots of L1 in one of the ledger's. A block must reach every producer within four of the ledger's slots, its proof made and checked.
-        #[arg(long, default_value_t = SLOT_LEN)]
-        slot_len: u64,
+        /// Solana slots per ledger slot. A fallback block and its proof must reach peers within four ledger slots.
+        #[arg(long)]
+        slot_len: Option<u64>,
         /// Batches of an epoch: the committee makes keys for so many, and then hands over to itself with new ones. With many producers it bounds nothing.
         #[arg(long, default_value_t = MAX_SEQS)]
         max_seqs: u64,
@@ -157,7 +157,10 @@ pub enum Commands {
         /// of many producers has them always.
         #[arg(long)]
         slot_orders: bool,
-        /// The stakes of many producers in least bonds, as `50,20,15,10,5`: each makes batches in the slots it wins. Without it the operator makes them all.
+        /// Use only the private lottery, including its empty blocks, on a multi-producer network.
+        #[arg(long)]
+        lottery_only: bool,
+        /// The stakes of the on-demand producers in least bonds, as `50,20,15,10,5`. Without it the operator makes them all.
         #[arg(long, value_delimiter = ',')]
         producers: Vec<u64>,
         /// Among how many equal seats the keys of slot encryption are shared out by stake, where there are many producers. More follow the stake more closely, and each
@@ -642,7 +645,7 @@ pub enum ExecutionArg {
 pub enum Profile {
     /// One sequencer makes every batch, and a committee locks and certifies it.
     OneSequencer,
-    /// Four producers with stakes of their own on L1. Each draws in private for the slots, and the stake certifies the blocks. Orders are sealed to keys that no third of
+    /// Four producers rotate by stake on demand. The private Samasika lottery takes over during a stall. Orders are sealed to keys that no third of
     /// the stake holds enough of.
     Samasika,
     /// Multi-seat rotating leaders with `< 150 ms` micro-batch `ANCHOR`, `> 2/3` raw-stake Witness `Seal`, single-use GGM envelopes, and `L1Proof` settlement targeting `vault_node.so` + `trampoline.so`.
@@ -651,7 +654,7 @@ pub enum Profile {
 
 impl Profile {
     /// `o` as this network has it. Of the four stakes any one may be away: the others are more than two thirds. A slot of the ledger is one of L1's, so
-    /// there is a block about every 16 seconds, and it has 1.6 seconds to reach the others, who are on this machine. Five seats leave each producer one key to sealed orders,
+    /// a block can be locked each slot. During an outage a lottery block has four slots to reach its peers. Five seats leave each producer one key to sealed orders,
     /// and three of the four open them. The seats have keys for 256 batches with such orders, and none is taken after those.
     fn of(self, o: LocalnetOptions) -> LocalnetOptions {
         match self {
@@ -741,9 +744,10 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, faucet_lamports, slot_orders, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
+            let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
             let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution, &producers, slot_len), UNBOND_SLOTS, WIND_SLOTS] };
             let relayer = demo_cohort
                 .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
@@ -776,6 +780,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 pool_lamports,
                 faucet_lamports,
                 slot_orders,
+                two_gear: !lottery_only,
                 producers,
                 seats,
                 public_url,
@@ -1135,7 +1140,9 @@ pub struct KeygenOptions {
     /// itself takes no sealed order, and a committee where one honest member could open them has none. Many producers need them: nobody could give a
     /// ticket there.
     pub slot_orders: bool,
-    /// The stakes of many producers, in least bonds, who then make the batches in the slots they win. Empty: the operator makes them all.
+    /// Enable the on-demand clock for a new producer network.
+    pub two_gear: bool,
+    /// The stakes of many producers, in least bonds. Empty: the operator makes them all.
     pub producers: Vec<u64>,
     /// Where wallets outside reach the network.
     pub public_url: Option<String>,
@@ -1199,6 +1206,7 @@ impl KeygenOptions {
             bridged_mints: vec![],
             pool_of_bridged: false,
             slot_orders: false,
+            two_gear: false,
             producers: vec![],
             public_url: None,
             layers: false,
@@ -1626,6 +1634,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         slot_keys,
         ticket_slab,
         round_keys_hex,
+        two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,
     };
     let chain = manifest.name_ledger()?;
@@ -2366,6 +2375,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             agent_lamports: if o.execution == L1ExecutionKind::CommitteeFastPath && !o.producers.is_empty() { o.agent_lamports } else { 0 },
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
+            two_gear: true,
             slot_orders: o.slot_orders,
             seats: o.seats,
             lease_slots: own_lease(&o.execution, &o.producers, o.slot_len),

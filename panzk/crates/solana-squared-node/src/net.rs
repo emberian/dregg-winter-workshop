@@ -593,7 +593,7 @@ fn l1_loop(
                     if down.take().is_some() {
                         eprintln!("[{}] L1 answers again", role.as_str());
                     }
-                    slot.send_replace(snap.slot);
+                    slot.send_modify(|was| *was = (*was).max(snap.slot));
                     // What it does not say now it is asked for at the next look.
                     if watch.wants_payer() {
                         if let Some((daily, execution)) = budget {
@@ -2733,6 +2733,30 @@ async fn start_daemon(
                 }
             }
         })?;
+    }
+
+    // A full remote vault read can be two seconds apart. Track the
+    // confirmed clock separately for proposals, votes and fallback draws.
+    // Never extrapolate a slot from host time. The normal vault observations
+    // still govern the stake tables, queue, lease and permissionless escape.
+    if manifest.two_gear.is_some() && matches!(role, RoleKind::Sequencer | RoleKind::Committee)
+        && !crate::l1::is_local(&crate::l1::rpc_url(&manifest))
+    {
+        let rpc = Arc::new(crate::l1::HttpRpc::new(crate::l1::rpc_url(&manifest)));
+        let (clock, mut stop_clock) = (slot.clone(), stopping.clone());
+        tasks.spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_millis(300));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! { () = set(&mut stop_clock) => return, _ = timer.tick() => {} }
+                let client = rpc.clone();
+                if let Ok(Ok(s)) = aside(move || client.call("getSlot", serde_json::json!([{"commitment":"confirmed"}]))).await
+                    && let Some(s) = s.as_u64()
+                {
+                    clock.send_modify(|was| *was = (*was).max(s));
+                }
+            }
+        });
     }
 
     let (tick_core, mut tick_stop, start) = (core_tx.clone(), stopping.clone(), Instant::now());

@@ -135,7 +135,7 @@ fn copied(dir: &Path, to: &Path, was: &Path, is: &Path) {
 }
 
 impl Made {
-    fn of(&self, kind: Kind, seed: u64, proved: bool) -> GeneratedCluster {
+    fn of(&self, kind: Kind, seed: u64, proved: bool, two_gear: bool) -> GeneratedCluster {
         let n = match kind {
             Kind::Public => 6,
             Kind::Seats => 4 + seed as usize % 2,
@@ -149,7 +149,7 @@ impl Made {
                 // The vault's program opens none that takes proofs and has no time after which it is wound out.
                 o.wind_slots = KeygenOptions::new(dir.path().join("net")).wind_slots;
             }
-            (generate_cluster_configs(&KeygenOptions { drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
+            (generate_cluster_configs(&KeygenOptions { two_gear, drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
         };
         self.0[usize::from(proved)][n].get_or_init(make).0.clone()
     }
@@ -176,7 +176,7 @@ struct Offer {
     expired: bool,
 }
 
-pub(super) struct Storm {
+pub(super) struct Storm<const TWO_GEAR: bool = false> {
     /// Whether the scenario has private orders.
     trades: bool,
     people: Vec<(Trader, Option<Asked>)>,
@@ -221,7 +221,7 @@ const OPENS: u64 = 30_000;
 /// Votes that were cast while a quorum was up have made their lock by then.
 const FLIES: u64 = 5_000;
 
-impl Storm {
+impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
     /// [`DRY`] where whoever signs two loses its stake, and wins no slot from then on.
     fn dry(&self) -> u64 {
         let all: u64 = self.bonds.iter().map(|b| b.1).sum();
@@ -665,11 +665,11 @@ impl Storm {
     }
 }
 
-impl World for Storm {
+impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        NEXT.set(Some(made.of(of.kind, of.seed, of.proved)));
+        NEXT.set(Some(made.of(of.kind, of.seed, of.proved, TWO_GEAR)));
         let mut s = Sim::staked(of.kind.stakes(), SEQS, None, shares(of.kind));
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());
@@ -832,6 +832,13 @@ impl World for Storm {
 #[test]
 fn what_failed_before() {
     scenario::drive::<Storm>(Family::Producers, scenario::kept(Family::Producers));
+}
+
+/// The identical retained network faults and accounting checks, with
+/// scheduled leaders on demand and private draws during outages.
+#[test]
+fn two_gear_retained_producers() {
+    scenario::drive::<Storm<true>>(Family::Producers, scenario::kept(Family::Producers));
 }
 
 /// Scenarios that nobody has seen: others for every change of the code. One that fails goes into `../netsim/kept.tsv` with what mends it.

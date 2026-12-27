@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Who makes the next batch, in a network of many producers: [`samasika`] and the stake's locks on it.
 //!
-//! **A slot.** L1's clock counts the slots. In each, every producer draws in private against its stake. One slot in forty has a winner, and
+//! **Two gears.** On a network with `two_gear`, a scheduled proposal waits beside the
+//! chain for a lock. It never competes on density, nor can it be the parent of
+//! unconfirmed growth. Only the private lottery can grow an unlocked suffix.
+//! Either kind uses the same absolute slot as its first ballot round.
+//!
+//! **A lottery slot.** L1's clock counts the slots. In each, every producer draws in private against its stake. One slot in forty has a winner, and
 //! nobody knows who it is before the block is out. A winner proposes a batch with a [`Block`]: a header that says the whole chain in 352 bytes, a
 //! proof that it follows the one before and that the slot was won, and the producer's signature. A slot without a winner is a slot without a block.
 //! Nobody owes one, so a producer that is away has done nothing wrong.
@@ -60,6 +65,9 @@ const BEHIND: u64 = 2 * crate::net::REMOTE_L1.as_millis() as u64 / 400;
 /// So many slots back a node still draws. A block has to reach every producer before its slot is four slots old (Lean `designDelay`, `Seen.told`), and its proof, the way and the
 /// others' check take two of those. A later block counts with those off the rules, and a slot that nobody drew counts for nobody.
 const BACK: u64 = 2;
+
+mod fast;
+use fast::{MAX_VIEWS, fast_summary};
 
 // --- The network's producers ---
 
@@ -129,6 +137,8 @@ pub struct Block {
     pub header: Header,
     /// That the header follows the one before and its slot was won. `None` of a block that is long settled.
     pub proof: Option<SlotProof>,
+    /// A scheduled proposal, including the timeout view. Distinct from a pruned lottery proof.
+    pub fast_view: Option<u32>,
     pub signature: [u8; 64],
 }
 
@@ -152,6 +162,15 @@ pub fn made_by(public: &Digest, producer: &[u8; 32], slot: u64) -> Digest {
     digest50_framed(b"solana-squared.made-by/v1", &[public, producer, &slot.to_le_bytes()])
 }
 
+/// Bind the view into what the committee votes for. Even a producer that
+/// signs twice cannot put a lottery header or a different view under this lock.
+pub(super) fn proposed_by(public: &Digest, producer: &[u8; 32], slot: u64, view: Option<u32>) -> Digest {
+    match view {
+        None => made_by(public, producer, slot),
+        Some(v) => digest50_framed(b"solana-squared.fast-batch/v1", &[public, producer, &slot.to_le_bytes(), &v.to_le_bytes()]),
+    }
+}
+
 /// What a producer signs of a slot it won. Two of one slot are a fault that anybody can show L1.
 pub fn signed_block(instance: &[u8; 32], header: &Header) -> SignedBlock {
     SignedBlock { instance: *instance, slot: header.summary.global_slot, digest: wide(&header.root())[..32].try_into().expect("32 bytes") }
@@ -166,13 +185,13 @@ impl Block {
     pub fn unproved(&self) -> Self {
         Block {
             seq: self.seq, batch: self.batch, public: self.public, producer: self.producer, parent: self.parent,
-            pair: self.pair, header: self.header, proof: None, signature: self.signature,
+            pair: self.pair, header: self.header, proof: None, fast_view: self.fast_view, signature: self.signature,
         }
     }
 
     /// Whether `b` is the batch of this block, and of no other.
     pub fn names(&self, b: &BlindBatch) -> bool {
-        (b.lane.seq, b.root(), b.public, b.next_pair()) == (self.seq, self.batch, made_by(&self.public, &self.producer, self.slot()), self.pair)
+        (b.lane.seq, b.root(), b.public, b.next_pair()) == (self.seq, self.batch, proposed_by(&self.public, &self.producer, self.slot(), self.fast_view), self.pair)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -190,6 +209,11 @@ impl Block {
             w.u64(p.fuel_out);
             w.bytes(&p.proof.to_bytes());
         });
+        // The legacy encoding, including a pruned proof, ends before this tag.
+        if let Some(view) = self.fast_view {
+            w.fixed(b"BFT1");
+            w.u32(view);
+        }
         w.finish()
     }
 
@@ -199,7 +223,15 @@ impl Block {
         let (parent, pair) = (r.root()?, r.u32()?);
         let (header, signature) = (Header::from_bytes(&r.fixed()?)?, r.fixed()?);
         let proof = r.opt(|r| Some(SlotProof { ret0: r.u64()?, fuel_out: r.u64()?, proof: SemVmZkProof::from_bytes(r.slice(32 << 20)?)? }))?;
-        r.is_empty().then_some(Block { seq, batch, public, producer, parent, pair, header, proof, signature })
+        let fast_view = if r.is_empty() { None } else {
+            if proof.is_some() || r.fixed::<4>()? != *b"BFT1" { return None; }
+            Some(r.u32()?)
+        };
+        r.is_empty().then_some(Block { seq, batch, public, producer, parent, pair, header, proof, fast_view, signature })
+    }
+
+    fn available(&self) -> bool {
+        self.proof.is_some() || self.fast_view.is_some()
     }
 }
 
@@ -242,12 +274,12 @@ impl Making {
     pub fn block(&self, instance: &[u8; 32], key: &SigningKey, proof: SlotProof) -> Block {
         let signature = key.sign(&signed_block(instance, &self.header).to_bytes()).to_bytes();
         let producer = key.verifying_key().to_bytes();
-        Block { seq: self.seq, batch: self.batch, public: self.public, producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), signature }
+        Block { seq: self.seq, batch: self.batch, public: self.public, producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), fast_view: None, signature }
     }
 
     /// The same without its signature. It is no block, and shows alone that `producer` won the slot, for what stands in the batch's place ([`crate::inputs::won_for`]).
     pub fn won(&self, producer: &[u8; 32], proof: SlotProof) -> Block {
-        Block { seq: self.seq, batch: self.batch, public: self.public, producer: *producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), signature: [0; 64] }
+        Block { seq: self.seq, batch: self.batch, public: self.public, producer: *producer, parent: self.parent.root(), pair: self.pair, header: self.header, proof: Some(proof), fast_view: None, signature: [0; 64] }
     }
 }
 
@@ -327,6 +359,7 @@ struct Branches {
 /// Their proofs are on the disk alone. An epoch without a quorum makes some 20,000 blocks, and a proof has 146 kB.
 pub struct Chain {
     pub producers: ProducersConfig,
+    two_gear: bool,
     instance: [u8; 32],
     /// The committee's, for the lanes of empty batches.
     epoch: u64,
@@ -402,6 +435,10 @@ impl Draws {
         Draws { key: secret.public(), secret, drawn: None }
     }
 
+    pub(super) fn past(&self, slot: u64) -> bool {
+        self.drawn.is_some_and(|was| slot <= was)
+    }
+
     /// It made a block in `slot` before it was started.
     pub fn after(&mut self, slot: u64) {
         self.drawn = self.drawn.max(Some(slot));
@@ -425,6 +462,10 @@ fn voter_weights(voters: &[crate::l1::Voter]) -> BTreeMap<u64, BTreeMap<[u8; 32]
 impl Chain {
     /// The chain as this node had it: its blocks are in `dir`, one a file, and those beside it in `side`.
     pub fn open(producers: &ProducersConfig, (instance, epoch): ([u8; 32], u64), profile: BinZkProfile, dir: PathBuf) -> Result<Self, String> {
+        Self::open_for(producers, (instance, epoch), profile, dir, false)
+    }
+
+    pub(super) fn open_for(producers: &ProducersConfig, (instance, epoch): ([u8; 32], u64), profile: BinZkProfile, dir: PathBuf, two_gear: bool) -> Result<Self, String> {
         let table = Table::new(producers.stakes()?);
         let seed = root_of(&decode_hex_exact("producers.seed_hex", &producers.seed_hex)?);
         let hash = root_of(&instance);
@@ -434,7 +475,7 @@ impl Chain {
         // The first position was the one returned by a linear search.
         let positions = keys.iter().copied().enumerate().rev().map(|(i, k)| (k, i)).collect();
         let mut c = Chain {
-            producers: producers.clone(), instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
+            producers: producers.clone(), two_gear, instance, epoch, profile, keys, positions, voters: BTreeMap::new(), were: BTreeMap::new(), sights: 0, stakers: BTreeSet::new(), done: 0, certified: BTreeMap::new(), sure: 0, proved: 0,
             origin: genesis.root(), genesis, first: 0, blocks: vec![], at: BTreeMap::new(), side: BTreeMap::new(), branches: Branches::default(), crossings: BTreeMap::new(), checks: false, doubt: BTreeSet::new(), unnamed: BTreeSet::new(), seen: 0, ends: true, locks: BTreeMap::new(),
             polka: None, stirred: true, tables: BTreeMap::from([(0, table.clone())]), known: vec![table], clock: None, dir, trouble: None,
         };
@@ -454,7 +495,7 @@ impl Chain {
             if !begins && c.place(&b.parent).is_none_or(|p| c.follows(&p, &b).is_err()) || b.seq != c.next_seq() {
                 break;
             }
-            proofs.push(b.proof.is_some());
+            proofs.push(b.available());
             c.push(b);
         }
         if c.blocks.is_empty() {
@@ -474,7 +515,7 @@ impl Chain {
         }
         rest.sort_by_key(|r| r.0.as_ref().map(|b| b.seq));
         for (b, at) in rest {
-            let Some(b) = b.filter(|b| b.proof.is_some() && c.place(&b.parent).is_some_and(|p| c.follows(&p, b).is_ok()) && !c.has(&b.header.root())) else {
+            let Some(b) = b.filter(|b| b.available() && c.place(&b.parent).is_some_and(|p| c.follows(&p, b).is_ok()) && !c.has(&b.header.root())) else {
                 let _ = std::fs::remove_file(&at);
                 continue;
             };
@@ -487,6 +528,11 @@ impl Chain {
         let unnamed: BTreeSet<Root> = c.blocks.iter().chain(c.side.values()).filter(|b| c.place(&b.parent).is_some_and(|p| !c.is_empty(&p, b))).map(|b| b.header.root()).collect();
         c.unnamed = unnamed;
         c.read_locks()?;
+        // A stop between moving a candidate into place and writing its
+        // lock must never turn it into an unlocked Samasika parent.
+        if c.block(c.seen).is_some_and(|b| b.fast_view.is_some()) {
+            c.unhold_fast()?;
+        }
         Ok(c)
     }
 
@@ -559,7 +605,9 @@ impl Chain {
             if let Some(root) = of.filter(|_| self.ends && c.ballot.lane.seq == self.seen) {
                 self.unnamed.remove(&root);
                 self.polka = Some((c, root));
-                self.hold(&root)?;
+                if self.any(&root).is_some_and(|b| b.fast_view.is_none()) {
+                    self.hold(&root)?;
+                }
             }
         }
         Ok(())
@@ -978,6 +1026,9 @@ impl Chain {
         }
         // One that this node missed before a later one.
         let missed = to < self.seen && self.holds(to, &batch);
+        if from != to && self.any(&root).is_some_and(|b| b.fast_view.is_some()) {
+            return Err("a scheduled lock must be for exactly its own number".into());
+        }
         if from > to {
             return Err("a lock of a batch before its number".into());
         }
@@ -998,7 +1049,12 @@ impl Chain {
         let bytes = encode_blind_cert(cert)?;
         // The lock is on the disk before anybody is asked for the keys: a member that gave them votes no more.
         self.hold(&root)?;
-        self.write(&self.lock_file(to), &bytes)?;
+        if let Err(e) = self.write(&self.lock_file(to), &bytes) {
+            if self.block(to).is_some_and(|b| b.fast_view.is_some()) && !missed {
+                self.unhold_fast()?;
+            }
+            return Err(e);
+        }
         self.locks.insert(to, Lock { from, cert: bytes });
         if !missed {
             self.locked_to(to)?;
@@ -1023,6 +1079,14 @@ impl Chain {
         let Some(root) = self.of_batch(&b.batch) else { return Ok(false) };
         self.write(&self.dir.join("polka"), &encode_blind_cert(polka)?)?;
         self.polka = Some((polka.clone(), root));
+        if self.any(&root).is_some_and(|b| b.fast_view.is_some()) {
+            // The quorum checked the batch. As with a lottery polka, a
+            // member still missing local inputs can precommit this root.
+            self.doubt.remove(&root);
+            // A quorum can repropose it. A prevote quorum alone cannot
+            // give it density or turn it into a lottery parent.
+            return Ok(true);
+        }
         self.hold(&root)?;
         // What it held for the sake of an earlier one it may leave now, and what goes on from this one it may take.
         self.stirred = true;
@@ -1142,7 +1206,7 @@ impl Chain {
     /// Begin again at `b`, which a quorum of the stake certified and this node has checked that: the blocks between its own last one and `b` have no proofs any more, and
     /// nobody can show them. The certificate names all of its header, so its history too.
     pub fn anchor(&mut self, b: Block) -> Result<(), String> {
-        if b.seq <= self.next_seq() || b.proof.is_none() {
+        if b.seq <= self.next_seq() || !b.available() || b.fast_view.is_some() && !self.two_gear {
             return Err("not a later block with its proof".into());
         }
         if self.certified.get(&b.seq) != Some(&self.signed_digest(&b)) {
@@ -1177,7 +1241,7 @@ impl Chain {
     /// Whether this node checked the proof that the slot of `b`, a block it holds, was won. It takes no block without that but the one it began at ([`Self::anchor`]), which it took on
     /// the certificate of the stake.
     pub fn has_checked(&self, b: &Block) -> bool {
-        self.first == 0 || b.seq > self.first
+        b.fast_view.is_none() && (self.first == 0 || b.seq > self.first)
     }
 
     /// The first block whose proof this node still has.
@@ -1215,6 +1279,16 @@ impl Chain {
         Ok(())
     }
 
+    fn unhold_fast(&mut self) -> Result<(), String> {
+        let seq = self.seen;
+        for b in &self.blocks[(seq - self.first) as usize..] {
+            self.moved(self.file(b.seq), self.side_file(&b.header.root()))?;
+        }
+        self.beside_from(seq);
+        self.reindex_side();
+        Ok(())
+    }
+
     /// The same of a block that nobody signed.
     fn goes_after(&self, p: &Place, b: &Block) -> Result<(), String> {
         let s = &b.header.summary;
@@ -1223,7 +1297,16 @@ impl Chain {
             return Err("a block of another batch".into());
         }
         let of = samasika::Block { slot: s.global_slot, vrf_out: s.last_vrf_out, parent_hash: parent, parent_stakes: self.taken_in(&p.header.summary, s.global_slot)? };
-        if p.header.summary.step(&SSQ, &of) != Some(*s) {
+        let expected = match b.fast_view {
+            Some(view) => {
+                if !self.two_gear || b.proof.is_some() || view >= MAX_VIEWS {
+                    return Err("unexpected scheduled proposal".into());
+                }
+                fast_summary(&self.instance, &p.header, b.seq, of.slot, view, of.parent_stakes)
+            }
+            None => p.header.summary.step(&SSQ, &of),
+        };
+        if expected != Some(*s) {
             return Err("a header that does not follow from the one before".into());
         }
         Ok(())
@@ -1234,7 +1317,7 @@ impl Chain {
         /// Slots after which nobody begins a block any more.
         const LATE: u64 = 32;
         let (now, latest) = (self.slot(l1_slot).unwrap_or(0), self.latest(l1_slot)?);
-        if b.seq != self.next_seq() || b.parent != self.tip().root() || !self.is_producer(&b.producer) {
+        if b.fast_view.is_some() || b.seq != self.next_seq() || b.parent != self.tip().root() || !self.is_producer(&b.producer) {
             return Err("a slot for another block than the next".into());
         }
         if b.slot() > latest || b.slot() + LATE < now {
@@ -1245,6 +1328,14 @@ impl Chain {
     }
 
     fn proved(&self, parent: &Header, b: &Block) -> Result<(), String> {
+        if let Some(view) = b.fast_view {
+            let epoch = drawn_with(epoch_of(parent.summary.global_slot));
+            let scheduled = |w: &Weights| self.leader(w, b.seq, view) == Some(b.producer);
+            // A lock may predate a conviction. Recheck today's table for
+            // a new vote, just as lock_by checks the historical quorum.
+            return self.voters.get(&epoch).into_iter().chain(self.were.get(&epoch).into_iter().flatten())
+                .any(scheduled).then_some(()).ok_or_else(|| "not the scheduled producer".into());
+        }
         let p = b.proof.as_ref().ok_or("a block without its proof")?;
         // What the proof leaves to its reader, `follows` has checked: the batch in the ledger's place, and the stakes an epoch takes in.
         p.verify(parent, &b.header, self.profile).map(|_| ()).map_err(|e| format!("the proof of a slot that was won: {e:?}"))
@@ -1279,6 +1370,12 @@ impl Chain {
         let Some(p) = self.place(&b.parent) else { return Ok(Verdict::Apart) };
         self.follows(&p, b)?;
         let empty = self.is_empty(&p, b);
+        if b.fast_view.is_some() && empty {
+            return Err("empty scheduled block".into());
+        }
+        if self.any(&b.parent).is_some_and(|prev| prev.fast_view.is_some() && prev.seq >= floor) {
+            return Ok(Verdict::Early);
+        }
         if !empty && b.seq > floor {
             return Ok(Verdict::Early);
         }
@@ -1428,11 +1525,16 @@ impl Chain {
     }
 
     fn beats(&self, root: Root, now: u64) -> bool {
+        // Only a checked precommit lock (lock_by) or final statement
+        // (certify, or a statement received before this block) promotes it.
+        if self.side[&root].fast_view.is_some() {
+            return self.is_certified(&self.side[&root]);
+        }
         let Branch { fork, mut crossing, .. } = self.branches.paths[&root];
         if fork == self.next_seq() {
             return true;
         }
-        if let Some((_, preferred)) = &self.polka {
+        if let Some((_, preferred)) = self.polka.as_ref().filter(|(_, r)| self.any(r).is_some_and(|b| b.fast_view.is_none())) {
             // A successful prefer() puts the prevoted block on our chain.
             // After an interrupted switch it may still be on a side path.
             let included = match self.at.get(preferred) {
@@ -1556,7 +1658,7 @@ impl Chain {
             let Some(b) = self.begin().filter(|b| *b >= self.proved && *b > first) else { return (vec![], vec![], false) };
             first = b;
         }
-        let blocks: Vec<Block> = (first..self.next_seq()).take(most).map_while(|s| self.read(&self.file(s)).filter(|b| b.proof.is_some())).collect();
+        let blocks: Vec<Block> = (first..self.next_seq()).take(most).map_while(|s| self.read(&self.file(s)).filter(Block::available)).collect();
         let to = blocks.last().map_or(first, |b| b.seq + 1);
         let since = if gone { first + 1 } else { from };
         let locks = self.locks.range(since..to.max(since)).map(|l| l.1.cert.clone()).take(most).collect();
@@ -1614,7 +1716,7 @@ impl Chain {
         let (batch, pair) = batch.unwrap_or((nothing.root(), nothing.pair));
         let header = Header { summary, ledger: body(&self.instance, seq, &batch, &producer, &parent, pair) };
         let signature = key.sign(&signed_block(&self.instance, &header).to_bytes()).to_bytes();
-        Some(Block { seq, batch, public: PublicPart::digest(&public), producer, parent, pair, header, proof: None, signature })
+        Some(Block { seq, batch, public: PublicPart::digest(&public), producer, parent, pair, header, proof: None, fast_view: None, signature })
     }
 
     /// Another block for the slot of `b`, after the same block, with the batch `batch`, its next pair and its public part's digest. Its proof is that of `b`, and of nothing here.
@@ -1643,6 +1745,9 @@ impl Chain {
     /// This producer is about to sign a block of `slot`. It is on the disk by itself, whatever the log lets go of: also with an L1 that is behind after a
     /// restart, it draws in no slot up to this one again.
     pub fn signs(&mut self, slot: u64) -> Result<(), String> {
+        if self.signed()?.is_some_and(|was| slot <= was) {
+            return Err("already signed this or a later slot".into());
+        }
         let (new, to) = (self.dir.join("new-signed"), self.signed_file());
         let r = replace(&to, &new, &slot.to_le_bytes()).map_err(|e| format!("{}: {e}", to.display()));
         self.trouble = r.as_ref().err().cloned();
@@ -1661,6 +1766,9 @@ impl Chain {
     /// Draw in the slots since the last draw, up to the one that L1's clock is in: the first that is won. Each is drawn once.
     pub fn draw(&self, by: &mut Draws, l1_slot: u64) -> Option<Win> {
         let now = self.slot(l1_slot)?;
+        if self.blocks.last().is_some_and(|b| b.fast_view.is_some() && b.seq >= self.floor()) {
+            return None;
+        }
         let tip = &self.tip().summary;
         let from = by.drawn.map_or(0, |d| d + 1).max(tip.global_slot + 1).max(now.saturating_sub(BACK));
         for slot in from..=now {
@@ -1973,6 +2081,60 @@ mod tests {
         let votes: Vec<_> = members[..3].iter().map(|m| m.sign(&[ballot]).pop().unwrap()).collect();
         c.voters.insert(0, Weights { total: 4, of: roster.iter().map(|k| (*k, 1)).collect() });
         (BlindCert::gather(&com, ballot, &votes).unwrap(), com, roster)
+    }
+
+    #[test]
+    fn fast_candidate_needs_its_schedule_body_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chain(dir.path(), &[(1, 1, 70), (2, 2, 30)]);
+        c.two_gear = true;
+        let producer = key(1).verifying_key().to_bytes();
+        let other = key(2).verifying_key().to_bytes();
+        c.voters.insert(0, Weights { total: 100, of: BTreeMap::from([(producer, 70), (other, 30)]) });
+        c.save_voters().unwrap();
+        c.checking().unwrap();
+        let (slot, public) = (10, [12; 50]);
+        let lane = Lane { instance: HERE, epoch: 0, seq: 0, round: 0 };
+        let batch = |view| BlindBatch::new(lane, [0; 50], 0, vec![], vec![], proposed_by(&public, &producer, slot, view)).unwrap().0;
+        let blind = batch(Some(0));
+        assert!(c.fast_block(&key(2), slot, 0, &blind, public).is_err());
+        let fast = c.fast_block(&key(1), slot, 0, &blind, public).unwrap();
+        assert!(c.signs(slot).is_err());
+        assert!(c.signs(slot - 1).is_err());
+        assert_eq!(fast.header.summary.next_seed_eta, c.tip().summary.next_seed_eta);
+        assert!(fast.names(&blind) && !fast.names(&batch(None)) && !fast.names(&batch(Some(1))));
+        let fast = Block::from_bytes(&fast.to_bytes()).unwrap();
+        assert_eq!(fast.fast_view, Some(0));
+        let stripped = Block { fast_view: None, ..fast.clone() };
+        assert!(c.consider(&stripped, slot).is_err());
+        assert!(c.consider(&Block { fast_view: Some(1), ..fast.clone() }, slot).is_err());
+        let mut wrong = fast.clone();
+        wrong.producer = other;
+        wrong.header.ledger = c.body_of(&wrong);
+        wrong.signature = key(2).sign(&signed_block(&HERE, &wrong.header).to_bytes()).to_bytes();
+        assert_eq!(c.consider(&wrong, slot), Err("not the scheduled producer".into()));
+        assert_eq!(c.consider(&fast, slot), Ok(Verdict::Worse));
+        let root = fast.header.root();
+        assert_eq!(c.shown(&blind), Some(root));
+        assert!(!c.fast_ready(&fast));
+        c.vouch(&root);
+        assert!(c.fast_ready(&fast));
+        assert!(!c.choose(slot).unwrap());
+        assert_eq!(c.next_seq(), 0, "no density from a proposal");
+        // Simulate a stop after a rename and before the lock reaches disk.
+        c.hold(&root).unwrap();
+        let mut again = Chain::open_for(&c.producers, (HERE, 0), c.profile, dir.path().into(), true).unwrap();
+        again.set_clock(0, 1);
+        assert_eq!(again.next_seq(), 0);
+        assert!(again.has(&root));
+        assert!(again.signs(slot).is_err());
+        assert_eq!(again.shown(&blind), Some(root));
+        let (lock, com, roster) = lock_of(&mut again, 0, slot, blind.root());
+        assert_eq!(again.lock_by(&lock, &com, &roster), Ok(Verdict::Taken));
+        assert_eq!((again.next_seq(), again.locked()), (1, 1));
+        let (blocks, locks, _) = again.show(0, &[], 1);
+        assert_eq!((blocks.len(), locks.len()), (1, 1));
+        assert_eq!(blocks[0].to_bytes(), fast.to_bytes());
     }
 
     /// A lock names a batch, and the batch names its block: who made it and in which slot ([`made_by`]). Another producer's block with the batch's root in it is not the locked one, whichever

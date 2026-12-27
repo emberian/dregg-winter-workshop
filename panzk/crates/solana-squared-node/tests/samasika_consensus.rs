@@ -55,6 +55,10 @@ mod trader;
 mod scenario;
 #[path = "samasika/storm.rs"]
 mod storm;
+#[path = "samasika/fast_clock.rs"]
+mod fast_clock;
+#[path = "samasika/two_gear.rs"]
+mod two_gear;
 
 use scenario::Weather;
 
@@ -169,6 +173,10 @@ struct Sim {
     seals: private::Seals,
     /// The longest delay of a message, if a scenario says it, and what else that does to the network.
     delay: Option<u64>,
+    // One ballot per epoch, number, absolute round, seat and phase across both gears.
+    ballots: BTreeMap<(u64, u64, u64, u32, u8), [u8; 50]>,
+    fixed_link_ms: Option<u64>,
+    l1_slot_ms: u64,
     weather: Weather,
     /// How often each node asked another for a batch, and for the chain.
     questions: BTreeMap<PeerId, [u64; 2]>,
@@ -240,7 +248,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
+            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -301,6 +309,10 @@ impl Sim {
             WireMsg::CastVote { vote_wire_hex } => {
                 let v = solana_squared_node::wire::decode_vote(&raw(vote_wire_hex)).unwrap();
                 let l = v.ballot.lane;
+                let key = (l.epoch, l.seq, l.round, v.signed.member, v.ballot.phase as u8);
+                if let Some(was) = self.ballots.insert(key, v.ballot.batch) {
+                    assert_eq!(was, v.ballot.batch, "conflicting ballots at {key:?}");
+                }
                 let all = self.cast.entry(l.seq).or_default();
                 let of = (v.signed.member, l.round, v.ballot.phase as u8 == 1, hex::encode(&v.ballot.batch[..4]));
                 if all.iter().all(|a| (a.1, a.2, a.3, &a.4) != (of.0, of.1, of.2, &of.3)) {
@@ -407,7 +419,7 @@ impl Sim {
             return;
         }
         for _ in 0..1 + u64::from(self.below(100) < self.twice) {
-            let reaches = self.now + 1 + self.weather.slowness(to) + self.below(self.delay.unwrap_or(20 + 4 * self.lost));
+            let reaches = self.now + self.weather.slowness(to) + self.fixed_link_ms.unwrap_or_else(|| 1 + self.below(self.delay.unwrap_or(20 + 4 * self.lost)));
             let when = self.weather.read((from, to), reaches, &msg, body.len());
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
@@ -579,14 +591,14 @@ impl Sim {
                 }
             }
             self.now = tick;
-            if self.now % L1_SLOT == 0 {
+            if self.now % self.l1_slot_ms == 0 {
                 self.l1.warp_slots(1).unwrap();
             }
             self.weather.look(self.l1.observe_vault().unwrap());
             for p in self.nodes.keys().copied().collect::<Vec<_>>() {
                 let l1 = self.seen(p);
                 let l1_slot = l1.slot;
-                if self.now % L1_SLOT == 0 {
+                if self.now % self.l1_slot_ms == 0 {
                     self.feed(p, NodeIn::L1Observed(l1));
                 }
                 self.feed(p, NodeIn::Tick { now_ms: self.weather.clock(p, self.now), l1_slot });
