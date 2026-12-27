@@ -27,6 +27,7 @@
 pub mod batch;
 pub mod envelope;
 pub mod guardrail_envelope;
+pub mod jorts_tick;
 pub mod leanxmss;
 pub mod qax;
 pub mod qrom_agg;

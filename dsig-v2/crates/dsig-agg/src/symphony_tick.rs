@@ -61,6 +61,7 @@ use dsig_ring_switch::{
 };
 use dsig_whir::Commitment as WhirCommitment;
 
+use crate::jorts_tick;
 use crate::quasi::{self, QuasiAttestation, QuasiCommittee, QuasiError};
 use crate::sphincs::{self, Message, PublicKey, Signature, VERIFY_PERMUTATIONS};
 use crate::wiring::xmss_calls::{self, XmssHint};
@@ -79,6 +80,7 @@ const ZK_WIRED_PROTOCOL: &[u8] = b"dsig-agg/symphony-zk-wired-tick/v2";
 /// committee attestation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TickMember {
+    Jorts(Vec<jorts_tick::Claim>),
     Sphincs(Vec<(PublicKey, Message)>),
     Xmss(Vec<(XmssPublicKey, Message)>),
     Quasi {
@@ -90,6 +92,7 @@ pub enum TickMember {
 /// The witness of a [`TickMember`], in the same order as its entries.
 #[derive(Clone, Copy, Debug)]
 pub enum TickWitness<'a> {
+    Jorts(&'a [Vec<u8>]),
     Sphincs(&'a [Signature]),
     Xmss(&'a [XmssSignature]),
     Quasi(&'a QuasiAttestation),
@@ -98,6 +101,7 @@ pub enum TickWitness<'a> {
 impl TickMember {
     pub fn len(&self) -> usize {
         match self {
+            TickMember::Jorts(e) => e.len(),
             TickMember::Sphincs(e) => e.len(),
             TickMember::Xmss(e) => e.len(),
             TickMember::Quasi { committee, .. } => committee.params.quorum(),
@@ -112,6 +116,7 @@ impl TickMember {
     /// worst-case across signers for `Quasi`, whose exact count is determined by the signer set).
     pub fn permutations(&self) -> usize {
         match self {
+            TickMember::Jorts(e) => e.len() * jorts_tick::PERMUTATIONS,
             TickMember::Sphincs(e) => e.len() * VERIFY_PERMUTATIONS,
             TickMember::Xmss(e) => e.len() * XMSS_VERIFY_PERMUTATIONS,
             TickMember::Quasi { committee, .. } => {
@@ -122,6 +127,11 @@ impl TickMember {
 
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            TickMember::Jorts(e) => {
+                out.push(4);
+                out.extend_from_slice(&(e.len() as u64).to_le_bytes());
+                e.iter().for_each(|c| c.encode(out));
+            }
             TickMember::Sphincs(e) => {
                 out.push(1u8);
                 out.extend_from_slice(&(e.len() as u64).to_le_bytes());
@@ -410,6 +420,7 @@ pub use sphincs_calls::SphincsHint;
 /// Public hint of one wired tick entry or committee member, in statement order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TickHint {
+    Jorts(jorts_tick::Hint),
     Xmss(XmssHint),
     Sphincs(SphincsHint),
     Quasi(Vec<u32>),
@@ -418,6 +429,7 @@ pub enum TickHint {
 impl TickHint {
     pub fn byte_len(&self) -> usize {
         match self {
+            TickHint::Jorts(_) => 1 + jorts_tick::Hint::BYTES,
             TickHint::Xmss(_) => 1 + XmssHint::BYTES,
             TickHint::Sphincs(_) => 1 + SphincsHint::BYTES,
             TickHint::Quasi(signers) => 5 + 4 * signers.len(),
@@ -426,6 +438,10 @@ impl TickHint {
 
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            TickHint::Jorts(h) => {
+                out.push(4);
+                h.encode(out);
+            }
             TickHint::Xmss(h) => {
                 out.push(1);
                 out.extend_from_slice(&h.to_bytes());
@@ -455,6 +471,13 @@ fn trace_member(index: usize, member: &TickMember, witness: TickWitness) -> Resu
             let mut out = Vec::with_capacity(e.len() * VERIFY_PERMUTATIONS);
             for r in per_entry {
                 out.extend(r.map_err(|entry| TickError::InvalidSignature { member: index, entry })?);
+            }
+            Ok(out)
+        }
+        (TickMember::Jorts(e), TickWitness::Jorts(s)) if e.len() == s.len() => {
+            let mut out = Vec::with_capacity(e.len() * jorts_tick::PERMUTATIONS);
+            for (entry, (claim, wire)) in e.iter().zip(s.iter()).enumerate() {
+                out.extend(jorts_tick::trace(claim, wire).ok_or(TickError::InvalidSignature { member: index, entry })?);
             }
             Ok(out)
         }
@@ -508,6 +531,11 @@ fn derive_hints(stmt: &TickStatement, witnesses: &[TickWitness]) -> Result<Vec<T
     let mut hints = Vec::new();
     for (i, (m, w)) in stmt.members.iter().zip(witnesses).enumerate() {
         match (m, w) {
+            (TickMember::Jorts(e), TickWitness::Jorts(sigs)) if e.len() == sigs.len() => {
+                for (c, sig) in e.iter().zip(sigs.iter()) {
+                    hints.push(TickHint::Jorts(jorts_tick::Hint::of(c, sig).ok_or(TickError::Hint { entry: hints.len() })?));
+                }
+            }
             (TickMember::Xmss(e), TickWitness::Xmss(sigs)) if e.len() == sigs.len() => {
                 for ((pk, msg), sig) in e.iter().zip(sigs.iter()) {
                     hints.push(TickHint::Xmss(XmssHint::of(pk, msg, sig).ok_or(TickError::Hint { entry: hints.len() })?));
@@ -559,9 +587,22 @@ pub fn wired_calls(stmt: &TickStatement, hints: &[TickHint]) -> Result<Vec<Call>
         return Err(TickError::Empty);
     }
     let mut calls = Vec::new();
+    let mut leaves = std::collections::BTreeSet::new();
     let mut next = 0usize;
     for m in &stmt.members {
         match m {
+            TickMember::Jorts(entries) => {
+                for c in entries {
+                    let Some(TickHint::Jorts(h)) = hints.get(next) else {
+                        return Err(TickError::Hint { entry: next });
+                    };
+                    if !leaves.insert((c.seed, c.root, c.leaf)) {
+                        return Err(TickError::Hint { entry: next });
+                    }
+                    jorts_tick::append(&mut calls, c, h).ok_or(TickError::Hint { entry: next })?;
+                    next += 1;
+                }
+            }
             TickMember::Xmss(entries) => {
                 for (pk, msg) in entries {
                     let Some(TickHint::Xmss(h)) = hints.get(next) else {

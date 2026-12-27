@@ -12,6 +12,7 @@ opcount = ["dsig-field/opcount", "dsig-binfield/opcount"]
 vulkan = ["dsig-slab/vulkan"]
 
 [dependencies]
+dregg-belt.workspace = true
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }

@@ -2336,6 +2336,7 @@ dependencies = [
 name = "dsig-agg"
 version = "0.1.0"
 dependencies = [
+ "dregg-belt",
  "dsig-binfield",
  "dsig-field",
  "dsig-keccak-gkr",
