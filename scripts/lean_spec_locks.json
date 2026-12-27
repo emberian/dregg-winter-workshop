@@ -230,7 +230,7 @@
       "unread": 0,
       "max_to_prove": 2,
       "max_vacuous": 0,
-      "max_trust": 43,
+      "max_trust": 44,
       "max_cited": 0,
       "args": [
         "--scope",

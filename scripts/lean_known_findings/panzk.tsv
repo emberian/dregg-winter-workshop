@@ -300,6 +300,7 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Agrees	run: L1's precomp
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Approved	run: the committee's keys signed the settlement; custodyBook_sound gives it of a run whose statement names a committee
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BackFrom	run: decidable numbering of what goes back
 premise never established	PanZk.Zkvm.SolanaSquared.Book.BookLeaf	trust [RECURSION-EXTRACTION]: of the leaves a recursion took in (book_claim_unrefuted), that each leaf proof has a run of the step book: the extraction; bookLeaf_of_ran gives the leaf of a run in hand with the receiver's discharges and entries
+premise never established	PanZk.Zkvm.SolanaSquared.Book.CertifiesSamasika	trust [HONEST-SIGNER]: an honest seat of a custody vault's committee signs a settlement only where the state after it is that of a block of a statement that the network certified, with that block's data root; no program gives this, and the node's signing is not compared with it here
 premise never established	PanZk.Zkvm.SolanaSquared.Book.ClosedStep	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Covers	run: the asked set holds the computed queries
 premise never established	PanZk.Zkvm.SolanaSquared.Book.DoneUnder	run: a done path and chain under the ledger root, blocks asked

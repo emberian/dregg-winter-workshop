@@ -200,6 +200,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 |---|---|
 | `Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable` | the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable) |
 | `PanZk.Zkvm.SignsOnce.Kept` | the operator's conduct, which no program gives: the program only answers requests and stops, and signs once a place while nobody puts an older record back or runs a second machine with the key (tooth_a_record_put_back_signs_twice) |
+| `PanZk.Zkvm.SolanaSquared.Book.CertifiesSamasika` | an honest seat of a custody vault's committee signs a settlement only where the state after it is that of a block of a statement that the network certified, with that block's data root; no program gives this, and the node's signing is not compared with it here |
 | `PanZk.Zkvm.SolanaSquared.Book.Keeps` | an honest seat of a custody vault's committee signs only a settlement that it made itself, from data that it holds |
 | `SolanaLift.SolanaSquared.Whole.Grants.signs` | the others sign headers by the rules |
 | `SolanaLift.SolanaSquared.Whole.Grants.votes` | the others vote by the rules |
@@ -358,7 +359,6 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 |---|---|
 | `PanZk.Zkvm.BlindSequencing.Recombines` | Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure. |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | Wraps.Block.recovers requires Shipped and ShortCoins for every tape and seat. Show that the deployed sampler meets these bounds or restrict recovery to good draws and bound the probability of failure. |
-| `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
 | `SolanaLift.SolanaSquared.Whole.Grants.shown` | that the vault changes the root, the inbox or the exits only when it was shown a proof of just that |
