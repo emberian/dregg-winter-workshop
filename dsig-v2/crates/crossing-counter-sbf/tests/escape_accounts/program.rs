@@ -1034,3 +1034,61 @@ fn bound_leg_statement_roundtrip_and_domain_separation() {
     assert_ne!(sol_item_id(&H, &k, 0), sol_item_id(&H, &k, 1));
     assert_eq!(mint_asset(&mint, 6) >> 48, 0x351D);
 }
+
+/// A program's account leaves a vault that is frozen, by the key and the mint that the settled state has for it, and by a checked receipt of the vault's own circuit about this vault, this program and this slot.
+#[test]
+fn a_program_leaves_by_what_the_state_and_its_receipt_say() {
+    let asset = mint_asset(MINT_ADDR.as_array(), MINT_DECIMALS);
+    let (names, terms, cm0, cm1): (Dg, Dg, Dg, Dg) = ([0x411, 1, 0, 0], [0x412, 2, 0, 0], [0x413, 3, 0, 0], [0x414, 4, 0, 0]);
+    let vk = bound_key(names, terms, asset);
+    let k: Dg = [0x415, 5, 0, 0];
+    let rec = [k, vk, [5, 0, 0, 0], ZERO, cm0, [2, 2_000_000, asset, 200_000]];
+    let bound_key_id = [0x55; 32];
+    let begun = |r: Result<(Address, u64), Option<u32>>| r.map(|_| ());
+
+    let mut live = ProgHarness::new(&[rec], bound_key_id, false);
+    assert_eq!(begun(live.init_program(0, &k, &names, &terms, true)), Err(Some(1702)), "the vault still settles");
+    live.svm.warp_to_slot(100 + WIND + 1);
+    assert_eq!(begun(live.init_program(0, &k, &names, &terms, true)), Ok(()));
+
+    let mut h = ProgHarness::new(&[rec], bound_key_id, true);
+    assert_eq!(begun(h.init_program(0, &k, &names, &[0x999, 2, 0, 0], true)), Err(Some(1705)), "terms of another program");
+    let path = h.reg_opening.clone();
+    *h.reg_opening.last_mut().unwrap() ^= 1;
+    assert_eq!(begun(h.init_program(0, &k, &names, &terms, true)), Err(Some(1708)), "a mint that the registry does not have");
+    h.reg_opening = path;
+    h.init_program(0, &k, &names, &terms, true).unwrap();
+
+    let slot = 100 + WIND + 1;
+    let (to, salt): (Address, Dg) = (Address::new_from_array([0xF5; 32]), [7; 4]);
+    let tx = direct_tx(&salt, &k, to.as_array(), MINT_ADDR.as_array(), MINT_DECIMALS, 500_000, 0);
+    let good = BoundLegStatement {
+        inst: *h.vault.as_array(), account: *bytes(&k), vk: *bytes(&vk), before: *bytes(&cm0), after: *bytes(&cm1), nonce: 0, tx: *bytes(&tx),
+        slot: SLOT + (slot - 100), pay_sol: 500_000, asset, pay_tok: 0,
+    };
+    let leg = |h: &mut ProgHarness, receipt: Address| h.submit_leg(&h.payer.insecure_clone(), &k, 0, receipt, &to, slot, &salt, MODE_DIRECT_EXIT, None).map(|_| ());
+    let staged = h.put_bound_receipt(&good);
+    let mut a = h.svm.get_account(&staged).unwrap();
+    a.data[..8].copy_from_slice(&1u64.to_le_bytes());
+    h.svm.set_account(staged, a).unwrap();
+    assert_eq!(leg(&mut h, staged), Err(Some(1721)), "a receipt that is not checked yet");
+    h.bound_key_id = [0x99; 32];
+    let other = h.put_bound_receipt(&good);
+    h.bound_key_id = bound_key_id;
+    assert_eq!(leg(&mut h, other), Err(Some(1725)), "a receipt of a circuit that the vault does not pin");
+    for (wrong, check) in [
+        // The vault is in the name of the circuit that it pins as well.
+        (BoundLegStatement { inst: [1; 32], ..good }, 1725),
+        (BoundLegStatement { account: [1; 32], ..good }, 1730),
+        (BoundLegStatement { vk: [1; 32], ..good }, 1731),
+        (BoundLegStatement { before: [1; 32], ..good }, 1731),
+        (BoundLegStatement { nonce: 1, ..good }, 1732),
+        (BoundLegStatement { asset: 0, ..good }, 1733),
+        (BoundLegStatement { slot: good.slot + 1, ..good }, 1734),
+    ] {
+        let receipt = h.put_bound_receipt(&wrong);
+        assert_eq!(leg(&mut h, receipt), Err(Some(check)));
+    }
+    let receipt = h.put_bound_receipt(&good);
+    leg(&mut h, receipt).unwrap();
+}
