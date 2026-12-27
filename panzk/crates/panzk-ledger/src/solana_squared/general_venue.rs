@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use super::super::dark_ladder::{DarkLadderKey, DarkLadderVault};
 use super::super::scoring_dealer::{
-    DealerKey, MAX_DEALER_LEGS, MAX_DEALER_STATES, Q62_ONE, ScoringDealerFill,
+    DealerKey, EXP2_NEG_TABLE_Q62, MAX_DEALER_LEGS, MAX_DEALER_STATES, Q62_ONE, ScoringDealerFill,
     ScoringDealerState, gross_dispersion, state_inventory, states_digest,
 };
 use super::super::step::{LIMIT, Root, StepRightsBook, OwingPort, chain, h, tx_of};
@@ -20,6 +20,8 @@ pub type Context = [u64; 14];
 
 #[path = "margin_quote.rs"]
 pub mod quote;
+#[path = "step/margin_plan.rs"]
+pub mod margin_plan;
 
 #[path = "autopoietic_book.rs"]
 pub mod autopoietic;
@@ -58,6 +60,10 @@ pub struct Run {
 }
 
 impl Run {
+    pub fn before_root(&self) -> Root { self.before }
+    pub fn after_root(&self) -> Root { self.after }
+    pub fn outputs(&self) -> &[u64] { &self.outputs }
+
     pub fn execute(&self) -> Result<SemExecution, String> {
         let e = self.program.execute_with_args(0, 0, 0, &self.terms, 1 << 32, self.before, self.heap.clone())
             .map_err(|e| format!("venue execution: {e:?}"))?;
@@ -180,29 +186,41 @@ pub struct Parties {
 }
 
 impl Parties {
-    fn opening(&self, home: Root, fill: &ScoringDealerFill) -> Result<(Root,Root),String> {
+    fn opening_parts(&self, home: Root, fill: &ScoringDealerFill) -> Result<(Root, Vec<Root>, Root, Root), String> {
         if home == self.holder || home[0].min(self.holder[0]) == 0 || fill.receive.len() != fill.deliver.len() {
             return Err("dealer and holder require distinct nonzero account indices".into());
         }
         let mut cells = StepRightsBook::default();
         let mut issuer = vec![];
         let mut holder = vec![];
-        for (i,(&r,&d)) in fill.receive.iter().zip(&fill.deliver).enumerate() {
+        for (i, (&r, &d)) in fill.receive.iter().zip(&fill.deliver).enumerate() {
             if r >= LIMIT || d >= LIMIT { return Err("dealer units outside the ledger".into()); }
             if r == d { continue; }
             let kind = i as u64;
             cells.issue(home, kind, self.holder, d as i64 - r as i64).map_err(|e| format!("dealer rights: {e:?}"))?;
-            issuer.extend([home,[kind,r.wrapping_sub(d),0,0]]);
-            holder.extend([home,[kind,d.wrapping_sub(r),0,0]]);
+            issuer.extend([home, [kind, r.wrapping_sub(d), 0, 0]]);
+            holder.extend([home, [kind, d.wrapping_sub(r), 0, 0]]);
         }
         let theirs = chain(&holder);
-        let salt = chain(&[[26,self.number,0,0],home,chain(&issuer),self.holder,theirs]);
-        let rights = chain(&[[28,0,0,0],[0;4],[0;4],[5,0,0,0]]);
-        Ok((tx_of(&salt, &[], [home,self.holder].into_iter().chain(cells.keys()).chain([rights])),theirs))
+        let salt = chain(&[[26, self.number, 0, 0], home, chain(&issuer), self.holder, theirs]);
+        let rights = chain(&[[28, 0, 0, 0], [0; 4], [0; 4], [5, 0, 0, 0]]);
+        let cell_keys: Vec<Root> = cells.keys().collect();
+        let tx = tx_of(&salt, &[], [home, self.holder].into_iter().chain(cell_keys.iter().copied()).chain([rights]));
+        Ok((salt, cell_keys, tx, theirs))
     }
 
-    pub fn transaction(&self, home: Root, fill: &ScoringDealerFill) -> Result<Root,String> {
-        Ok(self.opening(home,fill)?.0)
+    fn opening(&self, home: Root, fill: &ScoringDealerFill) -> Result<(Root, Root), String> {
+        let (_, _, tx, theirs) = self.opening_parts(home, fill)?;
+        Ok((tx, theirs))
+    }
+
+    pub fn salt_and_cells(&self, home: Root, fill: &ScoringDealerFill) -> Result<(Root, Vec<Root>, Root), String> {
+        let (salt, cell_keys, tx, _) = self.opening_parts(home, fill)?;
+        Ok((salt, cell_keys, tx))
+    }
+
+    pub fn transaction(&self, home: Root, fill: &ScoringDealerFill) -> Result<Root, String> {
+        Ok(self.opening(home, fill)?.0)
     }
 }
 
@@ -257,6 +275,11 @@ pub fn trade(key: &DealerKey, before: &ScoringDealerState, after: &ScoringDealer
             let frac = (u128::from(d % b) * u128::from(Q62_ONE)).div_ceil(u128::from(b));
             heap.extend([d / b, frac as u64]);
         }
+    }
+    let table_ptr = (heap.len() / 2) as u64;
+    heap[14] = table_ptr;
+    for j in 0..31 {
+        heap.extend([EXP2_NEG_TABLE_Q62[2 * j + 1], EXP2_NEG_TABLE_Q62[2 * j + 2]]);
     }
     let mut outputs = vec![fill.fee, gain as u64, 0];
     outputs.extend(place);
@@ -539,6 +562,41 @@ pub fn gauge_shape_files() -> Result<Vec<(&'static str, String)>, String> {
     full_gauge()?.prove(gauge_room(), [73; 32])?.files().map_err(|e| format!("gauge descriptor: {e:?}"))
 }
 
+pub const BANDS_SHAPE: &str = "general_bands";
+pub const BANDS_COUNT: usize = 32;
+pub const MARGIN_SHAPE: &str = "general_margin";
+
+fn full_bands() -> Result<Run, String> {
+    bands(&[7; BANDS_COUNT], 7, [4, 8], [11; 14])
+}
+
+pub fn bands_room() -> &'static SemTileCounts {
+    static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
+    ROOM.get_or_init(|| full_bands().and_then(|r| r.room()).expect("registered bands room"))
+}
+
+pub fn bands_shape_files() -> Result<Vec<(&'static str, String)>, String> {
+    full_bands()?.prove(bands_room(), [76; 32])?.files().map_err(|e| format!("bands descriptor: {e:?}"))
+}
+
+pub fn margin_room() -> &'static SemTileCounts {
+    static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
+    ROOM.get_or_init(|| SemTileCounts {
+        activations: vec![1, 256, 16, 1],
+        arena_words: 512,
+        hash_ops: 256,
+    })
+}
+
+pub fn margin_shape_files() -> Result<Vec<(&'static str, String)>, String> {
+    let mut rows = vec![(vec![1i64, 1], -1i64), (vec![-1, 0], 0), (vec![0, -1], 0)];
+    rows.extend(vec![(vec![0, 0], 7); 14]);
+    let mut w = vec![0u64; rows.len()];
+    w[..3].fill(1);
+    let run = system(&rows, &w, 90, 2, [11; 14])?;
+    run.prove(margin_room(), [77; 32])?.files().map_err(|e| format!("margin descriptor: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,7 +659,7 @@ mod tests {
         for k in [2,3,4,17,32,64] {
             let r = order(k);
             let e = r.execute().unwrap();
-            assert_eq!(e.activation_counts, [1,k,1,k*k,k,1,k,1]);
+            assert_eq!(e.activation_counts.len(), 12); assert_eq!(&e.activation_counts[..10], &[1,k,1,k*k,k,1,k,1,2*k*31,2*31]);
             assert_eq!(e.statement.outs.len(), 17);
             assert_eq!(&e.statement.outs[7..], &HERE[4..]);
         }
@@ -692,5 +750,31 @@ mod tests {
             proof.verify().unwrap();
         }
         assert!(order(DEALER_COLUMNS + 1).prove(dealer_room(), [27; 32]).is_err());
+    }
+
+    #[test]
+    fn dealer_book_refuses_transaction_without_rights_leg() {
+        let s = ScoringDealerState::founded(1_003, 1_000_000, 2, 112, 87).unwrap();
+        let key = DealerKey::of([31, 32, 33, 34], &s, 1);
+        let fill = quote_bearer_fill(&s, vec![0, 0], vec![0, 8_976]).unwrap();
+        let (after, _) = ScoringDealerLeg {
+            key, before: s.clone(), action: DealerMove::Trade { fill: fill.clone() },
+        }.step().unwrap();
+        let parties = Parties { holder: [21; 4], number: 55 };
+        let home = [11, 12, 13, 14];
+        let (salt, cells, tx_ok) = parties.salt_and_cells(home, &fill).unwrap();
+        let tx_no_rights = tx_of(&salt, &[], [home, parties.holder].into_iter().chain(cells.iter().copied()));
+        assert_ne!(tx_ok, tx_no_rights);
+        let mut place = HERE;
+        place[..4].copy_from_slice(&tx_ok);
+        let mut run = trade(&key, &s, &after, &fill, parties, place).unwrap();
+        run.execute().unwrap();
+        run.heap[..4].copy_from_slice(&tx_no_rights);
+        run.outputs[3..7].copy_from_slice(&tx_no_rights);
+        assert!(run.execute().is_err());
+        let tx_evil = tx_of(&salt, &[], [home, parties.holder].into_iter().chain(cells.iter().copied()).chain([[99, 88, 77, 66]]));
+        run.heap[..4].copy_from_slice(&tx_evil);
+        run.outputs[3..7].copy_from_slice(&tx_evil);
+        assert!(run.execute().is_err());
     }
 }

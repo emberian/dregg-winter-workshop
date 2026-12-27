@@ -63,8 +63,11 @@ theorem leg_region (hs : IsComp H Q sponge) :
   bstep _physical same
   bstep biasAdd he
   bstep delta hd
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro kd _ _ _ ⟨_,⟨_,_⟩,kl,kh⟩
+  have hMul11 : ∀ x y ptr fl0 fl1,
+      ContractCallOk (contracts H) m ⟨11#64, x, y, fl0, ptr, fl1, 0#64, []⟩ → join (m ptr).1 (m ptr).2 = x.toNat * y.toNat := by
+    intro x y ptr fl0 fl1 hc; exact hc rfl
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro kd _ _ _ ⟨_,⟨_,_⟩,prod⟩
   try dsimp only
   bfrag wideLt_bwp (by vlt) (by vlt) (by vlt) (by vlt) with lt hlt
   refine (wideMux_bwp (by vlt) (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
@@ -105,7 +108,7 @@ theorem leg_region (hs : IsComp H Q sponge) :
   · intro wire hw
     simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
     rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
-  intro r _ _ _ ⟨_,_,call,_⟩ pos bound _
+  intro r _ _ _ ⟨_,_,call,_⟩ htab pos bound _
   have c := call rfl rfl
   dsimp only at c
   rw [hgo,hmore,maskOf_getLsbD_zero,h1,h2] at c
@@ -119,14 +122,12 @@ theorem leg_region (hs : IsComp H Q sponge) :
     rw [hhi]
     simp only [decide_eq_true_eq]
     split <;> omega
-  have step := rest pos bound (fun _ => by
+  have step := rest htab pos bound (fun _ => by
     change (v lo.id).toNat ≤ (v hi_.id).toNat
     rw [hlo,mx]
     exact Nat.le_trans (Nat.min_le_right _ _) (Nat.le_max_right _ _))
   rw [little_,big_] at hdev
   have dev_ := deviation hlt hdev
-  have prod : readWide v kd = (v t.d.id).toNat * (v delta.id).toNat := by
-    unfold readWide; rw [kl,kh,product]
   rw [hb] at hA hB hC hD
   rw [prod] at dev_
   have delta_ : (v delta.id).toNat = 2^62 + (v row.b.id).toNat - (v row.a.id).toNat := by
@@ -152,7 +153,7 @@ theorem sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sponge
   have all : ∀ s ∈ book.srcs, RegionSatisfiesContract book sponge (contracts H) s := by
     intro s h
     simp only [book,program,List.mem_cons,List.not_mem_nil,or_false] at h
-    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · exact entry_region hs
     · exact leg_region hs
     · exact fees_region H
@@ -161,6 +162,10 @@ theorem sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sponge
     · exact close_region hs
     · exact touched_region hs
     · exact settle_region hs
+    · exact frac_region H
+    · exact log_region H
+    · exact mulShr62_region H
+    · exact mulPair_region H
   exact prove_sembook_sound book 0 anch sponge (contracts H) all mem r run entry ok
 
 #assert_std_axioms leg_region sound

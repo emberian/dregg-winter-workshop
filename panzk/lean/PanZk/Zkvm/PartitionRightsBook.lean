@@ -131,19 +131,74 @@ def close : SemM U := do
   sameD (← hashD (dwAt 6) last) (← atD 0)
   finish (dwAt 2) ⟨10⟩ ⟨11⟩ z
 
-/-- Preserve the complete-set and redemption layouts. A read for a
-margin release touches neither cash nor bearer cells. -/
+/-- Action 6: permissionlessly settle an expired unresolved partition
+(including `sets = 0`) to deterministic even failure prices inside a
+`MarginPlan` release transaction (non-RIGHTS, zero cash, zero bearer moves). -/
+def expireEntry : SemM U := do
+  let z ← lit 0
+  let zero : DW := ⟨z,z,z,z⟩
+  let t ← atD 8
+  let a ← atD 12
+  requireEqW t.a (← lit 0x50415254495431)
+  requireLeW (← lit 2) t.b
+  requireLeW t.b (← lit 16)
+  requireLtW z t.c
+  amountM t.c
+  sameD (dwAt 6) (← hashD t (← atD 10))
+  requireEqW a.a (← lit 6)
+  amountM a.d
+  requireLeW t.d (← atD 2).b
+  sameD (dwAt 2) (← hashD (← hashD (dwAt 6) ⟨a.d,z,z,z⟩) zero)
+  let plan ← MarginPlan.check
+  requireLtW a.b plan.b
+  let mp ← MarginPlan.marketPtr a.b
+  sameD (← MarginPlan.home) (← readD mp)
+  next 9 z (← lit 64) ((dwAt 6).wires ++ zero.wires ++ [z])
+
+def expireRow : SemM U := do
+  let i : U := ⟨0⟩
+  let p : U := ⟨1⟩
+  let z ← lit 0
+  let t ← atD 8
+  let price := (← consReadW p.toConsPtr).1
+  let j ← addKW i 1#64
+  let total ← plus ⟨10⟩ price
+  requireLeW total t.c
+  checkDiv (← mulW j t.c) t.b total
+  let prices ← hashD (dwAt 6) ⟨i,price,z,z⟩
+  let go ← muxW (← j <w t.b) (← lit 9) (← lit 10)
+  callW go j (← addKW p 1#64) ((dwAt 2).wires ++ prices.wires ++ [total])
+
+def expireClose : SemM U := do
+  let z ← lit 0
+  let one ← lit 1
+  let t ← atD 8
+  let a ← atD 12
+  requireEqW ⟨10⟩ t.c
+  let mp ← MarginPlan.marketPtr a.b
+  let expected ← readD (← addKW mp 2#64)
+  sameD (dwAt 6) expected
+  let post ← hashD (← hashD (dwAt 2) ⟨a.d,one,z,z⟩) (dwAt 6)
+  finish post a.d z z
+
+/-- Preserve the complete-set and redemption layouts. Read-only observations,
+feed resolutions, and permissionless expired-market settlement touch neither
+cash nor bearer cells. -/
 def dispatch : SemM U := do
   let z ← lit 0
-  let readOnly ← eqW (← atD 12).a (← lit 4)
-  let publish ← eqW (← atD 12).a (← lit 5)
-  let id ← muxW readOnly (← lit 5) (← muxW publish (← lit 7) (← lit 6))
+  let kind := (← atD 12).a
+  let readOnly ← eqW kind (← lit 4)
+  let publish ← eqW kind (← lit 5)
+  let expirePlan ← eqW kind (← lit 6)
+  let id ← muxW readOnly (← lit 5) (← muxW publish (← lit 7) (← muxW expirePlan (← lit 8) (← lit 6)))
   callW id z z ((dwAt 2).wires ++ (dwAt 6).wires)
 
 def book := program "partition_rights_v3" [
   region 0 8 "dispatch" dispatch, region 1 22 "row" row, region 2 22 "account" account,
   region 3 10 "cells" cells, region 4 10 "close" close,
   region 5 8 "observe" MarginPlan.observe, region 6 8 "entry" entry,
-  region 7 8 "resolve" PartitionFeed.resolve]
+  region 7 8 "resolve" PartitionFeed.resolve,
+  region 8 8 "expire_entry" expireEntry, region 9 9 "expire_row" expireRow,
+  region 10 9 "expire_close" expireClose]
 
 end PanZk.Zkvm.GeneralVenueBook.Partition

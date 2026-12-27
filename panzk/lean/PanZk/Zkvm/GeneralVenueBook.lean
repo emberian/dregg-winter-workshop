@@ -166,6 +166,103 @@ end Ladder
 
 namespace Dealer
 
+/-- Exact 64×64 -> 128 bit-step using pure word operations (zero `SOp.mul64` / `intmul` wiring). -/
+def mulBit (a b z one : U) (acc : Wide) (k : Nat) : SemM Wide := do
+  let bit ← bit0W (← shrW b (UInt8.ofNat k))
+  let p ← muxW bit a z
+  let loPart ← if k == 0 then pure p else shlW p (UInt8.ofNat k)
+  let hiPart ← if k == 0 then pure z else shrW p (UInt8.ofNat (64 - k))
+  let lo ← acc.1 +w loPart
+  let carry ← muxW (← lo <w acc.1) one z
+  let hi ← (← acc.2 +w hiPart) +w carry
+  return (lo, hi)
+
+def mul64Loop (a b z one : U) : Nat → SemM Wide
+  | 0 => pure (z, z)
+  | k + 1 => do
+    let acc ← mul64Loop a b z one k
+    mulBit a b z one acc k
+
+def mul64Pure (a b : U) : SemM Wide := do
+  let z ← lit 0
+  let one ← lit 1
+  mul64Loop a b z one 64
+
+/-- Region 10: exact `shr62 (a * b)` with zero `intmul` wiring slots. -/
+def mulShr62 : SemM U := do
+  let p ← mul64Pure ⟨0⟩ ⟨1⟩
+  shr62 p
+
+/-- Region 11: exact `a * b -> (lo, hi)` packed into an arena cell, zero `intmul` wiring slots. -/
+def mulPair : SemM U := do
+  let p ← mul64Pure ⟨0⟩ ⟨1⟩
+  let cell ← consAllocW p.1 p.2
+  pure cell.fromConsPtr
+
+def mulD (a b : U) : SemM Wide := do
+  let ptr ← next 11 a b []
+  consReadW ptr.toConsPtr
+
+def checkDivD (num : Wide) (den q : U) : SemM Unit := do
+  let product ← mulD q den
+  let r ← wideSub num product
+  requireEqW r.2 (← lit 0)
+  requireLtW r.1 den
+
+def restD (a b c d bound : U) : SemM U := do
+  let x ← mulD a b
+  let y ← mulD c d
+  let r ← y.1 -w x.1
+  requireLtW r bound
+  let carry ← y.1 <w x.1
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let k ← muxW carry one zero
+  let hi ← x.2 +w k
+  requireEqW hi y.2
+  pure r
+
+def fracPair (x f t : U) : SemM U := do
+  let large ← bit0W (← shrW f 63)
+  let y ← withGuard large (next 10 x t [])
+  muxW large y x
+
+def fracLoop : SemM U := do
+  let i : U := ⟨0⟩
+  let f : U := ⟨1⟩
+  let p := (← consReadW (← lit 7).toConsPtr).1
+  let c ← consReadW (← addW p i).toConsPtr
+  let a ← fracPair ⟨2⟩ f c.1
+  let b ← fracPair a (← shlW f 1) c.2
+  let j ← addKW i 1#64
+  let more ← j <w (← lit 31)
+  let r ← withGuard more (do next 8 j (← shlW f 2) [b])
+  muxW more r b
+
+def logPair (x f : U) : SemM Wide := do
+  let y ← next 10 x x []
+  let top ← shrW y 63
+  let large ← bit0W top
+  let nextX ← muxW large (← shrW y 1) y
+  return (nextX, ← orW (← shlW f 1) top)
+
+def logLoop : SemM U := do
+  let i : U := ⟨0⟩
+  let a ← logPair ⟨1⟩ ⟨2⟩
+  let b ← logPair a.1 a.2
+  let j ← addKW i 1#64
+  let more ← j <w (← lit 31)
+  let r ← withGuard more (next 9 j b.1 [b.2])
+  muxW more r b.2
+
+def checkTable (ptr : U) : Nat → SemM Unit
+  | 0 => pure ()
+  | j + 1 => do
+    checkTable ptr j
+    let pair ← consReadW (← addKW ptr (w64 j)).toConsPtr
+    requireEqW pair.1 (← lit (ScoringDealer.table (2 * j + 1)))
+    requireEqW pair.2 (← lit (ScoringDealer.table (2 * j + 2)))
+
 /-- Unroll the same rounds as ScoringDealer.fracProductPrefix in order. -/
 def fracM (one fq : U) : Nat → SemM U
   | 0 => pure one
@@ -187,7 +284,8 @@ def normM (s : Wide) (one z : U) : Nat → SemM Wide
   | i+1 => do
     let (n,x) ← normM s one z i
     let j := i+1
-    let ok ← notW (← wideLt s (← mulW one (← lit (2^j))))
+    let bound : Wide := (← lit (if j == 1 then 2^63 else 0), ← lit (if j == 1 then 0 else 2^(j - 2)))
+    let ok ← notW (← wideLt s bound)
     let v ← orW (← shrW s.1 (UInt8.ofNat j)) (← shlW s.2 (UInt8.ofNat (64-j)))
     let x' ← muxW ok v x
     return (← muxW ok (← lit j) n,x')
@@ -207,10 +305,10 @@ def exp (b d n fq : U) : SemM U := do
   let one ← lit (2^62)
   let unit ← lit 1
   let z ← lit 0
-  let r ← restM n b d unit b
-  let num ← wideAdd (← mulW r one) (← widen (← b -w unit))
-  checkDiv num b fq
-  let x ← fracM one fq 62
+  let r ← restD n b d unit b
+  let num ← wideAdd (← mulD r one) (← widen (← b -w unit))
+  checkDivD num b fq
+  let x ← next 8 z (← shlW fq 2) [one]
   let x ← downM x n 6
   let clamp ← orW (← z === x) (← leW (← lit 62) n)
   muxW clamp unit x
@@ -224,10 +322,10 @@ def cost (b : U) (s : Wide) : SemM U := do
   let (n,x) ← normM s one z 9
   requireLeW one x
   requireLtW x (← lit (2^63))
-  let (frac,_) ← logM z x 62
+  let frac ← next 9 z x [z]
   let q ← plus frac (← lit ScoringDealer.logSlack)
-  let ceil ← wideAdd (← mulW b q) (← widen (← lit (2^62-1)))
-  let integer ← mulW b n
+  let ceil ← wideAdd (← mulD b q) (← widen (← lit (2^62-1)))
+  let integer ← mulD b n
   requireEqW integer.2 z
   plus integer.1 (← shr62 ceil)
 
@@ -249,6 +347,8 @@ def entry : SemM U := do
   requireLtW a.b one
   requireLtW a.c one
   smallM a.d
+  let ptr := (← consReadW (← lit 7).toConsPtr).1
+  checkTable ptr 31
   let tag ← lit 0x4445414c455231
   let number ← atD 18
   let h ← chainM ⟨tag,a.a,number.a,z⟩ [t, ← atD 14]
@@ -275,7 +375,7 @@ def leg : SemM U := do
   -- Both physical movements and the change in normalized coordinates.
   requireEqW (← row.a +w row.c) (← addW (← row.b +w row.d) a.d)
   let delta ← subW (← bias +w row.b) row.a
-  let kd ← mulW t.d delta
+  let kd ← mulD t.d delta
   let s := (sums.a,sums.b)
   let lt ← wideLt kd s
   let dev ← wideSub (← wideMux lt s kd) (← wideMux lt kd s)
@@ -305,10 +405,10 @@ def fees : SemM U := do
   requireEqW ⟨23⟩ sums.b
   requireEqW ⟨28⟩ z
   requireEqW ⟨29⟩ z
-  checkDiv (⟨24⟩,⟨25⟩) t.d advice.c
-  let fee ← wideAdd (← mulW advice.c t.b) (← mulW (← subW ⟨27⟩ ⟨26⟩) t.c)
+  checkDivD (⟨24⟩,⟨25⟩) t.d advice.c
+  let fee ← wideAdd (← mulD advice.c t.b) (← mulD (← subW ⟨27⟩ ⟨26⟩) t.c)
   requireLtW advice.d (← lit (2^62))
-  let ceiling ← mulW (← addKW advice.d 1#64) (← lit 10000)
+  let ceiling ← mulD (← addKW advice.d 1#64) (← lit 10000)
   requireW (← wideLt fee ceiling)
   sameD (dwAt 2) (dwAt 14)
   let post := dwAt 18
@@ -326,8 +426,8 @@ def cell : SemM U := do
   let pos ← addKW (← addW (← shlW j 1) (← shlW j 2)) 24#64
   let inv ← consReadW pos.toConsPtr
   let mass ← plus ⟨16⟩ w
-  let old ← wideAdd (⟨17⟩,⟨18⟩) (← mulW w inv.1)
-  let new ← wideAdd (⟨19⟩,⟨20⟩) (← mulW w inv.2)
+  let old ← wideAdd (⟨17⟩,⟨18⟩) (← mulD w inv.1)
+  let new ← wideAdd (⟨19⟩,⟨20⟩) (← mulD w inv.2)
   let h ← hashD (dwAt 6) ⟨⟨14⟩,j,w,z⟩
   let k ← addKW j 1#64
   let go ← muxW (← k <w t.d) (← lit 3) (← lit 4)
@@ -412,7 +512,9 @@ def settle : SemM U := do
 def book := program "general_dealer_v1" [
   region 0 8 "entry" entry, region 1 32 "leg" leg, region 2 32 "fees" fees,
   region 3 29 "cell" cell, region 4 29 "row" row, region 5 29 "close" close,
-  region 6 10 "touched" touched, region 7 10 "settle" settle]
+  region 6 10 "touched" touched, region 7 10 "settle" settle,
+  region 8 1 "frac" fracLoop, region 9 1 "log" logLoop,
+  region 10 0 "mul_shr62" mulShr62, region 11 0 "mul_pair" mulPair]
 
 end Dealer
 

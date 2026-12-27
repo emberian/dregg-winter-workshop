@@ -113,7 +113,7 @@ def InRange (m : Heap) (s : Projection) : Prop :=
   s.sumB ≤ s.row.toNat * (2^64-1) ∧ s.sumA ≤ s.row.toNat * (2^64-1)
 
 def progress (H : Comp) (m : Heap) (terms post rights : Dg) (r : Word) (phase : Nat) (j : Word) (s : Projection) : Prop :=
-  InRange m s → (phase ≠ 5 → s.row.toNat < (state m).a.toNat) → Rows H m terms post rights r phase j s
+  TableAt m → InRange m s → (phase ≠ 5 → s.row.toNat < (state m).a.toNat) → Rows H m terms post rights r phase j s
 
 structure Inventory where
   matrix : Dg
@@ -179,7 +179,7 @@ def Accepted (H : Comp) (m : Heap) (pre terms : Dg) (r : Word) : Prop :=
   Legs H m pre terms r true 0#64 24#64 (start H m)
 
 def legStep (H : Comp) (m : Heap) (pre terms : Dg) (r : Word) (more : Bool) (i p : Word) (s : Inventory) :=
-  0 < (state m).a.toNat → (state m).a.toNat ≤ 512 → (more = false → s.lo ≤ s.hi) →
+  TableAt m → 0 < (state m).a.toNat → (state m).a.toNat ≤ 512 → (more = false → s.lo ≤ s.hi) →
   Legs H m pre terms r more i p s
 
 def contracts (H : Comp) : BookContracts book
@@ -191,6 +191,10 @@ def contracts (H : Comp) : BookContracts book
   | 5, m, j, _, cs, r => progress H m (dgAt cs 0) (dgAt cs 8) (dgAt cs 25) r 5 j (projected cs)
   | 6, m, i, p, cs, r => Names H m r (dgAt cs 0) (cs.getD 8 0#64) (cs.getD 9 0#64) true i p (dgAt cs 4)
   | 7, m, _, _, cs, r => finishAt H m r (dgAt cs 0) (dgAt cs 4) (cs.getD 8 0#64) (cs.getD 9 0#64)
+  | 8, m, i, f, cs, r => TableAt m → i.toNat < 31 → r.toNat = fracSteps (cs.getD 0 0#64).toNat f (2 * i.toNat) (62 - 2 * i.toNat)
+  | 9, _, i, x, cs, r => i.toNat < 31 → r = logSteps x (cs.getD 0 0#64) (62 - 2 * i.toNat)
+  | 10, _, a, b, _, r => r.toNat = a.toNat * b.toNat / 2^62
+  | 11, m, a, b, _, r => join (m r).1 (m r).2 = a.toNat * b.toNat
   | _, _, _, _, _, _ => True
 
 theorem namesInputs {cs : List Word} (hv : ∀ i < 10, V (2+i) = cs.getD i 0#64) :
@@ -296,8 +300,16 @@ theorem close_region (hs : IsComp H Q sponge) :
   intro _ _ _ _ ⟨_,same⟩
   bstep _b prev
   bstep _a later
-  bfrag cost_bwp (by vlt) (by vlt) (by vlt) with kb hkb
-  bfrag cost_bwp (by vlt) (by vlt) (by vlt) with ka hka
+  have hLog9 : ∀ x f r fl0 fl1,
+      ContractCallOk (contracts H) m ⟨9#64, 0#64, x, fl0, r, fl1, 0#64, [f]⟩ → r = logSteps x f 62 := by
+    intro x f r fl0 fl1 hc
+    have h := hc rfl
+    simpa [contracts] using h (by decide : (0#64 : Word).toNat < 31)
+  have hMul11 : ∀ x y ptr fl0 fl1,
+      ContractCallOk (contracts H) m ⟨11#64, x, y, fl0, ptr, fl1, 0#64, []⟩ → join (m ptr).1 (m ptr).2 = x.toNat * y.toNat := by
+    intro x y ptr fl0 fl1 hc; exact hc rfl
+  bfrag cost_bwp (by vlt) (by vlt) (by vlt) hLog9 hMul11 with kb hkb
+  bfrag cost_bwp (by vlt) (by vlt) (by vlt) hLog9 hMul11 with ka hka
   bfrag Ladder.plus_bwp (by vlt) (by vlt) with before hb
   bfrag Ladder.plus_bwp (by vlt) (by vlt) with after haf
   gle hasB
@@ -326,7 +338,7 @@ theorem close_region (hs : IsComp H Q sponge) :
     simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
     rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
   intro r _ _ _ ⟨_,_,call,_⟩
-  intro range _
+  intro _htab range _
   apply Rows.done
   have c := call rfl rfl
   dsimp only at c
@@ -392,9 +404,18 @@ theorem row_region (H : Comp) :
   bstep ptr hptr
   bstep right hr
   bstep db hdb
-  bfrag expM_bwp (by vlt) (by vlt) (by vlt) (by vlt) with e he
+  have hFrac8 : ∀ f x r fl0 fl1,
+      ContractCallOk (contracts H) m ⟨8#64, 0#64, f, fl0, r, fl1, 0#64, [x]⟩ →
+      TableAt m → r.toNat = fracSteps x.toNat f 0 62 := by
+    intro f x r fl0 fl1 hc htab
+    have h := hc rfl
+    simpa [contracts] using h htab (by decide : (0#64 : Word).toNat < 31)
+  have hMul11 : ∀ x y ptr fl0 fl1,
+      ContractCallOk (contracts H) m ⟨11#64, x, y, fl0, ptr, fl1, 0#64, []⟩ → join (m ptr).1 (m ptr).2 = x.toNat * y.toNat := by
+    intro x y ptr fl0 fl1 hc; exact hc rfl
+  bfrag expM_bwp (by vlt) (by vlt) (by vlt) (by vlt) hFrac8 hMul11 with e he
   bstep da hda
-  bfrag expM_bwp (by vlt) (by vlt) (by vlt) (by vlt) with f hf
+  bfrag expM_bwp (by vlt) (by vlt) (by vlt) (by vlt) hFrac8 hMul11 with f hf
   refine (Gauge.widen_bwp (by vlt)).step ?_
   intro we _ _ _ ⟨_,⟨_,_⟩,hwe⟩
   refine (wideAdd_bwp (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
@@ -415,7 +436,7 @@ theorem row_region (H : Comp) :
   · intro wire hw
     simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
     rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
-  intro r _ _ _ ⟨_,_,call,_⟩ range open_
+  intro r _ _ _ ⟨_,_,call,_⟩ htab range open_
   have c := call rfl rfl
   dsimp only at c
   rw [hg,hm,maskOf_getLsbD_zero,h3,h5] at c
@@ -434,11 +455,13 @@ theorem row_region (H : Comp) :
   rw [hwf] at hsa
   have live := open_ (by decide)
   have bound := advance range live (v e.id) (v f.id) next hi hsb hsa
-  have run := cont bound (by
+  have run := cont htab bound (by
     unfold k next state
     rw [← ha]
     intro kdiff
     exact Classical.byContradiction fun no => kdiff (ite_eq_right no))
+  have he := he htab
+  have hf := hf htab
   rw [hone] at mass
   rw [hdb,sub_word minB,ho] at he
   rw [hda,sub_word minA,hn] at hf
@@ -489,12 +512,15 @@ theorem cell_region (hs : IsComp H Q sponge) :
   bstep pos hp
   bstep inv hrow
   bfrag Ladder.plus_bwp (by vlt) (by vlt) with mass hm
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro pb _ _ _ ⟨_,⟨_,_⟩,lb,hb⟩
+  have hMul11 : ∀ x y ptr fl0 fl1,
+      ContractCallOk (contracts H) m ⟨11#64, x, y, fl0, ptr, fl1, 0#64, []⟩ → join (m ptr).1 (m ptr).2 = x.toNat * y.toNat := by
+    intro x y ptr fl0 fl1 hc; exact hc rfl
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro pb _ _ _ ⟨_,⟨_,_⟩,b⟩
   refine (wideAdd_bwp (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
   intro old _ _ _ ⟨_,⟨_,_⟩,ho⟩
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro pa _ _ _ ⟨_,⟨_,_⟩,la,ha⟩
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro pa _ _ _ ⟨_,⟨_,_⟩,a⟩
   refine (wideAdd_bwp (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
   intro new _ _ _ ⟨_,⟨_,_⟩,hn⟩
   refine (hashD_bwp hs (by dlt) (by dlt)).step ?_
@@ -509,7 +535,7 @@ theorem cell_region (hs : IsComp H Q sponge) :
   · intro wire hw
     simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
     rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
-  intro r _ _ _ ⟨_,_,call,_⟩ range bound
+  intro r _ _ _ ⟨_,_,call,_⟩ htab range bound
   have c := call rfl rfl
   dsimp only at c
   rw [hg,hmore,maskOf_getLsbD_zero,h3,h4_] at c
@@ -524,9 +550,7 @@ theorem cell_region (hs : IsComp H Q sponge) :
       exact c
     · rw [ite_eq_right lt] at c ⊢
       exact c
-  have run := cont range (fun _ => bound (by decide))
-  have b : readWide v pb = (v w.1.id).toNat * (v inv.1.id).toNat := by unfold readWide; rw [lb,hb,product]
-  have a : readWide v pa = (v w.1.id).toNat * (v inv.2.id).toNat := by unfold readWide; rw [la,ha,product]
+  have run := cont htab range (fun _ => bound (by decide))
   have digest_ : digest.v v = H ((dwAt 6).v v) ⟨v 14,v 0,v w.1.id,0#64⟩ := by
     rw [(hd rfl).1]; simp only [DW.v,hz]; try rfl
   dsimp only [W.toConsPtr] at hrow
@@ -577,21 +601,24 @@ theorem fees_region (H : Comp) :
   bstep _sum2 s2
   bstep _min1 m1
   bstep _min2 m2
-  refine (checkDiv_bwp (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
+  have hMul11 : ∀ x y ptr fl0 fl1,
+      ContractCallOk (contracts H) m ⟨11#64, x, y, fl0, ptr, fl1, 0#64, []⟩ → join (m ptr).1 (m ptr).2 = x.toNat * y.toNat := by
+    intro x y ptr fl0 fl1 hc; exact hc rfl
+  refine (checkDivD_bwp (by vlt) (by vlt) (by vlt) (by vlt) hMul11).step ?_
   intro _ _ _ _ ⟨_,_,gross⟩
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro g _ _ _ ⟨_,⟨_,_⟩,gl,gh⟩
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro g _ _ _ ⟨_,⟨_,_⟩,hg_prod⟩
   bstep span hspan
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro r _ _ _ ⟨_,⟨_,_⟩,rl,rh⟩
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro r _ _ _ ⟨_,⟨_,_⟩,hr_prod⟩
   refine (wideAdd_bwp (by vlt) (by vlt) (by vlt) (by vlt)).step ?_
   intro fee _ _ _ ⟨_,⟨_,_⟩,hf⟩
   bstep cap hcap
   bstep _limit small
   bstep successor hsucc
   bstep denom hden
-  refine (SemBWP.of_semWP (wp_mulW (by vlt) (by vlt))).step ?_
-  intro limit _ _ _ ⟨_,⟨_,_⟩,ll,lh⟩
+  refine (mulD_bwp (by vlt) (by vlt) hMul11).step ?_
+  intro limit _ _ _ ⟨_,⟨_,_⟩,hl_prod⟩
   bfrag wideLt_bwp (by vlt) (by vlt) (by vlt) (by vlt) with lt hlt
   bstep _lt paid
   refine (sameD_bwp (by dlt) (by dlt)).step ?_
@@ -603,7 +630,7 @@ theorem fees_region (H : Comp) :
   · intro wire hw
     simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
     rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> vlt
-  intro ret _ _ _ ⟨_,_,call,_⟩ positive bound interval
+  intro ret _ _ _ ⟨_,_,call,_⟩ htab positive bound interval
   have c := call rfl rfl
   dsimp only at c
   rw [h3] at c
@@ -611,12 +638,10 @@ theorem fees_region (H : Comp) :
     ⟨(dwAt 10).v v,v z.id,(v z.id).toNat,join (v z.id) (v z.id),join (v z.id) (v z.id),
       join (v z.id) (v z.id),join (v z.id) (v z.id),(v one.id).toNat,(v other.id).toNat⟩ at c
   rw [hz,h1,h2] at c
-  have rows := c (by exact ⟨bound,by change 0 ≤ 512; decide, by simp [join,w64], by simp [join,w64]⟩) (fun _ => positive)
+  have rows := c htab (by exact ⟨bound,by change 0 ≤ 512; decide, by simp [join,w64], by simp [join,w64]⟩) (fun _ => positive)
   have spanOK : (v 26).toNat ≤ (v 27).toNat := interval rfl
   have ltFee := hlt.mp paid
-  rw [hf] at ltFee
-  unfold readWide at ltFee
-  rw [gl,gh,product,rl,rh,product,ll,lh,product,hspan,sub_word spanOK,hsucc,hden] at ltFee
+  rw [hf, hg_prod, hr_prod, hl_prod, hspan, sub_word spanOK, hsucc, hden] at ltFee
   rw [hcap] at small
   have small' : (v u.d.id).toNat < 2^62 := small
   rw [ProofFission.Book.add_word (by change (v u.d.id).toNat + 1 < 18446744073709551616; omega)] at ltFee
@@ -659,6 +684,10 @@ theorem entry_region (hs : IsComp H Q sponge) :
   bstep _cash2 ca
   refine (smallM_bwp (by vlt)).step ?_
   intro _ _ _ _ ⟨_,retired⟩
+  bstep k7 hk7
+  bstep tabPtr htabPtr
+  refine (checkTable_bwp (by vlt) 31).step ?_
+  intro _ _ _ _ ⟨_, htable⟩
   bstep tag htag
   gread 18 serial hnum
   gread 14 market hmarket
@@ -691,10 +720,187 @@ theorem entry_region (hs : IsComp H Q sponge) :
   rw [h512] at rows
   unfold Accepted start param state
   rw [← ht,← ha,← hnum,← hmarket]
-  refine ⟨lp,ub,few,many,nonempty,rows,cb,ca,retired rfl,c ?_ ?_ (fun h => by contradiction)⟩
+  have htab : TableAt m := by
+    unfold TableAt
+    have hp7 : v tabPtr.1.id = (m (w64 7)).1 := by
+      have := htabPtr.1; dsimp only [W.toConsPtr] at this; rw [hk7] at this; exact this
+    rw [← hp7]
+    exact htable
+  refine ⟨lp,ub,few,many,nonempty,rows,cb,ca,retired rfl,c htab ?_ ?_ (fun h => by contradiction)⟩
   · unfold state; rw [← ha]; exact nonempty
   · unfold state; rw [← ha]; exact rows
 
-#assert_std_axioms entry_region
+theorem frac_region (H : Comp) :
+    RegionSatisfiesContract book sponge (contracts H) (region 8 1 "frac" fracLoop) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i f cs _ v e hi hf hv
+  have hx : v 2 = cs.getD 0 0#64 := hv 0 (by decide)
+  show SemBWP m sponge _ v _ true _ e fracLoop (fun r _ _ =>
+    TableAt m → i.toNat < 31 → (v r.id).toNat = fracSteps (cs.getD 0 0#64).toNat f (2 * i.toNat) (62 - 2 * i.toNat))
+  rw [← hi, ← hf, ← hx]
+  unfold fracLoop next lit
+  dsimp only
+  bstep k7 hk7
+  bstep pPair hpPair
+  bstep idx hidx
+  bstep cPair hcPair
+  have hMul10 : ∀ a b r fl0 fl1,
+      ContractCallOk (contracts H) m ⟨10#64, a, b, fl0, r, fl1, 0#64, []⟩ → r.toNat = a.toNat * b.toNat / 2^62 := by
+    intro a b r fl0 fl1 hc; exact hc rfl
+  bfrag fracPair_bwp (by vlt) (by vlt) (by vlt) hMul10 with a ha
+  bstep f1 hf1
+  bfrag fracPair_bwp (by vlt) (by vlt) (by vlt) hMul10 with b hb
+  bstep j hj
+  bstep k31 hk31
+  bstep more hmore
+  refine bwp_withGuard_bind (by vlt) fun g' _ _ _ _ => ?_
+  bstep f2 hf2
+  bstep k8 hk8
+  refine (bwp_callW (carry := [b]) (by vlt) (by vlt) (by vlt) (by intro w hw; simp at hw; subst hw; vlt)).weaken ?_
+  intro r _ _ _ ⟨_, _, hcall, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by vlt) (by vlt) (by vlt))).weaken ?_
+  intro out _ _ _ ⟨_, hout, _, eout⟩
+  intro htab hilt
+  have hp7 : v pPair.1.id = (m (w64 7)).1 := by
+    have := hpPair.1; dsimp only [W.toConsPtr] at this; rw [hk7] at this; exact this
+  have hiw : v 0 = w64 (v 0).toNat := by apply BitVec.eq_of_toNat_eq; simp [w64]
+  have haddr : v idx.id = (m (w64 7)).1 + w64 (v 0).toNat := by
+    dsimp only at hidx; rw [hidx, hp7, ← hiw]
+  have hc1 : v cPair.1.id = w64 (ScoringDealer.table (2 * (v 0).toNat + 1)) := by
+    have h1 := hcPair.1; dsimp only [W.toConsPtr] at h1; rw [h1, haddr]
+    exact (htab (v 0).toNat hilt).1
+  have hc2 : v cPair.2.id = w64 (ScoringDealer.table (2 * (v 0).toNat + 2)) := by
+    have h2 := hcPair.2; dsimp only [W.toConsPtr] at h2; rw [h2, haddr]
+    exact (htab (v 0).toNat hilt).2
+  have hmod1 : (w64 (ScoringDealer.table (2 * (v 0).toNat + 1))).toNat = ScoringDealer.table (2 * (v 0).toNat + 1) := by
+    rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (table_range _ (by omega))]
+  have hmod2 : (w64 (ScoringDealer.table (2 * (v 0).toNat + 2))).toNat = ScoringDealer.table (2 * (v 0).toNat + 2) := by
+    rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (table_range _ (by omega))]
+  dsimp only at ha hb hf1 hj
+  rw [hc1, hmod1] at ha
+  rw [hc2, hmod2, hf1, show (1 : UInt8).toNat = 1 from rfl] at hb
+  have hsh2 : (v 1 <<< (1 : Nat)) <<< (1 : Nat) = v 1 <<< (2 : UInt8).toNat := by
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, show (2 : UInt8).toNat = 2 from rfl]
+    rw [Nat.mod_mul_mod, Nat.mul_assoc]
+  have hrem : 62 - 2 * (v 0).toNat = (62 - 2 * ((v 0).toNat + 1)) + 2 := by omega
+  have hj_nat : (v j.id).toNat = (v 0).toNat + 1 := by
+    rw [hj, ProofFission.Book.add_word (by change (v 0).toNat + 1 < 2^64; omega)]; rfl
+  rw [hrem]
+  unfold fracSteps
+  dsimp only
+  rw [← ha]
+  unfold fracSteps
+  dsimp only
+  rw [show 2 * (v 0).toNat + 1 + 1 = 2 * (v 0).toNat + 2 by omega, ← hb, hsh2]
+  rw [eout, hmore, maskOf_getLsbD_zero, hk31, hj_nat]
+  by_cases hlt31 : (v 0).toNat + 1 < 31
+  · rw [ite_eq_left (by simpa [w64] using hlt31)]
+    have hgt : (true && (v more.id).getLsbD 0) = true := by
+      rw [hmore, maskOf_getLsbD_zero, hk31, hj_nat]; simpa [w64] using hlt31
+    have hc8 := hcall hgt rfl
+    simp only [List.map_cons, List.map_nil, hk8, hf2] at hc8
+    change TableAt m → (v j.id).toNat < 31 →
+      (v r.id).toNat = fracSteps (v b.id).toNat (v 1 <<< (2 : UInt8).toNat) (2 * (v j.id).toNat) (62 - 2 * (v j.id).toNat) at hc8
+    have hres := hc8 htab (by rw [hj_nat]; exact hlt31)
+    rw [hj_nat] at hres
+    simpa only [show 2 * ((v 0).toNat + 1) = 2 * (v 0).toNat + 2 by omega] using hres
+  · rw [ite_eq_right (by simpa [w64] using hlt31)]
+    have h0 : 62 - 2 * ((v 0).toNat + 1) = 0 := by omega
+    rw [h0]; rfl
+
+theorem log_region (H : Comp) :
+    RegionSatisfiesContract book sponge (contracts H) (region 9 1 "log" logLoop) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i x cs _ v e hi hx hv
+  have hf : v 2 = cs.getD 0 0#64 := hv 0 (by decide)
+  show SemBWP m sponge _ v _ true _ e logLoop (fun r _ _ =>
+    i.toNat < 31 → v r.id = logSteps x (cs.getD 0 0#64) (62 - 2 * i.toNat))
+  rw [← hi, ← hx, ← hf]
+  unfold logLoop next lit
+  dsimp only
+  have hMul10 : ∀ a b r fl0 fl1,
+      ContractCallOk (contracts H) m ⟨10#64, a, b, fl0, r, fl1, 0#64, []⟩ → r.toNat = a.toNat * b.toNat / 2^62 := by
+    intro a b r fl0 fl1 hc; exact hc rfl
+  refine (logPair_bwp (by vlt) (by vlt) hMul10).step ?_
+  intro a _ _ _ ⟨_, ⟨_, _⟩, ha⟩
+  refine (logPair_bwp (by vlt) (by vlt) hMul10).step ?_
+  intro b _ _ _ ⟨_, ⟨_, _⟩, hb⟩
+  bstep j hj
+  bstep k31 hk31
+  bstep more hmore
+  refine bwp_withGuard_bind (by vlt) fun g' _ _ _ _ => ?_
+  bstep k9 hk9
+  refine (bwp_callW (carry := [b.2]) (by vlt) (by vlt) (by vlt) (by intro w hw; simp at hw; subst hw; vlt)).weaken ?_
+  intro r _ _ _ ⟨_, _, hcall, _⟩
+  refine (SemBWP.of_semWP (wp_muxW (by vlt) (by vlt) (by vlt))).weaken ?_
+  intro out _ _ _ ⟨_, hout, _, eout⟩
+  intro hilt
+  dsimp only at hj
+  have hj_nat : (v j.id).toNat = (v 0).toNat + 1 := by
+    rw [hj, ProofFission.Book.add_word (by change (v 0).toNat + 1 < 2^64; omega)]; rfl
+  have hrem : 62 - 2 * (v 0).toNat = (62 - 2 * ((v 0).toNat + 1)) + 2 := by omega
+  rw [hrem]
+  unfold logSteps
+  dsimp only
+  rw [← ha]
+  unfold logSteps
+  dsimp only
+  rw [← hb]
+  dsimp only
+  rw [eout, hmore, maskOf_getLsbD_zero, hk31, hj_nat]
+  by_cases hlt31 : (v 0).toNat + 1 < 31
+  · rw [ite_eq_left (by simpa [w64] using hlt31)]
+    have hgt : (true && (v more.id).getLsbD 0) = true := by
+      rw [hmore, maskOf_getLsbD_zero, hk31, hj_nat]; simpa [w64] using hlt31
+    have hc9 := hcall hgt rfl
+    simp only [List.map_cons, List.map_nil, hk9] at hc9
+    change (v j.id).toNat < 31 → v r.id = logSteps (v b.1.id) (v b.2.id) (62 - 2 * (v j.id).toNat) at hc9
+    have hres := hc9 (by rw [hj_nat]; exact hlt31)
+    rw [hj_nat] at hres
+    exact hres
+  · rw [ite_eq_right (by simpa [w64] using hlt31)]
+    have h0 : 62 - 2 * ((v 0).toNat + 1) = 0 := by omega
+    rw [h0]; rfl
+
+theorem mulShr62_region (H : Comp) :
+    RegionSatisfiesContract book sponge (contracts H) (region 10 0 "mul_shr62" mulShr62) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m a b _ _ v e ha hb _
+  show SemBWP m sponge _ v _ true _ e mulShr62 (fun r _ _ => (v r.id).toNat = a.toNat * b.toNat / 2^62)
+  rw [← ha, ← hb]
+  unfold mulShr62
+  refine (mul64Pure_bwp (by vlt) (by vlt)).step ?_
+  intro p _ _ _ ⟨_, ⟨_, _⟩, hp⟩
+  refine (shr62_bwp (by vlt) (by vlt)).weaken ?_
+  intro r _ _ _ ⟨_, _, hr⟩
+  rw [hr, hp]
+
+theorem mulPair_region (H : Comp) :
+    RegionSatisfiesContract book sponge (contracts H) (region 11 0 "mul_pair" mulPair) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m a b _ _ v e ha hb _
+  show SemBWP m sponge _ v _ true _ e mulPair (fun r _ _ => join (m (v r.id)).1 (m (v r.id)).2 = a.toNat * b.toNat)
+  rw [← ha, ← hb]
+  unfold mulPair
+  refine (mul64Pure_bwp (by vlt) (by vlt)).step ?_
+  intro p _ _ _ ⟨_, ⟨_, _⟩, hp⟩
+  refine (bwp_consAllocW (by vlt) (by vlt)).step ?_
+  intro cell _ _ _ ⟨_, _, hcell, _⟩
+  refine .pure fun _ _ _ => ?_
+  have hc := hcell rfl
+  dsimp only [W.fromConsPtr]
+  rw [hc]
+  exact hp
+
+#assert_std_axioms entry_region frac_region log_region mulShr62_region mulPair_region
 
 end PanZk.Zkvm.GeneralVenueBook.Dealer
