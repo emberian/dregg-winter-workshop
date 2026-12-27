@@ -2,17 +2,18 @@
 import "./clearing.css";
 import { download } from "./protocol_actions";
 import { ErrorBoundary, For, type JSX, Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
+import type { PolytopeSettlePreview, VenueOrderAction, VenueOrderQuote } from "../../wallet-ext/src/ledger";
 import type { ClaimMarket, Markets, PolytopeCover } from "../../wallet-ext/src/node";
 import { U64, actionJson, words } from "../../wallet-ext/src/node";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import type { Session } from "../session";
-import { settlementLabel, venueProofMode, venueTakesActs } from "../lib/settlement";
+import { isCoverVerified, settlementLabel, unprovedNotice, venueProofMode, venueTakesActs } from "../lib/settlement";
 import { base58, count, decimal, money, said, short, sol } from "../format";
-import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote } from "../lib/node";
+import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote, type SettlementShare } from "../lib/node";
 import { type DealerQuote, type Fill, Q62, dealerGrid, dealerHull, densityQ62, foundingSubsidy, prepareDealer, projectedPrices, splineBasis, uint } from "../lib/q3_protocols";
-import { actionFee, bearerAction, type BearerOrder, type BearerQuote, checkBearer, liveOpening, lpOrder, readGauge, type GaugeReply, followedHeads, gaugeAt, venueSnapshot } from "../lib/venue";
-import { Choice, Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Rows, bad, doing, good } from "../ui";
+import { actionFee, bearerAction, type BearerOrder, type BearerQuote, checkBearer, endowOrder, liveOpening, lpOrder, readGauge, relayerBountyOrder, type GaugeReply, followedHeads, gaugeAt, tickGaugeOrder, venuePrizeAction, venueSnapshot } from "../lib/venue";
+import { Bar, Choice, Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Rows, bad, doing, good } from "../ui";
 
 type Desk = {
   chain: Chain; all: Markets;
@@ -64,17 +65,74 @@ function publicKey(input: string) {
 // action and independently reconstructs the next-slot bearer signing message.
 /** An act of the visitor's wallet on a venue. It is of the panel and not of the form: the batch that does it changes the quote, and with it the form is made again, which would lose what came of the act
  *  and let it be pressed a second time while it is under way. */
+type DealerFillLedger = {
+  dealerFill?: (name: string, issuer: string, kind: bigint, delta: bigint, cost: bigint) => Promise<unknown>;
+};
+
+/** Apply exact BigInt basis-point slippage tolerance to a dealer net lamports quote. */
+function dealerBounds(net: bigint, slippageBps: bigint): { maxCost: bigint; minPayout: bigint } {
+  if (net > 0n) {
+    return { maxCost: (net * (10_000n + slippageBps) + 9_999n) / 10_000n, minPayout: 0n };
+  }
+  if (net < 0n) {
+    const payout = -net;
+    return { maxCost: 0n, minPayout: payout * (10_000n - slippageBps) / 10_000n };
+  }
+  return { maxCost: 0n, minPayout: 0n };
+}
+
+function checkVenueOrderQuote(q: VenueOrderQuote, order: BearerOrder) {
+  if (q.home !== order.home || q.lamports !== String(order.cash - actionFee) ||
+      q.amount !== String(order.token?.amount ?? 0n) || (order.token && q.asset !== order.token.asset)) {
+    throw new Error("The node's venue_order quote does not match the reviewed amounts.");
+  }
+  const changes = order.changes.filter(c => c.delta !== 0n);
+  if (q.rights.length !== changes.length || !changes.every(c =>
+      q.rights.some(r => r.kind === String(c.kind) && r.change === String(c.delta)))) {
+    throw new Error("The node's venue_order quote does not match the reviewed bearer rights.");
+  }
+  for (const r of q.rights) {
+    if (BigInt(r.balance) + BigInt(r.change) < 0n) {
+      throw new Error("This account does not hold enough bearer units.");
+    }
+  }
+}
+
 function acts(desk: Desk) {
-  let next: { name: string; order: BearerOrder } | undefined;
+  let next: { name: string; order: BearerOrder; venueName?: string; venueOrder?: VenueOrderAction } | undefined;
   const of = doing(async () => {
-    const { name, order } = next!;
-    await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order)));
+    const { name, order, venueName, venueOrder } = next!;
+    if (desk.chain.network()?.oneTime && venueOrder) {
+      await desk.session.act(l => l.venueOrder(name, order.home, venueName ?? "autopoieticVenue", venueOrder, q => checkVenueOrderQuote(q, order)));
+      desk.refresh();
+      return "Done. It is in your public account.";
+    }
+    if (desk.chain.network()?.oneTime && order.action.do === "dealer_trade") {
+      const l = desk.session.ledger() as unknown as DealerFillLedger;
+      if (typeof l.dealerFill === "function") {
+        const changes = order.changes.filter(c => c.delta !== 0n);
+        if (changes.length !== 1) throw new Error("Choose one leg per order on this one-time dealer route.");
+        const { kind, delta } = changes[0]!;
+        await desk.session.act(() => l.dealerFill!(name, order.home, kind, delta, -order.cash) as never);
+        desk.refresh();
+        return "Done. It is in your public account.";
+      }
+    }
+    await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order), venueName));
     desk.refresh();
     return "Done. It is in your public account.";
   });
-  return { of, start: (name: string, order: BearerOrder) => { if (of.state().is !== "busy") { next = { name, order }; void of.start(); } } };
+  return {
+    of,
+    start: (name: string, order: BearerOrder, venueName?: string, venueOrder?: VenueOrderAction) => {
+      if (of.state().is !== "busy") {
+        next = { name, order, ...(venueName ? { venueName } : {}), ...(venueOrder ? { venueOrder } : {}) };
+        void of.start();
+      }
+    },
+  };
 }
-function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder; label: string; name: string; account?: [() => string, (s: string) => void] }) {
+function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder; label: string; name: string; venueName?: string | undefined; venueOrder?: VenueOrderAction | undefined; account?: [() => string, (s: string) => void] }) {
   const [key, setKey] = p.account ?? createSignal("");
   const [sig, setSig] = createSignal("");
   const [salt, setSalt] = createSignal(fresh());
@@ -123,9 +181,9 @@ function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder
   return <Show when={!exceeds()} fallback={<p role="alert">Reduce the quantity. The transfer including the fee exceeds the ledger limit.</p>}>
     <Show when={own()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to do this with it.</p>}>
       <p class="fine">With your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
-      <button type="button" class="primary" disabled={!online() || busy()} aria-busy={busy()} onClick={() => p.by.start(p.name, p.order)}>{busy() ? "Sending…" : p.name}</button>
+      <button type="button" class="primary" disabled={!online() || busy()} aria-busy={busy()} onClick={() => p.by.start(p.name, p.order, p.venueName, p.venueOrder)}>{busy() ? "Sending…" : p.name}</button>
     </Show>
-    <details class="desk-sign"><summary>{p.label}</summary>
+    <Show when={!p.desk.chain.network()?.oneTime || (p.order.action.do !== "dealer_trade" && !p.venueOrder)}><details class="desk-sign"><summary>{p.label}</summary>
     <p class="fine">An external signer is required. The node sees your public account and order. Network fee {sol(actionFee)}.</p>
     <Field name="Account public key" value={key()} set={s => { setKey(s); setReview(); ask.clear(); send.clear(); }} />
     <Go of={ask} name="Check account and quote" disabled={!key() || !online() || send.state().is === "busy"} />
@@ -139,7 +197,7 @@ function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder
       <Field name="Detached signature (hex)" value={sig()} set={setSig} />
     </>}</Show>
     <Go of={send} name="Submit signed order" disabled={!online() || !current() || !sig()} />
-  </details></Show>;
+  </details></Show></Show>;
 }
 
 // These actions have no Cipherclerk approval method yet. Let a signer review the
@@ -196,7 +254,10 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
 export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
   const act = acts(p.desk);
   const [leg, select] = createSignal(0), [buy, setBuy] = createSignal(false);
+  const [completeSet, setCompleteSet] = createSignal(false);
   const [qty, setQty] = createSignal(""), [depth, setDepth] = createSignal("");
+  const [slippageBps, setSlippageBps] = createSignal("50");
+  const [nodeQuote, setNodeQuote] = createSignal<{ key: string; q: DealerQuote }>();
   const m = () => p.market, d = () => m().dealer;
   const canSeed = () => canActOn(p.desk, m().proofMode, m().of.address, "claims", m().l1Proved);
   const grid = createMemo(() => dealerGrid(m().of, d()?.stateCount));
@@ -207,28 +268,48 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
     return { kind: "seed_dealer" as const, b, subsidy: foundingSubsidy(b, grid().states.length),
       market: m().of.address, kappa: 12n, kappaPrime: 18n };
   }));
+  const slip = () => BigInt(slippageBps());
   const preview = createMemo(() => attempt(() => {
     if (m().outcome) throw new Error("This market has settled.");
     const n = uint(qty(), Q62 - 1n);
     if (!n || !d()) throw new Error("Enter a positive number of claims.");
-    const legs = m().of.legs, lots = legs.map((_, i) => i === leg() ? n : 0n), zero = legs.map(() => 0n);
+    const legs = m().of.legs;
+    const lots = legs.map((_, i) => completeSet() || i === leg() ? n : 0n), zero = legs.map(() => 0n);
     const fill = buy() ? { receive: zero, deliver: lots } : { receive: lots, deliver: zero };
     const price = good(calc());
     if (!price) throw new Error(bad(calc()) ?? "Dealer unavailable.");
     const quote = price(fill);
-    const order = basketOrder(m(), p.desk.all.slot, fill, BigInt(quote.netLamportsIntoDealer));
-    return { quote, order };
+    const net = BigInt(quote.netLamportsIntoDealer);
+    const bounds = dealerBounds(net, slip());
+    const order = basketOrder(m(), p.desk.all.slot, fill, net, slip());
+    return { fill, quote, net, bounds, order };
   }));
+  const nqKey = () => JSON.stringify([p.desk.chain.url(), m().of.address, d()?.trades, p.desk.all.slot, leg(), buy(), completeSet(), qty(), slippageBps()]);
+  const fetchNodeQuote = doing(async () => {
+    const pv = good(preview()), key = nqKey();
+    if (!pv) throw new Error("Enter a valid quantity first.");
+    const q = await new MarketClient(p.desk.chain.node()).dealer(m().of.address, pv.fill);
+    if (nqKey() === key) setNodeQuote({ key, q });
+    if (BigInt(q.netLamportsIntoDealer) !== pv.net) {
+      throw new Error("Node quote differs from local snapshot; refresh before submitting.");
+    }
+    return `Node confirmed ${amount(BigInt(q.netLamportsIntoDealer))} (fee ${sol(q.fee)}).`;
+  });
+  const fillCompleteSetRedeem = () => {
+    setCompleteSet(true);
+    setBuy(false);
+    if (!qty().trim()) setQty(m().of.q);
+  };
   return <ErrorBoundary fallback={<p role="alert">The dealer terms are unavailable for this market.</p>}>
     <Show when={grid().spline && m().of.address} keyed>
       {_address => <Curve desk={p.desk} market={m()} grid={grid()} />}
     </Show>
     <Show when={!grid().spline || !d()}>
-    <Panel title="Scoring dealer" side={<small>Local Q62 quote</small>}>
+    <Panel class="market-desk" title="Scoring dealer" side={<small>Exact Q62 quote</small>}>
     <Outcome of={act.of} />
     <Show when={d()} fallback={<Show when={m().dealer === null && !m().outcome} fallback={<p class="empty">{m().dealer === undefined ? "This node does not publish dealer state." : "This market has settled."}</p>}>
       <p>No dealer has been funded here. The founding subsidy covers all {grid().states.length} outcomes, including failure.</p>
-      <Show when={canSeed()} fallback={<p class="fine" role="status">Funding a dealer requires an L1 proof on this network.</p>}>
+      <Show when={canSeed()} fallback={<p class="fine" role="status">{unprovedNotice("funding a dealer")}</p>}>
         <Field name="Liquidity parameter b" value={depth()} set={setDepth} numeric unit="lamports" />
         <Show when={depth() && bad(seed())}>{e => <p role="alert">{e()}</p>}</Show>
         <Show when={good(seed())}>{s => <>
@@ -244,21 +325,58 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
         ["Cash / subsidy", sol(dealer().cash) + " / " + sol(dealer().subsidy)],
         ["Trades / fees", dealer().trades + " / " + sol(dealer().feesCollected)],
         ["Dispersion / span", dealer().kappaBps + " / " + dealer().kappaPrimeBps + " bps"]]} />
-      <label class="field">Claim<select value={leg()} onChange={e => select(Number(e.currentTarget.value))}>
-        <For each={m().of.legs}>{(name, i) => <option value={i()}>{name}</option>}</For>
+      <Show when={dealer().pricesQ62.length === m().of.legs.length}>
+        <div class="prob-strip" aria-label="Implied outcome probabilities">
+          <div class="desk-line"><strong>Implied probabilities (Q62)</strong><span>{dealer().dutchBookFree ? "Dutch-book free" : "Unverified hull"}</span></div>
+          <For each={m().of.legs}>{(name, i) => {
+            const pQ62 = () => BigInt(dealer().pricesQ62[i()] ?? "0");
+            const share = () => Number(pQ62() * 1000n / Q62) / 1000;
+            return <div class="prob-row">
+              <button type="button" class="text" aria-pressed={!completeSet() && leg() === i()}
+                onClick={() => { setCompleteSet(false); select(i()); }}>{name}</button>
+              <Bar of={Math.max(0, Math.min(1, share()))} />
+              <span class="n">{percent(pQ62())} · inv {count(BigInt(dealer().inventory[i()] ?? "0"))}</span>
+            </div>;
+          }}</For>
+        </div>
+      </Show>
+      <label class="field">Claim<select value={completeSet() ? "all" : String(leg())} onChange={e => {
+        if (e.currentTarget.value === "all") setCompleteSet(true);
+        else { setCompleteSet(false); select(Number(e.currentTarget.value)); }
+      }}>
+        <For each={m().of.legs}>{(name, i) => <option value={String(i())}>{name}</option>}</For>
+        <option value="all">Complete set (all {m().of.legs.length} outcomes)</option>
       </select></label>
-      <Facts of={[["In inventory", dealer().inventory[leg()]], ["Projected weight", dealer().pricesQ62[leg()] !== undefined
-        ? percent(BigInt(dealer().pricesQ62[leg()]!)) : "Unavailable"]]} />
+      <Show when={!completeSet()}>
+        <Facts of={[["In inventory", dealer().inventory[leg()]], ["Projected weight", dealer().pricesQ62[leg()] !== undefined
+          ? percent(BigInt(dealer().pricesQ62[leg()]!)) : "Unavailable"]]} />
+      </Show>
       <Show when={!m().outcome} fallback={<p class="empty">This market has settled.</p>}>
-        <Show when={canTrade()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+        <Show when={canTrade()} fallback={<p class="fine" role="status">{unprovedNotice("trading on this venue")}</p>}>
           <Choice name="Trade direction" of={[["sell", "Sell to dealer"], ["buy", "Buy from dealer"]]} value={buy() ? "buy" : "sell"} set={v => setBuy(v === "buy")} />
           <Field name="Claim units" value={qty()} set={setQty} numeric />
-          <p class="fine">Selling requires bearer units in your signing account.</p>
+          <Choice name="Slippage tolerance" of={[["0", "0%"], ["50", "0.5%"], ["100", "1%"], ["300", "3%"]]} value={slippageBps()} set={setSlippageBps} />
+          <p class="fine">Selling requires bearer units in your signing account. Review the quoted fee before submitting.</p>
           <Show when={qty() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
           <Show when={good(preview())}>{q => <>
-            <Facts of={[["Dealer fee", sol(q().quote.fee)], ["Before network fee", amount(-q().order.cash)],
-              ["Inventory after", q().quote.inventoryAfter[leg()]]]} />
-            <Bearer desk={p.desk} by={act} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
+            <Facts of={[
+              ["Quoted dealer fee", sol(q().quote.fee)],
+              ["Before network fee", amount(-q().order.cash)],
+              [buy() ? "Worst-case cost (max_cost)" : "Minimum payout (min_payout)", sol(buy() ? q().bounds.maxCost : q().bounds.minPayout)],
+              ...(!completeSet() ? [["Inventory after", q().quote.inventoryAfter[leg()]] as [string, string]] : []),
+            ]} />
+            <Show when={completeSet()}><p class="dealer-payout">Complete set. Quoted fee: {sol(q().quote.fee)}.</p></Show>
+            <div class="desk-actions-row">
+              <Go of={fetchNodeQuote} name="Verify quote with node" disabled={p.desk.chain.link().is !== "up"} quiet />
+              <Show when={!completeSet() || buy()}>
+                <button type="button" onClick={fillCompleteSetRedeem}>Fill complete set redeem</button>
+              </Show>
+            </div>
+            <Show when={nodeQuote()?.key === nqKey() && nodeQuote()}>{nq =>
+              <p class="fine">Node quote verified: debit {sol(nq().q.debit)}, fee {sol(nq().q.fee)}, net {amount(BigInt(nq().q.netLamportsIntoDealer))}.</p>
+            }</Show>
+            <Bearer desk={p.desk} by={act} order={q().order} venueName="scoringDealer"
+              name={completeSet() && !buy() ? "Redeem complete set" : buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
           </>}</Show>
         </Show>
       </Show>
@@ -282,13 +400,14 @@ function preset(n: number, strategy: Strategy) {
   });
 }
 
-function basketOrder(market: ClaimMarket, slot: string, fill: Fill, net: bigint): BearerOrder {
+function basketOrder(market: ClaimMarket, slot: string, fill: Fill, net: bigint, slippageBps = 0n): BearerOrder {
   const amounts = (v: bigint[]) => v.map(n => new U64(n));
+  const { maxCost, minPayout } = dealerBounds(net, slippageBps);
   return {
     home: market.dealer!.address, cash: -net, slot: String(BigInt(slot) + 1n),
     changes: fill.deliver.map((n, i) => ({ kind: BigInt(i), delta: n - fill.receive[i]! })),
     action: { do: "dealer_trade", market: words(market.of.address), receive: amounts(fill.receive), deliver: amounts(fill.deliver),
-      max_cost: new U64(net > 0n ? net : 0n), min_payout: new U64(net < 0n ? -net : 0n) },
+      max_cost: new U64(maxCost), min_payout: new U64(minPayout) },
   };
 }
 
@@ -301,6 +420,8 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
   const [weights, setWeights] = createSignal(preset(names().length, "Smooth Forecast"));
   const [size, setSize] = createSignal(String(d()?.b ?? m().of.q));
   const [side, setSide] = createSignal<"buy" | "sell">("buy");
+  const [slippageBps, setSlippageBps] = createSignal("50");
+  const [nodeQuote, setNodeQuote] = createSignal<{ key: string; q: DealerQuote }>();
   const [position, move] = createSignal(Math.floor(p.grid.samples.length / 2));
   const [selected, select] = createSignal(Math.floor(names().length / 2));
   const last = () => p.grid.samples.length - 1, at = () => Math.min(last(), position());
@@ -317,6 +438,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
   });
   const pricer = createMemo(() => d() ? attempt(() => prepareDealer(d()!, p.grid.states)) : undefined);
   const certified = createMemo(() => !!d() && dealerHull(d()!, p.grid));
+  const slip = () => BigInt(slippageBps());
   // Scrubbing back over a handle revisits the same integer baskets. Keep
   // one drag's worth of exact local results, scoped to this dealer and side.
   // A signed review always requests a fresh quote from the node.
@@ -342,10 +464,27 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
       const fill = side() === "buy" ? { receive: zero, deliver: n } : { receive: n, deliver: zero };
       const start = performance.now(), { q, cached } = price(fill), ms = performance.now() - start;
       const net = BigInt(q.netLamportsIntoDealer);
-      return { q, cached, ms, net, order: basketOrder(m(), p.desk.all.slot, fill, net) };
+      const bounds = dealerBounds(net, slip());
+      return { fill, q, cached, ms, net, bounds, order: basketOrder(m(), p.desk.all.slot, fill, net, slip()) };
     });
   });
   const trade = () => good(preview());
+  const nqKey = () => JSON.stringify([p.desk.chain.url(), m().of.address, d()?.trades, p.desk.all.slot, side(), weights(), size(), slippageBps()]);
+  const verifyNode = doing(async () => {
+    const t = trade(), key = nqKey();
+    if (!t) throw new Error("Build a valid payoff basket first.");
+    const q = await new MarketClient(p.desk.chain.node()).dealer(m().of.address, t.fill);
+    if (nqKey() === key) setNodeQuote({ key, q });
+    if (BigInt(q.netLamportsIntoDealer) !== t.net) {
+      throw new Error("Node quote changed since snapshot; refresh before trading.");
+    }
+    return `Node quote verified: ${amount(BigInt(q.netLamportsIntoDealer))}.`;
+  });
+  const fillCompleteSetRedeem = () => {
+    setStrategy("Complete set");
+    setWeights(preset(names().length, "Complete set"));
+    setSide("sell");
+  };
   const density = createMemo(() => {
     if (!certified()) return;
     const q = trade()?.q;
@@ -434,25 +573,54 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
         }</For></div>
         <p class="fine">Drag a bar or use the arrow keys. The smooth line follows the fixed knots. The steps show actual settlement ticks.
           <Show when={projected()}>{v => <> The density scale peaks at {percent(v().peak)}.</>}</Show></p>
+        <div class="knot-strip" aria-label="B-spline knots and implied Q62 leg probabilities">
+          <span>Knots:</span>
+          <For each={[...new Set(p.grid.spline!.knots.map(String))]}>{k =>
+            <span class="knot-pill">{decimal(BigInt(k), m().reads === "tokens_for_sol" ? 6 : m().reads === "lamports_for_token" ? 9 : 0)}</span>
+          }</For>
+        </div>
+        <Show when={d()?.pricesQ62.length === names().length}>
+          <div class="knot-strip" aria-label="Exact Q62 leg probabilities">
+            <span>Q62 weights:</span>
+            <For each={names()}>{(name, i) =>
+              <span class="knot-pill">{name}: {percent(BigInt(d()!.pricesQ62[i()]!))}</span>
+            }</For>
+          </div>
+        </Show>
       </div>
       <div class="curve-ticket">
         <Outcome of={act.of} />
         <Choice name="Basket direction" of={[["buy", "Buy basket"], ["sell", "Sell basket"]]} value={side()} set={setSide} />
         <Field name="Units at 100% weight" numeric value={size()} set={setSize} />
+        <Choice name="Slippage tolerance" of={[["0", "0%"], ["50", "0.5%"], ["100", "1%"], ["300", "3%"]]} value={slippageBps()} set={setSlippageBps} />
         <Show when={bad(scale()) ?? bad(pricer()) ?? bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
         <Show when={trade()}>{t => <>
           <p class="desk-total">{amount(t().net)}</p>
           <small>{t().cached ? "Cached" : "Local"} Q62 quote in {t().ms < .01 ? "under 0.01" : t().ms.toFixed(2)} ms, before network fee</small>
-          <Facts of={[["Dispersion fee", sol(t().q.fee)], [side() === "sell" ? "Max payout sold" : "Maximum payout", sol(amounts().max)], [side() === "sell" ? "Failure payout sold" : "Failure payout", sol(amounts().failure)]]} />
-          <Show when={lots().every(n => n === lots()[0])}><p class="dealer-payout">Complete set. Zero dispersion fee.</p></Show>
+          <Facts of={[
+            ["Quoted dealer fee", sol(t().q.fee)],
+            [side() === "buy" ? "Worst-case cost (max_cost)" : "Minimum payout (min_payout)", sol(side() === "buy" ? t().bounds.maxCost : t().bounds.minPayout)],
+            [side() === "sell" ? "Max payout sold" : "Maximum payout", sol(amounts().max)],
+            [side() === "sell" ? "Failure payout sold" : "Failure payout", sol(amounts().failure)],
+          ]} />
+          <Show when={lots().every(n => n === lots()[0])}><p class="dealer-payout">Complete set. Quoted fee: {sol(t().q.fee)}.</p></Show>
+          <div class="desk-actions-row">
+            <Go of={verifyNode} name="Verify quote with node" disabled={p.desk.chain.link().is !== "up"} quiet />
+            <Show when={canTrade() && certified()}>
+              <button type="button" onClick={fillCompleteSetRedeem}>Fill complete set redeem</button>
+            </Show>
+          </div>
+          <Show when={nodeQuote()?.key === nqKey() && nodeQuote()}>{nq =>
+            <p class="fine">Node quote verified: debit {sol(nq().q.debit)}, fee {sol(nq().q.fee)}, net {amount(BigInt(nq().q.netLamportsIntoDealer))}.</p>
+          }</Show>
         </>}</Show>
         <Show when={d()} fallback={<p class="fine">Payoff preview only. No dealer quote is available.</p>}>
           <p class="fine" classList={{ "dealer-payout": certified() }}>{certified()
             ? "Carathéodory hull verified at current prices (" + d()!.hullAtoms.length + " support points)."
             : "Current hull unverified. Density and basket orders paused."}</p>
           <p class="fine">Payouts model the basket at expiry. A dealer trade moves public bearer units, separate from private claim notes.</p>
-          <Show when={canTrade()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
-            <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} by={act} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
+          <Show when={canTrade()} fallback={<p class="fine" role="status">{unprovedNotice("trading on this venue")}</p>}>
+            <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} by={act} order={t().order} venueName="scoringDealer" name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
           </Show>
           <Show when={m().outcome}><p>This market has settled. The chart shows hypothetical payoffs.</p></Show>
         </Show>
@@ -557,22 +725,61 @@ export function Ladder(p: { desk: Desk }) {
 
 export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean }) {
   const v = () => p.cover;
-  const [plan, setPlan] = createSignal<{ key: string; data: SettlementQuote }>();
-  const key = () => JSON.stringify([p.desk.chain.url(), v().escrow, p.desk.all.slot]);
+  const [share, setShare] = createSignal<"both" | SettlementShare>("both");
+  const [plan, setPlan] = createSignal<{ key: string; only?: SettlementShare; data: SettlementQuote }>();
+  const coverMode = () => venueProofMode(v().proofMode, venueProofs(p.desk), v().escrow, "polytopeMargin");
+  const verifiedCover = () => isCoverVerified(coverMode(), v().bands4Proven, provedNetwork(p.desk));
+  const canSettle = () => canActOn(p.desk, v().proofMode, v().escrow, "polytopeMargin", v().l1Proved);
+  const allResolved = () => v().markets.every(a => !!p.desk.all.claims.find(m => m.of.address === a)?.outcome);
+  const own = () => { const a = good(p.desk.session.view()?.account); return a?.mine && !p.desk.session.elsewhere() ? a : undefined; };
+  const onlyArg = (): SettlementShare | undefined => {
+    const s = share();
+    return s === "both" ? undefined : s;
+  };
+  const key = () => JSON.stringify([p.desk.chain.url(), v().escrow, p.desk.all.slot, share()]);
   const quote = doing(async () => {
-    const id = key();
+    const id = key(), only = onlyArg();
     setPlan(undefined);
-    const data = await new MarketClient(p.desk.chain.node()).settlement(v().escrow);
+    const data = await new MarketClient(p.desk.chain.node()).settlement(v().escrow, undefined, only);
     if (id !== key() || data.escrow !== v().escrow) throw new Error("The escrow or batch changed.");
-    setPlan({ key: id, data });
+    setPlan({ key: id, ...(only ? { only } : {}), data });
   });
+  const release = doing(async () => {
+    const shown = plan();
+    if (!shown || shown.key !== key()) throw new Error("Preview settlement before signing.");
+    const preview: PolytopeSettlePreview = {
+      liabilityOwed: shown.data.liabilityOwed,
+      excessCollateralRefund: shown.data.excessCollateralRefund,
+      extraLamportsReturned: shown.data.extraLamportsReturned,
+      accounts: shown.data.accounts.map(a => ({ address: a.address, lamports: a.lamports })),
+    };
+    const detail = await p.desk.session.act(l => l.polytopeSettle(v().escrow, preview, shown.only));
+    setPlan(undefined);
+    p.desk.refresh();
+    return detail;
+  });
+  const savingsPct = () => {
+    const sep = BigInt(v().separableCollateral), sav = BigInt(v().savings);
+    return sep > 0n ? decimal(sav * 10_000n / sep, 2) + "%" : "0%";
+  };
   return <details open={p.expanded}>
     <summary>{v().settled ? "Settled" : sol(v().lockedLamports ?? v().posted) + " locked"} across {v().markets.length} markets
-      <small class="under">{settlementLabel(v().proofMode, v().l1Proved)}</small>
+      <small class="under">{settlementLabel(coverMode(), v().l1Proved)}</small>
     </summary>
+    <Show when={verifiedCover()} fallback={
+      <div class="floor-callout unproved">
+        <strong>Unproved cover</strong>
+        <span class="fine">bands4 vertex coverage is not verified on this escrow ({settlementLabel(coverMode(), v().l1Proved)}).</span>
+      </div>
+    }>
+      <div class="floor-callout">
+        <strong>Covers every listed outcome in full. It cannot be liquidated.</strong>
+        <span class="fine">Collateral floor {sol(v().posted)} vs {sol(v().separableCollateral)} standalone ({savingsPct()} saved · {v().bandsSets} bands4 sets).</span>
+      </div>
+    </Show>
     <Facts of={[["Escrow", <a href={"#/network/account/" + base58(v().escrow)}>{short(base58(v().escrow))}</a>],
       ["Owner", <Copy text={base58(v().owner)} what="cover owner" />], ["Originally posted", sol(v().posted)],
-      ["Separate collateral", sol(v().separableCollateral)], ["Saved", sol(v().savings)],
+      ["Separate collateral", sol(v().separableCollateral)], ["Saved", `${sol(v().savings)} (${savingsPct()})`],
       ["Certificate", <Copy text={v().certDigest} what="certificate digest" />],
       ["Four-band proof", v().bands4Proven ? v().bandsSets + " sets" : "None"]]} />
     <For each={v().markets}>{a => <p><a href={"#/markets/claims/" + base58(a)}>{p.desk.all.claims.find(c => c.of.address === a)?.name ?? short(base58(a))}</a></p>}</For>
@@ -581,15 +788,27 @@ export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean 
         ["Extra returned", sol(v().extraLamportsReturned!)]]} />
     </Show>
     <Show when={!v().settled && v().paidAlone}>{side =>
-      <p class="fine">{side() === "claim" ? "The claim was paid. Only the refund remains." : "The refund was paid. Only the claim remains."}</p>
+      <p class="fine">{side() === "claim" ? "The claim was paid unilaterally. Only the refund remains." : "The refund was paid unilaterally. Only the claim remains."}</p>
     }</Show>
     <Show when={!v().settled && v().needsOpening}><p class="fine">Settlement requires the original coefficients, prompt setting and salt.</p></Show>
     <Show when={v().settled === false && v().needsOpening === false}>
-      <Go of={quote} name="Preview settlement" quiet disabled={v().markets.some(a => !p.desk.all.claims.find(m => m.of.address === a)?.outcome)} />
+      <Outcome of={release} />
+      <Choice name="Maturity settlement mode" of={[
+        ["both", "Settle full escrow"],
+        ...(!v().paidAlone || v().paidAlone === "refund" ? [["claim", "Claim share only (unilateral)"] as const] : []),
+        ...(!v().paidAlone || v().paidAlone === "claim" ? [["refund", "Refund share only (unilateral)"] as const] : []),
+      ]} value={share()} set={val => { setShare(val as "both" | SettlementShare); setPlan(undefined); }} />
+      <Go of={quote} name="Preview settlement" quiet disabled={!allResolved()} />
+      <Show when={!allResolved()}><p class="fine">Waiting for every covered market to reach maturity.</p></Show>
       <Show when={plan()?.key === key() && plan()?.data}>{q => <>
         <Facts of={[["Next slot", q().slot], ["Liability", sol(q().liabilityOwed)], ["Refund", sol(q().excessCollateralRefund)],
-          ["Extra returned", sol(q().extraLamportsReturned)], ["Account credits", q().accounts.length], ["Notes", q().notes.length]]} />
-        <p class="fine">To release funds, use the settlement client. Each account must sign its own credit for that slot.</p>
+          ["Extra returned", sol(q().extraLamportsReturned)], ["Account credits", q().accounts.length], ["Notes", q().notes.length],
+          ["Closes escrow", q().closes === false ? "No (other share stays locked)" : "Yes"]]} />
+        <Show when={canSettle()} fallback={<p class="fine" role="status">{unprovedNotice("settling this polytope escrow")}</p>}>
+          <Show when={own()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to sign your settlement receipt.</p>}>
+            <Go of={release} name={share() === "claim" ? "Claim my share (unilateral)" : share() === "refund" ? "Take my refund (unilateral)" : "Settle cover"} busy="Settling escrow…" />
+          </Show>
+        </Show>
       </>}</Show>
     </Show>
   </details>;
@@ -665,22 +884,43 @@ function Scenarios(p: { desk: Desk; rows: Selection[] }) {
 export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
   const [rows, setRows] = createSignal<Record<string, string[]>>({});
   const [payer, setPayer] = createSignal(""), [claimant, setClaimant] = createSignal("");
-  const [prompt, setPrompt] = createSignal(true), [bands, setBands] = createSignal(false);
+  const [prompt, setPrompt] = createSignal(true), [bands, setBands] = createSignal(true);
   const markets = () => p.desk.all.claims.filter(m => !m.outcome);
+  const own = () => { const a = good(p.desk.session.view()?.account); return a?.mine && !p.desk.session.elsewhere() ? a : undefined; };
+  const myPubkey = () => p.desk.session.me()?.publicKey ?? "";
   const invalid = () => markets().some(m => rows()[m.of.address]?.some(n => !validUnits(n, true)));
   const active = createMemo(() => markets().filter(m => rows()[m.of.address]).map(m => ({
     market: m, coef: rows()[m.of.address]!.map(n => validUnits(n, true) ? Number(n) : 0),
   })));
   const standalone = () => active().reduce((s, r) => s + separate(r), 0n);
   const [enabled, enable] = createSignal(false);
+  const applyCollarPreset = (kind: "collar" | "spread" | "clear") => {
+    if (kind === "clear") { setRows({}); enable(false); return; }
+    const pair = markets().slice(0, 2);
+    if (pair.length < 2) return;
+    const next: Record<string, string[]> = {};
+    pair.forEach((m, idx) => {
+      const k = m.of.legs.length;
+      if (kind === "collar") {
+        next[m.of.address] = Array.from({ length: k }, (_, i) => i === 0 ? (idx === 0 ? "1" : "-1") : i === k - 1 ? (idx === 0 ? "-1" : "1") : "0");
+      } else {
+        next[m.of.address] = Array.from({ length: k }, (_, i) => i === 0 ? (idx === 0 ? "-1" : "1") : i === 1 ? (idx === 0 ? "1" : "-1") : "0");
+      }
+    });
+    setRows(next);
+    setBands(true);
+    enable(true);
+  };
+  const effectiveRefund = () => payer().trim() ? publicKey(payer()) : myPubkey();
   const key = createMemo(() => JSON.stringify([p.desk.chain.url(), p.desk.all.slot, active().map(r => [r.market.of.address, r.coef]),
-    prompt(), bands(), payer(), claimant()]));
+    prompt(), bands(), payer(), claimant(), myPubkey()]));
   const ready = () => !invalid() && active().length >= 2 && active().length <= 8 && active().some(r => r.coef.some(Boolean));
   const [answer, { refetch }] = createResource(() => enabled() && ready() && key(), async id => {
     try {
       await new Promise(resolve => setTimeout(resolve, 240));
       if (id !== key() || !enabled()) return;
-      const refund = payer().trim() ? publicKey(payer()) : "", to = claimant().trim() ? publicKey(claimant()) : refund;
+      const refund = payer().trim() ? publicKey(payer()) : myPubkey();
+      const to = claimant().trim() ? publicKey(claimant()) : refund;
       if (to && !refund) throw new Error("Enter the refund account’s public key first.");
       const portfolio: Portfolio = { markets: active().map(r => r.market.of.address), coef: active().map(r => r.coef.map(BigInt)),
         prompt: prompt(), salt: fresh(), ...(refund && { destinations: { claimant: { account: to }, refund: { account: refund } } }) };
@@ -695,20 +935,26 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
     } catch (e) { return { id, error: said(e) }; }
   });
   const current = () => enabled() && ready() && answer()?.id === key() ? answer() : undefined;
-  const canLock = () => {
-    if (!provedNetwork(p.desk)) return true;
-    const covers = p.desk.all.polytopeCovers ?? [];
-    const coverMode = venueProofMode(covers[0]?.proofMode, venueProofs(p.desk), covers[0]?.escrow, "polytopeMargin");
-    if (coverMode !== undefined && coverMode !== "l1_proof") return false;
-    if (covers[0]?.l1Proved === false) return false;
-    const checked = active().length ? active().map(r => r.market) : markets();
-    return checked.length > 0 && checked.every(m => canActOn(p.desk, m.proofMode, m.of.address, "claims", m.l1Proved));
-  };
-  return <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets</small>}>
+  // Locking a new collar creates a legacy PolytopeEscrow account whose verifying key never receives L1Proof.
+  // Keep locking disabled on every proof network until the runtime issues covers under the registered margin key.
+  const canLock = () => !provedNetwork(p.desk);
+  const fundCollar = doing(async () => {
+    const res = current()?.result;
+    if (!res) throw new Error("Calculate a live margin quote first.");
+    const detail = await p.desk.session.act(l => l.polytopeCover(res.portfolio, res.quote));
+    p.desk.refresh();
+    return detail;
+  });
+  return <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets · bands4 collars</small>}>
     <Show when={!p.hideCovers && p.desk.all.polytopeCovers}>{covers =>
       <Rows each={covers()} by={v => v.escrow}>{v => <Cover desk={p.desk} cover={v} />}</Rows>
     }</Show>
     <Show when={markets().length >= 2} fallback={<p class="empty">A new cover requires two open claim markets.</p>}>
+      <div class="preset-row" role="group" aria-label="Collar presets">
+        <button type="button" onClick={() => applyCollarPreset("collar")}>Build bands4 collar</button>
+        <button type="button" onClick={() => applyCollarPreset("spread")}>Build cross-market spread</button>
+        <Show when={active().length > 0}><button type="button" onClick={() => applyCollarPreset("clear")}>Clear</button></Show>
+      </div>
       <div class="desk-split">
         <div>
           <p class="fine">Choose two to eight markets. Positive units are long, negative units are short.</p>
@@ -736,13 +982,23 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
         </div>
         <div>
           <Show when={!invalid() && active().length}><Scenarios desk={p.desk} rows={active()} /></Show>
-          <h3>Collateral required</h3>
-          <div class="desk-line"><span>Standalone</span><strong>{invalid() ? "Check units" : sol(standalone())}</strong></div>
+          <h3>Collateral floor</h3>
+          <div class="desk-line"><span>Standalone (separable)</span><strong>{invalid() ? "Check units" : sol(standalone())}</strong></div>
           <Show when={current()?.result}>{v => <>
-            <div class="desk-line"><span>Portfolio cover</span><strong>{sol(v().quote.posted)}</strong></div>
-            <div class="desk-line dealer-payout"><span>Saved</span><strong>{sol(v().quote.savings)}</strong></div>
-            <Show when={v().quote.marginProof}>{proof => <>
-              <p class="fine">Collateral quote for {proof().facets} inequalities and {proof().thresholds} thresholds. This proof does not confirm a deposit.</p>
+            <div class="desk-line"><span>Polytope collateral floor</span><strong>{sol(v().quote.posted)}</strong></div>
+            <div class="desk-line dealer-payout"><span>Capital saved</span><strong>{sol(v().quote.savings)}{standalone() > 0n ? ` (${decimal(BigInt(v().quote.savings) * 10_000n / standalone(), 2)}%)` : ""}</strong></div>
+            <Show when={v().quote.bands4Proven && v().quote.marginProof} fallback={
+              <div class="floor-callout unproved">
+                <strong>Unproved collateral quote</strong>
+                <span class="fine">Enable the bands4 proof below to generate a vertex-coverage certificate before locking funds.</span>
+              </div>
+            }>{proof => <>
+              <div class="floor-callout" classList={{ unproved: !canLock() }}>
+                <strong>{canLock()
+                  ? "bands4 quote verified — covers every listed outcome in full. It cannot be liquidated."
+                  : "bands4 collateral proof quote (locking not yet proved on this network)"}</strong>
+                <span class="fine">{proof().facets} inequalities · {proof().thresholds} thresholds · {v().quote.bandsSets} bands4 sets. Quote only; deposit not yet confirmed.</span>
+              </div>
               <button type="button" class="text" onClick={() => download("margin-quote.json", JSON.stringify({
                 portfolio: v().portfolio, quote: v().quote,
               }, (_, n) => typeof n === "bigint" ? String(n) : n, 2))}>Download quote and proof</button>
@@ -756,14 +1012,21 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
           </>}</Show>
           <div class="form">
             <label><input type="checkbox" checked={prompt()} onChange={e => setPrompt(e.currentTarget.checked)} /> Cover prompt payments</label>
-            <label><input type="checkbox" checked={bands()} onChange={e => setBands(e.currentTarget.checked)} /> Include a proof of the collateral calculation</label>
+            <label><input type="checkbox" checked={bands()} onChange={e => setBands(e.currentTarget.checked)} /> Include a proof of the collateral calculation (bands4)</label>
             <p class="fine">Live quotes send the selected positions and any account keys to the node after each edit.</p>
             <button type="button" classList={{ primary: !enabled() }} disabled={!ready() && !enabled()}
               onClick={() => enable(!enabled())}>{enabled() ? "Pause live quotes" : "Calculate live margin"}</button>
             <Show when={answer.loading && enabled()}><p role="status">Calculating cover…</p></Show>
             <Show when={current()?.error}>{e => <p role="alert">{e()} <button type="button" class="text" onClick={() => void refetch()}>Retry quote</button></p>}</Show>
-            <Show when={canLock()} fallback={<p class="fine" role="status">Locking portfolio collateral requires an L1 proof on this network.</p>}>
-              <details><summary>Lock collateral</summary>
+            <Show when={canLock()} fallback={<p class="fine" role="status">{unprovedNotice("locking portfolio collateral")}</p>}>
+              <Outcome of={fundCollar} />
+              <Show when={own() && current()?.result}>{v => <>
+                <p class="fine">SOL stays locked until every market resolves, then either party can settle unilaterally at maturity. Network fee {sol(actionFee)}.</p>
+                <Facts of={[["Position", <Copy text={v().quote.positionHex} what="position commitment" />]]} />
+                <Go of={fundCollar} name="Fund collar cover" busy="Locking collateral…" disabled={!effectiveRefund()} />
+              </>}</Show>
+              <Show when={!own()}><p class="empty"><a href="#/you">Open your public account</a> to fund this collar cover directly.</p></Show>
+              <details><summary>Lock collateral with an external signer</summary>
                 <Field name="Funding and refund public key" value={payer()} set={setPayer} />
                 <Field name="Claimant public key" value={claimant()} set={setClaimant} help="Leave blank to use the same account. Both accounts must exist." />
                 <Show when={current()?.result}>{v => <Show when={v().portfolio.destinations}>
@@ -821,14 +1084,22 @@ function Gauges(p: { g: GaugeReply }) {
   </div>;
 }
 
-export function LiveGauge(p: { desk: Desk }) {
+export function LiveGauge(p: { desk: Desk; initialAddress?: string | undefined }) {
   const act = acts(p.desk);
   const account = createSignal("");
-  const [selected, select] = createSignal("");
+  const [selected, select] = createSignal(p.initialAddress ?? "");
   const [epoch, setEpoch] = createSignal("");
   const [shares, setShares] = createSignal("1");
   const [mode, setMode] = createSignal<"deposit" | "exit">("deposit");
   const [start, setStart] = createSignal("0");
+  const [endowAmt, setEndowAmt] = createSignal("1000000");
+  const [relayFeed, setRelayFeed] = createSignal("0");
+  const [relayShown, setRelayShown] = createSignal("");
+  const [relayQuoted, setRelayQuoted] = createSignal<GaugeReply>();
+  const [slbcHex, setSlbcHex] = createSignal("");
+  const [slrnHex, setSlrnHex] = createSignal("");
+  const [certHex, setCertHex] = createSignal("");
+  const [finderHex, setFinderHex] = createSignal("");
   const venues = () => p.desk.all.autopoieticVenues ?? [];
   const address = () => selected() || venues()[0]?.address;
   const context = createMemo(() => {
@@ -875,15 +1146,63 @@ export function LiveGauge(p: { desk: Desk }) {
     if (!g || !v || (burn && !g.position?.unlocked)) return;
     return attempt(() => lpOrder(g, v, uint(shares()), burn, Number(uint(start(), BigInt(v.key.prices.length)))));
   });
+  const tickDraft = createMemo(() => {
+    const g = gauge(), v = good(opening());
+    return g && v ? attempt(() => tickGaugeOrder(g, v)) : undefined;
+  });
+  const endowDraft = createMemo(() => {
+    const g = gauge(), v = good(opening());
+    return g && v && endowAmt().trim() ? attempt(() => endowOrder(g, v, uint(endowAmt()))) : undefined;
+  });
+  const quoteRelayTip = doing(async () => {
+    const g = gauge(), idx = Number(relayFeed()), f = g?.feeds[idx];
+    if (!g || !f || f.finalizedTip === null) throw new Error("No finalized tip is available to quote on this feed.");
+    const reply = await new MarketClient(p.desk.chain.node()).gauge(g.venue.address, { tip: { feed: idx, block: BigInt(f.finalizedTip) } });
+    setRelayQuoted(reply);
+    return `Quoted feed ${idx} at block ${fmt(f.finalizedTip)}: ${fmt(reply.relayer?.amount ?? "0")} reward units.`;
+  });
+  const relayDraft = createMemo(() => {
+    const rq = relayQuoted(), v = good(opening()), g = gauge();
+    if (!rq?.relayer || !v || !g || rq.slot !== g.slot || !relayShown().trim()) return;
+    return attempt(() => relayerBountyOrder(rq, v, rq.relayer!.feed, BigInt(rq.relayer!.block), relayShown()));
+  });
+  const prizeAct = doing(async () => {
+    const v = good(opening());
+    if (!v) throw new Error("Venue opening is unavailable.");
+    const finder = finderHex().trim() ? publicKey(finderHex()) : p.desk.session.me()?.publicKey ?? "";
+    const req = venuePrizeAction(v, slbcHex(), slrnHex(), certHex(), finder, fresh());
+    const res = await p.desk.chain.node().market<{ prize?: string }>(req);
+    p.desk.refresh();
+    void refetch();
+    return `Upgrade accepted; prize ${res.prize ?? "0"} queued to Solana.`;
+  });
   const asset = (id: string) => id === "0" ? "lamports" : id === gauge()?.venue.dreggAsset ? "$DREGG" : "asset " + id;
   const perShare = (s: string) => decimal(BigInt(s) * 1000000n / Q62, 6);
+  const deltaPerShare = (now: string, startQ62: string) => {
+    const a = BigInt(now), b = BigInt(startQ62);
+    return decimal((a > b ? a - b : 0n) * 1000000n / Q62, 6);
+  };
   const canAct = () => { const g = gauge(); return !!g && canActOn(p.desk, g.venue.proofMode, g.venue.address, "autopoieticVenue", g.venue.l1Proved); };
+  const isProvedNet = () => provedNetwork(p.desk);
+  const lpVenueOrder = (): VenueOrderAction | undefined => {
+    const v = good(draft()), op = good(opening());
+    if (!v || !op) return undefined;
+    const n = uint(shares());
+    if (mode() === "exit") return { do: "burn", epoch: v.epoch, shares: n };
+    return { do: "lock", shares: n, open_at: op.vault.depth === 0n ? Number(uint(start(), BigInt(op.key.prices.length))) : null };
+  };
+  const endowVenueOrder = (): VenueOrderAction | undefined => {
+    if (!endowAmt().trim()) return undefined;
+    const amt = good(attempt(() => uint(endowAmt())));
+    return amt && amt > 0n ? { do: "endow", amount: amt } : undefined;
+  };
+  const own = () => { const a = good(p.desk.session.view()?.account); return a?.mine && !p.desk.session.elsewhere() ? a : undefined; };
   return <Panel class="market-desk lp-desk" title="$DREGG Liquidity & Dependency Gauges"
       side={<button type="button" class="text" disabled={live.loading} onClick={() => { p.desk.refresh(); void refetch(); }}>Refresh</button>}>
     <Show when={venues().length} fallback={<p class="empty">{p.desk.all.autopoieticVenues
       ? "No self-funding venues have opened here." : "This node does not publish venue gauges."}</p>}>
       <Show when={venues().length > 1 || !context()}>
-        <label class="field">Liquidity venue<select value={address()} onChange={e => { select(e.currentTarget.value); account[1](""); setEpoch(""); setShares("1"); setStart("0"); }}>
+        <label class="field">Liquidity venue<select value={address()} onChange={e => { select(e.currentTarget.value); account[1](""); setEpoch(""); setShares("1"); setStart("0"); setRelayQuoted(undefined); }}>
           <option value="" disabled>Select venue</option>
           <For each={venues()}>{v => <option value={v.address}>Assets {v.base} / {v.quote} ({short(base58(v.address))})</option>}</For>
         </select></label>
@@ -891,15 +1210,74 @@ export function LiveGauge(p: { desk: Desk }) {
       <Show when={live.loading}><p role="status">Updating rewards…</p></Show>
       <Show when={bad(result())}>{e => <p role="alert">{e()}</p>}</Show>
       <Outcome of={act.of} />
-      <Show when={gauge()}>{g => <div class="desk-split">
-        <Gauges g={g()} />
+      <Show when={gauge()}>{g => <>
+        <div class="desk-split">
         <div>
-          <h3>Shielded LP shares</h3>
-          <p class="fine">This venue issues bearer shares to your public account. The node sees the holder and the order.</p>
-          <Show when={!canAct()}><p class="fine" role="status">Trading LP shares on this venue requires an L1 proof on this network.</p></Show>
+          <Gauges g={g()} />
+          <Show when={canAct()} fallback={<p class="fine" role="status">{unprovedNotice("claiming or funding dependency streams")}</p>}>
+            <div class="gauge-arm-form">
+              <h3>Dependency stream actions</h3>
+              <div class="desk-actions-row">
+                <Show when={own() && good(tickDraft())}>{td =>
+                  <button type="button" disabled={act.of.state().is === "busy"}
+                    onClick={() => act.start("Ticked autopoietic gauge", td(), "autopoieticVenue", { do: "tick" })}>
+                    Tick gauge &amp; flush LP stream
+                  </button>
+                }</Show>
+              </div>
+              <details class="chapter">
+                <summary>Endow reverse-Dutch reward pool</summary>
+                <Field name={`Endowment (${asset(g().venue.reward)})`} numeric value={endowAmt()} set={setEndowAmt} />
+                <Show when={bad(endowDraft())}>{e => <p role="alert">{e()}</p>}</Show>
+                <Show when={good(endowDraft())}>{ed =>
+                  <Bearer desk={p.desk} by={act} account={account} order={ed()} venueName="autopoieticVenue" venueOrder={endowVenueOrder()} name="Endow reward pool" label="Sign endowment elsewhere" />
+                }</Show>
+              </details>
+              <Show when={g().feeds.length > 0}>
+                <details class="chapter">
+                  <summary>Claim finality relayer bounty</summary>
+                  <label class="field">Watched feed<select value={relayFeed()} onChange={e => { setRelayFeed(e.currentTarget.value); setRelayQuoted(undefined); }}>
+                    <For each={g().feeds}>{(f, i) => <option value={String(i())}>Feed {i()}: {f.source.kind} {short(f.source.account)} ({f.claimable !== null ? fmt(f.claimable) + " payable" : "no payable tip"})</option>}</For>
+                  </select></label>
+                  <Go of={quoteRelayTip} name="Quote relayer tip" quiet disabled={g().feeds[Number(relayFeed())]?.finalizedTip == null} />
+                  <Show when={relayQuoted()?.relayer}>{rel => <>
+                    <Facts of={[["Tip block", fmt(rel().block)], ["Bounty payout", `${fmt(rel().amount)} ${asset(g().venue.reward)}`]]} />
+                    <Show when={!isProvedNet()} fallback={
+                      <p class="fine" role="status">Not yet proved on this network — finality relayer bounties are not supported by the current general_autopoietic proof key.</p>
+                    }>
+                      <Field name="Chain state opening (Shown hex)" value={relayShown()} set={setRelayShown} area />
+                      <Show when={bad(relayDraft())}>{e => <p role="alert">{e()}</p>}</Show>
+                      <Show when={good(relayDraft())}>{rd =>
+                        <Bearer desk={p.desk} by={act} account={account} order={rd()} venueName="autopoieticVenue" name="Claim relayer bounty" label="Sign relayer claim elsewhere" />
+                      }</Show>
+                    </Show>
+                  </>}</Show>
+                </details>
+              </Show>
+              <details class="chapter">
+                <summary>Claim circuit supercompilation jackpot ({fmt(g().proverPot)} {asset(g().venue.quote)})</summary>
+                <Show when={!isProvedNet()} fallback={
+                  <p class="fine" role="status">Not yet proved on this network — circuit supercompilation jackpots are not supported by the current general_autopoietic proof key.</p>
+                }>
+                  <p class="fine">Submit a strictly lower-weight (SLBC, SLRN) upgrade and certificate. Permissionless L1 payout to the named finder.</p>
+                  <Field name="Finder public key (hex or base58)" value={finderHex()} set={setFinderHex} help="Defaults to your open wallet public key." />
+                  <Field name="SLBC circuit bytes (hex)" value={slbcHex()} set={setSlbcHex} area />
+                  <Field name="SLRN schedule bytes (hex)" value={slrnHex()} set={setSlrnHex} area />
+                  <Field name="Upgrade certificate (hex)" value={certHex()} set={setCertHex} area />
+                  <Go of={prizeAct} name="Submit supercompile upgrade" busy="Submitting upgrade…" disabled={!slbcHex().trim() || !slrnHex().trim() || !certHex().trim()} />
+                </Show>
+              </details>
+            </div>
+          </Show>
+        </div>
+        <div>
+          <h3>LP shares</h3>
+          <p class="fine">This venue issues epoch-tagged bearer shares (<code>lpSubAsset(home, epoch)</code>) to your public account. The node sees the holder and the order.</p>
+          <p class="fine"><strong>Frozen exit notice:</strong> On a frozen vault, LP bearer exit covers only SOL reserves and SOL fees; base token reserves and non-SOL token rewards are excluded from frozen exit.</p>
+          <Show when={!canAct()}><p class="fine" role="status">{unprovedNotice("trading LP shares on this venue")}</p></Show>
           <Choice name="Share action" of={[["deposit", "Deposit"], ["exit", "Exit shares"]]} value={mode()} set={setMode} />
           <Show when={mode() === "exit"} fallback={<>
-            <p class="fine">Shares issued in epoch {g().epoch} unlock at slot {fmt((BigInt(g().epoch) + 1n) * BigInt(g().epochSlots))}.</p>
+            <p class="fine">Shares issued in epoch {g().epoch} unlock at slot {fmt((BigInt(g().epoch) + 1n) * BigInt(g().epochSlots))} ({fmt((BigInt(g().epoch) + 1n) * BigInt(g().epochSlots) - BigInt(g().quoteSlot))} slots from next slot).</p>
             <Show when={good(opening())?.vault.depth === 0n}>
               <Field name="Opening cursor" numeric value={start()} set={setStart} help={"Choose 0 to " + good(opening())!.key.prices.length + " filled bins."} />
             </Show>
@@ -928,7 +1306,7 @@ export function LiveGauge(p: { desk: Desk }) {
               <span>{sol(v().order.cash < 0n ? -v().order.cash : v().order.cash)}
                 <Show when={v().order.token}>{t => <> + {fmt(t().amount < 0n ? -t().amount : t().amount)} of {asset(t().asset)}</>}</Show></span></p>
             <Show when={canAct()}>
-              <Bearer desk={p.desk} by={act} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
+              <Bearer desk={p.desk} by={act} account={account} order={v().order} venueName="autopoieticVenue" venueOrder={lpVenueOrder()} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
             </Show>
           </>}</Show>
           <h3>Accrued per share</h3>
@@ -941,12 +1319,33 @@ export function LiveGauge(p: { desk: Desk }) {
               ["Fees × 2⁶²", g().venue.feePerShareQ62], ["Patronage × 2⁶²", g().rewardPerShareQ62], ["Patronage × 2⁶⁴", g().reward_per_share_x64]]} />
           </details>
         </div>
-      </div>}</Show>
+        </div>
+        <Show when={g().cohorts.length > 0}>
+          <div class="cohort-section">
+            <h3>Epoch cohorts (<code>lpSubAsset</code>)</h3>
+            <div class="scroll"><table class="cohort-table stacks">
+              <thead><tr><th>Epoch</th><th>Sub-asset</th><th class="n">Shares</th><th>Status</th><th class="n">Fee Δ/share</th><th class="n">Patronage Δ/share</th></tr></thead>
+              <tbody><For each={g().cohorts}>{c => {
+                const ep = BigInt(c.epoch), curEp = BigInt(g().epoch), unlockSlot = (ep + 1n) * BigInt(g().epochSlots);
+                const rem = unlockSlot > BigInt(g().quoteSlot) ? unlockSlot - BigInt(g().quoteSlot) : 0n;
+                return <tr>
+                  <td data-name="Epoch">{c.epoch}</td>
+                  <td data-name="Sub-asset"><Copy text={c.asset} what="LP cohort sub-asset" head={6} tail={4} /></td>
+                  <td data-name="Shares" class="n">{fmt(c.shares)}</td>
+                  <td data-name="Status">{ep < curEp ? `Unlocked (epoch ${fmt(ep + 1n)}+)` : `Locked (${fmt(rem)} slots)`}</td>
+                  <td data-name="Fee Δ/share" class="n">{deltaPerShare(g().venue.feePerShareQ62, c.feeStartQ62)}</td>
+                  <td data-name="Patronage Δ/share" class="n">{deltaPerShare(g().rewardPerShareQ62, c.rewardStartQ62)}</td>
+                </tr>;
+              }}</For></tbody>
+            </table></div>
+          </div>
+        </Show>
+      </>}</Show>
     </Show>
   </Panel>;
 }
 
-function FeedPanel(p: { desk: Desk }) {
+export function FeedPanel(p: { desk: Desk }) {
   const [raw, setRaw] = createSignal("");
   const [heads, { refetch }] = createResource(() => p.desk.chain.url(), async () => {
     try {

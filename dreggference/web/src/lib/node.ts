@@ -7,10 +7,18 @@ import { type DealerQuote, type Fill, Q62, uint } from "./q3_protocols.ts";
 type Receiver = { account: string } | { note: string };
 export type Opening = { coef: bigint[][]; prompt: boolean; salt: string };
 export type Portfolio = Opening & { markets: string[]; destinations?: { claimant: Receiver; refund: Receiver } };
+export type SettlementShare = "claim" | "refund";
 export type SettlementQuote = {
   escrow: string; slot: string; txHex: string; liabilityOwed: string; excessCollateralRefund: string;
-  extraLamportsReturned: string; notes: string[];
+  extraLamportsReturned: string; notes: string[]; closes?: boolean;
   accounts: { address: string; lamports: string; nonce: string; messageHex: string }[];
+};
+export type ClaimHallQuote = { prices: string[]; filled: string; orders: number };
+export type VenueOrderQuote = {
+  tx: string; holder: string; home: string; message_hex: string; nonce: string;
+  slot: string; until: string; keys: string[]; lamports: string; asset: string; amount: string;
+  rights: { kind: string; asset: string; balance: string; change: string }[];
+  proofMode?: string;
 };
 type Receipt = { publicKey: string; signature: string };
 export type MarginQuote = Pick<PolytopeCover, "posted" | "separableCollateral" | "savings" | "bandsSets" | "bands4Proven"> & {
@@ -45,8 +53,8 @@ function signed(n: bigint) {
 const receiver = (who: Receiver) => "account" in who ? { account: { signer_pubkey_hex: bytes(who.account, 32) } }
   : { note: { payment_address_hex: bytes(who.note, 1584) } };
 const opening = (p: Opening) => ({ coef: p.coef.map(row => row.map(signed)), prompt: p.prompt, salt: root(p.salt) });
-const settlement = (escrow: string, legacy?: Opening) => ({
-  escrow_hex: bytes(escrow, 32), ...(legacy && { legacy: opening(legacy) }),
+const settlement = (escrow: string, legacy?: Opening, only?: SettlementShare) => ({
+  escrow_hex: bytes(escrow, 32), ...(legacy && { legacy: opening(legacy) }), ...(only && { only }),
 });
 function portfolioBody(p: Portfolio) {
   const n = p.markets.length;
@@ -114,19 +122,27 @@ export class MarketClient {
   dealer(address: string, fill: Fill) {
     return this.node.marketQuote<DealerQuote>({ venue: "scoring_dealer", address: bytes(address, 32), ...quantities(fill) });
   }
+  claimHall(address: string, basket: [number, number], sell: boolean, limit: bigint, lots: bigint) {
+    return this.node.marketQuote<ClaimHallQuote>({
+      venue: "claim_hall", address: bytes(address, 32), basket, sell, limit: u(limit), lots: u(lots),
+    });
+  }
+  venueOrderQuote(order: { address: string; owner_key: readonly U64[]; number: U64; fee: U64; until: U64; action: Record<string, unknown> }) {
+    return this.node.marketQuote<VenueOrderQuote>({ venue: "venue_order", order });
+  }
   ladder(delta: bigint) {
     return this.node.marketQuote<LadderClear & { current: DarkLadder }>({ venue: "dark_ladder", delta_lots: signed(delta) });
   }
   margin(p: Portfolio, proveBands = false) {
     return this.node.marketQuote<MarginQuote>({ venue: "portfolio_margin", ...portfolioBody(p), prove_bands: proveBands });
   }
-  settlement(escrow: string, legacy?: Opening) {
-    return this.node.marketQuote<SettlementQuote>({ venue: "polytope_settle", ...settlement(escrow, legacy) });
+  settlement(escrow: string, legacy?: Opening | undefined, only?: SettlementShare | undefined) {
+    return this.node.marketQuote<SettlementQuote>({ venue: "polytope_settle", ...settlement(escrow, legacy, only) });
   }
-  settle(quote: SettlementQuote, receipts: Receipt[], legacy?: Opening) {
+  settle(quote: SettlementQuote, receipts: Receipt[], legacy?: Opening | undefined, only?: SettlementShare | undefined) {
     if (receipts.length !== quote.accounts.length) throw new Error("One receipt per account credit is required.");
     return this.node.market<PolytopeCover>({ act: "claims", of: { do: "polytope_settle",
-      ...settlement(quote.escrow, legacy), receipts: receipts.map(r => ({
+      ...settlement(quote.escrow, legacy, only), receipts: receipts.map(r => ({
         signer_pubkey_hex: bytes(r.publicKey, 32), signature_hex: bytes(r.signature, 64),
       })) } });
   }

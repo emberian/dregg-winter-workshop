@@ -94,3 +94,24 @@
   .scenario tbody :is(td.n, th) { border: 0; padding: 0; text-align: left; white-space: normal; }
   .scenario td::before { content: attr(data-name); display: block; color: var(--soft); font-weight: 400; font-size: 13px; }
 }
+
+.prob-strip { margin-block: 10px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--well); }
+.prob-row { display: grid; grid-template-columns: minmax(90px, 1.1fr) minmax(60px, 1fr) auto; gap: 8px; align-items: center; margin-top: 6px; font-size: 13px; }
+.prob-row .n { text-align: right; white-space: nowrap; }
+.knot-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 8px 10px; font-size: 12px; color: var(--soft); }
+.knot-pill { padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; background: var(--well); color: var(--ink); }
+.floor-callout { margin-block: 10px 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--good); background: var(--well); }
+.floor-callout strong { display: block; color: var(--good); }
+.floor-callout.unproved { border-color: var(--line); }
+.floor-callout.unproved strong { color: var(--soft); }
+.preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.cohort-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+.cohort-table { font-size: 13px; margin-block: 8px 12px; width: 100%; }
+.cohort-table th, .cohort-table td { white-space: nowrap; }
+.cohort-table :is(td, th) { padding: 6px 8px; }
+.desk-actions-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.gauge-arm-form { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+@media (max-width: 520px) {
+  .prob-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .prob-row > :nth-child(2) { grid-column: 1 / -1; order: 3; }
+}

@@ -5,7 +5,8 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -51,6 +52,45 @@ const WAITS = 1_500n;
 export const LEAST_PRIVATE_ORDERS = 3;
 /** Milliseconds before a waiting private order prompts its owner to wait on, trade now, or take it back. */
 export const FLOW_WAIT_ASK_MS = 15_000;
+export type VenueOrderAction =
+  | { do: "lock"; shares: bigint; open_at?: number | null }
+  | { do: "burn"; epoch: bigint; shares: bigint }
+  | { do: "tick" }
+  | { do: "endow"; amount: bigint }
+  | { do: "trade"; delta_lots: bigint }
+  | { do: "residual"; sell: boolean; amount: bigint }
+  | { do: "mint"; units: bigint }
+  | { do: "merge"; units: bigint }
+  | { do: "redeem"; kind: number; units: bigint };
+
+export type VenueOrderQuote = {
+  tx: string; holder: string; home: string; message_hex: string; nonce: string;
+  slot: string; until: string; keys: string[]; lamports: string; asset: string; amount: string;
+  rights: { kind: string; asset: string; balance: string; change: string }[];
+  proofMode?: ProofMode;
+};
+
+export type PolytopeSettlePreview = {
+  liabilityOwed: string;
+  excessCollateralRefund: string;
+  extraLamportsReturned: string;
+  accounts: readonly { address: string; lamports: string }[];
+};
+
+function wireVenueAction(a: VenueOrderAction): Record<string, unknown> {
+  switch (a.do) {
+    case "lock": return { do: "lock", shares: new U64(a.shares), open_at: a.open_at ?? null };
+    case "burn": return { do: "burn", epoch: new U64(a.epoch), shares: new U64(a.shares) };
+    case "tick": return { do: "tick" };
+    case "endow": return { do: "endow", amount: new U64(a.amount) };
+    case "trade": return { do: "trade", delta_lots: new U64(a.delta_lots) };
+    case "residual": return { do: "residual", sell: a.sell, amount: new U64(a.amount) };
+    case "mint": return { do: "mint", units: new U64(a.units) };
+    case "merge": return { do: "merge", units: new U64(a.units) };
+    case "redeem": return { do: "redeem", kind: a.kind, units: new U64(a.units) };
+  }
+}
+
 /** The state an account is made with that a key alone signs for. It says nothing. */
 const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
@@ -317,23 +357,35 @@ export function assertVenueProofMode(
   throw new Error(`Refusing to submit to ${venue}: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
 }
 
-function venueMode(
+const MODE_RANK: Record<ProofMode, number> = { unproved: 0, circuit_checked: 1, l1_proof: 2 };
+
+function knownMode(mode: ProofMode | undefined): ProofMode | undefined {
+  return typeof mode === "string" && Object.hasOwn(MODE_RANK, mode) ? mode : undefined;
+}
+
+/** Resolve a venue's proof mode from its direct field and its own `(venue, address)` row in `venueProofs`.
+ *  When `address` is provided, never fall back to another account with the same venue name. */
+export function venueMode(
   direct: ProofMode | undefined,
   venueProofs: readonly VenueSettlement[] | undefined,
   address?: string,
   venue?: string,
 ): ProofMode | undefined {
-  if (direct !== undefined) return direct;
-  if (!venueProofs) return undefined;
-  if (address) {
-    const byAddr = venueProofs.find(v => v.address === address && (!venue || v.venue === venue));
-    return byAddr?.proofMode;
+  const row = venueProofs
+    ? address
+      ? venueProofs.find(v => v.address === address && (!venue || v.venue === venue))
+      : venue
+        ? venueProofs.find(v => v.venue === venue)
+        : undefined
+    : undefined;
+  const fromRow = row?.proofMode;
+  if (direct !== undefined && fromRow !== undefined) {
+    const a = knownMode(direct), b = knownMode(fromRow);
+    if (!a) return direct;
+    if (!b) return fromRow;
+    return MODE_RANK[a] <= MODE_RANK[b] ? a : b;
   }
-  if (venue) {
-    const byName = venueProofs.find(v => v.venue === venue);
-    if (byName?.proofMode !== undefined) return byName.proofMode;
-  }
-  return undefined;
+  return direct !== undefined ? direct : fromRow;
 }
 
 /** What a private swap came to, as amounts that a page can write in SOL and in the token. */
@@ -1851,12 +1903,12 @@ export class Ledger {
 
   /** An act on a venue that issues rights of its own: a dealer's claims, or shares of liquidity. `action` is what the node takes, but for who signs it; `check` holds the node's reading of it, which the
    *  signature is over, against what the user read. It is for the next batch, and is not signed for another: the prices may be others by then. */
-  bearer(title: string, action: Record<string, unknown>, check: (q: BearerQuote) => BearerQuote): Promise<Entry> {
+  bearer(title: string, action: Record<string, unknown>, check: (q: BearerQuote) => BearerQuote, venueName?: string | undefined): Promise<Entry> {
     return this.#do(title, async () => {
       const { node, n, me, here } = await this.#pinned(), before = await node.state(), a = await this.#mine();
       const of = (signature: string) => ({ ...action, fee: new U64(FEE), salt: words(salt), payer: { account: { signer_pubkey_hex: me, signature_hex: signature } } });
       const salt = hex(crypto.getRandomValues(new Uint8Array(32))), q = check(await node.marketQuote<BearerQuote>({ venue: "bearer_trade", of: of("") }));
-      this.#requireProofVenue("bearer", venueMode(undefined, before.venueProofs, q.home));
+      this.#requireProofVenue(venueName ?? "bearer", venueMode(undefined, before.venueProofs, q.home, venueName));
       if (q.holder !== here || !q.keys.includes(here) || !q.keys.includes(q.home)) throw new Error("The node quoted this for another account.");
       const deltas = [{ asset: "0", delta: BigInt(q.lamports) }, { asset: q.asset, delta: BigInt(q.amount) }].filter(d => d.delta);
       if (BigInt(a.lamports) + BigInt(q.lamports) < 0n) throw new Error("Your public account has not enough SOL for this.");
@@ -1868,6 +1920,287 @@ export class Ledger {
       await node.market({ act: "claims", of: of(String(signed.signature)) });
       const { seq } = await this.#at(node, n, before.slot);
       return { seq, moved: q.lamports, detail: "" };
+    });
+  }
+
+  /** A proof-settled `MarketAct::VenueOrder` (AutopoieticVenue Lock/Burn/Tick/Endow/Trade/Residual or bearer partition) signed with the account's one-time key via `What::Venue`. */
+  venueOrder(
+    title: string,
+    venueAddress: string,
+    venueName: string,
+    action: VenueOrderAction,
+    check?: (q: VenueOrderQuote) => void,
+  ): Promise<Entry> {
+    return this.#do(title, async () => {
+      const { node, n, here } = await this.#pinned(), before = await node.state(), m = await this.#markets(node);
+      if (!n.oneTime) throw new Error("Proved venue orders require a one-time-key proof network.");
+      const directVenue = venueName === "autopoieticVenue"
+        ? m.autopoieticVenues?.find(v => v.address === venueAddress)?.proofMode
+        : undefined;
+      this.#requireProofVenue(venueName, venueMode(directVenue, m.venueProofs ?? before.venueProofs, venueAddress, venueName));
+      const wireAction = wireVenueAction(action);
+      const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
+      let choice = 0, rotations = 0, retries = 0;
+      for (;;) {
+        const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
+        const number = crypto.getRandomValues(new BigUint64Array(1))[0]! || 1n;
+        const order = {
+          address: venueAddress,
+          owner_key: words(here),
+          number: new U64(number),
+          fee: new U64(FEE),
+          until: new U64(until),
+          action: wireAction,
+        };
+        const q = await node.marketQuote<VenueOrderQuote>({ venue: "venue_order", order });
+        if (q.proofMode !== "l1_proof") throw new Error("This venue order is not proved on this network.");
+        if (q.home !== venueAddress || q.holder !== here || BigInt(q.until) !== until || q.nonce !== a.nonce) {
+          throw new Error("The node quoted this venue order for a different account, slot or nonce.");
+        }
+        check?.(q);
+        const cash = BigInt(q.lamports), asset = BigInt(q.asset), tokens = BigInt(q.amount);
+        if (BigInt(a.lamports) + cash < 0n) throw new Error("Your public account has not enough SOL for this.");
+        if ((a.asset === q.asset ? BigInt(a.tokens) : 0n) + tokens < 0n) {
+          throw new Error("Your public account has not enough of the token for this.");
+        }
+        const rights: [bigint, bigint][] = q.rights
+          .map(r => [BigInt(r.kind), BigInt(r.change)] as [bigint, bigint])
+          .filter(([, d]) => d !== 0n)
+          .sort(([aKind], [bKind]) => (aKind < bKind ? -1 : aKind > bKind ? 1 : 0));
+        const signed = await this.wallet.approve({
+          update: {
+            nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
+            lamports: 0n, fee: FEE, maxFee: FEE,
+            what: { venue: { venue: venueAddress, number, cash, asset, tokens, rights } },
+            until, salt,
+          },
+        }) as { auth: string[]; tx: string; uses?: { nonce: string; digest: string }[]; change: Change | null; until: string };
+        if (signed.change !== null) {
+          const changeSlot = (await node.next()).slot;
+          try {
+            const { seq } = await node.submit({ kind: "change_key", account: words(signed.change.account), next: words(signed.change.next), auth_hex: signed.change.auth, then: null });
+            await this.#until(node, n, BigInt(seq));
+          } catch (e) {
+            if (TAKEN.test(said(e)) || STALE_NONCE.test(said(e))) {
+              if (++retries < 4) {
+                const waitSlot = STALE_NONCE.test(said(e)) ? undefined : changeSlot;
+                const { a: movedAcc, went } = await this.#goesOn(node, waitSlot, async () => {
+                  await wait(1_200);
+                  const b = await failing(this.#mine());
+                  return !("error" in b) && (b.nonce !== a.nonce || b.under !== a.under) ? b : undefined;
+                });
+                if (!went) throw new Error(ELSEWHERE);
+                choice = movedAcc ? 0 : (choice + 1) % 16;
+                continue;
+              }
+              throw e instanceof Unanswered ? e : new Error(ELSEWHERE);
+            }
+            if (full(e) && ++retries < 4) { await this.#after(node, changeSlot); continue; }
+            throw e;
+          }
+          choice = 0;
+          retries = 0;
+          if (!signed.auth.length) {
+            if (++rotations < 4) continue;
+            throw new Error("Could not sign the venue order after rotating the account key.");
+          }
+        }
+        const signedDigest = signed.uses?.at(-1)?.digest;
+        if (signed.tx !== q.tx || signedDigest !== q.message_hex) {
+          throw new Error("Wallet digest did not match the quoted venue order. Refresh and try again.");
+        }
+        const act = { act: "venue_order", order, signature_hex: signed.auth[0] };
+        for (let sends = 1; ; sends++) {
+          const slot = await this.#due(node);
+          try {
+            await node.market(act);
+            break;
+          } catch (e) {
+            if (e instanceof Unanswered) {
+              throw new Unconfirmed(`This venue order may still fill up to slot ${signed.until} — wait until after slot ${signed.until} before retrying.`);
+            }
+            if (full(e) && sends < 4) { await this.#after(node, slot); continue; }
+            const next = await failing(node.next()), late = /signature|Refused/.test(said(e));
+            if (late && sends < 3 && "slot" in next && BigInt(next.slot) <= BigInt(signed.until)) {
+              await wait(1_200);
+              const cur = await this.#mine();
+              if (signed.change === null && cur.nonce !== a.nonce) throw e;
+              continue;
+            }
+            throw e;
+          }
+        }
+        const { seq } = await this.#at(node, n, before.slot);
+        return { seq, moved: q.lamports, detail: "" };
+      }
+    });
+  }
+
+  /** Fund a cross-market `PolytopeMargin` collar escrow (`PolytopeCoverRecord`) on non-proof networks. Disabled on proof networks because `PolytopeEscrow` accounts never receive `L1Proof`. */
+  polytopeCover(
+    portfolio: {
+      markets: readonly string[];
+      coef: readonly (readonly bigint[])[];
+      prompt: boolean;
+      salt: string;
+      destinations?: { claimant: { account: string } | { note: string }; refund: { account: string } | { note: string } };
+    },
+    quote: {
+      posted: string;
+      separableCollateral: string;
+      savings: string;
+      certHex: string;
+      positionHex: string;
+      bandsSets: string | null;
+      bands4Proven: boolean;
+      bandsProofHex: string | null;
+    },
+  ): Promise<Entry> {
+    return this.#do("Funded polytope margin cover", async () => {
+      const { node, n, me, here } = await this.#pinned(), before = await node.state(), m = await this.#markets(node);
+      // Locking a new collar funds a legacy PolytopeEscrow key (solana-squared.vk.polytope-escrow/v1)
+      // that never receives L1Proof. Refuse unconditionally on every proof-enforcing Ledger, even with
+      // zero polytopeMargin rows or an l1_proof row belonging to another escrow.
+      this.#requireProofVenue("polytopeMargin", "unproved");
+      if (!portfolio.markets.length || portfolio.markets.length !== portfolio.coef.length) {
+        throw new Error("Choose two to eight claim markets for a polytope cover.");
+      }
+      for (const addr of portfolio.markets) {
+        const cm = m.claims.find(c => c.of.address === addr);
+        if (!cm) throw new Error("One of the selected claim markets is unavailable.");
+        this.#requireProofVenue("claims", venueMode(cm.proofMode, m.venueProofs, cm.of.address, "claims"));
+      }
+      const refund = portfolio.destinations?.refund;
+      if (refund && (!("account" in refund) || refund.account.toLowerCase() !== me.toLowerCase())) {
+        throw new Error("The refund destination must be your public account.");
+      }
+      const posted = BigInt(quote.posted), separable = BigInt(quote.separableCollateral);
+      const bandsSets = quote.bandsSets === null ? null : BigInt(quote.bandsSets);
+      const total = posted + FEE;
+      const a0 = await this.#mine();
+      if (BigInt(a0.lamports) < total) throw new Error("Your public account has not enough SOL for this collateral and fee.");
+      const escrow = polytopeEscrow({
+        owner: here,
+        markets: portfolio.markets,
+        posted,
+        separableCollateral: separable,
+        bandsSets,
+        certHex: quote.certHex,
+        positionHex: quote.positionHex,
+      });
+      const receiver = (r: { account: string } | { note: string }) =>
+        "account" in r ? { account: { signer_pubkey_hex: r.account.toLowerCase() } } : { note: { payment_address_hex: r.note.toLowerCase() } };
+      const destinations = portfolio.destinations
+        ? { claimant: receiver(portfolio.destinations.claimant), refund: receiver(portfolio.destinations.refund) }
+        : { claimant: { account: { signer_pubkey_hex: me } }, refund: { account: { signer_pubkey_hex: me } } };
+      const got = await this.#venue<PolytopeCover>(node, async () => {
+        const a = await this.#mine(), { slot } = await node.next();
+        const signed = await this.wallet.approve({
+          leg: {
+            ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18),
+            nonce: a.nonce, slot, state: { same: a.commitment },
+            deltas: [{ asset: "0", delta: -total }],
+            tx: { step: { salt: portfolio.salt, exits: [], keys: [here, escrow.address] } },
+          },
+        });
+        return {
+          act: "claims",
+          of: {
+            do: "polytope_cover",
+            markets: portfolio.markets.map(words),
+            coef: portfolio.coef.map(row => row.map(v => new U64(v))),
+            prompt: portfolio.prompt,
+            posted: new U64(posted),
+            cert_hex: quote.certHex.toLowerCase(),
+            bands_proof_hex: quote.bandsProofHex === null ? null : quote.bandsProofHex.toLowerCase(),
+            bands_sets: bandsSets === null ? null : new U64(bandsSets),
+            destinations,
+            salt: words(portfolio.salt),
+            payer: { account: { signer_pubkey_hex: me, signature_hex: String(signed.signature) } },
+            fee: new U64(FEE),
+          },
+        };
+      }, async () => (await this.#mine()).nonce);
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-total), detail: `Escrow ${got.escrow.slice(0, 12)}… locked ${quote.posted} lamports (saved ${quote.savings} lamports).` };
+    });
+  }
+
+  /** Settle a matured `PolytopeCoverRecord` escrow — verifying every fresh quote amount against `preview` and bounding credits by `posted + extraLamportsReturned`. */
+  polytopeSettle(escrowHex: string, preview: PolytopeSettlePreview, only?: "claim" | "refund" | undefined): Promise<Entry> {
+    return this.#do(only ? `Settled polytope ${only} share` : "Settled polytope cover", async () => {
+      const { node, n, me, here } = await this.#pinned(), before = await node.state(), m = await this.#markets(node);
+      const cover = m.polytopeCovers?.find(c => c.escrow === escrowHex);
+      if (!cover) throw new Error("No such polytope escrow on this network.");
+      this.#requireProofVenue("polytopeMargin", venueMode(cover.proofMode, m.venueProofs, cover.escrow, "polytopeMargin"));
+      if (cover.settled) throw new Error("This polytope escrow is already settled.");
+      if (cover.needsOpening || !cover.positionHex) throw new Error("This legacy escrow requires its original position opening to settle.");
+      const escrow = polytopeEscrow({
+        owner: cover.owner,
+        markets: cover.markets,
+        posted: BigInt(cover.posted),
+        separableCollateral: BigInt(cover.separableCollateral),
+        bandsSets: cover.bandsSets === null ? null : BigInt(cover.bandsSets),
+        certDigest: cover.certDigest,
+        positionHex: cover.positionHex,
+      });
+      if (escrow.address !== cover.escrow) throw new Error("Escrow preimage does not match the reported escrow address.");
+      const a = await this.#mine();
+      type SettleQuote = {
+        escrow: string; slot: string; txHex: string; liabilityOwed: string; excessCollateralRefund: string;
+        extraLamportsReturned: string; notes: string[]; closes?: boolean;
+        accounts: { address: string; lamports: string; nonce: string; messageHex: string }[];
+      };
+      const q = await node.marketQuote<SettleQuote>({
+        venue: "polytope_settle", escrow_hex: escrowHex, ...(only ? { only } : {}),
+      });
+      if (q.escrow !== escrowHex) throw new Error("The node quoted a different polytope escrow.");
+      if (q.notes.length > 0) throw new Error("Shielded note credits in polytope settlement require the settlement client.");
+      const liability = BigInt(q.liabilityOwed), refund = BigInt(q.excessCollateralRefund), extra = BigInt(q.extraLamportsReturned);
+      if (liability !== BigInt(preview.liabilityOwed) || refund !== BigInt(preview.excessCollateralRefund) || extra !== BigInt(preview.extraLamportsReturned)) {
+        throw new Error("Settlement amounts changed since preview. Preview settlement again.");
+      }
+      if (q.accounts.length !== preview.accounts.length || q.accounts.some((acc, i) =>
+        acc.address !== preview.accounts[i]!.address || BigInt(acc.lamports) !== BigInt(preview.accounts[i]!.lamports))) {
+        throw new Error("Settlement credits changed since preview. Preview settlement again.");
+      }
+      const ceiling = BigInt(cover.posted) + extra;
+      const totalCredits = q.accounts.reduce((sum, acc) => sum + BigInt(acc.lamports), 0n);
+      if (totalCredits > ceiling || liability + refund > ceiling) {
+        throw new Error("Settlement credits exceed the escrow's posted collateral plus extra returned.");
+      }
+      if (q.accounts.some(acc => acc.address !== here)) {
+        throw new Error(only ? "This share belongs to another account." : "Two distinct accounts are credited; settle your own share unilaterally.");
+      }
+      const closes = q.closes !== undefined ? q.closes : !(only && !cover.paidAlone);
+      const planSalt = !closes && only
+        ? polytopeHalfCommitment(escrow.commitment, liability, refund, only)
+        : polytopeClosedCommitment(escrow.commitment, liability, refund, extra);
+      const planKeys = [cover.escrow, ...cover.markets, ...q.accounts.map(acc => acc.address)];
+      const receipts: { signer_pubkey_hex: string; signature_hex: string }[] = [];
+      let received = 0n;
+      for (const acc of q.accounts) {
+        const credit = BigInt(acc.lamports);
+        received += credit;
+        const signed = await this.wallet.approve({
+          leg: {
+            ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18),
+            nonce: acc.nonce, slot: q.slot, state: { same: a.commitment },
+            deltas: [{ asset: "0", delta: credit }],
+            tx: { step: { salt: planSalt, exits: [], keys: planKeys } },
+          },
+        });
+        if (signed.signedDigest !== acc.messageHex) {
+          throw new Error("Settlement slot or receipt digest changed. Preview settlement again.");
+        }
+        receipts.push({ signer_pubkey_hex: me, signature_hex: String(signed.signature) });
+      }
+      await node.market<PolytopeCover>({
+        act: "claims",
+        of: { do: "polytope_settle", escrow_hex: escrowHex, receipts, ...(only ? { only } : {}) },
+      });
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(received), detail: `Received ${received} lamports${only ? ` (${only} share)` : ""}.` };
     });
   }
 

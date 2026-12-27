@@ -5,12 +5,14 @@ import { Dealer } from "./market_instruments";
 import type { Chain } from "../chain";
 import { TOKEN, TOKEN_PLACES, base58, count, decimal, said, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
+import { MarketClient } from "../lib/node";
+import { unprovedNotice } from "../lib/settlement";
 import { quoteCombinatorialHallLocal } from "../quoting";
 import type { Session } from "../session";
 import type { ClaimsToOpen } from "../../wallet-ext/src/ledger";
 import type { Claim } from "../../wallet-ext/src/wallet";
 import { type ClaimMarket, type ClaimOrder, type ClaimWatch, type ClaimsEnded, type Markets, U64 } from "../../wallet-ext/src/node";
-import { Choice, Facts, Field, Go, Panel, Rows, bad, doing, good } from "../ui";
+import { Bar, Choice, Facts, Field, Go, Panel, Rows, TheoremChip, bad, doing, good } from "../ui";
 
 const number = (m: ClaimMarket, n: string | bigint) => m.reads === "rule" ? count(BigInt(n)) : m.reads === "tokens_for_sol" ? `${token(n)} for one SOL` : `${sol(n)} for one ${TOKEN}`;
 /** What kind of market it is, in a sentence. */
@@ -55,7 +57,7 @@ export function ClaimsView(p: { closed: boolean; refresh: () => void; chain: Cha
     {m => <Show when={!p.at || leg() !== undefined} fallback={
       <p class="empty">This leg is unavailable. <a href={"#/markets/claims/" + base58(m().of.address)}>View all legs</a></p>
     }>
-      <Show when={"curve" in m().of.shape && !p.closed}>
+      <Show when={"curve" in m().of.shape || !!m().dealer}>
         <Dealer desk={{ chain: p.chain, session: p.session, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
       </Show>
       <One closed={p.closed} chain={p.chain} session={p.session} of={m()} ready={p.ready} slot={BigInt(p.of.slot)} leg={leg()} />
@@ -157,7 +159,7 @@ function One(p: { closed: boolean; chain: Chain; session: Session; of: ClaimMark
   const most = (l: readonly bigint[]) => l.reduce((a, b) => b > a ? b : a, 0n), sum = (l: readonly bigint[]) => l.reduce((a, b) => a + b, 0n);
   // A whole set comes of one note of each leg.
   const whole = () => legs().reduce<bigint | undefined>((a, l) => { const n = most(l.notes); return a === undefined || n < a ? n : a; }, undefined) ?? 0n;
-  const [table, { refetch: retryPayouts }] = createResource(() => ({ address: address(), at: points(m()) }), q => p.chain.node().marketQuote<{ pays: string[][] }>({ venue: "claims", address: q.address, at: q.at.map(Number) }).then(r => ({ at: q.at, pays: r.pays })).catch(e => ({ error: (e as Error).message })));
+  const [table, { refetch: retryPayouts }] = createResource(() => ({ address: address(), at: points(m()) }), q => p.chain.node().marketQuote<{ pays: string[][] }>({ venue: "claims", address: q.address, at: q.at.map(x => new U64(x)) }).then(r => ({ at: q.at, pays: r.pays })).catch(e => ({ error: (e as Error).message })));
 
   const [sets, setSets] = createSignal("1"), [from, setFrom] = createSignal<"open" | "note">("open");
   const many = () => { const n = units(sets(), 0); return n && n < 1_000_000n ? n : undefined; };
@@ -218,7 +220,7 @@ function One(p: { closed: boolean; chain: Chain; session: Session; of: ClaimMark
       </Panel>
     </div>
     <div class="stack">
-      <Show when={!p.closed && m().of.hall && m().hall}><Trade leg={p.leg} chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
+      <Show when={m().of.hall && m().hall}><Trade closed={p.closed} slot={p.slot} leg={p.leg} chain={p.chain} session={p.session} of={m()} ready={p.ready} over={over()} done={() => void refetch()} /></Show>
       <Show when={!p.closed && !over()}><Panel title="Make sets" note="Each set gives you one claim on every leg. Return a complete set for its original price, even after settlement.">
         <div class="form">
           <Field name="Number of sets" value={sets()} set={setSets} numeric />
@@ -245,15 +247,20 @@ function One(p: { closed: boolean; chain: Chain; session: Session; of: ClaimMark
 
 /** `partition_hall::MOST_SETS`. */
 const MOST_SETS = 1n << 20n;
-/** Orders for the legs, and for legs that are next to each other, at one price a leg. */
-function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolean; over: boolean; leg: number | undefined; done: () => void }) {
+/** Orders for the legs, and for legs that are next to each other, at one price a leg (PartitionHall Walrasian clearing). */
+function Trade(p: { closed: boolean; slot: bigint; chain: Chain; session: Session; of: ClaimMarket; ready: boolean; over: boolean; leg: number | undefined; done: () => void }) {
   const terms = () => p.of.of.hall!, hall = () => p.of.hall!, legs = () => p.of.of.legs, me = () => p.session.me()?.publicKey, level = () => BigInt(terms().level);
+  const setQ = () => BigInt(p.of.of.q);
   const named = ([a, b]: readonly [number, number]) => legs().slice(a, b + 1).join(" + ");
   // All legs together are a set, which anybody makes and gives back at its price.
   const runs = () => legs().flatMap((_, a) => legs().slice(a).map((_, i) => [a, a + i] as const)).filter(([a, b]) => b - a + 1 < legs().length).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal(p.leg === undefined ? "0-0" : `${p.leg}-${p.leg}`), [lots, setLots] = createSignal("1"), [limit, setLimit] = createSignal("50"), [note, setNote] = createSignal(false);
   const basket = () => { const [a, b] = what().split("-").map(Number); return [a!, b!] as [number, number]; }, noted = () => note() && !sell();
   const many = () => { const x = units(lots(), 0); return x && x <= BigInt(hall().most) ? x : undefined; }, at = () => { const x = units(limit(), 0); return x && x < BigInt(terms().levels) ? x : undefined; };
+  const slotsLeft = () => {
+    const closes = BigInt(hall().closes);
+    return closes > p.slot ? closes - p.slot : 0n;
+  };
   const localClaimQuote = createMemo(() => {
     const n = many(), l = at();
     if (!n || !l || p.over) return undefined;
@@ -270,10 +277,39 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
     const res = quoteCombinatorialHallLocal(
       legs().length,
       [{ sell: sell(), basket: basket(), limitLamports: l * level(), lots: n, isCandidate: true }, ...resting],
-      { setPriceLamports: BigInt(p.of.of.q) * lotSize, maxSets: MOST_SETS, preSets: MOST_SETS },
+      { setPriceLamports: setQ() * lotSize, maxSets: MOST_SETS, preSets: MOST_SETS },
     );
     recordQuoteMs(res.quoteMs);
     return res;
+  });
+  const [nodeQuote, setNodeQuote] = createSignal<{ key: string; prices: string[]; filled: string; orders: number }>();
+  const quoteKey = () => JSON.stringify([p.chain.url(), p.of.of.address, hall().batch, hall().waiting.length, sell(), what(), lots(), limit()]);
+  const checkNodeQuote = doing(async () => {
+    const n = many(), l = at(), key = quoteKey();
+    if (!n || !l) throw new Error("Enter a valid quantity and limit first.");
+    const res = await new MarketClient(p.chain.node()).claimHall(p.of.of.address, basket(), sell(), l, n);
+    if (quoteKey() === key) setNodeQuote({ key, ...res });
+    return `Node quote: ${count(BigInt(res.filled))} of ${count(n)} filled across ${some(res.orders, "order")}.`;
+  });
+  const pricePrefix = createMemo(() => {
+    const prefix = [0n];
+    for (const price of localClaimQuote()?.pricesLamports ?? []) prefix.push(prefix[prefix.length - 1]! + price);
+    return prefix;
+  });
+  const slicePrice = ([a, b]: readonly [number, number]) => {
+    const prefix = pricePrefix();
+    return b + 1 < prefix.length ? prefix[b + 1]! - prefix[a]! : undefined;
+  };
+  const pctOfSet = (lamports: bigint) => {
+    const q = setQ();
+    return q > 0n ? decimal(lamports * 10000n / q, 2) + "%" : "–";
+  };
+  const displayPrices = createMemo(() => {
+    const local = localClaimQuote()?.pricesLamports;
+    if (local?.length === legs().length) return { label: "Estimated clearing", prices: local };
+    const last = hall().last?.prices;
+    if (last?.length === legs().length) return { label: "Last cleared", prices: last.map(BigInt) };
+    return undefined;
   });
   const place = doing(async () => {
     const n = many(), l = at();
@@ -290,11 +326,27 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
     if (!at()) return `Enter a whole percentage from 1 to ${terms().levels - 1}.`;
     if (!got) return "Quote unavailable.";
     return got.candidateFilledLots === 0n ? "No fill at this limit with the current orders."
-      : <>Estimated fill <b>{count(got.candidateFilledLots)} of {count(many()!)}</b> at <b>{sol(got.candidateBundlePriceLamports)}</b> each</>;
+      : <>Estimated fill <b>{count(got.candidateFilledLots)} of {count(many()!)}</b> at <b>{sol(got.candidateBundlePriceLamports)}</b> each ({pctOfSet(got.candidateBundlePriceLamports)})</>;
   };
-  return <Panel title={p.over ? "Final orders" : "Trade claims"} side={<Show when={!p.over}><small>Batch {hall().batch} closes at slot {hall().closes}</small></Show>}
-    note={p.over ? "Trading has closed." : `One price per leg clears the batch. The prices add up to ${sol(p.of.of.q)} per set.`}>
-    <Show when={!p.over}>
+  return <Panel class="market-desk hall-desk" title={p.over ? "PartitionHall — final orders" : "PartitionHall — combinatorial trading"}
+    side={<Show when={!p.over}><small>Batch {hall().batch} · {slotsLeft() === 0n ? "resolving next batch" : `${some(Number(slotsLeft()), "slot")} to close (slot ${hall().closes})`}</small></Show>}
+    note={p.over ? "Trading has closed." : `Walrasian batch clearing: one price per outcome leg across all interval bundles, summing to ${sol(setQ())} per complete set.`}>
+    <Show when={displayPrices()}>{dp =>
+      <div class="prob-strip" aria-label={dp().label + " outcome prices"}>
+        <div class="desk-line"><strong>{dp().label} prices</strong><span>Sum {sol(dp().prices.reduce((a, b) => a + b, 0n))}</span></div>
+        <For each={legs()}>{(name, i) => {
+          const price = () => dp().prices[i()] ?? 0n;
+          const share = () => setQ() > 0n ? Number(price() * 1000n / setQ()) / 1000 : 0;
+          return <div class="prob-row">
+            <span>{name}</span>
+            <Bar of={Math.max(0, Math.min(1, share()))} />
+            <span class="n">{sol(price())} ({pctOfSet(price())})</span>
+          </div>;
+        }}</For>
+      </div>
+    }</Show>
+    <Show when={p.closed && !p.over}><p class="fine" role="status">{unprovedNotice("trading in this PartitionHall")}</p></Show>
+    <Show when={!p.over && !p.closed}>
       <div class="form" onInput={place.clear}>
         <Choice name="Side" of={[["buy", "Buy"], ["sell", "Sell"]]} value={sell() ? "sell" : "buy"} set={v => setSell(v === "sell")} />
         <Show when={p.leg === undefined} fallback={<p>Leg <strong>{named(basket())}</strong></p>}>
@@ -310,6 +362,45 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
         <div class="pair"><Field name="Quantity" value={lots()} set={setLots} numeric /><Field name={sell() ? "Minimum price each" : "Maximum price each"} unit="% of set" value={limit()} set={setLimit} numeric /></div>
         <Show when={!sell()}><Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={note() ? "note" : "open"} set={v => setNote(v === "note")} /></Show>
         <p class="quote" role="status">{say()}</p>
+        <Go of={checkNodeQuote} name="Verify quote with node" disabled={!many() || !at() || p.chain.link().is !== "up"} quiet />
+        <Show when={nodeQuote()?.key === quoteKey() && nodeQuote()}>{nq =>
+          <Facts of={[
+            ["Node estimated fill", `${count(BigInt(nq().filled))} of ${count(many() ?? 0n)}`],
+            ["Orders in batch", String(nq().orders)],
+            ["Node clearing prices", nq().prices.map((x, i) => `${legs()[i]}: ${sol(x)}`).join(" · ")],
+          ]} />
+        }</Show>
+        <Show when={localClaimQuote()}>{q => <>
+          <details class="chapter">
+            <summary>Compare combinatorial slices</summary>
+            <p class="fine">Select any interval slice to update your order.</p>
+            <div class="scroll">
+              <table>
+                <thead><tr><th>Outcome slice</th><th class="n">Price</th><th class="n">% of set</th></tr></thead>
+                <tbody><For each={runs()}>{r => {
+                  const pr = () => slicePrice(r);
+                  return <tr>
+                    <td><button type="button" aria-pressed={what() === r.join("-")} onClick={() => setWhat(r.join("-"))}>{named(r)}</button></td>
+                    <td class="n">{pr() !== undefined ? sol(pr()!) : "–"}</td>
+                    <td class="n">{pr() !== undefined ? pctOfSet(pr()!) : "–"}</td>
+                  </tr>;
+                }}</For></tbody>
+              </table>
+            </div>
+          </details>
+          <details>
+            <summary>Walrasian duality check</summary>
+            <Facts of={[
+              ["Primal surplus", sol(q().primalSurplusLamports)],
+              ["Dual upper bound", sol(q().dualUpperBoundLamports)],
+              ["KKT gap", sol(q().kktGapLamports)],
+            ]} />
+            <div class="theorem-chips">
+              <TheoremChip name="walrasian_certificate_sound" path="panzk/lean/PanZk/Bushel/UnimodularClearing.lean" />
+              <TheoremChip name="interval_complete_set_tu" path="panzk/lean/PanZk/Bushel/UnimodularClearing.lean" />
+            </div>
+          </details>
+        </>}</Show>
         <Show when={many() && at()}><p class="fine">
           {sell() ? <>Minimum <b>{sol(at()! * level())}</b> per fill. Collect unsold claims after clearing.</>
             : <>Maximum <b>{sol(many()! * at()! * level())}</b> plus a 0.000005 SOL fee. Collect unused funds after clearing.</>}
@@ -319,10 +410,26 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
         <Show when={p.ready || (noted() && me())} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={place} name="Place the order" disabled={!many() || !at()} busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Show>
-    <Show when={hall().waiting.length}><h3>Waiting</h3><ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul></Show>
-    <Show when={mine().length}><h3>Yours to take out</h3><ul class="log"><Rows each={mine()} by={d => d.deposit}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</Rows></ul></Show>
-    <Show when={hall().last}>{r => <><h3>Last clearing in <a href={"#/network/batch/" + r().seq}>batch {r().seq}</a></h3>
-      <p class="fine">{r().sets === "0" ? "No new sets in this batch." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} went back to the market.` : `${some(Number(r().sets), "set")} made for it.`}</p></>}</Show>
+    <Show when={hall().waiting.length}>
+      <h3>Waiting orders ({count(hall().waiting.length)})</h3>
+      <ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul>
+    </Show>
+    <Show when={!p.closed && mine().length}>
+      <h3>Matched claims to collect</h3>
+      <ul class="log"><Rows each={mine()} by={d => d.deposit}>{d => <Ended session={p.session} of={p.of} end={d} done={p.done} />}</Rows></ul>
+    </Show>
+    <Show when={hall().last}>{r => <>
+      <h3>Last Walrasian clearing in <a href={"#/network/batch/" + r().seq}>batch {r().seq}</a></h3>
+      <p class="fine">{some(r().orders, "order")} cleared in hall batch {r().batch}. {r().sets === "0" ? "No new sets minted or merged." : r().sets.startsWith("-") ? `${some(-Number(r().sets), "set")} merged back into collateral.` : `${some(Number(r().sets), "set")} minted by the set facility.`}</p>
+      <div class="scroll"><table class="stacks">
+        <thead><tr><th>Outcome</th><th class="n">Cleared price</th><th class="n">% of set</th></tr></thead>
+        <tbody><For each={legs()}>{(name, i) => <tr>
+          <td data-name="Outcome">{name}</td>
+          <td data-name="Cleared price" class="n">{r().prices[i()] !== undefined ? sol(r().prices[i()]!) : "–"}</td>
+          <td data-name="% of set" class="n">{r().prices[i()] !== undefined ? pctOfSet(BigInt(r().prices[i()]!)) : "–"}</td>
+        </tr>}</For></tbody>
+      </table></div>
+    </>}</Show>
   </Panel>;
 }
 

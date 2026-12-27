@@ -101,6 +101,14 @@ function State(p: { chain: Chain; of: Thing }) {
       <Show when={t.of.backed}><DepthBar label="Open lots" value={BigInt(t.of.baseLots)} limit={BigInt(t.of.totalLots)}
         reading={t.of.baseLots + " of " + count(t.of.totalLots)} /></Show>
     </>;
+    case "autopoietic-venue": return <Readings of={[
+      ["Base / quote assets", `${t.of.base} / ${t.of.quote}`],
+      ["Units per lot", count(BigInt(t.of.lotSize))],
+      ["Total LP shares", count(BigInt(t.of.totalShares))],
+      ["Locked $DREGG", decimal(BigInt(t.of.lockedDregg), 6) + " $DREGG"],
+      ["Locked reward asset", count(BigInt(t.of.lockedReward))],
+      ["Last gauge slot", count(BigInt(t.of.lastSlot))],
+    ]} />;
     case "scoring-dealer": return <Readings of={[["Market", <Who of={t.market} />], ["Cash", sol(t.of.cash)], ["Subsidy", sol(t.of.subsidy)],
       ["Liquidity parameter", t.of.b], ["Trades", t.of.trades], ["Fees collected", sol(t.of.feesCollected)]]} />;
     case "polytope-margin": return <>
@@ -213,6 +221,7 @@ function price(t: Thing) {
   }
   if (t.kind === "clmm") return sol(priceOf(t.of.sqrtPrice)) + " / " + TOKEN;
   if (t.kind === "dark-ladder" && t.of.backed && t.of.totalLots) return sol(t.of.boundaryPrice) + " / lot at boundary";
+  if (t.kind === "autopoietic-venue") return count(BigInt(t.of.totalShares)) + " shares";
   if (t.kind === "claims") return sol(t.of.of.q) + " / set";
   if (t.kind === "book") {
     const asks = t.of.slots.filter(s => s.ask && s.maker && BigInt(s.qty)).map(s => BigInt(s.price));

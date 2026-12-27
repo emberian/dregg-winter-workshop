@@ -77,7 +77,14 @@ export function Markets(p: {
     }
     return false;
   };
-  const tools = (a: All) => kind !== "new" && (!chain.runs().proved || [a.darkLadder, ...a.claims.map(c => c.dealer), ...a.polytopeCovers ?? [], ...a.autopoieticVenues ?? []].some(v => v?.proofMode === "l1_proof"));
+  const tools = (a: All) => kind !== "new" && (
+    !chain.runs().proved
+    || !!a.darkLadder
+    || (a.autopoieticVenues?.length ?? 0) > 0
+    || (a.polytopeCovers?.length ?? 0) > 0
+    || a.claims.some(c => !!c.dealer)
+    || a.claims.filter(c => !c.outcome).length >= 2
+  );
   const ready = () => { const a = good(session.view()?.account); return a?.mine && !a.plain ? a : undefined; };
   const wallet = () => session.me()?.address;
   // A wallet that is set to another network has an address here and no ledger, which throws before there is a promise to catch.
@@ -112,7 +119,7 @@ export function Markets(p: {
           </Show>
           <WayOut session={session} into="trade" />
         </section></Show>
-        <Show when={closed(x())}><p class="notice" role="status">This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></p></Show>
+        <Show when={closed(x())}><p class="notice" role="status">Not yet proved on this network — L1 batch proofs don’t cover this market yet. You can inspect it, but you can’t submit trades here. <a href="#/markets/notes">Trade where you can</a></p></Show>
         <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
