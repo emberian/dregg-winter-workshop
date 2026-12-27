@@ -39,8 +39,8 @@ premise never established	PanZk.Bushel.PrivLeg.Opens	run: the private leg's open
 premise never established	PanZk.Bushel.PrivLeg.OpensBonded	run: the leg opens and the witness cohort is the consumed state's
 premise never established	PanZk.Bushel.RefinementContract.IntegrityCarriers	trust [PROOF-EXTRACTION]: each accepted message of a deployment extracts or forfeits at the state before it. For the reference court, `court_carriers` proves this and `court_conserves_or_forfeits` applies it to a checked challenge docket
 premise never established	PanZk.Bushel.RefinementContract.NoiseGrade.fits	size: ciphertext noise within the scheme's budget
-premise never established	PanZk.Bushel.SolanaSquaredBridge.ClassFloor	trust [DEPLOYMENT]: what the floor's .zolean statement says of the class
-premise never established	PanZk.Bushel.SolanaSquaredBridge.Proves	trust [COMPLETENESS]: completeness of the native verifier
+premise never established	PanZk.Bushel.SolanaSquaredBridge.ClassFloor	trust [DEPLOYMENT]: The pinned floor describes the deployed class. For a capped treasury, `Treasury.classFloor_of_l1` uses the receiver’s floor and circuit tables and the checked .zolean admission to prove the class interpretation.
+premise never established	PanZk.Bushel.SolanaSquaredBridge.Proves	trust [COMPLETENESS]: The deployed prover can finish a check for every permitted exit. `Treasury.ticket_of_exit` constructs the split circuit wires. `split_proves` establishes completeness for the proof-only key modeled by `withTickets`.
 premise never established	PanZk.Bushel.SolanaSquaredInterop.Broken	run
 premise never established	PanZk.Bushel.SolanaSquaredInterop.Hosted	trust [PROOF-EXTRACTION]: soundness of a leg proof at the class key when the session is private. With the session in hand, `hosted_replay` proves Hosted for a backend that checks the proof and replays the journal at that key
 premise never established	PanZk.Bushel.SolanaSquaredInterop.houseInv	run
@@ -86,7 +86,7 @@ premise never established	PanZk.Native.Projection.ordered	run: decidable orderin
 premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleProofOfWork_RbrTerms	trust [PROXIMITY-BOUNDS]: WHIR round-by-round error bound with grinding, imported from the paper
 premise never established	PanZk.Passkey.JointWhirP256.StaggeredTripleQromEnvelope	trust [FIAT-SHAMIR]: the [CDHZ25] QROM envelope from RBR error, imported from the paper
 premise never established	PanZk.Pool.NoteLedger.Act.Even	run: per-asset conservation of the act, checked
-premise never established	PanZk.Pool.Pool5Consolidate.ActiveInPool	trust [HASH-COLLISION]: rules out the empty-leaf and located-collision cases ActiveResolved leaves
+premise never established	PanZk.Pool.Pool5Consolidate.ActiveInPool	trust [HASH-COLLISION]: For unconditional occupancy, exclude an empty commitment at a vacant slot and collisions on the input path. At a stored slot `activeInPool_or_pathsCollide` leaves only the path collision. Both `_of_stored` results report it explicitly.
 premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.QuarterEquations	run: Keccak six-round transitions of the table, checked by the circuit
 premise never established	PanZk.Pool.Pool5JoinSplitEvm.Ports.SixRoundPair	run: two six-round Keccak transitions on 25 lanes, checked
 premise never established	PanZk.Pool.RoutedNullifiersSlab.BlockOpened	run
@@ -223,10 +223,10 @@ premise never established	PanZk.Zkvm.HiddenHonestTable.HonestShape	run: the geom
 premise never established	PanZk.Zkvm.HiddenHonestTable.PtrsFit	size: every pointer of a real row below 2^w
 premise never established	PanZk.Zkvm.HiddenPlacement.PtrPlaced	run: each pointer word names the trace's pointer
 premise never established	PanZk.Zkvm.HiddenRows.WordRuns	run: one clear check per AND row
-premise never established	PanZk.Zkvm.InferenceGateComplete.FallbackProves	trust [COMPLETENESS]: completeness of the backend for the fallback circuit
-premise never established	PanZk.Zkvm.InferenceGateComplete.GateProofs	trust [PROOF-EXTRACTION]: soundness of the backend for the gate key's three circuits, at the proofs an action shows
+premise never established	PanZk.Zkvm.InferenceGateComplete.FallbackProves	trust [COMPLETENESS]: The succinct backend can prove a fallback given its witness. `InferenceGateWitness.fallback` proves completeness when the verifier reads the trace itself. `admits_fallback` constructs an accepted late withdrawal.
+premise never established	PanZk.Zkvm.InferenceGateComplete.GateProofs	trust [PROOF-EXTRACTION]: The proofs shown under the gate key yield satisfying traces on the leg’s public inputs. `InferenceGateWitness.checked_shown` proves this for the backend that checks the deltas, widths and rows of each selected circuit.
 premise never established	PanZk.Zkvm.InferenceGateVault.Opens	run: what the leg's receiver opens: salt, exits and gate, all queried
-premise never established	PanZk.Zkvm.InferenceGateVault.Shown	trust [PROOF-EXTRACTION]: the model evaluated as the claim says, from the shown receipt
+premise never established	PanZk.Zkvm.InferenceGateVault.Shown	trust [PROOF-EXTRACTION]: A succinct receipt supplies a valid evaluation for the claimed model, policy and input. `InferenceGateWitness.received` checks these fields against the pending withdrawal and derives the verdict from the screen trace.
 premise never established	PanZk.Zkvm.InferenceGateVault.VaultMove	run: what an accepted leg is: commitments, moves and payments
 premise never established	PanZk.Zkvm.JournalCheckpoint.Native	run: each suffix statement is valid natively
 premise never established	PanZk.Zkvm.JournalInduction.Continuous	run: each statement starts where the history before it finished
@@ -331,7 +331,7 @@ premise never established	PanZk.Zkvm.SolanaSquared.Book.Rest	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RootIn	run: the blocks up to the state root were asked
 premise never established	PanZk.Zkvm.SolanaSquared.Book.RunsHere	run
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Sound	trust [PROOF-EXTRACTION]: the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan)
-premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust [PROOF-EXTRACTION]: the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace
+premise never established	PanZk.Zkvm.SolanaSquared.Book.SpendSeen	trust [PROOF-EXTRACTION]: A finished digest check yields a trace on the requested exit tape with the account’s settled anchors, spent list and hash log. `spendSeen_of_checked_traces` derives the opening for amounts below 2^64. `payment_of_finished_trace` identifies the hash inputs to check if different exits share a digest.
 premise never established	PanZk.Zkvm.SolanaSquared.Book.StateIn	run: the state's tree blocks were asked and mints registered
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Sv3dEntries	run: what the closed book's region has of the batch's entries, for the step after it
 premise never established	PanZk.Zkvm.SolanaSquared.Book.Sv3dOpens	run: the root before is of a header with the count of entries that openM read (sv3d_openM_bwp)
@@ -388,8 +388,7 @@ premise never established	PanZk.Zkvm.WordCompile.IntMul64Row.Bounded	size: the r
 premise never established	Solana.Bank.Observed	run: the output opens the changed marker and deployment
 premise never established	Solana.BankComplete.Sorted	run: keys strictly increasing
 premise never established	Solana.Consensus.Finalized	run: evidence finalizes a bank hash the chain receipt reaches
-premise never established	Solana.Consensus.HonestSigners	trust [SIGNATURE-UNFORGEABILITY, FOREIGN-CONSENSUS]: among the signed votes shown, an honest key names one hash per slot
-premise never established	Solana.Consensus.Regime.Agree	trust [FOREIGN-CONSENSUS]: the regime's safety; signed, tower and alpenglow give it from their honest-stake premises
+premise never established	Solana.Consensus.HonestSigners	trust [SIGNATURE-UNFORGEABILITY, FOREIGN-CONSENSUS]: Among the votes shown, each honest key names one hash per slot. With the signed quorum’s fault bound (less than a third of stake for Tower), `StakeEvidence.agree` gives agreement. `tower_disagreement` applies it to two receipts.
 premise never established	Solana.Consensus.Succession	run: the schedule is Agave's rule over the tracked accounts
 premise never established	Solana.MarketAccount.Apart	run
 premise never established	Solana.MarketAccount.Evidence	run
@@ -404,7 +403,7 @@ premise never established	Solana.SlotChain.SlotStart	run: a leaf's start words a
 premise never established	Solana.SlotReceipt.BatchReceived	trust [PROOF-EXTRACTION]: the shown Ed25519 batch proof's statement on these signatures
 premise never established	Solana.SpanSeamSound.Covers	run: blocks hold every word of each read and written record
 premise never established	Solana.Votor.Canonical	run: the host's deterministic replay admits one successor schedule
-premise never established	Solana.Votor.HonestVotes	trust [SIGNATURE-UNFORGEABILITY, FOREIGN-CONSENSUS]: among the aggregates shown, an honest voter notarizes one block per slot
+premise never established	Solana.Votor.HonestVotes	trust [SIGNATURE-UNFORGEABILITY, FOREIGN-CONSENSUS]: Among the aggregates shown, each honest voter notarizes one block per slot. Alpenglow needs less than a fifth faulty stake in each reached schedule, canonical succession and binding footer openings. `AlpenglowBlock.binding` reduces the last to no truncated SHA-256 collision on the witnesses. The BLS sidecar also uses `EndoG1`, proved by `DsigReal.Bls12381Group.endoG1`.
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.hasFlag_ad	excess
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_one	excess
 proof[unused-hypothesis]	PanZk.Passkey.GlueSound.testBit_of_flagBit_zero	excess

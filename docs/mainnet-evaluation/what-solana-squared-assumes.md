@@ -46,7 +46,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.Crypto.PqSequentialBeacon.Broken` | no collision among the inputs Q hashed (located) |
 | `Dsig.Spine.BinPcsPaths.CollisionAmong` | no same-address collision among the node calls hashed (located) |
 | `PanZk.Bushel.MerkleCollisionIn` | distinct leaves have distinct digests, as do distinct node pairs, among the inputs compared. With the store in hand, `updateFields_of_checked_log` proves the batch result from checked leaf and node records |
-| `PanZk.Pool.Pool5Consolidate.ActiveInPool` | rules out the empty-leaf and located-collision cases ActiveResolved leaves |
+| `PanZk.Pool.Pool5Consolidate.ActiveInPool` | For unconditional occupancy, exclude an empty commitment at a vacant slot and collisions on the input path. At a stored slot `activeInPool_or_pathsCollide` leaves only the path collision. Both `_of_stored` results report it explicitly. |
 | `PanZk.ZkLean.SemVmBook.CollisionAmong` | no distinct blocks in the run and statement share a digest. Given a scoped run, `receiver_of_checked_log` excludes all three hash events by checking a shared record for both lists |
 | `PanZk.Zkvm.SbpfWordSem.CollisionIn` | located collision among the compressed inputs |
 | `PanZk.Zkvm.SemVmRootBound.Broken` | located collision among the blocks Q |
@@ -93,11 +93,11 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Bushel.SolanaSquaredInterop.Hosted` | soundness of a leg proof at the class key when the session is private. With the session in hand, `hosted_replay` proves Hosted for a backend that checks the proof and replays the journal at that key |
 | `PanZk.Bushel.ZkTlsProvenance.Concrete.CircuitExtraction` | knowledge soundness at one shown proof, with an extractor (eaf6c5ea2) |
 | `PanZk.Zkvm.FinancialNonGriefdom.TradingBook.Checked` | that the verifier of an application's proof checked the fill, the cash and the margin of each filled order (TradingBook.Verified, a contract that no venue's verifier is shown to meet); Checked.covered gives the cover from it |
-| `PanZk.Zkvm.InferenceGateComplete.GateProofs` | soundness of the backend for the gate key's three circuits, at the proofs an action shows |
-| `PanZk.Zkvm.InferenceGateVault.Shown` | the model evaluated as the claim says, from the shown receipt |
+| `PanZk.Zkvm.InferenceGateComplete.GateProofs` | The proofs shown under the gate key yield satisfying traces on the leg’s public inputs. `InferenceGateWitness.checked_shown` proves this for the backend that checks the deltas, widths and rows of each selected circuit. |
+| `PanZk.Zkvm.InferenceGateVault.Shown` | A succinct receipt supplies a valid evaluation for the claimed model, policy and input. `InferenceGateWitness.received` checks these fields against the pending withdrawal and derives the verdict from the screen trace. |
 | `PanZk.Zkvm.SolanaSquared.Book.Honest` | shown stuck claims are true; of be.only C via honest_only (cdf96df3b) |
 | `PanZk.Zkvm.SolanaSquared.Book.Sound` | the proof system, for the step book's keys: that a check which finished has a run of the book; sound_of_runs gives Sound where the finished check is of a run (StepRan) |
-| `PanZk.Zkvm.SolanaSquared.Book.SpendSeen` | the proof system and the vault reading of the notes, for a note exit of an amount below 2^64; payment_of_trace gives the opening from a satisfying trace |
+| `PanZk.Zkvm.SolanaSquared.Book.SpendSeen` | A finished digest check yields a trace on the requested exit tape with the account’s settled anchors, spent list and hash log. `spendSeen_of_checked_traces` derives the opening for amounts below 2^64. `payment_of_finished_trace` identifies the hash inputs to check if different exits share a digest. |
 | `RvLift.Arx.PortAccepted` | the prover's acceptance share on these host words exceeds the error share |
 | `Solana.QAx.CertTableSound` | of the shown receipt r, its table's rows and equations; QAxGkr.keccakRows_or_gkr_bound bounds the rows by the Keccak-GKR's error, over coins and given the boundary claims |
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
@@ -146,8 +146,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.ConcreteSecurity.HRS16_Thm1_AvgSearch` | HRS16 Theorem 1 quantum Avg-Search bound, cited; quantum queries not modelled |
 | `Dsig.ConcreteSecurity.TweakableHashReduction` | SPHINCS+/WOTS+C forgery reduction loss, cited (2022/346, 2022/778) |
 | `Dsig.Policy.StatefulGuardrail.TokenScheme.Unforgeable` | the notary's signature on (root, leaves) at the roots shown, and that it signs only its accumulator's roots (the accumulator's half: rootScheme_unforgeable) |
-| `Solana.Consensus.HonestSigners` | among the signed votes shown, an honest key names one hash per slot |
-| `Solana.Votor.HonestVotes` | among the aggregates shown, an honest voter notarizes one block per slot |
+| `Solana.Consensus.HonestSigners` | Among the votes shown, each honest key names one hash per slot. With the signed quorum’s fault bound (less than a third of stake for Tower), `StakeEvidence.agree` gives agreement. `tower_disagreement` applies it to two receipts. |
+| `Solana.Votor.HonestVotes` | Among the aggregates shown, each honest voter notarizes one block per slot. Alpenglow needs less than a fifth faulty stake in each reached schedule, canonical succession and binding footer openings. `AlpenglowBlock.binding` reduces the last to no truncated SHA-256 collision on the witnesses. The BLS sidecar also uses `EndoG1`, proved by `DsigReal.Bls12381Group.endoG1`. |
 
 ### LATTICE-HIDING
 
@@ -273,9 +273,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | Where it enters | What is taken there |
 |---|---|
 | `Dreggference.Finality.History.ParentSound` | a canonical header's parent is canonical, on the walk's headers (consensus) |
-| `Solana.Consensus.HonestSigners` | among the signed votes shown, an honest key names one hash per slot |
-| `Solana.Consensus.Regime.Agree` | the regime's safety; signed, tower and alpenglow give it from their honest-stake premises |
-| `Solana.Votor.HonestVotes` | among the aggregates shown, an honest voter notarizes one block per slot |
+| `Solana.Consensus.HonestSigners` | Among the votes shown, each honest key names one hash per slot. With the signed quorum’s fault bound (less than a third of stake for Tower), `StakeEvidence.agree` gives agreement. `tower_disagreement` applies it to two receipts. |
+| `Solana.Votor.HonestVotes` | Among the aggregates shown, each honest voter notarizes one block per slot. Alpenglow needs less than a fifth faulty stake in each reached schedule, canonical succession and binding footer openings. `AlpenglowBlock.binding` reduces the last to no truncated SHA-256 collision on the witnesses. The BLS sidecar also uses `EndoG1`, proved by `DsigReal.Bls12381Group.endoG1`. |
 
 ## What we measure, test or build with, and have not proved
 
@@ -289,7 +288,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 | Where it enters | What is taken there |
 |---|---|
-| `PanZk.Bushel.SolanaSquaredBridge.ClassFloor` | what the floor's .zolean statement says of the class |
+| `PanZk.Bushel.SolanaSquaredBridge.ClassFloor` | The pinned floor describes the deployed class. For a capped treasury, `Treasury.classFloor_of_l1` uses the receiver’s floor and circuit tables and the checked .zolean admission to prove the class interpretation. |
 | `SolanaLift.Ran.Fair.file` | the program's account holds the emitted file |
 | `SolanaLift.SolanaSquared.Whole.CleanAssumes.emitted` | the deployed program is the one that Lean writes, with the seven instructions of custody |
 | `SolanaLift.SolanaSquared.Whole.CleanAssumes.program_` | the program has an address of its own |
@@ -329,9 +328,9 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 | Where it enters | What is taken there |
 |---|---|
-| `PanZk.Bushel.SolanaSquaredBridge.Proves` | completeness of the native verifier |
+| `PanZk.Bushel.SolanaSquaredBridge.Proves` | The deployed prover can finish a check for every permitted exit. `Treasury.ticket_of_exit` constructs the split circuit wires. `split_proves` establishes completeness for the proof-only key modeled by `withTickets`. |
 | `PanZk.Bushel.WalletAuthority.Signs` | a holder can sign every fitting message for future calls. For `cold_exit_with`, `cold_rotate_with`, `queued_exit_with` and `recovers_with`, signing readiness reduces to the approvals and releases for that path |
-| `PanZk.Zkvm.InferenceGateComplete.FallbackProves` | completeness of the backend for the fallback circuit |
+| `PanZk.Zkvm.InferenceGateComplete.FallbackProves` | The succinct backend can prove a fallback given its witness. `InferenceGateWitness.fallback` proves completeness when the verifier reads the trace itself. `admits_fallback` constructs an accepted late withdrawal. |
 
 ### COMPILED-LEAN
 
