@@ -405,7 +405,7 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 f'test "$(git hash-object -w -t commit --stdin < {prefix}/commit)" = {rev}',
                 f'test "$(git write-tree)" = "$(git rev-parse {rev}^{{tree}})"']
     if gate_only:
-        cmd += [f"trap 'rm -f {prefix}/{{checker,delta,commit,index}}; rmdir {prefix}' EXIT",
+        cmd += [f"trap 'rm -f {prefix}/{{checker,delta,commit,index,run.sh}}; rmdir {prefix}' EXIT",
                 f'git show {rev}:scripts/check-artifacts > {prefix}/checker']
     else:
         (overlay / 'lay.py').write_text(LAY)
@@ -430,15 +430,18 @@ def pool(tmp, parent, rev, jobs, lane, log):
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']
     for f in ('delta', 'commit'):
         (overlay / f).write_bytes((tmp / f).read_bytes())
+    # A landing with hundreds of tests is longer than one argument may be (128 KB).
+    (overlay / 'run.sh').write_text('\n'.join(cmd) + '\n')
+    script = f'bash {prefix}/run.sh'
     argv = ['lb', 'run', '--lane', workspace(lane), '--overlay', str(payload)]
     tests = [name for j in jobs for name in expected(j)]
-    answer = run(argv + (['--quick'] if quick else []) + ['--', '\n'.join(cmd)], 'lb', log, tests)
+    answer = run(argv + (['--quick'] if quick else []) + ['--', script], 'lb', log, tests)
     transcript = log.read_text()
     if quick and any(j.args[0] == 'lake' for j in jobs) and quick_limit(transcript):
         say('lb: Lean exceeded the quick limit, continuing in the ordinary queue')
         log.rename(log.with_suffix('.quick.log'))
         say(f'quick log {log.with_suffix(".quick.log")}')
-        answer = run(argv + ['--', '\n'.join(cmd)], 'lb', log, tests)
+        answer = run(argv + ['--', script], 'lb', log, tests)
         transcript = log.read_text()
     if answer[0] == 0:
         sections = transcript.split('\nchange: run ')[1:]

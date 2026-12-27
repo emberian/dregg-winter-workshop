@@ -561,6 +561,24 @@ class Candidate(unittest.TestCase):
         self.assertEqual([j.args for j in jobs], [('node', '--test', 'unit.test.mjs'), ('node', '--check', 'web/walk.test.mjs')])
         self.assertIn('omit walk.test.mjs (browser, the integrator runs it)', notes)
 
+    def test_a_long_landing_travels_as_a_file(self):
+        tree, _ = self.make({'a.py': ''})
+        for f in ('delta', 'commit'):
+            (self.scratch / f).write_text('')
+        job, sent = Job('lb', ('cargo', 'test', '--', *(f'm::t{i}' for i in range(20000)), '--exact')), []
+
+        def lb(argv, engine, log, tests=(), rows=False):
+            payload = Path(argv[argv.index('--overlay') + 1])
+            sent.append((argv, next(payload.rglob('run.sh')).read_text()))
+            log.write_text('')
+            return 2, 'seen'
+        with patch.object(c, 'run', lb):
+            c.pool(self.scratch, self.base, tree.commit, [job], 'lane', self.scratch / 'log')
+        argv, script = sent[0]
+        self.assertLess(max(map(len, argv)), 1000)
+        self.assertGreater(len(script), 131072)
+        self.assertIn('m::t19999', script)
+
     def test_types_of_a_project_below_its_package(self):
         files = {'web/package.json': '{}', 'web/tsconfig.json': '{}', 'web/ext/tsconfig.json': '{}',
                  'web/a.ts': 'export {}', 'web/ext/b.ts': 'export {}'}
