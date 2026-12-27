@@ -116,7 +116,7 @@ private theorem counts (p : Plan) (I : Bytes) (W : OracleView.Words) (ps : List 
 
 variable {p : Plan} {cap : ByteArray} {I : Bytes}
 
-private theorem sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
+theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
     (points p name I).alpha.length = p.n ∧ (points p name I).batches.length = p.rounds.length - 1 ∧
     (Front.coins p name I).zeta.length = p.n := by
   have totals : ((Opening.phases p).map foldCount).sum = p.n ∧
@@ -144,7 +144,7 @@ private theorem group_kinds (γ : Ext) (ns : List Nat) (v : List Ext) (g : Ext) 
 
 theorem expected_schedule (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
     (expected p name I).map Prod.fst = schedule p := by
-  obtain ⟨len, nb, nz⟩ := sizes hp name I
+  obtain ⟨len, nb, nz⟩ := point_sizes hp name I
   have factors (xs ys : List Ext) : (List.zipWith coordinate xs ys).map Prod.fst =
       List.replicate (min xs.length ys.length) Kind.factor := by
     induction xs generalizing ys with
@@ -172,7 +172,7 @@ theorem expected_val (hp : MultiPlan p)
     (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
     (name : List UInt64) (I : Bytes) (a : Ext) :
     (expected p name I).foldl update a = inputWeight p name I := by
-  obtain ⟨len, _, nz⟩ := sizes hp name I
+  obtain ⟨len, _, nz⟩ := point_sizes hp name I
   let c := Front.coins p name I
   let u := points p name I
   let v := truthsH p.k p.nch (eqTab u.alpha) p.cols c
@@ -242,6 +242,6 @@ theorem different_of_mismatch (hp : MultiPlan p)
   cases h : (beforeClose p cap I).elts (Sections.weightAddr p cap) <;> simp_all only
     [Option.isSome_none, Bool.false_eq_true, Option.getD_some]
 
-#assert_std_axioms expected_schedule expected_val different_of_mismatch
+#assert_std_axioms point_sizes expected_schedule expected_val different_of_mismatch
 
 end SolanaLift.LastProof.OpeningRun.Weight

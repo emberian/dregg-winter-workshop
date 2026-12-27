@@ -37,14 +37,14 @@ def update (acc : Ext) (t : Term) : Ext :=
   | .factor => CommRingOps.mul acc t.2
   | .product | .batch => add acc t.2
 
-private def read (w : Nat) : Step → Kind × Nat × Nat
+def read (w : Nat) : Step → Kind × Nat × Nat
   | .copy d a => if d = w then (.seed, a, 0) else (.other, 0, 0)
   | .op .mul d a b => if d = w ∧ a = w then (.factor, b, 0) else (.other, 0, 0)
   | .op .mulAdd d a b => if d = w then (.product, a, b) else (.other, 0, 0)
   | .op .add d a b => if d = w ∧ a = w then (.batch, b, 0) else (.other, 0, 0)
   | _ => (.other, 0, 0)
 
-private def observe (s t : VSt) (w : Nat) (r : Kind × Nat × Nat) : Term :=
+def observe (s t : VSt) (w : Nat) (r : Kind × Nat × Nat) : Term :=
   (r.1, match r.1 with
     | .seed | .factor | .batch => s.val r.2.1
     | .product => CommRingOps.mul (s.val r.2.1) (s.val r.2.2)
@@ -83,7 +83,7 @@ private theorem away (E : Env) (I : Bytes) (w : Nat) (st : Step) (s : VSt)
 private def kinds (w : Nat) (xs : List Step) : List Kind :=
   xs.filterMap fun st => if ClosingFrame.flat 0 w st then none else some (read w st).1
 
-private noncomputable def inputs (E : Env) (I : Bytes) (w : Nat) : List Step → VSt → List Term
+noncomputable def inputs (E : Env) (I : Bytes) (w : Nat) : List Step → VSt → List Term
   | [], _ => []
   | st :: xs, s =>
     let t := Step.val1 E I st s
