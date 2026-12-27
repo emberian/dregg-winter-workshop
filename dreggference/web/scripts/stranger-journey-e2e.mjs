@@ -13,7 +13,7 @@
 //
 // Self-contained localnet mode (boots `solana-squared localnet up --demo` + `vite preview`):
 //   NODE_PATH=~/tools/playwright/node_modules node dreggference/web/scripts/stranger-journey-e2e.mjs \
-//     --localnet --bin target/release/solana-squared [--profile samasika] [--execution committee-fast-path] \
+//     --localnet --bin target/release/solana-squared [--profile samasika] [--execution l1-proof] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, openDialogs, optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
@@ -53,7 +53,7 @@ const REQUIRE_FLOW = hasFlag("--require-flow");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
 const PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO;
 const PROFILE = arg("--profile") ?? "samasika";
-const EXECUTION = arg("--execution") ?? "committee-fast-path";
+const EXECUTION = arg("--execution") ?? "l1-proof";
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const SHOTS = arg("--shots");
 const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.STRANGER_E2E_TIMEOUT_MS ?? 300_000);
@@ -85,7 +85,7 @@ async function pickPorts(count) {
 
 if (hasFlag("--help") || (!LOCALNET && !arg("--site") && !process.env.STAGE_URL && !arg("--node") && !process.env.NODE_URL)) {
   console.error("Usage: node dreggference/web/scripts/stranger-journey-e2e.mjs --site http://127.0.0.1:18847 [--node URL] [--shots DIR]");
-  console.error("   or: node dreggference/web/scripts/stranger-journey-e2e.mjs --localnet --bin <path/to/solana-squared> --program <committee.so> [--dist DIR]");
+  console.error("   or: node dreggference/web/scripts/stranger-journey-e2e.mjs --localnet --bin <path/to/solana-squared> [--program VAULT_SO] [--dist DIR]");
   process.exit(hasFlag("--help") ? 0 : 2);
 }
 
@@ -114,9 +114,6 @@ try {
       "--demo",
     ];
     if (GATED_POOL) upArgs.push("--credentials", "--gated-pool");
-    if (EXECUTION === "committee-fast-path" && !PROGRAM) {
-      throw new Error("Committee localnet requires --program pointing to a compatible committee vault");
-    }
     if (PROGRAM) upArgs.push("--program", PROGRAM);
     localnetUp = true;
     const started = execFileSync(BIN, upArgs, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 360_000 });
