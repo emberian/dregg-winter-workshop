@@ -2,13 +2,13 @@
 
 = Foreign programs and foreign facts <ch-foreign>
 
-A program was compiled years ago for another machine. A fact was decided on another chain. This chapter is about using both without asking anybody to vouch for them.
+A program was compiled years ago for another machine. A fact was decided on another chain. What can a receiver check for itself, and whose word does it still need?
 
-The first half takes compiled programs. Three lifters read the bytes of a Solana program, an Ethereum contract or a RISC-V binary, and write circuits whose meaning is proved to be that machine's. The second half takes a payment on one chain and has a contract on another believe it.
+The first half takes compiled programs. Three lifters read a Solana program, an Ethereum contract or a RISC-V binary. Their proofs relate the pieces they can lift to an interpreter for each machine. The second half takes a payment on one chain and has a contract on another believe it.
 
 == Three lifters, one idea <sec-lifters>
 
-The obvious way to prove a run of a foreign program is to build its machine as a circuit: fetch, decode, execute, once a step. Every step then pays for every instruction that the machine might have run. In our own measurements that is hundreds of committed words an instruction.
+The obvious way to prove a run of a foreign program is to build its machine as a circuit: fetch, decode, execute, once a step. Every step then pays for every instruction that the machine might have run.
 
 A lifter does the decoding *before* the proof. The code is public. So cut the run where it branches, run each straight piece on symbols, and keep the formula of what the piece does to registers and memory. The circuit has the formulas, and the links between pieces.
 
@@ -16,50 +16,50 @@ A lifter does the decoding *before* the proof. The code is public. So cut the ru
   (70pt, 1fr, 1fr, 1fr),
   [], [*Solana*], [*Ethereum*], [*RISC-V*],
   [Reads], [An sBPF `.so`], [Contract bytecode], [An RV64IM ELF, with compressed instructions],
-  [Meaning], [`Svm`, the specification of Solana's runtime], [`Jaune.Frame.run`], [A machine tied to the official Sail model],
+  [Meaning], [`Svm`, a model of Solana's runtime], [`Jaune.Frame.run`], [A machine tied to the official Sail model],
   [Piece], [From cut point to cut point], [A region past guards and forks, or a whole path], [A region, with loop bodies unrolled],
-  [Theorem], [`bpfExecute_of_liftPlan`], [`SymSound.lift_cont`, `SegSound`], [`whole_received`, `registered_received`, `hiding_received`],
+  [Theorem], [`bpfExecute_of_liftPlan`], [`Sym.lift_cont`, `Seg.seg_cut`, `Seg.seg_ends`], [`whole_received`, `registered_received`, `hiding_received`],
   [Where], [`solana-lift/lean`], [`Dreggference/Evm`], [`rvlift/lean`],
 )
 
-The theorem has the same shape in each column. *If the pieces lift, are linked as the plan says, and the circuit is satisfied, then the machine's own interpreter, on the program's own bytes, has this result.* The lifter is not trusted to be right. Whoever checks lifts again, or checks a certificate of it.
+Where does the proof start? For sBPF it starts with a linked plan whose instances meet their conditions. For the EVM it starts with a successful lift under a configuration and decoder that agree with the code. For RISC-V the receiver's theorem starts farther back, at a key derived from the ELF and plan and evidence checked under that key.
 
 === Solana: the program that is deployed
 
-`Svm` is an executable specification of the whole runtime, and was tested against another client's vectors. The lifter reasons in a second model of the machine and `Refine` relates the two instruction by instruction. The payoff is that nothing in the final statement mentions the lifter's model.
+`Svm` is an executable model of the runtime. Its replay matched the bank hashes of two mainnet blocks from Firedancer dumps (`solana-lift/census/README.md`). The lifter reasons in a second model of the machine and `Refine` relates the two instruction by instruction. `bpfExecute_of_liftPlan` gives the result of `Svm.bpfExecute` under the runtime certificate, serialization, memory layout, syscall and compute-budget hypotheses.
 
-This is how an account can live on a ledger below Solana and still be the same program's. A transfer by the deployed Token program is a run of deployed bytecode. The region checks what the program's certificate asks of the accounts, and `paid_is_execution` says that `Svm.executeInstrN` of the ELF leaves what the batch wrote.
+This is how an account can live on a ledger below Solana and still be the same program's. A transfer by the deployed Token program is a run of deployed bytecode. For a certified SPL Token transfer with the deployed ELF, matching accounts, transfer rules and runtime conditions, `paid_is_execution` says that `Svm.executeInstrN` succeeds, the two token accounts match the batch's output words and the authority account stays unchanged.
 
-On one mainnet slot, 482,658,242, 99.49% of the 7.2 million instructions that ran lift and become circuits (`solana-lift-segments`, 2026-12-18; the recording of the slot is not in the repository). That is not a proof of the slot: 934 of its 1,296 runs lifted whole, and they are 22% of the instructions. What they cost was counted on another sample, one run of 508 instructions, which took 172 committed words, about a third of a word each. Nobody has counted the words of a whole slot. What does not lift is run as a cold tier or refused.
+The segment census of 18 December 2026 mainnet slot 482,658,242 reported that 99.49% of the 7.2 million instructions it counted lay in segments that lifted and lowered. Only 934 of its 1,296 runs made whole plans, covering 22% of those instructions (`docs/map/map.html`). The full recording is external. This counts coverage, with no proof of the whole slot or automatic fallback for a refused segment. For one 508-instruction run the four circuits in `SolanaLift/Path/Runs/Tx14Run0.lean` use 20, 9, 14 and 59 words, 102 in all.
 
 === Ethereum: a contract as a tree
 
-An EVM contract keeps values on a stack and in a memory of its own, and neither has names. `exec` runs the bytecode on symbols. What comes out is a tree: branches on conditions, reads and writes of storage, and an outcome at each leaf. For WETH9, `transfer`, `transferFrom`, `approve`, `balanceOf` and `allowance` lift from the deployed bytes, for every caller and every world (`Weth9Lift`).
+An EVM contract keeps values on a stack and in a memory of its own, and neither has names. `exec` runs the bytecode on symbols. What comes out is a tree: branches on conditions, reads and writes of storage, and an outcome at each leaf. For WETH9, `transfer`, `transferFrom`, `approve`, `balanceOf` and `allowance` lift from the deployed bytes, for every caller and world with an empty entry stack and memory and the corresponding selector and exact argument length (`Weth9Lift`).
 
-Some code will not become a tree. `name()` copies a string whose length is in storage, so an offset depends on data. There the lifter follows one execution and *observes*: the value is an input of the piece, and the piece before has to hand it over.
+Some code will not become a tree. `name()` copies a string whose length is in storage, so an offset depends on data. There `trace` follows one execution. Where it needs a literal offset it takes the observed value and guards the path with an equality to the symbolic expression.
 
-A compiler puts a branch on every checked addition, and most of them have one side that only reverts. A piece goes past such a branch, and its circuit checks the condition. Where the two sides of a short branch meet again, both are lifted and the condition selects each word (`fork_sound`). On one mainnet block this turned 91,105 basic blocks into 18,693 pieces and 92 MB of proofs into 38.
+A compiler puts a branch on every checked addition, and most of them have one side that only reverts. A piece goes past such a branch, and its circuit checks the condition. Where the two sides of a short branch meet again, both are lifted and the condition selects each word (`fork_sound`). On mainnet block 26,651,203, guards, forks and dispatcher cuts took 91,105 basic-block instances to 18,693 pieces. Proofs for the satisfied instances with work to prove fell from 92 MB to 38 MB at `Everyday80`. Only 559 of 1,642 frames chained with every witness valid (`docs/notes/evm-superblock-forks.md`).
 
 The same machinery goes the other way. A contract can be written in Lean in a small language, compiled to EVM bytes, and proved from the bytes. `OrderEscrow` in #link(<ch10-reverse>)[Chapter 10] is one.
 
 === RISC-V: a private run of a Rust program <sec-rvlift>
 
-Here the program is ours and the *input* is the secret. An artist runs a generative program on a secret seed and secret settings. A buyer should learn that this program made the picture, and nothing of the seed.
+Here the program is ours and the *input* is the secret. An artist runs a generative program on a secret seed and secret settings. A buyer wants evidence that this program made the picture without seeing the seed.
 
 #example-box("From a crate to a key")[
   The guest `gen_art_bloom` is a `no_std` Rust binary. It reads five words of private input and writes five digests: the picture, the process, the traits, the picture encrypted, and the content key.
 
-  + `rv-arx` runs it once and writes a *plan*: where the run is cut and which loop turns are one piece. No byte of the input is in it.
+  + `rv-arx whole` runs it once and writes a *plan*: where the run is cut and which loop turns are one piece. No byte of the input is in it.
   + `rv-key` makes the program's key from the ELF and the plan, once. The receiver keeps its digest.
   + `rv-wit` computes the private words for one input.
-  + The prover makes a hiding proof. The receiver checks it with the key, the five digests and nothing else.
+  + The prover makes a hiding proof. The receiver checks it with the agreed profile, destination, context, key and five public digests.
 
-  What it learns is `registered_received`: on some private input this program halts with code 0 having written that output. `hiding_received` says it for a proof that hides, with the check of the masked values taken apart.
+  Given the recomputed registration and the arithmetic and memory relations, `registered_received` gives a run on some private input that halts with code 0 and writes those bytes, unless the proof system errs or keys collide under the digest. `hiding_received` assumes sound operations, openings, plan coverage and replay, and names the receiver, fold and product checks that can miss.
 ]
 
-The plan is of one *path*. An input that would branch elsewhere has no witness, and trying shows that. So the rules are applied by arithmetic, and the program takes one path for every secret. A programmer of constant-time code has the habit already. Where two ways meet again after a few instructions the lifter can do it instead: it lifts both arms and selects where they meet (`liftFork_lifts`), and the program may branch on its secret.
+The plan exposes a *path*. A run that takes another arm of a recorded branch cannot use that path. Bloom expresses the choice of rules by arithmetic so that different settings can use one plan. Where the lifter can follow both arms of a short branch, it computes both and selects where they meet (`liftFork_lifts`), and the program may branch on its secret.
 
-Working on words has a cost of its own: a program that handles bytes leaves most of each committed word empty. `ProgOpt` packs such values together and proves of each program it rewrites that the meaning stayed.
+Working on words has a cost of its own: a condition checked in a word may occupy just one bit. `ProgOpt` checks widths and packs fields. In `PlanOpt`, `optimizeWith_sound` recovers the original accesses and outputs from a satisfying assignment of the rewritten plan.
 
 #counterexample-box(
   "The right proof of the wrong program",
@@ -80,7 +80,7 @@ In the workshop's Run10 experiment, a later transaction transferred *one lamport
 
 Run10 used private Agave 4.5.0 and an actual Solana program compiled to SBF. The subsequent gate experiment funded three fresh escrows on a private Osaka Anvil chain with the same historical terms, test nonces and local scope. It replayed the captured outcomes against those escrows. This establishes a local settlement result. A live bridge would also have to acquire the evidence, maintain both chains' authority through time and survive interruptions.
 
-The gate was a prototype of 15 December 2026, and no bridge of the workshop uses it. Its nine Solidity contracts, among them `BankGate`, `FastCert`, `BankFooter` and `ImageBook`, and the courier that fed them have been removed since. They can be read at revision `fe6d9a543` (`dreggference/scripts/bank_gate`), and what this section says of them describes that text. What is left at that path is the Lean lemmas about parts of it and the receipts of its recorded runs.
+The gate was a prototype of 15 December 2026, and no bridge of the workshop uses it. Its nine Solidity contracts, among them `BankGate`, `FastCert`, `BankFooter` and `ImageBook`, and the courier that fed them have been removed since. They can be read at revision `fe6d9a543` (`dreggference/scripts/bank_gate`), and what this section says of them describes that text. The Lean lemmas, the offline encoder `code_path.rs` and the receipts remain there.
 
 === What the solver left behind
 
@@ -137,15 +137,15 @@ Run10 credited the executable Program account and its ProgramData account alongs
 
 For creation, the marker time must equal the timestamp available during execution. Agave advances the Clock slot before execution and updates the timestamp at freeze. Thus the check uses the *parent* Clock timestamp for creation and the child's timestamp for agreement with the footer. For a credit the gate verifies an increase of exactly one lamport, identical marker contents under the same owner and key, and a historical time no later than execution.
 
-Prepending program, genesis and PDA to the marker gives the 197-byte record. `BankGate.publish` verifies the live escrow pin and submits a domain-separated hash of this record as a singleton root. In this run the escrow's side was an adapter contract, since retired, whose immutable publication authority was the gate contract. The former publisher's direct transaction failed. This change applies to the historical gate replay. The separate WebAuthn order demonstration still relies on a trusted publisher.
+Prepending program, genesis and PDA to the marker gives the 197-byte record. `BankGate.publish` verifies the live escrow pin and submits a domain-separated hash of this record as a singleton root. In this run the escrow's side was an adapter contract, since retired, whose immutable publication authority was the gate contract. The former publisher's direct transaction failed. This change applies to the historical gate replay. The separate WebAuthn order demonstration used a trusted publisher.
 
-The origin recomputes the intent from the terms, checks the leaf and requires a nonzero payer. Kind 1 accepts a timestamp at or before expiry and a nonzero payee. For the present escrow, which asks a gate one question about the same 197 bytes and has no challenge period, see #link(<ch10-reverse>)[Chapter 10]. In the run, the adapter built the outbox claim for that payee. Its verifier callback accepted an empty proof only from the bridge for the exact Spine statement authorized during that call. The runner advanced the private EVM clock to at least a day past expiry before relaying the claim. The vault consumed the escrow and the solver gained $10^15$ test wei.
+The origin recomputes the intent from the terms, checks the leaf and requires a nonzero payer. Kind 1 accepts a timestamp at or before expiry and a nonzero payee. For the present escrow, which asks `known` of the tagged hash of the same 197 bytes and has no challenge period, see #link(<ch10-reverse>)[Chapter 10]. In the run, the adapter built the outbox claim for that payee. Its verifier callback accepted an empty proof only from the bridge for the exact Spine statement authorized during that call. The runner advanced the private EVM clock to at least a day past expiry before relaying the claim. The vault consumed the escrow and the solver gained $10^15$ test wei.
 
 Kind 2 requires a strictly later timestamp and a zero payee. Both slot 12 records had time 1,797,380,936 against expiry 1,797,380,874. They shared one checked bank and had separate intent IDs and pins. Requesting a refund moved no principal. After the challenge deadline, finalization moved principal into the adapter. Collection cleared each pin and returned $10^15$ test wei to each of two makers. The measured deltas cover settlement after funding. Each maker had originally paid principal plus the funding fee. The replay refused altered payees, repeated claims and duplicate collections. Missing evidence leaves the order pending.
 
 === What an independent executor adds
 
-The offline experiment in `consensus/research/lean-client` performed two different checks. Starting from a retained slot 9 pin, its certificate reader checked leader signatures, parent links, proof of history and successor certificates for slots 10 through 12. Slot 13 supplied the last certificate. Python compared the three certified tips with Agave and checked the outcome openings against the funded requests.
+The offline experiment in `consensus/research/lean-client` performed two different checks. Starting from a retained slot 9 pin, its certificate reader checked leader signatures, parent links, proof of history and successor certificates for slots 10 through 12. Slot 13 supplied the last certificate. The Rust host (`consensus/src/bin/lean-replay.rs`) compares the three tips with Agave evidence and checks the outcome openings against the funded requests.
 
 Separately, the Lean client fork loaded a slot 3 snapshot with 352 live accounts and executed slots 4 through 13. The interpreter and JIT both matched all ten frozen bank hashes, including the failed transaction, SBF fill and recovery credits. An initial mismatch at 13 came from vote timing. Using a fixed 200 ms slot in place of the genesis duration of 300 ms advanced a vote timestamp by one second. The bank comparison detected a discrepancy far from the payment code.
 
@@ -195,7 +195,7 @@ The wallet in #link(<ch-browser>)[Chapter 19] needs a consistent history. Once a
 
 === Repeating the check
 
-The gate's transactions cannot be repeated without its contracts. What can be repeated is the native check of the same evidence. The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. Build the certificate reader, then run from the workshop root.
+The gate's transactions cannot be repeated without its contracts. What can be repeated is the native check of the same evidence. The two banks in `consensus/agave/code-opening.json.gz` use receiver policy from `consensus/research/deployment/pins.json`. In a private checkout with the Cargo dependencies cached, build the certificate reader and run from the workshop root.
 
 ```sh
 cargo build --locked --manifest-path consensus/agave/Cargo.toml --bin frozen-cert
