@@ -2009,6 +2009,7 @@ test("takeName v2 global_handle pays directly from Solana² L2 balance via What:
   balance = "9000000";
   quoteLamports = "2000000";
   await assert.rejects(ledger.takeName("drift", { mode: "global_handle", evaluation }), /certified directory terms changed/);
+});
 
 test("overview and checkLinks ask for open links without waiting for a slow Solana RPC", async () => {
   const entries = Array.from({ length: 10 }, (_, i) => ({
