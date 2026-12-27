@@ -463,6 +463,10 @@ write_solana_cli_cfg() {
 
 deploy_sbf() {
   local cli_cfg="$1" key_path="$2" so_path="$3" label="$4"
+  if [[ "$EXECUTE" -eq 1 && ! -e "$key_path" ]]; then
+    note "$label is another network's too: not deployed. bootstrap refuses to go on without it"
+    return
+  fi
   note "deploying $label: $so_path -> $(basename "$key_path")"
   if [[ "$EXECUTE" -eq 1 ]]; then
     "$SOLANA_CMD" -C "$cli_cfg" -k "$FUNDER_KEY" program deploy \
@@ -630,6 +634,9 @@ else:
 if len(set(ids.values())) != len(ids):
     sys.exit("the programs need distinct keys")
 for name, expected in ids.items():
+    # keygen makes a key for each program whose address it was not given. One that was given is there.
+    if not (net / "keys" / (name + ".key")).exists():
+        continue
     seed = bytes.fromhex((net / "keys" / (name + ".key")).read_text())
     # RFC 8410 Ed25519 PKCS#8 prefix. No key material on argv or stdout.
     pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + seed
@@ -740,6 +747,11 @@ PY
   if [[ "$WITH_CREDENTIALS" -eq 1 ]]; then
     keygen_args+=(--credentials --credentials-faucet "${SSQ_CREDENTIALS_FAUCET:-http://$STAGE_FAUCET_ADDR}")
   fi
+  # What networks before this one left on Solana, and this one goes by: their programs' addresses, and the key that sealed the circuits.
+  [[ -z "${SSQ_SHARED_VAULT:-}" ]] || keygen_args+=(--program-id "$SSQ_SHARED_VAULT")
+  [[ -z "${SSQ_SHARED_TRAMPOLINE:-}" ]] || keygen_args+=(--trampoline-program-id "$SSQ_SHARED_TRAMPOLINE")
+  [[ -z "${SSQ_SHARED_VERIFIER:-}" ]] || keygen_args+=(--exit-verifier "$SSQ_SHARED_VERIFIER")
+  [[ -z "${SSQ_SEALER:-}" ]] || keygen_args+=(--sealer "$SSQ_SEALER")
 
   if [[ "$EXECUTE" -eq 1 ]]; then
     [[ -x "$BIN" ]] || die "solana-squared binary not executable: $BIN"

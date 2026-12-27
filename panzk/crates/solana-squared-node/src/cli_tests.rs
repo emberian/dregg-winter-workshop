@@ -594,8 +594,13 @@ fn the_staging_script_runs_commands_of_this_program() {
     let mut seen = std::collections::BTreeSet::new();
     for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["journey"], vec!["sync-manifest"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
-        let (ok, said) = stage(&args, &[]);
+        // What earlier networks left there is named by its address on Solana.
+        let there = Pubkey::new_from_array([9; 32]).to_string();
+        let shared: Vec<_> = ["SSQ_SHARED_VAULT", "SSQ_SHARED_TRAMPOLINE", "SSQ_SHARED_VERIFIER", "SSQ_SEALER"].into_iter().map(|v| (v, Path::new(&there))).collect();
+        let (ok, said) = stage(&args, if sub == ["--vault", "checks"] { &shared } else { &[] });
         assert!(ok, "{sub:?}: {said}");
+        let named = ["--program-id", "--trampoline-program-id", "--exit-verifier", "--sealer"].map(|f| said.contains(&format!("{f} {there}")));
+        assert_eq!(named, [sub == ["--vault", "checks"]; 4], "{said}");
         for line in said.lines().filter(|l| l.contains(BIN)) {
             // As `printf %q` writes a word: with a backslash before what a shell would read as something else.
             let words: Vec<String> = line.split(BIN).nth(1).unwrap().split_whitespace().map(|w| w.trim_end_matches(')').replace('\\', "")).collect();
@@ -654,6 +659,12 @@ fn the_staging_script_deploys_where_keygen_says() {
         let seed = hex::decode(std::fs::read_to_string(made.keys_dir.join(format!("{name}.key"))).unwrap().trim()).unwrap();
         assert_eq!((&key[..32], &key[32..], *so), (&seed[..], &id[..], file), "{name}");
     }
+    // A program whose address keygen was given has no key here, and is not deployed again.
+    std::fs::remove_file(&deployed).unwrap();
+    std::fs::remove_file(made.keys_dir.join("stake.key")).unwrap();
+    let (ok, said) = run();
+    let log = std::fs::read_to_string(&deployed).unwrap();
+    assert!(ok && said.contains("stake.so is another network's too") && log.lines().count() == 3 && !log.contains("stake.so"), "{said}\n{log}");
     std::fs::remove_file(&deployed).unwrap();
     std::fs::write(made.keys_dir.join("decider.key"), hex::encode([7u8; 32])).unwrap();
     let (ok, said) = run();
