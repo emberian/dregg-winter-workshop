@@ -670,9 +670,13 @@ theorem traded_bwp (hs : IsComp H Q sponge) {es : ESt} :
     ⟨j1.symm.trans e1, j3.symm, j2.symm.trans e2, j4.symm, j5.symm.trans e3.symm, j6.symm.trans e4.symm, j7.symm.trans e5.symm, j8.symm⟩, h3, j9.symm.trans e6, j10.symm.trans e7, h4.2, h4.1⟩) walk
 
 set_option maxHeartbeats 1000000 in
-/-- **The lane of a transaction of rights.** -/
-theorem rights_bwp {es : ESt} :
-    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es rightsProg (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) := by
+/-- **The lane of a transaction of rights**, retaining the explicit `Righted` stretch alongside the remaining `Walk`. -/
+theorem rights_bwp_righted {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es rightsProg (fun o _ _ =>
+      ∃ acc', Righted H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)) (DW.v V (dwAt 2)) acc' ∧
+        Walk H Q (ByOne H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)))
+          (Stretch H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)))
+          (DW.v V (dwAt 6)) acc' (DW.v V (dwAt 10)) (recAt mem (V o.id))) := by
   unfold rightsProg
   bstep p h1
   bstep zero h0
@@ -701,12 +705,22 @@ theorem rights_bwp {es : ESt} :
   refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro r _ _ _ ⟨_, _, walk⟩
   rw [hS] at j1 j2 j3
-  exact .stretch (.inr (.inl ⟨ns, name, base, c1, c2, m, chk, ⟨j1.symm.trans e1, j2.symm.trans e2, j3.symm⟩⟩)) walk
+  exact ⟨acc.v V, ⟨ns, name, base, c1, c2, m, chk, ⟨j1.symm.trans e1, j2.symm.trans e2, j3.symm⟩⟩, walk⟩
+
+/-- **The lane of a transaction of rights.** -/
+theorem rights_bwp {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es rightsProg (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) :=
+  rights_bwp_righted.weaken fun _ _ _ _ ⟨_, hr, walk⟩ => .stretch (.inr (.inl hr)) walk
 
 set_option maxHeartbeats 2000000 in
-theorem executed_bwp {es : ESt} :
+/-- **The lane of an execution-evidence stretch**, retaining the explicit `Executed` stretch alongside the remaining `Walk`. -/
+theorem executed_bwp_executed {es : ESt} :
     SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es (sbpfEvidenceProg takenM nextM)
-      (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) := by
+      (fun o _ _ =>
+        ∃ post, Executed H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)) (DW.v V (dwAt 2)) post ∧
+          Walk H Q (ByOne H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)))
+            (Stretch H Q (BookSem book mem sponge) mem (DW.v V (dwAt 14)) (DW.v V (dwAt 18)))
+            (DW.v V (dwAt 6)) post (DW.v V (dwAt 10)) (recAt mem (V o.id))) := by
   unfold sbpfEvidenceProg
   bstep p h1
   bstep zero h0
@@ -740,8 +754,13 @@ theorem executed_bwp {es : ESt} :
   rw [ehi, w1.2] at high
   rw [h0] at pos
   rw [etop] at bound
-  exact .stretch (.inr (.inr ⟨ns, name, base, _, V count.id, c1, c2, low, high, m, chk,
-    j1.symm.trans (e1 rfl), j2.symm.trans (e2 rfl), j3.symm, j4.symm, pos, bound⟩)) walk
+  exact ⟨post.v V, ⟨ns, name, base, _, V count.id, c1, c2, low, high, m, chk,
+    j1.symm.trans (e1 rfl), j2.symm.trans (e2 rfl), j3.symm, j4.symm, pos, bound⟩, walk⟩
+
+theorem executed_bwp {es : ESt} :
+    SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es (sbpfEvidenceProg takenM nextM)
+      (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) :=
+  executed_bwp_executed.weaken fun _ _ _ _ ⟨_, he, walk⟩ => .stretch (.inr (.inr he)) walk
 
 /-- A leg's amount, of two sums that are amounts. -/
 theorem toInt_sub {a b : Word} (ha : a.toNat < lim) (hb : b.toNat < lim) : (a - b).toInt = (a.toNat : Int) - b.toNat := by
@@ -1966,7 +1985,63 @@ theorem provenBackend_proofs (Says : Dg → (Nat → Word) → Prop) (inst : Dg)
   fun tx key com d0 a d1 before vk nonce slot h =>
     ⟨(), by classical exact decide_eq_true ⟨tx, key, com, d0, a, d1, before, vk, nonce, slot, rfl, rfl, .inr h⟩⟩
 
-#assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp bound_bwp executed_bwp traded_bwp done_bwp closingProg_bwp closingBook_is
-  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown joined_of_six_keys Executed.shown rights_bwp rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
+/-- An accepted run of `closingBook`'s rights lane (`rightsId`) establishes both `Righted` and `Stretch`
+over the claim chain carried in `r.carry`. -/
+theorem rights_lane_righted (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
+    (hder : BookSem closingBook mem sponge r) (hreg : r.region = BitVec.ofNat 64 rightsId) (hst : r.status = 0#64) :
+    ∃ acc',
+      Righted H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 12) (dgAt r.carry 16) (dgAt r.carry 0) acc' ∧
+      Stretch H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 12) (dgAt r.carry 16) (dgAt r.carry 0) acc' := by
+  cases hder with
+  | mk _ calls hruns hcalls =>
+    obtain ⟨src, hsrc, hid, hclen, rs, _, _, hstatus, hfilt, hlogOk⟩ := hruns
+    have hz : src.regionId = rightsId := by
+      have e := congrArg BitVec.toNat (hid.trans hreg)
+      rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small src hsrc), Nat.mod_eq_of_lt (by decide)] at e
+    have hsrc' : src = rightsSrc := has_of closingBook 21 (by decide) closingBook_ids rightsId rightsSrc rfl src hsrc (by rw [hz])
+    subst hsrc'
+    have hlog : ∀ qr ∈ (evalSrc rightsSrc r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q closingBook sponge mem) qr :=
+      fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
+    obtain ⟨acc', hr⟩ := meets_of_bwp
+      (P := fun _ _ cs _ => ∃ acc',
+        Righted H Q (BookSem closingBook mem sponge) mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 0) acc')
+      rightsId "ssq_claims_rights" 1 20 rightsProg (fun _ _ cs _ V es₁ _ _ hv => by
+        have at_ : ∀ j (_ : j + 3 < 20), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj =>
+          Dg.ext (hv j (by omega)) (hv (j + 1) (by omega)) (hv (j + 2) (by omega)) (hv (j + 3) (by omega))
+        rw [← at_ 0 (by decide), ← at_ 12 (by decide), ← at_ 16 (by decide)]
+        exact rights_bwp_righted.weaken fun _ _ _ _ ⟨acc', hr, _⟩ => ⟨acc', hr⟩)
+      r.arg0 r.arg1 r.fuelIn r.carry rs hclen (hstatus.trans hst) hlog
+    exact ⟨acc', hr, .inr (.inl hr)⟩
+
+/-- An accepted run of `closingBook`'s sBPF execution-evidence lane (`rSbpfEvidence`) establishes both
+`Executed` and `Stretch` over the claim chain carried in `r.carry`. -/
+theorem executed_lane_executed (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
+    (hder : BookSem closingBook mem sponge r) (hreg : r.region = BitVec.ofNat 64 rSbpfEvidence) (hst : r.status = 0#64) :
+    ∃ post,
+      Executed H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 12) (dgAt r.carry 16) (dgAt r.carry 0) post ∧
+      Stretch H Q (BookSem closingBook mem sponge) mem (dgAt r.carry 12) (dgAt r.carry 16) (dgAt r.carry 0) post := by
+  cases hder with
+  | mk _ calls hruns hcalls =>
+    obtain ⟨src, hsrc, hid, hclen, rs, _, _, hstatus, hfilt, hlogOk⟩ := hruns
+    have hz : src.regionId = rSbpfEvidence := by
+      have e := congrArg BitVec.toNat (hid.trans hreg)
+      rwa [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (closingBook_small src hsrc), Nat.mod_eq_of_lt (by decide)] at e
+    have hsrc' : src = executedSrc := has_of closingBook 21 (by decide) closingBook_ids rSbpfEvidence executedSrc rfl src hsrc (by rw [hz])
+    subst hsrc'
+    have hlog : ∀ qr ∈ (evalSrc executedSrc r.arg0 r.arg1 r.fuelIn r.carry rs).log, EnvLogOk mem sponge (Known H Q closingBook sponge mem) qr :=
+      fun qr hqr => ⟨hlogOk qr hqr, fun c hc => closingBook_known hs mem c (hcalls c (by rw [← hfilt]; exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩))⟩
+    obtain ⟨post, he⟩ := meets_of_bwp
+      (P := fun _ _ cs _ => ∃ post,
+        Executed H Q (BookSem closingBook mem sponge) mem (dgAt cs 12) (dgAt cs 16) (dgAt cs 0) post)
+      rSbpfEvidence "ssq_claims_executed" 1 20 (sbpfEvidenceProg takenM nextM) (fun _ _ cs _ V es₁ _ _ hv => by
+        have at_ : ∀ j (_ : j + 3 < 20), DW.v V (dwAt (2 + j)) = dgAt cs j := fun j hj =>
+          Dg.ext (hv j (by omega)) (hv (j + 1) (by omega)) (hv (j + 2) (by omega)) (hv (j + 3) (by omega))
+        rw [← at_ 0 (by decide), ← at_ 12 (by decide), ← at_ 16 (by decide)]
+        exact executed_bwp_executed.weaken fun _ _ _ _ ⟨post, he, _⟩ => ⟨post, he⟩)
+      r.arg0 r.arg1 r.fuelIn r.carry rs hclen (hstatus.trans hst) hlog
+    exact ⟨post, he, .inr (.inr he)⟩
+
+#assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp bound_bwp executed_bwp_executed executed_bwp executed_lane_executed traded_bwp done_bwp closingProg_bwp closingBook_is
+  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown joined_of_six_keys Executed.shown rights_bwp_righted rights_bwp rights_lane_righted rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
 
 end PanZk.Zkvm.SolanaSquared.Closing
