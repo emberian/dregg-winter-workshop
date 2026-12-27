@@ -18,7 +18,7 @@ The public close for opcode 116 writes seven more bytes. They encode the opcode,
 #manual-table(
   (102pt, 1fr, 155pt),
   [*Question*], [*Evidence in the short-close example*], [*Where the claim ends*],
-  [What was recorded?], [`ShortReceipt.lean` proves the encoding round trip and characterizes accepted records with `observe_iff`. A zero tick denotes timeout.], [The model starts with the seven-byte suffix. The lease, account address, deployment and authenticated prefix come from the caller.],
+  [What was recorded?], [`ShortReceipt.lean` proves the round trip for ticks through 16 and nonzero 32-bit indices. It characterizes accepted records with `observe_iff`. A zero tick denotes timeout.], [The model starts with the seven-byte suffix. The lease, account address, deployment and authenticated prefix come from the caller.],
   [What can I spend?], [`spendable_iff` requires a definite `some false` from the spent check. `entitlement` derives ownership of the amount at the selected index and freshness.], [The proof takes authenticated membership and sound negative answers as hypotheses. An unavailable lookup leaves the wallet waiting.],
   [Does the implementation agree?], [`docs/notes/check-recovery.sh` feeds Lean vectors to the Rust SDK test. The separate signed LiteSVM test rejects a zeroed suffix and restoration against the other branch's root.], [The vectors compare particular inputs. The signed test exercises the program and fresh wallets on two local histories. Neither selects a canonical remote bank.],
 )
@@ -44,13 +44,13 @@ The manifest `scripts/lean_spec_locks.json` defines the scope of `scripts/check_
 #manual-table(
   (72pt, 1fr, 155pt),
   [*Option*], [*What a successful check says*], [*What to inspect separately*],
-  [`--check`], [Locked files match their SHA-256 digests. Source tokens fall within the per-file exceptions. Protected files and applicable Rust module declarations are present. It needs no build and reads no compiled module.], [A locked file can import an unlocked definition. Review changed locks.],
-  [`--built`], [For one built package: `--axioms`, `--artifacts` and `--statements` for whatever the manifest names there. The known answers have a test of their own.], [A package that the manifest does not name passes with nothing read. Look at `axiom_roots`, `artifact_theorems` and `statement_roots`.],
+  [`--check`], [Locked files match their SHA-256 digests. Scanned tokens fit the exceptions. Protected files and applicable Rust module declarations are present. The trust tables and finding limits check against the manifest. No build is needed.], [A locked file can import an unlocked definition. Review changed locks.],
+  [`--built`], [For one built package it runs the applicable axiom, artifact and statement checks, including the artifact self-test where artifacts are named. Known answers run separately.], [A package that the manifest does not name passes with nothing read. Look at `axiom_roots`, `artifact_theorems` and `statement_roots`.],
   [`--axioms`], [Theorems in the chosen import closure and module prefixes pass the repository allowlist.], [Check that the declaration is reachable. Definitions returning data can also carry a security claim.],
   [`--artifacts`], [Requires the selected builds. `ArtifactGate.lean` examines listed theorem types, the occurrence of artifact and target constants, their logical placement and axiom dependencies.], [Inspect the hypotheses and the meaning of the target predicate. Compare serialized bytes independently.],
   [`--self-test`], [The artifact gate distinguishes its positive and negative probes, including a disconnected helper and a reversed implication.], [A structural check can miss a logically vacuous statement.],
-  [`--statements`], [`olean-audit` finds no hollow statement that the package's file in `scripts/lean_known_findings` does not already list.], [The listed ones are accepted, not repaired. The third column says why each stands: `to prove`, `trust` and `vacuous` are the ones that weigh, and `unread` ones nobody has looked at.],
-  [`--kats`], [Runs the configured compiled known-answer and rejection checks, including `dsig-kats`. The integration cycle runs that one by the test `lean_known_answers` of `dsig-piop`.], [Record the tested inputs. A passing vector gives one observation of compiled behavior.],
+  [`--statements`], [`olean-audit` passes its probes and reports no new finding beyond the package’s list in `scripts/lean_known_findings`.], [Read the reasons in column three. The manifest caps `to prove`, `trust`, `cited`, `vacuous` and `unread`. Listing a premise leaves it to be met.],
+  [`--kats`], [Runs the configured compiled known-answer and rejection checks, including `dsig-kats`. The integration cycle runs that one through the test target `lean_known_answers` of `dsig-piop`.], [Record the tested inputs. A passing vector gives one observation of compiled behavior.],
 )
 
 For example, to inspect the book check on a prepared tree, select the root and the artifact module independently.
@@ -66,7 +66,7 @@ A useful negative control can be another theorem. Chapter 3's `dead_code_refines
 
 #counterexample-box(
   "A signed response the server never sent",
-  [In Chapter 11's threshold model, `threshold_discharge_provenance` requires the pinned keys and threshold and a protocol hypothesis that includes fewer corrupt members than the threshold. It yields provenance or one of six named failures. The counterexample sets the committee size and threshold to one, with that member corrupt. The response passes acceptance, the server sent nothing, and none of the six events occurred. Even a perfect record check needs the premise about who had the key during delivery.],
+  [In Chapter 11's threshold model, `threshold_discharge_provenance` requires the pinned keys and threshold and the protocol’s release rule. It yields provenance or one of six named failures. In the counterexample the committee size and threshold are one. Nobody is corrupt, but the sole member’s share is released early. The response passes, the server sent nothing and none of the six failures occurred. Delaying that share alone makes the record a ciphertext forgery in the model.],
   src: "ZkTlsProvenance.lean  ·  tooth_without_deferred_release_a_fabricated_response_is_accepted",
 )
 
@@ -143,7 +143,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 
 == Finding the relevant proof tree
 
-@fig-verif-roots maps the main packages used in Chapters 1–15. Every package is at Lean `v4.37.1` by its `lean-toolchain`; the figure leaves out `dsig-v2/lean-proximity`. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath` and `ClosedWorld.SovereignAgent`. A Veil check has its own evidence even when its module is imported.
+@fig-verif-roots maps the main packages used in Chapters 1–15. Every package is at Lean `v4.37.1` by its `lean-toolchain`; the figure leaves out `dsig-v2/lean-proximity`. The source scan includes `aikwua/lean`, which has its own `Axioms.lean` but no entry in `axiom_roots`. The built axiom gate follows that list. Some entries name a single import such as `PanZk` or `ClosedWorld.SovereignAgent`. Others, such as `SolanaLift.+`, select every module below a directory. A Veil check has its own evidence even when its module is imported.
 
 #figure(
   fig-raw16(cetz.canvas(length: 1cm, {
@@ -165,7 +165,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
       ((2.0, 4.4), [`panzk/lean`], [kernel, `sem_vm`, `.zolean`]),
       ((9.1, 4.4), [`dreggference/lean`], [apps, EVM]),
       ((2.0, 1.0), [`hfhss/lean`], [FHE, DORAM]),
-      ((5.55, 0.75), [`dragons-breath`], [droplets, onion]),
+      ((5.55, 0.75), [`dragons-breath/lean`], [droplets, onion]),
       ((9.1, 1.0), [`aikwua/lean`], [telemetry]),
     )
     let arrows = (
@@ -186,13 +186,13 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
     // jaune
     box-at((9.1, 2.7), 1.9, 0.75, [`jaune`], [EVM semantics], rgb("#fdf8f2"), 0.6pt + rgb("#7a4b1e"))
     line((9.1, 3.95), (9.1, 3.08), stroke: 0.7pt + rgb("#7a4b1e"), mark: (end: ">", fill: rgb("#7a4b1e")))
-    // aikwua outside gate marker
+    // aikwua has its own theorem checks
     content((9.1, 0.32), text(size: 5.9pt, fill: rgb("#8a2424"))[own axiom assertions])
     // packages that bring an outside project with them
     rect((11.5, 0.1), (15.7, 5.4), radius: 0.18, fill: rgb("#fbf8f3"), stroke: (paint: rgb("#7a4b1e"), thickness: 0.6pt, dash: "dashed"))
     content((11.7, 5.15), anchor: "west", text(size: 6.8pt, fill: rgb("#7a4b1e"))[With outside packages])
     box-at((13.6, 4.0), 3.8, 0.95, [`solana-lift/lean`], [`Svm`, `trjitt`], white, 0.7pt + luma(60))
-    box-at((13.6, 2.1), 3.8, 0.95, [`veil/`], [`verse-lab/veil` 2.0], white, 0.7pt + luma(60))
+    box-at((13.6, 2.1), 3.8, 0.95, [`veil/`], [`verse-lab/veil` at `b14c7a61`], white, 0.7pt + luma(60))
     box-at((13.6, 0.75), 3.8, 0.75, [`lean-smt` + `cvc5`], [SMT back end], rgb("#f3eef9"), 0.6pt + rgb("#5b3f86"))
     line((13.6, 1.62), (13.6, 1.14), stroke: 0.7pt + rgb("#5b3f86"), mark: (end: ">", fill: rgb("#5b3f86")))
   })),
@@ -205,7 +205,7 @@ A compiler can faithfully implement a verifier that accepts the wrong statement.
 The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
 
 #rationale("What the second model buys")[
-  For the Public Operatorless Agent, `reserve_never_touched` ranges over every run and every mind, and `episode_output_unique` over every run of a mind that is one function. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of eight planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
+  For the Public Operatorless Agent, `reserve_never_touched` starts in a good state. For any mind the treasury keeps at least the lesser of its starting balance and the reserve. Under `OneThought`, `episode_output_unique` compares two successful cranks of the same cut. Veil's model checker searches runs of the same `step` function to a bounded depth, and has to find a run for each of eight planted faults. `#guard` evaluates known answers in Lean, and `#tooth` marks negative controls. A second model in another language would have to be kept in agreement by hand; a search over the definition itself does not.
 ]
 
 == Mechanization ledger
@@ -237,26 +237,26 @@ The middle column names selected declarations and the conclusions to look for. E
     [`no_dual_spend_window_across_anchors` gives equality of domains for two enabled transitions in a reachable migration state.],
     [`one_phase_migration_double_spends` enables both domains when the destination goes live while the source remains live. Who authenticates the freeze?],
     [*6* · `panzk`, `dsig-v2`\ `SemVmRefine`, `UniformZkVerifySound`],
-    [`compile_refines` relates satisfying traces to evaluation. `uniformZkVerify_sound_extracts_sat` obtains a satisfying member when acceptance mass exceeds the specified bound under its list hypotheses and a binding hypothesis, which also assumes the soundness of the multiplier and of the lookups.],
+    [`compile_refines` relates satisfying traces to evaluation. `uniformZkVerify_sound_extracts_sat` extracts a witness above the acceptance bound given honest list members, BaseFold soundness, no trace collision and binding of four terminal evaluations. The multiplier and lookup sumcheck bounds are proved here.],
     [One accepted receipt gives no measurement of that mass. Where are the verifier coins, replies and initial heap bound?],
     [*7* · `panzk`\ `ZkLean`],
     [`rankedTable_sound` lifts local validity through ranked dependencies. `zkHolSemVm_exports_sound` derives a checked export relative to the DAG's axioms.],
     [Change an allowed axiom or the goal. Does the receiver still check the intended theory and sequent?],
     [*7* · `panzk`\ `AgileVerifier*`],
-    [`genealogy_chain_sound` leads the state behind an account's last root back to its first by steps within the floor, or names a bad challenge or a second preimage. `agile_admits_consistent_below_three` turns a kernel proof into the Lean statement.],
+    [`genealogy_chain_sound` leads the state behind an account's last root back to its first by steps within the floor, or names a bad challenge or a second preimage. `agile_admits_consistent_below_three` needs a proof in the specified environment using only `Prop`, `Type` and `Type 1`.],
     [Which labels does the identity permit? Each is an assumption about an outside verifier.],
     [*8* · `panzk`\ `SolanaSquaredBook`],
-    [`settles` makes an accepted run of the batch program a run of the ledger's rules. `windout_solvent` gives a frozen vault everybody's lamports.],
-    [The deployed vault is Rust, compared with the model by tests. Does every claim that a batch leaves get checked?],
+    [Barring a hash clash or a zero digest, `settles` gives a ledger run from the specified book run, state and crossings. For a reachable vault and corresponding ledger, `windout_solvent` bounds outstanding deposits, exits and balances by its lamports.],
+    [The public Devnet vault is Rust, compared with the model by tests. Does every claim that a batch leaves get checked?],
     [*8* · `solana-lift`\ `Vault/ProgramWorld`],
-    [`the_closed_world` makes every vault of the emitted file, after any runs since its deployment, one that the model reaches, or names a hash collision among what was hashed.],
+    [Given `Names` and `Life` for the emitted program, fewer than $2^36$ runs and clock below $2^62$, `the_closed_world` gives reachable vaults and matching records, or a hash collision, zero digest or claim clash.],
     [Which file is deployed? What does the runtime do with it?],
     [*23* · `dreggference`\ `TabEscrow`],
     [`never_overpays` equates paid value to settled ticks times price and bounds it by the deposit. `refund_conservation` adds the returned refund to recover the deposit.],
     [The refund equation requires an actual refund in the modeled run. A pending claim or a vanished submitter can leave the tab open.],
     [*9* · `dreggference`\ `ObliviousNaming`],
     [`one_time_pad_query_pRHL` gives equal observer mass for two bucket queries under a one-time pad.],
-    [The look-up that ships masks with RLWE samples in place of the pad. That those look uniform is an assumption, and no theorem here has it. Does the observer also see timing, retries or the selected network endpoint? Add those observations before applying a privacy claim.],
+    [The RLWE lookup needs a separate assumption that its masks look uniform. Does the observer also see timing, retries or the selected network endpoint? Add those observations before applying a privacy claim.],
     [*10* · `dsig-v2`, `dreggference`\ `PqPtlcUnboundedHops`, `InterchainConservation`],
     [`ptlc_verified_hop_link_atomic_extract_or_msis` relates verified linked hops to extraction or a short vector. `multichain_value_conserved` is a separate state invariant.],
     [Which observations place the two settlements on admitted histories? An algebraic linkage supplies no chain finality.],
@@ -270,10 +270,10 @@ The middle column names selected declarations and the conclusions to look for. E
     [`twin_block_stays_sealed` bounds the keys that another batch gets. `honest_never_voided` protects a well-formed order.],
     [How many members are corrupt, and does each keep one key set to one locked batch?],
     [*15* · `panzk`\ `Samasika/*`],
-    [`Run.theorem2` gives the four chain properties from counts of won slots. `conflict_convicts` makes two conflicting certificates convict a third of a table.],
-    [Does a block reach every producer within four slots? The probability of the counts is a separate file.],
+    [Given `Rule` and `Pivots`, `Run.theorem2` gives the four chain properties. In `conflict_convicts`, two diverging final chains convict more than a third of one table’s stake.],
+    [Does each winning producer see the honest blocks at least four slots old? The probability of the counts is a separate file.],
     [*15* · `panzk`\ `SovereignAgent`],
-    [`episode_output_unique` gives one outcome to one cut. `reserve_never_touched` holds of every mind.],
+    [For one cut, `episode_output_unique` needs `OneThought`. From a good state `reserve_never_touched` holds for every mind.],
     [A producer can keep a block to itself and pass over its draw, at the price of the block.],
     [*13* · `dreggference`\ `ZivCanonicalMatmul`],
     [`ziv_cross_hardware_bit_deterministic` gives identical canonical rounding for two evaluations with valid error bounds about the same exact result.],
@@ -309,11 +309,11 @@ Two sound checks can leave a gap if they refer to different requests, histories 
 
 === Privacy and post-quantum claims
 
-Attach a security claim to a game, adversary, parameter set and view of the transcript. In `SuccinctOpening.lean`, `rate32_query_soundness_lt_2_neg_128` bounds the query phase of a proof about a committee's keys by $2^(-128)$. That number belongs to 134 opened columns at rate $1\/32$ inside the unique-decoding radius. It says nothing of the hash that picks the columns, nor of any other proof in this book. Recheck the proximity regime, hash model and budgets for each schedule (#link(<appB-rs-whir>)[Appendix B]). A reduction to a short vector likewise depends on the chosen lattice instance (#link(<app-lattices-pq>)[Appendix C]). Follow the entire route through custody, authorization and any foreign signatures before assigning a security level to a payment.
+Attach a security claim to a game, adversary, parameter set and view of the transcript. In `SuccinctOpening.lean`, `rate32_query_soundness_lt_2_neg_128` bounds the 134th power of the passing fraction by $2^(-128)$ for every positive even subgroup size. This is the unique-decoding calculation for 134 independent uniform column draws at rate $1\/32$. It says nothing of the hash that picks the columns, nor of any other proof in this book. Recheck the proximity regime, hash model and budgets for each schedule (#link(<appB-rs-whir>)[Appendix B]). A reduction to a short vector likewise depends on the chosen lattice instance (#link(<app-lattices-pq>)[Appendix C]). Follow the entire route through custody, authorization and any foreign signatures before assigning a security level to a payment.
 
-For hiding, `uniform_whole_proof_prhl_zero_dist` equates the distributions of the modeled interactive ZKU1 view for two valid witnesses under its mask and coupling hypotheses. The view includes opened pads, claim coupling, sumcheck polynomials and fold information. Applying this argument to the serialized noninteractive proof requires accounting for the actual commitment openings and Fiat–Shamir transcript. A concrete failure in the same file, `tooth_pad_null_lt_five_prhl_maximal_dist`, gives a distinguishing view for a deficient mask construction. For another example, `MixedLaneDisclosure.counterexample` exhibits two tables with equal diagonal claims and equal mixed scalar whose additional projected measurement differs for every mixing challenge. Giving a verifier one extra measurement can change the privacy question.
+For hiding, `uniform_whole_proof_prhl_zero_dist` equates the distributions of the modeled interactive ZKU1 view for two valid witnesses at fixed verifier coins under its mask and coupling hypotheses. The statement audit still lists `PadKernelReachesCoupling` for the shipped coupling as `to prove`. The view includes opened pads, claim coupling, sumcheck polynomials and fold information. Applying this argument to the serialized noninteractive proof requires accounting for the actual commitment openings and Fiat–Shamir transcript. A concrete failure in the same file, `tooth_pad_null_lt_five_prhl_maximal_dist`, gives a distinguishing view for a deficient mask construction. For another example, `MixedLaneDisclosure.counterexample` exhibits two tables with equal diagonal claims and equal mixed scalar whose additional projected measurement differs for every mixing challenge. Giving a verifier one extra measurement can change the privacy question.
 
-The browser route in #link(<ch-browser>)[Chapter 19] has its own analysis, stated in `dreggference/lean/Dreggference/Evm/P3Hiding.lean`. Its header lists the three stages of the hiding statement for S03 and which hypotheses of each remain open. For one fixed tape, `s03_tape` gives equal view multiplicities from the fields of `P3Privacy.Maps`, which no Lean object yet supplies for the real prover. `released` equates the packets a linked prover releases with those of a sampler that reads the public fibers only. `retries` preserves the multiset of observations of bounded, ordered attempts when both implementations satisfy the screening model over a complete uniform coin space. `untilHit` treats a finite adaptive classical observer until a hidden query. The accompanying argument in `p3-salted-simulation.md` uses ideal randomness and classical oracle hybrids. Applying it to seeded wallet code needs the implementation link, the randomness argument and the actual screening policy. Witness indistinguishability in that model leaves efficient simulation and quantum observers open. The crate `dreggference-p3`, removed after revision `818992368`, ran the rank check on every S03 proof, and its cargo tests replay the stock opening at a real packet's coins to measure the link the theorems assume. ExitP has neither. The local rate-5 two-recipient and change run in `p3-salted-joint.md` predates that and omitted the check. Its successful withdrawals test recovery and settlement.
+The historical browser route in #link(<ch-browser>)[Chapter 19] has its own analysis in `dreggference/lean/Dreggference/Evm/P3Hiding.lean`. For one fixed tape, `s03_tape` gives equal view multiplicities for a non-Boolean first challenge, linear maps, a checked column certificate and a full enumeration of the coins. In `P3HidingOpening.lean`, `s03_hiding` and `exit_hiding` supply the maps for their respective layouts. Both still require the certificate check. `released` equates the packets a linked prover releases with those of a sampler that reads the public fibers only. `retries` preserves the multiset of observations of bounded, ordered attempts when both implementations satisfy the screening model over a complete uniform coin space. `untilHit` treats a finite adaptive classical observer until a hidden query. The accompanying argument in `p3-salted-simulation.md` uses ideal randomness and classical oracle hybrids. Applying it to seeded wallet code needs the implementation link, the randomness argument and the actual screening policy. Witness indistinguishability in that model leaves efficient simulation and quantum observers open. At revision `818992368`, the since-removed `dreggference-p3` crate screened both S03 and ExitP before release and had opening replay tests for both. Those tests sampled the link to the implementation. The local rate-5 two-recipient and change run in `p3-salted-joint.md` predates that and omitted the check. Its successful withdrawals test recovery and settlement.
 
 === Finality, recovery and production
 
@@ -325,7 +325,7 @@ The browser route in #link(<ch-browser>)[Chapter 19] has its own analysis, state
 
 For a purchase in #link(<ch-purchase>)[Chapter 21], keep evidence of the requested work, the buyer's spending authority, the accepted bill and the worker's collection separate. The theorem `recovered_balance` in `docs/notes/MarketAllocation.lean` starts with actual funds covering the reservation and an approved award with ticks within bounds. Change plus refund equals initial funds less earned payment. Substituting the buyer's spending cap for initial funds can satisfy a budget check while predicting the wrong balance. In `docs/notes/market-native.md` a worker can collect after the buyer leaves using retained local records. A copied old directory can fork that history. Check that the buyer can reopen the result and reconcile change against an independently retained head.
 
-Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services from these local experiments. `/health` says that a process runs, and `/ready` that it can do its work. To substantiate a production payment, identify the actual network, approved deployment, verifier keys, ordering authority and transaction, then recover the intended output under the recipient's own credentials. An operator can keep a service running while every one of those questions remains unanswered.
+Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services from these local experiments. `/health` checks that a process answers. Read each service’s `/ready` handler to see which further conditions, if any, it checks. To substantiate a production payment, identify the actual network, approved deployment, verifier keys, ordering authority and transaction, then recover the intended output under the recipient's own credentials. An operator can keep a service running while every one of those questions remains unanswered.
 
 == Bibliography
 
