@@ -232,6 +232,14 @@ def rust_inputs(d):
 # forms in this manifest participate. A changed shell program needs a review
 # of its reads before it is eligible again.
 COMMANDS = {
+    "panzk/recorded-directory": "603136ac35f3d14932bbef7a",
+    "panzk/recorded-lob-personal": "b8fd124cf40508dd3553ec72",
+    "panzk/recorded-venue-feeds": "06bb92ca5653b8687ee3f394",
+    "panzk/recorded-general-venues": "7f94f7159408e7531d94b9d2",
+    "panzk/verifier-directory": "8c6664e977e8235f7466e5cd",
+    "panzk/verifier-lob-personal": "bd80fd228795507bec9b6013",
+    "panzk/verifier-venue-feeds": "ceb13d308ff910a45b02f9b0",
+    "panzk/verifier-general-venues": "a1a6fee63ca710f3e1ea2647",
     "panzk/zklean-slbc-upgrade": "10a6ab548a3423e94bde5de2",
     "panzk/verifier-wallet-authority": "fb60777e26fcefcc9f5e80cb",
     "panzk/recorded-wallet-authority": "9bb73fda1a56d1bd77b07320",
@@ -255,8 +263,8 @@ COMMANDS = {
     "panzk/fold-keys": "20c4a414dee7aedc78a87e7a",
     "panzk/transparent-q22": "af133c5799d0d3568b854662",
     "panzk/transparent-static-reads": "57d6514351fb5a731f08df0a",
-    "panzk/recorded-orders": "62a8a7a0eff4d4dcb7f1360d",
-    "panzk/verifier-orders": "edf10771a8e85d7dd120ba66",
+    "panzk/recorded-orders": "db9c1f6be74fece4d1340f52",
+    "panzk/verifier-orders": "5b9cb888357c9bed009bfb8b",
     "panzk/solana-squared-root": "f7964b9e08755972592cc640",
     "panzk/recorded-root": "bc6911a8ef54cab806d3f4eb",
     "panzk/solana-squared-l1-root": "b64758e9e3e2898a20434168",
