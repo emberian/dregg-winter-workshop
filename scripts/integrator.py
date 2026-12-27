@@ -1082,7 +1082,9 @@ cpu=$(grep -m1 "^flags" /proc/cpuinfo | cut -d: -f2 | tr " " "\n" | sed "/^$/d" 
 case "$cpu" in ""|d41d8cd9) cpu=$(hostname);; esac
 dir=$(mktemp -d /dev/shm/dww-cache.XXXXXXXX)
 export SCCACHE_REDIS_ENDPOINT=tcp://127.0.0.1:6390 SCCACHE_REDIS_KEY_PREFIX=lb-$cpu
-export SCCACHE_SERVER_UDS=$dir/sock SCCACHE_IDLE_TIMEOUT=600 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+# Linking test harnesses can take longer than the default idle timeout.
+# Keep counters through the two-hour batch limit. finish stops the server.
+export SCCACHE_SERVER_UDS=$dir/sock SCCACHE_IDLE_TIMEOUT=7200 SCCACHE_IGNORE_SERVER_IO_ERROR=1
 cg=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
 before=$(awk '$1=="usage_usec" {print $2}' "$cg/cpu.stat")
 finish() {
