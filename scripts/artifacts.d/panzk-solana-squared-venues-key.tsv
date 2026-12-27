@@ -1,0 +1,2 @@
+panzk/solana-squared-venues-key	cmd	.	cargo run --locked -q --profile test -p panzk-zkvm --example record_venue_key	-- @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/venues/key.words	8	panzk/solana-squared-l1
+# reviewed-command	panzk/solana-squared-venues-key	018a8c8ce8c1cf6e5109afff

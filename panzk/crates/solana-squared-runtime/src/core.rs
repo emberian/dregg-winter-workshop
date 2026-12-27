@@ -3249,10 +3249,19 @@ pub fn root_key() -> Result<[Vec<u64>; 2], String> {
     if let Some(k) = &*read {
         return Ok(k.clone());
     }
-    let path = rooms_dir().join(fold::ROOT).join(fold::KEY_FILE);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-root-key)", path.display()))?;
-    let k = [bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes"))).collect(), room_programs(fold::ROOT)?.book];
-    Ok(read.insert(k).clone())
+    Ok(read.insert(recorded_key(fold::ROOT)?).clone())
+}
+
+/// A room's own programs supply the circuit rows. Check them before caching
+/// the key, even if this node never receives a proof to check against them.
+fn recorded_key(name: &str) -> Result<[Vec<u64>; 2], String> {
+    let path = rooms_dir().join(name).join(fold::KEY_FILE);
+    let key = crate::bill::words(&path).map_err(|e| format!("{e} (scripts/emit-all panzk/solana-squared-{name}-key)"))?;
+    let book = Programs::read_book(&rooms_dir(), name)?;
+    if machine::state_words(&key).is_none() || dsig_solana_wire::semvm::key::digest(&book) != key[machine::k::BOOK..][..4] {
+        return Err(format!("{}: invalid key or different circuits", path.display()));
+    }
+    Ok([key, book])
 }
 
 /// Whether there are roots in a network of `profile`: the proofs under one are made for this one, and L1 would take none for more than they are.
@@ -3602,10 +3611,22 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     Ok(span)
 }
 
-/// [`l1_key`] in the room that the vault takes proofs in.
+/// The key to check or submit a batch proof. For the default room and
+/// profile the emitter has already proved the sizing batch. A sequencer
+/// needs only the resulting verifier, including after the first real batch.
 pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
-    l1_key(manifest, crate::l1::room_name(room))
+    let name = crate::l1::room_name(room);
+    if name != mosaic::ROOM || manifest.bin_profile() != BinZkProfile::Everyday80 {
+        return l1_key(manifest, name);
+    }
+    manifest.step_chain()?;
+    static READ: Mutex<Option<[Vec<u64>; 2]>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(k) = &*read {
+        return Ok(k.clone());
+    }
+    Ok(read.insert(recorded_key(name)?).clone())
 }
 
 /// What a fold takes at its most, on eight threads: 8,485 MB were measured.
@@ -3630,13 +3651,20 @@ pub fn folds_slowly() -> Option<String> {
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs, and that this machine has what folds are made with and checked by, where it takes roots: they are asked for
 /// only when batches wait for L1, which may be weeks after a node was started. It makes a proof to know.
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
+    check_keys(manifest, RoleKind::Prover)
+}
+
+/// Both roles check the vault's pins. A prover must also exercise the
+/// proving path locally, so derive its key independently of the recording.
+pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
     manifest.step_chain()?;
     #[cfg(feature = "last-proof")]
     if manifest.execution.custody_room() {
         return custody::check_prover(manifest);
     }
-    is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])?;
+    let key = if role == RoleKind::Sequencer { vault_key(manifest)? } else { l1_key(manifest, crate::l1::room_name(room))? };
+    is_key_of(room, &key[0])?;
     if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
         is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
         folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;

@@ -132,11 +132,19 @@ pub struct Programs {
 impl Programs {
     /// Those of the room `name`, from the directory of all rooms (`artifacts/sem_vm/solana_squared_l1`).
     pub fn read(rooms: &std::path::Path, name: &str) -> Result<Self, String> {
-        let of = |name: &str| {
-            let path = rooms.join(name).join("verifier.vops");
-            std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
-        };
-        Ok(Self { programs: of(name)?, book: key::book(&of(Self::whole(name))?)? })
+        let programs = Self::verifier(rooms, name)?;
+        let book = if Self::whole(name) == name { key::book(&programs)? } else { Self::read_book(rooms, name)? };
+        Ok(Self { programs, book })
+    }
+
+    /// The circuit rows alone, for a node with a recorded key.
+    pub fn read_book(rooms: &std::path::Path, name: &str) -> Result<Vec<u64>, String> {
+        key::book(&Self::verifier(rooms, Self::whole(name))?)
+    }
+
+    fn verifier(rooms: &std::path::Path, name: &str) -> Result<Vec<u8>, String> {
+        let path = rooms.join(name).join("verifier.vops");
+        std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/solana-squared-l1)", path.display()))
     }
 
     /// The room of the book of `name` that has every circuit any of the book's rooms has.
@@ -149,12 +157,13 @@ impl Programs {
         }
     }
 
-    /// The files that [`Self::read`] reads for the room `name`, in the directory of all rooms.
+    /// Files to deploy for the room `name`, relative to the directory of all rooms.
     pub fn files(name: &str) -> Vec<String> {
         let mut all = vec![format!("{name}/verifier.vops"), format!("{}/verifier.vops", Self::whole(name))];
         all.dedup();
         if name == super::closed::mosaic::ROOM {
             all.push(format!("{name}/{}", super::closed::mosaic::BOOK_FILE));
+            all.push(format!("{name}/{}", super::fold::KEY_FILE));
         }
         all
     }

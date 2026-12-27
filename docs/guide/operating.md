@@ -238,6 +238,14 @@ Those 182 batches were nearly empty. Networks running markets, agents and progra
 * To build and to emit the files takes more than to run: an emitter uses up to 16 GB, and `scripts/emit-all` runs as many at once as the memory holds, four at most. All of it was done under a limit of 14 GB.
 * Certificates for contracts that pay for their improvement take 10 to 14 GB, and those that replace a verifier more than most machines have: [replaceable verifiers](replaceable-verifiers.md).
 
+### Sequencer memory with proof settlement
+
+The default `venues` sequencer checks a recorded verifier key against the network manifest and the local circuit book. A prover still derives its key by proving an empty batch. Run `scripts/emit-all --run solana-squared-node` before packaging a node.
+
+If you install individual files, run `scripts/emit-all panzk/solana-squared-venues-key` and place `venues/key.words` beside `venues/verifier.vops` in the rooms directory. Networks that settle roots also need the personal order book verifier from `scripts/emit-all panzk/verifier-lob-personal` at `verifier/lob-personal/verifier.desc` relative to the parent of the rooms directory. Restart the node after installing the matching files. The process caches the verifier and fold keys.
+
+On 27 December 2026, the Linux [resource smoke test](../../panzk/crates/solana-squared-node/tests/multi_node/resources.rs) on `dregg-burst-3` measured **892,112,896 bytes** of peak resident memory for the four-member network's sequencer at `80860100e0`, before the first submission. Proving the empty batch at startup accounted for most of that peak. With the recorded key on the same base, the sequencer peaked at **184,307,712 bytes** with four members and **186,155,008 bytes** with seven. Both runs include startup and three batches settled by proof in LiteSVM, with one new account per batch and three provers. The test reads Linux `VmHWM` and enforces a 512 MiB limit for the sequencer.
+
 ### Opening 1,000 accounts on a local network
 
 Both local networks settled **1,000 batches**, each opening one new Ed25519 account. The [resource tests](../../panzk/crates/solana-squared-node/tests/multi_node/resources.rs) ran once each on Linux host `dregg-burst-1` on 26 December 2026, at commit `0cf31d6886` with the `measure` profile, eight threads and a 36 GB memory limit. One sequencer kept up to 12 batches in flight. Three provers made `everyday80` proofs for the committee, whose signatures the vault checked in LiteSVM.

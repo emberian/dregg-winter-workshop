@@ -2525,7 +2525,7 @@ pub async fn start_daemon(
     // The sequencer takes proofs without their key, and has it from here.
     if matches!(role, RoleKind::Prover | RoleKind::Sequencer) {
         let m = manifest.clone();
-        tokio::task::spawn_blocking(move || crate::core::proves_for(&m)).await.map_err(|e| e.to_string())??;
+        tokio::task::spawn_blocking(move || crate::core::check_keys(&m, role)).await.map_err(|e| e.to_string())??;
     } else if let Err(e) = crate::core::tree_keys() {
         // Every node checks the proofs of ledgers inside this one, and makes none.
         eprintln!("ledgers inside this one cannot be checked here: {e}");

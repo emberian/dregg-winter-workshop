@@ -229,6 +229,12 @@ fn a_batch_has_room_in_its_proof() {
     let digest = room.strip_prefix(&format!("{ROOM}:")).unwrap();
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
+    // Keygen derives this from a real proof. The sequencer reads the emitted key.
+    assert_eq!(crate::core::vault_key(&m).unwrap(), crate::core::l1_key(&m, ROOM).unwrap());
+    let mut wrong = m.clone();
+    let L1ExecutionKind::L1ZkProof { room, .. } = &mut wrong.execution;
+    *room = format!("{ROOM}:{}", "00".repeat(32));
+    assert!(crate::core::check_keys(&wrong, RoleKind::Sequencer).unwrap_err().contains("another key"));
 
     let mut env = Env::new(&m, None, dir.path()).unwrap();
     let state = DeskState::genesis(&env, &m).unwrap();
