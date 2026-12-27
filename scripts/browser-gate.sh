@@ -38,6 +38,7 @@ case "$1" in
     (
       flock 9
       cd "$root"
+      node dreggference/web/scripts/cargo-cache.mjs "$CARGO_TARGET_DIR"
       SSQ_COMMIT="$SOURCE_COMMIT" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --locked --release -p solana-squared-node --bin solana-squared
       # The other gate of this stage may be running the copy, which a write cannot open ("Text file busy"): a new one takes its name.
@@ -55,13 +56,15 @@ case "$1" in
     test -s "$SOLANA_SQUARED_SBF_SO"
     test -s "$DSIG_SOLANA_SBF_SO"
     (
+      flock 9
       cd "$root"
+      node dreggference/web/scripts/cargo-cache.mjs "$CARGO_TARGET_DIR"
       export SSQ_COMMIT="$SOURCE_COMMIT" FROZEN_WEB="$page"
       export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
       cargo test --locked --release -p solana-squared-node --test multi_node_e2e \
         frozen_browser::passkey_leaves_the_proved_network -- --ignored --exact --nocapture \
         | tee "$BROWSER_STAGE/frozen-network.log"
-    )
+    ) 9>"$CARGO_TARGET_DIR/node.lock"
     grep -q '^test result: ok. 1 passed;' "$BROWSER_STAGE/frozen-network.log"
     echo 'frozen-network pass 1' ;;
   scripts/frozen-escape-journey.mjs)
@@ -71,6 +74,7 @@ case "$1" in
     (
       flock 9
       cd "$root"
+      node dreggference/web/scripts/cargo-cache.mjs "$CARGO_TARGET_DIR"
       SSQ_COMMIT="$SOURCE_COMMIT" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --locked --release -p solana-squared-node --bin solana-squared --example frozen_escape_stage
       cp "$CARGO_TARGET_DIR/release/solana-squared" "$BROWSER_STAGE/solana-squared-escape"
