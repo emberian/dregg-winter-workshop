@@ -25,6 +25,8 @@ struct Network {
     t: Two,
     office: Office,
     config: CredentialsConfig,
+    doors_config: crate::doors::DoorsConfig,
+    vault: [u8; 32],
     _dir: tempfile::TempDir,
 }
 
@@ -57,7 +59,9 @@ impl Network {
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
-        Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
+        let doors_config = made.manifest.genesis_credentials.clone().unwrap();
+        let vault = made.manifest.vault_address().unwrap();
+        Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, doors_config, vault, _dir: dir }
     }
 
     fn doors(&self) -> &Doors {
@@ -487,4 +491,169 @@ fn doors_require_standard128_and_reject_everyday80_presentations() {
     let r = n.acts(vec![bad, good]);
     refused(&r[0], "does not hold here");
     assert!(r[1].is_ok(), "Standard128 presentation must be accepted: {:?}", r[1]);
+}
+
+/// A `two_step_native` port-fixture program (`Proof::Proven`, ClosingBook lane 18) paid atomically
+/// by Alice's credential-admitted `DRGPOOL5` note (`AcrossProof::ShieldedPay`, L1 `Op::Pay`).
+/// Note: `two_step_native` fixes the 600/601 roots as constants and does NOT check receiver
+/// credentials or execute EVM bytecode in-circuit; the live `Doors` era/revocation credential
+/// check runs on the gated pool's `DRGPOOL5` `Op::Pay` leg (`Doors::passes` / `admit_spend`),
+/// while legacy committee-only `EvmAccountCreate` is explicitly refused under `L1ZkProof`.
+struct GatedPortFixture {
+    alice: Credential,
+    pool_policy: panzk_zkvm::solana_squared::credentials::CredentialPolicy,
+    doors_env: crate::doors::DoorsEnv,
+    author: SigningKey,
+    vault_addr: [u8; 32],
+    notes_key: Root,
+    pool_scope: Hash,
+    owned_note: Owned,
+    profile: dsig_binfield::BinZkProfile,
+    prog: super::PortFixtureProgram,
+    pre_state: Vec<u64>,
+    start_evm: crate::programs::EvmState,
+    terms: evm_vk_account::Terms,
+    vault: EvmVault,
+    account: Root,
+}
+
+impl GatedPortFixture {
+    fn new(n: &mut Network) -> Self {
+        assert!(n.t.member.proved && n.t.member.claimless, "default doors network settles by L1 proof");
+        n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
+        assert!(n.word(TODAY));
+        let (alice, pool_policy) = (n.held(0, ALICE), policy(&n.told(), "pool"));
+        let author = SigningKey::from_bytes(&[0x39; 32]);
+        let pool = n.t.member.pool.clone().unwrap();
+        let doors_env = crate::doors::DoorsEnv::of(&n.doors_config, &n.t.member.inst, Some(&pool.notes)).unwrap();
+
+        // Legacy unpinned committee-only EvmAccountCreate is explicitly refused on L1ZkProof.
+        let legacy_terms = evm_vk_account::Terms::equity([0x32; 20], [0x10; 20], NATIVE, GWEI, doors_env.faucet.digest());
+        let legacy_create = MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(legacy_terms.to_bytes()),
+            initial_supply_hex: Some(hex::encode(wei(1_000_000))),
+            initial_root_hex: None,
+            circuit_slcl_hex: None,
+            number: 0,
+        };
+        let refused_legacy = n.t.batch(&[], vec![legacy_create], &[]);
+        refused(&refused_legacy.results[0], "a registered EVM account requires a circuit and a recursive program proof");
+
+        // Deploy the two_step_native port-fixture program via /evm/create (Proof::Proven / ClosingBook lane 18)
+        // and fund Alice's clean shielded note from the pool faucet.
+        let prog = super::PortFixtureProgram::load("two_step_native", NATIVE);
+        let terms = evm_vk_account::Terms { circuit: Some(prog.circuit_digest), ..legacy_terms };
+        let vault = EvmVault::new(terms, wei(1_000_000)).unwrap();
+        let (account, pre_state, start_evm, deploy_evm) = prog.deploy(n.vault, &author, &terms, vault.root(), 0);
+        let mut trader = Trader::new(0);
+        let pay_alice = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(trader.payee().0) };
+        let made = n.t.batch(&[(pool.faucet, 1 << 44)], vec![deploy_evm, pay_alice], &[]);
+        assert!(made.results[0].is_ok() && made.results[1].is_ok(), "{:?}", made.results);
+        let owned_note = trader.notes(&n.t, NATIVE)[0];
+        let pool_scope = n.t.state.notes.as_ref().unwrap().scope();
+        let profile = n.t.member.profile();
+        GatedPortFixture {
+            alice, pool_policy, doors_env, author, vault_addr: n.vault, notes_key: pool.notes,
+            pool_scope, owned_note, profile, prog, pre_state, start_evm, terms, vault, account,
+        }
+    }
+
+    fn step(&self, inst: &Root, state: &DeskState, lamports: u64) -> MempoolAction {
+        use panzk_zkvm::solana_squared::evm_vk_account::Transfer;
+        use panzk_zkvm::solana_squared::shielded_note::{exit_notes, pay_binding};
+        use panzk_zkvm::solana_squared::step::span::recursive::mosaic::commitment;
+        use crate::programs::{Call, EvmState, Signed, show};
+
+        let to = [0xA1; 20];
+        let transfers = vec![Transfer { from: self.terms.reserve, to, amount: wei(lamports) }];
+        let after_root = self.vault.follow(&transfers).unwrap().root();
+        let end_evm = EvmState { terms_hex: self.start_evm.terms_hex.clone(), seq: 1, root_hex: hex::encode(after_root) };
+        let post_state = end_evm.state(NATIVE, &self.prog.circuit_digest).unwrap();
+        let (pre_com, post_com) = (commitment(&self.pre_state), commitment(&post_state));
+        let moves = Moves::lamports(lamports as i64);
+        let salt = crate::below::program_salt(self.account, self.prog.vk(), pre_com, post_com, 0, moves);
+        let slot = state.ledger.slot + 1;
+        let tx = tx_of(&salt, &[], [self.account, self.notes_key].into_iter());
+        let proof_bytes = self.prog.prove_step(*inst, slot, self.account, 0, tx, moves, &self.pre_state, &post_state, [lamports as u8; 32]);
+
+        let told = state.doors.as_ref().unwrap().sets(&self.doors_env, state.notes.as_ref().unwrap().note_root()).unwrap();
+        let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
+        for x in told["clean"].as_array().unwrap() {
+            clean.insert_clean(num(&x[0]), holder::hash(&x[1])).unwrap();
+        }
+        told["bad"].as_array().unwrap().iter().for_each(|x| bad.sanction_deposit(num(x)).unwrap());
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        state.leaves.iter().for_each(|cm| drop(tree.insert(*cm).unwrap()));
+        let at = state.leaves.iter().position(|l| *l == self.owned_note.note.commitment()).unwrap() as u32;
+        let made = exit_notes(&self.owned_note, lamports, (self.owned_note.note.owner_root, [lamports as u8; 24])).unwrap();
+        let spending = Spending::new(self.pool_scope, pay_binding(&self.pool_scope, &tx, lamports), &self.owned_note, at, &tree, made, lamports).unwrap();
+        let seed_spend = [lamports as u8; 32];
+        let spend = spending.prove_for(self.profile, seed_spend, true).unwrap();
+        let era = state.doors.as_ref().unwrap().told().era;
+        let adm = admission_for_spend(&self.pool_policy, &self.alice, era, &spending, seed_spend, Some((&clean, &bad)), [lamports as u8 ^ 0x55; 32]).unwrap();
+
+        let call = Call {
+            account_hex: show(&self.account), vk_hex: show(&self.prog.vk()), before_hex: show(&pre_com), commitment_hex: show(&post_com),
+            nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(proof_bytes),
+            asset: NATIVE, lamports: lamports as i64, amount: 0, payer: None,
+            pool_spend: Some(AcrossLeg {
+                account: self.notes_key, commitment: [0; 4], lamports: -(lamports as i64), asset: NATIVE, amount: 0,
+                shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+                    spend_wire_hex: hex::encode(spend.to_bytes()),
+                    change: Some(a_record(&spend.made[0])),
+                    admission_hex: Some(hex::encode(adm.to_bytes().unwrap())),
+                }),
+            }),
+            previous_root_hex: Some(self.start_evm.root_hex.clone()), evm: Some(end_evm),
+        };
+        Signed::new(self.vault_addr, "/evm/step", serde_json::to_string(&call).unwrap(), &self.author)
+            .action(self.vault_addr, "/evm/step")
+            .unwrap()
+    }
+}
+
+/// Transport test on the default `L1ZkProof` vault: a `two_step_native` port-fixture step (fixed
+/// 600/601 roots; does NOT execute EVM bytecode or check receiver credentials in-circuit) is paid
+/// by Alice's credential-admitted `DRGPOOL5` note (live `Doors` era/revocation check on L1
+/// `Op::Pay`), and after that in the same batch the issuer's next word begins a new list. Each of
+/// the two is good when it comes and provable on L1 (`Shown::of(..).whole(..)`); whoever comes
+/// with the old list after the word is refused.
+#[test]
+fn a_port_fixture_step_through_a_gated_pool_door_stays_good_when_the_issuer_speaks_after_it() {
+    let mut n = Network::new(true);
+    let g = GatedPortFixture::new(&mut n);
+    let step = g.step(&n.t.member.inst, &n.t.state, 600);
+    let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
+    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()) } };
+    let envelope = MempoolAction::SealedGgEnvelope {
+        envelope_wire_hex: hex::encode(SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes()),
+        payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+    };
+    let s = n.t.state.clone();
+    let public = |items: Vec<&MempoolAction>, sealed: &[&MempoolAction]| PublicPart {
+        slot: s.tip.slot + 1, inbox: s.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().cloned().map(Into::into).collect(),
+        open_tickets: sealed.iter().map(|_| 0).collect(), opened_ggm_hex: sealed.iter().map(|a| serde_json::to_vec(a).unwrap().into()).collect(), ..PublicPart::default()
+    };
+    let other_key = SigningKey::from_bytes(&[0x31; 32]).verifying_key().to_bytes();
+    let other = MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(other_key)), commitment: PLAIN, number: 1, signer_pubkey_hex: None };
+    for (p, goes) in [
+        (public(vec![&step], &[]), vec![true]),
+        (public(vec![&step, &envelope], &[&speaks]), vec![true, true]),
+        (public(vec![&step, &speaks, &other], &[]), vec![true, true, true]),
+        (public(vec![&speaks, &step, &other], &[]), vec![true, false, true]),
+    ] {
+        let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
+        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), goes, "{:?}", a.results);
+        assert_eq!(assemble(&mut n.t.member, &s, &p, &[], false).unwrap().header, a.header);
+        a.provable(&mut n.t.sequencer, &p).unwrap();
+        a.provable(&mut n.t.member, &p).unwrap();
+        if let Some(shown) = crate::l1_shown::Shown::of(&n.t.member, a.batch.claims(), &a.proofs).unwrap() {
+            shown.whole(&n.t.member.instance).unwrap();
+        }
+    }
+    let p = public(vec![&step], &[]);
+    let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
+    let q = PublicPart { slot: a.after.tip.slot + 1, inbox: a.after.ledger.inbox, items: vec![speaks.into(), other.into()], ..PublicPart::default() };
+    assert!(assemble(&mut n.t.sequencer, &a.after, &q, &[], true).unwrap().results.iter().all(Result::is_ok));
+    a.provable(&mut n.t.sequencer, &p).unwrap();
 }

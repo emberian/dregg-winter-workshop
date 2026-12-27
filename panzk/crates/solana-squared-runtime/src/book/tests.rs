@@ -18,6 +18,7 @@ mod venues_replay;
 mod work_parity;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
 use crate::config::load_ed25519_signing_key;
+use crate::wire::AcrossLeg;
 use dreggference_wire::pool5::pool5_pk_prf;
 use panzk_zkvm::solana_squared::flow_curve::{FlowKeyDeal, FlowSeatSecret};
 use dsig_realcrypto::mlkem_diversified::Wallet;
@@ -3776,6 +3777,651 @@ fn dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction() {
     // And once.
     let b = t.batch(&[], vec![action(&good)], &[]);
     assert!(b.results[0].is_err());
+    assert_eq!(held(&t.state, &base, dollars), 1_250_000);
+}
+
+/// A Lean-emitted `--mosaic-port-leg` fixed-transition port-program fixture bundle
+/// (`call.{slbc,slrn,mosvk,semstate}` + `verifier.desc`), settling through `Proof::Proven`
+/// (ClosingBook lane 18, `ProvenKey::bound_vk`). These fixtures fix `(before, after, seq 0->1, gains)`
+/// as constants to test L1 port-program transport and do NOT execute EVM bytecode in-circuit.
+pub(super) struct PortFixtureProgram {
+    pub(super) slbc: &'static [u8],
+    pub(super) slrn: &'static [u8],
+    pub(super) mosvk: &'static [u8],
+    pub(super) circuit_digest: Digest,
+    pub(super) reg: panzk_zkvm::solana_squared::step::span::recursive::mosaic::Registration,
+    pub(super) asset: u64,
+}
+
+impl PortFixtureProgram {
+    pub(super) fn load(name: &str, asset: u64) -> Self {
+        use std::sync::OnceLock;
+        use dsig_slab::LoadedSlabCircuit;
+        use panzk_zkvm::sem_vm::SemVmProgram;
+        use panzk_zkvm::solana_squared::step::span::recursive::mosaic::Program;
+        use panzk_zkvm::verifier_machine::Descriptor;
+
+        static NATIVE_BOOK: OnceLock<SemVmProgram> = OnceLock::new();
+        static TOKEN_BOOK: OnceLock<SemVmProgram> = OnceLock::new();
+        static TWO_STEP_BOOK: OnceLock<SemVmProgram> = OnceLock::new();
+
+        let (slbc, slrn, mosvk, book, desc_bytes): (&'static [u8], &'static [u8], &'static [u8], &'static SemVmProgram, &'static [u8]) = match name {
+            "fixed_step_native" => (
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_native/call.slbc"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_native/call.slrn"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_native/call.mosvk"),
+                NATIVE_BOOK.get_or_init(|| SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_native/call.semstate")).expect("fixed_step_native book")),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_native/verifier.desc"),
+            ),
+            "fixed_step_token" => (
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_token/call.slbc"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_token/call.slrn"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_token/call.mosvk"),
+                TOKEN_BOOK.get_or_init(|| SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_token/call.semstate")).expect("fixed_step_token book")),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/fixed_step_token/verifier.desc"),
+            ),
+            "two_step_native" => (
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/two_step_native/call.slbc"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/two_step_native/call.slrn"),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/two_step_native/call.mosvk"),
+                TWO_STEP_BOOK.get_or_init(|| SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/two_step_native/call.semstate")).expect("two_step_native book")),
+                include_bytes!("../../../panzk-zkvm/artifacts/sem_vm/port_fixtures/two_step_native/verifier.desc"),
+            ),
+            other => panic!("unknown port fixture bundle: {other}"),
+        };
+        let circuit_digest = *LoadedSlabCircuit::from_slbc_bytes(slbc).expect("port fixture SLBC").digest50();
+        let desc = Descriptor::from_bytes(desc_bytes).expect("emitted port fixture verifier.desc");
+        let reg = Program::with_ports(slbc, mosvk, 9, asset, book).expect("port fixture program").register(desc);
+        PortFixtureProgram { slbc, slrn, mosvk, circuit_digest, reg, asset }
+    }
+
+    pub(super) fn vk(&self) -> Root {
+        self.reg.vk()
+    }
+
+    pub(super) fn deploy(
+        &self,
+        vault: [u8; 32],
+        author: &SigningKey,
+        terms: &evm_vk_account::Terms,
+        root: [u8; 32],
+        number: u64,
+    ) -> (Root, Vec<u64>, crate::programs::EvmState, MempoolAction) {
+        use panzk_zkvm::solana_squared::step::span::recursive::mosaic::commitment;
+        use crate::programs::{Deploy, EvmState, Signed, show};
+
+        let evm = EvmState { terms_hex: hex::encode(terms.to_bytes()), seq: 0, root_hex: hex::encode(root) };
+        let state = evm.state(self.asset, &self.circuit_digest).unwrap();
+        let vk = self.vk();
+        let initial = commitment(&state);
+        let account = home_of(&vk, None, &initial, number);
+        let d = Deploy {
+            account_hex: show(&account),
+            vk_hex: show(&vk),
+            commitment_hex: show(&initial),
+            ports: true,
+            descriptor_hex: show(&self.reg.key().shapes[0]),
+            mosvk_hex: hex::encode(self.mosvk),
+            slbc_hex: hex::encode(self.slbc),
+            asset: self.asset,
+            number,
+            state: state.clone(),
+            evm: Some(evm.clone()),
+        };
+        let action = Signed::new(vault, "/evm/create", serde_json::to_string(&d).unwrap(), author)
+            .action(vault, "/evm/create")
+            .unwrap();
+        (account, state, evm, action)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prove_step(
+        &self,
+        inst: Root,
+        slot: u64,
+        account: Root,
+        nonce: u64,
+        tx: Root,
+        moves: Moves,
+        pre: &[u64],
+        post: &[u64],
+        seed: [u8; 32],
+    ) -> Vec<u8> {
+        let mut public = Vec::with_capacity(34);
+        public.extend_from_slice(&tx);
+        public.extend_from_slice(&[nonce, slot]);
+        public.extend_from_slice(&account);
+        public.extend_from_slice(&inst);
+        public.extend_from_slice(&[moves.lamports as u64, moves.amount as u64]);
+        public.extend_from_slice(pre);
+        public.extend_from_slice(post);
+        let leg = self.reg.leg(self.vk(), self.slrn, &public, seed).unwrap();
+        leg.node_bytes().unwrap()
+    }
+}
+
+/// On the default `L1ZkProof` vault, legacy committee-checked `EvmAccountCreate` (both unpinned
+/// and pinned 17-word `.slcl` for WETH9 and Base USDC) and `EvmAccountStep` are explicitly refused
+/// while the emitted 17-word WETH9 and Base USDC `BatchZkProof` fixtures still verify offline and
+/// reject 1-bit `pub_io`, 1-bit `posted`, and cross-token mutations.
+#[test]
+fn legacy_evm_account_weth9_and_usdc_are_refused_under_l1_proof() {
+    use panzk_zkvm::solana_squared::evm_vk_account::{
+        BatchZkProof, EvmProof, Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault, posted as evm_posted,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let m = &made.manifest;
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let (sequencer, member) = (env(1), env(2));
+    let state = DeskState::genesis(&member, m).unwrap();
+    let mut t = Two::new(sequencer, member, state);
+    assert!(t.member.proved && t.member.claimless, "default network settles by L1 proof");
+    let dollars = t.member.pool.as_ref().unwrap().shielded.asset;
+
+    // 1. Offline verification of the Lean-emitted 17-word WETH9 MPT circuit fixture.
+    let key = include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.key");
+    let slcl = include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl");
+    assert_eq!(hex::encode(Sha256::digest(key)), "8cd10e4e27289b4b07f65b8b87238f205dbd4744088c16032ff2689d61733744");
+    assert_eq!(hex::encode(Sha256::digest(slcl)), "9f81ca4ff419dc34aa3f845f682448cfeed370a3b7d16e054de4a1403c50fea4");
+    let circuit = load_evm_circuit(slcl).unwrap();
+    let pub_io: [u64; 17] = weth9_node_words(include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.pub")).try_into().unwrap();
+    let witness = weth9_node_words(include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.wit"));
+    let posted = weth9_node_words(include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.posted"));
+    circuit.check_witness(&pub_io, &witness).expect("emitted WETH9 witness satisfies the batch");
+
+    let token = decode_hex_exact("WETH9", "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap();
+    let reserve = [0x10u8; 20];
+    let alice = [0xA1u8; 20];
+    let gwei = 1_000_000_000u64;
+    let mut weth_terms = EvmTerms::weth9(1, token, reserve, NATIVE, gwei);
+    let mut supply = [0u8; 32];
+    supply[16..].copy_from_slice(&(1_000_000u128 * u128::from(gwei)).to_be_bytes());
+    let names: &[u8; 350] = include_bytes!("../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.names");
+    let [pin, vk, named_vk, before, named_before, after, named_after]: [Digest; 7] = names.as_chunks::<50>().0.try_into().unwrap();
+    assert_eq!(*circuit.digest50(), pin);
+    weth_terms.circuit = Some(pin);
+    assert_eq!((weth_terms.vk(), wide(&short(&vk))), (vk, named_vk));
+
+    let mut amt = [0u8; 32];
+    amt[16..].copy_from_slice(&(600u128 * u128::from(gwei)).to_be_bytes());
+    let xfers = vec![EvmTransfer { from: reserve, to: alice, amount: amt }];
+    let v0 = EvmVault::new(weth_terms, supply).unwrap();
+    let v1 = v0.follow(&xfers).unwrap();
+    let step = v0.step(xfers.clone());
+    let ran = step.run(&weth_terms).unwrap();
+    assert_eq!((ran.root, ran.moved), (v1.root(), 600));
+    assert_eq!(posted, evm_posted(&xfers).unwrap());
+    assert_eq!(pub_io.as_slice(), step.public_words(&weth_terms, &ran));
+    assert_eq!((v0.commitment(), wide(&short(&before)), v1.commitment(), wide(&short(&after))), (before, named_before, after, named_after));
+
+    let zk = BatchZkProof::prove(&circuit, pub_io, &witness, posted, 0, t.member.profile(), [0x44; 32]).unwrap();
+    let evm_proof = EvmProof::from_zk(zk.clone(), vec![], vec![]);
+    let circuits_map = std::collections::BTreeMap::from([(pin, std::sync::Arc::new(circuit))]);
+    let (zk_before, zk_ran, _) = zk.verify_run(&weth_terms, &circuits_map).unwrap();
+    assert_eq!((zk_before, zk_ran.root, zk_ran.moved), (v0.root(), v1.root(), 600));
+    let mut bad_pub = zk.clone();
+    bad_pub.pub_io[4] ^= 1;
+    assert!(bad_pub.verify_run(&weth_terms, &circuits_map).is_err(), "1-bit pub_io mutation must be refused");
+    let mut bad_posted = zk.clone();
+    *bad_posted.posted.last_mut().unwrap() ^= 1;
+    assert!(bad_posted.verify_run(&weth_terms, &circuits_map).is_err(), "1-bit posted mutation must be refused");
+    let wrong_usdc_terms = EvmTerms { circuit: Some(pin), ..EvmTerms::usdc_on_base(reserve, NATIVE, [0xAD; 20]) };
+    assert!(zk.verify_run(&wrong_usdc_terms, &circuits_map).is_err(), "WETH9 BatchZkProof must not verify under USDC terms");
+
+    // 2. Offline verification of the Lean-emitted 17-word Base USDC MPT circuit fixture.
+    let artifact = |ext: &str| {
+        let path = format!("{}/../../../dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.{ext}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (run scripts/emit-all dregg/usdc-base)"))
+    };
+    let usdc_slcl = artifact("slcl");
+    let usdc_circuit = load_evm_circuit(&usdc_slcl).unwrap();
+    let usdc_pub: [u64; 17] = weth9_node_words(&artifact("pub")).try_into().unwrap();
+    let (usdc_wit, usdc_posted) = (weth9_node_words(&artifact("wit")), weth9_node_words(&artifact("posted")));
+    usdc_circuit.check_witness(&usdc_pub, &usdc_wit).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../../dreggference/fixtures/evm/base-usdc-transfer.json")).unwrap();
+    let bytes = |v: &Value| hex::decode(format!("{:0>40}", v.as_str().unwrap().trim_start_matches("0x"))).unwrap();
+    let address = |v: &Value| -> [u8; 20] { bytes(v).try_into().unwrap() };
+    let usdc_root: [u8; 32] = bytes(&fixture["stateRoot"]).try_into().unwrap();
+    let usdc_after: [u8; 32] = usdc_pub[4..8].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().try_into().unwrap();
+    let admin = address(&fixture["accounts"][0]["storageProof"][0]["value"]);
+    let usdc_terms = EvmTerms { circuit: Some(*usdc_circuit.digest50()), ..EvmTerms::usdc_on_base(address(&fixture["sender"]), dollars, admin) };
+    let usdc_zk = BatchZkProof::prove(&usdc_circuit, usdc_pub, &usdc_wit, usdc_posted, 0, t.member.profile(), [0x44; 32]).unwrap();
+    let usdc_map = std::collections::BTreeMap::from([(*usdc_circuit.digest50(), std::sync::Arc::new(usdc_circuit))]);
+    let (u_before, u_ran, _) = usdc_zk.verify_run(&usdc_terms, &usdc_map).unwrap();
+    assert_eq!((u_before, u_ran.root, u_ran.moved), (usdc_root, usdc_after, 1_250_000));
+    let mut bad_u_pub = usdc_zk.clone();
+    bad_u_pub.pub_io[4] ^= 1;
+    assert!(bad_u_pub.verify_run(&usdc_terms, &usdc_map).is_err());
+    let mut bad_u_posted = usdc_zk.clone();
+    *bad_u_posted.posted.last_mut().unwrap() ^= 1;
+    assert!(bad_u_posted.verify_run(&usdc_terms, &usdc_map).is_err());
+
+    // 3. Legacy committee-only EvmAccountCreate (unpinned/pinned WETH9 & USDC) and EvmAccountStep are refused on L1ZkProof.
+    let legacy = vec![
+        MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(EvmTerms { circuit: None, ..weth_terms }.to_bytes()),
+            initial_supply_hex: Some(hex::encode(supply)), initial_root_hex: None, circuit_slcl_hex: None, number: 0,
+        },
+        MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(weth_terms.to_bytes()),
+            initial_supply_hex: Some(hex::encode(supply)), initial_root_hex: None, circuit_slcl_hex: Some(hex::encode(slcl)), number: 0,
+        },
+        MempoolAction::EvmAccountCreate {
+            terms_hex: hex::encode(usdc_terms.to_bytes()),
+            initial_supply_hex: None, initial_root_hex: Some(hex::encode(usdc_root)), circuit_slcl_hex: Some(hex::encode(&usdc_slcl)), number: 0,
+        },
+        MempoolAction::EvmAccountStep {
+            account: [9; 4], salt: [1; 4], fee: 0, moved: 600,
+            after_root_hex: hex::encode(v1.root()), evm_proof_hex: hex::encode(evm_proof.to_bytes()),
+            payer: None, pool_spend: None,
+        },
+    ];
+    let refused = t.batch(&[], legacy, &[]);
+    for r in &refused.results {
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("a registered EVM account requires a circuit and a recursive program proof")),
+            "{r:?}"
+        );
+    }
+    assert!(t.state.evm_circuits.is_empty() && t.state.evm_accounts.is_empty());
+}
+
+/// Transport test on the default `L1ZkProof` vault: `fixed_step_native` fixes the roots as
+/// constants and does NOT open MPT tries or execute WETH9 bytecode in-circuit. Exercises atomic
+/// 3-leg `zkSVM (-75) × DRGPOOL5 L1 Op::Pay (-530) × Proof::Proven bound port fixture (+600)`
+/// settlement through ClosingBook lane 18 + `Shown::of(..).whole(..)`, plus imbalance, signature,
+/// proof, wrong-slot, cross-bundle, previous-root, and spoofed-law refusals.
+#[test]
+fn atomic_zksvm_port_fixture_drgpool5_transport_settles_on_l1_proof() {
+    use panzk_zkvm::solana_squared::evm_vk_account::{Terms as EvmTerms, Transfer as EvmTransfer, Vault as EvmVault};
+    use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
+    use panzk_zkvm::solana_squared::step::span::recursive::mosaic::commitment;
+    use crate::programs::{Call, EvmState, Signed, show};
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let m = &made.manifest;
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let (sequencer, member) = (env(1), env(2));
+    let state = DeskState::genesis(&member, m).unwrap();
+    let mut t = Two::new(sequencer, member, state);
+    assert!(t.member.proved && t.member.claimless, "default network settles by L1 proof");
+    let vault = m.vault_address().unwrap();
+    let author = SigningKey::from_bytes(&[0x39; 32]);
+    let payer = SigningKey::from_bytes(&[0x31; 32]);
+    let payer_pk = payer.verifying_key().to_bytes();
+    let payer_vk = vk_of(&VkDesc::Signer(payer_pk));
+    let payer_acc = home_of(&payer_vk, None, &PLAIN, 0);
+
+    let token = decode_hex_exact("WETH9", "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap();
+    let reserve = [0x10u8; 20];
+    let alice = [0xA1u8; 20];
+    let gwei = 1_000_000_000u64;
+    let evm_terms = EvmTerms::weth9(1, token, reserve, NATIVE, gwei);
+    let mut supply = [0u8; 32];
+    supply[16..].copy_from_slice(&(1_000_000u128 * u128::from(gwei)).to_be_bytes());
+    let mut amt = [0u8; 32];
+    amt[16..].copy_from_slice(&(600u128 * u128::from(gwei)).to_be_bytes());
+    let xfers = vec![EvmTransfer { from: reserve, to: alice, amount: amt }];
+    let v0 = EvmVault::new(evm_terms, supply).unwrap();
+    let v1 = v0.follow(&xfers).unwrap();
+
+    // Batch 1: fund the payer and deploy the fixed_step_native port-fixture program via /evm/create (Proof::Proven / ClosingBook lane 18).
+    let prog = PortFixtureProgram::load("fixed_step_native", NATIVE);
+    let prog_terms = EvmTerms { circuit: Some(prog.circuit_digest), ..evm_terms };
+    let (evm_key, pre_state, start_evm, deploy_evm) = prog.deploy(vault, &author, &prog_terms, v0.root(), 0);
+    let pre_com = commitment(&pre_state);
+    let create_payer = MempoolAction::CreateAccount {
+        vk: payer_vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(payer_pk)),
+    };
+    let b1 = t.batch(&[(address_of(&payer_acc), 20_000)], vec![create_payer, deploy_evm], &[]);
+    assert!(b1.results[0].is_ok() && b1.results[1].is_ok(), "{:?}", b1.results);
+    assert_eq!(t.state.ledger.get(&evm_key).unwrap().as_vk().unwrap().vk, wide(&prog.vk()));
+    assert_eq!(t.commitment(&evm_key), wide(&pre_com));
+    let pool_notes_key = t.member.pool.as_ref().unwrap().notes;
+
+    // Batch 2: shield a 1_000-lamport DRGPOOL5 note from payer.
+    let (sk, guard) = ([0x51; 32], [0x62; 32]);
+    let note_salt = [0x09; 24];
+    let note = DrgPool5Note::standard(note_asset(NATIVE), 1_000, owner_of(&sk, &guard), note_salt);
+    let owned = OwnedNote { note, key: sk, guard };
+    let shield_salt = amm::shield_salt(&[note], 0);
+    let shield_tx = tx_of(&shield_salt, &[], [payer_acc, pool_notes_key].into_iter());
+    let shield_leg = Claim::Leg {
+        tx: shield_tx, key: payer_acc, commitment: PLAIN, moves: Moves::lamports(-1_000),
+        before: PLAIN, vk: payer_vk, nonce: 0, slot: t.state.tip.slot + 1,
+    };
+    let shield_sig = payer.sign(&wide(&shield_leg.digest(&t.member.inst).unwrap())).to_bytes();
+    let shield_act = MempoolAction::Shield {
+        from: payer_acc, from_new_commitment: PLAIN,
+        notes: vec![PaidNote { asset: NATIVE, amount: 1_000, owner_hex: hex::encode(owner_of(&sk, &guard)), salt_hex: hex::encode(note_salt) }],
+        records: vec![a_record(&note.commitment())],
+        fee: 0, auth_hex: hex::encode(shield_sig), signer_pubkey_hex: Some(hex::encode(payer_pk)),
+    };
+    let b2 = t.batch(&[], vec![shield_act], &[]);
+    assert!(b2.results[0].is_ok(), "{:?}", b2.results);
+
+    // Batch 3: ONE atomic 3-leg zkSVM (-75 = -70 - 5 fee) + DRGPOOL5 L1 Op::Pay (-530) -> fixed_step_native port fixture (Proof::Proven, +600).
+    let end_evm = EvmState { terms_hex: start_evm.terms_hex.clone(), seq: 1, root_hex: hex::encode(v1.root()) };
+    let post_state = end_evm.state(NATIVE, &prog.circuit_digest).unwrap();
+    let post_com = commitment(&post_state);
+    let evm_moves = Moves::lamports(600);
+    let atomic_salt = crate::below::program_salt(evm_key, prog.vk(), pre_com, post_com, 0, evm_moves);
+    let atomic_slot = t.state.tip.slot + 1;
+    let atomic_tx = tx_of(&atomic_salt, &[], [evm_key, payer_acc, pool_notes_key].into_iter());
+    let proof_bytes = prog.prove_step(t.member.inst, atomic_slot, evm_key, 0, atomic_tx, evm_moves, &pre_state, &post_state, [0x45; 32]);
+    let payer_leg = Claim::Leg {
+        tx: atomic_tx, key: payer_acc, commitment: PLAIN, moves: Moves::lamports(-75),
+        before: PLAIN, vk: payer_vk, nonce: 1, slot: atomic_slot,
+    };
+    let payer_sig = payer.sign(&wide(&payer_leg.digest(&t.member.inst).unwrap())).to_bytes();
+    let spend = t.state.notes.as_ref().unwrap().pay_out(&owned, 530, &atomic_tx, [0x33; 24], t.member.profile(), [0x88; 32]).unwrap();
+    let change_rec = a_record(&spend.made[0]);
+    let payer_across = AcrossLeg {
+        account: payer_acc, commitment: PLAIN, lamports: -75, asset: NATIVE, amount: 0,
+        shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(payer_pk), signature_hex: hex::encode(payer_sig) },
+    };
+    let pool_across = AcrossLeg {
+        account: pool_notes_key, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
+        shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+            spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(change_rec), admission_hex: None,
+        }),
+    };
+    let call_req = Call {
+        account_hex: show(&evm_key), vk_hex: show(&prog.vk()), before_hex: show(&pre_com), commitment_hex: show(&post_com),
+        nonce: 0, fee: 5, salt_hex: show(&atomic_salt), tx_hex: show(&atomic_tx), proof_hex: hex::encode(&proof_bytes),
+        asset: NATIVE, lamports: 600, amount: 0,
+        payer: Some(payer_across), pool_spend: Some(pool_across),
+        previous_root_hex: Some(start_evm.root_hex.clone()), evm: Some(end_evm),
+    };
+    let good_step = Signed::new(vault, "/evm/step", serde_json::to_string(&call_req).unwrap(), &author)
+        .action(vault, "/evm/step")
+        .unwrap();
+
+    // Refusal checks BEFORE settlement: 1-unit imbalance, bad signature, tampered ProgramCall proof, and wrong previous root.
+    let mut bad_root_call = call_req;
+    bad_root_call.previous_root_hex = Some(hex::encode(v1.root()));
+    assert!(Signed::new(vault, "/evm/step", serde_json::to_string(&bad_root_call).unwrap(), &author).action(vault, "/evm/step").is_err());
+
+    let mut imbalanced = good_step.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut imbalanced {
+        legs[1].lamports = -74;
+    }
+    let mut bad_sig = good_step.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut bad_sig
+        && let AcrossProof::Signed { signature_hex, .. } = &mut legs[1].shown
+    {
+        let mut raw = hex::decode(&*signature_hex).unwrap();
+        raw[0] ^= 1;
+        *signature_hex = hex::encode(raw);
+    }
+    let mut bad_prog = good_step.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut bad_prog
+        && let AcrossProof::Proven(p) = &mut legs[0].shown
+    {
+        let mut raw = hex::decode(&*p).unwrap();
+        // Flip 1 bit of the first absorbed transcript word without changing descriptor or statement.
+        let at = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
+        raw[8 + 8 * at] ^= 1;
+        *p = hex::encode(raw);
+    }
+    // Lane-18 place and key binding: a valid proof of the same bundle for another slot, and a valid proof of another bundle, must both be refused.
+    let wrong_slot_proof = prog.prove_step(t.member.inst, atomic_slot + 1, evm_key, 0, atomic_tx, evm_moves, &pre_state, &post_state, [0x47; 32]);
+    let mut bad_slot_prog = good_step.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut bad_slot_prog
+        && let AcrossProof::Proven(p) = &mut legs[0].shown
+    {
+        *p = hex::encode(wrong_slot_proof);
+    }
+    let other_bundle = PortFixtureProgram::load("two_step_native", NATIVE);
+    let other_v0 = EvmVault::new(EvmTerms::equity([0x32; 20], [0x10; 20], NATIVE, gwei, [0; 50]), supply).unwrap();
+    let other_v1 = other_v0.follow(&[EvmTransfer { from: [0x10; 20], to: [0xA1; 20], amount: amt }]).unwrap();
+    let other_pre = [1, 2, 3, 4, 0].into_iter().chain(dsig_solana_wire::claim_run::dg(&other_v0.root())).collect::<Vec<_>>();
+    let other_post = [1, 2, 3, 4, 1].into_iter().chain(dsig_solana_wire::claim_run::dg(&other_v1.root())).collect::<Vec<_>>();
+    let other_proof = other_bundle.prove_step(t.member.inst, atomic_slot, evm_key, 0, atomic_tx, evm_moves, &other_pre, &other_post, [0x48; 32]);
+    let mut bad_bundle_prog = good_step.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut bad_bundle_prog
+        && let AcrossProof::Proven(p) = &mut legs[0].shown
+    {
+        *p = hex::encode(other_proof);
+    }
+    let public_bad = PublicPart {
+        slot: atomic_slot, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000],
+        items: vec![imbalanced.into(), bad_sig.into(), bad_prog.into(), bad_slot_prog.into(), bad_bundle_prog.into()], ..PublicPart::default()
+    };
+    let bad_a = assemble(&mut t.sequencer, &t.state, &public_bad, &[], true).unwrap();
+    assert!(bad_a.results.iter().all(Result::is_err), "{:?}", bad_a.results);
+    assert!(bad_a.results[2].as_ref().unwrap_err().contains("program proof refused"), "{:?}", bad_a.results[2]);
+    assert!(bad_a.results[3].as_ref().unwrap_err().contains("place mismatch"), "{:?}", bad_a.results[3]);
+    assert!(bad_a.results[4].as_ref().unwrap_err().contains("unregistered bound program"), "{:?}", bad_a.results[4]);
+    assert_eq!(bad_a.after.ledger.get(&evm_key).unwrap().as_vk().unwrap().nonce, 0);
+    assert_eq!(net(&bad_a.after.ledger.get(&payer_acc).unwrap().holds(), NATIVE), 19_000);
+
+    // Settle the valid atomic 3-leg zkSVM × fixed_step_native (Proof::Proven) × DRGPOOL5 (L1 Op::Pay) transaction.
+    let public_ok = PublicPart {
+        slot: atomic_slot, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000],
+        items: vec![good_step.into()], ..PublicPart::default()
+    };
+    let a = assemble(&mut t.sequencer, &t.state, &public_ok, &[], true).unwrap();
+    let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public_ok.to_bytes()).unwrap(), &[], false).unwrap();
+    assert_eq!(a.header, b.header);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert_eq!(net(&a.after.ledger.get(&payer_acc).unwrap().holds(), NATIVE), 18_925);
+    assert_eq!(net(&a.after.ledger.get(&evm_key).unwrap().holds(), NATIVE), 600);
+    assert_eq!(net(&a.after.ledger.get(&pool_notes_key).unwrap().holds(), NATIVE), 470);
+    assert_eq!(a.after.ledger.get(&evm_key).unwrap().as_vk().unwrap().nonce, 1);
+    assert_eq!(a.after.ledger.get(&evm_key).unwrap().as_vk().unwrap().commitment, wide(&post_com));
+    assert!(a.after.leaves.iter().any(|l| l == &spend.made[0]), "change note must land in tree");
+
+    // Wire roundtrips, L1 Shown::of(..).whole(..) verification (CLAIMS_LEG + claim_run::shielded::PAY + ProgramCall::check_node).
+    let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
+    assert_eq!(again(&mut t.member, &t.state, &told, &a.header).unwrap().to_bytes(), a.after.to_bytes());
+    assert_eq!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().to_bytes(), a.after.to_bytes());
+    let proofs: Vec<Proof> = a.proofs.iter().map(|p| crate::wire::decode_claim_proof(&crate::wire::encode_claim_proof(p).unwrap()).unwrap()).collect();
+    assert!(proofs.iter().any(|p| matches!(p, Proof::Proven(_))));
+    assert!(proofs.iter().any(|p| matches!(p, Proof::Shielded(_))));
+    assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
+    let shown = crate::l1_shown::Shown::of(&t.member, a.batch.claims(), &proofs).unwrap().expect("L1 claims script");
+    shown.whole(&t.member.instance).unwrap();
+
+    // Spoofed non-WETH9 token code is refused by EvmState::state (and Terms::law).
+    let spoof_terms = EvmTerms { code: [0xEE; 32], ..prog_terms };
+    assert!(spoof_terms.law().is_none());
+    let spoof_state = EvmState { terms_hex: hex::encode(spoof_terms.to_bytes()), seq: 0, root_hex: hex::encode(v0.root()) };
+    assert!(spoof_state.state(NATIVE, &prog.circuit_digest).unwrap_err().contains("supported token"));
+}
+
+/// Transport test on the default `L1ZkProof` vault: `fixed_step_token` fixes the roots as
+/// constants and does NOT open MPT tries or execute USDC bytecode in-circuit. Exercises atomic
+/// 3-leg one-time-key dollars payer + `DRGPOOL5` L1 `Op::Pay` lamports note + `Proof::Proven`
+/// bound port fixture settlement through ClosingBook lane 18 + `Shown::of(..).whole(..)`, plus
+/// single-part mutation, cross-asset note forgery, wrong-slot proof, and replay refusals.
+#[test]
+fn dollars_shielded_note_and_port_fixture_token_transport_settle_on_l1_proof() {
+    use panzk_zkvm::solana_squared::evm_vk_account::Terms as EvmTerms;
+    use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
+    use panzk_zkvm::solana_squared::step::span::recursive::mosaic::commitment;
+    use crate::programs::{Call, EvmState, Signed, show};
+
+    let pub_path = format!("{}/../../../dreggference/crates/dreggference-sdk/artifacts/evm/usdc_base.pub", env!("CARGO_MANIFEST_DIR"));
+    let public: [u64; 17] = weth9_node_words(&std::fs::read(&pub_path).unwrap_or_else(|e| panic!("{pub_path}: {e}"))).try_into().unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../../../../dreggference/fixtures/evm/base-usdc-transfer.json")).unwrap();
+    let bytes = |v: &Value| hex::decode(format!("{:0>40}", v.as_str().unwrap().trim_start_matches("0x"))).unwrap();
+    let address = |v: &Value| -> [u8; 20] { bytes(v).try_into().unwrap() };
+    let root: [u8; 32] = bytes(&fixture["stateRoot"]).try_into().unwrap();
+    let after_root: [u8; 32] = public[4..8].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(public[..4].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(), root);
+    let admin = address(&fixture["accounts"][0]["storageProof"][0]["value"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let m = &made.manifest;
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let (sequencer, member) = (env(1), env(2));
+    let state = DeskState::genesis(&member, m).unwrap();
+    let mut t = Two::new(sequencer, member, state);
+    assert!(t.member.proved && t.member.claimless, "default network settles by L1 proof");
+    let vault = m.vault_address().unwrap();
+    let author = SigningKey::from_bytes(&[0x3A; 32]);
+    let pool = t.member.pool.clone().unwrap();
+    let dollars = pool.shielded.asset;
+    assert_eq!(dollars, 7_777);
+
+    // Deploy the fixed_step_token port-fixture program via /evm/create and a one-time-key trader account `me`.
+    let prog = PortFixtureProgram::load("fixed_step_token", dollars);
+    let terms = EvmTerms { circuit: Some(prog.circuit_digest), ..EvmTerms::usdc_on_base(address(&fixture["sender"]), dollars, admin) };
+    let (base, pre_state, start_evm, deploy_base) = prog.deploy(vault, &author, &terms, root, 0);
+    let pre_com = commitment(&pre_state);
+    let keys = Keys::new([0x31; 32]);
+    let me = home_of(&keys.vk(), None, &PLAIN, 0);
+    let create = MempoolAction::CreateAccount { vk: keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
+    let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    let b = t.batch(&[begins.as_slice(), &[(address_of(&me), 20 * SOL)]].concat(), vec![create, deploy_base], &[]);
+    assert!(b.results.iter().all(Result::is_ok), "{:?}", b.results);
+    assert_eq!(t.commitment(&base), wide(&pre_com));
+
+    // Trade SOL for dollars on the proved pool using a one-time-key FissionOrder (no Ed25519 committee orders).
+    let proved_pool = pool.proved.unwrap();
+    let until = t.state.ledger.slot + 3;
+    let order = orders::Order { market: proved_pool.at, asset: dollars, sell: false, amount: 2 * SOL, least: 1_250_000, fee: 500, last: until };
+    let trade = MempoolAction::FissionOrder {
+        owner_key: me, signer_pubkey_hex: String::new(), sell: false, amount: 2 * SOL, least: 1_250_000, fee: 500, until,
+        signature_hex: hex::encode(keys.sign(0, &order.said(&t.member.inst, &me, 0)).unwrap().to_bytes()),
+    };
+    let b = t.batch(&[], vec![trade], &[]);
+    assert!(b.results[0].is_ok(), "{:?}", b.results);
+
+    let sign_ot = |t: &Two, tx: Root, moves: Moves| {
+        let nonce = t.state.ledger.get(&me).unwrap().as_vk().unwrap().nonce;
+        let leg = Claim::Leg { tx, key: me, commitment: PLAIN, moves, before: PLAIN, vk: keys.vk(), nonce, slot: t.state.tip.slot + 1 };
+        hex::encode(keys.sign(nonce, &leg.digest(&t.member.inst).unwrap()).unwrap().to_bytes())
+    };
+    let (sk, guard) = ([0x51; 32], [0x62; 32]);
+    let note = DrgPool5Note::standard(note_asset(NATIVE), 1_000, owner_of(&sk, &guard), [0x09; 24]);
+    let shield = MempoolAction::Shield {
+        from: me, from_new_commitment: PLAIN,
+        notes: vec![PaidNote { asset: NATIVE, amount: 1_000, owner_hex: hex::encode(owner_of(&sk, &guard)), salt_hex: hex::encode([0x09; 24]) }],
+        records: vec![a_record(&note.commitment())],
+        fee: 0,
+        auth_hex: sign_ot(&t, tx_of(&amm::shield_salt(&[note], 1), &[], [me, pool.notes].into_iter()), Moves::lamports(-1_000)),
+        signer_pubkey_hex: None,
+    };
+    let b = t.batch(&[], vec![shield], &[]);
+    assert!(b.results[0].is_ok(), "{:?}", b.results);
+
+    // 1.25 dollars to fixed_step_token port fixture (Proof::Proven), 530 lamports out of the shielded note (L1 Op::Pay) to `me`, and 5 fee.
+    let end_evm = EvmState { terms_hex: start_evm.terms_hex.clone(), seq: 1, root_hex: hex::encode(after_root) };
+    let post_state = end_evm.state(dollars, &prog.circuit_digest).unwrap();
+    let post_com = commitment(&post_state);
+    let base_moves = Moves { lamports: 0, asset: dollars, amount: 1_250_000 };
+    let salt = crate::below::program_salt(base, prog.vk(), pre_com, post_com, 0, base_moves);
+    let slot = t.state.tip.slot + 1;
+    let tx = tx_of(&salt, &[], [base, me, pool.notes].into_iter());
+    let owned = OwnedNote { note, key: sk, guard };
+    let spend = t.state.notes.as_ref().unwrap().pay_out(&owned, 530, &tx, [0x33; 24], t.member.profile(), [0x88; 32]).unwrap();
+    let proof_bytes = prog.prove_step(t.member.inst, slot, base, 0, tx, base_moves, &pre_state, &post_state, [0x46; 32]);
+
+    // Check the signed /evm/step Call envelope validates cleanly.
+    let call_envelope = Call {
+        account_hex: show(&base), vk_hex: show(&prog.vk()), before_hex: show(&pre_com), commitment_hex: show(&post_com),
+        nonce: 0, fee: 5, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(&proof_bytes),
+        asset: dollars, lamports: 0, amount: 1_250_000,
+        payer: Some(AcrossLeg {
+            account: me, commitment: PLAIN, lamports: 525, asset: dollars, amount: -1_250_000,
+            shown: AcrossProof::OneTime(sign_ot(&t, tx, Moves { lamports: 525, asset: dollars, amount: -1_250_000 })),
+        }),
+        pool_spend: Some(AcrossLeg {
+            account: pool.notes, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
+            shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+                spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])), admission_hex: None,
+            }),
+        }),
+        previous_root_hex: Some(start_evm.root_hex.clone()), evm: Some(end_evm),
+    };
+    let good_via_call = Signed::new(vault, "/evm/step", serde_json::to_string(&call_envelope).unwrap(), &author)
+        .action(vault, "/evm/step")
+        .unwrap();
+
+    // The parts that a transaction may get wrong — every single one must fail atomically with zero state change.
+    #[derive(Clone)]
+    struct Parts { proof: Vec<u8>, spend: amm::Spend, paid: i64, lamports: i64, out: u64, moved: i64, post: Root, note_asset: u64, signature: String }
+    let good = Parts {
+        signature: sign_ot(&t, tx, Moves { lamports: 525, asset: dollars, amount: -1_250_000 }),
+        proof: proof_bytes, spend, paid: -1_250_000, lamports: 530, out: 530, moved: 1_250_000, post: post_com, note_asset: NATIVE,
+    };
+    let action = |p: &Parts| MempoolAction::AcrossInstances {
+        salt, fee: 5,
+        legs: vec![
+            AcrossLeg { account: base, commitment: p.post, lamports: 0, asset: dollars, amount: p.moved, shown: AcrossProof::Proven(hex::encode(&p.proof)) },
+            AcrossLeg { account: me, commitment: PLAIN, lamports: p.lamports - 5, asset: dollars, amount: p.paid, shown: AcrossProof::OneTime(p.signature.clone()) },
+            AcrossLeg {
+                account: pool.notes, commitment: [0; 4], lamports: -(p.out as i64), asset: p.note_asset, amount: 0,
+                shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+                    spend_wire_hex: hex::encode(p.spend.to_bytes()), change: Some(a_record(&p.spend.made[0])), admission_hex: None,
+                }),
+            },
+        ],
+    };
+    assert_eq!(action(&good), good_via_call);
+
+    let signed = |mut p: Parts| {
+        p.signature = sign_ot(&t, tx, Moves { lamports: p.lamports - 5, asset: dollars, amount: p.paid });
+        p
+    };
+    let mut wrong = vec![
+        signed(Parts { paid: -1_249_999, ..good.clone() }),
+        signed(Parts { lamports: 531, ..good.clone() }),
+        Parts { signature: sign_ot(&t, tx, Moves::lamports(525)), ..good.clone() },
+        Parts { out: 531, ..good.clone() },
+        Parts { moved: 1_250_001, ..good.clone() },
+        Parts { post: pre_com, ..good.clone() },
+        Parts { note_asset: dollars, ..good.clone() },
+    ];
+    let mut p = good.clone();
+    p.spend.nullifiers.swap(0, 1);
+    wrong.push(p);
+    let mut p = good.clone();
+    let at = u64::from_le_bytes(p.proof[40..48].try_into().unwrap()) as usize;
+    p.proof[8 + 8 * at] ^= 1;
+    wrong.push(p);
+    let mut p = good.clone();
+    p.proof = prog.prove_step(t.member.inst, slot + 1, base, 0, tx, base_moves, &pre_state, &post_state, [0x49; 32]);
+    wrong.push(p);
+
+    let public_part = |items: Vec<MempoolAction>| PublicPart {
+        slot, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().map(Into::into).collect(), ..PublicPart::default()
+    };
+    let nothing = assemble(&mut t.sequencer, &t.state, &public_part(vec![]), &[], true).unwrap();
+    let bad = assemble(&mut t.sequencer, &t.state, &public_part(wrong.iter().map(action).collect()), &[], true).unwrap();
+    for (i, r) in bad.results.iter().enumerate() {
+        println!("part {i}: {}", r.as_ref().expect_err("a transaction with a part that is wrong"));
+    }
+    assert_eq!(bad.results.len(), wrong.len());
+    for k in [me, base, pool.notes] {
+        assert_eq!(bad.after.ledger.get(&k), t.state.ledger.get(&k));
+    }
+    assert_eq!(bad.after.ledger.commitment(), nothing.after.ledger.commitment());
+    assert_eq!(bad.after.notes.as_ref().unwrap().commitment(), t.state.notes.as_ref().unwrap().commitment());
+
+    // Settle the whole atomic 3-leg transaction under real L1 proof (ClosingBook lane 18 + L1 Op::Pay).
+    let held = |s: &DeskState, k: &Root, a| net(&s.ledger.get(k).unwrap().holds(), a);
+    let before_st = t.state.clone();
+    let b = t.batch(&[], vec![good_via_call.clone()], &[]);
+    assert!(b.results[0].is_ok(), "{:?}", b.results);
+    let change = |k: &Root, a| held(&t.state, k, a) - held(&before_st, k, a);
+    assert_eq!((change(&me, dollars), change(&me, NATIVE)), (-1_250_000, 525));
+    assert_eq!((change(&base, dollars), change(&base, NATIVE)), (1_250_000, 0));
+    assert_eq!((change(&pool.notes, dollars), change(&pool.notes, NATIVE)), (0, -530));
+    assert_eq!(t.commitment(&base), wide(&post_com));
+    assert_eq!(t.state.ledger.get(&base).unwrap().as_vk().unwrap().nonce, 1);
+    let shown = crate::l1_shown::Shown::of(&t.member, b.batch.claims(), &b.proofs).unwrap().expect("L1 claims script for Op::Pay");
+    shown.whole(&t.member.instance).unwrap();
+    // And once.
+    let b2 = t.batch(&[], vec![good_via_call], &[]);
+    assert!(b2.results[0].is_err(), "{:?}", b2.results);
     assert_eq!(held(&t.state, &base, dollars), 1_250_000);
 }
 
