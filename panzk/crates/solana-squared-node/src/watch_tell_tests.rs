@@ -213,12 +213,12 @@ fn a_command_that_hangs_is_stopped() {
     let late = dir.path().join("late");
     let t = Teller { patience: Duration::from_millis(300), ..teller(&format!("(sleep 2; touch {}) & wait", late.display()), None) };
     let begun = Instant::now();
-    has(&t.run("x").unwrap_err(), &["was stopped"]);
+    has(&told_by(&t.command, "x", t.patience).unwrap_err(), &["was stopped"]);
     assert!(begun.elapsed() < Duration::from_millis(1_500));
     std::thread::sleep(Duration::from_millis(2_500));
     assert!(!late.exists(), "what the command started went on");
-    teller("exit 0", None).run(&"x".repeat(1 << 20)).unwrap();
-    has(&teller("exit 3", None).run("x").unwrap_err(), &["3"]);
+    told_by("exit 0", &"x".repeat(1 << 20), PATIENCE).unwrap();
+    has(&told_by("exit 3", "x", PATIENCE).unwrap_err(), &["3"]);
 }
 
 /// A watch that is started again tells nothing twice, and does not take a network for whole before it has looked for a lease.
@@ -293,6 +293,15 @@ fn idle_purse_warns_before_empty_and_clears_after_funding() {
     update(&mut w, 15_000, 36);
     assert!(w.troubles.iter().all(|x| x.over_ms.is_some()));
     assert!(w.well());
+
+    // A purse that is filled for 18 hours is not short when it is full.
+    let (mut w, mut t) = (Watch { purse_hours: 9, ..a_watch() }, teller("true", None));
+    for (ms, hours) in [(100, 18), (200, 10)] {
+        update(&mut w, ms, hours);
+    }
+    assert!(hears(&mut t, &mut w, 6_300).is_none() && w.well());
+    update(&mut w, 7_000, 9);
+    has(&hears(&mut t, &mut w, 13_000).unwrap(), &["9 hours left"]);
 }
 
 /// A settler that Solana refuses for want of lamports is told of at once, however many hours its purse is said to last, and that it was paid.

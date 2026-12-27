@@ -100,6 +100,8 @@ pub enum Ops {
     },
     /// When a network is over: print what each of its keys has on Solana, and with `--execute` send all of it to one address. Refuses while the vault holds anybody's lamports or nodes answer.
     Sweep(crate::sweep::Options),
+    /// Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the funder's key, and never more than so much in 24 hours. For a timer.
+    Refill(crate::refill::Options),
     /// An account as a certified batch has it, with what proves it. Keep what this prints: `escape --kept` takes the account out of a frozen vault by it, as long as no later batch has settled.
     Account {
         #[arg(long)]
@@ -391,6 +393,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
         Ops::Watch(o) => crate::watch::run(&o),
         Ops::Sweep(o) => crate::sweep::run(&o),
+        Ops::Refill(o) => crate::refill::run(&o),
         Ops::Wal { dir, records } => {
             let (all, torn) = Wal::read(&dir).map_err(|e| e.to_string())?;
             wal_lines(&all, records).iter().for_each(|l| println!("{l}"));

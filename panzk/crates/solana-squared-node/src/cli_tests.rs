@@ -594,12 +594,21 @@ fn the_staging_script_runs_commands_of_this_program() {
     let mut seen = std::collections::BTreeSet::new();
     let to = Pubkey::new_from_array([7; 32]).to_string();
     let deploy = vec!["--vault", "checks", "deploy"];
-    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"]] {
+    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"], vec!["--producer-hours", "18", "refill"], vec!["--producer-hours", "18", "bootstrap"], vec!["--lottery-only", "network"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         // What earlier networks left there is named by its address on Solana.
         let there = Pubkey::new_from_array([9; 32]).to_string();
         let shared: Vec<_> = ["SSQ_SHARED_VAULT", "SSQ_SHARED_TRAMPOLINE", "SSQ_SHARED_VERIFIER", "SSQ_SEALER"].into_iter().map(|v| (v, Path::new(&there))).collect();
-        let (ok, said) = stage(&args, if sub == ["--vault", "checks"] { &shared } else { &[] });
+        let limit = [("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"))];
+        let (ok, said) = stage(&args, if sub == ["--vault", "checks"] { &shared } else if sub.last() == Some(&"refill") { &limit } else { &[] });
+        if said.contains(" keygen ") {
+            // Which clock a network has is said once and for good, and the length of a slot goes with it.
+            let lottery = sub.contains(&"--lottery-only");
+            assert!(said.contains(" --lottery-only") == lottery && said.contains(if lottery { "--slot-len 2 " } else { "--slot-len 1 " }), "{said}");
+        }
+        if sub.contains(&"--producer-hours") {
+            assert!(said.contains("--producer-hours 18") && (sub[2] != "refill" || said.contains("--most-lamports-a-day 5000000000")), "{said}");
+        }
         assert!(ok, "{sub:?}: {said}");
         let named = ["--program-id", "--trampoline-program-id", "--exit-verifier", "--sealer"].map(|f| said.contains(&format!("{f} {there}")));
         assert_eq!(named, [sub == ["--vault", "checks"]; 4], "{said}");
@@ -636,7 +645,23 @@ fn the_staging_script_runs_commands_of_this_program() {
             seen.insert(words[0].clone());
         }
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "seed-demo", "sweep", "watch"]);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "refill", "seed-demo", "sweep", "watch"]);
+}
+
+/// Money leaves the funder by itself only when somebody said how much and switched it on: without a number there is no refill, and with one the swap writes a timer that nothing starts.
+#[test]
+fn the_staging_script_prepares_a_refill_and_does_not_start_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let run = |sub: &str, env: &[(&str, &Path)]| stage(&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", "/release/solana-squared", "--deploy-dir", at.to_str().unwrap(), sub], env);
+    let (ok, said) = run("refill", &[]);
+    assert!(!ok && said.contains("SSQ_REFILL_LAMPORTS_A_DAY"), "{said}");
+    let (ok, said) = run("swap", &[]);
+    assert!(ok && said.contains("no refill is prepared") && !said.contains("solana2-refill"), "{said}");
+    let (ok, said) = run("swap", &[("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"))]);
+    assert!(ok && said.contains("solana2-refill.timer (mode 644)") && said.contains("--most-lamports-a-day 5000000000") && said.contains("prepared and OFF"), "{said}");
+    let started = said.lines().find(|l| l.contains("7. Start unified")).unwrap();
+    assert!(!started.contains("refill"), "{started}");
 }
 
 /// The staging script runs the watch over the staged network and over the public one with the command of the env file, which is in a file of its owner's and in nothing that the script prints; and

@@ -94,6 +94,30 @@ pub(super) struct Teller {
     again: u64,
 }
 
+/// Run the command with `text`, and say what became of it.
+pub(crate) fn told_by(command: &str, text: &str, patience: Duration) -> Result<(), String> {
+    let mut c = Command::new("sh").args(["-c", command]).stdin(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("sh: {e}"))?;
+    let group = i32::try_from(c.id()).map_err(|e| e.to_string())?;
+    let mut stdin = c.stdin.take().expect("it is piped");
+    let text = text.to_owned();
+    // A command need not read it, and one that hangs does not hold this up either.
+    std::thread::spawn(move || drop(stdin.write_all(text.as_bytes())));
+    let begun = Instant::now();
+    loop {
+        match c.try_wait().map_err(|e| e.to_string())? {
+            Some(s) if s.success() => return Ok(()),
+            Some(s) => return Err(format!("it ended with {s}")),
+            None if begun.elapsed() >= patience => {
+                // SAFETY: a signal to the group that this process made for the command, whose leader is not waited for yet, so that the number is still its own.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                let _ = c.wait();
+                return Err(format!("it had not ended after {:?}, and was stopped", patience));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 impl Teller {
     pub(super) fn new(network: &str, command: &str, file: Option<&Path>) -> Teller {
         let mut t = Teller {
@@ -200,34 +224,10 @@ impl Teller {
         });
     }
 
-    /// Run the command with `text`, and say what became of it.
-    fn run(&self, text: &str) -> Result<(), String> {
-        let mut c = Command::new("sh").args(["-c", &self.command]).stdin(Stdio::piped()).process_group(0).spawn().map_err(|e| format!("sh: {e}"))?;
-        let group = i32::try_from(c.id()).map_err(|e| e.to_string())?;
-        let mut stdin = c.stdin.take().expect("it is piped");
-        let text = text.to_owned();
-        // A command need not read it, and one that hangs does not hold this up either.
-        std::thread::spawn(move || drop(stdin.write_all(text.as_bytes())));
-        let begun = Instant::now();
-        loop {
-            match c.try_wait().map_err(|e| e.to_string())? {
-                Some(s) if s.success() => return Ok(()),
-                Some(s) => return Err(format!("it ended with {s}")),
-                None if begun.elapsed() >= self.patience => {
-                    // SAFETY: a signal to the group that this process made for the command, whose leader is not waited for yet, so that the number is still its own.
-                    unsafe { libc::kill(-group, libc::SIGKILL) };
-                    let _ = c.wait();
-                    return Err(format!("it had not ended after {:?}, and was stopped", self.patience));
-                }
-                None => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    }
-
     /// Tell somebody `m`. Whether it was told.
     fn tell(&mut self, m: &Message) -> bool {
         println!("tell:\n{}", m.text.trim_end());
-        match self.run(&m.text) {
+        match told_by(&self.command, &m.text, self.patience) {
             Ok(()) => {
                 self.was_told(unix_ms(), m);
                 true

@@ -36,6 +36,7 @@ use crate::wire::{WsEvent, read_header};
 mod tell;
 
 use tell::Teller;
+pub(crate) use tell::told_by;
 
 // --- What is watched ---
 
@@ -414,6 +415,8 @@ const DAY_MS: u64 = 86_400_000;
 /// How fast it fills is not known before an hour, and what it was is looked at so often.
 const DISK_LEAST_MS: u64 = 3_600_000;
 const DISK_EVERY_MS: u64 = 600_000;
+/// Hours of fees at which whoever settles is short, where nobody says another number.
+const PURSE_HOURS: u64 = 24;
 /// Batches of which it is remembered what was shown.
 const KEPT: usize = 1 << 16;
 
@@ -423,6 +426,8 @@ pub struct Watch {
     plan: Plan,
     /// Slots that are held for the lease and for the window where those are longer: whoever watches asks for more than the vault does.
     within: Option<u64>,
+    /// Whoever settles is short when it has fees for so many hours or fewer.
+    purse_hours: u64,
     down: BTreeSet<String>,
     ended: bool,
     expected: BTreeSet<&'static str>,
@@ -458,7 +463,7 @@ impl Watch {
     pub fn new(plan: Plan) -> Watch {
         let nodes = plan.nodes.iter().map(|n| (n.0.clone(), Node::default())).collect();
         let mut w = Watch {
-            plan, nodes, within: None, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
+            plan, nodes, within: None, purse_hours: PURSE_HOURS, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
             makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, disks: BTreeMap::new(), heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
         };
         w.works();
@@ -869,7 +874,7 @@ impl Watch {
         });
         let needs = match (short, hours) {
             (Some(Some(why)), _) => Some(Some((Kind::PurseUrgent, format!("Solana refused {name} a settlement: {why}.")))),
-            (_, Some((h, seconds))) if h <= 24 => {
+            (_, Some((h, seconds))) if h <= self.purse_hours.max(6) => {
                 let rate = if seconds == 0 { "the busy-day budget".to_owned() } else { format!("the last {} minutes of spending", seconds / 60) };
                 Some(Some((if h <= 6 { Kind::PurseUrgent } else { Kind::Purse }, format!("{name} has {h} hours left for settlement fees based on {rate}."))))
             }
@@ -1158,10 +1163,15 @@ impl Watcher {
     /// Watch the network of `m`, with the nodes `more` that it does not name.
     /// `within`: slots by which it is to go on and to keep its promises, if that is less than the vault has.
     pub fn start(m: &NetworkManifest, more: &[(String, String)], every: Duration, within: Option<u64>) -> Result<Watcher, String> {
+        Self::start_for(m, more, every, within, PURSE_HOURS)
+    }
+
+    /// `purse_hours`: with fees for so many hours, or fewer, whoever settles is short of them.
+    fn start_for(m: &NetworkManifest, more: &[(String, String)], every: Duration, within: Option<u64>, purse_hours: u64) -> Result<Watcher, String> {
         let plan = Plan::of(m, more)?;
         let l1 = SolanaRpcL1Client::from_manifest(m, None, None)?;
         let nodes = plan.nodes.clone();
-        let watch = Watch { within, ..Watch::new(plan) };
+        let watch = Watch { within, purse_hours, ..Watch::new(plan) };
         let shared = Arc::new(Shared { begun: Instant::now(), watch: Mutex::new(watch), stop: AtomicBool::new(false), every });
         let mut w = Watcher { shared: shared.clone(), threads: vec![] };
         w.thread("watch-l1", move |s| {
@@ -1292,6 +1302,10 @@ pub struct Options {
     /// whose purse is empty leaves an entry for half of the lease, and that is as it should be.
     #[arg(long)]
     pub within: Option<u64>,
+    /// Whoever settles is short of money when it has fees for so many busy hours or fewer, and urgently at six. Give less than what its purse has when it is full (`bootstrap --producer-hours`): a
+    /// purse that is filled for 18 hours never has more than 24.
+    #[arg(long, default_value_t = PURSE_HOURS)]
+    pub purse_hours: u64,
     /// Go on after something is broken, and fail at the end.
     #[arg(long)]
     pub go_on: bool,
@@ -1358,7 +1372,7 @@ fn watch(o: &Options, teller: Option<&Arc<Mutex<Teller>>>) -> Result<(End, Repor
     if let Some(t) = teller {
         t.lock().unwrap_or_else(|e| e.into_inner()).name(&m.name);
     }
-    let mut w = Watcher::start(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within)?;
+    let mut w = Watcher::start_for(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within, o.purse_hours)?;
     let begun = tell::unix_ms().saturating_sub(w.shared.ms());
     if let Some(t) = teller.cloned() {
         // The command may take its time, and so has a thread for itself.

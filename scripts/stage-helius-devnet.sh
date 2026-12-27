@@ -83,7 +83,9 @@ PRODUCERS="${SSQ_PRODUCERS:-30,25,20,15,10}"
 SEATS="${SSQ_SEATS:-16}"
 # The normal proposer can speak each Solana slot. The outage lottery still needs
 # a block and its proof to reach all producers within four ledger slots.
-SLOT_LEN="${SSQ_SLOT_LEN:-1}"
+SLOT_LEN="${SSQ_SLOT_LEN:-}"
+# 1: a network whose blocks come by the private lottery alone, one in forty of the ledger's slots, empty ones too. Fixed at `network`.
+LOTTERY_ONLY="${SSQ_LOTTERY_ONLY:-0}"
 TICKET_BITS="${SSQ_TICKET_BITS:-12}"
 TICKETS="${SSQ_TICKETS:-4096}"
 RELAYS="${SSQ_RELAYS:-2}"
@@ -134,6 +136,12 @@ MAKER_LAMPORTS="${SSQ_MAKER_LAMPORTS:-100000000}"
 MAKER_LAMPORTS_A_DAY="${SSQ_MAKER_LAMPORTS_A_DAY:-300000000}"
 MAKER_ORDERS_A_DAY="${SSQ_MAKER_ORDERS_A_DAY:-200}"
 
+# Busy hours of fees that `bootstrap` gives each producer, and that `refill` brings its purse back to. Empty: the program's own number.
+PRODUCER_HOURS="${SSQ_PRODUCER_HOURS:-}"
+# `refill`: what may leave the funder for the purses in any 24 hours, in lamports, and what stays with the funder. The first has no default: whose money it is says it, and without it there is no refill.
+REFILL_LAMPORTS_A_DAY="${SSQ_REFILL_LAMPORTS_A_DAY:-}"
+REFILL_LEAVES="${SSQ_REFILL_LEAVES:-100000000}"
+
 # Optional command wrapper (e.g. memory-capped launcher in operator.env), demo seeder & Playwright
 EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
 STAGE_SEED_CMD="${STAGE_SEED_CMD:-}"
@@ -178,6 +186,9 @@ Subcommands:
                 excludes agents and bounty contracts.
   maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
                 places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
+  refill        Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the funder,
+                within SSQ_REFILL_LAMPORTS_A_DAY in any 24 hours. `swap` writes it down as a timer,
+                `solana2-refill.timer`, and does not switch it on.
   journey       Check accounts and exits. Flow and tickets depend on the manifest.
   playwright    Run `dreggference/web/scripts/demo-flow-e2e.mjs` in real Chromium
                 with unpacked wallet-ext against the staged front & onion gateway.
@@ -213,6 +224,8 @@ Options:
   --seats N                   Slot-encryption seats (default: 16).
   --slot-len N                Solana slots per ledger slot (default 1). On demand, then the
                               private lottery after a stall of 12 ledger slots.
+  --lottery-only              Blocks by the private lottery alone, one in forty ledger slots, as the
+                              networks before the on-demand clock. The default for --slot-len is 2 then.
   --ticket-bits N             Legacy width (default 12, normalized to 0 by producer keygen).
   --tickets N                 GGM single-use ticket slab size (power of 2; default: 4096).
   --relays N                  Number of seat-vouched HORNET relays (default: 2).
@@ -221,6 +234,7 @@ Options:
   --pool-lamports N           Genesis DRGPOOL5 pool lamports (default: 500000000 = 0.5 SOL).
   --faucet-lamports N         Genesis shielded faucet lamports (default: 0).
   --public-faucet-funds N     Bootstrap funding for public accounts (default 1250000000).
+  --producer-hours N          Busy hours of fees for each producer's purse (default: the program's).
   --stage-bind HOST:PORT      Staged front bind address (default: 127.0.0.1:18847).
   --vk-cache-dir PATH         Vulkan `DSIG_VULKAN_CACHE_DIR` (e.g. /tank/.../vk-cache).
   --no-gpu                    Disable GPU proving on prover nodes.
@@ -283,7 +297,7 @@ SUBCMD=""
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--erase|--give-up-vault|--help|--) ;;
+    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--lottery-only|--erase|--give-up-vault|--help|--) ;;
     --*) [[ $# -ge 2 && "$2" != --* ]] || die "$1 requires a value" ;;
   esac
   case "$1" in
@@ -301,6 +315,7 @@ while [[ $# -gt 0 ]]; do
     --producers) PRODUCERS="$2"; shift 2 ;;
     --seats) SEATS="$2"; shift 2 ;;
     --slot-len) SLOT_LEN="$2"; shift 2 ;;
+    --lottery-only) LOTTERY_ONLY=1; shift ;;
     --ticket-bits) TICKET_BITS="$2"; shift 2 ;;
     --tickets) TICKETS="$2"; shift 2 ;;
     --relays) RELAYS="$2"; shift 2 ;;
@@ -309,6 +324,7 @@ while [[ $# -gt 0 ]]; do
     --pool-lamports) POOL_LAMPORTS="$2"; shift 2 ;;
     --faucet-lamports) FAUCET_LAMPORTS="$2"; shift 2 ;;
     --public-faucet-funds) PUBLIC_FAUCET_FUNDS="$2"; shift 2 ;;
+    --producer-hours) PRODUCER_HOURS="$2"; shift 2 ;;
     --stage-bind) STAGE_BIND_ADDR="$2"; shift 2 ;;
     --vk-cache-dir) VK_CACHE_DIR="$2"; shift 2 ;;
     --no-gpu) USE_GPU=0; shift ;;
@@ -332,6 +348,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 SUBCMD="${SUBCMD:-plan}"
+SLOT_LEN="${SLOT_LEN:-$((LOTTERY_ONLY == 1 ? 2 : 1))}"
 [[ "$SUBCMD" != plan || "$EXECUTE" == 0 ]] || die "select a staging subcommand for execution"
 check_tag() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$1" != current && "$1" != door ]] || die "invalid release tag: $1"
@@ -375,9 +392,13 @@ validate_topology() {
   [[ "$TICKETS" =~ ^[1-9][0-9]{0,9}$ && "$TICKETS" -ge 256 && "$TICKETS" -le 2147483648 ]] || die "--tickets must be a power of two >= 256"
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
   [[ "$STAGE_FAUCET_A_DAY" =~ ^[1-9][0-9]{0,5}$ ]] || die "SSQ_STAGE_FAUCET_A_DAY is a number of requests"
+  [[ -z "$PRODUCER_HOURS" || "$PRODUCER_HOURS" =~ ^[1-9][0-9]{0,4}$ ]] || die "--producer-hours is a number of hours"
+  [[ -z "$REFILL_LAMPORTS_A_DAY" || "$REFILL_LAMPORTS_A_DAY" =~ ^[1-9][0-9]{0,18}$ ]] || die "SSQ_REFILL_LAMPORTS_A_DAY is a number of lamports"
+  [[ "$REFILL_LEAVES" =~ ^[0-9]{1,19}$ ]] || die "SSQ_REFILL_LEAVES is a number of lamports"
   [[ "$PROVERS" =~ ^[1-9][0-9]{0,4}$ && "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || die "invalid prover count or base port"
   [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid timeout or seat count"
   [[ "$SLOT_LEN" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slot-len must be 1..999"
+  [[ "$LOTTERY_ONLY" =~ ^[01]$ ]] || die "SSQ_LOTTERY_ONLY is 0 or 1"
   [[ "$PRODUCERS" != *, ]] || die "trailing comma in --producers"
   if (( (TICKETS & (TICKETS - 1)) != 0 )); then
     die "--tickets must be a power of two (got '$TICKETS')"
@@ -843,6 +864,9 @@ PY
     --name "$NETWORK_NAME"
     --public-url "$PUBLIC_URL"
   )
+  if [[ "$LOTTERY_ONLY" -eq 1 ]]; then
+    keygen_args+=(--lottery-only)
+  fi
   if [[ "$USE_GPU" -eq 1 ]]; then
     keygen_args+=(--gpu)
   fi
@@ -890,7 +914,7 @@ PY
     mkdir -p "$NET_DIR/logs"
 
     # Hard post-keygen audit: refuse any regression to committee mode, --no-pool, or missing tickets/relays/GPU
-    python3 -I - "$NET_DIR" "$USE_GPU" "$TICKETS" "$PRODUCERS" "$VAULT_KIND" <<'PY'
+    python3 -I - "$NET_DIR" "$USE_GPU" "$TICKETS" "$PRODUCERS" "$VAULT_KIND" "$LOTTERY_ONLY" <<'PY'
 import os, sys, tomllib
 net_dir, want_gpu = sys.argv[1], sys.argv[2] == "1"
 with open(os.path.join(net_dir, "network.toml"), "rb") as f:
@@ -898,7 +922,11 @@ with open(os.path.join(net_dir, "network.toml"), "rb") as f:
 assert m.get("execution", {}).get("mode") == "l1-zk-proof", "execution.mode must be l1-zk-proof"
 assert "genesis_pool" in m and m["genesis_pool"] is not None, "genesis_pool missing (--no-pool forbidden)"
 assert m["ticket_slab"]["tickets"] == int(sys.argv[3]), "wrong GGM slab size"
-assert m.get("two_gear") == {"fast_timeout_ms": 1200, "stall_slots": 12}, "expected on-demand producer clock"
+clock = m.get("two_gear")
+if sys.argv[6] == "1":
+    assert clock is None, "--lottery-only, and the manifest has the on-demand clock"
+else:
+    assert clock == {"fast_timeout_ms": 1200, "stall_slots": 12}, "expected on-demand producer clock"
 assert m["ticket_bits"] == 0, "unexpected producer ticket policy"
 assert m["genesis_pool"]["flow_epoch_key_hex"], "Flow key missing"
 assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer count"
@@ -938,6 +966,8 @@ write_public_front() {
 
 cmd_bootstrap() {
   validate_topology
+  local hours=()
+  if [[ -n "$PRODUCER_HOURS" && " ${EXTRA_ARGS[*]-} " != *" --producer-hours"* ]]; then hours=(--producer-hours "$PRODUCER_HOURS"); fi
   if [[ "$EXECUTE" -eq 1 ]]; then
     [[ -r "$NET_DIR/node.env" ]] || die "missing $NET_DIR/node.env (run 'network' first)"
     (
@@ -945,12 +975,12 @@ cmd_bootstrap() {
       # shellcheck disable=SC1090
       source "$NET_DIR/node.env"
       set +a
-      "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+      "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     )
     [[ " ${EXTRA_ARGS[*]-} " == *" --dry-run "* ]] || is_done bootstrap
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' \
-      "$NET_DIR" "$(quote_cmd "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})"
+      "$NET_DIR" "$(quote_cmd "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})"
   fi
 }
 
@@ -1140,6 +1170,9 @@ awk 'NR == 1 { sub(/^.* is in trouble\\./, "Trouble."); sub(/^.* is whole again/
 EOF
 }
 
+# COMMAND FLAG: whether this release's program takes it. The script may be newer than the program.
+program_takes() { [[ "$EXECUTE" == 0 ]] || "$BIN" "$1" --help 2>/dev/null | grep -q -e "$2"; }
+
 somebody_is_told() { [[ -n "$TELL_CMD" || -n "$NTFY_TOPIC_FILE" || -s "$(tell_file)" ]]; }
 
 # NET: the arguments of the watch over the network in that directory, in `watch_args`. The provers are in no manifest.
@@ -1150,6 +1183,14 @@ watch_command() {
     if [[ "$EXECUTE" == 1 && ! -e "$NET_DIR/prover-$i.toml" ]]; then break; fi
     watch_args+=(--node "prover-$i=http://$(read_manifest_field "$NET_DIR/prover-$i.toml" bind_addr "127.0.0.1:$((BASE_PORT + 74 + i))")")
   done
+  # A purse is short at half of what it is filled with, and not at the watch's own 24 hours, which one of 18 never has.
+  if [[ -n "$PRODUCER_HOURS" ]]; then
+    if program_takes watch --purse-hours; then
+      watch_args+=(--purse-hours "$((PRODUCER_HOURS / 2 > 7 ? PRODUCER_HOURS / 2 : 7))")
+    elif (( PRODUCER_HOURS <= 24 )); then
+      note "THIS RELEASE'S WATCH SAYS THAT THE PURSES ARE SHORT FROM THE FIRST MINUTE ON: it warns at 24 hours of fees, and they are filled for $PRODUCER_HOURS"
+    fi
+  fi
   if somebody_is_told; then watch_args+=(--tell "$net/tell.sh" --told "$net/told.json"); fi
 }
 
@@ -1338,6 +1379,69 @@ cmd_maker() {
     -p "StandardOutput=append:$NET_DIR/logs/maker.log" \
     -p "StandardError=append:$NET_DIR/logs/maker.log" \
     "$BIN" "${maker_args[@]}"
+}
+
+# NET: the arguments of `refill` for the network in that directory, in `refill_args`.
+refill_command() {
+  refill_args=(refill --dir "$1" --funder-key "$FUNDER_KEY" --most-lamports-a-day "$REFILL_LAMPORTS_A_DAY" --leave-lamports "$REFILL_LEAVES" --execute)
+  if [[ -n "$PRODUCER_HOURS" ]]; then refill_args+=(--producer-hours "$PRODUCER_HOURS"); fi
+  if somebody_is_told; then refill_args+=(--tell "$1/tell.sh"); fi
+}
+
+cmd_refill() {
+  local refill_args=()
+  [[ -n "$REFILL_LAMPORTS_A_DAY" ]] || die "say in SSQ_REFILL_LAMPORTS_A_DAY how many lamports may leave the funder in 24 hours"
+  refill_command "$NET_DIR"
+  if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "$BIN" "${refill_args[@]}")"; return; fi
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$NET_DIR/node.env"
+    set +a
+    "$BIN" "${refill_args[@]}"
+  )
+}
+
+# The refill of the public network as a timer. It is written down and left off: `systemctl --user enable --now solana2-refill.timer` is the word that lets money go by itself.
+install_refill_units() {
+  local net="$1" refill_args=()
+  if [[ -z "$REFILL_LAMPORTS_A_DAY" ]]; then
+    note "no refill is prepared: SSQ_REFILL_LAMPORTS_A_DAY is not set"
+    return
+  fi
+  if ! program_takes refill --most-lamports-a-day; then
+    note "no refill is prepared: this release's program has none"
+    return
+  fi
+  refill_command "$net"
+  write_file_or_preview "$UNITS/solana2-refill.service" 644 <<EOF
+[Unit]
+Description=Solana² Devnet: the purses of those who settle, filled up again
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=${net}/node.env
+ExecStart=${DEPLOY_DIR}/bin/current/solana-squared ${refill_args[*]}
+TimeoutStartSec=600
+MemoryMax=2G
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=append:${net}/logs/refill.log
+StandardError=append:${net}/logs/refill.log
+EOF
+  write_file_or_preview "$UNITS/solana2-refill.timer" 644 <<EOF
+[Unit]
+Description=Solana² Devnet: look at the purses every half hour
+
+[Timer]
+OnActiveSec=5min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target
+EOF
+  note "prepared and OFF: at most $REFILL_LAMPORTS_A_DAY lamports in 24 hours. It goes on with \`systemctl --user enable --now solana2-refill.timer\`"
 }
 
 cmd_journey() {
@@ -1543,6 +1647,7 @@ install_public_units() {
     render_watch_died_unit "$DEPLOY_DIR/bin/current/solana-squared" "$net/logs/watch.log" "${watch_args[@]}" \
       | write_file_or_preview "$UNITS/solana2-watch-died.service" 644
   fi
+  install_refill_units "$net"
   printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
     | write_file_or_preview "$UNITS/solana2@prover-0.service.d/memory.conf" 644
 }
@@ -1694,18 +1799,17 @@ cmd_sync_manifest() (
 )
 
 active_units() {
-  systemctl --user --no-pager --plain --no-legend --type=service --state=active list-units 'solana2*' | awk '{print $1}'
+  systemctl --user --no-pager --plain --no-legend --type=service,timer --state=active list-units 'solana2*' | awk '{print $1}'
 }
 
-# The unit files and drop-in directories of the public network, and the links by which some of them start with the machine.
-WANTS="$UNITS/default.target.wants"
+# The unit files and drop-in directories of the public network, and the links by which some of them start with the machine: services by one target, and the refill's timer by the other.
 public_unit_paths() {
   [[ -d "$UNITS" ]] || return 0
   find "$UNITS" -mindepth 1 -maxdepth 1 -name 'solana2*' ! -name '*.tmp.*' ! -name '*.next.*' -printf '%f\n' | LC_ALL=C sort
 }
 public_wants() {
-  [[ -d "$WANTS" ]] || return 0
-  find "$WANTS" -mindepth 1 -maxdepth 1 -type l -name 'solana2*' -printf '%f\n' | LC_ALL=C sort
+  [[ -d "$UNITS" ]] || return 0
+  find "$UNITS" -mindepth 2 -maxdepth 2 -type l -path '*.target.wants/solana2*' -printf '%P\n' | LC_ALL=C sort
 }
 
 # Units and boot links of the release that is leaving go into the rollback directory, never away: `back` and a failed swap put the saved ones in their place.
@@ -1717,7 +1821,8 @@ set_aside_units() {
     mv -- "$UNITS/$file" "$to/units/$file"
   done < <(public_unit_paths)
   while IFS= read -r file; do
-    mv -- "$WANTS/$file" "$to/wants/$file"
+    mkdir -p "$to/wants/${file%/*}"
+    mv -- "$UNITS/$file" "$to/wants/$file"
   done < <(public_wants)
 }
 
@@ -1739,7 +1844,8 @@ snapshot() {
     cp -a -- "$UNITS/$file" "$BACKUP/units/$file"
   done < <(public_unit_paths)
   while IFS= read -r file; do
-    cp -a -- "$WANTS/$file" "$BACKUP/wants/$file"
+    mkdir -p "$BACKUP/wants/${file%/*}"
+    cp -a -- "$UNITS/$file" "$BACKUP/wants/$file"
   done < <(public_wants)
   touch "$BACKUP/ready"
 }
@@ -1755,9 +1861,9 @@ restore_release() {
     replace_link "$(cat "$BACKUP/$file")" "$DEPLOY_DIR/$file"
   done
   set_aside_units
-  mkdir -p "$UNITS" "$WANTS"
+  mkdir -p "$UNITS"
   cp -a -- "$BACKUP/units/." "$UNITS/"
-  cp -a -- "$BACKUP/wants/." "$WANTS/"
+  cp -a -- "$BACKUP/wants/." "$UNITS/"
   replace_file "$BACKUP/sequencer.toml" "$NET_DIR/sequencer.toml"
   publish_manifest "$BACKUP"
   systemctl --user daemon-reload
@@ -2164,6 +2270,7 @@ case "$SUBCMD" in
   unstage)    cmd_unstage ;;
   seed)       cmd_seed ;;
   maker)      cmd_maker ;;
+  refill)     cmd_refill ;;
   journey)    cmd_journey ;;
   playwright)    cmd_playwright ;;
   stranger)      cmd_stranger ;;

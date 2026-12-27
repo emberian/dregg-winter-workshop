@@ -48,6 +48,15 @@ pub(crate) fn fees_per_day(m: &NetworkManifest, i: usize) -> Option<u64> {
 
 pub(crate) const PRODUCER_HOURS: u32 = 36;
 
+/// The fees that `bootstrap` gives a settler for so many busy hours, and what it is taken to spend of them in a day: the producer at `place`, or a prover without one.
+pub(crate) fn settler_fees(m: &NetworkManifest, place: Option<usize>, hours: u32) -> (u64, u64) {
+    match place.map(|i| (i, fees_per_day(m, i))) {
+        Some((_, Some(daily))) => (fee_budget(daily, hours), daily),
+        Some((0, None)) => (FEES_OF_THE_PAYER, FEES_OF_THE_PAYER / 3),
+        _ => (FEES_OF_ONE, FEES_OF_ONE),
+    }
+}
+
 fn fee_budget(daily: u64, hours: u32) -> u64 {
     // At most 10,800 draws per day for the whole network at slot_len = 1.
     ((u128::from(daily) * u128::from(hours)).div_ceil(24) as u64).max(FEES_OF_ONE)

@@ -88,6 +88,7 @@ pub mod prover_market;
 pub mod purse;
 #[cfg(feature = "liars")]
 pub mod liar;
+pub mod refill;
 pub mod rehearse;
 pub mod seats;
 pub mod slots;
