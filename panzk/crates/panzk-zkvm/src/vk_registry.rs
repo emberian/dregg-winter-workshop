@@ -138,12 +138,12 @@ fn check_theorem_form(cert: &ZoleanCert, padded: bool) -> Result<(), VkAdmitErro
 
 fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u8], padded: bool, profile: BinZkProfile) -> Result<(), VkAdmitError> {
     let malformed = || VkAdmitError::Certificate("malformed");
+    let mut dag = crate::dag_pcd::TheoremDag::hiding(*env_root, profile);
+    if padded {
+        dag = dag.require_padded();
+    }
     if cert.starts_with(ZOLEAN_DAG_WIRE_MAGIC) {
         let parts = ZoleanCertDag::shard_bytes(cert).ok_or_else(malformed)?;
-        let mut dag = crate::dag_pcd::TheoremDag::hiding(*env_root, profile);
-        if padded {
-            dag = dag.require_padded();
-        }
         // Preserve the receiver's error order: decoding, then certificate form,
         // then proof. After a proof fails only the cheaper checks need continue.
         let mut form = Ok(());
@@ -163,7 +163,10 @@ fn check_certificate_here(env_root: &BinDigest, goal_hash: &BinDigest, cert: &[u
     }
     let cert = ZoleanCert::from_bytes(cert).ok_or_else(malformed)?;
     check_theorem_form(&cert, padded)?;
-    cert.verify_closed(env_root, goal_hash, profile, BinTarget::Qrom128).map_err(VkAdmitError::Proof)
+    // A single certificate can have exports too. Apply the same schema,
+    // uniqueness and predecessor rules as for a one-shard DAG. No earlier
+    // shard exists here, so every import is unresolved.
+    dag.verify(goal_hash, &cert).map_err(VkAdmitError::Proof)
 }
 
 /// The ZkLean id of `name` in a `ZLNAMES` text.
@@ -368,5 +371,109 @@ impl AdmittedVkRegistry {
     ) -> Result<(), VkAdmitError> {
         let a = self.key(prog, vk).ok_or(VkAdmitError::NotAdmitted)?;
         a.key.verify(input, output, self.profile, proof).map_err(VkAdmitError::Execution)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zolean::{
+        BusPortDir, DOM_EXPR_NODE, DOM_LVL_NODE, EMPTY_CTX_SENTINEL, ZOLEAN_PROP_BUS_SCHEMA,
+        ZoleanBusPort, ZoleanBusWitness, ZoleanDeclKind, ZoleanEnvEntry, ZoleanExprKind,
+        ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
+    };
+
+    #[test]
+    fn standalone_and_single_shard_certificates_share_export_and_import_rules() {
+        let levels = vec![ZoleanLevelKind::Zero, ZoleanLevelKind::ListNil];
+        let base_exprs = vec![
+            ZoleanExprKind::Sort(0),
+            ZoleanExprKind::Const { const_id: 10, ulst: 1, is_ctor_nf: false, ctor_env_idx: None },
+        ];
+        let list_nil = crate::ts12([DOM_LVL_NODE, 5, 0, 0, 0, 0, 0, 0]);
+        let prop_hash = crate::ts12([DOM_EXPR_NODE, 3, 10, 0, list_nil[0], list_nil[1], list_nil[2], list_nil[3]]);
+        let env = HolographicEnv::build(vec![ZoleanEnvEntry::DeclTyping {
+            const_id: 21,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Axiom,
+            raw_hash: prop_hash,
+        }]);
+        let mut exprs = base_exprs;
+        let pf_idx = exprs.len() as u32;
+        exprs.push(ZoleanExprKind::Const { const_id: 21, ulst: 1, is_ctor_nf: false, ctor_env_idx: None });
+        let wit = ZoleanWitness {
+            levels,
+            exprs,
+            facts: vec![
+                ZoleanFactStep {
+                    rank: 1,
+                    cls: 8,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: pf_idx,
+                    b_expr: 1,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: false,
+                    rule: ZoleanFactRule::CiteEnv {
+                        sub: 0,
+                        decl_kind: ZoleanDeclKind::Axiom,
+                        env_idx: 0,
+                        raw_hash: prop_hash,
+                        poly_prem: None,
+                    },
+                },
+                ZoleanFactStep {
+                    rank: 2,
+                    cls: 1,
+                    n3_or_cut: 0,
+                    op_tag: 0,
+                    g_ctx: EMPTY_CTX_SENTINEL,
+                    c_field: 0,
+                    a_expr: pf_idx,
+                    b_expr: 1,
+                    f3_lo: 0,
+                    f3_hi: 0,
+                    force_cut: false,
+                    rule: ZoleanFactRule::EqStruct { sub: 6, p1: Some(0), p2: None },
+                },
+            ],
+            goal_fact_idx: 1,
+            goal_expr_idx: 1,
+            bus_ports: vec![ZoleanBusWitness {
+                direction: BusPortDir::Export,
+                schema: ZOLEAN_PROP_BUS_SCHEMA,
+                payload_words: prop_hash,
+                salt: [0xC0DE_0001, 0xC0DE_0002, 0xC0DE_0003, 0xC0DE_0004],
+            }],
+            nat_env_idx: None,
+            reflect: None,
+        };
+        let profile = BinZkProfile::Everyday80;
+        let cert = ZoleanCert::prove_zklean_zk(&env, &wit, profile, [0x71; 32]).unwrap();
+        let goal = cert.goal_expr_hash;
+
+        // Positive case: a valid unique proposition export is accepted in both wire formats.
+        check_certificate_here(&env.env_root, &goal, &cert.to_bytes(), false, profile).unwrap();
+        check_certificate_here(&env.env_root, &goal, &ZoleanCertDag { shards: vec![cert.clone()] }.to_bytes(), false, profile).unwrap();
+
+        // Negative cases: schema, duplicate export, and self-predecessor import must be rejected before proof verification.
+        let export = cert.bus_port_commits[0].clone();
+        let self_import = ZoleanBusPort { direction: BusPortDir::ImportHyp, ..export.clone() };
+        for (ports, reason) in [
+            (vec![ZoleanBusPort { schema: ZOLEAN_PROP_BUS_SCHEMA ^ 1, ..export.clone() }], "expected a proposition port"),
+            (vec![export.clone(), export.clone()], "duplicate theorem export"),
+            (vec![self_import.clone()], "unresolved theorem import"),
+            (vec![export, self_import], "unresolved theorem import"),
+        ] {
+            let mut changed = cert.clone();
+            changed.bus_port_commits = ports;
+            for wire in [changed.to_bytes(), ZoleanCertDag { shards: vec![changed] }.to_bytes()] {
+                let err = check_certificate_here(&env.env_root, &goal, &wire, false, profile).unwrap_err();
+                assert!(err.is_no_proof() && format!("{err:?}").contains(reason), "{err:?}");
+            }
+        }
     }
 }

@@ -25,7 +25,7 @@ use panzk_zkvm::vk_refine::{VkNames, compile_vk, exec_canon};
 use panzk_zkvm::vk_registry::{AdmittedVkRegistry, VkAdmitError, VkInterface};
 use panzk_zkvm::zklean::{ZkLeanTables, parse_zlpub};
 use panzk_zkvm::zolean::{
-    BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert, ZoleanEntryMode, ZoleanSmoothBucket,
+    BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert, ZoleanCertDag, ZoleanEntryMode, ZoleanSmoothBucket,
     ZoleanWitness, kept, zklean_semvm_program,
 };
 
@@ -319,7 +319,24 @@ fn flow(profile: BinZkProfile) {
     assert!(fresh.admit_statement(&stmt, &reflected.to_bytes()).is_err_and(|e| e.is_no_certificate()), "relabelled as reflecting its goal");
     let mut imported = cert.clone();
     imported.bus_port_commits.push(ZoleanBusPort { direction: BusPortDir::ImportHyp, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: cert.goal_expr_hash });
-    assert!(fresh.admit_statement(&stmt, &imported.to_bytes()).is_err_and(|e| e.is_no_proof()), "an imported hypothesis");
+    let import_err = fresh.admit_statement(&stmt, &imported.to_bytes()).err().expect("an imported hypothesis");
+    assert!(import_err.is_no_proof() && format!("{import_err:?}").contains("unresolved theorem import"), "{import_err:?}");
+    // Both wire formats must reject the port list before the node proof
+    // is checked. A generic proof failure would not exercise that rule.
+    let export = ZoleanBusPort { direction: BusPortDir::Export, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: cert.goal_expr_hash };
+    let self_import = ZoleanBusPort { direction: BusPortDir::ImportHyp, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: cert.goal_expr_hash };
+    for (ports, reason) in [
+        (vec![ZoleanBusPort { schema: ZOLEAN_PROP_BUS_SCHEMA ^ 1, ..export.clone() }], "expected a proposition port"),
+        (vec![export.clone(), export.clone()], "duplicate theorem export"),
+        (vec![export.clone(), self_import], "unresolved theorem import"),
+    ] {
+        let mut changed = cert.clone();
+        changed.bus_port_commits = ports;
+        for wire in [changed.to_bytes(), ZoleanCertDag { shards: vec![changed] }.to_bytes()] {
+            let err = fresh.admit_statement(&stmt, &wire).err().expect("invalid port list");
+            assert!(err.is_no_proof() && format!("{err:?}").contains(reason), "{err:?}");
+        }
+    }
     let mut unpadded = cert.clone();
     unpadded.smooth_bucket = None;
     assert!(strict_registry(profile).admit_statement(&stmt, &unpadded.to_bytes()).is_err_and(|e| e.is_no_certificate()), "no padding");
