@@ -77,5 +77,55 @@ theorem fs_bound_done (r : Row) (hr : r.shapeOk = true) (St : StateFn) (err : Na
   rw [prefixBudget_done] at h
   exact h
 
+/-- Pointwise recovery uses no state function. In particular a matching
+replay exists outside the exceptional calls even for true statements. -/
+theorem replay_of_decoded (r : Row) (hr : r.shapeOk = true) (A : Strategy Output)
+    (p pinv : S → S) (left : ∀ x, pinv (p x) = x) (right : ∀ x, p (pinv x) = x)
+    (pre : Nat) (prefix_le : prefixBlocks (A.run p pinv).1.pre ≤ pre)
+    (clean : badAfter r.target.digestBytes p pinv (verifier r pre) A = false)
+    (acc : Accepts p r (A.run p pinv).1)
+    (bs : Bytes) (wire : decodeProof r.target.digestBytes bs = some (A.run p pinv).1.pf) :
+    Recovered r (select r A (parseK r (A.run p pinv).1.claims.length))
+      p pinv A (verifier r pre) := by
+  have he := eligible_of_accepts r hr _ p acc (decoded _ _ wire) pre prefix_le
+  exact recover_clean r hr pre A (merkleCont r) (traceOracles r pre A) _ p pinv
+    left right he clean
+    (parseK_eq_label r hr pre _ A p pinv left right clean he acc rfl (decodeProof_nonce_lt wire))
+    (verifier_binds r pre A p pinv left right clean he acc)
+
+/-- Price the unmatched event alone for an arbitrary strategy, including
+strategies that mix decoded and other outputs. Each decoded acceptance
+is tested against the reader for its own count. Only the exceptional
+calls are charged here. Pricing the state transitions for all counts
+separately still needs the union in `fs_bound_adaptive_count`. -/
+theorem decoded_unmatched_bound (r : Row) (hr : r.shapeOk = true)
+    (Q : Nat) (A : Strategy Output) (ha : A.Within Q) :
+    permFrac (fun p pinv =>
+      let o := (A.run p pinv).1
+      Accepts p r o ∧ (∃ bs, decodeProof r.target.digestBytes bs = some o.pf) ∧
+      ¬ Recovered r (select r A (parseK r o.claims.length)) p pinv A
+        (verifier r (prefixBudget A))) ≤ exceptionalCost r Q (prefixBudget A) := by
+  have hdb : r.target.digestBytes ≤ 48 := by cases r.target <;> decide
+  apply Frac.le_trans _ (permFrac_badAfter _ Q _ hdb _ A ha (verifier_within r (prefixBudget A)))
+  have ratio (n m d : Nat) (hd : 0 < d) (le : n ≤ m) :
+      Frac.ofDiv n d ≤ Frac.ofDiv m d := by
+    rw [Frac.ofDiv, Frac.ofDiv, dite_eq_left hd, dite_eq_left hd]
+    exact Nat.mul_le_mul_right d le
+  apply ratio _ _ _ (orderings_pos allStates)
+  apply List.countP_mono_left
+  intro σ hσ miss
+  have yes (P : Prop) : (@decide P (Classical.propDecidable P) = true) = P :=
+    @decide_eq_true_eq P (Classical.propDecidable P)
+  rw [yes] at miss ⊢
+  obtain ⟨acc,⟨bs,wire⟩,absent⟩ := miss
+  have hp := (prefixBudget_le_iff A _).mp (Nat.le_refl _) σ hσ
+  cases h : badAfter r.target.digestBytes (ofOrdering σ) (ofOrderingInv σ)
+      (verifier r (prefixBudget A)) A with
+  | true => rfl
+  | false =>
+    exact False.elim (absent (replay_of_decoded r hr A _ _ (world_left hσ) (world_right hσ)
+      _ hp h acc bs wire))
+
 #assert_std_axioms fs_bound_fixed_K fs_bound_adaptive_count fs_bound_done
+  replay_of_decoded decoded_unmatched_bound
 end Dsig.Spine.OpeningFs.Query
