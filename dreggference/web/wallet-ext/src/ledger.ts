@@ -729,16 +729,29 @@ export class Ledger {
       const entries = await this.activity();
       const replaced = replaceId ? entries.find(a => a.id === replaceId)?.offer : undefined;
       const avoid = entries.flatMap(a => a.offer && !a.offer.gone && a.id !== replaceId ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
-      s0 = await this.#ensureCoverable(id, node, n, s0, sell ? String(s0.of.asset) : "0", amount, avoid);
-      const { of } = s0;
-      const baseUntil = BigInt(s0.slot) + WAITS;
-      const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
+      const giveAsset = sell ? String(s0.of.asset) : "0";
+      s0 = await this.#ensureCoverable(id, node, n, s0, giveAsset, amount, avoid);
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       if (!needsKeeper) await this.#note(id, { draft });
       const gate = await this.#gate(node);
-      const p = await this.#withNotes(of, () => this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
-        ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate } }));
+      let p!: Record<string, unknown>;
+      for (let retry = 0; ; retry++) {
+        const { of } = s0;
+        const baseUntil = BigInt(s0.slot) + WAITS;
+        const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
+        try {
+          p = await this.#withNotes(of, () => this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
+            ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate } }));
+          break;
+        } catch (e) {
+          if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
+          const next = await this.#mergeOne(id, node, n, s0, giveAsset, avoid, gate, `Merging notes (${retry + 1}) before sending…`);
+          if (!next) throw e;
+          s0 = next;
+        }
+      }
+      const { of } = s0;
       const offer = { ...draft, intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until),
         ...(!tradeNow ? { waitUntilMs: Date.now() + FLOW_WAIT_ASK_MS } : {}) };
@@ -920,7 +933,43 @@ export class Ledger {
       : `Solana opens an address with ${least} lamports or more, and this one has ${has}. Send more, or bring some to it first.`);
   }
 
-  /** Merge fragmented unspent notes of `asset` two at a time over `/renew` (`2-in / 3-out Op::Renew`, settled on L1).
+  /** Wait until the node's checked state reflects a submitted renewal (`nf` spent and `commitment` present).
+   *  The public front caches `GET /state` for 1 s and light clients can lag the sequencer briefly, so reading
+   *  once right after `POST /renew` could otherwise return the pre-renew notes and fail the next step. */
+  async #afterRenew(
+    node: Node, n: Network, nf: string | undefined, commitment: string | undefined,
+  ): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
+    for (let pause = 150, end = Date.now() + PATIENCE; ; await wait(pause), pause = Math.min(500, pause * 2)) {
+      const s = await this.#shielded(node, n).catch(e => { throw new Unconfirmed(said(e)); });
+      const leaves = Array.isArray(s.of.leaves) ? s.of.leaves as string[] : [];
+      const spent = nf !== undefined && s.of.spent.includes(nf);
+      const made = commitment !== undefined && leaves.includes(commitment);
+      const ready = (nf !== undefined && commitment !== undefined) ? (spent && made) : (spent || made);
+      if (ready) return s;
+      if (Date.now() > end) throw new Unconfirmed("The node has not shown the merged note yet.");
+    }
+  }
+
+  /** Run one 2-in `/renew` merge avoiding `avoid` and wait until `/state` reflects it. Returns `null` if fewer than two free notes exist. */
+  async #mergeOne(
+    id: string, node: Node, n: Network, s: NodeState & { of: NonNullable<NodeState["of"]> },
+    asset: string, avoid: readonly string[], gate: Policy | undefined, detail: string | null,
+  ): Promise<(NodeState & { of: NonNullable<NodeState["of"]> }) | null> {
+    if (detail !== null) await this.#note(id, { detail });
+    let p: Record<string, unknown>;
+    try {
+      p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } }));
+    } catch (e) {
+      if (said(e).includes(NEED_TWO_NOTES)) return null;
+      throw e;
+    }
+    const receipt = await node.desk<{ commitment?: string }>("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
+    const nf = typeof p.nullifier === "string" ? p.nullifier : undefined;
+    const cm = typeof receipt?.commitment === "string" ? receipt.commitment : (p.change as { commitment?: string } | undefined)?.commitment;
+    return this.#afterRenew(node, n, nf, cm);
+  }
+
+  /** Merge fragmented unspent notes of `asset` over `/renew` (`2-in / 3-out Op::Renew`, settled on L1).
    *  Stops once at most `targetNotes` notes remain (default 2 so the full balance fits one spend without serializing on a single change note).
    *  Always requests the pool's credential gate where one exists so clean notes are never silently turned unclean. */
   mergeNotes(asset: string, targetNotes = 2): Promise<Entry> {
@@ -931,19 +980,12 @@ export class Ledger {
       let s = await this.#shielded(node, n), merges = 0;
       const start = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n).length;
       const planned = Math.max(0, start - targetNotes);
-      for (; merges < 16; merges++) {
+      for (; merges < 32; merges++) {
         const held = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n);
         if (held.length <= targetNotes || held.length < 2) break;
-        if (planned > 0) await this.#note(id, { detail: `Merging ${merges + 1} of ${planned}…` });
-        let p: Record<string, unknown>;
-        try {
-          p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } }));
-        } catch (e) {
-          if (merges > 0 && said(e).includes(NEED_TWO_NOTES)) break;
-          throw e;
-        }
-        await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
-        s = await this.#shielded(node, n);
+        const next = await this.#mergeOne(id, node, n, s, asset, avoid, gate, planned > 0 ? `Merging ${merges + 1} of ${planned}…` : null);
+        if (!next) break;
+        s = next;
       }
       if (merges === 0) throw new Error(s.of.recordsWhole === false ? PARTIAL_NOTES : "Nothing to merge: fewer than two eligible notes of this asset.");
       return { seq: this.#checked(n, s)!.seq, detail: `Merged notes in ${merges} ${merges === 1 ? "step" : "steps"}.` };
@@ -957,7 +999,7 @@ export class Ledger {
   ): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
     let s = s0;
     let gate: Policy | undefined | null = null;
-    for (let step = 0; step < 16; step++) {
+    for (let step = 0; step < 32; step++) {
       const amounts = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of)))
         .filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n)
         .map(h => BigInt(h.amount))
@@ -968,16 +1010,9 @@ export class Ledger {
       const total = amounts.reduce((acc, v) => acc + v, 0n);
       if (total < needed) return s;
       if (gate === null) gate = await this.#gate(node);
-      await this.#note(id, { detail: `Merging notes (${step + 1}) before sending…` });
-      let p: Record<string, unknown>;
-      try {
-        p = await this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } });
-      } catch (e) {
-        if (said(e).includes(NEED_TWO_NOTES)) return s;
-        throw e;
-      }
-      await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
-      s = await this.#shielded(node, n);
+      const next = await this.#mergeOne(id, node, n, s, asset, avoid, gate, `Merging notes (${step + 1}) before sending…`);
+      if (!next) return s;
+      s = next;
     }
     return s;
   }
@@ -989,10 +1024,23 @@ export class Ledger {
       const { node, n, solana } = await this.#pinned(), at = address32(to);
       await this.#opens(solana, lamports);
       const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
-      const s = await this.#ensureCoverable(id, node, n, await this.#shielded(node, n), "0", lamports + FEE, avoid);
-      const { of, batches } = s;
+      let s = await this.#ensureCoverable(id, node, n, await this.#shielded(node, n), "0", lamports + FEE, avoid);
       const gate = shown ? await this.#gate(node) : undefined;
-      const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate } }));
+      let mergeGate: Policy | undefined | null = shown ? gate : null;
+      let p!: Record<string, unknown>;
+      for (let retry = 0; ; retry++) {
+        try {
+          p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedExit: { of: s.of, to: at, lamports, fee: FEE, gate } }));
+          break;
+        } catch (e) {
+          if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
+          if (mergeGate === null) mergeGate = await this.#gate(node);
+          const next = await this.#mergeOne(id, node, n, s, "0", avoid, mergeGate, `Merging notes (${retry + 1}) before sending…`);
+          if (!next) throw e;
+          s = next;
+        }
+      }
+      const { batches } = s;
       return this.#leaves(id, node, n, at, lamports, async () => {
         await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
         return BigInt(batches);

@@ -1442,47 +1442,96 @@ test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handl
   assert.equal(approved[4].evaluatedOrigin, "ember.software");
 });
 
-test("mergeNotes preserves gated cleanliness, stops cleanly around open-offer notes, and exit cascades /renew", async () => {
+test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cleanly on cutoff, and cascades exit and swap (including around open-order notes)", async () => {
   let holdings = [
     { commitment: "aa".repeat(32), leafIndex: "0", asset: "0", amount: "4000000", spent: false },
     { commitment: "bb".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
     { commitment: "cc".repeat(32), leafIndex: "2", asset: "0", amount: "5000000", spent: false },
   ];
   const openOffer = { id: "o1", at: 1, title: "Private swap", status: "done", detail: "", offer: { sell: false, amount: "5000000", least: "1", intent: "dd".repeat(32), nullifier: "ee".repeat(32), until: "99" } };
-  const net = { batches: 2, exits: { 2: [pays(10000000)] }, state: { of: { account: h(32), asset: "7", pool: h(50), leaves: [], spent: [], records: [], exit: { legs: true } } } };
+  const leaves = ["aa".repeat(32), "bb".repeat(32), "cc".repeat(32)];
+  const spent = [];
+  let pendingLeaves = [], pendingSpent = [], staleReads = 0, seqCounter = 0;
+  const net = { batches: 2, exits: { 2: [pays(10000000)] }, state: { of: { account: h(32), asset: "7", pool: h(50), leaves, spent, records: [], exit: { legs: true }, proofMode: "l1_proof" } } };
   const { wallet, ledger } = played(net, [openOffer]);
+  wallet.network = async () => ({ ...network, flow: { keeper: "http://keeper.test" } });
   const baseFetch = globalThis.fetch;
   const renews = [], exits = [];
   let gated = true;
   globalThis.fetch = async (url, init) => {
     const p = new URL(url).pathname;
+    if (p === "/state") {
+      if (staleReads > 0) {
+        staleReads--;
+      } else if (pendingLeaves.length || pendingSpent.length) {
+        leaves.push(...pendingLeaves); spent.push(...pendingSpent);
+        pendingLeaves = []; pendingSpent = [];
+      }
+      return baseFetch(url, init);
+    }
     if (p === "/credentials") {
       if (!gated) return new Response(JSON.stringify({ error: "none" }), { status: 404 });
       return Response.json({ ok: { issuer: h(32), venues: { pool: { venue: h(32), schema: "1", must_show: "0", shown: [null, null, null, null, null], range: ["18", "150"], association: 6, profile: "standard128" } } } });
     }
-    if (p === "/renew") { renews.push(JSON.parse(init.body)); net.batches++; return Response.json({ ok: { seq: String(net.batches - 1) } }); }
+    if (p === "/renew") {
+      const body = JSON.parse(init.body);
+      renews.push(body);
+      net.batches++;
+      if (body.kept?.commitment) pendingLeaves.push(body.kept.commitment);
+      pendingSpent.push(body.spend);
+      staleReads = 1; // simulate 1 s /state cache returning pre-renew state once
+      return Response.json({ ok: { seq: String(net.batches - 1), commitment: body.kept?.commitment } });
+    }
     if (p === "/exit") { exits.push(JSON.parse(init.body)); net.batches++; return Response.json({ ok: { seq: String(net.batches - 1) } }); }
     return baseFetch(url, init);
   };
-  wallet.holdings = async () => holdings;
+  wallet.holdings = async of => holdings.filter(x => !of.spent.includes(x.nullifier ?? ""));
   const approved = [];
+  let failOnStep = -1, renewStep = 0;
   wallet.approve = async req => {
     approved.push(req);
     if (req.shieldedRenew) {
-      if (holdings.length <= 2) throw new Error("need at least 2 unspent notes of this asset to merge");
+      if (renewStep === failOnStep) { renewStep++; throw new Error("cut off mid-merge"); }
+      renewStep++;
+      const avail = holdings.filter(x => !x.spent && x.asset === req.shieldedRenew.asset && !req.shieldedRenew.avoid?.includes(x.nullifier));
+      if (avail.length < 2) throw new Error("need at least 2 unspent notes of this asset to merge");
+      avail.sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? -1 : 1));
+      const [n0, n1] = avail;
+      seqCounter++;
+      const nf = String(seqCounter).padStart(2, "0").repeat(32);
+      const cm = ("f" + String(seqCounter).padStart(1, "0")).repeat(32);
+      n0.spent = true; n1.spent = true;
       holdings = [
-        { commitment: "ff".repeat(32), leafIndex: "3", asset: "0", amount: String(BigInt(holdings[0].amount) + BigInt(holdings[1].amount)), spent: false },
-        ...holdings.slice(2),
+        ...holdings.filter(x => !x.spent),
+        { commitment: cm, leafIndex: String(10 + seqCounter), asset: n0.asset, amount: String(BigInt(n0.amount) + BigInt(n1.amount)), spent: false },
       ];
-      return { spend: "01", change: { commitment: "ff".repeat(32) }, admission: req.shieldedRenew.gate ? "ad" : undefined };
+      return { spend: nf, nullifier: nf, change: { commitment: cm }, admission: req.shieldedRenew.gate ? "ad" : undefined };
     }
     if (req.shieldedExit) {
+      const avail = holdings.filter(x => !x.spent && x.asset === "0" && !req.shieldedExit.avoid?.includes(x.nullifier)).sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? 1 : -1));
+      const topTwo = BigInt(avail[0]?.amount ?? "0") + BigInt(avail[1]?.amount ?? "0");
+      const need = BigInt(req.shieldedExit.lamports) + BigInt(req.shieldedExit.fee);
+      if (topTwo < need && avail.reduce((s, x) => s + BigInt(x.amount), 0n) >= need) {
+        throw new Error("your wallet holds enough across unspent notes, but no 1 or 2 notes cover it; merge notes first");
+      }
+      assert.ok(topTwo >= need, "exit must be coverable by <= 2 free notes");
       return { spend: "02", change: { commitment: "00".repeat(32) } };
+    }
+    if (req.submitFlowOrder) {
+      const avail = holdings.filter(x => !x.spent && x.asset === "0" && !req.submitFlowOrder.avoid?.includes(x.nullifier)).sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? 1 : -1));
+      const topTwo = BigInt(avail[0]?.amount ?? "0") + BigInt(avail[1]?.amount ?? "0");
+      const need = BigInt(req.submitFlowOrder.amount);
+      if (topTwo < need && avail.reduce((s, x) => s + BigInt(x.amount), 0n) >= need) {
+        throw new Error("your wallet holds enough across unspent notes, but no 1 or 2 notes cover it; merge notes first");
+      }
+      assert.ok(topTwo >= need, "swap must be coverable by <= 2 free notes");
+      return { spend: "00".repeat(160), nullifier: "77".repeat(32), until: "99", settled: { waits: true } };
     }
     throw new Error("unexpected request");
   };
 
-  // N1 + N2: On a gated pool, mergeNotes passes gate (preserving cleanliness) and stops cleanly at targetNotes = 1 when the remaining note is locked by an open offer.
+  // N1 + N2: On a gated pool, mergeNotes passes gate, waits past stale /state, and stops cleanly around open-offer note.
+  holdings[2].nullifier = "ee".repeat(32);
   const merged = await ledger.mergeNotes("0", 1);
   assert.equal(merged.status, "done");
   assert.equal(renews.length, 1);
@@ -1490,18 +1539,53 @@ test("mergeNotes preserves gated cleanliness, stops cleanly around open-offer no
   assert.ok(approved[0].shieldedRenew.gate, "shieldedRenew must request gate on gated pool");
   assert.deepEqual(approved[0].shieldedRenew.avoid, ["ee".repeat(32)]);
 
-  // Cascading exit: 3 small notes on ungated pool (0.004 + 0.003 + 0.005 = 0.012 SOL) exiting 0.010 SOL auto-merges 1 step before /exit.
+  // Open-order note [5 (in open order), 3, 1, 1] with swap for 4.5: topTwo(all)=8 >= 4.5 so #ensureCoverable
+  // does not pre-merge, submitFlowOrder refuses with "merge notes first", and swap() auto-merges 1+1 -> 2 avoiding 5.
   gated = false;
   holdings = [
-    { commitment: "aa".repeat(32), leafIndex: "0", asset: "0", amount: "4000000", spent: false },
-    { commitment: "bb".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
-    { commitment: "cc".repeat(32), leafIndex: "2", asset: "0", amount: "5000000", spent: false },
+    { commitment: "e1".repeat(32), leafIndex: "0", asset: "0", amount: "5000000", spent: false, nullifier: "ee".repeat(32) },
+    { commitment: "e2".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
+    { commitment: "e3".repeat(32), leafIndex: "2", asset: "0", amount: "1000000", spent: false },
+    { commitment: "e4".repeat(32), leafIndex: "3", asset: "0", amount: "1000000", spent: false },
   ];
-  net.exits[net.batches + 1] = [pays(10000000)];
-  const exited = await ledger.exit(base58, 10_000_000n);
+  const beforeAvoidSwap = renews.length;
+  const avoidSwapped = await ledger.swap(false, 4_500_000n, 1n, undefined, true);
+  assert.equal(avoidSwapped.status, "done");
+  assert.equal(renews.length - beforeAvoidSwap, 1, "merged free 1+1 -> 2 around open-order note 5");
+  assert.ok(holdings.some(h => h.nullifier === "ee".repeat(32) && !h.spent), "open-order note 5 was untouched");
+
+  // Five unequal notes cut off half-way: first merge commits, second fails -> total value conserved -> retry exits all.
+  holdings = [
+    { commitment: "11".repeat(32), leafIndex: "0", asset: "0", amount: "1000000", spent: false },
+    { commitment: "22".repeat(32), leafIndex: "1", asset: "0", amount: "2000000", spent: false },
+    { commitment: "33".repeat(32), leafIndex: "2", asset: "0", amount: "3500000", spent: false },
+    { commitment: "44".repeat(32), leafIndex: "3", asset: "0", amount: "5000000", spent: false },
+    { commitment: "55".repeat(32), leafIndex: "4", asset: "0", amount: "8500000", spent: false },
+  ]; // sum = 20_000_000 lamports
+  failOnStep = renewStep + 1;
+  await assert.rejects(() => ledger.exit(base58, 19_995_000n), /cut off mid-merge/);
+  const midSum = holdings.reduce((s, x) => s + BigInt(x.amount), 0n);
+  assert.equal(midSum, 20_000_000n, "mid-merge interruption loses zero lamports");
+  assert.equal(holdings.length, 4, "first merge succeeded cleanly");
+
+  // Retry finishes the remaining merges and exits the full 19_995_000 lamports (+ 5,000 fee).
+  failOnStep = -1;
+  net.exits[net.batches + 2] = [pays(19_995_000)];
+  const exited = await ledger.exit(base58, 19_995_000n);
   assert.equal(exited.status, "done");
-  assert.equal(renews.length, 2, "exit auto-merged once before submitting /exit");
   assert.equal(exits.length, 1);
+
+  // Four unequal notes traded in one swap call: cascades 2 merges then submits flow order for full sum.
+  holdings = [
+    { commitment: "a1".repeat(32), leafIndex: "0", asset: "0", amount: "1200000", spent: false },
+    { commitment: "a2".repeat(32), leafIndex: "1", asset: "0", amount: "2300000", spent: false },
+    { commitment: "a3".repeat(32), leafIndex: "2", asset: "0", amount: "3400000", spent: false },
+    { commitment: "a4".repeat(32), leafIndex: "3", asset: "0", amount: "4100000", spent: false },
+  ]; // sum = 11_000_000 lamports
+  const beforeSwapRenews = renews.length;
+  const swapped = await ledger.swap(false, 11_000_000n, 1n, undefined, true);
+  assert.equal(swapped.status, "done");
+  assert.equal(renews.length - beforeSwapRenews, 2, "4-note full-sum swap cascades 2 merges before submitFlowOrder");
 });
 
 test("opening an account retries automatically on node restart, waits on 400 Place, and never resends after a receipt", async () => {

@@ -403,7 +403,7 @@ function Send(p: { session: Session; hand: Hand }) {
   return <><div class="form" onInput={go.clear}>
     <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={sendable()} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
     <Show when={p.hand.count(true) > 2}>
-      <p class="fine" role="status">Your SOL is spread across {p.hand.count(true)} notes; sending more than two notes cover merges notes two at a time automatically.</p>
+      <p class="fine" role="status">Your SOL is spread across {p.hand.count(true)} notes; the wallet merges them automatically when a send needs more than two.</p>
     </Show>
     <Lines of={[
       ["Fee", sol(FEE), "quiet"],
