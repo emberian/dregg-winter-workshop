@@ -3,12 +3,12 @@
 //! calls. Load the extra key and order on demand. The registration comes
 //! from the trusted build of the guest, never from a presentation.
 //!
-//! Common128 over BinExt192 is a distinct proof format. These proofs
+//! Common128 over BinExt192 with CanopyPaths is a distinct proof format. These proofs
 //! cannot be substituted for a Studio record's Standard128 evidence.
 
 use super::{Digest, Guest, LoadedSlabCircuit, XofRng, digest50};
-use dsig_binfield::{BinExt192, BinZkProfile, Destination};
-use dsig_slab::slab_circuit::{SlabCircuitProof, prove_slab_circuit_at, verify_slab_circuit_at};
+use dsig_binfield::BinExt192;
+use dsig_slab::slab_circuit::{SlabCircuitProof, machine};
 
 pub type Proof = SlabCircuitProof<BinExt192>;
 
@@ -39,7 +39,7 @@ impl<'a> WordGuest<'a> {
         &self.key
     }
 
-    fn run(&self, input: &[u64]) -> Result<Vec<u64>, String> {
+    pub(crate) fn run(&self, input: &[u64]) -> Result<Vec<u64>, String> {
         let base = self.source.key.run(self.source.run, input).map_err(|e| format!("guest execution: {e:?}"))?;
         self.key.run(self.order, &base).map_err(|e| format!("word execution: {e:?}"))
     }
@@ -47,14 +47,14 @@ impl<'a> WordGuest<'a> {
     pub fn prove(&self, input: &[u64], written: &[u8], binding: &Digest, seed: [u8; 32]) -> Result<Proof, String> {
         let w = self.run(input)?;
         let io: Vec<u64> = written.iter().copied().map(u64::from).collect();
-        let mut rng = XofRng::bound(seed, b"solana-squared.studio.words/v1", &[binding, self.key.digest50()], &[&w]);
-        prove_slab_circuit_at(&self.key, &io, &w, binding, BinZkProfile::Common128, Destination::Chain, &mut rng)
+        let mut rng = XofRng::bound(seed, b"solana-squared.studio.words/canopy/v1", &[binding, self.key.digest50()], &[&w]);
+        machine::prove(&self.key, &io, &w, binding, &mut rng)
             .map_err(|e| format!("prove Studio words: {e:?}"))
     }
 
     pub fn verify(&self, written: &[u8], binding: &Digest, proof: &Proof) -> Result<(), String> {
         let io: Vec<u64> = written.iter().copied().map(u64::from).collect();
-        verify_slab_circuit_at(&self.key, &io, binding, BinZkProfile::Common128, Destination::Chain, proof)
+        machine::record(&self.key, &io, binding, proof).map(|_| ())
             .map_err(|e| format!("verify Studio words: {e:?}"))
     }
 }

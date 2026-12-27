@@ -160,6 +160,8 @@ use crate::word_ops::{
 use crate::slab::{OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier, replay_table};
 
+pub mod machine;
+
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
 const SLBC_V2: usize = 2;
@@ -2828,6 +2830,20 @@ pub fn prove_slab_circuit_at<E: MulField>(
     circuit.prover_check(pub_io, witness)?;
     let map = circuit.page_map(witness)?;
     let plan = circuit.build_hiding_plan::<E>(pub_io, profile, dest, map.as_ref())?;
+    prove_on_plan(circuit, pub_io, witness, context, profile, &crate::zk::PlanChoice::Table(dest), rng, plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_on_plan<E: MulField>(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    choice: &crate::zk::PlanChoice,
+    rng: &mut XofRng,
+    plan: SlabCircuitPlan<'_, E>,
+) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     let wiring = plan.wiring.explicit().over::<E>();
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
@@ -2844,7 +2860,7 @@ pub fn prove_slab_circuit_at<E: MulField>(
             &shapes,
             &statement,
             profile,
-            &crate::zk::PlanChoice::Table(dest),
+            choice,
             rng,
             &mut t,
         )

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentMachineChild
+import PanZk.Zkvm.TransparentHidingOpening
 import PanZk.Zkvm.SolanaSquaredMosaicLeg
 import PanZk.Zkvm.SolanaSquaredRvCfgLeg
 import PanZk.Zkvm.LastProofHashing
@@ -49,13 +50,14 @@ def bytesOf (d : List Nat) : ByteArray :=
   d.foldl (init := ByteArray.empty) fun b w => (List.range 8).foldl (init := b) fun b i => b.push (w >>> (8 * i)).toUInt8
 
 /-- `verifier.desc` of the shape in `dir`: a descriptor of which `describes` holds. -/
-def emitChild (dir : String) : IO Unit := do
-  let c ← childOf dir
+def writeChild (dir : String) (c : Child) : IO Unit := do
   let some d := descriptor c | throw (IO.userError "the child has no descriptor")
   unless describes (d.map (BitVec.ofNat 64)) c do throw (IO.userError "the descriptor does not read as the child")
   IO.FS.writeBinFile s!"{dir}/verifier.desc" (bytesOf d)
   let gates := (c.segs.map (·.gates.length)).sum
   IO.println s!"{dir}: {d.length} words, {c.calls.length} calls, {c.sponges.length} sponges, {c.segs.length} programs of {gates} gates and {(c.segs.map (·.loads.length)).sum} loads"
+
+def emitChild (dir : String) : IO Unit := do writeChild dir (← childOf dir)
 
 /-- `verifier.sembook`. -/
 def emitBook (dir : String) : IO Unit := do
@@ -67,6 +69,7 @@ def emitBook (dir : String) : IO Unit := do
 /-- `panzk-verifier-emit <dir> <shape dir>..`: the verifier to `dir`, and to each shape's directory its descriptor. -/
 def main (args : List String) : IO Unit :=
   match args with
+  | ["--hiding", dir] => do writeChild dir (← TransparentHiding.childOf dir)
   | ["--mosaic-leg", source, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
     SolanaSquared.MosaicLeg.emit source n dest

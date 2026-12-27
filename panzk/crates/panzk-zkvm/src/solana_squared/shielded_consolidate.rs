@@ -137,7 +137,7 @@ impl Consolidation {
         let checked = match &self.proof {
             Proven::Here(p) => checked::slab(consolidate_circuit_for(self.width), &words, binding, profile, p)
                 .map_err(|e| format!("a consolidation: {e}")),
-            Proven::OnL1(_) => Err("a consolidation proof must be offchain slab format".into()),
+            Proven::OnL1(_) | Proven::Machine(_) => Err("a consolidation proof must be offchain slab format".into()),
         };
         laps.lap("the proof checked as a receiver does");
         checked

@@ -302,6 +302,12 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
     assert_eq!(s2.nullifiers[1], job2.spending.second_nullifier().unwrap());
     s2.check(&[1; 32], 500_000, &[2; 32], BinZkProfile::Everyday80).unwrap();
 
+    let m2 = [b"SSQZKU12".as_slice(), &b2[9..]].concat();
+    let recursive = Spend::from_bytes(&prove(&m2).unwrap()).unwrap();
+    assert_eq!(recursive.nullifiers, s2.nullifiers);
+    recursive.check_machine(&[1; 32], (&note_asset(0), 500_000), &[2; 32]).unwrap();
+    assert!(s2.check_machine(&[1; 32], (&note_asset(0), 500_000), &[2; 32]).is_err());
+
     // 2. Four-slot Pool5Consolidate (`SSQCONS1`): merge 3 diversified notes -> 1 fresh diversified note.
     let (_, out_guard) = addr(11);
     let binding = consolidate_binding(&[1; 32]);
@@ -347,4 +353,27 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
     assert_eq!(two.width, ConsolidateWidth::Two);
     assert_eq!(two.out_cm, pair.consolidating.out_note().unwrap().commitment());
     two.check(&[1; 32], &binding, pair.profile).unwrap();
+}
+
+#[test]
+fn hiding_machine_spend_job() {
+    let j = job(BinZkProfile::Everyday80);
+    let raw = [b"SSQZKU11".as_slice(), &j.to_bytes().unwrap()[9..]].concat();
+    assert!(prove(&[b"SSQZKU11".as_slice(), &j.to_bytes().unwrap()[8..]].concat()).is_err());
+    let mut invalid = raw.clone();
+    invalid[8..40].fill(0);
+    assert!(prove(&invalid).is_err());
+    invalid = raw.clone();
+    invalid[40] ^= 1;
+    assert!(prove(&invalid).is_err());
+    invalid = raw.clone();
+    invalid.resize(4097, 0);
+    assert!(prove(&invalid).is_err());
+    let bytes = prove(&raw).unwrap();
+    let spend = Spend::from_bytes(&bytes).unwrap();
+    assert_eq!(spend.to_bytes(), bytes);
+    assert_eq!(spend.nullifiers[0], j.spending.nullifier());
+    spend.check_machine(&[1; 32], (&[0; 32], 0), &[2; 32]).unwrap();
+    assert!(spend.check_machine(&[1; 32], (&[0; 32], 1), &[2; 32]).is_err());
+    assert!(spend.check(&[1; 32], 0, &[2; 32], BinZkProfile::Everyday80).is_err());
 }

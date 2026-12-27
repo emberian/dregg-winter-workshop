@@ -500,6 +500,32 @@ impl UniformBlindVcCircuit {
         self.circuit.check_witness(&statement.pub_io(), witness).map_err(UniformBlindVcError::Circuit)
     }
 
+    /// Context bytes for the registered credential child of TransparentMachine.
+    pub fn machine_context(binding: &[u8; 32]) -> Vec<u8> {
+        proof_context(binding)
+    }
+
+    /// Prove the credential circuit for the recursive verifier. This is the
+    /// slab alone. A receiver of a presentation must also authenticate the
+    /// holder, issuer and current roots under its own verification policy.
+    pub fn prove_machine_slab(
+        &self,
+        wit: &UniformBlindVcWitness,
+        registry: &UniformCapRegistry,
+        binding: &[u8; 32],
+        seed: [u8; 32],
+    ) -> Result<(UniformBlindVcStatement, SlabCircuitProof<dsig_binfield::BinExt192>), UniformBlindVcError> {
+        let (witness, statement) = self.witness(wit, registry)?;
+        let witness = Zeroizing::new(witness);
+        let fresh = crate::fresh_zk_seed(b"panzk-zkvm/uniform_blind_vc/machine/v1", seed)
+            .map_err(|_| UniformBlindVcError::Descriptor("credential proof entropy unavailable"))?;
+        let context = Self::machine_context(binding);
+        let mut rng = XofRng::bound(fresh, b"uniform-blind-vc/machine/v1", &[&context], &[&witness]);
+        let proof = dsig_slab::slab_circuit::machine::prove(&self.circuit, &statement.pub_io(), &witness, &context, &mut rng)
+            .map_err(UniformBlindVcError::Circuit)?;
+        Ok((statement, proof))
+    }
+
     /// Prove in zero knowledge under `run_hidden` + `ZKU1` (`profile` = `Standard128`
     /// or `Everyday80`) and bind the presentation with the leaf holder's `ML-DSA-44` signature.
     /// The proof's randomness is `crate::fresh_zk_seed` of `seed`, bound to the statement and to

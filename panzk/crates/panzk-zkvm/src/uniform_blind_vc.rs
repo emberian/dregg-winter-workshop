@@ -559,6 +559,18 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "full")]
+    #[test]
+    fn hiding_machine_credential() {
+        use crate::solana_squared::step::last_wire::hiding::assert_child;
+        let fx = setup_fixture();
+        let wit = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], true, true);
+        let binding = [0x36; 32];
+        let (st, p) = fx.circuit.prove_machine_slab(&wit, &fx.registry, &binding, [9; 32]).unwrap();
+        let context = UniformBlindVcCircuit::machine_context(&binding);
+        assert_child("credential", fx.circuit.circuit(), &st.pub_io(), &context, &p);
+    }
+
     #[test]
     fn lean_slbc_witness_satisfies_every_hop_count_zero_hop_leak_and_bus_port_parity() {
         let mut fx = setup_fixture();

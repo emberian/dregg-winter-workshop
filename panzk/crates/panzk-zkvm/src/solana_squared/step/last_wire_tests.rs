@@ -48,9 +48,10 @@ fn the_streams_are_what_a_verifier_hashes() {
     for (name, n) in [("small", 1), ("large", 10)] {
         let (p, _) = batch(n).prove_last_wire(LastOpening::ROOM, &room(name).counts().unwrap(), [7; 32]).unwrap();
         p.verify().unwrap();
-        let (t, s) = (p.transcript().unwrap(), p.schedule().unwrap());
-        let params = p.params().unwrap();
-        let trees = p.opened(&t, &s, &params).unwrap();
+        let (t, _, parts) = p.recorded().unwrap();
+        let (s, params) = (p.schedule().unwrap(), p.params().unwrap());
+        let view = p.view(&t, &parts);
+        let trees = view.opened(&s, &params).unwrap();
 
         // The transcript is one duplex from the zero state.
         assert_eq!(s.duplex.iter().map(|c| c.0).sum::<usize>(), t.absorbed.len());
@@ -93,7 +94,7 @@ fn the_streams_are_what_a_verifier_hashes() {
             digests.push(state[..dw].to_vec());
         }
         // The values the opening's program is given are the drawn words' bits.
-        let given = LastWireProof::given(&t, &s).unwrap();
+        let given = view.given(&s).unwrap();
         let (bits, words) = (s.places.1, 3 * ((s.queries + 3) / 3));
         assert_eq!(given.len(), words * bits + words / 3 * (64 - bits));
         for w in 0..words {
@@ -134,7 +135,10 @@ fn the_streams_are_what_a_verifier_hashes() {
         // A changed word of a tree's opening is under no root, and the verifier refuses the proof.
         let mut other = p.clone();
         other.proof.opening.pcs.openings[1].siblings[3][9] ^= 4;
-        assert!(other.verify().is_err() && other.streams().is_err() && other.opened(&t, &s, &params).is_err());
+        assert!(other.verify().is_err() && other.streams().is_err() && other.view(&t, &parts).opened(&s, &params).is_err());
+        other = p.clone();
+        other.proof.opening.pcs.inner_roots.push(other.proof.opening.commitment.root);
+        assert!(other.view(&t, &parts).schedule(&params, s.duplex.clone()).is_err());
         // A receiver of another opening refuses it.
         other = p.clone();
         other.opening.shape.grinding += 1;

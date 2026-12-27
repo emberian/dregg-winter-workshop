@@ -3,6 +3,7 @@
 //! the engine's own prover, and checks it as a receiver does before anybody gets it. A job is one of
 //!
 //! * a [`Job`]: a spend of a shielded note (`panzk_zkvm::solana_squared::shielded_spend`);
+//! * a recursive Common128 spend (`SSQZKU11` or `SSQZKU12` followed by the corresponding spend job after its ninth byte);
 //! * a flow order with its admission (SSQFLOW2), or a cleared order's owner payout (SSQSELF1);
 //! * a standard credential presentation (SSQVCJ01 for a trade, SSQVCJ02 for a scoped action);
 //! * a [`Presenting`]: what a credential shows at a venue, and nothing else of it (`solana_squared::credentials`);
@@ -193,6 +194,8 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
     let bad = |_| "Not a job this prover knows.";
     match job.first_chunk::<8>() {
         #[cfg(feature = "spends")]
+        Some(b"SSQZKU11" | b"SSQZKU12") => prove_machine_spend(job),
+        #[cfg(feature = "spends")]
         Some(interchain::TAG) => interchain::answer(&job[8..]),
         #[cfg(feature = "spends")]
         // A v1 job lacks the ladder and asset pair needed to prove admission.
@@ -381,6 +384,28 @@ fn prove_consolidate(job: &ConsolidateJob) -> Result<Vec<u8>, String> {
 fn forget(c: &mut Credential) {
     c.blind.zeroize();
     c.attrs.zeroize();
+}
+
+/// Wire format: `SSQZKU11 || SSQSPND1[9..]` or `SSQZKU12 || SSQSPND2[9..]`.
+/// The first byte after the 8-byte tag is seed[0]. There is no profile byte.
+/// Reuse the bounded spend parser with an internal placeholder profile.
+#[cfg(feature = "spends")]
+fn prove_machine_spend(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() > 4096 { return Err("Oversized spend job.".into()); }
+    let prefix = if raw[7] == b'1' { b"SSQSPND1\0" } else { b"SSQSPND2\0" };
+    let bytes = zeroize::Zeroizing::new([prefix.as_slice(), &raw[8..]].concat());
+    let mut job = Job::from_bytes(&bytes).ok_or("Not a recursive spend job.")?;
+    let result = (|| {
+        if *spend_circuit().digest50() != job.circuit || job.seed == [0; 32] {
+            return Err("Wrong spend circuit or missing randomness.".into());
+        }
+        let s = &job.spending;
+        let p = s.prove_machine(job.seed)?;
+        p.check_machine(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding)?;
+        Ok(p.to_bytes())
+    })();
+    wipe(&mut job);
+    result
 }
 
 #[cfg(feature = "spends")]

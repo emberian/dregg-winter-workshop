@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A spend of a shielded note, proved by its owner and checked by a receiver: a hiding proof of Lean `Pool5Spend.pool5SpendCircuit 12`.
 //!
-//! It has two forms ([`Proven`]), of one statement and one circuit: one that whoever receives it checks at once, and one that the slab verifier on Solana checks in as
-//! many transactions as it takes, for an account whose key names that program (`shielded_note::WayOut::legs`).
+//! It has three forms ([`Proven`]), of one statement and one circuit: one that whoever receives it checks at once, one that the slab verifier on Solana checks in as
+//! many transactions as it takes, for an account whose key names that program (`shielded_note::WayOut::legs`), and a separate child for the recursive verifier.
 //!
 //! The browser wallet's `prover.wasm` (`dreggference/web/wallet-ext/prover-wasm`) is this file.
 
@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness};
 use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_sbf_vk, banked_slbc, prove_banked_sbf};
-use dsig_binfield::{BinZkProfile, Destination};
+use dsig_binfield::{BinExt192, BinZkProfile, Destination};
 use dsig_field::laps::Laps;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
@@ -48,6 +48,8 @@ pub enum Proven {
     Here(SlabCircuitProof),
     /// The program on Solana checks it.
     OnL1(Vec<u8>),
+    /// A Common128 child of TransparentMachine. Neither legacy receiver accepts this form.
+    Machine(SlabCircuitProof<BinExt192>),
 }
 
 /// The public words of a statement where they are a circuit's first.
@@ -60,21 +62,30 @@ pub fn tier(profile: BinZkProfile) -> SolanaSecurityTier {
     if profile == BinZkProfile::Standard128 { SolanaSecurityTier::Standard128 } else { SolanaSecurityTier::Everyday80 }
 }
 
+const MACHINE: &[u8; 8] = b"SSQZKU1P";
+
 impl Proven {
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Proven::Here(p) => p.to_bytes(),
+            Proven::Machine(p) => [MACHINE.as_slice(), &p.to_bytes()].concat(),
             Proven::OnL1(b) => b.clone(),
         }
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if let Some(raw) = b.strip_prefix(MACHINE) {
+            if raw.len() > SlabCircuitProof::MAX_WIRE_BYTES { return None; }
+            let p = SlabCircuitProof::<BinExt192>::decode(raw)?;
+            return (p.opening.profile() == BinZkProfile::Common128).then_some(Proven::Machine(p));
+        }
         if b.starts_with(PROOF_MAGIC) { Some(Proven::OnL1(b.to_vec())) } else { SlabCircuitProof::from_bytes(b).map(Proven::Here) }
     }
 
     pub fn byte_len(&self) -> usize {
         match self {
             Proven::Here(p) => p.byte_len(),
+            Proven::Machine(p) => MACHINE.len() + p.byte_len(),
             Proven::OnL1(b) => b.len(),
         }
     }
@@ -129,7 +140,7 @@ impl Spend {
     }
 
     /// [`Self::words`] where `out` of `asset` is taken out. Where nothing is, no asset is seen.
-    fn words_of(&self, scope: &Hash, (asset, out): (&Hash, u64), binding: &Hash) -> Vec<u64> {
+    pub fn words_of(&self, scope: &Hash, (asset, out): (&Hash, u64), binding: &Hash) -> Vec<u64> {
         let public = Pool5SpendPublic {
             pool_root: self.anchor,
             pool_scope: *scope,
@@ -141,6 +152,14 @@ impl Spend {
             binding: *binding,
         };
         public.public_words().to_vec()
+    }
+
+    /// Verify only the recursive receiver's exact plan. The scope, asset,
+    /// public withdrawal and binding come from the surrounding transaction.
+    pub fn check_machine(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash) -> Result<(), String> {
+        let Proven::Machine(p) = &self.proof else { return Err("expected a recursive spend".into()) };
+        dsig_slab::slab_circuit::machine::record(spend_circuit(), &self.words_of(scope, of, binding), binding, p)
+            .map(|_| ()).map_err(|e| format!("recursive spend: {e:?}"))
     }
 
     /// [`Self::check_for`] receivers that check it at once.
@@ -201,6 +220,15 @@ impl Spending {
 
     /// Prove it, for the program on Solana where `l1` says so.
     pub fn prove_for(&self, profile: BinZkProfile, seed: [u8; 32], l1: bool) -> Result<Spend, String> {
+        self.prove_kind(seed, Some((profile, l1)))
+    }
+
+    /// Same notes and nullifiers, with the recursive verifier's proof and independent coins.
+    pub fn prove_machine(&self, seed: [u8; 32]) -> Result<Spend, String> {
+        self.prove_kind(seed, None)
+    }
+
+    fn prove_kind(&self, seed: [u8; 32], legacy: Option<(BinZkProfile, bool)>) -> Result<Spend, String> {
         let mut laps = Laps::start("spend");
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
         let (mut rng, key, guard, dummy) = self.made_with(seed);
@@ -234,7 +262,7 @@ impl Spending {
         let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
         let flat = Zeroizing::new(flat);
         laps.lap("the statement and the witness");
-        if l1 {
+        if let Some((profile, true)) = legacy {
             let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
             let public = placed(&st.public_words());
             let p = prove_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, &[&flat], &[&public], tier(profile), &entropy).ok_or("a spend that does not prove")?;
@@ -243,9 +271,16 @@ impl Spending {
         let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
         drop(flat);
         laps.lap("the witness in the circuit's form");
-        let proof = prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
-            .map_err(|e| format!("a spend: {e:?}"))?;
+        let trace = Zeroizing::new(trace);
+        let proof = if let Some((profile, _)) = legacy {
+            prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
+                .map(Proven::Here)
+        } else {
+            let mut coins = XofRng::bound(seed, b"solana-squared/recursive-spend/v1", &[&self.binding], &[&trace]);
+            dsig_slab::slab_circuit::machine::prove(spend_circuit(), &st.public_words(), &trace, &self.binding, &mut coins)
+                .map(Proven::Machine)
+        }.map_err(|e| format!("a spend: {e:?}"))?;
         laps.lap("the proof");
-        Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::Here(proof) })
+        Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof })
     }
 }

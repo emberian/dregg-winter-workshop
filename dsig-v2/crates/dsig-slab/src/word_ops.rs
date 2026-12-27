@@ -2373,6 +2373,42 @@ impl RowLayout {
     }
 }
 
+impl WordSystem {
+    /// Pinned rows for the verifier machine, in the zero-check's index space (including the
+    /// holes between instances). Expand only at descriptor generation. The verifier and prover
+    /// keep their compact templates. Each row carries its index, three lists of terms and constants.
+    pub(crate) fn machine_rows(&self) -> Vec<u64> {
+        let layout = RowLayout::from_system(self);
+        let mut out = vec![layout.row_vars_transparent() as u64, self.num_rows() as u64];
+        layout.visit_active(self, |row, instance| {
+            out.push(row as u64);
+            let i = instance.map_or(row.wrapping_sub(layout.flat_base), |(_, _, t)| t);
+            let mut constants = instance.map_or_else(|| self.consts[i], |(block, _, _)| block.consts[i]);
+            for (side, constant) in constants.iter_mut().enumerate() {
+                let count = out.len();
+                out.push(0);
+                let terms = instance.map_or_else(|| self.row_terms(i, side), |(block, _, _)| block.row_terms(i, side));
+                for term in terms {
+                    let mut word = term.word_index();
+                    if let Some((block, r, _)) = instance {
+                        match block.refs[word] {
+                            WordBlockRef::Affine { off, stride } => word = off + r * stride,
+                            WordBlockRef::Index => {
+                                *constant ^= term.shift_op().apply((block.idx_base + r) as u64);
+                                continue;
+                            }
+                        }
+                    }
+                    out.extend([word as u64, u64::from(term.op)]);
+                    out[count] += 1;
+                }
+            }
+            out.extend(constants);
+        });
+        out
+    }
+}
+
 /// Compute `sum_{j=0..64 : (c >> j) & 1 == 1} eq_r_j[j]` (the written-out reference of the
 /// tests).
 #[cfg(test)]

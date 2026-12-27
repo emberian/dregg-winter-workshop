@@ -394,6 +394,10 @@ fn spend_sheet(name: &str, spend: &Spend) {
     s.add("Root, two nullifiers, three commitments", Kind::Public, 192);
     match &spend.proof {
         Proven::Here(p) => slab_circuit(&mut s, p),
+        Proven::Machine(p) => {
+            s.add("Recursive spend tag", Kind::Framing, 8);
+            s.add("Common128 hiding slab", Kind::Hiding, p.to_bytes().len());
+        }
         Proven::OnL1(p) => {
             let mut inner = Sheet::default();
             solana_slab(&mut inner, l1_spend_key().0, p);

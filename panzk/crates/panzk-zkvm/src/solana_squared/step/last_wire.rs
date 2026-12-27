@@ -26,7 +26,20 @@ use super::{Batch, Ledger, StepError, step_book};
 use crate::sem_vm::{SemBinPcsPolicy, SemExecution, SemProveInput, SemProveOptions, SemTileCounts, SemVmBinPcsProof, SemVmError, SemVmProgram, SemVmStatement, TableOpening};
 use crate::transparent_child::{Form, HeaderParts, RunCursor, TransparentChildTrace, export_words};
 
+pub mod hiding;
+
 type E = BinExt192;
+
+/// Everything the two child kinds share about a bound opening of one claim.
+struct OpeningView<'a> {
+    absorbed: &'a [u64],
+    squeezed: &'a [[u64; DUPLEX_RATE]],
+    lanes: usize,
+    blocks: usize,
+    header: usize,
+    root: &'a BinDigest,
+    pcs: &'a dsig_binfield::BinPcsProof<E>,
+}
 
 /// The opening of a proof for the last proof, at [`BinTarget::Common128`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,42 +284,57 @@ impl LastWireProof {
     }
 
     fn schedule_of(&self, t: &TransparentChildTrace<E>, p: &BinPcsParams, parts: &HeaderParts) -> Result<Schedule, SemVmError> {
+        self.view(t, parts).schedule(p, t.calls.clone())
+    }
+
+    fn view<'a>(&'a self, t: &'a TransparentChildTrace<E>, parts: &HeaderParts) -> OpeningView<'a> {
+        OpeningView {
+            absorbed: &t.absorbed, squeezed: &t.squeezed, lanes: t.opening_start.absorbed, blocks: t.opening_start.squeeze_blocks,
+            header: parts.iter().map(|part| part.1).sum(), root: &self.proof.opening.commitment.root, pcs: &self.proof.opening.pcs,
+        }
+    }
+}
+
+impl OpeningView<'_> {
+    fn schedule(&self, p: &BinPcsParams, duplex: Vec<(usize, bool)>) -> Result<Schedule, SemVmError> {
         let bad = |what: &str| SemVmError::Opening(what.into());
-        if self.opening.encoding != OpeningEncoding::CanopyPaths {
+        if p.encoding != OpeningEncoding::CanopyPaths {
             return Err(bad("what a merged opening hashes is of the places drawn, not of its shape"));
         }
         let dw = p.digest_width().words();
         // The first root ends the header. Another follows the rounds of its stage: four values each, after the lanes'.
-        let header: usize = parts.iter().map(|part| part.1).sum();
-        let mut at = t.opening_start.absorbed + 64 * E::WORDS;
+        let header = self.header;
+        let mut at = self.lanes + 64 * E::WORDS;
         let mut roots = vec![header - dw];
         for k in &p.fold_schedule[..p.fold_schedule.len() - 1] {
             at += 4 * E::WORDS * k;
             roots.push(at);
             at += dw;
         }
-        let given = [&self.proof.opening.commitment.root].into_iter().chain(&self.proof.opening.pcs.inner_roots);
-        if !roots.iter().zip(given).all(|(at, root)| t.absorbed[*at..*at + dw].iter().copied().eq(digest_words(root, dw))) {
+        let given = [self.root].into_iter().chain(&self.pcs.inner_roots);
+        if self.pcs.inner_roots.len() + 1 != roots.len() || !roots.iter().zip(given).all(|(at, root)| {
+            self.absorbed.get(*at..*at + dw).is_some_and(|ws| ws.iter().copied().eq(digest_words(root, dw)))
+        }) {
             return Err(bad("the transcript has the roots elsewhere"));
         }
         // A block for the two coins, one a round, and those of the places, whose first word is the grinding's.
-        let drawn = t.opening_start.squeeze_blocks + 1 + p.word_vars;
-        if t.squeezed.len() != drawn + (1 + p.queries).div_ceil(DUPLEX_RATE) {
+        let drawn = self.blocks + 1 + p.word_vars;
+        if self.squeezed.len() != drawn + (1 + p.queries).div_ceil(DUPLEX_RATE) {
             return Err(bad("the transcript draws the places elsewhere"));
         }
         let (trees, calls) = tree_calls(p, &roots);
-        Ok(Schedule { duplex: t.calls.clone(), digest: dw, places: (DUPLEX_RATE * drawn + 1, trees[0].height), queries: p.queries, trees, calls })
+        Ok(Schedule { duplex, digest: dw, places: (DUPLEX_RATE * drawn + 1, trees[0].height), queries: p.queries, trees, calls })
     }
 
     /// The fourth stream under `s`, from the proof and what its transcript draws. Every
     /// path ends in the canopy and every canopy in its root.
-    fn opened(&self, t: &TransparentChildTrace<E>, s: &Schedule, p: &BinPcsParams) -> Result<Vec<u64>, SemVmError> {
+    fn opened(&self, s: &Schedule, p: &BinPcsParams) -> Result<Vec<u64>, SemVmError> {
         let refused = |what: String| SemVmError::Opening(what);
-        let (pcs, dw) = (&self.proof.opening.pcs, s.digest);
+        let (pcs, dw) = (self.pcs, s.digest);
         let hash = BinMerkleHash::turboshake(p.digest_width());
-        let coin = |block: usize, at: usize| E::from_words(&t.squeezed[block][at..at + E::WORDS].iter().map(|w| GF2_64(*w)).collect::<Vec<_>>());
-        let folds: Vec<(E, E)> = (0..p.total_folds()).map(|i| t.opening_start.squeeze_blocks + 1 + i).map(|b| (coin(b, 0), coin(b, E::WORDS))).collect();
-        let drawn = t.squeezed.as_flattened();
+        let coin = |block: usize, at: usize| E::from_words(&self.squeezed[block][at..at + E::WORDS].iter().map(|w| GF2_64(*w)).collect::<Vec<_>>());
+        let folds: Vec<(E, E)> = (0..p.total_folds()).map(|i| self.blocks + 1 + i).map(|b| (coin(b, 0), coin(b, E::WORDS))).collect();
+        let drawn = self.squeezed.as_flattened();
         let places: Vec<usize> = drawn[s.places.0..][..s.queries].iter().map(|w| (w & ((1 << s.places.1) - 1)) as usize).collect();
         // Each query's fibers, the folded symbols in their places.
         let subspaces = p.subspaces(p.word_vars + 1);
@@ -372,7 +400,7 @@ impl LastWireProof {
         let mut first = 0;
         for (i, tree) in s.trees.iter().enumerate() {
             let root = if tree.canopy == 0 { pcs.canopies[i][0] } else { digests[first + (1 << tree.canopy) - 2] };
-            if !digest_words(&root, dw).eq(t.absorbed[tree.root..][..dw].iter().copied()) {
+            if !digest_words(&root, dw).eq(self.absorbed[tree.root..][..dw].iter().copied()) {
                 return Err(refused(format!("the canopy of tree {i} is not its root's")));
             }
             first += (1 << tree.canopy) - 1;
@@ -391,16 +419,28 @@ impl LastWireProof {
     /// The values the opening's program is given beside the proof's words (`PanZk.Zkvm.TransparentOpeningNative`): the drawn words from the
     /// grinding's on, as many as make whole values, taken apart. First each bit below a place's bits, word after word (Lean `bitAt`), then
     /// of each value of three words its bits at each position above, one a word (`highAt`).
-    fn given(t: &TransparentChildTrace<E>, s: &Schedule) -> Result<Vec<[u64; E::WORDS]>, SemVmError> {
+    fn given(&self, s: &Schedule) -> Result<Vec<[u64; E::WORDS]>, SemVmError> {
         let (count, bits) = ((s.queries + E::WORDS) / E::WORDS, s.places.1);
         // The grinding's word is the one before the first place's.
-        let words = t.squeezed.as_flattened().get(s.places.0 - 1..).and_then(|w| w.get(..E::WORDS * count));
+        let words = self.squeezed.as_flattened().get(s.places.0 - 1..).and_then(|w| w.get(..E::WORDS * count));
         let words = words.ok_or_else(|| SemVmError::Opening("the last drawn value is past the last block".into()))?;
         let low = words.iter().flat_map(|w| (0..bits).map(move |i| [w >> i & 1, 0, 0]));
         let high = words.chunks_exact(E::WORDS).flat_map(|v| (bits..64).map(move |i| [v[0] >> i & 1, v[1] >> i & 1, v[2] >> i & 1]));
         Ok(low.chain(high).collect())
     }
 
+    fn append_given(&self, exports: &mut Vec<u64>, s: &Schedule) -> Result<(), SemVmError> {
+        // The last value's zero word is read by nothing, so it takes no row.
+        exports.pop();
+        for row in self.given(s)?.chunks(ROW_VALUES) {
+            exports.resize(exports.len().next_multiple_of(STREAM_ROW), 0);
+            exports.extend(row.as_flattened());
+        }
+        Ok(())
+    }
+}
+
+impl LastWireProof {
     /// The four streams the last proof's rows are over: the words the transcript absorbs, from its header on; the words its calls
     /// expose, seventeen for each that is drawn from; what one program hands another; and the trees' calls ([`Schedule::calls`]). The
     /// third has the claims of the runs and of their batch ([`TransparentChildTrace::exports`]), the bits of each word of the statement
@@ -409,7 +449,8 @@ impl LastWireProof {
         let (t, bound, parts) = self.recorded()?;
         let p = bound.params();
         let s = self.schedule_of(&t, p, &parts)?;
-        let trees = self.opened(&t, &s, p)?;
+        let view = self.view(&t, &parts);
+        let trees = view.opened(&s, p)?;
         let mut exports = t.exports().0;
         let at = parts[..4].iter().map(|p| p.1).sum::<usize>() + STATEMENT_AT;
         // The words of every statement, and the step book's arguments and outputs.
@@ -420,12 +461,7 @@ impl LastWireProof {
                 exports.resize(exports.len() + export_words(E::WORDS) - 1, 0);
             }
         }
-        // The last value's zero word is read by nothing, so it takes no row.
-        exports.pop();
-        for row in Self::given(&t, &s)?.chunks(ROW_VALUES) {
-            exports.resize(exports.len().next_multiple_of(STREAM_ROW), 0);
-            exports.extend(row.as_flattened());
-        }
+        view.append_given(&mut exports, &s)?;
         Ok([t.absorbed, t.squeezed.into_flattened(), exports, trees])
     }
 
@@ -438,17 +474,10 @@ impl LastWireProof {
             Form::render(self.program, &policy, &self.statement, &self.proof.trace_shape, p, layout, bytes)
         })?;
         let p = bound.params();
-        let s = self.schedule_of(&t, p, &form.header_parts)?;
+        self.schedule_of(&t, p, &form.header_parts)?;
         let mut files = form.fixture_files(&t, self.proof.to_bytes().len())?;
         files.push(runs_file(&t));
-        let canopy = s.trees[0].canopy;
-        if s.trees.iter().any(|t| t.canopy != canopy) {
-            return Err(SemVmError::Opening("a tree lower than its canopy is deep".into()));
-        }
-        let folds: Vec<String> = p.fold_schedule.iter().map(usize::to_string).collect();
-        let shape = &mut files.iter_mut().find(|f| f.0 == "shape.txt").expect("a shape has one").1;
-        writeln!(shape, "opening_log_inv_rate {}\nopening_grinding_bits {}\nopening_queries {}\nopening_canopy_depth {canopy}", p.log_inv_rate, p.pow_bits, p.queries).unwrap();
-        writeln!(shape, "opening_folds {}\nopening_final_vars {}\nopening_digest_words {}", folds.join(" "), p.final_vars, s.digest).unwrap();
+        opening_shape(&mut files.iter_mut().find(|f| f.0 == "shape.txt").expect("a shape has one").1, p)?;
         Ok(files)
     }
 
@@ -475,3 +504,15 @@ impl Schedule {
 #[cfg(test)]
 #[path = "last_wire_tests.rs"]
 pub(crate) mod tests;
+
+fn opening_shape(shape: &mut String, p: &BinPcsParams) -> Result<(), SemVmError> {
+    let heights = p.stage_leaf_bits();
+    let canopy = p.canopy_depth(heights[0]);
+    if heights.iter().any(|&h| p.canopy_depth(h) != canopy) {
+        return Err(SemVmError::Opening("a tree lower than its canopy is deep".into()));
+    }
+    let folds: Vec<String> = p.fold_schedule.iter().map(usize::to_string).collect();
+    writeln!(shape, "opening_log_inv_rate {}\nopening_grinding_bits {}\nopening_queries {}\nopening_canopy_depth {canopy}", p.log_inv_rate, p.pow_bits, p.queries).unwrap();
+    writeln!(shape, "opening_folds {}\nopening_final_vars {}\nopening_digest_words {}", folds.join(" "), p.final_vars, p.digest_width().words()).unwrap();
+    Ok(())
+}
