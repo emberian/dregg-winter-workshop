@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|orders|fold|keys|root|root-key|l1|last|custody]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|orders|fold|keys|root|root-key|l1|last|custody|micro|small]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -20,9 +20,10 @@
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
+//! * `micro`, `small`: the two smaller custody rooms under `last_proof/<room>`, with the same custody output layout.
 //! * `custody`: `last_proof/custody`, the room of the custody vault's batches on the last proof's wire, which `ssq-lastproof-emit <dir> custody` reads.
 //!
-//! These but `orders`, `fold`, `keys`, `root`, `root-key` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `orders`, `fold`, `keys`, `root`, `root-key`, `micro`, `small` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -128,6 +129,10 @@ fn run() -> Result<(), Failed> {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| fold::ROOMS.contains(&r.0)) {
                     write(&format!("verifier/{name}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
                 }
+            }
+            "micro" | "small" => {
+                let room = if family == "micro" { closed::custody_room::MICRO } else { closed::custody_room::SMALL };
+                write(&format!("last_proof/{family}"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;
             }
             "custody" => write("last_proof/custody", &mut || Ok(closed::custody_room::ROOM.last_wire_files(LastOpening::ROOM)?))?,
             "general-ladder" => {

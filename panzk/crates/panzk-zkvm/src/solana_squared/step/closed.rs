@@ -732,7 +732,7 @@ impl Room {
         let mut b = Batch::new(names.instance(), &Ledger::genesis_of(genesis, &[next], &[], bridged)?);
         (0..self.ticks).for_each(|_| b.tick());
         let [src, dst] = accounts.each_ref().map(|a| root_at(&a.pubkey, 0).expect("32 bytes"));
-        [src, dst].into_iter().chain((2..self.credits).map(|_| payer)).try_for_each(|k| enter(&mut b, k, 1, None))?;
+        [src, dst].into_iter().take(self.credits).chain((2..self.credits).map(|_| payer)).try_for_each(|k| enter(&mut b, k, 1, None))?;
         let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
         (0..self.deposits).try_for_each(|_| enter(&mut b, funded, self.exits as u64, None))?;
         (0..self.brings).try_for_each(|_| enter(&mut b, funded, self.sends.max(1) as u64, Some(above)))?;
