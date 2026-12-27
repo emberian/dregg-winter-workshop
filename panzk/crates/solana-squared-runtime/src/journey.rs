@@ -668,12 +668,7 @@ impl Journey {
         let (scope, venue) = (amm::scope(&inst, &pool_env.notes), amm::flow_venue(&pool_env.shielded));
         let gives = if side == FlowSide::Sell { pool_env.amm.asset } else { NATIVE };
         let collateral_per_lot = ladder.collateral(side, limit_tick).ok_or("flow ladder collateral")?;
-        let rate = if side == FlowSide::Buy { crate::book::CLEARING_FEE } else { 0 };
-        let unit = collateral_per_lot.checked_add(rate).ok_or("flow lot overflow")?;
-        if give < unit || owned.note.amount < give {
-            return Err(format!("note amount {} insufficient for flow order give={give} (a lot with its fee costs {unit})", owned.note.amount));
-        }
-        let lot_qty = give / unit;
+        let lot_qty = lots_for(ladder, side, limit_tick, owned.note.amount, give)?;
         let actual_give = lot_qty.checked_mul(collateral_per_lot).ok_or("flow give overflow")?;
         let spec = FlowOrderSpec { side, lot_qty, limit_tick };
         let (to_payee, back_payee) = (w.next_payee(), w.next_payee());
@@ -740,8 +735,7 @@ impl Journey {
             return Err("/network flow.epochKey does not match manifest genesis_pool.flow_epoch_key_hex".into());
         }
         let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
-        let buy_give = ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.checked_add(crate::book::CLEARING_FEE).ok_or("buy lot fee overflow")?;
-        let sell_collateral = ladder.collateral(FlowSide::Sell, 50).ok_or("sell collateral")?;
+        let [buyer_gives, seller_gives] = least_offers(&ladder).ok_or("flow ladder collateral")?;
 
         let mut seller = ShieldedWallet::open(dir, "shielded-seller")?;
         let seller_payee = seller.next_payee();
@@ -785,7 +779,7 @@ impl Journey {
             let buy_owned = *buyer_notes.iter().find(|(_, o)| o.note.commitment() == buyer_note_cm).ok_or("shielded buyer note not found in /state")?;
             let sell_owned = *seller_notes
                 .iter()
-                .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
+                .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= seller_gives)
                 .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
             let mut made_new = false;
             let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
@@ -806,8 +800,8 @@ impl Journey {
             if made_new {
                 return Ok(None);
             }
-            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_give, 80, slot)).transpose()?;
-            let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
+            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
+            let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
                 went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
             }
@@ -883,11 +877,11 @@ impl Journey {
             seller_after.iter().any(|(_, o)| cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == asset && amount(o.note.amount))
         };
         let paid = has(seller_has[0].as_deref(), amm::note_asset(NATIVE), &|n| n > 0);
-        if !paid && !has(seller_has[1].as_deref(), amm::note_asset(pool_env.amm.asset), &|n| n == sell_collateral) {
-            return Err(format!("the seller was paid nothing and does not have the {sell_collateral} units back that it offered"));
+        if !paid && !has(seller_has[1].as_deref(), amm::note_asset(pool_env.amm.asset), &|n| n == seller_gives) {
+            return Err(format!("the seller was paid nothing and does not have the {seller_gives} units back that it offered"));
         }
         if !paid {
-            self.say(format_args!("the buyer was met at a lower price than the seller's, who has all {sell_collateral} units back"));
+            self.say(format_args!("the buyer was met at a lower price than the seller's, who has all {seller_gives} units back"));
         }
 
         // Verify both input nullifiers are now recorded in certified oblivious `/pool/buckets`.
@@ -984,7 +978,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         let shield_amt = if flow_active {
             let flow = &network["flow"];
             let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
-            ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.saturating_add(crate::book::CLEARING_FEE).saturating_add(SHIELD_CHANGE_LAMPORTS)
+            least_offers(&ladder).ok_or("flow ladder collateral")?[0].saturating_add(SHIELD_CHANGE_LAMPORTS)
         } else {
             DEFAULT_SHIELD_LAMPORTS
         };
@@ -1035,14 +1029,53 @@ pub fn seed_agent(dir: &Path, payer_key: &Path, lamports: u64, patience: Duratio
     crate::demo_seed::seed_agent_idempotent(&dir.join("network.toml"), dir, payer_key, lamports, patience)
 }
 
+/// The limits of the journey's two private orders, which meet.
+const BUY_TICK: u8 = 80;
+const SELL_TICK: u8 = 50;
+
+/// What one lot takes of a note: a buyer pays the clearing's fee beside it.
+fn lot_cost(ladder: &FlowLadder, side: FlowSide, limit_tick: u8) -> Option<u64> {
+    ladder.collateral(side, limit_tick)?.checked_add(if side == FlowSide::Buy { crate::book::CLEARING_FEE } else { 0 })
+}
+
+/// The smallest offers of the journey's buyer and its seller, a lot each.
+fn least_offers(ladder: &FlowLadder) -> Option<[u64; 2]> {
+    Some([lot_cost(ladder, FlowSide::Buy, BUY_TICK)?, lot_cost(ladder, FlowSide::Sell, SELL_TICK)?])
+}
+
+/// The lots that `give` pays for out of a note of `has`.
+fn lots_for(ladder: &FlowLadder, side: FlowSide, limit_tick: u8, has: u64, give: u64) -> Result<u64, String> {
+    let unit = lot_cost(ladder, side, limit_tick).ok_or("flow ladder collateral")?;
+    if give < unit || has < give {
+        return Err(format!("note amount {has} insufficient for flow order give={give} (a lot with its fee costs {unit})"));
+    }
+    Ok(give / unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use dsig_solana_wire::bridge_vault::{BATCH_LEN, BATCH_SEED, VAULT_SEED, VAULT_SPACE, members_root};
     use dsig_solana_wire::samasika::{TIP_BYTES, Tip};
     use panzk_zkvm::solana_squared::batch::publish;
     use panzk_zkvm::solana_squared::operator::Certificate;
     use panzk_zkvm::solana_squared::step::Ledger;
+
+    /// The fee is that of the note which the order's admission proves.
+    #[test]
+    fn the_smallest_offers_pay_for_a_lot_and_its_fee() {
+        let ladder = FlowLadder { base: 15_004, step: 100, size: 1_000 };
+        let offers = least_offers(&ladder).unwrap();
+        for (side, limit_tick, give) in [(FlowSide::Buy, BUY_TICK, offers[0]), (FlowSide::Sell, SELL_TICK, offers[1])] {
+            let lot = ladder.collateral(side, limit_tick).unwrap();
+            let to = FlowPayee { money_owner: [1; 32], goods_owner: [1; 32], salt: [2; 24] };
+            let cap = KeeperFillCap { venue_id: [3; 32], spec: FlowOrderSpec { side, lot_qty: 1, limit_tick }, collateral_per_lot: lot, amount: lot, owner: [1; 32], salt: [4; 24], to };
+            assert_eq!(give, lot + cap.fee_note(&cap.escrow(&[5; 32], &[6; 32])).unwrap().amount);
+            assert_eq!(lots_for(&ladder, side, limit_tick, give, give), Ok(1));
+            assert!(lots_for(&ladder, side, limit_tick, give, give - 1).is_err());
+        }
+    }
 
     /// Whoever waits for a batch asks for a number, and never for the history of the notes.
     #[test]
