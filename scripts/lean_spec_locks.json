@@ -25,7 +25,7 @@
     "dsig-v2/lean/Dsig/Sidecar/QuadCircuit.lean": "c9df7afb9fe4a8abb503a816cbea01a91fd8ed02cf482c78c72fd0a0600002d4",
     "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "4bc7677ddbe6d36092d1c6564d8b0df6e00ad57bc2398f141e1ed234e6f83c1a",
     "dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean": "fe95d2df17ec6f71382c358d2e7243bfa1af56046c8fb6149714838a93b02b56",
-    "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "23f4aab63f13fc87c516088d9c2d3768aedde25e628f1381468a8bb12ee29209",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "79fb3a44d18d431753f3b07f873548e3a4a0492dd4e775fc8ecfbabe6cae79d6",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "340927b11e49aedd974ce9270f29876910808bffe77185ceb602754b5372d402",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerifySound.lean": "f0fb60b9ec8008621b2cc5faab2d74cc8178170d31dbe5f947a764ae7e3ed754",
     "dsig-v2/lean/Dsig/Spine/ClaimBatch.lean": "c55734b99ff8091bfa49728e2a0f2c3ed95141e050f35fb2e669471ee6a40a1e",
