@@ -588,7 +588,7 @@ pub enum LocalnetAction {
         /// As `keygen`'s.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
-        /// Turnkey demo mode: enables test credentials and runs `seed-demo` (demo credential enrollment, funded SovereignAgent, and resting FlowCurve counterparty liquidity) right after startup.
+        /// Turnkey demo mode: enables the priced v2 TOPRF directory (`--directory`) and runs `seed-demo` (funded SovereignAgent and resting FlowCurve counterparty liquidity) right after startup.
         #[arg(long, conflicts_with = "on_cluster")]
         demo: bool,
         /// What a new network calls itself, as `keygen` has it.
@@ -674,13 +674,13 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
-            credentials: credentials || demo || demo_cohort,
+            credentials: credentials || (demo_cohort && !directory && !demo),
             gated_pool,
             agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             layers,
             name,
             public_url,
-            directory,
+            directory: directory || demo,
             demo_cohort,
             relayer,
             forced_fee,
@@ -2753,7 +2753,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
-            credentials: o.credentials || o.demo_cohort,
+            credentials: o.credentials || (o.demo_cohort && !o.directory),
             gated_pool: o.gated_pool,
             // A localnet does not fund native agent moves outside its proof.
             agent_lamports: 0,
@@ -2885,6 +2885,13 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         if last.iter().any(|p| p.name == FAUCET) {
             let me = crate::config::load_ed25519_signing_key(&faucet_key)?.verifying_key().to_bytes().into();
             let l1 = SolanaRpcL1Client::from_manifest(&net.manifest, Some(&faucet_key), None)?;
+            if l1.balance(&me)? < FAUCET_HAS / 2 {
+                l1.airdrop_rpc(&me, FAUCET_HAS)?;
+            }
+        } else if !o.on_cluster && net.dir.join("keys/faucet.key").is_file() {
+            let pub_faucet = net.dir.join("keys/faucet.key");
+            let me = crate::config::load_ed25519_signing_key(&pub_faucet)?.verifying_key().to_bytes().into();
+            let l1 = SolanaRpcL1Client::from_manifest(&net.manifest, Some(&pub_faucet), None)?;
             if l1.balance(&me)? < FAUCET_HAS / 2 {
                 l1.airdrop_rpc(&me, FAUCET_HAS)?;
             }

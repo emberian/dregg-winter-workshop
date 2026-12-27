@@ -49,7 +49,7 @@ case "$1" in
     if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
       exec node "$root/scripts/browser-network.mjs" --markets --directory --faulty-l1 node "$1"
     fi
-    exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
+    exec node "$root/scripts/browser-network.mjs" --directory node --test --test-reporter=spec "$1" ;;
   scripts/frozen-network.mjs)
     : "${SOLANA_SQUARED_SBF_SO:?}" "${DSIG_SOLANA_SBF_SO:?}"
     test -s "$SOLANA_SQUARED_SBF_SO"
