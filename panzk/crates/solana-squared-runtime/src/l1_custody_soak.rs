@@ -267,7 +267,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
     let first_slab = (l1_window_of_slot(clock0.slot, L1_WINDOW_LOG2_DEFAULT) >> 4) as u32;
     let (w_epoch, mut old_masters, old_trees) = window_epoch_deal(0, 5, 4, [0xa1; 32], first_slab);
-    let (new_epoch, _new_masters, _new_trees) = window_epoch_deal(1, 4, 3, [0xa2; 32], first_slab);
+    let (new_epoch, mut new_masters, new_trees) = window_epoch_deal(1, 4, 3, [0xa2; 32], first_slab);
     let rotation = Rotation { committee: next.root(), epoch_key_hash: new_epoch.key_hash() };
     assert_eq!(rotation.commitment(), HostKeccak256.keccak256_slices(&[b"SSQROT01", &next.root(), &new_epoch.key_hash()]));
     let mut circuit = handover_circuit(rotation.commitment());
@@ -483,13 +483,13 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     check(PORT, 0);
 
     let f = last_batch(&pins);
-    envelope(&l, &new_pk, &mut new, &f.state, 0x29);
+    envelope(&l, &new_epoch, &mut new_masters, &new_trees, &f.state, 0x29);
     l.warp_slots(handed.force).unwrap();
     assert!(!l.head().unwrap().can_self_propose());
     assert_eq!(user.execute_action(&L1Action::SettlePending).unwrap(), 0);
     l.warp_slots(1).unwrap();
     let forced = settle(5, f.state, &[], None);
-    assert_eq!((forced.epoch, forced.committee, forced.epoch_key_hash), (1, next.root(), new_pk.key_hash()));
+    assert_eq!((forced.epoch, forced.committee, forced.epoch_key_hash), (1, next.root(), new_epoch.key_hash()));
     assert!(!forced.can_self_propose());
     check(PORT, 0);
 
