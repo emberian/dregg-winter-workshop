@@ -326,6 +326,7 @@ impl WalRecord {
                 out.push(u8::from(*promised));
             }
             WalRecord::SequencerProposal { lane_bytes, blind_root, batch_wire } => {
+                out.reserve_exact(1 + lane_bytes.len() + blind_root.len() + 4 + batch_wire.len());
                 out.push(2);
                 out.extend_from_slice(lane_bytes);
                 out.extend_from_slice(blind_root);
@@ -377,6 +378,7 @@ impl WalRecord {
                 out.extend_from_slice(after_signature);
             }
             WalRecord::LedgerBase { seq, whole, beside } => {
+                out.reserve_exact(1 + 8 + 8 + whole.root.len() + 4 + beside.len());
                 out.push(7);
                 put_u64(&mut out, *seq);
                 put_u64(&mut out, whole.bytes);
@@ -384,6 +386,12 @@ impl WalRecord {
                 put_bytes(&mut out, beside);
             }
             WalRecord::LedgerStep { seq, header_bytes, script, beside } => {
+                let script_len = if script.len() > MAX_PAYLOAD {
+                    4 + script.len()
+                } else {
+                    crate::wire::packed::encoded_len(script)
+                };
+                out.reserve_exact(1 + 8 + header_bytes.len() + script_len + 4 + beside.len());
                 out.push(9);
                 put_u64(&mut out, *seq);
                 out.extend_from_slice(header_bytes);
@@ -1964,5 +1972,23 @@ mod tests {
                 assert_eq!(m.is_punctured(t.0, t.1), used.contains(&t), "{t:?}");
             }
         }
+    }
+
+    #[test]
+    fn ledger_step_to_bytes_allocates_exact_capacity_once() {
+        let mut script = br#"{"slot":1,"opened_ggm_hex":[""#.to_vec();
+        script.extend_from_slice(&b"ab".repeat(32 << 10));
+        script.extend_from_slice(br#"",""#);
+        script.extend_from_slice(&b"cd".repeat(32 << 10));
+        script.extend_from_slice(br#""],"meta":"short"}"#);
+        let rec = WalRecord::LedgerStep {
+            seq: 77,
+            header_bytes: [0x11; HEADER_BYTES],
+            script: script.clone(),
+            beside: vec![0x55; 4096],
+        };
+        let encoded = rec.to_bytes();
+        assert_eq!(encoded.len(), encoded.capacity(), "LedgerStep::to_bytes should reserve exact capacity once");
+        assert_eq!(WalRecord::from_bytes(&encoded), Some(rec));
     }
 }

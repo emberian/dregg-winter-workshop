@@ -217,10 +217,12 @@ pub(super) fn encode_version(from: Option<PeerId>, mut messages: Vec<WireMsg>, i
     }
     let mut w = header(from, &messages, v2)?;
     let mut budget = MAX_PEER_BODY.checked_sub(w.0.len()).ok_or("peer metadata too large")?;
-    for (part, split) in parts {
+    let mut planned = Vec::with_capacity(parts.len());
+    let mut extra = 0usize;
+    for (part, split) in &parts {
         let bytes = part.as_slice();
         let mut spans = Vec::new();
-        let end = if split {
+        let end = if *split {
             orders(bytes, |before, order| spans.push((before, order)))
         } else {
             bytes
@@ -229,31 +231,52 @@ pub(super) fn encode_version(from: Option<PeerId>, mut messages: Vec<WireMsg>, i
             return Err("too many Flow orders".into());
         }
         charge(&mut budget, spans.len(), bytes.len()).ok_or("expanded peer payload too large")?;
-        let write = |w: &mut BinWriter, literal: &[u8]| {
-            if v2 && split { packed::write(&mut w.0, literal) } else { w.bytes(literal) }
-        };
-        w.u32(spans.len() as u32);
+        let chunk_len = |s: &[u8]| if v2 && *split { packed::encoded_len(s) } else { 4 + s.len() };
+        extra = extra.saturating_add(4);
+        let mut prepared = Vec::with_capacity(spans.len());
         for (literal, order) in spans {
-            write(&mut w, literal);
             let id = *blake3::hash(order).as_bytes();
-            w.fixed(&id);
             let send = match include {
                 Include::All => true,
                 Include::References => false,
                 Include::Missing(ids) => ids.contains(&id),
             };
-            write(&mut w, if send { order } else { &[] });
+            let sent = if send { order } else { &[] };
+            extra = extra
+                .saturating_add(chunk_len(literal))
+                .saturating_add(32)
+                .saturating_add(chunk_len(sent));
+            prepared.push((literal, id, sent));
+        }
+        extra = extra.saturating_add(chunk_len(end));
+        planned.push((*split, prepared, end));
+    }
+    for proof in &proofs {
+        budget = budget.checked_sub(4 + proof.len()).ok_or("peer proof too large")?;
+        extra = extra.saturating_add(4 + proof.len());
+    }
+    let start_len = w.0.len();
+    if start_len.saturating_add(extra) > MAX_PEER_BODY {
+        return Err("peer frame too large".into());
+    }
+    w.0.reserve_exact(extra);
+    for (split, spans, end) in planned {
+        let write = |w: &mut BinWriter, literal: &[u8]| {
+            if v2 && split { packed::write(&mut w.0, literal) } else { w.bytes(literal) }
+        };
+        w.u32(spans.len() as u32);
+        for (literal, id, sent) in spans {
+            write(&mut w, literal);
+            w.fixed(&id);
+            write(&mut w, sent);
         }
         write(&mut w, end);
     }
     for proof in proofs {
-        budget = budget.checked_sub(4 + proof.len()).ok_or("peer proof too large")?;
         w.bytes(&proof);
     }
+    debug_assert_eq!(w.0.len(), start_len + extra);
     let bytes = w.finish();
-    if bytes.len() > MAX_PEER_BODY {
-        return Err("peer frame too large".into());
-    }
     Ok(bytes.into())
 }
 
@@ -298,18 +321,73 @@ pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> 
                 return None;
             }
             charge(&mut budget, n, 0)?;
-            let mut raw = Vec::new();
-            let read = |r: &mut BinReader<'_>, raw: &mut Vec<u8>, budget: &mut usize| {
-                if v2 && split {
-                    return packed::append(r, raw, budget);
+            // Pre-scan the `n` spans + trailing `end` to compute the exact expanded byte length
+            // and detect whether any referenced order is missing. This allocates `raw` once on
+            // warm hits and skips allocating/expanding megabytes of `raw` on cold misses while
+            // preserving identical run, hash, budget, and `learned` validation.
+            let mut scan = BinReader::new(r.0);
+            let mut scan_budget = budget;
+            let mut total_raw = 0usize;
+            let mut any_missing = !missing.is_empty();
+            for _ in 0..n {
+                let lit_len = if v2 && split {
+                    packed::skip(&mut scan, &mut scan_budget)?
+                } else {
+                    let literal = scan.slice(scan_budget)?;
+                    scan_budget -= literal.len();
+                    literal.len()
+                };
+                let id = scan.fixed::<32>()?;
+                let max = crate::book::MOST_ITEMS.min(scan_budget);
+                let sup_len = if v2 {
+                    let mut m = max;
+                    packed::skip(&mut scan, &mut m)?
+                } else {
+                    scan.slice(max)?.len()
+                };
+                if sup_len == 0 {
+                    if let Some(order) = cache.orders.get(&id) {
+                        scan_budget = scan_budget.checked_sub(order.len())?;
+                        total_raw = total_raw.checked_add(order.len())?;
+                    } else {
+                        any_missing = true;
+                    }
+                } else {
+                    scan_budget = scan_budget.checked_sub(sup_len)?;
+                    total_raw = total_raw.checked_add(sup_len)?;
                 }
-                let literal = r.slice(*budget)?;
-                *budget -= literal.len();
-                raw.extend_from_slice(literal);
-                Some(())
+                total_raw = total_raw.checked_add(lit_len)?;
+            }
+            let end_len = if v2 && split {
+                packed::skip(&mut scan, &mut scan_budget)?
+            } else {
+                let literal = scan.slice(scan_budget)?;
+                scan_budget -= literal.len();
+                literal.len()
+            };
+            total_raw = total_raw.checked_add(end_len)?;
+
+            let mut raw = if any_missing { Vec::new() } else { Vec::with_capacity(total_raw) };
+            let read = |r: &mut BinReader<'_>, raw: &mut Vec<u8>, budget: &mut usize, skip_write: bool| {
+                if skip_write {
+                    if v2 && split {
+                        packed::skip(r, budget).map(|_| ())
+                    } else {
+                        let literal = r.slice(*budget)?;
+                        *budget -= literal.len();
+                        Some(())
+                    }
+                } else if v2 && split {
+                    packed::append(r, raw, budget)
+                } else {
+                    let literal = r.slice(*budget)?;
+                    *budget -= literal.len();
+                    raw.extend_from_slice(literal);
+                    Some(())
+                }
             };
             for _ in 0..n {
-                read(&mut r, &mut raw, &mut budget)?;
+                read(&mut r, &mut raw, &mut budget, any_missing)?;
                 let id = r.fixed::<32>()?;
                 let max = crate::book::MOST_ITEMS.min(budget);
                 let supplied = if v2 {
@@ -323,18 +401,25 @@ pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> 
                         continue;
                     };
                     budget = budget.checked_sub(order.len())?;
-                    raw.extend_from_slice(order);
+                    if !any_missing {
+                        raw.extend_from_slice(order);
+                    }
                 } else {
                     if !supplied.starts_with(FLOW) || *blake3::hash(&supplied).as_bytes() != id {
                         return None;
                     }
                     budget -= supplied.len();
-                    raw.extend_from_slice(&supplied);
+                    if !any_missing {
+                        raw.extend_from_slice(&supplied);
+                    }
                     learned.push((id, supplied));
                 }
             }
-            read(&mut r, &mut raw, &mut budget)?;
-            *payload = raw.into();
+            read(&mut r, &mut raw, &mut budget, any_missing)?;
+            if !any_missing {
+                debug_assert_eq!(raw.len(), total_raw);
+                *payload = raw.into();
+            }
             Some(())
         })?;
     }
@@ -458,6 +543,8 @@ pub(super) fn burst() {
                 assert!(decode(&full, Some(from), &mut cold).is_none());
                 assert!(decode(&b[..b.len() - 1], Some(from), &mut cold).is_none());
                 assert!(decode(&b, Some(PeerId::Sequencer), &mut cold).is_none());
+                // Even on a cold miss (missing orders), a truncated or corrupted trailer must still be rejected.
+                assert!(decode(&b[..b.len() - 1], Some(from), &mut Cache::default()).is_none());
                 let cached = encode(None, vec![msg.clone()], Include::References).unwrap();
                 assert!(cached.len() < 4096);
                 assert!(matches!(decode(&cached, None, &mut warm), Some(Read::Answer(_))));
@@ -469,4 +556,81 @@ pub(super) fn burst() {
     }
     eprintln!("16 x 2 MiB, 56 messages, legacy {old} bytes {before:?}, precache {pre} bytes {prep:?}, warm {new} bytes {after:?}");
     assert!(5 * (pre + new) < old);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::PublicPart;
+    use crate::wire::{BodyWire, ShieldedRecordWire};
+
+    #[test]
+    fn exact_presize_and_cold_miss_preserve_peer_frame_wire_and_validation() {
+        let from = PeerId::Producer(1);
+        let mut public = PublicPart::default();
+        for j in 0..2u64 {
+            let order = MempoolAction::FlowCurveOrder {
+                venue_id_hex: String::new(),
+                until: 10 + j,
+                spend_wire_hex: format!("{:02x}", j as u8 + 1).repeat(128),
+                flow_ciphertext_wire_hex: "ab".repeat(96),
+                flow_admit_hex: Some(format!("{:02x}", j as u8 + 3).repeat(128)),
+                payout: ShieldedRecordWire {
+                    commitment_hex: String::new(),
+                    leaf_index: 0,
+                    ciphertext_hex: String::new(),
+                    body_hex: String::new(),
+                    sealed_hex: None,
+                },
+                change: None,
+                keeper_cap_hex: None,
+                admission_hex: None,
+                crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
+            };
+            public.items.push(order.into());
+        }
+        public.opened_ggm_hex.push(vec![0xee; 4096].into());
+        let raw = public.to_bytes();
+        let msg = WireMsg::BatchBody {
+            body: BodyWire {
+                public_hex: raw.clone().into(),
+                batch_wire_hex: "ab".into(),
+                availability_wire_hex: vec![4; 256].into(),
+                shows: Default::default(),
+            },
+        };
+
+        let refs_frame = encode(Some(from), vec![msg.clone()], Include::References).unwrap();
+        let mut cold = Cache::default();
+        let Some(Read::Missing(ids)) = decode(&refs_frame, Some(from), &mut cold) else {
+            panic!("expected missing order ids on cold cache");
+        };
+        assert_eq!(ids.len(), 2);
+
+        // A truncated or corrupted packed trailer must still be rejected even when earlier orders miss.
+        assert!(decode(&refs_frame[..refs_frame.len() - 1], Some(from), &mut Cache::default()).is_none());
+
+        // Partial miss: supplying only 1 of 2 missing orders learns that 1 and reports the other missing.
+        let one: BTreeSet<Id> = ids.iter().copied().take(1).collect();
+        let partial = encode(Some(from), vec![msg.clone()], Include::Missing(&one)).unwrap();
+        let Some(Read::Missing(still_missing)) = decode(&partial, Some(from), &mut cold) else {
+            panic!("expected remaining missing order id");
+        };
+        assert_eq!(still_missing.len(), 1);
+        assert_eq!(cold.orders.len(), 1);
+
+        // Supplying the remaining missing order succeeds and reproduces the exact original public bytes.
+        let rest = encode(Some(from), vec![msg.clone()], Include::Missing(&still_missing)).unwrap();
+        let Some(Read::Message(sender, WireMsg::BatchBody { body })) = decode(&rest, Some(from), &mut cold) else {
+            panic!("expected full decoded message");
+        };
+        assert_eq!(sender, from);
+        assert_eq!(body.public_hex.as_slice(), raw.as_slice());
+
+        // Warm cache now decodes the tiny reference frame identically.
+        let Some(Read::Message(_, WireMsg::BatchBody { body: warm_body })) = decode(&refs_frame, Some(from), &mut cold) else {
+            panic!("expected warm decode");
+        };
+        assert_eq!(warm_body.public_hex.as_slice(), raw.as_slice());
+    }
 }
