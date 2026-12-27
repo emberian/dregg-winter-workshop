@@ -718,7 +718,7 @@ block's read/write table (`BlockLog.memValid_iff_keys`); `pre` and `hG0` by the 
 (`BlockLog.OutStmts`). -/
 def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
     {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {prio maxFee : Nat} (m : OutW)
-    (hfork : CallFork block.fork)
+    (hfork : callForkB block.fork = true)
     (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
     (hrec : recoverSender block.chainId tx = .ok snd)
     (hval : Sym.pubNat pubIo 0 = tx.value) (hF : Sym.pubNat pubIo 1 = maxFee)
@@ -730,6 +730,7 @@ def tmplStmt {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmp
     (hG0 : m.gas = natAt pubIo 40 1) :
     TxStmt X block tx m.txs :=
   let ok := tmpl_proved hsat
+  have hfork := callFork_of_check hfork
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
   have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
@@ -754,7 +755,7 @@ priority fee. Who discharges `hcid`: the signature circuit, which reads the chai
 the rest as for `tmplStmt`. -/
 def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
     {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {gasPrice : Nat} (m : OutW)
-    (hfork : CallFork block.fork)
+    (hfork : callForkB block.fork = true)
     (htype : tx.type = .legacy gasPrice (some t))
     (hcid : checkTransactionChainId block tx = .ok ())
     (hrec : recoverSender block.chainId tx = .ok snd)
@@ -767,6 +768,7 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
     (hG0 : m.gas = natAt pubIo 40 1) :
     TxStmt X block tx m.txs :=
   let ok := tmpl_proved hsat
+  have hfork := callFork_of_check hfork
   let hFF := forkFacts hfork
   have hto : tx.type.to? = some t := by rw [htype]; rfl
   have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
@@ -789,7 +791,7 @@ def tmplStmt_legacy {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : p
 
 theorem tmplStmt_reads {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : plainTmpl.Sat pubIo w)
     {block : BlockContext} {tx : Jaune.Transaction} {snd t : Address} {prio maxFee : Nat} (m : OutW)
-    (hfork : CallFork block.fork) (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
+    (hfork : callForkB block.fork = true) (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
     (hrec : recoverSender block.chainId tx = .ok snd)
     (hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0) :
     (tmplStmt (X := X) hsat m hfork htype hrec hval hF hP hB hN hG hs ht hcb hBL hZ hNz hG0).reads =

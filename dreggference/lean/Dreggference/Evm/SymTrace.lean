@@ -385,6 +385,28 @@ def Tree.Conds (F : Env) : Nat → Tree → Prop
   | _, .ret _ _ | _, .revert _ _ | _, .stop | _, .selfdestruct _ _ | _, .invalid | _, .retR _ _ _
   | _, .revertR _ _ _ => True
 
+/-- Check just the guards that remain after canonicalization. The
+definition cursor advances across calls, observations and the first arm. -/
+def Tree.checkConds (F : Env) : Nat → Tree → Bool
+  | m, .charge _ k | m, .grow _ _ _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k
+  | m, .growR _ _ _ _ _ _ k | m, .logR _ _ _ _ k => k.checkConds F m
+  | m, .eff _ _ out k => k.checkConds F (bumpPast m out)
+  | m, .call _ _ _ _ i _ k | m, .callR _ _ _ _ i k | m, .extcopy _ _ i k =>
+    k.checkConds F (max m (i + 1))
+  | m, .guard c d k =>
+    match letOf m c d with
+    | some (n, _) => k.checkConds F (n + 1)
+    | none => (decide (c.eval F ≠ 0) == d) && k.checkConds F m
+  | m, .branch _ nz z => nz.checkConds F m && z.checkConds F (nz.next m)
+  | _, _ => true
+
+theorem Tree.checkConds_iff (F : Env) (t : Tree) (m : Nat) :
+    t.checkConds F m = true ↔ t.Conds F m := by
+  induction t generalizing m with
+  | guard c d k ih =>
+    cases h : letOf m c d <;> simp [Tree.checkConds, Tree.Conds, h, ih]
+  | _ => simp_all [Tree.checkConds, Tree.Conds]
+
 theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
   intro t
   induction t with
@@ -592,6 +614,14 @@ theorem Tree.canon_ne_off (t : Tree) (env : Env) (m : Nat) (hf : t.fresh m = tru
     (hc : t.Conds (t.canon env m) m) (he : t.effFree = true) (e : Frame.State) :
     t.run (t.canon env m) e ≠ .off :=
   Tree.run_ne_off_of_described _ t (t.described_canon env m hf hc) he e
+
+/-- The canonical guard test on a fresh, effect-free trace suffices
+for agreement with Jaune to be equality, without rechecking definitions. -/
+theorem Tree.canon_run_eq (t : Tree) (env : Env) (m : Nat) (hf : t.fresh m = true)
+    (ok : t.checkConds (t.canon env m) m = true) (he : t.effFree = true) (e : Frame.State)
+    {r : Res} (ha : r.Agrees (t.run (t.canon env m) e)) :
+    r = t.run (t.canon env m) e :=
+  ha.eq (t.canon_ne_off env m hf ((t.checkConds_iff _ m).mp ok) he e)
 
 /-- **Traced from the frame's own words, a tree whose guards hold and which observes nothing is
 the frame's run.** Who discharges the hypotheses: `Reads` and `Cfg.Holds` as for `lift_cont`;

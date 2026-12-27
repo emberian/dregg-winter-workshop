@@ -954,6 +954,25 @@ def shapeInC (ws : List Expr) (env : Env) : MemShape :=
   | nil => rfl
   | cons a t ih => simp only [List.map_cons, List.zip_cons_cons, ih]
 
+/-- Correct for every word in the list, including repeated words. -/
+theorem shapeIn_ok (ws : List Expr) (env : Env) : (shapeIn ws env).Ok env := by
+  intro e s hm
+  obtain ⟨x, _, h⟩ := List.mem_map.mp hm
+  cases h
+  rfl
+
+/-- When the planner can resolve a base from the recorded words, the
+offset that selects its circuit is the low five bits of the actual address. -/
+theorem shapeIn_offset (ws : List Expr) (env : Env) (e : Expr) {s : Nat}
+    (found : lowFive (shapeIn ws env) e = some s) :
+    (shapeIn ws env).off e = (e.eval env).toNat % 32 := by
+  have hs := lowFive_ok (shapeIn_ok ws env) found
+  unfold MemShape.off
+  split
+  · rename_i n
+    exact (toNat_lit_mod32 n).symm
+  · rw [found, Option.getD_some, ← hs, Nat.mod_mod]
+
 /- `MSTORE` at the handed-in word, then a `JUMPDEST`: the block's only computed base is the write's,
 which no read reaches, and its shape names that word. -/
 #guard (shapeWords [] ⟨#[0x52, 0x5b, 0x00]⟩ 0 ⟨2, .run 1 .cut⟩).length == 1 &&

@@ -1287,24 +1287,42 @@ theorem digT_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
     exact ⟨hH.ref, fun _ => hH⟩
   | .br r kids, hn, hb => by
     unfold digT
-    apply (digKids_sound w L hL bots lf kids hn (fun i hi => hb i (by simpa [OT.bots] using hi))).step
-    intro ds hds
-    refine (brUse_sound w L hL r ds).weaken fun out hout => ?_
-    have hH : Hashed w out (OT.build (holeRef w) lf (.br r kids)) := hout _ hds
+    constructor
+    intro st rows
+    simp only [SlabM.run_bind] at rows ⊢
+    let res := (digKids L bots kids).run st
+    have kidRows : res.2.RowsSat w := sat_mono ((brUse L r res.1).lawful res.2) rows
+    have hds := digKids_rows w L hL bots lf kids hn
+      (fun i hi => hb i (by simpa [OT.bots] using hi)) st kidRows
+    have hH := (brUse_sound w L hL r res.1).hold res.2 rows _ hds
     exact ⟨hH.ref, fun _ => hH⟩
-theorem digKids_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
-    (bots : Nat → WVec 4) (lf : Nat → Node) :
-    ∀ ks : OKids, ks.NibsOk → (∀ i ∈ ks.bots, Hashed w (bots i) (lf i)) →
-      SlabSound w (digKids L bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w) lf))
-  | .nil, _, _ => SlabSound.pure w _ trivial
-  | .cons j t rest, hn, hb => by
+/-- Recover every child reference at the exact state just before the
+branch consumes its ports. No assumption about those references is needed. -/
+theorem digKids_rows (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
+    (bots : Nat → WVec 4) (lf : Nat → Node) (ks : OKids) (hn : ks.NibsOk)
+    (hb : ∀ i ∈ ks.bots, Hashed w (bots i) (lf i))
+    (st : SlabSt) (rows : ((digKids L bots ks).run st).2.RowsSat w) :
+    KidsRel w ((digKids L bots ks).run st).1 (ks.build (holeRef w) lf) := by
+  suffices SlabSound w (digKids L bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w) lf))
+      from this.hold st rows
+  cases ks with
+  | nil => exact SlabSound.pure w _ trivial
+  | cons j t rest =>
     unfold digKids
     apply (digT_sound w L hL bots lf t hn.1 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
     intro d hd
-    apply (digKids_sound w L hL bots lf rest hn.2 (fun i hi => hb i (by simp [OKids.bots, hi]))).step
+    have tail : SlabSound w (digKids L bots rest) (fun ds => KidsRel w ds (rest.build (holeRef w) lf)) :=
+      ⟨digKids_rows w L hL bots lf rest hn.2 (fun i hi => hb i (by simp [OKids.bots, hi]))⟩
+    apply tail.step
     intro r hr
     exact SlabSound.pure w _ ⟨rfl, hd.1, hr⟩
 end
+
+theorem digKids_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
+    (bots : Nat → WVec 4) (lf : Nat → Node) :
+    ∀ ks : OKids, ks.NibsOk → (∀ i ∈ ks.bots, Hashed w (bots i) (lf i)) →
+      SlabSound w (digKids L bots ks) (fun ds => KidsRel w ds (ks.build (holeRef w) lf)) :=
+  fun ks hn hb => ⟨digKids_rows w L hL bots lf ks hn hb⟩
 
 #assert_std_axioms digT_sound
 

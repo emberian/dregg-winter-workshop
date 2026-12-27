@@ -2,7 +2,7 @@
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SlabSolve
-import Dreggference.Evm.SymWarm
+import Dreggference.Evm.CallTreeGas
 
 /-!
 # The frames of a recorded transaction as path templates, linked through their call records
@@ -68,7 +68,7 @@ def frameEnv (P : PathSpec) (cr : Frame.Running) (obs : Nat → U256) (rd : Nat 
 /-- `KeyHyp` of a plan's spec, the words and an environment, decided: the definitions hold, the
 atoms are the words, the entry reads are the words, the memory records and the range requests'
 answers are the memory's. -/
-def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
+def keyWordsB (alignedOnly : Bool) (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
   (P.defs.all fun (i, e) => env.obs i == e.eval env) &&
   ((List.range P.plan.base.length).all fun j =>
     match P.plan.base[j]? with
@@ -83,7 +83,9 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
     | none => true) &&
   ((List.range P.nm).all fun j =>
     match P.plan.mems[j]? with
-    | some (h, _, _) => (memWord env h (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
+    | some (h, _, _) =>
+      (alignedOnly && decide (pubNat pubV (P.nmb + j) % 32 ≠ 0)) ||
+        (memWord env h (pubNat pubV (P.nmb + j))).toNat == pubNat pubV (P.nmb + P.nm + j)
     | none => true) &&
   ((List.range P.nr).all fun j =>
     match P.plan.reqs[j]? with
@@ -91,6 +93,212 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
       (Bytes.keccak (memBytes env h (pubNat pubV (P.nrb + j)) (pubNat pubV (P.nrb + P.nr + j)))).toNat ==
         pubNat pubV (P.nrb + 2 * P.nr + j)
     | none => true)
+
+/-- The replay diagnostic compares even the records the aligned reader skips. -/
+def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
+  keyWordsB false P pubV env
+
+/-- The recorded path comparisons discharge every indexed obligation,
+including the range requests and the aligned subset of the memory reads. -/
+theorem keyWordsB_sound {alignedOnly : Bool} {P : PathSpec} {pubV : List (BitVec 64)} {env : Env}
+    (h : keyWordsB alignedOnly P pubV env = true) : KeyHyp P pubV env := by
+  simp only [keyWordsB, Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  obtain ⟨⟨⟨⟨⟨hd, ha⟩, hr⟩, hc⟩, hm⟩, hq⟩ := h
+  refine ⟨fun i e he => ?_, fun j e hj => ?_, fun j hj => ?_, fun j b o hj => ?_,
+    fun j m b d hj align => ?_, fun j m x l hj => ?_⟩
+  · simpa using hd (i, e) he
+  · simpa [hj] using ha j (List.getElem?_eq_some_iff.mp hj).1
+  · simpa using hr j hj
+  · simpa [hj] using hc j (List.getElem?_eq_some_iff.mp hj).1
+  · simpa [hj, align] using hm j (List.getElem?_eq_some_iff.mp hj).1
+  · simpa [hj] using hq j (List.getElem?_eq_some_iff.mp hj).1
+
+theorem keyHypB_sound {P : PathSpec} {pubV : List (BitVec 64)} {env : Env}
+    (h : keyHypB P pubV env = true) : KeyHyp P pubV env :=
+  keyWordsB_sound (alignedOnly := false) h
+
+/-! ### A computable reader for a forest of path keys
+
+`keyStmt` quantifies over positions in finite lists. Read those positions
+directly. Only aligned memory reads occur in its hypothesis, whereas the
+recording diagnostic also compares the unused unaligned records. -/
+
+theorem pathWords_complete {P : PathSpec} {pubV : List (BitVec 64)} {env : Env}
+    (h : KeyHyp P pubV env) : keyWordsB true P pubV env = true := by
+  simp only [keyWordsB, Bool.and_eq_true, List.all_eq_true, List.mem_range]
+  refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩, ?_⟩
+  · rintro ⟨i, e⟩ he
+    exact beq_iff_eq.mpr (h.defs i e he)
+  · intro j _
+    cases he : P.plan.base[j]? with
+    | none => rfl
+    | some e => exact beq_iff_eq.mpr (h.atoms j e he)
+  · exact fun j hj => beq_iff_eq.mpr (h.reads j hj)
+  · intro j _
+    cases he : P.plan.cds[j]? with
+    | none => rfl
+    | some x =>
+      obtain ⟨b, o⟩ := x
+      exact beq_iff_eq.mpr (h.cds j b o he)
+  · intro j _
+    cases he : P.plan.mems[j]? with
+    | none => rfl
+    | some x =>
+      obtain ⟨m, b, d⟩ := x
+      by_cases ha : pubNat pubV (P.nmb + j) % 32 = 0
+      · simp [ha, h.mems j m b d he ha]
+      · simp [ha]
+  · intro j _
+    cases he : P.plan.reqs[j]? with
+    | none => rfl
+    | some x =>
+      obtain ⟨m, b, d⟩ := x
+      exact beq_iff_eq.mpr (h.reqs j m b d he)
+
+private theorem empty_iff_size (m : Memory) : m.size = 0 ↔ m = .empty := by
+  constructor
+  · obtain ⟨data, n, wf⟩ := m
+    change n = 0 → _
+    intro e
+    subst n
+    have hd : data = #[] := Array.size_eq_zero_iff.mp (by omega)
+    subst data
+    rfl
+  · rintro rfl
+    rfl
+
+/-- Resolve a path frame from its code, shape and public inputs. The
+storage comparison covers all keys in `keyLoads`, including the loads of
+definitions and records that do not occur in the final tree. -/
+def readPath (k : KeyFrame) (sh : Shape) (pubIo : List (BitVec 64)) (cr : Frame.Running) :
+    Option (Tree × Env) :=
+  match pathPlan k.feats k.code sh with
+  | none => none
+  | some p =>
+    let env := Env.withDefs { ctx := cr.context, store := recStore p.spec pubIo, obs := k.obs, rd := k.rd }
+      p.spec.defs
+    if cr.pc = 0 ∧ cr.state.machine.stack = [] ∧ cr.state.machine.memory.size = 0 ∧
+        cr.context.code = k.code ∧ (∀ f ∈ k.feats, f.get cr.context.block.rules.opcodes = true) ∧
+        keyWordsB true p.spec pubIo env = true ∧
+        (∀ v ∈ keyLoads p.spec p.path pubIo env, storeOf cr.context cr.state v = env.store v) then
+      some (p.path, env)
+    else none
+
+theorem readPath_eq (k : KeyFrame) (sh : Shape) (pubIo : List (BitVec 64)) :
+    readPath k sh pubIo = keyStmt k.feats k.code sh pubIo k.obs k.rd := by
+  funext cr
+  have keys : ∀ p pub env, keyWordsB true p pub env = true ↔ KeyHyp p pub env :=
+    fun _ _ _ => ⟨keyWordsB_sound, pathWords_complete⟩
+  unfold readPath keyStmt
+  cases pathPlan k.feats k.code sh with
+  | none => rfl
+  | some p =>
+    dsimp only
+    split
+    · rename_i h
+      rw [ite_eq_left (by simpa only [keys, empty_iff_size, StoreAt] using h)]
+    · rename_i h
+      rw [ite_eq_right (by simpa only [keys, empty_iff_size, StoreAt] using h)]
+
+/-- A frame reader and the two lookups its parent needs. -/
+structure ReadFrame where
+  stmt : Frame.Running → Option (Tree × Env)
+  call : CallTree
+  check : Frame.Running → Bool
+
+structure ReadKids where
+  calls : List CallTree
+  lastAt : Nat → Frame.Running → Option FrameEnd
+  checkAt : Nat → Frame.Running → Bool
+
+private def buildReader (k : KeyFrame) (stmt : Frame.Running → Option (Tree × Env)) (ks : ReadKids) :
+    ReadFrame :=
+  ⟨stmt, .node k.call stmt ks.calls,
+    checkFrame k stmt ks.calls ks.lastAt ks.checkAt⟩
+
+private def prependReader (k : KeyTree) (f : ReadFrame) (fs : ReadKids) : ReadKids :=
+  ⟨f.call :: fs.calls, fun i cr => if k.call = i then
+      (if (f.stmt cr).isSome then some k.gw.fend else none) else fs.lastAt i cr,
+    fun i cr => if k.call = i then f.check cr else fs.checkAt i cr⟩
+
+mutual
+/-- Specialize the general receiver to whole-path keys. A segmented key
+requires the separate memory-table route, so report it as unsupported. -/
+def pathReader : KeyTree → Option ReadFrame
+  | .node k kids =>
+    match k.key with
+    | .segs _ => none
+    | .path sh io =>
+      (pathReaders kids).map (buildReader k (fun cr =>
+        if cr.state.machine.gasLeft = k.gw.gauge0.gas ∧ cr.state.substate.refund = k.gw.gauge0.refund then
+          (readPath k sh io cr).map fun p => (p.1, { p.2 with gas := k.gw.gas })
+        else none))
+def pathReaders : List KeyTree → Option ReadKids
+  | [] => some ⟨[], fun _ _ => none, fun _ _ => false⟩
+  | k :: ks => (pathReader k).bind fun f => (pathReaders ks).map (prependReader k f)
+end
+
+mutual
+theorem pathReader_eq : ∀ (T : KeyTree) {f : ReadFrame}, pathReader T = some f →
+    f = ⟨T.stmt, T.toCall, T.checkLinks⟩
+  | .node k kids, f, h => by
+    simp only [pathReader] at h
+    cases hk : k.key with
+    | segs _ => rw [hk] at h; cases h
+    | path sh io =>
+      rw [hk] at h
+      obtain ⟨fs, hs, rfl⟩ := Option.map_eq_some_iff.mp h
+      rw [pathReaders_eq kids hs, readPath_eq]
+      have hcheck : (KeyTree.node k kids).checkLinks =
+          checkFrame k k.stmt (KeyTree.toCalls kids) (KeyTree.endAt kids) (KeyTree.checkAt kids) := by
+        funext cr
+        rw [KeyTree.checkLinks]
+      rw [hcheck]
+      simp only [buildReader, KeyTree.stmt, KeyTree.toCall]
+      delta KeyFrame.stmt
+      rw [hk]
+theorem pathReaders_eq : ∀ (ks : List KeyTree) {fs : ReadKids}, pathReaders ks = some fs →
+    fs = ⟨KeyTree.toCalls ks, KeyTree.endAt ks, KeyTree.checkAt ks⟩
+  | [], fs, h => by
+    simp only [pathReaders, Option.some.injEq] at h
+    subst fs
+    rfl
+  | k :: ks, fs, h => by
+    simp only [pathReaders] at h
+    obtain ⟨f, hf, hm⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨gs, hg, rfl⟩ := Option.map_eq_some_iff.mp hm
+    rw [pathReader_eq k hf, pathReaders_eq ks hg]
+    rfl
+end
+
+def checkPaths (T : KeyTree) (cr : Frame.Running) : Bool :=
+  match pathReader T with
+  | none => false
+  | some f => f.check cr
+
+theorem checkPaths_sound {T : KeyTree} {cr : Frame.Running} (h : checkPaths T cr = true) :
+    T.stmt cr ≠ none ∧ T.Linked cr := by
+  unfold checkPaths at h
+  split at h
+  · cases h
+  · rename_i f hf
+    rw [pathReader_eq T hf] at h
+    exact T.checkLinks_sound cr h
+
+open BlockLog StateTrie in
+/-- An executable check of the whole path forest supplies the links.
+Access and warmth replay and the finite code comparison remain explicit. -/
+theorem checked_paths_run {Q : List Dreggference.Finality.History.Raw} (nb : ¬ Clash Q)
+    (h0 : ([] : Dreggference.Finality.History.Raw) ∈ Q) {T : KeyTree} (hacc : T.Accepted)
+    {cr : Frame.Running} {evs : List BlockLog.Acc} {g : BlockLog.Key → BlockLog.Val} {w' : BlockLog.Key → Bool}
+    (hp : Priced cr.context.block.rules) (ok : checkPaths T cr = true)
+    (ha : T.acc cr = some evs) (hs : BlockLog.Acc.steps (view cr.state.world.state) evs = some g)
+    (hw : BlockLog.Acc.wsteps (warmOf cr.state.substate) evs = some w') (hq : ∀ x ∈ T.codes cr, x ∈ Q) :
+    ∃ r, T.toCall.res cr = some r ∧ Res.of (Frame.run cr) = r ∧
+      (∀ out s, r = .finished out s → view s.world.state = g ∧ warmOf s.substate = w') ∧ T.gw.fend.Res r :=
+  keyTree_acc_run nb h0 T hacc cr hp (checkPaths_sound ok).2 ha hs hw hq
+
+#assert_std_axioms checkPaths_sound checked_paths_run
 
 /-- One frame as a path template. -/
 structure KeyRes where
@@ -552,8 +760,7 @@ def xferOkB (m : Message) (Wc We : BlockLog.AcctW) : Bool :=
 
 /-- `CallTreeAcc.CallCode`, named where it fails. -/
 def codeWhy (env : Env) (wd : BlockLog.Words) (i : Nat) : List String :=
-  if StateTrie.kec (wd.ccode i).data.toList = (wd.code i).code ∧ env.gas.empty i = decide (wd.code i = BlockLog.emptyW) ∧
-      (env.gas.dcold i).isSome = (delegateW env.ctx.block.rules wd i).isSome then []
+  if callCodeB env wd i then []
   else ["call code words"]
 
 /-- The clauses of `Tree.Linked` that do not hold along the run of a path tree from `e`, children

@@ -129,7 +129,7 @@ original state. No check of its return or its children is left in the
 quantifier over replay states. -/
 theorem SysStmt.keyTree_sysRuns_of_receipt {block : BlockContext} {target : Address}
     {code : ByteArray} {data : Bytes} {evs : List Acc} {o : SysEnd}
-    (hp : Priced block.rules) (K : KeyTree) (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (hp : Priced block.rules) (K : KeyTree) (hacc : K.Accepted) (hend : o.checkEnd K.gw.fend = true)
     (pub : match o with
       | .finished _ out => (K.localReceipt (sysRunning block ∅ target code data).context).map Prod.fst = some out
       | .failed => True)
@@ -137,11 +137,12 @@ theorem SysStmt.keyTree_sysRuns_of_receipt {block : BlockContext} {target : Addr
     (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
       st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
       let cr := sysRunning block st target code data
-      K.Linked cr ∧ K.acc cr = some evs) :
+      K.checkLinks cr = true ∧ K.acc cr = some evs) :
     SysRuns block target code data evs o (fun st => [] :: K.codes (sysRunning block st target code data)) := by
-  refine keyTree_sysRuns hp K hacc hend hw ?_
+  refine keyTree_sysRuns hp K hacc ((SysEnd.checkEnd_iff _ _).mp hend) hw ?_
   intro st hc hcode g hs
   obtain ⟨hl, ha⟩ := hdet st hc hcode g hs
+  have hl := (K.checkLinks_sound _ hl).2
   refine ⟨hl, ha, fun r hr => ?_⟩
   cases o with
   | failed => trivial
@@ -160,7 +161,7 @@ theorem TxTreeStmt.keyTree_rootRuns_of_receipt {block : BlockContext} {tx : Jaun
     {t : Address} {code : ByteArray} {A : Transaction.Admitted → Prop} {evs : List Acc}
     (hp : Priced block.rules) (hts : block.rules.settlement.touchedSweep = false)
     (K : KeyTree) (hacc : K.Accepted) {gl rf : Nat} (d : LogInputs)
-    (hend : (RootEnd.finished gl rf d.logs).OfEnd K.gw.fend)
+    (hend : (RootEnd.finished gl rf d.logs).checkEnd K.gw.fend = true)
     (layout : ∀ a, A a →
       (K.localReceipt { context block ∅ a tx t with code }).map Prod.snd = some d.events)
     (hw : ∀ a, A a → ∃ w', Acc.wsteps (txWarm block a tx t) evs = some w')
@@ -169,12 +170,13 @@ theorem TxTreeStmt.keyTree_rootRuns_of_receipt {block : BlockContext} {tx : Jaun
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       let cr : Frame.Running := ⟨0, context block st a tx t, entryState block st a tx t⟩
-      K.Linked cr ∧ K.acc cr = some evs ∧ (K.logInputs cr).map LogInputs.rows = some d.rows) :
+      K.checkLinks cr = true ∧ K.acc cr = some evs ∧ (K.logInputs cr).map LogInputs.rows = some d.rows) :
     RootRuns block tx t code A evs (.finished gl rf d.logs)
       (fun st a => [] :: K.codes ⟨0, context block st a tx t, entryState block st a tx t⟩) := by
-  refine keyTree_rootRuns hp hts K hacc hend hw ?_
+  refine keyTree_rootRuns hp hts K hacc ((RootEnd.checkEnd_iff _ _).mp hend) hw ?_
   intro st bout idx a hc hadm hA hcode g hs
   obtain ⟨hl, ha, rows⟩ := hdet st bout idx a hc hadm hA hcode g hs
+  have hl := (K.checkLinks_sound _ hl).2
   have hctx : context block st a tx t = reCtx st { context block ∅ a tx t with code } := by
     simp only [context, reCtx, hcode]
   have pub := KeyTree.logInputs_of_context hctx (layout a hA) rows
@@ -188,7 +190,7 @@ noncomputable def SysStmt.sysTreeStmt_of_receipt {X : Address → Prop} {block :
     (evs : List Acc) (o : SysEnd) (reads writes : List (Key × Val)) (Q : BlockOutput → Prop) (K : KeyTree)
     (hp : Priced block.rules) (hdata : dataE = .ok data) (hpre : ¬ block.rules.isPrecompile target)
     (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
-    (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (hacc : K.Accepted) (hend : o.checkEnd K.gw.fend = true)
     (pub : match o with
       | .finished _ out => (K.localReceipt (sysRunning block ∅ target code data).context).map Prod.fst = some out
       | .failed => True)
@@ -196,7 +198,7 @@ noncomputable def SysStmt.sysTreeStmt_of_receipt {X : Address → Prop} {block :
     (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
       st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
       let cr := sysRunning block st target code data
-      K.Linked cr ∧ K.acc cr = some evs)
+      K.checkLinks cr = true ∧ K.acc cr = some evs)
     (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
     (hQ : ∀ o b, Q o → Q { o with blockAccessListBuilder := b }) :
     OpStmt X block (.systemCall target dataE index) :=
@@ -221,7 +223,7 @@ noncomputable def TxTreeStmt.treeStmt_of_receipt {X : Address → Prop} {block :
     (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
       acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
         a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
-    (hacc : K.Accepted) (hend : (RootEnd.finished gl rf d.logs).OfEnd K.gw.fend)
+    (hacc : K.Accepted) (hend : (RootEnd.finished gl rf d.logs).checkEnd K.gw.fend = true)
     (layout : ∀ a : Transaction.Admitted, a.sender = snd →
       (K.localReceipt { context block ∅ a tx t with code }).map Prod.snd = some d.events)
     (hw : ∀ a : Transaction.Admitted, a.sender = snd → ∃ w', Acc.wsteps (txWarm block a tx t) evs = some w')
@@ -230,7 +232,7 @@ noncomputable def TxTreeStmt.treeStmt_of_receipt {X : Address → Prop} {block :
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       let cr : Frame.Running := ⟨0, context block st a tx t, entryState block st a tx t⟩
-      K.Linked cr ∧ K.acc cr = some evs ∧ (K.logInputs cr).map LogInputs.rows = some d.rows)
+      K.checkLinks cr = true ∧ K.acc cr = some evs ∧ (K.logInputs cr).map LogInputs.rows = some d.rows)
     (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs (.finished gl rf d.logs)) = some (reads, writes))
     (hSf : credit Sf ((RootEnd.finished gl rf d.logs).left block.rules tx.gasLimit
       (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)

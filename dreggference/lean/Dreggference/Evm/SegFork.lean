@@ -545,6 +545,17 @@ theorem Gate.store_off {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) {g : Gate
   | none => cases hg
   | some m => exact (muxE_mask h m v old).2 hg
 
+/-- The two masks of a JUMPI, before combining them with an enclosing gate. -/
+theorem Gate.taken {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) {c : Expr}
+    (nz : c.eval env ≠ 0) : Gate.On env (some (maskNZ cfg c)) := by
+  show (maskNZ cfg c).eval env = 0 - 1
+  rw [maskNZ_eval h, ite_eq_right nz]
+
+theorem Gate.fallthrough {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) {c : Expr}
+    (z : c.eval env = 0) : Gate.On env (some (maskZ cfg c)) := by
+  show (maskZ cfg c).eval env = 0 - 1
+  rw [maskZ_eval h, ite_eq_left z]
+
 /-- The gate of an arm under a gate: open where both are, closed where either is. -/
 theorem Gate.and_on {cfg : Cfg} {env : Env} (h : cfg.Holds env.ctx) {g : Gate} (hg : g.On env) {m : Expr}
     (hm : m.eval env = 0 - 1) : Gate.On env (some (g.word cfg m)) :=
@@ -813,7 +824,7 @@ theorem joinArms_ok {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {g : Gate
       obtain ⟨a1, a2⟩ := ha.off (Gate.and_off hcfg (.inr ⟨hg, by rw [maskNZ_eval hcfg, ite_eq_left h0]⟩))
       have hbk : Cont env b.state k := Cont.congr hk
         ⟨hb.near.1.symm, hb.near.2.1.symm, hb.near.2.2.1.symm, hb.near.2.2.2.symm⟩ hpc hstk ⟨rfl, rfl⟩
-      have hr := hb.on (Gate.and_on hcfg hg (by rw [maskZ_eval hcfg, ite_eq_left h0]))
+      have hr := hb.on (Gate.and_on hcfg hg (Gate.fallthrough hcfg h0))
         (fun q hq => hh q (List.mem_append_right _ hq)) hbk
       have hr' : Cont env { σ with pc := σ.pc + 1, stack := rest } (.charge (b.price env) k) :=
         Cont.congr hr ⟨rfl, rfl, rfl, rfl⟩ rfl rfl a2
@@ -824,7 +835,7 @@ theorem joinArms_ok {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {g : Gate
       obtain ⟨b1, b2⟩ := hb.off (Gate.and_off hcfg (.inr ⟨hg, by rw [maskZ_eval hcfg, ite_eq_right h0]⟩))
       have hak : Cont env a.state k := Cont.congr hk
         ⟨ha.near.1.symm, ha.near.2.1.symm, ha.near.2.2.1.symm, ha.near.2.2.2.symm⟩ rfl hstk b2
-      have hr := ha.on (Gate.and_on hcfg hg (by rw [maskNZ_eval hcfg, ite_eq_right h0]))
+      have hr := ha.on (Gate.and_on hcfg hg (Gate.taken hcfg h0))
         (fun q hq => hh q (List.mem_append_left _ hq)) hak
       have := (jumpi_cont hat hst hlen (b := true) (by simp [h0]) (d := d) (fun _ => ⟨rfl, hj⟩) hr).charge_charge
       rwa [b1, Nat.add_zero]

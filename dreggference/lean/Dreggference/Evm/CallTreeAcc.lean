@@ -912,6 +912,16 @@ def CallCode (env : Env) (wd : Words) (i : Nat) : Prop :=
   kec (wd.ccode i).data.toList = (wd.code i).code ∧ env.gas.empty i = decide (wd.code i = emptyW) ∧
     (env.gas.dcold i).isSome = (delegateW env.ctx.block.rules wd i).isSome
 
+/-- The code-table comparison shared by replay and the diagnostic reader. -/
+def callCodeB (env : Env) (wd : Words) (i : Nat) : Bool :=
+  decide (kec (wd.ccode i).data.toList = (wd.code i).code ∧
+    env.gas.empty i = decide (wd.code i = emptyW) ∧
+    (env.gas.dcold i).isSome = (delegateW env.ctx.block.rules wd i).isSome)
+
+theorem callCodeB_sound {env : Env} {wd : Words} {i : Nat} (ok : callCodeB env wd i = true) :
+    CallCode env wd i := by
+  simpa only [callCodeB, CallCode, decide_eq_true_eq] using ok
+
 /-- **The warmth an observing instruction's price reads** (`touch`): the account of `BALANCE`,
 `EXTCODESIZE`, `EXTCODEHASH`, cold as its observation's cold bit says; the slot of `SLOAD`, warm as
 the gauge says. -/

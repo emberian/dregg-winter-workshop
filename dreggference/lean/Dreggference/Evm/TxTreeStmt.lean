@@ -655,6 +655,18 @@ def RootEnd.OfEnd : RootEnd → FrameEnd → Prop
   | .halted, .halted => True
   | _, _ => False
 
+/-- Compare the settlement fields with the root frame. A revert
+must return exactly its published gas and a halt must have the halt tag. -/
+def RootEnd.checkEnd : RootEnd → FrameEnd → Bool
+  | .finished gl rf _, .finished gl' rf' => gl == gl' && decide ((rf : Int) = rf')
+  | .reverted gl, .reverted gl' => gl == gl'
+  | .halted, .halted => true
+  | _, _ => false
+
+theorem RootEnd.checkEnd_iff (o : RootEnd) (f : FrameEnd) :
+    o.checkEnd f = true ↔ o.OfEnd f := by
+  cases o <;> cases f <;> simp [RootEnd.checkEnd, RootEnd.OfEnd]
+
 /-- What settlement reads of a finished root result beyond its kind, gas left and refund that the
 call tree's statements do not yet give: its logs are the published ones. Nothing for a revert or a
 halt. (That no account was scheduled for self-destruction is a theorem, `CallTreeEnd.KeyTree.res_noSD`;

@@ -116,7 +116,7 @@ def run (dir : String) (out : Option String) : IO UInt32 := do
         let recovers := match recoverSender block.chainId tx with
           | .ok s => s == snd
           | .error _ => false
-        let named := recovers && [Fork.prague, .osaka, .bpo1, .bpo2].contains block.fork &&
+        let named := recovers && TxCallCircuit.callForkB block.fork &&
           decide (tx.gasLimit ≤ block.gasLimit - G) && res.gasSettlement.gasUsed == gu &&
           (!legacy || checkTransactionChainId block tx matches .ok ())
         insts := insts.push ⟨i, pub, named, legacy⟩

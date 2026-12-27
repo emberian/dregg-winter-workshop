@@ -467,6 +467,12 @@ theorem storageRootOf_of (st : Storage) (nb : ¬ Clash (slotBytes st)) : Storage
 def acctLeaf (acc : Account) : Raw :=
   acctVal acc.nonce.toNat acc.balance.toNat (rootOf (storTrie acc.storage)) (kec acc.code.data.toList)
 
+/-- The encoder uses the actual storage trie. The only digest assumption
+here concerns the keys of this account's own nonzero slots. -/
+theorem acctLeaf_held (acc : Account) (nb : ¬ Clash (slotBytes acc.storage)) :
+    AcctHeld acc (acctLeaf acc) :=
+  ⟨_, storageRootOf_of _ nb, rfl⟩
+
 /-- The writes that build the state trie: every nonempty account's leaf, at its key. -/
 def stateWrites (st : State) : List (List Nat × Raw) :=
   (st.toList.filter fun e => !decide e.2.isEmpty).map fun e => (addrKey e.1, acctLeaf e.2)
@@ -510,9 +516,8 @@ theorem holds_of (st : State) (hne : StateInv.NoEmpty st) (nb : ¬ Clash (stateB
   · rw [StateInv.NoEmpty.storage_of_empty hne ha]
     exact ⟨.inl rfl, fun x hx => absurd rfl hx, fun _ _ _ => rfl⟩
   · have hm := state_mem_toList ha
-    refine ⟨acctLeaf (st.get a), ?_, rootOf (storTrie (st.get a).storage),
-      storageRootOf_of _ fun c => nb (c.mono fun b hb => List.mem_append_right _
-        (List.mem_flatMap.2 ⟨_, hm, hb⟩)), rfl⟩
+    refine ⟨acctLeaf (st.get a), ?_, acctLeaf_held _ fun c =>
+      nb (c.mono fun b hb => List.mem_append_right _ (List.mem_flatMap.2 ⟨_, hm, hb⟩))⟩
     rw [he, htg _ (addrKey_shape a).1, readP,
       lookW_mem hnd (List.mem_map.2 ⟨_, List.mem_filter.2 ⟨hm, by simpa using ha⟩, rfl⟩)]
   · rw [he, htg k hk, readP, lookW_none]

@@ -206,6 +206,16 @@ theorem chargeDeposit_fail {rules : ForkRules} (hsg : rules.stateGas = none) {ou
       | nil => simp
       | cons b tl => simp only [List.head?_cons, Option.some.injEq]; intro hb; exact hne tl (by rw [hb])), hg, hs⟩
 
+/-- Invert a successful Jaune deposit, including its post-charge size check. -/
+theorem depOk_of_charge {rules : ForkRules} (hsg : rules.stateGas = none)
+    {out : Bytes} {s t : Frame.State} (h : chargeDeposit rules out s = .ok t) :
+    DepOk rules out s.machine.gasLeft := by
+  apply Decidable.byContradiction
+  intro hn
+  obtain ⟨_, _, he⟩ := chargeDeposit_fail hsg hn
+  rw [he] at h
+  cases h
+
 /-- **A finished init frame whose deposit succeeds** is a success whose world has the output as the
 new address's code and whose gas is the frame's less the deposit. -/
 theorem settle_create_deposit {block : BlockContext} {st : State} {a : Transaction.Admitted} {tx : Jaune.Transaction}
@@ -648,8 +658,12 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
     cases o with
     | finished out gl rf L =>
       obtain ⟨e, hrun, hve, hgl, hrf, hL, hsd, hsw⟩ := hho
-      by_cases hd : DepOk block.rules out gl
-      · simp only [depAcc, if_pos hd] at hdepS
+      have deposit : (∃ t, chargeDeposit block.rules out e = .ok t) ↔ DepOk block.rules out gl := by
+        rw [← hgl]
+        exact ⟨fun ⟨_, h⟩ => depOk_of_charge hsg h, fun hd => ⟨_, chargeDeposit_ok hsg hd⟩⟩
+      by_cases charged : ∃ t, chargeDeposit block.rules out e = .ok t
+      · have hd := deposit.mp charged
+        simp only [depAcc, if_pos hd] at hdepS
         obtain ⟨hvWf, hd2⟩ := steps_rd hdepS
         rw [steps_wr] at hd2
         have hg1 := steps_nil hd2
@@ -689,7 +703,8 @@ def createStmt {block : BlockContext} {tx : Jaune.Transaction} (snd N : Address)
           rw [hsd', settleSelfDestructs_nil, hfin, hws, hwt]
           simp only [hap] at hvCf hSf hCf ⊢
           rw [view_sweep _ _ _ (sweepNeeds_settle hsw hvSf hvCf hSf hCf), view_settle hvSf hvCf hSf hCf]
-      · obtain ⟨reason, sg, tr, hs⟩ := settle_create_nodeposit (st := st) (a := a) (tx := tx) hsg
+      · have hd := mt deposit.mpr charged
+        obtain ⟨reason, sg, tr, hs⟩ := settle_create_nodeposit (st := st) (a := a) (tx := tx) hsg
           (e := e) (out := out) (by rw [hgl]; exact hd)
         have hx : (Frame.run (crunning block st a tx) >>= Jaune.settle (cframe block st a tx)) = .ok (.halt reason sg tr) := by
           rw [hrun]; exact hs

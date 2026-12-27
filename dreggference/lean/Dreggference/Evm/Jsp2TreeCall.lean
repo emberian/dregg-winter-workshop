@@ -335,6 +335,13 @@ def parentMem (cd : Bytes) (G : Nat → UInt8) : Nat → UInt8 :=
 /-- The sibling branch's check: a sibling is left in the call data. -/
 def sibOk (G : Nat → UInt8) : Prop := pc G = 0 → (val G 1120 + 32) % 2 ^ 256 ≤ val G 1152
 
+/-- The actual word left by the sibling branch's `eLe` is nonzero
+after its `chk`. The addition here has EVM wraparound. -/
+theorem sibOk_of_check {X : Nat → UInt8}
+    (hv : (if (if val X 1152 < (val X 1120 + 32) % 2 ^ 256 then 1 else 0) = 0 then 1 else 0) ≠ 0) :
+    sibOk X :=
+  fun _ => Nat.le_of_not_lt fun hlt => hv (by simp [hlt])
+
 section Parent
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
   {R : Except Fault Frame.Exit → Prop} {w : World}
@@ -378,10 +385,9 @@ theorem parent_line (hR : NoFinOk R) {cv cds : Nat} (hc : CtxVals ctx cv cds)
       simp only [hne, ne_eq, not_false_eq_true, ↓reduceIte]; exact h
     · refine hoare_assume fun h0 => hoare_seq (chk_line hR hc kchk) (hoare_assume fun hv =>
         Tactics.hoare_weaken (fun _ h => h) (fun _ h => ?_) (fun _ h => h) (krun_line hH hc ke))
-      refine ⟨fun _ => ?_, ?_⟩
-      · exact Nat.le_of_not_lt fun hlt => hv (by simp [hlt])
-      · show Line w (if pc X ≠ 0 then _ else _) [] _
-        simp only [h0, ne_eq, not_true_eq_false, ↓reduceIte]; exact h
+      refine ⟨sibOk_of_check hv, ?_⟩
+      show Line w (if pc X ≠ 0 then _ else _) [] _
+      simp only [h0, ne_eq, not_true_eq_false, ↓reduceIte]; exact h
   exact hoare_seq (krun_line hH hc k1) (hoare_seq (krun_line hH hc k2) (hoare_seq (krun_line hH hc k3)
     (hoare_seq hif (hoare_assume fun hok => Tactics.hoare_weaken (fun _ h => h)
       (fun _ h => ⟨hok, h⟩) (fun _ h => h)
@@ -1519,6 +1525,18 @@ theorem route : ∃ L fb, Jsp2Tree.prog.main = EvmDsl.selectorDispatch L fb ∧
     firstMatch (selVal "binVerifyJsp2Tree(bytes)") L = some verifyS :=
   ⟨_, _, prog_main, by unfold firstMatch; exact ite_eq_left rfl⟩
 
+/-- A call through the selector establishes the parser's postcondition
+before any assumption on the layout of the opening. -/
+theorem jexit_of_run {code : ByteArray} (hComp : Jsp2Tree.prog.compile = .ok code)
+    {ctx : CallContext} (hCode : ctx.code = code) {cds : Nat} (hc : CtxVals ctx 0 cds)
+    (h4 : 4 ≤ cds) (hsel : Bytes.toNat (ctx.calldata.sliceD 0 32 0) >>> 224 =
+      (abiSelector32 "binVerifyJsp2Tree(bytes)").toNat)
+    (s : Frame.State) (hEmpty : s.machine.stack = []) :
+    JExit ctx.calldata s.world (Frame.run ⟨0, ctx, s⟩) :=
+  Tactics.hoare_to_jaune_run hComp hCode jexit_obs (fun _ f => f.elim)
+    (main_line (jexit_nofin ctx.calldata s.world).haltOk hc route h4 hsel
+      (fun G => verify_body hc G)) s hEmpty ⟨rfl, hEmpty⟩
+
 /-- The outcome of a `binVerifyJsp2Tree` call: a normal return is the word `1` or `0` and says
 the opening's root is `some r` and whether the call data's root is `r`; any other ending is
 allowed. -/
@@ -1614,9 +1632,7 @@ theorem binVerifyJsp2Tree_call (code : ByteArray) (hComp : Jsp2Tree.prog.compile
   have hsel : Bytes.toNat (ctx.calldata.sliceD 0 32 0) >>> 224 =
       (abiSelector32 "binVerifyJsp2Tree(bytes)").toNat := by
     rw [hcdA]; exact selector_of _ _ (by simp [w32_length, hr]; omega)
-  have run := Tactics.hoare_to_jaune_run hComp hCode jexit_obs (fun _ f => f.elim)
-    (main_line (jexit_nofin ctx.calldata s.world).haltOk hc route (by omega) hsel
-      (fun G => verify_body hc G)) s hEmpty ⟨rfl, hEmpty⟩
+  have run := jexit_of_run hComp hCode hc (by omega) hsel s hEmpty
   revert run
   generalize Frame.run ⟨0, ctx, s⟩ = e
   rcases e with f | x

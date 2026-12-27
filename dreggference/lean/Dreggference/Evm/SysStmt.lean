@@ -312,6 +312,17 @@ def SysEnd.OfEnd : SysEnd → FrameEnd → Prop
   | .failed, .reverted _ | .failed, .halted => True
   | _, _ => False
 
+/-- System settlement ignores remaining gas and treats both exceptional
+halts and reverts as failures. Check the signed refund only on success. -/
+def SysEnd.checkEnd : SysEnd → FrameEnd → Bool
+  | .finished rf _, .finished _ rf' => decide ((rf : Int) = rf')
+  | .failed, .reverted _ | .failed, .halted => true
+  | _, _ => false
+
+theorem SysEnd.checkEnd_iff (o : SysEnd) (f : FrameEnd) :
+    o.checkEnd f = true ↔ o.OfEnd f := by
+  cases o <;> cases f <;> simp [SysEnd.checkEnd, SysEnd.OfEnd]
+
 /-- What a finished system frame's ending says beyond its kind and refund that the call tree's
 statements do not yet give: its output is the published one. Nothing for a failure. -/
 def SysEnd.Rest : SysEnd → Res → Prop

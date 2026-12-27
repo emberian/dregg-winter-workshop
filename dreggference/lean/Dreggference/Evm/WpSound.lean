@@ -272,6 +272,24 @@ theorem msg_effects {st : Bool} {s t : Frame.State} {g to v ii isz oo osz : U256
   · obtain ⟨h1, b, hb, hm⟩ := NextOp.staticcall_run_effects (pre := s) (post := t) hs (P3OrdinaryFetch.run_of_cont h)
     exact ⟨h1, b, hb, by rw [show t.machine.memory = _ from hm, mb_write', mb_extends]⟩
 
+/-- Decode the successful status and return window of a single Jaune step.
+The stack tail can include the hidden return addresses of the enclosing call. -/
+theorem ran_of_message {st : Bool} {s t : Frame.State} {g f : U256} {to v n : Nat}
+    {rest : List U256} {input : Bytes}
+    (hs : s.machine.stack = g :: Nat.toU256 to :: ((if st then [] else [Nat.toU256 v]) ++
+      Nat.toU256 0x1000 :: Nat.toU256 input.length :: Nat.toU256 0xc00 :: Nat.toU256 (32 * n) :: rest))
+    (hin : rd (mb s.machine.memory) 0x1000 input.length = input)
+    (step : runNextOpJaune ctx s (.message (if st then .staticcall else .call)) = .cont t)
+    (hf : t.machine.stack = f :: rest) (ok : f.toNat ≠ 0)
+    (len : 32 * n ≤ (Nat.toU256 t.machine.returnData.length).toNat) :
+    Ran ctx st s.world t.world to v input (window (mb t.machine.memory) 0xc00 n) := by
+  have wl : (window (mb t.machine.memory) 0xc00 n).length = n := by simp [window]
+  refine ⟨s, t, g, rest, rest, rfl, ?_, hin, step,
+    ⟨f, fun h => ok (by rw [h]; rfl), hf⟩, rfl, ?_, ?_⟩
+  · rwa [wl]
+  · rwa [wl]
+  · rw [wl]; rfl
+
 /-- A call and the length of its reply: memory changes in the reply window only, and a nonzero
 status with a long enough reply is a completed call (`Ran`). -/
 theorem line_msg (hR : HaltOk R) (hE : ∀ e, R (.error e)) (st : Bool) (g to v isz n : Nat) (stk : List Nat) :
@@ -326,16 +344,13 @@ theorem line_msg (hR : HaltOk R) (hE : ∀ e, R (.error e)) (st : Bool) (g to v 
       rw [h2, ← h1, Straight.pad_stack, strip_stack hidden t (f :: rest) hf]; rfl)
     simp only [List.map_cons, hrest] at top
     refine ⟨t.world, bytes, f.toNat, _, hlen, top, fun hf0 hr input hi hin => ?_⟩
-    have wl : (window (upd F 0xc00 bytes) 0xc00 n).length = n := by simp [window]
-    refine ⟨padHiddenStack hidden s, t, xg, rest ++ List.replicate hidden 0, _, hs.1, ?_, ?_, h,
-      ⟨f, fun e0 => hf0 (by rw [e0]; rfl), hf⟩, rfl, ?_, ?_⟩
-    · rw [hstk, hi, wl, et, ei, en, eo, ez]
+    rw [← hmem, ← show (padHiddenStack hidden s).world = w from hs.1]
+    refine ran_of_message (g := xg) (rest := rest ++ List.replicate hidden 0) ?_ ?_ h hf hf0 hr
+    · rw [hstk, hi, et, ei, en, eo, ez]
       cases st
       · rw [ev]
       · rfl
     · rw [hi, show mb (padHiddenStack hidden s).machine.memory = F from hs.2.1]; exact hin
-    · rw [wl]; exact hr
-    · rw [wl, hmem]; rfl
 
 #assert_std_axioms line_msg return_out line_log line_sstore
 

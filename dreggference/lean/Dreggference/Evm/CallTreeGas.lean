@@ -1018,6 +1018,363 @@ def KeyTree.LinkedAt : List KeyTree → Nat → Frame.Running → Prop
   | k :: ks, i, cr => if k.call = i then k.stmt cr ≠ none ∧ k.Linked cr else KeyTree.LinkedAt ks i cr
 end
 
+/-! ### Replay of a frame's local checks
+
+Walk the executed branch once, carrying the gauge beside Jaune's state.
+The block tables still supply warmth and current storage. At a call the
+receiver consults the selected child, including its published gas ending.
+-/
+
+def FrameGas.checkMeter (fg : FrameGas) (t : Tree) (env : Env) : Bool :=
+  t.metered &&
+    match fg.fend, t.meter env.ctx.block.rules fg.orig env fg.gauge0 with
+    | .finished gl rf, some g => t.kind env == some true && g.gas == gl && g.refund == rf
+    | .reverted gl, some g => t.kind env == some false && g.gas == gl
+    | .halted, none => true
+    | _, _ => false
+
+theorem FrameGas.checkMeter_sound {fg : FrameGas} {t : Tree} {env : Env}
+    (ok : fg.checkMeter t env = true) : fg.Meters t env := by
+  simp only [checkMeter, Bool.and_eq_true] at ok
+  refine ⟨ok.1, ?_⟩
+  have h := ok.2
+  cases he : fg.fend <;> cases hm : t.meter env.ctx.block.rules fg.orig env fg.gauge0 <;>
+    simp [he, hm, and_assoc] at h ⊢ <;> exact h
+
+/-- Check the block-table word against the instruction's observation,
+recomputing the digest of the supplied bytecode on both code reads. -/
+def obsB : PlainOp → Val → ByteArray → U256 → Bool
+  | .balance, .acct w, _, o | .selfbalance, .acct w, _, o => decide (o = w.balance.toU256)
+  | .extcodesize, .acct w, c, o => decide (kec c.data.toList = w.code ∧ o = c.size.toU256)
+  | .extcodehash, .acct w, c, o =>
+    decide (kec c.data.toList = w.code ∧ o = if w = emptyW then 0 else ByteArray.keccak 0 c.size c)
+  | .sload, .word v, _, o => decide (o = v.toU256)
+  | _, _, _, _ => false
+
+theorem obsB_sound {op : PlainOp} {v : Val} {c : ByteArray} {o : U256}
+    (ok : obsB op v c o = true) : ObsLink op v c o := by
+  unfold obsB at ok
+  split at ok <;> first | simpa only [ObsLink, decide_eq_true_eq] using ok | cases ok
+
+private def checkOut (env : Env) (wd : Words) (op : PlainOp) (vs : List U256)
+    (out : List Nat) (outs : List U256) : Bool :=
+  match obsKey env.ctx op vs, out with
+  | some _, [i] => obsB op (wd.obs i) (wd.ocode i) (env.obs i)
+  | _, _ => decide (outs = out.map env.obs)
+
+private theorem checkOut_sound {env : Env} {wd : Words} {op : PlainOp} {vs : List U256}
+    {out : List Nat} {outs : List U256} (ok : checkOut env wd op vs out outs = true) :
+    match (generalizing := false) obsKey env.ctx op vs, out with
+    | some _, [i] => ObsLink op (wd.obs i) (wd.ocode i) (env.obs i)
+    | _, _ => outs = out.map env.obs := by
+  unfold checkOut at ok
+  cases key : obsKey env.ctx op vs with
+  | none => simp only [key, decide_eq_true_eq] at ok ⊢; exact ok
+  | some k =>
+    rcases out with _ | ⟨i, _ | ⟨j, js⟩⟩ <;> simp only [key, decide_eq_true_eq] at ok ⊢
+    · exact ok
+    · exact obsB_sound ok
+    · exact ok
+
+private def onOk {α ε : Type} (r : Except ε α) (k : α → Bool) : Bool :=
+  match r with
+  | .ok x => k x
+  | .error _ => true
+
+private theorem onOk_of {α ε : Type} {r : Except ε α} {k : α → Bool}
+    (ok : onOk r k = true) {x : α} (eq : r = .ok x) : k x = true := by
+  rw [eq] at ok
+  exact ok
+
+private def xferB (m : Message) (a b : AcctW) : Bool :=
+  decide (m.transfersValue ∧ m.context.value ≠ 0 →
+    { a with balance := (a.balance.toU256 - m.context.value).toNat } ≠ emptyW ∧
+    { b with balance := (b.balance.toU256 + m.context.value).toNat } ≠ emptyW)
+
+private theorem xferB_sound {m : Message} {a b : AcctW} (h : xferB m a b = true) : XferOk m a b := by
+  simpa only [xferB, XferOk, decide_eq_true_eq] using h
+
+section
+variable (sub : Nat → Frame → Option (Except Fault Frame.Result)) (env : Env)
+  (cend : Nat → Frame → Nat × Int)
+
+/-- Child settlement supplies both the continuation state and the two
+words used to price the call. An entry failure has no child refund. -/
+def checkCall (childOK : Nat → Frame → Bool) (wd : Words) (i : Nat)
+    (after : Frame.State → Bool) : MessageOp.Outcome → Bool
+  | .done (.error _) => true
+  | .done (.ok s) => env.gas.fail i && decide (env.gas.cref i = 0) && after s
+  | .spawn child p =>
+    childOK i child && xferB child.message (wd.caller i) (wd.callee i) &&
+    decide (env.gas.fail i = false ∧ env.gas.cgas i = (cend i child).1 ∧ env.gas.cref i = (cend i child).2) &&
+    match sub i child with
+    | some (.ok r) => onOk (resumeCaller env.ctx.block.rules child p (.ok r)) after
+    | _ => false
+
+variable {sub env cend}
+
+theorem checkCall_sound {childOK : Nat → Frame → Bool} {subOk : Nat → Frame → Prop}
+    (children : ∀ i f, childOK i f = true → subOk i f)
+    {wd : Words} {i : Nat} {after : Frame.State → Bool} {A B : Frame.State → Prop}
+    (next : ∀ s, after s = true → A s ∧ B (strip s)) {out : MessageOp.Outcome}
+    (ok : checkCall sub env cend childOK wd i after out = true) :
+    (match (generalizing := false) out with
+    | .done (.error _) => True
+    | .done (.ok s) => A s
+    | .spawn child p => subOk i child ∧ XferOk child.message (wd.caller i) (wd.callee i) ∧
+        ∀ x, sub i child = some x → (∃ r, x = .ok r) ∧
+          ∀ s, resumeCaller env.ctx.block.rules child p x = .ok s → A s) ∧
+    CallMatch sub env cend i B out := by
+  rcases out with (err | s) | ⟨child, p⟩
+  · exact ⟨trivial, trivial⟩
+  · simp only [checkCall, Bool.and_eq_true, decide_eq_true_eq] at ok
+    obtain ⟨ha, hb⟩ := next s ok.2
+    exact ⟨ha, ok.1.1, ok.1.2, hb⟩
+  · simp only [checkCall, Bool.and_eq_true, decide_eq_true_eq] at ok
+    obtain ⟨⟨⟨hc, hx⟩, hf, hg, hr⟩, h⟩ := ok
+    cases hs : sub i child with
+    | none => rw [hs] at h; cases h
+    | some x =>
+      rw [hs] at h
+      cases x with
+      | error _ => cases h
+      | ok r =>
+        refine ⟨⟨children i child hc, xferB_sound hx, ?_⟩, hf, hg, hr, ?_⟩
+        · intro x he
+          simp only [hs, Option.some.injEq] at he
+          subst x
+          exact ⟨⟨_, rfl⟩, fun s e => (next s (onOk_of h e)).1⟩
+        · intro x he
+          simp only [hs, Option.some.injEq] at he
+          subst x
+          exact fun s e => (next s (onOk_of h e)).2
+end
+
+/-- Check the executed branch's links and residual gas words together.
+The state transition of each successful operation is shared by both checks. -/
+def Tree.checkLinks (childOK : Nat → Frame → Bool)
+    (sub : Nat → Frame → Option (Except Fault Frame.Result)) (wd : Words) (env : Env)
+    (orig : U256 → U256) (cend : Nat → Frame → Nat × Int) : Tree → Gauge → Frame.State → Bool
+  | .charge n k, G, e =>
+    if n ≤ e.machine.gasLeft then
+      k.checkLinks childOK sub wd env orig cend { G with gas := G.gas - n } (setGas e (e.machine.gasLeft - n))
+    else true
+  | .grow n sz rs k, G, e =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    if c ≤ e.machine.gasLeft then
+      k.checkLinks childOK sub wd env orig cend { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
+    else true
+  | .growR n w b len sz rs k, G, e =>
+    let c := n + w * ceilDiv (len.eval env).toNat 32 + b * (len.eval env).toNat +
+      expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, (r.2.eval env).toNat))
+    if c ≤ e.machine.gasLeft then
+      k.checkLinks childOK sub wd env orig cend { G with gas := G.gas - c } (setGas e (e.machine.gasLeft - c))
+    else true
+  | .sload key k, G, e =>
+    onOk (effStep env.ctx .sload [key.eval env] e) fun e' =>
+      k.checkLinks childOK sub wd env orig cend ((G.sload (key.eval env)).getD G) e'
+  | .sstore key val k, G, e =>
+    decide (env.ctx.isStatic = false → orig (key.eval env) = origOf env.ctx e (key.eval env)) &&
+    onOk (effStep env.ctx .sstore [key.eval env, val.eval env] e) fun e' =>
+      k.checkLinks childOK sub wd env orig cend
+        ((G.sstore env.ctx.block.rules orig (key.eval env) (val.eval env)).getD G) e'
+  | .log ts d k, G, e =>
+    if env.ctx.isStatic = false then
+      k.checkLinks childOK sub wd env orig cend G (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩)
+    else true
+  | .logR ts h x l k, G, e =>
+    if env.ctx.isStatic = false then
+      k.checkLinks childOK sub wd env orig cend G (e.addLog ⟨env.ctx.recipient, ts.map (·.eval env), Mem.range env h x l⟩)
+    else true
+  | .branch c nz z, G, e =>
+    if c.eval env = 0 then z.checkLinks childOK sub wd env orig cend G e
+    else nz.checkLinks childOK sub wd env orig cend G e
+  | .guard c d k, G, e =>
+    (decide (c.eval env ≠ 0) == d) && k.checkLinks childOK sub wd env orig cend G e
+  | .eff op args out k, G, e =>
+    let vs := args.map (·.eval env)
+    decide (op ≠ .sstore) && onOk (effRun env.ctx op vs e) fun pair =>
+      checkOut env wd op vs out pair.2 &&
+        k.checkLinks childOK sub wd env orig cend
+          ((effMeter env.ctx.block.rules env op vs out G).getD G) pair.1
+  | .extcopy args sz j k, G, e =>
+    let vs := args.map (·.eval env)
+    onOk (PlainOp.stepCore 0 env.ctx (bareCall e vs (sz.eval env) 0 []) .extcodecopy) fun s =>
+      decide (s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
+        (env.rd j).length = (vs.getD 3 0).toNat) &&
+      k.checkLinks childOK sub wd env orig cend
+        ((extMeter env.ctx.block.rules env vs (sz.eval env) j G).getD G) (strip s)
+  | .call op args sz input i n k, G, e =>
+    let vs := args.map (·.eval env)
+    let G' := (callMeter env.ctx.block.rules env op vs (sz.eval env) i G).getD G
+    (callArity op).isSome && callCodeB env wd i &&
+    checkCall sub env cend childOK wd i (fun s =>
+      decide (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
+        min (callArg op vs 3) (env.rd i).length = n) &&
+      k.checkLinks childOK sub wd env orig cend G' (strip s))
+      (MessageOp.step env.ctx (bareCall e vs (sz.eval env) (callArg op vs 0) (input.bytes env)) op)
+  | .callR op args sz h i k, G, e =>
+    let vs := args.map (·.eval env)
+    let G' := (callMeter env.ctx.block.rules env op vs (sz.eval env) i G).getD G
+    (callArity op).isSome && callCodeB env wd i &&
+    checkCall sub env cend childOK wd i (fun s =>
+      decide (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W) &&
+      k.checkLinks childOK sub wd env orig cend G' (strip s))
+      (MessageOp.step env.ctx (bareCall e vs (sz.eval env) (callArg op vs 0)
+        ((List.range (callArg op vs 1)).map fun q => h.byte env (callArg op vs 0 + q))) op)
+  | .selfdestruct _ _, _, _ => false
+  | .ret _ _, _, _ | .revert _ _, _, _ | .stop, _, _ | .invalid, _, _
+  | .retR _ _ _, _, _ | .revertR _ _ _, _, _ => true
+
+set_option maxHeartbeats 2400000 in
+theorem Tree.checkLinks_sound {childOK : Nat → Frame → Bool} {subOk : Nat → Frame → Prop}
+    (children : ∀ i f, childOK i f = true → subOk i f)
+    {sub : Nat → Frame → Option (Except Fault Frame.Result)} {wd : Words} {env : Env}
+    {orig : U256 → U256} {cend : Nat → Frame → Nat × Int}
+    {t : Tree} {G : Gauge} {e : Frame.State} (ok : t.checkLinks childOK sub wd env orig cend G e = true) :
+    t.Linked subOk sub wd env e ∧ t.GasRest sub env orig cend G e := by
+  induction t generalizing G e with
+  | charge _ _ ih | grow _ _ _ _ ih | growR _ _ _ _ _ _ _ ih
+  | log _ _ _ ih | logR _ _ _ _ _ ih =>
+    simp only [Tree.checkLinks] at ok
+    simp only [Tree.Linked, Tree.GasRest]
+    split at ok
+    · exact ⟨fun _ => (ih ok).1, fun _ => (ih ok).2⟩
+    · rename_i hn
+      exact ⟨fun h => (hn h).elim, fun h => (hn h).elim⟩
+  | sload _ _ ih =>
+    simp only [Tree.checkLinks] at ok
+    exact ⟨fun _ h => (ih (onOk_of ok h)).1, fun _ h => (ih (onOk_of ok h)).2⟩
+  | sstore _ _ _ ih =>
+    simp only [Tree.checkLinks, Bool.and_eq_true, decide_eq_true_eq] at ok
+    exact ⟨fun _ h => (ih (onOk_of ok.2 h)).1, ok.1, fun _ h => (ih (onOk_of ok.2 h)).2⟩
+  | branch c nz z ihn ihz =>
+    simp only [Tree.checkLinks] at ok
+    simp only [Tree.Linked, Tree.GasRest]
+    by_cases h : c.eval env = 0
+    · simp only [ite_eq_left h] at ok ⊢; exact ihz ok
+    · simp only [ite_eq_right h] at ok ⊢; exact ihn ok
+  | guard _ _ _ ih =>
+    simp only [Tree.checkLinks, Bool.and_eq_true, beq_iff_eq] at ok
+    exact ⟨⟨ok.1, (ih ok.2).1⟩, (ih ok.2).2⟩
+  | eff op args out k ih =>
+    simp only [Tree.checkLinks, Bool.and_eq_true, decide_eq_true_eq] at ok
+    simp only [Tree.Linked, Tree.GasRest]
+    refine ⟨⟨ok.1, ?_⟩, ?_⟩
+    · intro s outs hs
+      have hp := Bool.and_eq_true_iff.mp (onOk_of ok.2 hs)
+      exact ⟨checkOut_sound hp.1, (ih hp.2).1⟩
+    · intro s outs hs
+      exact (ih (Bool.and_eq_true_iff.mp (onOk_of ok.2 hs)).2).2
+  | extcopy _ _ _ _ ih =>
+    simp only [Tree.checkLinks] at ok
+    simp only [Tree.Linked, Tree.GasRest]
+    constructor
+    · intro s hs
+      have hp := Bool.and_eq_true_iff.mp (onOk_of ok hs)
+      exact ⟨of_decide_eq_true hp.1, (ih hp.2).1⟩
+    · intro s hs
+      exact (ih (Bool.and_eq_true_iff.mp (onOk_of ok hs)).2).2
+  | call op args sz _ i n k ih =>
+    simp only [Tree.checkLinks, Bool.and_eq_true] at ok
+    let vs := args.map (·.eval env)
+    let G' := (callMeter env.ctx.block.rules env op vs (sz.eval env) i G).getD G
+    have hcall := checkCall_sound
+      (A := fun s => (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧
+          (env.rd i).length < W ∧
+            min (callArg op vs 3) (env.rd i).length = n) ∧ k.Linked subOk sub wd env (strip s))
+      (B := fun s => k.GasRest sub env orig cend G' s)
+      children (by
+        intro s hs
+        obtain ⟨h, hk⟩ := Bool.and_eq_true_iff.mp hs
+        exact ⟨⟨of_decide_eq_true h, (ih hk).1⟩, (ih hk).2⟩) ok.2
+    exact ⟨⟨Option.isSome_iff_exists.mp ok.1.1, callCodeB_sound ok.1.2, hcall.1⟩, hcall.2⟩
+  | callR op args sz _ i k ih =>
+    simp only [Tree.checkLinks, Bool.and_eq_true] at ok
+    let vs := args.map (·.eval env)
+    let G' := (callMeter env.ctx.block.rules env op vs (sz.eval env) i G).getD G
+    have hcall := checkCall_sound
+      (A := fun s => (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧
+          (env.rd i).length < W) ∧ k.Linked subOk sub wd env (strip s))
+      (B := fun s => k.GasRest sub env orig cend G' s)
+      children (by
+        intro s hs
+        obtain ⟨h, hk⟩ := Bool.and_eq_true_iff.mp hs
+        exact ⟨⟨of_decide_eq_true h, (ih hk).1⟩, (ih hk).2⟩) ok.2
+    exact ⟨⟨Option.isSome_iff_exists.mp ok.1.1, callCodeB_sound ok.1.2, hcall.1⟩, hcall.2⟩
+  | selfdestruct _ _ => cases ok
+  | ret _ _ | revert _ _ | stop | invalid | retR _ _ _ | revertR _ _ _ => exact ⟨trivial, trivial⟩
+
+/-- The local check depends only on the frame selector, the call tree
+and the first matching child's ending and check. The path reader constructs
+all four functions from code and published data. -/
+def checkFrame (k : KeyFrame) (stmt : Frame.Running → Option (Tree × Env))
+    (calls : List CallTree) (lastAt : Nat → Frame.Running → Option FrameEnd)
+    (checkAt : Nat → Frame.Running → Bool) (cr : Frame.Running) : Bool :=
+  match stmt cr with
+  | none => false
+  | some (t, env) =>
+    k.gw.checkMeter t env &&
+      t.checkLinks (fun i child => match enter child with
+        | .done _ => true
+        | .run cr' => checkAt i cr')
+        (CallTree.sub calls) k.words env k.gw.orig (fun i child =>
+          match enter child with
+          | .done (.ok r) => (r.gasLeft, refundOf r)
+          | .done (.error _) => (0, 0)
+          | .run c => ((lastAt i c).map FrameEnd.words).getD (0, 0))
+        k.gw.gauge0 (strip cr.state)
+
+mutual
+/-- Resolve frames with the same statement selector as `KeyTree.acc`.
+The selector itself is noncomputable (it includes the frame's memory-table
+proposition). Once it returns a tree and environment the local checks are
+computations on that frame, its children and the published words. -/
+noncomputable def KeyTree.checkLinks : KeyTree → Frame.Running → Bool
+  | .node k kids, cr =>
+    checkFrame k k.stmt (KeyTree.toCalls kids) (KeyTree.endAt kids)
+      (fun i c => KeyTree.checkAt kids i c) cr
+noncomputable def KeyTree.checkAt : List KeyTree → Nat → Frame.Running → Bool
+  | [], _, _ => false
+  | k :: ks, i, cr => if k.call = i then k.checkLinks cr else KeyTree.checkAt ks i cr
+end
+
+mutual
+theorem KeyTree.checkLinks_sound : ∀ (T : KeyTree) (cr : Frame.Running),
+    T.checkLinks cr = true → T.stmt cr ≠ none ∧ T.Linked cr
+  | .node k kids, cr, ok => by
+    simp only [KeyTree.checkLinks, checkFrame] at ok
+    cases he : k.stmt cr with
+    | none => rw [he] at ok; cases ok
+    | some pair =>
+      obtain ⟨t, env⟩ := pair
+      simp only [he, Bool.and_eq_true] at ok
+      refine ⟨by simp only [KeyTree.stmt, he, ne_eq, reduceCtorEq, not_false_eq_true], ?_⟩
+      intro t' env' ht
+      rw [he, Option.some.injEq, Prod.mk.injEq] at ht
+      obtain ⟨rfl, rfl⟩ := ht
+      have children : ∀ (i : Nat) (child : Frame),
+          (match enter child with | .done _ => true | .run c => KeyTree.checkAt kids i c) = true →
+          (match enter child with | .done _ => True | .run c => KeyTree.LinkedAt kids i c) := by
+        intro i child
+        cases enter child with
+        | done _ => exact fun _ => trivial
+        | run c => exact KeyTree.checkAt_sound kids i c
+      obtain ⟨hl, hg⟩ := Tree.checkLinks_sound children ok.2
+      exact ⟨hl, FrameGas.checkMeter_sound ok.1, hg⟩
+theorem KeyTree.checkAt_sound : ∀ (ks : List KeyTree) (i : Nat) (cr : Frame.Running),
+    KeyTree.checkAt ks i cr = true → KeyTree.LinkedAt ks i cr
+  | [], _, _, h => by cases h
+  | k :: ks, i, cr, h => by
+    simp only [KeyTree.checkAt] at h
+    simp only [KeyTree.LinkedAt]
+    split at h
+    · rename_i hi; rw [ite_eq_left hi]; exact KeyTree.checkLinks_sound k cr h
+    · rename_i hi; rw [ite_eq_right hi]; exact KeyTree.checkAt_sound ks i cr h
+end
+
+#assert_std_axioms Tree.checkLinks_sound KeyTree.checkLinks_sound KeyTree.checkAt_sound
+
 theorem KeyTree.toCall_res (T : KeyTree) (cr : Frame.Running) :
     T.toCall.res cr = (T.stmt cr).map fun (t, env) =>
       t.runWith (CallTree.sub (match T with | .node _ kids => KeyTree.toCalls kids)) env (strip cr.state) := by
@@ -1144,14 +1501,13 @@ theorem KeyTree.acc_view {Q : List Raw} (nb : ¬ Clash Q) (h0 : ([] : Raw) ∈ Q
           cases hr'; cases hf'
         | fault => exact absurd rfl hfault
         | off => exact absurd rfl hoff
-    obtain ⟨hGM, ho, _, hf, hv⟩ :=
+    obtain ⟨hGM, ho, ends, hf, hv⟩ :=
       Tree.acc_gas nb h0 hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
         (fun y hy => hTq y (by simp only [KeyTree.codes, hst, Option.map_some, Option.getD_some]; exact hy))
     obtain ⟨hg0, hr0, _⟩ := KeyFrame.stmt_gauge hst
     -- every child the run reaches ends as published: the children's own statements, along the run
     have hmo := Tree.meter_runWith _ env hp' k.gw.orig (KeyTree.cend kids) t k.gw.gauge0 (strip cr.state) hM.1
-      hg0.symm hr0.symm hGM (Tree.acc_gas nb h0 hp' hch t k.gw.gauge0 (strip cr.state) g w' hM.1 hlk hs hw hGR
-        (fun y hy => hTq y (by simp only [KeyTree.codes, hst, Option.map_some, Option.getD_some]; exact hy))).2.2.1
+      hg0.symm hr0.symm hGM ends
     have hoff := Tree.runWith_ne_off _ env t _ ho
     exact ⟨_, by rw [KeyTree.toCall_res]; simp only [KeyTree.stmt, hst, Option.map_some], hoff, hf, hv,
       FrameGas.res hsg' hM hmo hoff⟩

@@ -308,6 +308,14 @@ theorem consistent_queries (xs : List Raw) :
   · rintro h _ ⟨x, hx, rfl⟩ _ ⟨y, hy, rfl⟩ eq
     exact Classical.byContradiction fun ne => h ⟨x, hx, y, hy, ne, eq⟩
 
+/-- A negative answer on the *computed* replies identifies a clash in this
+exact list. The implication does not apply to arbitrary supplied replies. -/
+theorem clash_of_rejected {xs : List Raw} (h : consistent (codeQueries xs) = false) :
+    Clash xs := by
+  apply Classical.byContradiction; intro hc
+  rw [(consistent_queries xs).2 hc] at h
+  cases h
+
 /-- The checker permits repeated code and rejects a changed input with a copied reply. -/
 #tooth rejects_copied_digest : ∀ x y : Raw, x ≠ y →
     consistent (codeQueries [x, x]) = true ∧ consistent [(x, kec x), (y, kec x)] = false := by
@@ -507,17 +515,22 @@ theorem fold_view {block : BlockContext} (hR : Rules block.rules) :
   | _, .nil, _, _, p, _, _, _, _ => .inr ⟨p, rfl, rfl⟩
   | _, .cons s ss, cur, P, p, hI, hfit, hP, hcur => by
     obtain ⟨hpre, hreads, hrest⟩ := hfit
-    by_cases hc : Clash (s.seen p)
-    · exact .inl (by simp only [Stmts.seenAlong]; exact hc.append_left _)
-    obtain ⟨p', hstep, hpost, hv⟩ := s.run p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP) hc
-    have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
-      rw [hv]; exact agree_append hcur
-    rcases fold_view hR ss (cur ++ s.writes) s.post p'
-      (Dreggference.Evm.StateInv.Body.step_ok hR hI hstep) hrest hpost hcur' with hcl | ⟨q, hq, hqv⟩
-    · exact .inl (by simp only [Stmts.seenAlong, hstep]; exact hcl.append_right _)
-    refine .inr ⟨q, ?_, ?_⟩
-    · simp only [List.foldlM_cons, hstep, bind, Except.bind, hq]
-    · rw [hqv, hv, Stmts.writes, upd_append]
+    cases check : consistent (s.transcript p) with
+    | false =>
+      have hc : Clash (s.seen p) := by
+        rw [s.seen_eq]
+        exact clash_of_rejected check
+      exact .inl (by simp only [Stmts.seenAlong]; exact hc.append_left _)
+    | true =>
+      obtain ⟨p', hstep, hpost, hv⟩ := s.checked p hI (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hP) check
+      have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
+        rw [hv]; exact agree_append hcur
+      rcases fold_view hR ss (cur ++ s.writes) s.post p'
+        (Dreggference.Evm.StateInv.Body.step_ok hR hI hstep) hrest hpost hcur' with hcl | ⟨q, hq, hqv⟩
+      · exact .inl (by simp only [Stmts.seenAlong, hstep]; exact hcl.append_right _)
+      refine .inr ⟨q, ?_, ?_⟩
+      · simp only [List.foldlM_cons, hstep, bind, Except.bind, hq]
+      · rw [hqv, hv, Stmts.writes, upd_append]
 
 /-- **A block body as one statement.** For a block whose
 transactions decode to `txs` under its fork's rules, statements for every operation of its body
@@ -575,6 +588,46 @@ key. -/
 def Source (cur : List (Key × Val)) (e : Key × Val) (i : Nat) : Prop :=
   cur[i]? = some e ∧ ∀ j, i < j → ∀ f, cur[j]? = some f → f.1 ≠ e.1
 
+private theorem key_absent {k : Key} : ∀ {xs : List (Key × Val)}, look xs k = none →
+    ∀ e ∈ xs, e.1 ≠ k
+  | [], _, _, h => by cases h
+  | x :: xs, h, e, he => by
+    rw [look] at h
+    cases hl : look xs k with
+    | some v => rw [hl] at h; cases h
+    | none =>
+      rcases List.mem_cons.mp he with rfl | he
+      · intro hk; simp [hl, hk] at h
+      · exact key_absent hl e he
+
+/-- Recover the source position even if the same key and value occurred
+more than once. Search the suffix first, exactly as `look` does. -/
+theorem source_of_look {e : Key × Val} : ∀ {cur : List (Key × Val)},
+    look cur e.1 = some e.2 → ∃ i, Source cur e i
+  | [], h => by cases h
+  | x :: xs, h => by
+    rw [look] at h
+    cases hl : look xs e.1 with
+    | none =>
+      rw [hl, Option.none_or] at h
+      split at h
+      · rename_i hk
+        refine ⟨0, by rw [List.getElem?_cons_zero, Prod.ext hk (Option.some.inj h)], ?_⟩
+        intro j hj f hf
+        cases j with
+        | zero => omega
+        | succ j => exact key_absent hl f (List.mem_of_getElem? (show xs[j]? = some f by simpa using hf))
+      · cases h
+    | some v =>
+      rw [hl] at h
+      have hv : v = e.2 := Option.some.inj h
+      obtain ⟨i, hi, last⟩ := source_of_look (e := e) (cur := xs) (hl.trans (congrArg some hv))
+      refine ⟨i + 1, by simpa using hi, ?_⟩
+      intro j hj f hf
+      cases j with
+      | zero => omega
+      | succ j => exact last j (by omega) f (by simpa using hf)
+
 theorem look_of_source : ∀ {cur : List (Key × Val)} {e : Key × Val} {i : Nat}, Source cur e i →
     look cur e.1 = some e.2
   | [], _, _, ⟨h, _⟩ => by simp at h
@@ -622,14 +675,24 @@ def MemValid (cur : List (Key × Val)) : List (List (Key × Val) × List (Key ×
   | [] => True
   | (rs, ws) :: t => (∀ e ∈ rs, look cur e.1 = some e.2) ∧ MemValid (cur ++ ws) t
 
+/-- A valid memory trace supplies a plan for every read. Chaining the
+block-output contracts is independent of the read/write table. -/
+theorem Stmts.wired_of_valid {block : BlockContext} :
+    ∀ {ops : List BodyOperation} (ss : Stmts X block ops) (cur : List (Key × Val)) (P : BlockOutput → Prop),
+      MemValid cur ss.trace → ss.Chained P → ss.Wired cur P
+  | _, .nil, _, _, _, _ => trivial
+  | _, .cons s ss, cur, P, h, hc =>
+    ⟨hc.1, fun e he => source_of_look (h.1 e he), ss.wired_of_valid _ _ h.2 hc.2⟩
+
 theorem Stmts.fits_iff {block : BlockContext} : ∀ {ops : List BodyOperation} (ss : Stmts X block ops)
     (cur : List (Key × Val)) (P : BlockOutput → Prop), ss.Fits cur P ↔ MemValid cur ss.trace ∧ ss.Chained P
   | _, .nil, _, _ => by simp [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained]
   | _, .cons s ss, cur, P => by
-    simp only [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained, ss.fits_iff]
     constructor
-    · rintro ⟨hp, hr, hm, hc⟩; exact ⟨⟨hr, hm⟩, hp, hc⟩
-    · rintro ⟨⟨hr, hm⟩, hp, hc⟩; exact ⟨hp, hr, hm, hc⟩
+    · simp only [Stmts.Fits, Stmts.trace, MemValid, Stmts.Chained, ss.fits_iff]
+      rintro ⟨hp, hr, hm, hc⟩; exact ⟨⟨hr, hm⟩, hp, hc⟩
+    · rintro ⟨hm, hc⟩
+      exact Stmts.fits_of_wired _ _ _ (Stmts.wired_of_valid (.cons s ss) cur P hm hc)
 
 /-- One key's accesses, in position order: the words read, and the last word written. -/
 def keyTrace (k : Key) (t : List (List (Key × Val) × List (Key × Val))) : List (List Val × Option Val) :=

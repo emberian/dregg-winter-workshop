@@ -384,6 +384,53 @@ theorem ReqsHold.of_nil {P : PathSpec} (h : P.plan.reqs = []) (vs : List (BitVec
 theorem MemsHold.of_nil {P : PathSpec} (h : P.plan.mems = []) (vs : List (BitVec 64)) (env : Env) :
     MemsHold P vs env := fun j b be d hj => by rw [h] at hj; cases hj
 
+/-- Each atom occupies exactly four limbs of the public prefix. Shared
+by the full path and the prefix that has checked only some memory records. -/
+theorem inputs_of_atoms (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord)
+    (hlen : pub.length = P.size) (env : Env)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat) :
+    InputsHold w env (mkIns pub 0 P.plan.base) := by
+  have hsize : P.size =
+      4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
+        2 * P.plan.cds.length + 2 * P.plan.mems.length + 3 * P.plan.reqs.length) := rfl
+  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
+  intro e' c hm
+  obtain ⟨j, hj, rfl⟩ := mkIns_get hm
+  have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
+  refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
+  rw [hch, Nat.zero_add]
+  exact hatoms j e' hj
+
+/-- Decode the receiver's indexed comparisons into the lowering's input
+relation. Keys, values and offsets are read at the compiler's chunk indices. -/
+theorem pathHyp_of_words (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord)
+    (hlen : pub.length = P.size) (env : Env)
+    (hdefs : DefsHold env P.defs)
+    (hatoms : ∀ j e, P.plan.base[j]? = some e → pubNat (pub.map (·.val w)) j = (e.eval env).toNat)
+    (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
+      pubNat (pub.map (·.val w)) (P.nb + P.nl + j))
+    (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHold P (pub.map (·.val w)) env)
+    (hreqs : ReqsHold P (pub.map (·.val w)) env) :
+    PathHyp w env P pub := by
+  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
+  refine ⟨inputs_of_atoms P pub hlen env hatoms, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm => ?_,
+    fun x oc lc ac hm => ?_⟩
+  · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
+    have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
+    rw [hch, hch]
+    exact hreads j hjl
+  · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkCds hm
+    rw [hch, hch]
+    exact hcds j b o hj
+  · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkMems hm
+    obtain ⟨b, be, d⟩ := x
+    rw [hch, hch]
+    exact fun ha => (hmems j b be d hj ha).symm
+  · obtain ⟨j, hj, rfl, rfl, rfl⟩ := mem_mkReqs hm
+    obtain ⟨h, x, l⟩ := x
+    rw [hch, hch, hch]
+    exact (hreqs j h x l hj).symm
+
 /-- From a path circuit's conclusion on words `pub`: for an environment whose atoms and entry
 storage are those words, the tree runs as its path does, and the path's conclusion holds (its
 published keys are the keys read, its published outputs the writes and returned words). -/
@@ -398,33 +445,7 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHold P (pub.map (·.val w)) env)
     (hreqs : ReqsHold P (pub.map (·.val w)) env) :
     (∀ e0, t.run env e0 = t'.run env e0) ∧ PathConcl w env P pub := by
-  have hsize : P.size =
-      4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
-        2 * P.plan.cds.length + 2 * P.plan.mems.length + 3 * P.plan.reqs.length) := rfl
-  have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
-  have hyp : PathHyp w env P pub := by
-    refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm => ?_,
-      fun x oc lc ac hm => ?_⟩
-    · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
-      have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
-      refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
-      rw [hch, Nat.zero_add]
-      exact hatoms j e' hj
-    · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
-      have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
-      rw [hch, hch]
-      exact hreads j hjl
-    · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkCds hm
-      rw [hch, hch]
-      exact hcds j b o hj
-    · obtain ⟨j, hj, rfl, rfl⟩ := mem_mkMems hm
-      obtain ⟨b, be, d⟩ := x
-      rw [hch, hch]
-      exact fun ha => (hmems j b be d hj ha).symm
-    · obtain ⟨j, hj, rfl, rfl, rfl⟩ := mem_mkReqs hm
-      obtain ⟨h, x, l⟩ := x
-      rw [hch, hch, hch]
-      exact (hreqs j h x l hj).symm
+  have hyp := pathHyp_of_words P pub hlen env hdefs hatoms hreads hcds hmems hreqs
   have hc := hP env hyp
   have hrun : ∀ e0, t.run env e0 = t'.run env e0 :=
     walk_run env t ds cs t' hw (hcs env hc.conds hdefs)
@@ -443,17 +464,9 @@ theorem path_staged (P : PathSpec) {w : Nat → BitVec 64} (pub : List WWord) (h
     (hcds : CdsHold P (pub.map (·.val w)) env) (hmems : MemsHoldTo P (pub.map (·.val w)) env T)
     (hreqs : ReqsHoldTo P (pub.map (·.val w)) env T) :
     StagedConcl w env P pub T := by
-  have hsize : P.size =
-      4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length +
-        2 * P.plan.cds.length + 2 * P.plan.mems.length + 3 * P.plan.reqs.length) := rfl
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
-  refine hP env T ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm hd => ?_,
+  refine hP env T ⟨inputs_of_atoms P pub hlen env hatoms, fun k kc vc hm => ?_, hdefs, fun b o kc vc hm => ?_, fun x kc vc hm hd => ?_,
     fun x oc lc ac hm hd => ?_⟩
-  · obtain ⟨j, hj, rfl⟩ := mkIns_get hm
-    have hjl : j < P.plan.base.length := (List.getElem?_eq_some_iff.mp hj).1
-    refine ⟨chunk_length _ _ (by rw [hlen, hsize]; omega), ?_⟩
-    rw [hch, Nat.zero_add]
-    exact hatoms j e' hj
   · obtain ⟨j, hj, rfl, rfl⟩ := mkLoads_get hm
     have hjl : j < P.plan.loads.length := (List.getElem?_eq_some_iff.mp hj).1
     rw [hch, hch]

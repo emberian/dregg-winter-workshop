@@ -870,17 +870,27 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
     exact (hL.st k kc vc hmem).1
 
-/-- **The staged checks from the records up to `T`.** -/
-theorem lowerPath_bodyH_staged (w : Nat → BitVec 64) (P : PathSpec)
-    (pub : WVec P.size) (env : Env) (T : Nat) (hyp : PathHypTo w env P pub.words T) :
-    SlabSound w (pathBodyH P pub) (fun _ => StagedConcl w env P pub.words T) := by
+/-- Read the stage certificates directly from a satisfied path body,
+including the case where the table has justified only the prefix through T. -/
+theorem stageOk_of_rows (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (T : Nat) (hyp : PathHypTo w env P pub.words T)
+    (st : SlabSt) (rows : ((pathBodyH P pub).run st).2.RowsSat w) :
+    ∀ s ∈ List.range P.nstg, s ≤ T → StageOk w env P pub.words s := by
+  suffices SlabSound w (pathBodyH P pub)
+      (fun _ => ∀ s ∈ List.range P.nstg, s ≤ T → StageOk w env P pub.words s) from this.hold st rows
   have hLT := loadsHoldTo w P pub.words pub.len_eq env T hyp
   unfold pathBodyH
   apply (defsPass_sound w env _ (hLT.upTo_le (Nat.zero_le T)) P.defs { ins := mkIns pub.words 0 P.plan.base }
     hyp.atoms hyp.defs).step; intro m0 hm0
   apply (stagePass_sound w P pub.words pub.len_eq env T hLT _ m0 List.pairwise_lt_range hm0).step
   intro m1 ⟨hst, _⟩
-  exact (SlabSound.trivial w _).weaken fun _ _ => StageOk.staged hst
+  exact (SlabSound.trivial w _).weaken fun _ _ => hst
+
+/-- **The staged checks from the records up to `T`.** -/
+theorem lowerPath_bodyH_staged (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (T : Nat) (hyp : PathHypTo w env P pub.words T) :
+    SlabSound w (pathBodyH P pub) (fun _ => StagedConcl w env P pub.words T) := by
+  exact ⟨fun st rows => StageOk.staged (stageOk_of_rows w P pub env T hyp st rows)⟩
 
 theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :

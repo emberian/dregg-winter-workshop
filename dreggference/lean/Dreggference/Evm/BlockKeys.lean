@@ -139,6 +139,15 @@ def flat (k : SlabKey.Key) : Bool :=
     k.calls.all fun b => b.families.all fun f =>
       f.count == 1 && (f.ins ++ f.outs).all fun p => decide (p.1 < k.base.numWords)
 
+/-- Invert all four shape checks before interpreting any lane. -/
+theorem flat_sound {k : SlabKey.Key} (hf : flat k = true) :
+    k.base.blocks = [] ∧ k.base.shoutReads = [] ∧
+    (∀ i ∈ k.base.pubIoWords, i < k.base.numWords) ∧ OneCalls k := by
+  simp only [flat, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, decide_eq_true_eq,
+    beq_iff_eq] at hf
+  obtain ⟨⟨⟨hb, hr⟩, hp⟩, hone⟩ := hf
+  exact ⟨hb, hr, hp, fun b hb' f hf => hone b hb' f hf⟩
+
 /-- `n` lanes of a key: the template written once with the count `n` (`TmplBlock.tmplKey`); for a
 key that is not `flat`, a key nothing satisfies. -/
 def laneKey (k : SlabKey.Key) (n : Nat) : SlabKey.Key :=
@@ -156,10 +165,8 @@ theorem laneKey_proves (R : SlabKey.Rels) (k : SlabKey.Key) (n : Nat) (pub : Lis
   unfold laneKey at hk
   split at hk
   · next hf =>
-    simp only [flat, Bool.and_eq_true, List.isEmpty_iff, List.all_eq_true, decide_eq_true_eq,
-      beq_iff_eq] at hf
-    obtain ⟨⟨⟨hb, hrd⟩, hp⟩, hone⟩ := hf
-    exact ⟨_, tmplKey_sat R k n hb hrd hp (fun b hb' f hf => hone b hb' f hf) hk r hr⟩
+    obtain ⟨hb, hrd, hp, hone⟩ := flat_sound hf
+    exact ⟨_, tmplKey_sat R k n hb hrd hp hone hk r hr⟩
   · exact absurd hk.1 (noKey_unsat pub w)
 
 /-- **A block member's key as a function of a template's code and a count**: `n` lanes of the

@@ -776,6 +776,30 @@ theorem keyOfNat_addr (a : Address) : keyOfNat a.toNat = addrKey a := by
   rw [keyOfNat, keyBytes, ← addr_toU256_toNat, toU256_toNat, addr_toU256_toBytes, addrKey]
   simp
 
+/-- Split the decoded recipient opening at the shape bit before
+applying a root theorem. Both paths refer to the same circuit witness. -/
+theorem recipient_update (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (plainTxCircuit S).Sat pubIo w)
+    {z : PlainWit} (hz : z = plainWit S w pubIo) {t : Address} (ht : Sym.pubNat pubIo 3 = t.toNat)
+    (old : S.rcp.isNew = false) :
+    z.bt + Sym.pubNat pubIo 5 < 2 ^ 256 ∧
+      Step z.P2 z.P2' z.R1 z.R2 (addrKey t)
+        (acctVal z.nt z.bt z.st (kec [])) (acctVal z.nt (z.bt + Sym.pubNat pubIo 5) z.st (kec [])) := by
+  obtain ⟨z', hz', ok⟩ := plain_proved S hS hsat
+  rw [hz, ← hz', ← keyOfNat_addr, ← ht]
+  exact (show RcpOk pubIo z' false from old ▸ ok.rcp)
+
+theorem recipient_insert (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (plainTxCircuit S).Sat pubIo w)
+    {z : PlainWit} (hz : z = plainWit S w pubIo) {t : Address} (ht : Sym.pubNat pubIo 3 = t.toNat)
+    (fresh : S.rcp.isNew = true) :
+    Sym.pubNat pubIo 5 ≠ 0 ∧
+      InsStep z.P2 z.P2' z.R1 z.R2 (addrKey t)
+        (acctVal 0 (Sym.pubNat pubIo 5) (kec [0x80]) (kec [])) := by
+  obtain ⟨z', hz', ok⟩ := plain_proved S hS hsat
+  rw [hz, ← hz', ← keyOfNat_addr, ← ht]
+  exact (show RcpOk pubIo z' true from fresh ▸ ok.rcp)
+
 theorem pre_small (f : Fork) : ∀ a ∈ f.ruleSet.precompiles, a.toNat < 65536 := by
   cases f <;> decide
 
@@ -951,10 +975,8 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       (∀ acc : Account, acc.nonce = (state.get t).nonce → acc.code = (state.get t).code →
         acc.balance = (state.get t).balance + tx.value.toU256 →
         (¬ acc.isEmpty → acc.storage = (state.get t).storage) → ¬ acc.isEmpty ∧ AcctHeld acc vT') := by
-    have hrc := ok.rcp
-    cases hnew : S.rcp.isNew <;> rw [hnew] at hrc
-    · obtain ⟨hfit, hstep⟩ := hrc
-      rw [ht, keyOfNat_addr] at hstep
+    cases hnew : S.rcp.isNew
+    · obtain ⟨hfit, hstep⟩ := recipient_update S hS hsat hz ht hnew
       rcases step_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
         (acctVal_small _ _ _ _ snt hfit lst hk0) hstep with hc | ⟨hT1t, T2, c2, v2, r2, g2, n2⟩
       · exact absurd hc (nodesQ _ _ qP2 q1)
@@ -968,8 +990,7 @@ theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
         rw [hb, ← hval, ← htb]; exact U256.toNat_add_toU256_of_lt (by rw [htb]; exact hfit)
       have hne := not_empty_of htE hn hc (by rw [hbal, htb]; omega)
       exact ⟨hne, z.st, hst hne ▸ hts', by rw [hn, hbal, hc, htc', htn]⟩
-    · obtain ⟨hV0, hstep⟩ := hrc
-      rw [ht, keyOfNat_addr] at hstep
+    · obtain ⟨hV0, hstep⟩ := recipient_insert S hS hsat hz ht hnew
       rcases ins_root c1 v1 r1 (addrKey_shape t).1 (addrKey_shape t).2
         (acctVal_small _ _ _ _ (by decide) (Sym.pubNat_lt _ _) (kec_length _) hk0) hstep with
         hc | ⟨hT1t, T2, c2, v2, r2, g2, n2⟩

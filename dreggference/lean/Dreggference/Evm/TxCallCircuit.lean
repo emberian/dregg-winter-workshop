@@ -303,6 +303,12 @@ def flOf (sel : List UInt8) (zps : List (List Bool)) : Nat := 21000 + 10 * (cost
 /-- The forks this circuit prices: Prague's call data costs and floor, refund quotient 5. -/
 def CallFork (f : Fork) : Prop := f = .prague ∨ f = .osaka ∨ f = .bpo1 ∨ f = .bpo2
 
+/-- Fork whitelist shared with the plain-template emitter. -/
+def callForkB (f : Fork) : Bool := [Fork.prague, .osaka, .bpo1, .bpo2].contains f
+
+theorem callFork_of_check {f : Fork} (ok : callForkB f = true) : CallFork f := by
+  simpa [callForkB, CallFork] using ok
+
 structure ForkFacts (r : ForkRules) : Prop where
   stateGas : r.stateGas = none
   priced : Dreggference.Evm.Sym.Priced r
@@ -1428,6 +1434,17 @@ theorem call_proved (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo
   rw [hpub]
   exact (callBody_sound w F S hS _).hold _ hrows
 
+/-- Recover the ordered slot paths of the decoded witness, with distinct
+keys and the field bounds needed to lift them to actual storage. -/
+theorem slots_of_call (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo : List (BitVec 64)}
+    {w : Nat → BitVec 64} (hsat : (callCircuit F S).Sat pubIo w) {z : CallWit}
+    (hz : z = callWit F S w pubIo) :
+    (∀ e ∈ z.accs, e.1 < 2 ^ 256 ∧ e.2.1 < 2 ^ 256 ∧ e.2.2 < 2 ^ 256) ∧
+      (z.accs.map (·.1)).Nodup ∧ SlotsV z.accs z.ps z.s0 z.sE := by
+  obtain ⟨z', hz', ok⟩ := call_proved F S hS hsat
+  rw [hz, ← hz']
+  exact ⟨ok.accsSmall, ok.nodup, ok.slots⟩
+
 #assert_std_axioms call_proved
 
 
@@ -1602,11 +1619,12 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
   obtain ⟨S0, hS0, hr0⟩ := hts0
   have hS0e : S0 = storTrie (state.get t).storage :=
     storageTrie_unique hS0 (storageTrie_of _ fun c => hcol (c.mono inSl))
+  obtain ⟨bounds, unique, paths⟩ := slots_of_call F S hS hsat hz
   obtain ⟨hrd, S', hS', hr'⟩ := slots_sf hcol z.accs z.ps z.s0 z.sE S0 (fun x => (state.get t).storage.get x)
     ((sf_iff _ _).mp hS0) hr0 (fun x hx => inSto x (by rw [← hS0e]; exact hx))
     (fun y hy => inSl _ (mem_slotBytes (st := (state.get t).storage) hy))
     (fun p hp => ⟨fun x hx => inPs p hp x (.inl hx), fun x hx => inPs p hp x (.inr hx)⟩)
-    inAcc ok.accsSmall ok.nodup ok.slots
+    inAcc bounds unique paths
   -- admission
   have hig := intrinsic_call ff htype hdata (by simp [pa, TxShape.ok_zps hS]) ok.zeros
   have hnmax : tx.nonce ≠ UInt64.max := fun h => hA.nonce (by rw [hN, h]; rfl)

@@ -351,7 +351,7 @@ theorem TxTreeStmt.keyTree_rootRuns_of_slots {block : BlockContext} {tx : Jaune.
     {t : Address} {code : ByteArray} {A : Transaction.Admitted → Prop} {evs : List Acc}
     (hp : Priced block.rules) (hts : block.rules.settlement.touchedSweep = false)
     (K : KeyTree) (hacc : K.Accepted) {o : RootEnd} (cs : List ReceiptSlot)
-    (hend : o.OfEnd K.gw.fend)
+    (hend : o.checkEnd K.gw.fend = true)
     (pub : ∀ a, A a → match o with
       | .finished _ _ ls => ls = K.receiptLogs { context block ∅ a tx t with code } cs
       | _ => True)
@@ -361,15 +361,16 @@ theorem TxTreeStmt.keyTree_rootRuns_of_slots {block : BlockContext} {tx : Jaune.
       Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
       ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
       let cr : Frame.Running := ⟨0, context block st a tx t, entryState block st a tx t⟩
-      K.Linked cr ∧ K.acc cr = some evs ∧
+      K.checkLinks cr = true ∧ K.acc cr = some evs ∧
         match o with
         | .finished .. => K.slots cr = cs
         | _ => True) :
     RootRuns block tx t code A evs o
       (fun st a => [] :: K.codes ⟨0, context block st a tx t, entryState block st a tx t⟩) := by
-  refine keyTree_rootRuns hp hts K hacc hend hw ?_
+  refine keyTree_rootRuns hp hts K hacc ((RootEnd.checkEnd_iff _ _).mp hend) hw ?_
   intro st bout idx a hc hadm hA hcode g hs
   obtain ⟨hl, ha, slots⟩ := hdet st bout idx a hc hadm hA hcode g hs
+  have hl := (K.checkLinks_sound _ hl).2
   refine ⟨hl, ha, fun r hr => ?_⟩
   cases o with
   | reverted _ | halted => trivial

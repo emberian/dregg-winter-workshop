@@ -150,6 +150,39 @@ theorem plainNamesB_sound {x : List Word} {block : BlockContext} {tx : Jaune.Tra
       cases checkTransactionChainId block tx <;> simp
   | _ => simp
 
+/-- One step of the recorded transaction check, shared with the emitter.
+The sender is the one recovered on this chain. -/
+def checkTransfer (x : List Word) (block : BlockContext) (tx : Jaune.Transaction)
+    (snd : Address) (gasBefore : Nat) : Bool :=
+  plainNamesB x block tx snd &&
+    (match recoverSender block.chainId tx with
+     | .ok s => s == snd
+     | .error _ => false) &&
+    decide (tx.gasLimit ≤ block.gasLimit - gasBefore) && plainGas x == 21000
+
+/-- Walk the entries in execution order. Reject unmatched suffixes on
+either side. The next budget uses the previous entry's published gas. -/
+def checkTransfers (block : BlockContext) : Nat → List Entry → List (Jaune.Transaction × Nat × Address) → Bool
+  | _, [], [] => true
+  | g, e :: es, (tx, _, snd) :: ts =>
+    checkTransfer e.pub block tx snd g && checkTransfers block (g + plainGas e.pub) es ts
+  | _, _, _ => false
+
+def transferOps (ts : List (Jaune.Transaction × Nat × Address)) : List BodyOperation :=
+  ts.map fun (tx, i, _) => .transaction tx i
+
+theorem named_of_transfers (block : BlockContext) : ∀ g es ts, checkTransfers block g es ts = true →
+    Named (TxNames PlainNames) plainGas block g es (transferOps ts)
+  | _, [], [], _ => trivial
+  | _, [], _ :: _, h | _, _ :: _, [], h => by cases h
+  | g, e :: es, (tx, i, snd) :: ts, h => by
+    simp only [checkTransfers, checkTransfer, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨⟨hp, hr⟩, hg⟩, _⟩, ht⟩ := h
+    refine ⟨⟨tx, i, snd, rfl, plainNamesB_sound hp, ?_, hg⟩, named_of_transfers block _ es ts ht⟩
+    cases he : recoverSender block.chainId tx with
+    | error _ => rw [he] at hr; cases hr
+    | ok a => rw [he] at hr; rw [show a = snd from by simpa using hr]
+
 #assert_std_axioms plainNamesB_sound
 
 /-! ## Words of the step and words of the circuit -/
@@ -327,6 +360,23 @@ theorem chosen_folds (shapes : List (PlainShape × Nat)) (hS : ∀ q ∈ shapes,
       block p op hop T hT hroot with ⟨Q, seen, clash⟩ | ok
   · exact .inl ⟨Q, ⟨h, seen⟩, clash⟩
   · exact .inr ok
+
+/-- Apply the receipt's fold guarantee to the very operations checked,
+reversing the newest-first history once at the boundary. -/
+theorem run_checked_transfers (shapes : List (PlainShape × Nat))
+    (hS : ∀ q ∈ shapes, q.1.ok = true) {fin s : List Word} {es : List Entry}
+    (exec : Executed (Registered shapes) s es fin)
+    (block : BlockContext) (p : Body.Prefix) (ts : List (Jaune.Transaction × Nat × Address))
+    (ok : checkTransfers block p.executionGasUsed es.reverse ts = true)
+    (T : StateTrie.Node) (hT : Holds T p.state) (hr : rootOf T = root s) :
+    ChainClash (PlainSeen shapes) block s es.reverse (transferOps ts) p T ∨
+    ∃ q, (transferOps ts).foldlM (Body.step block) p = .ok q ∧
+      q.executionGasUsed = p.executionGasUsed + gasOf plainGas es ∧
+      q.cumulativeGasUsed = p.cumulativeGasUsed + gasOf plainGas es ∧
+      (∃ U, Holds U q.state ∧ rootOf U = root fin) ∧ ∀ U, Holds U q.state → rootOf U = root fin :=
+  folds (plain_listed shapes hS) fin s es exec block p _ (named_of_transfers block _ _ ts ok) T hT hr
+
+#assert_std_axioms named_of_transfers run_checked_transfers
 
 #assert_std_axioms pick_exists chosen_folds
 

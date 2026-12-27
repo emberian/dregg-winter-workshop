@@ -338,11 +338,7 @@ def run (dir out : String) (count runSteps : Nat) : IO UInt32 := do
           throw (IO.userError s!"tx {i}: the three updates do not give the trie after Jaune's run")
         unless res.gasSettlement.gasUsed = 21000 do throw (IO.userError s!"tx {i}: gas used is not 21000")
         let x : List PanZk.Zkvm.CycleCounter.Word := (pub.drop 8).map (·.toBitVec)
-        let recovers := match recoverSender block.chainId tx with
-          | .ok s => s == snd
-          | .error _ => false
-        let named := TxPlainCycle.plainNamesB x block tx snd && recovers &&
-          decide (tx.gasLimit ≤ block.gasLimit - gasBefore) && TxPlainCycle.plainGas x == 21000
+        let named := TxPlainCycle.checkTransfer x block tx snd gasBefore
         unless named do throw (IO.userError s!"tx {i}: the step's words do not name it as TxCycle.Named states")
         steps := steps.push (some ⟨accepted, shape, pub, sec, rootOf T, rootOf T', named⟩)
         whyNot := whyNot.push ""
