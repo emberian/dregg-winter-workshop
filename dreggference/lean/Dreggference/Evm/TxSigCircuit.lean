@@ -25,8 +25,7 @@ The payload's length is the circuit's shape because the sponge's block count and
 are rows; the bytes themselves are public data of the block.
 
 `recoverSender_signed`: an accepted `sigCircuit` whose words are a transaction's and Dsig's
-`ecrecover` of its published integers give `recoverSender chainId tx = .ok snd`, under
-`TxSig.RecoverAgrees`. `plain_root_signed` is `TxPlainCircuit.plain_root` with its signature
+`ecrecover` of its published integers give `recoverSender chainId tx = .ok snd`. `plain_root_signed` is `TxPlainCircuit.plain_root` with its signature
 hypothesis replaced by those.
 
 `signingHash_1559` (with `rlp_item_bytes`, `rlp_list`, `sig_u64`) states the payload of an
@@ -504,11 +503,10 @@ theorem sig_hash {len : Nat} {pubIo : List (BitVec 64)} (h : SigOk len pubIo) {c
 parity is a bit, and Dsig's `ecrecover` of the published digest, `r`, `s` and parity gives the
 published key, then `recoverSender` gives the published sender, the key's address.
 
-Who discharges the hypotheses: `hA` the curve agreement (`DsigReal.Secp256k1Recover.recoverAgrees`);
-`hsat` the binary proof's verification; `hd` the decoding of the transaction; `hy` the receiver's
+Who discharges the hypotheses: `hsat` the binary proof's verification; `hd` the decoding of the transaction; `hy` the receiver's
 check of word 6; `hrec` the sidecar's statement: one copy's (`TxSig.recoverSender_sidecar`'s
 `secp256k1Sidecar_ecrecover`) or a linked batch's (`TxSigLink.senders_linked`). -/
-theorem recoverSender_signed (hA : RecoverAgrees) (len : Nat)
+theorem recoverSender_signed (len : Nat)
     {io : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (sigCircuit len).Sat io w)
     {chainId : UInt64} {tx : Jaune.Transaction} {snd : Address} (hd : Decoded len io chainId tx snd)
     (hy : Sym.pubNat io 6 < 2)
@@ -518,7 +516,7 @@ theorem recoverSender_signed (hA : RecoverAgrees) (len : Nat)
   have ok := sig_proved len hsat
   rw [hd.r, hd.s] at hrec
   obtain ⟨hr1, hrn, hs1, hsn, _⟩ := ecrecover_ranges hrec
-  exact recoverSender_parity hA (sig_hash ok hd) (by omega) (by rw [order_eq]; exact hrn) (by omega)
+  exact recoverSender_parity (sig_hash ok hd) (by omega) (by rw [order_eq]; exact hrn) (by omega)
     (hd.s ▸ ok.lowS) hy hd.parity (by rw [U256.toNat_toU256_of_lt (Sym.pubNat_lt _ _)]; exact hrec)
     (sig_key ok hd.sender)
 
@@ -538,7 +536,7 @@ running gas, the decoding of the transaction and header, the state at the root b
 `recoverSender_signed`. -/
 theorem plain_root_signed (P : PlainShape) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (plainTxCircuit P).Sat pubIo w)
-    (hA : RecoverAgrees) (len : Nat) {sigIo : List (BitVec 64)} {w' : Nat → BitVec 64}
+    (len : Nat) {sigIo : List (BitVec 64)} {w' : Nat → BitVec 64}
     (hsig : (sigCircuit len).Sat sigIo w')
     {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
     {snd t : Address} {prio maxFee : Nat}
@@ -563,7 +561,7 @@ theorem plain_root_signed (P : PlainShape) (hP : P.ok = true) {pubIo : List (Bit
       out'.blockGasUsed = bout.blockGasUsed + Sym.pubNat pubIo 11 ∧
       out'.cumulativeGasUsed = bout.cumulativeGasUsed + Sym.pubNat pubIo 11 ∧
       ∃ U, Holds U r.state ∧ rootOf U = pubBytes pubIo 1) :=
-  plain_root P hP hsat hfork htype hdata (recoverSender_signed hA len hsig hd hy hrec)
+  plain_root P hP hsat hfork htype hdata (recoverSender_signed len hsig hd hy hrec)
     hblock hs ht hcb hval hF hPr hB hN hGl T hT hroot
 
 #assert_std_axioms plain_root_signed

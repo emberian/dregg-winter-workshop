@@ -109,7 +109,8 @@ who discharges it:
     `hdet` holds the links with each frame's gas rows and the gas words the replay does not settle
     (`KeyTree.Linked` with `CallTreeGas.Tree.GasRest`: original words, the callees' account words,
     the call records' child endings), that the tree's accesses are `evs` (`KeyTree.acc`), and a
-    finished result's logs (`RootEnd.Rest`; that it schedules no self-destruct is
+    finished result's logs (`RootEnd.Rest`, which `ReceiptRuns.treeStmt_of_receipt` computes from the
+    root key's local logs and one row of logs per call; that it schedules no self-destruct is
     `CallTreeEnd.KeyTree.res_noSD`); the touched-account sweep is
     asked only of forks that sweep (`SweepNeeds`). Built towards it: a path frame's environment is
     a function of its published words (`CallTree.keyStmt`, `SymLoads`); every instruction a frame
@@ -119,7 +120,7 @@ who discharges it:
     `SymWarm`), and the replay of a frame's accesses, words and warmth, gives every warmth,
     current-word and cold-bit clause of its gas-word match (`CallTreeGas.Tree.acc_gas`). Open: the
     accesses and links described by the published
-    words alone, `RootEnd.Rest` from the frames' published logs); none
+    words alone, and with them the calls' rows of logs, the same on every replay); none
     for a codeless
     target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame; for
     a precompile target (`preStmt`), the precompile's run at entry, a circuit per precompile (none
@@ -138,7 +139,7 @@ who discharges it:
     recoveries and the `n` signature circuits (`TxSigCircuit.sigCircuit len`, one per signing
     payload length, the payload's bytes public), and `senders_of_opening` from the sidecar
     verifier's checks against the MACs the receiver computes from the circuits' words; the group
-    law and `TxSig.RecoverAgrees` are proved in `dsig-v2/lean-real`
+    law is proved in `dsig-v2/lean-real`
     (`DsigReal.EvmSigners.senders_linked'`, `senders_of_opening'`: no curve hypothesis). What it
     leaves to the receiver is `TxSigCircuit.Decoded`: each circuit's published payload is
     `TxSig.sigPayload` of the transaction `hdec` decodes from the block body (the transaction's

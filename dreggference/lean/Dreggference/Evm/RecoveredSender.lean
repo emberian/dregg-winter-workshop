@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.RecoverCore
 import Dreggference.Evm.TxSig
 
 /-! # The transaction sender from a recovered public key -/
@@ -18,7 +17,7 @@ theorem sender_of_recovered_key {chainId : UInt64} {tx : Jaune.Transaction} {h :
     (haddr : keyAddress Q = some snd) :
     recoverSender chainId tx = .ok snd := by
   obtain ⟨hr, hrn, hs, _, hy⟩ := ecrecover_ranges hsig
-  exact recoverSender_parity recoverAgrees hh hr hrn hs hslow hy hp hsig haddr
+  exact recoverSender_parity hh hr hrn hs hslow hy hp hsig haddr
 
 #assert_std_axioms sender_of_recovered_key
 end Dreggference.Evm.TxSig

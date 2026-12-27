@@ -6,9 +6,7 @@ import Dsig.Curves.Secp256k1
 # The equation between Jaune's and Dsig's secp256k1 key recovery
 
 `RecoverAgrees` is the one equation between the two recovery programs that `TxSig` builds on.
-It sits in a module of its own, importing only the two curve definitions, so that the Mathlib
-project `dsig-v2/lean-real` can import it beside Mathlib and prove it by name
-(`DsigReal.EvmSigners.recoverAgrees'`, from `DsigReal.Secp256k1Recover.recoverAgrees`).
+`Dreggference.Evm.RecoverCore` proves it (`recoverAgrees`).
 -/
 
 namespace Dreggference.Evm.TxSig
@@ -25,11 +23,8 @@ def keyAddress (Q : Nat × Nat) : Option Address :=
 sidecar's statement) gives the key `Q`, Jaune's `secp256k1.recover` (a Jacobian joint
 multiplication) gives `Q`'s address.
 
-Who discharges it: `DsigReal.Secp256k1Recover.recoverAgrees` in the Mathlib project
-`dsig-v2/lean-real` proves it, both programs read in Mathlib's group of `y² = x³ + 7` over
-`ZMod p`; `DsigReal.EvmSigners.recoverAgrees'` states it as this proposition. Dreggference does
-not import Mathlib, so its theorems take it as the hypothesis `hA`, and `DsigReal.EvmSigners`
-instantiates them without it. -/
+`recoverAgrees` in `Dreggference.Evm.RecoverCore` proves it, both programs read in the affine
+group of `y² = x³ + 7` over `Fin p` (`Dsig.Curves.Chord.secp`). -/
 def RecoverAgrees : Prop :=
   ∀ (h r s : U256) (v : Bool) (Q : Nat × Nat),
     0 < r.toNat → r.toNat < secp256k1.curveOrder → 0 < s.toNat → s.toNat < secp256k1.curveOrder →

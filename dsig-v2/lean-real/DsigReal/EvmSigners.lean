@@ -1,15 +1,12 @@
-import DsigReal.Secp256k1Recover
 import DsigReal.Secp256k1Group
 import Dreggference.Evm.TxSigLink
 
 /-!
 # `DsigReal.EvmSigners` — a transaction's sender from the sidecar, with no curve hypothesis
 
-Dreggference (Mathlib-free) takes two facts about secp256k1 as hypotheses: the group-law step
-`Dsig.Curves.Secp256k1.GroupLaw` (`hG`) and `Dreggference.Evm.TxSig.RecoverAgrees` (`hA`), the
-equation between Jaune's and Dsig's key recovery. Both are proved here with Mathlib's group law:
-`Secp256k1Group.groupLaw` and `recoverAgrees'` (`Secp256k1Recover.recoverAgrees` as the
-proposition). This module states Dreggference's signature theorems without them:
+Dreggference (Mathlib-free) takes one fact about secp256k1 as a hypothesis: the group-law step
+`Dsig.Curves.Secp256k1.GroupLaw` (`hG`), proved here with Mathlib's group law
+(`Secp256k1Group.groupLaw`). This module states Dreggference's signature theorems without it:
 
 * `recoverSender_sidecar'`: one accepted per-signature sidecar circuit whose public bits are a
   typed transaction's digest, `r`, `s` and parity gives `recoverSender = .ok` of its key's address.
@@ -32,13 +29,8 @@ open Dsig.Sidecar Dsig.Sidecar.Secp256k1
 
 set_option autoImplicit false
 
-/-- **`RecoverAgrees` holds**: `Secp256k1Recover.recoverAgrees` is the proposition with
-`keyAddress` unfolded. -/
-theorem recoverAgrees' : RecoverAgrees := fun h r s v Q hr0 hrn hs0 hsn hQ =>
-  Secp256k1Recover.recoverAgrees h r s v Q hr0 hrn hs0 hsn hQ
-
 /-- **The sender from an accepted sidecar circuit**, `TxSig.recoverSender_sidecar` with the group
-law and the curve agreement proved. Who discharges the hypotheses: `hc` the sidecar proof's
+law proved. Who discharges the hypotheses: `hc` the sidecar proof's
 verification; `he`, `hr`, `hs`, `hv` the links of its public bits to the transaction's signing
 hash, signature and parity; `hslow` a comparison on the transaction's words; `haddr` the sender
 circuit. -/
@@ -51,10 +43,10 @@ theorem recoverSender_sidecar' {input : Nat → Dsig.Curves.Secp256k1.K} (hc : c
     (hslow : tx.s.toU256.toNat ≤ secp256k1.curveOrder / 2)
     (haddr : keyAddress (bitsVal input Weierstrass.qxSlots, bitsVal input Weierstrass.qySlots) = some snd) :
     recoverSender chainId tx = .ok snd :=
-  recoverSender_sidecar Secp256k1Group.groupLaw recoverAgrees' hc htype hh he hr hs hv hslow haddr
+  recoverSender_sidecar Secp256k1Group.groupLaw hc htype hh he hr hs hv hslow haddr
 
 /-- **A block's senders from one linked sidecar batch**, `TxSigLink.senders_linked` with the group
-law and the curve agreement proved. Who discharges the hypotheses: `h`, `hones` the sidecar proof's
+law proved. Who discharges the hypotheses: `h`, `hones` the sidecar proof's
 verification; `hL` the parity link (`senders_of_opening'`); `hsat` the binary proofs'
 verification; `hv` the receiver's check that word 6 is a bit; `hd` the decoding of the block's
 transactions (any kind: `TxSigCircuit.Decoded`). -/
@@ -74,7 +66,7 @@ theorem senders_linked' (n : Nat) (hn : 0 < n)
           (sigVals (io i)).r (sigVals (io i)).s = true ∧
         keyAddress ((sigVals (io i)).qx, (sigVals (io i)).qy) = some (snd i) ∧
         recoverSender chainId (txs i) = .ok (snd i) :=
-  senders_linked Secp256k1Group.groupLaw recoverAgrees' n hn h hones hsat hv hL hd
+  senders_linked Secp256k1Group.groupLaw n hn h hones hsat hv hL hd
 
 section opening
 
@@ -86,7 +78,7 @@ open Dsig.BinField (GF2_128)
 attribute [local instance] secpField
 
 /-- **A block's senders from what the sidecar verifier checks**, `TxSigLink.senders_of_opening`
-with the group law and the curve agreement proved: every transaction's sender is its published
+with the group law proved: every transaction's sender is its published
 sender, or the parity link's MAC challenge `A`, the claim's `γ` or the batching `γ'` lies in a set
 counted before it is drawn. Who discharges the hypotheses: the sidecar verifier (the shape, `h`,
 `hones`, `hV`, `hS'`, `hopen`, and `hμ` against the receiver's `sigMac`); the binary proofs' verifier
@@ -134,7 +126,7 @@ theorem senders_of_opening' (univK : List Dsig.Curves.Secp256k1.K) (hndK : univK
           (lsum (List.range (2 ^ L)) (fun i => wG i * V i) - cG) +
             g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
               linkValue γ Sums Rn) = 0)).length ≤ 1) :=
-  senders_of_opening Secp256k1Group.groupLaw recoverAgrees' univK hndK lc L n Rn hlc hfit hn0 hn A hAc γ hγ γ' hγ'
+  senders_of_opening Secp256k1Group.groupLaw univK hndK lc L n Rn hlc hfit hn0 hn A hAc γ hγ γ' hγ'
     h hones V hV hsat hv Sums hS' hμ wG cG hopen hd
 
 end opening

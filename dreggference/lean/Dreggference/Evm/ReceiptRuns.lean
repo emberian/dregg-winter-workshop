@@ -180,5 +180,71 @@ theorem TxTreeStmt.keyTree_rootRuns_of_receipt {block : BlockContext} {tx : Jaun
   have pub := KeyTree.logInputs_of_context hctx (layout a hA) rows
   exact ⟨hl, ha, fun _ hr => KeyTree.root_rest hp hl pub rfl hr gl rf⟩
 
+/-- **A pre-execution system call whose contract runs as a call tree inhabits `OpStmt`**, its return
+read off the key: `sysTreeStmt` with `keyTree_sysRuns_of_receipt` for its frame. Who discharges the
+hypotheses: `pub` a computation on the key; the rest as in `SysStmt.sysTreeStmt`. -/
+noncomputable def SysStmt.sysTreeStmt_of_receipt {X : Address → Prop} {block : BlockContext} (target : Address)
+    (dataE : Except TransitionError Bytes) (index : Nat) (data : Bytes) (code : ByteArray) (T : AcctW)
+    (evs : List Acc) (o : SysEnd) (reads writes : List (Key × Val)) (Q : BlockOutput → Prop) (K : KeyTree)
+    (hp : Priced block.rules) (hdata : dataE = .ok data) (hpre : ¬ block.rules.isPrecompile target)
+    (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
+    (hacc : K.Accepted) (hend : o.OfEnd K.gw.fend)
+    (pub : match o with
+      | .finished _ out => (K.localReceipt (sysRunning block ∅ target code data).context).map Prod.fst = some out
+      | .failed => True)
+    (hw : ∀ st : State, ∃ w', Acc.wsteps (warmOf (sysRunning block st target code data).state.substate) evs = some w')
+    (hdet : ∀ st : State, ¬ Clash ([] :: K.codes (sysRunning block st target code data)) →
+      st.getCode target = code → ∀ g, Acc.steps (view st) evs = some g →
+      let cr := sysRunning block st target code data
+      K.Linked cr ∧ K.acc cr = some evs)
+    (hnet : Acc.net (sysAcc target T evs o) = some (reads, writes))
+    (hQ : ∀ o b, Q o → Q { o with blockAccessListBuilder := b }) :
+    OpStmt X block (.systemCall target dataE index) :=
+  sysStmt target dataE index data code T evs o (fun st => [] :: K.codes (sysRunning block st target code data))
+    reads writes Q hp.stateGas hdata hpre hdel hTc
+    (keyTree_sysRuns_of_receipt hp K hacc hend pub hw hdet) hnet hQ
+
+/-- **A finished transaction whose code runs as a call tree inhabits `TxStmt`**, its logs read off
+the root key and one row of logs per call: `treeStmt` with `keyTree_rootRuns_of_receipt` for its
+frame. A reverted or halted transaction has no logs to state, and `treeStmt` serves it. Who
+discharges the hypotheses: `layout` a computation on the key; the rows of `hdet` are the calls'
+committed logs on each replay (`KeyTree.resume_receipt` gives a running child's from its own key);
+the rest as in `TxTreeStmt.treeStmt`. -/
+noncomputable def TxTreeStmt.treeStmt_of_receipt {X : Address → Prop} {block : BlockContext}
+    {tx : Jaune.Transaction} (snd t : Address)
+    (code : ByteArray) (m : OutW) (p : Nat) (S T Sf Cf : AcctW) (evs : List Acc) (gl rf : Nat) (d : LogInputs)
+    (A : Transaction.Admitted → Prop) (reads writes : List (Key × Val)) (D' : Bytes) (K : KeyTree)
+    (hp : Priced block.rules) (hts : block.rules.settlement.touchedSweep = false) (hto : tx.type.to? = some t)
+    (hauth : tx.authorizationList = []) (hpre : ¬ block.rules.isPrecompile t)
+    (hne : code.size ≠ 0 ∨ (tx.value.toU256 ≠ 0 → (credit T tx.value.toU256).balance ≠ 0))
+    (hdel : ¬ isValidDelegation code) (hTc : T.code = kec code.data.toList)
+    (hadmit : ∀ (st : State) (bout : BlockOutput), ¬ Clash [(st.get snd).code.data.toList, []] → m.Holds bout →
+      acctW (st.get snd) = S → ∃ a, Transaction.admit block st bout tx m.txs = .ok a ∧
+        a.sender = snd ∧ a.effectiveGasPrice = p ∧ A a)
+    (hacc : K.Accepted) (hend : (RootEnd.finished gl rf d.logs).OfEnd K.gw.fend)
+    (layout : ∀ a : Transaction.Admitted, a.sender = snd →
+      (K.localReceipt { context block ∅ a tx t with code }).map Prod.snd = some d.events)
+    (hw : ∀ a : Transaction.Admitted, a.sender = snd → ∃ w', Acc.wsteps (txWarm block a tx t) evs = some w')
+    (hdet : ∀ (st : State) (bout : BlockOutput) (index : Nat) (a : Transaction.Admitted),
+      ¬ Clash ([] :: K.codes ⟨0, context block st a tx t, entryState block st a tx t⟩) →
+      Transaction.admit block st bout tx index = .ok a → A a → st.getCode t = code →
+      ∀ g, Acc.steps (view (entryState block st a tx t).world.state) evs = some g →
+      let cr : Frame.Running := ⟨0, context block st a tx t, entryState block st a tx t⟩
+      K.Linked cr ∧ K.acc cr = some evs ∧ (K.logInputs cr).map LogInputs.rows = some d.rows)
+    (hnet : Acc.net (txAcc block tx snd t p S T Sf Cf evs (.finished gl rf d.logs)) = some (reads, writes))
+    (hSf : credit Sf ((RootEnd.finished gl rf d.logs).left block.rules tx.gasLimit
+      (Transaction.intrinsicGas block.rules tx 0).2 * p).toU256 ≠ emptyW)
+    (hCf : credit Cf ((RootEnd.finished gl rf d.logs).used block.rules tx.gasLimit
+      (Transaction.intrinsicGas block.rules tx 0).2 * (p - block.baseFeePerGas)).toU256 ≠ emptyW)
+    (hdep : depOf d.logs m.deps = .ok D') :
+    TxStmt X block tx m.txs :=
+  rootStmt snd t code m p S T Sf Cf evs (.finished gl rf d.logs) (fun a => A a ∧ a.sender = snd)
+    (fun st a => [] :: K.codes ⟨0, context block st a tx t, entryState block st a tx t⟩) reads writes D' hp.stateGas
+    hto hauth hpre hne hdel hTc
+    (fun st bout hc hm hS => (hadmit st bout hc hm hS).elim fun a ⟨h1, h2, h3, h4⟩ => ⟨a, h1, h2, h3, h4, h2⟩)
+    (keyTree_rootRuns_of_receipt hp hts K hacc d hend (fun a hA => layout a hA.2) (fun a hA => hw a hA.2)
+      (fun st bout index a hc hadm hA => hdet st bout index a hc hadm hA.1)) hnet hSf hCf hdep
+
 #assert_std_axioms SysStmt.keyTree_sysRuns_of_receipt TxTreeStmt.keyTree_rootRuns_of_receipt
+  SysStmt.sysTreeStmt_of_receipt TxTreeStmt.treeStmt_of_receipt
 end Dreggference.Evm

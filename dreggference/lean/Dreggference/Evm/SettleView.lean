@@ -110,7 +110,46 @@ theorem settle_of_runs {X : Address → Prop} {other : Frame} {r r' : Frame.Runn
       (Jaune.settle child x).map (reRes y.state.world.state) :=
   settle_re hk O _ _ x (settleAgree_of_runs hf hf' he he' hx hy)
 
-#assert_std_axioms settleAgree_of_noEmpty settleAgree_of_runs settle_of_runs
+/-- **Entering a call child on another state, on a fork that preserves EIP-161.** `enter_re` with
+its condition on a precompile's settlement proved: neither world the settlement reads has a present
+empty account, since a value transfer keeps `NoEmpty`. Who discharges the hypotheses: `hc`, `hr`
+the read/write table (the transfer's account reads); `hs`, `hs'` the state invariant
+(`StateInvBody.Body.step_ok` between operations, `StateInvFrame` within a frame). -/
+theorem enter_of_noEmpty {X : Address → Prop} (hk : child.message.kind = .call) (O : State)
+    (hc : child.message.transfersValue ∧ child.message.context.value ≠ 0 →
+      AcctEq Sc child.checkpoint.world.state child.message.context.caller)
+    (hr : child.message.transfersValue ∧ child.message.context.value ≠ 0 →
+      AcctEq Sc child.checkpoint.world.state child.message.context.recipient)
+    (hs : StateInv.NoEmpty Sc ∧ StateInv.StorInv X Sc)
+    (hs' : StateInv.NoEmpty child.checkpoint.world.state ∧
+      StateInv.StorInv X child.checkpoint.world.state) :
+    enter ⟨reMsg O child.message, reState Sc child.checkpoint⟩ =
+      reEntry O (xferSt child.message Sc) (enter child) := by
+  refine enter_re hk O Sc hc hr fun w a x ht _ _ hx => ?_
+  have h1 : StateInv.NoEmpty w.state :=
+    (StateInv.inv_transfer (StateInv.Inv.base hs'.1 hs'.2) ht).1
+  have h2 : StateInv.NoEmpty (xferSt child.message Sc) := by
+    have he := transfer_reState child.message child.checkpoint.world Sc hc hr
+    rw [ht] at he
+    exact (StateInv.inv_transfer (w := { child.checkpoint.world with state := Sc })
+      (StateInv.Inv.base hs.1 hs.2) he).1
+  have hw : x.state.world.state = w.state := by
+    unfold runPrecompile at hx
+    generalize Precompile.run _ a = res at hx
+    cases res with
+    | ok c o => cases hx; rfl
+    | error r c => cases r <;> cases hx <;> rfl
+  apply settleAgree_of_noEmpty
+  · cases x
+    · exact h2
+    · exact hs.1
+    · exact hs.1
+  · cases x
+    · exact (congrArg StateInv.NoEmpty hw).mpr h1
+    · exact hs'.1
+    · exact hs'.1
+
+#assert_std_axioms settleAgree_of_noEmpty settleAgree_of_runs settle_of_runs enter_of_noEmpty
 
 /-- A matching nonempty read at the head of both replay suffixes
 suffices for the whole settlement equation. -/

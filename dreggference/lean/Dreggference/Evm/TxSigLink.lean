@@ -34,7 +34,7 @@ sums with these MACs (`parity_link::check_sums`). The Rust receiver computes the
   sums against `sigMac`), unless a challenge lies in one of the counted sets of
   `ParityLinkSound.secp256k1_link_sound_gf128`.
 
-`DsigReal.EvmSigners` states both without `hG` and `hA`. `evm-sig-emit` (`TxSigEmit`) evaluates
+`DsigReal.EvmSigners` states both without `hG`. `evm-sig-emit` (`TxSigEmit`) evaluates
 every hypothesis that is a statement about data on recorded mainnet blocks.
 -/
 
@@ -60,13 +60,12 @@ signature circuits, each circuit's parity word is a bit, and each circuit's word
 `i`'s (`TxSigCircuit.Decoded`: any kind of transaction), then for every `i < n`: Dsig's `ecrecover` and `ecdsaVerify` of the words' integers
 hold, the key's address is the published sender, and `recoverSender` gives it.
 
-Who discharges the hypotheses: `hG` the group-law step (`DsigReal.Secp256k1Group.groupLaw`); `hA`
-the curve agreement (`DsigReal.Secp256k1Recover.recoverAgrees`); `h` and `hones` the sidecar
+Who discharges the hypotheses: `hG` the group-law step (`DsigReal.Secp256k1Group.groupLaw`); `h` and `hones` the sidecar
 proof's verification (`secp256k1Sidecar_batch_sound`); `hL` the parity link, from the sidecar
 verifier's checks against the MACs the receiver computes (`senders_of_opening`); `hsat` the binary
 proofs' verification; `hv` the receiver's check of word 6; `hd` the decoding of the block's
 transactions. -/
-theorem senders_linked (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees) (n : Nat) (hn : 0 < n)
+theorem senders_linked (hG : Dsig.Curves.Secp256k1.GroupLaw) (n : Nat) (hn : 0 < n)
     {input : Nat → Dsig.Curves.Secp256k1.K} (h : (stack n circuit circuit.lgStride).Holds input)
     (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
     {len : Nat → Nat} {io : Nat → List (BitVec 64)} {w : Nat → Nat → BitVec 64}
@@ -89,7 +88,7 @@ theorem senders_linked (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees
     ⟨Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, Sym.pubNat_lt _ _, hv j hj⟩
   obtain ⟨hrec, hver⟩ := linked_ecrecover hG n hn h hones hL hb i hi
   exact ⟨hrec, hver, sig_key (sig_proved _ (hsat i hi)) (hd i hi).sender,
-    recoverSender_signed hA _ (hsat i hi) (hd i hi) (hv i hi) hrec⟩
+    recoverSender_signed _ (hsat i hi) (hd i hi) (hv i hi) hrec⟩
 
 #assert_std_axioms senders_linked
 
@@ -116,11 +115,11 @@ the claim's `γ` or the batching `γ'` lies in the counted sets of
 `ParityLinkSound.secp256k1_link_sound_gf128` (at most `((k+1) 2^(128 k))^R` of `2^(128 (k+1) R)`,
 `|K|^(128 R - 1)` of `|K|^(128 R)`, one of `|K|`), each fixed before its challenge is drawn.
 
-Who discharges the hypotheses: `hG`, `hA` as in `senders_linked`; the shape, `h`, `hones`, `hV`,
+Who discharges the hypotheses: `hG` as in `senders_linked`; the shape, `h`, `hones`, `hV`,
 `hS'`, `hopen` as in `secp256k1_link_sound_gf128` (the sidecar verifier's checks); `hμ` the
 sidecar verifier's comparison of the sums' parities with the receiver's `sigMac`; `hsat`, `hv`,
 `hd` as in `senders_linked`. -/
-theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees)
+theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw)
     (univK : List Dsig.Curves.Secp256k1.K) (hndK : univK.Nodup)
     (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * n < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
     (A : List (List GF2_128)) (hAc : A ∈ prodN (prodN GF2_128.elems (lc + 4 + 1)) Rn)
@@ -166,7 +165,7 @@ theorem senders_of_opening (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAg
               linkValue γ Sums Rn) = 0)).length ≤ 1) := by
   rcases secp256k1_link_sound_gf128 univK hndK lc L n Rn hlc hfit hn0 hn A hAc γ hγ γ' hγ' h hones V hV
       (fun i => sigVals (io i)) Sums hS' hμ wG cG hopen with hL | hrest
-  · exact .inl (senders_linked hG hA n hn0 h hones hsat hv hL hd)
+  · exact .inl (senders_linked hG n hn0 h hones hsat hv hL hd)
   · exact .inr hrest
 
 #assert_std_axioms senders_of_opening

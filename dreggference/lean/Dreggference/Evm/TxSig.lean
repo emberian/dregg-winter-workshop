@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Jaune
 import Dsig.Sidecar.Secp256k1
-import Dreggference.Evm.RecoverAgrees
+import Dreggference.Evm.RecoverCore
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -15,13 +15,10 @@ Keccak-256 of `Q`'s 64 coordinate bytes (`keyAddress`).
 
 The `sidecar` prover's statement (`Dsig.Sidecar.Secp256k1.secp256k1Sidecar_ecrecover`) is
 `Dsig.Curves.Secp256k1.ecrecover e r s v = some Q`, with that module's affine Shamir ladder. The
-two recovery functions are different programs for one group operation; `RecoverAgrees`
-(`Dreggference.Evm.RecoverAgrees`) is the one equation between them: for in-range `r` and `s`,
-when Dsig's `ecrecover` gives `Q`, Jaune's `recover` gives `keyAddress Q`. It is a statement about
-the two curve implementations only (no transaction, no circuit), proved in the Mathlib project
-`dsig-v2/lean-real` (`DsigReal.Secp256k1Recover.recoverAgrees`); this project takes it as the
-hypothesis `hA`, and `DsigReal.EvmSigners` states each theorem here without it. The `#guard` below
-checks it on transaction 24 of mainnet block 26651203.
+two recovery functions are different programs for one group operation; `recoverAgrees`
+(`Dreggference.Evm.RecoverCore`) is the one equation between them: for in-range `r` and `s`,
+when Dsig's `ecrecover` gives `Q`, Jaune's `recover` gives `keyAddress Q`. The `#guard` below
+evaluates both on transaction 24 of mainnet block 26651203.
 
 * `recoverSender_typed`: for a typed transaction (EIP-2930, 1559, 4844, 7702), from the
   signing hash, `r`, `s`, `v` in range, low `s`, Dsig's `ecrecover` giving `Q` and `keyAddress Q`
@@ -68,7 +65,7 @@ theorem ranges_ok {r s : U256} (hr0 : 0 < r.toNat) (hrn : r.toNat < secp256k1.cu
   · rw [U256.lt_iff_toNat_lt_toNat, half_toNat] at h; omega
 
 /-- **The sender of a typed transaction, from Dsig's recovery.** -/
-theorem recoverSender_typed (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+theorem recoverSender_typed {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
     {Q : Nat × Nat} {snd : Address}
     (htype : ∀ gp to, tx.type ≠ .legacy gp to)
     (hh : tx.signingHash = some h)
@@ -81,7 +78,7 @@ theorem recoverSender_typed (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.
   obtain ⟨hr, hs⟩ := ranges_ok hr0 hrn hs0 hslow
   have hrec : secp256k1.recover h (Nat.toBool tx.v) tx.r.toU256 tx.s.toU256 = some snd := by
     have hhalf : secp256k1.curveOrder / 2 < secp256k1.curveOrder := by decide
-    rw [hA h _ _ (Nat.toBool tx.v) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hv]; exact hsig), haddr]
+    rw [recoverAgrees h _ _ (Nat.toBool tx.v) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hv]; exact hsig), haddr]
   unfold recoverSender
   simp only [bind, Except.bind, hr, hs, ite_false, hh, Option.toExcept, pure, Except.pure]
   cases ht : tx.type with
@@ -91,7 +88,7 @@ theorem recoverSender_typed (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.
 
 /-- **The sender of an EIP-155 legacy transaction, from Dsig's recovery**, for `v = 35 + 2
 chainId + y`. -/
-theorem recoverSender_eip155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+theorem recoverSender_eip155 {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
     {Q : Nat × Nat} {snd : Address} {gp : Nat} {to : Option Address} {y : Nat}
     (htype : tx.type = .legacy gp to)
     (hh : tx.signingHash = some h)
@@ -104,7 +101,7 @@ theorem recoverSender_eip155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune
   obtain ⟨hr, hs⟩ := ranges_ok hr0 hrn hs0 hslow
   have hrec : secp256k1.recover h (Nat.toBool y) tx.r.toU256 tx.s.toU256 = some snd := by
     have hhalf : secp256k1.curveOrder / 2 < secp256k1.curveOrder := by decide
-    rw [hA h _ _ (Nat.toBool y) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hy]; exact hsig), haddr]
+    rw [recoverAgrees h _ _ (Nat.toBool y) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hy]; exact hsig), haddr]
   unfold recoverSender
   simp only [bind, Except.bind, hr, hs, ite_false, hh, Option.toExcept, pure, Except.pure, htype]
   have h27 : ¬ (tx.v = 27 ∨ tx.v = 28) := by omega
@@ -114,7 +111,7 @@ theorem recoverSender_eip155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune
   rw [show tx.v - 35 - chainId.toNat * 2 = y by omega, hrec]
 
 /-- **The sender of a legacy transaction signed before EIP-155**, for `v = 27 + y`. -/
-theorem recoverSender_pre155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+theorem recoverSender_pre155 {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
     {Q : Nat × Nat} {snd : Address} {gp : Nat} {to : Option Address} {y : Nat}
     (htype : tx.type = .legacy gp to)
     (hh : tx.signingHash = some h)
@@ -127,7 +124,7 @@ theorem recoverSender_pre155 (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune
   obtain ⟨hr, hs⟩ := ranges_ok hr0 hrn hs0 hslow
   have hrec : secp256k1.recover h (Nat.toBool y) tx.r.toU256 tx.s.toU256 = some snd := by
     have hhalf : secp256k1.curveOrder / 2 < secp256k1.curveOrder := by decide
-    rw [hA h _ _ (Nat.toBool y) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hy]; exact hsig), haddr]
+    rw [recoverAgrees h _ _ (Nat.toBool y) Q hr0 hrn hs0 (by omega) (by rw [toBool_toNat _ hy]; exact hsig), haddr]
   unfold recoverSender
   simp only [bind, Except.bind, hr, hs, ite_false, hh, Option.toExcept, pure, Except.pure, htype]
   have h27 : tx.v = 27 ∨ tx.v = 28 := by omega
@@ -145,7 +142,7 @@ inductive Parity (chainId : UInt64) (tx : Jaune.Transaction) (y : Nat) : Prop
 /-- **The sender of a transaction of any kind, from Dsig's recovery**: the signing hash, `r` and
 `s` in range with `s` low, the parity `y` a bit that the transaction's `v` gives by its kind
 (`Parity`), Dsig's `ecrecover` at `y` giving `Q`, and `Q`'s address `snd`. -/
-theorem recoverSender_parity (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
+theorem recoverSender_parity {chainId : UInt64} {tx : Jaune.Transaction} {h : U256}
     {Q : Nat × Nat} {snd : Address} {y : Nat}
     (hh : tx.signingHash = some h)
     (hr0 : 0 < tx.r.toU256.toNat) (hrn : tx.r.toU256.toNat < secp256k1.curveOrder)
@@ -155,9 +152,9 @@ theorem recoverSender_parity (hA : RecoverAgrees) {chainId : UInt64} {tx : Jaune
     (haddr : keyAddress Q = some snd) :
     recoverSender chainId tx = .ok snd := by
   cases hp with
-  | typed htype hv => subst hv; exact recoverSender_typed hA htype hh hr0 hrn hs0 hslow hy hsig haddr
-  | eip155 htype hv => exact recoverSender_eip155 hA htype hh hr0 hrn hs0 hslow hy hv hsig haddr
-  | pre155 htype hv => exact recoverSender_pre155 hA htype hh hr0 hrn hs0 hslow hy hv hsig haddr
+  | typed htype hv => subst hv; exact recoverSender_typed htype hh hr0 hrn hs0 hslow hy hsig haddr
+  | eip155 htype hv => exact recoverSender_eip155 htype hh hr0 hrn hs0 hslow hy hv hsig haddr
+  | pre155 htype hv => exact recoverSender_pre155 htype hh hr0 hrn hs0 hslow hy hv hsig haddr
 
 #assert_std_axioms recoverSender_typed recoverSender_eip155 recoverSender_pre155 recoverSender_parity
 
@@ -229,15 +226,14 @@ its key is `snd`, then `recoverSender chainId tx = .ok snd`.
 
 Who discharges the hypotheses: `hG` is the sidecar lane's group-law step
 (`Secp256k1.GroupLaw`, proved as `DsigReal.Secp256k1Group.groupLaw` in the Mathlib project
-`dsig-v2/lean-real`, which this project does not import); `hA` the curve agreement (`RecoverAgrees`,
-proved as `DsigReal.Secp256k1Recover.recoverAgrees`; `DsigReal.EvmSigners.recoverSender_sidecar'`
-is this theorem without `hG` and `hA`); `hc` the sidecar proof's
+`dsig-v2/lean-real`, which this project does not import; `DsigReal.EvmSigners.recoverSender_sidecar'`
+is this theorem without `hG`); `hc` the sidecar proof's
 verification; `he` the signing-hash circuit (Keccak-256 of the transaction's signing payload,
 linked to the sidecar's digest words); `hr`, `hs`, `hv` the transaction's signature words,
 published as the sidecar's public bits; `hslow` a comparison of `s` with `n / 2` on the
 transaction's words; `haddr` the sender circuit (Keccak-256 of the linked key words, its low 20
 bytes the sender word). -/
-theorem recoverSender_sidecar (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : RecoverAgrees)
+theorem recoverSender_sidecar (hG : Dsig.Curves.Secp256k1.GroupLaw)
     {input : Nat → Dsig.Curves.Secp256k1.K} (hc : circuit.Holds input)
     {chainId : UInt64} {tx : Jaune.Transaction} {h : U256} {snd : Address}
     (htype : ∀ gp to, tx.type ≠ .legacy gp to)
@@ -250,7 +246,7 @@ theorem recoverSender_sidecar (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : Recove
   have hrec := (secp256k1Sidecar_ecrecover hG hc).1
   rw [he, hr, hs, hv] at hrec
   obtain ⟨hr1, hrn, hs1, hsn, hv2⟩ := ecrecover_ranges hrec
-  exact recoverSender_typed hA htype hh (by omega) (by rw [order_eq]; exact hrn) (by omega) hslow hv2 hrec haddr
+  exact recoverSender_typed htype hh (by omega) (by rw [order_eq]; exact hrn) (by omega) hslow hv2 hrec haddr
 
 #assert_std_axioms ecrecover_ranges recoverSender_sidecar
 

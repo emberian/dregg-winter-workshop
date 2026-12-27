@@ -118,7 +118,6 @@ premise never established	Dreggference.Evm.TxCreate.DepOk	run: the code deposit'
 premise never established	Dreggference.Evm.TxCycle.Named	run: the operations named by the entries' published words, in order
 premise never established	Dreggference.Evm.TxPlainCircuit.InsStep	run: an insert piece's opened paths and roots
 premise never established	Dreggference.Evm.TxPlainCircuit.Step	run: an account piece's opened paths and roots
-premise never established	Dreggference.Evm.TxSig.RecoverAgrees	to prove: proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	run: a check on published ending words
 premise never established	Dreggference.Evm.Weth9Block.AcctAt	run: the account update piece's opened path
 premise never established	Dreggference.Evm.Weth9Block.StepsRun	run
