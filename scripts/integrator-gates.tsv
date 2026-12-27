@@ -1185,6 +1185,9 @@ two-gear	solana-squared-node	test:multi_node_e2e	-	producers::five_producers_loc
 two-gear	solana-squared-node	lib	-	fast_candidate_needs_its_schedule_body_and_lock	light	-	-
 two-gear	solana-squared-node	test:samasika_consensus	-	fast_clock:: two_gear::	heavy	GATE_GB=30 DSIG_THREADS=2	--nocapture --test-threads=1
 scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1
+ssq-matrix	solana-squared-node	test:chaos_netsim	-	storm::sweep	heavy	CHAOS_SEEDS=0..32 CHAOS_THREADS=3 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=0..16 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+ssq-matrix	solana-squared-node	test:samasika_consensus	-	storm::sweep	heavy	CHAOS_SEEDS=16..32 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=36	--ignored --exact --nocapture --test-threads=1
 scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
 flow-share-proof	panzk-zkvm	lib	-	flow_share_proof::tests accountable_liveness::tests	light	-	-
 round-layer	panzk-zkvm	lib	-	solana_squared::round_layer::tests	light	-	-
