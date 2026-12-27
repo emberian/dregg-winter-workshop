@@ -271,7 +271,9 @@ fn the_faucet_signs_a_payment_once_a_batch() {
     s.lose(|_| true);
     s.apart.insert(signer);
     s.until("a batch of another", 900_000, |s| locked(s.producer(1)).len() as u64 > seq);
-    assert_eq!(faucet_paid(s.producer(1), seq), [one.clone()]);
+    // Both are signed for the first place, so the batch has one of them: which, is for whoever made it. The other is signed again for the next.
+    let paid = faucet_paid(s.producer(1), seq);
+    assert!(paid == [one.clone()] || paid == [two.clone()], "{} payments in one batch", paid.len());
     s.apart.clear();
     s.told(first).unwrap();
     s.told(second).unwrap();
