@@ -1,0 +1,22 @@
+One invocation in the check desk's hbox Rust view, ticket 190833-3767706.
+Rust base c9300c8dd plus the example and twelve exported inputs.
+The Lean inputs used the chunked emitter and assignment sharing of 43120a1723.
+DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo run --locked --profile measure -p dsig-slab --example wfs_single_rank -- wfs-cases
+Everyday80, Offchain, deterministic benchmark coins for the published synthetic programs.
+Fixed order as in slab.csv, one sample per case. The first case includes cold initialization.
+Times exclude file I/O, circuit decoding, witness preflight, proof encoding and proof decoding.
+The bytes column measures the whole serialized proof. Verification uses the decoded proof.
+
+SHA-256 of the Lean exports
+baf341c47c61fc0dd7e0c13ed84c33cf9a87bf2ce8dbf00aae8d563f680813fe  mixed-1024.pub
+c0aa061759b931b9a09f0df9ce6dd4fce37c11a110295ae27d9fcc42ad450fbb  mixed-1024.slbc
+9f2339567bd6b07ca3e627987bd6901a3b209a44eeed6fa9be712d884a1f6241  mixed-1024.wit
+92ec4e397c53a0dcd35ab802ca014e6f9237235372cf7c3d635cef22415d1402  mixed-4096.pub
+08f48205439e617248f03f756565876957d086fcb67d8c3b1d76b6ee41d282a9  mixed-4096.slbc
+4f97cd6c0a21bde763224a006b223ac5e6132e7708d464048a1c4000a1ff620a  mixed-4096.wit
+441c8006848b0f2bc5257d6aa7de3f30d69447e5b2e54e9b17897840f98d0142  singleSccChain-1024.pub
+954a7c47f5ccdb1dbc8e5e3ea4bc61671115544973c9fbaa08d46f5514d45eb6  singleSccChain-1024.slbc
+17722ce844e6bc93a92cc818c800a8d898387776eef553fe8f7c721f53212eaa  singleSccChain-1024.wit
+0c4eb0a8a38854945b80df8a5fb83bd098406fad9a5622a31798e6faeee357af  singleSccChain-4096.pub
+de0120d07cbf133d92aeab7426b7345fa44408652360a90f1d2b12462ec760f6  singleSccChain-4096.slbc
+754176ff06f7ab1ec40e289a8b0b69307cae8db39a272d036bc0015e519c8e3c  singleSccChain-4096.wit
