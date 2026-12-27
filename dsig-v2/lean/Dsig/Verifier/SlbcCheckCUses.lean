@@ -1,6 +1,7 @@
 import Dsig.Verifier.SlbcLength
 import Dsig.Compiler.SlabKeyCodec
 import Dsig.Compiler.ArxEncode
+import Dsig.Curves.Circuits
 import Dsig.Category.BlindedPortSlabEmit
 import Dsig.Spine.SheetpanReceiptSlabEmit
 
@@ -99,6 +100,12 @@ theorem product_fits {a b z : List Nat} {n : Nat} (hn : n < 2 ^ 32)
   exact ⟨by decide, by decide, ⟨weight, runFits_of_width hn ha (show 64 * a.length ≤ 319 by omega),
     runFits_of_width hn hb (show 64 * b.length ≤ 319 by omega)⟩, coeff, runFits_of_width hn hc hz⟩
 
+private theorem product_sat_iff {a b z : List Nat} {w : Nat → BitVec 64}
+    (hab : 64 * a.length + 64 * b.length ≤ 319) (hz : 64 * z.length ≤ 319) :
+    (SumRow.product a b z).Sat 320 w ↔ wordsVal w a * wordsVal w b = wordsVal w z := by
+  refine ⟨SumRow.product_sound hab hz, fun h => ?_⟩
+  simp [SumRow.Sat, SumRow.product, BitRun.val_whole, h]
+
 /-- Append an exact whole-word product to a loaded base. On the emitted v4
 bytes, acceptance decides the base and the ordinary integer multiplication. -/
 theorem check_product_iff {bs : ByteArray} {c : SlabCircuit} (dec : decodeSlabCircuitSlbc bs = some c)
@@ -116,9 +123,74 @@ theorem check_product_iff {bs : ByteArray} {c : SlabCircuit} (dec : decodeSlabCi
   rw [check_encode_iff_sat4 c [SumRow.product a b z] pub w fit ht
       (by simpa only [List.forall_mem_singleton] using hf) (show 1 < 2 ^ 32 by decide) hlen hp,
     List.forall_mem_singleton]
-  refine and_congr_right fun _ => ⟨
-    SumRow.product_sound (bits := 320) (a := a) (b := b) (c := z) (w := w) hab hz, fun h => ?_⟩
-  simp [SumRow.Sat, SumRow.product, BitRun.val_whole, h]
+  exact and_congr_right fun _ => product_sat_iff hab hz
+
+open Dsig.Curves.Circuits
+
+/-- The row at index i in the wide multiplier circuit emitted by CurvesEmit. -/
+private def wideRow (n i : Nat) : SumRow :=
+  let p := 4 * n + 4 * i
+  SumRow.product [4 * i, 4 * i + 1] [4 * i + 2, 4 * i + 3] [p, p + 1, p + 2, p + 3]
+
+private theorem benchWide_layout (n : Nat) :
+    benchWide n = { slab := { numWords := 8 * n, pubIoWords := [], andRows := [] },
+                    sums := (List.range n).map (wideRow n) } := by
+  unfold benchWide benchWidePiece
+  generalize List.range n = is
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+    exact congrArg (fun c : CurveCircuit => { c with sums := wideRow n i :: c.sums }) ih
+
+private theorem wholeRun_wf {xs : List Nat} {n : Nat} (hne : 0 < xs.length)
+    (hi : ∀ j ∈ xs, j < n) : (BitRun.mk xs (64 * xs.length)).WF n :=
+  ⟨Nat.mul_pos (by decide) hne, Nat.le_refl _, Nat.lt_add_of_pos_right (by decide), hi⟩
+
+set_option exponentiation.threshold 512 in
+/-- The operand pairs lie in the first 4n words. The four output words
+of each row lie in the second 4n, including the final word of the last row. -/
+private theorem wideRow_wf {n i : Nat} (hi : i < n) : (wideRow n i).WF 320 (8 * n) := by
+  simp only [wideRow, SumRow.product, SumRow.WF, List.forall_mem_singleton]
+  have weight : 1 < 2 ^ 320 := Nat.one_lt_two_pow (by decide)
+  refine ⟨⟨weight, wholeRun_wf (by simp) ?_, wholeRun_wf (by simp) ?_⟩,
+    weight, wholeRun_wf (by simp) ?_⟩ <;> simp <;> omega
+
+/-- The compiled check on the emitted wide circuit decides every 128-by-128
+product over the naturals. The u32 word count also bounds the encoded length. -/
+theorem benchWide_check_iff (n : Nat) (hn : 8 * n < 2 ^ 32) (w : Nat → BitVec 64) :
+    let bytes := toL (encodeCurveCircuit (benchWide n))
+    check (M ⟨bytes, w, []⟩) (UInt64.ofNat bytes.length) 0 = true ↔
+      ∀ i, i < n →
+        let p := 4 * n + 4 * i
+        wordsVal w [4 * i, 4 * i + 1] * wordsVal w [4 * i + 2, 4 * i + 3] =
+          wordsVal w [p, p + 1, p + 2, p + 3] := by
+  let c : SlabCircuit := { numWords := 8 * n, pubIoWords := [], andRows := [] }
+  let rows := (List.range n).map (wideRow n)
+  have fit : c.FitsU32 := by simp [c, SlabCircuit.FitsU32, hn]
+  have count : rows.length = n := by simp [rows]
+  have width : 256 ≤ 319 := by decide
+  have fits : ∀ r ∈ rows, SumFits r := by
+    simp only [rows, List.forall_mem_map, List.mem_range]
+    intro i hi
+    exact product_fits hn (wideRow_wf hi) width width
+  have len : (toL (encodeSlbc4 c rows)).length < 2 ^ 64 - 1 := by
+    have bound : (rows.map sumRowSize).sum ≤ 144 * rows.length := by
+      apply sum_map_le
+      simp only [rows, List.forall_mem_map]
+      intro i _
+      exact Nat.le_refl 144
+    rw [toL_encodeSlbc4, specBytes4_length, slbcSize4, show bodySize c = 0 by rfl]
+    simp only [show c.blocks.isEmpty = true by rfl, ↓reduceIte]
+    split <;> omega
+  have sat : c.Sat [] w := by
+    simp [c, SlabCircuit.Sat, SlabCircuit.allAndRows, SlabCircuit.allShoutReads]
+  rw [benchWide_layout]
+  refine (check_encode_iff_sat4 c rows [] w fit (no_tables _ rfl) fits (by omega) len (by decide)).trans ?_
+  simp only [sat, true_and, rows, List.forall_mem_map, List.mem_range]
+  unfold wideRow
+  exact forall_congr' fun _ => forall_congr' fun _ => product_sat_iff width width
+
+#assert_std_axioms wholeRun_wf wideRow_wf benchWide_check_iff
 
 end product
 
