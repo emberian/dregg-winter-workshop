@@ -144,6 +144,12 @@ mod tests {
                 I.publish_emission(self.root, new, loop, 1)
             self.assertEqual(json.loads(marker.read_bytes())["commit"], head)
             self.assertEqual((I.ARTS / "reader/value").read_text(), "first")
+            self.write("reader/value", "wrong!")
+            with self.assertRaisesRegex(RuntimeError, "staged emission SHA-256 mismatch"):
+                I.publish_emission(self.root, new, loop, 1)
+            self.assertEqual(json.loads(marker.read_bytes())["commit"], head)
+            self.assertEqual((I.ARTS / "reader/value").read_text(), "first")
+            self.write("reader/value", "second")
             I.publish_emission(self.root, new, loop, 1)
             self.assertEqual(verify(), 0)
             self.write("reader/value", "damage")
@@ -215,6 +221,7 @@ mod tests {
         self.write("reader/gen/foreign", "unowned")
         self.call("x/job")
         (self.root / "data/old").unlink()
+        self.call("--batch", "--defer", "x/job")
         self.call("x/job")
         self.assertFalse((self.root / "reader/gen/old").exists())
         self.assertEqual((self.root / "reader/gen/foreign").read_text(), "unowned")
@@ -231,12 +238,14 @@ mod tests {
         loop.mkdir(parents=True)
         (root / "src").symlink_to(self.root, target_is_directory=True)
         state = dict(emitted=None, emit={})
+        state["emit"]["x/slow"] = {"since": "old", "commit": "old", "log": "old"}
         seen = []
         def step(who, label, cmd, lg, mem, limit, cwd, env, *args, **kw):
             lg.parent.mkdir(exist_ok=True, parents=True)
             if label == "later":
                 first = json.loads((loop / "emitted.json").read_bytes())
                 self.assertEqual(first["deferred"], ["x/slow"])
+                self.assertEqual(state["emit"]["x/slow"]["since"], "old")
                 self.assertNotIn("verified", first)
                 self.assertEqual((I.ARTS / "reader/value").read_text(), "fresh")
             seen.append(label)
@@ -286,6 +295,28 @@ mod tests {
             self.assertEqual((I.ARTS / good).read_text(), "current")
             self.assertFalse((I.ARTS / stale).exists())
             self.assertFalse((I.ARTS / absent).exists())
+
+    def test_publication_removal_advances_generation(self):
+        import integrator as I
+        from unittest.mock import patch
+        self.write("scripts/artifacts.tsv", "x/job\tcmd\t.\tcp -r data/.\t@OUT@/reader/gen/\treader/gen/\t1\t-\n")
+        self.write("data/stays", "same")
+        old = self.write("data/goes", "gone")
+        root = self.root / "pub"
+        loop = root / "loop"
+        loop.mkdir(parents=True)
+        state = dict(emitted=None, emit={})
+        with patch.multiple(I, ROOT=root, LOOP=loop, ARTS=root / "artifacts", S=state), patch.object(I, "gate_lean_exes", return_value=[]):
+            self.call("x/job")
+            I.publish_emission(self.root, "one", loop, 1)
+            first = state["emitted"]["rev"]
+            I.publish_emission(self.root, "two", loop, 1)
+            self.assertEqual(first, state["emitted"]["rev"])
+            old.unlink()
+            self.call("x/job")
+            I.publish_emission(self.root, "three", loop, 1)
+            self.assertNotEqual(first, state["emitted"]["rev"])
+            self.assertFalse((I.ARTS / "reader/gen/goes").exists())
 
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")

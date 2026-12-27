@@ -615,19 +615,28 @@ LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-was
               "hfhss/wire-wasm", "dragons/studio-wasm"}
 
 
+def emission_record(raw):
+    data, checksum = json.loads(raw)
+    if hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != checksum:
+        raise RuntimeError("damaged emission record")
+    return data
+
+
 def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
     """Stage one complete copy before swapping it under the relay lock.
     Only a complete emission gets a verified marker. The batch can also use a
     partial pass with named exceptions borrowed from the preceding publication."""
     receipt = "target/emit-all/inputs.json"
     raw = (src / receipt).read_bytes()
-    manifest, _ = json.loads(raw)
+    manifest = emission_record(raw)
     if manifest["manifest"] != hashlib.sha256((src / "scripts/artifacts.tsv").read_bytes()).hexdigest():
         raise RuntimeError("the emitter inventory belongs to a different manifest")
     failed = failed or {}
     omitted = set(failed) | set(deferred)
     jobs = art_jobs(src)
-    paths = {p for j in jobs if j["name"] not in omitted for p in manifest["jobs"][j["name"]]["files"]}
+    inventory = {p: h for j in jobs if j["name"] not in omitted
+                 for p, h in manifest["jobs"][j["name"]]["files"].items()}
+    paths = set(inventory)
     carry = set()
     for j in jobs:
         if j["name"] in omitted:
@@ -641,7 +650,8 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
     paths.add(receipt)
     outputs = "".join(f"{p}\n" for p in sorted(paths))
     listing = "".join(f"{p}\n" for p in sorted(paths | carry))
-    (directory / "outputs").write_text(listing)
+    if directory != LOOP:
+        (directory / "outputs").write_text(listing)
     ARTS.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="publish-") as tmp:
         prepared = Path(tmp) / "next"
@@ -653,10 +663,23 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
         for path in carry:
             (prepared / path).parent.mkdir(parents=True, exist_ok=True)
             os.link(ARTS / path, prepared / path)
+        # Verify the staged bytes before taking away the last publication.
+        # A workspace file can change between emission and the rsync.
+        if (prepared / receipt).read_bytes() != raw:
+            raise RuntimeError("emitter inventory changed while publishing")
+        for path, expected in inventory.items():
+            p = prepared / path
+            if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(prepared):
+                raise RuntimeError(f"invalid staged emission path {path}")
+            with p.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                    raise RuntimeError(f"staged emission SHA-256 mismatch for {path}")
         old = S["emitted"] or {}
+        prior = LOOP / "outputs"
+        changed = wrote or not prior.exists() or prior.read_text() != listing
         stamp = time.time()
         marker = {"commit": commit, "at": stamp, "secs": secs,
-                  "rev": stamp if wrote or not old.get("rev") else old["rev"]}
+                  "rev": stamp if changed or not old.get("rev") else old["rev"]}
         if omitted:
             marker.update(failed=sorted(failed), deferred=sorted(deferred), carried=len(carry))
         else:
@@ -751,12 +774,15 @@ def emit(commit):
         secs += s
         if rc not in (0, 1) or not report.is_file():
             raise RuntimeError(f"emission interrupted at {commit[:9]} ({lg})")
-        part, _ = json.loads(report.read_bytes())
+        part = emission_record(report.read_bytes())
         if (part["sha"] != hashlib.sha256((src / "target/emit-all/inputs.json").read_bytes()).hexdigest()
                 or bool(rc) != bool(part["failed"])
                 or not (names if label == "emit" else deferred) <= set(part["completed"] + part["failed"] + part["deferred"])):
             raise RuntimeError(f"incomplete emission report at {commit[:9]} ({lg})")
         deferred = set(part["deferred"])
+        # Deferral is not a successful retry. Keep the original failure
+        # through a restart or another failure in the later pass.
+        failed.update({n: S["emit"][n] for n in deferred if n in S["emit"]})
         for n in part["completed"]:
             failed.pop(n, None)
         for n in part["failed"]:

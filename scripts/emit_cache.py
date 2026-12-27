@@ -701,7 +701,10 @@ def emit(opts, stage):
                 hits += verdict == "hit"
                 ran += verdict == "ok"
     if not (opts.no_build or opts.check):
-        previous = {k: v for k, v in old.get("jobs", {}).items() if k not in failed | deferred}
+        # Keep ownership for the next directory reconciliation. A failed
+        # or deferred producer has no usable key in this generation.
+        previous = {k: (v | {"key": None} if k in failed | deferred else v)
+                    for k, v in old.get("jobs", {}).items()}
         write_record(RECEIPT, dict(manifest=sha(os.environ["EMIT_MANIFEST"]),
                                    jobs=previous | entries, lake=old.get("lake", {}) | records))
         if opts.batch:
