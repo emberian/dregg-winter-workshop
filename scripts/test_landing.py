@@ -83,7 +83,7 @@ class Together(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'LB_', 'SWARM_'))} | {
             'HOME': str(self.at), 'FIXTURE': str(self.at), 'PATH': f'{self.at / "bin"}:{os.environ["PATH"]}',
             'PYTHONPATH': str(Path(__file__).parent), 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
-            'LB_STICKY': '1'}
+            'LB_STICKY': '1', 'CHANGE_TESTS': '1'}
         self.bus()
         self.repo.mkdir()
         self.git('init', '-q', '-b', 'main')
