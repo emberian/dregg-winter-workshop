@@ -113,3 +113,15 @@ ready after 160 seconds. The old snapshot was removed three seconds later, only
 the new analyzer and its two proc-macro helpers remained, and the slice recorded
 zero OOM kills. On an abnormal shutdown the supervisor fails the service so
 systemd drains its control group before restarting and reclaiming old snapshots.
+
+## The compile look of a landing
+
+`scripts/check.py change land` asks a pool box for a real `cargo check` of the workspace's libraries and
+programs before it pushes Rust (`scripts/rust_compile_look.sh`). It sends the script and the candidate's
+diff, so nothing is installed. Two built trees a box follow main in `/srv/ws/dww/compile-look`, and an
+answer costs what the change makes the compiler do again. On burst-3 and burst-7 a change of nine files
+took 15 and 27 seconds. The commit of 16:29 that stopped `panzk-ledger` gave three of its errors.
+
+* Red names errors that the parent does not have. `CHANGE_LOOK=0` pushes nevertheless.
+* No answer within 75 seconds, no free tree and no box are no red. The landing goes on.
+* Tests, Wasm crates and programs outside the workspace are left to the watch on main and the integrator.

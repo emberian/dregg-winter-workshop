@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import registries
 import secrets
@@ -936,6 +937,38 @@ def quick_look(rev, changed, logs):
     return proc.returncode == 1 and proc.stdout.rstrip().endswith('\nlook: this cannot compile')
 
 
+def compile_look(rev, parent, changed, logs):
+    """Errors of cargo check over the workspace that the candidate has and its parent has not, from a built tree of main on a pool box; '' when there
+    are none or nobody answered within its time. It sees new files, moves and borrow errors, which the quick look does not: f940a56156 stopped
+    panzk-ledger on main for 35 minutes. CHANGE_LOOK=0 leaves it out."""
+    if os.environ.get('CHANGE_LOOK') == '0' or not any(f.endswith('.rs') or Path(f).name in ('Cargo.toml', 'Cargo.lock') for f in changed):
+        return ''
+    script = Path(__file__).with_name('rust_compile_look.sh').read_bytes()
+    diff = git('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', parent, rev)
+    remote = f't=$(mktemp) && head -c {len(script)} > "$t" && bash "$t" {parent}; rm -f "$t"'
+    start, said, verdict, report = time.monotonic(), [], 'none', ''
+    try:
+        pool = json.loads((Path.home() / 'swarm/lb.json').read_text())
+        hosts = [h for h in pool['boxes'] if h not in pool.get('closed', [])]
+    except (OSError, ValueError, KeyError) as e:
+        hosts, said = [], [f'no list of boxes: {e}']
+    for host in random.sample(hosts, len(hosts)):
+        if verdict != 'none' or time.monotonic() - start > 25:      # another box only where one had no place
+            break
+        try:
+            p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6', host, remote], input=script + diff, capture_output=True, timeout=110)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            said.append(f'{host}: {type(e).__name__}')
+            continue
+        report = p.stdout.decode(errors='replace')
+        said.append(f'{host}: ' + (report or p.stderr.decode(errors='replace')))
+        if end := re.search(r'^END (red|green)\b', report, re.M):
+            verdict = end[1]
+    (logs / 'compile-look.log').write_text('\n'.join(said) + '\n')
+    say(f'compile look: {verdict} ({time.monotonic() - start:.0f}s) {logs / "compile-look.log"}')
+    return '\n'.join(l[4:] for l in report.splitlines() if l.startswith('NEW ')) if verdict == 'red' else ''
+
+
 class Round:
     """The checks of one landing over the candidates it makes. Once one is green,
     the next is asked only what differs between the two."""
@@ -1083,6 +1116,10 @@ def execute(args):
             # ember, 2026-12-27 16:10, with forty landings standing behind tests on the build boxes: "we need to get this shit fucking MERGED AND UP".
             # A landing pushes after the quick look; the integrator tests main and names what broke. CHANGE_TESTS=1 asks for the tests first, as before.
             fast = args.land and os.environ.get('CHANGE_TESTS') != '1'
+            # Once, over the first candidate: a main that moved meanwhile gets no second look.
+            if fast and not attempt and (found := compile_look(rev, parent, changed, logs)):
+                say(found)
+                return 1, 'this does not compile over main, which does without it (CHANGE_LOOK=0 pushes nevertheless)'
             if not fast and args.together and args.land and not attempt and any(j.engine == 'desk' or j.args[0] == 'cargo' for j in jobs):
                 import landing
                 held = {str(disk): read(disk) for disk in sources.values()}

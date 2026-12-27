@@ -1025,5 +1025,27 @@ class Candidate(unittest.TestCase):
         self.assertTrue(any('dreggference/web/a.css' in n for n in notes), notes)
 
 
+class CompileLook(unittest.TestCase):
+    def ask(self, *replies, changed=('a.rs',), env=None):
+        out = [subprocess.CompletedProcess([], 0, r.encode(), b'') for r in replies]
+        with tempfile.TemporaryDirectory() as d, patch.object(c, 'git', return_value=b'diff'), patch.object(c, 'say'), \
+                patch.object(c.Path, 'home', return_value=Path(d)), patch.dict(os.environ, env or {}), \
+                patch.object(c.subprocess, 'run', side_effect=out) as run:
+            (Path(d) / 'swarm').mkdir()
+            (Path(d) / 'swarm/lb.json').write_text('{"boxes": ["a", "b", "shut"], "closed": ["shut"]}')
+            return c.compile_look('rev', 'parent', changed, Path(d)), run.call_count
+
+    def test_only_a_whole_red_stops_a_landing(self):
+        error = 'NEW x/src/lib.rs:3:1: error[E0425]: cannot find type'
+        self.assertEqual(self.ask(error + '\nEND red 20 s\n'), (error[4:], 1))
+        self.assertEqual(self.ask('END green 20 s\n'), ('', 1))
+        self.assertEqual(self.ask('END none busy\n', error + '\nEND red 20 s\n'), (error[4:], 2))
+        self.assertEqual(self.ask('END none busy\n', error), ('', 2))
+
+    def test_it_is_asked_of_rust_alone_and_can_be_left_out(self):
+        self.assertEqual(self.ask(changed=('a.md', 'b.lean')), ('', 0))
+        self.assertEqual(self.ask(env={'CHANGE_LOOK': '0'}), ('', 0))
+
+
 if __name__ == '__main__':
     unittest.main()
