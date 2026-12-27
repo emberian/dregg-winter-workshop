@@ -26,7 +26,6 @@ use crate::intent::{KeyDesc, Pins, pinned};
 use crate::json::{Bytes, Hex, Num};
 use crate::light;
 use crate::solana::{BUDGET, SYSTEM, base58};
-use dsig_solana_wire::claim_run::BRIDGE;
 
 type Address = [u8; 32];
 

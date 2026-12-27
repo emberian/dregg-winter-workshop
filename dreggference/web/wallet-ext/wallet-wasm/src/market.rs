@@ -15,7 +15,7 @@ use panzk_unimodular_clearing::unimodular::{
 
 use crate::engine::step::{self, PLAIN, Root, chain, short, wide};
 use crate::engine::{Digest, NATIVE, solana_key};
-use crate::intent::{Effect, KeyDesc, Level, Pins, effect, info, of_asset, pinned, warn};
+use crate::intent::{Effect, KeyDesc, Level, Pins, effect, info, pinned, warn};
 use crate::json::{Hex, Int, Num};
 use crate::keys::Account;
 use crate::notes::NoteKeys;
