@@ -37,6 +37,11 @@ export async function buildExtension(out = here + "dist", wasm, passkey = here +
     for (const f of FILES) await copyFile(here + f, dir + "/" + f);
     await copyFile(here + manifest, dir + "/manifest.json");
     await copyFile(passkey, dir + "/panzk_passkey.wasm");
+    for (const ext of ["slbc", "slrn"]) {
+      const file = "guest.words." + ext;
+      await copyFile(resolve(here, "../../../panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move", file),
+        resolve(dir, "move.words." + ext));
+    }
     for (const module of ["wallet", "prover", "prover.credentials", "names", "art"]) await copyFile(`${wasm}/${module}.wasm`, `${dir}/${module}.wasm`);
     for (const module of ["prover", "prover.credentials", "names", "art"]) {
       const src = `${wasm}/${module}.threads.wasm`;

@@ -4136,7 +4136,7 @@ impl Work {
                     self.mark_recursive();
                     self.book.record_studio(body, pending);
                     self.run_check()?;
-                    Ok(json!({ "piece": number.to_string(), "proofMode": "l1_proof" }))
+                    Ok(json!({ "piece": number.to_string() }))
                 } else {
                     let number = self.book.piece(&mut self.state.studio, &env.inst, &raw, env.of.profile)?;
                     Ok(json!({ "piece": number.to_string() }))

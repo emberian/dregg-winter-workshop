@@ -606,3 +606,34 @@ test("postJob subarray isolation in inWorker and offscreen-client preserves adja
     globalThis.clients = prevClients;
   }
 });
+
+test("Studio workers frame the Move witness once and load only the two public files", async () => {
+  const { isMoveJob, frameMove, moduleOf, prover } = await import("../src/prover.ts");
+  const original = globalThis.fetch;
+  const calls = [];
+  const bytes = name => name.endsWith("slbc") ? [2, 3] : [4, 5, 6];
+  const job = new TextEncoder().encode("DRGAJOB1private");
+  const tag = new TextEncoder().encode("DRGAJBW1");
+  try {
+    globalThis.fetch = async (name, options) => {
+      assert.equal(options, undefined);
+      calls.push(name);
+      return new Response(Uint8Array.from(bytes(name)));
+    };
+    assert.ok(isMoveJob(job));
+    const input = await frameMove(job);
+    assert.deepEqual(calls, ["move.words.slbc", "move.words.slrn"]);
+    assert.deepEqual([...input], [...tag, job.length,0,0,0,...job, 2,0,0,0,2,3, 3,0,0,0,4,5,6]);
+    assert.equal(moduleOf(input, { pieces: 1, spends: 2, names: 3 }), 1);
+    assert.equal(isMoveJob(input), false);
+    await assert.rejects(frameMove(input), /not a move job/);
+    assert.equal(calls.length, 2);
+    input.fill(0);
+    const fail = async () => { throw new Error("unexpected module load"); };
+    const run = prover(fail, fail, fail);
+    globalThis.fetch = async () => new Response(null, { status: 404 });
+    await assert.rejects(run(job), /did not load/);
+    assert.ok(job.every(b => b === 0));
+    await run.close();
+  } finally { globalThis.fetch = original; }
+});

@@ -2469,8 +2469,6 @@ export class Ledger {
   mint(studio: Pieces, secret: Secret, shown: boolean, to: string | undefined, told: (p: Proved<{ process: string; proofBytes: number }>) => void): Promise<Entry> {
     return this.#do("Minted a piece", async () => {
       const { node, n } = await this.#pinned(), { process } = await studio.draw(secret);
-      const st = await node.state();
-      this.#requireProofVenue("studio", venueMode(undefined, st.venueProofs, undefined, "studio"));
       if ((await this.pieces(studio, false)).some(p => p.process === process)) throw new Error("This seed with these settings has a piece already. Draw another picture.");
       const made = await studio.mint(secret, shown, to ?? await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!), await studio.at(node, n));
       told(made);
@@ -2488,9 +2486,10 @@ export class Ledger {
 
   /** Hand in a mint or a move until a batch has it, which `there` tells by the pieces. One that was handed in twice, for want of an answer, is refused the second time. */
   async #placed(node: Node, n: Network, studio: Pieces, given: Uint8Array, there: (all: readonly Held[]) => boolean, wordProof?: string): Promise<string | undefined> {
+    if (!wordProof) throw new Error("The Studio proof is missing. Please try again.");
     let seq: number | undefined;
     try {
-      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given), ...(wordProof ? { word_proof_hex: wordProof } : {}) }));
+      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given), word_proof_hex: wordProof }));
       await this.#until(node, n, BigInt(seq));
     } catch (e) { if (!there(await this.pieces(studio, false).catch(() => []))) throw e; }
     if (!there(await this.pieces(studio, false))) throw new Error("The batch went without the piece. Try again.");
@@ -2501,12 +2500,6 @@ export class Ledger {
   handOn(studio: Pieces, p: Held, to: string, whom: string): Promise<Entry> {
     return this.#do(`Gave piece ${p.number} to ${whom}`, async () => {
       const { node, n } = await this.#pinned(), { level } = await studio.at(node, n);
-      const st = await node.state();
-      this.#requireProofVenue(
-        "studioMove",
-        venueMode(undefined, st.venueProofs, undefined, "studioMove")
-          ?? venueMode(undefined, st.venueProofs, undefined, "studio"),
-      );
       const { spend, wordProof } = await this.wallet.approve({ piece: { piece: { number: String(p.number), record: p.record, envelope: p.envelope }, to, level: String(level) } });
       const seq = await this.#placed(node, n, studio, unhex(String(spend)), all => all.some(q => q.number === p.number && q.moves === p.moves + 1), typeof wordProof === "string" ? wordProof : undefined);
       return { ...(seq === undefined ? {} : { seq }), detail: "" };

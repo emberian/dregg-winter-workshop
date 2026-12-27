@@ -212,7 +212,7 @@ function Collection(p: { chain: Chain; session: Session; at: string }) {
   });
   const every = () => all.error ? [] : all.latest ?? [];
   const writable = () => directoryWrite(chain, "studio") && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
-  const canGive = () => (directoryWrite(chain, "studio") || directoryWrite(chain, "studioMove")) && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
+  const canGive = () => directoryWrite(chain, "studioMove") && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const list = createMemo(() => {
     const q = query().trim().toLowerCase();
     return every().filter(x => (which() === "all" || (which() === "shown" ? x.shown : x.mine)) &&

@@ -62,6 +62,12 @@ impl BoundDescriptors {
         let cred_desc = load("credential")?;
         let move_desc = load("move")?;
         let drawings = [load("agate")?, load("bloom")?, load("weave")?];
+        // Decode the deployed guest layouts once, while startup can still
+        // report an incompatible build before advertising either Studio act.
+        super::studio_bound::move_word_guest()?;
+        for kind in 0..3 {
+            super::studio_bound::drawing_guest(kind)?;
+        }
         let studio_keys = StudioKeys([
             drawings[0].digest(), drawings[1].digest(), drawings[2].digest(), move_desc.digest(),
         ]);

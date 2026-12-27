@@ -31,8 +31,8 @@ pub const MAX_STUDIO_WORD_PROOF_BYTES: usize = 2 << 20;
 
 /// The build embeds both Move files. The account pins the verifier descriptor.
 /// The local registration checks their layout against the collection guest.
-pub fn move_word_guest() -> &'static WordGuest<'static> {
-    static GUEST: OnceLock<WordGuest<'static>> = OnceLock::new();
+pub fn move_word_guest() -> Result<&'static WordGuest<'static>, String> {
+    static GUEST: OnceLock<Result<WordGuest<'static>, String>> = OnceLock::new();
     GUEST.get_or_init(|| {
         const KEY: &[u8] = include_bytes!(
             "../../../panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.words.slbc"
@@ -42,15 +42,15 @@ pub fn move_word_guest() -> &'static WordGuest<'static> {
         );
         let src = move_program();
         let pin = WordGuest::registration(src, KEY, ORDER);
-        WordGuest::load(src, KEY, ORDER, &pin).expect("pinned gen_art_move word guest loads")
-    })
+        WordGuest::load(src, KEY, ORDER, &pin)
+    }).as_ref().map_err(Clone::clone)
 }
 
 /// The node embeds the public circuit and order for each drawing. The account
 /// registers each verifier descriptor. The browser checks a separate compiled
 /// digest before using the fetched bytes with a private seed.
 pub fn drawing_guest(kind: u8) -> Result<&'static WordGuest<'static>, String> {
-    static GUESTS: [OnceLock<WordGuest<'static>>; 3] = [const { OnceLock::new() }; 3];
+    static GUESTS: [OnceLock<Result<WordGuest<'static>, String>>; 3] = [const { OnceLock::new() }; 3];
     let source = piece_program(kind).ok_or("unknown Studio drawing program")?;
     macro_rules! guest {
         ($name:literal) => {
@@ -70,11 +70,12 @@ pub fn drawing_guest(kind: u8) -> Result<&'static WordGuest<'static>, String> {
             )
         };
     }
-    Ok(GUESTS[usize::from(kind)].get_or_init(|| {
+    let guest = GUESTS.get(usize::from(kind)).ok_or("unregistered Studio drawing")?;
+    guest.get_or_init(|| {
         let (key, order) = [guest!("agate"), guest!("bloom"), guest!("weave")][usize::from(kind)];
         let pin = WordGuest::registration(source, key, order);
-        WordGuest::load(source, key, order, &pin).expect("registered Studio drawing guest")
-    }))
+        WordGuest::load(source, key, order, &pin)
+    }).as_ref().map_err(Clone::clone)
 }
 
 /// Exact `collection::move_binding` context for a free Studio handover (`tx = [0; 50]`).
@@ -127,7 +128,7 @@ pub fn verify_and_record_handover_streams(
     let context = handover_context(key, studio_account, h)?;
     let public: Vec<u64> = h.before.holder.iter().copied().map(u64::from).collect();
     handover_streams(
-        move_word_guest(),
+        move_word_guest()?,
         &HandoverProof {
             proof,
             context,

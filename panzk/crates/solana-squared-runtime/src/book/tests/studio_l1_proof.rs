@@ -112,7 +112,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
         &[],
     );
     assert!(minted_batch.results[0].is_ok(), "bound studio mint failed: {:?}", minted_batch.results);
-    assert_eq!(minted_batch.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    assert_eq!(minted_batch.results[0].as_ref().unwrap()["piece"], json!("0"));
     assert_eq!(t.state.studio.records.len(), 1);
     let held = t.state.studio.envelopes[0]
         .open(&ben_wallet, &ben_pk, &t.state.studio.records[0])
@@ -128,7 +128,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
         &t.state.studio.key, &studio_acct, &[0; 50], 0, &t.state.studio.records[0],
         &held, &ben_sk, &ana_to, profile, &[9; 32], [10; 32],
     ).unwrap();
-    let word_hp = names::studio_bound::move_word_guest()
+    let word_hp = names::studio_bound::move_word_guest().unwrap()
         .handover(&t.state.studio.key, &studio_acct, &moved, &held, &ben_sk, [37; 32])
         .unwrap();
     let move_given_hex = hex::encode(Given::On(Box::new(moved)).to_bytes());
@@ -151,7 +151,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     assert!(a.results[0].is_err(), "handover without word_proof_hex must be refused");
     assert!(a.results[1].is_err(), "handover with tampered word_proof_hex must be refused");
     assert!(a.results[2].is_ok(), "bound studio handover failed: {:?}", a.results);
-    assert_eq!(a.results[2].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    assert_eq!(a.results[2].as_ref().unwrap()["piece"], json!("0"));
     assert_eq!(t.state.studio.records[0].moves, 1);
     assert!(
         t.state.studio.envelopes[0].open(&ana_wallet, &ana_pk, &t.state.studio.records[0]).is_some(),
@@ -162,6 +162,14 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     assert!(matches!(a.proofs[0], Proof::Proven(_)) && is_taken_in(&a.proofs[0]));
     assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none(), "leaked external claim");
     all_shown(&mut t.member, a.batch.claims(), &a.proofs, None).unwrap();
+
+    // Restoring a snapshot checks the Studio together with the directory account.
+    let encoded = t.state.to_bytes();
+    let restored = DeskState::from_bytes(&t.member, &encoded).unwrap();
+    assert_eq!(restored.studio.state().commitment(), t.state.studio.state().commitment());
+    let mut wrong = t.state.clone();
+    wrong.studio = std::sync::Arc::new(names::studio());
+    assert!(DeskState::from_bytes(&t.member, &wrong.to_bytes()).is_err());
 
     // 7. Negative controls on BOTH Mint & Handover `ProgramCall` (`SSQREG01`):
     for (label, batch) in [("studio_mint_bound", &minted_batch), ("studio_move_bound", &a)] {

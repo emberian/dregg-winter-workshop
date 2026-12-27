@@ -44,7 +44,7 @@ const LEVELS: Record<string, number> = { everyday80: 0, standard128: 1 };
 /** The compact package is part of /studio, never a prefix of /studio/whole.
  * If its framing is unreadable, the batch route supplies the same fields
  * separately. Both paths must open this exact account at the stated height. */
-async function directoryState(core: Core, node: Node, anchor: string, at: NodeStudio): Promise<string> {
+async function directoryState(core: Core, node: Node, anchor: string, at: NodeStudio): Promise<{ state: string; seq: bigint }> {
   const a = at.account!;
   const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
   if (!opening || !a.seq || !/^\d{1,20}$/.test(a.seq)) throw new Error("The node did not show the studio’s account and batch.");
@@ -52,7 +52,7 @@ async function directoryState(core: Core, node: Node, anchor: string, at: NodeSt
     const shown = core.call<{ seq: string; commitment: string | null }>(
       { verifyAccount: { anchor, account: { address: at.key_hex, opening, held: null } } }, bytes);
     if (shown.seq !== a.seq || !shown.commitment) throw new Error("The studio’s account does not match this batch.");
-    return shown.commitment.slice(0, 64);
+    return { state: shown.commitment.slice(0, 64), seq: BigInt(shown.seq) };
   };
   try {
     return verify(unhex(a.package_hex));
@@ -70,7 +70,7 @@ export class Pieces {
   readonly run: Runner;
   /** The most pieces that the network keeps, once it was asked. */
   room: number | undefined;
-  #whole: { state: string; bytes: Uint8Array; request: Record<string, unknown>; all: Piece[] } | undefined;
+  #whole: { instance: string; seq: bigint; state: string; bytes: Uint8Array; request: Record<string, unknown>; all: Piece[] } | undefined;
   constructor(run: Runner) { this.run = run; }
 
   programs(): Promise<Program[]> { return this.run.ask<Program[]>({ request: "programs" }).then(a => a.ok); }
@@ -83,11 +83,11 @@ export class Pieces {
   }
 
   async at(node: Node, n: Network): Promise<{ instance: string; level: number; bound: boolean }> {
-    const [snapshot, state] = await Promise.all([node.studio(), node.state()]);
-    const policies = state.venueProofs?.filter(v => v.venue === "studio" && v.address === snapshot.key_hex);
-    const registered = policies?.length === 1 && policies[0]?.proofMode === "l1_proof";
-    if (Boolean(snapshot.boundFrame) !== registered) throw new Error("Studio proof registration disagrees with its account.");
-    return { instance: n.instance, level: this.#level(snapshot.profile), bound: registered };
+    const snapshot = await node.studio();
+    if (!snapshot.boundFrame || !/^(?!0{64}$)[0-9a-f]{64}$/.test(snapshot.boundFrame.studioPin)) {
+      throw new Error("The network has no registered Studio proof.");
+    }
+    return { instance: n.instance, level: this.#level(snapshot.profile), bound: true };
   }
   #level(profile: string): number {
     const level = LEVELS[profile];
@@ -105,15 +105,22 @@ export class Pieces {
         // empty studio has a proof once somebody registers a name.
         if (a === null) {
           if (at.pieces !== 0) throw new Error("The node lists pieces without showing their account.");
+          if (this.#whole?.instance === n.instance) throw new Error("The node omitted the certified Studio account.");
           this.#whole = undefined;
           return [];
         }
-        const state = await directoryState(core, node, n.anchor, at);
-        if (this.#whole?.state === state && this.#whole.all.length === at.pieces) return this.#whole.all;
+        const { state, seq } = await directoryState(core, node, n.anchor, at);
+        if (this.#whole?.instance === n.instance) {
+          if (seq < this.#whole.seq || at.pieces < this.#whole.all.length) throw new Error("The node returned an older Studio account.");
+          if (this.#whole.state === state && this.#whole.all.length === at.pieces) {
+            this.#whole.seq = seq;
+            return this.#whole.all;
+          }
+        }
         const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state, ...(at.boundFrame ? { boundFrame: at.boundFrame } : {}) } };
         const all = (await this.run.ask<Piece[]>({ request, blob: bytes })).ok;
         if (all.length !== at.pieces) throw new Error("The piece count changed while reading the collection.");
-        this.#whole = { state, bytes, request, all };
+        this.#whole = { instance: n.instance, seq, state, bytes, request, all };
         return all;
       } catch (e) { if (tries === 3) throw e; await new Promise(r => setTimeout(r, 400)); }
     }
