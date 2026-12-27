@@ -34,10 +34,21 @@ fn save(run: &mut AccountView, r: &NoteOut) -> ProgramResult {
 }
 
 /// Begin a run for a spend out of an account of the frozen vault's settled state ([`OPEN`]).
+/// With four accounts the opening follows the salt. A legacy packet cannot hold an ordinary
+/// spend and its account path together. For `OPEN` only, a fifth account can carry those same
+/// bytes, referenced as for `ITEMS`. In both cases the vault checks the entire opening below.
 #[inline(never)]
 fn open(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
-    let [payer, vault, run, system] = a else { return Err(BAD) };
     let Some((salt, data)) = data.split_first_chunk::<8>() else { return Err(BAD) };
+    let (payer, vault, run, system, from) = match a {
+        [payer, vault, run, system] => (payer, vault, run, system, None),
+        [payer, vault, run, system, from] if op == OPEN && data.first() == Some(&1) => (payer, vault, run, system, Some(from.try_borrow()?)),
+        _ => return Err(BAD),
+    };
+    let data = match &from {
+        Some(bytes) => brought(&mut Reader(data), bytes)?,
+        None => data,
+    };
     if system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }

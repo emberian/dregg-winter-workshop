@@ -1,0 +1,2 @@
+ssq-frozen-note-buffer	panzk-zkvm	test:solana_squared_e2e	-	note_out_l1::buffered_note_opening_matches_inline	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture
+ssq-frozen-account-reference	solana-squared-runtime	lib	-	l1::tests::what_waits_for_a_key_leaves_a_dead_vault	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture

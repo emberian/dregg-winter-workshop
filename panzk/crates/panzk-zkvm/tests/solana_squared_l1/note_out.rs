@@ -371,3 +371,43 @@ fn waiting_order_leaves_a_frozen_proof_vault_once() {
     assert_eq!(l.svm.get_balance(&to), Some(before.0 + x.amount));
     assert_eq!(l.svm.get_balance(&l.vault), Some(before.1 - x.amount));
 }
+
+/// The Rust bridge accepts a note opening too large for a legacy packet from an account.
+/// Compare both encodings under the same proof-settled root, including a wrong ledger.
+#[test]
+fn buffered_note_opening_matches_inline() {
+    let mut chain = step_ledger(solana_key(&L1::vault_address().to_bytes()));
+    let key = ShieldedKey { asset: USD, pool: [0; 50], slack: [0; 2], floor: 1, epoch_slots: 2, out: Some(WayOut::by(VERIFIER.to_bytes(), TIER)) };
+    let held = 1_500_000;
+    let owner = Owned {
+        note: DrgPool5Note::standard(note_asset(NATIVE), held, owner_of(&[1; 32], &[2; 32]), [3; 24]),
+        key: [1; 32],
+        guard: [2; 32],
+    };
+    let notes = Shielded::new(key, chain.chain.instance(), root_of(&NOTES), 0)
+        .shield(vec![owner.note], 0, Named { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let (mut l, digest, _, record) = funded_port(&mut chain, key, &notes, held);
+    let spend = notes.leave(&owner, &[0xB0; 32], held, [7; 24], [7; 32]).unwrap();
+    let shown = [&[1][..], &digest, &chain.chain.shown(&World::default()).unwrap(), &spend.shown(), &notes.key_shown(), &record].concat();
+    l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    l.wind_out().unwrap();
+    l.note_open(1, &shown).unwrap();
+
+    let from = Pubkey::new_from_array([0xF7; 32]);
+    let mut other = shown.clone();
+    other[1] ^= 1;
+    let data = [other, shown.clone()].concat();
+    let lamports = l.svm.minimum_balance_for_rent_exemption(data.len());
+    l.svm.set_account(from, SvmAccount { lamports, data, owner: Pubkey::default(), executable: false, rent_epoch: u64::MAX }).unwrap();
+    let len = shown.len() as u32;
+    let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), ro(l.vault), rw(l.note_run(2)), ro(Pubkey::default()), ro(from)];
+    let mut buffered = |at: u32| {
+        let data = [&[note_out::OPEN][..], &2u64.to_le_bytes(), &[1], &at.to_le_bytes(), &len.to_le_bytes()].concat();
+        l.send_in(&[l.ix(accounts.clone(), data)], false, 1_400_000)
+    };
+    assert!(buffered(len + 1).is_err());
+    assert!(no(&buffered(0), No::Ledger));
+    buffered(len).unwrap();
+    let run = |salt| l.svm.get_account(&l.note_run(salt)).unwrap().data;
+    assert_eq!(run(1), run(2));
+}
