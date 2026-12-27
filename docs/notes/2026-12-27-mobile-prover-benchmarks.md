@@ -62,13 +62,22 @@ a fresh process for each row:
 | Open child | 8 | 5,583,168 KiB, 17.4 s of CPU | 1,522,744 KiB, 22.6 s of CPU |
 | Small and open child, then the closing's run | 1 | 5,547,312 KiB | 1,534,376 KiB |
 | Small and open child, then the closing's run | 8 | 5,583,636 KiB | 1,523,792 KiB |
-| Closing | 8 | 5,124,152 KiB | 5,141,012 KiB |
-| Fold | 8 | 5,148,796 KiB | 5,174,736 KiB |
-| Root | 8 | 4,248,748 KiB | 4,244,892 KiB |
 
-All eleven proofs are the same bytes on both sides. Making the children now
-peaks at 1.5 GiB and costs about 30 % more CPU for the open child. The closing,
-fold and root rows are from before `ad59062b92`, which streams the fold's
-commitment. They have not been measured again with both changes. Releasing the
-execution's buffers and the child proofs earlier, through five more files, moved
-no row by more than the noise and was left out.
+All proofs are the same bytes on both sides. Making the children now peaks at
+1.5 GiB and costs about 30 % more CPU for the open child.
+
+The later phases do not depend on that constant. `ad59062b92`, which streams the
+commitment of the closing and the fold, is what lowered them. On `75188df371`,
+which has it, with 8 threads on the same machine:
+
+| Phase | Kept to `2^29` | Kept to `2^28` |
+| --- | --- | --- |
+| Open child | 5,583,008 KiB | 1,518,436 KiB |
+| Closing | 1,745,712 KiB | 1,751,316 KiB |
+| Fold | 1,788,748 KiB | 1,762,856 KiB |
+| Root | 4,241,404 KiB | 4,245,132 KiB |
+
+These four proofs and the small child's are the same bytes on both sides too.
+The root is now the largest, at 4.0 GiB. Releasing the execution's buffers and
+the child proofs earlier, through five more files, moved no row by more than the
+noise at `c437107d8` and was left out.
