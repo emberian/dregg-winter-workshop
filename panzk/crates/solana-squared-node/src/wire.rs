@@ -520,9 +520,23 @@ pub fn encode_vote(v: &Vote) -> Vec<u8> {
 }
 
 pub fn decode_vote(b: &[u8]) -> Option<Vote> {
+    vote_and_layer(b).map(|v| v.0)
+}
+
+/// The signed ballot remains byte-for-byte the one in the certificate.
+/// The optional suffix is authenticated separately by the seed tree and batch binding.
+pub(crate) fn vote_and_layer(b: &[u8]) -> Option<(Vote, Option<&[u8]>)> {
     let mut r = BinReader::new(b);
     let v = read_vote(&mut r)?;
-    r.is_empty().then_some(v)
+    if r.is_empty() {
+        return Some((v, None));
+    }
+    let layer = r.0.strip_prefix(b"SSQRLY01")?;
+    (v.ballot.phase == Phase::Precommit && !layer.is_empty() && layer.len() <= crate::core::rounds::MOST).then_some((v, Some(layer)))
+}
+
+pub(crate) fn with_layer(vote: &[u8], layer: &[u8]) -> Vec<u8> {
+    [vote, b"SSQRLY01", layer].concat()
 }
 
 pub fn write_blind_cert(w: &mut BinWriter, c: &blind_seq::Certificate) -> Result<(), String> {

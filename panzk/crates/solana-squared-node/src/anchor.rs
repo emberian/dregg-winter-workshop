@@ -329,6 +329,13 @@ pub struct SeatQAxSigner {
     pub tree: Vec<Vec<Vec<u8>>>,
 }
 
+impl Drop for SeatQAxSigner {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.keypair.sk);
+        zeroize::Zeroize::zeroize(&mut self.keypair.seed);
+    }
+}
+
 impl SeatQAxSigner {
     pub fn new(keypair: qax::KeyPair) -> Self {
         let (pubkey, tree) = keypair.key_and_tree();

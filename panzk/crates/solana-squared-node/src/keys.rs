@@ -92,6 +92,7 @@ pub const KINDS: &[Kind] = &[
     kind("producer-*.key", Tier::Hot, true, LOG, "signs a producer's blocks, votes and statements, pays for its transactions, and puts its stake in and takes it out"),
     kind("committee-*.ed25519.key", Tier::Hot, true, LOG, "a member's word: the headers that Solana takes, its seals, and who has the seat next"),
     kind("committee-*.master.key", Tier::Erased, false, LOG, "makes a member's votes and opens what was sealed to it, for the whole first epoch"),
+    kind("committee-*.master.key.rounds", Tier::Erased, false, Some("the .master.key of the same member"), "with that key, opens what the member's precommits of the first epoch carried"),
     kind("committee-*.step.key", Tier::Hot, false, SIGNED, "a member's one-time keys, which sign settlements for a vault beside a verifier"),
     kind("committee-*.flow.key", Tier::Hot, false, LOG, "a member's share of the key that private orders are encrypted to, in every epoch"),
     kind("payer.key", Tier::Hot, true, None, "pays for settlements and lends Solana their rent"),
@@ -172,8 +173,8 @@ fn file(path: &Path, kind: Option<&'static Kind>) -> Row {
     match load_secret_32(path) {
         Ok(s) if kind.is_some_and(|k| k.ed25519) => public = Some(Pubkey::new_from_array(SigningKey::from_bytes(&s).verifying_key().to_bytes()).to_string()),
         Ok(_) => {}
-        // A member's share of the flow key is longer, and its node reads it when it starts.
-        Err(_) if kind.is_some_and(|k| k.name == "committee-*.flow.key") => {}
+        // A member's share of the flow key and its round grants are longer, and its node reads them when it starts.
+        Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.master.key.rounds"].contains(&k.name)) => {}
         Err(e) if kind.is_some() => found.push((Found::Bad, e)),
         Err(_) => {}
     }

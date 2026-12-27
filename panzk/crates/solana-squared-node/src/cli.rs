@@ -1460,6 +1460,11 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     // What every node does with them when it starts.
     Committee::staked(roster, &addresses, &stakes, o.ticket_bits, &registrations).map_err(|e| format!("the committee: {e:?}"))?;
 
+    let round_keys_hex = if o.producers.is_empty() && o.ticket_bits != 0 {
+        crate::core::rounds::provision(&keys_dir, &roster, &stakes, o.first_epoch.unwrap_or(o.max_seqs), o.max_rounds, &members)?
+    } else {
+        None
+    };
     let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
     let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun;
     let seating = match &o.producers[..] {
@@ -1576,6 +1581,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         programs: o.programs.clone(),
         slot_keys,
         ticket_slab,
+        round_keys_hex,
         producers,
     };
     let chain = manifest.name_ledger()?;

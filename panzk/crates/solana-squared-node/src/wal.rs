@@ -83,6 +83,9 @@ pub enum WalRecord {
         stand: StandSnapshot,
         vote_wire: Vec<u8>,
     },
+    /// The ciphertext and seed opening sent with a precommit. A failed round
+    /// consumes neither the locked batch's release nor its one anchor signature.
+    RoundRelease { seq: u64, round: u64, batch_root: Digest, layer: Vec<u8> },
     /// Committee member `pqtr-sched` cover seed release for a quorum-locked batch, persisted before puncturing/sending.
     CommitteeRelease {
         seq: u64,
@@ -307,6 +310,13 @@ impl WalRecord {
                 put_stand(&mut out, stand);
                 put_bytes(&mut out, vote_wire);
             }
+            WalRecord::RoundRelease { seq, round, batch_root, layer } => {
+                out.push(19);
+                put_u64(&mut out, *seq);
+                put_u64(&mut out, *round);
+                out.extend_from_slice(batch_root);
+                put_bytes(&mut out, layer);
+            }
             WalRecord::CommitteeRelease { seq, round, batch_root, stand, release_wire, slot_key } => {
                 out.push(5);
                 put_u64(&mut out, *seq);
@@ -515,6 +525,12 @@ impl WalRecord {
                 WalRecord::TicketsReserved { seq, by: all.iter().map(|x| (x[..32].try_into().expect("32 bytes"), x[32..].try_into().expect("64 bytes"))).collect() }
             }
             16 => WalRecord::FlowOrderTaken { order: take_vec(&mut b)? },
+            19 => WalRecord::RoundRelease {
+                seq: take_u64(&mut b)?,
+                round: take_u64(&mut b)?,
+                batch_root: take(&mut b)?,
+                layer: take_vec(&mut b)?,
+            },
             18 => {
                 let v = take_vec(&mut b)?;
                 let (all, rest) = v.as_chunks::<40>();
@@ -584,6 +600,8 @@ pub struct ReplayState {
     pub committee_stands: BTreeMap<u64, StandSnapshot>,
     /// By number, round and phase: those of the last [`VOTES`] rounds of each number.
     pub committee_votes: BTreeMap<(u64, u64, Phase), (Digest, Vec<u8>)>,
+    /// Keep every spent round until the floor passes its number, even if its ballot ages out.
+    pub round_releases: BTreeMap<(u64, u64), (Digest, Vec<u8>)>,
     pub committee_releases: BTreeMap<u64, Released>,
     pub committee_header_sigs: BTreeMap<u64, ([u8; HEADER_BYTES], [u8; 64], [u8; 64])>,
     /// Below the first number it says nothing any more, and of the pairs of slot encryption those before the second are used.
@@ -671,6 +689,7 @@ impl ReplayState {
                 let from = self.committee_floor.0;
                 self.committee_stands = self.committee_stands.split_off(&from);
                 self.committee_votes = self.committee_votes.split_off(&(from, 0, Phase::Prevote));
+                self.round_releases = self.round_releases.split_off(&(from, 0));
                 self.committee_releases = self.committee_releases.split_off(&from);
                 self.committee_header_sigs = self.committee_header_sigs.split_off(&from);
                 self.witness_seals = self.witness_seals.split_off(&from);
@@ -710,6 +729,11 @@ impl ReplayState {
                 }
             }
             WalRecord::TicketsReserved { seq, by } => self.reserved = Some((*seq, by.clone())),
+            WalRecord::RoundRelease { seq, round, batch_root, layer } => {
+                if *seq >= self.committee_floor.0 {
+                    self.round_releases.entry((*seq, *round)).or_insert_with(|| (*batch_root, layer.clone()));
+                }
+            }
             WalRecord::FlowOrderTaken { order } => self.flow_taken.push(order.clone()),
         }
     }
@@ -914,6 +938,31 @@ impl Wal {
         Ok(())
     }
 
+    /// Journal a layer only for the precommit already on disk. A retry reads
+    /// the original ciphertext instead of sealing a second time with one key.
+    pub(crate) fn record_round_release(
+        &mut self, replay: &mut ReplayState, seq: u64, round: u64, root: Digest,
+        make: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let conflict = || WalError::SignsOnceConflict { log_seq: seq, what: "round release" }.to_string();
+        if seq < replay.committee_floor.0 {
+            return Err(conflict());
+        }
+        if let Some((was, wire)) = replay.round_releases.get(&(seq, round)) {
+            return if *was == root { Ok(Some(wire.clone())) } else { Err(conflict()) };
+        }
+        if replay.committee_votes.get(&(seq, round, Phase::Precommit)).map(|v| v.0) != Some(root)
+            || replay.committee_releases.contains_key(&seq)
+        {
+            return Err(conflict());
+        }
+        let Some(layer) = make() else { return Ok(None) };
+        let r = WalRecord::RoundRelease { seq, round, batch_root: root, layer: layer.clone() };
+        self.append(&r).map_err(|e| e.to_string())?;
+        replay.apply(&r);
+        Ok(Some(layer))
+    }
+
     /// `SignsOnce` WAL-before-sign guard for Alpenglow `< 150 ms` `ANCHOR(inputs_root, zoda_da_root)` Witness `Seal` votes.
     /// Appends and `fsync`s [`WalRecord::WitnessAnchorSeal`] BEFORE returning any signature or `QAx` vote bytes.
     pub fn record_witness_seal_once(
@@ -1055,6 +1104,39 @@ mod tests {
     use super::*;
     use crate::durable::{FRAME_HEADER, HEAD};
 
+    #[test]
+    fn a_precommit_release_is_once_per_number_and_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        let mut replay = ReplayState::default();
+        let a = [1; 50];
+        let b = [2; 50];
+        assert!(wal.record_round_release(&mut replay, 7, 0, a, || panic!()).is_err());
+        for (round, root) in [(0, a), (1, b)] {
+            let r = WalRecord::CommitteeBallot {
+                seq: 7, round, phase: Phase::Precommit, batch_root: root,
+                stand: StandSnapshot { locked: Some((round, root)), ..StandSnapshot::default() },
+                vote_wire: vec![0],
+            };
+            wal.append(&r).unwrap();
+            replay.apply(&r);
+            assert_eq!(wal.record_round_release(&mut replay, 7, round, root, || Some(root.to_vec())).unwrap(), Some(root.to_vec()));
+        }
+        drop(wal);
+        let (mut wal, records) = Wal::open(dir.path()).unwrap();
+        wal.compact(&records).unwrap();
+        drop(wal);
+        let (mut wal, records) = Wal::open(dir.path()).unwrap();
+        let mut state = ReplayState::from_records(&records);
+        assert_eq!(state.round_releases.len(), 2);
+        assert_eq!(wal.record_round_release(&mut state, 7, 1, b, || panic!()).unwrap(), Some(b.to_vec()));
+        assert!(wal.record_round_release(&mut state, 7, 0, b, || panic!()).is_err());
+        assert!(state.committee_releases.is_empty() && state.witness_seals.is_empty());
+        state.apply(&WalRecord::CommitteeFloor { seq: 8, pairs: 0 });
+        assert!(state.round_releases.is_empty());
+        assert!(wal.record_round_release(&mut state, 7, 1, b, || panic!()).is_err());
+    }
+
     fn sample_records() -> Vec<WalRecord> {
         let mut stand = StandSnapshot::default();
         stand.prevoted = Some(90_000);
@@ -1105,6 +1187,7 @@ mod tests {
             WalRecord::FlowOrderTaken { order: vec![0x47; 77] },
             WalRecord::TicketsReserved { seq: 65, by: vec![([0x48; 32], [0x49; 64]), ([0x4a; 32], [0x4b; 64])] },
             WalRecord::GgmTicketRelease { log_seq: 65, batch_digest: [0x51; 32], tickets: vec![(0, 7), (3, u32::MAX)], tickets_wire: vec![0x52; 96] },
+            WalRecord::RoundRelease { seq: 65, round: 3, batch_root: [0x55; 50], layer: vec![0x56; 425] },
             WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
             WalRecord::GgmTicketOwners { owners: vec![(0, 7, [0x53; 32]), (3, u32::MAX, [0x54; 32])] },
         ]

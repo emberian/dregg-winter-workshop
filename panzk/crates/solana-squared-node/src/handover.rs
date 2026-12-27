@@ -40,6 +40,19 @@ fn why(e: std::io::Error) -> String {
     format!("the end of an epoch: {e}")
 }
 
+/// Round grants are private material of the same generation as the master.
+/// Erase them first so that a surviving master always triggers recovery.
+pub(crate) fn forget_generation(seed: &Path) -> std::io::Result<()> {
+    let path = seed.with_added_extension("rounds");
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => forget(&path)?,
+        Ok(_) => return Err(std::io::Error::other("round grants must be a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    forget(seed)
+}
+
 impl Closed {
     /// The records in the directory of a node, whose log is held.
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -57,7 +70,7 @@ impl Closed {
     /// The entry that the member closed the epoch of `now` with. What a stop left of the epoch's `seed` is gone after this.
     pub fn next(&self, now: &Handoff, seed: Option<&Path>) -> Result<Option<Handoff>, String> {
         let Some(b) = self.0.get(&Self::name(now)).map_err(why)? else { return Ok(None) };
-        seed.map_or(Ok(()), forget).map_err(why)?;
+        seed.map_or(Ok(()), forget_generation).map_err(why)?;
         entry(&b).map(Some).ok_or_else(|| "the end of an epoch: not an entry".into())
     }
 
@@ -68,7 +81,7 @@ impl Closed {
             Some(_) => Err("this member has closed the epoch with another committee's entry".into()),
             None => {
                 self.0.put(&Self::name(now), &next.to_bytes()).map_err(why)?;
-                seed.map_or(Ok(()), forget).map_err(why)
+                seed.map_or(Ok(()), forget_generation).map_err(why)
             }
         }
     }
@@ -118,11 +131,16 @@ pub fn close(cfg: &RoleConfig, m: &NetworkManifest, next: &Handoff, l1: &L1Vault
 }
 
 pub(crate) fn sign(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path, key: &SigningKey) -> Result<[u8; 64], String> {
+    prepare(closed, now, next, l1, said, seed)?;
+    Ok(key.sign(&next.to_bytes()).to_bytes())
+}
+
+/// The running member drops its remaining in-memory keys between this and signing.
+pub(crate) fn prepare(closed: &mut Closed, now: &Handoff, next: &Handoff, l1: &Above, said: &ReplayState, seed: &Path) -> Result<(), String> {
     if closed.next(now, Some(seed))?.is_none() {
         may_close(now, next, l1, said)?;
     }
-    closed.close(now, next, Some(seed))?;
-    Ok(key.sign(&next.to_bytes()).to_bytes())
+    closed.close(now, next, Some(seed))
 }
 
 #[cfg(test)]
@@ -161,7 +179,12 @@ mod tests {
             // Another name of the file shows what became of its bytes.
             let bytes = dir.path().join("bytes");
             std::fs::hard_link(&seed, &bytes).unwrap();
-            let gone = || !seed.exists() && std::fs::read(&bytes).unwrap() == [0; 65];
+            let grants = seed.with_added_extension("rounds");
+            let pads = dir.path().join("pads");
+            std::fs::write(&grants, [0x25; 128]).unwrap();
+            std::fs::hard_link(&grants, &pads).unwrap();
+            let gone = || !seed.exists() && std::fs::read(&bytes).unwrap() == [0; 65]
+                && !grants.exists() && std::fs::read(&pads).unwrap() == [0; 128];
             let mut c = Closed::open(dir.path()).unwrap();
             c.0.stop_after(step);
             assert!(sign(&mut c, &now, &next, &l1, &signed(6), &seed, &key).is_err());

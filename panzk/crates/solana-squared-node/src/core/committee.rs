@@ -72,6 +72,10 @@ pub(super) struct Seat {
     /// Its place in the roster, and its keys by epoch: of this one and the next, as far as they are made.
     index: u32,
     members: BTreeMap<u64, Member>,
+    /// The batch it prevoted last, whose keys go into the layer of its precommit, and what it seals that layer with. A member that
+    /// starts again between the two votes has no batch here and sends a bare precommit: the lock then asks it as before.
+    proposal: Option<BlindBatch>,
+    rounds: Option<panzk_zkvm::solana_squared::round_layer::RoundBook>,
     /// The file of the first epoch's secret, the epochs that are over for it, the one whose keys are being made, and when it last sent what others may lack.
     first_secret: PathBuf,
     closed: Option<Closed>,
@@ -237,7 +241,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), proposal: None, rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -293,6 +297,14 @@ impl Seat {
             }
             seat.flow = Some(of);
             seat.flow_file = Some(f.clone());
+        }
+        if let Some(keys) = c.round_keys.as_ref().filter(|k| first && k.setup.epoch == now) {
+            // An entry after this epoch, or this member's own word that it is over: what a stop left of the epoch's secrets goes now.
+            let over = c.terms.as_ref().is_some_and(|t| t.last().epoch > now) || seat.has_closed(&c.dir, &c.com.roster)?;
+            seat.rounds = super::rounds::book(keys, &seat.first_secret, index, over)?;
+            if let Some(book) = &mut seat.rounds {
+                super::rounds::spend(book, &seat.said);
+            }
         }
         let (said, slots) = (&seat.said, &mut seat.slots);
         slots.iter_mut().take(said.committee_floor.1 as usize).for_each(Vec::clear);
@@ -360,7 +372,7 @@ impl Seat {
         std::mem::replace(&mut self.members, on).values_mut().for_each(Member::close);
         // Also of an epoch that ended without it: the others have closed that one, and nobody needs its secret.
         while self.forgot < now.epoch {
-            forget(&self.secret_of(c, self.forgot)).map_err(|e| format!("the secret of epoch {}: {e}", self.forgot))?;
+            handover::forget_generation(&self.secret_of(c, self.forgot)).map_err(|e| format!("the secret of epoch {}: {e}", self.forgot))?;
             self.forgot += 1;
         }
         // Nor does anything stay that makes a key of a ticket of those epochs (Lean `EpochKeyReplenishment.Retires.erased`).
@@ -480,7 +492,12 @@ impl Seat {
         }
         let secret = if now.epoch == 0 { self.first_secret.clone() } else { secret_file(&c.dir, now.epoch) };
         let above = Above { roster: now, seq: l1.seq, trail: l1.trail };
-        let signature = handover::sign(closed, &now, &next, &above, &self.said, &secret, &self.key)?;
+        handover::prepare(closed, &now, &next, &above, &self.said, &secret)?;
+        // What it holds of the epoch in memory goes before it signs, as the files have: each of these is written over when it is dropped.
+        self.rounds = None;
+        self.proposal = None;
+        self.slots.clear();
+        self.qax = None;
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {
             m.close();
@@ -488,6 +505,7 @@ impl Seat {
         if let Some(k) = &mut self.tickets {
             k.forget(now.epoch + 1);
         }
+        let signature = self.key.sign(&next.to_bytes()).to_bytes();
         if let Some(t) = &mut c.terms {
             t.hear(next.epoch, self.index, signature);
         }
@@ -503,6 +521,9 @@ impl Seat {
         }
         self.members.values_mut().for_each(Member::close);
         self.members.clear();
+        self.rounds = None;
+        self.proposal = None;
+        self.qax = None;
         self.slots.clear();
         self.unwritten.clear();
         (self.tickets, self.flow, self.flow_prover) = (None, None, None);
@@ -514,10 +535,10 @@ impl Seat {
             closed.close(&now, &next, None)?;
         }
         for epoch in self.forgot..=now.epoch + 1 {
-            forget(&self.secret_of(c, epoch)).map_err(|e| format!("the secret of epoch {epoch}: {e}"))?;
+            handover::forget_generation(&self.secret_of(c, epoch)).map_err(|e| format!("the secret of epoch {epoch}: {e}"))?;
         }
-        if let Some(f) = self.flow_file.take() {
-            forget(&f).map_err(|e| format!("the share of the flow key: {e}"))?;
+        if let Some(f) = &self.flow_file {
+            forget(f).map_err(|e| format!("the share of the flow key: {e}"))?;
         }
         self.over = true;
         Ok(vec![super::alert("epoch_over", format!("another committee has the vault from epoch {}: this member's secrets are gone", next.epoch))])
@@ -792,6 +813,13 @@ impl Seat {
         })
     }
 
+    fn precommit_msg(&self, seq: u64, round: u64, vote: &[u8]) -> WireMsg {
+        match self.said.round_releases.get(&(seq, round)) {
+            Some((_, layer)) => Self::vote_msg(&crate::wire::with_layer(vote, layer)),
+            None => Self::vote_msg(vote),
+        }
+    }
+
     fn vote_msg(vote: &[u8]) -> WireMsg {
         WireMsg::CastVote { vote_wire_hex: hex::encode(vote) }
     }
@@ -823,7 +851,12 @@ impl Seat {
     /// Votes that were cast for the batch `root` at `seq`. A member whose part in a number is over helps with these alone.
     fn votes_again(&self, to: PeerId, seq: u64, root: &Digest) -> Effects {
         let all = self.said.committee_votes.range((seq, 0, Phase::Prevote)..=(seq, u64::MAX, Phase::Precommit));
-        all.filter(|v| v.1.0 == *root).map(|v| send(to, Self::vote_msg(&v.1.1))).collect()
+        all.filter(|v| v.1.0 == *root).map(|(&(seq, round, phase), (_, vote))| {
+            send(to, match phase {
+                Phase::Precommit => self.precommit_msg(seq, round, vote),
+                Phase::Prevote => Self::vote_msg(vote),
+            })
+        }).collect()
     }
 
     /// Log a ballot with the stand it leaves, then send it.
@@ -924,6 +957,9 @@ impl Seat {
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(lane.seq);
         let b = member.prevote(&c.com, lane, &batch, polka.as_ref()).ok_or("no prevote: another batch is locked, or the round is over")?;
+        if self.rounds.is_some() {
+            self.proposal = Some(batch);
+        }
         self.cast(wal, &[from], old, b)
     }
 
@@ -1003,7 +1039,7 @@ impl Seat {
             return Ok(vec![]);
         }
         if let Some((was, vote)) = self.said.committee_votes.get(&(b.lane.seq, b.lane.round, Phase::Precommit)) {
-            return if *was == b.batch { Ok(vec![send(from, Self::vote_msg(vote))]) } else { Err("another batch has this round's precommit".into()) };
+            return if *was == b.batch { Ok(vec![send(from, self.precommit_msg(b.lane.seq, b.lane.round, vote))]) } else { Err("another batch has this round's precommit".into()) };
         }
         if self.said.committee_stands.get(&b.lane.seq).is_some_and(|s| s.released) {
             return Ok(self.votes_again(from, b.lane.seq, &b.batch));
@@ -1023,7 +1059,27 @@ impl Seat {
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(b.lane.seq);
         match member.precommit(&c.com, &polka) {
-            Some(b) => self.cast(wal, &[from], old, b),
+            Some(b) => {
+                // The ballot is in the log first. A stop between the two records leaves a bare vote, and no seed has left this seat.
+                let mut sent = self.cast(wal, &[from], old, b)?;
+                if let (Some(book), Some(batch), Some(member)) = (&mut self.rounds, &self.proposal, self.members.get(&b.lane.epoch))
+                    && batch.root() == b.batch && b.lane.seq == batch.lane.seq
+                {
+                    let layer = wal.record_round_release(&mut self.said, b.lane.seq, b.lane.round, b.batch, || {
+                        let cover = if batch.ticketed().next().is_some() {
+                            encode_ticket_release(&member.precommit_cover(&c.com, batch, &b)?).ok()?
+                        } else { Vec::new() };
+                        super::rounds::seal(book, &b, &zeroize::Zeroizing::new(cover))
+                    })?;
+                    if layer.is_some() {
+                        let vote = &self.said.committee_votes[&(b.lane.seq, b.lane.round, Phase::Precommit)].1;
+                        if let Some(last) = sent.last_mut() {
+                            *last = send(from, self.precommit_msg(b.lane.seq, b.lane.round, vote));
+                        }
+                    }
+                }
+                Ok(sent)
+            }
             // It is locked in a later round, so this one is over for it.
             None => Ok(self.votes_again(from, b.lane.seq, &b.batch)),
         }
@@ -1200,6 +1256,12 @@ impl Seat {
             wal.append(r).map_err(|e| e.to_string())?;
             self.said.apply(r);
             self.unwritten.remove(&seq);
+            if let Some(book) = &mut self.rounds {
+                book.erase_seq(seq);
+            }
+            if self.proposal.as_ref().is_some_and(|p| p.lane.seq == seq) {
+                self.proposal = None;
+            }
         }
         if !self.locked.contains_key(&seq) {
             // The root has all that the next batch is checked by.
@@ -1365,6 +1427,9 @@ impl Seat {
                 stand: s.committee_stands[seq].clone(),
                 vote_wire: vote.clone(),
             });
+        }
+        for (&(seq, round), (root, layer)) in &s.round_releases {
+            all.push(WalRecord::RoundRelease { seq, round, batch_root: *root, layer: layer.clone() });
         }
         for (seq, r) in &s.committee_releases {
             let (stand, r) = (s.committee_stands[seq].clone(), r.clone());

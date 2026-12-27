@@ -706,6 +706,7 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
         }
         WalRecord::SequencerSettled { seq, post_state, released_var } => ("settled", format!("batch {seq}: state {}, {released_var} lamports no longer at risk", hex::encode(post_state))),
         WalRecord::CommitteeBallot { seq, round, phase, batch_root, .. } => ("vote", format!("batch {seq}, round {round}, {phase:?}: {}", hex::encode(batch_root))),
+        WalRecord::RoundRelease { seq, round, batch_root, layer } => ("layer", format!("batch {seq}, round {round}: {}, {} bytes", hex::encode(batch_root), layer.len())),
         WalRecord::CommitteeRelease { seq, round, batch_root, .. } => ("release", format!("batch {seq}, round {round}: {}", hex::encode(batch_root))),
         WalRecord::CommitteeHeaderSig { seq, header_bytes, .. } => ("signature", format!("batch {seq}: state {}", hex::encode(Header::from_bytes(header_bytes).post_state))),
         WalRecord::WatchtowerPreconf { preconf, .. } => ("shown", format!("a promise of batch {}: header {}", preconf.seq, hex::encode(preconf.digest))),

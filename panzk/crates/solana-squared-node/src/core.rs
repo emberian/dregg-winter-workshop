@@ -30,6 +30,7 @@
 
 mod bodies;
 mod committee;
+pub(crate) mod rounds;
 mod finals;
 mod observer;
 mod producers;
@@ -640,6 +641,8 @@ struct Common {
     roster: Vec<[u8; 32]>,
     /// Optional `QAx` epoch parameters and per-seat public keys for `> 27`-seat proof-metadata anchor seals.
     qax: Option<crate::anchor::QAxEpochConfig>,
+    /// The round keys of the first epoch, by which a lock's own precommits open what it asks for ([`rounds`]). `None`: the network has none.
+    round_keys: Option<Arc<panzk_zkvm::solana_squared::round_layer::RoundKeys>>,
     // Indexed by the table of the preceding block and the last change to
     // its weights. Roster and QAx replacement explicitly drop the entry.
     sealers: Mutex<Option<(Option<(u64, u64)>, Arc<Sealers>)>>,
@@ -2104,6 +2107,7 @@ impl NodeCore {
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
             qax: None,
+            round_keys: rounds::load(manifest)?,
             sealers: Mutex::default(),
             genesis: Arc::new(genesis),
             l1: None,

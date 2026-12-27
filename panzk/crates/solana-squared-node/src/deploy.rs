@@ -204,7 +204,8 @@ impl Remote {
         };
         (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&master));
         config.step_key_file = place(&step);
-        let first = master.into_iter().chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
+        let rounds = master.as_ref().filter(|_| network.round_keys_hex.is_some()).map(|f| format!("{f}.rounds"));
+        let first = master.into_iter().chain(rounds).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
         // A network without such a key has no file of it.
         config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));
@@ -937,7 +938,7 @@ mod tests {
         // A member's host is sent that member's two keys and no other.
         let text = fs::read_to_string(&script).unwrap();
         let member = text.lines().find(|l| l.starts_with("deploy 'committee-2'")).unwrap();
-        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' 'own/committee-2.master.key'"), "{member}");
+        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' 'own/committee-2.master.key,own/committee-2.master.key.rounds'"), "{member}");
     }
 
     /// A unit lets its node write wherever the node says that it writes ([`RoleConfig::writes`]).

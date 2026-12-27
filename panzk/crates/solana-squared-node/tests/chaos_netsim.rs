@@ -414,6 +414,10 @@ impl Sim {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..n {
             std::fs::copy(c.key(&format!("committee-{i}.master.key")), dir.path().join(format!("committee-{i}.master.key"))).unwrap();
+            let rounds = format!("committee-{i}.master.key.rounds");
+            if c.key(&rounds).exists() {
+                std::fs::copy(c.key(&rounds), dir.path().join(rounds)).unwrap();
+            }
             let flow = format!("committee-{i}.flow.key");
             if c.key(&flow).exists() {
                 std::fs::copy(c.key(&flow), dir.path().join(flow)).unwrap();
@@ -1949,4 +1953,70 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
     let left = s.sequencer().unwrap().head().unwrap().ledger.get(&key).unwrap().as_vk().unwrap().clone();
     assert_eq!((left.nonce, net(&left.port, 0)), (1, i128::from(1_000_000 - total)));
     s.audit.honest_are_clean(&s.com, 0, c.manifest.ticket_bits);
+}
+
+/// One member is away, and round zero loses the precommits it needs. The precommits of round one lock the batch and open its order: no member's answer to the lock ever comes.
+#[test]
+fn round_one_precommits_open_without_an_answer_to_the_lock() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 1, 0, None);
+    let alice = user(0);
+    let paid = one_sealed_order(&mut s, &alice, |s| {
+        s.down(PeerId::Committee(3), false);
+        s.cuts.push(Box::new(|from, to, m| to == SEQ && match m {
+            WireMsg::TicketReleaseReply { seq: 1, .. } => true,
+            WireMsg::CastVote { vote_wire_hex } => {
+                let b = decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap().ballot;
+                (b.lane.seq, b.lane.round, b.phase) == (1, 0, Phase::Precommit) && from != PeerId::Committee(0)
+            }
+            _ => false,
+        }));
+    });
+    s.until("round one opens the order", 60_000, |s| s.vault().seq >= 2);
+    assert!(s.audit.proposals.contains_key(&(1, 1)));
+    assert!(s.audit.votes.iter().any(|v| v.ballot.phase == Phase::Precommit && v.ballot.lane == s.com.round(1, 1)));
+    assert_eq!(s.receipt(paid).unwrap().seq, 1);
+    assert_eq!(s.account(&alice).nonce, 2);
+}
+
+/// The same with a member that starts again between its two votes. It has no batch to seal the keys of, so its precommit is bare and the lock's own precommits open nothing. The answers to the lock do.
+#[test]
+fn a_bare_precommit_is_made_up_for_by_the_answers_to_the_lock() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 1, 0, None);
+    let alice = user(0);
+    let paid = one_sealed_order(&mut s, &alice, |s| {
+        s.down(PeerId::Committee(3), false);
+        s.cuts.push(Box::new(|_, to, m| match m {
+            WireMsg::PolkaReached { .. } => to == PeerId::Committee(1),
+            WireMsg::TicketReleaseReply { seq: 1, .. } => to == SEQ,
+            _ => false,
+        }));
+    });
+    let voted = |s: &Sim, phase| s.audit.votes.iter().any(|v| v.signed.member == 1 && v.ballot.phase == phase && v.ballot.lane.seq == 1);
+    s.until("member 1 prevotes", 30_000, |s| voted(s, Phase::Prevote));
+    s.down(PeerId::Committee(1), false);
+    s.up(PeerId::Committee(1));
+    s.cuts.pop();
+    s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::TicketReleaseReply { seq: 1, .. })));
+    s.until("member 1 precommits", 60_000, |s| voted(s, Phase::Precommit));
+    s.run(3_000);
+    assert!(!s.replies.contains_key(&paid) && s.open() != Some(2), "a bare precommit opened a batch");
+    s.cuts.pop();
+    s.until("the answers open the order", 60_000, |s| s.vault().seq >= 2);
+    assert_eq!(s.receipt(paid).unwrap().seq, 1);
+    assert_eq!(s.account(&alice).nonce, 2);
+}
+
+/// Seal one order of `user` to a ticket of batch 1, let `before` spoil the network, and send it. What asks for its receipt.
+fn one_sealed_order(s: &mut Sim, user: &SigningKey, before: impl FnOnce(&mut Sim)) -> u64 {
+    let reservation = s.reserve(user);
+    assert_eq!(s.replies[&reservation].as_ref().unwrap()["seq"], 1);
+    s.until("batch zero", 30_000, |s| s.open() == Some(1));
+    let lane = s.com.lane(1, 0);
+    let keys = s.keys(1, 0).unwrap();
+    let plain = blind_payload(&s.pay(user, recipient(0xA1), 3 * SOL, 1));
+    let order = s.seal(user, lane, 0, &keys, &plain);
+    before(s);
+    s.submit(Sim::order_action(&lane, &order))
 }

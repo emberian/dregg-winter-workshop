@@ -165,7 +165,9 @@ impl<'a> Reader<'a> {
 
 /// The committee's entry that `handoffs` lead to from the pinned one: `count ‖ (next entry ‖ closing batch ‖ certificate)*`, as in [`Package::to_bytes`].
 pub fn leads_to(anchor: &[u8; ANCHOR_BYTES], handoffs: &[u8]) -> Result<Handoff, String> {
-    Reader(handoffs).walk().and_then(|walk| follow(&entry(anchor).ok()?, &walk)).ok_or("The hand-offs do not lead from the pinned committee.".into())
+    let mut r = Reader(handoffs);
+    let walk = r.walk().filter(|_| r.0.is_empty()).ok_or("Invalid hand-off encoding.")?;
+    follow(&entry(anchor)?, &walk).ok_or("The hand-offs do not lead from the pinned committee.".into())
 }
 
 fn write_cert(out: &mut Vec<u8>, c: &Certificate) {

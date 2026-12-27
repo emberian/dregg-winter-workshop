@@ -909,6 +909,19 @@ impl Member {
         ballots.iter().enumerate().map(vote).collect()
     }
 
+    /// Prepare the ticket cover for the precommit layer. The caller seals it
+    /// locally before sending. Only the eventual lock punctures all the lanes.
+    pub fn precommit_cover(&self, com: &Committee, batch: &BlindBatch, vote: &Ballot) -> Option<TicketRelease> {
+        let s = self.stands.get(&batch.lane.seq)?;
+        if s.released || vote.phase != Phase::Precommit || !self.owns(com, &batch.lane)
+            || !self.votes_in(com, &vote.lane) || vote.lane.seq != batch.lane.seq
+            || s.locked != Some((vote.lane.round, vote.batch)) || vote.batch != batch.root()
+        {
+            return None;
+        }
+        self.master.ticket_release(&self.epoch, batch.lane.tag().ok()?, &batch.tickets()).ok()
+    }
+
     /// Hand out the keys of `batch`'s tickets, which `lock` locks, and erase every key of its sequence number. `None` for a
     /// batch without orders. `above` are the batches after it up to the one that was voted on, as [`Committee::locks`] has them.
     pub fn release(&mut self, com: &Committee, lock: &Certificate, batch: &BlindBatch, above: &[BlindBatch]) -> Result<Option<TicketRelease>, BlindError> {

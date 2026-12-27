@@ -71,7 +71,7 @@ use panzk_zkvm::solana_squared::step::approval::Approval;
 use panzk_zkvm::solana_squared::step::{Signature, sig_ok};
 use crate::purse::Purse;
 use crate::wire::{
-    self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key, decode_vote,
+    self, BinReader, BinWriter, MempoolAction, PreconfReceipt, Sequencing, decode_settled_step_batch, decode_ticket_key,
     encode_blind_batch, encode_blind_cert, encode_ticket_key, encode_ticket_release,
 };
 use panzk_zkvm::solana_squared::evidence::Proof;
@@ -842,6 +842,8 @@ pub(super) struct Sequencer {
     opened: BTreeMap<u64, WireMsg>,
     /// Where there are many producers.
     turn: Option<Turn>,
+    /// What the precommits for the batch in flight carried.
+    layers: super::rounds::Layers,
     /// The batches that the log has a proposal of, until it is known whether what is on L1 of a settlement is one of theirs.
     begun: Option<BTreeSet<u64>>,
     /// What it settles for nothing. `None`: everything.
@@ -1112,6 +1114,7 @@ impl Sequencer {
             published: Shelf::open(cfg.wal_dir.join("published"))?,
             opened: BTreeMap::new(),
             turn,
+            layers: Default::default(),
             begun: Some(begun),
             purse: cfg.purse.map(Purse::full).transpose()?,
             heirs_ms: None,
@@ -3001,7 +3004,8 @@ impl Sequencer {
     // --- The lock ---
 
     fn on_vote(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, vote: &str) -> Result<Effects, String> {
-        let v = decode_vote(&unhex("a vote", vote)?).ok_or("not a vote")?;
+        let wire = unhex("a vote", vote)?;
+        let (v, layer) = wire::vote_and_layer(&wire).ok_or("not a vote")?;
         let (b, member) = (v.ballot, v.signed.member);
         if from != PeerId::Committee(member) {
             return Err("a vote of another member".into());
@@ -3011,6 +3015,9 @@ impl Sequencer {
         }
         let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == b.lane.seq && f.p.lock.is_none()) else { return Ok(vec![]) };
         let root = f.root;
+        if b.batch == root && let (Some(keys), Some(layer)) = (&c.round_keys, layer) {
+            self.layers.take(keys, &b, member, layer);
+        }
         let (cert, fault) = f.tally.take(c, v, &root);
         let mut out: Effects = fault.into_iter().collect();
         let Some(cert) = cert else { return Ok(out) };
@@ -3025,6 +3032,12 @@ impl Sequencer {
             Ok::<_, String>(msg)
         };
         let msg = persist().inspect_err(|_| f.p.lock = None)?;
+        // The lock is in the log, so what its own precommits carried is opened, with nobody asked: the seeds of the lock's round alone, whatever round the batch's orders are sealed to. The members are
+        // still shown the lock. By it they erase the number's keys, and whoever's layer was not good answers it as before.
+        if let (Some(keys), Some(lock)) = (&c.round_keys, &f.p.lock) {
+            f.releases.extend(self.layers.releases(keys, &c.com, &f.p.blind, lock).into_iter().map(|r| (r.member, r)));
+        }
+        self.layers.forget_below(b.lane.seq + 1);
         // It is locked, so what it has sealed is opened, and is in no other batch. The time of its opening begins.
         f.round_ms = c.now_ms;
         let sealed = f.sealed.as_ref().map(|s| (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect::<BTreeSet<_>>()));

@@ -474,6 +474,13 @@ impl RoundBook {
         self.seeds.spend(index);
     }
 
+    /// Destroy what this member holds for one round, as [`Self::layer`] does when it makes its layer. For a member that starts again from its log: the other rounds of the number stay.
+    pub fn erase_round(&mut self, seq: u64, round: u64) {
+        if let Some(index) = self.keys.setup.index(seq, round) {
+            self.spend(index);
+        }
+    }
+
     /// Destroy what this member still holds for a number that is locked: every round of it, also those in which it made no layer.
     pub fn erase_seq(&mut self, seq: u64) {
         let setup = self.keys.setup.clone();
