@@ -55,6 +55,36 @@ The gate filters are `jorts_tick::tests::` and `step_payword_tick` in
 compares a real Step signature and a seven-tick PayWord advance with
 `sig_ok` and `Meter::take`.
 
+## Running the bound port
+
+```sh
+scripts/emit-all panzk/verifier-wallet-authority panzk/solana-squared-root
+cargo run --locked --profile test -p panzk-zkvm --example wallet_authority_closing -- --root
+```
+
+The example creates and funds a Step account, then proves the next batch
+and the two-of-three payment. It runs both proofs through ClosingBook,
+checks the post-root and exits, and requires an empty claim digest. It also
+requires rejection with a changed nonce. The opening batch runs locally.
+The keys are deterministic test fixtures.
+
+With `--root` the example also proves the closing, verifies its proof and
+empty claim list, then proves and verifies the Common128 root for L1.
+The run on burst-2 produced 37,308 words (298,464 bytes). It checks the
+proof in the native verifier. It does not submit a transaction to Solana.
+
+The emitted wallet program had three regions. In a hot payment its
+activation counts were 1, 11 and 32 with 688 arena words and 328 hashes.
+With all three devices they were 1, 33 and 96 with 1,824 arena words and
+926 hashes. Each extra signature added 32 signature activations, 11 tree
+activations and 299 hashes. The general Step climb computes two
+paths on the same siblings, which accounts for 20 of the hashes. The fixed proof room reserves all three.
+
+The wallet descriptor had 96,784 words and 742 calls. The closing
+used lane 18 once. On burst-2 the payment example used the small room
+with a fresh closing book. The older burst checkout's open-room sizing
+fixture refused even though the combined Step execution succeeded.
+
 ## Outstanding proof work
 
 * A receiver for the wired tick must derive the public statements from
