@@ -1503,6 +1503,19 @@ impl L1Rpc for Short {
     }
 }
 
+/// A deposit that landed and whose answer was lost is there, and is not made a second time. One that did not land is not said to be there.
+#[test]
+fn a_deposit_whose_answer_is_lost_is_paid_once() {
+    let n = net();
+    for (loses, there) in [(Loses::Answers, 1), (Loses::Both, 0)] {
+        let l = n.open();
+        let rpc = Arc::new(Silent::new(&l, loses));
+        let silent = VaultClient::new(rpc.clone(), &n.manifest, l.payer.clone(), None).unwrap();
+        let said = silent.deposit(5_000_000, &solana_key(&A), None);
+        assert_eq!((said.is_ok(), l.observe_vault().unwrap().deposits_total_count, rpc.seen.load(Ordering::Relaxed)), (there == 1, there, 1), "{said:?}");
+    }
+}
+
 /// A payment that L1 refuses to try again may be on its way since before. No other is made while it can land.
 #[test]
 fn a_refusal_of_what_was_sent_before_pays_nobody_twice() {

@@ -2252,9 +2252,19 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
         let mut index = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
         loop {
             let accounts = vec![signer(payer), rw(self.vault()), rw(self.record(vault::DEPOSIT_SEED, index)), ro(SYSTEM)];
-            match self.send(&[self.ix(accounts, data.clone())], &[payer], CALL_UNITS) {
+            match self.try_send(&[self.ix(accounts, data.clone())], &[payer], CALL_UNITS) {
                 Ok(units) => return Ok(units),
+                // It may have landed, and then the count has moved by this very deposit: at the next number it would be paid twice.
+                Err(Unlanded::Unanswered(e)) => {
+                    let there = self.rpc.data_prefix(&self.record(vault::DEPOSIT_SEED, index), vault::DEPOSIT_LEN)?;
+                    let mine = |r: &[u8]| Ok::<_, String>(u64_at(r, vault::D_AMOUNT)? == amount && bytes_at::<50>(r, vault::D_TO)? == *to && bytes_at::<32>(r, vault::D_BACK)? == back && bytes_at::<32>(r, vault::D_PAYER)? == payer.pubkey().to_bytes());
+                    return match there.map(|r| mine(&r)).transpose()? {
+                        Some(true) => Ok(0),
+                        _ => Err(format!("{e}: the deposit may land yet. Look at the vault's queue before it is made again")),
+                    };
+                }
                 Err(e) => {
+                    let e = String::from(e);
                     // Another deposit took the number. It is tried at the next one, and an error at an unchanged number is the deposit's. The count can be seen a little later than the refusal of a number that is taken.
                     let mut now = u64_at(&self.vault_data()?, vault::V_DEPOSITS)?;
                     for _ in 0..20 {
