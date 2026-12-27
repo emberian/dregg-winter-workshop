@@ -110,6 +110,32 @@ pub enum Event<W> {
     Credit { seq: u64, who: Address, lamports: u64 },
 }
 
+/// For batches without an input seal, the precommits in the checked lock
+/// identify the earners. A lock made before a conviction can still be valid
+/// under an earlier view of this same predecessor table.
+pub fn lock_stakes(
+    w: &panzk_zkvm::solana_squared::blind_seq::Weights,
+    signed: impl IntoIterator<Item = u32>,
+) -> Result<Vec<u64>, String> {
+    let seats: std::collections::BTreeSet<_> = signed.into_iter().collect();
+    let earned = |total, weights: &[u64]| {
+        let mut paid = vec![0; weights.len()];
+        let mut sum = 0u64;
+        for &seat in &seats {
+            let i = seat as usize;
+            let stake = *weights.get(i)?;
+            sum = sum.checked_add(stake)?;
+            paid[i] = stake;
+        }
+        (2 * u128::from(total) < 3 * u128::from(sum)).then_some(paid)
+    };
+    // Use the earliest certifying view of this predecessor. In particular
+    // the same lock on replay still pays its original signers if one was
+    // convicted and the remaining signers are also a quorum without it.
+    w.before.iter().find_map(|(total, of)| earned(*total, of)).or_else(|| earned(w.total, &w.of))
+        .ok_or_else(|| "no stake quorum for the batch lock".into())
+}
+
 /// The L1 carrier receives the draw. The producer records the other
 /// liabilities here, including refunds when several voids shared a key set.
 /// An address can earn in several roles. Round the cumulative weight so the
@@ -800,5 +826,52 @@ mod tests {
             assert!(had.iter().all(|h| *h > 0), "{had:?}");
             assert!(had[0] * (n.ilog2() as usize + 1) > 95_000, "{had:?}");
         }
+    }
+
+    /// `lock_stakes` uses the same strict `> 2/3` quorum threshold as `dsig_solana_wire::finality::quorum`,
+    /// including exact `3s = 2t` / `3s = 2t + 1` boundaries and `u64::MAX` totals without overflow.
+    #[test]
+    fn lock_stakes_matches_finality_quorum_at_the_edge() {
+        use dsig_solana_wire::finality::quorum;
+        use panzk_zkvm::solana_squared::blind_seq::Weights;
+
+        let check = |signed: u64, total: u64| {
+            let w = Weights { total, of: vec![signed, total - signed], before: vec![] };
+            let got = lock_stakes(&w, [0]);
+            let want = quorum(signed, total);
+            assert_eq!(got.is_ok(), want, "signed={signed} total={total}");
+            if want {
+                assert_eq!(got.unwrap(), vec![signed, 0]);
+            }
+            // Repeated seat indices must not double-count stake.
+            assert_eq!(lock_stakes(&w, [0, 0]).is_ok(), want, "dup signed={signed} total={total}");
+        };
+        for total in 0..=24u64 {
+            for signed in 0..=total {
+                check(signed, total);
+            }
+        }
+        let two_thirds_max = (u64::MAX / 3) * 2;
+        for (signed, total) in [
+            (2, 3),
+            (3, 3),
+            (66, 99),
+            (67, 99),
+            (two_thirds_max, u64::MAX),
+            (two_thirds_max + 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+        ] {
+            check(signed, total);
+        }
+        // Earliest certifying predecessor view wins even when the post-conviction view also certifies.
+        let w = Weights { total: 9, of: vec![5, 4, 0], before: vec![(12, vec![5, 4, 3])] };
+        assert_eq!(lock_stakes(&w, [0, 1, 2]).unwrap(), vec![5, 4, 3]);
+        // Only seats 0 and 1 (sum 9 of 12 -> 3*9=27 > 2*12=24) still certify under the earlier view.
+        assert_eq!(lock_stakes(&w, [0, 1]).unwrap(), vec![5, 4, 0]);
+        // Seats 0 and 2 (sum 8 of 12 -> 3*8 = 2*12) fail the earlier view and also fail the later view (sum 5 of 9).
+        assert!(lock_stakes(&w, [0, 2]).is_err());
+        // A lock formed after conviction (sum 7 of 9 -> 21 > 18, but 7 of 12 -> 21 < 24) falls through to the current view.
+        let post = Weights { total: 9, of: vec![5, 2, 2, 0], before: vec![(12, vec![5, 2, 2, 3])] };
+        assert_eq!(lock_stakes(&post, [0, 1]).unwrap(), vec![5, 2, 0, 0]);
     }
 }

@@ -2369,6 +2369,14 @@ pub fn encode_stake_withdraw_v3() -> [u8; 1] {
     [OP_WITHDRAW_STAKE]
 }
 
+/// Operator-signed withdrawal to a named token owner. The short instruction
+/// remains payable only to the operator.
+pub fn encode_stake_withdraw_to_v3(payee: &[u8; 32]) -> [u8; 33] {
+    let mut bytes = [OP_WITHDRAW_STAKE; 33];
+    bytes[1..].copy_from_slice(payee);
+    bytes
+}
+
 pub fn stake_withdraw_v3_accounts(
     operator_owner: [u8; 32],
     stake_pool_pda: [u8; 32],

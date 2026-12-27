@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::{
-    flow_curve::{FlowKeyDeal, FlowSeatSecret},
+    flow_curve::FlowSeatSecret,
     flow_handover::ceremony::{
         BoardEvent, DisputeVerdict, Fault, MAX_FRAME, MAX_RECEIPT, MAX_SEATS, Member, Operator,
         Plan, Public, PublicBoard, QuorumPolicy, QuorumQual,
     },
     operator::roster_root,
-    slot_encrypt::opens,
 };
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
 use crate::slots::Seating;
+pub(super) use crate::l1::clean::stake_epoch::threshold;
+#[cfg(test)]
+pub(super) use crate::l1::clean::stake_epoch::seating_for;
 use crate::wire::{HexBytes, WireMsg};
 
 type Hash = [u8; 32];
@@ -28,12 +30,6 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 
 fn fault(e: Fault) -> String { format!("flow ceremony {e:?}") }
 fn io(e: std::io::Error) -> String { format!("flow ceremony I/O {e}") }
-
-/// How many of the `n` members open a sum of orders, each with one share: more than two thirds of them, or, where they vote for `stakes`, as many as every quorum of the stake has. `None`: with
-/// these stakes no number of equal shares opens for every quorum and for no third.
-pub(super) fn threshold(n: usize, stakes: &[u64]) -> Option<usize> {
-    if stakes.is_empty() { Some(FlowKeyDeal::default_supermajority_threshold(n)) } else { opens(n, 0, stakes) }
-}
 
 pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), String> {
     if threshold(n, stakes).is_none() {
@@ -57,39 +53,6 @@ fn store(keys: &Path, seat: FlowSeatSecret) -> Result<(), String> {
 
 fn public_keys(p: &Public) -> (String, String) {
     (hex::encode(p.key().to_bytes()), hex::encode(p.checks().to_bytes()))
-}
-
-/// Derive a sound Flow `Seating` (`1..=MAX_SEATS` virtual seats) for `n` operators with optional
-/// unequal stakes: unit seats when `threshold(n, stakes)` exists, or `Seating::by_stake` (up to
-/// [`MAX_SEATS`]) so every `> 2/3` stake quorum opens and no `<= 1/3` stake coalition opens.
-#[allow(dead_code)]
-pub(super) fn seating_for(n: usize, stakes: &[u64]) -> Option<Seating> {
-    if !(1..=MAX_SEATS).contains(&n) {
-        return None;
-    }
-    if let Some(t) = threshold(n, stakes) {
-        return Some(Seating {
-            seats: vec![1; n],
-            threshold: t as u32,
-        });
-    }
-    if stakes.len() != n {
-        return None;
-    }
-    let total = stakes.iter().try_fold(0u64, |acc, s| acc.checked_add(*s))?;
-    for cap in (n as u32).max(16)..=(MAX_SEATS as u32) {
-        if let Some(s) = Seating::by_stake(cap, stakes) {
-            let sum = s.seats.iter().try_fold(0usize, |acc, &k| acc.checked_add(k as usize))?;
-            if (1..=MAX_SEATS).contains(&sum)
-                && u64::from(s.threshold) * 2 > sum as u64
-                && s.opens(stakes, total)
-                && s.shut(stakes, total)
-            {
-                return Some(s);
-            }
-        }
-    }
-    None
 }
 
 /// Convenience for localnet, whose founder already makes and keeps every committee identity.

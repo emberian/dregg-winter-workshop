@@ -336,6 +336,7 @@ impl Index {
             "last_settled_slot": s.last_settled_slot, "lease_slots": s.lease_slots, "wind_slots": s.wind_slots, "frozen": s.frozen, "freezes_slot": freezes, "freezes_at": freezes.and_then(|f| self.time_of(f, None)),
             "reclaimed": s.reclaimed.to_string(), "escaped": s.escaped.to_string(),
             "committee": roster.map(|r| json!({ "epoch": r.epoch, "size": r.committee_size, "quorum": r.quorum, "fault_bound": r.fault_bound, "members_root": hex::encode(r.members_root), "members": members, "counted": same.len() })),
+            "voting_stake": s.tables.last().map(|t| t.left.to_string()), "stake_epoch": s.tables.last().map(|t| t.epoch),
             "staked": s.staked.to_string(), "min_bond": s.min_bond.to_string(), "stakers": self.stakers,
             "events": said.take(PAGE).collect::<Vec<_>>(),
         })

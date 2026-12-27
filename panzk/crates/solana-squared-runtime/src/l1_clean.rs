@@ -5,6 +5,8 @@
 use super::*;
 #[path = "l1_bond_approval.rs"]
 mod bond_approval;
+#[path = "l1_stake_epoch.rs"]
+pub mod stake_epoch;
 use panzk_zkvm::solana_squared::slot_encrypt::{
     L1WindowEpoch, L1WindowKeys, SingleUseTicketColumn, l1_entry_header, l1_window_key_hash,
     l1_window_of_slot, l1_window_payload_overhead, seal_l1_window_ticket,
@@ -2072,15 +2074,31 @@ impl<R: L1Rpc> VaultClient<R> {
             // the program can take, also one that unbonds and waits for its release.
             let stakers: Vec<_> =
                 seats.iter().filter(|s| !s.convicted).map(|s| Stake { key: s.key, vrf: s.vrf, bonded: s.bonded, place: s.place }).collect();
-            // The pool keeps a rolling history hash. Samasika uses the root of
-            // the active stakes at their manifest positions, a different value.
-            let table = table_of(&stakers);
-            if table.total() != staked {
+            // Count every bond against escrow. The rolling pool head also catches
+            // two changes that cancel in the sum while we scan the accounts.
+            let after = self.account(&keys[2])?.filter(|a| a.owner == settings.programs.stake)
+                .and_then(|a| vault::StakePoolV3::from_bytes(&a.data));
+            if after.as_ref() != Some(&pool) || stakers.iter().try_fold(0u64, |sum, s| sum.checked_add(s.bonded)) != Some(staked) {
                 continue;
             }
+            let table = table_of(&stakers);
             let epoch = samasika::epoch_of(h.slot / settings.slot_len.max(1));
-            let active = EpochTable { epoch, root: table.root(), total: staked, left: staked };
-            let voters = stakers.iter().map(|s| Voter { key: s.key, weights: vec![(epoch, s.bonded)] }).collect();
+            // stake.so checks the voter signature on record creation. Only
+            // registered producers can use those records to vote. Preserve
+            // every record above for withdrawals and watchtower evidence.
+            let (active, voters, stood) = if self.stakers.is_some() {
+                let roster = &settings.producers;
+                let (weights, total) = panzk_zkvm::solana_squared::operator::voting_stakes(roster, stakers.iter().map(|s| (s.key, s.bonded)))
+                    .ok_or("duplicate producer, duplicate stake record or stake overflow")?;
+                let eligible: Vec<_> = stakers.iter().filter(|s| roster.get(s.place as usize) == Some(&s.key)).cloned().collect();
+                let active = EpochTable { epoch, root: table_of(&eligible).root(), total, left: total };
+                let voters = eligible.iter().map(|s| Voter { key: s.key, weights: vec![(epoch, weights[s.place as usize])] }).collect();
+                (active, voters, vec![(epoch, eligible)])
+            } else {
+                let active = EpochTable { epoch, root: table.root(), total: staked, left: staked };
+                let voters = stakers.iter().map(|s| Voter { key: s.key, weights: vec![(epoch, s.bonded)] }).collect();
+                (active, voters, vec![])
+            };
             let pending_deposits = match self.pending(&h) {
                 Ok(records) => records,
                 Err(_) if self.head()?.consumed != h.consumed => continue,
@@ -2117,7 +2135,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 staked,
                 stakers,
                 tables: vec![active],
-                stood: vec![],
+                stood,
                 voters,
                 certified: None,
                 staker: self.staker,
@@ -2142,7 +2160,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 pending_deposits,
             });
         }
-        Err("inbox moved during every read".into())
+        Err("inbox or stake pool moved during every read".into())
     }
 }
 
@@ -2167,7 +2185,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.bond_signed(amount, vrf, voter.pubkey().as_array(), Some(voter), Some(authority))
     }
 
-    fn bond_ix(&self, owner: Pubkey, voter: &Address, amount: u64, vrf: &[u64; 4]) -> Result<Instruction, String> {
+    pub(crate) fn bond_ix(&self, owner: Pubkey, voter: &Address, amount: u64, vrf: &[u64; 4]) -> Result<Instruction, String> {
         let s = self.settings()?;
         let token = self.token(self.mint.as_array())?;
         let accounts = vault::stake_bond_v3_accounts(
@@ -2220,18 +2238,36 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     pub(super) fn withdraw(&self, voter: &Address) -> Result<u64, String> {
-        let key = self.operator()?;
+        self.withdraw_to(voter, None)
+    }
+
+    /// The cold operator signs both the recipient and the exact token
+    /// account. The voter has no role in selecting either.
+    pub fn withdraw_to(&self, voter: &Address, payee: Option<&Address>) -> Result<u64, String> {
+        self.send(&[self.withdrawal_ix(voter, payee)?], &[self.operator()?], HEAVY_UNITS)
+    }
+
+    pub(crate) fn withdrawal_ix(&self, voter: &Address, payee: Option<&Address>) -> Result<Instruction, String> {
+        self.withdrawal_from(self.operator()?.pubkey(), voter, payee)
+    }
+
+    fn withdrawal_from(&self, owner: Pubkey, voter: &Address, payee: Option<&Address>) -> Result<Instruction, String> {
+        let data = match payee {
+            None => vault::encode_stake_withdraw_v3().to_vec(),
+            Some(recipient) if *recipient == [0; 32] => return Err("a zero withdrawal payee".into()),
+            Some(recipient) => vault::encode_stake_withdraw_to_v3(recipient).to_vec(),
+        };
         let token = self.token(self.mint.as_array())?;
         let accounts = vault::stake_withdraw_v3_accounts(
-            key.pubkey().to_bytes(),
+            owner.to_bytes(),
             self.stake_pool()?.to_bytes(),
             self.seat(voter)?.to_bytes(),
             self.bond_account.to_bytes(),
-            token.ata(key.pubkey().as_array()).to_bytes(),
+            token.ata(payee.unwrap_or(owner.as_array())).to_bytes(),
             self.mint.to_bytes(),
             token.program.to_bytes(),
         );
-        self.send(&[self.stake_ix(accounts, vault::encode_stake_withdraw_v3())?], &[key], HEAVY_UNITS)
+        self.stake_ix(accounts, data)
     }
 
     /// Take the bond of `voter` for two seals of one number, of the vault's log or of a batch. The record is by the key that votes, whoever paid for the bond, and the pool's own escrow pays the finder

@@ -14,7 +14,8 @@ Isolates validator stake bonds completely from `vault_node.so` user custody rese
    or `>= min_bond`) to `unbonding_amount`, sets `release_slot = Clock::slot + pool.unbond_slots`, and updates
    `total_active_stake` + `committee_root`.
 3. `OP_WITHDRAW_STAKE (3)` — Past `Clock::slot > release_slot` with `convicted == 0`, zeroes `unbonding_amount`
-   first, transfers `unbonding_amount` via `TransferChecked (12)` signed by `StakePool` PDA seeds, and closes
+   first, pays the operator or the wallet it names in bytes 1..33 of its signed instruction,
+   transfers `unbonding_amount` via `TransferChecked (12)` signed by `StakePool` PDA seeds, and closes
    `StakerRecord` to `operator_owner` when `bonded_amount == 0`.
 4. `OP_SLASH_EQUIVOCATION (4)` — Reads Solana's Ed25519 precompile sysvar (`Sysvar1nstructions...`), verifies
    two valid Ed25519 signatures by `voter_ed25519` on 112-byte `SSQRTFY1` messages for `pool.vault` with
@@ -40,6 +41,7 @@ def poolLen : Nat := 136
 def stakerRecordLen : Nat := 184
 def bondIxLen : Nat := 105
 def unbondIxLen : Nat := 9
+def withdrawToIxLen : Nat := 1 + 32
 def ratifySealLen : Nat := 112
 def ratifyTag : UInt64 := word "SSQRTFY1"
 
@@ -343,7 +345,7 @@ def withdrawStake : Stm :=
   let tokProg := acct 6
   .all [
     must 300 (eq (at_ countAt) 7),
-    must 301 (eq ixl 1),
+    need 301 [eq ixl 1, eq ixl (lit withdrawToIxLen)],
     signer 302 owner,
     must 303 (ne (w1 owner aWritable) 0),
     must 303 (ne (w1 sr aWritable) 0),
@@ -362,7 +364,13 @@ def withdrawStake : Stm :=
     identifyTokenProgram 311 tokProg,
     checkMintAcct 312 mintAcct tokProg (p + lit (aData + pMint)) (at_ sDecimals),
     ensurePoolBondAta owner p bondAta mintAcct tokProg false,
-    checkInitializedAta 313 destAta tokProg (p + lit (aData + pMint)) (owner + lit aKey),
+    -- The 1-byte instruction always returns the tokens to the operator.
+    -- A different recipient requires the operator's signature over its key.
+    .ite (eq ixl 1)
+      (checkInitializedAta 313 destAta tokProg (p + lit (aData + pMint)) (owner + lit aKey))
+      (.all [
+        nonzero 316 32 ixd 1,
+        checkInitializedAta 313 destAta tokProg (p + lit (aData + pMint)) (ixd + 1)]),
     -- Zero `unbonding_amount` FIRST, transfer via `TransferChecked (12)` signed by `StakePool` PDA, close if `bonded == 0`.
     .st .b8 sr (aData + srUnbonding) 0,
     put sPreBal (w8 bondAta (aData + tkAmount)),

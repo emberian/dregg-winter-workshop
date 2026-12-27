@@ -484,6 +484,11 @@ struct Flight {
     tally: Tally,
     /// Its block, where there are many producers. Then the batch is locked, and it is with the members for their keys alone.
     block: Option<Block>,
+    /// Stake that signed a producer's plain batch, frozen when its checked
+    /// lock enters the flight. The committee-only path has no stake table.
+    lock_stakes: Option<Vec<u64>>,
+    /// The accounts at those indices before an epoch handover.
+    payees: Vec<[u8; 32]>,
     releases: BTreeMap<u32, TicketRelease>,
     slot_keys: BTreeMap<u32, Release>,
     /// Post-lock lattice TIBE extraction state when `c.tibe` is active and the batch has slotted orders.
@@ -502,7 +507,9 @@ struct Sealed {
     /// What a member signs when it gives ([`batch_seal`]): the batch's inputs. Their signatures, what a quorum of them makes, and the seats whose signature the watchtowers were told.
     signed: AnchorSeal,
     votes: SealVotes,
-    seal: Option<SealWire>,
+    // Keep the exact weights with the first assembled certificate. On
+    // recovery an unfinished flight gathers both again from checked votes.
+    seal: Option<(SealWire, Vec<u64>)>,
     told: BTreeSet<u16>,
     /// What each member gave: its share, and its keys of the tickets in their order.
     shares: BTreeMap<u32, FlowBatchShare>,
@@ -2259,9 +2266,9 @@ impl Sequencer {
         WalRecord::GgmTicketRelease { log_seq: seq, batch_digest: [0; 32], tickets: tickets.iter().copied().collect(), tickets_wire: vec![] }
     }
 
-    /// What member `member` gave of what the locked batch `seq` has sealed. It counts with the member's signature of the batch's inputs, which the watchtowers are told where the stake is in a
-    /// program of its own: that program takes the bond of a member that signs for two batches of one number, and a watchtower finds the two only if it hears of each. Whoever sends something else than
-    /// its own counts for nothing.
+    /// Check the member's signature on the locked batch's inputs. Forward
+    /// each Ed25519 signature to the watchtowers, even on a network whose
+    /// vault cannot take the bond for a conflicting batch seal.
     fn counts(c: &Common, s: &mut Sealed, seq: u64, member: u32, g: Gave) -> Result<Effects, String> {
         let vote = g.seal.as_deref().and_then(AnchorVote::from_bytes).ok_or("what opens a batch, without its member's signature of the batch's inputs")?;
         if u32::from(vote.seat()) != member {
@@ -2271,8 +2278,7 @@ impl Sequencer {
         by.is_vote(&s.signed, &vote)?;
         let mut out = vec![];
         // The program reads Ed25519 signatures. A roster of more seats than those can be of signs with keys that it does not read.
-        if c.manifest.proof_programs().is_some()
-            && let AnchorVote::Ed25519 { seat, voter_pk, sig } = &vote
+        if let AnchorVote::Ed25519 { seat, voter_pk, sig } = &vote
             && s.told.insert(*seat)
         {
             out.push(to_all(BroadcastTarget::AllWatchtowers, WireMsg::anchor_signed(&s.signed, &[(*voter_pk, *sig)])));
@@ -2419,7 +2425,7 @@ impl Sequencer {
             let columns = &self.columns[&ticket_of(e)];
             hex::encode(tickets::Opening::encode(columns.values(), s.given.values().map(|r| &r[i])))
         }).collect();
-        Shows { seal: s.seal, tickets_hex }
+        Shows { seal: s.seal.map(|(wire, _)| wire), tickets_hex }
     }
 
     /// What the locked batch in flight lacks to be opened, for whoever looks at a network that stands still: that so many members have answered does not say that what they gave opens it.
@@ -3021,7 +3027,15 @@ impl Sequencer {
         let polkas = p.polka.iter().map(|q| (q.ballot.lane.round, q.clone())).collect();
         let sealed = Sealed::of(c, p.blind.lane.seq, p.public.as_slice(), &public)?;
         let tibe = (c.tibe.is_some() && p.blind.slotted().next().is_some()).then(|| TibeFlight::new(p.blind.lane.seq));
-        Ok(Flight { root: p.blind.root(), p, public, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), tibe, sealed, paid: None, paid_ms: None, waiting })
+        let lock_stakes = if c.chain.is_some() && sealed.is_none() {
+            p.lock.as_ref().and_then(|lock| {
+                let w = c.weighed_then(p.blind.lane.seq)?;
+                prover_market::lock_stakes(&w, lock.votes.iter().map(|(tick, _)| tick.member)).ok()
+            })
+        } else {
+            None
+        };
+        Ok(Flight { root: p.blind.root(), lock_stakes, payees: c.roster.clone(), p, public, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), tibe, sealed, paid: None, paid_ms: None, waiting })
     }
 
     /// What shows the members the lock of `b`. With the batch's public part where it has something sealed: by it they give what opens that.
@@ -4106,10 +4120,19 @@ impl Sequencer {
             // A draw of old fees and collection of new fees can occur in
             // the same batch, even when the closing balance is smaller.
             let fees = a.after.ledger.fees.checked_sub(a.meter.opening_fees).ok_or("fee balance fell after opening")?;
-            let weights = c.com.weights.as_ref().and_then(|w| w.range(..=seq).next_back()).map(|(_, w)| w.of.as_slice());
+            // Only the signers of the retained input seal earn that share.
+            // A plain batch has the lock certificate alone. Never substitute
+            // head count for an unknown producer table.
+            let weights = if c.chain.is_none() {
+                None
+            } else if let Some(sealed) = &f.sealed {
+                Some(sealed.seal.as_ref().ok_or("missing input seal for fee sharing")?.1.as_slice())
+            } else {
+                Some(f.lock_stakes.as_deref().ok_or("missing predecessor stake for the batch lock")?)
+            };
             let child_fees = inside.checked_mul(PROOF_FEE).ok_or("child fee overflow")?;
             let (_carrier, events) = prover_market::allocate(seq, fees, &a.meter, child_fees,
-                seat_bps, self.me(), &c.roster, weights)?;
+                seat_bps, self.me(), &f.payees, weights)?;
             events
         } else if mine {
             // A shared key publication costs the same even where the
@@ -5862,7 +5885,7 @@ mod tests {
         assert_eq!([0, 3_000, 3_001, 3_000 + trace + PROOF_FEE + 1].map(|f| of(1, f)), [0, 0, 1, trace + PROOF_FEE]);
     }
 
-    /// Where the stake is in a program of its own, the watchtowers hear of a member's signature of a locked batch's inputs when it comes with what the member gives, and once; and of nothing that is no
+    /// The watchtowers hear of a member's signature of a locked batch's inputs when it comes with what the member gives, and once (both on `stake.so` and on `--vault checks`), and of nothing that is no
     /// member's signature of these inputs.
     #[test]
     fn whoever_opens_a_batch_tells_the_watchtowers_what_each_member_signed() {
@@ -5902,9 +5925,11 @@ mod tests {
         };
         let (first, signed) = told(&beside, "wal");
         assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value([&signed]).unwrap());
-        // A vault that holds its stakes itself takes none for a batch's seals, and nobody is told of them.
+        // A vault that holds its stakes itself cannot slash for a batch's seals,
+        // but watchtowers still hear of them so they can raise a two_seals alert.
         let own = crate::config::NetworkManifest { custody: None, ..made.manifest.clone() };
-        assert!(told(&own, "own").0.is_empty());
+        let (own_first, own_signed) = told(&own, "own");
+        assert_eq!(serde_json::to_value(&own_first).unwrap(), serde_json::to_value([&own_signed]).unwrap());
     }
 
     /// A sequencer that went down after it logged a settlement and before the checkpoint makes that batch again, and lets go of its
@@ -6183,6 +6208,11 @@ mod tests {
             Sequencer::counts(c, &mut s, seq, u32::from(i), Gave { seal: Some(v.to_bytes()), ..Gave::default() }).unwrap();
         }
         assert_eq!(s.sealed_voters.len(), 4);
+        // Only the three signers in the first input seal earn its share.
+        let (wire, weights) = s.seal.as_ref().unwrap();
+        assert_eq!(weights, &[1, 1, 1, 0]);
+        let signed = wire.l1_anchor_signers().unwrap().unwrap();
+        assert_eq!(signed.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2]);
         let mut slots = BTreeMap::new();
         assert_eq!(s.next_zero_leak_attempt(&mut slots, 4, 3), Some((vec![0, 1, 2], 0)));
         s.zero_leak_faulted.insert(0);

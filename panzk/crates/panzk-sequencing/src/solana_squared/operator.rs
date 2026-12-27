@@ -42,6 +42,30 @@ pub fn roster_root(members: &[Address], stakes: &[u64]) -> [u8; 32] {
     HostKeccak256.keccak256(&b)
 }
 
+/// Project a single snapshot of voter-approved bonds onto the registered keys,
+/// in roster order. Missing records have zero weight. Extra records still belong
+/// to their owners but never enter either side of the quorum test. The wallet
+/// receives the result committed by the roster root, never a peer's live mask.
+pub fn voting_stakes(members: &[Address], bonds: impl IntoIterator<Item = (Address, u64)>) -> Option<(Vec<u64>, u64)> {
+    let mut places = std::collections::BTreeMap::new();
+    for (i, key) in members.iter().enumerate() {
+        if places.insert(*key, i).is_some() {
+            return None;
+        }
+    }
+    let mut weights = vec![None; members.len()];
+    let mut total = 0u64;
+    for (key, amount) in bonds {
+        if let Some(&i) = places.get(&key) {
+            if weights[i].replace(amount).is_some() {
+                return None;
+            }
+            total = total.checked_add(amount)?;
+        }
+    }
+    Some((weights.into_iter().map(Option::unwrap_or_default).collect(), total))
+}
+
 /// A quorum of `roster` signed `message`: counted under the roster's own numbers (Lean `Certified`), or by more than two thirds of the stake where the roster is one of stakes
 /// (Lean `Finality.Table.Quorum`).
 pub fn certified(roster: &Handoff, message: &[u8], cert: &Certificate) -> bool {
@@ -53,9 +77,14 @@ pub fn certified(roster: &Handoff, message: &[u8], cert: &Certificate) -> bool {
         }
         // Each place once, however often it signed.
         let places: BTreeSet<u32> = cert.signatures.iter().map(|s| s.0).collect();
-        let total = cert.stakes.iter().try_fold(0u64, |n, s| n.checked_add(*s));
-        let signed = places.iter().try_fold(0u64, |n, i| n.checked_add(*cert.stakes.get(*i as usize)?));
-        cert.stakes.len() == cert.members.len() && signed.zip(total).is_some_and(|(s, t)| quorum(s, t))
+        if cert.stakes.len() != cert.members.len() {
+            return false;
+        }
+        let Some((weights, total)) = voting_stakes(&cert.members, cert.members.iter().copied().zip(cert.stakes.iter().copied())) else {
+            return false;
+        };
+        let signed = places.iter().try_fold(0u64, |n, i| n.checked_add(*weights.get(*i as usize)?));
+        signed.is_some_and(|s| quorum(s, total))
     };
     roster.numbers_sound()
         && cert.members.len() == roster.committee_size as usize
@@ -165,6 +194,25 @@ mod tests {
         // More than two thirds of the stake is enough, in however few hands.
         assert!(ok(&staked, &signed(&STAKES, &[0])) && ok(&staked, &signed(&STAKES, &[0, 6])));
         assert!(!certified(&staked, b"another", &signed(&STAKES, &[0])));
+    }
+
+    #[test]
+    fn unregistered_bonds_never_change_the_quorum() {
+        let keys = members();
+        let bonds = [(keys[2], 1), ([0; 32], u64::MAX), (keys[0], 1), (keys[1], 1)];
+        let (weights, total) = voting_stakes(&keys, bonds).unwrap();
+        assert_eq!(weights, [1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(total, 3);
+        assert!(!certified(&entry(&[0; 7]), b"a header", &signed(&[0; 7], &[0, 1, 2, 3, 4, 5, 6])));
+        let pinned = entry(&weights);
+        assert!(!certified(&pinned, b"a header", &signed(&weights, &[0, 1])));
+        assert!(certified(&pinned, b"a header", &signed(&weights, &[0, 1, 2])));
+        assert!(voting_stakes(&[keys[0]; 2], bonds).is_none());
+        assert!(voting_stakes(&keys, [bonds[0]; 2]).is_none());
+        let mut duplicate = signed(&STAKES, &[0]);
+        duplicate.members[1] = duplicate.members[0];
+        let duplicate_root = roster_root(&duplicate.members, &STAKES);
+        assert!(!certified(&Handoff { members_root: duplicate_root, ..entry(&STAKES) }, b"a header", &duplicate));
     }
 
     #[test]

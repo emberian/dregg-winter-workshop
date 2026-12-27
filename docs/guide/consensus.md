@@ -58,24 +58,34 @@ A staker that holds the lock of a batch signs that its block is the next final o
 * Ticket envelopes and private orders at the pool need keys that are dealt in equal parts, one a producer. It says so and makes no network with them where no number of equal parts opens for every two thirds of the stake and for no third: `70,5,5,5,5,5,5` is made with `--no-pool --tickets 0` alone, and `40,25,20,10,5` with both, which three producers open. The number is of the stakes that `keygen` was given. Stake that moves later does not change it.
 * When work stalls without a quorum, the lottery alone can grow an unlocked suffix. The returning quorum can lock the suffix under the viability, pivot and voting assumptions of `CertifiedGrowth.lock_keeps_what_grew`.
 
-**Such a network is closed to new stakers today, and nothing on Solana keeps them out.** The producers that `keygen` named are the only ones with keys to vote. Whoever has the network's token can bond a stake on Solana. At the start the producers have all of it, and the faucet gives none, so nobody else has what a producer did not give them. Whoever does can bond it, and from the epoch whose table has it that stake counts in the total and votes for nothing. If a third of the total does not vote, whether it is a stranger's or of a producer that never returns, no batch locks: nothing more is certified or settled, and there is no way on. Watch the table of stakes, and do not put value on such a network until stakers can register keys to vote.
+**A bond alone does not make a producer.** On a proof vault with `stake.so`, a voter signs its first bond. Only voters on the producer roster count in the node's voting table. A bond outside that roster stays in escrow and can be withdrawn. The explorer reports all bonds in `staked` and the voting total in `voting_stake`. A registration signature proves control of the voting key at registration. It gives no guarantee that the producer still answers.
+
+The legacy vault counts every bond in its epoch total, including stake outside the roster. On either network a third of the voting weight going silent can still prevent a lock. The network has no automatic way to replace that weight today.
 
 **What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, or a promise where Solana settled another batch. The whole stake goes: 90% burnt, 10% to whoever showed it. The vault would also take a stake for a strip of data that is not the header's, but nodes sign the data they serve as another message than the one the vault reads, so today that costs nobody a stake: a watchtower only prints a warning. Stake that stands behind a convicted staker goes too, for two statements of one number.
 
-**By default nobody pays a staker.** A producer or a staker can lose the whole stake and earns nothing, and only whoever shows a fault is paid. A producer whose file has `provers_share_fees = true` divides the fees of the batches that it makes: [half of what is left after data and proofs is its own, and the stakers share the rest by stake](provers.md#getting-paid). It pays that out of its own purse.
+**Conflicting batch seals.** Watchtowers report two different Ed25519 input seals signed by one voter for the same batch. Only `stake.so` takes a bond for this evidence. On a vault opened with `--vault checks`, the alert does not take the bond or prevent a later report for conflicting log seals.
 
-**The key on the producer's machine is the whole stake.** One Ed25519 key signs the blocks, puts the stake in, takes it out and names the account it is paid back to. Whoever copies it can take the stake out to an account of their own, and there is no second key to stop that with. Until there is, keep no more behind such a key than you would leave on that machine.
+**Who earns fees.** With `provers_share_fees = true`, the producer sets aside publication and proving costs and takes `prices.seat_bps` of the surplus. On a producer network the signers in the first input certificate split the committee share by stake. A batch without a separate input certificate uses its lock signers. The operator's [payment journal](provers.md) credits their voting addresses after checking the batch and pays from `payer.key` after settlement once an address has earned 0.001 SOL. This is voluntary and off by default. The vault does not enforce these payments.
 
-**At most about 24 stakers can make a certificate.** Solana takes all the signatures of one in one transaction. With 36 equal stakes a quorum is 25 signers, and nothing would settle. `keygen` makes at most seven producers.
+**Who controls a bond.** With `stake.so`, use [separate funding and voting keys](key-handling.md). The cold funder puts up the tokens, starts withdrawal and signs the release. By default the tokens go back to the funder. On a vault running the updated stake program the funder can add `--payee <wallet>` to `release` to name another wallet with an existing associated token account for the stake mint. The hot voter approves registration, proposes and votes. Someone who copies the hot key can sign two conflicting seals and cost the entire bond. They cannot unbond it or redirect the repayment. The record is tied to that voter.
 
-A stake that leaves is at risk until the second epoch after the present one is over, and then for the vault's `--unbond-slots`. An epoch has 1,032,192 slots of the ledger. At 0.4 seconds per Solana slot, an epoch lasts about 4.8 days with `--slot-len 1` and about 24 days with `--slot-len 5`. `stake` says how long it would be before it takes anything.
+**To replace a voter**, fully unbond it with the funder key and wait past its release slot. Use `stake-approve` on the new voter's machine and `stake-submit` on the funder's machine as in [key handling](key-handling.md). Add `--replace <old-voter-address> --amount <entire-unbonded-amount>` on both commands. The old voter need not sign. Withdrawal to the funder and registration of the new voter happen in one Solana transaction. If either instruction fails, the old bond stays put.
+
+A prospective producer outside the roster can also register using those two commands with `--amount` alone. The approval includes its public draw key. The candidate has no vote or share of fees until admitted to a producer roster. Changing the key on a bond does not transfer a committee seat.
+
+The legacy vault and a single-key bond still give the producer's key control of the money. In the legacy vault it also names the repayment account. The following withdrawal commands and epoch delay apply to that vault.
+
+**The legacy vault takes about 24 signers at most per certificate.** Solana takes all the signatures of one in one transaction. With 36 equal stakes a quorum is 25 signers, and nothing would settle. `keygen` makes at most seven producers.
+
+In the legacy vault, a stake that leaves is at risk until the second epoch after the present one is over, and then for the vault's `--unbond-slots`. An epoch has 1,032,192 slots of the ledger. At 0.4 seconds per Solana slot, an epoch lasts about 4.8 days with `--slot-len 1` and about 24 days with `--slot-len 5`. `stake` says how long it would be before it takes anything.
 
 ```sh
 solana-squared unstake --manifest network.toml --staker-key keys/operator.key     # all of it, or --amount; says the slot it is at risk until
 solana-squared release --manifest network.toml --payer-key <key> --staker <its address>
 ```
 
-After that slot anybody can send `release`, which pays the token account that the staker named. Both work in a frozen vault too. `stake --amount` adds to a stake that is there, and `--behind` has it stand behind another staker. The amounts are in the token's least units.
+In the legacy vault, after that slot anybody can send `release`, which pays the token account that the staker named. Both work in a frozen vault too. `stake --amount` adds to a stake that is there, and `--behind` has it stand behind another staker. The amounts are in the token's least units.
 
 ### A stake of your own
 
@@ -196,7 +206,7 @@ A committee has keys for the batches of one epoch: `--max-seqs`, or `--first-epo
 
 The new secrets are in `wal/committee-<n>/epoch-secrets`, so a copy of `keys` does not bring them back. A member that lost its directory makes new keys, and votes again once a batch has brought them.
 
-Not built: a hand-over to more or fewer seats, and one where stakers certify.
+The private-order share protocol can hand over between different committee sizes up to 128 seats. This does not resize a running producer roster or admit a newly bonded staker to certify batches.
 
 By hand, for a member whose node is down:
 

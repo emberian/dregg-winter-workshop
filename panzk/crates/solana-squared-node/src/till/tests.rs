@@ -314,6 +314,46 @@ fn a_busy_network_pays_its_provers() {
     assert!(l.balance(&[0xC7; 32]).unwrap() >= LEAST);
 }
 
+#[test]
+fn only_the_sealing_stake_is_paid_after_settlement() {
+    use panzk_zkvm::solana_squared::blind_seq::Weights;
+    let w = Weights { total: 6, of: vec![3, 2, 1], before: vec![] };
+    assert!(prover_market::lock_stakes(&w, [0, 0, 2]).is_err());
+    assert!(prover_market::lock_stakes(&w, [0, 1, 3]).is_err());
+    let weights = prover_market::lock_stakes(&w, [1, 0, 1]).unwrap();
+    assert_eq!(weights, [3, 2, 0]);
+    let later = Weights { total: 3, of: vec![0, 2, 1], before: vec![(6, w.of)] };
+    assert_eq!(prover_market::lock_stakes(&later, [0, 1]).unwrap(), weights);
+
+    let both = Weights { total: 4, of: vec![0, 3, 1], before: vec![(7, vec![3, 3, 1])] };
+    assert_eq!(prover_market::lock_stakes(&both, [0, 1]).unwrap(), [3, 3, 0]);
+    let passive = Weights { total: 4, of: vec![0, 3, 1], before: vec![] };
+    assert_eq!(prover_market::lock_stakes(&passive, [0, 1]).unwrap(), [0, 3, 0]);
+
+    let n = net();
+    let l = opened(&n);
+    let dir = tempfile::tempdir().unwrap();
+    let members = [[0xA7; 32], [0xB7; 32], [0xC7; 32]];
+    let balances = || members.map(|k| l.balance(&k).unwrap());
+    let (carrier, events) = prover_market::allocate(0, 5 * LEAST + 1, &Default::default(), 0, 0,
+        [0xD7; 32], &members, Some(&weights)).unwrap();
+    assert_eq!(carrier, 0);
+    for pass in 0..3 {
+        let mut t = Till::open(dir.path()).unwrap();
+        for &e in &events {
+            t.hears(e, 0).unwrap();
+        }
+        if pass == 0 {
+            assert_eq!(t.pay(&l).unwrap(), 0);
+            assert_eq!(balances(), [0; 3]);
+            continue;
+        }
+        t.hears(Event::Settled { next: 1 }, 0).unwrap();
+        assert_eq!(t.pay(&l).unwrap(), if pass == 1 { 5 * LEAST + 1 } else { 0 });
+        assert_eq!(balances(), [3 * LEAST, 2 * LEAST + 1, 0]);
+    }
+}
+
 /// Each is paid once, when it has earned enough, whatever stops the process: with the payment written and not sent, or sent and not known to be.
 #[test]
 fn a_prover_is_paid_once() {

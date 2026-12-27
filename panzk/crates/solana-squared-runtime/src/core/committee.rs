@@ -1726,7 +1726,7 @@ impl Seat {
             None
         };
         drop(inputs);
-        let tells = sealed.zip(how.seal.as_ref()).and_then(|(of, seal)| Self::tells(c, &of, seal));
+        let tells = sealed.zip(how.seal.as_ref()).and_then(|(of, seal)| Self::tells(&of, seal));
         if public.inbox == inbox {
             c.queued(seq, inbox, &public)?;
         }
@@ -1923,10 +1923,9 @@ impl Seat {
         })
     }
 
-    /// The signatures of a quorum of those who gave what opens a batch, under its inputs `of`, for the watchtowers of a network whose stake is in a program of its own. Whoever opens a batch has to show
-    /// them to those who sign its header, and need tell nobody else: so a seat that signed for two batches of one number is found by what the members that checked either tell, whoever opened the two.
-    fn tells(c: &Common, of: &AnchorSeal, seal: &SealWire) -> Option<NodeEffect> {
-        c.manifest.proof_programs()?;
+    /// Forward the checked signatures even on a vault that cannot slash
+    /// for batch seals. Only the watchtower decides which faults L1 takes.
+    fn tells(of: &AnchorSeal, seal: &SealWire) -> Option<NodeEffect> {
         let SealWire::Ed25519 { signers } = seal else { return None };
         let key = |(_, k, s): &(u16, String, String)| Some((<[u8; 32]>::try_from(hex::decode(k).ok()?).ok()?, <[u8; 64]>::try_from(hex::decode(s).ok()?).ok()?));
         let by: Vec<_> = signers.iter().filter_map(key).collect();

@@ -264,11 +264,15 @@ impl Sealers {
 
     /// The seal of a quorum, if `votes` have one.
     pub fn assemble(&self, seal: &AnchorSeal, votes: &[AnchorVote]) -> Option<SealWire> {
+        SealWire::of(&self.witness(seal, votes)?)
+    }
+
+    fn witness(&self, seal: &AnchorSeal, votes: &[AnchorVote]) -> Option<WitnessSeal> {
         // Before anything is proved.
         if !self.reached(votes.iter().map(|v| u32::from(v.seat()))) {
             return None;
         }
-        SealWire::of(&WitnessSeal::assemble_auto(seal, self.now(), self.qax, votes).ok()?)
+        WitnessSeal::assemble_auto(seal, self.now(), self.qax, votes).ok()
     }
 
     /// That a quorum sealed `seal`, now or before somebody was convicted.
@@ -298,7 +302,7 @@ impl SealVotes {
         &self.seats
     }
 
-    pub(crate) fn take(&mut self, by: &Arc<Sealers>, seal: &AnchorSeal, vote: AnchorVote) -> Result<Option<SealWire>, String> {
+    pub(crate) fn take(&mut self, by: &Arc<Sealers>, seal: &AnchorSeal, vote: AnchorVote) -> Result<Option<(SealWire, Vec<u64>)>, String> {
         by.is_vote(seal, &vote)?;
         let stake = |i: u16| by.now().seats.get(usize::from(i)).map_or(0, |s| s.stake);
         if self.by.as_ref().is_none_or(|old| !Arc::ptr_eq(old, by)) {
@@ -312,7 +316,9 @@ impl SealVotes {
         if !quorum(self.signed, by.total) {
             return Ok(None);
         }
-        Ok(by.assemble(seal, &self.votes))
+        let Some(witness) = by.witness(seal, &self.votes) else { return Ok(None) };
+        let Some(wire) = SealWire::of(&witness) else { return Ok(None) };
+        Ok(Some((wire, witness.signing_stakes(by.now()))))
     }
 }
 
@@ -863,6 +869,28 @@ pub enum WitnessSeal {
 }
 
 impl WitnessSeal {
+    /// Only for the witness assembled locally from verified votes. Read the
+    /// actual signers, since assembly can leave some votes out.
+    fn signing_stakes(&self, roster: &AnchorRoster) -> Vec<u64> {
+        let mut paid = vec![0; roster.seats.len()];
+        match self {
+            Self::Ed25519 { signers, .. } => {
+                for &(seat, _, _) in signers {
+                    let i = usize::from(seat);
+                    paid[i] = roster.seats[i].stake;
+                }
+            }
+            Self::QAx { stmt, .. } => {
+                for ((weight, seat), signed) in paid.iter_mut().zip(&roster.seats).zip(&stmt.bits) {
+                    if *signed {
+                        *weight = seat.stake;
+                    }
+                }
+            }
+        }
+        paid
+    }
+
     /// Assemble an Ed25519 Witness `Seal` (`<= 27` seats) once `> 2/3` raw unmasked stake (`2 * active < 3 * signed`) has voted.
     pub fn assemble_ed25519(seal: &AnchorSeal, roster: &AnchorRoster, votes: &[AnchorVote]) -> Result<Self, AnchorError> {
         let active_stake = roster.active_stake();
@@ -1549,9 +1577,9 @@ mod tests {
         assert!(seen.contains(1) && !seen.contains(2));
         let heavy = Arc::new(by([3, 2, 1, 1], 7));
         let changed = seen.take(&heavy, &seal, sign(&seal, 0)).unwrap();
-        assert_eq!(changed, heavy.assemble(&seal, &votes(2)));
+        assert_eq!(changed, Some((heavy.assemble(&seal, &votes(2)).unwrap(), vec![3, 2, 0, 0])));
         assert_eq!(seen.signed, 5);
-        assert_eq!(seen.take(&equal, &seal, sign(&seal, 2)).unwrap(), Some(wire.clone()));
+        assert_eq!(seen.take(&equal, &seal, sign(&seal, 2)).unwrap(), Some((wire.clone(), vec![1, 1, 1, 0])));
         roster.check(&wire, &seal).unwrap();
         // Three of four are no quorum where they have two thirds of the stake, or where somebody without a seat has the rest; and two are one where they have more.
         assert!(by([2, 1, 1, 2], 6).check(&wire, &seal).is_err() && by([1; 4], 5).check(&wire, &seal).is_err());
@@ -1627,6 +1655,9 @@ mod tests {
         }
         let cert = WitnessSeal::assemble_qax(&seal, &roster, params, kinds, &votes).unwrap();
         cert.verify(&seal, &roster).unwrap();
+        let paid = cert.signing_stakes(&roster);
+        assert_eq!(paid[..67], [10; 67]);
+        assert_eq!(paid[67..], [0; 33]);
 
         // Unified inputs_chain binds straight into RootPublicFrame alongside roster_or_qax_root.
         let mut chain = UnifiedInputsChain::genesis();

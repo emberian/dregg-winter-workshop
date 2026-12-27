@@ -336,6 +336,8 @@ impl Twice {
     const BLOCKS: &'static str = "blocks";
     const STATEMENTS: &'static str = "statements";
     const SEALS: &'static str = "seals";
+    // An alert alone must not occupy the slot of a slashable log fault.
+    const BATCH_ALERT: &'static str = "batch-alert";
 
     /// Whether the program that holds this network's stakes takes one for it. A vault that holds them itself does for each kind, but for the seals of a batch, which it does not read. The program that
     /// holds stakes and nothing else takes a bond for two seals of one number, of the log or of a batch, and for nothing else.
@@ -527,21 +529,22 @@ impl Tower {
     /// A seal of the vault's log, and who signed it. Whoever signed another of the same number loses its stake; the rest is remembered. Anybody may send one, so a signer that has no stake is passed over and one bad
     /// signature takes nothing from the others.
     ///
-    /// Where the stake is in a program of its own, the seals of a batch's inputs are taken as well: that program takes a bond for two of one batch, as for two of one entry, and never for one of each.
+    /// Batch and log numbers have separate windows. All vaults can report
+    /// conflicting batch seals. Only stake.so takes a bond for them.
     fn sealed(&mut self, c: &Common, seal: &str, signers: &[(String, String)]) -> Result<Effects, String> {
         let seal = AnchorSeal::from_bytes(&decode_hex_exact::<ANCHOR_SEAL_BYTES>("a seal", seal)?).ok_or("not a seal")?;
         let own = c.manifest.proof_programs().is_some();
-        let batch = own && seal.vault == batch_domain(&c.env.instance);
+        let batch = seal.vault == batch_domain(&c.env.instance);
         if !batch && seal.vault != c.env.instance {
             return Err("not a seal of this vault's log".into());
         }
-        if !own && c.chain.is_none() {
+        if !own && !batch && c.chain.is_none() {
             return Err("nobody seals this vault's log with a stake".into());
         }
         let l1 = c.l1.as_ref().ok_or("L1 was not seen yet")?;
         // The numbers near which a seal is remembered. A vault whose stake is elsewhere keeps no log: its batches are the numbers there are, and they are sealed ahead of the one that L1 waits for by as
         // many as are made while one is proved, which the chain says where this node follows it.
-        let (settled, next) = if own {
+        let (settled, next) = if own || batch {
             (l1.seq, c.chain.as_ref().map_or(0, |k| k.next_seq()).max(l1.seq.saturating_add(BATCHES_UNSETTLED)))
         } else {
             (l1.log_seq, l1.log_seq)
@@ -550,8 +553,15 @@ impl Tower {
         for (key, signature) in signers {
             let (Ok(voter), Ok(signature)) = (decode_hex_exact::<32>("a key", key), decode_hex_exact::<64>("a signature", signature)) else { continue };
             // Of the stake's own program it is what the program can still take: nothing of a voter that it convicted, or that has left.
-            let staked = if own { at_risk(l1, &voter) } else { c.chain.as_ref().is_some_and(|k| k.has_staked(&voter)) };
-            if !staked || self.faults.contains_key(&(voter, Twice::SEALS)) {
+            let eligible = if own {
+                at_risk(l1, &voter)
+            } else if batch {
+                c.roster.contains(&voter)
+            } else {
+                c.chain.as_ref().is_some_and(|k| k.has_staked(&voter))
+            };
+            let kind = if batch && !own { Twice::BATCH_ALERT } else { Twice::SEALS };
+            if !eligible || self.faults.contains_key(&(voter, kind)) {
                 continue;
             }
             let seen = if batch { &mut self.batches } else { &mut self.seals };
@@ -581,7 +591,9 @@ impl Tower {
 
     /// Keep a fault that is new, on the disk before anything else, and show it to L1.
     fn fault(&mut self, c: &Common, staker: [u8; 32], twice: Twice, says: impl FnOnce() -> NodeEffect) -> Result<Effects, String> {
-        let of = (staker, twice.kind());
+        let taken = twice.is_taken(c);
+        let kind = if !taken && matches!(&twice, Twice::Seals(_)) { Twice::BATCH_ALERT } else { twice.kind() };
+        let of = (staker, kind);
         if self.faults.contains_key(&of) {
             return Ok(vec![]);
         }
@@ -590,7 +602,6 @@ impl Tower {
         }
         let mut out = vec![says()];
         // What L1 takes nothing for is said once to whoever listens, and is kept for no showing.
-        let taken = twice.is_taken(c);
         // With a disk that takes nothing it is shown all the same, for as long as this node runs.
         if taken && let Some(Err(e)) = self.records.as_mut().map(|r| r.put(&record_of(&staker, of.1), &twice.to_bytes())) {
             out.push(alert("disk", format!("a fault that this node was told is not on its disk: {e}")));

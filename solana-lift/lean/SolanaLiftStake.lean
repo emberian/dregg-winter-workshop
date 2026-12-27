@@ -14,5 +14,5 @@ def main (args : List String) : IO UInt32 := do
     IO.FS.writeBinFile out made.elf
     let ops := (Stake.all.instructions.map (·.1)).mergeSort
     IO.FS.writeFile opcodes ("".intercalate (ops.map fun n => s!"{n}\n"))
-    IO.println s!"{out}: {made.elf.size} bytes, {ops.length} instructions"
+    IO.println s!"{out}: {made.elf.size} bytes, {ops.length} opcodes, operator withdrawals of 1 or {Stake.withdrawToIxLen} bytes"
     return 0

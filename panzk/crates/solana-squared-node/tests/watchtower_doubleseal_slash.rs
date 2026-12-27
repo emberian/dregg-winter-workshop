@@ -68,6 +68,45 @@ fn wait_for_stake(base: &str, amount: u64) {
 }
 
 #[test]
+fn checks_reports_batch_equivocation_without_masking_a_log_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        drawn: Some([0x39; 32]), producers: vec![3, 2, 2, 1], seats: 8,
+        pool: false, tickets: 0, max_seqs: 4, provers: 1, relays: Some(0),
+        custody: false, execution: L1ExecutionKind::in_room("open"),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    assert!(m.custody.is_none());
+    let program = std::env::var_os("SOLANA_SQUARED_SBF_SO").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"));
+    let l1 = solana_squared_node::cli::bootstrap_l1(m, &std::fs::read(program).unwrap(), &made.keys_dir).unwrap();
+    l1.warp_slots(m.slot_len).unwrap();
+    let was = l1.observe_vault().unwrap();
+    let key = load_ed25519_signing_key(made.keys_dir.join("committee-2.ed25519.key")).unwrap();
+    let voter = key.verifying_key().to_bytes();
+    let mut tower = NodeCore::open(&RoleConfig::load(&made.watchtower).unwrap(), m).unwrap();
+    quiet(&mut tower, NodeIn::L1Observed(was.clone()));
+    let vault = m.vault_address().unwrap();
+    let a = batch_seal(&vault, was.seq, b"batch A").unwrap();
+    let b = batch_seal(&vault, was.seq, b"batch B").unwrap();
+    let input = |s: &AnchorSeal| peer(s, &vote(2, &key, s));
+    quiet(&mut tower, input(&a));
+    quiet(&mut tower, input(&a));
+    quiet(&mut tower, peer(&b, &vote(2, &key, &a)));
+    let found = tower.handle(input(&b)).unwrap();
+    assert_eq!(found.iter().filter(|e| matches!(e, NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) if kind == "two_seals")).count(), 1);
+    assert!(submissions(&found).is_empty());
+    quiet(&mut tower, input(&b));
+
+    // No collision with the slashable domain, even at the same number.
+    let log = |s| AnchorSeal { vault, log_seq: was.log_seq, ..s };
+    quiet(&mut tower, input(&log(a)));
+    let slash = tower.handle(input(&log(b))).unwrap();
+    assert!(matches!(submissions(&slash).as_slice(), [L1Action::Slash { staker, .. }] if *staker == voter));
+}
+
+#[test]
 fn watchtower_slashes_batch_equivocation_on_stake_so() {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {

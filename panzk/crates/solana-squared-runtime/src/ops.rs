@@ -272,6 +272,9 @@ pub enum Ops {
         signer_key: PathBuf,
         #[arg(long)]
         amount: Option<u64>,
+        /// Replace a fully unbonded voter after its release slot, in the same transaction.
+        #[arg(long, value_parser = address)]
+        replace: Option<Pubkey>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -285,11 +288,14 @@ pub enum Ops {
         staker: Pubkey,
         #[arg(long)]
         amount: Option<u64>,
+        /// Replace a fully unbonded voter after its release slot, in the same transaction.
+        #[arg(long, value_parser = address)]
+        replace: Option<Pubkey>,
         #[arg(long)]
         approval: PathBuf,
     },
-    /// Put up a stake, add to one that is there, or have it stand behind another staker. The amount goes out of the staker's token account, and the stake comes back to that one. Whoever has no
-    /// `$DREGG` on a test network gets a bond of it from the network's faucet, once.
+    /// Put up a stake, add to one that is there, or have it stand behind another staker. With separate funding and voting keys, the funder pays and controls withdrawal.
+    /// A bond outside the producer roster has no voting weight.
     Stake {
         #[command(flatten)]
         by: StakeKey,
@@ -319,6 +325,9 @@ pub enum Ops {
         manifest: PathBuf,
         #[arg(long, visible_aliases = ["funder-key", "cold-authority-key"])]
         payer_key: PathBuf,
+        /// Wallet whose existing associated token account receives the bond (stake.so only). Defaults to the funder.
+        #[arg(long, value_parser = address)]
+        payee: Option<Pubkey>,
         /// Voter's public address.
         #[arg(long, value_parser = address)]
         staker: Pubkey,
@@ -575,8 +584,8 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let way = below.split('/').filter(|_| !below.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
             escape(&by, at, to, leaving::By { signer_key: signer_key.as_deref(), one_time_key: one_time_key.as_deref(), recovery_code: recovery_code.as_deref(), number, mint, bridge_ledger: None, program_key: program_key.as_deref(), spl_account: spl_account.as_deref(), home_below: home_below.as_deref(), treasury: treasury.as_deref(), legs: legs.as_deref(), lamports, step, leaves }, &way, below_state.as_deref(), from, kept.as_deref(), &stripe_peer)
         }
-        Ops::StakeApprove { manifest, funder, signer_key, amount, out } => said(bond::approve(&manifest, funder, &signer_key, amount, &out)?),
-        Ops::StakeSubmit { manifest, funder_key, staker, amount, approval } => said(bond::submit(&manifest, &funder_key, staker, amount, &approval)?),
+        Ops::StakeApprove { manifest, funder, signer_key, amount, replace, out } => said(bond::approve(&manifest, funder, &signer_key, amount, replace, &out)?),
+        Ops::StakeSubmit { manifest, funder_key, staker, amount, replace, approval } => said(bond::submit(&manifest, &funder_key, staker, amount, replace, &approval)?),
         Ops::Stake { by, signer_key: Some(key), amount, .. } => said(bond::register(&by, &key, amount)?),
         Ops::Stake { by, signer_key: None, amount, behind } => {
             let m = NetworkManifest::load(&by.manifest)?;
@@ -594,7 +603,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
             said(stake(&l1, &me, amount.ok_or("--amount: how much is added, or 0")?, behind)?)
         }
         Ops::Unstake { by, staker, amount } => said(bond::unbond(&by, staker, amount)?),
-        Ops::Release { manifest, payer_key, staker } => said(bond::collect(&manifest, &payer_key, staker)?),
+        Ops::Release { manifest, payer_key, staker, payee } => said(bond::collect(&manifest, &payer_key, staker, payee)?),
     }
 }
 
