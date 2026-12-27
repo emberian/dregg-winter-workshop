@@ -289,6 +289,17 @@ impl GlobalVerifier {
         Ok(())
     }
 
+    /// Atomically verify and record a sequential batch of spends (Lean `GlobalNullifiers.stepBatch`).
+    /// Leaves `self` unchanged if any spend fails.
+    pub fn spend_batch(&mut self, spends: &[GlobalSpend]) -> Result<(), Refusal> {
+        let mut next_state = self.clone();
+        for s in spends {
+            next_state.spend(s)?;
+        }
+        *self = next_state;
+        Ok(())
+    }
+
     /// Frozen-vault non-membership check (Lean `frozenAccepts`): verifies `o` opens a live gap
     /// (`o.idx < self.next`) containing `global_nullifier(nk)` against `(self.depth, self.root)`.
     pub fn accept_opened(&self, nk: &[u8; 32], o: &Opening) -> Result<(), Refusal> {
@@ -712,6 +723,30 @@ impl GlobalArchive {
         (self.next as usize) * 100
     }
 
+    /// Extract the 66-byte [`GlobalVerifier`] projection `(depth, root, next)` for stateless validators.
+    pub fn verifier(&self) -> GlobalVerifier {
+        GlobalVerifier {
+            start_depth: self.depth.min(START_DEPTH),
+            max_depth: self.max_depth,
+            depth: self.depth,
+            root: self.root(),
+            next: self.next,
+        }
+    }
+
+    /// Atomically insert a batch of nullifiers in deterministic order (Lean `GlobalNullifiers.stepBatch`),
+    /// returning sequential [`GlobalSpend`] witnesses (handling same-gap splits and mid-batch depth doublings).
+    /// Leaves `self` unchanged on any error.
+    pub fn provision_batch(&mut self, nfs: &[[u8; 32]]) -> Result<Vec<GlobalSpend>, Refusal> {
+        let mut next_archive = self.clone();
+        let mut out = Vec::with_capacity(nfs.len());
+        for nf in nfs {
+            out.push(next_archive.insert(nf)?);
+        }
+        *self = next_archive;
+        Ok(out)
+    }
+
     /// Test helper: build a cryptographically valid persistent tree with `target_next` live gaps
     /// (`target_next - 1` sorted dummy nullifiers) bottom-up in `O(target_next)` time, so depth
     /// doublings (`next = 65_536`) and large-scale persistent-sharing benchmarks (`next = 1_000_000`)
@@ -971,6 +1006,323 @@ pub fn global_spend_from_bytes(b: &[u8]) -> Option<GlobalSpend> {
     Some(GlobalSpend { nk, insert })
 }
 
+// --- Stateless O(k * depth) Multi-Insert Witness Rebaser (Lean `GlobalNullifiers.stepBatch`) ---
+
+/// Little-endian ordering wrapper matching [`cmp_digest50`] (MSB = byte 49).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeDigest50(Digest50);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PartialOrd for LeDigest50 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Ord for LeDigest50 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_digest50(&self.0, &other.0)
+    }
+}
+
+/// Stateless deterministic multi-insert witness rebaser (`GlobalNullifiers.stepBatch`).
+///
+/// Given a pre-batch 66-byte [`GlobalVerifier`] and `k` concurrent [`GlobalSpend`] witnesses
+/// independently proved against the **same** pre-batch root (by spenders or archival mirrors),
+/// rebases them in `O(k * depth)` RAM — with **ZERO [`GlobalArchive`]** — into sequential
+/// [`GlobalSpend`] witnesses accepted by [`GlobalVerifier::spend_batch`].
+///
+/// Handles:
+/// * Multiple spends landing in **distinct gaps** whose Merkle paths were invalidated by earlier
+///   inserts in the same batch;
+/// * Multiple spends landing in the **exact same pre-batch gap** (in any arrival order: ascending,
+///   descending, or arbitrary permutation);
+/// * Spends in **adjacent gaps**;
+/// * **Mid-batch automatic depth doubling** (`next == 2^depth -> depth + 1`);
+/// * Deterministic refusal (`Err(Refusal::Insert)`) of intra-batch duplicate nullifiers or forged
+///   pre-state witnesses.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct GlobalBatchRebaser;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GlobalBatchRebaser {
+    /// Rebase `pre_spends` (all computed against the same pre-batch `verifier` state) into
+    /// sequential [`GlobalSpend`] witnesses ready for [`GlobalVerifier::spend_batch`].
+    pub fn rebase_batch(
+        verifier: &GlobalVerifier,
+        pre_spends: &[GlobalSpend],
+    ) -> Result<Vec<GlobalSpend>, Refusal> {
+        use std::collections::BTreeMap;
+
+        if pre_spends.is_empty() {
+            return Ok(Vec::new());
+        }
+        // If the pre-batch tree is full (`next == 2^depth`), concurrent pre-state witnesses were
+        // generated against the single post-grow state `(depth + 1, hash(root, empty[depth]), next)`.
+        let mut base = verifier.clone();
+        base.maybe_grow()?;
+        let base_depth = base.depth;
+        let base_root = base.root;
+        let base_next = base.next;
+        let max_depth = base.max_depth;
+        let zeros = zero_table();
+
+        // 1. Validate every incoming pre-state witness against the exact common pre-batch root.
+        for w in pre_spends {
+            let x = global_nullifier(&w.nk);
+            verify_single_insert(base_depth, &base_root, base_next, &x, &w.insert)
+                .ok_or(Refusal::Insert)?;
+        }
+
+        // 2. Build a sparse Merkle overlay of size O(k * depth) storing known (height, node_idx) -> hash.
+        let mut nodes: BTreeMap<(usize, u64), Digest50> = BTreeMap::new();
+        fn record_checked(
+            nodes: &mut BTreeMap<(usize, u64), Digest50>,
+            h: usize,
+            idx: u64,
+            val: Digest50,
+        ) -> Result<(), Refusal> {
+            match nodes.get(&(h, idx)) {
+                Some(&existing) if existing != val => Err(Refusal::Insert),
+                Some(_) => Ok(()),
+                None => {
+                    nodes.insert((h, idx), val);
+                    Ok(())
+                }
+            }
+        }
+
+        let install_head_path = |nodes: &mut BTreeMap<(usize, u64), Digest50>,
+                                 slot: u64,
+                                 leaf_hash: Digest50,
+                                 sibs: &[Digest50]|
+         -> Result<(), Refusal> {
+            if sibs.len() != base_depth {
+                return Err(Refusal::Insert);
+            }
+            let mut cur = leaf_hash;
+            if let Some(&old) = nodes.get(&(0, slot)) {
+                if old != cur {
+                    return Err(Refusal::Insert);
+                }
+            } else {
+                nodes.insert((0, slot), cur);
+            }
+            for (h, &sib) in sibs.iter().enumerate() {
+                let sib_idx = (slot >> h) ^ 1;
+                if let Some(&old) = nodes.get(&(h, sib_idx)) {
+                    if old != sib {
+                        return Err(Refusal::Insert);
+                    }
+                } else {
+                    nodes.insert((h, sib_idx), sib);
+                }
+                cur = if (slot >> h) & 1 == 0 {
+                    hash_node(&cur, &sib)
+                } else {
+                    hash_node(&sib, &cur)
+                };
+                let parent_idx = slot >> (h + 1);
+                if let Some(&old) = nodes.get(&(h + 1, parent_idx)) {
+                    if old != cur {
+                        return Err(Refusal::Insert);
+                    }
+                } else {
+                    nodes.insert((h + 1, parent_idx), cur);
+                }
+            }
+            if cur != base_root {
+                return Err(Refusal::Insert);
+            }
+            Ok(())
+        };
+
+        // Install all head paths (all verified against base_root) and record initial pre-batch gaps.
+        let mut gaps: BTreeMap<LeDigest50, (u64, Digest50)> = BTreeMap::new();
+        for w in pre_spends {
+            let ([run], [head, _]) = (w.insert.runs.as_slice(), w.insert.updates.as_slice()) else {
+                return Err(Refusal::Insert);
+            };
+            install_head_path(&mut nodes, run.slot, run.pre_leaf.hash(), &head.siblings)?;
+            match gaps.get(&LeDigest50(run.pre_leaf.lo)) {
+                Some(&(s, hi)) if s != run.slot || hi != run.pre_leaf.hi => {
+                    return Err(Refusal::Insert);
+                }
+                Some(_) => {}
+                None => {
+                    gaps.insert(LeDigest50(run.pre_leaf.lo), (run.slot, run.pre_leaf.hi));
+                }
+            }
+        }
+
+        // Recover the exact pre-batch (`base_root`) append frontier along `base_next` from `pre_spends[0]`.
+        // Every sibling of `base_next` NOT on `slot_0`'s path is unchanged between `base_root` and `cut_root_0`,
+        // while any sibling ON `slot_0`'s path is already recorded in `nodes` from `install_head_path`.
+        {
+            let ([run0], [_, app0]) =
+                (pre_spends[0].insert.runs.as_slice(), pre_spends[0].insert.updates.as_slice())
+            else {
+                return Err(Refusal::Insert);
+            };
+            let slot0 = run0.slot;
+            record_checked(&mut nodes, 0, base_next, GapLeaf::EMPTY.hash())?;
+            let mut cur = GapLeaf::EMPTY.hash();
+            for (h, &app_sib) in app0.siblings.iter().enumerate() {
+                let sib_idx = (base_next >> h) ^ 1;
+                let true_sib = if sib_idx == (slot0 >> h) {
+                    *nodes.get(&(h, sib_idx)).ok_or(Refusal::Insert)?
+                } else {
+                    record_checked(&mut nodes, h, sib_idx, app_sib)?;
+                    app_sib
+                };
+                cur = if (base_next >> h) & 1 == 0 {
+                    hash_node(&cur, &true_sib)
+                } else {
+                    hash_node(&true_sib, &cur)
+                };
+                record_checked(&mut nodes, h + 1, base_next >> (h + 1), cur)?;
+            }
+            if cur != base_root {
+                return Err(Refusal::Insert);
+            }
+        }
+
+        // Helper: read a node from the overlay; subtrees strictly >= `base_next` not yet written are provably `zeros[h]`.
+        let get_node = |nodes: &BTreeMap<(usize, u64), Digest50>,
+                        h: usize,
+                        idx: u64|
+         -> Result<Digest50, Refusal> {
+            if let Some(&v) = nodes.get(&(h, idx)) {
+                return Ok(v);
+            }
+            let subtree_start = idx.checked_shl(h as u32).unwrap_or(u64::MAX);
+            if subtree_start >= base_next {
+                Ok(zeros[h])
+            } else {
+                Err(Refusal::Insert)
+            }
+        };
+
+        let read_path = |nodes: &BTreeMap<(usize, u64), Digest50>,
+                         depth: usize,
+                         leaf_idx: u64|
+         -> Result<Vec<Digest50>, Refusal> {
+            let mut sibs = Vec::with_capacity(depth);
+            for h in 0..depth {
+                sibs.push(get_node(nodes, h, (leaf_idx >> h) ^ 1)?);
+            }
+            Ok(sibs)
+        };
+
+        let set_leaf = |nodes: &mut BTreeMap<(usize, u64), Digest50>,
+                        depth: usize,
+                        leaf_idx: u64,
+                        leaf_hash: Digest50|
+         -> Result<Digest50, Refusal> {
+            nodes.insert((0, leaf_idx), leaf_hash);
+            let mut cur = leaf_hash;
+            for h in 0..depth {
+                let sib = get_node(nodes, h, (leaf_idx >> h) ^ 1)?;
+                cur = if (leaf_idx >> h) & 1 == 0 {
+                    hash_node(&cur, &sib)
+                } else {
+                    hash_node(&sib, &cur)
+                };
+                nodes.insert((h + 1, leaf_idx >> (h + 1)), cur);
+            }
+            Ok(cur)
+        };
+
+        // 3. Sequentially rebase every spend in deterministic batch order (`stepBatch`).
+        let mut cur_depth = base_depth;
+        let mut cur_root = base_root;
+        let mut cur_next = base_next;
+        let mut out = Vec::with_capacity(pre_spends.len());
+
+        for w in pre_spends {
+            if cur_next == (1u64 << cur_depth) {
+                if cur_depth >= max_depth {
+                    return Err(Refusal::Full);
+                }
+                let grown_root = hash_node(&cur_root, &zeros[cur_depth]);
+                nodes.insert((cur_depth, 0), cur_root);
+                nodes.insert((cur_depth, 1), zeros[cur_depth]);
+                cur_depth += 1;
+                cur_root = grown_root;
+                nodes.insert((cur_depth, 0), cur_root);
+            }
+
+            let x = global_nullifier(&w.nk);
+            let (&LeDigest50(lo), &(slot, hi)) =
+                gaps.range(..LeDigest50(x)).next_back().ok_or(Refusal::Insert)?;
+            if cmp_digest50(&lo, &x) != Ordering::Less || cmp_digest50(&x, &hi) != Ordering::Less {
+                return Err(Refusal::Insert);
+            }
+            let pre_leaf = GapLeaf { lo, hi };
+            let new_head = GapLeaf { lo, hi: x };
+            let new_tail = GapLeaf { lo: x, hi };
+
+            let head_sibs = read_path(&nodes, cur_depth, slot)?;
+            if merkle_root_from_path(pre_leaf.hash(), slot, &head_sibs) != cur_root {
+                return Err(Refusal::Insert);
+            }
+            let cut_root = set_leaf(&mut nodes, cur_depth, slot, new_head.hash())?;
+
+            let app_sibs = read_path(&nodes, cur_depth, cur_next)?;
+            if merkle_root_from_path(GapLeaf::EMPTY.hash(), cur_next, &app_sibs) != cut_root {
+                return Err(Refusal::Insert);
+            }
+            let post_root = set_leaf(&mut nodes, cur_depth, cur_next, new_tail.hash())?;
+            let post_next = cur_next + 1;
+
+            gaps.insert(LeDigest50(lo), (slot, x));
+            gaps.insert(LeDigest50(x), (cur_next, hi));
+
+            let insert = BatchInsertWitness {
+                statement: BatchInsertStatement {
+                    depth: cur_depth,
+                    pre_state_digest: nft_state_digest(&cur_root, cur_next),
+                    post_state_digest: nft_state_digest(&post_root, post_next),
+                    nullifiers: vec![x],
+                },
+                pre_root: cur_root,
+                post_root,
+                pre_next_free_idx: cur_next,
+                post_next_free_idx: post_next,
+                runs: vec![GapRun { slot, pre_leaf, nullifiers: vec![x] }],
+                updates: vec![
+                    SlotUpdateWitness {
+                        idx: slot,
+                        old_leaf: pre_leaf,
+                        new_leaf: new_head,
+                        siblings: head_sibs,
+                        old_root: cur_root,
+                        new_root: cut_root,
+                    },
+                    SlotUpdateWitness {
+                        idx: cur_next,
+                        old_leaf: GapLeaf::EMPTY,
+                        new_leaf: new_tail,
+                        siblings: app_sibs,
+                        old_root: cut_root,
+                        new_root: post_root,
+                    },
+                ],
+            };
+            out.push(GlobalSpend { nk: w.nk, insert });
+            cur_root = post_root;
+            cur_next = post_next;
+        }
+
+        // Self-check against a pure stateless `GlobalVerifier`.
+        let mut check = verifier.clone();
+        check.spend_batch(&out)?;
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1204,5 +1556,70 @@ mod tests {
         assert_eq!(new_open.siblings.len(), 3);
         assert!(old_open.check(2, &old_root, &global_nullifier(&probe)));
         assert!(new_open.check(3, &grown.root(), &global_nullifier(&probe)));
+    }
+
+    #[test]
+    fn stateless_batch_rebaser_handles_same_gap_adjacent_gap_and_mid_batch_growth() {
+        // 1. Genesis single gap (KEY_MIN, KEY_MAX) at start_depth=2 (capacity 4, next=1):
+        //    Submit 6 concurrent spends ALL proved against genesis (same gap!), crossing
+        //    depth 2 -> 3 (at next=4) AND depth 3 -> 4 (at next=8) in one batch — with ZERO archive!
+        let base_archive = GlobalArchive::with_bounds(2, 5);
+        let base_verifier = GlobalVerifier::with_bounds(2, 5);
+        let batch_nks: Vec<[u8; 32]> = (100u64..106).map(nk).collect();
+        // Independently build each pre-state witness against the SAME genesis archive!
+        let pre_spends: Vec<GlobalSpend> = batch_nks
+            .iter()
+            .map(|k| base_archive.clone().insert(k).unwrap())
+            .collect();
+        // Verify we have both ascending and descending `global_nullifier` orderings in the same gap.
+        let keys: Vec<Digest50> = batch_nks.iter().map(global_nullifier).collect();
+        assert!(
+            keys.windows(2).any(|w| cmp_digest50(&w[0], &w[1]) == Ordering::Less)
+                && keys.windows(2).any(|w| cmp_digest50(&w[0], &w[1]) == Ordering::Greater),
+            "test batch must cover both ascending and descending same-gap splits",
+        );
+
+        let rebased = GlobalBatchRebaser::rebase_batch(&base_verifier, &pre_spends).unwrap();
+        assert_eq!(rebased.len(), batch_nks.len());
+
+        // Stateless GlobalVerifier advances via stepBatch and matches a full GlobalArchive bit-for-bit!
+        let mut v_stateless = base_verifier.clone();
+        v_stateless.spend_batch(&rebased).unwrap();
+        let mut full_archive = base_archive.clone();
+        let archival_spends = full_archive.provision_batch(&batch_nks).unwrap();
+        assert_eq!(rebased, archival_spends, "stateless rebaser must produce bit-identical witnesses to full archive");
+        assert_eq!(v_stateless.commitment(), full_archive.commitment());
+        assert_eq!((v_stateless.depth(), v_stateless.next()), (3, 7));
+
+        // 2. Non-genesis tree with multiple populated gaps at boundary next == 2^depth (depth=3, next=8):
+        //    First insert one more to reach next == 8, then rebase a batch of 5 concurrent spends
+        //    landing in distinct, adjacent, and identical gaps while crossing 3 -> 4 -> 5!
+        let extra = nk(200);
+        let s_extra = full_archive.insert(&extra).unwrap();
+        v_stateless.spend(&s_extra).unwrap();
+        assert_eq!((v_stateless.depth(), v_stateless.next()), (3, 8));
+
+        let batch2_nks: Vec<[u8; 32]> = (201u64..210).map(nk).collect();
+        let pre_spends2: Vec<GlobalSpend> = batch2_nks
+            .iter()
+            .map(|k| full_archive.clone().insert(k).unwrap())
+            .collect();
+        let rebased2 = GlobalBatchRebaser::rebase_batch(&v_stateless, &pre_spends2).unwrap();
+        v_stateless.spend_batch(&rebased2).unwrap();
+        let archival2 = full_archive.provision_batch(&batch2_nks).unwrap();
+        assert_eq!(rebased2, archival2);
+        assert_eq!(v_stateless.commitment(), full_archive.commitment());
+        assert_eq!((v_stateless.depth(), v_stateless.next()), (5, 17));
+
+        // 3. Intra-batch duplicate nullifier is deterministically refused.
+        let dup_nks = [nk(301), nk(302), nk(301)];
+        let dup_pre: Vec<GlobalSpend> = dup_nks
+            .iter()
+            .map(|k| full_archive.clone().insert(k).unwrap())
+            .collect();
+        assert_eq!(GlobalBatchRebaser::rebase_batch(&v_stateless, &dup_pre), Err(Refusal::Insert));
+
+        // 4. Forged pre-state witness (stale root) is deterministically refused.
+        assert_eq!(GlobalBatchRebaser::rebase_batch(&v_stateless, &pre_spends[..1]), Err(Refusal::Insert));
     }
 }

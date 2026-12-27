@@ -1,0 +1,2 @@
+masp-stateless	panzk-notes	lib	-	solana_squared::global_nullifiers::tests::	light	-	--nocapture
+masp-stateless	dsig-solana-wire	lib	std	note_out::tests::open_masp_authenticates_ports_isolates_native_takes_and_blocks_legacy_reinterpretation	light	-	--exact

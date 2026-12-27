@@ -232,6 +232,15 @@ pub fn right_binding(vault: &Key, scope: &Key, to: &Key, asset: u64, units: u64)
     short(&digest50_framed(b"solana-squared.frozen-right/v1", &[vault, scope, to, &asset.to_le_bytes(), &units.to_le_bytes()]))
 }
 
+/// Domain-separated binding for a non-native asset leaving a frozen Unified MASP vault.
+/// Matches `panzk_notes::solana_squared::shielded_note::masp_exit_binding`.
+pub fn masp_exit_binding(vault: &Key, scope: &Key, to: &Key, asset: u64, out: u64) -> Key {
+    short(&digest50_framed(
+        b"solana-squared.masp-frozen-exit/v1",
+        &[vault, scope, to, &asset.to_le_bytes(), &out.to_le_bytes()],
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn asset_statement(h: &impl Keccak256Oracle, anchor: &Key, scope: &Key, nfs: &[Key; 2], made: &[Key; 3], asset: &Key, out: u64, binding: &Key) -> Key {
     const WORDS: usize = 37;
@@ -297,10 +306,36 @@ pub struct NoteOut {
     /// Settled global nullifier tree depth (`START_DEPTH..=MAX_DEPTH`) and leaf count (`1..=2^depth`).
     depth: u64,
     next: u64,
-    /// Reserved zero words (keeps `RUN_LEN == 512` aligned with `SolanaLift.Shown.EscapeItem`).
-    reserved0: u64,
+    /// Asset ID for Unified MASP runs (`0` for native SOL and all legacy `open`/`open_leg`/`open_right` runs;
+    /// nonzero `Asset` for non-native MASP exits, blocking native [`Self::takes`] structurally).
+    pub asset: u64,
+    /// Reserved zero word (keeps `RUN_LEN == 512` aligned with `SolanaLift.Shown.EscapeItem`).
     reserved1: u64,
     phase: u64,
+}
+
+/// Authenticated non-native MASP asset payout produced by [`NoteOut::takes_asset`] (when the
+/// settled per-asset balance was authenticated directly from the frozen state's account record `pt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetPayout {
+    pub account: Key,
+    pub asset: u64,
+    pub to: Key,
+    pub units: u64,
+    pub nfs: [Key; 2],
+}
+
+/// Proof-of-burn receipt produced by [`NoteOut::burn_masp`] for a non-native MASP asset whose
+/// reserve balance is tracked in an external multi-asset `State` / `OwingPort` settlement program.
+/// Never carries a native SOL payout; downstream settlement MUST independently check `units`
+/// against an authenticated settled per-asset balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaspBurn {
+    pub account: Key,
+    pub asset: u64,
+    pub to: Key,
+    pub units: u64,
+    pub nfs: [Key; 2],
 }
 
 /// A finished spend for redemption. Only burn() constructs this after
@@ -320,6 +355,145 @@ impl NoteOut {
 
     pub fn open_right(h: &impl Keccak256Oracle, payer: &Key, vault: &Key, state: &[u8], inbox: u64, inst: &Dg, data: &[u8]) -> Res<Self> {
         Self::begin(h, payer, vault, state, inbox, inst, data, true)
+    }
+
+    /// Begin a frozen-vault exit run from a Unified MASP account (`solana-squared.vk.shielded-masp/v1`,
+    /// `word(0) == 0`) with **zero caller-trusted balance arguments**:
+    /// - For native SOL (`asset == 0`): authenticates `port` directly from `pt[1]` in `wind_out::account`
+    ///   and enforces `out <= port`; paid ONLY via [`Self::takes`].
+    /// - For an in-record non-native asset (`asset != 0` held in `pt[0] == 2 && pt[2] == asset`):
+    ///   authenticates `port` directly from `pt[3]` in `wind_out::account` and enforces `out <= port`;
+    ///   blocked from native [`Self::takes`] (`self.asset != 0`) and paid ONLY via [`Self::takes_asset`].
+    ///
+    /// For additional non-native MASP assets whose balances live in a multi-asset `State` / `OwingPort`
+    /// cell outside the single-slot `pt`, use [`Self::open_masp_burn`] + [`Self::burn_masp`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_masp(
+        h: &impl Keccak256Oracle,
+        payer: &Key,
+        vault: &Key,
+        state: &[u8],
+        inbox: u64,
+        inst: &Dg,
+        asset: u64,
+        data: &[u8],
+    ) -> Res<Self> {
+        Self::begin_masp(h, payer, vault, state, inbox, inst, asset, data, false)
+    }
+
+    /// Begin a proof-of-burn run for a non-native asset (`asset != 0`) from a Unified MASP account
+    /// (`solana-squared.vk.shielded-masp/v1`, `word(0) == 0`) whose reserve lives in a multi-asset
+    /// `State` / `OwingPort` settlement layer outside the single-slot `pt`. Sets `port = u64::MAX`
+    /// (`>= LIMIT`) so BOTH [`Self::takes`] and [`Self::takes_asset`] structurally refuse it;
+    /// callers obtain a [`MaspBurn`] via [`Self::burn_masp`] and enforce per-asset reserve conservation
+    /// against the authenticated settled multi-asset state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_masp_burn(
+        h: &impl Keccak256Oracle,
+        payer: &Key,
+        vault: &Key,
+        state: &[u8],
+        inbox: u64,
+        inst: &Dg,
+        asset: u64,
+        data: &[u8],
+    ) -> Res<Self> {
+        if asset == 0 {
+            return Err(Refused::Amount);
+        }
+        Self::begin_masp(h, payer, vault, state, inbox, inst, asset, data, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_masp(
+        h: &impl Keccak256Oracle,
+        payer: &Key,
+        vault: &Key,
+        state: &[u8],
+        inbox: u64,
+        inst: &Dg,
+        asset: u64,
+        data: &[u8],
+        burn_only: bool,
+    ) -> Res<Self> {
+        let mut r = Reader(data);
+        let (to, out) = (key_at(&mut r)?, shape(r.u64())?);
+        let (anchor, nfs) = (key_at(&mut r)?, [key_at(&mut r)?, key_at(&mut r)?]);
+        let made = [key_at(&mut r)?, key_at(&mut r)?, key_at(&mut r)?];
+        let key_asset = asset_of(r.0)?;
+        if key_asset != 0 {
+            return Err(Refused::Key);
+        }
+        let k = shape(r.take(KEY))?;
+        let [account, x, m, _, commitment, pt] = wind_out::account(state, inbox, &mut r).map_err(|e| match e {
+            crate::claim_run::Refused::Shape => Refused::Shape,
+            _ => Refused::Account,
+        })?;
+        if !r.0.is_empty() {
+            return Err(Refused::Shape);
+        }
+        if !matches!(m[0], 5 | 6) {
+            return Err(Refused::Account);
+        }
+        let (words, way) = (&k[150..222], &k[222..]);
+        let word = |i: usize| u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+        let tier = way[64];
+        if dg(&digest50_framed(b"solana-squared.vk.shielded-masp/v1", &[&k[..50], &k[50..100], &k[100..150], words, way])[..32]) != x
+            || word(5) != START_DEPTH as u64
+            || word(6) != MAX_DEPTH as u64
+            || !matches!(tier, TIER_EVERYDAY80 | TIER_STANDARD128)
+        {
+            return Err(Refused::Key);
+        }
+        if out == 0 || out >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        let port = if burn_only {
+            u64::MAX
+        } else if asset == 0 {
+            let native_bal = if pt[0] == 0 { 0 } else { pt[1] };
+            if native_bal >= LIMIT || out > native_bal {
+                return Err(Refused::Amount);
+            }
+            native_bal
+        } else {
+            if pt[0] != 2 || pt[2] != asset {
+                return Err(Refused::Amount);
+            }
+            let tok_bal = pt[3];
+            if tok_bal >= LIMIT || out > tok_bal {
+                return Err(Refused::Amount);
+            }
+            tok_bal
+        };
+        if nfs[0] == nfs[1] {
+            return Err(Refused::Twice);
+        }
+        let sc = scope(inst, &account);
+        let bind = masp_exit_binding(vault, &sc, &to, asset, out);
+        let statement = asset_statement(h, &anchor, &sc, &nfs, &made, bytes(&[asset, 0, 0, 0]), out, &bind);
+        Ok(NoteOut {
+            payer: *payer,
+            vault: *vault,
+            account: *bytes(&account),
+            to,
+            verifier: way[..32].try_into().expect("32 bytes"),
+            vk: way[32..64].try_into().expect("32 bytes"),
+            statement,
+            nfs,
+            anchor,
+            commitment: *bytes(&commitment),
+            extra: [0; 32],
+            open: [0; 50],
+            port,
+            out,
+            tier: tier as u64,
+            depth: 0,
+            next: 0,
+            asset,
+            reserved1: 0,
+            phase: STATE,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -373,6 +547,7 @@ impl NoteOut {
         let word = |i: usize| u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().expect("8 bytes"));
         let tier = way[64];
         if dg(&digest50_framed(b"solana-squared.vk.shielded/v5", &[&k[..50], &k[50..100], &k[100..150], words, way])[..32]) != x
+            || word(0) == 0
             || word(5) != START_DEPTH as u64
             || word(6) != MAX_DEPTH as u64
             || !matches!(tier, TIER_EVERYDAY80 | TIER_STANDARD128)
@@ -402,7 +577,7 @@ impl NoteOut {
             tier: tier as u64,
             depth: 0,
             next: 0,
-            reserved0: 0,
+            asset: 0,
             reserved1: 0,
             phase: STATE,
         })
@@ -500,18 +675,59 @@ impl NoteOut {
         Ok(())
     }
 
-    /// Lean `takes` and `Moves.note`, but for the nullifiers' own records, which the caller makes, each for the first time: the lamports `to`
-    /// is paid out of the frozen `vault`, and what has left the account then, with two more shown of it. `went` is what left it before,
-    /// and it stands where it was settled. `receipt` is what the program `verifier` returned.
+    /// Lean `takes` and `Moves.note`, for **native SOL exits ONLY** (`self.asset == 0`, `self.port < LIMIT`).
+    /// Structurally refuses any non-native MASP exit (`self.asset != 0`) and any burn-only run.
     pub fn takes(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res<(u64, Went)> {
-        if self.port >= LIMIT { return Err(Refused::Amount); }
+        if self.asset != 0 || self.port >= LIMIT { return Err(Refused::Amount); }
         self.verify(vault, to, went, verifier, receipt)?;
         let after = went.less(self.out, self.port).map_err(|_| Refused::Amount)?;
         Ok((self.out, Went { shown: after.shown.wrapping_add(2), ..after }))
     }
 
+    /// Pay out a non-native MASP asset (`expected_asset != 0`) whose reserve balance was authenticated
+    /// directly from the frozen state's account record (`pt[0] == 2 && pt[2] == expected_asset`).
+    /// Uses an independent per-asset `went_asset` counter and rejects native SOL or mismatched assets.
+    pub fn takes_asset(
+        &self,
+        vault: &Key,
+        to: &Key,
+        expected_asset: u64,
+        went_asset: Went,
+        verifier: &Key,
+        receipt: &[u8],
+    ) -> Res<(AssetPayout, Went)> {
+        if expected_asset == 0 || self.asset != expected_asset || self.port >= LIMIT {
+            return Err(Refused::Amount);
+        }
+        self.verify(vault, to, went_asset, verifier, receipt)?;
+        let after = went_asset.less(self.out, self.port).map_err(|_| Refused::Amount)?;
+        Ok((
+            AssetPayout { account: self.account, asset: self.asset, to: self.to, units: self.out, nfs: self.nfs },
+            Went { shown: after.shown.wrapping_add(2), ..after },
+        ))
+    }
+
+    /// Emit a [`MaspBurn`] proof-of-burn receipt for a non-native MASP asset (`expected_asset != 0`)
+    /// opened via [`Self::open_masp_burn`]. Never draws native lamports; downstream multi-asset
+    /// settlement MUST enforce `units` against its own authenticated per-asset reserve balance.
+    pub fn burn_masp(
+        &self,
+        vault: &Key,
+        to: &Key,
+        expected_asset: u64,
+        went: Went,
+        verifier: &Key,
+        receipt: &[u8],
+    ) -> Res<MaspBurn> {
+        if expected_asset == 0 || self.asset != expected_asset || self.port != u64::MAX {
+            return Err(Refused::Amount);
+        }
+        self.verify(vault, to, went, verifier, receipt)?;
+        Ok(MaspBurn { account: self.account, asset: self.asset, to: self.to, units: self.out, nfs: self.nfs })
+    }
+
     pub fn burn(&self, vault: &Key, to: &Key, went: Went, verifier: &Key, receipt: &[u8]) -> Res<Burn> {
-        if self.port >> 63 != 1 { return Err(Refused::Amount); }
+        if self.asset != 0 || self.port >> 63 != 1 { return Err(Refused::Amount); }
         self.verify(vault, to, went, verifier, receipt)?;
         Ok(Burn { account: self.account, asset: self.port, units: self.out })
     }
@@ -547,7 +763,7 @@ impl NoteOut {
         let at = 8 + 32 * 12;
         // The six bytes after the root stay zero.
         out[at..at + 50].copy_from_slice(&self.open);
-        let words = [self.port, self.out, self.tier, self.depth, self.next, self.reserved0, self.reserved1, self.phase];
+        let words = [self.port, self.out, self.tier, self.depth, self.next, self.asset, self.reserved1, self.phase];
         out[at + 56..].chunks_exact_mut(8).zip(words).for_each(|(o, w)| o.copy_from_slice(&w.to_le_bytes()));
     }
 
@@ -573,7 +789,7 @@ impl NoteOut {
             tier: word(2),
             depth: word(3),
             next: word(4),
-            reserved0: word(5),
+            asset: word(5),
             reserved1: word(6),
             phase: word(7),
         })
@@ -846,5 +1062,108 @@ mod tests {
         assert_eq!(begun().items(&far), Err(Refused::Spent));
         assert_eq!(begun().items(&opens[..opens.len() - 1]), Err(Refused::Shape));
         assert_eq!(begun().items(&[opens.as_slice(), &[0]].concat()), Err(Refused::Order));
+    }
+
+    #[test]
+    fn open_masp_authenticates_ports_isolates_native_takes_and_blocks_legacy_reinterpretation() {
+        const ASSET_A: u64 = 0x351D_0000_0000_0001;
+        const ASSET_B: u64 = 0x351D_0000_0000_0002;
+        let mk_masp_world = |vk_tag: &[u8], pt: Dg| -> World {
+            let mut w = world();
+            let words: Vec<u8> = [0u64, 0, 0, 1, 2, START_DEPTH as u64, MAX_DEPTH as u64, 1 << 12, 300]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let key = [&[1; 50][..], &[2; 50], &[3; 50], &words, &VERIFIER, &VK, &[TIER_EVERYDAY80]].concat();
+            let x = dg(&digest50_framed(vk_tag, &[&key[..50], &key[50..100], &key[100..150], &words, &key[222..]])[..32]);
+            w.key = key;
+            let n = w.notes();
+            let tail = &n[n.len() - 66..];
+            let nullifiers = digest50_framed(b"solana-squared.global-nullifiers/v1", &[&tail[0..8], &tail[8..58], &tail[58..66]]);
+            let cm = dg(&digest50_framed(b"solana-squared.shielded/v3", &[&[3; 50], w.anchors.as_flattened(), &nullifiers])[..32]);
+            let rec = [ACCOUNT, x, [5, 0, 0, 0], ZERO, cm, pt];
+            let v = lone(digit(&place(&ACCOUNT), 0), chain_from(ZERO, &rec));
+            let a = chain_from(ZERO, &[v, [7; 4], [2, 3, 0, 0]]);
+            w.state = wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]]));
+            let blocks = [[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], EMPTY.as_flattened()].concat();
+            w.account = blocks.iter().flat_map(|v| v.to_le_bytes()).collect();
+            w
+        };
+
+        // 1. MASP-4: Legacy `vk.shielded/v5` with `word(0) == 0` is refused by BOTH `open` AND `open_masp`!
+        let legacy_zero = mk_masp_world(b"solana-squared.vk.shielded/v5", [1, 1_000, 0, 0]);
+        let lz_spend = legacy_zero.spend(400, &[0x52; 32], &NFS);
+        assert_eq!(NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &legacy_zero.state, 3, &INST, &lz_spend), Err(Refused::Key));
+        assert_eq!(NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &legacy_zero.state, 3, &INST, 0, &lz_spend), Err(Refused::Key));
+        assert_eq!(NoteOut::open_masp_burn(&HostKeccak256, &PAYER, &VAULT, &legacy_zero.state, 3, &INST, ASSET_A, &lz_spend), Err(Refused::Key));
+
+        // Legacy 2-asset world (`word(0) = 7`) is refused by `open_masp`!
+        let legacy = world();
+        assert_eq!(
+            NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &legacy.state, 3, &INST, 7, &legacy.spend(400, &[0x52; 32], &NFS)),
+            Err(Refused::Key),
+        );
+
+        // 2. Settled MASP account holding 1,000 SOL and 700 ASSET_A in authenticated `pt = [2, 1000, ASSET_A, 700]`.
+        let w = mk_masp_world(b"solana-squared.vk.shielded-masp/v1", [2, 1_000, ASSET_A, 700]);
+        let opens = w.openings(&NFS);
+        let spend400 = w.spend(400, &[0x52; 32], &NFS);
+        let spend701 = w.spend(701, &[0x52; 32], &NFS);
+        let spend1001 = w.spend(1_001, &[0x52; 32], &NFS);
+
+        // MASP account (`vk.shielded-masp/v1`) is refused by legacy `NoteOut::open`!
+        assert_eq!(NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, &spend400), Err(Refused::Key));
+
+        // 3. Native SOL exit (`asset == 0`): bounded strictly by authenticated `pt[1] = 1,000`!
+        assert_eq!(NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, 0, &spend1001), Err(Refused::Amount));
+        let mut run_sol = NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, 0, &spend400).unwrap();
+        assert_eq!((run_sol.asset, run_sol.port), (0, 1_000));
+        run_sol.items(&w.notes()).unwrap();
+        run_sol.items(&opens).unwrap();
+        let rcpt_sol = [&RECEIPT_MAGIC[..], &VK, &run_sol.statement, &1u16.to_le_bytes(), &[TIER_EVERYDAY80, 0], &[9; 4]].concat();
+        assert_eq!(run_sol.takes(&VAULT, &TO, Went::default(), &VERIFIER, &rcpt_sol).unwrap().0, 400);
+        assert_eq!(run_sol.takes(&VAULT, &TO, Went { paid: 601, ..Went::default() }, &VERIFIER, &rcpt_sol), Err(Refused::Amount));
+        // Native SOL run cannot call `takes_asset` or `burn_masp`!
+        assert_eq!(run_sol.takes_asset(&VAULT, &TO, ASSET_A, Went::default(), &VERIFIER, &rcpt_sol), Err(Refused::Amount));
+        assert_eq!(run_sol.burn_masp(&VAULT, &TO, ASSET_A, Went::default(), &VERIFIER, &rcpt_sol), Err(Refused::Amount));
+
+        // 4. In-record non-native ASSET_A exit: bounded strictly by authenticated `pt[3] = 700`!
+        //    Requesting 701 (> settled 700) OR wrong asset ASSET_B (not in `pt`) FAILS BEFORE ANY PAYOUT!
+        assert_eq!(NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, ASSET_A, &spend701), Err(Refused::Amount));
+        assert_eq!(NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, ASSET_B, &spend400), Err(Refused::Amount));
+        let mut run_a = NoteOut::open_masp(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, ASSET_A, &spend400).unwrap();
+        assert_eq!((run_a.asset, run_a.port), (ASSET_A, 700));
+        assert_ne!(run_a.statement, run_sol.statement);
+        // Serialization preserves `run_a.asset` across transactions!
+        let mut raw = [0u8; RUN_LEN];
+        run_a.write(&mut raw);
+        run_a = NoteOut::read(&raw).unwrap();
+        assert_eq!(run_a.asset, ASSET_A);
+        run_a.items(&w.notes()).unwrap();
+        run_a.items(&opens).unwrap();
+        let rcpt_a = [&RECEIPT_MAGIC[..], &VK, &run_a.statement, &1u16.to_le_bytes(), &[TIER_EVERYDAY80, 0], &[9; 4]].concat();
+        // CRITICAL SECURITY CONTROL (FINDING-MASP-FROZEN-PORT): non-native run MUST NEVER succeed through native `takes()`!
+        assert_eq!(run_a.takes(&VAULT, &TO, Went::default(), &VERIFIER, &rcpt_a), Err(Refused::Amount));
+        assert_eq!(run_a.burn_masp(&VAULT, &TO, ASSET_A, Went::default(), &VERIFIER, &rcpt_a), Err(Refused::Amount));
+        // Wrong `expected_asset` on `takes_asset` is refused; right `expected_asset` succeeds within authenticated `pt[3] = 700`!
+        assert_eq!(run_a.takes_asset(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_a), Err(Refused::Amount));
+        let (payout, went_a1) = run_a.takes_asset(&VAULT, &TO, ASSET_A, Went::default(), &VERIFIER, &rcpt_a).unwrap();
+        assert_eq!((payout.asset, payout.units, went_a1.paid), (ASSET_A, 400, 400));
+        // Exceeding settled `pt[3] = 700` on a second withdrawal of 400 is refused!
+        assert_eq!(run_a.takes_asset(&VAULT, &TO, ASSET_A, went_a1, &VERIFIER, &rcpt_a), Err(Refused::Amount));
+
+        // 5. External multi-asset burn-only run (`open_masp_burn` for ASSET_B): NEVER succeeds through `takes` OR `takes_asset`!
+        let mut run_b = NoteOut::open_masp_burn(&HostKeccak256, &PAYER, &VAULT, &w.state, 3, &INST, ASSET_B, &spend400).unwrap();
+        assert_eq!((run_b.asset, run_b.port), (ASSET_B, u64::MAX));
+        assert_ne!(run_b.statement, run_a.statement);
+        run_b.items(&w.notes()).unwrap();
+        run_b.items(&opens).unwrap();
+        let rcpt_b = [&RECEIPT_MAGIC[..], &VK, &run_b.statement, &1u16.to_le_bytes(), &[TIER_EVERYDAY80, 0], &[9; 4]].concat();
+        assert_eq!(run_b.takes(&VAULT, &TO, Went::default(), &VERIFIER, &rcpt_b), Err(Refused::Amount));
+        assert_eq!(run_b.takes_asset(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_b), Err(Refused::Amount));
+        // Wrong receipt (`rcpt_a` for ASSET_A) is refused on `burn_masp` for ASSET_B!
+        assert_eq!(run_b.burn_masp(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_a), Err(Refused::Receipt));
+        let burned = run_b.burn_masp(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_b).unwrap();
+        assert_eq!((burned.asset, burned.units), (ASSET_B, 400));
     }
 }
