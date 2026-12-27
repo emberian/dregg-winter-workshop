@@ -500,13 +500,14 @@ export class Ledger {
     }));
     const mode = options?.checkLinks ?? SHOWN_LINKS;
     const wanted = Array.isArray(mode) ? new Set(mode) : undefined;
+    const cap = typeof mode === "number" ? mode : SHOWN_LINKS;
     let checkedOpen = 0;
     const links = (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
       const { seed, lamports, taken } = a.link!;
       if (taken) return [{ id: a.id, seed, lamports, taken: true, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
-      const check = mode === "all" || (wanted ? wanted.has(a.id) : checkedOpen++ < (typeof mode === "number" ? mode : SHOWN_LINKS));
+      if (a.status === "failed" && a.seq === undefined && mode !== "all" && !(wanted && wanted.has(a.id))) return [];
+      const check = mode === "all" || (wanted ? wanted.has(a.id) : checkedOpen++ < cap);
       if (!check) {
-        if (a.status === "failed" && a.seq === undefined) return [];
         return [{ id: a.id, seed, lamports, taken: false, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
       }
       const now = await stillIn(a.link!, s => this.payment(s));
@@ -1441,6 +1442,7 @@ export class Ledger {
     const to = this.wallet.core.call<{ address: string; key: string }>({ link: { vault, seed } });
     await this.#note(id, { link: { seed, lamports: String(lamports), taken: false } });
     const seq = await this.#update(a, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);
+    await this.#note(id, { seq: String(seq) });
     // The batch has it. Whoever has the link may have been here already.
     await this.#appears(() => this.payment(seed));
     return { seed, seq: String(seq) };

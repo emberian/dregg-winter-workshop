@@ -38,11 +38,17 @@ export function SignOut(p: { chain: Chain; session: Session }) {
   const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   const needs = () => leaving() && !session.hasExtension() && !session.ofSolana() && !passkey();
   const [code] = createResource(needs, () => session.backup()), [elsewhere] = createResource(leaving, () => session.openElsewhere());
+  const [here] = createResource(leaving, () => session.refresh(true));
   const leave = doing(async () => { await session.disconnect(); setLeaving(false); setSaved(false); });
-  const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [], empties = doing(async () => { for (const l of unopened()) await session.act(x => x.take(l.seed)); await leave.start(); });
-  const may = () => !elsewhere.loading && (!needs() || (saved() && code.state === "ready"));
+  const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [];
+  const empties = doing(async () => {
+    await session.refresh(true);
+    for (const l of unopened()) await session.act(x => x.take(l.seed));
+    await leave.start();
+  });
+  const may = () => !here.loading && !elsewhere.loading && (!needs() || (saved() && code.state === "ready"));
   return <><h3>Sign out</h3>
-    <Show when={leaving()} fallback={<button type="button" onClick={() => { setLeaving(true); void session.refresh(true); }}>Sign out of this browser</button>}>
+    <Show when={leaving()} fallback={<button type="button" onClick={() => setLeaving(true)}>Sign out of this browser</button>}>
       <Show when={!session.hasExtension()} fallback={<p class="fine">This site forgets the extension's account until you connect it again. The keys stay in the extension.</p>}>
         <p class="fine">Signing out removes your wallet key, saved contacts, activity and payment links from this browser for <Networks chain={chain} />. The browser keeps your account address and a record of used one-time keys to prevent signing twice.</p>
         <Show when={needs()} fallback={<p class="fine">{passkey() ? "Your passkey opens it again." : "Continue with the same Solana wallet to come back."}</p>}>

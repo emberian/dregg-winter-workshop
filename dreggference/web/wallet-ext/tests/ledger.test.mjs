@@ -1649,3 +1649,42 @@ test("overview checks only shown open links, not dozens of links at every refres
   assert.equal(all.links.length, 30);
   assert.equal(linkAccountCalls, 30, "checkLinks: 'all' checks every open link when requested");
 });
+
+test("overview does not let failed link attempts spend the SHOWN_LINKS budget", async () => {
+  const failed = Array.from({ length: 6 }, (_, i) => ({
+    id: `failed-${i}`, at: 2000 - i, title: "Sent by link", status: "failed", detail: "not enough SOL",
+    link: { seed: (0xf0 + i).toString(16).padStart(64, "0"), lamports: "100000", taken: false },
+  }));
+  const open = Array.from({ length: 5 }, (_, i) => ({
+    id: `open-${i}`, at: 1000 - i, title: "Sent by link", status: "done", seq: String(i + 1), detail: "",
+    link: { seed: (i + 1).toString(16).padStart(64, "0"), lamports: "100000", taken: false },
+  }));
+  const { wallet, ledger } = played({ batches: 40 }, [...failed, ...open]);
+  const origCall = wallet.core.call;
+  const claimedAddr = open[0].link.seed;
+  wallet.core.call = r => {
+    if (r.link) return { address: r.link.seed };
+    if (r.verifyAccount?.account?.address === claimedAddr) {
+      return { mine: false, held: null, plain: false, nonce: "1", commitment: h(50), lamports: "0" };
+    }
+    return origCall(r);
+  };
+  const baseFetch = globalThis.fetch;
+  const checked = [];
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p.startsWith("/light/account/") && !p.endsWith("/" + HERE)) {
+      const addr = p.split("/").pop();
+      checked.push(addr);
+      if (addr.startsWith("00000000000000000000000000000000000000000000000000000000000000f")) {
+        return new Response(JSON.stringify({ ok: null }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+    }
+    return baseFetch(url, init);
+  };
+  const ov = await ledger.overview();
+  assert.equal(checked.length, 5, "all 5 check slots go to real open links");
+  assert.ok(checked.every(a => !a.endsWith("f0") && !a.endsWith("f5")), "failed pre-chain attempts are not queried");
+  assert.equal(ov.links.find(l => l.id === "open-0")?.taken, true, "claimed first real link is detected despite prior failed attempts");
+  assert.equal(ov.links.length, 5, "failed pre-chain attempts are not listed");
+});
