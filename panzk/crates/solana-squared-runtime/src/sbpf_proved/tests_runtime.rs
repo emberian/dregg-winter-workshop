@@ -54,21 +54,27 @@ fn chain() -> Chain {
     };
     assert_eq!(
         create(&pinned_wrong_tree, &programs).unwrap_err(),
-        "the proof vault needs its pinned execution tree"
+        "the proof vault needs its registered sBPF evidence key"
     );
     let mut tree_bytes = [0u8; 32];
     for (dst, w) in tree_bytes.chunks_exact_mut(8).zip(keys_digest) {
         dst.copy_from_slice(&w.to_le_bytes());
     }
-    let pinned_without_slot5 = L1ExecutionKind::L1ZkProof {
+    let pinned_without_root = L1ExecutionKind::L1ZkProof {
+        room: "open".into(),
+        root: None,
+        tree: Some(hex::encode(tree_bytes)),
+    };
+    assert_eq!(
+        create(&pinned_without_root, &programs).unwrap_err(),
+        "the proof vault needs its registered sBPF evidence key"
+    );
+    let pinned_with_slot6 = L1ExecutionKind::L1ZkProof {
         room: "open".into(),
         root: Some(hex::encode([9; 32])),
         tree: Some(hex::encode(tree_bytes)),
     };
-    assert_eq!(
-        create(&pinned_without_slot5, &programs).unwrap_err(),
-        "the proof vault needs its registered sBPF evidence key"
-    );
+    assert!(create(&pinned_with_slot6, &programs).unwrap().is_some());
     let load_chain = |programs: &[ProgramEntry]| {
         crate::config::deployed_chain([0x42; 50], BinZkProfile::Everyday80, programs)
             .unwrap()

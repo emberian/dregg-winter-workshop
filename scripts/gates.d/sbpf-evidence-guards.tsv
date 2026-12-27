@@ -1,0 +1,2 @@
+evbook-guards	panzk-zkvm	test:sbpf_evidence_guards	-	e03_e04_legacy_stack_len_v0_and_callx e05_to_e12_evidence_book_host_guards e15_e16_e17_e18_e19_e21_custody_and_slot6_guards	light	-	--exact --test-threads=1
+evbook-guards	panzk-zkvm	test:sbpf_evidence_guards	-	e14_e20_e22_executed_close_posts_and_multi_claim_offset	heavy	GATE_GB=32	--exact --test-threads=1
