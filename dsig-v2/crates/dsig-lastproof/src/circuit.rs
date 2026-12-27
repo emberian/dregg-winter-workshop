@@ -71,6 +71,7 @@ pub struct Stream {
 /// the bits of the opening's 64 lanes by columns, and words of the trees again that are read alone, each before two zero words: every
 /// word of that last stream is named, the zero ones too.
 pub const STREAMS: usize = 6;
+const EXPORTS: usize = 2;
 const TREES: usize = 3;
 const COLUMNS: usize = 4;
 const ALONE: usize = 5;
@@ -207,13 +208,24 @@ impl Circuit {
         if self.gates.len() > h.base as usize || h.base as u64 + h.rows as u64 > rows {
             return Err(format!("{} gates and {} rows that hash from {} on, in 2^{}", self.gates.len(), h.rows, h.base, self.k));
         }
-        // The words that hash are where the hashing has them, and no two words are in one place. Address 0 is the zero word.
+        // The words that hash are where the hashing has them. Address 0 is the zero word.
         for (s, places) in [0, 1, 3].into_iter().zip(h.places()) {
             if !self.streams[s].at.starts_with(&places) {
                 return Err(format!("the words of stream {s} are not those that its calls take or give"));
             }
         }
-        let mut at: Vec<u32> = self.streams[..ALONE].iter().flat_map(|s| &s.at).copied().filter(|a| *a != 0).collect();
+        // Only raw exports beyond the last hash row may repeat within their own stream.
+        // placed() checks every supplied occurrence against the final word at that address.
+        let mut at: Vec<u32> = self.streams[EXPORTS].at.iter().copied().filter(|&a| a != 0).collect();
+        at.sort_unstable();
+        let raw = 32 * (h.base + h.rows);
+        if at.windows(2).any(|a| a[0] == a[1] && a[0] < raw) {
+            return Err("repeated export inside program or hashing".into());
+        }
+        at.dedup();
+        for s in [0, 1, TREES, COLUMNS] {
+            at.extend(self.streams[s].at.iter().copied().filter(|&a| a != 0));
+        }
         at.sort_unstable();
         if at.windows(2).any(|a| a[0] == a[1]) || at.last().is_some_and(|a| *a as u64 >= 32 * rows) || at.iter().any(|a| *a % 32 >= FIXED as u32) {
             return Err("two words of the streams in one place, or one where none may be".into());
@@ -291,6 +303,9 @@ impl Circuit {
         for (s, stream) in self.streams.iter().enumerate() {
             let given = streams.get(s).map_or(&[][..], |w| w);
             if let Some(i) = stream.at.iter().zip(given).position(|(at, x)| words[*at as usize] != *x) {
+                if s == EXPORTS {
+                    return Err(format!("word {i} of stream {s} disagrees with the shared export"));
+                }
                 return Err(format!("word {i} of stream {s} is not the one that its call gives"));
             }
         }
@@ -300,25 +315,19 @@ impl Circuit {
     /// The table of digits with these words, and the carries of the rows that hash and of the first `gates`.
     fn digits(&self, words: &[u64], gates: usize) -> Result<Vec<u8>, String> {
         let mut table = vec![0u8; words.len() << 6];
-        let base = self.hashing.base as usize;
-        let schedule = self.hashing.schedule();
         table.par_chunks_exact_mut(1 << ROW).enumerate().try_for_each(|(r, cells)| {
             let w = &words[32 * r..32 * r + 32];
-            let after = r >= base;
+            let after = r >= self.hashing.base as usize;
             for b in (0..32).filter(|b| w[*b] != 0 && (after || *b < 6 || *b >= FREE)) {
                 (0..64).for_each(|u| cells[b + 32 * u] = (w[b] >> u & 1) as u8);
             }
-            if r < gates {
-                self.carries(r, words, cells)
-            } else if let Some(h) = r.checked_sub(base).and_then(|i| schedule.get(i)) {
-                if matches!(h.kind, Kind::Theta0 | Kind::Theta) {
-                    hashing::carries_from_words(words, r, h.kind, cells);
-                }
-                Ok(())
-            } else {
-                Ok(())
-            }
+            if r < gates { self.carries(r, words, cells) } else { Ok(()) }
         })?;
+        for (r, h) in (self.hashing.base as usize..).zip(self.hashing.schedule()) {
+            if matches!(h.kind, Kind::Theta0 | Kind::Theta) {
+                hashing::carries(&mut table, r, h.kind);
+            }
+        }
         Ok(table)
     }
 
@@ -408,27 +417,19 @@ impl Circuit {
         let (a, b, added) = self.reads(g, words);
         let mut sums = [[0u16; 128]; 3];
         if a != [0; 3] && b != [0; 3] {
-            crate::field::wide(
-                #[inline(always)]
-                || {
-                    let bits: [[u16; 64]; 3] = b.map(|w| std::array::from_fn(|u| (w >> u & 1) as u16));
-                    // For each word of `a`, what a bit of it adds to each identity.
-                    let mut by = [[[0u16; 64]; 3]; 3];
-                    for (e, pairs) in PRODUCTS.iter().enumerate() {
-                        pairs.iter().for_each(|(i, j)| (0..64).for_each(|u| by[*i][e][u] += bits[*j][u]));
+            let bits: [[u16; 64]; 3] = b.map(|w| std::array::from_fn(|u| (w >> u & 1) as u16));
+            // For each word of `a`, what a bit of it adds to each identity.
+            let mut by = [[[0u16; 64]; 3]; 3];
+            for (e, pairs) in PRODUCTS.iter().enumerate() {
+                pairs.iter().for_each(|(i, j)| (0..64).for_each(|u| by[*i][e][u] += bits[*j][u]));
+            }
+            for (i, by) in by.iter().enumerate() {
+                for s in (0..64).filter(|s| a[i] >> s & 1 == 1) {
+                    for (sum, by) in sums.iter_mut().zip(by) {
+                        sum[s..s + 64].iter_mut().zip(by).for_each(|(x, y)| *x += y);
                     }
-                    for (i, by) in by.iter().enumerate() {
-                        let mut bits_a = a[i];
-                        while bits_a != 0 {
-                            let s = bits_a.trailing_zeros() as usize;
-                            bits_a &= bits_a - 1;
-                            for (sum, by) in sums.iter_mut().zip(by) {
-                                sum[s..s + 64].iter_mut().zip(by).for_each(|(x, y)| *x += y);
-                            }
-                        }
-                    }
-                },
-            );
+                }
+            }
         }
         for (e, sum) in sums.iter_mut().enumerate() {
             let q = words[32 * r + 3 + e];
@@ -472,26 +473,7 @@ const PRODUCTS: [&[(usize, usize)]; 3] =
     [&[(0, 0), (1, 2), (2, 1)], &[(0, 1), (1, 0), (1, 2), (2, 1), (2, 2)], &[(0, 2), (1, 1), (2, 0), (2, 2)]];
 
 /// The product of two polynomials over `GF(2)`.
-#[inline(always)]
 fn clmul(a: u64, b: u64) -> u128 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "pclmulqdq")]
-        unsafe fn clmul_hw(a: u64, b: u64) -> u128 {
-            use std::arch::x86_64::*;
-            // SAFETY: caller checked `pclmulqdq` feature and `out` is 16 bytes.
-            unsafe {
-                let prod = _mm_clmulepi64_si128(_mm_set_epi64x(0, a as i64), _mm_set_epi64x(0, b as i64), 0x00);
-                let mut out = [0u64; 2];
-                _mm_storeu_si128(out.as_mut_ptr().cast(), prod);
-                u128::from(out[0]) | (u128::from(out[1]) << 64)
-            }
-        }
-        if is_x86_feature_detected!("pclmulqdq") {
-            // SAFETY: guarded by runtime feature check.
-            return unsafe { clmul_hw(a, b) };
-        }
-    }
     let (mut a, mut r) = (a, 0);
     while a != 0 {
         r ^= (b as u128) << a.trailing_zeros();

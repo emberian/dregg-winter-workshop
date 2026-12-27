@@ -107,6 +107,32 @@ fn native_wiring() {
 }
 
 #[test]
+fn native_shared_exports() {
+    let (mut c, mut streams, frame) = prefix(&std::array::from_fn::<_, 32, _>(|i| i as u64 + 1));
+    let a = 32 * (c.hashing.base + c.hashing.rows);
+    c.streams[2] = Stream { read: 6, at: [a, a + 1, a + 2].repeat(2) };
+    streams.push(streams[0][..3].repeat(2));
+    // Constrain the shared triple to the first absorbed triple, then use it
+    // in place of the copy in the existing product assertion.
+    c.gates.push(Gate { addr: [0, 0, 32 * 32, a], ..Gate::default() });
+    c.gates[35].addr[0] = a;
+    let c = Circuit::read(&c.bytes()).unwrap();
+    let (_, statement) = c.fill(&streams).unwrap();
+    assert_eq!(statement[..32], streams[0]);
+    assert_eq!(c.native_audit(&frame, &streams).unwrap(), c.native_size().unwrap());
+    let (assigned, v) = c.native_instance(&frame, &streams).unwrap();
+    assigned.check_witness(&frame, &v).unwrap();
+    for i in 0..6 {
+        let mut changed = streams.clone();
+        changed[2][i] ^= 1;
+        assert!(c.native_audit(&frame, &changed).unwrap_err().contains("shared export"));
+    }
+    streams[2][0] ^= 1;
+    streams[2][3] ^= 1;
+    assert!(c.native_audit(&frame, &streams).is_err());
+}
+
+#[test]
 fn native_above_capacity_is_refused() {
     let (mut c, _, _) = prefix(&[0; 32]);
     c.k = 8;

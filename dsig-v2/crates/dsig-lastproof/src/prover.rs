@@ -281,6 +281,8 @@ pub struct Committed {
     cosets: usize,
     /// The nodes of each depth, the leaves' digests first, each depth in the order `place` gives.
     tree: Vec<Buf<[u8; 32]>>,
+    /// Levels below this one are empty. Only the queried subtrees are rebuilt, from the same code.
+    skipped: usize,
     /// Seconds spent on the words' coefficients, the first half of the transforms, the second with the rows' digests, and the tree above them.
     spent: [f64; 4],
 }
@@ -326,7 +328,15 @@ impl Committed {
     /// The words `which` of a code of dimension `2^log` on `2^d` points, whose entries `j` are what `row(j, ·)` writes; the commitment is
     /// the tree's nodes at depth `cap`.
     pub(crate) fn of(which: Vec<usize>, row: impl Fn(usize, &mut [u32]) + Sync, log: usize, d: usize, cap: usize) -> Committed {
+        // A 2^27-point tree alone holds 8 GiB of digests. Spend more evaluations on the
+        // narrow fixed code (ten words per leaf) than on the witness (54 words).
+        let skip = if d < 26 { 0 } else if which.len() <= 16 { 3 } else { 1 };
+        Self::with_skip(which, row, log, d, cap, skip)
+    }
+
+    fn with_skip(which: Vec<usize>, row: impl Fn(usize, &mut [u32]) + Sync, log: usize, d: usize, cap: usize, skip: usize) -> Committed {
         let (dim, cosets) = (1usize << log, 1usize << (d - log));
+        let skipped = skip.min(d - cap).min(d - log);
         let clock = std::time::Instant::now();
         let words = Words::new(which.len(), log, row);
         let first = clock.elapsed().as_secs_f64();
@@ -335,14 +345,20 @@ impl Committed {
         let clock = std::time::Instant::now();
         // Two nodes under one differ in the coset's lowest bit while cosets are left, and then in the highest bit of their place.
         let mut tree = vec![leaves];
-        climb(&mut tree, cosets.trailing_zeros() as usize, d - cap, dim, 0);
+        // Drop each large level as soon as its parent layer is complete. Keep level indices
+        // unchanged for place(), including when the first retained level is the cap.
+        for l in 0..skipped {
+            climb(&mut tree, 1, d - cap, dim, 0);
+            tree[l] = Buf::empty();
+        }
+        climb(&mut tree, d - log - skipped, d - cap, dim, 0);
         while tree.len() <= d - cap {
             let levels = (d - cap + 1 - tree.len()).min(4);
             let (below, top) = (tree.last().unwrap().len(), 1 << (levels - 1));
             climb(&mut tree, levels, d - cap, below >> levels, top);
         }
         let spent = [first, made[0], made[1], clock.elapsed().as_secs_f64()];
-        Committed { words, which, log, cosets, tree, spent }
+        Committed { words, which, log, cosets, tree, skipped, spent }
     }
     /// Where node `i` of depth `l` from the leaves lies in `tree[l]`.
     fn place(&self, l: usize, i: usize) -> usize {
@@ -358,14 +374,46 @@ impl Committed {
         let top = self.tree.len() - 1;
         (0..self.tree[top].len()).flat_map(|i| self.tree[top][self.place(top, i)]).collect()
     }
-    /// The symbols of the rows `read`, each to its word's place in the row's of `rows`.
-    fn rows(&self, read: &[usize], rows: &mut [Vec<u32>]) {
-        // The code has `2^(log cosets)` points.
+    /// Open each draw together with the other leaves below its first retained ancestor.
+    /// The low bits of the point index are the path bits. Rebuilding in this order keeps
+    /// the transmitted siblings independent of the bit-reversed layout of stored levels.
+    fn open(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Vec<[u8; 32]> {
+        let width = 1usize << self.skipped;
         let x = root(self.log + self.cosets.trailing_zeros() as usize);
-        let made = self.words.at(&read.iter().map(|i| pow(x, *i as u64)).collect::<Vec<_>>());
-        for (row, made) in rows.iter_mut().zip(made) {
-            self.which.iter().zip(made).for_each(|(w, x)| row[*w] = x);
+        let points: Vec<_> = read.iter().flat_map(|&i| {
+            let start = i & !(width - 1);
+            (start..start + width).map(move |j| pow(x, j as u64))
+        }).collect();
+        let made = self.words.at(&points);
+        let mut paths = Vec::with_capacity(read.len() * self.skipped);
+        for ((row, &i), group) in rows.iter_mut().zip(read).zip(made.chunks_exact(width)) {
+            let mut at = i % width;
+            for (&w, &value) in self.which.iter().zip(&group[at]) {
+                row[w] = value;
+            }
+            if self.skipped == 0 {
+                continue;
+            }
+            // Words::at pads to eights. Commit just the symbols of this tree.
+            let mut nodes: Vec<[u8; 32]> = group.iter().map(|v| {
+                Sha256::digest(bytes_of(&v[..self.which.len()])).into()
+            }).collect();
+            for l in 0..self.skipped {
+                paths.push(nodes[at ^ 1]);
+                at >>= 1;
+                for j in 0..width >> (l + 1) {
+                    nodes[j] = Sha256::new().chain_update(nodes[2 * j]).chain_update(nodes[2 * j + 1]).finalize().into();
+                }
+            }
+            debug_assert_eq!(nodes[0], self.tree[self.skipped][self.place(self.skipped, i >> self.skipped)]);
         }
+        siblings.iter().map(|&(q, l)| {
+            if l < self.skipped {
+                paths[q * self.skipped + l]
+            } else {
+                self.tree[l][self.place(l, (read[q] >> l) ^ 1)]
+            }
+        }).collect()
     }
 }
 
@@ -379,7 +427,6 @@ pub(crate) trait Tree: Sized {
     fn along(&self, table: &[u8], by: &[E]) -> Result<Vec<E>, Self::Error>;
     fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Self::Error>;
     fn cell_table(&self, table: &[u8], values: &[E], tau: &[E], first: &[E], bind: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error>;
-    fn hashed(&self, table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Result<crate::hashed::Ended, Self::Error>;
     fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error>;
 }
 
@@ -395,12 +442,8 @@ impl Tree for Committed {
     fn cell_table(&self, table: &[u8], values: &[E], _: &[E], _: &[E], _: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error> {
         Ok(table.par_chunks_exact(8).with_min_len(LANE).map(|cells| values[class(cells.try_into().unwrap())]).collect())
     }
-    fn hashed(&self, table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Result<crate::hashed::Ended, Self::Error> {
-        Ok(crate::hashed::check(table, k, digits, wire, told))
-    }
     fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error> {
-        self.rows(read, rows);
-        Ok(siblings.iter().map(|&(q, l)| self.tree[l][self.place(l, (read[q] >> l) ^ 1)]).collect())
+        Ok(self.open(read, rows, siblings))
     }
 }
 
@@ -426,6 +469,34 @@ fn siblings(read: &[usize], own: usize, together: usize) -> Vec<(usize, usize)> 
         nodes = above;
     }
     out
+}
+
+#[test]
+fn regenerated_branches_match_the_full_tree() {
+    // Repeats, siblings, subtrees crossing cosets, an unaligned leaf width, and
+    // merges starting below the first stored level. The other tree's words stay put.
+    for (w, log, d, cap, skip) in [(10, 6, 10, 0, 3), (54, 6, 10, 2, 1), (10, 6, 8, 7, 3), (54, 8, 8, 1, 1)] {
+        let tree = |levels| Committed::with_skip((0..2 * w).step_by(2).collect(), |j, out| {
+            for (i, x) in out.iter_mut().enumerate() {
+                *x = ((j + 3) * (i + 5) + (i ^ j)) as u32;
+            }
+        }, log, d, cap, levels);
+        let (full, compact) = (tree(0), tree(skip));
+        assert_eq!(full.root(), compact.root());
+        assert_eq!(compact.skipped, skip.min(d - log).min(d - cap));
+        assert!(compact.tree[..compact.skipped].iter().all(|xs| xs.is_empty()));
+        let read = [0, 0, 1, 3, 7, 8, 17, 18, 19, (1 << d) - 1];
+        for own in 0..=d - cap {
+            let path = siblings(&read, own, d - cap - own);
+            let mut rows = vec![vec![u32::MAX; 2 * w]; read.len()];
+            let mut got = rows.clone();
+            let want: Vec<_> = path.iter().map(|&(q, l)| full.tree[l][full.place(l, (read[q] >> l) ^ 1)]).collect();
+            full.open(&read, &mut rows, &path);
+            assert_eq!(compact.open(&read, &mut got, &path), want);
+            assert_eq!(got, rows);
+            assert!(got.iter().all(|r| r.iter().skip(1).step_by(2).all(|&v| v == u32::MAX)));
+        }
+    }
 }
 
 /// `t (t - 1) (t - 2) (t - 3) (t - 4)`.

@@ -50,6 +50,28 @@ fn the_rows_are_the_calls() {
     assert!(c.fill(&other).unwrap_err().contains("word 20 of stream 1"));
 }
 
+#[test]
+fn the_rows_are_shared_only_for_equal_exports() {
+    let (mut c, mut streams) = sample_hashed(9, 200);
+    // Two exports identify one value. Changing either occurrence must be
+    // detected, whichever one the prover writes last.
+    c.streams[2].at.copy_within(0..3, 4);
+    streams[2].copy_within(0..3, 4);
+    let c = Circuit::read(&c.bytes()).unwrap();
+    c.fill(&streams).unwrap();
+    for i in [0, 1, 2, 4, 5, 6] {
+        let mut bad = streams.clone();
+        bad[2][i] ^= 1;
+        assert!(c.fill(&bad).unwrap_err().contains("shared export"));
+    }
+    let mut bad = c.clone();
+    bad.streams[2].at[0] = c.streams[0].at[0];
+    assert!(Circuit::read(&bad.bytes()).is_err());
+    bad.streams[2].at[0] = 32;
+    bad.streams[2].at[4] = 32;
+    assert!(Circuit::read(&bad.bytes()).is_err());
+}
+
 /// Any cell that an equation speaks of, changed alone, breaks one.
 #[test]
 fn a_changed_cell_breaks_an_equation() {
