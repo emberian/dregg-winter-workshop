@@ -444,6 +444,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
                 "convicted": s.convicted,
                 "last_settled_slot": s.last_settled_slot, "may_be_frozen_after": s.freezes_after(),
                 "last_inbox_progress_slot": (s.force_slots != 0).then_some(s.last_inbox_progress_slot), "anybody_may_settle_after": s.forced_after(),
+                "allow_forced_public_tx": s.allow_forced_public_tx,
                 "entries": s.deposits_total_count, "entries_taken_in": s.inbox, "entries_waiting": s.pending_deposits.len(), "lamports_waiting": waiting,
                 "escaped": s.escaped, "reclaimed": s.reclaimed, "programs": programs(&m, &l1)?,
             }))

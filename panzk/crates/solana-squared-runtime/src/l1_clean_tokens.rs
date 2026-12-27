@@ -528,6 +528,7 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         .unwrap();
         let p = made.manifest.custody.as_mut().unwrap();
         (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
+        p.allow_forced_public_tx = true;
         let p = p.clone();
         let m = &made.manifest;
         let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();

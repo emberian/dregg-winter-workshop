@@ -197,6 +197,7 @@ fn counter_enqueue_close_wrap_and_litesvm_op_settle_refuses_altered_word() {
     let p = m.custody.as_mut().unwrap();
     p.batch_circuit = batch_circuit.key_id(sha256);
     p.escape_circuit = escape_circuit.key_id(sha256);
+    p.allow_forced_public_tx = true;
 
     let verifier = vault_program::decider_of(None)
         .unwrap()

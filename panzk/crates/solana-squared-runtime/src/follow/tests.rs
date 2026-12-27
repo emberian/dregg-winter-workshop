@@ -81,7 +81,7 @@ impl World {
             settled: self.batches[n - kept..n].iter().map(Batch::digest).collect(),
             deposits_total_count: 0, inbox: 0, inbox_chain: [0; 32], lease_slots: 100, last_ref: 0, force_slots: 0, log_seq: 0, genesis: 0, slot_len: 1, tip_hex: String::new(), density: 0, min_bond: 0, staked: 0,
             stakers: vec![], tables: vec![], stood: vec![], voters: vec![], certified: None, staker: [0; 32], table_root: [0; 32], bonded: 0, unbonding: 0, release_slot: 0, convicted: false,
-            wind_slots: 0, window: 100, last_settled_slot: 0, last_inbox_progress_slot: 0, frozen: false, reclaimed: 0, escaped: 0, execution: [0; 32], dregg_supply: 0, finder_dregg: 0,
+            wind_slots: 0, window: 100, allow_forced_public_tx: false, last_settled_slot: 0, last_inbox_progress_slot: 0, frozen: false, reclaimed: 0, escaped: 0, execution: [0; 32], dregg_supply: 0, finder_dregg: 0,
             pending_deposits: vec![],
         }
     }

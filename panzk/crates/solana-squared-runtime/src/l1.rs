@@ -95,6 +95,9 @@ pub struct L1VaultSnapshot {
     pub wind_slots: u64,
     /// Slots that an entry may wait: the vault takes no batch that leaves an older one behind.
     pub window: u64,
+    /// Immutable creation-time vault flag gating native (`mint == [0; 32]`) forced public calls (`kind == 1`).
+    #[serde(default)]
+    pub allow_forced_public_tx: bool,
     pub last_settled_slot: u64,
     /// Slot from which permissionless inbox advancement is timed.
     #[serde(default)]
@@ -2227,6 +2230,7 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             convicted: staker.convicted,
             wind_slots: word(vault::V_WIND_SLOTS)?,
             window: word(vault::V_WINDOW)?,
+            allow_forced_public_tx: false,
             last_settled_slot: word(vault::V_SETTLED)?,
             last_inbox_progress_slot: word(vault::V_SETTLED)?,
             last_ref: 0,

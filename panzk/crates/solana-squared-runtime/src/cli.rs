@@ -2107,6 +2107,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             seal_window_log2: o.seal_window_log2,
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
+            allow_forced_public_tx: false,
         };
         if !programs.batch_verifiers.is_empty() { programs.validate_batch_keys()?; }
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());

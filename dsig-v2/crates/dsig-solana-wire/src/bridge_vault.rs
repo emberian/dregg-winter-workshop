@@ -1100,6 +1100,11 @@ pub const V3_CONSUMED_SEQ: usize = 352;
 pub const V3_LAST_L1_REF_SLOT: usize = 360;
 pub const V3_LAST_SETTLE_SLOT: usize = 368;
 pub const V3_LAG_SLOTS: usize = 376;
+/// High bit (bit 63) of the `V3_LAG_SLOTS` word: when set at `OP_INIT_VAULT` (immutable
+/// thereafter), `OP_ENQUEUE` admits native (`mint == [0; 32]`) forced public calls (`kind == 1`).
+/// Zero on default and existing vaults (closed by default until `Claim::Stuck` has a closing lane).
+pub const VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX: u64 = 1u64 << 63;
+pub const VAULT_LAG_SLOTS_MASK: u64 = !VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX;
 pub const V3_FORCE_WINDOW: usize = 384;
 pub const V3_WIND_SLOTS: usize = 392;
 pub const V3_SOL_RESERVE: usize = 400;
@@ -1193,6 +1198,8 @@ pub struct VaultV3 {
     pub last_l1_ref_slot: u64,
     pub last_settle_slot: u64,
     pub lag_slots: u64,
+    /// Immutable creation-time flag (bit 63 of `V3_LAG_SLOTS`) gating native `kind == 1` posts.
+    pub allow_forced_public_tx: bool,
     pub force_window: u64,
     pub wind_slots: u64,
     pub sol_reserve: u64,
@@ -1226,7 +1233,9 @@ impl VaultV3 {
         put(&mut b, &mut at, self.consumed_seq.to_le_bytes());
         put(&mut b, &mut at, self.last_l1_ref_slot.to_le_bytes());
         put(&mut b, &mut at, self.last_settle_slot.to_le_bytes());
-        put(&mut b, &mut at, self.lag_slots.to_le_bytes());
+        assert!(self.lag_slots & VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX == 0, "lag_slots exceeds 63 bits");
+        let raw_lag = self.lag_slots | if self.allow_forced_public_tx { VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX } else { 0 };
+        put(&mut b, &mut at, raw_lag.to_le_bytes());
         put(&mut b, &mut at, self.force_window.to_le_bytes());
         put(&mut b, &mut at, self.wind_slots.to_le_bytes());
         put(&mut b, &mut at, self.sol_reserve.to_le_bytes());
@@ -1262,7 +1271,9 @@ impl VaultV3 {
         let consumed_seq = u64::from_le_bytes(get(b, &mut at));
         let last_l1_ref_slot = u64::from_le_bytes(get(b, &mut at));
         let last_settle_slot = u64::from_le_bytes(get(b, &mut at));
-        let lag_slots = u64::from_le_bytes(get(b, &mut at));
+        let raw_lag = u64::from_le_bytes(get(b, &mut at));
+        let lag_slots = raw_lag & VAULT_LAG_SLOTS_MASK;
+        let allow_forced_public_tx = (raw_lag & VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX) != 0;
         let force_window = u64::from_le_bytes(get(b, &mut at));
         let wind_slots = u64::from_le_bytes(get(b, &mut at));
         let sol_reserve = u64::from_le_bytes(get(b, &mut at));
@@ -1289,6 +1300,7 @@ impl VaultV3 {
             last_l1_ref_slot,
             last_settle_slot,
             lag_slots,
+            allow_forced_public_tx,
             force_window,
             wind_slots,
             sol_reserve,
@@ -1933,6 +1945,43 @@ pub fn encode_init_vault_v3(
     put(&mut b, &mut at, forced_fee.to_le_bytes());
     put(&mut b, &mut at, [seal_window_log2]);
     b
+}
+
+/// Encode `OP_INIT_VAULT (1)` with explicit `allow_forced_public_tx` creation-time flag (bit 63 of `lag_slots`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_init_vault_v3_with_flags(
+    namespace: &[u8; 32],
+    decider_program: &[u8; 32],
+    trampoline_program: &[u8; 32],
+    vk_hash: &[u8; 32],
+    escape_vk_hash: &[u8; 32],
+    committee_root: &[u8; 32],
+    epoch_enc_key_hash: &[u8; 32],
+    genesis_state_root: &[u8; 32],
+    lag_slots: u64,
+    allow_forced_public_tx: bool,
+    force_window: u64,
+    wind_slots: u64,
+    forced_fee: u64,
+    seal_window_log2: u8,
+) -> [u8; INIT_VAULT_V3_IX_LEN] {
+    assert!(lag_slots & VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX == 0, "lag_slots exceeds 63 bits");
+    let raw_lag = lag_slots | if allow_forced_public_tx { VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX } else { 0 };
+    encode_init_vault_v3(
+        namespace,
+        decider_program,
+        trampoline_program,
+        vk_hash,
+        escape_vk_hash,
+        committee_root,
+        epoch_enc_key_hash,
+        genesis_state_root,
+        raw_lag,
+        force_window,
+        wind_slots,
+        forced_fee,
+        seal_window_log2,
+    )
 }
 
 pub fn init_vault_v3_accounts(
@@ -2688,6 +2737,7 @@ mod tests {
             last_settle_slot: 1005,
             last_inbox_progress_slot: 1001,
             lag_slots: 64,
+            allow_forced_public_tx: false,
             force_window: 128,
             wind_slots: 512,
             sol_reserve: 9_000_000,
@@ -2697,6 +2747,10 @@ mod tests {
             seal_window_log2: 6,
         };
         assert_eq!(VaultV3::from_bytes(&v.to_bytes()), Some(v));
+        let forced = VaultV3 { allow_forced_public_tx: true, ..v };
+        let forced_bytes = forced.to_bytes();
+        assert_eq!(u64::from_le_bytes(forced_bytes[V3_LAG_SLOTS..V3_LAG_SLOTS + 8].try_into().unwrap()), 64 | VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX);
+        assert_eq!(VaultV3::from_bytes(&forced_bytes), Some(forced));
         let high = VaultV3 { frozen: true, last_inbox_progress_slot: 0xfedc_ba98_7654, ..v };
         let mut bytes = high.to_bytes();
         assert_eq!(&bytes[408..416], &[253, 1, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]);

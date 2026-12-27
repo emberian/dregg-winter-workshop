@@ -204,6 +204,7 @@ fn clean_vault_settle_receipt_refuses_exact_overdue_inbox_boundary() {
         seal_window_log2: 0,
         crossing: None,
         escape_verifier: None,
+        allow_forced_public_tx: false,
     });
     let m = &made.manifest;
     let payer = Arc::new(Keypair::new_from_array([0x41; 32]));
@@ -257,6 +258,7 @@ fn clean_vault_settle_receipt_refuses_exact_overdue_inbox_boundary() {
         bump,
         frozen: false,
         last_inbox_progress_slot: 100,
+        allow_forced_public_tx: false,
         forced_fee: 0,
         seal_window_log2: 0,
     };

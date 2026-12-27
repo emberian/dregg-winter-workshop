@@ -86,6 +86,12 @@ def v3ConsumedSeq : Nat := 352
 def v3LastL1RefSlot : Nat := 360
 def v3LastSettleSlot : Nat := 368
 def v3LagSlots : Nat := 376
+/-- High bit (bit 63) of `v3LagSlots`, set only at `OP_INIT_VAULT` (immutable thereafter).
+When `0` (default and all existing vaults), `OP_ENQUEUE` refuses native (`mint == [0; 32]`)
+forced public calls (`kind == 1`); when `1`, native `kind == 1` is admitted under the
+1-signer legacy-message checks. Minted token records (`mint != [0; 32]`) are unaffected. -/
+def flagAllowForcedPublicTx : UInt64 := 0x8000000000000000
+def lagSlotsMask : UInt64 := 0x7fffffffffffffff
 def v3ForceWindow : Nat := 384
 def v3WindSlots : Nat := 392
 def v3SolReserve : Nat := 400
@@ -199,6 +205,8 @@ def isAllFf32 (a : E) (o : Nat) : Test :=
   eq (.bin .and (.bin .and (.bin .and (w8 a o) (w8 a (o + 8))) (w8 a (o + 16))) (w8 a (o + 24))) m
 
 def vf (v : E) (o : Nat) : E := w8 v (aData + o)
+
+def lagSlots (v : E) : E := .bin .and (vf v v3LagSlots) (.lit lagSlotsMask)
 
 def lastInboxProgressSlot (v : E) : E := .bin .rsh (vf v v3Bump) 16
 
@@ -381,9 +389,11 @@ def initVault : Stm :=
     differ 107 32 ixd pid 65 0,
     nonzero 108 32 ixd 97,
     nonzero 109 32 ixd 129,
-    -- Liveness / wind-out window bounds: `0 < lag_slots <= MAX_WIND_SLOTS`, `0 < force_window <= wind_slots <= MAX_WIND_SLOTS`.
-    must 110 (ne (w8 ixd 257) 0),
-    must 110 (le (w8 ixd 257) (lit maxWindSlots)),
+    -- Liveness / wind-out window bounds: low 63 bits of `ixd[257..265)` carry `lag_slots`
+    -- (`0 < lag_slots <= MAX_WIND_SLOTS`); bit 63 is `flagAllowForcedPublicTx` (0 = closed by default,
+    -- immutable after creation). Reserved bits 27..62 remain rejected by `<= maxWindSlots`.
+    must 110 (ne (.bin .and (w8 ixd 257) (.lit lagSlotsMask)) 0),
+    must 110 (le (.bin .and (w8 ixd 257) (.lit lagSlotsMask)) (lit maxWindSlots)),
     must 111 (ne (w8 ixd 265) 0),
     must 111 (le (w8 ixd 265) (w8 ixd 273)),
     must 112 (le (w8 ixd 273) (lit maxWindSlots)),
@@ -468,11 +478,15 @@ def enqueue : Stm :=
     must 201 (le (lit enqueueHeaderIxLen) ixl),
     must 201 (le ixl (lit (enqueueHeaderIxLen + maxPayloadLen))),
     signer 202 payer,
-    -- A native public post carries a bare legacy message. The payer
-    -- authorizes exactly its first (and only signing) account. A mint
-    -- always selects the token path, regardless of the record tag.
+    isSystem 203 (acct 3),
+    isLiveCleanVault v,
+    -- A native public post (`mint == [0; 32]`, `kind == 1`) requires the vault's creation-time
+    -- `flagAllowForcedPublicTx` bit (bit 63 of `v3LagSlots`) and carries a bare legacy message
+    -- whose first (and only) signer equals `payer` and `l2_recipient`. A mint always selects
+    -- the token path, regardless of the record tag or this bit.
     .ite (eq (w4 ixd 105) 1)
       (.ite (eq (any32 ixd 1) 0) (.all [
+        must 202 (ne (.bin .and (vf v v3LagSlots) (.lit flagAllowForcedPublicTx)) 0),
         must 202 (le (lit (enqueueHeaderIxLen + 36)) ixl),
         must 202 (eq (w1 ixd enqueueHeaderIxLen) 1),
         must 202 (eq (w1 ixd (enqueueHeaderIxLen + 1)) 0),
@@ -481,8 +495,6 @@ def enqueue : Stm :=
         same 202 32 ixd payer 73 aKey,
         same 202 32 ixd payer (enqueueHeaderIxLen + 4) aKey
       ]) .skip) .skip,
-    isSystem 203 (acct 3),
-    isLiveCleanVault v,
     Crossing.apart 204 [(0, 1), (0, 2), (1, 2)],
     differ 205 32 ixd v 41 aKey,
     -- `kind <= 3` and `pad3 == [0; 3]`.
@@ -661,8 +673,8 @@ def settle : Stm :=
     .unless (eq (at_ cConsTo) (vf v v3InboxSeq)) <| .all [
       put cSeq (at_ cConsTo),
       checkInboxRecordAt 324 v (acct 6) cSeq,
-      must 325 (le (w8 (acct 6) (aData + inPostedSlot)) (.lit 0xffffffffffffffff - vf v v3LagSlots)),
-      must 326 (lt (at_ cRefSlot) (w8 (acct 6) (aData + inPostedSlot) + vf v v3LagSlots))],
+      must 325 (le (w8 (acct 6) (aData + inPostedSlot)) (.lit 0xffffffffffffffff - lagSlots v)),
+      must 326 (lt (at_ cRefSlot) (w8 (acct 6) (aData + inPostedSlot) + lagSlots v))],
     -- Optional epoch / committee rotation (`rcpt[232..264)`).
     .ite (eq (any32 rcpt (aData + 232)) 0)
       (settleLength 327 1)

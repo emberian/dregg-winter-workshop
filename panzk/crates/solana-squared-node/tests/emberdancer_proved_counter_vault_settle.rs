@@ -516,6 +516,7 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
         let cust = m.custody.as_mut().unwrap();
         cust.batch_circuit = wired_fixture.key.key_id;
         cust.escape_circuit = [0xee; 32]; // Distinct non-zero escape circuit ID per l1_clean.rs:523.
+        cust.allow_forced_public_tx = true;
         cust.bonds(&expected_vault, &dregg_mint).to_bytes()
     };
     m.bond_account_hex = hex::encode(bonds_addr);

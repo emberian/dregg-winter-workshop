@@ -1096,26 +1096,20 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
 
     // Leave the same reference slot and cursor in place until the deadline.
     // A committee settlement must refresh wind-out without postponing self-proposal.
+    // Default-closed vault (`allow_forced_public_tx == false`) refuses native (`mint == [0; 32]`)
+    // `Kind::Public` (`kind == 1`), even for a valid 1-signer legacy message, leaving `total` and
+    // `tip` unchanged.
     let mut message = vec![1, 0, 0, 1];
     message.extend(payer);
     message.extend([0; 33]);
-    let tip = l.head().unwrap().total;
-    assert!(l.enqueue(Kind::Public, payer, 0, None, b"public", None).is_err());
-    assert!(l.enqueue(Kind::Public, alice, 0, None, &message, None).is_err());
-    let mut wrong_signer = message.clone();
-    wrong_signer[4] ^= 1;
-    assert!(l.enqueue(Kind::Public, payer, 0, None, &wrong_signer, None).is_err());
-    let mut two_signers = message.clone();
-    two_signers[0] = 2;
-    assert!(l.enqueue(Kind::Public, payer, 0, None, &two_signers, None).is_err());
-    let mut versioned = message.clone();
-    versioned[0] = 0x80;
-    assert!(l.enqueue(Kind::Public, payer, 0, None, &versioned, None).is_err());
-    let mut too_many_keys = message.clone();
-    too_many_keys[3] = 128;
-    assert!(l.enqueue(Kind::Public, payer, 0, None, &too_many_keys, None).is_err());
-    assert_eq!(l.head().unwrap().total, tip);
-    l.enqueue(Kind::Public, payer, 0, None, &message, None).unwrap();
+    let before_pub = l.head().unwrap();
+    assert!(!before_pub.allow_forced_public_tx);
+    assert!(!l.observe_vault().unwrap().allow_forced_public_tx);
+    assert!(l.enqueue(Kind::Public, payer, 0, None, &message, None).is_err());
+    let after_pub = l.head().unwrap();
+    assert_eq!((after_pub.total, after_pub.tip), (before_pub.total, before_pub.tip));
+    // Enqueue a deposit at index 4 so subsequent inbox indices stay aligned on this default-closed vault.
+    l.enqueue(Kind::Deposit, payer, 0, None, b"deposit-4", None).unwrap();
     let order = flow_terms(
         &specs[0],
         &FlowPayee {
@@ -1241,4 +1235,41 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         assert_eq!(balance(), before + amount);
     }
     assert_eq!(tokens(&l, reserve), 1350);
+
+    // An explicitly opted-in vault (`allow_forced_public_tx: true`, set at creation) surfaces the
+    // bit in both `head()` and `observe_vault()`, still rejects malformed native `Kind::Public`
+    // messages, and accepts a valid 1-signer legacy `Kind::Public` call.
+    {
+        let opt_dir = tempfile::tempdir().unwrap();
+        let mut opt_made = cluster(opt_dir.path(), &pk, key.name);
+        opt_made.manifest.custody.as_mut().unwrap().allow_forced_public_tx = true;
+        let opt_l = open(&opt_made);
+        let opt_payer = load_solana_keypair(opt_made.keys_dir.join("payer.key"))
+            .unwrap()
+            .pubkey()
+            .to_bytes();
+        let opt_alice = opt_made.manifest.finder_pubkey().unwrap();
+        assert!(opt_l.head().unwrap().allow_forced_public_tx);
+        assert!(opt_l.observe_vault().unwrap().allow_forced_public_tx);
+        let mut opt_msg = vec![1, 0, 0, 1];
+        opt_msg.extend(opt_payer);
+        opt_msg.extend([0; 33]);
+        assert!(opt_l.enqueue(Kind::Public, opt_payer, 0, None, b"public", None).is_err());
+        assert!(opt_l.enqueue(Kind::Public, opt_alice, 0, None, &opt_msg, None).is_err());
+        let mut wrong_signer = opt_msg.clone();
+        wrong_signer[4] ^= 1;
+        assert!(opt_l.enqueue(Kind::Public, opt_payer, 0, None, &wrong_signer, None).is_err());
+        let mut two_signers = opt_msg.clone();
+        two_signers[0] = 2;
+        assert!(opt_l.enqueue(Kind::Public, opt_payer, 0, None, &two_signers, None).is_err());
+        let mut versioned = opt_msg.clone();
+        versioned[0] = 0x80;
+        assert!(opt_l.enqueue(Kind::Public, opt_payer, 0, None, &versioned, None).is_err());
+        let mut too_many_keys = opt_msg.clone();
+        too_many_keys[3] = 128;
+        assert!(opt_l.enqueue(Kind::Public, opt_payer, 0, None, &too_many_keys, None).is_err());
+        assert_eq!(opt_l.head().unwrap().total, 0);
+        opt_l.enqueue(Kind::Public, opt_payer, 0, None, &opt_msg, None).unwrap();
+        assert_eq!(opt_l.head().unwrap().total, 1);
+    }
 }

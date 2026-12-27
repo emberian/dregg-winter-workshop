@@ -492,6 +492,10 @@ pub struct Programs {
     /// the one that writes those of a batch. `None` where one program writes both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escape_verifier: Option<Address>,
+    /// Whether `OP_ENQUEUE` admits native (`mint == [0; 32]`) forced public calls (`kind == 1`).
+    /// Closed (`false`) by default until a closing lane discharges `Claim::Stuck` for calls that do not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_forced_public_tx: bool,
 }
 
 impl Programs {
@@ -819,6 +823,8 @@ pub struct Head {
     pub last_settle: u64,
     pub last_inbox_progress_slot: u64,
     pub lag: u64,
+    /// Immutable creation-time flag (bit 63 of `v3LagSlots`) gating native `kind == 1` posts.
+    pub allow_forced_public_tx: bool,
     pub force: u64,
     pub wind: u64,
     pub reserve: u64,
@@ -992,7 +998,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let mut units = 0;
         if self.account(&self.vault())?.is_none_or(|a| a.owner != self.program_id) {
             let genesis = m.genesis_ledger()?.commitment();
-            let data = vault::encode_init_vault_v3(
+            let data = vault::encode_init_vault_v3_with_flags(
                 &m.namespace()?,
                 &p.decider,
                 &tramp,
@@ -1002,6 +1008,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 &p.epoch_key_hash,
                 genesis.first_chunk().expect("state"),
                 m.lease_slots,
+                p.allow_forced_public_tx,
                 p.force_window,
                 m.wind_slots,
                 p.forced_fee,
@@ -1013,6 +1020,7 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let head = self.head()?;
         if head.lag != m.lease_slots
+            || head.allow_forced_public_tx != p.allow_forced_public_tx
             || head.wind != m.wind_slots
             || head.force != p.force_window
             || head.epoch == 0 && (head.committee != m.roster_or_qax_root()? || head.epoch_key_hash != p.epoch_key_hash)
@@ -1078,6 +1086,7 @@ impl<R: L1Rpc> VaultClient<R> {
             last_settle: v.last_settle_slot,
             last_inbox_progress_slot: v.last_inbox_progress_slot,
             lag: v.lag_slots,
+            allow_forced_public_tx: v.allow_forced_public_tx,
             force: v.force_window,
             wind: v.wind_slots,
             reserve: v.sol_reserve,
@@ -2119,6 +2128,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 convicted: staker.convicted,
                 wind_slots: h.wind,
                 window: h.lag,
+                allow_forced_public_tx: h.allow_forced_public_tx,
                 last_settled_slot: h.last_settle,
                 last_inbox_progress_slot: h.last_inbox_progress_slot,
                 last_ref: h.last_ref,
@@ -2424,6 +2434,7 @@ mod tests {
             last_settle: 54,
             last_inbox_progress_slot: 35,
             lag: 5,
+            allow_forced_public_tx: false,
             force: 20,
             wind: 100,
             reserve: 700,
@@ -2504,6 +2515,7 @@ mod tests {
             last_settle: 54,
             last_inbox_progress_slot: 35,
             lag: 5,
+            allow_forced_public_tx: false,
             force: 20,
             wind: 100,
             reserve: 1_016,

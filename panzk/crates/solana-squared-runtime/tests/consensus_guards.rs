@@ -87,6 +87,7 @@ fn synthetic_l1_snapshot(manifest: &NetworkManifest, slot: u64, genesis: u64, sl
         convicted: false,
         wind_slots: 100,
         window: 0,
+        allow_forced_public_tx: false,
         last_settled_slot: genesis,
         last_inbox_progress_slot: genesis,
         last_ref: 0,

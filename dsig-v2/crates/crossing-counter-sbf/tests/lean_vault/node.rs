@@ -343,6 +343,29 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
         ),
         Err(Some(110))
     );
+    // Opt-in flag with zero lag_slots or with reserved bits (27..62) set is refused (check 110).
+    assert_eq!(
+        send_lean(
+            &mut b,
+            PROGRAM,
+            &[],
+            bad_accts.clone(),
+            v::encode_init_vault_v3_with_flags(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 0, true, 100, 200, 0, 0).to_vec(),
+            &[],
+        ),
+        Err(Some(110))
+    );
+    assert_eq!(
+        send_lean(
+            &mut b,
+            PROGRAM,
+            &[],
+            bad_accts.clone(),
+            v::encode_init_vault_v3(&ns_bad, DECIDER_PROGRAM.as_array(), TRAMPOLINE_PROGRAM.as_array(), &[1; 32], &[2; 32], &[3; 32], &[4; 32], &[5; 32], 50 | (1u64 << 62), 100, 200, 0, 0).to_vec(),
+            &[],
+        ),
+        Err(Some(110))
+    );
     assert_eq!(
         send_lean(
             &mut b,
@@ -360,6 +383,8 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     let (vault, _vk_hash, _esc_vk) = init_clean_vault(&mut b, [0x91; 32], comm_0, root_0, 50, 100, 300);
     let parsed_v0 = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     assert_eq!((parsed_v0.batch_seq, parsed_v0.inbox_seq, parsed_v0.last_l1_ref_slot, parsed_v0.sol_reserve), (0, 0, 100, 0));
+    assert!(!parsed_v0.allow_forced_public_tx);
+    assert_eq!(parsed_v0.lag_slots, 50);
 
     assert_eq!(parsed_v0.last_inbox_progress_slot, 100);
 
@@ -385,25 +410,145 @@ fn vault_v3_sol_lifecycle_settle_lag_force_window_and_outbox_close() {
     let mut public_msg = vec![1, 0, 0, 1];
     public_msg.extend(me.as_array());
     public_msg.extend([0; 33]);
-    // Native forced public tx requires one writable signer equal to payer and l2_recipient, legacy message, 1..=127 keys (check 202).
+    // Default-closed vault (`allow_forced_public_tx == false`) MUST refuse native (`mint == [0; 32]`)
+    // forced public calls (`kind == 1`), even with a valid 1-signer legacy message, leaving
+    // `inbox_seq`, `inbox_chain`, and `sol_reserve` unchanged (check 202).
+    let v_before_refusal = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     assert_eq!(
-        send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, b"second-tx"), &[]),
+        send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg), &[]),
         Err(Some(202)),
     );
+    let v_after_refusal = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
     assert_eq!(
-        send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg), &[]),
-        Err(Some(202)),
+        (v_after_refusal.inbox_seq, v_after_refusal.inbox_chain, v_after_refusal.sol_reserve),
+        (v_before_refusal.inbox_seq, v_before_refusal.inbox_chain, v_before_refusal.sol_reserve),
     );
-    for (idx, val) in [(0usize, 0x80u8), (0, 2), (1, 1), (3, 0), (3, 128), (4, public_msg[4] ^ 1)] {
-        let mut bad = public_msg.clone();
-        bad[idx] = val;
+    // Second SOL deposit succeeds on the default-closed vault.
+    let enq_1 = v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_DEPOSIT, 0, b"second-deposit");
+    send_lean(&mut b, PROGRAM, &[], enq_1_accts, enq_1, &[]).unwrap();
+
+    // Opt-in vault (`allow_forced_public_tx == true`, bit 63 of `v3LagSlots` set at creation)
+    // accepts valid 1-signer legacy native forced public calls, rejects malformed ones (check 202),
+    // and masks bit 63 when enforcing `lag_slots == 50` during `OP_SETTLE` (check 326).
+    {
+        let mut b_opt = both();
+        let me_opt = b_opt.payer.pubkey();
+        b_opt.clock(100, 1_000);
+        let refund_opt = Keypair::new_from_array([0x41; 32]).pubkey();
+        b_opt.put(refund_opt, SYSTEM, 1_000_000, vec![]);
+        let mut public_msg_opt = vec![1, 0, 0, 1];
+        public_msg_opt.extend(me_opt.as_array());
+        public_msg_opt.extend([0; 33]);
+
+        let ns_opt = [0x92u8; 32];
+        let vault_opt = at(&[v::VAULT_SEED, me_opt.as_ref(), &ns_opt]);
+        let vk_opt = v::settle_vk_hash_v3(&H, DECIDER_PROGRAM.as_array(), &CIRCUIT_KEY_ID, vault_opt.as_array());
+        let evk_opt = v::escape_vk_hash_v3(&H, ESCAPE_PROGRAM.as_array(), &ESCAPE_CIRCUIT_KEY_ID, vault_opt.as_array());
+        let init_opt = v::encode_init_vault_v3_with_flags(
+            &ns_opt,
+            DECIDER_PROGRAM.as_array(),
+            TRAMPOLINE_PROGRAM.as_array(),
+            &vk_opt,
+            &evk_opt,
+            &comm_0,
+            &[0xEE; 32],
+            &root_0,
+            50,
+            true,
+            100,
+            300,
+            0,
+            0,
+        );
+        send_lean(
+            &mut b_opt,
+            PROGRAM,
+            &[],
+            metas(&v::init_vault_v3_accounts(*me_opt.as_array(), *vault_opt.as_array(), *SYSTEM.as_array())),
+            init_opt.to_vec(),
+            &[],
+        )
+        .unwrap();
+        let parsed_opt = v::VaultV3::from_bytes(&b_opt.get(&vault_opt).data).unwrap();
+        assert!(parsed_opt.allow_forced_public_tx);
+        assert_eq!(parsed_opt.lag_slots, 50);
+
+        b_opt.clock(120, 1_020);
+        let opt_in0 = at(&[v::INBOX_V3_SEED, vault_opt.as_ref(), &0u64.to_le_bytes()]);
+        let opt_in0_accts = metas(&v::enqueue_sol_v3_accounts(*me_opt.as_array(), *vault_opt.as_array(), *opt_in0.as_array(), *SYSTEM.as_array()));
+        // Native forced public tx still requires one writable signer equal to payer and l2_recipient, legacy message, 1..=127 keys (check 202).
         assert_eq!(
-            send_lean(&mut b, PROGRAM, &[], enq_1_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &bad), &[]),
+            send_lean(&mut b_opt, PROGRAM, &[], opt_in0_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_opt.as_array(), me_opt.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, b"second-tx"), &[]),
             Err(Some(202)),
         );
+        assert_eq!(
+            send_lean(&mut b_opt, PROGRAM, &[], opt_in0_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_opt.as_array(), &[0xBB; 32], v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg_opt), &[]),
+            Err(Some(202)),
+        );
+        for (idx, val) in [(0usize, 0x80u8), (0, 2), (1, 1), (3, 0), (3, 128), (4, public_msg_opt[4] ^ 1)] {
+            let mut bad = public_msg_opt.clone();
+            bad[idx] = val;
+            assert_eq!(
+                send_lean(&mut b_opt, PROGRAM, &[], opt_in0_accts.clone(), v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_opt.as_array(), me_opt.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &bad), &[]),
+                Err(Some(202)),
+            );
+        }
+        send_lean(
+            &mut b_opt,
+            PROGRAM,
+            &[],
+            opt_in0_accts,
+            v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_opt.as_array(), me_opt.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg_opt),
+            &[],
+        )
+        .unwrap();
+        let parsed_opt_after = v::VaultV3::from_bytes(&b_opt.get(&vault_opt).data).unwrap();
+        assert_eq!((parsed_opt_after.inbox_seq, parsed_opt_after.sol_reserve), (1, 3_000_000));
+        // Also verify `lag_slots == 50` (not `50 | bit63`) is enforced on `OP_SETTLE` (check 326 at `120 + 50 = 170`).
+        let opt_in1 = at(&[v::INBOX_V3_SEED, vault_opt.as_ref(), &1u64.to_le_bytes()]);
+        send_lean(
+            &mut b_opt,
+            PROGRAM,
+            &[],
+            metas(&v::enqueue_sol_v3_accounts(*me_opt.as_array(), *vault_opt.as_array(), *opt_in1.as_array(), *SYSTEM.as_array())),
+            v::encode_enqueue_v3(&[0; 32], 1_000_000, refund_opt.as_array(), &[0xAA; 32], v::INBOX_KIND_DEPOSIT, 0, b"opt-second"),
+            &[],
+        )
+        .unwrap();
+        b_opt.clock(195, 1_095);
+        let (opt_rec0, _) = v::InboxRecordV3::from_account_bytes(&b_opt.get(&opt_in0).data).unwrap();
+        let opt_rcpt = Address::new_from_array([0x69; 32]);
+        let opt_outbox = at(&[v::OUTBOX_V3_SEED, vault_opt.as_ref(), &0u64.to_le_bytes()]);
+        let opt_opener = Keypair::new_from_array([0x59; 32]).pubkey();
+        b_opt.put(opt_opener, SYSTEM, 1_000_000, vec![]);
+        let opt_settle_accts = metas(&v::settle_v3_accounts(
+            *me_opt.as_array(),
+            *vault_opt.as_array(),
+            *opt_rcpt.as_array(),
+            *opt_outbox.as_array(),
+            *SYSTEM.as_array(),
+            *opt_in0.as_array(),
+            *opt_in1.as_array(),
+        ));
+        let opt_lag_bad = v::SettleStatementV3 {
+            instance_id: *vault_opt.as_array(),
+            pre_root: root_0,
+            post_root: [0x29u8; 32],
+            next_committee_or_enc_update: [0; 32],
+            exits_merkle_root: [0; 32],
+            exits_count: 0,
+            exits_sol_total: 0,
+            proved_committee_root: comm_0,
+            consumed_inbox_chain: opt_rec0.chain,
+            consumed_to: 1,
+            l1_ref_slot: 170,
+        };
+        b_opt.put(opt_rcpt, DECIDER_PROGRAM, 10_000_000, opt_lag_bad.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opt_opener.as_array()).to_vec());
+        assert_eq!(send_lean(&mut b_opt, PROGRAM, &[], opt_settle_accts.clone(), vec![v::OP_SETTLE], &[]), Err(Some(326)));
+        let opt_lag_ok = v::SettleStatementV3 { l1_ref_slot: 169, ..opt_lag_bad };
+        b_opt.put(opt_rcpt, DECIDER_PROGRAM, 10_000_000, opt_lag_ok.to_verified_receipt(&CIRCUIT_KEY_ID, &[1; 32], &[2; 32], opt_opener.as_array()).to_vec());
+        send_lean(&mut b_opt, PROGRAM, &[], opt_settle_accts, vec![v::OP_SETTLE], &[]).unwrap();
     }
-    let enq_1 = v::encode_enqueue_v3(&[0; 32], 3_000_000, refund_0.as_array(), me.as_array(), v::INBOX_KIND_FORCED_PUBLIC_TX, 0, &public_msg);
-    send_lean(&mut b, PROGRAM, &[], enq_1_accts, enq_1, &[]).unwrap();
 
     let first = b.get(&inbox_0);
     let (rec0, pl0) = v::InboxRecordV3::from_account_bytes(&first.data).unwrap();
@@ -1244,11 +1389,12 @@ struct Queue {
 }
 
 impl Queue {
-    /// Opened at slot `slot`: a lag of 50 slots, a force window of 100, and wound out after 200.
+    /// Opened at slot `slot`: a lag of 50 slots, a force window of 100, and wound out after 200,
+    /// opting into native forced public calls (`allow_forced_public_tx = true`) so fee and window tests cover every kind.
     fn new(slot: u64, fee: u64, seal_window_log2: u8) -> Self {
         let mut b = both();
         b.clock(slot, 1_000);
-        let (vault, _, _) = try_init(&mut b, [0x5F; 32], COMMITTEE, [1; 32], [50, 100, 200], fee, seal_window_log2).unwrap();
+        let (vault, _, _) = try_init(&mut b, [0x5F; 32], COMMITTEE, [1; 32], [50 | v::VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX, 100, 200], fee, seal_window_log2).unwrap();
         let [alice, crank] = [[0xA1; 32], [0xA2; 32]].map(Keypair::new_from_array);
         let refund = Keypair::new_from_array([0xA3; 32]).pubkey();
         for k in [alice.pubkey(), crank.pubkey(), refund] {
