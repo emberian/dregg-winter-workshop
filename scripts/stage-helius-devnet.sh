@@ -186,7 +186,7 @@ Subcommands:
   sync-manifest Export public `dreggference/web/ops/network/devnet.toml` and update
                 `dreggference/web/ops/network/devnet.json` from `net-<rev>/network.toml`.
   swap          Cut over live `net-fi`, `bin/current`, `web/current`, units
-                (including 2 HORNET relays), and retire legacy `solana2-play`.
+                (including 2 HORNET relays), and retire legacy services.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
   back          Restore links, services and publications from `swap-<rev>.was`.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
@@ -1385,7 +1385,7 @@ if front["web_root"] != str(web) or front["bind_addr"] != bind or not (web / "in
 # Reject a previous release's separate network even if it has a valid gate stamp.
 for path in ["front-stage.toml", "front.toml"]:
     config = tomllib.loads((net / path).read_text())
-    alias = {"at": "/play", **{k: config[k] for k in ("node", "faucet", "explorer", "sequencer", "limits") if k in config}}
+    alias = {"at": "/play", **{k: config[k] for k in ("node", "others", "faucet", "explorer", "sequencer", "limits") if k in config}}
     if config.get("also") != [alias]:
         sys.exit(f"{path} must mount the same network at /play. Run stage again.")
 files = [binary, net / "node.env", *net.glob("*.toml"), app / "scripts/demo-flow-e2e.mjs",
