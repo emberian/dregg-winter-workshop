@@ -31,6 +31,13 @@ def check : SemM DW := do
   requireLeW a.b (← lit 8)
   requireLtW z a.c
   requireLeW a.c (← lit 2)
+  -- With no bearer changes, the last receipt must never be the
+  -- reserved account used to authorize a SignedRights transaction.
+  let rights ← chainM zero [⟨← lit 28,z,z,z⟩,zero,zero,⟨← constW tagPlain,z,z,z⟩]
+  let last ← muxD (← a.c === (← lit 1)) (← atD 56) (← atD 60)
+  let x ← orW (← xorW last.a rights.a) (← xorW last.b rights.b)
+  let y ← orW (← xorW last.c rights.c) (← xorW last.d rights.d)
+  requireW (← neZeroW (← orW x y))
   let escrow ← atD 20
   let mut salt ← chainM zero [a,escrow,← atD 22]
   let mut pairs := #[]
