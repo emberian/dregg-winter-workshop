@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Does a commit name every generated file it reads?  scripts/check-artifacts [<rev>]   (default HEAD; seconds, no build)
+"""Check generated files and Cargo locks.  scripts/check-artifacts [<rev>]   (default HEAD; seconds, no build)
+
+Root lock errors and new standalone errors block a push. See scripts/lockcheck.py
+for the strict audit, including inherited errors and the case of a missing parent.
 
 Reads the tree of <rev> alone, so other people's edits in the checkout do not matter. Reports, one a line:
   * a file that Rust includes (include_bytes!, include_str!) or a job of scripts/artifacts.tsv reads, which is neither
@@ -24,7 +27,13 @@ scripts/check-artifacts --jobs-before <job>... [--at <rev>]   prints the jobs th
 have cargo build, or one it is built with, includes outside of its tests. `after` names only some of them (see the end of
 this file); `scripts/emit-all <job>` brings the others when they have written nothing here. A name that is no job of <rev> is skipped.
 """
-import fnmatch, functools, hashlib, json, os, re, subprocess, sys, tempfile, tomllib
+import fnmatch, functools, hashlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:
+    sys.exit("check-artifacts: Python 3.11 or newer with tomllib is required")
 
 # The emitter needs the view after lane overlays, including new files and exports
 # with no .git. Never use this path for the commit gate.
@@ -379,5 +388,17 @@ bad += [f"{t}: tracked, written by no job, and no file names it" for t, b in lef
 
 for b in sorted(set(bad)):
     print(b)
+
+# change.py's gate-only path runs a copy of this program alone under .lb.
+# In that case take its companion from the same candidate. Ordinary invocations
+# always use the installed sibling, including when inspecting historical commits.
+helper = Path(__file__).with_name("lockcheck.py")
+source = None
+if Path(__file__).match(".lb/*/checker"):
+    source = subprocess.check_output(["git", "cat-file", "blob", rev + ":scripts/lockcheck.py"])
+    helper = "-"
+sys.stdout.flush()
+if subprocess.run([sys.executable, "-I", "-B", helper, "--pre-push", rev], input=source).returncode:
+    bad.append("Cargo lock check failed")
 print(f"check-artifacts {git('rev-parse', '--short', rev).strip()}: {len(jobs)} jobs, {len(maker)} outputs, {len(set(bad))} to fix")
 sys.exit(bool(bad))
