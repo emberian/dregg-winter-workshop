@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkChange, checkSettlement } from "./kept-settlement.mjs";
+import { checkChange, checkSettlement, waitForProof } from "./kept-settlement.mjs";
 
 const key = "a".repeat(64), room = "b".repeat(64), root = "c".repeat(64);
 const execution = { room: "venues:" + room, root };
@@ -30,4 +30,17 @@ test("the proof must be present, cover the opening and use a manifest key", () =
   for (const change of [{ first: 8 }, { seq: 6 }, { key_digest: key }, { by: "run" }, { by: "word" }, { proof_bytes: 0 }]) {
     assert.throws(() => check({ ...proof, ...change }));
   }
+});
+
+test("a wallet receipt checks the exact batch under the span key", async t => {
+  const seen = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    seen.push(url);
+    return Response.json({ ok: url.endsWith("/status") ? { l1_seq: 9, settled_by: "proof" } : {
+      seq: 7, settled: { first: 6, seq: 8, by: "proof", proof_bytes: 123, key_digest: root },
+    } });
+  });
+  await waitForProof("/node", 7n, execution, 5_000);
+  assert.deepEqual(seen, ["/node/status", "/node/explore/batch/7"]);
+  await assert.rejects(waitForProof("/node", 8n, execution, 5_000));
 });

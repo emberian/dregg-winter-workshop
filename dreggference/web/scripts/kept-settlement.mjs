@@ -53,15 +53,22 @@ export async function watchChange(url, venue, timeout = 300_000) {
       after = await getJson(url + "/names");
     }
     const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
-    await waitForSettlement(url, seq + 1n, end - Date.now());
-    // The explorer reads transactions separately from the vault follower.
-    for (;;) {
-      const batch = await getJson(url + "/explore/batch/" + seq);
-      if (batch.settled || Date.now() >= end) {
-        checkSettlement(seq, manifest.execution, batch);
-        return;
-      }
-      await new Promise(resolve => setTimeout(resolve, 750));
-    }
+    await waitForProof(url, seq, manifest.execution, end - Date.now());
   };
+}
+
+// The explorer reads transactions separately from the vault follower.
+// Wait for the particular batch a wallet has recorded, including a batch
+// settled in the middle of a recursive span.
+export async function waitForProof(url, seq, execution, timeout) {
+  const end = Date.now() + timeout;
+  await waitForSettlement(url, seq + 1n, timeout);
+  for (;;) {
+    const batch = await getJson(url + "/explore/batch/" + seq);
+    if (batch.settled || Date.now() >= end) {
+      checkSettlement(seq, execution, batch);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 750));
+  }
 }

@@ -12,6 +12,7 @@
 // HOST is a name: a passkey is of a domain, and none is made for a numeric address (localhost will do).
 // Only Chromium lets a script simulate a passkey authenticator, so in the others eva leaves the link that dora made for her.
 import assert from "node:assert/strict";
+import { waitForProof } from "./kept-settlement.mjs";
 import { optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir } from "node:fs/promises";
@@ -21,7 +22,7 @@ const playwright = createRequire(import.meta.url)("playwright");
 const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const BROWSER = arg("--browser") ?? "chromium", SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 40) * 60_000;
 if (!SITE) throw new Error("Name the site with --site.");
-await readyNode(SITE, undefined, PATIENCE);
+const node = await readyNode(SITE, undefined, PATIENCE);
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
 const until = async (what, f, within = Math.min(PATIENCE, 90_000), every = 250) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, every))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };
@@ -222,6 +223,7 @@ async function withAPasskey(dora) {
   const kept = await eva.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault"));
   assert.deepEqual(Object.keys(JSON.parse(kept)), ["v", "kdf", "passkey"], "her browser keeps no key");
   await eva.page.getByRole("link", { name: "Open your account" }).click(); await eva.holding("0.002");
+  const received = BigInt((await eva.did("Received by link")).seq);
   await eva.page.goto(payments); await eva.page.reload(); await eva.page.getByRole("heading", { level: 1, name: "Welcome back" }).waitFor(); await eva.shot("3-comes-back");
   await eva.press("Open your account"); await eva.press("Open my account"); await eva.holding("0.002");
   await eva.page.goto(SITE + "/#/you/keys"); await eva.page.getByText(/There is no recovery code/).waitFor(); await eva.shot("4-settings");
@@ -231,7 +233,11 @@ async function withAPasskey(dora) {
   await eva.press("Open an account"); await eva.press("I have a passkey here"); await eva.holding("0.002");
   step("eva came back to her account after a reload and after signing out, by her passkey alone");
   await eva.press("Send"); await eva.page.getByLabel("Amount").fill("0.001"); await eva.press("Make the link"); await eva.holding("0.000995");
-  step("and spends from it");
+  const sent = BigInt((await eva.did("Sent by link")).seq);
+  assert.ok(received < sent, "expected a new batch for the restored wallet's payment");
+  const { execution } = await ask("/manifest");
+  await Promise.all([received, sent].map(seq => waitForProof(node, seq, execution, PATIENCE)));
+  step(`the passkey wallet received in batch ${received} and spent in batch ${sent}, both settled by proof`);
 }
 
 try {
