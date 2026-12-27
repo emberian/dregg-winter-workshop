@@ -7331,7 +7331,11 @@ mod tests {
         let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
         let elf = std::fs::read(built).expect("scripts/emit-all panzk/crossing-counter-sbf");
         let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-        let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs, ..KeygenOptions::new(dir.path().join("net")) };
+        // This fixture loads guest programs. The proof vault does not accept them yet.
+        let options = KeygenOptions {
+            max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs,
+            execution: L1ExecutionKind::CommitteeFastPath, ..KeygenOptions::new(dir.path().join("net"))
+        };
         let m = generate_cluster_configs(&options).unwrap().manifest;
         let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
         let (sequencer, member) = (env(1), env(2));

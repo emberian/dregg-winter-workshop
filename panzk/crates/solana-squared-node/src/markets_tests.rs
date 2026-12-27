@@ -61,7 +61,12 @@ impl Net {
     /// A network whose venues' configuration `edit` changed before anybody began.
     pub(crate) fn with(edit: impl FnOnce(&mut MarketsConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        // These tests spend the demo house and gift balances. Proof genesis leaves both purses empty.
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 1, max_rounds: 1, ticket_bits: 0,
+            execution: crate::config::L1ExecutionKind::CommitteeFastPath,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
         edit(made.manifest.genesis_markets.as_mut().unwrap());
         let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
@@ -838,6 +843,8 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
         max_rounds: 1,
         ticket_bits: 0,
         demo_cohort: true,
+        // The relayer needs the demo cohort's live markets.
+        execution: crate::config::L1ExecutionKind::CommitteeFastPath,
         relayer: relayer.clone(),
         ..KeygenOptions::new(dir.path().join("demo-net"))
     };
