@@ -84,7 +84,8 @@ fn visitor(n: &Net, i: u8) -> Notes {
 /// Its purchases here are paid with what it had of the faucet and of its sales: it may take nothing of the payer's.
 #[test]
 fn the_maker_stands_again() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
+    assert_eq!(n.status()["settled_by"], "proof");
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     let visitor = |i: u8| visitor(&n, i);
     let keeper = Keeper::of(&n, "maker-1.log", 200, 0);
@@ -92,12 +93,17 @@ fn the_maker_stands_again() {
 
     // One who buys is met by it, and it stands again.
     let said = offers(&n, &network, &visitor(0x31), FlowSide::Buy, [2, 3]);
-    assert!(said["pendingSelfSettle"] == true || said["waits"] == true, "{said}");
+    let immediate = PoolEnv::of(n.m()).unwrap().unwrap().shielded.on_l1();
+    let paid = if immediate { said["money"].is_string() } else { said["pendingSelfSettle"] == true };
+    assert!(paid || said["waits"] == true, "{said}");
     let second = stands(&n, "sell_tusd", &first);
     assert_eq!(num(&state(&n)["cleared"]["filled"]), 2);
 
     // Killed and started again it knows its order. What it did is as it was, and it sent nothing.
-    let did = until("the maker to write that its order waits", || Some(kept(&n)).filter(|k| k["order"]["waited"] == true));
+    // A turn writes "waited" before it collects the previous payout. Snapshot after both writes.
+    let did = until("the maker to collect and record its resting order", || {
+        Some(kept(&n)).filter(|k| k["order"]["waited"] == true && k["owed"] == json!([]))
+    });
     drop(keeper);
     let keeper = Keeper::of(&n, "maker-2.log", 200, 0);
     keeper.says("its order rests (sell_tusd), 1 in the window");
@@ -112,12 +118,12 @@ fn the_maker_stands_again() {
     offers(&n, &network, &visitor(0x34), FlowSide::Sell, [2, 3]);
     stands(&n, "sell_tusd", &third);
     assert!(num(&state(&n)["cleared"]["seq"]) > cleared);
-    let k = kept(&n);
     // It collected what each of its orders was paid, with those that got nothing: none of them waits any more.
     let mine = [&first, &second, &third];
     until("the maker to collect", || (kept(&n)["owed"].as_array().unwrap().is_empty()).then_some(()));
     let waits: Vec<String> = state(&n)["pendingFlowSettles"].as_array().unwrap().iter().map(|x| text(&x["escrowCm"]).to_owned()).collect();
-    assert!(!waits.is_empty() && mine.iter().all(|m| !waits.contains(m)), "{waits:?}");
+    assert_eq!(waits.is_empty(), immediate, "{waits:?}");
+    assert!(mine.iter().all(|m| !waits.contains(m)), "{waits:?}");
     // One that has no more orders for today says so, and places none.
     drop(keeper);
     let keeper = Keeper::of(&n, "maker-3.log", 1, 0);
@@ -132,7 +138,10 @@ fn the_maker_stands_again() {
 /// A faucet that gives no SOL, and one who sells comes first. A purchase then takes SOL of the payer's: while the day has too little of it the maker says so and sells, and with enough it deposits once and buys.
 #[test]
 fn a_purchase_takes_no_more_than_the_day_has() {
-    let n = Net::with(|o| o.faucet_lamports = 0);
+    let n = Net::with(|o| {
+        o.execution = L1ExecutionKind::in_room(step::closed::mosaic::ROOM);
+        o.faucet_lamports = 0;
+    });
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     let keeper = Keeper::of(&n, "maker-1.log", 200, 99_000_000);
     let first = stands(&n, "sell_tusd", "");
@@ -148,16 +157,22 @@ fn a_purchase_takes_no_more_than_the_day_has() {
     let third = stands(&n, "buy_tusd", &second);
     let took = num(&kept(&n)["lamports"]);
     assert!((100_000_000..=150_000_000).contains(&took), "{took}");
-    let cleared = num(&state(&n)["cleared"]["seq"]);
+    // Both previous sums had only sellers. With immediate payouts no clearing was written.
+    assert_eq!(state(&n)["cleared"], Value::Null);
     offers(&n, &network, &visitor(&n, 0x43), FlowSide::Sell, [2, 3]);
     stands(&n, "sell_tusd", &third);
-    assert!(num(&state(&n)["cleared"]["seq"]) > cleared);
+    let first_trade = &state(&n)["cleared"];
+    assert_eq!(first_trade["filled"], 2);
+    assert!(num(&first_trade["seq"]) > 0);
 }
 
 /// A network without a Flow key has no private orders. The maker says so and ends well, so that nothing starts it again.
 #[test]
 fn a_network_without_private_orders_has_no_maker() {
-    let n = Net::with(|o| o.pool = false);
+    let n = Net::with(|o| {
+        o.execution = L1ExecutionKind::in_room(step::closed::mosaic::ROOM);
+        o.pool = false;
+    });
     let mut keeper = Keeper::of(&n, "maker.log", 200, 0);
     assert!(until("the maker to end", || keeper.process.try_wait().unwrap()).success(), "{}", keeper.said());
     assert!(keeper.said().contains("there is nothing to keep: network advertises flow=null"), "{}", keeper.said());
