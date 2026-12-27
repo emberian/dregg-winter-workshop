@@ -4,6 +4,7 @@ import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Vault as At, apart, between, live } from "../../explorer";
 import { base58, count, decimal, some, sol } from "../../format";
+import { FOLLOWER, followerPlace } from "../../lib/way_out";
 import { Badge, Copy, DepthBar, type Fact, Facts, Metric, MetricStrip, Panel, ProvenanceFooter, TheoremChip } from "../../ui";
 import { Finality, ProducersPanel } from "../producers";
 import { Above, Key, Reference, Sent, When, acted, day, seconds } from "./parts";
@@ -28,6 +29,8 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
           </Show>
         </Show></dd>
       </Show>
+      <dt>Where to ask when the network is gone</dt>
+      <dd>{followerPlace()}<Show when={FOLLOWER}> <Copy text={FOLLOWER} what="backup follower URL" head={40} tail={0} /></Show> <a href="#/docs/following/leave-with-what-you-kept">Leave through a follower</a></dd>
       <dt>Recover SOL and bridged tokens after a freeze</dt>
       <dd>Open <a href="#/you/escape">Frozen exit</a> in the web wallet (works for passkey and recovery-code wallets alike, covering SOL, bridged tokens, private notes, and un-opened payment links using either a light client or coded ZODA stripes) — or run <code>solana-squared escape</code> with <code>--recovery-code</code>, <code>--link</code>, <code>--signer-key</code>, or a browser-exported <code>--bundle</code>.</dd>
     </dl>

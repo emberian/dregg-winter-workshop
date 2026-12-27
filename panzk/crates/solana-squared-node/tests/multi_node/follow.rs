@@ -101,13 +101,26 @@ impl Drop for Follower {
 impl Follower {
     /// It has the manifest from the first of `urls`, the first time.
     pub(super) fn of(urls: &[&str], dir: &Path) -> Follower {
+        Self::spawn(urls, dir, &[])
+    }
+
+    /// A second-machine follower whose manifest is pinned by its SHA-256 digest and whose disk is bounded.
+    pub(super) fn pinned(urls: &[&str], dir: &Path, manifest: &Path, sha256: &str, max_disk: &str) -> Follower {
+        let m = manifest.to_string_lossy().into_owned();
+        Self::spawn(urls, dir, &["--manifest", &m, "--manifest-sha256", sha256, "--max-disk", max_disk])
+    }
+
+    fn spawn(urls: &[&str], dir: &Path, extra: &[&str]) -> Follower {
         let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         std::fs::create_dir_all(dir).unwrap();
         let log = dir.join("log");
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_solana-squared"));
         c.args(["follow", "--dir", &dir.to_string_lossy(), "--bind-addr", &at]);
-        urls.iter().for_each(|u| drop(c.args(["--url", u])));
+        c.args(extra);
+        for u in urls {
+            c.args(["--url", u]);
+        }
         let process = c.stdout(file.try_clone().unwrap()).stderr(Stdio::from(file)).spawn().unwrap();
         let f = Follower { process, url: format!("http://{at}"), log };
         until("the follower to answer", || ureq::get(&format!("{}/health", f.url)).call().is_ok().then_some(()));
@@ -384,6 +397,456 @@ fn a_private_note_leaves_a_dead_network_by_its_recovery_code() {
     let (ok, said) = leaves(&mine);
     assert!(!ok && said.contains("left the vault already"), "{said}");
     assert_eq!(n.l1.balance(&home).unwrap() - had, 9_000_000, "once");
+}
+
+/// Full second-keeper disaster rehearsal on a five-producer proof network (`[30, 25, 20, 15, 10]`, `pool = true`):
+///
+/// 1. A separate second-machine directory holds ONLY the pinned stranger manifest (`--manifest-sha256`), bounded disk (`--max-disk`),
+///    and ZERO key files, watched by `solana-squared watch --only-nodes --behind-s ... --tell ...`.
+/// 2. The follower survives a crash (`SIGKILL`) and restart from its disk while the watch fires a `--tell` alert when behind/down
+///    and clears it (`whole again`) on recovery.
+/// 3. Under active deposit traffic, EVERY process of the network's machine is `SIGKILL`ed at once and its ENTIRE disk directory is
+///    deleted (leaving only the external Solana L1 server).
+/// 4. Using ONLY the second machine's pinned manifest, a stranger fee payer freezes the vault (`wind-out`), reclaims any unsettled
+///    in-flight deposits (`reclaim`), and ALL accounts (recovery-code wallet account, one-time-key account, Ed25519 accounts, bare
+///    Solana address) plus private notes (`DRGPOOL5`) leave through the second machine ALONE.
+/// 5. A stale follower whose state does not match Solana's frozen vault triggers the live watch's frozen-state `--tell` alert.
+#[test]
+fn second_keeper_rehearsal_all_accounts_notes_and_ed25519_leave_after_disk_loss() {
+    use sha2::{Digest as _, Sha256, Sha512};
+    use std::sync::atomic::AtomicBool;
+
+    struct WatchProc {
+        process: Child,
+        log: PathBuf,
+    }
+    impl Drop for WatchProc {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+            if std::thread::panicking() {
+                eprintln!("--- follower watch\n{}", std::fs::read_to_string(&self.log).unwrap_or_default());
+            }
+        }
+    }
+    let spawn_watch = |manifest: &Path, sha: &str, url: &str, behind_s: u64, dir: &Path, name: &str| -> (WatchProc, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let alerts = dir.join(format!("{name}.alerts"));
+        let told = dir.join(format!("{name}.told.json"));
+        let log = dir.join(format!("{name}.log"));
+        let out = std::fs::File::create(&log).unwrap();
+        let tell = format!("cat >> '{}'", alerts.display());
+        let process = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args([
+                "watch",
+                "--manifest", &manifest.to_string_lossy(),
+                "--manifest-sha256", sha,
+                "--only-nodes",
+                "--node", &format!("follower-0={url}"),
+                "--behind-s", &behind_s.to_string(),
+                "--every-ms", "200",
+                "--go-on",
+                "--tell", &tell,
+                "--told", &told.to_string_lossy(),
+            ])
+            .stdout(out.try_clone().unwrap())
+            .stderr(Stdio::from(out))
+            .spawn()
+            .unwrap();
+        (WatchProc { process, log }, alerts)
+    };
+
+    let write_hex_key = |dir: &Path, name: &str, bytes: &[u8; 32]| -> String {
+        let path = dir.join(format!("{name}.key"));
+        write_secret_0600(&path, &[0; 32]).unwrap();
+        std::fs::write(&path, hex::encode(bytes)).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+
+    let run_cli = |args: &[&str]| -> (bool, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_solana-squared")).args(args).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+
+    let n = Net::with(|o| {
+        o.two_gear = true;
+        o.producers = vec![30, 25, 20, 15, 10];
+        o.slot_len = 1;
+        o.seats = 16;
+        o.provers = 1;
+        o.max_seqs = 32;
+        o.ticket_bits = 0;
+        o.tickets = 0;
+        o.relays = Some(0);
+        o.execution = L1ExecutionKind::in_room("open");
+        o.lease_slots = solana_squared_node::cli::own_lease(&o.execution, &o.producers, o.slot_len);
+        o.pool = true;
+    });
+    let prod_count = n.of.processes.iter().filter(|p| p.name == "sequencer" || p.name.starts_with("producer-")).count();
+    assert_eq!(prod_count, 5, "expected 5 producers");
+
+    // Second machine: strictly public manifest pinned by SHA-256, ZERO keys anywhere inside.
+    let second_machine = tempfile::Builder::new().prefix("ssq-second-machine-").tempdir().unwrap();
+    let pinned_manifest = second_machine.path().join("network.toml");
+    n.m().for_strangers().save(&pinned_manifest).unwrap();
+    let manifest_bytes = std::fs::read(&pinned_manifest).unwrap();
+    let manifest_sha = hex::encode(Sha256::digest(&manifest_bytes));
+    let follower_dir = second_machine.path().join("data");
+    let watch_dir = second_machine.path().join("watch");
+
+    // Separate stranger directory (visitors + stranger fee payer, completely independent of hbox and second machine).
+    let stranger = tempfile::Builder::new().prefix("ssq-stranger-").tempdir().unwrap();
+    let stranger_payer = user(95);
+    n.l1.airdrop_rpc(&addr(&stranger_payer), 5_000_000_000).unwrap();
+    let stranger_payer_file = key_file(stranger.path(), &stranger_payer);
+    let stranger_l1 = SolanaRpcL1Client::from_manifest(&n.m().for_strangers(), Some(Path::new(&stranger_payer_file)), None).unwrap();
+
+    // Start pinned follower with disk limit + live watch.
+    let f = Follower::pinned(&[&n.gateway], &follower_dir, &pinned_manifest, &manifest_sha, "512M");
+    let follower_url = f.url.clone();
+    let (live_watch, live_alerts) = spawn_watch(&pinned_manifest, &manifest_sha, &follower_url, 3, &watch_dir, "keeper");
+    until("follower watch to begin", || std::fs::read_to_string(&live_watch.log).ok().filter(|s| s.contains("watching")));
+
+    // 1. Web-wallet recovery-code account (one-time key derived from recovery code, as wallet-wasm does).
+    let code = "010203-040506-070809-0a0b0c-0d0e0f-101112-131415-161718-191a1b-1c1d1e-1f20bd-90f9f0";
+    let seed: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let derive = |label: &str| -> [u8; 32] {
+        Sha512::new().chain_update(b"solana2-wallet/v1/").chain_update(label).chain_update(seed).finalize()[..32].try_into().unwrap()
+    };
+    let vault_addr = n.m().vault_address().unwrap();
+    let wallet_ot_seed = step::seed_in("one-time", &vault_addr, &derive("one-time"));
+    let wallet_ot_vk = Keys::new(wallet_ot_seed).vk();
+    let wallet_ot_acct = home_of(&wallet_ot_vk, None, &COMMITMENT, 0);
+    n.act(|_| MempoolAction::CreateAccount { vk: wallet_ot_vk, commitment: COMMITMENT, number: 0, signer_pubkey_hex: None });
+    n.deposit(&address_of(&wallet_ot_acct), 15_000_000);
+    let code_file = stranger.path().join("recovery.code");
+    write_secret_0600(&code_file, &[0; 32]).unwrap();
+    std::fs::write(&code_file, code).unwrap();
+
+    // 2. Standalone one-time-key account (`solana-squared ledger open --key ...`).
+    let ot_key = write_hex_key(stranger.path(), "ot", &[71; 32]);
+    let (ok, out) = run_cli(&["ledger", "open", "--network", &pinned_manifest.to_string_lossy(), "--node", &n.gateway, "--key", &ot_key]);
+    assert!(ok, "ledger open failed: {out}");
+    let ot_acct = key_of(&hex::decode(out.trim()).unwrap().try_into().unwrap());
+    n.deposit(&address_of(&ot_acct), 25_000_000);
+
+    // 3. Keyed Ed25519 account (`VkDesc::Signer`).
+    let ed_signer = user(61);
+    n.open_account(&ed_signer);
+    let ed_acct = account_of(&ed_signer);
+    n.deposit(&address_of(&ed_acct), 18_000_000);
+    let ed_key_file = write_hex_key(stranger.path(), "ed", &ed_signer.to_bytes());
+
+    // 4. Bare Solana address deposit.
+    let bare_signer = user(68);
+    let bare_addr = addr(&bare_signer);
+    n.deposit(&bare_addr, 7_000_000);
+    let bare_key_file = key_file(stranger.path(), &bare_signer);
+
+    // 5. Funder Ed25519 account + Private note (`DRGPOOL5`, 9,000,000 lamports, 5,000 fee).
+    let sk = derive("drgpool5-spend");
+    let note_owner = Notes { sk, wallet: Wallet::from_seed(&derive("drgpool5-view"), &pool5_pk_prf(&sk)) };
+    let funder = user(62);
+    n.open_account(&funder);
+    let funder_acct = account_of(&funder);
+    n.deposit(&address_of(&funder_acct), 20_000_000);
+    let funder_key_file = write_hex_key(stranger.path(), "funder", &funder.to_bytes());
+    one_network::pays_into_notes(&n, &funder, &note_owner);
+
+    let (seq0, _) = n.still();
+    f.has(seq0);
+    until("follower to have notes history before crash", || (f.get("/status").unwrap()["notes_ready"] == true).then_some(()));
+
+    // Exercise follower crash & restart + live watch `--tell` alert and recovery!
+    let bind_addr = follower_url.strip_prefix("http://").unwrap().to_string();
+    drop(f);
+    // Advance Solana while follower is dead so watch alerts via `--tell`.
+    n.deposit(&address_of(&ed_acct), 2_000_000);
+    let (seq1, _) = n.still();
+    let alert_text = until("watch to tell when follower is down", || {
+        std::fs::read_to_string(&live_alerts).ok().filter(|t| t.contains("is in trouble"))
+    });
+    assert!(alert_text.contains("follower-0"), "alert must name follower-0: {alert_text}");
+
+    // Restart follower on the EXACT same bind address and directory with pinned manifest!
+    let f = {
+        let log = follower_dir.join("log");
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let process = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args([
+                "follow",
+                "--dir", &follower_dir.to_string_lossy(),
+                "--bind-addr", &bind_addr,
+                "--manifest", &pinned_manifest.to_string_lossy(),
+                "--manifest-sha256", &manifest_sha,
+                "--max-disk", "512M",
+                "--url", &n.gateway,
+            ])
+            .stdout(file.try_clone().unwrap())
+            .stderr(Stdio::from(file))
+            .spawn()
+            .unwrap();
+        let restarted = Follower { process, url: follower_url.clone(), log };
+        until("restarted follower to answer", || ureq::get(&format!("{}/health", restarted.url)).call().is_ok().then_some(()));
+        restarted
+    };
+    f.has(seq1);
+    let recovered = until("watch to tell whole again after follower restart", || {
+        std::fs::read_to_string(&live_alerts).ok().filter(|t| t.contains("whole again"))
+    });
+    assert!(recovered.contains("whole again"), "{recovered}");
+
+    // Start active background traffic (continuous deposits into ed_acct) so the kill happens UNDER LIVE TRAFFIC!
+    let traffic_stop = Arc::new(AtomicBool::new(false));
+    let traffic_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let traffic_handle = {
+        let stop = traffic_stop.clone();
+        let sent = traffic_sent.clone();
+        let manifest_for_traffic = n.m().for_strangers();
+        let payer_for_traffic = stranger_payer_file.clone();
+        let ed_wide = wide(&ed_acct);
+        std::thread::spawn(move || {
+            let l1 = SolanaRpcL1Client::from_manifest(&manifest_for_traffic, Some(Path::new(&payer_for_traffic)), None).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                if l1.deposit(100_000, &ed_wide, None).is_ok() {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+    };
+
+    // Wait for active traffic to drive at least 2 more batches through settlement and the second machine.
+    until("traffic to settle >= 2 more batches and reach second machine", || {
+        let s = f.get("/status").ok()?;
+        (s["agreed_seq"].as_u64()? >= seq1 + 2 && s["notes_ready"] == true && traffic_sent.load(Ordering::Relaxed) >= 3).then_some(())
+    });
+
+    // === CATASTROPHIC LOSS UNDER TRAFFIC: kill EVERY network process AT ONCE and WIPE THE ENTIRE DISK ===
+    let net_dir = n.of.dir.clone();
+    let pids_dir = net_dir.join("pids");
+    let mut kill_args = vec!["-s".to_string(), "KILL".to_string(), "--".to_string()];
+    let mut killed_names = vec![];
+    let mut killed_pids = vec![];
+    for p in &n.of.processes {
+        if p.name == "l1-server" || p.name == "l1" {
+            continue;
+        }
+        n.of.is("down", &p.name);
+        killed_names.push(p.name.clone());
+        let pf = pids_dir.join(format!("{}.pid", p.name));
+        if let Ok(raw) = std::fs::read_to_string(&pf)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+            && pid > 0
+        {
+            killed_pids.push(pid);
+            kill_args.push(format!("-{pid}"));
+            kill_args.push(pid.to_string());
+        }
+    }
+    assert!(!killed_pids.is_empty(), "expected network process PIDs to kill");
+    let _ = Command::new("kill").args(&kill_args).status();
+    // Wipe EVERY file and directory of the network's machine (leaving only pids/l1-server.pid for test L1 cleanup).
+    for entry in std::fs::read_dir(&net_dir).unwrap().flatten() {
+        let p = entry.path();
+        if entry.file_name() == "pids" {
+            for pe in std::fs::read_dir(&p).unwrap().flatten() {
+                if pe.file_name() != "l1-server.pid" {
+                    let _ = std::fs::remove_file(pe.path());
+                }
+            }
+        } else if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    assert!(!net_dir.join("network.toml").exists() && !net_dir.join("keys").exists() && !net_dir.join("logs").exists(), "network machine disk must be gone");
+
+    // Stop the background traffic thread now that the network's machine is gone.
+    traffic_stop.store(true, Ordering::Relaxed);
+    traffic_handle.join().unwrap();
+    let total_traffic_deposits = traffic_sent.load(Ordering::Relaxed);
+    println!("  killed {} processes at once and wiped network disk after {total_traffic_deposits} live traffic deposits", killed_names.len());
+
+    // Confirm every killed socket is closed and nothing from the old machine answers.
+    until("old gateway to stop answering", || {
+        ureq::get(&format!("{}/health", n.gateway)).timeout(Duration::from_secs(1)).call().is_err().then_some(())
+    });
+
+    // Freeze Solana past lease + wind slots using ONLY the second machine's pinned manifest + stranger payer key.
+    let s_pre = stranger_l1.observe_vault().unwrap();
+    for _ in 0..2 {
+        stranger_l1.warp_slots_rpc(s_pre.lease_slots + s_pre.wind_slots + 1).unwrap();
+    }
+    let pinned_s = pinned_manifest.to_string_lossy().into_owned();
+    let (ok, out) = run_cli(&["wind-out", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file]);
+    assert!(ok, "wind-out failed: {out}");
+
+    // Reclaim any in-flight traffic deposits that landed on L1 after the last settled batch.
+    let s_frozen = stranger_l1.observe_vault().unwrap();
+    assert!(s_frozen.frozen, "vault must be frozen");
+    if !s_frozen.pending_deposits.is_empty() {
+        let pending_n = s_frozen.pending_deposits.len();
+        let (ok, out) = run_cli(&["reclaim", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file]);
+        assert!(ok, "reclaim of {pending_n} pending traffic deposits failed: {out}");
+        println!("  reclaimed {pending_n} unsettled in-flight deposits");
+    }
+
+    let held = stranger_l1.observe_vault().unwrap().vault_lamports;
+
+    // Wait for the second machine to observe the frozen vault, roll back any unsettled certified batch, and be /ready (200)!
+    let want_state_hex = hex::encode(&s_frozen.state);
+    until("second machine to match Solana's frozen state and be /ready", || {
+        let st = f.get("/status").ok()?;
+        let ok = st["vault"]["frozen"] == true
+            && st["agreed_seq"] == s_frozen.seq
+            && st["state_hex"].as_str() == Some(want_state_hex.as_str())
+            && st["notes_ready"] == true
+            && st["behind"].is_null()
+            && f.get("/ready").is_ok();
+        ok.then_some(())
+    });
+
+    // Measure exact disk footprint of the second machine for monthly capacity math.
+    let final_status = f.get("/status").unwrap();
+    let disk_used = final_status["disk_used_bytes"].as_u64().unwrap();
+    let batches_kept = s_frozen.seq;
+    let bytes_per_batch = if batches_kept > 0 { disk_used / batches_kept } else { disk_used };
+    println!(
+        "  second-machine footprint: seq={batches_kept} disk_used_bytes={disk_used} (~{bytes_per_batch} B/batch), limit={:?}",
+        final_status["disk_limit_bytes"]
+    );
+
+    // Ensure the live watch did NOT fire a frozen-state mismatch alarm for our healthy second machine.
+    std::thread::sleep(Duration::from_millis(800));
+    let alerts_after_freeze = std::fs::read_to_string(&live_alerts).unwrap_or_default();
+    assert!(!alerts_after_freeze.contains("frozen state"), "healthy second machine must not trigger frozen-state alert: {alerts_after_freeze}");
+    drop(live_watch);
+
+    // Verify ZERO key files exist anywhere in second_machine!
+    fn assert_no_keys(dir: &Path) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                assert_no_keys(&p);
+            } else {
+                let name = e.file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".key") && name != "funder.json", "second machine must hold no key: {}", p.display());
+            }
+        }
+    }
+    assert_no_keys(second_machine.path());
+
+    // Helper: fresh Solana destination funded with rent-exempt minimum.
+    let fresh_dest = |tag: u8| -> ([u8; 32], String, u64) {
+        let a = addr(&user(tag));
+        stranger_l1.airdrop_rpc(&a, RENT).unwrap();
+        let before = stranger_l1.balance(&a).unwrap();
+        (a, Pubkey::new_from_array(a).to_string(), before)
+    };
+    let settled_lamports = |acct: &Root| -> u64 { num(&f.get(&account_at(acct)).unwrap()["lamports"]) };
+
+    // Escape ALL accounts and private notes through the SECOND MACHINE ALONE!
+    // (A) Web-wallet recovery-code account (--recovery-code)
+    let want_wallet_ot = settled_lamports(&wallet_ot_acct);
+    assert_eq!(want_wallet_ot, 15_000_000);
+    let (to_a, to_a_s, pre_a) = fresh_dest(80);
+    let addr_a = Pubkey::new_from_array(address_of(&wallet_ot_acct)).to_string();
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_a, "--to", &to_a_s, "--recovery-code", code_file.to_str().unwrap(), "--from", &f.url,
+    ]);
+    assert!(ok, "recovery-code account escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&to_a).unwrap() - pre_a, want_wallet_ot);
+    let (ok2, _) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_a, "--to", &to_a_s, "--recovery-code", code_file.to_str().unwrap(), "--from", &f.url,
+    ]);
+    assert!(!ok2, "recovery-code account second try must fail");
+
+    // (B) Standalone one-time-key account (--one-time-key)
+    let want_ot = settled_lamports(&ot_acct);
+    assert_eq!(want_ot, 25_000_000);
+    let (to_b, to_b_s, pre_b) = fresh_dest(81);
+    let addr_b = Pubkey::new_from_array(address_of(&ot_acct)).to_string();
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_b, "--to", &to_b_s, "--one-time-key", &ot_key, "--from", &f.url,
+    ]);
+    assert!(ok, "one-time-key account escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&to_b).unwrap() - pre_b, want_ot);
+
+    // (C) Keyed Ed25519 account (received base deposit + post-restart deposit + live traffic deposits!)
+    let want_ed = settled_lamports(&ed_acct);
+    assert!(want_ed > 20_000_000, "Ed25519 account should include initial + crash + traffic deposits, got {want_ed}");
+    let (to_c, to_c_s, pre_c) = fresh_dest(82);
+    let addr_c = Pubkey::new_from_array(address_of(&ed_acct)).to_string();
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_c, "--to", &to_c_s, "--signer-key", &ed_key_file, "--from", &f.url,
+    ]);
+    assert!(ok, "Ed25519 account escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&to_c).unwrap() - pre_c, want_ed);
+    let (ok2, _) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_c, "--to", &to_c_s, "--signer-key", &ed_key_file, "--from", &f.url,
+    ]);
+    assert!(!ok2, "Ed25519 account second try must fail");
+
+    // (D) Funder Ed25519 account (remaining balance after paying into notes)
+    let want_funder = settled_lamports(&funder_acct);
+    assert_eq!(want_funder, 10_995_000);
+    let (to_d, to_d_s, pre_d) = fresh_dest(83);
+    let addr_d = Pubkey::new_from_array(address_of(&funder_acct)).to_string();
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_d, "--to", &to_d_s, "--signer-key", &funder_key_file, "--from", &f.url,
+    ]);
+    assert!(ok, "funder Ed25519 account escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&to_d).unwrap() - pre_d, want_funder);
+
+    // (E) Bare Solana address deposit (--signer-key, no --to)
+    let want_bare = settled_lamports(&key_of(&bare_addr));
+    assert_eq!(want_bare, 7_000_000);
+    stranger_l1.airdrop_rpc(&bare_addr, RENT).unwrap();
+    let pre_bare = stranger_l1.balance(&bare_addr).unwrap();
+    let addr_e = Pubkey::new_from_array(bare_addr).to_string();
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--address", &addr_e, "--signer-key", &bare_key_file, "--from", &f.url,
+    ]);
+    assert!(ok, "bare Solana address escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&bare_addr).unwrap() - pre_bare, want_bare);
+
+    // (F) Private note (`DRGPOOL5`, 9,000,000 lamports) via --notes --recovery-code
+    let (to_f, to_f_s, pre_f) = fresh_dest(84);
+    let (ok, out) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--notes", "--recovery-code", code_file.to_str().unwrap(), "--to", &to_f_s, "--from", &f.url,
+    ]);
+    assert!(ok, "private note escape failed: {out}");
+    assert_eq!(stranger_l1.balance(&to_f).unwrap() - pre_f, 9_000_000);
+    let (ok2, _) = run_cli(&[
+        "escape", "--manifest", &pinned_s, "--payer-key", &stranger_payer_file,
+        "--notes", "--recovery-code", code_file.to_str().unwrap(), "--to", &to_f_s, "--from", &f.url,
+    ]);
+    assert!(!ok2, "private note second try must fail");
+
+    // The vault paid what these accounts and the note had, and nothing else. The rest is the network's own: its genesis balances and the fees.
+    let left = want_wallet_ot + want_ot + want_ed + want_funder + want_bare + 9_000_000;
+    assert_eq!(held - stranger_l1.observe_vault().unwrap().vault_lamports, left, "what left the frozen vault");
+    println!("  all 5 accounts + private note escaped: {left} lamports (ed={want_ed})");
+
+    // Negative check: a stale follower missing the frozen state MUST trigger the watch's frozen-state `--tell` alert!
+    let stale_dir = second_machine.path().join("stale-follower");
+    let stale = Follower::pinned(&["http://127.0.0.1:1"], &stale_dir, &pinned_manifest, &manifest_sha, "64M");
+    let (_stale_watch, stale_alerts) = spawn_watch(&pinned_manifest, &manifest_sha, &stale.url, 1, &watch_dir, "stale");
+    let mismatch = until("watch to alert on frozen-state mismatch", || {
+        std::fs::read_to_string(&stale_alerts).ok().filter(|t| t.contains("frozen state") || t.contains("Solana froze"))
+    });
+    assert!(mismatch.contains("follower-0"), "frozen-state alert must name follower-0: {mismatch}");
+    println!("  stale-follower frozen-state alert verified:\n{mismatch}");
 }
 
 impl Net {

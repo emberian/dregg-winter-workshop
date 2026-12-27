@@ -8,7 +8,7 @@ const PATIENCE: u64 = 10_000;
 
 pub(super) fn plan() -> Plan {
     let names = ["sequencer", "committee-0", "committee-1", "committee-2", "committee-3", "light-client", "watchtower", "prover-0", "prover-1"];
-    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::in_room(crate::cli::ROOM) }
+    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::in_room(crate::cli::ROOM), only_nodes: false, has_pool: false }
 }
 
 pub(super) fn digest(seq: u64) -> [u8; 32] {

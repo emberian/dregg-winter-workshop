@@ -77,6 +77,9 @@ pub struct Options {
     /// The network's manifest, from somebody you believe about which network it is. Without it the first server is asked for it, once, and the vault it names is printed: compare it.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
+    /// Expected SHA-256 digest (64 hex chars) of the local `--manifest` file. Refuses URLs, requires `--manifest`, and checks the digest on every start.
+    #[arg(long)]
+    pub manifest_sha256: Option<String>,
     /// Where it keeps the batches, and goes on from after a restart.
     #[arg(long)]
     pub dir: PathBuf,
@@ -85,6 +88,57 @@ pub struct Options {
     /// Solana's RPC (default: the manifest's). What it says of the vault is believed.
     #[arg(long)]
     pub rpc_url: Option<String>,
+    /// Maximum bytes stored under `--dir` (e.g. `20G`, `512M`, `65536`). When reached, further writes stop, kept data remains readable, and `/ready` returns 503.
+    #[arg(long, value_parser = parse_disk_limit)]
+    pub max_disk: Option<u64>,
+}
+
+/// Parse a positive byte limit such as `20G`, `512M`, `64K`, or raw bytes.
+pub(crate) fn parse_disk_limit(s: &str) -> Result<u64, String> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return Err("disk limit must not be empty".into());
+    }
+    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (digits, unit) = raw.split_at(split);
+    let n: u64 = digits.parse().map_err(|_| format!("invalid disk limit {s:?}: use e.g. 20G, 512M, 64K or bytes"))?;
+    let mult: u64 = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1 << 10,
+        "M" | "MB" | "MIB" => 1 << 20,
+        "G" | "GB" | "GIB" => 1 << 30,
+        "T" | "TB" | "TIB" => 1 << 40,
+        _ => return Err(format!("invalid disk limit unit in {s:?}: use B, K, M, G or T")),
+    };
+    let bytes = n.checked_mul(mult).ok_or_else(|| format!("disk limit {s:?} overflows u64"))?;
+    if bytes == 0 {
+        return Err("disk limit must be greater than zero".into());
+    }
+    Ok(bytes)
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_bytes(&path));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Exact byte length on disk of a [`Records`] file (`durable.rs::framed`).
+fn record_frame_len(name: &str, value_len: usize) -> u64 {
+    (8 + 4 + name.len() + 8 + value_len + 32) as u64
 }
 
 /// A batch as it is kept.
@@ -218,6 +272,12 @@ struct Follower {
     dir: PathBuf,
     batches: Records,
     marks: Records,
+    /// Bytes currently kept under `dir`, tracked incrementally to enforce `max_disk_bytes` in O(1).
+    used_bytes: u64,
+    /// Hard cap on bytes under `dir`, when set (`--max-disk`).
+    max_disk_bytes: Option<u64>,
+    /// Set once a write would exceed `max_disk_bytes`; `/ready` returns 503 while existing data stays readable.
+    disk_full: Option<String>,
     at: At,
     /// The history of the account of private notes, where the network has one ([`crate::note_history`]).
     notes: Kept,
@@ -310,7 +370,12 @@ fn disk(e: std::io::Error) -> String {
 }
 
 impl Follower {
+    #[cfg(test)]
     fn open(dir: &Path, m: NetworkManifest, urls: &[String]) -> Result<Self, String> {
+        Self::open_with_limit(dir, m, urls, None)
+    }
+
+    fn open_with_limit(dir: &Path, m: NetworkManifest, urls: &[String], max_disk_bytes: Option<u64>) -> Result<Self, String> {
         let anchor = m.handoff()?;
         if anchor.instance != m.vault_address()? {
             return Err("the manifest's committee is of another vault".into());
@@ -339,9 +404,56 @@ impl Follower {
                 kept.ledger.root() == *root && verify_below_tree(&kept.ledger, &kept.below, code).is_ok()
             });
         }
-        let mut f = Follower { m, anchor, steps, sure: 0, dir: dir.into(), ended: false, batches, marks, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
+        let used_bytes = dir_bytes(dir);
+        let disk_full = max_disk_bytes
+            .filter(|&limit| used_bytes > limit)
+            .map(|limit| format!("disk limit reached: {used_bytes} bytes already used of {limit} allowed in {}", dir.display()));
+        let mut f = Follower {
+            m, anchor, steps, sure: 0, dir: dir.into(), ended: false, batches, marks, used_bytes, max_disk_bytes, disk_full, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None,
+        };
         f.reload(u64::MAX)?;
         Ok(f)
+    }
+
+    fn check_disk_room(&mut self, path: &Path, new_len: u64) -> Result<(u64, u64), String> {
+        let old_len = file_len(path);
+        let next = self.used_bytes.saturating_sub(old_len).saturating_add(new_len);
+        if let Some(limit) = self.max_disk_bytes
+            && next > limit
+        {
+            let msg = format!("disk limit reached: writing {} would use {next} bytes of {limit} allowed in {}", path.display(), self.dir.display());
+            self.disk_full = Some(msg.clone());
+            return Err(msg);
+        }
+        Ok((old_len, next))
+    }
+
+    fn put_batch(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.dir.join("batches").join(name);
+        let (_, next) = self.check_disk_room(&path, record_frame_len(name, bytes.len()))?;
+        self.batches.put(name, bytes).map_err(disk)?;
+        self.used_bytes = next;
+        self.disk_full = None;
+        Ok(())
+    }
+
+    fn remove_batch(&mut self, name: &str) -> Result<(), String> {
+        let old_len = file_len(&self.dir.join("batches").join(name));
+        self.batches.remove(name).map_err(disk)?;
+        self.used_bytes = self.used_bytes.saturating_sub(old_len);
+        if self.max_disk_bytes.is_none_or(|limit| self.used_bytes <= limit) {
+            self.disk_full = None;
+        }
+        Ok(())
+    }
+
+    fn put_mark(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.dir.join("state").join(name);
+        let (_, next) = self.check_disk_room(&path, record_frame_len(name, bytes.len()))?;
+        self.marks.put(name, bytes).map_err(disk)?;
+        self.used_bytes = next;
+        self.disk_full = None;
+        Ok(())
     }
 
     /// The hand-overs to the entry of `epoch`.
@@ -380,7 +492,8 @@ impl Follower {
         };
         let from = self.m.shares().start(self.anchor.epoch + self.sure as u64 + 1);
         self.steps.truncate(self.sure);
-        self.marks.put(STEPS, &crate::terms::write_steps(&self.steps)).map_err(disk)?;
+        let steps_bytes = crate::terms::write_steps(&self.steps);
+        self.put_mark(STEPS, &steps_bytes)?;
         self.throw_away(from)?;
         Err(format!("{e}: they are thrown away, and the batches from {from} on that were given with them"))
     }
@@ -402,7 +515,8 @@ impl Follower {
                 if same < self.steps.len() {
                     self.throw_away(self.m.shares().start(self.anchor.epoch + same as u64 + 1))?;
                 }
-                self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
+                let walk_bytes = crate::terms::write_steps(&walk);
+                self.put_mark(STEPS, &walk_bytes)?;
                 (self.steps, self.sure) = (walk, n);
                 Ok(Ok(()))
             }
@@ -414,7 +528,7 @@ impl Follower {
     /// Let go of the batches from `from` on.
     fn throw_away(&mut self, from: u64) -> Result<(), String> {
         for seq in from..self.at.next {
-            self.batches.remove(&seq.to_string()).map_err(disk)?;
+            self.remove_batch(&seq.to_string())?;
         }
         (self.agreed, self.marked) = (self.agreed.min(from), self.marked.min(from));
         self.notes.forget_after(from);
@@ -448,7 +562,7 @@ impl Follower {
             let Some(b) = self.kept(self.at.next) else { break };
             if let Err(e) = self.at.go_on(&b) {
                 eprintln!("batch {} on this follower's disk is not good, and is asked for again: {e}", b.header.seq);
-                self.batches.remove(&b.header.seq.to_string()).map_err(disk)?;
+                self.remove_batch(&b.header.seq.to_string())?;
                 return self.reload(b.header.seq);
             }
         }
@@ -509,9 +623,10 @@ impl Follower {
         };
         let (name, was) = (b.header.seq.to_string(), (self.at.next, self.at.trail, self.at.ledger.commitment()));
         // On the disk first: what is shown here is here after a restart.
-        self.batches.put(&name, &b.to_bytes()).map_err(disk)?;
+        let batch_bytes = b.to_bytes();
+        self.put_batch(&name, &batch_bytes)?;
         if let Err(e) = self.at.go_on(b) {
-            self.batches.remove(&name).map_err(disk)?;
+            self.remove_batch(&name)?;
             self.reload(b.header.seq)?;
             // Its signers are good, and it goes on from another batch than the last one here. One of the two histories is not Solana's, and whoever gave this one can give the other batches of its own.
             if (b.header.trail, b.header.prev_state) != (was.1, was.2) && self.agreed < was.0 {
@@ -534,7 +649,8 @@ impl Follower {
         }
         // Hand-overs are kept with the first batch that is good by them, and not before.
         if new {
-            self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
+            let walk_bytes = crate::terms::write_steps(&walk);
+            self.put_mark(STEPS, &walk_bytes)?;
             self.steps = walk;
             self.sure = self.led(&self.steps)?.max(self.sure);
         }
@@ -553,7 +669,7 @@ impl Follower {
             (self.agreed, self.wrong, self.lead) = (n, None, None);
             self.sources.iter_mut().for_each(|s| s.gave = false);
             if let Some((at, ledger)) = self.due.take_if(|d| d.0 <= n).filter(|d| d.0 > self.marked) {
-                self.marks.put(LEDGER, &ledger).map_err(disk)?;
+                self.put_mark(LEDGER, &ledger)?;
                 self.marked = at;
             }
             // A vault that is frozen ends in that state, whatever was certified after it.
@@ -571,7 +687,8 @@ impl Follower {
             }
             let due = self.marked + if frozen { 1 } else { MARK };
             if self.at.next == n && n >= due {
-                self.marks.put(LEDGER, &self.at.to_bytes()).map_err(disk)?;
+                let bytes = self.at.to_bytes();
+                self.put_mark(LEDGER, &bytes)?;
                 self.marked = n;
             }
             return Ok(());
@@ -625,10 +742,13 @@ impl Follower {
 
     /// Write down the end of the frozen network that this ledger is of, for those who leave when no follower answers either. Without the notes' history it waits: a server may still tell it.
     fn end(&mut self) -> Result<(), String> {
-        let Some(bytes) = self.exit_bytes() else { return Ok(()) };
-        crate::exit_file::keep(&self.dir, &bytes).map_err(disk)?;
+        let Some(data) = self.exit_bytes() else { return Ok(()) };
+        let path = self.dir.join(crate::exit_file::NAME);
+        let (_, next) = self.check_disk_room(&path, data.len() as u64)?;
+        crate::exit_file::keep(&self.dir, &data).map_err(disk)?;
+        self.used_bytes = next;
         self.ended = true;
-        eprintln!("whoever has {} and Solana leaves with everything, without a node: hand it to anybody", self.dir.join(crate::exit_file::NAME).display());
+        eprintln!("whoever has {} and Solana leaves with everything, without a node: hand it to anybody", path.display());
         Ok(())
     }
 
@@ -637,9 +757,21 @@ impl Follower {
         if let Some(w) = &self.wrong {
             return Some(w.clone());
         }
+        if let Some(d) = &self.disk_full {
+            return Some(d.clone());
+        }
         let Some((l1, at)) = &self.l1 else { return Some(format!("Solana has not answered yet: {}", self.l1_trouble.as_deref().unwrap_or("wait"))) };
         if at.elapsed() > SILENT {
             return Some(format!("Solana has not answered for {} seconds: {}", at.elapsed().as_secs(), self.l1_trouble.as_deref().unwrap_or("")));
+        }
+        if l1.frozen {
+            if self.at.next != l1.seq || self.at.ledger.commitment()[..] != l1.state[..] {
+                return Some(format!("Solana's vault is frozen before batch {}, and this follower stands at batch {} with another state", l1.seq, self.at.next));
+            }
+            if self.pool.is_some() && self.notes.before(l1.seq) != Some(l1.seq) {
+                return Some(format!("Solana's vault is frozen before batch {}, and this follower lacks the private notes' history for it", l1.seq));
+            }
+            return None;
         }
         (l1.seq > self.at.next).then(|| {
             let lacks = format!("{} the batches from {} on, of which Solana has settled those before {}", crate::health::LACKS, self.at.next, l1.seq);
@@ -664,7 +796,35 @@ impl Follower {
     fn take_notes(&mut self, t: Told, reset: bool, keep: bool) -> Result<bool, String> {
         let Some((pool, inst)) = self.pool.as_ref().filter(|_| t.seq == self.at.next) else { return Ok(false) };
         let a = self.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).ok_or("the ledger has no account of private notes")?;
-        self.notes.take_and_save(t, pool, *inst, &a, reset, |notes| if keep { notes.save(&mut self.marks, NOTES).map_err(disk) } else { Ok(()) })?;
+        let notes_path = self.dir.join("state").join(NOTES);
+        let old_len = file_len(&notes_path);
+        let limit = self.max_disk_bytes;
+        let used = self.used_bytes;
+        let dir_display = self.dir.display().to_string();
+        let mut next_used = None;
+        self.notes.take_and_save(t, pool, *inst, &a, reset, |notes| {
+            if !keep {
+                return Ok(());
+            }
+            if let Some(limit) = limit
+                && used > limit
+            {
+                return Err(format!("disk limit reached: {used} bytes already used of {limit} allowed in {dir_display}"));
+            }
+            notes.save(&mut self.marks, NOTES).map_err(disk)?;
+            let new_len = file_len(&notes_path);
+            let total = used.saturating_sub(old_len).saturating_add(new_len);
+            next_used = Some(total);
+            Ok(())
+        })?;
+        if let Some(total) = next_used {
+            self.used_bytes = total;
+            if let Some(limit) = self.max_disk_bytes
+                && total > limit
+            {
+                self.disk_full = Some(format!("disk limit reached: {total} bytes used of {limit} allowed in {}", self.dir.display()));
+            }
+        }
         Ok(true)
     }
 
@@ -725,7 +885,8 @@ impl Follower {
     fn save_below(&mut self) -> Result<(), String> {
         let mut w = BinWriter::new();
         write_below_roots(&mut w, &self.below);
-        self.marks.put(BELOW, &w.finish()).map_err(disk)
+        let bytes = w.finish();
+        self.put_mark(BELOW, &bytes)
     }
 
     /// Drop child-ledger states whose `(account, committed_root)` is no longer committed once
@@ -824,7 +985,10 @@ impl Follower {
         let settled = Some(&self.at.ledger).filter(|_| l1.is_some_and(|l| l.seq == self.at.next));
         json!({
             "role": "follower", "certified_seq": self.at.next.checked_sub(1), "l1_seq": l1.map(|l| l.seq), "l1_slot": l1.map(|l| l.slot), "agreed_seq": self.agreed,
-            "notes_seq": self.notes.seq(), "below_count": self.below.len(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
+            "state_hex": hex::encode(self.at.ledger.commitment()),
+            "notes_seq": self.notes.seq(), "notes_needed": self.pool.is_some(), "notes_ready": self.pool.is_none() || self.notes.before(self.at.next) == Some(self.at.next),
+            "below_count": self.below.len(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
+            "disk": crate::health::disk(&self.dir), "disk_used_bytes": self.used_bytes, "disk_limit_bytes": self.max_disk_bytes,
             "vault": l1.map(|l| vault_json(l, l.slot, settled)),
             "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "patience_ms": SILENT.as_millis() as u64, "error": self.l1_trouble },
             "sources": self.sources.iter().map(|s| json!({ "url": s.url, "trouble": s.trouble, "gave_wrong": s.lied })).collect::<Vec<_>>(),
@@ -1172,23 +1336,45 @@ pub fn asked(path: &str) -> bool {
 }
 
 /// The manifest that this follower goes by: the one in its directory, once it has one, whatever the servers say later.
+/// When `--manifest-sha256` is given, `--manifest` must be a local file whose SHA-256 equals that digest on every start; no server is ever asked for the manifest.
 fn manifest(o: &Options) -> Result<NetworkManifest, String> {
     let file = o.dir.join("network.toml");
-    let given = o.manifest.as_ref().map(NetworkManifest::load).transpose()?;
-    let m = if file.exists() {
-        let kept = NetworkManifest::load(&file)?;
-        if given.is_some_and(|g| g.vault_address_hex != kept.vault_address_hex || g.handoff_hex != kept.handoff_hex) {
-            return Err(format!("{} follows another network than the manifest's: name another --dir", o.dir.display()));
+    let same_network = |a: &NetworkManifest, b: &NetworkManifest| {
+        a.vault_address_hex == b.vault_address_hex
+            && a.handoff_hex == b.handoff_hex
+            && a.genesis_ledger_hex == b.genesis_ledger_hex
+            && a.program_id_hex == b.program_id_hex
+            && a.step_instance_hex == b.step_instance_hex
+    };
+    let m = if let Some(pin) = &o.manifest_sha256 {
+        let path = o.manifest.as_ref().ok_or("--manifest-sha256 requires a local --manifest file")?;
+        let pinned = NetworkManifest::load_pinned(path, pin)?.for_strangers();
+        if file.exists() {
+            let kept = NetworkManifest::load(&file)?;
+            if !same_network(&pinned, &kept) {
+                return Err(format!("{} follows another network than the pinned manifest: name another --dir", o.dir.display()));
+            }
+        } else {
+            pinned.save(&file)?;
         }
-        kept
+        pinned
     } else {
-        let m = match given {
-            Some(m) => m,
-            None => NetworkManifest::load(&o.url[0]).map_err(|e| format!("{e}. A server that does not show its network's manifest leaves you to get it elsewhere: --manifest <file>"))?,
+        let given = o.manifest.as_ref().map(NetworkManifest::load).transpose()?;
+        if file.exists() {
+            let kept = NetworkManifest::load(&file)?;
+            if given.is_some_and(|g| g.vault_address_hex != kept.vault_address_hex || g.handoff_hex != kept.handoff_hex) {
+                return Err(format!("{} follows another network than the manifest's: name another --dir", o.dir.display()));
+            }
+            kept
+        } else {
+            let m = match given {
+                Some(m) => m,
+                None => NetworkManifest::load(&o.url[0]).map_err(|e| format!("{e}. A server that does not show its network's manifest leaves you to get it elsewhere: --manifest <file>"))?,
+            }
+            .for_strangers();
+            m.save(&file)?;
+            m
         }
-        .for_strangers();
-        m.save(&file)?;
-        m
     };
     Ok(match &o.rpc_url {
         Some(u) => NetworkManifest { l1_rpc_url: u.clone(), ..m },
@@ -1201,7 +1387,7 @@ pub fn run(o: &Options) -> Result<(), String> {
     let m = manifest(o)?;
     let l1 = SolanaRpcL1Client::from_manifest(&m, None, None)?;
     let (name, vault, every) = (m.name.clone(), bs58::encode(m.vault_address()?).into_string(), if is_local(&rpc_url(&m)) { LOOK_HERE } else { LOOK });
-    let f = Follower::open(&o.dir, m, &o.url)?;
+    let f = Follower::open_with_limit(&o.dir, m, &o.url, o.max_disk)?;
     println!("following {name:?}, the vault {vault} on Solana; {} batches are here", f.at.next);
     let shared = Arc::new(Shared { f: Mutex::new(f), agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(60)).build() });
     let looks = shared.clone();

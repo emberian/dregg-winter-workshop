@@ -354,3 +354,80 @@ fn a_lease_without_a_batch_is_told() {
     w.vault(100, vault(9_000, 4, 1_000));
     assert!(w.troubles.is_empty());
 }
+
+/// A standalone follower watch (`--only-nodes --behind-s 60`) tells `--tell` when the follower falls more than a minute behind Solana, stays quiet while it keeps up under continuous batches, and tells when
+/// Solana's frozen state does not match what the follower holds (wrong state, wrong batch, or missing private notes).
+#[test]
+fn a_follower_watch_tells_when_a_minute_behind_or_frozen_state_differs() {
+    let follower_plan = |has_pool: bool| super::super::Plan {
+        nodes: vec![("follower-0".into(), "http://127.0.0.1:18820".into())],
+        quorum: 3, members: 4, stakes: vec![30, 25, 20, 15, 10], execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
+        only_nodes: true, has_pool,
+    };
+    let status = |ready: bool, seq: u64, agreed: u64, state: &[u8], frozen: bool, notes_seq: Option<u64>, notes_ready: bool| Answer::Says {
+        ready: Some(ready),
+        why: if ready { String::new() } else { "it does not have the latest batch".into() },
+        status: serde_json::json!({
+            "role": "follower",
+            "certified_seq": seq.checked_sub(1),
+            "agreed_seq": agreed,
+            "state_hex": hex::encode(state),
+            "notes_seq": notes_seq,
+            "notes_needed": true,
+            "notes_ready": notes_ready,
+            "vault": { "seq": agreed, "frozen": frozen, "solvent": true },
+            "l1": { "patience_ms": 180_000 },
+        }),
+    };
+
+    // 1. Healthy follower under continuous batches (catching up in 1s, agreeing within 15s) raises zero alerts.
+    let (mut w, mut t) = (Watch { patient_ms: MINUTE, ..Watch::new(follower_plan(true)) }, teller("true", None));
+    for i in 1..=12u64 {
+        let ms = i * 10_000;
+        w.vault(ms, vault(1_000 + i, i, 1_000 + i));
+        w.header(ms, "follower-0", i - 1, i - 1, &digest(i - 1), &after(i - 1));
+        // Follower has batch i-1 already, and agreed with Solana on i-1 (10s ago <= 60s).
+        w.node(ms, ms, "follower-0", status(true, i, i - 1, &after(i - 1), false, Some(i), true));
+        assert_eq!(hears(&mut t, &mut w, ms + 6_000), None, "healthy follower at step {i}");
+    }
+
+    // 2. Follower stops at batch 12 while Solana settles batch 13 at 130s: quiet before 190s, alerts at 190s (60s behind).
+    w.vault(130_000, vault(1_013, 13, 1_013));
+    w.node(189_000, 189_000, "follower-0", status(true, 12, 12, &after(11), false, Some(12), true));
+    assert_eq!(hears(&mut t, &mut w, 195_000), None, "not yet a full minute behind");
+    w.node(190_000, 190_000, "follower-0", status(true, 12, 12, &after(11), false, Some(12), true));
+    has(&hears(&mut t, &mut w, 196_000).unwrap(), &["follower-0 is behind Solana.", "Solana had settled 13 batches 60 s ago", "follower-0 has 12"]);
+
+    // When follower catches up to batch 13, whole again fires.
+    w.header(200_000, "follower-0", 12, 12, &digest(12), &after(12));
+    w.node(200_000, 200_000, "follower-0", status(true, 13, 13, &after(12), false, Some(13), true));
+    has(&hears(&mut t, &mut w, 206_000).unwrap(), &["whole again", "Over: follower-0 is behind Solana."]);
+
+    // 3. Vault freezes at batch 13 (state after(12)):
+    //    (a) Follower has wrong state -> alerts immediately (after 5s grace).
+    let frozen13 = super::super::Vault { frozen: true, ..vault(2_000, 13, 1_013) };
+    w.vault(300_000, frozen13.clone());
+    w.node(300_000, 300_000, "follower-0", status(true, 13, 13, &after(11), true, Some(13), true));
+    assert_eq!(hears(&mut t, &mut w, 304_000), None);
+    w.node(305_000, 305_000, "follower-0", status(true, 13, 13, &after(11), true, Some(13), true));
+    has(&hears(&mut t, &mut w, 311_000).unwrap(), &["Solana's vault is frozen, and follower-0 does not have its frozen state."]);
+
+    //    (b) Follower has right state but missing notes_ready -> stays in trouble, NOT whole again!
+    w.node(320_000, 320_000, "follower-0", status(true, 13, 13, &after(12), true, Some(12), false));
+    assert_eq!(hears(&mut t, &mut w, 330_000), None);
+
+    //    (c) Follower has exact frozen state AND notes_ready (even with notes_seq 14 from a rolled-back batch!) -> whole again!
+    w.node(340_000, 340_000, "follower-0", status(true, 13, 13, &after(12), true, Some(14), true));
+    has(&hears(&mut t, &mut w, 950_000).unwrap(), &["whole again", "Solana's vault is frozen, and follower-0 does not have its frozen state."]);
+    assert!(w.broken().is_empty(), "a follower-only watch does not falsely mark freeze as a protocol breach: {:?}", w.broken());
+
+    // 4. Healthy follower that ALREADY holds Solana's frozen state when the freeze arrives raises ZERO alerts.
+    let (mut w2, mut t2) = (Watch { patient_ms: MINUTE, ..Watch::new(follower_plan(true)) }, teller("true", None));
+    w2.vault(1_000, vault(1_000, 4, 1_000));
+    w2.header(1_000, "follower-0", 3, 3, &digest(3), &after(3));
+    w2.node(1_000, 1_000, "follower-0", status(true, 4, 4, &after(3), false, Some(4), true));
+    w2.vault(2_000, super::super::Vault { frozen: true, ..vault(2_000, 4, 1_000) });
+    w2.node(2_000, 2_000, "follower-0", status(true, 4, 4, &after(3), true, Some(4), true));
+    assert_eq!(hears(&mut t2, &mut w2, 120_000), None);
+    assert!(w2.broken().is_empty());
+}

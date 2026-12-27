@@ -698,3 +698,93 @@ fn freeze_with_unsettled_tail_preserves_settled_child_state_and_reloads_from_dis
     let served = f2.ledger_below(&[child_k]).unwrap();
     assert_eq!(below::of_told(&served).unwrap().ledger.root(), child_a.ledger.root(), "GET /ledger/<child> must serve batch n state A after freeze rollback!");
 }
+
+/// A follower given `--manifest-sha256` accepts only that exact local manifest file, refuses a wrong digest, a missing file or an HTTP URL, and catches tampering on restart.
+#[test]
+fn a_follower_pins_its_manifest_by_sha256_and_refuses_urls_or_tampering() {
+    use sha2::{Digest as _, Sha256};
+    let w = World::new(&[30, 25, 20, 15, 10]);
+    let dir = tempfile::tempdir().unwrap();
+    let pinned = dir.path().join("pinned.toml");
+    w.m.for_strangers().save(&pinned).unwrap();
+    let digest = hex::encode(Sha256::digest(std::fs::read(&pinned).unwrap()));
+    let bad = "00".repeat(32);
+
+    let opts = |manifest_path: Option<PathBuf>, pin: Option<String>, data: &str| Options {
+        url: vec!["http://127.0.0.1:9".into()],
+        manifest: manifest_path,
+        manifest_sha256: pin,
+        dir: dir.path().join(data),
+        bind_addr: "127.0.0.1:0".into(),
+        rpc_url: None,
+        max_disk: None,
+    };
+
+    // Missing --manifest, HTTP URL, and wrong digest are all refused without touching --dir.
+    assert!(manifest(&opts(None, Some(digest.clone()), "no-file")).unwrap_err().contains("requires a local --manifest"));
+    assert!(manifest(&opts(Some(PathBuf::from("https://solsqrd.dregg.pro/node")), Some(digest.clone()), "url")).unwrap_err().contains("never a server URL"));
+    assert!(manifest(&opts(Some(pinned.clone()), Some(bad), "wrong-sha")).unwrap_err().contains("manifest sha256 is"));
+    assert!(!dir.path().join("wrong-sha").exists());
+
+    // Exact digest succeeds and persists network.toml; restarting with the same digest works.
+    let loaded = manifest(&opts(Some(pinned.clone()), Some(digest.clone()), "ok")).unwrap();
+    assert_eq!(loaded.vault_address_hex, w.m.vault_address_hex);
+    let again = manifest(&opts(Some(pinned.clone()), Some(digest.clone()), "ok")).unwrap();
+    assert_eq!(again.vault_address_hex, w.m.vault_address_hex);
+
+    // Tampering with pinned.toml on disk is caught on restart.
+    std::fs::write(&pinned, format!("{}\n# altered\n", std::fs::read_to_string(&pinned).unwrap())).unwrap();
+    assert!(manifest(&opts(Some(pinned), Some(digest), "ok")).unwrap_err().contains("manifest sha256 is"));
+}
+
+/// `--max-disk` bounds the follower's directory, flips `/ready` to 503 when reached, and leaves already-kept batches and accounts readable.
+#[test]
+fn a_follower_stops_writing_at_its_disk_limit_and_keeps_serving() {
+    assert_eq!(parse_disk_limit("20G").unwrap(), 20u64 << 30);
+    assert_eq!(parse_disk_limit("512M").unwrap(), 512u64 << 20);
+    assert_eq!(parse_disk_limit("64K").unwrap(), 64u64 << 10);
+    assert_eq!(parse_disk_limit("4096").unwrap(), 4096);
+    assert!(parse_disk_limit("0").is_err() && parse_disk_limit("10X").is_err());
+
+    let w = World::new(&[30, 25, 20, 15, 10]).with(&[1, 2, 3, 4, 5, 6], &ALL);
+    let one_len = record_frame_len("0", w.batches[0].to_bytes().len());
+    // Room for two batches plus metadata, not all six.
+    let limit = one_len * 2 + 128;
+    let dir = tempfile::tempdir().unwrap();
+    let f = Follower::open_with_limit(dir.path(), w.m.clone(), &[server(w.honest())], Some(limit)).unwrap();
+    let shared = Shared { f: Mutex::new(f), agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build() };
+    shared.sees(&w.vault(6, 0, 1));
+    let f = shared.lock();
+    assert!(f.at.next >= 1 && f.at.next < 6, "stopped before writing all batches: next={}", f.at.next);
+    assert!(dir_bytes(dir.path()) <= limit, "disk used {} exceeded limit {}", dir_bytes(dir.path()), limit);
+    assert!(f.behind().unwrap().contains("disk limit reached"));
+    let st = f.status();
+    assert_eq!(st["disk_limit_bytes"], limit);
+    assert!(st["disk_used_bytes"].as_u64().unwrap() <= limit);
+    assert!(st["disk"]["free_bytes"].as_u64().is_some());
+    // Kept batches and accounts stay readable after hitting the limit.
+    assert!(f.batch(0).is_ok());
+    let key = *f.at.ledger.accounts().next().unwrap().0;
+    assert!(f.account(&key).is_ok());
+}
+
+/// On a frozen vault, `/ready` is 503 if the follower's batch number or state differs from Solana's frozen state, and 200 once they match.
+#[test]
+fn a_follower_is_not_ready_when_frozen_state_differs() {
+    let w = World::new(&[30, 25, 20, 15, 10]).with(&[1, 2, 3, 4], &ALL);
+    let f = w.follower(&[server(w.honest())]);
+    assert_eq!(f.sees(&w.vault(2, 0, 2)), 4);
+    // Suppose Solana froze at batch 2 while the follower has not rolled back from batch 4 yet.
+    let frozen2 = L1VaultSnapshot { frozen: true, ..w.vault(2, 0, 1) };
+    {
+        let mut guard = f.lock();
+        guard.l1 = Some((frozen2.clone(), Instant::now()));
+        assert!(guard.behind().unwrap().contains("frozen before batch 2"));
+        assert!(guard.status()["state_hex"].as_str().unwrap().len() == 100);
+    }
+    // After agree(), it rolls back to batch 2 and matches Solana's frozen state.
+    assert_eq!(f.sees(&frozen2), 2);
+    let guard = f.lock();
+    assert!(guard.behind().is_none());
+    assert_eq!(guard.status()["state_hex"].as_str().unwrap(), hex::encode(&frozen2.state));
+}

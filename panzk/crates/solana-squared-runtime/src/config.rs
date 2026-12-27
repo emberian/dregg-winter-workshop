@@ -468,6 +468,26 @@ impl NetworkManifest {
         Ok(m)
     }
 
+    /// Load a manifest from a local file whose SHA-256 digest equals `sha256_hex` (64 hex chars).
+    /// Refuses HTTP(S) URLs so no server can choose which network is followed or watched.
+    pub fn load_pinned(path: impl AsRef<Path>, sha256_hex: &str) -> Result<Self, String> {
+        use sha2::{Digest as _, Sha256};
+        let want: [u8; 32] = decode_hex_exact("manifest sha256", sha256_hex)?;
+        let p = path.as_ref();
+        if p.to_str().is_some_and(|u| u.starts_with("https://") || u.starts_with("http://")) {
+            return Err(format!("{}: a pinned manifest must be a local file, never a server URL", p.display()));
+        }
+        let raw = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let got: [u8; 32] = Sha256::digest(&raw).into();
+        if got != want {
+            return Err(format!("{}: manifest sha256 is {}, expected {}", p.display(), hex::encode(got), hex::encode(want)));
+        }
+        let text = std::str::from_utf8(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
+        let m: Self = toml::from_str(text).map_err(|e| format!("{}: {e}", p.display()))?;
+        m.shows_no_key().map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(m)
+    }
+
     /// Ask the front of a network, or its light client, at `url` for its manifest. Whoever goes by it goes by that server's word on which network it is: compare the vault.
     fn shown_at(url: &str) -> Result<Self, String> {
         #[derive(Deserialize)]

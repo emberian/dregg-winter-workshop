@@ -3,6 +3,7 @@
 import { Show, createSignal } from "solid-js";
 import { type Chain, HOME, LOCAL } from "../chain";
 import { count, said, some } from "../format";
+import { FOLLOWER, followerPlace } from "../lib/way_out";
 import { Copy, Facts, Panel, type Fact, bad, good } from "../ui";
 import { Reference } from "./explorer/parts";
 import { TransportNote, transportFact } from "./transport";
@@ -66,7 +67,9 @@ export function Offline(p: { chain: Chain; embedded?: boolean }) {
       </Panel>
       <Show when={HOME === LOCAL} fallback={<Panel title="While disconnected">
         <p>Payments and withdrawals are unavailable. Your keys stay on your device.</p>
-        <a href="#/docs">Read the documentation</a>
+        <p class="fine">{followerPlace()}</p>
+        <Show when={FOLLOWER}><p class="fine">Backup follower: <Copy text={FOLLOWER} what="backup follower URL" head={40} tail={0} /></p></Show>
+        <div class="actions"><a href="#/docs/following/leave-with-what-you-kept">Leave through a follower</a><a href="#/docs">Read the documentation</a></div>
       </Panel>}><Start /></Show>
     </div>
   </Show>;

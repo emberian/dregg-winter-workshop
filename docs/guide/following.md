@@ -53,9 +53,33 @@ Stop it at any time. Started again with the same `--dir`, it goes on where it wa
 |---|---|
 | `--url` | More than once: where one server gives nothing, or something wrong, the next is asked. Another follower is as good as the network's front |
 | `--manifest` | Without it the first `--url` is asked for its manifest, once. Then that server says which network this is, so compare the vault that is printed with the one you know |
+| `--manifest-sha256` | Expected 64-character SHA-256 hex digest of the local `--manifest` file. Refuses server URLs and checks the file on every start |
 | `--dir` | One directory for one network |
 | `--bind-addr` | `127.0.0.1:18820` unless you say otherwise. It has no limits of its own, so put a proxy with some in front of it before others may ask it |
 | `--rpc-url` | Solana's RPC, if not the manifest's. The public one is enough |
+| `--max-disk` | Hard cap on bytes stored under `--dir` (for example `20G` or `512M`). When reached, further writes stop, kept batches and accounts stay readable, and `/ready` returns 503 |
+
+## Run a second keeper as a service
+
+If every node of a network runs on one host and that machine is lost with its disk, holders can leave the frozen vault only through a follower on another machine that kept every batch. `scripts/follow-network.sh` sets up `solana-squared follow` and a dedicated `solana-squared watch` as systemd units on a second machine, holding no keys:
+
+```sh
+sha256sum devnet.toml   # pin this 64-hex digest from a trusted copy of the manifest
+scripts/follow-network.sh --dry-run plan \
+  --dir /var/lib/solana-squared-follower \
+  --manifest /opt/solana-squared/devnet.toml \
+  --manifest-sha256 <64-hex-sha256> \
+  --url https://solsqrd.dregg.pro/node \
+  --memory-max 2G --disk-limit 20G \
+  --bin /opt/solana-squared/bin/solana-squared
+```
+
+Pass `--execute install` (with `SSQ_NTFY_TOPIC_FILE` or `SSQ_TELL_CMD` in the environment or `<dir>/follower.env`) to install and start the units. Pass `--system` (and `--run-as <user>`) for system units under `/etc/systemd/system`; without `--system` it installs user units and checks `loginctl enable-linger` so both units start after a reboot as well as after a crash.
+
+* **Pinned manifest:** the script verifies the local file's SHA-256 before installing it, refuses HTTP/HTTPS URLs, and passes `--manifest-sha256` to both `solana-squared follow` and `solana-squared watch` so every restart re-verifies the bytes on disk.
+* **Bounded resources:** the follower unit runs under systemd `MemoryMax` (with `MemorySwapMax=0`), logs to the journal, and passes `--max-disk` to `solana-squared follow` so its data directory never fills the host disk.
+* **Phone watch:** `solana-squared watch` runs with `--only-nodes --behind-s 60 --tell` (the same `SSQ_NTFY_TOPIC_FILE` / `SSQ_TELL_CMD` setup as `scripts/stage-helius-devnet.sh`, plus an `OnFailure` `--died` unit) and alerts when the follower is more than a minute behind Solana, hits its disk cap, stops answering, or does not match Solana's frozen state and private notes history.
+* **No keys:** the second machine holds neither operator keys nor Solana keypairs; `install` refuses a directory containing key files.
 
 ## What it believes
 
@@ -85,15 +109,40 @@ When no batch has settled for longer than the vault's lease and wind time togeth
 | Where from | |
 |---|---|
 | The network's light client, if it still answers | nothing to add |
-| A follower, yours or somebody's | `--from http://127.0.0.1:18820` |
+| A follower on another machine, the network's backup follower or your own | `--from <follower URL>` (for example `--from http://127.0.0.1:18820`) |
 | A file | `--kept <file>`: what `solana-squared account` printed, or the file that the web wallet saves under "If the network stops" |
 
 A file is good until a later batch settles, for that changes the path. A follower always has the last one.
 
+### When the network's machine is gone
+
+When the operator's host is gone for good, ask the network's published backup follower (or any other follower that kept the batches — you do not need to trust it, because Solana verifies every account opening against the frozen vault root and `escape` verifies the private notes' history against the ledger's notes commitment). First check the vault and freeze it once the wait has passed, then reclaim unconsumed deposits and leave through `--from`:
+
 ```sh
+FOLLOWER="http://127.0.0.1:18820"   # or the network's published backup follower URL
 solana-squared vault    --manifest devnet.toml                       # may_be_frozen_after names the slot
 solana-squared wind-out --manifest devnet.toml --payer-key solana.json
-solana-squared escape   --manifest devnet.toml --payer-key solana.json \
+solana-squared reclaim  --manifest devnet.toml --payer-key solana.json
+
+# Wallet account (recovery code):
+solana-squared escape --manifest devnet.toml --payer-key solana.json \
+  --address <your account> --to <a Solana address> \
+  --recovery-code code.txt --from $FOLLOWER
+
+# Keyed Ed25519 account:
+solana-squared escape --manifest devnet.toml --payer-key solana.json \
+  --address <your account> --to <a Solana address> \
+  --signer-key owner.json --from $FOLLOWER
+
+# Private notes (all unspent notes holding lamports):
+solana-squared escape --manifest devnet.toml --payer-key solana.json \
+  --notes --recovery-code code.txt --to <a Solana address> --from $FOLLOWER
+```
+
+With a saved account file instead of a follower (valid only if no later batch settled after you saved it):
+
+```sh
+solana-squared escape --manifest devnet.toml --payer-key solana.json \
   --address <your account> --to <a Solana address> \
   --recovery-code code.txt --kept solana2-way-out.json
 ```

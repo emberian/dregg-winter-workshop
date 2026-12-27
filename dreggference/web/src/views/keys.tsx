@@ -6,6 +6,7 @@ import type { Chain } from "../chain";
 import { unhex } from "../../wallet-ext/src/wire";
 import { pqtr16 } from "../lib/pqtr16";
 import { parseNameLocator } from "../lib/zooko_resolver";
+import { escapeCommand, followerPlace } from "../lib/way_out";
 import { sol, some, units } from "../format";
 import type { Session } from "../session";
 import { Bar, Copy, CopyButton, Sheet, Facts, Field, Go, Lenses, Panel, doing } from "../ui";
@@ -70,11 +71,24 @@ function IfItStops(p: { session: Session }) {
     const at = URL.createObjectURL(new Blob([JSON.stringify(w, null, 1)], { type: "application/json" })), a = document.createElement("a");
     a.href = at; a.download = "solana2-way-out.json"; a.click(); setTimeout(() => URL.revokeObjectURL(at), 10_000);
   };
+  const accountCmd = () => escapeCommand("code", { address: session.me()?.address });
+  const notesCmd = () => escapeCommand("notes");
   return <Show when={kept.state === "ready" && kept()}>{w => <Panel title="If the network stops" note="If the vault freezes after a prolonged outage, claiming your balance on Solana requires a record of your account at the last settled batch.">
     <Facts of={[["Kept up to batch", Number(w().kept[0]!.seq).toLocaleString("en")], ["Your account then", sol(BigInt(w().kept[0]!.lamports))]]} />
     <p class="fine">This file has your public account and none of your private notes. To take notes out you need your recovery code and <a href="#/docs/following">a follower</a> that kept the network’s history.</p>
     <p class="fine">This file expires when the next batch settles. For a current copy, run <a href="#/docs/following">a follower</a>.</p>
     <p class="fine">{passkey() ? "Your passkey signs frozen-vault withdrawals directly on this site’s origin (or exports a signed, secret-free bundle for the command). Because WebAuthn passkeys only answer on the origin they were created on, export a signed bundle while this site is up if you cannot rely on the site staying served." : "Keep this file and your wallet recovery code, or withdraw directly in this browser."}</p>
+    <p class="fine">{followerPlace()}</p>
+    <Show when={!passkey()}>
+      <div class="snippet">
+        <pre><code>{accountCmd()}</code></pre>
+        <CopyButton text={accountCmd()} name="Copy account escape command" />
+      </div>
+      <div class="snippet">
+        <pre><code>{notesCmd()}</code></pre>
+        <CopyButton text={notesCmd()} name="Copy private notes escape command" />
+      </div>
+    </Show>
     <div class="actions"><a class="button primary" href="#/you/escape">Frozen exit door</a><button type="button" onClick={save}>Save account record</button><a href="#/docs/following/leave-with-what-you-kept">Withdrawal instructions</a></div></Panel>}</Show>;
 }
 

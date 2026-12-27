@@ -733,6 +733,77 @@ fn the_staging_script_says_whether_anybody_is_told() {
     assert!(said.contains("/tell.sh --told ") && said.contains("In detail:/ ||") && !said.contains("NOBODY IS TOLD") && !said.contains("0123456789abcdef"), "{said}");
 }
 
+/// `scripts/follow-network.sh` pins the manifest by SHA-256 (never fetching from a server), sets crash/reboot restart, memory and disk limits, and runs valid `follow` and `watch` commands with `--tell` redaction.
+#[test]
+fn the_follower_script_pins_manifest_limits_resources_and_runs_this_programs_commands() {
+    use sha2::{Digest as _, Sha256};
+    const BIN: &str = "/release/solana-squared";
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let made = generate_cluster_configs(&small(at.join("net"))).unwrap();
+    let manifest = at.join("devnet.toml");
+    made.manifest.for_strangers().save(&manifest).unwrap();
+    let sha = hex::encode(Sha256::digest(std::fs::read(&manifest).unwrap()));
+    let fdir = at.join("keeper");
+
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut c = std::process::Command::new("bash");
+        c.arg(workshop().join("scripts/follow-network.sh")).args(args).envs(env.iter().copied());
+        let o = c.output().expect("bash runs follow-network.sh");
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    };
+
+    // Refuses missing digest, wrong digest, and HTTP URLs for --manifest.
+    let (ok, said) = run(&["--dry-run", "--dir", fdir.to_str().unwrap(), "--bin", BIN, "--manifest", manifest.to_str().unwrap(), "plan"], &[]);
+    assert!(!ok && said.contains("--manifest-sha256"), "{said}");
+    let (ok, said) = run(&["--dry-run", "--dir", fdir.to_str().unwrap(), "--bin", BIN, "--manifest", manifest.to_str().unwrap(), "--manifest-sha256", &"11".repeat(32), "plan"], &[]);
+    assert!(!ok && said.contains("sha256 mismatch"), "{said}");
+    let (ok, said) = run(&["--dry-run", "--dir", fdir.to_str().unwrap(), "--bin", BIN, "--manifest", "https://solsqrd.dregg.pro/node", "--manifest-sha256", &sha, "plan"], &[]);
+    assert!(!ok && said.contains("refusing server URL"), "{said}");
+
+    // Dry run without alerts: checks restart, reboot, memory/disk limits, manifest pin, 1-minute watch, and parses every emitted `solana-squared` command.
+    let base_args = [
+        "--dry-run", "--dir", fdir.to_str().unwrap(), "--bin", BIN,
+        "--manifest", manifest.to_str().unwrap(), "--manifest-sha256", &sha,
+        "--url", "https://solsqrd.dregg.pro/node", "--memory-max", "2G", "--disk-limit", "20G",
+        "plan",
+    ];
+    let (ok, said) = run(&base_args, &[]);
+    assert!(ok, "{said}");
+    for want in [
+        "Restart=always", "WantedBy=default.target", "MemoryMax=2G", "MemorySwapMax=0",
+        "--max-disk 20G", &format!("--manifest-sha256 {sha}"), "--only-nodes",
+        "--node follower-0=http://127.0.0.1:18820", "--behind-s 60", "NOBODY IS TOLD",
+    ] {
+        assert!(said.contains(want), "missing {want:?} in:\n{said}");
+    }
+    assert!(!said.contains("--tell"), "{said}");
+
+    // With SSQ_NTFY_TOPIC_FILE: wires --tell, --told, OnFailure watch-died, and never leaks the topic.
+    let topic = at.join("topic");
+    std::fs::write(&topic, "fedcba9876543210abcd").unwrap();
+    let (ok, said) = run(&base_args, &[("SSQ_NTFY_TOPIC_FILE", topic.to_str().unwrap())]);
+    assert!(ok, "{said}");
+    assert!(said.contains("OnFailure=solana2-follower-watch-died.service") && said.contains("/tell.sh --told ") && said.contains("--died"), "{said}");
+    assert!(!said.contains("NOBODY IS TOLD") && !said.contains("fedcba9876543210"), "{said}");
+
+    // Every ExecStart command invoking BIN parses cleanly with Cli::try_parse_from.
+    let mut seen = std::collections::BTreeSet::new();
+    for line in said.lines().filter(|l| l.contains("ExecStart=") && l.contains(BIN)) {
+        let words: Vec<String> = line.split(BIN).nth(1).unwrap().split_whitespace().map(str::to_owned).collect();
+        if let Err(e) = Cli::try_parse_from(std::iter::once("solana-squared".to_string()).chain(words.clone())) {
+            panic!("follow-network.sh runs `{}`, and this program says: {e}", words.join(" "));
+        }
+        seen.insert(words[0].clone());
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["follow", "watch"]);
+
+    // --system mode produces multi-user.target + ProtectSystem=strict + ReadWritePaths.
+    let sys_args = [&base_args[..base_args.len() - 1], &["--system", "--run-as", "keeper", "plan"]].concat();
+    let (ok, said) = run(&sys_args, &[]);
+    assert!(ok && said.contains("WantedBy=multi-user.target") && said.contains("User=keeper") && said.contains("ProtectSystem=strict"), "{said}");
+}
+
 /// The staging script deploys the four programs of a proof network at the addresses that `keygen` gave them, with the keys that `keygen` wrote: it reads the manifest
 /// and the key files itself, here with a `solana` that writes down what it was told to deploy where. A key that is not the manifest's stops it before anything is deployed.
 #[test]

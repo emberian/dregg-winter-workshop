@@ -27,3 +27,27 @@ export function wayOut(into: Into, keys: Keys): string {
   }
   return `${over}${what} can go back to Solana directly from Frozen exit in the wallet (passkey or recovery code) or by \`solana-squared escape\`, using a surviving follower or coded stripes.`;
 }
+
+/** Public backup follower URL configured at build time (`VITE_SOLANA2_FOLLOWER`), if the operator runs one on another machine. */
+export const FOLLOWER = (((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_SOLANA2_FOLLOWER) ?? "").trim().replace(/\/$/, "");
+
+/** Where a visitor asks for the last settled records when the network's own machine is gone. */
+export function followerPlace(follower = FOLLOWER): string {
+  const at = follower.trim().replace(/\/$/, "");
+  return at
+    ? `When the network’s own machine is gone, ask the backup follower at ${at} (on another machine, holding no keys) or a follower you run yourself. You do not need to trust it: Solana checks every opening against the frozen vault root.`
+    : "When the network’s own machine is gone, ask a public follower on another machine (listed in the network’s documentation when one is published) or a follower you run yourself. You do not need to trust it: Solana checks every opening against the frozen vault root.";
+}
+
+/** Copyable `solana-squared escape` command against a follower (`--from`). */
+export function escapeCommand(kind: "code" | "notes" | "signer", opts: { address?: string | undefined; follower?: string | undefined } = {}): string {
+  const from = opts.follower?.trim().replace(/\/$/, "") || FOLLOWER || "<follower URL>";
+  const address = opts.address?.trim() || "<your account>";
+  if (kind === "notes") {
+    return `solana-squared escape --manifest devnet.toml --payer-key solana.json --notes --recovery-code code.txt --to <your Solana address> --from ${from}`;
+  }
+  if (kind === "signer") {
+    return `solana-squared escape --manifest devnet.toml --payer-key solana.json --address ${address} --signer-key owner.json --to <your Solana address> --from ${from}`;
+  }
+  return `solana-squared escape --manifest devnet.toml --payer-key solana.json --address ${address} --to <your Solana address> --recovery-code code.txt --from ${from}`;
+}

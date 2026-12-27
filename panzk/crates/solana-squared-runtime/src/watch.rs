@@ -73,31 +73,53 @@ pub struct Plan {
     /// Of the producers, who then have to be up with a quorum of it; empty where the sequencer makes every batch.
     stakes: Vec<u64>,
     execution: L1ExecutionKind,
+    /// Watch only the nodes explicitly named on the command line (e.g. a standalone follower on another machine).
+    only_nodes: bool,
+    /// Whether the network has a shielded pool whose notes' history a follower must keep.
+    has_pool: bool,
 }
 
 impl Plan {
     /// The nodes that the manifest names, and `more` that it does not.
     pub fn of(m: &NetworkManifest, more: &[(String, String)]) -> Result<Plan, String> {
+        Self::of_for(m, more, false)
+    }
+
+    /// Like [`Self::of`], optionally restricting the watched list to `more` alone (`only_nodes`).
+    pub fn of_for(m: &NetworkManifest, more: &[(String, String)], only_nodes: bool) -> Result<Plan, String> {
         let base = |u: &str| u.trim_end_matches('/').to_string();
         let producers = m.producers.as_ref().map_or(&[][..], |p| &p.list);
-        let all = std::iter::once(("sequencer".to_string(), base(&m.sequencer_url)))
-            .chain(producers.iter().enumerate().skip(1).map(|(i, p)| (format!("producer-{i}"), base(&p.endpoint))))
-            .chain(m.members.iter().map(|e| (format!("committee-{}", e.index), base(&e.endpoint))))
-            .chain(std::iter::once(("light-client".to_string(), base(&m.light_client_url))))
-            .chain(m.watchtower_urls.iter().enumerate().map(|(i, u)| (if i == 0 { "watchtower".into() } else { format!("watchtower-{i}") }, base(u))));
-        // A manifest that strangers are shown has one address for everything, and that is the light client's.
-        let front = m.sequencer_url == m.light_client_url;
-        let mut nodes: Vec<(String, String)> = all.filter(|(n, u)| !u.is_empty() && !(front && n == "sequencer")).collect();
+        let mut nodes: Vec<(String, String)> = if only_nodes {
+            if more.is_empty() {
+                return Err("--only-nodes requires at least one --node <name>=<url>".into());
+            }
+            vec![]
+        } else {
+            let all = std::iter::once(("sequencer".to_string(), base(&m.sequencer_url)))
+                .chain(producers.iter().enumerate().skip(1).map(|(i, p)| (format!("producer-{i}"), base(&p.endpoint))))
+                .chain(m.members.iter().map(|e| (format!("committee-{}", e.index), base(&e.endpoint))))
+                .chain(std::iter::once(("light-client".to_string(), base(&m.light_client_url))))
+                .chain(m.watchtower_urls.iter().enumerate().map(|(i, u)| (if i == 0 { "watchtower".into() } else { format!("watchtower-{i}") }, base(u))));
+            // A manifest that strangers are shown has one address for everything, and that is the light client's.
+            let front = m.sequencer_url == m.light_client_url;
+            all.filter(|(n, u)| !u.is_empty() && !(front && n == "sequencer")).collect()
+        };
         for (name, url) in more {
             part(name)?;
             nodes.retain(|n| n.0 != *name);
             nodes.push((name.clone(), base(url)));
         }
-        Ok(Plan { nodes, quorum: m.handoff()?.quorum as usize, members: m.members.len(), stakes: producers.iter().map(|p| p.stake).collect(), execution: m.execution.clone() })
+        Ok(Plan {
+            nodes, quorum: m.handoff()?.quorum as usize, members: m.members.len(), stakes: producers.iter().map(|p| p.stake).collect(), execution: m.execution.clone(),
+            only_nodes, has_pool: m.genesis_pool.is_some(),
+        })
     }
 
     /// Whether, with `down` away, the network makes batches; and whether what it certified gets to L1.
     fn works(&self, down: &BTreeSet<String>) -> (bool, bool) {
+        if self.only_nodes && self.nodes.iter().all(|(n, _)| part(n) == Ok(Part::Other)) {
+            return (false, false);
+        }
         let away = |of: fn(&Part) -> bool| down.iter().filter_map(|n| part(n).ok()).filter(of).count();
         let makers: BTreeSet<usize> = down.iter().filter_map(|n| if let Ok(Part::Maker(i)) = part(n) { Some(i) } else { None }).collect();
         let provers = self.nodes.iter().filter(|n| part(&n.0) == Ok(Part::Prover)).count();
@@ -235,6 +257,10 @@ enum Kind {
     Broken(Statement),
     /// A node says itself that it cannot do its work. That breaks no statement, and somebody has to do something.
     NotReady,
+    /// A follower lags behind what Solana settled longer than allowed.
+    Behind,
+    /// Solana's vault is frozen and the follower does not hold its frozen state (or notes history).
+    FrozenState,
     /// The watch does not hear from Solana, and so sees nothing late.
     Solana,
     Purse,
@@ -253,6 +279,8 @@ impl fmt::Display for Kind {
         match self {
             Kind::Broken(s) => s.fmt(f),
             Kind::NotReady => f.write_str("a node is not ready"),
+            Kind::Behind => f.write_str("a follower is behind Solana"),
+            Kind::FrozenState => f.write_str("a follower does not have Solana's frozen state"),
             Kind::Solana => f.write_str("Solana is silent"),
             Kind::Purse => f.write_str("a settler needs funds"),
             Kind::PurseUrgent => f.write_str("a settler needs funds urgently"),
@@ -278,6 +306,10 @@ enum Until {
     Moved((u64, u64)),
     Answers(String),
     Ready(String),
+    /// The follower has caught up to Solana's settled batch (and notes, if any).
+    CaughtUp(String),
+    /// The follower holds Solana's exact frozen state (seq, state root, and notes if any).
+    FrozenState(String),
     /// The node has seen L1 settle the batches before this one.
     Hears(String, u64),
     /// The node shows the batches before this one.
@@ -293,7 +325,7 @@ enum Until {
 impl Until {
     fn node(&self) -> Option<&str> {
         match self {
-            Until::Answers(n) | Until::Ready(n) | Until::Hears(n, _) | Until::Shows(n, _) | Until::Solvent(n) | Until::Funded(n) => Some(n),
+            Until::Answers(n) | Until::Ready(n) | Until::CaughtUp(n) | Until::FrozenState(n) | Until::Hears(n, _) | Until::Shows(n, _) | Until::Solvent(n) | Until::Funded(n) => Some(n),
             _ => None,
         }
     }
@@ -311,6 +343,8 @@ impl Until {
             Until::Answers(n) => format!("{n} does not answer."),
             Until::Ready(n) if kind == Kind::NotReady => format!("{n} says that it cannot do its work."),
             Until::Ready(n) => format!("{n} is behind Solana and does not catch up."),
+            Until::CaughtUp(n) => format!("{n} is behind Solana."),
+            Until::FrozenState(n) => format!("Solana's vault is frozen, and {n} does not have its frozen state."),
             Until::Hears(n, _) => format!("{n} says that it is ready, and has not heard what Solana settled."),
             Until::Shows(n, _) => format!("{n} says that it is ready, and lacks batches that Solana settled."),
             Until::Funded(n) => format!("Top up the settlement payer of {n}."),
@@ -402,6 +436,8 @@ struct Node {
     /// For how long it said that it was not ready, and since when it does.
     unready_ms: u64,
     unready: Option<u64>,
+    /// Since when a follower did not hold Solana's frozen state.
+    frozen_mismatch: Option<u64>,
     /// While it says no more than that it is behind: the slots of the looks at L1, and how many batches it lacked then of those that L1 had settled. The first is a lease old, or the first there is.
     lacks: VecDeque<(u64, u64)>,
 }
@@ -432,6 +468,8 @@ pub struct Watch {
     within: Option<u64>,
     /// Whoever settles is short when it has fees for so many hours or fewer.
     purse_hours: u64,
+    /// How long a node may be unready or behind Solana (or Solana silent) before alerting.
+    patient_ms: u64,
     down: BTreeSet<String>,
     ended: bool,
     expected: BTreeSet<&'static str>,
@@ -469,7 +507,7 @@ impl Watch {
     pub fn new(plan: Plan) -> Watch {
         let nodes = plan.nodes.iter().map(|n| (n.0.clone(), Node::default())).collect();
         let mut w = Watch {
-            plan, nodes, within: None, purse_hours: PURSE_HOURS, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, counted: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
+            plan, nodes, within: None, purse_hours: PURSE_HOURS, patient_ms: PATIENT_MS, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, counted: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
             makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, disks: BTreeMap::new(), heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
         };
         w.works();
@@ -515,18 +553,21 @@ impl Watch {
 
     /// Everybody who is to be there answers now, and none says that it is not ready.
     fn well(&self) -> bool {
-        self.blind().is_empty() && self.nodes.iter().all(|(name, n)| !self.is_up(name) || (n.silent.is_none() && n.unready.is_none()))
+        self.blind().is_empty() && self.nodes.iter().all(|(name, n)| !self.is_up(name) || (n.silent.is_none() && n.unready.is_none() && n.frozen_mismatch.is_none()))
     }
 
     /// It has looked for so long that whatever was late when it began has been said to be.
     fn has_looked(&self) -> bool {
+        if self.plan.only_nodes {
+            return self.first.is_some() && self.l1.is_some();
+        }
         self.first.as_ref().zip(self.l1.as_ref()).is_some_and(|(first, l)| l.slot > first.slot.saturating_add(l.lease.max(l.window)))
     }
 
     /// L1 gave no answer at `ms`, or none of a later slot than before.
     pub fn no_slot(&mut self, ms: u64, why: &str) {
         let (slot, since) = *self.heard.get_or_insert((0, ms));
-        if ms.saturating_sub(since) >= PATIENT_MS {
+        if ms.saturating_sub(since) >= self.patient_ms {
             self.trouble(ms, since, Kind::Solana, "L1", Until::Solana, &format!("the last slot that was heard of is {slot}. {why}"));
         }
     }
@@ -684,7 +725,8 @@ impl Watch {
         self.pays(ms, &v);
         if v.frozen {
             // Also where too few were up for it to be anybody's breach: it is the end of the vault, and nobody said that it would come.
-            if self.expected.contains("freeze") || self.ended {
+            // A standalone follower watch checks whether the follower holds the frozen state rather than blaming it for the freeze.
+            if self.expected.contains("freeze") || self.ended || self.plan.only_nodes {
                 self.mends(ms, |u| matches!(u, Until::Settled(_) | Until::Taken(_) | Until::Moved(_)));
             } else if self.first.as_ref().is_some_and(|f| !f.frozen) {
                 let said = format!("the vault is frozen at slot {} before batch {}", v.slot, v.seq);
@@ -706,7 +748,9 @@ impl Watch {
             n.up_slot.get_or_insert(v.slot);
         }
         self.owed(ms, &v);
-        if let Some(end) = idle {
+        if let Some(end) = idle
+            && !self.plan.only_nodes
+        {
             let said = format!("Solana has settled no batch since slot {}, and it is slot {}. After slot {end} anybody may freeze the vault", v.last_settled_slot, v.slot);
             self.trouble(ms, ms, Kind::Idle, "idle", Until::Moved((v.seq, v.inbox)), &said);
         }
@@ -813,12 +857,16 @@ impl Watch {
         let had = |back: u64| asked.checked_sub(back).and_then(|t| self.looks.iter().rfind(|l| l.0 <= t)).map(|l| l.2);
         let settled = self.l1.as_ref().map(|l| l.seq);
         let lease_ago = slot.and_then(|(now, lease)| now.checked_sub(lease)).and_then(|then| self.looks.iter().rfind(|l| l.1 <= then)).map(|l| l.2);
+        let l1_snapshot = self.l1.clone();
+        let patient_ms = self.patient_ms;
+        let has_pool = self.plan.has_pool;
         let n = self.nodes.entry(name.into()).or_default();
         // It was asked while it was down, or before it was back.
         if !up || asked < n.up_ms {
             return;
         }
         let mut all: Vec<(u64, Statement, String, Until, String)> = vec![];
+        let mut extra: Vec<(u64, Kind, String, Until, String)> = vec![];
         let hours = match &answer {
             Answer::Says { status, .. } => status["l1"]["payer_hours_left"].as_u64().map(|h| (h, status["l1"]["payer_sample_seconds"].as_u64().unwrap_or(0))),
             _ => None,
@@ -851,8 +899,60 @@ impl Watch {
                     (Some(true), Some(since)) => (n.unready, n.unready_ms) = (None, n.unready_ms + asked.saturating_sub(since)),
                     _ => {}
                 }
+                let is_follower = status["role"].as_str() == Some("follower");
+                let mut follower_behind_alerted = false;
+                if is_follower && let Some(v) = &l1_snapshot {
+                    let got_next = status["certified_seq"].as_u64().map_or(0, |c| c + 1);
+                    let got_agreed = status["agreed_seq"].as_u64();
+                    let notes_needed = status["notes_needed"].as_bool().unwrap_or(has_pool);
+                    let got_notes = status["notes_seq"].as_u64();
+                    if v.frozen {
+                        let want_state = hex::encode(&v.state);
+                        let got_frozen = status["vault"]["frozen"].as_bool() == Some(true);
+                        let got_state = status["state_hex"].as_str();
+                        let state_ok = got_state.is_some_and(|s| s.eq_ignore_ascii_case(&want_state));
+                        let notes_ok = !notes_needed || status["notes_ready"].as_bool().unwrap_or(got_notes == Some(v.seq));
+                        let matches = got_frozen && got_next == v.seq && got_agreed == Some(v.seq) && state_ok && notes_ok;
+                        if matches {
+                            n.frozen_mismatch = None;
+                            right.push(Until::FrozenState(name.into()));
+                            right.push(Until::CaughtUp(name.into()));
+                        } else {
+                            let since = *n.frozen_mismatch.get_or_insert(asked);
+                            let grace = if got_frozen { patient_ms.min(5_000) } else { patient_ms };
+                            if asked.saturating_sub(since) >= grace {
+                                let said = format!(
+                                    "Solana froze before batch {} with state {want_state}, and {name} has frozen={got_frozen}, next={got_next}, agreed={got_agreed:?}, state={}, notes_ready={notes_ok}",
+                                    v.seq, got_state.unwrap_or("none")
+                                );
+                                extra.push((since, Kind::FrozenState, name.into(), Until::FrozenState(name.into()), said));
+                                follower_behind_alerted = true;
+                            }
+                        }
+                    } else {
+                        n.frozen_mismatch = None;
+                        let agreed = got_agreed.unwrap_or(0);
+                        let due_opt = had(patient_ms);
+                        let within_window = got_next >= v.seq
+                            && due_opt.is_none_or(|due| agreed >= due && (!notes_needed || due == 0 || got_notes.is_some_and(|ns| ns >= due)));
+                        if within_window {
+                            right.push(Until::CaughtUp(name.into()));
+                        } else if let Some(due) = due_opt
+                            && (got_next < due || agreed < due || (notes_needed && due > 0 && got_notes.is_none_or(|ns| ns < due)))
+                        {
+                            let since = asked.saturating_sub(patient_ms);
+                            let said = format!(
+                                "Solana had settled {due} batches {} s ago (now {}), and {name} has {got_next} (agreed {agreed}, notes {got_notes:?})",
+                                patient_ms / 1_000, v.seq
+                            );
+                            extra.push((since, Kind::Behind, name.into(), Until::CaughtUp(name.into()), said));
+                            follower_behind_alerted = true;
+                        }
+                    }
+                }
                 if ready == Some(false)
-                    && let Some(since) = n.unready.filter(|since| asked.saturating_sub(*since) >= PATIENT_MS)
+                    && !follower_behind_alerted
+                    && let Some(since) = n.unready.filter(|since| asked.saturating_sub(*since) >= patient_ms)
                 {
                     unready = Some((since, why.clone()));
                 }
@@ -937,6 +1037,9 @@ impl Watch {
             } else {
                 self.mends(ms, |u| *u == until);
             }
+        }
+        for (since, kind, key, until, said) in extra {
+            self.trouble(ms, since, kind, &key, until, &said);
         }
         if let Some((since, why)) = unready {
             self.trouble(ms, since, Kind::NotReady, name, Until::Ready(name.into()), &format!("it says: {why}"));
@@ -1203,15 +1306,15 @@ impl Watcher {
     /// Watch the network of `m`, with the nodes `more` that it does not name.
     /// `within`: slots by which it is to go on and to keep its promises, if that is less than the vault has.
     pub fn start(m: &NetworkManifest, more: &[(String, String)], every: Duration, within: Option<u64>) -> Result<Watcher, String> {
-        Self::start_for(m, more, every, within, PURSE_HOURS)
+        Self::start_for(m, more, every, within, PURSE_HOURS, false, PATIENT_MS)
     }
 
     /// `purse_hours`: with fees for so many hours, or fewer, whoever settles is short of them.
-    fn start_for(m: &NetworkManifest, more: &[(String, String)], every: Duration, within: Option<u64>, purse_hours: u64) -> Result<Watcher, String> {
-        let plan = Plan::of(m, more)?;
+    fn start_for(m: &NetworkManifest, more: &[(String, String)], every: Duration, within: Option<u64>, purse_hours: u64, only_nodes: bool, patient_ms: u64) -> Result<Watcher, String> {
+        let plan = Plan::of_for(m, more, only_nodes)?;
         let l1 = SolanaRpcL1Client::from_manifest(m, None, None)?;
         let nodes = plan.nodes.clone();
-        let watch = Watch { within, purse_hours, ..Watch::new(plan) };
+        let watch = Watch { within, purse_hours, patient_ms, ..Watch::new(plan) };
         let shared = Arc::new(Shared { begun: Instant::now(), watch: Mutex::new(watch), stop: AtomicBool::new(false), every });
         let mut w = Watcher { shared: shared.clone(), threads: vec![] };
         w.thread("watch-l1", move |s| {
@@ -1234,31 +1337,34 @@ impl Watcher {
                 s.each(|| ask_node(s, &agent, &name, &url, &mut asked));
             })?;
         }
-        let http = reqwest::Client::builder().http1_only().connect_timeout(LOOK).build().map_err(|e| format!("the HTTP client: {e}"))?;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?;
-        w.thread("watch-events", move |s| {
-            runtime.block_on(async {
-                let ends = async {
-                    while s.goes_on() {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                };
-                let http = &http;
-                let all = futures_util::future::join_all(nodes.iter().map(|(name, url)| async move {
-                    loop {
-                        if s.lock().is_up(name) {
-                            // What it does not tell so is asked for beside this, but for the receipts.
-                            let _ = listen(s, http, name, url).await;
+        let ws_nodes: Vec<_> = nodes.into_iter().filter(|(name, _)| !name.starts_with("follower")).collect();
+        if !ws_nodes.is_empty() {
+            let http = reqwest::Client::builder().http1_only().connect_timeout(LOOK).build().map_err(|e| format!("the HTTP client: {e}"))?;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?;
+            w.thread("watch-events", move |s| {
+                runtime.block_on(async {
+                    let ends = async {
+                        while s.goes_on() {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
-                        tokio::time::sleep(s.every).await;
+                    };
+                    let http = &http;
+                    let all = futures_util::future::join_all(ws_nodes.iter().map(|(name, url)| async move {
+                        loop {
+                            if s.lock().is_up(name) {
+                                // What it does not tell so is asked for beside this, but for the receipts.
+                                let _ = listen(s, http, name, url).await;
+                            }
+                            tokio::time::sleep(s.every).await;
+                        }
+                    }));
+                    tokio::select! {
+                        () = ends => {}
+                        _ = all => {}
                     }
-                }));
-                tokio::select! {
-                    () = ends => {}
-                    _ = all => {}
-                }
-            });
-        })?;
+                });
+            })?;
+        }
         Ok(w)
     }
 
@@ -1319,9 +1425,18 @@ pub struct Options {
     /// The network's manifest, or the address of its front (`https://<host>/node`). Of a network seen by its front alone, only that and Solana are watched.
     #[arg(long)]
     pub manifest: PathBuf,
+    /// Expected SHA-256 digest (64 hex chars) of the local `--manifest` file. Refuses URLs and checks the digest on every start.
+    #[arg(long)]
+    pub manifest_sha256: Option<String>,
     /// A node that the manifest does not name, a prover or a follower, or another address of one that it does: `prover-0=http://10.0.0.4:18920`. It may be given many times.
     #[arg(long = "node", value_parser = named)]
     pub nodes: Vec<(String, String)>,
+    /// Watch only the nodes given with `--node`, and not those listed in the manifest (for watching a follower on another machine independently).
+    #[arg(long)]
+    pub only_nodes: bool,
+    /// Seconds a node may be unready or behind Solana (or Solana silent) before alerting via `--tell` (default: 300).
+    #[arg(long)]
+    pub behind_s: Option<u64>,
     /// A file with what is done to the network on purpose, a line each, read as it grows: `down <node>` before the node is stopped, `up <node>` once it answers again,
     /// `expect conviction`, `expect unstake`, `expect freeze`, `ended`, and `stop`, which ends this.
     #[arg(long)]
@@ -1381,12 +1496,19 @@ enum End {
     Broken,
 }
 
+fn load_manifest(o: &Options) -> Result<NetworkManifest, String> {
+    match &o.manifest_sha256 {
+        Some(pin) => NetworkManifest::load_pinned(&o.manifest, pin),
+        None => NetworkManifest::load(&o.manifest),
+    }
+}
+
 /// Watch until told to stop. An error is what broke.
 pub fn run(o: &Options) -> Result<(), String> {
     let teller = o.tell.as_ref().map(|c| Arc::new(Mutex::new(Teller::new(&o.manifest.display().to_string(), c, o.told.as_deref()))));
     let ended = |why: &str| teller.as_ref().map_or(Ok(()), |t| t.lock().unwrap_or_else(|e| e.into_inner()).ended(why));
     if o.died {
-        if let (Some(t), Ok(m)) = (&teller, NetworkManifest::load(&o.manifest)) {
+        if let (Some(t), Ok(m)) = (&teller, load_manifest(o)) {
             t.lock().unwrap_or_else(|e| e.into_inner()).name(&m.name);
         }
         return ended("its process died or was killed. The reason is in the log of its unit.");
@@ -1405,14 +1527,19 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 fn watch(o: &Options, teller: Option<&Arc<Mutex<Teller>>>) -> Result<(End, Report), String> {
-    let mut m = NetworkManifest::load(&o.manifest)?;
+    let patient_ms = match o.behind_s {
+        Some(0) => return Err("--behind-s must be at least 1".into()),
+        Some(s) => s.saturating_mul(1_000),
+        None => PATIENT_MS,
+    };
+    let mut m = load_manifest(o)?;
     if let Some(u) = &o.rpc_url {
         m.l1_rpc_url = u.clone();
     }
     if let Some(t) = teller {
         t.lock().unwrap_or_else(|e| e.into_inner()).name(&m.name);
     }
-    let mut w = Watcher::start_for(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within, o.purse_hours)?;
+    let mut w = Watcher::start_for(&m, &o.nodes, Duration::from_millis(o.every_ms.max(10)), o.within, o.purse_hours, o.only_nodes, patient_ms)?;
     let begun = tell::unix_ms().saturating_sub(w.shared.ms());
     if let Some(t) = teller.cloned() {
         // The command may take its time, and so has a thread for itself.
