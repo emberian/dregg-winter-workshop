@@ -26,7 +26,7 @@ A local view compatible with times on either side of a deadline cannot decide wh
 $ (&"tctRoot", "nftRoot", "nftNextFree", "eraRing", "feeExcess", \
    &"height", "cumWork", "weightRegistryRoot", "mortalRing"). $
 
-The commitment tree appends outputs to a Merkle mountain range with a configured capacity up to $2^48$ leaves. Its peaks suffice to extend it. Bob retains his leaf position, opening and spend key, and uses the published additions to update his path. The nullifier tree and mortal buckets record consumption. The era ring pins recent fees, and `feeExcess` tracks the signed difference from target load. The `Small` and `Large` envelopes carry two and eight slots per side. The height, work and registry fields belong to ordering.
+The commitment tree appends outputs to a Merkle mountain range with a configured capacity up to $2^48$ leaves. Its peaks suffice to extend it. Bob retains his leaf position, opening and spend key, and uses the published additions to update his path. The nullifier tree and mortal buckets record consumption. The era ring pins the tree root and fee excess at each retained era start. `feeExcess` accumulates the signed differences between block load and target. The `Small` and `Large` envelopes carry two and eight slots per side. The height, work and registry fields belong to ordering.
 
 A running `LayerlessSpineHost` also holds the Bushel host, the current chain, accumulator data and proof policy. Applying a block checks its content, work and time against local state, the applicable fees, conservation and authorizations, and the new accumulator roots. Compatible turns can share one proof opening while retaining these individual checks. A receiver starting from an older checkpoint needs the intervening state changes.
 
@@ -38,7 +38,7 @@ A running `LayerlessSpineHost` also holds the Bushel host, the current chain, ac
 
 === Admission and recovery on Spined
 
-`panzk-spined` exposes the Bushel and Spine services over framed TCP. A tagged `DRGSPNJ2` journal chains the genesis and ordered mutations. The writer stages a mutation, appends and syncs its frame, then installs the staged host. On reopen it checks the journal, validates a snapshot against its recorded head and replays the tail. An invalid snapshot costs a full replay. A valid older journal can still omit the last payment. Retain the expected head independently.
+`panzk-spined` exposes the Bushel and Spine services over framed TCP. A tagged `DRGSPNJ2` journal chains the genesis and ordered mutations. The writer stages a mutation, appends and syncs its frame, then installs the staged host. On reopen it checks the journal, validates a snapshot against its recorded head and replays the tail. A stale or malformed snapshot falls back to a full replay. A journal read error can still stop recovery. A valid older journal can still omit the last payment. Retain the expected head independently.
 
 #manual-table(
   (87pt, 142pt, 1fr),
@@ -137,14 +137,14 @@ The `StatelessGapAccumulator` keeps a ring of 4,096 insertions. Multiplying 4,09
 
 A mortal burn stays live through its expiry era $e$. The validator schedules eviction at $e + 1$. A `HierarchicalClockWheel` has four levels of 64 slots, with strides of 1, 64, 4,096 and 262,144 ticks (@fig-gap-and-wheel). It checks the distance against $64^4$ and handles a boundary crossing even when the deadline is one tick away. Buckets cascade toward level zero. The number of levels bounds moves per entry. Processing a busy bucket still costs work proportional to the entries handled.
 
-A block rejects duplicates across burn classes. An eternal insertion checks live mortal buckets. A mortal insertion checks those buckets, recent eternal deltas and the full eternal mirror when present. An old eternal spend can lie beyond the ring. A verifier relying on global exclusion needs evidence covering that history or a rule binding the class at issuance. A credential with a short revocation window likewise needs positive renewal once the revocation expires.
+A block rejects duplicates across burn classes. An eternal insertion checks live mortal buckets. A mortal insertion checks those buckets and the recent eternal deltas. Once the ring has lost any history, even a fresh mortal spend requires a full eternal mirror matching the Merkle root and next free index. A stateless validator without that mirror refuses the spend. A credential with a short revocation window likewise needs positive renewal once the revocation expires.
 
 == Two-phase per-cell migration
 
 Suppose Alice wants Solana to order the treasury while the grant pool in `Cell (7, 2)` continues on its own anchor. Posting the current commitment on Solana would leave two hosts willing to spend it. The migration model in `PanZk/Bushel/Meta.lean` assigns each cell its own map from ordering domain to epoch and phase. It can represent a moment when *neither* anchor can serve a turn.
 
 #example-box("Moving ordering custody at epoch 4")[
-  Freeze `(7, 1)` on `LocalPeer` for Solana at commitment $c_4$. The source refuses further transitions and its finality receipt names the source, target, commitment and epoch. In `migStep` the destination checks that exact receipt against the frozen source and requires its own epoch to be at most 4. It becomes live at $c_4$ with epoch 5. The same receipt is now too old. The sibling's slots have stayed unchanged throughout. Solana here names a domain in the model.
+  Freeze `(7, 1)` on `LocalPeer` for Solana at commitment $c_4$. The source refuses further transitions and its finality receipt names the source, target, commitment and epoch. In `migStep` the destination checks that exact receipt against the frozen source and requires its own epoch to be at most 4. It becomes live at $c_4$ with epoch 5. The same receipt is now too old. The sibling's slots have stayed unchanged throughout. Solana here is a label for a `checkpointSpine` domain in the model.
 ]
 
 #figure(
@@ -158,7 +158,7 @@ Suppose Alice wants Solana to order the treasury while the grant pool in `Cell (
       ("msg", 1, 0, "1. freezeOnSource(Cell (7,1), Solana)", "Cell (7,2) keeps its own slot"),
       ("note", 0, ".live c_4 -> .frozen c_4 Solana\n(rejects late spends)"),
       ("msg", 0, 1, "2. Emit FinalityReceipt(src, Solana, c_4, 4)", "Pins frozen commitment c_4 & destination"),
-      ("msg", 1, 2, "3. activateOnTarget(receipt, snapshot)", "Check source, epoch and snapshot"),
+      ("msg", 1, 2, "3. activateOnTarget(receipt)", "Check frozen source and epoch"),
       ("note", 2, ".live c_4 at epoch 5\n(receipt retired once)"),
       ("msg", 1, 0, "Late conflicting spend on Source -> REFUSED", "frozen_source_refuses"),
     ),
@@ -174,7 +174,7 @@ Suppose Alice wants Solana to order the treasury while the grant pool in `Cell (
   src: "PanZk/Bushel/Meta.lean · no_dual_spend_window_across_anchors",
 )
 
-In Rust, `BushelHost::activate_on_target` asks a supplied `FinalityOracle`, checks the cell identifiers, epoch, commitment and class compatibility, and refuses to overwrite a live occupant. `CellSnapshot` contains the class and its sequence plus either a tab with sequence and hold flag or a class instance commitment. A returning cell must retain its kind. An agent with neither representation cannot activate through this interface.
+In Rust, `BushelHost::activate_on_target` asks a supplied `FinalityOracle`, checks the cell identifiers, epoch, commitment and class compatibility, and refuses to overwrite a live occupant. `CellSnapshot` contains the class and its sequence plus either a tab with sequence and hold flag or a class instance commitment. A returning cell must retain its kind. The source refuses to freeze a cell with an agent or PayWord state.
 
 Before freezing, drain outstanding waits or establish a separate way to restore them. The snapshot omits Alice's archive, keys, grants and pending callbacks. To resume the treasury, restore those objects under the destination policy and show that a late reply cannot spend the old right. See #link(<ch-foreign>)[Chapter 20] for foreign evidence.
 
@@ -209,14 +209,14 @@ An observer with the prior latch head, next sequence, signer and observed portal
   (78pt, 1fr, 1fr),
   [*Operation*], [*EVM · `DreggPortal`*], [*Solana · Spine vault*],
   [Downcall], [`executeAnchorcall` compares all four pinned fields, verifies one nullifier, records optional commitment and signal, and can send ETH from the reserve.], [Opcode 108 requires the finalized height and binds the vault's finalized tip, supplied roots, recipient and amount into the verified statement. It creates a payout marker and can send lamports above the reserved outbox liability.],
-  [Tip change], [`rotateSpineTip` loads the previous tuple from storage. It verifies the scoped transition under `vkKernel`, writes the next tuple and emits the batch data root, outbox root and reserve delta.], [Opcode 91 checks the predecessor and consumes a verified whole-tip stage. An accumulator route also needs a distinct admitted whole-tip stage. Paying tips debit the source domain cap.],
+  [Tip change], [`rotateSpineTip` loads the previous tuple from storage. It verifies the scoped transition under `vkKernel`, writes the next tuple and emits the batch data root, outbox root and reserve delta.], [Opcode 91 consumes one verified whole-tip stage under an admitted key. It checks the preceding tip and agent state roots. Paying tips debit the source domain cap.],
 )
 
 Both chain downcalls leave the pinned tip in place. The EVM rotation reports its reserve delta as event data. On Solana the program checks the verification key against its registry. The admitted relation must justify the supplied roots against the finalized tip. The statement domains are `DRG/ANCHORCALL/FRAME/v1` locally, `DRG/ANCHORCALL/EVM/v1` on the EVM and `DRG/ANCHORCALL/SOL/v2` on Solana.
 
 #counterexample-box(
   "Starting a rotation on another branch",
-  [A valid transition from a foreign predecessor cannot justify overwriting the treasury's current head. The EVM statement `DRG/SPINE/ROTATE/v1` includes the stored predecessor, portal scope, kernel, next tuple and batch fields. `rotate_chained` describes this dependence in the state model. The verifier must still enforce the relation for that exact statement.],
+  [A valid transition from a foreign predecessor cannot justify overwriting the treasury's current head. The EVM statement `DRG/SPINE/ROTATE/v1` includes the stored predecessor, portal scope, kernel, next tuple and batch fields. In the state model `rotate_chained` assumes a sound verifier and an injective statement hash. Under those assumptions the attested predecessor must be the stored one.],
   src: "Dreggference/Evm/DreggPortal.lean · VaultRefine.lean",
 )
 
@@ -229,7 +229,7 @@ A host sends a *Powercall* into the Lair. The receiver decides whether the reque
 The Rust registry recognizes `Zolean`, `Pqtlsn`, `UniformBlindVc` and `IssuerHook`. Registration trusts the issuer to check the proof. The portal rejects zero fields and indexes the result by class or book and public context. Consumption returns the 48-byte digest and permanently retires that key. EVM `powercallConsumePort` and Solana opcode 104 include the digest itself and host scope in their replay keys. Each calls its configured verifier or consumes a verified stage. For a right that must be exercised once across several valid answers, enforce consumption of the original request as well.
 
 #example-box("Consuming the Catena reply once")[
-  For the parked calls in #link(<ch-soonvars>)[Chapter 4], `powercall_evidence.rs` retains a 98-byte request record before framing. It holds two 64-bit target IDs, a 50-byte form digest and a 32-byte context binding host and handler. The issuer checks the proof for that exact form before registering an `IssuerHook`. The receiver reconstructs the expected `PWRPORT1` digest from its parked answer.
+  For the parked calls in #link(<ch-soonvars>)[Chapter 4], `powercall_evidence.rs` retains a `Pin` with a target, a 50-byte form digest and a 32-byte context binding host and handler. With `Target::bytes` these fields total 140 bytes. Even an indexed cell uses an eight-byte Bushel ID and a 50-byte object name. The issuer checks the proof for that exact form before registering an `IssuerHook`. The receiver reconstructs the expected `PWRPORT1` digest from its parked answer.
 
   Delivery first consumes the port on a copy. The receiver resumes a copy of the host under the live handler, checks the old and new memory roots and requires empty asset deltas. Only then does it install both copies. A failed resume leaves the port available. A stale host sharing the same live portal cannot consume the successful reply again.
 ]
@@ -260,7 +260,7 @@ In the paid branch, a new browser recovered a 1,588-byte opening from the settle
 
 Two controllers can both hold valid copies of the last image. If the signer disappears after choosing a message, which controller may finish it? The local `publish_successor` service puts one choice at a name derived from the kernel and predecessor. The candidate belongs in the record, outside that name. All writers must share a trusted directory supporting atomic creation by hard link and directory sync. A repeat of the same choice yields `Replay`. A different candidate gets a conflict with the winner. Copying the directory can fork the decision.
 
-In a separate personal continuation experiment, the executor saves the selected draft before signing. A holder with a narrowly scoped grant can finish that draft. The bank has already decided the result. The holder cannot substitute another payout or start a new order. Separately, an encrypted recovery image with two data shards and one parity shard survived loss of one store. Recovery still needed the protected key, trusted manifest digest and fresh publication heads. This experiment used local processes and test credentials.
+In a separate personal continuation experiment, the executor saves the selected draft before signing. A holder with a narrowly scoped grant can ask the controller to finish that draft with the executor’s key. The bank has already decided the result. The holder cannot substitute another payout or start a new order. Separately, an encrypted recovery image with two data shards and one parity shard survived loss of one store. Recovery still needed the protected key, trusted manifest digest and fresh publication heads. This experiment used local processes and test credentials.
 
 #manual-table(
   (109pt, 1fr, 1fr),
@@ -270,4 +270,4 @@ In a separate personal continuation experiment, the executor saves the selected 
   [Service worker], [Voucher and collection request, private wallet material, trusted ledger head], [Verify the payment, consumed input and actual unspent outputs. A service can remain open after the other order is refunded.],
 )
 
-In `docs/notes/personal-departure.md` a ten-unit service deposit produced outputs of six and four on a separate private ledger. A signed parent index lets the returning owner find both children. Each ledger still decides its own payment. For Alice's treasury the corresponding test is to take Alice offline and let Bob recover and spend his stipend while the grant pool continues. That full scenario remains an acceptance test.
+In `docs/notes/personal-departure.md` a ten-unit service deposit produced outputs of six and four on a separate private ledger. A signed parent index lets the returning owner find both children. Each ledger still decides its own payment. For Alice's treasury the corresponding test is to take Alice offline and let Bob recover and spend his stipend while the grant pool continues. That full scenario remains a proposed acceptance test.
