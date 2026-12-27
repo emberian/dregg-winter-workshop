@@ -206,6 +206,7 @@ export type BlindEvaluation = {
 export class Wallet {
   readonly core: Core;
   readonly #noteReader: (() => Promise<Desk>) | undefined;
+  readonly #evaluating = new WeakSet<Desk>();
   readonly store: Store;
   readonly ask: Ask;
   readonly prove: Prove;
@@ -521,7 +522,9 @@ export class Wallet {
     const net = await this.network();
     if (!net) throw new Error("No network is pinned.");
     const reader = await this.#noteReader();
+    if (this.#evaluating.has(reader)) throw new Error("This reader is already evaluating another name.");
     const locator = exchange.origin ? { kind: "WebAttested", handle, origin: exchange.origin } : { kind: "GlobalHandle", handle };
+    this.#evaluating.add(reader);
     try {
       const blind = reader.call<{ step: string }>({ v2: { begin: {
         instance: net.instance, locator, random: hex(random()), committee: exchange.committee, token: exchange.ticket,
@@ -533,7 +536,10 @@ export class Wallet {
       const current = await this.network();
       if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
       return await this.#approved(OWN, await this.#gated(req), undefined, reader);
-    } finally { reader.call({ v2: "cancel" }); }
+    } finally {
+      this.#evaluating.delete(reader);
+      reader.call({ v2: "cancel" });
+    }
   }
 
   // The page and the signing wallet have separate encrypted stores. Before

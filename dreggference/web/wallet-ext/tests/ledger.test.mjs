@@ -796,7 +796,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
 
 test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {
   const dirKey = "ab".repeat(32);
-  let submitted = null, approvedReq = null, mode = "committee_checked";
+  let submitted = null, approvedReq = null, mode = "committee_checked", fee = "101";
   const net = {
     batches: 2,
     state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: mode }] },
@@ -822,7 +822,7 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
         ok: {
           account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
           v2: { scope: "44".repeat(32), nextSlot: "7",
-            lease: { treasury: Array(32).fill(71), lamports: "101", slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
+            lease: { treasury: Array(32).fill(71), lamports: fee, slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
         },
       });
     }
@@ -910,6 +910,24 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
       paid.push(data.readBigUInt64LE(33));
       return "confirmed";
     };
+    let active = true;
+    const duringSignature = change => ledger.takeName("alice", { ...opts, lease: {
+      ...lease, assertCurrent() { if (!active) throw new Error("page closed"); },
+      payer: { ...payer, async sign(tx) { change(this); return payer.sign(tx); } },
+    } });
+    await assert.rejects(duringSignature(() => { active = false; }), /page closed/);
+    active = true;
+    await assert.rejects(duringSignature(p => { p.publicKey = treasury; }), /Changed vault or payer/);
+    await assert.rejects(duringSignature(() => { net.state.slot = "1009"; }), /approved lease/);
+    delete net.state.slot;
+    await assert.rejects(duringSignature(() => { fee = "102"; }), /approved lease/);
+    fee = "101";
+    const initialNetwork = wallet.network;
+    await assert.rejects(duringSignature(() => {
+      wallet.network = async () => ({ ...network, vault: treasury, proved: true });
+    }), /Changed vault or payer/);
+    wallet.network = initialNetwork;
+    assert.deepEqual(paid, []);
     const global = await ledger.takeName("alice", opts);
     assert.equal(global.status, "unconfirmed");
     assert.equal(global.inboxSeq, "1");

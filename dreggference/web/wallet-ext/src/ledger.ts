@@ -5,7 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, behindRelays, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, behindRelays, words } from "./node.ts";
 import { CleanVault, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -1813,7 +1813,7 @@ export class Ledger {
 
   #takeNameV2(name: string, opts: TakeNameV2Options): Promise<Entry> {
     return this.#do("Directory registration", async id => {
-      const { node, n } = await this.#pinned(), address = await this.dealsAt();
+      const { node, n, me } = await this.#pinned(), address = await this.dealsAt();
       const mode = opts.mode ?? "scoped_public";
       if (mode !== "scoped_secret") await this.#note(id, { name });
       const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
@@ -1832,15 +1832,17 @@ export class Ledger {
       if (mode !== "web_attested" && opts.proveWeb) throw new Error("Only web profiles require a transcript.");
       const now = BigInt(s0.slot);
       const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (lease?.slots ?? 10_000n);
-      if (lease) {
-        const terms = info.v2.lease;
-        if (!terms || !Array.isArray(terms.treasury) || terms.treasury.length !== 32 ||
+      const validateLease = (terms: NodeNamesV2["lease"], slot: bigint) => {
+        if (!lease) return;
+        if (!terms || [terms.lamports, terms.slots].some(v => typeof v === "number" && !Number.isSafeInteger(v)) ||
+            !Array.isArray(terms.treasury) || terms.treasury.length !== 32 ||
             terms.treasury.some(x => !Number.isInteger(Number(x)) || Number(x) < 0 || Number(x) > 255) ||
             hex(Uint8Array.from(terms.treasury.map(Number))) !== lease.treasury ||
             String(terms.lamports) !== String(lease.lamports) || String(terms.slots) !== String(lease.slots) ||
-            lease.lamports <= 0n || expiry <= now || expiry - now > lease.slots)
+            lease.lamports <= 0n || expiry <= slot || expiry - slot > lease.slots)
           throw new Error("Directory fee, treasury or duration differs from the approved lease.");
-      }
+      };
+      validateLease(info.v2.lease, now);
       const meta: Record<string, unknown> = {
         slot: String(opts.slot ?? info.v2.nextSlot),
         expiry: String(expiry),
@@ -1860,7 +1862,21 @@ export class Ledger {
       if (lease) {
         if (!signed.leaseUpload) throw new Error("The signed lease upload is missing.");
         await lease.save(structuredClone(signed.leaseUpload));
-        const receipt = await new CleanVault(this.wallet, n).enqueueLease(signed.leaseUpload, lease, lease.payer);
+        const receipt = await new CleanVault(this.wallet, n).enqueueLease(signed.leaseUpload, lease, lease.payer, {
+          assertCurrent: () => {
+            lease.assertCurrent?.();
+            if (this.wallet.account?.publicKey !== me) throw new Error("The approving wallet changed.");
+          },
+          refresh: async () => {
+            const [latest, head] = await Promise.all([node.namesV2(), node.state()]);
+            this.#checked(n, head);
+            this.#requireProofVenue(n, "directoryV2", venueMode(undefined, head.venueProofs, latest.key_hex, "directoryV2"));
+            if (!latest.v2 || latest.key_hex !== info.key_hex || latest.v2.scope !== info.v2?.scope ||
+                latest.v2.toprfKeyCommit !== info.v2?.toprfKeyCommit || BigInt(latest.v2.nextSlot) > BigInt(String(meta.slot)))
+              throw new Error("The directory or registration slot changed. Review a fresh lease.");
+            validateLease(latest.v2.lease, BigInt(head.slot));
+          },
+        });
         return queued(receipt);
       }
       let attestation = opts.proof ?? null;
@@ -2065,7 +2081,7 @@ export type TakeNameV2Options = {
   evaluation?: BlindEvaluation;
   /** Explicit fee approval for initial global registration. Save the public
    * packets before posting so an interrupted upload can be reconciled. */
-  lease?: LeaseTerms & { payer: Payer; save(upload: LeaseUpload): Promise<void> };
+  lease?: LeaseTerms & { payer: Payer; assertCurrent?(): void; save(upload: LeaseUpload): Promise<void> };
   /** Evidence for a non-scoped registration. Scoped records carry their own opening. */
   proof?: string;
   /** Publish this challenge on the profile and prove the resulting HTTPS GET. */

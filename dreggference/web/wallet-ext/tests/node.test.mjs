@@ -282,7 +282,10 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
     assert.deepEqual(b, Uint8Array.of(2)); return Uint8Array.of(3);
   } };
   await assert.rejects(wallet.approveEvaluatedName(request, { ...exchange, committee: "00".repeat(50) }), /Wrong committee/);
-  const signed = await wallet.approveEvaluatedName(request, exchange);
+  const signed = await wallet.approveEvaluatedName(request, { ...exchange, async evaluate(b) {
+    await assert.rejects(wallet.approveEvaluatedName(request, exchange), /already evaluating/);
+    return exchange.evaluate(b);
+  } });
   assert.deepEqual(seen, ["begin", "unblind", "register", "cancel"]);
   assert.equal(signed.v2.record, "global");
   assert.ok(consumed.every(x => !x));

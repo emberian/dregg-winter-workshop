@@ -217,24 +217,36 @@ export class CleanVault {
 
   /** Pay only on the manifest. A lost answer must not trigger another
    * payment. The owner keeps the signed parts to reconcile the inbox. */
-  async enqueueLease(upload: LeaseUpload, terms: LeaseTerms, payer: Payer): Promise<Enqueued> {
+  async enqueueLease(upload: LeaseUpload, terms: LeaseTerms, payer: Payer,
+                     approval?: { assertCurrent?(): void; refresh(): Promise<void> }): Promise<Enqueued> {
     const parts = leaseParts(upload);
     const { treasury, lamports } = terms, from = payer.publicKey;
     if (lamports <= 0n || lamports > 0xffffffffffffffffn || treasury === SOL) throw new Error("Invalid lease terms.");
+    const check = (n: Network | undefined | null) => {
+      approval?.assertCurrent?.();
+      if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc ||
+          n.instance !== this.#network.instance || from !== payer.publicKey)
+        throw new Error("Changed vault or payer.");
+      return n;
+    };
     let last: Enqueued | undefined;
+    approval?.assertCurrent?.();
+    await approval?.refresh();
     for (const [i, part] of parts.entries()) {
       try {
         const { head } = await this.#read();
         const blockhash = address32(await this.#rpc.blockhash());
-        const n = await this.#wallet.network();
-        if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc ||
-            n.instance !== this.#network.instance || head.frozen || from !== payer.publicKey)
-          throw new Error("Changed or frozen vault or payer.");
+        const n = check(await this.#wallet.network());
+        if (head.frozen) throw new Error("Frozen vault.");
         const message = leaseTransaction([from, n.vault, head.inbox, SOL, n.bridge], blockhash, treasury, i ? 0n : lamports, part);
         const signed = await payer.sign(message);
         if (signed.length !== message.length || signed.slice(0, -128) !== message.slice(0, -128))
           throw new Error("The signed lease transaction changed.");
         const tx = unhex(signed);
+        // Only the manifest pays. Subsequent parts must remain recoverable
+        // even if the sequencer stops answering after the payment.
+        if (i === 0) await approval?.refresh();
+        check(await this.#wallet.network());
         let signature;
         try { signature = await this.#rpc.send(tx); }
         catch { throw new Unconfirmed("Check the directory upload " + upload.id + " at inbox entry " + head.inboxSeq + "."); }

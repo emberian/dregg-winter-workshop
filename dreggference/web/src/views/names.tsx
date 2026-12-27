@@ -123,7 +123,7 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
       if (!/^[a-f0-9]{64}$/.test(treasury()) || ![fee(), slots()].every(v => /^[1-9][0-9]{0,19}$/.test(v)))
         throw new Error("Check the treasury, fee in lamports and lease term.");
       const lease = {
-        payer, treasury: treasury(), lamports: BigInt(fee()), slots: BigInt(slots()),
+        payer, assertCurrent: current, treasury: treasury(), lamports: BigInt(fee()), slots: BigInt(slots()),
         async save(packet: LeaseUpload) {
           current(); setUpload(packet); setSaved(false);
           await receive(); current(); setUpload(undefined); give = stop = undefined;
