@@ -79,7 +79,7 @@ fi
 OUT="${OUT:-${NET_DIR:+$NET_DIR/rollout}}"
 
 need_bin() {
-  [[ -n "$HOSTS" && -r "$HOSTS" ]] || die "name the machines: --hosts FILE (`scripts/stage-multi-host-devnet.sh example` writes one)"
+  [[ -n "$HOSTS" && -r "$HOSTS" ]] || die "name the machines: --hosts FILE ($0 example writes one)"
   [[ -n "$BIN" && -x "$BIN" ]] || die "name the release's program for this machine: --bin FILE"
 }
 need_out() { [[ -n "$OUT" && -s "$OUT/cluster-inventory.json" ]] || die "nothing is prepared: run prepare first"; }
