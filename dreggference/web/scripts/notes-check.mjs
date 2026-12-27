@@ -4,7 +4,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/notes-check.mjs --site https://HOST [--shots DIR] [--minutes 10] [--keep FILE] [--browser webkit|firefox]
 // --keep writes the recovery code to a file of a test network's, for `solana-squared escape --notes`.
 import assert from "node:assert/strict";
-import { openDialogs, optionalLine } from "./demo-checks.mjs";
+import { openDialogs, optionalLine, readyNode } from "./demo-checks.mjs";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -13,6 +13,7 @@ const playwright = createRequire(import.meta.url)("playwright");
 const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 10) * 60_000;
 if (!SITE) throw new Error("Name the site with --site.");
+await readyNode(SITE, undefined, PATIENCE);
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
 const until = async (what, f, within = PATIENCE) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 300))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };

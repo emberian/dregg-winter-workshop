@@ -3,12 +3,13 @@
 // The desk quotes redemption for a cohort. No liquidity owner's signature is needed or requested.
 //   PLAYWRIGHT=/path/to/playwright/index.mjs node scripts/lp-check.mjs http://127.0.0.1:8080/play [<the node, where it is not at /node of the site>]
 import assert from "node:assert/strict";
-import { optionalLine } from "./demo-checks.mjs";
+import { optionalLine, readyNode } from "./demo-checks.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const site = process.argv[2]?.replace(/\/$/, "");
 if (!site) throw new Error("Name a served site with a funded venue.");
 const node = process.argv[3]?.replace(/\/$/, "") ?? site + "/node", quote = node + "/markets/quote";
+await readyNode(site, node);
 const { ok: markets } = await (await fetch(node + "/markets")).json();
 const venue = markets?.autopoieticVenues?.[0];
 assert.ok(venue && BigInt(venue.totalShares) > 0n, "no funded autopoietic venue");

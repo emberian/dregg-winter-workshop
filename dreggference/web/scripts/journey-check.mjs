@@ -12,7 +12,7 @@
 // HOST is a name: a passkey is of a domain, and none is made for a numeric address (localhost will do).
 // Only Chromium lets a script simulate a passkey authenticator, so in the others eva leaves the link that dora made for her.
 import assert from "node:assert/strict";
-import { optionalLine, optionalLook } from "./demo-checks.mjs";
+import { optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
 import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -21,6 +21,7 @@ const playwright = createRequire(import.meta.url)("playwright");
 const arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const BROWSER = arg("--browser") ?? "chromium", SITE = arg("--site")?.replace(/\/$/, ""), shots = arg("--shots"), PATIENCE = Number(arg("--minutes") ?? 40) * 60_000;
 if (!SITE) throw new Error("Name the site with --site.");
+await readyNode(SITE, undefined, PATIENCE);
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
 const until = async (what, f, within = Math.min(PATIENCE, 90_000), every = 250) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, every))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };

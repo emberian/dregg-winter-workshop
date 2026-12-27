@@ -19,7 +19,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -51,10 +51,8 @@ const arg = name => {
 const LOCALNET = hasFlag("--localnet");
 const ALLOW_NO_RELAYS = hasFlag("--allow-no-relays");
 const SKIP_ENVELOPE = hasFlag("--skip-sealed-envelope");
-// The staged front shows a Playground beside the proof network, and not the proof network twice.
-const OWN_PLAYGROUND = hasFlag("--own-playground");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
-const PROGRAM = arg("--program") ?? process.env.VAULT_NODE_SO ?? join(repoRoot, "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
+const PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO ?? process.env.VAULT_NODE_SO ?? join(repoRoot, "dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const WASM_DIR = arg("--wasm") ?? join(webRoot, "src/wasm");
 const SHOTS = arg("--shots");
@@ -140,19 +138,15 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
     step(`onion gateway verified over 2 HORNET relays (${onionUrl})`);
   }
 
-  // Verify unified /play/node parity if staged front mounts /play
-  if (!LOCALNET && stageUrl && nodeUrl === `${stageUrl}/node`) {
-    const playNet = await fetchJson(stageUrl + "/play/node/network");
-    if (OWN_PLAYGROUND) {
-      assert.equal(playNet.settledBy, "committee", "the Playground is a network that its committee settles");
-      assert.notEqual(playNet.vault, net.vault, "the Playground is the proof network again");
-      for (const part of ["markets", "contracts", "credentials"]) assert.equal(playNet[part], true, "the Playground has no " + part);
-      step("a Playground of its own at /play/node");
-    } else {
-      assert.equal(playNet.settledBy, "proof");
-      assert.equal(playNet.vault, net.vault, "different Playground vault");
-      assert.equal(playNet.anchor, net.anchor, "different Playground committee");
-      step("unified /play/node parity verified");
+  // A single-network front need not mount /play. Check any advertised alias.
+  if (!LOCALNET && stageUrl && nodeUrl === stageUrl + "/node") {
+    const networks = await fetchJson(stageUrl + "/networks");
+    for (const entry of networks.filter(n => n.at === "/play/node")) {
+      const play = await readyNode(stageUrl + "/play", undefined, TIMEOUT_MS);
+      const playNet = await fetchJson(play + "/network");
+      assert.equal(playNet.vault, entry.network?.vault, "different Playground vault");
+      assert.equal(playNet.anchor, entry.network?.anchor, "different Playground anchor");
+      step("proof settlement verified at /play/node");
     }
   }
 
@@ -219,7 +213,7 @@ try {
       "--provers", "1",
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
     localnetUp = true;
-    execFileSync(BIN, ["localnet", "up", "--dir", localnetDir, "--program", PROGRAM], {
+    execFileSync(BIN, ["localnet", "up", "--dir", localnetDir, "--execution", "l1-proof", "--program", PROGRAM], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 240_000,
@@ -516,6 +510,7 @@ try {
       "expected POST /submit with kind='sealed_gg_envelope' and non-empty envelope_wire_hex",
     );
     await takePanel.getByText(`@${demoHandle}`).waitFor();
+    await waitForSettlement(nodeUrl, (await fetchJson(nodeUrl + "/state")).batches, TIMEOUT_MS);
     if (SHOTS) await page.screenshot({ path: join(SHOTS, "03-sealed-envelope-name.png"), fullPage: true });
     step(`single-use GGM sealed_gg_envelope submitted & settled (@${demoHandle}) in ${((Date.now() - envStart) / 1000).toFixed(1)} s`);
   }

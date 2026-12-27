@@ -4,9 +4,10 @@
 //   node scripts/pages-check.mjs <site> [<directory for pictures>] [<the node to read, where it is not the one that the page begins with>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. The browser is Chromium, or the one that $PLAYWRIGHT_BROWSER names (webkit, firefox).
 import { mkdirSync } from "node:fs";
-import { optionalLine, optionalLook } from "./demo-checks.mjs";
+import { optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
 
 const [site = "http://127.0.0.1:5173", pictures, node] = process.argv.slice(2);
+await readyNode(site, node);
 const playwright = await import(process.env.PLAYWRIGHT ?? "playwright");
 // The places that the pages link to by a fixed name (`git grep '"#/'` in src).
 const PAGES = ["", "you", "you/pay", "you/notes", "you/keys", "you/crossing", "markets", "markets/new", "markets/notes", "markets/interchain", "apps", "apps/names", "apps/studio", "apps/credentials", "apps/gate", "apps/ledgers",

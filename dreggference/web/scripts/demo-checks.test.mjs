@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
-import { checkClearing, flowEvidence, observeSwap, readyNode } from "./demo-checks.mjs";
+import { checkClearing, flowEvidence, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
 
 const input = "aa".repeat(32), escrow = "bb".repeat(32);
 const receipt = { money: "cc".repeat(32), goods: "dd".repeat(32) };
@@ -35,13 +35,27 @@ test("owner collection must match the pending escrow and both approved commitmen
   assert.throws(() => flowEvidence(order, pending, "test", { request: { ...request, escrowCm: "other" }, payout: receipt }), /collection/);
 });
 
+const execution = { mode: "l1-zk-proof", room: "venues:" + "ab".repeat(32) };
+test("live journeys require proof settlement in the sealed venues room", () => {
+  const net = { vault: "test", settledBy: "proof" }, manifest = { vault_address_hex: net.vault, execution };
+  const status = { settled_by: "proof" };
+  proofNetwork(net, manifest, status);
+  for (const other of [undefined, { ...execution, mode: "step-ledger-run" },
+    ...["wallet:" + "ab".repeat(32), "venues", "venues:" + "0".repeat(64), execution.room + "0"].map(room => ({ ...execution, room }))]) {
+    assert.throws(() => proofNetwork(net, { ...manifest, execution: other }, status));
+  }
+  assert.throws(() => proofNetwork({ ...net, settledBy: "committee" }, manifest, status));
+  assert.throws(() => proofNetwork(net, { ...manifest, vault_address_hex: "other" }, status));
+  assert.throws(() => proofNetwork(net, manifest, { settled_by: "committee" }));
+});
+
 test("only the selected request and a matching settled batch pass the gate", async t => {
   const before = { batches: "2", pool: { tokens: "1", lamports: "1" }, of: { account: "test", leaves: [], spent: [] } };
   let state = before, l1 = 1, manifest = {};
   const server = createServer((req, res) => {
     const ok = {
       "/node/network": { vault: "test", settledBy: "proof", flow: { keeper: "sequencer", epochKey: "test" } },
-      "/node/manifest": manifest, "/node/state": state, "/node/status": { l1_seq: l1 },
+      "/node/manifest": { execution, vault_address_hex: "test", ...manifest }, "/node/state": state, "/node/status": { settled_by: "proof", l1_seq: l1 },
     }[req.url];
     res.end(JSON.stringify({ ok }));
   }).listen(0, "127.0.0.1");
@@ -57,6 +71,9 @@ test("only the selected request and a matching settled batch pass the gate", asy
   manifest = { custody: {} };
   const url = await readyNode(site, undefined, 2000, true);
   assert.equal(url, site + "/node");
+  l1 = 0;
+  await assert.rejects(readyNode(site, undefined, 100), /first settled batch/);
+  l1 = 1;
   const context = new EventEmitter();
   const reply = { ok: () => true, json: async () => ({ ok: receipt }), request: () => ({ postDataJSON: () => packet }) };
   const capture = observeSwap(context, url);
@@ -66,6 +83,9 @@ test("only the selected request and a matching settled batch pass the gate", asy
   const next = observeSwap(context, url);
   context.emit("request", { method: () => "POST", url: () => url + "/swap", response: () => reply });
   assert.equal(await next(), reply);
+  const keeper = observeSwap(context, url);
+  context.emit("request", { method: () => "POST", url: () => url + "/swap/keeper", response: () => reply });
+  assert.equal(await keeper(), reply);
   const check = () => checkClearing(reply, url, before, "test", 100);
   state = { batches: "3", of: { spent: [input], leaves: [receipt.money, "other"] }, cleared: { seq: "2", amount: "1", filled: 2 } };
   await assert.rejects(check(), /nullifier/);

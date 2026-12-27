@@ -3,12 +3,13 @@
 // The network is live. The orders use the desk's local rehearsal, never an external payment.
 //   PLAYWRIGHT=/path/to/playwright/index.mjs node scripts/bridge-check.mjs http://127.0.0.1:8080 [<the node, where it is not at /node of the site>]
 import assert from "node:assert/strict";
-import { optionalLine } from "./demo-checks.mjs";
+import { optionalLine, readyNode } from "./demo-checks.mjs";
 
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const site = process.argv[2]?.replace(/\/$/, "");
 if (!site) throw new Error("Name the served site.");
 const at = process.argv[3]?.replace(/\/$/, "") ?? site + "/node";
+await readyNode(site, at);
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage();

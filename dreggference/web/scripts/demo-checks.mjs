@@ -44,7 +44,10 @@ async function poll(label, timeout, query) {
     try {
       const result = await query();
       if (result) return result;
-    } catch (err) { last = err.message; }
+    } catch (err) {
+      if (err instanceof assert.AssertionError) throw err;
+      last = err.message;
+    }
     await delay(750);
   } while (Date.now() < end);
   throw new Error(label + " timed out after " + timeout / 1000 + " s" + (last ? ": " + last : ""));
@@ -60,25 +63,44 @@ export function localProxy(node, faucetPort) {
   };
 }
 
-export async function readyNode(site, explicit, timeout, proof = false) {
-  const url = explicit || site + "/node";
-  return poll("certified node at " + url, timeout, async () => {
-    const net = await getJson(url + "/network");
-    if (!net.vault) throw new Error("missing vault");
-    const state = await getJson(url + "/state");
+// A node running the ledger directly can also report settledBy=proof.
+// Require the sealed key of the venues room and an actual L1 settlement.
+export function proofNetwork(net, manifest, status) {
+  assert.equal(net.settledBy, "proof", "the node must settle by proof");
+  assert.ok(net.vault && manifest.vault_address_hex === net.vault, "manifest for a different vault");
+  assert.equal(manifest.execution?.mode, "l1-zk-proof", "use --execution l1-proof");
+  assert.match(manifest.execution.room ?? "", /^venues:(?!0{64}$)[0-9a-f]{64}$/, "expected the sealed venues room");
+  assert.equal(status.settled_by, "proof", "the node's status must agree with the manifest");
+}
+
+export async function readyNode(site, explicit, timeout = 90_000, requireFlow = false) {
+  const url = (explicit || site.replace(/\/+$/, "") + "/node").replace(/\/+$/, "");
+  return poll("proof settlement at " + url, timeout, async () => {
+    const [net, manifest, status, state] = await Promise.all(
+      ["/network", "/manifest", "/status", "/state"].map(path => getJson(url + path)));
+    proofNetwork(net, manifest, status);
     if (!(BigInt(state.batches) > 0n)) throw new Error("waiting for the first certified batch");
-    if (proof) {
-      if (net.settledBy !== "proof" || !net.flow?.epochKey || net.flow.keeper !== "sequencer") throw new Error("missing proof network or pinned keeper");
+    if (!(BigInt(status.l1_seq ?? 0) > 0n)) throw new Error("waiting for the first settled batch");
+    if (requireFlow) {
+      if (!net.flow?.epochKey || net.flow.keeper !== "sequencer") throw new Error("missing pinned keeper");
       if (!state.of?.account || !(BigInt(state.pool?.lamports) > 0n && BigInt(state.pool.tokens) > 0n)) throw new Error("unfunded pool");
-      const status = await getJson(url + "/status");
-      if (!status.l1_seq || BigInt(status.l1_seq) === 0n) throw new Error("waiting for the first settled batch");
-      // A vault beside a verifier names its programs under custody. A vault that checks proofs itself names who checks the proofs of notes that leave it.
-      const manifest = await getJson(url + "/manifest");
       if (!manifest.custody && !/^(?!0{64})[0-9a-f]{64}$/.test(manifest.genesis_pool?.exit_verifier_hex ?? "")) {
         throw new Error("the manifest names neither custody programs nor an exit verifier");
       }
     }
     return url;
+  });
+}
+
+// The status gives the next unsettled sequence. A state with N batches
+// includes the batch numbered N - 1.
+export async function waitForSettlement(url, batches, timeout = 300_000) {
+  const count = BigInt(batches);
+  assert.ok(count > 0n, "no batch to settle");
+  await poll("L1 to settle through batch " + (count - 1n), timeout, async () => {
+    const status = await getJson(url + "/status");
+    assert.equal(status.settled_by, "proof", "settlement mode changed");
+    return BigInt(status.l1_seq ?? 0) >= count;
   });
 }
 
@@ -161,10 +183,7 @@ export async function checkClearing(response, url, before, epochKey, timeout, ow
       return BigInt(state.batches);
     }
   });
-  await poll("L1 to settle through batch " + (seq - 1n), timeout, async () => {
-    const status = await getJson(url + "/status");
-    return status.l1_seq != null && BigInt(status.l1_seq) >= seq;
-  });
+  await waitForSettlement(url, seq, timeout);
 }
 
 // Arm immediately before the click. Ignore responses from earlier requests
@@ -189,7 +208,7 @@ export function observeCollection(context, nodeUrl, timeout, collect) {
 export function observeSwap(context, nodeUrl) {
   let request;
   function start(req) {
-    if (req.method() === "POST" && req.url() === nodeUrl + "/swap") {
+    if (req.method() === "POST" && [nodeUrl + "/swap", nodeUrl + "/swap/keeper"].includes(req.url())) {
       request = req;
       context.off("request", start);
     }

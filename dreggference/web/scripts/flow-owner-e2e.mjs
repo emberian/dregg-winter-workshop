@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { locks } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
-import { getJson } from "./demo-checks.mjs";
+import { getJson, readyNode } from "./demo-checks.mjs";
 import { Core } from "../wallet-ext/src/core.ts";
 import { Ledger } from "../wallet-ext/src/ledger.ts";
 import { Node } from "../wallet-ext/src/node.ts";
@@ -89,7 +89,10 @@ async function trader() {
     return { ledger: new Ledger(party, {}), wallet, reopen: make, interrupt: () => { interrupt = true; } };
   };
   const t = await make();
-  await t.ledger.faucet();
+  // The direct node supplies private inventory for both sides. The public
+  // account faucet on a front only gives SOL and cannot seed the seller.
+  const address = await t.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]);
+  await node.desk("/faucet", { address });
   return t;
 }
 
@@ -289,7 +292,8 @@ await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
 const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { timeout: 300000, stdio: "inherit" });
 try {
-  if (!shared) network("up", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
+  if (!shared) network("up", "--execution", "l1-proof", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
+  await readyNode("", url, 420_000, true);
   await run();
   if (failed) throw failed;
 } catch (error) {

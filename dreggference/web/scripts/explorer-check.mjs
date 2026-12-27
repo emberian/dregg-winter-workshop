@@ -2,12 +2,14 @@
 // The explorer as a visitor uses it, in Chromium, of a site that is served with a network that has settled batches:
 //   node scripts/explorer-check.mjs http://127.0.0.1:8080 [directory for screenshots]
 // $PLAYWRIGHT_BROWSER names another browser: webkit or firefox.
+import { readyNode } from "./demo-checks.mjs";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 const playwright = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 const [at, shots] = process.argv.slice(2);
 if (!at) throw new Error("Name the address of the app.");
+await readyNode(at);
 const read = async path => { const r = await fetch(at + "/node/explore" + path), v = await r.json(); if (!r.ok) throw new Error(path + ": " + v.error); return v.ok; };
 const begun = Date.now(), say = what => console.log(((Date.now() - begun) / 1000).toFixed(1).padStart(6) + " s  " + what);
 const browser = await playwright[process.env.PLAYWRIGHT_BROWSER ?? "chromium"].launch();

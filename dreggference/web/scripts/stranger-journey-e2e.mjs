@@ -16,7 +16,7 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] [--execution l1-proof] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeSwap, openDialogs, optionalLine, optionalLook, readyNode } from "./demo-checks.mjs";
+import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -53,7 +53,8 @@ const REQUIRE_FLOW = hasFlag("--require-flow");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
 const PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO;
 const PROFILE = arg("--profile") ?? "samasika";
-const EXECUTION = arg("--execution") ?? "l1-proof";
+const EXECUTION = "l1-proof";
+if (hasFlag("--execution")) assert.equal(arg("--execution"), EXECUTION, "this journey requires --execution l1-proof");
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const SHOTS = arg("--shots");
 const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.STRANGER_E2E_TIMEOUT_MS ?? 300_000);
@@ -125,10 +126,9 @@ try {
     const lcMatch = manifest.match(/^light_client_url = "(.*)"/m);
     assert.ok(lcMatch, "localnet network.toml must define light_client_url");
     nodeUrl = lcMatch[1].replace(/\/+$/, "");
-    const proof = EXECUTION === "l1-proof";
-    nodeUrl = await readyNode("", nodeUrl, TIMEOUT_MS, proof);
+    nodeUrl = await readyNode("", nodeUrl, TIMEOUT_MS, true);
     // One prover at base + 74, then the local credential faucet.
-    const proxy = proof ? localProxy(nodeUrl, basePort + 75) : undefined;
+    const proxy = localProxy(nodeUrl, basePort + 75);
     viteServer = await preview({
       root: webRoot,
       configFile: join(webRoot, "vite.config.ts"),
@@ -137,7 +137,7 @@ try {
       preview: { host: "127.0.0.1", port: 0, strictPort: false, proxy },
     });
     siteUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
-    if (proof) nodeUrl = siteUrl + "/node";
+    nodeUrl = siteUrl + "/node";
     step(`localnet --demo ready (${PROFILE}/${EXECUTION}) at ${siteUrl} (node ${nodeUrl})`);
   } else {
     nodeUrl = await readyNode(siteUrl, nodeUrl, TIMEOUT_MS);
@@ -225,7 +225,7 @@ try {
   assert.equal(hasVaultInPage, true, "embedded in-page wallet vault must be created in incognito storage (zero extension)");
   step("created embedded in-page Cipherclerk wallet with zero browser extension");
 
-  // --- 3. Check each family and the interchain preview ---
+  // --- 3. Check each family and the recorded prices ---
   for (const [hash, expectedH1] of [
     ["markets", "Markets"],
     ["apps", "Apps"],
@@ -243,15 +243,15 @@ try {
     if (typeof expectedH1 === "string") assert.equal(titleText, expectedH1, `#/${hash} h1 mismatch`);
     else assert.match(titleText, expectedH1, `#/${hash} h1 mismatch`);
   }
-  await page.locator("summary", { hasText: "Ethereum escrow preview" }).click();
-  await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
+  await panel("Recorded prices").waitFor();
+  assert.equal(await page.getByTestId("ia-flow").count(), 0);
   await shot("02-surface-tour-interchain");
   if (net.contracts && initialState.contracts?.length) {
     await page.goto(`${siteUrl}/#/apps`);
     await page.locator('.object-list a[href^="#/apps/contract/"]').first().click();
     await page.getByRole("heading", { level: 1, name: "Bounty contract" }).waitFor();
   }
-  step("checked family indexes, app pages and the interchain preview");
+  step("checked family indexes, app pages and the recorded prices");
 
   // --- 4. Credentials & Zero-PII Doors (#/apps/credentials) ---
   if (net.credentials) {
@@ -329,6 +329,7 @@ try {
     await submitBtn.waitFor();
     await until("executable order", () => submitBtn.isEnabled());
     const beforeSwap = await fetchJson(`${nodeUrl}/state`);
+    const owner = beforeSwap.of.exit?.legs ? undefined : observeCollection(context, nodeUrl, TIMEOUT_MS);
     const swapResponse = observeSwap(context, nodeUrl);
     const swapStart = Date.now();
     await submitBtn.click();
@@ -346,11 +347,7 @@ try {
     if (await failed.count()) throw new Error(await failed.innerText());
     const result = await receipt.innerText();
     assert.doesNotMatch(result, /Unconfirmed|waiting for a clearing|expired/i);
-    await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS,
-      net.settledBy === "proof" ? undefined : {
-        page, url: nodeUrl,
-        collect: () => panel("Waiting offers").getByRole("button", { name: "Collect payout", exact: true }).click(),
-      });
+    await checkClearing(await swapResponse(), nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
     await shot("05-flow-order-done");
     step(`submitted confidential FlowCurveOrder from incognito embedded wallet in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${result}`);
   } else {
@@ -402,6 +399,8 @@ try {
     if (REQUIRE_AGENT) throw new Error("expected at least one funded SovereignAgent on /agents");
     step("no funded letters agent, skipped policy check, letter and episode");
   }
+
+  await waitForSettlement(nodeUrl, (await fetchJson(nodeUrl + "/state")).batches, TIMEOUT_MS);
 
   // --- 7. Assert zero console, page, or unexpected HTTP errors ---
   assert.deepEqual(pageErrors, [], `uncaught page errors:\n${pageErrors.join("\n")}`);

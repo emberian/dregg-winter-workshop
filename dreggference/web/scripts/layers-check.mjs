@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The child ledger and interchain demonstrations as a visitor uses them, in Chromium, against a network that runs the demonstration (`solana-squared localnet up --layers`) with the built app in front of it:
 //   node scripts/layers-check.mjs http://127.0.0.1:8080 [directory for screenshots]
-import { optionalLine, refusals } from "./demo-checks.mjs";
+import { optionalLine, refusals, readyNode } from "./demo-checks.mjs";
 import { join } from "node:path";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 const [at, shots] = process.argv.slice(2);
 if (!at) throw new Error("Name the address of the app.");
+await readyNode(at);
 const browser = await chromium.launch(), page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
 const errors = refusals(page);
 page.on("pageerror", e => errors.push(String(e)));

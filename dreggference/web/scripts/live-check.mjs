@@ -59,16 +59,16 @@ try {
   // --- The network and the site ---
   const extension = (await buildExtension(join(tmp, "ext"), join(root, "src/wasm"))).chrome;
   if (!shared) {
-    run("keygen", "--out-dir", net, "--base-port", String(await ports(96)));
+    run("keygen", "--out-dir", net, "--execution", "l1-proof", "--credentials", "--slot-orders", "--base-port", String(await ports(96)));
     up = true;
-    run("localnet", "up", "--dir", net, "--program", PROGRAM);
+    run("localnet", "up", "--dir", net, "--execution", "l1-proof", "--program", PROGRAM);
   }
   const manifest = await readFile(join(net, "network.toml"), "utf8"), named = k => manifest.match(new RegExp(`^${k} = "(.*)"`, "m"))[1];
   const NODE = to = named("light_client_url").replace(/\/$/, ""), l1 = named("l1_rpc_url");
   const ask = (path, body) => fetch(NODE + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(answer);
   const rpc = (method, ...params) => fetch(l1, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer);
   const balance = async a => BigInt((await rpc("getBalance", a)).value);
-  await readyNode("", NODE, 90_000, !!shared);
+  await readyNode("", NODE, 420_000, true);
   step("a network of processes has certified its first batch");
   server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
   const SITE = "http://127.0.0.1:" + server.httpServer.address().port;

@@ -3,7 +3,7 @@
 // The network needs producers and an agent: solana-squared localnet up --profile samasika
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/agents-check.mjs http://HOST SHOTS_DIR
 import assert from "node:assert/strict";
-import { clickOutcome, doneAgain, optionalLine, refusals } from "./demo-checks.mjs";
+import { clickOutcome, doneAgain, optionalLine, refusals, readyNode } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -11,6 +11,7 @@ import { createRequire } from "node:module";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const [site, out] = process.argv.slice(2);
 if (!site || !out) throw new Error("Name the site and a directory for its pictures.");
+await readyNode(site);
 await mkdir(out, { recursive: true });
 const T = 240_000, began = Date.now(), say = s => console.log(((Date.now() - began) / 1000).toFixed(0).padStart(4) + " s  " + s);
 const agents = async () => (await (await fetch(site + "/node/agents")).json()).ok;

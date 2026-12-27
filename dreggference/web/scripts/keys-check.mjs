@@ -5,7 +5,7 @@
 //   node scripts/keys-check.mjs https://HOST [directory for screenshots]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. It opens an account at each of two widths, so it takes two of the three requests to the faucet that an address has in a day.
 import assert from "node:assert/strict";
-import { optionalLine } from "./demo-checks.mjs";
+import { optionalLine, readyNode } from "./demo-checks.mjs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
@@ -13,6 +13,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const [site, shots] = process.argv.slice(2);
 if (!site) throw new Error("Name the site.");
 const SITE = site.replace(/\/$/, "");
+await Promise.all([readyNode(SITE), readyNode(SITE + "/play")]);
 if (shots) await mkdir(shots, { recursive: true });
 const called = async at => (await (await fetch(SITE + at + "/node/network")).json()).ok.name, FIRST = await called(""), SECOND = await called("/play");
 assert.notEqual(FIRST, SECOND, "two networks, by two names");
