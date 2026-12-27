@@ -1379,3 +1379,6 @@ fn exit_suffixes_match_the_original_digest_and_proving_tape() {
 #[cfg(test)]
 #[path = "step_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod queue_tests;
