@@ -91,7 +91,8 @@ fn discover(pool: &PoolEnv, snapshot: [u8; 32], epoch: u64, recipient: &Notes,
 
 #[test]
 fn shield_split_discover_and_exit_to_native_sol() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room("open"));
+    assert_eq!(n.status()["settled_by"], "proof");
     let env = PoolEnv::of(n.m()).unwrap().unwrap();
     let (alice, bob) = (wallet(14), wallet(15));
     let payer = user(51);
@@ -164,7 +165,8 @@ fn shield_split_discover_and_exit_to_native_sol() {
 #[test]
 fn leased_payment_funds_a_dark_flow_crossing() {
     use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, GRAINS};
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room("open"));
+    assert_eq!(n.status()["settled_by"], "proof");
     let env = PoolEnv::of(n.m()).unwrap().unwrap();
     let network = n.get("/network");
     let flow = &network["flow"];
@@ -242,15 +244,19 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     assert_eq!(n.post("/swap", &buy).unwrap()["waits"], true);
     n.post("/swap", &sell).unwrap();
     until("two admitted orders to clear", || (n.get("/state")["cleared"]["filled"] == 2).then_some(()));
-    // What opens an order went to nobody, and each owner settles its own: the escrow waits beside what the batch cleared at.
-    assert!(!env.shielded.on_l1() && buy["keeperCap"].is_null() && sell["keeperCap"].is_null());
     let cleared = n.get("/state");
     let scope = amm::scope(&n.inst, &env.notes);
     for (cap, action) in [(&bought, &buy), (&sold, &sell)] {
-        let at = solana_squared_node::flow_claim::cleared_at(&cleared, &solana_squared_node::flow_claim::escrow_of(&env, cap)).expect("its escrow waits");
-        let body = solana_squared_node::flow_claim::settlement(&env, &scope, cap, &action["payout"], &at, n.m().bin_profile()).unwrap();
-        n.post("/flow-settle", &body).unwrap();
-        n.post("/flow-settle", &body).unwrap_err();
+        let at = solana_squared_node::flow_claim::cleared_at(&cleared, &solana_squared_node::flow_claim::escrow_of(&env, cap));
+        if env.shielded.on_l1() {
+            assert_eq!(action["keeperCap"], hex::encode(cap.to_bytes()));
+            assert!(at.is_none(), "the keeper already paid both owners");
+        } else {
+            assert!(action["keeperCap"].is_null());
+            let body = solana_squared_node::flow_claim::settlement(&env, &scope, cap, &action["payout"], &at.expect("its escrow waits"), n.m().bin_profile()).unwrap();
+            n.post("/flow-settle", &body).unwrap();
+            n.post("/flow-settle", &body).unwrap_err();
+        }
     }
     let state = checked(&n, &env);
     let summary = &cleared["cleared"]["flow"];
@@ -258,9 +264,9 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     // The two limit orders cross exactly. Neither pool reserve moves.
     assert_eq!(num(&summary["crossedIn"]), 0);
     assert_eq!(num(&summary["crossedOut"]), 0);
-    // The buyer pays 5,000 lamports for each of its ten lots, out of the notes' account. The goods stay.
+    // Only owner-settled orders pay a clearing fee for each lot.
     let fee = num(&summary["clearingFee"]);
-    assert_eq!(fee, 10 * 5_000);
+    assert_eq!(fee, if env.shielded.on_l1() { 0 } else { 10 * 5_000 });
     assert_eq!(cash_after.holds(NATIVE) + i128::from(fee), cash_before.holds(NATIVE));
     assert_eq!(cash_after.holds(env.amm.asset), cash_before.holds(env.amm.asset));
     assert_eq!([num(&summary["orders"]), num(&summary["tick"]), num(&summary["unclaimed"])], [2, 63, 0]);

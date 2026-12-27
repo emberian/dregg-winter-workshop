@@ -256,7 +256,8 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
 /// `localnet up --on-cluster` on a network of which some nodes have ended starts those, and the others run on as they are. On one whose vault nobody has opened it starts nothing.
 #[test]
 fn what_has_ended_starts_again_beside_what_runs() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room("open"));
+    assert_eq!(n.status()["settled_by"], "proof");
     let alice = user(60);
     n.open_account(&alice);
     n.still();
