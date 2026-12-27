@@ -13,7 +13,10 @@ import type { Resume } from "./record-history.ts";
 import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
 import { type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
-import { base58, encode, framed, hex, unhex } from "./wire.ts";
+import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
+import { base58, concat, encode, framed, hex, unhex } from "./wire.ts";
+
+export type { TibeMasterPk };
 
 /** Test networks only: the wallet signs for no other chain. */
 export const CHAINS = ["solana:devnet", "solana:localnet"] as const;
@@ -41,6 +44,8 @@ export type Network = {
   sealers: string | null;
   /** Whom envelopes are sealed to under tickets that are used once, by the digest of their slab (`slot_encrypt::TicketSlab`); `null` where the network opens none. */
   tickets: string | null;
+  /** Compact `pqtr-c1` Lattice TIBE master public key (`SSQTIBE1`, 0 `.reg` files, 0 `GetSlotColumns` / ticket round-trips). */
+  tibeMasterPk?: TibeMasterPk;
   /** Full SSQEKEY1 public key, available even if the node is offline. Its digest must match the vault at submission. */
   l1EpochKey?: string;
   /** Whether L1 settles batches by checking proofs (as opposed to committee signatures). */
@@ -50,7 +55,7 @@ export type Network = {
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -128,7 +133,12 @@ export function readNetwork(v: unknown): Network {
     if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
     flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
   }
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  const rawTibe = n.tibeMasterPk ?? n.tibe_master_pk
+    ?? (n.tibe && typeof n.tibe === "object" && !Array.isArray(n.tibe)
+      && ("mpkHex" in (n.tibe as Record<string, unknown>) || "mpk_hex" in (n.tibe as Record<string, unknown>))
+      ? n.tibe : undefined);
+  const tibeMasterPk = rawTibe != null ? readTibeMasterPk(rawTibe) : undefined;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
@@ -564,8 +574,36 @@ export class Wallet {
   }
 
   async #approved(origin: string, request: Record<string, unknown>, chain?: string, reader?: Desk): Promise<Record<string, unknown>> {
-    // The page can check evidence but has no keys. Obtain a lease here,
-    // on the pinned node, before reviewing and signing the complete request.
+    // Offline zero-round-trip Lattice TIBE sealing via `prover-wasm` (`SSQTIBE1`, 0 B in `wallet.wasm`).
+    if ("sealTibe" in request) {
+      if (Object.keys(request).length !== 1) throw new Error("Not a request this wallet knows.");
+      const spec = request.sealTibe as Record<string, unknown> | null;
+      if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new Error("Invalid Lattice TIBE sealing request.");
+      const network = await this.network();
+      if (!network?.tibeMasterPk) throw new Error("This network does not advertise a Lattice TIBE master public key.");
+      if ("holds" in spec) {
+        return this.#sealTibeEnvelope(origin, network, spec.holds as Record<string, unknown>, spec.epoch as bigint | number | string | undefined, spec.seq as bigint | number | string | undefined);
+      }
+      const laneHex = String(spec.lane ?? ""), anchorHex = String(spec.anchor ?? "");
+      const payerHex = typeof spec.payer === "string" ? spec.payer : this.#account?.publicKey ?? "";
+      const ptHex = String(spec.plaintext ?? "");
+      if (!payerHex || !/^(?:[0-9a-f]{2})+$/.test(ptHex)) throw new Error("Invalid Lattice TIBE order sealing parameters.");
+      const sealed = await sealOfflineOrderWithTibe(this.prove, network.tibeMasterPk, {
+        laneHex, anchorHex, payerHex, plaintext: unhex(ptHex), seed: random(),
+      });
+      return {
+        mode: "lattice_tibe",
+        lane: sealed.laneHex,
+        ticket: sealed.ticket,
+        mpkDigest: network.tibeMasterPk.mpkDigest,
+        id: hex(sealed.idBytes),
+        aad: hex(sealed.aad),
+        ciphertext: hex(sealed.ciphertext),
+      };
+    }
+    // The page can check evidence but has no keys. Prefer zero-round-trip offline Lattice TIBE
+    // (`SSQTIBE1` in `prover-wasm`, 0 B in `wallet.wasm`) when `tibeMasterPk` is advertised without
+    // legacy GGM tickets; otherwise obtain a single-use GGM ticket lease on the pinned node.
     if ("submitSealedEnvelope" in request) {
       if (Object.keys(request).length !== 1) throw new Error("Not a request this wallet knows.");
       const envelope = request.submitSealedEnvelope as Record<string, unknown> | null;
@@ -573,6 +611,9 @@ export class Wallet {
         throw new Error("A sealed envelope request must provide only holds and must not supply a ticket lease or nonce.");
       }
       const network = await this.network();
+      if (network?.tibeMasterPk && !network.tickets) {
+        return this.#sealTibeEnvelope(origin, network, envelope.holds as Record<string, unknown>);
+      }
       if (!network?.tickets) throw new Error("This network does not issue sealed tickets.");
       const nonce = hex(random()), owner = this.core.call<string>({ ticketOwner: { nonce } });
       const { slab, ticket, columns, by, lease } = await new Node(network.sequencer).ticket(owner);
@@ -615,6 +656,36 @@ export class Wallet {
       return navigator.locks.request(key, submit);
     }
     return this.#authorize(origin, request, chain, undefined, reader);
+  }
+
+  /** Seal `holds` completely offline in 0 network round-trips via `prover-wasm`'s `SSQTIBE1` sealer (`0 B` in `wallet.wasm`). */
+  async #sealTibeEnvelope(
+    origin: string,
+    network: Network,
+    holds: Record<string, unknown>,
+    epoch: bigint | number | string = 0n,
+    seq: bigint | number | string = 0n,
+  ): Promise<Record<string, unknown>> {
+    const mpk = network.tibeMasterPk!;
+    const payload = encodeSealedPayload(holds);
+    const nonce = random();
+    const idBytes = tibeBatchIdBytes(network.vault, epoch, seq, hex(nonce));
+    const aad = concat([new TextEncoder().encode("ssq/tibe-env/v1"), unhex(network.vault)]);
+    const review = reviewSealedHolds(holds, mpk, payload, idBytes);
+    let done!: () => void;
+    const work = new Promise<void>(r => { done = r; });
+    try {
+      const shown = await this.ask<string>("intent", { origin, review, network: network.name, proves: true, presents: false, submitsFlow: false }, undefined, work);
+      if (shown !== review.shown) throw new Error(DECLINED);
+      const ciphertext = await sealOfflineWithTibe(this.prove, mpk, { idBytes, aad, plaintext: payload, seed: random() });
+      return {
+        mode: "lattice_tibe",
+        envelope: hex(ciphertext),
+        mpkDigest: mpk.mpkDigest,
+        id: hex(idBytes),
+        aad: hex(aad),
+      };
+    } finally { done(); }
   }
 
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {

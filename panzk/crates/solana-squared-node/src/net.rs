@@ -1315,7 +1315,13 @@ impl Server {
         };
         let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
         match (number("next_seq"), number("next_slot")) {
-            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) }))),
+            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({
+                "seq": seq,
+                "slot": slot,
+                "sealed_round": status.as_ref().map(|s| &s["sealed_round"]),
+                "slot_orders": status.as_ref().map(|s| &s["slot_orders"]),
+                "prices": status.as_ref().map(|s| &s["prices"]),
+            }))),
             _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
         }
     }
@@ -2545,7 +2551,7 @@ async fn start_daemon(
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let mut earned = None;
     // Even a producer with no external provers owes refunds for a shared key set.
-    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
+    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || manifest.tibe_master_pk.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
     let (recorder, payments) = if makes && pays {
         let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
         let (mut writer, wake) = till.recorder(cfg.prover_lamports);

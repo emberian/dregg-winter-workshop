@@ -153,7 +153,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; closed: boolean;
   };
   // Whether orders are sealed here is the network's to say, before there is a wallet. They are paid from the open account: whoever checks notes at the door of the pool could
   // not look at a sealed payment.
-  const canSeal = () => p.chain.network()?.sealers != null;
+  const canSeal = () => p.chain.network()?.sealers != null || p.chain.network()?.tibeMasterPk != null;
   /** Who could read a sealed order before its time: whoever has enough of the keys. The network lists the holders' keys and not who they are. */
   const early = () => { const s = p.chain.status()?.sealed; return s ? ` Any ${s.threshold} of the ${s.seats} keys open it, and this page cannot tell whether one person holds that many.` : ""; };
   const [private_, setPrivate] = createSignal(false), [shut, setShut] = createSignal(canSeal());

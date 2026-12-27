@@ -64,7 +64,7 @@ That starts thirteen processes:
 | `--fault-bound` | 1 | Members that may be corrupt |
 | `--profile` | `one-sequencer` | Or `samasika`: [many producers](#many-producers) and sealed orders |
 | `--producers` | none | Stakes, as `keygen` has them. The producers are the committee then |
-| `--slot-orders`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id`, `--trampoline-program-id`, `--relays` | as `keygen` | They go before what the profile says (`--relays` defaults to `2` seat-vouched relays when `n >= 3`, or `0` for none) |
+| `--slot-orders`, `--lattice-tibe`, `--no-lattice-tibe`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id`, `--trampoline-program-id`, `--relays` | as `keygen` | They go before what the profile says (`--lattice-tibe` defaults on for proof-settled multi-member networks with 0 `.reg` files; pass `--no-lattice-tibe` for legacy `.reg` slot keys; `--relays` defaults to `2` seat-vouched relays when `n >= 3`, or `0` for none) |
 | `--provers` | 2 | |
 | `--execution` | `committee-fast-path` | Or `step-ledger-run`, `l1-proof`: [the kinds of vault](architecture.md#two-kinds-of-vault) |
 | `--solana-program` | none | `<address>=<its .so>`, once for each Solana program that the ledger runs |

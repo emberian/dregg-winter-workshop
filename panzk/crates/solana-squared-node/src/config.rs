@@ -797,6 +797,34 @@ impl NetworkManifest {
                 let l = panzk_zkvm::solana_squared::flow_keeper::FlowLadder::around(g.pool_lamports, g.pool_tokens);
                 Ok(serde_json::json!({ "epochKey": key.to_ascii_lowercase(), "base": l.base.to_string(), "step": l.step.to_string(), "size": l.size.to_string(), "keeper": "sequencer" }))
             }).transpose()?;
+        let tibe_master_pk = self.tibe_master_pk.as_ref().map(|t| -> Result<serde_json::Value, String> {
+            let mpk = t.master_pk()?;
+            let n_seats: usize = t.seating.seats.iter().sum::<u32>() as usize;
+            let setup = panzk_zkvm::solana_squared::lattice_tibe::TibeSetup::from_seating(
+                mpk.profile.params(),
+                n_seats,
+                t.seating.threshold as usize,
+            ).map_err(|e| format!("tibe setup: {e:?}"))?;
+            Ok(serde_json::json!({
+                "profile": t.profile,
+                "mpkHex": t.mpk_hex.trim().to_ascii_lowercase(),
+                "mpkDigest": t.mpk_digest_hex.trim().to_ascii_lowercase(),
+                "seats": n_seats,
+                "threshold": t.seating.threshold,
+                "overheadBytes": setup.params.ciphertext_overhead(),
+                "keySetBytes": setup.posted_key_budget_bytes(),
+                "unbounded": true,
+            }))
+        }).transpose()?;
+        let tibe_summary = tibe_master_pk.as_ref().map(|v| serde_json::json!({
+            "profile": v["profile"],
+            "mpkDigest": v["mpkDigest"],
+            "seats": v["seats"],
+            "threshold": v["threshold"],
+            "overheadBytes": v["overheadBytes"],
+            "keySetBytes": v["keySetBytes"],
+            "unbounded": true,
+        }));
         Ok(serde_json::json!({
             "flow": flow,
             "name": self.name,
@@ -817,13 +845,8 @@ impl NetworkManifest {
             // Whom orders are sealed to. Null: orders are not sealed here, or not by a wallet.
             "sealers": self.slot_keys.as_ref().map(|k| k.sealers()).transpose()?.map(|s| hex::encode(s.digest())),
             // Compact lattice TIBE master key (0 `.reg` files, unbounded batches, 0 `GetSlotColumns` round-trip).
-            "tibe": self.tibe_master_pk.as_ref().map(|t| serde_json::json!({
-                "profile": t.profile,
-                "mpkDigest": t.mpk_digest_hex.to_ascii_lowercase(),
-                "seats": t.seating.seats.iter().sum::<u32>(),
-                "threshold": t.seating.threshold,
-                "unbounded": true,
-            })),
+            "tibe": tibe_summary,
+            "tibeMasterPk": tibe_master_pk,
             // The same of envelopes under tickets that are used once.
             "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
             // What it has beside accounts that pay. A node that does not say has it not.

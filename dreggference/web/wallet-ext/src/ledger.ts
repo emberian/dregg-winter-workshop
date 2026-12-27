@@ -1589,6 +1589,9 @@ export class Ledger {
         // Between two batches nobody can say what the next one follows.
         const k = await failing(node.slotKeys());
         if (!("lane_hex" in k) || BigInt(k.slot) + 1n !== window(BigInt(k.slot)).closes) continue;
+        if (k.mode === "lattice_tibe" || !k.sealers || !k.columns) {
+          throw new Error("Sealed hall baskets on Lattice TIBE networks use offline SSQTIBE1 order sealing (`sealTibe`) with 0 `.reg` columns.");
+        }
         const [paid, nonces] = await Promise.all([this.#nonce("0"), Promise.all(goods.map(a => this.#nonce(a)))]), { batch } = window(BigInt(k.slot));
         const basket = { ...of, batch, limit, lots, sell, first, last, salt, fee: 0n, nonces: sell ? nonces.slice(first, last + 1) : [String(BigInt(paid) + 1n)], slot: String(k.slot) };
         if (k.hall_bytes == null || k.hall_bits == null) throw new Error("Missing sealed basket dimensions.");

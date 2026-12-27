@@ -1016,3 +1016,114 @@ fn flow_ceremony_scales_over_10_seats_and_unequal_stake_seating() {
         assert!(s0.is_of(pub_12.key()) && s0.uses_predealt_hints());
     }).unwrap().join().unwrap();
 }
+
+/// Proof-settled multi-member `keygen` enables compact Lattice TIBE by default (0 `.reg` files,
+/// `/network` advertises `tibeMasterPk.mpkHex` + `mpkDigest`, legacy `tickets` preserved), while
+/// `--no-lattice-tibe` (`no_lattice_tibe: true`) cleanly restores legacy `.reg` `slot_keys`.
+#[test]
+fn proof_settled_keygen_defaults_to_lattice_tibe_and_honors_no_lattice_tibe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let count_reg = |dir: &Path| -> usize {
+        fn walk(p: &Path) -> usize {
+            let Ok(rd) = fs::read_dir(p) else { return 0 };
+            rd.flatten().map(|e| {
+                let path = e.path();
+                if path.is_dir() { walk(&path) }
+                else { usize::from(path.extension().and_then(|s| s.to_str()) == Some("reg")) }
+            }).sum()
+        }
+        walk(dir)
+    };
+
+    // 1. Default proof-settled multi-member network: Lattice TIBE ON, 0 `.reg` files, tickets preserved.
+    let tibe_dir = tmp.path().join("proof-tibe-default");
+    let tibe_opts = KeygenOptions {
+        execution: L1ExecutionKind::in_room("open"),
+        slot_orders: true,
+        tickets: 4,
+        pool: false,
+        ..small(tibe_dir.clone())
+    };
+    assert!(tibe_opts.effective_lattice_tibe());
+    let made = generate_cluster_configs(&tibe_opts).unwrap();
+    assert!(made.manifest.tibe_master_pk.is_some(), "proof-settled multi-member keygen must enable tibe_master_pk by default");
+    assert!(made.manifest.slot_keys.is_none(), "lattice TIBE must replace legacy .reg slot_keys");
+    assert!(made.manifest.ticket_slab.is_some(), "legacy tickets must remain compatible");
+    assert_eq!(count_reg(&tibe_dir), 0, "default proof-settled keygen must emit 0 .reg files");
+    let net_json = made.manifest.as_named().unwrap();
+    let cfg = made.manifest.tibe_master_pk.as_ref().unwrap();
+    assert_eq!(net_json["tibe"]["unbounded"], true);
+    assert_eq!(net_json["tibe"]["mpkDigest"], cfg.mpk_digest_hex);
+    assert_eq!(net_json["tibeMasterPk"]["mpkDigest"], cfg.mpk_digest_hex);
+    assert_eq!(net_json["tibeMasterPk"]["mpkHex"], cfg.mpk_hex);
+    assert_eq!(net_json["tibeMasterPk"]["profile"], cfg.profile);
+    assert!(net_json["tibeMasterPk"]["keySetBytes"].as_u64().unwrap() > 0);
+    assert!(net_json["tibeMasterPk"]["overheadBytes"].as_u64().unwrap() > 0);
+    assert!(net_json["tickets"].is_string());
+
+    // 1b. Advertised `/network` `tibeMasterPk` executes offline `SSQTIBE1` `TibeSealJob` and reopens cleanly.
+    {
+        use panzk_zkvm::solana_squared::lattice_tibe::{
+            Ciphertext, MasterPubKey, Mpk, RingCtx, TibeBatchId, TibeSealJob, order_aad, reopen_with_seed,
+        };
+        let mpk_bytes = hex::decode(net_json["tibeMasterPk"]["mpkHex"].as_str().unwrap()).unwrap();
+        let mpk_digest: [u8; 32] = hex::decode(net_json["tibeMasterPk"]["mpkDigest"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let key = MasterPubKey::from_bytes(&mpk_bytes).unwrap();
+        let ring = RingCtx::new(key.profile.params());
+        let mpk = Mpk::new(&ring, key);
+        let id = TibeBatchId { instance: made.manifest.vault_address().unwrap(), epoch: 0, seq: 1024, batch_id: [0x55; 32] }.to_identity_bytes();
+        let payer = [0x88; 32];
+        let aad = order_aad(0x8000_0007, &payer);
+        let seed = [0x42; 32];
+        let pt = b"default-keygen offline SSQTIBE1 payload";
+        let job = TibeSealJob {
+            mpk_bytes,
+            expected_mpk_digest: mpk_digest,
+            id_bytes: id.to_vec(),
+            aad: aad.to_vec(),
+            seed,
+            plaintext: pt.to_vec(),
+        };
+        let ct_bytes = TibeSealJob::from_bytes(&job.to_bytes()).unwrap().execute().unwrap();
+        let ct = Ciphertext::from_bytes(&mpk.key.profile.params(), &ct_bytes).unwrap();
+        assert_eq!(reopen_with_seed(&ring, &mpk, &id, &ct, &aad, &seed).unwrap(), pt);
+    }
+
+    // 2. Explicit `--no-lattice-tibe` (`no_lattice_tibe: true`) restores legacy `.reg` slot_keys.
+    let legacy_dir = tmp.path().join("proof-no-tibe");
+    let legacy_opts = KeygenOptions {
+        execution: L1ExecutionKind::in_room("open"),
+        slot_orders: true,
+        no_lattice_tibe: true,
+        tickets: 4,
+        pool: false,
+        ..small(legacy_dir.clone())
+    };
+    assert!(!legacy_opts.effective_lattice_tibe());
+    let legacy = generate_cluster_configs(&legacy_opts).unwrap();
+    assert!(legacy.manifest.tibe_master_pk.is_none());
+    assert!(legacy.manifest.slot_keys.is_some());
+    assert!(legacy.manifest.ticket_slab.is_some());
+    assert!(count_reg(&legacy_dir) > 0, "legacy --no-lattice-tibe with slot_orders emits .reg files");
+    let legacy_json = legacy.manifest.as_named().unwrap();
+    assert!(legacy_json["tibe"].is_null());
+    assert!(legacy_json["tibeMasterPk"].is_null());
+    assert!(legacy_json["sealers"].is_string());
+
+    // 3. Single-member proof-settled network (`n - f < 2`) does not enable lattice TIBE.
+    let single_dir = tmp.path().join("proof-single");
+    let single = generate_cluster_configs(&KeygenOptions {
+        committee_size: 1,
+        fault_bound: 0,
+        execution: L1ExecutionKind::in_room("open"),
+        pool: false,
+        ..small(single_dir)
+    }).unwrap();
+    assert!(single.manifest.tibe_master_pk.is_none());
+
+    // 4. CLI flags `--no-lattice-tibe` and `--lattice-tibe` parse and conflict cleanly.
+    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "/tmp/x", "--execution", "l1-proof", "--no-lattice-tibe"]).is_ok());
+    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "/tmp/x", "--lattice-tibe", "--no-lattice-tibe"]).is_err());
+    assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--no-lattice-tibe"]).is_ok());
+    assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--lattice-tibe", "--no-lattice-tibe"]).is_err());
+}

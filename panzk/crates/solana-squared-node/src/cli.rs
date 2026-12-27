@@ -161,9 +161,12 @@ pub enum Commands {
         /// of many producers has them always.
         #[arg(long)]
         slot_orders: bool,
-        /// Use erasure-free adaptive lattice threshold IBE (`tibe_master_pk`, 0 `.reg` files, unbounded batches, 0 `GetSlotColumns` round-trip) in place of `.reg` slot directories.
-        #[arg(long)]
+        /// Use erasure-free adaptive lattice threshold IBE (`tibe_master_pk`, 0 `.reg` files, unbounded batches, 0 `GetSlotColumns` round-trip) in place of `.reg` slot directories. Enabled by default on proof-settled multi-member networks.
+        #[arg(long, conflicts_with = "no_lattice_tibe")]
         lattice_tibe: bool,
+        /// Disable lattice TIBE and fall back to legacy `.reg` slot-key directories (for existing pins / compatibility).
+        #[arg(long, conflicts_with = "lattice_tibe")]
+        no_lattice_tibe: bool,
         /// Use only the private lottery, including its empty blocks, on a multi-producer network.
         #[arg(long)]
         lottery_only: bool,
@@ -504,9 +507,12 @@ pub enum LocalnetAction {
         /// As `keygen`'s: orders are sealed to a round of the members, with no ticket reserved first.
         #[arg(long)]
         slot_orders: bool,
-        /// As `keygen`'s: use erasure-free adaptive lattice threshold IBE (`tibe_master_pk`, 0 `.reg` files, unbounded batches).
-        #[arg(long)]
+        /// As `keygen`'s: use erasure-free adaptive lattice threshold IBE (`tibe_master_pk`, 0 `.reg` files, unbounded batches). Enabled by default on proof-settled multi-member networks.
+        #[arg(long, conflicts_with = "no_lattice_tibe")]
         lattice_tibe: bool,
+        /// As `keygen`'s: disable lattice TIBE and fall back to legacy `.reg` slot-key directories.
+        #[arg(long, conflicts_with = "lattice_tibe")]
+        no_lattice_tibe: bool,
         /// As `keygen`'s.
         #[arg(long)]
         seats: Option<u32>,
@@ -592,7 +598,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             no_agent,
         } = self
@@ -618,7 +624,8 @@ impl LocalnetAction {
             on_cluster,
             producers: if producers.is_empty() { named.producers.clone() } else { producers },
             slot_orders: slot_orders || named.slot_orders,
-            lattice_tibe: lattice_tibe || named.lattice_tibe,
+            lattice_tibe: if no_lattice_tibe { false } else { lattice_tibe || named.lattice_tibe },
+            no_lattice_tibe: no_lattice_tibe || (named.no_lattice_tibe && !lattice_tibe),
             seats: seats.unwrap_or(named.seats),
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
@@ -755,7 +762,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution: L1ExecutionKind = execution.into();
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -800,6 +807,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 faucet_lamports,
                 slot_orders,
                 lattice_tibe,
+                no_lattice_tibe,
                 two_gear: !lottery_only,
                 producers,
                 seats,
@@ -1163,7 +1171,10 @@ pub struct KeygenOptions {
     /// ticket there.
     pub slot_orders: bool,
     /// Use compact erasure-free adaptive lattice threshold IBE (`tibe_master_pk`, 0 `.reg` files, unbounded batches) instead of `.reg` slot directories.
+    /// Enabled automatically on proof-settled (`L1ZkProof`) multi-member networks unless `no_lattice_tibe` is set.
     pub lattice_tibe: bool,
+    /// Explicitly disable lattice TIBE (`--no-lattice-tibe`) to keep legacy `.reg` slot-key directories.
+    pub no_lattice_tibe: bool,
     /// Optional explicit lattice TIBE parameter profile override (defaults to `TibeProfile::for_committee(n_seats, f)`).
     pub tibe_profile: Option<panzk_zkvm::solana_squared::lattice_tibe::TibeProfile>,
     /// Enable the on-demand clock for a new producer network.
@@ -1238,6 +1249,7 @@ impl KeygenOptions {
             pool_of_bridged: false,
             slot_orders: false,
             lattice_tibe: false,
+            no_lattice_tibe: false,
             tibe_profile: None,
             two_gear: false,
             producers: vec![],
@@ -1257,6 +1269,12 @@ impl KeygenOptions {
             zero_leak_clearing: false,
             zero_leak_slots: 4,
         }
+    }
+
+    /// Whether this keygen configuration enables compact lattice TIBE (`tibe_master_pk`, 0 `.reg` files).
+    /// Proof-settled multi-member networks default to `true` unless `no_lattice_tibe` (`--no-lattice-tibe`) is set.
+    pub fn effective_lattice_tibe(&self) -> bool {
+        !self.no_lattice_tibe && (self.lattice_tibe || matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }))
     }
 }
 
@@ -1556,7 +1574,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         return Err(uneven(&o.producers, "envelopes", "--tickets 0"));
     }
     let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster, &stakes)).then(|| crate::tickets::keygen(&roster, &stakes, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
-    let tibe_master_pk = (o.lattice_tibe && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun)
+    let tibe_master_pk = (o.effective_lattice_tibe() && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun)
         .then(|| crate::tibe::keygen(&roster, &seating, &secrets, fresh("lattice tibe")?, o.tibe_profile, &keys_dir))
         .transpose()?;
     let slot_keys = if takes && tibe_master_pk.is_none() {
@@ -2145,6 +2163,7 @@ pub struct LocalnetOptions {
     pub producers: Vec<u64>,
     pub slot_orders: bool,
     pub lattice_tibe: bool,
+    pub no_lattice_tibe: bool,
     pub seats: u32,
     pub slot_len: u64,
     pub max_seqs: u64,
@@ -2189,6 +2208,7 @@ impl LocalnetOptions {
             producers: k.producers,
             slot_orders: k.slot_orders,
             lattice_tibe: k.lattice_tibe,
+            no_lattice_tibe: k.no_lattice_tibe,
             seats: k.seats,
             slot_len: k.slot_len,
             max_seqs: k.max_seqs,
@@ -2487,6 +2507,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             two_gear: true,
             slot_orders: o.slot_orders,
             lattice_tibe: o.lattice_tibe,
+            no_lattice_tibe: o.no_lattice_tibe,
             seats: o.seats,
             lease_slots: own_lease(&o.execution, &o.producers, o.slot_len),
             slot_len: o.slot_len,

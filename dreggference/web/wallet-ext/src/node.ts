@@ -166,9 +166,43 @@ export type FeeQuote = {
   focil: { samples: number; p25: string | null; p50: string | null; p90: string | null; rate_unit: string };
   desk: { answer: "Promised" | "Sequenced"; risk: string; headroom: string };
 };
-/** All sealed baskets use the same public byte and trace budgets. */
-export type SlotKeys = { window?: number; hall_bytes: number | null; lane_hex: string; anchor_hex: string; pair: number; columns: { member: number; key_hex: string; path_hex: string }[]; slot: number; hall_bits: number | null;
-  sealers: { seed: string; roots: string[]; threshold: number; certificate?: string }; prices: { byte: number; bit: number; margin: number } };
+/** All sealed baskets use the same public byte and trace budgets. On Lattice TIBE networks, `mode === "lattice_tibe"` carries compact metadata with 0 `.reg` columns. */
+export type SlotKeys = {
+  mode?: "lattice_tibe";
+  profile?: string;
+  unbounded?: boolean;
+  mpk_digest_hex?: string;
+  key_set_bytes?: number;
+  seats?: number;
+  threshold?: number;
+  window?: number;
+  hall_bytes: number | null;
+  lane_hex: string;
+  anchor_hex: string;
+  pair: number;
+  columns?: { member: number; key_hex: string; path_hex: string }[];
+  slot: number;
+  hall_bits: number | null;
+  sealers?: { seed: string; roots: string[]; threshold: number; certificate?: string };
+  prices: { byte: number; bit: number; margin: number };
+};
+export type NextBatch = {
+  seq: string;
+  slot: string;
+  sealed_round?: Record<string, unknown> | null;
+  slot_orders?: {
+    mode?: "lattice_tibe";
+    profile?: string;
+    unbounded?: boolean;
+    mpk_digest_hex?: string;
+    lane_hex: string;
+    anchor_hex: string;
+    pair: number;
+    pairs?: number;
+    key_set_bytes?: number;
+  } | null;
+  prices?: { byte: number; bit: number; margin: number } | null;
+};
 /** Newer nodes include these views in /markets. The decimal strings can exceed 53 bits. */
 export type VenueSummary = VenueStatus & {
   address: string; base: string; lotSize: string; quote: string; reward: string; lockedReward: string;
@@ -300,7 +334,7 @@ export class Node {
     return readState(this.url, path => this.#ask(path));
   }
   /** The batch that an action sent now goes into, and its slot. */
-  next(): Promise<{ seq: string; slot: string }> { return this.#ask("/next"); }
+  next(): Promise<NextBatch> { return this.#ask("/next"); }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }
   /** `null` where the node says there is none. */
   account(address: string): Promise<NodeAccount | null> { return this.#ask("/light/account/" + address); }
