@@ -355,7 +355,8 @@ structure VaultCourse (c : Course) (out : Assembled) : Prop where
   file : Svm.Elf.load (Svm.Elf.configFor c.env.features false) out.elf = .ok c.rp.loaded
   alike : Alike c.env.features out = true
   hashed : c.Hashed
-  steady : c.Steady
+  tokenSteady : c.TokenSteady
+  preflight : c.preflight = true
   returns : c.ReturnsStable
   clock : c.env.sysvars.clock = some c.clock
   rent : c.env.sysvars.rent = some c.rent
@@ -385,7 +386,7 @@ private theorem VaultCourse.replays {c : Course} {out : Assembled} (fc : VaultCo
     refine handler_goes (n := 5) rfl sj (flatAnswers_ok o1 ?_) r0 r1 r2 r3
     show runtimeOf c.clock c.rent c.recorded sysInvoke _ _ = _
     rw [runtime_invoke]
-    exact c.recorded_is fc.steady ⟨s, e, s', e', comes, rfl, rfl, back, rfl⟩
+    exact c.recorded_is (Course.steady_of_inputs o fc.clean fc.hashed fc.preflight fc.tokenSteady) ⟨s, e, s', e', comes, rfl, rfl, back, rfl⟩
   · obtain ⟨pc', fr, regs⟩ := return_registers (c := c) back
     refine handler_goes (n := 3) rfl sj (flatAnswers_ok o1 ?_) rfl pc' fr regs
     show c.returned _ _ = _
@@ -845,7 +846,7 @@ theorem Active.vault_course {out : Assembled} {I : Svm.Pubkey}
   obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back sel.input ok
   have set : (p.course env rp sr).Set := ⟨sel.input, (target_key sel.program).choose_spec.choose_spec.2.2.2⟩
   exact ⟨image, older fc set big (Clean.clean_loaded image).version, fc.clean, fc.file, fc.alike,
-    fc.careful.hashed, fc.steady, fc.returns, fc.clock.1, fc.rent.1⟩
+    fc.careful.hashed, fc.tokenSteady, fc.preflight, fc.returns, fc.clock.1, fc.rent.1⟩
 
 /-- A site identified in the logged course belongs to this particular
 frame and uses the same machine state and invocation context. -/

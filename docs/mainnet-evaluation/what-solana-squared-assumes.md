@@ -233,13 +233,13 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 ### SOLANA-RUNTIME
 
-**Solana runs programs as its specification in Lean does.** `Svm` says what Solana does with a transaction: its accounts, system calls, rent and clock, addresses of programs, and what happens between transactions. The System program and the token programs do the same when they are asked the same, and the token programs change no account's owner or length. The bounds on slots, runs, sizes and lamports are Solana's.
+**Solana runs programs as its specification in Lean does.** `Svm` says what Solana does with a transaction: its accounts, system calls, rent and clock, addresses of programs, and what happens between transactions. Two successful calls to the same token program with the same arguments and guest memory must leave the same caller memory. The token operations covered by the vault must preserve each account's owner and length. The bounds on slots, runs, sizes and lamports are Solana's.
 
-*What stands behind it.* The specification was compared with the source of Agave 4.3.2 and against transactions of mainnet. The token programs are files on the chain, of which nothing is proved here.
+*What stands behind it.* The specification was compared with the source of Agave 4.3.2 and against transactions of mainnet. For the copied layout, `Course.steady_of_inputs` requires `Older`, `Clean`, `Hashed` and a passing `Course.preflight`. The check identifies each callee and compares System inputs and copy locations for repeated requests. Lean proves that successful System calls then leave the same caller memory. The remaining output agreement assumption covers SPL Token and Token-2022.
 
 | Where it enters | What is taken there |
 |---|---|
-| `SolanaLift.Ran.Course.Steady` | the programs the run invokes (System, token) leave the same memory when asked the same twice |
+| `SolanaLift.Ran.Course.TokenSteady` | within a run, two successful calls to the same SPL Token or Token-2022 program with identical arguments and guest memory leave identical caller memory |
 | `SolanaLift.Ran.Course.Tokens` | the token programs, files on the chain, change no account owner or length when the run invokes them |
 | `SolanaLift.Ran.Fair.clean` | what the runtime keeps of every table of accounts |
 | `SolanaLift.Ran.Fair.clock` | there is a clock, with a slot below 2^64 |
@@ -248,7 +248,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.Ran.Fair.returns` | return data read twice the same way is the same |
 | `SolanaLift.Ran.Fair.short` | the input is shorter than 4 GB |
 | `SolanaLift.Ran.Fair.signs` | nobody signs for the address of a vault or a record |
-| `SolanaLift.Ran.Fair.steady` | an invocation asked the same twice did the same |
+| `SolanaLift.Ran.Fair.tokenSteady` | repeated successful calls to the same token program with identical arguments and guest memory leave identical caller memory |
 | `SolanaLift.Ran.Fair.tokens` | a token program changes no owner and no length |
 | `SolanaLift.Ran.Fair.told` | the account of the instructions stays the runtime's |
 | `SolanaLift.Ran.Fair.vas` | the accounts are one copied buffer; for the layout of today the history has it from a theorem |

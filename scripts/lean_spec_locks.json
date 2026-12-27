@@ -386,8 +386,8 @@
     "SOLANA-RUNTIME": {
       "kind": "chain",
       "title": "Solana runs programs as its specification in Lean does",
-      "says": "`Svm` says what Solana does with a transaction: its accounts, system calls, rent and clock, addresses of programs, and what happens between transactions. The System program and the token programs do the same when they are asked the same, and the token programs change no account's owner or length. The bounds on slots, runs, sizes and lamports are Solana's.",
-      "behind": "The specification was compared with the source of Agave 4.3.2 and against transactions of mainnet. The token programs are files on the chain, of which nothing is proved here."
+      "says": "`Svm` says what Solana does with a transaction: its accounts, system calls, rent and clock, addresses of programs, and what happens between transactions. Two successful calls to the same token program with the same arguments and guest memory must leave the same caller memory. The token operations covered by the vault must preserve each account's owner and length. The bounds on slots, runs, sizes and lamports are Solana's.",
+      "behind": "The specification was compared with the source of Agave 4.3.2 and against transactions of mainnet. For the copied layout, `Course.steady_of_inputs` requires `Older`, `Clean`, `Hashed` and a passing `Course.preflight`. The check identifies each callee and compares System inputs and copy locations for repeated requests. Lean proves that successful System calls then leave the same caller memory. The remaining output agreement assumption covers SPL Token and Token-2022."
     },
     "FOREIGN-CONSENSUS": {
       "kind": "chain",
@@ -533,7 +533,8 @@
         "clock": "trust [SOLANA-RUNTIME]: there is a clock, with a slot below 2^64",
         "rent": "trust [SOLANA-RUNTIME]: a byte costs something, and no more than 2^32 lamports a year",
         "tokens": "trust [SOLANA-RUNTIME]: a token program changes no owner and no length",
-        "steady": "trust [SOLANA-RUNTIME]: an invocation asked the same twice did the same",
+        "tokenSteady": "trust [SOLANA-RUNTIME]: repeated successful calls to the same token program with identical arguments and guest memory leave identical caller memory",
+        "preflight": "run: the course checks each callee and the pushed System inputs and copy locations for repeated questions",
         "returns": "trust [SOLANA-RUNTIME]: return data read twice the same way is the same",
         "careful": "to prove: of the vault program, that it writes over no address in its input and gives no program to be written in an invocation",
         "signs": "trust [SOLANA-RUNTIME]: nobody signs for the address of a vault or a record",
