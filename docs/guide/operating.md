@@ -58,7 +58,7 @@ Permissionless self-proposal opens strictly after `last_inbox_progress_slot + fo
 
 ## Open the vault
 
-Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the Solana CLI and user systemd. Install the matching node binary and built web release under `bin/<tag>/solana-squared` and `web/<tag>/` in the deployment directory. Keep the funder key and the Helius API key file private. Only the public, query-free RPC URL goes in the manifest.
+Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the Solana CLI and user systemd. Put the node binary at `bin/<tag>/solana-squared` in the deployment directory, `~/solana-squared-devnet` unless `--deploy-dir` names another, and the built web app, [`dreggference/web/dist`](localnet.md#the-web-app), at `web/<tag>`. Keep the funder key and the Helius API key file private. Only the public, query-free RPC URL goes in the manifest.
 
 1. Prepare `vault_node.so` and `stake.so` with their matching opcode lists, `trampoline.so` and the circuit-bound `last_proof.so`. Set `VAULT_NODE_SO`, `SOLANA_SQUARED_STAKE_SO`, `SOLANA_SQUARED_TRAMPOLINE_SO` and `SOLANA_SQUARED_LAST_PROOF_SO` to their paths. Supply the actual batch digest as a nonzero 32-byte hex value in `SOLANA_SQUARED_BATCH_CIRCUIT`. `escape_item.so`, emitted beside the vault or named by `SOLANA_SQUARED_ESCAPE_SO`, is deployed for accounts that leave the vault frozen, and with it `dsig_solana_sbf.so` (`DSIG_SOLANA_SBF_SO`; `cargo build-sbf` in `dsig-v2/crates/dsig-solana-sbf`), which checks the proof of a private note for it. `bootstrap` opens no such vault without that program: its address is in the notes' key for good, and whoever has no `keys/verifier.key` could not put it there later. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only where your verifier writes those receipts itself. Keep the same settings across subcommands.
    `scripts/emit-all solift/last-proof-custody` makes a `last_proof.so` and the name of its circuit, for a small batch: [which vault to choose](runbook.md#open-a-network). The other vault is `--vault checks`. Its program `solana_squared_sbf.so` checks each batch's proof itself, `dsig_solana_sbf.so` checks the proofs of private notes that leave a frozen vault, and no digests are set. Build both with `scripts/build-programs.sh`, which gives the same bytes on every machine, so that others can compare what you deploy with the source, or name them in `SSQ_CHECKS_SO` and `DSIG_SOLANA_SBF_SO`. The kind is fixed when `network` makes the keys.
@@ -76,7 +76,7 @@ scripts/stage-helius-devnet.sh --env-file operator.env --execute-stage deploy
 scripts/stage-helius-devnet.sh --env-file operator.env --execute-stage teardown
 ```
 
-3. On the staging host select one subcommand per invocation, with the same tags and `--execute-stage`. Run `network` first. It creates fresh keys and the manifest. Back up the permanent keys securely and follow the [key erasure rules](consensus.md#keys-that-forget). Compare the roster and all pins with the intended deployment. Keep `DSIG_VULKAN_CACHE_DIR` on persistent storage. Away from the checkout, `SSQ_L1_DIR` needs its sibling `verifier` directory and `solana_squared_root.semstate` from the same release.
+3. On the staging host select one subcommand per invocation, with the same tags and `--execute-stage`. Run `network` first. It creates fresh keys and the manifest. The provers are to use a graphics card, [in a build for it](provers.md#on-a-graphics-card); without one give `network` or `deploy` the option `--no-gpu`. Back up the permanent keys securely and follow the [key erasure rules](consensus.md#keys-that-forget). Compare the roster and all pins with the intended deployment. Keep `DSIG_VULKAN_CACHE_DIR` on persistent storage. Away from the checkout, `SSQ_L1_DIR` needs its sibling `verifier` directory and `solana_squared_root.semstate` from the same release.
 4. Run `program` to deploy all four programs with those keys. This spends Devnet SOL. Verify their identities, bytes and upgrade authorities. Run `bootstrap` to fund the public faucet, open the vault, supply liquidity and bond the producers. Never replace the generated payer and faucet keys after keygen.
 5. Run `up` then `stage`. `up` also starts a [watch](monitoring.md#have-it-tell-somebody) over the nodes. Set `SSQ_NTFY_TOPIC_FILE` or `SSQ_TELL_CMD` in the env file first, or it tells nobody when the network stops. Check `/ready` on each private node, `/network` through the onion gateway, `/ready` on the faucet and `/health` on the explorer. The public checks are `/node/network` and `/play/node/network`. Both must name the same proof vault and anchor. A public manifest can omit private relay addresses.
 6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `maker`, so that [an order stands again after each fill](#a-maker-for-private-orders). Then run `playwright` with the staged web tag, and `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
@@ -121,8 +121,26 @@ It shows what no rehearsal does: that the proxy before the front lets a private 
 * **One network after another by the same circuits.** The circuits of private notes and the keys of the batches' proofs are accounts that a program checked and froze. What is in one is told by the digest that the program wrote into it, which a node reads before it goes by it, so it does not matter who sealed it. Give `keygen` the addresses that are there (`--exit-verifier`, `--program-id`, `--trampoline-program-id`) and `--sealer <key>`, a key of yours that outlives a network. The first `bootstrap --sealer-key <file>` seals, and later ones find it: 8.1 SOL of circuits and 0.93 of keys on Devnet are paid once, and so are the programs.
 * **Who sealed a key can close it, also when it is frozen.** That takes no money and lets no false proof through, but a network that goes by it settles no batch with private notes until it is sealed again, by the same `bootstrap` command. `--keep-sealed` gives the right to close up for good, and the rent with it: do it for circuits that more than one network goes by. `--dry-run` says of each circuit who can close it. Whoever may replace the shared programs can do more than that, so a network trusts them as it would its own.
 * `bootstrap` counts all purses before it pays the first. Most of it is rent, which is not the same everywhere: 6.96 SOL for a million bytes on a local validator, 2.575 on Devnet on 26 December 2026. A network of five producers and one prover with a pool, `--vault checks` and 1.25 SOL for the faucet took 80.2 SOL on a local validator, which is 32.6 at Devnet's rent: 7.2 for the programs, 8.1 for the sealed circuits of private notes, 0.9 for the keys of the batches' proofs, 11.8 lent for settlements to six keys, and 4.7 of money. A second network by the same programs and sealed keys took 36.2, which is 16.2 on Devnet: the loans and the money. Since then a settler is lent 2.91 SOL and not 1.95 ([why](#several-machines)), so six keys have 17.6 and both sums are 5.8 more; what the producers have for fees goes by `--producer-hours`.
-* The two browser gates need Node 22.18 or later (`SSQ_NODE`), `npm ci` done in `dreggference/web`, and Playwright (`PLAYWRIGHT_NODE_MODULES`).
-* Rehearse all of it first against a validator on your machine: `SOLANA_SQUARED_L1_RPC_URL` and `SSQ_L1_RPC_PUBLIC` at `http://127.0.0.1:8899`. No provider key is read, and nothing is spent.
+* The two browser gates need Node 22.18 or later (`SSQ_NODE`), `npm ci` done in `dreggference/web`, and Playwright: `npm install playwright && npx playwright install --with-deps chromium` in a directory of its own, whose `node_modules` `PLAYWRIGHT_NODE_MODULES` names.
+* Rehearse all of it first against a validator on your machine. No provider key is read, and nothing is spent. From the repository, after [the builds](localnet.md#start-it) and that of the web app:
+
+```sh
+export SOLANA_SQUARED_L1_RPC_URL=http://127.0.0.1:8899 SSQ_L1_RPC_PUBLIC=http://127.0.0.1:8899
+export PLAYWRIGHT_NODE_MODULES=<its directory>/node_modules
+D=~/solana-squared-devnet
+mkdir -p $D/bin/trial1 $D/web $D/keys
+cp -t $D/bin/trial1 target/release/solana-squared
+cp -r dreggference/web/dist $D/web/trial1
+solana-test-validator --quiet --ledger chain &
+until solana -u $SSQ_L1_RPC_PUBLIC slot 2> /dev/null; do sleep 1; done
+solana-keygen new -s --no-bip39-passphrase -o $D/keys/funder.json
+solana -u $SSQ_L1_RPC_PUBLIC -k $D/keys/funder.json airdrop 200
+STAGE="scripts/stage-helius-devnet.sh --execute-stage --vault checks --rev trial1"
+$STAGE --web trial1 --no-gpu deploy
+$STAGE --sweep-to $(solana-keygen pubkey $D/keys/funder.json) --give-up-vault teardown
+```
+
+  `deploy` ends with the staged site at `http://127.0.0.1:18847`. `teardown` takes it all away again.
 
 ## Check a node before it starts
 

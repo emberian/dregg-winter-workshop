@@ -4,11 +4,11 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 
 ## What you need
 
-* A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync, curl and Git. On Ubuntu 24.04: `sudo apt install build-essential python3 rsync curl git`.
+* A C compiler, bash 4 or later (macOS has 3.2: `brew install bash`), Python 3.11, rsync, curl and Git. On Ubuntu 24.04: `sudo apt update && sudo apt install build-essential python3 rsync curl git`.
 * [rustup](https://rustup.rs) and [elan](https://github.com/leanprover/elan). They fetch the versions of Rust (1.99.1) and Lean (4.37.1) that the repository names, when it is first built.
 * `cargo-build-sbf` 4.0.0, which brings the platform tools 1.53, for the vault program.
 * The Solana tools 4.5.0, if you mean to have [a network that stays](#a-network-that-stays) or [a public one](operating.md). Earlier ones send no transactions of 4,096 bytes, and later ones than 4.0 have no `cargo-build-sbf` in them.
-* For the web app: Node with `npm`; [Binaryen](https://github.com/WebAssembly/binaryen/releases) (`wasm-opt` and `wasm-metadce`, version 133 here); and in the repository `rustup target add wasm32-unknown-unknown wasm32-wasip1-threads`.
+* For the web app: Node 22.18 or later with `npm` (Ubuntu 24.04 packages 18), [Binaryen](https://github.com/WebAssembly/binaryen/releases) 133, and more of Rust: [the commands](#the-web-app).
 
 ```sh
 curl -sSf https://sh.rustup.rs | sh -s -- -y
@@ -28,7 +28,7 @@ cd dregg-winter-workshop
 scripts/emit-all --run solana-squared-node
 ```
 
-The first emission is long, because it builds the Lean projects and their proofs. On 24 December 2026 a fresh clone took an hour and forty minutes for it, on eight threads of a desktop of 2020 (Core i7-10700KF) with other builds beside it, under a limit of 14 GB of memory: 42 minutes for the Lean projects and the rest for the jobs. The keys of roots, which came to it the same day, take seven more, and the node 12 to 22. The clone then has 29 GB, and the tools in your home directory 10. To take in two hours of changes to `main` took half an hour. Up to four jobs run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
+The first emission is long, because it builds the Lean projects and their proofs. On 27 December 2026 a fresh clone took 82 minutes for it, on eight threads of a busy server with 40 GB of memory for it, and the node 14 more. On 24 December a desktop of 2020 (Core i7-10700KF) under a limit of 14 GB took an hour and forty minutes. The clone then has 45 GB, and the tools in your home directory 12. To take in two hours of changes to `main` took half an hour. Up to four jobs run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
 `--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. Use `--run` for the proof network. `--for` omits the runtime files and suffices to [follow](following.md) a network. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/emit-all --list` shows which job writes it.
 
@@ -38,13 +38,13 @@ The first emission is long, because it builds the Lean projects and their proofs
 (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
 (cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
 export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
-cargo build --release --locked -p solana-squared-node
+SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node
 
 target/release/solana-squared localnet up --dir net \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. On a per-leg vault `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`; on a custody vault (where `$SOLANA_SQUARED_BATCH_CIRCUIT` is set) `localnet up` uses Lean's `vault_node.so` and ignores `$SOLANA_SQUARED_SBF_SO` unless `--program` names another file. When neither names a file, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
+`SSQ_COMMIT` is what each node says that it was built of, and [`doctor`](operating.md#check-a-running-network-from-a-new-host) compares it. The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. On a per-leg vault `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`; on a custody vault (where `$SOLANA_SQUARED_BATCH_CIRCUIT` is set) `localnet up` uses Lean's `vault_node.so` and ignores `$SOLANA_SQUARED_SBF_SO` unless `--program` names another file. When neither names a file, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
 command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
 
 That starts thirteen processes:
@@ -112,16 +112,28 @@ $S account --manifest net/network.toml --address <address>
 $S claim   --manifest net/network.toml --payer-key net/keys/payer.key --seq <batch>
 ```
 
-The web app finds the light client at `http://127.0.0.1:18902`:
+### The web app
+
+It finds the light client at `http://127.0.0.1:18902`. The first block fetches what it is built with, here for Linux on x86-64:
+
+```sh
+mkdir -p ~/.local
+curl -sSfL https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.gz | tar -xz -C ~/.local --strip-components=1
+curl -sSfL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar -xz -C ~/.local --strip-components=1
+. ~/.profile                    # puts ~/.local/bin on PATH
+rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
+rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
+```
 
 ```sh
 cd dreggference/web
 npm ci
 npm run build:wasm
 npm run dev        # http://127.0.0.1:5173
+npm run build      # or the finished app, in `dist`
 ```
 
-The modules took half an hour to build on the same machine, the first time.
+The modules took half an hour to build, the first time.
 
 ## Bring an SPL token in and take it out
 
@@ -133,7 +145,7 @@ To run the two-wallet Chromium journey on a machine with Playwright, build the a
 
 ```sh
 scripts/emit-all solift/last-proof-custody solift/vault-node solift/stake solift/vault-trampoline solift/escape-item
-cargo build --locked --release -p solana-squared-node --bin solana-squared --features last-proof
+cargo build --locked --release -p solana-squared-node --features last-proof
 export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
 export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"
 export LAST_PROOF_ROOM="$PWD/dsig-v2/crates/dsig-lastproof/artifacts"
@@ -147,53 +159,39 @@ Keep the node and verifier from the same build. The custody proof includes openi
 
 ## A network that stays
 
-A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`. The escape circuit's name alone is refused.
+A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` [beside a verifier](#a-vault-beside-a-verifier), a stake program and a trampoline. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself. That is the one to begin with.
 
-For a vault beside a verifier, first make the verifier of the batch circuit: `scripts/emit-all solift/last-proof-custody` writes `last_proof.so` and `last_proof.name` into `dsig-v2/crates/dsig-lastproof/artifacts`, and the nodes have to be built with `--features last-proof` to prove for it. [What that circuit has room for](../mainnet-evaluation/last-proof-settled-batch.md). Set `SOLANA_SQUARED_LAST_PROOF_SO` to the program, that one or your own circuit's. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
-
-### Testing SSQBDEC1 in LiteSVM
-
-The four-row `decider.so` checks the registered arithmetic relation over a 256-byte frame. That receipt alone does not establish ledger execution. Network bootstrap and deployment reject this program as the sole verifier.
-
-For an isolated LiteSVM test, emit `solift/decider` and pass the bytes from `vault_program::decider_of(None)` explicitly to `bootstrap_l1_with_verifier`. The helper reads `SOLANA_SQUARED_DECIDER_SO` or the emitted `dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so`. Use each test circuit’s `Circuit::key_id` with SHA-256. This covers the Mosaic descriptor and the encoded matrix root.
-
-A Rust client can build a payload with `VaultClient::prove_decider_settlement` or `prove_decider_escape`, passing the registered circuit and its witness. Use `verify_and_settle` with state size 448 for settlement. For escape, pass the payload to `verify_external` with size 448 and `escape = true`, then call `escape_frozen` and `close_receipt`. To resume an interrupted upload or crank, use the same payer and payload. To abandon it and recover rent, call `cancel_decider` with that payload.
-
-### Deploying the network programs
-
-No forced entry can be sealed yet: the vault names no key for one, and what looks sealed is void. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
-
-For a persistent validator, deploy all four before bootstrap.
+From the repository, after [the two builds of Solana's programs](#start-it):
 
 ```sh
 S=$PWD/target/release/solana-squared
 U=http://127.0.0.1:8899
-A=dsig-v2/crates/crossing-counter-sbf/artifacts
+A=$PWD/dsig-v2/crates/crossing-counter-sbf/artifacts
+export SOLANA_SQUARED_SBF_SO=$PWD/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+export DSIG_SOLANA_SBF_SO=$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so
 solana-test-validator --quiet --ledger chain &
 until solana -u "$U" slot 2> /dev/null; do sleep 1; done
 solana-keygen new -s --no-bip39-passphrase -o deployer.json
-solana -u "$U" -k deployer.json airdrop 100
+solana -u "$U" -k deployer.json airdrop 12000
 deploy_program() {
   solana-keygen new -s --no-bip39-passphrase -o "$1.json" &&
   solana -u "$U" -k deployer.json program deploy --program-id "$1.json" "$2"
 }
-deploy_program vault "$A/vault_node.so"
-deploy_program stake "$A/stake.so"
+deploy_program vault "$SOLANA_SQUARED_SBF_SO"
 deploy_program trampoline "$A/trampoline.so"
-deploy_program verifier "$SOLANA_SQUARED_LAST_PROOF_SO"
+deploy_program notes "$DSIG_SOLANA_SBF_SO"
 
-export SOLANA_SQUARED_STAKE_PROGRAM_ID=$(solana-keygen pubkey stake.json)
-export SOLANA_SQUARED_DECIDER_PROGRAM_ID=$(solana-keygen pubkey verifier.json)
 $S keygen --out-dir mine --l1-rpc-url "$U" --program-id "$(solana-keygen pubkey vault.json)" \
   --trampoline-program-id "$(solana-keygen pubkey trampoline.json)" \
-  --no-pool --provers 1 --ticket-bits 0
+  --exit-verifier "$(solana-keygen pubkey notes.json)" --provers 1
 $S bootstrap --dir mine --funder-key deployer.json --faucet-lamports 2000000000
 $S localnet up --dir mine --on-cluster
+$S journey --dir mine --payer-key mine/keys/payer.key
 ```
 
-A prover supplies a checked receipt for each batch. After `force_window` slots of silence any prover can advance the pending inbox with a zero committee root. The lag limit applies to the slot chosen before proving. After `--wind-slots` without settlement, depositors can reclaim unconsumed entries and holders can escape with proofs against the frozen state.
+`bootstrap` takes 10,997 SOL of the validator's own, nearly all of it what the pool and the markets begin with. With `--dry-run` it lists them and pays nothing.
 
-`localnet down` stops the nodes, and `localnet up --on-cluster` starts them again from their logs. If only some have ended, the same command starts those and leaves the others alone.
+`localnet down` stops the nodes, and `localnet up --on-cluster` starts them again from their logs. If only some have ended, the same command starts those and leaves the others alone. The validator goes on from `chain` in the same way.
 
 **Let strangers in.** They reach a network by its [front](operating.md#face-strangers), and the faucet gives them what they need to stake:
 
@@ -224,6 +222,48 @@ $S stake  --manifest $N --staker-key staker.json                  # puts up a st
 [Provers](provers.md), [following](following.md) and [stakes](consensus.md#a-stake-of-your-own) say what each may do and what it gets.
 
 **A new version.** Ask it before you stop the old one: `<new>/solana-squared check --config mine/sequencer.toml`. [What it may say, and what then](operating.md#upgrade).
+
+### A vault beside a verifier
+
+First make the verifier of the batch circuit: `scripts/emit-all solift/last-proof-custody` writes `last_proof.so` and `last_proof.name` into `dsig-v2/crates/dsig-lastproof/artifacts`, and the nodes have to be built with `--features last-proof` to prove for it. [What that circuit has room for](../mainnet-evaluation/last-proof-settled-batch.md). Set `SOLANA_SQUARED_LAST_PROOF_SO` to the program, that one or your own circuit's. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
+
+### Testing SSQBDEC1 in LiteSVM
+
+The four-row `decider.so` checks the registered arithmetic relation over a 256-byte frame. That receipt alone does not establish ledger execution. Network bootstrap and deployment reject this program as the sole verifier.
+
+For an isolated LiteSVM test, emit `solift/decider` and pass the bytes from `vault_program::decider_of(None)` explicitly to `bootstrap_l1_with_verifier`. The helper reads `SOLANA_SQUARED_DECIDER_SO` or the emitted `dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so`. Use each test circuit’s `Circuit::key_id` with SHA-256. This covers the Mosaic descriptor and the encoded matrix root.
+
+A Rust client can build a payload with `VaultClient::prove_decider_settlement` or `prove_decider_escape`, passing the registered circuit and its witness. Use `verify_and_settle` with state size 448 for settlement. For escape, pass the payload to `verify_external` with size 448 and `escape = true`, then call `escape_frozen` and `close_receipt`. To resume an interrupted upload or crank, use the same payer and payload. To abandon it and recover rent, call `cancel_decider` with that payload.
+
+### Deploying the network programs
+
+No forced entry can be sealed yet: the vault names no key for one, and what looks sealed is void. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
+
+For a persistent validator, deploy all five before bootstrap. In the shell of [the network that stays](#a-network-that-stays), whose validator, variables and function it uses, and with that one's nodes stopped (`localnet down --dir mine`):
+
+```sh
+scripts/emit-all solift/last-proof-custody solift/escape-item
+SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node --features last-proof
+export SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so
+export SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name)
+unset SOLANA_SQUARED_SBF_SO
+deploy_program vault-node "$A/vault_node.so"
+deploy_program stake "$A/stake.so"
+deploy_program trampoline-node "$A/trampoline.so"
+deploy_program verifier "$SOLANA_SQUARED_LAST_PROOF_SO"
+deploy_program escape "$A/escape_item.so"
+
+export SOLANA_SQUARED_STAKE_PROGRAM_ID=$(solana-keygen pubkey stake.json)
+export SOLANA_SQUARED_DECIDER_PROGRAM_ID=$(solana-keygen pubkey verifier.json)
+export SOLANA_SQUARED_ESCAPE_PROGRAM_ID=$(solana-keygen pubkey escape.json)
+$S keygen --out-dir custody --l1-rpc-url "$U" --program-id "$(solana-keygen pubkey vault-node.json)" \
+  --trampoline-program-id "$(solana-keygen pubkey trampoline-node.json)" \
+  --no-pool --provers 1 --ticket-bits 0
+$S bootstrap --dir custody --funder-key deployer.json --faucet-lamports 2000000000
+$S localnet up --dir custody --on-cluster
+```
+
+A prover supplies a checked receipt for each batch. After `force_window` slots of silence any prover can advance the pending inbox with a zero committee root. The lag limit applies to the slot chosen before proving. After `--wind-slots` without settlement, depositors can reclaim unconsumed entries and holders can escape with proofs against the frozen state.
 
 ## Many producers
 
