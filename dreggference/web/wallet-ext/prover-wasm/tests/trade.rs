@@ -234,4 +234,8 @@ fn trade_job_proves_a_private_dc_api_key_binding() {
     assert!(verify(&profile, &request, tier, &p).is_err());
     *job.last_mut().unwrap() ^= 1;
     assert!(prove(&job).is_err());
+    // Step 2 clears any cached pending credential cleanly, and invalid steps are refused.
+    assert_eq!(prove(&[b"SSQVCJ01".as_slice(), &[2]].concat()).unwrap(), Vec::<u8>::new());
+    assert!(prove(&[b"SSQVCJ01".as_slice(), &[2, 0]].concat()).is_err());
+    assert!(prove(&[b"SSQVCJ01".as_slice(), &[3]].concat()).is_err());
 }

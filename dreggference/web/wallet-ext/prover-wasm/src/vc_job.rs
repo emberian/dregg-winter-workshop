@@ -9,6 +9,7 @@ use std::sync::Arc;
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::mldsa65_dovetail::KeyData;
+use zeroize::{Zeroize, Zeroizing};
 use crate::bushel_host::digest50;
 use crate::standard_vc::{self, Credential, Format, HolderMessage, Pending, Profile, Request};
 use crate::wire::WireReader;
@@ -24,7 +25,7 @@ struct CachedPending {
     pending: Pending<'static>,
     rng: XofRng,
     tier: BinZkProfile,
-    issuer: Option<(Arc<KeyData>, Vec<u8>)>,
+    issuer: Option<(Arc<KeyData>, Zeroizing<Vec<u8>>)>,
 }
 
 thread_local! {
@@ -46,25 +47,34 @@ fn standard_admission_bytes(kind: u8, scope_tag: [u8; 32], bus_port_commit: [u8;
 fn parse_prefix(
     r: &mut WireReader<'_>,
     trade: bool,
-) -> Result<(Pending<'static>, XofRng, BinZkProfile, Option<(Arc<KeyData>, Vec<u8>)>), Box<dyn std::error::Error>> {
-    let seed: [u8; 32] = r.arr()?;
-    if seed == [0; 32] { return Err("missing presentation entropy".into()); }
+) -> Result<(Pending<'static>, XofRng, BinZkProfile, Option<(Arc<KeyData>, Zeroizing<Vec<u8>>)>), Box<dyn std::error::Error>> {
+    let seed = Zeroizing::new(r.arr::<32>()?);
+    if *seed == [0; 32] { return Err("missing presentation entropy".into()); }
     let profile = Profile::get_wire(r)?;
     let request = Request::get_wire(r)?;
     if trade != (request.scope == [0; 32]) { return Err("trade and scoped presentation requests require different scopes".into()); }
     let tier = BinZkProfile::from_id(r.u8()?).ok_or("unknown proof tier")?;
-    let credential = Credential {
+    let mut credential = Credential {
         doc: r.blob(1 << 14)?.to_vec(),
         signature: r.arr()?,
         disclosures: [r.blob(4096)?.to_vec(), r.blob(4096)?.to_vec()],
     };
-    let issuer = if r.flag()? {
-        let key = KeyData::new(r.blob(4096)?).ok_or("invalid ML-DSA-65 issuer key")?;
-        Some((key, r.blob(4096)?.to_vec()))
-    } else {
-        None
+    let issuer = match r.flag() {
+        Ok(true) => {
+            let key = match r.blob(4096).ok().and_then(KeyData::new) {
+                Some(k) => k,
+                None => { credential.zeroize_secrets(); return Err("invalid ML-DSA-65 issuer key".into()); }
+            };
+            let sig = match r.blob(4096) {
+                Ok(b) => Zeroizing::new(b.to_vec()),
+                Err(e) => { credential.zeroize_secrets(); return Err(e.into()); }
+            };
+            Some((key, sig))
+        }
+        Ok(false) => None,
+        Err(e) => { credential.zeroize_secrets(); return Err(e.into()); }
     };
-    let mut rng = XofRng::from_seed(seed);
+    let mut rng = XofRng::from_seed(*seed);
     let pending = Pending::new_owned(profile, request, credential, &mut rng)
         .map_err(|e| format!("Credential presentation: {e:?}"))?;
     Ok((pending, rng, tier, issuer))
@@ -72,7 +82,17 @@ fn parse_prefix(
 
 fn read(bytes: &[u8], trade: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut r = WireReader::new(bytes)?;
-    let finish = r.flag()?;
+    let step = r.u8()?;
+    if step == 2 {
+        r.end()?;
+        PENDING_CACHE.with(|c| { *c.borrow_mut() = None; });
+        return Ok(Vec::new());
+    }
+    let finish = match step {
+        0 => false,
+        1 => true,
+        _ => return Err("unknown presentation step".into()),
+    };
     let error = |e| format!("Credential presentation: {e:?}");
     if !finish {
         PENDING_CACHE.with(|c| { *c.borrow_mut() = None; });
@@ -108,9 +128,12 @@ fn read(bytes: &[u8], trade: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>
         }
     };
 
-    let holder = HolderMessage::get_wire(&mut tail)?;
-    let sig = tail.arr()?;
-    tail.end()?;
+    let mut holder = HolderMessage::get_wire(&mut tail)?;
+    let sig = Zeroizing::new(tail.arr::<64>()?);
+    if let Err(e) = tail.end() {
+        if let HolderMessage::DcApiSdJwt { signed, .. } = &mut holder { signed.zeroize(); }
+        return Err(e.into());
+    }
     // Pending checks the scope after converting a raw SD-JWT binding
     // to its private form. The raw JWT never goes into the admission.
 

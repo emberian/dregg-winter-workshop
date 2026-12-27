@@ -12,7 +12,6 @@ import {
   ask,
   deviceSigned,
   inspect,
-  open,
   present,
   requests,
   session,
@@ -21,7 +20,6 @@ import {
   support,
   unbase64url,
   wipe,
-  wipePresented,
 } from "../dcapi";
 import { size } from "../format";
 import type { Session } from "../session";
@@ -118,26 +116,16 @@ export function DeviceCredential(p: { session?: Session | undefined; venueReques
       setProved({ kind: pol.kind, bytes: admission });
       return "Proof ready. The credential stayed on this device.";
     }
-    if (p.session) {
-      const { id, session: pub } = await p.session.credentials.dcapiBegin(crypto.getRandomValues(new Uint8Array(32)), location.origin);
-      let consumed = false;
-      try {
-        const answer = await ask(pub, DEFAULT_WANTED);
-        consumed = true;
-        setGot(await p.session.credentials.dcapiInspect({ id, answer, wanted: DEFAULT_WANTED }));
-        return "Device signature verified locally. The wallet discarded the credential.";
-      } finally {
-        if (!consumed) await p.session.credentials.dcapiCancel(id).catch(() => {});
-      }
-    }
-    const s = session(crypto.getRandomValues(new Uint8Array(32)), location.origin);
+    if (!p.session) throw new Error("Open the wallet worker before checking a device credential.");
+    const { id, session: pub } = await p.session.credentials.dcapiBegin(crypto.getRandomValues(new Uint8Array(32)), location.origin);
+    let consumed = false;
     try {
-      const answered = await open(await ask(s, DEFAULT_WANTED), s, DEFAULT_WANTED);
-      try { setGot([...answered.disclosures.keys()]); }
-      finally { wipePresented(answered); }
-      return "Device signature verified locally. This page discarded the credential.";
+      const answer = await ask(pub, DEFAULT_WANTED);
+      consumed = true;
+      setGot(await p.session.credentials.dcapiInspect({ id, answer, wanted: DEFAULT_WANTED }));
+      return "Device signature verified locally. The wallet discarded the credential.";
     } finally {
-      wipe(s);
+      if (!consumed) await p.session.credentials.dcapiCancel(id).catch(() => {});
     }
   });
 

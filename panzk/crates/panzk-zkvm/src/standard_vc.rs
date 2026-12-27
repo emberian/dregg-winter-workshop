@@ -44,6 +44,8 @@ use dsig_slab::slab_circuit::{
     verify_slab_circuit_linked,
 };
 
+use zeroize::Zeroize;
+
 use crate::uniform_blind_vc::{UNIFORM_VC_ATTRS, vc_attr_leaf, vc_bus_port_commit, vc_scope_nullifier};
 use crate::wire::{WireError, WireReader, WireWriter};
 
@@ -980,6 +982,12 @@ struct KeyBinding {
     payload: Vec<u8>,
 }
 
+impl Drop for KeyBinding {
+    fn drop(&mut self) {
+        self.payload.zeroize();
+    }
+}
+
 impl KeyBinding {
     fn parse(origin: &str, signed: &str, nonce: &[u8; 32], private: bool) -> Option<Self> {
         let (head, body) = signed.split_once('.')?;
@@ -1370,6 +1378,17 @@ pub struct Credential {
     pub disclosures: [Vec<u8>; ITEMS],
 }
 
+impl Credential {
+    /// Wipe credential payload, issuer signature and disclosure buffers in place.
+    pub fn zeroize_secrets(&mut self) {
+        self.doc.zeroize();
+        self.signature.zeroize();
+        for d in &mut self.disclosures {
+            d.zeroize();
+        }
+    }
+}
+
 /// The profile tiers of both proof systems.
 fn p256_tier(p: BinZkProfile) -> CircleP256Profile {
     match p {
@@ -1452,6 +1471,24 @@ pub struct Pending<'a> {
     slots: [usize; ITEMS],
     key: ([u8; 32], [u8; 32]),
     e: [u8; 32],
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Cow::Owned(c) = &mut self.credential {
+            c.zeroize_secrets();
+        }
+        self.bus_salt.zeroize();
+        self.witness_tag.zeroize();
+        self.filled.padded.zeroize();
+        for (bytes, item) in &mut self.items {
+            bytes.zeroize();
+            item.padded.zeroize();
+        }
+        self.key.0.zeroize();
+        self.key.1.zeroize();
+        self.e.zeroize();
+    }
 }
 
 /// What the holder's device signs over: the profile, the request and the outputs.

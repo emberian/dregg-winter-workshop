@@ -67,6 +67,7 @@ export function readCbor(b: Uint8Array): Read {
       need(low < 28 && start + more <= b.length, bad);
       n = BigInt("0x" + hex(b.subarray(start, start + more))); start += more;
       if (major !== 7) need(n >= (low === 24 ? 24n : 1n << BigInt(4 * more)), bad);
+      else if (low === 24) need(n >= 32n, bad);
     }
     const len = Number(n), upTo = (end: number) => ({ bytes: b.subarray(at, end), at, head: start - at });
     if (major === 0 || major === 1) return { ...upTo(start), is: "int", n: major === 0 ? n : -1n - n };
@@ -122,7 +123,9 @@ export const sessionChallenge = (profile: Uint8Array, request: Uint8Array) =>
 
 export function session(nonce: Uint8Array, origin: string, secret: Uint8Array = p256.utils.randomSecretKey()): Session {
   need(nonce.length === 32, "A nonce has 32 bytes.");
-  need(new URL(origin).origin === origin, "This is not an origin as a browser writes it.");
+  const u = new URL(origin);
+  const secure = u.protocol === "https:" || (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname));
+  need(u.origin === origin && secure, "This is not a secure origin as a browser writes it.");
   const k = p256.getPublicKey(secret, false);
   return { nonce, origin, reader: { x: k.slice(1, 33), y: k.slice(33), secret } };
 }
@@ -234,7 +237,7 @@ const signedBy = (x: Uint8Array, y: Uint8Array, signature: Uint8Array, message: 
   p256.verify(signature, message, concat([u8(4), x, y]), { lowS: false });
 
 /** Read a `DeviceResponse` with one document of `docType`, and check that this session's transcript is what the device signed. */
-export function openMdoc(response: Uint8Array, s: PublicSession, h: Handover, docType: string): Presented {
+export function openMdoc(response: Uint8Array, s: PublicSession, h: Handover, docType: string, namespace?: string): Presented {
   const r = readCbor(response), status = kind(member(r, "status"), "int");
   need(status.n === 0n, `The wallet answered with status ${status.n}.`);
   const docs = kind(member(r, "documents"), "array").of;
@@ -244,20 +247,36 @@ export function openMdoc(response: Uint8Array, s: PublicSession, h: Handover, do
   const { payload, signature: issuerSignature } = sign1(member(issued, "issuerAuth"));
   const wrapped = readCbor(kind(payload, "bytes").b), mso = inside(wrapped);
   need(kind(member(mso, "docType"), "text").s === docType, "The signed document is of another kind.");
+  const valueDigests = member(mso, "valueDigests");
   const found = new Map<string, Uint8Array>();
-  for (const [, items] of kind(member(issued, "nameSpaces"), "map").of) {
+  for (const [nsKey, items] of kind(member(issued, "nameSpaces"), "map").of) {
+    const ns = kind(nsKey, "text").s;
+    need(namespace === undefined || ns === namespace, "The wallet gave elements from another namespace.");
+    const nsDigests = valueDigests === undefined ? undefined : member(valueDigests, ns);
+    if (valueDigests !== undefined) need(nsDigests !== undefined, "The signed document has no digests for this namespace.");
     for (const i of kind(items, "array").of) {
-      const name = kind(member(inside(i), "elementIdentifier"), "text").s;
+      const item = inside(i);
+      const id = kind(member(item, "digestID"), "int").n;
+      const salt = kind(member(item, "random"), "bytes").b;
+      const name = kind(member(item, "elementIdentifier"), "text").s;
+      need(salt.length >= 16 && name.length > 0 && member(item, "elementValue") !== undefined, "A disclosed element is malformed.");
+      if (nsDigests !== undefined) {
+        const expected = kind(member(nsDigests, Number(id)), "bytes").b;
+        need(Number.isSafeInteger(Number(id)) && same(sha256(i.bytes), expected), "A disclosed element does not match the signed document.");
+      }
       need(!found.has(name), "The wallet gave one element twice.");
       found.set(name, i.bytes);
     }
   }
   need(same(kind(member(device, "nameSpaces"), "tag").bytes, cbor(embedded(new Map()))), "The device added elements of its own, which this page does not take.");
   const auth = member(device, "deviceAuth"), signed = member(auth, "deviceSignature");
-  need(signed, "The device answered with a MAC and not with a signature. Nobody else can check that.");
+  need(signed && kind(auth, "map").of.length === 1, "The device answered with a MAC and not with a signature. Nobody else can check that.");
   const { payload: none, signature: deviceSignature } = sign1(signed);
   need(none.is === "simple" && none.n === 22, "The device's signature has another layout than the standard's.");
-  const key = member(member(mso, "deviceKeyInfo"), "deviceKey"), x = kind(member(key, -2), "bytes").b, y = kind(member(key, -3), "bytes").b;
+  const key = member(member(mso, "deviceKeyInfo"), "deviceKey");
+  need(kind(member(key, 1), "int").n === 2n && kind(member(key, -1), "int").n === 1n, "The device's key is of another kind than P-256.");
+  const x = kind(member(key, -2), "bytes").b, y = kind(member(key, -3), "bytes").b;
+  need(x.length === 32 && y.length === 32, "The device's key coordinates have another length than P-256's.");
   need(signedBy(x, y, deviceSignature, deviceSigned(sessionTranscript(s, h), docType)), "The device signed for another page or another question.");
   // Copies are made of what checked and of nothing else: the caller wipes `response`.
   return { format: "mdl", doc: mso.bytes.slice(), issuerSignature: issuerSignature.slice(), disclosures: new Map([...found].map(([name, b]) => [name, b.slice()])),
@@ -275,21 +294,33 @@ const json = (part: string): Record<string, unknown> => {
 export function openSdJwt(presentation: string, s: PublicSession, vct?: string): Presented {
   const parts = presentation.split("~"), binding = parts.pop()!, [jwt, ...given] = parts, issued = (jwt ?? "").split("."), bound = binding.split(".");
   need(issued.length === 3 && bound.length === 3, "The wallet gave no SD-JWT with a key binding.");
-  const header = json(bound[0]!), told = json(bound[1]!), doc = unbase64url(issued[1]!), claims = json(issued[1]!), jwk = (claims.cnf as { jwk?: Record<string, string> } | undefined)?.jwk;
+  const header = json(bound[0]!), told = json(bound[1]!), doc = unbase64url(issued[1]!), claims = json(issued[1]!), jwk = (claims.cnf as { jwk?: Record<string, unknown> } | undefined)?.jwk;
   need(header.alg === "ES256" && header.typ === "kb+jwt" && json(issued[0]!).alg === "ES256", "The credential is signed by another algorithm than ES256.");
   need((vct === undefined || claims.vct === vct) && (claims._sd_alg === undefined || claims._sd_alg === "sha-256"), "Another credential type or disclosure algorithm.");
-  need(Number.isSafeInteger(told.iat), "The device gave no issue time.");
+  need(typeof told.iat === "number" && Number.isSafeInteger(told.iat) && told.iat >= 0, "The device gave no valid issue time.");
   need(told.nonce === base64url(s.nonce) && (told.aud === "origin:" + s.origin || told.aud === `origin:${s.origin}/`), "The device signed for another page or another question.");
   need(told.sd_hash === base64url(sha256(text(presentation.slice(0, presentation.length - binding.length)))), "The device signed for other claims.");
-  need(jwk?.kty === "EC" && jwk.crv === "P-256" && jwk.x && jwk.y, "The credential's key is of another kind than P-256.");
+  need(jwk?.kty === "EC" && jwk.crv === "P-256" && typeof jwk.x === "string" && typeof jwk.y === "string" && jwk.d === undefined, "The credential's key is of another kind than P-256.");
+  const jx = unbase64url(jwk.x), jy = unbase64url(jwk.y);
+  need(jx.length === 32 && jy.length === 32, "The credential's key coordinates have another length than P-256's.");
   const signed = `${bound[0]}.${bound[1]}`, deviceSignature = unbase64url(bound[2]!), issuerSignature = unbase64url(issued[2]!);
   need(deviceSignature.length === 64 && issuerSignature.length === 64, "A signature has another length than ES256's.");
-  need(signedBy(unbase64url(jwk.x), unbase64url(jwk.y), deviceSignature, text(signed)), "The device's signature does not verify.");
+  need(signedBy(jx, jy, deviceSignature, text(signed)), "The device's signature does not verify.");
+  let sdDigests: Set<string> | undefined;
+  if (claims._sd !== undefined) {
+    need(Array.isArray(claims._sd) && claims._sd.every(x => typeof x === "string"), "The credential's disclosure digests are malformed.");
+    sdDigests = new Set(claims._sd as string[]);
+    need(sdDigests.size === claims._sd.length, "The credential lists a disclosure digest twice.");
+  }
   const disclosures = new Map<string, Uint8Array>();
   for (const d of given) {
     const v: unknown = JSON.parse(said(unbase64url(d)));
-    need(Array.isArray(v) && v.length === 3 && typeof v[1] === "string" && !disclosures.has(v[1]), "A disclosure is not of one named claim.");
-    disclosures.set(v[1], text(d));
+    need(Array.isArray(v) && v.length === 3 && typeof v[0] === "string" && v[0].length > 0
+      && typeof v[1] === "string" && v[1].length > 0 && v[1] !== "_sd" && v[1] !== "..."
+      && !Object.prototype.hasOwnProperty.call(claims, v[1]) && !disclosures.has(v[1]), "A disclosure is not of one named claim.");
+    const raw = text(d);
+    if (sdDigests !== undefined) need(sdDigests.has(base64url(sha256(raw))), "A disclosure is not committed in the credential.");
+    disclosures.set(v[1], raw);
   }
   return { format: "sd-jwt", doc, issuerSignature, disclosures, holder: sdJwtHolder(s, signed), deviceSignature };
 }
@@ -360,10 +391,11 @@ export async function open(a: Answer, s: Session, w: Wanted): Promise<Presented>
   need(data && typeof data === "object", "The wallet's answer has another layout than the standard's.");
   if (a.protocol === "org-iso-mdoc") {
     need(typeof data.response === "string" && w.mdoc, "The wallet's answer has another layout than the standard's.");
-    const [name, sealed] = kind(readCbor(unbase64url(data.response)), "array").of, h: Handover = { by: "iso" };
-    need(kind(name, "text").s === "dcapi", "The wallet's answer has another layout than the standard's.");
+    const env = kind(readCbor(unbase64url(data.response)), "array").of, h: Handover = { by: "iso" };
+    need(env.length === 2 && kind(env[0], "text").s === "dcapi", "The wallet's answer has another layout than the standard's.");
+    const sealed = env[1];
     const plain = await hpkeOpen(s.reader.secret, kind(member(sealed, "enc"), "bytes").b, sessionTranscript(s, h), new Uint8Array(0), kind(member(sealed, "cipherText"), "bytes").b);
-    try { return openMdoc(plain, s, h, w.mdoc.docType); }
+    try { return openMdoc(plain, s, h, w.mdoc.docType, w.mdoc.namespace); }
     finally { plain.fill(0); }
   }
   need(a.protocol === "openid4vp-v1-unsigned", "The wallet answered by another protocol than it was asked by.");
@@ -378,12 +410,14 @@ export async function open(a: Answer, s: Session, w: Wanted): Promise<Presented>
   } finally { plain.fill(0); }
 }
 
-function openVp(data: { vp_token?: Record<string, unknown> }, s: Session, w: Wanted): Presented {
-  const given = Object.entries(data.vp_token ?? {}), [id, list] = given[0] ?? [];
+function openVp(data: { vp_token?: Record<string, unknown>; error?: unknown } | null, s: Session, w: Wanted): Presented {
+  need(data && typeof data === "object" && !Array.isArray(data) && data.error === undefined
+    && data.vp_token && typeof data.vp_token === "object" && !Array.isArray(data.vp_token), "The wallet gave an invalid OpenID response.");
+  const given = Object.entries(data.vp_token), [id, list] = given[0] ?? [];
   need(given.length === 1 && Array.isArray(list) && list.length === 1 && typeof list[0] === "string", "The wallet gave more than one credential, or none.");
   if (id === "mdoc" && w.mdoc) {
     const raw = unbase64url(list[0]);
-    try { return openMdoc(raw, s, { by: "openid4vp", thumbprint: thumbprint(s) }, w.mdoc.docType); }
+    try { return openMdoc(raw, s, { by: "openid4vp", thumbprint: thumbprint(s) }, w.mdoc.docType, w.mdoc.namespace); }
     finally { raw.fill(0); }
   }
   need(id === "sdjwt" && w.sdJwt, "The wallet gave another credential than was asked for.");
@@ -401,6 +435,7 @@ export type Job = { body: Uint8Array<ArrayBuffer>; signHolder: (challenge: Uint8
 
 /** For a door that knows a credential again within its scope (`presentScoped`). */
 export function scopedJob(p: Presented, a: Asked): Job {
+  need(a.claims.length === 2 && Number.isInteger(a.tier) && a.tier >= 0 && a.tier <= 255, "The venue request is malformed.");
   const [first, second] = a.claims.map(c => { const d = p.disclosures.get(c); need(d, `The wallet did not give ${c}.`); return d; });
   const body = concat([a.profile, a.request, u8(a.tier), ...counted(p.doc), p.issuerSignature, ...counted(first!), ...counted(second!), u8(0)]);
   return { body, signHolder: async () => concat([p.holder, p.deviceSignature]) };
@@ -456,6 +491,7 @@ export class DcApiSessions {
   /** The admission that the prover makes of an answer to the very question that `asked` is. */
   present(r: DcApiPresentRequest): Promise<Uint8Array> {
     return this.#answered(r.id, async s => {
+      need(r.kind === "trade" || r.kind === "door", "Unknown credential presentation kind.");
       need(same(sessionChallenge(r.asked.profile, r.asked.request), s.nonce), "This credential session is for another request.");
       const p = await open(r.answer, s, r.wanted), left: Uint8Array[] = [];
       try {

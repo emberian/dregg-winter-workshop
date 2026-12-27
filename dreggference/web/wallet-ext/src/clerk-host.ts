@@ -51,7 +51,13 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         await prepare(); return;
       case "enrollAuthority": return authority.enroll(arg as AuthorityRegistration);
       case "approveAuthority": return authority.approve(arg as Uint8Array, second as Uint8Array | Delegation);
-      case "dcapiBegin": return dcapi.begin(arg as Uint8Array, String(second));
+      case "dcapiBegin": {
+        const origin = String(second);
+        if (typeof location !== "undefined" && location.origin && location.origin !== "null" && origin !== location.origin) {
+          throw new Error("The credential session origin does not match this wallet worker.");
+        }
+        return dcapi.begin(arg as Uint8Array, origin);
+      }
       case "dcapiCancel": return dcapi.cancel(String(arg));
       case "dcapiInspect": return dcapi.inspect(arg as Parameters<DcApiSessions["inspect"]>[0]);
       case "dcapiPresent": return dcapi.present(arg as DcApiPresentRequest);
@@ -59,12 +65,20 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
       case "presentTrade": {
         const body = arg as Uint8Array, seed = crypto.getRandomValues(new Uint8Array(32));
         const tag = new TextEncoder().encode(method === "presentTrade" ? "SSQVCJ01" : "SSQVCJ02");
+        let cached = false;
         try {
           const challenge = await prove(concat([tag, Uint8Array.of(0), seed, body]));
+          cached = true;
           const signed = await rpc.call<Uint8Array>("signHolder", [second, challenge]);
-          try { return await prove(concat([tag, Uint8Array.of(1), seed, body, signed])); }
-          finally { signed.fill(0); }
-        } finally { seed.fill(0); body.fill(0); }
+          try {
+            cached = false;
+            return await prove(concat([tag, Uint8Array.of(1), seed, body, signed]));
+          } finally { signed.fill(0); }
+        } finally {
+          if (cached) await prove(concat([tag, Uint8Array.of(2)])).catch(() => {});
+          seed.fill(0);
+          body.fill(0);
+        }
       }
       case "attempt": {
         const f = attempts.get(Number(arg));

@@ -148,8 +148,44 @@ assert.throws(() => d.tradeJob(got, { ...venue, claims: ["birth_date", "portrait
 assert.deepEqual(d.support({ isSecureContext: true }).offered, false);
 assert.deepEqual(d.support({ isSecureContext: true, DigitalCredential: { userAgentAllowsProtocol: p => p === "org-iso-mdoc" } }), { offered: true, protocols: ["org-iso-mdoc"] });
 assert.equal(d.support({ isSecureContext: true, DigitalCredential: { userAgentAllowsProtocol: () => false } }).offered, false);
-// CBOR that is written longer than it has to be, cut short or with a member twice is not read.
-for (const bad of ["1801", "190001", "82f6", "a2f601f602", "ff", "5bffffffffffffffff", "61ff"]) assert.throws(() => d.readCbor(unhex(bad)), undefined, bad);
+// CBOR that is written longer than it has to be, cut short, non-canonical simple, or with a member twice is not read.
+for (const bad of ["1801", "190001", "82f6", "a2f601f602", "ff", "f816", "f81f", "5bffffffffffffffff", "61ff"]) assert.throws(() => d.readCbor(unhex(bad)), undefined, bad);
+
+// Insecure origins, split key coordinates, wrong namespaces, mismatched digests, and malformed disclosures are rejected.
+assert.throws(() => d.session(of(32, 7), "http://evil.example"), /secure origin/);
+assert.ok(d.session(of(32, 7), "http://localhost:5173"));
+{
+  const splitKey = new Map([[1, 2], [-1, 1], [-2, pub.slice(1, 32)], [-3, pub.slice(32)]]);
+  const badMso = cbor(embedded(map({ version: "1.0", docType: MDL, deviceKeyInfo: map({ deviceKey: splitKey }) })));
+  const badAuth = [ES, new Map([[33, of(9, 1)]]), badMso, sign(issuer, cbor(["Signature1", ES, of(0, 0), badMso]))];
+  const badDevice = map({ deviceSignature: [ES, new Map(), null, sign(device, d.deviceSigned(d.sessionTranscript(s, vp), MDL))] });
+  const splitDoc = cbor(map({ version: "1.0", documents: [map({ docType: MDL, issuerSigned: map({ nameSpaces: map({ [NS]: [item(0, "birth_date", "1990-05-17")] }), issuerAuth: badAuth }), deviceSigned: map({ nameSpaces: embedded(new Map()), deviceAuth: badDevice }) })], status: 0 }));
+  assert.throws(() => d.openMdoc(splitDoc, s, vp, MDL, NS), /coordinates/);
+  assert.throws(() => d.openMdoc(answer(vp), s, vp, MDL, "org.other.ns"), /namespace/);
+  const bothAuth = answer(vp, { auth: map({ deviceSignature: [ES, new Map(), null, sign(device, d.deviceSigned(d.sessionTranscript(s, vp), MDL))], deviceMac: [ES, new Map(), null, of(32, 1)] }) });
+  assert.throws(() => d.openMdoc(bothAuth, s, vp, MDL, NS), /MAC/);
+  const shortSalt = cbor(map({ version: "1.0", documents: [map({ docType: MDL, issuerSigned: map({ nameSpaces: map({ [NS]: [embedded(map({ digestID: 0, random: of(4, 1), elementIdentifier: "birth_date", elementValue: "1990" }))] }), issuerAuth: [ES, new Map([[33, of(9, 1)]]), msoBytes, sign(issuer, cbor(["Signature1", ES, of(0, 0), msoBytes]))] }), deviceSigned: map({ nameSpaces: embedded(new Map()), deviceAuth: badDevice }) })], status: 0 }));
+  assert.throws(() => d.openMdoc(shortSalt, s, vp, MDL, NS), /malformed/);
+  const badDigestMso = cbor(embedded(map({ version: "1.0", docType: MDL, deviceKeyInfo: map({ deviceKey: KEY }), valueDigests: map({ [NS]: new Map([[0, of(32, 0xaa)]]) }) })));
+  const badDigestDoc = cbor(map({ version: "1.0", documents: [map({ docType: MDL, issuerSigned: map({ nameSpaces: map({ [NS]: [item(0, "birth_date", "1990-05-17")] }), issuerAuth: [ES, new Map([[33, of(9, 1)]]), badDigestMso, sign(issuer, cbor(["Signature1", ES, of(0, 0), badDigestMso]))] }), deviceSigned: map({ nameSpaces: embedded(new Map()), deviceAuth: badDevice }) })], status: 0 }));
+  assert.throws(() => d.openMdoc(badDigestDoc, s, vp, MDL, NS), /signed document/);
+}
+{
+  const makeSd = (payloadClaims, rawDisclosures, kbOver = {}) => {
+    const j = `${part({ alg: "ES256" })}.${part({ vct: "urn:eudi:pid:1", cnf: { jwk: { kty: "EC", crv: "P-256", x: d.base64url(pub.slice(1, 33)), y: d.base64url(pub.slice(33)) } }, ...payloadClaims })}.${d.base64url(of(64, 1))}`;
+    const shown = [j, ...rawDisclosures, ""].join("~");
+    const m = `${part({ alg: "ES256", typ: "kb+jwt" })}.${part({ iat: 1, aud: "origin:" + PAGE, nonce: d.base64url(s.nonce), sd_hash: d.base64url(sha256(text(shown))), ...kbOver })}`;
+    return `${shown}${m}.${d.base64url(sign(device, text(m)))}`;
+  };
+  assert.throws(() => d.openSdJwt(makeSd({}, [part(["", "birthdate", "1990"])]), s), /named claim/);
+  assert.throws(() => d.openSdJwt(makeSd({}, [part([123, "birthdate", "1990"])]), s), /named claim/);
+  assert.throws(() => d.openSdJwt(makeSd({}, [part(["salt", "_sd", "x"])]), s), /named claim/);
+  assert.throws(() => d.openSdJwt(makeSd({}, [part(["salt", "...", "x"])]), s), /named claim/);
+  assert.throws(() => d.openSdJwt(makeSd({ birthdate: "plain" }, [disclosure]), s), /named claim/);
+  assert.throws(() => d.openSdJwt(makeSd({ _sd: [d.base64url(of(32, 0xbb))] }, [disclosure]), s), /not committed/);
+  assert.throws(() => d.openSdJwt(makeSd({}, [disclosure], { iat: -1 }), s), /issue time/);
+  assert.ok(d.openSdJwt(makeSd({ _sd: [d.base64url(sha256(text(disclosure)))] }, [disclosure]), s));
+}
 
 // Worker-isolated HPKE boundary: PublicSession carries no secret, open() works in worker only, and wipePresented() zeroes every field.
 const pubOnly = d.publicSession(s);
@@ -208,6 +244,7 @@ assert.equal(copy.disclosures.size, 0);
     };
     // An answer to one question proves nothing for another venue's, comes in time or not at all, and one that is refused is not tried again.
     provedJob = undefined;
+    await assert.rejects(worker.present(await ask({ kind: "bogus" })), /Unknown credential presentation kind/);
     await assert.rejects(worker.present(await ask({ asked: { ...venueReal, request: of(6, 3) } })), /another request/);
     const late = await ask(); now += 5 * 60_000;
     await assert.rejects(worker.present(late), /expired/);
