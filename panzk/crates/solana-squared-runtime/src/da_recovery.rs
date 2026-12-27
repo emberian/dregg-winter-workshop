@@ -26,25 +26,23 @@ use crate::{
     wire::{BinReader, BinWriter},
 };
 
-const MAGIC: &[u8; 8] = b"SSQEXIT1";
+const MAGIC: &[u8; 8] = b"SSQASIDE";
+/// Of a network that published each ledger inside whole whenever it settled. Its own build reads it.
+const WHOLE: &[u8; 8] = b"SSQEXIT1";
 const MOST: usize = 64 << 20;
 
 /// The step tape updates account commitments. For the accounts whose *contents*
-/// are needed at freeze, publish their public changes too. The unreferenced
-/// blocks precede the existing directory and Solana image trailers.
+/// are needed at freeze, publish their public changes too, of the ledgers
+/// inside as well: what a batch publishes is as long as what it did, or it
+/// would be too long for a peer to take once a ledger is large, and that is
+/// seen only after the batch is locked. The unreferenced blocks precede the existing directory and Solana image trailers.
 pub(crate) fn beside(pre: &DeskState, post: &DeskState) -> Result<Vec<Root>, String> {
     let mut w = BinWriter::new();
     let changed = post
         .notes
         .as_ref()
         .filter(|s| pre.notes.as_ref().map(|p| p.commitment()) != Some(s.commitment()) || !post.records.pool.is_empty());
-    let children: Below = post
-        .below
-        .iter()
-        .filter(|(k, state)| pre.below.get(*k) != Some(*state))
-        .map(|(k, state)| (*k, state.clone()))
-        .collect();
-    if changed.is_none() && children.is_empty() {
+    if changed.is_none() && post.below == pre.below {
         return Ok(vec![]);
     }
     w.bool(changed.is_some());
@@ -67,7 +65,7 @@ pub(crate) fn beside(pre: &DeskState, post: &DeskState) -> Result<Vec<Root>, Str
             w.fixed(&clear.to_bytes());
         }
     }
-    Kept::write_all(&mut w, &children);
+    Kept::write_changes(&mut w, &post.below, &pre.below);
     let mut b = w.finish();
     let len = b.len() as u64;
     b.resize((b.len() + 16).next_multiple_of(32) - 16, 0);
@@ -88,7 +86,11 @@ fn extra(mut b: &[u8], images: bool) -> Option<&[u8]> {
     if b.last_chunk::<16>()?[..8] == *b"ssq-dir2" {
         b = b.get(..b.len().checked_sub(end(b)?.checked_add(2)?.checked_mul(8)?)?)?;
     }
-    if b.last_chunk::<16>()?[..8] != *MAGIC {
+    let last = &b.last_chunk::<16>()?[..8];
+    if last == WHOLE {
+        return None;
+    }
+    if last != MAGIC {
         return Some(&[]);
     }
     let len = end(b)?;
@@ -125,7 +127,8 @@ pub struct Recovered {
 /// What batch `seq` did to the history of the private notes, by the data that it published, as an answer to somebody who has the history before it. `Some(None)`: nothing. `None`: this is no batch's data.
 pub(crate) fn notes_in(seq: u64, data: &[u8]) -> Option<Option<Told>> {
     let mut one = Recovered::default();
-    one.extend(seq, extra(data, !accounts_of(data)?.is_empty())?)?;
+    // What follows of the ledgers inside is said to whoever has them as they were.
+    one.extend_notes(seq, &mut BinReader::new(extra(data, !accounts_of(data)?.is_empty())?))?;
     let (reserve, pending) = (one.reserve, one.pending);
     Some(one.notes.map(|t| t.with_coded_flow(reserve, &pending)))
 }
@@ -136,6 +139,15 @@ impl Recovered {
             return Some(());
         }
         let mut r = BinReader::new(bytes);
+        self.extend_notes(seq, &mut r)?;
+        self.below = Kept::read_changes(&mut r, &self.below)?;
+        r.is_empty().then_some(())
+    }
+
+    fn extend_notes(&mut self, seq: u64, r: &mut BinReader<'_>) -> Option<()> {
+        if r.is_empty() {
+            return Some(());
+        }
         if r.bool()? {
             let mut next: Told = serde_json::from_slice(r.slice(MOST)?).ok()?;
             if next.seq != seq + 1 {
@@ -156,8 +168,7 @@ impl Recovered {
                 }
             }
         }
-        self.below.extend(Kept::read_all(&mut r)?);
-        r.is_empty().then_some(())
+        Some(())
     }
 
     pub fn shielded(&self, pool: &PoolEnv, inst: Root) -> Result<(History, Shielded), String> {
@@ -315,4 +326,22 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
         Kept::hold(&state.below, &state.ledger, &Code { tree })?;
     }
     Ok(state)
+}
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+impl Recovered {
+    /// What [`reconstruct_escape_from_zoda_stripes`] does with the data of batch `seq`, once it has it.
+    pub(crate) fn take(&mut self, seq: u64, data: &[u8]) -> Result<(), String> {
+        let images = accounts_of(data).ok_or("invalid recovered account images")?;
+        self.ledger.replay(data).map_err(|e| format!("batch {seq} replay: {e:?}"))?;
+        extra(data, !images.is_empty()).and_then(|b| self.extend(seq, b)).ok_or("invalid escape data")?;
+        self.held.extend(images);
+        self.held.retain(|k, h| self.ledger.data_of(&key_of(k)) == Some(h.digest()));
+        Ok(())
+    }
+
+    /// What it asks at the end.
+    pub(crate) fn whole(&self, code: Option<&Code>) -> Result<(), String> {
+        code.map_or(Ok(()), |c| Kept::hold(&self.below, &self.ledger, c))
+    }
 }

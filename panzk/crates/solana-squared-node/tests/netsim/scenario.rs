@@ -25,7 +25,8 @@ use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 use panzk_zkvm::solana_squared::flow_curve::{FLOW_RANK, FlowBatchAggregate, FlowBatchShare, FlowSeatSecret};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solana_squared_node::core::MAY_HAVE_RUN;
+use solana_squared_node::book::DeskState;
+use solana_squared_node::core::{MAY_HAVE_RUN, NodeCore};
 use solana_squared_node::l1::L1VaultSnapshot;
 use solana_squared_node::wal::Wal;
 use solana_squared_node::slots::{Given, encode_opens};
@@ -55,6 +56,31 @@ impl Rng {
     }
     fn one<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len() as u64) as usize]
+    }
+}
+
+// --- What a node saved, it can read ---
+
+/// The states that were read again, by the nodes that had them: the number of the next batch, and what the state was made by.
+#[derive(Default)]
+pub struct ReadAgain(BTreeMap<PeerId, (u64, [u8; 50])>);
+
+impl ReadAgain {
+    /// Every node that starts from a new state could start from it again. A batch settles by its script, and only a node that restarts, or one that takes a state whole, reads a state from its bytes: one
+    /// that every node makes and none reads stops the network at its next restart, and nothing else shows it. How many were read.
+    pub fn look<'a>(&mut self, nodes: impl Iterator<Item = (PeerId, &'a NodeCore)>) -> u64 {
+        let mut read = 0;
+        for (p, n) in nodes {
+            let Some(s) = n.head().filter(|s| self.0.get(&p) != Some(&(s.seq, s.made))) else { continue };
+            let bytes = s.to_bytes();
+            match DeskState::from_bytes(n.env(), &bytes) {
+                Err(e) => panic!("{p:?} cannot read its own state before batch {}: {e}", s.seq),
+                Ok(again) => assert!(again.to_bytes() == bytes, "{p:?} reads another state before batch {} than it has", s.seq),
+            }
+            self.0.insert(p, (s.seq, s.made));
+            read += 1;
+        }
+        read
     }
 }
 

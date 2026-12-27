@@ -202,6 +202,7 @@ pub(super) struct Storm<const TWO_GEAR: bool = false> {
     /// The orders that a locked batch has in a sum that it opens, and how many of the locked blocks were read for them.
     summed: BTreeMap<[u8; 32], u64>,
     read: u64,
+    again: scenario::ReadAgain,
     s: Sim,
     sender: SlotSender,
     paid: Vec<Payment>,
@@ -437,6 +438,8 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
 
     /// Everybody looks at the ledger as a wallet does, at the producer that has the most batches: which notes are theirs, and what is spent and what waits.
     fn looks(&mut self) {
+        let read = self.again.look(self.s.live());
+        *self.told.entry("states read again").or_default() += read;
         if self.s.now % LOOKS == 0 {
             self.looks_now();
         }
@@ -751,7 +754,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
         }
         let v = s.l1.observe_vault().unwrap();
         let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
-        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, flown: 0, most: 0, shut: None, old: vec![], behind: BTreeMap::new() }
+        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, again: Default::default(), sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, flown: 0, most: 0, shut: None, old: vec![], behind: BTreeMap::new() }
     }
 
     fn now(&self) -> u64 {

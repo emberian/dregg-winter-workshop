@@ -28,9 +28,11 @@ The client checks handovers and stake signatures from the pinned committee,
 reconstructs each batch from zero up to the frozen batch count exclusive,
 and replays the step tape against each header. It checks both the final root
 and the number of inbox entries consumed on L1. A note or order also needs
-the account's matching history. The `SSQEXIT1` blocks carry public additions
+the account's matching history. The `SSQASIDE` blocks carry public additions
 to the note history, encrypted records, the anchor window, reserve, pending
-clearings and updated child snapshots. Older publications without those
+clearings and what the batch changed in the ledgers inside. A network that
+published `SSQEXIT1` blocks, with each of those ledgers whole, is recovered
+with its own build. Older publications without those
 records cannot retroactively supply them. A wallet can discover a note from
 its recovery code only if its encrypted payment record was actually published.
 
