@@ -3,11 +3,11 @@
 
 = Foundations of lattice cryptography, Galois rings, and post-quantum protocols <app-lattices-pq>
 
-Subtracting two openings of a commitment can reveal a short vector in the kernel of a public matrix. Subtracting two accounts of the same bank transition also gives a short relation. How much of the first argument carries over to the second? The answer depends on the modulus, the allowed coefficients and the way the public columns are chosen. Those same details determine when a tag can isolate a recipient and when a committee can interpolate its shares.
+Subtracting two openings of a commitment can reveal a short vector in the kernel of a public matrix. Two different tables of account changes that give the same bank accumulator can also yield a short relation. How much of the first argument carries over to the second? The answer depends on the modulus, the allowed coefficients and the way the public columns are chosen. Those same details determine when a tag can isolate a recipient and when a committee can interpolate its shares.
 
 == Cyclotomic rings: NTT splitting versus prime-cyclotomic fields <appC-cyclotomics>
 
-Plain lattice cryptography over unstructured matrices in $ZZ_q^(n times n)$ pays $O(n^2)$ key size and $O(n^2)$ matrix-vector multiplication cost. To shrink keys and speed arithmetic by orders of magnitude, modern lattice schemes replace unstructured matrices with small modules over a *cyclotomic polynomial ring*
+Storing every entry of a public matrix in $ZZ_q^(n times n)$ takes $n^2$ field elements for prime $q$. Direct matrix-vector multiplication takes $O(n^2)$ operations. Many lattice schemes instead use small modules over a *cyclotomic polynomial ring*
 $ R_q = ZZ_q [X] slash (Phi_m (X)), $
 where $Phi_m (X)$ is the $m$-th cyclotomic polynomial (the minimal polynomial of primitive $m$-th roots of unity over $QQ$, of degree $phi(m)$).
 
@@ -18,7 +18,7 @@ The factorization of $Phi_m$ modulo $q$ determines which products and inverses a
    A number-theoretic transform (NTT) computes these evaluations in $O(n log n)$ operations for $n=2^k$. Multiplication in the transformed representation takes $n$ field products. An element with a zero in any slot has no inverse. At $n=256$, the ML-DSA modulus $8380417$ admits this full split. The ML-KEM modulus $3329$ has $3328=13 dot 256$, so the transform stops at 128 quadratic factors.
 2. *Irreducible prime cyclotomics (`Ring71` in `SecGatedRelease`, `DRGBLE1`, `pq_ptlc`, `RLWE-IPFE`):* When $m = 71$ is prime, $Phi_(71)(X) = 1 + X + X^2 + ... + X^(70)$ has degree $70$. Modulo DreggOS's prime $p_(61) = 2^(61) - 2^(54) + 1 = 2,287,828,610,704,211,969$, we have $p_(61) equiv 67 mod 71$, and the multiplicative order of $67$ modulo $71$ is the full $70$ ($67$ is a primitive root mod $71$). By elementary cyclotomic theory, $Phi_(71)(X)$ is therefore *completely irreducible* over $FF_(p_(61))$, making
    $ "Ring"_(71) = ZZ_(p_(61))[X] slash (Phi_(71)(X)) tilde.equiv FF_(p_(61)^(70)) $
-   a *finite field*. Every nonzero element has an inverse. For the roommate argument of Chapter 9, one first needs a nonzero coordinate in the difference of the gadget decompositions of two distinct tags. Exact reconstruction proves this by contradiction. If every coordinate agreed, multiplying by the gadget would recover equal tags. The field property then supplies an inverse for the chosen nonzero coordinate.
+   a *finite field*. Every nonzero element has an inverse. For the roommate argument of Chapter 9, one first needs a nonzero coordinate in the difference of the gadget decompositions of two distinct tags. Exact reconstruction proves this by contradiction. If every coordinate agreed, multiplying by the gadget would recover equal tags. The field property then supplies an inverse for a nonzero ring element. The Lean roommate argument works with integer matrices modulo $q$ and assumes a prime modulus for the scalar inverse.
 
 == Module-LWE, Module-SIS, and the gadget matrix G <appC-mlwe-msis>
 
@@ -27,7 +27,7 @@ These are two distributional problems. The choices of dimensions, modulus, secre
 - *Module-LWE (Learning With Errors).* Sample a uniform public matrix $bold(A) in R_q^(n times k)$, a secret $bold(s)$ and an error $bold(e)$. Form $bold(b) = bold(A) bold(s) + bold(e) mod q$. The decision problem asks whether a sample $(bold(A),bold(b))$ can be distinguished from $(bold(A),bold(u))$ with independent uniform $bold(u)$. The search problem asks for $bold(s)$.
 - *Module-SIS (Short Integer Solution).* Given a wide uniform matrix $bold(A)$, find a nonzero vector of integer polynomials $bold(z)$ with coefficient norm bounded by $beta$ and $bold(A) bold(z) = bold(0) mod q$. The bound matters. If it allows a coordinate equal to $q$, that coordinate and zeros elsewhere give a trivial solution.
 
-An Ajtai hash maps $bold(z)$ to $bold(A) bold(z) mod q$. If two distinct openings with infinity norm at most $B$ agree, subtracting them over the integers gives a nonzero kernel vector of infinity norm at most $2B$. Binding needs hardness at the *difference* bound. Hiding requires its own argument. For instance, a deterministic hash of a single bit can be evaluated at both inputs.
+An Ajtai hash maps $bold(z)$ to $bold(A) bold(z) mod q$. If two distinct integer openings with infinity norm at most $B$ have the same hash, subtracting them over the integers gives a nonzero kernel vector of infinity norm at most $2B$. Binding needs hardness at the *difference* bound. Hiding requires its own argument. For instance, a deterministic hash of a single bit can be evaluated at both inputs.
 
 #example-box("Extracting a short SIS kernel vector from an Ajtai hash collision")[
   Take modulus $q = 97$ and public $1 times 4$ matrix $bold(A) = [7, 19, 34, 41]$. Suppose an adversary finds two distinct short vectors $bold(z)_1 = [0, 0, 1, 2]^top$ and $bold(z)_2 = [0, 1, 0, 0]^top$ hashing to the same Ajtai digest:
@@ -38,7 +38,7 @@ An Ajtai hash maps $bold(z)$ to $bold(A) bold(z) mod q$. If two distinct opening
 
 === A bank transition as a signed sum <appC-bank-difference>
 
-The verifier in #link(<ch-foreign>)[Chapter 20] opens a frozen bank through the sum of all net account changes. Think of a matrix with one column $L(x)$ for every possible live account image $x$, including its address. Each column is a BLAKE3 expansion into 1,024 little-endian 16-bit words. No one stores that matrix. A verifier computes only the columns named by the proposed changes. A zero balance means absence and contributes no column.
+The bank replay in #link(<ch-foreign>)[Chapter 20] opens a frozen bank through the sum of all net account changes. Think of a matrix with one column $L(x)$ for every possible live account image $x$, including its address. Each column is a BLAKE3 expansion into 1,024 little-endian 16-bit words. No one stores that matrix. A verifier computes only the columns named by the proposed changes. A zero balance means absence and contributes no column.
 
 Let $P$ contain the new live images and $N$ the old ones. In a canonical table a key occurs at most once and each row actually changes. Thus an image occurs at most once per side and never on both sides. Its coefficient $d(x) = bold(1)_(x in P) - bold(1)_(x in N)$ is $-1$, $0$ or $1$. For submitted and actual tables giving equal children from the same parent, subtraction gives
 $ c(x) = d_"submitted"(x) - d_"actual"(x), quad sum_x c(x) L(x) equiv 0 mod 2^16. $
@@ -50,17 +50,17 @@ If a submitted postimage is missing from the actual postimages, its coefficient 
   Subtracting the updates gives $2 L(b) - 2 L(a)=65536$. Dividing by two gives a zero relation modulo $32768$ only. A security argument that silently cancels the two at the original modulus would miss this case. The values here illustrate the algebra of one coordinate. A real relation must hold in all 1,024.
 ]
 
-In `panzk/lean/Solana/Difference.lean`, `false_positive` constructs this implication for canonical image lists. The public columns here come from hashing encodings that participants can influence. Binding requires hardness of finding a bounded signed second preimage in that setting. The uniform-matrix assumption above supplies no such estimate. Even under binding, the positive observation concerns a changed live image at freeze. A write followed by its undo can leave the sum unchanged.
+In `panzk/lean/Solana/Difference.lean`, `false_positive` proves this implication for canonical image lists and a given column function. Each budget bounds the live images on each side separately. The public columns here come from hashing encodings that participants can influence. Binding requires hardness of finding a bounded signed second preimage in that setting. The uniform-matrix assumption above supplies no such estimate. Even under binding, the positive observation concerns a changed live image at freeze. A write followed by its undo can leave the sum unchanged.
 
 === The gadget matrix $bold(G)$ and short radix decomposition $bold(G)^(-1)(dot)$
 
-A recurring obstacle in lattice protocols (such as hashing a tree child $bold(y) in R_q^n$ into its parent node) is that $bold(y)$ looks uniformly random modulo $q$—its entries are *huge* (near $q$), not short! Multiplying $bold(y)$ directly by a secret or noise term blows up error norms by a factor of $q$, immediately destroying decryption correctness.
+A tree child $bold(y) in R_q^n$ can have coefficients with representatives of size comparable to $q$. Multiplying directly by those coefficients can take a small error outside the decoding interval. To hash a child into its parent we want a short representation that still determines the child.
 
 The standard fix is the *gadget matrix* $bold(G)$. Pick a small radix base $B >= 2$ and digit count $ell = ceil(log_B q)$, let $bold(g)^top = [1, B, B^2, ..., B^(ell-1)]$, and define the block-diagonal gadget matrix
 $ bold(G) = bold(I)_n times.o bold(g)^top in R_q^(n times n ell). $
-Its deterministic non-linear inverse $bold(G)^(-1) : R_q^n -> R^(n ell)$ expands every coefficient of $bold(u) in R_q^n$ into $ell$ base-$B$ digits (unsigned in $[0, B-1]$, or balanced signed in $[-B/2, B/2 - 1]$), satisfying two properties simultaneously:
+Write $bold(G)^(-1)$ for a chosen decomposition, a right inverse modulo $q$. Expanding each coefficient of $bold(u) in R_q^n$ in $ell$ unsigned base-$B$ digits in $[0,B-1]$ gives two properties
 $ bold(G) dot bold(G)^(-1)(bold(u)) = bold(u) mod q, quad "and" quad norm(bold(G)^(-1)(bold(u)))_infinity <= B. $
-Thus $bold(G)^(-1)(bold(u))$ converts any large uniform ring vector $bold(u)$ into a *short* vector whose inner product with $bold(G)$ reconstructs $bold(u)$ losslessly.
+Thus multiplying the short vector by $bold(G)$ recovers $bold(u)$. For even $B$ we can also use balanced digits in $[-B/2, B/2 - 1]$. Choose a representative that fits the digit range or allow another digit for a carry.
 
 #example-box([4-digit base-16 gadget decomposition over $ZZ_(65536)$])[
   Take dimension $n = 2$, modulus $q = 2^(16) = 65,536$, radix $B = 16$, and $ell = 4$ digits, so $bold(g)^top = [1, 16, 256, 4096]$ and
@@ -69,10 +69,10 @@ Thus $bold(G)^(-1)(bold(u))$ converts any large uniform ring vector $bold(u)$ in
   - *Unsigned base-16 decomposition:* Reading nibbles from least- to most-significant gives
     $ bold(G)^(-1)(bold(u)) = [4, 3, 2, 1, \; 13, 0, 10, 6]^top, $
     with $norm(bold(G)^(-1)(bold(u)))_infinity = 13 << 65,536$. Check: $4 + 3(16) + 2(256) + 1(4096) = 4,660$, and $13 + 0(16) + 10(256) + 6(4096) = 27,149$.
-  - *Balanced signed base-16 decomposition (halving max norm):* Whenever a digit $d >= 8$, subtract `16` and propagate a `+1` carry into the next digit:
+  - *Balanced signed base-16 decomposition (norm at most 8):* Whenever a digit $d >= 8$, subtract `16` and propagate a `+1` carry into the next digit:
     - `13` becomes `-3` with carry `+1` into slot 1 (`0 + 1 = 1`);
     - `10` becomes `-6` with carry `+1` into slot 3 (`6 + 1 = 7`).
-    This gives $bold(G)^(-1)_"bal"(bold(u)) = [4, 3, 2, 1, \; -3, 1, -6, 7]^top$ with every entry in $[-8, 7]$. Check: $-3 + 1(16) - 6(256) + 7(4096) = -3 + 16 - 1,536 + 28,672 = 27,149$!
+    This gives $bold(G)^(-1)_"bal"(bold(u)) = [4, 3, 2, 1, \; -3, 1, -6, 7]^top$ with every entry in $[-8, 7]$. Check: $-3 + 1(16) - 6(256) + 7(4096) = -3 + 16 - 1,536 + 28,672 = 27,149$. The largest absolute digit here is 7.
 ]
 
 == Threshold LWE decryption, smudging, and well-formedness <appC-threshold-lwe>
@@ -83,30 +83,30 @@ A naive implementation has each committee member compute and return its exact pa
 $ bold(U) bold(s)_i = bold(d)_i mod q, $
 and solves for member $i$'s share by Gaussian elimination. The example assumes access to exact answers on a full-rank set of inputs.
 
-Two checks address different parts of the problem in a threshold protocol that answers with partial decryptions. The committees of Chapter 9 do not: `SecGatedRelease` releases one key per condition, and a gate slot releases committed seeds.
+Two checks address different parts of the problem in a threshold protocol that answers with partial decryptions. The committees of Chapter 9 work differently. `SecGatedRelease` makes a condition's decryption key public. A gate slot releases committed seeds to the claimant.
 1. *Noise smudging.* The seat adds fresh noise to a partial decryption of a particular ciphertext. For a uniform integer mask on $[-B,B]$, translating by $d$ changes the distribution by total variation $min(1,abs(d)/(2B+1))$, obtained by counting the nonoverlapping end of the interval. A small one-sample distance can accumulate under repeated observations. A query bound needs a separate analysis of the whole transcript.
 2. *Ciphertext well-formedness.* The size of the error being hidden must itself be bounded. A proof of short ciphertext formation constrains that error before the committee releases shares. For correctness the combined error, including the masks and interpolation factors, must fit inside the decoding interval.
 
-#example-box([Two-query key recovery against noise-free threshold LWE over $ZZ_(97)$])[
-  Suppose a threshold seat holds a secret 2-element share $bold(s) = [13, 29]^top mod 97$ and answers decryption queries $d = bold(u)^top bold(s) mod 97$ without smudging noise. An attacker sends two Sybil queries $bold(u)_1 = [1, 2]^top$ and $bold(u)_2 = [3, 5]^top$:
-  - Query 1 returns $d_1 = 1(13) + 2(29) = 71 mod 97$.
-  - Query 2 returns $d_2 = 3(13) + 5(29) = 184 equiv 87 mod 97$.
-  Forming the $2 times 2$ matrix $bold(U) = mat(1, 2; 3, 5)$ with determinant $1(5) - 2(3) = -1 equiv 96 mod 97$ (inverse `96`), the attacker inverts $bold(U)$ directly:
-  $ s_0 = (-1)(5 dot 71 - 2 dot 87) = -181 equiv 13, quad s_1 = (-1)(-3 dot 71 + 1 dot 87) = 126 equiv 29 mod 97, $
-  recovering the seat's complete secret key in two queries! Adding fresh per-query smudging noise $e_"smudge"$ destroys exact linear inversion while staying small enough relative to $p_(61) approx 2^(61)$ for clean decoding. It does not by itself hide the secret: reconstruction multiplies the noise by an integer Lagrange weight $lambda_i$, and the secret-dependent term survives modulo that weight however wide the noise is. An earlier scheme here was withdrawn for this reason.
+#example-box([Checking exact partial products over $ZZ_(97)$])[
+  Take the example share $bold(s)_i = [13, 29]^top mod 97$ and two public vectors $bold(u)_1 = [1, 2]^top$ and $bold(u)_2 = [3, 5]^top$. With no noise, the two products are
+  - $d_1 = 1(13) + 2(29) = 71 mod 97$.
+  - $d_2 = 3(13) + 5(29) = 184 equiv 87 mod 97$.
+  The matrix $bold(U) = mat(1, 2; 3, 5)$ has determinant $1(5) - 2(3) = -1 equiv 96 mod 97$, a unit. The two products therefore determine the share held by this seat.
+
+  With smudging, the decoding check must cover the weighted sum of the errors. A large ciphertext modulus alone gives no such guarantee. Privacy also depends on where the noise enters the reconstruction. The workshop withdrew its earlier partial-decryption scheme `DRGWIBE1` for this reason (`1d91db532c`).
 ]
 
 == Laconic encryption, Registration-Based Encryption, and ternary Cuckoo trees <appC-rbe-ble>
 
 In ordinary public-key encryption, the sender needs an authenticated copy of the recipient's public key. Identity-based encryption lets a sender address a name directly, with a trusted authority issuing the corresponding secret key. In *registration-based encryption* (`[GHMR18]`, `[FKdP23]`), recipients generate their own keys and register the public halves in a directory. A sender with public parameters, an authenticated directory root and a target identity can prepare a ciphertext offline.
 
-Consider a single level with three children in @fig-appC-rbe. A gadget decomposition lets the directory hash them linearly using public matrices $bold(A)_0, bold(A)_1, bold(A)_2$.
+Consider an exact, single-level example with three children in @fig-appC-rbe. A gadget decomposition lets the directory hash them linearly using public matrices $bold(A)_0, bold(A)_1, bold(A)_2$.
 $ bold(y)_"parent" = bold(A)_0 bold(G)^(-1)(bold(y)_0) + bold(A)_1 bold(G)^(-1)(bold(y)_1) + bold(A)_2 bold(G)^(-1)(bold(y)_2) mod q. $
 To route a message to child slot $j^* in {0, 1, 2}$ using $bold(y)_"parent"$, the sender draws fresh LWE secrets $bold(r)_0, bold(r)_1$ and emits three ciphertext blocks:
 $ bold(c)_j = bold(r)_0^top bold(A)_j + bold(e)_j + cases(bold(r)_1^top bold(G) &"if" j = j^*, bold(0) &"if" j != j^*) mod q, quad d = bold(r)_0^top bold(y)_"parent" - "Encode"(mu) + e_d mod q. $
 Watch the algebra cancel when the recipient holding the sibling opening $(bold(y)_0, bold(y)_1, bold(y)_2)$ computes $sum_(j=0)^2 bold(c)_j bold(G)^(-1)(bold(y)_j) - d$:
 $ sum_(j=0)^2 bold(r)_0^top bold(A)_j bold(G)^(-1)(bold(y)_j) - bold(r)_0^top bold(y)_"parent" + bold(r)_1^top bold(G) bold(G)^(-1)(bold(y)_(j^*)) + "Encode"(mu) + "noise" = bold(r)_1^top bold(y)_(j^*) + "Encode"(mu) + "noise"! $
-The unknown $bold(r)_0^top bold(y)_"parent"$ term vanishes identically, leaving a fresh LWE encryption addressed to child $bold(y)_(j^*)$! Repeating this peeling step down $D$ tree levels reaches Alice's leaf key $bold(y)_"leaf" = bold(b) s_"alice" + e_"pk"$, which Alice peels in one final step using $s_"alice"$.
+The root term cancels. The child term, the encoded message and the accumulated noise remain. In this toy the leaf is $bold(y)_"leaf" = bold(b) s_"alice" + bold(e)_"pk"$. Alice needs a final ciphertext component for $bold(b)$ as well as her secret to remove the last mask.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -164,12 +164,12 @@ The unknown $bold(r)_0^top bold(y)_"parent"$ term vanishes identically, leaving 
   3. *Alice decrypts:*
      - *Peel root:* $(15 dot 2 + 56 dot 4) + (37 dot 1 + 28 dot 3) + (26 dot 8 + 65 dot 2) - 77 = 254 + 121 + 338 - 77 = 636 equiv 54 mod 97$. Notice $r_1 y_1 + 48 mu = 93 + 48 = 141 equiv 44$, so `54` equals $r_1 y_1 + 48 mu$ plus just `10` units of noise!
      - *Peel leaf:* $54 - c_"leaf" s_"alice" = 54 - 44 dot 2 = -34 equiv 63 mod 97$. Because `63` sits within distance $15 < 24$ of `48` (and far from `0`), Alice rounds cleanly to $mu = 1$!
-  The arithmetic demonstrates correctness. At this toy modulus one could enumerate small secrets. The example also omits the identity tag needed when several candidate paths can lead to other users' keys.
+  This checks one message and one path. `DRGBLE1` uses the opposite sign for the selected gadget term and subtracts the internal products from the carrier. At each level the next mask cancels against the following product, up to noise and the internal gadget's rounding remainder. The leaf binds the identity tag as well as the key.
 ]
 
 The binding extractor `cuckoo_tree_binding_extracts_short_msis` in `CuckooModuleBleRbe.lean` takes two valid openings of the same root at the same path with distinct payloads modulo $q$. It returns an internal or leaf collision. At an internal level its equation is
 $ sum_(j=0)^2 A_j z_j - z_"rem" equiv 0 mod q. $
-The digit differences have norm at most twice the gadget bound. The residual has its own doubled remainder bound, and at least one digit difference is nonzero. An exact gadget forces $z_"rem"=0$. An approximate gadget needs the extra identity block in the kernel equation.
+The digit differences have norm at most twice the gadget bound. The residual has its own doubled remainder bound, and at least one digit difference is nonzero. An exact internal gadget forces $z_"rem"=0$. With an approximate internal gadget the kernel equation retains the extra identity block, even in the leaf case.
 
 === Choosing the branching factor
 
@@ -179,29 +179,29 @@ Differentiating $f(k)=k/ln k$ gives a minimum at $e approx 2.718$. Of the two ne
 
 == Adaptor signatures and signed extraction <appC-adaptors-ptlc>
 
-An adaptor signature lets a router prepare a signature tied to a public statement $Y=A y$. A holder of a short witness $y$ can complete the pre-signature. Given a matching pre-signature and completed signature with the same commitment, subtracting the response vectors gives $y_"ext"=z-tilde(z)$ satisfying the same public relation. Chapter 10 follows the resulting payment across two chains.
+An adaptor signature lets a router prepare a signature tied to a public statement $Y=A y$. A holder of a short witness $y$ can complete the pre-signature. Given a verified pre-signature and a verified signature on the same message under the same key with a common commitment, subtracting the response vectors gives $y_"ext"=z-tilde(z)$ satisfying the same public relation. Chapter 10 follows a proposed payment through a path of local escrows.
 
 There are two norm calculations. To adapt without overflow, reserve a margin $B$ so that $gamma_"pre"+B <= gamma_"sig"$. For extraction, an arbitrary pair of accepted responses can differ by as much as $gamma_"sig"+gamma_"pre"$. Comparing that difference to the intended short witness adds another $B$.
 
-The theorem `ptlc_atomic_extract_or_msis` in `PqPtlcUnboundedHops.lean` uses the verified incoming and outgoing pre-signatures, matching completed signature and hop witness. Either extraction recovers the linked witness and permits adaptation upstream, or the difference $y_"ext"-y$ is a nonzero kernel vector bounded by $gamma_"sig"+gamma_"pre"+B$. The per-hop construction combines sign bits by XOR and samples new magnitudes. This keeps the witness radius independent of path length. Expiry and refund ordering remain separate protocol obligations.
+The theorem `ptlc_atomic_extract_or_msis` in `PqPtlcUnboundedHops.lean` assumes the verified incoming and outgoing pre-signatures, a matching verified downstream signature, both link equations, the sign and coordinate bounds and the adaptation margin for $q >= 4$. Either extraction recovers the linked witness and permits adaptation upstream, or the difference $y_"ext"-y$ is a nonzero kernel vector bounded by $gamma_"sig"+gamma_"pre"+B$. The per-hop construction combines sign bits by XOR and samples new magnitudes. This keeps the witness radius independent of path length. Expiry and refund ordering remain separate protocol obligations.
 
 == Galois rings $"GR"(2^(128), 5)$, Hensel lifting, and post-quantum standards <appC-galois-rings>
 
-Standard Shamir secret sharing over a prime field $FF_p$ evaluates a degree-$(t-1)$ polynomial $P(X)$ at distinct points $x_1, ..., x_t$ and recovers $P(0)$ by Lagrange interpolation:
+Standard Shamir secret sharing over a prime field $FF_p$ evaluates a polynomial $P(X)$ of degree at most $t-1$ at distinct nonzero points $x_1, ..., x_t$ and recovers $P(0)$ by Lagrange interpolation.
 $ P(0) = sum_(i=1)^t P(x_i) product_(j != i) (-x_j) / (x_i - x_j). $
-Look closely at the denominator: Lagrange interpolation requires every pairwise difference $(x_i - x_j)$ to have a multiplicative inverse! Over the ring of 128-bit amounts in Chapter 23, every even difference is a nonunit. To keep each single share private we also need the evaluation points themselves to be units.
+The denominator matters. This interpolation formula requires a multiplicative inverse for every pairwise difference $(x_i - x_j)$. Over the coefficient ring modulo $2^(128)$ studied in Chapter 23, every even difference is a nonunit. For a threshold greater than one and uniform random nonconstant coefficients, single-share privacy for arbitrary secrets also requires the points themselves to be units.
 
 #example-box([Why Shamir fails mod $2^(128)$ and how $"GR"(2^(128), 5)$ + Hensel lifting fixes it])[
   *1. Failure in $ZZ_(2^(128))$:* Suppose two parties hold shares at $x_1 = 1$ and $x_2 = 3$. Lagrange interpolation needs $(x_2 - x_1)^(-1) = 2^(-1) mod 2^(128)$. No such inverse exists: for any integer $u$, $2 u$ is even and can never be $equiv 1 mod 2^(128)$ (equivalently, $2$ is a zero-divisor since $2 dot 2^(127) equiv 0 mod 2^(128)$). Even choosing ${1, 2, 3}$ forces at least two points to share the same parity by the pigeonhole principle, so ordinary interpolation for arbitrary subsets already faces an obstruction with three parties. Requiring distinct nonzero residues for privacy leaves just one usable point.
 
-  *2. Fix via the Galois ring $"GR"(2^(128), 5) = ZZ_(2^(128))[Y] slash (Y^5 + Y^2 + 1)$:* Because $Y^5 + Y^2 + 1$ is irreducible over $FF_2$, reducing any element of $"GR"(2^(128), 5)$ modulo `2` maps it into the 32-element finite field $FF_(2^5)$. Pick the `31` nonzero polynomials with binary coefficients ${0, 1}$ (representing $1, Y, 1+Y, ..., 1+Y+Y^2+Y^3+Y^4$). Any two distinct points $x_i != x_j$ have a *nonzero* difference modulo `2`—making $(x_i - x_j)$ invertible in $FF_(2^5)$, and therefore invertible in $"GR"(2^(128), 5)$!
+  *2. Fix via the Galois ring $"GR"(2^(128), 5) = ZZ_(2^(128))[Y] slash (Y^5 + Y^2 + 1)$:* Because $Y^5 + Y^2 + 1$ is irreducible over $FF_2$, reducing any element of $"GR"(2^(128), 5)$ modulo `2` maps it into the 32-element finite field $FF_(2^5)$. For the example take the `31` nonzero polynomials of degree below five with binary coefficients ${0, 1}$ (representing $1, Y, 1+Y, ..., 1+Y+Y^2+Y^3+Y^4$). Any two distinct points $x_i != x_j$ have a *nonzero* difference modulo `2`—making $(x_i - x_j)$ invertible in $FF_(2^5)$, and therefore invertible in $"GR"(2^(128), 5)$!
 
   *3. 7-step quadratic Hensel lifting:* Once we find the tiny 5-bit inverse $u_0$ satisfying $a u_0 equiv 1 mod 2$, each Newton step $u_(k+1) = u_k (2 - a u_k) mod 2^(2^(k+1))$ *doubles* the number of exact binary bits (`1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64 -> 128` bits in just 7 steps, @fig-appC-hensel)! For $a = 1 + Y + Y^2$ (coefficient vector `[1, 1, 1, 0, 0]`):
   - Mod `2`: $u_0 = Y^2 + Y^3$ (`[0, 0, 1, 1, 0]`), since $a u_0 = Y^2 + Y^3 + Y^3 + Y^4 + Y^4 + Y^5 equiv Y^2 + (Y^2 + 1) equiv 1 mod 2$.
   - Step 1 (mod `4`): $u_1 = [2, 0, 3, 3, 2]$ ($a u_1 equiv 1 mod 4$).
   - Step 2 (mod `16`): $u_2 = [6, 4, 11, 11, 10]$ ($a u_2 equiv 1 mod 16$).
   - Step 3 (mod `256`): $u_3 = [86, 84, 171, 171, 170]$ ($a u_3 equiv 1 mod 256$).
-  Four more steps reach the exact 128-bit inverse in $"GR"(2^(128), 5)$, giving exact Shamir reconstruction for up to 31 custodians!
+  Four more steps reach the exact inverse in $"GR"(2^(128), 5)$. The sharing code uses the Teichmüller lifts of the 31 nonzero residues. With distinct residues and consistent shares, any threshold-sized subset suffices for reconstruction.
 ]
 
 #figure(
@@ -225,7 +225,7 @@ Look closely at the denominator: Lagrange interpolation requires every pairwise 
       Mod-2 inverse in $FF_(2^5)$ lifts quadratically to full 128-bit precision in 7 Newton steps
     ])
   }),
-  caption: [Quadratic precision doubling of Hensel-Newton lifting in $"GR"(2^(128), 5)$. Starting from a 1-bit inverse in $FF_(2^5)$, seven steps reach an exact 128-bit inverse for all 31 pairwise-invertible Shamir points.],
+  caption: [Quadratic precision doubling of Hensel-Newton lifting in $"GR"(2^(128), 5)$. Starting from an inverse modulo 2 in $FF_(2^5)$, seven steps invert each of the 31 Shamir points and each difference of distinct points modulo $2^(128)$.],
 ) <fig-appC-hensel>
 
 === Matching the primitive to the claim
@@ -234,7 +234,7 @@ Look closely at the denominator: Lagrange interpolation requires every pairwise 
   (108pt, 130pt, 1fr),
   [*Construction*], [*Arithmetic*], [*Question for the reader*],
   [ML-KEM and ML-DSA], [Power-of-two cyclotomic rings], [How far does the NTT split for the chosen modulus? See Chapters 2 and 11.],
-  [`SecGatedRelease`], [Shamir shares over $FF_(p_(61))$], [Does an accepted condition key decrypt every honest ciphertext? See Chapter 9.],
+  [`SecGatedRelease`], [For an exact threshold, Shamir over $FF_(p_(61))$], [Does an accepted condition key decrypt every honest ciphertext? See Chapter 9.],
   [`DRGBLE1`], [Ternary gadget tree], [Which digit and remainder bounds does an extracted collision satisfy? See Chapter 9.],
   [Lattice PTLC], [Signed response differences], [How much room does a pre-signature leave for the next witness? See Chapter 10.],
   [Galois-ring sharing], [31 nonzero residue classes], [Is every interpolation denominator a unit? See Chapter 23.],
