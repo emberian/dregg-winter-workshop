@@ -97,3 +97,10 @@ on burst-5 reported three errors across two unedited callers. A warm `FlowLadder
 query returned 59 references in 0.15 seconds on that server and a rename preview
 touched 20 files across crates in 0.96 seconds. Cold reference indexing can take
 longer than the request budget.
+
+During the next pool update, burst-2 answered a references query on `32c6dc04e`
+in 0.18 seconds while `82c9bdf59` loaded. The journal recorded the replacement
+ready after 160 seconds. The old snapshot was removed three seconds later, only
+the new analyzer and its two proc-macro helpers remained, and the slice recorded
+zero OOM kills. On an abnormal shutdown the supervisor fails the service so
+systemd drains its control group before restarting and reclaiming old snapshots.

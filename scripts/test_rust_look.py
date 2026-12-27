@@ -6,10 +6,11 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import change
 import rust_look as look
+import rust_look_pool as pool
 
 
 class Fake:
@@ -111,6 +112,16 @@ class QuickLook(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], ['lb', 'look', '--candidate', 'rev'])
         with patch.object(change.subprocess, 'run', side_effect=FileNotFoundError):
             self.assertFalse(change.quick_look('rev', {'lib.rs'}, self.root))
+
+    def test_stalled_shutdown_leaves_snapshot_for_service_restart(self):
+        ra = pool.Analyzer(self.root)
+        ra.process = Mock()
+        ra.process.wait.side_effect = subprocess.TimeoutExpired('rust-analyzer', 5)
+        with patch.object(ra, 'call'), patch.object(ra, 'notify'), patch.object(pool, 'remove') as remove:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                ra.close()
+            remove.assert_not_called()
+            ra.process.terminate.assert_not_called()
 
     def test_candidate_does_not_read_working_copy(self):
         rev = '0' * 40

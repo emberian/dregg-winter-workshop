@@ -175,20 +175,16 @@ class Analyzer:
 
     def close(self):
         if self.process:
-            if self.process.poll() is None:
-                try:
-                    self.deadline = time.monotonic() + 3
-                    self.call('shutdown', None)
-                    self.notify('exit', None)
-                except (BrokenPipeError, ValueError, TimeoutError):
-                    pass
-                self.process.stdin.close()
-                try:
-                    self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # This is the still-unreaped foreground child, never a PID search.
-                    self.process.terminate()
-                    self.process.wait(timeout=5)
+            # A timeout, broken stream or abnormal exit leaves descendant
+            # lifetimes unknown. Let the exception reach systemd. It drains
+            # the entire service cgroup before a new instance removes the
+            # snapshots. Never terminate just the analyzer in that case.
+            self.deadline = time.monotonic() + 3
+            self.call('shutdown', None)
+            self.notify('exit', None)
+            self.process.stdin.close()
+            if self.process.wait(timeout=5) != 0:
+                raise RuntimeError('unclean rust-analyzer shutdown')
         remove(self.root)
 
 
@@ -226,8 +222,7 @@ def serve():
     listener.settimeout(2)
     while True:
         if active and active.process.poll() is not None:
-            active.close()
-            active = None
+            raise RuntimeError('rust-analyzer exited unexpectedly')
         if pending and pending.ready:
             old, active, pending = active, pending, None
             if old:
