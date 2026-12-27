@@ -834,13 +834,29 @@ def cargo_selection(args):
             for token in (flag, c.split("@")[0])]
 
 
+def generator_env():
+    """The caller's environment without what it asks of its own build.
+
+    Generators run on this machine under the pinned compiler. A wasm build's
+    flags, target or panic strategy would stop them or give them other keys.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET"}
+           and not re.fullmatch(r"CARGO_PROFILE_\w+_PANIC|CARGO_TARGET_\w+_RUSTFLAGS", k)}
+    # A private directory under target/ holds none of the generators built here.
+    own = env.get("CARGO_TARGET_DIR")
+    if own and (ROOT / "target") in Path(own).resolve().parents:
+        env["CARGO_TARGET_DIR"] = str(ROOT / "target")
+    return env
+
+
 def guard(args, argv):
     try:
         selection_ = cargo_selection(args)
         if selection_ is not None:
             cmd = ["bash", str(SCRIPTS / "emit-all"), "--workspace", *selection_]
             limit = os.getenv("EMIT_LIMIT", "120")
-            rc = subprocess.call(["timeout", "-k", "5", limit, *cmd], cwd=ROOT, stdout=sys.stderr)
+            rc = subprocess.call(["timeout", "-k", "5", limit, *cmd], cwd=ROOT, env=generator_env(), stdout=sys.stderr)
             if rc:
                 raise RuntimeError(f"generation exceeded {limit}s" if rc in (124, 137) else f"generation failed (exit {rc})")
     except (OSError, ValueError, IndexError, RuntimeError) as e:

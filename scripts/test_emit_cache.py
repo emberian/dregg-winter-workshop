@@ -416,6 +416,18 @@ printf %s "$PWD" > "$CARGO_TARGET_DIR/deploy/private_runtime_sbf.so"
         self.assertEqual((self.root / "sbf").read_text(), "rustc")
         self.assertEqual((self.root / "host").read_text(), "/desk/host/rustc")
 
+    def test_generators_do_not_take_the_flags_of_the_caller(self):
+        names = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_PROFILE_RELEASE_PANIC", "CARGO_TARGET_DIR")
+        show = 'printf "%s|" ' + " ".join(f'"${name}"' for name in names)
+        self.write("scripts/artifacts.tsv", f"sample/flags\tcmd\t.\t{show} >\t@OUT@/reader/read\treader/read\t1\t-\n")
+        own = str(self.root / "target/wasm")
+        self.env.update(RUSTFLAGS="-Zlocation-detail=none", CARGO_ENCODED_RUSTFLAGS="-Zlocation-detail=none",
+                        CARGO_BUILD_TARGET="wasm32-unknown-unknown", CARGO_PROFILE_RELEASE_PANIC="immediate-abort", CARGO_TARGET_DIR=own)
+        direct = ["cargo", "test", "-p", "reader"]
+        seen = self.call("--guard-cargo", json.dumps(direct), "--", "bash", "-c", show)
+        self.assertEqual((self.root / "reader/read").read_text(), f"||||{self.root.resolve() / 'target'}|")
+        self.assertIn("|".join(self.env[name] for name in names) + "|", seen)
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:
