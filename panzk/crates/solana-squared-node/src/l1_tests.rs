@@ -75,7 +75,11 @@ pub(crate) fn settle_first(
 /// A network without a genesis pool and markets, so that its vault begins without deposits.
 pub(crate) fn net() -> Net {
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    // These tests feed ordinary step tapes to the prover, without venue legs.
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1, max_rounds: 1, ticket_bits: 1, slot_len: 1, pool: false,
+        execution: L1ExecutionKind::in_room("open"), ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
     let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     Net { _dir: dir, keys: made.keys_dir, manifest: made.manifest, committee }
 }
@@ -200,11 +204,55 @@ fn refused<'a>(r: Result<u64, String>, why: impl Into<Why<'a>>) {
     assert!(why.is(&e), "{e}, and not {} (Lean's check {:?})", why.says, why.lean);
 }
 
-/// The committee's vault over HTTP, by the calls a real cluster has: opened and bonded, two deposits, a batch, its exits claimed, an
+/// Take the pending SOL deposits and pay the requested exits from A. The
+/// returned action lets the HTTP test vary the header and quorum independently
+/// while keeping the proof of this ledger transition fixed.
+fn prove_payments<L: L1Adapter>(
+    n: &Net, l: &L, ledger: &mut Ledger, owner: &Keys, exits: &[Exit],
+) -> (Header, impl Fn(&Header, Certificate) -> L1Action + use<L>) {
+    use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
+    let mut b = Batch::new(n.manifest.step_chain().unwrap().instance(), ledger);
+    let s = l.observe_vault().unwrap();
+    for d in &s.pending_deposits {
+        let entry = d.to_entry().unwrap().of;
+        b.deposit_back(step::narrow(&entry.to).unwrap(), entry.amount, root_of(&entry.back)).unwrap();
+    }
+    if !exits.is_empty() {
+        let key = root_of(&A);
+        let salt = [s.seq, 7, 0, 0];
+        let commitment = [1, 0, 0, 0];
+        let moves = Moves::lamports(-exits.iter().map(|e| e.amount as i64).sum::<i64>());
+        let exits = exits.iter().map(|e| e.crossing()).collect::<Vec<_>>();
+        let tx = tx_of(&salt, &exits, [key].into_iter());
+        let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
+        let signature = owner.sign(nonce, &b.leg_digest(&tx, &key, &commitment, &moves).unwrap()).unwrap();
+        let leg = StepLeg { key, commitment, moves, auth: Auth::Signed(signature) };
+        b.transaction(&Transaction { salt, legs: vec![leg], exits, ..Transaction::default() }).unwrap();
+    } else if s.pending_deposits.is_empty() {
+        b.tick();
+    }
+    *ledger = b.ledger().clone();
+    let h = next(l, n.manifest.vault_address().unwrap(), ledger.commitment(), exits);
+    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { panic!("a proof vault") };
+    let tape = b.proving_tape();
+    let job = ProverJob::L1TransparentSpan {
+        job_id: 0, first_seq: h.seq, last_seq: h.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&tape)),
+    };
+    let output = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
+    let ProverOutput::L1TransparentSpan { proof_words, .. } = output else { unreachable!() };
+    let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
+    (h, move |header, cert| L1Action::SettleTrustlessProof {
+        header: *header, cert: cert.into(), between: vec![],
+        vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words: proof_words.clone(),
+        deposits: tape.deposits.clone(), exits: tape.exits.clone(), shown: None, keep: true,
+    })
+}
+
+/// A proof vault over HTTP, by the calls a real cluster has: opened and bonded, two deposits, a batch, its exits claimed, an
 /// operator that promised twice slashed, and the next committee.
 #[test]
-fn a_committee_vault_over_http() {
-    let n = net();
+fn a_proof_vault_over_http() {
+    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
     let local = n.open();
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
@@ -217,7 +265,7 @@ fn a_committee_vault_over_http() {
     assert_eq!((s.staked, s.bonded, s.dregg_supply, s.finder_dregg), (bond, bond, n.supply(), 0));
     assert_eq!(s.roster.to_handoff().unwrap(), n.manifest.handoff().unwrap());
     assert_eq!(s.state, n.manifest.genesis_ledger().unwrap().commitment());
-    assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, n.manifest.wind_slots, [0; 32]));
+    assert_eq!((s.vault_lamports, s.wind_slots, s.execution), (s.rent_exempt_minimum, n.manifest.wind_slots, execution_name(&n.manifest).unwrap()));
 
     assert!(l.deposit(5_000_000, &solana_key(&A), None).unwrap() > 0, "the server says what a transaction took");
     l.deposit(3_000_000, &solana_key(&B), Some([7; 32])).unwrap();
@@ -228,7 +276,7 @@ fn a_committee_vault_over_http() {
 
     // Three exits: one of less than an account's rent, to an account that is not there; and one for whoever settles the batch.
     let exits = [Exit::pay([0xE0; 32], 100), Exit::pay([0xE1; 32], 2_000_000), Exit::pay(vault::SETTLER, 1_000_000)];
-    let h = next(&l, vault, [9; 50], &exits);
+    let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], &exits);
     refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1]))), "a quorum of 3");
     let early = Header { tip: dsig_solana_wire::samasika::Tip::GENESIS.block(h.tip.slot + 1).unwrap(), ..h };
     refused(l.execute_action(&settle(&early, n.certify(&early, &[0, 1, 2]))), "has not begun");
@@ -240,7 +288,7 @@ fn a_committee_vault_over_http() {
     cert.signatures[1].1[0] ^= 1;
     l.execute_action(&settle(&h, cert)).unwrap();
     let s = l.observe_vault().unwrap();
-    assert_eq!((s.seq, s.inbox, s.state.clone(), s.pending_deposits.len()), (1, 2, vec![9; 50], 0));
+    assert_eq!((s.seq, s.inbox, s.state.clone(), s.pending_deposits.len()), (1, 2, h.post_state.to_vec(), 0));
     assert_eq!((s.trail, s.settled.last()), (h.leaves(&HostKeccak256), Some(&h.digest(&HostKeccak256))));
 
     let claim = |index| L1Action::ClaimExit { first: h.seq, exits: exits.to_vec(), index };
@@ -324,8 +372,9 @@ fn a_committee_vault_over_http() {
         Act::HandedOver { epoch: 1, members, quorum: heir.quorum, fault_bound: heir.fault_bound }];
     assert_eq!(flows[..first.len()], first.iter().collect::<Vec<_>>());
     let Some(News::Settlement(s, rows)) = all.iter().find(|n| matches!(n, News::Settlement(s, _) if s.seq == 0)) else { panic!("no settlement") };
-    assert_eq!((s.by, s.work.as_ref(), s.transactions, rows.len(), &s.header_hex), (By::Word, None, 1, 1, &hex::encode(h.to_bytes())));
-    assert!(s.units > 0 && rows[0].part == Part::Settle);
+    assert_eq!((s.by, s.transactions, &s.header_hex), (By::Proof, rows.len() as u64, &hex::encode(h.to_bytes())));
+    assert!(s.work.is_some() && s.proof_bytes > 0 && s.units > 0);
+    assert!(rows.iter().any(|row| row.part == Part::Settle));
     for at in [0, all.len() / 2, all.len()] {
         assert_eq!(acts(&read(&all[..at])), acts(&all[at..]), "read on from {at}");
     }
@@ -335,14 +384,14 @@ fn a_committee_vault_over_http() {
 /// paid beside them, for a fee and no more: two exits to one address too, of which only the larger opens it. What waited is paid when there is something at its address.
 #[test]
 fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
-    let n = net();
+    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
     let local = n.open();
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
     l.deposit(9_000_000, &solana_key(&A), None).unwrap();
     let (least, payer) = (l.rpc.rent_exempt_minimum(0).unwrap(), l.payer().unwrap().pubkey().to_bytes());
-    let settled = |exits: &[Exit]| {
-        let h = next(&l, l.vault_address, [9; 50], exits);
+    let mut settled = |exits: &[Exit]| {
+        let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], exits);
         l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
         h
     };
@@ -377,13 +426,13 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
 /// somebody else has it paid back.
 #[test]
 fn an_operator_that_is_away_keeps_its_stake() {
-    let n = net();
+    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
     let l = n.open();
     let (bond, me) = (n.manifest.min_bond, n.manifest.operator_pubkey().unwrap());
-    let h = next(&l, l.vault_address, [9; 50], &[]);
+    let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], &[]);
     l.warp_slots(10 * n.manifest.lease_slots).unwrap();
     let key = Keypair::new_from_array([0x77; 32]);
-    l.airdrop(&key.pubkey().to_bytes(), 1_000_000_000).unwrap();
+    l.airdrop(&key.pubkey().to_bytes(), l.needs_to_settle(&n.manifest.execution).unwrap()).unwrap();
     let other = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
     other.execute_action(&settle(&h, n.certify(&h, &[1, 2, 3]))).unwrap();
     let s = l.observe_vault().unwrap();
@@ -1245,7 +1294,7 @@ impl Net {
 /// vault after it. A record that is missing while the vault stands still is an error, and a queue that never stands still ends in one.
 #[test]
 fn a_vault_is_observed_in_one_state_while_batches_settle() {
-    let n = net();
+    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
     let l = n.open();
     let real = |keys: &[Pubkey]| l.rpc.accounts(keys).unwrap();
     l.deposit(5_000_000, &solana_key(&A), None).unwrap();
@@ -1275,9 +1324,9 @@ fn a_vault_is_observed_in_one_state_while_batches_settle() {
     assert_eq!((s.unwrap(), asked), (l.observe_vault().unwrap(), 4));
 
     // A batch settles, and another entry comes in after it.
+    let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], &[]);
     let (s, asked) = n.observed(&l, |i, keys| {
         if i == 1 {
-            let h = next(&l, l.vault_address, [9; 50], &[]);
             l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
             assert!(real(&[first, second]).iter().all(|r| r.as_ref().is_none_or(|r| r.lamports == 0)), "their records are closed");
             l.deposit(2_000_000, &solana_key(&B), None).unwrap();
@@ -1940,6 +1989,8 @@ impl Counting {
             max_seqs: 1,
             max_rounds: 1,
             ticket_bits: 1,
+            // Guest program accounts still require the legacy vault.
+            execution: L1ExecutionKind::CommitteeFastPath,
             programs: vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }],
             program_id: Some([97; 32]),
             pool: false,
@@ -2154,17 +2205,15 @@ fn a_deposit_that_no_batch_can_take_in_is_refused() {
     c.l.deposit(1_000_000, &to, None).unwrap();
 }
 
-/// A node whose vault was opened for another ledger, or for proofs under another key, takes nothing from L1, and without that it signs no header.
-/// Many producers open their vault on the program that `keygen` names for their network, however it settles. One settled by proof was opened with what Lean's program reads of a roster, and that
-/// program cannot open it for want of other instructions, so none could.
+/// The same producers can bootstrap either proof vault with their roster.
 #[test]
-fn many_producers_open_their_vault_however_it_settles() {
-    for execution in [L1ExecutionKind::CommitteeFastPath, L1ExecutionKind::in_room("open")] {
+fn many_producers_open_both_proof_vaults() {
+    for custody in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let options = KeygenOptions {
             producers: vec![30, 25, 25, 20], committee_size: 4, fault_bound: 1, slot_orders: true, seats: 5, relays: Some(0), max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false,
-            custody: matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
-            execution,
+            custody,
+            execution: L1ExecutionKind::in_room("open"),
             ..KeygenOptions::new(dir.path().join("net"))
         };
         let mut made = generate_cluster_configs(&options).unwrap();
@@ -2201,17 +2250,19 @@ fn many_producers_open_their_vault_however_it_settles() {
     }
 }
 
+/// A node that observed a different verification key must refuse it before signing.
 #[test]
 fn a_vault_of_another_ledger_is_not_the_networks() {
     use crate::config::RoleConfig;
     use crate::core::{NodeCore, NodeIn};
     let n = net();
     let seen = n.open().observe_vault().unwrap();
+    let expected = hex::encode(seen.execution);
     let config = RoleConfig::load(n.keys.with_file_name("committee-0.toml")).unwrap();
     let mut node = NodeCore::open(&config, &n.manifest).unwrap();
     let other = L1VaultSnapshot { execution: [7; 32], ..seen.clone() };
     let e = node.handle(NodeIn::L1Observed(other)).unwrap_err();
-    assert!(e.contains("another ledger's") && e.contains(&"07".repeat(32)) && e.contains(&"00".repeat(32)), "{e}");
+    assert!(e.contains("another ledger's") && e.contains(&"07".repeat(32)) && e.contains(&expected), "{e}");
     assert!(node.status()["vault"].is_null());
     node.handle(NodeIn::L1Observed(seen)).unwrap();
     assert!(!node.status()["vault"].is_null());
@@ -2219,20 +2270,18 @@ fn a_vault_of_another_ledger_is_not_the_networks() {
 
 #[test]
 fn a_vault_ends_only_at_a_time_it_named() {
-    let (c, plain) = (Counting::new(), net());
+    let plain = net();
     let of = |execution, wind_slots| NetworkManifest { execution, wind_slots, ..plain.manifest.clone() };
     let open = |m: &NetworkManifest| bootstrap_l1(m, &program(), &plain.keys);
-    let whole = NetworkManifest { wind_slots: 0, ..c.n.manifest.clone() };
-    let l = bootstrap_l1(&whole, &program(), &c.n.keys).unwrap();
-    assert_eq!(l.observe_vault().unwrap().wind_slots, 0);
-    l.warp_slots(1 << 40).unwrap();
-    refused(l.execute_action(&L1Action::WindOut), STATE);
+    let proof = &plain.manifest.execution;
+    assert!(matches!(proof, L1ExecutionKind::L1ZkProof { .. }));
     for (execution, wind, ok) in [
         (L1ExecutionKind::StepLedgerRun, 0, false),
         (L1ExecutionKind::StepLedgerRun, 1_000, true),
-        (L1ExecutionKind::CommitteeFastPath, vault::MAX_WIND_SLOTS, false),
-        (L1ExecutionKind::CommitteeFastPath, vault::MAX_WIND_SLOTS - c.n.manifest.lease_slots, true),
-        (L1ExecutionKind::CommitteeFastPath, u64::MAX, false),
+        (proof.clone(), 0, false),
+        (proof.clone(), vault::MAX_WIND_SLOTS, false),
+        (proof.clone(), vault::MAX_WIND_SLOTS - plain.manifest.lease_slots, true),
+        (proof.clone(), u64::MAX, false),
     ] {
         match open(&of(execution.clone(), wind)) {
             Ok(_) => assert!(ok, "opened: {execution:?}, {wind}"),
