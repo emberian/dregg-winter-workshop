@@ -206,11 +206,11 @@ impl Said {
         Ok(b.into())
     }
 
-    fn retry(&self, from: PeerId, include: Option<frame::Include<'_>>) -> Result<Bytes, String> {
+    fn retry(&self, from: PeerId, include: Option<(frame::Include<'_>, bool)>) -> Result<Bytes, String> {
         let b = self.body.lock().unwrap_or_else(|e| e.into_inner());
         let Body::Framed(msg, _) = &*b else { return Err("no retry for this message".into()) };
         match include {
-            Some(how) => frame::encode(Some(from), vec![msg.clone()], how),
+            Some((how, v2)) => frame::encode_version(Some(from), vec![msg.clone()], how, v2),
             None => Self::json(from, msg),
         }
     }
@@ -877,7 +877,7 @@ impl Outbox {
         loop {
             let (status, bytes) = self.post(&body, full).await?;
             if status.is_success() {
-                if bytes.starts_with(frame::MAGIC) {
+                if frame::content_type(&bytes).is_some() {
                     let answer = frame::decode(&bytes, None, &mut self.by.orders.lock().unwrap_or_else(|e| e.into_inner()));
                     match answer {
                         Some(frame::Read::Answer(answer)) => return Ok(answer),
@@ -892,12 +892,17 @@ impl Outbox {
                 }
                 return serde_json::from_slice::<Success<Vec<WireMsg>>>(&bytes).map(|a| a.ok).map_err(|e| format!("its answer: {e}"));
             }
-            if status == StatusCode::UNSUPPORTED_MEDIA_TYPE && body.starts_with(frame::MAGIC) {
-                // Older peers still take the original JSON envelope.
-                body = msg.retry(self.by.me, None)?;
+            if status == StatusCode::UNSUPPORTED_MEDIA_TYPE && frame::content_type(&body).is_some() {
+                // A v1 peer may have room for a binary body but not its
+                // hex envelope. Only fall back to JSON after v1 declines.
+                let v1 = (frame::content_type(&body) == Some(frame::MIME)).then(|| {
+                    let include = if retries == 0 { frame::Include::References } else { frame::Include::All };
+                    (include, false)
+                });
+                body = msg.retry(self.by.me, v1)?;
                 continue;
             }
-            if status == StatusCode::PRECONDITION_REQUIRED && body.starts_with(frame::MAGIC) && retries < 2 {
+            if status == StatusCode::PRECONDITION_REQUIRED && frame::content_type(&body).is_some() && retries < 2 {
                 // One selective repair. If eviction raced it, send the
                 // self-contained message once. Each POST is signed anew.
                 if bytes.is_empty() || bytes.len() > 4096 * 32 || bytes.len() % 32 != 0 {
@@ -905,7 +910,8 @@ impl Outbox {
                 }
                 let ids = bytes.as_chunks::<32>().0.iter().copied().collect();
                 let include = if retries == 0 { frame::Include::Missing(&ids) } else { frame::Include::All };
-                body = msg.retry(self.by.me, Some(include))?;
+                let v2 = frame::content_type(&body) == Some(frame::MIME);
+                body = msg.retry(self.by.me, Some((include, v2)))?;
                 retries += 1;
                 continue;
             }
@@ -918,7 +924,7 @@ impl Outbox {
         let mut tried = 0;
         let r = loop {
             let mut req = self.by.http.post(&self.way.url)
-                .header(header::CONTENT_TYPE, if body.starts_with(frame::MAGIC) { frame::MIME } else { "application/json" })
+                .header(header::CONTENT_TYPE, frame::content_type(body).unwrap_or("application/json"))
                 .header(header::ACCEPT, if full { frame::FULL } else { frame::MIME }).body(body.clone());
             // The token goes to nobody else's process; when no shared bearer token is configured, seats sign `/peer` with Ed25519 `peers::sign`.
             if let Some(t) = self.by.token.as_ref().filter(|_| self.way.own) {
@@ -1215,8 +1221,9 @@ pub(crate) struct Server {
 }
 
 fn binary_reply(status: StatusCode, body: Bytes) -> Reply {
+    let mime = frame::content_type(&body).unwrap_or(frame::MIME);
     let mut response = reply_bytes(status, body, false);
-    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(frame::MIME));
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
     response
 }
 
@@ -1315,13 +1322,7 @@ impl Server {
         };
         let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
         match (number("next_seq"), number("next_slot")) {
-            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({
-                "seq": seq,
-                "slot": slot,
-                "sealed_round": status.as_ref().map(|s| &s["sealed_round"]),
-                "slot_orders": status.as_ref().map(|s| &s["slot_orders"]),
-                "prices": status.as_ref().map(|s| &s["prices"]),
-            }))),
+            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) }))),
             _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
         }
     }
@@ -1409,8 +1410,9 @@ impl Server {
     async fn peer(&self, by: Speaker, headers: &HeaderMap, body: &[u8]) -> Reply {
         // A web page can send this type only where the answer to a preflight allows it, and here it does not.
         let json_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
-        let framed = body.starts_with(frame::MAGIC);
-        if !json_type && !(framed && headers.get(header::CONTENT_TYPE).is_some_and(|v| v == frame::MIME)) {
+        let version = frame::content_type(body);
+        let framed = version.is_some();
+        if !json_type && !version.is_some_and(|mime| headers.get(header::CONTENT_TYPE).is_some_and(|v| v == mime)) {
             return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, json!({ "error": "unsupported peer message type" }).to_string().into_bytes(), false);
         }
         let (from, mut msg) = if framed {
@@ -1444,14 +1446,15 @@ impl Server {
             self.orders.lock().unwrap_or_else(|e| e.into_inner()).keep(order);
         }
         let accepts = headers.get(header::ACCEPT);
-        let compact = if accepts.is_some_and(|v| v == frame::MIME) && matches!(msg, WireMsg::FetchBody { .. } | WireMsg::SampleDa { .. }) {
+        let v2 = accepts.is_some_and(|v| v == frame::MIME || v == frame::FULL);
+        let compact = if accepts.is_some_and(|v| v == frame::MIME || v == frame::OLD) && matches!(msg, WireMsg::FetchBody { .. } | WireMsg::SampleDa { .. }) {
             Some(frame::Include::References)
-        } else if framed || accepts.is_some_and(|v| v == frame::MIME || v == frame::FULL) {
+        } else if framed || v2 || accepts.is_some_and(|v| v == frame::OLD || v == frame::OLD_FULL) {
             Some(frame::Include::All)
         } else {
             None
         };
-        self.dispatch_peer(from, msg, compact).await
+        self.dispatch_peer(from, msg, compact, v2).await
     }
 
     fn legacy_peer(&self, by: Speaker, body: &[u8]) -> Result<(PeerId, WireMsg), Reply> {
@@ -1483,13 +1486,13 @@ impl Server {
         Ok((from, msg))
     }
 
-    async fn dispatch_peer(&self, from: PeerId, msg: WireMsg, compact: Option<frame::Include<'static>>) -> Reply {
+    async fn dispatch_peer(&self, from: PeerId, msg: WireMsg, compact: Option<frame::Include<'static>>, v2: bool) -> Reply {
         let (tx, got) = oneshot::channel();
         if self.core.send(CoreCmd::Peer { from, msg, reply: PeerReply { tx, prover: None } }).await.is_err() {
             return reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "the node is stopping" }).to_string().into_bytes(), false);
         }
         match got.await {
-            Ok(Ok(answers)) if compact.is_some() && answers.iter().any(frame::hot) => match frame::encode(None, answers, compact.expect("binary reply")) {
+            Ok(Ok(answers)) if compact.is_some() && answers.iter().any(frame::hot) => match frame::encode_version(None, answers, compact.expect("binary reply"), v2) {
                 Ok(b) => binary_reply(StatusCode::OK, b),
                 Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e),
             },
@@ -2551,7 +2554,7 @@ async fn start_daemon(
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let mut earned = None;
     // Even a producer with no external provers owes refunds for a shared key set.
-    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || manifest.tibe_master_pk.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
+    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
     let (recorder, payments) = if makes && pays {
         let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
         let (mut writer, wake) = till.recorder(cfg.prover_lamports);
@@ -2972,6 +2975,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packed_peer_body_and_certificate_round_trip_across_versions() {
+        let from = PeerId::Producer(1);
+        for spelling in ["aabb", " AaBB "] {
+            let wire = WireMsg::FlowPaidIs {
+                seq: 3, batch_root_hex: "aa".into(),
+                paid_hex: serde_json::from_value(json!(spelling)).unwrap(),
+            };
+            let b = frame::encode(Some(from), vec![wire], frame::Include::All).unwrap();
+            let mut cache = frame::Cache::default();
+            let Some(frame::Read::Message(_, WireMsg::FlowPaidIs { paid_hex, .. })) = frame::decode(&b, Some(from), &mut cache) else { panic!("payment missing") };
+            assert_eq!(serde_json::to_value(paid_hex).unwrap(), spelling);
+        }
+        let p = crate::book::PublicPart {
+            keys: vec![vec![0xef; 32_768].into()], flow_paid_hex: Some(vec![0xfe; 32_768].into()),
+            opened_ggm_hex: vec![vec![0xff; 65_536].into()], ..Default::default()
+        };
+        let mut public = p.to_bytes();
+        public.extend_from_slice(b"  ");
+        let seal = crate::anchor::SealWire::QAx {
+            qax_cert_hex: vec![7; 32_768].into(), roster_or_qax_root_hex: "ab".into(), signed_stake: 3, active_stake: 4,
+        };
+        let body = crate::wire::BodyWire {
+            public_hex: public.into(), batch_wire_hex: "01".into(), availability_wire_hex: vec![1, 2].into(),
+            shows: crate::inputs::Shows { seal: Some(seal), ..Default::default() },
+        };
+        let msg = WireMsg::BatchBody { body: body.clone() };
+        let encode = |v2| frame::encode_version(Some(from), vec![msg.clone()], frame::Include::All, v2).unwrap();
+        let (old, new) = (encode(false), encode(true));
+        assert!(new.len() * 10 < old.len() * 6);
+        for b in [old, new] {
+            assert_eq!(frame::sender(&b), Some(from));
+            let mut cache = frame::Cache::default();
+            let Some(frame::Read::Message(_, WireMsg::BatchBody { body: received })) = frame::decode(&b, Some(from), &mut cache) else { panic!("body missing") };
+            assert_eq!(body, received);
+            assert!(frame::decode(&b[..b.len() - 1], Some(from), &mut cache).is_none());
+            assert!(frame::decode(&b, Some(PeerId::Sequencer), &mut cache).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn peer_flow_miss_is_repaired_before_dispatch_and_legacy_peer_gets_json() {
         use std::io::{BufRead as _, Read as _, Write as _};
@@ -2984,7 +3027,7 @@ mod tests {
         assert_eq!(wire.as_ptr(), msg.body(from).unwrap().as_ptr());
         let other = std::thread::spawn(move || {
             let mut cache = frame::Cache::default();
-            for i in 0..4 {
+            for i in 0..5 {
                 let (conn, _) = listener.accept().unwrap();
                 let mut r = std::io::BufReader::new(conn);
                 let mut len = 0;
@@ -3008,7 +3051,10 @@ mod tests {
                         assert_eq!(public.as_slice(), original);
                         ("200 OK", br#"{"ok":[]}"#.to_vec())
                     }
-                    2 => ("415 Unsupported Media Type", vec![]),
+                    2 | 3 => {
+                        assert_eq!(frame::content_type(&b), Some(if i == 2 { frame::MIME } else { frame::OLD }));
+                        ("415 Unsupported Media Type", vec![])
+                    }
                     _ => {
                         let PeerEnvelope { msg: WireMsg::RequestTicketRelease { public_hex: Some(public), .. }, .. } = serde_json::from_slice(&b).unwrap() else { panic!("expected JSON") };
                         assert_eq!(public.as_slice(), original);

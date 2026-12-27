@@ -322,7 +322,7 @@ impl QAxCommittee {
     /// if any, is read from the same bytes that the quorum sealed.
     pub fn certify(&self, wire: &SealWire, vault: &Address, seq: u64, inputs: &[u8]) -> Result<Certified, String> {
         let public = crate::book::PublicPart::from_bytes(inputs)?;
-        if public.inputs() != inputs {
+        if !public.matches_inputs(inputs) {
             return Err("not the inputs that a quorum seals".into());
         }
         let seal = crate::anchor::batch_seal(vault, seq, inputs)?;

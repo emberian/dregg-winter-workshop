@@ -248,13 +248,17 @@ impl Proposal {
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut w = BinWriter::new();
         w.u8(self.round);
-        for part in [encode_blind_batch(&self.blind).as_slice(), wire::encode_availability(&self.availability).as_slice(), self.public.as_slice()] {
+        for part in [encode_blind_batch(&self.blind).as_slice(), wire::encode_availability(&self.availability).as_slice()] {
             // What is in the log has to read when the sequencer starts again.
             if part.len() > Self::MOST {
                 return Err(format!("a proposal with a part of {} bytes", part.len()));
             }
             w.bytes(part);
         }
+        if self.public.len() > Self::MOST {
+            return Err(format!("a proposal with a part of {} bytes", self.public.len()));
+        }
+        wire::packed::write(&mut w.0, &self.public);
         let polka = self.polka.as_ref().map(encode_blind_cert).transpose()?;
         w.opt(polka.as_ref(), |w, p| w.bytes(p));
         let lock = self.lock.as_ref().map(encode_blind_cert).transpose()?;
@@ -270,7 +274,7 @@ impl Proposal {
             round: r.u8()?,
             blind: wire::decode_blind_batch(r.slice(MOST)?)?,
             availability: wire::decode_availability(r.slice(MOST)?)?,
-            public: r.vec(MOST)?.into(),
+            public: wire::packed::read(&mut r, MOST)?.into(),
             shows: Shows::default(),
             polka: r.opt(|r| wire::decode_blind_cert(r.slice(MOST)?))?,
             lock: r.opt(|r| wire::decode_blind_cert(r.slice(MOST)?))?,
@@ -3072,7 +3076,7 @@ impl Sequencer {
                     return Ok(out);
                 }
                 if let Some(p) = self.prepare_block(c, wal, slot, Some(view), &mut out)? {
-                    let body = Body { blind: p.blind, availability: p.availability, public: p.public.into_vec(), shows: p.shows };
+                    let body = Body { blind: p.blind, availability: p.availability, public: p.public, shows: p.shows };
                     let k = c.chain.as_mut().expect("producer chain");
                     let t = self.turn.as_mut().expect("producer turn");
                     t.draws.after(slot);
@@ -3165,7 +3169,7 @@ impl Sequencer {
     /// Begin the block of the slot `win`, with the batch `p` or with nothing in it.
     fn forge(&mut self, c: &mut Common, win: Win, p: Option<Proposal>) -> Result<Effects, String> {
         let (k, me) = (c.chain.as_ref().ok_or("no chain")?, self.me());
-        let body = p.map(|p| Body { blind: p.blind, availability: p.availability, public: p.public.into_vec(), shows: p.shows });
+        let body = p.map(|p| Body { blind: p.blind, availability: p.availability, public: p.public, shows: p.shows });
         let what = match &body {
             Some(b) => (b.blind.root(), PublicPart::digest(&b.public), b.blind.next_pair()),
             None => {
@@ -3390,7 +3394,7 @@ impl Sequencer {
             let Body { blind, availability, public, shows } = body.into_owned();
             let parsed = PublicPart::from_bytes(&public)?;
             let waiting = self.answered(c, wal, &mut out, &blind, &parsed)?;
-            let p = Proposal { round: blind.lane.round, blind, availability, public: public.into(), shows, polka: None, lock: Some(lock) };
+            let p = Proposal { round: blind.lane.round, blind, availability, public, shows, polka: None, lock: Some(lock) };
             self.keep_keys(c, &p.shows);
             let f = Self::flight(c, p, parsed, Some(block), waiting)?;
             if !empty {
@@ -3827,7 +3831,7 @@ impl Sequencer {
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         c.keep_course(lane.seq, super::standing::Course::of(&f.root, &blind));
         // With nothing sealed in it, it is what was made when it was proposed.
-        let a = match self.made.take().filter(|m| blind.is_empty() && !sealed && m.0 == PublicPart::digest(&public.locked_bytes(f.p.public.as_slice())) && m.1.header.seq == lane.seq) {
+        let a = match self.made.take().filter(|m| blind.is_empty() && !sealed && m.0 == public.locked_digest(f.p.public.as_slice()) && m.1.header.seq == lane.seq) {
             Some((_, a)) => a,
             None => {
                 // What the lock opened may be a payment of a treasury. This node opens the batch when it can judge that as the members do, and not before.

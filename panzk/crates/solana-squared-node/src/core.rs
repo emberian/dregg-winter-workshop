@@ -1474,7 +1474,7 @@ impl Common {
         let k = self.chain.as_ref()?;
         if let Some((blind, public)) = k.empty_at(seq) {
             let availability = opening_of(&blind).ok()?;
-            return Some(std::borrow::Cow::Owned(Body { blind, availability, public, shows: Shows::default() }));
+            return Some(std::borrow::Cow::Owned(Body { blind, availability, public: public.into(), shows: Shows::default() }));
         }
         self.bodies.as_ref()?.get(&k.block(seq)?.batch)
     }

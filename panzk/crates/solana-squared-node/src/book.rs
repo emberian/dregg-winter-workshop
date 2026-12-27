@@ -2346,6 +2346,10 @@ pub struct PublicItem {
 /// Count the same compact JSON bytes that go into the public part without
 /// allocating a second buffer for a potentially large item.
 fn item_size(item: &PublicItem) -> Result<usize, String> {
+    json_size(item)
+}
+
+pub(crate) fn json_size(item: &impl Serialize) -> Result<usize, String> {
     struct Count(usize);
 
     impl io::Write for Count {

@@ -156,7 +156,7 @@ impl Inputs {
     fn extract(env: &Env, tickets: Option<&Tickets>, seq: u64, p: &PublicPart, received: Option<&[u8]>) -> Result<Self, String> {
         p.check_rotation(env, seq)?;
         env.check_custody_inputs(seq, p)?;
-        if received.is_some_and(|bytes| p.inputs() != bytes) {
+        if received.is_some_and(|bytes| !p.matches_inputs(bytes)) {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }
         let (sum, orders) = sum_of(env, p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
@@ -212,7 +212,7 @@ pub(crate) fn sealed_part(env: &Env, tickets: Option<&Tickets>, seq: u64, p: &Pu
 /// Have `p` open nothing where it would be larger than the members read ([`sealed_of`]): no member votes for such a batch, and the one that makes it proposes nothing else at its number. What is sealed
 /// waits for a batch with less beside it. A draft's items alone are smaller ([`crate::book::MOST_ITEMS`]); what comes with them, entries of L1's queue and members' keys, no draft counts.
 pub fn shut_if_too_large(p: &mut PublicPart) {
-    if p.sealed() && p.to_bytes().len() > MOST_PUBLIC {
+    if p.sealed() && crate::book::json_size(p).map_or(true, |n| n > MOST_PUBLIC) {
         (p.flow_items, p.open_tickets) = (vec![], vec![]);
     }
 }

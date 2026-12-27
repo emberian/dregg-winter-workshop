@@ -25,6 +25,44 @@ use panzk_zkvm::solana_squared::shielded_amm::FlowPaid;
 use crate::book::{DeskState, PublicPart, Unsealed};
 use crate::wire::{BatchNotes, BinReader, BinWriter, read_sealed_order, write_sealed_order};
 
+/// Like digest50_framed, with a length known before each streaming write.
+/// The first length frames the label itself. Keep the original domain.
+pub(crate) struct Transcript(dsig_field::keccak::TurboShake256);
+
+impl Transcript {
+    pub(crate) fn new(label: &[u8]) -> Self {
+        let mut h = Self(dsig_field::keccak::TurboShake256::new(dsig_field::keccak::DOMAIN_IDEAL_ORACLE));
+        h.part(label);
+        h
+    }
+
+    fn part(&mut self, bytes: &[u8]) {
+        self.0.absorb_u64(bytes.len() as u64).absorb(bytes);
+    }
+
+    pub(crate) fn json(&mut self, value: &impl serde::Serialize) {
+        self.0.absorb_u64(crate::book::json_size(value).expect("JSON size") as u64);
+        serde_json::to_writer(self, value).expect("JSON transcript");
+    }
+
+    pub(crate) fn finish(mut self) -> Digest {
+        let mut digest = [0; 50];
+        self.0.squeeze(&mut digest);
+        digest
+    }
+}
+
+impl std::io::Write for Transcript {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.absorb(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The numbers whose states may be had whole are its multiples, if the manifest has no other ([`whole_every`](crate::config::NetworkManifest::whole_every)).
 pub const EVERY: NonZeroU64 = NonZeroU64::new(64).unwrap();
 /// Bytes of a part of a state.
@@ -49,15 +87,16 @@ pub struct Script {
 
 impl Script {
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.bytes_with(&self.public)
+        let mut w = BinWriter::with_capacity(4 + self.public.len() + 9 + self.checks.len());
+        w.bytes(&self.public);
+        self.write_tail(&mut w);
+        w.finish()
     }
 
-    fn bytes_with(&self, public: &[u8]) -> Vec<u8> {
-        let mut w = BinWriter::new();
-        w.bytes(public);
+    fn write_tail(&self, w: &mut BinWriter) {
         w.u32(self.opened.len() as u32);
         for o in &self.opened {
-            write_sealed_order(&mut w, &o.order);
+            write_sealed_order(w, &o.order);
             w.opt(o.holds.as_ref(), |w, p| w.bytes(&p.to_bytes()));
             w.bool(o.void);
         }
@@ -70,7 +109,6 @@ impl Script {
         for outcome in &self.epoch_openings {
             w.opt(outcome.as_ref(), |w, bytes| w.bytes(bytes));
         }
-        w.finish()
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
@@ -106,8 +144,22 @@ impl Script {
     }
 
     pub(crate) fn follows_public<T: serde::Serialize>(&self, before: &Digest, h: &Header, flow: Option<&Digest>, part: Option<crate::book::PublicView<'_, T>>) -> Digest {
+        // The script is one framed part, containing a u32-prefixed public
+        // field and the ordinary script tail. Never join those in memory here.
+        let mut tail = BinWriter::new();
+        self.write_tail(&mut tail);
+        let tail = tail.finish();
+        let begin = |label: &[u8], len: usize| {
+            let mut t = Transcript::new(label);
+            t.part(before);
+            t.part(&h.to_bytes());
+            t.0.absorb_u64((4 + len + tail.len()) as u64).absorb_u32(len as u32);
+            t
+        };
         let Some(mut p) = part.filter(|p| !p.flow_shares_hex.is_empty() || p.flow_clearing_hex.is_some() || p.flow_paid_hex.is_some()) else {
-            return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]);
+            let mut t = begin(b"solana-squared.made/v1", self.public.len());
+            t.0.absorb(&self.public).absorb(&tail);
+            return t.finish();
         };
         let mut w = BinWriter::new();
         // How the orders are paid stays as it came where it does not read: it pays nobody then.
@@ -124,13 +176,14 @@ impl Script {
             w.bytes(f.waiting_escrows.as_flattened());
         }
         let (receipts, _) = crate::book::script_parts(&self.public);
-        let mut bytes = p.to_bytes();
-        if !receipts.is_empty() {
-            bytes = [receipts, &bytes].concat();
-        }
-        let of = self.bytes_with(&bytes);
-        let flow: &[u8] = flow.map_or(&[], |d| d);
-        digest50_framed(b"solana-squared.made/v2", &[before, &h.to_bytes(), &of, &w.finish(), flow])
+        let len = receipts.len() + crate::book::json_size(&p).expect("a public part is JSON");
+        let mut t = begin(b"solana-squared.made/v2", len);
+        t.0.absorb(receipts);
+        serde_json::to_writer(&mut t, &p).expect("a public part is JSON");
+        t.0.absorb(&tail);
+        t.part(&w.finish());
+        t.part(flow.map_or(&[], |d| d));
+        t.finish()
     }
 }
 
@@ -211,7 +264,9 @@ pub struct After {
 
 /// The digest of a batch's records.
 pub fn records_digest(l: &BatchNotes) -> Digest {
-    digest50_framed(b"solana-squared.note-records/v1", &[&serde_json::to_vec(l).expect("records are JSON")])
+    let mut t = Transcript::new(b"solana-squared.note-records/v1");
+    t.json(l);
+    t.finish()
 }
 
 impl After {
@@ -247,6 +302,51 @@ impl After {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_script_framing_matches_the_original_digest() {
+        let header = Header::from_bytes(&[0; dsig_solana_wire::bridge_vault::HEADER_BYTES]);
+        let before = [2; 50];
+        let flow = [3; 50];
+        let mut part = PublicPart {
+            deposits: vec![vec![1; 37].into()], keys: vec![vec![2; 4097].into()],
+            opened_ggm_hex: vec![vec![4; 32768].into()], ..Default::default()
+        };
+        let mut script = Script {
+            public: part.to_bytes(), opened: vec![], drawn: Some([1; 4]), checks: vec![false, true],
+            epoch_openings: vec![Some(vec![5; 7])],
+        };
+        let expected = digest50_framed(b"solana-squared.made/v1", &[&before, &header.to_bytes(), &script.to_bytes()]);
+        assert_eq!(script.follows(&before, &header, Some(&flow)), expected);
+        // A payment that doesn't parse remains in the transcript.
+        part.flow_paid_hex = Some(vec![9; 11].into());
+        script.public = part.to_bytes();
+        let expected = digest50_framed(b"solana-squared.made/v2", &[&before, &header.to_bytes(), &script.to_bytes(), &[], &flow]);
+        part.flow_shares_hex.push(vec![9; 4096].into());
+        script.public = part.to_bytes();
+        assert_eq!(script.follows(&before, &header, Some(&flow)), expected);
+        // The state transcript historically used strict hex even when
+        // payment admission trimmed whitespace. A parseable payment in a
+        // padded string therefore stays in the public field.
+        let paid = FlowPaid {
+            clear: panzk_zkvm::solana_squared::flow_keeper::FlowClear {
+                tick: 0, price: 1, size: 1, k_buy: 1, k_sell: 1,
+            },
+            pool_paid: None, notes: vec![], amounts: vec![], runs: vec![],
+            waiting_crossed: [0, 0], waiting_escrows: vec![],
+        }.to_bytes();
+        assert!(FlowPaid::from_bytes(&paid).is_some());
+        part.flow_shares_hex.clear();
+        part.flow_paid_hex = Some(serde_json::from_value(serde_json::json!(format!(" {} ", hex::encode(paid)))).unwrap());
+        script.public = part.to_bytes();
+        let padded = digest50_framed(b"solana-squared.made/v2", &[&before, &header.to_bytes(), &script.to_bytes(), &[], &flow]);
+        assert_eq!(script.follows(&before, &header, Some(&flow)), padded);
+
+        let inputs = part.inputs();
+        assert!(part.matches_inputs(&inputs));
+        assert!(!part.matches_inputs(&inputs[1..]));
+        assert!(!part.matches_inputs(&[inputs.as_slice(), b" "].concat()));
+    }
 
     #[test]
     fn a_part_is_shown_at_its_place_and_nowhere_else() {

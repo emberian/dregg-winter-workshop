@@ -15,14 +15,14 @@ use panzk_zkvm::solana_squared::blind_seq::BlindBatch;
 use crate::book::unhex;
 use crate::durable::replace;
 use crate::inputs::Shows;
-use crate::wire::{BinReader, BinWriter, BodyWire, decode_availability, decode_blind_batch, encode_availability, encode_blind_batch};
+use crate::wire::{BinReader, BinWriter, BodyWire, PayloadBytes, packed, decode_availability, decode_blind_batch, encode_availability, encode_blind_batch};
 
 /// A blind batch with the opening of its ciphertexts and its public part, and what shows the members what that opened.
 #[derive(Clone)]
 pub struct Body {
     pub blind: BlindBatch,
     pub availability: Availability,
-    pub public: Vec<u8>,
+    pub public: PayloadBytes,
     pub shows: Shows,
 }
 
@@ -31,7 +31,7 @@ impl Body {
         BodyWire {
             batch_wire_hex: hex::encode(encode_blind_batch(&self.blind)),
             availability_wire_hex: encode_availability(&self.availability).into(),
-            public_hex: self.public.clone().into(),
+            public_hex: self.public.clone(),
             shows: self.shows.clone(),
         }
     }
@@ -40,15 +40,14 @@ impl Body {
         Ok(Body {
             blind: decode_blind_batch(&unhex("a batch", &w.batch_wire_hex)?).ok_or("not a batch")?,
             availability: decode_availability(w.availability_wire_hex.as_slice()).ok_or("not an opening")?,
-            public: w.public_hex.as_slice().to_vec(),
+            public: w.public_hex.clone(),
             shows: w.shows.clone(),
         })
     }
 
     pub(super) fn from_owned_wire(mut w: BodyWire) -> Result<Self, String> {
-        let public = std::mem::take(&mut w.public_hex).into_vec();
         let shows = std::mem::take(&mut w.shows);
-        Ok(Body { public, shows, ..Self::from_wire(&w)? })
+        Ok(Body { shows, ..Self::from_wire(&w)? })
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -58,7 +57,7 @@ impl Body {
         let mut w = BinWriter::with_capacity(4 * 4 + batch.len() + opening.len() + self.public.len() + shows.len());
         w.bytes(&batch);
         w.bytes(&opening);
-        w.bytes(&self.public);
+        packed::write(&mut w.0, &self.public);
         w.bytes(&shows);
         w.finish()
     }
@@ -66,7 +65,7 @@ impl Body {
     fn from_bytes(b: &[u8]) -> Option<Self> {
         const MOST: usize = 32 << 20;
         let mut r = BinReader::new(b);
-        let body = Body { blind: decode_blind_batch(r.slice(MOST)?)?, availability: decode_availability(r.slice(MOST)?)?, public: r.vec(MOST)?, shows: serde_json::from_slice(r.slice(MOST)?).ok()? };
+        let body = Body { blind: decode_blind_batch(r.slice(MOST)?)?, availability: decode_availability(r.slice(MOST)?)?, public: packed::read(&mut r, MOST)?.into(), shows: serde_json::from_slice(r.slice(MOST)?).ok()? };
         r.is_empty().then_some(body)
     }
 }
@@ -155,7 +154,7 @@ mod tests {
         let body = |seq: u64| {
             let (blind, _) = super::super::producers::empty(Lane { instance: [1; 32], epoch: 0, seq, round: 0 }, [0; 50], 0, &[3; 32], 11);
             let availability = super::super::opening_of(&blind).unwrap();
-            Body { blind, availability, public: vec![seq as u8; 1024], shows: Shows::default() }
+            Body { blind, availability, public: vec![seq as u8; 1024].into(), shows: Shows::default() }
         };
         let near = |b: &Bodies| {
             let mut n: Vec<u64> = b.of.values().filter(|b| b.1.is_some()).map(|b| b.0).collect();
@@ -193,7 +192,7 @@ mod tests {
         let lane = Lane { instance: [1; 32], epoch: 0, seq: 7, round: 0 };
         let (blind, _) = super::super::producers::empty(lane, [0; 50], 0, &[3; 32], 11);
         let availability = super::super::opening_of(&blind).unwrap();
-        let body = Body { blind, availability, public: vec![7; 65536], shows: Shows { tickets_hex: vec!["af".repeat(128)], ..Shows::default() } };
+        let body = Body { blind, availability, public: vec![7; 65536].into(), shows: Shows { tickets_hex: vec!["af".repeat(128)], ..Shows::default() } };
         let mut old = BinWriter::new();
         old.bytes(&encode_blind_batch(&body.blind));
         old.bytes(&encode_availability(&body.availability));
@@ -201,6 +200,18 @@ mod tests {
         old.bytes(&serde_json::to_vec(&body.shows).unwrap());
         let bytes = old.finish();
         assert_eq!(body.to_bytes(), bytes);
+        let mut legacy = BinWriter::new();
+        legacy.bytes(&encode_blind_batch(&body.blind));
+        legacy.bytes(&encode_availability(&body.availability));
+        legacy.bytes(&vec![b'a'; 65536]);
+        legacy.bytes(&serde_json::to_vec(&body.shows).unwrap());
+        let legacy = legacy.finish();
+        let decoded = Body::from_bytes(&legacy).unwrap();
+        let packed = decoded.to_bytes();
+        assert!(packed.len() + 32000 < legacy.len());
+        let unpacked = Body::from_bytes(&packed).unwrap();
+        assert_eq!(unpacked.public.as_slice(), vec![b'a'; 65536]);
+        assert_eq!(unpacked.shows, body.shows);
         let wire = body.to_wire();
         let ticket = wire.shows.tickets_hex[0].as_ptr();
         let read = Body::from_owned_wire(wire).unwrap();

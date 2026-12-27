@@ -161,7 +161,16 @@ impl PublicPart {
     /// The digest that a batch names of the public part `bytes`: of its inputs, which the committee locks. What the lock opens of them comes after, and is beside them ([`crate::inputs`]).
     pub fn locked(bytes: &[u8]) -> Result<Digest, String> {
         let p = Self::from_bytes(bytes)?;
-        Ok(Self::digest(&p.locked_bytes(bytes)))
+        Ok(p.locked_digest(bytes))
+    }
+
+    pub(crate) fn locked_digest(&self, bytes: &[u8]) -> Digest {
+        if !self.opens() && self.flow_paid_hex.is_none() {
+            return Self::digest(bytes);
+        }
+        let mut t = crate::again::Transcript::new(b"solana-squared.public-part/v1");
+        t.json(&self.input_view());
+        t.finish()
     }
 
     /// Preserve the original bytes until something opens. Afterwards the lock
@@ -187,12 +196,36 @@ impl PublicPart {
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that the committee locks ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
-        let mut view = self.with_items(&self.items);
+        self.input_view().to_bytes()
+    }
+
+    fn input_view(&self) -> PublicView<'_, &[PublicItem]> {
+        let mut view = self.with_items(self.items.as_slice());
         view.flow_shares_hex = &[];
         view.flow_clearing_hex = None;
         view.flow_paid_hex = None;
         view.opened_ggm_hex = &[];
-        view.to_bytes()
+        view
+    }
+
+    /// Check canonical spelling, omissions and field order as the serializer
+    /// writes them. A prefix alone is never a match.
+    pub(crate) fn matches_inputs(&self, bytes: &[u8]) -> bool {
+        struct Compare<'a>(&'a [u8]);
+
+        impl io::Write for Compare<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.strip_prefix(bytes).ok_or(io::ErrorKind::InvalidData)?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut left = Compare(bytes);
+        serde_json::to_writer(&mut left, &self.input_view()).is_ok() && left.0.is_empty()
     }
 
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {

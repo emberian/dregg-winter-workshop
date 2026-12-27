@@ -12,11 +12,18 @@ use bytes::Bytes;
 use serde::de::IgnoredAny;
 
 use super::MAX_PEER_BODY;
-use crate::wire::{BinReader, BinWriter, MempoolAction, PayloadBytes, PeerId, WireMsg};
+use crate::wire::{BinReader, BinWriter, HexBytes, MempoolAction, PayloadBytes, PeerId, WireMsg, packed};
 
-pub(super) const MIME: &str = "application/vnd.solsq.peer-v1";
-pub(super) const FULL: &str = "application/vnd.solsq.peer-v1; full=1";
-pub(super) const MAGIC: &[u8; 8] = b"SSQPEER1";
+pub(super) const MIME: &str = "application/vnd.solsq.peer-v2";
+pub(super) const FULL: &str = "application/vnd.solsq.peer-v2; full=1";
+pub(super) const OLD: &str = "application/vnd.solsq.peer-v1";
+pub(super) const OLD_FULL: &str = "application/vnd.solsq.peer-v1; full=1";
+const MAGIC: &[u8; 8] = b"SSQPEER2";
+const V1: &[u8; 8] = b"SSQPEER1";
+
+pub(super) fn content_type(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(MAGIC) { Some(MIME) } else { body.starts_with(V1).then_some(OLD) }
+}
 const FLOW: &[u8] = br#"{"kind":"flow_curve_order","#;
 const MAX_ORDERS: usize = 4096;
 type Id = [u8; 32];
@@ -33,7 +40,10 @@ impl Cache {
         if !order.starts_with(FLOW) || order.len() > crate::book::MOST_ITEMS {
             return;
         }
-        let id = *blake3::hash(&order).as_bytes();
+        self.keep_verified(*blake3::hash(&order).as_bytes(), order);
+    }
+
+    fn keep_verified(&mut self, id: Id, order: Bytes) {
         if self.orders.contains_key(&id) {
             return;
         }
@@ -88,6 +98,12 @@ fn orders<'a>(mut bytes: &'a [u8], mut take: impl FnMut(&'a [u8], &'a [u8])) -> 
             let mut read = serde_json::Deserializer::from_slice(tail).into_iter::<IgnoredAny>();
             if let Some(Ok(_)) = read.next() {
                 let (order, rest) = tail.split_at(read.byte_offset());
+                // An order larger than a cache entry could never be
+                // repaired. Leave its exact bytes in the literal span.
+                if order.len() > crate::book::MOST_ITEMS {
+                    offset += order.len();
+                    continue;
+                }
                 take(&bytes[..offset], order);
                 bytes = rest;
                 offset = 0;
@@ -127,8 +143,24 @@ fn fields(msg: &mut WireMsg, mut visit: impl FnMut(&mut PayloadBytes, bool) -> O
     Some(())
 }
 
+/// V2 appends the payment or certificate after the other fields.
+fn proof(msg: &mut WireMsg) -> Option<&mut HexBytes> {
+    let seal = match msg {
+        WireMsg::FlowPaidIs { paid_hex, .. } => return Some(paid_hex),
+        WireMsg::BatchBody { body }
+        | WireMsg::ProposeBlock { body: Some(body), .. }
+        | WireMsg::LockedBlock { body: Some(body), .. } => body.shows.seal.as_mut(),
+        WireMsg::CertifySettledBatch { sequencing, .. } => Arc::make_mut(sequencing).seal.as_mut(),
+        _ => None,
+    };
+    match seal? {
+        crate::anchor::SealWire::QAx { qax_cert_hex, .. } => Some(qax_cert_hex),
+        _ => None,
+    }
+}
+
 pub(super) fn hot(msg: &WireMsg) -> bool {
-    matches!(msg, WireMsg::ProposeBlind { public_hex: Some(_), .. } | WireMsg::RequestTicketRelease { public_hex: Some(_), .. }
+    matches!(msg, WireMsg::FlowPaidIs { .. } | WireMsg::ProposeBlind { public_hex: Some(_), .. } | WireMsg::RequestTicketRelease { public_hex: Some(_), .. }
         | WireMsg::BatchBody { .. }
         | WireMsg::ProposeBlock { body: Some(_), .. } | WireMsg::LockedBlock { body: Some(_), .. }
         | WireMsg::CertifySettledBatch { .. } | WireMsg::PublishDaStrip { .. })
@@ -140,10 +172,10 @@ pub(super) enum Include<'a> {
     All,
 }
 
-fn header(from: Option<PeerId>, messages: &[WireMsg]) -> Result<BinWriter, String> {
+fn header(from: Option<PeerId>, messages: &[WireMsg], v2: bool) -> Result<BinWriter, String> {
     let meta = serde_json::to_vec(&(from, messages)).map_err(|e| e.to_string())?;
     let mut w = BinWriter::new();
-    w.fixed(MAGIC);
+    w.fixed(if v2 { MAGIC } else { V1 });
     w.bytes(&meta);
     Ok(w)
 }
@@ -152,7 +184,7 @@ pub(super) fn prime(from: PeerId, order: &[u8]) -> Result<Bytes, String> {
     if !order.starts_with(FLOW) || order.len() > crate::book::MOST_ITEMS {
         return Err("oversized or malformed Flow action".into());
     }
-    let mut w = header(Some(from), &[])?;
+    let mut w = header(Some(from), &[], false)?;
     w.bytes(order);
     Ok(w.finish().into())
 }
@@ -164,15 +196,26 @@ fn charge(left: &mut usize, spans: usize, bytes: usize) -> Option<()> {
     Some(())
 }
 
-pub(super) fn encode(from: Option<PeerId>, mut messages: Vec<WireMsg>, include: Include<'_>) -> Result<Bytes, String> {
+pub(super) fn encode(from: Option<PeerId>, messages: Vec<WireMsg>, include: Include<'_>) -> Result<Bytes, String> {
+    encode_version(from, messages, include, true)
+}
+
+pub(super) fn encode_version(from: Option<PeerId>, mut messages: Vec<WireMsg>, include: Include<'_>, v2: bool) -> Result<Bytes, String> {
+    // A raw proof loses spelling. Keep V1 metadata if an older sender
+    // supplied uppercase digits or whitespace that replay can observe.
+    let v2 = v2 && messages.iter_mut().filter_map(proof).all(|b| b.canonical());
     let mut parts = Vec::new();
+    let mut proofs = Vec::new();
     for msg in &mut messages {
         fields(msg, |bytes, split| {
             parts.push((std::mem::take(bytes), split));
             Some(())
         }).expect("infallible visitor");
+        if v2 && let Some(bytes) = proof(msg) {
+            proofs.push(std::mem::take(bytes));
+        }
     }
-    let mut w = header(from, &messages)?;
+    let mut w = header(from, &messages, v2)?;
     let mut budget = MAX_PEER_BODY.checked_sub(w.0.len()).ok_or("peer metadata too large")?;
     for (part, split) in parts {
         let bytes = part.as_slice();
@@ -186,9 +229,12 @@ pub(super) fn encode(from: Option<PeerId>, mut messages: Vec<WireMsg>, include: 
             return Err("too many Flow orders".into());
         }
         charge(&mut budget, spans.len(), bytes.len()).ok_or("expanded peer payload too large")?;
+        let write = |w: &mut BinWriter, literal: &[u8]| {
+            if v2 && split { packed::write(&mut w.0, literal) } else { w.bytes(literal) }
+        };
         w.u32(spans.len() as u32);
         for (literal, order) in spans {
-            w.bytes(literal);
+            write(&mut w, literal);
             let id = *blake3::hash(order).as_bytes();
             w.fixed(&id);
             let send = match include {
@@ -196,9 +242,13 @@ pub(super) fn encode(from: Option<PeerId>, mut messages: Vec<WireMsg>, include: 
                 Include::References => false,
                 Include::Missing(ids) => ids.contains(&id),
             };
-            w.bytes(if send { order } else { &[] });
+            write(&mut w, if send { order } else { &[] });
         }
-        w.bytes(end);
+        write(&mut w, end);
+    }
+    for proof in proofs {
+        budget = budget.checked_sub(4 + proof.len()).ok_or("peer proof too large")?;
+        w.bytes(&proof);
     }
     let bytes = w.finish();
     if bytes.len() > MAX_PEER_BODY {
@@ -220,7 +270,8 @@ pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> 
     if body.len() > MAX_PEER_BODY {
         return None;
     }
-    let mut r = BinReader::new(body.strip_prefix(MAGIC)?);
+    let v2 = content_type(body)? == MIME;
+    let mut r = BinReader::new(&body[MAGIC.len()..]);
     let meta = r.slice(MAX_PEER_BODY)?;
     let (from, mut messages): (Option<PeerId>, Vec<WireMsg>) = serde_json::from_slice(meta).ok()?;
     if from != sender || from.is_some() && messages.len() > 1 {
@@ -248,40 +299,61 @@ pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> 
             }
             charge(&mut budget, n, 0)?;
             let mut raw = Vec::new();
-            for _ in 0..n {
-                let literal = r.slice(budget)?;
-                budget -= literal.len();
+            let read = |r: &mut BinReader<'_>, raw: &mut Vec<u8>, budget: &mut usize| {
+                if v2 && split {
+                    return packed::append(r, raw, budget);
+                }
+                let literal = r.slice(*budget)?;
+                *budget -= literal.len();
                 raw.extend_from_slice(literal);
+                Some(())
+            };
+            for _ in 0..n {
+                read(&mut r, &mut raw, &mut budget)?;
                 let id = r.fixed::<32>()?;
-                let supplied = r.slice(crate::book::MOST_ITEMS.min(budget))?;
-                let order = if supplied.is_empty() {
+                let max = crate::book::MOST_ITEMS.min(budget);
+                let supplied = if v2 {
+                    Bytes::from(packed::read(&mut r, max)?)
+                } else {
+                    Bytes::copy_from_slice(r.slice(max)?)
+                };
+                if supplied.is_empty() {
                     let Some(order) = cache.orders.get(&id) else {
                         missing.insert(id);
                         continue;
                     };
-                    order.as_ref()
+                    budget = budget.checked_sub(order.len())?;
+                    raw.extend_from_slice(order);
                 } else {
-                    if !supplied.starts_with(FLOW) || *blake3::hash(supplied).as_bytes() != id {
+                    if !supplied.starts_with(FLOW) || *blake3::hash(&supplied).as_bytes() != id {
                         return None;
                     }
-                    learned.push(supplied);
-                    supplied
-                };
-                budget = budget.checked_sub(order.len())?;
-                raw.extend_from_slice(order);
+                    budget -= supplied.len();
+                    raw.extend_from_slice(&supplied);
+                    learned.push((id, supplied));
+                }
             }
-            let end = r.slice(budget)?;
-            budget -= end.len();
-            raw.extend_from_slice(end);
+            read(&mut r, &mut raw, &mut budget)?;
             *payload = raw.into();
             Some(())
         })?;
     }
+    if v2 {
+        for field in messages.iter_mut().filter_map(proof) {
+            if !field.is_empty() || !field.canonical() {
+                return None;
+            }
+            budget = budget.checked_sub(4)?;
+            let raw = r.slice(budget)?;
+            budget -= raw.len();
+            *field = raw.into();
+        }
+    }
     if !r.is_empty() {
         return None;
     }
-    for order in learned {
-        cache.keep(Bytes::copy_from_slice(order));
+    for (id, order) in learned {
+        cache.keep_verified(id, order);
     }
     if !missing.is_empty() {
         return Some(Read::Missing(missing));
@@ -293,7 +365,8 @@ pub(super) fn decode(body: &[u8], sender: Option<PeerId>, cache: &mut Cache) -> 
 }
 
 pub(super) fn sender(body: &[u8]) -> Option<PeerId> {
-    let mut r = BinReader::new(body.strip_prefix(MAGIC)?);
+    content_type(body)?;
+    let mut r = BinReader::new(&body[MAGIC.len()..]);
     let (from, _): (PeerId, IgnoredAny) = serde_json::from_slice(r.slice(MAX_PEER_BODY)?).ok()?;
     Some(from)
 }

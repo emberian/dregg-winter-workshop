@@ -872,7 +872,7 @@ impl Seat {
         // ([`Chain::vouch`], [`Chain::of_batch`]), and it has asked for that batch ([`Common::check_bodies`]). Were there one, this member would not vote for it.
         let chosen = self.calls.iter().find(|x| x.round == round && ready(x) && above(x)).ok_or("a call")?;
         let body = if fast(chosen) { c.bodies.as_ref().and_then(|all| all.get(&chosen.batch)) } else { c.body_at(number) };
-        let Some(public) = body.map(|b| PayloadBytes::from(match b { std::borrow::Cow::Owned(b) => b.public, std::borrow::Cow::Borrowed(b) => b.public.clone() })) else { return Ok(vec![]) };
+        let Some(public) = body.map(|b| b.public.clone()) else { return Ok(vec![]) };
         let (all, rest) = std::mem::take(&mut self.calls).into_iter().partition::<Vec<_>, _>(|x| x.round <= round);
         self.calls = rest;
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
@@ -2485,7 +2485,7 @@ mod tests {
             let (prev, pair) = k.before(0).unwrap();
             let (blind, availability) = BlindBatch::new(c.com.lane(0, 0), prev, pair, vec![], vec![], made_by(&digest, &key.verifying_key().to_bytes(), slot)).unwrap();
             let block = k.unproved(&key, slot, [slot, 1, 2, 3], Some((blind.root(), blind.next_pair()))).unwrap();
-            c.may_vote(&crate::core::Block { public: digest, ..block }, &crate::core::Body { blind, availability, public, shows: Shows::default() })
+            c.may_vote(&crate::core::Block { public: digest, ..block }, &crate::core::Body { blind, availability, public: public.into(), shows: Shows::default() })
         };
         let good = PublicPart { slot, ..PublicPart::default() };
         let early = PublicPart { rotation: Some(crate::l1::clean::Rotation { committee: [1; 32], epoch_key_hash: [2; 32] }), ..good.clone() };

@@ -370,7 +370,13 @@ impl WalRecord {
                 out.push(9);
                 put_u64(&mut out, *seq);
                 out.extend_from_slice(header_bytes);
-                put_bytes(&mut out, script);
+                // Enforce the same size limit on append, compaction and replay.
+                // A script too large to read must not fit by being packed.
+                if script.len() > MAX_PAYLOAD {
+                    put_bytes(&mut out, script);
+                } else {
+                    crate::wire::packed::write(&mut out, script);
+                }
                 put_bytes(&mut out, beside);
             }
             WalRecord::CommitteeFloor { seq, pairs } => {
@@ -515,7 +521,14 @@ impl WalRecord {
                 let whole = Whole { bytes: take_u64(&mut b)?, root: take::<50>(&mut b)? };
                 WalRecord::LedgerBase { seq, whole, beside: take_vec(&mut b)? }
             }
-            9 => WalRecord::LedgerStep { seq: take_u64(&mut b)?, header_bytes: take::<HEADER_BYTES>(&mut b)?, script: take_vec(&mut b)?, beside: take_vec(&mut b)? },
+            9 => {
+                let seq = take_u64(&mut b)?;
+                let header_bytes = take::<HEADER_BYTES>(&mut b)?;
+                let mut r = crate::wire::BinReader::new(b);
+                let script = crate::wire::packed::read(&mut r, MAX_PAYLOAD)?;
+                b = r.0;
+                WalRecord::LedgerStep { seq, header_bytes, script, beside: take_vec(&mut b)? }
+            }
             10 => WalRecord::CommitteeFloor { seq: take_u64(&mut b)?, pairs: take_u32(&mut b)? },
             8 => WalRecord::WatchtowerPreconf { preconf: Preconf::from_bytes(&take::<PRECONF_BYTES>(&mut b)?)?, signature: take::<64>(&mut b)? },
             11 => WalRecord::WitnessAnchorSeal {
@@ -1242,6 +1255,54 @@ mod tests {
         state.apply(&WalRecord::CommitteeFloor { seq: 8, pairs: 0 });
         assert!(state.round_releases.is_empty());
         assert!(wal.record_round_release(&mut state, 7, 1, b, || panic!()).is_err());
+    }
+
+    #[test]
+    fn packed_steps_reopen_and_old_steps_still_read() {
+        let mut script = vec![0, 255, 0];
+        let legacy = br#"{"slot":1,"inbox":0,"deposits":[],"items":[],"prices":[0,0,0],"keys":["AB","zz"],"flow_paid_hex":"0"}"#;
+        script.extend_from_slice(legacy);
+        script.extend_from_slice(&crate::book::PublicPart {
+            keys: vec![vec![0xab; 1 << 16].into()],
+            opened_ggm_hex: vec![vec![0xfe; 1 << 17].into()],
+            ..Default::default()
+        }.to_bytes());
+        script.extend_from_slice(b"00AAbbXXX123");
+        let step = WalRecord::LedgerStep { seq: 7, header_bytes: [8; HEADER_BYTES], script: script.clone(), beside: vec![9] };
+        let mut old = vec![9];
+        put_u64(&mut old, 7);
+        old.extend_from_slice(&[8; HEADER_BYTES]);
+        put_bytes(&mut old, &script);
+        put_bytes(&mut old, &[9]);
+        let packed = step.to_bytes();
+        assert!(packed.len() * 10 < old.len() * 6);
+        for bytes in [&old, &packed] {
+            assert_eq!(WalRecord::from_bytes(bytes).unwrap(), step);
+            assert!(WalRecord::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        wal.append(&step).unwrap();
+        drop(wal);
+        let (mut wal, records) = Wal::open(dir.path()).unwrap();
+        assert_eq!(records, [step.clone()]);
+        wal.compact(&records).unwrap();
+        drop(wal);
+        assert_eq!(Wal::open(dir.path()).unwrap().1, [step]);
+
+        let mut field = vec![];
+        crate::wire::packed::write(&mut field, &script);
+        let read = |b, max| crate::wire::packed::read(&mut crate::wire::BinReader::new(b), max);
+        let expanded = read(&field, script.len()).unwrap();
+        assert_eq!(expanded, script);
+        let restored = &expanded[3..3 + legacy.len()];
+        assert_eq!(crate::book::PublicPart::locked(restored).unwrap(), crate::book::PublicPart::locked(legacy).unwrap());
+        assert!(read(&field, script.len() - 1).is_none());
+        for cut in [0, 3, 4, 20, field.len() - 1] {
+            assert!(read(&field[..cut], usize::MAX).is_none());
+        }
+        assert!(read(&[4, 0, 0, 128, 255, 255, 255, 255], MAX_PAYLOAD).is_none());
+        assert!(read(&[4, 0, 0, 128, 0, 0, 0, 128], MAX_PAYLOAD).is_none());
     }
 
     fn sample_records() -> Vec<WalRecord> {

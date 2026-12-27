@@ -90,6 +90,8 @@ pub enum PeerId {
 // Low-level Bounds-Checked Binary Cursor (`BinWriter` / `BinReader`)
 // ============================================================================
 
+pub(crate) mod packed;
+
 pub struct BinWriter(pub Vec<u8>);
 
 // The cover preimage and its opening are shared by settlement proofs and
@@ -3065,6 +3067,10 @@ pub struct PreconfReceipt {
 pub struct HexBytes(Arc<[u8]>, Option<Arc<str>>);
 
 impl HexBytes {
+    pub(crate) fn canonical(&self) -> bool {
+        self.1.is_none()
+    }
+
     // Some historical consumers used hex::decode without trimming.
     pub(crate) fn strict(&self) -> Option<&[u8]> {
         if self.1.as_ref().is_some_and(|s| s.len() != 2 * self.len()) {
@@ -3235,13 +3241,17 @@ pub(crate) fn legacy_payment<'de, D: serde::Deserializer<'de>>(d: D) -> Result<O
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PayloadBytes(Arc<Vec<u8>>);
 
+impl std::ops::Deref for PayloadBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 impl PayloadBytes {
     pub fn as_slice(&self) -> &[u8] {
         &self.0
-    }
-
-    pub(crate) fn into_vec(self) -> Vec<u8> {
-        Arc::unwrap_or_clone(self.0)
     }
 }
 
