@@ -264,6 +264,9 @@ impl Request {
     }
 }
 
+/// The mode of [`HeldNotes`]: a note is shown on the clean list and off the bad one.
+const BOTH_LISTS: u8 = 2;
+
 impl Reading {
     /// The prover's job, of the innocent notes and whole-note openings in order, each with the randomness `seed` gives. `None` when nothing is to be proved.
     pub fn job(&self, seed: impl Fn(u8) -> [u8; 32]) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
@@ -281,6 +284,7 @@ impl Reading {
             sets: self.sets.lists(),
             notes: self.held.iter().enumerate().map(make(0)).collect(),
             opened: self.opened.iter().enumerate().map(make(base)).collect(),
+            mode: BOTH_LISTS,
         };
         job.to_bytes().map(Some).ok_or_else(|| "The ledger's proofs have parameters this wallet does not know.".into())
     }
@@ -313,11 +317,11 @@ impl Disclosure {
         }
         let (memo, scope, sets) = (s.memo(), reader_scope(&s.audience, &s.challenge.0), Roots { clean_root: s.clean_root.0, bad_gap_root: s.bad_gap_root.0 });
         let innocent_checks = s.names.iter().zip(&self.proofs[..s.names.len()]).map(|(name, proof)| {
-            Bytes(HeldCheck { profile: s.profile.of(), depth: s.depth, sets, scope, anchor: s.anchor.0, memo, name: name.0, innocence: proof.0.clone() }.to_bytes())
+            Bytes(HeldCheck { profile: s.profile.of(), depth: s.depth, sets, scope, anchor: s.anchor.0, memo, name: name.0, innocence: proof.0.clone(), mode: BOTH_LISTS }.to_bytes())
         });
         let opened_checks = s.openings.iter().zip(&self.proofs[s.names.len()..]).map(|(o, proof)| {
             let single_sets = singleton_roots(o.leaf_index.0, &o.commitment.0);
-            Bytes(HeldCheck { profile: s.profile.of(), depth: OPENED_POI_DEPTH, sets: single_sets, scope, anchor: s.anchor.0, memo, name: o.name.0, innocence: proof.0.clone() }.to_bytes())
+            Bytes(HeldCheck { profile: s.profile.of(), depth: OPENED_POI_DEPTH, sets: single_sets, scope, anchor: s.anchor.0, memo, name: o.name.0, innocence: proof.0.clone(), mode: BOTH_LISTS }.to_bytes())
         });
         Ok(Verified { innocent: s.names.len(), opened: opened.len(), checks: innocent_checks.chain(opened_checks).collect() })
     }
