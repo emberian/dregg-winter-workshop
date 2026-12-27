@@ -71,6 +71,10 @@ def emitBook (dir : String) : IO Unit := do
 def main (args : List String) : IO Unit :=
   match args with
   | ["--cpi-join", dest] => SolanaSquared.CpiJoin.emit dest
+  | ["--cpi-join", dest, left, right] => do
+    let some l := left.toNat? | throw (IO.userError "expected a count before the pair")
+    let some r := right.toNat? | throw (IO.userError "expected a count after the pair")
+    SolanaSquared.CpiJoin.emit dest l r
   | ["--hiding", dir] => do writeChild dir (← TransparentHiding.childOf dir)
   | ["--mosaic-leg", source, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
