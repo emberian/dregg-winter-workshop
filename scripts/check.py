@@ -115,7 +115,7 @@ def serve_repo(name):
 
 serve_repo("")
 SLICE, SLICE_GB, FLOOR_GB = "dwwcheck.slice", HERE.get("slice_gb", 80), 25
-CARGO = "nightly-2026-09-17-x86_64-unknown-linux-gnu"     # cargo alone; rustc is the pinned one
+CARGO = I.UNITING     # cargo alone; rustc is the pinned one
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2397,9 +2397,9 @@ def setup():
     pin = re.search(r'channel = "([^"]+)"', I.git("show", "main:rust-toolchain.toml"))[1]
     rustc = tc / f"{pin}-x86_64-unknown-linux-gnu/bin/rustc"
     # Cargo reads this file above both trees. One crate is resolved with the whole workspace's features, so that
-    # `-p <crate>` finds what the follower built; the large crates at the top are compiled with little optimisation.
+    # `-p <crate>` finds what the follower built. Let the workspace manifest set the same package
+    # optimisation levels for this snapshot as for the batch and pool.
     (W / ".cargo/config.toml").write_text(f'[build]\nrustc = "{rustc}"\n[unstable]\nfeature-unification = true\n[resolver]\nfeature-unification = "workspace"\n'
-                                          + "".join(f"[profile.test.package.{c}]\nopt-level = 1\n" for c in I.QUICK)
                                           + (f'[env]\nGLSLANG = "{W}/tools/g14/glslang:{W}/tools/g16/glslang"\nGLSLC = "{W}/tools/bin/glslc"\n' if POOL else ""))
 
 

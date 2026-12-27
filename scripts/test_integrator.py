@@ -114,6 +114,19 @@ class ProgramRelay(unittest.TestCase):
 
 
 class TestInputs(unittest.TestCase):
+    def test_desk_uses_batch_cargo_and_the_workspace_test_profile(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(check, "W", Path(d)), \
+                patch.object(check, "POOL", None), patch.object(check, "REPO", ""), \
+                patch.object(I, "git", return_value='channel = "1.99.1"'):
+            for name in ("repo.git", ".cargo", "bin"):
+                (Path(d) / name).mkdir()
+            check.setup()
+            self.assertIn(f"/{I.UNITING}/bin/cargo", (Path(d) / "bin/cargo").read_text())
+            config = (Path(d) / ".cargo/config.toml").read_text()
+            self.assertIn("/1.99.1-x86_64-unknown-linux-gnu/bin/rustc", config)
+            self.assertIn('feature-unification = "workspace"', config)
+            self.assertNotIn("[profile.test", config)
+
     def test_book_refresh_and_vault_replacement_each_change_the_key(self):
         with tempfile.TemporaryDirectory() as d, patch.object(check, "BASE", Path(d)), patch.object(check, "GENS", Path(d)):
             so = Path(d) / "sbf/current/solana_squared_sbf.so"
