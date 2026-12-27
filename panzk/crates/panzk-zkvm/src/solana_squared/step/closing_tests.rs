@@ -86,7 +86,7 @@ fn swap_batch(by_order: bool) -> (Root, Batch, ProvenLeg, Option<OrdersLegs>) {
     let (auth, orders) = if by_order {
         let order = Order { market: POOL, asset: TOKEN, sell: false, amount: 10_000, least: 1, fee: fee as u64, last: 3 };
         let signature = buyer.sign(0, &order.said(&INST, &BUYER, 0)).unwrap();
-        let filled = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, paid: out.paid[0], slot: b.ledger().slot, signature };
+        let filled = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, limit: None, paid: out.paid[0], slot: b.ledger().slot, signature };
         assert_eq!(order.moves(out.paid[0]), Some(pays));
         let proof = orders::prove(&INST, &tx, &ZERO, &[filled], [8; 32]).unwrap();
         (Auth::Claimed, Some(OrdersLegs { shape: descriptor("orders"), proof }))
@@ -245,7 +245,7 @@ fn an_order_closes_with_the_market_that_filled_it() {
     let honest = Order { market: POOL, asset: TOKEN, sell: false, amount: 10_000, least: 1, fee: 25, last: 3 };
     let proof = |order: Order, paid: u64, tx: &Root, before: &Root| {
         let signature = buyer.sign(0, &order.said(&INST, &BUYER, 0)).unwrap();
-        let filled = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, paid, slot: 0, signature };
+        let filled = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, limit: None, paid, slot: 0, signature };
         OrdersLegs { shape: descriptor("orders"), proof: orders::prove(&INST, tx, before, &[filled], [8; 32]).unwrap() }
     };
     let taken = |o: &OrdersLegs| book.run(&INST, &keys, &s.batch, &[Shown::Traded(o, &s.claim, &s.leg)]);
@@ -600,8 +600,8 @@ fn signed_clmm_and_orderbook_settle_in_one_root() {
     use super::super::span::recursive::{Discharge, RootStatement, Settlement, registration};
     use crate::solana_squared::evidence::{Proof, StepChain, World};
     use crate::solana_squared::fission_child::{CLMM, ORDERBOOK, ProvedPool, key_of};
-    use crate::solana_squared::fission_clmm::{ClmmKey, ClmmPool, Tick};
-    use crate::solana_squared::fission_lob::{Answer, LobKey, Orderbook, SCALE, Slot};
+    use crate::solana_squared::fission_clmm::{ClmmKey, ClmmOrder, ClmmPool, Tick};
+    use crate::solana_squared::fission_lob::{LobOp, Answer, LobKey, Orderbook, SCALE, Slot};
     use dsig_solana_wire::bridge_vault::RootPublicFrame;
     use dsig_solana_wire::ssqbdec1::Frame;
 
@@ -643,8 +643,11 @@ fn signed_clmm_and_orderbook_settle_in_one_root() {
     let mut b = Batch::new(inst, funded.ledger());
     b.deposit(BUYER, 50_000).unwrap();
     let ask = Ask { sell: false, amount: 10_000, least: 1 };
-    let (c, cl) = ProvedPool::prove_clmm(&ClmmKey { terms: TERMS, asset: TOKEN }, names[0], &clmm, &[ask.into()], [2; 32]).unwrap();
-    let (o, ob) = ProvedPool::prove_orderbook(&LobKey { terms: TERMS, asset: TOKEN, makers: vec![] }, names[1], &book, &[ask.into()], [3; 32]).unwrap();
+    let bounds = [2u128 << 64, u128::from(SCALE + 1)];
+    let clmm_order = ClmmOrder { ask, limit: Some(bounds[0]) };
+    let take = LobOp::Take { ask, limit: Some(SCALE + 1) };
+    let (c, cl) = ProvedPool::prove_clmm(&ClmmKey { terms: TERMS, asset: TOKEN }, names[0], &clmm, &[clmm_order], [2; 32]).unwrap();
+    let (o, ob) = ProvedPool::prove_orderbook(&LobKey { terms: TERMS, asset: TOKEN, makers: vec![] }, names[1], &book, &[take], [3; 32]).unwrap();
     assert!(c.steps > 1 && o.steps > 1);
     let Answer::Paid(paid) = o.answers[0] else { unreachable!() };
     let keys = keys();
@@ -654,8 +657,9 @@ fn signed_clmm_and_orderbook_settle_in_one_root() {
         assert!(paid > 0);
         let order = Order { market: venues[i], asset: TOKEN, sell: false, amount: ask.amount, least: ask.least, fee: 25, last: 9 };
         let nonce = i as u64;
-        let signature = buyer.sign(nonce, &order.said(&inst, &BUYER, nonce)).unwrap();
-        let owner = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, paid, slot: b.ledger().slot, signature };
+        let limit = Some(bounds[i]);
+        let signature = buyer.sign(nonce, &order.said_with_limit(&inst, &BUYER, nonce, limit)).unwrap();
+        let owner = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, limit, paid, slot: b.ledger().slot, signature };
         let legs = vec![
             StepLeg { key: BUYER, commitment: ZERO, moves: order.moves(paid).unwrap(), auth: Auth::Claimed },
             StepLeg { key: venues[i], commitment: com, moves: Moves { lamports: gained[0], asset: TOKEN, amount: gained[1] }, auth: Auth::Claimed },

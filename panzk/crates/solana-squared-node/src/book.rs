@@ -65,6 +65,7 @@ use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
 use panzk_zkvm::solana_squared::fission::{self, Ask, Filled, Order, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_child;
+use panzk_zkvm::solana_squared::fission_clmm::ClmmOrder;
 #[cfg(test)]
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 #[cfg(test)]
@@ -461,11 +462,17 @@ impl Env {
             MempoolAction::FlowCurveOrder { .. } if self.claimless && self.pool.as_ref().is_some_and(|p| !p.shielded.on_l1()) => Err(NOTES_UNSHOWN.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.claimless && !self.proved => Err(CLAIMLESS.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.proved && self.pool.as_ref().is_none_or(|p| p.proved.is_none()) => Err(NO_PROVED_POOL.into()),
-            MempoolAction::Market { act: MarketAct::Order { venue, signer_pubkey_hex, limit, .. } }
+            MempoolAction::Market { act: MarketAct::Order { venue, signer_pubkey_hex, .. } }
                 if self.proved && self.markets.as_ref().and_then(|e| e.proved_market(venue)).is_some() => {
-                if limit.is_some() { return Err("the signed order proof supports a minimum payout but no price limit".into()); }
                 if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
                 Ok(())
+            }
+            MempoolAction::Market { act } if self.proved && self.markets.as_ref().is_some_and(|e| e.personal(act)) => {
+                match act {
+                    MarketAct::Quote { signer_pubkey_hex, .. } | MarketAct::Order { signer_pubkey_hex, limit: Some(_), .. }
+                        if signer_pubkey_hex.is_empty() => Ok(()),
+                    _ => Err("a one-time signature and explicit price for a personal listing".into()),
+                }
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } | MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } }
                 if self.proved => Err("the batch proof covers takers only. Maker and range changes cannot settle here".into()),
@@ -2726,6 +2733,11 @@ struct Asked {
     order: orders::Filled,
 }
 
+fn request(f: &orders::Filled) -> ClmmOrder {
+    let o = f.order;
+    ClmmOrder { ask: Ask { sell: o.sell, amount: o.amount, least: o.least }, limit: f.limit }
+}
+
 /// Bytes of a batch's actions, as the public part has them. The public part goes in hex in one message to each member with what the batch's receiver needs beside it
 /// ([`crate::net::MAX_PEER_BODY`]), and in one record of the sequencer's log. An improvement of a contract is the largest action, with 8 MiB.
 pub const MOST_ITEMS: usize = 16 << 20;
@@ -3865,7 +3877,7 @@ impl Work {
     fn trade_proved(&mut self, env: &Env, asked: &[Asked], prove: bool) -> Result<Vec<u64>, String> {
         let market = asked.first().ok_or("no orders")?.order.order.market;
         if asked.iter().any(|a| a.order.order.market != market) { return Err("orders for different markets".into()); }
-        let asks: Vec<Ask> = asked.iter().map(|a| Ask { sell: a.order.order.sell, amount: a.order.order.amount, least: a.order.order.least }).collect();
+        let asks: Vec<_> = asked.iter().map(|a| request(&a.order)).collect();
         let o = self.fill_proved(env, market, &asks, prove)?;
         if o.paid.len() != asked.len() { return Err("missing order payouts".into()); }
         let (mut legs, mut proofs, mut fee) = (Vec::new(), Vec::new(), 0u64);
@@ -4734,6 +4746,10 @@ impl Draft {
                 }
                 Ok(Step::GgEnvelope(pkt))
             }
+            MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
+                let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
+                Ok(Step::Moves { told, back: None })
+            }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
@@ -4975,12 +4991,16 @@ impl Draft {
     /// An order that a one-time key signed, for the pool whose orders the proof of a batch takes in.
     fn order(&self, env: &Env, a: &MempoolAction, item: Option<usize>) -> Result<Asked, String> {
         let p = env.pool.as_ref().and_then(|p| p.proved.as_ref()).ok_or(NO_PROVED_POOL)?;
-        let (market, asset, owner_key, sell, amount, least, fee, until, signature_hex) = match a {
+        let (market, asset, owner_key, sell, amount, least, limit, fee, until, signature_hex) = match a {
             MempoolAction::FissionOrder { owner_key, sell, amount, least, fee, until, signature_hex, .. } =>
-                (p.at, p.key.asset, owner_key, sell, amount, least, fee, until, signature_hex),
-            MempoolAction::Market { act: MarketAct::Order { venue, owner_key, sell, amount, least, limit: None, fee, until, signature_hex, .. } } => {
+                (p.at, p.key.asset, owner_key, sell, amount, least, None, fee, until, signature_hex),
+            MempoolAction::Market { act: MarketAct::Order { venue, owner_key, sell, amount, least, limit, fee, until, signature_hex, .. } } => {
                 let e = env.markets.as_ref().filter(|e| e.proved_market(venue).is_some()).ok_or(UNREAD)?;
-                (*venue, e.asset, owner_key, sell, amount, least, fee, until, signature_hex)
+                let price = limit.as_deref().map(|p| p.parse::<u128>().map_err(|_| "invalid price limit")).transpose()?;
+                if *venue == e.book && price.is_some_and(|p| p > u128::from(u64::MAX)) {
+                    return Err("the book price limit must fit one word".into());
+                }
+                (*venue, e.asset, owner_key, sell, amount, least, price, fee, until, signature_hex)
             }
             _ => return Err("not a signed order".into()),
         };
@@ -4991,7 +5011,7 @@ impl Draft {
         if l.slot > *until {
             return Err("an order past its last slot".into());
         }
-        let order = orders::Filled { key: *owner_key, commitment, vk, order, paid: 0, slot: l.slot, signature };
+        let order = orders::Filled { key: *owner_key, commitment, vk, order, limit, paid: 0, slot: l.slot, signature };
         if order.signature.nonce != v.nonce || !order.good(&env.inst) {
             return Err("the owner's signature of an order, by the one-time key of its account's number".into());
         }
@@ -4999,7 +5019,7 @@ impl Draft {
             return Err("this batch has all the orders it can: send it for the next".into());
         }
         // After the orders that this batch has already: the pool takes them in their order, all or none.
-        let asks: Vec<Ask> = self.orders.iter().map(|a| &a.order.order).filter(|o| o.market == market).chain([&order.order]).map(|o| Ask { sell: o.sell, amount: o.amount, least: o.least }).collect();
+        let asks: Vec<_> = self.orders.iter().map(|a| &a.order).filter(|o| o.order.market == market).chain([&order]).map(request).collect();
         self.w.can_fill(env, market, &asks)?;
         let needs = if *sell { [*fee, *amount] } else { [amount.checked_add(*fee).ok_or("an amount")?, 0] };
         if order.order.moves(0).is_none() || net(&v.port, NATIVE) < i128::from(needs[0]) || net(&v.port, asset) < i128::from(needs[1]) {
@@ -5563,6 +5583,10 @@ impl Draft {
         match &a {
             // The seats sum the orders of the inputs that they sealed, and what an envelope holds is in none of those.
             MempoolAction::FlowCurveOrder { .. } => Err("an order of the flow curve in an envelope: it is encrypted as it is, so send it by itself".into()),
+            MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
+                tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
+                Ok(())
+            }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => {
                 let o = self.order(env, &a, None)?;
                 self.held.insert(o.order.key);

@@ -25,6 +25,8 @@ use super::{Asset, Digest, Key, LegStatement};
 use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 
+pub mod personal;
+
 const FUEL: u64 = 1 << 32;
 /// Lean `lobPoolTag`.
 const BOOK_TAG: u64 = u64::from_le_bytes(*b"lob-book");

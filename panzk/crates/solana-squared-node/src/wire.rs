@@ -2027,15 +2027,26 @@ fn read_child_leg(r: &mut BinReader<'_>) -> Option<ChildLeg> {
 /// An order that a one-time key signed, and what it was paid.
 fn write_ordered(w: &mut BinWriter, f: &OrderFilled) {
     [&f.key, &f.commitment, &f.vk, &f.order.market].into_iter().for_each(|k| w.root(k));
-    w.bool(f.order.sell);
+    // Preserve the unbounded byte encoding. Bit one introduces two price words.
+    w.u8(u8::from(f.order.sell) | (u8::from(f.limit.is_some()) << 1));
+    if let Some(price) = f.limit {
+        w.u64(price as u64);
+        w.u64((price >> 64) as u64);
+    }
     [f.order.asset, f.order.amount, f.order.least, f.order.fee, f.order.last, f.paid, f.slot].into_iter().for_each(|n| w.u64(n));
     w.bytes(&f.signature.to_bytes());
 }
 
 fn read_ordered(r: &mut BinReader<'_>) -> Option<OrderFilled> {
-    let (key, commitment, vk, market, sell) = (r.root()?, r.root()?, r.root()?, r.root()?, r.bool()?);
+    let (key, commitment, vk, market, how) = (r.root()?, r.root()?, r.root()?, r.root()?, r.u8()?);
+    let sell = how & 1 != 0;
+    let limit = match how {
+        0 | 1 => None,
+        2 | 3 => Some(u128::from(r.u64()?) | (u128::from(r.u64()?) << 64)),
+        _ => return None,
+    };
     let order = ProvedOrder { market, sell, asset: r.u64()?, amount: r.u64()?, least: r.u64()?, fee: r.u64()?, last: r.u64()? };
-    Some(OrderFilled { key, commitment, vk, order, paid: r.u64()?, slot: r.u64()?, signature: Signature::from_bytes(r.slice(1 << 16)?)? })
+    Some(OrderFilled { key, commitment, vk, order, limit, paid: r.u64()?, slot: r.u64()?, signature: Signature::from_bytes(r.slice(1 << 16)?)? })
 }
 
 #[test]

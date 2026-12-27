@@ -78,7 +78,11 @@ impl ProofMode {
     }
 
     pub(crate) fn fission(env: &Env, state: &DeskState, at: &panzk_zkvm::solana_squared::step::Root) -> Self {
-        if env.proved && env.markets.as_ref().is_some_and(|e| e.has_proved_key(&state.ledger, at)) {
+        if env.proved && env.markets.as_ref().is_some_and(|e| {
+            e.has_proved_key(&state.ledger, at) || state.markets.as_ref()
+                .and_then(|m| m.books.get(at))
+                .is_some_and(|book| *at != e.book && e.known_listing(at, book, &state.ledger))
+        }) {
             L1Proof
         } else {
             CircuitChecked

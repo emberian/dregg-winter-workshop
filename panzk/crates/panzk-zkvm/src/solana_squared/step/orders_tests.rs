@@ -18,7 +18,7 @@ fn orders() -> Vec<Filled> {
             let (keys, key, order) = (Keys::new([i; 32]), [i as u64, 0, 0, 0], order(sell, least));
             let nonce = 3 * i as u64;
             let signature = keys.sign(nonce, &order.said(&INST, &key, nonce)).unwrap();
-            Filled { key, commitment: [i as u64; 4], vk: keys.vk(), order, paid, slot: 9, signature }
+            Filled { key, commitment: [i as u64; 4], vk: keys.vk(), order, limit: None, paid, slot: 9, signature }
         })
         .collect()
 }
@@ -53,7 +53,7 @@ fn owners_get_what_they_signed_for() {
     assert!(count(0).is_none() && count(4).is_none());
     let two = count(2).unwrap();
     assert_eq!((two.outs[0], two.settled_root == exec.statement.settled_root), (2, false));
-    let second = 12 + 24;
+    let second = 12 + 28;
     for (what, i) in [
         ("the account", 0),
         ("the key", 8),
@@ -129,4 +129,33 @@ fn payments_require_the_whole_claim_block_and_anchor() {
     let full_sigs: Vec<_> = full_signers.iter().enumerate().map(|(i, k)| k.sign(1, &group.said(&INST, &full_claims, i).unwrap()).unwrap()).collect();
     let full_exec = execute(&INST, &BEFORE, group.arena(&INST, &full_claims, &full_sigs).unwrap()).unwrap();
     assert!(SemTileCounts::of(&full_exec).fits(room()), "{:?} vs {:?}", SemTileCounts::of(&full_exec), room());
+}
+
+#[test]
+fn signed_limits_are_the_second_block_of_exactly_one_order() {
+    let mut l = orders();
+    let price = (21u128 << 64) + 13;
+    let f = &mut l[1];
+    // Use a fresh key for this message, distinct from the unbounded fixture.
+    let keys = Keys::new([77; 32]);
+    f.vk = keys.vk();
+    f.limit = Some(price);
+    f.signature = keys.sign(6, &f.order.said_with_limit(&INST, &f.key, 6, f.limit)).unwrap();
+    assert!(f.good(&INST));
+    let exec = run(&INST, &TX, &BEFORE, &l).unwrap();
+    let expected = chain(&[[0, 1_000, 700, 900], [3, 1_000, 800, 800], [13, 21, 0, 0], [1, 1_000, 2_000, 0]]);
+    assert_eq!(exec.statement.outs[0], 3);
+    assert_eq!(exec.statement.outs[10..], expected);
+    assert!(SemTileCounts::of(&exec).fits(room()));
+    let heap = arena(&TX, &l).unwrap();
+    for offset in [23, 24, 25] {
+        let mut bad = heap.clone();
+        bad[12 + 28 + offset] ^= 1;
+        assert!(execute(&INST, &BEFORE, bad).is_err(), "changed limit word {offset}");
+    }
+    for bad in [None, Some(13), Some(price + 1)] {
+        l[1].limit = bad;
+        assert!(!l[1].good(&INST));
+        assert!(run(&INST, &TX, &BEFORE, &l).is_err());
+    }
 }

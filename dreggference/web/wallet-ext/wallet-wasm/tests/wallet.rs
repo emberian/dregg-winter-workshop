@@ -1655,6 +1655,44 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
         assert!(sign(&tampered_until, &r["shown"]).is_err());
     }
 
+    // Both limbs and the presence bit are part of approval and of the signature.
+    let mut bounded = make(2, json!(["0", "1"]), None, false, 100, 1, 45);
+    bounded["update"]["what"]["order"]["limit"] = json!(["13", "21"]);
+    let reviewed = review(&bounded);
+    assert!(text_of(&reviewed).contains(&((21u128 << 64) + 13).to_string()));
+    let signed = sign(&bounded, &reviewed["shown"]).unwrap();
+    let sig = Signature::from_bytes(&un(&signed["auth"][0])).unwrap();
+    let digest = chain(&[inst, here_root, word(&market), [7, 2, 100, 1], [5000, 45, 2, 20], [13, 21, 0, 0]]);
+    assert!(sig_ok(&word(&mine), 2, &digest, &sig));
+    for altered in [json!(null), json!(["13", "0"]), json!(["12", "21"])] {
+        bounded["update"]["what"]["order"]["limit"] = altered;
+        assert!(sign(&bounded, &reviewed["shown"]).is_err());
+    }
+
+    // One order book, exact transaction receipts and exact actor legs.
+    for (i, slip, cash, qty) in [
+        (3u64, [7, 1_000_000, 100, 0, 1, 0, (-100i64) as u64, 0], -5000i64, -100i64),
+        (4, [2, 40, 40, 40, 1_000_000, 0, 0, 0], -5040, 40),
+        (5, [7, 1_000_000, 0, 0, 1, 40, 60, 0], -4960, 60),
+    ] {
+        let mut req = make(i, json!([(i-1).to_string()]), None, false, 1, 1, 50);
+        req["update"]["what"] = json!({"listing":{"market":hex(&market),"asset":"7","slip":slip.map(|v|v.to_string())}});
+        let r = review(&req);
+        assert!(r["refused"].is_null(), "{r}");
+        let signed = sign(&req, &r["shown"]).unwrap();
+        let sig = Signature::from_bytes(&un(&signed["auth"][0])).unwrap();
+        let salt = chain(&[slip[..4].try_into().unwrap(), slip[4..].try_into().unwrap()]);
+        let tx = solana2_wallet::engine::step::tx_of(&salt, &[], &[word(&market), here_root]);
+        let com = [1, 0, 0, 0];
+        let digest = chain(&[tx, here_root, com, [cash as u64, 7, qty as u64, 0], com, word(&mine), inst, [1, i, 50, 0]]);
+        assert!(sig_ok(&word(&mine), i, &digest, &sig));
+        for index in 0..8 {
+            let mut bad = req.clone();
+            bad["update"]["what"]["listing"]["slip"][index] = json!((slip[index] ^ 1).to_string());
+            assert!(sign(&bad, &r["shown"]).is_err());
+        }
+    }
+
     // Invalid parameters are refused before signing.
     let mut bad_lamports = make(0, json!([]), None, false, 100, 1, 10);
     bad_lamports["update"]["lamports"] = json!("1");

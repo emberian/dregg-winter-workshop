@@ -2,7 +2,8 @@
 //! A taker signs the same order for each of the three ProofFission books.
 //! The account key pins the book, the rates and the traded asset. Only the
 //! pool itself is in the concentrated-pool statement. There are no writable
-//! range positions or maker slots under these keys.
+//! range positions or maker slots under these keys. Personal books use a
+//! separate bound key and the maker account is part of every opening.
 
 use super::*;
 use panzk_zkvm::solana_squared::{
@@ -58,7 +59,7 @@ impl Markets {
     pub(super) fn fixed_openings(&self, e: &MarketsEnv) -> bool {
         self.clmm.ranges.is_empty() && self.clmm.over == Default::default() && self.clmm.next == 0
             && self.clmm.grown.len() == self.clmm.pool.ticks.len() && self.clmm.grown.iter().all(|n| *n == 0)
-            && self.books.len() == 1 && self.books.get(&e.book).is_some_and(|b| {
+            && self.books.len() <= MOST_BOOKS && self.books.get(&e.book).is_some_and(|b| {
                 b.key.terms == e.terms && b.key.asset == e.asset && b.key.makers == [wide(&holding(&e.house, 0))]
             })
     }
@@ -71,38 +72,46 @@ pub(crate) struct Fill {
     pub proof: Option<ProvedPool>,
 }
 
-fn orders(asks: &[Ask]) -> Vec<ClmmOrder> {
-    asks.iter().copied().map(ClmmOrder::from).collect()
+fn unlimited(orders: &[ClmmOrder]) -> Result<Vec<Ask>, String> {
+    orders.iter().map(|o| o.limit.is_none().then_some(o.ask).ok_or_else(|| "this pool has no price limit".into())).collect()
+}
+
+fn takes(orders: &[ClmmOrder]) -> Result<Vec<LobOp>, String> {
+    orders.iter().map(|o| {
+        let limit = o.limit.map(u64::try_from).transpose().map_err(|_| "a book price must fit one word")?;
+        Ok(LobOp::Take { ask: o.ask, limit })
+    }).collect()
 }
 
 impl Work {
     /// Preview only those orders that will share this transaction.
-    pub(crate) fn can_fill(&self, env: &Env, at: Root, asks: &[Ask]) -> Result<(), String> {
+    pub(crate) fn can_fill(&self, env: &Env, at: Root, orders: &[ClmmOrder]) -> Result<(), String> {
         let p = env.pool.as_ref().and_then(|p| p.proved).ok_or("no proved pool")?;
         if at == p.at {
-            return fission::replay(&p.key, &self.state.proved_pool.ok_or("no pool opening")?, asks)
+            return fission::replay(&p.key, &self.state.proved_pool.ok_or("no pool opening")?, &unlimited(orders)?)
                 .map(drop).ok_or_else(|| "an order the pool has no lane for".into());
         }
         // A single order may cross several ticks or consume several slots.
         // Check the entire walk, including earlier orders in this transaction,
         // before taking the owner's nonce or committing any opening.
         let (e, m) = self.venues_ref(env)?;
-        m.proof_steps(e, at, asks).map(drop)
+        m.walk_steps(e, at, orders).map(drop)
     }
 
     /// Called under Work::try_append so a failed owner leg or a full batch
     /// rolls back the opening together with its ledger account.
-    pub(crate) fn fill_proved(&mut self, env: &Env, at: Root, asks: &[Ask], prove: bool) -> Result<Fill, String> {
+    pub(crate) fn fill_proved(&mut self, env: &Env, at: Root, orders: &[ClmmOrder], prove: bool) -> Result<Fill, String> {
         let p = env.pool.as_ref().and_then(|p| p.proved).ok_or("no proved pool")?;
         let seed = env.seed(b"proved pool", &[&self.state.ledger.commitment(), &self.state.seq.to_le_bytes(), &address_of(&at)]);
         let moves = |[lamports, amount]: [i64; 2], asset| Moves { lamports, asset, amount };
         if at == p.at {
+            let asks = unlimited(orders)?;
             let pool = self.state.proved_pool.ok_or("no pool opening")?;
             let (o, proof) = if prove {
-                let (o, l) = ProvedPool::prove(&p.key, p.shape, &pool, asks, seed).map_err(why)?;
+                let (o, l) = ProvedPool::prove(&p.key, p.shape, &pool, &asks, seed).map_err(why)?;
                 (o, Some(l))
             } else {
-                (fission::run(&p.key, &pool, asks).map_err(why)?.0, None)
+                (fission::run(&p.key, &pool, &asks).map_err(why)?.0, None)
             };
             self.state.proved_pool = Some(o.after);
             return Ok(Fill { commitment: o.after.commitment(), moves: moves(o.gained, p.key.asset), paid: o.paid, proof });
@@ -111,18 +120,17 @@ impl Work {
         let shape = e.proved_market(&at).ok_or("no proved venue here")?;
         let m = self.state.markets.as_mut().ok_or("no venue opening")?;
         if at == e.clmm {
-            let orders = orders(asks);
             let (o, proof) = if prove {
-                let (o, l) = ProvedPool::prove_clmm(&e.clmm_key, shape, &m.clmm.pool, &orders, seed).map_err(why)?;
+                let (o, l) = ProvedPool::prove_clmm(&e.clmm_key, shape, &m.clmm.pool, orders, seed).map_err(why)?;
                 (o, Some(l))
             } else {
-                (fission_clmm::run(&e.clmm_key, &m.clmm.pool, &orders).map_err(why)?.0, None)
+                (fission_clmm::run(&e.clmm_key, &m.clmm.pool, orders).map_err(why)?.0, None)
             };
             m.clmm.pool = o.after;
             Ok(Fill { commitment: m.clmm.pool.commitment(), moves: moves(o.gained, e.asset), paid: o.paid, proof })
         } else {
             let b = m.books.get_mut(&at).ok_or("no book opening")?;
-            let ops: Vec<_> = asks.iter().copied().map(LobOp::from).collect();
+            let ops = takes(orders)?;
             let (o, proof) = if prove {
                 let (o, l) = ProvedPool::prove_orderbook(&b.key, shape, &b.book, &ops, seed).map_err(why)?;
                 (o, Some(l))
@@ -145,14 +153,18 @@ impl Markets {
     /// The quote and admission use the same verifier dimensions. A walk can
     /// exceed them even with one order, after the pool price reaches one end.
     pub(super) fn proof_steps(&self, e: &MarketsEnv, at: Root, asks: &[Ask]) -> Result<usize, String> {
+        self.walk_steps(e, at, &asks.iter().copied().map(ClmmOrder::from).collect::<Vec<_>>())
+    }
+
+    fn walk_steps(&self, e: &MarketsEnv, at: Root, asks: &[ClmmOrder]) -> Result<usize, String> {
         e.proved_market(&at).ok_or("no proved venue here")?;
-        let walk = |prefix: &[Ask]| -> Result<Option<usize>, String> {
+        let walk = |prefix: &[ClmmOrder]| -> Result<Option<usize>, String> {
             let (steps, exec, room) = if at == e.clmm {
-                let (o, exec) = fission_clmm::run(&e.clmm_key, &self.clmm.pool, &orders(prefix)).map_err(why)?;
+                let (o, exec) = fission_clmm::run(&e.clmm_key, &self.clmm.pool, prefix).map_err(why)?;
                 (o.steps, exec, fission_child::clmm_room())
             } else {
                 let b = self.books.get(&at).ok_or("no book opening")?;
-                let ops: Vec<_> = prefix.iter().copied().map(LobOp::from).collect();
+                let ops = takes(prefix)?;
                 let (o, exec) = fission_lob::run(&b.key, &b.book, &ops).map_err(why)?;
                 (o.steps, exec, fission_child::orderbook_room())
             };
@@ -165,5 +177,110 @@ impl Markets {
             return Err(crate::book::NO_ROOM.into());
         }
         Err("this order exceeds one venue proof at the current price. Send a smaller order".into())
+    }
+}
+
+// One market account per maker. The house uses the batched orders path.
+// A personal book pins its owner even after cancellation. It never accepts
+// an unproved leg or a native maker witness.
+use fission_lob::personal;
+use panzk_zkvm::solana_squared::step::{closing, sig_ok, Signature};
+
+impl MarketsEnv {
+    pub(crate) fn personal(&self, act: &MarketAct) -> bool {
+        self.personal_shape.is_some() && match act {
+            MarketAct::Order { venue, .. } => *venue != self.book && *venue != self.clmm,
+            MarketAct::Quote { book, .. } => *book != self.book && *book != self.clmm,
+            _ => false,
+        }
+    }
+
+    fn listing_key(&self) -> PoolKey { PoolKey { terms: self.terms, asset: self.asset } }
+
+    pub(super) fn listing_home(&self, owner: Root) -> Option<(Root, Root)> {
+        let vk = fission_child::key_of(&self.listing_key(), self.personal_shape?).bound_vk();
+        let empty = personal::Listing { owner, book: Orderbook::EMPTY }.commitment();
+        Some((vk, empty))
+    }
+
+    pub(crate) fn known_listing(&self, k: &Root, b: &Listing, ledger: &Ledger) -> bool {
+        let Some(owner) = b.key.makers.first().and_then(narrow) else { return false };
+        let Some((vk, _)) = self.listing_home(owner) else { return false };
+        let com = personal::Listing { owner, book: b.book }.commitment();
+        b.key.makers.len() == 1 && b.key.asset == self.asset && b.key.terms == self.terms
+            && b.book.ok() && b.book.backed() && b.book.slots != Orderbook::EMPTY.slots
+            && ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk) && v.commitment == wide(&com))
+    }
+}
+
+impl Work {
+    pub(crate) fn personal_fill(&mut self, env: &Env, act: &MarketAct) -> Result<Value, String> {
+        let (e, mut m) = self.venues(env)?;
+        if !e.personal(act) { return Err("no proved personal listing here".into()); }
+        let (market, actor, op, fee, until, signature) = match act {
+            MarketAct::Quote { book, owner_key, slot, ask, price, qty, fee, until, signature_hex, signer_pubkey_hex }
+                if signer_pubkey_hex.is_empty() => {
+                let quote = Quote { slot: *slot, ask: *ask, price: *price, qty: *qty };
+                (*book, *owner_key, LobOp::Quote { maker: 1, quote }, *fee, *until, signature_hex)
+            }
+            MarketAct::Order { venue, owner_key, sell, amount, least, limit: Some(limit), fee, until, signature_hex, signer_pubkey_hex }
+                if signer_pubkey_hex.is_empty() => {
+                let ask = Ask { sell: *sell, amount: *amount, least: *least };
+                let limit = Some(limit.parse::<u64>().map_err(|_| "a book price must fit one word")?);
+                (*venue, *owner_key, LobOp::Take { ask, limit }, *fee, *until, signature_hex)
+            }
+            _ => return Err("a personal listing needs a one-time signature and an explicit price".into()),
+        };
+        let posting = matches!(op, LobOp::Quote { quote: Quote { qty: 1.., .. }, .. });
+        let (number, mut b) = m.quoted(e, self.batch.ledger(), &market, &actor, posting)?;
+        let owner = b.key.makers.first().and_then(narrow).ok_or("no maker")?;
+        let opening = personal::Listing { owner, book: b.book };
+        if number.is_none() && !e.known_listing(&market, &b, self.batch.ledger()) {
+            return Err("no registered personal listing here".into());
+        }
+        let key = e.listing_key();
+        let action = personal::Action { market, actor, op };
+        let f = personal::preview(opening, &key, action).map_err(why)?;
+        let other = f.other(fee).ok_or("an amount")?;
+        let batch = &self.batch;
+        let v = vk_account(batch.ledger(), &actor)?;
+        let commitment = narrow(&v.commitment).ok_or("an account commitment")?;
+        let slot = batch.ledger().slot;
+        let sig = Signature::from_bytes(&crate::book::unhex("signature_hex", signature)?).ok_or("a one-time signature")?;
+        let word = batch.leg_digest_until(&f.tx, &actor, &commitment, &other, v.nonce, until).ok_or("a leg")?;
+        if slot > until || sig.nonce != v.nonce || !narrow(&v.vk).is_some_and(|vk| sig_ok(&vk, v.nonce, &word, &sig)) {
+            return Err("a signature for this listing, fill, nonce and last slot".into());
+        }
+        let shape = crate::core::listing_descriptor()?;
+        let registration = fission_child::key_of(&key, shape.digest());
+        let vk = registration.bound_vk();
+        if let Some(n) = number {
+            if self.batch.ledger().get(&market).and_then(Account::as_vk).is_none() {
+                self.register(vk);
+                if self.batch.create(vk, None, opening.commitment(), n).map_err(why)? != market {
+                    return Err("another listing address".into());
+                }
+            }
+        }
+        let place = vk_account(self.batch.ledger(), &market)?;
+        if place.vk != wide(&vk) || place.commitment != wide(&opening.commitment()) {
+            return Err("the listing key or opening has changed".into());
+        }
+        let seed = env.seed(b"personal listing", &[&address_of(&f.tx), &address_of(&opening.commitment()), &place.nonce.to_le_bytes(), &slot.to_le_bytes()]);
+        let (_, proof) = personal::prove(opening, &key, action, env.inst, place.nonce, slot, seed).map_err(why)?;
+        let leg = closing::ProvenLeg { key: registration, shape: (*shape).clone(), proof };
+        let call = closing::ProgramCall::from_node_bytes(&leg.node_bytes().map_err(why)?)?;
+        let legs = vec![
+            StepLeg { key: market, commitment: f.after.commitment(), moves: f.moves, auth: Auth::Claimed },
+            StepLeg { key: actor, commitment, moves: other, auth: Auth::SignedUntil(sig, until) },
+        ];
+        self.run_shown(&Transaction { salt: f.salt, legs, fee, ..Transaction::default() }, vec![Some(Proof::Proven(Box::new(call)))])?;
+        b.book = f.after.book;
+        if b.book.slots == Orderbook::EMPTY.slots { m.books.remove(&market); } else { m.books.insert(market, b); }
+        self.state.markets = Some(m);
+        Ok(match f.answer {
+            Answer::Moved(g) => json!({ "gained": g.map(|n| n.to_string()), "filled": g != [0; 2], "proof": true }),
+            Answer::Paid(n) => json!({ "paid": dec(n), "filled": n != 0, "proof": true }),
+        })
     }
 }

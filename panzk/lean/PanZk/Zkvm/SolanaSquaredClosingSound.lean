@@ -1652,8 +1652,8 @@ account's leg has all of them, each with what it was paid. So what the owner is 
 def Ordered (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (inst : Dg) (vk key before com : Dg) (d0 a d1 nonce slot : Word) : Prop :=
   ∃ (o : Filled) (all : List Filled) (market : Dg) (S : Nat → Word) (mk mb mc : Dg) (m0 m1 : Word), o ∈ all ∧ o.Good H Q inst market a ∧
     (vk = o.vk ∧ key = o.key ∧ before = o.com ∧ com = o.com ∧ d0 = o.lamports ∧ d1 = o.tokens ∧ nonce = o.nonce ∧ slot = o.slot) ∧
-    ProvenBy H Q Says S mk mb mc m0 a m1 ∧ S (nameWords + outsAt) = w64 all.length ∧ dgS S (nameWords + (outsAt + 3)) = chain H (all.map Filled.slip) ∧
-    ChainIn H Q Dg.zero (all.map Filled.slip)
+    ProvenBy H Q Says S mk mb mc m0 a m1 ∧ S (nameWords + outsAt) = w64 all.length ∧ dgS S (nameWords + (outsAt + 3)) = chain H (all.flatMap Filled.slips) ∧
+    ChainIn H Q Dg.zero (all.flatMap Filled.slips)
 
 /-- A payment is authorized for this exact leg, including the transaction,
 and for the whole block containing it. The paired market proof names the
@@ -1689,7 +1689,7 @@ theorem Traded.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) →
   obtain ⟨ns', name, base, mid, y, tx, key, a, nonce, slot, count, slips, S, en, hns', m, chk, st, leg, hcount, hslips, q, ex⟩ := h
   obtain rfl : ns' = ns := chain_eq nb hns' hns en
   rcases signed name m _ (sound base name chk) with conventional | payments
-  · obtain ⟨tx', market, asset, l, _, good, legs, c1, e1, c2, outs⟩ := conventional
+  · obtain ⟨tx', market, asset, l, _, _, good, legs, c1, e1, c2, outs⟩ := conventional
     rw [st.inst] at good legs c1 e1
     rw [st.acc] at c1 e1
     rw [st.mid] at e1
@@ -1698,7 +1698,7 @@ theorem Traded.shown (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) →
     have etx : tx = tx' := st.tx.symm.trans (Dg.ext t0 t1 t2 t3)
     have ekey : key = market := st.market.symm.trans (Dg.ext m0 m1 m2 m3)
     have ea : a = asset := st.asset.symm.trans as
-    have eslips : slips = chain H (l.map Filled.slip) := st.slips.symm.trans (Dg.ext s0 s1 s2 s3)
+    have eslips : slips = chain H (l.flatMap Filled.slips) := st.slips.symm.trans (Dg.ext s0 s1 s2 s3)
     have ecount : count = w64 l.length := st.count.symm.trans o0
     subst etx ekey ea
     have by_ : ByProof H Q C mem inst y := .inl ⟨_, _, _, _, _, _, leg⟩

@@ -237,14 +237,18 @@ fn eight_accounts_are_opened_in_one_batch() {
 
 impl Street {
     fn taker(&self, i: usize, venue: Root) -> MempoolAction {
+        self.bounded(i, venue, None)
+    }
+
+    fn bounded(&self, i: usize, venue: Root, limit: Option<u128>) -> MempoolAction {
         let owner_key = self.at[i];
         let until = self.t.state.ledger.slot + 3;
         let nonce = self.t.state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
         let order = orders::Order { market: venue, asset: self.pool().key.asset, sell: false, amount: SOL, least: 1, fee: FEE, last: until };
-        let signature = self.keys[i].sign(nonce, &order.said(&self.t.member.inst, &owner_key, nonce)).unwrap();
+        let signature = self.keys[i].sign(nonce, &order.said_with_limit(&self.t.member.inst, &owner_key, nonce, limit)).unwrap();
         MempoolAction::Market { act: MarketAct::Order {
             venue, owner_key, signer_pubkey_hex: String::new(), sell: false, amount: SOL, least: 1, fee: FEE, until,
-            limit: None, signature_hex: hex::encode(signature.to_bytes()),
+            limit: limit.map(|p| p.to_string()), signature_hex: hex::encode(signature.to_bytes()),
         } }
     }
 }
@@ -261,18 +265,19 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
         assert_eq!(v["takersOnly"], true);
     }
     assert!(page["clmm"]["ranges"].as_array().unwrap().is_empty());
-    let mut wrong = s.taker(0, clmm);
+    let bounds = [(1u128 << 96) - 1, u128::from(u64::MAX)];
+    let actions = vec![s.bounded(0, book, Some(bounds[1])), s.bounded(1, clmm, Some(bounds[0]))];
+    let mut wrong = actions[0].clone();
     let MempoolAction::Market { act: MarketAct::Order { venue, .. } } = &mut wrong else { unreachable!() };
-    *venue = book;
-    let mut limited = s.taker(1, book);
+    *venue = clmm;
+    let mut limited = actions[1].clone();
     let MempoolAction::Market { act: MarketAct::Order { limit, .. } } = &mut limited else { unreachable!() };
     *limit = Some("1".into());
     let bad = s.t.batch(&[], vec![wrong, limited], &[]);
     assert!(bad.results[0].as_ref().unwrap_err().contains("signature"));
-    assert!(bad.results[1].as_ref().unwrap_err().contains("price limit"));
+    assert!(bad.results[1].as_ref().unwrap_err().contains("signature"));
     assert!(bad.batch.claims().is_empty());
     let before = [s.has(0), s.has(1)];
-    let actions = vec![s.taker(0, book), s.taker(1, clmm)];
     let a = s.t.batch(&[], actions, &[]);
     for i in 0..2 {
         let paid: i128 = a.results[i].as_ref().unwrap()["paid"].as_str().unwrap().parse().unwrap();
@@ -289,6 +294,18 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
         let j = claims.iter().position(|c| matches!(c, Claim::Leg { key, .. } if *key == at)).unwrap();
         let Proof::Ordered(order) = &a.proofs[j-1] else { panic!("owner before venue") };
         assert_eq!(order.order.market, at);
+        assert_eq!(order.limit, Some(bounds[i]));
+        let mut wire = crate::wire::encode_claim_proof(&a.proofs[j - 1]).unwrap();
+        let Proof::Ordered(roundtrip) = crate::wire::decode_claim_proof(&wire).unwrap() else { unreachable!() };
+        assert_eq!(roundtrip.limit, order.limit);
+        assert!(roundtrip.good(&s.t.member.inst));
+        // Proof tag, four roots, then the direction and limit bits.
+        wire[1 + 4 * 32] |= 4;
+        assert!(crate::wire::decode_claim_proof(&wire).is_none());
+        let mut changed = a.proofs.clone();
+        let Proof::Ordered(f) = &mut changed[j - 1] else { unreachable!() };
+        f.limit = None;
+        assert!(all_shown(&mut s.t.member, claims, &changed, None).is_err());
         let Proof::ProvedPool(p) = &a.proofs[j] else { panic!("absent proof") };
         assert_eq!(p.shape, shapes[i]);
         let omitted = taken_in(&a.proofs).filter(|(i, _)| *i != j).collect::<Vec<_>>();
@@ -355,7 +372,7 @@ fn preflight_counts_all_the_ticks_and_slots_in_a_transaction() {
     for at in [e.clmm, e.book] {
         // No single order reaches its minimum. Each subsequent one
         // therefore walks the same levels from the original opening.
-        let asks = [Ask { sell: false, amount: 1_000 * SOL, least: 1_000 * SOL }; orders::ORDERS];
+        let asks = [ClmmOrder::from(Ask { sell: false, amount: 1_000 * SOL, least: 1_000 * SOL }); orders::ORDERS];
         let check = |n| d.w.can_fill(&s.t.sequencer, at, &asks[..n]);
         check(1).unwrap();
         let n = (2..=asks.len()).find(|&n| check(n).is_err()).expect("a walk beyond the proof room");
@@ -394,7 +411,7 @@ fn venue_quotes_and_admission_distinguish_an_oversized_walk_from_a_full_proof() 
     let too_large = clmm(limit + 1).unwrap_err();
     assert!(too_large.contains("smaller order"));
     let d = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
-    let check = |asks: &[Ask]| d.w.can_fill(&t.sequencer, at, asks);
+    let check = |asks: &[Ask]| d.w.can_fill(&t.sequencer, at, &asks.iter().copied().map(ClmmOrder::from).collect::<Vec<_>>());
     assert_eq!(check(&[ask(limit + 1)]).unwrap_err(), too_large);
     check(&[ask(limit)]).unwrap();
     check(&[ask(1)]).unwrap();
@@ -564,4 +581,84 @@ fn funded_root_payments_and_certificate_close_as_one_group() {
     crate::core::check_venue_root(&a.tape, &span);
     let replay = t.batch(&[], vec![action(&signatures)], &[]);
     assert!(replay.results[0].is_err() && replay.batch.claims().is_empty());
+}
+
+#[test]
+fn signed_buy_limits_stop_both_walks_and_charge_only_the_fee() {
+    let mut s = Street::new();
+    let e = s.t.member.markets.as_ref().unwrap();
+    let (clmm, book) = (e.clmm, e.book);
+    let before = [s.has(0), s.has(1)];
+    let openings = s.t.state.markets.clone();
+    let actions = vec![s.bounded(0, book, Some(1)), s.bounded(1, clmm, Some(1))];
+    let a = s.t.batch(&[], actions, &[]);
+    for i in 0..2 {
+        assert_eq!(a.results[i].as_ref().unwrap()["paid"], "0");
+        assert_eq!(s.has(i), [before[i][0] - i128::from(FEE), before[i][1]]);
+    }
+    let m = s.t.state.markets.as_ref().unwrap();
+    let old = openings.as_ref().unwrap();
+    assert_eq!(m.books, old.books);
+    assert_eq!(m.clmm, old.clmm);
+    all_shown(&mut s.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+}
+
+#[test]
+fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
+    use panzk_zkvm::solana_squared::fission_lob::{LobOp, Orderbook, Quote, SCALE, personal};
+    let mut s = Street::new();
+    let e = s.t.member.markets.clone().unwrap();
+    let buy = s.bounded(1, e.book, Some(u64::MAX.into()));
+    let start = s.t.batch(&[], vec![buy], &[]);
+    assert!(start.results[0].is_ok(), "{:?}", start.results);
+    let amount = u64::try_from(s.has(1)[1]).unwrap().min(40_000);
+    assert!(amount > 1);
+    let (maker, seller) = (s.at[0], s.at[1]);
+    let market = markets::own_book(&e, &s.t.state.ledger, &maker).0;
+    let key = PoolKey { terms: e.terms, asset: e.asset };
+    let quote = |qty| LobOp::Quote { maker: 1, quote: Quote { slot: 0, ask: false, price: SCALE, qty } };
+    let take = LobOp::Take { ask: Ask { sell: true, amount, least: 1 }, limit: Some(SCALE) };
+    let before = s.has(0);
+    let nonce = |s: &Street, k| vk_account(&s.t.state.ledger, &k).unwrap().nonce;
+    let count = nonce(&s, maker);
+    let mut expected = personal::Listing { owner: maker, book: Orderbook::EMPTY };
+    for (j, (i, op)) in [(0, quote(100_000)), (1, take), (0, quote(100_000 - amount)), (0, quote(0))].into_iter().enumerate() {
+        let actor = [maker, seller][i];
+        let n = nonce(&s, actor);
+        let until = s.t.state.ledger.slot + 2;
+        let f = personal::preview(expected, &key, personal::Action { market, actor, op }).unwrap();
+        let claim = Claim::Leg { tx: f.tx, key: actor, before: PLAIN, commitment: PLAIN, moves: f.other(FEE).unwrap(), slot: until, nonce: n, vk: s.keys[i].vk() };
+        let signature_hex = hex::encode(s.keys[i].sign(n, &claim.digest(&s.t.member.inst).unwrap()).unwrap().to_bytes());
+        let act = match op {
+            LobOp::Quote { quote: q, .. } => MarketAct::Quote { book: market, owner_key: actor, signer_pubkey_hex: String::new(), slot: q.slot, ask: q.ask, price: q.price, qty: q.qty, fee: FEE, until, signature_hex },
+            LobOp::Take { ask, .. } => MarketAct::Order { venue: market, owner_key: actor, signer_pubkey_hex: String::new(), sell: ask.sell, amount, least: 1, limit: Some(SCALE.to_string()), fee: FEE, until, signature_hex },
+        };
+        let mut bad = act.clone();
+        match &mut bad {
+            MarketAct::Quote { fee, .. } => *fee += 1,
+            MarketAct::Order { limit, .. } => *limit = Some((SCALE - 1).to_string()),
+            _ => unreachable!(),
+        }
+        let a = s.t.batch(&[], vec![MempoolAction::Market { act: bad }, MempoolAction::Market { act }], &[]);
+        assert!(a.results[0].is_err() && a.results[1].is_ok(), "{:?}", a.results);
+        assert_eq!(a.batch.claims().len(), 1);
+        assert_eq!(nonce(&s, actor), n + 1);
+        assert_eq!(nonce(&s, market), (j + 1) as u64);
+        expected = f.after;
+        let saved = s.t.state.to_bytes();
+        s.t.state = DeskState::from_bytes(&s.t.member, &saved).unwrap();
+        let books = &s.t.state.markets.as_ref().unwrap().books;
+        if j == 3 {
+            assert!(!books.contains_key(&market));
+        } else {
+            assert_eq!(books[&market].book, expected.book);
+        }
+        if j == 1 {
+            let mut changed = s.t.state.clone();
+            changed.markets.as_mut().unwrap().books.get_mut(&market).unwrap().book.slots[0].owed += 1;
+            assert!(DeskState::from_bytes(&s.t.member, &changed.to_bytes()).is_err());
+        }
+    }
+    assert_eq!(nonce(&s, maker), count + 3);
+    assert_eq!(s.has(0), [before[0] - i128::from(3 * FEE + amount), before[1] + i128::from(amount)]);
 }

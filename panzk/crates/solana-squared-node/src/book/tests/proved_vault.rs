@@ -20,6 +20,15 @@ const PLAIN: Root = [1, 0, 0, 0];
 /// real sBPF L1 proof vault in LiteSVM. Omitting or corrupting the proof is refused.
 #[test]
 fn fixed_clmm_and_orderbook_takers_settle_on_l1_proof_vault() {
+    settle_trades(false)
+}
+
+#[test]
+fn signed_limits_settle_on_l1_proof_vault() {
+    settle_trades(true)
+}
+
+fn settle_trades(bounded: bool) {
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions {
         max_seqs: 8,
@@ -40,7 +49,7 @@ fn fixed_clmm_and_orderbook_takers_settle_on_l1_proof_vault() {
     let mut t = Two::new(sequencer, member, state);
     assert!(t.member.proved && t.member.claimless);
 
-    let keys = [Keys::new([1; 32]), Keys::new([2; 32])];
+    let keys = (if bounded { [3, 4] } else { [1, 2] }).map(|seed| Keys::new([seed; 32]));
     let at = [0, 1].map(|i| home_of(&keys[i].vk(), None, &PLAIN, 0));
 
     // Batch 0: genesis pool + venue deposits (in exact bootstrap order) and create both trader accounts.
@@ -83,7 +92,8 @@ fn fixed_clmm_and_orderbook_takers_settle_on_l1_proof_vault() {
         let until = t.state.ledger.slot + 3;
         let nonce = t.state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
         let order = orders::Order { market: venue, asset, sell: false, amount: SOL, least: 1, fee: FEE, last: until };
-        let sig = keys[i].sign(nonce, &order.said(&t.member.inst, &owner_key, nonce)).unwrap();
+        let limit = bounded.then_some(if venue == clmm { (1u128 << 96) - 1 } else { u64::MAX.into() });
+        let sig = keys[i].sign(nonce, &order.said_with_limit(&t.member.inst, &owner_key, nonce, limit)).unwrap();
         MempoolAction::Market {
             act: MarketAct::Order {
                 venue,
@@ -94,7 +104,7 @@ fn fixed_clmm_and_orderbook_takers_settle_on_l1_proof_vault() {
                 least: 1,
                 fee: FEE,
                 until,
-                limit: None,
+                limit: limit.map(|p| p.to_string()),
                 signature_hex: hex::encode(sig.to_bytes()),
             },
         }
