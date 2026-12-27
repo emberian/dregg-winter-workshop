@@ -26,25 +26,25 @@ open PanZk.Zkvm.SolanaSquared.Book
 
 set_option autoImplicit false
 
-private abbrev U := W .u64
+abbrev U := W .u64
 
-private def blockAt (i : Nat) : SemM DW := do
+def blockAt (i : Nat) : SemM DW := do
   readD (← constW (BitVec.ofNat 64 (2*i)))
 
-private def different (x y : DW) : SemM Unit := do
+def different (x y : DW) : SemM Unit := do
   let lo ← (← x.a === y.a) &&w (← x.b === y.b)
   let hi ← (← x.c === y.c) &&w (← x.d === y.d)
   let eq ← lo &&w hi
   requireW (← ~w eq)
 
-private def approval (i : Nat) (vk m : DW) (nonce zero one : U) : SemM U := do
+def approval (i : Nat) (vk m : DW) (nonce zero one : U) : SemM U := do
   let a ← blockAt i
   requireLeW a.a one
   let present ← neZeroW a.a
   let _ ← withGuard present (signedM m vk nonce a.b a.c a.d zero legKeys)
   return a.a
 
-private def recentM (now window time value zero : U) : SemM U := do
+def recentM (now window time value zero : U) : SemM U := do
   amountM time
   amountM value
   requireLeW time now
@@ -52,7 +52,7 @@ private def recentM (now window time value zero : U) : SemM U := do
   let live ← now <w endTime
   muxW live value zero
 
-private def entry : SemM U := do
+def entry : SemM U := do
   let zero ← constW 0#64
   let one ← constW 1#64
   let two ← constW 2#64
@@ -136,11 +136,13 @@ private def entry : SemM U := do
     tail := (← consAllocW x tail).fromConsPtr
   return (← consAllocW root.fromHashPtr tail).fromConsPtr
 
+def entrySrc : SemSrc := SemM.regionC 0 "wallet_authority_port" 1 8 entry
+
 def book : SemBook where
   name := "wallet_authority_port"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
-  srcs := [SemM.regionC 0 "wallet_authority_port" 1 8 entry, climbSrc, sigSrc]
+  srcs := [entrySrc, climbSrc, sigSrc]
 
 def abi : StateAbi := ⟨4, 17⟩
 
