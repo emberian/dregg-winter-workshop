@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
+import { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
 import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
@@ -26,6 +27,8 @@ export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Pr
 export type Network = {
   /** `rpc` is Solana's, `sequencer` a node that serves wallets. */
   name: string; rpc: string; sequencer: string;
+  /** Independent, locally pinned compact gateways in mirror order. */
+  syncMirrors?: string[];
   /** The L1 vault's program and its address, the digest of the instance's configuration, its name in a step ledger, and the committee's first entry. */
   bridge: string; vault: string; chain: string; instance: string; anchor: string;
   /** Where the ledger runs Solana programs: what its messages are known by, and the programs, each fixed for good at its address on L1. */
@@ -43,7 +46,7 @@ export type Network = {
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -57,6 +60,15 @@ export function readNetwork(v: unknown): Network {
   if (tickets !== null && !of(tickets, 32)) throw new Error("tickets is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
   const sequencer = baseUrl(n.sequencer, "sequencer");
+  let syncMirrors: string[] | undefined;
+  if (n.syncMirrors !== undefined) {
+    if (!Array.isArray(n.syncMirrors) || n.syncMirrors.length < 2 || n.syncMirrors.length > 32) throw new Error("Choose 2 to 32 mirrors.");
+    syncMirrors = n.syncMirrors.map(v => baseUrl(v, "mirror"));
+    const all = [sequencer, ...syncMirrors];
+    if (new Set(all).size !== all.length || all.some(v => !["127.0.0.1", "localhost", "[::1]"].includes(new URL(v).hostname))) {
+      throw new Error("Private discovery requires distinct local gateways.");
+    }
+  }
   const l1EpochKey = n.l1EpochKey;
   if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length > 43136 ||
       !/^535351454b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 epoch key.");
@@ -72,7 +84,7 @@ export function readNetwork(v: unknown): Network {
     if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
     flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
   }
-  return { ...(l1EpochKey ? { l1EpochKey } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** What a page asks. `account` is the address it was given. */
@@ -371,12 +383,12 @@ export class Wallet {
       case "receive":
         await this.#allow(origin, "receive");
         await this.#unlocked(origin);
-        return this.core.call({ address: { nonce: r.nonce } });
+        return this.#receiving(r.nonce);
       case "notes":
       case "syncedNotes":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
-        return r.method === "syncedNotes" ? this.#synced(r.of, r.sync) : this.core.call({ holdings: { of: r.of, pins: await this.pins() } });
+        return r.method === "syncedNotes" ? this.#synced(r.of, r.sync) : this.holdings(r.of);
       case "claims":
         await this.#allow(origin, "viewNotes");
         await this.#unlocked(origin);
@@ -693,6 +705,63 @@ export class Wallet {
 
   /** What it has of a market whose claims add up, among the notes that the market has. */
   async claims(of: Record<string, unknown>): Promise<Claim[]> { return this.core.call({ claimHoldings: { of, pins: await this.pins() } }); }
+  /** The profile is pinned by the wallet. Never query a direct node as a
+   * fallback after a refusal. A local gateway holds independent hop tickets. */
+  async #syncRoutes(n: Network) {
+    const routes = [n.sequencer, ...n.syncMirrors!].map(url => new Node(url));
+    const identities = await Promise.all(routes.map(async node => {
+      const data = JSON.parse(new TextDecoder().decode(await node.octets("/relays")));
+      if (data?.ok?.relays !== 3 || !/^[0-9a-f]{64}$/.test(data.ok.worker)) throw new Error("Private discovery needs three-hop gateways.");
+      return data.ok.worker as string;
+    }));
+    if (new Set(identities).size !== routes.length) throw new Error("Each mirror needs a separate worker key.");
+    return routes;
+  }
+
+  async #active(n: Network, of: ShieldedAccount): Promise<ShieldedAccount> {
+    if (!Array.isArray(of.records) || of.recordsWhole !== true) throw new Error("Incomplete payment history.");
+    const records = of.records;
+    const routes = await this.#syncRoutes(n), server = routes[0]!;
+    const root = JSON.parse(new TextDecoder().decode(await server.octets("/sync/root"))).ok;
+    if (!root || !/^[0-9]{1,20}$/.test(root.epoch)) throw new Error("No certified note epoch.");
+    const { epoch, seq, pin, certificate } = root;
+    const replies = await Promise.all(routes.slice(1).map(async (mirror, i) => hex(await mirror.octets(`/sync/fmd/${i}/${epoch}`))));
+    const [indices, bytes] = this.core.call<[number[], string]>({ mirrorPlan: {
+      anchor: n.anchor, now: String(Math.floor(Date.now() / 1000)), epoch, seq, pin, certificate,
+      leaves: of.leaves, spent: of.spent, records, replies,
+    } });
+    if (!records.length) return of;
+    const table = unhex(bytes), width = table.length / records.length;
+    const picks = Array.from({ length: 16 }, (_, i) => indices[i] ?? 0);
+    const reader = await Desk.load(await (await fetch(chrome.runtime.getURL("names.wasm"))).arrayBuffer());
+    const random = hex(crypto.getRandomValues(new Uint8Array(32)));
+    const ask = reader.call({ noteRead: { pin, random, width, picks } }, table);
+    const { blob } = reader.call("noteFinish", await server.octets("/sync/vpir/" + epoch, ask.blob));
+    if (blob.length !== width * picks.length || blob.some((b, i) => b !== table[picks[Math.floor(i / width)]! * width + i % width])) {
+      throw new Error("The private reply disagrees with the certified payment archive.");
+    }
+    // Extra hits, including all legacy entries, are recovered from the
+    // authenticated setup snapshot without changing the traffic shape.
+    const chosen = indices.map((at, slot) => {
+      if (slot >= picks.length) return records[at];
+      const row = blob.subarray(slot * width, (slot + 1) * width);
+      // commitment | position | diversified KEM | body | memo size | memo
+      const end = width - 65, length = row[width - 25]!;
+      return { commitment: hex(row.subarray(0, 32)), leafIndex: String(new DataView(row.buffer, row.byteOffset).getBigUint64(32, true)),
+        ciphertext: hex(row.subarray(40, end)), body: hex(row.subarray(end, end + 40)),
+        sealed: length ? hex(row.subarray(width - 24, width - 24 + length)) : null };
+    });
+    return { ...of, records: chosen };
+  }
+
+  async #receiving(nonce: string): Promise<{ address: string; ownerRoot: string }> {
+    const n = await this.network();
+    if (!n?.syncMirrors) return this.core.call({ address: { nonce } });
+    const [server] = await this.#syncRoutes(n);
+    const { epoch } = await server!.buckets("0");
+    return this.core.call({ mirrorAddress: { nonce, epoch, vault: n.vault, mirrors: n.syncMirrors.length } });
+  }
+
   #sync: Promise<unknown> = Promise.resolve();
   holdings(of: ShieldedAccount): Promise<Holding[]> { return this.#synced(of); }
   #synced(of: ShieldedAccount): Promise<Holding[]>;
@@ -702,6 +771,10 @@ export class Wallet {
       const n = await this.network();
       if (!n) throw new Error("No network is pinned.");
       const pins = await this.pins();
+      if (n.syncMirrors) {
+        if (sync && (sync.prefix !== null || sync.from.some(x => x !== 0))) return null;
+        of = await this.#active(n, of);
+      }
       const result = sync && this.core.call<[string, [Holding[], string]] | null>({ syncRecords: { of, pins, from: sync.from, prefix: sync.prefix } });
       if (result === null) return null;
       const [holdings, scope] = result?.[1] ?? this.core.call<[Holding[], string]>({ holdingsWithScope: { of, pins } });
@@ -721,7 +794,7 @@ export class Wallet {
     this.#sync = run.catch(() => {});
     return run;
   }
-  async receive(nonce: bigint): Promise<string> { return this.core.call<{ address: string }>({ address: { nonce: String(nonce) } }).address; }
+  async receive(nonce: bigint): Promise<string> { return (await this.#receiving(String(nonce))).address; }
 
   // --- Credentials ---
 

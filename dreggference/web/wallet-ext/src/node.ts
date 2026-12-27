@@ -77,14 +77,15 @@ type SnapshotRow = { seq: string; data_hex: string };
 export type L1Snapshot = { settled: string; from: string; vault_hex: string; records: SnapshotRow[]; inbox: SnapshotRow[]; witness_hex: string; light_hex: string };
 
 const gateways = new Map<string, Promise<boolean>>();
-/** Whether what answers at a node's address is the gateway of two relays (`solana-squared onion-gateway`), which is on this machine or nowhere. Then nobody but the node is asked for anything: whoever
+/** Whether what answers at a node's address is the local relay gateway (`solana-squared onion-gateway`), which is on this machine or nowhere. Then nobody but the node is asked for anything: whoever
  *  else is would see this machine's address beside what the wallet asks about. An address of this machine that does not answer is no "no". */
 export function behindRelays(node: string): Promise<boolean> {
   if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(node).hostname)) return Promise.resolve(false);
   let is = gateways.get(node);
   if (!is) {
     is = asked(node + "/relays", "The node", undefined, LOOK).then(v => {
-      if ((v.ok as { relays?: unknown } | undefined)?.relays === 2) return true;
+      const hops = (v.ok as { relays?: unknown } | undefined)?.relays;
+      if (hops === 2 || hops === 3) return true;
       // A plain local node returns its normal missing-path response.
       if (v.error === "no such thing here") return false;
       throw new Unanswered("Cannot determine whether this node is a relay gateway.");
@@ -320,7 +321,15 @@ export class Node {
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */
-  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> { return this.#ask(path, JSON.stringify(encode(body))); }
+  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> {
+    // The public faucet accepts a diversified address. Keep the optional
+    // directory key local. Faucet records use the legacy recovery path.
+    const base = 2 * (16 + 4 * 384 + 32);
+    if (path === "/faucet" && typeof body.address === "string" && body.address.slice(base, base + 16) === "535351464d443031") {
+      body = { ...body, address: body.address.slice(0, base) };
+    }
+    return this.#ask(path, JSON.stringify(encode(body)));
+  }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }
   /** Whether a contract would take a circuit. It signs nothing and changes nothing. */

@@ -310,3 +310,14 @@ fn check(anchor: &[u8; ANCHOR_BYTES], p: &Package) -> Result<Checked, String> {
         soundness_bits: p.plan.soundness_bits as u32,
     })
 }
+
+/// The committee behind the locally pinned entry also signs a complete
+/// payment archive. Check the clock, roster, stake and exact message.
+pub(crate) fn note_archive(anchor: &[u8; ANCHOR_BYTES], now: u64, wire: &[u8], message: impl FnOnce(u64) -> Vec<u8>) -> Option<[u8; 32]> {
+    let roster = entry(anchor).ok()?;
+    let mut r = Reader(wire);
+    let minute = u64::from_le_bytes(*r.take::<8>()?);
+    let cert = r.cert()?;
+    let msg = message(minute);
+    (r.0.is_empty() && cert.signatures.windows(2).all(|w| w[0].0 < w[1].0) && (now / 60).abs_diff(minute) <= 1 && certified(&roster, &msg, &cert)).then_some(roster.instance)
+}

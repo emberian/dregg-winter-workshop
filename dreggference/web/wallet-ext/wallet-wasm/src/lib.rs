@@ -208,6 +208,10 @@ choice! {
         Recovery(guardian::Recovery),
         /// A payment address of this wallet.
         Address { nonce: json::Num },
+        MirrorAddress { nonce: json::Num, vault: Hex<32>, epoch: json::Num, mirrors: usize },
+        MirrorPlan(notes::Archive),
+        MirrorMemo(notes::MirrorMemo),
+        MirrorCapability { vault: Hex<32>, epoch: json::Num, mirrors: usize, index: usize },
         /// The payments to this wallet among `records`.
         Scan { records: Vec<notes::Record>, scope: Hex<32> },
         /// The notes of this wallet in a shielded account.
@@ -325,6 +329,10 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::VerifyClearing { of } => out(of.check()?),
         Call::Link { vault, seed } => out(update::link(&vault.0, &seed.0)),
         Call::Recovery(r) => out(r.check()?),
+        Call::MirrorAddress { nonce, vault, epoch, mirrors } => with_keys(|k| out(k.notes().mirror_address(nonce.0, &vault.0, epoch.0, mirrors)?)),
+        Call::MirrorCapability { vault, epoch, mirrors, index } => with_keys(|k| out(k.notes().mirror_capability(&vault.0, epoch.0, mirrors, index)?)),
+        Call::MirrorMemo(a) => out(a.seal().ok_or("Invalid JoinSplit recipient or payment.")?),
+        Call::MirrorPlan(a) => with_keys(|k| out(k.notes().select(a).ok_or("The payment archive or mirror replies did not verify.")?)),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
         Call::BucketCursor { anchor, address } => out(spend::bucket_cursor(&anchor, &address)),

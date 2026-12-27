@@ -43,15 +43,26 @@ pub fn flag(pk: &MultiKeyFmdPublicKey, vault: &Hash, epoch: u64, frame: &[u8], s
 pub fn payment(to: &[u8], asset: u64, amount: u64, coins: &Hash) -> Option<(super::DrgPool5Note, NoteRecord, Vec<u8>)> {
     let (addr, extra) = recipient(to)?;
     let (note, record) = super::pay_to(&addr, asset, amount, coins).ok()?;
-    let mut wire = record.kem.to_vec();
-    if let Some((context, key)) = extra {
-        let (vault, epoch) = context_of(context)?;
-        let frame = [&wire[..], &record.body].concat();
-        let tag = flag(&key, vault, epoch, &frame, &*Zeroizing::new(note.preimage()));
-        wire.extend(context);
-        wire.extend(tag);
-    }
+    let wire = match extra {
+        Some((context, key)) => {
+            let (vault, epoch) = context_of(context)?;
+            tagged(&record, &note, &key, vault, epoch)
+        }
+        None => record.kem.to_vec(),
+    };
     Some((note, record, wire))
+}
+
+/// Both external payments and self-deposits use the same sidecar.
+pub fn tagged(record: &NoteRecord, note: &super::DrgPool5Note, key: &MultiKeyFmdPublicKey, vault: &Hash, epoch: u64) -> Vec<u8> {
+    let mut wire = record.kem.to_vec();
+    let frame = [&wire[..], &record.body].concat();
+    let tag = flag(key, vault, epoch, &frame, &*Zeroizing::new(note.preimage()));
+    wire.extend(MAGIC);
+    wire.extend(vault);
+    wire.extend(epoch.to_le_bytes());
+    wire.extend(tag);
+    wire
 }
 
 fn context_of(context: &[u8]) -> Option<(&Hash, u64)> {
@@ -115,11 +126,19 @@ pub fn filter(key: &ServerDetectionKey, pin: Hash, entries: &[Entry]) -> MirrorR
     key.scan_epoch_bytes(pin, entries.iter().map(|e| (e.tag(), &e.payment)))
 }
 
-pub fn pack(r: &MirrorReply) -> Vec<u8> {
+/// Public GETs must not give a third party the intersection. Each snapshot
+/// has a single canonical answer for this key. Mask its words separately
+/// for every (key, snapshot, size) using a domain-separated SHAKE stream.
+/// The wallet authenticates the entire reply by recomputing it below.
+pub fn pack(key: &ServerDetectionKey, r: &MirrorReply) -> Vec<u8> {
     let mut out = vec![r.server as u8];
     out.extend(r.snapshot);
     out.extend((r.records as u64).to_le_bytes());
-    for w in &r.words { out.extend(w.to_le_bytes()); }
+    let mut mask = Zeroizing::new(vec![0; 8 * r.words.len()]);
+    super::shake256_parts(&[b"SSQ/FMD/answer/v1", &key.to_bytes()[..], &out], &mut mask);
+    for (word, block) in r.words.iter().zip(mask.chunks_exact(8)) {
+        out.extend(word.to_le_bytes().iter().zip(block).map(|(a,b)| a ^ b));
+    }
     out
 }
 
@@ -134,7 +153,7 @@ pub fn candidates(secret: &MultiKeyFmdSecret, pin: Hash, vault: &Hash, epoch: u6
     let mut replies = Vec::new();
     for (key, wire) in keys.iter().zip(wires) {
         let expected = filter(key, pin, entries);
-        if pack(&expected) != *wire { return None; }
+        if pack(key, &expected) != *wire { return None; }
         replies.push(expected);
     }
     let mut picks = secret.intersect_epoch(&pin, entries.len(), &replies)?;

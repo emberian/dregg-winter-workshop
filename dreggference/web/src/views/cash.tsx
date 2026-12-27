@@ -291,15 +291,16 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
 
 export function Discovery(p: { chain: Chain; session: Session }) {
   const history = () => p.chain.state()?.of;
+  const mirrors = () => (p.chain.network() as { syncMirrors?: string[] } | undefined)?.syncMirrors?.length;
   return <details class="settings">
     <summary>Note discovery, {bad(p.session.view()?.batch) ? "Verification failed" : !p.session.showing() ? "Hidden" :
-      history()?.recordsWhole === false ? "Partial history" : "Local scan"}</summary>
+      history()?.recordsWhole === false ? "Partial history" : mirrors() ? "Split-key sync" : "Local scan"}</summary>
     <Facts of={[
       ["Shielded pool", "DRGPOOL5"],
       ["Payment records", history() ? String(history()!.records.length) : "Unavailable"],
-      ["Split-key discovery", "Four mirrors unavailable in this wallet"],
+      ["Discovery", mirrors() ? `${mirrors()} mirrors · 16 private reads` : "On this device"],
     ]} />
-    <p class="fine">This browser checks payment records locally. The node sees when you sync. <a href="#/docs/privacy">What stays private</a></p>
+    <p class="fine">{mirrors() ? "Your wallet checks the signed payment history, compares mirror results and verifies encrypted replies before opening notes. The first sync downloads the encrypted archive." : "This browser checks payment records locally. The node sees when you sync."} <a href="#/docs/privacy">What stays private</a></p>
   </details>;
 }
 

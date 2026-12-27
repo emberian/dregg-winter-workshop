@@ -69,6 +69,8 @@ fn said_of_pin(e: &PetnameError) -> String {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Call {
     V2(v2::Call),
+    NoteRead { pin: String, random: String, width: usize, picks: [usize; oblivious_naming::remote::notes::READS] },
+    NoteFinish,
     /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
     /// chain and number, of the studio's commitment and of the digest of the doors that take a credential.
     Root { root: String, letters_chain: String, letters: String, studio: String, doors: String, account: String, state: String, instance: String },
@@ -130,6 +132,7 @@ enum Asking {
 #[derive(Default)]
 pub struct Desk {
     v2: v2::Reader,
+    notes: Option<oblivious_naming::remote::notes::NoteRead>,
     root: Option<DirectoryRoot>,
     whole: Option<WholeDirectory>,
     tables: Option<Tables>,
@@ -187,6 +190,22 @@ impl Desk {
     pub fn call(&mut self, request: &[u8], blob: &[u8]) -> Result<Answer, String> {
         let none = Ok((Value::Null, vec![]));
         match serde_json::from_slice(request).map_err(|e| format!("Not a request: {e}"))? {
+            Call::NoteRead { pin, random, width, picks } => {
+                self.notes = None;
+                if !(1..=4096).contains(&width) || blob.len() % width != 0 || blob.len() > 64 << 20 {
+                    return Err("Invalid payment table.".into());
+                }
+                let rows = blob.chunks_exact(width).map(<[u8]>::to_vec).collect::<Vec<_>>();
+                let (q, pending) = oblivious_naming::remote::notes::NoteRead::ask(
+                    &bytes("snapshot", &pin)?, &rows, &picks, &bytes("randomness", &random)?,
+                ).map_err(|e| said(&e))?;
+                self.notes = Some(pending);
+                Ok((Value::Null, q))
+            }
+            Call::NoteFinish => {
+                let read = self.notes.take().ok_or("No private read is pending.")?;
+                Ok((Value::Null, read.finish(blob).map_err(|e| said(&e))?.concat()))
+            }
             Call::V2(call) => self.v2.call(call, blob),
             Call::Root { root, letters_chain, letters, studio, doors, account, state, instance } => {
                 let lies = "The node's directory of names is not the ledger's.";
