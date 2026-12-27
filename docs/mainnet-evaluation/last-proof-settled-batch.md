@@ -118,7 +118,7 @@ That is 24 times fewer units. The two batches are not the same one, and the two 
 
 | | |
 |---|---|
-| Sources | `1d0465462`, with the change that landed as `27e8f00b03` and a test that records balances |
+| Sources | `1d0465462`, with the changes that landed as `27e8f00b03` and `388312b59d` |
 | `vault_node.so`, 56,432 bytes | SHA-256 `590081e84aca27c9bce5589190e778cd9aa76a69ef2b641f50e38ef28c3753c9` |
 | `last_proof.so`, 320,880 bytes | SHA-256 `1b15ce2746879655a19bd4931b974d3e16da8648ad865f3b0b854cab826cd36e` |
 | Circuit | `36fb7e3bebbfccc8cf62f3f0ab1d1534d65af7a390299854249edba97b892819`, 2¹⁸ rows |
@@ -127,7 +127,7 @@ That is 24 times fewer units. The two batches are not the same one, and the two 
 
 The totals here were added up again from the chain's own `getTransaction` answers. In each transaction, what the accounts lost together is the fee.
 
-The test that made the run is not in the tree yet, so nobody can repeat it from a checkout.
+The test that made the run is [`live_multiprocess_custody_batch_settles_with_last_proof`](../../panzk/crates/solana-squared-node/tests/custody_live_batch.rs) (`388312b59d`).
 
 ## What the theorem says
 
