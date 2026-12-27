@@ -1066,13 +1066,15 @@ staged_unit_runs() {
     || die "$1 runs for another network: stop that one first, with its own --rev"
 }
 
-# UNIT PROPERTIES AND COMMAND...: start it, unless it runs.
+# UNIT PROPERTIES AND COMMAND...: start it, unless it runs. One that ends is started again, as the public units are: a machine that is short of memory ends whichever process it likes, by a signal that systemd
+# takes for a clean end.
 start_staged() {
-  local unit="$1"
+  local unit="$1" again=(-p Restart=always -p RestartSec=2 -p StartLimitIntervalSec=0)
   shift
+  if [[ " $* " == *" Restart="* ]]; then again=(); fi
   if staged_unit_runs "$unit"; then note "$unit runs already"; return; fi
   if [[ "$EXECUTE" == 1 ]]; then systemctl --user reset-failed "$unit" 2>/dev/null || true; fi
-  run_cmd systemd-run --user -q "--unit=$unit" "$@"
+  run_cmd systemd-run --user -q "--unit=$unit" ${again[@]+"${again[@]}"} "$@"
 }
 
 # UNITS...: stop those that are there, whether they run or wait to be started again.
@@ -1465,13 +1467,13 @@ maker_command() {
     --maker-lamports "$MAKER_LAMPORTS" --most-lamports-a-day "$MAKER_LAMPORTS_A_DAY" --most-orders-a-day "$MAKER_ORDERS_A_DAY")
 }
 
-# A network that takes no private orders ends it well, and then nothing starts it again.
+# A network that takes no private orders ends it well, and then nothing starts it again. A signal from elsewhere is no such end.
 cmd_maker() {
   local maker_args=()
   maker_command "$NET_DIR"
   start_staged ssqnew-maker \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=4G" -p "UMask=0077" -p "NoNewPrivileges=true" \
-    -p "Restart=on-failure" -p "RestartSec=30" -p "StartLimitIntervalSec=0" \
+    -p "Restart=on-failure" -p "RestartForceExitStatus=SIGTERM" -p "RestartSec=30" -p "StartLimitIntervalSec=0" \
     -p "StandardOutput=append:$NET_DIR/logs/maker.log" \
     -p "StandardError=append:$NET_DIR/logs/maker.log" \
     "$BIN" "${maker_args[@]}"
@@ -1733,7 +1735,7 @@ install_public_units() {
   local watch_args=() maker_args=()
   maker_command "$net"
   render_side_unit maker "a private order that stands for visitors" 1 "${maker_args[@]}" \
-    | sed 's/^Restart=always$/Restart=on-failure/; s/^RestartSec=2$/RestartSec=30/; s/^MemoryMax=2G$/MemoryMax=4G/' \
+    | sed 's/^Restart=always$/Restart=on-failure\nRestartForceExitStatus=SIGTERM/; s/^RestartSec=2$/RestartSec=30/; s/^MemoryMax=2G$/MemoryMax=4G/' \
     | write_file_or_preview "$UNITS/solana2-maker.service" 644
   write_tell_file
   watch_command "$net"
