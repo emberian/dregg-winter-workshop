@@ -104,13 +104,31 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
     assert!(headers.chunks(2).all(|h| h[0] == h[1]));
 }
 
+/// An order of the fixed dealer's, of the asset 7.
+pub(super) fn a_dealers() -> mosaic::Transition {
+    use panzk_zkvm::solana_squared::scoring_dealer::scoring_dealer_state_commit;
+    use mosaic::Transition;
+    let q = 1 << 62;
+    let mut x = [0; 85];
+    x[..4].copy_from_slice(&scoring_dealer_state_commit(10, 2, &[0; 3]));
+    x[4..8].copy_from_slice(&scoring_dealer_state_commit(11, 2, &[0; 3]));
+    x[8..15].copy_from_slice(&[1, 0, 0, 10_000, 0, 1, 0]);
+    x[15..17].copy_from_slice(&[10, 2]);
+    x[20..22].copy_from_slice(&[11, 2]);
+    x[25..31].copy_from_slice(&[q, 0, 0, 1, 1, 1]);
+    for j in [31, 34, 37] { x[j] = q; }
+    x[40] = 9999;
+    for j in [52, 63, 74] { x[j..j+11].copy_from_slice(&[0, 0, 0, q/4, 3, 0, u64::MAX, 0, 0, 0, 0]); }
+    Transition::dealer(7, &x).unwrap()
+}
+
 /// A venue on either side of a signed leg. The committee replays the public
 /// orders, the prover sees only its tape, and the L1 machine checks the words.
 #[test]
 fn mosaic_venues_settle_in_one_node_proof() {
     use crate::l1_proof::{Claimed, Takes, Words, check};
     use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
-    use panzk_zkvm::solana_squared::{dark_ladder::dark_ladder_book_commit, scoring_dealer::scoring_dealer_state_commit};
+    use panzk_zkvm::solana_squared::dark_ladder::dark_ladder_book_commit;
     use panzk_zkvm::solana_squared::step::{KEY_DEPTH, account, closed::mosaic::Transition};
 
     let dir = tempfile::tempdir().unwrap();
@@ -127,18 +145,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
     let holder = Keys::new([22; 32]);
     let wallet = home_of(&holder.vk(), None, &PLAIN, 0);
 
-    let q = 1 << 62;
-    let mut x = [0; 85];
-    x[..4].copy_from_slice(&scoring_dealer_state_commit(10, 2, &[0; 3]));
-    x[4..8].copy_from_slice(&scoring_dealer_state_commit(11, 2, &[0; 3]));
-    x[8..15].copy_from_slice(&[1, 0, 0, 10_000, 0, 1, 0]);
-    x[15..17].copy_from_slice(&[10, 2]);
-    x[20..22].copy_from_slice(&[11, 2]);
-    x[25..31].copy_from_slice(&[q, 0, 0, 1, 1, 1]);
-    for j in [31, 34, 37] { x[j] = q; }
-    x[40] = 9999;
-    for j in [52, 63, 74] { x[j..j+11].copy_from_slice(&[0, 0, 0, q/4, 3, 0, u64::MAX, 0, 0, 0, 0]); }
-    let dealer = Transition::dealer(7, &x).unwrap();
+    let dealer = a_dealers();
     let mut y = [0; 14];
     y[..4].copy_from_slice(&dark_ladder_book_commit(&[10, 20, 30, 40]));
     y[4..].copy_from_slice(&[2, 2, 30, 25, 0, 4, 10, 20, 30, 40]);

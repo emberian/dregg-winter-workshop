@@ -6196,6 +6196,7 @@ mod tests {
     mod locked_tests;
     mod proved_tests;
     mod sweep;
+    mod venues_replay;
     mod work_parity;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::load_ed25519_signing_key;

@@ -51,25 +51,36 @@ pub(crate) fn settle_proved_batch(
 pub(crate) fn settle_first(
     dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, a: &crate::book::Assembled, proof_words: Vec<u64>, shown: Option<Shown>,
 ) {
+    let key = if shown.is_some() { crate::core::vault_key(&manifest) } else { crate::core::root_key() }.unwrap();
+    settle_all(dir, keys, manifest, key, vec![(a, proof_words, shown)]);
+}
+
+/// The vault's first batches, one after another, under one key. A vault with a pool begins with the first ones' deposits.
+pub(crate) fn settle_all(
+    dir: tempfile::TempDir, keys: PathBuf, manifest: NetworkManifest, [vk_words, book_words]: [Vec<u64>; 2], batches: Vec<(&crate::book::Assembled, Vec<u64>, Option<Shown>)>,
+) {
     let committee = (0..4).map(|i| load_ed25519_signing_key(keys.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let n = Net { _dir: dir, keys, manifest, committee };
     let l = n.open();
-    for d in &a.deposits {
-        l.deposit(d.amount, &d.to, None).unwrap();
+    for (a, proof_words, shown) in batches {
+        let there = l.observe_vault().unwrap().pending_deposits.len();
+        for d in a.deposits.iter().skip(there) {
+            l.deposit(d.amount, &d.to, None).unwrap();
+        }
+        let before = l.observe_vault().unwrap();
+        assert_eq!(before.state, a.header.prev_state);
+        let action = L1Action::SettleTrustlessProof {
+            header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
+            vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
+            shown, keep: true,
+        };
+        l.execute_action(&action).unwrap();
+        let after = l.observe_vault().unwrap();
+        assert_eq!(after.state, a.header.post_state);
+        assert_eq!((after.seq, after.inbox), (before.seq + 1, a.header.inbox));
+        assert!(after.pending_deposits.is_empty());
+        l.warp_slots(n.manifest.slot_len).unwrap();
     }
-    let before = l.observe_vault().unwrap();
-    assert_eq!(before.state, a.header.prev_state);
-    let [vk_words, book_words] = if shown.is_some() { crate::core::vault_key(&n.manifest) } else { crate::core::root_key() }.unwrap();
-    let action = L1Action::SettleTrustlessProof {
-        header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
-        vk_words, book_words, proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
-        shown, keep: true,
-    };
-    l.execute_action(&action).unwrap();
-    let after = l.observe_vault().unwrap();
-    assert_eq!(after.state, a.header.post_state);
-    assert_eq!((after.seq, after.inbox), (before.seq + 1, a.header.inbox));
-    assert!(after.pending_deposits.is_empty());
 }
 
 /// A network without a genesis pool and markets, so that its vault begins without deposits.
