@@ -291,7 +291,9 @@ fn round_trip(token_order: bool) {
         let args = [word(96), word(160), word(6), name.clone(), name].concat();
         let token = bytes::<20>(&send(json!({"from":maker,"data":format!("0x{mock}{args}")}))["contractAddress"]);
         let init = code("src/CrosschainOrders.sol", "TokenOrderEscrow");
-        let args = [address(&token), address(&gate.address), hex::encode(program), hex::encode(genesis), hex::encode(vault)].concat();
+        // The authority-backed gate has no epoch window. Select the explicit one-hour grace.
+        let args = [address(&token), address(&gate.address), hex::encode(program), hex::encode(genesis),
+            hex::encode(vault), word(3600), word(u128::from(u64::MAX))].concat();
         let at = send(json!({"from":maker,"data":format!("0x{init}{args}")}))["contractAddress"].clone();
         let runtime = rpc("eth_getCode", json!([at,"latest"]));
         let escrow = Contract { address: bytes(&at), code_hash: H.keccak256(&hex::decode(&runtime.as_str().unwrap()[2..]).unwrap()) };

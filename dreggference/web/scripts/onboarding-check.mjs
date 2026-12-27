@@ -61,3 +61,30 @@ await assert.rejects(o.finish(me, { ...plan, lamports: o.SHIELD_FEE }, { kind: "
 await assert.rejects(o.finish(me, plan, o.record(plan, program, outcome(2, 161n, 0, o.orderId(plan)))));
 await assert.rejects(o.finish({ ...me, note: () => notes(p.nullifier, 9n) }, plan, { kind: "filled" }));
 console.log("ok: orders for private notes");
+
+// A positive epoch window, its gate and code identities are known before funding.
+const { keccak_256 } = await import("@noble/hashes/sha3.js");
+const { concat, unhex } = await import("../wallet-ext/src/wire.ts");
+const gate = of(20, 0x33);
+const chainWord = of(32, 0);
+chainWord[31] = 1;
+const origin = keccak_256(concat([new TextEncoder().encode("DRGXC/ORIGIN/v1"), chainWord, of(12, 0), gate]));
+const codeHash = keccak_256(unhex("1234"));
+const epoch = { gate, refundDelay: 3600n, expiresAt: p.expiry + 7200n, escrowCodeHash: codeHash, gateCodeHash: codeHash };
+const timed = { ...escrow, origin, epoch };
+const order = { ...p, origin };
+const due = o.refundDeadline(timed, order);
+assert.equal(due, p.expiry + 3600n);
+assert.throws(() => o.refundDeadline(escrow, p));
+assert.throws(() => o.refundDeadline(timed, { ...order, expiry: p.expiry + 3600n }));
+const uint = n => n.toString(16).padStart(64, "0");
+const windowAnswers = { ...answers, eth_getCode: "0x1234", eth_call: "0x" + uint(epoch.refundDelay) + uint(epoch.expiresAt),
+  eth_getBlockByNumber: { timestamp: "0x" + due.toString(16) } };
+const epochWallet = { request: async c => { asked.push(c); return windowAnswers[c.method]; } };
+await o.fund(epochWallet, timed, order);
+await assert.rejects(o.fund(epochWallet, { ...timed, epoch: { ...epoch, refundDelay: 1n } }, order));
+await assert.rejects(o.refund(epochWallet, timed, order));
+windowAnswers.eth_getBlockByNumber.timestamp = "0x" + (due + 1n).toString(16);
+await o.refund(epochWallet, timed, order);
+assert.equal(asked.at(-1).params[0].data, "0x590e1ae3" + hex(o.fundCall(order).slice(4)));
+console.log("ok: epoch gate, settlement period and clock refund");

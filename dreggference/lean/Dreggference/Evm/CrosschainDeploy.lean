@@ -318,6 +318,37 @@ def Contract.json (c : Contract) : Json := .mkObj [
   ("storage", .arr (c.storage.map fun (k, v) => Json.arr #[jword k, jword v]).toArray),
   ("runtime", .str (hexOf c.runtime)), ("initCode", .str (hexOf c.init))]
 
+/-- The epoch gate is deployed with immutable window, program, genesis and
+vault. Read these fields back before deriving the native escrow. Its origin
+names the gate and chain, with no override. Legacy bundles stay record-only. -/
+def epochEscrow (j : Json) : Except String Contract := do
+  let (chain, salt, program, genesis, vault) := (← natAt j "chainId", ← wordAt j "salt", ← wordAt j "program",
+    ← wordAt j "genesis", ← wordAt j "vault")
+  let gateBytes ← bytesAt j "gate"
+  let gateAddr := num gateBytes
+  let grace ← natAt j "refundDelay"
+  let stop ← natAt j "expiresAt"
+  unless gateBytes.length = 20 ∧ gateAddr ≠ 0 ∧ grace > 0 ∧ grace < stop ∧ stop < 2^64 do
+    throw "invalid gate or refund window"
+  let origin := originOf chain gateAddr
+  let target := scopeOf program genesis vault
+  let win : OrderEscrow.Window ←
+    if h : 0 < (UInt64.ofNat grace).toNat then pure ⟨UInt64.ofNat grace, UInt64.ofNat stop, h⟩
+    else throw "empty settlement window"
+  if he : origin < 2 ^ 256 ∧ target < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧ gateAddr < 2 ^ 160 then
+    let code ← compiled "EpochOrderEscrow" (OrderEscrow.clockEscrow ⟨origin,target,program,genesis,gateAddr,he⟩ win).prog.compile
+    let init := initOf [] code
+    return ⟨"EpochOrderEscrow", init, code, create2 salt init,
+      [("origin", jword origin), ("target", jword target), ("program", jword program), ("genesis", jword genesis),
+       ("vault", jword vault), ("gate", jaddr gateAddr), ("refundDelay", .num grace), ("expiresAt", .num stop)],
+      escrowAbi ++ [⟨"refund()", OrderEscrow.Sel.refund, "packed:DRGXC/TERMS/v1,terms[376]", false⟩], []⟩
+  else throw "invalid escrow scope"
+
+def emitEpochEscrow (dir : System.FilePath) : IO UInt32 := do
+  let c ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir / "epoch.json")) >>= epochEscrow)
+  IO.FS.writeFile (dir / "epoch-escrow.json") (c.json.pretty ++ "\n")
+  return 0
+
 def Batch.json (cfg : RecordsConfig) (b : Batch) : Json :=
   let rows := treeRows b.leaves
   .mkObj [

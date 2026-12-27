@@ -10,8 +10,8 @@ import Dsig.Tooth
 `verifier p` keeps, for a Solana slot, the bank hash that a quorum of a pinned table of voters finalized.
 
 * `finalize()`: anybody. The call data (packed, `hdr`) has a certificate, the table's rows, and the opening of the certified BlockId. The
-  rows hash to `p.table`. The notarization's signers have four fifths of the stake, or three fifths and the finalization's signers three
-  fifths; their keys are added up by `0x0b`; each aggregate signature is checked on Votor's payload (`AlpenglowBls`); the BlockId is opened to
+  rows hash to `p.table`. The notarization's signers have four fifths of the stake, or three fifths in each of the
+  notarization and finalization rounds (two thirds on the strict epoch profile). Their keys are added up by `0x0b`; each aggregate signature is checked on Votor's payload (`AlpenglowBls`); the BlockId is opened to
   the bank hash (`AlpenglowOpening`). The slot is in the table's epoch. Storage word `slot` gets the bank hash.
 * `finalizedBank(uint64 slot)`: that word, or 0.
 * `pinned()`: the table's hash, the number of voters, the shred version, the epoch's first slot and its length.
@@ -128,7 +128,10 @@ variable (p : Params)
 
 /-- Words of the call data after the selector: 0 the slot, 1 the BlockId, 2 to 9 the notarization's signature (256 bytes), 10 whether there is a
 finalization, 11 to 18 its signature, 19 the offset of the table's rows, 20 and 21 the offsets of the two bitmaps, 22 to 30 the opening (`openC`). -/
-def finalizeC : Cmd := ([
+def roundThreshold (strict : Bool) (j : Fin 48) : Exp :=
+  if strict then le (.lit 2 * v 4) (.lit 3 * v j) else le (.lit 3 * v 4) (.lit 5 * v j)
+
+def finalizeC (strict : Bool := false) : Cmd := ([
   .require (.isz (.env .value)) 6,
   .set 1 (hdr 0),
   .require (le (.lit p.first) (v 1)) 40,
@@ -145,7 +148,7 @@ def finalizeC : Cmd := ([
   .loop (lt (v 42) (.lit p.voters)) voterC,
   .set 45 (hdr 10),
   .ite (v 45)
-    (.seq (.require (le (.lit 3 * v 4) (.lit 5 * v 40)) 42) (.require (le (.lit 3 * v 4) (.lit 5 * v 41)) 42))
+    (.seq (.require (roundThreshold strict 40) 42) (.require (roundThreshold strict 41) 42))
     (.require (le (.lit 4 * v 4) (.lit 5 * v 40)) 42),
   .require (someE 8 9 10 11) 43] : List Cmd).foldr .seq
   ((blsC (notarP p.version) 8 9 10 11 68).foldr .seq
@@ -160,9 +163,9 @@ def bankC : Cmd := .block [.require (.isz (.env .value)) 6, .require (eq (.env .
 def pinnedC : Cmd := .block [.require (.isz (.env .value)) 6, .require (eq (.env .cdsize) 4) 1,
   .ret (.ofList [.lit p.table, .lit p.voters, .lit p.version, .lit p.first, .lit p.width])]
 
-def routes : List (Nat × Cmd) := [(Sel.finalize, finalizeC p), (Sel.finalizedBank, bankC), (Sel.pinned, pinnedC p)]
+def routes (strict : Bool := false) : List (Nat × Cmd) := [(Sel.finalize, finalizeC p strict), (Sel.finalizedBank, bankC), (Sel.pinned, pinnedC p)]
 
-def verifier : Cmd := .seq (.set 0 (shr (.cd 0) 224)) (dispatch (routes p))
+def verifier (strict : Bool := false) : Cmd := .seq (.set 0 (shr (.cd 0) 224)) (dispatch (routes p strict))
 end
 
 /-! ## What it says -/
@@ -585,10 +588,10 @@ theorem evmBls_of {rows : List Row} {f : Nat → Bool} {n : Nat} {vote : Solana.
   · obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hP
     exact keys r (picked_mem hr)
 
-theorem finalize_wp {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (pin : Pinned p s rows)
+theorem finalize_wp {strict : Bool} {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (pin : Pinned p s rows)
     (clean : ¬ Clash (shownTable p ctx) (tableBytes rows)) {σ : St} {Q : St → Prop} (hsel : WhirOrderGate.selOf ctx = Sel.finalize)
     (nat : Natives ctx blsPre σ.w) (z : ∀ i : Fin 48, i.val ∈ tallyVars → σ.v i = 0) :
-    wp ctx (fun l w' => Outcome p s ctx σ.w l w') True (finalizeC p) Q σ := by
+    wp ctx (fun l w' => Outcome p s ctx σ.w l w') True (finalizeC p strict) Q σ := by
   obtain ⟨p1, p2, p3, p4, p5⟩ := p.small
   have h2 : 2 ∈ blsPre := by decide
   have formed := pin.formed
@@ -664,6 +667,19 @@ theorem finalize_wp {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (
       have : k * stakes rows ≤ 10 * 2 ^ 64 := Nat.mul_le_mul (by omega) (Nat.le_of_lt wlt)
       omega
     rwa [Nat.mod_eq_of_lt l1, Nat.mod_eq_of_lt (by omega)] at c
+  -- The deployment asks for two thirds in each slow round. This also
+  -- discharges the weaker threshold required by Votor.receive.
+  have slow : ∀ (j : Fin 48) (x : Nat), φ.v j = x → x ≤ stakes rows →
+      (roundThreshold strict j).ev ctx φ ≠ 0 → 3 * stakes rows ≤ 5 * x := by
+    intro j x hj hx c
+    unfold roundThreshold at c
+    split at c
+    case isFalse => exact cmp 3 j x (by decide) hj hx c
+    rw [ev_le, ev_mul, ev_mul, ev_v, ev_v, ev_lit, ev_lit, e4, hj,
+      Nat.mod_eq_of_lt (show 2 < 2 ^ 256 by decide), Nat.mod_eq_of_lt (show 3 < 2 ^ 256 by decide)] at c
+    have d := bit_ne.mp c
+    rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at d
+    omega
   -- after the thresholds
   have after : (if fl ≠ 0 then 3 else 4) * stakes rows ≤ 5 * stakes S1 → (fl ≠ 0 → 3 * stakes rows ≤ 5 * stakes S2) →
       wp ctx (fun l w' => Outcome p s ctx σ.w l w') True (.seq (.require (someE 8 9 10 11) 43)
@@ -785,7 +801,7 @@ theorem finalize_wp {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (
   refine wp_seq (wp_ite (fun c => ?_) fun c => ?_)
   · have hf : fl ≠ 0 := by rw [ev_v] at c; exact (set_same τ 45 fl) ▸ c
     refine wp_req (fun _ => trivial) fun d1 => wp_need fun d2 => ?_
-    exact after (by rw [ite_eq_left hf]; exact cmp 3 40 _ (by decide) e40 b1 d1) fun _ => cmp 3 41 _ (by decide) e41 b2 d2
+    exact after (by rw [ite_eq_left hf]; exact slow 40 _ e40 b1 d1) fun _ => slow 41 _ e41 b2 d2
   · have hf : fl = 0 := by rw [ev_v] at c; exact (set_same τ 45 fl) ▸ c
     refine wp_need fun d1 => ?_
     exact after (by rw [ite_eq_right (by simp [hf])]; exact cmp 4 40 _ (by decide) e40 b1 d1) fun h => absurd hf h
@@ -793,22 +809,22 @@ theorem finalize_wp {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (
 /-! ## The bytes -/
 
 set_option maxRecDepth 16000 in
-theorem verifier_ok (p : Params) : (verifier p).ok = true := rfl
+theorem verifier_ok (p : Params) (strict : Bool := false) : (verifier p strict).ok = true := by cases strict <;> rfl
 
 /-- **What a finishing call of the verifier's bytes did**, when the contract was made with the table `s`: it showed another table with the same
 hash; or it stored at a slot the bank hash that `s` finalized there (`Final`); or it answered from storage. -/
-theorem verifier_outcome {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (pin : Pinned p s rows) {st t : Frame.State} {o : Bytes}
-    (r : OrderEscrow.Runs (verifier p) ctx st) (nat : Natives ctx blsPre st.world) (h : Frame.run ⟨0, ctx, st⟩ = .ok (.finished o t)) :
+theorem verifier_outcome {strict : Bool} {p : Params} {s : Solana.Votor.Schedule} {rows : List Row} (pin : Pinned p s rows) {st t : Frame.State} {o : Bytes}
+    (r : OrderEscrow.Runs (verifier p strict) ctx st) (nat : Natives ctx blsPre st.world) (h : Frame.run ⟨0, ctx, st⟩ = .ok (.finished o t)) :
     (WhirOrderGate.selOf ctx = Sel.finalize ∧ Clash (shownTable p ctx) (tableBytes rows)) ∨ ∃ l, o = abi l ∧ Outcome p s ctx st.world l t.world := by
   by_cases clean : WhirOrderGate.selOf ctx = Sel.finalize ∧ Clash (shownTable p ctx) (tableBytes rows)
   · exact .inl clean
   refine .inr ?_
-  have g := Cmd.run_sound (Z := fun l w' => Outcome p s ctx st.world l w') (Rv := True) (verifier_ok p) r.code rfl r.stack r.memory
+  have g := Cmd.run_sound (Z := fun l w' => Outcome p s ctx st.world l w') (Rv := True) (verifier_ok p strict) r.code rfl r.stack r.memory
     (WhirOrderGate.wp_dispatch_sel trivial _ fun x hx h0 => by
       have h0 : WhirOrderGate.selOf ctx = x.1 % 2 ^ 256 := (WhirOrderGate.sel_ev _).symm.trans h0
       simp only [routes, List.mem_cons, List.not_mem_nil, or_false] at hx
       rcases hx with rfl | rfl | rfl
-      · exact finalize_wp (σ := St.set ⟨fun _ => 0, st.world⟩ 0 _) pin (fun c => clean ⟨h0, c⟩) h0 nat fun i hi => by
+      · exact finalize_wp (strict := strict) (σ := St.set ⟨fun _ => 0, st.world⟩ 0 _) pin (fun c => clean ⟨h0, c⟩) h0 nat fun i hi => by
           rw [St.set_v, ite_eq_right (fun e => by rw [e] at hi; exact absurd hi (by decide))]
       · refine wp_req (fun _ => trivial) fun _ => wp_req (fun _ => trivial) fun _ => wp_ret ?_
         exact .said h0

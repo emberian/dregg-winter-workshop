@@ -13,8 +13,10 @@ a filled order is delivered, an expired one never is). `escrow` pays the payee o
 * `settle`: the same terms, then the record as the evidence path has it: `JSP2REV1/ACCOUNT/v1`, program, genesis hash, the record's address, its 101
   bytes. Anybody may send it. The escrow asks one question of one contract, `known(leaf)`, of the hash of those bytes.
 
-There is no refund by the clock of this chain and so no race with a fill: that the order expired is a record too. So the escrow is as live as Solana and
-its gate: with no record known the ether stays.
+`clockEscrow` adds `refund()` followed by exactly the funding preimage. After the Solana fill deadline plus
+the deployed settlement window, anyone can return the amount to the maker without consulting the gate.
+A proved record remains payable until the first successful closure. A Solana fill on its own does not guarantee payment. The record-only `escrow` remains available
+for integrations that require a Solana expiry record.
 
 `escrow_outcome` is of the compiled bytes as Jaune runs them. The escrow's storage is one word an order, at its id: 1 funded, 2 settled.
 
@@ -42,6 +44,7 @@ def recordTag : Nat := 0x4a53503252455631
 namespace Sel
 def fund : Nat := 0xb60d4288
 def settle : Nat := 0x11da60b4
+def refund : Nat := 0x590e1ae3
 def known : Nat := 0x1f414f7f
 def vouch : Nat := 0x3faf511f
 end Sel
@@ -95,6 +98,36 @@ def settleC : Cmd := .block [
       .require (lt (shr (.cd 306) 192) (shr (.cd 550) 192)) 7,
       .pay (.cd 242) (shr (.cd 146) 128) 10,
       .stop])]
+
+/-- Unix seconds. A gate for one epoch needs a wall-clock stop in addition
+to its slot range. The record-only deployment has no refund window. -/
+structure Window where
+  grace : UInt64
+  stop : UInt64
+  positive : 0 < grace.toNat
+
+def refundTimeE (win : Window) : Exp := shr (.cd 306) 192 + .lit win.grace.toNat
+
+/-- No external call until the funded slot has been consumed. The id
+commits to the maker, amount and deadline just as in fundC. -/
+def refundC (win : Window) : Cmd := .block [
+  .require (.isz (.env .value)) 6,
+  .require (eq (.env .cdsize) 394) 1,
+  .require (eq (shr (.cd 4) 144) (.lit termsTag)) 2,
+  .require (lt (refundTimeE win) now) 7,
+  .set 1 (.hashCd 4 390),
+  .require (eq (.sload (v 1)) 1) 8,
+  .sstore (v 1) 2,
+  .pay (.cd 242) (shr (.cd 146) 128) 10,
+  .stop]
+
+def clockRoutes (win : Window) : List (Nat × Cmd) := [
+  (Sel.fund, .seq (.require (lt (refundTimeE win) (.lit win.stop.toNat)) 7) (fundC p)),
+  (Sel.settle, .seq (.require (.isz (.env .value)) 6) (settleC p)),
+  (Sel.refund, refundC win)]
+
+def clockEscrow (win : Window) : Cmd :=
+  .seq (.set 0 (shr (.cd 0) 224)) (dispatch (clockRoutes p win))
 
 def escrow : Cmd := .seq (.set 0 (shr (.cd 0) 224)) (dispatch [(Sel.fund, fundC p), (Sel.settle, settleC p)])
 end
@@ -153,7 +186,8 @@ macro "sees" h:ident : tactic => `(tactic| (
   first | (replace $h := bit_ne.mp $h) | skip))
 macro "need" h:ident : tactic => `(tactic| (refine wp_req (fun _ => trivial) fun $h => ?_; sees $h))
 
-theorem fund_wp {σ : St} {Q : St → Prop} : wp ctx (fun _ w' => Outcome p ctx σ.w w') True (fundC p) Q σ := by
+theorem fund_wp {σ : St} {Q : St → Prop} {Z : List Nat → World → Prop}
+    (done_ : ∀ w', ctx.block.timestamp.toNat < expiry ctx → Outcome p ctx σ.w w' → Z [] w') : wp ctx Z True (fundC p) Q σ := by
   simp only [fundC, Cmd.block]
   need h0; need h1; need h2; need h3; need h4; need h5; need h6; need h7; need h8; need h9; need h10; need h11; need h12; need h13; need h14; need h15
   refine wp_set fun i hi => ?_
@@ -166,11 +200,12 @@ theorem fund_wp {σ : St} {Q : St → Prop} : wp ctx (fun _ w' => Outcome p ctx 
   obtain ⟨s1, s2, -, -, -⟩ := p.small
   rw [Nat.mod_eq_of_lt s1] at h2
   rw [Nat.mod_eq_of_lt s2] at h3
+  refine done_ _ h15 ?_
   exact .funded _ h16 h14 h13 h12.symm h2 h3 h15 ⟨h7, h8⟩ ⟨h4, h5, h6, h9, h10, h11⟩
     (slot_write_self (by decide)) fun k hk ne => slot_write_ne id_lt hk (Ne.symm ne)
 
-theorem settle_wp {σ : St} {Q : St → Prop} (pure : StaticPure ctx σ.w) :
-    wp ctx (fun _ w' => Outcome p ctx σ.w w') True (settleC p) Q σ := by
+theorem settle_wp {σ : St} {Q : St → Prop} {Z : List Nat → World → Prop} (pure : StaticPure ctx σ.w)
+    (done_ : ∀ w', slot ctx σ.w (orderId ctx) = 1 → Outcome p ctx σ.w w' → Z [] w') : wp ctx Z True (settleC p) Q σ := by
   simp only [settleC, Cmd.block]
   need h0; need h1; need h2; need h3; need h4; need h5
   refine wp_set fun i hi => ?_
@@ -200,10 +235,12 @@ theorem settle_wp {σ : St} {Q : St → Prop} (pure : StaticPure ctx σ.w) :
     need t; need q
     refine ⟨trivial, fun w' r => ?_⟩
     simp (disch := decide) only [ev_shr, ev_at] at r
+    refine done_ _ h7 ?_
     exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inl ⟨hk, t, rfl, q⟩) c o r rfl
   · need k2; need t
     refine ⟨trivial, fun w' r => ?_⟩
     simp (disch := decide) only [ev_shr, ev_at] at r
+    refine done_ _ h7 ?_
     exact .settled w0 _ w' _ h7 ran' ⟨h3, h4, h6⟩ (.inr ⟨k2, t, rfl⟩) c o r rfl
 
 theorem escrow_ok (p : Params) : (escrow p).ok = true := rfl
@@ -225,8 +262,8 @@ theorem escrow_outcome {s t : Frame.State} {o : Bytes} (r : Runs (escrow p) ctx 
       have pure : StaticPure ctx s.world := .of_code r.stateGas r.deployed
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
       rcases hx with rfl | rfl
-      · exact fund_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _)
-      · exact settle_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) pure)
+      · exact fund_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) (fun _ _ h => h)
+      · exact settle_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) pure (fun _ _ h => h))
   rw [h] at g
   obtain ⟨l, -, -, hz⟩ := g
   exact hz
@@ -238,6 +275,146 @@ theorem settled_is_for_good {w w' : World} (h : Outcome p ctx w w') {k : Nat} (h
   | funded _ new _ _ _ _ _ _ _ _ _ rest => exact .inl ((rest k hk fun e => by rw [e, new] at was; exact absurd was (by decide)).trans was)
   | settled w0 w1 _ to w1open _ _ _ _ rest paid =>
     exact .inr ⟨w1, to, (rest k hk fun e => by rw [e, w1open] at was; exact absurd was (by decide)).trans was, paid⟩
+
+/-! ## Ethereum deadline -/
+
+variable {win : Window}
+
+def refundTime (win : Window) (ctx : CallContext) := expiry ctx + win.grace.toNat
+
+theorem refundTime_ev (σ : St) : (refundTimeE win).ev ctx σ = refundTime win ctx := by
+  have a : at_ ctx 306 < 2 ^ 256 := by
+    have h := Bytes.toNat_lt (cdRange ctx 306 32)
+    simpa [at_, cdRange_length] using h
+  have b := win.grace.toNat_lt
+  rw [refundTimeE, ev_add, ev_lit, ev_shr _ _ (by decide), ev_at _ _ (by decide),
+    Nat.mod_eq_of_lt (show win.grace.toNat < 2 ^ 256 by omega)]
+  have h : at_ ctx 306 / 2 ^ 192 < 2 ^ 64 := (Nat.div_lt_iff_lt_mul (by decide)).mpr a
+  exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.add_lt_add h b) (by decide))
+
+structure Refunded (win : Window) (ctx : CallContext) (w w' : World) : Prop where
+  noValue : ctx.value.toNat = 0
+  late : refundTime win ctx < ctx.block.timestamp.toNat
+  was : slot ctx w (orderId ctx) = 1
+  closed : slot ctx (write ctx w (orderId ctx) 2) (orderId ctx) = 2
+  rest : ∀ k, k < 2 ^ 256 → k ≠ orderId ctx → slot ctx (write ctx w (orderId ctx) 2) k = slot ctx w k
+  paid : Ran ctx false (write ctx w (orderId ctx) 2) w' (maker ctx) (amount ctx) [] []
+
+def ClockOutcome (p : Params) (win : Window) (ctx : CallContext) (w w' : World) : Prop :=
+  (Outcome p ctx w w' ∧ (slot ctx w (orderId ctx) = 0 → refundTime win ctx < win.stop.toNat)) ∨
+    Refunded win ctx w w'
+
+theorem refund_wp {σ : St} {Q : St → Prop} {Z : List Nat → World → Prop}
+    (done_ : ∀ w', Refunded win ctx σ.w w' → Z [] w') :
+    wp ctx Z True (refundC win) Q σ := by
+  simp only [refundC, Cmd.block]
+  need value; need size; need tag
+  refine wp_req (fun _ => trivial) fun late => ?_
+  rw [ev_lt, refundTime_ev, ev_now] at late
+  have late := bit_ne.mp late
+  refine wp_set fun i hi => ?_
+  rw [ev_id] at hi; subst hi
+  need funded
+  refine wp_sstore fun k x hk hx => ?_
+  have hk' : k = orderId ctx := hk
+  have hx' : x = 2 := hx
+  subst hk' hx'
+  refine ⟨trivial, fun w' paid => ?_⟩
+  simp (disch := decide) only [ev_shr, ev_at] at paid
+  exact done_ _ ⟨value, late, funded, slot_write_self (by decide),
+    fun k hk ne => slot_write_ne id_lt hk (Ne.symm ne), paid⟩
+
+theorem clock_ok (p : Params) (win : Window) : (clockEscrow p win).ok = true := rfl
+
+theorem clock_outcome {s t : Frame.State} {o : Bytes} (r : Runs (clockEscrow p win) ctx s)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) : ClockOutcome p win ctx s.world t.world := by
+  have g := Cmd.run_sound (Z := fun _ w' => ClockOutcome p win ctx s.world w') (Rv := True)
+    (clock_ok p win) r.code rfl r.stack r.memory (wp_dispatch trivial _ fun x hx => by
+      have pure : StaticPure ctx s.world := .of_code r.stateGas r.deployed
+      simp only [clockRoutes, List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl | rfl
+      · refine wp_req (fun _ => trivial) fun bound => ?_
+        have hs := win.stop.toNat_lt
+        rw [ev_lt, refundTime_ev, ev_lit, Nat.mod_eq_of_lt (show win.stop.toNat < 2 ^ 256 by omega)] at bound
+        exact fund_wp (p := p) (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _)
+          (fun _ _ o => Or.inl ⟨o, fun _ => bit_ne.mp bound⟩)
+      · need value
+        exact settle_wp (p := p) (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) pure
+          (fun _ was result => Or.inl ⟨result, fun fresh => absurd (fresh.symm.trans was) (by decide)⟩)
+      · exact refund_wp (win := win) (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) (fun _ h => Or.inr h))
+  rw [h] at g
+  obtain ⟨_, _, _, hz⟩ := g
+  exact hz
+
+/-- On a completed refund the payment starts at the very write closing the order. -/
+theorem refund_conservation {s t : Frame.State} {o : Bytes} (r : Runs (clockEscrow p win) ctx s)
+    (h : Frame.run ⟨0, ctx, s⟩ = .ok (.finished o t)) (sel : at_ ctx 0 / 2 ^ 224 = Sel.refund) :
+    Refunded win ctx s.world t.world := by
+  have g := Cmd.run_sound (Z := fun _ w' => Refunded win ctx s.world w') (Rv := True)
+    (clock_ok p win) r.code rfl r.stack r.memory
+    (by
+      refine wp_dispatch_at (ctx := ctx) (n := Sel.refund)
+        (σ := St.set ⟨fun _ => 0, s.world⟩ 0 ((shr (.cd 0) 224).ev ctx ⟨fun _ => 0, s.world⟩))
+        ?_ (clockRoutes p win) (refundC win)
+        (fun x hx => ?_) rfl ?_
+      · show (shr (.cd 0) 224).ev ctx _ = Sel.refund
+        rw [ev_shr _ _ (by decide), ev_at _ _ (by decide)]
+        exact sel
+      · simp only [clockRoutes, List.mem_cons, List.not_mem_nil, or_false] at hx
+        rcases hx with rfl | rfl | rfl <;> dsimp only <;> decide
+      · exact refund_wp (win := win) (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) (fun _ h => h))
+  rw [h] at g
+  obtain ⟨_, _, _, hz⟩ := g
+  exact hz
+
+theorem no_early_refund {s t : Frame.State} {o : Bytes} (r : Runs (clockEscrow p win) ctx s)
+    (sel : at_ ctx 0 / 2 ^ 224 = Sel.refund) (early : ctx.block.timestamp.toNat ≤ refundTime win ctx) :
+    Frame.run ⟨0, ctx, s⟩ ≠ .ok (.finished o t) :=
+  fun h => Nat.not_lt_of_ge early (refund_conservation r h sel).late
+
+/-- Through the refund deadline, every successful closure is still a settlement by a proved record. -/
+theorem closure_by_record {w w' : World} (h : ClockOutcome p win ctx w w')
+    (early : ctx.block.timestamp.toNat ≤ refundTime win ctx) : Outcome p ctx w w' :=
+  (h.resolve_right fun ref => Nat.not_lt_of_ge early ref.late).1
+
+/-- The record branch is the very same command before and after the Solana
+deadline. This is a control-flow fact. A successful gate call and payout,
+sufficient gas and a writable frame are still needed for a finished call. -/
+theorem settlement_window (p : Params) (win : Window) :
+    (clockRoutes p win).lookup Sel.settle =
+      some (.seq (.require (.isz (.env .value)) 6) (settleC p)) := rfl
+
+/-- Once the gate and payment succeed, these are precisely the conditions
+for the fill branch. Neither the gate stop nor the current time enters them. -/
+def fillReady (ctx : CallContext) (w : World) (known : Nat) : Bool :=
+  decide (slot ctx w (orderId ctx) = 1 ∧ known = 1 ∧ kind ctx = 1 ∧
+    time ctx ≤ expiry ctx ∧ payee ctx ≠ 0)
+
+theorem known_fill_ready {w : World} (funded : slot ctx w (orderId ctx) = 1)
+    (filled : kind ctx = 1) (timely : time ctx ≤ expiry ctx) (dest : payee ctx ≠ 0) :
+    fillReady ctx w 1 = true ∧ Selected ctx (payee ctx) :=
+  ⟨decide_eq_true ⟨funded, rfl, filled, timely, dest⟩, .inl ⟨filled, timely, rfl, dest⟩⟩
+
+#assert_std_axioms settlement_window known_fill_ready
+
+theorem fund_inside_epoch {w w' : World} (h : ClockOutcome p win ctx w w')
+    (fresh : slot ctx w (orderId ctx) = 0) : refundTime win ctx < win.stop.toNat := by
+  rcases h with ⟨_, ok⟩ | h
+  · exact ok fresh
+  · have := h.was
+    omega
+
+theorem clock_closed {w w' : World} (h : ClockOutcome p win ctx w w') :
+    slot ctx w (orderId ctx) ≠ 2 := by
+  rcases h with ⟨h, _⟩ | h
+  · cases h with
+    | funded _ fresh => omega
+    | settled _ _ _ _ was => omega
+  · have := h.was
+    omega
+
+#assert_std_axioms refundTime_ev refund_wp clock_ok clock_outcome refund_conservation no_early_refund
+  closure_by_record fund_inside_epoch clock_closed
 
 /-! ## The gate of members -/
 

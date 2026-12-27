@@ -30,7 +30,13 @@ The companion token escrow and the delivery contract of the way back are Solidit
 
 The escrow asks one question of one contract: `known(leaf)`, selector `0x1f414f7f`, for the hash of those record bytes.
 
-**There is no refund by Ethereum's clock.** An expiry is a record too, so a refund cannot race a fill. The price is that the ETH waits for as long as Solana or the gate does. If the gate's members never speak, or an expiry lies years ahead, the ETH stays where it is: the escrow asks only that the expiry is later than now.
+**Existing deployments remain record-only.** They require a Solana expiry record before returning the maker's funds. No deployed gate supplies an epoch window. The ordinary native bundle still uses the record-only escrow.
+
+The epoch profile uses `clockEscrow` for ETH and `TokenOrderEscrow` for an exact-transfer token. The gate must publish a positive settlement period and an absolute stop time through `epochWindow()`. Verify the gate, escrow code hashes, stake table and both times before funding. The order's Solana fill deadline plus the settlement period must fall strictly before the stop time. A slot outside the enrolled epoch cannot be admitted even if the Ethereum clock has yet to reach the stop time.
+
+New `TokenOrderEscrow` deployments take seven constructor arguments. Supply the token, gate, program, genesis, vault, settlement period in seconds and gate stop time. For an epoch gate, the times must match its two published values. For the authority-backed `WhirOrderGate` only, pass `3600` and `2^64 − 1` explicitly. This selects a one-hour settlement period without an epoch stop. Check the gate's code independently. The constructor checks its unknown-selector reply as a compatibility check, which does not identify its code.
+
+After the settlement period, anyone may call `refund()` (selector `0x590e1ae3`) followed by the original 390 funding bytes, with zero value. The maker receives the funds without a gate call. A proved record can still settle until the order closes. The first successful payment closes the order for both routes. A solver needs enough time for finality, proving and transaction inclusion. A Solana fill alone no longer guarantees reimbursement.
 
 A refused call reverts with four bytes, the number of its reason:
 

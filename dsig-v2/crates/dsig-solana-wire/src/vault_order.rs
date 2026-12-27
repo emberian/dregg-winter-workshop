@@ -105,12 +105,13 @@ impl Ask {
     }
 }
 
-/// The two calls of the escrow on the other chain (Lean `Dreggference.Evm.OrderEscrow`). `evm-order-escrow` runs the escrow's bytes on what is made here.
+/// The calls of the escrow on the other chain (Lean `Dreggference.Evm.OrderEscrow`). `evm-order-escrow` runs the escrow's bytes on what is made here.
 pub mod escrow {
     use super::{Outcome, TERMS};
 
     /// The selectors of `fund()` and `settle()` (`OrderEscrow.Sel`).
     pub const FUND: [u8; 4] = [0xb6, 0x0d, 0x42, 0x88];
+    pub const REFUND: [u8; 4] = [0x59, 0x0e, 0x1a, 0xe3];
     pub const SETTLE: [u8; 4] = [0x11, 0xda, 0x60, 0xb4];
     pub const TERMS_TAG: &[u8; 14] = b"DRGXC/TERMS/v1";
     pub const ACCOUNT_TAG: &[u8; 19] = b"JSP2REV1/ACCOUNT/v1";
@@ -130,6 +131,11 @@ pub mod escrow {
     /// The maker's call, which carries the wei of the terms.
     pub fn fund(terms: &[u8; TERMS]) -> [u8; FUND_CALL] {
         join(&[&FUND, TERMS_TAG, terms])
+    }
+
+    /// No record or gate is needed after the escrow's refund deadline.
+    pub fn refund(terms: &[u8; TERMS]) -> [u8; FUND_CALL] {
+        join(&[&REFUND, TERMS_TAG, terms])
     }
 
     /// Anybody's call, with no value, to pay by the order's record, which `program` keeps at `record` on the cluster of `genesis`.

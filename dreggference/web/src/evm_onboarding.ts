@@ -46,7 +46,9 @@ export type Plan = {
   memo: Uint8Array;
 };
 /** An escrow that is deployed: there is none to fall back on. */
-export type Escrow = { chainId: bigint; address: Uint8Array; origin: Uint8Array };
+/** Read and independently pin the epoch gate before funding an epoch order. */
+export type Epoch = { gate: Uint8Array; refundDelay: bigint; expiresAt: bigint; escrowCodeHash: Uint8Array; gateCodeHash: Uint8Array };
+export type Escrow = { chainId: bigint; address: Uint8Array; origin: Uint8Array; epoch?: Epoch };
 
 function need(ok: boolean, why: string): asserts ok { if (!ok) throw new Error(why); }
 const sized = (b: Uint8Array, n: number, what: string) => { need(b.length === n, `${what} has ${b.length} bytes and not ${n}.`); return b; };
@@ -92,6 +94,32 @@ export function read(t: Uint8Array, i: Uint8Array, memo: Uint8Array): Plan {
 export const orderId = (p: Plan) => keccak(TERMS_TAG, terms(p));
 /** The maker's call of the escrow, which carries `wei`. */
 export const fundCall = (p: Plan) => concat([unhex(FUND), TERMS_TAG, terms(p)]);
+export const refundCall = (p: Plan) => concat([keccak(text("refund()")).slice(0, 4), TERMS_TAG, terms(p)]);
+
+export function refundDeadline(e: Escrow, p: Plan): bigint {
+  const win = e.epoch;
+  need(win !== undefined && win.refundDelay > 0n && win.expiresAt < 1n << 64n, "This escrow has no valid epoch window.");
+  const origin = keccak(text("DRGXC/ORIGIN/v1"), number(e.chainId), left(sized(win.gate, 20, "The epoch gate")));
+  need(same(p.origin, origin) && same(e.origin, origin), "The epoch gate and order origin disagree.");
+  const deadline = p.expiry + win.refundDelay;
+  need(deadline < win.expiresAt, "The settlement window would extend past this gate's epoch.");
+  return deadline;
+}
+
+async function checkEpoch(wallet: Eip1193, e: Escrow, p: Plan): Promise<void> {
+  const win = e.epoch;
+  if (!win) return;
+  refundDeadline(e, p);
+  for (const [addr, hash] of [[win.gate, win.gateCodeHash], [e.address, win.escrowCodeHash]] as const) {
+    const code = await wallet.request({ method: "eth_getCode", params: [x(addr), "latest"] });
+    need(typeof code === "string" && /^0x([0-9a-fA-F]{2})+$/.test(code) && same(keccak(unhex(code.slice(2).toLowerCase())), hash),
+      "The epoch deployment differs from the pinned code.");
+  }
+  const result = await wallet.request({ method: "eth_call", params: [
+    { to: x(win.gate), data: x(keccak(text("epochWindow()")).slice(0, 4)) }, "latest"] });
+  need(typeof result === "string" && result.toLowerCase() === x(concat([number(win.refundDelay), number(win.expiresAt)])),
+    "The on-chain settlement window differs from the pinned epoch.");
+}
 
 // --- ERC-7683 and EIP-712 ---
 
@@ -183,14 +211,30 @@ export async function maker(wallet: Eip1193, e: Escrow): Promise<Uint8Array> {
 export async function fund(wallet: Eip1193, e: Escrow, p: Plan): Promise<string> {
   checkEscrow(e, p);
   need(same(await maker(wallet, e), p.maker), "The Ethereum wallet is at another address than the order's maker. The escrow would refuse it.");
+  await checkEpoch(wallet, e, p);
   const hash = await wallet.request({ method: "eth_sendTransaction", params: [{ from: x(p.maker), to: x(e.address), value: "0x" + p.wei.toString(16), data: x(fundCall(p)) }] });
   need(typeof hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(hash), "The Ethereum wallet gave no transaction.");
   return hash;
 }
+/** The native clock escrow returns the order amount to its maker even after the gate stops. */
+export async function refund(wallet: Eip1193, e: Escrow, p: Plan): Promise<string> {
+  checkEscrow(e, p);
+  const after = refundDeadline(e, p);
+  need(same(await maker(wallet, e), p.maker), "Select the order's maker account.");
+  const block = await wallet.request({ method: "eth_getBlockByNumber", params: ["latest", false] });
+  need(block !== null && typeof block === "object" && "timestamp" in block && typeof block.timestamp === "string" && BigInt(block.timestamp) > after,
+    "The settlement window is still open.");
+  const hash = await wallet.request({ method: "eth_sendTransaction", params: [
+    { from: x(p.maker), to: x(e.address), data: x(refundCall(p)) }] });
+  need(typeof hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(hash), "The Ethereum wallet gave no transaction.");
+  return hash;
+}
+
 /** Have the maker's wallet sign the order for solvers to see before it is funded. It moves nothing. */
 export async function offer(wallet: Eip1193, e: Escrow, p: Plan): Promise<{ order: Uint8Array; signature: Uint8Array }> {
   checkEscrow(e, p);
   need(same(await maker(wallet, e), p.maker), "The Ethereum wallet is at another address than the order's maker. The escrow would refuse it.");
+  await checkEpoch(wallet, e, p);
   const signature = await wallet.request({ method: "eth_signTypedData_v4", params: [x(p.maker), JSON.stringify(typedData(p, e))] });
   need(typeof signature === "string" && /^0x[0-9a-fA-F]{130}$/.test(signature), "The Ethereum wallet gave no signature.");
   return { order: gaslessOrder(p, e), signature: unhex(signature.slice(2).toLowerCase()) };

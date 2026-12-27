@@ -63,8 +63,23 @@ contract TokenOrderEscrow {
     bytes32 public immutable program;
     bytes32 public immutable genesis;
 
-    constructor(OrderToken asset, RecordGate records, bytes32 owner, bytes32 cluster, bytes32 vault) {
+    uint64 public immutable refundDelay;
+    uint64 public immutable gateExpiry;
+
+    constructor(OrderToken asset, RecordGate records, bytes32 owner, bytes32 cluster, bytes32 vault,
+                uint64 delay, uint64 stop) {
         require(address(asset).code.length > 0 && address(records).code.length > 0);
+        require(delay > 0 && block.timestamp + delay < stop);
+        (bool ok, bytes memory window) = address(records).staticcall(abi.encodeWithSignature("epochWindow()"));
+        if (stop == type(uint64).max) {
+            // Explicit authority-gate profile. WhirOrderGate answers an unknown
+            // selector with exactly InvalidInput(). Never infer a window on failure.
+            require(delay == 3600 && !ok && window.length == 4 && bytes4(window) == bytes4(keccak256("InvalidInput()")));
+        } else {
+            require(ok && window.length == 64 && keccak256(window) == keccak256(abi.encode(delay, stop)));
+        }
+        refundDelay = delay;
+        gateExpiry = stop;
         token = asset;
         gate = records;
         program = owner;
@@ -83,7 +98,9 @@ contract TokenOrderEscrow {
         require(lamports > 0 && lamports <= type(uint64).max);
         require(bytes32(b[210:242]) != 0 && bytes32(b[210:242]) == bytes32(b[274:306]));
         require(uint256(bytes32(b[242:274])) == uint160(msg.sender));
-        require(uint64(bytes8(b[306:314])) > block.timestamp && bytes32(b[362:394]) != 0);
+        uint64 expiry = uint64(bytes8(b[306:314]));
+        require(expiry > block.timestamp && bytes32(b[362:394]) != 0);
+        require(uint256(expiry) + refundDelay < gateExpiry);
         bytes32 id = keccak256(b[4:394]);
         assembly {
             if sload(id) { revert(0, 0) }
@@ -92,20 +109,35 @@ contract TokenOrderEscrow {
         ExactPayment.pay(token, msg.sender, address(this), amount);
     }
 
+    // Both routes spend the same funded word. Reverting payments roll back the close.
+    function _close(bytes32 id) private {
+        assembly {
+            if iszero(eq(sload(id), 1)) { revert(0, 0) }
+            sstore(id, 2)
+        }
+    }
+
     function settle() external {
         bytes calldata b = msg.data;
         require(b.length == 610 && bytes19(b[394:413]) == "JSP2REV1/ACCOUNT/v1");
         require(bytes32(b[413:445]) == program && bytes32(b[445:477]) == genesis);
         bytes32 id = keccak256(b[4:394]);
         require(bytes8(b[509:517]) == "JSP2REV1" && bytes32(b[517:549]) == id);
-        assembly {
-            if iszero(eq(sload(id), 1)) { revert(0, 0) }
-            sstore(id, 2)
-        }
+        _close(id);
         require(gate.known(keccak256(b[394:610])));
         bool filled = uint64(bytes8(b[550:558])) <= uint64(bytes8(b[306:314]));
         require(uint8(b[549]) == (filled ? 1 : 2));
         address to = filled ? address(bytes20(b[590:610])) : address(bytes20(b[254:274]));
         ExactPayment.pay(token, address(this), to, uint128(bytes16(b[146:162])));
+    }
+
+    /// Append the exact 390 bytes following fund(). A courier can pay gas,
+    /// while the maker in the funded terms always receives the tokens.
+    function refund() external {
+        bytes calldata b = msg.data;
+        require(b.length == 394 && bytes14(b[4:18]) == "DRGXC/TERMS/v1");
+        require(block.timestamp > uint256(uint64(bytes8(b[306:314]))) + refundDelay);
+        _close(keccak256(b[4:394]));
+        ExactPayment.pay(token, address(this), address(bytes20(b[254:274])), uint128(bytes16(b[146:162])));
     }
 }
