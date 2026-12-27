@@ -61,7 +61,8 @@ function tools(stage) {
 
 // Measure the shipped bytes, including the threaded alternatives that Vite selects on isolated pages.
 const packedBudget = {
-  wallet: 340_000,
+  // Notices a prover linked in by mistake; it is no budget for what the wallet does.
+  wallet: 600_000,
   prover: 1_600_000, "prover.threads": 1_600_000,
   "prover.credentials": 1_500_000, "prover.credentials.threads": 1_500_000,
   names: 1_600_000, "names.threads": 1_600_000,

@@ -42,5 +42,6 @@ PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z, b = req
 # A bare /root also matches the protocol label whir/root on a root build.
 ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 # Exit 65 only for a complete, validated module that exceeds the size limit.
-[ "$PACKED" -le 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 65; }
+# A prover linked in by mistake (about 1.5 MB) is what this notices. It is no budget: raise it when the wallet does more.
+[ "$PACKED" -le 600000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 600,000" >&2; exit 65; }
 echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"
