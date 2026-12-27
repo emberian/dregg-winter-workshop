@@ -565,6 +565,306 @@ theorem decodeSlabCircuitSlbc_encode (c : SlabCircuit) (h : c.FitsU32) :
     decodeSlabCircuitSlbc (encodeSlabCircuitSlbc c) = some c := by
   simp only [decodeSlabCircuitSlbc, Slbc.toL_encode, Slbc.rdCircuit_enc c h]
 
+/-! ## What a successful read guarantees
+
+Keep the unread suffix in the induction. In particular a nested SLBC has exactly the
+length charged to it by the outer SLCL reader, even for variable-width shift codes. -/
+
+namespace Slbc
+
+theorem rdU32_sound {s r : List UInt8} {n : Nat} (h : rdU32 s = some (n, r)) :
+    n < 2 ^ 32 ∧ s = u32Bytes n ++ r := by
+  unfold rdU32 at h
+  split at h
+  · rename_i a b c d t
+    cases Option.some.inj h
+    have ha := a.toNat_lt
+    have hb := b.toNat_lt
+    have hc := c.toNat_lt
+    have hd := d.toNat_lt
+    refine ⟨by omega, ?_⟩
+    simp only [u32Bytes, List.cons_append, List.nil_append, List.cons.injEq,
+      ← UInt8.toNat_inj, UInt8.toNat_ofNat']
+    exact ⟨by omega, by omega, by omega, by omega, trivial⟩
+  · cases h
+
+private theorem rdU64_sound {s r : List UInt8} {w : BitVec 64} (h : rdU64 s = some (w, r)) :
+    s = u64Bytes w ++ r := by
+  unfold rdU64 at h
+  obtain ⟨⟨lo, t⟩, hl, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨hi, u⟩, hh, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bl, rfl⟩ := rdU32_sound hl
+  obtain ⟨bh, rfl⟩ := rdU32_sound hh
+  simp only [u64Bytes, BitVec.toNat_ofNat, List.append_assoc]
+  rw [Nat.mod_eq_of_lt (show lo + 4294967296 * hi < 2 ^ 64 by omega),
+    show (lo + 4294967296 * hi) % 4294967296 = lo by omega,
+    show (lo + 4294967296 * hi) / 4294967296 = hi by omega]
+
+/-- An exact count and a pointwise invariant for every repeated section. -/
+theorem rdMany_sound {α : Type} {p : Parser α} {g : α → List UInt8} {P : α → Prop}
+    (hp : ∀ {s r x}, p s = some (x, r) → P x ∧ s = g x ++ r)
+    {n : Nat} {s r : List UInt8} {xs : List α} (h : rdMany p n s = some (xs, r)) :
+    xs.length = n ∧ (∀ x ∈ xs, P x) ∧ s = xs.flatMap g ++ r := by
+  induction n generalizing s xs with
+  | zero =>
+    rw [rdMany] at h
+    cases Option.some.inj h
+    simp
+  | succ n ih =>
+    rw [rdMany] at h
+    obtain ⟨⟨x, t⟩, hx, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨⟨ys, u⟩, hy, h⟩ := Option.bind_eq_some_iff.1 h
+    cases Option.some.inj h
+    obtain ⟨px, rfl⟩ := hp hx
+    obtain ⟨len, py, rfl⟩ := ih hy
+    simp only [List.length_cons, len, List.forall_mem_cons, List.flatMap_cons, List.append_assoc]
+    exact ⟨trivial, ⟨px, py⟩, trivial⟩
+
+private theorem finByte_sound {n : Nat} {b : UInt8} {x : Fin n} (h : finByte? n b = some x) :
+    UInt8.ofNat x.val = b := by
+  unfold finByte? at h
+  split at h
+  · cases Option.some.inj h
+    exact UInt8.ofNat_toNat
+  · cases h
+
+private theorem shift_sound {s r : List UInt8} {op : SlabShiftOp}
+    (h : SlabShiftOp.read? s = some (op, r)) : s = op.bytes ++ r := by
+  unfold SlabShiftOp.read? at h
+  split at h
+  · obtain ⟨rot, hr, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨ash, ha, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨k, hk, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨st, hs, h⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨l, hl, h⟩ := Option.bind_eq_some_iff.1 h
+    cases Option.some.inj h
+    simp only [SlabShiftOp.bytes, finByte_sound hr, finByte_sound ha, finByte_sound hk,
+      finByte_sound hs, finByte_sound hl, List.cons_append, List.nil_append]
+  all_goals cases h <;> rfl
+
+theorem rdTerm_sound {s r : List UInt8} {x : Nat × SlabShiftOp} (h : rdTerm s = some (x, r)) :
+    x.1 < 2 ^ 32 ∧ s = termBytes x ++ r := by
+  unfold rdTerm at h
+  obtain ⟨⟨i, t⟩, hi, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨op, u⟩, ho, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bi, rfl⟩ := rdU32_sound hi
+  exact ⟨bi, by simp only [termBytes, shift_sound ho, List.append_assoc]⟩
+
+theorem rdLin_sound {s r : List UInt8} {x : SlabLin} (h : rdLin s = some (x, r)) :
+    x.FitsU32 ∧ s = linBytes x ++ r := by
+  unfold rdLin at h
+  obtain ⟨⟨c, t⟩, hc, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨n, u⟩, hn, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ts, v⟩, ht, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain rfl := rdU64_sound hc
+  obtain ⟨bn, rfl⟩ := rdU32_sound hn
+  obtain ⟨rfl, bt, rfl⟩ := rdMany_sound (P := fun x : Nat × SlabShiftOp => x.1 < 2 ^ 32) rdTerm_sound ht
+  exact ⟨⟨bn, bt⟩, by simp only [linBytes, List.append_assoc]⟩
+
+theorem rdAndRow_sound {s r : List UInt8} {x : SlabAndRow} (h : rdAndRow s = some (x, r)) :
+    x.FitsU32 ∧ s = andRowBytes x ++ r := by
+  unfold rdAndRow at h
+  obtain ⟨⟨a, t⟩, ha, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b, u⟩, hb, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨c, v⟩, hc, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨ba, rfl⟩ := rdLin_sound ha
+  obtain ⟨bb, rfl⟩ := rdLin_sound hb
+  obtain ⟨bc, rfl⟩ := rdLin_sound hc
+  exact ⟨⟨ba, bb, bc⟩, by simp only [andRowBytes, List.append_assoc]⟩
+
+theorem rdMulRow_sound {s r : List UInt8} {x : SlabMul64Row} (h : rdMulRow s = some (x, r)) :
+    x.FitsU32 ∧ s = mulRowBytes x ++ r := by
+  unfold rdMulRow at h
+  obtain ⟨⟨a, t⟩, ha, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b, u⟩, hb, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨lo, v⟩, hl, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨hi, z⟩, hh, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨ba, rfl⟩ := rdLin_sound ha
+  obtain ⟨bb, rfl⟩ := rdLin_sound hb
+  obtain ⟨bl, rfl⟩ := rdLin_sound hl
+  obtain ⟨bh, rfl⟩ := rdLin_sound hh
+  exact ⟨⟨ba, bb, bl, bh⟩, by simp only [mulRowBytes, List.append_assoc]⟩
+
+private theorem rdU8_sound {s r : List UInt8} {b : UInt8} (h : rdU8 s = some (b, r)) :
+    s = b :: r := by
+  cases s with
+  | nil => cases h
+  | cons a t => cases Option.some.inj h; rfl
+
+private theorem rdRow_sound {n : Nat} {s r : List UInt8} {x : List (BitVec 64)}
+    (h : rdMany rdU64 n s = some (x, r)) : x.length = n ∧ s = rowBytes x ++ r := by
+  obtain ⟨len, -, e⟩ := rdMany_sound (P := fun _ => True) (g := u64Bytes)
+    (fun h => ⟨trivial, rdU64_sound h⟩) h
+  exact ⟨len, e⟩
+
+theorem rdTable_sound {s r : List UInt8} {x : ShoutTableDecl} (h : rdTable s = some (x, r)) :
+    x.FitsU32 ∧ s = tableBytes x ++ r := by
+  unfold rdTable at h
+  obtain ⟨⟨ab, t⟩, ha, rest1⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨tw, u⟩, hw, rest2⟩ := Option.bind_eq_some_iff.1 rest1
+  obtain ⟨⟨tag, v⟩, ht, rest3⟩ := Option.bind_eq_some_iff.1 rest2
+  obtain ⟨-, rfl⟩ := rdU32_sound ha
+  obtain ⟨bw, rfl⟩ := rdU32_sound hw
+  obtain rfl := rdU8_sound ht
+  dsimp only at rest3
+  split at rest3
+  case isFalse => cases rest3
+  rename_i hdr
+  split at rest3
+  · rename_i htag
+    subst tag
+    split at rest3
+    case isFalse => cases rest3
+    obtain ⟨⟨rows, z⟩, hr, rest4⟩ := Option.bind_eq_some_iff.1 rest3
+    cases Option.some.inj rest4
+    obtain ⟨len, rowsOk, rfl⟩ :=
+      rdMany_sound (P := fun row : List (BitVec 64) => row.length = tw) (rdRow_sound (n := tw)) hr
+    exact ⟨⟨hdr.1, hdr.2, bw, len, rowsOk⟩, by simp [tableBytes, List.append_assoc]⟩
+  · split at rest3
+    case isFalse => cases rest3
+    rename_i htag
+    subst tag
+    obtain ⟨⟨off, z⟩, ho, rest5⟩ := Option.bind_eq_some_iff.1 rest3
+    cases Option.some.inj rest5
+    obtain ⟨bo, rfl⟩ := rdU32_sound ho
+    exact ⟨⟨hdr.1, hdr.2, bw, bo⟩, by simp [tableBytes, List.append_assoc]⟩
+
+theorem rdRead_sound {s r : List UInt8} {x : ShoutReadRow} (h : rdRead s = some (x, r)) :
+    x.FitsU32 ∧ s = readBytes x ++ r := by
+  unfold rdRead at h
+  obtain ⟨⟨tid, t⟩, ht, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨n, u⟩, hn, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨a, v⟩, ha, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨vals, z⟩, hv, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bt, rfl⟩ := rdU32_sound ht
+  obtain ⟨bn, rfl⟩ := rdU32_sound hn
+  obtain ⟨ba, rfl⟩ := rdLin_sound ha
+  obtain ⟨rfl, bv, rfl⟩ := rdMany_sound rdLin_sound hv
+  exact ⟨⟨bt, bn, ba, bv⟩, by simp only [readBytes, List.append_assoc]⟩
+
+theorem rdBlockRef_sound {s r : List UInt8} {x : BlockRef} (h : rdBlockRef s = some (x, r)) :
+    x.FitsU32 ∧ s = blockRefBytes x ++ r := by
+  unfold rdBlockRef at h
+  obtain ⟨⟨tag, t⟩, ht, rest1⟩ := Option.bind_eq_some_iff.1 h
+  obtain rfl := rdU8_sound ht
+  dsimp only at rest1
+  split at rest1
+  · subst tag
+    obtain ⟨⟨off, u⟩, ho, rest2⟩ := Option.bind_eq_some_iff.1 rest1
+    obtain ⟨⟨stride, v⟩, hs, rest3⟩ := Option.bind_eq_some_iff.1 rest2
+    cases Option.some.inj rest3
+    obtain ⟨bo, rfl⟩ := rdU32_sound ho
+    obtain ⟨bs, rfl⟩ := rdU32_sound hs
+    exact ⟨⟨bo, bs⟩, by simp [blockRefBytes, List.append_assoc]⟩
+  · split at rest1
+    · subst tag
+      cases Option.some.inj rest1
+      exact ⟨trivial, rfl⟩
+    · cases rest1
+
+theorem rdBlock_sound {s r : List UInt8} {x : UniformRowBlock} (h : rdBlock s = some (x, r)) :
+    x.FitsU32 ∧ s = blockBytes x ++ r := by
+  unfold rdBlock at h
+  obtain ⟨⟨n, s₁⟩, hn, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨i, s₂⟩, hi, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨nr, s₃⟩, hr, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨na, s₄⟩, ha, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨nd, s₅⟩, hd, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨refs, s₆⟩, hrefs, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ands, s₇⟩, hands, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨reads, s₈⟩, hreads, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bn, rfl⟩ := rdU32_sound hn
+  obtain ⟨bi, rfl⟩ := rdU32_sound hi
+  obtain ⟨br, rfl⟩ := rdU32_sound hr
+  obtain ⟨ba, rfl⟩ := rdU32_sound ha
+  obtain ⟨bd, rfl⟩ := rdU32_sound hd
+  obtain ⟨rfl, fr, rfl⟩ := rdMany_sound rdBlockRef_sound hrefs
+  obtain ⟨rfl, fa, rfl⟩ := rdMany_sound rdAndRow_sound hands
+  obtain ⟨rfl, fd, rfl⟩ := rdMany_sound rdRead_sound hreads
+  exact ⟨⟨bn, bi, br, fr, ba, fa, bd, fd⟩, by simp only [blockBytes, List.append_assoc]⟩
+
+private theorem blockHeader {ver : Nat} {s r : List UInt8} {bs : List UniformRowBlock}
+    (hv : ver = 1 ∨ ver = 2) (h : rdBlockCount ver s = some (bs.length, r))
+    (hn : ¬ (ver = 2 ∧ bs.length = 0)) :
+    bs.length < 2 ^ 32 ∧ ver = (if bs.isEmpty then 1 else 2) ∧
+    s = (if bs.isEmpty then [] else u32Bytes bs.length) ++ r := by
+  rcases hv with rfl | rfl
+  · rw [rdBlockCount, ite_eq_right (by decide)] at h
+    obtain ⟨he, rfl⟩ := Prod.mk.inj (Option.some.inj h)
+    have : bs = [] := List.eq_nil_of_length_eq_zero (by omega)
+    subst bs
+    simp
+  · rw [rdBlockCount, ite_eq_left rfl] at h
+    obtain ⟨b, e⟩ := rdU32_sound h
+    cases bs with
+    | nil => exact absurd ⟨rfl, rfl⟩ hn
+    | cons => exact ⟨b, rfl, e⟩
+
+theorem rdCircuit_sound {s r : List UInt8} {c : SlabCircuit} (h : rdCircuit s = some (c, r)) :
+    c.FitsU32 ∧ s = specBytes c ++ r := by
+  unfold rdCircuit at h
+  obtain ⟨⟨magic, s₁⟩, hm, rest1⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ver, s₂⟩, hv, rest2⟩ := Option.bind_eq_some_iff.1 rest1
+  dsimp only at rest2
+  split at rest2
+  case isFalse => cases rest2
+  rename_i hdr
+  obtain ⟨rfl, hvv⟩ := hdr
+  obtain ⟨⟨nw, s₃⟩, hw, rest3⟩ := Option.bind_eq_some_iff.1 rest2
+  obtain ⟨⟨np, s₄⟩, hp, rest4⟩ := Option.bind_eq_some_iff.1 rest3
+  obtain ⟨⟨na, s₅⟩, ha, rest5⟩ := Option.bind_eq_some_iff.1 rest4
+  obtain ⟨⟨nm, s₆⟩, hmul, rest6⟩ := Option.bind_eq_some_iff.1 rest5
+  obtain ⟨⟨nt, s₇⟩, ht, rest7⟩ := Option.bind_eq_some_iff.1 rest6
+  obtain ⟨⟨nd, s₈⟩, hd, rest8⟩ := Option.bind_eq_some_iff.1 rest7
+  obtain ⟨⟨nb, s₉⟩, hb, rest9⟩ := Option.bind_eq_some_iff.1 rest8
+  dsimp only at rest9
+  split at rest9
+  case isTrue => cases rest9
+  rename_i hn
+  obtain ⟨⟨pub, s₁₀⟩, hpub, rest10⟩ := Option.bind_eq_some_iff.1 rest9
+  obtain ⟨⟨ands, s₁₁⟩, hands, rest11⟩ := Option.bind_eq_some_iff.1 rest10
+  obtain ⟨⟨muls, s₁₂⟩, hmuls, rest12⟩ := Option.bind_eq_some_iff.1 rest11
+  obtain ⟨⟨tabs, s₁₃⟩, htabs, rest13⟩ := Option.bind_eq_some_iff.1 rest12
+  obtain ⟨⟨reads, s₁₄⟩, hreads, rest14⟩ := Option.bind_eq_some_iff.1 rest13
+  obtain ⟨⟨blocks, s₁₅⟩, hblocks, rest15⟩ := Option.bind_eq_some_iff.1 rest14
+  cases Option.some.inj rest15
+  obtain ⟨-, rfl⟩ := rdU32_sound hm
+  obtain ⟨-, rfl⟩ := rdU32_sound hv
+  obtain ⟨bw, rfl⟩ := rdU32_sound hw
+  obtain ⟨bp, rfl⟩ := rdU32_sound hp
+  obtain ⟨ba, rfl⟩ := rdU32_sound ha
+  obtain ⟨bm, rfl⟩ := rdU32_sound hmul
+  obtain ⟨bt, rfl⟩ := rdU32_sound ht
+  obtain ⟨bd, rfl⟩ := rdU32_sound hd
+  obtain ⟨rfl, fp, rfl⟩ := rdMany_sound (P := fun i => i < 2 ^ 32) rdU32_sound hpub
+  obtain ⟨rfl, fa, rfl⟩ := rdMany_sound rdAndRow_sound hands
+  obtain ⟨rfl, fm, rfl⟩ := rdMany_sound rdMulRow_sound hmuls
+  obtain ⟨rfl, ft, rfl⟩ := rdMany_sound rdTable_sound htabs
+  obtain ⟨rfl, fd, rfl⟩ := rdMany_sound rdRead_sound hreads
+  obtain ⟨rfl, fb, rfl⟩ := rdMany_sound rdBlock_sound hblocks
+  obtain ⟨bb, rfl, rfl⟩ := blockHeader hvv hb hn
+  exact ⟨⟨bw, bp, fp, ba, fa, bm, fm, bt, ft, bd, fd, bb, fb⟩,
+    by simp only [specBytes, List.append_assoc]⟩
+
+end Slbc
+
+/-- A successful SLBC read supplies all bounds and recovers the original bytes. -/
+theorem decodeSlabCircuitSlbc_sound {bytes : ByteArray} {c : SlabCircuit}
+    (h : decodeSlabCircuitSlbc bytes = some c) : c.FitsU32 ∧ Slbc.toL bytes = Slbc.specBytes c := by
+  unfold decodeSlabCircuitSlbc at h
+  split at h
+  · rename_i x hx
+    cases Option.some.inj h
+    simpa only [List.append_nil] using Slbc.rdCircuit_sound hx
+  · cases h
+
 /-! ## A circuit exercising every section -/
 
 /-- One AND row, one multiplication row, a public table, a witness-slice table and a read. -/

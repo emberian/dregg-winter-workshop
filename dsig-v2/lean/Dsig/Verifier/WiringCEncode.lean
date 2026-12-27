@@ -495,7 +495,30 @@ theorem decode_encode : decode (wordsOf (encode W)) = W := by
 
 end decode
 
-#assert_std_axioms decode_encode
+/-- A lossless frame has a machine-word count and machine-word entries. In contrast,
+the receiver's check on words already truncated by `wordsOf` cannot recover the
+original natural numbers. -/
+theorem encOk_of_frame {W : Wiring} {ws : List UInt64} {n : UInt64}
+    (count : ws.length = n.toNat) (frame : encode W = ws.map UInt64.toNat) : EncOk W := by
+  unfold EncOk
+  rw [frame, List.length_map, count]
+  refine ⟨n.toNat_lt, ?_⟩
+  intro x hx
+  obtain ⟨u, _, rfl⟩ := List.mem_map.mp hx
+  exact u.toNat_lt
+
+/-- Read the transmitted words directly, including the zero extension at the end. -/
+theorem decode_frame {W : Wiring} {ws : List UInt64} {n : UInt64}
+    (count : ws.length = n.toNat) (frame : encode W = ws.map UInt64.toNat) :
+    decode (fun i => ws.getD i.toNat 0) = W := by
+  have e : wordsOf (encode W) = fun i => ws.getD i.toNat 0 := by
+    funext i
+    rw [wordsOf, frame, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
+    cases ws[i.toNat]? <;> simp
+  rw [← e]
+  exact decode_encode W (encOk_of_frame count frame)
+
+#assert_std_axioms decode_encode decode_frame
 
 /-! ## The words of two keys
 
@@ -507,6 +530,12 @@ against these lists. -/
 def famKey : Wiring :=
   { bitVars := 12, wordCopies := [(1, 2)], slices := [⟨640, 1, [5, 7]⟩],
     families := [⟨3, 32, 5, 6, [(4, 0), (8, 2), (12, 4)], 40, 2⟩, ⟨2, 64, 6, 6, [(20, 1), (30, 0)], 50, 1⟩] }
+
+/-- The family vector read by the receiver, with its actual word width. -/
+def famFrame : List UInt64 := (encode famKey).map UInt64.ofNat
+
+theorem decode_famFrame : decode (fun i => famFrame.getD i.toNat 0) = famKey :=
+  decode_frame (n := 52) (ws := famFrame) (by decide) (by decide)
 
 #guard famKey.ok
 #guard decide (EncOk famKey)

@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Crypto.DovetailBitLift
 import Dsig.Infer.Half
+import Dsig.Piop.Core
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 
@@ -917,6 +918,38 @@ theorem hiddenScale_requant_complete (P : Params) (hn : 1 ≤ P.n) (s : Scale) (
   obtain ⟨bs, hl, he⟩ := topWeight_complete (2 * den) (P.n + 1) (by omega)
     (by rw [Nat.add_sub_cancel]; omega) (by rw [Nat.pow_succ]; omega) z hz
   exact ⟨bs, hlo, hhi, hnum, hacc, hq, hl, by rw [he, hid]; exact Int.dvd_zero _, by rw [he]; exact ht⟩
+
+/-- A public requantization profile over the workshop's prime. The magnitude
+limits of the accumulator and output are 32-bit words. The numerator and
+normalized denominator use at most 16 bits. -/
+def Params.wordScale (a q : UInt32) (u : UInt16) (width : Fin 16) : Params :=
+  ⟨Dsig.Piop.p61, width.val + 1, a.toNat, u.toNat, q.toNat⟩
+
+theorem Params.wordScale_noWrap (a q : UInt32) (u : UInt16) (width : Fin 16) :
+    (wordScale a q u width).NoWrap := by
+  have ha : a.toNat ≤ 2 ^ 32 := Nat.le_of_lt a.toNat_lt
+  have hq : q.toNat ≤ 2 ^ 32 := Nat.le_of_lt q.toNat_lt
+  have hu : u.toNat ≤ 2 ^ 16 := Nat.le_of_lt u.toNat_lt
+  have hd : 2 ^ (width.val + 1) ≤ (2 : Nat) ^ 16 := Nat.pow_le_pow_right (by decide) width.isLt
+  have lhs := Nat.mul_le_mul ha hu
+  have rhs := Nat.mul_le_mul (Nat.mul_le_mul_left 2 hd) hq
+  unfold NoWrap wordScale Dsig.Piop.p61
+  dsimp only
+  omega
+
+/-- For these public words a satisfying hidden-scale witness gives exactly the
+rounded output, and the rounded output in range has a witness. -/
+theorem wordScale_requant_iff (a b : UInt32) (u : UInt16) (width : Fin 16) (s : Scale) (acc q : Int)
+    (lo : 2 ^ width.val ≤ s.den) (hi : s.den < 2 ^ (width.val + 1))
+    (num : s.num ≤ u.toNat) (ha : acc.natAbs ≤ a.toNat) (hq : q.natAbs ≤ b.toNat) :
+    (∃ bits, Requant (Params.wordScale a b u width) ⟨s, bits⟩ acc q) ↔
+      q = requant acc s.num s.den := by
+  have hn : 1 ≤ (Params.wordScale a b u width).n := Nat.succ_pos _
+  constructor
+  · rintro ⟨bits, h⟩
+    exact hiddenScale_requant_sound _ hn (Params.wordScale_noWrap a b u width) _ _ _ h
+  · rintro rfl
+    exact hiddenScale_requant_complete _ hn s acc lo hi num ha hq
 
 /-- One commitment admits one output per accumulator, or it is opened to two scales. -/
 theorem hiddenScale_binding {C R : Type} (com : Scale → R → C) (P : Params) (hn : 1 ≤ P.n)

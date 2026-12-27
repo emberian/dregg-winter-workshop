@@ -3055,6 +3055,23 @@ private def EnBounded (enWord : Option Nat) (n : Nat) : Prop :=
   | none => True
   | some en => en < n
 
+/-- The two arms reuse the nonzero bit and a fresh negation, or allocate
+two fresh conjunctions. Neither allocation depends on the parent bit's value. -/
+private theorem gamma_enables_bounded (cond : Nat) (st : SlabBuild) (parent : Option Nat) :
+    let (nz, _, st₂) := emitNonzeroBitAndMask cond st
+    let (et, ef, st₃) := match parent with
+      | none =>
+        let (nf, st') := emitNotBit nz st₂
+        (nz, nf, st')
+      | some en =>
+        let (t, st') := emitAnd64 en nz st₂
+        let (f, st'') := emitAndNotBit en nz st'
+        (t, f, st'')
+    EnBounded (some et) st₃.nextWord ∧ EnBounded (some ef) st₃.nextWord := by
+  cases parent <;>
+    simp only [emitNonzeroBitAndMask, emitNotBit, emitAnd64, emitAndNotBit, pushAnd, EnBounded] <;>
+    constructor <;> omega
+
 private theorem enBounded_mono {enWord : Option Nat} {m n : Nat} (h : m ≤ n) (hb : EnBounded enWord m) :
     EnBounded enWord n := by
   cases enWord with
@@ -3290,6 +3307,8 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
     rw [hEnz] at hNZ; dsimp only at hNZ ⊢
     obtain ⟨hSt2, hBnd2, hNzBitB, hNzMaskB, hNzSnd, hNzCmp⟩ := hNZ
     have hEnB2 : EnBounded enWord st2.nextWord := enBounded_mono (Nat.le_trans hSt1.le_next hSt2.le_next) hEnB
+    have hBounds := gamma_enables_bounded wc st1 enWord
+    rw [hEnz] at hBounds
     have hGuard :
         let (enT, enF, st3) := match (generalizing := false) enWord with
           | none =>
@@ -3299,7 +3318,7 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
             let (et, st2a) := emitAnd64 en nzBit st2
             let (ef, st2b) := emitAndNotBit en nzBit st2a
             (et, ef, st2b)
-        SlabStep st2 st3 ∧ st3.Bounded 1 ∧ enT < st3.nextWord ∧ enF < st3.nextWord ∧
+        SlabStep st2 st3 ∧ st3.Bounded 1 ∧
         (∀ w, EnIsBool enWord w → st3.Sat shoutTbls w →
           (w enT = 0#64 ∨ w enT = 1#64) ∧ (w enF = 0#64 ∨ w enF = 1#64) ∧
           (EnActive enWord w →
@@ -3313,8 +3332,8 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
         have hNot := emitNotBit_spec hPub hNzBitB hBnd2
         rcases hEn : emitNotBit nzBit st2 with ⟨nf, st2a⟩
         rw [hEn] at hNot; dsimp only at hNot ⊢
-        obtain ⟨hSt2a, hBnd2a, hNfB, hNotSnd, hNotCmp⟩ := hNot
-        refine ⟨hSt2a, hBnd2a, Nat.lt_of_lt_of_le hNzBitB hSt2a.le_next, hNfB, ?_, hNotCmp⟩
+        obtain ⟨hSt2a, hBnd2a, -, hNotSnd, hNotCmp⟩ := hNot
+        refine ⟨hSt2a, hBnd2a, ?_, hNotCmp⟩
         intro w _ hSat2a
         have ⟨hBitEq, _⟩ := hNzSnd w (hSt2a.sat hSat2a)
         have hNfEq := hNotSnd w hSat2a
@@ -3327,13 +3346,13 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
         have hAnd := emitAnd64_spec hPub hEnLt hNzBitB hBnd2
         rcases hEa : emitAnd64 en nzBit st2 with ⟨et, st2a⟩
         rw [hEa] at hAnd; dsimp only at hAnd ⊢
-        obtain ⟨hSt2a, hBnd2a, hEtB, hAndSnd, hAndCmp⟩ := hAnd
+        obtain ⟨hSt2a, hBnd2a, -, hAndSnd, hAndCmp⟩ := hAnd
         have hAN := emitAndNotBit_spec hPub (Nat.lt_of_lt_of_le hEnLt hSt2a.le_next)
           (Nat.lt_of_lt_of_le hNzBitB hSt2a.le_next) hBnd2a
         rcases hEan : emitAndNotBit en nzBit st2a with ⟨ef, st2b⟩
         rw [hEan] at hAN; dsimp only at hAN ⊢
-        obtain ⟨hSt2b, hBnd2b, hEfB, hAnSnd, hAnCmp⟩ := hAN
-        refine ⟨hSt2a.trans hSt2b, hBnd2b, Nat.lt_of_lt_of_le hEtB hSt2b.le_next, hEfB, ?_, ?_⟩
+        obtain ⟨hSt2b, hBnd2b, -, hAnSnd, hAnCmp⟩ := hAN
+        refine ⟨hSt2a.trans hSt2b, hBnd2b, ?_, ?_⟩
         · intro w hBool hSat2b
           have hSat2a := hSt2b.sat hSat2b
           have ⟨hBitEq, _⟩ := hNzSnd w (hSt2a.sat hSat2a)
@@ -3347,7 +3366,8 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
           obtain ⟨w2, hEq2, hSat2b⟩ := hAnCmp w1 hSat2a
           exact ⟨w2, fun k hk => (hEq2 k (Nat.lt_of_lt_of_le hk hSt2a.le_next)).trans (hEq1 k hk), hSat2b⟩
     have hPost : ∀ (enT enF : Nat) (st3 : SlabBuild),
-        SlabStep st2 st3 → st3.Bounded 1 → enT < st3.nextWord → enF < st3.nextWord →
+        SlabStep st2 st3 → st3.Bounded 1 →
+        EnBounded (some enT) st3.nextWord → EnBounded (some enF) st3.nextWord →
         (∀ w, EnIsBool enWord w → st3.Sat shoutTbls w →
           (w enT = 0#64 ∨ w enT = 1#64) ∧ (w enF = 0#64 ∨ w enF = 1#64) ∧
           (EnActive enWord w →
@@ -3379,7 +3399,7 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
       obtain ⟨hSt4, hBnd4, hWtB, hSndT, hCmpT⟩ := hT
       have hHid4 : ∀ idx ∈ hiddenWords, idx < st4.nextWord := fun idx hi => Nat.lt_of_lt_of_le (hHid3 idx hi) hSt4.le_next
       have hHole4 : ∀ idx ∈ holeWords, idx < st4.nextWord := fun idx hi => Nat.lt_of_lt_of_le (hHole3 idx hi) hSt4.le_next
-      have hF := ihf (some enF) st4 hHid4 hHole4 (Nat.lt_of_lt_of_le hEnFB hSt4.le_next) hBnd4
+      have hF := ihf (some enF) st4 hHid4 hHole4 (enBounded_mono hSt4.le_next hEnFB) hBnd4
       rcases hEf : emitMembraneExpr info hiddenWords holeWords (some enF) f st4 with ⟨wf, st5⟩
       rw [hEf] at hF; dsimp only at hF ⊢
       obtain ⟨hSt5, hBnd5, hWfB, hSndF, hCmpF⟩ := hF
@@ -3501,8 +3521,9 @@ private theorem emitMembraneExpr_spec (tables : List (List Word64))
         rw [hEq6 k hk5, hEq5 k hk4, hEq4 k hk3, hEq03 k hk]
     cases enWord
     all_goals
-      dsimp only at hGuard ⊢
-      obtain ⟨hSt3, hBnd3, hEnTB, hEnFB, hGuardSnd, hGuardCmp⟩ := hGuard
+      dsimp only at hGuard hBounds ⊢
+      obtain ⟨hEnTB, hEnFB⟩ := hBounds
+      obtain ⟨hSt3, hBnd3, hGuardSnd, hGuardCmp⟩ := hGuard
       exact hPost _ _ _ hSt3 hBnd3 hEnTB hEnFB hGuardSnd hGuardCmp
   | lutLookup tid idx ihi =>
     intro enWord st hHid hHole hEnB hb

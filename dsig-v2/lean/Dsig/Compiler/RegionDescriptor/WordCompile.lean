@@ -98,6 +98,55 @@ theorem Region.wordBackendOk_iff_isWord : ∀ {a b : Nat} (r : Region a b), r.Wo
   | _, _, .lut _ => Iff.rfl
   | _, _, .optic _ _ => Iff.rfl
 
+/-! ## From a checked word region back to its Pancake source -/
+
+theorem lowerExp_constsOk {k : Nat} : ∀ e : PureExp k,
+    (lowerExp e).WordBackendOk → e.constsOk
+  | .const _, h => h.2
+  | .var _, _ => trivial
+  | .bin _ a b, h =>
+    ⟨h.2.2, lowerExp_constsOk a h.2.1.1, lowerExp_constsOk b h.2.1.2⟩
+
+theorem lowerPan_constsOk {k : Nat} : ∀ st : PureStmt k,
+    (lowerPanToRegion st).WordBackendOk → st.constsOk
+  | .assign _ e, h => lowerExp_constsOk e h.2.1.2
+  | .seq a b, h => ⟨lowerPan_constsOk a h.1, lowerPan_constsOk b h.2⟩
+  | .ite c t e, h =>
+    ⟨lowerExp_constsOk c h.2.1.2, lowerPan_constsOk t h.2.2.1, lowerPan_constsOk e h.2.2.2⟩
+  | .rep _ body, h => lowerPan_constsOk body h
+
+/-- Even a loop whose body emits no gates needs a counter in the source program.
+The row count cannot bound that counter. -/
+def PureStmt.maxReps {k : Nat} : PureStmt k → Nat
+  | .assign _ _ => 0
+  | .seq a b => max a.maxReps b.maxReps
+  | .ite _ t e => max t.maxReps e.maxReps
+  | .rep n b => max n b.maxReps
+
+theorem PureStmt.repsOk_of_max {k : Nat} : ∀ st : PureStmt k, st.maxReps < W64 → st.repsOk
+  | .assign _ _, _ => trivial
+  | .seq a b, h => by
+    simp only [maxReps, Nat.max_lt] at h
+    exact ⟨a.repsOk_of_max h.1, b.repsOk_of_max h.2⟩
+  | .ite _ t e, h => by
+    simp only [maxReps, Nat.max_lt] at h
+    exact ⟨t.repsOk_of_max h.1, e.repsOk_of_max h.2⟩
+  | .rep _ b, h => by
+    simp only [maxReps, Nat.max_lt] at h
+    exact ⟨h.1, b.repsOk_of_max h.2⟩
+
+theorem lowerExp_wf {k : Nat} : ∀ e : PureExp k, e.constsOk → (lowerExp e).wf
+  | .const _, h => ⟨trivial, h⟩
+  | .var _, _ => trivial
+  | .bin _ a b, h => ⟨trivial, ⟨lowerExp_wf a h.2.1, lowerExp_wf b h.2.2⟩, trivial⟩
+
+theorem lowerPan_wf {k : Nat} : ∀ st : PureStmt k, st.constsOk → st.repsOk → (lowerPanToRegion st).wf
+  | .assign _ e, h, _ => ⟨trivial, ⟨trivial, lowerExp_wf e h⟩, trivial⟩
+  | .seq a b, h, r => ⟨lowerPan_wf a h.1 r.1, lowerPan_wf b h.2 r.2⟩
+  | .ite c t e, h, r => ⟨trivial, ⟨trivial, lowerExp_wf c h.1⟩,
+      lowerPan_wf t h.2.1 r.1, lowerPan_wf e h.2.2 r.2⟩
+  | .rep _ b, h, r => ⟨r.1, lowerPan_wf b h r.2⟩
+
 end Dsig.Compiler.PanCatenaWeld
 
 namespace Dsig.Compiler.RegionDescriptor
@@ -953,6 +1002,42 @@ theorem compileRegionW_complete {a b : Nat} (r : Region a b) (hr : r.WordBackend
     have : ((regionCircuitW r).eval (regionPinW ins)).getD row 0 < 18446744073709551616 := hb
     simp only [W32]
     omega)⟩
+
+/-- Emit a descriptor only when both the source counters and the backend fit. -/
+def compilePanW? {k : Nat} (st : PureStmt k) : Option CanonicalDescriptor :=
+  let r := lowerPanToRegion st
+  if r.wordBackendOkB && decide (st.maxReps < W64) && decide (regionCostW r ≤ 2 ^ 24)
+  then some (compileRegionW r) else none
+
+/-- A checked descriptor has an honest witness for an actual source execution. Every
+satisfying word output agrees with that execution, including through counted loops. -/
+theorem compilePanW_spec {k : Nat} (st : PureStmt k) {desc : CanonicalDescriptor}
+    (hc : compilePanW? st = some desc) (d : Nat) (s : State) (hin : ∀ i, restrict k s i < W64) :
+    let r := lowerPanToRegion st
+    ∃ s', Runs (st.toP d) s s' ∧ (∀ i, restrict k s' i < W64) ∧
+      (∀ v, k ≤ v → v < k + d → s'.vars v = s.vars v) ∧
+      Sat desc (regionStatementW r (restrict k s) (restrict k s')) (regionWitnessW r (restrict k s)) ∧
+      ∀ outs, (∀ j, outs j < W64) → ∀ wit, Sat desc (regionStatementW r (restrict k s) outs) wit →
+        outs = restrict k s' := by
+  simp only [compilePanW?, Bool.and_eq_true, decide_eq_true_eq] at hc
+  split at hc
+  case isFalse => cases hc
+  rename_i h
+  obtain ⟨⟨hw, hm⟩, cost⟩ := h
+  cases Option.some.inj hc
+  have ok := (Region.wordBackendOkB_iff _).mp hw
+  have wf := lowerPan_wf st (lowerPan_constsOk st ok) (st.repsOk_of_max hm)
+  obtain ⟨s', run, eq, frame⟩ := lowerPanToRegion_sound st d s (st.repsOk_of_max hm)
+  refine ⟨s', run, ?_, frame, ?_, ?_⟩
+  · rw [eq]
+    exact Region.eval_lt _ wf _ hin
+  · rw [eq]
+    exact compileRegionW_complete _ ok cost _ hin
+  · intro outs hout wit sat
+    rw [eq]
+    exact compileRegionW_sound _ ok cost _ hin outs hout wit sat
+
+#assert_std_axioms compilePanW_spec
 
 /-! ## Falsifiers -/
 

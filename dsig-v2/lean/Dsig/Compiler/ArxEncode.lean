@@ -48,6 +48,11 @@ theorem Prog.fits_iff (p : Prog w) : p.fits = true ↔ p.Fits := by
   simp only [Prog.fits, Prog.Fits, Prog.WF, Bool.and_eq_true, ops, List.all_eq_true, decide_eq_true_eq]
   exact ⟨fun ⟨⟨⟨⟨a, b⟩, c⟩, d⟩, e⟩ => ⟨⟨a, c⟩, d, e, b⟩, fun ⟨⟨a, c⟩, d, e, b⟩ => ⟨⟨⟨⟨a, b⟩, c⟩, d⟩, e⟩⟩
 
+/-- The per-operation bound from the program scan, also for an op selected after the scan. -/
+theorem Prog.short_of_fits {p : Prog w} (h : p.fits = true) {op : Op w} (ho : op ∈ p.ops) :
+    op.Short :=
+  ((Prog.fits_iff p).mp h).2.2.2 op ho
+
 private theorem byte_inj {a b : Nat} (h : UInt8.ofNat (a % 256) = UInt8.ofNat (b % 256)) : a % 256 = b % 256 := by
   have := congrArg UInt8.toNat h
   simpa using this

@@ -633,6 +633,32 @@ gates (`a = 1`) and four-child gates (`a = 2`) the forests' depths are `12, 8, 1
 forests' `⌈log₂ 4096⌉ = ⌈log₂ 3072⌉ = 12`, the right forest's `⌈log₂ 192⌉ = 8`, all even), so both
 run `12 / a` layers. -/
 
+/-- The WORD shape with arbitrary row count, segment and wiring. The address
+function has no bearing on the two maxima. -/
+def wordProductPlan (n m d count : Nat) (rd : Nat → Nat → Nat → Nat) : Plan :=
+  ⟨n, m, d, [⟨count, [(1, 64, 64)], [(1, 128)], rd⟩]⟩
+
+theorem wordProductPlan_fitsQ (n m d count : Nat) (rd : Nat → Nat → Nat → Nat) :
+    (wordProductPlan n m d count rd).FitsQ := by
+  intro g hg
+  change g < 1 at hg
+  have : g = 0 := by omega
+  subst g
+  simp only [Plan.grp, wordProductPlan, List.getD_eq_getElem?_getD, List.getElem?_cons_zero,
+    Option.getD_some, Shape.pmax, Shape.lmax, Shape.K, Shape.J, Shape.u, Shape.v, Shape.la,
+    Shape.lb, Shape.lc]
+  decide
+
+/-- A nonzero error in a WORD row falsifies the actual front claim, with only
+the plan's row and address checks left to the caller. -/
+theorem wordProductPlan_front (n m d count : Nat) (rd : Nat → Nat → Nat → Nat)
+    (seg : Nat → BitVec 64) (ok : (wordProductPlan n m d count rd).OK)
+    (bad : ∃ x, x < count ∧
+      prodsVal seg (((wordProductPlan n m d count rd).grp 0).row x).prods ≠
+      linsVal seg (((wordProductPlan n m d count rd).grp 0).row x).lins) :
+    (wordProductPlan n m d count rd).frontIn seg () = false :=
+  Plan.front_input_false _ seg ok (wordProductPlan_fitsQ n m d count rd) ⟨0, Nat.zero_lt_succ _, bad⟩
+
 /-- A `64 × 64 → 128` product row group of four rows on a `2^12` row cube. -/
 def wordPlan : Plan := ⟨12, 1, 3, [⟨4, [(1, 64, 64)], [(1, 128)], fun _ _ _ => 0⟩]⟩
 
@@ -642,7 +668,7 @@ def wordLevels : Dsig.Spine.IntMulBitzChain.LevelPlan := ⟨4, 192, [4]⟩
 example : wordPlan.LevelOK wordLevels 192 ∧ wordPlan.FitsQ ∧ wordPlan.OK := by
   refine ⟨?_, ?_, ?_⟩
   · unfold Plan.LevelOK; decide
-  · unfold Plan.FitsQ; decide
+  · exact wordProductPlan_fitsQ 12 1 3 4 (fun _ _ _ => 0)
   · unfold Plan.OK Shape.OK; decide
 
 example : (List.range wordLevels.nT).map (wordPlan.dT wordLevels 1) = [12, 8, 12]

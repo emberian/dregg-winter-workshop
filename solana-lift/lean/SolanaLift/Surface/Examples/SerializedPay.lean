@@ -67,13 +67,44 @@ def checked (c : SlabCall.Circuit) (w : Nat → BitVec 64) (post : List (BitVec 
   Dsig.Verifier.SlbcCheckC.check (Dsig.Verifier.SlbcCheckCSound.M ⟨bytes, w, words⟩)
     (.ofNat bytes.length) (.ofNat words.length)
 
-/-- Within the SLBC format limits, the emitted run passes the checker.
+/-- Check the actual compiler result in the kernel. The error branch fails this
+test as well, so an unsuccessful compilation cannot certify the format. -/
+private def formatReady : Except String (SlabCall.Circuit × List SlabCall.Def) → Bool
+  | .error _ => false
+  | .ok (c, _) => decide (c.base.FitsU32 ∧ Dsig.Verifier.SlbcLength.slbcSize c.base < 2 ^ 64 - 1)
+
+set_option maxRecDepth 64000 in
+set_option maxHeartbeats 16000000 in
+private theorem payReady : formatReady (Kernels.payAll.compileSlab 4 layout) = true := by
+  decide +kernel
+
+theorem compiled_format {c : SlabCall.Circuit} {ds : List SlabCall.Def}
+    (hc : Kernels.payAll.compileSlab 4 layout = .ok (c, ds)) :
+    c.base.FitsU32 ∧ Dsig.Verifier.SlbcLength.slbcSize c.base < 2 ^ 64 - 1 := by
+  have h := payReady
+  rw [hc, formatReady] at h
+  exact of_decide_eq_true h
+
+/-- The computed witness passes for exactly the post-state of the program. -/
+theorem checked_run {c : SlabCall.Circuit} {ds : List SlabCall.Def}
+    (hc : Kernels.payAll.compileSlab 4 layout = .ok (c, ds))
+    (post : List (BitVec 64)) (n : post.length = 3) :
+    checked c (fun i => (runWords c ds (payArgs ++ [100,5,0])).getD i 0#64) post = true ↔
+      Kernels.payAll.meaning ToSlab.noCalls 4 (layout.guest (blank layout.length) payArgs [100,5,0]) =
+        .ok (layout.guest (blank layout.length) payArgs post) := by
+  obtain ⟨fits, len⟩ := compiled_format hc
+  obtain ⟨F, hG⟩ := blank_flat (n := layout.length) (by decide +kernel)
+  have states : 3 = layout.states := by decide +kernel
+  exact Program.compileSlab_runWords (as := payArgs) (pre := [100,5,0]) (post := post) hc F hG
+    (by decide +kernel) states (n.trans states) fits len (by simp [payArgs, n])
+
+/-- The emitted run passes the checker.
     Even a different witness cannot authorize a different output. -/
 theorem checked_post {c : SlabCall.Circuit} {ds : List SlabCall.Def}
-    (hc : Kernels.payAll.compileSlab 4 layout = .ok (c, ds))
-    (fits : c.base.FitsU32) (len : Dsig.Verifier.SlbcLength.slbcSize c.base < 2 ^ 64 - 1) :
+    (hc : Kernels.payAll.compileSlab 4 layout = .ok (c, ds)) :
     checked c (fun i => (runWords c ds (payArgs ++ [100,5,0])).getD i 0#64) [58,35,12] = true ∧
     ∀ (post : List (BitVec 64)) w, post.length = 3 → checked c w post = true → post = [58,35,12] := by
+  obtain ⟨fits, len⟩ := compiled_format hc
   obtain ⟨_, _, _, ⟨sat, unique⟩, _⟩ := pay3_circuit hc
   have spec (post : List (BitVec 64)) (w : Nat → BitVec 64) (n : post.length = 3) :
       checked c w post = true ↔ c.Sat (payArgs ++ [100,5,0] ++ post) w :=
@@ -99,7 +130,7 @@ def replay (as pre post : List (BitVec 64)) : Bool := Id.run do
   let some v := execute as pre | return false
   return v.getReg 0 == 0 && post.length == 3 && v.mem.input.data == memOf (layout.words as post)
 
-#assert_std_axioms duplicate_marker elf_and_witness checked_post
+#assert_std_axioms duplicate_marker elf_and_witness compiled_format checked_run checked_post
 #guard replay payArgs [100,5,0] [58,35,12]
 #guard replay (payArgs.set 5 13) [100,5,0] [57,35,13]
 #guard !replay payArgs [100,5,0] [58,35,13]

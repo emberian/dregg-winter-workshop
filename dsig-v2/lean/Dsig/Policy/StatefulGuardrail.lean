@@ -99,6 +99,45 @@ def step (P : Policy) (S : State) (score cost tool : Nat) : Option State :=
         slashBase := S.slashBase }
   else none
 
+/-- The policy gate in `guardrail_envelope::Policy::is_well_formed`.
+Weights exclude both endpoints. Thresholds may equal the Q16 upper endpoint. -/
+def Policy.isWellFormed (P : Policy) : Bool :=
+  let alpha := fun a : Nat => decide (1 ≤ a) && decide (a < 65536)
+  alpha P.alphaF && alpha P.alphaS && decide (P.tauF ≤ 65536) && decide (P.tauS ≤ 65536) &&
+    decide (P.tierCut ≤ 65536) && decide (P.spendCap < 2 ^ 40)
+
+theorem Policy.wf_of_check {P : Policy} (h : P.isWellFormed = true) : P.WF := by
+  simp only [Policy.isWellFormed, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨af, bf⟩, as', bs⟩, tf⟩, ts⟩, tc⟩, cap⟩ := h
+  exact ⟨af, bf, as', bs, tf, ts, tc, cap⟩
+
+/-- The policy and call-range checks of the provider's step precede the integer turn. -/
+def providerStep (P : Policy) (S : State) (score cost tool : Nat) : Option State :=
+  if P.isWellFormed && decide (score < 2 ^ 16) && decide (cost < 2 ^ 40) && decide (tool < 32)
+  then step P S score cost tool else none
+
+/-- The next commitment can use the same widths. The copied mask needs the old
+invariant. The new averages, spend and epoch follow from the accepted turn. -/
+theorem providerStep_inv {P : Policy} {S S' : State} {score cost tool : Nat} (inv : S.Inv)
+    (h : providerStep P S score cost tool = some S') :
+    step P S score cost tool = some S' ∧ S'.Inv := by
+  unfold providerStep at h
+  split at h
+  case isFalse => cases h
+  rename_i checks
+  simp only [Bool.and_eq_true] at checks
+  have wf := Policy.wf_of_check checks.1.1.1
+  refine ⟨h, ?_⟩
+  unfold step at h
+  split at h
+  case isFalse => cases h
+  rename_i turn
+  cases Option.some.inj h
+  obtain ⟨_, _, _, _, fast, slow, _, cap⟩ := wf
+  obtain ⟨hf, hs, spend, _, _, epoch⟩ := turn
+  exact ⟨Nat.lt_of_lt_of_le hf fast, Nat.lt_of_lt_of_le hs slow, Nat.lt_of_le_of_lt spend cap,
+    inv.2.2.2.1, epoch⟩
+
 /-- The coarse tier revealed to the provider. -/
 def tierOf (P : Policy) (ewmaFast : Nat) : Nat :=
   if P.tierCut ≤ ewmaFast then 1 else 0

@@ -208,4 +208,117 @@ theorem keyBytes_inj {K K' : Key} (h : K.FitsU32) (h' : K'.FitsU32) (e : keyByte
 
 #assert_std_axioms toL_keyBytes decodeKey_encode keyBytes_inj
 
+/-! ## What the SLCL reader establishes -/
+
+private theorem rdBytes_sound {n : Nat} {s r x : List UInt8} (h : rdBytes n s = some (x, r)) :
+    x.length = n ∧ s = x ++ r := by
+  unfold rdBytes at h
+  dsimp only at h
+  split at h
+  · rename_i len
+    cases Option.some.inj h
+    exact ⟨len, (List.take_append_drop ..).symm⟩
+  · cases h
+
+theorem rdPort_sound {s r : List UInt8} {p : Nat × Nat} (h : rdPort s = some (p, r)) :
+    portFits p ∧ s = portBytes p ++ r := by
+  unfold rdPort at h
+  obtain ⟨⟨a, t⟩, ha, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨b, u⟩, hb, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨ba, rfl⟩ := rdU32_sound ha
+  obtain ⟨bb, rfl⟩ := rdU32_sound hb
+  exact ⟨⟨ba, bb⟩, by simp only [portBytes, List.append_assoc]⟩
+
+theorem rdFamily_sound {i o : Nat} {s r : List UInt8} {f : Family} (h : rdFamily i o s = some (f, r)) :
+    familyFits i o f ∧ s = familyBytes f ++ r := by
+  unfold rdFamily at h
+  obtain ⟨⟨n, t⟩, hn, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ins, u⟩, hi, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨outs, v⟩, ho, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bn, rfl⟩ := rdU32_sound hn
+  obtain ⟨li, bi, rfl⟩ := rdMany_sound rdPort_sound hi
+  obtain ⟨lo, bo, rfl⟩ := rdMany_sound rdPort_sound ho
+  exact ⟨⟨bn, li, lo, bi, bo⟩, by simp only [familyBytes, List.append_assoc]⟩
+
+private theorem tag_bytes {bs : List UInt8} {tag : String}
+    (h : String.fromUTF8? ⟨bs.toArray⟩ = some tag) : toL tag.toUTF8 = bs := by
+  unfold String.fromUTF8? at h
+  split at h
+  · cases Option.some.inj h
+    change bs.toArray.toList = bs
+    simp
+  · cases h
+
+theorem rdCall_sound {s r : List UInt8} {b : CallForm} (h : rdCall s = some (b, r)) :
+    b.FitsU32 ∧ s = callBytes b ++ r := by
+  unfold rdCall at h
+  obtain ⟨⟨nt, s₁⟩, hnt, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨t, s₂⟩, ht, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨tag, htag, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨np, s₃⟩, hnp, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ps, s₄⟩, hp, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨i, s₅⟩, hi, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨o, s₆⟩, ho, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨nf, s₇⟩, hnf, h⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨fs, s₈⟩, hf, h⟩ := Option.bind_eq_some_iff.1 h
+  cases Option.some.inj h
+  obtain ⟨bt, rfl⟩ := rdU32_sound hnt
+  obtain ⟨rfl, rfl⟩ := rdBytes_sound ht
+  obtain rfl := tag_bytes htag
+  obtain ⟨bp, rfl⟩ := rdU32_sound hnp
+  obtain ⟨rfl, rfl⟩ := rdBytes_sound hp
+  obtain ⟨bi, rfl⟩ := rdU32_sound hi
+  obtain ⟨bo, rfl⟩ := rdU32_sound ho
+  obtain ⟨bf, rfl⟩ := rdU32_sound hnf
+  obtain ⟨rfl, ff, rfl⟩ := rdMany_sound (rdFamily_sound (i := i) (o := o)) hf
+  exact ⟨⟨bt, bp, bi, bo, bf, ff⟩, by simp only [callBytes, List.append_assoc]⟩
+
+theorem rdKey_sound {s r : List UInt8} {K : Key} (h : rdKey s = some (K, r)) :
+    K.FitsU32 ∧ s = keySpecBytes K ++ r := by
+  unfold rdKey at h
+  obtain ⟨⟨magic, s₁⟩, hm, rest1⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨⟨ver, s₂⟩, hv, rest2⟩ := Option.bind_eq_some_iff.1 rest1
+  dsimp only at rest2
+  split at rest2
+  case isFalse => cases rest2
+  rename_i hdr
+  obtain ⟨rfl, rfl⟩ := hdr
+  obtain ⟨⟨n, s₃⟩, hn, rest3⟩ := Option.bind_eq_some_iff.1 rest2
+  obtain ⟨⟨b, s₄⟩, hb, rest4⟩ := Option.bind_eq_some_iff.1 rest3
+  obtain ⟨base, hbase, rest5⟩ := Option.bind_eq_some_iff.1 rest4
+  obtain ⟨⟨nc, s₅⟩, hnc, rest6⟩ := Option.bind_eq_some_iff.1 rest5
+  obtain ⟨⟨cs, s₆⟩, hc, rest7⟩ := Option.bind_eq_some_iff.1 rest6
+  cases Option.some.inj rest7
+  obtain ⟨-, rfl⟩ := rdU32_sound hm
+  obtain ⟨-, rfl⟩ := rdU32_sound hv
+  obtain ⟨bn, rfl⟩ := rdU32_sound hn
+  obtain ⟨rfl, rfl⟩ := rdBytes_sound hb
+  obtain ⟨fb, bytes⟩ := decodeSlabCircuitSlbc_sound hbase
+  have eb : b = toL (encodeSlabCircuitSlbc base) := by
+    rw [toL_encode]
+    simpa [toL] using bytes
+  subst b
+  obtain ⟨bc, rfl⟩ := rdU32_sound hnc
+  obtain ⟨rfl, fc, rfl⟩ := rdMany_sound rdCall_sound hc
+  exact ⟨⟨fb, bn, bc, fc⟩, by simp only [keySpecBytes, List.append_assoc]⟩
+
+/-- The complete input, including the nested circuit, is the canonical encoding. -/
+theorem decodeKey_sound {bytes : ByteArray} {K : Key} (h : decodeKey bytes = some K) :
+    K.FitsU32 ∧ toL bytes = keySpecBytes K := by
+  unfold decodeKey at h
+  split at h
+  · rename_i k hk
+    cases Option.some.inj h
+    simpa only [List.append_nil] using rdKey_sound hk
+  · cases h
+
+/-- Equality of encodings identifies keys supplied by the byte reader. -/
+theorem decoded_keyBytes_inj {a b : ByteArray} {K K' : Key} (ha : decodeKey a = some K)
+    (hb : decodeKey b = some K') (e : keyBytes K = keyBytes K') : K = K' :=
+  keyBytes_inj (decodeKey_sound ha).1 (decodeKey_sound hb).1 e
+
+#assert_std_axioms decodeKey_sound decoded_keyBytes_inj
+
 end Dsig.Compiler.SlabKey
