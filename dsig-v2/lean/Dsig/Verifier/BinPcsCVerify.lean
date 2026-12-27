@@ -178,7 +178,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     (pre : List UInt64) (hpre : pre.length < 2 ^ 40)
     (hfin : FinalCheckSpec ms r pf claims Xw pre (d0 r) (twBases (d0 r) (wordVars r + 1)).toList
       (finOf (finalCodeword r (twBases (d0 r) (wordVars r + 1)) pf.final)))
-    (c0 : Nat) (hc0 : c0 + 3 + 2 * totalFolds r < 2 ^ 40) (tk : Tok) (X : List UInt64)
+    (c0 : Nat) (tk : Tok) (X : List UInt64)
     (hws : tk.ws = pre ++ rowWords (d0 r) (twBases (d0 r) (wordVars r + 1)).toList ++ X)
     (hco : ∀ rr < totalFolds r, c0 + 3 + 2 * rr < tk.s.length ∧
       tk.s.getD (c0 + 2 + 2 * rr) zero = (rFold.toArray.getD rr (zero, zero)).1 ∧
@@ -292,13 +292,13 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     rw [wv1_eq (Xw := Xw) ms r pf claims hr, ← hLl, BinPcsCFold.sub1_ofNat hr.nst1 (by have := hr.nst; omega)]
     -- stage 0's folds
     have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r ++ Xw) pf claims (d0 r) (by omega) L hL (by omega) pre hpre
-      c0 f0 0 rFold.toArray hk16 (by omega) (by omega) qb tk.s.length qs
+      c0 f0 0 rFold.toArray hk16 (by omega) qb tk.s.length qs
       (fun j => ((B.map ofLimb0).drop (j * 2 ^ f0)).take (2 ^ f0))
       (fun q hq => by have := hq64 q hq; omega)
       (fun j hj => by
         have hjk := BinPcsCStages.mul_succ_le (p := 2 ^ f0) hj
         simp only [List.length_take, List.length_drop, List.length_map]; omega)
-      (by omega) (by omega) qs.length 0
+      qs.length 0
       { tr := tk.tr, s := tk.s ++ B.map ofLimb0, ws := tk.ws ++ ws1, last := tk.last, ok := okv, ds := tk.ds ++ ds1 }
       (X ++ ws1) (by omega) (by rw [hws]; simp)
       (by simp only [List.length_append]; omega)
@@ -332,7 +332,7 @@ theorem queryStages_model (hr : RowOk r) (hfit : Fits pf) (hdb : ms.db ∈ diges
     have hfl0 := BinPcsCQuery.length_zip_chunks (2 ^ f0) (Nat.two_pow_pos f0)
       (fun q f => foldFiber L.toArray rFold.toArray q f0 0 (f.map ofLimb0)) qs B h2
     have hst := BinPcsCQuery.stagesC_model (Xw := Xw) ms r pf claims hr hfit L hL (by omega) pre hpre c0 (totalFolds r) rFold.toArray
-      hc0 (by have := hr.bv70; omega) _ hfin (r.folds.drop 1) 1 (d0 r - f0) f0 qb (tk.ws.length + ws1.length) qs
+      (by have := hr.bv70; omega) _ hfin (r.folds.drop 1) 1 (d0 r - f0) f0 qb (tk.ws.length + ws1.length) qs
       (folds0Of L.toArray rFold.toArray pf f0 qs)
       { tr := tk.tr, s := tk.s ++ B.map ofLimb0 ++ s2, ws := tk.ws ++ ws1 ++ ws2, last := tk.last, ok := okv,
         ds := tk.ds ++ ds1 }
@@ -523,7 +523,7 @@ theorem tail_model (hr : rowOk r = true) (hdb : ms.db ∈ digestWidths) (bytes :
   have hq := queryStages_model (Xw := Xw) ms r pf claims hr' hfit hdb root (c.rs.take (totalFolds r))
     (by simp [hcrs']; omega) c.qIdx (by omega) hqlt P (by omega)
     (finalCheck_model (Xw := Xw) ms r pf claims hr' hfinal P (by omega)) tk.s.length
-    (by have := hr'.bv70; omega) { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
+    { T2 with ws := T2.ws ++ mid ++ sq.map UInt64.ofNat } (mid ++ sq.map UInt64.ofNat)
     (by show T2.ws ++ mid ++ _ = _; rw [hT2ws, hR]; simp)
     (fun rr hrr => by
       obtain ⟨a1, a2⟩ := BinPcsCAlgebra.coin_at tk.s sx c.eta c.alpha c.rs rr (by omega)

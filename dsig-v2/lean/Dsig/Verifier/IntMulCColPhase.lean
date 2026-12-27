@@ -63,7 +63,7 @@ theorem colFn_eq : colFn env t3 = St.mk (cT12 env t3).s ((cT8 env t3).d + (decod
   have l9 := cT9_len hW t3 h hL hN
   have l8 := cT8_len hW t3 h hL
   have l10 : (cT10 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n := by
-    rw [cT10_eq hW t3 h hL hN]; simp [r2v_length hW t3 h hL hN]
+    rw [cT10_eq hW t3 h hL hN]; simp [r2v_length (env := env) t3 hN]
   have e12 := cT12_eq hW t3 h hL hN
   have e11 := cT11_eq hW t3 h hL hN
   have p9 : (cT9 env t3).s <+: (cT12 env t3).s := by
@@ -97,7 +97,7 @@ theorem colFn_eq : colFn env t3 = St.mk (cT12 env t3).s ((cT8 env t3).d + (decod
   dsimp only
   rw [assertZero_def]
   rw [hc, sum_eq, sum_eq, lbTot_eq hW, kTot_eq hW, u_ofNat (by omega), u_ofNat (by omega), gOf_eq (env := env),
-    len_def, twistPos_eq hW t3 h hL hN _ (Nat.le_refl _), len_def]
+    len_def, twistPos_eq hW t3 _ (Nat.le_refl _), len_def]
   have hW' : sumTo (fun k => (IntMulC.Ops.get (H := Model env) (cT12 env t3)
       (UInt64.ofNat ((cT11 env t3).s.length + twLen env (decode env.w).G) + UInt64.ofNat k) : F)) (decode env.w).LB
       = sumTo (wcol env t3) (decode env.w).LB := by
@@ -148,7 +148,7 @@ theorem colFn_mono (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.leng
   unfold cT10 at h12
   rw [pointOf_ok] at h12
   unfold cT9 at h12
-  rw [cubicRounds_ok, (cT8_eq hW t3 h hL).2.1, cT7_ok, cT6_ok hW, cT5_eq hW t3 h hL] at h12
+  rw [cubicRounds_ok, (cT8_eq hW t3 h hL).2.1, cT7_ok, cT6_ok, cT5_eq hW t3 h hL] at h12
   exact h12
 
 /-! ## The five steps of `colRed` -/
@@ -172,11 +172,12 @@ variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : 
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
 include hW h hL hN
 
+omit hN in
 theorem cT5_d : (cT5 env t3).d = t3.d := by rw [cT5_eq hW t3 h hL]
 
 theorem cT6_eq' : cT6 env t3 = St.mk ((cT5 env t3).s ++ (env.ch.drop t3.d).take (decode env.w).kb)
     (t3.d + (decode env.w).kb) t3.ok := by
-  rw [cT6_eq hW t3 (by rw [cT5_d hW t3 h hL hN]; omega), cT5_d hW t3 h hL hN, cT5_eq hW t3 h hL]
+  rw [cT6_eq hW t3 (by rw [cT5_d hW t3 h hL]; omega), cT5_d hW t3 h hL, cT5_eq hW t3 h hL]
 
 theorem cT8_d' : (cT8 env t3).d = t3.d + (decode env.w).kb := by
   rw [cT8_d hW t3 h hL, cT6_eq' hW t3 h hL hN]
@@ -198,13 +199,14 @@ theorem cT10_d : (cT10 env t3).d = (cT8 env t3).d + (decode env.w).n := by
 theorem cT10_ok : (cT10 env t3).ok = (cT8 env t3).ok := by
   rw [cT10_eq hW t3 h hL (hN8 hW t3 h hL hN), cT9_eq hW t3 h hL (hN8 hW t3 h hL hN)]; rfl
 
+omit hN in
 /-- Step `3`: the sent columns. -/
 theorem step3_runs (inA : BT F → Bool) (bt : BT F) :
     RunsAt (Red.step 3 (fun o msg => some (o, msg)) inA : Red F (BT F) (Ctx3 F)) t3 bt (cT5 env t3)
       (fun _ x => x = x3At env t3 bt) where
   mono hok := by rwa [cT5_eq hW t3 h hL] at hok
   run _ := by
-    refine ⟨by rw [cT5_eq hW t3 h hL]; simp [Red.step], fun b hb => ⟨by rw [cT5_d hW t3 h hL hN]; rfl, ?_⟩⟩
+    refine ⟨by rw [cT5_eq hW t3 h hL]; simp [Red.step], fun b hb => ⟨by rw [cT5_d hW t3 h hL]; rfl, ?_⟩⟩
     simp only [Red.step, stratAt, List.append_nil, Option.some.injEq] at hb
     exact hb.symm
 
@@ -212,12 +214,13 @@ theorem step3_runs (inA : BT F → Bool) (bt : BT F) :
 theorem zero_runs (tab : Ctx3 F → Nat → F) (ok : Ctx3 F → Bool) (x : Ctx3 F) :
     RunsAt (zeroRed (decode env.w).kb tab ok) (cT5 env t3) x (cT6 env t3)
       (fun _ y => y = (x, gam env t3)) where
-  mono hok := by rwa [cT6_ok hW] at hok
+  mono hok := by rwa [cT6_ok] at hok
   run _ := by
-    refine ⟨by rw [cT6_ok hW]; simp [zeroRed], fun b hb => ⟨by rw [cT6_eq' hW t3 h hL hN, cT5_d hW t3 h hL hN]; rfl, ?_⟩⟩
+    refine ⟨by rw [cT6_ok]; simp [zeroRed], fun b hb => ⟨by rw [cT6_eq' hW t3 h hL hN, cT5_d hW t3 h hL]; rfl, ?_⟩⟩
     simp only [zeroRed, Option.some.injEq] at hb
-    rw [← hb, gam_eq hW t3 h hL hN, cT5_d hW t3 h hL hN]
+    rw [← hb, gam_eq hW t3 h hL hN, cT5_d hW t3 h hL]
 
+omit hN in
 /-- Step `4`: `Q` and the twisted claim. -/
 theorem step4_runs (seg : Nat → BitVec 64) (gen : F) (inA : Ctx3 F × List F → Bool) (bt : BT F) :
     RunsAt (Red.step 4 (twistStep ((decode env.w).cols seg gen)) inA) (cT6 env t3) (x3At env t3 bt, gam env t3)
@@ -241,6 +244,7 @@ theorem sc_runs (ts : Ctx4 F → List (Term F)) (ok : Ctx4 F → Bool) (c4 : Ctx
     rw [← hb]
     rfl
 
+omit hW h hL hN in
 /-- The Frobenius step's final check at the sent values is `colFn_eq`'s. -/
 theorem frobCheck_eq (seg : Nat → BitVec 64) (gen : F) (bt : BT F)
     (hr1 : ∀ g, g < (decode env.w).G → ((bt.2.2 (2 * g)).1).take (decode env.w).n = r1G env t3 g) :
@@ -283,7 +287,7 @@ theorem step5_runs (seg : Nat → BitVec 64) (gen : F) (inA : Ctx4 F × List F �
           then some (colOutAt env t3 bt) else none := by
       simp only [Red.step, frobFinal, stratAt, List.append_nil, cT10_d hW t3 h hL hN]
       rw [show env.P (env.ch.take ((cT8 env t3).d + (decode env.w).n)) 5 = msg5 env t3 from rfl,
-        frobCheck_eq hW t3 h hL hN seg gen bt hr1, r2v_length hW t3 h hL (hN8 hW t3 h hL hN)]
+        frobCheck_eq (env := env) t3 seg gen bt hr1, r2v_length (env := env) t3 (hN8 hW t3 h hL hN)]
       simp only [true_and]
       rfl
     rw [hrun, colFn_eq hW t3 h hL (hN8 hW t3 h hL hN), cT10_ok hW t3 h hL hN]
@@ -329,11 +333,11 @@ theorem col_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (basis
       (fun _ co => co = colOutAt env t3 bt) := by
    unfold Plan.colPhase colRed
    exact RunsAt.comp (RunsAt.comp (RunsAt.comp (RunsAt.comp
-    (step3_runs hW t3 h hL hN (colIn ((decode env.w).cols seg gen) (decode env.w).n (decode env.w).kbg
+    (step3_runs hW t3 h hL (colIn ((decode env.w).cols seg gen) (decode env.w).n (decode env.w).kbg
       ((decode env.w).carry0 seg gen)) bt)
     (fun b hb => by subst hb; exact zero_runs hW t3 h hL hN _ _ _)
-    (fun hok => by rwa [cT6_ok hW] at hok))
-    (fun b hb => by subst hb; exact step4_runs hW t3 h hL hN seg gen _ bt)
+    (fun hok => by rwa [cT6_ok] at hok))
+    (fun b hb => by subst hb; exact step4_runs hW t3 h hL seg gen _ bt)
     (fun hok => by rwa [cT8_ok hW t3 h hL] at hok))
     (fun b hb => by subst hb; exact sc_runs hW t3 h hL hN _ _ _)
     (fun hok => by rwa [cT10_ok hW t3 h hL hN] at hok))
@@ -536,7 +540,7 @@ theorem phase2b_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (i
   have l12 := colFn_len hW t3 h hL hN8
   have e := colFn_eq hW t3 h hL hN8
   have l10 : (cT10 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n := by
-    rw [cT10_eq hW t3 h hL hN8]; simp [r2v_length hW t3 h hL hN8]
+    rw [cT10_eq hW t3 h hL hN8]; simp [r2v_length (env := env) t3 hN8]
   have l11 := cT11_len hW t3 h hL hN8
   have p11 : (cT11 env t3).s <+: (colFn env t3).s := by
     rw [e, cT12_eq hW t3 h hL hN8, List.append_assoc]; exact List.prefix_append _ _

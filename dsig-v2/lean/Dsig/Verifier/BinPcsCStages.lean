@@ -122,10 +122,9 @@ discharges them from `wordsOk` and `decodeProof`'s bounds. -/
 theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16)
-    (hstep : step + k + 1 < 2 ^ 20) (hc0 : c0 + 3 + 2 * (step + k) < 2 ^ 40)
+    (hstep : step + k + 1 < 2 ^ 20)
     (qb fb : Nat) (Q : List Nat) (F : Nat → List E) (hQ : ∀ q ∈ Q, q * 2 ^ k < 2 ^ 64)
-    (hF : ∀ j < Q.length, (F j).length = 2 ^ k) (hqb : qb + Q.length < 2 ^ 56)
-    (hfb : fb + Q.length * 2 ^ k < 2 ^ 40) :
+    (hF : ∀ j < Q.length, (F j).length = 2 ^ k) :
     ∀ (n i : Nat) (t : Tok) (X : List UInt64), i + n = Q.length →
       t.ws = pre ++ rowWords d L ++ X → qb + Q.length ≤ t.ws.length →
       (∀ j < Q.length, t.ws.getD (qb + j) 0 = UInt64.ofNat (Q.getD j 0)) →
@@ -171,7 +170,7 @@ theorem foldsGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_
       rw [BinPcsCMerkle.shl_ofNat' (by omega) (by omega), ofNat_add]
     rw [hq, hsrcW]
     obtain ⟨mid, hml, hmid⟩ := BinPcsCFold.foldFiberC_model words pf claims d hd L hL hLn pre X hb c0 (Q.getD i 0) k
-      step fc hk hqi hstep hc0 (fb + i * 2 ^ k) (F i) t hws (hF i hi) (hS i hi) (by omega) (by omega) hfc
+      step fc hk hqi hstep (fb + i * 2 ^ k) (F i) t hws (hF i hi) (hS i hi) (by omega) (by omega) hfc
     rw [hmid]
     generalize hf : foldFiber L.toArray fc (Q.getD i 0) k step (F i) = f at *
     have hlen1 : Ops.len (H := W) ({ t with s := t.s ++ mid ++ [f] } : Tok) - 1 = UInt64.ofNat (t.s.length + mid.length) := by

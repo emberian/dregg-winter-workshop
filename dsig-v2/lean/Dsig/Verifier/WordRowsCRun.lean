@@ -620,7 +620,7 @@ variable {env}
 below `2 ^ 62` entries the last entry is `WordSys.constSum` at `r_j ‖ r_i` and the sides `1, γ, γ²`. -/
 theorem constStage (h2 : Char2 F) (hw : WordsOk env.w) {rv N : UInt64} (hrvE : rowVarsOf (Model env) = rv)
     (hR : rv.toNat = (decode env.w).rowVars) (hR56 : (decode env.w).rowVars ≤ 56) (hN : N.toNat = nAll env)
-    (hNle : nAll env ≤ 126) {Gp : UInt64} (hG : Gp.toNat = 2 * nAll env + nLin env) (hGle : nLin env ≤ 70)
+    (hNle : nAll env ≤ 126) {Gp : UInt64} (hG : Gp.toNat = 2 * nAll env + nLin env)
     (t : St F) (ht : t.s.length < 2 ^ 62) :
     ∃ tl, constAt (H := Focus (Model env) N (6 + rv) N (6 + rv) Gp 3) t rv
         = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
@@ -629,8 +629,6 @@ theorem constStage (h2 : Char2 F) (hw : WordsOk env.w) {rv N : UInt64} (hrvE : r
   have hn : (6 + rv).toNat = nOut env := by
     rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hR, nOut]
   have hle : nOut env ≤ nAll env := Nat.le_add_right _ _
-  have h2n : (2 * N).toNat = 2 * nAll env := by
-    rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
   have h12 : (6 + rv) ≤ (6 + rv) := UInt64.le_refl _
   have hH := focus_hom env (a1 := N) (a2 := N) (g := Gp) (ns := 3) h12
   have hs := WordRowsCRecord.constAt_hom hH t rv
@@ -728,7 +726,7 @@ and keeps position and verdict; below `2 ^ 62` entries the last entry is the lin
 theorem constStageL (h2 : Char2 F) (hwL : WordsOk (linW env)) {rvL N : UInt64}
     (hrvL : rowVarsOf (Shifted (Model env) (env.w 8)) = rvL) (hRL : rvL.toNat = (decode (linW env)).rowVars)
     (hRL56 : (decode (linW env)).rowVars ≤ 56) (hN : N.toNat = nAll env) (hNle : nAll env ≤ 126) {Gp : UInt64}
-    (hG : Gp.toNat = 2 * nAll env + nLin env) (hGle : nLin env ≤ 70) (t : St F) (ht : t.s.length < 2 ^ 62) :
+    (hG : Gp.toNat = 2 * nAll env + nLin env) (t : St F) (ht : t.s.length < 2 ^ 62) :
     ∃ tl, constAt (H := Shifted (Focus (Model env) (2 * N) (6 + rvL) (2 * N) (6 + rvL) Gp 3)
           (env.w 8)) t rvL = ⟨t.s ++ tl, t.d, t.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
       ((t.s ++ tl).length < 2 ^ 62 → (WordRowsC.top (H := Model env) (⟨t.s ++ tl, t.d, t.ok⟩ : St F) : F) =
@@ -738,7 +736,6 @@ theorem constStageL (h2 : Char2 F) (hwL : WordsOk (linW env)) {rvL N : UInt64}
     rw [WiringCSound.u_add (by simp only [UInt64.reduceToNat]; omega)]; simp [hRL]
   have h2n : (2 * N).toNat = 2 * nAll env := by
     rw [WiringCSound.u_mul (by rw [hN]; simp only [UInt64.reduceToNat]; omega), hN]; rfl
-  have h2n1 : (2 * N).toNat = 2 * nAll env := h2n
   have h12 : (6 + rvL) ≤ (6 + rvL) := UInt64.le_refl _
   have hH := focus_hom_shifted env (env.w 8) (a1 := 2 * N) (a2 := 2 * N) (g := Gp) (ns := 3) h12
   have hs := WordRowsCRecord.constAt_hom hH t rvL
@@ -756,9 +753,9 @@ theorem constStageL (h2 : Char2 F) (hwL : WordsOk (linW env)) {rvL N : UInt64}
       seg env.ch (2 * nAll env) 6 ++ seg env.ch (2 * nAll env + 6) (decode (linW env)).rowVars ++
         sidesOf (gam env) := by
     show focusPt env (2 * N) (6 + rvL) (2 * N) (6 + rvL) Gp 3 = _
-    rw [focusPt_split env h12 (by rw [hn, h2n1]; omega) (by rw [hn, h2n1]; omega)
+    rw [focusPt_split env h12 (by rw [hn, h2n]; omega) (by rw [hn, h2n]; omega)
       (by simp) (by rw [hn]; simp only [UInt64.reduceToNat]; omega)]
-    simp only [hn, h2n1, hG, Nat.sub_self, UInt64.reduceToNat, ← hseg]
+    simp only [hn, h2n, hG, Nat.sub_self, UInt64.reduceToNat, ← hseg]
     simp [seg, sidesOf, gam]
   obtain ⟨tl, e1, l1, e2⟩ := WordRowsCEvalC.constAt_eq (env := focusEnvS env (env.w 8) (2 * N) (6 + rvL)
     (2 * N) (6 + rvL) Gp 3 h12) hwL (by rw [hrv, hRL]; omega) h2 _ _ _
@@ -1066,7 +1063,7 @@ theorem receive_model_out (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
   -- the outer check's verdict
   have s6 : t6.s = t5.s ∧ t6.d = t5.d := by rw [← hT6, assertZero_def]; exact ⟨rfl, rfl⟩
   -- the constant offsets
-  obtain ⟨tl7, e7, l7, v7⟩ := constStage h2 hw hrvE hR' (by omega) hN hNle hGp (by omega) t6 (by rw [s6.1, l5]; omega)
+  obtain ⟨tl7, e7, l7, v7⟩ := constStage h2 hw hrvE hR' (by omega) hN hNle hGp t6 (by rw [s6.1, l5]; omega)
   rw [e7] at hT7
   subst hT7
   have L7 : ∃ tl, t7L = ⟨t6.s ++ tl7 ++ tl, t6.d, t6.ok⟩ ∧ tl.length ≤ 2 ^ 48 ∧
@@ -1089,7 +1086,7 @@ theorem receive_model_out (h2 : Char2 F) (hrecv : recvOk (Model env) = true) :
         rw [hnLe, UInt64.add_comm]; exact UInt64.add_sub_cancel _ _
       rw [hsub, hnLe]
       rw [hnLe] at hGp
-      obtain ⟨tl, e, l, v⟩ := constStageL h2 hwL rfl hRL hRL56 hN hNle hGp (by omega) ⟨t6.s ++ tl7, t6.d, t6.ok⟩
+      obtain ⟨tl, e, l, v⟩ := constStageL h2 hwL rfl hRL hRL56 hN hNle hGp ⟨t6.s ++ tl7, t6.d, t6.ok⟩
         (by simp [s6.1, l5]; omega)
       refine ⟨tl, e, l, fun hl => ?_⟩
       rw [v hl]

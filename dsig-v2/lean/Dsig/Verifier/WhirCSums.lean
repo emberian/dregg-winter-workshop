@@ -481,7 +481,7 @@ the next word's `sN` out-of-domain points, then `γ`), the round's `nq` fiber in
 `qb`, and `rAll`, `fin` as before; when each fiber's value, pushed last by `fiberValue`, is `fv j`,
 and `shiftTerms` ends live, it only pushed elements and the last two are the new claim and the new
 weights' sum. -/
-theorem shiftTerms_model (hmf : fV words ≤ mV words) (hm : mV words ≤ 64)
+theorem shiftTerms_model
     (ra fb i cb qb nq ob off : UInt64) (sigma wacc : F) (t : Tok F Dg S) (fv : Nat → F)
     (hi : i.toNat ≤ 54)
     (hoff : off.toNat + fV words ≤ mV words)

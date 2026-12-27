@@ -250,7 +250,7 @@ values (the proof's base values of round `0` as elements, its extension values l
 word list only grew. -/
 theorem openCheck_model (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hnc : custom (V W words claims pf) i = false) (hi : i.toNat ≤ 54) (hk : kN words i.toNat ≤ 16)
-    (hnq : nq.toNat ≤ 1048575) (hqb : qb.toNat + nq.toNat ≤ t.ws.length)
+    (hnq : nq.toNat ≤ 1048575)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
     t.err = 0 ∧ openShapeOk (V W words claims pf) i nq = true
       ∧ (openCheck (H := V W words claims pf) i cb qb nq t).s

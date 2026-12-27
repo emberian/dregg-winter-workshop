@@ -161,7 +161,7 @@ theorem tgt_eq : (tgtC env t3 : F)
   have l5 := cT5_len hW t3 h hL
   have l11 := cT11_len hW t3 h hL hN8
   have l10 : (cT10 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n := by
-    rw [cT10_eq hW t3 h hL hN8]; simp [r2v_length hW t3 h hL hN8]
+    rw [cT10_eq hW t3 h hL hN8]; simp [r2v_length (env := env) t3 hN8]
   have lB11 := p11.length_le
   have h16 := bT16_eq hW t3 (by omega)
   generalize hβ : env.ch.getD (b2Fn env t3).d zero = β at h16
@@ -206,7 +206,7 @@ theorem tgt_eq : (tgtC env t3 : F)
     by_cases c2 : q < (decode env.w).K + (decode env.w).G
     · rw [ite_eq_left (by rw [ofNat_lt _ _ (by omega) (by omega)]; exact c2), ite_eq_left c2,
         ← UInt64.ofNat_sub (show (decode env.w).K ≤ q by omega), show (1 : UInt64) = UInt64.ofNat 1 from rfl,
-        ← UInt64.ofNat_mul, ← UInt64.ofNat_add, leafY_eq hW t3 h hL, add_def, one_def]
+        ← UInt64.ofNat_mul, ← UInt64.ofNat_add, leafY_eq hW t3 h, add_def, one_def]
       have hly : lyN env t3 (2 * (q - (decode env.w).K) + 1) < t3.s.length := by unfold lyN SS; omega
       rw [hr _ (by have := p3.length_le; omega), getD_pre p3 hly,
         (hl0 (2 * (q - (decode env.w).K) + 1) (by omega) (le_maxDepth _ _ _ (by omega))).1]
@@ -292,55 +292,59 @@ variable (hW : WordsOk env.w) (t3 : Tok env) (hL : (b2Fn env t3).s.length < 2 ^ 
   (hN : (b2Fn env t3).d + 7 ≤ env.ch.length)
 include hW hL hN
 
+omit hN in
 theorem bT16_d : (bT16 env t3).d = (b2Fn env t3).d + 1 := by rw [bT16_eq hW t3 (by omega)]
 
+omit hN in
 theorem bT16_len : (bT16 env t3).s.length = (b2Fn env t3).s.length + 1 + (2 * (decode env.w).K + 2 * (decode env.w).G + 1) := by
   rw [bT16_eq hW t3 (by omega)]; simp; omega
 
+omit hW hL in
 theorem thv_length : (thv env t3).length = 6 := by unfold thv; simp; omega
 
 /-- **The bit sum-check**: six compiled quadratic rounds of message `16` from the target. -/
 theorem bT17_s : (bT17 env t3).s = (bT16 env t3).s ++ (tgtC env t3 : F) :: rBlock (bitQ env t3) 2 [] (tgtC env t3) (thv env t3) := by
   have hK := K_lt20 hW; have hG := G_lt hW
   unfold bT17
-  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL hN]; omega)
-    (by rw [bT16_len hW t3 hL hN]; omega)]
-  simp only [roundsSt, List.take_take, Nat.min_self, bT16_d hW t3 hL hN]
+  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL]; omega)
+    (by rw [bT16_len hW t3 hL]; omega)]
+  simp only [roundsSt, List.take_take, Nat.min_self, bT16_d hW t3 hL]
   rfl
 
 theorem bT17_d : (bT17 env t3).d = (b2Fn env t3).d + 7 := by
   have hK := K_lt20 hW; have hG := G_lt hW
   unfold bT17
-  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL hN]; omega)
-    (by rw [bT16_len hW t3 hL hN]; omega)]
-  simp only [roundsSt, bT16_d hW t3 hL hN]
+  rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, quadRounds_eq _ _ _ _ (by rw [bT16_d hW t3 hL]; omega)
+    (by rw [bT16_len hW t3 hL]; omega)]
+  simp only [roundsSt, bT16_d hW t3 hL]
 
+omit hN in
 theorem bT17_ok : (bT17 env t3).ok = (b2Fn env t3).ok := by
   unfold bT17; rw [quadRounds_ok, bT16_eq hW t3 (by omega)]
 
 theorem bT17_len : (bT17 env t3).s.length = (bT16 env t3).s.length + 1 + 4 * 6 := by
-  rw [bT17_s hW t3 hL hN]; simp [rBlock_length, thv_length hW t3 hL hN]
+  rw [bT17_s hW t3 hL hN]; simp [rBlock_length, thv_length (env := env) t3 hN]
 
 /-- The bit sum-check's last claim `f`. -/
 theorem bT17_claim : (bT17 env t3).s.getD ((bT16 env t3).s.length + 4 * 6) zero
     = scRunC (bitQ env t3) 2 [] (tgtC env t3) (thv env t3) := by
-  rw [bT17_s hW t3 hL hN, getD_mid, ← rBlock_claim, thv_length hW t3 hL hN]
+  rw [bT17_s hW t3 hL hN, getD_mid, ← rBlock_claim, thv_length (env := env) t3 hN]
 
 /-- **`θ`**: `pointOf` reads the bit rounds' challenges. -/
 theorem bT18_eq : bT18 env t3 = St.mk ((bT17 env t3).s ++ thv env t3) (bT17 env t3).d (bT17 env t3).ok := by
   have hK := K_lt20 hW; have hG := G_lt hW
-  have hr := thv_length hW t3 hL hN
+  have hr := thv_length (env := env) t3 hN
   unfold bT18
   rw [len_def, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, show (6 : UInt64) = UInt64.ofNat (thv env t3).length by
     rw [hr]; rfl]
   exact pointOf_rounds _ (bT16 env t3).s [] (bitQ env t3) 2 [] _ _ (by rw [bT17_s hW t3 hL hN, List.append_nil])
-    (by rw [bT17_len hW t3 hL hN, hr, bT16_len hW t3 hL hN]; omega)
+    (by rw [bT17_len hW t3 hL hN, hr, bT16_len hW t3 hL]; omega)
 
 /-- **The split**: the one value of message `19`, the mask part `f_mask`. -/
 theorem bT19_eq : bT19 env t3 = St.mk ((bT18 env t3).s ++
     [(env.P (env.ch.take ((b2Fn env t3).d + 7)) 19).getD 0 zero]) ((b2Fn env t3).d + 7) (b2Fn env t3).ok := by
   unfold bT19
-  rw [recv_def, bT18_eq hW t3 hL hN, bT17_d hW t3 hL hN, bT17_ok hW t3 hL hN]
+  rw [recv_def, bT18_eq hW t3 hL hN, bT17_d hW t3 hL hN, bT17_ok hW t3 hL]
   rfl
 
 end BitTokens
@@ -383,17 +387,17 @@ variable (hW : WordsOk env.w) (t3 : Tok env) (hL : (b2Fn env t3).s.length < 2 ^ 
 include hW hL hN
 
 theorem bT19_len : (bT19 env t3).s.length = (bT17 env t3).s.length + 7 := by
-  rw [bT19_eq hW t3 hL (by omega), bT18_eq hW t3 hL (by omega)]; simp [thv_length hW t3 hL (by omega)]
+  rw [bT19_eq hW t3 hL (by omega), bT18_eq hW t3 hL (by omega)]; simp [thv_length (env := env) t3 (by omega)]
 
 theorem bT20_claim_eq : (IntMulC.Ops.sub (H := Model env) (T := Tok env)
       (IntMulC.Ops.get (H := Model env) (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT17 env t3) - 1))
       (IntMulC.Ops.get (H := Model env) (bT19 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3))) : F) = fsv env t3 := by
   have hK := K_lt20 hW; have hG := G_lt hW
   have l17 := bT17_len hW t3 hL (by omega)
-  have l16 := bT16_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL
   have e19 := bT19_eq hW t3 hL (by omega)
   have e18 := bT18_eq hW t3 hL (by omega)
-  have hth := thv_length hW t3 hL (by omega)
+  have hth := thv_length (env := env) t3 (by omega)
   rw [sub_def, get_def, get_def, len_def, len_def, u_sub (by rw [u_ofNat (by omega)]; simp; omega),
     u_ofNat (by omega), u_ofNat (by rw [e18]; simp; omega), show (1 : UInt64).toNat = 1 from rfl, e19, e18,
     List.append_assoc, getD_left _ _ _ (by omega), show (bT17 env t3).s.length - 1 = (bT16 env t3).s.length + 4 * 6 by omega,
@@ -406,28 +410,29 @@ theorem bT20_s : (bT20 env t3).s = (bT19 env t3).s ++ fsv env t3 :: rBlock (segQ
   have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
   have l19 := bT19_len hW t3 hL hN
   have l17 := bT17_len hW t3 hL (by omega)
-  have l16 := bT16_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL
   unfold bT20
   rw [mOf_eq, quadRounds_eq _ _ _ _ (by rw [bT19_eq hW t3 hL (by omega)]; exact hN) (by omega)]
   simp only [roundsSt, List.take_take, Nat.min_self]
   rw [bT20_claim_eq hW t3 hL hN, bT19_eq hW t3 hL (by omega)]
   rfl
 
+omit hW hL in
 theorem rwv_length : (rwv env t3).length = (decode env.w).m := by unfold rwv; simp; omega
 
 theorem bT20_len : (bT20 env t3).s.length = (bT19 env t3).s.length + 1 + 4 * (decode env.w).m := by
-  rw [bT20_s hW t3 hL hN]; simp [rBlock_length, rwv_length hW t3 hL hN]; omega
+  rw [bT20_s hW t3 hL hN]; simp [rBlock_length, rwv_length (env := env) t3 hN]; omega
 
 /-- The segment gather's last claim. -/
 theorem bT20_claim : (bT20 env t3).s.getD ((bT19 env t3).s.length + 4 * (decode env.w).m) zero
     = scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3) := by
-  rw [bT20_s hW t3 hL hN, getD_mid, ← rBlock_claim, rwv_length hW t3 hL hN]
+  rw [bT20_s hW t3 hL hN, getD_mid, ← rBlock_claim, rwv_length (env := env) t3 hN]
 
 theorem bT20_d : (bT20 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m := by
   have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
   have l19 := bT19_len hW t3 hL hN
   have l17 := bT17_len hW t3 hL (by omega)
-  have l16 := bT16_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL
   unfold bT20
   rw [mOf_eq, quadRounds_eq _ _ _ _ (by rw [bT19_eq hW t3 hL (by omega)]; exact hN) (by omega)]
   simp only [roundsSt, bT19_eq hW t3 hL (by omega)]
@@ -438,10 +443,10 @@ theorem bT20_ok : (bT20 env t3).ok = (b2Fn env t3).ok := by
 /-- **`ρ_w`**: `pointOf` reads the segment gather's challenges. -/
 theorem bT21_eq : bT21 env t3 = St.mk ((bT20 env t3).s ++ rwv env t3) (bT20 env t3).d (bT20 env t3).ok := by
   have hm := m_le hW; have hK := K_lt20 hW; have hG := G_lt hW
-  have hr := rwv_length hW t3 hL hN
+  have hr := rwv_length (env := env) t3 hN
   have l19 := bT19_len hW t3 hL hN
   have l17 := bT17_len hW t3 hL (by omega)
-  have l16 := bT16_len hW t3 hL (by omega)
+  have l16 := bT16_len hW t3 hL
   unfold bT21
   rw [len_def, mOf_eq, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, ← hr]
   exact pointOf_rounds _ (bT19 env t3).s [] (segQ env t3) 2 [] _ _ (by rw [bT20_s hW t3 hL hN, List.append_nil])

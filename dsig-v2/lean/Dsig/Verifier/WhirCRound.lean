@@ -419,14 +419,14 @@ theorem rnd_open_cap (i cb qb nq : UInt64) (t : Tok F Dg S)
 theorem rnd_open (i cb qb nq : UInt64) (t : Tok F Dg S)
     (hnc : custom (V W words claims pf) i = false)
     (hi : i.toNat ≤ 54) (hk : kN words i.toNat ≤ 16)
-    (hnq : nq.toNat ≤ 1048575) (hqb : qb.toNat + nq.toNat ≤ t.ws.length) (hc : t.ws.length < cap)
+    (hnq : nq.toNat ≤ 1048575) (hc : t.ws.length < cap)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
     (openCheck (H := V W words claims pf) i cb qb nq t).s = t.s ++ openedOf W words pf i.toNat nq.toNat
       ∧ (∃ ys zs, (openCheck (H := V W words claims pf) i cb qb nq t).ws = t.ws ++ ys
           ∧ (openCheck (H := V W words claims pf) i cb qb nq t).ds = t.ds ++ zs ∧ ys.length = zs.length)
       ∧ (openCheck (H := V W words claims pf) i cb qb nq t).ws.length < cap := by
   obtain ⟨_, _, hs, ⟨ys, zs, hws, hds, hyz⟩, _, _⟩ :=
-    openCheck_model W words claims pf i cb qb nq t hnc hi hk hnq hqb hl
+    openCheck_model W words claims pf i cb qb nq t hnc hi hk hnq hl
   refine ⟨?_, ⟨ys, zs, hws, hds, hyz⟩, rnd_open_cap W words claims pf i cb qb nq t hnc hc hl⟩
   rw [hs]
   unfold openedOf
@@ -510,7 +510,7 @@ theorem rnd_stored (i cb qb nq : UInt64) (t : Tok F Dg S) (pre rest : List F)
     (hnq : nq.toNat = (qsOf words Wd i.toNat).length) (hq5 : (qsOf words Wd i.toNat).length ≤ 1048575)
     (hq : ∀ j, j < (qsOf words Wd i.toNat).length →
       (t.ws.getD (qb.toNat + j) 0).toNat = (qsOf words Wd i.toNat).getD j 0)
-    (hqb : qb.toNat + nq.toNat ≤ t.ws.length) (hc : t.ws.length < cap)
+    (hc : t.ws.length < cap)
     (hl : (openCheck (H := V W words claims pf) i cb qb nq t).err = 0) :
     (custom (V W words claims pf) i = true → CallbackSeen W words E Wd i.toNat)
       ∧ (openCheck (H := V W words claims pf) i cb qb nq t).s = t.s ++ storedOpening W words claims pf E Wd i
@@ -528,7 +528,7 @@ theorem rnd_stored (i cb qb nq : UInt64) (t : Tok F Dg S) (pre rest : List F)
     · rw [hp.ws, List.append_nil]
     · rw [hp.ds, List.append_nil]
     · rw [hp.ws]; exact hc
-  · obtain ⟨hs3, hf⟩ := rnd_open W words claims pf i cb qb nq t (by simpa using h) hi54 hk (by omega) hqb hc hl
+  · obtain ⟨hs3, hf⟩ := rnd_open W words claims pf i cb qb nq t (by simpa using h) hi54 hk (by omega) hc hl
     rw [ite_eq_right h, ite_eq_right h, ← hnq]
     exact ⟨fun h' => absurd h' h, hs3, by simp [openedOf], hf⟩
 
@@ -679,12 +679,12 @@ theorem rnd_next (hW : EmbHom W)
         = (shiftTerms (H := V W words claims pf) ra fb i cb qb nq (Ops.len (H := V W words claims pf) t)
           (offOf (V W words claims pf) (i + 1)) sigma wacc (openCheck (H := V W words claims pf) i cb qb nq t)).ws.length) := by
   have hc : cap < 2 ^ 33 := by decide
-  obtain ⟨_, hr, _, hm64, _, _, _, _, _, _, hk, hsum⟩ := wordsOk_nat W words claims pf hw
+  obtain ⟨_, hr, _, _, _, _, _, _, _, _, hk, hsum⟩ := wordsOk_nat W words claims pf hw
   obtain ⟨k1, k2, k3, _, _⟩ := hk i.toNat (by omega)
   have hi54 : i.toNat ≤ 54 := by omega
   obtain ⟨_, hs3, hOl, ⟨ys, zs3, hws3, hds3, hyz3⟩, hwc3⟩ :=
     rnd_stored W words claims pf E Wd i cb qb nq t pre (rAllOf words E ++ finOf W words pf ++ rest)
-      hE (by rw [hs]; simp only [List.append_assoc]) (by omega) hcb hi54 k1 hnq hq5 hq (by omega) hwc hlo
+      hE (by rw [hs]; simp only [List.append_assoc]) (by omega) hcb hi54 k1 hnq hq5 hq hwc hlo
   have hcap3 := rnd_shift_cap W words claims pf _ _ _ _ _ _ _ _ _ _ _ hl
   generalize openCheck (H := V W words claims pf) i cb qb nq t = t3 at *
   have hls : t.s.length ≤ t3.s.length := by rw [hs3, List.length_append]; omega
@@ -704,7 +704,7 @@ theorem rnd_next (hW : EmbHom W)
   have hmono : offN words (i.toNat + 1) ≤ offN words (nR words) := lay_sum_mono (kN words) _ _ (by omega)
   have hl3 : t3.s.length = t.s.length + (qsOf words Wd i.toNat).length * fiberWidth W words claims pf i := by
     rw [hs3, List.length_append, hOl]
-  obtain ⟨xs, hp, _⟩ := shiftTerms_model W words claims pf (by omega) hm64 ra fb i cb qb nq ob
+  obtain ⟨xs, hp, _⟩ := shiftTerms_model W words claims pf ra fb i cb qb nq ob
     (offOf (V W words claims pf) (i + 1)) (toF sigma) (toF wacc) t3 (checkedFiber W words claims pf E Wd i.toNat) hi54
     (by omega) (by omega) (by omega) (by omega) (by rw [hws3, List.length_append]; omega) (by omega)
     (fun j t0 xs hj hx hlf => by
@@ -846,7 +846,7 @@ theorem rnd_last (hW : EmbHom W)
   have hi54 : i.toNat ≤ 54 := by omega
   obtain ⟨_, hs3, hOl, ⟨ys, zs3, hws3, hds3, hyz3⟩, hwc3⟩ :=
     rnd_stored W words claims pf E Wd i cb qb nq t pre (rAllOf words E ++ finOf W words pf ++ rest)
-      hE (by rw [hs]; simp only [List.append_assoc]) (by omega) hcb hi54 k1 hnq hq5 hq (by omega) hwc hlo
+      hE (by rw [hs]; simp only [List.append_assoc]) (by omega) hcb hi54 k1 hnq hq5 hq hwc hlo
   generalize openCheck (H := V W words claims pf) i cb qb nq t = t3 at *
   obtain ⟨hp2, hl1, _⟩ := pushM_pushed hl
   obtain ⟨hp1, hl0, _⟩ := pushM_pushed hl1
@@ -1030,7 +1030,7 @@ theorem rnd_roundCheck (hW : EmbHom W)
     by_cases h : custom (V W words claims pf) i = true
     · obtain ⟨_, _, _, vs, _, _, hp, _⟩ := rnd_open_custom W words claims pf i _ qb nq t2 h hopen
       exact ⟨vs, hp.s⟩
-    · exact ⟨_, (rnd_open W words claims pf i _ qb nq t2 (by simpa using h) hi54 k1 (by omega) (by omega) hwc2 hopen).1⟩
+    · exact ⟨_, (rnd_open W words claims pf i _ qb nq t2 (by simpa using h) hi54 k1 (by omega) hwc2 hopen).1⟩
   obtain ⟨_, hs3⟩ := hsgrow
   -- the scratch list had room
   have hcapt : t.s.length < cap := by
@@ -1075,7 +1075,7 @@ theorem rnd_roundCheck (hW : EmbHom W)
     · rw [ite_eq_left hcst]
       exact (rnd_stored W words claims pf E Wd i cb qb nq t2 pre
         (rAllOf words E ++ finOf W words pf ++ xs ++ [σ, wacc]) hE (hs2.trans hsa) hi hcb hi54 k1
-        hnq hq5 hq (by omega) hwc2 hopen).1 hcst
+        hnq hq5 hq hwc2 hopen).1 hcst
     rw [ite_eq_right hcst]
     have hnc : custom (V W words claims pf) i = false := by simpa using hcst
     have hmap : ((List.range nq.toNat).map fun j => (t2.ws.getD (qb.toNat + j) 0).toNat) = qsOf words Wd i.toNat := by

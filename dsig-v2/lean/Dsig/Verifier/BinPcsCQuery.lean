@@ -252,7 +252,7 @@ layout (established by the stage before, or by `queryStages` for stage `1`), lis
 within the lemmas' ceilings, and `FinalCheckSpec` (`finalCheck_model`). -/
 theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d0 r) (hLn : L.length < 2 ^ 20) (pre : List UInt64) (hpre : pre.length < 2 ^ 40)
-    (c0 T : Nat) (fc : Array (E × E)) (hT : c0 + 3 + 2 * T < 2 ^ 40) (hT20 : T + 1 < 2 ^ 20)
+    (c0 T : Nat) (fc : Array (E × E)) (hT20 : T + 1 < 2 ^ 20)
     (fin : List Nat → List E → Bool) (hfin : FinalCheckSpec ms r pf claims Xw pre (d0 r) L fin) :
     ∀ (ks : List Nat) (s d step pq pfi : Nat) (prev : List Nat) (folds : List E) (t : Tok) (X : List UInt64),
       ks = r.folds.drop s → 1 ≤ s → step + ks.sum ≤ T → ks.sum ≤ d → d < 64 →
@@ -417,12 +417,12 @@ theorem stagesC_model (hr : RowOk r) (hfit : Fits pf) (L : List (GF2_64 × List 
       generalize hok : (t.ok && rootOkOf (suiteW (descriptorWords ms r ++ Xw)) pf k s d prev folds) = okv
       have hfg := BinPcsCStages.foldsGo_model (descriptorWords ms r ++ Xw) pf claims (d0 r)
         (by have := hr.d0; show r.bitVars - 6 + r.logInvRate < 2 ^ 20; omega) L hL hLn pre hpre c0 k step fc hk16
-        (by omega) (by omega) t.ws.length t.s.length Q (fun j => (F.drop (j * 2 ^ k)).take (2 ^ k))
+        (by omega) t.ws.length t.s.length Q (fun j => (F.drop (j * 2 ^ k)).take (2 ^ k))
         (fun q hq => by have h1 := hQb q hq; have h2 := Nat.two_pow_pos k; rw [Nat.add_mul, Nat.one_mul] at h1; omega)
         (fun j hj => by
           simp only [List.length_take, List.length_drop, hFl]
           have := BinPcsCStages.mul_succ_le (p := 2 ^ k) hj; omega)
-        (by omega) (by omega) Q.length 0
+        Q.length 0
         { tr := t.tr, s := t.s ++ F, ws := t.ws ++ List.map UInt64.ofNat Q ++ ws1, last := t.last, ok := okv,
           ds := t.ds ++ [pf.roots.getD (s - 1) []] ++ ds1 }
         (X ++ List.map UInt64.ofNat Q ++ ws1) (by omega) (by rw [hws]; simp)

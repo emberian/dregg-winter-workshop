@@ -532,34 +532,39 @@ theorem G_pos : 1 ≤ (decode env.w).G := by rw [decode_G]; exact hW.G_pos
 variable (g : Nat) (hg : g < (decode env.w).G)
 include hg
 
+omit hW in
 theorem K_g : ((decode env.w).grp g).K = wd env.w (grpAt env.w g + 1) := by
   rw [decode_grp _ g (by rwa [decode_G] at hg), shape_K]
+omit hW in
 theorem J_g : ((decode env.w).grp g).J = wd env.w (grpAt env.w g + 2) := by
   rw [decode_grp _ g (by rwa [decode_G] at hg), shape_J]
-theorem K_lt : ((decode env.w).grp g).K < 2 ^ 10 := by rw [K_g hW g hg]; exact (grpOk hW g hg).K_lt
-theorem J_lt : ((decode env.w).grp g).J < 2 ^ 10 := by rw [J_g hW g hg]; exact (grpOk hW g hg).J_lt
-theorem K_pos : 1 ≤ ((decode env.w).grp g).K := by rw [K_g hW g hg]; exact (grpOk hW g hg).K_pos
-theorem J_pos : 1 ≤ ((decode env.w).grp g).J := by rw [J_g hW g hg]; exact (grpOk hW g hg).J_pos
+theorem K_lt : ((decode env.w).grp g).K < 2 ^ 10 := by rw [K_g (env := env) g hg]; exact (grpOk hW g hg).K_lt
+theorem J_lt : ((decode env.w).grp g).J < 2 ^ 10 := by rw [J_g (env := env) g hg]; exact (grpOk hW g hg).J_lt
+theorem K_pos : 1 ≤ ((decode env.w).grp g).K := by rw [K_g (env := env) g hg]; exact (grpOk hW g hg).K_pos
+theorem J_pos : 1 ≤ ((decode env.w).grp g).J := by rw [J_g (env := env) g hg]; exact (grpOk hW g hg).J_pos
 
+omit hW in
 theorem la_g (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     ((decode env.w).grp g).la k = laN env.w (grpAt env.w g) k := by
-  rw [K_g hW g hg] at hk; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_la _ _ _ hk]
+  rw [K_g (env := env) g hg] at hk; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_la _ _ _ hk]
+omit hW in
 theorem lb_g (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     ((decode env.w).grp g).lb k = lbN env.w (grpAt env.w g) k := by
-  rw [K_g hW g hg] at hk; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_lb _ _ _ hk]
+  rw [K_g (env := env) g hg] at hk; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_lb _ _ _ hk]
+omit hW in
 theorem lc_g (j : Nat) (hj : j < ((decode env.w).grp g).J) :
     ((decode env.w).grp g).lc j = lcN env.w (grpAt env.w g) j := by
-  rw [J_g hW g hg] at hj; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_lc _ _ _ hj]
+  rw [J_g (env := env) g hg] at hj; rw [decode_grp _ g (by rwa [decode_G] at hg), shape_lc _ _ _ hj]
 
 theorem la_bd (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     1 ≤ ((decode env.w).grp g).la k ∧ ((decode env.w).grp g).la k ≤ 320 := by
-  rw [la_g hW g hg k hk]; rw [K_g hW g hg] at hk; exact (grpOk hW g hg).la k hk
+  rw [la_g (env := env) g hg k hk]; rw [K_g (env := env) g hg] at hk; exact (grpOk hW g hg).la k hk
 theorem lb_bd (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     1 ≤ ((decode env.w).grp g).lb k ∧ ((decode env.w).grp g).lb k ≤ 320 := by
-  rw [lb_g hW g hg k hk]; rw [K_g hW g hg] at hk; exact (grpOk hW g hg).lb k hk
+  rw [lb_g (env := env) g hg k hk]; rw [K_g (env := env) g hg] at hk; exact (grpOk hW g hg).lb k hk
 theorem lc_bd (j : Nat) (hj : j < ((decode env.w).grp g).J) :
     1 ≤ ((decode env.w).grp g).lc j ∧ ((decode env.w).grp g).lc j ≤ 2 ^ 12 := by
-  rw [lc_g hW g hg j hj]; rw [J_g hW g hg] at hj; exact (grpOk hW g hg).lc j hj
+  rw [lc_g (env := env) g hg j hj]; rw [J_g (env := env) g hg] at hj; exact (grpOk hW g hg).lc j hj
 
 theorem LB_g_le : ((decode env.w).grp g).LB ≤ 320 * 2 ^ 10 := by
   have := blockOff_le ((decode env.w).grp g).lb 320 _ fun k hk => (lb_bd hW g hg k hk).2
@@ -572,45 +577,52 @@ theorem LC_g_le : ((decode env.w).grp g).LC ≤ 2 ^ 12 * 2 ^ 10 := by
   have := Nat.mul_le_mul_left (2 ^ 12) (Nat.le_of_lt this)
   unfold Shape.LC; omega
 
+omit hW in
 theorem kOf_eq : IntMulC.kOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
-    = UInt64.ofNat ((decode env.w).grp g).K := by rw [grp_at, kOf_at, K_g hW g hg]
+    = UInt64.ofNat ((decode env.w).grp g).K := by rw [grp_at, kOf_at, K_g (env := env) g hg]
+omit hW in
 theorem jOf_eq : IntMulC.jOf (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
-    = UInt64.ofNat ((decode env.w).grp g).J := by rw [grp_at, jOf_at, J_g hW g hg]
+    = UInt64.ofNat ((decode env.w).grp g).J := by rw [grp_at, jOf_at, J_g (env := env) g hg]
 
+omit hW in
 theorem laOf_eq (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     IntMulC.laOf (Model env) (IntMulC.prodAt (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat k))
       = UInt64.ofNat (((decode env.w).grp g).la k) := by
-  rw [grp_at, prodAt_at, laOf_at, la_g hW g hg k hk]; rfl
+  rw [grp_at, prodAt_at, laOf_at, la_g (env := env) g hg k hk]; rfl
+omit hW in
 theorem lbOf_eq (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     IntMulC.lbOf (Model env) (IntMulC.prodAt (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat k))
       = UInt64.ofNat (((decode env.w).grp g).lb k) := by
-  rw [grp_at, prodAt_at, lbOf_at, lb_g hW g hg k hk]; rfl
+  rw [grp_at, prodAt_at, lbOf_at, lb_g (env := env) g hg k hk]; rfl
+omit hW in
 theorem lcOf_eq (j : Nat) (hj : j < ((decode env.w).grp g).J) :
     IntMulC.lcOf (Model env) (IntMulC.linAt (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat j))
       = UInt64.ofNat (((decode env.w).grp g).lc j) := by
-  rw [grp_at, linAt_at, lcOf_at, lc_g hW g hg j hj]; rfl
+  rw [grp_at, linAt_at, lcOf_at, lc_g (env := env) g hg j hj]; rfl
+omit hW in
 theorem weightA_eq (k : Nat) (hk : k < ((decode env.w).grp g).K) :
     weight env (IntMulC.prodAt (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat k)) = ((decode env.w).grp g).u k := by
   rw [grp_at, prodAt_at, weight_at, decode_grp _ g (by rwa [decode_G] at hg), shape_u]
-  rw [K_g hW g hg] at hk; exact hk
+  rw [K_g (env := env) g hg] at hk; exact hk
+omit hW in
 theorem weightC_eq (j : Nat) (hj : j < ((decode env.w).grp g).J) :
     weight env (IntMulC.linAt (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat j))
       = ((decode env.w).grp g).v j := by
   rw [grp_at, linAt_at, weight_at, decode_grp _ g (by rwa [decode_G] at hg), shape_v]
-  rw [J_g hW g hg] at hj; exact hj
+  rw [J_g (env := env) g hg] at hj; exact hj
 
 theorem lbG_eq : IntMulC.lbG (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
     = UInt64.ofNat ((decode env.w).grp g).LB := by
   unfold IntMulC.lbG
-  rw [kOf_eq hW g hg]
+  rw [kOf_eq (env := env) g hg]
   exact sumW_eq _ _ _ (by have := K_lt hW g hg; omega) fun k hk => by
-    rw [lbOf_eq hW g hg k hk, u_ofNat (by have := (lb_bd hW g hg k hk).2; omega)]
+    rw [lbOf_eq (env := env) g hg k hk, u_ofNat (by have := (lb_bd hW g hg k hk).2; omega)]
 theorem lcG_eq : IntMulC.lcG (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
     = UInt64.ofNat ((decode env.w).grp g).LC := by
   unfold IntMulC.lcG
-  rw [jOf_eq hW g hg]
+  rw [jOf_eq (env := env) g hg]
   exact sumW_eq _ _ _ (by have := J_lt hW g hg; omega) fun j hj => by
-    rw [lcOf_eq hW g hg j hj, u_ofNat (by have := (lc_bd hW g hg j hj).2; omega)]
+    rw [lcOf_eq (env := env) g hg j hj, u_ofNat (by have := (lc_bd hW g hg j hj).2; omega)]
 theorem kbG_eq : IntMulC.kbG (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
     = UInt64.ofNat ((decode env.w).grp g).kb := by
   unfold IntMulC.kbG; rw [lbG_eq hW g hg, depth_eq _ (by have := LB_g_le hW g hg; omega)]; rfl
@@ -620,8 +632,8 @@ theorem kcG_eq : IntMulC.kcG (Model env) (IntMulC.grp (Model env) (UInt64.ofNat 
 theorem lbMax_eq : IntMulC.lbMax (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g))
     = UInt64.ofNat (maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K) := by
   unfold IntMulC.lbMax
-  rw [kOf_eq hW g hg]
-  exact maxW_eq _ _ _ (by have := K_lt hW g hg; omega) (fun k hk => lbOf_eq hW g hg k hk)
+  rw [kOf_eq (env := env) g hg]
+  exact maxW_eq _ _ _ (by have := K_lt hW g hg; omega) (fun k hk => lbOf_eq (env := env) g hg k hk)
     (fun k hk => by have := (lb_bd hW g hg k hk).2; omega)
 
 theorem kb_le : ((decode env.w).grp g).kb ≤ 19 :=
@@ -640,7 +652,7 @@ theorem kOff_eq (g : Nat) (hg : g ≤ (decode env.w).G) :
     IntMulC.kOff (Model env) (UInt64.ofNat g) = UInt64.ofNat ((decode env.w).kOff g) := by
   unfold IntMulC.kOff Plan.kOff
   exact sumW_eq _ _ _ (by have := G_lt hW; omega) fun i hi => by
-    rw [kOf_eq hW i (by omega), u_ofNat (by have := K_lt hW i (by omega); omega)]; rfl
+    rw [kOf_eq (env := env) i (by omega), u_ofNat (by have := K_lt hW i (by omega); omega)]; rfl
 
 theorem cOff_eq (g : Nat) (hg : g ≤ (decode env.w).G) :
     IntMulC.cOff (Model env) (UInt64.ofNat g) = UInt64.ofNat ((decode env.w).cOff g) := by
@@ -686,9 +698,10 @@ theorem colOf_eq (g : Nat) (hg : g < (decode env.w).G) (k : Nat) (hk : k ≤ ((d
   unfold IntMulC.colOf
   rw [cOff_eq hW g (by omega)]
   rw [sumW_eq k _ (((decode env.w).grp g).lb) (by have := K_lt hW g hg; omega) fun i hi => by
-    rw [lbOf_eq hW g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)],
+    rw [lbOf_eq (env := env) g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)],
     ← UInt64.ofNat_add]
 
+omit hW in
 theorem treesOf_false : IntMulC.treesOf (Model env) false = UInt64.ofNat (2 * (decode env.w).G) := by
   unfold IntMulC.treesOf; rw [gOf_eq, UInt64.ofNat_mul]; rfl
 
@@ -715,7 +728,7 @@ theorem d0_le (t : Nat) (ht : t < 2 * (decode env.w).G) : (decode env.w).d0 t �
 
 theorem dMax_false : IntMulC.dMax (Model env) false = UInt64.ofNat (decode env.w).D0 := by
   unfold IntMulC.dMax Plan.D0
-  rw [treesOf_false hW]
+  rw [treesOf_false]
   exact maxW_eq _ _ _ (by have := G_lt hW; omega) (fun t ht => depthOf_false hW t ht)
     (fun t ht => by have := d0_le hW t ht; omega)
 
@@ -742,7 +755,7 @@ theorem prodFrom_eq (g' i : Nat) (hg' : g' < (decode env.w).G) (hi : i < ((decod
     obtain rfl : g' = g := by omega
     rw [IntMulC.prodFrom, dif_pos (by rw [gOf_eq, UInt64.ofNat_lt_iff_lt (by unfold UInt64.size; omega) (by unfold UInt64.size; omega)]; omega)]
     simp only []
-    rw [Nat.add_sub_cancel_left, kOf_eq hW _ hg',
+    rw [Nat.add_sub_cancel_left, kOf_eq (env := env) _ hg',
       if_pos ((UInt64.ofNat_lt_iff_lt (by unfold UInt64.size; omega) (by unfold UInt64.size; omega)).2 hi)]
   | d + 1, g, h => by
     have hG := G_lt hW
@@ -756,13 +769,14 @@ theorem prodFrom_eq (g' i : Nat) (hg' : g' < (decode env.w).G) (hi : i < ((decod
     have hKg' : (decode env.w).Kg g' = ((decode env.w).grp g').K := rfl
     rw [IntMulC.prodFrom, dif_pos (by rw [gOf_eq, UInt64.ofNat_lt_iff_lt (by unfold UInt64.size; omega) (by unfold UInt64.size; omega)]; omega)]
     simp only []
-    rw [kOf_eq hW _ (by omega), if_neg (by rw [UInt64.ofNat_lt_iff_lt (by unfold UInt64.size; omega) (by unfold UInt64.size; omega)]; omega),
+    rw [kOf_eq (env := env) _ (by omega), if_neg (by rw [UInt64.ofNat_lt_iff_lt (by unfold UInt64.size; omega) (by unfold UInt64.size; omega)]; omega),
       ← UInt64.ofNat_sub (by omega), show UInt64.ofNat g + 1 = UInt64.ofNat (g + 1) from (UInt64.ofNat_add g 1).symm,
       show (decode env.w).kOff g' + i - (decode env.w).kOff g - ((decode env.w).grp g).K
         = (decode env.w).kOff g' + i - (decode env.w).kOff (g + 1) by
           show _ = _ - ((decode env.w).kOff g + (decode env.w).Kg g); omega]
     exact prodFrom_eq g' i hg' hi d (g + 1) (by omega)
 
+omit hW in
 theorem prodOf_lt (k : Nat) (hk : k < (decode env.w).K) :
     ((decode env.w).prodOf k).1 < (decode env.w).G ∧
       ((decode env.w).prodOf k).2 < ((decode env.w).grp ((decode env.w).prodOf k).1).K :=
@@ -772,7 +786,7 @@ theorem prodFrom_zero (k : Nat) (hk : k < (decode env.w).K) :
     IntMulC.prodFrom (Model env) 0 (UInt64.ofNat k)
       = IntMulC.prodAt (IntMulC.grp (Model env) (UInt64.ofNat ((decode env.w).prodOf k).1))
           (UInt64.ofNat ((decode env.w).prodOf k).2) := by
-  obtain ⟨hg, hi⟩ := prodOf_lt hW k hk
+  obtain ⟨hg, hi⟩ := prodOf_lt (env := env) k hk
   have he := blockOf_eq (decode env.w).Kg (decode env.w).G k hk
   have := prodFrom_eq hW _ _ hg hi ((decode env.w).prodOf k).1 0 (Nat.zero_add _)
   rw [show (decode env.w).kOff ((decode env.w).prodOf k).1 + ((decode env.w).prodOf k).2 - (decode env.w).kOff 0 = k by
@@ -781,14 +795,14 @@ theorem prodFrom_zero (k : Nat) (hk : k < (decode env.w).K) :
 
 theorem depthOf_true (k : Nat) (hk : k < (decode env.w).K) :
     IntMulC.depthOf (Model env) true (UInt64.ofNat k) = UInt64.ofNat ((decode env.w).d1 k) := by
-  obtain ⟨hg, hi⟩ := prodOf_lt hW k hk
+  obtain ⟨hg, hi⟩ := prodOf_lt (env := env) k hk
   unfold IntMulC.depthOf Plan.d1
   simp only [ite_true]
-  rw [prodFrom_zero hW k hk, laOf_eq hW _ hg _ hi, depth_eq _ (by have := (la_bd hW _ hg _ hi).2; omega)]
+  rw [prodFrom_zero hW k hk, laOf_eq (env := env) _ hg _ hi, depth_eq _ (by have := (la_bd hW _ hg _ hi).2; omega)]
   rfl
 
 theorem d1_le (k : Nat) (hk : k < (decode env.w).K) : (decode env.w).d1 k ≤ 9 := by
-  obtain ⟨hg, hi⟩ := prodOf_lt hW k hk
+  obtain ⟨hg, hi⟩ := prodOf_lt (env := env) k hk
   exact depth_le _ _ (by have := (la_bd hW _ hg _ hi).2; omega) (by omega)
 
 theorem dMax_true : IntMulC.dMax (Model env) true = UInt64.ofNat (decode env.w).D1 := by

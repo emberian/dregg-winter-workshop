@@ -112,7 +112,7 @@ section Tokens
 variable (hW : WordsOk env.w) (t3 : Tok env)
 include hW
 
-theorem sb0_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
+theorem sb0_eq (h : SS env ≤ t3.s.length) :
     sb0 env t3 = UInt64.ofNat (t3.s.length - SS env) := by
   unfold sb0 IntMulC.stateSize SS
   rw [len_def, nOf_eq (env := env), gOf_eq (env := env), dMax_false hW, lit2]
@@ -162,18 +162,18 @@ section Tokens5
 variable (hW : WordsOk env.w) (t3 : Tok env)
 include hW
 
-theorem leafPt_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) (k : Nat) :
+theorem leafPt_eq (h : SS env ≤ t3.s.length) (k : Nat) :
     IntMulC.leafPt (sb0 env t3) (IntMulC.nOf (Model env)) (2 * IntMulC.gOf (Model env)) (IntMulC.dMax (Model env) false)
       (UInt64.ofNat k) = UInt64.ofNat (lpN env t3 k) := by
   unfold IntMulC.leafPt lpN
-  rw [sb0_eq hW t3 h hL, nOf_eq (env := env), gOf_eq (env := env), dMax_false hW, lit2]
+  rw [sb0_eq hW t3 h, nOf_eq (env := env), gOf_eq (env := env), dMax_false hW, lit2]
   simp only [← UInt64.ofNat_add, ← UInt64.ofNat_mul]
 
-theorem leafY_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) (k : Nat) :
+theorem leafY_eq (h : SS env ≤ t3.s.length) (k : Nat) :
     IntMulC.leafY (sb0 env t3) (IntMulC.nOf (Model env)) (IntMulC.dMax (Model env) false) (UInt64.ofNat k)
       = UInt64.ofNat (lyN env t3 k) := by
   unfold IntMulC.leafY lyN
-  rw [sb0_eq hW t3 h hL, nOf_eq (env := env), dMax_false hW]
+  rw [sb0_eq hW t3 h, nOf_eq (env := env), dMax_false hW]
   simp only [← UInt64.ofNat_add]
 
 /-- **The loop of claims `A_g`** pushes, per group, its fold and its claim. -/
@@ -202,7 +202,7 @@ theorem cT5_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
     have := Nat.mul_le_mul_right NW (show 2 * k + 1 ≤ 2 * (decode env.w).G by omega); rw [Nat.add_mul, Nat.one_mul] at this; exact this
   simp only []
   rw [← gOf_eq (env := env), show (2 : UInt64) * UInt64.ofNat k = UInt64.ofNat (2 * k) by rw [UInt64.ofNat_mul]; rfl,
-    leafPt_eq hW t3 h hL, leafY_eq hW t3 h hL, nOf_eq (env := env),
+    leafPt_eq hW t3 h, leafY_eq hW t3 h, nOf_eq (env := env),
     ← UInt64.ofNat_add, kbG_eq hW k hk, lbG_eq hW k hk, cOff_eq hW k (by omega), len_def, ← UInt64.ofNat_add]
   have hLBk := LB_g_le hW k hk
   have hlp : lpN env t3 (2 * k) + (decode env.w).n + ((decode env.w).grp k).kb ≤ t3.s.length := by
@@ -261,6 +261,7 @@ include hW
 theorem cT6_len : (cT6 env t3).s.length = (cT5 env t3).s.length + (decode env.w).kb := by
   unfold cT6; rw [kb_eq hW]; exact draws_len _ _ (by have := kb_le' hW; omega)
 
+omit hW in
 theorem cT6_ok : (cT6 env t3).ok = (cT5 env t3).ok := by unfold cT6; exact draws_ok _ _
 
 /-- **`γ`**: the `kb` challenges after the column phase's first `t.d`. -/
@@ -418,7 +419,7 @@ theorem cT8_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
   refine loop_pred (decode env.w).G _ (fun g t => Ii g 0 t) (by omega) _
     ⟨rfl, rfl, [zero], by simp, rfl, (add_zero _).symm⟩ ?_
   intro j b hj hb
-  rw [kOf_eq hW j hj]
+  rw [kOf_eq (env := env) j hj]
   have hKj := K_lt hW j hj
   have hconv : ∀ t, Ii j ((decode env.w).grp j).K t → Ii (j + 1) 0 t := by
     intro t hIj
@@ -443,7 +444,7 @@ theorem cT8_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
       rw [hsL, List.length_append, hlen]; omega
     have hpre : (cT7 env t3).s <+: b.s := by rw [hsL]; exact List.prefix_append _ _
     simp only []
-    rw [colOf_eq hW j hj k (Nat.le_of_lt hk), lbOf_eq hW j hj k hk, len_def, len_def, kb_eq hW,
+    rw [colOf_eq hW j hj k (Nat.le_of_lt hk), lbOf_eq (env := env) j hj k hk, len_def, len_def, kb_eq hW,
       frobSum_eq _ _ _ _ _ _ (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
         (by rw [u_ofNat (by omega), u_ofNat (by omega), u_ofNat (by omega)]; omega)]
     rw [u_ofNat (show (cT5 env t3).s.length < 2 ^ 64 by omega), u_ofNat (show (decode env.w).kb < 2 ^ 64 by omega),
@@ -541,6 +542,7 @@ theorem cT9_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
   rw [add_def, cT8_top hW t3 h hL, cT8_q hW t3 h hL, nOf_eq (env := env)]
   exact cubicRounds_eq _ _ _ _ hN (by rw [cT8_len hW t3 h hL]; omega)
 
+omit hW h hL in
 theorem r2v_length (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
     (r2v env t3).length = (decode env.w).n := by
   unfold r2v; simp; omega
@@ -555,21 +557,21 @@ theorem cT9_s (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
 theorem cT9_len (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
     (cT9 env t3).s.length = (cT8 env t3).s.length + 1 + 5 * (decode env.w).n := by
   rw [cT9_s hW t3 h hL hN]
-  simp only [List.length_append, List.length_cons, rBlock_length, r2v_length hW t3 h hL hN]
+  simp only [List.length_append, List.length_cons, rBlock_length, r2v_length (env := env) t3 hN]
   omega
 
 /-- The Frobenius sum-check's last claim, where `cT9` leaves it. -/
 theorem cT9_claim (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
     (cT9 env t3).s.getD ((cT8 env t3).s.length + 5 * (decode env.w).n) zero
       = scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3) := by
-  rw [cT9_s hW t3 h hL hN, getD_mid, ← rBlock_claim, r2v_length hW t3 h hL hN]
+  rw [cT9_s hW t3 h hL hN, getD_mid, ← rBlock_claim, r2v_length (env := env) t3 hN]
 
 /-- **`r2`**: `pointOf` reads the Frobenius rounds' challenges. -/
 theorem cT10_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
     cT10 env t3 = St.mk ((cT9 env t3).s ++ r2v env t3) (cT9 env t3).d (cT9 env t3).ok := by
   have := len7_bd hW t3 h hL; have := K_le hW; have := n_le hW
   have hl := cT8_len hW t3 h hL
-  have hr := r2v_length hW t3 h hL hN
+  have hr := r2v_length (env := env) t3 hN
   unfold cT10
   rw [len_def, nOf_eq (env := env), show (5 : UInt64) = UInt64.ofNat (3 + 2) from rfl, ← hr]
   exact pointOf_rounds _ (cT8 env t3).s [] (frobQ env t3) 3 [] _ _ (by rw [cT9_s hW t3 h hL hN, List.append_nil])
@@ -662,13 +664,13 @@ theorem pre11 : t3.s <+: (cT11 env t3).s ∧ (cT6 env t3).s <+: (cT11 env t3).s 
 
 theorem cT11_len : (cT11 env t3).s.length = (cT9 env t3).s.length + (decode env.w).n + 2 * (decode env.w).K := by
   rw [cT11_eq hW t3 h hL hN, cT10_eq hW t3 h hL hN]
-  simp [r2v_length hW t3 h hL hN]; omega
+  simp [r2v_length (env := env) t3 hN]; omega
 
 theorem len11_bd : (cT11 env t3).s.length < 2 ^ 42 := by
   have := len7_bd hW t3 h hL; have := K_le hW; have := n_le hW
   rw [cT11_len hW t3 h hL hN, cT9_len hW t3 h hL hN, cT8_len hW t3 h hL]; omega
 
-omit hN in
+omit hW hL hN in
 theorem lpN_bd (g : Nat) (hg : g < (decode env.w).G) :
     lpN env t3 (2 * g) + (decode env.w).n + ((decode env.w).grp g).kb ≤ t3.s.length := by
   have hkb : ((decode env.w).grp g).kb ≤ (decode env.w).D0 := by
@@ -692,9 +694,9 @@ theorem reads11 (t : Tok env) (ht : (cT11 env t3).s <+: t.s) :
   obtain ⟨q3, q6, q10⟩ := pre11 hW t3 h hL hN
   refine ⟨?_, fun g hg => ?_, ?_⟩
   · unfold gam; rw [vec_pre (q6.trans ht) (by rw [cT6_len hW]; omega)]
-  · unfold r1G; rw [vec_pre (q3.trans ht) (by have := lpN_bd hW t3 h hL g hg; omega)]
-  · rw [vec_pre (q10.trans ht) (by rw [cT10_eq hW t3 h hL hN]; simp [r2v_length hW t3 h hL hN]),
-      cT10_eq hW t3 h hL hN, ← Nat.add_zero (cT9 env t3).s.length, vec_mid, ← r2v_length hW t3 h hL hN, vec_self]
+  · unfold r1G; rw [vec_pre (q3.trans ht) (by have := lpN_bd (env := env) t3 h g hg; omega)]
+  · rw [vec_pre (q10.trans ht) (by rw [cT10_eq hW t3 h hL hN]; simp [r2v_length (env := env) t3 hN]),
+      cT10_eq hW t3 h hL hN, ← Nat.add_zero (cT9 env t3).s.length, vec_mid, ← r2v_length (env := env) t3 hN, vec_self]
 
 end Tokens12
 
@@ -741,13 +743,13 @@ theorem tw_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =
     rw [flatMap_len, show blockOff (fun i => (twG env t3 i).length) k = twLen env k from
       blockOff_congr _ _ _ fun i _ => twG_length t3 i]
     exact twLen_le hW k (by omega)
-  have hlp := lpN_bd hW t3 h hL k hk
+  have hlp := lpN_bd (env := env) t3 h k hk
   obtain ⟨_, hr1, hr2⟩ := reads11 hW t3 h hL hN
     (St.mk ((cT11 env t3).s ++ (List.range k).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok) (List.prefix_append _ _)
   have q3 := (pre11 hW t3 h hL hN).1
   have l3 : t3.s.length ≤ (cT11 env t3).s.length := q3.length_le
   rw [show (2 : UInt64) * UInt64.ofNat k = UInt64.ofNat (2 * k) by rw [UInt64.ofNat_mul]; rfl, ← gOf_eq (env := env),
-    leafPt_eq hW t3 h hL, nOf_eq (env := env), lbMax_eq hW k hk, len_def]
+    leafPt_eq hW t3 h, nOf_eq (env := env), lbMax_eq hW k hk, len_def]
   rw [twistTab_eq _ _ _ _ _ (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
     (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; omega)
     (by rw [u_ofNat (by omega), u_ofNat (by omega)]; simp only [List.length_append]; have := Nat.mul_le_mul hJ (show (decode env.w).n + 1 ≤ 41 by omega); omega)]
@@ -758,6 +760,7 @@ theorem tw_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =
   simp only [List.range_succ, List.flatMap_append, List.flatMap_singleton, List.append_assoc]
   rfl
 
+omit h hL hN in
 theorem twistPos_eq (g : Nat) (hg : g ≤ (decode env.w).G) :
     IntMulC.twistPos (H := Model env) (UInt64.ofNat (cT11 env t3).s.length) (IntMulC.nOf (Model env)) (UInt64.ofNat g)
       = UInt64.ofNat ((cT11 env t3).s.length + twLen env g) := by
@@ -798,7 +801,7 @@ theorem w_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =>
     (fun i => wcol env t3 ((decode env.w).cOff g + i))) ?_).trans ?_
   · intro g hg
     rw [u_ofNat (by omega)] at hg
-    rw [kOf_eq hW g hg]
+    rw [kOf_eq (env := env) g hg]
     have hKg := K_lt hW g hg
     have hJ : maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K ≤ 320 := jG_le hW g hg
     have hcl : (decode env.w).cOff g + (decode env.w).LBg g ≤ (decode env.w).LB := off_lt (decode env.w).LBg hg (Nat.le_refl _)
@@ -808,7 +811,7 @@ theorem w_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =>
     have hlt0 : ((List.range g).flatMap (twG env t3)).length = twLen env g := by
       rw [flatMap_len]; exact blockOff_congr _ _ _ fun i _ => twG_length t3 i
     have hTg := twLen_le hW g (by omega)
-    have hlp := lpN_bd hW t3 h hL g hg
+    have hlp := lpN_bd (env := env) t3 h g hg
     obtain ⟨_, hr1, hr2⟩ := reads11 hW t3 h hL hN
       (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok) (List.prefix_append _ _)
     refine (loop_blocks _ _ _ (fun k => (List.range (((decode env.w).grp g).lb k)).map
@@ -821,8 +824,8 @@ theorem w_loop : IntMulC.loop (IntMulC.gOf (Model env)) (fun (t' : Tok env) g =>
       have hlbJ : ((decode env.w).grp g).lb k ≤ maxDepth ((decode env.w).grp g).lb ((decode env.w).grp g).K :=
         le_maxDepth _ _ _ hk
       rw [cOff_eq hW g (by omega), sumW_eq k _ (((decode env.w).grp g).lb) (by omega) (fun i hi => by
-          rw [lbOf_eq hW g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)]),
-        ← UInt64.ofNat_add, lbOf_eq hW g hg k hk, len_def, len_def, kb_eq hW, twistPos_eq hW t3 h hL hN g (by omega),
+          rw [lbOf_eq (env := env) g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)]),
+        ← UInt64.ofNat_add, lbOf_eq (env := env) g hg k hk, len_def, len_def, kb_eq hW, twistPos_eq hW t3 g (by omega),
         nOf_eq (env := env)]
       rw [show (cT11 env t3).s.length + twLen env g
           = (St.mk ((cT11 env t3).s ++ (List.range g).flatMap (twG env t3)) (cT11 env t3).d (cT11 env t3).ok : St F).s.length by

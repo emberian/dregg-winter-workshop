@@ -70,11 +70,11 @@ section Reads
 
 variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
-  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (cap : Nat) (bt bt1 : BT F)
   (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
   (hLb : (b2Fn env t3).s.length < 2 ^ 39) (hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNb
+include hW h hL hN hbt hbt1 hLb hNb
 
 /-- **What the runs read, after the segment value.** -/
 theorem reads22 : Reads env (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3) (rwv env t3)
@@ -87,7 +87,7 @@ theorem reads22 : Reads env (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3) 
   have hN8 := hN8 hW t3 h hL hN
   -- the chain of prefixes and lengths
   have e16 := bT16_eq hW t3 (by omega)
-  have l16 := bT16_len hW t3 hL40 hN7
+  have l16 := bT16_len hW t3 hL40
   have l17 := bT17_len hW t3 hL40 hN7
   have e18 := bT18_eq hW t3 hL40 hN7
   have l19 := bT19_len hW t3 hL40 hNb
@@ -95,8 +95,8 @@ theorem reads22 : Reads env (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3) 
   have e19 := bT19_eq hW t3 hL40 hN7
   have e21 := bT21_eq hW t3 hL40 hNb
   have e22 := bT22_eq hW t3 hL40 hNb
-  have hth := thv_length hW t3 hL40 hN7
-  have hrw := rwv_length hW t3 hL40 hNb
+  have hth := thv_length (env := env) t3 hN7
+  have hrw := rwv_length (env := env) t3 hNb
   have l15 : (bT15 env t3).s.length = (b2Fn env t3).s.length + 1 := by unfold bT15; simp
   have p2122 : (bT21 env t3).s <+: (bT22 env t3).s := by rw [e22]; exact List.prefix_append _ _
   have p2021 : (bT20 env t3).s <+: (bT21 env t3).s := by rw [e21]; exact List.prefix_append _ _
@@ -175,18 +175,19 @@ theorem reads22 : Reads env (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3) 
     congr 4
     unfold lpN SS; omega
 
+omit h hL hN hbt hbt1 in
 theorem len22 : (bT22 env t3).s.length ≤ (b2Fn env t3).s.length + 2 ^ 22 := by
   have hK := K_lt20 hW; have hG := G_lt hW; have hm := m_le hW
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
-  have l16 := bT16_len hW t3 hL40 (by omega)
+  have l16 := bT16_len hW t3 hL40
   have l17 := bT17_len hW t3 hL40 (by omega)
   have l19 := bT19_len hW t3 hL40 hNb
   have l20 := bT20_len hW t3 hL40 hNb
-  have hrw := rwv_length hW t3 hL40 hNb
+  have hrw := rwv_length (env := env) t3 hNb
   rw [bT22_eq hW t3 hL40 hNb, bT21_eq hW t3 hL40 hNb]
   simp [hrw]; omega
 
-omit hN hcap hbt hNb in
+omit h hL hN hbt hbt1 hLb hNb in
 theorem leafPt1_eq (hS1 : ((decode env.w).n + (decode env.w).D1) + (decode env.w).K
       + (decode env.w).K * ((decode env.w).n + (decode env.w).D1) ≤ (b2Fn env t3).s.length) (k : Nat) :
     IntMulC.leafPt (sb1 env t3) (IntMulC.nOf (Model env)) (IntMulC.kTot (Model env)) (IntMulC.dMax (Model env) true)
@@ -207,13 +208,13 @@ theorem bT23_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT23 env t3 = St.mk 
     [mle (((decode env.w).segRuns env.g).omega ((decode env.w).words seg) (bt1, colOutAt env t3 bt) (etv env t3)
       (thv env t3)) (rwv env t3)]) (bT22 env t3).d (bT22 env t3).ok ∧ L.length ≤ 2 ^ 38 := by
   have hN8 := hN8 hW t3 h hL hN
-  have hR := reads22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have hR := reads22 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNb
+  have l22 := len22 hW t3 hLb hNb
   unfold bT23
-  rw [len_def, len_def, len_def, len_def, len_def, gOf_eq (env := env), twistPos_eq hW t3 h hL hN8 _ (Nat.le_refl _)]
+  rw [len_def, len_def, len_def, len_def, len_def, gOf_eq (env := env), twistPos_eq hW t3 _ (Nat.le_refl _)]
   obtain ⟨L, hL', hl⟩ := omegaAt_eq hW (bT22 env t3) hR (by omega) (sb0 env t3) (sb1 env t3)
-    (fun t _ => leafPt_eq hW t3 h hL t) (fun k _ => leafPt1_eq hW t3 h hL cap bt1 hbt1 hLb hbt1.1 k) (by omega)
-  rw [hL', segOmega_mle _ _ (decode_OK _ hW) seg _ _ _ _ (rwv_length hW t3 (by omega) hNb)]
+    (fun t _ => leafPt_eq hW t3 h t) (fun k _ => leafPt1_eq hW t3 hbt1.1 k) (by omega)
+  rw [hL', segOmega_mle _ _ (decode_OK _ hW) seg _ _ _ _ (rwv_length (env := env) t3 hNb)]
   exact ⟨L, rfl, hl⟩
 
 /-- **The segment check**: `t24` keeps `t23`'s list and challenges and conjoins `segFinal`'s
@@ -226,16 +227,16 @@ theorem bT24_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT24 env t3 = St.mk 
         (etv env t3) (thv env t3)) (rwv env t3)) (svv env t3))) ∧ L.length ≤ 2 ^ 38 := by
   have hK := K_lt20 hW; have hG := G_lt hW; have hm := m_le hW
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have l22 := len22 hW t3 hLb hNb
   have l20 := bT20_len hW t3 hL40 hNb
   have l19 := bT19_len hW t3 hL40 hNb
   have l17 := bT17_len hW t3 hL40 (by omega)
-  have l16 := bT16_len hW t3 hL40 (by omega)
+  have l16 := bT16_len hW t3 hL40
   have e22 := bT22_eq hW t3 hL40 hNb
   have e21 := bT21_eq hW t3 hL40 hNb
-  have hrw := rwv_length hW t3 hL40 hNb
+  have hrw := rwv_length (env := env) t3 hNb
   have l21 : (bT21 env t3).s.length = (bT20 env t3).s.length + (decode env.w).m := by rw [e21]; simp [hrw]
-  obtain ⟨L, hL', hl⟩ := bT23_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb seg
+  obtain ⟨L, hL', hl⟩ := bT23_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNb seg
   have hd22 := bT22_eq hW t3 hL40 hNb
   have l22' : (bT22 env t3).s.length = (bT21 env t3).s.length + 1 := by rw [e22]; simp
   have g1 : (bT23 env t3).s.getD ((bT20 env t3).s.length - 1) zero = scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3) := by
@@ -294,25 +295,25 @@ section MaskTokens
 
 variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
-  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (cap : Nat) (bt bt1 : BT F)
   (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
   (hLb : (b2Fn env t3).s.length < 2 ^ 39)
   (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNm
+include hW h hL hN hbt hbt1 hLb hNm
 
 /-- `t24`'s list is `t22`'s and some bounded entries; its challenges and `ok` as `bT24_eq`. -/
 theorem bT24_shape : ∃ L : List F, (bT24 env t3).s = (bT22 env t3).s ++ L ∧ L.length ≤ 2 ^ 38 + 1 ∧
     (bT24 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m := by
-  obtain ⟨L, hL', hl⟩ := bT24_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega) (fun _ => 0)
+  obtain ⟨L, hL', hl⟩ := bT24_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb (by omega) (fun _ => 0)
   exact ⟨L ++ [_], by rw [hL', List.append_assoc], by simp; omega, by rw [hL']⟩
 
 /-- The mask part `f_mask`, read back after the segment check. -/
 theorem fm24 : (IntMulC.Ops.get (H := Model env) (bT24 env t3) (IntMulC.Ops.len (H := Model env) (bT18 env t3)) : F) = fmv env t3 := by
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
   have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
-  obtain ⟨L, hs, _, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  obtain ⟨L, hs, _, _⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 hLb hNb
   have e19 := bT19_eq hW t3 hL40 (by omega)
   have p19 : (bT19 env t3).s <+: (bT22 env t3).s := by
     rw [bT22_eq hW t3 hL40 hNb, bT21_eq hW t3 hL40 hNb, bT20_s hW t3 hL40 hNb]
@@ -323,60 +324,62 @@ theorem fm24 : (IntMulC.Ops.get (H := Model env) (bT24 env t3) (IntMulC.Ops.len 
   rfl
 
 theorem len24 : (bT24 env t3).s.length < 2 ^ 40 := by
-  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega)
+  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 hLb (by omega)
   rw [hs, List.length_append]; omega
 
 /-- **The mask's gather**: `mm` compiled quadratic rounds of message `20` from `f_mask`. -/
 theorem bT25_s : (bT25 env t3).s = (bT24 env t3).s ++ fmv env t3 :: rBlock (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
   have hmm := mm_le hW
-  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l24 := len24 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   unfold bT25
   rw [mm_eq hW, quadRounds_eq _ _ _ _ (by rw [hd]; exact hNm) (by omega)]
   simp only [roundsSt, List.take_take, Nat.min_self]
-  rw [fm24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, hd]
+  rw [fm24 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, hd]
   rfl
 
+omit hW h hL hN hbt hbt1 hLb in
 theorem rmv_length : (rmv env t3).length = (decode env.w).mm := by unfold rmv; simp; omega
 
 theorem bT25_len : (bT25 env t3).s.length = (bT24 env t3).s.length + 1 + 4 * (decode env.w).mm := by
-  rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
-  simp [rBlock_length, rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]; omega
+  rw [bT25_s hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm]
+  simp [rBlock_length, rmv_length (env := env) t3 hNm]; omega
 
 /-- The mask gather's last claim. -/
 theorem bT25_claim : (bT25 env t3).s.getD ((bT24 env t3).s.length + 4 * (decode env.w).mm) zero
     = scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
-  rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, getD_mid, ← rBlock_claim,
-    rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  rw [bT25_s hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, getD_mid, ← rBlock_claim,
+    rmv_length (env := env) t3 hNm]
 
 theorem bT25_d : (bT25 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm := by
   have hmm := mm_le hW
-  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l24 := len24 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨_, _, _, hd⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   unfold bT25
   rw [mm_eq hW, quadRounds_eq _ _ _ _ (by rw [hd]; exact hNm) (by omega)]
   simp only [roundsSt, hd]
 
+omit hW h hL hN hbt hbt1 hLb hNm in
 theorem bT25_ok : (bT25 env t3).ok = (bT24 env t3).ok := by unfold bT25; rw [quadRounds_ok]
 
 /-- **`ρ_m`**: `pointOf` reads the mask gather's challenges. -/
 theorem bT26_eq : bT26 env t3 = St.mk ((bT25 env t3).s ++ rmv env t3) (bT25 env t3).d (bT25 env t3).ok := by
   have hmm := mm_le hW
-  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l24 := len24 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hr := rmv_length (env := env) t3 hNm
+  have l24 := len24 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   unfold bT26
   rw [len_def, mm_eq hW, show (4 : UInt64) = UInt64.ofNat (2 + 2) from rfl, ← hr]
   exact pointOf_rounds _ (bT24 env t3).s [] (maskQ env t3) 2 [] _ _
-    (by rw [bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, List.append_nil])
-    (by rw [bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, hr]; omega)
+    (by rw [bT25_s hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, List.append_nil])
+    (by rw [bT25_len hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, hr]; omega)
 
 /-- **The mask value**: the one value of message `21`. -/
 theorem bT27_eq : bT27 env t3 = St.mk ((bT26 env t3).s ++ [mvv env t3])
     ((b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm) (bT24 env t3).ok := by
   unfold bT27
-  rw [recv_def, bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm,
-    bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  rw [recv_def, bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm,
+    bT25_ok]
   rfl
 
 end MaskTokens

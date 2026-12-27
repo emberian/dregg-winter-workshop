@@ -192,7 +192,7 @@ theorem phase1_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (gen : F) (t 
     (decode env.w).D0 10 11 t.s.length (t.s.length + (decode env.w).n) 2 rfl rfl
     (fun k hk => by rw [depthOf_false hW k hk, u_ofNat (by have := d0_le hW k hk; omega)]; rfl)
     (fun k hk => by show 1 ≤ (decode env.w).d0 k; unfold Plan.d0; split <;> exact depth_pos _)
-    (by omega) (by omega) (by omega) nOf_eq (treesOf_false hW) (dMax_false hW) rfl rfl
+    (by omega) (by omega) (by omega) nOf_eq treesOf_false (dMax_false hW) rfl rfl
   have hfn : phase1Fn t = (fun t' => IntMulC.batch (H := Model env) t' false (UInt64.ofNat t.s.length)
       (UInt64.ofNat (t.s.length + (decode env.w).n)) (UInt64.ofNat 2)) (rootFn t) := by
     unfold phase1Fn

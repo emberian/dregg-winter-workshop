@@ -201,8 +201,8 @@ theorem run_cases (K J r : Nat) (hr : r < 2 * K + J) :
     · exact Or.inr (Or.inl ⟨r / 2, by omega, by omega⟩)
   · exact Or.inr (Or.inr ⟨r - 2 * K, by omega, by omega⟩)
 
-variable (o : Nat) (hR : RecOk env.w o) (hO : o < 2 ^ 40)
-include hR hO
+variable (o : Nat) (hR : RecOk env.w o)
+include hR
 
 theorem runBits_at (r : Nat) (hr : r < 2 * wd env.w (o + 1) + wd env.w (o + 2)) :
     IntMulC.runBits (Model env) (UInt64.ofNat o) (UInt64.ofNat r) = UInt64.ofNat (runBits env.w o r) := by
@@ -290,15 +290,16 @@ theorem runBits_g (g : Nat) (hg : g < (decode env.w).G) (r : Nat) (hr : r < ((de
     IntMulC.runBits (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat r)
       = UInt64.ofNat (((decode env.w).grp g).bits r) := by
   have hG := hg; rw [decode_G] at hG
-  unfold Shape.M at hr; rw [K_g hW g hg, J_g hW g hg] at hr
-  rw [grp_at, runBits_at _ (recOk hW g hg) (grpOk hW g hg).o_lt r hr, decode_grp _ g hG, shape_bits]
+  unfold Shape.M at hr; rw [K_g (env := env) g hg, J_g (env := env) g hg] at hr
+  rw [grp_at, runBits_at _ (recOk hW g hg) r hr, decode_grp _ g hG, shape_bits]
 
 theorem runOff_g (g : Nat) (hg : g < (decode env.w).G) (r : Nat) (hr : r < ((decode env.w).grp g).M) :
     IntMulC.runOff (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) (UInt64.ofNat r)
       = UInt64.ofNat (runOff env.w (grpAt env.w g) r) := by
-  unfold Shape.M at hr; rw [K_g hW g hg, J_g hW g hg] at hr
-  rw [grp_at, runOff_at _ (recOk hW g hg) (grpOk hW g hg).o_lt r hr]
+  unfold Shape.M at hr; rw [K_g (env := env) g hg, J_g (env := env) g hg] at hr
+  rw [grp_at, runOff_at _ (recOk hW g hg) r hr]
 
+omit hW in
 theorem prodOf_kOff (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.w).grp g).K) :
     (decode env.w).prodOf ((decode env.w).kOff g + k) = (g, k) :=
   blockOf_off _ _ _ _ hg hk
@@ -323,7 +324,7 @@ theorem weightsA (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.
   have hG := G_lt hW; have hn := n_le hW; have hKK := K_le hW
   have hkg : (decode env.w).kOff g + k < (decode env.w).K := blockOff_lt _ hg hk
   have hd1 : (decode env.w).d1 ((decode env.w).kOff g + k) = depth (((decode env.w).grp g).la k) := by
-    unfold Plan.d1; rw [prodOf_kOff hW g k hg hk]; rfl
+    unfold Plan.d1; rw [prodOf_kOff (env := env) g k hg hk]; rfl
   have hl1 := hR.l1 _ hkg
   rw [hd1] at hl1
   have hep := hR.ep.1
@@ -331,10 +332,10 @@ theorem weightsA (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.
   have hdl : depth (((decode env.w).grp g).la k) ≤ 9 := depth_le _ _ (by omega) (by omega)
   unfold IntMulC.runWeights
   dsimp only
-  rw [kOf_eq hW g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+  rw [kOf_eq (env := env) g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
     ite_eq_left (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show 2 * k / 2 = k by omega,
-    kOff_eq hW g (by omega), ← UInt64.ofNat_add, hs1 _ hkg, nOf_eq, ← UInt64.ofNat_add, laOf_eq hW g hg k hk,
-    lbOf_eq hW g hg k hk, depth_eq _ (by omega), runBits_g hW g hg _ (by unfold Shape.M; omega),
+    kOff_eq hW g (by omega), ← UInt64.ofNat_add, hs1 _ hkg, nOf_eq, ← UInt64.ofNat_add, laOf_eq (env := env) g hg k hk,
+    lbOf_eq (env := env) g hg k hk, depth_eq _ (by omega), runBits_g hW g hg _ (by unfold Shape.M; omega),
     Shape.bits_a _ k hk, wordsOf_eq _ (by omega), ← UInt64.ofNat_add]
   rw [runA_eq t _ _ _ _ _ _ _ _ (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega)]; omega)
     (by rw [u_ofNat (by omega)]; omega) (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega)
@@ -359,7 +360,7 @@ theorem weightsA (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.
     have c1 : 2 * k < 2 * ((decode env.w).grp g).K := by omega
     have c2 : 2 * k % 2 = 0 := by omega
     simp only [if_pos c1, if_pos c2]
-    rw [show 2 * k / 2 = k by omega, weightA_eq hW g hg k hk, ← hl1.2, vec_add, List.drop_left' (vec_length _ _ _)]
+    rw [show 2 * k / 2 = k by omega, weightA_eq (env := env) g hg k hk, ← hl1.2, vec_add, List.drop_left' (vec_length _ _ _)]
   case hlen => rw [List.length_map, List.length_range]
 
 include hR hL in
@@ -385,10 +386,10 @@ theorem weightsB (g k : Nat) (hg : g < (decode env.w).G) (hk : k < ((decode env.
   have hwc := hR.wc.1
   unfold IntMulC.runWeights
   dsimp only
-  rw [kOf_eq hW g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
+  rw [kOf_eq (env := env) g hg, ite_eq_left (by rw [u_lt2 _ _ (by omega) (by omega)]; omega),
     ite_eq_right (by rw [u_mod2 _ (by omega)]; simp), u_div2 _ (by omega), show (2 * k + 1) / 2 = k by omega,
     colOf_eq hW g hg k (by omega), kOff_eq hW g (by omega), kTot_eq hW, gOf_eq (env := env),
-    lbOf_eq hW g hg k hk, runBits_g hW g hg _ (by unfold Shape.M; omega), Shape.bits_b _ k hk,
+    lbOf_eq (env := env) g hg k hk, runBits_g hW g hg _ (by unfold Shape.M; omega), Shape.bits_b _ k hk,
     wordsOf_eq _ (by omega)]
   simp only [← UInt64.ofNat_add]
   have hwk : IntMulCDyn.wordsOf (((decode env.w).grp g).lb k) ≤ 65 := wordsOf_le _ (by omega)
@@ -445,12 +446,12 @@ theorem weightsC (g j : Nat) (hg : g < (decode env.w).G) (hj : j < ((decode env.
       (IntMulC.linAt (Model env) (IntMulC.grp (Model env) (UInt64.ofNat g)) j'))
       = UInt64.ofNat (blockOff ((decode env.w).grp g).lc j) :=
     sumW_eq _ _ _ (by omega) fun i hi => by
-      rw [lcOf_eq hW g hg i (by omega), u_ofNat (by have := (lc_bd hW g hg i (by omega)).2; omega)]
+      rw [lcOf_eq (env := env) g hg i (by omega), u_ofNat (by have := (lc_bd hW g hg i (by omega)).2; omega)]
   unfold IntMulC.runWeights
   dsimp only
-  rw [kOf_eq hW g hg, ite_eq_right (by rw [u_lt2 _ _ (by omega) (by omega)]; omega), u_sub2 _ _ (by omega),
+  rw [kOf_eq (env := env) g hg, ite_eq_right (by rw [u_lt2 _ _ (by omega) (by omega)]; omega), u_sub2 _ _ (by omega),
     show 2 * ((decode env.w).grp g).K + j - 2 * ((decode env.w).grp g).K = j by omega, e1, hs0 _ (by omega),
-    nOf_eq, kTot_eq hW, kcG_eq hW g hg, hsum, lcOf_eq hW g hg j hj, runBits_g hW g hg _ (by unfold Shape.M; omega),
+    nOf_eq, kTot_eq hW, kcG_eq hW g hg, hsum, lcOf_eq (env := env) g hg j hj, runBits_g hW g hg _ (by unfold Shape.M; omega),
     Shape.bits_c, wordsOf_eq _ (by omega)]
   simp only [← UInt64.ofNat_add]
   have hwk : IntMulCDyn.wordsOf (((decode env.w).grp g).lc j) ≤ 65 := wordsOf_le _ (by omega)
@@ -477,7 +478,7 @@ theorem weightsC (g j : Nat) (hg : g < (decode env.w).G) (hj : j < ((decode env.
     have c1 : ¬ 2 * ((decode env.w).grp g).K + j < 2 * ((decode env.w).grp g).K := by omega
     unfold Plan.segGrp Plan.segCoef Shape.coefC IntMulCSound.coefC
     simp only [ite_eq_right c1, show 2 * ((decode env.w).grp g).K + j - 2 * ((decode env.w).grp g).K = j by omega,
-      weightC_eq hW g hg j hj]
+      weightC_eq (env := env) g hg j hj]
     have e : vec t.s (lp0 (2 * g + 1) + (decode env.w).n) ((decode env.w).grp g).kc
         = ((lcBt0 y).2.2 (2 * g + 1)).1.drop (decode env.w).n := by
       rw [← hl0.2, vec_add, List.drop_left' (vec_length _ _ _)]
@@ -528,7 +529,7 @@ theorem gather_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode env
   have hRec := recOk hW g hg
   have hrow := rowW_lt env.w _ hRec
   have hMr : r < 2 * wd env.w (grpAt env.w g + 1) + wd env.w (grpAt env.w g + 2) := by
-    unfold Shape.M at hr; rwa [K_g hW g hg, J_g hW g hg] at hr
+    unfold Shape.M at hr; rwa [K_g (env := env) g hg, J_g (env := env) g hg] at hr
   have hle := runOff_le env.w _ r hMr
   have hWr : ((decode env.w).grp g).W r = IntMulCDyn.wordsOf (runBits env.w (grpAt env.w g) r) := by
     unfold Shape.W; rw [decode_grp _ g hG, shape_bits]; rfl
@@ -712,7 +713,7 @@ theorem gatherRun_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode 
   unfold IntMulC.gatherRun
   dsimp only
   rw [runBits_g hW g hg r hr, wordsOf_eq _ hbits, show IntMulCDyn.wordsOf (((decode env.w).grp g).bits r)
-    = ((decode env.w).grp g).W r from rfl, runOff_g hW g hg r hr, kOf_eq hW g hg, len_def]
+    = ((decode env.w).grp g).W r from rfl, runOff_g hW g hg r hr, kOf_eq (env := env) g hg, len_def]
   have hLB := hR.l1
   rcases run_cases _ _ r hMr with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩ | ⟨j, hj, rfl⟩
   · obtain ⟨pre, hpre, hlen⟩ := weightsA hW sb0 sb1 hs1 t hR hL g k hg hk
@@ -723,7 +724,7 @@ theorem gatherRun_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode 
     have c2 : (UInt64.ofNat (2 * k) % 2 == 0) = true := by rw [u_mod2 _ (by omega)]; simp
     rw [hpre]
     simp only [c1, c2, decide_true, Bool.true_and, ite_true, u_div2 (2 * k) (by omega), show 2 * k / 2 = k by omega]
-    rw [laOf_eq hW g hg k hk, kOff_eq hW g (by omega), ← UInt64.ofNat_add, hs1 _ hkg, ← UInt64.ofNat_add]
+    rw [laOf_eq (env := env) g hg k hk, kOff_eq hW g (by omega), ← UInt64.ofNat_add, hs1 _ hkg, ← UInt64.ofNat_add]
     have hl := hR.l1 _ hkg
     refine tail pre _ _ (by omega) (by rw [hlen]) (by omega) ?_
     unfold Plan.segPts
@@ -745,7 +746,7 @@ theorem gatherRun_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode 
     rw [hpre]
     simp only [c1, decide_false, Bool.false_and, Bool.false_eq_true, ite_false]
     rw [u_sub2 _ _ (by omega), show 2 * ((decode env.w).grp g).K + j - 2 * ((decode env.w).grp g).K = j by omega,
-      lcOf_eq hW g hg j hj, e1, hs0 _ (by omega), ← UInt64.ofNat_add]
+      lcOf_eq (env := env) g hg j hj, e1, hs0 _ (by omega), ← UInt64.ofNat_add]
     have hl := hR.l0 (2 * g + 1) (by omega)
     refine tail pre _ _ (by omega) (by rw [hlen]) (by omega) ?_
     unfold Plan.segPts
@@ -779,7 +780,7 @@ theorem omegaAt_eq (hL40 : t.s.length < 2 ^ 40) :
     exact Nat.le_trans this (by decide)
   intro j b hj ⟨L, hb, hlen⟩
   have hK := K_lt hW j hj; have hJ := J_lt hW j hj
-  rw [kOf_eq hW j hj, jOf_eq hW j hj, u_two, ← UInt64.ofNat_add]
+  rw [kOf_eq (env := env) j hj, jOf_eq (env := env) j hj, u_two, ← UInt64.ofNat_add]
   have hjL : j * 2 ^ 28 ≤ 2 ^ 38 := by
     have := Nat.mul_le_mul_right (2 ^ 28) (show j ≤ 2 ^ 10 by omega); omega
   have hi := loop_pred (2 * ((decode env.w).grp j).K + ((decode env.w).grp j).J)

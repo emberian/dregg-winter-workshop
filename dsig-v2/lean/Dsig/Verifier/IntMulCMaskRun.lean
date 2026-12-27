@@ -167,7 +167,7 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
     intro g hg
     rw [u_ofNat (by omega)] at hg
     simp only []
-    rw [kOf_eq hW g hg]
+    rw [kOf_eq (env := env) g hg]
     have hKg := K_lt hW g hg
     rw [← gOf_eq (env := env), show (2 : UInt64) * UInt64.ofNat g = UInt64.ofNat (2 * g) by rw [UInt64.ofNat_mul]; rfl,
       hs0 (2 * g) (by omega), gOf_eq (env := env), nOf_eq (env := env), kbG_eq hW g hg, kb_eq hW, kTot_eq hW, lit2]
@@ -189,8 +189,8 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
       have hlbJ : ((decode env.w).grp g).lb k ≤ maxDepth (jG env) (decode env.w).G :=
         Nat.le_trans (le_maxDepth _ _ _ hk) (le_maxDepth (jG env) _ g hg)
       rw [sumW_eq k _ (((decode env.w).grp g).lb) (by omega) (fun i hi => by
-          rw [lbOf_eq hW g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)]),
-        lbOf_eq hW g hg k hk, colOf_eq hW g hg k (Nat.le_of_lt hk)]
+          rw [lbOf_eq (env := env) g hg i (by omega), u_ofNat (by have := (lb_bd hW g hg i (by omega)).2; omega)]),
+        lbOf_eq (env := env) g hg k hk, colOf_eq hW g hg k (Nat.le_of_lt hk)]
       -- the list so far
       have hXg : ((List.range g).flatMap fun g => (List.range ((decode env.w).LBg g)).flatMap
           fun i => (List.range (decode env.w).d).map (maskW env y η θ ((decode env.w).cOff g + i))).length = (decode env.w).d * (decode env.w).cOff g := by
@@ -306,12 +306,12 @@ section MaskTokens
 
 variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
-  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (cap : Nat) (bt bt1 : BT F)
   (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
   (hLb : (b2Fn env t3).s.length < 2 ^ 39)
   (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNm
+include hW h hL hN hbt hbt1 hLb hNm
 
 /-- `t27`'s list extends `t22`'s by the segment check's entries, the mask rounds, `ρ_m` and the
 mask value. -/
@@ -319,12 +319,12 @@ theorem shape27 : ∃ L : List F, (bT27 env t3).s = (bT22 env t3).s ++ L ∧ L.l
     (bT27 env t3).s.length = (bT25 env t3).s.length + (decode env.w).mm + 1 ∧
     vec (bT27 env t3).s (bT25 env t3).s.length (decode env.w).mm = rmv env t3 := by
   have hmm := mm_le hW
-  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have e25 := bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l25 := bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hr := rmv_length (env := env) t3 hNm
+  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have e25 := bT25_s hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l25 := bT25_len hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   have e27 : (bT27 env t3).s = (bT25 env t3).s ++ rmv env t3 ++ [mvv env t3] := by
-    rw [bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+    rw [bT27_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm]
   refine ⟨L ++ (fmv env t3 :: rBlock (maskQ env t3) 2 [] (fmv env t3) (rmv env t3)) ++ rmv env t3 ++ [mvv env t3], ?_, ?_, ?_, ?_⟩
   · rw [e27, e25, hs]; simp only [List.append_assoc, List.cons_append]
   · have := rBlock_length (maskQ env t3) 2 (rmv env t3) [] (fmv env t3)
@@ -335,8 +335,8 @@ theorem shape27 : ∃ L : List F, (bT27 env t3).s = (bT22 env t3).s ++ L ∧ L.l
   · rw [e27, vec_left _ _ _ _ (by simp [hr]), ← Nat.add_zero (bT25 env t3).s.length, vec_mid, ← hr, vec_self]
 
 theorem len27 : (bT27 env t3).s.length < 2 ^ 40 := by
-  obtain ⟨L, hs, hl, _⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega)
+  obtain ⟨L, hs, hl, _⟩ := shape27 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 hLb (by omega)
   rw [hs, List.length_append]; omega
 
 /-- **`Ω_M~(ρ_m)` after the mask value**: `omegaMask` appends entries ending in the extension at
@@ -347,8 +347,8 @@ theorem bT28_eq (mbit : Nat → Bool) : ∃ L : List F, bT28 env t3 = St.mk ((bT
   have hkb := kb_le' hW
   have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
   have hN8 := hN8 hW t3 h hL hN
-  have hR := reads22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
-  obtain ⟨L, hs, hl, hl27, hv⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hR := reads22 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNb
+  obtain ⟨L, hs, hl, hl27, hv⟩ := shape27 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   have hp : (bT22 env t3).s <+: (bT27 env t3).s := by rw [hs]; exact List.prefix_append _ _
   -- `γ` sits below `t11`
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
@@ -364,11 +364,11 @@ theorem bT28_eq (mbit : Nat → Bool) : ∃ L : List F, bT28 env t3 = St.mk ((bT
   have hg : (cT5 env t3).s.length + (decode env.w).kb ≤ (bT27 env t3).s.length := by
     have := ((pre11 hW t3 h hL hN8).2.1.trans p11).length_le; rw [cT6_len hW] at this; exact this
   have hγ := (reads11 hW t3 h hL hN8 _ p11).1
-  have l27 := len27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l27 := len27 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   unfold bT28
   rw [len_def, len_def, len_def, len_def]
   exact omegaMask_eq hW (bT27 env t3) (hR.mono hp) ⟨hg, hγ⟩ ⟨by omega, hv⟩ l27 (sb0 env t3)
-    (fun t _ => leafPt_eq hW t3 h hL t) mbit
+    (fun t _ => leafPt_eq hW t3 h t) mbit
 
 /-- **The mask check**: `t29` keeps `t28`'s list and challenges and conjoins `maskFinal`'s
 equation: the mask gather's last claim is `Ω_M~(ρ_m)` times the sent mask value. -/
@@ -379,18 +379,18 @@ theorem bT29_eq (mbit : Nat → Bool) : ∃ L : List F, bT29 env t3 = St.mk ((bT
       = mul (mle (((decode env.w).maskRuns env.basis).omega ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt)
         (etv env t3) (thv env t3)) (rmv env t3)) (mvv env t3))) ∧ L.length ≤ 2 ^ 38 := by
   have hmm := mm_le hW
-  obtain ⟨L, hL', hl⟩ := bT28_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm mbit
-  have l27 := len27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l25 := bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have e27 := bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have e26 := bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨L, hL', hl⟩ := bT28_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm mbit
+  have l27 := len27 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l25 := bT25_len hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have hr := rmv_length (env := env) t3 hNm
+  have e27 := bT27_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have e26 := bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   have l26 : (bT26 env t3).s.length = (bT25 env t3).s.length + (decode env.w).mm := by rw [e26]; simp [hr]
   have l27' : (bT27 env t3).s.length = (bT26 env t3).s.length + 1 := by rw [e27]; simp
   have g1 : (bT28 env t3).s.getD ((bT25 env t3).s.length - 1) zero = scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
     rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e27, getD_left _ _ _ (by omega), e26,
       getD_left _ _ _ (by omega), show (bT25 env t3).s.length - 1 = (bT24 env t3).s.length + 4 * (decode env.w).mm by omega,
-      bT25_claim hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+      bT25_claim hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm]
   have g2 : (bT28 env t3).s.getD (bT26 env t3).s.length zero = mvv env t3 := by
     rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e27, getD_concat _ _ _ rfl]
   have g3 : (IntMulC.top (H := Model env) (bT28 env t3) : F) = mle (((decode env.w).maskRuns env.basis).omega

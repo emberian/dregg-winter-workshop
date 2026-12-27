@@ -115,7 +115,7 @@ theorem foldFiberGo_succ (tws : Subspaces) (fc : Array (E × E)) (q k step n loc
 theorem foldGo_step (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre X : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 q k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16) (hq : q * 2 ^ k < 2 ^ 64)
-    (hstep : step + k + 1 < 2 ^ 20) (hc0 : c0 + 3 + 2 * (step + k) < 2 ^ 40)
+    (hstep : step + k + 1 < 2 ^ 20)
     (n loc src : Nat) (cur : Array E) (t : Tok) (hkl : loc + n + 1 = k) (hws : t.ws = pre ++ rowWords d L ++ X)
     (hsz : cur.size = 2 ^ (n + 1)) (hcur : ∀ i < cur.size, t.s.getD (src + i) zero = cur.getD i zero)
     (hsrc : src + cur.size ≤ t.s.length) (hroom : t.s.length + 2 ^ (n + 2) < 2 ^ 40)
@@ -165,7 +165,7 @@ the word list: `foldGo` pushes fewer than `2^(n + 1)` entries, then `foldFiberGo
 theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre X : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 q k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16) (hq : q * 2 ^ k < 2 ^ 64)
-    (hstep : step + k + 1 < 2 ^ 20) (hc0 : c0 + 3 + 2 * (step + k) < 2 ^ 40) :
+    (hstep : step + k + 1 < 2 ^ 20) :
     ∀ (n loc src : Nat) (cur : Array E) (t : Tok), loc + n + 1 = k → t.ws = pre ++ rowWords d L ++ X →
       cur.size = 2 ^ (n + 1) → (∀ i < cur.size, t.s.getD (src + i) zero = cur.getD i zero) →
       src + cur.size ≤ t.s.length → t.s.length + 2 ^ (n + 2) < 2 ^ 40 →
@@ -181,14 +181,14 @@ theorem foldGo_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_6
   induction n with
   | zero =>
     intro loc src cur t hkl hws hsz hcur hsrc hroom hfc
-    rw [foldGo_step words pf claims d hd L hL hLn pre X hb c0 q k step fc hk hq hstep hc0 0 loc src cur t hkl hws hsz
+    rw [foldGo_step words pf claims d hd L hL hLn pre X hb c0 q k step fc hk hq hstep 0 loc src cur t hkl hws hsz
       hcur hsrc hroom (hfc (step + loc) (by omega) (by omega)), foldGo]
     simp only [not_lt_zero', ↓reduceDIte]
     rw [foldFiberGo_succ, foldFiberGo]
     exact ⟨[], by simp, by simp⟩
   | succ n ih =>
     intro loc src cur t hkl hws hsz hcur hsrc hroom hfc
-    rw [foldGo_step words pf claims d hd L hL hLn pre X hb c0 q k step fc hk hq hstep hc0 (n + 1) loc src cur t hkl hws hsz
+    rw [foldGo_step words pf claims d hd L hL hLn pre X hb c0 q k step fc hk hq hstep (n + 1) loc src cur t hkl hws hsz
       hcur hsrc (by have : 2 ^ (n + 1 + 1) ≤ 2 ^ (n + 1 + 2) := Nat.pow_le_pow_right (by decide) (by omega); omega)
       (hfc (step + loc) (by omega) (by omega)), foldFiberGo_succ]
     generalize hN : nextLayer L.toArray fc q k step loc cur = N
@@ -231,7 +231,7 @@ pushes fewer than `2^k` entries, then `foldFiber L.toArray fc q k step fiber`. -
 theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List GF2_64))
     (hL : ∀ p ∈ L, p.2.length ≤ d) (hLn : L.length < 2 ^ 20) (pre X : List UInt64) (hb : pre.length < 2 ^ 40)
     (c0 q k step : Nat) (fc : Array (E × E)) (hk : k ≤ 16) (hq : q * 2 ^ k < 2 ^ 64)
-    (hstep : step + k + 1 < 2 ^ 20) (hc0 : c0 + 3 + 2 * (step + k) < 2 ^ 40) (src : Nat) (fiber : List E) (t : Tok)
+    (hstep : step + k + 1 < 2 ^ 20) (src : Nat) (fiber : List E) (t : Tok)
     (hws : t.ws = pre ++ rowWords d L ++ X) (hlen : fiber.length = 2 ^ k)
     (hcur : ∀ i < 2 ^ k, t.s.getD (src + i) zero = fiber.getD i zero) (hsrc : src + 2 ^ k ≤ t.s.length)
     (hroom : t.s.length + 2 ^ (k + 1) < 2 ^ 40)
@@ -244,8 +244,8 @@ theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List G
       { t with s := t.s ++ mid ++ [foldFiber L.toArray fc q k step fiber] } := by
   unfold foldFiberC foldFiber
   rw [BinPcsCClimb.beq0_ofNat (by omega)]
-  match k, hk, hq, hstep, hc0, hlen, hcur, hsrc, hroom, hfc with
-  | 0, _, _, _, _, hlen, hcur, hsrc, _, _ =>
+  match k, hk, hq, hstep, hlen, hcur, hsrc, hroom, hfc with
+  | 0, _, _, _, hlen, hcur, hsrc, _, _ =>
     simp only [beq_self_eq_true, ↓reduceIte, foldFiberGo]
     refine ⟨[], by simp, ?_⟩
     rw [m_push, m_get, toNat_small (by omega)]
@@ -253,9 +253,9 @@ theorem foldFiberC_model (d : Nat) (hd : d < 2 ^ 20) (L : List (GF2_64 × List G
     rw [Nat.add_zero] at h0
     rw [h0]
     simp [Array.getD_eq_getD_getElem?]
-  | n + 1, hk, hq, hstep, hc0, hlen, hcur, hsrc, hroom, hfc =>
+  | n + 1, hk, hq, hstep, hlen, hcur, hsrc, hroom, hfc =>
     simp only [Nat.add_one_ne_zero, beq_iff_eq, ↓reduceIte]
-    have hg := foldGo_model words pf claims d hd L hL hLn pre X hb c0 q (n + 1) step fc hk hq hstep hc0 n 0 src
+    have hg := foldGo_model words pf claims d hd L hL hLn pre X hb c0 q (n + 1) step fc hk hq hstep n 0 src
       fiber.toArray t (by omega) hws (by simp [hlen])
       (fun i hi => by
         rw [hcur i (by simpa [hlen] using hi)]

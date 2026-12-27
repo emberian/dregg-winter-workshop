@@ -1771,7 +1771,7 @@ theorem wordsVal_hsum (w : Nat → BitVec 64) : ∀ ws : List Nat,
 bits in the last word, `0` past it. -/
 def mw (v bits i : Nat) : Nat := if 64 * i + 64 ≤ bits then v else if 64 * i < bits then v % 2 ^ (bits - 64 * i) else 0
 
-theorem mod_split (S P f Q : Nat) (hP : 0 < P) (hQ : 0 < Q) (hS : S < P) :
+theorem mod_split (S P f Q : Nat) (hQ : 0 < Q) (hS : S < P) :
     (S + P * f) % (P * Q) = S + P * (f % Q) := by
   have hf := Nat.mod_add_div f Q
   have e : S + P * f = (S + P * (f % Q)) + (P * Q) * (f / Q) := by
@@ -1795,7 +1795,6 @@ theorem mask_sum (f : Nat → Nat) (hf : ∀ i, f i < 2 ^ 64) (bits : Nat) :
     simp only [hsum]
     rw [ih]
     have hS := hsum_lt f hf n
-    have hP : 0 < 2 ^ (64 * n) := Nat.two_pow_pos _
     unfold mw
     by_cases h1 : 64 * n + 64 ≤ bits
     · rw [ite_t h1]
@@ -1809,7 +1808,7 @@ theorem mask_sum (f : Nat → Nat) (hf : ∀ i, f i < 2 ^ 64) (bits : Nat) :
       · rw [ite_t h2]
         have e : 2 ^ bits = 2 ^ (64 * n) * 2 ^ (bits - 64 * n) := by rw [← Nat.pow_add]; congr 1; omega
         have hb : 2 ^ (64 * n) ≤ 2 ^ bits := Nat.pow_le_pow_right (by decide) (by omega)
-        rw [Nat.mod_eq_of_lt (by omega : hsum f n < 2 ^ bits), e, mod_split _ _ _ _ hP (Nat.two_pow_pos _) hS]
+        rw [Nat.mod_eq_of_lt (by omega : hsum f n < 2 ^ bits), e, mod_split _ _ _ _ (Nat.two_pow_pos _) hS]
       · rw [ite_f h2, Nat.mul_zero, Nat.add_zero]
         have e : 2 ^ (64 * n) = 2 ^ bits * 2 ^ (64 * n - bits) := by rw [← Nat.pow_add]; congr 1; omega
         rw [e, Nat.mul_assoc, Nat.add_mul_mod_self_left]
@@ -2330,7 +2329,7 @@ theorem pub_map_iff (pubs : List Nat) (pub : List (BitVec 64)) (w : Nat → BitV
     rw [List.getElem_map, h k (by simpa using h2)]
     simp [List.getD_eq_getElem?_getD, h1]
 
-theorem posHdrO (o : UInt64) (hdr e : Nat) (hh : hdr ≤ 40) (he : e < 2 ^ 32) (h : o.toNat + hdr + 4 * e < 2 ^ 64) :
+theorem posHdrO (o : UInt64) (hdr e : Nat) (h : o.toNat + hdr + 4 * e < 2 ^ 64) :
     (o + UInt64.ofNat hdr + 4 * UInt64.ofNat e).toNat = o.toNat + hdr + 4 * e := by
   rw [UInt64.toNat_add, UInt64.toNat_add, UInt64.toNat_mul]; simp <;> omega
 
@@ -2440,16 +2439,16 @@ theorem checkAt_iff (bytes : List UInt8) (o : UInt64) (c : SlabCircuit)
   have hsec := (at_split m h0').2 (o + UInt64.ofNat hdrN) (by rw [UInt64.toNat_add]; simp <;> omega)
   have hpubs := at_pub m hb _ c.pubIoWords hpi hnp _ hsec c.pubIoWords.length 0 (by omega)
   have hands := (at_split m hsec).2 (o + UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length)
-    (by rw [flatMap_u32_len, posHdrO o hdrN _ hhN hnp (by omega)]; simp; omega)
+    (by rw [flatMap_u32_len, posHdrO o hdrN _ (by omega)]; simp; omega)
   have hand := at_and m hb 0 0 0 0 0 m.w (reads0 m) c.andRows haf hna _ _ hands
   have hp2 : (UInt64.ofNat ((o + UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length).toNat
       + (c.andRows.flatMap andRowBytes).length)).toNat
       = o.toNat + hdrN + 4 * c.pubIoWords.length + (c.andRows.flatMap andRowBytes).length := by
     have := at_len m hands
     simp only [List.length_append] at this
-    rw [posHdrO o hdrN _ hhN hnp (by omega)] at this ⊢
+    rw [posHdrO o hdrN _ (by omega)] at this ⊢
     rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
-  have hmuls := (at_split m hands).2 _ (by rw [hp2, posHdrO o hdrN _ hhN hnp (by omega)])
+  have hmuls := (at_split m hands).2 _ (by rw [hp2, posHdrO o hdrN _ (by omega)])
   have hmul := at_mul m hb c.mulRows hmf hnm _ _ hmuls
   generalize hP3 : UInt64.ofNat ((UInt64.ofNat ((o + UInt64.ofNat hdrN + 4 * UInt64.ofNat c.pubIoWords.length).toNat
       + (c.andRows.flatMap andRowBytes).length)).toNat + (c.mulRows.flatMap mulRowBytes).length) = P3 at hmul
@@ -2644,8 +2643,8 @@ theorem check_encode_iff_sat4 (c : SlabCircuit) (sums : List Dsig.Compiler.SlabS
 section keccakProofs
 open Dsig.Compiler.SlabKeccak Dsig.Compiler.SlabCall
 
-theorem ofNat_add_lit (x k : Nat) (h : x + k < 2 ^ 64) : UInt64.ofNat x + UInt64.ofNat k = UInt64.ofNat (x + k) := by
-  apply UInt64.toNat_inj.1; simp <;> omega
+theorem ofNat_add_lit (x k : Nat) : UInt64.ofNat x + UInt64.ofNat k = UInt64.ofNat (x + k) :=
+  (UInt64.ofNat_add x k).symm
 
 theorem lt25 (l : Nat) (h : l < 25) : l = 0 ∨ l = 1 ∨ l = 2 ∨ l = 3 ∨ l = 4 ∨ l = 5 ∨ l = 6 ∨ l = 7 ∨ l = 8 ∨ l = 9 ∨ l = 10 ∨ l = 11 ∨ l = 12 ∨ l = 13 ∨ l = 14 ∨ l = 15 ∨ l = 16 ∨ l = 17 ∨ l = 18 ∨ l = 19 ∨ l = 20 ∨ l = 21 ∨ l = 22 ∨ l = 23 ∨ l = 24 := by omega
 
@@ -2668,13 +2667,12 @@ variable (s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 
 /-- The state as a function of the lane index. -/
 def St : Nat → BitVec 64 := fun j => (lane (UInt64.ofNat j) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24).toBitVec
 
-theorem colP_ok (x : Nat) (hx : x < 5) : (colP (UInt64.ofNat x) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24).toBitVec = colParity (St s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) x := by
+theorem colP_ok (x : Nat) : (colP (UInt64.ofNat x) s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24).toBitVec = colParity (St s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24) x := by
   unfold colP colParity St
   simp only [UInt64.toBitVec_xor]
   simp only [show (5 : UInt64) = UInt64.ofNat 5 from rfl, show (10 : UInt64) = UInt64.ofNat 10 from rfl,
     show (15 : UInt64) = UInt64.ofNat 15 from rfl, show (20 : UInt64) = UInt64.ofNat 20 from rfl,
-    ofNat_add_lit x 5 (by omega), ofNat_add_lit x 10 (by omega), ofNat_add_lit x 15 (by omega),
-    ofNat_add_lit x 20 (by omega)]
+    ofNat_add_lit]
 
 theorem idx_ok (l : Nat) (hl : l < 25) (a : UInt64) (ha : a.toNat < 5) :
     (UInt64.ofNat l % 5 + a) % 5 = UInt64.ofNat ((l % 5 + a.toNat) % 5) := by
@@ -2684,8 +2682,8 @@ theorem thetaL_ok (l : Nat) (hl : l < 25) : (thetaL (UInt64.ofNat l) s0 s1 s2 s3
   unfold thetaL thetaLimb
   rw [idx_ok l hl 4 (by decide), idx_ok l hl 1 (by decide)]
   simp only [UInt64.toBitVec_xor, show UInt64.toNat 4 = 4 from rfl, show UInt64.toNat 1 = 1 from rfl]
-  rw [rotl_ok _ _ (by decide), colP_ok (x := (l % 5 + 4) % 5) (hx := by omega),
-    colP_ok (x := (l % 5 + 1) % 5) (hx := by omega)]
+  rw [rotl_ok _ _ (by decide), colP_ok (x := (l % 5 + 4) % 5),
+    colP_ok (x := (l % 5 + 1) % 5)]
   rfl
 
 theorem piSrcU_ok (i : Nat) (hi : i < 25) : piSrcU (UInt64.ofNat i) = UInt64.ofNat (Dsig.Emit.MlDsa.piSrc i) := by
@@ -3722,8 +3720,7 @@ open Classical in
 /-- **The outputs of an `arx2` instance in place**: every output word is its two registers. -/
 theorem at_arxOuts1 (q f fo r ad : UInt64) (R : List (BitVec 32)) (nR : Nat)
     (hR : RegsOk m 1 q f r ad R nR) (outs : List Nat) (hq20 : u32At (M m) (q + 20) = UInt64.ofNat outs.length)
-    (ho : ∀ x ∈ outs, x < nR ∧ x < 2 ^ 32) (hn : outs.length < 2 ^ 32) (no : Nat)
-    (hno : no < 2 ^ 32) (hno2 : outs.length = 2 * no)
+    (ho : ∀ x ∈ outs, x < nR ∧ x < 2 ^ 32) (no : Nat) (hno2 : outs.length = 2 * no)
     (ow : Nat → BitVec 64) (how : ∀ j, j < no → (portW (M m) fo r (UInt64.ofNat j)).toBitVec = ow j)
     (o : UInt64) (l : List UInt8) (h : At m o (outs.flatMap u32Bytes ++ l)) :
     ∀ e j, j + e = no →
@@ -3842,13 +3839,11 @@ def AdvOk {w : Nat} (p : Prog w) (inp : List (BitVec w)) (a : UInt64) : Prop :=
   ∀ k, k < p.ops.length → Rep (Src.wit (M m) (a + UInt64.ofNat k)) ((evalOps inp p.ops).getD (p.inputs + k) 0)
 
 omit hb in
-theorem portW_shift (fo r : UInt64) (ni k : Nat) (hk : 8 * (ni + k) < 2 ^ 64) :
+theorem portW_shift (fo r : UInt64) (ni k : Nat) :
     portW (M m) (fo + 8 * UInt64.ofNat ni) r (UInt64.ofNat k) = portW (M m) fo r (UInt64.ofNat (ni + k)) := by
   unfold portW
   have e : fo + 8 * UInt64.ofNat ni + 8 * UInt64.ofNat k = fo + 8 * UInt64.ofNat (ni + k) := by
-    apply UInt64.toNat_inj.1
-    simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat']
-    simp; omega
+    rw [UInt64.add_assoc, UInt64.ofNat_add, UInt64.mul_add]
   rw [e]
 
 open Classical in
@@ -3922,7 +3917,7 @@ theorem at_arxInst0 {w : Nat} (p : Prog w) (hp : ProgFits p) (q : UInt64) (lq : 
       (p.inputs + p.ops.length) hR hq8 p.outputs (fun x hx => ⟨hout x hx, by have := hout x hx; omega⟩) hn2
       (fun k => m.w (portWord r (fam.outs.getD k (0, 0))))
       (fun j hj => by
-        rw [portW_shift m (f + 4) (UInt64.ofNat r) p.inputs j (by rw [hfi, hfo] at hfl; omega)]
+        rw [portW_shift m (f + 4) (UInt64.ofNat r) p.inputs j]
         have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 (p.inputs + j) (by simp; omega) r hr
         rw [List.getElem_append_right (by omega)] at hpw
         rw [hpw]; congr 2; simp [List.getD_eq_getElem?_getD, hfi, show j < fam.outs.length by omega])
@@ -4082,11 +4077,11 @@ theorem at_arxInst1 (p : Prog 32) (hp : ProgFits p) (q : UInt64) (lq : List UInt
         rwa [show p.inputs + (i - p.inputs) = i by omega] at this
     have houts := (at_split m hops).2 _ hX
     have hres := at_arxOuts1 m hb q (f + 4) (f + 4 + 8 * UInt64.ofNat fam.ins.length) (UInt64.ofNat r) a R
-      (p.inputs + p.ops.length) hR p.outputs hq20 (fun x hx => ⟨hout x hx, by have := hout x hx; omega⟩) hn2
-      fam.outs.length (by omega) hfo
+      (p.inputs + p.ops.length) hR p.outputs hq20 (fun x hx => ⟨hout x hx, by have := hout x hx; omega⟩)
+      fam.outs.length hfo
       (fun k => m.w (portWord r (fam.outs.getD k (0, 0))))
       (fun j hj => by
-        rw [portW_shift m (f + 4) (UInt64.ofNat r) fam.ins.length j (by omega)]
+        rw [portW_shift m (f + 4) (UInt64.ofNat r) fam.ins.length j]
         have hpw := at_pair m hb (fam.ins ++ fam.outs) hpf (f + 4) lf hf4 (fam.ins.length + j) (by simp; omega) r hr
         rw [List.getElem_append_right (by omega)] at hpw
         rw [hpw]; congr 2; simp [List.getD_eq_getElem?_getD, show j < fam.outs.length by omega])
@@ -4306,7 +4301,7 @@ theorem pos_fam (f0 : UInt64) (ni no : Nat) (h : f0.toNat + (4 + 8 * (ni + no)) 
 open Classical in
 /-- **The families of an add-rotate-xor block in place**, each instance as its instance check
 decides it, the advice cursor advancing `nops` words an instance. -/
-theorem at_arxFams (pk q : UInt64) (k : CallKind) (ni no : Nat) (hni : ni < 2 ^ 32) (hno : no < 2 ^ 32)
+theorem at_arxFams (pk q : UInt64) (k : CallKind) (ni no : Nat)
     (hq16 : u32At (M m) (q + 16) = UInt64.ofNat k.nops)
     (hinst : ∀ (f : Family) (f0 : UInt64) (lf : List UInt8), FamFit f ni no → At m f0 (famBytes f ++ lf) →
       ∀ r, r < f.count → ∀ a : Nat, a + k.nops < 2 ^ 64 →
@@ -4572,7 +4567,7 @@ theorem callsGo_step (k : CallKind) (b : CallBlock) (hk : k.Fits b) (n : Nat) (h
       show (UInt64.ofNat 3 == 4) = false from rfl, show ((97 : UInt8).toUInt64 == 97) = true from rfl,
       show ((114 : UInt8).toUInt64 == 114) = true from rfl, show ((120 : UInt8).toUInt64 == 120) = true from rfl,
       Bool.false_and, Bool.true_and, Bool.and_true, Bool.or_false, Bool.false_eq_true, ite_false, ite_true, hwb]
-    have hF := at_arxFams m hb 0 (p + 7 + 4) (.arx w pr) pr.inputs pr.outputs.length (by omega) (by omega) hq16
+    have hF := at_arxFams m hb 0 (p + 7 + 4) (.arx w pr) pr.inputs pr.outputs.length hq16
       (fun f f0 lf hfit hf r hr a ha => by
         obtain ⟨hc, hi, ho, hpp⟩ := hfit
         exact (at_arxInst0 m hb pr hpf (p + 7 + 4) _ hparams f hi ho hpp f0 lf hf r (by omega) (UInt64.ofNat a)).trans
@@ -4617,7 +4612,7 @@ theorem callsGo_step (k : CallKind) (b : CallBlock) (hk : k.Fits b) (n : Nat) (h
       show (UInt64.ofNat 32 == 32) = true from rfl,
       Bool.false_and, Bool.true_and, Bool.and_true, Bool.or_false, Bool.false_or, Bool.true_or, Bool.false_eq_true,
       ite_false, ite_true]
-    have hF := at_arxFams m hb 1 (p + 8 + 4) (.arx2 pr) (pr.inputs / 2) (pr.outputs.length / 2) (by omega) (by omega) hq16
+    have hF := at_arxFams m hb 1 (p + 8 + 4) (.arx2 pr) (pr.inputs / 2) (pr.outputs.length / 2) hq16
       (fun f f0 lf hfit hf r hr a ha => by
         obtain ⟨hc, hi, ho, hpp⟩ := hfit
         rw [← hi, ← ho]

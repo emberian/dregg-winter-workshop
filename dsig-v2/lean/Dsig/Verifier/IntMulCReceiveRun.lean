@@ -111,7 +111,7 @@ theorem cT5_ok' (t3 : Tok env) : (cT5 env t3).ok = t3.ok := by
   intro a g; rfl
 
 /-- The column phase holds only if `t3` does, on any challenges. -/
-theorem colFn_mono' (hW : WordsOk env.w) (t3 : Tok env) : (colFn env t3).ok = true → t3.ok = true := by
+theorem colFn_mono' (t3 : Tok env) : (colFn env t3).ok = true → t3.ok = true := by
   intro hc
   unfold colFn at hc
   dsimp only at hc
@@ -125,7 +125,7 @@ theorem colFn_mono' (hW : WordsOk env.w) (t3 : Tok env) : (colFn env t3).ok = tr
   unfold cT10 at h12
   rw [pointOf_ok] at h12
   unfold cT9 at h12
-  rw [cubicRounds_ok, cT8_ok', cT7_ok, cT6_ok hW, cT5_ok'] at h12
+  rw [cubicRounds_ok, cT8_ok', cT7_ok, cT6_ok, cT5_ok'] at h12
   exact h12
 
 theorem layer_mono (t : Tok env) (second : Bool) (n nt D l : UInt64) :
@@ -258,7 +258,7 @@ theorem chain_runs :
     (phase1_runs hW seg env.g (t0 env) (2 ^ 30) hc1 (cap0_bound hW))
     (fun bt hbt => RunsAt.weaken (col_runs hW seg env.g env.basis mbit (phase1Fn (t0 env)) bt (2 ^ 30) hc1 hbt)
       (fun co _ hco => ⟨bt, hbt, hco⟩))
-    (colFn_mono' hW (phase1Fn (t0 env))))
+    (colFn_mono' (env := env) (phase1Fn (t0 env))))
     (fun co hco => by
       obtain ⟨bt, hbt, hco⟩ := hco
       subst hco
@@ -280,16 +280,14 @@ theorem chain_runs :
       subst ho
       have hL3 : (phase1Fn (t0 env)).s.length < 2 ^ 30 := by
         have := hbt.2.1; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero] at this; exact this
-      have hLb : (b2Fn env (phase1Fn (t0 env))).s.length < 2 ^ 39 := by
-        have := hbt1.2.1; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero] at this; exact this
       refine ⟨id, fun hN0 => ?_⟩
       have hNm : (b2Fn env (phase1Fn (t0 env))).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length := by
         have h0 := hN0
         simp only [Red.step, Nat.add_zero] at h0
         omega
       have hN3 := b2_d_ge hW (phase1Fn (t0 env)) hbt.1 (by omega)
-      exact (RunsAt.weaken (final_runs hW seg mbit (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39) hc2 bt bt1
-        (encBT_mono hc0 hbt) hbt1 hLb hNm _) (e' := encFin env) (fun f _ hf => ⟨bt, bt1, hf, hbt, hbt1, hd⟩)).run hN0)
+      exact (RunsAt.weaken (final_runs hW seg mbit (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39) bt bt1
+        (encBT_mono hc0 hbt) hbt1 hNm _) (e' := encFin env) (fun f _ hf => ⟨bt, bt1, hf, hbt, hbt1, hd⟩)).run hN0)
     id
 
 end Chain
@@ -337,12 +335,11 @@ theorem receive_chain (hP : IntMulC.planOk (Model env) = true) (seg : Nat → Bi
   have hNm : (b2Fn env (phase1Fn (t0 env))).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length := by omega
   have hN3 := b2_d_ge hW (phase1Fn (t0 env)) hbt.1 (by omega)
   have hc0 : (2 : Nat) ^ 30 ≤ 2 ^ 39 := Nat.pow_le_pow_right (by omega) (by omega)
-  rw [resFn_eq hW (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39) (Nat.pow_le_pow_right (by omega) (by omega))
+  rw [resFn_eq hW (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39)
     bt bt1 (encBT_mono hc0 hbt) hbt1 hLb hNm]
-  have hth := thv_length hW (phase1Fn (t0 env)) (by omega) (by omega)
-  have hrw := rwv_length hW (phase1Fn (t0 env)) (by omega) (by omega)
-  have hrm := rmv_length hW (phase1Fn (t0 env)) hbt.1 (by omega) (by omega) (2 ^ 39)
-    (Nat.pow_le_pow_right (by omega) (by omega)) bt bt1 (encBT_mono hc0 hbt) hbt1 hLb hNm
+  have hth := thv_length (env := env) (phase1Fn (t0 env)) (by omega)
+  have hrw := rwv_length (env := env) (phase1Fn (t0 env)) (by omega)
+  have hrm := rmv_length (env := env) (phase1Fn (t0 env)) hNm
   refine ⟨by rw [hd, hch]; omega, ?_, ?_, (bT29 env (phase1Fn (t0 env))).s, rfl⟩
   · show (thv env _ ++ rwv env _).length = _; simp [hth, hrw]
   · show (thv env _ ++ rmv env _).length = _; simp [hth, hrm]

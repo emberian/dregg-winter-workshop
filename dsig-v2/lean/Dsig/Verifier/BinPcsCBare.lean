@@ -254,7 +254,7 @@ theorem wcTail_read (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) :
     (List.range' (wcBase WB + 1).toNat (6 * wcTerms WB + 5).toNat).map
         ((descriptorWords ms r ++ 1 :: wcWords wc).getD · 0) = (wcWords wc).tail := by
   have hb := BinPcsCWords.wcBase_model (Xw := 1 :: wcWords wc) ms r pf claims hr
-  have ht := BinPcsCWcLoops.wcTerms_model ms r pf claims wc 1 hr hn
+  have ht := BinPcsCWcLoops.wcTerms_model ms r pf claims wc 1 hr
   have hnst := hr.nst
   have hb1 : (wcBase WB + 1).toNat = 11 + r.folds.length + 1 := by
     rw [UInt64.toNat_add, hb]; simp only [UInt64.reduceToNat]; omega
@@ -281,7 +281,7 @@ theorem wcStep_words (hr : RowOk r) (hn : wc.terms.length < 2 ^ 24) (t : Tok) :
     (if wcPresent WB then absorbStmt (H := WB) (wcBase WB + 1) (6 * wcTerms WB + 5)
         (Ops.absorbWord (H := WB) t (wcTerms WB)) else t) = { t with tr := t.tr.absorbWords (wcBindWords wc) } := by
   rw [ite_eq_left (wcPresent_words ms r pf claims wc 1 hr hn)]
-  have ht := BinPcsCWcLoops.wcTerms_model ms r pf claims wc 1 hr hn
+  have ht := BinPcsCWcLoops.wcTerms_model ms r pf claims wc 1 hr
   have hb := BinPcsCWords.wcBase_model (Xw := 1 :: wcWords wc) ms r pf claims hr
   have hnst := hr.nst
   have hb1 : (wcBase WB + 1).toNat = 11 + r.folds.length + 1 := by

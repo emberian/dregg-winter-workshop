@@ -164,19 +164,20 @@ variable (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → Bool) (t
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
   (hLb : (b2Fn env t3).s.length < 2 ^ 39)
   (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNm
 
+include hW hLb in
 /-- `η`: one challenge, and its powers. -/
 theorem pow_runs (cs : LeafC F → List F) (ok : LeafC F → Bool) :
     RunsAt (powRed (2 * (decode env.w).K + 2 * (decode env.w).G + 1) cs ok) (b2Fn env t3) (bt1, colOutAt env t3 bt)
       (bT16 env t3) (fun _ c => c = ((bt1, colOutAt env t3 bt), etv env t3)) where
   mono hok := by rwa [bT16_eq hW t3 (by omega)] at hok
-  run _ := by
-    refine ⟨by rw [bT16_eq hW t3 (by omega)]; simp [powRed], fun b hb => ⟨bT16_d hW t3 (by omega) (by omega), ?_⟩⟩
+  run hdraw := by
+    refine ⟨by rw [bT16_eq hW t3 (by omega)]; simp [powRed], fun b hb => ⟨bT16_d hW t3 (by omega), ?_⟩⟩
     simp only [powRed, Option.some.injEq] at hb
-    rw [← hb, headD_take1 _ _ (by omega)]
+    rw [← hb, headD_take1 _ _ hdraw]
     rfl
 
+include hW h hL hN hcap hbt hbt1 in
 /-- The batched target, a step without messages. -/
 theorem target_runs (inA : LeafC F × F → Bool) :
     RunsAt (Red.step 0 (fun c (_ : List F) => some (c, Batch.target (decode env.w).batch c.1 c.2)) inA)
@@ -189,18 +190,19 @@ theorem target_runs (inA : LeafC F × F → Bool) :
     rw [← hb, tgt_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1]
     rfl
 
+include hW hLb hNm in
 /-- The bit sum-check: `θ` and its last claim. -/
 theorem bitSc_runs (ts : LeafC F × F → List (Term F)) (ok : LeafC F × F → Bool) :
     RunsAt (scRedC 16 6 2 ts ok) (bT16 env t3) (((bt1, colOutAt env t3 bt), etv env t3), (tgtC env t3 : F))
       (bT18 env t3) (fun _ o => o = (((bt1, colOutAt env t3 bt), etv env t3), thv env t3,
         scRunC (bitQ env t3) 2 [] (tgtC env t3) (thv env t3))) where
   mono hok := by
-    rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega) (by omega)] at hok
+    rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega)] at hok
     rw [bT16_eq hW t3 (by omega)]; exact hok
   run _ := by
-    have hd16 := bT16_d hW t3 (by omega) (by omega)
+    have hd16 := bT16_d hW t3 (by omega)
     refine ⟨?_, fun b hb => ⟨?_, ?_⟩⟩
-    · rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega) (by omega)]
+    · rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega)]
       simp only [scRedC, Option.isSome_some, Bool.and_true]
       rw [bT16_eq hW t3 (by omega)]
     · rw [bT18_eq hW t3 (by omega) (by omega), bT17_d hW t3 (by omega) (by omega), hd16]
@@ -209,6 +211,7 @@ theorem bitSc_runs (ts : LeafC F × F → List (Term F)) (ok : LeafC F × F → 
       rw [← hb, hd16]
       rfl
 
+include hW hLb hNm in
 /-- The split: the sent mask part (message `19`). -/
 theorem split_runs (inA : (LeafC F × F) × List F × F → Bool) :
     RunsAt (Red.step 19 splitStep inA) (bT18 env t3)
@@ -216,18 +219,19 @@ theorem split_runs (inA : (LeafC F × F) × List F × F → Bool) :
       (bT19 env t3) (fun _ o => o = (((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), fsv env t3)) where
   mono hok := by
     rw [bT19_eq hW t3 (by omega) (by omega)] at hok
-    rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega) (by omega)]; exact hok
+    rw [bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega)]; exact hok
   run _ := by
     have hd18 : (bT18 env t3).d = (b2Fn env t3).d + 7 := by
       rw [bT18_eq hW t3 (by omega) (by omega), bT17_d hW t3 (by omega) (by omega)]
     refine ⟨?_, fun b hb => ⟨?_, ?_⟩⟩
-    · rw [bT19_eq hW t3 (by omega) (by omega), bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega) (by omega)]
+    · rw [bT19_eq hW t3 (by omega) (by omega), bT18_eq hW t3 (by omega) (by omega), bT17_ok hW t3 (by omega)]
       simp [Red.step, splitStep]
     · rw [bT19_eq hW t3 (by omega) (by omega), hd18]; rfl
     · simp only [Red.step, splitStep, stratAt, List.append_nil, Option.some.injEq, hd18] at hb
       rw [← hb]
       rfl
 
+include hW hLb hNm in
 /-- The segment's gather: `ρ_w` and its last claim. -/
 theorem segSc_runs (ts : ((LeafC F × F) × List F) × F → List (Term F)) (ok : ((LeafC F × F) × List F) × F → Bool) :
     RunsAt (scRedC 17 (decode env.w).m 2 ts ok) (bT19 env t3)
@@ -248,6 +252,7 @@ theorem segSc_runs (ts : ((LeafC F × F) × List F) × F → List (Term F)) (ok 
       rw [← hb, hd19]
       rfl
 
+include hW h hL hN hbt hbt1 hLb hNm in
 /-- The segment's check on the sent segment value (message `18`). -/
 theorem segCheck_runs (inA : (((LeafC F × F) × List F) × F) × List F × F → Bool) :
     RunsAt (Red.step 18 (segFinal ((decode env.w).words seg) ((decode env.w).segRuns env.g)) inA) (bT21 env t3)
@@ -256,7 +261,7 @@ theorem segCheck_runs (inA : (((LeafC F × F) × List F) × F) × List F × F �
       (bT24 env t3) (fun _ o => o = (((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), rwv env t3,
         svv env t3)) where
   mono hok := by
-    obtain ⟨L, hL', _⟩ := bT24_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega) seg
+    obtain ⟨L, hL', _⟩ := bT24_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb (by omega) seg
     rw [hL', Bool.and_eq_true] at hok
     rw [bT21_eq hW t3 (by omega) (by omega), bT20_ok hW t3 (by omega) (by omega)]; exact hok.1
   run _ := by
@@ -264,7 +269,7 @@ theorem segCheck_runs (inA : (((LeafC F × F) × List F) × F) × List F × F �
       rw [bT21_eq hW t3 (by omega) (by omega), bT20_d hW t3 (by omega) (by omega)]
     have hok21 : (bT21 env t3).ok = (b2Fn env t3).ok := by
       rw [bT21_eq hW t3 (by omega) (by omega), bT20_ok hW t3 (by omega) (by omega)]
-    obtain ⟨L, hL', _⟩ := bT24_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega) seg
+    obtain ⟨L, hL', _⟩ := bT24_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb (by omega) seg
     have hrun : (Red.step 18 (segFinal ((decode env.w).words seg) ((decode env.w).segRuns env.g)) inA).run
         (stratAt env (bT21 env t3).d) (((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), rwv env t3,
           scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3))
@@ -275,7 +280,7 @@ theorem segCheck_runs (inA : (((LeafC F × F) × List F) × F) × List F × F �
           then some (((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), rwv env t3, svv env t3)
           else none := by
       simp only [Red.step, segFinal, stratAt, List.append_nil, hd21]
-      rw [rwv_length hW t3 (by omega) (by omega)]
+      rw [rwv_length (env := env) t3 (by omega)]
       rw [show ((decode env.w).words seg).m = (decode env.w).m from rfl]; simp only [eq_self, true_and]
       rfl
     rw [hrun, hL', hok21]
@@ -297,6 +302,8 @@ theorem segOut_runs (inA : (((LeafC F × F) × List F) × F) × List F × F → 
   mono hok := hok
   run _ := ⟨by simp [Red.step], fun b hb => ⟨rfl, by simp only [Red.step, Option.some.injEq] at hb; rw [← hb]⟩⟩
 
+include hW h hL hN hbt hbt1 hLb hNm
+
 /-- The mask's gather: `ρ_m` and its last claim. -/
 theorem maskSc_runs (o6 : (((LeafC F × F) × List F) × F) × List F × F)
     (ts : ((((LeafC F × F) × List F) × F) × List F × F) → List (Term F))
@@ -304,13 +311,13 @@ theorem maskSc_runs (o6 : (((LeafC F × F) × List F) × F) × List F × F)
     RunsAt (scRedC 20 (decode env.w).mm 2 ts ok) (bT24 env t3) (o6, fmv env t3) (bT26 env t3)
       (fun _ o => o = (o6, rmv env t3, scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3))) where
   mono hok := by
-    rwa [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm] at hok
+    rwa [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_ok] at hok
   run _ := by
-    obtain ⟨_, _, _, hd24⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+    obtain ⟨_, _, _, hd24⟩ := bT24_shape hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
     refine ⟨?_, fun b hb => ⟨?_, ?_⟩⟩
-    · rw [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+    · rw [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_ok]
       simp [scRedC]
-    · rw [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, hd24]
+    · rw [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, hd24]
       simp only [scRedC]
     · simp only [scRedC, Option.some.injEq] at hb
       rw [← hb, hd24]
@@ -324,17 +331,17 @@ theorem maskCheck_runs (o6 : (((LeafC F × F) × List F) × F) × List F × F)
       (bT26 env t3) (o6, rmv env t3, scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3))
       (bT29 env t3) (fun _ o => o = bitOutAt env t3 bt bt1) where
   mono hok := by
-    obtain ⟨L, hL', _⟩ := bT29_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm mbit
+    obtain ⟨L, hL', _⟩ := bT29_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm mbit
     rw [hL', Bool.and_eq_true] at hok
-    rw [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+    rw [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_ok]
     exact hok.1
   run _ := by
     subst ho6
     have hd26 : (bT26 env t3).d = (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm := by
-      rw [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+      rw [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_d hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm]
     have hok26 : (bT26 env t3).ok = (bT24 env t3).ok := by
-      rw [bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT25_ok hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
-    obtain ⟨L, hL', _⟩ := bT29_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm mbit
+      rw [bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm, bT25_ok]
+    obtain ⟨L, hL', _⟩ := bT29_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm mbit
     have hrun : (Red.step 21 (maskFinal ((decode env.w).maskWords mbit) ((decode env.w).maskRuns env.basis)) inA).run
         (stratAt env (bT26 env t3).d) ((((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), rwv env t3,
           svv env t3), rmv env t3, scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3))
@@ -344,7 +351,7 @@ theorem maskCheck_runs (o6 : (((LeafC F × F) × List F) × F) × List F × F)
             ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3)) (rmv env t3)) (mvv env t3)
           then some (bitOutAt env t3 bt bt1) else none := by
       simp only [Red.step, maskFinal, stratAt, List.append_nil, hd26]
-      rw [rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm,
+      rw [rmv_length (env := env) t3 hNm,
         show ((decode env.w).maskWords mbit).m = (decode env.w).mm from rfl]
       simp only [eq_self, true_and]
       rfl
@@ -378,12 +385,11 @@ section FinalLens
 variable (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → Bool) (t3 : Tok env)
   (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
-  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (cap : Nat) (bt bt1 : BT F)
   (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
-  (hLb : (b2Fn env t3).s.length < 2 ^ 39)
   (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNm
+include hW h hL hN hbt hbt1 hNm
 
 /-- **The lengths the last step checks hold** of every run: the batches' points, `γ`, `r2`, the
 run points, `θ`, `ρ_w` and `ρ_m` have the lengths `Plan.lensH` asks for. -/
@@ -398,10 +404,10 @@ theorem lensH_true : (decode env.w).lensH seg env.g env.basis mbit (bitOutAt env
   have hk0 : ∀ t, t < 2 * (decode env.w).G → (bt.2.2 t).1.length = (decode env.w).n + (decode env.w).d0 t := fun t ht => by
     rw [(hl0 t ht (le_maxDepth _ _ _ ht)).2, vec_length]
   have hgam : (gam env t3).length = (decode env.w).kb := vec_length _ _ _
-  have hr2 := r2v_length hW t3 h hL hN8
-  have hth := thv_length hW t3 (by omega) (by omega)
-  have hrw := rwv_length hW t3 (by omega) (by omega)
-  have hrm := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hr2 := r2v_length (env := env) t3 hN8
+  have hth := thv_length (env := env) t3 (by omega)
+  have hrw := rwv_length (env := env) t3 (by omega)
+  have hrm := rmv_length (env := env) t3 hNm
   have hY : (decode env.w).okY (bt1, colOutAt env t3 bt) = true := by
     simp only [Plan.okY, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
     refine ⟨⟨⟨hp1, fun k hk => hk1 k hk⟩, ⟨hp0, fun g hg => ⟨?_, ?_⟩⟩⟩, ⟨hgam, hr2⟩⟩
@@ -488,13 +494,14 @@ section Res
 variable (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → Bool) (t3 : Tok env)
   (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
   (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
-  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (cap : Nat) (bt bt1 : BT F)
   (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
   (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
   (hLb : (b2Fn env t3).s.length < 2 ^ 39)
   (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
-include hW h hL hN hcap hbt hbt1 hLb hNm
+include hW h hL hN hbt hbt1 hLb hNm
 
+omit hLb in
 /-- The last step hands over the evaluation claims: `Plan.finalCheck` accepts the bit phase's
 output (`lensH_true`) and leaves `finalAt t3`. -/
 theorem final_runs (inA : BitC F → Bool) :
@@ -502,7 +509,7 @@ theorem final_runs (inA : BitC F → Bool) :
       (bT29 env t3) (fun _ f => f = finalAt env t3) where
   mono hok := hok
   run _ := by
-    have hl := lensH_true hW seg mbit t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+    have hl := lensH_true hW seg mbit t3 h hL hN cap bt bt1 hbt hbt1 hNm
     refine ⟨by simp [Red.step, Plan.finalCheck, hl], fun b hb => ⟨rfl, ?_⟩⟩
     simp only [Red.step, Plan.finalCheck, hl, ite_true, Option.some.injEq] at hb
     rw [← hb]
@@ -515,12 +522,12 @@ theorem resFn_eq : resFn env t3 = St.mk ((bT29 env t3).s ++ [svv env t3, mvv env
   have hm := m_le hW; have hmm := mm_le hW
   have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
   have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
-  have hth := thv_length hW t3 hL40 (by omega)
-  have hrw := rwv_length hW t3 hL40 hNb
-  have hrm := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  obtain ⟨L, hL29, _⟩ := bT29_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm (fun _ => false)
-  obtain ⟨L', hs27, hl27, _, _⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have hth := thv_length (env := env) t3 (by omega)
+  have hrw := rwv_length (env := env) t3 hNb
+  have hrm := rmv_length (env := env) t3 hNm
+  obtain ⟨L, hL29, _⟩ := bT29_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm (fun _ => false)
+  obtain ⟨L', hs27, hl27, _, _⟩ := shape27 hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 hLb hNb
   have p27 : (bT27 env t3).s <+: (bT29 env t3).s := by rw [hL29, List.append_assoc]; exact List.prefix_append _ _
   have p22 : (bT22 env t3).s <+: (bT29 env t3).s := by rw [hs27] at p27; exact (List.prefix_append _ _).trans p27
   have e22 := bT22_eq hW t3 hL40 hNb
@@ -528,8 +535,8 @@ theorem resFn_eq : resFn env t3 = St.mk ((bT29 env t3).s ++ [svv env t3, mvv env
   have e18 := bT18_eq hW t3 hL40 (by omega)
   have e20 := bT20_s hW t3 hL40 hNb
   have e19 := bT19_eq hW t3 hL40 (by omega)
-  have e27 := bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
-  have e26 := bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e27 := bT27_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
+  have e26 := bT26_eq hW t3 h hL hN cap bt bt1 hbt hbt1 hLb hNm
   have l29 : (bT29 env t3).s.length ≤ (b2Fn env t3).s.length + 2 ^ 22 + 2 ^ 38 + 2 ^ 8 + 2 ^ 38 + 1 := by
     rw [hL29, hs27]; simp only [List.length_append, List.length_singleton]; omega
   -- where each read sits
@@ -617,31 +624,31 @@ theorem bit_runs (hW : WordsOk env.w) (seg : Nat → BitVec 64) (mbit : Nat → 
       (fun _ o => o = bitOutAt env t3 bt bt1) := by
     unfold Plan.bitPhase bitRed
     exact RunsAt.comp (RunsAt.comp (RunsAt.comp (RunsAt.comp (RunsAt.comp (RunsAt.comp
-      (pow_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ _)
-      (fun b hb => by subst hb; exact target_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _)
+      (pow_runs hW t3 bt bt1 hLb _ _)
+      (fun b hb => by subst hb; exact target_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 _)
       (fun hok => hok))
-      (fun b hb => by subst hb; exact bitSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ _)
-      (fun hok => (bitSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm (fun _ => []) (fun _ => true)).mono hok))
-      (fun b hb => by subst hb; exact split_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _)
-      (fun hok => (split_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm (fun _ => true)).mono hok))
+      (fun b hb => by subst hb; exact bitSc_runs hW t3 bt bt1 hLb hNm _ _)
+      (fun hok => (bitSc_runs hW t3 bt bt1 hLb hNm (fun _ => []) (fun _ => true)).mono hok))
+      (fun b hb => by subst hb; exact split_runs hW t3 bt bt1 hLb hNm _)
+      (fun hok => (split_runs hW t3 bt bt1 hLb hNm (fun _ => true)).mono hok))
       (fun b hb => by
         subst hb
-        exact RunsAt.comp (segSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ _)
-          (fun b' hb' => by subst hb'; exact segCheck_runs hW seg t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _)
-          (fun hok => (segCheck_runs hW seg t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm (fun _ => true)).mono hok))
-      (fun hok => (segSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm (fun _ => []) (fun _ => true)).mono
-        ((segCheck_runs hW seg t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm (fun _ => true)).mono hok)))
-      (fun b hb => by subst hb; exact segOut_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _)
+        exact RunsAt.comp (segSc_runs hW t3 bt bt1 hLb hNm _ _)
+          (fun b' hb' => by subst hb'; exact segCheck_runs hW seg t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm _)
+          (fun hok => (segCheck_runs hW seg t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm (fun _ => true)).mono hok))
+      (fun hok => (segSc_runs hW t3 bt bt1 hLb hNm (fun _ => []) (fun _ => true)).mono
+        ((segCheck_runs hW seg t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm (fun _ => true)).mono hok)))
+      (fun b hb => by subst hb; exact segOut_runs (env := env) t3 bt bt1 _)
       (fun hok => hok))
       (fun b hb => by
         subst hb
-        exact RunsAt.comp (maskSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ _ _)
-          (fun b' hb' => by subst hb'; exact maskCheck_runs hW mbit t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ rfl _)
-          (fun hok => (maskCheck_runs hW mbit t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ rfl (fun _ => true)).mono hok))
-      (fun hok => (maskSc_runs hW t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm
+        exact RunsAt.comp (maskSc_runs hW t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm _ _ _)
+          (fun b' hb' => by subst hb'; exact maskCheck_runs hW mbit t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm _ rfl _)
+          (fun hok => (maskCheck_runs hW mbit t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm _ rfl (fun _ => true)).mono hok))
+      (fun hok => (maskSc_runs hW t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm
         (((((bt1, colOutAt env t3 bt), etv env t3), thv env t3), fmv env t3), rwv env t3, svv env t3)
         (fun _ => []) (fun _ => true)).mono
-        ((maskCheck_runs hW mbit t3 h hL hN3 cap hcap' bt bt1 hbt hbt1 hLb hNm _ rfl (fun _ => true)).mono hok))
+        ((maskCheck_runs hW mbit t3 h hL hN3 cap bt bt1 hbt hbt1 hLb hNm _ rfl (fun _ => true)).mono hok))
   exact R.run (by rw [bitPhase_N]; omega)
 
 end Dsig.Verifier.IntMulCBitPhaseRun
