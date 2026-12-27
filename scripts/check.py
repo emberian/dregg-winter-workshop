@@ -2130,7 +2130,7 @@ def send(req, data):
                 moved.append(to)
                 p.terminate()
                 return
-    if any(can_move(req, h) for h in THERE if h != host):
+    if not req.get("stays") and any(can_move(req, h) for h in THERE if h != host):
         threading.Thread(target=look_elsewhere, daemon=True).start()
     try:
         try:
@@ -2160,12 +2160,12 @@ def send(req, data):
         if p.returncode == 255 and req.get("tries", 0) < 20:    # the connection, not the check
             print("check: the connection dropped; asking again, which takes up the same place or its answer", flush=True)
             time.sleep(20)
-            return send(req | {"tries": req.get("tries", 0) + 1, "host": None}, data)      # the machine may be gone: chosen again
+            return send(req | {"tries": req.get("tries", 0) + 1, "host": "hbox" if req.get("stays") else None}, data)      # the machine may be gone: chosen again
         if host != "hbox" and p.returncode and bare and not lost and tell("hbox", "_head", stdout=subprocess.DEVNULL):
             print("check: that may be that machine's, which may lack a program or a file that hbox has; hbox is away, so ask again when it answers", flush=True)
         elif host != "hbox" and p.returncode and bare and not lost:
             print("check: that may be that machine's, which may lack a program or a file that hbox has: asked there, and its answer is the one that counts", flush=True)
-            return send(req | {"host": "hbox"}, data)
+            return send(req | {"host": "hbox", "stays": True}, data)      # and is not taken away from there again
         return lost or p.returncode
     except (KeyboardInterrupt, BrokenPipeError):
         p.stdin.close()
