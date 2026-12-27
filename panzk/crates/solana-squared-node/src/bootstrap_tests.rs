@@ -61,6 +61,26 @@ fn a_network_costs_what_its_bill_says() {
     let sealed = |b: &Bill| b.purses.iter().flat_map(|p| &p.parts).filter(|p| p.what.contains("sealed")).map(|p| p.lamports).sum::<u64>();
     assert!(sealed(&first) > 0 && sealed(&after) == 0);
     assert!(after.lacks().unwrap() < 1_000_000_000, "{}", after.lacks().unwrap());
+
+    // When it is over, whoever sealed closes all of it, a key whose purse is empty by another's fee, and the rent goes the way of the purses. The next network pays for them again.
+    let empty = l1.balance(&authority.pubkey().to_bytes()).unwrap();
+    l1.send(&[transfer(&authority.pubkey(), &funder.pubkey(), empty - 5_000)], &[&authority], UNITS).unwrap();
+    assert_eq!(l1.balance(&authority.pubkey().to_bytes()).unwrap(), 0);
+    let to = Pubkey::new_from_array([0x5E; 32]);
+    let over = |execute| {
+        let o = crate::sweep::Options { dir: dir.clone(), to, execute, although_the_vault_owes: true, although_nodes_answer: false, rpc_url: None };
+        let mut said = String::new();
+        crate::sweep::sweep(&l1, &o, &[], &mut |line| said += &(line + "\n")).unwrap_or_else(|e| panic!("{e}\n{said}"));
+        said
+    };
+    let looked = over(false);
+    assert!(looked.matches("come back when it is closed").count() == 7 && !looked.contains("closed ") && sealed(&bill()) == 0, "{looked}");
+    let said = over(true);
+    println!("{said}");
+    assert_eq!(said.lines().filter(|s| s.starts_with("closed ")).count(), 7, "three circuits, and the keys and rows of a batch's proof and of a root's: {said}");
+    assert_eq!((l1.circuits_there(&m).unwrap().len(), sealed(&bill())), (0, sealed(&first)));
+    assert!(l1.balance(&to.to_bytes()).unwrap() > sealed(&first), "{said}");
+    assert!(!over(false).contains("come back when it is closed"));
 }
 
 /// A second network of the same programs and sealer finds what the first one's sealer sealed: it is on no bill of its own, nobody can take it away, and who sealed some other bytes at an address where a
