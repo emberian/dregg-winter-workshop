@@ -10,33 +10,33 @@
 
 = Consensus and the agent without a key <ch-poa>
 
-Who may add the next block when nobody is in charge? And who may make the next move of an account that belongs to nobody? The second question leans on the first. An agent without a key needs a coin that nobody chose, and the chain gives it one with every block.
+Who may add the next block when nobody is in charge? And who may make the next move of an account that belongs to nobody? The second question leans on the first. An episode needs a draw that the keeper cannot choose. On a chain of producers each block carries one. A network with one sequencer has no such draw and refuses the cut that begins an episode.
 
 == Drawing the next producer
 
-Producers stake on Solana. In every slot of the ledger each one draws a number in private, from its key and the epoch's seed, and compares it with a threshold made of its stake. At or below, it may make a block. The block carries a proof of the draw. Nobody knows beforehand whom to hold up.
+Where there are many producers they stake on Solana. In every slot of the ledger each one draws a number in private, from its key and the epoch's seed, and compares it with a threshold made of its stake. If the first word is strictly below the threshold, it may make a block. The block carries a proof of the draw. Whoever made the keys and the seed can work out the winners of the first two epochs beforehand.
 
-This is Ouroboros Samasika (`[BMRS20]`), the rule by which, in its paper, somebody who was asleep for a year tells the real chain from a forged one by a short summary. Our nodes seldom come to that part of it. They keep to the last block that the stake certified, and one that was away for longer than 64 final blocks begins again at such a block. The rule for old forks decides only after a quorum was gone for four days or more, at a second a slot. On every other day the node takes the longest chain above the last lock.
+This is Ouroboros Samasika (`[BMRS20]`), the rule by which, in its paper, somebody who was asleep for a year tells the real chain from a forged one by a short summary. Our nodes seldom come to that part of it. They keep to what the stake certified. A node that missed blocks whose proofs are gone can begin again at a certified block (`Chain::anchor`). Producers keep proofs for at least the last 64 blocks. The rule for old forks needs a block beyond the common prefix more than 344,064 slots old, about four days at a second a slot (`long_range_is_old`).
 
-One slot in forty has a winner. That sounds wasteful. Try one in two: then two honest winners often build side by side before they have heard of each other, and side by side is worth nothing against somebody who builds in a line. With honest fraction $alpha$ of the stake, winning rate $f$ and delay $Delta$ in slots, honest slots that stand alone have to outnumber the rest:
+The lottery aims at a winner in one slot in forty. That sounds wasteful. Try one in two: then two honest winners often build side by side before they have heard of each other, and side by side is worth nothing against somebody who builds in a line. With honest fraction $alpha$ of the stake, winning rate $f$ and delay $Delta$ in slots, the paper asks for an honest advantage of
 $ alpha (1 - f)^(Delta + 1) > 1 / 2. $
-At $f = 1\/2$ this fails even with $alpha = 1$ and no delay (`half_never`). At $f = 1\/40$ it holds for three fifths honest up to a delay of 6 slots, and for two thirds up to 10. The ledger is made for 4.
+At $f = 1\/2$ this fails even with $alpha = 1$ and no delay (`half_never`). At $f = 1\/40$ it holds for three fifths honest up to a delay of 6 slots, and for two thirds up to 10. The ledger is made for 4 (`delay_tolerated`, `designDelay`).
 
 === Two forks, two rules
 
 #manual-table(
   (84pt, 1fr, 1fr),
   [], [*Short range*], [*Long range*],
-  [The chains part], [After the lock checkpoint, so both draw the next slots with one seed.], [Earlier. Somebody may have bought the keys of producers who left.],
-  [Take], [The longer.], [The one with more blocks in one window after the fork.],
+  [The chains have], [The same lock checkpoint for the epoch before the reader's. They draw with one seed.], [Different checkpoints. Somebody may have bought the keys of producers who left.],
+  [Take], [The longer, then break ties by draw and hash.], [The one with more blocks in the window the fork records show. On a tie use the short rule.],
   [Because], [Honest producers have more slots than the others.], [Right after the fork the forger had few winners, and no later diligence fills those slots.],
 )
 
-`Theorem2` proves the paper's main theorem for the parameters that run, from counts of won slots. Two places of the paper had to be changed. Its Lemma 3 counts every slot that one honest producer won as a block of the chain, and a block that was left behind in a fork is not one. Isolated slots are counted instead. And comparing the two densities at the *later tip's* slot, as Mina's code does, lets three tips beat each other in a circle. Compared at the reader's own clock, density is a number of one chain (`betterChain_trans_long`).
+`Run.theorem2_ssq_shown` proves the counting part of the paper's theorem for this rule, given the draws, the records of the fork and bounds on the counts of won slots. Lemma 3 of the paper counts every uniquely honest slot as a block of the chain. A block left behind in a fork is no such thing. `Tree.dense` counts isolated slots away from the ends of the window. There is also a rule for summaries alone. Its comparisons of distant chains are transitive at one reader's clock (`betterChain_trans_long`). The node uses the records (`better_with`).
 
 === Final by the clock, final by signature
 
-By the lottery alone it takes hours before a block is safe even from a fork that is all the forger's own: 9.1 at $2^(-40)$ with two thirds honest and slots of one second (`MarginNumbers.final_two_thirds_delay4`). The odds of the theorem's own premise, a pivot in every 22,118 slots, are not proved. Stakers therefore also sign. A block that more than two thirds of the stake signed is final at once.
+For a fork made entirely off the rules, `final_two_thirds_delay4` in `MarginNumbers.lean` gives a bound of $2^(-40)$ after 32,652 slots, 9.1 hours at one second each. It assumes the draw model, two thirds honest, at most $2^20$ honest keys, total stake at least $2^32 - 1$ and a delay of four slots. The odds of the theorem's own premise, a pivot in every 22,118 slots, are not proved. Stakers therefore also sign. A certificate for the next block with more than two thirds of the stake makes it final at once.
 
 #invariant-box(
   "Two certificates that conflict cost a third",
@@ -44,40 +44,40 @@ By the lottery alone it takes hours before a block is safe even from a fork that
   src: "PanZk/Zkvm/Samasika/Finality.lean (conflict_convicts, ruled_never_convicted) · Certify.lean (conflict_costs_a_third)",
 )
 
-What happens when a third of the stake goes to sleep? The certificates stop. The chain does not: producers go on in the slots they win, on the last certified block, and everything the theorem says of a chain holds of what grows above it (`CertifiedRun.sound`). When the sleepers are back one lock takes all of it in. Nobody lost a stake for being away (`offline_or_ddosed_staker_never_slashed`).
+What happens when a third of the stake goes to sleep? Certificates stop. Producers can go on, but only empty blocks can stand on an unlocked block. Given the rule and the pivots, the theorem holds above the certified block (`CertifiedRun.sound`). One lock can take in the whole stretch when a quorum returns. Absence alone costs no stake (`offline_or_ddosed_staker_never_slashed`).
 
 #example-box("Seventy batches later")[
-  In the test `samasika_consensus` five producers with stakes in the ratio 40, 25, 20, 10, 5 run three epochs. A quorum is away for more than two of them. Two chains grow apart meanwhile, one of them with a sealed order in a block that nobody locked. When the quorum returns, all nodes come to one chain, a node that was away for seventy batches takes them one after another, and the order opens in the batch that is locked.
+  In `samasika_consensus` five producers have stakes in the ratio 40, 25, 20, 10, 5. One test takes the first away across two epoch boundaries. A single lock covers what grew, then each block gets its own certificate. In another a split ends with one chain. In a third a producer returns after seventy batches and makes a block again.
 ]
 
 === A key that forgets
 
-A producer whose machine is seized can be made to lead slots that are over. So a slot's secret should be gone once the slot is. `KeySchedule` derives the secret of every slot from a tree of seeds. After slot $n$ a producer keeps the fewest seeds that cover the slots after it, at most one a level and one more. From those no earlier slot can be made without inverting a hash or guessing a value that nobody had (`ForwardSecure`).
+A producer whose machine is seized can be made to lead slots that are over. So a slot's secret should be gone once the slot is. `KeySchedule` derives the secret of every slot from a tree of seeds. After slot $n$ it keeps a frontier of seeds for the slots after it, at most the depth of the tree plus one. In `erased_slot_closed` in `ForwardSecure.lean`, opening an erased slot the producer never led entails coincident schedule values, a hash that lands on a schedule value by another route, or a guess of a hidden value.
 
-The store of such a key writes the shorter list durably *before* it signs the block. The node does not use it yet, and draws with one lasting key. A committee member does forget: before it signs the next committee in, it writes the seed of its votes and its opening keys over (`handover.rs`). `CommitteeHandover` says why the order matters. A member that signs the next committee in too early leaves a certified batch that no roster can settle any more.
+`keystore.rs` makes the erasure durable *before* giving out the slot seed. The node still draws with one lasting key. In a signed hand-over a member waits for settlement, writes over its epoch seed and signs the next entry (`handover.rs`). If the members sign too soon a certified batch can be left with no roster to settle it (`CommitteeHandover`). In the proof vault settlement itself installs the successor (`custody_epoch.rs`).
 
 == Across ledgers that do not know each other <sec-atomic>
 
 Alice's deed is in one ledger and Bo's money in another. Neither ledger reads the other. How can both move or neither?
 
-Each party locks what it gives under a key made of the agreement. A chain of *arbiters*, which are ledgers too, then records one outcome: commit, if everybody's lock was shown before a deadline, and fail otherwise. Each arbiter after the first records what those before it did. An account pays when every arbiter has one outcome: the payee on a commit, the payer on a fail.
+Each party locks what it gives under a key made of the agreement. A panel of *arbiters*, ledgers too, decides. Take the case where all must answer. Shown every lock confirmed, each can prepare a commit before its deadline. Shown all the preparations, each can accept. Once all accept one outcome in one view, the payee collects on a commit and the payer on a fail.
 
 #manual-table(
   (112pt, 1fr),
   [*What can go wrong*], [*What follows*],
   [All arbiters but one lie], [No two accounts pay by different outcomes (`one_safe_arbiter_agrees`).],
-  [An arbiter says both], [Its two words convict more than a third of one of its stake tables, by their own signatures (`disagreement_convicts`), and the conviction can stand for its word.],
-  [Somebody never locks], [After the first deadline anybody has the fail recorded, and everybody has theirs back.],
-  [An arbiter never answers], [Everybody waits. That is the price of needing only one safe arbiter (`price`).],
+  [An arbiter says both], [Its two words convict more than a third of one of its stake tables, by their own signatures (`disagreement_convicts`), and the conviction can stand for its word if the parties agreed.],
+  [Somebody never locks], [From their deadlines the arbiters can enter another view. With no accepted outcome to carry forward they can agree on a fail.],
+  [An arbiter never answers], [Without its word or a conviction everybody waits. That is the price of needing only one safe arbiter (`price`).],
 )
 
 No account has a time of its own at which it gives up. That is the usual mistake: one side's clock runs out while the other side is being paid.
 
 == The Public Operatorless Agent
 
-In the late eighteenth century, the *Public Universal Friend* walked through New England as a preacher who had renounced a birth name, legal gender, and private proprietorship, answering to no human master while speaking and acting openly in the commons.
+The name recalls the *Public Universal Friend*, a preacher of the late eighteenth century.
 
-A *Public Operatorless Agent* takes that stance as a design goal. Its terms say what it may spend and when it may change its mind. Any *keeper* can make its next step for a bounded fee. No one has an administrative key that permits rewriting the terms or withdrawing the treasury.
+A *Public Operatorless Agent* acts in public and answers to no master. Its terms say what it may spend and when it may change its mind. Any *keeper* can make its next step for a bounded fee. No one has an administrative key that permits rewriting the terms or withdrawing the treasury.
 
 #rationale("What can a keeper choose?")[
   A keeper who sees the next thought before selecting the mail can search for an inbox that produces a convenient answer. A sender who pays nothing can exhaust an agent that pays for every message. Even a perfectly verified computation leaves both choices open. The protocol must fix the order of decisions and identify who pays.
@@ -85,21 +85,21 @@ A *Public Operatorless Agent* takes that stance as a design goal. Its terms say 
 
 === An account that nobody has the key of
 
-On SolanaSquared an account belongs to a verifier key. An agent's key is the digest of its `Terms`: the least fee of a letter, the reserve, the epoch's spending cap and a few bounds. There is no secret behind it. A leg of the account is one move of the agent, such as taking a letter in or making an episode, and every receiver of the batch makes that move itself and compares the state after it. No consent to another key is ever accepted, so the account stays under these terms (`keyless`). Its commitment covers the mind, the memory, the letters that wait, the money and the payments it owes.
+On SolanaSquared an agent has a verifier-key account. Its verifier key comes from the digest of its `Terms`: the least fee of a letter, the reserve, the epoch's spending cap and a few bounds. There is no secret behind it. A leg of the account is one move of the agent, such as taking a letter in or making an episode, and every receiver of the batch makes that move itself and compares the state after it. With a backend that refuses every hand-over of this key, the account keeps it (`keyless`). Its commitment covers the mind, the memory, the letters that wait, the money and the payments it owes.
 
-A mind is one of two things. `Mind.reflex` is a small program of rules in the agent's state, and every receiver runs it. `Mind.vk` is only the key of a *brain*. Whoever makes its episode shows the words that the brain gave and a proof that they are its answer to this prompt and this seed. A circuit compiled from any structured region is such a brain, with exactly one answer to a prompt (`SovereignMind.circuit_thinks`). The one that ships is a small network that reads up to 112 bytes of a letter and decides whether to pay what it asks. It does not know the agent's limits, and nothing in it has to be trusted to keep them. What an episode may spend is checked after the thought and outside it, so the limits below are the same for both.
+A mind is one of two things. `Mind.reflex` is a small program of rules in the agent's state, and every receiver runs it. `Mind.vk` is only the key of a *brain*. Whoever makes its episode shows the words that the brain gave and a proof that they are its answer to this prompt and this seed. For a structured region of the right input width compiled to a circuit, sound verification gives at most one proved answer for a prompt and seed (`circuit_thinks` in `SovereignMind.lean`). The one that ships is a small network that reads up to 112 bytes of a letter and decides whether to pay what it asks. It does not know the agent's limits, and nothing in it has to be trusted to keep them. What an episode may spend is checked after the thought and outside it, so the limits below are the same for both.
 
 === One cut, one outcome
 
-An episode takes three blocks (@fig-poa-sequence). First somebody posts a letter with a fee. Then anybody has the waiting letters cut off. The *cut* holds everything the episode will read: the letters, the budget, the free places for payments and the epoch's meter. The first block after the cut draws a random value nobody could know before. From the block after that on, anybody can make the episode. Its seed is a hash of the whole cut and that one draw.
+From cut to episode takes at least three blocks counting both ends (@fig-poa-sequence). First somebody posts a letter with a fee. Then anybody has the waiting letters cut off. The *cut* holds everything the episode will read: the letters, the budget, the free places for payments and the epoch's meter. The first block after the cut supplies the draw. From the block after that on, anybody can make the episode. Its seed hashes the agent, its terms, the prompt with the cut and that one draw.
 
 #counterexample-box(
   "Any later block will do",
-  [Suppose the rule took the draw of any block after the cut. A keeper who dislikes the outcome waits a block and has another. The search below finds such a run. The draw therefore has to be that of the first block after the cut, and a receiver that does not know that block says so.],
+  [Suppose the rule took the draw of any block after the cut. A keeper who dislikes the outcome waits a block and has another. The bounded search below finds such a run. The draw therefore has to be that of the first block after the cut, and a receiver that does not know that block says so.],
   src: "veil/ClosedWorld/SovereignAgent.lean (anyDraw)",
 )
 
-Two keepers who race make the same episode. The first one in a batch has the fee, and the other's transaction is refused. There is no lease to hold, no claim to dispute and no bond to lose. Leases and courts are for thoughts that nobody else can recompute.
+Two keepers who race make the same episode. The first successful crank takes the reward, and a second for the same cut is refused. There is no lease to hold, no claim to dispute and no bond to lose. Leases and courts are for thoughts that nobody else can recompute.
 
 #figure(
   sequence-ladder(
@@ -127,7 +127,7 @@ Two keepers who race make the same episode. The first one in a batch has the fee
 
 #invariant-box(
   "One cut has one outcome",
-  [Take an agent whose letters were cut off. Let two keepers make the episode, each after any moves by anybody and in a slot of their choice. Both arrive at the same memory, the same acts, the same payments and the same next mind, for the same reward. Of a brain this assumes that what is proved under its key is one function. The episode of a reflex can be made by anybody from the second block after the cut on, whatever the letters say. If nobody proves a brain's episode in time, anybody can pass it over, and no sooner.],
+  [Fix one cut and one beacon. Let two keepers make the episode after any intervening moves that leave it pending, each in an allowed slot. Both arrive at the same memory, the same acts, the same new payments and the same next mind, for the same reward. Of a brain this assumes that what is proved under its key is one function. The episode of a reflex can be made by anybody from the second block after the cut on, whatever the letters say. If nobody proves a brain's episode in time, anybody can pass it over, and no sooner.],
   src: "PanZk/Zkvm/SovereignAgent.lean (episode_output_unique, crank_never_waits_for_anybody, brain_never_blocks, pass_is_after_every_crank)",
 )
 
@@ -135,35 +135,35 @@ The draw is the output of the block producer's verifiable random function. A pro
 
 === Whose money moves
 
-A letter's fee goes to whoever makes the episode that answers it, and is never in the treasury. An agent pays for an episode itself only at a wakeup that it asked for. The acts of an episode are checked one after another against the budget of the cut, the reserve and the epoch's cap. One that does not fit is passed over, and the next sees the same meter. The rule is a charge on Authmesh's meter for the agent's own grant.
+The fees of the cut go to whoever makes the episode. If an unproved episode is passed over, its reward goes to the treasury. An agent pays for an episode itself only at a wakeup that it asked for. The acts of an episode are checked one after another against the budget of the cut, the reserve and the epoch's cap. One that does not fit is passed over, and the next sees the same meter. The test of the charge is `SpendOk`.
 
-An episode pays nobody at once. An account of this ledger takes part in a transaction only with its holder's word, so an episode that paid others directly would wait for them. The payment is left to be collected: by its recipient here, by anybody for an address on L1, or as a letter to another agent. After a while an uncollected payment can go back to the treasury.
+The keeper takes the reward at once. The acts leave payments for later. An account of this ledger takes part in a transaction only with its holder's word, so an episode that paid others directly would wait for them. The payment is left to be collected: by its recipient here, by anybody for an address on L1, or as a letter to another agent. After its deadline an uncollected payment can go back to the treasury.
 
 Alice's signature is for a transaction, and the transaction's digest has the words of her letter. Nobody who carries the letter can put other words under her fee.
 
 #invariant-box(
   "Reserve, cap and conservation, for every mind",
-  [Over any moves by anybody, a treasury that has its reserve does not fall below it, and one that has less does not fall. What an epoch's episodes spend stays within the cap. The account holds all that the agent has and owes. These statements hold whatever the mind gives, so a new mind has nothing to prove about them.],
+  [From a good state, over the moves of `step` in `SovereignAgent.lean`, a treasury that has its reserve does not fall below it, and one that has less does not fall. What the meter charges to an epoch stays within the cap. Under a sound floor, an account that covered all the agent had and owed still does. These statements hold whatever the mind gives, so a new mind has nothing to prove about them.],
   src: "PanZk/Zkvm/SovereignAgent.lean (reserve_never_touched, epoch_cap, step_held, agent_keeps)",
 )
 
 === Calls for which it has no key
 
-An agent cannot keep the key of an outside service, since everything it has is public. It names a request by its digest instead and sets lamports aside. Whoever has access makes the call, shows a receipt of the exchange and is paid. The answer comes to the agent as a letter. The money goes nowhere else, and returns to the treasury when nobody answers (`a_call_is_paid_on_a_receipt`). Two keepers may be at work for one agent at the same time, and the one who called first may be the last to show a receipt. So each request has a number, the episode and the place among its acts, and the agent never uses one twice. The keeper has the number signed: the notary's statement carries 32 bytes that are fixed before the session begins, and here they are a hash of the agent, the number, the request and the keeper (`askContext`). A receipt then pays its own keeper, once, however often the agent asks for the same thing (`receipt_pays_once`, `a_session_pays_once`). Answers are taken in any order (`fulfil_commutes_out_of_order`).
+An agent cannot keep the key of an outside service, since everything it has is public. It names a request by its digest instead and sets lamports aside. Whoever has access makes the call and shows a receipt. Part of the payment buys the answer's letter and the keeper gets the rest. After expiry the unclaimed sum can go back to the treasury (`a_call_is_paid_on_a_receipt`). Two keepers may be at work for one agent at the same time, and the one who called first may be the last to show a receipt. So each request has a number, the episode and the place among its acts, and the agent never uses one twice. The keeper has the number signed: the notary's statement carries 32 bytes that are fixed before the session begins, and here they are a hash of the agent, the number, the request and the keeper (`askContext`). Barring a collision, one session pays its own keeper at most once (`receipt_pays_once`, `a_session_pays_once`). Two valid answers to different calls fit in either order if the inbox has two places. The letters keep arrival order (`fulfil_commutes_out_of_order`).
 
 === Changing its mind
 
-An episode can name the digest of another mind. After `delay` slots anybody who has that mind can put it in, and nobody can put in one that no episode named (`a_mind_is_its_own_choice`). If nobody has it the agent goes on with the one it has. The terms never change.
+An episode can name the digest of another mind. From the cut's slot plus `delay`, between episodes, anybody can install the chosen mind if it fits the terms (`a_mind_is_its_own_choice`). The Rust node also takes a certified cheaper brain where the terms invite one. That move is outside this theorem. The terms stay fixed.
 
 === When the thought comes from a provider
 
-Some thoughts can be neither recomputed nor proved. The Rust `commons_mind.rs`, which the Protocol Workbench's lab runs, is for agents whose thoughts come from a bonded worker or a hosted model. There a keeper takes a lease, and evidence of the exchange has to be judged. A deterministic request would let the keeper preview a reply in a private session before taking the lease, so the protocol requires positive temperature, a bonded lease and the deferred-decryption notary of #link(<ch-onion-zktls>)[Chapter 11]. Under the committee and network assumptions there, honest seats sign the first exchange before releasing their shares. The Rust envelope checks the lease fields, HTTP request shape and threshold attestation, then calls a host verifier. The lab host declines frontier leases and zkML receipts. No formal model covers this path.
+Some thoughts can be neither recomputed nor proved. The Rust `commons_mind.rs`, which the Protocol Workbench's lab runs, is for agents whose thoughts come from a bonded worker or a hosted model. There a keeper takes a lease, and evidence of the exchange has to be judged. A deterministic request would let the keeper preview a reply in a private session before taking the lease, so the protocol requires positive temperature, a bonded lease and the deferred-decryption notary of #link(<ch-onion-zktls>)[Chapter 11]. Under the committee and network assumptions there, honest seats sign the first exchange before releasing their shares. The Rust envelope checks the lease fields, HTTP request shape and threshold attestation, then calls a host verifier. The lab's `OpenHost` reads only worker evidence. `CommonsMindDecide` covers scalar checks on mail and open weights. The frontier exchange still depends on the host.
 
 === When the endpoint goes silent
 
 Suppose the provider disappears. An automatic switch to another model would make an outage useful to anyone who wants the switch. Rust's `observe_silent_era` has silence cause hibernation instead. Keeper steps and new treasury wakeups stop and the substrate stays fixed.
 
-There are two ways to reach `Migrated` in the Rust state machine. While active, the agent can reaffirm a successor across $K$ distinct episodes. The policy example uses $K = 2$. The host supplies a vote for the last applied episode at most once. Dissent drops the proposal. Alternatively, a claimant can post a bonded deprecation claim. Through the last era of the challenge window, another principal can refute the claim with a verified canary exchange returning `200 OK`. The resulting record names that principal as the recipient of the forfeited bond. An unrefuted claim can finalize strictly after that window.
+There are two ways to reach `Migrated` in the Rust state machine. While active, the agent can reaffirm a successor across $K$ distinct episodes. The Rust lifecycle test uses $K = 3$. The host supplies a vote for the last applied episode at most once. Dissent drops the proposal. Alternatively, a claimant can post a bonded deprecation claim. Through the last era of the challenge window, another principal can refute the claim with a verified canary exchange returning `200 OK`. The resulting record names that principal as the recipient of the forfeited bond. An unrefuted claim can finalize strictly after that window.
 
 A migration decision still leaves the successor needing its working state, authenticated votes, account access and outstanding calls. Setting a lifecycle flag transfers none of them. We will return to that distinction for a privately owned machine.
 
@@ -175,7 +175,7 @@ Consider two valid requests with different private text. The same `canonical_pro
 
 Real APIs fail, and how the agent reacts to failure is an attack surface. A naive agent treats every non-`200` response alike. If it blames the keeper, a provider outage slashes honest keepers. If it drops the batch, a single poisoned message, crafted to make the provider reject the prompt, silently censors every honest message sealed alongside it. And if any keeper's report of a rejection is believed, a Sybil keeper can send a malformed header, receive a `400` it caused itself, and censor whatever it likes.
 
-The policy treats `401`, `403` and `429` as credential faults, forfeiting the lease fee. A `5xx` releases the lease without penalty. Both leave the batch pending. A `400`, `413` or `422` under the pinned header template counts toward a prompt-rejection quorum. The Rust `report_frontier_fault` takes an already classified fault. The caller must authenticate the exchange and its request template before reporting it. Once `poison_quorum_m` distinct keepers report rejection, a multi-message batch halves and a singleton goes into quarantine.
+The policy treats `401`, `403` and `429` as credential faults, forfeiting the lease fee. A `5xx` releases the lease without penalty. Both leave the batch pending. A `400`, `413` or `422` under the pinned header template counts toward a prompt-rejection quorum. The Rust `report_frontier_fault` takes an already classified fault. The caller must authenticate the exchange and its request template before reporting it. Once `poison_quorum_m` distinct keepers report rejection, anybody can call `resolve_400_quorum` to halve the batch or quarantine a singleton.
 
 #pseudocode("Poison quorum and batch binary split")[
   seal\_batch(lo, hi)  #h(1.2em);\/\/ must cover every queued message\
@@ -257,9 +257,9 @@ The policy treats `401`, `403` and `429` as credential faults, forfeiting the le
 
 === Searching the rule that ships
 
-A proof can be correct about a statement that misses the point. Veil's model checker (`[PGK+25]`) gives a second look. It runs on `step`, the same definition the theorems are about, among people who write, pay, cut, crank, collect and wait in any order. There is no separate model that could drift from it. The search looks for an account that holds less than its agent says, a reserve that was spent, an episode that would come out otherwise now than when it could first be made, a call whose receipt is refused, and a receipt that was paid twice.
+A proof can be correct about a statement that misses the point. Veil's model checker (`[PGK+25]`) gives a second look. It runs on `step`, the same definition the theorems are about, among people who write, pay, cut, crank, collect and wait in any order. The bounded search supplies a test host and a short list of possible moves. The search looks for an account that holds less than its agent says, a reserve that was spent, an episode that would come out otherwise now than when it could first be made, a call whose receipt is refused, and a receipt that was paid twice.
 
-It also gets eight rules with one planted fault each, and has to find a run for every one of them.
+It also gets eight rules with one planted fault each, and has to find a run for every one of them. Here are six.
 
 #manual-table(
   (150pt, 1fr),
@@ -280,8 +280,8 @@ The search is bounded, so finding nothing in the real rule says nothing about lo
   purpose: [Let anybody run an agent that nobody controls.],
   inputs: [Letters with fees, payments, and the draw of the first block after a cut.],
   outputs: [Payments to collect, letters to other agents, paid requests to outside services, calls of a tool plan, wakeups and a next mind.],
-  law: [A cut has one outcome. The reserve and the epoch's cap hold for every mind. The account covers what the agent has and owes.],
-  refusals: [An episode before its block, a second cut, a mind that no episode chose, a letter under another transaction's signature.],
+  law: [For one beacon and a functional mind, two successful cranks of a cut agree. The reserve and the epoch's cap hold for every mind. The account covers what the agent has and owes.],
+  refusals: [An episode before its block, a second cut, adoption of a mind the episode did not name, a letter under another transaction's signature.],
   proof: [PanZk/Zkvm/SovereignAgent.lean · SovereignReflex.lean · SovereignMind.lean · veil/ClosedWorld/SovereignAgent.lean],
 )
 
@@ -295,7 +295,7 @@ A Bushel host retains a *pending form* identifying the suspended call, its expec
 
 #counterexample-box(
   "Two right answers to different calls",
-  [Two suspended calls ask for the same Catena computation on the same 18 input words. They reserve different versions of selector 2. The two proofs give identical statement and output digests. Even a port computed from those public fields under the requested context agrees. Verification of the sibling proof under the requested form fails. The host needs the original transcript binding before it can treat the answer as belonging to this call.],
+  [Two suspended calls ask for the same Catena computation on the same 18 input words. Their handlers have the same selector and different circuits. The two proofs give identical statement and output digests. Even a port computed from those public fields under the requested context agrees. Verification of the sibling proof under the requested form fails. The host needs the original transcript binding before it can treat the answer as belonging to this call.],
   src: "panzk-zkvm/examples/powercall_evidence.rs",
 )
 
@@ -325,7 +325,7 @@ On the separate service ledger, three PayWord ticks earn six units out of ten. A
 
 === Which history can an operator continue?
 
-A crash can leave the controller with a confirmed callback, the worker with a large proof and the buyer with no voucher issued yet. In the paid inference restart exercise the buyer rechecks the saved response and issues one voucher. A second crash comes after worker acceptance, before acknowledgement. The buyer and worker compare the exact frame on restart. Redelivery advances zero ticks. Losing the only copy of the outstanding proof could strand the callback even with an authentic controller digest. #link(<ch-purchase>)[Chapter 21] follows the purchase through the participants' records.
+A crash can leave the controller with a confirmed callback, the worker with a large proof and the buyer with no voucher issued yet. In the paid inference restart exercise the buyer rechecks the saved response and issues one voucher. A second crash comes after worker acceptance, before acknowledgement. The buyer and worker compare the digest of the payment frame on restart. Redelivery advances zero ticks. Losing the only copy of the outstanding proof could strand the callback even with an authentic controller digest. #link(<ch-purchase>)[Chapter 21] follows the purchase through the participants' records.
 
 Changing operators adds another decision. Two otherwise eligible transfers may start from the same paid prefix. Controllers sharing a trusted publication directory can use `publish_successor` to reserve one winner per kernel and predecessor. Preserve the private intent before publication. After an interruption, read the winner and reconcile any effects already performed. The public digest chooses between competing transfers. The successor still needs the matching records, a live grant and its own credentials.
 
