@@ -308,6 +308,42 @@ mod tests {
             self.assertEqual((I.ARTS / "reader/value").read_text(), "second")
             self.assertEqual((I.ARTS / "reader/other").read_text(), "B")
 
+    def test_a_red_job_of_main_stops_nobody_who_has_its_inputs(self):
+        import hashlib
+        import integrator as I
+        from unittest.mock import patch
+        rows = ["x/first\tcmd\t.\tgrep good @SRC@/input >\t@OUT@/reader/value\treader/value\t1\t-",
+                "x/copy\tcmd\t.\tcat @OUT@/reader/value >\t@OUT@/reader/read\treader/read\t1\tx/first"]
+        self.write("scripts/artifacts.tsv", "".join(
+            f"{r}\n# reviewed-command\t{r.split(chr(9))[0]}\t{hashlib.sha256(r.encode()).hexdigest()[:24]}\n" for r in rows))
+        root = self.root / "publisher"
+        loop = root / "loop"
+        loop.mkdir(parents=True)
+        def publish(failed):
+            I.publish_emission(self.root, "src", loop, 1, {n: {} for n in failed})
+            return json.loads((loop / "emitted.json").read_bytes())
+        with patch.multiple(I, ROOT=root, LOOP=loop, ARTS=root / "artifacts", S=dict(emitted=None, emit={})), patch.object(I, "gate_lean_exes", return_value=[]):
+            self.write("input", "good one\n")
+            self.call("--batch")
+            self.assertTrue(publish([])["verified"])
+            self.write("input", "bad\n")
+            self.call("--batch", rc=1)
+            marker = publish(["x/first", "x/copy"])
+            self.assertEqual(marker["failed"], ["x/copy", "x/first"])
+            told = subprocess.run(["python3", "scripts/emit_cache.py", "--verify-files", marker["verified"]], cwd=self.root, env=self.env, text=True, capture_output=True)
+            self.assertEqual((told.returncode, told.stderr), (0, ""))
+            # One that no receipt names leaves the generation unusable for a base.
+            self.assertNotIn("verified", publish(["x/first", "x/copy"] + ["lean/other"] * 1 + [f"n{i}" for i in range(9)]))
+        said = self.call("--workspace", "--tests-for", "reader")
+        self.assertIn("RED ON MAIN, not run here: x/copy, x/first", said)
+        self.assertEqual((self.root / "reader/read").read_text(), "good one\n")
+        self.call("x/first", rc=1)                       # asked for by name it runs
+        self.write("input", "good two\n")                # and so it does for whoever mends it
+        self.assertNotIn("RED ON MAIN", self.call("--workspace", "--tests-for", "reader"))
+        self.assertEqual((self.root / "reader/read").read_text(), "good two\n")
+        self.write("input", "bad\n")                      # what was mended is forgotten as main's red
+        self.call("--workspace", "--tests-for", "reader", rc=2)
+
     def test_warm_rust_output_keeps_its_producer(self):
         self.write("scripts/artifacts.tsv", "x/job\tcmd\t.\tcat input >\t@OUT@/reader/value.rs\treader/value.rs\t1\t-\n")
         self.write("reader/src/lib.rs", 'pub const VALUE: &str = include_str!("../value.rs");')
@@ -392,7 +428,7 @@ mod tests {
             I.emit("fixture")
             marker = json.loads((loop / "emitted.json").read_bytes())
             self.assertEqual(marker["failed"], sorted([stale, absent]))
-            self.assertNotIn("verified", marker)
+            self.assertTrue(marker["verified"])          # a gate's program is no emission job, and whoever needs it builds it
             self.assertEqual((I.ARTS / "reader/value").read_text(), "independent")
             self.assertEqual((I.ARTS / good).read_text(), "current")
             self.assertFalse((I.ARTS / stale).exists())

@@ -617,7 +617,7 @@ def published(parent):
             continue
         if (isinstance(record, dict) and re.fullmatch('[0-9a-f]{40}', str(record.get('commit'))) and
                 re.fullmatch('[0-9a-f]{64}', str(record.get('verified'))) and
-                not record.get('failed') and not record.get('deferred')):
+                not record.get('deferred')):
             stamps.append(record['commit'])
     valid = []
     for oid in set(stamps):

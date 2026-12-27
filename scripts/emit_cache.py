@@ -718,6 +718,10 @@ def emit(opts, stage):
     old = read_record(RECEIPT)
     owners = {p: n for n, j in all_jobs.items() for p in j["outputs"]}
     broken, failed, deferred, staged = set(), set(), set(), {}
+    # Main's own red: what failed in the integrator's pass, by the key of its inputs, and what waits on that ('' for a key). A workspace whose inputs
+    # are the same does not run it again and goes on without it. Until 2026-12-27 one red recorder held the pool's base at one commit for two hours,
+    # and a base that had it would have stopped every cargo there.
+    known, red, keys = old.get("red", {}) if opts.workspace else {}, set(), {}
     records, checked = build(jobs, old.get("lake", {}), logs, opts, broken)
     results, entries = {}, {}
     building = threading.Lock()
@@ -737,8 +741,11 @@ def emit(opts, stage):
         if not fresh:
             try:
                 k = key(job, records, results, graph)
+                keys[name] = k
             except (ValueError, OSError, subprocess.SubprocessError) as e:
                 say(f"uncached {name}: {e}")
+        if k and known.get(name) == k:
+            return "red", {}, 0
         prev = old.get("jobs", {}).get(name, {})
         # Cargo incorporates the absolute path of dependencies outside an
         # SBF crate's standalone workspace into their identities. A consumer
@@ -816,6 +823,10 @@ def emit(opts, stage):
                     failed.add(n)
                     del pending[n]
                     continue
+                if j["deps"] & red:
+                    red.add(n)
+                    del pending[n]
+                    continue
                 if j["deps"] & deferred:
                     deferred.add(n)
                     del pending[n]
@@ -840,6 +851,9 @@ def emit(opts, stage):
                 if verdict == "defer":
                     deferred.add(n)
                     continue
+                if verdict == "red":
+                    red.add(n)
+                    continue
                 entries[n] = record
                 results[n] = record["files"]
                 changed += changes
@@ -851,8 +865,15 @@ def emit(opts, stage):
         # or deferred producer has no usable key in this generation.
         previous = {k: (v | {"key": None} if k in failed | deferred else v)
                     for k, v in old.get("jobs", {}).items()}
+        # A failure without a key (a program that does not build, inputs that are not known) is not told to others as main's.
+        reds = {n: v for n, v in old.get("red", {}).items() if n in all_jobs and n not in entries}
+        if opts.batch:
+            reds = {n: v for n, v in reds.items() if n not in jobs}
+            for n in jobs:                               # in the order of what they wait on
+                if n in failed and (keys.get(n) or jobs[n]["deps"] & reds.keys()):
+                    reds[n] = "" if jobs[n]["deps"] & failed else keys[n]
         write_record(RECEIPT, dict(manifest=hashlib.sha256(manifest.encode()).hexdigest(),
-                                   jobs=previous | entries, lake=old.get("lake", {}) | records))
+                                   jobs=previous | entries, lake=old.get("lake", {}) | records, **({"red": reds} if reds else {})))
         if opts.batch:
             write_record(STATE / "pass.json", dict(sha=sha(RECEIPT), completed=sorted(entries),
                                                    failed=sorted(failed), deferred=sorted(deferred)))
@@ -864,6 +885,8 @@ def emit(opts, stage):
             and all(record.get("key") for record in entries.values())):
         with Path(report).open("x") as f:
             f.write(digest(results))
+    if red:
+        say(f"RED ON MAIN, not run here: {', '.join(sorted(red))}. Their files are older ones or absent, and a test that reads them says nothing of your change")
     say(f"{ran} ran, {hits} restored, {kept} verified in place, {changed} {'different' if opts.check else 'installed'}")
     return int(bool(failed) or opts.check and changed != 0)
 
@@ -982,6 +1005,8 @@ def verify(expected):
     if not receipt or sha(RECEIPT) != expected or receipt.get("manifest") != hashlib.sha256(manifest.encode()).hexdigest():
         sys.exit("emit-all: inventory or manifest differs from the published generation")
     for n, job in jobs_of(manifest).items():
+        if n in receipt.get("red", {}):                  # named as main's own red, with whatever files it had
+            continue
         files = receipt.get("jobs", {}).get(n, {}).get("files", {})
         if not valid_files(job, files):
             sys.exit(f"emit-all: incomplete inventory for {n}")
@@ -1001,7 +1026,7 @@ def main():
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         if head != marker["commit"]:
             sys.exit(f"emit-all: source {head} differs from emission {marker['commit']}")
-        if not marker.get("verified") or marker.get("failed") or marker.get("deferred"):
+        if not marker.get("verified") or marker.get("deferred"):
             sys.exit("emit-all: incomplete emission cannot supply a base")
         return verify(marker["verified"])
     if args[:1] == ["--change-cargo"]:

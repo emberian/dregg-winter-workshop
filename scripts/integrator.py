@@ -653,6 +653,9 @@ LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-was
               "hfhss/wire-wasm", "dragons/studio-wasm"}
 
 
+FEW = 10                     # failed emission jobs with which a commit is still judged. More mean that a crate did not compile, and what is built on that says nothing
+
+
 def emission_record(raw):
     data, checksum = json.loads(raw)
     if hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != checksum:
@@ -662,7 +665,7 @@ def emission_record(raw):
 
 def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
     """Stage one complete copy before swapping it under the relay lock.
-    Only a complete emission gets a verified marker. The batch can also use a
+    Only an emission with nothing left to do gets a verified marker. The batch can also use a
     partial pass with named exceptions borrowed from the preceding publication."""
     receipt = "target/emit-all/inputs.json"
     raw = (src / receipt).read_bytes()
@@ -721,7 +724,8 @@ def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
                   "rev": stamp if changed or not old.get("rev") else old["rev"]}
         if omitted:
             marker.update(failed=sorted(failed), deferred=sorted(deferred), carried=len(carry))
-        else:
+        # A few failures that the receipt names do not make a generation useless: every reader knows them for main's own (emit_cache, "red").
+        if not deferred and len(failed) < FEW and {j["name"] for j in jobs} & set(failed) <= manifest.get("red", {}).keys():
             marker["verified"] = hashlib.sha256(raw).hexdigest()
         (LOOP / "outputs.new").write_text(listing)
         (LOOP / "emitted.new").write_text(json.dumps(marker))
@@ -853,7 +857,7 @@ def lean_loop():
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
             # A job that failed runs again with the next commit's emission, or after a while: it may have been ended for want of memory.
-            if (e and e["commit"] == c and (e.get("verified") and (S["lean"] or BOX)
+            if (e and e["commit"] == c and (e.get("verified") and not S["emit"] and (S["lean"] or BOX)
                                          or S["emit"] and time.time() - e["at"] < 600)):
                 doing("lean", "idle")
                 time.sleep(30)
@@ -2178,11 +2182,11 @@ def rev():
     return S["emitted"] and (S["emitted"].get("rev") or S["emitted"]["at"])
 
 
-def lacks(commit):
+def lacks(commit, but=()):
     """What the commit declares in the artifact registry and the store does not have, those of jobs that failed too: a crate that reads one
-    of these does not compile, and on hbox that is known only after a quarter of an hour of building."""
+    of these does not compile, and on hbox that is known only after a quarter of an hour of building. Not those of the jobs `but`."""
     jobs = parse_jobs(registries.at(GIT, commit, registries.ARTIFACTS), historical=True)
-    return [o for job in jobs for o in job["outputs"].split() if not (ARTS / o).exists()]
+    return [o for job in jobs if job["name"] not in but for o in job["outputs"].split() if not (ARTS / o).exists()]
 
 
 def whole(pick):
@@ -2289,8 +2293,7 @@ def batch_loop():
                 diff = changed(e["commit"], pick)
                 if needs_emission(diff) or lacks(pick):
                     # A few failed jobs keep only their own readers from an answer: one red recorder had held back every heavy gate for an hour (2026-12-27).
-                    # Many mean that a crate did not compile, and what is built on that says nothing.
-                    if len(S["emit"]) < 10 and e["commit"] != last and not lacks(e["commit"]):
+                    if len(S["emit"]) < FEW and e["commit"] != last and not lacks(e["commit"], S["emit"]):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
                         doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(S['emit'])} jobs failed in the last one)")
