@@ -46,7 +46,7 @@ use crate::standard_vc::{self, Claim, Format, ITEMS, Num, Profile, Request};
 use crate::tab::{PqSignature, PqVerifierKey, TabSigner};
 use crate::uniform_blind_vc::{
     EmergencyRevocationWheel, EraLeaseVerificationPolicy, IssuerEraHeartbeat,
-    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcPresentation, issuer_pk_digest, vc_held_leaf, vc_hold,
+    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UNIFORM_VC_ATTRS, UniformBlindVcCircuit, UniformBlindVcError, UniformBlindVcMachinePresentation, UniformBlindVcPresentation, issuer_pk_digest, vc_held_leaf, vc_hold,
 };
 use shielded_note::Hash;
 
@@ -382,8 +382,47 @@ fn shown(venue: &Venue, s: &Standing<'_>, scope: &Hash, subject: &Hash, presenta
         Presentation::StandardSdJwt(p) => shown_standard(venue, Format::SdJwt, s, scope, subject, p),
         Presentation::StandardMdl(p) => shown_standard(venue, Format::Mdl, s, scope, subject, p),
         Presentation::DovetailMlDsa65(p) => shown_dovetail(venue, s, scope, subject, p),
-        Presentation::UniformBlind(_) => Err(Refused::Kind),
+        Presentation::UniformBlind(_) | Presentation::UniformBlindMachine(_) => Err(Refused::Kind),
     }
+}
+
+/// A recursive `Common128` (`CanopyPaths`) presentation of the policy's own issuer, bound to `binding`.
+fn shown_uniform_blind_machine(
+    policy: &CredentialPolicy, s: &Standing<'_>, scope: &Hash, subject: &Hash, binding: &Hash, p: &UniformBlindVcMachinePresentation,
+) -> Result<Admitted, Refused> {
+    let st = &p.statement;
+    let heartbeat = s.heartbeats.iter().rev().find(|h| h.era == s.era && h.cred_root == st.cred_root).ok_or(Refused::Stale)?;
+    if *scope == UNLINKABLE_TRADE_SCOPE || st.scope != *scope || st.scope_tag == [0; 32] {
+        return Err(Refused::Scope);
+    }
+    if st.schema_id != policy.schema_id {
+        return Err(Refused::Credential("another schema".into()));
+    }
+    if st.range_lo != policy.range.0 || st.range_hi != policy.range.1 {
+        return Err(Refused::Range);
+    }
+    if st.disclose_mask != policy.must_show || st.disclosed_attrs != policy.shown {
+        let bad = (0..UNIFORM_VC_ATTRS).find(|&i| st.disclosed_attrs[i] != policy.shown[i]).unwrap_or(0);
+        return Err(Refused::Attribute(bad));
+    }
+    let circuit = UniformBlindVcCircuit::load().map_err(|e| Refused::Credential(format!("{e:?}")))?;
+    let (cap, bound) = (door(&policy.venue).cap.cap_id(), context(policy, scope, subject));
+    let lease = EraLeaseVerificationPolicy {
+        expected_issuer_vk: &policy.issuer,
+        heartbeat,
+        pinned_heartbeat_digest: None,
+        expected_cap_root_digest: &cap,
+        current_era: s.era,
+        current_slot: s.slot,
+        emergency_wheel: s.wheel,
+        context: &bound,
+        expected_profile: dsig_binfield::BinZkProfile::Common128,
+    };
+    circuit.verify_machine_with_era_lease(p, &lease, binding).map_err(|e| match e {
+        UniformBlindVcError::EmergencyRevoked { .. } => Refused::Revoked,
+        e => Refused::Credential(format!("{e:?}")),
+    })?;
+    Ok(Admitted { tag: st.scope_tag, port: st.bus_port_commit })
 }
 
 /// A credential of the policy's own issuer (Lean `Admits`, `admitted_holds_credential`).
@@ -543,6 +582,26 @@ pub fn claim(
         return Err(Refused::AlreadyActed);
     }
     let admitted = shown(venue, s, &scope, subject, &a.presentation)?;
+    book.act(&scope, &admitted.tag)?;
+    Ok(admitted)
+}
+
+/// Scoped credential act requiring a recursive `Common128` (`CanopyPaths`) presentation bound to `binding`.
+/// Refuses non-machine (`Standard128` / `Everyday80`) presentations so bound L1-proved doors never downgrade.
+pub fn claim_machine(
+    venue: &Venue, s: &Standing<'_>, book: &mut ScopedActionBook, kind: &[u8], window: u64, subject: &Hash, binding: &Hash, a: &Admission,
+) -> Result<Admitted, Refused> {
+    let scope = scope_id(&venue.policy.venue, kind, window);
+    if book.has(&scope, &a.presentation.outputs().0) {
+        return Err(Refused::AlreadyActed);
+    }
+    let Presentation::UniformBlindMachine(p) = &a.presentation else {
+        return Err(Refused::Kind);
+    };
+    if !venue.uniform_blind {
+        return Err(Refused::Kind);
+    }
+    let admitted = shown_uniform_blind_machine(&venue.policy, s, &scope, subject, binding, p)?;
     book.act(&scope, &admitted.tag)?;
     Ok(admitted)
 }

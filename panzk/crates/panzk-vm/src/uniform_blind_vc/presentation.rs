@@ -204,6 +204,24 @@ impl UniformBlindVcPresentation {
     }
 }
 
+/// Post-quantum zero-knowledge `UniformBlindVC` presentation whose slab proof is over
+/// `BinExt192` (`Common128`, `CanopyPaths`), matching the `TransparentMachine` hiding child
+/// `sem_vm/verifier/credential/verifier.desc` (`SolanaSquaredCredentialLeg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformBlindVcMachinePresentation {
+    pub statement: UniformBlindVcStatement,
+    pub proof: SlabCircuitProof<dsig_binfield::BinExt192>,
+    pub issuer_attestation: IssuerRootAttestation,
+    pub holder_vk: PqVerifierKey,
+    pub holder_signature: PqSignature,
+}
+
+impl UniformBlindVcMachinePresentation {
+    pub fn zk_proof_bytes(&self) -> usize {
+        self.proof.to_wire_bytes().len()
+    }
+}
+
 fn proof_context(context: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(CONTEXT_TAG.len() + context.len());
     out.extend_from_slice(CONTEXT_TAG);
@@ -526,6 +544,104 @@ impl UniformBlindVcCircuit {
         Ok((statement, proof))
     }
 
+    /// Prove in zero knowledge under `Common128` (`CanopyPaths`, `BinExt192`) for recursive
+    /// `TransparentMachine` verification (`verifier/credential/verifier.desc`), binding the slab
+    /// proof to `Self::machine_context(binding)` and signing `(context, statement)` with `holder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_machine(
+        &self,
+        wit: &UniformBlindVcWitness,
+        registry: &UniformCapRegistry,
+        issuer_attestation: IssuerRootAttestation,
+        holder: &mut TabSigner,
+        context: &[u8],
+        binding: &[u8; 32],
+        seed: [u8; 32],
+    ) -> Result<UniformBlindVcMachinePresentation, UniformBlindVcError> {
+        let (statement, proof) = self.prove_machine_slab(wit, registry, binding, seed)?;
+        let holder_vk = holder.verifier_key();
+        if holder_vk.party_id() != statement.leaf_holder {
+            return Err(UniformBlindVcError::HolderMismatch);
+        }
+        let holder_signature =
+            holder.sign(DOM_PRESENT, &statement.signing_digest(context)).map_err(UniformBlindVcError::Signing)?;
+        Ok(UniformBlindVcMachinePresentation {
+            statement,
+            proof,
+            issuer_attestation,
+            holder_vk,
+            holder_signature,
+        })
+    }
+
+    /// Verify a [`UniformBlindVcMachinePresentation`] against a verifier-owned [`VerificationPolicy`]
+    /// and 32-byte machine context `binding` (`Common128` `CanopyPaths`).
+    pub fn verify_machine_at_context(
+        &self,
+        pres: &UniformBlindVcMachinePresentation,
+        policy: &VerificationPolicy<'_>,
+        binding: &[u8; 32],
+    ) -> Result<UniformBlindVcStatement, UniformBlindVcError> {
+        if policy.expected_profile != BinZkProfile::Common128 {
+            return Err(UniformBlindVcError::SnapshotMismatch);
+        }
+        pres.issuer_attestation.verify(policy.expected_issuer_vk)?;
+        let st = &pres.statement;
+        if st.issuer_pk_digest != issuer_pk_digest(policy.expected_issuer_vk)
+            || st.issuer_epoch != pres.issuer_attestation.issuer_epoch
+            || st.cred_root != pres.issuer_attestation.cred_root
+        {
+            return Err(UniformBlindVcError::IssuerMismatch);
+        }
+        match policy.freshness {
+            IssuerFreshnessPolicy::ExactCredRoot {
+                expected_cred_root,
+                min_issuer_epoch,
+            } => {
+                if st.issuer_epoch < min_issuer_epoch {
+                    return Err(UniformBlindVcError::StaleIssuerEpoch {
+                        got: st.issuer_epoch,
+                        min_expected: min_issuer_epoch,
+                    });
+                }
+                if st.cred_root != expected_cred_root {
+                    return Err(UniformBlindVcError::CredRootMismatch);
+                }
+            }
+            IssuerFreshnessPolicy::MinIssuerEpoch(min_issuer_epoch) => {
+                if st.issuer_epoch < min_issuer_epoch {
+                    return Err(UniformBlindVcError::StaleIssuerEpoch {
+                        got: st.issuer_epoch,
+                        min_expected: min_issuer_epoch,
+                    });
+                }
+            }
+        }
+        if policy.current_slot > st.eff_expiry {
+            return Err(UniformBlindVcError::CapabilityExpired {
+                current_slot: policy.current_slot,
+                eff_expiry: st.eff_expiry,
+            });
+        }
+        if st.cap_root_digest != *policy.expected_cap_root_digest || st.reg_root != *policy.expected_reg_root {
+            return Err(UniformBlindVcError::SnapshotMismatch);
+        }
+        if pres.holder_vk.party_id() != st.leaf_holder {
+            return Err(UniformBlindVcError::HolderMismatch);
+        }
+        if !pres.holder_vk.verify(DOM_PRESENT, &st.signing_digest(policy.context), &pres.holder_signature) {
+            return Err(UniformBlindVcError::BadHolderSignature);
+        }
+        dsig_slab::slab_circuit::machine::record(
+            &self.circuit,
+            &st.pub_io(),
+            &Self::machine_context(binding),
+            &pres.proof,
+        )
+        .map_err(UniformBlindVcError::Circuit)?;
+        Ok(*st)
+    }
+
     /// Prove in zero knowledge under `run_hidden` + `ZKU1` (`profile` = `Standard128`
     /// or `Everyday80`) and bind the presentation with the leaf holder's `ML-DSA-44` signature.
     /// The proof's randomness is `crate::fresh_zk_seed` of `seed`, bound to the statement and to
@@ -778,6 +894,56 @@ impl UniformBlindVcPresentation {
             signature,
         };
         Ok(Self { profile, statement, proof, issuer_attestation, holder_vk, holder_signature })
+    }
+}
+
+impl UniformBlindVcMachinePresentation {
+    /// `UVP1` with `profile = BinZkProfile::Common128.id()` and a canonical `BinExt192` `SLP1` proof.
+    pub fn to_wire_bytes(&self) -> Result<Vec<u8>, WireError> {
+        let att = &self.issuer_attestation;
+        if att.issuer_epoch != self.statement.issuer_epoch || att.cred_root != self.statement.cred_root {
+            return Err(WireError::Invalid("attestation and statement disagree"));
+        }
+        let mut w = WireWriter::new();
+        w.raw(MAGIC);
+        w.u8(BinZkProfile::Common128.id());
+        w.words(&self.statement.pub_io());
+        put_signature(&mut w, &att.issuer_vk, &att.signature)?;
+        put_signature(&mut w, &self.holder_vk, &self.holder_signature)?;
+        let proof = self.proof.to_wire_bytes();
+        if proof.len() > SlabCircuitProof::MAX_WIRE_BYTES {
+            return Err(WireError::Limit("SLP1 proof"));
+        }
+        w.blob(&proof);
+        finish(w)
+    }
+
+    /// Decode one untrusted `Common128` machine presentation (`UVP1` with `Common128` profile id).
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(MAGIC.len())? != MAGIC {
+            return Err(WireError::Invalid("UVP1 magic"));
+        }
+        if BinZkProfile::from_id(r.u8()?) != Some(BinZkProfile::Common128) {
+            return Err(WireError::Invalid("UVP1 machine presentation requires Common128 profile"));
+        }
+        let statement = get_statement(&mut r)?;
+        let (issuer_vk, signature) = get_signature(&mut r)?;
+        let (holder_vk, holder_signature) = get_signature(&mut r)?;
+        let proof_bytes = r.blob(SlabCircuitProof::MAX_WIRE_BYTES)?;
+        r.end()?;
+        let proof = SlabCircuitProof::<dsig_binfield::BinExt192>::decode(proof_bytes)
+            .ok_or(WireError::Invalid("invalid BinExt192 SLP1 proof"))?;
+        if proof.to_wire_bytes() != proof_bytes {
+            return Err(WireError::Invalid("non-canonical BinExt192 SLP1 proof"));
+        }
+        let issuer_attestation = IssuerRootAttestation {
+            issuer_vk,
+            issuer_epoch: statement.issuer_epoch,
+            cred_root: statement.cred_root,
+            signature,
+        };
+        Ok(Self { statement, proof, issuer_attestation, holder_vk, holder_signature })
     }
 }
 

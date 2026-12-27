@@ -43,29 +43,10 @@ fn a_shared_account_batch_requires_its_venues_proof() {
     let process = piece.process();
     let mint = MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(piece)).to_bytes()) };
 
-    // Construct the presentation from the issuer's next tree, exactly as
-    // a holder would after seeing that word. The vote follows it in order.
-    let config = crate::config::RoleConfig::load(&generated.sequencer).unwrap().credentials.unwrap();
-    let mut issuer = Office::open(&config, 20_000).unwrap();
-    let (attrs, blind) = ([34, 756, 1, 0, 20_000, 0xa11ce], [1, 2, 3]);
-    let slot = issuer.enroll(attrs, vc_hold(&blind)).unwrap();
-    let mut doors = t.state.doors.as_deref().unwrap().clone();
-    let rules = t.member.doors.as_ref().unwrap();
-    let word = issuer.next(&doors.told(), &t.member.inst, 20_000).unwrap().unwrap();
-    let enroll = DoorAct::Word { word_hex: hex::encode(word.to_bytes()) };
-    doors.act(rules, &enroll).unwrap();
-    let told = doors.describe(rules);
-    let credential = holder::credential(&told, &doors.tree().unwrap(), slot, attrs, blind);
-    let proof = holder::act(&holder::policy(&told, "poll"), &credential, b"poll", 1, &vote_subject(1, 1), 23).unwrap();
-    let vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(proof.to_bytes().unwrap()) };
-    let a = t.batch(&[], vec![
-        item(setup), item(first), item(replacement), mint,
-        MempoolAction::Door { act: enroll }, MempoolAction::Door { act: vote },
-    ], &[]);
+    let a = t.batch(&[], vec![item(setup), item(first), item(replacement), mint], &[]);
     assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
     assert_eq!(t.state.names.v2.machine.entry(&key).unwrap().seq, 2);
     assert_eq!(t.state.studio.process(0), Some(&process));
-    assert_eq!(a.results[5].as_ref().unwrap()["tally"], json!([0, 1]));
     assert_eq!(t.commitment(&names::account()), wide(&names::commitment(&t.state.names, &t.state.studio, &t.state.doors_digest(&t.member))));
 
     let job = ProverJob::L1TransparentSpan {
@@ -84,7 +65,93 @@ fn a_shared_account_batch_requires_its_venues_proof() {
     let mut damaged = proof_words.clone();
     damaged[proof_words.len() / 2] ^= 1;
     assert!(verify(&damaged).is_err());
-    crate::l1::tests::settle_all(dir, generated.keys_dir, m, [key, book], vec![(&a, proof_words, None)]);
+
+    // Bound two-shape credential door (`credential_word` + `credential_leg`): enroll + vote
+    // discharge through ClosingBook lane 18 (`Proof::Proven`) -> ProverJob::Root on the vault.
+    let config = crate::config::RoleConfig::load(&generated.sequencer).unwrap().credentials.unwrap();
+    let mut issuer = Office::open(&config, 20_000).unwrap();
+    let (attrs, blind) = ([34, 756, 1, 0, 20_000, 0xa11ce], [1, 2, 3]);
+    let slot = issuer.enroll(attrs, vc_hold(&blind)).unwrap();
+    let bound_account = t
+        .member
+        .doors
+        .as_ref()
+        .unwrap()
+        .bound
+        .as_ref()
+        .expect("bound credential door enabled on L1ZkProof")
+        .account;
+    let modes = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
+    assert!(
+        modes.iter().any(|v| v["venue"] == "credentials"
+            && v["address"] == hex::encode(address_of(&bound_account))
+            && v["proofMode"] == "l1_proof"
+            && v["l1Proved"] == true),
+        "{modes:?}"
+    );
+    let issued_before = {
+        let rules = t.member.doors.as_ref().unwrap();
+        t.state.doors.as_ref().unwrap().told_with(rules, &t.state.ledger)
+    };
+    let enroll = issuer.next_act(&issued_before, &t.member.inst, 20_000).unwrap().unwrap();
+    let t0 = std::time::Instant::now();
+    let b_word = t.batch(&[], vec![MempoolAction::Door { act: enroll }], &[]);
+    eprintln!("R3 timing: bound credential_word batch assembly+prove = {:.2}s", t0.elapsed().as_secs_f64());
+    assert!(b_word.results[0].is_ok(), "{:?}", b_word.results);
+    assert_eq!(b_word.proofs.len(), 1);
+    assert!(matches!(b_word.proofs[0], Proof::Proven(_)));
+
+    let told = {
+        let rules = t.member.doors.as_ref().unwrap();
+        t.state.doors.as_ref().unwrap().describe_with(rules, &t.member, &t.state.ledger)
+    };
+    assert_eq!(told["account"], json!(hex::encode(address_of(&bound_account))));
+    let credential = holder::credential(&told, &t.state.doors.as_ref().unwrap().tree().unwrap(), slot, attrs, blind);
+    // Legacy Standard128 presentation must be refused on a bound L1-proved credential door.
+    let legacy = holder::act(&holder::policy(&told, "poll"), &credential, b"poll", 1, &vote_subject(1, 1), 22).unwrap();
+    let legacy_vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(legacy.to_bytes().unwrap()) };
+    assert!(t.batch(&[], vec![MempoolAction::Door { act: legacy_vote }], &[]).results[0].is_err());
+
+    let bound_proof = holder::act_vote_bound(&holder::policy(&told, "poll"), &credential, t.member.inst, bound_account, 1, 1, &vote_subject(1, 1), 23).unwrap();
+    let vote = DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(bound_proof.to_bytes().unwrap()) };
+    let t1 = std::time::Instant::now();
+    let b_vote = t.batch(&[], vec![MempoolAction::Door { act: vote }], &[]);
+    eprintln!("R3 timing: bound credential_leg vote batch assembly+prove = {:.2}s", t1.elapsed().as_secs_f64());
+    assert!(b_vote.results[0].is_ok(), "{:?}", b_vote.results);
+    assert_eq!(b_vote.results[0].as_ref().unwrap()["tally"], json!([0, 1]));
+    assert_eq!(b_vote.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    assert_eq!(b_vote.proofs.len(), 1);
+    assert!(matches!(b_vote.proofs[0], Proof::Proven(_)));
+
+    // Close both bound credential batches through ClosingBook lane 18 (`prove_span`) ->
+    // `ProverJob::Root` (`root_book().prove_l1`) and settle all three batches on the real
+    // LiteSVM vault, asserting on-chain refusal of omitted and single-word-corrupted proofs.
+    let root_k = crate::core::root_key().unwrap();
+    let fold_keys = crate::core::tree_keys().unwrap();
+    let rbook = crate::core::root_book().unwrap();
+    let root_prove = |label: &str, batch: &Assembled, seed: [u8; 32]| -> Vec<u64> {
+        let inside = crate::core::taken_in(&batch.proofs).collect::<Vec<_>>();
+        let child = crate::core::prove_span(&batch.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
+        assert!(child.claims.is_empty(), "{label} closing left claims");
+        rbook
+            .prove_l1(&batch.tape.inst, &fold_keys, &child, panzk_zkvm::solana_squared::step::l1::Opening1::EVERYDAY, seed)
+            .unwrap()
+            .words()
+            .unwrap()
+    };
+    let word_root_words = root_prove("word", &b_word, [91; 32]);
+    let vote_root_words = root_prove("vote", &b_vote, [92; 32]);
+    crate::l1::tests::settle_batches(
+        dir,
+        generated.keys_dir,
+        m,
+        vec![
+            ([key, book], &a, proof_words, None),
+            (root_k.clone(), &b_word, word_root_words, None),
+            (root_k, &b_vote, vote_root_words, None),
+        ],
+        true,
+    );
 }
 
 /// Browser job to raw ENQUEUE accounts. No injected Deposit and no

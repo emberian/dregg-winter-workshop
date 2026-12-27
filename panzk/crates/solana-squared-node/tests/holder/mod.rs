@@ -2,7 +2,10 @@
 //! What the holder of a credential makes of the JSON under `/credentials`, and of nothing else.
 
 use dsig_binfield::BinZkProfile;
-use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, Presentation, present, scope_id};
+use panzk_zkvm::solana_squared::credentials::{Admission, Credential, CredentialPolicy, Presentation, present, present_machine, scope_id};
+use panzk_zkvm::solana_squared::shielded_note::{bytes as root_bytes, words as root_words};
+use panzk_zkvm::solana_squared::step::Root;
+use panzk_zkvm::solana_squared::step::closing::credential_door::{claim_binding, vote_binding};
 use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
 use panzk_zkvm::uniform_blind_vc::{IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH};
 use serde_json::Value;
@@ -61,4 +64,26 @@ pub fn credential(told: &Value, tree: &Value, slot: u64, attrs: [u64; 6], blind:
 pub fn act(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Result<Admission, String> {
     let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32])?;
     Ok(Admission { presentation: Presentation::UniformBlind(presentation), innocence: None })
+}
+
+/// A recursive `Common128` machine admission bound to a `CredentialDoor` vote action.
+#[allow(clippy::too_many_arguments)]
+pub fn act_vote_bound(
+    p: &CredentialPolicy, c: &Credential, inst: Root, door_account: Root, poll: u64, choice: u64, subject: &[u8; 32], seed: u8,
+) -> Result<Admission, String> {
+    let scope = scope_id(&p.venue, b"poll", poll);
+    let binding = root_bytes(&vote_binding(inst, door_account, poll, choice, root_words(&scope)));
+    let presentation = present_machine(p, c, &scope, subject, &binding, None, [seed; 32])?;
+    Ok(Admission { presentation: Presentation::UniformBlindMachine(presentation), innocence: None })
+}
+
+/// A recursive `Common128` machine admission bound to a `CredentialDoor` faucet claim action.
+#[allow(clippy::too_many_arguments)]
+pub fn act_claim_bound(
+    p: &CredentialPolicy, c: &Credential, inst: Root, door_account: Root, day: u64, to: &[u8; 32], subject: &[u8; 32], seed: u8,
+) -> Result<Admission, String> {
+    let scope = scope_id(&p.venue, b"faucet", day);
+    let binding = root_bytes(&claim_binding(inst, door_account, day, root_words(to), root_words(&scope)));
+    let presentation = present_machine(p, c, &scope, subject, &binding, None, [seed; 32])?;
+    Ok(Admission { presentation: Presentation::UniformBlindMachine(presentation), innocence: None })
 }

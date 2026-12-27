@@ -4,6 +4,7 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal, onC
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
+import { directoryProof } from "../lib/directory_proof";
 import { type Door, directory, directoryWrite, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
 import { FlowSettlement } from "./flow_settlement";
@@ -36,9 +37,10 @@ type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
 
 export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
-  const writable = () => directoryWrite(chain, "credentials");
-
   const { issuerResult: current, issuer: now, refreshIssuer: refetch, issuerLoading } = directory(chain);
+  const writable = () =>
+    (chain.runs().proved && chain.status()?.settled_by === "proof" && directoryProof(chain.state(), now()?.account, "credentials"))
+    || directoryWrite(chain, "credentials");
   const [device, setDevice] = createSignal(false);
   const doors = () => doorIds.filter(d => now()?.venues[d] != null);
   const door = (): Door => doors().find(id => id === p.at) ?? "faucet";
@@ -116,6 +118,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                   <div>
                     <h3>Unlinkable market pass</h3>
                     <p>Prove you qualify on every trade. The pool receives zero for both scope and tag, so it cannot match trades by credential.</p>
+                    <p class="fine">Poll votes and faucet claims are proved on L1. Gated pool admission is still checked by committee members.</p>
                     <p class="fine">Amounts, timing and rare disclosed details can still identify you. Check what the pool requests before trading.</p>
                   </div>
                 </Show>
@@ -313,7 +316,7 @@ function Faucet(p: Acts & { which: string | undefined }) {
   const go = doing(claim(mine, true)), other = doing(claim(() => p.session.credentials.elsewhere(), false));
   return <Panel title="The faucet, once a day for each credential" note={`${p.desk.faucet.lamports ? sol(p.desk.faucet.lamports) + " a claim. " : ""}${some(p.desk.faucet.acted, "claim")} today.`}>
     <div class="form">
-      <p class="fine">The faucet sees the receiving address and your daily tag. A failed payout can still use up today’s claim. Retry with the same address.</p>
+      <p class="fine">The L1 proof records your daily claim tag and receiving address on the credential door. A separate faucet service reads that proved claim and sends the payment. A failed payout can still use up today’s claim; retry with the same address.</p>
       <Go of={go} name="Claim for my account" busy="Proving on this device…" />
       <Show when={p.which !== undefined && paid()?.day === p.desk.faucet.window && paid()?.which === p.which}>
         <details><summary>Today’s tag</summary><Copy text={paid()!.tag} what="the tag" /></details>

@@ -450,8 +450,8 @@ export function createSession(chain: Chain) {
     enroll: async (attrs: readonly string[]): Promise<Standing> => { const { account, f } = feature(); return f.enroll({ account, attrs }); },
     preview: async (request: { policy: Policy; act: Act }): Promise<Review | undefined> => { feature(); return keeper?.preview(request); },
     handed,
-    doors: () => new Doors(chain.node(), { present: async ({ policy, act }): Promise<Presented> => {
-      const current = generation, { account, f } = feature(), { admission, ...rest } = await f.present({ account, policy, act }), made = { ...rest, admission: hex(admission) };
+    doors: () => new Doors(chain.node(), { present: async ({ policy, act, boundAccount }): Promise<Presented> => {
+      const current = generation, { account, f } = feature(), { admission, ...rest } = await f.present({ account, policy, act, ...(boundAccount ? { boundAccount } : {}) }), made = { ...rest, admission: hex(admission) };
       if (current !== generation) throw new Error("Wallet changed. Check the credential again.");
       setHanded(made.admission);
       return made;

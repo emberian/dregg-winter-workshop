@@ -69,7 +69,7 @@ impl Network {
     }
 
     fn told(&self) -> Value {
-        self.doors().describe(self.t.member.doors.as_ref().unwrap())
+        self.doors().describe_with(self.t.member.doors.as_ref().unwrap(), &self.t.member, &self.t.state.ledger)
     }
 
     /// Run a batch of `acts` at the doors: what each was told.
@@ -84,10 +84,15 @@ impl Network {
         a.results
     }
 
+    fn told_issued(&self) -> crate::doors::Told {
+        let e = self.t.member.doors.as_ref().unwrap();
+        self.doors().told_with(e, &self.t.state.ledger)
+    }
+
     /// The issuer says what it has to say on `day`, if anything.
     fn word(&mut self, day: u64) -> bool {
-        let Some(w) = self.office.next(&self.doors().told(), &self.t.member.inst, day).unwrap() else { return false };
-        assert_eq!(self.acts(vec![DoorAct::Word { word_hex: hex::encode(w.to_bytes()) }]).remove(0).unwrap()["era"], json!(day.to_string()));
+        let Some(act) = self.office.next_act(&self.told_issued(), &self.t.member.inst, day).unwrap() else { return false };
+        assert_eq!(self.acts(vec![act]).remove(0).unwrap()["era"], json!(day.to_string()));
         true
     }
 
@@ -96,12 +101,22 @@ impl Network {
     }
 
     fn claim(&self, c: &Credential, day: u64, to: [u8; 32], seed: u8) -> DoorAct {
-        let a = act(&policy(&self.told(), "faucet"), c, b"faucet", day, &claim_subject(b"faucet", day, &to), seed).unwrap();
+        let subj = claim_subject(b"faucet", day, &to);
+        let a = if let Some(b) = self.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
+            holder::act_claim_bound(&policy(&self.told(), "faucet"), c, self.t.member.inst, b.account, day, &to, &subj, seed).unwrap()
+        } else {
+            act(&policy(&self.told(), "faucet"), c, b"faucet", day, &subj, seed).unwrap()
+        };
         DoorAct::Claim { window: day, to_hex: hex::encode(to), admission_hex: hex::encode(a.to_bytes().unwrap()) }
     }
 
     fn vote(&self, c: &Credential, choice: u64, seed: u8) -> DoorAct {
-        let a = act(&policy(&self.told(), "poll"), c, b"poll", 1, &vote_subject(1, choice), seed).unwrap();
+        let subj = vote_subject(1, choice);
+        let a = if let Some(b) = self.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
+            holder::act_vote_bound(&policy(&self.told(), "poll"), c, self.t.member.inst, b.account, 1, choice, &subj, seed).unwrap()
+        } else {
+            act(&policy(&self.told(), "poll"), c, b"poll", 1, &subj, seed).unwrap()
+        };
         DoorAct::Vote { poll: 1, choice, admission_hex: hex::encode(a.to_bytes().unwrap()) }
     }
 }
@@ -123,11 +138,15 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     }
     assert!(n.office.enroll(CHILD.0, vc_hold(&ALICE.1)).unwrap_err().contains("blinding factor"));
     // A word that somebody changed, one that was said before, and one of another ledger.
-    let w = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY).unwrap().unwrap();
+    let issued = n.told_issued();
+    let w = n.office.next(&issued, &n.t.member.inst, TODAY).unwrap().unwrap();
     let mut bent = w.clone();
     bent.leaves[0][0] ^= 1;
-    let elsewhere = n.office.next(&n.doors().told(), &[9; 4], TODAY).unwrap().unwrap();
-    let said = |w: &crate::doors::Word| DoorAct::Word { word_hex: hex::encode(w.to_bytes()) };
+    let elsewhere = n.office.next(&issued, &[9; 4], TODAY).unwrap().unwrap();
+    let said = |word: &crate::doors::Word| {
+        let issuer_auth = issued.bound.as_ref().map(|tb| n.office.sign_word_auth(tb, &n.t.member.inst, word.era, &word.root).unwrap());
+        DoorAct::Word { word_hex: hex::encode(word.to_bytes()), issuer_auth }
+    };
     let r = n.acts(vec![said(&bent), said(&elsewhere), said(&w), said(&w)]);
     refused(&r[0], "did not sign");
     refused(&r[1], "did not sign");
@@ -135,6 +154,7 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     refused(&r[3], "not the issuer's next word");
     let told = n.told();
     assert_eq!((&told["enrolled"], &told["venues"]["pool"], num(&told["era"])), (&json!(3), &Value::Null, TODAY));
+    assert!(told["account"].as_str().is_some());
 
     // Alice claims, and in the same batch and the next one again, for another address and by another proof.
     let (alice, child, bob) = (n.held(0, ALICE), n.held(1, CHILD), n.held(2, BOB));
@@ -154,13 +174,27 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     // Under age: no proof of what the venue asks, and one of less is refused.
     let (p, to) = (policy(&told, "faucet"), claim_subject(b"faucet", TODAY, &home));
     assert!(act(&p, &child, b"faucet", TODAY, &to, 5).unwrap_err().contains("first attribute"));
-    let less = act(&panzk_zkvm::solana_squared::credentials::CredentialPolicy { range: (0, 150), ..p }, &child, b"faucet", TODAY, &to, 6).unwrap();
+    let wide_p = panzk_zkvm::solana_squared::credentials::CredentialPolicy { range: (0, 150), ..p };
+    let less = if let Some(b) = n.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
+        holder::act_claim_bound(&wide_p, &child, n.t.member.inst, b.account, TODAY, &home, &to, 6).unwrap()
+    } else {
+        act(&wide_p, &child, b"faucet", TODAY, &to, 6).unwrap()
+    };
     let less = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(less.to_bytes().unwrap()) };
     refused(&n.acts(vec![less])[0], "what this venue asks of the first attribute");
 
     let r = n.acts(vec![n.vote(&alice, 1, 7), n.vote(&alice, 0, 8), n.vote(&bob, 0, 9)]);
-    assert_eq!((&r[0].as_ref().unwrap()["tally"], &r[2].as_ref().unwrap()["tally"]), (&json!([0, 1]), &json!([1, 1])));
+    assert_eq!(r[0].as_ref().unwrap()["tally"], json!([0, 1]));
     refused(&r[1], ACTED);
+    if n.t.member.doors.as_ref().unwrap().bound.is_some() {
+        // Bound credential actions need the first ClosingBook slot on the raw batch,
+        // so a second valid action in the same batch is deferred to the next batch.
+        refused(&r[2], NO_ROOM);
+        let r2 = n.acts(vec![n.vote(&bob, 0, 9)]);
+        assert_eq!(r2[0].as_ref().unwrap()["tally"], json!([1, 1]));
+    } else {
+        assert_eq!(r[2].as_ref().unwrap()["tally"], json!([1, 1]));
+    }
 
     // The operator revokes Bob. His proof of before is good for nothing, and the proofs of others are made again.
     let late = n.claim(&bob, TODAY, home, 10);
@@ -252,7 +286,7 @@ fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
     let g = Gated::new(&mut n);
     let step = g.step(&n.t.member.inst, &n.t.state, 600);
     let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
-    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()) } };
+    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()), issuer_auth: None } };
     let envelope = MempoolAction::SealedGgEnvelope {
         envelope_wire_hex: hex::encode(SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes()),
         payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
@@ -289,7 +323,7 @@ fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
 fn what_comes_in_at_a_door_goes_through_with_everything_else() {
     let mut n = Network::for_test(Exercise::NativeEvm { pool: true });
     let g = Gated::new(&mut n);
-    let speaks = |w: crate::doors::Word| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()) } };
+    let speaks = |w: crate::doors::Word| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()), issuer_auth: None } };
     let tomorrow = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap());
     let claims = MempoolAction::Door { act: n.claim(&g.alice, TODAY, [0xA1; 32], 1) };
     let votes = MempoolAction::Door { act: n.vote(&g.alice, 1, 2) };
@@ -486,11 +520,292 @@ fn doors_require_standard128_and_reject_everyday80_presentations() {
         ..p128.clone()
     };
     let a80 = act(&p80, &alice, b"faucet", TODAY, &claim_subject(b"faucet", TODAY, &home), 1).unwrap();
-    let bad = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(a80.to_bytes().unwrap()) };
+    let bad80 = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(a80.to_bytes().unwrap()) };
+    let a128_legacy = act(&p128, &alice, b"faucet", TODAY, &claim_subject(b"faucet", TODAY, &home), 3).unwrap();
+    let bad_legacy = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(a128_legacy.to_bytes().unwrap()) };
     let good = n.claim(&alice, TODAY, home, 2);
-    let r = n.acts(vec![bad, good]);
-    refused(&r[0], "does not hold here");
-    assert!(r[1].is_ok(), "Standard128 presentation must be accepted: {:?}", r[1]);
+    let r = n.acts(vec![bad80, bad_legacy, good]);
+    refused(&r[0], "does not take this kind of credential");
+    refused(&r[1], "does not take this kind of credential");
+    assert_eq!(r[2].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+}
+
+/// Opus D2/D3/D5 controls:
+/// - D2: a manifest whose `issuer_account_hex` / `issuer_vk_pop_hex` is not a genuine one-time
+///   signature key (or mismatches the genesis ledger) is refused at load time (`Env::new`);
+/// - D3: an issuer `Word` signed BEFORE a voter votes still succeeds AFTER that vote lands
+///   (votes cannot grief or starve enrollment/revocation);
+/// - D5: when Bob enrolls concurrently while Alice is proving against the previous root, Alice's
+///   stale vote is refused and succeeds cleanly after re-proving against the updated list.
+#[test]
+fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_concurrent_enroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false, credentials: true, gated_pool: false,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+
+    // D2: corrupted PoP signature or mismatched issuer_first_vk / genesis account refused at load.
+    let mut bad_pop = made.manifest.clone();
+    let cfg = bad_pop.genesis_credentials.as_mut().unwrap();
+    let mut pop = hex::decode(cfg.issuer_vk_pop_hex.as_ref().unwrap()).unwrap();
+    pop[0] ^= 1;
+    cfg.issuer_vk_pop_hex = Some(hex::encode(pop));
+    assert!(Env::new(&bad_pop, None, &dir.path().join("bad-pop")).is_err());
+
+    let mut bad_vk = made.manifest.clone();
+    bad_vk.genesis_credentials.as_mut().unwrap().issuer_first_vk_hex = Some("11".repeat(32));
+    assert!(Env::new(&bad_vk, None, &dir.path().join("bad-vk")).is_err());
+
+    // D3 + D5 on a live bound network.
+    let mut n = Network::new(false);
+    assert!(n.word(TODAY));
+    assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
+    assert!(n.word(TODAY));
+    let alice = n.held(0, ALICE);
+
+    // Prepare Bob's enrollment + issuer Word BEFORE Alice votes!
+    assert_eq!(n.office.enroll(BOB.0, vc_hold(&BOB.1)), Ok(1));
+    let pre_signed_bob_word = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY).unwrap().unwrap();
+
+    // One-time signature hygiene: retrying `next_act` at the same `issuer_nonce` (even after a
+    // third visitor enrolls before Bob's word commits) MUST return the exact same signed Word
+    // rather than signing a second digest under the same one-time leaf.
+    let carol = ([29, 756, 1, 0, TODAY, 0xca701], [9, 8, 7]);
+    assert_eq!(n.office.enroll(carol.0, vc_hold(&carol.1)), Ok(2));
+    let retried_word = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY).unwrap().unwrap();
+    assert_eq!(retried_word, pre_signed_bob_word, "retry at same issuer_nonce must reuse the persisted signed word");
+
+    // Alice votes first (advancing door nonce, tally_root, and tags_root).
+    let alice_vote = n.vote(&alice, 0, 1);
+    assert_eq!(n.acts(vec![alice_vote])[0].as_ref().unwrap()["tally"], json!([1, 0]));
+
+    // D3: pre-signed Bob Word STILL lands cleanly despite Alice's interleaved vote!
+    assert_eq!(n.acts(vec![pre_signed_bob_word])[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+
+    // D5: Bob prepares a vote against Bob's root, then Carol's already-enrolled word lands at issuer_nonce + 1.
+    let bob_old = n.held(1, BOB);
+    let bob_stale_vote = n.vote(&bob_old, 1, 2);
+    assert!(n.word(TODAY));
+    refused(&n.acts(vec![bob_stale_vote])[0], "renewed its list");
+    // Re-fetch list and re-prove against the new root -> succeeds cleanly!
+    let bob_fresh = n.held(1, BOB);
+    let r = n.acts(vec![n.vote(&bob_fresh, 1, 3)]);
+    assert_eq!(r[0].as_ref().unwrap()["tally"], json!([1, 1]));
+    assert_eq!(r[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+}
+
+/// Opus P1/P2 controls:
+/// - At most ONE bound credential action (`Vote`/`Claim`) per batch on BOTH `prove = true`
+///   and `prove = false` (a second valid action gets `NO_ROOM` so the sequencer places it in
+///   the next batch);
+/// - A `Word` + `Vote` in the SAME batch both succeed and `core::prove_span` closes the
+///   `requires_first()` `Vote` directly against the raw batch before `Word`;
+/// - Public `AcrossInstances` with `AcrossProof::Proven(SSQVC001)` or targeting the bound
+///   credential door account directly is refused.
+#[test]
+fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
+    let mut n = Network::new(false);
+    assert!(n.word(TODAY));
+    assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
+    assert_eq!(n.office.enroll(BOB.0, vc_hold(&BOB.1)), Ok(1));
+    assert!(n.word(TODAY));
+    let alice = n.held(0, ALICE);
+    let bob = n.held(1, BOB);
+
+    // P2: Draft::offer (prove = false) refuses a second valid credential action with NO_ROOM.
+    let mut draft = Draft::new(&mut n.t.member, &n.t.state, &[]).unwrap();
+    let v1 = MempoolAction::Door { act: n.vote(&alice, 0, 21) };
+    let v2 = MempoolAction::Door { act: n.vote(&bob, 1, 22) };
+    assert!(draft.offer(&mut n.t.member, v1.clone().into()).is_ok());
+    let err = draft.offer(&mut n.t.member, v2.clone().into()).unwrap_err();
+    assert!(err.starts_with(NO_ROOM), "expected NO_ROOM on prove=false 2nd action, got: {err}");
+
+    // Also verify the same batch on prove = true (`Two::batch` checks BOTH sequencer prove=true
+    // and member prove=false replay!).
+    let r = n.acts(vec![n.vote(&alice, 0, 21), n.vote(&bob, 1, 22)]);
+    assert_eq!(r[0].as_ref().unwrap()["tally"], json!([1, 0]));
+    refused(&r[1], NO_ROOM);
+
+    // P1: Combine a `Word` (Carol enroll, claim 0) BEFORE a `Vote` (Bob, claim 1) in ONE batch!
+    // Word appears BEFORE Vote in the batch's claims, yet `prove_span` MUST close
+    // `Vote` (`requires_first`, claim 1) FIRST against the raw `small` batch, then `Word` (claim 0) second!
+    let carol = ([29, 756, 1, 0, TODAY, 0xca702], [13, 14, 15]);
+    assert_eq!(n.office.enroll(carol.0, vc_hold(&carol.1)), Ok(2));
+    let carol_word = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY).unwrap().unwrap();
+    let DoorAct::Word { ref word_hex, .. } = carol_word else { unreachable!() };
+    let decoded_word = crate::doors::Word::from_bytes(&hex::decode(word_hex).unwrap()).unwrap();
+    let mut preview_doors = n.doors().clone();
+    preview_doors
+        .apply(n.t.member.doors.as_ref().unwrap(), &crate::doors::Entry::Word(Box::new(decoded_word)))
+        .unwrap();
+    let bob_after_carol = holder::credential(&n.told(), &preview_doors.tree().unwrap(), 1, BOB.0, BOB.1);
+    let bob_vote = n.vote(&bob_after_carol, 1, 23);
+    let combined = n.t.batch(
+        &[],
+        vec![MempoolAction::Door { act: carol_word }, MempoolAction::Door { act: bob_vote }],
+        &[],
+    );
+    assert_eq!(combined.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+    assert_eq!(combined.results[1].as_ref().unwrap()["tally"], json!([1, 1]));
+    assert_eq!(combined.proofs.len(), 2);
+    let word_call = match &combined.proofs[0] {
+        Proof::Proven(c) => {
+            assert!(!c.requires_first(), "Word (claim 0) must NOT be requires_first()");
+            c.clone()
+        }
+        other => panic!("expected Proof::Proven for Word, got {other:?}"),
+    };
+    let vote_call = match &combined.proofs[1] {
+        Proof::Proven(c) => {
+            assert!(c.requires_first(), "Vote (claim 1) must be requires_first()");
+            c.clone()
+        }
+        other => panic!("expected Proof::Proven for Vote, got {other:?}"),
+    };
+    let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&combined.proofs).collect();
+    let closed_span = crate::core::prove_span(&combined.tape, "small", &shown, false).unwrap();
+    closed_span.holds().unwrap();
+
+    // P2: External AcrossInstances carrying SSQVC001 (`requires_first`) or targeting the door account is refused.
+    let b = n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().clone();
+    for (label, target, wire_bytes) in [
+        ("direct door account (word)", b.account, word_call.node_bytes()),
+        ("external SSQVC001 (requires_first)", [99; 4], vote_call.node_bytes()),
+    ] {
+        let across = MempoolAction::AcrossInstances {
+            salt: [77; 4],
+            legs: vec![crate::wire::AcrossLeg {
+                account: target,
+                commitment: [1; 4],
+                lamports: 0,
+                asset: NATIVE,
+                amount: 0,
+                shown: crate::wire::AcrossProof::Proven(hex::encode(wire_bytes)),
+            }],
+            fee: 0,
+        };
+        let res = n.t.batch(&[], vec![across], &[]).results;
+        assert!(res[0].is_err(), "{label} must be refused in public AcrossInstances: {res:?}");
+    }
+}
+
+/// Opus R1 + R4 control:
+/// - A bound credential door enforces `MAX_BOUND_TAGS = 65_536` identically on admission,
+///   replay, serialization, and deserialization (refusing the 65_537th tag);
+/// - A state populated to the exact `MAX_BOUND_TAGS` bound serializes and reloads cleanly
+///   with identical commitment and digest, printing measured restart reload latency.
+#[test]
+fn bound_door_tag_capacity_round_trip_and_refusal() {
+    let n = Network::new(false);
+    let env = n.t.member.doors.as_ref().unwrap();
+    let b = env.bound.as_ref().expect("bound door");
+    let mut d = crate::doors::Doors::new(env).unwrap();
+    for i in 0..crate::doors::MAX_BOUND_TAGS {
+        let mut tag = [0u8; 32];
+        tag[..8].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+        d.apply(env, &crate::doors::Entry::Voted { choice: 0, tag }).unwrap();
+    }
+    let mut extra = [0u8; 32];
+    extra[..8].copy_from_slice(&((crate::doors::MAX_BOUND_TAGS as u64) + 1).to_le_bytes());
+    let err_v = d.apply(env, &crate::doors::Entry::Voted { choice: 0, tag: extra }).unwrap_err();
+    assert!(err_v.contains("tag capacity"), "expected tag capacity refusal for vote, got: {err_v}");
+    let err_c = d.apply(env, &crate::doors::Entry::Claimed { window: TODAY, to: [9; 32], tag: extra }).unwrap_err();
+    assert!(err_c.contains("tag capacity"), "expected tag capacity refusal for claim, got: {err_c}");
+
+    let raw = d.to_bytes();
+    let t0 = std::time::Instant::now();
+    let reloaded = crate::doors::Doors::from_bytes(env, &raw, &[]).expect("state at MAX_BOUND_TAGS must reload");
+    let reload_ms = t0.elapsed().as_millis();
+    eprintln!(
+        "R1/R4 measurement: MAX_BOUND_TAGS={} serialized={}B reload={}ms",
+        crate::doors::MAX_BOUND_TAGS,
+        raw.len(),
+        reload_ms
+    );
+    assert_eq!(reloaded.leg_commitment(b), d.leg_commitment(b));
+    assert_eq!(reloaded.digest(env), d.digest(env));
+}
+
+/// Opus R2 control:
+/// With BOTH `directory: true` AND `credentials: true` on one proof-settled network,
+/// bound credential `Word`, `Vote`, and `Claim` transitions leave `names::account()`
+/// completely untouched (`nonce == 0`, genesis commitment unchanged), and a name
+/// registration on `names::account()` coexists cleanly with credential actions on the
+/// same network.
+#[test]
+fn bound_door_coexists_with_directory_without_touching_names_account() {
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use dsig_slab::micro_voleith::MicroVoleithProfile;
+    use oblivious_naming::job::Job;
+    use oblivious_naming::{ZeroRevealProofBackend, ZeroRevealTx};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 1,
+        max_rounds: 1,
+        ticket_bits: 0,
+        pool: false,
+        credentials: true,
+        directory: true,
+        gated_pool: false,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+    let sequencer = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
+    let member = Env::new(&made.manifest, None, &dir.path().join("2")).unwrap();
+    let state = DeskState::genesis(&member, &made.manifest).unwrap();
+    let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
+    let doors_config = made.manifest.genesis_credentials.clone().unwrap();
+    let vault = made.manifest.vault_address().unwrap();
+    let mut n = Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, doors_config, vault, _dir: dir };
+
+    // The vote/claim account coexists with a pinned directory. The
+    // optional pool would still have to mutate the directory's sanctions.
+    let mut gated = made.manifest.clone();
+    gated.genesis_credentials.as_mut().unwrap().gated_pool = true;
+    assert!(crate::doors::check_directory(&gated, true).is_err());
+    assert!(matches!(Env::new(&gated, None, &n._dir.path().join("gated")),
+        Err(e) if e.contains("gated pool")));
+
+    let names_before = {
+        let v = n.t.state.ledger.get(&crate::names::account()).unwrap().as_vk().unwrap();
+        (v.nonce, v.commitment, n.t.state.doors_digest(&n.t.member))
+    };
+    assert_eq!(names_before.2, crate::doors::NONE);
+
+    // Run bound credential Word + enroll + Word + Vote + Claim and verify names::account() never moves.
+    assert!(n.word(TODAY));
+    assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
+    assert!(n.word(TODAY));
+    let alice = n.held(0, ALICE);
+    assert_eq!(n.acts(vec![n.vote(&alice, 0, 31)])[0].as_ref().unwrap()["tally"], json!([1, 0]));
+    assert_eq!(n.acts(vec![n.claim(&alice, TODAY, [0x77; 32], 32)])[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
+
+    let names_after_cred = {
+        let v = n.t.state.ledger.get(&crate::names::account()).unwrap().as_vk().unwrap();
+        (v.nonce, v.commitment, n.t.state.doors_digest(&n.t.member))
+    };
+    assert_eq!(names_after_cred, names_before, "bound credential door actions must not touch names::account()");
+
+    // Register a name on the same network alongside the bound credential door.
+    let wallet = Wallet::from_seed(&[2; 32], &[2; 32]);
+    let job = Job {
+        secret: [2; 32],
+        random: [66; 32],
+        scope: crate::names::Names::scope(&n.t.member.inst),
+        guardians: [0; 32],
+        replaces: None,
+        account: [2; 32],
+        solana: [2; 32],
+        payment: wallet.address(&wallet.index(&[0; 8])).0,
+        name: "alice".into(),
+    };
+    let tx = ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(MicroVoleithProfile::Qrom128)).unwrap();
+    let res = n.t.batch(&[], vec![MempoolAction::Name { tx_hex: hex::encode(tx.to_bytes()) }], &[]).results;
+    assert!(res[0].is_ok(), "name registration alongside bound credential door failed: {res:?}");
+    assert_eq!(n.t.state.doors_digest(&n.t.member), crate::doors::NONE);
 }
 
 /// A `two_step_native` port-fixture program (`Proof::Proven`, ClosingBook lane 18) paid atomically
@@ -623,8 +938,8 @@ fn a_port_fixture_step_through_a_gated_pool_door_stays_good_when_the_issuer_spea
     let mut n = Network::new(true);
     let g = GatedPortFixture::new(&mut n);
     let step = g.step(&n.t.member.inst, &n.t.state, 600);
-    let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
-    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()) } };
+    let next = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
+    let speaks = MempoolAction::Door { act: next };
     let envelope = MempoolAction::SealedGgEnvelope {
         envelope_wire_hex: hex::encode(SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes()),
         payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,

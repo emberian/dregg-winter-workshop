@@ -9,7 +9,8 @@ use solana_squared_node::credentials::{claim_subject, vote_subject};
 
 #[path = "../holder/mod.rs"]
 mod holder;
-use holder::{ACTED, act, policy};
+use holder::{ACTED, act, act_claim_bound, act_vote_bound, hash as h32, policy};
+use panzk_zkvm::solana_squared::shielded_note::words as root_words;
 
 const FAUCET: &str = "credential-faucet";
 
@@ -37,12 +38,27 @@ impl<'a> Holder<'a> {
     fn claim(&self, to: [u8; 32], seed: u8) -> Result<Value, String> {
         let told = self.told("/credentials");
         let day = num(&told["faucet"]["window"]);
-        let a = act(&policy(&told, "faucet"), &self.credential(), b"faucet", day, &claim_subject(b"faucet", day, &to), seed).unwrap();
+        let subj = claim_subject(b"faucet", day, &to);
+        let a = if let Some(acct) = told["account"].as_str() {
+            let inst = root_words(&h32(&self.told("/network")["instance"]));
+            let door_acct = root_words(&hex::decode(acct).unwrap().try_into().unwrap());
+            act_claim_bound(&policy(&told, "faucet"), &self.credential(), inst, door_acct, day, &to, &subj, seed).unwrap()
+        } else {
+            act(&policy(&told, "faucet"), &self.credential(), b"faucet", day, &subj, seed).unwrap()
+        };
         self.n.post("/credentials/claim", &json!({ "kind": "faucet", "window": day.to_string(), "to": hex::encode(to), "admission": hex::encode(a.to_bytes().unwrap()) }))
     }
 
     fn vote(&self, choice: u64, seed: u8) -> Result<Value, String> {
-        let a = act(&policy(&self.told("/credentials"), "poll"), &self.credential(), b"poll", 1, &vote_subject(1, choice), seed).unwrap();
+        let told = self.told("/credentials");
+        let subj = vote_subject(1, choice);
+        let a = if let Some(acct) = told["account"].as_str() {
+            let inst = root_words(&h32(&self.told("/network")["instance"]));
+            let door_acct = root_words(&hex::decode(acct).unwrap().try_into().unwrap());
+            act_vote_bound(&policy(&told, "poll"), &self.credential(), inst, door_acct, 1, choice, &subj, seed).unwrap()
+        } else {
+            act(&policy(&told, "poll"), &self.credential(), b"poll", 1, &subj, seed).unwrap()
+        };
         self.n.post("/credentials/vote", &json!({ "poll": "1", "choice": choice, "admission": hex::encode(a.to_bytes().unwrap()) }))
     }
 }

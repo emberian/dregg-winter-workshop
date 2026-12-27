@@ -54,7 +54,7 @@ export type CredentialsFeature = { readonly [Credentials]: {
   /** Have the network's demonstration issuer enroll these attributes, and keep the credential. */
   readonly enroll: (input: { account: WalletAccount; attrs: readonly string[] }) => Promise<Standing>;
   /** Show a venue what it asks of a credential. The proof is made on this device, when the user has seen what it shows. `admission` is what is handed in. */
-  readonly present: (input: { account: WalletAccount; policy: Policy; act: Act }) => Promise<{ admission: Uint8Array; tag: string; scope: string; subject: string }>;
+  readonly present: (input: { account: WalletAccount; policy: Policy; act: Act; boundAccount?: string }) => Promise<{ admission: Uint8Array; tag: string; scope: string; subject: string }>;
 } };
 export type ReceiveFeature = { readonly [Receive]: { readonly version: "1.0.0"; readonly address: (nonce: bigint) => Promise<{ address: Uint8Array; ownerRoot: Uint8Array }> } };
 /** A payment as a ledger publishes it. */
@@ -195,9 +195,9 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
       [Credentials]: { version: "1.0.0" as const,
         list: async account => { own(account); return await transport.request({ method: "credentials" }) as CredentialSummary[]; },
         enroll: async ({ account, attrs }) => { own(account); return await transport.request({ method: "enroll", attrs: [...attrs] }) as Standing; },
-        present: async ({ account, policy, act }) => {
+        present: async ({ account, policy, act, boundAccount }) => {
           own(account);
-          const { admission, tag, scope, subject } = await transport.request({ method: "present", policy, act }) as Record<"admission" | "tag" | "scope" | "subject", string>;
+          const { admission, tag, scope, subject } = await transport.request({ method: "present", policy, act, ...(boundAccount ? { boundAccount } : {}) }) as Record<"admission" | "tag" | "scope" | "subject", string>;
           return { admission: unhex(admission), tag, scope, subject };
         } },
       [Receive]: { version: "1.0.0" as const, address: async nonce => {

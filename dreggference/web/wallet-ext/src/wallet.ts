@@ -196,7 +196,7 @@ export type PageRequest =
   | { method: "requestDisclosure"; about: DisclosureRequest }
   | { method: "credentials" }
   | { method: "enroll"; attrs: string[] }
-  | { method: "present"; policy: Policy; act: Act };
+  | { method: "present"; policy: Policy; act: Act; boundAccount?: string };
 
 /** A piece of the studio in bytes: `collection::Record` and `collection::Envelope`. */
 export type SeenPiece = { number: string; record: string; envelope: string };
@@ -528,7 +528,7 @@ export class Wallet {
       case "present":
         await this.#allow(origin, "credentials");
         await this.#unlocked(origin);
-        return this.#present(origin, JSON.parse(JSON.stringify({ policy: r.policy, act: r.act })) as { policy: Policy; act: Act });
+        return this.#present(origin, JSON.parse(JSON.stringify({ policy: r.policy, act: r.act, ...(r.boundAccount ? { boundAccount: r.boundAccount } : {}) })) as { policy: Policy; act: Act; boundAccount?: string });
       case "sign": return this.#sign(origin, r);
       default: throw new Error("Not a request this wallet knows.");
     }
@@ -1241,7 +1241,7 @@ export class Wallet {
   }
 
   /** Show what `policy` asks, for `act`. The user is told of each attribute what becomes of it. */
-  async present(request: { policy: Policy; act: Act }): Promise<Presented> {
+  async present(request: { policy: Policy; act: Act; boundAccount?: string }): Promise<Presented> {
     await this.#unlocked(OWN);
     return this.#present(OWN, request);
   }
@@ -1255,8 +1255,8 @@ export class Wallet {
     await this.#unlocked(OWN);
     return this.core.call<Review>({ review: { request: { present: { policy, act, ...await this.#holding(policy) } }, pins: await this.pins() } });
   }
-  async #present(origin: string, { policy, act }: { policy: Policy; act: Act }): Promise<Presented> {
-    return await this.#approved(origin, { present: { policy, act, ...await this.#holding(policy) } }) as Presented;
+  async #present(origin: string, { policy, act, boundAccount }: { policy: Policy; act: Act; boundAccount?: string }): Promise<Presented> {
+    return await this.#approved(origin, { present: { policy, act, ...(boundAccount ? { boundAccount } : {}), ...await this.#holding(policy) } }) as Presented;
   }
 
   /** A spend at a venue that asks for more than the spend names the venue's policy as its `gate`. The wallet adds the credential, and what the node publishes. */

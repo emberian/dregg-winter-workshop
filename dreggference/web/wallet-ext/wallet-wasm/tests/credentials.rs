@@ -535,3 +535,30 @@ fn two_input_gated_spend_proves_innocence_for_both_inputs() {
     let (_, bad_second) = shielded(&[], &[6, 9]);
     assert!(refused(&req(&bad_second)).contains("in its bad one"));
 }
+
+#[test]
+fn bound_account_present_emits_common128_machine_admission_without_leaking_secrets() {
+    open(&mut [7; 32]);
+    let mut l = everybody();
+    let (tree, alice) = (l.tree(), l.credential(1, ALICE, 0xA11CE));
+    let door_acct = [0xCD; 32];
+    let vote_req = json!({
+        "present": {
+            "policy": l.policy(None),
+            "act": { "vote": { "poll": "1", "choice": "0", "question": "Q?", "option": "Opt 0" } },
+            "credential": alice,
+            "tree": tree,
+            "boundAccount": hex(&door_acct),
+        }
+    });
+    let (bytes, told) = proved(&vote_req, 9);
+    let a = Admission::from_bytes(&bytes).expect("SQAD2 Common128 machine admission");
+    let pres = a.presentation.uniform_blind_machine().expect("Common128 machine presentation");
+    assert!(a.presentation.uniform_blind().is_none());
+    let scope = scope_id(&VENUE, b"poll", 1);
+    assert_eq!((h32(&told["scope"]), h32(&told["subject"])), (scope, vote_subject(1, 0)));
+    assert_eq!((pres.statement.scope, pres.statement.scope_tag), (scope, h32(&told["tag"])));
+    for secret in [&ALICE[5].to_le_bytes()[..], &blind(0xA11CE)[0].to_le_bytes(), &l.leaves[1]] {
+        assert!(!has(&bytes, secret) && !told.to_string().contains(&hex(secret)));
+    }
+}

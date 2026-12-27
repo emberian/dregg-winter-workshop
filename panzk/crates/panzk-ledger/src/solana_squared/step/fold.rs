@@ -97,7 +97,11 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::venue_circuit::general::LADDER_SHAPE;
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE])
+    use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, WORD_SHAPE};
+    SHAPES.iter().chain(&ROOMS).chain(&[
+        super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE,
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE,
+    ])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }

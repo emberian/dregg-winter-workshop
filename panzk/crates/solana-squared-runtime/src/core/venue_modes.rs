@@ -47,6 +47,15 @@ pub(crate) fn is_mosaic_account(env: &Env, ledger: &Ledger, key: &Root, venue: m
             .is_some_and(|a| a.vk == wide(&venue.registration().step_key()))
 }
 
+/// True only when L1 checks proofs with recursive roots and the dedicated bound
+/// credential door account actually holds its pinned two-shape `bound_vk()`
+/// (`[credential_word, credential_leg]`, `ClosingBook` lane 18).
+pub(crate) fn is_bound_credentials_account(env: &Env, ledger: &Ledger) -> bool {
+    env.proved
+        && env.code_below().is_ok()
+        && env.doors.as_ref().is_some_and(|d| d.has_proved_credentials(ledger))
+}
+
 impl ProofMode {
     fn rank(self) -> u8 {
         match self {
@@ -176,6 +185,11 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     // table openings, escrow and the shared commitment outside the proof.
     if state.names.v2.setup.is_some() {
         add("directoryV2", address_of(&crate::names::account()), Unproved);
+    }
+    if is_bound_credentials_account(env, &state.ledger)
+        && let Some(b) = env.doors.as_ref().and_then(|d| d.bound.as_ref())
+    {
+        add("credentials", address_of(&b.account), L1Proof);
     }
     if let Some(pool) = &env.pool {
         let mode = ProofMode::pool(env);

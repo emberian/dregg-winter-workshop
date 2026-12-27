@@ -235,3 +235,39 @@ test("a settlement asks for the public list, ignores supplied evidence and check
     bytes[i] ^= 1;
   }
 });
+
+test("Doors forwards boundAccount and retries once when concurrent enrollment renews the list", async () => {
+  const { Doors } = await import("../src/credentials.ts");
+  const acct = "cd".repeat(32);
+  let looks = 0, votes = 0;
+  const seen = [];
+  const node = {
+    async credentials() {
+      looks++;
+      return {
+        account: acct, issuer: ISSUER, schema: "7", era: "40", enrolled: looks,
+        venues: { faucet: asked, poll: asked, pool: null },
+        faucet: { window: "40", lamports: "1000", acted: 0 },
+        poll: { id: "1", question: "Q?", options: ["A", "B"], tally: [0, 0], acted: 0 },
+      };
+    },
+    async vote(body) {
+      votes++;
+      if (votes === 1) throw new Error("The issuer has renewed its list since this proof was made. Make it again.");
+      return { tag: "ee".repeat(32), tally: [1, 0], proofMode: "l1_proof" };
+    },
+  };
+  const holder = {
+    async present(req) {
+      seen.push(req);
+      return { admission: "aa", tag: "ee".repeat(32), scope: "bb".repeat(32), subject: "cc".repeat(32) };
+    },
+  };
+  const r = await new Doors(node, holder).vote(0);
+  assert.deepEqual(r.tally, [1, 0]);
+  assert.equal(looks, 2);
+  assert.equal(votes, 2);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].boundAccount, acct);
+  assert.equal(seen[1].boundAccount, acct);
+});

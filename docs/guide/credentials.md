@@ -53,7 +53,17 @@ ML-DSA-65 is available elsewhere as a key of an account: a quorum of devices und
 
 **A trade has no per-credential tag.** The generated pool uses `UNLINKABLE_TRADE_SCOPE`. Its scope and tag are both 32 zero bytes. Shown attributes can still identify a trader. Generated venues use the network's issuer unless the operator configures additional credential policies.
 
-**Everybody who makes a batch checks who came in.** A claim, a vote and a trade behind the pool's door are actions of the ledger. Each producer, each member of the committee and each node that makes the batch again checks the presentation, the tag and the note's innocence, and a batch that let somebody in whom the policy does not gets no certificate. For claims and votes a credential acts once in a scope, whichever node it goes to (`CredentialLedger.tag_once_in_history`). The digest of the used tags, the votes and the issuer's list is in the state of one account of the ledger, beside the directory of names. Solana's own check does not speak of admissions: it takes the committee's word, as it does for names.
+## What Solana checks for a poll or a faucet
+
+Look up `account` in `GET /credentials`. In `GET /state`, find the `venueProofs` entry for `credentials` at that address. When its `proofMode` is `l1_proof`, the door has its own ledger account. Solana checks the proof of the batch that changes it. The demo uses blinded credentials for this door.
+
+* **The issuer updates the list.** Its signing account authorizes the old and new tree roots, epochs and faucet scopes together. Within an epoch the faucet scope stays the same. An update leaves every spent tag, vote and claim in place.
+* **The holder votes or claims.** The wallet proves membership under the current root and epoch. The door checks the issuer, schema, scope, exact disclosure policy, capability and expiry. The demo checks that the holder is a person and that the hidden age is between 18 and 150 inclusive. A tag can be spent once in its scope. If the list changes before the proof arrives, the wallet needs a fresh path and proof.
+* **The proof binds the result.** A vote increments the chosen option. A claim increments the count and commits the day, recipient and tag to the claims log. The faucet reads the claim from a node and sends the payment separately.
+
+The two programs are `credential_word` and `credential_leg`. Their entry theorems are `word_sound`, `act_sound` and `verified_action` in `PanZk.Zkvm.SolanaSquaredCredentialLegSound`. The ledger step checks the issuer account signature. The proof of membership uses the holder's secret and the door's public capability.
+
+Committee members still check admission to a gated pool. The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
 
 ## Run a network with credentials
 
@@ -77,14 +87,16 @@ solana-squared credentials revoke   --config <sequencer.toml> --slot <place in t
 solana-squared credentials mark-bad --config <sequencer.toml> --place <place of the note>
 ```
 
-Both reach the ledger within seconds, by a word that the issuer signs. After a revocation no list from before counts, so a proof that was on its way is made again.
+The issuer signs an update for the next batch. Once a revocation takes effect, the old root no longer works.
 
 Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The clean set has room for 4,096 notes, and the owner of a later one cannot trade behind the door.
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
-* A batch takes sixteen names, claims and votes together.
+* A batch takes up to sixteen names, claims and votes together. A proof-bound door takes at most one vote or faucet claim in that batch. Its proof needs the first closing of the original batch.
+* A proof-bound door retains 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
+* A gated pool needs to change the shared sanctions list. It cannot run alongside a proof-bound directory. The poll and faucet can.
 * An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
 * A merge of up to eight notes needs none either, and the note it makes without one is not clean. With an admission that shows every merged note in the clean set and outside the bad one, two notes to a proof, the note it makes is clean (Lean `gated_merge_innocent`). The wallet merges only clean notes when it shows its credential.
 

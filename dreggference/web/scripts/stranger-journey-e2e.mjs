@@ -161,7 +161,8 @@ try {
   step(
     `live /network: name=${net.name}, settledBy=${net.settledBy}, credentials=${net.credentials}, agents=${net.agents}, notes=${net.notes}, flow=${Boolean(net.flow)}, markets=${net.markets}, contracts=${net.contracts}`,
   );
-  const credentials = net.credentials && directoryProof(initialState, (await fetchJson(nodeUrl + "/names")).key_hex, "credentials");
+  const credDesk = net.credentials ? await fetchJson(nodeUrl + "/credentials").catch(() => null) : null;
+  const credentials = Boolean(net.credentials && credDesk?.account && directoryProof(initialState, credDesk.account, "credentials"));
   if (REQUIRE_CREDENTIALS) assert.ok(credentials, "the node must prove credential changes on L1");
   if (REQUIRE_AGENT) assert.equal(net.agents, true, "--require-agent set but /network reports agents=false");
   const orders = net.flow && net.notes && flowProof(initialState);
