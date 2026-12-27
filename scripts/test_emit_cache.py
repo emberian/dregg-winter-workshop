@@ -439,6 +439,55 @@ mod tests {
             source = "panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt"
             self.assertTrue(any(source in j["outputs"] for j in vm.values()))
 
+    def test_focused_cargo_tests_do_not_build_examples(self):
+        """The example still embeds its input. A named test doesn't need it."""
+        self.write("reader/src/lib.rs", "pub fn answer() -> u8 { 42 }")
+        self.write("reader/tests/check.rs", "#[test] fn works() { assert_eq!(reader::answer(), 42); }")
+        self.write("reader/examples/example.rs", 'fn main() { println!("{}", include_str!("../value")); }')
+        self.write("scripts/artifacts.tsv",
+                   "demo/only\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
+        def cargo(*target):
+            return self.call("--guard", "--", "cargo", "test", "--offline", "-p", "reader", *target)
+
+        self.assertIn("1 passed", cargo("--test", "check"))
+        self.assertIn("0 ran", cargo("--lib"))
+        self.assertFalse((self.root / "reader/value").exists())
+        self.write("input", "first")
+        for targets in ((), ("--example", "example"), ("--lib", "--examples"), ("--all-targets",)):
+            self.assertIn("1 ran", cargo(*targets))
+        self.write("input", "second")
+        self.write("reader/examples/example.rs", 'pub fn read() -> String { include_str!("../value").into() }')
+        self.write("reader/tests/check.rs", '#[path = "../examples/example.rs"] mod reused;\n'
+                   '#[test] fn works() { assert_eq!(reused::read(), "second"); }')
+        self.assertIn("1 ran", cargo("--test=check"))
+        # A manifest can place the test itself in examples/.
+        with (self.root / "reader/Cargo.toml").open("a") as f:
+            f.write('[[test]]\nname="shared"\npath="examples/example.rs"\n')
+        self.write("reader/tests/check.rs", "#[test] fn works() {}")
+        self.write("input", "third")
+        self.write("reader/examples/example.rs",
+                   '#[test] fn shared() { assert_eq!(include_str!("../value"), "third"); }')
+        self.assertIn("1 passed", cargo("--test", "shared"))
+
+    def test_zkvm_named_test_omits_q22_example(self):
+        import argparse
+        import contextlib
+        from unittest.mock import patch
+        from emit_cache import cargo_selection, selection
+
+        def source_selected(*args):
+            flags = cargo_selection(["test", "-p", "panzk-zkvm", *args])
+            opts = argparse.Namespace(jobs=[], crates=[], tests=["panzk-zkvm"], run=["panzk-zkvm"],
+                                      test_targets="--test-targets" in flags)
+            jobs = selection(opts)[0]
+            source = "panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt"
+            return any(source in j["outputs"] for j in jobs.values())
+
+        with contextlib.chdir(HERE.parent), patch.dict(os.environ, EMIT_MANIFEST=""):
+            self.assertFalse(source_selected("--test", "aurora_dealerless_48_orders"))
+            self.assertTrue(source_selected("--example", "fp_parallel_registered"))
+
+
     def test_every_command_of_the_manifest_is_reviewed(self):
         """A row whose command changed is made again by every emission and every lane, until its review is renewed.
         See first that it opens nothing but its sources and files of the jobs before it."""

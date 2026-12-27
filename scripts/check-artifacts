@@ -38,7 +38,8 @@ except ImportError:
 # The emitter needs the view after lane overlays, including new files and exports
 # with no .git. Never use this path for the commit gate.
 query = sys.argv[1:3] in (["--workspace", "--jobs-for"], ["--workspace", "--jobs-to-run"])
-workspace = query or sys.argv[1:] == ["--emit-graph"]
+test_targets = sys.argv[1:] == ["--emit-graph", "--test-targets"]
+workspace = query or test_targets or sys.argv[1:] == ["--emit-graph"]
 if workspace:
     wanted, of_jobs, blob, files = None, False, {}, {}
     if query:
@@ -194,7 +195,10 @@ def facts_of(raw):
         if "cfg(test)" not in attrs:
             named = re.search(r'#\[path = "([^"]+)"\]', attrs)
             mods.append([m, named and named[1]])
-    return dict(mods=mods, built=includes(tests.split(src)[0]) if has_inc else [], all=includes(src) if has_inc else [],
+    # If a non-example can pull in another source by path, keep the
+    # conservative inventory. In particular tests can reuse an example.
+    indirect = bool(re.search(r'\binclude\s*!|\bexamples[/\\"]|\bpath\s*=\s*"[^"]*\\', raw))
+    return dict(mods=mods, indirect=indirect, built=includes(tests.split(src)[0]) if has_inc else [], all=includes(src) if has_inc else [],
                 told=re.findall(r"\(scripts/emit-all ([\w/-]+)\)", tests.split(raw)[0]) if "scripts/emit-all" in raw else [])
 
 rust = [p for p in tracked if p.endswith(".rs")]
@@ -345,9 +349,22 @@ if workspace and wanted is None:
         done = set()
         built = build_reads([(d, ())], done)
         dev, dev_done = closure([(d, ())])
-        tests_ = (set(dev) | reads(by_dir.get(d, []), "all")) - built
+        files = by_dir.get(d, [])
+        if test_targets:
+            # Only --lib / --test. Cargo does not compile example targets
+            # here. Keep dev dependencies (including crates nested in
+            # examples/) and any shared or nonstandard target roots.
+            others = [p for p in files if not p.startswith(f"{d}/examples/")]
+            cfg = toml(f"{d}/Cargo.toml".lstrip("/"))
+            targets = [cfg.get("lib", {}), *cfg.get("bin", []), *cfg.get("test", []), *cfg.get("bench", [])]
+            build = cfg.get("package", {}).get("build")
+            if (d and not (isinstance(build, str) and "examples" in Path(build).parts)
+                    and not any("examples" in Path(t.get("path", "")).parts for t in targets)
+                    and not any(fact(p)["indirect"] for p in others)):
+                files = others
+        tests_ = (set(dev) | reads(files, "all")) - built
         direct = external({f for x in done for f in of_crate(x)}, "built")
-        test_files = external(by_dir.get(d, []), "all") | external({f for x in dev_done - done for f in of_crate(x)}, "built")
+        test_files = external(files, "all") | external({f for x in dev_done - done for f in of_crate(x)}, "built")
         consumers[n] = dict(dir=d, build=sorted(built), tests=sorted(tests_), run=runs(d),
                             missing=missing(direct), missing_tests=missing(test_files))
     print(json.dumps(dict(crates=consumers, jobs=graph)))

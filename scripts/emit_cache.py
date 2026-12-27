@@ -452,7 +452,8 @@ def selection(opts, jobs=None, manifest=None):
         j["feeds"] = j["deps"].copy()
     if opts.crates or opts.run or opts.tests or any(j["kind"] == "cmd" for j in jobs.values()):
         data = json.loads(subprocess.check_output(
-            [sys.executable, SCRIPTS / "check-artifacts", "--emit-graph"],
+            [sys.executable, SCRIPTS / "check-artifacts", "--emit-graph",
+             *(["--test-targets"] if getattr(opts, "test_targets", False) else [])],
             input=manifest.encode(), env=os.environ | {"EMIT_MANIFEST": "/dev/stdin"}))
         graph, crates = data["jobs"], data["crates"]
         for n, g in graph.items():
@@ -887,7 +888,14 @@ def cargo_selection(args):
     tests = any(a in {"test", "t", "bench", "nextest", "--all-targets", "--tests", "--examples", "--benches"} or
                 a.partition("=")[0] in {"--test", "--bench", "--example"} for a in args)
     run = tests or any(a in ("run", "r") for a in args)
-    return [token for c in crates for flag in (["--tests-for"] if tests else []) + (["--run"] if run else ["--for"])
+    # An explicit test selection omits examples. The default cargo test
+    # compiles them, as do broad and mixed target selectors.
+    flags = {a.partition("=")[0] for a in args}
+    focused = (tests and flags.intersection({"test", "t", "check", "c", "build", "b"})
+               and flags.intersection({"--lib", "--test"})
+               and not flags.intersection({"nextest", "--all-targets", "--tests", "--example", "--examples", "--benches"}))
+    selection = ["--test-targets"] if focused else []
+    return selection + [token for c in crates for flag in (["--tests-for"] if tests else []) + (["--run"] if run else ["--for"])
             for token in (flag, c.split("@")[0])]
 
 
@@ -967,6 +975,7 @@ def main():
     parser.add_argument("--for", dest="crates", action="append", default=[])
     parser.add_argument("--run", action="append", default=[])
     parser.add_argument("--tests-for", dest="tests", action="append", default=[])
+    parser.add_argument("--test-targets", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("-j", type=int, default=4)
     parser.add_argument("--if-new")
     parser.add_argument("--defer", action="append", default=[])
