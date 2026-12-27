@@ -128,6 +128,32 @@ function buildPage(stage, ...options) {
 // same toolchains and build just the two modules that the wallet loads.
 if (process.argv[2] === "--stage") {
   buildPage(resolve(process.argv[3]), "--browser-fixture");
+} else if (env.WALLET_SIZE_TEST === "1") {
+  test("the release wallet fits its Brotli budget", () => {
+    const stage = mkdtempSync(join(tmpdir(), "wallet-size-"));
+    try {
+      mkdirSync(cache, { recursive: true });
+      if (env.WEB_BUILD_TOOLS === "1") tools(stage);
+      // Only exit 65 guarantees a complete oversized module. Measure that
+      // file too, without turning a build failure into a passing test.
+      let oversized;
+      try {
+        run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
+      } catch (error) {
+        if (error.status !== 65) throw error;
+        oversized = error;
+      }
+      run(process.execPath, ["scripts/pack.mjs", stage]);
+      const file = join(stage, "wallet.wasm");
+      const packed = readFileSync(file + ".br");
+      const free = packedBudget.wallet - packed.length;
+      const message = `wallet.wasm ${packed.length}/${packedBudget.wallet} Brotli bytes, ${Math.abs(free)} bytes ${free < 0 ? "over" : "free"}`;
+      console.log(message);
+      assert.ok(brotliDecompressSync(packed).equals(readFileSync(file)), "bad Brotli wallet");
+      assert.ok(free >= 0, message);
+      if (oversized) throw oversized;
+    } finally { rmSync(stage, { recursive: true, force: true }); }
+  });
 } else if (env.FLOW_OWNER_TEST === "1") {
   test("a reopened web wallet collects a private swap on a vault-backed localnet", () => {
     const target = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"));
