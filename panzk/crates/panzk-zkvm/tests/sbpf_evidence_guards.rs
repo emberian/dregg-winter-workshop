@@ -339,17 +339,17 @@ fn e05_to_e12_evidence_book_host_guards() {
         );
     }
 
-    // E12: Stretch::execute rejects non-Ok SemOutcome (payer lamports >= 2^62 traps in Lean payerPair).
+    // E12: an account with 2^62 lamports or more has no leaf, so its claim has no digest and Stretch::new refuses the run
+    // before the book's program sees it.
     {
         let mut huge_imgs = imgs.clone();
         huge_imgs[0].lamports = (1u64 << 62) + 5_000;
         let huge_run = PostedRun::replay(&chain, &msg, &huge_imgs, &aside, 0)
             .expect("host replay succeeds with lamports >= 2^62");
         let claim = huge_run.claim(0);
-        let stretch = Stretch::new(&chain, ZERO, &[huge_run], &[claim]).expect("stretch built");
         assert!(
-            matches!(stretch.execute(sbpf_evidence_book()), Err(StepError::Refused)),
-            "Stretch::execute must refuse trapped VM execution"
+            matches!(Stretch::new(&chain, ZERO, &[huge_run], &[claim]), Err(StepError::Shape("invalid evidence"))),
+            "an account past the ledger's amounts must be refused"
         );
     }
 }

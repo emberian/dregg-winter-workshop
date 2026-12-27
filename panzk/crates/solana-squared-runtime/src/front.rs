@@ -178,9 +178,9 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 19] = [
+const KINDS: [&str; 17] = [
     "treasury_open",
-    "agile_move", "change_key", "create_account", "transfer_or_exit", "tokens_out", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "name_v2", "piece",
+    "agile_move", "change_key", "create_account", "transfer_or_exit", "tokens_out", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "piece",
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.

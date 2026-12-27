@@ -86,7 +86,7 @@ pub fn once(a: &MempoolAction) -> bool {
         MempoolAction::FlowSelfSettle { .. } => true,
         // It spends a note too, and is in one sum. One that brings its opening for a keeper would be read by a second node.
         MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } => keeper_cap_hex.is_none(),
-        // The faucet's and the house's payments are signed by the node that has their key, and a second request is a second payment. A letter can be left twice, and an agent moved again. Of the others nobody has
+        // The faucet's and the house's payments are signed by the node that has their key, and a second request is a second payment. An agent can be moved again. Of the others nobody has
         // said yet why once is all.
         _ => false,
     }

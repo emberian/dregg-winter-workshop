@@ -553,12 +553,12 @@ mod tests {
             ],
         };
         let sealed = seal_living_record(&enc_key, &scope, &name_key, loc.mode_tag(), 0, 500, &living, [0x33u8; 24]).unwrap();
-        let msg = crate::names::v2::registration_message(&scope, &sealed);
-        let mldsa_sig = owner_sk.sign_deterministic(&msg, crate::names::v2::OWNER_CONTEXT).unwrap().encode();
+        // Under a public scope the owner's one signature is on the statement that the directory's program checks.
+        let stmt = crate::names::v2::locator_message(&scope, &[0; 50], &sealed).unwrap();
+        let mldsa_sig = owner_sk.sign_deterministic(&stmt, panzk_zkvm::solana_squared::oblivious_directory_account::SPUB_REGISTER_CONTEXT).unwrap().encode();
         let mut wire_sig = Vec::new();
         wire_sig.extend_from_slice(&owner_pk);
         wire_sig.extend_from_slice(&mldsa_sig);
-        let stmt = crate::names::v2::locator_message(&scope, &[0; 50], &sealed).unwrap();
         wire_sig.extend_from_slice(&loc.scope_opening().unwrap().prove(&stmt));
         let reg = serde_json::from_value::<crate::names::v2::Op>(json!({
             "op": "register",
