@@ -220,7 +220,9 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
             return Err("a ciphertext of another order".into());
         }
         let expected_binding = flow_order_binding_of(&scope, &venue, *until, &flow_order_digest(&wire, *crowd));
-        spend.check_for(&scope, 0, &expected_binding, env.profile(), pool.shielded.on_l1())?;
+        // The depth of the tree is the ledger's to know, and the leg asks it there: here either depth will do.
+        let l1 = pool.shielded.on_l1();
+        spend.check_for_depth(&scope, 0, &expected_binding, env.profile(), l1, !l1)?;
         admitted.push(note, &c, *crowd, &proof, env.profile())?;
     }
     Ok(Some(admitted))

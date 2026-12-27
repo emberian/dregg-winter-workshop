@@ -304,9 +304,9 @@ impl Innocence {
         let ownership_proof =
             prove_slab_circuit(ownership_circuit(), &ownership.public_words(), &trace, &[OWNERSHIP, &binding[..]].concat(), profile, Destination::Offchain, &mut rng)
                 .map_err(|e| format!("the ownership proof: {e:?}"))?;
-        let real_poi = |at: u32, cm: Hash, bus_salt: Hash| -> Result<Pool5PoiWitness, String> {
-            let (assoc_leaf_idx, clean_path) = clean.inclusion_proof(at.into(), cm).map_err(|_| "The note is not in the venue's clean set.")?;
-            let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = bad.exclusion_proof(at.into()).map_err(|_| "The note is in the venue's bad set.")?;
+        let real_poi = |at: u64, cm: Hash, bus_salt: Hash| -> Result<Pool5PoiWitness, String> {
+            let (assoc_leaf_idx, clean_path) = clean.inclusion_proof(at, cm).map_err(|_| "The note is not in the venue's clean set.")?;
+            let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = bad.exclusion_proof(at).map_err(|_| "The note is in the venue's bad set.")?;
             Ok(Pool5PoiWitness {
                 depth,
                 pool_scope: spending.scope,
@@ -316,7 +316,7 @@ impl Innocence {
                 mode: PoiMode::Both,
                 is_dummy: false,
                 note_cm: cm,
-                deposit_leaf_idx: at.into(),
+                deposit_leaf_idx: at,
                 bus_salt,
                 assoc_leaf_idx,
                 clean_path,

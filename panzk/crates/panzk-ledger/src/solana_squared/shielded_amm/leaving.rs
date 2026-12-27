@@ -26,6 +26,9 @@ pub struct Leaving {
 impl Leaving {
     /// Prove `s`, a spend bound to `to` (`Shielded::leaving`), at `tier`. Made by the note's owner, who keeps its key.
     pub fn prove(s: &Spending, to: &Hash, tier: SolanaSecurityTier, seed: [u8; 32]) -> Result<Self, String> {
+        if s.path.len() != POOL5_QUAD_DEPTH || s.second.as_ref().is_some_and(|sec| sec.path.len() != POOL5_QUAD_DEPTH) {
+            return Err("the program of a frozen vault reads an opening of depth 12".into());
+        }
         let made = s.made.map(|n| n.commitment());
         let w0 = words(&s.owned.key);
         let w1 = s.second.as_ref().map(|sec| words(&sec.owned.key));

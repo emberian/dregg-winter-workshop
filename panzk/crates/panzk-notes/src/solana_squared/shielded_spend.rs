@@ -9,7 +9,7 @@
 use std::sync::OnceLock;
 
 use dreggference_wire::pool_spend::QuadStep;
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_MAX_DEPTH, Pool5InputWitness, Pool5SpendPublic, Pool5SpendWitness};
 use dreggference_wire::pool5_banked::{BankedCircuit, bank_map, banked_sbf_vk, banked_slbc, prove_banked_sbf};
 use dsig_binfield::{BinExt192, BinZkProfile, Destination};
 use dsig_field::laps::Laps;
@@ -34,6 +34,33 @@ pub fn spend_circuit() -> &'static LoadedSlabCircuit {
         laps.lap("the circuit read");
         circuit
     })
+}
+
+/// The recursive receiver pins this circuit together with the original
+/// depth-12 circuit. It is not a key of the frozen direct verifier.
+pub fn wide_spend_circuit() -> &'static LoadedSlabCircuit {
+    static WIDE: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+    WIDE.get_or_init(|| LoadedSlabCircuit::from_slbc_bytes(
+        dreggference_wire::pool5_banked::wide_spend_artifacts().0,
+    ).expect("the depth-20 spend circuit loads"))
+}
+
+/// A full-width position is part of each input and is used by the
+/// nullifier. No conversion to a wallet's legacy u32 index occurs here.
+pub fn prove_wide_machine(w: &Pool5SpendWitness, seed: [u8; 32]) -> Result<Spend, String> {
+    if w.depth != dreggference_wire::pool5::POOL5_QUAD_MAX_DEPTH {
+        return Err("expected a depth-20 opening".into());
+    }
+    let (st, flat) = w.build_statement_and_trace().map_err(|e| format!("{e:?}"))?;
+    let flat = Zeroizing::new(flat);
+    let trace = dreggference_wire::pool5_banked::wide_spend_artifacts().1.bank(&flat)
+        .ok_or("depth-20 spend trace")?;
+    drop(flat);
+    let mut coins = XofRng::bound(seed, b"solana-squared/recursive-spend/v1", &[&w.binding], &[&trace]);
+    let proof = dsig_slab::slab_circuit::machine::prove(
+        wide_spend_circuit(), &st.public_words(), &trace, &w.binding, &mut coins,
+    ).map_err(|e| format!("a depth-20 spend: {e:?}"))?;
+    Ok(Spend { anchor: w.pool_root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::Machine(proof) })
 }
 
 /// The key of the spend circuit on Solana, and the digest it is sealed under there.
@@ -154,12 +181,19 @@ impl Spend {
         public.public_words().to_vec()
     }
 
-    /// Verify only the recursive receiver's exact plan. The scope, asset,
-    /// public withdrawal and binding come from the surrounding transaction.
-    pub fn check_machine(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash) -> Result<(), String> {
+    /// Verify a recursive spend proof against a specific registered depth (`false` = depth 12, `true` = depth 20).
+    pub fn check_machine_for_depth(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash, wide: bool) -> Result<(), String> {
         let Proven::Machine(p) = &self.proof else { return Err("expected a recursive spend".into()) };
-        dsig_slab::slab_circuit::machine::record(spend_circuit(), &self.words_of(scope, of, binding), binding, p)
+        let circuit = if wide { wide_spend_circuit() } else { spend_circuit() };
+        dsig_slab::slab_circuit::machine::record(circuit, &self.words_of(scope, of, binding), binding, p)
             .map(|_| ()).map_err(|e| format!("recursive spend: {e:?}"))
+    }
+
+    /// Verify only the recursive receiver's exact plan (accepts either the depth-12 or depth-20 registered circuit).
+    /// The scope, asset, public withdrawal and binding come from the surrounding transaction.
+    pub fn check_machine(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash) -> Result<(), String> {
+        self.check_machine_for_depth(scope, of, binding, false)
+            .or_else(|_| self.check_machine_for_depth(scope, of, binding, true))
     }
 
     /// [`Self::check_for`] receivers that check it at once.
@@ -169,15 +203,33 @@ impl Spend {
 
     /// Whether it is one of `scope`'s, takes `out` lamports out and is bound to `binding`; `l1` says which form its account's key asks for.
     pub fn check_for(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
-        self.check_of(scope, (&[0; 32], out), binding, profile, l1)
+        self.check_of_depth(scope, (&[0; 32], out), binding, profile, l1, false)
+    }
+
+    /// [`Self::check_for`], additionally allowing depth-20 off-chain proofs when `allow_wide` is set (`next >= 4^12`).
+    pub fn check_for_depth(&self, scope: &Hash, out: u64, binding: &Hash, profile: BinZkProfile, l1: bool, allow_wide: bool) -> Result<(), String> {
+        self.check_of_depth(scope, (&[0; 32], out), binding, profile, l1, allow_wide)
     }
 
     /// [`Self::check_for`] where the notes are of `asset` and `out` of that is taken out.
     pub fn check_of(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash, profile: BinZkProfile, l1: bool) -> Result<(), String> {
+        self.check_of_depth(scope, of, binding, profile, l1, false)
+    }
+
+    /// [`Self::check_of`], additionally allowing depth-20 off-chain proofs when `allow_wide` is set (`!l1 && next >= 4^12`).
+    pub fn check_of_depth(&self, scope: &Hash, of: (&Hash, u64), binding: &Hash, profile: BinZkProfile, l1: bool, allow_wide: bool) -> Result<(), String> {
         let words = self.words_of(scope, of, binding);
         let mut laps = Laps::start("spend");
         let checked = match (&self.proof, l1) {
-            (Proven::Here(p), false) => checked::slab(spend_circuit(), &words, binding, profile, p).map_err(|e| format!("a spend: {e}")),
+            (Proven::Here(p), false) => checked::slab(spend_circuit(), &words, binding, profile, p)
+                .or_else(|e| {
+                    if allow_wide {
+                        checked::slab(wide_spend_circuit(), &words, binding, profile, p)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| format!("a spend: {e}")),
             (p @ Proven::OnL1(_), true) => p.check_l1(l1_spend_key(), &words, profile).map_err(|e| format!("a spend: {e}")),
             _ => Err("a spend in another form than the account's key asks for".into()),
         };
@@ -229,6 +281,15 @@ impl Spending {
     }
 
     fn prove_kind(&self, seed: [u8; 32], legacy: Option<(BinZkProfile, bool)>) -> Result<Spend, String> {
+        let depth = self.path.len();
+        if depth != POOL5_QUAD_DEPTH && depth != POOL5_QUAD_MAX_DEPTH {
+            return Err("unsupported note tree depth".into());
+        }
+        if let Some(sec) = &self.second {
+            if sec.path.len() != depth {
+                return Err("mismatched second input path depth".into());
+            }
+        }
         let mut laps = Laps::start("spend");
         let (owned, asset) = (&self.owned, self.owned.note.asset_id);
         let (mut rng, key, guard, dummy) = self.made_with(seed);
@@ -237,21 +298,21 @@ impl Spending {
             Some(sec) => Pool5InputWitness {
                 note: sec.owned.note,
                 is_dummy: false,
-                leaf_idx: sec.at.into(),
+                leaf_idx: sec.at,
                 sk_spend: sec.owned.key,
                 guardian_policy_root: sec.owned.guard,
                 path: sec.path.clone(),
             },
-            None => Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; POOL5_QUAD_DEPTH] },
+            None => Pool5InputWitness { note: dummy, is_dummy: true, leaf_idx: 0, sk_spend: key, guardian_policy_root: guard, path: vec![empty; depth] },
         };
         let w = Pool5SpendWitness {
-            depth: POOL5_QUAD_DEPTH,
+            depth,
             pool_root: self.root,
             pool_scope: self.scope,
             tx_asset_id: asset,
             in_notes: [
                 Pool5InputWitness {
-                    note: owned.note, is_dummy: false, leaf_idx: self.at.into(), sk_spend: owned.key, guardian_policy_root: owned.guard, path: self.path.clone(),
+                    note: owned.note, is_dummy: false, leaf_idx: self.at, sk_spend: owned.key, guardian_policy_root: owned.guard, path: self.path.clone(),
                 },
                 in1,
             ],
@@ -263,21 +324,30 @@ impl Spending {
         let flat = Zeroizing::new(flat);
         laps.lap("the statement and the witness");
         if let Some((profile, true)) = legacy {
+            if depth != POOL5_QUAD_DEPTH {
+                return Err("the frozen L1 program needs a depth-12 opening".into());
+            }
             let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
             let public = placed(&st.public_words());
             let p = prove_banked_sbf(BankedCircuit::Spend, POOL5_QUAD_DEPTH, &[&flat], &[&public], tier(profile), &entropy).ok_or("a spend that does not prove")?;
             return Ok(Spend { anchor: self.root, nullifiers: [st.nf0, st.nf1], made: st.cm_out, proof: Proven::OnL1(p.proof_bytes) });
         }
-        let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
+        let (circuit, trace) = if depth == POOL5_QUAD_MAX_DEPTH {
+            let trace = dreggference_wire::pool5_banked::wide_spend_artifacts().1.bank(&flat).ok_or("depth-20 spend trace")?;
+            (wide_spend_circuit(), trace)
+        } else {
+            let trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).and_then(|m| m.bank(&flat)).ok_or("the spend's trace")?;
+            (spend_circuit(), trace)
+        };
         drop(flat);
         laps.lap("the witness in the circuit's form");
         let trace = Zeroizing::new(trace);
         let proof = if let Some((profile, _)) = legacy {
-            prove_slab_circuit(spend_circuit(), &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
+            prove_slab_circuit(circuit, &st.public_words(), &trace, &self.binding, profile, Destination::Offchain, &mut rng)
                 .map(Proven::Here)
         } else {
             let mut coins = XofRng::bound(seed, b"solana-squared/recursive-spend/v1", &[&self.binding], &[&trace]);
-            dsig_slab::slab_circuit::machine::prove(spend_circuit(), &st.public_words(), &trace, &self.binding, &mut coins)
+            dsig_slab::slab_circuit::machine::prove(circuit, &st.public_words(), &trace, &self.binding, &mut coins)
                 .map(Proven::Machine)
         }.map_err(|e| format!("a spend: {e:?}"))?;
         laps.lap("the proof");

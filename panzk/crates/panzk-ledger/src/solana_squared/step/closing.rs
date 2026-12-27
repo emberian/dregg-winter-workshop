@@ -30,6 +30,7 @@ use std::sync::OnceLock;
 pub mod directory;
 pub mod credential_door;
 pub mod cpi;
+pub mod shielded;
 
 use dsig_binfield::{BinZkProfile, Destination};
 

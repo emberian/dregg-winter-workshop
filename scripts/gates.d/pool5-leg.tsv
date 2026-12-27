@@ -1,0 +1,5 @@
+pool5-wide	dreggference-wire	lib	-	quad_promotes_left_and_preserves_old_openings	light	-	--nocapture --test-threads=1
+pool5-frontier	panzk-ledger	lib	-	quad_capacity_and_codec live_shielded_tree_and_extend_history_cross_depth12_to_depth20 an_account_with_a_way_out_stays_at_depth_12	light	-	--nocapture --test-threads=1
+pool5-v5	panzk-ledger	lib	-	global_spend_and_growth wide_spend_boundary a_way_out_keeps_the_leg_at_depth_12	heavy	GATE_GB=36 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture --test-threads=1
+pool5-lane18	panzk-ledger	lib	-	parallel_closing_lane18	heavy	GATE_GB=36 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture --test-threads=1
+pool5-merge2-lane18	panzk-ledger	lib	-	renew_merge_two_in_closing_lane18	heavy	GATE_GB=36 DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture --test-threads=1
