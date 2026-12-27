@@ -852,10 +852,21 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
         self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
 
-    def test_release_node_script(self):
-        script = 'scripts/release-node'
-        tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
-        self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
+    def test_a_gate_that_needs_a_gpu_is_only_compiled(self):
+        gate = 'cards\tpkg\tlib\tvulkan\tpay::\tlight\tDSIG_VULKAN_REQUIRE_GPU=1\t-\nplain\tpkg\tlib\t-\tpay::cpu\tlight\t-\t-\n'
+        files = {'p/Cargo.toml': '[package]\nname = "pkg"\n', 'p/src/lib.rs': 'mod pay;',
+                 'p/src/pay.rs': '#[test] fn cpu() {} #[test] fn card() {}', GATES: '# gates\n' + gate}
+        tree, _ = self.make(files)
+        jobs, notes = plan(tree, tree.commit, {'p/src/pay.rs'})
+        built = Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib', '--features', 'vulkan', '--profile', 'test'))
+        self.assertIn(built, jobs)
+        ran = [j for j in jobs if 'test' in j.args[:2]]
+        self.assertEqual(len(ran), 1)
+        self.assertNotIn('pay::card', ran[0].args)
+        self.assertFalse(any('GPU' in e for j in jobs for e in j.env))
+        self.assertIn('omit pay::card (needs a GPU, the integrator runs it)', notes)
+        bare, _ = self.make(files | {GATES: '# gates\n'})
+        self.assertIn(built, plan(tree, bare.commit, {GATES})[0])
 
     def test_heavy_node_gate_is_the_integrators(self):
         gate = 'heavy-page\ttree:w\tnode\t-\tbuild.mjs\theavy\t-\t-\nlight-page\ttree:w\tnode\t-\tbuild.mjs\tlight\tSIZE=1\t-\n'

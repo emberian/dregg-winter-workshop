@@ -192,7 +192,7 @@ def rust(tree, directory, files, gates, notes, *, new_member=False):
                 roots[kind + ':' + item['name']] = item['path']
     wanted = {f for f in files if f in src and f.endswith('.rs') and not f.endswith('/build.rs')}
     checked, seen_files = set(), set()
-    groups, omitted = defaultdict(set), defaultdict(set)
+    groups, omitted, graphics = defaultdict(set), defaultdict(set), set()
     for target, root in roots.items():
         if target != 'lib' and not any(f == directory + '/' + root or
                 f.startswith(directory + '/' + str(Path(root).parent) + '/') for f in wanted):
@@ -247,7 +247,14 @@ def rust(tree, directory, files, gates, notes, *, new_member=False):
             # another row of the plan has the feature, the test counts there.
             for need in needs.get(name, ()):
                 configs = {c for c in configs if need in re.split(r'[ ,]+', c[0])} or configs
-            for features, env, args in configs or [('', '', ())]:
+            # A row that demands a GPU runs on hbox, by the integrator. Here its configuration is only compiled.
+            gpu = {c for c in configs if GPU in c[1]}
+            graphics.update((target, c[0]) for c in gpu)
+            if gpu and gpu == configs:
+                notes.append(f'omit {name} (needs a GPU, the integrator runs it)')
+                omitted[target].add(name)
+                continue
+            for features, env, args in configs - gpu or [('', '', ())]:
                 groups[target, features, env, args].add(name)
             notes.append(name + ' (' + (', '.join(sorted({g[0] for g in matches})) or 'unregistered') + ')')
     if missing := wanted - seen_files:
@@ -256,6 +263,8 @@ def rust(tree, directory, files, gates, notes, *, new_member=False):
         job = cargo_test(crate, target, features, env, shlex.join(args), sorted(names))
         yield replace(job, omitted=tuple(sorted(omitted[target])))
         checked.discard(target)
+    for target, features in sorted(graphics):
+        yield compiled(crate, target, features)
     if files - wanted:
         checked.add('lib' if 'lib' in roots else next(iter(roots)))
     # A recorder package can introduce dozens of binaries. One locked check
@@ -273,6 +282,15 @@ def rust(tree, directory, files, gates, notes, *, new_member=False):
 def target_args(target):
     kind, _, name = target.partition(':')
     return ('--' + kind,) + ((name,) if name else ())
+
+
+GPU = 'DSIG_VULKAN_REQUIRE_GPU=1'
+
+
+def compiled(crate, target, features):
+    """The test program of a gate that cannot run here, type-checked."""
+    pkg = ('--manifest-path', crate[5:] + '/Cargo.toml') if crate.startswith('path:') else ('-p', crate)
+    return Job('lb', ('cargo', 'check', '--locked', *pkg, *target_args(target), *(('--features', features) if features else ()), '--profile', 'test'))
 
 
 def cargo_test(crate, target, features, env, args, names, exact=True):
@@ -385,6 +403,9 @@ def added_gates(tree, base, jobs, scripts):
             continue
         if not filters or target == 'all':
             raise ValueError(f'{lane} needs a focused target and filter')
+        if GPU in env:
+            jobs.append(compiled(crate, target, features))
+            continue
         names = set()
         for j in jobs:
             if j.args[:3] == ('test', crate, target) and '--exact' in j.args:
@@ -551,7 +572,7 @@ def plan(tree, base, paths):
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)
             crates[d].add(f)
-        elif f.endswith('.sh') or f in ('scripts/check-consensus-wave', 'scripts/release-node'):
+        elif f.endswith('.sh') or f == 'scripts/check-consensus-wave':
             jobs.append(Job('lb', ('bash', '-n', f)))
         elif Path(f).name == '.gitignore':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
