@@ -506,6 +506,30 @@ def wrongs (t : Terms) (had : Nat) (w : World) (p : Plan) : Option String := do
     | .error e => some s!"when it is sent twice: {e}"
     | .ok _ => none
 
+/-- Pay Alice from the frozen state and repeat the same call against the receipt it made.
+As in `lean_vault/life.rs`, the repeat must stop at `leavePlace`. With a receipt per
+address, `createF` also refuses to create it again. That is a different refusal,
+even though Alice still gets only one payment. -/
+def paidOnce (w : World) : Except String (Option String) := do
+  let due := lamportsAt w.last.1 alice
+  let some x := (ofAccounts w).find? (fun x => x.accounts[3]?.any (·.key == alice))
+    | throw "no settled balance for Alice to escape"
+  let c ← x.go w.c
+  unless due > 0 && c.lamports alice == w.c.lamports alice + due &&
+      c.lamports vault + due == w.c.lamports vault && field c vEscaped == field w.c vEscaped + due &&
+      ownerIs c (placesOf alice) program && Chain.data c (placesOf alice) == text "SSQESCAP" do
+    throw s!"{x.what}: expected a payment of {due} and its receipt"
+  let tx := ClosedWorld.message carrier [(program, x.accounts, x.data)]
+  match Exec.executeTxn c.cache c.bank tx with
+  | .ok (.executed _ (some (.instructionError 0 (.custom code)))) =>
+    if code == (refusal 352).toUInt32 then return none
+    if code == (refusal 22).toUInt32 then
+      return some s!"{x.what}: paid {due} once, repeat refused by createF (22) instead of leavePlace (352)"
+    throw s!"{x.what}: unexpected custom error {code} on repeat"
+  | .ok (.executed _ none) => return some s!"{x.what}: the repeat was accepted"
+  | .ok o => throw s!"{x.what}: unexpected repeat result {repr o.error}"
+  | .error _ => throw s!"{x.what}: a gap of the semantics on repeat"
+
 /-- What of mallory's addresses there is at first. -/
 def hadBy (w : World) : Nat := ((theirs ++ [mule, husk]).map w.c.lamports).foldl (· + ·) 0
 

@@ -50,9 +50,10 @@ def answers (elf token : ByteArray) : IO Unit := do
 
 /-- Each of those as it is and once more, and then with each of its changes: how many were sent, and what was wrong, at most one of each kind of thing sent. In place of an account comes each of mallory's, or if
 `far` each that there is. It ends soon after the first that is wrong. -/
-def sweep (elf token : ByteArray) (t : Vault.Terms) (far : Bool) : Nat × List String := Id.run do
-  let w ← match begin_ elf token t with | .ok w => w | .error e => return (0, [e])
-  let l ← match states t w with | .ok l => l | .error e => return (0, [e])
+def sweep (elf token : ByteArray) (t : Vault.Terms) (far : Bool) : Except String (Nat × List String) := do
+  -- A failure to reach the fixture must never count as finding a planted fault.
+  let w ← begin_ elf token t
+  let l ← states t w
   let had := hadBy w
   let all := l.flatMap fun (says, kinds, w) => (plans t w 1000).flatMap fun (_, f) => ((f ()).filter fun p => kinds.any (p.what.startsWith ·)).map fun p => (says, w, p)
   let one (says : String) (w : World) (p : Plan) : Option String := (wrongs t had w p).map fun e => s!"{says}; {p.what}: {(e.take 300).toString}"
@@ -70,16 +71,18 @@ def sweep (elf token : ByteArray) (t : Vault.Terms) (far : Bool) : Nat × List S
       let bad := rs.filterMap (·.2)
       if !bad.isEmpty then return (n, bad)
       left := left.drop 16
-  return (n, [])
+  -- The sweep above treats all refusals alike. Also check the ordinary call and its repeat.
+  let some (_, _, frozen) := l.find? (fun (_, _, v) => isFrozen_ v) | throw "no frozen vault"
+  return (n + 2, (← paidOnce frozen).toList)
 
-/-- Checks without which somebody gets what is not theirs, or the vault what it may not have, and what each is for. -/
+/-- Checks exercised by the sweep. For 352 we also check which refusal stopped the repeat. -/
 def planted : List (Nat × String) := [
   (131, "a quorum signed"), (121, "the roster is the committee's"), (122, "the signatures were the runtime's to check"), (270, "the batch is this vault's"), (275, "an exit is claimed once"),
   (341, "the account is in the settled state"), (352, "a place is paid once"), (553, "the entry is this vault's"), (592, "what a batch took does not go back"), (14, "a vault that lives gives nothing back"), (276, "who paid for a record has it back"), (476, "the proof is of the state after"), (478, "the proof is of the total"), (479, "the proof is of the exits"), (728, "a stake is its owner's to change"), (743, "a stake is its owner's to take out"), (754, "a stake goes where its owner said"), (758, "a stake waits"), (583, "the lease is over")]
 
 /-- The program with one check less, and what is found in it. -/
 def swept (n : Nat) (token : ByteArray) : Except String (Nat × List String) :=
-  (buildWithout n).map fun elf => sweep elf token terms false
+  (buildWithout n).bind fun elf => sweep elf token terms false
 
 def main (args : List String) : IO UInt32 := do
   let token :: what :: more := args | IO.eprintln "TOKEN.so answers[:N]|sweep[:N]|far|faults|census:N,N,..., or TOKEN.so PROGRAM.so|lean|without:N LIVES TRIES SEED"; return 2
@@ -92,8 +95,8 @@ def main (args : List String) : IO UInt32 := do
   if what.startsWith "answers" then
     answers (← match (what.drop 8).toString.toNat? with | some n => IO.ofExcept ((buildWithout n).mapError IO.userError) | none => real) token
     return 0
-  if what == "sweep" then return ← say (sweep (← real) token terms false)
-  if what == "far" then return ← say (sweep (← real) token terms true)
+  if what == "sweep" || what == "far" then
+    return ← say (← IO.ofExcept ((sweep (← real) token terms (what == "far")).mapError IO.userError))
   if what.startsWith "sweep:" then
     let n := (what.drop 6).toString.toNat!
     match swept n token with
