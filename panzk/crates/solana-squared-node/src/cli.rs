@@ -1603,6 +1603,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     }
     // A rich rehearsal also commits the opening books where they can only be quoted.
     let markets = match pool.as_ref().filter(|p| rich || !p.shown_to_l1) {
+        // A bridged pool starts without inventory. There is no opening
+        // price for a house book, and no token reserves to seed it with.
+        Some(p) if p.pool_tokens == 0 && (rich || o.demo_cohort) => return Err("demo markets need an opening token reserve".into()),
+        Some(p) if p.pool_tokens == 0 => None,
         Some(p) if rich => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?.rich(&mint)?),
         None if rich => return Err("a rich rehearsal requires the pool".into()),
         Some(p) if o.demo_cohort => Some(MarketsConfig::demo_cohort(p.usd_asset, [p.pool_lamports, p.pool_tokens], house, anchors.as_ref())?),
