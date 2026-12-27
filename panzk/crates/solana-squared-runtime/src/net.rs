@@ -677,7 +677,12 @@ fn l1_actions(
             }
         }
         // Meanwhile a settlement was asked for again and again. If it is still wanted after the next look, it is once more.
-        waiting.extend(actions.try_iter().filter(|a| settled.is_none() || settles(a) != settled));
+        for a in actions.try_iter() {
+            let of = settles(&a);
+            if of.is_none() || of != settled && waiting.iter().all(|w| settles(w) != of) {
+                waiting.push_back(a);
+            }
+        }
         if did.send(()).is_err() {
             return;
         }
